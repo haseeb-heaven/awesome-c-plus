@@ -1,0 +1,850 @@
+/*
+ * formats.hp — audio file I/O for caudacity.
+ *
+ *   WAV   : RIFF/WAVE reader (PCM 8/16/24/32-bit, IEEE float 32/64-bit,
+ *           WAVE_FORMAT_EXTENSIBLE) and writer (PCM 16/24/32, float32).
+ *   AIFF  : FORM/AIFF and AIFC reader (big-endian PCM 8/16/24/32-bit, sowt
+ *           little-endian PCM, FL32 float) and writer (PCM 16/24-bit).
+ *   MP3   : decoded through the C+ stdlib audio decoder (miniaudio/dr_mp3).
+ *
+ * All decoders produce interleaved float32 frames normalised to [-1, 1].
+ */
+#ifndef CAUDACITY_FORMATS_HP
+#define CAUDACITY_FORMATS_HP
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include <sys/stat.h>
+#include "caudacity.h"
+#include "stdlib/error.hp"
+#include "stdlib/audio.hp"
+
+#define CAU_WAV_MAX_DATA 0xFFFFFF00u
+#define CAU_PAD_EVEN(n) (((n) + (n & 1u)))
+
+static uint16_t cau_rd_u16le(const unsigned char *p) {
+    return (uint16_t)((unsigned)p[0] | ((unsigned)p[1] << 8));
+}
+
+static uint32_t cau_rd_u32le(const unsigned char *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint16_t cau_rd_u16be(const unsigned char *p) {
+    return (uint16_t)(((unsigned)p[0] << 8) | (unsigned)p[1]);
+}
+
+static uint32_t cau_rd_u32be(const unsigned char *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static void cau_wr_u16le(unsigned char *p, uint16_t v) {
+    p[0] = (unsigned char)(v & 0xff);
+    p[1] = (unsigned char)((v >> 8) & 0xff);
+}
+
+static void cau_wr_u32le(unsigned char *p, uint32_t v) {
+    p[0] = (unsigned char)(v & 0xff);
+    p[1] = (unsigned char)((v >> 8) & 0xff);
+    p[2] = (unsigned char)((v >> 16) & 0xff);
+    p[3] = (unsigned char)((v >> 24) & 0xff);
+}
+
+static void cau_wr_u16be(unsigned char *p, uint16_t v) {
+    p[0] = (unsigned char)((v >> 8) & 0xff);
+    p[1] = (unsigned char)(v & 0xff);
+}
+
+static void cau_wr_u32be(unsigned char *p, uint32_t v) {
+    p[0] = (unsigned char)((v >> 24) & 0xff);
+    p[1] = (unsigned char)((v >> 16) & 0xff);
+    p[2] = (unsigned char)((v >> 8) & 0xff);
+    p[3] = (unsigned char)(v & 0xff);
+}
+
+/* IEEE 754 80-bit extended (big-endian) as used by AIFF COMM sample rate. */
+static double cau_ext80_to_double(const unsigned char *p) {
+    int exp = (int)(((unsigned)p[0] << 8) | (unsigned)p[1]);
+    uint64_t mant = 0;
+    int i;
+    int neg = (exp & 0x8000) != 0;
+    double v;
+    exp &= 0x7fff;
+    for (i = 0; i < 8; i++)
+        mant = (mant << 8) | (uint64_t)p[2 + i];
+    if (exp == 0 && mant == 0)
+        return 0.0;
+    v = ldexp((double)mant, exp - 16383 - 63);
+    return neg ? -v : v;
+}
+
+static void cau_double_to_ext80(double v, unsigned char *p) {
+    int exp = 16383;
+    double m = v;
+    uint64_t mant;
+    int i;
+    memset(p, 0, 10);
+    if (m < 0)
+        m = -m;
+    if (m == 0.0)
+        return;
+    while (m >= 2.0) {
+        m /= 2.0;
+        exp++;
+    }
+    while (m < 1.0) {
+        m *= 2.0;
+        exp--;
+    }
+    mant = (uint64_t)(m * 9223372036854775808.0);
+    p[0] = (unsigned char)((exp >> 8) & 0x7f);
+    p[1] = (unsigned char)(exp & 0xff);
+    for (i = 0; i < 8; i++)
+        p[2 + i] = (unsigned char)((mant >> (56 - 8 * i)) & 0xff);
+}
+
+static unsigned char *cau_read_file(const char *path, size_t *out_len, char *err, size_t err_len) {
+    FILE *f;
+    struct stat st;
+    unsigned char *buf;
+    size_t sz, got;
+    int close_rc;
+    if (stat(path, &st) != 0 || st.st_size < 0) {
+        if (err != NULL)
+            snprintf(err, err_len, "cannot stat '%s'", path);
+        return NULL;
+    }
+    sz = (size_t)st.st_size;
+    buf = (unsigned char *)malloc(sz + 1);
+    if (buf == NULL) {
+        if (err != NULL)
+            snprintf(err, err_len, "out of memory reading '%s'", path);
+        return NULL;
+    }
+    f = fopen(path, "rb");
+    if (f == NULL) {
+        free(buf);
+        if (err != NULL)
+            snprintf(err, err_len, "cannot open '%s'", path);
+        return NULL;
+    }
+    got = fread(buf, 1, sz, f);
+    close_rc = fclose(f);
+    if (got != sz || close_rc != 0) {
+        free(buf);
+        if (err != NULL)
+            snprintf(err, err_len, "short read on '%s'", path);
+        return NULL;
+    }
+    buf[sz] = 0;
+    *out_len = got;
+    return buf;
+}
+
+/* ------------------------------------------------------------------ */
+/* WAV reader                                                          */
+/* ------------------------------------------------------------------ */
+
+static float cau_wav_sample(const unsigned char *p, int bits, int is_float) {
+    if (is_float) {
+        if (bits == 32) {
+            float f;
+            memcpy(&f, p, 4);
+            return f;
+        }
+        if (bits == 64) {
+            double d;
+            memcpy(&d, p, 8);
+            return (float)d;
+        }
+        return 0.0f;
+    }
+    if (bits == 8)
+        return (float)(((int)p[0] - 128) / 128.0);
+    if (bits == 16) {
+        int16_t s = (int16_t)cau_rd_u16le(p);
+        return (float)((double)s / 32768.0);
+    }
+    if (bits == 24) {
+        int32_t s = (int32_t)((uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16));
+        if (s & 0x800000)
+            s |= (int32_t)0xFF000000u;
+        return (float)((double)s / 8388608.0);
+    }
+    if (bits == 32) {
+        int32_t s = (int32_t)cau_rd_u32le(p);
+        return (float)((double)s / 2147483648.0);
+    }
+    return 0.0f;
+}
+
+int audio_parse_wav(const unsigned char *buf, size_t len, Audio *out, char *desc, size_t desc_len, char *err, size_t err_len) {
+    size_t pos;
+    int fmt = 0;
+    int channels = 0;
+    int rate = 0;
+    int bits = 0;
+    int block_align = 0;
+    int have_fmt = 0;
+    size_t data_off = 0;
+    size_t data_len = 0;
+    int have_data = 0;
+    int ext_fmt = 0;
+    Audio tmp;
+    if (len < 12 || memcmp(buf, "RIFF", 4) != 0 || memcmp(buf + 8, "WAVE", 4) != 0) {
+        if (err != NULL)
+            snprintf(err, err_len, "not a RIFF/WAVE file");
+        return 0;
+    }
+    pos = 12;
+    while (pos + 8 <= len) {
+        const unsigned char *id = buf + pos;
+        uint32_t csz = cau_rd_u32le(buf + pos + 4);
+        size_t body = pos + 8;
+        size_t avail = len - body;
+        if (memcmp(id, "fmt ", 4) == 0) {
+            if (csz < 16 || avail < 16) {
+                if (err != NULL)
+                    snprintf(err, err_len, "truncated fmt chunk");
+                return 0;
+            }
+            fmt = (int)cau_rd_u16le(buf + body);
+            channels = (int)cau_rd_u16le(buf + body + 2);
+            rate = (int)cau_rd_u32le(buf + body + 4);
+            block_align = (int)cau_rd_u16le(buf + body + 12);
+            bits = (int)cau_rd_u16le(buf + body + 14);
+            if (fmt == 0xFFFE && csz >= 40) {
+                if (avail < 40) {
+                    if (err != NULL)
+                        snprintf(err, err_len, "truncated extensible fmt chunk");
+                    return 0;
+                }
+                fmt = (int)cau_rd_u16le(buf + body + 24);
+                ext_fmt = 1;
+            }
+            have_fmt = 1;
+        } else if (memcmp(id, "data", 4) == 0) {
+            data_off = body;
+            data_len = csz;
+            if (data_len > avail)
+                data_len = avail;
+            if (data_len == 0 && avail > 0)
+                data_len = avail;
+            have_data = 1;
+        }
+        if (csz > len - body)
+            break;
+        pos = body + CAU_PAD_EVEN((size_t)csz);
+    }
+    if (!have_fmt) {
+        if (err != NULL)
+            snprintf(err, err_len, "missing fmt chunk");
+        return 0;
+    }
+    if (!have_data) {
+        if (err != NULL)
+            snprintf(err, err_len, "missing data chunk");
+        return 0;
+    }
+    if (channels < 1 || channels > CAU_MAX_CHANNELS) {
+        if (err != NULL)
+            snprintf(err, err_len, "unsupported channel count %d", channels);
+        return 0;
+    }
+    if (rate < 1000 || rate > 768000) {
+        if (err != NULL)
+            snprintf(err, err_len, "unsupported sample rate %d", rate);
+        return 0;
+    }
+    if (fmt != 1 && fmt != 3) {
+        if (err != NULL)
+            snprintf(err, err_len, "unsupported WAV format tag 0x%x (PCM and IEEE float only)", fmt);
+        return 0;
+    }
+    if (fmt == 1 && !(bits == 8 || bits == 16 || bits == 24 || bits == 32)) {
+        if (err != NULL)
+            snprintf(err, err_len, "unsupported PCM bit depth %d", bits);
+        return 0;
+    }
+    if (fmt == 3 && !(bits == 32 || bits == 64)) {
+        if (err != NULL)
+            snprintf(err, err_len, "unsupported float bit depth %d", bits);
+        return 0;
+    }
+    if (block_align != channels * (bits / 8))
+        block_align = channels * (bits / 8);
+    if (block_align <= 0) {
+        if (err != NULL)
+            snprintf(err, err_len, "invalid block alignment");
+        return 0;
+    }
+    {
+        size_t frames = data_len / (size_t)block_align;
+        size_t bps = (size_t)(bits / 8);
+        audio_init(&tmp);
+        if (!audio_set(&tmp, channels, rate, frames)) {
+            if (err != NULL)
+                snprintf(err, err_len, "out of memory");
+            audio_free(&tmp);
+            return 0;
+        }
+        for (size_t i = 0; i < frames * (size_t)channels; i++)
+            tmp.data[i] = cau_wav_sample(buf + data_off + i * bps, bits, fmt == 3);
+        if (desc != NULL)
+            snprintf(desc, desc_len, "WAV%s %s %d-bit", ext_fmt ? " extensible" : "", fmt == 3 ? "float" : "PCM", bits);
+        audio_free(out);
+        *out = tmp;
+    }
+    return 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* AIFF reader                                                         */
+/* ------------------------------------------------------------------ */
+
+int audio_parse_aiff(const unsigned char *buf, size_t len, Audio *out, char *desc, size_t desc_len, char *err, size_t err_len) {
+    size_t pos;
+    int is_aifc = 0;
+    int channels = 0, bits = 0, rate = 0;
+    size_t frames = 0;
+    int have_comm = 0, have_ssnd = 0;
+    size_t data_off = 0, data_len = 0;
+    char comp[5];
+    Audio tmp;
+    if (len < 12 || memcmp(buf, "FORM", 4) != 0 ||
+        (memcmp(buf + 8, "AIFF", 4) != 0 && memcmp(buf + 8, "AIFC", 4) != 0)) {
+        if (err != NULL)
+            snprintf(err, err_len, "not a FORM/AIFF file");
+        return 0;
+    }
+    is_aifc = memcmp(buf + 8, "AIFC", 4) == 0;
+    memcpy(comp, "NONE", 5);
+    pos = 12;
+    while (pos + 8 <= len) {
+        const unsigned char *id = buf + pos;
+        uint32_t csz = cau_rd_u32be(buf + pos + 4);
+        size_t body = pos + 8;
+        size_t avail = len - body;
+        if (memcmp(id, "COMM", 4) == 0) {
+            if (csz < 18 || avail < 18) {
+                if (err != NULL)
+                    snprintf(err, err_len, "truncated COMM chunk");
+                return 0;
+            }
+            channels = (int)cau_rd_u16be(buf + body);
+            frames = (size_t)cau_rd_u32be(buf + body + 2);
+            bits = (int)cau_rd_u16be(buf + body + 6);
+            {
+                double sr = cau_ext80_to_double(buf + body + 8);
+                if (sr < 1000.0 || sr > 768000.0) {
+                    if (err != NULL)
+                        snprintf(err, err_len, "unsupported AIFF sample rate %.1f", sr);
+                    return 0;
+                }
+                rate = (int)(sr + 0.5);
+            }
+            if (is_aifc) {
+                if (csz < 22 || avail < 22) {
+                    if (err != NULL)
+                        snprintf(err, err_len, "truncated AIFC compression type");
+                    return 0;
+                }
+                memcpy(comp, buf + body + 18, 4);
+                comp[4] = '\0';
+            }
+            have_comm = 1;
+        } else if (memcmp(id, "SSND", 4) == 0) {
+            uint32_t off;
+            if (csz < 8 || avail < 8) {
+                if (err != NULL)
+                    snprintf(err, err_len, "truncated SSND chunk");
+                return 0;
+            }
+            off = cau_rd_u32be(buf + body);
+            if (avail < 8 + (size_t)off) {
+                if (err != NULL)
+                    snprintf(err, err_len, "SSND offset past end of file");
+                return 0;
+            }
+            data_off = body + 8 + (size_t)off;
+            data_len = avail - 8 - (size_t)off;
+            if (csz - 8 - off < data_len)
+                data_len = csz - 8 - off;
+            have_ssnd = 1;
+        }
+        if (csz > len - body)
+            break;
+        pos = body + CAU_PAD_EVEN((size_t)csz);
+    }
+    if (!have_comm || !have_ssnd) {
+        if (err != NULL)
+            snprintf(err, err_len, "AIFF is missing its %s chunk", have_comm ? "SSND" : "COMM");
+        return 0;
+    }
+    if (channels < 1 || channels > CAU_MAX_CHANNELS) {
+        if (err != NULL)
+            snprintf(err, err_len, "unsupported channel count %d", channels);
+        return 0;
+    }
+    if (bits != 8 && bits != 16 && bits != 24 && bits != 32) {
+        if (err != NULL)
+            snprintf(err, err_len, "unsupported AIFF bit depth %d", bits);
+        return 0;
+    }
+    {
+        int little = 0;
+        int is_float = 0;
+        size_t bps = (size_t)(bits / 8);
+        if (strcmp(comp, "NONE") == 0 || strcmp(comp, "twos") == 0) {
+            little = 0;
+            is_float = 0;
+        } else if (strcmp(comp, "sowt") == 0) {
+            little = 1;
+            is_float = 0;
+        } else if (strcmp(comp, "FL32") == 0 || strcmp(comp, "fl32") == 0) {
+            is_float = 1;
+            if (bits != 32) {
+                if (err != NULL)
+                    snprintf(err, err_len, "AIFC FL32 requires 32-bit samples");
+                return 0;
+            }
+        } else {
+            if (err != NULL)
+                snprintf(err, err_len, "unsupported AIFC compression '%s'", comp);
+            return 0;
+        }
+        if (is_float) {
+            /* handled below */
+        }
+        if (frames > data_len / (bps * (size_t)channels))
+            frames = data_len / (bps * (size_t)channels);
+        audio_init(&tmp);
+        if (!audio_set(&tmp, channels, rate, frames)) {
+            if (err != NULL)
+                snprintf(err, err_len, "out of memory");
+            audio_free(&tmp);
+            return 0;
+        }
+        {
+            size_t n = frames * (size_t)channels;
+            for (size_t i = 0; i < n; i++) {
+                const unsigned char *p = buf + data_off + i * bps;
+                if (is_float) {
+                    unsigned char t[4];
+                    float f;
+                    if (little) {
+                        t[0] = p[3]; t[1] = p[2]; t[2] = p[1]; t[3] = p[0];
+                    } else {
+                        t[0] = p[0]; t[1] = p[1]; t[2] = p[2]; t[3] = p[3];
+                    }
+                    memcpy(&f, t, 4);
+                    tmp.data[i] = f;
+                } else if (bits == 8) {
+                    tmp.data[i] = (float)(((int)p[0] - 128) / 128.0);
+                } else if (bits == 16) {
+                    int16_t s = little
+                        ? (int16_t)cau_rd_u16le(p)
+                        : (int16_t)cau_rd_u16be(p);
+                    tmp.data[i] = (float)((double)s / 32768.0);
+                } else if (bits == 24) {
+                    int32_t s;
+                    if (little)
+                        s = (int32_t)((uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16));
+                    else
+                        s = (int32_t)(((uint32_t)p[0] << 16) | ((uint32_t)p[1] << 8) | (uint32_t)p[2]);
+                    if (s & 0x800000)
+                        s |= (int32_t)0xFF000000u;
+                    tmp.data[i] = (float)((double)s / 8388608.0);
+                } else {
+                    int32_t s = little
+                        ? (int32_t)cau_rd_u32le(p)
+                        : (int32_t)cau_rd_u32be(p);
+                    tmp.data[i] = (float)((double)s / 2147483648.0);
+                }
+            }
+        }
+        if (desc != NULL)
+            snprintf(desc, desc_len, "%s %s %d-bit", is_aifc ? "AIFC" : "AIFF", is_float ? "float" : "PCM", bits);
+        audio_free(out);
+        *out = tmp;
+    }
+    return 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* MP3 / other containers through the C+ stdlib decoder (miniaudio)    */
+/* ------------------------------------------------------------------ */
+
+static int cau_decode_miniaudio(const char *path, Audio *out, char *desc, size_t desc_len, char *err, size_t err_len) {
+    error e = error();
+    audio_decoder dec = audio_decoder(path, &e);
+    int channels, rate;
+    Audio tmp;
+    float chunk[4096];
+    if (!dec.valid()) {
+        if (err != NULL)
+            snprintf(err, err_len, "'%s' is not a WAV/AIFF file and the miniaudio decoder rejected it", path);
+        dec.drop();
+        return 0;
+    }
+    channels = (int)dec.channels();
+    rate = (int)dec.sample_rate();
+    if (channels < 1 || channels > CAU_MAX_CHANNELS || rate < 1000 || rate > 768000) {
+        if (err != NULL)
+            snprintf(err, err_len, "decoder reported unsupported audio (%d channels, %d Hz)", channels, rate);
+        dec.drop();
+        return 0;
+    }
+    audio_init(&tmp);
+    if (!audio_set(&tmp, channels, rate, 0)) {
+        if (err != NULL)
+            snprintf(err, err_len, "out of memory");
+        dec.drop();
+        return 0;
+    }
+    for (;;) {
+        unsigned long long got = dec.read(chunk, 4096 / (unsigned long long)channels, &e);
+        size_t frames;
+        size_t old;
+        if (got == 0)
+            break;
+        frames = (size_t)got;
+        old = tmp.frames;
+        if (!audio_resize(&tmp, old + frames)) {
+            if (err != NULL)
+                snprintf(err, err_len, "out of memory while decoding");
+            audio_free(&tmp);
+            dec.drop();
+            return 0;
+        }
+        memcpy(tmp.data + old * (size_t)channels, chunk, frames * (size_t)channels * sizeof(float));
+        if (old + frames > ((size_t)1 << 27))
+            break; /* 128M frames: sanity guard */
+    }
+    dec.drop();
+    audio_free(out);
+    *out = tmp;
+    if (desc != NULL)
+        snprintf(desc, desc_len, "decoder (%s)", strstr(path, ".mp3") ? "MP3" : "compressed");
+    return 1;
+}
+
+int audio_load(const char *path, Audio *out, char *info, size_t info_len, char *err, size_t err_len) {
+    unsigned char *buf;
+    size_t len = 0;
+    struct stat st;
+    if (path == NULL || path[0] == '\0') {
+        if (err != NULL)
+            snprintf(err, err_len, "no input file given");
+        return 0;
+    }
+    if (stat(path, &st) != 0) {
+        if (err != NULL)
+            snprintf(err, err_len, "cannot open '%s': no such file", path);
+        return 0;
+    }
+    if (S_ISDIR(st.st_mode)) {
+        if (err != NULL)
+            snprintf(err, err_len, "'%s' is a directory", path);
+        return 0;
+    }
+    buf = cau_read_file(path, &len, err, err_len);
+    if (buf == NULL)
+        return 0;
+    if (len >= 12 && memcmp(buf, "RIFF", 4) == 0 && memcmp(buf + 8, "WAVE", 4) == 0) {
+        int ok = audio_parse_wav(buf, len, out, info, info_len, err, err_len);
+        free(buf);
+        return ok;
+    }
+    if (len >= 12 && memcmp(buf, "FORM", 4) == 0 &&
+        (memcmp(buf + 8, "AIFF", 4) == 0 || memcmp(buf + 8, "AIFC", 4) == 0)) {
+        int ok = audio_parse_aiff(buf, len, out, info, info_len, err, err_len);
+        free(buf);
+        return ok;
+    }
+    free(buf);
+    return cau_decode_miniaudio(path, out, info, info_len, err, err_len);
+}
+
+/* ------------------------------------------------------------------ */
+/* WAV writer                                                          */
+/* ------------------------------------------------------------------ */
+
+static float cau_clampf(double v) {
+    if (v > 1.0)
+        return 1.0f;
+    if (v < -1.0)
+        return -1.0f;
+    if (v != v)
+        return 0.0f;
+    return (float)v;
+}
+
+int audio_write_wav(const char *path, const Audio *a, int fmt, char *err, size_t err_len) {
+    FILE *f;
+    int bits;
+    int is_float;
+    int ok = 1;
+    size_t bps;
+    size_t data_bytes;
+    size_t frame_pos = 0;
+    unsigned char hdr[44];
+    unsigned char block[8192];
+    if (fmt == CAU_FMT_WAV16) { bits = 16; is_float = 0; }
+    else if (fmt == CAU_FMT_WAV24) { bits = 24; is_float = 0; }
+    else if (fmt == CAU_FMT_WAV32) { bits = 32; is_float = 0; }
+    else if (fmt == CAU_FMT_WAV32F) { bits = 32; is_float = 1; }
+    else {
+        if (err != NULL)
+            snprintf(err, err_len, "unsupported WAV export format");
+        return 0;
+    }
+    bps = (size_t)(bits / 8);
+    if (a->channels < 1 || a->channels > CAU_MAX_CHANNELS) {
+        if (err != NULL)
+            snprintf(err, err_len, "invalid channel count");
+        return 0;
+    }
+    if (a->frames > (size_t)CAU_WAV_MAX_DATA / (bps * (size_t)a->channels)) {
+        if (err != NULL)
+            snprintf(err, err_len, "audio is too long for a WAV file (4 GB limit)");
+        return 0;
+    }
+    data_bytes = a->frames * (size_t)a->channels * bps;
+    memcpy(hdr, "RIFF", 4);
+    cau_wr_u32le(hdr + 4, (uint32_t)(36 + data_bytes));
+    memcpy(hdr + 8, "WAVEfmt ", 8);
+    cau_wr_u32le(hdr + 16, 16);
+    cau_wr_u16le(hdr + 20, (uint16_t)(is_float ? 3 : 1));
+    cau_wr_u16le(hdr + 22, (uint16_t)a->channels);
+    cau_wr_u32le(hdr + 24, (uint32_t)a->rate);
+    cau_wr_u32le(hdr + 28, (uint32_t)(a->rate * (int)bps * a->channels));
+    cau_wr_u16le(hdr + 32, (uint16_t)(bps * (size_t)a->channels));
+    cau_wr_u16le(hdr + 34, (uint16_t)bits);
+    memcpy(hdr + 36, "data", 4);
+    cau_wr_u32le(hdr + 40, (uint32_t)data_bytes);
+    f = fopen(path, "wb");
+    if (f == NULL) {
+        if (err != NULL)
+            snprintf(err, err_len, "cannot write '%s'", path);
+        return 0;
+    }
+    do {
+        if (fwrite(hdr, 1, 44, f) != 44) {
+            if (err != NULL)
+                snprintf(err, err_len, "write failed on '%s'", path);
+            ok = 0;
+            break;
+        }
+        while (frame_pos < a->frames && ok) {
+            size_t chunk_frames = 8192 / (bps * (size_t)a->channels);
+            size_t bytes;
+            unsigned char *p = block;
+            if (chunk_frames > a->frames - frame_pos)
+                chunk_frames = a->frames - frame_pos;
+            for (size_t i = frame_pos; i < frame_pos + chunk_frames; i++) {
+                for (int c = 0; c < a->channels; c++) {
+                    double v = (double)a->data[i * (size_t)a->channels + (size_t)c];
+                    if (is_float) {
+                        float fv = (float)v;
+                        memcpy(p, &fv, 4);
+                        p += 4;
+                    } else if (bits == 16) {
+                        long s = lround(cau_clampf(v) * 32767.0);
+                        if (s > 32767) s = 32767;
+                        if (s < -32768) s = -32768;
+                        cau_wr_u16le(p, (uint16_t)(int16_t)s);
+                        p += 2;
+                    } else if (bits == 24) {
+                        long s = lround(cau_clampf(v) * 8388607.0);
+                        if (s > 8388607) s = 8388607;
+                        if (s < -8388608) s = -8388608;
+                        p[0] = (unsigned char)(s & 0xff);
+                        p[1] = (unsigned char)((s >> 8) & 0xff);
+                        p[2] = (unsigned char)((s >> 16) & 0xff);
+                        p += 3;
+                    } else {
+                        long long s = llround((double)cau_clampf(v) * 2147483647.0);
+                        if (s > 2147483647LL) s = 2147483647LL;
+                        if (s < -2147483648LL) s = -2147483648LL;
+                        cau_wr_u32le(p, (uint32_t)(int32_t)s);
+                        p += 4;
+                    }
+                }
+            }
+            bytes = (size_t)(p - block);
+            if (fwrite(block, 1, bytes, f) != bytes) {
+                if (err != NULL)
+                    snprintf(err, err_len, "write failed on '%s'", path);
+                ok = 0;
+                break;
+            }
+            frame_pos += chunk_frames;
+        }
+    } while (0);
+    if (fclose(f) != 0) {
+        if (ok && err != NULL)
+            snprintf(err, err_len, "close failed on '%s'", path);
+        ok = 0;
+    }
+    return ok;
+}
+
+/* ------------------------------------------------------------------ */
+/* AIFF writer (PCM 16/24-bit, big-endian)                             */
+/* ------------------------------------------------------------------ */
+
+int audio_write_aiff(const char *path, const Audio *a, int fmt, char *err, size_t err_len) {
+    FILE *f;
+    int bits;
+    int ok = 1;
+    size_t bps;
+    size_t data_bytes, ssnd_bytes, form_bytes;
+    size_t frame_pos = 0;
+    unsigned char comm[8 + 18];
+    unsigned char ssnd[16];
+    unsigned char block[8192];
+    unsigned char pad = 0;
+    unsigned char form[12];
+    if (fmt == CAU_FMT_AIFF16) bits = 16;
+    else if (fmt == CAU_FMT_AIFF24) bits = 24;
+    else {
+        if (err != NULL)
+            snprintf(err, err_len, "unsupported AIFF export format");
+        return 0;
+    }
+    if (a->channels < 1 || a->channels > CAU_MAX_CHANNELS) {
+        if (err != NULL)
+            snprintf(err, err_len, "invalid channel count");
+        return 0;
+    }
+    if (a->frames > (size_t)CAU_WAV_MAX_DATA / (3 * (size_t)a->channels)) {
+        if (err != NULL)
+            snprintf(err, err_len, "audio is too long for an AIFF file");
+        return 0;
+    }
+    bps = (size_t)(bits / 8);
+    data_bytes = a->frames * (size_t)a->channels * bps;
+    ssnd_bytes = 8 + data_bytes + (data_bytes & 1u);
+    form_bytes = 4 + 26 + 8 + ssnd_bytes;
+    memcpy(form, "FORM", 4);
+    cau_wr_u32be(form + 4, (uint32_t)form_bytes);
+    memcpy(form + 8, "AIFF", 4);
+    memcpy(comm, "COMM", 4);
+    cau_wr_u32be(comm + 4, 18);
+    cau_wr_u16be(comm + 8, (uint16_t)a->channels);
+    cau_wr_u32be(comm + 10, (uint32_t)a->frames);
+    cau_wr_u16be(comm + 14, (uint16_t)bits);
+    cau_double_to_ext80((double)a->rate, comm + 16);
+    memcpy(ssnd, "SSND", 4);
+    cau_wr_u32be(ssnd + 4, (uint32_t)ssnd_bytes);
+    cau_wr_u32be(ssnd + 8, 0);
+    cau_wr_u32be(ssnd + 12, 0);
+    f = fopen(path, "wb");
+    if (f == NULL) {
+        if (err != NULL)
+            snprintf(err, err_len, "cannot write '%s'", path);
+        return 0;
+    }
+    do {
+        if (fwrite(form, 1, 12, f) != 12 || fwrite(comm, 1, 26, f) != 26 || fwrite(ssnd, 1, 16, f) != 16) {
+            if (err != NULL)
+                snprintf(err, err_len, "write failed on '%s'", path);
+            ok = 0;
+            break;
+        }
+        while (frame_pos < a->frames && ok) {
+            size_t chunk_frames = 8192 / (bps * (size_t)a->channels);
+            size_t bytes;
+            unsigned char *p = block;
+            if (chunk_frames > a->frames - frame_pos)
+                chunk_frames = a->frames - frame_pos;
+            for (size_t i = frame_pos; i < frame_pos + chunk_frames; i++) {
+                for (int c = 0; c < a->channels; c++) {
+                    double v = (double)a->data[i * (size_t)a->channels + (size_t)c];
+                    if (bits == 16) {
+                        long s = lround(cau_clampf(v) * 32767.0);
+                        if (s > 32767) s = 32767;
+                        if (s < -32768) s = -32768;
+                        cau_wr_u16be(p, (uint16_t)(int16_t)s);
+                        p += 2;
+                    } else {
+                        long s = lround(cau_clampf(v) * 8388607.0);
+                        if (s > 8388607) s = 8388607;
+                        if (s < -8388608) s = -8388608;
+                        p[0] = (unsigned char)((s >> 16) & 0xff);
+                        p[1] = (unsigned char)((s >> 8) & 0xff);
+                        p[2] = (unsigned char)(s & 0xff);
+                        p += 3;
+                    }
+                }
+            }
+            bytes = (size_t)(p - block);
+            if (fwrite(block, 1, bytes, f) != bytes) {
+                if (err != NULL)
+                    snprintf(err, err_len, "write failed on '%s'", path);
+                ok = 0;
+                break;
+            }
+            frame_pos += chunk_frames;
+        }
+        if (ok && (data_bytes & 1u) && fwrite(&pad, 1, 1, f) != 1) {
+            if (err != NULL)
+                snprintf(err, err_len, "write failed on '%s'", path);
+            ok = 0;
+        }
+    } while (0);
+    if (fclose(f) != 0) {
+        if (ok && err != NULL)
+            snprintf(err, err_len, "close failed on '%s'", path);
+        ok = 0;
+    }
+    return ok;
+}
+
+int audio_write_file(const char *path, const Audio *a, int fmt, char *err, size_t err_len) {
+    if (path == NULL || path[0] == '\0') {
+        if (err != NULL)
+            snprintf(err, err_len, "no output path given");
+        return 0;
+    }
+    if (fmt == CAU_FMT_WAV16 || fmt == CAU_FMT_WAV24 || fmt == CAU_FMT_WAV32 || fmt == CAU_FMT_WAV32F)
+        return audio_write_wav(path, a, fmt, err, err_len);
+    if (fmt == CAU_FMT_AIFF16 || fmt == CAU_FMT_AIFF24)
+        return audio_write_aiff(path, a, fmt, err, err_len);
+    if (err != NULL)
+        snprintf(err, err_len, "unknown output format");
+    return 0;
+}
+
+const char *format_name(int fmt) {
+    switch (fmt) {
+        case CAU_FMT_WAV16: return "wav16";
+        case CAU_FMT_WAV24: return "wav24";
+        case CAU_FMT_WAV32F: return "wav32f";
+        case CAU_FMT_WAV32: return "wav32";
+        case CAU_FMT_AIFF16: return "aiff16";
+        case CAU_FMT_AIFF24: return "aiff24";
+        default: return "unknown";
+    }
+}
+
+const char *format_extension(int fmt) {
+    return (fmt == CAU_FMT_AIFF16 || fmt == CAU_FMT_AIFF24) ? ".aiff" : ".wav";
+}
+
+int format_parse(const char *text, int *out_fmt) {
+    if (text == NULL || out_fmt == NULL)
+        return 0;
+    if (strcmp(text, "wav") == 0 || strcmp(text, "wav16") == 0) { *out_fmt = CAU_FMT_WAV16; return 1; }
+    if (strcmp(text, "wav24") == 0) { *out_fmt = CAU_FMT_WAV24; return 1; }
+    if (strcmp(text, "wav32") == 0) { *out_fmt = CAU_FMT_WAV32; return 1; }
+    if (strcmp(text, "wav32f") == 0 || strcmp(text, "wavf") == 0 || strcmp(text, "wav-float") == 0) { *out_fmt = CAU_FMT_WAV32F; return 1; }
+    if (strcmp(text, "aiff") == 0 || strcmp(text, "aif") == 0 || strcmp(text, "aiff16") == 0) { *out_fmt = CAU_FMT_AIFF16; return 1; }
+    if (strcmp(text, "aiff24") == 0) { *out_fmt = CAU_FMT_AIFF24; return 1; }
+    return 0;
+}
+
+#endif
