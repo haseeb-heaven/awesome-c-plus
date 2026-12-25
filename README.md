@@ -138,7 +138,7 @@ WASM smoke suite in `tests/wasm/`).
 | games | **[snake](games/snake/README.md)** | Classic grid snake (native SDL3 + WASM canvas) | 60 fps grid render | ✅ shipped |
 | games | **[maze-3d](games/maze-3d/README.md)** | First-person 16×16 raycast maze (native SDL3 + WASM canvas) | 60 fps raycast render | ✅ shipped |
 | games | **[retro-maze-3d](games/retro-maze-3d/README.md)** | GameBoy-green first-person maze with title, stamina and timer | 60 fps raycast render | ✅ shipped |
-| games | **[pacman](games/pacman/README.md)** | Arcade Pac-Man with four-ghost AI, frightened mode and levels | 60 fps maze render | ✅ shipped |
+| games | **[pacman](games/pacman/README.md)** | Faithful port of floooh/pacman.c: 28×31 maze with wall collisions, ghost house, tunnel, Blinky/Pinky/Inky/Clyde AI, frightened mode, fruit, lives and levels (native SDL3 + WASM) | Frame time / frame rate at 672×864 | ✅ shipped |
 
 ## Run in the browser (WASM)
 
@@ -257,7 +257,7 @@ One horizontal reel per group — each cell links to the project README. The row
 <td align="center" valign="top"><a href="games/snake/README.md"><img src="games/snake/snake-wasm.png" width="420" alt="snake game frame rendered by the C+ WASM build"></a><br><b>snake</b><br><sub>classic grid snake, native + WASM</sub></td>
 <td align="center" valign="top"><a href="games/maze-3d/README.md"><img src="games/maze-3d/maze3d-wasm.png" width="420" alt="maze-3d first-person raycast frame rendered by the C+ WASM build"></a><br><b>maze-3d</b><br><sub>first-person 16×16 raycast maze</sub></td>
 <td align="center" valign="top"><a href="games/retro-maze-3d/README.md"><img src="games/retro-maze-3d/retro-maze-wasm.png" width="420" alt="retro-maze-3d GameBoy-green maze frame rendered by the C+ WASM build"></a><br><b>retro-maze-3d</b><br><sub>GameBoy-green maze with stamina and timer</sub></td>
-<td align="center" valign="top"><a href="games/pacman/README.md"><img src="games/pacman/pacman-wasm.png" width="420" alt="pacman arcade maze frame rendered by the C+ WASM build"></a><br><b>pacman</b><br><sub>arcade Pac-Man with four-ghost AI</sub></td>
+<td align="center" valign="top"><a href="games/pacman/README.md"><img src="games/pacman/pacman-wasm.png" width="420" alt="pacman arcade maze frame rendered by the C+ WASM build: blue double-line maze, four ghosts and Pac-Man"></a><br><b>pacman</b><br><sub>floooh/pacman.c in C+: real maze collisions, ghost AI, arcade sprites</sub></td>
 </tr>
 </table>
 
