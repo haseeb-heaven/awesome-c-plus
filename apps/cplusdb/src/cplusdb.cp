@@ -1,15 +1,14 @@
 /*
- * cplusdb — a single-file Git-style record database written in C+.
+ * cplusdb — a single-file, revisioned, branchable record database in C+.
  *
- * One .cdb file holds content-addressed blobs, snapshots ("commits") of a
- * key -> blob tree, branch refs, HEAD and the staging area.  The file is an
- * append-only text log (records are replayed on open); `compact` rewrites it
- * down to the live state.
+ * The command vocabulary follows BloodDB (init, put, get, delete, history,
+ * restore, snapshot, branch, diff, merge, log, status, verify, scan,
+ * get-many, search, batch, compact, import, export).  Storage stays an
+ * append-only text log (replayed on open): blobs, numbered revisions,
+ * commits with trees and change lists, branch/snapshot refs and the active
+ * branch.  `compact` writes a fresh canonical log to a new file.
  *
  *   cplusdb <file.cdb> <command> [args]
- *
- * Commands: init set rm unstage status commit log show diff branch checkout
- *           merge restore compact verify stats shell help
  */
 #include <cplus/cplus.h>
 
@@ -24,27 +23,103 @@
 #include <string.h>
 #include <stdarg.h>
 #include <time.h>
+#include <math.h>
+#include <errno.h>
 
 #define SHA_LEN 16
-#define DB_ARENA_BYTES ((size_t)16u * 1024u * 1024u)
+#define DB_ARENA_BYTES ((size_t)32u * 1024u * 1024u)
+#define MAX_DOC ((long)16 * 1024 * 1024)
 
 static void write_all(FILE *fp, const void *p, size_t n);
 
-typedef struct Blob { char sha[SHA_LEN + 1]; char *data; int len; } Blob;
-typedef struct Entry { char *key; char blob[SHA_LEN + 1]; } Entry;
+typedef struct Blob { char sha[SHA_LEN + 1]; char kind; char *data; int len; } Blob;
+typedef struct Rev { long rev; char *id; char kind; char blob[SHA_LEN + 1]; } Rev;
+typedef struct Entry { char *key; long rev; } Entry;
 typedef struct Commit {
-    char sha[SHA_LEN + 1];
-    char p1[SHA_LEN + 1];
-    char p2[SHA_LEN + 1];
+    long gen;
+    long p1, p2;
     long ts;
+    long latest;
+    long nchanges;
     char *branch;
     char *msg;
     Entry *ent;
     int nent, cent;
+    long *chg;
+    int nchg, cchg;
 } Commit;
-typedef struct Ref { char *name; char sha[SHA_LEN + 1]; } Ref;
-typedef struct Stage { char *key; char blob[SHA_LEN + 1]; } Stage; /* blob "" = deleted */
+typedef struct Ref { char type; char *name; long gen; } Ref;
 typedef struct Line { const char *p; int len; } Line;
+typedef struct JField { char *name; const char *raw; int raw_len; } JField;
+typedef struct Pend { char *id; char kind; char blob[SHA_LEN + 1]; } Pend;
+typedef struct Choice { char *key; char *choice; } Choice;
+
+/* ------------------------------------------------------------------ */
+/* error state                                                         */
+/* ------------------------------------------------------------------ */
+
+static const char *g_code = nullptr;
+static char g_details[4096];
+static int g_file_bytes = 0;
+
+static int set_err(const char *code) {
+    g_code = code;
+    g_details[0] = 0;
+    return -1;
+}
+
+static int set_err_details(const char *code, const char *details) {
+    g_code = code;
+    snprintf(g_details, sizeof(g_details), "%s", details ? details : "");
+    return -1;
+}
+
+static int exit_for_code(const char *code) {
+    if (strcmp(code, "ERR_CONFLICT") == 0 || strcmp(code, "ERR_PINNED") == 0 ||
+        strcmp(code, "ERR_AMBIGUOUS_BASE") == 0 || strcmp(code, "ERR_HEAD_CHANGED") == 0) return 5;
+    if (strcmp(code, "ERR_NOT_FOUND") == 0 || strcmp(code, "ERR_HISTORY_PRUNED") == 0 ||
+        strcmp(code, "ERR_REV_OUT_OF_RANGE") == 0 || strcmp(code, "ERR_NO_INDEX") == 0) return 3;
+    if (strcmp(code, "ERR_CORRUPT") == 0 || strcmp(code, "ERR_TORN_TAIL") == 0 ||
+        strcmp(code, "ERR_UNSUPPORTED_VERSION") == 0) return 4;
+    if (strcmp(code, "ERR_INVALID_ARG") == 0 || strcmp(code, "ERR_INVALID_ID") == 0 ||
+        strcmp(code, "ERR_INVALID_JSON") == 0 || strcmp(code, "ERR_DUPLICATE_KEY") == 0 ||
+        strcmp(code, "ERR_LIMIT_EXCEEDED") == 0 || strcmp(code, "ERR_ALREADY_EXISTS") == 0 ||
+        strcmp(code, "ERR_INVALID_TEXT") == 0 || strcmp(code, "ERR_MEMORY_DISABLED") == 0 ||
+        strcmp(code, "ERR_INVALID_VECTOR") == 0 || strcmp(code, "ERR_INVALID_EDGE") == 0 ||
+        strcmp(code, "ERR_RESERVED_KEY") == 0) return 2;
+    return 1;
+}
+
+static const char *message_for_code(const char *code) {
+    if (strcmp(code, "ERR_HISTORY_PRUNED") == 0) return "Requested revision predates the retained window";
+    if (strcmp(code, "ERR_PINNED") == 0) return "Retention would remove other branches or snapshots";
+    if (strcmp(code, "ERR_CONFLICT") == 0) return "Resolve the listed keys before merging";
+    if (strcmp(code, "ERR_AMBIGUOUS_BASE") == 0) return "Choose one of the common ancestors with --base";
+    if (strcmp(code, "ERR_HEAD_CHANGED") == 0) return "The selected branch has advanced";
+    if (strcmp(code, "ERR_MEMORY_DISABLED") == 0) return "Use init DB --memory or compact DB --output NEW_DB --memory";
+    if (strcmp(code, "ERR_INVALID_TEXT") == 0) return "Expected valid UTF-8 text";
+    if (strcmp(code, "ERR_RESERVED_KEY") == 0) return "Existing history uses a reserved memory key";
+    if (strcmp(code, "ERR_INVALID_ID") == 0) return "Expected a nonempty ID without NUL, CR or LF";
+    if (strcmp(code, "ERR_INVALID_JSON") == 0) return "Expected a valid UTF-8 JSON object with supported numbers";
+    if (strcmp(code, "ERR_DUPLICATE_KEY") == 0) return "Repeated JSON object key";
+    if (strcmp(code, "ERR_LIMIT_EXCEEDED") == 0) return "Input exceeds a size, nesting or number limit";
+    if (strcmp(code, "ERR_INVALID_ARG") == 0) return "Invalid arguments. Run cplusdb --help";
+    if (strcmp(code, "ERR_ALREADY_EXISTS") == 0) return "Destination already exists";
+    if (strcmp(code, "ERR_NOT_FOUND") == 0) return "No live document at this revision";
+    if (strcmp(code, "ERR_REV_OUT_OF_RANGE") == 0) return "Revision is newer than the database";
+    if (strcmp(code, "ERR_CORRUPT") == 0) return "Invalid database or damaged record";
+    if (strcmp(code, "ERR_TORN_TAIL") == 0) return "Incomplete last record";
+    if (strcmp(code, "ERR_IO") == 0) return "File, lock, sync or stream operation failed";
+    return "Internal error";
+}
+
+static void print_diagnostic(int with_line, long line, long imported) {
+    const char *code = g_code ? g_code : "ERR_INTERNAL";
+    fprintf(stderr, "{\"error\":{\"code\":\"%s\",\"message\":\"%s\"", code, message_for_code(code));
+    if (with_line && line != 0) fprintf(stderr, ",\"line\":%ld,\"imported\":%ld", line, imported);
+    if (g_details[0]) fprintf(stderr, "%s", g_details);
+    fprintf(stderr, "}}\n");
+}
 
 /* ------------------------------------------------------------------ */
 /* text buffers: arena-backed CTL string<arena>                       */
@@ -60,8 +135,15 @@ static void sb_addint(string<arena> *s, long v) {
     snprintf(tmp, sizeof(tmp), "%ld", v);
     s->append(tmp);
 }
-
-/* escaping for the line-oriented record log: no whitespace inside a field */
+static void sb_add_double(string<arena> *s, double v) {
+    char tmp[64];
+    snprintf(tmp, sizeof(tmp), "%.10g", v);
+    s->append(tmp);
+}
+static void sb_out(string<arena> *s) {
+    write_all(stdout, s->c_str(), (size_t)s->length());
+}
+/* escape for the line-oriented record log: no whitespace inside a field */
 static void str_escape(string<arena> *s, const char *p, int len) {
     static const char *hex = "0123456789ABCDEF";
     for (int i = 0; i < len; i++) {
@@ -73,30 +155,671 @@ static void str_escape(string<arena> *s, const char *p, int len) {
         } else sb_addc(s, (char)c);
     }
 }
+static void sb_add_esc(string<arena> *s, const char *p, int len) { str_escape(s, p, len); }
+static void sb_add_escs(string<arena> *s, const char *p) { str_escape(s, p, (int)strlen(p)); }
 
-static void str_eadd(string<arena> *s, const char *cstr) { str_escape(s, cstr, (int)strlen(cstr)); }
+/* JSON string quoting */
+static void sb_json_quote(string<arena> *s, const char *p, int len) {
+    static const char *hex = "0123456789abcdef";
+    sb_addc(s, '"');
+    for (int i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)p[i];
+        if (c == '"') sb_adds(s, "\\\"");
+        else if (c == '\\') sb_adds(s, "\\\\");
+        else if (c == '\n') sb_adds(s, "\\n");
+        else if (c == '\r') sb_adds(s, "\\r");
+        else if (c == '\t') sb_adds(s, "\\t");
+        else if (c == '\b') sb_adds(s, "\\b");
+        else if (c == '\f') sb_adds(s, "\\f");
+        else if (c < 0x20 || c == 0x7f) {
+            sb_adds(s, "\\u00");
+            sb_addc(s, hex[(c >> 4) & 15]);
+            sb_addc(s, hex[c & 15]);
+        } else sb_addc(s, (char)c);
+    }
+    sb_addc(s, '"');
+}
+static void sb_json_quote_cstr(string<arena> *s, const char *p) { sb_json_quote(s, p, (int)strlen(p)); }
+
+/* ------------------------------------------------------------------ */
+/* base64                                                              */
+/* ------------------------------------------------------------------ */
+
+static void sb_base64(string<arena> *s, const char *p, int len) {
+    static const char *tbl = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    int i = 0;
+    while (i + 2 < len) {
+        unsigned int v = ((unsigned char)p[i] << 16) | ((unsigned char)p[i + 1] << 8) | (unsigned char)p[i + 2];
+        sb_addc(s, tbl[(v >> 18) & 63]);
+        sb_addc(s, tbl[(v >> 12) & 63]);
+        sb_addc(s, tbl[(v >> 6) & 63]);
+        sb_addc(s, tbl[v & 63]);
+        i += 3;
+    }
+    if (i < len) {
+        unsigned int v = (unsigned char)p[i] << 16;
+        int have = 1;
+        if (i + 1 < len) { v |= (unsigned char)p[i + 1] << 8; have = 2; }
+        sb_addc(s, tbl[(v >> 18) & 63]);
+        sb_addc(s, tbl[(v >> 12) & 63]);
+        if (have == 2) sb_addc(s, tbl[(v >> 6) & 63]); else sb_addc(s, '=');
+        sb_addc(s, '=');
+    }
+}
+
+static int b64val(char c) {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+}
+
+static int base64_decode(const char *p, int len, char **out, int *outlen) {
+    char *buf = (char *)malloc((size_t)(len / 4 + 2) * 3 + 4);
+    if (!buf) return 0;
+    int n = 0, i = 0;
+    if (len % 4 != 0) { free(buf); return 0; }
+    while (i < len) {
+        int a = b64val(p[i]), b = b64val(p[i + 1]);
+        int c = p[i + 2] == '=' ? -2 : b64val(p[i + 2]);
+        int d = p[i + 3] == '=' ? -2 : b64val(p[i + 3]);
+        if (a < 0 || b < 0) { free(buf); return 0; }
+        if (c == -2 && d != -2) { free(buf); return 0; }
+        if (c != -2 && c < 0) { free(buf); return 0; }
+        if (d != -2 && d < 0) { free(buf); return 0; }
+        buf[n++] = (char)((a << 2) | (b >> 4));
+        if (c != -2) buf[n++] = (char)(((b & 15) << 4) | (c >> 2));
+        if (d != -2 && c != -2) buf[n++] = (char)(((c & 3) << 6) | d);
+        i += 4;
+    }
+    *out = buf;
+    *outlen = n;
+    return 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* utf-8 + ids/names                                                   */
+/* ------------------------------------------------------------------ */
+
+static int utf8_valid(const char *s, int len) {
+    const unsigned char *p = (const unsigned char *)s;
+    int i = 0;
+    while (i < len) {
+        unsigned char c = p[i];
+        if (c < 0x80) { i++; continue; }
+        int n;
+        unsigned int cp;
+        if ((c & 0xE0) == 0xC0) { n = 2; cp = c & 0x1F; }
+        else if ((c & 0xF0) == 0xE0) { n = 3; cp = c & 0x0F; }
+        else if ((c & 0xF8) == 0xF0) { n = 4; cp = c & 0x07; }
+        else return 0;
+        if (i + n > len) return 0;
+        for (int k = 1; k < n; k++) {
+            if ((p[i + k] & 0xC0) != 0x80) return 0;
+            cp = (cp << 6) | (p[i + k] & 0x3F);
+        }
+        if (n == 2 && cp < 0x80) return 0;
+        if (n == 3 && (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF))) return 0;
+        if (n == 4 && (cp < 0x10000 || cp > 0x10FFFF)) return 0;
+        i += n;
+    }
+    return 1;
+}
+
+static int check_id(const char *id) {
+    int len = (int)strlen(id);
+    if (len < 1 || len > 256) return set_err("ERR_INVALID_ID");
+    for (int i = 0; i < len; i++) {
+        if (id[i] == 0 || id[i] == '\r' || id[i] == '\n') return set_err("ERR_INVALID_ID");
+    }
+    if (!utf8_valid(id, len)) return set_err("ERR_INVALID_ID");
+    return 0;
+}
+
+static int valid_name(const char *name) {
+    int len = (int)strlen(name);
+    if (len < 1 || len > 96) return 0;
+    for (int i = 0; i < len; i++) {
+        if (name[i] == 0 || name[i] == '\r' || name[i] == '\n' || name[i] == ':') return 0;
+    }
+    if (!utf8_valid(name, len)) return 0;
+    return 1;
+}
+
+static int parse_u64_strict(const char *s, long *out, int allow_zero) {
+    int len = (int)strlen(s);
+    if (len == 0 || len > 18) return 0;
+    long v = 0;
+    for (int i = 0; i < len; i++) {
+        if (s[i] < '0' || s[i] > '9') return 0;
+        v = v * 10 + (s[i] - '0');
+    }
+    if (!allow_zero && v == 0) return 0;
+    *out = v;
+    return 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* JSON validation, decoding, splitting                                */
+/* ------------------------------------------------------------------ */
+
+typedef struct Jp { const char *p; int len; int pos; int err; int depth; } Jp;
+
+static int hexval(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static void jp_ws(Jp *j) {
+    while (j->pos < j->len) {
+        char c = j->p[j->pos];
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') j->pos++;
+        else break;
+    }
+}
+
+/* returns 0 ok, 1 invalid string */
+static int jp_string(Jp *j) {
+    if (j->pos >= j->len || j->p[j->pos] != '"') return 1;
+    j->pos++;
+    while (j->pos < j->len) {
+        unsigned char c = (unsigned char)j->p[j->pos];
+        if (c == '"') { j->pos++; return 0; }
+        if (c == '\\') {
+            j->pos++;
+            if (j->pos >= j->len) return 1;
+            char e = j->p[j->pos++];
+            if (e == 'u') {
+                if (j->pos + 4 > j->len) return 1;
+                int cp = 0;
+                for (int k = 0; k < 4; k++) {
+                    int hv = hexval(j->p[j->pos + k]);
+                    if (hv < 0) return 1;
+                    cp = cp * 16 + hv;
+                }
+                j->pos += 4;
+                if (cp >= 0xD800 && cp <= 0xDBFF) {
+                    if (j->pos + 6 > j->len || j->p[j->pos] != '\\' || j->p[j->pos + 1] != 'u') return 1;
+                    int lo = 0;
+                    for (int k = 0; k < 4; k++) {
+                        int hv = hexval(j->p[j->pos + 2 + k]);
+                        if (hv < 0) return 1;
+                        lo = lo * 16 + hv;
+                    }
+                    if (lo < 0xDC00 || lo > 0xDFFF) return 1;
+                    j->pos += 6;
+                } else if (cp >= 0xDC00 && cp <= 0xDFFF) return 1;
+            } else if (e != '"' && e != '\\' && e != '/' && e != 'b' && e != 'f' && e != 'n' && e != 'r' && e != 't') {
+                return 1;
+            }
+            continue;
+        }
+        if (c < 0x20) return 1;
+        if (c < 0x80) { j->pos++; continue; }
+        int n;
+        unsigned int cp;
+        if ((c & 0xE0) == 0xC0) { n = 2; cp = c & 0x1F; }
+        else if ((c & 0xF0) == 0xE0) { n = 3; cp = c & 0x0F; }
+        else if ((c & 0xF8) == 0xF0) { n = 4; cp = c & 0x07; }
+        else return 1;
+        if (j->pos + n > j->len) return 1;
+        for (int k = 1; k < n; k++) {
+            unsigned char cc = (unsigned char)j->p[j->pos + k];
+            if ((cc & 0xC0) != 0x80) return 1;
+            cp = (cp << 6) | (cc & 0x3F);
+        }
+        if (n == 2 && cp < 0x80) return 1;
+        if (n == 3 && (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF))) return 1;
+        if (n == 4 && (cp < 0x10000 || cp > 0x10FFFF)) return 1;
+        j->pos += n;
+    }
+    return 1;
+}
+
+static int jp_number(Jp *j) {
+    int start = j->pos;
+    int p = j->pos;
+    if (p < j->len && j->p[p] == '-') p++;
+    if (p >= j->len) return 1;
+    if (j->p[p] == '0') p++;
+    else if (j->p[p] >= '1' && j->p[p] <= '9') {
+        p++;
+        while (p < j->len && j->p[p] >= '0' && j->p[p] <= '9') p++;
+    } else return 1;
+    if (p < j->len && j->p[p] == '.') {
+        p++;
+        if (p >= j->len || j->p[p] < '0' || j->p[p] > '9') return 1;
+        while (p < j->len && j->p[p] >= '0' && j->p[p] <= '9') p++;
+    }
+    if (p < j->len && (j->p[p] == 'e' || j->p[p] == 'E')) {
+        p++;
+        if (p < j->len && (j->p[p] == '+' || j->p[p] == '-')) p++;
+        if (p >= j->len || j->p[p] < '0' || j->p[p] > '9') return 1;
+        while (p < j->len && j->p[p] >= '0' && j->p[p] <= '9') p++;
+    }
+    int nlen = p - start;
+    if (nlen > 128) { j->err = 3; return 3; }
+    char tmp[160];
+    memcpy(tmp, j->p + start, (size_t)nlen);
+    tmp[nlen] = 0;
+    errno = 0;
+    char *endp = nullptr;
+    double dv = strtod(tmp, &endp);
+    if (!isfinite(dv) || errno == ERANGE) { j->err = 1; return 1; }
+    j->pos = p;
+    return 0;
+}
+
+static int jp_literal(Jp *j, const char *lit) {
+    int n = (int)strlen(lit);
+    if (j->pos + n > j->len) return 1;
+    if (memcmp(j->p + j->pos, lit, (size_t)n) != 0) return 1;
+    j->pos += n;
+    return 0;
+}
+
+static char *js_decode_token(const char *p, int len, int *outlen);
+
+static int jp_value(Jp *j) {
+    jp_ws(j);
+    if (j->pos >= j->len) return 1;
+    char c = j->p[j->pos];
+    if (c == '{') {
+        j->depth++;
+        if (j->depth > 64) { j->err = 3; return 3; }
+        j->pos++;
+        jp_ws(j);
+        if (j->pos < j->len && j->p[j->pos] == '}') { j->pos++; j->depth--; return 0; }
+        int cap = 8;
+        char **names = (char **)malloc(sizeof(char *) * (size_t)cap);
+        int nn = 0;
+        int bad = 0;
+        for (;;) {
+            jp_ws(j);
+            if (j->pos >= j->len || j->p[j->pos] != '"') { bad = 1; break; }
+            int ks = j->pos;
+            if (jp_string(j)) { bad = 1; break; }
+            int nlen = 0;
+            char *nm = js_decode_token(j->p + ks, j->pos - ks, &nlen);
+            if (!nm) { bad = 1; break; }
+            int dup = 0;
+            for (int k = 0; k < nn; k++) {
+                if (strcmp(names[k], nm) == 0) { dup = 1; break; }
+            }
+            if (dup) {
+                free(nm);
+                for (int q = 0; q < nn; q++) free(names[q]);
+                free(names);
+                j->depth--;
+                return 2;
+            }
+            if (nn == cap) {
+                int ncap = cap * 2;
+                char **grown = (char **)realloc(names, sizeof(char *) * (size_t)ncap);
+                if (!grown) { free(nm); bad = 1; break; }
+                names = grown;
+                cap = ncap;
+            }
+            names[nn++] = nm;
+            jp_ws(j);
+            if (j->pos >= j->len || j->p[j->pos] != ':') { bad = 1; break; }
+            j->pos++;
+            int r = jp_value(j);
+            if (r) {
+                for (int q = 0; q < nn; q++) free(names[q]);
+                free(names);
+                j->depth--;
+                return r;
+            }
+            jp_ws(j);
+            if (j->pos < j->len && j->p[j->pos] == ',') { j->pos++; continue; }
+            if (j->pos < j->len && j->p[j->pos] == '}') { j->pos++; break; }
+            bad = 1;
+            break;
+        }
+        for (int q = 0; q < nn; q++) free(names[q]);
+        free(names);
+        j->depth--;
+        return bad ? 1 : 0;
+    }
+    if (c == '[') {
+        j->depth++;
+        if (j->depth > 64) { j->err = 3; return 3; }
+        j->pos++;
+        jp_ws(j);
+        if (j->pos < j->len && j->p[j->pos] == ']') { j->pos++; j->depth--; return 0; }
+        for (;;) {
+            int r = jp_value(j);
+            if (r) { j->depth--; return r; }
+            jp_ws(j);
+            if (j->pos < j->len && j->p[j->pos] == ',') { j->pos++; continue; }
+            if (j->pos < j->len && j->p[j->pos] == ']') { j->pos++; break; }
+            j->depth--;
+            return 1;
+        }
+        j->depth--;
+        return 0;
+    }
+    if (c == '"') return jp_string(j);
+    if (c == '-' || (c >= '0' && c <= '9')) return jp_number(j);
+    if (c == 't') return jp_literal(j, "true");
+    if (c == 'f') return jp_literal(j, "false");
+    if (c == 'n') return jp_literal(j, "null");
+    return 1;
+}
+
+/* 0 ok; 1 invalid json; 2 duplicate key; 3 limit exceeded */
+static int js_validate(const char *p, int len) {
+    if (len > MAX_DOC) return 3;
+    Jp j;
+    j.p = p; j.len = len; j.pos = 0; j.err = 0; j.depth = 0;
+    jp_ws(&j);
+    if (j.pos >= j.len || j.p[j.pos] != '{') return 1;
+    int r = jp_value(&j);
+    if (r) return r;
+    jp_ws(&j);
+    if (j.pos != j.len) return 1;
+    return 0;
+}
+
+static const char *json_err_code(int v) {
+    if (v == 2) return "ERR_DUPLICATE_KEY";
+    if (v == 3) return "ERR_LIMIT_EXCEEDED";
+    return "ERR_INVALID_JSON";
+}
+
+static void sb_add_cp(string<arena> *s, unsigned int cp) {
+    if (cp < 0x80) sb_addc(s, (char)cp);
+    else if (cp < 0x800) {
+        sb_addc(s, (char)(0xC0 | (cp >> 6)));
+        sb_addc(s, (char)(0x80 | (cp & 0x3F)));
+    } else if (cp < 0x10000) {
+        sb_addc(s, (char)(0xE0 | (cp >> 12)));
+        sb_addc(s, (char)(0x80 | ((cp >> 6) & 0x3F)));
+        sb_addc(s, (char)(0x80 | (cp & 0x3F)));
+    } else {
+        sb_addc(s, (char)(0xF0 | (cp >> 18)));
+        sb_addc(s, (char)(0x80 | ((cp >> 12) & 0x3F)));
+        sb_addc(s, (char)(0x80 | ((cp >> 6) & 0x3F)));
+        sb_addc(s, (char)(0x80 | (cp & 0x3F)));
+    }
+}
+
+/* decode a JSON string token p[0..len) including its quotes into a
+   NUL-terminated heap buffer; *outlen receives the byte length */
+static char *js_decode_token(const char *p, int len, int *outlen) {
+    if (len < 2 || p[0] != '"' || p[len - 1] != '"') return nullptr;
+    char *buf = (char *)malloc((size_t)len + 8);
+    if (!buf) return nullptr;
+    int n = 0;
+    int i = 1;
+    while (i < len - 1) {
+        unsigned char c = (unsigned char)p[i];
+        if (c == '\\' && i + 1 < len - 1) {
+            char e = p[i + 1];
+            i += 2;
+            if (e == '"') buf[n++] = '"';
+            else if (e == '\\') buf[n++] = '\\';
+            else if (e == '/') buf[n++] = '/';
+            else if (e == 'b') buf[n++] = '\b';
+            else if (e == 'f') buf[n++] = '\f';
+            else if (e == 'n') buf[n++] = '\n';
+            else if (e == 'r') buf[n++] = '\r';
+            else if (e == 't') buf[n++] = '\t';
+            else if (e == 'u' && i + 4 <= len - 1) {
+                int cp = 0;
+                for (int k = 0; k < 4; k++) {
+                    int hv = hexval(p[i + k]);
+                    cp = cp * 16 + (hv < 0 ? 0 : hv);
+                }
+                i += 4;
+                if (cp >= 0xD800 && cp <= 0xDBFF && i + 6 <= len - 1 && p[i] == '\\' && p[i + 1] == 'u') {
+                    int lo = 0;
+                    for (int k = 0; k < 4; k++) {
+                        int hv = hexval(p[i + 2 + k]);
+                        lo = lo * 16 + (hv < 0 ? 0 : hv);
+                    }
+                    if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                        cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                        i += 6;
+                    }
+                }
+                if (cp >= 0xD800 && cp <= 0xDFFF) cp = 0xFFFD;
+                if (cp == 0) { buf[n++] = 0; }
+                else {
+                    string<arena> tmp = "";
+                    sb_add_cp(&tmp, (unsigned int)cp);
+                    for (int k = 0; k < (int)tmp.length(); k++) buf[n++] = tmp.c_str()[k];
+                    tmp.drop();
+                }
+            } else {
+                buf[n++] = e;
+            }
+            continue;
+        }
+        buf[n++] = (char)c;
+        i++;
+    }
+    buf[n] = 0;
+    if (outlen) *outlen = n;
+    return buf;
+}
+
+/* split a validated top-level JSON object into fields (decoded name + raw
+   value span) in source order */
+static void json_split_object(const char *p, int len, vector<JField, arena> *out) {
+    Jp j;
+    j.p = p; j.len = len; j.pos = 0; j.err = 0; j.depth = 0;
+    jp_ws(&j);
+    if (j.pos >= j.len || j.p[j.pos] != '{') return;
+    j.pos++;
+    jp_ws(&j);
+    if (j.pos < j.len && j.p[j.pos] == '}') return;
+    for (;;) {
+        jp_ws(&j);
+        if (j.pos >= j.len || j.p[j.pos] != '"') return;
+        int ks = j.pos;
+        if (jp_string(&j)) return;
+        int nlen = 0;
+        char *nm = js_decode_token(j.p + ks, j.pos - ks, &nlen);
+        if (!nm) return;
+        jp_ws(&j);
+        if (j.pos >= j.len || j.p[j.pos] != ':') { free(nm); return; }
+        j.pos++;
+        jp_ws(&j);
+        int vs = j.pos;
+        if (jp_value(&j)) { free(nm); return; }
+        int ve = j.pos;
+        JField f;
+        f.name = nm;
+        f.raw = p + vs;
+        f.raw_len = ve - vs;
+        out->push(f);
+        jp_ws(&j);
+        if (j.pos < j.len && j.p[j.pos] == ',') { j.pos++; continue; }
+        if (j.pos < j.len && j.p[j.pos] == '}') break;
+        break;
+    }
+}
+
+static void jfield_get(vector<JField, arena> *v, const char *name, const char **raw, int *raw_len) {
+    for (int i = 0; i < (int)v->length(); i++) {
+        JField f = v->at((size_t)i);
+        if (strcmp(f.name, name) == 0) { *raw = f.raw; *raw_len = f.raw_len; return; }
+    }
+    *raw = "";
+    *raw_len = 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* tokenizer (BM25 text search)                                        */
+/* ------------------------------------------------------------------ */
+
+typedef struct Tok { char *w; int n; } Tok;
+typedef struct TokList { Tok *items; int n, cap; } TokList;
+
+static int is_tok_char(unsigned char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c >= 0x80;
+}
+
+static void toklist_add(TokList *l, const char *w, int len) {
+    char *t = (char *)malloc((size_t)len + 16);
+    if (!t) return;
+    for (int i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)w[i];
+        if (c >= 'A' && c <= 'Z') c = (unsigned char)(c - 'A' + 'a');
+        t[i] = (char)c;
+    }
+    t[len] = 0;
+    for (int i = 0; i < l->n; i++) {
+        if (strcmp(l->items[i].w, t) == 0) { l->items[i].n++; free(t); return; }
+    }
+    if (l->n == l->cap) {
+        int ncap = l->cap ? l->cap * 2 : 16;
+        Tok *grown = (Tok *)realloc(l->items, sizeof(Tok) * (size_t)ncap);
+        if (!grown) { free(t); return; }
+        l->items = grown;
+        l->cap = ncap;
+    }
+    l->items[l->n].w = t;
+    l->items[l->n].n = 1;
+    l->n++;
+}
+
+static void tokenize_bytes(TokList *l, const char *s, int len) {
+    int i = 0;
+    while (i < len) {
+        unsigned char c = (unsigned char)s[i];
+        if (is_tok_char(c)) {
+            int st = i;
+            while (i < len && is_tok_char((unsigned char)s[i])) i++;
+            toklist_add(l, s + st, i - st);
+        } else i++;
+    }
+}
+
+static void toklist_free(TokList *l) {
+    for (int i = 0; i < l->n; i++) free(l->items[i].w);
+    free(l->items);
+    l->items = (Tok *)0;
+    l->n = 0;
+    l->cap = 0;
+}
+
+typedef struct JW { const char *p; int len; int pos; TokList *out; } JW;
+
+static void jw_ws(JW *j) {
+    while (j->pos < j->len) {
+        char c = j->p[j->pos];
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') j->pos++;
+        else break;
+    }
+}
+
+static void jw_skip_string(JW *j) {
+    if (j->pos >= j->len || j->p[j->pos] != '"') return;
+    j->pos++;
+    while (j->pos < j->len) {
+        char c = j->p[j->pos];
+        if (c == '\\') { j->pos += 2; continue; }
+        if (c == '"') { j->pos++; return; }
+        j->pos++;
+    }
+}
+
+static void jw_value(JW *j);
+
+static void jw_string_value(JW *j) {
+    int st = j->pos;
+    jw_skip_string(j);
+    int dlen = 0;
+    char *dec = js_decode_token(j->p + st, j->pos - st, &dlen);
+    if (dec) {
+        tokenize_bytes(j->out, dec, dlen);
+        free(dec);
+    }
+}
+
+static void jw_value(JW *j) {
+    jw_ws(j);
+    if (j->pos >= j->len) return;
+    char c = j->p[j->pos];
+    if (c == '"') { jw_string_value(j); return; }
+    if (c == '{') {
+        j->pos++;
+        jw_ws(j);
+        if (j->pos < j->len && j->p[j->pos] == '}') { j->pos++; return; }
+        for (;;) {
+            jw_ws(j);
+            if (j->pos >= j->len || j->p[j->pos] != '"') return;
+            jw_skip_string(j);
+            jw_ws(j);
+            if (j->pos >= j->len || j->p[j->pos] != ':') return;
+            j->pos++;
+            jw_value(j);
+            jw_ws(j);
+            if (j->pos < j->len && j->p[j->pos] == ',') { j->pos++; continue; }
+            if (j->pos < j->len && j->p[j->pos] == '}') { j->pos++; return; }
+            return;
+        }
+    }
+    if (c == '[') {
+        j->pos++;
+        jw_ws(j);
+        if (j->pos < j->len && j->p[j->pos] == ']') { j->pos++; return; }
+        for (;;) {
+            jw_value(j);
+            jw_ws(j);
+            if (j->pos < j->len && j->p[j->pos] == ',') { j->pos++; continue; }
+            if (j->pos < j->len && j->p[j->pos] == ']') { j->pos++; return; }
+            return;
+        }
+    }
+    while (j->pos < j->len) {
+        char d = j->p[j->pos];
+        if (d == ',' || d == '}' || d == ']' || d == ' ' || d == '\t' || d == '\n' || d == '\r') break;
+        j->pos++;
+    }
+}
+
+static void json_string_tokens(const char *p, int len, TokList *out) {
+    JW j;
+    j.p = p; j.len = len; j.pos = 0; j.out = out;
+    jw_value(&j);
+}
 
 /* ------------------------------------------------------------------ */
 /* model                                                               */
 /* ------------------------------------------------------------------ */
 
-/* the database: every string in the model is owned by the stdlib_arena and
-   the tables are CTL vectors of arena-allocated records (stable addresses) */
 class Db {
     stdlib_arena mem;
     vector<Blob*, arena> blobs;
+    vector<Rev*, arena> revs;
     vector<Commit*, arena> commits;
     vector<Ref*, arena> refs;
-    vector<Stage*, arena> stage;
-    char path[512];
-    char head[128];
+    vector<char*, arena> name_pool;
+    char path[1024];
+    char active[128];
+    long gen;
+    long latest_rev;
+    long floor;
+    char write_branch[128];
     int in_shell;
     int ready;
 
     Db(void) {
         error e = error();
         this->path[0] = 0;
-        snprintf(this->head, sizeof(this->head), "main");
+        snprintf(this->active, sizeof(this->active), "main");
+        snprintf(this->write_branch, sizeof(this->write_branch), "main");
+        this->gen = 0;
+        this->latest_rev = 0;
+        this->floor = 0;
         this->in_shell = 0;
         this->ready = 0;
         if (stdlib_arena_init(&this->mem, DB_ARENA_BYTES, &e) == STDLIB_OK) this->ready = 1;
@@ -107,7 +830,7 @@ class Db {
     char *alloc(size_t n) {
         error e = error();
         char *p = (char *)stdlib_arena_alloc(&this->mem, n, 8, &e);
-        if (p == nullptr) { fprintf(stderr, "cplusdb: out of memory\n"); exit(2); }
+        if (p == nullptr) { fprintf(stderr, "cplusdb: out of memory\n"); exit(1); }
         return p;
     }
 
@@ -121,39 +844,44 @@ class Db {
     char *dup(const char *s) { return this->dupn(s, (int)strlen(s)); }
 
     int nblobs(void) { return (int)this->blobs.length(); }
+    int nrevs(void) { return (int)this->revs.length(); }
     int ncommits(void) { return (int)this->commits.length(); }
     int nrefs(void) { return (int)this->refs.length(); }
-    int nstage(void) { return (int)this->stage.length(); }
 
     Blob *blob_at(int i) { return this->blobs.at((size_t)i); }
+    Rev *rev_at(int i) { return this->revs.at((size_t)i); }
     Commit *commit_at(int i) { return this->commits.at((size_t)i); }
     Ref *ref_at(int i) { return this->refs.at((size_t)i); }
-    Stage *stage_at(int i) { return this->stage.at((size_t)i); }
+
+    long *gen_ptr(void) { return &this->gen; }
+    long *latest_ptr(void) { return &this->latest_rev; }
+    long *floor_ptr(void) { return &this->floor; }
+    long get_gen(void) { return this->gen; }
+    long get_latest(void) { return this->latest_rev; }
+    long get_floor(void) { return this->floor; }
+    const char *get_path(void) { return this->path; }
+    const char *get_active(void) { return this->active; }
+    const char *get_write_branch(void) { return this->write_branch; }
+    void set_path(const char *p) { snprintf(this->path, sizeof(this->path), "%s", p); }
+    void set_active(const char *p) { snprintf(this->active, sizeof(this->active), "%s", p); }
+    void set_write_branch(const char *p) { snprintf(this->write_branch, sizeof(this->write_branch), "%s", p); }
+    void set_gen(long g) { this->gen = g; }
+    void set_latest(long g) { this->latest_rev = g; }
+    void set_floor(long g) { this->floor = g; }
 
     void drop(void) {
         this->blobs.drop();
+        this->revs.drop();
         this->commits.drop();
         this->refs.drop();
-        this->stage.drop();
+        this->name_pool.drop();
         error e = error();
         stdlib_arena_destroy(&this->mem, &e);
     }
 };
 
-static const char *g_prog = "cplusdb";
-
-static int fail(const char *fmt, ...) {
-    va_list ap;
-    fprintf(stderr, "%s: ", g_prog);
-    va_start(ap, fmt);
-    vfprintf(stderr, fmt, ap);
-    va_end(ap);
-    fputc('\n', stderr);
-    return 1;
-}
-
 /* ------------------------------------------------------------------ */
-/* hashing + tree helpers                                              */
+/* hashing + lookup helpers                                            */
 /* ------------------------------------------------------------------ */
 
 static void hash_hex(const char *data, int len, char out[SHA_LEN + 1]) {
@@ -175,88 +903,94 @@ static int blob_find(Db *db, const char *sha) {
     return -1;
 }
 
-static Blob *blob_new(Db *db) {
+static Blob *blob_add(Db *db, const char *sha, char kind, const char *data, int len) {
     Blob *b = (Blob *)db->alloc(sizeof(Blob));
     memset(b, 0, sizeof(Blob));
+    memcpy(b->sha, sha, SHA_LEN + 1);
+    b->kind = kind;
+    b->data = db->dupn(data, len);
+    b->len = len;
     db->blobs.push(b);
     return b;
 }
 
-static const char *blob_intern(Db *db, const char *data, int len, char out[SHA_LEN + 1], CPLUS_NULLABLE int *is_new) {
-    hash_hex(data, len, out);
+static const char *blob_intern(Db *db, char kind, const char *data, int len, char out[SHA_LEN + 1]) {
+    char *tmp = (char *)malloc((size_t)len + 8);
+    int n = len + 1;
+    tmp[0] = kind;
+    if (len) memcpy(tmp + 1, data, (size_t)len);
+    hash_hex(tmp, n, out);
+    free(tmp);
     int idx = blob_find(db, out);
-    if (idx >= 0) {
-        if (is_new) *is_new = 0;
-        Blob *old = db->blob_at(idx);
-        return old->sha;
-    }
-    Blob *b = blob_new(db);
-    memcpy(b->sha, out, SHA_LEN + 1);
-    b->data = db->dupn(data, len);
-    b->len = len;
-    if (is_new) *is_new = 1;
+    if (idx >= 0) return db->blob_at(idx)->sha;
+    Blob *b = blob_add(db, out, kind, data, len);
     return b->sha;
 }
 
-static int commit_find(Db *db, const char *sha) {
-    for (int i = 0; i < db->ncommits(); i++) {
-        Commit *c = db->commit_at(i);
-        if (strcmp(c->sha, sha) == 0) return i;
-    }
-    /* allow an unambiguous prefix */
-    int found = -1, n = 0;
-    size_t plen = strlen(sha);
-    for (int i = 0; i < db->ncommits(); i++) {
-        Commit *c = db->commit_at(i);
-        if (strncmp(c->sha, sha, plen) == 0) { found = i; n++; }
-    }
-    return n == 1 ? found : -1;
+static Blob *blob_by_sha(Db *db, const char *sha) {
+    int i = blob_find(db, sha);
+    return i >= 0 ? db->blob_at(i) : nullptr;
 }
 
-static int ref_find(Db *db, const char *name) {
-    for (int i = 0; i < db->nrefs(); i++) {
-        Ref *r = db->ref_at(i);
-        if (strcmp(r->name, name) == 0) return i;
+static Rev *rev_by_num(Db *db, long num) {
+    for (int i = 0; i < db->nrevs(); i++) {
+        Rev *r = db->rev_at(i);
+        if (r->rev == num) return r;
     }
-    return -1;
-}
-
-static void ref_set(Db *db, const char *name, CPLUS_NULLABLE const char *sha) {
-    int i = ref_find(db, name);
-    if (i < 0) {
-        Ref *r = (Ref *)db->alloc(sizeof(Ref));
-        memset(r, 0, sizeof(Ref));
-        r->name = db->dup(name);
-        if (sha) memcpy(r->sha, sha, SHA_LEN + 1); else r->sha[0] = 0;
-        db->refs.push(r);
-        return;
-    }
-    Ref *r = db->ref_at(i);
-    if (sha) memcpy(r->sha, sha, SHA_LEN + 1); else r->sha[0] = 0;
-}
-
-static int head_idx(Db *db) { return ref_find(db, db->head); }
-
-static CPLUS_NULLABLE Commit *head_commit(Db *db) {
-    int i = head_idx(db);
-    if (i < 0) return nullptr;
-    Ref *r = db->ref_at(i);
-    if (r->sha[0] == 0) return nullptr;
-    int ci = commit_find(db, r->sha);
-    return ci >= 0 ? db->commit_at(ci) : nullptr;
-}
-
-static CPLUS_NULLABLE const char *tree_get(Db *db, CPLUS_NULLABLE Commit *c, const char *key) {
-    (void)db;
-    if (!c) return nullptr;
-    for (int i = 0; i < c->nent; i++)
-        if (strcmp(c->ent[i].key, key) == 0) return c->ent[i].blob;
     return nullptr;
 }
 
-static void tree_put(Db *db, Commit *c, const char *key, const char *blob) {
+static Commit *commit_by_gen(Db *db, long gen) {
+    if (gen == 0) return nullptr;
+    for (int i = 0; i < db->ncommits(); i++) {
+        Commit *c = db->commit_at(i);
+        if (c->gen == gen) return c;
+    }
+    return nullptr;
+}
+
+static Ref *ref_find(Db *db, char type, const char *name) {
+    for (int i = 0; i < db->nrefs(); i++) {
+        Ref *r = db->ref_at(i);
+        if (r->type == type && strcmp(r->name, name) == 0) return r;
+    }
+    return nullptr;
+}
+
+static void ref_set(Db *db, char type, const char *name, long gen) {
+    Ref *r = ref_find(db, type, name);
+    if (!r) {
+        r = (Ref *)db->alloc(sizeof(Ref));
+        r->type = type;
+        r->name = db->dup(name);
+        r->gen = gen;
+        db->refs.push(r);
+        return;
+    }
+    r->gen = gen;
+}
+
+static void ref_remove(Db *db, char type, const char *name) {
+    for (int i = 0; i < db->nrefs(); i++) {
+        Ref *r = db->ref_at(i);
+        if (r->type == type && strcmp(r->name, name) == 0) {
+            db->refs.erase((size_t)i);
+            return;
+        }
+    }
+}
+
+static Rev *tree_get(Db *db, Commit *c, const char *key) {
+    (void)db;
+    if (!c) return nullptr;
+    for (int i = 0; i < c->nent; i++)
+        if (strcmp(c->ent[i].key, key) == 0) return rev_by_num(db, c->ent[i].rev);
+    return nullptr;
+}
+
+static void tree_put(Db *db, Commit *c, const char *key, long rev) {
     for (int i = 0; i < c->nent; i++) {
-        if (strcmp(c->ent[i].key, key) == 0) { memcpy(c->ent[i].blob, blob, SHA_LEN + 1); return; }
+        if (strcmp(c->ent[i].key, key) == 0) { c->ent[i].rev = rev; return; }
     }
     if (c->nent == c->cent) {
         int nc = c->cent ? c->cent * 2 : 8;
@@ -266,7 +1000,7 @@ static void tree_put(Db *db, Commit *c, const char *key, const char *blob) {
         c->cent = nc;
     }
     c->ent[c->nent].key = db->dup(key);
-    memcpy(c->ent[c->nent].blob, blob, SHA_LEN + 1);
+    c->ent[c->nent].rev = rev;
     c->nent++;
 }
 
@@ -284,117 +1018,103 @@ static int cmp_entry(const void *a, const void *b) {
     return strcmp(((const Entry *)a)->key, ((const Entry *)b)->key);
 }
 
-/* staging helpers */
-static CPLUS_NULLABLE Stage *stage_find(Db *db, const char *key) {
-    for (int i = 0; i < db->nstage(); i++) {
-        Stage *s = db->stage_at(i);
-        if (strcmp(s->key, key) == 0) return s;
-    }
-    return nullptr;
+static int cmp_cstr(const void *a, const void *b) {
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
 }
 
-static void stage_set(Db *db, const char *key, CPLUS_NULLABLE const char *blob) {
-    Stage *s = stage_find(db, key);
-    if (!s) {
-        s = (Stage *)db->alloc(sizeof(Stage));
-        memset(s, 0, sizeof(Stage));
-        s->key = db->dup(key);
-        db->stage.push(s);
-    }
-    if (blob) memcpy(s->blob, blob, SHA_LEN + 1); else s->blob[0] = 0;
-}
-
-static void stage_remove(Db *db, const char *key) {
-    for (int i = 0; i < db->nstage(); i++) {
-        Stage *s = db->stage_at(i);
-        if (strcmp(s->key, key) == 0) {
-            db->stage.erase((size_t)i);
-            return;
+static void sort_keys(vector<char*, arena> *v) {
+    int n = (int)v->length();
+    for (int i = 1; i < n; i++) {
+        char *cur = v->at((size_t)i);
+        int j = i - 1;
+        while (j >= 0 && strcmp(v->at((size_t)j), cur) > 0) {
+            v->set((size_t)(j + 1), v->at((size_t)j));
+            j--;
         }
+        v->set((size_t)(j + 1), cur);
     }
 }
 
-static void stage_clear(Db *db) {
-    db->stage.clear();
-}
-
-/* working tree = HEAD tree with the staged entries applied.
-   returns 1 when the key exists and sets *blob, 0 otherwise. */
-static int working_get(Db *db, const char *key, const char *blob_out) {
-    Stage *st = stage_find(db, key);
-    if (st) {
-        if (st->blob[0] == 0) return 0;
-        memcpy((void *)blob_out, st->blob, SHA_LEN + 1);
-        return 1;
+static void chg_add(Db *db, Commit *c, long rev) {
+    if (c->nchg == c->cchg) {
+        int nc = c->cchg ? c->cchg * 2 : 8;
+        long *nc_arr = (long *)db->alloc((size_t)nc * sizeof(long));
+        if (c->nchg) memcpy(nc_arr, c->chg, (size_t)c->nchg * sizeof(long));
+        c->chg = nc_arr;
+        c->cchg = nc;
     }
-    const char *b = tree_get(db, head_commit(db), key);
-    if (!b) return 0;
-    memcpy((void *)blob_out, b, SHA_LEN + 1);
-    return 1;
+    c->chg[c->nchg++] = rev;
 }
 
 /* ------------------------------------------------------------------ */
 /* file log: load + append                                             */
 /* ------------------------------------------------------------------ */
 
-static char *str_unhex(Db *db, const char *p, int len) {
+static char *str_unhex_n(Db *db, const char *p, int len, int *outlen) {
     string<arena> out = "";
     for (int i = 0; i < len; i++) {
         if (p[i] == '%' && i + 2 < len) {
-            int hi = -1, lo = -1;
-            char a = p[i + 1], b = p[i + 2];
-            if (a >= '0' && a <= '9') hi = a - '0'; else if (a >= 'A' && a <= 'F') hi = a - 'A' + 10;
-            if (b >= '0' && b <= '9') lo = b - '0'; else if (b >= 'A' && b <= 'F') lo = b - 'A' + 10;
+            int hi = hexval(p[i + 1]), lo = hexval(p[i + 2]);
             if (hi >= 0 && lo >= 0) { sb_addc(&out, (char)(hi * 16 + lo)); i += 2; continue; }
         }
         sb_addc(&out, p[i]);
     }
-    char *r = db->dupn(out.c_str(), (int)(int)out.length());
+    int n = (int)out.length();
+    char *r = db->dupn(out.c_str(), n);
     out.drop();
+    if (outlen) *outlen = n;
     return r;
 }
 
-static void append_line(Db *db, string<arena> *line) {
-    FILE *fp = fopen(db->path, "ab");
-    if (!fp) { fprintf(stderr, "%s: cannot open %s for append\n", g_prog, db->path); exit(2); }
-    write_all(fp, line->c_str(), line->length());
-    fputc('\n', fp);
+static char *str_unhex(Db *db, const char *p, int len) {
+    return str_unhex_n(db, p, len, nullptr);
+}
+
+static void append_bytes(Db *db, const char *p, int len) {
+    FILE *fp = fopen(db->get_path(), "ab");
+    if (!fp) { fprintf(stderr, "cplusdb: cannot open %s for append\n", db->get_path()); exit(1); }
+    write_all(fp, p, (size_t)len);
     fclose(fp);
-}
-
-static void log_record(Db *db, string<arena> *rec) { append_line(db, rec); }
-
-static int is_sha(const char *s) {
-    if ((int)strlen(s) != SHA_LEN) return 0;
-    for (int i = 0; i < SHA_LEN; i++) {
-        char c = s[i];
-        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return 0;
-    }
-    return 1;
-}
-
-static Commit *add_commit_record(Db *db, const char *sha, const char *p1, const char *p2,
-                                 long ts, const char *branch, const char *msg) {
-    Commit *c = (Commit *)db->alloc(sizeof(Commit));
-    memset(c, 0, sizeof(Commit));
-    memcpy(c->sha, sha, SHA_LEN + 1);
-    memcpy(c->p1, p1, SHA_LEN + 1);
-    memcpy(c->p2, p2, SHA_LEN + 1);
-    c->ts = ts;
-    c->branch = db->dup(branch);
-    c->msg = db->dup(msg);
-    c->ent = (Entry *)0;
-    c->nent = 0;
-    c->cent = 0;
-    db->commits.push(c);
-    return c;
 }
 
 static void write_all(FILE *fp, const void *p, size_t n) {
     if (n && fwrite(p, 1, n, fp) != n) {
-        fprintf(stderr, "%s: write failed\n", g_prog);
-        exit(2);
+        fprintf(stderr, "cplusdb: write failed\n");
+        exit(1);
     }
+}
+
+static int split_fields(const char *line, int len, char **out, int max) {
+    int n = 0;
+    int i = 0;
+    while (i < len && n < max) {
+        int s = i;
+        while (i < len && line[i] != ' ') i++;
+        out[n++] = (char *)line + s; /* points into line; caller copies as needed */
+        if (i < len) i++;
+    }
+    return n;
+}
+
+/* split with a NUL copied token; len stored in lens[] */
+static int split_fields_n(Db *db, const char *line, int len, char **out, int *lens, int max) {
+    int n = 0;
+    int i = 0;
+    while (i < len && n < max) {
+        int s = i;
+        while (i < len && line[i] != ' ') i++;
+        out[n] = db->dupn(line + s, i - s);
+        lens[n] = i - s;
+        n++;
+        if (i < len) i++;
+    }
+    return n;
+}
+
+static Commit *commit_alloc(Db *db) {
+    Commit *c = (Commit *)db->alloc(sizeof(Commit));
+    memset(c, 0, sizeof(Commit));
+    return c;
 }
 
 static int load_db(Db *db, const char *path) {
@@ -408,1231 +1128,2714 @@ static int load_db(Db *db, const char *path) {
     size_t got = fread(buf, 1, (size_t)sz, fp);
     fclose(fp);
     buf[got] = 0;
-
+    g_file_bytes = (int)got;
     int pos = 0;
     int len = (int)got;
     int first = 1;
-    while (pos < len) {
+    while (pos <= len) {
+        if (pos == len) break;
         int e = pos;
         while (e < len && buf[e] != '\n') e++;
         int ll = e - pos;
-        char *line = buf + pos;
+        const char *line = buf + pos;
         pos = e + 1;
         if (ll == 0) continue;
         if (first) {
             first = 0;
-            if (ll < 4 || memcmp(line, "CDB1", 4) != 0) {
-                fprintf(stderr, "%s: %s is not a cplusdb file\n", g_prog, path);
-                return -1;
+            if (ll < 4 || memcmp(line, "CDB2", 4) != 0) {
+                if (ll >= 4 && memcmp(line, "CDB1", 4) == 0) return set_err("ERR_UNSUPPORTED_VERSION");
+                return set_err("ERR_CORRUPT");
             }
             continue;
         }
-        /* split into fields on spaces */
-        char *f[8];
-        int nf = 0;
-        int i = 0;
-        while (i < ll && nf < 8) {
-            int s = i;
-            while (i < ll && line[i] != ' ') i++;
-            f[nf++] = db->dupn(line + s, i - s);
-            i++;
-        }
-        if (nf >= 2 && strcmp(f[0], "blob") == 0) {
-            int data_len = nf > 2 ? (int)strlen(f[2]) : 0;
-            char *data = data_len ? str_unhex(db, f[2], data_len) : db->dup("");
+        char *f[16];
+        int fl[16];
+        int nf = split_fields_n(db, line, ll, f, fl, 16);
+        if (nf < 1) continue;
+        if (strcmp(f[0], "blob") == 0 && nf >= 3) {
+            char kind = 'j';
+            if (fl[2] > 0) kind = f[2][0];
             int dl = 0;
-            if (data_len) {
-                /* decoded length is not strlen-safe for NUL bytes: recompute */
-                dl = 0;
-                for (int k = 0; k < data_len; k++) {
-                    if (f[2][k] == '%' && k + 2 < data_len) { dl++; k += 2; } else dl++;
-                }
+            char *data = str_unhex_n(db, nf >= 4 ? f[3] : "", nf >= 4 ? fl[3] : 0, &dl);
+            if (blob_find(db, f[1]) < 0) blob_add(db, f[1], kind, data, dl);
+        } else if (strcmp(f[0], "rev") == 0 && nf >= 5) {
+            Rev *r = (Rev *)db->alloc(sizeof(Rev));
+            memset(r, 0, sizeof(Rev));
+            r->rev = atol(f[1]);
+            r->kind = f[2][0];
+            if (strcmp(f[3], "-") != 0) memcpy(r->blob, f[3], SHA_LEN + 1);
+            r->id = str_unhex(db, f[4], fl[4]);
+            db->revs.push(r);
+            if (r->rev > db->get_latest()) db->set_latest(r->rev);
+        } else if (strcmp(f[0], "commit") == 0 && nf >= 9) {
+            Commit *c = commit_alloc(db);
+            c->gen = atol(f[1]);
+            c->p1 = atol(f[2]);
+            c->p2 = atol(f[3]);
+            c->ts = atol(f[4]);
+            c->branch = str_unhex(db, f[5], fl[5]);
+            c->msg = str_unhex(db, f[6], fl[6]);
+            c->latest = atol(f[7]);
+            c->nchanges = atol(f[8]);
+            db->commits.push(c);
+            if (c->gen > db->get_gen()) db->set_gen(c->gen);
+        } else if (strcmp(f[0], "entry") == 0 && nf >= 4) {
+            Commit *c = commit_by_gen(db, atol(f[1]));
+            if (c) {
+                char *key = str_unhex(db, f[2], fl[2]);
+                tree_put(db, c, key, atol(f[3]));
             }
-            int idx = blob_find(db, f[1]);
-            if (idx < 0) {
-                Blob *b = blob_new(db);
-                memcpy(b->sha, f[1], SHA_LEN + 1);
-                b->data = data;
-                b->len = dl;
-            }
-        } else if (nf >= 7 && strcmp(f[0], "commit") == 0) {
-            char *branch = str_unhex(db, f[5], (int)strlen(f[5]));
-            char *msg = str_unhex(db, f[6], (int)strlen(f[6]));
-            add_commit_record(db, f[1], f[2], f[3], atol(f[4]), branch, msg);
-        } else if (nf >= 4 && strcmp(f[0], "entry") == 0) {
-            int ci = commit_find(db, f[1]);
-            if (ci >= 0) {
-                char *key = str_unhex(db, f[2], (int)strlen(f[2]));
-                tree_put(db, db->commit_at(ci), key, f[3]);
-            }
-        } else if (nf >= 3 && strcmp(f[0], "ref") == 0) {
-            ref_set(db, f[1], f[2]);
-        } else if (nf >= 2 && strcmp(f[0], "head") == 0) {
-            snprintf(db->head, sizeof(db->head), "%s", f[1]);
-        } else if (nf >= 3 && strcmp(f[0], "stage") == 0) {
-            char *key = str_unhex(db, f[1], (int)strlen(f[1]));
-            if (strcmp(f[2], "-") == 0) stage_set(db, key, nullptr);
-            else stage_set(db, key, f[2]);
-        } else if (nf >= 1 && strcmp(f[0], "clear") == 0) {
-            stage_clear(db);
-        } else if (nf >= 2 && strcmp(f[0], "unref") == 0) {
-            int ri = ref_find(db, f[1]);
-            if (ri >= 0) db->refs.erase((size_t)ri);
-        } else if (nf >= 2 && strcmp(f[0], "unstage") == 0) {
-            char *key = str_unhex(db, f[1], (int)strlen(f[1]));
-            stage_remove(db, key);
+        } else if (strcmp(f[0], "crev") == 0 && nf >= 3) {
+            Commit *c = commit_by_gen(db, atol(f[1]));
+            if (c) chg_add(db, c, atol(f[2]));
+        } else if (strcmp(f[0], "ref") == 0 && nf >= 4) {
+            char type = f[1][0];
+            char *name = str_unhex(db, f[2], fl[2]);
+            ref_set(db, type, name, atol(f[3]));
+        } else if (strcmp(f[0], "unref") == 0 && nf >= 3) {
+            char type = f[1][0];
+            char *name = str_unhex(db, f[2], fl[2]);
+            ref_remove(db, type, name);
+        } else if (strcmp(f[0], "active") == 0 && nf >= 2) {
+            char *name = str_unhex(db, f[1], fl[1]);
+            db->set_active(name);
+        } else if (strcmp(f[0], "gen") == 0 && nf >= 2) {
+            long g = atol(f[1]);
+            if (g > db->get_gen()) db->set_gen(g);
+        } else if (strcmp(f[0], "floor") == 0 && nf >= 2) {
+            db->set_floor(atol(f[1]));
         }
     }
     return 1;
 }
 
-static void write_init_file(Db *db) {
-    FILE *fp = fopen(db->path, "wb");
-    if (!fp) { fprintf(stderr, "%s: cannot create %s\n", g_prog, db->path); exit(2); }
-    fputs("CDB1\n", fp);
-    fclose(fp);
+static void log_line(Db *db, string<arena> *out) {
+    sb_addc(out, '\n');
+    append_bytes(db, out->c_str(), (int)out->length());
+    out->drop();
+}
+
+/* ------------------------------------------------------------------ */
+/* views, revisions, commits                                           */
+/* ------------------------------------------------------------------ */
+
+/* returns -1 for an unknown branch name (main always exists at gen 0) */
+static long branch_head_gen(Db *db, const char *name) {
+    Ref *r = ref_find(db, 'b', name);
+    if (r) return r->gen;
+    if (strcmp(name, "main") == 0) return 0;
+    return -1;
+}
+
+static Commit *branch_head(Db *db, const char *name) {
+    long g = branch_head_gen(db, name);
+    if (g <= 0) return nullptr;
+    return commit_by_gen(db, g);
+}
+
+static long snapshot_head_gen(Db *db, const char *name) {
+    Ref *r = ref_find(db, 's', name);
+    if (!r) return -1;
+    return r->gen;
+}
+
+static void meta_tx(Db *db) {
+    long g = db->get_gen() + 1;
+    db->set_gen(g);
+    string<arena> r = "";
+    sb_adds(&r, "gen ");
+    sb_addint(&r, g);
+    log_line(db, &r);
+}
+
+static void log_ref_set(Db *db, char type, const char *name, long gen) {
+    string<arena> r = "";
+    sb_adds(&r, "ref ");
+    sb_addc(&r, type);
+    sb_addc(&r, ' ');
+    sb_add_escs(&r, name);
+    sb_addc(&r, ' ');
+    sb_addint(&r, gen);
+    log_line(db, &r);
+    ref_set(db, type, name, gen);
+}
+
+static void log_ref_remove(Db *db, char type, const char *name) {
+    string<arena> r = "";
+    sb_adds(&r, "unref ");
+    sb_addc(&r, type);
+    sb_addc(&r, ' ');
+    sb_add_escs(&r, name);
+    log_line(db, &r);
+    ref_remove(db, type, name);
+}
+
+static void log_blob(Db *db, const char *sha, char kind, const char *data, int len) {
+    string<arena> r = "";
+    sb_adds(&r, "blob ");
+    sb_adds(&r, sha);
+    sb_addc(&r, ' ');
+    sb_addc(&r, kind);
+    sb_addc(&r, ' ');
+    sb_add_esc(&r, data, len);
+    log_line(db, &r);
+}
+
+static Pend *pend_new(Db *db, const char *id, char kind, const char *blob) {
+    Pend *p = (Pend *)db->alloc(sizeof(Pend));
+    p->id = db->dup(id);
+    p->kind = kind;
+    if (blob) memcpy(p->blob, blob, SHA_LEN + 1); else p->blob[0] = 0;
+    return p;
+}
+
+/* publish one committed transaction (edit or merge) with pending changes.
+   returns the new commit in *out_commit (may be nullptr on error). */
+static int publish(Db *db, const char *branch, const char *msg, long p1, long p2,
+                   vector<Pend*, arena> *pends, Commit **out_commit) {
+    long newgen = db->get_gen() + 1;
+    db->set_gen(newgen);
+    string<arena> out = "";
+    Commit *base = commit_by_gen(db, p1);
+    Commit tmp;
+    memset(&tmp, 0, sizeof(tmp));
+    Commit *tree = commit_alloc(db);
+    if (base) {
+        for (int i = 0; i < base->nent; i++) tree_put(db, tree, base->ent[i].key, base->ent[i].rev);
+    }
+    long *newrevs = (long *)db->alloc(sizeof(long) * (size_t)(pends->length() + 1));
+    int nrevs = (int)pends->length();
+    for (int i = 0; i < nrevs; i++) {
+        Pend *p = pends->at((size_t)i);
+        long nrev = db->get_latest() + 1;
+        db->set_latest(nrev);
+        Rev *r = (Rev *)db->alloc(sizeof(Rev));
+        memset(r, 0, sizeof(Rev));
+        r->rev = nrev;
+        r->id = db->dup(p->id);
+        r->kind = p->kind;
+        if (p->kind != 'd') memcpy(r->blob, p->blob, SHA_LEN + 1);
+        db->revs.push(r);
+        newrevs[i] = nrev;
+
+        string<arena> rl = "";
+        sb_adds(&rl, "rev ");
+        sb_addint(&rl, nrev);
+        sb_addc(&rl, ' ');
+        sb_addc(&rl, p->kind);
+        sb_addc(&rl, ' ');
+        sb_adds(&rl, p->kind == 'd' ? "-" : p->blob);
+        sb_addc(&rl, ' ');
+        sb_add_escs(&rl, p->id);
+        sb_addn(&out, rl.c_str(), (int)rl.length());
+        sb_addc(&out, '\n');
+        rl.drop();
+
+        if (p->kind == 'd') tree_del(tree, p->id);
+        else tree_put(db, tree, p->id, nrev);
+    }
+    qsort(tree->ent, (size_t)tree->nent, sizeof(Entry), cmp_entry);
+    long ts = (long)time(nullptr);
+    /* commit header */
+    {
+        string<arena> cl = "";
+        sb_adds(&cl, "commit ");
+        sb_addint(&cl, newgen);
+        sb_addc(&cl, ' ');
+        sb_addint(&cl, p1);
+        sb_addc(&cl, ' ');
+        sb_addint(&cl, p2);
+        sb_addc(&cl, ' ');
+        sb_addint(&cl, ts);
+        sb_addc(&cl, ' ');
+        sb_add_escs(&cl, branch);
+        sb_addc(&cl, ' ');
+        sb_add_escs(&cl, msg);
+        sb_addc(&cl, ' ');
+        sb_addint(&cl, db->get_latest());
+        sb_addc(&cl, ' ');
+        sb_addint(&cl, nrevs);
+        sb_addn(&out, cl.c_str(), (int)cl.length());
+        sb_addc(&out, '\n');
+        cl.drop();
+    }
+    for (int i = 0; i < nrevs; i++) {
+        string<arena> cl = "";
+        sb_adds(&cl, "crev ");
+        sb_addint(&cl, newgen);
+        sb_addc(&cl, ' ');
+        sb_addint(&cl, newrevs[i]);
+        sb_addn(&out, cl.c_str(), (int)cl.length());
+        sb_addc(&out, '\n');
+        cl.drop();
+    }
+    for (int i = 0; i < tree->nent; i++) {
+        string<arena> el = "";
+        sb_adds(&el, "entry ");
+        sb_addint(&el, newgen);
+        sb_addc(&el, ' ');
+        sb_add_escs(&el, tree->ent[i].key);
+        sb_addc(&el, ' ');
+        sb_addint(&el, tree->ent[i].rev);
+        sb_addn(&out, el.c_str(), (int)el.length());
+        sb_addc(&out, '\n');
+        el.drop();
+    }
+    {
+        string<arena> rl = "";
+        sb_adds(&rl, "ref b ");
+        sb_add_escs(&rl, branch);
+        sb_addc(&rl, ' ');
+        sb_addint(&rl, newgen);
+        sb_addn(&out, rl.c_str(), (int)rl.length());
+        sb_addc(&out, '\n');
+        rl.drop();
+    }
+    append_bytes(db, out.c_str(), (int)out.length());
+    out.drop();
+
+    Commit *nc = commit_alloc(db);
+    nc->gen = newgen;
+    nc->p1 = p1;
+    nc->p2 = p2;
+    nc->ts = ts;
+    nc->latest = db->get_latest();
+    nc->nchanges = nrevs;
+    nc->branch = db->dup(branch);
+    nc->msg = db->dup(msg);
+    nc->nent = tree->nent;
+    nc->ent = tree->ent;
+    nc->cent = tree->cent;
+    nc->chg = newrevs;
+    nc->nchg = nrevs;
+    nc->cchg = nrevs;
+    db->commits.push(nc);
+    ref_set(db, 'b', branch, newgen);
+    if (out_commit) *out_commit = nc;
+    return 0;
+}
+
+/* single mutation helper (put/delete/restore) */
+static int publish_one(Db *db, const char *branch, char kind, const char *id, const char *blob, long *out_rev) {
+    vector<Pend*, arena> pends;
+    pends.push(pend_new(db, id, kind, blob));
+    Commit *nc = nullptr;
+    publish(db, branch, "edit", branch_head_gen(db, branch), 0, &pends, &nc);
+    pends.drop();
+    if (out_rev) *out_rev = db->get_latest();
+    return 0;
+}
+
+/* first-parent chain of a commit, oldest first (gen 0 = empty) */
+static void first_parent_chain(Db *db, Commit *head, vector<Commit*, arena> *out) {
+    Commit *c = head;
+    int guard = 0;
+    while (c && guard++ < 100000) {
+        out->push(c);
+        c = commit_by_gen(db, c->p1);
+    }
+    int n = (int)out->length();
+    for (int i = 0; i < n / 2; i++) {
+        Commit *t = out->at((size_t)i);
+        out->set((size_t)i, out->at((size_t)(n - 1 - i)));
+        out->set((size_t)(n - 1 - i), t);
+    }
+}
+
+/* find the live revision for id on the first-parent path of head, with rev <= ceiling
+   (ceiling 0 = no ceiling). returns nullptr if absent/tombstoned. */
+static Rev *resolve_at(Db *db, Commit *head, const char *id, long ceiling) {
+    vector<Commit*, arena> chain;
+    first_parent_chain(db, head, &chain);
+    Rev *found = nullptr;
+    for (int i = 0; i < (int)chain.length(); i++) {
+        Commit *c = chain.at((size_t)i);
+        for (int k = 0; k < c->nchg; k++) {
+            Rev *r = rev_by_num(db, c->chg[k]);
+            if (!r) continue;
+            if (strcmp(r->id, id) != 0) continue;
+            if (ceiling > 0 && r->rev > ceiling) continue;
+            found = r;
+        }
+    }
+    chain.drop();
+    if (found && found->kind == 'd') return nullptr;
+    return found;
+}
+
+/* latest (highest-rev) record for id at or before ceiling, including tombstones */
+static Rev *history_at(Db *db, Commit *head, const char *id, long ceiling) {
+    vector<Commit*, arena> chain;
+    first_parent_chain(db, head, &chain);
+    Rev *found = nullptr;
+    for (int i = 0; i < (int)chain.length(); i++) {
+        Commit *c = chain.at((size_t)i);
+        for (int k = 0; k < c->nchg; k++) {
+            Rev *r = rev_by_num(db, c->chg[k]);
+            if (!r) continue;
+            if (strcmp(r->id, id) != 0) continue;
+            if (ceiling > 0 && r->rev > ceiling) continue;
+            found = r;
+        }
+    }
+    chain.drop();
+    return found;
 }
 
 /* ------------------------------------------------------------------ */
 /* output helpers                                                      */
 /* ------------------------------------------------------------------ */
 
-static void fmt_time(long ts, char *out, size_t n) {
-    time_t t = (time_t)ts;
-    struct tm tmv;
-    memset(&tmv, 0, sizeof(tmv));
-#ifdef _WIN32
-    struct tm *tp = gmtime(&t);
-    if (tp) tmv = *tp;
-#else
-    gmtime_r(&t, &tmv);
-#endif
-    strftime(out, n, "%Y-%m-%d %H:%M:%S UTC", &tmv);
+static void emit_doc_raw(string<arena> *b, const char *raw, int len, int single_line) {
+    if (len == 0) { sb_adds(b, "null"); return; }
+    if (!single_line) { sb_addn(b, raw, len); return; }
+    for (int i = 0; i < len; i++) {
+        char c = raw[i];
+        if (c == '\r' || c == '\n') c = ' ';
+        sb_addc(b, c);
+    }
 }
 
-static const char *blob_data(Db *db, const char *sha, int *len) {
-    int i = blob_find(db, sha);
-    if (i < 0) { if (len) *len = 0; return ""; }
-    Blob *b = db->blob_at(i);
-    if (len) *len = b->len;
-    return b->data;
+static const char *kind_name(char k) {
+    if (k == 'j') return "json";
+    if (k == 't') return "text";
+    if (k == 'b') return "bytes";
+    return "delete";
 }
 
-static void print_escaped_line(const char *s, int len) {
-    write_all(stdout, s, (size_t)len);
-    if (len == 0 || s[len - 1] != '\n') fputc('\n', stdout);
+static void emit_row(string<arena> *b, Db *db, Rev *r, int include_id, int operation, long requested, int single_line) {
+    sb_addc(b, '{');
+    if (include_id) {
+        sb_adds(b, "\"id\":");
+        sb_json_quote_cstr(b, r->id);
+        sb_addc(b, ',');
+    }
+    sb_adds(b, "\"rev\":");
+    sb_addint(b, r->rev);
+    if (requested > 0) {
+        sb_adds(b, ",\"requested_rev\":");
+        sb_addint(b, requested);
+    }
+    if (operation) {
+        if (r->kind == 'd') sb_adds(b, ",\"op\":\"delete\"");
+        else sb_adds(b, ",\"op\":\"put\"");
+    }
+    if (r->kind == 't' || r->kind == 'b') {
+        sb_adds(b, ",\"type\":");
+        sb_json_quote_cstr(b, kind_name(r->kind));
+    }
+    if (r->kind == 'd') {
+        sb_adds(b, ",\"doc\":null");
+    } else if (r->kind == 'j') {
+        Blob *bl = blob_by_sha(db, r->blob);
+        sb_adds(b, ",\"doc\":");
+        if (bl) emit_doc_raw(b, bl->data, bl->len, single_line);
+        else sb_adds(b, "null");
+    } else if (r->kind == 't') {
+        Blob *bl = blob_by_sha(db, r->blob);
+        sb_adds(b, ",\"text\":");
+        if (bl) sb_json_quote(b, bl->data, bl->len);
+        else sb_adds(b, "\"\"");
+    } else if (r->kind == 'b') {
+        Blob *bl = blob_by_sha(db, r->blob);
+        sb_adds(b, ",\"base64\":\"");
+        if (bl) sb_base64(b, bl->data, bl->len);
+        sb_addc(b, '"');
+    }
+    sb_addc(b, '}');
 }
+
+static char *read_stream(FILE *fp, long maxbytes, int *out_len) {
+    size_t cap = 8192;
+    size_t len = 0;
+    char *buf = (char *)malloc(cap);
+    if (!buf) return nullptr;
+    char chunk[65536];
+    for (;;) {
+        size_t got = fread(chunk, 1, sizeof(chunk), fp);
+        if (got == 0) break;
+        if (maxbytes > 0 && (long)(len + got) > maxbytes) { free(buf); *out_len = -1; return nullptr; }
+        if (len + got + 2 > cap) {
+            while (len + got + 2 > cap) cap *= 2;
+            char *grown = (char *)realloc(buf, cap);
+            if (!grown) { free(buf); return nullptr; }
+            buf = grown;
+        }
+        memcpy(buf + len, chunk, got);
+        len += got;
+    }
+    buf[len] = 0;
+    *out_len = (int)len;
+    return buf;
+}
+
+static int resolve_selector(Db *db, const char *flag, const char *arg, Commit **out) {
+    if (strcmp(flag, "--commit") == 0) {
+        long g = 0;
+        if (!parse_u64_strict(arg, &g, 1)) return set_err("ERR_INVALID_ARG");
+        if (g == 0) { *out = nullptr; return 0; }
+        Commit *c = commit_by_gen(db, g);
+        if (!c) return set_err("ERR_NOT_FOUND");
+        *out = c;
+        return 0;
+    }
+    if (strcmp(flag, "--branch") == 0) {
+        long g = branch_head_gen(db, arg);
+        if (g < 0) return set_err("ERR_NOT_FOUND");
+        if (g == 0) { *out = nullptr; return 0; }
+        Commit *c = commit_by_gen(db, g);
+        if (!c) return set_err("ERR_CORRUPT");
+        *out = c;
+        return 0;
+    }
+    if (strcmp(flag, "--snapshot") == 0) {
+        long g = snapshot_head_gen(db, arg);
+        if (g < 0) return set_err("ERR_NOT_FOUND");
+        if (g == 0) { *out = nullptr; return 0; }
+        Commit *c = commit_by_gen(db, g);
+        if (!c) return set_err("ERR_CORRUPT");
+        *out = c;
+        return 0;
+    }
+    return set_err("ERR_INVALID_ARG");
+}
+
+static long view_gen(Commit *c) { return c ? c->gen : 0; }
 
 /* ------------------------------------------------------------------ */
-/* line diff (LCS)                                                     */
-/* ------------------------------------------------------------------ */
-
-
-
-/* split a blob into line slices (a CTL vector of borrowed line views) */
-static void split_lines(const char *s, int len, vector<Line, arena> *out) {
-    int i = 0;
-    while (i < len) {
-        int st = i;
-        while (i < len && s[i] != '\n') i++;
-        Line ln;
-        ln.p = s + st;
-        ln.len = i - st;
-        out->push(ln);
-        if (i < len) i++;
-    }
-}
-
-static int line_eq(Line a, Line b) {
-    return a.len == b.len && (a.len == 0 || memcmp(a.p, b.p, (size_t)a.len) == 0);
-}
-
-/* emits a unified-style hunk body for one key */
-static void diff_one(string<arena> *out, const char *key, const char *a, int alen, const char *b, int blen) {
-    vector<Line, arena> la;
-    vector<Line, arena> lb;
-    split_lines(a, alen, &la);
-    split_lines(b, blen, &lb);
-    int na = (int)la.length();
-    int nb = (int)lb.length();
-    sb_adds(out, "diff --cplusdb a/");
-    sb_adds(out, key);
-    sb_adds(out, " b/");
-    sb_adds(out, key);
-    sb_addc(out, '\n');
-    sb_adds(out, "--- a/");
-    sb_adds(out, key);
-    sb_addc(out, '\n');
-    sb_adds(out, "+++ b/");
-    sb_adds(out, key);
-    sb_addc(out, '\n');
-
-    long cells = (long)(na + 1) * (long)(nb + 1);
-    if (cells > 4000000L) {
-        /* too large for the DP table: replace the whole block */
-        sb_adds(out, "@@ -1,");
-        sb_addint(out, na);
-        sb_adds(out, " +1,");
-        sb_addint(out, nb);
-        sb_adds(out, " @@\n");
-        for (int i = 0; i < na; i++) { Line ln = la.at((size_t)i); sb_addc(out, '-'); sb_addn(out, ln.p, ln.len); sb_addc(out, '\n'); }
-        for (int i = 0; i < nb; i++) { Line ln = lb.at((size_t)i); sb_addc(out, '+'); sb_addn(out, ln.p, ln.len); sb_addc(out, '\n'); }
-        la.drop();
-        lb.drop();
-        return;
-    }
-    int w = nb + 1;
-    vector<int, arena> dp;
-    for (size_t z = 0; z < (size_t)(na + 1) * (size_t)(nb + 1); z++) dp.push(0);
-    for (int i = na - 1; i >= 0; i--)
-        for (int j = nb - 1; j >= 0; j--) {
-            Line x = la.at((size_t)i);
-            Line y = lb.at((size_t)j);
-            int v;
-            if (line_eq(x, y)) v = dp.at((size_t)((i + 1) * w + j + 1)) + 1;
-            else {
-                int d1 = dp.at((size_t)((i + 1) * w + j));
-                int d2 = dp.at((size_t)(i * w + j + 1));
-                v = d1 > d2 ? d1 : d2;
-            }
-            dp.set((size_t)(i * w + j), v);
-        }
-    /* walk the table, emitting ops */
-    int i = 0, j = 0;
-    int ctx = 3;
-    vector<int, arena> ops;  /* 0 = ctx/equal, 1 = del, 2 = add */
-    vector<int, arena> li;
-    vector<int, arena> lj;
-    int nops = 0;
-    while (i < na || j < nb) {
-        if (i < na && j < nb && line_eq(la.at((size_t)i), lb.at((size_t)j))) { ops.push(0); li.push(i); lj.push(j); nops++; i++; j++; }
-        else if (j < nb && (i == na || dp.at((size_t)(i * w + j + 1)) > dp.at((size_t)((i + 1) * w + j)))) { ops.push(2); li.push(i); lj.push(j); nops++; j++; }
-        else { ops.push(1); li.push(i); lj.push(j); nops++; i++; }
-    }
-    /* find changed ranges and emit hunks with context */
-    int k = 0;
-    while (k < nops) {
-        while (k < nops && ops.at((size_t)k) == 0) k++;
-        if (k >= nops) break;
-        int start = k - ctx; if (start < 0) start = 0;
-        int end = k;
-        while (end < nops) {
-            if (ops.at((size_t)end) != 0) { end++; continue; }
-            int run = 0;
-            while (end + run < nops && ops.at((size_t)(end + run)) == 0) run++;
-            if (run > ctx * 2 && end + run < nops) { end += ctx; break; }
-            end += run;
-        }
-        if (end > nops) end = nops;
-        int a0 = li.at((size_t)start), b0 = lj.at((size_t)start);
-        int acount = 0, bcount = 0;
-        for (int z = start; z < end; z++) {
-            if (ops.at((size_t)z) == 0) { acount++; bcount++; }
-            else if (ops.at((size_t)z) == 1) acount++;
-            else bcount++;
-        }
-        sb_adds(out, "@@ -");
-        sb_addint(out, a0 + 1);
-        sb_addc(out, ',');
-        sb_addint(out, acount);
-        sb_adds(out, " +");
-        sb_addint(out, b0 + 1);
-        sb_addc(out, ',');
-        sb_addint(out, bcount);
-        sb_adds(out, " @@\n");
-        for (int z = start; z < end; z++) {
-            if (ops.at((size_t)z) == 0) {
-                Line ln = la.at((size_t)li.at((size_t)z));
-                sb_addc(out, ' '); sb_addn(out, ln.p, ln.len);
-            } else if (ops.at((size_t)z) == 1) {
-                Line ln = la.at((size_t)li.at((size_t)z));
-                sb_addc(out, '-'); sb_addn(out, ln.p, ln.len);
-            } else {
-                Line ln = lb.at((size_t)lj.at((size_t)z));
-                sb_addc(out, '+'); sb_addn(out, ln.p, ln.len);
-            }
-            sb_addc(out, '\n');
-        }
-        k = end;
-    }
-    ops.drop(); li.drop(); lj.drop(); dp.drop();
-    la.drop(); lb.drop();
-}
-
-/* ------------------------------------------------------------------ */
-/* commands                                                            */
+/* commands: init, status, put, get, delete, restore, history          */
 /* ------------------------------------------------------------------ */
 
 static int cmd_init(Db *db) {
-    FILE *probe = fopen(db->path, "rb");
-    if (probe) { fclose(probe); return fail("'%s' already exists", db->path); }
-    write_init_file(db);
-    snprintf(db->head, sizeof(db->head), "main");
+    FILE *probe = fopen(db->get_path(), "rb");
+    if (probe) { fclose(probe); return set_err("ERR_ALREADY_EXISTS"); }
+    FILE *fp = fopen(db->get_path(), "wb");
+    if (!fp) return set_err("ERR_IO");
+    fputs("CDB2\n", fp);
+    fclose(fp);
     string<arena> r = "";
-    sb_adds(&r, "head main");
-    log_record(db, &r);
-    printf("Initialized empty cplusdb database in %s (branch 'main')\n", db->path);
+    sb_adds(&r, "{\"latest_rev\":0}\n");
+    sb_out(&r);
+    r.drop();
     return 0;
 }
-
-static int cmd_set(Db *db, int argc, char **argv) {
-    if (argc < 2) return fail("usage: set <key> <value...> | set <key> --from-file <path>");
-    const char *key = argv[0];
-    string<arena> val = "";
-    if (argc >= 3 && strcmp(argv[1], "--from-file") == 0) {
-        FILE *fp = fopen(argv[2], "rb");
-        if (!fp) return fail("cannot read '%s'", argv[2]);
-        char buf[4096];
-        size_t got;
-        while ((got = fread(buf, 1, sizeof(buf), fp)) > 0) sb_addn(&val, buf, (int)got);
-        fclose(fp);
-    } else {
-        for (int i = 1; i < argc; i++) {
-            if (i > 1) sb_addc(&val, ' ');
-            sb_adds(&val, argv[i]);
-        }
-    }
-    char sha[SHA_LEN + 1];
-    blob_intern(db, val.c_str(), (int)val.length(), sha, nullptr);
-    string<arena> r = "";
-    sb_adds(&r, "blob ");
-    sb_adds(&r, sha);
-    sb_addc(&r, ' ');
-    str_escape(&r, val.c_str(), (int)val.length());
-    log_record(db, &r);
-
-    string<arena> r2 = "";
-    sb_adds(&r2, "stage ");
-    str_eadd(&r2, key);
-    sb_addc(&r2, ' ');
-    sb_adds(&r2, sha);
-    log_record(db, &r2);
-    stage_set(db, key, sha);
-    printf("staged %s (%d bytes, %s)\n", key, (int)val.length(), sha);
-    return 0;
-}
-
-static int cmd_rm(Db *db, int argc, char **argv) {
-    if (argc < 1) return fail("usage: rm <key>");
-    const char *key = argv[0];
-    char blob[SHA_LEN + 1];
-    int exists = tree_get(db, head_commit(db), key) != nullptr || stage_find(db, key) != nullptr;
-    if (!exists) return fail("no such record: %s", key);
-    string<arena> r = "";
-    sb_adds(&r, "stage ");
-    str_eadd(&r, key);
-    sb_adds(&r, " -");
-    log_record(db, &r);
-    stage_set(db, key, nullptr);
-    (void)blob;
-    printf("staged deletion of %s\n", key);
-    return 0;
-}
-
-static int cmd_unstage(Db *db, int argc, char **argv) {
-    if (argc < 1) return fail("usage: unstage <key>");
-    const char *key = argv[0];
-    if (!stage_find(db, key)) return fail("'%s' is not staged", key);
-    string<arena> r = "";
-    sb_adds(&r, "unstage ");
-    str_eadd(&r, key);
-    log_record(db, &r);
-    stage_remove(db, key);
-    printf("unstaged %s\n", key);
-    return 0;
-}
-
-/* collect the union of keys from HEAD and the stage, sorted: a CTL vector */
-
-static void keys_add(Db *db, vector<char*, arena> *k, const char *key) {
-    for (int i = 0; i < (int)k->length(); i++)
-        if (strcmp(k->at((size_t)i), key) == 0) return;
-    k->push(db->dup(key));
-}
-
-/* insertion sort by key; trees are small */
-static void keys_sort(vector<char*, arena> *k) {
-    int n = (int)k->length();
-    for (int i = 1; i < n; i++) {
-        char *cur = k->at((size_t)i);
-        int j = i - 1;
-        while (j >= 0 && strcmp(k->at((size_t)j), cur) > 0) {
-            k->set((size_t)(j + 1), k->at((size_t)j));
-            j--;
-        }
-        k->set((size_t)(j + 1), cur);
-    }
-}
-
-static void keys_free(vector<char*, arena> *k) { k->drop(); }
 
 static int cmd_status(Db *db) {
-    Commit *h = head_commit(db);
-    vector<char*, arena> kk;
-    for (int i = 0; i < db->nstage(); i++) keys_add(db, &kk, db->stage_at(i)->key);
-    if (h) for (int i = 0; i < h->nent; i++) keys_add(db, &kk, h->ent[i].key);
-    keys_sort(&kk);
-    printf("On branch %s\n", db->head[0] ? db->head : "(no branch)");
-    Commit *hc = head_commit(db);
-    if (!hc) { printf("\nNo commits yet\n"); }
-    int n = 0;
-    for (int i = 0; i < (int)kk.length(); i++) {
-        const char *key = kk.at((size_t)i);
-        Stage *st = stage_find(db, key);
-        if (!st) continue;
-        const char *hb = tree_get(db, hc, key);
-        if (st->blob[0] == 0) {
-            if (hb) { printf("  deleted:   %s\n", key); n++; }
-            continue;
-        }
-        if (!hb) { printf("  new file:  %s\n", key); n++; }
-        else if (strcmp(hb, st->blob) != 0) { printf("  modified:  %s\n", key); n++; }
-    }
-    if (n == 0) printf("\nNothing staged (working tree matches HEAD)\n");
-    else printf("\n%d change(s) staged for commit\n", n);
-    keys_free(&kk);
+    Commit *head = branch_head(db, db->get_active());
+    string<arena> r = "";
+    sb_adds(&r, "{\"format\":2,\"memory\":false,\"required_features\":[],\"branch\":");
+    sb_json_quote_cstr(&r, db->get_active());
+    sb_adds(&r, ",\"commit\":");
+    sb_addint(&r, view_gen(head));
+    sb_adds(&r, ",\"head_rev\":");
+    sb_addint(&r, head ? head->latest : 0);
+    sb_adds(&r, ",\"latest_rev\":");
+    sb_addint(&r, db->get_latest());
+    sb_adds(&r, ",\"bytes\":");
+    sb_addint(&r, g_file_bytes);
+    sb_adds(&r, ",\"retained_from\":");
+    sb_addint(&r, db->get_floor());
+    sb_adds(&r, ",\"tail_rows\":0,\"tail_bytes\":0,\"index_field\":\"\"}\n");
+    sb_out(&r);
+    r.drop();
     return 0;
 }
 
-static int stage_is_clean(Db *db) {
-    Commit *h = head_commit(db);
-    for (int i = 0; i < db->nstage(); i++) {
-        Stage *st = db->stage_at(i);
-        const char *hb = tree_get(db, h, st->key);
-        if (st->blob[0] == 0) { if (hb) return 0; continue; }
-        if (!hb || strcmp(hb, st->blob) != 0) return 0;
+static int cmd_put(Db *db, int argc, char **argv, int start) {
+    if (argc <= start) return set_err("ERR_INVALID_ARG");
+    const char *id = argv[start];
+    char kind = 'j';
+    int typed = 0;
+    const char *pos_args[8];
+    int npos = 0;
+    for (int i = start + 1; i < argc; i++) {
+        if (strcmp(argv[i], "--type") == 0) {
+            if (typed || i + 1 >= argc) return set_err("ERR_INVALID_ARG");
+            const char *t = argv[++i];
+            if (strcmp(t, "json") == 0) kind = 'j';
+            else if (strcmp(t, "text") == 0) kind = 't';
+            else if (strcmp(t, "bytes") == 0) kind = 'b';
+            else return set_err("ERR_INVALID_ARG");
+            typed = 1;
+        } else {
+            if (npos >= 8) return set_err("ERR_INVALID_ARG");
+            pos_args[npos++] = argv[i];
+        }
     }
-    return 1;
-}
+    if (check_id(id)) return -1;
+    char *data = nullptr;
+    int dlen = 0;
+    if (npos == 1 && strcmp(pos_args[0], "--stdin") == 0) {
+        data = read_stream(stdin, MAX_DOC, &dlen);
+        if (dlen == -1) { set_err("ERR_LIMIT_EXCEEDED"); return -1; }
+        if (!data) return set_err("ERR_IO");
+    } else if (npos == 2 && strcmp(pos_args[0], "--file") == 0) {
+        FILE *fp = fopen(pos_args[1], "rb");
+        if (!fp) return set_err("ERR_IO");
+        data = read_stream(fp, MAX_DOC, &dlen);
+        fclose(fp);
+        if (dlen == -1) { set_err("ERR_LIMIT_EXCEEDED"); return -1; }
+        if (!data) return set_err("ERR_IO");
+    } else if (npos == 1) {
+        size_t sl = strlen(pos_args[0]);
+        data = (char *)malloc(sl + 1);
+        memcpy(data, pos_args[0], sl + 1);
+        dlen = (int)sl;
+    } else return set_err("ERR_INVALID_ARG");
 
-static int cmd_commit(Db *db, int argc, char **argv) {
-    const char *msg = nullptr;
-    for (int i = 0; i < argc; i++) {
-        if (strcmp(argv[i], "-m") == 0 && i + 1 < argc) { msg = argv[++i]; }
-        else if (!msg) msg = argv[i];
-    }
-    if (!msg) return fail("usage: commit -m <message>");
-    Commit *h = head_commit(db);
-    /* build the new snapshot in memory */
-    Commit snap;
-    memset(&snap, 0, sizeof(snap));
-    if (h) {
-        for (int i = 0; i < h->nent; i++) tree_put(db, &snap, h->ent[i].key, h->ent[i].blob);
-    }
-    for (int i = 0; i < db->nstage(); i++) {
-        Stage *st = db->stage_at(i);
-        if (st->blob[0] == 0) tree_del(&snap, st->key);
-        else tree_put(db, &snap, st->key, st->blob);
-    }
-    if (h && snap.nent == h->nent) {
-        int same = 1;
-        for (int i = 0; i < snap.nent && same; i++) {
-            const char *hb = tree_get(db, h, snap.ent[i].key);
-            if (!hb || strcmp(hb, snap.ent[i].blob) != 0) same = 0;
-        }
-        if (same) {
-            printf("nothing to commit, working tree clean\n");
-            return 0;
-        }
-    }
-    qsort(snap.ent, (size_t)snap.nent, sizeof(Entry), cmp_entry);
-    long ts = (long)time(nullptr);
-    string<arena> hb = "";
-    sb_adds(&hb, "commit\n");
-    sb_adds(&hb, h ? h->sha : "-");
-    sb_addc(&hb, '\n');
-    sb_addint(&hb, ts);
-    sb_addc(&hb, '\n');
-    sb_adds(&hb, msg);
-    sb_addc(&hb, '\n');
-    for (int i = 0; i < snap.nent; i++) {
-        sb_adds(&hb, snap.ent[i].key);
-        sb_addc(&hb, '=');
-        sb_adds(&hb, snap.ent[i].blob);
-        sb_addc(&hb, '\n');
+    if (kind == 'j') {
+        int v = js_validate(data, dlen);
+        if (v) { free(data); set_err(json_err_code(v)); return -1; }
+    } else if (kind == 't') {
+        if (!utf8_valid(data, dlen)) { free(data); return set_err("ERR_INVALID_TEXT"); }
     }
     char sha[SHA_LEN + 1];
-    hash_hex(hb.c_str(), (int)hb.length(), sha);
-
-    char p1[SHA_LEN + 1], p2[SHA_LEN + 1];
-    if (h) memcpy(p1, h->sha, SHA_LEN + 1); else memcpy(p1, "-", 2);
-    memcpy(p2, "-", 2);
-
+    blob_intern(db, kind, data, dlen, sha);
+    log_blob(db, sha, kind, data, dlen);
+    free(data);
+    const char *branch = db->get_write_branch();
+    long rev = 0;
+    publish_one(db, branch, kind, id, sha, &rev);
     string<arena> r = "";
-    sb_adds(&r, "commit ");
-    sb_adds(&r, sha);
-    sb_addc(&r, ' ');
-    sb_adds(&r, p1);
-    sb_addc(&r, ' ');
-    sb_adds(&r, p2);
-    sb_addc(&r, ' ');
-    sb_addint(&r, ts);
-    sb_addc(&r, ' ');
-    str_eadd(&r, db->head);
-    sb_addc(&r, ' ');
-    str_eadd(&r, msg);
-    log_record(db, &r);
-    for (int i = 0; i < snap.nent; i++) {
-        string<arena> e = "";
-        sb_adds(&e, "entry ");
-        sb_adds(&e, sha);
-        sb_addc(&e, ' ');
-        str_eadd(&e, snap.ent[i].key);
-        sb_addc(&e, ' ');
-        sb_adds(&e, snap.ent[i].blob);
-        log_record(db, &e);
-        
-    }
-    string<arena> rr = "";
-    sb_adds(&rr, "ref ");
-    str_eadd(&rr, db->head);
-    sb_addc(&rr, ' ');
-    sb_adds(&rr, sha);
-    log_record(db, &rr);
-    string<arena> cl = "";
-    sb_adds(&cl, "clear");
-    log_record(db, &cl);
-
-    add_commit_record(db, sha, p1, p2, ts, db->head, msg);
-    Commit *nc = db->commit_at(db->ncommits() - 1);
-    for (int i = 0; i < snap.nent; i++) tree_put(db, nc, snap.ent[i].key, snap.ent[i].blob);
-    ref_set(db, db->head, sha);
-    stage_clear(db);
-
-    char tbuf[64];
-    fmt_time(ts, tbuf, sizeof(tbuf));
-    printf("[%s %.7s] %s\n", db->head, sha, msg);
-    printf(" %d file(s), %s\n", nc->nent, tbuf);
-    
+    sb_adds(&r, "{\"id\":");
+    sb_json_quote_cstr(&r, id);
+    sb_adds(&r, ",\"rev\":");
+    sb_addint(&r, rev);
+    sb_adds(&r, ",\"op\":\"put\"}\n");
+    sb_out(&r);
+    r.drop();
     return 0;
 }
 
-static void print_commit_header(Db *db, Commit *c, int oneline) {
-    char tbuf[64];
-    fmt_time(c->ts, tbuf, sizeof(tbuf));
-    if (oneline) {
-        printf("%.7s ", c->sha);
-        for (int i = 0; i < db->nrefs(); i++) {
-            if (strcmp(db->ref_at(i)->sha, c->sha) == 0) {
-                if (strcmp(db->ref_at(i)->name, db->head) == 0) printf("(HEAD -> %s) ", db->ref_at(i)->name);
-                else printf("(%s) ", db->ref_at(i)->name);
-            }
-        }
-        printf("%s\n", c->msg);
-    } else {
-        printf("commit %s", c->sha);
-        for (int i = 0; i < db->nrefs(); i++) {
-            if (strcmp(db->ref_at(i)->sha, c->sha) == 0) {
-                if (strcmp(db->ref_at(i)->name, db->head) == 0) printf(" (HEAD -> %s)", db->ref_at(i)->name);
-                else printf(" (%s)", db->ref_at(i)->name);
-            }
-        }
-        printf("\nDate:   %s\nBranch: %s\n", tbuf, c->branch);
-        if (c->p2[0] != 0 && strcmp(c->p2, "-") != 0) printf("Merge:  %.7s %.7s\n", c->p1, c->p2);
-        printf("\n    %s\n\n", c->msg);
+static int cmd_get(Db *db, int argc, char **argv) {
+    if (argc < 3) return set_err("ERR_INVALID_ARG");
+    const char *id = argv[2];
+    if (check_id(id)) return -1;
+    long rev = 0;
+    int have_rev = 0;
+    int raw = 0;
+    int selected = 0;
+    Commit *view = branch_head(db, db->get_active());
+    for (int i = 3; i < argc; i++) {
+        if (strcmp(argv[i], "--raw") == 0 && !raw) { raw = 1; continue; }
+        if (i + 1 >= argc) return set_err("ERR_INVALID_ARG");
+        if (strcmp(argv[i], "--rev") == 0 && !have_rev) {
+            if (!parse_u64_strict(argv[i + 1], &rev, 0)) return set_err("ERR_INVALID_ARG");
+            have_rev = 1;
+            i++;
+        } else if ((strcmp(argv[i], "--snapshot") == 0 || strcmp(argv[i], "--branch") == 0 ||
+                    strcmp(argv[i], "--commit") == 0) && !selected) {
+            if (resolve_selector(db, argv[i], argv[i + 1], &view)) return -1;
+            selected = 1;
+            i++;
+        } else return set_err("ERR_INVALID_ARG");
     }
-}
-
-static int cmd_log(Db *db, int argc, char **argv) {
-    int oneline = 0, all = 0;
-    for (int i = 0; i < argc; i++) {
-        if (strcmp(argv[i], "--oneline") == 0) oneline = 1;
-        else if (strcmp(argv[i], "--all") == 0) all = 1;
-        else return fail("usage: log [--oneline] [--all]");
+    long target = have_rev ? rev : 0;
+    if (have_rev) {
+        if (target > db->get_latest()) return set_err("ERR_REV_OUT_OF_RANGE");
+        if (target < db->get_floor()) return set_err("ERR_HISTORY_PRUNED");
     }
-    if (all) {
-        for (int i = db->ncommits() - 1; i >= 0; i--) print_commit_header(db, db->commit_at(i), oneline);
+    Rev *r = nullptr;
+    if (have_rev) r = resolve_at(db, view, id, target);
+    else r = view ? tree_get(db, view, id) : nullptr;
+    if (!r) return set_err("ERR_NOT_FOUND");
+    Blob *bl = blob_by_sha(db, r->blob);
+    if (!bl) return set_err("ERR_CORRUPT");
+    if (raw) {
+        write_all(stdout, bl->data, (size_t)bl->len);
         return 0;
     }
-    Commit *c = head_commit(db);
-    if (!c) { printf("no commits yet on '%s'\n", db->head[0] ? db->head : "(none)"); return 0; }
-    /* every commit reachable from HEAD (first and second parents), newest first */
-    char seen[8192];
-    int stack[8192];
-    memset(seen, 0, sizeof(seen));
-    int limit = db->ncommits() < 8192 ? db->ncommits() : 8192;
-    int sp = 0;
-    stack[sp++] = commit_find(db, c->sha);
-    while (sp > 0) {
-        int i = stack[--sp];
-        if (i < 0 || i >= limit || seen[i]) continue;
-        seen[i] = 1;
-        Commit *cc = db->commit_at(i);
-        const char *ps[2] = { cc->p1, cc->p2 };
-        for (int k = 0; k < 2; k++) {
-            if (ps[k][0] == 0 || strcmp(ps[k], "-") == 0) continue;
-            int pi = commit_find(db, ps[k]);
-            if (pi >= 0 && sp < 8192) stack[sp++] = pi;
-        }
-    }
-    for (int i = limit - 1; i >= 0; i--)
-        if (seen[i]) print_commit_header(db, db->commit_at(i), oneline);
-    return 0;
-}
-
-static int resolve_commit(Db *db, const char *spec) {
-    if (strcmp(spec, "HEAD") == 0) return head_idx(db) >= 0 ? commit_find(db, db->ref_at(head_idx(db))->sha) : -1;
-    int ri = ref_find(db, spec);
-    if (ri >= 0) return commit_find(db, db->ref_at(ri)->sha);
-    if (is_sha(spec)) return commit_find(db, spec);
-    /* short hex prefix */
-    size_t n = strlen(spec);
-    int hexish = n >= 4 && n <= SHA_LEN;
-    for (size_t i = 0; i < n && hexish; i++) {
-        char c = spec[i];
-        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) hexish = 0;
-    }
-    if (hexish) return commit_find(db, spec);
-    return -1;
-}
-
-static int cmd_show(Db *db, int argc, char **argv) {
-    if (argc < 1) return fail("usage: show <commit> [key]");
-    int ci = resolve_commit(db, argv[0]);
-    if (ci < 0) return fail("unknown commit or branch: %s", argv[0]);
-    Commit *c = db->commit_at(ci);
-    if (argc >= 2) {
-        const char *b = tree_get(db, c, argv[1]);
-        if (!b) return fail("no such record '%s' in %.7s", argv[1], c->sha);
-        int len = 0;
-        const char *data = blob_data(db, b, &len);
-        write_all(stdout, data, (size_t)len);
-        if (len == 0 || data[len - 1] != '\n') fputc('\n', stdout);
-        return 0;
-    }
-    print_commit_header(db, c, 0);
-    printf("Tree (%d record(s)):\n", c->nent);
-    for (int i = 0; i < c->nent; i++) {
-        int len = 0;
-        blob_data(db, c->ent[i].blob, &len);
-        printf("  %s  %6d  %s\n", c->ent[i].blob, len, c->ent[i].key);
-    }
-    return 0;
-}
-
-/* diff two trees (a may be null = empty tree) */
-static int diff_trees(Db *db, Commit *a, Commit *b, string<arena> *out) {
-    vector<char*, arena> kk;
-    if (a) for (int i = 0; i < a->nent; i++) keys_add(db, &kk, a->ent[i].key);
-    for (int i = 0; i < b->nent; i++) keys_add(db, &kk, b->ent[i].key);
-    keys_sort(&kk);
-    int changed = 0;
-    for (int i = 0; i < (int)kk.length(); i++) {
-        const char *key = kk.at((size_t)i);
-        const char *ba = tree_get(db, a, key);
-        const char *bb = tree_get(db, b, key);
-        if (ba && bb && strcmp(ba, bb) == 0) continue;
-        changed++;
-        int la = 0, lb = 0;
-        const char *da = ba ? blob_data(db, ba, &la) : "";
-        const char *dbb = bb ? blob_data(db, bb, &lb) : "";
-        diff_one(out, key, da, la, dbb, lb);
-    }
-    keys_free(&kk);
-    return changed;
-}
-
-static Commit *working_tree(Db *db) {
-    static Commit w;
-    memset(&w, 0, sizeof(w));
-    Commit *h = head_commit(db);
-    if (h) for (int i = 0; i < h->nent; i++) tree_put(db, &w, h->ent[i].key, h->ent[i].blob);
-    for (int i = 0; i < db->nstage(); i++) {
-        Stage *st = db->stage_at(i);
-        if (st->blob[0] == 0) tree_del(&w, st->key);
-        else tree_put(db, &w, st->key, st->blob);
-    }
-    qsort(w.ent, (size_t)w.nent, sizeof(Entry), cmp_entry);
-    return &w;
-}
-
-static int cmd_diff(Db *db, int argc, char **argv) {
     string<arena> out = "";
-    int changed = 0;
-    if (argc == 0) {
-        Commit *h = head_commit(db);
-        Commit *w = working_tree(db);
-        changed = diff_trees(db, h, w, &out);
-        if (changed == 0) printf("no changes between HEAD and the working tree\n");
-    } else if (argc == 1) {
-        int ci = resolve_commit(db, argv[0]);
-        if (ci < 0) return fail("unknown commit or branch: %s", argv[0]);
-        Commit *w = working_tree(db);
-        changed = diff_trees(db, db->commit_at(ci), w, &out);
-        if (changed == 0) printf("no changes between %s and the working tree\n", argv[0]);
-    } else {
-        int ai = resolve_commit(db, argv[0]);
-        int bi = resolve_commit(db, argv[1]);
-        if (ai < 0) return fail("unknown commit or branch: %s", argv[0]);
-        if (bi < 0) return fail("unknown commit or branch: %s", argv[1]);
-        changed = diff_trees(db, db->commit_at(ai), db->commit_at(bi), &out);
-        if (changed == 0) printf("no changes between %s and %s\n", argv[0], argv[1]);
-    }
-    if ((int)out.length()) write_all(stdout, out.c_str(), (size_t)(int)out.length());
+    emit_row(&out, db, r, 1, 0, have_rev ? target : 0, 0);
+    sb_addc(&out, '\n');
+    sb_out(&out);
+    out.drop();
     return 0;
 }
 
-static int cmd_branch(Db *db, int argc, char **argv) {
-    if (argc == 0) {
-        for (int i = 0; i < db->nrefs(); i++) {
-            printf("%s%s\n", strcmp(db->ref_at(i)->name, db->head) == 0 ? "* " : "  ", db->ref_at(i)->name);
-        }
-        return 0;
-    }
-    if (strcmp(argv[0], "-d") == 0) {
-        if (argc < 2) return fail("usage: branch -d <name>");
-        if (strcmp(argv[1], db->head) == 0) return fail("cannot delete the checked-out branch '%s'", argv[1]);
-        int i = ref_find(db, argv[1]);
-        if (i < 0) return fail("no such branch: %s", argv[1]);
-        /* the ref can only be removed by a tombstone in the log */
-        Stage tmp;
-        (void)tmp;
-        string<arena> r = "";
-        sb_adds(&r, "unref ");
-        sb_adds(&r, argv[1]);
-        log_record(db, &r);
-        db->refs.erase((size_t)i);
-        printf("Deleted branch %s\n", argv[1]);
-        return 0;
-    }
-    if (argc > 1) return fail("usage: branch [name | -d name]");
-    Commit *h = head_commit(db);
-    if (!h) return fail("no commits yet: nothing to branch from");
-    if (ref_find(db, argv[0]) >= 0) return fail("branch '%s' already exists", argv[0]);
+static int cmd_delete(Db *db, int argc, char **argv) {
+    if (argc < 3) return set_err("ERR_INVALID_ARG");
+    const char *id = argv[2];
+    if (check_id(id)) return -1;
+    for (int i = 3; i < argc; i++) return set_err("ERR_INVALID_ARG");
+    const char *branch = db->get_write_branch();
+    Commit *head = branch_head(db, branch);
+    Rev *cur = head ? tree_get(db, head, id) : nullptr;
+    if (!cur) return set_err("ERR_NOT_FOUND");
+    long rev = 0;
+    publish_one(db, branch, 'd', id, nullptr, &rev);
     string<arena> r = "";
-    sb_adds(&r, "ref ");
-    str_eadd(&r, argv[0]);
-    sb_addc(&r, ' ');
-    sb_adds(&r, h->sha);
-    log_record(db, &r);
-    ref_set(db, argv[0], h->sha);
-    printf("Created branch %s at %.7s\n", argv[0], h->sha);
-    return 0;
-}
-
-static int cmd_checkout(Db *db, int argc, char **argv) {
-    int force = 0;
-    const char *name = nullptr;
-    for (int i = 0; i < argc; i++) {
-        if (strcmp(argv[i], "--force") == 0) force = 1;
-        else if (!name) name = argv[i];
-        else return fail("usage: checkout <branch> [--force]");
-    }
-    if (!name) return fail("usage: checkout <branch> [--force]");
-    int i = ref_find(db, name);
-    if (i < 0) return fail("no such branch: %s", name);
-    if (db->ref_at(i)->sha[0] == 0) return fail("branch '%s' has no commits", name);
-    if (strcmp(name, db->head) == 0) { printf("Already on '%s'\n", name); return 0; }
-    if (!force && !stage_is_clean(db)) {
-        return fail("you have staged changes; commit them or use 'checkout %s --force'", name);
-    }
-    if (db->nstage()) {
-        string<arena> r = "";
-        sb_adds(&r, "clear");
-        log_record(db, &r);
-        stage_clear(db);
-    }
-    snprintf(db->head, sizeof(db->head), "%s", name);
-    string<arena> r = "";
-    sb_adds(&r, "head ");
-    str_eadd(&r, name);
-    log_record(db, &r);
-    printf("Switched to branch '%s' (%.7s)\n", name, db->ref_at(i)->sha);
-    return 0;
-}
-
-static int is_ancestor(Db *db, const char *anc, const char *desc) {
-    if (strcmp(anc, desc) == 0) return 1;
-    /* BFS up from desc */
-    const char *queue[4096];
-    int qn = 0;
-    queue[qn++] = desc;
-    int seen = 0;
-    while (seen < qn) {
-        const char *cur = queue[seen++];
-        int ci = commit_find(db, cur);
-        if (ci < 0) continue;
-        Commit *c = db->commit_at(ci);
-        const char *ps[2] = { c->p1, c->p2 };
-        for (int k = 0; k < 2; k++) {
-            if (ps[k][0] == 0 || strcmp(ps[k], "-") == 0) continue;
-            if (strcmp(ps[k], anc) == 0) return 1;
-            if (qn < 4096) queue[qn++] = ps[k];
-        }
-    }
-    return 0;
-}
-
-static int find_merge_base(Db *db, const char *a, const char *b) {
-    /* all ancestors of a */
-    static char set[4096][SHA_LEN + 1];
-    int nset = 0;
-    const char *queue[4096];
-    int qn = 0;
-    queue[qn++] = a;
-    int seen = 0;
-    while (seen < qn) {
-        const char *cur = queue[seen++];
-        int dup = 0;
-        for (int i = 0; i < nset; i++) if (strcmp(set[i], cur) == 0) { dup = 1; break; }
-        if (dup) continue;
-        snprintf(set[nset++], SHA_LEN + 1, "%s", cur);
-        int ci = commit_find(db, cur);
-        if (ci < 0) continue;
-        Commit *c = db->commit_at(ci);
-        if (c->p1[0] && strcmp(c->p1, "-") != 0 && qn < 4096) queue[qn++] = c->p1;
-        if (c->p2[0] && strcmp(c->p2, "-") != 0 && qn < 4096) queue[qn++] = c->p2;
-    }
-    /* BFS from b to the nearest common ancestor */
-    qn = 0;
-    seen = 0;
-    queue[qn++] = b;
-    while (seen < qn) {
-        const char *cur = queue[seen++];
-        for (int i = 0; i < nset; i++)
-            if (strcmp(set[i], cur) == 0) return commit_find(db, cur);
-        int ci = commit_find(db, cur);
-        if (ci < 0) continue;
-        Commit *c = db->commit_at(ci);
-        if (c->p1[0] && strcmp(c->p1, "-") != 0 && qn < 4096) queue[qn++] = c->p1;
-        if (c->p2[0] && strcmp(c->p2, "-") != 0 && qn < 4096) queue[qn++] = c->p2;
-    }
-    return -1;
-}
-
-static int cmd_merge(Db *db, int argc, char **argv) {
-    if (argc < 1) return fail("usage: merge <branch>");
-    const char *them_name = argv[0];
-    int ri = ref_find(db, them_name);
-    if (ri < 0) return fail("no such branch: %s", them_name);
-    Commit *ours = head_commit(db);
-    if (!ours) return fail("no commits on the current branch");
-    Commit *theirs = db->commit_at(commit_find(db, db->ref_at(ri)->sha));
-    if (!stage_is_clean(db)) return fail("you have staged changes; commit or unstage them first");
-
-    if (strcmp(ours->sha, theirs->sha) == 0) { printf("Already up to date.\n"); return 0; }
-    if (is_ancestor(db, theirs->sha, ours->sha)) {
-        printf("Already up to date (%s is an ancestor of %s).\n", them_name, db->head);
-        return 0;
-    }
-    if (is_ancestor(db, ours->sha, theirs->sha)) {
-        /* fast-forward */
-        string<arena> r = "";
-        sb_adds(&r, "ref ");
-        str_eadd(&r, db->head);
-        sb_addc(&r, ' ');
-        sb_adds(&r, theirs->sha);
-        log_record(db, &r);
-        ref_set(db, db->head, theirs->sha);
-        printf("Fast-forward %s -> %.7s\n", db->head, theirs->sha);
-        printf(" %d record(s) now visible\n", theirs->nent);
-        return 0;
-    }
-
-    int basei = find_merge_base(db, ours->sha, theirs->sha);
-    Commit *base = basei >= 0 ? db->commit_at(basei) : nullptr;
-    if (base) printf("Merge base: %.7s\n", base->sha);
-
-    vector<char*, arena> kk;
-    if (base) for (int i = 0; i < base->nent; i++) keys_add(db, &kk, base->ent[i].key);
-    for (int i = 0; i < ours->nent; i++) keys_add(db, &kk, ours->ent[i].key);
-    for (int i = 0; i < theirs->nent; i++) keys_add(db, &kk, theirs->ent[i].key);
-    keys_sort(&kk);
-
-    /* first pass: find conflicts */
-    int nconf = 0, ntake = 0;
-    for (int i = 0; i < (int)kk.length(); i++) {
-        const char *key = kk.at((size_t)i);
-        const char *b = tree_get(db, base, key);
-        const char *o = tree_get(db, ours, key);
-        const char *t = tree_get(db, theirs, key);
-        int ob = o && b ? strcmp(o, b) == 0 : (o == nullptr && b == nullptr);
-        int tb = t && b ? strcmp(t, b) == 0 : (t == nullptr && b == nullptr);
-        int ot = o && t ? strcmp(o, t) == 0 : (o == nullptr && t == nullptr);
-        if (ot) continue;
-        if (ob) { ntake++; continue; }
-        if (tb) continue;
-        /* conflict: both sides changed the record differently */
-        nconf++;
-        printf("CONFLICT (content): %s\n", key);
-        int bl = 0, ol = 0, tl = 0;
-        const char *bd = b ? blob_data(db, b, &bl) : nullptr;
-        const char *od = o ? blob_data(db, o, &ol) : nullptr;
-        const char *td = t ? blob_data(db, t, &tl) : nullptr;
-        printf("  base  : %s", bd ? "" : "(absent)\n");
-        if (bd) print_escaped_line(bd, bl);
-        printf("  ours  : %s", od ? "" : "(absent)\n");
-        if (od) print_escaped_line(od, ol);
-        printf("  theirs: %s", td ? "" : "(absent)\n");
-        if (td) print_escaped_line(td, tl);
-    }
-    keys_free(&kk);
-    if (nconf > 0) {
-        printf("Automatic merge failed; %d conflict(s). Resolve with 'set'/'rm' and commit.\n", nconf);
-        return 1;
-    }
-
-    /* clean 3-way merge: rebuild merged tree and commit with two parents */
-    Commit m2;
-    memset(&m2, 0, sizeof(m2));
-    vector<char*, arena> k2;
-    if (base) for (int i = 0; i < base->nent; i++) keys_add(db, &k2, base->ent[i].key);
-    for (int i = 0; i < ours->nent; i++) keys_add(db, &k2, ours->ent[i].key);
-    for (int i = 0; i < theirs->nent; i++) keys_add(db, &k2, theirs->ent[i].key);
-    keys_sort(&k2);
-    for (int i = 0; i < (int)k2.length(); i++) {
-        const char *key = k2.at((size_t)i);
-        const char *b = tree_get(db, base, key);
-        const char *o = tree_get(db, ours, key);
-        const char *t = tree_get(db, theirs, key);
-        int ob = o && b ? strcmp(o, b) == 0 : (o == nullptr && b == nullptr);
-        int tb = t && b ? strcmp(t, b) == 0 : (t == nullptr && b == nullptr);
-        int ot = o && t ? strcmp(o, t) == 0 : (o == nullptr && t == nullptr);
-        if (ot) { if (o) tree_put(db, &m2, key, o); }
-        else if (ob) { if (t) tree_put(db, &m2, key, t); }
-        else if (tb) { if (o) tree_put(db, &m2, key, o); }
-    }
-    keys_free(&k2);
-    qsort(m2.ent, (size_t)m2.nent, sizeof(Entry), cmp_entry);
-    long ts = (long)time(nullptr);
-    char msg[256];
-    snprintf(msg, sizeof(msg), "Merge branch '%s' into %s", them_name, db->head);
-    string<arena> hb = "";
-    sb_adds(&hb, "merge\n");
-    sb_adds(&hb, ours->sha);
-    sb_addc(&hb, '\n');
-    sb_adds(&hb, theirs->sha);
-    sb_addc(&hb, '\n');
-    sb_addint(&hb, ts);
-    sb_addc(&hb, '\n');
-    sb_adds(&hb, msg);
-    sb_addc(&hb, '\n');
-    for (int i = 0; i < m2.nent; i++) {
-        sb_adds(&hb, m2.ent[i].key);
-        sb_addc(&hb, '=');
-        sb_adds(&hb, m2.ent[i].blob);
-        sb_addc(&hb, '\n');
-    }
-    char sha[SHA_LEN + 1];
-    hash_hex(hb.c_str(), (int)hb.length(), sha);
-
-    string<arena> r = "";
-    sb_adds(&r, "commit ");
-    sb_adds(&r, sha);
-    sb_addc(&r, ' ');
-    sb_adds(&r, ours->sha);
-    sb_addc(&r, ' ');
-    sb_adds(&r, theirs->sha);
-    sb_addc(&r, ' ');
-    sb_addint(&r, ts);
-    sb_addc(&r, ' ');
-    str_eadd(&r, db->head);
-    sb_addc(&r, ' ');
-    str_eadd(&r, msg);
-    log_record(db, &r);
-    for (int i = 0; i < m2.nent; i++) {
-        string<arena> e = "";
-        sb_adds(&e, "entry ");
-        sb_adds(&e, sha);
-        sb_addc(&e, ' ');
-        str_eadd(&e, m2.ent[i].key);
-        sb_addc(&e, ' ');
-        sb_adds(&e, m2.ent[i].blob);
-        log_record(db, &e);
-        
-    }
-    string<arena> rr = "";
-    sb_adds(&rr, "ref ");
-    str_eadd(&rr, db->head);
-    sb_addc(&rr, ' ');
-    sb_adds(&rr, sha);
-    log_record(db, &rr);
-    add_commit_record(db, sha, ours->sha, theirs->sha, ts, db->head, msg);
-    Commit *nc = db->commit_at(db->ncommits() - 1);
-    for (int i = 0; i < m2.nent; i++) tree_put(db, nc, m2.ent[i].key, m2.ent[i].blob);
-    ref_set(db, db->head, sha);
-    printf("Merge made by 3-way merge: %d record(s), %d taken from '%s'\n", nc->nent, ntake, them_name);
-    printf("[%s %.7s] %s\n", db->head, sha, msg);
-    
+    sb_adds(&r, "{\"id\":");
+    sb_json_quote_cstr(&r, id);
+    sb_adds(&r, ",\"rev\":");
+    sb_addint(&r, rev);
+    sb_adds(&r, ",\"op\":\"delete\"}\n");
+    sb_out(&r);
+    r.drop();
     return 0;
 }
 
 static int cmd_restore(Db *db, int argc, char **argv) {
-    if (argc < 1) return fail("usage: restore <commit> [key]");
-    int ci = resolve_commit(db, argv[0]);
-    if (ci < 0) return fail("unknown commit or branch: %s", argv[0]);
-    Commit *c = db->commit_at(ci);
-    int n = 0;
-    if (argc >= 2) {
-        const char *b = tree_get(db, c, argv[1]);
-        Stage *st = stage_find(db, argv[1]);
+    if (argc < 5 || strcmp(argv[3], "--rev") != 0) return set_err("ERR_INVALID_ARG");
+    const char *id = argv[2];
+    if (check_id(id)) return -1;
+    long target = 0;
+    if (!parse_u64_strict(argv[4], &target, 0)) return set_err("ERR_INVALID_ARG");
+    for (int i = 5; i < argc; i++) return set_err("ERR_INVALID_ARG");
+    if (target > db->get_latest()) return set_err("ERR_REV_OUT_OF_RANGE");
+    if (target < db->get_floor()) return set_err("ERR_HISTORY_PRUNED");
+    const char *branch = db->get_write_branch();
+    Commit *head = branch_head(db, branch);
+    Rev *old = resolve_at(db, head, id, target);
+    if (!old) return set_err("ERR_NOT_FOUND");
+    long rev = 0;
+    publish_one(db, branch, old->kind, id, old->blob, &rev);
+    string<arena> r = "";
+    sb_adds(&r, "{\"id\":");
+    sb_json_quote_cstr(&r, id);
+    sb_adds(&r, ",\"rev\":");
+    sb_addint(&r, rev);
+    sb_adds(&r, ",\"op\":\"restore\",\"restored_from_rev\":");
+    sb_addint(&r, old->rev);
+    sb_adds(&r, "}\n");
+    sb_out(&r);
+    r.drop();
+    return 0;
+}
+
+static int cmd_history(Db *db, int argc, char **argv) {
+    if (argc < 3) return set_err("ERR_INVALID_ARG");
+    const char *id = argv[2];
+    if (check_id(id)) return -1;
+    int selected = 0;
+    Commit *view = branch_head(db, db->get_active());
+    for (int i = 3; i < argc; i += 2) {
+        if (i + 1 >= argc) return set_err("ERR_INVALID_ARG");
+        if (!selected && (strcmp(argv[i], "--branch") == 0 || strcmp(argv[i], "--snapshot") == 0 ||
+                          strcmp(argv[i], "--commit") == 0)) {
+            if (resolve_selector(db, argv[i], argv[i + 1], &view)) return -1;
+            selected = 1;
+        } else return set_err("ERR_INVALID_ARG");
+    }
+    vector<Commit*, arena> chain;
+    first_parent_chain(db, view, &chain);
+    vector<Rev*, arena> rows;
+    for (int i = 0; i < (int)chain.length(); i++) {
+        Commit *c = chain.at((size_t)i);
+        for (int k = 0; k < c->nchg; k++) {
+            Rev *r = rev_by_num(db, c->chg[k]);
+            if (r && strcmp(r->id, id) == 0) rows.push(r);
+        }
+    }
+    chain.drop();
+    if (rows.length() == 0) { rows.drop(); return set_err("ERR_NOT_FOUND"); }
+    string<arena> out = "";
+    sb_adds(&out, "{\"id\":");
+    sb_json_quote_cstr(&out, id);
+    sb_adds(&out, ",\"revisions\":[");
+    for (int i = 0; i < (int)rows.length(); i++) {
+        if (i > 0) sb_addc(&out, ',');
+        emit_row(&out, db, rows.at((size_t)i), 0, 1, 0, 1);
+    }
+    sb_adds(&out, "]}\n");
+    sb_out(&out);
+    out.drop();
+    rows.drop();
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* commands: branch, snapshot, use, log, scan, export, diff            */
+/* ------------------------------------------------------------------ */
+
+static void emit_ref_result(Db *db, char type, const char *name, long commit_gen, long rev, Commit *active_view) {
+    (void)active_view;
+    string<arena> r = "";
+    sb_adds(&r, "{\"name\":");
+    sb_json_quote_cstr(&r, name);
+    sb_adds(&r, ",\"commit\":");
+    sb_addint(&r, commit_gen);
+    sb_adds(&r, ",\"rev\":");
+    sb_addint(&r, rev);
+    sb_adds(&r, ",\"branch\":");
+    sb_json_quote_cstr(&r, db->get_active());
+    sb_adds(&r, "}\n");
+    sb_out(&r);
+    r.drop();
+    (void)type;
+}
+
+static int cmd_branch_snapshot_use(Db *db, int argc, char **argv) {
+    const char *op = argv[0];
+    if (strcmp(op, "use") == 0) {
+        if (argc != 3) return set_err("ERR_INVALID_ARG");
+        long g = branch_head_gen(db, argv[2]);
+        if (g < 0) return set_err("ERR_NOT_FOUND");
+        meta_tx(db);
+        db->set_active(argv[2]);
         string<arena> r = "";
-        sb_adds(&r, "stage ");
-        str_eadd(&r, argv[1]);
-        if (b) { sb_addc(&r, ' '); sb_adds(&r, b); stage_set(db, argv[1], b); }
-        else { sb_adds(&r, " -"); stage_set(db, argv[1], nullptr); }
-        log_record(db, &r);
-        printf("Restored %s from %.7s\n", argv[1], c->sha);
+        sb_adds(&r, "active ");
+        sb_add_escs(&r, argv[2]);
+        log_line(db, &r);
+        Commit *head = g > 0 ? commit_by_gen(db, g) : nullptr;
+        emit_ref_result(db, 'b', argv[2], view_gen(head), head ? head->latest : 0, head);
         return 0;
     }
-    /* whole tree: stage every difference between the target tree and the working tree */
-    vector<char*, arena> kk;
-    for (int i = 0; i < c->nent; i++) keys_add(db, &kk, c->ent[i].key);
-    Commit *h = head_commit(db);
-    if (h) for (int i = 0; i < h->nent; i++) keys_add(db, &kk, h->ent[i].key);
-    for (int i = 0; i < db->nstage(); i++) keys_add(db, &kk, db->stage_at(i)->key);
-    keys_sort(&kk);
-    for (int i = 0; i < (int)kk.length(); i++) {
-        const char *key = kk.at((size_t)i);
-        const char *want = tree_get(db, c, key);
-        Stage *st = stage_find(db, key);
-        const char *have = st ? (st->blob[0] ? st->blob : nullptr) : tree_get(db, h, key);
-        if (want == have || (want && have && strcmp(want, have) == 0)) continue;
+    int is_snap = strcmp(op, "snapshot") == 0;
+    int is_branch = strcmp(op, "branch") == 0;
+    if (!is_snap && !is_branch) return set_err("ERR_INVALID_ARG");
+    char rtype = is_snap ? 's' : 'b';
+    if (argc == 3 && strcmp(argv[2], "list") == 0) {
         string<arena> r = "";
-        sb_adds(&r, "stage ");
-        str_eadd(&r, key);
-        if (want) { sb_addc(&r, ' '); sb_adds(&r, want); stage_set(db, key, want); }
-        else { sb_adds(&r, " -"); stage_set(db, key, nullptr); }
-        log_record(db, &r);
-        n++;
+        sb_adds(&r, is_snap ? "{\"snapshots\":[" : "{\"branches\":[");
+        int first = 1;
+        if (is_branch) {
+            /* main is implicit; list it first */
+            Commit *h = branch_head(db, "main");
+            sb_adds(&r, "{\"name\":\"main\",\"commit\":");
+            sb_addint(&r, view_gen(h));
+            sb_adds(&r, ",\"rev\":");
+            sb_addint(&r, h ? h->latest : 0);
+            if (strcmp(db->get_active(), "main") == 0) sb_adds(&r, ",\"active\":true");
+            sb_addc(&r, '}');
+            first = 0;
+        }
+        for (int i = 0; i < db->nrefs(); i++) {
+            Ref *ref = db->ref_at(i);
+            if (ref->type != rtype) continue;
+            if (is_branch && strcmp(ref->name, "main") == 0) continue;
+            Commit *h = ref->gen > 0 ? commit_by_gen(db, ref->gen) : nullptr;
+            if (!first) sb_addc(&r, ',');
+            first = 0;
+            sb_adds(&r, "{\"name\":");
+            sb_json_quote_cstr(&r, ref->name);
+            sb_adds(&r, ",\"commit\":");
+            sb_addint(&r, ref->gen);
+            sb_adds(&r, ",\"rev\":");
+            sb_addint(&r, h ? h->latest : 0);
+            if (is_branch && strcmp(ref->name, db->get_active()) == 0) sb_adds(&r, ",\"active\":true");
+            sb_addc(&r, '}');
+        }
+        sb_adds(&r, is_snap ? "]}\n" : "]}\n");
+        sb_out(&r);
+        r.drop();
+        return 0;
     }
-    keys_free(&kk);
-    printf("Restored %d record(s) from %.7s into the staging area\n", n, c->sha);
-    return 0;
+    if (argc == 4 && strcmp(argv[2], "create") == 0) {
+        const char *name = argv[3];
+        if (!valid_name(name)) return set_err("ERR_INVALID_ARG");
+        if (ref_find(db, rtype, name)) return set_err("ERR_ALREADY_EXISTS");
+        if (is_branch && strcmp(name, "main") == 0) return set_err("ERR_ALREADY_EXISTS");
+        long src = 0;
+        long src_rev = 0;
+        if (is_snap) {
+            Commit *h = branch_head(db, db->get_active());
+            src = view_gen(h);
+            src_rev = h ? h->latest : 0;
+        } else {
+            Commit *h = branch_head(db, db->get_active());
+            src = view_gen(h);
+            src_rev = h ? h->latest : 0;
+        }
+        meta_tx(db);
+        log_ref_set(db, rtype, name, src);
+        emit_ref_result(db, rtype, name, src, src_rev, nullptr);
+        return 0;
+    }
+    if (argc == 6 && is_branch && strcmp(argv[2], "create") == 0 &&
+        (strcmp(argv[4], "--snapshot") == 0 || strcmp(argv[4], "--from") == 0)) {
+        const char *name = argv[3];
+        if (!valid_name(name) || !valid_name(argv[5])) return set_err("ERR_INVALID_ARG");
+        if (ref_find(db, 'b', name) || strcmp(name, "main") == 0) return set_err("ERR_ALREADY_EXISTS");
+        long src = 0;
+        Commit *h = nullptr;
+        if (strcmp(argv[4], "--snapshot") == 0) {
+            src = snapshot_head_gen(db, argv[5]);
+            if (src < 0) return set_err("ERR_NOT_FOUND");
+            h = src > 0 ? commit_by_gen(db, src) : nullptr;
+        } else {
+            long g = branch_head_gen(db, argv[5]);
+            if (g < 0) return set_err("ERR_NOT_FOUND");
+            src = g;
+            h = src > 0 ? commit_by_gen(db, src) : nullptr;
+        }
+        meta_tx(db);
+        log_ref_set(db, 'b', name, src);
+        emit_ref_result(db, 'b', name, src, h ? h->latest : 0, h);
+        return 0;
+    }
+    if (argc == 4 && strcmp(argv[2], "drop") == 0) {
+        const char *name = argv[3];
+        if (!valid_name(name)) return set_err("ERR_INVALID_ARG");
+        if (is_branch && strcmp(name, db->get_active()) == 0) return set_err("ERR_INVALID_ARG");
+        if (is_branch && strcmp(name, "main") == 0) return set_err("ERR_INVALID_ARG");
+        if (!ref_find(db, rtype, name)) return set_err("ERR_NOT_FOUND");
+        meta_tx(db);
+        log_ref_remove(db, rtype, name);
+        Commit *h = branch_head(db, db->get_active());
+        emit_ref_result(db, rtype, name, view_gen(h), h ? h->latest : 0, h);
+        return 0;
+    }
+    return set_err("ERR_INVALID_ARG");
 }
 
-static int cmd_compact(Db *db) {
-    FILE *probe = fopen(db->path, "rb");
-    long before = 0;
-    if (probe) { fseek(probe, 0, SEEK_END); before = ftell(probe); fclose(probe); }
+static int cmd_log(Db *db, int argc, char **argv) {
+    long max = -1;
+    int selected = 0;
+    Commit *view = branch_head(db, db->get_active());
+    for (int i = 2; i < argc; i += 2) {
+        if (i + 1 >= argc) return set_err("ERR_INVALID_ARG");
+        if (strcmp(argv[i], "--limit") == 0 && max < 0) {
+            if (!parse_u64_strict(argv[i + 1], &max, 4)) return set_err("ERR_INVALID_ARG");
+            /* allow 0 limit? parse_u64 allow_zero handled by explicit check */
+        } else if (!selected && (strcmp(argv[i], "--branch") == 0 || strcmp(argv[i], "--snapshot") == 0)) {
+            if (resolve_selector(db, argv[i], argv[i + 1], &view)) return -1;
+            selected = 1;
+        } else return set_err("ERR_INVALID_ARG");
+    }
+    /* collect reachable commits */
+    vector<Commit*, arena> seen;
+    vector<Commit*, arena> stack;
+    if (view) stack.push(view);
+    while (stack.length() > 0) {
+        Commit *c = stack.at(stack.length() - 1);
+        stack.pop();
+        int dup = 0;
+        for (int i = 0; i < (int)seen.length(); i++) if (seen.at((size_t)i) == c) { dup = 1; break; }
+        if (dup) continue;
+        seen.push(c);
+        Commit *p1 = commit_by_gen(db, c->p1);
+        Commit *p2 = commit_by_gen(db, c->p2);
+        if (p1) stack.push(p1);
+        if (p2) stack.push(p2);
+    }
+    stack.drop();
+    /* sort by gen descending (simple insertion sort) */
+    for (int i = 1; i < (int)seen.length(); i++) {
+        Commit *cur = seen.at((size_t)i);
+        int j = i - 1;
+        while (j >= 0 && seen.at((size_t)j)->gen < cur->gen) {
+            seen.set((size_t)(j + 1), seen.at((size_t)j));
+            j--;
+        }
+        seen.set((size_t)(j + 1), cur);
+    }
     string<arena> out = "";
-    sb_adds(&out, "CDB1\n");
-    /* blobs referenced by any commit tree */
-    for (int i = 0; i < db->nblobs(); i++) {
-        int used = 0;
-        for (int c = 0; c < db->ncommits() && !used; c++) {
-            Commit *cc = db->commit_at(c);
-            for (int e = 0; e < cc->nent; e++)
-                if (strcmp(cc->ent[e].blob, db->blob_at(i)->sha) == 0) { used = 1; break; }
-        }
-        if (!used) continue;
-        sb_adds(&out, "blob ");
-        sb_adds(&out, db->blob_at(i)->sha);
-        sb_addc(&out, ' ');
-        str_escape(&out, db->blob_at(i)->data, db->blob_at(i)->len);
-        sb_addc(&out, '\n');
+    long printed = 0;
+    for (int i = 0; i < (int)seen.length(); i++) {
+        if (max >= 0 && printed >= max) break;
+        Commit *c = seen.at((size_t)i);
+        sb_adds(&out, "{\"commit\":");
+        sb_addint(&out, c->gen);
+        sb_adds(&out, ",\"parents\":[");
+        if (c->p1) sb_addint(&out, c->p1);
+        if (c->p2) { if (c->p1) sb_addc(&out, ','); sb_addint(&out, c->p2); }
+        sb_adds(&out, "],\"op\":");
+        sb_adds(&out, c->p2 ? "\"merge\"" : "\"edit\"");
+        sb_adds(&out, ",\"rev\":");
+        sb_addint(&out, c->latest);
+        sb_adds(&out, ",\"changes\":");
+        sb_addint(&out, c->nchanges);
+        sb_adds(&out, "}\n");
+        printed++;
+        if (out.length() > 60000) { sb_out(&out); out.drop(); }
     }
-    for (int i = 0; i < db->ncommits(); i++) {
-        Commit *c = db->commit_at(i);
-        string<arena> line = "";
-        sb_adds(&line, "commit ");
-        sb_adds(&line, c->sha);
-        sb_addc(&line, ' ');
-        sb_adds(&line, c->p1[0] ? c->p1 : "-");
-        sb_addc(&line, ' ');
-        sb_adds(&line, c->p2[0] ? c->p2 : "-");
-        sb_addc(&line, ' ');
-        sb_addint(&line, c->ts);
-        sb_addc(&line, ' ');
-        str_eadd(&line, c->branch);
-        sb_addc(&line, ' ');
-        str_eadd(&line, c->msg);
-        sb_addc(&line, '\n');
-        sb_addn(&out, line.c_str(), (int)line.length());
-        
-        for (int e = 0; e < c->nent; e++) {
-            string<arena> el = "";
-            sb_adds(&el, "entry ");
-            sb_adds(&el, c->sha);
-            sb_addc(&el, ' ');
-            str_eadd(&el, c->ent[e].key);
-            sb_addc(&el, ' ');
-            sb_adds(&el, c->ent[e].blob);
-            sb_addc(&el, '\n');
-            sb_addn(&out, el.c_str(), (int)el.length());
-            
-        }
-    }
-    for (int i = 0; i < db->nrefs(); i++) {
-        if (db->ref_at(i)->sha[0] == 0) continue;
-        sb_adds(&out, "ref ");
-        sb_adds(&out, db->ref_at(i)->name);
-        sb_addc(&out, ' ');
-        sb_adds(&out, db->ref_at(i)->sha);
-        sb_addc(&out, '\n');
-    }
-    sb_adds(&out, "head ");
-    sb_adds(&out, db->head);
-    sb_addc(&out, '\n');
-    for (int i = 0; i < db->nstage(); i++) {
-        string<arena> sl = "";
-        sb_adds(&sl, "stage ");
-        str_eadd(&sl, db->stage_at(i)->key);
-        sb_addc(&sl, ' ');
-        sb_adds(&sl, db->stage_at(i)->blob[0] ? db->stage_at(i)->blob : "-");
-        sb_addc(&sl, '\n');
-        sb_addn(&out, sl.c_str(), (int)sl.length());
-        
-    }
-    FILE *fp = fopen(db->path, "wb");
-    if (!fp) return fail("cannot rewrite %s", db->path);
-    write_all(fp, out.c_str(), (size_t)(int)out.length());
-    fclose(fp);
-    printf("compacted %s: %ld -> %d bytes\n", db->path, before, (int)out.length());
+    if (out.length()) sb_out(&out);
+    out.drop();
+    seen.drop();
     return 0;
 }
 
-static int cmd_verify(Db *db) {
-    int problems = 0;
-    for (int i = 0; i < db->ncommits(); i++) {
-        Commit *c = db->commit_at(i);
-        for (int e = 0; e < c->nent; e++) {
-            if (blob_find(db, c->ent[e].blob) < 0) {
-                printf("missing blob %s for %s in commit %.7s\n", c->ent[e].blob, c->ent[e].key, c->sha);
-                problems++;
+/* collect sorted live keys of a view (prefix-filtered) */
+static void collect_live_keys(Db *db, Commit *view, const char *prefix, vector<char*, arena> *keys) {
+    if (!view) return;
+    int plen = (int)strlen(prefix);
+    for (int i = 0; i < view->nent; i++) {
+        const char *k = view->ent[i].key;
+        if (plen && strncmp(k, prefix, (size_t)plen) != 0) continue;
+        keys->push(db->dup(k));
+    }
+    int n = (int)keys->length();
+    sort_keys(keys);
+}
+
+static int cmd_scan_export(Db *db, int argc, char **argv, int is_export) {
+    int selected = 0;
+    Commit *view = branch_head(db, db->get_active());
+    const char *prefix = "";
+    int keys_only = 0;
+    int all_rev = 0;
+    int jsonl = 0;
+    for (int i = 2; i < argc; i++) {
+        if (strcmp(argv[i], "--prefix") == 0 && i + 1 < argc) { prefix = argv[++i]; continue; }
+        if (is_export && strcmp(argv[i], "--format") == 0 && i + 1 < argc && strcmp(argv[i + 1], "jsonl") == 0 && !jsonl) {
+            jsonl = 1; i++; continue;
+        }
+        if (!is_export && strcmp(argv[i], "--keys") == 0 && !keys_only) { keys_only = 1; continue; }
+        if (is_export && strcmp(argv[i], "--all-revisions") == 0 && !all_rev) { all_rev = 1; continue; }
+        if (!selected && (strcmp(argv[i], "--branch") == 0 || strcmp(argv[i], "--snapshot") == 0 ||
+                          strcmp(argv[i], "--commit") == 0) && i + 1 < argc) {
+            if (resolve_selector(db, argv[i], argv[i + 1], &view)) return -1;
+            selected = 1; i++; continue;
+        }
+        return set_err("ERR_INVALID_ARG");
+    }
+    if (is_export && !jsonl) return set_err("ERR_INVALID_ARG");
+    string<arena> out = "";
+    int plen = (int)strlen(prefix);
+    if (all_rev) {
+        vector<Commit*, arena> chain;
+        first_parent_chain(db, view, &chain);
+        for (int i = 0; i < (int)chain.length(); i++) {
+            Commit *c = chain.at((size_t)i);
+            for (int k = 0; k < c->nchg; k++) {
+                Rev *r = rev_by_num(db, c->chg[k]);
+                if (!r) continue;
+                if (plen && strncmp(r->id, prefix, (size_t)plen) != 0) continue;
+                emit_row(&out, db, r, 1, 1, 0, 1);
+                sb_addc(&out, '\n');
+                if (out.length() > 60000) { sb_out(&out); out.drop(); }
             }
         }
-        if (c->p1[0] && strcmp(c->p1, "-") != 0 && commit_find(db, c->p1) < 0) {
-            printf("commit %.7s has a missing parent %.7s\n", c->sha, c->p1);
-            problems++;
+        chain.drop();
+    } else {
+        vector<char*, arena> keys;
+        collect_live_keys(db, view, prefix, &keys);
+        for (int i = 0; i < (int)keys.length(); i++) {
+            Rev *r = tree_get(db, view, keys.at((size_t)i));
+            if (!r) continue;
+            if (keys_only) {
+                sb_adds(&out, "{\"id\":");
+                sb_json_quote_cstr(&out, r->id);
+                sb_adds(&out, ",\"rev\":");
+                sb_addint(&out, r->rev);
+                sb_adds(&out, ",\"type\":");
+                sb_json_quote_cstr(&out, kind_name(r->kind));
+                sb_adds(&out, "}\n");
+            } else {
+                emit_row(&out, db, r, 1, 0, 0, 1);
+                sb_addc(&out, '\n');
+            }
+            if (out.length() > 60000) { sb_out(&out); out.drop(); }
         }
+        keys.drop();
     }
-    for (int i = 0; i < db->nrefs(); i++) {
-        if (db->ref_at(i)->sha[0] && commit_find(db, db->ref_at(i)->sha) < 0) {
-            printf("branch %s points at a missing commit\n", db->ref_at(i)->name);
-            problems++;
-        }
-    }
-    printf("verified %d commit(s), %d blob(s), %d branch(es): %s\n", db->ncommits(), db->nblobs(), db->nrefs(),
-           problems == 0 ? "OK" : "PROBLEMS");
-    return problems == 0 ? 0 : 1;
-}
-
-static int cmd_stats(Db *db) {
-    printf("database: %s\n", db->path);
-    printf("head:     %s\n", db->head);
-    printf("commits:  %d\n", db->ncommits());
-    printf("blobs:    %d\n", db->nblobs());
-    printf("branches: %d\n", db->nrefs());
-    printf("staged:   %d\n", db->nstage());
+    if (out.length()) sb_out(&out);
+    out.drop();
     return 0;
 }
+
+/* resolve a diff endpoint: branch name, branch:NAME, snapshot:NAME, commit:N, @ */
+static int resolve_endpoint(Db *db, const char *spec, Commit **out) {
+    if (strcmp(spec, "@") == 0) {
+        *out = branch_head(db, db->get_active());
+        return 0;
+    }
+    if (strncmp(spec, "snapshot:", 9) == 0) return resolve_selector(db, "--snapshot", spec + 9, out);
+    if (strncmp(spec, "commit:", 7) == 0) return resolve_selector(db, "--commit", spec + 7, out);
+    if (strncmp(spec, "branch:", 7) == 0) return resolve_selector(db, "--branch", spec + 7, out);
+    return resolve_selector(db, "--branch", spec, out);
+}
+
+static void cell_summary(string<arena> *b, Db *db, Rev *r) {
+    if (!r) { sb_adds(b, "null"); return; }
+    (void)db;
+    sb_adds(b, "{\"rev\":");
+    sb_addint(b, r->rev);
+    sb_adds(b, ",\"type\":");
+    sb_json_quote_cstr(b, kind_name(r->kind));
+    sb_addc(b, '}');
+}
+
+static int cmd_diff(Db *db, int argc, char **argv) {
+    const char *names[2];
+    int nnames = 0;
+    int values = 0;
+    const char *prefix = "";
+    for (int i = 2; i < argc; i++) {
+        if (strcmp(argv[i], "--values") == 0) { values = 1; continue; }
+        if (strcmp(argv[i], "--prefix") == 0 && i + 1 < argc) { prefix = argv[++i]; continue; }
+        if (strncmp(argv[i], "--", 2) == 0) return set_err("ERR_INVALID_ARG");
+        if (nnames >= 2) return set_err("ERR_INVALID_ARG");
+        names[nnames++] = argv[i];
+    }
+    if (nnames < 1) return set_err("ERR_INVALID_ARG");
+    Commit *from = nullptr;
+    Commit *to = nullptr;
+    if (nnames == 1) {
+        from = branch_head(db, db->get_active());
+        if (resolve_endpoint(db, names[0], &to)) return -1;
+    } else {
+        if (resolve_endpoint(db, names[0], &from)) return -1;
+        if (resolve_endpoint(db, names[1], &to)) return -1;
+    }
+    int plen = (int)strlen(prefix);
+    /* candidate keys = union of both trees */
+    vector<char*, arena> keys;
+    if (from) for (int i = 0; i < from->nent; i++) {
+        const char *k = from->ent[i].key;
+        if (plen && strncmp(k, prefix, (size_t)plen) != 0) continue;
+        keys.push(db->dup(k));
+    }
+    if (to) for (int i = 0; i < to->nent; i++) {
+        const char *k = to->ent[i].key;
+        if (plen && strncmp(k, prefix, (size_t)plen) != 0) continue;
+        int found = 0;
+        for (int j = 0; j < (int)keys.length(); j++) if (strcmp(keys.at((size_t)j), k) == 0) { found = 1; break; }
+        if (!found) keys.push(db->dup(k));
+    }
+    sort_keys(&keys);
+    string<arena> out = "";
+    sb_adds(&out, "{\"from\":");
+    sb_addint(&out, view_gen(from));
+    sb_adds(&out, ",\"to\":");
+    sb_addint(&out, view_gen(to));
+    sb_adds(&out, ",\"changes\":[");
+    long count = 0;
+    for (int i = 0; i < (int)keys.length(); i++) {
+        const char *k = keys.at((size_t)i);
+        Rev *a = from ? tree_get(db, from, k) : nullptr;
+        Rev *b = to ? tree_get(db, to, k) : nullptr;
+        int equal = 0;
+        if (!a && !b) equal = 1;
+        else if (a && b) {
+            if (a->kind == b->kind) {
+                Blob *ba = blob_by_sha(db, a->blob);
+                Blob *bb = blob_by_sha(db, b->blob);
+                if (ba && bb && ba->len == bb->len && memcmp(ba->data, bb->data, (size_t)ba->len) == 0) equal = 1;
+            }
+        }
+        if (equal) continue;
+        const char *change = !a ? "added" : (!b ? "removed" : "modified");
+        if (count > 0) sb_addc(&out, ',');
+        sb_adds(&out, "{\"id\":");
+        sb_json_quote_cstr(&out, k);
+        sb_adds(&out, ",\"change\":");
+        sb_json_quote_cstr(&out, change);
+        sb_adds(&out, ",\"before\":");
+        if (values && a) emit_row(&out, db, a, 0, 0, 0, 1);
+        else cell_summary(&out, db, a);
+        sb_adds(&out, ",\"after\":");
+        if (values && b) emit_row(&out, db, b, 0, 0, 0, 1);
+        else cell_summary(&out, db, b);
+        sb_addc(&out, '}');
+        count++;
+        if (out.length() > 60000) { sb_out(&out); out.drop(); }
+    }
+    sb_adds(&out, "],\"count\":");
+    sb_addint(&out, count);
+    sb_adds(&out, "}\n");
+    sb_out(&out);
+    out.drop();
+    keys.drop();
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* commands: merge                                                     */
+/* ------------------------------------------------------------------ */
+
+static int same_cell(Db *db, Rev *a, Rev *b) {
+    if (!a && !b) return 1;
+    if (!a || !b) return 0;
+    if (a->kind != b->kind) return 0;
+    if (a->kind == 'd') return 1;
+    Blob *ba = blob_by_sha(db, a->blob);
+    Blob *bb = blob_by_sha(db, b->blob);
+    if (!ba || !bb) return 0;
+    return ba->len == bb->len && memcmp(ba->data, bb->data, (size_t)ba->len) == 0;
+}
+
+static int is_ancestor_gen(Db *db, long anc, long desc) {
+    if (anc == desc) return 1;
+    if (anc == 0) return 1;
+    long stack[4096];
+    int sp = 0;
+    if (desc != 0) stack[sp++] = desc;
+    int guard = 0;
+    while (sp > 0 && guard++ < 200000) {
+        long g = stack[--sp];
+        Commit *c = commit_by_gen(db, g);
+        if (!c) continue;
+        if (c->p1 == anc || c->p2 == anc) return 1;
+        if (c->p1 && sp < 4096) stack[sp++] = c->p1;
+        if (c->p2 && sp < 4096) stack[sp++] = c->p2;
+    }
+    return 0;
+}
+
+static void add_unique_gen(Db *db, vector<long*, arena> *v, long g) {
+    for (int i = 0; i < (int)v->length(); i++) if (*v->at((size_t)i) == g) return;
+    long *p = (long *)db->alloc(sizeof(long));
+    *p = g;
+    v->push(p);
+}
+
+static void collect_ancestors(Db *db, long start, vector<long*, arena> *out) {
+    long stack[4096];
+    int sp = 0;
+    stack[sp++] = start;
+    int guard = 0;
+    while (sp > 0 && guard++ < 200000) {
+        long g = stack[--sp];
+        int dup = 0;
+        for (int i = 0; i < (int)out->length(); i++) if (*out->at((size_t)i) == g) { dup = 1; break; }
+        if (dup) continue;
+        add_unique_gen(db, out, g);
+        if (g == 0) continue;
+        Commit *c = commit_by_gen(db, g);
+        if (!c) continue;
+        if (sp < 4094) stack[sp++] = c->p1;
+        if (sp < 4094) stack[sp++] = c->p2;
+    }
+}
+
+static int find_merge_bases(Db *db, long a, long b, vector<long*, arena> *bases) {
+    vector<long*, arena> sa;
+    vector<long*, arena> sb;
+    collect_ancestors(db, a, &sa);
+    collect_ancestors(db, b, &sb);
+    for (int i = 0; i < (int)sa.length(); i++) {
+        long c = *sa.at((size_t)i);
+        int in_b = 0;
+        for (int j = 0; j < (int)sb.length(); j++) if (*sb.at((size_t)j) == c) { in_b = 1; break; }
+        if (!in_b) continue;
+        int dominated = 0;
+        for (int j = 0; j < (int)sa.length(); j++) {
+            long d = *sa.at((size_t)j);
+            if (d == c) continue;
+            int d_in_b = 0;
+            for (int k = 0; k < (int)sb.length(); k++) if (*sb.at((size_t)k) == d) { d_in_b = 1; break; }
+            if (!d_in_b) continue;
+            if (is_ancestor_gen(db, c, d)) { dominated = 1; break; }
+        }
+        if (!dominated) add_unique_gen(db, bases, c);
+    }
+    sa.drop();
+    sb.drop();
+    if (bases->length() == 0) { long zero = 0; add_unique_gen(db, bases, zero); }
+    return 0;
+}
+
+static void collect_field_names(Db *db, vector<JField, arena> *fields, vector<char*, arena> *names) {
+    for (int i = 0; i < (int)fields->length(); i++) {
+        JField fld = fields->at((size_t)i);
+        const char *nm = fld.name;
+        int f = 0;
+        for (int j = 0; j < (int)names->length(); j++) if (strcmp(names->at((size_t)j), nm) == 0) { f = 1; break; }
+        if (!f) names->push(db->dup(nm));
+    }
+}
+
+/* combine three JSON objects by top-level fields; returns 1 on success */
+static int combine_fields(Db *db, const char *base, int blen, const char *ours, int olen,
+                          const char *theirs, int tlen, string<arena> *out) {
+    vector<JField, arena> fb;
+    vector<JField, arena> fo;
+    vector<JField, arena> ft;
+    json_split_object(base, blen, &fb);
+    json_split_object(ours, olen, &fo);
+    json_split_object(theirs, tlen, &ft);
+    vector<char*, arena> names;
+    collect_field_names(db, &fb, &names);
+    collect_field_names(db, &fo, &names);
+    collect_field_names(db, &ft, &names);
+    sort_keys(&names);
+    sb_addc(out, '{');
+    int ok = 1;
+    int first = 1;
+    for (int n = 0; n < (int)names.length(); n++) {
+        const char *nm = names.at((size_t)n);
+        const char *bp = ""; int bpl = 0;
+        const char *op = ""; int opl = 0;
+        const char *tp = ""; int tpl = 0;
+        jfield_get(&fb, nm, &bp, &bpl);
+        jfield_get(&fo, nm, &op, &opl);
+        jfield_get(&ft, nm, &tp, &tpl);
+        int b_eq_o = (bpl == opl && (bpl == 0 || memcmp(bp, op, (size_t)bpl) == 0));
+        int b_eq_t = (bpl == tpl && (bpl == 0 || memcmp(bp, tp, (size_t)bpl) == 0));
+        int o_eq_t = (opl == tpl && (opl == 0 || memcmp(op, tp, (size_t)opl) == 0));
+        if (!o_eq_t && !b_eq_o && !b_eq_t) { ok = 0; break; }
+        const char *vp;
+        int vpl;
+        if (b_eq_o) { vp = tp; vpl = tpl; }
+        else { vp = op; vpl = opl; }
+        if (vpl == 0) continue;
+        if (!first) sb_addc(out, ',');
+        first = 0;
+        sb_json_quote_cstr(out, nm);
+        sb_addc(out, ':');
+        sb_addn(out, vp, vpl);
+        if ((long)out->length() > MAX_DOC) { ok = 0; set_err("ERR_LIMIT_EXCEEDED"); break; }
+    }
+    sb_addc(out, '}');
+    names.drop();
+    fb.drop();
+    fo.drop();
+    ft.drop();
+    return ok;
+}
+
+static int cmd_merge(Db *db, int argc, char **argv) {
+    if (argc < 3) return set_err("ERR_INVALID_ARG");
+    const char *source = argv[2];
+    if (!valid_name(source)) return set_err("ERR_INVALID_ARG");
+    const char *branch = db->get_write_branch();
+    if (strcmp(branch, source) == 0) return set_err("ERR_INVALID_ARG");
+    int dry = 0, fields = 0;
+    const char *policy = "";
+    long base_req = -1;
+    long source_head = -1;
+    vector<Choice*, arena> choices;
+    for (int i = 3; i < argc; i++) {
+        if (strcmp(argv[i], "--dry-run") == 0 && !dry) { dry = 1; continue; }
+        if (strcmp(argv[i], "--json-fields") == 0 && !fields) { fields = 1; continue; }
+        if (strcmp(argv[i], "--ours") == 0 && policy[0] == 0) { policy = "ours"; continue; }
+        if (strcmp(argv[i], "--theirs") == 0 && policy[0] == 0) { policy = "theirs"; continue; }
+        if (strcmp(argv[i], "--if-source") == 0 && i + 1 < argc && source_head < 0) {
+            if (!parse_u64_strict(argv[i + 1], &source_head, 1)) return set_err("ERR_INVALID_ARG");
+            i++; continue;
+        }
+        if (strcmp(argv[i], "--base") == 0 && i + 1 < argc && base_req < 0) {
+            if (!parse_u64_strict(argv[i + 1], &base_req, 1)) return set_err("ERR_INVALID_ARG");
+            i++; continue;
+        }
+        if (strcmp(argv[i], "--resolve") == 0 && i + 2 < argc) {
+            const char *key = argv[i + 1];
+            const char *choice = argv[i + 2];
+            if (strcmp(choice, "ours") != 0 && strcmp(choice, "theirs") != 0) return set_err("ERR_INVALID_ARG");
+            if (check_id(key)) return -1;
+            for (int k = 0; k < (int)choices.length(); k++) {
+                if (strcmp(choices.at((size_t)k)->key, key) == 0) return set_err("ERR_INVALID_ARG");
+            }
+            Choice *ch = (Choice *)db->alloc(sizeof(Choice));
+            ch->key = db->dup(key);
+            ch->choice = db->dup(choice);
+            choices.push(ch);
+            i += 2; continue;
+        }
+        return set_err("ERR_INVALID_ARG");
+    }
+    long src_gen = branch_head_gen(db, source);
+    if (src_gen < 0) return set_err("ERR_NOT_FOUND");
+    if (source_head >= 0) {
+        if (source_head != src_gen) {
+            char det[256];
+            snprintf(det, sizeof(det), ",\"source\":\"%s\",\"actual\":%ld", source, src_gen);
+            return set_err_details("ERR_HEAD_CHANGED", det);
+        }
+    }
+    long our_gen = branch_head_gen(db, branch);
+    Commit *ours = our_gen > 0 ? commit_by_gen(db, our_gen) : nullptr;
+    Commit *theirs = src_gen > 0 ? commit_by_gen(db, src_gen) : nullptr;
+
+    vector<long*, arena> bases;
+    find_merge_bases(db, our_gen, src_gen, &bases);
+    long chosen_base = -1;
+    if (bases.length() == 1 && base_req < 0) {
+        chosen_base = *bases.at(0);
+    } else if (base_req >= 0) {
+        for (int i = 0; i < (int)bases.length(); i++) if (*bases.at((size_t)i) == base_req) { chosen_base = base_req; break; }
+        if (chosen_base < 0) { bases.drop(); return set_err("ERR_INVALID_ARG"); }
+    } else {
+        string<arena> det = ",\"bases\":[";
+        for (int i = 0; i < (int)bases.length(); i++) {
+            if (i > 0) sb_addc(&det, ',');
+            sb_addint(&det, *bases.at((size_t)i));
+        }
+        sb_addc(&det, ']');
+        char d2[4096];
+        snprintf(d2, sizeof(d2), "%s", det.c_str());
+        det.drop();
+        bases.drop();
+        return set_err_details("ERR_AMBIGUOUS_BASE", d2);
+    }
+    bases.drop();
+    Commit *base = chosen_base > 0 ? commit_by_gen(db, chosen_base) : nullptr;
+
+    /* candidate keys */
+    vector<char*, arena> keys;
+    {
+        Commit *srcs[3];
+        srcs[0] = base; srcs[1] = ours; srcs[2] = theirs;
+        for (int s = 0; s < 3; s++) {
+            Commit *cc = srcs[s];
+            if (!cc) continue;
+            for (int i = 0; i < cc->nent; i++) {
+                const char *k = cc->ent[i].key;
+                int f = 0;
+                for (int j = 0; j < (int)keys.length(); j++) if (strcmp(keys.at((size_t)j), k) == 0) { f = 1; break; }
+                if (!f) keys.push(db->dup(k));
+            }
+        }
+    }
+    sort_keys(&keys);
+
+    vector<Pend*, arena> pends;
+    string<arena> conflicts = "";
+    long unresolved = 0;
+    long resolved = 0;
+    for (int i = 0; i < (int)keys.length(); i++) {
+        const char *k = keys.at((size_t)i);
+        Rev *old = base ? tree_get(db, base, k) : nullptr;
+        Rev *o = ours ? tree_get(db, ours, k) : nullptr;
+        Rev *t = theirs ? tree_get(db, theirs, k) : nullptr;
+        if (same_cell(db, old, t)) continue;
+        if (same_cell(db, o, t)) continue;
+        if (same_cell(db, o, old)) {
+            if (t) pends.push(pend_new(db, k, t->kind, t->blob));
+            else pends.push(pend_new(db, k, 'd', nullptr));
+            continue;
+        }
+        int merged_ok = 0;
+        if (fields && old && o && t && old->kind == 'j' && o->kind == 'j' && t->kind == 'j') {
+            Blob *bo = blob_by_sha(db, old->blob);
+            Blob *boo = blob_by_sha(db, o->blob);
+            Blob *bt = blob_by_sha(db, t->blob);
+            if (bo && boo && bt) {
+                string<arena> merged = "";
+                if (combine_fields(db, bo->data, bo->len, boo->data, boo->len, bt->data, bt->len, &merged)) {
+                    char sha[SHA_LEN + 1];
+                    blob_intern(db, 'j', merged.c_str(), (int)merged.length(), sha);
+                    log_blob(db, sha, 'j', merged.c_str(), (int)merged.length());
+                    pends.push(pend_new(db, k, 'j', sha));
+                    merged_ok = 1;
+                    resolved++;
+                } else if (g_code && strcmp(g_code, "ERR_LIMIT_EXCEEDED") == 0) {
+                    merged.drop();
+                    keys.drop();
+                    pends.drop();
+                    choices.drop();
+                    conflicts.drop();
+                    return -1;
+                }
+                merged.drop();
+            }
+        }
+        if (merged_ok) continue;
+        /* explicit choice or policy */
+        const char *choice = "";
+        for (int c = 0; c < (int)choices.length(); c++) {
+            Choice *ch = choices.at((size_t)c);
+            if (strcmp(ch->key, k) == 0) {
+                choice = ch->choice;
+                ch->key[0] = 0; /* mark consumed (keys never start with NUL) */
+                break;
+            }
+        }
+        if (choice[0] == 0) choice = policy;
+        if (strcmp(choice, "ours") == 0) { resolved++; continue; }
+        if (strcmp(choice, "theirs") == 0) {
+            if (t) pends.push(pend_new(db, k, t->kind, t->blob));
+            else pends.push(pend_new(db, k, 'd', nullptr));
+            resolved++;
+            continue;
+        }
+        if (unresolved > 0) sb_addc(&conflicts, ',');
+        sb_adds(&conflicts, "{\"id\":");
+        sb_json_quote_cstr(&conflicts, k);
+        sb_adds(&conflicts, ",\"base\":");
+        cell_summary(&conflicts, db, old);
+        sb_adds(&conflicts, ",\"ours\":");
+        cell_summary(&conflicts, db, o);
+        sb_adds(&conflicts, ",\"theirs\":");
+        cell_summary(&conflicts, db, t);
+        sb_addc(&conflicts, '}');
+        unresolved++;
+    }
+    keys.drop();
+    for (int c = 0; c < (int)choices.length(); c++) {
+        if (choices.at((size_t)c)->key[0] != 0) {
+            pends.drop();
+            choices.drop();
+            conflicts.drop();
+            return set_err("ERR_INVALID_ARG");
+        }
+    }
+    choices.drop();
+    long nchanges = (long)pends.length();
+    char det[8192];
+    snprintf(det, sizeof(det), ",\"base\":%ld,\"ours\":%ld,\"theirs\":%ld,\"changes\":%ld,\"resolved\":%ld,\"conflicts\":[%s]",
+             chosen_base, our_gen, src_gen, nchanges, resolved, conflicts.c_str());
+    conflicts.drop();
+    if (dry) {
+        string<arena> out = "{\"dry_run\":true";
+        sb_adds(&out, det);
+        sb_adds(&out, "}\n");
+        sb_out(&out);
+        out.drop();
+        pends.drop();
+        return 0;
+    }
+    if (unresolved > 0) {
+        pends.drop();
+        return set_err_details("ERR_CONFLICT", det);
+    }
+    int up_to_date = (chosen_base == src_gen);
+    if (up_to_date) {
+        string<arena> out = "{\"commit\":";
+        sb_addint(&out, our_gen);
+        sb_adds(&out, ",\"up_to_date\":true");
+        sb_adds(&out, det);
+        sb_adds(&out, "}\n");
+        sb_out(&out);
+        out.drop();
+        pends.drop();
+        return 0;
+    }
+    char msg[300];
+    snprintf(msg, sizeof(msg), "Merge branch '%s' into %s", source, branch);
+    Commit *nc = nullptr;
+    publish(db, branch, msg, our_gen, src_gen, &pends, &nc);
+    pends.drop();
+    string<arena> out = "{\"commit\":";
+    sb_addint(&out, nc ? nc->gen : 0);
+    sb_adds(&out, ",\"up_to_date\":false");
+    sb_adds(&out, det);
+    sb_adds(&out, "}\n");
+    sb_out(&out);
+    out.drop();
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* commands: get-many, search                                          */
+/* ------------------------------------------------------------------ */
+
+static int split_list(Db *db, const char *raw, int is_name, vector<char*, arena> *out) {
+    int maxw = is_name ? 96 : 256;
+    if ((int)strlen(raw) > (maxw + 1) * 256) return set_err("ERR_LIMIT_EXCEEDED");
+    if (raw[0] == 0) return set_err("ERR_INVALID_ARG");
+    const char *p = raw;
+    for (;;) {
+        const char *c = strchr(p, ',');
+        int len = c ? (int)(c - p) : (int)strlen(p);
+        char *item = db->dupn(p, len);
+        if (len == 0) return set_err("ERR_INVALID_ARG");
+        if (is_name) {
+            if (!valid_name(item)) return set_err("ERR_INVALID_ARG");
+        } else {
+            if (check_id(item)) return -1;
+        }
+        for (int i = 0; i < (int)out->length(); i++) {
+            if (strcmp(out->at((size_t)i), item) == 0) return set_err("ERR_INVALID_ARG");
+        }
+        out->push(item);
+        if (out->length() > 256) return set_err("ERR_LIMIT_EXCEEDED");
+        if (!c) break;
+        p = c + 1;
+    }
+    return 0;
+}
+
+static int cmd_get_many(Db *db, int argc, char **argv) {
+    vector<char*, arena> branches;
+    vector<char*, arena> keys;
+    int has_branches = 0, has_prefix = 0;
+    char *prefix = nullptr;
+    long limit = -1;
+    for (int i = 2; i < argc; i += 2) {
+        if (i + 1 >= argc) { branches.drop(); keys.drop(); return set_err("ERR_INVALID_ARG"); }
+        const char *a = argv[i];
+        const char *v = argv[i + 1];
+        if (strcmp(a, "--branches") == 0 && !has_branches && !has_prefix) {
+            if (split_list(db, v, 1, &branches)) { branches.drop(); keys.drop(); return -1; }
+            has_branches = 1;
+        } else if (strcmp(a, "--branches-prefix") == 0 && !has_prefix && !has_branches) {
+            if ((int)strlen(v) > 96) { branches.drop(); keys.drop(); return set_err("ERR_INVALID_ARG"); }
+            for (int k = 0; v[k]; k++) {
+                if (v[k] == 0 || v[k] == '\r' || v[k] == '\n' || v[k] == ':') { branches.drop(); keys.drop(); return set_err("ERR_INVALID_ARG"); }
+            }
+            prefix = db->dup(v);
+            has_prefix = 1;
+        } else if (strcmp(a, "--keys") == 0 && keys.length() == 0) {
+            if (split_list(db, v, 0, &keys)) { branches.drop(); keys.drop(); return -1; }
+        } else if (strcmp(a, "--limit") == 0 && limit < 0) {
+            if (!parse_u64_strict(v, &limit, 0) || limit > 65536) { branches.drop(); keys.drop(); return set_err("ERR_LIMIT_EXCEEDED"); }
+        } else {
+            branches.drop(); keys.drop();
+            return set_err("ERR_INVALID_ARG");
+        }
+    }
+    if (keys.length() == 0 || (!has_branches && !has_prefix)) {
+        branches.drop(); keys.drop();
+        if (has_branches || has_prefix) return set_err("ERR_INVALID_ARG");
+        return set_err("ERR_INVALID_ARG");
+    }
+    if (limit < 0) limit = 65536;
+    /* resolve explicit branches upfront: check all names before output */
+    vector<char*, arena> names;
+    if (has_branches) {
+        for (int i = 0; i < (int)branches.length(); i++) {
+            const char *nm = branches.at((size_t)i);
+            if (branch_head_gen(db, nm) < 0) { branches.drop(); keys.drop(); return set_err("ERR_NOT_FOUND"); }
+            names.push(db->dup(nm));
+        }
+    } else {
+        /* all live branches (main first, then refs sorted) */
+        int plen0 = (int)strlen(prefix);
+        if (!plen0 || strncmp("main", prefix, (size_t)plen0) == 0) names.push(db->dup("main"));
+        for (int i = 0; i < db->nrefs(); i++) {
+            Ref *r = db->ref_at(i);
+            if (r->type != 'b' || strcmp(r->name, "main") == 0) continue;
+            if (plen0 && strncmp(r->name, prefix, (size_t)plen0) != 0) continue;
+            names.push(db->dup(r->name));
+        }
+        sort_keys(&names);
+    }
+    string<arena> out = "";
+    long remaining = limit;
+    int total = 0;
+    for (int b = 0; b < (int)names.length() && remaining > 0; b++) {
+        const char *nm = names.at((size_t)b);
+        long g = branch_head_gen(db, nm);
+        Commit *view = g > 0 ? commit_by_gen(db, g) : nullptr;
+        for (int k = 0; k < (int)keys.length() && remaining > 0; k++) {
+            const char *key = keys.at((size_t)k);
+            Rev *r = view ? tree_get(db, view, key) : nullptr;
+            sb_adds(&out, "{\"branch\":");
+            sb_json_quote_cstr(&out, nm);
+            sb_adds(&out, ",\"commit\":");
+            sb_addint(&out, g > 0 ? g : 0);
+            sb_adds(&out, ",\"key\":");
+            sb_json_quote_cstr(&out, key);
+            if (r) {
+                sb_adds(&out, ",\"found\":true,\"rev\":");
+                sb_addint(&out, r->rev);
+                sb_adds(&out, ",\"kind\":");
+                sb_json_quote_cstr(&out, kind_name(r->kind));
+                if (r->kind == 'j') {
+                    Blob *bl = blob_by_sha(db, r->blob);
+                    sb_adds(&out, ",\"doc\":");
+                    if (bl) emit_doc_raw(&out, bl->data, bl->len, 1);
+                    else sb_adds(&out, "null");
+                } else if (r->kind == 't') {
+                    Blob *bl = blob_by_sha(db, r->blob);
+                    sb_adds(&out, ",\"text\":");
+                    if (bl) sb_json_quote(&out, bl->data, bl->len);
+                    else sb_adds(&out, "\"\"");
+                } else if (r->kind == 'b') {
+                    Blob *bl = blob_by_sha(db, r->blob);
+                    sb_adds(&out, ",\"base64\":\"");
+                    if (bl) sb_base64(&out, bl->data, bl->len);
+                    sb_addc(&out, '"');
+                }
+            } else {
+                sb_adds(&out, ",\"found\":false");
+            }
+            sb_adds(&out, "}\n");
+            remaining--;
+            total++;
+            if (out.length() > 50000) { sb_out(&out); out.drop(); }
+        }
+    }
+    if (out.length()) sb_out(&out);
+    out.drop();
+    names.drop();
+    branches.drop();
+    keys.drop();
+    (void)total;
+    return 0;
+}
+
+typedef struct SDoc {
+    char *id;
+    TokList toks;
+    int dl;
+    double score;
+} SDoc;
+
+static int tok_tf(TokList *l, const char *w) {
+    for (int i = 0; i < l->n; i++) if (strcmp(l->items[i].w, w) == 0) return l->items[i].n;
+    return 0;
+}
+
+static int cmp_tok(const void *a, const void *b) {
+    return strcmp(((const Tok *)a)->w, ((const Tok *)b)->w);
+}
+
+static int cmp_sdoc(const void *a, const void *b) {
+    const SDoc *x = (const SDoc *)a;
+    const SDoc *y = (const SDoc *)b;
+    if (x->score > y->score) return -1;
+    if (x->score < y->score) return 1;
+    return strcmp(x->id, y->id);
+}
+
+static int cmd_search(Db *db, int argc, char **argv) {
+    const char *text = nullptr;
+    const char *prefix = "";
+    long limit = 10;
+    int have_limit = 0;
+    int selected = 0;
+    long at = -1;
+    Commit *view = branch_head(db, db->get_active());
+    for (int i = 2; i < argc; i += 2) {
+        if (i + 1 >= argc) return set_err("ERR_INVALID_ARG");
+        const char *a = argv[i];
+        if (strcmp(a, "--text") == 0 && !text) { text = argv[i + 1]; }
+        else if (strcmp(a, "--vector") == 0) { return set_err("ERR_MEMORY_DISABLED"); }
+        else if (strcmp(a, "--prefix") == 0) { prefix = argv[i + 1]; }
+        else if (strcmp(a, "--limit") == 0 && !have_limit) {
+            if (!parse_u64_strict(argv[i + 1], &limit, 0) || limit > 1024) return set_err("ERR_LIMIT_EXCEEDED");
+            have_limit = 1;
+        } else if (strcmp(a, "--at") == 0 && !selected) {
+            if (!parse_u64_strict(argv[i + 1], &at, 0)) return set_err("ERR_INVALID_ARG");
+            if (at > db->get_latest()) return set_err("ERR_REV_OUT_OF_RANGE");
+            if (at < db->get_floor()) return set_err("ERR_HISTORY_PRUNED");
+            selected = 1;
+        } else if ((strcmp(a, "--branch") == 0 || strcmp(a, "--snapshot") == 0 || strcmp(a, "--commit") == 0) && !selected) {
+            if (resolve_selector(db, a, argv[i + 1], &view)) return -1;
+            selected = 1;
+        } else return set_err("ERR_INVALID_ARG");
+    }
+    if (!text) return set_err("ERR_INVALID_ARG");
+    TokList qt;
+    memset(&qt, 0, sizeof(qt));
+    tokenize_bytes(&qt, text, (int)strlen(text));
+    if (qt.n == 0) { toklist_free(&qt); return set_err("ERR_INVALID_ARG"); }
+    if (qt.n > 256) { toklist_free(&qt); return set_err("ERR_LIMIT_EXCEEDED"); }
+    qsort(qt.items, (size_t)qt.n, sizeof(Tok), cmp_tok);
+
+    int plen = (int)strlen(prefix);
+    vector<char*, arena> keys;
+    if (at < 0) {
+        collect_live_keys(db, view, prefix, &keys);
+    } else {
+        vector<Commit*, arena> chain;
+        first_parent_chain(db, view, &chain);
+        for (int i = 0; i < (int)chain.length(); i++) {
+            Commit *c = chain.at((size_t)i);
+            for (int k = 0; k < c->nchg; k++) {
+                Rev *r = rev_by_num(db, c->chg[k]);
+                if (!r || r->rev > at) continue;
+                if (plen && strncmp(r->id, prefix, (size_t)plen) != 0) continue;
+                int dup = 0;
+                for (int j = 0; j < (int)keys.length(); j++) if (strcmp(keys.at((size_t)j), r->id) == 0) { dup = 1; break; }
+                if (!dup) keys.push(db->dup(r->id));
+            }
+        }
+        chain.drop();
+        sort_keys(&keys);
+    }
+    SDoc *docs = nullptr;
+    int ndocs = 0, cap = 0;
+    long total_tokens = 0;
+    for (int i = 0; i < (int)keys.length(); i++) {
+        const char *k = keys.at((size_t)i);
+        Rev *r = at < 0 ? (view ? tree_get(db, view, k) : nullptr) : resolve_at(db, view, k, at);
+        if (!r) continue;
+        if (r->kind != 'j' && r->kind != 't') continue;
+        Blob *bl = blob_by_sha(db, r->blob);
+        if (!bl) continue;
+        if (ndocs == cap) {
+            int ncap = cap ? cap * 2 : 16;
+            SDoc *grown = (SDoc *)realloc(docs, sizeof(SDoc) * (size_t)ncap);
+            if (!grown) { /* out of memory */ return set_err("ERR_INTERNAL"); }
+            docs = grown;
+            cap = ncap;
+        }
+        SDoc *d = &docs[ndocs++];
+        memset(d, 0, sizeof(SDoc));
+        d->id = (char *)malloc(strlen(k) + 1);
+        strcpy(d->id, k);
+        if (r->kind == 'j') json_string_tokens(bl->data, bl->len, &d->toks);
+        else tokenize_bytes(&d->toks, bl->data, bl->len);
+        for (int t = 0; t < d->toks.n; t++) d->dl += d->toks.items[t].n;
+        total_tokens += d->dl;
+    }
+    keys.drop();
+    double avgdl = ndocs > 0 ? (double)total_tokens / (double)ndocs : 0.0;
+    for (int i = 0; i < ndocs; i++) docs[i].score = 0.0;
+    for (int q = 0; q < qt.n; q++) {
+        const char *term = qt.items[q].w;
+        int df = 0;
+        for (int i = 0; i < ndocs; i++) if (tok_tf(&docs[i].toks, term) > 0) df++;
+        if (df == 0) continue;
+        double idf = log(1.0 + ((double)ndocs - (double)df + 0.5) / ((double)df + 0.5));
+        for (int i = 0; i < ndocs; i++) {
+            int tf = tok_tf(&docs[i].toks, term);
+            if (tf == 0) continue;
+            double norm = 1.2 * (0.25 + 0.75 * ((double)docs[i].dl / avgdl));
+            docs[i].score += idf * ((double)tf * 2.2) / ((double)tf + norm);
+        }
+    }
+    qsort(docs, (size_t)ndocs, sizeof(SDoc), cmp_sdoc);
+    string<arena> out = "";
+    sb_adds(&out, "{\"commit\":");
+    sb_addint(&out, view_gen(view));
+    sb_adds(&out, ",\"hits\":[");
+    long emitted = 0;
+    for (int i = 0; i < ndocs && emitted < limit; i++) {
+        if (docs[i].score <= 0.0) continue;
+        if (emitted > 0) sb_addc(&out, ',');
+        sb_adds(&out, "{\"id\":");
+        sb_json_quote_cstr(&out, docs[i].id);
+        sb_adds(&out, ",\"score\":");
+        sb_add_double(&out, docs[i].score);
+        sb_adds(&out, ",\"text_rank\":");
+        sb_addint(&out, emitted + 1);
+        sb_adds(&out, ",\"text_score\":");
+        sb_add_double(&out, docs[i].score);
+        sb_adds(&out, ",\"vector_rank\":null,\"vector_score\":null}");
+        emitted++;
+        if (out.length() > 60000) { sb_out(&out); out.drop(); }
+    }
+    sb_adds(&out, "]}\n");
+    sb_out(&out);
+    out.drop();
+    for (int i = 0; i < ndocs; i++) { free(docs[i].id); toklist_free(&docs[i].toks); }
+    free(docs);
+    toklist_free(&qt);
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* commands: batch                                                     */
+/* ------------------------------------------------------------------ */
+
+typedef struct BReq {
+    char *op;
+    char *id;
+    char kind;
+    const char *doc;
+    int doclen;
+    char *data;
+    int datalen;
+    long rev;
+    int has_rev;
+} BReq;
+
+static long g_err_line = 0;
+
+static void free_breq(BReq *r) {
+    if (r->op) free(r->op);
+    if (r->id) free(r->id);
+    if (r->data) free(r->data);
+    r->op = nullptr;
+    r->id = nullptr;
+    r->data = nullptr;
+}
+
+/* parse one JSONL request line; returns 0 ok, -1 error set */
+static int parse_breq(Db *db, const char *line, int len, BReq *out) {
+    memset(out, 0, sizeof(BReq));
+    out->kind = 'j';
+    int v = js_validate(line, len);
+    if (v) { set_err(json_err_code(v)); return -1; }
+    vector<JField, arena> fs;
+    json_split_object(line, len, &fs);
+    JField fop; memset(&fop, 0, sizeof(fop));
+    JField fid; memset(&fid, 0, sizeof(fid));
+    JField fdoc; memset(&fdoc, 0, sizeof(fdoc));
+    JField ftext; memset(&ftext, 0, sizeof(ftext));
+    JField fb64; memset(&fb64, 0, sizeof(fb64));
+    JField frev; memset(&frev, 0, sizeof(frev));
+    int has_op = 0, has_id = 0, has_doc = 0, has_text = 0, has_b64 = 0, has_rev = 0;
+    for (int i = 0; i < (int)fs.length(); i++) {
+        JField f = fs.at((size_t)i);
+        if (strcmp(f.name, "op") == 0) { fop = f; has_op = 1; }
+        else if (strcmp(f.name, "id") == 0) { fid = f; has_id = 1; }
+        else if (strcmp(f.name, "doc") == 0) { fdoc = f; has_doc = 1; }
+        else if (strcmp(f.name, "text") == 0) { ftext = f; has_text = 1; }
+        else if (strcmp(f.name, "base64") == 0) { fb64 = f; has_b64 = 1; }
+        else if (strcmp(f.name, "rev") == 0) { frev = f; has_rev = 1; }
+        else { fs.drop(); set_err("ERR_INVALID_ARG"); return -1; }
+    }
+    if (!has_op || !has_id) { fs.drop(); set_err("ERR_INVALID_ARG"); return -1; }
+    out->op = js_decode_token(fop.raw, fop.raw_len, nullptr);
+    out->id = js_decode_token(fid.raw, fid.raw_len, nullptr);
+    if (!out->op || !out->id) { fs.drop(); free_breq(out); set_err("ERR_INVALID_JSON"); return -1; }
+    if (check_id(out->id)) { fs.drop(); free_breq(out); return -1; }
+    const char *op = out->op;
+    int is_put = strcmp(op, "put") == 0;
+    int is_get = strcmp(op, "get") == 0;
+    int is_hist = strcmp(op, "history") == 0;
+    int is_del = strcmp(op, "delete") == 0;
+    int is_res = strcmp(op, "restore") == 0;
+    if (!is_put && !is_get && !is_hist && !is_del && !is_res) {
+        fs.drop(); free_breq(out); set_err("ERR_INVALID_ARG"); return -1;
+    }
+    if (has_rev) {
+        long rv = 0;
+        char rbuf[32];
+        if (frev.raw_len < 1 || frev.raw_len > 18) { fs.drop(); free_breq(out); set_err("ERR_INVALID_ARG"); return -1; }
+        memcpy(rbuf, frev.raw, (size_t)frev.raw_len);
+        rbuf[frev.raw_len] = 0;
+        if (!parse_u64_strict(rbuf, &rv, is_get)) { fs.drop(); free_breq(out); set_err("ERR_INVALID_ARG"); return -1; }
+        out->rev = rv;
+        out->has_rev = 1;
+    }
+    if (is_put) {
+        int n = (has_doc ? 1 : 0) + (has_text ? 1 : 0) + (has_b64 ? 1 : 0);
+        if (n != 1) { fs.drop(); free_breq(out); set_err("ERR_INVALID_ARG"); return -1; }
+        if (has_doc) {
+            if (fdoc.raw_len < 1 || fdoc.raw[0] != '{') { fs.drop(); free_breq(out); set_err("ERR_INVALID_JSON"); return -1; }
+            int vv = js_validate(fdoc.raw, fdoc.raw_len);
+            if (vv) { fs.drop(); free_breq(out); set_err(json_err_code(vv)); return -1; }
+            out->kind = 'j';
+            out->doc = fdoc.raw;
+            out->doclen = fdoc.raw_len;
+        } else if (has_text) {
+            int dl = 0;
+            char *dec = js_decode_token(ftext.raw, ftext.raw_len, &dl);
+            if (!dec) { fs.drop(); free_breq(out); set_err("ERR_INVALID_JSON"); return -1; }
+            if (!utf8_valid(dec, dl)) { free(dec); fs.drop(); free_breq(out); set_err("ERR_INVALID_TEXT"); return -1; }
+            out->kind = 't';
+            out->data = dec;
+            out->datalen = dl;
+        } else {
+            int dl = 0;
+            char *dec = js_decode_token(fb64.raw, fb64.raw_len, &dl);
+            if (!dec) { fs.drop(); free_breq(out); set_err("ERR_INVALID_JSON"); return -1; }
+            char *raw = nullptr;
+            int rawlen = 0;
+            if (!base64_decode(dec, dl, &raw, &rawlen)) { free(dec); fs.drop(); free_breq(out); set_err("ERR_INVALID_ARG"); return -1; }
+            free(dec);
+            out->kind = 'b';
+            out->data = raw;
+            out->datalen = rawlen;
+        }
+    } else {
+        if (has_doc || has_text || has_b64) { fs.drop(); free_breq(out); set_err("ERR_INVALID_ARG"); return -1; }
+        if (is_get && has_rev && out->rev == 0) { fs.drop(); free_breq(out); set_err("ERR_INVALID_ARG"); return -1; }
+        if (is_res && !has_rev) { fs.drop(); free_breq(out); set_err("ERR_INVALID_ARG"); return -1; }
+    }
+    fs.drop();
+    return 0;
+}
+
+static void emit_history_buf(Db *db, Commit *view, const char *id, int single_line, string<arena> *out) {
+    vector<Commit*, arena> chain;
+    first_parent_chain(db, view, &chain);
+    vector<Rev*, arena> rows;
+    for (int i = 0; i < (int)chain.length(); i++) {
+        Commit *c = chain.at((size_t)i);
+        for (int k = 0; k < c->nchg; k++) {
+            Rev *r = rev_by_num(db, c->chg[k]);
+            if (r && strcmp(r->id, id) == 0) rows.push(r);
+        }
+    }
+    chain.drop();
+    if (rows.length() == 0) { rows.drop(); set_err("ERR_NOT_FOUND"); return; }
+    sb_adds(out, "{\"id\":");
+    sb_json_quote_cstr(out, id);
+    sb_adds(out, ",\"revisions\":[");
+    for (int i = 0; i < (int)rows.length(); i++) {
+        if (i > 0) sb_addc(out, ',');
+        emit_row(out, db, rows.at((size_t)i), 0, 1, 0, single_line);
+    }
+    sb_adds(out, "]}\n");
+    rows.drop();
+}
+
+static void emit_error_line(const char *code) {
+    string<arena> e = "{\"error\":{\"code\":";
+    sb_json_quote_cstr(&e, code);
+    sb_adds(&e, ",\"message\":");
+    sb_json_quote_cstr(&e, message_for_code(code));
+    sb_adds(&e, "}}\n");
+    sb_out(&e);
+    e.drop();
+}
+
+static void emit_put_out(string<arena> *out, const char *id, long rev) {
+    sb_adds(out, "{\"id\":");
+    sb_json_quote_cstr(out, id);
+    sb_adds(out, ",\"rev\":");
+    sb_addint(out, rev);
+    sb_adds(out, ",\"op\":\"put\"}\n");
+}
+
+static int batch_run_one(Db *db, BReq *r, string<arena> *ans) {
+    const char *branch = db->get_write_branch();
+    Commit *head = branch_head(db, branch);
+    if (strcmp(r->op, "put") == 0) {
+        const char *data = r->kind == 'j' ? r->doc : r->data;
+        int dlen = r->kind == 'j' ? r->doclen : r->datalen;
+        char sha[SHA_LEN + 1];
+        blob_intern(db, r->kind, data, dlen, sha);
+        log_blob(db, sha, r->kind, data, dlen);
+        long rev = 0;
+        publish_one(db, branch, r->kind, r->id, sha, &rev);
+        emit_put_out(ans, r->id, rev);
+        return 0;
+    }
+    if (strcmp(r->op, "get") == 0) {
+        Rev *rv = nullptr;
+        if (r->has_rev) {
+            if (r->rev > db->get_latest()) return set_err("ERR_REV_OUT_OF_RANGE");
+            if (r->rev < db->get_floor()) return set_err("ERR_HISTORY_PRUNED");
+            rv = resolve_at(db, head, r->id, r->rev);
+        } else rv = head ? tree_get(db, head, r->id) : nullptr;
+        if (!rv) return set_err("ERR_NOT_FOUND");
+        emit_row(ans, db, rv, 1, 0, r->has_rev ? r->rev : 0, 1);
+        sb_addc(ans, '\n');
+        return 0;
+    }
+    if (strcmp(r->op, "history") == 0) {
+        emit_history_buf(db, head, r->id, 1, ans);
+        if (g_code) return -1;
+        return 0;
+    }
+    if (strcmp(r->op, "delete") == 0) {
+        Rev *cur = head ? tree_get(db, head, r->id) : nullptr;
+        if (!cur) return set_err("ERR_NOT_FOUND");
+        long rev = 0;
+        publish_one(db, branch, 'd', r->id, nullptr, &rev);
+        sb_adds(ans, "{\"id\":");
+        sb_json_quote_cstr(ans, r->id);
+        sb_adds(ans, ",\"rev\":");
+        sb_addint(ans, rev);
+        sb_adds(ans, ",\"op\":\"delete\"}\n");
+        return 0;
+    }
+    /* restore */
+    if (r->rev > db->get_latest()) return set_err("ERR_REV_OUT_OF_RANGE");
+    if (r->rev < db->get_floor()) return set_err("ERR_HISTORY_PRUNED");
+    Rev *old = resolve_at(db, head, r->id, r->rev);
+    if (!old) return set_err("ERR_NOT_FOUND");
+    long rev = 0;
+    publish_one(db, branch, old->kind, r->id, old->blob, &rev);
+    sb_adds(ans, "{\"id\":");
+    sb_json_quote_cstr(ans, r->id);
+    sb_adds(ans, ",\"rev\":");
+    sb_addint(ans, rev);
+    sb_adds(ans, ",\"op\":\"restore\",\"restored_from_rev\":");
+    sb_addint(ans, old->rev);
+    sb_adds(ans, "}\n");
+    return 0;
+}
+
+typedef struct PCell { int present; char kind; char blob[SHA_LEN + 1]; } PCell;
+
+static void pending_lookup(Db *db, Commit *head, vector<Pend*, arena> *pends, const char *id, PCell *out) {
+    out->present = 0;
+    for (int i = (int)pends->length() - 1; i >= 0; i--) {
+        Pend *p = pends->at((size_t)i);
+        if (strcmp(p->id, id) == 0) {
+            if (p->kind == 'd') { out->present = 0; return; }
+            out->present = 1;
+            out->kind = p->kind;
+            memcpy(out->blob, p->blob, SHA_LEN + 1);
+            return;
+        }
+    }
+    Rev *r = head ? tree_get(db, head, id) : nullptr;
+    if (r) {
+        out->present = 1;
+        out->kind = r->kind;
+        memcpy(out->blob, r->blob, SHA_LEN + 1);
+    }
+}
+
+static int cmd_batch(Db *db, int argc, char **argv) {
+    int atomic = 0;
+    for (int i = 2; i < argc; i++) {
+        if (strcmp(argv[i], "--atomic") == 0 && !atomic) atomic = 1;
+        else return set_err("ERR_INVALID_ARG");
+    }
+    int len = 0;
+    char *input = read_stream(stdin, (long)512 * 1024 * 1024, &len);
+    if (!input) return set_err("ERR_IO");
+    const char *branch = db->get_write_branch();
+    Commit *head = branch_head(db, branch);
+    vector<Pend*, arena> pends;
+    vector<char*, arena> answers;
+    vector<char*, arena> staged_blobs;
+    int pos = 0;
+    long line_no = 0;
+    int rc = 0;
+    while (pos < len) {
+        int e = pos;
+        while (e < len && input[e] != '\n') e++;
+        int ll = e - pos;
+        if (ll > 0 && input[pos + ll - 1] == '\r') ll--;
+        const char *line = input + pos;
+        pos = e + 1;
+        line_no++;
+        int blank = 1;
+        for (int k = 0; k < ll; k++) if (line[k] != ' ' && line[k] != '\t' && line[k] != '\r') { blank = 0; break; }
+        if (blank) continue;
+        BReq req;
+        if (parse_breq(db, line, ll, &req)) {
+            if (atomic) { g_err_line = line_no; rc = -1; break; }
+            const char *code = g_code ? g_code : "ERR_INVALID_ARG";
+            int cls = exit_for_code(code);
+            if (cls == 2 || cls == 3) { emit_error_line(code); continue; }
+            rc = -1; break;
+        }
+        if (atomic) {
+            if (strcmp(req.op, "put") == 0) {
+                const char *data = req.kind == 'j' ? req.doc : req.data;
+                int dlen = req.kind == 'j' ? req.doclen : req.datalen;
+                char sha[SHA_LEN + 1];
+                blob_intern(db, req.kind, data, dlen, sha);
+                int already = 0;
+                for (int sb = 0; sb < (int)staged_blobs.length(); sb++) {
+                    if (strcmp(staged_blobs.at((size_t)sb), sha) == 0) { already = 1; break; }
+                }
+                if (!already) staged_blobs.push(db->dup(sha));
+                pends.push(pend_new(db, req.id, req.kind, sha));
+                string<arena> a = "";
+                emit_put_out(&a, req.id, db->get_latest() + (long)pends.length());
+                answers.push(db->dup(a.c_str()));
+                a.drop();
+            } else if (strcmp(req.op, "delete") == 0) {
+                PCell cell;
+                pending_lookup(db, head, &pends, req.id, &cell);
+                if (!cell.present) { g_err_line = line_no; free_breq(&req); set_err("ERR_NOT_FOUND"); rc = -1; break; }
+                pends.push(pend_new(db, req.id, 'd', nullptr));
+                string<arena> a = "";
+                sb_adds(&a, "{\"id\":");
+                sb_json_quote_cstr(&a, req.id);
+                sb_adds(&a, ",\"rev\":");
+                sb_addint(&a, db->get_latest() + (long)pends.length());
+                sb_adds(&a, ",\"op\":\"delete\"}\n");
+                answers.push(db->dup(a.c_str()));
+                a.drop();
+            } else if (strcmp(req.op, "restore") == 0) {
+                if (req.rev > db->get_latest()) { g_err_line = line_no; free_breq(&req); set_err("ERR_REV_OUT_OF_RANGE"); rc = -1; break; }
+                if (req.rev < db->get_floor()) { g_err_line = line_no; free_breq(&req); set_err("ERR_HISTORY_PRUNED"); rc = -1; break; }
+                Rev *old = resolve_at(db, head, req.id, req.rev);
+                if (!old) { g_err_line = line_no; free_breq(&req); set_err("ERR_NOT_FOUND"); rc = -1; break; }
+                pends.push(pend_new(db, req.id, old->kind, old->blob));
+                string<arena> a = "";
+                sb_adds(&a, "{\"id\":");
+                sb_json_quote_cstr(&a, req.id);
+                sb_adds(&a, ",\"rev\":");
+                sb_addint(&a, db->get_latest() + (long)pends.length());
+                sb_adds(&a, ",\"op\":\"restore\",\"restored_from_rev\":");
+                sb_addint(&a, old->rev);
+                sb_adds(&a, "}\n");
+                answers.push(db->dup(a.c_str()));
+                a.drop();
+            } else {
+                g_err_line = line_no;
+                free_breq(&req);
+                set_err("ERR_INVALID_ARG");
+                rc = -1;
+                break;
+            }
+            free_breq(&req);
+            continue;
+        }
+        string<arena> a = "";
+        int r = batch_run_one(db, &req, &a);
+        free_breq(&req);
+        if (r) {
+            const char *code = g_code ? g_code : "ERR_INTERNAL";
+            int cls = exit_for_code(code);
+            if (cls == 2 || cls == 3) {
+                a.drop();
+                emit_error_line(code);
+                continue;
+            }
+            a.drop();
+            rc = -1;
+            break;
+        }
+        sb_out(&a);
+        a.drop();
+    }
+    if (atomic && rc == 0) {
+        for (int sb = 0; sb < (int)staged_blobs.length(); sb++) {
+            Blob *bl = blob_by_sha(db, staged_blobs.at((size_t)sb));
+            if (bl) log_blob(db, bl->sha, bl->kind, bl->data, bl->len);
+        }
+        if (pends.length() > 0) {
+            Commit *nc = nullptr;
+            publish(db, branch, "atomic batch", branch_head_gen(db, branch), 0, &pends, &nc);
+        }
+        for (int i = 0; i < (int)answers.length(); i++) {
+            const char *s = answers.at((size_t)i);
+            write_all(stdout, s, strlen(s));
+        }
+    }
+    pends.drop();
+    answers.drop();
+    staged_blobs.drop();
+    free(input);
+    if (rc != 0) return -1;
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* commands: verify, compact, import                                   */
+/* ------------------------------------------------------------------ */
+
+static int verify_db(Db *db) {
+    for (int i = 0; i < db->nblobs(); i++) {
+        Blob *b = db->blob_at(i);
+        char sha[SHA_LEN + 1];
+        char *tmp = (char *)malloc((size_t)b->len + 8);
+        tmp[0] = b->kind;
+        if (b->len) memcpy(tmp + 1, b->data, (size_t)b->len);
+        hash_hex(tmp, b->len + 1, sha);
+        free(tmp);
+        if (strcmp(sha, b->sha) != 0) return 1;
+    }
+    for (int i = 0; i < db->nrevs(); i++) {
+        Rev *r = db->rev_at(i);
+        if (r->kind != 'd' && !blob_by_sha(db, r->blob)) return 1;
+    }
+    for (int i = 0; i < db->ncommits(); i++) {
+        Commit *c = db->commit_at(i);
+        if (c->p1 != 0 && !commit_by_gen(db, c->p1)) return 1;
+        if (c->p2 != 0 && !commit_by_gen(db, c->p2)) return 1;
+        for (int k = 0; k < c->nent; k++) if (!rev_by_num(db, c->ent[k].rev)) return 1;
+        for (int k = 0; k < c->nchg; k++) if (!rev_by_num(db, c->chg[k])) return 1;
+    }
+    for (int i = 0; i < db->nrefs(); i++) {
+        Ref *r = db->ref_at(i);
+        if (r->gen != 0 && !commit_by_gen(db, r->gen)) return 1;
+    }
+    return 0;
+}
+
+static int cmd_verify(Db *db, int argc, char **argv) {
+    if (argc != 2) return set_err("ERR_INVALID_ARG");
+    if (verify_db(db)) return set_err("ERR_CORRUPT");
+    string<arena> r = "";
+    sb_adds(&r, "{\"ok\":true,\"format\":2,\"latest_rev\":");
+    sb_addint(&r, db->get_latest());
+    sb_adds(&r, ",\"transactions\":");
+    sb_addint(&r, db->get_gen());
+    sb_adds(&r, ",\"pages\":0,\"bytes\":");
+    sb_addint(&r, g_file_bytes);
+    sb_adds(&r, "}\n");
+    sb_out(&r);
+    r.drop();
+    return 0;
+}
+
+static void build_state_records(Db *db, int trim, long keep, string<arena> *out, long *kept_rows, long *new_floor) {
+    long floor = db->get_floor();
+    if (trim && keep > 0 && keep < db->get_latest()) {
+        long f2 = db->get_latest() - keep + 1;
+        if (f2 > floor) floor = f2;
+    }
+    *new_floor = floor;
+    int trimmed = floor > db->get_floor();
+    /* collect rev records to keep */
+    vector<Rev*, arena> kept;
+    if (!trimmed) {
+        for (int i = 0; i < db->nrevs(); i++) kept.push(db->rev_at(i));
+    } else {
+        for (int i = 0; i < db->nrevs(); i++) {
+            Rev *r = db->rev_at(i);
+            if (r->rev >= floor) kept.push(r);
+        }
+        Commit *active_head = branch_head(db, db->get_active());
+        if (active_head) {
+            for (int i = 0; i < active_head->nent; i++) {
+                Rev *r = rev_by_num(db, active_head->ent[i].rev);
+                if (r && r->rev < floor) {
+                    int f = 0;
+                    for (int j = 0; j < (int)kept.length(); j++) if (kept.at((size_t)j) == r) { f = 1; break; }
+                    if (!f) kept.push(r);
+                }
+            }
+        }
+    }
+    /* sort kept by rev ascending */
+    for (int i = 1; i < (int)kept.length(); i++) {
+        Rev *cur = kept.at((size_t)i);
+        int j = i - 1;
+        while (j >= 0 && kept.at((size_t)j)->rev > cur->rev) {
+            kept.set((size_t)(j + 1), kept.at((size_t)j));
+            j--;
+        }
+        kept.set((size_t)(j + 1), cur);
+    }
+    /* blobs referenced by kept revisions */
+    for (int i = 0; i < (int)kept.length(); i++) {
+        Rev *r = kept.at((size_t)i);
+        if (r->kind == 'd') continue;
+        Blob *b = blob_by_sha(db, r->blob);
+        if (!b) continue;
+        int dup = 0;
+        for (int j = 0; j < i; j++) {
+            Rev *p = kept.at((size_t)j);
+            if (p->kind != 'd' && strcmp(p->blob, r->blob) == 0) { dup = 1; break; }
+        }
+        if (dup) continue;
+        sb_adds(out, "blob ");
+        sb_adds(out, b->sha);
+        sb_addc(out, ' ');
+        sb_addc(out, b->kind);
+        sb_addc(out, ' ');
+        sb_add_esc(out, b->data, b->len);
+        sb_addc(out, '\n');
+    }
+    for (int i = 0; i < (int)kept.length(); i++) {
+        Rev *r = kept.at((size_t)i);
+        if (r->kind == 'd') continue;
+        /* blob line already emitted above if referenced */
+    }
+    for (int i = 0; i < (int)kept.length(); i++) {
+        Rev *r = kept.at((size_t)i);
+        sb_adds(out, "rev ");
+        sb_addint(out, r->rev);
+        sb_addc(out, ' ');
+        sb_addc(out, r->kind);
+        sb_addc(out, ' ');
+        sb_adds(out, r->kind == 'd' ? "-" : r->blob);
+        sb_addc(out, ' ');
+        sb_add_escs(out, r->id);
+        sb_addc(out, '\n');
+    }
+    *kept_rows = (long)kept.length();
+    if (trimmed) {
+        Commit *active_head = branch_head(db, db->get_active());
+        long latest = db->get_latest();
+        sb_adds(out, "commit 1 0 0 ");
+        sb_addint(out, (long)time(nullptr));
+        sb_adds(out, " main retained ");
+        sb_addint(out, latest);
+        sb_addc(out, ' ');
+        sb_addint(out, *kept_rows);
+        sb_addc(out, '\n');
+        for (int i = 0; i < (int)kept.length(); i++) {
+            sb_adds(out, "crev 1 ");
+            sb_addint(out, kept.at((size_t)i)->rev);
+            sb_addc(out, '\n');
+        }
+        if (active_head) {
+            for (int i = 0; i < active_head->nent; i++) {
+                sb_adds(out, "entry 1 ");
+                sb_add_escs(out, active_head->ent[i].key);
+                sb_addc(out, ' ');
+                sb_addint(out, active_head->ent[i].rev);
+                sb_addc(out, '\n');
+            }
+        }
+        sb_adds(out, "ref b main 1\n");
+        sb_adds(out, "active main\n");
+        sb_adds(out, "gen 1\n");
+        sb_adds(out, "floor ");
+        sb_addint(out, floor);
+        sb_addc(out, '\n');
+    } else {
+        for (int i = 0; i < db->ncommits(); i++) {
+            Commit *c = db->commit_at(i);
+            sb_adds(out, "commit ");
+            sb_addint(out, c->gen);
+            sb_addc(out, ' ');
+            sb_addint(out, c->p1);
+            sb_addc(out, ' ');
+            sb_addint(out, c->p2);
+            sb_addc(out, ' ');
+            sb_addint(out, c->ts);
+            sb_addc(out, ' ');
+            sb_add_escs(out, c->branch);
+            sb_addc(out, ' ');
+            sb_add_escs(out, c->msg);
+            sb_addc(out, ' ');
+            sb_addint(out, c->latest);
+            sb_addc(out, ' ');
+            sb_addint(out, c->nchanges);
+            sb_addc(out, '\n');
+            for (int k = 0; k < c->nchg; k++) {
+                sb_adds(out, "crev ");
+                sb_addint(out, c->gen);
+                sb_addc(out, ' ');
+                sb_addint(out, c->chg[k]);
+                sb_addc(out, '\n');
+            }
+            for (int k = 0; k < c->nent; k++) {
+                sb_adds(out, "entry ");
+                sb_addint(out, c->gen);
+                sb_addc(out, ' ');
+                sb_add_escs(out, c->ent[k].key);
+                sb_addc(out, ' ');
+                sb_addint(out, c->ent[k].rev);
+                sb_addc(out, '\n');
+            }
+        }
+        for (int i = 0; i < db->nrefs(); i++) {
+            Ref *r = db->ref_at(i);
+            if (r->type == 'b' && strcmp(r->name, "main") == 0 && r->gen == 0) continue;
+            sb_adds(out, "ref ");
+            sb_addc(out, r->type);
+            sb_addc(out, ' ');
+            sb_add_escs(out, r->name);
+            sb_addc(out, ' ');
+            sb_addint(out, r->gen);
+            sb_addc(out, '\n');
+        }
+        sb_adds(out, "active ");
+        sb_add_escs(out, db->get_active());
+        sb_addc(out, '\n');
+        sb_adds(out, "gen ");
+        sb_addint(out, db->get_gen());
+        sb_addc(out, '\n');
+        if (db->get_floor() > 0) {
+            sb_adds(out, "floor ");
+            sb_addint(out, db->get_floor());
+            sb_addc(out, '\n');
+        }
+    }
+    kept.drop();
+}
+
+static int cmd_compact(Db *db, int argc, char **argv) {
+    const char *output = nullptr;
+    long keep = 0;
+    int have_keep = 0;
+    for (int i = 2; i < argc; i++) {
+        if (strcmp(argv[i], "--output") == 0 && i + 1 < argc && !output) { output = argv[++i]; }
+        else if (strcmp(argv[i], "--keep-last") == 0 && i + 1 < argc && !have_keep) {
+            if (!parse_u64_strict(argv[++i], &keep, 0)) return set_err("ERR_INVALID_ARG");
+            have_keep = 1;
+        } else return set_err("ERR_INVALID_ARG");
+    }
+    if (verify_db(db)) return set_err("ERR_CORRUPT");
+    int trim = have_keep && db->get_floor() >= 0 && keep > 0 && keep < db->get_latest();
+    if (trim) {
+        for (int i = 0; i < db->nrefs(); i++) {
+            Ref *r = db->ref_at(i);
+            if (r->type == 's') return set_err("ERR_PINNED");
+            if (r->type == 'b' && strcmp(r->name, db->get_active()) != 0) return set_err("ERR_PINNED");
+        }
+    }
+    string<arena> out = "CDB2\n";
+    long kept_rows = 0;
+    long new_floor = db->get_floor();
+    build_state_records(db, trim, keep, &out, &kept_rows, &new_floor);
+    int in_place = (output == nullptr);
+    const char *target = output ? output : db->get_path();
+    if (output) {
+        FILE *probe = fopen(output, "rb");
+        if (probe) { fclose(probe); out.drop(); return set_err("ERR_ALREADY_EXISTS"); }
+    }
+    FILE *fp = fopen(target, "wb");
+    if (!fp) { out.drop(); return set_err("ERR_IO"); }
+    write_all(fp, out.c_str(), (size_t)out.length());
+    fclose(fp);
+    string<arena> r = "";
+    sb_adds(&r, "{\"output\":");
+    sb_json_quote_cstr(&r, target);
+    sb_adds(&r, ",\"source_bytes\":");
+    sb_addint(&r, g_file_bytes);
+    sb_adds(&r, ",\"bytes\":");
+    sb_addint(&r, (int)out.length());
+    sb_adds(&r, ",\"latest_rev\":");
+    sb_addint(&r, db->get_latest());
+    sb_adds(&r, ",\"retained_from\":");
+    sb_addint(&r, new_floor);
+    sb_adds(&r, ",\"kept_rows\":");
+    sb_addint(&r, kept_rows);
+    sb_adds(&r, ",\"new_commit_ids\":true}\n");
+    sb_out(&r);
+    r.drop();
+    out.drop();
+    (void)in_place;
+    return 0;
+}
+
+static int cmd_import(Db *db, int argc, char **argv) {
+    if (argc != 5 || strcmp(argv[3], "--id-field") != 0 || argv[4][0] == 0) return set_err("ERR_INVALID_ARG");
+    const char *path = argv[2];
+    const char *field = argv[4];
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return set_err("ERR_IO");
+    int len = 0;
+    char *input = read_stream(fp, (long)512 * 1024 * 1024, &len);
+    fclose(fp);
+    if (!input) return set_err("ERR_IO");
+    const char *branch = db->get_write_branch();
+    Commit *head = branch_head(db, branch);
+    long before = db->get_latest();
+    vector<Pend*, arena> pends;
+    long pending_bytes = 0;
+    long line_no = 0;
+    int pos = 0;
+    int rc = 0;
+    while (pos < len) {
+        int e = pos;
+        while (e < len && input[e] != '\n') e++;
+        int ll = e - pos;
+        if (ll > 0 && input[pos + ll - 1] == '\r') ll--;
+        const char *line = input + pos;
+        pos = e + 1;
+        line_no++;
+        int blank = 1;
+        for (int k = 0; k < ll; k++) if (line[k] != ' ' && line[k] != '\t' && line[k] != '\r') { blank = 0; break; }
+        if (blank) continue;
+        int v = js_validate(line, ll);
+        if (v) { set_err_details(json_err_code(v), ""); rc = -1; break; }
+        vector<JField, arena> fs;
+        json_split_object(line, ll, &fs);
+        JField ff; memset(&ff, 0, sizeof(ff));
+        int has_ff = 0;
+        for (int i = 0; i < (int)fs.length(); i++) {
+            JField f = fs.at((size_t)i);
+            if (strcmp(f.name, field) == 0) { ff = f; has_ff = 1; break; }
+        }
+        if (!has_ff || ff.raw_len < 2 || ff.raw[0] != '"') {
+            fs.drop();
+            set_err("ERR_INVALID_ID");
+            rc = -1;
+            break;
+        }
+        int idlen = 0;
+        char *id = js_decode_token(ff.raw, ff.raw_len, &idlen);
+        fs.drop();
+        if (!id) { set_err("ERR_INVALID_ID"); rc = -1; break; }
+        int id_ok = check_id(id) == 0;
+        if (!id_ok) { free(id); rc = -1; break; }
+        char sha[SHA_LEN + 1];
+        blob_intern(db, 'j', line, ll, sha);
+        log_blob(db, sha, 'j', line, ll);
+        pends.push(pend_new(db, id, 'j', sha));
+        pending_bytes += ll;
+        free(id);
+        if (pends.length() >= 16384 || pending_bytes >= 8 * 1024 * 1024) {
+            Commit *nc = nullptr;
+            publish(db, branch, "import", branch_head_gen(db, branch), 0, &pends, &nc);
+            pends.clear();
+            pending_bytes = 0;
+        }
+    }
+    if ((rc == 0 || exit_for_code(g_code ? g_code : "ERR_INTERNAL") == 2) && pends.length() > 0) {
+        Commit *nc = nullptr;
+        publish(db, branch, "import", branch_head_gen(db, branch), 0, &pends, &nc);
+    }
+    long imported = db->get_latest() - before;
+    long ln = line_no;
+    pends.drop();
+    free(input);
+    if (rc != 0) {
+        char det[128];
+        snprintf(det, sizeof(det), ",\"line\":%ld,\"imported\":%ld", ln, imported);
+        const char *code = g_code ? g_code : "ERR_INVALID_JSON";
+        return set_err_details(code, det);
+    }
+    string<arena> out = "";
+    sb_adds(&out, "{\"imported\":");
+    sb_addint(&out, imported);
+    sb_adds(&out, ",\"latest_rev\":");
+    sb_addint(&out, db->get_latest());
+    sb_adds(&out, "}\n");
+    sb_out(&out);
+    out.drop();
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* usage + dispatch                                                    */
+/* ------------------------------------------------------------------ */
 
 static void usage(void) {
     printf(
-        "cplusdb — a single-file Git-style record database (C+)\n"
+        "cplusdb 0.6.0-compatible * local revisioned record database (C+)\n"
+        "Usage: cplusdb COMMAND DB [arguments]\n"
         "\n"
-        "usage: cplusdb <file.cdb> <command> [args]\n"
+        "  init [--format v2]\n"
+        "  put ID (VALUE | --stdin | --file PATH) [--type json|text|bytes]\n"
+        "  get ID [--rev N] [--raw] [--snapshot NAME | --branch NAME | --commit N]\n"
+        "  get-many (--branches NAME[,NAME...] | --branches-prefix PREFIX) --keys KEY[,KEY...] [--limit N]\n"
+        "  delete ID | history ID | restore ID --rev N\n"
+        "  import JSONL --id-field FIELD\n"
+        "  export --format jsonl [--all-revisions] [--prefix KEY]\n"
+        "  scan [--keys] [--prefix KEY] [--snapshot NAME | --branch NAME]\n"
+        "  batch [--atomic]             JSONL operations on stdin\n"
+        "  snapshot create NAME | snapshot list | snapshot drop NAME\n"
+        "  branch create NAME [--from BRANCH | --snapshot NAME] | branch list | branch drop NAME\n"
+        "  use BRANCH | status | log [--branch NAME | --snapshot NAME] [--limit N]\n"
+        "  diff [FROM] TO [--values] [--prefix KEY]    BRANCH, snapshot:NAME, commit:N or @\n"
+        "  merge SOURCE [--dry-run] [--json-fields] [--ours | --theirs] [--resolve ID ours|theirs] [--base N] [--if-source N]\n"
+        "  compact --output NEW_DB [--keep-last N]\n"
+        "  search --text QUERY [--limit N] [--prefix KEY] [--branch NAME | --snapshot NAME | --at REV]\n"
+        "  verify\n"
         "\n"
-        "  init                          create a new database\n"
-        "  set <key> <value...>          stage a record (or --from-file <path>)\n"
-        "  rm <key>                      stage a deletion\n"
-        "  unstage <key>                 drop a staged change\n"
-        "  status                        show staged changes\n"
-        "  commit -m <msg>               snapshot the working tree\n"
-        "  log [--oneline] [--all]       commit history\n"
-        "  show <commit> [key]           commit header + tree, or one record's content\n"
-        "  diff [<a> [<b>]]              working tree vs HEAD, or commit vs commit\n"
-        "  branch [name | -d name]       list / create / delete branches\n"
-        "  checkout <branch> [--force]   switch branches\n"
-        "  merge <branch>                fast-forward or 3-way merge with conflict report\n"
-        "  restore <commit> [key]        stage a record (or whole tree) from a commit\n"
-        "  compact                       rewrite the log down to live state\n"
-        "  verify                        check blob/parent/ref integrity\n"
-        "  stats                         database counters\n"
-        "  shell                         interactive shell (also: help, exit)\n");
+        "Write to a named branch with --branch NAME. Add --if-head N to require a\n"
+        "specific commit before a write. Vectors, edges, graph queries and the\n"
+        "format-2 page engine are not part of this C+ port.\n");
 }
 
-/* shell arguments: a CTL vector of borrowed/arena-owned strings */
+static int is_write_command(const char *op) {
+    return strcmp(op, "put") == 0 || strcmp(op, "delete") == 0 || strcmp(op, "restore") == 0 ||
+           strcmp(op, "merge") == 0 || strcmp(op, "batch") == 0 || strcmp(op, "import") == 0;
+}
 
-static void av_push(vector<char*, arena> *a, char *s) { a->push(s); }
+static int execute(Db *db, int argc, char **argv) {
+    if (argc < 2) return set_err("ERR_INVALID_ARG");
+    const char *op = argv[0];
+    int first = argc;
+    if (strcmp(op, "put") == 0 || strcmp(op, "delete") == 0 || strcmp(op, "merge") == 0) first = 3;
+    else if (strcmp(op, "restore") == 0 || strcmp(op, "import") == 0) first = 5;
+    else if (strcmp(op, "batch") == 0) first = 2;
 
-static int run_command(Db *db, vector<char*, arena> *av);
-
-static int cmd_shell(Db *db) {
-    char line[4096];
-    db->in_shell = 1;
-    printf("cplusdb shell on %s (branch %s). Type 'help' or 'exit'.\n", db->path, db->head);
-    for (;;) {
-        printf("cplusdb> ");
-        fflush(stdout);
-        if (!fgets(line, sizeof(line), stdin)) break;
-        int n = (int)strlen(line);
-        while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0;
-        /* tokenize with double-quote support */
-        vector<char*, arena> av;
-        int i = 0;
-        while (i < n) {
-            while (i < n && (line[i] == ' ' || line[i] == '\t')) i++;
-            if (i >= n) break;
-            string<arena> tok = "";
-            if (line[i] == '"') {
+    vector<char*, arena> kept;
+    const char *named_branch = nullptr;
+    int have_if = 0;
+    long if_head = 0;
+    if (is_write_command(op)) {
+        for (int i = 0; i < argc; i++) {
+            if (i >= first && i + 1 < argc && strcmp(argv[i], "--branch") == 0 && !named_branch) {
+                if (!valid_name(argv[i + 1])) { kept.drop(); return set_err("ERR_INVALID_ARG"); }
+                if (branch_head_gen(db, argv[i + 1]) < 0) { kept.drop(); return set_err("ERR_NOT_FOUND"); }
+                named_branch = argv[i + 1];
                 i++;
-                while (i < n && line[i] != '"') { sb_addc(&tok, line[i]); i++; }
-                if (i < n) i++;
-            } else {
-                while (i < n && line[i] != ' ' && line[i] != '\t') { sb_addc(&tok, line[i]); i++; }
+                continue;
             }
-            av_push(&av, db->dup(tok.c_str()));
-            tok.drop();
+            if (i >= first && i + 1 < argc && strcmp(argv[i], "--if-head") == 0 && !have_if) {
+                if (!parse_u64_strict(argv[i + 1], &if_head, 1)) { kept.drop(); return set_err("ERR_INVALID_ARG"); }
+                have_if = 1;
+                i++;
+                continue;
+            }
+            kept.push(argv[i]);
         }
-        if (av.length() == 0) { av.drop(); continue; }
-        if (strcmp(av.at(0), "exit") == 0 || strcmp(av.at(0), "quit") == 0) { av.drop(); break; }
-        run_command(db, &av);
-        av.drop();
+    } else {
+        for (int i = 0; i < argc; i++) kept.push(argv[i]);
     }
-    db->in_shell = 0;
-    printf("bye\n");
-    return 0;
-}
-
-static int run_command(Db *db, vector<char*, arena> *av) {
-    const char *cmd = av->at(0);
-    int argc = (int)av->length() - 1;
-    char *argv[64];
-    for (int k = 0; k < argc && k < 64; k++) argv[k] = av->at((size_t)(k + 1));
-    if (strcmp(cmd, "init") == 0) return cmd_init(db);
-    if (strcmp(cmd, "set") == 0) return cmd_set(db, argc, argv);
-    if (strcmp(cmd, "rm") == 0) return cmd_rm(db, argc, argv);
-    if (strcmp(cmd, "unstage") == 0) return cmd_unstage(db, argc, argv);
-    if (strcmp(cmd, "status") == 0) return cmd_status(db);
-    if (strcmp(cmd, "commit") == 0) return cmd_commit(db, argc, argv);
-    if (strcmp(cmd, "log") == 0) return cmd_log(db, argc, argv);
-    if (strcmp(cmd, "show") == 0) return cmd_show(db, argc, argv);
-    if (strcmp(cmd, "diff") == 0) return cmd_diff(db, argc, argv);
-    if (strcmp(cmd, "branch") == 0) return cmd_branch(db, argc, argv);
-    if (strcmp(cmd, "checkout") == 0) return cmd_checkout(db, argc, argv);
-    if (strcmp(cmd, "merge") == 0) return cmd_merge(db, argc, argv);
-    if (strcmp(cmd, "restore") == 0) return cmd_restore(db, argc, argv);
-    if (strcmp(cmd, "compact") == 0) return cmd_compact(db);
-    if (strcmp(cmd, "verify") == 0) return cmd_verify(db);
-    if (strcmp(cmd, "stats") == 0) return cmd_stats(db);
-    if (strcmp(cmd, "shell") == 0) return cmd_shell(db);
-    if (strcmp(cmd, "help") == 0 || strcmp(cmd, "--help") == 0) { usage(); return 0; }
-    return fail("unknown command '%s' (try 'help')", cmd);
+    if (named_branch) db->set_write_branch(named_branch);
+    else db->set_write_branch(db->get_active());
+    if (have_if) {
+        long actual = branch_head_gen(db, db->get_write_branch());
+        if (actual < 0) actual = 0;
+        if (actual != if_head) {
+            char det[128];
+            snprintf(det, sizeof(det), ",\"actual\":%ld", actual);
+            kept.drop();
+            return set_err_details("ERR_HEAD_CHANGED", det);
+        }
+    }
+    int n2 = (int)kept.length();
+    char *a2[256];
+    for (int i = 0; i < n2 && i < 256; i++) a2[i] = kept.at((size_t)i);
+    int rc = 0;
+    if (strcmp(op, "status") == 0) {
+        if (n2 != 2) rc = set_err("ERR_INVALID_ARG");
+        else rc = cmd_status(db);
+    } else if (strcmp(op, "verify") == 0) {
+        rc = cmd_verify(db, n2, a2);
+    } else if (strcmp(op, "put") == 0) {
+        rc = cmd_put(db, n2, a2, 2);
+    } else if (strcmp(op, "get") == 0) {
+        rc = cmd_get(db, n2, a2);
+    } else if (strcmp(op, "delete") == 0) {
+        rc = cmd_delete(db, n2, a2);
+    } else if (strcmp(op, "restore") == 0) {
+        rc = cmd_restore(db, n2, a2);
+    } else if (strcmp(op, "history") == 0) {
+        rc = cmd_history(db, n2, a2);
+    } else if (strcmp(op, "scan") == 0) {
+        rc = cmd_scan_export(db, n2, a2, 0);
+    } else if (strcmp(op, "export") == 0) {
+        rc = cmd_scan_export(db, n2, a2, 1);
+    } else if (strcmp(op, "log") == 0) {
+        rc = cmd_log(db, n2, a2);
+    } else if (strcmp(op, "diff") == 0) {
+        rc = cmd_diff(db, n2, a2);
+    } else if (strcmp(op, "merge") == 0) {
+        rc = cmd_merge(db, n2, a2);
+    } else if (strcmp(op, "get-many") == 0) {
+        rc = cmd_get_many(db, n2, a2);
+    } else if (strcmp(op, "search") == 0) {
+        rc = cmd_search(db, n2, a2);
+    } else if (strcmp(op, "batch") == 0) {
+        rc = cmd_batch(db, n2, a2);
+    } else if (strcmp(op, "compact") == 0) {
+        rc = cmd_compact(db, n2, a2);
+    } else if (strcmp(op, "import") == 0) {
+        rc = cmd_import(db, n2, a2);
+    } else if (strcmp(op, "branch") == 0 || strcmp(op, "snapshot") == 0 || strcmp(op, "use") == 0) {
+        rc = cmd_branch_snapshot_use(db, n2, a2);
+    } else {
+        rc = set_err("ERR_INVALID_ARG");
+    }
+    kept.drop();
+    return rc;
 }
 
 int main(int argc, char **argv) {
-    if (argc < 2) { usage(); return 2; }
-    if (strcmp(argv[1], "help") == 0 || strcmp(argv[1], "--help") == 0) { usage(); return 0; }
-    if (strcmp(argv[1], "--version") == 0) { printf("cplusdb 0.1.0\n"); return 0; }
-
-    Db db = Db();
-    if (!db.is_ready()) { fprintf(stderr, "cplusdb: cannot allocate the database arena\n"); return 2; }
-    snprintf(db.path, sizeof(db.path), "%s", argv[1]);
-    snprintf(db.head, sizeof(db.head), "main");
-
-    int is_init = (argc >= 3 && strcmp(argv[2], "init") == 0);
-    if (!is_init) {
-        int r = load_db(&db, argv[1]);
-        if (r == 0) return fail("'%s' does not exist (run 'cplusdb %s init')", argv[1], argv[1]);
-        if (r < 0) return 1;
+    int nargs = argc;
+    if (argc >= 2 && (strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "help") == 0)) {
+        usage();
+        return 0;
     }
-    if (argc < 3) { usage(); return 2; }
-
-    vector<char*, arena> av;
-    for (int i = 2; i < argc; i++) av_push(&av, argv[i]);
-    int rc = run_command(&db, &av);
-    av.drop();
+    if (argc >= 2 && strcmp(argv[1], "--version") == 0) {
+        printf("cplusdb 0.6.0-cli\n");
+        return 0;
+    }
+    int off = 1;
+    if (argc >= 3 && strcmp(argv[1], "--durability") == 0) {
+        if (strcmp(argv[2], "durable") != 0 && strcmp(argv[2], "buffered") != 0) {
+            print_diagnostic(0, 0, 0);
+            set_err("ERR_INVALID_ARG");
+            print_diagnostic(0, 0, 0);
+            return 2;
+        }
+        off = 3;
+    }
+    if (argc - off < 2) {
+        usage();
+        fprintf(stderr, "{\"error\":{\"code\":\"ERR_INVALID_ARG\",\"message\":\"%s\"}}\n",
+                message_for_code("ERR_INVALID_ARG"));
+        return 2;
+    }
+    const char *op = argv[off];
+    const char *path = argv[off + 1];
+    if (path[0] == 0) {
+        set_err("ERR_INVALID_ARG");
+        print_diagnostic(0, 0, 0);
+        return 2;
+    }
+    Db db = Db();
+    if (!db.is_ready()) {
+        fprintf(stderr, "cplusdb: cannot allocate the database arena\n");
+        return 1;
+    }
+    db.set_path(path);
+    db.set_active("main");
+    if (strcmp(op, "init") == 0) {
+        if (argc - off == 2) {
+            /* ok */
+        } else if (argc - off == 4 && strcmp(argv[off + 2], "--format") == 0 && strcmp(argv[off + 3], "v2") == 0) {
+            /* ok */
+        } else if (argc - off == 3 && strcmp(argv[off + 2], "--memory") == 0) {
+            set_err("ERR_MEMORY_DISABLED");
+            print_diagnostic(0, 0, 0);
+            return 2;
+        } else {
+            set_err("ERR_INVALID_ARG");
+            print_diagnostic(0, 0, 0);
+            return 2;
+        }
+        int rc = cmd_init(&db);
+        if (rc != 0) {
+            print_diagnostic(0, 0, 0);
+            return exit_for_code(g_code ? g_code : "ERR_INTERNAL");
+        }
+        db.drop();
+        return 0;
+    }
+    int lr = load_db(&db, path);
+    if (lr == 0) {
+        set_err("ERR_IO");
+        print_diagnostic(0, 0, 0);
+        db.drop();
+        return 1;
+    }
+    if (lr < 0) {
+        print_diagnostic(0, 0, 0);
+        db.drop();
+        return exit_for_code(g_code ? g_code : "ERR_CORRUPT");
+    }
+    nargs = argc - off;
+    char **a = (char **)malloc(sizeof(char *) * (size_t)nargs);
+    for (int i = 0; i < nargs; i++) a[i] = argv[off + i];
+    int rc = execute(&db, nargs, a);
+    if (rc != 0) {
+        if (!g_code) g_code = "ERR_INTERNAL";
+        print_diagnostic(g_err_line > 0, g_err_line, 0);
+        rc = exit_for_code(g_code);
+    } else rc = 0;
+    free(a);
+    db.drop();
     return rc;
 }
