@@ -4,7 +4,8 @@ A single self-contained page that runs the C+ showcase in the browser:
 
 | File | Role |
 | --- | --- |
-| `index.html` | dark UI, target picker, wiring (no external assets) |
+| `index.html` | dark UI, target picker, wiring (no external assets); `?app=<id>` deep-links a target |
+| `showcase/` | click-to-play gallery of the showcase projects and the C+ example demos (`showcase/index.html`) |
 | `game.js` | canvas harness for the games: loads the module, sends key bitmasks, blits `cp_fb()` RGBA pixels |
 | `term.js` | terminal harness for the CLI apps: virtual file system, argv, stdin, captured stdout/stderr |
 | `wasm/*.wasm` | the built modules (games and apps) |
@@ -21,4 +22,17 @@ Games export `cp_init()`, `cp_reset()`, `cp_frame(dt, held, pressed)`,
 open index.html                      # from disk
 python3 -m http.server 8000          # or serve this folder
 ./build-wasm.sh                      # rebuild after a C+ source change
+```
+
+## Showcase gallery
+
+`web/showcase/index.html` is the single gallery for the showcase: each project
+here gets a card, and projects with a `wasm` id open `../index.html?app=<id>`
+(run in the browser); the rest are marked native-only with their run command.
+The C+ example demos carried over from the c-plus site link to the c-plus WASM
+playground. Regenerate its manifest with:
+
+```sh
+python3 web/showcase/generate_showcase.py
+node tests/showcase/test_showcase.mjs
 ```

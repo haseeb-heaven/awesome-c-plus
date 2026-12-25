@@ -41,6 +41,9 @@
   header.hero h1 span { background: linear-gradient(90deg, var(--accent), var(--accent2)); -webkit-background-clip: text; background-clip: text; color: transparent; }
   header.hero p { color: var(--dim); max-width: 760px; margin: 0; font-size: 15px; line-height: 1.55; }
   header.hero code { font-family: var(--mono); font-size: 13px; color: #cfe0ff; background: rgba(99, 215, 255, 0.08); padding: 1px 5px; border-radius: 5px; }
+  header.hero .hero-nav { margin-top: 12px; font-size: 13px; }
+  header.hero .hero-nav a { color: var(--accent); text-decoration: none; }
+  header.hero .hero-nav a:hover { text-decoration: underline; }
 
   main { display: grid; grid-template-columns: 268px minmax(0, 1fr); gap: 22px; max-width: 1280px; margin: 0 auto; padding: 10px 28px 48px; }
   @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
@@ -113,6 +116,7 @@
   <p>Games and command-line tools compiled from the same Modern C+ sources that build the native binaries:
      <code>c+ --emit-c</code> then <code>clang --target=wasm32</code> with a small freestanding libc — no emscripten, no wasi-sdk.
      Pick a target on the left; games draw frames to a canvas, apps run their real <code>main()</code> behind a virtual terminal.</p>
+  <p class="hero-nav"><a href="showcase/">Full showcase gallery</a></p>
 </header>
 
 <main>
@@ -327,8 +331,11 @@
     if (byId[id]) select(id);
   });
 
-  var initial = location.hash.replace('#', '');
-  select(byId[initial] ? initial : 'doom');
+  var requested = location.hash.replace('#', '');
+  if (!requested && typeof URLSearchParams !== 'undefined') {
+    requested = new URLSearchParams(location.search).get('app') || '';
+  }
+  select(byId[requested] ? requested : 'doom');
 })();
 </script>
 </body>
