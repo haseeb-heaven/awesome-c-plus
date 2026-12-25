@@ -18,6 +18,22 @@ The index, layout, search, benchmark loop and SDL3 window/UI live in `src/theos_
 * **Arena-backed layout** — `theos_layout` resets a 16 KiB-page arena each frame and allocates one 24-byte row descriptor per visible line; the SDL3 view draws them with truncation. No per-frame `malloc`.
 * **Search** — case-insensitive scan over the mmap maps byte hits back to line numbers with a binary search over the line index.
 
+## Reading view (Theos Study Bible parity)
+
+The original **Theos Study Bible** (IzakFilmalter) is a Swift reading app that
+opens in 0.22 s, typesets at 120 fps, and offers chapters and full-text
+search. Our app keeps those fast-path properties (mmap text, paged line
+index, arena layout) and adds the study-app conveniences:
+
+* **Contents overlay** — `t` opens a chapter list (Up/Down, Return jumps,
+  Esc closes).
+* **Find** — `/` opens a search prompt, Return jumps to the first match and
+  highlights it; `m` jumps to the next match.
+* **Bookmarks** — `b` toggles a bookmark on the top visible line (`*` in the
+  margin); `[` / `]` jump to the previous / next bookmark.
+* **Text size** — `+` / `-` change the line height (12–24 px).
+* **Progress** — the header shows the line range and percent read.
+
 ## Usage
 
 ```sh

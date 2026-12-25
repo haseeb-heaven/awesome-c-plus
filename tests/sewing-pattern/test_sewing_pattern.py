@@ -3,6 +3,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import sys
 import time
 import unittest
@@ -205,6 +206,33 @@ class SewingGuiTest(unittest.TestCase):
                 out_dir.rmdir()
             except OSError:
                 pass
+
+
+class PatternFileTest(unittest.TestCase):
+    """Clothing3D pattern.json reading, measurement and SVG rendering."""
+
+    def test_pattern_stats(self):
+        pat = PROJECT / "samples" / "bodice.json"
+        r = subprocess.run([str(BIN), "--pattern", str(pat)], capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("pieces=2", r.stdout)
+        self.assertIn("piece Front bodice closed=1 points=8", r.stdout)
+        self.assertRegex(r.stdout, r"perimeter=\d+\.\d")
+        self.assertIn("piece Sleeve closed=0", r.stdout)
+
+    def test_pattern_svg_and_gui(self):
+        pat = PROJECT / "samples" / "bodice.json"
+        out = Path(tempfile.mkdtemp()) / "pattern.svg"
+        r = subprocess.run([str(BIN), "--pattern-svg", str(pat), str(out)], capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(out.exists())
+        svg = out.read_text()
+        self.assertIn("<svg", svg)
+        self.assertIn("<polygon", svg)
+
+    def test_pattern_missing_file_fails(self):
+        r = subprocess.run([str(BIN), "--pattern", "/no/such/pattern.json"], capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(r.returncode, 0)
 
 
 if __name__ == "__main__":

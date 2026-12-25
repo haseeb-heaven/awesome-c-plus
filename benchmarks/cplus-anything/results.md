@@ -4,13 +4,13 @@ Binary: `dist/cplus-anything-macos-arm64`; example port `apps/cplus-anything/bin
 
 | Operation | cplus-anything (C+ release) | Baseline |
 | --- | ---: | ---: |
-| Binary size | 51,360 B (50.2 KiB) | — |
-| Cold start `version` (median of 30) | 2.48 ms | — |
-| Scan one 8-line Python file (incl. process start, median of 10) | 3.0 ms | — |
-| Scan 120 files / 2,520 lines (median of 5) | 23 ms · 109,740 lines/s · 5226 files/s | Python regex baseline: 8 ms · 315,039 lines/s |
+| Binary size | 299,376 B (292.4 KiB) | — |
+| Cold start `version` (median of 30) | 2.78 ms | — |
+| Scan one 8-line Python file (incl. process start, median of 10) | 3.6 ms | — |
+| Scan 120 files / 2,520 lines (median of 5) | 31 ms · 82,187 lines/s · 3914 files/s | Python regex baseline: 9 ms · 269,880 lines/s |
 | JSON report size for the corpus | 558,282 B | — |
-| difftest 16 cases (prebuilt port, median of 10) | 47 ms | — |
-| difftest 16 cases (c+ build + run, median of 3) | 646 ms | — |
+| difftest 16 cases (prebuilt port, median of 10) | 78 ms | — |
+| difftest 16 cases (c+ build + run, median of 3) | 931 ms | — |
 
 Measured with `python3 benchmarks/cplus-anything/bench.py` on Darwin arm64 (27.2.0), Python 3.15.3.
 

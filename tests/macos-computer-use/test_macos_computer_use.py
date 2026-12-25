@@ -269,5 +269,81 @@ class MacosComputerUseTests(unittest.TestCase):
         self.assertIn("activated", r.stdout)
 
 
+class ComputerUseAgentToolTests(unittest.TestCase):
+    """The agent tool surface modelled on robzilla1738/blood-computer-use."""
+
+    def run_cu(self, args, stdin=None, timeout=30):
+        return subprocess.run([str(MCU)] + args, input=stdin, text=True, capture_output=True, timeout=timeout)
+
+    def test_tools_json_full_and_read_modes(self):
+        r = self.run_cu(["tools", "--mode", "full"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        data = json.loads(r.stdout)
+        self.assertIn("guide", data)
+        names = [t["name"] for t in data["tools"]]
+        self.assertEqual(names, ["windows", "open", "view", "act", "look", "script"])
+        for t in data["tools"]:
+            self.assertEqual(t["inputSchema"]["type"], "object")
+            self.assertIn("readOnlyHint", t["annotations"])
+        r = self.run_cu(["tools", "--mode", "read"])
+        names_read = [t["name"] for t in json.loads(r.stdout)["tools"]]
+        self.assertEqual(names_read, ["windows", "view", "look"])
+
+    def test_call_windows_and_find(self):
+        r = self.run_cu(["call", "windows"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue("w" in r.stdout or "No windows" in r.stdout)
+        r = self.run_cu(["call", "windows", '{"find": "Safari"}'])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("apps:", r.stdout)
+        self.assertIn("Safari.app", r.stdout)
+
+    def test_call_script_and_read_mode_blocks_mutations(self):
+        r = self.run_cu(["call", "script", '{"code": "return 6 * 7"}'])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("42", r.stdout)
+        r = self.run_cu(["call", "script", '{"code": "return 1"}', "--mode", "read"])
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("mode read", r.stderr)
+
+    def test_run_jsonl_roundtrip(self):
+        lines = '{"tool": "windows"}\n{"tool": "view", "given": {"window": "no-such-window-xyz"}}\n'
+        r = self.run_cu(["run", "--mode", "full"], stdin=lines)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        answers = [json.loads(l) for l in r.stdout.splitlines() if l.strip()]
+        self.assertEqual(len(answers), 2)
+        self.assertFalse(answers[0]["refused"])
+        self.assertIn("text", answers[0])
+        self.assertTrue(answers[1]["refused"])
+
+    def test_mcp_initialize_list_and_call(self):
+        msgs = "\n".join([
+            json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+            json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+            json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                        "params": {"name": "script", "arguments": {"code": "return 3 * 14"}}}),
+        ]) + "\n"
+        r = self.run_cu(["mcp", "--mode", "full"], stdin=msgs)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        answers = [json.loads(l) for l in r.stdout.splitlines() if l.strip()]
+        self.assertEqual(len(answers), 3)
+        self.assertEqual(answers[0]["result"]["serverInfo"]["name"], "macos-computer-use")
+        names = [t["name"] for t in answers[1]["result"]["tools"]]
+        self.assertIn("act", names)
+        self.assertIn("42", answers[2]["result"]["content"][0]["text"])
+        self.assertFalse(answers[2]["result"]["isError"])
+
+    def test_view_returns_refs_when_accessibility_is_granted(self):
+        perms = self.run_cu(["permissions", "--json"])
+        state = json.loads(perms.stdout)
+        if not state.get("accessibility"):
+            self.skipTest("accessibility permission not granted to this terminal")
+        r = self.run_cu(["view", "--window", "Finder"])
+        if r.returncode != 0:
+            self.skipTest("Finder is not exposing an accessibility tree in this session")
+        self.assertIn("[ref=e1]", r.stdout)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

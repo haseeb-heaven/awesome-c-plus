@@ -421,3 +421,546 @@ int mc_activate(const char *target, char *err, int errcap) {
     usleep(150000);
     return 0;
 }
+
+/* ===================================================== accessibility tree */
+
+#define MC_MAX_REFS 4096
+static AXUIElementRef g_refs[MC_MAX_REFS];
+static int g_ref_count = 0;
+
+void mc_ax_clear(void) {
+    for (int i = 0; i < g_ref_count; i++) {
+        if (g_refs[i]) CFRelease(g_refs[i]);
+        g_refs[i] = NULL;
+    }
+    g_ref_count = 0;
+}
+
+static NSString *ax_copy_str(AXUIElementRef el, CFStringRef attr) {
+    CFTypeRef v = NULL;
+    if (AXUIElementCopyAttributeValue(el, attr, &v) != kAXErrorSuccess || v == NULL) return nil;
+    NSString *out = nil;
+    CFTypeID tid = CFGetTypeID(v);
+    if (tid == CFStringGetTypeID()) {
+        out = [NSString stringWithString:(__bridge NSString *)v];
+    } else if (tid == CFNumberGetTypeID()) {
+        out = [NSString stringWithFormat:@"%@", (__bridge NSNumber *)v];
+    } else if (tid == CFBooleanGetTypeID()) {
+        out = [(__bridge NSNumber *)v boolValue] ? @"true" : @"false";
+    }
+    CFRelease(v);
+    return out;
+}
+
+static BOOL ax_copy_bool(AXUIElementRef el, CFStringRef attr) {
+    CFTypeRef v = NULL;
+    if (AXUIElementCopyAttributeValue(el, attr, &v) != kAXErrorSuccess || v == NULL) return NO;
+    BOOL out = NO;
+    if (CFGetTypeID(v) == CFBooleanGetTypeID()) out = CFBooleanGetValue((CFBooleanRef)v);
+    CFRelease(v);
+    return out;
+}
+
+static int ax_copy_actions(AXUIElementRef el) {
+    CFArrayRef names = NULL;
+    if (AXUIElementCopyActionNames(el, &names) != kAXErrorSuccess || names == NULL) return 0;
+    int mask = 0;
+    CFIndex n = CFArrayGetCount(names);
+    for (CFIndex i = 0; i < n; i++) {
+        CFStringRef a = (CFStringRef)CFArrayGetValueAtIndex(names, i);
+        if (CFEqual(a, kAXPressAction)) mask |= 1;
+        if (CFEqual(a, kAXConfirmAction)) mask |= 2;
+        if (CFEqual(a, kAXShowMenuAction)) mask |= 4;
+    }
+    CFRelease(names);
+    return mask;
+}
+
+static void ax_frame_top_left(AXUIElementRef el, double *x, double *y, double *w, double *h) {
+    *x = *y = *w = *h = 0;
+    CFTypeRef posv = NULL, sizev = NULL;
+    CGPoint pt = CGPointZero;
+    CGSize sz = CGSizeZero;
+    BOOL have_pos = NO, have_size = NO;
+    if (AXUIElementCopyAttributeValue(el, kAXPositionAttribute, &posv) == kAXErrorSuccess && posv) {
+        have_pos = AXValueGetValue((AXValueRef)posv, kAXValueCGPointType, &pt);
+    }
+    if (AXUIElementCopyAttributeValue(el, kAXSizeAttribute, &sizev) == kAXErrorSuccess && sizev) {
+        have_size = AXValueGetValue((AXValueRef)sizev, kAXValueCGSizeType, &sz);
+    }
+    if (posv) CFRelease(posv);
+    if (sizev) CFRelease(sizev);
+    if (!have_pos && !have_size) return;
+    /* AXPosition/AXSize are already in top-left screen points, the same
+     * coordinate space CGEvent clicks use. */
+    *x = pt.x;
+    *y = pt.y;
+    *w = sz.width;
+    *h = sz.height;
+}
+
+static void ax_walk(AXUIElementRef el, int depth, int max_depth, mc_ax_node *out, int max, int *count) {
+    if (el == NULL || *count >= max || depth > max_depth) return;
+    NSString *role = ax_copy_str(el, kAXRoleAttribute);
+    if (role == nil) return;
+    /* Menus are huge and not part of the window view; skip them. */
+    if ([role isEqualToString:@"AXMenuBar"] || [role isEqualToString:@"AXMenu"]) return;
+    mc_ax_node *n = &out[*count];
+    memset(n, 0, sizeof(*n));
+    n->ref = *count + 1;
+    n->depth = depth;
+    snprintf(n->role, sizeof n->role, "%s", role.UTF8String ?: "");
+    NSString *sub = ax_copy_str(el, kAXSubroleAttribute);
+    NSString *title = ax_copy_str(el, kAXTitleAttribute);
+    NSString *desc = ax_copy_str(el, kAXDescriptionAttribute);
+    NSString *value = ax_copy_str(el, kAXValueAttribute);
+    NSString *ident = ax_copy_str(el, kAXIdentifierAttribute);
+    NSString *helper = ax_copy_str(el, kAXHelpAttribute);
+    if (sub != nil) snprintf(n->subrole, sizeof n->subrole, "%s", sub.UTF8String ?: "");
+    if (title != nil) snprintf(n->name, sizeof n->name, "%s", title.UTF8String ?: "");
+    else if (desc != nil) snprintf(n->name, sizeof n->name, "%s", desc.UTF8String ?: "");
+    else if (helper != nil) snprintf(n->name, sizeof n->name, "%s", helper.UTF8String ?: "");
+    if (value != nil) snprintf(n->value, sizeof n->value, "%s", value.UTF8String ?: "");
+    if (ident != nil) snprintf(n->identifier, sizeof n->identifier, "%s", ident.UTF8String ?: "");
+    n->focused = ax_copy_bool(el, kAXFocusedAttribute) ? 1 : 0;
+    n->actions = ax_copy_actions(el);
+    ax_frame_top_left(el, &n->x, &n->y, &n->w, &n->h);
+    if (g_ref_count < MC_MAX_REFS) g_refs[g_ref_count++] = (AXUIElementRef)CFRetain(el);
+    (*count)++;
+
+    CFTypeRef kids = NULL;
+    if (AXUIElementCopyAttributeValue(el, kAXChildrenAttribute, &kids) == kAXErrorSuccess && kids != NULL) {
+        if (CFGetTypeID(kids) == CFArrayGetTypeID()) {
+            CFArrayRef arr = (CFArrayRef)kids;
+            CFIndex kn = CFArrayGetCount(arr);
+            for (CFIndex i = 0; i < kn && *count < max; i++) {
+                AXUIElementRef child = (AXUIElementRef)CFArrayGetValueAtIndex(arr, i);
+                ax_walk(child, depth + 1, max_depth, out, max, count);
+            }
+        }
+        CFRelease(kids);
+    }
+}
+
+int mc_pid_for_window(int window_id) {
+    int pid = -1;
+    CGWindowListOption opts = kCGWindowListOptionIncludingWindow;
+    CFArrayRef list = CGWindowListCopyWindowInfo(opts, (CGWindowID)window_id);
+    if (list != NULL) {
+        NSArray *arr = (__bridge NSArray *)list;
+        for (NSDictionary *d in arr) {
+            NSNumber *num = d[(id)kCGWindowNumber];
+            NSNumber *owner = d[(id)kCGWindowOwnerPID];
+            if (num != nil && num.intValue == window_id && owner != nil) {
+                pid = owner.intValue;
+                break;
+            }
+        }
+        CFRelease(list);
+    }
+    return pid;
+}
+
+int mc_ax_dump(int pid, int max_depth, mc_ax_node *out, int max, char *err, int errcap) {
+    if (!AXIsProcessTrusted()) {
+        set_err(err, errcap, @"accessibility permission missing");
+        return -1;
+    }
+    if (pid <= 0 || out == NULL || max <= 0) {
+        set_err(err, errcap, @"invalid pid or output buffer");
+        return -1;
+    }
+    if (g_ref_count > 0) mc_ax_clear();
+    AXUIElementRef app = AXUIElementCreateApplication((pid_t)pid);
+    if (app == NULL) {
+        set_err(err, errcap, @"cannot create AX application element");
+        return -1;
+    }
+    int count = 0;
+    ax_walk(app, 0, max_depth, out, max, &count);
+    CFRelease(app);
+    if (count == 0) {
+        set_err(err, errcap, @"no accessibility elements (app not responding or permission missing)");
+        return -1;
+    }
+    return count;
+}
+
+static AXUIElementRef ax_ref(int ref) {
+    if (ref < 1 || ref > g_ref_count) return NULL;
+    return g_refs[ref - 1];
+}
+
+int mc_ax_click_ref(int ref, char *err, int errcap) {
+    AXUIElementRef el = ax_ref(ref);
+    if (el == NULL) {
+        set_err(err, errcap, @"unknown ref");
+        return -1;
+    }
+    double x = 0, y = 0, w = 0, h = 0;
+    ax_frame_top_left(el, &x, &y, &w, &h);
+    if (w <= 0 || h <= 0) {
+        set_err(err, errcap, @"element has no on-screen frame");
+        return -1;
+    }
+    return mc_click(x + w / 2.0, y + h / 2.0, 0, 0, err, errcap);
+}
+
+int mc_ax_press_ref(int ref, char *err, int errcap) {
+    AXUIElementRef el = ax_ref(ref);
+    if (el == NULL) {
+        set_err(err, errcap, @"unknown ref");
+        return -1;
+    }
+    AXError r = AXUIElementPerformAction(el, kAXPressAction);
+    if (r == kAXErrorSuccess) return 0;
+    return mc_ax_click_ref(ref, err, errcap);
+}
+
+int mc_ax_set_text_ref(int ref, const char *text, char *err, int errcap) {
+    AXUIElementRef el = ax_ref(ref);
+    if (el == NULL) {
+        set_err(err, errcap, @"unknown ref");
+        return -1;
+    }
+    if (ax_gate(err, errcap) != 0) return -1;
+    NSString *s = [NSString stringWithUTF8String:text ? text : ""];
+    AXUIElementSetAttributeValue(el, kAXFocusedAttribute, kCFBooleanTrue);
+    AXError r = AXUIElementSetAttributeValue(el, kAXValueAttribute, (__bridge CFTypeRef)(s ? s : @""));
+    if (r == kAXErrorSuccess) return 0;
+    /* Not directly settable: select all and type through the keyboard. */
+    mc_ax_click_ref(ref, err, errcap);
+    mc_key("cmd+a", err, errcap);
+    return mc_type_text(text ? text : "", err, errcap);
+}
+
+int mc_ax_focus_app(int pid, char *err, int errcap) {
+    NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)pid];
+    if (app == nil) {
+        set_err(err, errcap, @"no running application with that pid");
+        return -1;
+    }
+    [app activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+    usleep(120000);
+    return 0;
+}
+
+/* Match menu item titles ignoring a trailing ellipsis. */
+static BOOL ax_title_matches(NSString *title, NSString *wanted) {
+    if (title == nil) return NO;
+    NSString *a = [title stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    while ([a hasSuffix:@"…"] || [a hasSuffix:@"..."]) {
+        if ([a hasSuffix:@"…"]) a = [a substringToIndex:a.length - 1];
+        else a = [a substringToIndex:a.length - 3];
+    }
+    NSString *b = [wanted stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if ([a caseInsensitiveCompare:b] == NSOrderedSame) return YES;
+    return [a.lowercaseString hasPrefix:b.lowercaseString] || [b.lowercaseString hasPrefix:a.lowercaseString];
+}
+
+static AXUIElementRef ax_find_menu_item(AXUIElementRef parent, NSString *wanted, int depth) {
+    if (parent == NULL || depth > 4) return NULL;
+    CFTypeRef kids = NULL;
+    if (AXUIElementCopyAttributeValue(parent, kAXChildrenAttribute, &kids) != kAXErrorSuccess || kids == NULL) return NULL;
+    AXUIElementRef found = NULL;
+    if (CFGetTypeID(kids) == CFArrayGetTypeID()) {
+        CFArrayRef arr = (CFArrayRef)kids;
+        CFIndex n = CFArrayGetCount(arr);
+        for (CFIndex i = 0; i < n && found == NULL; i++) {
+            AXUIElementRef child = (AXUIElementRef)CFArrayGetValueAtIndex(arr, i);
+            NSString *role = ax_copy_str(child, kAXRoleAttribute);
+            if ([role isEqualToString:@"AXMenu"]) {
+                found = ax_find_menu_item(child, wanted, depth + 1);
+                continue;
+            }
+            NSString *title = ax_copy_str(child, kAXTitleAttribute);
+            if (ax_title_matches(title, wanted)) {
+                found = (AXUIElementRef)CFRetain(child);
+                break;
+            }
+        }
+    }
+    CFRelease(kids);
+    return found;
+}
+
+int mc_ax_menu(int pid, const char *path, char *err, int errcap) {
+    if (!AXIsProcessTrusted()) {
+        set_err(err, errcap, @"accessibility permission missing");
+        return -1;
+    }
+    NSString *full = [NSString stringWithUTF8String:path ? path : ""];
+    NSArray<NSString *> *parts = [full componentsSeparatedByString:@">"];
+    if (parts.count == 0) {
+        set_err(err, errcap, @"empty menu path");
+        return -1;
+    }
+    mc_ax_focus_app(pid, err, errcap);
+    AXUIElementRef app = AXUIElementCreateApplication((pid_t)pid);
+    CFTypeRef barv = NULL;
+    AXUIElementRef current = NULL;
+    if (AXUIElementCopyAttributeValue(app, kAXMenuBarAttribute, &barv) == kAXErrorSuccess && barv != NULL) {
+        current = (AXUIElementRef)barv;
+    }
+    if (current == NULL) {
+        CFRelease(app);
+        set_err(err, errcap, @"application has no menu bar");
+        return -1;
+    }
+    CFTypeRef kids = NULL;
+    if (AXUIElementCopyAttributeValue(current, kAXChildrenAttribute, &kids) != kAXErrorSuccess || kids == NULL) {
+        CFRelease(barv);
+        CFRelease(app);
+        set_err(err, errcap, @"menu bar has no children");
+        return -1;
+    }
+    AXUIElementRef menubar = (AXUIElementRef)CFRetain(current);
+    CFRelease(barv);
+    CFRelease(kids);
+
+    AXUIElementRef item = NULL;
+    for (NSUInteger p = 0; p < parts.count; p++) {
+        NSString *wanted = [parts[p] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        item = ax_find_menu_item(menubar, wanted, 0);
+        CFRelease(menubar);
+        menubar = NULL;
+        if (item == NULL) {
+            CFRelease(app);
+            set_err(err, errcap, [NSString stringWithFormat:@"menu item '%@' not found", wanted]);
+            return -1;
+        }
+        if (p + 1 < parts.count) {
+            /* open the submenu of this item if it has one */
+            CFTypeRef sub = NULL;
+            AXUIElementRef next = NULL;
+            if (AXUIElementCopyAttributeValue(item, kAXChildrenAttribute, &sub) == kAXErrorSuccess && sub != NULL) {
+                if (CFGetTypeID(sub) == CFArrayGetTypeID() && CFArrayGetCount((CFArrayRef)sub) > 0) {
+                    next = (AXUIElementRef)CFRetain((AXUIElementRef)CFArrayGetValueAtIndex((CFArrayRef)sub, 0));
+                }
+                CFRelease(sub);
+            }
+            if (next != NULL) {
+                menubar = next;
+            } else {
+                menubar = item; /* maybe the next level is directly attached */
+            }
+        }
+    }
+    AXError r = AXUIElementPerformAction(item, kAXPressAction);
+    CFRelease(item);
+    CFRelease(app);
+    if (r != kAXErrorSuccess) {
+        set_err(err, errcap, @"could not press menu item");
+        return -1;
+    }
+    usleep(120000);
+    return 0;
+}
+
+/* --------------------------------------------------------------- open / script */
+
+int mc_open_app(const char *app, const char *const *files, int nfiles, char *err, int errcap) {
+    NSTask *task = [[NSTask alloc] init];
+    task.launchPath = @"/usr/bin/open";
+    NSMutableArray<NSString *> *args = [NSMutableArray array];
+    if (app != NULL && app[0] != '\0') {
+        if (files == NULL || nfiles <= 0) {
+            [args addObjectsFromArray:@[@"-a", [NSString stringWithUTF8String:app]]];
+        } else {
+            [args addObjectsFromArray:@[@"-a", [NSString stringWithUTF8String:app]]];
+        }
+    }
+    for (int i = 0; files != NULL && i < nfiles; i++) {
+        if (files[i] != NULL) [args addObject:[NSString stringWithUTF8String:files[i]]];
+    }
+    task.arguments = args;
+    @try {
+        [task launch];
+        [task waitUntilExit];
+    } @catch (NSException *e) {
+        set_err(err, errcap, [NSString stringWithFormat:@"open failed: %@", e.reason]);
+        return -1;
+    }
+    if (task.terminationStatus != 0) {
+        set_err(err, errcap, [NSString stringWithFormat:@"open exited with status %d", task.terminationStatus]);
+        return -1;
+    }
+    return 0;
+}
+
+int mc_run_script(const char *language, const char *code, char *out, int outcap, int timeout_s, char *err, int errcap) {
+    if (out != NULL && outcap > 0) out[0] = 0;
+    NSString *lang = language != NULL ? [[NSString stringWithUTF8String:language] lowercaseString] : @"applescript";
+    NSTask *task = [[NSTask alloc] init];
+    task.launchPath = @"/usr/bin/osascript";
+    NSMutableArray<NSString *> *args = [NSMutableArray array];
+    if ([lang isEqualToString:@"javascript"] || [lang isEqualToString:@"jxa"] || [lang isEqualToString:@"js"]) {
+        [args addObject:@"-l"];
+        [args addObject:@"JavaScript"];
+    }
+    [args addObject:@"-e"];
+    [args addObject:[NSString stringWithUTF8String:code ? code : ""]];
+    task.arguments = args;
+    NSPipe *pipe = [NSPipe pipe];
+    NSPipe *errpipe = [NSPipe pipe];
+    task.standardOutput = pipe;
+    task.standardError = errpipe;
+    @try {
+        [task launch];
+    } @catch (NSException *e) {
+        set_err(err, errcap, [NSString stringWithFormat:@"osascript failed to start: %@", e.reason]);
+        return -1;
+    }
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:(timeout_s > 0 ? timeout_s : 60)];
+    while (task.running && [deadline timeIntervalSinceNow] > 0) usleep(20000);
+    if (task.running) {
+        [task terminate];
+        set_err(err, errcap, @"script timed out");
+        return -1;
+    }
+    NSData *outData = [pipe.fileHandleForReading readDataToEndOfFile];
+    NSData *errData = [errpipe.fileHandleForReading readDataToEndOfFile];
+    NSString *outStr = outData.length > 0 ? [[NSString alloc] initWithData:outData encoding:NSUTF8StringEncoding] : @"";
+    if (outStr != nil && out != NULL && outcap > 0) {
+        snprintf(out, (size_t)outcap, "%s", outStr.UTF8String ?: "");
+    }
+    if (task.terminationStatus != 0) {
+        NSString *errStr = errData.length > 0 ? [[NSString alloc] initWithData:errData encoding:NSUTF8StringEncoding] : @"";
+        set_err(err, errcap, [NSString stringWithFormat:@"osascript: %@", errStr ?: @"script failed"]);
+        return -1;
+    }
+    return 0;
+}
+
+/* ==================================================== tiny JSON DOM (tools) */
+
+typedef struct mc_json {
+    void *v;
+    struct mc_json *root;
+    struct mc_json *children;
+    struct mc_json *sibling;
+} mc_json;
+
+static id mj_obj(mc_json *j) { return (__bridge id)j->v; }
+
+static mc_json *mj_attach(mc_json *root, id obj) {
+    mc_json *n = (mc_json *)calloc(1, sizeof(mc_json));
+    if (n == NULL) return NULL;
+    n->v = (__bridge_retained void *)obj;
+    n->root = root;
+    n->sibling = root->children;
+    root->children = n;
+    return n;
+}
+
+mc_json *mc_json_parse(const char *text) {
+    if (text == NULL) return NULL;
+    NSData *d = [NSData dataWithBytes:text length:strlen(text)];
+    NSError *e = nil;
+    id obj = [NSJSONSerialization JSONObjectWithData:d options:0 error:&e];
+    if (obj == nil) return NULL;
+    mc_json *root = (mc_json *)calloc(1, sizeof(mc_json));
+    if (root == NULL) return NULL;
+    root->v = (__bridge_retained void *)obj;
+    root->root = NULL;
+    root->children = NULL;
+    return root;
+}
+
+void mc_json_free(mc_json *j) {
+    if (j == NULL) return;
+    mc_json *root = j->root != NULL ? j->root : j;
+    mc_json *c = root->children;
+    while (c != NULL) {
+        mc_json *next = c->sibling;
+        CFRelease(c->v);
+        free(c);
+        c = next;
+    }
+    CFRelease(root->v);
+    free(root);
+}
+
+mc_json *mc_json_member(mc_json *node, const char *key) {
+    if (node == NULL || key == NULL) return NULL;
+    id obj = mj_obj(node);
+    if (![obj isKindOfClass:[NSDictionary class]]) return NULL;
+    id child = ((NSDictionary *)obj)[[NSString stringWithUTF8String:key]];
+    if (child == nil || child == [NSNull null]) return NULL;
+    mc_json *root = node->root != NULL ? node->root : node;
+    return mj_attach(root, child);
+}
+
+mc_json *mc_json_index(mc_json *node, int index) {
+    if (node == NULL || index < 0) return NULL;
+    id obj = mj_obj(node);
+    if (![obj isKindOfClass:[NSArray class]]) return NULL;
+    NSArray *arr = (NSArray *)obj;
+    if ((NSUInteger)index >= arr.count) return NULL;
+    mc_json *root = node->root != NULL ? node->root : node;
+    return mj_attach(root, arr[(NSUInteger)index]);
+}
+
+int mc_json_count(mc_json *node) {
+    if (node == NULL) return 0;
+    id obj = mj_obj(node);
+    if ([obj isKindOfClass:[NSArray class]]) return (int)((NSArray *)obj).count;
+    if ([obj isKindOfClass:[NSDictionary class]]) return (int)((NSDictionary *)obj).count;
+    return 0;
+}
+
+int mc_json_is_array(mc_json *node) {
+    if (node == NULL) return 0;
+    return [mj_obj(node) isKindOfClass:[NSArray class]] ? 1 : 0;
+}
+
+const char *mc_json_str(mc_json *node, const char *key, const char *fallback) {
+    mc_json *m = mc_json_member(node, key);
+    return mc_json_as_str(m, fallback);
+}
+
+const char *mc_json_as_str(mc_json *node, const char *fallback) {
+    if (node == NULL) return fallback;
+    id obj = mj_obj(node);
+    if ([obj isKindOfClass:[NSString class]]) return ((NSString *)obj).UTF8String;
+    return fallback;
+}
+
+int mc_json_int(mc_json *node, const char *key, int fallback) {
+    mc_json *m = mc_json_member(node, key);
+    if (m == NULL) return fallback;
+    id obj = mj_obj(m);
+    if ([obj isKindOfClass:[NSNumber class]]) return (int)[(NSNumber *)obj doubleValue];
+    return fallback;
+}
+
+double mc_json_double(mc_json *node, const char *key, double fallback) {
+    mc_json *m = mc_json_member(node, key);
+    if (m == NULL) return fallback;
+    id obj = mj_obj(m);
+    if ([obj isKindOfClass:[NSNumber class]]) return [(NSNumber *)obj doubleValue];
+    return fallback;
+}
+
+double mc_json_num(mc_json *node, double fallback) {
+    if (node == NULL) return fallback;
+    id obj = mj_obj(node);
+    if ([obj isKindOfClass:[NSNumber class]]) return [(NSNumber *)obj doubleValue];
+    return fallback;
+}
+
+int mc_json_bool(mc_json *node, const char *key, int fallback) {
+    mc_json *m = mc_json_member(node, key);
+    if (m == NULL) return fallback;
+    id obj = mj_obj(m);
+    if ([obj isKindOfClass:[NSNumber class]]) return [(NSNumber *)obj boolValue] ? 1 : 0;
+    return fallback;
+}
+
+const char *mc_json_raw(mc_json *node) {
+    if (node == NULL) return "null";
+    id obj = mj_obj(node);
+    if ([obj isKindOfClass:[NSString class]]) return ((NSString *)obj).UTF8String;
+    if ([obj isKindOfClass:[NSNumber class]]) return [[(NSNumber *)obj stringValue] UTF8String];
+    return "null";
+}

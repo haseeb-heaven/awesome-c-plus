@@ -69,6 +69,27 @@ property lookup, regex, `this`, prototype inheritance, blocks, `send`, `nil`,
 `unsafe`, `defer`, goroutines, interfaces, `Result`/`?`, macros, iterators,
 `malloc`/`strcpy`/casts/`goto`, and more.
 
+### blood-anything parity commands
+
+The original **blood-anything** (vincentkoc) works on functions: it lists
+candidates, classifies them as `automatic` / `needs_types` / `manual`, and
+offers a guide, a doctor and a self-test. Those commands are available here:
+
+| Command | What it does |
+| --- | --- |
+| `cplus-anything analyze [root] [--json]` | list top-level functions across a folder without executing code |
+| `cplus-anything plan [root] [--json\|--format markdown\|text]` | classify every function as `automatic`, `needs_types` or `manual`, with the reason |
+| `cplus-anything guide [workflow\|semantics\|verification\|delivery]` | the bundled porting guide (offline) |
+| `cplus-anything doctor` | check the C+ compiler, clang and python3 |
+| `cplus-anything selftest` | verify the planner on planted cases (5 checks) |
+| `cplus-anything worth-it <script.py>` | profile a Python workload with cProfile to find the porting ceiling |
+
+```sh
+bin/cplus-anything plan examples                    # markdown table + counts
+bin/cplus-anything plan examples --json | python3 -m json.tool
+bin/cplus-anything selftest
+```
+
 ## Differential harness
 
 ```sh

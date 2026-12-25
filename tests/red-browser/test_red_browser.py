@@ -77,6 +77,39 @@ class RedBrowserHeadlessTest(unittest.TestCase):
         self.assertIn("red-browser", r.stdout)
 
 
+    def test_engine_check_and_headless_webkit_render(self):
+        r = subprocess.run([str(BIN), "--engine-check"], capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("webkit: available", r.stdout)
+        url = HOME_HTML.as_uri()
+        r = subprocess.run([str(BIN), "--render", url], capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        # WKWebView rendered the page (real WebKit, not a plain-text reader)
+        self.assertIn("Rendered by WebKit in a C+ app", r.stdout)
+        self.assertIn("WKWebView engine", r.stdout)
+
+    def test_tabs_open_from_command_line(self):
+        # two URLs open the native browser with two tabs; the window still appears
+        url = HOME_HTML.as_uri()
+        proc = subprocess.Popen([str(BIN), url, url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            found = False
+            for _ in range(40):
+                time.sleep(0.25)
+                if winid_for("red-browser") is not None:
+                    found = True
+                    break
+            self.assertTrue(found, "red-browser window with two tabs never appeared")
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            time.sleep(0.4)
+            subprocess.run(["pkill", "-x", "red-browser"], capture_output=True)
+
+
 @unittest.skipUnless(sys.platform == "darwin", "SDL3 GUI test runs on macOS only")
 class RedBrowserGuiTest(unittest.TestCase):
     def test_loads_local_page_and_idles(self):

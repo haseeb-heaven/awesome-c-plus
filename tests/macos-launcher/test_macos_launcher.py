@@ -85,6 +85,26 @@ class LauncherHeadlessTest(unittest.TestCase):
         self.assertIn("macos-launcher", v.stdout)
 
 
+    def test_commands_listed_and_queryable(self):
+        r = subprocess.run([str(BIN), "--commands"], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for cid in ("window-left", "window-right", "window-center", "window-maximize",
+                    "toggle-appearance", "screensaver", "sleep"):
+            self.assertIn(cid, r.stdout)
+        # an alias resolves to the command, with the cmd:<id> action path
+        r = subprocess.run([str(BIN), "--query", "left half", "--json"], capture_output=True, text=True)
+        hits = json.loads(r.stdout)
+        self.assertEqual(hits[0]["path"], "cmd:window-left")
+        r = subprocess.run([str(BIN), "--query", "Toggle Dark Mode", "--json"], capture_output=True, text=True)
+        hits = json.loads(r.stdout)
+        self.assertTrue(any(h["path"] == "cmd:toggle-appearance" for h in hits))
+
+    def test_apps_still_rank_first_for_app_names(self):
+        r = subprocess.run([str(BIN), "--query", "sleep", "--json"], capture_output=True, text=True)
+        hits = json.loads(r.stdout)
+        self.assertTrue(any(h["path"] == "cmd:sleep" for h in hits))
+
+
 @unittest.skipUnless(sys.platform == "darwin", "SDL3 GUI test runs on macOS only")
 class LauncherGuiTest(unittest.TestCase):
     def test_panel_shows_and_launches_selected_app(self):

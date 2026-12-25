@@ -15,6 +15,33 @@ The piece-table core lives in `src/smoo_core.cp` with its API declared in `src/s
 * **Undo/redo** — snapshots of the piece list + add-buffer length (up to 64 deep), stored in the arena.
 * **Window/UI** — `smoo_run_gui` in `src/smoo_core.cp` uses the C+ stdlib SDL3 facade (`stdlib/gfx_sdl3.hp`, `stdlib/input.hp`) for the window, text input, undo/redo shortcuts and status bar; `smoo_stats_bytes` feeds the status bar.
 
+## Workspace and find (Yunshiro/smoo parity)
+
+The original **Smoo** is an Electron Markdown editor built around a workspace
+folder, a file tree, find/replace and autosave. Those behaviours are here:
+
+* **Workspace tree** — `smoo <folder>` (or a file inside it) opens a sidebar
+  listing the folder's `.md` / `.mdx` / `.markdown` / `.txt` files
+  (`--tree <dir>` prints the same list headlessly). Click a file to open it;
+  `Cmd+B` toggles the tree. The first file opens automatically.
+* **Find & replace** — `Cmd+F` opens the find bar, `Cmd+H` find+replace;
+  type the query, `Tab` switches to the replacement field, `Enter` /
+  `Shift+Enter` jump to the next / previous match, `Cmd+R` replaces the
+  current match, `Esc` closes. Matching is case-insensitive.
+* **Autosave** — 700 ms after the last edit the file is written back to disk
+  (the title bar shows `*` while dirty).
+* **Full-text search** — `smoo --grep <dir> <word>` prints `file:line: text`
+  for every match in the workspace.
+* **Status bar** — `Tile *  Ln 12, Col 4  lines · words · chars`.
+* **Words/char stats** — `smoo --stats <file>`.
+
+```sh
+smoo ~/notes                          # workspace + file tree
+smoo --tree apps/smoo/samples
+smoo --grep apps/smoo/samples smoo
+smoo --stats apps/smoo/samples/welcome.txt
+```
+
 ## Build
 
 ```sh

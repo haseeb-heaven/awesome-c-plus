@@ -551,39 +551,160 @@ int theos_run_gui(const char *path) {
     cplus_gfx_window g = {0};
     if (!cplus_gfx_open(&g, "theos-reader", 940, 640)) return 1;
     int first = 0;
-    int rows = 38;
+    int line_h = 15;
+    int rows = 36;
     int running = 1;
+    int search_mode = 0;
+    char query[128];
+    query[0] = '\0';
+    int bookmarks[64];
+    int nbookmarks = 0;
+    int toc_open = 0;
+    int toc_sel = 0;
     for (int frame = 0; running; frame++) {
         SDL_Event ev;
         while (SDL_PollEvent(&ev)) {
-            if (ev.type == SDL_EVENT_QUIT) running = 0;
-            else if (ev.type == SDL_EVENT_KEY_DOWN) {
+            if (ev.type == SDL_EVENT_QUIT) {
+                running = 0;
+            } else if (ev.type == SDL_EVENT_TEXT_INPUT) {
+                const char *t = ev.text.text;
+                if (search_mode && t != NULL) {
+                    size_t l = strlen(query);
+                    size_t tl = strlen(t);
+                    if (l + tl < sizeof(query) - 1) strcat(query, t);
+                }
+            } else if (ev.type == SDL_EVENT_KEY_DOWN) {
                 SDL_Keycode key = ev.key.key;
+                if (search_mode) {
+                    if (key == SDLK_ESCAPE) {
+                        search_mode = 0;
+                        query[0] = '\0';
+                        theos_clear_highlight();
+                    } else if (key == SDLK_BACKSPACE) {
+                        size_t l = strlen(query);
+                        if (l > 0) query[l - 1] = '\0';
+                    } else if (key == SDLK_RETURN || key == SDLK_KP_ENTER) {
+                        if (query[0] != '\0') {
+                            int total = theos_search(query, first + rows - 1, 64);
+                            int hl = theos_highlight_line();
+                            if (total > 0 && hl >= 0) first = hl > 3 ? hl - 3 : 0;
+                        }
+                        search_mode = 0;
+                    }
+                    continue;
+                }
+                if (toc_open) {
+                    int nc = theos_total_chapters();
+                    if (key == SDLK_ESCAPE || key == SDLK_T) toc_open = 0;
+                    else if (key == SDLK_DOWN) { if (toc_sel + 1 < nc) toc_sel++; }
+                    else if (key == SDLK_UP) { if (toc_sel > 0) toc_sel--; }
+                    else if (key == SDLK_RETURN || key == SDLK_KP_ENTER) {
+                        first = theos_chapter_line(toc_sel);
+                        toc_open = 0;
+                    }
+                    continue;
+                }
                 if (key == SDLK_ESCAPE) running = 0;
-                else if (key == SDLK_PAGEDOWN) first += rows - 2;
+                else if (key == SDLK_PAGEDOWN || key == SDLK_SPACE) first += rows - 2;
                 else if (key == SDLK_PAGEUP) { first -= rows - 2; if (first < 0) first = 0; }
-                else if (key == SDLK_DOWN) first++;
-                else if (key == SDLK_UP) { if (first > 0) first--; }
-                else if (key == SDLK_HOME) first = 0;
-                else if (key == SDLK_END) { int tot = theos_total_lines(); if (tot > rows) first = tot - rows; }
+                else if (key == SDLK_DOWN || key == SDLK_J) first++;
+                else if (key == SDLK_UP || key == SDLK_K) { if (first > 0) first--; }
+                else if (key == SDLK_HOME || key == SDLK_G) first = 0;
+                else if (key == SDLK_END || key == SDLK_G) { int tot = theos_total_lines(); if (tot > rows) first = tot - rows; }
+                else if (key == SDLK_N) {
+                    int cur = theos_chapter_of_line(first);
+                    int nc = theos_total_chapters();
+                    if (nc > 0) {
+                        int target = cur + 1 < nc ? cur + 1 : cur;
+                        if (first != theos_chapter_line(target) || cur + 1 < nc) first = theos_chapter_line(target);
+                    }
+                } else if (key == SDLK_P) {
+                    int cur = theos_chapter_of_line(first);
+                    /* if the chapter already starts at `first`, go to the previous one */
+                    if (theos_chapter_line(cur) == first && cur > 0) cur--;
+                    if (cur >= 0) first = theos_chapter_line(cur);
+                } else if (key == SDLK_T) {
+                    toc_open = 1;
+                    toc_sel = theos_chapter_of_line(first);
+                } else if (key == SDLK_SLASH) {
+                    search_mode = 1;
+                    query[0] = '\0';
+                } else if (key == SDLK_M) {
+                    /* next search match after the top visible line */
+                    int hl = theos_highlight_line();
+                    if (query[0] != '\0') {
+                        theos_search(query, hl >= 0 ? hl : first, 64);
+                        hl = theos_highlight_line();
+                        if (hl >= 0) first = hl > 3 ? hl - 3 : 0;
+                    }
+                } else if (key == SDLK_LEFTBRACKET || key == SDLK_RIGHTBRACKET) {
+                    /* [ / ] jump between bookmarks */
+                    if (nbookmarks > 0) {
+                        int dir = (key == SDLK_RIGHTBRACKET) ? 1 : -1;
+                        int pick = bookmarks[0];
+                        for (int bi = 0; bi < nbookmarks; bi++) {
+                            if (dir > 0 && bookmarks[bi] > first) { pick = bookmarks[bi]; break; }
+                            if (dir < 0 && bookmarks[bi] < first) pick = bookmarks[bi];
+                        }
+                        first = pick;
+                    }
+                } else if (key == SDLK_B) {
+                    int idx = -1;
+                    for (int bi = 0; bi < nbookmarks; bi++) {
+                        if (bookmarks[bi] == first) { idx = bi; break; }
+                    }
+                    if (idx >= 0) {
+                        for (int bi = idx; bi + 1 < nbookmarks; bi++) bookmarks[bi] = bookmarks[bi + 1];
+                        nbookmarks--;
+                    } else if (nbookmarks < 64) {
+                        bookmarks[nbookmarks++] = first;
+                    }
+                } else if (key == SDLK_EQUALS || key == SDLK_PLUS) {
+                    if (line_h < 24) line_h += 1;
+                } else if (key == SDLK_MINUS) {
+                    if (line_h > 12) line_h -= 1;
+                }
+                rows = (640 - 74) / line_h;
+                if (rows < 4) rows = 4;
             }
         }
         int total = theos_total_lines();
         if (total < rows) first = 0;
         if (first > total - rows && total > rows) first = total - rows;
-        theos_fill_rows(first, rows);
+        int n = theos_fill_rows(first, rows);
         cplus_gfx_clear(&g, 246, 244, 238);
-        cplus_gfx_rect(&g, 0, 0, 940, 34, 34, 38, 48);
+        cplus_gfx_rect(&g, 0, 0, 940, 40, 34, 38, 48);
         cplus_gfx_color(&g, 232, 234, 240);
         char line[320];
-        snprintf(line, sizeof(line), "theos-reader  %s  %d / %d lines", theos_path(), first + 1, total);
-        cplus_gfx_text(&g, 12, 12, line);
-        int n = theos_fill_rows(first, rows);
+        int pct = total > 0 ? (int)((long long)(first + rows) * 100 / total) : 100;
+        if (pct > 100) pct = 100;
+        snprintf(line, sizeof(line), "theos-reader  %s  %d / %d lines  %d%%  bookmarks:%d", theos_path(), first + 1, total, pct, nbookmarks);
+        cplus_gfx_text(&g, 12, 10, line);
+        if (search_mode) {
+            snprintf(line, sizeof(line), "/%s", query);
+            cplus_gfx_color(&g, 30, 90, 170);
+            cplus_gfx_text(&g, 12, 26, line);
+        } else if (query[0] != '\0') {
+            snprintf(line, sizeof(line), "find: %s  (m next, / new)", query);
+            cplus_gfx_color(&g, 120, 130, 150);
+            cplus_gfx_text(&g, 12, 26, line);
+        }
+        int hl = theos_highlight_line();
         cplus_gfx_color(&g, 26, 26, 32);
         for (int i = 0; i < n; i++) {
             const char *rptr = theos_row_ptr(i);
             int rlen = theos_row_len(i);
             int style = theos_row_style(i);
+            int ln = theos_row_line(i);
+            if (ln == hl) cplus_gfx_rect(&g, 0, 42 + i * line_h, 940, line_h, 255, 240, 180);
+            int marked = 0;
+            for (int bi = 0; bi < nbookmarks; bi++) {
+                if (bookmarks[bi] == ln) marked = 1;
+            }
+            if (marked) {
+                cplus_gfx_color(&g, 200, 120, 30);
+                cplus_gfx_text(&g, 2, 42 + i * line_h, "*");
+            }
             int copy = rlen;
             if (copy > (int)sizeof(line) - 1) copy = (int)sizeof(line) - 1;
             if (copy > 0) memcpy(line, rptr, (size_t)copy);
@@ -592,17 +713,36 @@ int theos_run_gui(const char *path) {
             else if (style == 3) cplus_gfx_color(&g, 30, 90, 170);
             else if (style == 1) cplus_gfx_color(&g, 170, 170, 170);
             else cplus_gfx_color(&g, 34, 34, 40);
-            cplus_gfx_text(&g, 14, 46 + i * 15, line);
+            cplus_gfx_text(&g, 14, 42 + i * line_h, line);
+        }
+        if (toc_open) {
+            cplus_gfx_rect(&g, 120, 60, 700, 520, 255, 255, 255);
+            cplus_gfx_color(&g, 30, 30, 40);
+            cplus_gfx_text(&g, 140, 72, "Contents  (Up/Down, Return, Esc)");
+            int nc = theos_total_chapters();
+            for (int ci = 0; ci < nc && ci < 26; ci++) {
+                const char *ctitle = "";
+                uint32_t clen = 0;
+                theos_chapter_info(toc_sel - 13 + ci, &ctitle, &clen);
+                int show_idx = toc_sel - 13 + ci;
+                if (show_idx < 0 || show_idx >= nc) continue;
+                theos_chapter_info(show_idx, &ctitle, &clen);
+                if (show_idx == toc_sel) cplus_gfx_rect(&g, 130, 94 + ci * 18 - 2, 680, 17, 219, 228, 245);
+                cplus_gfx_color(&g, 40, 40, 50);
+                int cp = clen > 90 ? 90 : (int)clen;
+                memcpy(line, ctitle, (size_t)cp);
+                line[cp] = '\0';
+                cplus_gfx_text(&g, 140, 94 + ci * 18, line);
+            }
         }
         cplus_gfx_color(&g, 110, 110, 120);
-        cplus_gfx_text(&g, 14, 622, "PageUp/PageDown scroll - Home/End jump - Esc quits");
+        cplus_gfx_text(&g, 14, 622, "Space/PgDn scroll · n/p chapter · t contents · / find · m next · b bookmark · [/] jump · +/- text size · Esc quit");
         cplus_gfx_present(&g);
         SDL_Delay(16);
     }
     cplus_gfx_close(&g);
     return 0;
 }
-
 int main(int argc, char **argv) {
     char **args = argv;
     CPLUS_NULLABLE const char *file = NULL;
@@ -627,7 +767,7 @@ int main(int argc, char **argv) {
         } else if (strcmp(args[i], "--selftest") == 0) {
             do_selftest = 1;
         } else if (strcmp(args[i], "--version") == 0) {
-            printf("theos-reader 1.0.0 (C+ mmap reader)\n");
+            printf("theos-reader 2.0.0 (C+ mmap reader: chapters, TOC, search, bookmarks)\n");
             return 0;
         } else if (strcmp(args[i], "--help") == 0 || strcmp(args[i], "-h") == 0) {
             printf("usage: theos-reader <file>                 open the reader GUI\n");

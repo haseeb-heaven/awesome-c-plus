@@ -359,5 +359,49 @@ class DiffTestHarnessTests(unittest.TestCase):
         self.assertEqual(r.returncode, 2)
 
 
+class PlanAnalyzeTests(unittest.TestCase):
+    """blood-anything parity commands: analyze, plan, guide, doctor, selftest."""
+
+    def run_cli(self, args, timeout=30):
+        return subprocess.run([str(BIN)] + args, capture_output=True, text=True, timeout=timeout)
+
+    def test_analyze_lists_functions(self):
+        r = self.run_cli(["analyze", str(PROJECT / "examples"), "--json"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        data = json.loads(r.stdout)
+        names = [f["name"] for f in data]
+        self.assertIn("slugify", names)
+        entry = [f for f in data if f["name"] == "slugify"][0]
+        self.assertEqual(entry["language"], "python")
+        self.assertGreater(entry["line"], 0)
+
+    def test_plan_classifies_functions(self):
+        r = self.run_cli(["plan", str(PROJECT / "examples"), "--json"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        data = json.loads(r.stdout)
+        classes = {f["name"]: f["class"] for f in data["functions"]}
+        self.assertEqual(classes.get("slugify"), "automatic")
+        self.assertEqual(data["counts"]["automatic"] + data["counts"]["needs_types"] + data["counts"]["manual"],
+                         len(data["functions"]))
+        md = self.run_cli(["plan", str(PROJECT / "examples")])
+        self.assertEqual(md.returncode, 0)
+        self.assertIn("| `slugify` |", md.stdout)
+        self.assertIn("needs_types", md.stdout)
+
+    def test_guide_doctor_and_selftest(self):
+        for topic in ("workflow", "semantics", "verification", "delivery"):
+            r = self.run_cli(["guide", topic])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertTrue(r.stdout.startswith("# "))
+        r = self.run_cli(["guide", "--json"])
+        self.assertIn("verification", json.loads(r.stdout)["topics"])
+        r = self.run_cli(["selftest"])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("SELFTEST PASS 5/5", r.stdout)
+        r = self.run_cli(["doctor"])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("python3", r.stdout)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

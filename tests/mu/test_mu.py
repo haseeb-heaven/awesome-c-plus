@@ -32,6 +32,7 @@ class SSEState:
         self.requests = []
         self.mode = "chunked"       # chunked | plain | error
         self.tokens = list(TOKENS)
+        self.flaky = 0              # fail this many requests with HTTP 503 first
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -55,6 +56,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
             "content_type": self.headers.get("Content-Type"),
             "body": body,
         })
+        if st.flaky > 0:
+            st.flaky -= 1
+            payload = b'{"error":{"message":"temporarily overloaded"}}'
+            self.send_response(503)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(payload)
+            return
         if st.mode == "error":
             payload = json.dumps({"error": {"message": "bad key for test", "type": "auth"}}).encode()
             self.send_response(401)
@@ -123,6 +134,7 @@ class MuTests(unittest.TestCase):
         st.requests.clear()
         st.mode = "chunked"
         st.tokens = list(TOKENS)
+        st.flaky = 0
         self.hist = pathlib.Path(self.tmpdir.name) / f"hist-{self._testMethodName}.jsonl"
         if self.hist.exists():
             self.hist.unlink()
@@ -319,6 +331,123 @@ class MuTests(unittest.TestCase):
         r = self.run_mu(["-p", "slash", "--quiet", "--no-history"], env=env)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.server.state.requests[0]["path"], "/v1/chat/completions")
+
+
+class MuHarnessParityTests(unittest.TestCase):
+    """The mu-harness (Rust) behaviours ported to the C+ mu: --pipe, --jsonl,
+    sessions, reasoning/temperature/json-schema flags and retries."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmpdir = tempfile.TemporaryDirectory()
+        cls.server = Server(("127.0.0.1", 0), Handler)
+        cls.server.state = SSEState()
+        cls.port = cls.server.server_address[1]
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+        cls.base = f"http://127.0.0.1:{cls.port}/v1"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+        cls.tmpdir.cleanup()
+
+    def setUp(self):
+        st = self.server.state
+        st.requests.clear()
+        st.mode = "chunked"
+        st.tokens = list(TOKENS)
+        st.flaky = 0
+        self.env = {
+            "PATH": os.environ.get("PATH", ""),
+            "HOME": self.tmpdir.name,
+            "MU_API_KEY": "test-key-123",
+            "MU_BASE_URL": self.base,
+            "MU_MODEL": "test-model",
+            "MU_SESSION_DIR": str(pathlib.Path(self.tmpdir.name) / "sessions"),
+        }
+
+    def run_mu(self, args, stdin=None, env=None, timeout=20):
+        e = dict(self.env)
+        if env:
+            e.update(env)
+        return subprocess.run([str(MU)] + args, input=stdin, text=True, capture_output=True, env=e, timeout=timeout)
+
+    def test_pipe_reads_prompt_from_stdin_and_writes_only_reply(self):
+        r = self.run_mu(["--pipe"], stdin="Summarize this\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), "".join(TOKENS).strip())
+        self.assertEqual(r.stderr, "")  # hermetic: no stats, no retry chatter
+        body = self.server.state.requests[0]["body"]
+        self.assertEqual(body["messages"][-1], {"role": "user", "content": "Summarize this"})
+
+    def test_pipe_with_prompt_flag(self):
+        r = self.run_mu(["--pipe", "-p", "hello"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), "".join(TOKENS).strip())
+        self.assertEqual(r.stderr, "")
+
+    def test_jsonl_events(self):
+        r = self.run_mu(["--jsonl", "-p", "hi", "--no-history"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        events = [json.loads(line) for line in r.stdout.splitlines() if line.strip()]
+        self.assertEqual(events[0]["type"], "meta")
+        self.assertEqual(events[0]["model"], "test-model")
+        deltas = [e for e in events if e["type"] == "delta"]
+        self.assertGreaterEqual(len(deltas), 1)
+        self.assertEqual(events[-1]["type"], "done")
+        self.assertEqual(events[-1]["reply"].rstrip("\n"), "".join(TOKENS).rstrip("\n"))
+        self.assertEqual("".join(d["text"] for d in deltas).rstrip("\n"), "".join(TOKENS).rstrip("\n"))
+
+    def test_session_file_is_append_only_jsonl(self):
+        r = self.run_mu(["-p", "first", "--session", "s1", "--no-history", "--quiet"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = self.run_mu(["-p", "second", "--session", "s1", "--no-history", "--quiet"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        path = pathlib.Path(self.env["MU_SESSION_DIR"]) / "s1.jsonl"
+        self.assertTrue(path.exists(), "session file was not written")
+        recs = [json.loads(l) for l in path.read_text(encoding="utf-8").splitlines() if l.strip()]
+        self.assertEqual(recs[0]["type"], "meta")
+        self.assertEqual(recs[0]["id"], "s1")
+        msgs = [r for r in recs if r["type"] == "message"]
+        self.assertEqual([m["message"]["role"] for m in msgs], ["user", "assistant", "user", "assistant"])
+        self.assertEqual(msgs[0]["message"]["content"], "first")
+        # the resumed session replays the earlier turn as context
+        body = self.server.state.requests[1]["body"]
+        self.assertEqual(body["messages"][1], {"role": "user", "content": "first"})
+
+    def test_continue_resumes_latest_session(self):
+        self.run_mu(["-p", "alpha", "--session", "c1", "--no-history", "--quiet"])
+        r = self.run_mu(["-c", "-p", "beta", "--no-history", "--quiet"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        body = self.server.state.requests[1]["body"]
+        self.assertEqual(body["messages"][1], {"role": "user", "content": "alpha"})
+
+    def test_model_suffix_reasoning_and_body_flags(self):
+        r = self.run_mu(["-p", "x", "-m", "gpt-test:high", "--temperature", "0.3",
+                         "--json-schema", '{"type":"object"}', "--append-system-prompt", "Be brief.",
+                         "--no-history", "--quiet"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        body = self.server.state.requests[0]["body"]
+        self.assertEqual(body["model"], "gpt-test")
+        self.assertEqual(body["reasoning_effort"], "high")
+        self.assertAlmostEqual(body["temperature"], 0.3, places=2)
+        self.assertEqual(body["response_format"]["type"], "json_schema")
+        self.assertEqual(body["response_format"]["json_schema"]["schema"], {"type": "object"})
+        self.assertIn("Be brief.", body["messages"][0]["content"])
+
+    def test_retries_recover_from_transient_503(self):
+        self.server.state.flaky = 2
+        r = self.run_mu(["-p", "retry me", "--retries", "2", "--quiet", "--no-history"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), "".join(TOKENS).strip())
+        self.assertEqual(len(self.server.state.requests), 3)
+
+    def test_get_unknown_session_layout_and_turn_validation(self):
+        for bad in (["--max-turns", "0"], ["--temperature", "9.9"], ["--mode", "x"]):
+            r = self.run_mu(bad + ["--mock", "-p", "x"])
+            self.assertEqual(r.returncode, 2, f"{bad} should be rejected: {r.stderr}")
 
 
 if __name__ == "__main__":

@@ -20,6 +20,21 @@ The index, matcher, ranking and SDL3 panel/UI live in `src/launcher_core.cp` wit
   * subsequence: 300 + boundary/adjacency bonuses − gap penalty − length gap
 * Ties break by shorter name, then alphabetical. Empty query lists all apps alphabetically.
 
+Built-in commands (modelled on davidpdrsn/blood-launcher's actions):
+
+| Action | Queries (aliases) |
+| --- | --- |
+| Window: Left half / Right half / Center / Maximize | `left half`, `tile left`, `centre`, `full screen`, … |
+| Toggle System Appearance | `Toggle Dark Mode`, `Toggle Light Mode`, `Toggle Theme` |
+| Screen saver | `Start screen saver`, `screensaver` |
+| Sleep | `Sleep computer`, `Sleep Mac` |
+
+The window layouts move the front window through the Accessibility
+`AXPosition` / `AXSize` attributes; appearance, screen saver and sleep go
+through `open` / `osascript` (`src/mac_shim.m`, plain C ABI). Choices are
+recorded in `~/Library/Application Support/macos-launcher/history.tsv` and
+ranked first on the next query, the way the original's learned history does.
+
 ## Usage
 
 ```sh
@@ -30,6 +45,8 @@ macos-launcher --query chr --json --limit 5
 macos-launcher --list             # list indexed apps
 macos-launcher --count            # number of indexed apps
 macos-launcher --selftest         # headless ranking checks (8 checks)
+macos-launcher --commands         # list built-in commands (window layouts, appearance, ...)
+macos-launcher --run "left half"  # run the top match (app or command) headlessly
 ```
 
 In the panel: type to filter, `↑`/`↓` to choose, `Return` to launch, `Esc` to hide, double-click to launch.

@@ -20,6 +20,25 @@ The solver, exporter, CLI and SDL3 mesh preview live in `src/cloth_core.cp` with
 * **Control points** — the three top-row handles are pinned particles with targets; dragging calls `sew_move_handle`. The solver responds and settles.
 * **Export** — SVG draws layer polylines + vertical ribs + control handles; JSON stores meta stats, handles, all particles `[x, y, pinned]`, and all constraints `[a, b, rest, stiffness]`.
 
+## Pattern pieces (jhsu/Clothing3D parity)
+
+The original **clothes3d** (jhsu) is a pattern editor: it reads and writes
+`pattern.json` files made of pieces, each a list of points with a `kind`
+(`Turn` or `Curve`), and computes each piece's perimeter, area and bounds.
+Our app reads that same JSON layout:
+
+```sh
+sewing-pattern --pattern apps/sewing-pattern/samples/bodice.json
+# pieces=2
+# piece Front bodice closed=1 points=8 perimeter=1234.4 area=94525.0 bounds=0.0,0.0,250.0,430.0
+# piece Sleeve closed=0 points=4 perimeter=560.3 area=0.0 bounds=350.0,0.0,600.0,380.0
+sewing-pattern --pattern-svg <pattern.json> out.svg     # render the pieces as SVG
+sewing-pattern --pattern-gui <pattern.json>             # open the pattern view; Tab toggles cloth/pattern
+```
+
+In the pattern view, `Turn` points are dark and `Curve` points blue; the
+cloth simulater stays available with `Tab`.
+
 ## Usage
 
 ```sh

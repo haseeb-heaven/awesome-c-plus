@@ -6,18 +6,18 @@ Run with `python3 benchmarks/theos-reader/bench.py`.
 
 | Metric | Value |
 | --- | --- |
-| Release binary size (`bin/theos-reader`) | 97,488 bytes |
-| Frame layout (42 rows/frame, 20,000 frames, batched ×100 samples) | avg 0.200 µs, p50 0.200 µs, p95 0.210 µs, max 0.240 µs |
-| Layout throughput | 209,842,618 rows/s |
-| Cold CLI `--stats` (process start + open + mmap + 1.4k-line index) median of 5 | 7.84 ms |
-| GUI cold start (launch → window visible) | 314.0 ms |
-| Idle RSS | 122,576 KB |
-| Idle CPU | 0.1 % |
+| Release binary size (`bin/theos-reader`) | 123,024 bytes |
+| Frame layout (42 rows/frame, 20,000 frames) | avg 1.981 µs, p50 1.790 µs, p95 3.580 µs, max 8.280 µs |
+| Layout throughput | 21,205,160 rows/s |
+| Cold CLI `--stats` (process start + open + mmap + 1.4k-line index) median of 5 | 9.57 ms |
+| GUI cold start (launch → window visible) | 239.9 ms |
+| Idle RSS | 86,080 KB |
+| Idle CPU | 4.4 % |
 
 Raw bench output:
 
 ```text
-frames=20000 rows_per_frame=42 avg_us=0.200 p50_us=0.200 p95_us=0.210 max_us=0.240 rows_per_sec=209842618.0
+frames=20000 rows_per_frame=42 avg_us=1.981 p50_us=1.790 p95_us=3.580 max_us=8.280 rows_per_sec=21205159.9
 ```
 
 Notes:
