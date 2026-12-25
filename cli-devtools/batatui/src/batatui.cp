@@ -13,6 +13,7 @@
 #include <stdint.h>
 #include <stdarg.h>
 #include <unistd.h>
+#include <signal.h>
 #include <termios.h>
 #include <sys/select.h>
 #include <sys/ioctl.h>
