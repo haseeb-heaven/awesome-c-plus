@@ -261,6 +261,7 @@ baseline details.
 | **doom-cplus** | **1219 tics/s** on E1M1 (0.82 ms/tic, 35× realtime at 35 Hz); 991–1957 tics/s across maps; binary 164.9 KiB | Peak RSS 23.2 MiB (proof run) / 32.8 MiB (SDL3 host) | [results](benchmarks/doom-cplus/results.md) |
 | **last-drop** | **89 fps** (11.18 ms) at 300 frames → 82 fps at 600 → **92 fps** (10.93 ms) at 1200, 960×600 software 3D renderer + blood flood mesh | — | [results](benchmarks/last-drop/results.md) |
 | **formula-cplus** | **80–134 fps** (12.5–7.5 ms/frame) for 20 cars + software 3D renderer across all 5 circuits; physics **0.03 ms/frame**; binary 441 KB, RSS 15.9 MB | — | [results](benchmarks/formula-cplus/results.md) |
+| **blood-benchmarks** | C+ ports of 13 anomalyco/blood-benchmarks (42 workloads): 5 CLBG kernels, rapidhash V3, float parsing, JSON DOM, zlib/zstd/lz4/brotli on Silesia-12, markdown, yaml, regex: e.g. `nbody` 417 ms, `mandelbrot` 1092 ms, JSON twitter ×80 577 ms, markdown real-docs 58 ms (median of 3, Apple M2, Safe mode) | vs Blood/C/yyjson/PCRE2/etc. receipt numbers (EPYC) and local C references; C+ is **slower on every row** (Safe-mode checks), 1.1x–23x vs C on the same Mac; see README for per-suite tables | [results](benchmarks/blood-benchmarks/README.md) |
 
 ## Build, test, benchmark
 
