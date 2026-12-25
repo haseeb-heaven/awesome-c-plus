@@ -25,10 +25,10 @@ jobs:
           set -eu
           for f in README.md LICENSE CONTRIBUTING.md docs/BUILDING.md docs/CONVENTIONS.md \
                    scripts/bootstrap-toolchain.sh scripts/build-all.sh scripts/test-all.sh \
-                   scripts/bench-all.sh .github/workflows/ci.yml; do
+                   scripts/bench-all.sh scripts/package-release.sh .github/workflows/ci.yml; do
             test -f "$f" || { echo "missing: $f"; exit 1; }
           done
-          for s in scripts/bootstrap-toolchain.sh scripts/build-all.sh scripts/test-all.sh scripts/bench-all.sh; do
+          for s in scripts/bootstrap-toolchain.sh scripts/build-all.sh scripts/test-all.sh scripts/bench-all.sh scripts/package-release.sh; do
             test -x "$s" || { echo "not executable: $s"; exit 1; }
           done
       - name: Shell syntax check
@@ -91,7 +91,7 @@ jobs:
       - name: Verify C+ compiler
         run: c+ --version
 
-      # Best effort while the 21 projects are still landing on develop:
+      # Best effort while the apps and games are still landing on develop:
       # build-all.sh and test-all.sh tolerate missing project folders and
       # report the ok/failed summary in their log. Once all projects have
       # merged, remove `continue-on-error` from these two steps so failures

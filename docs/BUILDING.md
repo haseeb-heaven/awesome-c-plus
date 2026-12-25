@@ -153,28 +153,38 @@ and can be run directly:
 ### GitHub Release assets
 
 The [Releases](https://github.com/haseeb-heaven/awesome-c-plus/releases) page
-carries one asset per project and platform, named the same way as `dist/`:
+carries one `.tar.gz` archive per project and platform, named the same way as
+`dist/` (the archive holds a single executable with that name):
 
 | Asset | Built on | Runs on |
 | --- | --- | --- |
-| `<project>-macos-arm64` | `macos-latest` (arm64 runner) | macOS 13+, Apple Silicon |
-| `<project>-linux-x86_64` | `ubuntu-latest` | Linux x86_64 with glibc (CLI tools, servers, TUI tools and the games' headless cores) |
-| `SHA256SUMS-macos-arm64.txt`, `SHA256SUMS-linux-x86_64.txt` | — | `sha256sum -c` / `shasum -a 256 -c` to verify the downloads |
+| `<project>-macos-arm64.tar.gz` | `macos-latest` (arm64 runner) | macOS 13+, Apple Silicon |
+| `<project>-linux-x86_64.tar.gz` | `ubuntu-latest` | Linux x86_64 with glibc (CLI tools, servers, TUI tools and the games' headless cores) |
+| `SHA256SUMS.txt`, `SHA256SUMS-macos-arm64.txt`, `SHA256SUMS-linux-x86_64.txt` | — | `sha256sum -c` / `shasum -a 256 -c` to verify the downloads |
+
+A raw binary attached to a GitHub Release always downloads with mode `0644`
+(no executable bit), so the archives are the primary download: `tar` restores
+the mode stored in the archive. `chmod +x` is still shown in the snippet as a
+fallback for raw binaries and for files copied from another filesystem.
 
 Download and run one:
 
 ```sh
-gh release download v1.0.0 -R haseeb-heaven/awesome-c-plus -p 'uq-linux-x86_64'
+gh release download v1.0.0 -R haseeb-heaven/awesome-c-plus -p 'uq-linux-x86_64.tar.gz'
+tar -xzf uq-linux-x86_64.tar.gz
 chmod +x uq-linux-x86_64
 ./uq-linux-x86_64 --help
 ```
+
+On macOS also clear the quarantine flag if Gatekeeper blocks it:
+`xattr -d com.apple.quarantine <binary>`.
 
 - **macOS**: the binaries are ad-hoc/locally built (not notarised). If
   Gatekeeper blocks a download, clear the quarantine bit:
   `xattr -d com.apple.quarantine <binary>`. Desktop apps and the games open
   their native window; CLI tools run in Terminal.
 - **Linux**: the binaries are ELF x86_64. CLI tools, servers, TUI tools and
-  the six games build on Linux — the games link a no-op window stub
+  the games build on Linux — the games link a no-op window stub
   (`src/mac_window_stub.c`) and are driven headlessly with `--selftest`,
   `--bench`, or the CLI flags in each project README. The workflow skips
   the rest: `macos-computer-use` is macOS-only by design; `macos-launcher`,
@@ -205,10 +215,13 @@ chmod +x uq-linux-x86_64
   pinned by a `uname -m` check). Each job checks out the tag, runs
   `scripts/bootstrap-toolchain.sh`, exports `CPLUS` / `CPLUS_BIN`, runs every
   `<group>/<project>/build.sh --release`, copies the produced binary to
-  `staging/<project>-<os>-<arch>`, checks the file magic (ELF vs Mach-O),
-  writes `SHA256SUMS-<os>-<arch>.txt`, uploads the staging dir with
-  `actions/upload-artifact`, and then attaches them to the release with
-  `gh release upload <tag> ... --clobber`.
+  `staging/<project>-<os>-<arch>`, checks the file magic (ELF vs Mach-O), runs
+  `scripts/package-release.sh <os>-<arch>` to wrap each binary in
+  `archives/<project>-<os>-<arch>.tar.gz` (preserving the executable bit) and
+  write `SHA256SUMS-<os>-<arch>.txt`, uploads `staging/`, `archives/` and the
+  checksum file with `actions/upload-artifact`, and then attaches the archives
+  with `gh release upload <tag> ... --clobber`. A `combined-checksums` job
+  then merges both platform checksum files into `SHA256SUMS.txt`.
 - Per-project build failures (for example `macos-computer-use` on Linux) are
   logged and skipped; the job fails only if no binary was produced.
 - `permissions: contents: write` with `GH_TOKEN: secrets.GITHUB_TOKEN` is
