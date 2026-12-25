@@ -1,0 +1,91 @@
+{
+  "platform": "Darwin arm64",
+  "iterations": 15,
+  "cssh_binary_bytes": 194232,
+  "selftest": {
+    "n": 5,
+    "median_ms": 14.635,
+    "mean_ms": 14.819,
+    "p95_ms": 20.654,
+    "min_ms": 10.949,
+    "max_ms": 20.654
+  },
+  "cssh_connect_exec_true": {
+    "n": 15,
+    "median_ms": 100.921,
+    "mean_ms": 103.326,
+    "p95_ms": 154.624,
+    "min_ms": 78.059,
+    "max_ms": 154.624
+  },
+  "openssh_connect_exec_true": {
+    "n": 15,
+    "median_ms": 139.083,
+    "mean_ms": 165.111,
+    "p95_ms": 280.731,
+    "min_ms": 91.428,
+    "max_ms": 280.731
+  },
+  "cssh_exec_echo": {
+    "n": 15,
+    "median_ms": 111.86,
+    "mean_ms": 141.341,
+    "p95_ms": 358.716,
+    "min_ms": 87.027,
+    "max_ms": 358.716
+  },
+  "openssh_exec_echo": {
+    "n": 15,
+    "median_ms": 159.119,
+    "mean_ms": 206.32,
+    "p95_ms": 416.556,
+    "min_ms": 84.459,
+    "max_ms": 416.556
+  },
+  "cssh_sftp_get_8mib": {
+    "n": 5,
+    "median_ms": 237.561,
+    "mean_ms": 250.008,
+    "p95_ms": 373.982,
+    "min_ms": 130.849,
+    "max_ms": 373.982,
+    "mib_per_s": 33.7
+  },
+  "cssh_sftp_put_8mib": {
+    "n": 5,
+    "median_ms": 239.844,
+    "mean_ms": 243.037,
+    "p95_ms": 348.547,
+    "min_ms": 184.23,
+    "max_ms": 348.547,
+    "mib_per_s": 33.4
+  },
+  "openssh_scp_get_8mib": {
+    "n": 5,
+    "median_ms": 940.564,
+    "mean_ms": 1031.741,
+    "p95_ms": 1987.224,
+    "min_ms": 438.513,
+    "max_ms": 1987.224,
+    "mib_per_s": 8.5
+  },
+  "cssh_cat_8mib": {
+    "n": 5,
+    "median_ms": 254.208,
+    "mean_ms": 253.226,
+    "p95_ms": 369.705,
+    "min_ms": 106.194,
+    "max_ms": 369.705,
+    "mib_per_s": 31.5
+  },
+  "openssh_cat_8mib": {
+    "n": 5,
+    "median_ms": 990.921,
+    "mean_ms": 1063.637,
+    "p95_ms": 1504.099,
+    "min_ms": 809.065,
+    "max_ms": 1504.099,
+    "mib_per_s": 8.1
+  },
+  "negotiated": "kex: algorithm curve25519-sha256, host key ssh-ed25519, cipher c2s aes256-gcm@openssh.com / s2c aes256-gcm@openssh.com"
+}
