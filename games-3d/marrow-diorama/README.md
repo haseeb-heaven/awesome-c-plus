@@ -1,0 +1,78 @@
+# marrow-diorama
+
+A voxel/diorama sandbox in C+: an 8-chunk voxel world (64x32x24) generated from
+a seed, meshed chunk-by-chunk into a bump arena, and rendered with a per-pixel
+voxel DDA raytracer so block placement and removal show up immediately.
+
+![marrow-diorama](../../docs/screenshots/marrow-diorama/marrow-diorama.png)
+
+## What it does
+
+- **World**: 64x32x24 voxels split into 8 chunks of 16x16x24. Terrain heights
+  come from a layered sine/cosine heightmap plus hashed noise; grass, dirt,
+  stone, sand and water layers, a lake below the waterline, and 26 seeded trees
+  (wood trunk + leaf canopy).
+- **Chunk mesher** (`mesh_chunk`): emits only exposed faces (air neighbour on
+  that side) as quads of 4 x 16-byte `MeshVertex` records (position, normal,
+  block type) packed by a bump allocator into a per-chunk 512 KiB arena.
+  A full 8-chunk rebuild produces 8,928 faces / 35,712 vertices (~572 KiB of
+  vertex data) in ~1.4 ms.
+- **Renderer**: one ray per pixel through a 480x300 buffer, Amanatides-Woo DDA
+  through the voxel grid with bounding-box early-out, face-normal shading,
+  per-voxel checker, distance fog and a gradient sky with sun glow; 2x
+  upscale to the 960x600 window, HUD with mesh stats and camera state.
+- **Editing**: centre-screen crosshair raycast; `Space` places the selected
+  block (brick / gold / wood / leaf) on the hit face, `X` removes the hit block;
+  the world hash and all chunk meshes update instantly.
+- **Modes**: native window, `--frames N` deterministic headless stats,
+  `--selftest`, `--bench N`, `--ppm`.
+
+## Why C+
+
+The voxel grid and chunk meshes are fixed-size buffers carved from a bump
+arena — no allocation per frame — and the mesher is a tight triple loop over
+chunk voxels. C+ keeps the C ABI for the AppKit window shim while adding
+checked indexing on the world/chunk tables, and its UBSan backstop caught a
+signed-overflow in the hash function during development.
+
+## Build / run
+
+```sh
+./build.sh        # macOS: clang shim + c+ build --release; Linux: headless binary
+./build.ps1       # Windows headless build (documented)
+./bin/marrow-diorama                                   # window (macOS)
+./bin/marrow-diorama --auto default --seconds 3        # window with scripted edits, auto-exit
+./bin/marrow-diorama --frames 90 --ppm out.ppm         # headless stats + frame dump
+./bin/marrow-diorama --selftest
+./bin/marrow-diorama --bench 300
+```
+
+## Controls (window)
+
+| Key | Action |
+| --- | --- |
+| `←` `→` | orbit yaw |
+| `↑` `↓` | orbit pitch |
+| `Q` / `E` | zoom out / in |
+| `W` `A` `S` `D` | move target |
+| `Space` | place selected block (or remove if blocked) |
+| `X` | remove block under crosshair |
+| `1` `2` `3` `4` | select brick / gold / wood / leaf |
+| `R` | regenerate world |
+| `Esc` | quit |
+
+## Tests
+
+```sh
+python3 -m unittest discover -s tests/marrow-diorama -v
+```
+
+## Benchmark
+
+| Frames | ms / frame | Frames per second | Chunk mesh (8 chunks) |
+| ---: | ---: | ---: | ---: |
+| 120 | 32.8 | 30.5 | 1.33 ms / world |
+| 300 | 30.4 | 32.9 | 1.35 ms / world |
+| 600 | 31.1 | 32.1 | 1.40 ms / world |
+
+Full output and methodology: [benchmarks/marrow-diorama/results.md](../../benchmarks/marrow-diorama/results.md).
