@@ -12,6 +12,7 @@ import json
 import os
 import platform
 import socket
+import shutil
 import statistics
 import subprocess
 import sys
@@ -132,8 +133,10 @@ def main():
 
     # --- stillroom ---
     port = free_port()
+    data_dir = Path(tempfile.mkdtemp(prefix="stillroom-bench-data-"))
     t_spawn = time.perf_counter()
-    proc = subprocess.Popen([str(BIN), str(port)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    proc = subprocess.Popen([str(BIN), str(port), f"--data={data_dir}"],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     first = wait_http(port)
     spawn_to_response = time.perf_counter() - t_spawn
     time.sleep(0.3)                      # let the dynamic loader finish settling
@@ -141,16 +144,16 @@ def main():
     total, lat = sequential(port, n)
     ctotal, clat = concurrent(port, 8, n // 8)
     rss_after = rss_kb(proc.pid)
-    # RSS after a burst of POSTs (item store + arena reuse)
+    # RSS after a burst of state reads (planner + arena reuse)
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
     for i in range(200):
-        body = json.dumps({"name": f"item-{i}", "value": i}).encode()
-        conn.request("POST", "/api/items", body=body, headers={"Content-Type": "application/json"})
+        conn.request("GET", "/api/state")
         conn.getresponse().read()
     rss_loaded = rss_kb(proc.pid)
     conn.close()
     proc.terminate()
     proc.wait(timeout=5)
+    shutil.rmtree(data_dir, ignore_errors=True)
 
     # --- Python baseline ---
     tmp = Path(tempfile.mkdtemp(prefix="stillroom-bench-"))
@@ -183,7 +186,7 @@ def main():
     lines.append(f"| Spawn -> first HTTP 200 (`/health`) | {spawn_to_response * 1000:.1f} ms | {pspawn * 1000:.1f} ms |")
     lines.append(f"| Resident set when idle (after first response) | {rss / 1024:.2f} MB | {prss / 1024:.1f} MB |")
     lines.append(f"| Resident set after the run | {rss_after / 1024:.1f} MB | {prss_after / 1024:.1f} MB |")
-    lines.append(f"| Resident set after 200 POST /api/items | {rss_loaded / 1024:.1f} MB | n/a |")
+    lines.append(f"| Resident set after 200 GET /api/state | {rss_loaded / 1024:.1f} MB | n/a |")
     lines.append(f"| Sequential throughput (1 connection) | {n / total:,.0f} req/s | {n / ptotal:,.0f} req/s |")
     lines.append(f"| Sequential median latency | {statistics.median(lat) * 1e6:,.0f} µs | {statistics.median(plat) * 1e6:,.0f} µs |")
     lines.append(f"| Sequential p99 latency | {sorted(lat)[int(len(lat) * 0.99)] * 1e6:,.0f} µs | {sorted(plat)[int(len(plat) * 0.99)] * 1e6:,.0f} µs |")
@@ -192,7 +195,7 @@ def main():
     lines.append(f"- Startup to first response: stillroom {spawn_to_response * 1000:.1f} ms vs Python "
                  f"{pspawn * 1000:.1f} ms ({pspawn / spawn_to_response:.1f}x).")
     lines.append(f"- Idle RSS: {rss} KB vs {prss} KB ({prss / max(rss, 1):.1f}x smaller); the C+ process "
-                 f"allocates one {64} KB request arena plus static buffers.")
+                 "allocates one 256 KB request arena plus static buffers.")
     lines.append(f"- Throughput: {n / total:,.0f} vs {n / ptotal:,.0f} req/s sequential "
                  f"({(n / total) / (n / ptotal):.1f}x), {8 * (n // 8) / ctotal:,.0f} vs "
                  f"{8 * (n // 8) / pc_total:,.0f} req/s with 8 connections.")

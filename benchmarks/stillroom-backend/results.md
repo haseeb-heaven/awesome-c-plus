@@ -10,15 +10,15 @@ Numbers are from a single run on the machine named below; re-run to refresh.
 
 | Measurement | stillroom (C+) | Python ThreadingHTTPServer |
 | --- | ---: | ---: |
-| Spawn -> first HTTP 200 (`/health`) | 14.1 ms | 87.6 ms |
-| Resident set when idle (after first response) | 11.75 MB | 21.0 MB |
-| Resident set after the run | 11.6 MB | 17.7 MB |
-| Resident set after 200 POST /api/items | 11.6 MB | n/a |
-| Sequential throughput (1 connection) | 8,205 req/s | 5,046 req/s |
-| Sequential median latency | 64 µs | 106 µs |
-| Sequential p99 latency | 1,198 µs | 1,619 µs |
-| 8 concurrent connections | 20,703 req/s | 13,141 req/s |
+| Spawn -> first HTTP 200 (`/health`) | 10.5 ms | 129.7 ms |
+| Resident set when idle (after first response) | 5.44 MB | 21.3 MB |
+| Resident set after the run | 6.4 MB | 21.5 MB |
+| Resident set after 200 GET /api/state | 6.5 MB | n/a |
+| Sequential throughput (1 connection) | 7,002 req/s | 4,171 req/s |
+| Sequential median latency | 68 µs | 95 µs |
+| Sequential p99 latency | 806 µs | 2,233 µs |
+| 8 concurrent connections | 7,596 req/s | 12,473 req/s |
 
-- Startup to first response: stillroom 14.1 ms vs Python 87.6 ms (6.2x).
-- Idle RSS: 12032 KB vs 21520 KB (1.8x smaller); the C+ process allocates one 64 KB request arena plus static buffers.
-- Throughput: 8,205 vs 5,046 req/s sequential (1.6x), 20,703 vs 13,141 req/s with 8 connections.
+- Startup to first response: stillroom 10.5 ms vs Python 129.7 ms (12.4x).
+- Idle RSS: 5568 KB vs 21856 KB (3.9x smaller); the C+ process allocates one 256 KB request arena plus static buffers.
+- Throughput: 7,002 vs 4,171 req/s sequential (1.7x), 7,596 vs 12,473 req/s with 8 connections.
