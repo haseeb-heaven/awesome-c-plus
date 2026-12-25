@@ -96,7 +96,7 @@ accept `--selftest` to run headless.
 - **Memory safety without a rewrite.** C+ adds deterministic RAII/`drop()`
   cleanup, nullability annotations and a static safety analyser on top of C, and
   still compiles through the host Clang/LLVM backend to native binaries.
-- **Built for real apps, not just demos.** These 42 projects exercise the
+- **Built for real apps, not just demos.** These 56 projects exercise the
   language across parsers, databases, servers, TUIs, native macOS apps, games
   and WebAssembly — with numbers to prove they hold up.
 - **Optional zero-heap stdlib.** When you want C++-style containers
@@ -105,7 +105,7 @@ accept `--selftest` to run headless.
 
 ## Projects
 
-45 projects — 38 under `apps/` and 7 under `games/` — all ✅ shipped, each with a
+56 projects — 49 under `apps/` and 7 under `games/` — all ✅ shipped, each with a
 release build, tests and screenshots (the four newest games ship tests through the
 WASM smoke suite in `tests/wasm/`).
 
@@ -130,6 +130,7 @@ WASM smoke suite in `tests/wasm/`).
 | apps | **[ccurl](apps/ccurl/README.md)** | HTTP/1.1 client library and curl-like CLI (TLS via OpenSSL, gzip/deflate, cookies, chunked, multipart, keep-alive) | Request latency and keep-alive throughput, 16 MiB download, gzip decode and HTTPS vs system curl | ✅ shipped |
 | apps | **[cmemcached](apps/cmemcached/README.md)** | memcached-compatible in-memory cache server (text protocol, expiry, slab-class LRU eviction) | Pipelined SET/GET throughput and latency vs a Python socket baseline | ✅ shipped |
 | apps | **[chaproxy](apps/chaproxy/README.md)** | HTTP + TCP load balancer: weighted round-robin / least-connections, active health checks, retries, timeouts, path routing, stats endpoint | Reverse-proxy throughput vs direct upstream, failover cost, TCP relay throughput | ✅ shipped |
+| apps | **[cnginx](apps/cnginx/README.md)** | HTTP/1.1 server and reverse proxy (static, gzip, ranges, TLS, upstream pools) | Requests/sec vs Python `http.server` (nginx not installed on the bench host) | ✅ shipped |
 | apps | **[catatui](apps/catatui/README.md)** | Terminal UI toolkit with a double-buffered cell grid | Full-screen frame render rate (200×60 cell grid) | ✅ shipped |
 | apps | **[cpip](apps/cpip/README.md)** | Fast pip-like installer using a local wheel cache | Cached-package install time vs `pip` | ✅ shipped |
 | apps | **[uq](apps/uq/README.md)** | Zero-dependency YAML / JSON / XML / TOML converter | Conversion throughput and startup time | ✅ shipped |
@@ -235,6 +236,8 @@ One horizontal reel per group — each cell links to the project README. The row
 <td align="center" valign="top"><a href="apps/cformat/README.md"><img src="docs/screenshots/cformat/session.png" width="420" alt="cformat terminal session: version, unified diff, in-place format, --check, selftest and benchmark"></a><br><b>cformat</b><br><sub>token-based C+ source formatter</sub></td>
 <td align="center" valign="top"><a href="apps/cmemcached/README.md"><img src="docs/screenshots/cmemcached/cmemcached-session.png" width="420" alt="cmemcached answering a memcached text protocol session: set, add, append, incr, gets cas, TTL expiry and stats"></a><br><b>cmemcached</b><br><sub>memcached text protocol session</sub></td>
 <td align="center" valign="top"><a href="apps/cmemcached/README.md"><img src="docs/screenshots/cmemcached/cmemcached-benchmark.png" width="420" alt="cmemcached pipelined throughput, latency and memory vs a Python socket baseline"></a><br><b>cmemcached</b><br><sub>throughput, latency and memory vs a Python baseline</sub></td>
+<td align="center" valign="top"><a href="apps/cnginx/README.md"><img src="docs/screenshots/cnginx/terminal.png" width="420" alt="cnginx terminal session: static file, gzip, range, stub status and access log"></a><br><b>cnginx</b><br><sub>HTTP/1.1 server: static, gzip, ranges, status, logs</sub></td>
+<td align="center" valign="top"><a href="apps/cnginx/README.md"><img src="docs/screenshots/cnginx/proxy-tls.png" width="420" alt="cnginx reverse proxy, autoindex and TLS 1.3 handshake"></a><br><b>cnginx</b><br><sub>reverse proxy, autoindex, TLS 1.3</sub></td>
 </tr>
 <td align="center" valign="top"><a href="apps/cflex/README.md"><img src="docs/screenshots/cflex/session.png" width="420" alt="cflex selftest, stats and the minimized DFA for the tokens.l example"></a><br><b>cflex</b><br><sub>lex/flex-style lexer generator</sub></td>
 <td align="center" valign="top"><a href="apps/cflex/README.md"><img src="docs/screenshots/cflex/generated-lexer.png" width="420" alt="a generated C+ lexer tokenizing input, plus the 160-rule benchmark spec stats"></a><br><b>cflex</b><br><sub>generated lexer and benchmark spec stats</sub></td>
@@ -381,6 +384,7 @@ baseline details.
 | **cformat** | 4,083-line / 121 KB C+ corpus formatted in **38.11 ms** wall (13.52 ms CPU, **3.03 MB/s**); 1-line startup 18.87 ms | clang-format 17.0.4 856.09 ms wall (95.91 ms CPU) (**22.5x faster** wall, 7.1x CPU); 4.0 vs 32.1 MiB RSS; 150,328 vs 3,099,968 B | [results](benchmarks/cformat/results.md) |
 | **ccurl** | Single request **15.5 ms**, keep-alive batch **0.37 ms/req** (100 requests in 36.8 ms), 16 MiB download **534 MB/s**, HTTPS **23.8 ms** | System curl 8.7.1 (x86_64 under Rosetta): 17.4 ms, 0.51 ms/req, 567 MB/s, 55.6 ms; gzip decode 44 vs 71 MB/s (**1.62x slower**) | [results](benchmarks/ccurl/results.md) |
 | **cmemcached** | Pipelined SET **239,507 ops/s**, pipelined GET **171,526 ops/s** (1.5 µs / 1.0 µs server CPU per op); sequential round-trip median **51.4 µs**; idle RSS 11.73 MB; 200k items at 45.4 MB | Python socket baseline 158,666 / 44,172 ops/s, 55.3 µs median | [results](benchmarks/cmemcached/results.md) |
+| **cnginx** | **2,293 req/s** on 1 keep-alive connection, **4,500** on 8, **7,514** on 64, **343.8 MB/s** streaming 100 KiB files; spawn → first 200 **68 ms**; idle RSS 23.2 MB; 188 KB binary | Python `ThreadingHTTPServer` 489 / 1,970 / 4,244 req/s, 257.5 MB/s (1.3x–4.7x); nginx was not installed on the bench host | [results](benchmarks/cnginx/results.md) |
 | **catatui** | **1,263.8 fps** diff writer at 200×60 (621 B/frame); **6,137.2 fps** at 80×24 | Naive full redraw 982.2 fps at 200×60 (1.29x slower, 34x more bytes/frame) | [results](benchmarks/catatui/results.md) |
 | **cpip** | 2,000 tiny files: **322.5 ms** fresh (**1.18x**) / 260.9 ms cached (1.05x) vs Python | 3.74 MB wheel: 171.0 ms vs 92.5 ms Python (**0.54x**, slower — own inflater + SHA-256) | [results](benchmarks/cpip/results.md) |
 | **uq** | 13 MB JSON→JSON convert **727.7 ms**; field lookup 368.5 ms | `python3 json` 970.8 ms (**1.33x faster**); lookup 311.5 ms (0.85x) | [results](benchmarks/uq/results.md) |
