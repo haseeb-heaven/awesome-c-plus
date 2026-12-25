@@ -33,4 +33,4 @@ venv/
 # binaries live there; Git LFS is not used in this repository.
 
 # CLI benchmark corpus and raw outputs
-cli-devtools/benchmarks/out/
+benchmarks/cli-ports/out/

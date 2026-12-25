@@ -1,0 +1,604 @@
+/* Shared helpers for the C+ CLI ports (cgrep, cfd, cdu).
+ *
+ * Owned resources live in classes with deterministic drop(); every allocation
+ * uses the checked stdlib heap so failures stay observable instead of
+ * aborting.  Scanning helpers here are used by all three tools.
+ */
+#ifndef CPLUS_APPS_CLI_COMMON_HP
+#define CPLUS_APPS_CLI_COMMON_HP
+
+#include <ctype.h>
+#include <errno.h>
+#include <fnmatch.h>
+#include <limits.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include "stdlib/error.hp"
+
+/* Owned list of NUL-terminated strings.  push() copies its argument, drop()
+ * releases every element and the array; a failed reserve leaves the list
+ * unchanged. */
+class StrVec {
+    char **items;
+    size_t count;
+    size_t cap;
+
+    void init(void) {
+        this->items = (char **)0;
+        this->count = 0;
+        this->cap = 0;
+    }
+
+    size_t size(void) { return this->count; }
+    const char *at(size_t index) {
+        if (index >= this->count)
+            return " ";
+        return this->items[index];
+    }
+
+    int reserve(size_t want) {
+        size_t next;
+        void *grown;
+        if (want <= this->cap)
+            return 0;
+        next = this->cap == 0 ? (size_t)8 : this->cap;
+        while (next < want) {
+            if (next > ((size_t)-1) / 2u)
+                return -1;
+            next *= 2u;
+        }
+        grown = stdlib_realloc(this->items, next * sizeof(char *));
+        if (grown == (void *)0)
+            return -1;
+        this->items = (char **)grown;
+        this->cap = next;
+        return 0;
+    }
+
+    int push_n(const char *text, size_t len) {
+        char *copy;
+        if (this->reserve(this->count + 1u) != 0)
+            return -1;
+        copy = (char *)stdlib_alloc(len + 1u);
+        if (copy == (char *)0)
+            return -1;
+        if (len > 0u)
+            memcpy(copy, text, len);
+        copy[len] = '\0';
+        this->items[this->count] = copy;
+        this->count += 1u;
+        return 0;
+    }
+
+    int push(const char *text) {
+        if (text == (const char *)0)
+            return -1;
+        return this->push_n(text, strlen(text));
+    }
+
+    void clear(void) {
+        size_t i;
+        for (i = 0; i < this->count; i++)
+            stdlib_release(this->items[i]);
+        this->count = 0;
+    }
+
+    void drop(void) {
+        this->clear();
+        if (this->items != (char **)0)
+            stdlib_release(this->items);
+        this->items = (char **)0;
+        this->cap = 0;
+    }
+};
+
+/* Owned growable array of indices (line numbers). */
+class SizeVec {
+    size_t *items;
+    size_t count;
+    size_t cap;
+
+    SizeVec(void) { this->init(); }
+
+    void init(void) {
+        this->items = (size_t *)0;
+        this->count = 0;
+        this->cap = 0;
+    }
+
+    size_t size(void) { return this->count; }
+
+    size_t at(size_t index) {
+        if (index >= this->count)
+            return 0;
+        return this->items[index];
+    }
+
+    int set(size_t index, size_t value) {
+        if (index >= this->count)
+            return -1;
+        this->items[index] = value;
+        return 0;
+    }
+
+    int push(size_t value) {
+        if (this->count >= this->cap) {
+            size_t next = this->cap == 0 ? (size_t)32 : this->cap * 2u;
+            size_t *grown = (size_t *)stdlib_realloc(
+                this->items, next * sizeof(size_t));
+            if (grown == (size_t *)0)
+                return -1;
+            this->items = grown;
+            this->cap = next;
+        }
+        this->items[this->count] = value;
+        this->count++;
+        return 0;
+    }
+
+    void drop(void) {
+        if (this->items != (size_t *)0)
+            stdlib_release(this->items);
+        this->items = (size_t *)0;
+        this->count = 0;
+        this->cap = 0;
+    }
+};
+
+/* Owned byte buffer.  Growth doubles capacity; read_file/read_stream never
+ * allocate per byte.  data() is always NUL-terminated after a successful
+ * append so text scanners can use C string helpers safely. */
+class ByteBuf {
+    char *bytes;
+    size_t len;
+    size_t cap;
+
+    void init(void) {
+        this->bytes = (char *)0;
+        this->len = 0;
+        this->cap = 0;
+    }
+
+    size_t size(void) { return this->len; }
+    char *mutable_data(void) { return this->bytes; }
+
+    /* Hand the buffer to the caller; drop() becomes a no-op. */
+    char *take(size_t *out_len) {
+        char *p = this->bytes;
+        *out_len = this->len;
+        this->bytes = (char *)0;
+        this->len = 0;
+        this->cap = 0;
+        return p;
+    }
+
+    int reserve(size_t want) {
+        size_t next;
+        void *grown;
+        if (want <= this->cap)
+            return 0;
+        next = this->cap == 0 ? (size_t)4096 : this->cap;
+        while (next < want) {
+            if (next > ((size_t)-1) / 2u)
+                return -1;
+            next *= 2u;
+        }
+        grown = stdlib_realloc(this->bytes, next);
+        if (grown == (void *)0)
+            return -1;
+        this->bytes = (char *)grown;
+        this->cap = next;
+        return 0;
+    }
+
+    int append(const char *data, size_t n) {
+        if (n == 0u)
+            return 0;
+        if (data == (const char *)0)
+            return -1;
+        if (this->len > ((size_t)-1) - n - 1u)
+            return -1;
+        if (this->reserve(this->len + n + 1u) != 0)
+            return -1;
+        memcpy(this->bytes + this->len, data, n);
+        this->len += n;
+        this->bytes[this->len] = '\0';
+        return 0;
+    }
+
+    /* Reads the whole file in 64 KiB chunks.  Returns 0, or -1 on open/read
+     * failure (the buffer keeps whatever prefix was already read). */
+    int read_file(const char *path) {
+        FILE *fp;
+        char chunk[65536];
+        size_t got;
+        if (path == (const char *)0)
+            return -1;
+        fp = fopen(path, "rb");
+        if (fp == (FILE *)0)
+            return -1;
+        while ((got = fread(chunk, 1, sizeof(chunk), fp)) > 0u) {
+            if (this->append(chunk, got) != 0) {
+                fclose(fp);
+                return -1;
+            }
+        }
+        if (ferror(fp) != 0) {
+            fclose(fp);
+            return -1;
+        }
+        fclose(fp);
+        return 0;
+    }
+
+    int read_stream(FILE *fp) {
+        char chunk[65536];
+        size_t got;
+        if (fp == (FILE *)0)
+            return -1;
+        while ((got = fread(chunk, 1, sizeof(chunk), fp)) > 0u) {
+            if (this->append(chunk, got) != 0)
+                return -1;
+        }
+        if (ferror(fp) != 0)
+            return -1;
+        return 0;
+    }
+
+    void drop(void) {
+        if (this->bytes != (char *)0)
+            stdlib_release(this->bytes);
+        this->bytes = (char *)0;
+        this->len = 0;
+        this->cap = 0;
+    }
+};
+
+static inline const char *cli_argv_get(char **argv, int index) {
+    char *p;
+    __builtin_memcpy(&p, argv + index, sizeof(char *));
+    return p;
+}
+
+static inline void cli_perror_path(const char *prog, const char *path) {
+    fprintf(stderr, "%s: %s: %s\n", prog, path, strerror(errno));
+}
+
+static inline int cli_parse_ulong(const char *text, unsigned long *out) {
+    char *end = (char *)0;
+    unsigned long value = 0;
+    if (text == (const char *)0 || *text == '\0' || *text == '-' ||
+        *text == '+' || isspace((unsigned char)*text))
+        return -1;
+    errno = 0;
+    value = strtoul(text, &end, 10);
+    if (errno != 0 || end == text || *end != '\0')
+        return -1;
+    *out = value;
+    return 0;
+}
+
+static inline int cli_parse_ullong(const char *text,
+                                   unsigned long long *out) {
+    char *end = (char *)text;
+    unsigned long long value = 0;
+    if (text == (const char *)0 || *text == '\0' || *text == '-' ||
+        *text == '+' || isspace((unsigned char)*text))
+        return -1;
+    errno = 0;
+    value = strtoull(text, &end, 10);
+    if (errno != 0 || end == text || *end != '\0')
+        return -1;
+    *out = value;
+    return 0;
+}
+
+/* Parses an unsigned size with optional b/k/m/g/t suffix (binary units).
+ * Returns 0 on success; overflow or malformed text returns -1. */
+static inline int cli_parse_size(const char *text, unsigned long long *out) {
+    char *end = (char *)0;
+    unsigned long long value = 0;
+    unsigned long long limit = (unsigned long long)-1;
+    if (text == (const char *)0 || *text == '\0' || *text == '-' ||
+        *text == '+' || isspace((unsigned char)*text))
+        return -1;
+    errno = 0;
+    value = strtoull(text, &end, 10);
+    if (errno != 0 || end == text)
+        return -1;
+    if (*end != '\0') {
+        char c = (char)tolower((unsigned char)*end);
+        const char *rest = end + 1;
+        if (strcmp(rest, "") != 0 && strcmp(rest, "b") != 0 &&
+            strcmp(rest, "ib") != 0)
+            return -1;
+        if (c == 'k') {
+            if (value > (limit >> 10))
+                return -1;
+            value <<= 10;
+        } else if (c == 'm') {
+            if (value > (limit >> 20))
+                return -1;
+            value <<= 20;
+        } else if (c == 'g') {
+            if (value > (limit >> 30))
+                return -1;
+            value <<= 30;
+        } else if (c == 't') {
+            if (value > (limit >> 40))
+                return -1;
+            value <<= 40;
+        } else if (c != 'b') {
+            return -1;
+        }
+    }
+    *out = value;
+    return 0;
+}
+
+/* True when the pattern contains an ERE metacharacter; callers then compile
+ * a regex, otherwise they take the memmem substring fast path. */
+static inline int cli_has_regex_meta(const char *pattern) {
+    const char *p;
+    if (pattern == (const char *)0)
+        return 0;
+    for (p = pattern; *p != '\0'; p++) {
+        if (strchr(".^$*+?()[]{}|\\", *p) != (char *)0)
+            return 1;
+    }
+    return 0;
+}
+
+static inline void cli_lower_copy(char *out, size_t cap, const char *text) {
+    size_t i = 0;
+    char ch = 0;
+    char low = 0;
+    char term = '\0';
+    if (cap == 0u)
+        return;
+    if (text != (const char *)0) {
+        for (;;) {
+            __builtin_memcpy(&ch, text + i, 1);
+            if (ch == '\0' || i + 1u >= cap)
+                break;
+            low = (char)tolower((unsigned char)ch);
+            __builtin_memcpy(out + i, &low, 1);
+            i++;
+        }
+    }
+    __builtin_memcpy(out + i, &term, 1);
+}
+
+/* Substring search with an optional ASCII case fold.  Case-sensitive calls
+ * use strstr (libc's fast path); folded calls scan once. */
+static inline int cli_contains(const char *hay, const char *needle, int fold) {
+    size_t hlen, nlen, i, j;
+    if (needle == (const char *)0 || *needle == '\0')
+        return 1;
+    if (hay == (const char *)0)
+        return 0;
+    if (!fold)
+        return strstr(hay, needle) != (char *)0;
+    hlen = strlen(hay);
+    nlen = strlen(needle);
+    if (nlen > hlen)
+        return 0;
+    for (i = 0; i + nlen <= hlen; i++) {
+        int ok = 1;
+        for (j = 0; j < nlen; j++) {
+            char hc = 0;
+            char nc = 0;
+            __builtin_memcpy(&hc, hay + i + j, 1);
+            __builtin_memcpy(&nc, needle + j, 1);
+            if (tolower((unsigned char)hc) != tolower((unsigned char)nc)) {
+                ok = 0;
+                break;
+            }
+        }
+        if (ok)
+            return 1;
+    }
+    return 0;
+}
+
+static inline int cli_glob_match(const char *pattern, const char *text,
+                                 int fold) {
+#ifdef FNM_CASEFOLD
+    if (fold)
+        return fnmatch(pattern, text, FNM_CASEFOLD) == 0;
+#else
+    if (fold) {
+        char pat[2048];
+        char buf[2048];
+        if (strlen(pattern) >= sizeof(pat) || strlen(text) >= sizeof(buf))
+            return 0;
+        cli_lower_copy(pat, sizeof(pat), pattern);
+        cli_lower_copy(buf, sizeof(buf), text);
+        return fnmatch(pat, buf, 0) == 0;
+    }
+#endif
+    return fnmatch(pattern, text, 0) == 0;
+}
+
+static inline int cli_exact_match(const char *pattern, const char *text,
+                                  int fold) {
+    if (fold) {
+        const char *a = pattern;
+        const char *b = text;
+        while (*a != '\0' && *b != '\0') {
+            if (tolower((unsigned char)*a) != tolower((unsigned char)*b))
+                return 0;
+            a++;
+            b++;
+        }
+        return *a == '\0' && *b == '\0';
+    }
+    return strcmp(pattern, text) == 0;
+}
+
+static inline int cli_is_hidden_name(const char *name) {
+    if (name == (const char *)0 || *name != '.')
+        return 0;
+    if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
+        return 0;
+    return 1;
+}
+
+/* Joins dir and name with exactly one '/'.  An empty dir yields name, and a
+ * root of "." yields "./name" (matching rg/fd's spelling under the cwd). */
+static inline int cli_join_path(const char *dir, const char *name, char *out,
+                                size_t cap) {
+    size_t dlen, nlen;
+    char last = 0;
+    char slash = '/';
+    char term = '\0';
+    if (dir == (const char *)0 || name == (const char *)0 || cap == 0u)
+        return -1;
+    dlen = strlen(dir);
+    nlen = strlen(name);
+    if (dlen == 0u) {
+        if (nlen + 1u > cap)
+            return -1;
+        __builtin_memcpy(out, name, nlen);
+        __builtin_memcpy(out + nlen, &term, 1);
+        return 0;
+    }
+    if (dlen + nlen + 2u > cap)
+        return -1;
+    __builtin_memcpy(out, dir, dlen);
+    __builtin_memcpy(&last, dir + dlen - 1u, 1);
+    if (last != '/') {
+        __builtin_memcpy(out + dlen, &slash, 1);
+        dlen++;
+    }
+    __builtin_memcpy(out + dlen, name, nlen);
+    __builtin_memcpy(out + dlen + nlen, &term, 1);
+    return 0;
+}
+
+/* Human size using IEC units (B, KiB, MiB, ...) with one decimal above 1 KiB. */
+static inline void cli_human_iec(unsigned long long bytes, char *out,
+                                 size_t cap) {
+    static const char *units[] = {"B", "KiB", "MiB", "GiB", "TiB"};
+    if (bytes < 1024ull) {
+        snprintf(out, cap, "%llu B", bytes);
+    } else if (bytes < 1048576ull) {
+        snprintf(out, cap, "%llu.%llu KiB", bytes / 1024ull,
+                 ((bytes % 1024ull) * 10ull) / 1024ull);
+    } else if (bytes < 1073741824ull) {
+        snprintf(out, cap, "%llu.%llu MiB", bytes / 1048576ull,
+                 ((bytes % 1048576ull) * 10ull) / 1048576ull);
+    } else if (bytes < 1099511627776ull) {
+        snprintf(out, cap, "%llu.%llu GiB", bytes / 1073741824ull,
+                 ((bytes % 1073741824ull) * 10ull) / 1073741824ull);
+    } else {
+        snprintf(out, cap, "%llu.%llu TiB", bytes / 1099511627776ull,
+                 ((bytes % 1099511627776ull) * 10ull) / 1099511627776ull);
+    }
+    (void)units;
+}
+
+/* Ignore-rule store used by bgrep and bfd.  Rules are read from one or more
+ * ignore files at the search root; matching follows fnmatch(3) with gitignore
+ * conventions: '!' negation, leading '/' anchors, trailing '/' is dir-only,
+ * and a pattern without '/' matches the basename. */
+class IgnoreRules {
+    StrVec patterns;
+    int enabled;
+
+    void init(void) {
+        this->enabled = 1;
+        this->patterns.init();
+    }
+
+    void disable(void) { this->enabled = 0; }
+
+    int load_file(const char *path) {
+        FILE *fp;
+        char rule_line[2048];
+        if (path == (const char *)0)
+            return -1;
+        fp = fopen(path, "r");
+        if (fp == (FILE *)0)
+            return -1;
+        while (fgets(rule_line, (int)sizeof(rule_line), fp) != (char *)0) {
+            size_t n = strlen(rule_line);
+            while (n > 0u &&
+                   (rule_line[n - 1u] == '\n' || rule_line[n - 1u] == '\r' ||
+                    rule_line[n - 1u] == ' ' || rule_line[n - 1u] == '\t'))
+                n--;
+            rule_line[n] = '\0';
+            if (n == 0u || rule_line[0] == '#')
+                continue;
+            if (this->patterns.push_n(rule_line, n) != 0) {
+                fclose(fp);
+                return -1;
+            }
+        }
+        fclose(fp);
+        return 0;
+    }
+
+    int load_root(const char *root) {
+        static const char *names[] = {".gitignore", ".ignore", ".fdignore"};
+        char path[4096];
+        int i;
+        if (!this->enabled)
+            return 0;
+        for (i = 0; i < 3; i++) {
+            if (cli_join_path(root, names[i], path, sizeof(path)) == 0)
+                (void)this->load_file(path);
+        }
+        return 0;
+    }
+
+    int matches(const char *relpath, const char *name, int is_dir) {
+        size_t i;
+        int ignored = 0;
+        if (!this->enabled)
+            return 0;
+        for (i = 0; i < this->patterns.size(); i++) {
+            const char *raw = this->patterns.at(i);
+            const char *pat = raw;
+            char buf[2048];
+            size_t plen;
+            int neg = 0;
+            int anchored = 0;
+            int dir_only = 0;
+            const char *candidate;
+            if (pat[0] == '!') {
+                neg = 1;
+                pat++;
+            }
+            anchored = pat[0] == '/';
+            if (anchored)
+                pat++;
+            plen = strlen(pat);
+            if (plen > 0u && pat[plen - 1u] == '/') {
+                dir_only = 1;
+                plen--;
+            }
+            if (plen == 0u || plen >= sizeof(buf))
+                continue;
+            memcpy(buf, pat, plen);
+            buf[plen] = '\0';
+            if (dir_only && !is_dir)
+                continue;
+            if (anchored || strchr(buf, '/') != (char *)0)
+                candidate = relpath;
+            else
+                candidate = name;
+            if (fnmatch(buf, candidate, 0) == 0)
+                ignored = neg ? 0 : 1;
+        }
+        return ignored;
+    }
+
+    void drop(void) { this->patterns.drop(); }
+};
+
+#endif
