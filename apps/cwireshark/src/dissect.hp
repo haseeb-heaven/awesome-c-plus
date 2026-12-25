@@ -1,0 +1,1560 @@
+/* cwireshark — protocol dissection.
+ *
+ * Link layers: Ethernet II (with 802.1Q / QinQ VLAN tags), BSD loopback
+ * (NULL / LOOP), raw IP.
+ * Network: IPv4 (options, flags, fragments, header checksum verification),
+ * IPv6 (hop-by-hop / routing / destination / fragment / AH extension headers),
+ * ARP.
+ * Transport: TCP (flags, MSS / window-scale / SACK-permitted / timestamps
+ * options), UDP, ICMP, ICMPv6.
+ * Application: DNS (name compression, A / AAAA / CNAME answers, over UDP and
+ * TCP), HTTP/1.x (request line, status line, common headers), TLS records
+ * (record header, handshake type, ClientHello SNI / ALPN).
+ */
+#ifndef CW_DISSECT_HP
+#define CW_DISSECT_HP
+
+#include "common.hp"
+
+#define CW_MAX_LAYERS 16
+
+typedef struct FrameMeta {
+    uint32_t number;
+    uint64_t ts_sec;
+    uint32_t ts_nsec;
+    uint32_t caplen;
+    uint32_t wirelen;
+    uint32_t linktype;
+} FrameMeta;
+
+#define CW_MAX_DNS_ANSWERS 4
+
+typedef struct Dissect {
+    int has_data;
+    int truncated;
+    int malformed;
+
+    /* Ethernet */
+    int has_eth;
+    uint8_t eth_dst[6];
+    uint8_t eth_src[6];
+    uint16_t eth_type;
+
+    /* 802.1Q */
+    int has_vlan;
+    uint16_t vlan_id[2];
+    uint16_t vlan_pcp[2];
+    int vlan_count;
+
+    /* ARP */
+    int has_arp;
+    uint16_t arp_op;
+    uint8_t arp_sha[6];
+    uint8_t arp_tha[6];
+    uint8_t arp_spa[4];
+    uint8_t arp_tpa[4];
+
+    /* IPv4 / IPv6 */
+    int has_ip;
+    int ip_is_v6;
+    uint8_t ip_version;
+    uint8_t ip_hdr_len;
+    uint8_t ip_dsfield;
+    uint16_t ip_total_len;
+    uint16_t ip_id;
+    uint16_t ip_flags;
+    uint16_t ip_frag_off;
+    uint8_t ip_ttl;
+    uint8_t ip_proto;
+    uint16_t ip_checksum;
+    int ip_checksum_status;
+    uint32_t ip_flow;
+    uint8_t ip_src[16];
+    uint8_t ip_dst[16];
+    int ip_is_fragment;
+
+    /* TCP */
+    int has_tcp;
+    uint16_t tcp_sport;
+    uint16_t tcp_dport;
+    uint32_t tcp_seq;
+    uint32_t tcp_ack;
+    uint8_t tcp_hdr_len;
+    uint16_t tcp_flags;
+    uint16_t tcp_window;
+    uint16_t tcp_checksum;
+    uint16_t tcp_urg;
+    uint16_t tcp_mss;
+    int tcp_has_mss;
+    int tcp_ws;
+    int tcp_has_ws;
+    int tcp_has_sack_perm;
+    int tcp_has_ts;
+
+    /* UDP */
+    int has_udp;
+    uint16_t udp_sport;
+    uint16_t udp_dport;
+    uint16_t udp_length;
+    uint16_t udp_checksum;
+
+    /* ICMP / ICMPv6 */
+    int has_icmp;
+    int has_icmp6;
+    uint8_t icmp_type;
+    uint8_t icmp_code;
+    uint16_t icmp_id;
+    uint16_t icmp_seq;
+    int icmp_has_id;
+
+    /* transport payload */
+    uint32_t l4_payload_off;
+    uint32_t l4_payload_len;
+
+    /* DNS */
+    int has_dns;
+    uint16_t dns_id;
+    uint16_t dns_flags;
+    uint16_t dns_qdcount;
+    uint16_t dns_ancount;
+    uint16_t dns_nscount;
+    uint16_t dns_arcount;
+    uint8_t dns_rcode;
+    uint8_t dns_opcode;
+    int dns_is_response;
+    char dns_qname[256];
+    uint16_t dns_qtype;
+    uint16_t dns_qclass;
+    int dns_answer_count;
+    char dns_answers[CW_MAX_DNS_ANSWERS][128];
+    char dns_first_a[64];
+
+    /* HTTP */
+    int has_http;
+    int http_is_request;
+    char http_method[16];
+    char http_uri[512];
+    char http_version[16];
+    int http_status;
+    char http_reason[64];
+    char http_host[128];
+    char http_user_agent[160];
+    char http_server[64];
+    char http_content_type[64];
+    int http_has_length;
+    uint64_t http_content_length;
+
+    /* TLS */
+    int has_tls;
+    uint8_t tls_content_type;
+    uint16_t tls_version;
+    uint16_t tls_length;
+    int tls_handshake_type;
+    char tls_sni[128];
+    char tls_alpn[64];
+    int tls_alert_level;
+    int tls_alert_desc;
+
+    /* generic application payload */
+    uint32_t app_off;
+    uint32_t app_len;
+
+    char protos[CW_MAX_LAYERS][16];
+    int nprotos;
+    char protocol_col[16];
+    char info[320];
+    int color_class;
+} Dissect;
+
+enum {
+    CW_COL_DEFAULT = 0,
+    CW_COL_TCP,
+    CW_COL_UDP,
+    CW_COL_DNS,
+    CW_COL_HTTP,
+    CW_COL_TLS,
+    CW_COL_ICMP,
+    CW_COL_ARP,
+    CW_COL_BAD,
+    CW_COL_TLS_HS
+};
+
+static void d_proto(Dissect *d, const char *name) {
+    if (d->nprotos < CW_MAX_LAYERS)
+        snprintf(d->protos[d->nprotos++], sizeof(d->protos[0]), "%s", name);
+}
+
+static uint16_t rd_be16b(const uint8_t *p) { return cw_rd_be16(p); }
+static uint32_t rd_be24b(const uint8_t *p) {
+    return ((uint32_t)p[0] << 16) | ((uint32_t)p[1] << 8) | (uint32_t)p[2];
+}
+
+/* ---------------- DNS ---------------- */
+
+static const char *dns_type_name(uint16_t t) {
+    switch (t) {
+    case 1: return "A";
+    case 2: return "NS";
+    case 5: return "CNAME";
+    case 6: return "SOA";
+    case 12: return "PTR";
+    case 15: return "MX";
+    case 16: return "TXT";
+    case 28: return "AAAA";
+    case 33: return "SRV";
+    case 41: return "OPT";
+    case 52: return "TLSA";
+    case 64: return "SVCB";
+    case 65: return "HTTPS";
+    case 255: return "ANY";
+    default: return "TYPE";
+    }
+}
+
+static const char *dns_rcode_name(uint8_t r) {
+    switch (r) {
+    case 0: return "No error";
+    case 1: return "Format error";
+    case 2: return "Server failure";
+    case 3: return "NXDomain";
+    case 4: return "Not implemented";
+    case 5: return "Refused";
+    default: return "Unknown";
+    }
+}
+
+/* Decode a possibly compressed DNS name at off. Returns 1 on success and
+ * writes the number of bytes used at the original position into *consumed. */
+static int dns_read_name(const uint8_t *pkt, size_t len, size_t off, char *out, size_t outsz, size_t *consumed) {
+    size_t pos = off;
+    size_t outlen = 0;
+    size_t used = 0;
+    int jumped = 0;
+    int hops = 0;
+    out[0] = '\0';
+    while (pos < len) {
+        uint8_t c = pkt[pos];
+        if (c == 0) {
+            if (!jumped)
+                used = pos - off + 1;
+            if (consumed != (size_t *)0)
+                *consumed = used;
+            return 1;
+        }
+        if ((c & 0xc0u) == 0xc0u) {
+            size_t ptr;
+            if (pos + 1 >= len)
+                return 0;
+            ptr = (size_t)(((uint32_t)(c & 0x3fu) << 8) | (uint32_t)pkt[pos + 1]);
+            if (!jumped) {
+                used = pos - off + 2;
+                jumped = 1;
+            }
+            hops++;
+            if (hops > 32 || ptr >= len)
+                return 0;
+            pos = ptr;
+            continue;
+        }
+        if ((c & 0xc0u) != 0)
+            return 0;
+        if (pos + 1 + (size_t)c > len)
+            return 0;
+        if (outlen + (size_t)c + 2 >= outsz)
+            return 0;
+        if (outlen > 0)
+            out[outlen++] = '.';
+        memcpy(out + outlen, pkt + pos + 1, c);
+        outlen += c;
+        out[outlen] = '\0';
+        pos += 1 + (size_t)c;
+    }
+    return 0;
+}
+
+static void dissect_dns(const uint8_t *pkt, size_t len, size_t off, size_t avail, Dissect *d) {
+    uint16_t flags;
+    uint16_t qd, an;
+    size_t pos;
+    size_t used;
+    int i;
+    if (avail < 12)
+        return;
+    qd = cw_rd_be16(pkt + off + 4);
+    an = cw_rd_be16(pkt + off + 6);
+    if (qd > 8 || an > 64)
+        return;
+    flags = cw_rd_be16(pkt + off + 2);
+    d->has_dns = 1;
+    d->dns_id = cw_rd_be16(pkt + off);
+    d->dns_flags = flags;
+    d->dns_qdcount = qd;
+    d->dns_ancount = an;
+    d->dns_nscount = cw_rd_be16(pkt + off + 8);
+    d->dns_arcount = cw_rd_be16(pkt + off + 10);
+    d->dns_is_response = (flags & 0x8000u) != 0;
+    d->dns_opcode = (uint8_t)((flags >> 11) & 0x0fu);
+    d->dns_rcode = (uint8_t)(flags & 0x0fu);
+    pos = off + 12;
+    for (i = 0; i < (int)qd; i++) {
+        char name[256];
+        if (!dns_read_name(pkt, len, pos, name, sizeof(name), &used)) {
+            d->malformed = 1;
+            break;
+        }
+        pos += used;
+        if (i == 0)
+            snprintf(d->dns_qname, sizeof(d->dns_qname), "%s", name);
+        if (pos + 4 > len)
+            break;
+        if (i == 0) {
+            d->dns_qtype = cw_rd_be16(pkt + pos);
+            d->dns_qclass = cw_rd_be16(pkt + pos + 2);
+        }
+        pos += 4;
+    }
+    for (i = 0; i < (int)an && d->dns_answer_count < CW_MAX_DNS_ANSWERS; i++) {
+        char name[256];
+        uint16_t atype;
+        uint16_t aclass;
+        uint32_t attl;
+        uint16_t rdlen;
+        if (!dns_read_name(pkt, len, pos, name, sizeof(name), &used)) {
+            d->malformed = 1;
+            break;
+        }
+        pos += used;
+        if (pos + 10 > len) {
+            d->malformed = 1;
+            break;
+        }
+        atype = cw_rd_be16(pkt + pos);
+        aclass = cw_rd_be16(pkt + pos + 2);
+        attl = cw_rd_be32(pkt + pos + 4);
+        rdlen = cw_rd_be16(pkt + pos + 8);
+        pos += 10;
+        if (pos + rdlen > len) {
+            d->malformed = 1;
+            break;
+        }
+        if (atype == 1 && rdlen == 4) {
+            char addr[32];
+            cw_fmt_ip4(addr, sizeof(addr), pkt + pos);
+            snprintf(d->dns_answers[d->dns_answer_count], sizeof(d->dns_answers[0]), "A %s (ttl %u)", addr, (unsigned)attl);
+            if (d->dns_first_a[0] == '\0')
+                snprintf(d->dns_first_a, sizeof(d->dns_first_a), "%s", addr);
+            d->dns_answer_count++;
+        } else if (atype == 28 && rdlen == 16) {
+            char addr[64];
+            cw_fmt_ip6(addr, sizeof(addr), pkt + pos);
+            snprintf(d->dns_answers[d->dns_answer_count], sizeof(d->dns_answers[0]), "AAAA %s (ttl %u)", addr, (unsigned)attl);
+            d->dns_answer_count++;
+        } else if (atype == 5 || atype == 2 || atype == 12) {
+            char target[256];
+            size_t c2 = 0;
+            if (dns_read_name(pkt, len, pos, target, sizeof(target), &c2)) {
+                snprintf(d->dns_answers[d->dns_answer_count], sizeof(d->dns_answers[0]), "%s %s (ttl %u)",
+                         dns_type_name(atype), target, (unsigned)attl);
+                d->dns_answer_count++;
+            }
+        } else {
+            snprintf(d->dns_answers[d->dns_answer_count], sizeof(d->dns_answers[0]), "%s type %u, class %u, %u bytes",
+                     dns_type_name(atype), (unsigned)atype, (unsigned)aclass, (unsigned)rdlen);
+            d->dns_answer_count++;
+        }
+        pos += rdlen;
+    }
+    if (d->dns_is_response) {
+        if (d->dns_rcode != 0) {
+            snprintf(d->info, sizeof(d->info), "Standard query response 0x%04x %s [Rcode: %s]", (unsigned)d->dns_id,
+                     dns_type_name(d->dns_qtype), dns_rcode_name(d->dns_rcode));
+        } else if (d->dns_answer_count > 0) {
+            snprintf(d->info, sizeof(d->info), "Standard query response 0x%04x %s %s -> %s", (unsigned)d->dns_id,
+                     dns_type_name(d->dns_qtype), d->dns_qname, d->dns_answers[0]);
+        } else {
+            snprintf(d->info, sizeof(d->info), "Standard query response 0x%04x %s %s", (unsigned)d->dns_id,
+                     dns_type_name(d->dns_qtype), d->dns_qname);
+        }
+    } else {
+        snprintf(d->info, sizeof(d->info), "Standard query 0x%04x %s %s", (unsigned)d->dns_id,
+                 dns_type_name(d->dns_qtype), d->dns_qname);
+    }
+    d->color_class = CW_COL_DNS;
+}
+
+/* ---------------- HTTP ---------------- */
+
+static int http_looks_like(const uint8_t *p, size_t n) {
+    static const char *const methods[] = {"GET ", "POST ", "PUT ", "DELETE ", "HEAD ", "OPTIONS ", "PATCH ", "CONNECT ", "TRACE "};
+    size_t i;
+    if (n >= 5 && memcmp(p, "HTTP/", 5) == 0)
+        return 1;
+    for (i = 0; i < sizeof(methods) / sizeof(methods[0]); i++) {
+        size_t ml = strlen(methods[i]);
+        if (n >= ml && memcmp(p, methods[i], ml) == 0)
+            return 1;
+    }
+    return 0;
+}
+
+static void http_trim(char *s) {
+    size_t n = strlen(s);
+    size_t start = 0;
+    while (start < n && (s[start] == ' ' || s[start] == '\t'))
+        start++;
+    if (start > 0)
+        memmove(s, s + start, n - start + 1);
+    n = strlen(s);
+    while (n > 0 && (s[n - 1] == ' ' || s[n - 1] == '\t' || s[n - 1] == '\r'))
+        s[--n] = '\0';
+}
+
+static void dissect_http(const uint8_t *pkt, size_t len, size_t off, size_t avail, Dissect *d) {
+    size_t pos = off;
+    size_t end = off + avail;
+    size_t line_end;
+    char line[1024];
+    int in_headers = 1;
+    d->has_http = 1;
+    d->color_class = CW_COL_HTTP;
+    line_end = pos;
+    while (line_end < end && pkt[line_end] != '\n')
+        line_end++;
+    {
+        size_t n = line_end - pos;
+        if (n >= sizeof(line))
+            n = sizeof(line) - 1;
+        memcpy(line, pkt + pos, n);
+        line[n] = '\0';
+        http_trim(line);
+    }
+    if (memcmp(line, "HTTP/", 5) == 0) {
+        /* status line: HTTP/1.1 200 OK */
+        char *sp1 = strchr(line, ' ');
+        d->http_is_request = 0;
+        if (sp1 != (char *)0) {
+            size_t vl = (size_t)(sp1 - line);
+            if (vl >= sizeof(d->http_version))
+                vl = sizeof(d->http_version) - 1;
+            memcpy(d->http_version, line, vl);
+            d->http_version[vl] = '\0';
+            d->http_status = atoi(sp1 + 1);
+            {
+                char *sp2 = strchr(sp1 + 1, ' ');
+                if (sp2 != (char *)0)
+                    snprintf(d->http_reason, sizeof(d->http_reason), "%s", sp2 + 1);
+            }
+        }
+        snprintf(d->info, sizeof(d->info), "%s %d %s", d->http_version, d->http_status, d->http_reason);
+    } else {
+        char *sp1 = strchr(line, ' ');
+        char *sp2;
+        d->http_is_request = 1;
+        if (sp1 != (char *)0) {
+            size_t ml = (size_t)(sp1 - line);
+            if (ml >= sizeof(d->http_method))
+                ml = sizeof(d->http_method) - 1;
+            memcpy(d->http_method, line, ml);
+            d->http_method[ml] = '\0';
+            sp2 = strchr(sp1 + 1, ' ');
+            if (sp2 != (char *)0) {
+                size_t ul = (size_t)(sp2 - (sp1 + 1));
+                if (ul >= sizeof(d->http_uri))
+                    ul = sizeof(d->http_uri) - 1;
+                memcpy(d->http_uri, sp1 + 1, ul);
+                d->http_uri[ul] = '\0';
+                snprintf(d->http_version, sizeof(d->http_version), "%s", sp2 + 1);
+            }
+        }
+        snprintf(d->info, sizeof(d->info), "%s %s %s", d->http_method, d->http_uri, d->http_version);
+    }
+    pos = line_end < end ? line_end + 1 : end;
+    while (pos < end && in_headers) {
+        size_t n;
+        char *colon;
+        line_end = pos;
+        while (line_end < end && pkt[line_end] != '\n')
+            line_end++;
+        n = line_end - pos;
+        if (n >= sizeof(line))
+            n = sizeof(line) - 1;
+        memcpy(line, pkt + pos, n);
+        line[n] = '\0';
+        http_trim(line);
+        pos = line_end < end ? line_end + 1 : end;
+        if (line[0] == '\0') {
+            in_headers = 0;
+            break;
+        }
+        colon = strchr(line, ':');
+        if (colon == (char *)0)
+            continue;
+        *colon = '\0';
+        {
+            char *val = colon + 1;
+            http_trim(val);
+            if (cw_caseeq(line, "Host"))
+                snprintf(d->http_host, sizeof(d->http_host), "%s", val);
+            else if (cw_caseeq(line, "User-Agent"))
+                snprintf(d->http_user_agent, sizeof(d->http_user_agent), "%s", val);
+            else if (cw_caseeq(line, "Server"))
+                snprintf(d->http_server, sizeof(d->http_server), "%s", val);
+            else if (cw_caseeq(line, "Content-Type"))
+                snprintf(d->http_content_type, sizeof(d->http_content_type), "%s", val);
+            else if (cw_caseeq(line, "Content-Length")) {
+                d->http_has_length = 1;
+                d->http_content_length = (uint64_t)strtoull(val, (char **)0, 10);
+            }
+        }
+    }
+    d->app_off = (uint32_t)(pos < end ? pos : end);
+    d->app_len = (uint32_t)(end > pos ? end - pos : 0);
+}
+
+/* ---------------- TLS ---------------- */
+
+static int tls_looks_like(const uint8_t *p, size_t n, int port_hint) {
+    uint16_t ver;
+    uint16_t rlen;
+    if (n < 5)
+        return 0;
+    if (p[0] < 20 || p[0] > 24)
+        return 0;
+    ver = cw_rd_be16(p + 1);
+    if (ver < 0x0300 || ver > 0x0304)
+        return 0;
+    rlen = cw_rd_be16(p + 3);
+    if (rlen == 0 || rlen > 18432)
+        return 0;
+    if (port_hint && (size_t)rlen + 5 > n + 64 && (int)rlen > 16384)
+        return 0;
+    return 1;
+}
+
+static const char *tls_handshake_name(int t) {
+    switch (t) {
+    case 0: return "Hello Request";
+    case 1: return "Client Hello";
+    case 2: return "Server Hello";
+    case 4: return "New Session Ticket";
+    case 8: return "Encrypted Extensions";
+    case 11: return "Certificate";
+    case 12: return "Server Key Exchange";
+    case 13: return "Certificate Request";
+    case 14: return "Server Hello Done";
+    case 15: return "Certificate Verify";
+    case 16: return "Client Key Exchange";
+    case 20: return "Finished";
+    default: return "Handshake";
+    }
+}
+
+static const char *tls_alert_desc_name(int desc) {
+    switch (desc) {
+    case 0: return "close_notify";
+    case 10: return "unexpected_message";
+    case 20: return "bad_record_mac";
+    case 40: return "handshake_failure";
+    case 42: return "bad_certificate";
+    case 70: return "protocol_version";
+    case 90: return "user_canceled";
+    case 112: return "unrecognized_name";
+    default: return "unknown";
+    }
+}
+
+static void tls_parse_client_hello(const uint8_t *pkt, size_t len, size_t off, size_t avail, Dissect *d) {
+    /* off points at the handshake body (after type + 3-byte length) */
+    size_t pos = off;
+    size_t end = off + avail;
+    uint8_t sid_len;
+    uint16_t cs_len;
+    uint8_t comp_len;
+    if (pos + 2 + 32 + 1 > end)
+        return;
+    pos += 2 + 32;
+    sid_len = pkt[pos];
+    pos += 1 + (size_t)sid_len;
+    if (pos + 2 > end)
+        return;
+    cs_len = cw_rd_be16(pkt + pos);
+    pos += 2 + (size_t)cs_len;
+    if (pos + 1 > end)
+        return;
+    comp_len = pkt[pos];
+    pos += 1 + (size_t)comp_len;
+    if (pos + 2 > end)
+        return;
+    {
+        uint16_t ext_len = cw_rd_be16(pkt + pos);
+        size_t ext_end = pos + 2 + (size_t)ext_len;
+        pos += 2;
+        if (ext_end > end)
+            ext_end = end;
+        while (pos + 4 <= ext_end) {
+            uint16_t etype = cw_rd_be16(pkt + pos);
+            uint16_t elen = cw_rd_be16(pkt + pos + 2);
+            size_t edata = pos + 4;
+            pos = edata + (size_t)elen;
+            if (pos > ext_end)
+                break;
+            if (etype == 0 && elen >= 5) {
+                /* server_name list: list_len(2), type(1), name_len(2), name */
+                size_t nl = cw_rd_be16(pkt + edata + 3);
+                if (edata + 5 + nl <= end && nl < sizeof(d->tls_sni)) {
+                    memcpy(d->tls_sni, pkt + edata + 5, nl);
+                    d->tls_sni[nl] = '\0';
+                }
+            } else if (etype == 16 && elen >= 3) {
+                /* ALPN list: list_len(2), proto_len(1), proto */
+                size_t pl = (size_t)pkt[edata + 2];
+                if (edata + 3 + pl <= end && pl < sizeof(d->tls_alpn)) {
+                    memcpy(d->tls_alpn, pkt + edata + 3, pl);
+                    d->tls_alpn[pl] = '\0';
+                }
+            }
+        }
+    }
+    (void)len;
+}
+
+static void dissect_tls(const uint8_t *pkt, size_t len, size_t off, size_t avail, Dissect *d) {
+    d->has_tls = 1;
+    d->tls_content_type = pkt[off];
+    d->tls_version = cw_rd_be16(pkt + off + 1);
+    d->tls_length = cw_rd_be16(pkt + off + 3);
+    d->color_class = CW_COL_TLS;
+    d->app_off = (uint32_t)off;
+    d->app_len = (uint32_t)avail;
+    if (d->tls_content_type == 22 && avail >= 9) {
+        int hs_type = pkt[off + 5];
+        size_t hs_len = rd_be24b(pkt + off + 6);
+        d->tls_handshake_type = hs_type;
+        if (hs_type == 1) {
+            tls_parse_client_hello(pkt, len, off + 9, avail - 9, d);
+            d->color_class = CW_COL_TLS_HS;
+            if (d->tls_sni[0] != '\0')
+                snprintf(d->info, sizeof(d->info), "Client Hello (SNI=%s)", d->tls_sni);
+            else
+                snprintf(d->info, sizeof(d->info), "Client Hello");
+        } else if (hs_type == 2) {
+            d->color_class = CW_COL_TLS_HS;
+            snprintf(d->info, sizeof(d->info), "Server Hello");
+        } else {
+            d->color_class = CW_COL_TLS_HS;
+            snprintf(d->info, sizeof(d->info), "Handshake: %s (%zu bytes)", tls_handshake_name(hs_type), hs_len);
+        }
+    } else if (d->tls_content_type == 21) {
+        d->tls_alert_level = avail > 5 ? pkt[off + 5] : 0;
+        d->tls_alert_desc = avail > 6 ? pkt[off + 6] : 0;
+        snprintf(d->info, sizeof(d->info), "Alert (Level: %s, Description: %s)",
+                 d->tls_alert_level == 2 ? "Fatal" : (d->tls_alert_level == 1 ? "Warning" : "?"),
+                 tls_alert_desc_name(d->tls_alert_desc));
+        if (d->tls_alert_level == 2)
+            d->color_class = CW_COL_BAD;
+    } else if (d->tls_content_type == 20) {
+        snprintf(d->info, sizeof(d->info), "Change Cipher Spec");
+    } else if (d->tls_content_type == 23) {
+        snprintf(d->info, sizeof(d->info), "Application Data");
+    } else {
+        snprintf(d->info, sizeof(d->info), "TLS record type %u", (unsigned)d->tls_content_type);
+    }
+}
+
+/* ---------------- ICMP ---------------- */
+
+static const char *icmp4_type_name(uint8_t t) {
+    switch (t) {
+    case 0: return "Echo (ping) reply";
+    case 3: return "Destination unreachable";
+    case 5: return "Redirect";
+    case 8: return "Echo (ping) request";
+    case 11: return "Time-to-live exceeded";
+    case 12: return "Parameter problem";
+    case 13: return "Timestamp request";
+    case 14: return "Timestamp reply";
+    default: return "ICMP";
+    }
+}
+
+static const char *icmp4_code_name(uint8_t t, uint8_t c) {
+    if (t == 3) {
+        switch (c) {
+        case 0: return "Network unreachable";
+        case 1: return "Host unreachable";
+        case 3: return "Port unreachable";
+        case 4: return "Fragmentation needed";
+        case 13: return "Communication administratively prohibited";
+        default: return "unreachable";
+        }
+    }
+    if (t == 11 && c == 0)
+        return "Time to live exceeded in transit";
+    return "";
+}
+
+static const char *icmp6_type_name(uint8_t t) {
+    switch (t) {
+    case 1: return "Destination Unreachable";
+    case 2: return "Packet Too Big";
+    case 3: return "Time Exceeded";
+    case 4: return "Parameter Problem";
+    case 128: return "Echo (ping) request";
+    case 129: return "Echo (ping) reply";
+    case 133: return "Router Solicitation";
+    case 134: return "Router Advertisement";
+    case 135: return "Neighbor Solicitation";
+    case 136: return "Neighbor Advertisement";
+    case 137: return "Redirect";
+    default: return "ICMPv6";
+    }
+}
+
+static void dissect_icmp(const uint8_t *pkt, size_t len, size_t off, size_t avail, int v6, Dissect *d) {
+    if (avail < 4)
+        return;
+    if (v6) {
+        d->has_icmp6 = 1;
+        d->color_class = CW_COL_ICMP;
+    } else {
+        d->has_icmp = 1;
+        d->color_class = CW_COL_ICMP;
+    }
+    d->icmp_type = pkt[off];
+    d->icmp_code = pkt[off + 1];
+    if (v6) {
+        if ((d->icmp_type == 128 || d->icmp_type == 129) && avail >= 8) {
+            d->icmp_has_id = 1;
+            d->icmp_id = cw_rd_be16(pkt + off + 4);
+            d->icmp_seq = cw_rd_be16(pkt + off + 6);
+            snprintf(d->info, sizeof(d->info), "%s  id=0x%04x, seq=%u, hlim=%u", icmp6_type_name(d->icmp_type),
+                     (unsigned)d->icmp_id, (unsigned)d->icmp_seq, (unsigned)d->ip_ttl);
+        } else {
+            snprintf(d->info, sizeof(d->info), "%s (code %u)", icmp6_type_name(d->icmp_type), (unsigned)d->icmp_code);
+        }
+    } else {
+        if ((d->icmp_type == 8 || d->icmp_type == 0) && avail >= 8) {
+            d->icmp_has_id = 1;
+            d->icmp_id = cw_rd_be16(pkt + off + 4);
+            d->icmp_seq = cw_rd_be16(pkt + off + 6);
+            snprintf(d->info, sizeof(d->info), "%s  id=0x%04x, seq=%u, ttl=%u", icmp4_type_name(d->icmp_type),
+                     (unsigned)d->icmp_id, (unsigned)d->icmp_seq, (unsigned)d->ip_ttl);
+            d->app_off = (uint32_t)(off + 8);
+            d->app_len = (uint32_t)(avail - 8);
+        } else {
+            const char *cn = icmp4_code_name(d->icmp_type, d->icmp_code);
+            if (cn[0] != '\0')
+                snprintf(d->info, sizeof(d->info), "%s: %s", icmp4_type_name(d->icmp_type), cn);
+            else
+                snprintf(d->info, sizeof(d->info), "%s (type %u, code %u)", icmp4_type_name(d->icmp_type),
+                         (unsigned)d->icmp_type, (unsigned)d->icmp_code);
+        }
+    }
+    (void)len;
+}
+
+/* ---------------- TCP ---------------- */
+
+static void tcp_flags_text(uint16_t f, char *out, size_t n) {
+    int first = 1;
+    size_t used = 0;
+    out[0] = '\0';
+    if (f & 0x001u) { used += (size_t)snprintf(out + used, n - used, "%sFIN", first ? "" : ", "); first = 0; }
+    if (f & 0x002u) { used += (size_t)snprintf(out + used, n - used, "%sSYN", first ? "" : ", "); first = 0; }
+    if (f & 0x004u) { used += (size_t)snprintf(out + used, n - used, "%sRST", first ? "" : ", "); first = 0; }
+    if (f & 0x008u) { used += (size_t)snprintf(out + used, n - used, "%sPSH", first ? "" : ", "); first = 0; }
+    if (f & 0x010u) { used += (size_t)snprintf(out + used, n - used, "%sACK", first ? "" : ", "); first = 0; }
+    if (f & 0x020u) { used += (size_t)snprintf(out + used, n - used, "%sURG", first ? "" : ", "); first = 0; }
+    if (f & 0x040u) { used += (size_t)snprintf(out + used, n - used, "%sECE", first ? "" : ", "); first = 0; }
+    if (f & 0x080u) { used += (size_t)snprintf(out + used, n - used, "%sCWR", first ? "" : ", "); first = 0; }
+    if (f & 0x100u) { used += (size_t)snprintf(out + used, n - used, "%sNS", first ? "" : ", "); first = 0; }
+}
+
+static void dissect_tcp(const uint8_t *pkt, size_t len, size_t off, size_t avail, Dissect *d) {
+    uint8_t hlen;
+    uint32_t payload_off;
+    uint32_t payload_len;
+    size_t opt;
+    char fstr[64];
+    if (avail < 20) {
+        d->malformed = 1;
+        return;
+    }
+    d->has_tcp = 1;
+    d->color_class = CW_COL_TCP;
+    d->tcp_sport = cw_rd_be16(pkt + off);
+    d->tcp_dport = cw_rd_be16(pkt + off + 2);
+    d->tcp_seq = cw_rd_be32(pkt + off + 4);
+    d->tcp_ack = cw_rd_be32(pkt + off + 8);
+    hlen = (uint8_t)((pkt[off + 12] >> 4) * 4u);
+    d->tcp_hdr_len = hlen;
+    d->tcp_flags = (uint16_t)(cw_rd_be16(pkt + off + 12) & 0x0fffu);
+    d->tcp_window = cw_rd_be16(pkt + off + 14);
+    d->tcp_checksum = cw_rd_be16(pkt + off + 16);
+    d->tcp_urg = cw_rd_be16(pkt + off + 18);
+    if (hlen < 20 || (size_t)hlen > avail) {
+        d->malformed = 1;
+        d->tcp_hdr_len = 20;
+        payload_off = (uint32_t)(off + avail);
+        payload_len = 0;
+    } else {
+        payload_off = (uint32_t)(off + hlen);
+        payload_len = (uint32_t)(avail - hlen);
+    }
+    opt = off + 20;
+    while (opt < off + hlen) {
+        uint8_t kind = pkt[opt];
+        if (kind == 0)
+            break;
+        if (kind == 1) {
+            opt++;
+            continue;
+        }
+        if (opt + 1 >= off + hlen)
+            break;
+        {
+            uint8_t olen = pkt[opt + 1];
+            if (olen < 2 || opt + olen > off + hlen)
+                break;
+            if (kind == 2 && olen == 4) {
+                d->tcp_has_mss = 1;
+                d->tcp_mss = cw_rd_be16(pkt + opt + 2);
+            } else if (kind == 3 && olen == 3) {
+                d->tcp_has_ws = 1;
+                d->tcp_ws = pkt[opt + 2];
+            } else if (kind == 4 && olen == 2) {
+                d->tcp_has_sack_perm = 1;
+            } else if (kind == 8 && olen == 10) {
+                d->tcp_has_ts = 1;
+            }
+            opt += olen;
+        }
+    }
+    d->l4_payload_off = payload_off;
+    d->l4_payload_len = payload_len;
+    d->app_off = payload_off;
+    d->app_len = payload_len;
+    tcp_flags_text(d->tcp_flags, fstr, sizeof(fstr));
+    {
+        size_t used = (size_t)snprintf(d->info, sizeof(d->info), "%u -> %u [%s] Seq=%u", (unsigned)d->tcp_sport,
+                                       (unsigned)d->tcp_dport, fstr, (unsigned)d->tcp_seq);
+        if (d->tcp_flags & 0x010u)
+            used += (size_t)snprintf(d->info + used, sizeof(d->info) - used, " Ack=%u", (unsigned)d->tcp_ack);
+        used += (size_t)snprintf(d->info + used, sizeof(d->info) - used, " Win=%u Len=%u", (unsigned)d->tcp_window,
+                                 (unsigned)payload_len);
+        if (d->tcp_has_mss)
+            used += (size_t)snprintf(d->info + used, sizeof(d->info) - used, " MSS=%u", (unsigned)d->tcp_mss);
+        if (d->tcp_has_ws)
+            used += (size_t)snprintf(d->info + used, sizeof(d->info) - used, " WS=%d", d->tcp_ws);
+        if (d->tcp_has_sack_perm)
+            (void)snprintf(d->info + used, sizeof(d->info) - used, " SACK_PERM");
+    }
+    if ((d->tcp_flags & 0x004u) != 0)
+        d->color_class = CW_COL_BAD;
+    if (payload_len > 0) {
+        const uint8_t *p = pkt + payload_off;
+        size_t n = payload_len;
+        int port_hint = (d->tcp_sport == 443 || d->tcp_dport == 443 || d->tcp_sport == 8443 || d->tcp_dport == 8443);
+        if (http_looks_like(p, n)) {
+            dissect_http(pkt, len, payload_off, n, d);
+        } else if (tls_looks_like(p, n, port_hint)) {
+            dissect_tls(pkt, len, payload_off, n, d);
+        } else if ((d->tcp_sport == 53 || d->tcp_dport == 53) && n >= 14 && (size_t)cw_rd_be16(p) + 2 <= n) {
+            dissect_dns(pkt, len, payload_off + 2, (size_t)cw_rd_be16(p), d);
+        } else {
+            d->has_data = 1;
+        }
+    }
+}
+
+/* ---------------- UDP ---------------- */
+
+static void dissect_udp(const uint8_t *pkt, size_t len, size_t off, size_t avail, Dissect *d) {
+    uint32_t payload_off;
+    uint32_t payload_len;
+    if (avail < 8) {
+        d->malformed = 1;
+        return;
+    }
+    d->has_udp = 1;
+    d->color_class = CW_COL_UDP;
+    d->udp_sport = cw_rd_be16(pkt + off);
+    d->udp_dport = cw_rd_be16(pkt + off + 2);
+    d->udp_length = cw_rd_be16(pkt + off + 4);
+    d->udp_checksum = cw_rd_be16(pkt + off + 6);
+    payload_off = (uint32_t)(off + 8);
+    payload_len = (uint32_t)(avail - 8);
+    if (d->udp_length >= 8 && (size_t)d->udp_length - 8 < payload_len)
+        payload_len = (uint32_t)d->udp_length - 8;
+    d->l4_payload_off = payload_off;
+    d->l4_payload_len = payload_len;
+    d->app_off = payload_off;
+    d->app_len = payload_len;
+    snprintf(d->info, sizeof(d->info), "%u -> %u Len=%u", (unsigned)d->udp_sport, (unsigned)d->udp_dport,
+             (unsigned)payload_len);
+    if (payload_len > 0) {
+        const uint8_t *p = pkt + payload_off;
+        if (d->udp_sport == 53 || d->udp_dport == 53 || d->udp_sport == 5353 || d->udp_dport == 5353) {
+            int before = d->has_dns;
+            dissect_dns(pkt, len, payload_off, payload_len, d);
+            if (!d->has_dns && !before)
+                d->has_data = 1;
+        } else if (http_looks_like(p, payload_len)) {
+            dissect_http(pkt, len, payload_off, payload_len, d);
+        } else {
+            d->has_data = 1;
+        }
+    }
+}
+
+/* ---------------- IPv4 / IPv6 ---------------- */
+
+static int ip_checksum_valid(const uint8_t *h, size_t n) {
+    uint32_t sum = 0;
+    size_t i;
+    for (i = 0; i + 1 < n; i += 2)
+        sum += cw_rd_be16(h + i);
+    if ((n & 1u) != 0)
+        sum += (uint32_t)h[n - 1] << 8;
+    while ((sum >> 16) != 0)
+        sum = (sum & 0xffffu) + (sum >> 16);
+    return sum == 0xffffu;
+}
+
+static void dissect_ipv4(const uint8_t *pkt, size_t len, size_t off, size_t avail, Dissect *d) {
+    uint8_t ihl;
+    uint16_t total;
+    uint16_t frag;
+    if (avail < 20) {
+        d->malformed = 1;
+        return;
+    }
+    if ((pkt[off] >> 4) != 4) {
+        d->malformed = 1;
+        return;
+    }
+    ihl = (uint8_t)((pkt[off] & 0x0fu) * 4u);
+    total = cw_rd_be16(pkt + off + 2);
+    if (ihl < 20 || (size_t)ihl > avail || total < ihl) {
+        d->malformed = 1;
+        return;
+    }
+    d->has_ip = 1;
+    d->ip_is_v6 = 0;
+    d->ip_version = 4;
+    d->ip_hdr_len = ihl;
+    d->ip_dsfield = pkt[off + 1];
+    d->ip_total_len = total;
+    d->ip_id = cw_rd_be16(pkt + off + 4);
+    frag = cw_rd_be16(pkt + off + 6);
+    d->ip_flags = (uint16_t)((frag >> 13) & 0x7u);
+    d->ip_frag_off = (uint16_t)((frag & 0x1fffu) * 8u);
+    d->ip_ttl = pkt[off + 8];
+    d->ip_proto = pkt[off + 9];
+    d->ip_checksum = cw_rd_be16(pkt + off + 10);
+    memcpy(d->ip_src, pkt + off + 12, 4);
+    memcpy(d->ip_dst, pkt + off + 16, 4);
+    memset(d->ip_src + 4, 0, 12);
+    memset(d->ip_dst + 4, 0, 12);
+    d->ip_checksum_status = ip_checksum_valid(pkt + off, ihl) ? 1 : 0;
+    if (d->ip_checksum == 0 && d->ip_checksum_status == 0)
+        d->ip_checksum_status = 2;
+    d->ip_is_fragment = d->ip_frag_off > 0 || (d->ip_flags & 0x1u) != 0;
+    {
+        size_t payload_avail = avail - ihl;
+        size_t declared = (size_t)total - ihl;
+        size_t l4;
+        if (declared < payload_avail)
+            payload_avail = declared;
+        if (d->ip_frag_off > 0) {
+            snprintf(d->info, sizeof(d->info), "Fragmented IPv4 payload (offset %u)", (unsigned)d->ip_frag_off);
+            d->has_data = payload_avail > 0;
+            d->app_off = (uint32_t)(off + ihl);
+            d->app_len = (uint32_t)payload_avail;
+            d->color_class = CW_COL_DEFAULT;
+            return;
+        }
+        l4 = off + ihl;
+        d->ip_total_len = (uint16_t)(ihl + payload_avail);
+        switch (d->ip_proto) {
+        case 6: dissect_tcp(pkt, len, l4, payload_avail, d); break;
+        case 17: dissect_udp(pkt, len, l4, payload_avail, d); break;
+        case 1: dissect_icmp(pkt, len, l4, payload_avail, 0, d); break;
+        default:
+            snprintf(d->info, sizeof(d->info), "IPv4 protocol %u (%u bytes)", (unsigned)d->ip_proto, (unsigned)payload_avail);
+            d->has_data = payload_avail > 0;
+            d->app_off = (uint32_t)l4;
+            d->app_len = (uint32_t)payload_avail;
+            d->color_class = CW_COL_DEFAULT;
+            break;
+        }
+    }
+}
+
+static void dissect_ipv6(const uint8_t *pkt, size_t len, size_t off, size_t avail, Dissect *d) {
+    uint8_t next;
+    size_t pos;
+    size_t end;
+    size_t plen;
+    if (avail < 40) {
+        d->malformed = 1;
+        return;
+    }
+    if ((pkt[off] >> 4) != 6) {
+        d->malformed = 1;
+        return;
+    }
+    d->has_ip = 1;
+    d->ip_is_v6 = 1;
+    d->ip_version = 6;
+    d->ip_hdr_len = 40;
+    d->ip_dsfield = (uint8_t)(((pkt[off] & 0x0fu) << 4) | (pkt[off + 1] >> 4));
+    d->ip_flow = (((uint32_t)(pkt[off] & 0x0fu) << 16) | ((uint32_t)pkt[off + 1] << 8) | (uint32_t)pkt[off + 2]) & 0xfffffu;
+    plen = cw_rd_be16(pkt + off + 4);
+    next = pkt[off + 6];
+    d->ip_ttl = pkt[off + 7];
+    memcpy(d->ip_src, pkt + off + 8, 16);
+    memcpy(d->ip_dst, pkt + off + 24, 16);
+    pos = off + 40;
+    end = off + avail;
+    if (off + 40 + plen < end)
+        end = off + 40 + plen;
+    for (;;) {
+        if (next == 0 || next == 43 || next == 60) {
+            size_t hlen;
+            if (pos + 2 > end)
+                break;
+            hlen = ((size_t)pkt[pos + 1] + 1u) * 8u;
+            if (pos + hlen > end) {
+                d->malformed = 1;
+                return;
+            }
+            next = pkt[pos];
+            pos += hlen;
+            continue;
+        }
+        if (next == 44) {
+            uint16_t fo;
+            if (pos + 8 > end) {
+                d->malformed = 1;
+                return;
+            }
+            fo = cw_rd_be16(pkt + pos + 2);
+            d->ip_frag_off = (uint16_t)(fo & 0xfff8u);
+            d->ip_is_fragment = 1;
+            next = pkt[pos];
+            pos += 8;
+            if (d->ip_frag_off > 0) {
+                snprintf(d->info, sizeof(d->info), "Fragmented IPv6 payload (offset %u)", (unsigned)d->ip_frag_off);
+                d->has_data = end > pos;
+                d->app_off = (uint32_t)pos;
+                d->app_len = (uint32_t)(end > pos ? end - pos : 0);
+                return;
+            }
+            continue;
+        }
+        if (next == 51) {
+            size_t hlen;
+            if (pos + 2 > end) {
+                d->malformed = 1;
+                return;
+            }
+            hlen = ((size_t)pkt[pos + 1] + 2u) * 4u;
+            if (pos + hlen > end) {
+                d->malformed = 1;
+                return;
+            }
+            next = pkt[pos];
+            pos += hlen;
+            continue;
+        }
+        break;
+    }
+    d->ip_proto = next;
+    d->ip_total_len = (uint16_t)(end - off);
+    switch (next) {
+    case 6: dissect_tcp(pkt, len, pos, end - pos, d); break;
+    case 17: dissect_udp(pkt, len, pos, end - pos, d); break;
+    case 58: dissect_icmp(pkt, len, pos, end - pos, 1, d); break;
+    default:
+        snprintf(d->info, sizeof(d->info), "IPv6 next header %u (%u bytes)", (unsigned)next, (unsigned)(end - pos));
+        d->has_data = end > pos;
+        d->app_off = (uint32_t)pos;
+        d->app_len = (uint32_t)(end > pos ? end - pos : 0);
+        d->color_class = CW_COL_DEFAULT;
+        break;
+    }
+}
+
+/* ---------------- ARP ---------------- */
+
+static void dissect_arp(const uint8_t *pkt, size_t len, size_t off, size_t avail, Dissect *d) {
+    if (avail < 28) {
+        d->malformed = 1;
+        return;
+    }
+    d->has_arp = 1;
+    d->color_class = CW_COL_ARP;
+    d->arp_op = cw_rd_be16(pkt + off + 6);
+    memcpy(d->arp_sha, pkt + off + 8, 6);
+    memcpy(d->arp_spa, pkt + off + 14, 4);
+    memcpy(d->arp_tha, pkt + off + 18, 6);
+    memcpy(d->arp_tpa, pkt + off + 24, 4);
+    {
+        char sha[32], spa[32], tha[32], tpa[32];
+        cw_fmt_mac(sha, sizeof(sha), d->arp_sha);
+        cw_fmt_mac(tha, sizeof(tha), d->arp_tha);
+        cw_fmt_ip4(spa, sizeof(spa), d->arp_spa);
+        cw_fmt_ip4(tpa, sizeof(tpa), d->arp_tpa);
+        if (d->arp_op == 1)
+            snprintf(d->info, sizeof(d->info), "Who has %s? Tell %s", tpa, spa);
+        else if (d->arp_op == 2)
+            snprintf(d->info, sizeof(d->info), "%s is at %s", spa, sha);
+        else
+            snprintf(d->info, sizeof(d->info), "ARP opcode %u", (unsigned)d->arp_op);
+        (void)tha;
+    }
+    (void)len;
+}
+
+/* ---------------- Ethernet / dispatch ---------------- */
+
+static void dissect_ethertype(const uint8_t *pkt, size_t len, size_t off, size_t avail, uint16_t etype, Dissect *d) {
+    d->eth_type = etype;
+    switch (etype) {
+    case 0x0800: dissect_ipv4(pkt, len, off, avail, d); break;
+    case 0x86dd: dissect_ipv6(pkt, len, off, avail, d); break;
+    case 0x0806: dissect_arp(pkt, len, off, avail, d); break;
+    default:
+        snprintf(d->info, sizeof(d->info), "Ethertype 0x%04x (%u bytes)", (unsigned)etype, (unsigned)avail);
+        d->has_data = avail > 0;
+        d->app_off = (uint32_t)off;
+        d->app_len = (uint32_t)avail;
+        d->color_class = CW_COL_DEFAULT;
+        break;
+    }
+}
+
+static void dissect_ethernet(const uint8_t *pkt, size_t len, size_t off, size_t avail, Dissect *d) {
+    uint16_t etype;
+    size_t pos;
+    if (avail < 14) {
+        d->malformed = 1;
+        return;
+    }
+    d->has_eth = 1;
+    memcpy(d->eth_dst, pkt + off, 6);
+    memcpy(d->eth_src, pkt + off + 6, 6);
+    etype = cw_rd_be16(pkt + off + 12);
+    pos = off + 14;
+    while ((etype == 0x8100 || etype == 0x88a8) && pos + 4 <= off + avail && d->vlan_count < 2) {
+        uint16_t tci = cw_rd_be16(pkt + pos);
+        d->has_vlan = 1;
+        d->vlan_id[d->vlan_count] = (uint16_t)(tci & 0x0fffu);
+        d->vlan_pcp[d->vlan_count] = (uint16_t)((tci >> 13) & 0x7u);
+        d->vlan_count++;
+        etype = cw_rd_be16(pkt + pos + 2);
+        pos += 4;
+    }
+    dissect_ethertype(pkt, len, pos, off + avail - pos, etype, d);
+}
+
+static void dissect_endpoint_str(const Dissect *d, int src, char *out, size_t n) {
+    out[0] = '\0';
+    if (d->has_arp) {
+        cw_fmt_ip4(out, n, src ? d->arp_spa : d->arp_tpa);
+        return;
+    }
+    if (d->has_ip) {
+        if (d->ip_is_v6)
+            cw_fmt_ip6(out, n, src ? d->ip_src : d->ip_dst);
+        else
+            cw_fmt_ip4(out, n, src ? d->ip_src : d->ip_dst);
+        return;
+    }
+    if (d->has_eth) {
+        cw_fmt_mac(out, n, src ? d->eth_src : d->eth_dst);
+        return;
+    }
+    snprintf(out, n, "-");
+}
+
+static void dissect_packet(const uint8_t *data, size_t caplen, size_t wirelen, uint32_t linktype, Dissect *d) {
+    memset(d, 0, sizeof(*d));
+    d->truncated = caplen < wirelen;
+    switch (linktype) {
+    case 1: /* Ethernet */
+        d_proto(d, "eth");
+        dissect_ethernet(data, caplen, 0, caplen, d);
+        break;
+    case 0:   /* BSD loopback, host byte order */
+    case 108: /* loopback, network byte order */ {
+        uint32_t fam;
+        if (caplen < 4) {
+            d->malformed = 1;
+            break;
+        }
+        if (linktype == 108)
+            fam = cw_rd_be32(data);
+        else
+            fam = cw_rd_le32(data);
+        if (fam == 2) {
+            dissect_ipv4(data, caplen, 4, caplen - 4, d);
+        } else if (fam == 10 || fam == 24 || fam == 28 || fam == 30) {
+            dissect_ipv6(data, caplen, 4, caplen - 4, d);
+        } else {
+            snprintf(d->info, sizeof(d->info), "Loopback address family %u (%zu bytes)", (unsigned)fam, caplen - 4);
+            d->has_data = caplen > 4;
+            d->app_off = 4;
+            d->app_len = (uint32_t)(caplen - 4);
+        }
+        break;
+    }
+    case 12:
+    case 101:
+    case 228:
+    case 229:
+        if (caplen < 1) {
+            d->malformed = 1;
+            break;
+        }
+        if ((data[0] >> 4) == 4) {
+            dissect_ipv4(data, caplen, 0, caplen, d);
+        } else if ((data[0] >> 4) == 6) {
+            dissect_ipv6(data, caplen, 0, caplen, d);
+        } else {
+            d->malformed = 1;
+        }
+        break;
+    default:
+        snprintf(d->info, sizeof(d->info), "Unsupported link type %u (%zu bytes)", (unsigned)linktype, caplen);
+        d->has_data = caplen > 0;
+        d->app_off = 0;
+        d->app_len = (uint32_t)caplen;
+        break;
+    }
+    /* record the protocol chain in order, highest layer last */
+    if (d->has_eth)
+        d_proto(d, "ethertype");
+    if (d->has_vlan)
+        d_proto(d, "vlan");
+    if (d->has_arp)
+        d_proto(d, "arp");
+    else if (d->has_ip) {
+        d_proto(d, d->ip_is_v6 ? "ipv6" : "ip");
+        if (d->has_tcp) {
+            d_proto(d, "tcp");
+            if (d->has_http)
+                d_proto(d, "http");
+            else if (d->has_tls)
+                d_proto(d, "tls");
+            else if (d->has_dns)
+                d_proto(d, "dns");
+            else if (d->has_data)
+                d_proto(d, "data");
+        } else if (d->has_udp) {
+            d_proto(d, "udp");
+            if (d->has_dns)
+                d_proto(d, "dns");
+            else if (d->has_http)
+                d_proto(d, "http");
+            else if (d->has_data)
+                d_proto(d, "data");
+        } else if (d->has_icmp) {
+            d_proto(d, "icmp");
+        } else if (d->has_icmp6) {
+            d_proto(d, "icmpv6");
+        } else if (d->has_data) {
+            d_proto(d, "data");
+        }
+    } else if (d->has_data) {
+        d_proto(d, "data");
+    }
+
+    /* protocol column + default info */
+    if (d->has_http)
+        snprintf(d->protocol_col, sizeof(d->protocol_col), "HTTP");
+    else if (d->has_tls)
+        snprintf(d->protocol_col, sizeof(d->protocol_col), "TLS");
+    else if (d->has_dns)
+        snprintf(d->protocol_col, sizeof(d->protocol_col), "DNS");
+    else if (d->has_tcp)
+        snprintf(d->protocol_col, sizeof(d->protocol_col), "TCP");
+    else if (d->has_udp)
+        snprintf(d->protocol_col, sizeof(d->protocol_col), "UDP");
+    else if (d->has_icmp6)
+        snprintf(d->protocol_col, sizeof(d->protocol_col), "ICMPv6");
+    else if (d->has_icmp)
+        snprintf(d->protocol_col, sizeof(d->protocol_col), "ICMP");
+    else if (d->has_arp)
+        snprintf(d->protocol_col, sizeof(d->protocol_col), "ARP");
+    else if (d->has_ip)
+        snprintf(d->protocol_col, sizeof(d->protocol_col), "%s", d->ip_is_v6 ? "IPv6" : "IPv4");
+    else if (d->has_eth)
+        snprintf(d->protocol_col, sizeof(d->protocol_col), "Ethernet");
+    else
+        snprintf(d->protocol_col, sizeof(d->protocol_col), "DATA");
+    if (d->malformed) {
+        if (d->info[0] == '\0')
+            snprintf(d->info, sizeof(d->info), "Malformed packet");
+        d->color_class = CW_COL_BAD;
+    }
+    if (d->truncated && d->info[0] == '\0')
+        snprintf(d->info, sizeof(d->info), "Truncated capture");
+    if (d->has_data && d->info[0] == '\0')
+        snprintf(d->info, sizeof(d->info), "Payload (%u bytes)", (unsigned)d->app_len);
+}
+
+/* ---------------- packet detail tree ---------------- */
+
+#define CW_TREE_MAX_LINES 256
+
+typedef struct TreeLine {
+    int depth;
+    char layer[16];
+    char text[320];
+} TreeLine;
+
+typedef struct PacketTree {
+    TreeLine lines[CW_TREE_MAX_LINES];
+    int count;
+} PacketTree;
+
+static void tree_add(PacketTree *t, int depth, const char *layer, const char *fmt, ...) {
+    va_list ap;
+    if (t->count >= CW_TREE_MAX_LINES)
+        return;
+    t->lines[t->count].depth = depth;
+    snprintf(t->lines[t->count].layer, sizeof(t->lines[0].layer), "%s", layer);
+    va_start(ap, fmt);
+    vsnprintf(t->lines[t->count].text, sizeof(t->lines[0].text), fmt, ap);
+    va_end(ap);
+    t->count++;
+}
+
+static const char *ip_proto_name(uint8_t p) {
+    switch (p) {
+    case 1: return "ICMP";
+    case 6: return "TCP";
+    case 17: return "UDP";
+    case 58: return "ICMPv6";
+    default: return "unknown";
+    }
+}
+
+static void tree_build(const FrameMeta *fm, const Dissect *d, PacketTree *t) {
+    t->count = 0;
+    tree_add(t, 0, "frame", "Frame %u: %u bytes on wire (%u bits), %u bytes captured (%u bits)",
+             fm->number, fm->wirelen, fm->wirelen * 8u, fm->caplen, fm->caplen * 8u);
+    tree_add(t, 1, "frame", "Interface link type: %s (%u)", cw_linktype_name(fm->linktype), fm->linktype);
+    {
+        char tbuf[48];
+        cw_fmt_time(tbuf, sizeof(tbuf), fm->ts_sec, fm->ts_nsec);
+        tree_add(t, 1, "frame", "Arrival time: %s", tbuf);
+    }
+    tree_add(t, 1, "frame", "Epoch time: %llu.%09u seconds", (unsigned long long)fm->ts_sec, fm->ts_nsec);
+    if (d->truncated)
+        tree_add(t, 1, "frame", "Packet size limited during capture: %u of %u bytes", fm->caplen, fm->wirelen);
+    {
+        CWStr ps;
+        int i;
+        cwstr_init(&ps);
+        for (i = 0; i < d->nprotos; i++) {
+            if (i > 0)
+                cwstr_putc(&ps, ':');
+            cwstr_puts(&ps, d->protos[i]);
+        }
+        tree_add(t, 1, "frame", "Protocols in frame: %s", ps.data);
+        cwstr_free(&ps);
+    }
+
+    if (d->has_eth) {
+        char src[32], dst[32];
+        cw_fmt_mac(src, sizeof(src), d->eth_src);
+        cw_fmt_mac(dst, sizeof(dst), d->eth_dst);
+        tree_add(t, 0, "eth", "Ethernet II, Src: %s, Dst: %s", src, dst);
+        tree_add(t, 1, "eth", "Destination: %s", dst);
+        tree_add(t, 1, "eth", "Source: %s", src);
+        if (d->vlan_count > 0)
+            tree_add(t, 1, "eth", "Type: 802.1Q Virtual LAN (0x%04x)", (unsigned)(d->vlan_count > 1 ? 0x88a8 : 0x8100));
+        else if (!d->has_arp && d->has_ip)
+            tree_add(t, 1, "eth", "Type: %s (0x%04x)", d->ip_is_v6 ? "IPv6" : "IPv4", (unsigned)d->eth_type);
+        else if (d->has_arp)
+            tree_add(t, 1, "eth", "Type: ARP (0x0806)");
+        else
+            tree_add(t, 1, "eth", "Type: 0x%04x", (unsigned)d->eth_type);
+    }
+    if (d->has_vlan) {
+        int i;
+        for (i = 0; i < d->vlan_count; i++) {
+            tree_add(t, 0, "vlan", "802.1Q Virtual LAN, PRI: %u, DEI: 0, ID: %u", (unsigned)d->vlan_pcp[i], (unsigned)d->vlan_id[i]);
+            tree_add(t, 1, "vlan", "Identifier: %u (0x%03x)", (unsigned)d->vlan_id[i], (unsigned)d->vlan_id[i]);
+            tree_add(t, 1, "vlan", "Priority: %u", (unsigned)d->vlan_pcp[i]);
+        }
+    }
+    if (d->has_arp) {
+        char sha[32], tha[32], spa[32], tpa[32];
+        cw_fmt_mac(sha, sizeof(sha), d->arp_sha);
+        cw_fmt_mac(tha, sizeof(tha), d->arp_tha);
+        cw_fmt_ip4(spa, sizeof(spa), d->arp_spa);
+        cw_fmt_ip4(tpa, sizeof(tpa), d->arp_tpa);
+        tree_add(t, 0, "arp", "Address Resolution Protocol (%s)", d->arp_op == 1 ? "request" : (d->arp_op == 2 ? "reply" : "other"));
+        tree_add(t, 1, "arp", "Hardware type: Ethernet (1)");
+        tree_add(t, 1, "arp", "Protocol type: IPv4 (0x0800)");
+        tree_add(t, 1, "arp", "Hardware size: 6");
+        tree_add(t, 1, "arp", "Protocol size: 4");
+        tree_add(t, 1, "arp", "Opcode: %s (%u)", d->arp_op == 1 ? "request" : (d->arp_op == 2 ? "reply" : "other"), (unsigned)d->arp_op);
+        tree_add(t, 1, "arp", "Sender MAC address: %s", sha);
+        tree_add(t, 1, "arp", "Sender IP address: %s", spa);
+        tree_add(t, 1, "arp", "Target MAC address: %s", tha);
+        tree_add(t, 1, "arp", "Target IP address: %s", tpa);
+    }
+    if (d->has_ip && !d->ip_is_v6) {
+        char src[32], dst[32];
+        cw_fmt_ip4(src, sizeof(src), d->ip_src);
+        cw_fmt_ip4(dst, sizeof(dst), d->ip_dst);
+        tree_add(t, 0, "ip", "Internet Protocol Version 4, Src: %s, Dst: %s", src, dst);
+        tree_add(t, 1, "ip", "0100 .... = Version: 4");
+        tree_add(t, 1, "ip", "Header Length: %u bytes (%u)", (unsigned)d->ip_hdr_len, (unsigned)(d->ip_hdr_len / 4));
+        tree_add(t, 1, "ip", "Differentiated Services Field: 0x%02x", (unsigned)d->ip_dsfield);
+        tree_add(t, 1, "ip", "Total Length: %u", (unsigned)d->ip_total_len);
+        tree_add(t, 1, "ip", "Identification: 0x%04x (%u)", (unsigned)d->ip_id, (unsigned)d->ip_id);
+        tree_add(t, 1, "ip", "Flags: 0x%x%s%s", (unsigned)(d->ip_flags & 0x3u), (d->ip_flags & 0x2u) ? ", Don't fragment" : "",
+                 (d->ip_flags & 0x1u) ? ", More fragments" : "");
+        tree_add(t, 1, "ip", "Fragment Offset: %u", (unsigned)d->ip_frag_off);
+        tree_add(t, 1, "ip", "Time to Live: %u", (unsigned)d->ip_ttl);
+        tree_add(t, 1, "ip", "Protocol: %s (%u)", ip_proto_name(d->ip_proto), (unsigned)d->ip_proto);
+        tree_add(t, 1, "ip", "Header Checksum: 0x%04x [%s]", (unsigned)d->ip_checksum,
+                 d->ip_checksum_status == 1 ? "validation correct" : (d->ip_checksum_status == 0 ? "validation incorrect" : "not validated"));
+        tree_add(t, 1, "ip", "Source Address: %s", src);
+        tree_add(t, 1, "ip", "Destination Address: %s", dst);
+    }
+    if (d->has_ip && d->ip_is_v6) {
+        char src[64], dst[64];
+        cw_fmt_ip6(src, sizeof(src), d->ip_src);
+        cw_fmt_ip6(dst, sizeof(dst), d->ip_dst);
+        tree_add(t, 0, "ipv6", "Internet Protocol Version 6, Src: %s, Dst: %s", src, dst);
+        tree_add(t, 1, "ipv6", "0110 .... = Version: 6");
+        tree_add(t, 1, "ipv6", "Traffic Class: 0x%02x", (unsigned)d->ip_dsfield);
+        tree_add(t, 1, "ipv6", "Flow Label: 0x%05x", (unsigned)d->ip_flow);
+        tree_add(t, 1, "ipv6", "Payload Length: %u", (unsigned)(d->ip_total_len >= 40 ? d->ip_total_len - 40 : 0));
+        tree_add(t, 1, "ipv6", "Next Header: %s (%u)", ip_proto_name(d->ip_proto), (unsigned)d->ip_proto);
+        tree_add(t, 1, "ipv6", "Hop Limit: %u", (unsigned)d->ip_ttl);
+        tree_add(t, 1, "ipv6", "Source Address: %s", src);
+        tree_add(t, 1, "ipv6", "Destination Address: %s", dst);
+    }
+    if (d->has_tcp) {
+        char fstr[64];
+        tcp_flags_text(d->tcp_flags, fstr, sizeof(fstr));
+        tree_add(t, 0, "tcp", "Transmission Control Protocol, Src Port: %u, Dst Port: %u, Seq: %u, Ack: %u, Len: %u",
+                 (unsigned)d->tcp_sport, (unsigned)d->tcp_dport, (unsigned)d->tcp_seq, (unsigned)d->tcp_ack,
+                 (unsigned)d->l4_payload_len);
+        tree_add(t, 1, "tcp", "Source Port: %u", (unsigned)d->tcp_sport);
+        tree_add(t, 1, "tcp", "Destination Port: %u", (unsigned)d->tcp_dport);
+        tree_add(t, 1, "tcp", "Sequence Number (raw): %u", (unsigned)d->tcp_seq);
+        tree_add(t, 1, "tcp", "Acknowledgment Number (raw): %u", (unsigned)d->tcp_ack);
+        tree_add(t, 1, "tcp", "Header Length: %u bytes (%u)", (unsigned)d->tcp_hdr_len, (unsigned)(d->tcp_hdr_len / 4));
+        tree_add(t, 1, "tcp", "Flags: 0x%03x (%s)", (unsigned)d->tcp_flags, fstr);
+        tree_add(t, 1, "tcp", "Window: %u", (unsigned)d->tcp_window);
+        tree_add(t, 1, "tcp", "Checksum: 0x%04x", (unsigned)d->tcp_checksum);
+        tree_add(t, 1, "tcp", "Urgent Pointer: %u", (unsigned)d->tcp_urg);
+        if (d->tcp_has_mss)
+            tree_add(t, 1, "tcp", "Maximum segment size: %u bytes", (unsigned)d->tcp_mss);
+        if (d->tcp_has_ws)
+            tree_add(t, 1, "tcp", "Window scale: %d (multiply by 2^%d)", d->tcp_ws, d->tcp_ws);
+        if (d->tcp_has_sack_perm)
+            tree_add(t, 1, "tcp", "SACK permitted");
+        if (d->tcp_has_ts)
+            tree_add(t, 1, "tcp", "Timestamps option present");
+    }
+    if (d->has_udp) {
+        tree_add(t, 0, "udp", "User Datagram Protocol, Src Port: %u, Dst Port: %u", (unsigned)d->udp_sport, (unsigned)d->udp_dport);
+        tree_add(t, 1, "udp", "Source Port: %u", (unsigned)d->udp_sport);
+        tree_add(t, 1, "udp", "Destination Port: %u", (unsigned)d->udp_dport);
+        tree_add(t, 1, "udp", "Length: %u", (unsigned)d->udp_length);
+        tree_add(t, 1, "udp", "Checksum: 0x%04x", (unsigned)d->udp_checksum);
+    }
+    if (d->has_icmp || d->has_icmp6) {
+        const char *pname = d->has_icmp6 ? "icmpv6" : "icmp";
+        tree_add(t, 0, pname, "%s", d->has_icmp6 ? "Internet Control Message Protocol v6" : "Internet Control Message Protocol");
+        tree_add(t, 1, pname, "Type: %u (%s)", (unsigned)d->icmp_type, d->has_icmp6 ? icmp6_type_name(d->icmp_type) : icmp4_type_name(d->icmp_type));
+        tree_add(t, 1, pname, "Code: %u", (unsigned)d->icmp_code);
+        if (d->icmp_has_id) {
+            tree_add(t, 1, pname, "Identifier: 0x%04x (%u)", (unsigned)d->icmp_id, (unsigned)d->icmp_id);
+            tree_add(t, 1, pname, "Sequence Number: %u", (unsigned)d->icmp_seq);
+        }
+    }
+    if (d->has_dns) {
+        tree_add(t, 0, "dns", "Domain Name System (%s)", d->dns_is_response ? "response" : "query");
+        tree_add(t, 1, "dns", "Transaction ID: 0x%04x", (unsigned)d->dns_id);
+        tree_add(t, 1, "dns", "Flags: 0x%04x%s", (unsigned)d->dns_flags, d->dns_is_response ? " Standard query response" : " Standard query");
+        tree_add(t, 1, "dns", "Questions: %u", (unsigned)d->dns_qdcount);
+        tree_add(t, 1, "dns", "Answer RRs: %u", (unsigned)d->dns_ancount);
+        tree_add(t, 1, "dns", "Authority RRs: %u", (unsigned)d->dns_nscount);
+        tree_add(t, 1, "dns", "Additional RRs: %u", (unsigned)d->dns_arcount);
+        if (d->dns_qname[0] != '\0') {
+            tree_add(t, 1, "dns", "Queries");
+            tree_add(t, 2, "dns", "%s: type %s, class IN", d->dns_qname, dns_type_name(d->dns_qtype));
+        }
+        if (d->dns_answer_count > 0) {
+            int i;
+            tree_add(t, 1, "dns", "Answers");
+            for (i = 0; i < d->dns_answer_count; i++)
+                tree_add(t, 2, "dns", "%s", d->dns_answers[i]);
+        }
+        if (d->dns_is_response && d->dns_rcode != 0)
+            tree_add(t, 1, "dns", "Response code: %s (%u)", dns_rcode_name(d->dns_rcode), (unsigned)d->dns_rcode);
+    }
+    if (d->has_http) {
+        tree_add(t, 0, "http", "Hypertext Transfer Protocol");
+        if (d->http_is_request) {
+            tree_add(t, 1, "http", "%s %s %s", d->http_method, d->http_uri, d->http_version);
+            tree_add(t, 1, "http", "Request Method: %s", d->http_method);
+            tree_add(t, 1, "http", "Request URI: %s", d->http_uri);
+            tree_add(t, 1, "http", "Request Version: %s", d->http_version);
+        } else {
+            tree_add(t, 1, "http", "%s %d %s", d->http_version, d->http_status, d->http_reason);
+            tree_add(t, 1, "http", "Response Version: %s", d->http_version);
+            tree_add(t, 1, "http", "Status Code: %d", d->http_status);
+            tree_add(t, 1, "http", "Response Phrase: %s", d->http_reason);
+        }
+        if (d->http_host[0] != '\0')
+            tree_add(t, 1, "http", "Host: %s", d->http_host);
+        if (d->http_user_agent[0] != '\0')
+            tree_add(t, 1, "http", "User-Agent: %s", d->http_user_agent);
+        if (d->http_server[0] != '\0')
+            tree_add(t, 1, "http", "Server: %s", d->http_server);
+        if (d->http_content_type[0] != '\0')
+            tree_add(t, 1, "http", "Content-Type: %s", d->http_content_type);
+        if (d->http_has_length)
+            tree_add(t, 1, "http", "Content-Length: %llu", (unsigned long long)d->http_content_length);
+    }
+    if (d->has_tls) {
+        const char *ctype = "Other";
+        tree_add(t, 0, "tls", "Transport Layer Security");
+        if (d->tls_content_type == 20) ctype = "Change Cipher Spec";
+        else if (d->tls_content_type == 21) ctype = "Alert";
+        else if (d->tls_content_type == 22) ctype = "Handshake";
+        else if (d->tls_content_type == 23) ctype = "Application Data";
+        tree_add(t, 1, "tls", "Content Type: %s (%u)", ctype, (unsigned)d->tls_content_type);
+        tree_add(t, 1, "tls", "Version: 0x%04x (TLS 1.%u)", (unsigned)d->tls_version, (unsigned)(d->tls_version & 0xffu) >= 1 ? (unsigned)((d->tls_version & 0xffu) - 1) : 0);
+        tree_add(t, 1, "tls", "Length: %u", (unsigned)d->tls_length);
+        if (d->tls_content_type == 22) {
+            tree_add(t, 1, "tls", "Handshake Type: %s (%d)", tls_handshake_name(d->tls_handshake_type), d->tls_handshake_type);
+            if (d->tls_sni[0] != '\0')
+                tree_add(t, 1, "tls", "Server Name Indication: %s", d->tls_sni);
+            if (d->tls_alpn[0] != '\0')
+                tree_add(t, 1, "tls", "ALPN Protocol: %s", d->tls_alpn);
+        }
+        if (d->tls_content_type == 21)
+            tree_add(t, 1, "tls", "Alert: level %s (%d), description %s (%d)",
+                     d->tls_alert_level == 2 ? "Fatal" : "Warning", d->tls_alert_level,
+                     tls_alert_desc_name(d->tls_alert_desc), d->tls_alert_desc);
+    }
+    if (d->has_data && d->app_len > 0) {
+        tree_add(t, 0, "data", "Data (%u bytes)", (unsigned)d->app_len);
+        tree_add(t, 1, "data", "Data: %u bytes at offset %u", (unsigned)d->app_len, (unsigned)d->app_off);
+    }
+}
+
+#endif

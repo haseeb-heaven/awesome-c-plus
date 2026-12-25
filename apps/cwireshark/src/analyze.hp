@@ -1,0 +1,428 @@
+/* cwireshark — statistics: summary, protocol hierarchy, conversations,
+ * endpoints and per-second IO.  Every function renders into a CWStr.
+ */
+#ifndef CW_ANALYZE_HP
+#define CW_ANALYZE_HP
+
+#include "store.hp"
+#include "follow.hp"
+
+#define CW_MAX_CONV 512
+#define CW_MAX_EP 256
+#define CW_MAX_HIER 256
+#define CW_HIER_KEY 192
+#define CW_MAX_IO 3600
+
+typedef struct ConvRow {
+    char proto[8];
+    char a[64];
+    uint16_t ap;
+    char b[64];
+    uint16_t bp;
+    uint64_t packets;
+    uint64_t bytes;
+    uint64_t ab_bytes;
+    uint64_t ba_bytes;
+    uint64_t first_ns;
+    uint64_t last_ns;
+} ConvRow;
+
+typedef struct EpRow {
+    char key[128];
+    char proto[12];
+    char addr[64];
+    uint16_t port;
+    int has_port;
+    uint64_t packets;
+    uint64_t bytes;
+    uint64_t tx;
+    uint64_t rx;
+} EpRow;
+
+typedef struct HierRow {
+    char key[192];
+    uint64_t packets;
+    uint64_t bytes;
+} HierRow;
+
+typedef struct IoBucket {
+    uint64_t packets;
+    uint64_t bytes;
+} IoBucket;
+
+static const char *cw_basename(const char *path) {
+    const char *slash = strrchr(path, '/');
+    return slash == (const char *)0 ? path : slash + 1;
+}
+
+static void stats_summary(const PacketList *pl, const int *vis, int nvis, const char *source, CWStr *out) {
+    uint64_t bytes = 0;
+    uint64_t first_ns = 0;
+    uint64_t last_ns = 0;
+    int i;
+    char tbuf[48], dbuf[32];
+    if (nvis == 0) {
+        cwstr_puts(out, "Capture summary\n  Packets: 0\n");
+        return;
+    }
+    for (i = 0; i < nvis; i++) {
+        const PacketRec *rec = &pl->items[vis[i]];
+        uint64_t ns = rec_ns(rec);
+        bytes += rec->fm.wirelen;
+        if (i == 0 || ns < first_ns)
+            first_ns = ns;
+        if (i == 0 || ns > last_ns)
+            last_ns = ns;
+    }
+    cwstr_puts(out, "Capture summary\n");
+    cwstr_printf(out, "  Source            : %s\n", source);
+    cwstr_printf(out, "  Link type         : %s (%u)\n", cw_linktype_name(pl->linktype), pl->linktype);
+    cwstr_printf(out, "  Packets (displayed): %d of %zu\n", nvis, pl->count);
+    cwstr_printf(out, "  Total bytes       : %llu\n", (unsigned long long)bytes);
+    cwstr_printf(out, "  Average size      : %.1f bytes\n", (double)bytes / (double)nvis);
+    cw_fmt_time(tbuf, sizeof(tbuf), (uint64_t)(first_ns / 1000000000ull), (uint32_t)(first_ns % 1000000000ull));
+    cwstr_printf(out, "  First packet      : %s\n", tbuf);
+    cw_fmt_time(tbuf, sizeof(tbuf), (uint64_t)(last_ns / 1000000000ull), (uint32_t)(last_ns % 1000000000ull));
+    cwstr_printf(out, "  Last packet       : %s\n", tbuf);
+    cw_fmt_duration(dbuf, sizeof(dbuf), last_ns > first_ns ? last_ns - first_ns : 0);
+    cwstr_printf(out, "  Duration          : %s\n", dbuf);
+    if (last_ns > first_ns) {
+        double secs = (double)(last_ns - first_ns) / 1e9;
+        cwstr_printf(out, "  Average rate      : %.1f packets/s, %.1f kB/s\n", (double)nvis / secs, (double)bytes / secs / 1000.0);
+    }
+}
+
+static void stats_hierarchy(const PacketList *pl, const int *vis, int nvis, CWStr *out) {
+    HierRow *rows = (HierRow *)cw_xcalloc(CW_MAX_HIER, sizeof(HierRow));
+    int nrows = 0;
+    int i;
+    uint64_t total_bytes = 0;
+    for (i = 0; i < nvis; i++) {
+        const PacketRec *rec = &pl->items[vis[i]];
+        const Dissect *d = &rec->d;
+        char key[CW_HIER_KEY];
+        size_t used = 0;
+        int p;
+        key[0] = '\0';
+        total_bytes += rec->fm.wirelen;
+        for (p = 0; p < d->nprotos; p++) {
+            int r;
+            if (strcmp(d->protos[p], "ethertype") == 0 || strcmp(d->protos[p], "frame") == 0)
+                continue;
+            if (used > 0 && used + 2 < CW_HIER_KEY)
+                key[used++] = '/';
+            used += (size_t)snprintf(key + used, CW_HIER_KEY - used, "%s", d->protos[p]);
+            for (r = 0; r < nrows; r++) {
+                if (strcmp(rows[r].key, key) == 0) {
+                    rows[r].packets++;
+                    rows[r].bytes += rec->fm.wirelen;
+                    break;
+                }
+            }
+            if (r == nrows && nrows < CW_MAX_HIER) {
+                snprintf(rows[nrows].key, sizeof(rows[nrows].key), "%s", key);
+                rows[nrows].packets = 1;
+                rows[nrows].bytes = rec->fm.wirelen;
+                nrows++;
+            }
+        }
+    }
+    /* sort by key so parents precede children */
+    {
+        int a, b;
+        for (a = 1; a < nrows; a++) {
+            HierRow tmp = rows[a];
+            b = a - 1;
+            while (b >= 0 && strcmp(rows[b].key, tmp.key) > 0) {
+                rows[b + 1] = rows[b];
+                b--;
+            }
+            rows[b + 1] = tmp;
+        }
+    }
+    cwstr_puts(out, "Protocol hierarchy statistics\n");
+    cwstr_printf(out, "  %-30s %10s %10s %12s %10s\n", "Layer", "Packets", "% Packets", "Bytes", "% Bytes");
+    for (i = 0; i < nrows; i++) {
+        const char *leaf = strrchr(rows[i].key, '/');
+        char label[96];
+        int depth = 0;
+        const char *q;
+        int k;
+        leaf = leaf == (const char *)0 ? rows[i].key : leaf + 1;
+        for (q = rows[i].key; *q != '\0'; q++) {
+            if (*q == '/')
+                depth++;
+        }
+        for (k = 0; k < depth * 2 && k < (int)sizeof(label) - 2; k++)
+            label[k] = ' ';
+        snprintf(label + depth * 2, sizeof(label) - (size_t)(depth * 2), "%s", leaf);
+        cwstr_printf(out, "  %-30s %10llu %9.1f%% %12llu %9.1f%%\n", label, (unsigned long long)rows[i].packets,
+                     nvis > 0 ? 100.0 * (double)rows[i].packets / (double)nvis : 0.0,
+                     (unsigned long long)rows[i].bytes,
+                     total_bytes > 0 ? 100.0 * (double)rows[i].bytes / (double)total_bytes : 0.0);
+    }
+    free(rows);
+}
+
+static void stats_conversations(const PacketList *pl, const int *vis, int nvis, CWStr *out) {
+    ConvRow *rows = (ConvRow *)cw_xcalloc(CW_MAX_CONV, sizeof(ConvRow));
+    int nrows = 0;
+    int i;
+    for (i = 0; i < nvis; i++) {
+        const PacketRec *rec = &pl->items[vis[i]];
+        const Dissect *d = &rec->d;
+        char sa[64], da[64];
+        uint16_t sp, dp;
+        char proto[8];
+        char *aa, *bb;
+        uint16_t ap, bp;
+        int dir;
+        int r;
+        uint64_t ns;
+        if (d->has_tcp) {
+            snprintf(proto, sizeof(proto), "TCP");
+            sp = d->tcp_sport;
+            dp = d->tcp_dport;
+        } else if (d->has_udp) {
+            snprintf(proto, sizeof(proto), "UDP");
+            sp = d->udp_sport;
+            dp = d->udp_dport;
+        } else {
+            continue;
+        }
+        if (d->ip_is_v6) {
+            cw_fmt_ip6(sa, sizeof(sa), d->ip_src);
+            cw_fmt_ip6(da, sizeof(da), d->ip_dst);
+        } else {
+            cw_fmt_ip4(sa, sizeof(sa), d->ip_src);
+            cw_fmt_ip4(da, sizeof(da), d->ip_dst);
+        }
+        dir = 0;
+        if (strcmp(sa, da) > 0 || (strcmp(sa, da) == 0 && sp > dp))
+            dir = 1;
+        aa = dir == 0 ? sa : da;
+        bb = dir == 0 ? da : sa;
+        ap = dir == 0 ? sp : dp;
+        bp = dir == 0 ? dp : sp;
+        for (r = 0; r < nrows; r++) {
+            if (strcmp(rows[r].proto, proto) == 0 && strcmp(rows[r].a, aa) == 0 && rows[r].ap == ap &&
+                strcmp(rows[r].b, bb) == 0 && rows[r].bp == bp)
+                break;
+        }
+        if (r == nrows) {
+            if (nrows >= CW_MAX_CONV)
+                continue;
+            snprintf(rows[nrows].proto, sizeof(rows[nrows].proto), "%s", proto);
+            snprintf(rows[nrows].a, sizeof(rows[nrows].a), "%s", aa);
+            rows[nrows].ap = ap;
+            snprintf(rows[nrows].b, sizeof(rows[nrows].b), "%s", bb);
+            rows[nrows].bp = bp;
+            rows[nrows].first_ns = rec_ns(rec);
+            rows[nrows].last_ns = rows[nrows].first_ns;
+            nrows++;
+        }
+        rows[r].packets++;
+        rows[r].bytes += rec->fm.wirelen;
+        if (dir == 0)
+            rows[r].ab_bytes += rec->fm.wirelen;
+        else
+            rows[r].ba_bytes += rec->fm.wirelen;
+        ns = rec_ns(rec);
+        if (ns < rows[r].first_ns)
+            rows[r].first_ns = ns;
+        if (ns > rows[r].last_ns)
+            rows[r].last_ns = ns;
+    }
+    cwstr_puts(out, "Conversations\n");
+    cwstr_printf(out, "  %-5s %-24s %-24s %8s %10s %10s  %s\n", "Proto", "Address A", "Address B", "Packets", "Bytes", "Duration", "A->B / B->A");
+    for (i = 0; i < nrows; i++) {
+        char la[64], lb[64], dur[24];
+        if (strchr(rows[i].a, ':') != (char *)0)
+            snprintf(la, sizeof(la), "[%s]:%u", rows[i].a, (unsigned)rows[i].ap);
+        else
+            snprintf(la, sizeof(la), "%s:%u", rows[i].a, (unsigned)rows[i].ap);
+        if (strchr(rows[i].b, ':') != (char *)0)
+            snprintf(lb, sizeof(lb), "[%s]:%u", rows[i].b, (unsigned)rows[i].bp);
+        else
+            snprintf(lb, sizeof(lb), "%s:%u", rows[i].b, (unsigned)rows[i].bp);
+        cw_fmt_duration(dur, sizeof(dur), rows[i].last_ns > rows[i].first_ns ? rows[i].last_ns - rows[i].first_ns : 0);
+        cwstr_printf(out, "  %-5s %-24s %-24s %8llu %10llu %10s  %llu / %llu\n", rows[i].proto, la, lb,
+                     (unsigned long long)rows[i].packets, (unsigned long long)rows[i].bytes, dur,
+                     (unsigned long long)rows[i].ab_bytes, (unsigned long long)rows[i].ba_bytes);
+    }
+    free(rows);
+}
+
+static void ep_touch(EpRow *rows, int *nrows, const char *proto, const char *addr, uint16_t port, int has_port, uint64_t bytes, int is_tx) {
+    int r;
+    char key[128];
+    if (has_port)
+        snprintf(key, sizeof(key), "%s|%u", proto, (unsigned)port);
+    else
+        snprintf(key, sizeof(key), "%s|%s", proto, addr);
+    for (r = 0; r < *nrows; r++) {
+        if (strcmp(rows[r].key, key) == 0) {
+            rows[r].packets++;
+            rows[r].bytes += bytes;
+            if (is_tx)
+                rows[r].tx += bytes;
+            else
+                rows[r].rx += bytes;
+            return;
+        }
+    }
+    if (*nrows >= CW_MAX_EP)
+        return;
+    snprintf(rows[*nrows].key, sizeof(rows[*nrows].key), "%s", key);
+    snprintf(rows[*nrows].proto, sizeof(rows[*nrows].proto), "%s", proto);
+    snprintf(rows[*nrows].addr, sizeof(rows[*nrows].addr), "%s", addr);
+    rows[*nrows].port = port;
+    rows[*nrows].has_port = has_port;
+    rows[*nrows].packets = 1;
+    rows[*nrows].bytes = bytes;
+    if (is_tx)
+        rows[*nrows].tx = bytes;
+    else
+        rows[*nrows].rx = bytes;
+    (*nrows)++;
+}
+
+static void stats_endpoints(const PacketList *pl, const int *vis, int nvis, CWStr *out) {
+    EpRow *rows = (EpRow *)cw_xcalloc(CW_MAX_EP, sizeof(EpRow));
+    int nrows = 0;
+    int i;
+    for (i = 0; i < nvis; i++) {
+        const PacketRec *rec = &pl->items[vis[i]];
+        const Dissect *d = &rec->d;
+        uint64_t bytes = rec->fm.wirelen;
+        char abuf[64], bbuf[64];
+        if (d->has_eth) {
+            cw_fmt_mac(abuf, sizeof(abuf), d->eth_src);
+            cw_fmt_mac(bbuf, sizeof(bbuf), d->eth_dst);
+            ep_touch(rows, &nrows, "Eth", abuf, 0, 0, bytes, 1);
+            ep_touch(rows, &nrows, "Eth", bbuf, 0, 0, bytes, 0);
+        }
+        if (d->has_ip) {
+            const char *proto = d->ip_is_v6 ? "IPv6" : "IPv4";
+            if (d->ip_is_v6) {
+                cw_fmt_ip6(abuf, sizeof(abuf), d->ip_src);
+                cw_fmt_ip6(bbuf, sizeof(bbuf), d->ip_dst);
+            } else {
+                cw_fmt_ip4(abuf, sizeof(abuf), d->ip_src);
+                cw_fmt_ip4(bbuf, sizeof(bbuf), d->ip_dst);
+            }
+            ep_touch(rows, &nrows, proto, abuf, 0, 0, bytes, 1);
+            ep_touch(rows, &nrows, proto, bbuf, 0, 0, bytes, 0);
+        }
+        if (d->has_tcp) {
+            ep_touch(rows, &nrows, "TCP port", "", d->tcp_sport, 1, bytes, 1);
+            ep_touch(rows, &nrows, "TCP port", "", d->tcp_dport, 1, bytes, 0);
+        }
+        if (d->has_udp) {
+            ep_touch(rows, &nrows, "UDP port", "", d->udp_sport, 1, bytes, 1);
+            ep_touch(rows, &nrows, "UDP port", "", d->udp_dport, 1, bytes, 0);
+        }
+    }
+    {
+        int i2, j2;
+        for (i2 = 1; i2 < nrows; i2++) {
+            EpRow tmp = rows[i2];
+            int cmpres;
+            j2 = i2 - 1;
+            while (j2 >= 0) {
+                cmpres = strcmp(rows[j2].proto, tmp.proto);
+                if (cmpres == 0)
+                    cmpres = strcmp(rows[j2].addr, tmp.addr);
+                if (cmpres == 0)
+                    cmpres = (int)rows[j2].port - (int)tmp.port;
+                if (cmpres == 0)
+                    cmpres = strcmp(rows[j2].key, tmp.key);
+                if (cmpres <= 0)
+                    break;
+                rows[j2 + 1] = rows[j2];
+                j2--;
+            }
+            rows[j2 + 1] = tmp;
+        }
+    }
+    cwstr_puts(out, "Endpoints\n");
+    cwstr_printf(out, "  %-10s %-24s %8s %10s %10s %10s\n", "Type", "Address", "Packets", "Bytes", "TX bytes", "RX bytes");
+    for (i = 0; i < nrows; i++) {
+        char label[80];
+        if (rows[i].has_port)
+            snprintf(label, sizeof(label), "%u", (unsigned)rows[i].port);
+        else
+            snprintf(label, sizeof(label), "%s", rows[i].addr);
+        cwstr_printf(out, "  %-10s %-24s %8llu %10llu %10llu %10llu\n", rows[i].proto, label,
+                     (unsigned long long)rows[i].packets, (unsigned long long)rows[i].bytes,
+                     (unsigned long long)rows[i].tx, (unsigned long long)rows[i].rx);
+    }
+    free(rows);
+}
+
+static void stats_io(const PacketList *pl, const int *vis, int nvis, CWStr *out) {
+    IoBucket *buckets;
+    uint64_t first_ns = 0;
+    uint64_t max_packets = 0;
+    int i;
+    int nb = 0;
+    if (nvis == 0) {
+        cwstr_puts(out, "IO statistics\n  No packets\n");
+        return;
+    }
+    buckets = (IoBucket *)cw_xcalloc(CW_MAX_IO, sizeof(IoBucket));
+    for (i = 0; i < nvis; i++) {
+        const PacketRec *rec = &pl->items[vis[i]];
+        uint64_t ns = rec_ns(rec);
+        uint64_t sec;
+        if (i == 0 || ns < first_ns)
+            first_ns = ns;
+    }
+    for (i = 0; i < nvis; i++) {
+        const PacketRec *rec = &pl->items[vis[i]];
+        uint64_t ns = rec_ns(rec);
+        uint64_t sec = ns >= first_ns ? (ns - first_ns) / 1000000000ull : 0;
+        if (sec >= CW_MAX_IO)
+            sec = CW_MAX_IO - 1;
+        buckets[sec].packets++;
+        buckets[sec].bytes += rec->fm.wirelen;
+        if ((int)sec + 1 > nb)
+            nb = (int)sec + 1;
+    }
+    for (i = 0; i < nb; i++) {
+        if (buckets[i].packets > max_packets)
+            max_packets = buckets[i].packets;
+    }
+    cwstr_puts(out, "IO statistics (1 s buckets)\n");
+    cwstr_printf(out, "  %-8s %10s %12s  %s\n", "Second", "Packets", "Bytes", "Histogram");
+    for (i = 0; i < nb; i++) {
+        int bar = 0;
+        int k;
+        if (max_packets > 0)
+            bar = (int)((buckets[i].packets * 40ull + max_packets - 1) / max_packets);
+        if (buckets[i].packets == 0 && nb > 64)
+            continue;
+        cwstr_printf(out, "  %-8d %10llu %12llu  ", i, (unsigned long long)buckets[i].packets, (unsigned long long)buckets[i].bytes);
+        for (k = 0; k < bar; k++)
+            cwstr_putc(out, '#');
+        cwstr_putc(out, '\n');
+    }
+    free(buckets);
+}
+
+static void stats_render(const PacketList *pl, const int *vis, int nvis, const char *which, const char *source, CWStr *out) {
+    if (cw_caseeq(which, "summary"))
+        stats_summary(pl, vis, nvis, source, out);
+    else if (cw_caseeq(which, "hierarchy"))
+        stats_hierarchy(pl, vis, nvis, out);
+    else if (cw_caseeq(which, "conv") || cw_caseeq(which, "conversations"))
+        stats_conversations(pl, vis, nvis, out);
+    else if (cw_caseeq(which, "endpoints"))
+        stats_endpoints(pl, vis, nvis, out);
+    else if (cw_caseeq(which, "io"))
+        stats_io(pl, vis, nvis, out);
+    else
+        cwstr_printf(out, "Unknown statistics module '%s' (available: summary, hierarchy, conv, endpoints, io)\n", which);
+}
+
+#endif
