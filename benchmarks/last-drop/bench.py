@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Benchmark last-drop: deterministic 960x600 raycaster + boss simulation."""
+"""Benchmark last-drop: the deterministic bot playing the real loop (slingshot
+pull/release on the heartbeat, kills spilling into the flood heightfield, surge,
+three bosses) with the 960x600 software z-buffered 3D renderer and HUD."""
 import json, os, platform, subprocess
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -16,7 +18,8 @@ def main():
         rows.append(d)
         print(f"frames={n:5d}  {d['ms_per_frame']:.3f} ms/frame  {d['fps']:.1f} fps  hash={d['hash']}")
     print(json.dumps({"machine": platform.machine(), "system": platform.system(),
-                      "render": "960x600 software raycaster + 3-boss simulation", "rows": rows}, indent=2))
+                      "render": "960x600 software z-buffered 3D renderer + blood flood heightfield + 3 bosses + bot",
+                      "rows": rows}, indent=2))
 
 
 if __name__ == "__main__":

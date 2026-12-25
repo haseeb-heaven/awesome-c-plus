@@ -29,8 +29,9 @@ CFLAGS=(-O2 -ffreestanding -ffp-contract=off -fno-builtin -nostdinc
         -isystem "$RESOURCE_INCLUDE" -isystem "$SHIM" -w)
 GAME_HEAP=$((24 * 1024 * 1024))
 APP_HEAP=$((48 * 1024 * 1024))
-GAME_MEM_INIT=$((32 * 1024 * 1024))
-GAME_MEM_MAX=$((64 * 1024 * 1024))
+# 40 MiB: last-drop statics (z-buffer + RGBA) + heap need ~34 MiB
+GAME_MEM_INIT=$((40 * 1024 * 1024))
+GAME_MEM_MAX=$((80 * 1024 * 1024))
 APP_MEM_INIT=$((56 * 1024 * 1024))
 APP_MEM_MAX=$((128 * 1024 * 1024))
 
@@ -94,10 +95,16 @@ link_wasm() { # link_wasm <out.wasm> <objects...> -- <mem-init> <mem-max>
 
 build_game() { # build_game <name> <project-dir> <wrapper-file>
   local name="$1" proj="$2" wrapper="$3"
-  lower "$proj/src/main.cp" "$BUILD/$name.c"
+  if ! lower "$proj/src/main.cp" "$BUILD/$name.c"; then
+    echo "  warning: ${name}.wasm skipped (lowering failed, see $BUILD/lower.log)"
+    return 0
+  fi
   local obj="$BUILD/${name}_wrap.o"
-  clang --target=wasm32 "${CFLAGS[@]}" -x c -DCP_LOWERED_SOURCE="\"$BUILD/$name.c\"" \
-        -I "$proj/src" -c "$wrapper" -o "$obj"
+  if ! clang --target=wasm32 "${CFLAGS[@]}" -x c -DCP_LOWERED_SOURCE="\"$BUILD/$name.c\"" \
+        -I "$proj/src" -c "$wrapper" -o "$obj"; then
+    echo "  warning: ${name}.wasm skipped (wrapper compile failed)"
+    return 0
+  fi
   link_wasm "$OUT/$name.wasm" "$obj" "$BUILD/wasm_libc_games.o" -- "$GAME_MEM_INIT" "$GAME_MEM_MAX"
 }
 
@@ -131,7 +138,7 @@ need_apps_libc=0
 if [ "$need_games_libc" = "1" ]; then
   echo "== games (software framebuffer -> canvas)"
   build_libc "$GAME_HEAP" "$BUILD/wasm_libc_games.o"
-  if want last-drop; then build_game last-drop "$ROOT/games/last-drop" "$ROOT/games/last-drop/wasm/lastdrop_wasm.cp"; fi
+  if want last-drop; then build_core_game last-drop "$ROOT/games/last-drop" "$ROOT/games/last-drop/src/core.hp" "$ROOT/games/last-drop/wasm/lastdrop_wasm.cp"; fi
   if want formula; then build_game formula "$ROOT/games/formula-cplus" "$ROOT/games/formula-cplus/wasm/formula_wasm.cp"; fi
   if want snake; then build_core_game snake "$ROOT/games/snake" "$ROOT/games/snake/src/core.cp" "$ROOT/games/snake/wasm/snake_wasm.cp"; fi
   if want maze-3d; then build_core_game maze-3d "$ROOT/games/maze-3d" "$ROOT/games/maze-3d/src/core.cp" "$ROOT/games/maze-3d/wasm/maze3d_wasm.cp"; fi

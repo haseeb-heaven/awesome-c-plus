@@ -126,7 +126,7 @@ WASM smoke suite in `tests/wasm/`).
 | apps | **[theos-reader](apps/theos-reader/README.md)** | Fast memory-mapped reading app for Theos Study Bible | Sustained 120 fps scroll, mmap startup time | ✅ shipped |
 | apps | **[sewing-pattern](apps/sewing-pattern/README.md)** | Cloth simulation and pattern layout tool | Simulation step rate and frame time | ✅ shipped |
 | games | **[doom-cplus](games/doom-cplus/README.md)** | Real DOOM Episode 1 shareware in Modern C+ (ported from R44VC0RP/bloom) on SDL3 | Engine tics per second, binary size, RSS | ✅ shipped |
-| games | **[last-drop](games/last-drop/README.md)** | 3D arena game | Frame rate / frame time at target resolution | ✅ shipped |
+| games | **[last-drop](games/last-drop/README.md)** | Port of rohit's Last Drop: slingshot, heartbeat ring, blood flood, 3 bosses | Frame rate / frame time at target resolution | ✅ shipped |
 | apps | **[tic-tac-toe](apps/tic-tac-toe/README.md)** | Terminal tic-tac-toe against a deterministic opponent (native + WASM) | Move selection correctness | ✅ shipped |
 | games | **[formula-cplus](games/formula-cplus/README.md)** | Procedural racing game with 5 circuits | Frame rate on all 5 circuits | ✅ shipped |
 | games | **[snake](games/snake/README.md)** | Classic grid snake (native SDL3 + WASM canvas) | 60 fps grid render | ✅ shipped |
@@ -223,8 +223,8 @@ One horizontal reel per group — each cell links to the project README. The row
 <table>
 <tr>
 <td align="center" valign="top"><a href="games/doom-cplus/README.md"><img src="docs/screenshots/doom-cplus/doom-e1m1-gameplay.png" width="420" alt="doom-cplus: the real DOOM Episode 1 running in Modern C+, E1M1 gameplay"></a><br><b>doom-cplus</b><br><sub>the real DOOM Episode 1 in Modern C+ (SDL3)</sub></td>
-<td align="center" valign="top"><a href="games/last-drop/README.md"><img src="docs/screenshots/last-drop/last-drop-warden.png" width="420" alt="last-drop 3D arena game, WARDEN boss fight"></a><br><b>last-drop</b><br><sub>3D arena game with three bosses</sub></td>
-<td align="center" valign="top"><a href="games/last-drop/README.md"><img src="docs/screenshots/last-drop/last-drop-boss2.png" width="420" alt="the LANCER boss fight"></a><br><b>last-drop</b><br><sub>the LANCER boss fight</sub></td>
+<td align="center" valign="top"><a href="games/last-drop/README.md"><img src="docs/screenshots/last-drop/last-drop-spine.png" width="420" alt="last-drop, a Modern C+ port of rohit's Last Drop, THE SPINE stage"></a><br><b>last-drop</b><br><sub>slingshot, heartbeat ring, blood flood, three bosses</sub></td>
+<td align="center" valign="top"><a href="games/last-drop/README.md"><img src="docs/screenshots/last-drop/last-drop-flood.png" width="420" alt="the FLOOD stage: a full pull unleashes the tsunami"></a><br><b>last-drop</b><br><sub>the FLOOD stage: a full pull unleashes the tsunami</sub></td>
 <td align="center" valign="top"><a href="games/formula-cplus/README.md"><img src="docs/screenshots/formula-cplus/formula-race.png" width="420" alt="formula-cplus procedural racing game on one of its five circuits"></a><br><b>formula-cplus</b><br><sub>procedural racing game with five circuits</sub></td>
 <td align="center" valign="top"><a href="games/snake/README.md"><img src="games/snake/snake-wasm.png" width="420" alt="snake game frame rendered by the C+ WASM build"></a><br><b>snake</b><br><sub>classic grid snake, native + WASM</sub></td>
 <td align="center" valign="top"><a href="games/maze-3d/README.md"><img src="games/maze-3d/maze3d-wasm.png" width="420" alt="maze-3d first-person raycast frame rendered by the C+ WASM build"></a><br><b>maze-3d</b><br><sub>first-person 16×16 raycast maze</sub></td>
@@ -258,7 +258,7 @@ baseline details.
 | **theos-reader** | 42-row frame layout **1.981 µs** (21.2M rows/s); `--stats` 9.57 ms; GUI cold start **239.9 ms**; idle RSS 86,080 KB | Binary 123,024 B; idle CPU 4.4 % | [results](benchmarks/theos-reader/results.md) |
 | **sewing-pattern** | **360.69 µs/step** — 2,772 steps/s (**~46x realtime** at 60 Hz) for 384 particles / 1,418 constraints; max stretch 1.1201; GUI cold start 316.7 ms | 20,000 steps in 7.21 s | [results](benchmarks/sewing-pattern/results.md) |
 | **doom-cplus** | **1219 tics/s** on E1M1 (0.82 ms/tic, 35× realtime at 35 Hz); 991–1957 tics/s across maps; binary 164.9 KiB | Peak RSS 23.2 MiB (proof run) / 32.8 MiB (SDL3 host) | [results](benchmarks/doom-cplus/results.md) |
-| **last-drop** | **194 fps** (5.16 ms) at 300 frames → 158 fps at 600 → **142 fps** (7.05 ms) at 1200, 960×600 raycaster | — | [results](benchmarks/last-drop/results.md) |
+| **last-drop** | **89 fps** (11.18 ms) at 300 frames → 82 fps at 600 → **92 fps** (10.93 ms) at 1200, 960×600 software 3D renderer + blood flood mesh | — | [results](benchmarks/last-drop/results.md) |
 | **formula-cplus** | **257–300 fps** (3.89–3.33 ms/frame); 20-car physics **6.00M car-steps/s** | — | [results](benchmarks/formula-cplus/results.md) |
 
 ## Build, test, benchmark

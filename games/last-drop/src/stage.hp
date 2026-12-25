@@ -63,6 +63,7 @@ class Stage {
     int qhead, qtail;
     Uint64 t0;
     Uint64 freq;
+    int mx, my, mdown;
 
     Stage(const char *title, int w, int h) {
         this->window = NULL;
@@ -78,6 +79,9 @@ class Stage {
         memset(this->held, 0, sizeof(this->held));
         this->freq = SDL_GetPerformanceFrequency();
         this->t0 = SDL_GetPerformanceCounter();
+        this->mx = 0;
+        this->my = 0;
+        this->mdown = 0;
         do {
             if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO)) {
                 fprintf(stderr, "stage: SDL_Init failed: %s\n", SDL_GetError());
@@ -110,7 +114,7 @@ class Stage {
 
     int ok(void) { return this->ready != 0; }
 
-    /* Drain pending SDL events into the key edge queue and held state. */
+    /* Drain pending SDL events into the key edge queue, held state, and mouse. */
     void pump(void) {
         SDL_Event ev;
         while (poll_event(&ev)) {
@@ -136,6 +140,11 @@ class Stage {
                 this->held[key & 511] = 0;
             }
         }
+        float fx = 0.0f, fy = 0.0f;
+        SDL_MouseButtonFlags mb = SDL_GetMouseState(&fx, &fy);
+        this->mx = (int)fx;
+        this->my = (int)fy;
+        this->mdown = (mb & SDL_BUTTON_LMASK) != 0 ? 1 : 0;
     }
 
     /* Upload the framebuffer, present it scaled to the window, pump events. */
@@ -164,6 +173,10 @@ class Stage {
             return 0;
         return this->held[key] != 0;
     }
+
+    int mouse_x(void) { return this->mx; }
+    int mouse_y(void) { return this->my; }
+    int mouse_down(void) { return this->mdown; }
 
     int is_closed(void) {
         if (this->ready && !this->closed)
