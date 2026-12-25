@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-PROJECT = ROOT / "apps-desktop" / "red-browser"
+PROJECT = ROOT / "apps" / "red-browser"
 BIN = PROJECT / "bin" / "red-browser"
 WINID = Path.home() / ".capy" / "work" / "tools" / "winid"
 

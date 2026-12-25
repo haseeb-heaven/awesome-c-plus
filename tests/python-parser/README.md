@@ -4,7 +4,7 @@
 python3 -m pytest tests/python-parser -q
 ```
 
-The suite builds `compilers-infra/python-parser/bin/python-parser` through `build.sh` if
+The suite builds `apps/python-parser/bin/python-parser` through `build.sh` if
 the binary is missing, then runs the binary end-to-end.
 
 * `test_python_parser.py` — 39 tests: JSON AST shape, S-expressions, token mode, stdin

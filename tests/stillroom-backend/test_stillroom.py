@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-PROJECT = ROOT / "compilers-infra" / "stillroom-backend"
+PROJECT = ROOT / "apps" / "stillroom-backend"
 BIN = PROJECT / "bin" / "stillroom"
 ROUTES = {
     "GET /": 200, "GET /health": 200, "GET /api/items": 200, "POST /api/items": 201,

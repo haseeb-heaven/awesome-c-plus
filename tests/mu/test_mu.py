@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end tests for mu (ai-agents/mu).
+"""End-to-end tests for mu (apps/mu).
 
 Runs fully offline: spins up a local OpenAI-compatible SSE server on
 127.0.0.1 and drives the real mu binary against it, plus the embedded --mock
@@ -19,8 +19,8 @@ import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 CANDIDATES = [
-    ROOT / "ai-agents" / "mu" / "bin" / "mu",
-    ROOT / "dist" / "mu" / "mu-macos-arm64",
+    ROOT / "apps" / "mu" / "bin" / "mu",
+    ROOT / "apps" / "mu" / "dist" / "mu-macos-arm64",
 ]
 MU = next((p for p in CANDIDATES if p.exists()), CANDIDATES[0])
 

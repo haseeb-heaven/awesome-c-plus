@@ -1,7 +1,7 @@
 # Contributing to the C+ Apps & Games Showcase
 
 Thanks for helping build real applications in C+! This repository is a
-showcase of 21 working projects built with the
+showcase of 17 working projects built with the
 [C+ compiler](https://github.com/haseeb-heaven/c-plus). Everything here is
 MIT-licensed and contributions are welcome.
 
@@ -24,7 +24,7 @@ MIT-licensed and contributions are welcome.
 
 ## Before you open a pull request
 
-- [ ] Project builds: `cd <category>/<project> && ./build.sh --release`
+- [ ] Project builds: `cd <group>/<project> && ./build.sh --release`
       produces `bin/<project>` and prints its path.
 - [ ] `scripts/test-all.sh <project>` passes on macOS.
 - [ ] `benchmarks/<project>/bench.py` runs and
@@ -32,7 +32,7 @@ MIT-licensed and contributions are welcome.
       on your machine.
 - [ ] At least one screenshot in `docs/screenshots/<project>/` and referenced
       from the project README.
-- [ ] Release binary committed at `dist/<project>/<project>-macos-arm64`.
+- [ ] Release binary committed at `<group>/<project>/dist/<project>-macos-arm64`.
 - [ ] Project `README.md` covers: what it does, why C+, build/run on macOS,
       Linux and Windows, usage examples, test command, benchmark table and
       screenshots.
@@ -52,14 +52,13 @@ troubleshooting.
 
 ## Adding a project
 
-1. Pick the right category: `compilers-infra`, `cli-devtools`, `ai-agents`,
-   `apps-desktop` or `games-3d`.
-2. Create `<category>/<project>/` with `src/`, `build.sh`, `build.ps1`,
+1. Pick the right group: `apps` or `games`.
+2. Create `<group>/<project>/` with `src/`, `build.sh`, `build.ps1`,
    `README.md` (plus `run.sh` if useful).
 3. Add `tests/<project>/test_*.py` and `tests/<project>/README.md`.
 4. Add `benchmarks/<project>/bench.py` and `benchmarks/<project>/results.md`.
 5. Add `docs/screenshots/<project>/*.png`.
-6. Add `dist/<project>/<project>-macos-arm64` (built with `--release`).
+6. Add `<group>/<project>/dist/<project>-macos-arm64` (built with `--release`).
 7. Add the project to the table (and the screenshot gallery line) in the root
    `README.md`.
 

@@ -22,9 +22,9 @@ import time
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-PROJECT = ROOT / "ai-agents" / "cplus-anything"
+PROJECT = ROOT / "apps" / "cplus-anything"
 CANDIDATES = [
-    ROOT / "dist" / "cplus-anything" / "cplus-anything-macos-arm64",
+    ROOT / "apps" / "cplus-anything" / "dist" / "cplus-anything-macos-arm64",
     PROJECT / "bin" / "cplus-anything",
 ]
 BIN = next((p for p in CANDIDATES if p.exists()), None)
@@ -193,7 +193,7 @@ def main():
     if "--write" in sys.argv:
         doc = (
             "# cplus-anything benchmark results\n\n"
-            "Binary: `dist/cplus-anything/cplus-anything-macos-arm64`; example port `ai-agents/cplus-anything/bin/slugify-port`.\n\n"
+            "Binary: `dist/cplus-anything-macos-arm64`; example port `apps/cplus-anything/bin/slugify-port`.\n\n"
             + body + "\n" + info + "\n\n"
             "Notes:\n\n"
             f"- The corpus is {len(files)} generated files of Python, JS, Go and Rust source, {total_lines:,} lines total.\n"

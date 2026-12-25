@@ -21,7 +21,7 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-PROJECT = ROOT / "compilers-infra" / "stillroom-backend"
+PROJECT = ROOT / "apps" / "stillroom-backend"
 BIN = PROJECT / "bin" / "stillroom"
 RESULTS = Path(__file__).resolve().parent / "results.md"
 

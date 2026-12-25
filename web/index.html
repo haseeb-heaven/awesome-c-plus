@@ -146,8 +146,8 @@
 </main>
 
 <footer>
-  <div>Everything on this page is real WebAssembly compiled from <code>games-3d/*</code>, <code>cli-devtools/*</code>,
-  <code>compilers-infra/*</code> and <code>ai-agents/mu</code>. Rebuild with <code>web/build-wasm.sh</code>; the wasm modules and
+  <div>Everything on this page is real WebAssembly compiled from <code>games/formula-cplus</code> and the
+  <code>apps/</code> CLI projects (uq, python-parser, cplusdb, mu, cpip). Rebuild with <code>web/build-wasm.sh</code>; the wasm modules and
   this page's base64 bundle live under <code>web/wasm/</code>. Works straight from disk (<code>file://</code>) or any static server.</div>
   <div class="note">Game API per module: <code>cp_init()</code>, <code>cp_frame(dt, held, pressed)</code>, <code>cp_fb()</code>, <code>cp_w()</code>, <code>cp_h()</code>.
   CLI API per module: <code>shim_reset()</code>, <code>shim_vfs_put()</code>, <code>shim_set_argv()</code>, <code>shim_set_stdin()</code>, <code>shim_run()</code>, captured stdout/stderr getters.</div>
@@ -173,21 +173,12 @@
   var DEMO_YAML = 'name: c-plus\nversion: 0.3.3\ntags:\n  - wasm\n  - games\n  - compilers\nfeatures:\n  memory_safe: true\n  bounds_checks: true\n';
 
   var CATALOG = [
-    { id: 'doom', wasm: 'doom', kind: 'game', name: 'doom-cplus', sub: 'software raycaster',
-      tagline: 'Doom-style raycaster: DDA wall casting with shaded procedural textures, billboard enemies, hitscan shooting and a HUD. Rendered by game_render() into a 960×600 framebuffer, flushed to the canvas as RGBA.',
-      keys: [['W/S','move'],['A/D','strafe'],['←/→','turn'],['SPACE','shoot'],['SHIFT','run'],['R','restart']] },
     { id: 'last-drop', wasm: 'last-drop', kind: 'game', name: 'last-drop', sub: 'boss-rush arena',
       tagline: 'Three-boss arena shooter in a procedurally generated vault: column renderer, particle bursts, boss AI and a timed HUD — the same simulation the native window runs.',
       keys: [['W/S','move'],['A/D','strafe'],['←/→','turn'],['SPACE','shoot'],['SHIFT','run'],['R','restart']] },
     { id: 'formula', wasm: 'formula', kind: 'game', name: 'formula-cplus', sub: '20-car racing',
       tagline: 'A 20-car, 5-circuit procedural racing sim. The chase camera follows car 0; an autopilot drives unless you toggle it off with SPACE and take the wheel.',
       keys: [['SPACE','autopilot on/off'],['W/S','throttle / brake'],['A/D','steer'],['R','restart race']] },
-    { id: 'marrow', wasm: 'marrow', kind: 'game', name: 'marrow-diorama', sub: 'voxel sandbox',
-      tagline: 'Voxel diorama with chunk meshing in a reusable bump arena and a software raycast at 480×300, upscaled 2× into the 960×600 frame. Edit blocks with SPACE / X.',
-      keys: [['←/→','orbit'],['↑/↓','pitch'],['Q/E','zoom'],['W/A/S/D','pan'],['SPACE','place block'],['X','remove block'],['1-4','block type'],['R','regenerate']] },
-    { id: 'crow-flock', wasm: 'crow-flock', kind: 'game', name: 'crow-flock', sub: 'boids + spatial hash',
-      tagline: '2048 boids flocking through a 40×25 spatial-hash grid carved from a per-frame bump arena. Press G to see the cells that keep neighbour checks local.',
-      keys: [['G','show grid'],['SPACE','pause'],['R','reseed'],['+/-','add / remove 256 boids']] },
 
     { id: 'uq', wasm: 'uq', kind: 'app', name: 'uq', sub: 'JSON · YAML · TOML · XML',
       tagline: 'One node tree, four formats: parse and convert between JSON, YAML, TOML and XML, or query by dotted path. Files live in the terminal\'s in-memory file system.',
@@ -211,11 +202,7 @@
     { id: 'cpip', wasm: 'cpip', kind: 'app', name: 'cpip', sub: 'offline wheel installer',
       tagline: 'Pip-like installer for Python wheels: zip extraction, RECORD SHA-256 verification and an installed manifest. Needs a wheel file to install, so the useful no-file probes are list / verify / help.',
       examples: ['cpip --help', 'cpip list --target /site', 'cpip verify --target /site'],
-      welcome: 'try: help   (no wheels are preloaded; list and verify work on an empty target)' },
-    { id: 'crow-flock-sim', wasm: 'crow-flock-sim', kind: 'app', name: 'crow-flock-sim', sub: 'boids headless sim',
-      tagline: 'The crow-flock simulation without a window: run N frames and print a one-line JSON summary (avg speed, neighbour checks, arena bytes, state hashes), or run its self-test.',
-      examples: ['crow-flock-sim --selftest', 'crow-flock-sim --frames 600 --boids 2048', 'crow-flock-sim --frames 300 --boids 1024 --seed 7'],
-      welcome: 'try: crow-flock-sim --selftest' }
+      welcome: 'try: help   (no wheels are preloaded; list and verify work on an empty target)' }
   ];
 
   var byId = {};
@@ -270,9 +257,7 @@
       onStats: function (s) {
         fpsEl.innerHTML = 'fps <b>' + s.fps.toFixed(0) + '</b>';
         framesEl.innerHTML = 'frames <b>' + s.frames + '</b>';
-        if (c.wasm === 'crow-flock') extraEl.innerHTML = 'boids <b>' + s.extra + '</b>';
-        else if (c.wasm === 'formula') extraEl.innerHTML = 'autopilot <b>' + (s.autopilot ? 'on' : 'off') + '</b>';
-        else if (c.wasm === 'marrow') extraEl.innerHTML = 'raycast <b>480×300 → 2×</b>';
+        if (c.wasm === 'formula') extraEl.innerHTML = 'autopilot <b>' + (s.autopilot ? 'on' : 'off') + '</b>';
         else extraEl.innerHTML = 'framebuffer <b>960×600</b>';
       }
     }).catch(function (err) {
@@ -335,7 +320,7 @@
   if (!requested && typeof URLSearchParams !== 'undefined') {
     requested = new URLSearchParams(location.search).get('app') || '';
   }
-  select(byId[requested] ? requested : 'doom');
+  select(byId[requested] ? requested : 'formula');
 })();
 </script>
 </body>

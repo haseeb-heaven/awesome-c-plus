@@ -124,7 +124,7 @@ test('every screenshot resolves to a real PNG file', () => {
 
 test('showcase apps marked browser have a real wasm module in the player catalog', () => {
   const demos = loadDemos().filter((demo) => demo.origin !== 'c-plus' && demo.mode === 'browser');
-  assert.equal(demos.length, 10, 'expected the 10 WebAssembly showcase projects');
+  assert.equal(demos.length, 7, 'expected the 7 WebAssembly showcase projects');
   const catalogIds = playerCatalogIds();
   for (const demo of demos) {
     assert.ok(demo.wasm, 'browser project without a wasm module: ' + demo.id);
@@ -141,7 +141,7 @@ test('showcase apps marked browser have a real wasm module in the player catalog
 test('every native-only project is honestly marked with a reason and run command', () => {
   const demos = loadDemos();
   for (const id of [
-    'raylib-cplus', 'catatui', 'rivet-actors', 'stillroom-backend', 'macos-computer-use',
+    'catatui', 'rivet-actors', 'stillroom-backend', 'macos-computer-use',
     'cplus-anything', 'smoo', 'red-browser', 'macos-launcher', 'theos-reader', 'sewing-pattern',
     'pacman', 'retro-maze-3d', 'olive-sdl', 'olive-still', 'nuklear-gui', 'microui', 'sokol-cube'
   ]) {

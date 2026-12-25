@@ -80,22 +80,18 @@ build_app() { # build_app <name> <src.cp> [include-dir]
 if [ "$MODE" != "--apps-only" ]; then
   echo "== games (software framebuffer -> canvas)"
   build_libc "$GAME_HEAP" "$BUILD/wasm_libc_games.o"
-  build_game doom        "$ROOT/games-3d/doom-cplus"     "$ROOT/games-3d/doom-cplus/wasm/doom_wasm.cp"
-  build_game last-drop   "$ROOT/games-3d/last-drop"      "$ROOT/games-3d/last-drop/wasm/lastdrop_wasm.cp"
-  build_game formula     "$ROOT/games-3d/formula-cplus"  "$ROOT/games-3d/formula-cplus/wasm/formula_wasm.cp"
-  build_game marrow      "$ROOT/games-3d/marrow-diorama" "$ROOT/games-3d/marrow-diorama/wasm/marrow_wasm.cp"
-  build_game crow-flock  "$ROOT/games-3d/crow-flock"     "$ROOT/games-3d/crow-flock/wasm/crow_wasm.cp"
+  build_game last-drop   "$ROOT/games/last-drop"      "$ROOT/games/last-drop/wasm/lastdrop_wasm.cp"
+  build_game formula     "$ROOT/games/formula-cplus"  "$ROOT/games/formula-cplus/wasm/formula_wasm.cp"
 fi
 
 if [ "$MODE" != "--games-only" ]; then
   echo "== apps / sims (terminal harness)"
   build_libc "$APP_HEAP" "$BUILD/wasm_libc_apps.o"
-  build_app uq             "$ROOT/cli-devtools/uq/src/uq.cp"                  "$ROOT/cli-devtools/uq/src"
-  build_app python-parser  "$ROOT/compilers-infra/python-parser/src/python_parser.cp" "$ROOT/compilers-infra/python-parser/src"
-  build_app cplusdb        "$ROOT/compilers-infra/cplusdb/src/cplusdb.cp"     "$ROOT/compilers-infra/cplusdb/src"
-  build_app mu             "$ROOT/ai-agents/mu/src/main.cp"                   "$ROOT/ai-agents/mu/src"
-  build_app cpip           "$ROOT/cli-devtools/cpip/src/cpip.cp"              "$ROOT/cli-devtools/cpip/src"
-  build_app crow-flock-sim "$ROOT/games-3d/crow-flock/src/main.cp"            "$ROOT/games-3d/crow-flock/src"
+  build_app uq             "$ROOT/apps/uq/src/uq.cp"                  "$ROOT/apps/uq/src"
+  build_app python-parser  "$ROOT/apps/python-parser/src/python_parser.cp" "$ROOT/apps/python-parser/src"
+  build_app cplusdb        "$ROOT/apps/cplusdb/src/cplusdb.cp"        "$ROOT/apps/cplusdb/src"
+  build_app mu             "$ROOT/apps/mu/src/main.cp"                "$ROOT/apps/mu/src"
+  build_app cpip           "$ROOT/apps/cpip/src/cpip.cp"              "$ROOT/apps/cpip/src"
 fi
 
 echo "done -> $OUT"
@@ -104,8 +100,7 @@ echo "done -> $OUT"
 python3 - "$OUT" <<'PY'
 import base64, json, os, sys
 out = sys.argv[1]
-names = ["doom", "last-drop", "formula", "marrow", "crow-flock",
-         "uq", "python-parser", "cplusdb", "mu", "cpip", "crow-flock-sim"]
+names = ["last-drop", "formula", "uq", "python-parser", "cplusdb", "mu", "cpip"]
 entries = {}
 for n in names:
     p = os.path.join(out, n + ".wasm")

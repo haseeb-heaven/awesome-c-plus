@@ -27,17 +27,13 @@ APP_SYMBOLS = [
     "shim_run", "shim_out_ptr", "shim_out_len", "shim_err_ptr", "shim_err_len",
 ]
 TARGETS = {
-    "doom": GAME_SYMBOLS,
     "last-drop": GAME_SYMBOLS,
     "formula": GAME_SYMBOLS,
-    "marrow": GAME_SYMBOLS,
-    "crow-flock": GAME_SYMBOLS + ["cp_boids"],
     "uq": APP_SYMBOLS,
     "python-parser": APP_SYMBOLS,
     "cplusdb": APP_SYMBOLS,
     "mu": APP_SYMBOLS,
     "cpip": APP_SYMBOLS,
-    "crow-flock-sim": APP_SYMBOLS,
 }
 
 

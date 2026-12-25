@@ -91,7 +91,7 @@ jobs:
       - name: Verify C+ compiler
         run: c+ --version
 
-      # Best effort while the 21 projects are still landing on develop:
+      # Best effort while the apps and games are still landing on develop:
       # build-all.sh and test-all.sh tolerate missing project folders and
       # report the ok/failed summary in their log. Once all projects have
       # merged, remove `continue-on-error` from these two steps so failures

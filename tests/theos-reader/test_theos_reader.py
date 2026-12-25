@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-PROJECT = ROOT / "apps-desktop" / "theos-reader"
+PROJECT = ROOT / "apps" / "theos-reader"
 BIN = PROJECT / "bin" / "theos-reader"
 SAMPLE = PROJECT / "samples" / "sample.txt"
 WINID = Path.home() / ".capy" / "work" / "tools" / "winid"
@@ -37,7 +37,7 @@ class TheosHeadlessTest(unittest.TestCase):
     def test_binary_and_release(self):
         self.assertTrue(BIN.exists())
         self.assertGreater(BIN.stat().st_size, 10_000)
-        dist = ROOT / "dist" / "theos-reader" / "theos-reader-macos-arm64"
+        dist = ROOT / "apps" / "theos-reader" / "dist" / "theos-reader-macos-arm64"
         self.assertTrue(dist.exists(), f"missing {dist}")
 
     def test_selftest(self):

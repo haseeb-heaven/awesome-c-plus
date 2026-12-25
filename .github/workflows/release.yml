@@ -61,14 +61,11 @@ jobs:
         with:
           ref: ${{ github.event.inputs.source_ref || format('refs/tags/{0}', github.event.inputs.tag || github.ref_name) }}
 
-      - name: Install build prerequisites (clang, raylib)
+      - name: Install build prerequisites (clang)
         run: |
           set -eu
           sudo apt-get update
           sudo apt-get install -y clang
-          # raylib-cplus links the system raylib on Linux; best effort, the
-          # project is reported as skipped if the package is not available.
-          sudo apt-get install -y libraylib-dev || echo "libraylib-dev unavailable; raylib-cplus will be skipped"
 
       - name: Bootstrap C+ toolchain
         env:
@@ -93,9 +90,10 @@ jobs:
           mkdir -p build/logs staging
           built=()
           skipped=()
-          for script in */*/build.sh; do
+          for script in apps/*/build.sh games/*/build.sh; do
             [ -f "$script" ] || continue
             dir="$(dirname "$script")"
+            [ "$dir" = "apps/demos" ] && continue
             proj="$(basename "$dir")"
             log="build/logs/${proj}-build.log"
             if (cd "$dir" && bash ./build.sh --release) >"$log" 2>&1; then
@@ -206,9 +204,10 @@ jobs:
           mkdir -p build/logs staging
           built=()
           skipped=()
-          for script in */*/build.sh; do
+          for script in apps/*/build.sh games/*/build.sh; do
             [ -f "$script" ] || continue
             dir="$(dirname "$script")"
+            [ "$dir" = "apps/demos" ] && continue
             proj="$(basename "$dir")"
             log="build/logs/${proj}-build.log"
             if (cd "$dir" && bash ./build.sh --release) >"$log" 2>&1; then
@@ -352,7 +351,7 @@ jobs:
       #   run: |
       #     set -uo pipefail
       #     mkdir -p staging build/logs
-      #     for script in */*/build.ps1; do
+      #     for script in apps/*/build.ps1 games/*/build.ps1; do
       #       dir="$(dirname "$script")"; proj="$(basename "$dir")"
       #       if (cd "$dir" && pwsh -File ./build.ps1 -Release) >"build/logs/${proj}-build.log" 2>&1 \
       #          && [ -f "$dir/bin/${proj}.exe" ]; then

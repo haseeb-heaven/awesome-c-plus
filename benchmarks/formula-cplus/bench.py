@@ -3,12 +3,12 @@
 import json, os, platform, subprocess
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-BIN = os.path.join(ROOT, "games-3d", "formula-cplus", "bin", "formula-cplus")
+BIN = os.path.join(ROOT, "games", "formula-cplus", "bin", "formula-cplus")
 
 
 def main():
     if not os.path.exists(BIN):
-        subprocess.run(["bash", os.path.join(ROOT, "games-3d", "formula-cplus", "build.sh")], check=True)
+        subprocess.run(["bash", os.path.join(ROOT, "games", "formula-cplus", "build.sh")], check=True)
     rows = []
     for n in (300, 600, 1200):
         out = subprocess.run([BIN, "--bench", str(n), "--circuit", "0"], capture_output=True, text=True, check=True).stdout

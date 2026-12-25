@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-PROJECT = ROOT / "apps-desktop" / "smoo"
+PROJECT = ROOT / "apps" / "smoo"
 BIN = PROJECT / "bin" / "smoo"
 
 

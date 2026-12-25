@@ -28,7 +28,7 @@ import zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
-PROJ = os.path.join(ROOT, "cli-devtools", "cpip")
+PROJ = os.path.join(ROOT, "apps", "cpip")
 BIN = os.path.join(PROJ, "bin", "cpip")
 BASELINE = os.path.join(HERE, "baseline_install.py")
 RESULTS = os.path.join(HERE, "results.md")

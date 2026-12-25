@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-PROJECT = ROOT / "apps-desktop" / "theos-reader"
+PROJECT = ROOT / "apps" / "theos-reader"
 BIN = PROJECT / "bin" / "theos-reader"
 SAMPLE = PROJECT / "samples" / "sample.txt"
 WINID = Path.home() / ".capy" / "work" / "tools" / "winid"

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Benchmarks for mu (ai-agents/mu): binary size, cold start, mock streaming.
+"""Benchmarks for mu (apps/mu): binary size, cold start, mock streaming.
 
 Measures, on this machine, against the real release binary:
   * on-disk binary size
@@ -24,7 +24,7 @@ import time
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-CANDIDATES = [ROOT / "dist" / "mu" / "mu-macos-arm64", ROOT / "ai-agents" / "mu" / "bin" / "mu"]
+CANDIDATES = [ROOT / "apps" / "mu" / "dist" / "mu-macos-arm64", ROOT / "apps" / "mu" / "bin" / "mu"]
 MU = next((p for p in CANDIDATES if p.exists()), None)
 N = 40
 
@@ -68,7 +68,7 @@ def fmt(v):
 
 def main():
     if MU is None:
-        print("mu binary not found; run ai-agents/mu/build.sh first", file=sys.stderr)
+        print("mu binary not found; run apps/mu/build.sh first", file=sys.stderr)
         return 1
     env = dict(os.environ)
     env["MU_HISTORY"] = os.devnull
@@ -128,7 +128,7 @@ def main():
     if "--write" in sys.argv:
         doc = (
             "# mu benchmark results\n\n"
-            "Binary: `dist/mu/mu-macos-arm64`, built with `c+ build src/main.cp --release --no-werror`.\n\n"
+            "Binary: `dist/mu-macos-arm64`, built with `c+ build src/main.cp --release --no-werror`.\n\n"
             + body
             + "\n" + info + "\n\n"
             "Notes:\n\n"

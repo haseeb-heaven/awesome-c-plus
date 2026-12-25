@@ -1,7 +1,7 @@
 # theos-reader benchmarks
 
 Machine: Apple MacBook Pro (Apple Silicon, arm64), macOS 27.2.1, C+ 0.3.3-alpha.
-Sample: `apps-desktop/theos-reader/samples/sample.txt` — 223,966 bytes, 1,439 lines, 25 chapters.
+Sample: `apps/theos-reader/samples/sample.txt` — 223,966 bytes, 1,439 lines, 25 chapters.
 Run with `python3 benchmarks/theos-reader/bench.py`.
 
 | Metric | Value |

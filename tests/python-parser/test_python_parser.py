@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-PROJECT = ROOT / "compilers-infra" / "python-parser"
+PROJECT = ROOT / "apps" / "python-parser"
 BIN = PROJECT / "bin" / "python-parser"
 CORPUS = Path(__file__).resolve().parent / "corpus"
 

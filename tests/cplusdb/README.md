@@ -4,7 +4,7 @@
 python3 -m pytest tests/cplusdb -q
 ```
 
-`test_cplusdb.py` builds `compilers-infra/cplusdb/bin/cplusdb` through `build.sh`
+`test_cplusdb.py` builds `apps/cplusdb/bin/cplusdb` through `build.sh`
 if needed and then drives the real binary with fresh processes (so every step
 also proves the state was persisted in the `.cdb` file). 30 tests cover:
 

@@ -7,7 +7,7 @@ import tempfile
 import unittest
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-PROJ = os.path.join(ROOT, "games-3d", "last-drop")
+PROJ = os.path.join(ROOT, "games", "last-drop")
 BIN = os.path.join(PROJ, "bin", "last-drop")
 
 

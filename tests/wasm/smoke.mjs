@@ -12,8 +12,8 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, '..', '..');
 const wasmDir = process.argv[2] || path.join(root, 'web', 'wasm');
 
-const GAMES = ['doom', 'last-drop', 'formula', 'marrow', 'crow-flock'];
-const APPS = ['uq', 'python-parser', 'cplusdb', 'mu', 'cpip', 'crow-flock-sim'];
+const GAMES = ['last-drop', 'formula'];
+const APPS = ['uq', 'python-parser', 'cplusdb', 'mu', 'cpip'];
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -127,10 +127,6 @@ async function testApps() {
   r = await run('cpip', ['cpip', 'verify', '--target', '/site']);
   check('cpip verify', r.rc === 0 && r.out.includes('Nothing installed'), r.out.trim());
 
-  r = await run('crow-flock-sim', ['crow-flock-sim', '--selftest']);
-  check('crow-flock-sim selftest', r.rc === 0 && r.out.includes('SELFTEST PASSED'), (r.out.match(/SELFTEST.*/) || [''])[0]);
-  r = await run('crow-flock-sim', ['crow-flock-sim', '--frames', '120', '--boids', '512']);
-  check('crow-flock-sim frames', r.rc === 0 && r.out.includes('"state_hash":"35ad70c5"'), r.out.trim().slice(0, 80));
 }
 
 console.log('games:');

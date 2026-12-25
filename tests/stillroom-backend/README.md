@@ -4,7 +4,7 @@
 python3 -m pytest tests/stillroom-backend -q
 ```
 
-`test_stillroom.py` starts `compilers-infra/stillroom-backend/bin/stillroom` on a
+`test_stillroom.py` starts `apps/stillroom-backend/bin/stillroom` on a
 free localhost port (building it through `build.sh` if needed) and talks HTTP to
 it with both `http.client` and raw sockets. 24 tests cover:
 

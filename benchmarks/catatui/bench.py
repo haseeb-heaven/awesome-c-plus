@@ -18,7 +18,7 @@ import sys
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-PROJ = os.path.join(ROOT, "cli-devtools", "catatui")
+PROJ = os.path.join(ROOT, "apps", "catatui")
 BIN = os.path.join(PROJ, "bin", "catatui")
 RESULTS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "results.md")
 

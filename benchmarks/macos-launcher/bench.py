@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-PROJECT = ROOT / "apps-desktop" / "macos-launcher"
+PROJECT = ROOT / "apps" / "macos-launcher"
 BIN = PROJECT / "bin" / "macos-launcher"
 WINID = Path.home() / ".capy" / "work" / "tools" / "winid"
 

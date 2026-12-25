@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-PROJECT = ROOT / "apps-desktop" / "red-browser"
+PROJECT = ROOT / "apps" / "red-browser"
 BIN = PROJECT / "bin" / "red-browser"
 HOME_HTML = PROJECT / "samples" / "home.html"
 
@@ -44,7 +44,7 @@ class RedBrowserHeadlessTest(unittest.TestCase):
     def test_binary_and_release(self):
         self.assertTrue(BIN.exists())
         self.assertGreater(BIN.stat().st_size, 10_000)
-        dist = ROOT / "dist" / "red-browser" / "red-browser-macos-arm64"
+        dist = ROOT / "apps" / "red-browser" / "dist" / "red-browser-macos-arm64"
         self.assertTrue(dist.exists(), f"missing {dist}")
 
     def test_selftest(self):
