@@ -1,91 +1,151 @@
 # formula-cplus
 
-A procedural racing game in C+: five circuits generated from track-segment
-lists, twenty cars simulated with flat SoA arrays, a top-down renderer with
-kerbs, centreline dashes, minimap and leaderboard, an SDL3 window driven by the
-Modern C+ `Stage` class, and a deterministic headless race report.
+**Formula Blood, ported to Modern C+.** A 3D grand-prix game drawn entirely by
+code: five circuits whose outlines spell **B L O O D**, twenty cars from ten
+teams, per-tyre physics, rival drivers, pit stops, slipstream, DRS, energy
+boost, tyre wear and damage, a chase camera, a software 3D renderer, a
+synthesised engine, and single races, a five-round championship and time
+trials.
 
-![formula-cplus race](../../docs/screenshots/formula-cplus/formula-race.png)
+A faithful port of [robzilla1738/Formula-Blood](https://github.com/robzilla1738/Formula-Blood)
+(Blood language, MIT, ~13,700 lines) to Modern C+ (~4,900 lines in
+`src/`). Playable at [formula-blood.vercel.app](https://formula-blood.vercel.app)
+in the original.
 
-## What it does
+![Bastion, harbour town](../../docs/screenshots/formula-cplus/formula-bastion.png)
 
-- **Five procedural circuits**, each defined by 10 segments of
-  `(length, curvature, width)`. The builder integrates the centreline at 1-unit
-  spacing, rescales the total heading change to exactly 2π and distributes the
-  closure error linearly so the loop closes (gap < 1.5 units):
+| Bastion — harbour town | Lionheart — autumn parkland |
+| --- | --- |
+| ![Bastion](../../docs/screenshots/formula-cplus/formula-bastion.png) | ![Lionheart](../../docs/screenshots/formula-cplus/formula-lionheart.png) |
+| **Obsidian Bay — wet city, midnight, neon** | **Oldwood — mountain forest in the rain** |
+| ![Obsidian Bay](../../docs/screenshots/formula-cplus/formula-obsidian-bay.png) | ![Oldwood](../../docs/screenshots/formula-cplus/formula-oldwood.png) |
+| **Dominion — red desert at dusk** | **Garage — session, circuit, team, rivals, assists** |
+| ![Dominion](../../docs/screenshots/formula-cplus/formula-dominion.png) | ![Garage](../../docs/screenshots/formula-cplus/formula-garage.png) |
 
-  | # | Circuit | Length (units) | Character |
-  | --- | --- | ---: | --- |
-  | 0 | APEX RING | 1180 | long straights, one kink, three sweepers |
-  | 1 | VELVET BAY | 1030 | flowing esses |
-  | 2 | IRON LOOP | 1140 | squared-off corners, fast back straight |
-  | 3 | CINDER PARK | 1000 | slow technical infield |
-  | 4 | GRAND SPIRAL | 1040 | fast outer sweep into a tight chicane |
+## The five circuits
 
-- **20 cars, flat SoA arrays** (`x, y, ang, speed, lat, prog, lap, lap_t, best,
-  total, place, skill, pref_lat, color`): each car has a skill factor
-  (0.86-1.0) and preferred racing line; corner speed comes from the curvature
-  ahead (`v = sqrt(LAT_ACC * skill / |k|)`), followed by throttle/brake
-  approach, slipstream when close behind, and a lateral overtaking move when a
-  slower car is in the same lane.
-- **Race logic**: staggered 20-car grid, lap/lap-time/best-lap tracking,
-  finish order, live position sorting, 2 laps by default.
-- **Rendering** (960x600): grass gradient, camera rotated behind car 0, ~490
-  road quads, red/white kerbs, dashed centreline, 20 car sprites (body,
-  shadow, windscreen), HUD (position, lap, km/h, circuit name), live top-6
-  leaderboard, minimap of the whole circuit, race-over overlay.
-- **Modes**: SDL3 window, `--auto race` deterministic race report (JSON),
-  `--frames N` deterministic snapshot, `--selftest`, `--bench N`, `--ppm`.
+Each circuit is traced from corner-point lists and then rounded, smoothed and
+rescaled into a closed loop (2.5 m samples, exact closure). The racing line,
+corner speed limits, kerbs, run-off, walls, grandstands and DRS zones are
+derived from the geometry, exactly as in the original's `circuit.blood`:
+
+| Letter | Circuit | Length | Apexes | Setting |
+| --- | --- | ---: | ---: | --- |
+| **B** | Bastion | 3650 m | 22 | Harbour town, round the houses |
+| **L** | Lionheart | 5800 m | 28 | Autumn parkland under a castle |
+| **O** | Obsidian Bay | 4950 m | 22 | Wet city, midnight, neon |
+| **O** | Oldwood | 6900 m | 24 | Mountain forest in the rain |
+| **D** | Dominion | 5600 m | 26 | Red desert at dusk |
+
+## What is in the game
+
+- **Twenty cars, ten teams** (`BLOOD`, `ANOMALY`, `OPENCODE`, `KESTREL`, …)
+  with the original drivers, car numbers, skills and colours, a qualifying
+  grid, and a rival driver per car: skill, lane choice, overtaking, pit calls.
+- **Per-tyre physics** (`Machine`): four contact patches each with load,
+  grip, slip angle and wear; downforce and drag that change with speed;
+  soft/medium/hard/inter/wet compounds; rubbered-in track; wet grip; engine
+  torque, gear ratios, brakes and ERS boost (`Shift`).
+- **Race rules**: lights out, lap counting, sector and lap times, live
+  positions, fastest lap, points (25-18-15-12-10-8-6-4-2-1), a five-round
+  championship, and time trial.
+- **Pit stops**: call the pit (`P`), the AI takes the pit lane, the pit limiter,
+  your box, the stop time, new tyres, a clean car.
+- **Weather and time**: dry, dusk, night, heavy rain; wet circuits change grip,
+  spray, sky, light and visibility (Oldwood's rain overlay, Obsidian Bay's neon).
+- **The world from code**: road, kerbs, run-off, walls, terrain, gantries, pit
+  buildings, grandstands, mountains, and scenery per venue — harbour houses,
+  autumn trees and a castle, neon towers, pines, cacti, rocks and hangars. No
+  models, no textures, no images: every triangle is generated.
+- **The car from code**: a procedural F1 car per team — livery, nose, wings,
+  halo, engine cover, tyres with compound stripes, DRS flap, rain light, ERS
+  glow.
+- **Renderer**: a software 3D rasteriser in `src/render.hp` — camera
+  projection, near-plane clipping, z-buffer, flat shading, distance fog, sky
+  gradient with sun and stars, and a 768x432 3D view upscaled to 960x540 with
+  the HUD drawn at full resolution.
+- **HUD and menus**: position, lap, timer, speed and gear, ERS, tyres, damage,
+  boost, live top-8 leaderboard with gaps, minimap, title screen, garage
+  (session / circuit / team / rival level / assists, circuit card with the
+  letter outline), results, championship table and pause.
+- **Audio**: synthesised engine (sawtooth revs by gear and speed), wind and
+  boost whine, through an SDL3 audio stream (`class Audio`, silence with
+  `--mute`).
+
+## What maps to what
+
+The port keeps the original's structure, so the two can be read side by side:
+
+| Original (`src/*.blood`) | This port (`src/*.hp`) | Contents |
+| --- | --- | --- |
+| `circuit.blood` | `track.hp` | venue data, five corner lists, rounding, racing line, corner speed solver, kerbs / run-off / walls, DRS zones, pit lane |
+| `drive.blood` | `physics.hp` | `Machine` per-tyre physics, pedals, grip, rubber, bite, barrier contact, pit lane |
+| `race.blood` | `race.hp` | `Driver` / `Race`, the 20-car grid, rival thinking and lane choice, pit path and box, slipstream and DRS, lap counting, points |
+| `game.blood` | `game.hp` | `Game`: title / garage / grid / race / done, grand prix, season and time trial, grid line-up, assists, cameras |
+| `hud.blood` | `ui.hp` | HUD, title, garage, result and championship tables, pause, minimap |
+| `world.blood`, `town.blood`, `props.blood`, `places.blood` | `world.hp` | per-venue themes, terrain and heights, road / kerbs / walls mesh, gantries, pits, grandstands, mountains, venue scenery, the car model |
+| `render.blood`, `gfx.blood`, `mesh.blood`, `sky.blood` | `render.hp` | `TriMesh`, projection, clipping, z-buffer, shading, fog, sky, sun, stars, rain, spray and smoke puffs |
+| `font.blood`, `type.blood` | `font.hp` | the 5x7 bitmap typeface |
+| `formula.blood` | `mathx.hp` | scale constants: tyre grip, downforce, drag, power, colours, RNG |
+| `audio.blood`, `score.blood` | `audio.hp` | synthesised engine, wind and boost over an SDL3 stream |
+| `main.blood` | `main.cp` | CLI and the SDL3 window loop |
+
+Not ported: the original's WebGL2 shaders and lighting model (replaced by a
+software rasteriser with flat shading and fog), its pre-race films, driver
+portraits/people, and its recorded voices and music (replaced by synthesis).
+Gamepad and touch input are replaced by keyboard.
 
 ## Why C+
 
-The race is a Modern C+ class (`Race`) with methods for init/step/positions
-over SoA float arrays — one cache-friendly sweep per timestep; each circuit is
-a `Track` class whose segment list is a `std::vector<Seg, arena>`. `Stage`
-(`src/stage.hp`) owns the SDL3 window, renderer, streaming texture and keyboard
-state, and `Framebuffer` owns its pixels — both release in `drop()`. No
-hand-written platform shim remains; window and input are SDL3, the backend used
-by the C+ standard library.
+The game keeps one object per idea and releases what it owns in `drop()`:
+`Track` (circuit geometry and its corner table), `Machine` (per-tyre physics),
+`Driver` / `Race` (20 cars and the rules), `TriMesh` (the generated world and
+car meshes), `Game` (modes and sessions), `Audio` (the SDL3 stream), and
+`Stage` (`src/stage.hp`: window, renderer, texture and keyboard). The port is
+compiled in the default safe Modern C+ mode (`c+ build`, no `--legacy-c`):
+classes with methods, `std::vector`, `std::string`, bounds-checked indexing.
 
-## Build / run
+## Build and run
 
 ```sh
-./build.sh          # c+ build --release linked with SDL3 (macOS and Linux)
-./build.ps1         # Windows build via c+ (set SDL3_DIR to an SDL3 devel tree)
-./bin/formula-cplus --circuit 0 --laps 3                 # SDL3 window, auto-pilot for car 0
-./bin/formula-cplus --auto race --circuit 2 --laps 2     # JSON race report
-./bin/formula-cplus --frames 300 --circuit 1 --ppm f.ppm # deterministic snapshot
-./bin/formula-cplus --selftest
-./bin/formula-cplus --bench 600
+./build.sh                    # c+ build --release, SDL3 linked (macOS / Linux)
+./build.ps1                   # Windows: set SDL3_DIR at an SDL3 devel tree
+./bin/formula-cplus           # SDL3 window: title, garage, race
+./bin/formula-cplus --help    # every flag
 ```
 
-Window/input library: **SDL3** (`sdl3`; `brew install sdl3` on macOS,
-`apt-get install libsdl3-dev` on Linux). Headless modes need no display.
+Window/input/audio library: **SDL3** (`brew install sdl3` on macOS,
+`apt-get install libsdl3-dev` on Linux, SDL3 devel on Windows). Headless modes
+need no display and no SDL at all.
 
-## Controls (window)
+### Controls
 
 | Key | Action |
 | --- | --- |
-| `W` / `S` | throttle / brake (manual mode) |
-| `A` / `D` | steer left / right |
-| `Space` | toggle auto-pilot |
-| `R` | restart race |
-| `Esc` | quit |
+| `W` / `S` or `↑` / `↓` | throttle / brake |
+| `A` / `D` or `←` / `→` | steer |
+| `Shift` | ERS boost |
+| `C` | camera: chase, far chase, helmet |
+| `P` | call the pit |
+| `R` | reset the car onto the track |
+| `Enter` | start / confirm (menus) |
+| `Esc` | pause / back |
 
-## Run in the browser (WebAssembly)
+Garage: `↑`/`↓` pick a row, `←`/`→` change it — session (grand prix, season,
+time trial), circuit, team, rival level, assists (full, braking only, none).
 
-The same Modern C+ source builds to WebAssembly: `web/build-wasm.sh` lowers
-`src/main.cp` with `c+ --emit-c` and compiles it with
-`clang --target=wasm32 -nostdlib` against the freestanding mini-libc in
-`web/wasm_shim/` (no emscripten, no wasi-sdk). `wasm/formula_wasm.cp` is the thin
-entry wrapper linked with that lowered source.
+### Headless modes (deterministic, JSON on stdout)
 
-Exports: `cp_init()` → pixel count, `cp_reset()`, `cp_frame(dt, held, pressed)`
-(advances one tick and renders), `cp_fb()` → RGBA8888 bytes, `cp_w()`,
-`cp_h()`, `cp_hash()`. The key bitmask matches `web/wasm_shim/game_keys.h`.
-
-Open `web/index.html` (or run `web/build-wasm.sh` then serve `web/`) to play
-it: Space autopilot on/off · W/S throttle/brake · A/D steer · R restart.
+```sh
+./bin/formula-cplus --selftest                          # circuits, race, wear, pit, championship, render
+./bin/formula-cplus --auto race --circuit 2             # one 20-car AI race
+./bin/formula-cplus --auto race --circuit 0 --laps 2 --seed 42
+./bin/formula-cplus --championship --seed 1513969       # five-round table
+./bin/formula-cplus --frames 2 --warmup 700 --circuit 0 --ppm bastion.ppm
+./bin/formula-cplus --frames 2 --screen garage --circuit 0 --ppm garage.ppm
+./bin/formula-cplus --bench 300 --circuit 4             # ms/frame, fps
+SDL_VIDEODRIVER=dummy ./bin/formula-cplus --seconds 1 --shot win.ppm --mute
+```
 
 ## Tests
 
@@ -93,12 +153,36 @@ it: Space autopilot on/off · W/S throttle/brake · A/D steer · R restart.
 python3 -m unittest discover -s tests/formula-cplus -v
 ```
 
+Nine end-to-end tests drive the built binary: the selftest, the five circuit
+layouts and their deterministic frames, a 20-car race on every circuit, race
+determinism, the five-round championship, PPM snapshots of the race and the
+garage, the benchmark, the Modern-C+-only source checks, and the SDL3 window
+loop under `SDL_VIDEODRIVER=dummy`. See
+[tests/formula-cplus/README.md](../../tests/formula-cplus/README.md).
+
 ## Benchmark
 
-| Frames | ms / frame | Frames per second | Car-steps / second |
-| ---: | ---: | ---: | ---: |
-| 300 | 3.89 | 257 | 5.14M |
-| 600 | 3.47 | 289 | 5.77M |
-| 1200 | 3.33 | 300 | 6.00M |
+Measured on this Apple Silicon MacBook Pro (arm64, macOS) with the release
+binary, `--bench 300` per circuit, 20 cars, 3D view at 768x432 upscaled to
+960x540 with the HUD at 960x540:
 
-Full output and methodology: [benchmarks/formula-cplus/results.md](../../benchmarks/formula-cplus/results.md).
+| Circuit | ms / frame | fps | render ms | physics ms |
+| --- | ---: | ---: | ---: | ---: |
+| Bastion | 12.48 | 80.1 | 12.45 | 0.026 |
+| Lionheart | 11.22 | 89.1 | 11.19 | 0.030 |
+| Obsidian Bay | 12.51 | 79.9 | 12.48 | 0.037 |
+| Oldwood | 10.54 | 94.9 | 10.51 | 0.028 |
+| Dominion | 7.48 | 133.7 | 7.45 | 0.034 |
+
+Mean 95.5 fps, binary 451,456 bytes, peak RSS 15.9 MB. Physics is ~0.03 ms a
+frame (20 cars x 4 tyres); the software rasteriser is the frame. The earlier
+top-down formula-cplus measured 257–300 fps; a real 3D camera and 75k–127k
+triangles per view are slower. Full output:
+[benchmarks/formula-cplus/results.md](../../benchmarks/formula-cplus/results.md).
+
+## Credit
+
+Original game, design, code and constants by **robzilla1738**
+([Formula-Blood](https://github.com/robzilla1738/Formula-Blood), MIT). This
+port keeps its geometry, physics constants, team and driver names, and race
+rules.

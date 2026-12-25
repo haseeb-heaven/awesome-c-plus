@@ -1,0 +1,454 @@
+/* render.hp — software 3D renderer: perspective projection, near-plane
+ * clipping, z-buffered flat-shaded triangles with per-vertex fog, gradient
+ * sky with sun/stars, billboard particles, rain, and bitmap text. */
+#ifndef RENDER_H
+#define RENDER_H
+
+#include "mathx.hp"
+#include "font.hp"
+
+#define RW 960
+#define RH 540
+#define RS_W 768
+#define RS_H 432
+#define NEAR_Z 0.25f
+
+typedef struct Tri { V3 a, b, c; uint32_t color; } Tri;
+
+/* A growable triangle list.  The static world owns one (freed in drop());
+ * the per-frame car list reuses a second one. */
+class TriMesh {
+    Tri *t;
+    int n;
+    int cap;
+
+    TriMesh(int capacity) {
+        this->cap = capacity;
+        this->n = 0;
+        this->t = (Tri *)malloc((size_t)capacity * sizeof(Tri));
+    }
+    void clear(void) { this->n = 0; }
+    int count(void) { return this->n; }
+    void push(V3 a, V3 b, V3 c, uint32_t col) {
+        if (this->n < this->cap) {
+            Tri q;
+            q.a = a; q.b = b; q.c = c; q.color = col;
+            this->t[this->n++] = q;
+        }
+    }
+    void drop(void) {
+        if (this->t != NULL) { free(this->t); this->t = NULL; }
+        this->n = 0;
+        this->cap = 0;
+    }
+};
+
+static inline Tri *tri_at(TriMesh *m, int i) { return &m->t[i]; }
+
+
+/* Per-circuit look: sky, fog, road, scenery colours and the sun. */
+typedef struct Theme {
+    uint32_t ground, ground2, road, road2, edge, kerb_a, kerb_b, gravel_c, tarmac_c, wall_a, wall_b;
+    uint32_t fog, sky_top, sky_mid, sky_hor, sun_col;
+    uint32_t tree_a, tree_b, tree_c, trunk;
+    uint32_t build_a, build_b, build_c, roof_c, glow_a, glow_b, mountain;
+    float fog_start, fog_end;
+    int night, rain;
+    V3 sun;
+    float sun_r;
+} Theme;
+
+typedef struct Cam { V3 p, f, up; float fov; } Cam;
+
+static Cam cam_make(V3 p, V3 target, V3 up, float fov) {
+    Cam c;
+    c.p = p;
+    c.f = vnorm(vsub(target, p));
+    c.up = up;
+    c.fov = fov;
+    return c;
+}
+
+static inline V3 cam_right(const Cam *c) { return vnorm(vcross(c->f, c->up)); }
+static inline V3 cam_up(const Cam *c) { return vnorm(vcross(cam_right(c), c->f)); }
+
+static float g_zbuf[RS_W * RS_H];
+static long g_stat_px = 0, g_stat_rast = 0;
+static uint32_t g_low[RS_W * RS_H];
+
+/* Screen-space vertex: projected x, y, 1/z and the fogged colour components. */
+typedef struct SV { float x, y, invz, r, g, b; } SV;
+
+static int g_fbw = RW, g_fbh = RH;
+static float g_focal = 600.0f, g_cx = RW * 0.5f, g_cy = RH * 0.5f;
+static V3 g_cam_p, g_cam_f, g_cam_r, g_cam_u;
+static int g_fog_start = 100, g_fog_end = 600;
+static uint32_t g_fog_col = 0;
+
+static inline void fb_fill_rect(uint32_t *px, int x, int y, int w, int h, uint32_t c, float a) {
+    int x0 = x < 0 ? 0 : x, y0 = y < 0 ? 0 : y;
+    int x1 = x + w > g_fbw ? g_fbw : x + w, y1 = y + h > g_fbh ? g_fbh : y + h;
+    if (a >= 0.999f) {
+        for (int yy = y0; yy < y1; yy++) {
+            uint32_t *row = px + (size_t)yy * (size_t)g_fbw;
+            for (int xx = x0; xx < x1; xx++) row[xx] = c;
+        }
+    } else {
+        for (int yy = y0; yy < y1; yy++) {
+            uint32_t *row = px + (size_t)yy * (size_t)g_fbw;
+            for (int xx = x0; xx < x1; xx++) row[xx] = mixc(row[xx], c, a);
+        }
+    }
+}
+static inline void fb_frame_rect(uint32_t *px, int x, int y, int w, int h, uint32_t c, float a) {
+    fb_fill_rect(px, x, y, w, 1, c, a);
+    fb_fill_rect(px, x, y + h - 1, w, 1, c, a);
+    fb_fill_rect(px, x, y, 1, h, c, a);
+    fb_fill_rect(px, x + w - 1, y, 1, h, c, a);
+}
+static inline void fb_line2(uint32_t *px, int x0, int y0, int x1, int y1, uint32_t c, float a) {
+    int dx = x1 - x0, dy = y1 - y0;
+    if (dx < 0) dx = -dx;
+    if (dy < 0) dy = -dy;
+    int sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1;
+    int err = dx - dy;
+    for (int g = 0; g < 4096; g++) {
+        if (x0 >= 0 && y0 >= 0 && x0 < g_fbw && y0 < g_fbh) {
+            uint32_t *p = px + (size_t)y0 * (size_t)g_fbw + (size_t)x0;
+            *p = a >= 0.999f ? c : mixc(*p, c, a);
+        }
+        if (x0 == x1 && y0 == y1) break;
+        int e2 = 2 * err;
+        if (e2 > -dy) { err -= dy; x0 += sx; }
+        if (e2 < dx) { err += dx; y0 += sy; }
+    }
+}
+static inline void fb_disc2(uint32_t *px, int cx, int cy, int r, uint32_t c, float a) {
+    for (int y = -r; y <= r; y++) {
+        for (int x = -r; x <= r; x++) {
+            int d2 = x * x + y * y;
+            if (d2 <= r * r) {
+                int xx = cx + x, yy = cy + y;
+                if (xx >= 0 && yy >= 0 && xx < g_fbw && yy < g_fbh) {
+                    uint32_t *p = px + (size_t)yy * (size_t)g_fbw + (size_t)xx;
+                    *p = mixc(*p, c, a);
+                }
+            }
+        }
+    }
+}
+
+/* 5x7 bitmap text.  `scale` is the pixel size of one font pixel. */
+static int text_w(const char *s, int scale) {
+    int n = 0;
+    while (s[n]) n++;
+    return n * 6 * scale - scale;
+}
+static void text_draw(uint32_t *px, int x, int y, const char *s, int scale, uint32_t c, float a) {
+    int cx = x;
+    for (int k = 0; s[k]; k++) {
+        int ch = (unsigned char)s[k];
+        if (ch >= 'a' && ch <= 'z') ch -= 32;
+        int gi = ch - 32;
+        if (gi < 0 || gi >= 95) gi = '?' - 32;
+        for (int col = 0; col < 5; col++) {
+            for (int row = 0; row < 7; row++) {
+                if (FONT5X7[gi][row] & (1 << (4 - col))) {
+                    int xx = cx + col * scale, yy = y + row * scale;
+                    if (a >= 0.999f) {
+                        fb_fill_rect(px, xx, yy, scale, scale, c, 1.0f);
+                    } else {
+                        fb_fill_rect(px, xx, yy, scale, scale, c, a);
+                    }
+                }
+            }
+        }
+        cx += 6 * scale;
+    }
+}
+static void text_draw_c(uint32_t *px, int cx, int y, const char *s, int scale, uint32_t c, float a) {
+    text_draw(px, cx - text_w(s, scale) / 2, y, s, scale, c, a);
+}
+static void text_draw_r(uint32_t *px, int rx, int y, const char *s, int scale, uint32_t c, float a) {
+    text_draw(px, rx - text_w(s, scale), y, s, scale, c, a);
+}
+/* Text with a 1-pixel dark drop shadow so it reads over any sky. */
+static void text_draw_sh(uint32_t *px, int cx, int y, const char *s, int scale, uint32_t c, float a) {
+    text_draw_c(px, cx + scale, y + scale, s, scale, rgb(0, 0, 0), 0.55f * a);
+    text_draw_c(px, cx, y, s, scale, c, a);
+}
+static void text_draw_lsh(uint32_t *px, int x, int y, const char *s, int scale, uint32_t c, float a) {
+    text_draw(px, x + scale, y + scale, s, scale, rgb(0, 0, 0), 0.55f * a);
+    text_draw(px, x, y, s, scale, c, a);
+}
+
+/* Project a world point; returns 1 when in front of the camera. */
+static int project_point(V3 p, float *sx, float *sy, float *invz) {
+    V3 d = vsub(p, g_cam_p);
+    float x = vdot(d, g_cam_r), y = vdot(d, g_cam_u), z = vdot(d, g_cam_f);
+    if (z < NEAR_Z) return 0;
+    *sx = g_cx + x * g_focal / z;
+    *sy = g_cy - y * g_focal / z;
+    *invz = 1.0f / z;
+    return 1;
+}
+
+static SV make_sv(V3 p, uint32_t col) {
+    V3 d = vsub(p, g_cam_p);
+    float x = vdot(d, g_cam_r), y = vdot(d, g_cam_u), z = vdot(d, g_cam_f);
+    SV v;
+    v.invz = 1.0f / z;
+    v.x = g_cx + x * g_focal / z;
+    v.y = g_cy - y * g_focal / z;
+    float dist = sqrtf(vlen2(d));
+    float t = sat((dist - (float)g_fog_start) / (float)(g_fog_end - g_fog_start));
+    float r = (float)cr(col), g = (float)cg(col), b = (float)cb(col);
+    r += ((float)cr(g_fog_col) - r) * t;
+    g += ((float)cg(g_fog_col) - g) * t;
+    b += ((float)cb(g_fog_col) - b) * t;
+    v.r = r; v.g = g; v.b = b;
+    return v;
+}
+
+static void raster_tri(uint32_t *px, SV a, SV b, SV c, uint32_t col) {
+    g_stat_rast++;
+    float area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+    if (area > -0.01f && area < 0.01f) return;
+    if (area < 0.0f) {
+        SV tmp = b; b = c; c = tmp;
+        area = -area;
+    }
+    float minxf = a.x < b.x ? (a.x < c.x ? a.x : c.x) : (b.x < c.x ? b.x : c.x);
+    float maxxf = a.x > b.x ? (a.x > c.x ? a.x : c.x) : (b.x > c.x ? b.x : c.x);
+    float minyf = a.y < b.y ? (a.y < c.y ? a.y : c.y) : (b.y < c.y ? b.y : c.y);
+    float maxyf = a.y > b.y ? (a.y > c.y ? a.y : c.y) : (b.y > c.y ? b.y : c.y);
+    if (maxxf < 0.0f || minxf >= (float)g_fbw || maxyf < 0.0f || minyf >= (float)g_fbh) return;
+    int minx = (int)minxf; if (minx < 0) minx = 0;
+    int maxx = (int)maxxf + 1; if (maxx > g_fbw - 1) maxx = g_fbw - 1;
+    int miny = (int)minyf; if (miny < 0) miny = 0;
+    int maxy = (int)maxyf + 1; if (maxy > g_fbh - 1) maxy = g_fbh - 1;
+    float inv = 1.0f / area;
+    float da_dx = (b.y - c.y) * inv, da_dy = (c.x - b.x) * inv;
+    float db_dx = (c.y - a.y) * inv, db_dy = (a.x - c.x) * inv;
+    float px0 = (float)minx + 0.5f, py0 = (float)miny + 0.5f;
+    float alpha0 = ((b.x - px0) * (c.y - py0) - (b.y - py0) * (c.x - px0)) * inv;
+    float beta0 = ((c.x - px0) * (a.y - py0) - (c.y - py0) * (a.x - px0)) * inv;
+    float za = a.invz, dz1 = b.invz - za, dz2 = c.invz - za;
+    for (int y = miny; y <= maxy; y++) {
+        float alpha = alpha0, beta = beta0;
+        uint32_t *row = px + (size_t)y * (size_t)g_fbw;
+        float *zr = g_zbuf + (size_t)y * (size_t)g_fbw;
+        for (int x = minx; x <= maxx; x++) {
+            if (alpha >= 0.0f && beta >= 0.0f && alpha + beta <= 1.0f) {
+                g_stat_px++;
+                float z = za + alpha * dz1 + beta * dz2;
+                if (z > zr[x]) {
+                    zr[x] = z;
+                    row[x] = col;
+                }
+            }
+            alpha += da_dx;
+            beta += db_dx;
+        }
+        alpha0 += da_dy;
+        beta0 += db_dy;
+    }
+}
+
+/* Clips one triangle against the near plane and rasterizes it. */
+static void draw_tri(uint32_t *px, V3 a, V3 b, V3 c, uint32_t col) {
+    float za = vdot(vsub(a, g_cam_p), g_cam_f);
+    float zb = vdot(vsub(b, g_cam_p), g_cam_f);
+    float zc = vdot(vsub(c, g_cam_p), g_cam_f);
+    if (za < NEAR_Z && zb < NEAR_Z && zc < NEAR_Z) return;
+    V3 vv[4];
+    int nv = 0;
+    if (za >= NEAR_Z && zb >= NEAR_Z && zc >= NEAR_Z) {
+        vv[0] = a; vv[1] = b; vv[2] = c; nv = 3;
+    } else {
+        V3 src[3]; float zs[3];
+        src[0] = a; zs[0] = za; src[1] = b; zs[1] = zb; src[2] = c; zs[2] = zc;
+        for (int i = 0; i < 3; i++) {
+            int j = i + 1;
+            if (j == 3) j = 0;
+            int ini = zs[i] >= NEAR_Z;
+            int inj = zs[j] >= NEAR_Z;
+            if (ini) { if (nv < 4) vv[nv++] = src[i]; }
+            if (ini != inj) {
+                float t = (NEAR_Z - zs[i]) / (zs[j] - zs[i]);
+                V3 q = vlerp(src[i], src[j], t);
+                if (nv < 4) vv[nv++] = q;
+            }
+        }
+    }
+    if (nv < 3) return;
+    SV sv[4];
+    for (int i = 0; i < nv; i++) sv[i] = make_sv(vv[i], col);
+    float fr = 0.0f, fg = 0.0f, fb = 0.0f;
+    for (int i = 0; i < nv; i++) { fr += sv[i].r; fg += sv[i].g; fb += sv[i].b; }
+    float fi = 1.0f / (float)nv;
+    uint32_t flat = rgb((int)(fr * fi), (int)(fg * fi), (int)(fb * fi));
+    for (int i = 1; i + 1 < nv; i++) raster_tri(px, sv[0], sv[i], sv[i + 1], flat);
+}
+
+static void draw_mesh(uint32_t *px, TriMesh *m, const Cam *cam, const Theme *th) {
+    (void)cam;
+    (void)th;
+    float far = (float)(g_fog_end + 90);
+    float far2 = far * far;
+    for (int i = 0; i < m->n; i++) {
+        Tri *q = &m->t[i];
+        V3 c = vscale(vadd(vadd(q->a, q->b), q->c), 0.333333f);
+        float dx = c.x - g_cam_p.x, dy = c.y - g_cam_p.y, dz = c.z - g_cam_p.z;
+        if (dx * dx + dy * dy + dz * dz > far2) continue;
+        draw_tri(px, q->a, q->b, q->c, q->color);
+    }
+}
+
+/* A second curtain of rain over the rendered world (wet weather only). */
+static void rain_over(uint32_t *px, float clock) {
+    int drops = 200;
+    uint32_t s = 7777771u;
+    for (int k = 0; k < drops; k++) {
+        s ^= s << 13; s ^= s >> 17; s ^= s << 5;
+        float fx = (float)(s & 0x3ff) / 1024.0f * (float)g_fbw;
+        s ^= s << 13; s ^= s >> 17; s ^= s << 5;
+        float fy = (float)(s & 0x3ff) / 1024.0f * (float)g_fbh;
+        fy = fmodf(fy + clock * 820.0f, (float)g_fbh);
+        fx = fmodf(fx - clock * 210.0f + 4096.0f, (float)g_fbw);
+        int len = 10 + (k % 4) * 5;
+        fb_line2(px, (int)fx, (int)fy, (int)fx - len / 4, (int)fy + len, rgb(212, 226, 236), 0.13f);
+    }
+}
+
+/* Fill the sky above the horizon, the ground haze below, and draw the sun
+ * glow and (at night) the stars. */
+static uint32_t g_star_dir[120];   /* packed three floats as uint32 */
+
+static void fill_sky(uint32_t *px, const Theme *th, float clock) {
+    V3 hf = v3(g_cam_f.x, 0.0f, g_cam_f.z);
+    float hl = vlen(hf);
+    if (hl < 0.001f) hf = v3(0.0f, 0.0f, 1.0f);
+    else hf = vscale(hf, 1.0f / hl);
+    float yc = vdot(hf, g_cam_u);
+    float zc = vdot(hf, g_cam_f);
+    float hor = zc > 0.05f ? g_cy - g_focal * (yc / zc) : (float)g_fbh * 0.35f;
+    int hy = (int)hor;
+    uint32_t fog = th->fog;
+    for (int y = 0; y < g_fbh; y++) {
+        uint32_t c;
+        if (y <= hy) {
+            float t = (float)(hy - y) / (float)(hy > 1 ? hy : 1);
+            t = sat(t);
+            if (t < 0.45f) c = mixc(th->sky_hor, th->sky_mid, smooth(0.0f, 0.45f, t));
+            else c = mixc(th->sky_mid, th->sky_top, smooth(0.45f, 1.0f, t));
+        } else {
+            float t = (float)(y - hy) / (float)(g_fbh - hy + 1);
+            c = mixc(fog, shadec(th->ground, 0.55f), sat(t * 1.4f));
+        }
+        uint32_t *row = px + (size_t)y * (size_t)g_fbw;
+        for (int x = 0; x < g_fbw; x++) row[x] = c;
+    }
+    if (th->night) {
+        /* stars: deterministic directions in the upper hemisphere */
+        for (int k = 0; k < 110; k++) {
+            uint32_t seed = 2166136261u ^ (uint32_t)(k * 2654435761u);
+            seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5;
+            float az = (float)(seed & 0xffff) / 65536.0f * FTAU;
+            seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5;
+            float el = 0.08f + (float)(seed & 0xff) * 0.0042f;
+            V3 dir = v3(cosf(az) * cosf(el), sinf(el), sinf(az) * cosf(el));
+            float x = vdot(dir, g_cam_r), yy = vdot(dir, g_cam_u), z = vdot(dir, g_cam_f);
+            if (z < 0.1f) continue;
+            int sx = (int)(g_cx + x * g_focal / z);
+            int sy = (int)(g_cy - yy * g_focal / z);
+            if (sx < 0 || sy < 0 || sx >= g_fbw || sy >= g_fbh) continue;
+            float tw = 0.55f + 0.25f * sinf(clock * 1.7f + (float)k);
+            uint32_t sc = k % 9 == 0 ? rgb(255, 220, 180) : rgb(215, 225, 255);
+            fb_fill_rect(px, sx, sy, 1 + (k % 3 == 0 ? 1 : 0), 1 + (k % 3 == 0 ? 1 : 0), sc, tw);
+        }
+    }
+    /* the sun (or moon) as a soft additive glow */
+    V3 sd = th->sun;
+    float sx_ = vdot(sd, g_cam_r), sy_ = vdot(sd, g_cam_u), sz_ = vdot(sd, g_cam_f);
+    if (sz_ > 0.05f) {
+        float px_ = g_cx + sx_ * g_focal / sz_;
+        float py_ = g_cy - sy_ * g_focal / sz_;
+        int rad = (int)(g_focal * th->sun_r / sz_);
+        if (rad < 10) rad = 10;
+        if (rad > 110) rad = 110;
+        int cxi = (int)px_, cyi = (int)py_;
+        int r = rad * 2;
+        if (r > 170) r = 170;
+        if (cxi > -r && cxi < g_fbw + r && cyi > -r && cyi < g_fbh + r) {
+            float invr = 1.0f / (float)r, invrad = 1.0f / (float)rad;
+            for (int y = cyi - r; y <= cyi + r; y++) {
+                if (y < 0 || y >= g_fbh) continue;
+                uint32_t *row = px + (size_t)y * (size_t)g_fbw;
+                float dy = (float)(y - cyi);
+                int xa = cxi - r; if (xa < 0) xa = 0;
+                int xb = cxi + r; if (xb >= g_fbw) xb = g_fbw - 1;
+                for (int x = xa; x <= xb; x++) {
+                    float dx = (float)(x - cxi);
+                    float d2 = dx * dx + dy * dy;
+                    if (d2 > (float)(r * r)) continue;
+                    float dist = sqrtf(d2);
+                    float core = sat(1.0f - dist * invrad);
+                    float glow = sat(1.0f - dist * invr);
+                    glow = glow * glow * 0.5f + core * 0.55f;
+                    if (glow > 0.01f) row[x] = mixc(row[x], th->sun_col, sat(glow));
+                }
+            }
+        }
+    }
+    /* rain streaks across the lens (Oldwood's weather) */
+    if (th->rain) {
+        int drops = 260;
+        uint32_t s = 99173u;
+        for (int k = 0; k < drops; k++) {
+            s ^= s << 13; s ^= s >> 17; s ^= s << 5;
+            float fx = (float)(s & 0x3ff) / 1024.0f * (float)g_fbw;
+            s ^= s << 13; s ^= s >> 17; s ^= s << 5;
+            float fy = (float)(s & 0x3ff) / 1024.0f * (float)g_fbh;
+            fy = fmodf(fy + clock * 760.0f, (float)g_fbh);
+            fx = fmodf(fx - clock * 190.0f + 4096.0f, (float)g_fbw);
+            int len = 10 + (k % 4) * 4;
+            fb_line2(px, (int)fx, (int)fy, (int)fx - len / 4, (int)fy + len, rgb(210, 225, 235), 0.16f);
+        }
+    }
+}
+
+/* Soft alpha-blended billboard disc for particles (spray, smoke, dust, sparks). */
+static void draw_puff(uint32_t *px, V3 p, float size, uint32_t col, float alpha) {
+    V3 d = vsub(p, g_cam_p);
+    float z = vdot(d, g_cam_f);
+    if (z < 0.4f) return;
+    float x = vdot(d, g_cam_r), y = vdot(d, g_cam_u);
+    int sx = (int)(g_cx + x * g_focal / z);
+    int sy = (int)(g_cy - y * g_focal / z);
+    int rad = (int)(size * g_focal / z);
+    if (rad < 1) rad = 1;
+    if (rad > 160) rad = 160;
+    if (sx + rad < 0 || sx - rad >= g_fbw || sy + rad < 0 || sy - rad >= g_fbh) return;
+    float dist = sqrtf(vlen2(d));
+    float ft = sat((dist - (float)g_fog_start) / (float)(g_fog_end - g_fog_start));
+    uint32_t c = mixc(col, g_fog_col, ft);
+    float a0 = alpha * (1.0f - ft * 0.7f);
+    for (int yy = -rad; yy <= rad; yy++) {
+        int y2 = sy + yy;
+        if (y2 < 0 || y2 >= g_fbh) continue;
+        uint32_t *row = px + (size_t)y2 * (size_t)g_fbw;
+        float fy = (float)yy / (float)rad;
+        for (int xx = -rad; xx <= rad; xx++) {
+            int x2 = sx + xx;
+            if (x2 < 0 || x2 >= g_fbw) continue;
+            float fx = (float)xx / (float)rad;
+            float d2 = fx * fx + fy * fy;
+            if (d2 > 1.0f) continue;
+            float a = a0 * (1.0f - d2);
+            if (a > 0.004f) row[x2] = mixc(row[x2], c, a);
+        }
+    }
+}
+
+#endif

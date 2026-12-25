@@ -1,0 +1,23 @@
+{
+  "bawk": {
+    "sha256": "043784dc28de28afa7e122192086b84842cdea1757382010c17b0e865f90ef7c"
+  },
+  "bdu": {
+    "sha256": "79dbf964ea5b9466b3b62bc1bc1631a78a5469b9f724c57bb4e32dd0e85e495f"
+  },
+  "bfd": {
+    "sha256": "0a5670dd3704fa1d3161595953f85672b4ba6ed6f0e02971117c477427338d07"
+  },
+  "bgrep": {
+    "sha256": "f50f56b55cc2d65b9c63497da0fec247fbcdeaf4f05693ab77e6ccb944a4e1b6"
+  },
+  "bjq": {
+    "sha256": "a4ee6a1fdddf3593e326e88f1e38d55f3c869d5bd513b682b25e2b57c2f1a7b6"
+  },
+  "blood-tools": {
+    "sha256": "3196f2b090498c2791b22a26141af0e60d53a7caaf8f9f59fef0e366ec4f24a0"
+  },
+  "casket": {
+    "sha256": "3c9a683ceebcff066318771c481c7ed51f8f0bf03cc651884e860013e0846efd"
+  }
+}

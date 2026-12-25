@@ -1,0 +1,445 @@
+/* race.hp — the race: who drives, how rivals think, the start, pit stops,
+ * laps, places and points.  Ported from the original src/race.blood
+ * (robzilla1738/Formula-Blood, MIT). */
+#ifndef RACE_H
+#define RACE_H
+
+#include "physics.hp"
+
+#define N_GRID 20
+#define N_TEAMS 10
+
+static const char *TEAM_NAME[10] = { "BLOOD", "ANOMALY", "OPENCODE", "KESTREL", "OSTARA", "ONYX", "TEMPEST", "GLACIER", "EMBER", "SIROCCO" };
+static const float TEAM_INK[10][3] = {
+    {0.90f, 0.12f, 0.22f}, {0.95f, 0.95f, 0.95f}, {0.66f, 0.62f, 0.62f}, {0.96f, 0.50f, 0.12f}, {0.36f, 0.72f, 0.22f},
+    {0.62f, 0.62f, 0.64f}, {0.22f, 0.52f, 0.94f}, {0.74f, 0.88f, 0.98f}, {0.95f, 0.30f, 0.48f}, {0.90f, 0.72f, 0.34f}
+};
+static const char *DRIVER_NAME[20] = {
+    "VARGA", "OKORO", "LINDEN", "ASHBY", "MORANE", "KIRA", "HOLLIS", "DUARTE", "BRANDT", "QUILL",
+    "VOSS", "TAMM", "REYKAR", "DELGADO", "NIEMI", "FROST", "IVERSEN", "PAKU", "HADDAD", "MWANGI"
+};
+static const char *DRIVER_CODE[20] = {
+    "VAR", "OKO", "LIN", "ASH", "MOR", "KIR", "HOL", "DUA", "BRA", "QUI",
+    "VOS", "TAM", "REY", "DEL", "NIE", "FRO", "IVE", "PAK", "HAD", "MWA"
+};
+static const int CAR_NUMBER[20] = { 7, 21, 4, 33, 13, 9, 18, 52, 3, 28, 66, 12, 41, 15, 8, 71, 26, 5, 37, 60 };
+static const float DRIVER_SKILL[20] = {
+    1.0f, 0.992f, 0.996f, 0.988f, 0.999f, 0.990f, 0.991f, 0.984f, 0.985f, 0.979f,
+    0.989f, 0.980f, 0.994f, 0.983f, 0.981f, 0.976f, 0.978f, 0.974f, 0.977f, 0.971f
+};
+
+static uint32_t team_color(int team) {
+    return rgb3(v3(TEAM_INK[team][0], TEAM_INK[team][1], TEAM_INK[team][2]));
+}
+static int points_for(int place) {
+    switch (place) { case 1: return 25; case 2: return 18; case 3: return 15; case 4: return 12; case 5: return 10; case 6: return 8; case 7: return 6; case 8: return 4; case 9: return 2; case 10: return 1; default: return 0; }
+}
+
+typedef struct Driver {
+    Machine car;
+    int who;
+    int lap, was;
+    float dist;
+    int place;
+    float gap;
+    float lap_t, last, best, done, penalty;
+    float off, pace, nerve, react, stuck;
+    int pit;               /* 0 racing, 1 called in, 2 in the lane, 3 stopped, 4 leaving */
+    float pit_t, pit_d;
+    int old;
+    float worn;
+    int stops;
+    int plan, next;
+    int wing;
+    float draft;
+} Driver;
+
+typedef struct Race {
+    Driver cars[N_GRID];
+    int n_cars;
+    int laps;
+    int solo;
+    float t;               /* seconds since the lights went out; negative while lit */
+    int lights;
+    float hold;
+    float wet;
+    int finished;
+    float level;
+    Rng rng;
+    float best;
+    int best_who;
+    int flag;
+    int over;
+    float accum;
+} Race;
+
+static Driver driver_new(int who) {
+    Driver d;
+    memset(&d, 0, sizeof(d));
+    d.car = machine_new();
+    d.who = who;
+    d.place = 1;
+    d.pace = 1.0f;
+    d.nerve = 0.5f;
+    d.react = 0.2f;
+    d.pit_d = 1.0f;
+    d.old = C_MEDIUM;
+    d.plan = 99;
+    d.next = C_HARD;
+    return d;
+}
+
+static void race_none(Race *r) {
+    memset(r, 0, sizeof(*r));
+    r->laps = 3;
+    r->t = -9.0f;
+    r->hold = 1.0f;
+    r->level = 0.95f;
+    r->rng.s = 77u;
+}
+
+/* Metres before the line, and metres left of the middle, for place `k` on the grid. */
+static void race_slot(const Track *t, int k, float *m, float *lat) {
+    *m = -(8.0f + 8.0f * (float)k) - 2.95f;
+    *lat = t->half[0] * 0.42f * ((k % 2 == 0) ? 1.0f : -1.0f);
+}
+
+static void race_order(Race *r, const Track *t);
+
+/* Lines everyone up.  `me` drives car zero of the list; `order` gives the grid, front first. */
+static void race_line_up(Race *r, const Track *t, int me, const int *order, int n_order, int laps, float wet, float level, int solo, uint32_t seed) {
+    r->n_cars = 0;
+    r->laps = laps;
+    r->solo = solo;
+    r->t = -99.0f;
+    r->lights = 0;
+    r->wet = wet;
+    r->finished = 0;
+    r->level = level;
+    r->best = 0.0f;
+    r->flag = 0;
+    r->over = 0;
+    r->accum = 0.0f;
+    r->rng.s = seed | 1u;
+    r->hold = rng_range(&r->rng, 0.5f, 1.9f);
+    int soak = wet > 0.35f;
+    for (int pass = 0; pass < 2; pass++) {
+        for (int k = 0; k < n_order; k++) {
+            int who = order[k];
+            if (((who == me) == (pass == 0)) && !(solo && who != me)) {
+                Driver d = driver_new(who);
+                float m, lat;
+                race_slot(t, solo ? 0 : k, &m, &lat);
+                int i = (int)(((t->len + m) / t->ds)) % t->n;
+                if (i < 0) i += t->n;
+                d.car.at = i;
+                d.car.p = vmad(track_beside(t, i, lat), t->d[i], t->len + m - (float)i * t->ds);
+                d.car.yaw = track_heading(t, i);
+                d.was = i;
+                d.place = (int)(k + 1);
+                if (soak) d.car.compound = wet > 0.8f ? C_WET : C_INTER;
+                else if (solo) d.car.compound = C_SOFT;
+                else if (rng_chance(&r->rng, 0.5f)) d.car.compound = C_SOFT;
+                else d.car.compound = C_MEDIUM;
+                d.next = soak ? d.car.compound : (d.car.compound == C_SOFT ? C_HARD : C_SOFT);
+                d.plan = (d.car.compound == C_SOFT && laps >= 4) ? 2 + (int)(rng_f(&r->rng) * 1.9f) : 99;
+                d.pace = DRIVER_SKILL[who];
+                d.nerve = rng_f(&r->rng);
+                d.react = rng_range(&r->rng, 0.14f, 0.34f);
+                d.off = lat;
+                r->cars[r->n_cars++] = d;
+            }
+        }
+    }
+    race_order(r, t);
+}
+
+static void race_order(Race *r, const Track *t) {
+    (void)t;
+    int n = r->n_cars;
+    for (int i = 0; i < n; i++) {
+        Driver *c = &r->cars[i];
+        int p = 1;
+        float near = 1.0e9f;
+        for (int j = 0; j < n; j++) {
+            if (j == i) continue;
+            Driver *o = &r->cars[j];
+            int front;
+            if (o->done > 0.0f && c->done > 0.0f) front = o->done < c->done;
+            else if (o->done > 0.0f) front = 1;
+            else if (c->done > 0.0f) front = 0;
+            else front = o->dist > c->dist || (o->dist == c->dist && j < i);
+            if (front) {
+                p++;
+                if (o->done <= 0.0f) near = fminf(near, o->dist - c->dist);
+            }
+        }
+        c->place = p;
+        c->gap = near < 1.0e8f ? near / fmaxf(machine_speed(&c->car), 12.0f) : 0.0f;
+    }
+}
+
+/* Lateral place on the way through the pits, `m` metres from the start line. */
+static float pit_path(const Track *t, int i, float m, float box_, int stop) {
+    float sg = t->pit == 0 ? 1.0f : -1.0f;
+    int k = ((i % t->n) + t->n) % t->n;
+    float h = t->half[k];
+    float lane = h + PIT_LANE;
+    float on = smooth(-262.0f, -PIT_IN - 2.0f, m) * (1.0f - smooth(PIT_OUT - 2.0f, 262.0f, m));
+    float base = mix(clampf(t->line[k] * sg, -h + 1.2f, h - 1.3f), lane, on);
+    float kk = stop ? smooth(box_ - 17.0f, box_ - 5.0f, m) * (1.0f - smooth(box_ + 4.0f, box_ + 16.0f, m)) : 0.0f;
+    return sg * mix(base, h + PIT_BOX, kk);
+}
+
+/* Metres from the line at which a team's box is centred. */
+static float box_at(const Track *t, int team) {
+    float tt = t->pit == 0 ? (float)team : (float)(9 - team);
+    return -169.0f + 33.6f * (tt + 0.5f);
+}
+
+static Pedals driver_lane(Driver *d, const Track *t, float dt, float seed) {
+    Machine *c = &d->car;
+    float m = track_along_line(t, c->at);
+    float box_ = box_at(t, d->who / 2);
+    float v = fmaxf(machine_speed(c), 0.0f);
+    int n = t->n;
+    float look = 6.0f + v * 0.24f;
+    int i = (c->at + (int)(look / t->ds)) % n;
+    V3 aim = track_beside(t, i, pit_path(t, i, m + look, box_, d->pit < 4));
+    V3 r = vsub(aim, c->p);
+    V3 f = machine_fwd(c);
+    V3 l = machine_left(c);
+    float eta = atan2f(r.x * l.x + r.z * l.z, r.x * f.x + r.z * f.z);
+    float bend = 2.0f * sinf(eta) / fmaxf(vlen(r), 1.0f);
+    float want = 100.0f;
+    float to_in = -PIT_IN + 4.0f - m;
+    if (to_in > 0.0f) want = sqrtf(22.0f * 22.0f + 2.0f * 24.0f * to_in);
+    else if (m < PIT_OUT - 6.0f) want = 22.2f;
+    else want = 80.0f;
+    want = fminf(want, t->v[c->at] * 0.92f);
+    if (d->pit < 4 && m > -PIT_IN && m < box_ + 4.0f) want = fminf(want, sqrtf(fmaxf(box_ - m, 0.0f) * 2.0f * 7.0f));
+    if (d->pit == 1 && m > -PIT_IN - 90.0f) d->pit = 2;
+    if (d->pit == 2 && v < 0.6f && fabsf(box_ - m) < 3.0f) {
+        d->pit = 3;
+        d->pit_t = 2.1f + seed * 0.8f + c->damage * 7.0f;
+        d->pit_d = d->pit_t;
+        d->old = c->compound;
+        d->worn = c->wear;
+    }
+    if (d->pit == 3) {
+        d->pit_t -= dt;
+        c->v = vscale(c->v, 0.8f);
+        if (d->pit_t <= 0.0f) {
+            d->pit = 4;
+            d->stops++;
+            c->compound = d->next;
+            c->wear = 0.0f;
+            c->heat = 0.78f;
+            c->damage = 0.0f;
+        }
+        Pedals p = { 0.0f, 0.0f, 0.4f, 0, 0 };
+        return p;
+    }
+    if (d->pit == 4) d->pit_t -= dt;
+    if (d->pit == 4 && m > 236.0f && m < 900.0f) {
+        d->pit = 0;
+        d->off = 0.0f;
+    }
+    float e = want - v;
+    Pedals p;
+    p.steer = clampf(atanf(3.6f * bend), -0.44f, 0.44f);
+    p.gas = e > 0.0f ? sat(e * 0.35f) : 0.0f;
+    p.brake = e < -0.3f ? sat(-e * 0.16f) : 0.0f;
+    p.boost = 0;
+    p.wing = 0;
+    return p;
+}
+
+/* A rival's hands and feet for this frame. */
+static Pedals race_think(Race *r, const Track *t, int i, float dt) {
+    Driver *d = &r->cars[i];
+    Machine *c = &d->car;
+    int n = r->n_cars;
+    float along = track_along_line(t, c->at);
+    if (d->pit > 0 && !(d->pit == 1 && along < -330.0f) && !(d->pit == 1 && along > 0.0f)) {
+        return driver_lane(d, t, dt, d->nerve);
+    }
+    float half = t->half[c->at];
+    float v = fmaxf(machine_speed(c), 0.0f);
+    float cap = 999.0f;
+    float goal = 0.0f;
+    int busy = 0;
+    float line = t->line[(c->at + (int)(v * 0.25f / t->ds)) % t->n];
+    for (int j = 0; j < n; j++) {
+        if (j == i) continue;
+        Driver *o = &r->cars[j];
+        if (o->pit > 1) continue;
+        float s = track_ahead(t, c->at, o->car.at);
+        float ov = machine_speed(&o->car);
+        if (s > -7.0f && s < 16.0f + v * 0.62f + sq(fmaxf(v - ov - 12.0f, 0.0f)) * 0.030f) {
+            float side = o->car.lat - c->lat;
+            if (s > 5.2f) {
+                float close = v - ov;
+                float reach = s - 5.6f;
+                if (fabsf(side) < 2.15f) {
+                    float room_l = half - o->car.lat;
+                    float room_r = half + o->car.lat;
+                    float go = room_l > room_r ? o->car.lat + 2.5f : o->car.lat - 2.5f;
+                    if (fabsf(go) < half - 0.9f && (close > 0.8f || reach < 14.0f) && s < 8.0f + v * 0.42f) {
+                        goal = go - line;
+                        busy = 1;
+                    }
+                    cap = fminf(cap, fmaxf(ov, 0.0f) + sqrtf(2.0f * 13.0f * fmaxf(reach - 1.5f - v * 0.03f, 0.0f)) * 0.72f - (reach < 1.5f ? 1.5f : 0.0f));
+                } else if (fabsf(side) < 3.4f && s < 26.0f) {
+                    goal = c->lat - line;
+                    busy = 1;
+                }
+            } else if (fabsf(side) < 2.9f) {
+                goal = o->car.lat - signf(side) * 2.7f - line;
+                busy = 1;
+            }
+        }
+    }
+    if (!busy) goal = 0.0f;
+    if (r->t < 2.4f && !r->solo) goal = c->lat - line;
+    float lim = half - 1.05f;
+    goal = clampf(goal, -lim - line, lim - line);
+    d->off = toward(d->off, goal, dt * (busy ? 3.6f : 1.5f));
+    Pedals p = machine_pilot(c, t, d->off, d->pace * r->level * (1.0f - 0.045f * sat(fabsf(d->off) / 4.0f)), r->wet);
+    float spd = machine_speed(c);
+    if (spd > cap) {
+        p.gas = 0.0f;
+        p.brake = fmaxf(p.brake, sat((spd - cap - 0.6f) * 0.30f));
+    }
+    if (r->t < d->react) { p.brake = 0.3f; p.gas = 0.0f; }
+    p.boost = c->cell > 0.35f && fabsf(t->k[c->at]) < 0.003f && (d->gap < 1.2f || c->cell > 0.92f);
+    int lost = vdot(machine_fwd(c), t->d[c->at]) < 0.1f || (fabsf(c->lat) > half + 4.0f && v < 12.0f);
+    if ((v < 1.6f || lost) && r->t > 5.0f && d->done <= 0.0f) d->stuck += dt;
+    else if (v > 6.0f) d->stuck = 0.0f;
+    if (d->stuck > 3.2f) {
+        machine_place_on(c, t, c->at, 0.0f);
+        d->stuck = 0.0f;
+    }
+    return p;
+}
+
+/* Moves the whole field on by one frame. */
+static void race_step(Race *r, const Track *t, Pedals mine, int auto_drive, float dt) {
+    int n = r->n_cars;
+    r->t += dt;
+    Pedals want[20];
+    for (int i = 0; i < 20; i++) want[i] = pedals0();
+    for (int i = 0; i < n; i++) {
+        Driver *d = &r->cars[i];
+        if (i == 0 && !auto_drive && d->pit < 2 && d->done <= 0.0f) {
+            want[0] = mine;
+            float al = track_along_line(t, d->car.at);
+            if (d->pit == 1 && al > -262.0f && al < -PIT_IN) r->cars[0].pit = 2;
+        } else {
+            want[i] = race_think(r, t, i, dt);
+        }
+    }
+    /* Air: a tow behind, dirty in the corners; wings open within a second of the car in front. */
+    for (int i = 0; i < n; i++) {
+        Machine *c = &r->cars[i].car;
+        float tow = 0.0f;
+        for (int j = 0; j < n; j++) {
+            if (j == i) continue;
+            Machine *o = &r->cars[j].car;
+            float s = track_ahead(t, c->at, o->at);
+            if (s > 3.0f && s < 75.0f) {
+                float side = fabsf(o->lat - c->lat);
+                tow = fmaxf(tow, (1.0f - s / 75.0f) * sat(1.6f - side * 0.5f) * sat(machine_speed(o) / 30.0f));
+            }
+        }
+        r->cars[i].draft = tow;
+        c->drag = 1.0f - 0.33f * tow;
+        c->down = 1.0f - 0.20f * tow * tow;
+        int zone = 0;
+        for (int z = 0; z < t->n_drs; z++) if (track_between(c->at, t->drs[z][0], t->drs[z][1])) zone = 1;
+        int may = zone && r->wet < 0.3f && (r->solo || (r->cars[i].lap > 1 && r->cars[i].gap < 1.0f && r->cars[i].place > 1)) && r->cars[i].pit == 0 && r->t > 0.0f;
+        r->cars[i].wing = may;
+        if (i > 0 || auto_drive) want[i].wing = may && want[i].gas > 0.8f;
+        if (!may) want[i].wing = 0;
+    }
+    r->accum += dt;
+    float h = 1.0f / 240.0f;
+    int k = 0;
+    while (r->accum >= h && k < 26) {
+        r->accum -= h;
+        k++;
+        for (int i = 0; i < n; i++) {
+            if (r->t < 0.0f) {
+                Machine *c = &r->cars[i].car;
+                c->gas = toward(c->gas, want[i].gas, h * 8.0f);
+                c->rpm = damp(c->rpm, 0.30f + c->gas * 0.52f, 9.0f, h);
+                c->heat = 0.80f;
+                Ground g = track_ground(t, c->at, c->p);
+                c->p.y = g.y;
+                c->lat = g.lat;
+            } else if (r->cars[i].pit > 1) {
+                machine_in_lane(&r->cars[i].car, t, want[i], h, r->wet);
+            } else {
+                machine_step(&r->cars[i].car, t, want[i], h, r->wet, 1);
+            }
+        }
+        if (n > 1 && k % 2 == 0) {
+            for (int i = 0; i < n; i++) {
+                for (int j = i + 1; j < n; j++) {
+                    Machine *a = &r->cars[i].car;
+                    Machine *b = &r->cars[j].car;
+                    if (fabsf(a->p.x - b->p.x) < 6.0f && fabsf(a->p.z - b->p.z) < 6.0f && r->cars[i].pit < 2 && r->cars[j].pit < 2) {
+                        car_touch(a, b);
+                    }
+                }
+            }
+        }
+    }
+    /* Lap counting, places and the finish. */
+    int slow = 0;
+    int tn = t->n;
+    for (int i = 0; i < n; i++) {
+        Driver *d = &r->cars[i];
+        if (r->t > 0.0f) d->lap_t += dt;
+        int a = d->car.at;
+        if (d->was > tn * 3 / 4 && a < tn / 4) {
+            d->lap++;
+            float over = ((float)a * t->ds + vdot(vsub(d->car.p, t->p[a]), t->d[a])) / fmaxf(machine_speed(&d->car), 5.0f);
+            if (d->lap > 1 && d->lap_t > t->lap * 0.8f) {
+                d->last = d->lap_t - over;
+                if (d->best == 0.0f || d->last < d->best) d->best = d->last;
+                if (r->best == 0.0f || d->last < r->best) { r->best = d->last; r->best_who = i; }
+            }
+            d->lap_t = over;
+            if (!r->solo && d->done <= 0.0f && (d->lap > r->laps || r->finished > 0)) {
+                r->finished++;
+                d->done = r->t - over + d->penalty;
+            }
+            if (d->lap >= d->plan && d->stops == 0 && i > 0 && d->done <= 0.0f && d->lap < r->laps) d->pit = 1;
+        } else if (d->was < tn / 4 && a > tn * 3 / 4) {
+            d->lap--;
+        }
+        d->was = a;
+        if (i > 0 && d->car.damage > 0.5f && d->pit == 0 && d->done <= 0.0f && d->lap < r->laps) d->pit = 1;
+        d->dist = (float)d->lap * t->len + (float)a * t->ds + vdot(vsub(d->car.p, t->p[a]), t->d[a]);
+        if (r->t > 6.0f && d->pit == 0 && machine_speed(&d->car) < 9.0f && d->done <= 0.0f) slow = 1;
+    }
+    race_order(r, t);
+    r->flag = r->finished > 0 ? 3 : (slow ? 1 : 0);
+}
+
+/* Runs the unfinished cars home and shares out the points. */
+static void race_settle(Race *r, const Track *t) {
+    if (r->over) return;
+    r->over = 1;
+    for (int i = 0; i < r->n_cars; i++) {
+        Driver *d = &r->cars[i];
+        if (d->done <= 0.0f) {
+            float left_ = (float)(r->laps + 1) * t->len - d->dist;
+            d->done = r->t + fmaxf(left_, 0.0f) / (t->len / fmaxf(t->lap, 1.0f) * 0.95f);
+        }
+    }
+    race_order(r, t);
+}
+
+#endif

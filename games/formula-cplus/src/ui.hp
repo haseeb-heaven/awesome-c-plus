@@ -1,0 +1,507 @@
+/* ui.hp - the scene frame, HUD, title, garage, pause and results screens. */
+#ifndef UI_H
+#define UI_H
+
+#include "game.hp"
+
+#define C_RED 0xEE2A1A
+#define C_WHITE 0xF6F6F2
+#define C_DIM 0x9EA4AC
+#define C_INK 0x08080C
+#define C_ICE 0x4CC2FF
+#define C_GOLD 0xFFCC50
+#define C_GREEN 0x48DC78
+#define C_AMBER 0xFFAA40
+
+static void scene_begin(Cam cam, const Theme *th) {
+    /* The 3D view renders at 768x432 and is upscaled to 960x540; the HUD is
+     * drawn at full resolution afterwards. */
+    g_fbw = RS_W;
+    g_fbh = RS_H;
+    g_focal = (float)RS_H * 0.5f / tanf(cam.fov * 0.5f);
+    g_cx = (float)RS_W * 0.5f;
+    g_cy = (float)RS_H * 0.5f;
+    g_cam_p = cam.p;
+    g_cam_f = vnorm(cam.f);
+    g_cam_r = cam_right(&cam);
+    g_cam_u = cam_up(&cam);
+    g_fog_start = (int)th->fog_start;
+    g_fog_end = (int)th->fog_end;
+    g_fog_col = th->fog;
+    memset(g_zbuf, 0, sizeof(g_zbuf));
+}
+
+static void blit_low(uint32_t *dst) {
+    for (int y = 0; y < RH; y++) {
+        int sy = (y * RS_H) / RH;
+        uint32_t *src = g_low + (size_t)sy * RS_W;
+        uint32_t *out = dst + (size_t)y * RW;
+        for (int x = 0; x < RW; x++) out[x] = src[(x * RS_W) / RW];
+    }
+    g_fbw = RW;
+    g_fbh = RH;
+}
+
+static void fmt_time(char *buf, int n, float t) {
+    if (t <= 0.0f) { snprintf(buf, (size_t)n, "-:--.---"); return; }
+    int ms = (int)(t * 1000.0f + 0.5f);
+    int m = ms / 60000;
+    ms %= 60000;
+    snprintf(buf, (size_t)n, "%d:%02d.%03d", m, ms / 1000, ms % 1000);
+}
+
+static void fmt_int(char *buf, int n, int v) { snprintf(buf, (size_t)n, "%d", v); }
+
+static void draw_gap(char *buf, int n, float gap, int place) {
+    if (place == 1) { snprintf(buf, (size_t)n, "LEADER"); return; }
+    snprintf(buf, (size_t)n, "+%.1f", gap);
+}
+
+/* Projects a track sample into a unit square with north up. */
+static void track_uv(const Track *t, int i, float *ux, float *uy) {
+    float w = fmaxf(t->maxx - t->minx, 1.0f), d = fmaxf(t->maxz - t->minz, 1.0f);
+    *ux = (t->p[i].x - t->minx) / w;
+    *uy = (t->p[i].z - t->minz) / d;
+}
+
+static uint32_t *g_ui_px = NULL;
+
+static void draw_track_outline(const Track *t, int x, int y, int w, int h, uint32_t col, float alpha, int step) {
+    if (t->n <= 0) return;
+    int prev_x = 0, prev_y = 0;
+    int have = 0;
+    for (int i = 0; i < t->n; i += step) {
+        float u, v;
+        track_uv(t, i, &u, &v);
+        int px = x + (int)(u * (float)w);
+        int py = y + (int)(v * (float)h);
+        if (have) fb_line2(g_ui_px, prev_x, prev_y, px, py, col, alpha);
+        prev_x = px;
+        prev_y = py;
+        have = 1;
+    }
+}
+
+static void draw_minimap(Game *g, int x, int y, int w, int h) {
+    Track *t = &g->track;
+    uint32_t *px = g_ui_px;
+    fb_fill_rect(px, x, y, w, h, rgb(8, 10, 16), 0.58f);
+    fb_frame_rect(px, x, y, w, h, rgb(120, 130, 150), 0.5f);
+    int pad = 10;
+    draw_track_outline(t, x + pad, y + pad, w - pad * 2, h - pad * 2, rgb(150, 160, 178), 0.85f, 3);
+    for (int i = g->race.n_cars - 1; i >= 0; i--) {
+        Driver *d = &g->race.cars[i];
+        float u, v;
+        int idx = ((d->car.at % t->n) + t->n) % t->n;
+        track_uv(t, idx, &u, &v);
+        int mx = x + pad + (int)(u * (float)(w - pad * 2));
+        int my = y + pad + (int)(v * (float)(h - pad * 2));
+        uint32_t col = i == 0 ? rgb(255, 255, 255) : team_color(d->who / 2);
+        if (i == 0) fb_fill_rect(px, mx - 3, my - 3, 6, 6, rgb(238, 42, 26), 1.0f);
+        fb_fill_rect(px, mx - 2, my - 2, 4, 4, col, 1.0f);
+    }
+}
+
+/* Draws one labelled menu row. */
+static void menu_row(uint32_t *px, int x, int y, int w, const char *label, const char *value, int selected, uint32_t accent) {
+    fb_fill_rect(px, x, y, w, 36, selected ? rgb(22, 26, 36) : rgb(10, 12, 18), selected ? 0.82f : 0.55f);
+    if (selected) fb_fill_rect(px, x, y, 4, 36, accent, 1.0f);
+    text_draw(px, x + 16, y + 9, label, 2, selected ? C_WHITE : C_DIM, 1.0f);
+    text_draw_r(px, x + w - 16, y + 9, value, 2, selected ? accent : C_WHITE, 1.0f);
+}
+
+static void draw_battery_and_tyres(Game *g, int x, int y) {
+    uint32_t *px = g_ui_px;
+    Machine *c = &g->race.cars[0].car;
+    text_draw(px, x, y, "ERS", 1, C_DIM, 1.0f);
+    fb_fill_rect(px, x + 30, y, 110, 8, rgb(20, 24, 32), 0.85f);
+    fb_fill_rect(px, x + 30, y, (int)(110.0f * sat(c->cell)), 8, C_ICE, 1.0f);
+    text_draw(px, x + 150, y, "TYRES", 1, C_DIM, 1.0f);
+    for (int w = 0; w < 4; w++) {
+        float wear = c->wear;
+        uint32_t base = compound_color(c->compound);
+        fb_fill_rect(px, x + 192 + w * 14, y, 10, 8, rgb(20, 24, 32), 0.85f);
+        fb_fill_rect(px, x + 192 + w * 14, y, (int)(10.0f * sat(1.0f - wear)), 8, mixc(base, C_RED, sat((wear - 0.6f) * 2.0f)), 1.0f);
+    }
+    text_draw(px, x + 254, y, "DAMAGE", 1, C_DIM, 1.0f);
+    fb_fill_rect(px, x + 302, y, 64, 8, rgb(20, 24, 32), 0.85f);
+    fb_fill_rect(px, x + 302, y, (int)(64.0f * sat(c->damage)), 8, C_AMBER, 1.0f);
+}
+
+static void draw_hud(Game *g, uint32_t *px) {
+    Driver *me = &g->race.cars[0];
+    Machine *c = &me->car;
+    int W = g_fbw, H = g_fbh;
+    char buf[128], buf2[64];
+    g_ui_px = px;
+    uint32_t accent = team_color(g->team);
+
+    /* position / lap */
+    fb_fill_rect(px, 16, 14, 186, 82, rgb(8, 10, 16), 0.56f);
+    fb_fill_rect(px, 16, 14, 5, 82, accent, 1.0f);
+    snprintf(buf, sizeof(buf), "P%d", me->place);
+    text_draw(px, 30, 20, buf, 7, C_WHITE, 1.0f);
+    if (g->race.solo) text_draw(px, 122, 42, "SOLO", 2, C_DIM, 1.0f);
+    else text_draw(px, 116, 42, "/20", 2, C_DIM, 1.0f);
+    if (g->race.solo) snprintf(buf, sizeof(buf), "LAP %d", me->lap > 0 ? me->lap : 1);
+    else snprintf(buf, sizeof(buf), "LAP %d/%d", me->lap > 0 ? me->lap : 1, g->race.laps);
+    text_draw(px, 30, 72, buf, 2, C_WHITE, 1.0f);
+
+    /* clock and laps */
+    fb_fill_rect(px, W / 2 - 150, 14, 300, 52, rgb(8, 10, 16), 0.50f);
+    fmt_time(buf, sizeof(buf), g->race.t > 0.0f ? g->race.t : 0.0f);
+    text_draw_c(px, W / 2, 20, buf, 3, C_WHITE, 1.0f);
+    char tb[32], tl[32];
+    fmt_time(tb, sizeof(tb), me->best);
+    fmt_time(tl, sizeof(tl), me->last);
+    snprintf(buf, sizeof(buf), "BEST %s   LAST %s", tb, tl);
+    text_draw_c(px, W / 2, 46, buf, 1, C_DIM, 1.0f);
+
+    /* circuit and session */
+    const char *sess = g->session == S_SEASON ? "CHAMPIONSHIP" : (g->session == S_TRIAL ? "TIME TRIAL" : "GRAND PRIX");
+    text_draw_r(px, W - 16, 18, track_name(g->circuit), 2, C_WHITE, 1.0f);
+    char sesbuf[64];
+    if (g->session == S_SEASON) snprintf(sesbuf, sizeof(sesbuf), "%s R%d/5", sess, (g->round < 5 ? g->round : 5) + 1);
+    else snprintf(sesbuf, sizeof(sesbuf), "%s", sess);
+    text_draw_r(px, W - 16, 40, sesbuf, 1, C_DIM, 1.0f);
+    text_draw_r(px, W - 16, 54, track_line(g->circuit), 1, C_AMBER, 1.0f);
+    if (g->session == S_TRIAL) {
+        fmt_time(buf, sizeof(buf), g->best_ms[g->circuit] > 0 ? (float)g->best_ms[g->circuit] * 0.001f : 0.0f);
+        snprintf(buf2, sizeof(buf2), "RECORD %s", buf);
+        text_draw_r(px, W - 16, 72, buf2, 1, C_GOLD, 1.0f);
+    }
+
+    /* classification - top eight */
+    int ord[20];
+    for (int i = 0; i < g->race.n_cars; i++) ord[i] = i;
+    for (int a = 0; a < g->race.n_cars; a++) {
+        for (int b = a + 1; b < g->race.n_cars; b++) {
+            if (g->race.cars[ord[b]].place < g->race.cars[ord[a]].place) {
+                int tmp = ord[a]; ord[a] = ord[b]; ord[b] = tmp;
+            }
+        }
+    }
+    if (!g->race.solo) {
+        int rows = 8;
+        int lx = W - 206, ly = 96;
+        fb_fill_rect(px, lx, ly, 190, 24 + rows * 20, rgb(8, 10, 16), 0.52f);
+        for (int r = 0; r < rows && r < g->race.n_cars; r++) {
+            Driver *d = &g->race.cars[ord[r]];
+            int yy = ly + 8 + r * 20;
+            snprintf(buf, sizeof(buf), "%d %s", d->place, DRIVER_CODE[d->who]);
+            text_draw(px, lx + 8, yy, buf, 2, r == 0 && ord[r] == 0 ? C_GOLD : C_WHITE, 1.0f);
+            draw_gap(buf2, sizeof(buf2), d->gap, d->place);
+            text_draw_r(px, lx + 182, yy, buf2, 1, C_DIM, 1.0f);
+            fb_fill_rect(px, lx + 112, yy + 2, 4, 10, team_color(d->who / 2), 0.95f);
+        }
+    }
+
+    /* speed, gear, bars */
+    int bx = 22, by = H - 92;
+    fb_fill_rect(px, 16, by - 8, 330, 78, rgb(8, 10, 16), 0.56f);
+    snprintf(buf, sizeof(buf), "%d", (int)(machine_speed(c) * 3.6f + 0.5f));
+    text_draw(px, bx, by - 2, buf, 6, C_WHITE, 1.0f);
+    text_draw(px, bx + 140, by + 14, "KM/H", 2, C_DIM, 1.0f);
+    snprintf(buf, sizeof(buf), "G%d", c->gear + 1);
+    text_draw(px, bx + 240, by + 2, buf, 4, c->boosting ? C_ICE : C_GOLD, 1.0f);
+    /* rev bar */
+    fb_fill_rect(px, bx + 140, by + 38, 170, 7, rgb(20, 24, 32), 0.85f);
+    fb_fill_rect(px, bx + 140, by + 38, (int)(170.0f * sat(c->rpm)), 7, c->rpm > 0.9f ? C_RED : C_WHITE, 1.0f);
+    draw_battery_and_tyres(g, bx + 140, by + 52);
+
+    /* engineer note */
+    if (g->note_t > 0.0f) {
+        uint32_t nc = g->note_c == 2 ? C_GREEN : (g->note_c == 3 ? C_AMBER : (g->note_c == 0 ? C_WHITE : C_ICE));
+        fb_fill_rect(px, W / 2 - 250, H - 150, 500, 34, rgb(8, 10, 16), 0.62f);
+        text_draw_c(px, W / 2, H - 140, g->note, 2, nc, sat(g->note_t * 2.0f));
+    }
+
+    /* minimap */
+    draw_minimap(g, W - 206, H - 162, 190, 148);
+
+    /* strategy strip: compound, pit state */
+    snprintf(buf, sizeof(buf), "TYRE %s", c->compound == C_SOFT ? "SOFT" : (c->compound == C_MEDIUM ? "MEDIUM" : (c->compound == C_HARD ? "HARD" : (c->compound == C_INTER ? "INTER" : "WET"))));
+    text_draw(px, 20, H - 22, buf, 1, C_DIM, 1.0f);
+    if (me->pit > 0) text_draw(px, 150, H - 22, me->pit == 3 ? "IN THE BOX" : "PIT LANE", 1, C_AMBER, 1.0f);
+    if (g->race.wet > 0.3f) text_draw(px, 260, H - 22, "WET TRACK", 1, C_ICE, 1.0f);
+    if (c->boosting) text_draw(px, 350, H - 22, "BOOST", 1, C_ICE, 1.0f);
+    if (me->wing) text_draw(px, 410, H - 22, "DRS", 1, C_GREEN, 1.0f);
+
+    /* grid lights */
+    if (g->mode == M_GRID) {
+        int n = g->race.lights;
+        fb_fill_rect(px, W / 2 - 210, 110, 420, 118, rgb(6, 8, 12), 0.72f);
+        for (int q = 0; q < 5; q++) {
+            int cx = W / 2 - 140 + q * 70;
+            int on = q < n;
+            int r = 24;
+            fb_disc2(px, cx, 156, r + 3, rgb(40, 44, 52), 1.0f);
+            fb_disc2(px, cx, 156, r, on ? rgb(240, 36, 30) : rgb(34, 10, 10), 1.0f);
+        }
+        text_draw_c(px, W / 2, 196, "LIGHTS ON", 1, C_DIM, 1.0f);
+    }
+    if (g->mode == M_RACE && g->race.t >= 0.0f && g->race.t < 1.4f) {
+        text_draw_sh(px, W / 2, 130, "GO!", 6, C_GREEN, 1.0f);
+    }
+
+    /* paused */
+    if (g->paused) {
+        fb_fill_rect(px, 0, 0, W, H, rgb(4, 6, 10), 0.68f);
+        fb_fill_rect(px, W / 2 - 190, H / 2 - 110, 380, 220, rgb(10, 12, 18), 0.9f);
+        fb_frame_rect(px, W / 2 - 190, H / 2 - 110, 380, 220, accent, 0.9f);
+        text_draw_c(px, W / 2, H / 2 - 86, "PAUSED", 5, C_WHITE, 1.0f);
+        text_draw_c(px, W / 2, H / 2 - 18, "ENTER  RESUME", 2, C_WHITE, 1.0f);
+        text_draw_c(px, W / 2, H / 2 + 16, "R  RESTART", 2, C_DIM, 1.0f);
+        text_draw_c(px, W / 2, H / 2 + 50, g->race.solo ? "P  END RUN" : "P  QUIT TO GARAGE", 2, C_DIM, 1.0f);
+    }
+}
+
+static void draw_title(Game *g, uint32_t *px) {
+    int W = g_fbw, H = g_fbh;
+    g_ui_px = px;
+    fb_fill_rect(px, 0, 0, W, H, rgb(4, 6, 10), 0.38f);
+    fb_fill_rect(px, 0, 70, W, 230, rgb(4, 6, 10), 0.45f);
+    text_draw_c(px, W / 2, 88, "FORMULA", 7, C_WHITE, 1.0f);
+    text_draw_c(px, W / 2, 152, "BLOOD", 10, C_RED, 1.0f);
+    text_draw_c(px, W / 2, 242, "TWENTY CARS. TEN TEAMS. FIVE CIRCUITS THAT SPELL BLOOD.", 2, C_WHITE, 1.0f);
+    if (g->clock > 0.6f && (int)(g->clock * 2.0f) % 2 == 0) text_draw_c(px, W / 2, 300, "PRESS ENTER", 3, C_GOLD, 1.0f);
+    text_draw_c(px, W / 2, H - 46, "A C+ PORT OF FORMULA BLOOD BY ROBZILLA1738 (MIT)", 1, C_DIM, 1.0f);
+    text_draw_c(px, W / 2, H - 30, "WASD / ARROWS DRIVE  SHIFT BOOST  C CAMERA  P PIT  R RESET  ESC PAUSE", 1, C_DIM, 1.0f);
+}
+
+static void draw_garage(Game *g, uint32_t *px) {
+    int W = g_fbw, H = g_fbh;
+    g_ui_px = px;
+    uint32_t accent = team_color(g->team);
+    fb_fill_rect(px, 0, 0, W, H, rgb(4, 6, 10), 0.34f);
+    text_draw_lsh(px, 36, 30, "GARAGE", 5, C_WHITE, 1.0f);
+    text_draw_r(px, W - 36, 40, "FORMULA BLOOD - C+", 2, C_DIM, 1.0f);
+
+    int x = 36, y = 124, w = 420;
+    char val[64];
+    snprintf(val, sizeof(val), "%s", session_name(g->session));
+    menu_row(px, x, y, w, "SESSION", val, g->menu_row == 0, accent); y += 44;
+    if (g->session == S_SEASON) snprintf(val, sizeof(val), "ROUND 1 - %s", track_name(0));
+    else snprintf(val, sizeof(val), "%s", track_name(g->circuit));
+    menu_row(px, x, y, w, "CIRCUIT", val, g->menu_row == 1, accent); y += 44;
+    snprintf(val, sizeof(val), "%s", TEAM_NAME[g->team]);
+    menu_row(px, x, y, w, "TEAM", val, g->menu_row == 2, accent); y += 44;
+    snprintf(val, sizeof(val), "%s", level_name(g->level));
+    menu_row(px, x, y, w, "RIVAL LEVEL", val, g->menu_row == 3, accent); y += 44;
+    snprintf(val, sizeof(val), "%s", assist_name(g->assist));
+    menu_row(px, x, y, w, "ASSISTS", val, g->menu_row == 4, accent); y += 56;
+
+    /* team livery & line-up */
+    fb_fill_rect(px, x, y, w, 54, rgb(10, 12, 18), 0.62f);
+    fb_fill_rect(px, x, y, 8, 54, accent, 1.0f);
+    snprintf(val, sizeof(val), "#%d %s", CAR_NUMBER[g->team * 2], DRIVER_NAME[g->team * 2]);
+    text_draw(px, x + 20, y + 10, val, 2, C_WHITE, 1.0f);
+    snprintf(val, sizeof(val), "#%d %s", CAR_NUMBER[g->team * 2 + 1], DRIVER_NAME[g->team * 2 + 1]);
+    text_draw(px, x + 20, y + 32, val, 1, C_DIM, 1.0f);
+    text_draw_r(px, x + w - 14, y + 20, "YOUR CAR IS THE FIRST", 1, C_DIM, 1.0f);
+
+    /* circuit card on the right */
+    int cx0 = W - 440, cy0 = 106, cw = 404, ch = 330;
+    fb_fill_rect(px, cx0, cy0, cw, ch, rgb(8, 10, 16), 0.66f);
+    fb_frame_rect(px, cx0, cy0, cw, ch, rgb(120, 130, 150), 0.45f);
+    int shown = g->session == S_SEASON ? 0 : g->circuit;
+    Venue v = venue_of(shown);
+    char nm[48];
+    snprintf(nm, sizeof(nm), "%s - %s", track_letter(shown), track_name(shown));
+    text_draw(px, cx0 + 18, cy0 + 14, nm, 3, accent, 1.0f);
+    text_draw(px, cx0 + 18, cy0 + 44, track_line(shown), 2, C_WHITE, 1.0f);
+    /* outline: the circuit's letter shape */
+    draw_track_outline(&g->track, cx0 + 120, cy0 + 70, 210, 190, C_WHITE, 0.92f, 2);
+    text_draw(px, cx0 + 18, cy0 + 272, track_note(shown), 1, C_DIM, 1.0f);
+    char wline[96];
+    int hr = (int)v.hour, mn = (int)((v.hour - (float)hr) * 60.0f);
+    snprintf(wline, sizeof(wline), "%02d:%02d  %s  %s  %d LAPS", hr, mn,
+             v.wet > 0.6f ? "HEAVY RAIN" : (v.wet > 0.3f ? "WET" : "DRY"),
+             v.hour > 19.0f ? "NIGHT" : (v.hour > 17.0f ? "DUSK" : "DAY"), v.laps);
+    text_draw(px, cx0 + 18, cy0 + 292, wline, 1, C_GOLD, 1.0f);
+
+    /* footer hints */
+    fb_fill_rect(px, 0, H - 46, W, 46, rgb(4, 6, 10), 0.62f);
+    text_draw(px, 36, H - 30, "UP/DOWN  SELECT     LEFT/RIGHT  CHANGE     ENTER  START     ESC  BACK", 2, C_WHITE, 1.0f);
+    if (g->session == S_SEASON) text_draw_r(px, W - 36, H - 66, "FIVE ROUNDS - ONE CHAMPION", 1, C_GOLD, 1.0f);
+    else if (g->session == S_TRIAL) text_draw_r(px, W - 36, H - 66, "ONE CAR - ONE LAP TIME", 1, C_GOLD, 1.0f);
+    else text_draw_r(px, W - 36, H - 66, "TWENTY CARS - ONE RACE", 1, C_GOLD, 1.0f);
+}
+
+static void draw_result_table(Game *g, int x, int y, int w, int top_n, int start_rank) {
+    uint32_t *px = g_ui_px;
+    char buf[64], buf2[64];
+    int ord[20];
+    for (int i = 0; i < g->race.n_cars; i++) ord[i] = i;
+    for (int a = 0; a < g->race.n_cars; a++) {
+        for (int b = a + 1; b < g->race.n_cars; b++) {
+            if (g->race.cars[ord[b]].place < g->race.cars[ord[a]].place) {
+                int tmp = ord[a]; ord[a] = ord[b]; ord[b] = tmp;
+            }
+        }
+    }
+    /* header */
+    text_draw(px, x + 6, y, "P", 1, C_DIM, 1.0f);
+    text_draw(px, x + 32, y, "DRIVER", 1, C_DIM, 1.0f);
+    text_draw(px, x + 96, y, "TEAM", 1, C_DIM, 1.0f);
+    text_draw_r(px, x + 264, y, "TIME / BEST", 1, C_DIM, 1.0f);
+    text_draw_r(px, x + 304, y, g->session == S_SEASON ? "PTS" : "STOPS", 1, C_DIM, 1.0f);
+    int rows = top_n;
+    for (int r = 0; r < rows; r++) {
+        int rank = start_rank + r;
+        if (rank >= g->race.n_cars) break;
+        Driver *d = &g->race.cars[ord[rank]];
+        int yy = y + 16 + r * 20;
+        int mine = d->who == g->team * 2;
+        if (mine) fb_fill_rect(px, x, yy - 4, w, 18, rgb(238, 42, 26), 0.22f);
+        snprintf(buf, sizeof(buf), "%d", rank + 1);
+        text_draw(px, x + 6, yy, buf, 2, rank == 0 ? C_GOLD : C_WHITE, 1.0f);
+        text_draw(px, x + 26, yy, DRIVER_CODE[d->who], 2, mine ? C_GOLD : C_WHITE, 1.0f);
+        text_draw(px, x + 66, yy, TEAM_NAME[d->who / 2], 1, C_DIM, 1.0f);
+        fb_fill_rect(px, x + 60, yy + 3, 3, 8, team_color(d->who / 2), 1.0f);
+        if (d->done > 0.0f) fmt_time(buf, sizeof(buf), d->done);
+        else fmt_time(buf, sizeof(buf), d->best);
+        text_draw_r(px, x + 264, yy, buf, 2, C_WHITE, 1.0f);
+        if (g->session == S_SEASON) snprintf(buf2, sizeof(buf2), "%d", points_for(d->place));
+        else snprintf(buf2, sizeof(buf2), "%d", d->stops);
+        text_draw_r(px, x + 304, yy, buf2, 2, C_DIM, 1.0f);
+    }
+}
+
+static void draw_season_table(Game *g, int x, int y, int w) {
+    uint32_t *px = g_ui_px;
+    text_draw(px, x, y, "CHAMPIONSHIP", 2, C_GOLD, 1.0f);
+    int ord[20];
+    for (int i = 0; i < 20; i++) ord[i] = i;
+    for (int a = 0; a < 20; a++) {
+        for (int b = a + 1; b < 20; b++) {
+            uint32_t pa = g->points[ord[a]], pb = g->points[ord[b]];
+            if (pb > pa || (pb == pa && ord[b] < ord[a])) {
+                int tmp = ord[a]; ord[a] = ord[b]; ord[b] = tmp;
+            }
+        }
+    }
+    char buf[64];
+    for (int r = 0; r < 10; r++) {
+        int who = ord[r];
+        int yy = y + 24 + r * 20;
+        int mine = who == g->team * 2;
+        if (mine) fb_fill_rect(px, x - 6, yy - 4, w, 18, rgb(238, 42, 26), 0.22f);
+        snprintf(buf, sizeof(buf), "%d", r + 1);
+        text_draw(px, x, yy, buf, 2, r == 0 ? C_GOLD : C_WHITE, 1.0f);
+        text_draw(px, x + 24, yy, DRIVER_CODE[who], 2, mine ? C_GOLD : C_WHITE, 1.0f);
+        text_draw(px, x + 68, yy, TEAM_NAME[who / 2], 1, C_DIM, 1.0f);
+        fb_fill_rect(px, x + 62, yy + 3, 3, 8, team_color(who / 2), 1.0f);
+        snprintf(buf, sizeof(buf), "%u", g->points[who]);
+        text_draw_r(px, x + w - 12, yy, buf, 2, C_WHITE, 1.0f);
+    }
+}
+
+static void draw_done(Game *g, uint32_t *px) {
+    int W = g_fbw, H = g_fbh;
+    g_ui_px = px;
+    uint32_t accent = team_color(g->team);
+    fb_fill_rect(px, 0, 0, W, H, rgb(4, 6, 10), 0.74f);
+    char buf[96];
+    Driver *me = &g->race.cars[0];
+    const char *title = g->session == S_TRIAL ? "TIME TRIAL RESULT" : (g->session == S_SEASON ? "RACE RESULT" : "RACE CLASSIFICATION");
+    text_draw_lsh(px, 32, 22, title, 4, C_WHITE, 1.0f);
+    snprintf(buf, sizeof(buf), "%s  -  %s", track_name(g->circuit), track_line(g->circuit));
+    text_draw(px, 34, 66, buf, 2, accent, 1.0f);
+    snprintf(buf, sizeof(buf), "YOUR RESULT: P%d  %s", me->place, DRIVER_NAME[me->who]);
+    text_draw_r(px, W - 32, 26, buf, 2, C_GOLD, 1.0f);
+
+    if (g->session == S_TRIAL) {
+        fmt_time(buf, sizeof(buf), me->best);
+        text_draw_c(px, W / 2, 130, "BEST LAP", 3, C_DIM, 1.0f);
+        text_draw_c(px, W / 2, 170, buf, 8, C_GOLD, 1.0f);
+        fmt_time(buf, sizeof(buf), (float)g->best_ms[g->circuit] * 0.001f);
+        text_draw_c(px, W / 2, 256, buf, 3, C_WHITE, 1.0f);
+        text_draw_c(px, W / 2, 292, "CIRCUIT RECORD", 1, C_DIM, 1.0f);
+        text_draw_c(px, W / 2, 360, "ENTER: GARAGE", 2, C_WHITE, 1.0f);
+    } else if (g->session == S_SEASON) {
+        draw_result_table(g, 28, 100, 316, 10, 0);
+        draw_season_table(g, 372, 100, 216);
+        int done_rounds = g->round;
+        snprintf(buf, sizeof(buf), "ROUND %d OF 5", done_rounds > 5 ? 5 : done_rounds);
+        text_draw(px, 610, 104, buf, 2, C_GOLD, 1.0f);
+        if (g->round >= 5) {
+            int ord[20];
+            for (int i = 0; i < 20; i++) ord[i] = i;
+            for (int a = 0; a < 20; a++) for (int b = a + 1; b < 20; b++) {
+                uint32_t pa = g->points[ord[a]], pb = g->points[ord[b]];
+                if (pb > pa || (pb == pa && ord[b] < ord[a])) { int tmp = ord[a]; ord[a] = ord[b]; ord[b] = tmp; }
+            }
+            int champ = ord[0];
+            text_draw(px, 610, 140, "CHAMPION", 2, C_WHITE, 1.0f);
+            text_draw(px, 610, 162, DRIVER_NAME[champ], 4, C_GOLD, 1.0f);
+            text_draw(px, 610, 206, TEAM_NAME[champ / 2], 2, accent, 1.0f);
+            text_draw(px, 610, 232, "FIVE ROUNDS DONE.", 1, C_DIM, 1.0f);
+        } else {
+            snprintf(buf, sizeof(buf), "NEXT: %s", track_name(g->round));
+            text_draw(px, 610, 140, buf, 2, C_WHITE, 1.0f);
+            text_draw(px, 610, 164, track_line(g->round), 1, C_DIM, 1.0f);
+        }
+        text_draw(px, 610, 300, me->best > 0 ? "YOUR BEST LAP" : "", 1, C_DIM, 1.0f);
+        fmt_time(buf, sizeof(buf), me->best);
+        text_draw(px, 610, 316, buf, 2, C_WHITE, 1.0f);
+        text_draw(px, 610, 380, g->round >= 5 ? "ENTER: GARAGE" : "ENTER: NEXT ROUND", 2, C_GOLD, 1.0f);
+    } else {
+        draw_result_table(g, 28, 104, 430, 10, 0);
+        draw_result_table(g, 500, 104, 430, 10, 10);
+        text_draw_c(px, W / 2, 356, "ENTER: GARAGE", 2, C_WHITE, 1.0f);
+    }
+    if (g->note_t > 0.0f) {
+        text_draw_c(px, W / 2, H - 62, g->note, 2, C_GREEN, sat(g->note_t * 2.0f));
+    }
+    text_draw_c(px, W / 2, H - 30, "FORMULA BLOOD - C+", 1, C_DIM, 1.0f);
+}
+
+/* Draws the world, the field (or the hero car in the garage) and the overlay
+ * for the current mode. */
+static void game_render(Game *g, TriMesh *world_mesh, TriMesh *scratch, uint32_t *px, float dt) {
+    Theme th = theme_of(g->circuit);
+    Cam cam = game_camera(g, dt);
+    g->cam = cam;
+    uint32_t *lp = g_low;
+    scene_begin(cam, &th);
+    fill_sky(lp, &th, g->t);
+    draw_mesh(lp, world_mesh, &cam, &th);
+
+    int racing = g->mode == M_GRID || g->mode == M_RACE || g->mode == M_DONE;
+    if (racing) {
+        scratch->clear();
+        for (int i = 0; i < g->race.n_cars; i++) {
+            Driver *d = &g->race.cars[i];
+            car_build(scratch, &d->car, d->who, &th, g->t);
+        }
+        draw_mesh(lp, scratch, &cam, &th);
+        /* particles */
+        for (int i = 0; i < g->puff_n; i++) {
+            Puff *q = &g->puffs[i];
+            float s = q->life / q->max;
+            float a = q->alpha * (q->grow > 0.0f ? sat(s * 9.0f) * (1.0f - s) : (1.0f - s * s));
+            if (a > 0.01f) draw_puff(lp, q->p, q->size, q->col, a);
+        }
+        if (th.rain) rain_over(lp, g->t);
+    } else {
+        /* hero car on the start straight for title and garage */
+        if (g->track.n > 0) {
+            TriMesh *mesh = scratch;
+            mesh->clear();
+            int i = (int)((g->track.len * 0.5f + 40.0f) / g->track.ds) % g->track.n;
+            Machine hero = machine_new();
+            machine_place_on(&hero, &g->track, i, 0.0f);
+            car_build(mesh, &hero, g->team * 2, &th, g->t);
+            draw_mesh(lp, mesh, &cam, &th);
+        }
+    }
+    blit_low(px);
+
+    if (g->mode == M_TITLE) draw_title(g, px);
+    else if (g->mode == M_GARAGE) draw_garage(g, px);
+    else if (g->mode == M_DONE) draw_done(g, px);
+    else draw_hud(g, px);
+}
+
+#endif

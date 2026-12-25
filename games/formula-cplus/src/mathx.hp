@@ -1,0 +1,100 @@
+/* mathx.hp — vector, colour and deterministic-RNG helpers for formula-cplus.
+ *
+ * The physics and the circuit builder in the original Formula-Blood are written
+ * in floating point with a handful of easing primitives (smooth, mix, toward,
+ * damp, wrap_pi).  Those same primitives are used here so the ported equations
+ * read like the original. */
+#ifndef MATHX_H
+#define MATHX_H
+
+#include <math.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define FPI 3.14159265358979323846f
+#define FTAU 6.28318530717958647692f
+
+/* Physics constants shared with the circuit speed solver (original drive.blood). */
+#define TYRE_MU 1.72f
+#define DOWNFORCE 0.0035f
+#define DRAG 0.00104f
+#define POWER 930.0f
+
+typedef struct V3 { float x, y, z; } V3;
+
+static inline V3 v3(float x, float y, float z) { V3 r; r.x = x; r.y = y; r.z = z; return r; }
+static inline V3 vadd(V3 a, V3 b) { return v3(a.x + b.x, a.y + b.y, a.z + b.z); }
+static inline V3 vsub(V3 a, V3 b) { return v3(a.x - b.x, a.y - b.y, a.z - b.z); }
+static inline V3 vscale(V3 a, float s) { return v3(a.x * s, a.y * s, a.z * s); }
+static inline V3 vmad(V3 a, V3 b, float s) { return v3(a.x + b.x * s, a.y + b.y * s, a.z + b.z * s); }
+static inline V3 vlerp(V3 a, V3 b, float t) { return v3(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t); }
+static inline float vdot(V3 a, V3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+static inline V3 vcross(V3 a, V3 b) { return v3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x); }
+static inline float vlen2(V3 a) { return a.x * a.x + a.y * a.y + a.z * a.z; }
+static inline float vlen(V3 a) { return sqrtf(vlen2(a)); }
+static inline V3 vnorm(V3 a) { float l = vlen(a); return l > 1e-9f ? vscale(a, 1.0f / l) : v3(0.0f, 0.0f, 0.0f); }
+static inline V3 vleft(V3 d) { return v3(d.z, 0.0f, -d.x); }
+
+static inline float clampf(float x, float a, float b) { return x < a ? a : (x > b ? b : x); }
+static inline float sat(float x) { return x < 0.0f ? 0.0f : (x > 1.0f ? 1.0f : x); }
+static inline float mix(float a, float b, float t) { return a + (b - a) * t; }
+static inline float sq(float x) { return x * x; }
+static inline float signf(float x) { return x < 0.0f ? -1.0f : 1.0f; }
+static inline float fmin3(float a, float b, float c) { return fminf(a, fminf(b, c)); }
+static inline float fmax3(float a, float b, float c) { return fmaxf(a, fmaxf(b, c)); }
+
+/* Smoothstep; a may be greater than b to give a falling edge. */
+static inline float smooth(float a, float b, float x) {
+    float t = sat((x - a) / (b - a));
+    return t * t * (3.0f - 2.0f * t);
+}
+static inline float fractf(float x) { return x - floorf(x); }
+static inline float wrap_pi(float a) {
+    while (a > FPI) a -= FTAU;
+    while (a < -FPI) a += FTAU;
+    return a;
+}
+static inline float toward(float a, float b, float step) {
+    if (a < b) { a += step; if (a > b) a = b; }
+    else if (a > b) { a -= step; if (a < b) a = b; }
+    return a;
+}
+static inline float damp(float a, float target, float rate, float dt) {
+    return mix(a, target, 1.0f - expf(-rate * dt));
+}
+
+/* Deterministic xorshift32 RNG, the only source of randomness in the game. */
+typedef struct Rng { uint32_t s; } Rng;
+static inline uint32_t rng_next(Rng *r) {
+    uint32_t x = r->s ? r->s : 0x9E3779B9u;
+    x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+    r->s = x;
+    return x;
+}
+static inline float rng_f(Rng *r) { return (float)(rng_next(r) >> 8) * (1.0f / 16777216.0f); }
+static inline float rng_range(Rng *r, float a, float b) { return a + (b - a) * rng_f(r); }
+static inline int rng_pick(Rng *r, int n) { return (int)(rng_next(r) % (uint32_t)n); }
+static inline int rng_chance(Rng *r, float p) { return rng_f(r) < p; }
+
+/* 0x00RRGGBB colours. */
+static inline uint32_t rgb(int r, int g, int b) {
+    if (r < 0) r = 0; if (r > 255) r = 255;
+    if (g < 0) g = 0; if (g > 255) g = 255;
+    if (b < 0) b = 0; if (b > 255) b = 255;
+    return ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+}
+static inline uint32_t rgb3(V3 c) { return rgb((int)(sat(c.x) * 255.0f + 0.5f), (int)(sat(c.y) * 255.0f + 0.5f), (int)(sat(c.z) * 255.0f + 0.5f)); }
+static inline int cr(uint32_t c) { return (int)((c >> 16) & 255); }
+static inline int cg(uint32_t c) { return (int)((c >> 8) & 255); }
+static inline int cb(uint32_t c) { return (int)(c & 255); }
+static inline uint32_t mixc(uint32_t a, uint32_t b, float t) {
+    t = sat(t);
+    return rgb((int)(cr(a) + (cr(b) - cr(a)) * t), (int)(cg(a) + (cg(b) - cg(a)) * t), (int)(cb(a) + (cb(b) - cb(a)) * t));
+}
+static inline uint32_t shadec(uint32_t c, float k) {
+    if (k < 0.0f) k = 0.0f;
+    return rgb((int)(cr(c) * k), (int)(cg(c) * k), (int)(cb(c) * k));
+}
+
+#endif
