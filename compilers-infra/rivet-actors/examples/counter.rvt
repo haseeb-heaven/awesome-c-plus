@@ -1,0 +1,16 @@
+# A tiny durable actor: counter with a label and a periodic tick.
+actor counter
+    field count = 0
+    field label = "counter"
+    on "inc": add count 1
+    on "add": add count $arg
+    on "reset": set count 0
+    on "rename": set label $arg
+    on "tick": add count 1 ; append label ticked
+    timer "tick" every 500
+
+actor gauge
+    field value = 0
+    field history = ""
+    on "set": set value $arg ; append history set
+    on "clear": set value 0 ; set history ""
