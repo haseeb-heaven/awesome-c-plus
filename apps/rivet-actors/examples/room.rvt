@@ -1,0 +1,35 @@
+# A durable chat room actor: state, actions that return values, events,
+# per-connection params/vars with lifecycle hooks, KV, schedules and sleep.
+actor room
+    state messages = 0
+    state last = ""
+    event "message"
+    event "online"
+    event "offline"
+
+    action say text
+        add messages 1
+        set last $text
+        kvset "last" $text
+        broadcast "message" $text
+        return messages
+
+    action recall
+        kvget "last" last
+        return last
+
+    action remind delay who
+        schedule $delay "expire" $who
+        return "scheduled"
+
+    action expire who
+        append last $who
+        broadcast "message" last
+        return last
+
+    onConnect
+        set conn.user $param.user
+        broadcast "online" $conn.user
+
+    onDisconnect
+        broadcast "offline" $conn.user

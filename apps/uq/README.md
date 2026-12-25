@@ -1,19 +1,20 @@
 # uq — a zero-dependency multi-format parser, converter and query tool in C+
 
-`uq` parses **JSON**, **YAML** (block subset), **TOML** and **XML** into one
-internal node tree and can write that tree back out in any of the four formats,
-or answer a dotted-path query against it (`uq get a.b[0]`). One self-contained
-C+ binary, no libraries, no network.
+`uq` is a jq-style command line processor for **YAML**, **JSON / JSONC**, **XML**,
+**TOML**, **INI**, **CSV** and **TSV**: read and filter with expressions, edit
+files in place while keeping comments, spacing and key order, merge files with
+`load()`, and convert between formats. One self-contained C+ binary, no
+libraries, no network.
 
 ![uq session](../../docs/screenshots/uq/session.png)
 
 ## Why C+
 
-The core is a recursive-descent parser feeding an arena-allocated node tree and
-four serializers — a lot of small state machines over bytes where C's control
-over layout pays off (parsing a 13 MB JSON document in about a second on this laptop).
-C+ adds checked indexing/memory safety in the default safe mode while keeping
-the single-file, zero-dependency footprint.
+The core is a recursive-descent parser feeding an arena-allocated node tree,
+an expression evaluator and six serializers — a lot of small state machines
+over bytes where C's control over layout pays off. C+ adds checked
+indexing/memory safety in the default safe mode while keeping the
+single-file, zero-dependency footprint.
 
 ## Modern C+
 
@@ -25,39 +26,162 @@ the single-file, zero-dependency footprint.
   value and child array of the parse tree is bump-allocated from it and freed
   with one `drop()` when the CLI exits.
 - **`Buf`** — growable byte buffer whose storage is the arena allocator
-  (`stdlib_datastack_realloc`), used by all four writers and by the
-  JSON/YAML/TOML/XML string unescaping; C+ RAII drops each local `Buf`
+  (`stdlib_datastack_realloc`), used by all writers, the expression
+  evaluator and the in-place patcher; C+ RAII drops each local `Buf`
   automatically on every return path, including parse errors.
 - **`YDoc`** — the YAML line table is a `vector<YLine, arena>`
   (`stdlib/ctl/vector.hp`) with `add()` / `at()` accessors instead of a
   hand-grown `realloc` array.
-- `Buf.take()`-style ownership transfer is gone: decoded strings are copied into
-  the arena with `doc_dup()`.
 - No `malloc`, `calloc`, `realloc` or `free` calls remain in `src/uq.cp`.
 
-## Formats and subsets
+## Usage
 
-| Format | Parsed | Written |
-| --- | --- | --- |
-| JSON | full RFC 8259 value grammar: objects, arrays, strings with `\uXXXX` + surrogate pairs, ints/floats/exponents, `true`/`false`/`null` | pretty (2-space indent) or `--compact` |
-| YAML | block mappings and sequences, arbitrary nesting, inline maps inside `- key: value` items, plain/quoted scalars (single & double), flow `[a, b]` / `{k: v}` of scalars, `#` comments, `---` / `...` markers | block style, quoting scalars that would otherwise be misread |
-| TOML | `key = value`, `[table]`, `[a.b]`, `[[array.of.tables]]`, dotted keys, basic / literal / multi-line strings, ints (dec/hex/oct/bin/underscores), floats, booleans, arrays (multi-line), inline tables, `#` comments | scalars first, then `[table]` sections, then `[[array]]` sections; strings escaped |
-| XML | elements, attributes, text, CDATA, comments, prolog, `<!DOCTYPE>`, entities (`&amp; &lt; &gt; &quot; &apos; &#…;`), self-closing tags, repeated sibling tags → arrays | elements from object keys, `@name` → attribute, `#text` → text; repeated keys → repeated elements |
+```
+uq [flags] [expression] [file]...
+```
 
-Mapping conventions worth knowing (they make cross-format conversion predictable):
+```sh
+# read
+uq '.services.web.image' compose.yaml
+
+# filter and recurse
+uq '.. | select(has("image")) | .image' k8s/*.yaml
+uq '.users[] | select(.age > 30) | .name' app.yaml
+
+# edit the file in place, only the affected lines change
+uq -i '.version = "2.0"' app.yaml
+uq -i '.image.tag = "2.0" | .args += "--debug"' values.yaml
+
+# convert
+uq -o json . app.yaml
+uq -o toml -I 0 '.db' app.yaml
+
+# merge
+uq '. * load("prod.yaml")' app.yaml
+uq '. *+ load("prod.yaml") | .tags' app.yaml
+
+# build a new document
+uq -n '.name = "new" | .ports = [80, 443]'
+
+# legacy commands are still available
+uq convert --from FMT --to FMT [FILE] [--indent N] [--compact]
+uq get PATH [FILE] [--from FMT] [--compact] [--raw]
+```
+
+Flags: `-i`/`--inplace`, `--reformat`, `-n`/`--null-input`, `-p`/`--input-format`
+(also `--from`), `-o`/`--output-format` (also `--to`), `-I`/`--indent N`,
+`-c`/`--compact`, `-r`/`--raw`/`--unwrap-scalar[=false]`, `-N`/`--no-doc`,
+`-0`/`--nul-output`, `-e`/`--exit-status`, `--expression`, `--from-file`,
+`--csv-separator`, `--help`, `--version`. When no file is given uq reads stdin;
+when the expression is omitted it prints the whole file. The input format is
+taken from the first file's extension (YAML for stdin), the output format
+defaults to the input format.
+
+## Expression language
+
+- Paths: `.`, `.a.b`, `."a.b"`, `.["a.b"]`, `.a*` wildcards, `.[0]`, `.[-1]`,
+  `.[1:3]` slices, `.[]` iteration, `..` recursive descent, `?` optional,
+  `parent`, `root`, `key`, `path`.
+- Pipes `|`, commas `,`, `select(pred)`, `has(k)`, `length`, `keys`, `type`,
+  `kind`, `tag`, `contains`, `any`/`all`, `any_c`/`all_c`.
+- Logic and math: `==`, `!=`, `<`, `<=`, `>`, `>=` (with `*` patterns in string
+  equality), `and`, `or`, `not`, `//`, `if/elif/then/else/end`, `+ - * / %`.
+- Assignments: `=`, `|=`, `+=`, `-=`, `*=`, parenthesised lvalues
+  `(.users[] | select(.name == "ben") | .admin) = true`, `del(...)`,
+  `setpath`, `delpaths`, `with(path; expr)`.
+- Lists and maps: `map`, `map_values`, `filter`, `sort`, `sort_by`, `unique`,
+  `unique_by`, `group_by`, `reverse`, `flatten`, `first`, `last`, `min`, `max`,
+  `add`, `limit`, `join`, `split`, `pick`, `omit`, `to_entries`, `from_entries`,
+  `with_entries`, `explode`.
+- Text: string interpolation `"\(expr)"`, `upcase`/`downcase`, `trim`,
+  `startswith`, `endswith`, `sub`, `test`, `to_string`, `to_number`.
+- Files and environment: `load("f.yaml")`, `load_str`, `strenv`, `env`,
+  `envsubst`, `di`/`document_index`, `fi`/`file_index`, `filename` (gap).
+- Variables: `expr as $x | body`.
+- YAML metadata: `line_comment`, `head_comment`, `anchor`, `alias`.
+
+## Formats
+
+| Format | Parsed | Written | `-i` exact edits |
+| --- | --- | --- | --- |
+| YAML | block maps/sequences (including indentless lists), flow `[]`/`{}`, comments, anchors/aliases (`&a`, `*a`, `<<: *a`), `---` multi-document | block style; comments, anchors and key order preserved | yes, byte-level patch of only the changed lines; flow-style append supported |
+| JSON / JSONC | RFC 8259 plus comments, trailing commas and multi-doc files | pretty or one-line (`-c`, `-I 0`) | yes (comments, trailing comma and spacing preserved) |
+| TOML | `[table]`, `[a.b]`, `[[array.of.tables]]`, dotted keys, strings, numbers, booleans, arrays (multiline), inline tables, comments | scalars, `[table]`, `[[array]]` | yes (scalar replace, array append, new key, key delete) |
+| INI | sections (nested `[a.b]`), `key = value` / `key: value`, `;`/`#` comments, backtick/quoted values | sections and keys, backtick-quoting when a value contains `;`/`#` | yes (value replace, key append, new section) |
+| CSV / TSV | header row → array of objects, quoted fields, auto-typed cells | array of maps or list of lists | whole file rewrite |
+| XML | elements, attributes (`@name`), text (`#text`), CDATA, comments, prolog, entities, self-closing tags | elements from object keys, `@name` attributes, `#text` text | whole file rewrite |
+
+Mapping conventions worth knowing:
 
 - **XML → tree**: an element becomes `{ "@attr": "...", "child": ..., "#text": "..." }`.
   An element with only text becomes that string; an empty element becomes `null`;
-  repeated sibling names become an array. Integers/floats/bools inside XML are strings.
-- **tree → XML**: object keys become child elements, keys starting with `@` become
-  attributes, `#text` becomes text content. A single-key root object uses that key
-  as the root element name; anything else is wrapped in `<root>`. Empty arrays
-  produce no element.
+  repeated sibling names become an array.
 - **TOML**: `null` has no TOML representation and is written as `""`; arrays of
   objects are written as `[[array]]` tables; a non-table top level is wrapped in
   a `value` key.
-- **YAML**: `null`, `~`, `true`, `false` and numeric-looking scalars are typed on
-  parse; strings that could be misread are double-quoted on output.
+- **INI**: all values are strings; nested maps become `[parent.child]` sections.
+- **CSV**: integers, floats, booleans and flow collections in cells are typed.
+
+## Exit codes
+
+| code | |
+|---|---|
+| 0 | all good |
+| 1 | something is wrong with the file or the expression, or `-e` found nothing |
+| 3 | uq can't do this yet (unsupported format or flag) |
+
+## Fidelity mapping
+
+Original: [kaumnen/uq](https://github.com/kaumnen/uq) (0.2.0). What was read from
+the original: `README.md`, `docs/{expressions,operators,formats,recipes}.md`,
+and `src/{main,args,print,help,save,split,fault}.blood`.
+
+| Original feature | Our implementation |
+| --- | --- |
+| `uq [flags] [expression] [file]...`, stdin / no-file defaults | same CLI shape in `uq_new_main`; legacy `convert`/`get` kept as aliases |
+| `-i` exact edits: only changed lines, preserves spacing/blank lines/comments/key order | `patch_document()` diffs old vs new trees using parser spans and patches bytes; verified by re-parsing; falls back to a whole-file rewrite only when needed. YAML, JSON/JSONC, TOML, INI |
+| `--reformat` with `-i` | supported (forces whole rewrite) |
+| `-p`/`-o` formats, `-I N`, `-r`, `-c`, `-N`, `-0`, `-e`, `-n` | supported; `--from`/`--to` accepted as aliases; `-c` compacts JSON and removes YAML sequence indent |
+| `--from-file`, `--expression`, `--csv-separator` | supported |
+| Paths `.a.b`, `."a.b"`, `.a*`, `.[0]`, `.[-1]`, `.[]`, `.[1:3]`, `..`, `?` | implemented in the expression parser/evaluator |
+| `|`, `,`, `select`, `has`, `del`, `map`, `map_values`, `with_entries`, `pick`, `omit`, `sort_by`, `group_by`, `unique`, `flatten`, `join`, `split`, `sub`, `test`, `length`, `keys`, `type`, `kind`, `tag` | implemented |
+| `=`, `|=`, `+=`, `-=`, `*=`, parenthesised lvalues, key creation on the way | implemented |
+| `*` recursive merge with flags `*+`, `*d`, `*n`, `*?`, `load("file")` | `node_merge` + `load`/`load_str`; merge works on maps/arrays per flag |
+| `//`, `if/elif/then/else/end`, `and`/`or`/`not`, comparisons, math, string interpolation | implemented |
+| `as $x`, `strenv`, `env`, `envsubst` | implemented (`ref $x` is not) |
+| YAML comments, anchors, aliases, `<<` merge keys, flow collections, multi-doc, `di` | implemented; comments are captured for rewriting and preserved exactly by `-i` |
+| JSON comments/trailing commas (JSONC), `-i` preserving them | implemented via `g_jsonc` parser mode and span patching |
+| INI read/write + exact edits | implemented |
+| CSV/TSV read + write | implemented (CSV writer for list of maps / list of lists) |
+| XML read/write | implemented using our `@attr`/`#text` convention (original uses `+@attr`/`+content`) |
+| exit codes 0 / 1 / 3 (`Bad`, `Unsupported`), `Error: ...` messages | implemented; unsupported formats/flags exit 3, errors exit 1; legacy usage errors still exit 2 |
+| `-e` exit 1 when no truthy results | implemented |
+
+Still not covered (honest gaps):
+
+- Formats not implemented: HCL/Terraform, Lua, properties, KYAML, base64/URI,
+  shell output (all exit 3 with `uq does not support ... yet`).
+- Flags not implemented: colours (`-C`/`-M`), `--front-matter`, `--split-exp`,
+  `eval-all`/`ea`, `--xml-*`, `--ini-*`, `--properties-*`, `--lua-*`,
+  `--security-*`, `--yaml-fix-merge-anchor-to-spec`, `--csv-auto-parse`,
+  `--header-preprocess`, `-P` style normalization (accepted, no-op), `mcp`
+  server and shell completion.
+- YAML: block scalars (`|`, `>`), multi-line flow collections, complex mapping
+  keys, `%YAML` directives; comments after the last key are not re-emitted on a
+  whole-file rewrite (they are preserved by `-i`).
+- Expressions: `ireduce`, `capture`, `match`, `pivot`, `array_to_map`,
+  `sort_keys`, `style` assignment (`... style = ""`), date/time functions
+  (`now`, `tz`, `format_datetime`, `with_dtf`, `from_unix`, `to_unix`),
+  `ref $x`, `load_xml`/`load_props`/`load_base64`, `system`, `eval`, `@format`
+  string filters, `...` keyed recursion.
+- XML edits are whole-file rewrites (no exact `-i`), and the XML attribute/text
+  key convention differs from the original (`@id` vs `+@id`).
+- `-i` with multiple YAML documents in one file falls back to a whole-file
+  rewrite.
+- TOML dates and binary numbers are not parsed (same as the original's
+  "not supported yet" list).
+- `-c` for YAML only affects sequences below a mapping key; it is not a full
+  flow-style printer.
 
 ## Build
 
@@ -69,52 +193,47 @@ powershell -File build.ps1   # Windows (pure stdio; see note in build.ps1)
 Requires the C+ compiler (`c+` 0.3.3-alpha) on PATH or at
 `~/.capy/work/cplus-sdk/bin/c+`.
 
-## Usage
-
-```sh
-uq convert --from FMT --to FMT [FILE] [--indent N] [--compact]
-uq get PATH [FILE] [--from FMT] [--compact] [--raw]
-uq --version | --help
-```
-
-- `FILE` may be omitted or `-` to read stdin. When `--from` is absent, the input
-  format is inferred from the file extension (`.json`, `.yaml`/`.yml`, `.toml`, `.xml`).
-- `--indent N` sets JSON indent (default 2); `--compact` writes one line.
-- `get PATH` prints the selected value as JSON (or `--to FMT`, or `--raw` for
-  strings/scalars without quotes). Path grammar: `key.key[0].key`, attribute keys
-  as `book[1].@id` for XML.
-- Parse errors report format, line and column and exit with code 1; usage errors
-  exit with code 2.
-
-Examples:
+## Examples
 
 ```console
-$ uq convert --from json --to yaml sample.json
-name: uq
-version: 0.1.0
+$ uq '.db.host' app.yaml
+localhost
+
+$ uq '.users[] | select(.age > 30) | .name' app.yaml
+ana
+
+$ uq '.users[].age |= . + 1 | .users' app.yaml
+- name: ana
+  age: 32
+  admin: true
+- name: ben
+  age: 26
+
+$ uq '. * load("prod.yaml") | del(.users)' app.yaml
+# the shop
+name: shop
+port: 80
 tags:
-  - cli
-  - parser
-  - converter
-users:
-  - name: ada
-    age: 36
-  - name: linus
-    age: 54
-    roles:
-      - dev
+  - prod
+db:
+  host: db.example.com
+  port: 5432
 
-$ uq get users[1].name sample.json --raw
-linus
+$ uq -i '.image.tag = "2.0" | .args += "--debug"' values.yaml
+$ cat values.yaml
+replicas:   1
 
-$ uq convert --from toml --to json config.toml --compact
-{"title":"uq demo","server":{"host":"127.0.0.1","port":8080,...}}
+image:
+    repository: shop
+    tag: "2.0"    # set by ci
 
-$ uq convert --from xml --to json doc.xml --compact
-{"@count":"2","book":[{"@id":"b1","@lang":"en","title":"Dune",...}]}
+resources: {}
+  # limits:
+  #   cpu: 100m
 
-$ echo '{"a": }' | uq convert --from json --to yaml -
-uq: parse error: json line 1, col 7: unexpected character '}'
+args:
+- serve
+- --debug
 ```
 
 ## Run in the browser (WebAssembly)
@@ -124,20 +243,20 @@ Built to `web/wasm/uq.wasm` by `web/build-wasm.sh` from this same source
 shim provides the in-memory file system, argv and stdout capture, so the real
 `main()` parses the command line exactly as the native binary does.
 
-Try it in `web/index.html`: `uq convert --from json --to yaml /demo.json`,
-`uq get targets[1] /demo.json --raw`, `uq convert --from yaml --to toml /config.yaml`.
-
 ## Tests
 
 ```sh
-python3 -m unittest tests/uq/test_uq.py -v
+python3 -m unittest tests/uq/test_uq.py tests/uq/test_fidelity.py -v
+# or: bash scripts/test-all.sh uq
 ```
 
-21 end-to-end tests: per-format parsing, per-format writing, JSON→YAML→JSON and
-JSON→TOML→JSON exact round-trips, JSON→XML→JSON structural round-trip, XML→XML
-stability, tricky scalar quoting, queries across all four formats, stdin and
-extension inference, unicode escapes, 15 malformed-input cases with line/column
-error assertions, and usage errors. Details in `tests/uq/README.md`.
+38 end-to-end tests: the original 21 cover per-format parsing, writing, round
+trips, tricky YAML quoting, `get` queries, stdin/extension inference, unicode
+escapes, malformed inputs and usage errors; 17 fidelity tests cover jq-style
+paths/pipes/`select`/`has`/`..`, assignments and `del`, merge + `load`,
+`-i` exact edits for YAML/JSONC/TOML/INI, YAML anchors and multi-doc, INI and
+CSV/TSV, JSONC reading, output flags, legacy commands and exit codes 1/3.
+Details in `tests/uq/README.md`.
 
 ## Benchmark
 
@@ -164,10 +283,10 @@ two `get` queries, TOML→JSON, XML→JSON, and a parse error.
 
 ```
 apps/uq/
-  src/uq.cp       four parsers, four writers, node tree, query engine, CLI
+  src/uq.cp       parsers, writers, expression engine, exact patcher, CLI
   build.sh, build.ps1
   README.md
-tests/uq/test_uq.py
+tests/uq/test_uq.py, test_fidelity.py
 benchmarks/uq/bench.py, results.md
 docs/screenshots/uq/session.png
 dist/uq-macos-arm64

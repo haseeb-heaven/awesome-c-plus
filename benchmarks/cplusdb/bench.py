@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Benchmark cplusdb: operation latency, log replay and a git CLI baseline.
+"""Benchmark cplusdb (BloodDB-compatible CLI): operation latency, log replay
+and a git CLI baseline.
 
 Usage:
     python3 benchmarks/cplusdb/bench.py [--records 200] [--write]
@@ -60,36 +61,32 @@ def main():
 
     tmp = Path(tempfile.mkdtemp(prefix="cplusdb-bench-"))
     cdb = str(tmp / "bench.cdb")
-    run([str(BIN), cdb, "init"])
+    run([str(BIN), "init", cdb])
 
-    # 1. stage N records, one CLI call each
-    set_times = []
+    # 1. put N text documents, one CLI call each (new process = open + replay + append)
+    put_times = []
     for i in range(n):
         t0 = time.perf_counter()
-        run([str(BIN), cdb, "set", f"record/{i:04d}", f"value {i}\nsecond line {i}"])
-        set_times.append(time.perf_counter() - t0)
+        run([str(BIN), "put", cdb, f"record/{i:04d}", f"value {i}\nsecond line {i}", "--type", "text"])
+        put_times.append(time.perf_counter() - t0)
 
-    # 2. commit N staged records (fresh process: includes replaying the log)
-    commit_times = []
-    for i in range(5):
-        run([str(BIN), cdb, "set", f"record/{i:04d}", f"value {i}\nsecond line {i} v{i + 2}"])
-        commit_times.append(timed([str(BIN), cdb, "commit", "-m", f"commit {i + 2}"]))
-    # also time the first commit of all N records (measured separately below)
+    # 2. read one key back (fresh process), snapshot creation
+    get_times = [timed([str(BIN), "get", cdb, "record/0000", "--raw"]) for _ in range(15)]
+    snap_times = [timed([str(BIN), "snapshot", cdb, "create", f"s{i}"]) for i in range(5)]
 
-    # 3. replay/open time: `log --oneline` over a 30-commit history
-    for c in range(30):
-        run([str(BIN), cdb, "set", "counter", str(c)])
-        run([str(BIN), cdb, "commit", "-m", f"counter {c}"])
-    log_times = [timed([str(BIN), cdb, "log", "--oneline"]) for _ in range(15)]
-    show_times = [timed([str(BIN), cdb, "show", "HEAD", "record/0000"]) for _ in range(15)]
+    # 3. open/replay time over an N-revision history
+    log_times = [timed([str(BIN), "log", cdb]) for _ in range(15)]
+    scan_times = [timed([str(BIN), "scan", cdb, "--keys"]) for _ in range(10)]
 
-    # 4. diff of a 500-line record
-    old = "\n".join(f"line {i} original" for i in range(500))
-    new = old.replace("line 250 original", "line 250 changed")
-    run([str(BIN), cdb, "set", "big.txt", old])
-    run([str(BIN), cdb, "commit", "-m", "big original"])
-    run([str(BIN), cdb, "set", "big.txt", new])
-    diff_times = [timed([str(BIN), cdb, "diff"]) for _ in range(7)]
+    # 4. diff between two snapshots of a 500-field JSON document (one field changed)
+    old = "{" + ",".join(f'"f{i}":{i}' for i in range(500)) + "}"
+    new = old.replace('"f250":250', '"f250":-1')
+    run([str(BIN), "put", cdb, "big", old])
+    run([str(BIN), "snapshot", cdb, "create", "big1"])
+    run([str(BIN), "put", cdb, "big", new])
+    run([str(BIN), "snapshot", cdb, "create", "big2"])
+    diff_times = [timed([str(BIN), "diff", cdb, "snapshot:big1", "snapshot:big2", "--values"])
+                  for _ in range(7)]
 
     # 5. same N-record workload with git, for a CLI baseline
     git_dir = tmp / "gitrepo"
@@ -118,16 +115,18 @@ def main():
             if p.is_file():
                 git_size += p.stat().st_size
 
-    s_set = stats(set_times)
-    s_commit = stats(commit_times)
+    s_put = stats(put_times)
+    s_get = stats(get_times)
+    s_snap = stats(snap_times)
     s_log = stats(log_times)
-    s_show = stats(show_times)
+    s_scan = stats(scan_times)
     s_diff = stats(diff_times)
     s_git_add = stats(git_times) if git_times else {"median_ms": 0.0}
+    s_git_log = stats(git_replay)
 
     lines = []
     lines.append("## cplusdb benchmark\n")
-    lines.append(f"- {n} records staged, 30-commit history, 500-line record diff")
+    lines.append(f"- {n} text records written, 500-field JSON record diff between snapshots")
     lines.append(f"- Host: {platform.machine()} / macOS {platform.mac_ver()[0]} / "
                  f"Python {platform.python_version()} / git {run(['git', '--version']).stdout.strip()}")
     if args.records != 200:
@@ -136,25 +135,26 @@ def main():
     lines.append("| Operation | median ms | mean ms | min ms |")
     lines.append("| --- | ---: | ---: | ---: |")
     rows = [
-        (f"`set` one record (new process, incl. startup)", s_set),
-        (f"`commit` (fresh process: replay log + snapshot)", s_commit),
-        ("`log --oneline` (open db + replay 36 commits)", s_log),
-        ("`show HEAD record/0000` (open + replay + blob read)", s_show),
-        ("`diff` of a 500-line record (1 line changed)", s_diff),
+        ("`put` one text record (new process: open, replay, append)", s_put),
+        ("`get <id> --raw` (new process: open + replay + read)", s_get),
+        ("`snapshot create` (new process)", s_snap),
+        ("`log` (open db + replay the whole history)", s_log),
+        ("`scan --keys` (open + list every live key)", s_scan),
+        ("`diff snapshot:a snapshot:b --values` (500-field JSON, 1 changed)", s_diff),
     ]
     if git_times:
         rows.append(("baseline: `git add` one file (new process)", s_git_add))
+        rows.append(("baseline: `git log --oneline` (new process)", s_git_log))
     for label, s in rows:
         lines.append(f"| {label} | {s['median_ms']:.2f} | {s['mean_ms']:.2f} | {s['min_ms']:.2f} |")
     lines.append("")
-    first_commit_note = "n/a"
-    lines.append(f"- Staging {n} records with cplusdb: {sum(set_times):.2f} s total "
-                 f"({sum(set_times) / n * 1000:.1f} ms/record).")
+    lines.append(f"- Writing {n} records with cplusdb: {sum(put_times):.2f} s total "
+                 f"({sum(put_times) / n * 1000:.1f} ms/record).")
     if git_times:
         lines.append(f"- Same {n} files with git: {sum(git_times):.2f} s total "
                      f"({sum(git_times) / n * 1000:.1f} ms/file); first commit "
-                     f"{git_commit * 1000:.1f} ms vs cplusdb commit {s_commit['median_ms']:.1f} ms.")
-    lines.append(f"- Database file after the run: {cdb_size} bytes for {n + 35} blobs/commits; "
+                     f"{git_commit * 1000:.1f} ms vs cplusdb `snapshot create` {s_snap['median_ms']:.1f} ms.")
+    lines.append(f"- Database file after the run: {cdb_size} bytes for {n + 1} live documents + history; "
                  f"the git repository `.git` is {git_size} bytes.")
     lines.append("")
     out = "\n".join(lines)

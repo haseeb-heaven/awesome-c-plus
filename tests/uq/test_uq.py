@@ -124,7 +124,7 @@ class UqTests(unittest.TestCase):
 
     # ------------------------------------------------------------------
     def test_version_and_help(self):
-        self.assertIn("uq 0.1.0", self.run_uq("--version").stdout)
+        self.assertIn("uq 0.2.0", self.run_uq("--version").stdout)
         help_text = self.run_uq("--help").stdout
         self.assertIn("convert", help_text)
         self.assertIn("get", help_text)
@@ -330,11 +330,11 @@ class UqTests(unittest.TestCase):
         p = self.run_uq("convert", "--from", "json", "-", stdin="{}", check=False)
         self.assertEqual(p.returncode, 2)
         self.assertIn("requires --to", p.stderr)
-        p = self.run_uq("convert", "--from", "json", "--to", "ini", "-", stdin="{}", check=False)
+        p = self.run_uq("convert", "--from", "json", "--to", "cbor", "-", stdin="{}", check=False)
         self.assertEqual(p.returncode, 2)
         self.assertIn("unknown format", p.stderr)
         p = self.run_uq("frobnicate", check=False)
-        self.assertEqual(p.returncode, 2)
+        self.assertEqual(p.returncode, 1)
         p = self.run_uq(check=False)
         self.assertEqual(p.returncode, 2)
         p = self.run_uq("convert", "--to", "json", "/nonexistent/file.json", check=False)

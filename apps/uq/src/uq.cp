@@ -23,6 +23,8 @@
 #include <stdarg.h>
 #include <ctype.h>
 #include <errno.h>
+#include <regex.h>
+#include <sys/stat.h>
 #include "cplus/cplus.h"
 #include "stdlib/arena.hp"
 /* Vector element type declared before the CTL include: the compiler emits the
@@ -31,17 +33,25 @@ typedef struct {
     int indent;
     int line_no;
     char *text; /* trimmed content, no comment */
+    long long line_start;
+    long long line_next;
+    long long content_start;
+    long long content_end;
+    char *comment; /* inline comment including '#', or NULL */
+    char *head;    /* raw comment/blank lines before this line, or NULL */
 } YLine;
 
 #include "stdlib/ctl/vector.hp"
 
-#define UQ_VERSION "0.1.0"
+#define UQ_VERSION "0.2.0"
 
 /* ------------------------------------------------------------------ */
 /* Error state                                                         */
 /* ------------------------------------------------------------------ */
 
 static char g_err[512];
+static int g_jsonc = 0; /* allow JSON comments and trailing commas */
+static int g_yaml_compact_seq = 0;
 
 static void set_err(const char *fmt, ...) {
     va_list ap;
@@ -209,7 +219,7 @@ static void utf8_append(Buf *b, uint32_t cp) {
 /* Node tree                                                           */
 /* ------------------------------------------------------------------ */
 
-typedef enum { N_NULL, N_BOOL, N_INT, N_FLOAT, N_STR, N_ARR, N_OBJ } NType;
+typedef enum { N_NULL, N_BOOL, N_INT, N_FLOAT, N_STR, N_ARR, N_OBJ, N_ALIAS } NType;
 
 typedef struct Node {
     NType type;
@@ -222,6 +232,23 @@ typedef struct Node {
     struct Node *inline_items[4];
     int count;
     int cap;
+
+    /* YAML presentation: anchors, aliases, comments and style hints. */
+    char *anchor;
+    char *alias;
+    char *line_comment;
+    char *head_comment;
+    struct Node *target;
+    int is_key_node;
+    int style;            /* 0 plain/default, 1 double-quoted, 2 single-quoted, 3 flow */
+
+    /* Source spans in bytes, filled by the parsers for exact in-place edits. */
+    long long v_start;    /* start of the value token */
+    long long v_end;      /* end of the value token */
+    long long m_start;    /* start of the member (key or sequence dash) */
+    long long m_end;      /* end of the member value */
+    long long block_end;  /* for containers: offset just past the last line */
+    int indent;           /* member indentation in spaces */
 } Node;
 
 /* Nodes, strings and child arrays all live in the Doc arena. */
@@ -366,6 +393,78 @@ static void node_add_repeatable(Node *obj, const char *key, Node *val) {
     node_add(ex, val);
 }
 
+/* Follow YAML aliases to the node they stand for. */
+static CPLUS_NULLABLE Node *node_deref(Node *n) {
+    int guard = 0;
+    while (n != (Node *)0 && n->type == N_ALIAS && n->target != (Node *)0 && guard < 64) {
+        n = n->target;
+        guard++;
+    }
+    return n;
+}
+
+static Node *node_clone(Node *n) {
+    if (n == (Node *)0) return node_null();
+    n = node_deref(n);
+    if (n == (Node *)0) return node_null();
+    Node *c;
+    switch (n->type) {
+    case N_NULL: c = node_null(); break;
+    case N_BOOL: c = node_bool(n->bval); break;
+    case N_INT: c = node_int(n->ival); break;
+    case N_FLOAT: c = node_float(n->fval); break;
+    case N_STR: c = node_strn(n->sval == (char *)0 ? "" : n->sval, n->sval == (char *)0 ? 0u : strlen(n->sval)); break;
+    case N_ALIAS: c = node_null(); break;
+    case N_ARR:
+        c = node_new(N_ARR);
+        for (int i = 0; i < n->count; i++) node_add(c, node_clone(n->items[i]));
+        break;
+    default:
+        c = node_new(N_OBJ);
+        for (int i = 0; i < n->count; i++) {
+            Node *ch = node_clone(n->items[i]);
+            node_set(c, n->items[i]->key == (char *)0 ? "" : n->items[i]->key, ch);
+        }
+        break;
+    }
+    c->style = n->style;
+    c->key = n->key;
+    c->anchor = n->anchor;
+    c->alias = n->alias;
+    c->line_comment = n->line_comment;
+    c->head_comment = n->head_comment;
+    c->v_start = n->v_start;
+    c->v_end = n->v_end;
+    c->m_start = n->m_start;
+    c->m_end = n->m_end;
+    c->block_end = n->block_end;
+    c->indent = n->indent;
+    return c;
+}
+
+static void node_clear_notes(Node *n) {
+    if (n == (Node *)0) return;
+    n->head_comment = (char *)0;
+    n->line_comment = (char *)0;
+    n->anchor = (char *)0;
+    n->alias = (char *)0;
+    for (int i = 0; i < n->count; i++) node_clear_notes(n->items[i]);
+}
+
+static Node *node_plain_clone(Node *n) {
+    Node *c = node_clone(n);
+    node_clear_notes(c);
+    return c;
+}
+
+static int node_truthy(Node *n) {
+    n = node_deref(n);
+    if (n == (Node *)0) return 0;
+    if (n->type == N_NULL) return 0;
+    if (n->type == N_BOOL) return n->bval;
+    return 1;
+}
+
 /* ------------------------------------------------------------------ */
 /* JSON parser                                                         */
 /* ------------------------------------------------------------------ */
@@ -405,10 +504,26 @@ static int src_next(Src *p) {
 }
 
 static void src_ws(Src *p) {
-    while (p->pos < p->len) {
-        int c = src_peek(p);
-        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') src_next(p);
-        else break;
+    for (;;) {
+        while (p->pos < p->len) {
+            int c = src_peek(p);
+            if (c == ' ' || c == '\t' || c == '\n' || c == '\r') src_next(p);
+            else break;
+        }
+        if (!g_jsonc || p->pos + 1 >= p->len) break;
+        if (p->s[p->pos] == '/' && p->s[p->pos + 1] == '/') {
+            while (p->pos < p->len && p->s[p->pos] != '\n') src_next(p);
+            continue;
+        }
+        if (p->s[p->pos] == '/' && p->s[p->pos + 1] == '*') {
+            src_next(p);
+            src_next(p);
+            while (p->pos + 1 < p->len && !(p->s[p->pos] == '*' && p->s[p->pos + 1] == '/')) src_next(p);
+            if (p->pos + 1 < p->len) src_next(p);
+            if (p->pos < p->len) src_next(p);
+            continue;
+        }
+        break;
     }
 }
 
@@ -506,7 +621,7 @@ static CPLUS_NULLABLE char *jp_string(Src *p) {
     return doc_dup(b.cstr(), b.size());
 }
 
-static CPLUS_NULLABLE Node *jp_value(Src *p, int depth) {
+static CPLUS_NULLABLE Node *jp_value_inner(Src *p, int depth) {
     if (depth > 256) {
         set_err("json: nesting too deep");
         return (Node *)0;
@@ -520,13 +635,16 @@ static CPLUS_NULLABLE Node *jp_value(Src *p, int depth) {
     if (c == '{') {
         src_next(p);
         Node *obj = node_new(N_OBJ);
+        obj->v_start = (long long)p->pos - 1;
         src_ws(p);
         if (src_peek(p) == '}') {
             src_next(p);
+            obj->block_end = (long long)p->pos;
             return obj;
         }
         for (;;) {
             src_ws(p);
+            long long kstart = (long long)p->pos;
             char *key = jp_string(p);
             if (key == (char *)0) return (Node *)0;
             src_ws(p);
@@ -538,6 +656,8 @@ static CPLUS_NULLABLE Node *jp_value(Src *p, int depth) {
             Node *val = jp_value(p, depth + 1);
             if (val == (Node *)0) return (Node *)0;
             val->key = key;
+            val->m_start = kstart;
+            val->m_end = val->v_end;
             node_add(obj, val);
             src_ws(p);
             int d = src_peek(p);
@@ -545,6 +665,11 @@ static CPLUS_NULLABLE Node *jp_value(Src *p, int depth) {
                 src_next(p);
                 src_ws(p);
                 if (src_peek(p) == '}') {
+                    if (g_jsonc) {
+                        src_next(p);
+                        obj->block_end = (long long)p->pos;
+                        return obj;
+                    }
                     set_err("json line %d, col %d: trailing comma in object", p->line, p->col);
                     return (Node *)0;
                 }
@@ -552,6 +677,7 @@ static CPLUS_NULLABLE Node *jp_value(Src *p, int depth) {
             }
             if (d == '}') {
                 src_next(p);
+                obj->block_end = (long long)p->pos;
                 return obj;
             }
             set_err("json line %d, col %d: expected ',' or '}' in object", p->line, p->col);
@@ -561,14 +687,18 @@ static CPLUS_NULLABLE Node *jp_value(Src *p, int depth) {
     if (c == '[') {
         src_next(p);
         Node *arr = node_new(N_ARR);
+        arr->v_start = (long long)p->pos - 1;
         src_ws(p);
         if (src_peek(p) == ']') {
             src_next(p);
+            arr->block_end = (long long)p->pos;
             return arr;
         }
         for (;;) {
             Node *val = jp_value(p, depth + 1);
             if (val == (Node *)0) return (Node *)0;
+            val->m_start = val->v_start;
+            val->m_end = val->v_end;
             node_add(arr, val);
             src_ws(p);
             int d = src_peek(p);
@@ -576,6 +706,11 @@ static CPLUS_NULLABLE Node *jp_value(Src *p, int depth) {
                 src_next(p);
                 src_ws(p);
                 if (src_peek(p) == ']') {
+                    if (g_jsonc) {
+                        src_next(p);
+                        arr->block_end = (long long)p->pos;
+                        return arr;
+                    }
                     set_err("json line %d, col %d: trailing comma in array", p->line, p->col);
                     return (Node *)0;
                 }
@@ -583,6 +718,7 @@ static CPLUS_NULLABLE Node *jp_value(Src *p, int depth) {
             }
             if (d == ']') {
                 src_next(p);
+                arr->block_end = (long long)p->pos;
                 return arr;
             }
             set_err("json line %d, col %d: expected ',' or ']' in array", p->line, p->col);
@@ -666,6 +802,18 @@ static CPLUS_NULLABLE Node *jp_value(Src *p, int depth) {
     return (Node *)0;
 }
 
+static CPLUS_NULLABLE Node *jp_value(Src *p, int depth) {
+    src_ws(p);
+    long long start = (long long)p->pos;
+    Node *n = jp_value_inner(p, depth);
+    if (n != (Node *)0) {
+        n->v_start = start;
+        n->v_end = (long long)p->pos;
+        if (n->type != N_OBJ && n->type != N_ARR) n->block_end = n->v_end;
+    }
+    return n;
+}
+
 static CPLUS_NULLABLE Node *json_parse(const char *src, size_t len) {
     Src p = src_new(src, len);
     Node *root = jp_value(&p, 0);
@@ -745,6 +893,9 @@ static void json_write(Node *n, Buf *b, int indent, int level, int compact) {
         }
         b->append_ch(']');
         break;
+    case N_ALIAS:
+        json_write(node_deref(n), b, indent, level, compact);
+        break;
     case N_OBJ:
         if (n->count == 0) {
             b->append("{}");
@@ -794,11 +945,18 @@ class YDoc {
         return this->lines.at((size_t)i);
     }
 
-    void add(int indent, int line_no, const char *text, size_t len) {
+    void add(int indent, int line_no, const char *text, size_t len, long long line_start, long long line_next,
+             long long content_start, long long content_end, const char *comment, const char *head) {
         YLine yl;
         yl.indent = indent;
         yl.line_no = line_no;
         yl.text = doc_dup(text, len);
+        yl.line_start = line_start;
+        yl.line_next = line_next;
+        yl.content_start = content_start;
+        yl.content_end = content_end;
+        yl.comment = (comment == (const char *)0) ? (char *)0 : doc_dup_str(comment);
+        yl.head = (head == (const char *)0) ? (char *)0 : doc_dup_str(head);
         this->lines.push(yl);
     }
 };
@@ -979,8 +1137,124 @@ static void yaml_key(char *dst, size_t cap, const char *s, size_t len) {
 
 static CPLUS_NULLABLE Node *yaml_parse_node(YDoc *d, int *idx, int indent);
 
+typedef struct { char *name; Node *node; } YAnchor;
+typedef struct { YAnchor *items; int count; int cap; } YAnchors;
+static YAnchors g_yanchors;
+
+static void yanchors_reset(void) {
+    g_yanchors.items = (YAnchor *)0;
+    g_yanchors.count = 0;
+    g_yanchors.cap = 0;
+}
+
+static void yanchors_put(const char *name, Node *n) {
+    for (int i = 0; i < g_yanchors.count; i++) {
+        if (strcmp(g_yanchors.items[i].name, name) == 0) {
+            g_yanchors.items[i].node = n;
+            return;
+        }
+    }
+    if (g_yanchors.count == g_yanchors.cap) {
+        int ncap = g_yanchors.cap == 0 ? 8 : g_yanchors.cap * 2;
+        YAnchor *ni = (YAnchor *)doc_alloc((size_t)ncap * sizeof(YAnchor));
+        for (int i = 0; i < g_yanchors.count; i++) ni[i] = g_yanchors.items[i];
+        g_yanchors.items = ni;
+        g_yanchors.cap = ncap;
+    }
+    g_yanchors.items[g_yanchors.count].name = doc_dup_str(name);
+    g_yanchors.items[g_yanchors.count].node = n;
+    g_yanchors.count++;
+}
+
+static CPLUS_NULLABLE Node *yanchors_get(const char *name) {
+    for (int i = 0; i < g_yanchors.count; i++) {
+        if (strcmp(g_yanchors.items[i].name, name) == 0) return g_yanchors.items[i].node;
+    }
+    return (Node *)0;
+}
+
+static void yaml_collect_anchors(Node *n) {
+    if (n == (Node *)0) return;
+    if (n->anchor != (char *)0) yanchors_put(n->anchor, n);
+    for (int i = 0; i < n->count; i++) yaml_collect_anchors(n->items[i]);
+}
+
+static int yaml_obj_has(Node *obj, const char *key) {
+    return node_get(obj, key) != (Node *)0;
+}
+
+/* Resolve aliases and apply `<<: *anchor` merge keys (explicit keys win). */
+static void yaml_resolve_aliases(Node *n) {
+    if (n == (Node *)0) return;
+    if (n->type == N_ALIAS && n->alias != (char *)0) {
+        n->target = yanchors_get(n->alias);
+        return;
+    }
+    if (n->type == N_OBJ) {
+        for (int i = 0; i < n->count; i++) {
+            Node *m = n->items[i];
+            if (m->key != (char *)0 && strcmp(m->key, "<<") == 0) {
+                Node *src = m;
+                if (src->type == N_ALIAS && src->alias != (char *)0) src = yanchors_get(src->alias);
+                else if (src->type == N_ARR) {
+                    /* list of merged maps: applied in order */
+                    for (int k = 0; k < src->count; k++) {
+                        Node *sm = src->items[k];
+                        if (sm->type == N_ALIAS && sm->alias != (char *)0) sm = yanchors_get(sm->alias);
+                        if (sm != (Node *)0 && sm->type == N_OBJ) {
+                            for (int j = 0; j < sm->count; j++) {
+                                Node *c = sm->items[j];
+                                if (c->key != (char *)0 && !yaml_obj_has(n, c->key)) {
+                                    Node *cp = node_clone(c);
+                                    node_set(n, c->key, cp);
+                                }
+                            }
+                        }
+                    }
+                    /* remove the << member */
+                    for (int a = i; a + 1 < n->count; a++) n->items[a] = n->items[a + 1];
+                    n->count--;
+                    i--;
+                    continue;
+                }
+                if (src != (Node *)0 && src->type == N_OBJ) {
+                    Node *copy = node_clone(src);
+                    for (int j = 0; j < copy->count; j++) {
+                        Node *c = copy->items[j];
+                        if (c->key != (char *)0 && !yaml_obj_has(n, c->key)) {
+                            char *savek = c->key;
+                            Node *cp = node_clone(c);
+                            cp->key = savek;
+                            /* put merged members at the end; explicit keys were added after << in the file */
+                            node_add(n, cp);
+                        }
+                    }
+                }
+                /* drop the << entry */
+                for (int a = i; a + 1 < n->count; a++) n->items[a] = n->items[a + 1];
+                n->count--;
+                i--;
+                continue;
+            }
+            yaml_resolve_aliases(m);
+        }
+        return;
+    }
+    for (int i = 0; i < n->count; i++) yaml_resolve_aliases(n->items[i]);
+}
+
+static size_t yaml_anchor_name(const char *s, size_t len, size_t pos, char **out) {
+    size_t i = pos + 1;
+    while (i < len && s[i] != ' ' && s[i] != '\t' && s[i] != ',') i++;
+    *out = doc_dup(s + pos + 1, i - pos - 1);
+    while (i < len && (s[i] == ' ' || s[i] == '\t')) i++;
+    return i;
+}
+
 /* Parse map entries at exactly `indent` into obj. */
 static int yaml_parse_map_into(YDoc *d, int *idx, int indent, Node *obj) {
+    const char *src = g_doc == (Doc *)0 ? "" : "";
+    (void)src;
     int nlines = d->count();
     while (*idx < nlines) {
         YLine yl = d->at(*idx);
@@ -1004,17 +1278,57 @@ static int yaml_parse_map_into(YDoc *d, int *idx, int indent, Node *obj) {
         const char *rest = yl.text + colon + 1;
         while (*rest == ' ' || *rest == '\t') rest++;
         size_t rlen = strlen(rest);
+        long long vstart = yl.content_start + colon + 1 + (long long)(rest - (yl.text + colon + 1));
+        CPLUS_NULLABLE char *anch = nullptr;
+        if (rlen > 0 && rest[0] == '&') {
+            size_t after = yaml_anchor_name(rest, rlen, 0, &anch);
+            rest += after;
+            rlen -= after;
+            vstart += (long long)after;
+        }
         Node *val;
         (*idx)++;
         if (rlen > 0) {
-            val = yaml_scalar(rest, rlen);
-        } else if (*idx < nlines && d->at(*idx).indent > indent) {
+            if (rest[0] == '*') {
+                CPLUS_NULLABLE char *an = nullptr;
+                yaml_anchor_name(rest, rlen, 0, &an);
+                val = node_new(N_ALIAS);
+                val->alias = an;
+                val->v_start = vstart;
+                val->v_end = yl.content_end;
+            } else {
+                if ((rest[0] == '[' && rest[rlen - 1] != ']') || (rest[0] == '{' && rest[rlen - 1] != '}')) {
+                    set_err("yaml line %d: unterminated flow collection", yl.line_no);
+                    return -1;
+                }
+                val = yaml_scalar(rest, rlen);
+                val->v_start = vstart;
+                val->v_end = yl.content_end;
+                if (rest[0] == '[' || rest[0] == '{') val->style = 3;
+            }
+        } else if (*idx < nlines && (d->at(*idx).indent > indent ||
+                   (d->at(*idx).indent == indent && d->at(*idx).text[0] == '-' && (d->at(*idx).text[1] == ' ' || d->at(*idx).text[1] == 0)))) {
             val = yaml_parse_node(d, idx, d->at(*idx).indent);
             if (val == (Node *)0) return -1;
+            val->v_start = vstart;
+            val->v_end = yl.content_end;
+            val->block_end = d->at(*idx - 1).line_next;
         } else {
             val = node_null();
+            val->v_start = vstart;
+            val->v_end = yl.content_end;
         }
-        node_set(obj, key, val);
+        val->key = doc_dup_str(key);
+        if (anch != (char *)0) val->anchor = anch;
+        val->m_start = yl.line_start;
+        val->m_end = (val->block_end > 0 ? val->block_end : yl.content_end);
+        val->indent = yl.indent;
+        val->line_comment = yl.comment;
+        val->head_comment = yl.head;
+        if (val->type != N_ARR && val->type != N_OBJ) {
+            /* keep the comment attached even for scalars */
+        }
+        node_add(obj, val);
     }
     return 0;
 }
@@ -1031,6 +1345,7 @@ static CPLUS_NULLABLE Node *yaml_parse_node(YDoc *d, int *idx, int indent) {
     /* sequence? */
     if (yl.text[0] == '-' && (yl.text[1] == ' ' || yl.text[1] == 0)) {
         Node *arr = node_new(N_ARR);
+        arr->indent = yl.indent;
         while (*idx < nlines) {
             YLine cur = d->at(*idx);
             if (cur.indent < indent) break;
@@ -1042,7 +1357,16 @@ static CPLUS_NULLABLE Node *yaml_parse_node(YDoc *d, int *idx, int indent) {
             const char *rest = cur.text + 1;
             while (*rest == ' ' || *rest == '\t') rest++;
             size_t rlen = strlen(rest);
-            int item_col = (int)(rest - cur.text); /* column of content in the original indentation */
+            int item_col = (int)(rest - cur.text);
+            long long item_vstart = cur.content_start + item_col;
+            CPLUS_NULLABLE char *anch = nullptr;
+            if (rlen > 0 && rest[0] == '&') {
+                size_t after = yaml_anchor_name(rest, rlen, 0, &anch);
+                rest += after;
+                rlen -= after;
+                item_vstart += (long long)after;
+            }
+            int first_line = *idx;
             (*idx)++;
             Node *item;
             if (rlen == 0) {
@@ -1052,6 +1376,8 @@ static CPLUS_NULLABLE Node *yaml_parse_node(YDoc *d, int *idx, int indent) {
                 } else {
                     item = node_null();
                 }
+                item->v_start = item_vstart;
+                item->v_end = cur.content_end;
             } else {
                 int colon = yaml_find_colon(rest, rlen);
                 if (colon >= 0 && rest[0] != '[' && rest[0] != '{' && rest[0] != '"' && rest[0] != '\'') {
@@ -1062,49 +1388,91 @@ static CPLUS_NULLABLE Node *yaml_parse_node(YDoc *d, int *idx, int indent) {
                     const char *v = rest + colon + 1;
                     while (*v == ' ' || *v == '\t') v++;
                     size_t vlen = strlen(v);
+                    long long vs = item_vstart + colon + 1 + (long long)(v - (rest + colon + 1));
                     Node *val;
                     if (vlen > 0) {
                         val = yaml_scalar(v, vlen);
+                        val->v_start = vs;
+                        val->v_end = cur.content_end;
                     } else if (*idx < nlines && d->at(*idx).indent > indent + 1) {
                         val = yaml_parse_node(d, idx, d->at(*idx).indent);
                         if (val == (Node *)0) return (Node *)0;
+                        val->v_start = vs;
+                        val->v_end = cur.content_end;
+                        val->block_end = d->at(*idx - 1).line_next;
                     } else {
                         val = node_null();
+                        val->v_start = vs;
+                        val->v_end = cur.content_end;
                     }
-                    node_set(item, key, val);
+                    val->key = doc_dup_str(key);
+                    val->m_start = cur.line_start;
+                    val->m_end = (val->block_end > 0 ? val->block_end : cur.content_end);
+                    val->indent = (int)(v - cur.text);
+                    if (val->type != N_ARR && val->type != N_OBJ) {
+                        val->line_comment = cur.comment;
+                        val->head_comment = cur.head;
+                    }
+                    node_add(item, val);
                     /* continuation lines of this map are indented to the key column */
                     if (*idx < nlines && d->at(*idx).indent > indent) {
                         int cont = d->at(*idx).indent;
                         if (cont >= indent + item_col && yaml_parse_map_into(d, idx, cont, item) != 0)
                             return (Node *)0;
                     }
+                } else if (rest[0] == '*') {
+                    CPLUS_NULLABLE char *an = nullptr;
+                    yaml_anchor_name(rest, rlen, 0, &an);
+                    item = node_new(N_ALIAS);
+                    item->alias = an;
+                    item->v_start = item_vstart;
+                    item->v_end = cur.content_end;
                 } else {
                     item = yaml_scalar(rest, rlen);
+                    item->v_start = item_vstart;
+                    item->v_end = cur.content_end;
+                    if (rest[0] == '[' || rest[0] == '{') item->style = 3;
                 }
             }
+            if (anch != (char *)0) item->anchor = anch;
+            item->m_start = cur.line_start;
+            item->m_end = d->at(*idx - 1).line_next;
+            (void)first_line;
+            if (item->type == N_ARR || item->type == N_OBJ) {
+                item->block_end = d->at(*idx - 1).line_next;
+                item->m_end = item->block_end;
+                if (item->type == N_OBJ) item->indent = cur.indent;
+            }
+            if (item->line_comment == (char *)0) item->line_comment = cur.comment;
+            if (item->head_comment == (char *)0) item->head_comment = cur.head;
             node_add(arr, item);
         }
+        if (*idx > 0) arr->block_end = d->at(*idx - 1).line_next;
         return arr;
     }
     /* map */
     Node *obj = node_new(N_OBJ);
+    obj->indent = indent;
     if (yaml_parse_map_into(d, idx, indent, obj) != 0) return (Node *)0;
+    if (*idx > 0) obj->block_end = d->at(*idx - 1).line_next;
     return obj;
 }
 
-static CPLUS_NULLABLE Node *yaml_parse(const char *src, size_t len) {
+static CPLUS_NULLABLE Node *yaml_parse_range(const char *src, size_t len, size_t from, size_t to) {
     YDoc d = YDoc();
-    size_t pos = 0;
+    size_t pos = from;
     int line_no = 0;
-    int doc_started = 0;
-    while (pos < len) {
+    Buf head = Buf();
+    while (pos < to) {
         size_t ls = pos;
-        while (pos < len && src[pos] != '\n') pos++;
+        while (pos < to && src[pos] != '\n') pos++;
         size_t le = pos;
-        if (pos < len) pos++;
+        if (pos < to) pos++;
+        size_t line_next = pos;
         line_no++;
-        if (le > ls && src[le - 1] == '\r') le--;
-        size_t cut = yaml_strip_comment(src + ls, le - ls);
+        size_t lce = le;
+        if (lce > ls && src[lce - 1] == '\r') lce--;
+        size_t cut = yaml_strip_comment(src + ls, lce - ls);
         size_t end = ls + cut;
         while (end > ls && (src[end - 1] == ' ' || src[end - 1] == '\t')) end--;
         int indent = 0;
@@ -1114,33 +1482,123 @@ static CPLUS_NULLABLE Node *yaml_parse(const char *src, size_t len) {
             set_err("yaml line %d: tabs are not allowed for indentation", line_no);
             return (Node *)0;
         }
-        if (i >= end) continue;
-        size_t text_len = end - i;
-        if (text_len == 3 && strncmp(src + i, "---", 3) == 0) {
-            if (doc_started && d.count() > 0) {
-                set_err("yaml line %d: multiple documents are not supported", line_no);
-                return (Node *)0;
-            }
-            doc_started = 1;
+        if (i >= end) {
+            /* blank or comment-only line: keep it as a head comment */
+            head.append_n(src + ls, line_next - ls);
             continue;
         }
+        size_t text_len = end - i;
+        if (text_len == 3 && strncmp(src + i, "---", 3) == 0) continue;
         if (text_len == 3 && strncmp(src + i, "...", 3) == 0) continue;
-        doc_started = 1;
-        d.add(indent, line_no, src + i, text_len);
+        CPLUS_NULLABLE char *comment = nullptr;
+        if (cut < lce - ls) {
+            const char *cp = src + ls + cut;
+            size_t cl = lce - (ls + cut);
+            while (cl > 0 && (cp[0] == ' ' || cp[0] == '\t')) { cp++; cl--; }
+            comment = doc_dup(cp, cl);
+        }
+        d.add(indent, line_no, src + i, text_len, (long long)ls, (long long)line_next,
+              (long long)i, (long long)end, comment, head.size() > 0 ? head.cstr() : (char *)0);
+        head.reset();
     }
     if (d.count() == 0) {
-        set_err("yaml: empty document");
+        d.drop();
         return (Node *)0;
     }
     int idx = 0;
     Node *root = yaml_parse_node(&d, &idx, d.at(0).indent);
-    if (root == (Node *)0) return (Node *)0;
+    if (root == (Node *)0) { d.drop(); return (Node *)0; }
     if (idx != d.count()) {
         set_err("yaml line %d: trailing content", d.at(idx).line_no);
+        d.drop();
         return (Node *)0;
     }
+    if (root->block_end == 0) root->block_end = d.at(d.count() - 1).line_next;
+    root->v_start = 0;
+    root->v_end = d.at(0).content_start;
     d.drop();
+    yanchors_reset();
+    yaml_collect_anchors(root);
+    yaml_resolve_aliases(root);
     return root;
+}
+
+typedef struct { CPLUS_NULLABLE Node **items; int count; } NodeList;
+
+/* Split a YAML source into `---` separated documents and parse each. */
+static NodeList yaml_parse_docs(const char *src, size_t len) {
+    NodeList out;
+    out.items = nullptr;
+    out.count = 0;
+    int cap = 0;
+    size_t doc_start = 0;
+    size_t pos = 0;
+    int have_any = 0;
+    CPLUS_NULLABLE Node **list = nullptr;
+    int list_n = 0;
+    while (pos <= len) {
+        size_t ls = pos;
+        while (pos < len && src[pos] != '\n') pos++;
+        size_t le = pos;
+        size_t line_next = pos < len ? pos + 1 : pos;
+        size_t lce = le;
+        if (lce > ls && src[lce - 1] == '\r') lce--;
+        int is_marker = 0;
+        size_t t = ls;
+        while (t < lce && (src[t] == ' ' || src[t] == '\t')) t++;
+        if (lce - t >= 3 && strncmp(src + t, "---", 3) == 0 && (t == ls || t - ls == 0)) {
+            size_t u = t + 3;
+            while (u < lce && (src[u] == ' ' || src[u] == '\t')) u++;
+            if (u == lce || src[u] == '#') is_marker = 1;
+        }
+        if (is_marker) {
+            if (ls > doc_start || have_any) {
+                Node *r = yaml_parse_range(src, len, doc_start, ls);
+                if (r == (Node *)0 && g_err[0] != 0) { out.count = -1; return out; }
+                if (r != (Node *)0) {
+                    if (list_n == cap) {
+                        int ncap = cap == 0 ? 4 : cap * 2;
+                        Node **ni = (Node **)doc_alloc((size_t)ncap * sizeof(Node *));
+                        for (int i = 0; i < list_n; i++) ni[i] = list[i];
+                        list = ni;
+                        cap = ncap;
+                    }
+                    list[list_n++] = r;
+                }
+            }
+            doc_start = line_next;
+            have_any = 1;
+        }
+        if (pos >= len) break;
+        pos = line_next;
+    }
+    if (doc_start < len || list_n == 0) {
+        Node *r = yaml_parse_range(src, len, doc_start, len);
+        if (r == (Node *)0 && g_err[0] != 0) { out.count = -1; return out; }
+        if (r != (Node *)0) {
+            if (list_n == cap) {
+                int ncap = cap == 0 ? 4 : cap * 2;
+                Node **ni = (Node **)doc_alloc((size_t)ncap * sizeof(Node *));
+                for (int i = 0; i < list_n; i++) ni[i] = list[i];
+                list = ni;
+                cap = ncap;
+            }
+            list[list_n++] = r;
+        }
+    }
+    out.items = list;
+    out.count = list_n;
+    return out;
+}
+
+static CPLUS_NULLABLE Node *yaml_parse(const char *src, size_t len) {
+    NodeList docs = yaml_parse_docs(src, len);
+    if (docs.count < 0) return (Node *)0;
+    if (docs.count == 0) {
+        set_err("yaml: empty document");
+        return (Node *)0;
+    }
+    return docs.items[0];
 }
 
 /* ------------------------------------------------------------------ */
@@ -1196,11 +1654,48 @@ static void yaml_scalar_out(Buf *b, Node *n) {
         else { char tmp[64]; snprintf(tmp, sizeof(tmp), "%.17g", d); b->append(tmp); }
         break;
     }
+    case N_ALIAS:
+        if (n->target != (Node *)0 && n->target->anchor != (char *)0) {
+            b->append_ch('*');
+            b->append(n->target->anchor);
+        } else if (n->alias != (char *)0) {
+            b->append_ch('*');
+            b->append(n->alias);
+        } else b->append("null");
+        break;
     case N_STR:
-        if (yaml_plain_ok(n->sval)) b->append(n->sval);
+        if (n->style == 1) yaml_quote(b, n->sval == (char *)0 ? "" : n->sval);
+        else if (n->style == 2) {
+            b->append_ch('\'');
+            for (const char *p = n->sval == (char *)0 ? "" : n->sval; *p != 0; p++) {
+                if (*p == '\'') b->append("''");
+                else b->append_ch(*p);
+            }
+            b->append_ch('\'');
+        }
+        else if (yaml_plain_ok(n->sval)) b->append(n->sval);
         else yaml_quote(b, n->sval == (char *)0 ? "" : n->sval);
         break;
     default: b->append("null"); break;
+    }
+}
+
+static void yaml_emit_head(Buf *b, Node *n) {
+    if (n != (Node *)0 && n->head_comment != (char *)0) b->append(n->head_comment);
+}
+
+static void yaml_emit_line_comment(Buf *b, Node *n) {
+    if (n != (Node *)0 && n->line_comment != (char *)0 && n->line_comment[0] != 0) {
+        b->append_ch(' ');
+        b->append(n->line_comment);
+    }
+}
+
+static void yaml_emit_anchor(Buf *b, Node *n) {
+    if (n != (Node *)0 && n->anchor != (char *)0) {
+        b->append_ch(' ');
+        b->append_ch('&');
+        b->append(n->anchor);
     }
 }
 
@@ -1212,20 +1707,28 @@ static int yaml_is_container(Node *n) {
 static void yaml_write_map(Node *n, Buf *b, int level) {
     for (int i = 0; i < n->count; i++) {
         Node *v = n->items[i];
+        yaml_emit_head(b, v);
         b->repeat(' ', level * 2);
         const char *k = v->key == (char *)0 ? "" : v->key;
         if (yaml_plain_ok(k)) b->append(k);
         else yaml_quote(b, k);
+        b->append_ch(':');
+        yaml_emit_anchor(b, v);
         if (yaml_is_container(v)) {
-            b->append(":\n");
-            yaml_write(v, b, level + 1);
+            yaml_emit_line_comment(b, v);
+            b->append_ch('\n');
+            if (g_yaml_compact_seq && v->type == N_ARR) yaml_write(v, b, level);
+            else yaml_write(v, b, level + 1);
         } else if (v->type == N_ARR) {
-            b->append(": []\n");
+            yaml_emit_line_comment(b, v);
+            b->append(" []\n");
         } else if (v->type == N_OBJ) {
-            b->append(": {}\n");
+            yaml_emit_line_comment(b, v);
+            b->append(" {}\n");
         } else {
-            b->append(": ");
+            b->append_ch(' ');
             yaml_scalar_out(b, v);
+            yaml_emit_line_comment(b, v);
             b->append_ch('\n');
         }
     }
@@ -1249,41 +1752,59 @@ static void yaml_write(Node *n, Buf *b, int level) {
         }
         for (int i = 0; i < n->count; i++) {
             Node *v = n->items[i];
+            yaml_emit_head(b, v);
             b->repeat(' ', level * 2);
             if (yaml_is_container(v)) {
                 if (v->type == N_OBJ) {
                     /* "- key: value" on the first entry, remaining entries aligned */
                     b->append("- ");
+                    yaml_emit_anchor(b, v);
                     for (int k = 0; k < v->count; k++) {
                         Node *m = v->items[k];
-                        if (k > 0) b->repeat(' ', level * 2 + 2);
+                        if (k > 0) {
+                            yaml_emit_head(b, m);
+                            b->repeat(' ', level * 2 + 2);
+                        }
                         const char *key = m->key == (char *)0 ? "" : m->key;
                         if (yaml_plain_ok(key)) b->append(key);
                         else yaml_quote(b, key);
+                        b->append_ch(':');
+                        yaml_emit_anchor(b, m);
                         if (yaml_is_container(m)) {
-                            b->append(":\n");
+                            yaml_emit_line_comment(b, m);
+                            b->append_ch('\n');
                             yaml_write(m, b, level + 2);
                         } else if (m->type == N_ARR) {
-                            b->append(": []\n");
+                            yaml_emit_line_comment(b, m);
+                            b->append(" []\n");
                         } else if (m->type == N_OBJ) {
-                            b->append(": {}\n");
+                            yaml_emit_line_comment(b, m);
+                            b->append(" {}\n");
                         } else {
-                            b->append(": ");
+                            b->append_ch(' ');
                             yaml_scalar_out(b, m);
+                            yaml_emit_line_comment(b, m);
                             b->append_ch('\n');
                         }
                     }
                 } else {
-                    b->append("-\n");
+                    b->append_ch('-');
+                    yaml_emit_anchor(b, v);
+                    b->append_ch('\n');
                     yaml_write(v, b, level + 1);
                 }
             } else if (v->type == N_ARR) {
-                b->append("- []\n");
+                b->append("- []");
+                yaml_emit_line_comment(b, v);
+                b->append_ch('\n');
             } else if (v->type == N_OBJ) {
-                b->append("- {}\n");
+                b->append("- {}");
+                yaml_emit_line_comment(b, v);
+                b->append_ch('\n');
             } else {
                 b->append("- ");
                 yaml_scalar_out(b, v);
+                yaml_emit_line_comment(b, v);
                 b->append_ch('\n');
             }
         }
@@ -1379,11 +1900,15 @@ static CPLUS_NULLABLE Node *toml_value(TomlReader *r, int depth);
 
 static CPLUS_NULLABLE Node *toml_array(TomlReader *r, int depth) {
     Node *arr = node_new(N_ARR);
+    long long astart = (long long)r->p.pos;
+    arr->v_start = astart;
     src_next(&r->p); /* [ */
     for (;;) {
         toml_ws_nl(r);
         if (src_peek(&r->p) == ']') {
             src_next(&r->p);
+            arr->v_end = (long long)r->p.pos;
+            arr->block_end = (long long)r->p.pos;
             return arr;
         }
         if (src_peek(&r->p) < 0) {
@@ -1401,6 +1926,8 @@ static CPLUS_NULLABLE Node *toml_array(TomlReader *r, int depth) {
         }
         if (c == ']') {
             src_next(&r->p);
+            arr->v_end = (long long)r->p.pos;
+            arr->block_end = (long long)r->p.pos;
             return arr;
         }
         set_err("toml line %d, col %d: expected ',' or ']' in array", r->p.line, r->p.col);
@@ -1444,7 +1971,7 @@ static CPLUS_NULLABLE Node *toml_inline_table(TomlReader *r, int depth) {
     }
 }
 
-static CPLUS_NULLABLE Node *toml_value(TomlReader *r, int depth) {
+static CPLUS_NULLABLE Node *toml_value_inner(TomlReader *r, int depth) {
     if (depth > 128) {
         set_err("toml: nesting too deep");
         return (Node *)0;
@@ -1571,6 +2098,18 @@ static CPLUS_NULLABLE Node *toml_value(TomlReader *r, int depth) {
     return (Node *)0;
 }
 
+static CPLUS_NULLABLE Node *toml_value(TomlReader *r, int depth) {
+    toml_ws(r);
+    long long start = (long long)r->p.pos;
+    Node *n = toml_value_inner(r, depth);
+    if (n != (Node *)0) {
+        n->v_start = start;
+        n->v_end = (long long)r->p.pos;
+        if (n->type != N_ARR && n->type != N_OBJ) n->block_end = n->v_end;
+    }
+    return n;
+}
+
 /* Navigate/create nested tables for a dotted key path. */
 static CPLUS_NULLABLE Node *toml_table_for(Node *root, char *dotted) {
     Node *cur = root;
@@ -1662,6 +2201,8 @@ static CPLUS_NULLABLE Node *toml_parse(const char *src, size_t len) {
             continue;
         }
         /* key = value */
+        size_t mline = r.p.pos;
+        while (mline > 0 && src[mline - 1] != '\n') mline--;
         char *key = toml_key(&r);
         if (key == (char *)0) return (Node *)0;
         toml_ws(&r);
@@ -1670,8 +2211,14 @@ static CPLUS_NULLABLE Node *toml_parse(const char *src, size_t len) {
             return (Node *)0;
         }
         src_next(&r.p);
+        toml_ws(&r);
+        long long vstart = (long long)r.p.pos;
         Node *val = toml_value(&r, 0);
         if (val == (Node *)0) return (Node *)0;
+        long long vend = (long long)r.p.pos;
+        val->v_start = vstart;
+        val->v_end = vend;
+        val->m_start = (long long)mline;
         toml_ws(&r);
         if (src_peek(&r.p) == '#') toml_skip_line(&r);
         else if (src_peek(&r.p) == '\n') src_next(&r.p);
@@ -1679,6 +2226,8 @@ static CPLUS_NULLABLE Node *toml_parse(const char *src, size_t len) {
             set_err("toml line %d, col %d: unexpected trailing content", r.p.line, r.p.col);
             return (Node *)0;
         }
+        val->m_end = (long long)r.p.pos;
+        val->indent = 0;
         /* support dotted keys */
         char *dot = strrchr(key, '.');
         if (dot != (char *)0) {
@@ -1754,6 +2303,7 @@ static void toml_value_out(Buf *b, Node *n) {
         break;
     }
     case N_STR: toml_string_out(b, n->sval == (char *)0 ? "" : n->sval); break;
+    case N_ALIAS: toml_value_out(b, node_deref(n)); break;
     case N_ARR:
         b->append_ch('[');
         for (int i = 0; i < n->count; i++) {
@@ -1799,7 +2349,13 @@ static int toml_is_aot(Node *n) {
 }
 
 static void toml_write_table(Node *tbl, Buf *b, const char *prefix, int print_header) {
-    if (print_header) {
+    int has_direct = 0, has_child = 0;
+    for (int i = 0; i < tbl->count; i++) {
+        Node *m = tbl->items[i];
+        if (m->type == N_OBJ || toml_is_aot(m)) has_child = 1;
+        else has_direct = 1;
+    }
+    if (print_header && (has_direct || !has_child)) {
         if (b->size() > 0) b->append_ch('\n');
         b->append_ch('[');
         b->append(prefix);
@@ -2333,6 +2889,389 @@ static void xml_write(Node *root, Buf *b) {
 }
 
 /* ------------------------------------------------------------------ */
+/* INI parser and writer                                               */
+/* ------------------------------------------------------------------ */
+
+static int ini_is_space(int c) { return c == ' ' || c == '\t' || c == '\r'; }
+
+/* Find the first '=' or ':' not inside backticks/quotes. */
+static int ini_find_delim(const char *s, size_t len) {
+    int in_bt = 0, in_dq = 0, in_sq = 0;
+    for (size_t i = 0; i < len; i++) {
+        char c = s[i];
+        if (in_bt) { if (c == '`') in_bt = 0; continue; }
+        if (in_dq) { if (c == '\\') i++; else if (c == '"') in_dq = 0; continue; }
+        if (in_sq) { if (c == '\'') in_sq = 0; continue; }
+        if (c == '`') { in_bt = 1; continue; }
+        if (c == '"') { in_dq = 1; continue; }
+        if (c == '\'') { in_sq = 1; continue; }
+        if (c == '=' || c == ':') return (int)i;
+    }
+    return -1;
+}
+
+/* Strip an inline comment from an ini value: ';' or '#' after whitespace or at the start. */
+static size_t ini_strip_inline_comment(const char *s, size_t len) {
+    int in_bt = 0, in_dq = 0, in_sq = 0;
+    for (size_t i = 0; i < len; i++) {
+        char c = s[i];
+        if (in_bt) { if (c == '`') in_bt = 0; continue; }
+        if (in_dq) { if (c == '\\') i++; else if (c == '"') in_dq = 0; continue; }
+        if (in_sq) { if (c == '\'') in_sq = 0; continue; }
+        if (c == '`') { in_bt = 1; continue; }
+        if (c == '"') { in_dq = 1; continue; }
+        if (c == '\'') { in_sq = 1; continue; }
+        if ((c == ';' || c == '#') && (i == 0 || s[i - 1] == ' ' || s[i - 1] == '\t'))
+            return i;
+    }
+    return len;
+}
+
+static CPLUS_NULLABLE Node *ini_parse(const char *src, size_t len) {
+    Node *root = node_new(N_OBJ);
+    root->v_start = 0;
+    root->v_end = 0;
+    Node *cur = root;
+    size_t pos = 0;
+    int line_no = 0;
+    while (pos < len) {
+        size_t ls = pos;
+        while (pos < len && src[pos] != '\n') pos++;
+        size_t le = pos;
+        size_t line_next = pos < len ? pos + 1 : pos;
+        if (pos < len) pos++;
+        line_no++;
+        size_t lce = le;
+        if (lce > ls && src[lce - 1] == '\r') lce--;
+        size_t a = ls, b = lce;
+        while (a < b && ini_is_space(src[a])) a++;
+        while (b > a && ini_is_space(src[b - 1])) b--;
+        if (a >= b) continue;
+        if (src[a] == ';' || src[a] == '#') continue;
+        if (src[a] == '[') {
+            size_t e = a + 1;
+            while (e < b && src[e] != ']') e++;
+            if (e >= b) {
+                set_err("ini line %d: expected ']'", line_no);
+                return (Node *)0;
+            }
+            char name[256];
+            size_t nlen = e - (a + 1);
+            while (nlen > 0 && ini_is_space(src[a + 1 + nlen - 1])) nlen--;
+            size_t nstart = a + 1;
+            while (nlen > 0 && ini_is_space(src[nstart])) { nstart++; nlen--; }
+            if (nlen >= sizeof(name)) nlen = sizeof(name) - 1;
+            memcpy(name, src + nstart, nlen);
+            name[nlen] = 0;
+            cur = root;
+            char *p = name;
+            for (;;) {
+                char *dot = strchr(p, '.');
+                if (dot != (char *)0) *dot = 0;
+                Node *next = node_get(cur, p);
+                if (next == (Node *)0 || next->type != N_OBJ) {
+                    next = node_new(N_OBJ);
+                    node_set(cur, p, next);
+                }
+                cur = next;
+                if (dot == (char *)0) break;
+                p = dot + 1;
+            }
+            continue;
+        }
+        int delim = ini_find_delim(src + a, b - a);
+        if (delim < 0) {
+            set_err("ini line %d: expected 'key = value'", line_no);
+            return (Node *)0;
+        }
+        size_t ke = a + (size_t)delim;
+        while (ke > a && ini_is_space(src[ke - 1])) ke--;
+        char key[256];
+        size_t klen = ke - a;
+        if (klen >= sizeof(key)) klen = sizeof(key) - 1;
+        memcpy(key, src + a, klen);
+        key[klen] = 0;
+        size_t vs = a + (size_t)delim + 1;
+        while (vs < b && ini_is_space(src[vs])) vs++;
+        size_t ve = vs + ini_strip_inline_comment(src + vs, b - vs);
+        while (ve > vs && ini_is_space(src[ve - 1])) ve--;
+        size_t vvs = vs, vve = ve;
+        if (vve - vvs >= 2 && ((src[vvs] == '\x60' && src[vve - 1] == '\x60') ||
+            (src[vvs] == '"' && src[vve - 1] == '"') || (src[vvs] == '\'' && src[vve - 1] == '\''))) {
+            vvs++; vve--;
+        }
+        Node *v = node_strn(src + vvs, vve - vvs);
+        v->v_start = (long long)vs;
+        v->v_end = (long long)ve;
+        v->m_start = (long long)ls;
+        v->m_end = (long long)line_next;
+        v->indent = 0;
+        node_set(cur, key, v);
+    }
+    root->block_end = (long long)len;
+    return root;
+}
+
+static void ini_write_value(Buf *b, Node *n) {
+    n = node_deref(n);
+    Buf raw = Buf();
+    if (n == (Node *)0 || n->type == N_NULL) {
+        b->append("");
+        return;
+    }
+    if (n->type == N_STR) raw.append(n->sval == (char *)0 ? "" : n->sval);
+    else if (n->type == N_BOOL) raw.append(n->bval ? "true" : "false");
+    else if (n->type == N_INT) raw.printf("%lld", n->ival);
+    else if (n->type == N_FLOAT) {
+        char tmp[64];
+        snprintf(tmp, sizeof(tmp), "%.17g", n->fval);
+        raw.append(tmp);
+    } else if (n->type == N_ARR) {
+        for (int i = 0; i < n->count; i++) {
+            if (i > 0) raw.append(",");
+            Node *it = node_deref(n->items[i]);
+            if (it != (Node *)0 && it->type == N_STR) raw.append(it->sval);
+            else if (it != (Node *)0 && it->type == N_INT) raw.printf("%lld", it->ival);
+            else if (it != (Node *)0 && it->type == N_BOOL) raw.append(it->bval ? "true" : "false");
+        }
+    } else {
+        json_write(n, &raw, 0, 0, 1);
+    }
+    int needs_bt = 0;
+    for (size_t i = 0; i < raw.size(); i++) {
+        char c = raw.cstr()[i];
+        if (c == ';' || c == '#' || c == '=' || c == ':' || c == '\n') needs_bt = 1;
+    }
+    if (raw.size() > 0 && (raw.cstr()[0] == ' ' || raw.cstr()[raw.size() - 1] == ' ')) needs_bt = 1;
+    if (needs_bt) {
+        b->append_ch('`');
+        b->append(raw.cstr());
+        b->append_ch('`');
+    } else {
+        b->append(raw.cstr());
+    }
+}
+
+static void ini_write_section(Node *obj, Buf *b, const char *prefix) {
+    for (int i = 0; i < obj->count; i++) {
+        Node *v = node_deref(obj->items[i]);
+        const char *k = obj->items[i]->key == (char *)0 ? "" : obj->items[i]->key;
+        if (v != (Node *)0 && v->type == N_OBJ) continue;
+        b->append(k);
+        b->append(" = ");
+        ini_write_value(b, v);
+        b->append_ch('\n');
+    }
+    for (int i = 0; i < obj->count; i++) {
+        Node *v = node_deref(obj->items[i]);
+        const char *k = obj->items[i]->key == (char *)0 ? "" : obj->items[i]->key;
+        if (v == (Node *)0 || v->type != N_OBJ) continue;
+        b->append_ch('\n');
+        b->append_ch('[');
+        if (prefix != (const char *)0 && prefix[0] != 0) {
+            b->append(prefix);
+            b->append_ch('.');
+        }
+        b->append(k);
+        b->append("]\n");
+        Buf np = Buf();
+        if (prefix != (const char *)0 && prefix[0] != 0) { np.append(prefix); np.append_ch('.'); }
+        np.append(k);
+        ini_write_section(v, b, np.cstr());
+    }
+}
+
+static void ini_write(Node *root, Buf *b) {
+    root = node_deref(root);
+    if (root == (Node *)0) return;
+    if (root->type != N_OBJ) {
+        ini_write_value(b, root);
+        b->append_ch('\n');
+        return;
+    }
+    ini_write_section(root, b, "");
+}
+
+/* ------------------------------------------------------------------ */
+/* CSV / TSV parser and writer                                         */
+/* ------------------------------------------------------------------ */
+
+/* Split one CSV record (possibly spanning quoted newlines). */
+static int csv_next_record(const char *src, size_t len, size_t *pos, char delim, char ***out_fields, size_t **out_lens, int *out_count) {
+    int cap = 8;
+    char **fields = (char **)doc_alloc((size_t)cap * sizeof(char *));
+    size_t *lens = (size_t *)doc_alloc((size_t)cap * sizeof(size_t));
+    int n = 0;
+    size_t p = *pos;
+    if (p >= len) { *out_fields = fields; *out_lens = lens; *out_count = 0; return 0; }
+    for (;;) {
+        Buf f = Buf();
+        if (p < len && src[p] == '"') {
+            p++;
+            for (;;) {
+                if (p >= len) break;
+                if (src[p] == '"') {
+                    if (p + 1 < len && src[p + 1] == '"') { f.append_ch('"'); p += 2; continue; }
+                    p++;
+                    break;
+                }
+                f.append_ch(src[p++]);
+            }
+        } else {
+            while (p < len && src[p] != delim && src[p] != '\n' && src[p] != '\r') f.append_ch(src[p++]);
+        }
+        if (n == cap) {
+            int ncap = cap * 2;
+            char **nf = (char **)doc_alloc((size_t)ncap * sizeof(char *));
+            size_t *nl = (size_t *)doc_alloc((size_t)ncap * sizeof(size_t));
+            for (int i = 0; i < n; i++) { nf[i] = fields[i]; nl[i] = lens[i]; }
+            fields = nf;
+            lens = nl;
+            cap = ncap;
+        }
+        fields[n] = doc_dup(f.cstr(), f.size());
+        lens[n] = f.size();
+        n++;
+        if (p < len && src[p] == delim) { p++; continue; }
+        if (p < len && src[p] == '\r') p++;
+        if (p < len && src[p] == '\n') p++;
+        break;
+    }
+    *pos = p;
+    *out_fields = fields;
+    *out_lens = lens;
+    *out_count = n;
+    return 0;
+}
+
+static Node *csv_parse_delim(const char *src, size_t len, char delim) {
+    size_t pos = 0;
+    CPLUS_NULLABLE char **fields = nullptr;
+    CPLUS_NULLABLE size_t *lens = nullptr;
+    int nf = 0;
+    while (pos < len && (src[pos] == '\n' || src[pos] == '\r')) pos++;
+    if (pos >= len) return node_new(N_ARR);
+    csv_next_record(src, len, &pos, delim, &fields, &lens, &nf);
+    int ncols = nf;
+    char **headers = (char **)doc_alloc((size_t)(ncols > 0 ? ncols : 1) * sizeof(char *));
+    for (int i = 0; i < ncols; i++) headers[i] = fields[i];
+    Node *arr = node_new(N_ARR);
+    while (pos < len) {
+        while (pos < len && (src[pos] == '\n' || src[pos] == '\r')) pos++;
+        if (pos >= len) break;
+        csv_next_record(src, len, &pos, delim, &fields, &lens, &nf);
+        if (nf == 0) break;
+        if (nf == 1 && lens[0] == 0) continue;
+        Node *row = node_new(N_OBJ);
+        for (int i = 0; i < ncols; i++) {
+            const char *cell = i < nf ? fields[i] : "";
+            Node *v = yaml_scalar(cell, strlen(cell));
+            node_set(row, headers[i], v);
+        }
+        node_add(arr, row);
+    }
+    return arr;
+}
+
+static void csv_write_cell(Buf *b, const char *s, char delim, int force_quote) {
+    int quote = force_quote;
+    for (const char *p = s; *p != 0; p++) {
+        if (*p == delim || *p == '"' || *p == '\n' || *p == '\r') { quote = 1; break; }
+    }
+    if (!quote) { b->append(s); return; }
+    b->append_ch('"');
+    for (const char *p = s; *p != 0; p++) {
+        if (*p == '"') b->append("\"\"");
+        else b->append_ch(*p);
+    }
+    b->append_ch('"');
+}
+
+static void node_scalar_text(Buf *b, Node *n) {
+    n = node_deref(n);
+    if (n == (Node *)0 || n->type == N_NULL) return;
+    if (n->type == N_STR) b->append(n->sval == (char *)0 ? "" : n->sval);
+    else if (n->type == N_BOOL) b->append(n->bval ? "true" : "false");
+    else if (n->type == N_INT) b->printf("%lld", n->ival);
+    else if (n->type == N_FLOAT) {
+        char tmp[64];
+        if (n->fval == (double)(long long)n->fval && n->fval < 1e15 && n->fval > -1e15) snprintf(tmp, sizeof(tmp), "%.1f", n->fval);
+        else snprintf(tmp, sizeof(tmp), "%.17g", n->fval);
+        b->append(tmp);
+    } else json_write(n, b, 0, 0, 1);
+}
+
+static void csv_write_delim(Node *root, Buf *b, char delim) {
+    root = node_deref(root);
+    if (root == (Node *)0) return;
+    if (root->type != N_ARR) {
+        /* single map: header + one row */
+        Node *o = root->type == N_OBJ ? root : (Node *)0;
+        if (o == (Node *)0) return;
+        for (int i = 0; i < o->count; i++) {
+            if (i > 0) b->append_ch(delim);
+            csv_write_cell(b, o->items[i]->key == (char *)0 ? "" : o->items[i]->key, delim, 0);
+        }
+        b->append_ch('\n');
+        for (int i = 0; i < o->count; i++) {
+            if (i > 0) b->append_ch(delim);
+            Buf cell = Buf();
+            node_scalar_text(&cell, o->items[i]);
+            csv_write_cell(b, cell.cstr(), delim, 0);
+        }
+        b->append_ch('\n');
+        return;
+    }
+    /* list of lists: write as-is; list of maps: header from first map keys */
+    int has_map = 0;
+    for (int i = 0; i < root->count; i++) {
+        Node *it = node_deref(root->items[i]);
+        if (it != (Node *)0 && it->type == N_OBJ) { has_map = 1; break; }
+    }
+    if (has_map && root->count > 0) {
+        Node *first = node_deref(root->items[0]);
+        if (first != (Node *)0 && first->type == N_OBJ) {
+            for (int i = 0; i < first->count; i++) {
+                if (i > 0) b->append_ch(delim);
+                csv_write_cell(b, first->items[i]->key == (char *)0 ? "" : first->items[i]->key, delim, 0);
+            }
+            b->append_ch('\n');
+            for (int r = 0; r < root->count; r++) {
+                Node *row = node_deref(root->items[r]);
+                if (row == (Node *)0 || row->type != N_OBJ) continue;
+                for (int i = 0; i < first->count; i++) {
+                    if (i > 0) b->append_ch(delim);
+                    Node *v = node_get(row, first->items[i]->key == (char *)0 ? "" : first->items[i]->key);
+                    Buf cell = Buf();
+                    node_scalar_text(&cell, v);
+                    csv_write_cell(b, cell.cstr(), delim, 0);
+                }
+                b->append_ch('\n');
+            }
+            return;
+        }
+    }
+    for (int r = 0; r < root->count; r++) {
+        Node *row = node_deref(root->items[r]);
+        if (row == (Node *)0) continue;
+        if (row->type == N_ARR) {
+            for (int i = 0; i < row->count; i++) {
+                if (i > 0) b->append_ch(delim);
+                Buf cell = Buf();
+                node_scalar_text(&cell, row->items[i]);
+                csv_write_cell(b, cell.cstr(), delim, 0);
+            }
+            b->append_ch('\n');
+        } else {
+            Buf cell = Buf();
+            node_scalar_text(&cell, row);
+            csv_write_cell(b, cell.cstr(), delim, 0);
+            b->append_ch('\n');
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ */
 /* Query: dotted path with [index]                                     */
 /* ------------------------------------------------------------------ */
 
@@ -2388,6 +3327,2519 @@ static CPLUS_NULLABLE Node *query_path(Node *root, const char *path) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Expression language: AST and parser                                 */
+/* ------------------------------------------------------------------ */
+
+typedef enum {
+    E_IDENT, E_FIELD, E_INDEX, E_SLICE, E_ITER, E_RECURSE, E_LITERAL, E_PIPE, E_COMMA,
+    E_ARRAY, E_OBJECT, E_CALL, E_BINARY, E_UNARY, E_IF, E_ASSIGN, E_VAR_BIND, E_VAR,
+    E_OPTIONAL, E_STR_INTERP
+} EKind;
+
+typedef struct Expr Expr;
+struct Expr {
+    EKind kind;
+    char *name;        /* field key/pattern, function name, variable, operator */
+    char *text;        /* string literal */
+    Node *lit;         /* literal value */
+    Expr *a;
+    Expr *b;
+    Expr *c;
+    Expr **args;
+    int argc;
+    Expr **keys;       /* object constructor keys, NULL when static */
+    char **static_keys;
+    int nentries;
+    int opt;           /* suppress errors from this node */
+};
+
+typedef struct {
+    const char *s;
+    size_t len;
+    size_t pos;
+} EParser;
+
+static Expr *ex_new(EKind k) {
+    Expr *e = (Expr *)doc_alloc(sizeof(Expr));
+    memset(e, 0, sizeof(Expr));
+    e->kind = k;
+    return e;
+}
+
+static int ep_is_ident_start(int c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+}
+
+static int ep_is_ident_char(int c) {
+    return ep_is_ident_start(c) || (c >= '0' && c <= '9');
+}
+
+static void ep_ws(EParser *p) {
+    while (p->pos < p->len) {
+        char c = p->s[p->pos];
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') p->pos++;
+        else break;
+    }
+}
+
+static int ep_peek(EParser *p) {
+    return p->pos < p->len ? (unsigned char)p->s[p->pos] : -1;
+}
+
+static int ep_word(EParser *p, const char *w) {
+    ep_ws(p);
+    size_t n = strlen(w);
+    if (p->pos + n > p->len) return 0;
+    if (strncmp(p->s + p->pos, w, n) != 0) return 0;
+    if (p->pos + n < p->len && ep_is_ident_char((unsigned char)p->s[p->pos + n])) return 0;
+    return 1;
+}
+
+static int ep_take_word(EParser *p, const char *w) {
+    if (!ep_word(p, w)) return 0;
+    p->pos += strlen(w);
+    return 1;
+}
+
+static int ep_str_startswith(EParser *p, const char *lit) {
+    size_t n = strlen(lit);
+    if (p->pos + n > p->len) return 0;
+    return strncmp(p->s + p->pos, lit, n) == 0;
+}
+
+static void ep_err(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(g_err, sizeof(g_err), fmt, ap);
+    va_end(ap);
+}
+
+static Expr *ep_pipe(EParser *p);
+static Expr *ep_pipe_nc(EParser *p);
+static Expr *ep_if_expr(EParser *p);
+
+/* Read a double/single quoted string, handling interpolation in "..." strings. */
+static CPLUS_NULLABLE Expr *ep_string(EParser *p) {
+    char q = p->s[p->pos++];
+    Buf cur = Buf();
+    Expr **parts = nullptr;
+    int nparts = 0, cap = 0;
+    int had_interp = 0;
+    for (;;) {
+        if (p->pos >= p->len) {
+            ep_err("unterminated string in expression");
+            return nullptr;
+        }
+        char c = p->s[p->pos++];
+        if (c == q) break;
+        if (c == '\\' && p->pos < p->len) {
+            char e = p->s[p->pos++];
+            if (e == 'n') cur.append_ch('\n');
+            else if (e == 't') cur.append_ch('\t');
+            else if (e == 'r') cur.append_ch('\r');
+            else if (e == '"') cur.append_ch('"');
+            else if (e == '\'') cur.append_ch('\'');
+            else if (e == '\\') cur.append_ch('\\');
+            else if (e == '/') cur.append_ch('/');
+            else if (e == 'u' && p->pos + 4 <= p->len) {
+                uint32_t cp = 0;
+                int ok = 1;
+                for (int k = 0; k < 4; k++) {
+                    int h = (unsigned char)p->s[p->pos + k];
+                    int d = (h >= '0' && h <= '9') ? h - '0' : (h >= 'a' && h <= 'f') ? h - 'a' + 10 : (h >= 'A' && h <= 'F') ? h - 'A' + 10 : -1;
+                    if (d < 0) { ok = 0; break; }
+                    cp = (cp << 4) | (uint32_t)d;
+                }
+                if (ok) {
+                    p->pos += 4;
+                    utf8_append(&cur, cp);
+                } else cur.append("\\u");
+            } else if (e == '(' && q == '"') {
+                /* interpolation: find the matching ')' */
+                had_interp = 1;
+                Expr *lit = ex_new(E_LITERAL);
+                lit->lit = node_strn(cur.cstr(), cur.size());
+                cur.reset();
+                if (nparts == cap) {
+                    int ncap = cap == 0 ? 4 : cap * 2;
+                    Expr **np = (Expr **)doc_alloc((size_t)ncap * sizeof(Expr *));
+                    for (int i = 0; i < nparts; i++) np[i] = parts[i];
+                    parts = np;
+                    cap = ncap;
+                }
+                parts[nparts++] = lit;
+                size_t es = p->pos;
+                int depth = 1, in_s = 0, in_d = 0;
+                while (p->pos < p->len) {
+                    char d = p->s[p->pos];
+                    if (in_d) { if (d == '\\') p->pos++; else if (d == '"') in_d = 0; }
+                    else if (in_s) { if (d == '\'') in_s = 0; }
+                    else if (d == '"') in_d = 1;
+                    else if (d == '\'') in_s = 1;
+                    else if (d == '(') depth++;
+                    else if (d == ')') { depth--; if (depth == 0) break; }
+                    p->pos++;
+                }
+                if (p->pos >= p->len) {
+                    ep_err("unterminated interpolation");
+                    return nullptr;
+                }
+                EParser sub;
+                sub.s = p->s + es;
+                sub.len = p->pos - es;
+                sub.pos = 0;
+                Expr *inner = ep_pipe(&sub);
+                if (inner == nullptr) return nullptr;
+                p->pos++; /* ')' */
+                if (nparts == cap) {
+                    int ncap = cap == 0 ? 4 : cap * 2;
+                    Expr **np = (Expr **)doc_alloc((size_t)ncap * sizeof(Expr *));
+                    for (int i = 0; i < nparts; i++) np[i] = parts[i];
+                    parts = np;
+                    cap = ncap;
+                }
+                parts[nparts++] = inner;
+            } else {
+                cur.append_ch('\\');
+                cur.append_ch(e);
+            }
+        } else {
+            cur.append_ch(c);
+        }
+    }
+    if (!had_interp) {
+        Expr *e = ex_new(E_LITERAL);
+        e->lit = node_strn(cur.cstr(), cur.size());
+        return e;
+    }
+    Expr *lit = ex_new(E_LITERAL);
+    lit->lit = node_strn(cur.cstr(), cur.size());
+    if (nparts == cap) {
+        int ncap = cap == 0 ? 4 : cap * 2;
+        Expr **np = (Expr **)doc_alloc((size_t)ncap * sizeof(Expr *));
+        for (int i = 0; i < nparts; i++) np[i] = parts[i];
+        parts = np;
+        cap = ncap;
+    }
+    parts[nparts++] = lit;
+    Expr *e = ex_new(E_STR_INTERP);
+    e->args = parts;
+    e->argc = nparts;
+    return e;
+}
+
+static Expr *ep_field_suffix(Expr *base, EParser *p) {
+    Expr *f = ex_new(E_FIELD);
+    f->a = base;
+    if (ep_peek(p) == '"') {
+        Expr *s = ep_string(p);
+        if (s == nullptr) return nullptr;
+        f->name = doc_dup_str(s->lit->sval);
+        return f;
+    }
+    size_t start = p->pos;
+    while (p->pos < p->len) {
+        int c = (unsigned char)p->s[p->pos];
+        if (ep_is_ident_char(c) || c == '-' || c == '*') p->pos++;
+        else break;
+    }
+    if (p->pos == start) {
+        ep_err("expected field name after '.'");
+        return nullptr;
+    }
+    f->name = doc_dup(p->s + start, p->pos - start);
+    return f;
+}
+
+static Expr *ep_index_suffix(Expr *base, EParser *p) {
+    p->pos++; /* '[' */
+    ep_ws(p);
+    if (ep_peek(p) == ']') {
+        p->pos++;
+        Expr *it = ex_new(E_ITER);
+        it->a = base;
+        return it;
+    }
+    Expr *first = ep_pipe(p);
+    if (first == nullptr) return nullptr;
+    ep_ws(p);
+    if (ep_peek(p) == ':') {
+        p->pos++;
+        ep_ws(p);
+        Expr *second = nullptr;
+        if (ep_peek(p) != ']') {
+            second = ep_pipe(p);
+            if (second == nullptr) return nullptr;
+        }
+        ep_ws(p);
+        if (ep_peek(p) != ']') { ep_err("expected ']' in slice"); return nullptr; }
+        p->pos++;
+        Expr *sl = ex_new(E_SLICE);
+        sl->a = base;
+        sl->b = first;
+        sl->c = second;
+        return sl;
+    }
+    if (ep_peek(p) != ']') { ep_err("expected ']'"); return nullptr; }
+    p->pos++;
+    Expr *ix = ex_new(E_INDEX);
+    ix->a = base;
+    ix->b = first;
+    return ix;
+}
+
+static Expr *ep_primary(EParser *p) {
+    ep_ws(p);
+    int c = ep_peek(p);
+    if (c < 0) { ep_err("unexpected end of expression"); return nullptr; }
+    if (c == '.') {
+        if (p->pos + 1 < p->len && p->s[p->pos + 1] == '.') {
+            p->pos += 2;
+            return ex_new(E_RECURSE);
+        }
+        p->pos++;
+        Expr *id = ex_new(E_IDENT);
+        if (p->pos < p->len) {
+            int d = (unsigned char)p->s[p->pos];
+            if (ep_is_ident_start(d) || d == '"' || d == '*') {
+                Expr *f = ep_field_suffix(id, p);
+                return f;
+            }
+        }
+        return id;
+    }
+    if (c == '(') {
+        p->pos++;
+        Expr *e = ep_pipe(p);
+        if (e == nullptr) return nullptr;
+        ep_ws(p);
+        if (ep_peek(p) != ')') { ep_err("expected ')'"); return nullptr; }
+        p->pos++;
+        return e;
+    }
+    if (c == '[') {
+        p->pos++;
+        ep_ws(p);
+        Expr *arr = ex_new(E_ARRAY);
+        if (ep_peek(p) == ']') {
+            p->pos++;
+            return arr;
+        }
+        Expr *inner = ep_pipe(p);
+        if (inner == nullptr) return nullptr;
+        ep_ws(p);
+        if (ep_peek(p) != ']') { ep_err("expected ']' in array"); return nullptr; }
+        p->pos++;
+        arr->a = inner;
+        return arr;
+    }
+    if (c == '{') {
+        p->pos++;
+        Expr *obj = ex_new(E_OBJECT);
+        Expr **keys = nullptr;
+        char **sk = nullptr;
+        Expr **vals = nullptr;
+        int n = 0, cap = 0;
+        ep_ws(p);
+        if (ep_peek(p) == '}') { p->pos++; obj->nentries = 0; return obj; }
+        for (;;) {
+            ep_ws(p);
+            char *skey = nullptr;
+            Expr *kexpr = nullptr;
+            if (ep_peek(p) == '"') {
+                Expr *s = ep_string(p);
+                if (s == nullptr) return nullptr;
+                skey = doc_dup_str(s->lit->sval);
+            } else if (ep_peek(p) == '(') {
+                p->pos++;
+                kexpr = ep_pipe(p);
+                if (kexpr == nullptr) return nullptr;
+                ep_ws(p);
+                if (ep_peek(p) != ')') { ep_err("expected ')' in object key"); return nullptr; }
+                p->pos++;
+            } else {
+                size_t st = p->pos;
+                while (p->pos < p->len && (ep_is_ident_char((unsigned char)p->s[p->pos]) || p->s[p->pos] == '-')) p->pos++;
+                if (p->pos == st) { ep_err("expected object key"); return nullptr; }
+                skey = doc_dup(p->s + st, p->pos - st);
+            }
+            ep_ws(p);
+            if (ep_peek(p) != ':') { ep_err("expected ':' in object"); return nullptr; }
+            p->pos++;
+            Expr *val = ep_pipe_nc(p);
+            if (val == nullptr) return nullptr;
+            if (n == cap) {
+                int ncap = cap == 0 ? 4 : cap * 2;
+                Expr **nk = (Expr **)doc_alloc((size_t)ncap * sizeof(Expr *));
+                char **ns = (char **)doc_alloc((size_t)ncap * sizeof(char *));
+                Expr **nv = (Expr **)doc_alloc((size_t)ncap * sizeof(Expr *));
+                for (int i = 0; i < n; i++) { nk[i] = keys[i]; ns[i] = sk[i]; nv[i] = vals[i]; }
+                keys = nk; sk = ns; vals = nv; cap = ncap;
+            }
+            keys[n] = kexpr; sk[n] = skey; vals[n] = val; n++;
+            ep_ws(p);
+            if (ep_peek(p) == ',') { p->pos++; continue; }
+            if (ep_peek(p) == '}') { p->pos++; break; }
+            ep_err("expected ',' or '}' in object");
+            return nullptr;
+        }
+        obj->nentries = n;
+        obj->keys = keys;
+        obj->static_keys = sk;
+        obj->args = vals;
+        return obj;
+    }
+    if (c == '"' || c == '\'') {
+        return ep_string(p);
+    }
+    if (c == '$') {
+        p->pos++;
+        size_t st = p->pos;
+        while (p->pos < p->len && ep_is_ident_char((unsigned char)p->s[p->pos])) p->pos++;
+        if (p->pos == st) { ep_err("expected variable name"); return nullptr; }
+        Expr *v = ex_new(E_VAR);
+        v->name = doc_dup(p->s + st, p->pos - st);
+        return v;
+    }
+    if (c == '-') {
+        p->pos++;
+        Expr *u = ex_new(E_UNARY);
+        u->name = doc_dup_str("-");
+        u->a = ep_primary(p);
+        if (u->a == nullptr) return nullptr;
+        return u;
+    }
+    if ((c >= '0' && c <= '9')) {
+        size_t st = p->pos;
+        while (p->pos < p->len) {
+            int d = (unsigned char)p->s[p->pos];
+            if ((d >= '0' && d <= '9') || d == '.' || d == 'e' || d == 'E' || d == '+' || d == '-') {
+                if ((d == '+' || d == '-') && !(p->s[p->pos - 1] == 'e' || p->s[p->pos - 1] == 'E')) break;
+                p->pos++;
+            } else break;
+        }
+        char tmp[128];
+        size_t n = p->pos - st;
+        if (n >= sizeof(tmp)) n = sizeof(tmp) - 1;
+        memcpy(tmp, p->s + st, n);
+        tmp[n] = 0;
+        Expr *e = ex_new(E_LITERAL);
+        e->lit = node_typed_str(tmp);
+        return e;
+    }
+    if (ep_is_ident_start(c)) {
+        size_t st = p->pos;
+        while (p->pos < p->len && ep_is_ident_char((unsigned char)p->s[p->pos])) p->pos++;
+        char *word = doc_dup(p->s + st, p->pos - st);
+        if (strcmp(word, "true") == 0 || strcmp(word, "false") == 0 || strcmp(word, "null") == 0) {
+            Expr *e = ex_new(E_LITERAL);
+            e->lit = node_typed_str(word);
+            return e;
+        }
+        if (strcmp(word, "if") == 0) {
+            return ep_if_expr(p);
+        }
+        if (strcmp(word, "and") == 0 || strcmp(word, "or") == 0) {
+            ep_err("unexpected '%s'", word);
+            return nullptr;
+        }
+        Expr *call = ex_new(E_CALL);
+        call->name = word;
+        ep_ws(p);
+        if (ep_peek(p) == '(') {
+            p->pos++;
+            ep_ws(p);
+            Expr **args = nullptr;
+            int argc = 0, cap = 0;
+            if (ep_peek(p) != ')') {
+                for (;;) {
+                    Expr *arg = ep_pipe_nc(p);
+                    if (arg == nullptr) return nullptr;
+                    if (argc == cap) {
+                        int ncap = cap == 0 ? 4 : cap * 2;
+                        Expr **na = (Expr **)doc_alloc((size_t)ncap * sizeof(Expr *));
+                        for (int i = 0; i < argc; i++) na[i] = args[i];
+                        args = na;
+                        cap = ncap;
+                    }
+                    args[argc++] = arg;
+                    ep_ws(p);
+                    if (ep_peek(p) == ';') { p->pos++; ep_ws(p); continue; }
+                    if (ep_peek(p) == ',') { p->pos++; ep_ws(p); continue; }
+                    break;
+                }
+            }
+            ep_ws(p);
+            if (ep_peek(p) != ')') { ep_err("expected ')' after %s arguments", word); return nullptr; }
+            p->pos++;
+            call->args = args;
+            call->argc = argc;
+        }
+        return call;
+    }
+    ep_err("unexpected character '%c' in expression", c);
+    return nullptr;
+}
+
+static Expr *ep_if_expr(EParser *p) {
+    Expr *conds[32];
+    Expr *thens[32];
+    int n = 0;
+    Expr *cur_cond = ep_pipe(p);
+    if (cur_cond == nullptr) return nullptr;
+    for (;;) {
+        if (!ep_take_word(p, "then")) { ep_err("expected 'then'"); return nullptr; }
+        Expr *cur_then = ep_pipe(p);
+        if (cur_then == nullptr) return nullptr;
+        if (n >= 32) { ep_err("too many elif branches"); return nullptr; }
+        conds[n] = cur_cond;
+        thens[n] = cur_then;
+        n++;
+        if (ep_take_word(p, "elif")) {
+            cur_cond = ep_pipe(p);
+            if (cur_cond == nullptr) return nullptr;
+            continue;
+        }
+        break;
+    }
+    Expr *els = nullptr;
+    if (ep_take_word(p, "else")) {
+        els = ep_pipe(p);
+        if (els == nullptr) return nullptr;
+    }
+    if (!ep_take_word(p, "end")) { ep_err("expected 'end'"); return nullptr; }
+    Expr *result = els;
+    for (int i = n - 1; i >= 0; i--) {
+        Expr *e = ex_new(E_IF);
+        e->a = conds[i];
+        e->b = thens[i];
+        e->c = result;
+        result = e;
+    }
+    return result;
+}
+
+static Expr *ep_postfix(EParser *p) {
+    Expr *e = ep_primary(p);
+    if (e == nullptr) return nullptr;
+    for (;;) {
+        ep_ws(p);
+        int c = ep_peek(p);
+        if (c == '[') {
+            e = ep_index_suffix(e, p);
+            if (e == nullptr) return nullptr;
+            continue;
+        }
+        if (c == '.') {
+            size_t save = p->pos;
+            p->pos++;
+            if (p->pos < p->len) {
+                int d = (unsigned char)p->s[p->pos];
+                if (ep_is_ident_start(d) || d == '"' || d == '*') {
+                    e = ep_field_suffix(e, p);
+                    if (e == nullptr) return nullptr;
+                    continue;
+                }
+            }
+            p->pos = save;
+            break;
+        }
+        if (c == '?') {
+            p->pos++;
+            Expr *o = ex_new(E_OPTIONAL);
+            o->a = e;
+            e = o;
+            continue;
+        }
+        break;
+    }
+    return e;
+}
+
+static Expr *ep_unary(EParser *p) {
+    ep_ws(p);
+    if (ep_peek(p) == '-') {
+        p->pos++;
+        Expr *u = ex_new(E_UNARY);
+        u->name = doc_dup_str("-");
+        u->a = ep_unary(p);
+        if (u->a == nullptr) return nullptr;
+        return u;
+    }
+    if (ep_take_word(p, "not")) {
+        return ep_postfix(p);
+    }
+    return ep_postfix(p);
+}
+
+static Expr *ep_mul(EParser *p) {
+    Expr *left = ep_unary(p);
+    if (left == nullptr) return nullptr;
+    for (;;) {
+        ep_ws(p);
+        int c = ep_peek(p);
+        if (c == '/' && !(p->pos + 1 < p->len && p->s[p->pos + 1] == '/')) {
+            p->pos++;
+            Expr *r = ep_unary(p);
+            if (r == nullptr) return nullptr;
+            Expr *b = ex_new(E_BINARY);
+            b->name = doc_dup_str("/");
+            b->a = left; b->b = r; left = b;
+            continue;
+        }
+        if (c == '%') {
+            p->pos++;
+            Expr *r = ep_unary(p);
+            if (r == nullptr) return nullptr;
+            Expr *b = ex_new(E_BINARY);
+            b->name = doc_dup_str("%");
+            b->a = left; b->b = r; left = b;
+            continue;
+        }
+        if (c == '*') {
+            if (p->pos + 1 < p->len && p->s[p->pos + 1] == '=') break;
+            size_t save = p->pos;
+            p->pos++;
+            char opbuf[4];
+            opbuf[0] = '*'; opbuf[1] = 0; opbuf[2] = 0; opbuf[3] = 0;
+            if (p->pos < p->len) {
+                char d = p->s[p->pos];
+                if (d == '+' || d == 'd' || d == 'n' || d == '?') {
+                    opbuf[1] = d;
+                    p->pos++;
+                }
+            }
+            (void)save;
+            Expr *r = ep_unary(p);
+            if (r == nullptr) return nullptr;
+            Expr *b = ex_new(E_BINARY);
+            b->name = doc_dup(opbuf, strlen(opbuf));
+            b->a = left; b->b = r; left = b;
+            continue;
+        }
+        break;
+    }
+    return left;
+}
+
+static Expr *ep_add(EParser *p) {
+    Expr *left = ep_mul(p);
+    if (left == nullptr) return nullptr;
+    for (;;) {
+        ep_ws(p);
+        int c = ep_peek(p);
+        if ((c == '+' || c == '-') && !(p->pos + 1 < p->len && p->s[p->pos + 1] == '=')) {
+            p->pos++;
+            Expr *r = ep_mul(p);
+            if (r == nullptr) return nullptr;
+            Expr *b = ex_new(E_BINARY);
+            b->name = doc_dup_str(c == '+' ? "+" : "-");
+            b->a = left; b->b = r; left = b;
+            continue;
+        }
+        break;
+    }
+    return left;
+}
+
+static Expr *ep_cmp(EParser *p) {
+    Expr *left = ep_add(p);
+    if (left == nullptr) return nullptr;
+    for (;;) {
+        ep_ws(p);
+        const char *op = nullptr;
+        if (ep_str_startswith(p, "==")) { op = "=="; p->pos += 2; }
+        else if (ep_str_startswith(p, "!=")) { op = "!="; p->pos += 2; }
+        else if (ep_str_startswith(p, "<=")) { op = "<="; p->pos += 2; }
+        else if (ep_str_startswith(p, ">=")) { op = ">="; p->pos += 2; }
+        else if (ep_peek(p) == '<') { op = "<"; p->pos++; }
+        else if (ep_peek(p) == '>') { op = ">"; p->pos++; }
+        if (op == nullptr) break;
+        Expr *r = ep_add(p);
+        if (r == nullptr) return nullptr;
+        Expr *b = ex_new(E_BINARY);
+        b->name = doc_dup_str(op);
+        b->a = left; b->b = r; left = b;
+    }
+    return left;
+}
+
+static Expr *ep_and(EParser *p) {
+    Expr *left = ep_cmp(p);
+    if (left == nullptr) return nullptr;
+    for (;;) {
+        if (!ep_take_word(p, "and")) break;
+        Expr *r = ep_cmp(p);
+        if (r == nullptr) return nullptr;
+        Expr *b = ex_new(E_BINARY);
+        b->name = doc_dup_str("and");
+        b->a = left; b->b = r; left = b;
+    }
+    return left;
+}
+
+static Expr *ep_or(EParser *p) {
+    Expr *left = ep_and(p);
+    if (left == nullptr) return nullptr;
+    for (;;) {
+        if (!ep_take_word(p, "or")) break;
+        Expr *r = ep_and(p);
+        if (r == nullptr) return nullptr;
+        Expr *b = ex_new(E_BINARY);
+        b->name = doc_dup_str("or");
+        b->a = left; b->b = r; left = b;
+    }
+    return left;
+}
+
+static Expr *ep_alt(EParser *p) {
+    Expr *left = ep_or(p);
+    if (left == nullptr) return nullptr;
+    for (;;) {
+        ep_ws(p);
+        if (!ep_str_startswith(p, "//")) break;
+        p->pos += 2;
+        Expr *r = ep_or(p);
+        if (r == nullptr) return nullptr;
+        Expr *b = ex_new(E_BINARY);
+        b->name = doc_dup_str("//");
+        b->a = left; b->b = r; left = b;
+    }
+    return left;
+}
+
+static Expr *ep_assign(EParser *p) {
+    Expr *left = ep_alt(p);
+    if (left == nullptr) return nullptr;
+    ep_ws(p);
+    const char *op = nullptr;
+    if (ep_str_startswith(p, "|=")) { op = "|="; p->pos += 2; }
+    else if (ep_str_startswith(p, "+=")) { op = "+="; p->pos += 2; }
+    else if (ep_str_startswith(p, "-=")) { op = "-="; p->pos += 2; }
+    else if (ep_str_startswith(p, "*=")) { op = "*="; p->pos += 2; }
+    else if (ep_str_startswith(p, "==")) { op = nullptr; }
+    else if (ep_peek(p) == '=') { op = "="; p->pos++; }
+    if (op == nullptr) return left;
+    Expr *rhs = ep_assign(p);
+    if (rhs == nullptr) return nullptr;
+    Expr *a = ex_new(E_ASSIGN);
+    a->name = doc_dup_str(op);
+    a->a = left;
+    a->b = rhs;
+    return a;
+}
+
+static Expr *ep_comma(EParser *p) {
+    Expr *left = ep_assign(p);
+    if (left == nullptr) return nullptr;
+    for (;;) {
+        ep_ws(p);
+        if (ep_peek(p) != ',') break;
+        p->pos++;
+        Expr *r = ep_assign(p);
+        if (r == nullptr) return nullptr;
+        Expr *b = ex_new(E_COMMA);
+        b->a = left; b->b = r; left = b;
+    }
+    return left;
+}
+
+/* pipe level, no top-level comma (for object values and call arguments) */
+static Expr *ep_pipe_nc(EParser *p) {
+    Expr *left = ep_assign(p);
+    if (left == nullptr) return nullptr;
+    for (;;) {
+        ep_ws(p);
+        if (ep_peek(p) != '|' || ep_str_startswith(p, "|=")) break;
+        p->pos++;
+        Expr *r = ep_assign(p);
+        if (r == nullptr) return nullptr;
+        Expr *b = ex_new(E_PIPE);
+        b->a = left; b->b = r; left = b;
+    }
+    return left;
+}
+
+static Expr *ep_pipe(EParser *p) {
+    Expr *left = ep_comma(p);
+    if (left == nullptr) return nullptr;
+    ep_ws(p);
+    if (ep_take_word(p, "as")) {
+        ep_ws(p);
+        char *vname = nullptr;
+        if (ep_peek(p) == '$') {
+            p->pos++;
+            size_t st = p->pos;
+            while (p->pos < p->len && ep_is_ident_char((unsigned char)p->s[p->pos])) p->pos++;
+            vname = doc_dup(p->s + st, p->pos - st);
+        } else {
+            ep_err("expected $name after 'as'");
+            return nullptr;
+        }
+        if (!ep_take_word(p, "ref")) { /* optional ref */ }
+        ep_ws(p);
+        if (ep_peek(p) != '$' && p->pos >= 0) {
+            /* handled above */
+        }
+        ep_ws(p);
+        if (ep_peek(p) != '|') { ep_err("expected '|' after as $%s", vname); return nullptr; }
+        p->pos++;
+        Expr *body = ep_pipe(p);
+        if (body == nullptr) return nullptr;
+        Expr *b = ex_new(E_VAR_BIND);
+        b->a = left;
+        b->name = vname;
+        b->b = body;
+        return b;
+    }
+    for (;;) {
+        ep_ws(p);
+        if (ep_peek(p) != '|' || ep_str_startswith(p, "|=")) break;
+        p->pos++;
+        Expr *r = ep_comma(p);
+        if (r == nullptr) return nullptr;
+        Expr *b = ex_new(E_PIPE);
+        b->a = left; b->b = r; left = b;
+    }
+    return left;
+}
+
+static CPLUS_NULLABLE Expr *expr_parse(const char *s, size_t len) {
+    EParser p;
+    p.s = s;
+    p.len = len;
+    p.pos = 0;
+    Expr *e = ep_pipe(&p);
+    if (e == nullptr) return nullptr;
+    ep_ws(&p);
+    if (p.pos != p.len) {
+        ep_err("unexpected '%c' in expression", p.s[p.pos]);
+        return nullptr;
+    }
+    return e;
+}
+
+/* ------------------------------------------------------------------ */
+/* Expression language: evaluation                                     */
+/* ------------------------------------------------------------------ */
+
+typedef struct PathSeg {
+    int is_index;
+    long long idx;
+    char *key;
+    struct PathSeg * CPLUS_NULLABLE prev;
+} PathSeg;
+
+typedef struct {
+    Node *v;
+    PathSeg * CPLUS_NULLABLE path;
+} RVal;
+
+typedef struct {
+    RVal * CPLUS_NULLABLE items;
+    int count;
+    int cap;
+} Res;
+
+typedef struct VarBind {
+    char *name;
+    Node *val;
+    struct VarBind * CPLUS_NULLABLE next;
+} VarBind;
+
+typedef struct {
+    Node *root;
+    int doc_index;
+    int file_index;
+    VarBind * CPLUS_NULLABLE vars;
+    int quiet;
+    int depth;
+} Env;
+
+static RVal rval(Node *v, PathSeg * CPLUS_NULLABLE p) {
+    RVal r;
+    r.v = v;
+    r.path = p;
+    return r;
+}
+
+static Res res_new(void) {
+    Res r;
+    memset(&r, 0, sizeof(Res));
+    return r;
+}
+
+static void res_add(Res *r, Node *v, PathSeg * CPLUS_NULLABLE p) {
+    if (r->count == r->cap) {
+        int ncap = r->cap == 0 ? 4 : r->cap * 2;
+        RVal *ni = (RVal *)doc_alloc((size_t)ncap * sizeof(RVal));
+        for (int i = 0; i < r->count; i++) ni[i] = r->items[i];
+        r->items = ni;
+        r->cap = ncap;
+    }
+    r->items[r->count].v = v;
+    r->items[r->count].path = p;
+    r->count++;
+}
+
+static Res res_one(Node *v, PathSeg * CPLUS_NULLABLE p) {
+    Res r = res_new();
+    res_add(&r, v, p);
+    return r;
+}
+
+static void res_extend(Res *dst, Res *src) {
+    for (int i = 0; i < src->count; i++) res_add(dst, src->items[i].v, src->items[i].path);
+}
+
+static PathSeg *path_push_key(PathSeg * CPLUS_NULLABLE prev, const char *key) {
+    PathSeg *s = (PathSeg *)doc_alloc(sizeof(PathSeg));
+    memset(s, 0, sizeof(PathSeg));
+    s->is_index = 0;
+    s->key = doc_dup_str(key);
+    s->prev = prev;
+    return s;
+}
+
+static PathSeg *path_push_idx(PathSeg * CPLUS_NULLABLE prev, long long idx) {
+    PathSeg *s = (PathSeg *)doc_alloc(sizeof(PathSeg));
+    memset(s, 0, sizeof(PathSeg));
+    s->is_index = 1;
+    s->idx = idx;
+    s->prev = prev;
+    return s;
+}
+
+static const char *node_type_name(Node *n) {
+    n = node_deref(n);
+    if (n == (Node *)0) return "null";
+    switch (n->type) {
+    case N_NULL: return "null";
+    case N_BOOL: return "boolean";
+    case N_INT:
+    case N_FLOAT: return "number";
+    case N_STR: return "string";
+    case N_ARR: return "array";
+    case N_OBJ: return "object";
+    default: return "null";
+    }
+}
+
+static int glob_match(const char *pat, const char *s) {
+    while (*pat != 0) {
+        if (*pat == '*') {
+            while (*pat == '*') pat++;
+            if (*pat == 0) return 1;
+            for (const char *q = s; ; q++) {
+                if (glob_match(pat, q)) return 1;
+                if (*q == 0) return 0;
+            }
+        }
+        if (*s == 0 || *pat != *s) return 0;
+        pat++;
+        s++;
+    }
+    return *s == 0;
+}
+
+static int node_deep_eq(Node *a, Node *b) {
+    a = node_deref(a);
+    b = node_deref(b);
+    if (a == (Node *)0) a = node_null();
+    if (b == (Node *)0) b = node_null();
+    if (a == b) return 1;
+    if ((a->type == N_INT || a->type == N_FLOAT) && (b->type == N_INT || b->type == N_FLOAT)) {
+        double da = a->type == N_INT ? (double)a->ival : a->fval;
+        double db = b->type == N_INT ? (double)b->ival : b->fval;
+        return da == db;
+    }
+    if (a->type != b->type) return 0;
+    switch (a->type) {
+    case N_NULL: return 1;
+    case N_BOOL: return a->bval == b->bval;
+    case N_STR: return strcmp(a->sval == (char *)0 ? "" : a->sval, b->sval == (char *)0 ? "" : b->sval) == 0;
+    case N_ARR:
+        if (a->count != b->count) return 0;
+        for (int i = 0; i < a->count; i++) if (!node_deep_eq(a->items[i], b->items[i])) return 0;
+        return 1;
+    case N_OBJ:
+        if (a->count != b->count) return 0;
+        for (int i = 0; i < a->count; i++) {
+            Node *bv = node_get(b, a->items[i]->key == (char *)0 ? "" : a->items[i]->key);
+            if (bv == (Node *)0) return 0;
+            if (!node_deep_eq(a->items[i], bv)) return 0;
+        }
+        return 1;
+    default: return 0;
+    }
+}
+
+static int node_cmp(Node *a, Node *b) {
+    a = node_deref(a);
+    b = node_deref(b);
+    if (a == (Node *)0) a = node_null();
+    if (b == (Node *)0) b = node_null();
+    if ((a->type == N_INT || a->type == N_FLOAT) && (b->type == N_INT || b->type == N_FLOAT)) {
+        double da = a->type == N_INT ? (double)a->ival : a->fval;
+        double db = b->type == N_INT ? (double)b->ival : b->fval;
+        return da < db ? -1 : (da > db ? 1 : 0);
+    }
+    if (a->type == N_STR && b->type == N_STR) {
+        int c = strcmp(a->sval == (char *)0 ? "" : a->sval, b->sval == (char *)0 ? "" : b->sval);
+        return c < 0 ? -1 : (c > 0 ? 1 : 0);
+    }
+    if (a->type == N_BOOL && b->type == N_BOOL) return a->bval - b->bval;
+    if (a->type == N_NULL && b->type == N_NULL) return 0;
+    if (a->type == N_NULL) return -1;
+    if (b->type == N_NULL) return 1;
+    return (int)a->type - (int)b->type;
+}
+
+static int node_is_number(Node *n) {
+    n = node_deref(n);
+    return n != (Node *)0 && (n->type == N_INT || n->type == N_FLOAT);
+}
+
+static double node_num(Node *n) {
+    n = node_deref(n);
+    if (n == (Node *)0) return 0.0;
+    if (n->type == N_INT) return (double)n->ival;
+    if (n->type == N_FLOAT) return n->fval;
+    if (n->type == N_STR) return strtod(n->sval == (char *)0 ? "" : n->sval, (char **)0);
+    if (n->type == N_BOOL) return n->bval ? 1.0 : 0.0;
+    return 0.0;
+}
+
+static void node_to_text(Buf *b, Node *n) {
+    n = node_deref(n);
+    if (n == (Node *)0 || n->type == N_NULL) return;
+    if (n->type == N_STR) { b->append(n->sval == (char *)0 ? "" : n->sval); return; }
+    if (n->type == N_BOOL) { b->append(n->bval ? "true" : "false"); return; }
+    if (n->type == N_INT) { b->printf("%lld", n->ival); return; }
+    if (n->type == N_FLOAT) {
+        char tmp[64];
+        if (n->fval == (double)(long long)n->fval && n->fval < 1e15 && n->fval > -1e15) snprintf(tmp, sizeof(tmp), "%.1f", n->fval);
+        else snprintf(tmp, sizeof(tmp), "%.17g", n->fval);
+        b->append(tmp);
+        return;
+    }
+    if (n->type == N_ARR) {
+        b->append_ch('[');
+        for (int i = 0; i < n->count; i++) { if (i > 0) b->append(","); node_to_text(b, n->items[i]); }
+        b->append_ch(']');
+        return;
+    }
+    if (n->type == N_OBJ) {
+        b->append_ch('{');
+        for (int i = 0; i < n->count; i++) {
+            if (i > 0) b->append(",");
+            json_quote(b, n->items[i]->key == (char *)0 ? "" : n->items[i]->key);
+            b->append_ch(':');
+            node_to_text(b, n->items[i]);
+        }
+        b->append_ch('}');
+        return;
+    }
+}
+
+static Node *node_make_num(double d) {
+    if (d == (double)(long long)d && d < 9e15 && d > -9e15) return node_int((long long)d);
+    return node_float(d);
+}
+
+/* Merge `over` into a copy of `base`. mode: 0 replace, '+' concat arrays, 'd' merge by index,
+ * 'n' only add what isn't there, '?' only change what is there. */
+static Node *node_merge(Node *base, Node *over, int mode) {
+    base = node_deref(base);
+    over = node_deref(over);
+    Node *res = node_clone(base);
+    if (res->type != N_OBJ || over == (Node *)0 || over->type != N_OBJ) return node_clone(over);
+    for (int i = 0; i < over->count; i++) {
+        Node *ov = over->items[i];
+        const char *key = ov->key == (char *)0 ? "" : ov->key;
+        Node *cur = node_get(res, key);
+        if (mode == 'n' && cur != (Node *)0) continue;
+        if (mode == '?' && cur == (Node *)0) continue;
+        if (cur != (Node *)0 && (cur->type == N_OBJ || cur->type == N_ARR) &&
+            (node_deref(ov)->type == N_OBJ || node_deref(ov)->type == N_ARR)) {
+            if (cur->type == N_OBJ && node_deref(ov)->type == N_OBJ) {
+                Node *m = node_merge(cur, ov, mode);
+                Node *m2 = m;
+                int idx = -1;
+                for (int k = 0; k < res->count; k++) if (res->items[k] == cur) idx = k;
+                if (idx >= 0) { m2->key = cur->key; res->items[idx] = m2; }
+                continue;
+            }
+            if (cur->type == N_ARR && node_deref(ov)->type == N_ARR) {
+                if (mode == '+') {
+                    Node *m = node_clone(cur);
+                    for (int k = 0; k < node_deref(ov)->count; k++) node_add(m, node_clone(node_deref(ov)->items[k]));
+                    m->key = cur->key;
+                    int idx = -1;
+                    for (int k = 0; k < res->count; k++) if (res->items[k] == cur) idx = k;
+                    if (idx >= 0) res->items[idx] = m;
+                    continue;
+                }
+                if (mode == 'd') {
+                    Node *m = node_clone(cur);
+                    Node *o = node_deref(ov);
+                    for (int k = 0; k < o->count; k++) {
+                        if (k >= m->count) node_add(m, node_clone(o->items[k]));
+                        else m->items[k] = node_merge(m->items[k], o->items[k], mode);
+                    }
+                    m->key = cur->key;
+                    int idx = -1;
+                    for (int k = 0; k < res->count; k++) if (res->items[k] == cur) idx = k;
+                    if (idx >= 0) res->items[idx] = m;
+                    continue;
+                }
+            }
+        }
+        Node *cp = node_clone(ov);
+        cp->key = doc_dup_str(key);
+        if (cur != (Node *)0) {
+            for (int k = 0; k < res->count; k++) if (res->items[k] == cur) { res->items[k] = cp; break; }
+        } else {
+            node_add(res, cp);
+        }
+    }
+    return res;
+}
+
+static CPLUS_NULLABLE Node *node_binop(const char *op, Node *a, Node *b, Env *env);
+
+static void env_set_var(Env *env, const char *name, Node *v) {
+    VarBind *vb = (VarBind *)doc_alloc(sizeof(VarBind));
+    vb->name = doc_dup_str(name);
+    vb->val = v;
+    vb->next = env->vars;
+    env->vars = vb;
+}
+
+static CPLUS_NULLABLE Node *env_get_var(Env *env, const char *name) {
+    for (VarBind *vb = env->vars; vb != (VarBind *)0; vb = vb->next) {
+        if (strcmp(vb->name, name) == 0) return vb->val;
+    }
+    return (Node *)0;
+}
+
+static CPLUS_NULLABLE Node *path_child(Node *root, PathSeg * CPLUS_NULLABLE leaf, int drop_last) {
+    PathSeg *segs[128];
+    int n = 0;
+    for (PathSeg *s = leaf; s != (PathSeg *)0 && n < 128; s = s->prev) segs[n++] = s;
+    if (drop_last) n--;
+    Node *cur = root;
+    for (int k = n - 1; k >= 0; k--) {
+        cur = node_deref(cur);
+        if (cur == (Node *)0) return (Node *)0;
+        PathSeg *s = segs[k];
+        if (s->is_index) {
+            if (cur->type != N_ARR) return (Node *)0;
+            long long ix = s->idx < 0 ? (long long)cur->count + s->idx : s->idx;
+            if (ix < 0 || ix >= cur->count) return (Node *)0;
+            cur = cur->items[ix];
+        } else {
+            if (cur->type != N_OBJ) return (Node *)0;
+            cur = node_get(cur, s->key);
+            if (cur == (Node *)0) return (Node *)0;
+        }
+    }
+    return cur;
+}
+
+static void replace_member(Node *obj, const char *key, Node *val) {
+    for (int i = 0; i < obj->count; i++) {
+        if (obj->items[i]->key != (char *)0 && strcmp(obj->items[i]->key, key) == 0) {
+            val->key = obj->items[i]->key;
+            obj->items[i] = val;
+            return;
+        }
+    }
+    node_set(obj, key, val);
+}
+
+static void set_at_rootptr(Node **rootp, PathSeg * CPLUS_NULLABLE leaf, Node *val) {
+    PathSeg *segs[128];
+    int n = 0;
+    for (PathSeg *s = leaf; s != (PathSeg *)0 && n < 128; s = s->prev) segs[n++] = s;
+    if (n == 0) { *rootp = val; return; }
+    Node *cur = *rootp;
+    if (cur == (Node *)0 || (cur->type != N_OBJ && cur->type != N_ARR)) {
+        cur = segs[n - 1]->is_index ? node_new(N_ARR) : node_new(N_OBJ);
+        *rootp = cur;
+    }
+    for (int k = n - 1; k >= 0; k--) {
+        PathSeg *s = segs[k];
+        int last = k == 0;
+        if (s->is_index) {
+            if (cur->type != N_ARR) return;
+            long long ix = s->idx;
+            if (ix < 0) ix = (long long)cur->count + ix;
+            if (ix < 0) ix = 0;
+            while (cur->count <= ix) node_add(cur, node_null());
+            if (last) { cur->items[ix] = val; return; }
+            cur = cur->items[ix];
+            continue;
+        }
+        if (cur->type != N_OBJ) return;
+        if (last) {
+            Node *child = node_get(cur, s->key);
+            if (child == (Node *)0) node_set(cur, s->key, val);
+            else replace_member(cur, s->key, val);
+            return;
+        }
+        Node *child = node_get(cur, s->key);
+        if (child == (Node *)0 || (node_deref(child)->type != N_OBJ && node_deref(child)->type != N_ARR)) {
+            Node *newc = segs[k - 1]->is_index ? node_new(N_ARR) : node_new(N_OBJ);
+            if (child == (Node *)0) node_set(cur, s->key, newc);
+            else replace_member(cur, s->key, newc);
+            child = newc;
+        }
+        cur = node_deref(child);
+    }
+}
+
+static void set_at_path(Env *env, PathSeg * CPLUS_NULLABLE leaf, Node *val) {
+    set_at_rootptr(&env->root, leaf, val);
+}
+
+static void del_at_rootptr(Node **rootp, PathSeg * CPLUS_NULLABLE leaf) {
+    if (leaf == (PathSeg *)0) { *rootp = node_null(); return; }
+    Node *parent = leaf->prev == (PathSeg *)0 ? *rootp : path_child(*rootp, leaf->prev, 0);
+    parent = node_deref(parent);
+    if (parent == (Node *)0) return;
+    if (leaf->is_index) {
+        if (parent->type != N_ARR) return;
+        long long ix = leaf->idx < 0 ? (long long)parent->count + leaf->idx : leaf->idx;
+        if (ix < 0 || ix >= parent->count) return;
+        for (int i = (int)ix; i + 1 < parent->count; i++) parent->items[i] = parent->items[i + 1];
+        parent->count--;
+    } else {
+        if (parent->type != N_OBJ) return;
+        for (int i = 0; i < parent->count; i++) {
+            if (parent->items[i]->key != (char *)0 && strcmp(parent->items[i]->key, leaf->key) == 0) {
+                for (int k = i; k + 1 < parent->count; k++) parent->items[k] = parent->items[k + 1];
+                parent->count--;
+                return;
+            }
+        }
+    }
+}
+
+static void del_at_path(Env *env, PathSeg * CPLUS_NULLABLE leaf) {
+    del_at_rootptr(&env->root, leaf);
+}
+
+static Res ev(Expr *e, Env *env, RVal in);
+
+/* Find all values at a path from result objects. */
+static Node *build_path_array(PathSeg * CPLUS_NULLABLE leaf) {
+    PathSeg *segs[128];
+    int n = 0;
+    for (PathSeg *s = leaf; s != (PathSeg *)0 && n < 128; s = s->prev) segs[n++] = s;
+    Node *arr = node_new(N_ARR);
+    for (int k = n - 1; k >= 0; k--) {
+        if (segs[k]->is_index) node_add(arr, node_int(segs[k]->idx));
+        else node_add(arr, node_str(segs[k]->key));
+    }
+    return arr;
+}
+
+static PathSeg *path_from_array(Node *arr, PathSeg * CPLUS_NULLABLE base) {
+    PathSeg *cur = base;
+    arr = node_deref(arr);
+    if (arr == (Node *)0 || arr->type != N_ARR) return cur;
+    for (int i = 0; i < arr->count; i++) {
+        Node *it = node_deref(arr->items[i]);
+        if (it == (Node *)0) continue;
+        if (it->type == N_INT) cur = path_push_idx(cur, it->ival);
+        else if (it->type == N_STR) cur = path_push_key(cur, it->sval == (char *)0 ? "" : it->sval);
+        else if (it->type == N_FLOAT) cur = path_push_idx(cur, (long long)it->fval);
+    }
+    return cur;
+}
+
+static void recurse_collect(Node *v, PathSeg * CPLUS_NULLABLE p, Res *out, int depth) {
+    if (depth > 128) return;
+    res_add(out, v, p);
+    Node *d = node_deref(v);
+    if (d == (Node *)0) return;
+    if (d->type == N_OBJ) {
+        for (int i = 0; i < d->count; i++)
+            recurse_collect(d->items[i], path_push_key(p, d->items[i]->key == (char *)0 ? "" : d->items[i]->key), out, depth + 1);
+    } else if (d->type == N_ARR) {
+        for (int i = 0; i < d->count; i++)
+            recurse_collect(d->items[i], path_push_idx(p, i), out, depth + 1);
+    }
+}
+
+/* Flatten an array result list into one array node. */
+static Node *res_to_array(Res *r) {
+    Node *arr = node_new(N_ARR);
+    for (int i = 0; i < r->count; i++) node_add(arr, r->items[i].v);
+    return arr;
+}
+
+static CPLUS_NULLABLE Node *ev_arg(Expr *arg, Env *env, RVal in, int *ok) {
+    Res r = ev(arg, env, in);
+    if (r.count == 0) { *ok = 0; return node_null(); }
+    *ok = 1;
+    return r.items[0].v;
+}
+
+static CPLUS_NULLABLE char *ev_arg_str(Expr *arg, Env *env, RVal in, int *ok) {
+    Node *v = ev_arg(arg, env, in, ok);
+    if (!*ok) return nullptr;
+    v = node_deref(v);
+    if (v == (Node *)0 || v->type != N_STR) {
+        if (v != (Node *)0 && (v->type == N_INT || v->type == N_FLOAT || v->type == N_BOOL)) {
+            Buf b = Buf();
+            node_to_text(&b, v);
+            return doc_dup_str(b.cstr());
+        }
+        *ok = 0;
+        return nullptr;
+    }
+    return v->sval == (char *)0 ? doc_dup_str("") : v->sval;
+}
+
+static int ev_call_builtin(Expr *e, Env *env, RVal in, Res *out, const char *name);
+
+static Res ev_assign(Expr *e, Env *env, RVal in) {
+    Res out = res_new();
+    Node *base = in.path == (PathSeg *)0 ? in.v : env->root;
+    if (base == (Node *)0) base = node_null();
+    Res targets = ev(e->a, env, rval(base, nullptr));
+    const char *op = e->name;
+    if (strcmp(op, "=") == 0) {
+        Res rhs = ev(e->b, env, rval(base, nullptr));
+        for (int i = 0; i < rhs.count; i++) {
+            for (int k = 0; k < targets.count; k++) {
+                if (targets.items[k].path == (PathSeg *)0) continue;
+                set_at_rootptr(&base, targets.items[k].path, node_clone(rhs.items[i].v));
+            }
+        }
+    } else {
+        for (int k = 0; k < targets.count; k++) {
+            if (targets.items[k].path == (PathSeg *)0) continue;
+            Node *old = node_deref(targets.items[k].v);
+            Res rr = ev(e->b, env, targets.items[k]);
+            if (rr.count == 0) continue;
+            Node *newv = rr.items[0].v;
+            if (strcmp(op, "|=") == 0) {
+                set_at_rootptr(&base, targets.items[k].path, node_clone(newv));
+            } else {
+                Node *combined = node_binop(op[0] == '+' ? "+" : (op[0] == '-' ? "-" : "*"), old, newv, env);
+                if (combined != (Node *)0) set_at_rootptr(&base, targets.items[k].path, combined);
+            }
+        }
+    }
+    if (in.path == (PathSeg *)0) env->root = base;
+    res_add(&out, base, (PathSeg *)0);
+    return out;
+}
+
+static Res ev(Expr *e, Env *env, RVal in) {
+    Res out = res_new();
+    if (e == (Expr *)0) return out;
+    if (env->depth > 200) { set_err("expression nested too deep"); return out; }
+    switch (e->kind) {
+    case E_IDENT:
+        res_add(&out, in.v, in.path);
+        return out;
+    case E_FIELD: {
+        Res base = ev(e->a, env, in);
+        for (int i = 0; i < base.count; i++) {
+            Node *v = node_deref(base.items[i].v);
+            if (v != (Node *)0 && v->type == N_OBJ) {
+                if (strchr(e->name, '*') != (char *)0) {
+                    for (int k = 0; k < v->count; k++) {
+                        const char *key = v->items[k]->key == (char *)0 ? "" : v->items[k]->key;
+                        if (glob_match(e->name, key))
+                            res_add(&out, v->items[k], path_push_key(base.items[i].path, key));
+                    }
+                } else {
+                    Node *m = node_get(v, e->name);
+                    if (m != (Node *)0) res_add(&out, m, path_push_key(base.items[i].path, e->name));
+                    else res_add(&out, node_null(), path_push_key(base.items[i].path, e->name));
+                }
+            } else if (v != (Node *)0 && v->type == N_ARR) {
+                if (e->opt || env->quiet > 0) continue;
+                char msg[256];
+                snprintf(msg, sizeof(msg), "cannot index array with \"%s\"", e->name);
+                set_err("%s", msg);
+                return res_new();
+            } else {
+                res_add(&out, node_null(), path_push_key(base.items[i].path, e->name));
+            }
+        }
+        return out;
+    }
+    case E_INDEX: {
+        Res base = ev(e->a, env, in);
+        Res ix = ev(e->b, env, in);
+        for (int i = 0; i < base.count; i++) {
+            Node *v = node_deref(base.items[i].v);
+            for (int k = 0; k < ix.count; k++) {
+                Node *iv = node_deref(ix.items[k].v);
+                if (iv != (Node *)0 && iv->type == N_STR && v != (Node *)0 && v->type == N_OBJ) {
+                    Node *m = node_get(v, iv->sval);
+                    res_add(&out, m != (Node *)0 ? m : node_null(), path_push_key(base.items[i].path, iv->sval));
+                } else if (iv != (Node *)0 && (iv->type == N_INT || iv->type == N_FLOAT) && v != (Node *)0 && v->type == N_ARR) {
+                    long long idx = iv->type == N_INT ? iv->ival : (long long)iv->fval;
+                    if (idx < 0) idx = (long long)v->count + idx;
+                    if (idx >= 0 && idx < v->count) res_add(&out, v->items[idx], path_push_idx(base.items[i].path, idx));
+                    else res_add(&out, node_null(), path_push_idx(base.items[i].path, idx));
+                } else if (iv != (Node *)0 && (iv->type == N_INT || iv->type == N_FLOAT)) {
+                    long long idx = iv->type == N_INT ? iv->ival : (long long)iv->fval;
+                    if (idx < 0) idx = (long long)v->count + idx;
+                    res_add(&out, node_null(), path_push_idx(base.items[i].path, idx));
+                } else if (iv != (Node *)0 && iv->type == N_STR) {
+                    res_add(&out, node_null(), path_push_key(base.items[i].path, iv->sval));
+                } else if (!e->opt && env->quiet == 0) {
+                    set_err("cannot index %s", node_type_name(v));
+                    return res_new();
+                }
+            }
+        }
+        return out;
+    }
+    case E_SLICE: {
+        Res base = ev(e->a, env, in);
+        int ok1 = 1, ok2 = 1;
+        CPLUS_NULLABLE Node *from_v = e->b == (Expr *)0 ? (Node *)0 : ev_arg(e->b, env, in, &ok1);
+        CPLUS_NULLABLE Node *to_v = e->c == (Expr *)0 ? (Node *)0 : ev_arg(e->c, env, in, &ok2);
+        for (int i = 0; i < base.count; i++) {
+            Node *v = node_deref(base.items[i].v);
+            if (v == (Node *)0) continue;
+            if (v->type == N_ARR) {
+                long long cnt = v->count;
+                long long a = (from_v == (Node *)0) ? 0 : (long long)node_num(from_v);
+                long long b = (to_v == (Node *)0) ? cnt : (long long)node_num(to_v);
+                if (a < 0) a += cnt;
+                if (b < 0) b += cnt;
+                if (a < 0) a = 0;
+                if (b > cnt) b = cnt;
+                Node *arr = node_new(N_ARR);
+                for (long long k = a; k < b; k++) node_add(arr, v->items[k]);
+                res_add(&out, arr, (PathSeg *)0);
+            } else if (v->type == N_STR) {
+                const char *s = v->sval == (char *)0 ? "" : v->sval;
+                long long cnt = (long long)strlen(s);
+                long long a = (from_v == (Node *)0) ? 0 : (long long)node_num(from_v);
+                long long b = (to_v == (Node *)0) ? cnt : (long long)node_num(to_v);
+                if (a < 0) a += cnt;
+                if (b < 0) b += cnt;
+                if (a < 0) a = 0;
+                if (b > cnt) b = cnt;
+                if (b < a) b = a;
+                res_add(&out, node_strn(s + a, (size_t)(b - a)), (PathSeg *)0);
+            }
+        }
+        return out;
+    }
+    case E_ITER: {
+        Res base = ev(e->a, env, in);
+        for (int i = 0; i < base.count; i++) {
+            Node *v = node_deref(base.items[i].v);
+            if (v == (Node *)0 || v->type == N_NULL) continue;
+            if (v->type == N_ARR) {
+                for (int k = 0; k < v->count; k++)
+                    res_add(&out, v->items[k], path_push_idx(base.items[i].path, k));
+            } else if (v->type == N_OBJ) {
+                for (int k = 0; k < v->count; k++)
+                    res_add(&out, v->items[k], path_push_key(base.items[i].path, v->items[k]->key == (char *)0 ? "" : v->items[k]->key));
+            } else {
+                if (e->opt || env->quiet > 0) continue;
+                set_err("cannot iterate over %s", node_type_name(v));
+                return res_new();
+            }
+        }
+        return out;
+    }
+    case E_RECURSE:
+        recurse_collect(in.v, in.path, &out, 0);
+        return out;
+    case E_LITERAL:
+        res_add(&out, e->lit, (PathSeg *)0);
+        return out;
+    case E_STR_INTERP: {
+        Buf b = Buf();
+        for (int i = 0; i < e->argc; i++) {
+            Expr *part = e->args[i];
+            if (part->kind == E_LITERAL) {
+                node_to_text(&b, part->lit);
+            } else {
+                Res r = ev(part, env, in);
+                if (r.count > 0) node_to_text(&b, r.items[0].v);
+            }
+        }
+        res_add(&out, node_strn(b.cstr(), b.size()), (PathSeg *)0);
+        return out;
+    }
+    case E_PIPE: {
+        Res left = ev(e->a, env, in);
+        for (int i = 0; i < left.count; i++) {
+            Res right = ev(e->b, env, left.items[i]);
+            res_extend(&out, &right);
+        }
+        return out;
+    }
+    case E_COMMA: {
+        Res left = ev(e->a, env, in);
+        Res right = ev(e->b, env, in);
+        res_extend(&out, &left);
+        res_extend(&out, &right);
+        return out;
+    }
+    case E_ARRAY: {
+        Node *arr = node_new(N_ARR);
+        if (e->a != (Expr *)0) {
+            Res r = ev(e->a, env, in);
+            for (int i = 0; i < r.count; i++) node_add(arr, node_plain_clone(r.items[i].v));
+        }
+        res_add(&out, arr, (PathSeg *)0);
+        return out;
+    }
+    case E_OBJECT: {
+        Node *obj = node_new(N_OBJ);
+        int ok = 1;
+        for (int i = 0; i < e->nentries; i++) {
+            Buf kb = Buf();
+            if (e->static_keys != (char **)0 && e->static_keys[i] != (char *)0) {
+                kb.append(e->static_keys[i]);
+            } else {
+                Res kr = ev(e->keys[i], env, in);
+                if (kr.count > 0) node_to_text(&kb, kr.items[0].v);
+            }
+            Res vr = ev(e->args[i], env, in);
+            Node *val = vr.count > 0 ? node_plain_clone(vr.items[0].v) : node_null();
+            node_set(obj, kb.cstr(), val);
+            (void)ok;
+        }
+        res_add(&out, obj, (PathSeg *)0);
+        return out;
+    }
+    case E_CALL:
+        if (ev_call_builtin(e, env, in, &out, e->name)) return out;
+        if (env->quiet == 0) set_err("unknown function '%s'", e->name);
+        return res_new();
+    case E_BINARY: {
+        const char *op = e->name;
+        if (strcmp(op, "and") == 0 || strcmp(op, "or") == 0) {
+            Res left = ev(e->a, env, in);
+            for (int i = 0; i < left.count; i++) {
+                int lv = node_truthy(left.items[i].v);
+                if (strcmp(op, "and") == 0 && !lv) { res_add(&out, node_bool(0), (PathSeg *)0); continue; }
+                if (strcmp(op, "or") == 0 && lv) { res_add(&out, node_bool(1), (PathSeg *)0); continue; }
+                Res right = ev(e->b, env, in);
+                for (int k = 0; k < right.count; k++) res_add(&out, node_bool(node_truthy(right.items[k].v)), (PathSeg *)0);
+            }
+            return out;
+        }
+        if (strcmp(op, "//") == 0) {
+            Res left = ev(e->a, env, in);
+            int any = 0;
+            for (int i = 0; i < left.count; i++) {
+                if (node_truthy(left.items[i].v)) { res_add(&out, left.items[i].v, left.items[i].path); any = 1; }
+            }
+            if (!any) {
+                Res right = ev(e->b, env, in);
+                res_extend(&out, &right);
+            }
+            return out;
+        }
+        Res left = ev(e->a, env, in);
+        for (int i = 0; i < left.count; i++) {
+            Res right = ev(e->b, env, in);
+            for (int k = 0; k < right.count; k++) {
+                Node *r = node_binop(op, left.items[i].v, right.items[k].v, env);
+                if (r != (Node *)0) res_add(&out, r, (PathSeg *)0);
+            }
+        }
+        return out;
+    }
+    case E_UNARY: {
+        Res a = ev(e->a, env, in);
+        for (int i = 0; i < a.count; i++) {
+            Node *v = node_deref(a.items[i].v);
+            if (v != (Node *)0 && v->type == N_INT) res_add(&out, node_int(-v->ival), (PathSeg *)0);
+            else if (v != (Node *)0 && v->type == N_FLOAT) res_add(&out, node_float(-v->fval), (PathSeg *)0);
+            else res_add(&out, node_null(), (PathSeg *)0);
+        }
+        return out;
+    }
+    case E_IF: {
+        Res cond = ev(e->a, env, in);
+        int yes = 0;
+        for (int i = 0; i < cond.count; i++) if (node_truthy(cond.items[i].v)) yes = 1;
+        if (yes) return ev(e->b, env, in);
+        if (e->c != (Expr *)0) return ev(e->c, env, in);
+        res_add(&out, in.v, in.path);
+        return out;
+    }
+    case E_ASSIGN:
+        return ev_assign(e, env, in);
+    case E_VAR_BIND: {
+        Res vals = ev(e->a, env, in);
+        for (int i = 0; i < vals.count; i++) {
+            Env sub = *env;
+            sub.depth = env->depth + 1;
+            env_set_var(&sub, e->name, vals.items[i].v);
+            Res body = ev(e->b, &sub, in);
+            res_extend(&out, &body);
+        }
+        return out;
+    }
+    case E_VAR: {
+        Node *v = env_get_var(env, e->name);
+        if (v == (Node *)0) {
+            if (env->quiet == 0) set_err("undefined variable $%s", e->name);
+            return res_new();
+        }
+        res_add(&out, v, (PathSeg *)0);
+        return out;
+    }
+    case E_OPTIONAL: {
+        Env sub = *env;
+        sub.quiet = env->quiet + 1;
+        return ev(e->a, &sub, in);
+    }
+    }
+    return out;
+}
+
+static CPLUS_NULLABLE Node *node_binop(const char *op, Node *a, Node *b, Env *env) {
+    a = node_deref(a);
+    b = node_deref(b);
+    if (a == (Node *)0) a = node_null();
+    if (b == (Node *)0) b = node_null();
+    if (strcmp(op, "==") == 0 || strcmp(op, "!=") == 0) {
+        int eq;
+        if (b->type == N_STR && a->type == N_STR && strchr(b->sval == (char *)0 ? "" : b->sval, '*') != (char *)0)
+            eq = glob_match(b->sval, a->sval == (char *)0 ? "" : a->sval);
+        else eq = node_deep_eq(a, b);
+        if (strcmp(op, "!=") == 0) eq = !eq;
+        return node_bool(eq);
+    }
+    if (strcmp(op, "<") == 0) return node_bool(node_cmp(a, b) < 0);
+    if (strcmp(op, "<=") == 0) return node_bool(node_cmp(a, b) <= 0);
+    if (strcmp(op, ">") == 0) return node_bool(node_cmp(a, b) > 0);
+    if (strcmp(op, ">=") == 0) return node_bool(node_cmp(a, b) >= 0);
+    if (strcmp(op, "+") == 0) {
+        if (a->type == N_NULL) return node_clone(b);
+        if (b->type == N_NULL) return node_clone(a);
+        if (node_is_number(a) && node_is_number(b)) return node_make_num(node_num(a) + node_num(b));
+        if (a->type == N_STR && b->type == N_STR) {
+            Buf s = Buf();
+            s.append(a->sval == (char *)0 ? "" : a->sval);
+            s.append(b->sval == (char *)0 ? "" : b->sval);
+            return node_strn(s.cstr(), s.size());
+        }
+        if (a->type == N_ARR) {
+            Node *arr = node_clone(a);
+            if (b->type == N_ARR) for (int i = 0; i < b->count; i++) node_add(arr, node_clone(b->items[i]));
+            else node_add(arr, node_clone(b));
+            return arr;
+        }
+        if (a->type == N_OBJ && b->type == N_OBJ) {
+            Node *o = node_clone(a);
+            for (int i = 0; i < b->count; i++) {
+                Node *cp = node_clone(b->items[i]);
+                replace_member(o, b->items[i]->key == (char *)0 ? "" : b->items[i]->key, cp);
+                (void)o;
+            }
+            return o;
+        }
+        if (a->type == N_STR && b->type != N_STR) {
+            Buf s = Buf();
+            s.append(a->sval == (char *)0 ? "" : a->sval);
+            node_to_text(&s, b);
+            return node_strn(s.cstr(), s.size());
+        }
+        return node_null();
+    }
+    if (strcmp(op, "-") == 0) {
+        if (node_is_number(a) && node_is_number(b)) return node_make_num(node_num(a) - node_num(b));
+        if (a->type == N_ARR) {
+            Node *arr = node_new(N_ARR);
+            for (int i = 0; i < a->count; i++) {
+                int drop = 0;
+                if (b->type == N_ARR) { for (int k = 0; k < b->count; k++) if (node_deep_eq(a->items[i], b->items[k])) drop = 1; }
+                else if (node_deep_eq(a->items[i], b)) drop = 1;
+                if (!drop) node_add(arr, node_clone(a->items[i]));
+            }
+            return arr;
+        }
+        return node_null();
+    }
+    if (op[0] == '*') {
+        char flag = op[1];
+        if (flag == 0 && node_is_number(a) && node_is_number(b)) return node_make_num(node_num(a) * node_num(b));
+        if (flag == 0 && a->type == N_STR && node_is_number(b)) {
+            int n = (int)node_num(b);
+            Buf s = Buf();
+            for (int i = 0; i < n; i++) s.append(a->sval == (char *)0 ? "" : a->sval);
+            return node_strn(s.cstr(), s.size());
+        }
+        if (a->type == N_OBJ && b->type == N_OBJ) {
+            int mode = 0;
+            if (flag == '+') mode = '+';
+            else if (flag == 'd') mode = 'd';
+            else if (flag == 'n') mode = 'n';
+            else if (flag == '?') mode = '?';
+            return node_merge(a, b, mode);
+        }
+        if (flag == 0 && node_is_number(a) && node_is_number(b)) return node_make_num(node_num(a) * node_num(b));
+        return node_clone(b);
+    }
+    if (strcmp(op, "/") == 0) {
+        if (node_is_number(a) && node_is_number(b)) {
+            double d = node_num(b);
+            if (d == 0.0) { set_err("division by zero"); return (Node *)0; }
+            return node_make_num(node_num(a) / d);
+        }
+        if (a->type == N_STR && b->type == N_STR) {
+            const char *s = a->sval == (char *)0 ? "" : a->sval;
+            const char *sep = b->sval == (char *)0 ? "" : b->sval;
+            size_t sl = strlen(sep);
+            Node *arr = node_new(N_ARR);
+            if (sl == 0) { node_add(arr, node_str(s)); return arr; }
+            const char *p = s;
+            for (;;) {
+                const char *q = strstr(p, sep);
+                if (q == (const char *)0) { node_add(arr, node_str(p)); break; }
+                node_add(arr, node_strn(p, (size_t)(q - p)));
+                p = q + sl;
+            }
+            return arr;
+        }
+        return node_null();
+    }
+    if (strcmp(op, "%") == 0) {
+        if (node_is_number(a) && node_is_number(b)) {
+            long long bb = (long long)node_num(b);
+            if (bb == 0) { set_err("division by zero"); return (Node *)0; }
+            return node_int((long long)node_num(a) % bb);
+        }
+        return node_null();
+    }
+    return (Node *)0;
+    (void)env;
+}
+
+/* yaml text for a node in a small compact form for interpolation errors etc. */
+static char *node_json_text(Node *n) {
+    Buf b = Buf();
+    node_to_text(&b, n);
+    return doc_dup(b.cstr(), b.size());
+}
+
+/* Forward decl for load. */
+static CPLUS_NULLABLE char *read_all(const char *path, size_t *len_out);
+
+static CPLUS_NULLABLE Node *eval_load_file(const char *path) {
+    size_t len = 0;
+    char *src = read_all(path, &len);
+    if (src == (char *)0) return (Node *)0;
+    const char *dot = strrchr(path, '.');
+    CPLUS_NULLABLE Node *r = nullptr;
+    if (dot != (const char *)0) {
+        if (strcmp(dot, ".json") == 0 || strcmp(dot, ".jsonc") == 0) r = json_parse(src, len);
+        else if (strcmp(dot, ".toml") == 0) r = toml_parse(src, len);
+        else if (strcmp(dot, ".xml") == 0) r = xml_parse_root(src, len);
+        else if (strcmp(dot, ".ini") == 0) r = ini_parse(src, len);
+        else if (strcmp(dot, ".csv") == 0) r = csv_parse_delim(src, len, ',');
+        else if (strcmp(dot, ".tsv") == 0) r = csv_parse_delim(src, len, '\t');
+    }
+    if (r == (Node *)0) r = yaml_parse(src, len);
+    return r;
+}
+
+/* Sort helper: insertion sort of decorated items. */
+typedef struct { Node *item; Node *key; } SortPair;
+
+static int ev_call_builtin(Expr *e, Env *env, RVal in, Res *out, const char *name) {
+    (void)env;
+    /* 0-argument filters and constants */
+    if (strcmp(name, "empty") == 0) return 1;
+    if (strcmp(name, "not") == 0) { res_add(out, node_bool(!node_truthy(in.v)), (PathSeg *)0); return 1; }
+    if (strcmp(name, "length") == 0) {
+        Node *v = node_deref(in.v);
+        long long n = 0;
+        if (v != (Node *)0) {
+            if (v->type == N_ARR || v->type == N_OBJ) n = v->count;
+            else if (v->type == N_STR) n = (long long)strlen(v->sval == (char *)0 ? "" : v->sval);
+            else if (v->type == N_NULL) n = 0;
+            else n = (long long)node_num(v);
+            if (n < 0) n = -n;
+        }
+        res_add(out, node_int(n), (PathSeg *)0);
+        return 1;
+    }
+    if (strcmp(name, "keys") == 0 || strcmp(name, "keys_unsorted") == 0) {
+        Node *v = node_deref(in.v);
+        Node *arr = node_new(N_ARR);
+        if (v != (Node *)0 && v->type == N_OBJ) {
+            for (int i = 0; i < v->count; i++) node_add(arr, node_str(v->items[i]->key == (char *)0 ? "" : v->items[i]->key));
+            if (strcmp(name, "keys") == 0) {
+                for (int i = 1; i < arr->count; i++) {
+                    Node *x = arr->items[i];
+                    int j = i - 1;
+                    while (j >= 0 && strcmp(arr->items[j]->sval, x->sval) > 0) { arr->items[j + 1] = arr->items[j]; j--; }
+                    arr->items[j + 1] = x;
+                }
+            }
+        } else if (v != (Node *)0 && v->type == N_ARR) {
+            for (int i = 0; i < v->count; i++) node_add(arr, node_int(i));
+        }
+        res_add(out, arr, (PathSeg *)0);
+        return 1;
+    }
+    if (strcmp(name, "type") == 0) { res_add(out, node_str(node_type_name(in.v)), (PathSeg *)0); return 1; }
+    if (strcmp(name, "kind") == 0) {
+        Node *v = node_deref(in.v);
+        const char *k = "scalar";
+        if (v != (Node *)0 && v->type == N_OBJ) k = "map";
+        else if (v != (Node *)0 && v->type == N_ARR) k = "seq";
+        res_add(out, node_str(k), (PathSeg *)0);
+        return 1;
+    }
+    if (strcmp(name, "tag") == 0) {
+        Node *v = node_deref(in.v);
+        const char *t = "!!null";
+        if (v != (Node *)0) {
+            if (v->type == N_STR) t = "!!str";
+            else if (v->type == N_INT) t = "!!int";
+            else if (v->type == N_FLOAT) t = "!!float";
+            else if (v->type == N_BOOL) t = "!!bool";
+            else if (v->type == N_OBJ) t = "!!map";
+            else if (v->type == N_ARR) t = "!!seq";
+        }
+        res_add(out, node_str(t), (PathSeg *)0);
+        return 1;
+    }
+    if (strcmp(name, "line_comment") == 0) {
+        Node *src = in.v;
+        if (src != (Node *)0 && src->line_comment != (char *)0) {
+            const char *s = src->line_comment;
+            if (s[0] == '#') {
+                s++;
+                if (s[0] == ' ') s++;
+            }
+            res_add(out, node_str(s), (PathSeg *)0);
+        } else res_add(out, node_null(), (PathSeg *)0);
+        return 1;
+    }
+    if (strcmp(name, "head_comment") == 0) {
+        Node *src = in.v;
+        if (src != (Node *)0 && src->head_comment != (char *)0) res_add(out, node_str(src->head_comment), (PathSeg *)0);
+        else res_add(out, node_null(), (PathSeg *)0);
+        return 1;
+    }
+    if (strcmp(name, "anchor") == 0 || strcmp(name, "alias") == 0) {
+        Node *src = in.v;
+        if (src != (Node *)0) {
+            const char *s = strcmp(name, "anchor") == 0 ? src->anchor : src->alias;
+            if (s != (char *)0) { res_add(out, node_str(s), (PathSeg *)0); return 1; }
+        }
+        res_add(out, node_null(), (PathSeg *)0);
+        return 1;
+    }
+    if (strcmp(name, "key") == 0) {
+        PathSeg *p = in.path;
+        if (p == (PathSeg *)0) res_add(out, node_null(), (PathSeg *)0);
+        else if (p->is_index) res_add(out, node_int(p->idx), (PathSeg *)0);
+        else res_add(out, node_str(p->key), (PathSeg *)0);
+        return 1;
+    }
+    if (strcmp(name, "path") == 0) {
+        res_add(out, build_path_array(in.path), (PathSeg *)0);
+        return 1;
+    }
+    if (strcmp(name, "root") == 0) { res_add(out, env->root, (PathSeg *)0); return 1; }
+    if (strcmp(name, "di") == 0 || strcmp(name, "document_index") == 0) { res_add(out, node_int(env->doc_index), (PathSeg *)0); return 1; }
+    if (strcmp(name, "fi") == 0 || strcmp(name, "file_index") == 0) { res_add(out, node_int(env->file_index), (PathSeg *)0); return 1; }
+    if (strcmp(name, "parent") == 0 || strcmp(name, "parents") == 0) {
+        int levels = 1;
+        if (e->argc > 0) {
+            int ok = 1;
+            Node *lv = ev_arg(e->args[0], env, in, &ok);
+            if (ok) levels = (int)node_num(lv);
+        }
+        if (strcmp(name, "parents") == 0) {
+            PathSeg *p = in.path;
+            while (p != (PathSeg *)0) {
+                p = p->prev;
+                Node *v = p == (PathSeg *)0 ? env->root : path_child(env->root, p, 0);
+                if (v != (Node *)0) res_add(out, v, p);
+            }
+            return 1;
+        }
+        PathSeg *p = in.path;
+        for (int i = 0; i < levels && p != (PathSeg *)0; i++) p = p->prev;
+        Node *v = p == (PathSeg *)0 ? env->root : path_child(env->root, p, 0);
+        if (v != (Node *)0) res_add(out, v, p);
+        return 1;
+    }
+    if (strcmp(name, "upcase") == 0 || strcmp(name, "ascii_upcase") == 0 ||
+        strcmp(name, "downcase") == 0 || strcmp(name, "ascii_downcase") == 0) {
+        int up = name[0] == 'u' || name[0] == 'a' && strstr(name, "upcase") != (const char *)0;
+        Node *v = node_deref(in.v);
+        if (v == (Node *)0 || v->type != N_STR) { res_add(out, node_null(), (PathSeg *)0); return 1; }
+        const char *s = v->sval == (char *)0 ? "" : v->sval;
+        Buf b = Buf();
+        for (const char *p = s; *p != 0; p++) {
+            unsigned char c = (unsigned char)*p;
+            if (up && c >= 'a' && c <= 'z') c = (unsigned char)(c - 32);
+            else if (!up && c >= 'A' && c <= 'Z') c = (unsigned char)(c + 32);
+            b.append_ch((char)c);
+        }
+        res_add(out, node_strn(b.cstr(), b.size()), (PathSeg *)0);
+        return 1;
+    }
+    if (strcmp(name, "trim") == 0) {
+        Node *v = node_deref(in.v);
+        if (v == (Node *)0 || v->type != N_STR) { res_add(out, node_null(), (PathSeg *)0); return 1; }
+        const char *s = v->sval == (char *)0 ? "" : v->sval;
+        const char *a = s;
+        while (*a == ' ' || *a == '\t' || *a == '\n' || *a == '\r') a++;
+        const char *b = a + strlen(a);
+        while (b > a && (b[-1] == ' ' || b[-1] == '\t' || b[-1] == '\n' || b[-1] == '\r')) b--;
+        res_add(out, node_strn(a, (size_t)(b - a)), (PathSeg *)0);
+        return 1;
+    }
+    if (strcmp(name, "to_string") == 0 || strcmp(name, "tostring") == 0) {
+        Node *v = node_deref(in.v);
+        if (v != (Node *)0 && v->type == N_STR) { res_add(out, v, (PathSeg *)0); return 1; }
+        res_add(out, node_str(node_json_text(v)), (PathSeg *)0);
+        return 1;
+    }
+    if (strcmp(name, "to_number") == 0 || strcmp(name, "tonumber") == 0) {
+        Node *v = node_deref(in.v);
+        if (v != (Node *)0 && v->type == N_STR) {
+            char *end = nullptr;
+            double d = strtod(v->sval, &end);
+            if (end != v->sval && *end == 0) { res_add(out, node_make_num(d), (PathSeg *)0); return 1; }
+        }
+        res_add(out, v, (PathSeg *)0);
+        return 1;
+    }
+    /* functions with arguments follow */
+    if (!(e->argc > 0)) {
+        if (strcmp(name, "sort") == 0) {
+            Node *v = node_deref(in.v);
+            Node *arr = node_new(N_ARR);
+            if (v != (Node *)0 && v->type == N_ARR) {
+                for (int i = 0; i < v->count; i++) node_add(arr, node_clone(v->items[i]));
+                for (int i = 1; i < arr->count; i++) {
+                    Node *x = arr->items[i];
+                    int j = i - 1;
+                    while (j >= 0 && node_cmp(arr->items[j], x) > 0) { arr->items[j + 1] = arr->items[j]; j--; }
+                    arr->items[j + 1] = x;
+                }
+            }
+            res_add(out, arr, (PathSeg *)0);
+            return 1;
+        }
+        if (strcmp(name, "reverse") == 0) {
+            Node *v = node_deref(in.v);
+            if (v != (Node *)0 && v->type == N_ARR) {
+                Node *arr = node_new(N_ARR);
+                for (int i = v->count - 1; i >= 0; i--) node_add(arr, node_clone(v->items[i]));
+                res_add(out, arr, (PathSeg *)0);
+            } else if (v != (Node *)0 && v->type == N_STR) {
+                const char *s = v->sval == (char *)0 ? "" : v->sval;
+                size_t n = strlen(s);
+                Buf b = Buf();
+                for (size_t i = n; i > 0; i--) b.append_ch(s[i - 1]);
+                res_add(out, node_strn(b.cstr(), b.size()), (PathSeg *)0);
+            } else res_add(out, node_null(), (PathSeg *)0);
+            return 1;
+        }
+        if (strcmp(name, "first") == 0 || strcmp(name, "last") == 0) {
+            Node *v = node_deref(in.v);
+            if (v != (Node *)0 && v->type == N_ARR && v->count > 0) {
+                Node *it = strcmp(name, "first") == 0 ? v->items[0] : v->items[v->count - 1];
+                long long idx = strcmp(name, "first") == 0 ? 0 : v->count - 1;
+                res_add(out, it, path_push_idx(in.path, idx));
+            }
+            return 1;
+        }
+        if (strcmp(name, "min") == 0 || strcmp(name, "max") == 0) {
+            Node *v = node_deref(in.v);
+            if (v != (Node *)0 && v->type == N_ARR && v->count > 0) {
+                Node *best = v->items[0];
+                for (int i = 1; i < v->count; i++) {
+                    int c = node_cmp(v->items[i], best);
+                    if ((strcmp(name, "min") == 0 && c < 0) || (strcmp(name, "max") == 0 && c > 0)) best = v->items[i];
+                }
+                res_add(out, best, (PathSeg *)0);
+            } else res_add(out, node_null(), (PathSeg *)0);
+            return 1;
+        }
+        if (strcmp(name, "unique") == 0) {
+            Node *v = node_deref(in.v);
+            Node *arr = node_new(N_ARR);
+            if (v != (Node *)0 && v->type == N_ARR) {
+                for (int i = 0; i < v->count; i++) {
+                    int dup = 0;
+                    for (int k = 0; k < arr->count; k++) if (node_deep_eq(arr->items[k], v->items[i])) dup = 1;
+                    if (!dup) node_add(arr, node_clone(v->items[i]));
+                }
+            }
+            res_add(out, arr, (PathSeg *)0);
+            return 1;
+        }
+        if (strcmp(name, "flatten") == 0) {
+            Node *v = node_deref(in.v);
+            Node *arr = node_new(N_ARR);
+            if (v != (Node *)0 && v->type == N_ARR) {
+                for (int i = 0; i < v->count; i++) {
+                    Node *it = node_deref(v->items[i]);
+                    if (it != (Node *)0 && it->type == N_ARR) {
+                        for (int k = 0; k < it->count; k++) {
+                            Node *sub = node_deref(it->items[k]);
+                            if (sub != (Node *)0 && sub->type == N_ARR) {
+                                for (int j = 0; j < sub->count; j++) node_add(arr, node_clone(sub->items[j]));
+                            } else node_add(arr, node_clone(it->items[k]));
+                        }
+                    } else node_add(arr, node_clone(v->items[i]));
+                }
+            }
+            res_add(out, arr, (PathSeg *)0);
+            return 1;
+        }
+        if (strcmp(name, "add") == 0) {
+            Node *v = node_deref(in.v);
+            Node *acc = node_null();
+            if (v != (Node *)0 && v->type == N_ARR) {
+                for (int i = 0; i < v->count; i++) {
+                    Node *nx = node_binop("+", acc, v->items[i], env);
+                    if (nx != (Node *)0) acc = nx;
+                }
+            }
+            res_add(out, acc, (PathSeg *)0);
+            return 1;
+        }
+        if (strcmp(name, "any") == 0 || strcmp(name, "all") == 0) {
+            Node *v = node_deref(in.v);
+            int want_all = strcmp(name, "all") == 0;
+            int r = want_all ? 1 : 0;
+            if (v != (Node *)0 && v->type == N_ARR) {
+                for (int i = 0; i < v->count; i++) {
+                    int t = node_truthy(v->items[i]);
+                    if (want_all && !t) r = 0;
+                    if (!want_all && t) r = 1;
+                }
+            }
+            res_add(out, node_bool(r), (PathSeg *)0);
+            return 1;
+        }
+    }
+    /* argument-taking builtins */
+    int ok = 1;
+    if (strcmp(name, "select") == 0) {
+        Res c = ev(e->args[0], env, in);
+        int yes = 0;
+        for (int i = 0; i < c.count; i++) if (node_truthy(c.items[i].v)) yes = 1;
+        if (yes) res_add(out, in.v, in.path);
+        return 1;
+    }
+    if (strcmp(name, "has") == 0) {
+        Node *k = ev_arg(e->args[0], env, in, &ok);
+        Node *v = node_deref(in.v);
+        int has = 0;
+        if (ok && v != (Node *)0) {
+            if (v->type == N_OBJ && k->type == N_STR) has = node_get(v, k->sval) != (Node *)0;
+            else if (v->type == N_ARR && (k->type == N_INT || k->type == N_FLOAT)) {
+                long long ix = k->type == N_INT ? k->ival : (long long)k->fval;
+                has = ix >= 0 && ix < v->count;
+            }
+        }
+        res_add(out, node_bool(has), (PathSeg *)0);
+        return 1;
+    }
+    if (strcmp(name, "contains") == 0) {
+        Node *needle = ev_arg(e->args[0], env, in, &ok);
+        Node *v = node_deref(in.v);
+        int has = 0;
+        if (ok && v != (Node *)0) {
+            if (v->type == N_STR && needle->type == N_STR)
+                has = strstr(v->sval == (char *)0 ? "" : v->sval, needle->sval == (char *)0 ? "" : needle->sval) != (const char *)0;
+            else if (v->type == N_ARR && needle->type == N_ARR) {
+                has = 1;
+                for (int i = 0; i < needle->count && has; i++) {
+                    int found = 0;
+                    for (int k = 0; k < v->count; k++) if (node_deep_eq(v->items[k], needle->items[i])) found = 1;
+                    if (!found) has = 0;
+                }
+            } else if (v->type == N_OBJ && needle->type == N_OBJ) {
+                has = 1;
+                for (int i = 0; i < needle->count && has; i++) {
+                    Node *sv = node_get(v, needle->items[i]->key == (char *)0 ? "" : needle->items[i]->key);
+                    if (sv == (Node *)0 || !node_deep_eq(sv, needle->items[i])) has = 0;
+                }
+            } else has = node_deep_eq(v, needle);
+        }
+        res_add(out, node_bool(has), (PathSeg *)0);
+        return 1;
+    }
+    if (strcmp(name, "map") == 0) {
+        Node *v = node_deref(in.v);
+        Node *arr = node_new(N_ARR);
+        if (v != (Node *)0 && v->type == N_ARR) {
+            for (int i = 0; i < v->count; i++) {
+                Res r = ev(e->args[0], env, rval(v->items[i], path_push_idx(in.path, i)));
+                for (int k = 0; k < r.count; k++) node_add(arr, r.items[k].v);
+            }
+        } else if (v != (Node *)0 && v->type == N_OBJ) {
+            for (int i = 0; i < v->count; i++) {
+                Res r = ev(e->args[0], env, rval(v->items[i], path_push_key(in.path, v->items[i]->key == (char *)0 ? "" : v->items[i]->key)));
+                for (int k = 0; k < r.count; k++) node_add(arr, r.items[k].v);
+            }
+        }
+        res_add(out, arr, (PathSeg *)0);
+        return 1;
+    }
+    if (strcmp(name, "filter") == 0) {
+        Node *v = node_deref(in.v);
+        Node *arr = node_new(N_ARR);
+        if (v != (Node *)0 && v->type == N_ARR) {
+            for (int i = 0; i < v->count; i++) {
+                Res r = ev(e->args[0], env, rval(v->items[i], (PathSeg *)0));
+                int yes = 0;
+                for (int k = 0; k < r.count; k++) if (node_truthy(r.items[k].v)) yes = 1;
+                if (yes) node_add(arr, node_clone(v->items[i]));
+            }
+        }
+        res_add(out, arr, (PathSeg *)0);
+        return 1;
+    }
+    if (strcmp(name, "map_values") == 0) {
+        Node *v = node_deref(in.v);
+        if (v != (Node *)0 && v->type == N_OBJ) {
+            Node *obj = node_new(N_OBJ);
+            for (int i = 0; i < v->count; i++) {
+                Res r = ev(e->args[0], env, rval(v->items[i], (PathSeg *)0));
+                if (r.count > 0) node_set(obj, v->items[i]->key == (char *)0 ? "" : v->items[i]->key, r.items[0].v);
+            }
+            res_add(out, obj, (PathSeg *)0);
+        } else if (v != (Node *)0 && v->type == N_ARR) {
+            Node *arr = node_new(N_ARR);
+            for (int i = 0; i < v->count; i++) {
+                Res r = ev(e->args[0], env, rval(v->items[i], (PathSeg *)0));
+                if (r.count > 0) node_add(arr, r.items[0].v);
+            }
+            res_add(out, arr, (PathSeg *)0);
+        } else res_add(out, v, (PathSeg *)0);
+        return 1;
+    }
+    if (strcmp(name, "del") == 0) {
+        Node *base = in.path == (PathSeg *)0 ? in.v : env->root;
+        if (base == (Node *)0) base = node_null();
+        Res targets = res_new();
+        for (int i = 0; i < e->argc; i++) {
+            Res r = ev(e->args[i], env, rval(base, nullptr));
+            res_extend(&targets, &r);
+        }
+        for (int i = 0; i < targets.count; i++) del_at_rootptr(&base, targets.items[i].path);
+        if (in.path == (PathSeg *)0) env->root = base;
+        res_add(out, base, (PathSeg *)0);
+        return 1;
+    }
+    if (strcmp(name, "pick") == 0) {
+        Node *keys = ev_arg(e->args[0], env, in, &ok);
+        Node *v = node_deref(in.v);
+        Node *obj = node_new(N_OBJ);
+        if (ok && v != (Node *)0 && v->type == N_OBJ && keys->type == N_ARR) {
+            for (int i = 0; i < keys->count; i++) {
+                Node *k = node_deref(keys->items[i]);
+                if (k == (Node *)0 || k->type != N_STR) continue;
+                Node *mv = node_get(v, k->sval);
+                if (mv != (Node *)0) node_set(obj, k->sval, node_clone(mv));
+            }
+        }
+        res_add(out, obj, (PathSeg *)0);
+        return 1;
+    }
+    if (strcmp(name, "omit") == 0) {
+        Node *keys = ev_arg(e->args[0], env, in, &ok);
+        Node *v = node_deref(in.v);
+        Node *obj = node_new(N_OBJ);
+        if (ok && v != (Node *)0 && v->type == N_OBJ && keys->type == N_ARR) {
+            for (int i = 0; i < v->count; i++) {
+                const char *k = v->items[i]->key == (char *)0 ? "" : v->items[i]->key;
+                int skip = 0;
+                for (int j = 0; j < keys->count; j++) {
+                    Node *kk = node_deref(keys->items[j]);
+                    if (kk != (Node *)0 && kk->type == N_STR && strcmp(kk->sval, k) == 0) skip = 1;
+                }
+                if (!skip) node_set(obj, k, node_clone(v->items[i]));
+            }
+        }
+        res_add(out, obj, (PathSeg *)0);
+        return 1;
+    }
+    if (strcmp(name, "to_entries") == 0) {
+        Node *v = node_deref(in.v);
+        Node *arr = node_new(N_ARR);
+        if (v != (Node *)0 && v->type == N_OBJ) {
+            for (int i = 0; i < v->count; i++) {
+                Node *ent = node_new(N_OBJ);
+                node_set(ent, "key", node_str(v->items[i]->key == (char *)0 ? "" : v->items[i]->key));
+                node_set(ent, "value", node_clone(v->items[i]));
+                node_add(arr, ent);
+            }
+        } else if (v != (Node *)0 && v->type == N_ARR) {
+            for (int i = 0; i < v->count; i++) {
+                Node *ent = node_new(N_OBJ);
+                node_set(ent, "key", node_int(i));
+                node_set(ent, "value", node_clone(v->items[i]));
+                node_add(arr, ent);
+            }
+        }
+        res_add(out, arr, (PathSeg *)0);
+        return 1;
+    }
+    if (strcmp(name, "from_entries") == 0) {
+        Node *v = node_deref(in.v);
+        Node *obj = node_new(N_OBJ);
+        if (v != (Node *)0 && v->type == N_ARR) {
+            for (int i = 0; i < v->count; i++) {
+                Node *ent = node_deref(v->items[i]);
+                if (ent == (Node *)0 || ent->type != N_OBJ) continue;
+                Node *kv = node_get(ent, "key");
+                if (kv == (Node *)0) kv = node_get(ent, "name");
+                Node *vv = node_get(ent, "value");
+                if (kv == (Node *)0 || vv == (Node *)0) continue;
+                Buf kb = Buf();
+                node_to_text(&kb, kv);
+                node_set(obj, kb.cstr(), node_clone(vv));
+            }
+        }
+        res_add(out, obj, (PathSeg *)0);
+        return 1;
+    }
+    if (strcmp(name, "with_entries") == 0) {
+        Node *v = node_deref(in.v);
+        Node *obj = node_new(N_OBJ);
+        if (v != (Node *)0 && v->type == N_OBJ) {
+            for (int i = 0; i < v->count; i++) {
+                Node *ent = node_new(N_OBJ);
+                node_set(ent, "key", node_str(v->items[i]->key == (char *)0 ? "" : v->items[i]->key));
+                node_set(ent, "value", node_clone(v->items[i]));
+                Res r = ev(e->args[0], env, rval(ent, (PathSeg *)0));
+                for (int k = 0; k < r.count; k++) {
+                    Node *ne = node_deref(r.items[k].v);
+                    if (ne == (Node *)0 || ne->type != N_OBJ) continue;
+                    Node *kv = node_get(ne, "key");
+                    Node *vv = node_get(ne, "value");
+                    if (kv == (Node *)0 || vv == (Node *)0) continue;
+                    Buf kb = Buf();
+                    node_to_text(&kb, kv);
+                    node_set(obj, kb.cstr(), node_clone(vv));
+                }
+            }
+        }
+        res_add(out, obj, (PathSeg *)0);
+        return 1;
+    }
+    if (strcmp(name, "with") == 0 && e->argc >= 2) {
+        Node *base = in.path == (PathSeg *)0 ? in.v : env->root;
+        if (base == (Node *)0) base = node_null();
+        Res targets = ev(e->args[0], env, rval(base, nullptr));
+        for (int i = 0; i < targets.count; i++) {
+            if (targets.items[i].path == (PathSeg *)0) continue;
+            Res r = ev(e->args[1], env, targets.items[i]);
+            if (r.count > 0) set_at_rootptr(&base, targets.items[i].path, node_clone(r.items[0].v));
+        }
+        if (in.path == (PathSeg *)0) env->root = base;
+        res_add(out, base, (PathSeg *)0);
+        return 1;
+    }
+    if (strcmp(name, "setpath") == 0 && e->argc >= 2) {
+        Node *base = in.path == (PathSeg *)0 ? in.v : env->root;
+        if (base == (Node *)0) base = node_null();
+        Node *pa = ev_arg(e->args[0], env, in, &ok);
+        Node *nv = ev_arg(e->args[1], env, in, &ok);
+        if (ok) set_at_rootptr(&base, path_from_array(pa, (PathSeg *)0), node_clone(nv));
+        if (in.path == (PathSeg *)0) env->root = base;
+        res_add(out, base, (PathSeg *)0);
+        return 1;
+    }
+    if (strcmp(name, "delpaths") == 0) {
+        Node *base = in.path == (PathSeg *)0 ? in.v : env->root;
+        if (base == (Node *)0) base = node_null();
+        Node *pa = ev_arg(e->args[0], env, in, &ok);
+        if (ok && pa->type == N_ARR) {
+            for (int i = 0; i < pa->count; i++) del_at_rootptr(&base, path_from_array(pa->items[i], (PathSeg *)0));
+        }
+        if (in.path == (PathSeg *)0) env->root = base;
+        res_add(out, base, (PathSeg *)0);
+        return 1;
+    }
+    if (strcmp(name, "split") == 0) {
+        char *sep = ev_arg_str(e->args[0], env, in, &ok);
+        Node *v = node_deref(in.v);
+        Node *arr = node_new(N_ARR);
+        if (ok && v != (Node *)0 && v->type == N_STR) {
+            const char *s = v->sval == (char *)0 ? "" : v->sval;
+            size_t sl = strlen(sep);
+            if (sl == 0) { node_add(arr, node_str(s)); }
+            else {
+                const char *p = s;
+                for (;;) {
+                    const char *q = strstr(p, sep);
+                    if (q == (const char *)0) { node_add(arr, node_str(p)); break; }
+                    node_add(arr, node_strn(p, (size_t)(q - p)));
+                    p = q + sl;
+                }
+            }
+        }
+        res_add(out, arr, (PathSeg *)0);
+        return 1;
+    }
+    if (strcmp(name, "join") == 0) {
+        char *sep = ev_arg_str(e->args[0], env, in, &ok);
+        Node *v = node_deref(in.v);
+        Buf b = Buf();
+        if (ok && v != (Node *)0 && v->type == N_ARR) {
+            for (int i = 0; i < v->count; i++) {
+                if (i > 0) b.append(sep);
+                Node *it = node_deref(v->items[i]);
+                if (it != (Node *)0 && it->type != N_NULL) node_to_text(&b, it);
+            }
+        }
+        res_add(out, node_strn(b.cstr(), b.size()), (PathSeg *)0);
+        return 1;
+    }
+    if (strcmp(name, "startswith") == 0 || strcmp(name, "endswith") == 0) {
+        char *pat = ev_arg_str(e->args[0], env, in, &ok);
+        Node *v = node_deref(in.v);
+        int r = 0;
+        if (ok && v != (Node *)0 && v->type == N_STR) {
+            const char *s = v->sval == (char *)0 ? "" : v->sval;
+            size_t sl = strlen(s), pl = strlen(pat);
+            if (strcmp(name, "startswith") == 0) r = sl >= pl && strncmp(s, pat, pl) == 0;
+            else r = sl >= pl && strcmp(s + sl - pl, pat) == 0;
+        }
+        res_add(out, node_bool(r), (PathSeg *)0);
+        return 1;
+    }
+    if (strcmp(name, "test") == 0) {
+        char *pat = ev_arg_str(e->args[0], env, in, &ok);
+        Node *v = node_deref(in.v);
+        int r = 0;
+        if (ok && v != (Node *)0 && v->type == N_STR) {
+            regex_t re;
+            if (regcomp(&re, pat, REG_EXTENDED | REG_NOSUB) == 0) {
+                r = regexec(&re, v->sval == (char *)0 ? "" : v->sval, 0, (regmatch_t *)0, 0) == 0;
+                regfree(&re);
+            }
+        }
+        res_add(out, node_bool(r), (PathSeg *)0);
+        return 1;
+    }
+    if (strcmp(name, "sub") == 0 && e->argc >= 2) {
+        char *pat = ev_arg_str(e->args[0], env, in, &ok);
+        char *repl = ev_arg_str(e->args[1], env, in, &ok);
+        Node *v = node_deref(in.v);
+        if (ok && v != (Node *)0 && v->type == N_STR) {
+            const char *s = v->sval == (char *)0 ? "" : v->sval;
+            regex_t re;
+            regmatch_t m[10];
+            if (regcomp(&re, pat, REG_EXTENDED) == 0 && regexec(&re, s, 10, m, 0) == 0) {
+                Buf b = Buf();
+                b.append_n(s, (size_t)m[0].rm_so);
+                /* substitute ${N} and \N backreferences */
+                for (const char *p = repl; *p != 0; p++) {
+                    int group = -1;
+                    if (*p == '$' && p[1] == '{' && p[2] >= '0' && p[2] <= '9') { group = p[2] - '0'; p += 3; }
+                    else if (*p == '\\' && p[1] >= '0' && p[1] <= '9') { group = p[1] - '0'; p += 1; }
+                    if (group >= 0 && group < 10 && m[group].rm_so >= 0) {
+                        b.append_n(s + m[group].rm_so, (size_t)(m[group].rm_eo - m[group].rm_so));
+                    } else b.append_ch(*p);
+                }
+                b.append(s + m[0].rm_eo);
+                regfree(&re);
+                res_add(out, node_strn(b.cstr(), b.size()), (PathSeg *)0);
+                return 1;
+            }
+        }
+        res_add(out, v != (Node *)0 ? v : node_null(), (PathSeg *)0);
+        return 1;
+    }
+    if (strcmp(name, "sort_by") == 0) {
+        Node *v = node_deref(in.v);
+        Node *arr = node_new(N_ARR);
+        if (v != (Node *)0 && v->type == N_ARR) {
+            int n = v->count;
+            Node **items = (Node **)doc_alloc((size_t)(n > 0 ? n : 1) * sizeof(Node *));
+            Node **keys = (Node **)doc_alloc((size_t)(n > 0 ? n : 1) * sizeof(Node *));
+            for (int i = 0; i < n; i++) {
+                items[i] = node_clone(v->items[i]);
+                Res r = ev(e->args[0], env, rval(v->items[i], (PathSeg *)0));
+                keys[i] = r.count > 0 ? r.items[0].v : node_null();
+            }
+            for (int i = 1; i < n; i++) {
+                Node *xi = items[i];
+                Node *xk = keys[i];
+                int j = i - 1;
+                while (j >= 0 && node_cmp(keys[j], xk) > 0) { items[j + 1] = items[j]; keys[j + 1] = keys[j]; j--; }
+                items[j + 1] = xi;
+                keys[j + 1] = xk;
+            }
+            for (int i = 0; i < n; i++) node_add(arr, items[i]);
+        }
+        res_add(out, arr, (PathSeg *)0);
+        return 1;
+    }
+    if (strcmp(name, "unique_by") == 0) {
+        Node *v = node_deref(in.v);
+        Node *arr = node_new(N_ARR);
+        Node *seen = node_new(N_ARR);
+        if (v != (Node *)0 && v->type == N_ARR) {
+            for (int i = 0; i < v->count; i++) {
+                Res r = ev(e->args[0], env, rval(v->items[i], (PathSeg *)0));
+                Node *k = r.count > 0 ? r.items[0].v : node_null();
+                int dup = 0;
+                for (int j = 0; j < seen->count; j++) if (node_deep_eq(seen->items[j], k)) dup = 1;
+                if (!dup) { node_add(seen, k); node_add(arr, node_clone(v->items[i])); }
+            }
+        }
+        res_add(out, arr, (PathSeg *)0);
+        return 1;
+    }
+    if (strcmp(name, "group_by") == 0) {
+        Node *v = node_deref(in.v);
+        Node *outer = node_new(N_ARR);
+        Node *keys = node_new(N_ARR);
+        if (v != (Node *)0 && v->type == N_ARR) {
+            for (int i = 0; i < v->count; i++) {
+                Res r = ev(e->args[0], env, rval(v->items[i], (PathSeg *)0));
+                Node *k = r.count > 0 ? r.items[0].v : node_null();
+                int found = -1;
+                for (int j = 0; j < keys->count; j++) if (node_deep_eq(keys->items[j], k)) found = j;
+                if (found < 0) {
+                    Node *grp = node_new(N_ARR);
+                    node_add(grp, node_clone(v->items[i]));
+                    node_add(keys, k);
+                    node_add(outer, grp);
+                } else node_add(outer->items[found], node_clone(v->items[i]));
+            }
+        }
+        res_add(out, outer, (PathSeg *)0);
+        return 1;
+    }
+    if (strcmp(name, "first") == 0 || strcmp(name, "last") == 0) {
+        Res r = ev(e->args[0], env, in);
+        if (r.count > 0) {
+            if (strcmp(name, "first") == 0) res_add(out, r.items[0].v, r.items[0].path);
+            else res_add(out, r.items[r.count - 1].v, r.items[r.count - 1].path);
+        }
+        return 1;
+    }
+    if (strcmp(name, "limit") == 0 && e->argc >= 2) {
+        Node *n = ev_arg(e->args[0], env, in, &ok);
+        long lim = ok ? (long)node_num(n) : 0;
+        Res r = ev(e->args[1], env, in);
+        for (long i = 0; i < lim && i < r.count; i++) res_add(out, r.items[i].v, r.items[i].path);
+        return 1;
+    }
+    if (strcmp(name, "any_c") == 0 || strcmp(name, "all_c") == 0) {
+        Node *v = node_deref(in.v);
+        int want_all = strcmp(name, "all_c") == 0;
+        int r = want_all ? 1 : 0;
+        if (v != (Node *)0 && v->type == N_ARR) {
+            for (int i = 0; i < v->count; i++) {
+                Res rr = ev(e->args[0], env, rval(v->items[i], (PathSeg *)0));
+                int t = 0;
+                for (int k = 0; k < rr.count; k++) if (node_truthy(rr.items[k].v)) t = 1;
+                if (want_all && !t) r = 0;
+                if (!want_all && t) r = 1;
+            }
+        }
+        res_add(out, node_bool(r), (PathSeg *)0);
+        return 1;
+    }
+    if (strcmp(name, "flatten") == 0) {
+        Node *v = node_deref(in.v);
+        Node *dv = ev_arg(e->args[0], env, in, &ok);
+        int depth = ok ? (int)node_num(dv) : 1;
+        Node *arr = node_new(N_ARR);
+        if (v != (Node *)0 && v->type == N_ARR) {
+            for (int i = 0; i < v->count; i++) {
+                Node *it = node_deref(v->items[i]);
+                if (depth > 0 && it != (Node *)0 && it->type == N_ARR) {
+                    for (int k = 0; k < it->count; k++) node_add(arr, node_clone(it->items[k]));
+                } else node_add(arr, node_clone(v->items[i]));
+            }
+        }
+        res_add(out, arr, (PathSeg *)0);
+        return 1;
+    }
+    if (strcmp(name, "load") == 0 || strcmp(name, "load_str") == 0) {
+        char *path = ev_arg_str(e->args[0], env, in, &ok);
+        if (ok) {
+            size_t len = 0;
+            char *src = read_all(path, &len);
+            if (src == (char *)0) { if (env->quiet == 0) set_err("%s", g_err); return 1; }
+            if (strcmp(name, "load_str") == 0) res_add(out, node_strn(src, len), (PathSeg *)0);
+            else {
+                Node *r = eval_load_file(path);
+                if (r == (Node *)0) { if (env->quiet == 0) set_err("%s", g_err); return 1; }
+                res_add(out, r, (PathSeg *)0);
+            }
+        }
+        return 1;
+    }
+    if (strcmp(name, "strenv") == 0 || strcmp(name, "env") == 0) {
+        char *nm = ev_arg_str(e->args[0], env, in, &ok);
+        if (ok) {
+            const char *val = getenv(nm);
+            if (val == (const char *)0) val = "";
+            if (strcmp(name, "strenv") == 0) res_add(out, node_str(val), (PathSeg *)0);
+            else res_add(out, yaml_scalar(val, strlen(val)), (PathSeg *)0);
+        }
+        return 1;
+    }
+    if (strcmp(name, "envsubst") == 0) {
+        Node *v = node_deref(in.v);
+        if (v != (Node *)0 && v->type == N_STR) {
+            const char *s = v->sval == (char *)0 ? "" : v->sval;
+            Buf b = Buf();
+            for (const char *p = s; *p != 0;) {
+                if (p[0] == '$' && p[1] == '{') {
+                    const char *q = strchr(p + 2, '}');
+                    if (q != (const char *)0) {
+                        char nm[128];
+                        size_t n = (size_t)(q - (p + 2));
+                        if (n >= sizeof(nm)) n = sizeof(nm) - 1;
+                        memcpy(nm, p + 2, n);
+                        nm[n] = 0;
+                        const char *val = getenv(nm);
+                        if (val != (const char *)0) b.append(val);
+                        p = q + 1;
+                        continue;
+                    }
+                }
+                b.append_ch(*p++);
+            }
+            res_add(out, node_strn(b.cstr(), b.size()), (PathSeg *)0);
+        } else res_add(out, v, (PathSeg *)0);
+        return 1;
+    }
+    if (strcmp(name, "explode") == 0) {
+        Node *v = ev_arg(e->args[0], env, in, &ok);
+        Node *c = node_plain_clone(v);
+        res_add(out, c, (PathSeg *)0);
+        return 1;
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
 /* File IO and CLI                                                     */
 /* ------------------------------------------------------------------ */
 
@@ -2409,14 +5861,27 @@ static CPLUS_NULLABLE char *read_all(const char *path, size_t *len_out) {
     return doc_dup(b.cstr(), b.size());
 }
 
-typedef enum { FMT_NONE, FMT_JSON, FMT_YAML, FMT_TOML, FMT_XML } Fmt;
+typedef enum { FMT_NONE, FMT_JSON, FMT_YAML, FMT_TOML, FMT_XML, FMT_INI, FMT_CSV, FMT_TSV, FMT_JSONC } Fmt;
 
 static Fmt fmt_from_name(const char *s) {
-    if (strcmp(s, "json") == 0) return FMT_JSON;
-    if (strcmp(s, "yaml") == 0 || strcmp(s, "yml") == 0) return FMT_YAML;
+    if (strcmp(s, "json") == 0 || strcmp(s, "j") == 0) return FMT_JSON;
+    if (strcmp(s, "jsonc") == 0) return FMT_JSONC;
+    if (strcmp(s, "yaml") == 0 || strcmp(s, "yml") == 0 || strcmp(s, "y") == 0) return FMT_YAML;
     if (strcmp(s, "toml") == 0) return FMT_TOML;
-    if (strcmp(s, "xml") == 0) return FMT_XML;
+    if (strcmp(s, "xml") == 0 || strcmp(s, "x") == 0) return FMT_XML;
+    if (strcmp(s, "ini") == 0) return FMT_INI;
+    if (strcmp(s, "csv") == 0 || strcmp(s, "c") == 0) return FMT_CSV;
+    if (strcmp(s, "tsv") == 0 || strcmp(s, "t") == 0) return FMT_TSV;
     return FMT_NONE;
+}
+
+static int fmt_is_supported_name(const char *s) {
+    if (strcmp(s, "hcl") == 0 || strcmp(s, "tf") == 0 || strcmp(s, "tfvars") == 0 ||
+        strcmp(s, "props") == 0 || strcmp(s, "p") == 0 || strcmp(s, "properties") == 0 ||
+        strcmp(s, "lua") == 0 || strcmp(s, "l") == 0 || strcmp(s, "kyaml") == 0 || strcmp(s, "ky") == 0 ||
+        strcmp(s, "base64") == 0 || strcmp(s, "base64url") == 0 || strcmp(s, "uri") == 0 ||
+        strcmp(s, "shell") == 0 || strcmp(s, "s") == 0) return 1;
+    return 0;
 }
 
 static Fmt fmt_from_ext(const char *path) {
@@ -2424,33 +5889,51 @@ static Fmt fmt_from_ext(const char *path) {
     if (dot == (const char *)0) return FMT_NONE;
     dot++;
     if (strcmp(dot, "json") == 0) return FMT_JSON;
+    if (strcmp(dot, "jsonc") == 0) return FMT_JSONC;
     if (strcmp(dot, "yaml") == 0 || strcmp(dot, "yml") == 0) return FMT_YAML;
     if (strcmp(dot, "toml") == 0) return FMT_TOML;
     if (strcmp(dot, "xml") == 0) return FMT_XML;
+    if (strcmp(dot, "ini") == 0) return FMT_INI;
+    if (strcmp(dot, "csv") == 0) return FMT_CSV;
+    if (strcmp(dot, "tsv") == 0) return FMT_TSV;
     return FMT_NONE;
 }
 
 static const char *fmt_name(Fmt f) {
     switch (f) {
     case FMT_JSON: return "json";
+    case FMT_JSONC: return "jsonc";
     case FMT_YAML: return "yaml";
     case FMT_TOML: return "toml";
     case FMT_XML: return "xml";
+    case FMT_INI: return "ini";
+    case FMT_CSV: return "csv";
+    case FMT_TSV: return "tsv";
     default: return "?";
     }
 }
 
 static CPLUS_NULLABLE Node *parse_any(Fmt f, const char *src, size_t len) {
     if (f == FMT_JSON) return json_parse(src, len);
+    if (f == FMT_JSONC) {
+        int save = g_jsonc;
+        g_jsonc = 1;
+        Node *r = json_parse(src, len);
+        g_jsonc = save;
+        return r;
+    }
     if (f == FMT_YAML) return yaml_parse(src, len);
     if (f == FMT_TOML) return toml_parse(src, len);
     if (f == FMT_XML) return xml_parse_root(src, len);
+    if (f == FMT_INI) return ini_parse(src, len);
+    if (f == FMT_CSV) return csv_parse_delim(src, len, ',');
+    if (f == FMT_TSV) return csv_parse_delim(src, len, '\t');
     set_err("unsupported input format");
     return (Node *)0;
 }
 
 static void write_any(Fmt f, Node *root, Buf *out, int indent, int compact) {
-    if (f == FMT_JSON) {
+    if (f == FMT_JSON || f == FMT_JSONC) {
         json_write(root, out, indent, 0, compact);
         out->append_ch('\n');
     } else if (f == FMT_YAML) {
@@ -2459,20 +5942,948 @@ static void write_any(Fmt f, Node *root, Buf *out, int indent, int compact) {
         toml_write(root, out);
     } else if (f == FMT_XML) {
         xml_write(root, out);
+    } else if (f == FMT_INI) {
+        ini_write(root, out);
+    } else if (f == FMT_CSV) {
+        csv_write_delim(root, out, ',');
+    } else if (f == FMT_TSV) {
+        csv_write_delim(root, out, '\t');
     }
 }
 
+/* ------------------------------------------------------------------ */
+/* Exact in-place edits: diff two trees and patch the original bytes   */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    long long s;
+    long long e;
+    char *text;
+} Edit;
+
+typedef struct {
+    Edit *items;
+    int count;
+    int cap;
+} Edits;
+
+static void edits_add(Edits *ed, long long s, long long e, const char *text) {
+    if (ed->count == ed->cap) {
+        int ncap = ed->cap == 0 ? 8 : ed->cap * 2;
+        Edit *ni = (Edit *)doc_alloc((size_t)ncap * sizeof(Edit));
+        for (int i = 0; i < ed->count; i++) ni[i] = ed->items[i];
+        ed->items = ni;
+        ed->cap = ncap;
+    }
+    ed->items[ed->count].s = s;
+    ed->items[ed->count].e = e;
+    ed->items[ed->count].text = doc_dup_str(text);
+    ed->count++;
+}
+
+static long long line_start_at(const char *src, long long pos) {
+    while (pos > 0 && src[pos - 1] != '\n') pos--;
+    return pos;
+}
+
+static int line_indent_at(const char *src, long long pos) {
+    long long ls = line_start_at(src, pos);
+    int n = 0;
+    while (src[ls + n] == ' ') n++;
+    return n;
+}
+
+static long long line_end_after(const char *src, size_t len, long long pos) {
+    while (pos < (long long)len && src[pos] != '\n') pos++;
+    if (pos < (long long)len) pos++;
+    return pos;
+}
+
+static char *yaml_scalar_for_edit(const char *src, Node *oldn, Node *newn) {
+    Buf b = Buf();
+    newn = node_deref(newn);
+    if (newn != (Node *)0 && newn->type == N_STR && oldn != (Node *)0) {
+        char q = src[oldn->v_start];
+        if (q == '"') { yaml_quote(&b, newn->sval == (char *)0 ? "" : newn->sval); return doc_dup(b.cstr(), b.size()); }
+        if (q == '\'') {
+            b.append_ch('\'');
+            for (const char *p = newn->sval == (char *)0 ? "" : newn->sval; *p != 0; p++) {
+                if (*p == '\'') b.append("''");
+                else b.append_ch(*p);
+            }
+            b.append_ch('\'');
+            return doc_dup(b.cstr(), b.size());
+        }
+    }
+    yaml_scalar_out(&b, newn != (Node *)0 ? newn : node_null());
+    return doc_dup(b.cstr(), b.size());
+}
+
+static char *scalar_for_edit(Fmt fmt, const char *src, Node *oldn, Node *newn) {
+    if (fmt == FMT_YAML) return yaml_scalar_for_edit(src, oldn, newn);
+    Buf b = Buf();
+    newn = node_deref(newn);
+    if (newn == (Node *)0) newn = node_null();
+    if (fmt == FMT_JSON || fmt == FMT_JSONC) json_write(newn, &b, 0, 0, 1);
+    else if (fmt == FMT_TOML) toml_value_out(&b, newn);
+    else if (fmt == FMT_INI) ini_write_value(&b, newn);
+    else node_to_text(&b, newn);
+    return doc_dup(b.cstr(), b.size());
+}
+
+/* End of the last content line of a [section] (TOML/INI). */
+static long long section_end_offset(const char *src, size_t len, const char *path, int is_ini) {
+    char cur[512];
+    cur[0] = 0;
+    long long last_end = 0;
+    size_t pos = 0;
+    while (pos < len) {
+        size_t ls = pos;
+        while (pos < len && src[pos] != '\n') pos++;
+        size_t line_next = pos < len ? pos + 1 : pos;
+        size_t le = pos;
+        size_t a = ls, b = le;
+        while (a < b && (src[a] == ' ' || src[a] == '\t')) a++;
+        while (b > a && (src[b - 1] == '\r' || src[b - 1] == ' ' || src[b - 1] == '\t')) b--;
+        if (a < b && src[a] == '[') {
+            size_t e = a + 1;
+            if (e < b && src[e] == '[') e++;
+            size_t he = e;
+            while (he < b && src[he] != ']') he++;
+            char hdr[512];
+            size_t hn = he - e;
+            if (hn >= sizeof(hdr)) hn = sizeof(hdr) - 1;
+            /* trim spaces inside header */
+            memcpy(hdr, src + e, hn);
+            hdr[hn] = 0;
+            size_t h0 = 0, h1 = strlen(hdr);
+            while (h0 < h1 && (hdr[h0] == ' ' || hdr[h0] == '\t')) h0++;
+            while (h1 > h0 && (hdr[h1 - 1] == ' ' || hdr[h1 - 1] == '\t')) h1--;
+            memmove(hdr, hdr + h0, h1 - h0);
+            hdr[h1 - h0] = 0;
+            if (strcmp(cur, path) == 0) return last_end;
+            strcpy(cur, hdr);
+            last_end = (long long)line_next;
+        } else if (a < b && src[a] != '#' && src[a] != ';' && src[a] != '/') {
+            last_end = (long long)line_next;
+        }
+        pos = line_next;
+    }
+    if (strcmp(cur, path) == 0) return last_end;
+    return -1;
+}
+
+static void append_line_break_if_needed(const char *src, long long pos, Buf *b) {
+    if (pos > 0 && src[pos - 1] != '\n') b->append_ch('\n');
+}
+
+/* Serialize one object member (YAML block) at `indent`. */
+static char *yaml_member_text(int indent, const char *key, Node *val) {
+    Buf b = Buf();
+    Node *tmp = node_new(N_OBJ);
+    Node *cp = node_clone(val);
+    node_set(tmp, key, cp);
+    b.repeat(' ', indent);
+    yaml_write(tmp, &b, 0);
+    /* yaml_write(tmp, level 0) indents members by 0; shift the lines by `indent` spaces */
+    if (indent > 0) {
+        Buf out = Buf();
+        const char *s = b.cstr();
+        int at_line_start = 1;
+        for (const char *p = s; *p != 0; p++) {
+            if (at_line_start) out.repeat(' ', indent);
+            out.append_ch(*p);
+            at_line_start = (*p == '\n');
+        }
+        return doc_dup(out.cstr(), out.size());
+    }
+    return doc_dup(b.cstr(), b.size());
+}
+
+static char *yaml_seq_item_text(int indent, Node *val) {
+    Buf b = Buf();
+    Node *tmp = node_new(N_ARR);
+    node_add(tmp, node_clone(val));
+    yaml_write(tmp, &b, 0);
+    if (indent > 0) {
+        Buf out = Buf();
+        const char *s = b.cstr();
+        int at_line_start = 1;
+        for (const char *p = s; *p != 0; p++) {
+            if (at_line_start) out.repeat(' ', indent);
+            out.append_ch(*p);
+            at_line_start = (*p == '\n');
+        }
+        return doc_dup(out.cstr(), out.size());
+    }
+    return doc_dup(b.cstr(), b.size());
+}
+
+static void yaml_flow_value_out(Buf *b, Node *n) {
+    n = node_deref(n);
+    if (n == (Node *)0) { b->append("null"); return; }
+    if (n->type == N_OBJ) {
+        b->append_ch('{');
+        for (int i = 0; i < n->count; i++) {
+            if (i > 0) b->append(", ");
+            const char *k = n->items[i]->key == (char *)0 ? "" : n->items[i]->key;
+            if (yaml_plain_ok(k)) b->append(k); else yaml_quote(b, k);
+            b->append(": ");
+            yaml_flow_value_out(b, n->items[i]);
+        }
+        b->append_ch('}');
+        return;
+    }
+    if (n->type == N_ARR) {
+        b->append_ch('[');
+        for (int i = 0; i < n->count; i++) {
+            if (i > 0) b->append(", ");
+            yaml_flow_value_out(b, n->items[i]);
+        }
+        b->append_ch(']');
+        return;
+    }
+    yaml_scalar_out(b, n);
+}
+
+static int edits_diff(Edits *ed, const char *src, size_t len, Node *o, Node *n, Fmt fmt, int depth, const char *path);
+
+static int edits_diff_obj(Edits *ed, const char *src, size_t len, Node *o, Node *n, Fmt fmt, int depth, const char *path) {
+    for (int i = 0; i < o->count; i++) {
+        const char *key = o->items[i]->key == (char *)0 ? "" : o->items[i]->key;
+        Node *nm = node_get(n, key);
+        if (nm == (Node *)0) {
+            /* delete member */
+            if (fmt == FMT_YAML) {
+                if (o->items[i]->m_start <= 0 && o->items[i]->m_end <= 0) return 0;
+                edits_add(ed, o->items[i]->m_start, o->items[i]->m_end, "");
+            } else if (fmt == FMT_JSON || fmt == FMT_JSONC) {
+                if (i + 1 < o->count) edits_add(ed, o->items[i]->m_start, o->items[i + 1]->m_start, "");
+                else if (i > 0) edits_add(ed, o->items[i - 1]->v_end, o->items[i]->v_end, "");
+                else return 0;
+            } else if (fmt == FMT_TOML || fmt == FMT_INI) {
+                if (o->items[i]->m_start < 0 || o->items[i]->m_end <= o->items[i]->m_start) return 0;
+                edits_add(ed, o->items[i]->m_start, o->items[i]->m_end, "");
+            } else return 0;
+        } else {
+            char child_path[512];
+            snprintf(child_path, sizeof(child_path), "%s%s%s", path, path[0] ? "." : "", key);
+            if (!edits_diff(ed, src, len, o->items[i], nm, fmt, depth + 1, child_path)) return 0;
+        }
+    }
+    for (int i = 0; i < n->count; i++) {
+        const char *key = n->items[i]->key == (char *)0 ? "" : n->items[i]->key;
+        if (node_get(o, key) != (Node *)0) continue;
+        Node *nv = n->items[i];
+        char child_path[512];
+        snprintf(child_path, sizeof(child_path), "%s%s%s", path, path[0] ? "." : "", key);
+        if (fmt == FMT_YAML) {
+            if (o->style == 3 && o->v_end > o->v_start && src[o->v_end - 1] == '}') {
+                Buf ins = Buf();
+                if (o->count > 0) ins.append(", ");
+                const char *k = key;
+                if (yaml_plain_ok(k)) ins.append(k); else yaml_quote(&ins, k);
+                ins.append(": ");
+                yaml_flow_value_out(&ins, nv);
+                edits_add(ed, o->v_end - 1, o->v_end - 1, ins.cstr());
+                continue;
+            }
+            if (o->count == 0 || o->block_end <= 0) return 0;
+            int indent = line_indent_at(src, o->items[0]->m_start);
+            if (indent % 2 != 0) indent = o->indent;
+            char *txt = yaml_member_text(indent, key, nv);
+            Buf ins = Buf();
+            append_line_break_if_needed(src, o->block_end, &ins);
+            ins.append(txt);
+            edits_add(ed, o->block_end, o->block_end, ins.cstr());
+        } else if (fmt == FMT_JSON || fmt == FMT_JSONC) {
+            if (o->count == 0) return 0;
+            int multiline = 0;
+            for (long long k = o->v_start; k < o->block_end; k++) if (src[k] == '\n') multiline = 1;
+            int indent = multiline ? line_indent_at(src, o->items[0]->m_start) : 0;
+            if (indent % 2 != 0) return 0;
+            Buf member = Buf();
+            json_quote(&member, key);
+            member.append_ch(':');
+            if (multiline) member.append_ch(' ');
+            json_write(nv, &member, 2, indent / 2, multiline ? 0 : 1);
+            Buf ins = Buf();
+            ins.append_ch(',');
+            if (multiline) { ins.append_ch('\n'); ins.repeat(' ', indent); }
+            else ins.append_ch(' ');
+            ins.append(member.cstr());
+            long long at = o->items[o->count - 1]->v_end;
+            edits_add(ed, at, at, ins.cstr());
+        } else if (fmt == FMT_TOML) {
+            if (node_deref(nv)->type == N_OBJ) {
+                /* append a new table at the end of the file */
+                Node *wrapper = node_new(N_OBJ);
+                Node *parent = wrapper;
+                char *pp = doc_dup_str(path);
+                char *tok = pp;
+                while (tok != (char *)0 && tok[0] != 0) {
+                    char *dot = strchr(tok, '.');
+                    if (dot != (char *)0) *dot = 0;
+                    Node *nx = node_get(parent, tok);
+                    if (nx == (Node *)0 || nx->type != N_OBJ) {
+                        nx = node_new(N_OBJ);
+                        node_set(parent, tok, nx);
+                    }
+                    parent = nx;
+                    if (dot == (char *)0) break;
+                    tok = dot + 1;
+                }
+                node_set(parent, key, node_clone(nv));
+                Buf tb = Buf();
+                toml_write(wrapper, &tb);
+                Buf ins = Buf();
+                ins.append_ch('\n');
+                ins.append(tb.cstr());
+                edits_add(ed, (long long)len, (long long)len, ins.cstr());
+            } else {
+                long long at = section_end_offset(src, len, path, 0);
+                if (at < 0) return 0;
+                Buf ins = Buf();
+                append_line_break_if_needed(src, at, &ins);
+                toml_key_out(&ins, key);
+                ins.append(" = ");
+                toml_value_out(&ins, nv);
+                ins.append_ch('\n');
+                edits_add(ed, at, at, ins.cstr());
+            }
+        } else if (fmt == FMT_INI) {
+            if (node_deref(nv)->type == N_OBJ) {
+                /* new section at the end of the file */
+                Buf ins = Buf();
+                ins.append_ch('\n');
+                ins.append_ch('[');
+                if (path[0] != 0) { ins.append(path); ins.append_ch('.'); }
+                ins.append(key);
+                ins.append("]\n");
+                Node *o2 = node_deref(nv);
+                for (int k = 0; k < o2->count; k++) {
+                    Node *mv = node_deref(o2->items[k]);
+                    if (mv != (Node *)0 && mv->type == N_OBJ) continue;
+                    ins.append(o2->items[k]->key == (char *)0 ? "" : o2->items[k]->key);
+                    ins.append(" = ");
+                    ini_write_value(&ins, mv);
+                    ins.append_ch('\n');
+                }
+                edits_add(ed, (long long)len, (long long)len, ins.cstr());
+            } else {
+                long long at = section_end_offset(src, len, path, 1);
+                if (at < 0) return 0;
+                Buf ins = Buf();
+                append_line_break_if_needed(src, at, &ins);
+                ins.append(key);
+                ins.append(" = ");
+                ini_write_value(&ins, nv);
+                ins.append_ch('\n');
+                edits_add(ed, at, at, ins.cstr());
+            }
+        } else return 0;
+        (void)child_path;
+    }
+    return 1;
+}
+
+static int edits_diff(Edits *ed, const char *src, size_t len, Node *o, Node *n, Fmt fmt, int depth, const char *path) {
+    o = node_deref(o);
+    n = node_deref(n);
+    if (o == (Node *)0) o = node_null();
+    if (n == (Node *)0) n = node_null();
+    if (o->type != N_OBJ && o->type != N_ARR && n->type != N_OBJ && n->type != N_ARR) {
+        if (node_deep_eq(o, n)) return 1;
+        if (o->v_end <= o->v_start) return 0;
+        char *txt = scalar_for_edit(fmt, src, o, n);
+        edits_add(ed, o->v_start, o->v_end, txt);
+        return 1;
+    }
+    if (o->type == N_OBJ && n->type == N_OBJ) return edits_diff_obj(ed, src, len, o, n, fmt, depth, path);
+    if (o->type == N_ARR && n->type == N_ARR) {
+        int common = o->count < n->count ? o->count : n->count;
+        for (int i = 0; i < common; i++) {
+            char child_path[512];
+            snprintf(child_path, sizeof(child_path), "%s[%d]", path, i);
+            if (!edits_diff(ed, src, len, o->items[i], n->items[i], fmt, depth + 1, child_path)) return 0;
+        }
+        if (n->count > o->count) {
+            if (o->count == 0) return 0;
+            if (fmt == FMT_YAML) {
+                if (o->style == 3 && o->v_end > o->v_start && src[o->v_end - 1] == ']') {
+                    Buf ins = Buf();
+                    for (int i = o->count; i < n->count; i++) {
+                        if (i > 0) ins.append(", ");
+                        yaml_flow_value_out(&ins, n->items[i]);
+                    }
+                    edits_add(ed, o->v_end - 1, o->v_end - 1, ins.cstr());
+                    return 1;
+                }
+                int indent = line_indent_at(src, o->items[0]->m_start);
+                if (indent % 2 != 0) indent = o->indent;
+                Buf ins = Buf();
+                append_line_break_if_needed(src, o->block_end, &ins);
+                for (int i = o->count; i < n->count; i++) {
+                    char *txt = yaml_seq_item_text(indent, n->items[i]);
+                    ins.append(txt);
+                }
+                edits_add(ed, o->block_end, o->block_end, ins.cstr());
+            } else if (fmt == FMT_JSON || fmt == FMT_JSONC) {
+                int multiline = 0;
+                for (long long k = o->v_start; k < o->block_end; k++) if (src[k] == '\n') multiline = 1;
+                int indent = multiline ? line_indent_at(src, o->items[0]->m_start) : 0;
+                Buf ins = Buf();
+                for (int i = o->count; i < n->count; i++) {
+                    ins.append_ch(',');
+                    if (multiline) { ins.append_ch('\n'); ins.repeat(' ', indent); }
+                    else ins.append_ch(' ');
+                    json_write(n->items[i], &ins, 2, indent / 2, multiline ? 0 : 1);
+                }
+                long long at = o->items[o->count - 1]->v_end;
+                edits_add(ed, at, at, ins.cstr());
+            } else if (fmt == FMT_TOML) {
+                if (o->v_start <= 0 || o->v_end <= o->v_start) return 0;
+                Node *last = o->items[o->count - 1];
+                int multiline = 0;
+                for (long long k = last->v_end; k < o->v_end; k++) if (src[k] == '\n') multiline = 1;
+                Buf ins = Buf();
+                long long at = last->v_end;
+                int comma_present = 0;
+                if (multiline) {
+                    long long sc = at;
+                    while (sc < o->v_end && (src[sc] == ' ' || src[sc] == '\t')) sc++;
+                    if (sc < o->v_end && src[sc] == ',') { comma_present = 1; at = sc + 1; }
+                }
+                for (int i = o->count; i < n->count; i++) {
+                    if (i == o->count && !comma_present) ins.append_ch(',');
+                    if (multiline) {
+                        int indent = line_indent_at(src, last->v_start);
+                        if (indent % 2 != 0) indent = 2;
+                        ins.append_ch('\n');
+                        ins.repeat(' ', indent);
+                    } else {
+                        if (i > o->count || comma_present) ins.append_ch(' ');
+                    }
+                    toml_value_out(&ins, n->items[i]);
+                }
+                if (!multiline && comma_present) {
+                    /* trailing comma exists; just append after it */
+                }
+                edits_add(ed, at, at, ins.cstr());
+            } else return 0;
+        } else if (n->count < o->count) {
+            for (int i = n->count; i < o->count; i++) {
+                if (fmt == FMT_YAML) {
+                    if (o->items[i]->m_start <= 0) return 0;
+                    edits_add(ed, o->items[i]->m_start, o->items[i]->m_end, "");
+                } else if (fmt == FMT_JSON || fmt == FMT_JSONC) {
+                    if (i + 1 < o->count) edits_add(ed, o->items[i]->m_start, o->items[i + 1]->m_start, "");
+                    else if (i > 0) edits_add(ed, o->items[i - 1]->v_end, o->items[i]->v_end, "");
+                    else return 0;
+                } else return 0;
+            }
+        }
+        return 1;
+    }
+    return 0;
+}
+
+static int edit_compare(const void *a, const void *b) {
+    const Edit *x = (const Edit *)a;
+    const Edit *y = (const Edit *)b;
+    if (x->s < y->s) return -1;
+    if (x->s > y->s) return 1;
+    return 0;
+}
+
+static int node_equiv(Fmt fmt, Node *a, Node *b) {
+    if (fmt != FMT_INI) return node_deep_eq(a, b);
+    a = node_deref(a);
+    b = node_deref(b);
+    if (a == (Node *)0) a = node_null();
+    if (b == (Node *)0) b = node_null();
+    if (a->type == N_OBJ && b->type == N_OBJ) {
+        if (a->count != b->count) return 0;
+        for (int i = 0; i < a->count; i++) {
+            Node *bv = node_get(b, a->items[i]->key == (char *)0 ? "" : a->items[i]->key);
+            if (bv == (Node *)0 || !node_equiv(fmt, a->items[i], bv)) return 0;
+        }
+        return 1;
+    }
+    if (a->type == N_ARR && b->type == N_ARR) {
+        if (a->count != b->count) return 0;
+        for (int i = 0; i < a->count; i++) if (!node_equiv(fmt, a->items[i], b->items[i])) return 0;
+        return 1;
+    }
+    Buf x = Buf();
+    Buf y = Buf();
+    node_to_text(&x, a);
+    node_to_text(&y, b);
+    return strcmp(x.cstr(), y.cstr()) == 0;
+}
+
+static int patch_document(const char *src, size_t len, Node *orig, Node *work, Fmt fmt, Buf *out) {
+    Edits ed;
+    memset(&ed, 0, sizeof(Edits));
+    if (!edits_diff(&ed, src, len, orig, work, fmt, 0, "")) return 0;
+    out->reset();
+    if (ed.count == 0) {
+        out->append_n(src, len);
+        return 1;
+    }
+    /* insertion sort by start offset */
+    for (int i = 1; i < ed.count; i++) {
+        Edit x = ed.items[i];
+        int j = i - 1;
+        while (j >= 0 && ed.items[j].s > x.s) { ed.items[j + 1] = ed.items[j]; j--; }
+        ed.items[j + 1] = x;
+    }
+    long long cur = 0;
+    for (int i = 0; i < ed.count; i++) {
+        if (ed.items[i].s < cur) return 0;
+        if (ed.items[i].s > (long long)len) return 0;
+        out->append_n(src + cur, (size_t)(ed.items[i].s - cur));
+        out->append(ed.items[i].text);
+        cur = ed.items[i].e;
+    }
+    if (cur < (long long)len) out->append_n(src + cur, (size_t)((long long)len - cur));
+    /* verify: parse the patched text and compare with the intended tree */
+    int save_jsonc = g_jsonc;
+    if (fmt == FMT_JSON || fmt == FMT_JSONC) g_jsonc = 1;
+    char save_err[512];
+    memcpy(save_err, g_err, sizeof(g_err));
+    g_err[0] = 0;
+    Node *re = parse_any(fmt, out->cstr(), out->size());
+    g_jsonc = save_jsonc;
+    memcpy(g_err, save_err, sizeof(g_err));
+    if (re == (Node *)0) return 0;
+    if (!node_equiv(fmt, re, work)) return 0;
+    return 1;
+}
+
 static const char *UQ_USAGE =
-    "uq - streaming converter and query tool for JSON, YAML, TOML and XML\n"
+    "uq reads, changes and converts YAML, JSON, XML, TOML, INI, CSV and TSV.\n"
+    "\n"
+    "Formats: json, yaml, toml, xml, jsonc, ini, csv, tsv\n"
     "\n"
     "Usage:\n"
+    "  uq [flags] [expression] [file]...\n"
+    "\n"
+    "Examples:\n"
+    "  uq '.stuff' file.yml                          print the node \"stuff\"\n"
+    "  uq -i '.stuff = \"foo\"' file.yml               change a file in place, the rest stays as it is\n"
+    "  uq -o json file.yml                           YAML to JSON\n"
+    "  cat file.yml | uq '.a.b'                      read from a pipe\n"
+    "  uq -n '.a.b = \"cat\"'                          make a new document\n"
+    "\n"
+    "Flags:\n"
+    "  -i, --inplace                       change the file in place, in YAML, JSON, TOML and INI only what it has to\n"
+    "      --reformat                      with -i, print the whole file again\n"
+    "  -n, --null-input                    don't read any input\n"
+    "  -p, --input-format FORMAT           yaml, json, jsonc, xml, toml, ini, csv or tsv (also --from)\n"
+    "  -o, --output-format FORMAT          the same ones (also --to)\n"
+    "  -I, --indent N                      spaces for each level (2)\n"
+    "  -c, --compact                       JSON on one line; YAML lists not indented below their key\n"
+    "  -r, --unwrap-scalar[=false]         print single values without quotes\n"
+    "  -N, --no-doc                        don't print --- between documents\n"
+    "  -0, --nul-output                    end every result with a NUL character\n"
+    "  -e, --exit-status                   exit with 1 when all results are null or false, or there are none\n"
+    "      --expression EXPRESSION         for expressions that look like a file\n"
+    "      --from-file FILE                read the expression from a file\n"
+    "  -h, --help\n"
+    "  -V, --version\n"
+    "\n"
+    "Legacy commands are still accepted:\n"
     "  uq convert --from FMT --to FMT [FILE] [--indent N] [--compact]\n"
     "  uq get PATH [FILE] [--from FMT] [--compact] [--raw]\n"
-    "  uq --version | --help\n"
     "\n"
-    "Formats: json, yaml, toml, xml. FILE may be '-' for stdin; when omitted or\n"
-    "when --from is absent, the format is inferred from the file extension.\n"
-    "Paths use dots and bracketed indexes: 'users[0].name'.\n";
+    "What uq can't do yet ends with exit code 3.\n";
+
+static int is_existing_file(const char *p) {
+    struct stat st;
+    if (stat(p, &st) != 0) return 0;
+    return S_ISREG(st.st_mode) ? 1 : 0;
+}
+
+static int uq_fail(int code, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    fputs("Error: ", stderr);
+    vfprintf(stderr, fmt, ap);
+    fputc('\n', stderr);
+    va_end(ap);
+    return code;
+}
+
+static int fmt_unsupported_flag(const char *name) {
+    if (strncmp(name, "xml-", 4) == 0) return 1;
+    if (strncmp(name, "lua-", 4) == 0) return 1;
+    if (strncmp(name, "properties-", 11) == 0) return 1;
+    if (strncmp(name, "security-", 9) == 0) return 1;
+    if (strncmp(name, "shell-", 6) == 0) return 1;
+    if (strncmp(name, "ini-", 4) == 0) return 1;
+    if (strcmp(name, "split-exp") == 0 || strcmp(name, "split-exp-file") == 0) return 1;
+    if (strcmp(name, "front-matter") == 0) return 1;
+    if (strcmp(name, "yaml-fix-merge-anchor-to-spec") == 0) return 1;
+    if (strcmp(name, "csv-auto-parse") == 0 || strcmp(name, "tsv-auto-parse") == 0) return 1;
+    if (strcmp(name, "header-preprocess") == 0) return 1;
+    if (strcmp(name, "string-interpolation") == 0) return 1;
+    if (strcmp(name, "debug-node-info") == 0) return 1;
+    return 0;
+}
+
+typedef struct {
+    int inplace, null_input, unwrap, unwrap_set, compact, indent, exit_status, no_doc, nul, pretty, reformat, raw;
+    Fmt input_fmt, output_fmt;
+    const char *expr;
+    const char *expr_file;
+    const char *files[256];
+    int nfiles;
+    char csv_sep;
+} UqOpts;
+
+static int parse_docs(Fmt f, const char *src, size_t len, Node ***out_items, int *out_count) {
+    if (f == FMT_YAML) {
+        NodeList dl = yaml_parse_docs(src, len);
+        if (dl.count < 0) return -1;
+        if (dl.count == 0) {
+            Node **arr = (Node **)doc_alloc(sizeof(Node *));
+            arr[0] = node_null();
+            *out_items = arr;
+            *out_count = 1;
+            return 0;
+        }
+        *out_items = dl.items;
+        *out_count = dl.count;
+        return 0;
+    }
+    int save = g_jsonc;
+    if (f == FMT_JSON || f == FMT_JSONC) g_jsonc = 1;
+    Node *root = parse_any(f, src, len);
+    g_jsonc = save;
+    if (root == (Node *)0) return -1;
+    Node **arr = (Node **)doc_alloc(sizeof(Node *));
+    arr[0] = root;
+    *out_items = arr;
+    *out_count = 1;
+    return 0;
+}
+
+static void output_result(Buf *out, Fmt fmt, Node *v, int indent, int compact, int raw, int unwrap_set, int unwrap, int nul) {
+    size_t start = out->size();
+    v = node_deref(v);
+    int scalar = v == (Node *)0 || v->type == N_NULL || v->type == N_BOOL || v->type == N_INT || v->type == N_FLOAT || v->type == N_STR;
+    if (raw && scalar) {
+        node_to_text(out, v);
+        out->append_ch('\n');
+    } else if (fmt == FMT_YAML && unwrap_set && !unwrap && v != (Node *)0 && v->type == N_STR) {
+        yaml_quote(out, v->sval == (char *)0 ? "" : v->sval);
+        out->append_ch('\n');
+    } else {
+        write_any(fmt, v, out, indent > 0 ? indent : 2, compact || indent == 0);
+    }
+    if (nul) {
+        size_t n = out->size();
+        if (n > start && out->cstr()[n - 1] == '\n') {
+            /* drop the newline and write a NUL terminator */
+            char *tmp = doc_dup(out->cstr(), n - 1);
+            out->reset();
+            out->append_n(tmp, n - 1);
+        }
+        out->append_ch('\0');
+    }
+}
+
+static const char *flags_help(void) { return UQ_USAGE; }
+
+static int uq_new_main(int argc, char **argv) {
+    UqOpts o;
+    memset(&o, 0, sizeof(UqOpts));
+    o.indent = 2;
+    o.unwrap_set = 0;
+    o.unwrap = 1;
+    o.input_fmt = FMT_NONE;
+    o.output_fmt = FMT_NONE;
+    o.csv_sep = ',';
+    const char *words[256];
+    int nwords = 0;
+
+    for (int i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        if (strcmp(a, "--") == 0) {
+            for (i++; i < argc; i++) { if (nwords < 256) words[nwords++] = argv[i]; }
+            break;
+        }
+        if (a[0] == '-' && a[1] != 0) {
+            if (a[1] == '-') {
+                const char *name = a + 2;
+                const char *val = nullptr;
+                char namebuf[128];
+                const char *eq = strchr(name, '=');
+                if (eq != (const char *)0) {
+                    size_t nl = (size_t)(eq - name);
+                    if (nl >= sizeof(namebuf)) nl = sizeof(namebuf) - 1;
+                    memcpy(namebuf, name, nl);
+                    namebuf[nl] = 0;
+                    name = namebuf;
+                    val = eq + 1;
+                }
+                const char *need = nullptr;
+                if (strcmp(name, "help") == 0) { fputs(flags_help(), stdout); return 0; }
+                if (strcmp(name, "version") == 0) { printf("uq %s\n", UQ_VERSION); return 0; }
+                if (strcmp(name, "inplace") == 0) { o.inplace = 1; continue; }
+                if (strcmp(name, "null-input") == 0) { o.null_input = 1; continue; }
+                if (strcmp(name, "compact") == 0 || strcmp(name, "yaml-compact-seq-indent") == 0) { o.compact = 1; continue; }
+                if (strcmp(name, "raw") == 0) { o.raw = 1; continue; }
+                if (strcmp(name, "unwrap-scalar") == 0) {
+                    o.unwrap_set = 1;
+                    o.unwrap = 1;
+                    if (val != (const char *)0 && (strcmp(val, "false") == 0 || strcmp(val, "0") == 0)) o.unwrap = 0;
+                    continue;
+                }
+                if (strcmp(name, "exit-status") == 0) { o.exit_status = 1; continue; }
+                if (strcmp(name, "no-doc") == 0) { o.no_doc = 1; continue; }
+                if (strcmp(name, "nul-output") == 0) { o.nul = 1; continue; }
+                if (strcmp(name, "pretty-print") == 0) { o.pretty = 1; continue; }
+                if (strcmp(name, "reformat") == 0) { o.reformat = 1; continue; }
+                if (strcmp(name, "output-format") == 0 || strcmp(name, "to") == 0) { need = "output-format"; }
+                else if (strcmp(name, "input-format") == 0 || strcmp(name, "from") == 0) { need = "input-format"; }
+                else if (strcmp(name, "indent") == 0) { need = "indent"; }
+                else if (strcmp(name, "expression") == 0) { need = "expression"; }
+                else if (strcmp(name, "from-file") == 0) { need = "from-file"; }
+                else if (strcmp(name, "csv-separator") == 0) { need = "csv-separator"; }
+                else if (fmt_unsupported_flag(name)) {
+                    return uq_fail(3, "uq does not support --%s yet", name);
+                } else {
+                    return uq_fail(1, "unknown flag: --%s", name);
+                }
+                if (val == (const char *)0) {
+                    if (i + 1 >= argc) return uq_fail(1, "flag needs an argument: --%s", name);
+                    val = argv[++i];
+                }
+                if (strcmp(need, "output-format") == 0) {
+                    Fmt f = fmt_from_name(val);
+                    if (f == FMT_NONE) { if (fmt_is_supported_name(val)) return uq_fail(3, "uq does not support %s yet", val); return uq_fail(1, "unknown format '%s'", val); }
+                    o.output_fmt = f;
+                } else if (strcmp(need, "input-format") == 0) {
+                    Fmt f = fmt_from_name(val);
+                    if (f == FMT_NONE) { if (fmt_is_supported_name(val)) return uq_fail(3, "uq does not support %s yet", val); return uq_fail(1, "unknown format '%s'", val); }
+                    o.input_fmt = f;
+                } else if (strcmp(need, "indent") == 0) {
+                    o.indent = atoi(val);
+                    if (o.indent < 0) o.indent = 0;
+                    o.reformat = 1;
+                } else if (strcmp(need, "expression") == 0) {
+                    o.expr = doc_dup_str(val);
+                } else if (strcmp(need, "from-file") == 0) {
+                    o.expr_file = doc_dup_str(val);
+                } else if (strcmp(need, "csv-separator") == 0) {
+                    o.csv_sep = val[0];
+                }
+                continue;
+            }
+            /* short flags, possibly clustered */
+            for (int k = 1; a[k] != 0; k++) {
+                char ch = a[k];
+                if (ch == 'i') { o.inplace = 1; continue; }
+                if (ch == 'n') { o.null_input = 1; continue; }
+                if (ch == 'c') { o.compact = 1; continue; }
+                if (ch == 'r') { o.raw = 1; o.unwrap_set = 1; o.unwrap = 1; continue; }
+                if (ch == 'e') { o.exit_status = 1; continue; }
+                if (ch == 'N') { o.no_doc = 1; continue; }
+                if (ch == '0') { o.nul = 1; continue; }
+                if (ch == 'P') { o.pretty = 1; continue; }
+                if (ch == 'h') { fputs(flags_help(), stdout); return 0; }
+                if (ch == 'V') { printf("uq %s\n", UQ_VERSION); return 0; }
+                if (ch == 'o' || ch == 'p' || ch == 'I') {
+                    const char *val = nullptr;
+                    if (a[k + 1] != 0) { val = a + k + 1; k = (int)strlen(a) - 1; }
+                    else {
+                        if (i + 1 >= argc) return uq_fail(1, "flag needs an argument: -%c", ch);
+                        val = argv[++i];
+                    }
+                    if (ch == 'o' || ch == 'p') {
+                        Fmt f = fmt_from_name(val);
+                        if (f == FMT_NONE) {
+                            if (fmt_is_supported_name(val)) return uq_fail(3, "uq does not support %s yet", val);
+                            return uq_fail(1, "unknown format '%s'", val);
+                        }
+                        if (ch == 'o') o.output_fmt = f; else o.input_fmt = f;
+                    } else {
+                        o.indent = atoi(val);
+                        if (o.indent < 0) o.indent = 0;
+                        o.reformat = 1;
+                    }
+                    break;
+                }
+                if (ch == 'C' || ch == 'M' || ch == 'f' || ch == 's') {
+                    return uq_fail(3, "uq does not support -%c yet", ch);
+                }
+                return uq_fail(1, "unknown shorthand flag in %s", a);
+            }
+            continue;
+        }
+        if (nwords < 256) words[nwords++] = a;
+    }
+
+    /* expression and files */
+    const char *expr_src = nullptr;
+    if (o.expr_file != (const char *)0) {
+        size_t el = 0;
+        char *es = read_all(o.expr_file, &el);
+        if (es == (char *)0) return uq_fail(1, "open %s: cannot read", o.expr_file);
+        expr_src = es;
+    } else if (o.expr != (const char *)0) {
+        expr_src = o.expr;
+    }
+    int wstart = 0;
+    if (expr_src == (const char *)0 && nwords > 0 && strcmp(words[0], "-") != 0 && !is_existing_file(words[0])) {
+        expr_src = doc_dup_str(words[0]);
+        wstart = 1;
+    }
+    if (expr_src == (const char *)0) expr_src = ".";
+    for (int i = wstart; i < nwords; i++) {
+        if (o.nfiles < 256) o.files[o.nfiles++] = words[i];
+    }
+    if (o.null_input && o.nfiles > 0) return uq_fail(1, "-n starts with nothing, it can't have files");
+    if (o.inplace && o.nfiles == 0) return uq_fail(1, "-i needs an expression and a file");
+    if (!o.null_input && o.nfiles == 0 && isatty(0)) {
+        fputs(flags_help(), stdout);
+        return 0;
+    }
+
+    /* formats */
+    Fmt infmt = o.input_fmt;
+    if (infmt == FMT_NONE) {
+        if (o.nfiles > 0) infmt = fmt_from_ext(o.files[0]);
+        if (infmt == FMT_NONE) infmt = FMT_YAML;
+    }
+    Fmt outfmt = o.output_fmt == FMT_NONE ? infmt : o.output_fmt;
+    g_yaml_compact_seq = (o.compact && outfmt == FMT_YAML && !o.inplace) ? 1 : 0;
+
+    /* expression parse */
+    g_err[0] = 0;
+    Expr *expr = expr_parse(expr_src, strlen(expr_src));
+    if (expr == (Expr *)0) return uq_fail(1, "%s", g_err);
+
+    int self_stdin_done = 0;
+    int printed = 0, matched = 0;
+    int last_printed_doc = -1;
+    int seq_doc = 0;
+    Buf out = Buf();
+    int write_failed_parse = 0;
+
+    int niter = o.null_input ? 1 : (o.nfiles > 0 ? o.nfiles : 1);
+    for (int fi = 0; fi < niter; fi++) {
+        const char *path = o.null_input ? "-" : (o.nfiles > 0 ? o.files[fi] : "-");
+        CPLUS_NULLABLE char *src = nullptr;
+        size_t srclen = 0;
+        const char *save_src = "";
+        if (o.null_input) {
+            src = doc_dup_str("");
+            srclen = 0;
+        } else {
+            if (strcmp(path, "-") == 0) {
+                if (self_stdin_done) { src = doc_dup_str(""); srclen = 0; }
+                else { src = read_all("-", &srclen); self_stdin_done = 1; }
+            } else {
+                src = read_all(path, &srclen);
+            }
+            if (src == (char *)0) return uq_fail(1, "open %s: %s", path, g_err);
+            save_src = src;
+        }
+        Node **docs = nullptr;
+        int ndocs = 0;
+        if (o.null_input) {
+            docs = (Node **)doc_alloc(sizeof(Node *));
+            docs[0] = node_null();
+            ndocs = 1;
+        } else {
+            g_err[0] = 0;
+            if (parse_docs(infmt, src, srclen, &docs, &ndocs) != 0) {
+                return uq_fail(1, "%s: %s", path, g_err);
+            }
+        }
+        int exact_fmt = (infmt == FMT_YAML || infmt == FMT_JSON || infmt == FMT_JSONC || infmt == FMT_TOML || infmt == FMT_INI);
+        if (o.inplace) {
+            /* one document, one result -> exact edit when possible */
+            if (ndocs == 1 && exact_fmt && !o.reformat && !o.pretty && !o.compact && o.indent == 2 && outfmt == infmt && o.unwrap == 1) {
+                Node *orig = docs[0];
+                Node *work = node_clone(orig);
+                Env env;
+                memset(&env, 0, sizeof(Env));
+                env.root = work;
+                env.doc_index = 0;
+                env.file_index = fi;
+                g_err[0] = 0;
+                Res r = ev(expr, &env, rval(work, nullptr));
+                if (g_err[0] != 0 && r.count == 0) return uq_fail(1, "%s", g_err);
+                if (r.count == 1 && patch_document(save_src, srclen, orig, r.items[0].v, infmt, &out)) {
+                    FILE *f1 = fopen(path, "wb");
+                    if (f1 == (FILE *)0) return uq_fail(1, "open %s: cannot write", path);
+                    size_t nw1 = fwrite(out.cstr(), 1, out.size(), f1);
+                    (void)nw1;
+                    fclose(f1);
+                    continue;
+                }
+                /* fall through to whole-file rewrite */
+            }
+            Buf whole = Buf();
+            for (int di = 0; di < ndocs; di++) {
+                Node *orig = docs[di];
+                Node *work = node_clone(orig);
+                Env env;
+                memset(&env, 0, sizeof(Env));
+                env.root = work;
+                env.doc_index = di;
+                env.file_index = fi;
+                g_err[0] = 0;
+                Res r = ev(expr, &env, rval(work, nullptr));
+                if (g_err[0] != 0 && r.count == 0) return uq_fail(1, "%s", g_err);
+                for (int k = 0; k < r.count; k++) {
+                    if (di > 0 || k > 0) {
+                        if (outfmt == FMT_YAML && !o.no_doc) whole.append("---\n");
+                    }
+                    output_result(&whole, outfmt, r.items[k].v, o.indent, o.compact, o.raw, o.unwrap_set, o.unwrap, 0);
+                }
+            }
+            FILE *f2 = fopen(path, "wb");
+            if (f2 == (FILE *)0) return uq_fail(1, "open %s: cannot write", path);
+            size_t nw2 = fwrite(whole.cstr(), 1, whole.size(), f2);
+            (void)nw2;
+            fclose(f2);
+            continue;
+        }
+        for (int di = 0; di < ndocs; di++) {
+            Node *orig = docs[di];
+            Node *work = node_clone(orig);
+            Env env;
+            memset(&env, 0, sizeof(Env));
+            env.root = work;
+            env.doc_index = di;
+            env.file_index = fi;
+            g_err[0] = 0;
+            Res r = ev(expr, &env, rval(work, nullptr));
+            if (g_err[0] != 0 && r.count == 0) {
+                if (!o.inplace) fwrite(out.cstr(), 1, out.size(), stdout);
+                return uq_fail(1, "%s", g_err);
+            }
+            for (int k = 0; k < r.count; k++) {
+                if (outfmt == FMT_YAML && printed && seq_doc != last_printed_doc && !o.no_doc) out.append("---\n");
+                output_result(&out, outfmt, r.items[k].v, o.indent, o.compact, o.raw, o.unwrap_set, o.unwrap, o.nul);
+                printed++;
+                last_printed_doc = seq_doc;
+                if (node_truthy(r.items[k].v)) matched = 1;
+            }
+            seq_doc++;
+        }
+    }
+    if (!o.inplace) {
+        if (out.size() > 0) fwrite(out.cstr(), 1, out.size(), stdout);
+        if (o.exit_status && !matched) return uq_fail(1, "no matches found");
+    }
+    return 0;
+}
 
 int main(int argc, char **argv) {
     Doc doc = Doc();
@@ -2490,6 +6901,9 @@ int main(int argc, char **argv) {
         printf("uq %s\n", UQ_VERSION);
         return 0;
     }
+    if (strcmp(cmd, "mcp") == 0 || strcmp(cmd, "completion") == 0 || strcmp(cmd, "__complete") == 0) {
+        return uq_fail(3, "uq does not support %s yet", cmd);
+    }
     if (strcmp(cmd, "convert") == 0 || strcmp(cmd, "get") == 0) {
         int is_get = strcmp(cmd, "get") == 0;
         Fmt from = FMT_NONE, to = FMT_NONE;
@@ -2498,13 +6912,13 @@ int main(int argc, char **argv) {
         int indent = 2, compact = 0, raw = 0;
         for (int i = 2; i < argc; i++) {
             const char *a = argv[i];
-            if (strcmp(a, "--from") == 0 && i + 1 < argc) {
+            if ((strcmp(a, "--from") == 0 || strcmp(a, "-p") == 0) && i + 1 < argc) {
                 from = fmt_from_name(argv[++i]);
                 if (from == FMT_NONE) {
                     fprintf(stderr, "uq: error: unknown format '%s'\n", argv[i]);
                     return 2;
                 }
-            } else if (strcmp(a, "--to") == 0 && i + 1 < argc) {
+            } else if ((strcmp(a, "--to") == 0 || strcmp(a, "-o") == 0) && i + 1 < argc) {
                 to = fmt_from_name(argv[++i]);
                 if (to == FMT_NONE) {
                     fprintf(stderr, "uq: error: unknown format '%s'\n", argv[i]);
@@ -2516,16 +6930,15 @@ int main(int argc, char **argv) {
                     fprintf(stderr, "uq: error: --indent must be 0..8\n");
                     return 2;
                 }
-            } else if (strcmp(a, "--compact") == 0) {
+            } else if (strcmp(a, "--compact") == 0 || strcmp(a, "-c") == 0) {
                 compact = 1;
                 indent = 0;
-            } else if (strcmp(a, "--raw") == 0) {
+            } else if (strcmp(a, "--raw") == 0 || strcmp(a, "-r") == 0) {
                 raw = 1;
             } else if (a[0] == '-' && a[1] != 0 && strcmp(a, "-") != 0) {
                 fprintf(stderr, "uq: error: unknown option '%s'\n", a);
                 return 2;
             } else {
-                /* positional: first is PATH for get, then FILE */
                 if (is_get && path == (const char *)0) path = a;
                 else if (file == (const char *)0) file = a;
                 else {
@@ -2588,7 +7001,5 @@ int main(int argc, char **argv) {
         (void)nw;
         return 0;
     }
-    fprintf(stderr, "uq: error: unknown command '%s'\n", cmd);
-    fputs(UQ_USAGE, stderr);
-    return 2;
+    return uq_new_main(argc, argv);
 }
