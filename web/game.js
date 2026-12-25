@@ -19,7 +19,9 @@
     KeyQ: 1 << 10, KeyE: 1 << 11, KeyR: 1 << 12, KeyG: 1 << 13, KeyX: 1 << 14,
     Digit1: 1 << 15, Digit2: 1 << 16, Digit3: 1 << 17, Digit4: 1 << 18,
     Equal: 1 << 19, NumpadAdd: 1 << 19, Minus: 1 << 20, NumpadSubtract: 1 << 20,
-    KeyP: 1 << 21, KeyM: 1 << 22, Enter: 1 << 23
+    KeyP: 1 << 21, KeyM: 1 << 22, Enter: 1 << 23,
+    ControlLeft: 1 << 24, ControlRight: 1 << 24, Escape: 1 << 25,
+    Tab: 1 << 26, KeyY: 1 << 27, KeyN: 1 << 28, Digit5: 1 << 29
   };
 
   var handle = null;
@@ -184,6 +186,36 @@
     };
   }
 
+  /* Modules that stream engine PCM (doom-cplus) expose cp_audio_ptr() and
+   * cp_audio_frames(); each tick writes one interleaved stereo float block. */
+  function startAudioStream(e) {
+    var ctx = ensureAudio();
+    if (!ctx || !ctx.createScriptProcessor) return null;
+    var node = ctx.createScriptProcessor(2048, 0, 2);
+    var queue = [], head = 0, qpos = 0;
+    node.onaudioprocess = function (ev) {
+      var L = ev.outputBuffer.getChannelData(0), R = ev.outputBuffer.getChannelData(1);
+      var i = 0;
+      while (i < L.length) {
+        if (head >= queue.length) { L[i] = 0; R[i] = 0; i++; continue; }
+        var blk = queue[head];
+        var n = Math.min(blk.length / 2 - qpos, L.length - i);
+        for (var k = 0; k < n; k++) {
+          L[i + k] = blk[(qpos + k) * 2];
+          R[i + k] = blk[(qpos + k) * 2 + 1];
+        }
+        qpos += n; i += n;
+        if (qpos >= blk.length / 2) { head++; qpos = 0; }
+      }
+      if (head > 16) { queue = queue.slice(head); head = 0; }
+    };
+    node.connect(ctx.destination);
+    return {
+      push: function (block) { queue.push(block); if (queue.length > 240) queue.shift(); },
+      stop: function () { try { node.disconnect(); } catch (err) {} }
+    };
+  }
+
   async function start(name, opts) {
     stop();
     opts = opts || {};
@@ -193,6 +225,16 @@
     var bytes = decode(b64);
     var mod = await WebAssembly.instantiate(bytes, { env: { now_ms: function () { return performance.now(); } } });
     var e = mod.instance.exports;
+    if (typeof e.cp_wad_ptr === 'function') {
+      var wadUrl = opts.wadUrl || new URL('wasm/doom1.wad', window.location.href).href;
+      var resp = await fetch(wadUrl);
+      if (!resp.ok) throw new Error('missing WAD ' + wadUrl + ' (HTTP ' + resp.status + ')');
+      var wad = new Uint8Array(await resp.arrayBuffer());
+      var wp = e.cp_wad_ptr();
+      new Uint8Array(e.memory.buffer, wp, wad.length).set(wad);
+      var rc = e.cp_load_wad(wad.length);
+      if (rc !== 0) throw new Error('invalid WAD ' + wadUrl + ' (rc ' + rc + ')');
+    }
     var w = e.cp_w(), h = e.cp_h();
     e.cp_init();
     canvas.width = w;
@@ -258,8 +300,15 @@
       canvas.addEventListener('pointercancel', hnd.onPointerUp);
       hnd.canvas = canvas;
     }
+    var audioStream = typeof e.cp_audio_ptr === 'function' ? startAudioStream(e) : null;
+    hnd.lastTic = audioStream && e.cp_tic ? e.cp_tic() : 0;
     if (canvas.parentNode) addDpad(hnd, canvas.parentNode);
     addSwipe(hnd, canvas);
+    var prevCleanup = hnd.cleanup;
+    hnd.cleanup = function () {
+      if (audioStream) audioStream.stop();
+      if (prevCleanup) prevCleanup();
+    };
 
     function tick(now) {
       if (!hnd.running) return;
@@ -269,6 +318,16 @@
       if (dt < 0) dt = 0;
       e.cp_frame(dt, hnd.held, hnd.pressed);
       hnd.pressed = 0;
+      if (audioStream) {
+        var tic = e.cp_tic ? e.cp_tic() : 0;
+        if (tic !== hnd.lastTic) {
+          hnd.lastTic = tic;
+          var frames = e.cp_audio_frames();
+          var block = new Float32Array(frames * 2);
+          block.set(new Float32Array(e.memory.buffer, e.cp_audio_ptr(), frames * 2));
+          audioStream.push(block);
+        }
+      }
       if (typeof e.cp_sound === 'function') {
         var s = e.cp_sound();
         if (s) playTone(s);

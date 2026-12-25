@@ -35,8 +35,8 @@ PROJECTS = [
         "category": "Games 3D",
         "summary": "The real DOOM Episode 1 (shareware) in Modern C+, ported from R44VC0RP/bloom: 320x200 software renderer, all nine maps, monsters, weapons, automap and FM-synth audio.",
         "dir": "games/doom-cplus",
+        "wasm": "doom",
         "screenshot": "docs/screenshots/doom-cplus/doom-e1m1-gameplay.png",
-        "reason": "Needs an SDL3 window and the user-supplied shareware doom1.wad; runs natively.",
         "run": "cd games/doom-cplus && ./build.sh && ./bin/doom-cplus --wad /path/to/doom1.wad",
     },
     {
@@ -56,7 +56,7 @@ PROJECTS = [
         "summary": "Procedural open-wheel racing game with 5 circuits and 20-car physics.",
         "dir": "games/formula-cplus",
         "wasm": "formula",
-        "screenshot": "docs/screenshots/formula-cplus/formula-race.png",
+        "screenshot": "docs/screenshots/formula-cplus/formula-bastion.png",
         "run": "cd games/formula-cplus && ./build.sh && ./bin/formula-cplus --circuit 0 --laps 3",
     },
     {

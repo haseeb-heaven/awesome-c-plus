@@ -156,7 +156,7 @@
 
 <footer>
   <div>Everything on this page is real WebAssembly compiled from the <code>games/</code> projects
-  (last-drop, formula-cplus, snake, maze-3d, retro-maze-3d, pacman) and the <code>apps/</code> CLI projects
+  (last-drop, formula-cplus, snake, maze-3d, retro-maze-3d, pacman, doom-cplus) and the <code>apps/</code> CLI projects
   (uq, python-parser, cplusdb, mu, cpip, tic-tac-toe). Rebuild with <code>web/build-wasm.sh</code>; the wasm modules and
   this page's base64 bundle live under <code>web/wasm/</code>. Works straight from disk (<code>file://</code>) or any static server.</div>
   <div class="note">Game API per module: <code>cp_init()</code>, <code>cp_frame(dt, held, pressed)</code>, <code>cp_drag(ax, az, down)</code> (last-drop), <code>cp_fb()</code>, <code>cp_w()</code>, <code>cp_h()</code>.
@@ -201,6 +201,9 @@
     { id: 'pacman', wasm: 'pacman', kind: 'game', name: 'pacman', sub: 'arcade Pac-Man',
       tagline: 'Arcade Pac-Man in C+: 28×31 maze, 244 pellets, four power pellets and four ghosts with Blinky/Pinky/Inky/Clyde chase targets, scatter phases, frightened mode and levels.',
       keys: [['Arrows/WASD','turn'],['P','pause'],['R','restart']] },
+    { id: 'doom', wasm: 'doom', kind: 'game', name: 'doom-cplus', sub: 'real DOOM Episode 1',
+      tagline: 'The real DOOM shareware Episode 1, ported from R44VC0RP/bloom to Modern C+, running in WebAssembly: the same 320×200 software renderer and pure engine as the SDL3 build, with E1M1–E1M9, monsters, weapons, automap and FM-synth audio. The shareware doom1.wad is fetched from web/wasm/doom1.wad. Press Enter to leave the title screen, choose a skill and start E1M1.',
+      keys: [['W/↑','walk forward'],['S/↓','walk back'],['←/→','turn'],['A/D','strafe'],['Ctrl/Enter','fire / confirm'],['Space','use / confirm'],['Tab','automap'],['Shift','walk slowly']] },
 
     { id: 'uq', wasm: 'uq', kind: 'app', name: 'uq', sub: 'JSON · YAML · TOML · XML',
       tagline: 'One node tree, four formats: parse and convert between JSON, YAML, TOML and XML, or query by dotted path. Files live in the terminal\'s in-memory file system.',

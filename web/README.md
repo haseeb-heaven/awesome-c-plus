@@ -8,8 +8,9 @@ A single self-contained page that runs the C+ showcase in the browser:
 | `showcase/` | click-to-play gallery of the showcase projects and the C+ example demos (`showcase/index.html`) |
 | `game.js` | canvas harness for the games: loads the module, sends key bitmasks, blits `cp_fb()` RGBA pixels |
 | `term.js` | terminal harness for the CLI apps: virtual file system, argv, stdin, captured stdout/stderr |
-| `wasm/*.wasm` | the built modules (games and apps) |
-| `wasm/bundle.js` | base64 of the same modules so the page also works from `file://` |
+| `wasm/*.wasm` | the built modules (games and apps); `doom.wasm` is the DOOM Episode 1 engine |
+| `wasm/doom1.wad` | shareware DOOM v1.9 WAD fetched by the page for `?app=doom` (4,196,020 bytes, MD5 `f0cefca49926d00903cf57551d901abe`) |
+| `wasm/bundle.js` | base64 of the same modules so the page also works from `file://` (DOOM needs HTTP for its WAD fetch) |
 | `wasm_shim/` | freestanding mini-libc (allocator, printf, math, virtual FS, C+ runtime hooks) + game entry wrappers |
 | `build-wasm.sh` | rebuilds everything: `c+ --emit-c` → `clang --target=wasm32 -nostdlib` |
 
@@ -19,7 +20,17 @@ pending WebAudio event id). The canvas harness adds keyboard, swipe and
 on-screen D-pad controls (`web/game.js`). Games built from shared cores
 (snake, maze-3d, retro-maze-3d, pacman) lower `src/core.cp` through
 `web/wasm_shim/flatten_hp.py`, which inlines `.hp` headers before `c+ --emit-c`
-because c+ deletes its temporary lowered headers. CLI apps export the harness API
+because c+ deletes its temporary lowered headers.
+
+`doom-cplus` (`web/wasm/doom.wasm`, `?app=doom`) wraps the pure engine
+`games/doom-cplus/src/doom_engine.cp` in `games/doom-cplus/wasm/doom_wasm.cp`:
+the page writes shareware `web/wasm/doom1.wad` into `cp_wad_ptr()` and calls
+`cp_load_wad()`, `cp_frame(dt, held, pressed)` steps the engine at 35 Hz, and
+`cp_audio_ptr()` / `cp_audio_frames()` feed the FM-synth stereo stream to
+WebAudio. Controls: WASD/arrows move, `Ctrl`/`Enter` fire/confirm, `Space`
+use, `Tab` automap.
+
+CLI apps export the harness API
 (`shim_reset`, `shim_vfs_put`, `shim_set_argv`, `shim_set_stdin`, `shim_run`,
 `shim_out_ptr/len`, `shim_err_ptr/len`) on top of their lowered `main()`.
 

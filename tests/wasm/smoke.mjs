@@ -64,6 +64,56 @@ async function testGame(name) {
   }
 }
 
+async function testDoom() {
+  const e = await instantiate('doom');
+  for (const sym of ['cp_wad_ptr', 'cp_load_wad', 'cp_init', 'cp_frame', 'cp_fb', 'cp_w', 'cp_h',
+    'cp_tic', 'cp_mode', 'cp_level', 'cp_px', 'cp_py', 'cp_audio_ptr', 'cp_audio_frames'])
+    if (typeof e[sym] !== 'function') { check(`doom exports ${sym}`, false); return; }
+  const wad = fs.readFileSync(path.join(wasmDir, 'doom1.wad'));
+  new Uint8Array(e.memory.buffer, e.cp_wad_ptr(), wad.length).set(wad);
+  check('doom loads WAD', e.cp_load_wad(wad.length) === 0 && wad.length === 4196020, `${wad.length} bytes`);
+  const w = e.cp_w(), h = e.cp_h();
+  check('doom init', e.cp_init() === w * h && w === 320 && h === 200, `${w}x${h}`);
+  const tick = (n, held = 0, pressed = 0) => {
+    for (let i = 0; i < n; i++) e.cp_frame(1 / 35, held, i === 0 ? pressed : 0);
+  };
+  const distinct = () => {
+    const fb = new Uint8Array(e.memory.buffer, e.cp_fb(), w * h * 4);
+    const colors = new Set();
+    let alphaOk = true;
+    for (let i = 0; i < fb.length; i += 4 * 101) {
+      colors.add((fb[i] << 16) | (fb[i + 1] << 8) | fb[i + 2]);
+      if (fb[i + 3] !== 255) alphaOk = false;
+    }
+    return { colors: colors.size, alphaOk };
+  };
+  tick(60);
+  const title = distinct();
+  check('doom title screen', e.cp_mode() === 0 && e.cp_tic() >= 60, `mode=${e.cp_mode()} tic=${e.cp_tic()}`);
+  check('doom title renders', title.colors >= 24 && title.alphaOk, `distinct=${title.colors}`);
+  const ENTER = 1 << 23;
+  e.cp_frame(1 / 35, ENTER, ENTER);
+  tick(4);
+  check('doom skill menu', e.cp_mode() === 1, `mode=${e.cp_mode()}`);
+  e.cp_frame(1 / 35, ENTER, ENTER);
+  tick(60);
+  check('doom starts E1M1', e.cp_mode() === 2 && e.cp_level() === 1 && e.cp_hp() === 100,
+    `mode=${e.cp_mode()} level=${e.cp_level()} hp=${e.cp_hp()}`);
+  const x0 = e.cp_px(), y0 = e.cp_py();
+  tick(35, 1 << 4);
+  const moved = Math.hypot(e.cp_px() - x0, e.cp_py() - y0);
+  check('doom moves forward (W)', moved > 50, `moved=${moved.toFixed(1)}`);
+  tick(35, 1 << 3);
+  check('doom turns (right arrow)', typeof e.cp_pa === 'function' && Math.abs(e.cp_pa()) > 0.01);
+  const play = distinct();
+  check('doom gameplay renders', play.colors >= 24 && play.alphaOk, `distinct=${play.colors}`);
+  const n = e.cp_audio_frames();
+  const aud = new Float32Array(e.memory.buffer, e.cp_audio_ptr(), n * 2);
+  let peak = 0;
+  for (let i = 0; i < aud.length; i++) peak = Math.max(peak, Math.abs(aud[i]));
+  check('doom audio block', n === 1260 && aud.length === 2520 && peak > 0 && peak <= 2, `peak=${peak.toFixed(3)}`);
+}
+
 async function run(name, argv, { stdin = '', files = {} } = {}) {
   // a fresh instance per command: the C+ apps keep file-scope static state that
   // a long-lived instance would carry across runs
@@ -140,6 +190,8 @@ async function testApps() {
 
 console.log('games:');
 for (const g of GAMES) await testGame(g);
+console.log('doom:');
+await testDoom();
 console.log('apps:');
 await testApps();
 if (failures) { console.log(`\n${failures} check(s) failed`); process.exit(1); }

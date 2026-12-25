@@ -30,4 +30,10 @@
 #define CPK_P      (1u << 21)
 #define CPK_M      (1u << 22)
 #define CPK_ENTER  (1u << 23)
+#define CPK_CTRL   (1u << 24)
+#define CPK_ESC    (1u << 25)
+#define CPK_TAB    (1u << 26)
+#define CPK_Y      (1u << 27)
+#define CPK_N      (1u << 28)
+#define CPK_5      (1u << 29)
 #endif
