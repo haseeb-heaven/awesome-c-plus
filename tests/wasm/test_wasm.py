@@ -27,6 +27,7 @@ APP_SYMBOLS = [
     "shim_run", "shim_out_ptr", "shim_out_len", "shim_err_ptr", "shim_err_len",
 ]
 TARGETS = {
+    "doom": GAME_SYMBOLS,
     "last-drop": GAME_SYMBOLS,
     "formula": GAME_SYMBOLS,
     "uq": APP_SYMBOLS,

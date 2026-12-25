@@ -80,6 +80,7 @@ build_app() { # build_app <name> <src.cp> [include-dir]
 if [ "$MODE" != "--apps-only" ]; then
   echo "== games (software framebuffer -> canvas)"
   build_libc "$GAME_HEAP" "$BUILD/wasm_libc_games.o"
+  build_game doom        "$ROOT/games/doom-cplus"     "$ROOT/games/doom-cplus/wasm/doom_wasm.cp"
   build_game last-drop   "$ROOT/games/last-drop"      "$ROOT/games/last-drop/wasm/lastdrop_wasm.cp"
   build_game formula     "$ROOT/games/formula-cplus"  "$ROOT/games/formula-cplus/wasm/formula_wasm.cp"
 fi
@@ -100,7 +101,7 @@ echo "done -> $OUT"
 python3 - "$OUT" <<'PY'
 import base64, json, os, sys
 out = sys.argv[1]
-names = ["last-drop", "formula", "uq", "python-parser", "cplusdb", "mu", "cpip"]
+names = ["doom", "last-drop", "formula", "uq", "python-parser", "cplusdb", "mu", "cpip"]
 entries = {}
 for n in names:
     p = os.path.join(out, n + ".wasm")

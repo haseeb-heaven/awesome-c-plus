@@ -31,6 +31,16 @@ REPO_URL = "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/"
 # browser player; every other project is native-only and says why.
 PROJECTS = [
     {
+        "id": "doom-cplus",
+        "name": "doom-cplus",
+        "category": "Games 3D",
+        "summary": "Doom-style raycaster with a software renderer, billboard enemies, hitscan shooting and a HUD.",
+        "dir": "games/doom-cplus",
+        "wasm": "doom",
+        "screenshot": "docs/screenshots/doom-cplus/doom-gameplay.png",
+        "run": "cd games/doom-cplus && ./build.sh && ./bin/doom-cplus",
+    },
+    {
         "id": "last-drop",
         "name": "last-drop",
         "category": "Games 3D",
