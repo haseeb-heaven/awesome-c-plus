@@ -55,6 +55,16 @@ jobs:
       - name: Install pytest
         run: python3 -m pip install --user pytest
 
+      # The C+ macOS release binary dynamically links Homebrew's LLVM, z3 and
+      # zstd; GitHub's macOS runners do not ship LLVM 23.x by default.
+      - name: Install C+ runtime dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          if [ ! -f /opt/homebrew/opt/llvm/lib/libLLVM.23.1.dylib ]; then
+            brew install llvm z3 zstd || brew install llvm@23 z3 zstd
+          fi
+          ls -l /opt/homebrew/opt/llvm/lib/libLLVM.23.1.dylib
+
       - name: Bootstrap C+ toolchain
         env:
           GH_TOKEN: ${{ github.token }}

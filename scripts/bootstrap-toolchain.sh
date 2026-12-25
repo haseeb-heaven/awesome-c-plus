@@ -176,5 +176,16 @@ fi
 mkdir -p "$CPLUS_SDK_DIR"
 cp -R "$STAGE"/. "$CPLUS_SDK_DIR"/
 
-"$CPLUS_SDK_DIR/bin/c+" --version | head -n 1
+if ! "$CPLUS_SDK_DIR/bin/c+" --version | head -n 1; then
+  {
+    echo "error: C+ was installed to $CPLUS_SDK_DIR but does not run on this machine." >&2
+    if [ "$PLATFORM" = "macos" ]; then
+      echo "The macOS release binary links against Homebrew LLVM, z3 and zstd." >&2
+      echo "Install them (brew install llvm z3 zstd) and re-run this script." >&2
+    else
+      echo "Check the missing libraries reported above and install them with your package manager." >&2
+    fi
+  } >&2
+  exit 1
+fi
 print_path_hint
