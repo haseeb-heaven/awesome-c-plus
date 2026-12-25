@@ -1,0 +1,129 @@
+/* Shared helpers for the C+ GUI demo apps.
+ *
+ * Every GUI demo in examples/apps/ uses the first-party C+ libraries:
+ *   stdlib/gfx_sdl3.hp  - real window, renderer, rect/line/circle/text
+ *   stdlib/input.hp     - SDL3 events, keyboard and mouse
+ *   stdlib/audio.hp     - miniaudio sound effects
+ *   stdlib/file.hp      - RAII WAV writer for generated sound effects
+ *
+ * The sound effects are generated as small WAV files at startup so the demos
+ * ship with no binary assets and still exercise the real audio engine.
+ */
+#ifndef CPLUS_EXAMPLE_GUI_COMMON_HP
+#define CPLUS_EXAMPLE_GUI_COMMON_HP
+
+#include <stdlib.h>
+#include <string.h>
+#include "stdlib/file.hp"
+#include "stdlib/input.hp"
+#include "stdlib/audio.hp"
+
+static void gui_put_u32(unsigned char *p, unsigned int value) {
+    p[0] = (unsigned char)(value & 0xffu);
+    p[1] = (unsigned char)((value >> 8) & 0xffu);
+    p[2] = (unsigned char)((value >> 16) & 0xffu);
+    p[3] = (unsigned char)((value >> 24) & 0xffu);
+}
+
+static void gui_put_u16(unsigned char *p, unsigned int value) {
+    p[0] = (unsigned char)(value & 0xffu);
+    p[1] = (unsigned char)((value >> 8) & 0xffu);
+}
+
+/* Write a mono 16-bit PCM square-wave WAV.  Returns 1 on success. */
+static int gui_write_tone(const char *path, unsigned int hz, unsigned int ms) {
+    unsigned char header[44];
+    unsigned char samples[4096];
+    unsigned int rate = 22050u;
+    unsigned int frames = (rate * ms) / 1000u;
+    unsigned int data_bytes;
+    unsigned int period;
+    unsigned int i;
+    unsigned int at = 0;
+    error werr = error();
+    file out = file(path, "wb");
+    if (path == (const char *)0 || frames == 0u || frames > 2000000u)
+        return 0;
+    if (!out.is_open())
+        return 0;
+    data_bytes = frames * 2u;
+    memcpy(header, "RIFF", 4);
+    gui_put_u32(header + 4, 36u + data_bytes);
+    memcpy(header + 8, "WAVEfmt ", 8);
+    gui_put_u32(header + 16, 16u);
+    gui_put_u16(header + 20, 1u);       /* PCM */
+    gui_put_u16(header + 22, 1u);       /* mono */
+    gui_put_u32(header + 24, rate);
+    gui_put_u32(header + 28, rate * 2u);
+    gui_put_u16(header + 32, 2u);       /* block align */
+    gui_put_u16(header + 34, 16u);      /* bits per sample */
+    memcpy(header + 36, "data", 4);
+    gui_put_u32(header + 40, data_bytes);
+    out.write_bytes((const char *)header, sizeof(header), &werr);
+    period = rate / (hz == 0u ? 440u : hz);
+    if (period < 2u)
+        period = 2u;
+    while (at < frames) {
+        unsigned int chunk = frames - at;
+        unsigned int j;
+        if (chunk > 2048u)
+            chunk = 2048u;
+        for (j = 0; j < chunk; j++) {
+            int high = ((at + j) % period) < (period / 2u);
+            int sample = high ? 6000 : -6000;
+            gui_put_u16(samples + j * 2u, (unsigned int)(sample & 0xffff));
+        }
+        out.write_bytes((const char *)samples, chunk * 2u, &werr);
+        at += chunk;
+    }
+    out.drop();
+    return 1;
+}
+
+/* 1 when the app was launched for a deterministic screenshot run. */
+static int gui_proof_mode(void) {
+    return getenv("GUI_PROOF") != (char *)0;
+}
+
+/* Edge-detected left click.  Returns 1 only on the press transition. */
+static int gui_click(int *x, int *y, int *previous_mask) {
+    float mx = 0.0f;
+    float my = 0.0f;
+    unsigned int mask = mouse_state(&mx, &my);
+    int down = mouse_button_left(mask) ? 1 : 0;
+    int pressed = down && !*previous_mask;
+    *previous_mask = down;
+    if (x != (int *)0)
+        *x = (int)mx;
+    if (y != (int *)0)
+        *y = (int)my;
+    return pressed;
+}
+
+static int gui_hit(int x, int y, int bx, int by, int bw, int bh) {
+    return x >= bx && y >= by && x < bx + bw && y < by + bh;
+}
+
+/* Format an integer into a caller buffer (used by HUD text). */
+static void gui_int_text(int value, char *out, int cap) {
+    char digits[16];
+    int count = 0;
+    int at = 0;
+    unsigned int magnitude;
+    if (out == (char *)0 || cap <= 0)
+        return;
+    magnitude = value < 0 ? (unsigned int)(-value) : (unsigned int)value;
+    if (magnitude == 0u)
+        digits[count++] = '0';
+    while (magnitude > 0u && count < 15) {
+        digits[count++] = (char)('0' + (int)(magnitude % 10u));
+        magnitude /= 10u;
+    }
+    if (value < 0 && at < cap - 1)
+        out[at++] = '-';
+    while (count > 0 && at < cap - 1)
+        out[at++] = digits[--count];
+    out[at] = '\0';
+}
+
+#endif
