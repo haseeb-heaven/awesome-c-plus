@@ -1,0 +1,32 @@
+# Build outputs (per project bin/, repo-level build/logs, object files)
+bin/
+build/
+*.o
+*.obj
+*.a
+*.so
+*.dylib
+*.dSYM/
+*.dSYM
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+*.egg-info/
+
+# Editors / OS
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*~
+
+# NOTE: dist/ is intentionally NOT ignored. Release binaries are committed
+# under dist/<project>/<project>-<os>-<arch> so every project ships a
+# runnable artifact (see docs/CONVENTIONS.md). Large binaries live there;
+# Git LFS is not used in this repository.
