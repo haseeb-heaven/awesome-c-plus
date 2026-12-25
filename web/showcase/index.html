@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Showcase — C+</title>
+  <meta name="description" content="Click-to-play showcase of C+ apps, games and runnable example demos. Play the WebAssembly builds in the browser or run the native-only projects with the shown command.">
+  <meta name="theme-color" content="#070a12">
+  <link rel="canonical" href="https://haseeb-heaven.github.io/awesome-c-plus/showcase/">
+  <meta property="og:url" content="https://haseeb-heaven.github.io/awesome-c-plus/showcase/">
+  <link rel="stylesheet" href="gallery.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="site-header">
+    <div class="container">
+      <a class="brand" href="../index.html" aria-label="C+ showcase home">
+        <span class="brand-mark" aria-hidden="true">C+</span>
+        <span>Showcase</span>
+      </a>
+      <nav class="site-nav" aria-label="Primary">
+        <a href="./" aria-current="page">Gallery</a>
+        <a href="../index.html">WASM player</a>
+        <a href="https://haseeb-heaven.github.io/c-plus/playground/">C+ playground</a>
+        <a href="https://haseeb-heaven.github.io/c-plus/">C+ site</a>
+        <a href="https://github.com/haseeb-heaven/awesome-c-plus" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="demos-main">
+    <div class="container">
+      <section class="demos-hero">
+        <p class="eyebrow">Click-to-play showcase</p>
+        <h1>Apps, games and demos built in Modern C+</h1>
+        <p class="lead">Every showcase project in the repository, with its exact run command. Entries marked <strong>Runs in browser</strong> open a real WebAssembly build and execute there (this repo's WASM player for the showcase apps, the C+ WASM playground for the C+ example demos). Entries marked <strong>Native only</strong> need a desktop runtime — they show a real screenshot, the reason, and the command to run them on your machine.</p>
+      </section>
+
+      <div class="demos-controls">
+        <input id="demo-search" type="search" placeholder="Search projects, demos, categories or paths..." aria-label="Search showcase">
+        <select id="demo-filter" aria-label="Filter by how the entry runs">
+          <option value="">All entries</option>
+          <option value="browser">Runs in browser</option>
+          <option value="local">Native only</option>
+        </select>
+      </div>
+
+      <div id="gallery" class="demos-gallery">
+        <noscript>This gallery needs JavaScript to build the cards. The raw manifest is in <a href="demos.js">demos.js</a>.</noscript>
+      </div>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <p>Built by the C+ project. <a href="https://github.com/haseeb-heaven/awesome-c-plus">Source on GitHub</a> · <a href="../index.html">WebAssembly player</a> · <a href="https://haseeb-heaven.github.io/c-plus/playground/">C+ playground</a>.</p>
+    </div>
+  </footer>
+
+  <script src="demos.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
