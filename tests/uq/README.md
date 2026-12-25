@@ -1,13 +1,15 @@
 # uq tests
 
-End-to-end tests for the C+ multi-format converter. They build `uq` if needed
+End-to-end tests for the C+ multi-format processor. They build `uq` if needed
 and drive it as a subprocess with generated input files and stdin.
 
 ```sh
-python3 -m unittest tests/uq/test_uq.py -v
+python3 -m unittest tests/uq/test_uq.py tests/uq/test_fidelity.py -v
+# or
+bash scripts/test-all.sh uq
 ```
 
-Coverage (21 tests):
+`test_uq.py` (21 tests) covers the original converter/query surface:
 
 - `--version` / `--help`
 - JSON → YAML, JSON → TOML, JSON → XML exact content assertions
@@ -22,9 +24,21 @@ Coverage (21 tests):
   stable
 - YAML writer quotes strings that look like numbers/booleans or contain `:`/`#`
 - `get` queries in all four formats, `--raw`, `--compact`, and error cases
-  (missing key, index out of range, indexing a non-array)
-- stdin (`-`) input, extension-based format inference, unknown extension error
-- JSON escapes and `\uXXXX` surrogate pairs
-- 15 malformed inputs across all four formats, each asserting a non-zero exit
-  and a `parse error` message mentioning the expected problem
-- usage errors: missing `--to`, unknown format, unknown command, missing file
+- stdin (`-`), extension-based format inference, unicode escapes
+- 15 malformed inputs across the four formats and usage errors
+
+`test_fidelity.py` (17 tests) covers the kaumnen/uq-compatible behaviour:
+
+- jq-style CLI shape, path expressions (`.a.b`, `.[0]`, `.[-1]`, `.[]`,
+  `.[0:1]`, wildcards, `..`), pipes, `,`, `select`, `has`
+- assignments `=`, `|=`, `+=`, parenthesised lvalues, `del(...)`, object/list
+  constructors, `//`, `if/then/else`, interpolation, text/list/map builtins
+- recursive merge `*` with `load("file")` and `*+` array concatenation
+- YAML anchors/aliases/`<<` and multi-document files with `di`
+- `-i` exact edits preserving spacing, comments and key order for YAML, JSONC,
+  TOML and INI (the documentation examples)
+- JSONC comments/trailing commas, CSV/TSV read + write, INI read + write
+- `-o`, `-c`, `-r`, `-p`/`--from`, `--to`, `-n`
+- exit codes: 1 for parse/expression/no-match errors, 3 for unsupported
+  formats/flags
+- legacy `convert` and `get` commands still work
