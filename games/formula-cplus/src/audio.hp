@@ -1,0 +1,106 @@
+/* audio.hp — synthesised engine soundtrack over SDL3's audio stream.
+ *
+ * A sawtooth engine whose pitch follows rpm and throttle, wind noise that
+ * rises with speed, and a battery whine under boost.  No audio files: the
+ * original's voices were recorded clips, this port synthesises its own. */
+#ifndef AUDIO_H
+#define AUDIO_H
+
+#include <SDL3/SDL.h>
+#include <stdint.h>
+#include <string.h>
+#include <math.h>
+
+typedef struct Synth {
+    volatile float rpm, gas, speed, boost;
+    volatile int active;
+    volatile float level;
+} Synth;
+
+static Synth g_synth;
+static float g_s_ph1 = 0.0f, g_s_ph2 = 0.0f, g_s_ph3 = 0.0f, g_s_lp = 0.0f, g_s_amp = 0.0f;
+static uint32_t g_s_noise = 0x1234567u;
+
+static float synth_sample(float *ph1, float *ph2, float *ph3, float *lp, float *amp) {
+    float rpm = g_synth.rpm;
+    float gas = g_synth.gas;
+    float speed = g_synth.speed;
+    float boost = g_synth.boost;
+    int active = g_synth.active;
+    float target = active ? 1.0f : 0.0f;
+    *amp += (target - *amp) * 0.0008f;
+    if (*amp < 0.0005f) return 0.0f;
+    float f = 46.0f + 210.0f * rpm + 34.0f * gas;
+    *ph1 += f / 48000.0f;
+    if (*ph1 >= 1.0f) *ph1 -= 1.0f;
+    *ph2 += f * 2.0f / 48000.0f;
+    if (*ph2 >= 1.0f) *ph2 -= 1.0f;
+    *ph3 += f * 3.0f / 48000.0f;
+    if (*ph3 >= 1.0f) *ph3 -= 1.0f;
+    float saw1 = 2.0f * (*ph1) - 1.0f;
+    float saw2 = 2.0f * (*ph2) - 1.0f;
+    float saw3 = 2.0f * (*ph3) - 1.0f;
+    float eng = (saw1 * 0.62f + saw2 * 0.24f + saw3 * 0.14f) * (0.34f + 0.66f * gas);
+    g_s_noise = g_s_noise * 1664525u + 1013904223u;
+    float nz = ((float)((int)(g_s_noise >> 8) - 8388608)) / 8388608.0f;
+    *lp += (nz - *lp) * 0.06f;
+    float wind = (*lp) * (0.10f + 0.55f * speed) * 0.35f;
+    float s = eng * 0.42f + wind;
+    if (boost > 0.01f) s += sinf(*ph1 * 18.0f * 6.2831853f) * 0.08f * boost;
+    s = s * 0.30f * (*amp) * g_synth.level;
+    return s;
+}
+
+static void SDLCALL fb_audio_cb(void *userdata, SDL_AudioStream *stream, int additional_amount, int total_amount) {
+    (void)userdata;
+    (void)total_amount;
+    int want = additional_amount / (int)sizeof(float);
+    if (want <= 0) return;
+    float block[1024];
+    while (want > 0) {
+        int n = want > 1024 ? 1024 : want;
+        for (int i = 0; i < n; i++) {
+            block[i] = synth_sample(&g_s_ph1, &g_s_ph2, &g_s_ph3, &g_s_lp, &g_s_amp);
+        }
+        if (!SDL_PutAudioStreamData(stream, block, n * (int)sizeof(float))) break;
+        want -= n;
+    }
+}
+
+class Audio {
+    SDL_AudioStream *stream;
+    int ok;
+
+    Audio(void) {
+        this->stream = NULL;
+        this->ok = 0;
+        memset(&g_synth, 0, sizeof(g_synth));
+        g_synth.level = 0.8f;
+        SDL_AudioSpec spec;
+        memset(&spec, 0, sizeof(spec));
+        spec.format = SDL_AUDIO_F32;
+        spec.channels = 1;
+        spec.freq = 48000;
+        this->stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, fb_audio_cb, NULL);
+        if (this->stream != NULL) {
+            if (SDL_ResumeAudioStreamDevice(this->stream)) this->ok = 1;
+        }
+    }
+    int working(void) { return this->ok; }
+    void update(float rpm, float gas, float speed, float boost, int active) {
+        g_synth.rpm = rpm;
+        g_synth.gas = gas;
+        g_synth.speed = speed;
+        g_synth.boost = boost;
+        g_synth.active = active;
+    }
+    void drop(void) {
+        if (this->stream != NULL) {
+            SDL_DestroyAudioStream(this->stream);
+            this->stream = NULL;
+        }
+        this->ok = 0;
+    }
+};
+
+#endif

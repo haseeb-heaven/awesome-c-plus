@@ -1,502 +1,31 @@
 /*
- * formula-cplus — procedural racing game in C+.
+ * formula-cplus — Formula Blood, ported to Modern C+.
  *
- * Five circuits are generated from track-segment lists (length, curvature,
- * width) and closed by distributing the heading correction. Twenty cars are
- * simulated with flat SoA arrays: speed, lateral offset, progress, lap times.
- * The same fixed-step model (1/60 s) drives the top-down window renderer and
- * the deterministic headless race report / benchmark.
+ * A 3D grand-prix game rendered entirely by code: five circuits whose
+ * outlines spell B L O O D, 20 cars from 10 teams, per-tyre physics, AI
+ * rivals, pit stops, slipstream, DRS, energy boost, tyre wear and damage,
+ * a chase camera, a software 3D renderer and a five-round championship or
+ * time trial.  Original game: https://github.com/robzilla1738/Formula-Blood
+ * (MIT), by robzilla1738.
+ *
+ * Headless deterministic modes:
+ *   --selftest                 prove circuits, race, wear, pit, championship, renderer
+ *   --frames N [--warmup S]    render N frames of a race, JSON summary, optional --ppm
+ *   --auto race [--circuit C]  a full AI race report as JSON
+ *   --championship             a five-round championship table as JSON
+ *   --bench N                  physics + renderer benchmark as JSON
+ * Windowed: no flags (or --shot file --seconds S with SDL_VIDEODRIVER=dummy).
  */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
 #include <time.h>
-#include <unistd.h>
 #include "cplus/cplus.h"
 #include <cplus/stl.h>
-#include "fb.hp"
+#include "audio.hp"
+#include "ui.hp"
 #include "stage.hp"
-
-#define W 960
-#define H 600
-#define MAX_CARS 20
-#define MAX_PTS 6144
-#define PI 3.14159265f
-#define VMAX 74.0f
-#define LAT_ACC 27.0f
-#define DS 1.0f
-
-class Seg { float len, curv, width; };
-
-/* A circuit: the segment list is a std::vector<Seg, arena>; the sampled
- * centreline stays in flat arrays because the renderer reads it per pixel. */
-class Track {
-    char name[32];
-    int segs_n;
-    std::vector<Seg, arena> segs;
-    int n;                 /* number of 1-unit samples */
-    float len;             /* track length in units */
-    float px[MAX_PTS], py[MAX_PTS], ang[MAX_PTS], curv[MAX_PTS], width[MAX_PTS];
-
-    void drop(void) { this->segs.clear(); }
-};
-
-/* The race state: flat SoA arrays for one cache-friendly sweep per timestep,
- * driven through Modern C+ methods. */
-class Race {
-    int n;
-    /* SoA state */
-    float x[MAX_CARS], y[MAX_CARS], ang[MAX_CARS], speed[MAX_CARS], lat[MAX_CARS];
-    float prog[MAX_CARS], lap_t[MAX_CARS], best[MAX_CARS], total[MAX_CARS], last_lap[MAX_CARS];
-    int lap[MAX_CARS], finished[MAX_CARS], place[MAX_CARS], finish_order[MAX_CARS];
-    float skill[MAX_CARS], pref_lat[MAX_CARS], target_lat[MAX_CARS];
-    uint32_t color[MAX_CARS];
-    int finished_count;
-    float race_time;
-    int laps_target;
-    uint64_t ticks;
-    uint32_t rng;
-
-    uint32_t rnd(void);
-    float frnd(void);
-    void init(const Track *t, int laps, uint32_t seed);
-    void update_positions(const Track *t);
-    void step(const Track *t, float dt, int manual_car, float in_accel, float in_lat, int auto_pilot);
-    int done(void);
-    void drop(void) { }
-};
-
-static const Seg CIRCUIT_SEGS[5][10] = {
-    /* 0: Apex Ring — long straights, one kink, three sweepers (total turn ~ 2pi) */
-    { {240, 0.000f, 15}, {90, 0.012f, 14}, {70, 0.020f, 13}, {200, 0.000f, 15}, {90, 0.016f, 13},
-      {60, -0.018f, 12}, {50, 0.022f, 12}, {210, 0.000f, 15}, {80, 0.018f, 13}, {90, 0.010f, 14} },
-    /* 1: Velvet Bay — flowing esses */
-    { {170, 0.006f, 14}, {90, 0.018f, 13}, {120, -0.010f, 13}, {120, 0.012f, 13}, {110, -0.008f, 13},
-      {160, 0.000f, 15}, {80, 0.020f, 13}, {60, 0.024f, 12}, {90, 0.014f, 13}, {30, 0.000f, 14} },
-    /* 2: Iron Loop — squared-off corners with a fast back straight */
-    { {100, 0.030f, 13}, {180, 0.000f, 15}, {80, 0.028f, 12}, {190, 0.000f, 15}, {40, 0.026f, 12},
-      {160, 0.000f, 15}, {90, 0.016f, 13}, {110, -0.020f, 12}, {120, 0.000f, 14}, {70, 0.022f, 12} },
-    /* 3: Cinder Park — slow technical infield */
-    { {190, 0.000f, 14}, {75, 0.030f, 11}, {62, -0.030f, 11}, {75, 0.034f, 11}, {62, -0.020f, 11},
-      {210, 0.000f, 15}, {88, 0.024f, 12}, {75, -0.028f, 11}, {88, 0.034f, 11}, {75, 0.026f, 11} },
-    /* 4: Grand Spiral — fast outer sweep into a tight chicane */
-    { {230, 0.000f, 15}, {100, 0.012f, 14}, {70, -0.024f, 12}, {80, 0.024f, 12}, {60, -0.030f, 11},
-      {60, 0.030f, 11}, {190, 0.000f, 15}, {80, 0.016f, 13}, {60, 0.020f, 12}, {110, 0.026f, 12} }
-};
-static const char *CIRCUIT_NAMES[5] = { "APEX RING", "VELVET BAY", "IRON LOOP", "CINDER PARK", "GRAND SPIRAL" };
-static const int CIRCUIT_NSEG[5] = { 10, 10, 10, 10, 10 };
-
-static void build_track(Track *t, int cid) {
-    t->n = 0;
-    t->len = 0.0f;
-    snprintf(t->name, sizeof(t->name), "%s", CIRCUIT_NAMES[cid]);
-    t->segs_n = CIRCUIT_NSEG[cid];
-    t->segs.clear();
-    for (int i = 0; i < t->segs_n; i++) {
-        Seg sg = Seg();
-        sg.len = CIRCUIT_SEGS[cid][i].len;
-        sg.curv = CIRCUIT_SEGS[cid][i].curv;
-        sg.width = CIRCUIT_SEGS[cid][i].width;
-        t->segs.push_back(sg);
-    }
-
-    /* pass 1: total heading change */
-    float a = 0;
-    for (int s = 0; s < t->segs_n; s++) a += t->segs.at(s).curv * t->segs.at(s).len;
-    float target = a >= 0 ? 2.0f * PI : -2.0f * PI;
-    float factor = (fabsf(a) > 1e-4f) ? (target / a) : 1.0f;
-
-    /* pass 2: integrate, then distribute the closure error linearly */
-    float x = 0, y = 0;
-    a = 0;
-    int n = 0;
-    for (int s = 0; s < t->segs_n && n < MAX_PTS - 1; s++) {
-        int steps = (int)t->segs.at(s).len;
-        float k = t->segs.at(s).curv * factor;
-        for (int i = 0; i < steps && n < MAX_PTS - 1; i++) {
-            t->px[n] = x; t->py[n] = y; t->ang[n] = a; t->curv[n] = k; t->width[n] = t->segs.at(s).width;
-            x += cosf(a) * DS; y += sinf(a) * DS; a += k * DS;
-            n++;
-        }
-    }
-    float dx = t->px[n - 1] + cosf(t->ang[n - 1]) * DS - t->px[0];
-    float dy = t->py[n - 1] + sinf(t->ang[n - 1]) * DS - t->py[0];
-    for (int i = 0; i < n; i++) {
-        float f = (float)i / (float)n;
-        t->px[i] -= dx * f;
-        t->py[i] -= dy * f;
-    }
-    t->n = n;
-    t->len = (float)n * DS;
-}
-
-static inline int wrap_idx(const Track *t, float prog) {
-    int i = (int)floorf(prog / DS);
-    i %= t->n;
-    if (i < 0) i += t->n;
-    return i;
-}
-static inline float wrap_delta(const Track *t, float a, float b) {
-    float d = b - a;
-    if (d > t->len * 0.5f) d -= t->len;
-    if (d < -t->len * 0.5f) d += t->len;
-    return d;
-}
-
-uint32_t Race::rnd(void) {
-    Race *r = this;
-    uint32_t x = r->rng;
-    x ^= x << 13; x ^= x >> 17; x ^= x << 5;
-    r->rng = x;
-    return x;
-}
-float Race::frnd(void) {
-    Race *r = this;
-    return (float)(r->rnd() & 0xFFFFu) / 65536.0f;
-}
-
-static const uint32_t CAR_COLORS[20] = {
-    0xE63946, 0x457B9D, 0x2A9D8F, 0xE9C46A, 0xF4A261, 0x9B5DE5, 0xF15BB5, 0x00BBF9,
-    0x00F5D4, 0xFEE440, 0xFF6B6B, 0x4ECDC4, 0xFFE66D, 0x95E1D3, 0xF38181, 0xAA96DA,
-    0xFCBAD3, 0xFFFFD2, 0xA8DADC, 0xFFB703
-};
-static const char *DRIVER_NAMES[20] = {
-    "VEGA", "ORTIZ", "KAIDO", "LENNOX", "MIR", "SAITO", "NAKAMURA", "HALE",
-    "DRAKE", "ROSSI", "CHEN", "ALVAREZ", "HAYES", "KOVAC", "SINGH", "BLANC",
-    "FRANCO", "ADEYEMI", "LINDQVIST", "TANAKA"
-};
-
-void Race::init(const Track *t, int laps, uint32_t seed) {
-    Race *r = this;
-    memset(r, 0, sizeof(*r));
-    r->n = MAX_CARS; r->laps_target = laps; r->rng = seed;
-    for (int i = 0; i < MAX_CARS; i++) {
-        r->skill[i] = 0.86f + r->frnd() * 0.14f;
-        r->pref_lat[i] = (r->frnd() * 2 - 1) * 3.2f;
-        r->lat[i] = r->pref_lat[i];
-        r->speed[i] = 12.0f;
-        /* staggered grid behind the start line, two columns */
-        r->prog[i] = t->len - 2.0f - (float)(i / 2) * 3.6f - (float)(i % 2) * 1.8f;
-        if (r->prog[i] < 0) r->prog[i] += t->len;
-        r->color[i] = CAR_COLORS[i];
-        r->best[i] = 1e9f;
-        r->last_lap[i] = 0.0f;
-        r->place[i] = i + 1;
-        r->target_lat[i] = r->pref_lat[i];
-    }
-}
-
-void Race::update_positions(const Track *t) {
-    Race *r = this;
-    int order[MAX_CARS];
-    for (int i = 0; i < MAX_CARS; i++) order[i] = i;
-    for (int i = 0; i < MAX_CARS; i++)
-        for (int j = i + 1; j < MAX_CARS; j++) {
-            int a = order[i], b = order[j];
-            int swap = 0;
-            if (r->finished[a] != r->finished[b]) swap = r->finished[b] > r->finished[a];
-            else if (r->finished[a] && r->finished[b]) swap = r->total[b] < r->total[a];
-            else {
-                float da = (float)r->lap[a] * t->len + r->prog[a];
-                float db = (float)r->lap[b] * t->len + r->prog[b];
-                swap = db > da;
-            }
-            if (swap) { int tmp = order[i]; order[i] = order[j]; order[j] = tmp; }
-        }
-    for (int k = 0; k < MAX_CARS; k++) r->place[order[k]] = k + 1;
-}
-
-/* One fixed timestep. lead_car is the car the player controls (or -1 for pure AI). */
-void Race::step(const Track *t, float dt, int manual_car, float in_accel, float in_lat, int auto_pilot) {
-    Race *r = this;
-    r->ticks++; r->race_time += dt;
-    for (int i = 0; i < MAX_CARS; i++) {
-        if (r->finished[i]) { r->speed[i] *= 0.995f; continue; }
-        float v = r->speed[i];
-        /* curvature ahead -> corner speed limit */
-        float lookahead = 2.0f + v * 0.42f;
-        int ia = wrap_idx(t, r->prog[i] + lookahead);
-        float k = fabsf(t->curv[ia]);
-        float vmax = (k > 1e-5f) ? sqrtf(LAT_ACC * r->skill[i] / k) : VMAX * r->skill[i];
-        if (vmax > VMAX * r->skill[i]) vmax = VMAX * r->skill[i];
-        int iw = wrap_idx(t, r->prog[i]);
-        float halfw = t->width[iw] * 0.5f - 1.0f;
-        float target_lat = r->pref_lat[i];
-        if (target_lat > halfw) target_lat = halfw;
-        if (target_lat < -halfw) target_lat = -halfw;
-
-        float slip = 0.0f;
-        for (int j = 0; j < MAX_CARS; j++) {
-            if (j == i) continue;
-            float d = wrap_delta(t, r->prog[i], r->prog[j]);
-            if (d > 0.5f && d < 7.0f && fabsf(r->lat[j] - r->lat[i]) < 3.0f && r->speed[j] < v + 2.0f) {
-                /* car ahead in my lane: pick the other side, gain slipstream while close */
-                float side = r->lat[j] > 0 ? -1.0f : 1.0f;
-                target_lat = r->lat[j] + side * 3.4f;
-                if (target_lat > halfw) target_lat = halfw;
-                if (target_lat < -halfw) target_lat = -halfw;
-                if (d < 5.0f && d > 1.0f) slip = 7.0f;
-            }
-        }
-        if (i == manual_car && !auto_pilot) {
-            target_lat = r->lat[i] + in_lat * 9.0f * dt;
-            if (target_lat > halfw) target_lat = halfw;
-            if (target_lat < -halfw) target_lat = -halfw;
-            float acc = in_accel * 26.0f;
-            if (in_accel < 0) acc = -34.0f;
-            float vplay = v + acc * dt;
-            if (vplay > VMAX * 1.02f) vplay = VMAX * 1.02f;
-            if (vplay < 6.0f) vplay = 6.0f;
-            /* still corner-limited */
-            if (vplay > vmax + 6.0f) vplay = vmax + 6.0f;
-            r->speed[i] = vplay;
-        } else {
-            float target_v = vmax + slip;
-            float acc = (target_v - v) * 1.9f;
-            if (acc > 24.0f) acc = 24.0f;
-            if (acc < -42.0f) acc = -42.0f;
-            v += acc * dt;
-            if (v < 8.0f) v = 8.0f;
-            r->speed[i] = v;
-        }
-        /* lateral steering */
-        float dlat = target_lat - r->lat[i];
-        float rate = 6.5f * dt;
-        if (dlat > rate) dlat = rate; if (dlat < -rate) dlat = -rate;
-        r->lat[i] += dlat;
-
-        /* advance */
-        r->prog[i] += r->speed[i] * dt;
-        while (r->prog[i] >= t->len) {
-            r->prog[i] -= t->len;
-            r->lap[i]++;
-            if (r->lap[i] >= 2) {
-                float lt = r->race_time - (r->lap[i] >= r->laps_target + 1 ? r->last_lap[i] : 0.0f);
-                r->last_lap[i] = r->race_time;
-                if (lt < r->best[i] && lt > 1.0f) r->best[i] = lt;
-                r->lap_t[i] = lt;
-            } else {
-                r->last_lap[i] = r->race_time;
-            }
-            if (r->lap[i] >= r->laps_target + 1 && !r->finished[i]) {
-                r->finished[i] = 1;
-                r->total[i] = r->race_time;
-                r->finish_order[r->finished_count++] = i;
-            }
-        }
-        int ip = wrap_idx(t, r->prog[i]);
-        float a = t->ang[ip];
-        float nx = -sinf(a), ny = cosf(a);
-        r->x[i] = t->px[ip] + nx * r->lat[i];
-        r->y[i] = t->py[ip] + ny * r->lat[i];
-        r->ang[i] = a;
-    }
-    r->update_positions(t);
-}
-
-int Race::done(void) {
-    Race *r = this;
-    return r->finished_count >= MAX_CARS;
-}
-
-/* --- rendering --------------------------------------------------------- */
-
-static void project(float wx, float wy, float camx, float camy, float camang, float scale, float *sx, float *sy) {
-    float dx = wx - camx, dy = wy - camy;
-    float ca = cosf(camang), sa = sinf(camang);
-    float fwd = dx * ca + dy * sa;
-    float right = -dx * sa + dy * ca;
-    *sx = (float)W * 0.5f + right * scale;
-    *sy = (float)H * 0.70f - fwd * scale;
-}
-
-static void track_edge(const Track *t, int i, float off, float *ox, float *oy) {
-    int k = i % t->n; if (k < 0) k += t->n;
-    float a = t->ang[k];
-    *ox = t->px[k] + (-sinf(a)) * off;
-    *oy = t->py[k] + cosf(a) * off;
-}
-
-static void render_race(Race *r, Track *t, Framebuffer *fb, int cam_car) {
-    int w = fb->w, h = fb->h;
-    /* grass gradient */
-    for (int gy = 0; gy < h; gy++) {
-        int c1 = 22 + gy / 14, c2 = 42 + gy / 9;
-        uint32_t c = rgb(c1, c2 + 14, c1 + 8);
-        uint32_t *row = fb->px + (size_t)gy * (size_t)w;
-        for (int gx = 0; gx < w; gx++) row[gx] = c;
-    }
-    int ci = wrap_idx(t, r->prog[cam_car]);
-    float camx = r->x[cam_car], camy = r->y[cam_car], camang = r->ang[cam_car];
-    float scale = 6.2f;
-
-    /* draw track sample quads, far ahead to behind */
-    for (int k = 120; k >= -14; k--) {
-        int i0 = ci + k, i1 = ci + k + 1;
-        float hw0 = t->width[((i0 % t->n) + t->n) % t->n] * 0.5f;
-        float hw1 = t->width[((i1 % t->n) + t->n) % t->n] * 0.5f;
-float lx0 = 0.0f, ly0 = 0.0f, rx0 = 0.0f, ry0 = 0.0f, lx1 = 0.0f, ly1 = 0.0f, rx1 = 0.0f, ry1 = 0.0f;
-        track_edge(t, i0, hw0, &lx0, &ly0); track_edge(t, i0, -hw0, &rx0, &ry0);
-        track_edge(t, i1, hw1, &lx1, &ly1); track_edge(t, i1, -hw1, &rx1, &ry1);
-float slx0 = 0.0f, sly0 = 0.0f, srx0 = 0.0f, sry0 = 0.0f, slx1 = 0.0f, sly1 = 0.0f, srx1 = 0.0f, sry1 = 0.0f;
-        project(lx0, ly0, camx, camy, camang, scale, &slx0, &sly0);
-        project(rx0, ry0, camx, camy, camang, scale, &srx0, &sry0);
-        project(lx1, ly1, camx, camy, camang, scale, &slx1, &sly1);
-        project(rx1, ry1, camx, camy, camang, scale, &srx1, &sry1);
-        uint32_t asphalt = ((k + 14) % 2 == 0) ? rgb(52, 54, 62) : rgb(48, 50, 58);
-        fb_tri(fb, slx0, sly0, srx0, sry0, slx1, sly1, asphalt);
-        fb_tri(fb, srx0, sry0, srx1, sry1, slx1, sly1, asphalt);
-    }
-    for (int k = 120; k >= -14; k--) {
-        int i0 = ci + k, i1 = ci + k + 1;
-        int ki = ((i0 % t->n) + t->n) % t->n;
-        uint32_t kerb = ((ki / 4) % 2 == 0) ? rgb(210, 50, 50) : rgb(235, 235, 235);
-        float hw0 = t->width[ki] * 0.5f;
-        float hw1 = t->width[((i1 % t->n) + t->n) % t->n] * 0.5f;
-float lx0 = 0.0f, ly0 = 0.0f, lx1 = 0.0f, ly1 = 0.0f, l2x0 = 0.0f, l2y0 = 0.0f, l2x1 = 0.0f, l2y1 = 0.0f;
-        track_edge(t, i0, hw0, &lx0, &ly0); track_edge(t, i0, hw0 + 1.4f, &l2x0, &l2y0);
-        track_edge(t, i1, hw1, &lx1, &ly1); track_edge(t, i1, hw1 + 1.4f, &l2x1, &l2y1);
-float la0x = 0.0f, la0y = 0.0f, la1x = 0.0f, la1y = 0.0f, la2x = 0.0f, la2y = 0.0f, la3x = 0.0f, la3y = 0.0f;
-        project(lx0, ly0, camx, camy, camang, scale, &la0x, &la0y);
-        project(l2x0, l2y0, camx, camy, camang, scale, &la1x, &la1y);
-        project(lx1, ly1, camx, camy, camang, scale, &la2x, &la2y);
-        project(l2x1, l2y1, camx, camy, camang, scale, &la3x, &la3y);
-        fb_tri(fb, la0x, la0y, la1x, la1y, la2x, la2y, kerb);
-        fb_tri(fb, la1x, la1y, la3x, la3y, la2x, la2y, kerb);
-float rx0 = 0.0f, ry0 = 0.0f, rx1 = 0.0f, ry1 = 0.0f, r2x0 = 0.0f, r2y0 = 0.0f, r2x1 = 0.0f, r2y1 = 0.0f;
-        track_edge(t, i0, -hw0, &rx0, &ry0); track_edge(t, i0, -(hw0 + 1.4f), &r2x0, &r2y0);
-        track_edge(t, i1, -hw1, &rx1, &ry1); track_edge(t, i1, -(hw1 + 1.4f), &r2x1, &r2y1);
-float s0x = 0.0f, s0y = 0.0f, s1x = 0.0f, s1y = 0.0f, s2x = 0.0f, s2y = 0.0f, s3x = 0.0f, s3y = 0.0f;
-        project(rx0, ry0, camx, camy, camang, scale, &s0x, &s0y);
-        project(r2x0, r2y0, camx, camy, camang, scale, &s1x, &s1y);
-        project(rx1, ry1, camx, camy, camang, scale, &s2x, &s2y);
-        project(r2x1, r2y1, camx, camy, camang, scale, &s3x, &s3y);
-        fb_tri(fb, s0x, s0y, s1x, s1y, s2x, s2y, kerb);
-        fb_tri(fb, s1x, s1y, s3x, s3y, s2x, s2y, kerb);
-        /* centreline dashes */
-        if ((ki / 6) % 2 == 0) {
-float cx0 = 0.0f, cy0 = 0.0f, cx1 = 0.0f, cy1 = 0.0f;
-            project(t->px[ki], t->py[ki], camx, camy, camang, scale, &cx0, &cy0);
-            project(t->px[((i1 % t->n) + t->n) % t->n], t->py[((i1 % t->n) + t->n) % t->n], camx, camy, camang, scale, &cx1, &cy1);
-            fb_line(fb, (int)cx0, (int)cy0, (int)cx1, (int)cy1, rgb(200, 200, 210));
-        }
-    }
-
-    /* cars: far to near */
-    int order[MAX_CARS];
-    float dist[MAX_CARS];
-    for (int i = 0; i < MAX_CARS; i++) {
-        order[i] = i;
-        dist[i] = (r->x[i] - camx) * (r->x[i] - camx) + (r->y[i] - camy) * (r->y[i] - camy);
-    }
-    for (int i = 0; i < MAX_CARS; i++)
-        for (int j = i + 1; j < MAX_CARS; j++)
-            if (dist[order[j]] > dist[order[i]]) { int tmp = order[i]; order[i] = order[j]; order[j] = tmp; }
-    for (int oi = 0; oi < MAX_CARS; oi++) {
-        int i = order[oi];
-float sx = 0.0f, sy = 0.0f, tx = 0.0f, ty = 0.0f;
-        project(r->x[i], r->y[i], camx, camy, camang, scale, &sx, &sy);
-        project(r->x[i] + cosf(r->ang[i]) * 1.6f, r->y[i] + sinf(r->ang[i]) * 1.6f, camx, camy, camang, scale, &tx, &ty);
-        float fx = tx - sx, fy = ty - sy;
-        float fl = sqrtf(fx * fx + fy * fy);
-        if (fl < 0.01f) fl = 0.01f;
-        fx /= fl; fy /= fl;
-        float px = -fy, py = fx;
-        float rad = 6.5f / (1.0f + sqrtf(dist[i]) * 0.004f);
-        if (rad < 2.2f) rad = 2.2f;
-        float nose_x = sx + fx * rad * 1.5f, nose_y = sy + fy * rad * 1.5f;
-        float tail_x = sx - fx * rad * 1.1f, tail_y = sy - fy * rad * 1.1f;
-        float l_x = sx + px * rad * 0.75f, l_y = sy + py * rad * 0.75f;
-        float r_x = sx - px * rad * 0.75f, r_y = sy - py * rad * 0.75f;
-        fb_tri(fb, nose_x, nose_y, l_x, l_y, r_x, r_y, r->color[i]);
-        fb_tri(fb, tail_x, tail_y, l_x, l_y, r_x, r_y, shade(r->color[i], 0.7f));
-        /* dark windscreen spot */
-        fb_circle(fb, (int)(sx + fx * rad * 0.15f), (int)(sy + fy * rad * 0.15f), (int)(rad * 0.28f) + 1, rgb(20, 24, 32));
-        if (i == cam_car) fb_circle(fb, (int)(sx + px * 0.1f), (int)(sy + py * 0.1f), (int)rad + 2, rgb(255, 255, 255));
-        if (i == cam_car) {
-            fb_tri(fb, nose_x, nose_y, l_x, l_y, r_x, r_y, r->color[i]);
-            fb_circle(fb, (int)(sx + fx * rad * 0.15f), (int)(sy + fy * rad * 0.15f), (int)(rad * 0.28f) + 1, rgb(20, 24, 32));
-        }
-    }
-
-    /* HUD */
-    char buf[128];
-    int me = cam_car;
-    fb_rect_alpha(fb, 0, 0, w, 42, rgb(8, 10, 16), 0.78f);
-    snprintf(buf, sizeof(buf), "POS %d/20   LAP %d/%d   %.0f KM/H", r->place[me],
-             (r->lap[me] > r->laps_target ? r->laps_target : r->lap[me]), r->laps_target, r->speed[me] * 3.6f);
-    fb_text(fb, 16, 12, buf, rgb(240, 240, 250), 2);
-    snprintf(buf, sizeof(buf), "%s", t->name);
-    fb_text(fb, w - 190, 14, buf, rgb(255, 210, 90), 2);
-
-    /* leaderboard (top 6) */
-    int order2[MAX_CARS];
-    for (int i = 0; i < MAX_CARS; i++) order2[i] = i;
-    for (int i = 0; i < MAX_CARS; i++)
-        for (int j = i + 1; j < MAX_CARS; j++)
-            if (r->place[order2[j]] < r->place[order2[i]]) { int tmp = order2[i]; order2[i] = order2[j]; order2[j] = tmp; }
-    fb_rect_alpha(fb, 12, 56, 214, 132, rgb(8, 10, 16), 0.62f);
-    for (int k = 0; k < 6; k++) {
-        int i = order2[k];
-        snprintf(buf, sizeof(buf), "%2d %-8s L%d", r->place[i], DRIVER_NAMES[i], r->lap[i]);
-        fb_text(fb, 22, 64 + k * 20, buf, r->color[i], 1);
-    }
-    snprintf(buf, sizeof(buf), "BEST %.2f  T %.2f", r->best[me] < 1e8f ? r->best[me] : 0.0f, r->race_time);
-    fb_text(fb, 16, h - 22, buf, rgb(220, 230, 245), 1);
-    fb_text(fb, w - 250, h - 22, "W/S THROTTLE  A/D STEER  SPACE AUTO", rgb(130, 140, 155), 1);
-
-    /* minimap */
-    float minx = 1e9f, maxx = -1e9f, miny = 1e9f, maxy = -1e9f;
-    for (int i = 0; i < t->n; i += 8) {
-        if (t->px[i] < minx) minx = t->px[i]; if (t->px[i] > maxx) maxx = t->px[i];
-        if (t->py[i] < miny) miny = t->py[i]; if (t->py[i] > maxy) maxy = t->py[i];
-    }
-    float mw = 150.0f, mh = 150.0f;
-    float sc = mw / (maxx - minx + 1e-3f);
-    if (mh / (maxy - miny + 1e-3f) < sc) sc = mh / (maxy - miny + 1e-3f);
-    int mox = w - 176, moy = 56;
-    fb_rect_alpha(fb, mox - 6, moy - 6, 168, 168, rgb(8, 10, 16), 0.62f);
-    for (int i = 0; i < t->n; i += 2) {
-        int x0 = mox + (int)((t->px[i] - minx) * sc), y0 = moy + (int)((t->py[i] - miny) * sc);
-        fb_rect(fb, x0, y0, 2, 2, rgb(150, 160, 180));
-    }
-    for (int i = 0; i < MAX_CARS; i++) {
-        int x0 = mox + (int)((r->x[i] - minx) * sc), y0 = moy + (int)((r->y[i] - miny) * sc);
-        fb_rect(fb, x0 - 1, y0 - 1, 3, 3, r->color[i]);
-    }
-    if (r->done()) {
-        fb_rect_alpha(fb, w / 2 - 210, h / 2 - 50, 420, 100, rgb(6, 8, 14), 0.8f);
-        snprintf(buf, sizeof(buf), "RACE OVER   P%d", r->place[me]);
-        fb_text_shadow(fb, w / 2 - 110, h / 2 - 20, buf, rgb(255, 220, 100), 3);
-    }
-}
-
-/* --- race report ------------------------------------------------------- */
-
-static void print_race_report(const Race *r, const Track *t) {
-    int order[MAX_CARS];
-    for (int i = 0; i < MAX_CARS; i++) order[i] = i;
-    for (int i = 0; i < MAX_CARS; i++)
-        for (int j = i + 1; j < MAX_CARS; j++)
-            if (r->place[order[j]] < r->place[order[i]]) { int tmp = order[i]; order[i] = order[j]; order[j] = tmp; }
-    printf("{\"mode\":\"race\",\"circuit\":\"%s\",\"length\":%.0f,\"laps\":%d,\"time\":%.2f,\"cars\":[",
-           t->name, t->len, r->laps_target, r->race_time);
-    for (int k = 0; k < MAX_CARS; k++) {
-        int i = order[k];
-        printf("%s{\"pos\":%d,\"id\":%d,\"driver\":\"%s\",\"total\":%.2f,\"best\":%.2f,\"finished\":%d}",
-               k ? "," : "", k + 1, i, DRIVER_NAMES[i], r->total[i], r->best[i] < 1e8f ? r->best[i] : 0.0f, r->finished[i]);
-    }
-    printf("]}\n");
-}
-
-static void print_state(const Race *r, const Track *t, const Framebuffer *fb, long frames, double fps) {
-    int leader = 0;
-    for (int i = 1; i < MAX_CARS; i++) if (r->place[i] < r->place[leader]) leader = i;
-    printf("{\"mode\":\"frames\",\"frames\":%ld,\"circuit\":\"%s\",\"leader\":%d,\"leader_lap\":%d,\"leader_pos\":%.1f,"
-           "\"finished\":%d,\"time\":%.2f,\"hash\":\"%08x\",\"fps\":%.1f}\n",
-           frames, t->name, leader, r->lap[leader], r->prog[leader], r->finished_count, r->race_time, fb_hash(fb), fps);
-}
 
 static double now_sec(void) {
     struct timespec ts;
@@ -504,211 +33,548 @@ static double now_sec(void) {
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
 
-/* --- self test --------------------------------------------------------- */
-
-static int selftest(void) {
-    int fails = 0;
-    Track track0 = Track();
-    Track track1 = Track();
-    Track track2 = Track();
-    Track track3 = Track();
-    Track track4 = Track();
-    Track *tracks[5];
-    tracks[0] = &track0; tracks[1] = &track1; tracks[2] = &track2; tracks[3] = &track3; tracks[4] = &track4;
-    for (int c = 0; c < 5; c++) build_track(tracks[c], c);
-
-    /* 1. five distinct circuits, all closed (start/end within 2 units) and > 900 units */
-    int distinct = 0;
-    for (int c = 0; c < 5; c++) {
-        float gap = hypotf(tracks[c]->px[0] - tracks[c]->px[tracks[c]->n - 1], tracks[c]->py[0] - tracks[c]->py[tracks[c]->n - 1]);
-        if (c > 0 && fabsf(tracks[c]->len - tracks[c - 1]->len) > 10) distinct++;
-        printf("%s circuit %d: %s len=%.0f pts=%d closure_gap=%.2f\n", gap < 4.0f && tracks[c]->len > 900 ? "PASS" : "FAIL", c, tracks[c]->name, tracks[c]->len, tracks[c]->n, gap);
-        if (!(gap < 4.0f && tracks[c]->len > 900)) fails++;
+static void write_ppm(const uint32_t *px, int w, int h, const char *path) {
+    FILE *f = fopen(path, "wb");
+    if (f == NULL) { fprintf(stderr, "cannot write %s\n", path); return; }
+    fprintf(f, "P6\n%d %d\n255\n", w, h);
+    for (int i = 0; i < w * h; i++) {
+        unsigned char c[3];
+        c[0] = (unsigned char)((px[i] >> 16) & 255);
+        c[1] = (unsigned char)((px[i] >> 8) & 255);
+        c[2] = (unsigned char)(px[i] & 255);
+        if (fwrite(c, 1, 3, f) != 3) break;
     }
-    if (distinct >= 3) printf("PASS five distinct circuit lengths (%d distinct neighbours)\n", distinct);
-    else { printf("FAIL distinct lengths=%d\n", distinct); fails++; }
-
-    Race race = Race();
-    Race *r = &race;
-    Framebuffer fb; fb_init(&fb, W, H);
-
-    /* 2. determinism: identical 600-step runs give identical state hash */
-    r->init(tracks[0], 2, 0xC0FFEE12u);
-    for (int i = 0; i < 600; i++) r->step(tracks[0], 1.0f / 60.0f, 0, 1, 0, 1);
-    uint32_t h1 = 2166136261u;
-    for (int i = 0; i < MAX_CARS; i++) { h1 ^= (uint32_t)(r->prog[i] * 100.0f); h1 *= 16777619u; h1 ^= r->lap[i]; h1 *= 16777619u; }
-    float p1 = r->prog[0], s1 = r->speed[0];
-    r->init(tracks[0], 2, 0xC0FFEE12u);
-    for (int i = 0; i < 600; i++) r->step(tracks[0], 1.0f / 60.0f, 0, 1, 0, 1);
-    uint32_t h2 = 2166136261u;
-    for (int i = 0; i < MAX_CARS; i++) { h2 ^= (uint32_t)(r->prog[i] * 100.0f); h2 *= 16777619u; h2 ^= r->lap[i]; h2 *= 16777619u; }
-    if (h1 == h2) printf("PASS determinism 600 steps hash=%08x prog0=%.1f speed0=%.1f\n", h1, p1, s1);
-    else { printf("FAIL determinism %08x vs %08x\n", h1, h2); fails++; }
-
-    /* 3. the 20-car grid has unique slots and every car moved forward */
-    Race g0v = Race();
-    Race *g0 = &g0v;
-    g0->init(tracks[0], 2, 0xC0FFEE12u);
-    int unique = 1;
-    for (int a = 0; a < MAX_CARS; a++)
-        for (int b = a + 1; b < MAX_CARS; b++)
-            if (fabsf(g0->prog[a] - g0->prog[b]) < 0.01f) unique = 0;
-    int moved = 0;
-    for (int i = 0; i < MAX_CARS; i++) if (r->speed[i] > 20.0f && r->prog[i] != g0->prog[i]) moved++;
-    if (unique && moved == MAX_CARS) printf("PASS 20-car grid unique, all %d cars moving after 10s (speed0=%.1f)\n", moved, r->speed[0]);
-    else { printf("FAIL grid unique=%d moved=%d\n", unique, moved); fails++; }
-
-    /* 4. full race on every circuit: all cars finish, plausible lap times, winner fastest total */
-    for (int c = 0; c < 5; c++) {
-        r->init(tracks[c], 2, 0xA11CE000u + (uint32_t)c * 77u);
-        int steps = 0;
-        while (!r->done() && steps < 60 * 600) { r->step(tracks[c], 1.0f / 60.0f, 0, 1, 0, 1); steps++; }
-        int fin = r->finished_count;
-        float best_lap = 1e9f, worst = 0.0f;
-        for (int i = 0; i < MAX_CARS; i++) { if (r->best[i] < best_lap) best_lap = r->best[i]; if (r->total[i] > worst) worst = r->total[i]; }
-        int ok = fin == MAX_CARS && best_lap > 5.0f && best_lap < 120.0f && worst > best_lap;
-        printf("%s race %s finished=%d/20 in %.1fs best_lap=%.2fs slowest_total=%.2fs\n", ok ? "PASS" : "FAIL", tracks[c]->name, fin, r->race_time, best_lap, worst);
-        if (!ok) fails++;
-    }
-
-    /* 5. rendering produces a varied frame */
-    r->init(tracks[1], 3, 12345u);
-    for (int i = 0; i < 240; i++) r->step(tracks[1], 1.0f / 60.0f, 0, 1, 0, 1);
-    render_race(r, tracks[1], &fb, 0);
-    int distinct_colors = 0; uint32_t seen[256];
-    for (int i = 0; i < W * H && distinct_colors < 256; i++) {
-        int found = 0;
-        for (int j = 0; j < distinct_colors; j++) if (seen[j] == fb.px[i]) { found = 1; break; }
-        if (!found) seen[distinct_colors++] = fb.px[i];
-    }
-    if (distinct_colors >= 48) printf("PASS render distinct_colors>=48 (%d sampled)\n", distinct_colors);
-    else { printf("FAIL render distinct=%d\n", distinct_colors); fails++; }
-
-    for (int c = 0; c < 5; c++) tracks[c]->drop();
-    fb_free(&fb);
-    printf("SELFTEST %s (%d failures)\n", fails ? "FAILED" : "PASSED", fails);
-    return fails ? 1 : 0;
+    fclose(f);
 }
 
-static int bench(int frames, int cid) {
-    Track track = Track();
-    Track *t = &track;
-    build_track(t, cid);
-    Race race = Race();
-    Race *r = &race;
-    Framebuffer fb; fb_init(&fb, W, H);
-    r->init(t, 1000000, 0xC0FFEE12u);
-    double t0 = now_sec();
-    for (int i = 0; i < frames; i++) {
-        r->step(t, 1.0f / 60.0f, 0, 1, 0, 1);
-        render_race(r, t, &fb, 0);
+static uint32_t frame_hash(const uint32_t *px) {
+    uint32_t h = 2166136261u;
+    for (int i = 0; i < RW * RH; i += 3) {
+        h ^= px[i];
+        h *= 16777619u;
     }
-    double dt = now_sec() - t0;
-    printf("{\"mode\":\"bench\",\"frames\":%d,\"cars\":%d,\"seconds\":%.4f,\"ms_per_frame\":%.3f,\"fps\":%.1f,"
-           "\"car_steps_per_sec\":%.0f,\"hash\":\"%08x\"}\n",
-           frames, MAX_CARS, dt, dt * 1000.0 / (double)frames, (double)frames / dt,
-           (double)frames * MAX_CARS / dt, fb_hash(&fb));
-    t->drop();
-    fb_free(&fb);
+    return h;
+}
+
+static int count_colors(const uint32_t *px) {
+    uint32_t seen[512];
+    int n = 0;
+    for (int i = 0; i < RW * RH && n < 512; i += 29) {
+        uint32_t c = px[i];
+        int found = 0;
+        for (int j = 0; j < n; j++) if (seen[j] == c) { found = 1; break; }
+        if (!found) seen[n++] = c;
+    }
+    return n;
+}
+
+static uint32_t race_hash(Race *r) {
+    uint32_t h = 2166136261u;
+    for (int i = 0; i < r->n_cars; i++) {
+        Driver *d = &r->cars[i];
+        h ^= (uint32_t)(d->dist * 10.0f); h *= 16777619u;
+        h ^= (uint32_t)d->lap; h *= 16777619u;
+        h ^= (uint32_t)d->place; h *= 16777619u;
+        h ^= (uint32_t)(machine_speed(&d->car) * 10.0f); h *= 16777619u;
+    }
+    return h;
+}
+
+static uint32_t layout_hash(Track *t) {
+    uint32_t h = 2166136261u;
+    for (int i = 0; i < t->n; i += 5) {
+        int ix = (int)(t->p[i].x * 0.5f), iz = (int)(t->p[i].z * 0.5f), iy = (int)(t->p[i].y * 0.5f);
+        h ^= (uint32_t)ix; h *= 16777619u;
+        h ^= (uint32_t)iz; h *= 16777619u;
+        h ^= (uint32_t)iy; h *= 16777619u;
+    }
+    for (int i = 0; i < t->n; i += 7) {
+        h ^= (uint32_t)(t->wall[0][i] * 4.0f); h *= 16777619u;
+        h ^= (uint32_t)(t->kerb[1][i] * 4.0f); h *= 16777619u;
+    }
+    return h;
+}
+
+/* ---- solo lap test for wear / pit stop -------------------------------- */
+
+static float solo_run(Track *t, float forced_wear, int do_pit, int *out_stops) {
+    static Race r;
+    int order[20];
+    for (int i = 0; i < 20; i++) order[i] = i;
+    race_line_up(&r, t, 0, order, 20, 2, 0.0f, 0.95f, 1, 0x51A7u);
+    r.t = -3.4f;
+    int frames = 0;
+    int called = 0;
+    while (frames < 60 * 400) {
+        if (forced_wear > 0.0f) r.cars[0].car.wear = forced_wear;
+        if (do_pit && !called && r.cars[0].lap == 1 && r.cars[0].pit == 0 && r.cars[0].car.at > t->n / 5) {
+            r.cars[0].pit = 1;
+            called = 1;
+        }
+        race_step(&r, t, pedals0(), 1, 1.0f / 60.0f);
+        frames++;
+        if (r.cars[0].lap >= 3) break;
+    }
+    *out_stops = r.cars[0].stops;
+    return r.t;
+}
+
+/* ---- --auto race ------------------------------------------------------- */
+
+static int auto_race(int cid, int laps, uint32_t seed) {
+    static Track st;
+    static Race r;
+    Venue v = venue_of(cid);
+    track_build(&st, cid);
+    int comp = v.wet > 0.8f ? C_WET : (v.wet > 0.35f ? C_INTER : C_MEDIUM);
+    track_solve_speed(&st, rubber(comp, v.wet));
+    int order[20];
+    for (int i = 0; i < 20; i++) order[i] = i;
+    race_line_up(&r, &st, 0, order, 20, laps, v.wet, 0.95f, 0, seed);
+    r.t = -(6.4f + r.hold);
+    int frames = 0;
+    while (frames < 60 * 900) {
+        race_step(&r, &st, pedals0(), 1, 1.0f / 60.0f);
+        frames++;
+        int all = 1;
+        for (int i = 0; i < r.n_cars; i++) if (r.cars[i].done <= 0.0f) all = 0;
+        if (all) break;
+    }
+    race_settle(&r, &st);
+    int ord[20];
+    for (int i = 0; i < 20; i++) ord[i] = i;
+    for (int a = 0; a < 20; a++) for (int b = a + 1; b < 20; b++) if (r.cars[ord[b]].place < r.cars[ord[a]].place) { int tmp = ord[a]; ord[a] = ord[b]; ord[b] = tmp; }
+    printf("{\"mode\":\"race\",\"circuit\":\"%s\",\"letter\":\"%s\",\"length\":%.0f,\"laps\":%d,\"time\":%.3f,\"cars\":[", track_name(cid), track_letter(cid), st.len, laps, r.t);
+    for (int q = 0; q < 20; q++) {
+        Driver *d = &r.cars[ord[q]];
+        printf("%s{\"pos\":%d,\"driver\":\"%s\",\"code\":\"%s\",\"team\":\"%s\",\"total\":%.3f,\"best\":%.3f,\"stops\":%d,\"compound\":%d}",
+               q ? "," : "", d->place, DRIVER_NAME[d->who], DRIVER_CODE[d->who], TEAM_NAME[d->who / 2], d->done, d->best, d->stops, d->car.compound);
+    }
+    printf("]}\n");
     return 0;
 }
 
-static int windowed(const Track *t, int laps, uint32_t seed, const char *auto_spec, CPLUS_NULLABLE const char *shot, double seconds) {
-    Race race = Race();
-    Race *r = &race;
-    Framebuffer fb; fb_init(&fb, W, H);
-    r->init(t, laps, seed);
-    int autopilot = !(auto_spec && strcmp(auto_spec, "manual") == 0);
-    Stage ui = Stage("formula-cplus - C+ procedural racing", W, H);
-    if (!ui.ok()) { fprintf(stderr, "formula-cplus: cannot open window: %s\n", SDL_GetError()); fb_free(&fb); return 1; }
-    double t0 = ui.time(), last = t0, acc = 0;
-    int running = 1, frame = 0;
+/* ---- championship simulation (shared by --championship and selftest) -- */
+
+static void game_championship_run(Game *g, TriMesh *world) {
+    int guard = 0;
+    while (g->round < 5 && guard < 60 * 4000) {
+        Pad p = pad0();
+        if (g->mode == M_DONE && g->clock > 1.7f) p.ok = 1;
+        game_update(g, p, 1.0f / 60.0f, world);
+        guard++;
+    }
+}
+
+static int championship_report(uint32_t seed) {
+    static Game g;
+    TriMesh world = TriMesh(260000);
+    game_init(&g);
+    g.mode = M_GARAGE;
+    g.session = S_SEASON;
+    g.team = 0;
+    g.level = 1;
+    g.auto_drive = 1;
+    g.seed = seed;
+    g.rng.s = seed | 1u;
+    game_start_session(&g, &world);
+    game_championship_run(&g, &world);
+    int ord[20];
+    for (int i = 0; i < 20; i++) ord[i] = i;
+    for (int a = 0; a < 20; a++) for (int b = a + 1; b < 20; b++) {
+        uint32_t pa = g.points[ord[a]], pb = g.points[ord[b]];
+        if (pb > pa || (pb == pa && ord[b] < ord[a])) { int tmp = ord[a]; ord[a] = ord[b]; ord[b] = tmp; }
+    }
+    printf("{\"mode\":\"championship\",\"rounds\":%d,\"seed\":%u,\"champion\":\"%s\",\"champion_team\":\"%s\",\"standings\":[", g.round, seed, DRIVER_NAME[ord[0]], TEAM_NAME[ord[0] / 2]);
+    for (int q = 0; q < 20; q++) {
+        int who = ord[q];
+        printf("%s{\"pos\":%d,\"driver\":\"%s\",\"team\":\"%s\",\"points\":%u}", q ? "," : "", q + 1, DRIVER_NAME[who], TEAM_NAME[who / 2], g.points[who]);
+    }
+    printf("]}\n");
+    world.drop();
+    return 0;
+}
+
+/* ---- --frames ----------------------------------------------------------- */
+
+static void render_summary(Game *g, uint32_t *px, int frames, double dt_measure, CPLUS_NULLABLE const char *ppm) {
+    uint32_t h = frame_hash(px);
+    int cols = count_colors(px);
+    if (ppm != NULL) write_ppm(px, RW, RH, ppm);
+    int pos = 0, lap = 0;
+    float rt = g->t;
+    if (g->race.n_cars > 0) { pos = g->race.cars[0].place; lap = g->race.cars[0].lap; rt = g->race.t; }
+    printf("{\"mode\":\"frames\",\"frames\":%d,\"screen\":\"%s\",\"circuit\":\"%s\",\"letter\":\"%s\",\"length\":%.0f,\"cars\":%d,"
+           "\"player_pos\":%d,\"player_lap\":%d,\"race_time\":%.2f,\"hash\":\"%08x\",\"colors\":%d,\"fps\":%.1f}\n",
+           frames, g->mode == M_GARAGE ? "garage" : (g->mode == M_TITLE ? "title" : "race"), track_name(g->circuit), track_letter(g->circuit), g->track.len, g->race.n_cars,
+           pos, lap, rt, h, cols, dt_measure > 0.0 ? (double)frames / dt_measure : 0.0);
+}
+
+static int headless_frames(int cid, int warm_frames, int frames, uint32_t seed, CPLUS_NULLABLE const char *ppm, int screen) {
+    static Game g;
+    TriMesh world = TriMesh(260000);
+    TriMesh scratch = TriMesh(8192);
+    uint32_t *px = (uint32_t *)malloc((size_t)RW * RH * sizeof(uint32_t));
+    if (px == NULL) return 1;
+    game_init(&g);
+    g.mode = M_GARAGE;
+    g.session = S_PRIX;
+    g.circuit = cid;
+    g.team = 0;
+    g.level = 1;
+    g.auto_drive = 1;
+    g.seed = seed;
+    g.rng.s = seed | 1u;
+    if (screen == 1) {
+        game_load_circuit(&g, &world, cid);
+        g.mode = M_GARAGE;
+        g.clock = 1.0f;
+        g.t = 1.0f;
+    } else if (screen == 2) {
+        game_load_circuit(&g, &world, cid);
+        g.mode = M_TITLE;
+        g.clock = 1.0f;
+        g.t = 1.0f;
+    } else {
+        game_start_session(&g, &world);
+        for (int f = 0; f < warm_frames; f++) game_update(&g, pad0(), 1.0f / 60.0f, &world);
+    }
+    double t0 = now_sec();
+    for (int f = 0; f < frames; f++) {
+        if (screen > 0) g.t += 1.0f / 60.0f;
+        else game_update(&g, pad0(), 1.0f / 60.0f, &world);
+        game_render(&g, &world, &scratch, px, 1.0f / 60.0f);
+    }
+    double dt = now_sec() - t0;
+    render_summary(&g, px, frames, dt, ppm);
+    free(px);
+    world.drop();
+    scratch.drop();
+    return 0;
+}
+
+/* ---- --bench ------------------------------------------------------------ */
+
+static int bench_run(int cid, int frames) {
+    static Game g;
+    TriMesh world = TriMesh(260000);
+    TriMesh scratch = TriMesh(8192);
+    uint32_t *px = (uint32_t *)malloc((size_t)RW * RH * sizeof(uint32_t));
+    if (px == NULL) return 1;
+    game_init(&g);
+    g.mode = M_GARAGE;
+    g.session = S_PRIX;
+    g.circuit = cid;
+    g.team = 0;
+    g.level = 1;
+    g.auto_drive = 1;
+    g.seed = 0xC0FFEE12u;
+    g.rng.s = 0xBEEF0001u;
+    game_start_session(&g, &world);
+    for (int f = 0; f < 300; f++) game_update(&g, pad0(), 1.0f / 60.0f, &world);
+    double t_phys = 0.0, t_draw = 0.0;
+    for (int f = 0; f < frames; f++) {
+        double a0 = now_sec();
+        game_update(&g, pad0(), 1.0f / 60.0f, &world);
+        double a1 = now_sec();
+        game_render(&g, &world, &scratch, px, 1.0f / 60.0f);
+        double a2 = now_sec();
+        t_phys += a1 - a0;
+        t_draw += a2 - a1;
+    }
+    double dt = t_phys + t_draw;
+    printf("{\"mode\":\"bench\",\"frames\":%d,\"circuit\":\"%s\",\"cars\":%d,\"seconds\":%.4f,"
+           "\"ms_per_frame\":%.3f,\"render_ms\":%.3f,\"physics_ms\":%.3f,\"fps\":%.1f,\"hash\":\"%08x\"}\n",
+           frames, track_name(cid), g.race.n_cars, dt, dt * 1000.0 / (double)frames,
+           t_draw * 1000.0 / (double)frames, t_phys * 1000.0 / (double)frames, (double)frames / dt, frame_hash(px));
+    free(px);
+    world.drop();
+    scratch.drop();
+    return 0;
+}
+
+/* ---- --selftest --------------------------------------------------------- */
+
+static int selftest(void) {
+    int fails = 0;
+    printf("Formula Blood — C+ selftest\n");
+    static Track st;
+    static Race ra, rb;
+    static Game g;
+    TriMesh world = TriMesh(260000);
+    TriMesh scratch = TriMesh(8192);
+    uint32_t *px = (uint32_t *)malloc((size_t)RW * RH * sizeof(uint32_t));
+
+    printf("-- 1. circuits: five distinct B L O O D layouts --\n");
+    uint32_t sigs[5];
+    for (int c = 0; c < 5; c++) {
+        track_build(&st, c);
+        Venue v = venue_of(c);
+        int comp = v.wet > 0.8f ? C_WET : (v.wet > 0.35f ? C_INTER : C_MEDIUM);
+        track_solve_speed(&st, rubber(comp, v.wet));
+        sigs[c] = layout_hash(&st);
+        float gap = vlen(vsub(st.p[0], st.p[st.n - 1]));
+        int ok = st.len > 3000.0f && st.n > 1000 && st.n_apex >= 10 && gap < 4.0f;
+        printf("%s circuit %d: %-13s letter=%s len=%.0f m samples=%d ds=%.2f apexes=%d drs=%d layout=%08x lap0=%.2fs\n",
+               ok ? "PASS" : "FAIL", c, track_name(c), track_letter(c), st.len, st.n, st.ds, st.n_apex, st.n_drs, sigs[c], st.lap);
+        if (!ok) fails++;
+    }
+    int distinct = 1;
+    for (int a = 0; a < 5; a++) for (int b = a + 1; b < 5; b++) if (sigs[a] == sigs[b]) distinct = 0;
+    printf("%s five distinct circuit layouts (all B L O O D signatures differ)\n", distinct ? "PASS" : "FAIL");
+    if (!distinct) fails++;
+
+    printf("-- 2. 20 cars race deterministic laps --\n");
+    track_build(&st, 0);
+    track_solve_speed(&st, 1.0f);
+    uint32_t hashes[2];
+    for (int pass = 0; pass < 2; pass++) {
+        Race *r = pass == 0 ? &ra : &rb;
+        int order[20];
+        for (int i = 0; i < 20; i++) order[i] = i;
+        race_line_up(r, &st, 0, order, 20, 2, 0.0f, 0.95f, 0, 0xC0FFEE12u);
+        r->t = -(6.4f + r->hold);
+        int frames = 0;
+        while (frames < 60 * 700) {
+            race_step(r, &st, pedals0(), 1, 1.0f / 60.0f);
+            frames++;
+            int all = 1;
+            for (int i = 0; i < r->n_cars; i++) if (r->cars[i].done <= 0.0f) all = 0;
+            if (all) break;
+        }
+        hashes[pass] = race_hash(r);
+    }
+    int fin = 0, spots[21], unique = 1;
+    for (int i = 0; i < 21; i++) spots[i] = 0;
+    float best_lap = 1.0e9f, worst_done = 0.0f, min_done = 1.0e9f;
+    for (int i = 0; i < ra.n_cars; i++) {
+        Driver *d = &ra.cars[i];
+        if (d->done > 0.0f) fin++;
+        if (d->place >= 1 && d->place <= 20) spots[d->place]++;
+        if (d->best > 0.0f) best_lap = fminf(best_lap, d->best);
+        worst_done = fmaxf(worst_done, d->done);
+        min_done = fminf(min_done, d->done);
+    }
+    for (int i = 1; i <= 20; i++) if (spots[i] != 1) unique = 0;
+    int det = hashes[0] == hashes[1];
+    int ok2 = fin == 20 && unique && det && best_lap > 30.0f && best_lap < 150.0f && worst_done > min_done;
+    printf("%s 20 cars finished 2 laps: finished=%d/20, positions 1..20 unique=%d, best_lap=%.2fs, winner=%.2fs, last=%.2fs\n",
+           ok2 ? "PASS" : "FAIL", fin, unique, best_lap, min_done, worst_done);
+    if (!ok2) fails++;
+    printf("%s determinism: identical 2-lap race state hash %08x == %08x\n", det ? "PASS" : "FAIL", hashes[0], hashes[1]);
+    if (!det) fails++;
+
+    printf("-- 3. tyre wear and pit stop change lap time --\n");
+    int stops = 0;
+    float t_fresh = solo_run(&st, 0.0f, 0, &stops);
+    float t_worn = solo_run(&st, 0.9f, 0, &stops);
+    int wear_ok = t_worn > t_fresh * 1.005f;
+    printf("%s tyre wear: fresh 2 laps %.2fs, 90%% worn 2 laps %.2fs (+%.2fs, +%.1f%%)\n",
+           wear_ok ? "PASS" : "FAIL", t_fresh, t_worn, t_worn - t_fresh, (t_worn / t_fresh - 1.0f) * 100.0f);
+    if (!wear_ok) fails++;
+    float t_clean = solo_run(&st, 0.0f, 0, &stops);
+    float t_pit = solo_run(&st, 0.0f, 1, &stops);
+    int pit_ok = stops == 1 && t_pit > t_clean + 5.0f;
+    printf("%s pit stop: clean 2 laps %.2fs, with one stop %.2fs (+%.2fs, stops=%d)\n",
+           pit_ok ? "PASS" : "FAIL", t_clean, t_pit, t_pit - t_clean, stops);
+    if (!pit_ok) fails++;
+
+    printf("-- 4. championship accumulates a 5-round table --\n");
+    game_init(&g);
+    g.mode = M_GARAGE;
+    g.session = S_SEASON;
+    g.team = 0;
+    g.level = 1;
+    g.auto_drive = 1;
+    g.seed = 0x5EA50Fu;
+    g.rng.s = 0x5EA50Fu;
+    game_start_session(&g, &world);
+    game_championship_run(&g, &world);
+    uint32_t total = 0;
+    for (int i = 0; i < 20; i++) total += g.points[i];
+    int ord[20];
+    for (int i = 0; i < 20; i++) ord[i] = i;
+    for (int a = 0; a < 20; a++) for (int b = a + 1; b < 20; b++) {
+        uint32_t pa = g.points[ord[a]], pb = g.points[ord[b]];
+        if (pb > pa || (pb == pa && ord[b] < ord[a])) { int tmp = ord[a]; ord[a] = ord[b]; ord[b] = tmp; }
+    }
+    int champ_ok = g.round == 5 && total == 505u && g.points[ord[0]] >= g.points[ord[1]];
+    printf("%s championship: %d rounds, %u points awarded, champion %s (%s) with %u pts\n",
+           champ_ok ? "PASS" : "FAIL", g.round, total, DRIVER_NAME[ord[0]], TEAM_NAME[ord[0] / 2], g.points[ord[0]]);
+    printf("     top 5:");
+    for (int q = 0; q < 5; q++) printf(" %s=%u", DRIVER_CODE[ord[q]], g.points[ord[q]]);
+    printf("\n");
+    if (!champ_ok) fails++;
+
+    printf("-- 5. renderer emits frames on all five circuits --\n");
+    uint32_t rh[5];
+    for (int cid = 0; cid < 5; cid++) {
+        game_init(&g);
+        g.mode = M_GARAGE;
+        g.session = S_PRIX;
+        g.circuit = cid;
+        g.team = 0;
+        g.level = 1;
+        g.auto_drive = 1;
+        g.seed = 0xC0FFEE12u;
+        g.rng.s = 0xC0FFEE12u + (uint32_t)cid;
+        game_start_session(&g, &world);
+        for (int f = 0; f < 420 + cid * 60; f++) game_update(&g, pad0(), 1.0f / 60.0f, &world);
+        game_render(&g, &world, &scratch, px, 1.0f / 60.0f);
+        rh[cid] = frame_hash(px);
+        int cols = count_colors(px);
+        int ok = cols >= 120 && rh[cid] != 0;
+        printf("%s render %s: colors=%d hash=%08x tris=%d world_tris=%d\n",
+               ok ? "PASS" : "FAIL", track_name(cid), cols, rh[cid], scratch.count(), world.count());
+        if (!ok) fails++;
+    }
+    int rh_ok = 1;
+    for (int a = 0; a < 5; a++) for (int b = a + 1; b < 5; b++) if (rh[a] == rh[b]) rh_ok = 0;
+    printf("%s five rendered frames all differ (weather & scenery tint per circuit)\n", rh_ok ? "PASS" : "FAIL");
+    if (!rh_ok) fails++;
+
+    printf("SELFTEST %s (%d failures)\n", fails ? "FAILED" : "PASSED", fails);
+    free(px);
+    world.drop();
+    scratch.drop();
+    return fails ? 1 : 0;
+}
+
+/* ---- windowed game loop -------------------------------------------------- */
+
+static int windowed(Game *g, TriMesh *world, TriMesh *scratch, uint32_t *px, CPLUS_NULLABLE const char *shot, double seconds, int mute) {
+    Stage ui = Stage("Formula Blood — C+", RW, RH);
+    if (!ui.ok()) { fprintf(stderr, "formula-cplus: cannot open window: %s\n", SDL_GetError()); return 1; }
+    Audio snd = Audio();
+    if (mute) g_synth.level = 0.0f;
+    game_load_circuit(g, world, g->circuit);
+    double t0 = ui.time();
+    double last = t0;
+    int running = 1;
+    long frames = 0;
     while (running) {
         double now = ui.time();
-        double dt = now - last; last = now;
-        if (dt > 0.1) dt = 0.1;
-        acc += dt;
-        int k;
-        while ((k = ui.poll()) != 0) {
-            if (k == KEY_ESC) running = 0;
-            if (k == KEY_SPACE) autopilot = !autopilot;
-            if (k == 'R') r->init(t, laps, seed);
+        float dt = (float)(now - last);
+        last = now;
+        if (dt > 0.05f) dt = 0.05f;
+        if (dt < 0.0001f) dt = 0.0001f;
+        Pad p = pad0();
+        int key = 0;
+        while ((key = ui.poll()) != 0) {
+            if (key == KEY_ESC) p.back = 1;
+            if (key == KEY_ENTER || key == KEY_SPACE) p.ok = 1;
+            if (key == KEY_UP || key == 'W') p.up = 1;
+            if (key == KEY_DOWN || key == 'S') p.down = 1;
+            if (key == KEY_LEFT || key == 'A') p.left = 1;
+            if (key == KEY_RIGHT || key == 'D') p.right = 1;
+            if (key == 'C') p.view = 1;
+            if (key == 'R') p.reset = 1;
+            if (key == 'P') p.pit = 1;
+            if (key == 'F') p.assist = 1;
+            if (key == 'Q') running = 0;
         }
-        float in_accel = 1.0f, in_lat = 0.0f;
-        if (!autopilot) {
-            in_accel = (ui.held_key('W') || ui.held_key(KEY_UP)) ? 1.0f : ((ui.held_key('S') || ui.held_key(KEY_DOWN)) ? -1.0f : 0.4f);
-            in_lat = (ui.held_key('D') || ui.held_key(KEY_RIGHT)) - (ui.held_key('A') || ui.held_key(KEY_LEFT));
+        /* held driving keys (menus use the edges above) */
+        float steer = 0.0f;
+        if (ui.held_key('D') || ui.held_key(KEY_RIGHT)) steer += 1.0f;
+        if (ui.held_key('A') || ui.held_key(KEY_LEFT)) steer -= 1.0f;
+        p.steer = steer;
+        p.gas = (ui.held_key('W') || ui.held_key(KEY_UP)) ? 1.0f : 0.0f;
+        p.brake = (ui.held_key('S') || ui.held_key(KEY_DOWN)) ? 1.0f : 0.0f;
+        p.boost = ui.held_key(KEY_SHIFT) ? 1 : 0;
+
+        if (g->mode == M_GARAGE && p.ok) {
+            game_start_session(g, world);
+        } else {
+            game_update(g, p, dt, world);
         }
-        while (acc >= 1.0 / 60.0) {
-            r->step(t, 1.0f / 60.0f, 0, in_accel, in_lat, autopilot);
-            acc -= 1.0 / 60.0;
+        if (g->mode == M_GARAGE && g->built != g->circuit) game_load_circuit(g, world, g->circuit);
+        if ((g->mode == M_RACE || g->mode == M_GRID) && g->built != g->circuit) game_load_circuit(g, world, g->circuit);
+        int active = (g->mode == M_RACE || g->mode == M_GRID) && !g->paused;
+        if (g->race.n_cars > 0) {
+            Machine *c = &g->race.cars[0].car;
+            snd.update(c->rpm, c->gas, sat(machine_speed(c) / 90.0f), c->boosting ? 1.0f : 0.0f, active);
         }
-        render_race(r, t, &fb, 0);
-        ui.present(fb.px);
-        frame++;
+        game_render(g, world, scratch, px, dt);
+        ui.present(px);
+        frames++;
         if (ui.is_closed()) running = 0;
-        if (shot && now - t0 >= seconds) { fb_ppm(&fb, shot); running = 0; }
-        SDL_Delay(6);
+        if (shot != NULL && (now - t0) >= seconds) {
+            write_ppm(px, RW, RH, shot);
+            running = 0;
+        }
+        if (shot == NULL) SDL_Delay(1);
     }
-    print_state(r, t, &fb, frame, 0);
-    fb_free(&fb);
+    printf("{\"mode\":\"window\",\"frames\":%ld,\"circuit\":\"%s\",\"audio\":%d}\n", frames, track_name(g->circuit), snd.working());
+    snd.drop();
+    ui.drop();
     return 0;
 }
 
 int main(int argc, char **argv) {
-    int cid = 0, laps = 2, frames = -1, bench_n = -1, self = 0;
+    int cid = 0, laps = 0, frames_n = -1, bench_n = -1, self = 0, champ = 0, warm = -1;
+    int laps_given = 0, help = 0;
     uint32_t seed = 0xC0FFEE12u;
-    CPLUS_NULLABLE const char *shot = NULL;
+    int mute = 0;
+    const char *auto_spec = "";
+    const char *screen_name = "";
     CPLUS_NULLABLE const char *ppm = NULL;
-    const char *auto_spec = "default";
+    CPLUS_NULLABLE const char *shot = NULL;
     double seconds = 2.0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--circuit") && i + 1 < argc) cid = atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--laps") && i + 1 < argc) laps = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--laps") && i + 1 < argc) { laps = atoi(argv[++i]); laps_given = 1; }
         else if (!strcmp(argv[i], "--seed") && i + 1 < argc) seed = (uint32_t)strtoul(argv[++i], NULL, 10);
-        else if (!strcmp(argv[i], "--frames") && i + 1 < argc) frames = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--frames") && i + 1 < argc) frames_n = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--warmup") && i + 1 < argc) warm = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--bench") && i + 1 < argc) bench_n = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--selftest")) self = 1;
+        else if (!strcmp(argv[i], "--championship")) champ = 1;
         else if (!strcmp(argv[i], "--auto") && i + 1 < argc) auto_spec = argv[++i];
-        else if (!strcmp(argv[i], "--shot") && i + 1 < argc) shot = argv[++i];
         else if (!strcmp(argv[i], "--ppm") && i + 1 < argc) ppm = argv[++i];
+        else if (!strcmp(argv[i], "--shot") && i + 1 < argc) shot = argv[++i];
         else if (!strcmp(argv[i], "--seconds") && i + 1 < argc) seconds = atof(argv[++i]);
+        else if (!strcmp(argv[i], "--screen") && i + 1 < argc) screen_name = argv[++i];
+        else if (!strcmp(argv[i], "--mute")) mute = 1;
+        else if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) help = 1;
     }
     if (cid < 0 || cid > 4) cid = 0;
-    if (laps < 1) laps = 1;
+    if (help) {
+        printf("formula-cplus — Formula Blood in C+ (a C+ port of robzilla1738/Formula-Blood, MIT)\n"
+               "  no flags                     SDL3 window: title, garage, grand prix, season, time trial\n"
+               "  --circuit C --laps N --seed S  pick circuit 0-4, lap count and RNG seed\n"
+               "  --screen title|garage        start in a menu (for screenshots)\n"
+               "  --shot FILE --seconds S      play S seconds headless, write one PPM frame\n"
+               "  --mute                       no audio\n"
+               "Headless reports (JSON on stdout):\n"
+               "  --selftest                   circuits, 20-car race, wear, pit, championship, renderer\n"
+               "  --auto race --circuit C      full 20-car AI race\n"
+               "  --championship               five-round championship table\n"
+               "  --frames N --warmup S --ppm FILE   render N frames and save a PPM snapshot\n"
+               "  --bench N                    ms/frame and fps for physics + renderer\n");
+        return 0;
+    }
     if (self) return selftest();
-    Track track = Track();
-    Track *t = &track;
-    build_track(t, cid);
-    if (bench_n > 0) { int rc = bench(bench_n, cid); t->drop(); return rc; }
-    if (frames >= 0) {
-        Race race = Race();
-    Race *r = &race;
-        Framebuffer fb; fb_init(&fb, W, H);
-        r->init(t, laps, seed);
-        double t0 = now_sec();
-        for (int i = 0; i < frames; i++) {
-            r->step(t, 1.0f / 60.0f, 0, 1, 0, 1);
-            render_race(r, t, &fb, 0);
-        }
-        double dt = now_sec() - t0;
-        if (ppm) fb_ppm(&fb, ppm);
-        print_state(r, t, &fb, frames, dt > 0 ? (double)frames / dt : 0.0);
-        t->drop();
-    fb_free(&fb);
-        return 0;
+    if (champ) return championship_report(seed);
+    if (!strcmp(auto_spec, "race")) return auto_race(cid, laps_given ? laps : venue_of(cid).laps, seed);
+    if (frames_n >= 0) {
+        int wf = warm >= 0 ? warm : 480;
+        int scr = 0;
+        if (!strcmp(screen_name, "garage")) scr = 1;
+        else if (!strcmp(screen_name, "title")) scr = 2;
+        return headless_frames(cid, wf, frames_n, seed, ppm, scr);
     }
-    if (!strcmp(auto_spec, "race")) {
-        Race race = Race();
-    Race *r = &race;
-        r->init(t, laps, seed);
-        int steps = 0;
-        while (!r->done() && steps < 60 * 900) { r->step(t, 1.0f / 60.0f, 0, 1, 0, 1); steps++; }
-        print_race_report(r, t);
-        t->drop();
-        return 0;
-    }
-    int rc = windowed(t, laps, seed, auto_spec, shot, seconds);
-    t->drop();
+    if (bench_n > 0) return bench_run(cid, bench_n);
+
+    static Game g;
+    TriMesh world = TriMesh(260000);
+    TriMesh scratch = TriMesh(8192);
+    uint32_t *px = (uint32_t *)malloc((size_t)RW * RH * sizeof(uint32_t));
+    if (px == NULL) return 1;
+    game_init(&g);
+    g.circuit = cid;
+    int rc = windowed(&g, &world, &scratch, px, shot, seconds, mute);
+    free(px);
+    world.drop();
+    scratch.drop();
     return rc;
 }

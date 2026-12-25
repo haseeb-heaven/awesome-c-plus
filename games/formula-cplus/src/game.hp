@@ -1,0 +1,572 @@
+/* game.hp — the game around the race: menus and modes, controls, cameras,
+ * weather and tyre effects, the engineer, the five-round championship and
+ * time trials.  Ported from the original src/game.blood + src/score.blood
+ * (robzilla1738/Formula-Blood, MIT). */
+#ifndef GAME_H
+#define GAME_H
+
+#include "world.hp"
+
+#define M_TITLE 0
+#define M_GARAGE 1
+#define M_GRID 2
+#define M_RACE 3
+#define M_DONE 4
+
+#define S_PRIX 0
+#define S_SEASON 1
+#define S_TRIAL 2
+
+#define MAX_PUFFS 600
+
+typedef struct Puff {
+    V3 p, v;
+    uint32_t col;
+    float size, grow, life, max, alpha, fall;
+    int kind;
+} Puff;
+
+/* This frame's controls, whatever key or button produced them. */
+typedef struct Pad {
+    float steer, gas, brake;
+    int boost, wing;
+    int ok, back, left, right, up, down, view, reset, pit, assist;
+} Pad;
+
+static Pad pad0(void) { Pad p; memset(&p, 0, sizeof(p)); return p; }
+
+typedef struct Game {
+    int mode, session, circuit, team, level, assist, view;
+    int built;
+    int paused;
+    int auto_drive;
+    float clock, t;
+    float cam_yaw, shake;
+    float turn, keen;
+    int was_lap, was_place, was_lights, was_gear;
+    int said;
+    int stuck;
+    char note[160];
+    float note_t;
+    int note_c;
+    int round;
+    uint32_t points[20];
+    int grid_from;
+    int last_winner;
+    int menu_row;
+    int best_ms[5];
+    int best_still;
+    uint32_t seed;
+    Rng rng;
+    Track track;
+    Race race;
+    Puff puffs[MAX_PUFFS];
+    int puff_n;
+    Cam cam;
+    float fov;
+    float light_t;
+} Game;
+
+static const char *session_name(int s) {
+    switch (s) { case 0: return "GRAND PRIX"; case 1: return "CHAMPIONSHIP"; default: return "TIME TRIAL"; }
+}
+static const char *level_name(int k) {
+    switch (k) { case 0: return "ROOKIE"; case 1: return "PRO"; case 2: return "ELITE"; default: return "LEGEND"; }
+}
+static float level_of(int k) {
+    switch (k) { case 0: return 0.905f; case 1: return 0.950f; case 2: return 0.975f; default: return 0.995f; }
+}
+static const char *assist_name(int k) {
+    switch (k) { case 0: return "FULL"; case 1: return "BRAKING"; default: return "OFF"; }
+}
+
+static void game_init(Game *g) {
+    memset(g, 0, sizeof(*g));
+    g->mode = M_TITLE;
+    g->session = S_PRIX;
+    g->circuit = 0;
+    g->team = 0;
+    g->level = 1;
+    g->assist = 0;
+    g->view = 0;
+    g->built = 99;
+    g->auto_drive = 0;
+    g->seed = 0xC0FFEE12u;
+    g->rng.s = 0x1234567u;
+    g->grid_from = 10;
+    g->menu_row = 0;
+    g->fov = 0.94f;
+    g->keen = 0.5f;
+}
+
+static void game_say(Game *g, const char *s, int c) {
+    int n = 0;
+    while (s[n] && n < 159) { g->note[n] = s[n]; n++; }
+    g->note[n] = 0;
+    g->note_t = 3.6f;
+    g->note_c = c;
+}
+
+/* Builds the chosen circuit (and its scenery) and solves its speed profile
+ * for the tyres the weather calls for. */
+static void game_load_circuit(Game *g, TriMesh *world_mesh, int id) {
+    Venue v = venue_of(id);
+    if (g->built != id) {
+        track_build(&g->track, id);
+        Theme th = theme_of(id);
+        scene_build(world_mesh, &g->track, &th, id);
+        g->built = id;
+    }
+    int comp = v.wet > 0.8f ? C_WET : (v.wet > 0.35f ? C_INTER : C_MEDIUM);
+    track_solve_speed(&g->track, rubber(comp, v.wet));
+}
+
+static int game_standing(Game *g, int who) {
+    int n = 1;
+    for (int idx = 0; idx < 20; idx++) {
+        uint32_t a = g->points[idx], b = g->points[who];
+        if (a > b || (a == b && idx < who)) n++;
+    }
+    return n;
+}
+
+/* Puts the field on the grid: a rough qualifying from ability and a little luck,
+ * with a place kept for the player, exactly as the original does. */
+static void game_start_race(Game *g) {
+    Venue v = venue_of(g->circuit);
+    int me = g->team * 2;
+    Rng rng;
+    rng.s = g->rng.s | 1u;
+    float tq[20];
+    for (int i = 0; i < 20; i++) tq[i] = DRIVER_SKILL[i] + rng_range(&rng, -0.006f, 0.006f);
+    int mine = (g->session == S_SEASON && g->round > 0) ? (int)clampf((float)g->grid_from, 2.0f, 16.0f) : 9;
+    int order[20];
+    int used[20];
+    for (int i = 0; i < 20; i++) used[i] = 0;
+    used[me] = 1;
+    int on = 0;
+    for (int place = 0; place < 20; place++) {
+        if (place == mine - 1) {
+            order[on++] = me;
+        } else {
+            int best = -1;
+            float top = -1.0f;
+            for (int c = 0; c < 20; c++) {
+                if (!used[c] && tq[c] > top) { top = tq[c]; best = c; }
+            }
+            if (best >= 0) { used[best] = 1; order[on++] = best; }
+        }
+    }
+    int solo = g->session == S_TRIAL;
+    int laps = solo ? 99 : v.laps;
+    uint32_t s = rng_next(&rng);
+    race_line_up(&g->race, &g->track, me, order, 20, laps, v.wet, level_of(g->level), solo, s);
+    g->race.t = solo ? -3.4f : -(6.4f + g->race.hold);
+    g->mode = solo ? M_RACE : M_GRID;
+    g->clock = 0.0f;
+    g->paused = 0;
+    g->was_lap = 0;
+    g->was_place = 0;
+    g->was_lights = 0;
+    g->was_gear = 0;
+    g->said = 0;
+    g->note_t = 0.0f;
+    g->shake = 0.0f;
+    g->turn = 0.0f;
+    g->keen = 0.5f;
+    g->stuck = 0;
+    g->puff_n = 0;
+    g->cam_yaw = g->race.cars[0].car.yaw;
+    g->fov = 0.94f;
+}
+
+static void game_start_session(Game *g, TriMesh *world_mesh) {
+    if (g->session == S_SEASON) {
+        for (int i = 0; i < 20; i++) g->points[i] = 0;
+        g->round = 0;
+        g->grid_from = 10;
+        g->circuit = 0;
+    }
+    game_load_circuit(g, world_mesh, g->circuit);
+    g->rng.s = g->rng.s * 1664525u + 1013904223u;
+    game_start_race(g);
+}
+
+/* Runs the unfinished cars home and shares out the points. */
+static void game_finish(Game *g) {
+    race_settle(&g->race, &g->track);
+    Driver *me = &g->race.cars[0];
+    g->grid_from = me->place;
+    g->last_winner = 0;
+    for (int i = 0; i < g->race.n_cars; i++) {
+        if (g->race.cars[i].place == 1) g->last_winner = i;
+    }
+    if (g->session == S_SEASON) {
+        for (int i = 0; i < g->race.n_cars; i++) {
+            Driver *d = &g->race.cars[i];
+            g->points[d->who] += (uint32_t)points_for(d->place);
+        }
+        g->round++;
+    }
+    if (g->session == S_TRIAL && me->best > 0.0f) {
+        int ms = (int)(me->best * 1000.0f + 0.5f);
+        if (g->best_ms[g->circuit] == 0 || ms < g->best_ms[g->circuit]) g->best_ms[g->circuit] = ms;
+    }
+    g->mode = M_DONE;
+    g->clock = 0.0f;
+    if (g->session == S_TRIAL) game_say(g, "GOOD RUN.", 2);
+    else if (me->place == 1) game_say(g, "P1! YOU HAVE WON THE RACE!", 2);
+    else if (me->place <= 3) game_say(g, "THAT IS A PODIUM! BRILLIANT JOB.", 2);
+    else if (me->place <= 10) game_say(g, "GOOD POINTS TODAY. WELL DONE.", 2);
+    else game_say(g, "NOT OUR DAY. WE COME BACK STRONGER.", 2);
+}
+
+/* Turns the player's controls into wheel angle and pedals, with as much help
+ * as was asked for (full, braking only, or none). */
+static Pedals game_pedals(Game *g, Pad pad, float dt) {
+    Driver *d = &g->race.cars[0];
+    Machine *c = &d->car;
+    if (pad.steer * g->turn < 0.0f || pad.steer == 0.0f) g->turn = toward(g->turn, pad.steer, dt * 7.5f);
+    else g->turn = toward(g->turn, pad.steer, dt * 3.4f);
+    Pedals out;
+    out.steer = machine_hands(c, g->turn, g->race.wet);
+    out.gas = pad.gas;
+    out.brake = pad.brake;
+    out.boost = pad.boost;
+    out.wing = pad.wing;
+    if (g->assist > 1 || machine_speed(c) < 3.0f) return out;
+    float v = machine_speed(c);
+    float half = g->track.half[c->at];
+    float away = c->lat - g->track.line[c->at];
+    if (fabsf(g->turn) > 0.08f) g->keen = toward(g->keen, 1.0f, dt * 1.4f);
+    else g->keen = toward(g->keen, 0.0f, dt * 0.10f);
+    float pace = g->assist == 0 ? mix(0.89f, 0.99f, g->keen) * (1.0f - 0.035f * sat(fabsf(away) / 4.0f)) : 0.985f;
+    int reach = (c->at + (int)(clampf(3.6f + v * 0.235f, 5.0f, 30.0f) / g->track.ds)) % g->track.n;
+    float edge = fmaxf(g->track.half[reach] - 0.3f, 2.0f);
+    float want = clampf(g->track.line[reach] + away * 0.985f + g->turn * (2.6f + 1.6f * fabsf(g->turn)), -edge, edge);
+    float off = g->assist == 0 ? want - g->track.line[reach] : away;
+    Pedals q = machine_pilot(c, &g->track, clampf(off, -8.0f, 8.0f), pace, g->race.wet);
+    if (q.brake > 0.10f && pad.brake < 0.3f) {
+        out.brake = fmaxf(pad.brake, q.brake);
+        out.gas = 0.0f;
+    }
+    float tail = atan2f(vdot(c->v, machine_left(c)) - c->w * 1.6f, fmaxf(v, 6.0f));
+    out.gas *= 1.0f - 0.85f * sat((fabsf(tail) - 0.06f) / 0.10f);
+    if (g->assist == 0) {
+        out.gas = fminf(out.gas, fmaxf(q.gas, 0.2f));
+        if (fabsf(c->lat) < half + 2.0f) out.steer = q.steer;
+        if (d->wing) out.wing = 1;
+    }
+    return out;
+}
+
+/* ---- effects ----------------------------------------------------------- */
+
+static void puff_add(Game *g, V3 p, V3 v, uint32_t col, float size, float grow, float max_life, float alpha, float fall) {
+    if (g->puff_n >= MAX_PUFFS) return;
+    Puff *q = &g->puffs[g->puff_n++];
+    q->p = p; q->v = v; q->col = col; q->size = size; q->grow = grow; q->life = 0.0f; q->max = max_life; q->alpha = alpha; q->fall = fall; q->kind = 1;
+}
+
+static void game_effects(Game *g, float dt) {
+    Rng *rng = &g->rng;
+    for (int i = 0; i < g->race.n_cars; i++) {
+        Driver *d = &g->race.cars[i];
+        Machine *c = &d->car;
+        if (d->pit > 1) continue;
+        float speed = fabsf(machine_speed(c));
+        float far2 = vlen2(vsub(c->p, g->cam.p));
+        if (far2 > 36000.0f) continue;
+        V3 f = machine_fwd(c), l = machine_left(c);
+        for (int e = 0; e < 4; e++) {
+            float wx = (e % 2 == 0) ? 0.86f : -0.86f;
+            float wz = (e < 2) ? 1.80f : -1.80f;
+            V3 at = vadd(c->p, vadd(vscale(l, wx), vscale(f, wz)));
+            float burn = c->slide[e];
+            if (burn > 0.12f && g->race.wet < 0.4f && rng_f(rng) < burn * dt * 70.0f) {
+                V3 vv = vadd(vscale(c->v, 0.25f), v3(rng_range(rng, -0.8f, 0.8f), rng_range(rng, 0.4f, 1.4f), rng_range(rng, -0.8f, 0.8f)));
+                puff_add(g, vadd(at, v3(0.0f, 0.14f, 0.0f)), vv, rgb(196, 196, 200), 0.34f, rng_range(rng, 1.4f, 2.4f), rng_range(rng, 0.7f, 1.4f), 0.34f * burn, 0.0f);
+            }
+            if (c->under[e] < G_TARMAC && speed > 7.0f && rng_f(rng) < dt * speed * 0.8f) {
+                uint32_t col = c->under[e] == G_GRAVEL ? rgb(170, 150, 120) : rgb(110, 116, 84);
+                V3 vv = vadd(vscale(c->v, 0.4f), v3(rng_range(rng, -1.5f, 1.5f), rng_range(rng, 1.0f, 3.2f), rng_range(rng, -1.5f, 1.5f)));
+                puff_add(g, vadd(at, v3(0.0f, 0.12f, 0.0f)), vv, col, 0.28f, 2.2f, 0.9f, 0.34f, 1.8f);
+            }
+        }
+        if (g->race.wet > 0.3f && speed > 14.0f) {
+            float much = dt * speed * g->race.wet * 0.30f;
+            int nsp = (int)(much + rng_f(rng));
+            for (int q = 0; q < nsp && q < 4; q++) {
+                float sx = rng_range(rng, -0.9f, 0.9f);
+                V3 p = vadd(vadd(vmad(c->p, l, sx), vscale(f, -2.3f)), v3(0.0f, rng_range(rng, 0.15f, 0.6f), 0.0f));
+                V3 vv = vadd(vscale(c->v, rng_range(rng, 0.30f, 0.52f)), v3(rng_range(rng, -1.2f, 1.2f), rng_range(rng, 1.0f, 2.8f), rng_range(rng, -1.2f, 1.2f)));
+                puff_add(g, p, vv, rgb(206, 216, 220), rng_range(rng, 0.24f, 0.46f), rng_range(rng, 2.0f, 3.6f), rng_range(rng, 0.5f, 1.0f), 0.16f, 0.8f);
+            }
+        }
+        if (c->boosting && rng_f(rng) < dt * 40.0f) {
+            V3 p = vadd(vadd(c->p, vscale(f, -2.35f)), v3(0.0f, 0.32f, 0.0f));
+            puff_add(g, p, vscale(c->v, 0.4f), rgb(120, 170, 255), 0.22f, 1.4f, 0.35f, 0.55f, 0.0f);
+        }
+        if (c->scrape > 0.3f && speed > 6.0f && rng_f(rng) < dt * 60.0f) {
+            float side = c->lat > 0.0f ? 1.0f : -1.0f;
+            V3 p = vadd(vmad(c->p, g->track.nrm[c->at], side * 0.95f), v3(0.0f, 0.35f, 0.0f));
+            puff_add(g, p, vadd(vscale(c->v, 0.6f), v3(rng_range(rng, -2.0f, 2.0f), rng_range(rng, 0.5f, 3.6f), rng_range(rng, -2.0f, 2.0f))),
+                     rgb(255, 190, 80), 0.05f, 0.0f, 0.5f, 0.9f, 9.0f);
+        }
+    }
+    /* advance particles */
+    int out = 0;
+    for (int i = 0; i < g->puff_n; i++) {
+        Puff q = g->puffs[i];
+        q.life += dt;
+        if (q.life >= q.max) continue;
+        q.v.y -= q.fall * dt;
+        float decay = expf(-dt * (q.grow > 0.0f ? 1.9f : 0.4f));
+        q.v = vscale(q.v, decay);
+        q.p = vmad(q.p, q.v, dt);
+        q.size += q.grow * dt;
+        g->puffs[out++] = q;
+    }
+    g->puff_n = out;
+}
+
+/* ---- engineer calls and race flow -------------------------------------- */
+
+static void game_calls(Game *g) {
+    Driver *d = &g->race.cars[0];
+    float t = g->race.t;
+    if (t < 0.0f) return;
+    if (g->was_place == 0) g->was_place = d->place;
+    if (g->race.best > 0.0f && (g->best_still == 0 || g->race.best < (float)g->best_still * 0.001f - 0.0001f)) {
+        if (g->race.best_who == 0 && d->lap > 1) {
+            int ms = (int)(d->last * 1000.0f);
+            if (g->best_ms[g->circuit] == 0 || ms < g->best_ms[g->circuit]) {
+                g->best_ms[g->circuit] = ms;
+                game_say(g, "NEW LAP RECORD. SUPERB.", 2);
+            } else {
+                game_say(g, "FASTEST LAP OF THE RACE.", 2);
+            }
+            g->best_still = (int)(g->race.best * 1000.0f);
+        }
+    }
+    if (d->lap != g->was_lap) {
+        if (d->lap > 1 && g->note_t < 2.0f) {
+            if (!g->race.solo && d->lap == g->race.laps) game_say(g, "LAST LAP. EVERYTHING YOU HAVE.", 1);
+        }
+        g->was_lap = d->lap;
+    }
+    if (t > 14.0f && d->place != g->was_place && g->note_t <= 0.0f && !g->race.solo) {
+        if (d->place < g->was_place) {
+            if (d->place == 1) game_say(g, "YOU LEAD THE RACE.", 2);
+            else game_say(g, "GOOD MOVE. YOU MOVED UP.", 2);
+        } else game_say(g, "WE LOST ONE. PUSH NOW.", 0);
+        g->was_place = d->place;
+    }
+    if (d->car.damage > 0.35f && (g->said & 1) == 0) {
+        g->said |= 1;
+        game_say(g, "WING DAMAGE. THINK ABOUT BOXING.", 3);
+    }
+    if (d->car.wear > 0.68f && (g->said & 2) == 0) {
+        g->said |= 2;
+        game_say(g, "TYRES ARE GOING OFF. BOX WHEN READY.", 3);
+    }
+    if (d->pit == 3 && (g->said & 4) == 0) { g->said |= 4; game_say(g, "HOLD IT THERE", 0); }
+    if (d->pit == 4 && (g->said & 8) == 0) { g->said |= 8; game_say(g, "GO GO GO", 2); }
+    if (d->pit == 0 && (g->said & 8) != 0) { g->said &= ~8; game_say(g, "YOU ARE CLEAR. PUSH NOW.", 1); }
+    if (d->pit == 0) g->said &= ~4;
+}
+
+static void game_do_pit_call(Game *g) {
+    Driver *d = &g->race.cars[0];
+    if (g->race.solo || d->pit >= 2) return;
+    d->pit = d->pit == 0 ? 1 : 0;
+    game_say(g, d->pit == 1 ? "BOX THIS LAP. TYRES ARE READY." : "STAY OUT. STAY OUT.", 1);
+}
+
+/* ---- main update ------------------------------------------------------- */
+
+static void game_update(Game *g, Pad pad, float dt, TriMesh *world_mesh) {
+    g->t += dt;
+    g->clock += dt;
+    if (g->note_t > 0.0f) g->note_t = fmaxf(g->note_t - dt, 0.0f);
+
+    if (g->mode == M_TITLE) {
+        if (g->clock > 0.6f && (pad.ok || pad.back)) {
+            g->mode = M_GARAGE;
+            g->clock = 0.0f;
+        }
+        return;
+    }
+    if (g->mode == M_GARAGE) {
+        if (pad.back) { g->mode = M_TITLE; g->clock = 0.0f; return; }
+        if (pad.up) { g->menu_row = (g->menu_row + 4) % 5; }
+        if (pad.down) { g->menu_row = (g->menu_row + 1) % 5; }
+        int dir = (pad.right ? 1 : 0) - (pad.left ? 1 : 0);
+        if (dir != 0) {
+            if (g->menu_row == 0) g->session = (g->session + 3 + dir) % 3;
+            else if (g->menu_row == 1 && g->session != S_SEASON) g->circuit = (g->circuit + 5 + dir) % 5;
+            else if (g->menu_row == 2) g->team = (g->team + 10 + dir) % 10;
+            else if (g->menu_row == 3) g->level = (g->level + 4 + dir) % 4;
+            else if (g->menu_row == 4) g->assist = (g->assist + 3 + dir) % 3;
+            if (g->session == S_SEASON) g->circuit = 0;
+        }
+        return;
+    }
+    if (g->mode == M_GRID) {
+        int was_t = g->race.t;
+        race_step(&g->race, &g->track, pedals0(), 1, dt);
+        float t = g->race.t;
+        float hold = g->race.hold;
+        float lt = (t + hold + 5.0f) / 1.0f + 1.0f;
+        g->race.lights = (int)clampf(lt, 0.0f, 5.0f);
+        g->was_lights = g->race.lights;
+        if (was_t < 0.0f && t >= 0.0f) g->shake = 0.2f;
+        if (t >= 0.0f && g->clock > 0.4f) { g->mode = M_RACE; g->clock = 0.0f; }
+        game_effects(g, dt);
+        return;
+    }
+    if (g->mode == M_DONE) {
+        race_step(&g->race, &g->track, pedals0(), 1, dt);
+        game_effects(g, dt);
+        if (g->clock > 1.6f && (pad.ok || pad.back)) {
+            if (g->session == S_SEASON && g->round < 5) {
+                g->circuit = g->round;
+                game_load_circuit(g, world_mesh, g->circuit);
+                g->rng.s = g->rng.s * 1664525u + 1013904223u;
+                game_start_race(g);
+            } else {
+                g->mode = M_GARAGE;
+                g->clock = 0.0f;
+                if (g->session == S_SEASON && g->round >= 5) g->round = 0;
+            }
+        }
+        return;
+    }
+    if (g->mode != M_RACE) return;
+
+    if (pad.back) {
+        g->paused = !g->paused;
+        return;
+    }
+    if (g->paused) {
+        if (pad.ok) g->paused = 0;
+        else if (pad.reset) { g->paused = 0; game_start_race(g); }
+        else if (pad.pit) { g->paused = 0; g->mode = M_GARAGE; g->clock = 0.0f; }
+        return;
+    }
+    if (g->race.solo && pad.pit) {
+        /* In a time trial the pit button ends the run. */
+        g->paused = 1;
+        return;
+    }
+    if (pad.view) g->view = (g->view + 1) % 3;
+    if (pad.assist) {
+        g->assist = (g->assist + 1) % 3;
+        game_say(g, g->assist == 0 ? "ASSISTS: FULL" : (g->assist == 1 ? "ASSISTS: BRAKING" : "ASSISTS: OFF"), 0);
+    }
+    if (pad.pit && !g->race.solo) game_do_pit_call(g);
+    if (pad.reset && g->race.t > 0.0f) {
+        int at = g->race.cars[0].car.at;
+        machine_place_on(&g->race.cars[0].car, &g->track, at, 0.0f);
+        g->race.cars[0].pit = 0;
+    }
+    /* Marshals put a bogged player back on the track. */
+    {
+        Driver *d = &g->race.cars[0];
+        int still = g->race.t > 3.0f && d->pit < 2 && fabsf(machine_speed(&d->car)) < (fabsf(d->car.lat) > g->track.half[d->car.at] + 2.0f ? 9.0f : 3.0f) && pad.gas > 0.5f && !g->auto_drive;
+        g->stuck = still ? g->stuck + 1 : (g->stuck > 0 ? g->stuck - 1 : 0);
+        if (g->stuck > 90) {
+            g->stuck = 0;
+            int ahead = (d->car.at + (int)(14.0f / g->track.ds)) % g->track.n;
+            machine_place_on(&g->race.cars[0].car, &g->track, ahead, 16.0f);
+            game_say(g, "BACK ON THE TRACK. OFF YOU GO.", 1);
+        }
+    }
+    int was_t = (int)(g->race.t < 0.0f);
+    Pedals mine = g->auto_drive ? pedals0() : game_pedals(g, pad, dt);
+    race_step(&g->race, &g->track, mine, g->auto_drive, dt);
+    if (was_t && g->race.t >= 0.0f) g->shake = fmaxf(g->shake, 0.35f);
+    g->race.lights = g->race.t >= 0.0f ? 0 : (int)clampf((g->race.t + 5.0f) / 1.0f + 1.0f, 0.0f, 5.0f);
+    game_calls(g);
+    game_effects(g, dt);
+    Driver *me = &g->race.cars[0];
+    g->shake = damp(fmaxf(g->shake, me->car.shake * sat(machine_speed(&me->car) / 50.0f) * 0.32f), 0.0f, 6.0f, dt);
+    if (me->done > 0.0f) game_finish(g);
+}
+
+/* ---- cameras ----------------------------------------------------------- */
+
+static Cam game_camera(Game *g, float dt) {
+    Theme th = theme_of(g->circuit);
+    (void)th;
+    if (g->mode == M_TITLE || g->mode == M_GARAGE) {
+        /* Orbit the hero car on the start straight. */
+        int i = (int)((g->track.len * 0.5f + 40.0f) / g->track.ds) % g->track.n;
+        if (g->track.n <= 0) return cam_make(v3(0, 12, 30), v3(0, 0, 0), v3(0, 1, 0), 0.9f);
+        V3 ctr = g->track.p[i];
+        float gy = g->track.p[i].y;
+        float ang = g->t * 0.26f + 0.9f;
+        float rad = g->mode == M_TITLE ? 11.0f : 8.0f;
+        V3 pos = v3(ctr.x + sinf(ang) * rad, gy + (g->mode == M_TITLE ? 3.4f : 2.5f), ctr.z + cosf(ang) * rad);
+        V3 tgt = v3(ctr.x, gy + 0.75f, ctr.z);
+        if (g->mode == M_GARAGE) {
+            V3 view = vnorm(vsub(tgt, pos));
+            V3 right = vnorm(vcross(view, v3(0.0f, 1.0f, 0.0f)));
+            tgt = vmad(tgt, right, 0.0f);
+        }
+        return cam_make(pos, tgt, v3(0.0f, 1.0f, 0.0f), 0.82f);
+    }
+    Driver *d = &g->race.cars[0];
+    Machine *c = &d->car;
+    float speed = machine_speed(c);
+    float quick = smooth(15.0f, 92.0f, speed);
+    if (g->mode == M_DONE) {
+        /* Slow orbit around the player's car after the flag. */
+        float ang = g->clock * 0.35f + c->yaw + 2.4f;
+        float rad = 8.5f;
+        V3 pos = v3(c->p.x + sinf(ang) * rad, c->p.y + 2.2f, c->p.z + cosf(ang) * rad);
+        return cam_make(pos, vadd(c->p, v3(0.0f, 0.7f, 0.0f)), v3(0.0f, 1.0f, 0.0f), 0.86f);
+    }
+    float fov = damp(g->fov, 0.94f + 0.26f * quick + (c->boosting ? 0.05f : 0.0f), 4.0f, dt);
+    g->fov = fov;
+    V3 up = v3(0.0f, 1.0f, 0.0f);
+    if (g->view == 1) {
+        /* Helmet cam over the airbox. */
+        V3 pos = vadd(c->p, vadd(vscale(c->up, 1.14f), vscale(machine_fwd(c), -0.45f)));
+        V3 tgt = vadd(c->p, vadd(vscale(machine_fwd(c), 12.0f), vscale(c->up, 0.75f)));
+        return cam_make(pos, tgt, c->up, fov + 0.04f);
+    }
+    if (g->view == 2) {
+        /* Nose cam. */
+        V3 pos = vadd(c->p, vadd(vscale(c->up, 0.55f), vscale(machine_fwd(c), 2.35f)));
+        V3 tgt = vadd(c->p, vadd(vscale(machine_fwd(c), 16.0f), vscale(c->up, 0.35f)));
+        return cam_make(pos, tgt, c->up, fov + 0.2f);
+    }
+    /* Chase camera. */
+    V3 dirv = c->v;
+    float target_yaw = speed > 6.0f ? atan2f(dirv.x, dirv.z) : c->yaw;
+    float diff = wrap_pi(target_yaw - g->cam_yaw);
+    g->cam_yaw = wrap_pi(g->cam_yaw + diff * (1.0f - expf(-dt * (6.0f + speed * 0.09f))));
+    V3 flat = v3(sinf(g->cam_yaw), 0.0f, cosf(g->cam_yaw));
+    float slope = -(c->up.x * flat.x + c->up.z * flat.z) / fmaxf(c->up.y, 0.5f);
+    V3 back = vnorm(v3(flat.x, slope * 0.9f, flat.z));
+    float dist = 5.55f + quick * 0.85f - clampf(c->ax * 0.016f, -0.7f, 0.35f);
+    V3 pos = vadd(vmad(c->p, back, -dist), v3(0.0f, 1.52f + 0.12f * quick, 0.0f));
+    V3 at = vadd(vmad(c->p, back, 5.0f), v3(0.0f, 0.72f, 0.0f));
+    /* Never under the road or behind a barrier. */
+    int kk = track_find(&g->track, pos, c->at);
+    Ground gr = track_ground(&g->track, kk, pos);
+    if (pos.y < gr.y + 0.75f) pos.y = gr.y + 0.75f;
+    int side = gr.lat >= 0.0f ? 1 : 0;
+    float most = g->track.wall[side][kk] - 0.5f;
+    if (fabsf(gr.lat) > most && d->pit < 2 && g->track.n > 0) {
+        float push = (most - fabsf(gr.lat)) * signf(gr.lat);
+        pos = vmad(pos, g->track.nrm[kk], push);
+    }
+    float jx = (sinf(g->t * 61.0f) + sinf(g->t * 37.0f)) * g->shake * g->shake * 0.16f;
+    float jy = (sinf(g->t * 53.0f + 1.0f) + sinf(g->t * 71.0f)) * g->shake * g->shake * 0.16f;
+    pos = vadd(pos, v3(jx, jy, 0.0f));
+    return cam_make(pos, at, up, fov);
+}
+
+#endif

@@ -24,7 +24,7 @@ release binaries built by each project's `build.sh`; baselines are Python 3.9.6 
 | [sewing-pattern](../sewing-pattern/results.md) | 139 KB vs 200 KB python3 + cloth script (1.4x smaller) | 17.4 MB vs 9.5 MB (1.8x more) | 139 KB vs 23.7 MB (175x smaller) | 18.99x faster (solver step) |
 | [doom-cplus](../doom-cplus/results.md) | 334 KB vs 33 KB node launcher (10.2x bigger) | 19.7 MB vs 50.1 MB (2.5x less) | 334 KB vs 58.3 MB (179x smaller) | 0.94x slower — C+ is slower here (ms/frame) |
 | [last-drop](../last-drop/results.md) | 971 KB vs 33 KB node launcher (29.5x bigger) | 19.7 MB vs 51.8 MB (2.6x less) | 971 KB vs 58.3 MB (62x smaller) | 1.64x faster (ms/frame) |
-| [formula-cplus](../formula-cplus/results.md) | 330 KB vs 33 KB node launcher (10.2x bigger) | 19.9 MB vs 58.0 MB (2.9x less) | 330 KB vs 58.3 MB (181x smaller) | 0.51x slower — C+ is slower here (ms/frame) |
+| [formula-cplus](../formula-cplus/results.md) | 441 KB vs 33 KB node launcher (13.1x bigger) | 15.9 MB vs 58.0 MB (3.6x less) | 441 KB vs 58.3 MB (135x smaller) | not compared — the 3D rewrite has no Node baseline (was 0.51x slower for the old top-down renderer) |
 
 ## Per-project results
 
@@ -35,7 +35,7 @@ release binaries built by each project's `build.sh`; baselines are Python 3.9.6 
 - **sewing-pattern** — One cloth solver step: 384 particles, 1,418 constraints, 8 iterations. C+ **406.17 µs** vs Pure-Python 3.15 cloth solver (same algorithm) **7713.67 µs** → **18.99x faster**. RAM 17.4 MB vs 9.5 MB; binary 139 KB vs baseline footprint 23.7 MB (175x smaller on disk).
 - **doom-cplus** — 960x600 software raycaster, 600 fixed-step frames (CPU ms per frame). C+ **4.50 ms** vs Node.js 26 (V8) port of the raycast wall+floor pass **4.24 ms** → **0.94x slower — C+ is slower here**. RAM 19.7 MB vs 50.1 MB; binary 334 KB vs baseline footprint 58.3 MB (179x smaller on disk).
 - **last-drop** — 960x600 raycast arena + 3-boss simulation, 600 frames (CPU ms per frame). C+ **5.44 ms** vs Node.js 26 (V8) port of the raycast wall+floor pass **8.93 ms** → **1.64x faster**. RAM 19.7 MB vs 51.8 MB; binary 971 KB vs baseline footprint 58.3 MB (62x smaller on disk).
-- **formula-cplus** — 960x600 top-down track + 20-car render, 600 frames (CPU ms per frame). C+ **2.51 ms** vs Node.js 26 (V8) port of the top-down track+car render **1.27 ms** → **0.51x slower — C+ is slower here**. RAM 19.9 MB vs 58.0 MB; binary 330 KB vs baseline footprint 58.3 MB (181x smaller on disk).
+- **formula-cplus** — re-measured binary footprint after the rewrite to the original Formula Blood design: a 3D chase-camera renderer (75k–212k triangles, z-buffer, fog) over 20 per-tyre cars instead of the old 960x600 top-down track. The Node.js baseline `game_formula.mjs` modelled that top-down renderer (C+ **2.51 ms** vs **1.27 ms**, 0.51x slower) and no longer describes the workload, so the frame-rate comparison is retired: the C+ build now measures **7.5–12.5 ms/frame (80–134 fps)** on its own. RAM 15.9 MB vs 58.0 MB; binary 441 KB vs baseline footprint 58.3 MB (135x smaller on disk).
 
 ## Method
 
@@ -91,15 +91,18 @@ of the named workload are not counted.
   solver (500 steps in Python vs 20,000 in C+, both converted to CPU µs per step).
 - `game_doom.mjs`, `game_lastdrop.mjs`, `game_formula.mjs`, `game_marrow.mjs`,
   `game_raylib_mandel.mjs` — Node.js 26 ports of each game's 960×600 render kernel (raycast wall
-  pass + floor/ceiling for doom/last-drop; top-down track + cars for formula; 480×300 voxel DDA +
-  2× upscale for marrow; 320×240 mandelbrot for raylib). The original JS/Web builds were not
+  pass + floor/ceiling for doom/last-drop; 480×300 voxel DDA +
+  2× upscale for marrow; 320×240 mandelbrot for raylib). `game_formula.mjs` is the baseline for
+  the earlier top-down formula-cplus renderer and is kept for reference only: the game is now a
+  3D software renderer with no Node counterpart. The original JS/Web builds were not
   runnable locally, so these kernel ports are the measured baselines, and the C+ figures include
   more work than the kernels (game simulation, sprites, HUD); the notes per row state this and the
   comparison is intentionally conservative. Crow-flock reuses the project's own `baseline.mjs`
   (Node, same spatial-grid algorithm) and `baseline.py` (Python).
 
-**Entries where C+ is slower.** formula-cplus (0.51x vs the Node render kernel), doom-cplus (0.94x
-vs the Node raycast kernel), and the GUI-idle RAM comparisons for smoo and the Python-based CLIs
-(C+ links SDL3 for its window and uses more idle RSS than pure Tkinter/mdfind). These are reported
-as measured rather than smoothed over.
+**Entries where C+ is slower.** doom-cplus (0.94x vs the Node raycast kernel), and the GUI-idle
+RAM comparisons for smoo and the Python-based CLIs (C+ links SDL3 for its window and uses more
+idle RSS than pure Tkinter/mdfind). formula-cplus was 0.51x against the Node kernel of its old
+top-down renderer; that row is now reported as not compared (see its per-project entry). These are
+reported as measured rather than smoothed over.
 

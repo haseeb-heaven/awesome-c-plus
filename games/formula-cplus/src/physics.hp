@@ -1,0 +1,391 @@
+/* physics.hp — the grand prix car, ported from the original src/drive.blood
+ * (robzilla1738/Formula-Blood, MIT).
+ *
+ * Four tyres that can each grip, slide or lock; wings that press harder with
+ * the square of speed; a turbo-hybrid drivetrain; and ground that is never
+ * quite flat.  Everything is per kilogram, so forces read as accelerations. */
+#ifndef PHYSICS_H
+#define PHYSICS_H
+
+#include "track.hp"
+
+#define GRAV 9.81f
+#define WHEELBASE 3.6f
+#define TO_FRONT 1.98f
+#define TO_REAR 1.62f
+#define HALF_TRACK 0.80f
+#define COG_HEIGHT 0.30f
+#define YAW_INERTIA 1.42f
+#define PEAK_FRONT 0.100f
+#define PEAK_REAR 0.084f
+
+#define C_SOFT 0
+#define C_MEDIUM 1
+#define C_HARD 2
+#define C_INTER 3
+#define C_WET 4
+
+static const float GEARS[8] = { 30.0f, 40.0f, 50.0f, 60.0f, 69.0f, 78.5f, 88.0f, 98.5f };
+
+typedef struct Pedals { float steer, gas, brake; int boost, wing; } Pedals;
+
+typedef struct Machine {
+    V3 p;
+    float yaw;
+    V3 v;
+    float w;
+    int at;
+    float lat;
+    float steer, gas, brake;
+    int gear;
+    float rpm, shift;
+    float roll_a[4], turn[4], load[4], slide[4], sus[4];
+    int under[4];
+    float ax, ay, pitch, tilt, shake;
+    int compound;
+    float wear, heat, cell, flap;
+    int boosting;
+    float damage, hit;
+    V3 hit_at;
+    float scrape;
+    float drag, down;
+    V3 up;
+    int lane;
+} Machine;
+
+static inline Pedals pedals0(void) { Pedals p = { 0.0f, 0.0f, 0.0f, 0, 0 }; return p; }
+
+static inline V3 machine_fwd(const Machine *c) { return v3(sinf(c->yaw), 0.0f, cosf(c->yaw)); }
+static inline V3 machine_left(const Machine *c) { return v3(cosf(c->yaw), 0.0f, -sinf(c->yaw)); }
+static inline float machine_speed(const Machine *c) { return vdot(c->v, machine_fwd(c)); }
+
+static Machine machine_new(void) {
+    Machine m;
+    memset(&m, 0, sizeof(m));
+    m.up = v3(0.0f, 1.0f, 0.0f);
+    m.rpm = 0.3f;
+    m.heat = 0.75f;
+    m.cell = 1.0f;
+    m.drag = 1.0f;
+    m.down = 1.0f;
+    m.compound = C_MEDIUM;
+    for (int i = 0; i < 4; i++) { m.load[i] = 2.4f; m.under[i] = G_ROAD; }
+    return m;
+}
+
+/* Grip of a set of tyres for the state of the road, before wear. */
+static float rubber(int compound, float wet) {
+    float dry = compound == C_SOFT ? 1.028f : compound == C_MEDIUM ? 1.0f : compound == C_HARD ? 0.978f : compound == C_INTER ? 0.93f : 0.88f;
+    float soaked = compound == C_SOFT ? 0.50f : compound == C_MEDIUM ? 0.49f : compound == C_HARD ? 0.47f : compound == C_INTER ? 0.775f : 0.80f;
+    return mix(dry, soaked, smooth(0.12f, 0.80f, wet));
+}
+
+static inline float machine_grip(const Machine *c, float wet) {
+    float heat = 1.0f - 0.10f * sq(clampf(c->heat - 0.85f, -1.0f, 1.0f) / 0.45f);
+    return rubber(c->compound, wet) * fmaxf(heat, 0.86f) * (1.0f - 0.10f * c->wear - 0.16f * smooth(0.72f, 1.0f, c->wear));
+}
+
+/* Side force against slip, as a share of the most the tyre can give. */
+static float bite(float x) {
+    float a = fabsf(x);
+    float y = a < 1.0f ? a * (1.5f - 0.5f * a * a) : 1.0f - 0.20f * smooth(1.0f, 4.0f, a);
+    return x < 0.0f ? -y : y;
+}
+
+static void machine_place_on(Machine *c, const Track *t, int i, float v) {
+    c->at = ((i % t->n) + t->n) % t->n;
+    c->p = t->p[c->at];
+    c->yaw = track_heading(t, c->at);
+    c->v = vscale(t->d[c->at], v);
+    c->w = 0.0f;
+    c->steer = 0.0f;
+    c->gear = 0;
+    while (c->gear < 7 && v > GEARS[c->gear] * 0.9f) c->gear++;
+}
+
+static void machine_barrier(Machine *c, const Track *t, float h) {
+    V3 n = t->nrm[c->at];
+    V3 d = t->d[c->at];
+    V3 f = machine_fwd(c);
+    float reach = fabsf(vdot(f, n)) * 2.62f + fabsf(vdot(f, d)) * 0.98f;
+    int s = c->lat >= 0.0f ? 0 : 1;
+    float sg = s == 0 ? 1.0f : -1.0f;
+    float far = fabsf(c->lat);
+    float most = t->wall[s][c->at] - ((t->tarmac[s][c->at] > 0.8f || t->gravel[s][c->at] > 0.8f) ? 0.95f : 0.05f);
+    float least = -99.0f;
+    float m = track_along_line(t, c->at);
+    if (s == t->pit && m > -PIT_IN + 12.0f && m < PIT_OUT - 12.0f) {
+        float face = t->half[c->at] + PIT_WALL;
+        if (far < face + 0.3f) most = face;
+        else least = face + 0.6f;
+        if (far >= face + 0.3f) most = t->half[c->at] + PIT_FRONT - 0.3f;
+    }
+    c->scrape = damp(c->scrape, 0.0f, 9.0f, h);
+    float over = far + reach - most;
+    float push = 0.0f;
+    if (over > 0.0f) push = -sg * over;
+    else if (far - reach < least) push = sg * (least - far + reach);
+    if (push == 0.0f) return;
+    c->p = vmad(c->p, n, push);
+    float dir = signf(push);
+    float into = -(c->v.x * n.x + c->v.z * n.z) * dir;
+    if (into > 0.0f) {
+        c->v = vmad(c->v, n, dir * into * 1.22f);
+        float run = c->v.x * d.x + c->v.z * d.z;
+        c->v = vmad(c->v, d, -run * fminf(into * 0.012f + h * 0.5f, 0.4f));
+        float sw = vdot(f, n) * -dir * vdot(f, d);
+        c->w += sw * fminf(into * 0.35f, 3.0f) * (vdot(f, n) * -dir > 0.0f ? -1.0f : 1.0f) * 0.6f;
+        if (into > 1.2f) {
+            c->hit = fmaxf(c->hit, into);
+            c->hit_at = vmad(vmad(c->p, n, -dir), f, 1.8f * signf(vdot(f, n) * -dir));
+            c->damage = fminf(c->damage + fmaxf(into - 5.0f, 0.0f) * 0.030f, 1.0f);
+        }
+        c->scrape = fmaxf(c->scrape, sat(fabsf(run) / 30.0f));
+    }
+}
+
+/* Two cars in contact: three discs along each, pushed apart and traded momentum. */
+static float car_touch(Machine *a, Machine *b) {
+    V3 r = vsub(b->p, a->p);
+    if (r.x * r.x + r.z * r.z > 36.0f) return 0.0f;
+    V3 fa = machine_fwd(a), fb = machine_fwd(b);
+    float hard = 0.0f;
+    for (int i = 0; i < 3; i++) {
+        for (int j = 0; j < 3; j++) {
+            float za = -1.75f + (float)i * 1.85f;
+            float zb = -1.75f + (float)j * 1.85f;
+            V3 e = vsub(vmad(b->p, fb, zb), vmad(a->p, fa, za));
+            float d2 = e.x * e.x + e.z * e.z;
+            if (d2 < 3.72f && d2 > 0.0001f) {
+                float d = sqrtf(d2);
+                V3 n = v3(e.x / d, 0.0f, e.z / d);
+                float over = 1.929f - d;
+                a->p = vmad(a->p, n, -over * 0.5f);
+                b->p = vmad(b->p, n, over * 0.5f);
+                float into = vdot(vsub(a->v, b->v), n);
+                if (into > 0.0f) {
+                    float k = into * 0.62f;
+                    a->v = vmad(a->v, n, -k);
+                    b->v = vmad(b->v, n, k);
+                    a->w += (za * vdot(n, machine_left(a))) * -k * 0.055f;
+                    b->w += (zb * vdot(n, machine_left(b))) * k * 0.055f;
+                    hard = fmaxf(hard, into);
+                }
+            }
+        }
+    }
+    if (hard > 1.0f) {
+        V3 mid = vadd(vlerp(a->p, b->p, 0.5f), v3(0.0f, 0.3f, 0.0f));
+        a->hit = fmaxf(a->hit, hard * 0.8f);
+        b->hit = fmaxf(b->hit, hard * 0.8f);
+        a->hit_at = mid;
+        b->hit_at = mid;
+        a->damage = fminf(a->damage + fmaxf(hard - 5.0f, 0.0f) * 0.018f, 1.0f);
+        b->damage = fminf(b->damage + fmaxf(hard - 5.0f, 0.0f) * 0.012f, 1.0f);
+    }
+    return hard;
+}
+
+/* Advances one car by `h` seconds. `aids` keeps the wheels from locking or spinning. */
+static void machine_step(Machine *c, const Track *t, Pedals want, float h, float wet, int aids) {
+    V3 f = machine_fwd(c);
+    V3 l = machine_left(c);
+    float vf = vdot(c->v, f);
+    float vl = vdot(c->v, l);
+    float sp = fabsf(vf);
+    c->at = track_find(t, c->p, c->at);
+    Ground gr = track_ground(t, c->at, c->p);
+    c->lat = gr.lat;
+    V3 td = t->d[c->at];
+    V3 tn = t->nrm[c->at];
+    float cf = vdot(f, td);
+    float cl = vdot(f, tn);
+    float bank = fabsf(gr.lat) < gr.half + 6.0f ? gr.bank : 0.0f;
+    float rise = gr.grade * cf + bank * cl;
+    float lean = -gr.grade * cl + bank * cf;
+    float grip = TYRE_MU * machine_grip(c, wet);
+    float v2 = vf * vf;
+    float hurt = 1.0f - c->damage * 0.24f;
+    float down = DOWNFORCE * v2 * c->down * hurt * (1.0f - c->flap * 0.10f);
+    float drag = DRAG * vf * sp * c->drag * (1.0f - c->flap * 0.185f) * (1.0f + c->damage * 0.10f);
+    float weight = fmaxf(GRAV + gr.crest * v2 * cf * cf, 0.8f);
+    float shift_l = c->ax * COG_HEIGHT / WHEELBASE;
+    float shift_s = c->ay * COG_HEIGHT / (HALF_TRACK * 2.0f);
+    float nf = fmaxf((weight * 0.45f + down * 0.435f * (1.0f - c->damage * 0.25f) - shift_l) * 0.5f, 0.05f);
+    float nr = fmaxf((weight * 0.55f + down * 0.565f + shift_l) * 0.5f, 0.05f);
+    c->load[0] = fmaxf(nf - shift_s * 0.52f, 0.04f);
+    c->load[1] = fmaxf(nf + shift_s * 0.52f, 0.04f);
+    c->load[2] = fmaxf(nr - shift_s * 0.48f, 0.04f);
+    c->load[3] = fmaxf(nr + shift_s * 0.48f, 0.04f);
+
+    c->steer = toward(c->steer, want.steer, h * 2.6f);
+    c->gas = toward(c->gas, c->shift > 0.0f ? 0.25f : want.gas, h * 14.0f);
+    c->brake = toward(c->brake, want.brake, h * 16.0f);
+    c->flap = toward(c->flap, (want.wing && c->brake < 0.05f) ? 1.0f : 0.0f, h * 7.0f);
+    c->boosting = want.boost && c->cell > 0.01f && c->gas > 0.6f && sp > 20.0f;
+    float power = POWER * (0.93f - 0.08f * c->damage);
+    if (c->boosting) {
+        power += 105.0f;
+        c->cell = fmaxf(c->cell - h / 26.0f, 0.0f);
+    }
+    c->cell = fminf(c->cell + h * (0.006f + c->brake * sat(sp / 40.0f) * 0.045f), 1.0f);
+    float push = c->gas * fminf(power / fmaxf(sp, 14.0f), 21.0f);
+    if (vf > 98.0f) push = 0.0f;
+    float stop = c->brake * 66.0f * (vf > 0.3f ? 1.0f : 0.0f) + (1.0f - c->gas) * fminf(1.1f + sp * 0.018f, 2.4f) * sat(vf * 0.5f);
+    float back = (want.brake > 0.5f && vf < 1.2f && c->gas < 0.1f) ? 3.4f : 0.0f;
+
+    float ff = 0.0f, fl = 0.0f, mz = 0.0f, slow = 0.0f;
+    c->shake = 0.0f;
+    float cs = cosf(c->steer), ss = sinf(c->steer);
+    for (int i = 0; i < 4; i++) {
+        int front = i < 2;
+        float x = (i % 2 == 0) ? HALF_TRACK : -HALF_TRACK;
+        float z = front ? TO_FRONT : -TO_REAR;
+        float wl = gr.lat + x * cf + z * cl;
+        int under = c->lane ? G_ROAD : track_surface(t, c->at, wl);
+        c->under[i] = under;
+        float mu = grip * (under == G_ROAD ? 1.0f
+                 : under == G_KERB ? mix(0.98f, 0.72f, sat(wet * 1.4f))
+                 : under == G_TARMAC ? 0.93f
+                 : under == G_GRASS ? mix(0.52f, 0.36f, sat(wet))
+                 : 0.50f);
+        if (under == G_GRAVEL) slow += 1.9f * sat(sp / 8.0f);
+        else if (under == G_GRASS) slow += 0.35f * sat(sp / 8.0f);
+        if (under == G_KERB) c->shake = fmaxf(c->shake, 0.55f);
+        else if (under != G_ROAD && under != G_TARMAC) c->shake = fmaxf(c->shake, 0.85f);
+        float n = c->load[i];
+        float most = mu * n * (1.09f - 0.0115f * n);
+        float gx = vf - c->w * x;
+        float gy = vl + c->w * z;
+        float along = front ? gx * cs + gy * ss : gx;
+        float side = front ? gy * cs - gx * ss : gy;
+        float slip = atan2f(side, fmaxf(fabsf(along), 3.0f)) / (front ? PEAK_FRONT : PEAK_REAR);
+        float ask = -stop * (front ? 0.275f : 0.225f) - back * 0.25f;
+        if (!front) ask += push * 0.5f;
+        float use = ask / most;
+        float spin = 0.0f;
+        if (aids) {
+            float left_ = sqrtf(1.0f - sq(fminf(fabsf(bite(slip)), 1.0f) * 0.90f));
+            use = clampf(use, -fmaxf(left_, 0.55f) * 0.97f, left_ * 0.97f);
+        } else if (fabsf(use) > 1.0f) {
+            spin = fminf(fabsf(use) - 1.0f, 1.5f);
+            use = signf(use) * (1.0f - 0.13f * sat(spin * 2.0f));
+        }
+        float keep = spin > 0.0f ? 0.42f : sqrtf(1.0f - sq(use) * 0.985f);
+        float sy = -bite(slip) * most * keep;
+        float sx = use * most;
+        float over = fmaxf(fabsf(slip) - 1.25f, 0.0f) * 0.8f + spin * 1.6f;
+        c->slide[i] = damp(c->slide[i], sat(over) * sat(sp / 9.0f), 18.0f, h);
+        int locked = spin > 0.0f && ask < 0.0f;
+        float rate = locked ? sp * 0.12f : (spin > 0.0f ? sp + 14.0f * spin : along);
+        c->turn[i] = rate;
+        c->roll_a[i] = c->roll_a[i] + rate / 0.36f * h;
+        if (c->roll_a[i] > FTAU * 64.0f) c->roll_a[i] -= FTAU * 64.0f;
+        c->sus[i] = damp(c->sus[i], clampf((n - 2.6f) * -0.0024f, -0.030f, 0.012f) + (under == G_KERB ? 0.020f : 0.0f), 30.0f, h);
+        float bx = front ? sx * cs - sy * ss : sx;
+        float by = front ? sx * ss + sy * cs : sy;
+        ff += bx;
+        fl += by;
+        mz += z * by - x * bx;
+    }
+    c->ax = damp(c->ax, ff - drag, 26.0f, h);
+    c->ay = damp(c->ay, fl, 26.0f, h);
+    float af = ff - drag - slow * signf(vf) - GRAV * rise - 0.10f * clampf(vf, -1.0f, 1.0f);
+    float al = fl - GRAV * lean;
+    c->v = vmad(vmad(c->v, f, af * h), l, al * h);
+    c->w += mz / (YAW_INERTIA * YAW_INERTIA) * h;
+    c->w *= 1.0f - fminf(h * (0.8f + 0.022f * sp), 0.5f);
+    if (want.gas < 0.02f && vlen2(c->v) < 0.4f) {
+        c->v = vscale(c->v, 1.0f - fminf(h * 8.0f, 1.0f));
+        c->w *= 1.0f - fminf(h * 8.0f, 1.0f);
+    }
+    c->p = vmad(c->p, c->v, h);
+    c->yaw = wrap_pi(c->yaw + c->w * h);
+
+    /* Gearbox. */
+    c->shift = fmaxf(c->shift - h, 0.0f);
+    float top = GEARS[c->gear];
+    float low = c->gear > 0 ? GEARS[c->gear - 1] : 0.0f;
+    if (vf > top * 0.985f && c->gear < 7 && c->shift <= 0.0f) { c->gear++; c->shift = 0.045f; }
+    else if (c->gear > 0 && vf < low * 0.80f && c->shift <= 0.0f) { c->gear--; c->shift = 0.055f; }
+    float spun = fmaxf(c->slide[2], c->slide[3]) * c->gas * 0.15f;
+    float r = 0.30f + 0.70f * sat(fmaxf(vf, 0.0f) / GEARS[c->gear]) + spun;
+    if (sp < 3.0f) r = fmaxf(r, 0.30f + c->gas * 0.46f);
+    c->rpm = damp(c->rpm, fminf(r, 1.02f), 32.0f, h);
+
+    /* Rubber: work heats it, sliding wears it. */
+    float work = (fabsf(c->ay) + fabsf(ff) * 0.6f) * sp * 0.00011f;
+    c->heat = damp(c->heat, 0.62f + work * 1.5f - wet * 0.10f, 0.10f, h);
+    float life = c->compound == C_SOFT ? 1.55f : c->compound == C_MEDIUM ? 1.0f : c->compound == C_HARD ? 0.68f
+               : c->compound == C_INTER ? mix(2.6f, 1.0f, sat(wet * 1.6f)) : mix(3.6f, 0.9f, sat(wet * 1.4f));
+    c->wear = fminf(c->wear + h * life * (work * 0.0034f + (c->slide[0] + c->slide[1] + c->slide[2] + c->slide[3]) * 0.0010f), 1.0f);
+
+    /* Stand the body on the ground. */
+    Ground g2 = track_ground(t, c->at, c->p);
+    c->p.y = g2.y;
+    c->up = vnorm(v3(-rise * f.x - lean * l.x, 1.0f, -rise * f.z - lean * l.z));
+    c->pitch = damp(c->pitch, clampf(-c->ax * 0.00052f, -0.014f, 0.022f), 12.0f, h);
+    c->tilt = damp(c->tilt, clampf(c->ay * 0.00042f, -0.018f, 0.018f), 12.0f, h);
+    if (!c->lane) machine_barrier(c, t, h);
+}
+
+static void machine_in_lane(Machine *c, const Track *t, Pedals want, float h, float wet) {
+    c->lane = 1;
+    machine_step(c, t, want, h, wet, 1);
+    c->lane = 0;
+}
+
+/* The most curvature the car can hold at this speed. */
+static float machine_max_bend(const Machine *c, float wet) {
+    float v2 = fmaxf(vlen2(c->v), 16.0f);
+    return TYRE_MU * machine_grip(c, wet) * (GRAV + DOWNFORCE * v2 * c->down) / v2;
+}
+
+/* Turns a hand position in -1..1 into a wheel angle that asks for no more than
+ * the tyres have, and catches the tail when it steps out. */
+static float machine_hands(const Machine *c, float x, float wet) {
+    float v = fmaxf(machine_speed(c), 1.0f);
+    float most = fminf(atanf(WHEELBASE * machine_max_bend(c, wet)) + PEAK_FRONT * 0.98f, 0.40f);
+    float tail = atan2f(vdot(c->v, machine_left(c)) - c->w * TO_REAR, fmaxf(v, 6.0f));
+    float catch_ = (fabsf(tail) > 0.045f && v > 8.0f) ? (tail - signf(tail) * 0.045f) * 0.95f : 0.0f;
+    return clampf(x * most + catch_, -0.44f, 0.44f);
+}
+
+/* A driver following the line, shifted `off` metres to the left, at a share of the car's best pace. */
+static Pedals machine_pilot(const Machine *c, const Track *t, float off, float pace, float wet) {
+    float v = fmaxf(machine_speed(c), 0.0f);
+    int n = t->n;
+    float ahead = clampf(3.6f + v * 0.235f, 5.0f, 30.0f);
+    float q = (float)c->at + ahead / t->ds;
+    int i = (int)q;
+    float fr = q - (float)i;
+    V3 aim = vlerp(track_at_off(t, i, off), track_at_off(t, i + 1, off), fr);
+    V3 r = vsub(aim, c->p);
+    V3 f = machine_fwd(c);
+    V3 l = machine_left(c);
+    float eta = atan2f(r.x * l.x + r.z * l.z, r.x * f.x + r.z * f.z);
+    float dist = fmaxf(sqrtf(r.x * r.x + r.z * r.z), 1.0f);
+    float bend = 2.0f * sinf(eta) / dist;
+    float g = machine_grip(c, wet);
+    float ask = bend * v * v / (TYRE_MU * g * (GRAV + DOWNFORCE * v * v));
+    float steer = atanf(WHEELBASE * bend) + clampf(ask, -1.0f, 1.0f) * (PEAK_FRONT - PEAK_REAR) * 0.75f + (bend * v - c->w) * 0.035f;
+    float tail = atan2f(vdot(c->v, l) - c->w * TO_REAR, fmaxf(v, 6.0f));
+    if (fabsf(tail) > 0.07f) steer += (tail - signf(tail) * 0.07f) * 0.9f;
+    int i0 = (c->at + (int)(v * 0.05f / t->ds)) % n;
+    int i1 = (c->at + (int)(v * 0.13f / t->ds)) % n;
+    float thin = 1.0f - g / fmaxf(t->base, 0.1f);
+    float lost = clampf((1.0f - c->down * (1.0f - c->damage * 0.45f)) * 4.6f + thin * 6.5f, 0.0f, 2.6f);
+    float full = fminf(t->v[i0], t->v[i1]);
+    float less = fminf(t->slow[i0], t->slow[i1]);
+    float goal = sqrtf(1.0f / mix(1.0f / (full * full), 1.0f / (less * less), lost)) * pace;
+    float e = goal - v;
+    Pedals p;
+    p.steer = clampf(steer, -0.44f, 0.44f);
+    p.gas = e > 0.0f ? sat(0.25f + e * 0.6f) : sat(0.22f + e * 0.5f);
+    p.brake = e < -0.35f ? sat((-e - 0.35f) * 0.30f) : 0.0f;
+    p.boost = 0;
+    p.wing = 0;
+    return p;
+}
+
+#endif

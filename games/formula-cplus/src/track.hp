@@ -1,0 +1,622 @@
+/* track.hp — the five Formula Blood circuits, ported from the original
+ * src/circuit.blood (robzilla1738/Formula-Blood, MIT).
+ *
+ * Seen from above their outlines spell B L O O D: Bastion, Lionheart,
+ * Obsidian Bay, Oldwood and Dominion.  A circuit is a ring of corner points
+ * with radii and heights.  The builder fillets the corners, smooths the
+ * centreline, lays camber, run-off, kerbs and barriers, then solves a racing
+ * line (an elastic wire) and the speed every metre of it can carry. */
+#ifndef TRACK_H
+#define TRACK_H
+
+#include "mathx.hp"
+
+#define MAX_PTS 4096
+#define MAX_RAW 2048
+#define N_TRACKS 5
+#define PIT_IN 175.0f
+#define PIT_OUT 165.0f
+#define PIT_WALL 3.0f
+#define PIT_LANE 7.4f
+#define PIT_BOX 12.0f
+#define PIT_FRONT 17.0f
+
+/* What a tyre is rolling on. */
+#define G_GRASS 0
+#define G_GRAVEL 1
+#define G_TARMAC 2
+#define G_ROAD 3
+#define G_KERB 4
+
+typedef struct Venue {
+    float want, sx, sy, half;
+    int street, flat;
+    float hour, cloud, wet, rain;
+    int laps;
+    float haze;
+} Venue;
+
+typedef struct Track {
+    int id;
+    int n;
+    int pit;                 /* which side the pit lane is on: 0 left, 1 right */
+    float ds, len, base, lap;
+    V3 p[MAX_PTS];           /* centre of the road */
+    V3 d[MAX_PTS];           /* forward tangent (level) */
+    V3 nrm[MAX_PTS];         /* left normal (level) */
+    float k[MAX_PTS];        /* curvature, positive to the left */
+    float bank[MAX_PTS];     /* positive when the left side is higher */
+    float grade[MAX_PTS];
+    float crest[MAX_PTS];
+    float half[MAX_PTS];     /* half road width */
+    float wall[2][MAX_PTS];
+    float gravel[2][MAX_PTS];
+    float tarmac[2][MAX_PTS];
+    float kerb[2][MAX_PTS];
+    float line[MAX_PTS];     /* racing line offset, metres */
+    float v[MAX_PTS];        /* speed the line can carry with full downforce */
+    float slow[MAX_PTS];     /* the same with a quarter of the downforce gone */
+    int apex[256];
+    int n_apex;
+    int drs[64][2];
+    int n_drs;
+    float minx, maxx, minz, maxz;
+    float cx, cz;
+} Track;
+
+static Track *g_tb;              /* the track being built (temp helper) */
+static V3 g_raw[MAX_RAW];
+static float g_mid[MAX_RAW];
+static float tb_xs[MAX_PTS], tb_zs[MAX_PTS], tb_hs[MAX_PTS];
+static float tb_tmp[MAX_PTS], tb_tmp2[MAX_PTS], tb_risk[MAX_PTS], tb_kb[MAX_PTS];
+static float tb_wall[MAX_PTS], tb_grav[MAX_PTS], tb_tar[MAX_PTS], tb_tight[MAX_PTS];
+
+static Venue venue_of(int id) {
+    Venue v;
+    memset(&v, 0, sizeof(v));
+    switch (id) {
+    case 0: v.want = 3650.0f; v.sx = 0.0f; v.sy = 330.0f; v.half = 5.6f; v.street = 1; v.hour = 14.1f; v.cloud = 0.10f; v.wet = 0.0f; v.rain = 0.0f; v.laps = 5; v.haze = 0.8f; break;
+    case 1: v.want = 5800.0f; v.sx = 0.0f; v.sy = 620.0f; v.half = 6.8f; v.hour = 17.0f; v.cloud = 0.20f; v.wet = 0.0f; v.rain = 0.0f; v.laps = 4; v.haze = 1.5f; break;
+    case 2: v.want = 4950.0f; v.sx = 1010.0f; v.sy = 480.0f; v.half = 6.6f; v.street = 1; v.flat = 1; v.hour = 21.4f; v.cloud = 0.35f; v.wet = 0.55f; v.rain = 0.0f; v.laps = 4; v.haze = 1.0f; break;
+    case 3: v.want = 6900.0f; v.sx = -148.0f; v.sy = 640.0f; v.half = 6.6f; v.hour = 9.6f; v.cloud = 0.80f; v.wet = 0.85f; v.rain = 0.45f; v.laps = 3; v.haze = 3.0f; break;
+    default: v.want = 5600.0f; v.sx = 0.0f; v.sy = 520.0f; v.half = 7.2f; v.hour = 17.45f; v.cloud = 0.10f; v.wet = 0.0f; v.rain = 0.0f; v.laps = 4; v.haze = 0.9f; break;
+    }
+    return v;
+}
+
+static const char *track_name(int id) {
+    switch (id) { case 0: return "BASTION"; case 1: return "LIONHEART"; case 2: return "OBSIDIAN BAY"; case 3: return "OLDWOOD"; default: return "DOMINION"; }
+}
+static const char *track_letter(int id) {
+    switch (id) { case 0: return "B"; case 1: return "L"; case 2: return "O"; case 3: return "O"; default: return "D"; }
+}
+static const char *track_line(int id) {
+    switch (id) { case 0: return "HARBOUR STREETS"; case 1: return "ROYAL PARK"; case 2: return "CITY NIGHT RACE"; case 3: return "FOREST IN THE RAIN"; default: return "OLD AERODROME"; }
+}
+static const char *track_note(int id) {
+    switch (id) {
+    case 0: return "WALLS ON BOTH SIDES. ONE LINE. NO SECOND CHANCES.";
+    case 1: return "FLAT OUT FOR A MINUTE, THEN BRAKE AT THE HUNDRED BOARD.";
+    case 2: return "NINETEEN CORNERS UNDER TWO THOUSAND LAMPS.";
+    case 3: return "SIXTY METRES UP THE HILL, BLIND OVER THE TOP, IN THE WET.";
+    default: return "SWEEPERS TAKEN AT THREE HUNDRED. HOLD YOUR BREATH.";
+    }
+}
+
+/* Corner points from the original circuit.blood: east, north, radius, height. */
+static const float CORNERS[5][24][4] = {
+    { {0.0f,935.0f,24.0f,9.0f}, {165.0f,955.0f,130.0f,19.0f}, {330.0f,1015.0f,120.0f,31.0f}, {492.0f,1000.0f,46.0f,40.0f}, {592.0f,872.0f,50.0f,42.0f}, {560.0f,742.0f,30.0f,35.0f},
+      {430.0f,700.0f,60.0f,30.0f}, {268.0f,640.0f,12.5f,22.0f}, {268.0f,610.0f,12.5f,21.0f}, {420.0f,592.0f,45.0f,14.0f}, {560.0f,622.0f,60.0f,9.0f}, {715.0f,560.0f,42.0f,5.0f},
+      {775.0f,330.0f,230.0f,3.5f}, {715.0f,110.0f,120.0f,3.5f}, {560.0f,28.0f,18.0f,3.0f}, {528.0f,62.0f,18.0f,3.0f}, {400.0f,66.0f,44.0f,3.0f}, {330.0f,-22.0f,46.0f,3.0f},
+      {222.0f,-22.0f,26.0f,3.0f}, {196.0f,8.0f,26.0f,3.0f}, {104.0f,8.0f,40.0f,3.0f}, {62.0f,-62.0f,15.0f,3.0f}, {0.0f,-62.0f,19.0f,3.5f}, {0.0f,0.0f,0.0f,0.0f} },
+    { {0.0f,1500.0f,17.0f,6.0f}, {46.0f,1526.0f,20.0f,6.0f}, {58.0f,1930.0f,170.0f,9.0f}, {420.0f,1950.0f,88.0f,12.0f}, {452.0f,1330.0f,95.0f,8.0f}, {525.0f,1240.0f,80.0f,7.0f},
+      {452.0f,1150.0f,140.0f,6.0f}, {445.0f,560.0f,100.0f,2.0f}, {980.0f,545.0f,34.0f,1.0f}, {1010.0f,590.0f,38.0f,1.0f}, {1370.0f,575.0f,76.0f,3.0f}, {1400.0f,60.0f,135.0f,4.0f},
+      {720.0f,45.0f,300.0f,3.0f}, {300.0f,20.0f,300.0f,4.0f}, {0.0f,30.0f,140.0f,5.0f}, {0.0f,0.0f,0.0f,0.0f}, {0.0f,0.0f,0.0f,0.0f}, {0.0f,0.0f,0.0f,0.0f},
+      {0.0f,0.0f,0.0f,0.0f}, {0.0f,0.0f,0.0f,0.0f}, {0.0f,0.0f,0.0f,0.0f}, {0.0f,0.0f,0.0f,0.0f}, {0.0f,0.0f,0.0f,0.0f}, {0.0f,0.0f,0.0f,0.0f} },
+    { {1015.0f,830.0f,46.0f,0.0f}, {948.0f,880.0f,40.0f,0.0f}, {985.0f,1060.0f,30.0f,0.0f}, {700.0f,1215.0f,30.0f,0.0f}, {655.0f,1130.0f,24.0f,0.0f}, {420.0f,1255.0f,60.0f,0.0f},
+      {200.0f,1190.0f,34.0f,0.0f}, {215.0f,1085.0f,24.0f,0.0f}, {20.0f,985.0f,32.0f,0.0f}, {-60.0f,700.0f,150.0f,0.0f}, {-140.0f,640.0f,14.0f,0.0f}, {-110.0f,600.0f,14.0f,0.0f},
+      {-55.0f,560.0f,26.0f,0.0f}, {-25.0f,240.0f,60.0f,0.0f}, {150.0f,160.0f,26.0f,0.0f}, {130.0f,40.0f,24.0f,0.0f}, {420.0f,-70.0f,34.0f,0.0f}, {500.0f,40.0f,30.0f,0.0f},
+      {700.0f,-20.0f,60.0f,0.0f}, {930.0f,130.0f,110.0f,0.0f}, {0.0f,0.0f,0.0f,0.0f}, {0.0f,0.0f,0.0f,0.0f}, {0.0f,0.0f,0.0f,0.0f}, {0.0f,0.0f,0.0f,0.0f} },
+    { {-205.0f,830.0f,17.0f,46.0f}, {-140.0f,890.0f,24.0f,42.0f}, {60.0f,1080.0f,110.0f,10.0f}, {100.0f,1230.0f,150.0f,22.0f}, {210.0f,1330.0f,230.0f,46.0f}, {860.0f,1500.0f,66.0f,66.0f},
+      {940.0f,1430.0f,66.0f,66.0f}, {1040.0f,1440.0f,80.0f,62.0f}, {1290.0f,1180.0f,48.0f,40.0f}, {1190.0f,1080.0f,52.0f,36.0f}, {1230.0f,960.0f,90.0f,30.0f}, {1420.0f,800.0f,140.0f,10.0f},
+      {1400.0f,520.0f,150.0f,2.0f}, {1200.0f,420.0f,95.0f,-3.0f}, {1190.0f,290.0f,105.0f,-6.0f}, {960.0f,180.0f,100.0f,-10.0f}, {560.0f,-20.0f,280.0f,-8.0f}, {230.0f,60.0f,430.0f,8.0f},
+      {-20.0f,280.0f,360.0f,24.0f}, {-30.0f,420.0f,16.0f,42.0f}, {-85.0f,430.0f,17.0f,43.0f}, {0.0f,0.0f,0.0f,0.0f}, {0.0f,0.0f,0.0f,0.0f}, {0.0f,0.0f,0.0f,0.0f} },
+    { {0.0f,1330.0f,72.0f,16.0f}, {240.0f,1370.0f,190.0f,20.0f}, {420.0f,1300.0f,180.0f,20.0f}, {560.0f,1335.0f,130.0f,22.0f}, {700.0f,1230.0f,115.0f,27.0f}, {840.0f,1190.0f,118.0f,32.0f},
+      {900.0f,1010.0f,120.0f,37.0f}, {1080.0f,930.0f,28.0f,38.0f}, {1090.0f,860.0f,28.0f,37.0f}, {1010.0f,700.0f,190.0f,30.0f}, {1090.0f,480.0f,160.0f,22.0f}, {960.0f,250.0f,90.0f,14.0f},
+      {860.0f,240.0f,70.0f,13.0f}, {720.0f,60.0f,90.0f,8.0f}, {420.0f,10.0f,150.0f,5.0f}, {160.0f,20.0f,18.0f,4.0f}, {130.0f,-20.0f,19.0f,4.0f}, {0.0f,-20.0f,80.0f,4.0f},
+      {0.0f,0.0f,0.0f,0.0f}, {0.0f,0.0f,0.0f,0.0f}, {0.0f,0.0f,0.0f,0.0f}, {0.0f,0.0f,0.0f,0.0f}, {0.0f,0.0f,0.0f,0.0f}, {0.0f,0.0f,0.0f,0.0f} }
+};
+static const int CORNER_COUNT[5] = { 23, 15, 20, 21, 18 };
+
+/* Slides a wrapped weighted mean over a loop of numbers. */
+static void ease_loop(const float *in, float *out, int n, float sigma) {
+    int r = (int)(sigma * 2.5f) + 1;
+    float w[160];
+    float tot = 0.0f;
+    for (int j = 0; j < r * 2 + 1; j++) {
+        float e = ((float)j - (float)r) / sigma;
+        w[j] = expf(-0.5f * e * e);
+        tot += w[j];
+    }
+    for (int i = 0; i < n; i++) {
+        float s = 0.0f;
+        for (int j = 0; j < r * 2 + 1; j++) {
+            int q = (i + n + j - r) % n;
+            s += in[q] * w[j];
+        }
+        out[i] = s / tot;
+    }
+}
+
+static float loop_length(V3 *p, int n) {
+    float l = 0.0f;
+    for (int i = 0; i < n; i++) l += vlen(vsub(p[(i + 1) % n], p[i]));
+    return l;
+}
+
+/* The outline with its corners rounded, and where along it each corner sits. */
+static int rounded(const float *c, int m, float scale, V3 *out, float *mid) {
+    int on = 0;
+    float run = 0.0f;
+    float nmid = 0.0f;
+    for (int i = 0; i < m; i++) {
+        const float *a = c + ((i + m - 1) % m) * 4;
+        const float *b = c + i * 4;
+        const float *e = c + ((i + 1) % m) * 4;
+        V3 q = v3(b[0] * scale, 0.0f, -b[1] * scale);
+        V3 u = vsub(q, v3(a[0] * scale, 0.0f, -a[1] * scale));
+        V3 w = vsub(v3(e[0] * scale, 0.0f, -e[1] * scale), q);
+        float lu = vlen(u), lw = vlen(w);
+        u = vscale(u, 1.0f / lu);
+        w = vscale(w, 1.0f / lw);
+        V3 side = vleft(u);
+        float turn = atan2f(vdot(w, side), vdot(w, u));
+        float h = tanf(fabsf(turn) * 0.5f);
+        float r = fminf(b[2], fminf(lu, lw) * 0.5f / fmaxf(h, 0.001f));
+        V3 s = vmad(q, u, -r * h);
+        int steps = (int)fmaxf(fabsf(turn) * r / 1.2f, 5.0f);
+        for (int k = 0; k <= steps; k++) {
+            float g = fabsf(turn) * (float)k / (float)steps;
+            V3 x = vmad(vmad(s, u, r * sinf(g)), side, signf(turn) * r * (1.0f - cosf(g)));
+            if (on > 0) run += vlen(vsub(x, out[on - 1]));
+            out[on++] = x;
+            if (k == steps / 2) { mid[(int)nmid] = run; nmid += 1.0f; }
+        }
+    }
+    return on;
+}
+
+static inline V3 track_at(const Track *t, int i) {
+    int k = ((i % t->n) + t->n) % t->n;
+    return vmad(t->p[k], t->nrm[k], t->line[k]);
+}
+static inline V3 track_beside(const Track *t, int i, float lat) {
+    int k = ((i % t->n) + t->n) % t->n;
+    return vmad(t->p[k], t->nrm[k], lat);
+}
+static inline float track_along_line(const Track *t, int i) {
+    int k = ((i % t->n) + t->n) % t->n;
+    float s = (float)k * t->ds;
+    if (s > t->len * 0.5f) s -= t->len;
+    return s;
+}
+static inline float track_heading(const Track *t, int i) {
+    int k = ((i % t->n) + t->n) % t->n;
+    return atan2f(t->d[k].x, t->d[k].z);
+}
+static inline float track_ahead(const Track *t, int a, int b) {
+    float d = (float)(b - a) * t->ds;
+    if (d > t->len * 0.5f) d -= t->len;
+    else if (d < -t->len * 0.5f) d += t->len;
+    return d;
+}
+static inline int track_between(int i, int a, int b) {
+    if (a <= b) return i >= a && i <= b;
+    return i >= a || i <= b;
+}
+static inline V3 track_at_off(const Track *t, int i, float off) {
+    int k = ((i % t->n) + t->n) % t->n;
+    float lim = t->half[k] - 1.05f;
+    return vmad(t->p[k], t->nrm[k], clampf(t->line[k] + off, -lim, lim));
+}
+
+/* Follows the nearest sample from a hint (a car never outruns this). */
+static int track_find(const Track *t, V3 p, int hint) {
+    int n = t->n;
+    int i = ((hint % n) + n) % n;
+    float best = sq(t->p[i].x - p.x) + sq(t->p[i].z - p.z);
+    for (int step = 0; step < 40; step++) {
+        int a = (i + 1) % n;
+        int b = (i + n - 1) % n;
+        float da = sq(t->p[a].x - p.x) + sq(t->p[a].z - p.z);
+        float db = sq(t->p[b].x - p.x) + sq(t->p[b].z - p.z);
+        if (da < best) { i = a; best = da; }
+        else if (db < best) { i = b; best = db; }
+        else break;
+    }
+    return i;
+}
+
+/* Height across the road at `lat` metres left of the centre. */
+static float cross_height(float bank, float half, float kerb, float lat) {
+    float a = fabsf(lat);
+    float s = signf(lat);
+    float e = a - half;
+    if (e <= 0.0f) return bank * lat;
+    float y = bank * s * (half + 7.0f * (1.0f - expf(-e / 7.0f))) - 0.018f * e - 0.02f;
+    if (kerb > 0.02f && e < 1.5f) y = bank * s * a + kerb * 0.062f * smooth(0.0f, 1.1f, e) * smooth(1.5f, 1.35f, e);
+    return y;
+}
+
+typedef struct Ground { float y, lat, grade, bank, crest, half, f; } Ground;
+
+static Ground track_ground(const Track *t, int i, V3 p) {
+    int n = t->n;
+    int a = ((i % n) + n) % n;
+    V3 r = vsub(p, t->p[a]);
+    float along = r.x * t->d[a].x + r.z * t->d[a].z;
+    int b = along >= 0.0f ? (a + 1) % n : (a + n - 1) % n;
+    float f = sat(fabsf(along) / t->ds);
+    float la = r.x * t->nrm[a].x + r.z * t->nrm[a].z;
+    V3 e = vsub(p, t->p[b]);
+    float lat = mix(la, e.x * t->nrm[b].x + e.z * t->nrm[b].z, f);
+    int s = lat >= 0.0f ? 0 : 1;
+    float bank = mix(t->bank[a], t->bank[b], f);
+    float half = mix(t->half[a], t->half[b], f);
+    Ground g;
+    g.y = mix(t->p[a].y, t->p[b].y, f) + cross_height(bank, half, t->kerb[s][a], lat);
+    g.lat = lat;
+    g.grade = mix(t->grade[a], t->grade[b], f);
+    g.bank = bank;
+    g.crest = mix(t->crest[a], t->crest[b], f);
+    g.half = half;
+    g.f = along >= 0.0f ? f : -f;
+    return g;
+}
+
+/* What a tyre at `lat` is rolling on. */
+static int track_surface(const Track *t, int i, float lat) {
+    int a = ((i % t->n) + t->n) % t->n;
+    int s = lat >= 0.0f ? 0 : 1;
+    float e = fabsf(lat) - t->half[a];
+    if (e < 0.05f) return G_ROAD;
+    if (t->kerb[s][a] > 0.15f && e < 1.45f) return G_KERB;
+    if (t->tarmac[s][a] > 0.5f) return G_TARMAC;
+    if (t->gravel[s][a] > 0.5f && e > 3.4f) return G_GRAVEL;
+    return G_GRASS;
+}
+
+/* Bends a stiff wire through the road: coarse steps first, then finer. */
+static void track_solve_line(Track *t) {
+    int n = t->n;
+    for (int i = 0; i < n; i++) t->line[i] = 0.0f;
+    static const int hs[5] = { 24, 12, 6, 3, 1 };
+    static const int rounds[5] = { 900, 420, 260, 160, 60 };
+    for (int level = 0; level < 5; level++) {
+        int h = hs[level];
+        int m = n / h;
+        if (m < 4) continue;
+        for (int rr = 0; rr < rounds[level]; rr++) {
+            for (int a = 0; a < m; a++) {
+                int i = a * h;
+                V3 w = track_at(t, ((a + m - 2) % m) * h);
+                V3 x = track_at(t, ((a + m - 1) % m) * h);
+                V3 y = track_at(t, ((a + 1) % m) * h);
+                V3 z = track_at(t, ((a + 2) % m) * h);
+                V3 bend = v3((4.0f * (x.x + y.x) - w.x - z.x) / 6.0f, 0.0f, (4.0f * (x.z + y.z) - w.z - z.z) / 6.0f);
+                V3 taut = v3((x.x + y.x) * 0.5f, 0.0f, (x.z + y.z) * 0.5f);
+                V3 g = v3(mix(bend.x, taut.x, 0.10f) - t->p[i].x, 0.0f, mix(bend.z, taut.z, 0.10f) - t->p[i].z);
+                float lim = t->half[i] - 1.12f;
+                t->line[i] = clampf(mix(t->line[i], g.x * t->nrm[i].x + g.z * t->nrm[i].z, level == 0 ? 0.9f : 0.8f), -lim, lim);
+            }
+        }
+        for (int a = 0; a < m; a++) {
+            int i = a * h;
+            int e = a + 1 < m ? i + h : n;
+            float l0 = t->line[i];
+            float l1 = t->line[e % n];
+            for (int q = i + 1; q < e; q++) t->line[q] = mix(l0, l1, (float)(q - i) / (float)(e - i));
+        }
+    }
+    ease_loop(t->line, tb_tmp, n, 2.2f);
+    for (int i = 0; i < n; i++) t->line[i] = tb_tmp[i];
+}
+
+/* Speed every metre of the line can carry: cornering first, then braking
+ * backwards and power forwards. */
+static void track_speeds(const Track *t, float grip, float air, float *v) {
+    float df = DOWNFORCE * air;
+    int n = t->n;
+    float mu = TYRE_MU * grip * 0.955f;
+    static float kk[MAX_PTS];
+    for (int i = 0; i < n; i++) {
+        V3 a = track_at(t, i - 4);
+        V3 b = track_at(t, i);
+        V3 c = track_at(t, i + 4);
+        V3 u = vsub(b, a);
+        V3 w = vsub(c, b);
+        kk[i] = wrap_pi(atan2f(w.x, w.z) - atan2f(u.x, u.z)) / ((vlen(u) + vlen(w)) * 0.5f);
+    }
+    ease_loop(kk, tb_tmp, n, 1.8f);
+    for (int i = 0; i < n; i++) kk[i] = tb_tmp[i];
+    for (int i = 0; i < n; i++) {
+        float k = fabsf(kk[i]);
+        float lean = -t->bank[i] * signf(kk[i]);
+        float g = 9.81f * (1.0f + lean / mu);
+        float down = df + t->crest[i];
+        float need = k - mu * down;
+        v[i] = need > 0.0001f ? fminf(sqrtf(mu * g / need), 99.0f) : 99.0f;
+    }
+    for (int pass = 0; pass < 2; pass++) {
+        for (int q = 0; q < n; q++) {
+            int i = n - 1 - q;
+            int j = (i + 1) % n;
+            float b = v[j];
+            float load = 9.81f + df * b * b;
+            float lat = sat(b * b * fabsf(kk[j]) / (mu * load));
+            float a = mu * 0.90f * load * sqrtf(1.0f - lat * lat * 0.94f) + DRAG * b * b + 9.81f * t->grade[i];
+            v[i] = fminf(v[i], sqrtf(b * b + 2.0f * fmaxf(a, 2.0f) * t->ds));
+        }
+    }
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < n; i++) {
+            int j = (i + 1) % n;
+            float b = v[i];
+            float load = 9.81f + df * b * b;
+            float lat = sat(b * b * fabsf(kk[i]) / (mu * load));
+            float push = fminf(POWER / fmaxf(b, 12.0f), mu * 0.56f * load * sqrtf(1.0f - lat * lat * 0.92f));
+            float a = push - DRAG * b * b - 9.81f * t->grade[i];
+            v[j] = fminf(v[j], sqrtf(fmaxf(b * b + 2.0f * a * t->ds, 9.0f)));
+        }
+    }
+}
+
+static void track_solve_speed(Track *t, float grip) {
+    t->base = grip;
+    track_speeds(t, grip, 1.0f, t->v);
+    track_speeds(t, grip, 0.75f, t->slow);
+    t->lap = 0.0f;
+    for (int i = 0; i < t->n; i++) t->lap += t->ds / t->v[i];
+}
+
+/* Numbers the corners and lays out the straights where the rear wing may open. */
+static void track_mark(Track *t) {
+    int n = t->n;
+    t->n_apex = 0;
+    int last = 0;
+    for (int i = 0; i < n; i++) {
+        float k = fabsf(t->k[i]);
+        if (k > 1.0f / 240.0f && (t->n_apex == 0 || i - last > 12)) {
+            int top = 1;
+            for (int j = 0; j < 17; j++) if (fabsf(t->k[(i + n + j - 8) % n]) > k) top = 0;
+            if (top) { t->apex[t->n_apex++] = i; last = i; }
+        }
+    }
+    t->n_drs = 0;
+    int run = 0, from = 0;
+    int base = t->n_apex > 0 ? t->apex[t->n_apex - 1] : 0;
+    for (int q = 0; q <= n; q++) {
+        int i = (base + q) % n;
+        if (fabsf(t->k[i]) < 1.0f / 420.0f && q < n) {
+            if (run == 0) from = i;
+            run++;
+        } else {
+            if ((float)run * t->ds > 430.0f && t->n_drs < 64) {
+                int a = (from + (int)(90.0f / t->ds)) % n;
+                int b = (from + run - (int)(60.0f / t->ds)) % n;
+                t->drs[t->n_drs][0] = a;
+                t->drs[t->n_drs][1] = b;
+                t->n_drs++;
+            }
+            run = 0;
+        }
+    }
+}
+
+/* How far the barriers stand back, what the run-off is made of, and where the kerbs go. */
+static void track_margins(Track *t, Venue ven) {
+    int n = t->n;
+    float ds = t->ds;
+    for (int s = 0; s < 2; s++) {
+        float sg = s == 0 ? 1.0f : -1.0f;
+        for (int i = 0; i < n; i++) { tb_risk[i] = 0.0f; tb_kb[i] = 0.0f; }
+        for (int i = 0; i < n; i++) {
+            float out = -t->k[i] * sg;
+            float e = smooth(1.0f / 420.0f, 1.0f / 70.0f, out);
+            if (e > 0.01f) {
+                int back = (int)(70.0f / ds);
+                int on = (int)(75.0f / ds);
+                for (int j = 0; j < back + on; j++) {
+                    int q = (i + n + j - back) % n;
+                    float w = j < back ? (float)j / (float)back : 1.0f - (float)(j - back) / (float)on;
+                    tb_risk[q] = fmaxf(tb_risk[q], e * smooth(0.0f, 0.7f, w));
+                }
+                for (int j = 0; j < (int)(34.0f / ds); j++) {
+                    float w = 1.0f - (float)j * ds / 34.0f;
+                    tb_kb[(i + j) % n] = fmaxf(tb_kb[(i + j) % n], smooth(1.0f / 380.0f, 1.0f / 150.0f, out) * smooth(0.0f, 0.25f, w));
+                    tb_kb[(i + n - j) % n] = fmaxf(tb_kb[(i + n - j) % n], smooth(1.0f / 260.0f, 1.0f / 110.0f, out) * smooth(0.30f, 0.55f, w));
+                }
+            }
+            float ins = smooth(1.0f / 380.0f, 1.0f / 180.0f, -out);
+            for (int j = 0; j < 5; j++) tb_kb[(i + n + j - 2) % n] = fmaxf(tb_kb[(i + n + j - 2) % n], ins);
+        }
+        for (int i = 0; i < n; i++) {
+            float base = t->half[i];
+            if (ven.street) {
+                tb_wall[i] = base + 1.55f + tb_risk[i] * 5.0f;
+                tb_grav[i] = 0.0f;
+                tb_tar[i] = 1.0f;
+            } else {
+                tb_wall[i] = base + 8.5f + tb_risk[i] * 24.0f;
+                tb_grav[i] = smooth(0.25f, 0.6f, tb_risk[i]);
+                float slow = smooth(1.0f / 60.0f, 1.0f / 32.0f, fabsf(t->k[i]));
+                tb_tar[i] = slow * smooth(0.2f, 0.5f, tb_risk[i]);
+            }
+        }
+        for (int i = 0; i < n; i++) {
+            float lim = 60.0f;
+            for (int j = 0; j < n; j += 2) {
+                float gap = (float)fmin(j > i ? j - i : n + i - j, i > j ? i - j : n + j - i) * ds;
+                if (gap > 45.0f) {
+                    V3 e = vsub(t->p[j], t->p[i]);
+                    float e2 = e.x * e.x + e.z * e.z;
+                    if (e2 < 9000.0f) {
+                        float l = sqrtf(e2);
+                        float c = (e.x * t->nrm[i].x + e.z * t->nrm[i].z) * sg / l;
+                        if (c > 0.25f) lim = fminf(lim, l * 0.5f / c - 1.2f);
+                    }
+                }
+            }
+            float kk = t->k[i] * sg;
+            if (kk > 0.002f) lim = fminf(lim, 0.72f / kk);
+            tb_wall[i] = fmaxf(fminf(tb_wall[i], lim), t->half[i] + 1.25f);
+            if (s == t->pit) {
+                float m = track_along_line(t, i);
+                float e = smooth(-PIT_IN - 85.0f, -PIT_IN - 15.0f, m) * smooth(PIT_OUT + 85.0f, PIT_OUT + 15.0f, m);
+                if (e > 0.0f) {
+                    tb_wall[i] = mix(tb_wall[i], t->half[i] + PIT_FRONT, e);
+                    tb_tar[i] = 1.0f;
+                    tb_grav[i] = 0.0f;
+                    tb_kb[i] *= 1.0f - smooth(0.0f, 0.2f, e);
+                }
+            }
+        }
+        for (int i = 0; i < n; i++) {
+            float b = tb_wall[i];
+            for (int j = 0; j < 9; j++) b = fminf(b, tb_wall[(i + n + j - 4) % n] + 0.4f);
+            tb_tight[i] = b;
+        }
+        ease_loop(tb_tight, t->wall[s], n, 2.5f);
+        ease_loop(tb_grav, t->gravel[s], n, 5.0f);
+        ease_loop(tb_tar, t->tarmac[s], n, 5.0f);
+        ease_loop(tb_kb, t->kerb[s], n, 1.2f);
+    }
+}
+
+
+/* Corner heights mixed from one corner to the next and eased along the loop. */
+static void build_heights(int id, int m, int n, float ds, float total) {
+    const float *corn = &CORNERS[id][0][0];
+    for (int i = 0; i < n; i++) {
+        float s = (float)i * ds;
+        int j = m - 1;
+        int q = 0;
+        while (q < m) {
+            if (g_mid[q] <= s) j = q;
+            q++;
+        }
+        if (s < g_mid[0]) j = m - 1;
+        int e = j + 1;
+        if (e >= m) e = 0;
+        float a = g_mid[j];
+        float b = g_mid[e];
+        float x = s;
+        if (e == 0) b += total;
+        if (s < a) x = s + total;
+        float f = sat((x - a) / (b - a));
+        float fa = corn[j * 4 + 3];
+        float fb = corn[e * 4 + 3];
+        float w = f * f * (3.0f - 2.0f * f) * 0.55f + f * 0.45f;
+        tb_hs[i] = mix(fa, fb, w);
+    }
+    ease_loop(tb_hs, tb_tmp, n, 14.0f);
+    for (int i = 0; i < n; i++) tb_hs[i] = tb_tmp[i];
+}
+
+static void track_build(Track *t, int id) {
+    Venue ven = venue_of(id);
+    int m = CORNER_COUNT[id];
+    float scale = 1.0f;
+    for (int it = 0; it < 4; it++) {
+        int rn = rounded(&CORNERS[id][0][0], m, scale, g_raw, g_mid);
+        scale *= ven.want / loop_length(g_raw, rn);
+    }
+    int rn = rounded(&CORNERS[id][0][0], m, scale, g_raw, g_mid);
+    float total = loop_length(g_raw, rn);
+    int n = (int)(total / 2.5f);
+    float ds = total / (float)n;
+    t->id = id;
+    t->pit = (id == 2) ? 0 : 1;   /* Obsidian Bay's pits are on the left */
+    t->len = total;
+    t->ds = ds;
+    t->n = n;
+
+    /* Even spacing, then a light smoothing that turns arcs into easing curves. */
+    int seg = 0;
+    float at = 0.0f;
+    for (int i = 0; i < n; i++) {
+        float want = (float)i * ds;
+        float l = vlen(vsub(g_raw[(seg + 1) % rn], g_raw[seg]));
+        while (at + l < want && seg + 1 < rn) {
+            at += l;
+            seg++;
+            l = vlen(vsub(g_raw[(seg + 1) % rn], g_raw[seg]));
+        }
+        float f = l > 0.0001f ? sat((want - at) / l) : 0.0f;
+        V3 q = vlerp(g_raw[seg], g_raw[(seg + 1) % rn], f);
+        tb_xs[i] = q.x;
+        tb_zs[i] = q.z;
+    }
+    ease_loop(tb_xs, tb_tmp, n, 2.4f);
+    for (int i = 0; i < n; i++) tb_xs[i] = tb_tmp[i];
+    ease_loop(tb_zs, tb_tmp, n, 2.4f);
+    for (int i = 0; i < n; i++) tb_zs[i] = tb_tmp[i];
+
+    /* Heights ease from corner to corner. */
+    build_heights(id, m, n, ds, total);
+
+    /* Roll the loop so that it begins at the start line. */
+    int k0 = 0;
+    float bd = 1.0e12f;
+    for (int i = 0; i < n; i++) {
+        float e = sq(tb_xs[i] - ven.sx * scale) + sq(tb_zs[i] + ven.sy * scale);
+        if (e < bd) { bd = e; k0 = i; }
+    }
+    for (int i = 0; i < n; i++) {
+        int j = (i + k0) % n;
+        t->p[i] = v3(tb_xs[j], tb_hs[j], tb_zs[j]);
+    }
+    for (int i = 0; i < n; i++) {
+        V3 a = t->p[(i + n - 1) % n];
+        V3 b = t->p[(i + 1) % n];
+        V3 e = vsub(b, a);
+        V3 u = vnorm(v3(e.x, 0.0f, e.z));
+        t->d[i] = u;
+        t->nrm[i] = vleft(u);
+        t->grade[i] = e.y / (2.0f * ds);
+    }
+    for (int i = 0; i < n; i++) {
+        V3 a = t->d[(i + n - 2) % n];
+        V3 b = t->d[(i + 2) % n];
+        tb_tmp[i] = atan2f(vdot(b, vleft(a)), vdot(b, a)) / (4.0f * ds);
+    }
+    ease_loop(tb_tmp, t->k, n, 1.6f);
+    for (int i = 0; i < n; i++) tb_tmp2[i] = (t->grade[(i + 3) % n] - t->grade[(i + n - 3) % n]) / (6.0f * ds);
+    ease_loop(tb_tmp2, t->crest, n, 5.0f);
+    for (int i = 0; i < n; i++) tb_tmp[i] = -clampf(t->k[i] * (ven.street ? 0.9f : 3.2f), -0.055f, 0.055f);
+    ease_loop(tb_tmp, t->bank, n, 7.0f);
+    for (int i = 0; i < n; i++) {
+        float s = fminf((float)i, (float)(n - i)) * ds;
+        tb_tmp[i] = ven.half + 1.1f * smooth(330.0f, 200.0f, s)
+                    - (ven.street ? 0.5f : 0.0f) * smooth(1.0f / 60.0f, 1.0f / 25.0f, fabsf(t->k[i]))
+                    + (ven.street ? 1.8f : 0.0f) * smooth(1.0f / 30.0f, 1.0f / 16.0f, fabsf(t->k[i]));
+    }
+    ease_loop(tb_tmp, t->half, n, 6.0f);
+    track_margins(t, ven);
+    track_solve_line(t);
+    track_solve_speed(t, 1.0f);
+    track_mark(t);
+
+    /* Bounds and centre for the minimap, stock cameras and scenery. */
+    t->minx = 1.0e12f; t->maxx = -1.0e12f; t->minz = 1.0e12f; t->maxz = -1.0e12f;
+    for (int i = 0; i < n; i++) {
+        if (t->p[i].x < t->minx) t->minx = t->p[i].x;
+        if (t->p[i].x > t->maxx) t->maxx = t->p[i].x;
+        if (t->p[i].z < t->minz) t->minz = t->p[i].z;
+        if (t->p[i].z > t->maxz) t->maxz = t->p[i].z;
+    }
+    t->cx = (t->minx + t->maxx) * 0.5f;
+    t->cz = (t->minz + t->maxz) * 0.5f;
+}
+
+#endif
