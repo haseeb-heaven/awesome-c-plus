@@ -1,0 +1,667 @@
+/* sewing-pattern — cloth constraint solver + pattern layout
+ * Structure-of-Arrays cloth in a fixed arena, fixed-timestep simulation,
+ * pattern export to SVG/JSON.
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+#include <math.h>
+#include <time.h>
+
+#define SEW_ARENA_BYTES (2u * 1024u * 1024u)
+#define SEW_MAX_COLS 40
+#define SEW_MAX_ROWS 28
+#define SEW_MAX_PARTICLES (SEW_MAX_COLS * SEW_MAX_ROWS)
+#define SEW_MAX_CONSTRAINTS (SEW_MAX_PARTICLES * 3)
+#define SEW_FIXED_DT (1.0f / 60.0f)
+#define SEW_GRAVITY 900.0f
+#define SEW_DAMPING 0.985f
+#define SEW_DEFAULT_ITERS 8
+#define SEW_HANDLES 3
+
+typedef struct {
+    /* particle SoA */
+    float *px;
+    float *py;
+    float *ox;
+    float *oy;
+    float *pinx;
+    float *piny;
+    uint8_t *pinned;
+    /* constraint SoA */
+    int *ca;
+    int *cb;
+    float *crest;
+    float *cstiff;
+    int n;
+    int nc;
+    int cols;
+    int rows;
+    float spacing;
+    float margin;
+    float floor_y;
+    int *handles;
+    int nhandles;
+    int iterations;
+    float wind_base;
+    float wind;
+    float time;
+    int paused;
+    long steps;
+    double acc;
+    /* fixed arena */
+    unsigned char *arena;
+    size_t arena_used;
+    size_t arena_cap;
+} Cloth;
+
+static Cloth g_cloth;
+
+static void *sew_alloc(Cloth *c, size_t bytes) {
+    size_t need = (bytes + 7u) & ~(size_t)7u;
+    if (c->arena_used + need > c->arena_cap) return NULL;
+    unsigned char *p = c->arena + c->arena_used;
+    c->arena_used += need;
+    memset(p, 0, need);
+    return p;
+}
+
+static void sew_free_arena(Cloth *c) {
+    if (c->arena != NULL) free(c->arena);
+    c->arena = NULL;
+    c->arena_cap = 0;
+    c->arena_used = 0;
+}
+
+static int sew_init_arena(Cloth *c) {
+    sew_free_arena(c);
+    c->arena = (unsigned char *)malloc(SEW_ARENA_BYTES);
+    if (c->arena == NULL) return 0;
+    c->arena_cap = SEW_ARENA_BYTES;
+    c->arena_used = 0;
+    return 1;
+}
+
+static int sew_add_constraint(Cloth *c, int a, int b, float stiff) {
+    if (c->nc >= SEW_MAX_CONSTRAINTS) return 0;
+    float dx = c->px[b] - c->px[a];
+    float dy = c->py[b] - c->py[a];
+    float rest = sqrtf(dx * dx + dy * dy);
+    int k = c->nc;
+    c->ca[k] = a;
+    c->cb[k] = b;
+    c->crest[k] = rest;
+    c->cstiff[k] = stiff;
+    c->nc++;
+    return 1;
+}
+
+/* Build a cols x rows cloth pattern in the fixed arena. */
+int sew_init(Cloth *c, int cols, int rows, float spacing, int iterations) {
+    if (cols < 2 || rows < 2 || cols > SEW_MAX_COLS || rows > SEW_MAX_ROWS) return 0;
+    if (!sew_init_arena(c)) return 0;
+    int n = cols * rows;
+    c->cols = cols;
+    c->rows = rows;
+    c->spacing = spacing;
+    c->n = n;
+    c->nc = 0;
+    c->iterations = iterations > 0 ? iterations : SEW_DEFAULT_ITERS;
+    c->wind_base = 35.0f;
+    c->wind = 0.0f;
+    c->time = 0.0f;
+    c->paused = 0;
+    c->steps = 0;
+    c->acc = 0.0;
+    c->px = (float *)sew_alloc(c, sizeof(float) * (size_t)n);
+    c->py = (float *)sew_alloc(c, sizeof(float) * (size_t)n);
+    c->ox = (float *)sew_alloc(c, sizeof(float) * (size_t)n);
+    c->oy = (float *)sew_alloc(c, sizeof(float) * (size_t)n);
+    c->pinx = (float *)sew_alloc(c, sizeof(float) * (size_t)n);
+    c->piny = (float *)sew_alloc(c, sizeof(float) * (size_t)n);
+    c->pinned = (uint8_t *)sew_alloc(c, sizeof(uint8_t) * (size_t)n);
+    c->ca = (int *)sew_alloc(c, sizeof(int) * SEW_MAX_CONSTRAINTS);
+    c->cb = (int *)sew_alloc(c, sizeof(int) * SEW_MAX_CONSTRAINTS);
+    c->crest = (float *)sew_alloc(c, sizeof(float) * SEW_MAX_CONSTRAINTS);
+    c->cstiff = (float *)sew_alloc(c, sizeof(float) * SEW_MAX_CONSTRAINTS);
+    c->handles = (int *)sew_alloc(c, sizeof(int) * SEW_HANDLES);
+    if (c->px == NULL || c->py == NULL || c->ox == NULL || c->oy == NULL || c->pinx == NULL ||
+        c->piny == NULL || c->pinned == NULL || c->ca == NULL || c->cb == NULL || c->crest == NULL ||
+        c->cstiff == NULL || c->handles == NULL) {
+        return 0;
+    }
+    c->margin = 40.0f;
+    for (int r = 0; r < rows; r++) {
+        for (int col = 0; col < cols; col++) {
+            int i = r * cols + col;
+            c->px[i] = c->margin + (float)col * spacing;
+            c->py[i] = c->margin + (float)r * spacing;
+            c->ox[i] = c->px[i];
+            c->oy[i] = c->py[i];
+            c->pinx[i] = c->px[i];
+            c->piny[i] = c->py[i];
+            c->pinned[i] = 0;
+        }
+    }
+    /* draggable control points: top-left, top-middle, top-right */
+    int mid = cols / 2;
+    c->handles[0] = 0;
+    c->handles[1] = mid;
+    c->handles[2] = cols - 1;
+    c->nhandles = SEW_HANDLES;
+    for (int h = 0; h < c->nhandles; h++) {
+        int idx = c->handles[h];
+        c->pinned[idx] = 1;
+        c->pinx[idx] = c->px[idx];
+        c->piny[idx] = c->py[idx];
+    }
+    c->floor_y = c->margin + (float)(rows - 1) * spacing + 96.0f;
+    /* structural constraints: horizontal + vertical */
+    for (int cr = 0; cr < rows; cr++) {
+        for (int ccol = 0; ccol < cols; ccol++) {
+            int ci = cr * cols + ccol;
+            if (ccol + 1 < cols) sew_add_constraint(c, ci, ci + 1, 0.92f);
+            if (cr + 1 < rows) sew_add_constraint(c, ci, ci + cols, 0.92f);
+        }
+    }
+    /* shear constraints (diagonals) for a more fabric-like response */
+    for (int sr = 0; sr + 1 < rows; sr++) {
+        for (int scol = 0; scol + 1 < cols; scol++) {
+            int si = sr * cols + scol;
+            sew_add_constraint(c, si, si + cols + 1, 0.35f);
+            sew_add_constraint(c, si + 1, si + cols, 0.35f);
+        }
+    }
+    return 1;
+}
+
+/* One fixed-timestep simulation step (integration + constraint relaxation). */
+void sew_step(Cloth *c, float dt) {
+    if (c->paused || c->n <= 0) return;
+    float gust = c->wind;
+    float base = c->wind_base * (0.65f + 0.35f * sinf(c->time * 1.7f));
+    float ax_base = base + gust;
+    float dt2 = dt * dt;
+    for (int i = 0; i < c->n; i++) {
+        if (c->pinned[i]) {
+            c->px[i] = c->pinx[i];
+            c->py[i] = c->piny[i];
+            c->ox[i] = c->px[i];
+            c->oy[i] = c->py[i];
+            continue;
+        }
+        float ax = ax_base * (0.6f + 0.4f * sinf(c->time * 3.1f + (float)i * 0.11f));
+        float vx = (c->px[i] - c->ox[i]) * SEW_DAMPING;
+        float vy = (c->py[i] - c->oy[i]) * SEW_DAMPING;
+        c->ox[i] = c->px[i];
+        c->oy[i] = c->py[i];
+        c->px[i] += vx + ax * dt2;
+        c->py[i] += vy + SEW_GRAVITY * dt2;
+    }
+    for (int it = 0; it < c->iterations; it++) {
+        for (int k = 0; k < c->nc; k++) {
+            int a = c->ca[k];
+            int b = c->cb[k];
+            float px_a = c->px[a];
+            float py_a = c->py[a];
+            float px_b = c->px[b];
+            float py_b = c->py[b];
+            float dx = px_b - px_a;
+            float dy = py_b - py_a;
+            float d2 = dx * dx + dy * dy;
+            float d = sqrtf(d2);
+            if (d < 1e-6f) continue;
+            float rest = c->crest[k];
+            float diff = (d - rest) / d * c->cstiff[k];
+            float wa = c->pinned[a] ? 0.0f : 1.0f;
+            float wb = c->pinned[b] ? 0.0f : 1.0f;
+            float wsum = wa + wb;
+            if (wsum <= 0.0f) continue;
+            float ka = diff * (wa / wsum);
+            float kb = diff * (wb / wsum);
+            if (wa > 0.0f) {
+                c->px[a] += dx * ka;
+                c->py[a] += dy * ka;
+            }
+            if (wb > 0.0f) {
+                c->px[b] -= dx * kb;
+                c->py[b] -= dy * kb;
+            }
+        }
+        /* floor collision: clamp y and add a little friction */
+        for (int i = 0; i < c->n; i++) {
+            if (c->pinned[i]) continue;
+            if (c->py[i] > c->floor_y) {
+                c->py[i] = c->floor_y;
+                c->ox[i] = c->px[i] + (c->ox[i] - c->px[i]) * 0.55f;
+            }
+        }
+    }
+    c->time += dt;
+    c->steps++;
+    if (c->wind > 0.0f) {
+        c->wind *= 0.94f;
+        if (c->wind < 0.5f) c->wind = 0.0f;
+    }
+}
+
+/* Advance by a real frame time using a fixed 1/60 s timestep accumulator. */
+int sew_advance(Cloth *c, double frame_dt) {
+    if (frame_dt > 0.1) frame_dt = 0.1;
+    c->acc += frame_dt;
+    int steps = 0;
+    double fixed = 1.0 / 60.0;
+    while (c->acc + 1e-9 >= fixed && steps < 6) {
+        sew_step(c, SEW_FIXED_DT);
+        c->acc -= fixed;
+        steps++;
+    }
+    if (steps == 6) c->acc = 0.0;
+    return steps;
+}
+
+void sew_stats(const Cloth *c, float *max_stretch, float *avg_stretch, float *energy, uint64_t *checksum) {
+    float mx = 0.0f;
+    double sum_dev = 0.0;
+    int counted = 0;
+    for (int k = 0; k < c->nc; k++) {
+        int a = c->ca[k];
+        int b = c->cb[k];
+        float dx = c->px[b] - c->px[a];
+        float dy = c->py[b] - c->py[a];
+        float d = sqrtf(dx * dx + dy * dy);
+        float rest = c->crest[k];
+        if (rest < 1e-4f) continue;
+        float ratio = d / rest;
+        if (ratio > mx) mx = ratio;
+        sum_dev += fabs((double)ratio - 1.0);
+        counted++;
+    }
+    if (max_stretch != NULL) *max_stretch = mx;
+    if (avg_stretch != NULL) *avg_stretch = counted > 0 ? (float)(sum_dev / (double)counted) : 0.0f;
+    double e = 0.0;
+    uint64_t h = 1469598103934665603ULL;
+    for (int i = 0; i < c->n; i++) {
+        float vx = c->px[i] - c->ox[i];
+        float vy = c->py[i] - c->oy[i];
+        e += 0.5 * ((double)vx * (double)vx + (double)vy * (double)vy);
+        int64_t qx = (int64_t)llround((double)c->px[i] * 1000.0);
+        int64_t qy = (int64_t)llround((double)c->py[i] * 1000.0);
+        h ^= (uint64_t)qx;
+        h *= 1099511628211ULL;
+        h ^= (uint64_t)qy;
+        h *= 1099511628211ULL;
+    }
+    if (energy != NULL) *energy = (float)(e / (double)(c->n > 0 ? c->n : 1));
+    if (checksum != NULL) *checksum = h;
+}
+
+void sew_move_handle(Cloth *c, int handle, float x, float y) {
+    if (handle < 0 || handle >= c->nhandles) return;
+    int idx = c->handles[handle];
+    c->pinx[idx] = x;
+    c->piny[idx] = y;
+    c->px[idx] = x;
+    c->py[idx] = y;
+    c->ox[idx] = x;
+    c->oy[idx] = y;
+}
+
+void sew_handle_pos(const Cloth *c, int handle, float *x, float *y) {
+    if (handle < 0 || handle >= c->nhandles) {
+        if (x != NULL) *x = 0.0f;
+        if (y != NULL) *y = 0.0f;
+        return;
+    }
+    int idx = c->handles[handle];
+    if (x != NULL) *x = c->pinx[idx];
+    if (y != NULL) *y = c->piny[idx];
+}
+
+void sew_gust(Cloth *c) {
+    c->wind = 520.0f;
+}
+
+void sew_reset(Cloth *c) {
+    int cols = c->cols;
+    int rows = c->rows;
+    float sp = c->spacing;
+    int it = c->iterations;
+    sew_init(c, cols, rows, sp, it);
+}
+
+/* ---------- pattern export ---------- */
+
+static int sew_export_svg(const Cloth *c, const char *path) {
+    FILE *f = fopen(path, "wb");
+    if (f == NULL) return 0;
+    float w = c->margin * 2.0f + (float)(c->cols - 1) * c->spacing;
+    float h = c->floor_y + 40.0f;
+    fprintf(f, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    fprintf(f, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"%.0f\" height=\"%.0f\" viewBox=\"0 0 %.0f %.0f\">\n",
+            w, h, w, h);
+    fprintf(f, "  <title>sewing-pattern %dx%d mesh (step %ld)</title>\n", c->cols, c->rows, c->steps);
+    fprintf(f, "  <defs><linearGradient id=\"fabric\" x1=\"0\" y1=\"0\" x2=\"1\" y2=\"1\">"
+               "<stop offset=\"0\" stop-color=\"#f2a65a\"/><stop offset=\"1\" stop-color=\"#c8553d\"/></linearGradient></defs>\n");
+    fprintf(f, "  <rect x=\"0\" y=\"0\" width=\"%.0f\" height=\"%.0f\" fill=\"#1b1f2a\"/>\n", w, h);
+    fprintf(f, "  <line x1=\"0\" y1=\"%.1f\" x2=\"%.0f\" y2=\"%.1f\" stroke=\"#3a4256\" stroke-width=\"1\" stroke-dasharray=\"6 6\"/>\n",
+            c->floor_y, w, c->floor_y);
+    fprintf(f, "  <g fill=\"none\" stroke=\"url(#fabric)\" stroke-linecap=\"round\">\n");
+    for (int r = 0; r < c->rows; r++) {
+        fprintf(f, "    <polyline stroke-width=\"%.1f\" points=\"", 2.2 - 0.07 * (float)r);
+        for (int col = 0; col < c->cols; col++) {
+            int i = r * c->cols + col;
+            fprintf(f, "%.1f,%.1f ", c->px[i], c->py[i]);
+        }
+        fprintf(f, "\"/>\n");
+    }
+    for (int col = 0; col < c->cols; col++) {
+        fprintf(f, "    <polyline stroke-width=\"1.2\" stroke-opacity=\"0.75\" points=\"");
+        for (int r = 0; r < c->rows; r++) {
+            int i = r * c->cols + col;
+            fprintf(f, "%.1f,%.1f ", c->px[i], c->py[i]);
+        }
+        fprintf(f, "\"/>\n");
+    }
+    fprintf(f, "  </g>\n");
+    for (int hnd = 0; hnd < c->nhandles; hnd++) {
+        float x = 0.0f;
+        float y = 0.0f;
+        sew_handle_pos(c, hnd, &x, &y);
+        fprintf(f, "  <circle cx=\"%.1f\" cy=\"%.1f\" r=\"9\" fill=\"#ffd166\" stroke=\"#7a3b1d\" stroke-width=\"2\"/>\n", x, y);
+    }
+    fprintf(f, "  <text x=\"16\" y=\"24\" fill=\"#e9e4d8\" font-family=\"Helvetica, Arial, sans-serif\" font-size=\"14\">"
+               "sewing-pattern %dx%d · step %ld</text>\n", c->cols, c->rows, c->steps);
+    fprintf(f, "</svg>\n");
+    fclose(f);
+    return 1;
+}
+
+static int sew_export_json(const Cloth *c, const char *path) {
+    FILE *f = fopen(path, "wb");
+    if (f == NULL) return 0;
+    float max_stretch = 0.0f, avg_stretch = 0.0f, energy = 0.0f;
+    uint64_t checksum = 0;
+    sew_stats(c, &max_stretch, &avg_stretch, &energy, &checksum);
+    fprintf(f, "{\n");
+    fprintf(f, "  \"meta\": {\"cols\": %d, \"rows\": %d, \"spacing\": %.3f, \"steps\": %ld, \"dt\": %.6f, "
+               "\"iterations\": %d, \"max_stretch\": %.6f, \"avg_stretch\": %.6f, \"energy\": %.6f, \"checksum\": \"%llu\"},\n",
+            c->cols, c->rows, c->spacing, c->steps, (double)SEW_FIXED_DT, c->iterations,
+            max_stretch, avg_stretch, energy, (unsigned long long)checksum);
+    fprintf(f, "  \"handles\": [");
+    for (int hnd = 0; hnd < c->nhandles; hnd++) {
+        float x = 0.0f;
+        float y = 0.0f;
+        sew_handle_pos(c, hnd, &x, &y);
+        fprintf(f, "%s{\"particle\": %d, \"x\": %.3f, \"y\": %.3f}", hnd > 0 ? ", " : "", c->handles[hnd], x, y);
+    }
+    fprintf(f, "],\n");
+    fprintf(f, "  \"particles\": [\n");
+    for (int i = 0; i < c->n; i++) {
+        fprintf(f, "    [%.3f, %.3f, %d]%s\n", c->px[i], c->py[i], c->pinned[i] ? 1 : 0, i + 1 < c->n ? "," : "");
+    }
+    fprintf(f, "  ],\n");
+    fprintf(f, "  \"constraints\": [\n");
+    for (int k = 0; k < c->nc; k++) {
+        fprintf(f, "    [%d, %d, %.3f, %.3f]%s\n", c->ca[k], c->cb[k], c->crest[k], c->cstiff[k], k + 1 < c->nc ? "," : "");
+    }
+    fprintf(f, "  ]\n}\n");
+    fclose(f);
+    return 1;
+}
+
+/* ---------- GUI bridge ---------- */
+
+int sew_gui_particle_count(void) { return g_cloth.n; }
+int sew_gui_constraint_count(void) { return g_cloth.nc; }
+int sew_gui_cols(void) { return g_cloth.cols; }
+int sew_gui_rows(void) { return g_cloth.rows; }
+int sew_gui_handle_count(void) { return g_cloth.nhandles; }
+float sew_gui_px(int i) { return (i >= 0 && i < g_cloth.n) ? g_cloth.px[i] : 0.0f; }
+float sew_gui_py(int i) { return (i >= 0 && i < g_cloth.n) ? g_cloth.py[i] : 0.0f; }
+int sew_gui_ca(int k) { return (k >= 0 && k < g_cloth.nc) ? g_cloth.ca[k] : 0; }
+int sew_gui_cb(int k) { return (k >= 0 && k < g_cloth.nc) ? g_cloth.cb[k] : 0; }
+void sew_gui_handle(int h, float *x, float *y) { sew_handle_pos(&g_cloth, h, x, y); }
+void sew_gui_move_handle(int h, float x, float y) { sew_move_handle(&g_cloth, h, x, y); }
+int sew_gui_steps(void) { return (int)g_cloth.steps; }
+int sew_gui_paused(void) { return g_cloth.paused; }
+float sew_gui_floor(void) { return g_cloth.floor_y; }
+float sew_gui_scene_w(void) { return g_cloth.margin * 2.0f + (float)(g_cloth.cols - 1) * g_cloth.spacing; }
+float sew_gui_scene_h(void) { return g_cloth.floor_y + 40.0f; }
+void sew_gui_toggle_pause(void) { g_cloth.paused = !g_cloth.paused; }
+void sew_gui_gust(void) { sew_gust(&g_cloth); }
+void sew_gui_reset(void) { sew_reset(&g_cloth); }
+int sew_gui_step_advance(double dt) { return sew_advance(&g_cloth, dt); }
+int sew_gui_export(const char *dir) {
+    char svg_path[1024];
+    char json_path[1024];
+    snprintf(svg_path, sizeof(svg_path), "%s/sewing-pattern.svg", dir);
+    snprintf(json_path, sizeof(json_path), "%s/sewing-pattern.json", dir);
+    int a = sew_export_svg(&g_cloth, svg_path);
+    int b = sew_export_json(&g_cloth, json_path);
+    return a && b;
+}
+
+/* ---------- selftest ---------- */
+
+static int sew_selftest(void) {
+    int pass = 0;
+    int total = 0;
+    memset(&g_cloth, 0, sizeof(g_cloth));
+    total++;
+    int ok = sew_init(&g_cloth, 24, 16, 28.0f, 8);
+    size_t arena_after_init = g_cloth.arena_used;
+    int expect_nc = (24 - 1) * 16 + 24 * (16 - 1) + 2 * (24 - 1) * (16 - 1);
+    if (ok && g_cloth.n == 384 && g_cloth.nc == expect_nc && g_cloth.nhandles == 3 && arena_after_init < SEW_ARENA_BYTES) pass++;
+    else printf("FAIL: init n=%d nc=%d used=%zu\n", g_cloth.n, g_cloth.nc, arena_after_init);
+
+    float mx = 0.0f, avg = 0.0f, en = 0.0f;
+    uint64_t ck1 = 0, ck2 = 0;
+    sew_stats(&g_cloth, &mx, &avg, &en, &ck1);
+    total++;
+    if (fabsf(mx - 1.0f) < 0.005f && en == 0.0f) pass++;
+    else printf("FAIL: initial stats max=%.4f energy=%.4f\n", mx, en);
+
+    for (int i = 0; i < 240; i++) sew_step(&g_cloth, SEW_FIXED_DT);
+    sew_stats(&g_cloth, &mx, &avg, &en, &ck2);
+    total++;
+    if (mx < 1.15f && mx > 1.0f && avg < 0.08f && ck2 != ck1) pass++;
+    else printf("FAIL: settled stats max=%.4f avg=%.4f\n", mx, avg);
+
+    total++;
+    if (g_cloth.arena_used == arena_after_init) pass++;
+    else printf("FAIL: arena grew during steps\n");
+
+    total++;
+    float hx = 0.0f, hy = 0.0f;
+    sew_handle_pos(&g_cloth, 1, &hx, &hy);
+    sew_move_handle(&g_cloth, 1, hx, hy + 140.0f);
+    sew_step(&g_cloth, SEW_FIXED_DT);
+    sew_stats(&g_cloth, &mx, &avg, &en, &ck1);
+    int stretched = mx > 1.15f;
+    sew_move_handle(&g_cloth, 1, hx, hy);
+    for (int s1 = 0; s1 < 400; s1++) sew_step(&g_cloth, SEW_FIXED_DT);
+    sew_stats(&g_cloth, &mx, &avg, &en, &ck2);
+    if (stretched && mx < 1.30f) pass++;
+    else printf("FAIL: drag stretch reacted=%d settled_max=%.4f\n", stretched, mx);
+
+    total++;
+    float px = g_cloth.px[g_cloth.handles[1]];
+    float py = g_cloth.py[g_cloth.handles[1]];
+    if (fabsf(px - hx) < 0.01f && fabsf(py - hy) < 0.01f) pass++;
+    else printf("FAIL: pinned handle moved to %.2f,%.2f\n", px, py);
+
+    /* determinism: same init + same steps -> identical checksum */
+    total++;
+    memset(&g_cloth, 0, sizeof(g_cloth));
+    sew_init(&g_cloth, 24, 16, 28.0f, 8);
+    g_cloth.wind_base = 0.0f;
+    for (int s2 = 0; s2 < 120; s2++) sew_step(&g_cloth, SEW_FIXED_DT);
+    sew_stats(&g_cloth, &mx, &avg, &en, &ck1);
+    uint64_t first = ck1;
+    memset(&g_cloth, 0, sizeof(g_cloth));
+    sew_init(&g_cloth, 24, 16, 28.0f, 8);
+    g_cloth.wind_base = 0.0f;
+    for (int s3 = 0; s3 < 120; s3++) sew_step(&g_cloth, SEW_FIXED_DT);
+    sew_stats(&g_cloth, &mx, &avg, &en, &ck2);
+    if (first == ck2 && first != 0) pass++;
+    else printf("FAIL: determinism %llu vs %llu\n", (unsigned long long)first, (unsigned long long)ck2);
+
+    /* energy decays once the cloth is at rest under gravity only */
+    total++;
+    float e_early = 0.0f, e_late = 0.0f;
+    for (int s4 = 0; s4 < 300; s4++) sew_step(&g_cloth, SEW_FIXED_DT);
+    sew_stats(&g_cloth, &mx, &avg, &e_early, &ck1);
+    for (int s5 = 0; s5 < 600; s5++) sew_step(&g_cloth, SEW_FIXED_DT);
+    sew_stats(&g_cloth, &mx, &avg, &e_late, &ck2);
+    if (e_late <= e_early + 1e-6f) pass++;
+    else printf("FAIL: energy grew %.6f -> %.6f\n", e_early, e_late);
+
+    total++;
+    const char *svg = "/tmp/sew_selftest.svg";
+    const char *json = "/tmp/sew_selftest.json";
+    int a = sew_export_svg(&g_cloth, svg);
+    int b = sew_export_json(&g_cloth, json);
+    FILE *f = fopen(json, "rb");
+    long jsz = 0;
+    if (f != NULL) {
+        fseek(f, 0, SEEK_END);
+        jsz = ftell(f);
+        fclose(f);
+    }
+    f = fopen(svg, "rb");
+    char head[256];
+    size_t got = 0;
+    if (f != NULL) {
+        got = fread(head, 1, sizeof(head) - 1, f);
+        head[got] = '\0';
+        fclose(f);
+    }
+    if (a && b && jsz > 5000 && strstr(head, "<svg") != NULL) pass++;
+    else printf("FAIL: export svg=%d json=%d size=%ld\n", a, b, jsz);
+    remove(svg);
+    remove(json);
+
+    total++;
+    int fixed = sew_advance(&g_cloth, 1.0 / 30.0) == 2;
+    if (fixed) pass++;
+    else printf("FAIL: fixed timestep accumulator for 30 fps frame\n");
+
+    printf("sewing-pattern selftest: %d/%d checks, particles=%d constraints=%d arena_used=%zu/%u\n",
+           pass, total, g_cloth.n, g_cloth.nc, g_cloth.arena_used, SEW_ARENA_BYTES);
+    sew_free_arena(&g_cloth);
+    if (pass == total) {
+        printf("SELFTEST PASS %d/%d\n", pass, total);
+        return 0;
+    }
+    printf("SELFTEST FAIL %d/%d\n", pass, total);
+    return 1;
+}
+
+extern int sew_run_gui(int cols, int rows, int steps_before_show);
+
+int main(int argc, char **argv) {
+    int steps = -1;
+    int bench = 0;
+    int cols = 24;
+    int rows = 16;
+    const char *svg_path = NULL;
+    const char *json_path = NULL;
+    int iterations = 8;
+    int warm = 0;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--selftest") == 0) {
+            return sew_selftest();
+        } else if (strcmp(argv[i], "--steps") == 0 && i + 1 < argc) {
+            steps = atoi(argv[i + 1]);
+            i++;
+        } else if (strcmp(argv[i], "--bench") == 0) {
+            bench = 1;
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                steps = atoi(argv[i + 1]);
+                i++;
+            }
+        } else if (strcmp(argv[i], "--export-svg") == 0 && i + 1 < argc) {
+            svg_path = argv[i + 1];
+            i++;
+        } else if (strcmp(argv[i], "--export-json") == 0 && i + 1 < argc) {
+            json_path = argv[i + 1];
+            i++;
+        } else if (strcmp(argv[i], "--cols") == 0 && i + 1 < argc) {
+            cols = atoi(argv[i + 1]);
+            i++;
+        } else if (strcmp(argv[i], "--rows") == 0 && i + 1 < argc) {
+            rows = atoi(argv[i + 1]);
+            i++;
+        } else if (strcmp(argv[i], "--iterations") == 0 && i + 1 < argc) {
+            iterations = atoi(argv[i + 1]);
+            i++;
+        } else if (strcmp(argv[i], "--warm") == 0 && i + 1 < argc) {
+            warm = atoi(argv[i + 1]);
+            i++;
+        } else if (strcmp(argv[i], "--version") == 0) {
+            printf("sewing-pattern 1.0.0 (C+ cloth solver)\n");
+            return 0;
+        } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+            printf("usage: sewing-pattern                      open the simulator window\n");
+            printf("       sewing-pattern --steps N            run N fixed steps headless, print stats\n");
+            printf("       sewing-pattern --bench [N]          time N steps (default 20000)\n");
+            printf("       sewing-pattern --export-svg <file>  write the pattern mesh as SVG\n");
+            printf("       sewing-pattern --export-json <file> write particles/constraints as JSON\n");
+            printf("       sewing-pattern --cols C --rows R --iterations I\n");
+            printf("       sewing-pattern --selftest           headless physics/export checks\n");
+            printf("       sewing-pattern --version\n");
+            return 0;
+        }
+    }
+    memset(&g_cloth, 0, sizeof(g_cloth));
+    if (!sew_init(&g_cloth, cols, rows, 28.0f, iterations)) {
+        fprintf(stderr, "sewing-pattern: init failed\n");
+        return 1;
+    }
+    if (bench) {
+        if (steps < 100) steps = 20000;
+        struct timespec t0;
+        struct timespec t1;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        for (int i = 0; i < steps; i++) sew_step(&g_cloth, SEW_FIXED_DT);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        double ms = (double)(t1.tv_sec - t0.tv_sec) * 1e3 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e6;
+        float mx = 0.0f, avg = 0.0f, en = 0.0f;
+        uint64_t ck = 0;
+        sew_stats(&g_cloth, &mx, &avg, &en, &ck);
+        printf("steps=%d total_ms=%.3f us_per_step=%.2f steps_per_sec=%.0f max_stretch=%.4f avg_stretch=%.4f energy=%.4f checksum=%llu\n",
+               steps, ms, ms * 1000.0 / (double)steps, (double)steps / (ms / 1000.0), mx, avg, en, (unsigned long long)ck);
+        sew_free_arena(&g_cloth);
+        return 0;
+    }
+    if (steps >= 0) {
+        for (int i = 0; i < steps; i++) sew_step(&g_cloth, SEW_FIXED_DT);
+        float mx = 0.0f, avg = 0.0f, en = 0.0f;
+        uint64_t ck = 0;
+        sew_stats(&g_cloth, &mx, &avg, &en, &ck);
+        printf("steps=%d max_stretch=%.4f avg_stretch=%.4f energy=%.4f checksum=%llu particles=%d constraints=%d\n",
+               steps, mx, avg, en, (unsigned long long)ck, g_cloth.n, g_cloth.nc);
+        if (svg_path != NULL) printf("svg=%s %s\n", svg_path, sew_export_svg(&g_cloth, svg_path) ? "ok" : "failed");
+        if (json_path != NULL) printf("json=%s %s\n", json_path, sew_export_json(&g_cloth, json_path) ? "ok" : "failed");
+        sew_free_arena(&g_cloth);
+        return 0;
+    }
+    if (svg_path != NULL) {
+        if (!sew_export_svg(&g_cloth, svg_path)) return 1;
+        printf("wrote %s\n", svg_path);
+    }
+    if (json_path != NULL) {
+        if (!sew_export_json(&g_cloth, json_path)) return 1;
+        printf("wrote %s\n", json_path);
+    }
+    if (svg_path != NULL || json_path != NULL) {
+        sew_free_arena(&g_cloth);
+        return 0;
+    }
+    for (int wi = 0; wi < warm; wi++) sew_step(&g_cloth, SEW_FIXED_DT);
+    int rc = sew_run_gui(cols, rows, warm);
+    sew_free_arena(&g_cloth);
+    return rc;
+}

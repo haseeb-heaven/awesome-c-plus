@@ -1,0 +1,33 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Red Browser — Local Page</title>
+<style>
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif; background: #fffaf8; color: #2a1414; }
+  header { background: linear-gradient(135deg, #ff5a4e, #c81e2b); color: #fff; padding: 46px 56px; }
+  header h1 { margin: 0 0 8px; font-size: 36px; letter-spacing: -0.6px; }
+  header p { margin: 0; opacity: 0.92; font-size: 16px; }
+  main { max-width: 820px; padding: 36px 56px; }
+  .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; margin-top: 24px; }
+  .card { background: #fff; border: 1px solid #ffd9d4; border-radius: 14px; padding: 18px; box-shadow: 0 8px 24px rgba(190,30,35,0.07); }
+  .card h3 { margin: 0 0 6px; font-size: 16px; color: #b81f2b; }
+  .card p { margin: 0; font-size: 13px; color: #6b4441; line-height: 1.5; }
+  code { background: #fff0ee; color: #b81f2b; padding: 2px 6px; border-radius: 6px; font-size: 13px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Rendered by WebKit in a C+ app</h1>
+  <p>This local page proves WKWebView loads, navigates and reports titles back to the native window.</p>
+</header>
+<main>
+  <p>Address bar entry is normalized by C+ code in <code>src/main.cp</code>: bare hosts get <code>https://</code>, search terms become a DuckDuckGo query, and <code>file://</code> URLs load local pages.</p>
+  <div class="grid">
+    <div class="card"><h3>AppKit chrome</h3><p>Native window, back/forward buttons controlled by <code>canGoBack</code> / <code>canGoForward</code>.</p></div>
+    <div class="card"><h3>WKWebView engine</h3><p>System WebKit with a non-persistent data store; nothing is written to disk.</p></div>
+    <div class="card"><h3>Zero idle CPU</h3><p>No timers or polling loops; WebKit sleeps when the page is idle.</p></div>
+  </div>
+</main>
+</body>
+</html>
