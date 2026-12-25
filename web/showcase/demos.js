@@ -73,6 +73,18 @@ window.CPLUS_DEMOS = [
     "wasm": "uq"
   },
   {
+    "id": "cmemcached",
+    "name": "cmemcached",
+    "category": "Compilers & infra",
+    "summary": "memcached-compatible in-memory cache server: text protocol (set/add/replace/append/prepend/cas, get/gets, delete, incr/decr, touch, stats), expiry, slab-like accounting and LRU eviction.",
+    "source": "apps/cmemcached",
+    "sourceUrl": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/apps/cmemcached/README.md",
+    "run": "cd apps/cmemcached && ./build.sh && ./bin/cmemcached -p 11211",
+    "mode": "local",
+    "screenshot": "shots/cmemcached-session.png",
+    "reason": "Serves the memcached text protocol on a real TCP socket; the browser sandbox has no network server."
+  },
+  {
     "id": "cplusdb",
     "name": "cplusdb",
     "category": "Compilers & infra",
