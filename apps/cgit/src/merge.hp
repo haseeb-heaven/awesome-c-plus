@@ -1,0 +1,388 @@
+/* Three-way merging: line-level diff3 and recursive tree merge. */
+#ifndef CGIT_MERGE_HP
+#define CGIT_MERGE_HP
+
+/* Merges two line views of changes against a common base.
+ * Returns 1 when conflicts were written (with markers). */
+static int merge_text_3way(const unsigned char *base, size_t baselen, const unsigned char *ours, size_t ourslen,
+                           const unsigned char *theirs, size_t theirslen, const char *ours_label,
+                           const char *theirs_label, struct Buf *out) {
+    struct LineView vb, vo, vt;
+    struct LineMatch *mo = (struct LineMatch *)0;
+    struct LineMatch *mt = (struct LineMatch *)0;
+    size_t nmo = 0u;
+    size_t nmt = 0u;
+    long *omap;
+    long *tmap;
+    size_t i;
+    size_t bi = 0u;
+    size_t o_prev = 0u;
+    size_t t_prev = 0u;
+    int conflicts = 0;
+    lines_split(base, baselen, &vb);
+    lines_split(ours, ourslen, &vo);
+    lines_split(theirs, theirslen, &vt);
+    diff_matches(base, &vb, ours, &vo, &mo, &nmo);
+    diff_matches(base, &vb, theirs, &vt, &mt, &nmt);
+    omap = (long *)cg_alloc((vb.count + 1u) * sizeof(long));
+    tmap = (long *)cg_alloc((vb.count + 1u) * sizeof(long));
+    for (i = 0; i < vb.count; i++) {
+        omap[i] = -1;
+        tmap[i] = -1;
+    }
+    for (i = 0; i < nmo; i++)
+        omap[mo[i].a] = (long)mo[i].b;
+    for (i = 0; i < nmt; i++)
+        tmap[mt[i].a] = (long)mt[i].b;
+
+    for (;;) {
+        size_t s = bi;
+        size_t o_end;
+        size_t t_end;
+        int o_same_base;
+        int t_same_base;
+        while (s < vb.count && (omap[s] < 0 || tmap[s] < 0))
+            s++;
+        if (s < vb.count) {
+            o_end = (size_t)omap[s];
+            t_end = (size_t)tmap[s];
+        } else {
+            o_end = vo.count;
+            t_end = vt.count;
+        }
+        /* compare the three regions [bi,s) / [o_prev,o_end) / [t_prev,t_end) */
+        o_same_base = 0;
+        t_same_base = 0;
+        {
+            size_t base_lines = s - bi;
+            size_t ours_lines = o_end - o_prev;
+            size_t theirs_lines = t_end - t_prev;
+            if (base_lines == ours_lines) {
+                size_t k;
+                o_same_base = 1;
+                for (k = 0; k < base_lines; k++) {
+                    if (!line_same(base, &vb, bi + k, ours, &vo, o_prev + k)) {
+                        o_same_base = 0;
+                        break;
+                    }
+                }
+            }
+            if (base_lines == theirs_lines) {
+                size_t k;
+                t_same_base = 1;
+                for (k = 0; k < base_lines; k++) {
+                    if (!line_same(base, &vb, bi + k, theirs, &vt, t_prev + k)) {
+                        t_same_base = 0;
+                        break;
+                    }
+                }
+            }
+        }
+        {
+            int ours_eq_theirs = 0;
+            size_t base_lines = s - bi;
+            size_t ours_lines = o_end - o_prev;
+            size_t theirs_lines = t_end - t_prev;
+            if (ours_lines == theirs_lines) {
+                size_t k;
+                ours_eq_theirs = 1;
+                for (k = 0; k < ours_lines; k++) {
+                    if (!line_same(ours, &vo, o_prev + k, theirs, &vt, t_prev + k)) {
+                        ours_eq_theirs = 0;
+                        break;
+                    }
+                }
+            }
+            if (o_same_base && t_same_base) {
+                /* both unchanged in this region: nothing to emit (base lines) */
+                for (i = 0; i < base_lines; i++)
+                    buf_add(out, base + vb.off[bi + i], vb.len[bi + i]);
+            } else if (o_same_base) {
+                for (i = 0; i < theirs_lines; i++)
+                    buf_add(out, theirs + vt.off[t_prev + i], vt.len[t_prev + i]);
+            } else if (t_same_base || ours_eq_theirs) {
+                for (i = 0; i < ours_lines; i++)
+                    buf_add(out, ours + vo.off[o_prev + i], vo.len[o_prev + i]);
+            } else {
+                conflicts = 1;
+                buf_addf(out, "<<<<<<< %s\n", ours_label);
+                for (i = 0; i < ours_lines; i++)
+                    buf_add(out, ours + vo.off[o_prev + i], vo.len[o_prev + i]);
+                if (out->len > 0u && out->data[out->len - 1u] != '\n')
+                    buf_addc(out, '\n');
+                buf_adds(out, "=======\n");
+                for (i = 0; i < theirs_lines; i++)
+                    buf_add(out, theirs + vt.off[t_prev + i], vt.len[t_prev + i]);
+                if (out->len > 0u && out->data[out->len - 1u] != '\n')
+                    buf_addc(out, '\n');
+                buf_addf(out, ">>>>>>> %s\n", theirs_label);
+            }
+        }
+        if (s >= vb.count)
+            break;
+        /* emit the sync line (identical in all three) */
+        buf_add(out, base + vb.off[s], vb.len[s]);
+        bi = s + 1u;
+        o_prev = o_end + 1u;
+        t_prev = t_end + 1u;
+    }
+    cg_free(omap);
+    cg_free(tmap);
+    cg_free(mo);
+    cg_free(mt);
+    lines_free(&vb);
+    lines_free(&vo);
+    lines_free(&vt);
+    return conflicts;
+}
+
+static int merge_is_binary(const unsigned char *data, size_t len) {
+    size_t n = len < 8000u ? len : 8000u;
+    return memchr(data, 0, n) != (void *)0;
+}
+
+static void merge_add_conflict(struct StrVec *conflicts, const char *path) {
+    if (sv_find(conflicts, path) < 0)
+        sv_push(conflicts, path);
+}
+
+/* Appends a staged (1..3) entry without disturbing sibling stages. */
+static void merge_stage_entry(struct Index *ix, const char *path, uint32_t mode, const struct Oid *oid, int stage) {
+    struct IndexEnt e;
+    struct IndexEnt *slot;
+    size_t i = 0u;
+    memset(&e, 0, sizeof(struct IndexEnt));
+    e.path = cg_strdup(path);
+    e.mode = mode;
+    e.oid = *oid;
+    e.stage = stage;
+    /* replace an identical (path, stage) slot when re-merging */
+    while (i < ix->count && index_cmp_ent(&ix->ents[i], &e) < 0)
+        i++;
+    if (i < ix->count && index_cmp_ent(&ix->ents[i], &e) == 0) {
+        cg_free(ix->ents[i].path);
+        ix->ents[i] = e;
+        return;
+    }
+    if (ix->count == ix->cap) {
+        size_t next = ix->cap == 0u ? 64u : ix->cap * 2u;
+        ix->ents = (struct IndexEnt *)cg_realloc(ix->ents, next * sizeof(struct IndexEnt));
+        ix->cap = next;
+    }
+    slot = &ix->ents[i];
+    memmove(&ix->ents[i + 1u], slot, (ix->count - i) * sizeof(struct IndexEnt));
+    ix->ents[i] = e;
+    ix->count += 1u;
+}
+
+static int merge_present_same(int pa, uint32_t ma, const struct Oid *oa, int pb, uint32_t mb, const struct Oid *ob) {
+    if (pa != pb)
+        return 0;
+    if (!pa)
+        return 1;
+    return ma == mb && oid_eq(oa, ob);
+}
+
+struct MergeCtx {
+    struct Repo *repo;
+    const char *theirs_label;
+    struct Index *ix;
+    struct StrVec *conflicts;
+};
+
+static int merge_take_entry(struct MergeCtx *ctx, const char *full, const struct TreeEnt *e) {
+    if (tree_entry_is_dir(e))
+        return tree_flatten_to_index(ctx->repo, &e->oid, full, ctx->ix);
+    if ((e->mode & 0170000u) == 0160000u)
+        return 0;
+    {
+        struct IndexEnt le;
+        memset(&le, 0, sizeof(struct IndexEnt));
+        le.path = (char *)full;
+        le.mode = e->mode;
+        le.oid = e->oid;
+        index_put(ctx->ix, &le);
+    }
+    return 0;
+}
+
+static int merge_content(struct MergeCtx *ctx, const char *full, int has_base, const struct TreeEnt *eb,
+                         const struct TreeEnt *eo, const struct TreeEnt *et) {
+    struct Buf base;
+    struct Buf ours;
+    struct Buf theirs;
+    int type = CGIT_OBJ_NONE;
+    int rc = 0;
+    buf_init(&base);
+    buf_init(&ours);
+    buf_init(&theirs);
+    if (has_base && obj_read(ctx->repo, &eb->oid, &type, &base) != 0)
+        rc = -1;
+    if (rc == 0 && obj_read(ctx->repo, &eo->oid, &type, &ours) != 0)
+        rc = -1;
+    if (rc == 0 && obj_read(ctx->repo, &et->oid, &type, &theirs) != 0)
+        rc = -1;
+    if (rc != 0) {
+        buf_free(&base);
+        buf_free(&ours);
+        buf_free(&theirs);
+        return -1;
+    }
+    if (merge_is_binary(base.data, base.len) || merge_is_binary(ours.data, ours.len) ||
+        merge_is_binary(theirs.data, theirs.len)) {
+        /* binary: cannot merge textually */
+        struct Buf merged;
+        buf_init(&merged);
+        buf_add(&merged, ours.data, ours.len);
+        worktree_write_data(ctx->repo, full, eo->mode, merged.data, merged.len);
+        buf_free(&merged);
+        merge_add_conflict(ctx->conflicts, full);
+        if (has_base)
+            merge_stage_entry(ctx->ix, full, eb->mode, &eb->oid, 1);
+        merge_stage_entry(ctx->ix, full, eo->mode, &eo->oid, 2);
+        merge_stage_entry(ctx->ix, full, et->mode, &et->oid, 3);
+        buf_free(&base);
+        buf_free(&ours);
+        buf_free(&theirs);
+        return 0;
+    }
+    {
+        struct Buf merged;
+        int conflicted;
+        uint32_t mode = eo->mode == eb->mode ? et->mode : eo->mode;
+        buf_init(&merged);
+        conflicted = merge_text_3way(base.data, base.len, ours.data, ours.len, theirs.data, theirs.len, "HEAD",
+                                     ctx->theirs_label, &merged);
+        if (conflicted) {
+            worktree_write_data(ctx->repo, full, mode, merged.data, merged.len);
+            merge_add_conflict(ctx->conflicts, full);
+            if (has_base)
+                merge_stage_entry(ctx->ix, full, eb->mode, &eb->oid, 1);
+            merge_stage_entry(ctx->ix, full, eo->mode, &eo->oid, 2);
+            merge_stage_entry(ctx->ix, full, et->mode, &et->oid, 3);
+        } else {
+            struct Oid newid;
+            if (obj_write(ctx->repo, CGIT_OBJ_BLOB, merged.data, merged.len, &newid) != 0)
+                rc = -1;
+            else {
+                struct IndexEnt le;
+                memset(&le, 0, sizeof(struct IndexEnt));
+                le.path = (char *)full;
+                le.mode = mode;
+                le.oid = newid;
+                index_put(ctx->ix, &le);
+            }
+        }
+        buf_free(&merged);
+    }
+    buf_free(&base);
+    buf_free(&ours);
+    buf_free(&theirs);
+    return rc;
+}
+
+static int merge_trees_rec(struct MergeCtx *ctx, const struct Oid *base, const struct Oid *ours,
+                           const struct Oid *theirs, const char *prefix) {
+    struct Tree tb;
+    struct Tree to;
+    struct Tree tt;
+    int has_tb = 0;
+    struct StrVec names;
+    size_t i;
+    int rc = 0;
+    tree_init(&tb);
+    tree_init(&to);
+    tree_init(&tt);
+    sv_init(&names);
+    if (!oid_is_zero(base) && obj_read_tree(ctx->repo, base, &tb) == 0)
+        has_tb = 1;
+    if (obj_read_tree(ctx->repo, ours, &to) != 0)
+        rc = -1;
+    if (rc == 0 && obj_read_tree(ctx->repo, theirs, &tt) != 0)
+        rc = -1;
+    if (rc == 0) {
+        for (i = 0; i < tb.count; i++)
+            if (sv_find(&names, tb.ents[i].name) < 0)
+                sv_push(&names, tb.ents[i].name);
+        for (i = 0; i < to.count; i++)
+            if (sv_find(&names, to.ents[i].name) < 0)
+                sv_push(&names, to.ents[i].name);
+        for (i = 0; i < tt.count; i++)
+            if (sv_find(&names, tt.ents[i].name) < 0)
+                sv_push(&names, tt.ents[i].name);
+        sv_sort(&names);
+    }
+    for (i = 0; rc == 0 && i < names.count; i++) {
+        const char *name = names.items[i];
+        struct TreeEnt eb;
+        struct TreeEnt eo;
+        struct TreeEnt et;
+        int hb = has_tb && tree_lookup(&tb, name, &eb) == 0;
+        int ho = tree_lookup(&to, name, &eo) == 0;
+        int ht = tree_lookup(&tt, name, &et) == 0;
+        char *full = prefix[0] == '\0' ? cg_strdup(name) : cg_fmt("%s/%s", prefix, name);
+        if (merge_present_same(ho, ho ? eo.mode : 0u, &eo.oid, ht, ht ? et.mode : 0u, &et.oid)) {
+            if (ho)
+                rc = merge_take_entry(ctx, full, &eo);
+        } else if (merge_present_same(hb, hb ? eb.mode : 0u, &eb.oid, ho, ho ? eo.mode : 0u, &eo.oid)) {
+            if (ht)
+                rc = merge_take_entry(ctx, full, &et);
+        } else if (merge_present_same(hb, hb ? eb.mode : 0u, &eb.oid, ht, ht ? et.mode : 0u, &et.oid)) {
+            if (ho)
+                rc = merge_take_entry(ctx, full, &eo);
+        } else if (hb && ho && ht && tree_entry_is_dir(&eb) && tree_entry_is_dir(&eo) && tree_entry_is_dir(&et)) {
+            rc = merge_trees_rec(ctx, &eb.oid, &eo.oid, &et.oid, full);
+        } else if (hb && ho && ht && !tree_entry_is_dir(&eb) && !tree_entry_is_dir(&eo) && !tree_entry_is_dir(&et)) {
+            rc = merge_content(ctx, full, 1, &eb, &eo, &et);
+        } else if (ho && ht && !hb && !tree_entry_is_dir(&eo) && !tree_entry_is_dir(&et)) {
+            rc = merge_content(ctx, full, 0, &eo, &eo, &et);
+        } else if (ho && !ht) {
+            /* theirs deleted; ours modified (or type-changed) */
+            merge_add_conflict(ctx->conflicts, full);
+            if (hb && !tree_entry_is_dir(&eb))
+                merge_stage_entry(ctx->ix, full, eb.mode, &eb.oid, 1);
+            if (!tree_entry_is_dir(&eo))
+                merge_stage_entry(ctx->ix, full, eo.mode, &eo.oid, 2);
+            else
+                tree_flatten_to_index(ctx->repo, &eo.oid, full, ctx->ix);
+        } else if (!ho && ht) {
+            /* ours deleted; theirs modified: take theirs content in worktree */
+            merge_add_conflict(ctx->conflicts, full);
+            if (hb && !tree_entry_is_dir(&eb))
+                merge_stage_entry(ctx->ix, full, eb.mode, &eb.oid, 1);
+            if (!tree_entry_is_dir(&et)) {
+                merge_stage_entry(ctx->ix, full, et.mode, &et.oid, 3);
+                worktree_checkout_blob(ctx->repo, full, et.mode, &et.oid);
+            } else {
+                tree_flatten_to_index(ctx->repo, &et.oid, full, ctx->ix);
+            }
+        } else {
+            /* file/directory conflict: keep ours */
+            merge_add_conflict(ctx->conflicts, full);
+            if (ho)
+                merge_take_entry(ctx, full, &eo);
+        }
+        cg_free(full);
+    }
+    sv_free(&names);
+    tree_free(&tb);
+    tree_free(&to);
+    tree_free(&tt);
+    return rc;
+}
+
+/* Merges trees into a fresh index and worktree conflicts.
+ * Returns 0 on success (check ctx->conflicts for conflicts). */
+static int merge_trees(struct Repo *r, const struct Oid *base, const struct Oid *ours, const struct Oid *theirs,
+                       const char *theirs_label, struct Index *ix, struct StrVec *conflicts) {
+    struct MergeCtx ctx;
+    ctx.repo = r;
+    ctx.theirs_label = theirs_label;
+    ctx.ix = ix;
+    ctx.conflicts = conflicts;
+    index_init(ix);
+    sv_init(conflicts);
+    return merge_trees_rec(&ctx, base, ours, theirs, "");
+}
+
+#endif

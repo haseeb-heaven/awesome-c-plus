@@ -138,6 +138,7 @@ WASM smoke suite in `tests/wasm/`).
 | apps | **[sewing-pattern](apps/sewing-pattern/README.md)** | Cloth simulation and pattern layout tool | Simulation step rate and frame time | ✅ shipped |
 | apps | **[celf](apps/celf/README.md)** | ELF64 reader, writer and inspection utilities: header / sections / segments / symbols / relocations / dynamic / notes / strings / hex dump / check, minimal Linux executable and relocatable-object writer, byte and entry-point patching | Inspection latency and RSS vs system `objdump -h` | ✅ shipped |
 | apps | **[cssh](apps/cssh/README.md)** | SSH-2 client and transport in Modern C+ (curve25519, ed25519, AES-GCM, SFTP lite, ProxyJump) | Session setup + encrypted transfer vs OpenSSH `ssh`/`scp` | ✅ shipped |
+| apps | **[cgit](apps/cgit/README.md)** | Git-compatible version control in Modern C+: SHA-1 objects, packfiles, v2 index, diff, 3-way merge, clone/push/pull | Repo operations vs the real `git` CLI | ✅ shipped |
 | games | **[doom-cplus](games/doom-cplus/README.md)** | Real DOOM Episode 1 shareware in Modern C+ (ported from R44VC0RP/bloom), SDL3 desktop + browser WASM (Play at `web/index.html?app=doom`) | Engine tics per second, binary size, RSS | ✅ shipped |
 | games | **[last-drop](games/last-drop/README.md)** | Port of rohit's Last Drop: slingshot, heartbeat ring, blood flood, 3 bosses | Frame rate / frame time at target resolution | ✅ shipped |
 | apps | **[tic-tac-toe](apps/tic-tac-toe/README.md)** | SDL3 + WASM tic-tac-toe: drawn board, animated X/O strokes, mouse + keyboard, Easy / Medium / Impossible (perfect minimax) AI and scoreboard | Render frame rate and perfect-play AI correctness | ✅ shipped |
@@ -244,6 +245,14 @@ One horizontal reel per group — each cell links to the project README. The row
 </tr>
 </table>
 
+**apps (version control)**
+
+<table>
+<tr>
+<td align="center" valign="top"><a href="apps/cgit/README.md"><img src="docs/screenshots/cgit/session.png" width="420" alt="cgit terminal session: init, add, commit, branch, merge, log, diff, tag and git fsck"></a><br><b>cgit</b><br><sub>Git-compatible version control</sub></td>
+</tr>
+</table>
+
 **apps (AI agents)**
 
 <table>
@@ -313,6 +322,7 @@ baseline details.
 | **clsp** | LSP hover **6,318 req/s** over stdio (158 µs mean); `didChange`→diagnostics p50 **7.51 ms** on 61 KiB JSON; `check` 2.10 MB JSON **126.9 ms** CPU (84.3 MiB RSS); C+ 174 KiB **11.2 ms** (443k lines/s); binary 218,040 B | CPython `json.loads` 91.0 ms on the same file (**1.39x slower** for clsp check incl. diagnostics + outline) | [results](benchmarks/clsp/results.md) |
 | **cawk** | Field-sum with `END { printf }` over 400k TSV rows **31.45 ms**, 1,872 KiB peak RSS | Blood bawk 0.1.3 18.42 ms (**1.71x slower**); same SHA-256 digest; 316,504 B vs 1,332,672 B | [results](benchmarks/cawk/results.md) · [combined](benchmarks/cli-ports/results.md) |
 | **ctools** | `shim --all` into a fresh directory **5.13 ms**, 1,952 KiB peak RSS | Blood blood-tools 0.2.1 41.51 ms (**0.12x faster**); identical shim files; 281,912 B vs 369,648 B | [results](benchmarks/ctools/results.md) · [combined](benchmarks/cli-ports/results.md) |
+| **cgit** | `init` **18.3 ms**, `add` 100 files **47.1 ms**, `commit` **12.4 ms**, `diff` 1200 lines **23.8 ms**, 3-way `merge` **14.4 ms**, `clone` 20 commits/800 files **785.6 ms** | real `git 2.39.1` on the same machine: init 69.3 ms, add 432.6 ms, commit 99.8 ms, diff 36.2 ms, merge 199.6 ms, clone 705.9 ms; cgit `status` is slower (2.84x–6.06x; no stat cache) | [results](benchmarks/cgit/results.md) |
 | **mu** | Cold start **2.95 ms**, full `--mock` run 3.07 ms, peak RSS 2,080,768 KB (measured) | Python baseline cold start 17.79 ms (**6.0x faster**), RSS 12,912 KB | [results](benchmarks/mu/results.md) |
 | **macos-computer-use** | Cold start **4.26 ms**; `windows --json` 64.29 ms; full-display screenshot **475 ms** (10.9 MB PNG); types 386 chars/s | `python3 -c pass` 30.59 ms; `screencapture -x` 428 ms | [results](benchmarks/macos-computer-use/results.md) |
 | **cplus-anything** | 120 files / 2,520 lines scanned in **31 ms** (82,187 lines/s, 3,914 files/s); cold start 2.78 ms; binary 292.4 KiB | Python regex checker 269,880 lines/s (faster); `difftest` 16 cases in 78 ms (prebuilt) | [results](benchmarks/cplus-anything/results.md) |
