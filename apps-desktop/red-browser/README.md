@@ -59,4 +59,4 @@ Measured on this Apple Silicon MacBook Pro (macOS 27, arm64) with `benchmarks/re
 | Idle CPU (after load) | 0.0 % |
 | Idle RSS | 112.9 MB (WebKit content process is separate) |
 
-See [benchmarks/red-browser/results.md](benchmarks/red-browser/results.md).
+See [benchmarks/red-browser/results.md](../../benchmarks/red-browser/results.md).

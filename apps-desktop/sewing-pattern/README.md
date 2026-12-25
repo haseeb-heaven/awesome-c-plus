@@ -74,4 +74,4 @@ Measured on this Apple Silicon MacBook Pro (macOS 27, arm64) with `benchmarks/se
 | GUI cold start to window | 371 ms |
 | Idle RSS | 121.4 MB (60 fps redraw loop ≈ 22 % of one core) |
 
-See [benchmarks/sewing-pattern/results.md](benchmarks/sewing-pattern/results.md).
+See [benchmarks/sewing-pattern/results.md](../../benchmarks/sewing-pattern/results.md).
