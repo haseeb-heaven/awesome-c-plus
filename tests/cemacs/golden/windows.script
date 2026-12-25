@@ -1,0 +1,12 @@
+# Golden session: split windows, edit in the other window, collapse.
+keys C-x C-f input.txt RET
+keys C-x 3
+assert-windows: 2
+keys C-x o
+type NOTE:
+assert-contains: NOTE:
+keys C-x 2
+assert-windows: 3
+keys C-x 1
+assert-windows: 1
+dump-buffer

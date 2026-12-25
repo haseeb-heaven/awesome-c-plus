@@ -1,0 +1,7 @@
+int a=1;
+// fmt off
+int   b  =  2;
+// matrix: [1,0;0,1]
+int   m[2][2]  =  {{1,0},{0,1}};
+// fmt on
+int c=3;

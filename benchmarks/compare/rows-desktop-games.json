@@ -28,7 +28,7 @@
     }
   },
   {
-    "project": "red-browser",
+    "project": "cbrowser",
     "workload": "Open local home.html; cold GUI start (launch -> window ready), idle RSS after 5 s",
     "cplus_time_ms": 169.98167,
     "baseline_name": "Swift 6.4 AppKit + WKWebView (WebKit) app",
@@ -43,7 +43,7 @@
     "disk_usage_cplus_bytes": 101832,
     "disk_usage_baseline_bytes": 4566896,
     "disk_usage_ratio": 44.8,
-    "notes": "Wall-clock GUI startup on a loaded shared machine: C+ 170 ms vs Swift WKWebView 265 ms (C+ via LaunchServices; Swift via READY file once its window is created and the page load is issued). C+ red-browser is an SDL3 window with an embedded start page and a plain-text page view (no HTML/CSS engine); the Swift + WKWebView baseline is a real WebKit browser engine, so this is not a like-for-like rendering comparison. WKWebView idle RSS includes the WebContent XPC helper (app + new WebContent processes). Documented roadmap Electron reference: 2.97 MB download / ~30 MB idle RAM - reference only, Electron was not run here.",
+    "notes": "Wall-clock GUI startup on a loaded shared machine: C+ 170 ms vs Swift WKWebView 265 ms (C+ via LaunchServices; Swift via READY file once its window is created and the page load is issued). C+ cbrowser is an SDL3 window with an embedded start page and a plain-text page view (no HTML/CSS engine); the Swift + WKWebView baseline is a real WebKit browser engine, so this is not a like-for-like rendering comparison. WKWebView idle RSS includes the WebContent XPC helper (app + new WebContent processes). Documented roadmap Electron reference: 2.97 MB download / ~30 MB idle RAM - reference only, Electron was not run here.",
     "time_metric": "wall-clock GUI startup ms",
     "cplus_selftest_cpu_ms": 12.12,
     "baseline_rss_app_kb": 88736,

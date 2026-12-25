@@ -1,0 +1,851 @@
+/* clsp — C+ sample analyzer: lexer, structural diagnostics (brackets, string
+ * and character literals, block comments), and a declaration outline for
+ * classes/structs, enums, methods, fields, functions, variables and #define
+ * macros. Powers diagnostics, document/workspace symbols, hover, definition,
+ * references and completion for .cp/.hp/.h source files. */
+#ifndef CLSP_CPLUS_HP
+#define CLSP_CPLUS_HP
+
+#include "clsp_analysis.hp"
+
+#define CT_IDENT 1
+#define CT_NUMBER 2
+#define CT_STRING 3
+#define CT_CHAR 4
+#define CT_PUNCT 5
+#define CT_DEFINE 6
+
+typedef struct CTok {
+    int kind;
+    unsigned char ch;
+    size_t start;
+    size_t end;
+    int line;
+    int col;
+    int end_line;
+    int end_col;
+    size_t name_start;
+    size_t name_end;
+} CTok;
+
+typedef struct CpxAnalysis {
+    int lang;
+    DiagList diags;
+    SymList syms;
+    CTok *toks;
+    size_t ntoks;
+    size_t tokcap;
+    int *match;
+    int too_many_tokens;
+} CpxAnalysis;
+
+static void ctok_set_pos(const ClspDoc *d, CTok *t) {
+    doc_pos_at(d, t->start, &t->line, &t->col);
+    doc_pos_at(d, t->end, &t->end_line, &t->end_col);
+}
+
+static void ctok_push(Arena *a, const ClspDoc *d, CpxAnalysis *an, CTok *t) {
+    if (an->ntoks >= 400000u) {
+        an->too_many_tokens = 1;
+        return;
+    }
+    if (an->ntoks == an->tokcap) {
+        size_t ncap = an->tokcap == 0 ? 256u : an->tokcap * 2u;
+        CTok *nt = (CTok *)a->alloc(ncap * sizeof(CTok));
+        if (an->ntoks > 0) memcpy(nt, an->toks, an->ntoks * sizeof(CTok));
+        an->toks = nt;
+        an->tokcap = ncap;
+    }
+    ctok_set_pos(d, t);
+    an->toks[an->ntoks++] = *t;
+}
+
+static int cplus_ident_char(unsigned char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+}
+
+static void cplus_lex(Arena *a, const ClspDoc *d, CpxAnalysis *an) {
+    const char *s = d->text;
+    size_t n = d->len;
+    size_t i = 0;
+    int at_line_start = 1;
+    while (i < n) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == ' ' || c == '\t' || c == '\r') {
+            i++;
+            continue;
+        }
+        if (c == '\n') {
+            at_line_start = 1;
+            i++;
+            continue;
+        }
+        if (c == '/' && i + 1u < n && s[i + 1u] == '/') {
+            while (i < n && s[i] != '\n') i++;
+            continue;
+        }
+        if (c == '/' && i + 1u < n && s[i + 1u] == '*') {
+            size_t cs = i;
+            i += 2u;
+            int closed = 0;
+            while (i + 1u < n) {
+                if (s[i] == '*' && s[i + 1u] == '/') {
+                    i += 2u;
+                    closed = 1;
+                    break;
+                }
+                i++;
+            }
+            if (!closed) {
+                int sl = 0, sc = 0, el = 0, ec = 0;
+                doc_pos_at(d, cs, &sl, &sc);
+                doc_pos_at(d, cs + 2u, &el, &ec);
+                diag_add(a, &an->diags, sl, sc, el, ec, SEV_ERROR, "cplus-lex", "unterminated block comment");
+                i = n;
+            }
+            continue;
+        }
+        if (c == '#' && at_line_start) {
+            size_t ls = i;
+            i++;
+            while (i < n) {
+                if (s[i] == '\\' && i + 1u < n && s[i + 1u] == '\n') {
+                    i += 2u;
+                    continue;
+                }
+                if (s[i] == '\n') break;
+                i++;
+            }
+            size_t le = i;
+            size_t p = ls + 1u;
+            while (p < le && (s[p] == ' ' || s[p] == '\t')) p++;
+            if (p + 6u <= le && memcmp(s + p, "define", 6) == 0 && (p + 6u == le || s[p + 6u] == ' ' || s[p + 6u] == '\t')) {
+                size_t q = p + 6u;
+                while (q < le && (s[q] == ' ' || s[q] == '\t')) q++;
+                size_t ns = q;
+                if (q < le && cplus_ident_char((unsigned char)s[q]) && !(s[q] >= '0' && s[q] <= '9')) {
+                    while (q < le && cplus_ident_char((unsigned char)s[q])) q++;
+                    CTok t;
+                    memset(&t, 0, sizeof(t));
+                    t.kind = CT_DEFINE;
+                    t.start = ls;
+                    t.end = le;
+                    t.name_start = ns;
+                    t.name_end = q;
+                    ctok_push(a, d, an, &t);
+                }
+            }
+            at_line_start = 0;
+            continue;
+        }
+        at_line_start = 0;
+        if (cplus_ident_char(c) && !(c >= '0' && c <= '9')) {
+            size_t st = i;
+            while (i < n && cplus_ident_char((unsigned char)s[i])) i++;
+            CTok t;
+            memset(&t, 0, sizeof(t));
+            t.kind = CT_IDENT;
+            t.start = st;
+            t.end = i;
+            ctok_push(a, d, an, &t);
+            continue;
+        }
+        if (c >= '0' && c <= '9') {
+            size_t st = i;
+            while (i < n) {
+                char x = s[i];
+                if (cplus_ident_char((unsigned char)x) || x == '.') {
+                    i++;
+                } else if ((x == '+' || x == '-') && i > st && (s[i - 1u] == 'e' || s[i - 1u] == 'E' || s[i - 1u] == 'p' || s[i - 1u] == 'P')) {
+                    i++;
+                } else {
+                    break;
+                }
+            }
+            CTok t;
+            memset(&t, 0, sizeof(t));
+            t.kind = CT_NUMBER;
+            t.start = st;
+            t.end = i;
+            ctok_push(a, d, an, &t);
+            continue;
+        }
+        if (c == '"' || c == '\'') {
+            char q = (char)c;
+            size_t st = i;
+            i++;
+            int closed = 0;
+            while (i < n) {
+                char x = s[i];
+                if (x == '\\') {
+                    i += 2u;
+                    continue;
+                }
+                if (x == '\n') break;
+                if (x == q) {
+                    i++;
+                    closed = 1;
+                    break;
+                }
+                i++;
+            }
+            if (i > n) i = n;
+            if (!closed) {
+                int sl = 0, sc = 0, el = 0, ec = 0;
+                doc_pos_at(d, st, &sl, &sc);
+                doc_pos_at(d, st + 1u, &el, &ec);
+                diag_add(a, &an->diags, sl, sc, el, ec, SEV_ERROR, "cplus-lex",
+                         q == '"' ? "unterminated string literal" : "unterminated character literal");
+            } else {
+                CTok t;
+                memset(&t, 0, sizeof(t));
+                t.kind = q == '"' ? CT_STRING : CT_CHAR;
+                t.start = st;
+                t.end = i;
+                ctok_push(a, d, an, &t);
+            }
+            continue;
+        }
+        {
+            size_t st = i;
+            i++;
+            CTok t;
+            memset(&t, 0, sizeof(t));
+            t.kind = CT_PUNCT;
+            t.ch = c;
+            t.start = st;
+            t.end = i;
+            ctok_push(a, d, an, &t);
+        }
+    }
+}
+
+static char cplus_close_for(char open) {
+    if (open == '(') return ')';
+    if (open == '[') return ']';
+    if (open == '{') return '}';
+    return 0;
+}
+
+static void cplus_brackets(Arena *a, const ClspDoc *d, CpxAnalysis *an) {
+    an->match = (int *)a->alloc((an->ntoks + 1u) * sizeof(int));
+    for (size_t i = 0; i < an->ntoks; i++) an->match[i] = -1;
+    size_t *stack = (size_t *)a->alloc((an->ntoks + 1u) * sizeof(size_t));
+    size_t sp = 0;
+    for (size_t i = 0; i < an->ntoks; i++) {
+        CTok *t = &an->toks[i];
+        if (t->kind != CT_PUNCT) continue;
+        char c = (char)t->ch;
+        if (c == '(' || c == '[' || c == '{') {
+            stack[sp++] = i;
+            continue;
+        }
+        if (c == ')' || c == ']' || c == '}') {
+            if (sp == 0) {
+                char m[96];
+                snprintf(m, sizeof(m), "unexpected closing '%c'", c);
+                diag_add(a, &an->diags, t->line, t->col, t->end_line, t->end_col, SEV_ERROR, "cplus-bracket", m);
+                continue;
+            }
+            size_t top = stack[sp - 1u];
+            if (cplus_close_for((char)an->toks[top].ch) == c) {
+                an->match[top] = (int)i;
+                an->match[i] = (int)top;
+                sp--;
+                continue;
+            }
+            /* search the stack for a matching opener to recover */
+            int found = -1;
+            for (size_t k = sp; k > 0; k--) {
+                if (cplus_close_for((char)an->toks[stack[k - 1u]].ch) == c) {
+                    found = (int)(k - 1u);
+                    break;
+                }
+            }
+            CTok *ot = &an->toks[top];
+            char m[160];
+            snprintf(m, sizeof(m), "mismatched '%c': expected '%c' to close '%c' opened at line %d, column %d",
+                     c, cplus_close_for((char)ot->ch), ot->ch, ot->line + 1, ot->col + 1);
+            diag_add(a, &an->diags, t->line, t->col, t->end_line, t->end_col, SEV_ERROR, "cplus-bracket", m);
+            if (found >= 0) {
+                for (size_t k = sp; k > (size_t)found + 1u; k--) {
+                    CTok *it = &an->toks[stack[k - 1u]];
+                    char m2[96];
+                    snprintf(m2, sizeof(m2), "unclosed '%c' (no matching '%c')", it->ch, cplus_close_for((char)it->ch));
+                    diag_add(a, &an->diags, it->line, it->col, it->end_line, it->end_col, SEV_ERROR, "cplus-bracket", m2);
+                }
+                size_t op = stack[(size_t)found];
+                an->match[op] = (int)i;
+                an->match[i] = (int)op;
+                sp = (size_t)found;
+            }
+        }
+    }
+    while (sp > 0) {
+        CTok *ot = &an->toks[stack[--sp]];
+        char m[96];
+        snprintf(m, sizeof(m), "unclosed '%c' (no matching '%c')", ot->ch, cplus_close_for((char)ot->ch));
+        diag_add(a, &an->diags, ot->line, ot->col, ot->end_line, ot->end_col, SEV_ERROR, "cplus-bracket", m);
+    }
+}
+
+static int ctok_is(const ClspDoc *d, const CTok *t, const char *s) {
+    size_t n = strlen(s);
+    return t->kind == CT_IDENT && (t->end - t->start) == n && memcmp(d->text + t->start, s, n) == 0;
+}
+
+static int ctok_ch_is(const CTok *t, char c) {
+    return t->kind == CT_PUNCT && (char)t->ch == c;
+}
+
+static char *ctok_dup(Arena *a, const ClspDoc *d, const CTok *t) {
+    return a->strndup(d->text + t->start, t->end - t->start);
+}
+
+static int cplus_find_open_brace(const ClspDoc *d, CpxAnalysis *an, size_t from, size_t limit, size_t *out) {
+    size_t i = from;
+    while (i < limit) {
+        CTok *t = &an->toks[i];
+        if (ctok_ch_is(t, ';')) return 0;
+        if (ctok_ch_is(t, '{')) {
+            *out = i;
+            return 1;
+        }
+        if (ctok_ch_is(t, '(') || ctok_ch_is(t, '[')) {
+            if (an->match[i] >= 0) {
+                i = (size_t)an->match[i] + 1u;
+                continue;
+            }
+        }
+        i++;
+    }
+    return 0;
+}
+
+static void cplus_scope(Arena *a, const ClspDoc *d, CpxAnalysis *an, size_t start, size_t end, int scope,
+                        int parent_sym, const char *scope_name);
+
+static void cplus_emit_var(Arena *a, const ClspDoc *d, CpxAnalysis *an, size_t stmt_start, size_t stmt_end,
+                           int parent_sym, int kind, const char *detail) {
+    size_t seg = stmt_start;
+    for (size_t i = stmt_start; i <= stmt_end; i++) {
+        int at_end = i == stmt_end;
+        if (!at_end && !(an->toks[i].kind == CT_PUNCT && an->toks[i].ch == ',')) {
+            if (an->toks[i].kind == CT_PUNCT && (an->toks[i].ch == '(' || an->toks[i].ch == '[') && an->match[i] >= 0) {
+                i = (size_t)an->match[i];
+                continue;
+            }
+            continue;
+        }
+        /* segment [seg, i) */
+        size_t last = stmt_end;
+        int found = 0;
+        for (size_t k = seg; k < i; k++) {
+            CTok *t = &an->toks[k];
+            if (t->kind == CT_PUNCT && (t->ch == '=' || t->ch == '[')) break;
+            if (t->kind == CT_IDENT) {
+                last = k;
+                found = 1;
+            }
+        }
+        /* skip if the segment holds a function-pointer declarator */
+        int has_paren = 0;
+        for (size_t k = seg; k < i; k++) {
+            if (ctok_ch_is(&an->toks[k], '(')) has_paren = 1;
+        }
+        if (found && !has_paren) {
+            CTok *nt = &an->toks[last];
+            int only_type = (last == seg);
+            if (!only_type) {
+                char *name = ctok_dup(a, d, nt);
+                sym_add(a, &an->syms, name, kind, detail, nt->line, nt->col, nt->end_line, nt->end_col,
+                        nt->line, nt->col, nt->end_line, nt->end_col, parent_sym);
+            }
+        }
+        seg = i + 1u;
+    }
+}
+
+static void cplus_emit_enum_body(Arena *a, const ClspDoc *d, CpxAnalysis *an, size_t start, size_t end, int parent_sym) {
+    size_t i = start;
+    while (i < end) {
+        CTok *t = &an->toks[i];
+        if (t->kind == CT_DEFINE) {
+            char *name = a->strndup(d->text + t->name_start, t->name_end - t->name_start);
+            doc_pos_at(d, t->name_start, &t->line, &t->col);
+            doc_pos_at(d, t->name_end, &t->end_line, &t->end_col);
+            sym_add(a, &an->syms, name, SK_CONSTANT, "#define", t->line, t->col, t->end_line, t->end_col,
+                    t->line, t->col, t->end_line, t->end_col, parent_sym);
+            i++;
+            continue;
+        }
+        if (t->kind == CT_IDENT) {
+            int prev_ok = i == start || ctok_ch_is(&an->toks[i - 1u], ',') || ctok_ch_is(&an->toks[i - 1u], '{');
+            if (prev_ok) {
+                char *name = ctok_dup(a, d, t);
+                sym_add(a, &an->syms, name, SK_ENUM_MEMBER, "enumerator", t->line, t->col, t->end_line, t->end_col,
+                        t->line, t->col, t->end_line, t->end_col, parent_sym);
+            }
+        }
+        if (t->kind == CT_PUNCT && (t->ch == '(' || t->ch == '[' || t->ch == '{') && an->match[i] >= 0) {
+            i = (size_t)an->match[i] + 1u;
+            continue;
+        }
+        i++;
+    }
+}
+
+/* Parses a class/struct/union/enum declaration starting at keyword index kw. */
+static size_t cplus_type_decl(Arena *a, const ClspDoc *d, CpxAnalysis *an, size_t kw, size_t limit,
+                              int parent_sym, const char *typedef_alias) {
+    CTok *kt = &an->toks[kw];
+    int is_enum = ctok_is(d, kt, "enum");
+    int is_struct = ctok_is(d, kt, "struct") || ctok_is(d, kt, "union");
+    int kind = is_enum ? SK_ENUM : (is_struct ? SK_STRUCT : SK_CLASS);
+    const char *detail = is_enum ? "enum" : (is_struct ? "struct" : "class");
+    size_t i = kw + 1u;
+    int named = 0;
+    size_t name_idx = 0;
+    if (i < limit && an->toks[i].kind == CT_IDENT) {
+        named = 1;
+        name_idx = i;
+        i++;
+    }
+    size_t brace = 0;
+    if (!cplus_find_open_brace(d, an, i, limit, &brace)) {
+        return i;
+    }
+    int close = an->match[brace];
+    size_t after = close >= 0 ? (size_t)close + 1u : brace + 1u;
+    char *name = (char *)0;
+    size_t name_tok = 0;
+    if (named) {
+        name = ctok_dup(a, d, &an->toks[name_idx]);
+        name_tok = name_idx;
+    } else if (typedef_alias != (const char *)0) {
+        name = a->strdup(typedef_alias);
+    }
+    if (name == (char *)0) {
+        /* anonymous: no symbol, still scan members under the parent */
+        if (is_enum) cplus_emit_enum_body(a, d, an, brace + 1u, after > 0 ? after - 1u : after, parent_sym);
+        else cplus_scope(a, d, an, brace + 1u, after > 0 ? after - 1u : after, 1, parent_sym, (const char *)0);
+        return after;
+    }
+    int end_tok = close >= 0 ? close : (int)brace;
+    int idx;
+    if (name_tok != 0) {
+        CTok *nt = &an->toks[name_tok];
+        idx = sym_add(a, &an->syms, name, kind, detail, kt->line, kt->col, an->toks[end_tok].end_line,
+                      an->toks[end_tok].end_col, nt->line, nt->col, nt->end_line, nt->end_col, parent_sym);
+    } else {
+        idx = sym_add(a, &an->syms, name, kind, detail, kt->line, kt->col, an->toks[end_tok].end_line,
+                      an->toks[end_tok].end_col, kt->line, kt->col, kt->end_line, kt->end_col, parent_sym);
+    }
+    if (close >= 0) {
+        if (is_enum) cplus_emit_enum_body(a, d, an, brace + 1u, (size_t)close, idx);
+        else cplus_scope(a, d, an, brace + 1u, (size_t)close, 1, idx, name);
+    }
+    return after;
+}
+
+/* Class / struct body: methods, constructors, destructors, fields, nested types. */
+static void cplus_scope_class(Arena *a, const ClspDoc *d, CpxAnalysis *an, size_t start, size_t end, int parent_sym,
+                              const char *scope_name) {
+    size_t i = start;
+    while (i < end) {
+        CTok *t = &an->toks[i];
+        if (t->kind == CT_DEFINE) {
+            char *name = a->strndup(d->text + t->name_start, t->name_end - t->name_start);
+            sym_add(a, &an->syms, name, SK_CONSTANT, "#define", t->line, t->col, t->end_line, t->end_col,
+                    t->line, t->col, t->end_line, t->end_col, parent_sym);
+            i++;
+            continue;
+        }
+        if (t->kind == CT_IDENT && (ctok_is(d, t, "class") || ctok_is(d, t, "struct") || ctok_is(d, t, "enum") ||
+                                    ctok_is(d, t, "union"))) {
+            i = cplus_type_decl(a, d, an, i, end, parent_sym, (const char *)0);
+            if (i < end && ctok_ch_is(&an->toks[i], ';')) i++;
+            continue;
+        }
+        if (t->kind == CT_IDENT && ctok_is(d, t, "typedef")) {
+            size_t semi = i + 1u;
+            while (semi < end && !ctok_ch_is(&an->toks[semi], ';')) {
+                if (an->toks[semi].kind == CT_PUNCT && an->toks[semi].ch == '{' && an->match[semi] >= 0) {
+                    semi = (size_t)an->match[semi] + 1u;
+                    continue;
+                }
+                semi++;
+            }
+            i = semi < end ? semi + 1u : end;
+            continue;
+        }
+        if (t->kind == CT_IDENT && (ctok_is(d, t, "public") || ctok_is(d, t, "private") || ctok_is(d, t, "protected"))) {
+            if (i + 1u < end && ctok_ch_is(&an->toks[i + 1u], ':')) {
+                i += 2u;
+                continue;
+            }
+        }
+        size_t stmt = i;
+        size_t j = i;
+        int stop = 0;
+        int is_method = 0;
+        size_t name_idx = 0;
+        while (j < end && !stop) {
+            CTok *tj = &an->toks[j];
+            if (tj->kind == CT_PUNCT && tj->ch == '(') {
+                if (j > stmt && an->toks[j - 1u].kind == CT_IDENT) {
+                    is_method = 1;
+                    name_idx = j - 1u;
+                    if (an->match[j] >= 0) {
+                        j = (size_t)an->match[j] + 1u;
+                        continue;
+                    }
+                }
+                if (an->match[j] >= 0) {
+                    j = (size_t)an->match[j] + 1u;
+                    continue;
+                }
+            }
+            if (tj->kind == CT_PUNCT && tj->ch == '[') {
+                if (an->match[j] >= 0) {
+                    j = (size_t)an->match[j] + 1u;
+                    continue;
+                }
+            }
+            if (tj->kind == CT_PUNCT && tj->ch == ';') {
+                if (is_method) {
+                    CTok *nt = &an->toks[name_idx];
+                    char *name = ctok_dup(a, d, nt);
+                    int is_dtor = name_idx > stmt && ctok_ch_is(&an->toks[name_idx - 1u], '~');
+                    const char *detail = "method declaration";
+                    if (is_dtor) {
+                        char *dn = a->fmt("~%s", name);
+                        name = dn;
+                        detail = "destructor declaration";
+                    } else if (scope_name != (const char *)0 && clsp_streq(name, scope_name) && name_idx == stmt) {
+                        detail = "constructor declaration";
+                    }
+                    sym_add(a, &an->syms, name, SK_METHOD, detail, nt->line, nt->col, nt->end_line, nt->end_col,
+                            nt->line, nt->col, nt->end_line, nt->end_col, parent_sym);
+                } else {
+                    cplus_emit_var(a, d, an, stmt, j, parent_sym, SK_FIELD, "field");
+                }
+                i = j + 1u;
+                stop = 1;
+                continue;
+            }
+            if (tj->kind == CT_PUNCT && tj->ch == '{') {
+                int close = an->match[j];
+                if (is_method) {
+                    CTok *nt = &an->toks[name_idx];
+                    char *name = ctok_dup(a, d, nt);
+                    int is_dtor = name_idx > stmt && ctok_ch_is(&an->toks[name_idx - 1u], '~');
+                    int is_ctor = scope_name != (const char *)0 && clsp_streq(name, scope_name) && name_idx == stmt;
+                    const char *detail = "method";
+                    int kind = SK_METHOD;
+                    if (is_dtor) {
+                        char *dn = a->fmt("~%s", name);
+                        name = dn;
+                        detail = "destructor";
+                    } else if (is_ctor) {
+                        detail = "constructor";
+                        kind = SK_CONSTRUCTOR;
+                    }
+                    int end_tok = close >= 0 ? close : (int)j;
+                    sym_add(a, &an->syms, name, kind, detail, an->toks[stmt].line, an->toks[stmt].col,
+                            an->toks[end_tok].end_line, an->toks[end_tok].end_col, nt->line, nt->col,
+                            nt->end_line, nt->end_col, parent_sym);
+                }
+                i = close >= 0 ? (size_t)close + 1u : j + 1u;
+                stop = 1;
+                continue;
+            }
+            j++;
+        }
+        if (!stop) i = end;
+    }
+}
+
+/* Global scope declarations. */
+static void cplus_scope_global(Arena *a, const ClspDoc *d, CpxAnalysis *an, size_t start, size_t end) {
+    size_t i = start;
+    while (i < end) {
+        CTok *t = &an->toks[i];
+        if (t->kind == CT_DEFINE) {
+            char *name = a->strndup(d->text + t->name_start, t->name_end - t->name_start);
+            doc_pos_at(d, t->name_start, &t->line, &t->col);
+            doc_pos_at(d, t->name_end, &t->end_line, &t->end_col);
+            sym_add(a, &an->syms, name, SK_CONSTANT, "#define", t->line, t->col, t->end_line, t->end_col,
+                    t->line, t->col, t->end_line, t->end_col, -1);
+            i++;
+            continue;
+        }
+        if (t->kind == CT_PUNCT && t->ch == ';') {
+            i++;
+            continue;
+        }
+        if (t->kind == CT_IDENT && ctok_is(d, t, "template")) {
+            size_t j = i + 1u;
+            if (j < end && ctok_ch_is(&an->toks[j], '<')) {
+                int depth = 0;
+                while (j < end) {
+                    if (ctok_ch_is(&an->toks[j], '<')) depth++;
+                    else if (ctok_ch_is(&an->toks[j], '>')) {
+                        depth--;
+                        if (depth <= 0) {
+                            j++;
+                            break;
+                        }
+                    }
+                    j++;
+                }
+            }
+            i = j;
+            continue;
+        }
+        if (t->kind == CT_IDENT && (ctok_is(d, t, "namespace") || ctok_is(d, t, "extern"))) {
+            size_t j = i + 1u;
+            if (ctok_is(d, t, "extern") && j < end && an->toks[j].kind == CT_STRING) {
+                i = j + 1u;
+                continue;
+            }
+            while (j < end && !ctok_ch_is(&an->toks[j], '{') && !ctok_ch_is(&an->toks[j], ';')) j++;
+            if (j < end && ctok_ch_is(&an->toks[j], ';')) {
+                i = j + 1u;
+                continue;
+            }
+            if (j < end && an->match[j] >= 0) {
+                cplus_scope_global(a, d, an, j + 1u, (size_t)an->match[j]);
+                i = (size_t)an->match[j] + 1u;
+                continue;
+            }
+            i = j;
+            continue;
+        }
+        if (t->kind == CT_IDENT && (ctok_is(d, t, "class") || ctok_is(d, t, "struct") || ctok_is(d, t, "enum") ||
+                                    ctok_is(d, t, "union"))) {
+            /* forward declaration: class Foo; */
+            if (i + 2u < end && an->toks[i + 1u].kind == CT_IDENT && ctok_ch_is(&an->toks[i + 2u], ';')) {
+                CTok *nt = &an->toks[i + 1u];
+                char *name = ctok_dup(a, d, nt);
+                const char *detail = ctok_is(d, t, "enum") ? "enum (forward)" : (ctok_is(d, t, "class") ? "class (forward)" : "struct (forward)");
+                int kind = ctok_is(d, t, "enum") ? SK_ENUM : (ctok_is(d, t, "class") ? SK_CLASS : SK_STRUCT);
+                sym_add(a, &an->syms, name, kind, detail, t->line, t->col, an->toks[i + 1u].end_line,
+                        an->toks[i + 1u].end_col, nt->line, nt->col, nt->end_line, nt->end_col, -1);
+                i += 3u;
+                continue;
+            }
+            i = cplus_type_decl(a, d, an, i, end, -1, (const char *)0);
+            if (i < end && ctok_ch_is(&an->toks[i], ';')) i++;
+            continue;
+        }
+        if (t->kind == CT_IDENT && ctok_is(d, t, "typedef")) {
+            size_t j = i + 1u;
+            if (j < end && an->toks[j].kind == CT_IDENT &&
+                (ctok_is(d, &an->toks[j], "struct") || ctok_is(d, &an->toks[j], "union") || ctok_is(d, &an->toks[j], "enum"))) {
+                /* find the closing brace and the alias name after it */
+                size_t k = j + 1u;
+                int found_brace = 0;
+                size_t brace = 0;
+                while (k < end && !ctok_ch_is(&an->toks[k], ';')) {
+                    if (ctok_ch_is(&an->toks[k], '{')) {
+                        brace = k;
+                        found_brace = 1;
+                        if (an->match[k] >= 0) k = (size_t)an->match[k] + 1u;
+                        else k++;
+                        break;
+                    }
+                    k++;
+                }
+                if (found_brace) {
+                    size_t alias_idx = 0;
+                    int has_alias = 0;
+                    for (size_t m = k; m < end && !ctok_ch_is(&an->toks[m], ';'); m++) {
+                        if (an->toks[m].kind == CT_IDENT) {
+                            alias_idx = m;
+                            has_alias = 1;
+                        }
+                    }
+                    char *alias = has_alias ? ctok_dup(a, d, &an->toks[alias_idx]) : (char *)0;
+                    size_t after = cplus_type_decl(a, d, an, j, end, -1, alias);
+                    while (after < end && !ctok_ch_is(&an->toks[after], ';')) after++;
+                    i = after < end ? after + 1u : end;
+                    continue;
+                }
+            }
+            /* plain alias: last identifier before ';' */
+            size_t semi = i + 1u;
+            size_t last_id = 0;
+            int has_id = 0;
+            while (semi < end && !ctok_ch_is(&an->toks[semi], ';')) {
+                if (an->toks[semi].kind == CT_IDENT) {
+                    last_id = semi;
+                    has_id = 1;
+                }
+                if (an->toks[semi].kind == CT_PUNCT && (an->toks[semi].ch == '(' || an->toks[semi].ch == '{') && an->match[semi] >= 0) {
+                    semi = (size_t)an->match[semi] + 1u;
+                    continue;
+                }
+                semi++;
+            }
+            if (has_id) {
+                CTok *nt = &an->toks[last_id];
+                char *name = ctok_dup(a, d, nt);
+                sym_add(a, &an->syms, name, SK_CLASS, "typedef", t->line, t->col, nt->end_line, nt->end_col,
+                        nt->line, nt->col, nt->end_line, nt->end_col, -1);
+            }
+            i = semi < end ? semi + 1u : end;
+            continue;
+        }
+        /* statement: function definition / prototype / variable declaration */
+        size_t stmt = i;
+        size_t j = i;
+        int done = 0;
+        while (j < end && !done) {
+            CTok *tj = &an->toks[j];
+            if (tj->kind == CT_PUNCT && tj->ch == '(') {
+                if (j > stmt && an->toks[j - 1u].kind == CT_IDENT) {
+                    size_t name_idx = j - 1u;
+                    int close = an->match[j];
+                    if (close >= 0) {
+                        size_t after = (size_t)close + 1u;
+                        /* prototype */
+                        if (after < end && ctok_ch_is(&an->toks[after], ';')) {
+                            i = after + 1u;
+                            done = 1;
+                            break;
+                        }
+                        /* definition */
+                        if (after < end && ctok_ch_is(&an->toks[after], '{')) {
+                            int bodymatch = an->match[after];
+                            int last_tok = bodymatch >= 0 ? bodymatch : (int)after;
+                            CTok *nt = &an->toks[name_idx];
+                            char *name = ctok_dup(a, d, nt);
+                            sym_add(a, &an->syms, name, SK_FUNCTION, "function", an->toks[stmt].line, an->toks[stmt].col,
+                                    an->toks[last_tok].end_line, an->toks[last_tok].end_col, nt->line, nt->col,
+                                    nt->end_line, nt->end_col, -1);
+                            i = bodymatch >= 0 ? (size_t)bodymatch + 1u : after + 1u;
+                            done = 1;
+                            break;
+                        }
+                        j = after;
+                        continue;
+                    }
+                }
+                if (an->match[j] >= 0) {
+                    j = (size_t)an->match[j] + 1u;
+                    continue;
+                }
+            }
+            if (tj->kind == CT_PUNCT && tj->ch == '[') {
+                if (an->match[j] >= 0) {
+                    j = (size_t)an->match[j] + 1u;
+                    continue;
+                }
+            }
+            if (tj->kind == CT_PUNCT && tj->ch == ';') {
+                cplus_emit_var(a, d, an, stmt, j, -1, SK_VARIABLE, "variable");
+                i = j + 1u;
+                done = 1;
+                break;
+            }
+            if (tj->kind == CT_PUNCT && tj->ch == '{') {
+                int close = an->match[j];
+                i = close >= 0 ? (size_t)close + 1u : j + 1u;
+                done = 1;
+                break;
+            }
+            if (tj->kind == CT_PUNCT && tj->ch == '}') {
+                i = j + 1u;
+                done = 1;
+                break;
+            }
+            j++;
+        }
+        if (!done) i = end;
+    }
+}
+
+static void cplus_scope(Arena *a, const ClspDoc *d, CpxAnalysis *an, size_t start, size_t end, int scope,
+                        int parent_sym, const char *scope_name) {
+    if (scope == 1) cplus_scope_class(a, d, an, start, end, parent_sym, scope_name);
+    else cplus_scope_global(a, d, an, start, end);
+}
+
+static void cplus_analyze(Arena *a, const ClspDoc *doc, CpxAnalysis *an) {
+    an->lang = LANG_CPLUS;
+    cplus_lex(a, doc, an);
+    cplus_brackets(a, doc, an);
+    cplus_scope(a, doc, an, 0, an->ntoks, 0, -1, (const char *)0);
+}
+
+/* ---- C+ feature helpers ------------------------------------------------ */
+
+static CTok *cplus_tok_at(CpxAnalysis *an, size_t off) {
+    for (size_t i = 0; i < an->ntoks; i++) {
+        CTok *t = &an->toks[i];
+        if (t->kind != CT_IDENT) continue;
+        if (off >= t->start && off <= t->end) return t;
+    }
+    return (CTok *)0;
+}
+
+static const char *cplus_kind_label(int kind) {
+    switch (kind) {
+        case SK_CLASS: return "class";
+        case SK_STRUCT: return "struct";
+        case SK_ENUM: return "enum";
+        case SK_ENUM_MEMBER: return "enumerator";
+        case SK_METHOD: return "method";
+        case SK_CONSTRUCTOR: return "constructor";
+        case SK_FIELD: return "field";
+        case SK_FUNCTION: return "function";
+        case SK_VARIABLE: return "variable";
+        case SK_CONSTANT: return "macro";
+    }
+    return "symbol";
+}
+
+static int cplus_completion_kind(int kind) {
+    switch (kind) {
+        case SK_CLASS: case SK_STRUCT: return 7;
+        case SK_ENUM: return 13;
+        case SK_ENUM_MEMBER: return 20;
+        case SK_METHOD: case SK_CONSTRUCTOR: return 2;
+        case SK_FIELD: return 5;
+        case SK_FUNCTION: return 3;
+        case SK_VARIABLE: return 6;
+        case SK_CONSTANT: return 21;
+    }
+    return 6;
+}
+
+static int cplus_symbol_matches(const ClspSym *s, const char *query) {
+    if (query == (const char *)0 || query[0] == 0) return 1;
+    size_t qn = strlen(query);
+    size_t sn = strlen(s->name);
+    if (qn > sn) return 0;
+    for (size_t i = 0; i + qn <= sn; i++) {
+        size_t k = 0;
+        while (k < qn && tolower((unsigned char)s->name[i + k]) == tolower((unsigned char)query[k])) k++;
+        if (k == qn) return 1;
+    }
+    return 0;
+}
+
+static int json_symbol_matches(const ClspSym *s, const char *query) {
+    return cplus_symbol_matches(s, query);
+}
+
+static const char *cplus_keywords[] = {
+    "auto", "bool", "break", "case", "char", "class", "const", "continue", "default", "defer", "do",
+    "double", "drop", "else", "enum", "error", "extern", "false", "float", "for", "if", "inline", "int",
+    "long", "namespace", "new", "nullptr", "override", "private", "protected", "public", "return", "short",
+    "signed", "sizeof", "static", "struct", "switch", "template", "this", "true", "typedef", "typename",
+    "union", "unsigned", "using", "virtual", "void", "volatile", "while",
+    "size_t", "ssize_t", "ptrdiff_t", "intptr_t", "uintptr_t",
+    "int8_t", "int16_t", "int32_t", "int64_t", "uint8_t", "uint16_t", "uint32_t", "uint64_t",
+    "NULL", (const char *)0
+};
+
+#endif

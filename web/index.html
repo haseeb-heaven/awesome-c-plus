@@ -156,10 +156,10 @@
 
 <footer>
   <div>Everything on this page is real WebAssembly compiled from the <code>games/</code> projects
-  (last-drop, formula-cplus, snake, maze-3d, retro-maze-3d, pacman, doom-cplus) and the <code>apps/</code> CLI projects
-  (uq, python-parser, cplusdb, mu, cpip, tic-tac-toe). Rebuild with <code>web/build-wasm.sh</code>; the wasm modules and
+  (last-drop, formula-cplus, snake, maze-3d, retro-maze-3d, pacman, doom-cplus, tic-tac-toe) and the <code>apps/</code> CLI projects
+  (uq, cpython, cplusdb, mu, cpip). Rebuild with <code>web/build-wasm.sh</code>; the wasm modules and
   this page's base64 bundle live under <code>web/wasm/</code>. Works straight from disk (<code>file://</code>) or any static server.</div>
-  <div class="note">Game API per module: <code>cp_init()</code>, <code>cp_frame(dt, held, pressed)</code>, <code>cp_drag(ax, az, down)</code> (last-drop), <code>cp_mode()</code> / <code>cp_speed()</code> (formula-cplus), <code>cp_fb()</code>, <code>cp_w()</code>, <code>cp_h()</code>.
+  <div class="note">Game API per module: <code>cp_init()</code>, <code>cp_frame(dt, held, pressed)</code>, <code>cp_drag(ax, az, down)</code> (last-drop), <code>cp_pointer(x, y, down)</code> (tic-tac-toe), <code>cp_mode()</code> / <code>cp_speed()</code> (formula-cplus), <code>cp_fb()</code>, <code>cp_w()</code>, <code>cp_h()</code>.
   CLI API per module: <code>shim_reset()</code>, <code>shim_vfs_put()</code>, <code>shim_set_argv()</code>, <code>shim_set_stdin()</code>, <code>shim_run()</code>, captured stdout/stderr getters.</div>
 </footer>
 
@@ -205,15 +205,19 @@
       tagline: 'The real DOOM shareware Episode 1, ported from R44VC0RP/bloom to Modern C+, running in WebAssembly: the same 320×200 software renderer and pure engine as the SDL3 build, with E1M1–E1M9, monsters, weapons, automap and FM-synth audio. The shareware doom1.wad is fetched from web/wasm/doom1.wad. Press Enter to leave the title screen, choose a skill and start E1M1.',
       keys: [['W/↑','walk forward'],['S/↓','walk back'],['←/→','turn'],['A/D','strafe'],['Ctrl/Enter','fire / confirm'],['Space','use / confirm'],['Tab','automap'],['Shift','walk slowly']] },
 
+    { id: 'tic-tac-toe', wasm: 'tic-tac-toe', kind: 'game', name: 'tic-tac-toe', sub: 'drawn board · minimax AI',
+      tagline: 'Tic-tac-toe in Modern C+: a rounded 3x3 board with animated X and O strokes, mouse hover and click-to-play, an arrow-key cursor, a deterministic AI with Easy / Medium / Impossible (perfect minimax, never loses) difficulty, a wins / draws / losses scoreboard and a New Game button. The same C+ core drives the native SDL3 window and this canvas.',
+      keys: [['mouse','hover + click a cell'],['arrows','move cursor'],['Enter','place X / next round'],['1/2/3','Easy / Medium / Impossible'],['R','new game']] },
+
     { id: 'uq', wasm: 'uq', kind: 'app', name: 'uq', sub: 'JSON · YAML · TOML · XML',
       tagline: 'One node tree, four formats: parse and convert between JSON, YAML, TOML and XML, or query by dotted path. Files live in the terminal\'s in-memory file system.',
       files: { '/demo.json': DEMO_JSON, '/config.yaml': DEMO_YAML },
       examples: ['uq --help', 'uq convert --from json --to yaml /demo.json', 'uq get stats /demo.json', 'uq get targets[1] /demo.json --raw', 'uq convert --from yaml --to toml /config.yaml'],
       welcome: 'try: help   (demo files: /demo.json, /config.yaml)' },
-    { id: 'python-parser', wasm: 'python-parser', kind: 'app', name: 'python-parser', sub: 'Python 3 → AST',
+    { id: 'cpython', wasm: 'cpython', kind: 'app', name: 'cpython', sub: 'Python 3 → AST',
       tagline: 'Zero-copy Python 3 lexer and parser: every token and literal is a slice into the source buffer; AST nodes come from a chunked bump arena. Outputs JSON, S-expressions, tokens or stats.',
       files: { '/demo.py': DEMO_PY },
-      examples: ['python-parser --stats /demo.py', 'python-parser --json /demo.py', 'python-parser --sexp /demo.py', 'python-parser --tokens /demo.py'],
+      examples: ['cpython --stats /demo.py', 'cpython --json /demo.py', 'cpython --sexp /demo.py', 'cpython --tokens /demo.py'],
       welcome: 'try: help   (demo file: /demo.py)' },
     { id: 'cplusdb', wasm: 'cplusdb', kind: 'app', name: 'cplusdb', sub: 'git-style record DB',
       tagline: 'A single-file, append-only record database: content-addressed blobs, snapshots, branches, staging and diff. The file system persists between commands, so init → shell → log works across runs.',
@@ -228,11 +232,6 @@
       tagline: 'Pip-like installer for Python wheels: zip extraction, RECORD SHA-256 verification and an installed manifest. Needs a wheel file to install, so the useful no-file probes are list / verify / help.',
       examples: ['cpip --help', 'cpip list --target /site', 'cpip verify --target /site'],
       welcome: 'try: help   (no wheels are preloaded; list and verify work on an empty target)' },
-    { id: 'tic-tac-toe', wasm: 'tic-tac-toe', kind: 'app', name: 'tic-tac-toe', sub: 'CLI tic-tac-toe',
-      tagline: 'Terminal tic-tac-toe in Modern C+: you are X, the computer is O. The opponent takes a winning move, blocks yours, or falls back to the first free cell. Type a cell number 1-9 and press Enter (or run the whole scripted game).',
-      examples: ['tic-tac-toe'],
-      stdin: '5\n2\nq\n',
-      welcome: 'run: tic-tac-toe   then type 1-9 (q quits) in the stdin box or command' }
   ];
 
   var byId = {};

@@ -1,0 +1,1190 @@
+/* clsp — LSP server framework: JSON-RPC 2.0 stdio transport, method
+ * dispatcher, lifecycle state machine, document sync, analysis cache and the
+ * language feature handlers. */
+#ifndef CLSP_SERVER_HP
+#define CLSP_SERVER_HP
+
+#include "clsp_cplus.hp"
+
+#define SRV_UNINIT 0
+#define SRV_RUN 1
+#define SRV_SHUTDOWN 2
+
+#define TR_OK 1
+#define TR_EOF 0
+#define TR_ERR (-1)
+
+#define JSONRPC_PARSE_ERROR (-32700)
+#define JSONRPC_INVALID_REQUEST (-32600)
+#define JSONRPC_METHOD_NOT_FOUND (-32601)
+#define JSONRPC_INVALID_PARAMS (-32602)
+#define JSONRPC_INTERNAL_ERROR (-32603)
+#define JSONRPC_SERVER_NOT_INITIALIZED (-32002)
+#define JSONRPC_REQUEST_CANCELLED (-32800)
+
+#define CLSP_DEFAULT_MAX_MESSAGE (64u * 1024u * 1024u)
+
+/* ---- transport --------------------------------------------------------- */
+
+static int transport_read(FILE *in, Buf *body, size_t max_len, char *err, size_t errcap) {
+    Buf line = Buf();
+    int have_len = 0;
+    int saw_header = 0;
+    size_t content_len = 0;
+    size_t header_bytes = 0;
+    err[0] = 0;
+    for (;;) {
+        line.reset();
+        int c = fgetc(in);
+        if (c == EOF) {
+            line.drop();
+            if (!saw_header) return TR_EOF;
+            snprintf(err, errcap, "unexpected end of input while reading headers");
+            return TR_ERR;
+        }
+        saw_header = 1;
+        while (c != EOF && c != '\n') {
+            line.append_c((char)c);
+            header_bytes++;
+            if (header_bytes > 16384u) {
+                snprintf(err, errcap, "header block exceeds 16 KiB");
+                line.drop();
+                return TR_ERR;
+            }
+            c = fgetc(in);
+        }
+        size_t ll = line.len;
+        char *lt = line.cstr();
+        while (ll > 0 && (lt[ll - 1u] == '\r' || lt[ll - 1u] == '\n')) ll--;
+        if (ll == 0) {
+            if (have_len) break;
+            snprintf(err, errcap, "missing Content-Length header");
+            line.drop();
+            return TR_ERR;
+        }
+        char *colon = (char *)memchr(lt, ':', ll);
+        if (colon != (char *)0) {
+            size_t nlen = (size_t)(colon - lt);
+            char *val = colon + 1;
+            char *vend = lt + ll;
+            while (val < vend && (*val == ' ' || *val == '\t')) val++;
+            while (vend > val && (vend[-1] == ' ' || vend[-1] == '\t')) vend--;
+            if (nlen == 14u) {
+                int match = 1;
+                const char *want = "Content-Length";
+                for (size_t k = 0; k < 14u; k++) {
+                    if (tolower((unsigned char)lt[k]) != tolower((unsigned char)want[k])) {
+                        match = 0;
+                        break;
+                    }
+                }
+                if (match) {
+                    if (val == vend) {
+                        snprintf(err, errcap, "empty Content-Length header");
+                        line.drop();
+                        return TR_ERR;
+                    }
+                    size_t v = 0;
+                    for (char *p = val; p < vend; p++) {
+                        if (*p < '0' || *p > '9') {
+                            snprintf(err, errcap, "invalid Content-Length header");
+                            line.drop();
+                            return TR_ERR;
+                        }
+                        if (v > (max_len + 1u) / 10u) {
+                            snprintf(err, errcap, "message too large (Content-Length exceeds %zu bytes)", max_len);
+                            line.drop();
+                            return TR_ERR;
+                        }
+                        v = v * 10u + (size_t)(*p - '0');
+                    }
+                    content_len = v;
+                    have_len = 1;
+                }
+            }
+        }
+    }
+    line.drop();
+    if (content_len > max_len) {
+        snprintf(err, errcap, "message too large (Content-Length %zu exceeds %zu bytes)", content_len, max_len);
+        return TR_ERR;
+    }
+    body->reset();
+    body->reserve(content_len);
+    size_t got = 0;
+    if (content_len > 0) {
+        got = fread(body->cstr(), 1, content_len, in);
+    }
+    if (got != content_len) {
+        snprintf(err, errcap, "unexpected end of input in message body (%zu of %zu bytes)", got, content_len);
+        return TR_ERR;
+    }
+    body->len = content_len;
+    body->cstr()[content_len] = 0;
+    return TR_OK;
+}
+
+static int transport_write(FILE *out, const char *body, size_t len) {
+    if (fprintf(out, "Content-Length: %zu\r\n\r\n", len) < 0) return -1;
+    if (len > 0 && fwrite(body, 1, len, out) != len) return -1;
+    if (fflush(out) != 0) return -1;
+    return 0;
+}
+
+/* ---- analysis cache ---------------------------------------------------- */
+
+typedef struct DocumentAnalysis {
+    Arena arena;
+    int lang;
+    int ready;
+    JAnalysis ja;
+    CpxAnalysis ca;
+} DocumentAnalysis;
+
+static DocumentAnalysis *da_new(void) {
+    DocumentAnalysis *da = (DocumentAnalysis *)calloc(1u, sizeof(DocumentAnalysis));
+    if (da == (DocumentAnalysis *)0) abort();
+    da->lang = LANG_AUTO;
+    return da;
+}
+
+static void da_free(DocumentAnalysis *da) {
+    if (da == (DocumentAnalysis *)0) return;
+    da->arena.drop();
+    free(da);
+}
+
+static void da_run(DocumentAnalysis *da, const ClspDoc *doc) {
+    da->arena.reset();
+    memset(&da->ja, 0, sizeof(JAnalysis));
+    memset(&da->ca, 0, sizeof(CpxAnalysis));
+    da->lang = doc->lang;
+    if (doc->lang == LANG_JSON) json_analyze(&da->arena, doc, &da->ja);
+    else cplus_analyze(&da->arena, doc, &da->ca);
+    da->ready = 1;
+}
+
+static DiagList *da_diags(DocumentAnalysis *da) {
+    return da->lang == LANG_JSON ? &da->ja.diags : &da->ca.diags;
+}
+
+static SymList *da_syms(DocumentAnalysis *da) {
+    return da->lang == LANG_JSON ? &da->ja.syms : &da->ca.syms;
+}
+
+typedef struct CacheEntry {
+    char *uri;
+    DocumentAnalysis *da;
+} CacheEntry;
+
+typedef struct ClspServer {
+    FILE *in;
+    FILE *out;
+    FILE *logf;
+    int trace;
+    size_t max_message;
+    int state;
+    int exit_requested;
+    int exit_code;
+    int lang_override;
+    int publish;
+    ClspWorkspace *ws;
+    CacheEntry *cache;
+    size_t cache_count;
+    size_t cache_cap;
+    long long requests;
+    long long notifications;
+    char **cancel_ids;
+    size_t cancel_count;
+    size_t cancel_cap;
+    char errbuf[512];
+} ClspServer;
+
+static ClspServer *srv_new(void) {
+    ClspServer *s = (ClspServer *)calloc(1u, sizeof(ClspServer));
+    if (s == (ClspServer *)0) abort();
+    s->in = stdin;
+    s->out = stdout;
+    s->max_message = CLSP_DEFAULT_MAX_MESSAGE;
+    s->state = SRV_UNINIT;
+    s->publish = 1;
+    s->ws = ws_new();
+    return s;
+}
+
+static void srv_free(ClspServer *s) {
+    if (s == (ClspServer *)0) return;
+    for (size_t i = 0; i < s->cache_count; i++) {
+        free(s->cache[i].uri);
+        da_free(s->cache[i].da);
+    }
+    free(s->cache);
+    for (size_t i = 0; i < s->cancel_count; i++) free(s->cancel_ids[i]);
+    free(s->cancel_ids);
+    ws_free(s->ws);
+    if (s->logf != (FILE *)0) fclose(s->logf);
+    free(s);
+}
+
+static void srv_logf(ClspServer *s, const char *fmt, ...) {
+    if (s->logf == (FILE *)0) return;
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(s->logf, fmt, ap);
+    va_end(ap);
+    fflush(s->logf);
+}
+
+static CacheEntry *srv_cache_find(ClspServer *s, const char *uri) {
+    for (size_t i = 0; i < s->cache_count; i++) {
+        if (clsp_streq(s->cache[i].uri, uri)) return &s->cache[i];
+    }
+    return (CacheEntry *)0;
+}
+
+static DocumentAnalysis *srv_analysis(ClspServer *s, ClspDoc *doc) {
+    CacheEntry *e = srv_cache_find(s, doc->uri);
+    if (e == (CacheEntry *)0) {
+        if (s->cache_count == s->cache_cap) {
+            size_t ncap = s->cache_cap == 0 ? 8u : s->cache_cap * 2u;
+            CacheEntry *nc = (CacheEntry *)realloc(s->cache, ncap * sizeof(CacheEntry));
+            if (nc == (CacheEntry *)0) abort();
+            s->cache = nc;
+            s->cache_cap = ncap;
+        }
+        e = &s->cache[s->cache_count++];
+        e->uri = strdup(doc->uri);
+        e->da = da_new();
+        e->da->lang = LANG_AUTO;
+    }
+    if (!e->da->ready || e->da->lang != doc->lang) {
+        da_run(e->da, doc);
+    }
+    return e->da;
+}
+
+static void srv_cache_drop(ClspServer *s, const char *uri) {
+    for (size_t i = 0; i < s->cache_count; i++) {
+        if (clsp_streq(s->cache[i].uri, uri)) {
+            free(s->cache[i].uri);
+            da_free(s->cache[i].da);
+            for (size_t j = i + 1u; j < s->cache_count; j++) s->cache[j - 1u] = s->cache[j];
+            s->cache_count--;
+            return;
+        }
+    }
+}
+
+/* ---- JSON-RPC helpers -------------------------------------------------- */
+
+static JVal *lsp_pos(Arena *a, int line, int ch) {
+    JVal *p = jv_obj(a);
+    jobj_set(a, p, "line", jv_int(a, line));
+    jobj_set(a, p, "character", jv_int(a, ch));
+    return p;
+}
+
+static JVal *lsp_range(Arena *a, int sl, int sc, int el, int ec) {
+    JVal *r = jv_obj(a);
+    jobj_set(a, r, "start", lsp_pos(a, sl, sc));
+    jobj_set(a, r, "end", lsp_pos(a, el, ec));
+    return r;
+}
+
+static JVal *lsp_location(Arena *a, const char *uri, int sl, int sc, int el, int ec) {
+    JVal *l = jv_obj(a);
+    jobj_set(a, l, "uri", jv_str(a, uri));
+    jobj_set(a, l, "range", lsp_range(a, sl, sc, el, ec));
+    return l;
+}
+
+static void rpc_send(ClspServer *s, Arena *a, JVal *msg) {
+    Buf out = Buf();
+    json_write(&out, msg);
+    if (s->logf != (FILE *)0) srv_logf(s, "<<< %s\n", out.cstr());
+    transport_write(s->out, out.cstr(), out.len);
+    out.drop();
+    (void)a;
+}
+
+static void rpc_send_result(ClspServer *s, Arena *a, JVal *id, JVal *result) {
+    JVal *m = jv_obj(a);
+    jobj_set(a, m, "jsonrpc", jv_str(a, "2.0"));
+    jobj_set(a, m, "id", id != (JVal *)0 ? id : jv_null(a));
+    jobj_set(a, m, "result", result);
+    rpc_send(s, a, m);
+}
+
+static void rpc_send_error(ClspServer *s, Arena *a, JVal *id, int code, const char *msg) {
+    JVal *m = jv_obj(a);
+    jobj_set(a, m, "jsonrpc", jv_str(a, "2.0"));
+    jobj_set(a, m, "id", id != (JVal *)0 ? id : jv_null(a));
+    JVal *err = jv_obj(a);
+    jobj_set(a, err, "code", jv_int(a, code));
+    jobj_set(a, err, "message", jv_str(a, msg));
+    jobj_set(a, m, "error", err);
+    rpc_send(s, a, m);
+}
+
+static void rpc_send_notification(ClspServer *s, Arena *a, const char *method, JVal *params) {
+    JVal *m = jv_obj(a);
+    jobj_set(a, m, "jsonrpc", jv_str(a, "2.0"));
+    jobj_set(a, m, "method", jv_str(a, method));
+    jobj_set(a, m, "params", params);
+    rpc_send(s, a, m);
+}
+
+static int rpc_fail(ClspServer *s, int code, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(s->errbuf, sizeof(s->errbuf), fmt, ap);
+    va_end(ap);
+    return code;
+}
+
+static char *id_key(Arena *a, const JVal *id) {
+    if (id->kind == JV_STR) return a->fmt("s:%s", id->str);
+    if (id->kind == JV_NUM) return a->fmt("n:%.0f", id->num);
+    return a->fmt("z");
+}
+
+static int srv_cancelled(ClspServer *s, Arena *a, const JVal *id) {
+    char *key = id_key(a, id);
+    for (size_t i = 0; i < s->cancel_count; i++) {
+        if (clsp_streq(s->cancel_ids[i], key)) {
+            free(s->cancel_ids[i]);
+            for (size_t j = i + 1u; j < s->cancel_count; j++) s->cancel_ids[j - 1u] = s->cancel_ids[j];
+            s->cancel_count--;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void srv_cancel_add(ClspServer *s, Arena *a, const JVal *id) {
+    if (id == (const JVal *)0) return;
+    if (id->kind != JV_STR && id->kind != JV_NUM) return;
+    if (s->cancel_count == s->cancel_cap) {
+        size_t ncap = s->cancel_cap == 0 ? 8u : s->cancel_cap * 2u;
+        char **nc = (char **)realloc(s->cancel_ids, ncap * sizeof(char *));
+        if (nc == (char **)0) abort();
+        s->cancel_ids = nc;
+        s->cancel_cap = ncap;
+    }
+    char *key = id_key(a, id);
+    s->cancel_ids[s->cancel_count] = strdup(key);
+    s->cancel_count++;
+}
+
+/* ---- shared request parameter helpers ---------------------------------- */
+
+static ClspDoc *param_doc(ClspServer *s, JVal *params, int *err) {
+    JVal *td = jobj_get(params, "textDocument");
+    const char *uri = jobj_str(td, "uri", (const char *)0);
+    if (uri == (const char *)0) {
+        *err = rpc_fail(s, JSONRPC_INVALID_PARAMS, "Invalid params: textDocument.uri is required");
+        return (ClspDoc *)0;
+    }
+    ClspDoc *d = ws_find(s->ws, uri);
+    if (d == (ClspDoc *)0) {
+        *err = rpc_fail(s, JSONRPC_INVALID_PARAMS, "Invalid params: document is not open: %s", uri);
+        return (ClspDoc *)0;
+    }
+    *err = 0;
+    return d;
+}
+
+static int param_position(ClspServer *s, JVal *params, ClspDoc *d, size_t *out_off) {
+    JVal *pos = jobj_get(params, "position");
+    if (pos == (JVal *)0 || pos->kind != JV_OBJ) {
+        return rpc_fail(s, JSONRPC_INVALID_PARAMS, "Invalid params: position object is required");
+    }
+    JVal *lv = jobj_get(pos, "line");
+    JVal *cv = jobj_get(pos, "character");
+    if (lv == (JVal *)0 || cv == (JVal *)0 || lv->kind != JV_NUM || cv->kind != JV_NUM) {
+        return rpc_fail(s, JSONRPC_INVALID_PARAMS, "Invalid params: position.line and position.character must be numbers");
+    }
+    if (lv->num < 0 || cv->num < 0) {
+        return rpc_fail(s, JSONRPC_INVALID_PARAMS, "Invalid params: position.line and position.character must be non-negative");
+    }
+    *out_off = doc_offset_at(d, (int)lv->num, (int)cv->num);
+    return 0;
+}
+
+/* ---- diagnostics publishing -------------------------------------------- */
+
+static void srv_publish_diagnostics(ClspServer *s, ClspDoc *doc) {
+    if (!s->publish) return;
+    DocumentAnalysis *da = srv_analysis(s, doc);
+    DiagList *dl = da_diags(da);
+    Arena a = Arena();
+    JVal *params = jv_obj(&a);
+    jobj_set(&a, params, "uri", jv_str(&a, doc->uri));
+    jobj_set(&a, params, "version", jv_int(&a, doc->version));
+    JVal *arr = jv_arr(&a);
+    for (size_t i = 0; i < dl->count; i++) {
+        ClspDiag *d = &dl->items[i];
+        JVal *o = jv_obj(&a);
+        jobj_set(&a, o, "range", lsp_range(&a, d->line, d->col, d->end_line, d->end_col));
+        jobj_set(&a, o, "severity", jv_int(&a, d->severity));
+        jobj_set(&a, o, "code", jv_str(&a, d->code));
+        jobj_set(&a, o, "source", jv_str(&a, "clsp"));
+        jobj_set(&a, o, "message", jv_str(&a, d->message));
+        jarr_push(&a, arr, o);
+    }
+    jobj_set(&a, params, "diagnostics", arr);
+    srv_logf(s, "# publishDiagnostics uri=%s version=%d count=%zu lang=%s\n", doc->uri, doc->version, dl->count, lang_name(doc->lang));
+    rpc_send_notification(s, &a, "textDocument/publishDiagnostics", params);
+    a.drop();
+}
+
+/* ---- language feature builders ----------------------------------------- */
+
+static JVal *sym_to_docsym(Arena *a, SymList *syms, const int *first_child, const int *next_sib, int idx) {
+    ClspSym *sy = &syms->items[idx];
+    JVal *o = jv_obj(a);
+    jobj_set(a, o, "name", jv_str(a, sy->name));
+    jobj_set(a, o, "detail", jv_str(a, sy->detail));
+    jobj_set(a, o, "kind", jv_int(a, sy->kind));
+    jobj_set(a, o, "range", lsp_range(a, sy->line, sy->col, sy->end_line, sy->end_col));
+    jobj_set(a, o, "selectionRange", lsp_range(a, sy->sel_line, sy->sel_col, sy->sel_end_line, sy->sel_end_col));
+    JVal *kids = jv_arr(a);
+    for (int c = first_child[idx]; c >= 0; c = next_sib[c]) {
+        jarr_push(a, kids, sym_to_docsym(a, syms, first_child, next_sib, c));
+    }
+    jobj_set(a, o, "children", kids);
+    return o;
+}
+
+static JVal *build_document_symbols(Arena *a, SymList *syms) {
+    JVal *arr = jv_arr(a);
+    size_t n = syms->count;
+    if (n == 0) return arr;
+    int *first = (int *)a->alloc((n + 1u) * sizeof(int));
+    int *last = (int *)a->alloc((n + 1u) * sizeof(int));
+    int *next = (int *)a->alloc((n + 1u) * sizeof(int));
+    for (size_t i = 0; i < n; i++) {
+        first[i] = -1;
+        last[i] = -1;
+        next[i] = -1;
+    }
+    for (size_t i = 0; i < n; i++) {
+        int p = syms->items[i].parent;
+        if (p < 0 || (size_t)p >= n) continue;
+        if (first[p] < 0) first[p] = (int)i;
+        else next[last[p]] = (int)i;
+        last[p] = (int)i;
+    }
+    for (size_t i = 0; i < n; i++) {
+        if (syms->items[i].parent < 0) jarr_push(a, arr, sym_to_docsym(a, syms, first, next, (int)i));
+    }
+    return arr;
+}
+
+static const char *uri_basename(const char *uri) {
+    const char *slash = strrchr(uri, '/');
+    return slash != (const char *)0 ? slash + 1 : uri;
+}
+
+/* ---- request handlers -------------------------------------------------- */
+
+typedef int (*ReqFn)(ClspServer *s, Arena *a, JVal *params, JVal **out);
+typedef void (*NotifFn)(ClspServer *s, Arena *a, JVal *params);
+
+typedef struct ReqEntry {
+    const char *method;
+    ReqFn fn;
+} ReqEntry;
+
+typedef struct NotifEntry {
+    const char *method;
+    NotifFn fn;
+} NotifEntry;
+
+static int h_initialize(ClspServer *s, Arena *a, JVal *params, JVal **out) {
+    (void)params;
+    if (s->state != SRV_UNINIT) return rpc_fail(s, JSONRPC_INVALID_REQUEST, "Invalid Request: server is already initialized");
+    s->state = SRV_RUN;
+    JVal *res = jv_obj(a);
+    JVal *caps = jv_obj(a);
+    jobj_set(a, caps, "positionEncoding", jv_str(a, "utf-16"));
+    JVal *sync = jv_obj(a);
+    jobj_set(a, sync, "openClose", jv_bool(a, 1));
+    jobj_set(a, sync, "change", jv_int(a, 2));
+    JVal *save = jv_obj(a);
+    jobj_set(a, save, "includeText", jv_bool(a, 0));
+    jobj_set(a, sync, "save", save);
+    jobj_set(a, caps, "textDocumentSync", sync);
+    JVal *comp = jv_obj(a);
+    JVal *trig = jv_arr(a);
+    jarr_push(a, trig, jv_str(a, ":"));
+    jarr_push(a, trig, jv_str(a, "\""));
+    jarr_push(a, trig, jv_str(a, "."));
+    jarr_push(a, trig, jv_str(a, ">"));
+    jobj_set(a, comp, "triggerCharacters", trig);
+    jobj_set(a, comp, "resolveProvider", jv_bool(a, 0));
+    jobj_set(a, caps, "completionProvider", comp);
+    jobj_set(a, caps, "hoverProvider", jv_bool(a, 1));
+    jobj_set(a, caps, "definitionProvider", jv_bool(a, 1));
+    jobj_set(a, caps, "referencesProvider", jv_bool(a, 1));
+    jobj_set(a, caps, "documentSymbolProvider", jv_bool(a, 1));
+    jobj_set(a, caps, "workspaceSymbolProvider", jv_bool(a, 1));
+    jobj_set(a, res, "capabilities", caps);
+    JVal *info = jv_obj(a);
+    jobj_set(a, info, "name", jv_str(a, "clsp"));
+    jobj_set(a, info, "version", jv_str(a, CLSP_VERSION));
+    jobj_set(a, res, "serverInfo", info);
+    *out = res;
+    return 0;
+}
+
+static int h_shutdown(ClspServer *s, Arena *a, JVal *params, JVal **out) {
+    (void)params;
+    if (s->state == SRV_UNINIT) return rpc_fail(s, JSONRPC_SERVER_NOT_INITIALIZED, "Server not initialized");
+    if (s->state == SRV_SHUTDOWN) return rpc_fail(s, JSONRPC_INVALID_REQUEST, "Invalid Request: server is already shut down");
+    s->state = SRV_SHUTDOWN;
+    *out = jv_null(a);
+    return 0;
+}
+
+static int h_completion(ClspServer *s, Arena *a, JVal *params, JVal **out) {
+    int err = 0;
+    ClspDoc *doc = param_doc(s, params, &err);
+    if (doc == (ClspDoc *)0) return err;
+    size_t off = 0;
+    int prc = param_position(s, params, doc, &off);
+    if (prc != 0) return prc;
+    DocumentAnalysis *da = srv_analysis(s, doc);
+    JVal *items = jv_arr(a);
+    if (doc->lang == LANG_JSON) {
+        JCtxResult ctx;
+        json_ctx_at(doc, off, &ctx);
+        const char *prefix = ctx.prefix;
+        size_t plen = strlen(prefix);
+        int want_keys = ctx.kind == JCTX_KEY || ctx.kind == JCTX_IN_STRING_KEY;
+        int inside_string = ctx.kind == JCTX_IN_STRING_KEY || ctx.kind == JCTX_IN_STRING_VALUE;
+        if (want_keys || ctx.kind == JCTX_VALUE) {
+            /* collect workspace key names (deduped, insertion-ordered) */
+            const char **names = (const char **)a->alloc(1024u * sizeof(char *));
+            size_t ncount = 0;
+            for (size_t di = 0; di < s->ws->count && ncount < 1024u; di++) {
+                ClspDoc *od = s->ws->docs[di];
+                if (od->lang != LANG_JSON) continue;
+                DocumentAnalysis *oda = srv_analysis(s, od);
+                for (size_t ki = 0; ki < oda->ja.keys.count && ncount < 1024u; ki++) {
+                    const char *kn = oda->ja.keys.items[ki].name;
+                    if (plen > 0 && strncmp(kn, prefix, plen) != 0) continue;
+                    int dup = 0;
+                    for (size_t x = 0; x < ncount; x++) {
+                        if (clsp_streq(names[x], kn)) {
+                            dup = 1;
+                            break;
+                        }
+                    }
+                    if (!dup) names[ncount++] = kn;
+                }
+            }
+            for (size_t i = 0; i < ncount; i++) {
+                JVal *it = jv_obj(a);
+                char *label = inside_string ? a->strdup(names[i]) : a->fmt("\"%s\"", names[i]);
+                jobj_set(a, it, "label", jv_str(a, label));
+                jobj_set(a, it, "kind", jv_int(a, 10));
+                jobj_set(a, it, "detail", jv_str(a, "JSON key"));
+                jobj_set(a, it, "insertText", jv_str(a, label));
+                jobj_set(a, it, "sortText", jv_str(a, a->fmt("0%04zu", i)));
+                jarr_push(a, items, it);
+            }
+        }
+        if (want_keys && !inside_string) {
+            JVal *it = jv_obj(a);
+            jobj_set(a, it, "label", jv_str(a, "\"\""));
+            jobj_set(a, it, "kind", jv_int(a, 15));
+            jobj_set(a, it, "detail", jv_str(a, "empty key"));
+            jobj_set(a, it, "insertText", jv_str(a, "\"\""));
+            jobj_set(a, it, "sortText", jv_str(a, "z001"));
+            jarr_push(a, items, it);
+        }
+        if (ctx.kind == JCTX_VALUE || ctx.kind == JCTX_IN_STRING_VALUE) {
+            const char *kws[3] = {"true", "false", "null"};
+            for (int i = 0; i < 3; i++) {
+                if (plen > 0 && strncmp(kws[i], prefix, plen) != 0) continue;
+                JVal *it = jv_obj(a);
+                jobj_set(a, it, "label", jv_str(a, kws[i]));
+                jobj_set(a, it, "kind", jv_int(a, 12));
+                jobj_set(a, it, "detail", jv_str(a, "JSON literal"));
+                jobj_set(a, it, "insertText", jv_str(a, kws[i]));
+                jobj_set(a, it, "sortText", jv_str(a, a->fmt("1%03d", i)));
+                jarr_push(a, items, it);
+            }
+        }
+        if (ctx.kind == JCTX_VALUE && plen == 0) {
+            const char *snips[4] = {"{}", "[]", "\"\"", "0"};
+            const char *details[4] = {"object", "array", "string", "number"};
+            for (int i = 0; i < 4; i++) {
+                JVal *it = jv_obj(a);
+                jobj_set(a, it, "label", jv_str(a, snips[i]));
+                jobj_set(a, it, "kind", jv_int(a, 15));
+                jobj_set(a, it, "detail", jv_str(a, details[i]));
+                jobj_set(a, it, "insertText", jv_str(a, snips[i]));
+                jobj_set(a, it, "sortText", jv_str(a, a->fmt("2%03d", i)));
+                jarr_push(a, items, it);
+            }
+        }
+    } else {
+        /* C+ completion: identifier prefix before the cursor */
+        size_t p = off;
+        while (p > 0) {
+            unsigned char c = (unsigned char)doc->text[p - 1u];
+            if (cplus_ident_char(c)) p--;
+            else break;
+        }
+        size_t plen = off - p;
+        if (plen > 120u) plen = 120u;
+        Buf pbuf = Buf();
+        pbuf.append_n(doc->text + p, plen);
+        const char *prefix = pbuf.cstr();
+        SymList *syms = da_syms(da);
+        int si = 0;
+        for (size_t i = 0; i < syms->count && si < 400; i++) {
+            const char *nm = syms->items[i].name;
+            if (plen > 0 && strncmp(nm, prefix, plen) != 0) continue;
+            JVal *it = jv_obj(a);
+            jobj_set(a, it, "label", jv_str(a, nm));
+            jobj_set(a, it, "kind", jv_int(a, cplus_completion_kind(syms->items[i].kind)));
+            jobj_set(a, it, "detail", jv_str(a, syms->items[i].detail));
+            jobj_set(a, it, "insertText", jv_str(a, nm));
+            jobj_set(a, it, "sortText", jv_str(a, a->fmt("0%04d", si)));
+            jarr_push(a, items, it);
+            si++;
+        }
+        for (int k = 0; cplus_keywords[k] != (const char *)0; k++) {
+            const char *kw = cplus_keywords[k];
+            if (plen > 0 && strncmp(kw, prefix, plen) != 0) continue;
+            JVal *it = jv_obj(a);
+            jobj_set(a, it, "label", jv_str(a, kw));
+            jobj_set(a, it, "kind", jv_int(a, 14));
+            jobj_set(a, it, "detail", jv_str(a, "C+ keyword"));
+            jobj_set(a, it, "insertText", jv_str(a, kw));
+            jobj_set(a, it, "sortText", jv_str(a, a->fmt("1%04d", k)));
+            jarr_push(a, items, it);
+        }
+        pbuf.drop();
+    }
+    JVal *res = jv_obj(a);
+    jobj_set(a, res, "isIncomplete", jv_bool(a, 0));
+    jobj_set(a, res, "items", items);
+    *out = res;
+    return 0;
+}
+
+static const ClspSym *find_sym_by_name(const SymList *syms, const char *name) {
+    for (size_t i = 0; i < syms->count; i++) {
+        if (clsp_streq(syms->items[i].name, name)) return &syms->items[i];
+    }
+    return (const ClspSym *)0;
+}
+
+static int h_hover(ClspServer *s, Arena *a, JVal *params, JVal **out) {
+    int err = 0;
+    ClspDoc *doc = param_doc(s, params, &err);
+    if (doc == (ClspDoc *)0) return err;
+    size_t off = 0;
+    int prc = param_position(s, params, doc, &off);
+    if (prc != 0) return prc;
+    DocumentAnalysis *da = srv_analysis(s, doc);
+    *out = jv_null(a);
+    if (doc->lang == LANG_JSON) {
+        JKeyRef *k = json_key_at(doc, &da->ja, off);
+        if (k != (JKeyRef *)0) {
+            int sl = 0, sc = 0, el = 0, ec = 0;
+            doc_pos_at(doc, k->start, &sl, &sc);
+            doc_pos_at(doc, k->end, &el, &ec);
+            char md[512];
+            snprintf(md, sizeof(md), "**JSON key** `%.200s`\n\nType: %s\n\nPath: `%s`", k->name, k->type_desc, k->path);
+            JVal *res = jv_obj(a);
+            JVal *contents = jv_obj(a);
+            jobj_set(a, contents, "kind", jv_str(a, "markdown"));
+            jobj_set(a, contents, "value", jv_str(a, md));
+            jobj_set(a, res, "contents", contents);
+            jobj_set(a, res, "range", lsp_range(a, sl, sc, el, ec));
+            *out = res;
+            return 0;
+        }
+        JNodeRef *nr = json_node_at(&da->ja, off, (JNodeRef *)0);
+        if (nr != (JNodeRef *)0) {
+            size_t rs = nr->node->start;
+            size_t re = nr->node->end;
+            if (nr->node->kind == JV_OBJ || nr->node->kind == JV_ARR) re = rs + 1u;
+            if (re > nr->node->end) re = nr->node->end;
+            if (off < re) {
+                char desc[96];
+                jw_type_desc(a, nr->node, desc, sizeof(desc));
+                char md[512];
+                snprintf(md, sizeof(md), "**JSON %s**\n\nPath: `%s`", desc, nr->path);
+                int sl = 0, sc = 0, el = 0, ec = 0;
+                doc_pos_at(doc, rs, &sl, &sc);
+                doc_pos_at(doc, re, &el, &ec);
+                JVal *res = jv_obj(a);
+                JVal *contents = jv_obj(a);
+                jobj_set(a, contents, "kind", jv_str(a, "markdown"));
+                jobj_set(a, contents, "value", jv_str(a, md));
+                jobj_set(a, res, "contents", contents);
+                jobj_set(a, res, "range", lsp_range(a, sl, sc, el, ec));
+                *out = res;
+            }
+        }
+        return 0;
+    }
+    CTok *t = cplus_tok_at(&da->ca, off);
+    if (t == (CTok *)0) return 0;
+    char *name = ctok_dup(a, doc, t);
+    const ClspSym *hit = find_sym_by_name(&da->ca.syms, name);
+    const char *owner_uri = doc->uri;
+    int sym_idx = -1;
+    if (hit != (const ClspSym *)0) {
+        sym_idx = (int)(hit - da->ca.syms.items);
+    } else {
+        for (size_t di = 0; di < s->ws->count && hit == (const ClspSym *)0; di++) {
+            ClspDoc *od = s->ws->docs[di];
+            if (od->lang != LANG_CPLUS || clsp_streq(od->uri, doc->uri)) continue;
+            DocumentAnalysis *oda = srv_analysis(s, od);
+            const ClspSym *h2 = find_sym_by_name(&oda->ca.syms, name);
+            if (h2 != (const ClspSym *)0) {
+                hit = h2;
+                owner_uri = od->uri;
+                sym_idx = (int)(h2 - oda->ca.syms.items);
+            }
+        }
+    }
+    char md[512];
+    if (hit != (const ClspSym *)0) {
+        snprintf(md, sizeof(md), "**C+ %s** `%.200s`\n\n%s — declared at line %d in `%s`", cplus_kind_label(hit->kind),
+                 name, hit->detail, hit->line + 1, uri_basename(owner_uri));
+    } else {
+        snprintf(md, sizeof(md), "**C+ identifier** `%.200s`\n\nNo declaration found in open documents.", name);
+    }
+    (void)sym_idx;
+    JVal *res = jv_obj(a);
+    JVal *contents = jv_obj(a);
+    jobj_set(a, contents, "kind", jv_str(a, "markdown"));
+    jobj_set(a, contents, "value", jv_str(a, md));
+    jobj_set(a, res, "contents", contents);
+    jobj_set(a, res, "range", lsp_range(a, t->line, t->col, t->end_line, t->end_col));
+    *out = res;
+    return 0;
+}
+
+static int h_definition(ClspServer *s, Arena *a, JVal *params, JVal **out) {
+    int err = 0;
+    ClspDoc *doc = param_doc(s, params, &err);
+    if (doc == (ClspDoc *)0) return err;
+    size_t off = 0;
+    int prc = param_position(s, params, doc, &off);
+    if (prc != 0) return prc;
+    DocumentAnalysis *da = srv_analysis(s, doc);
+    *out = jv_null(a);
+    if (doc->lang == LANG_JSON) {
+        JKeyRef *k = json_key_at(doc, &da->ja, off);
+        if (k == (JKeyRef *)0) return 0;
+        for (size_t di = 0; di < s->ws->count; di++) {
+            ClspDoc *od = s->ws->docs[di];
+            if (od->lang != LANG_JSON) continue;
+            DocumentAnalysis *oda = srv_analysis(s, od);
+            for (size_t i = 0; i < oda->ja.keys.count; i++) {
+                JKeyRef *tk = &oda->ja.keys.items[i];
+                if (clsp_streq(tk->name, k->name)) {
+                    int sl = 0, sc = 0, el = 0, ec = 0;
+                    doc_pos_at(od, tk->start, &sl, &sc);
+                    doc_pos_at(od, tk->end, &el, &ec);
+                    *out = lsp_location(a, od->uri, sl, sc, el, ec);
+                    return 0;
+                }
+            }
+        }
+        return 0;
+    }
+    CTok *t = cplus_tok_at(&da->ca, off);
+    if (t == (CTok *)0) return 0;
+    char *name = ctok_dup(a, doc, t);
+    const ClspSym *hit = find_sym_by_name(&da->ca.syms, name);
+    if (hit != (const ClspSym *)0) {
+        *out = lsp_location(a, doc->uri, hit->sel_line, hit->sel_col, hit->sel_end_line, hit->sel_end_col);
+        return 0;
+    }
+    for (size_t di = 0; di < s->ws->count; di++) {
+        ClspDoc *od = s->ws->docs[di];
+        if (od->lang != LANG_CPLUS || clsp_streq(od->uri, doc->uri)) continue;
+        DocumentAnalysis *oda = srv_analysis(s, od);
+        const ClspSym *h2 = find_sym_by_name(&oda->ca.syms, name);
+        if (h2 != (const ClspSym *)0) {
+            *out = lsp_location(a, od->uri, h2->sel_line, h2->sel_col, h2->sel_end_line, h2->sel_end_col);
+            return 0;
+        }
+    }
+    return 0;
+}
+
+static int h_references(ClspServer *s, Arena *a, JVal *params, JVal **out) {
+    int err = 0;
+    ClspDoc *doc = param_doc(s, params, &err);
+    if (doc == (ClspDoc *)0) return err;
+    size_t off = 0;
+    int prc = param_position(s, params, doc, &off);
+    if (prc != 0) return prc;
+    DocumentAnalysis *da = srv_analysis(s, doc);
+    JVal *context = jobj_get(params, "context");
+    int include_decl = jobj_bool(context, "includeDeclaration", 1);
+    JVal *locs = jv_arr(a);
+    if (doc->lang == LANG_JSON) {
+        JKeyRef *k = json_key_at(doc, &da->ja, off);
+        if (k == (JKeyRef *)0) {
+            *out = locs;
+            return 0;
+        }
+        char *name = a->strdup(k->name);
+        int skipped_decl = 0;
+        for (size_t di = 0; di < s->ws->count; di++) {
+            ClspDoc *od = s->ws->docs[di];
+            if (od->lang != LANG_JSON) continue;
+            DocumentAnalysis *oda = srv_analysis(s, od);
+            for (size_t i = 0; i < oda->ja.keys.count; i++) {
+                JKeyRef *tk = &oda->ja.keys.items[i];
+                if (!clsp_streq(tk->name, name)) continue;
+                if (!include_decl && !skipped_decl) {
+                    skipped_decl = 1;
+                    continue;
+                }
+                int sl = 0, sc = 0, el = 0, ec = 0;
+                doc_pos_at(od, tk->start, &sl, &sc);
+                doc_pos_at(od, tk->end, &el, &ec);
+                jarr_push(a, locs, lsp_location(a, od->uri, sl, sc, el, ec));
+            }
+        }
+        *out = locs;
+        return 0;
+    }
+    CTok *t = cplus_tok_at(&da->ca, off);
+    if (t == (CTok *)0) {
+        *out = locs;
+        return 0;
+    }
+    char *name = ctok_dup(a, doc, t);
+    const ClspSym *decl = (const ClspSym *)0;
+    const char *decl_uri = (const char *)0;
+    for (size_t di = 0; di < s->ws->count && decl == (const ClspSym *)0; di++) {
+        ClspDoc *od = s->ws->docs[di];
+        if (od->lang != LANG_CPLUS) continue;
+        DocumentAnalysis *oda = srv_analysis(s, od);
+        const ClspSym *h2 = find_sym_by_name(&oda->ca.syms, name);
+        if (h2 != (const ClspSym *)0) {
+            decl = h2;
+            decl_uri = od->uri;
+        }
+    }
+    int decl_skipped = 0;
+    for (size_t di = 0; di < s->ws->count; di++) {
+        ClspDoc *od = s->ws->docs[di];
+        if (od->lang != LANG_CPLUS) continue;
+        DocumentAnalysis *oda = srv_analysis(s, od);
+        for (size_t i = 0; i < oda->ca.ntoks; i++) {
+            CTok *tk = &oda->ca.toks[i];
+            if (tk->kind != CT_IDENT) continue;
+            size_t nlen = tk->end - tk->start;
+            if (nlen != strlen(name) || memcmp(od->text + tk->start, name, nlen) != 0) continue;
+            if (!include_decl && decl != (const ClspSym *)0 && decl_uri != (const char *)0) {
+                if (clsp_streq(od->uri, decl_uri) && !decl_skipped && tk->line == decl->sel_line && tk->col == decl->sel_col) {
+                    decl_skipped = 1;
+                    continue;
+                }
+            }
+            jarr_push(a, locs, lsp_location(a, od->uri, tk->line, tk->col, tk->end_line, tk->end_col));
+        }
+    }
+    *out = locs;
+    return 0;
+}
+
+static int h_document_symbol(ClspServer *s, Arena *a, JVal *params, JVal **out) {
+    int err = 0;
+    ClspDoc *doc = param_doc(s, params, &err);
+    if (doc == (ClspDoc *)0) return err;
+    DocumentAnalysis *da = srv_analysis(s, doc);
+    *out = build_document_symbols(a, da_syms(da));
+    return 0;
+}
+
+static int h_workspace_symbol(ClspServer *s, Arena *a, JVal *params, JVal **out) {
+    const char *query = jobj_str(params, "query", "");
+    JVal *arr = jv_arr(a);
+    size_t total = 0;
+    for (size_t di = 0; di < s->ws->count && total < 1000u; di++) {
+        ClspDoc *od = s->ws->docs[di];
+        DocumentAnalysis *oda = srv_analysis(s, od);
+        SymList *syms = da_syms(oda);
+        for (size_t i = 0; i < syms->count && total < 1000u; i++) {
+            ClspSym *sy = &syms->items[i];
+            int ok = od->lang == LANG_JSON ? json_symbol_matches(sy, query) : cplus_symbol_matches(sy, query);
+            if (!ok) continue;
+            JVal *o = jv_obj(a);
+            jobj_set(a, o, "name", jv_str(a, sy->name));
+            jobj_set(a, o, "kind", jv_int(a, sy->kind));
+            jobj_set(a, o, "containerName", jv_str(a, uri_basename(od->uri)));
+            jobj_set(a, o, "location", lsp_location(a, od->uri, sy->sel_line, sy->sel_col, sy->sel_end_line, sy->sel_end_col));
+            jarr_push(a, arr, o);
+            total++;
+        }
+    }
+    *out = arr;
+    return 0;
+}
+
+static const ReqEntry REQ_TABLE[] = {
+    {"initialize", h_initialize},
+    {"shutdown", h_shutdown},
+    {"textDocument/completion", h_completion},
+    {"textDocument/hover", h_hover},
+    {"textDocument/definition", h_definition},
+    {"textDocument/references", h_references},
+    {"textDocument/documentSymbol", h_document_symbol},
+    {"workspace/symbol", h_workspace_symbol},
+    {0, 0}
+};
+
+/* ---- notification handlers --------------------------------------------- */
+
+static void n_did_open(ClspServer *s, Arena *a, JVal *params) {
+    (void)a;
+    if (s->state != SRV_RUN) return;
+    JVal *td = jobj_get(params, "textDocument");
+    const char *uri = jobj_str(td, "uri", (const char *)0);
+    const char *text = jobj_str(td, "text", (const char *)0);
+    const char *lang_id = jobj_str(td, "languageId", (const char *)0);
+    int version = jobj_int(td, "version", 0);
+    if (uri == (const char *)0 || text == (const char *)0) return;
+    int lang = detect_lang(s->lang_override, lang_id, uri, text, strlen(text));
+    srv_cache_drop(s, uri);
+    ClspDoc *doc = ws_open(s->ws, uri, lang, text, strlen(text), version);
+    srv_publish_diagnostics(s, doc);
+}
+
+static void n_did_change(ClspServer *s, Arena *a, JVal *params) {
+    (void)a;
+    if (s->state != SRV_RUN) return;
+    JVal *td = jobj_get(params, "textDocument");
+    const char *uri = jobj_str(td, "uri", (const char *)0);
+    if (uri == (const char *)0) return;
+    ClspDoc *doc = ws_find(s->ws, uri);
+    if (doc == (ClspDoc *)0) return;
+    JVal *changes = jobj_get(params, "contentChanges");
+    if (changes != (JVal *)0 && changes->kind == JV_ARR) {
+        for (size_t i = 0; i < changes->count; i++) {
+            JVal *ch = changes->items[i];
+            if (ch->kind != JV_OBJ) continue;
+            const char *text = jobj_str(ch, "text", (const char *)0);
+            if (text == (const char *)0) continue;
+            JVal *range = jobj_get(ch, "range");
+            int ok = 1;
+            if (range != (JVal *)0 && range->kind == JV_OBJ) {
+                JVal *st = jobj_get(range, "start");
+                JVal *en = jobj_get(range, "end");
+                int sl = jobj_int(st, "line", -1);
+                int sc = jobj_int(st, "character", -1);
+                int el = jobj_int(en, "line", -1);
+                int ec = jobj_int(en, "character", -1);
+                if (sl < 0 || sc < 0 || el < 0 || ec < 0) ok = 0;
+                else ok = doc_apply_change(doc, 1, sl, sc, el, ec, text, strlen(text));
+            } else {
+                ok = doc_apply_change(doc, 0, 0, 0, 0, 0, text, strlen(text));
+            }
+            if (!ok) srv_logf(s, "# didChange: rejected out-of-range edit\n");
+        }
+    }
+    int ver = jobj_int(td, "version", -1);
+    if (ver >= 0) doc->version = ver;
+    srv_cache_drop(s, uri);
+    srv_publish_diagnostics(s, doc);
+}
+
+static void n_did_save(ClspServer *s, Arena *a, JVal *params) {
+    (void)a;
+    if (s->state != SRV_RUN) return;
+    JVal *td = jobj_get(params, "textDocument");
+    const char *uri = jobj_str(td, "uri", (const char *)0);
+    if (uri == (const char *)0) return;
+    ClspDoc *doc = ws_find(s->ws, uri);
+    if (doc == (ClspDoc *)0) return;
+    const char *text = jobj_str(params, "text", (const char *)0);
+    if (text != (const char *)0) {
+        doc_set_text(doc, text, strlen(text));
+        srv_cache_drop(s, uri);
+    }
+    srv_publish_diagnostics(s, doc);
+}
+
+static void n_did_close(ClspServer *s, Arena *a, JVal *params) {
+    (void)a;
+    if (s->state != SRV_RUN) return;
+    JVal *td = jobj_get(params, "textDocument");
+    const char *uri = jobj_str(td, "uri", (const char *)0);
+    if (uri == (const char *)0) return;
+    ws_close(s->ws, uri);
+    srv_cache_drop(s, uri);
+    if (s->publish) {
+        Arena aa = Arena();
+        JVal *p = jv_obj(&aa);
+        jobj_set(&aa, p, "uri", jv_str(&aa, uri));
+        JVal *arr = jv_arr(&aa);
+        jobj_set(&aa, p, "diagnostics", arr);
+        rpc_send_notification(s, &aa, "textDocument/publishDiagnostics", p);
+        aa.drop();
+    }
+}
+
+static void n_cancel(ClspServer *s, Arena *a, JVal *params) {
+    JVal *id = jobj_get(params, "id");
+    if (id != (JVal *)0) srv_cancel_add(s, a, id);
+}
+
+static void n_exit(ClspServer *s, Arena *a, JVal *params) {
+    (void)a;
+    (void)params;
+    s->exit_requested = 1;
+    s->exit_code = s->state == SRV_SHUTDOWN ? 0 : 1;
+}
+
+static void n_noop(ClspServer *s, Arena *a, JVal *params) {
+    (void)s;
+    (void)a;
+    (void)params;
+}
+
+static const NotifEntry NOTIF_TABLE[] = {
+    {"initialized", n_noop},
+    {"exit", n_exit},
+    {"textDocument/didOpen", n_did_open},
+    {"textDocument/didChange", n_did_change},
+    {"textDocument/didSave", n_did_save},
+    {"textDocument/didClose", n_did_close},
+    {"$/cancelRequest", n_cancel},
+    {"$/setTrace", n_noop},
+    {"workspace/didChangeConfiguration", n_noop},
+    {"workspace/didChangeWatchedFiles", n_noop},
+    {0, 0}
+};
+
+/* ---- message dispatch -------------------------------------------------- */
+
+static void srv_handle_message(ClspServer *s, Arena *a, JVal *msg) {
+    if (msg->kind == JV_ARR) {
+        rpc_send_error(s, a, (JVal *)0, JSONRPC_INVALID_REQUEST, "Invalid Request: batch requests are not supported");
+        return;
+    }
+    if (msg->kind != JV_OBJ) {
+        rpc_send_error(s, a, (JVal *)0, JSONRPC_INVALID_REQUEST, "Invalid Request: message must be a JSON object");
+        return;
+    }
+    JVal *idv = jobj_get(msg, "id");
+    int has_id = idv != (JVal *)0;
+    if (has_id && idv->kind != JV_STR && idv->kind != JV_NUM && idv->kind != JV_NULL) {
+        rpc_send_error(s, a, (JVal *)0, JSONRPC_INVALID_REQUEST, "Invalid Request: id must be a string, number or null");
+        return;
+    }
+    JVal *id = has_id ? idv : (JVal *)0;
+    const char *ver = jobj_str(msg, "jsonrpc", (const char *)0);
+    if (ver == (const char *)0 || !clsp_streq(ver, "2.0")) {
+        rpc_send_error(s, a, id, JSONRPC_INVALID_REQUEST, "Invalid Request: jsonrpc must be \"2.0\"");
+        return;
+    }
+    JVal *mv = jobj_get(msg, "method");
+    if (mv == (JVal *)0 || mv->kind != JV_STR) {
+        if (has_id) rpc_send_error(s, a, id, JSONRPC_INVALID_REQUEST, "Invalid Request: method must be a string");
+        return;
+    }
+    const char *method = mv->str;
+    JVal *params = jobj_get(msg, "params");
+    if (params == (JVal *)0 || params->kind != JV_OBJ) params = jv_obj(a);
+    if (has_id) {
+        if (srv_cancelled(s, a, id)) {
+            rpc_send_error(s, a, id, JSONRPC_REQUEST_CANCELLED, "Request cancelled");
+            return;
+        }
+        ReqFn fn = (ReqFn)0;
+        for (int i = 0; REQ_TABLE[i].method != (const char *)0; i++) {
+            if (clsp_streq(REQ_TABLE[i].method, method)) {
+                fn = REQ_TABLE[i].fn;
+                break;
+            }
+        }
+        if (fn == (ReqFn)0) {
+            rpc_send_error(s, a, id, JSONRPC_METHOD_NOT_FOUND, "Method not found");
+            return;
+        }
+        if (!clsp_streq(method, "initialize") && !clsp_streq(method, "shutdown")) {
+            if (s->state == SRV_UNINIT) {
+                rpc_send_error(s, a, id, JSONRPC_SERVER_NOT_INITIALIZED, "Server not initialized");
+                return;
+            }
+            if (s->state == SRV_SHUTDOWN) {
+                rpc_send_error(s, a, id, JSONRPC_INVALID_REQUEST, "Invalid Request: server is shutting down");
+                return;
+            }
+        }
+        s->requests++;
+        JVal *result = (JVal *)0;
+        int rc = fn(s, a, params, &result);
+        if (rc != 0) rpc_send_error(s, a, id, rc, s->errbuf);
+        else rpc_send_result(s, a, id, result != (JVal *)0 ? result : jv_null(a));
+        return;
+    }
+    for (int i = 0; NOTIF_TABLE[i].method != (const char *)0; i++) {
+        if (clsp_streq(NOTIF_TABLE[i].method, method)) {
+            s->notifications++;
+            NOTIF_TABLE[i].fn(s, a, params);
+            return;
+        }
+    }
+    /* unknown notifications are ignored per JSON-RPC 2.0 */
+}
+
+/* Runs the stdio protocol loop. Returns the process exit code. */
+static int srv_run(ClspServer *s) {
+    Buf body = Buf();
+    int rc = 1;
+    for (;;) {
+        char err[256];
+        int tr = transport_read(s->in, &body, s->max_message, err, sizeof(err));
+        if (tr == TR_EOF) {
+            rc = s->state == SRV_SHUTDOWN ? 0 : 1;
+            break;
+        }
+        if (tr == TR_ERR) {
+            fprintf(stderr, "clsp: transport error: %s\n", err);
+            srv_logf(s, "# transport error: %s\n", err);
+            rc = 2;
+            break;
+        }
+        if (s->logf != (FILE *)0) srv_logf(s, ">>> %s\n", body.cstr());
+        Arena a = Arena();
+        char perr[160];
+        size_t poff = 0;
+        JVal *msg = json_parse(&a, body.cstr(), body.len, perr, sizeof(perr), &poff);
+        if (msg == (JVal *)0) {
+            char em[256];
+            snprintf(em, sizeof(em), "Parse error: %s at offset %zu", perr, poff);
+            srv_logf(s, "# parse error: %s\n", em);
+            rpc_send_error(s, &a, (JVal *)0, JSONRPC_PARSE_ERROR, em);
+            a.drop();
+            continue;
+        }
+        srv_handle_message(s, &a, msg);
+        a.drop();
+        if (s->exit_requested) {
+            rc = s->exit_code;
+            break;
+        }
+    }
+    body.drop();
+    return rc;
+}
+
+#endif
