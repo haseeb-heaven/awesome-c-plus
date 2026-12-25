@@ -12,11 +12,14 @@ name: Release binaries
 #                                  to include portability fixes merged after
 #                                  the tag was cut).
 #
-# Assets uploaded per platform (same naming as dist/<project>/):
-#   <project>-linux-x86_64
-#   <project>-macos-arm64
+# Assets uploaded per platform (each binary inside a .tar.gz so the archive
+# carries the executable bit — a raw GitHub release asset always downloads
+# as mode 0644):
+#   <project>-linux-x86_64.tar.gz
+#   <project>-macos-arm64.tar.gz
 #   SHA256SUMS-linux-x86_64.txt
 #   SHA256SUMS-macos-arm64.txt
+#   SHA256SUMS.txt              (both platforms, written by the last job)
 #
 # A few projects are macOS-only by design (macos-computer-use, and the AppKit
 # GUIs of macos-launcher / red-browser / theos-reader / smoo / sewing-pattern,
@@ -130,8 +133,7 @@ jobs:
             echo "error: no Linux binaries were produced" >&2
             exit 1
           fi
-          (cd staging && sha256sum ./* > ../SHA256SUMS-${PLATFORM_TAG}.txt)
-          cat "SHA256SUMS-${PLATFORM_TAG}.txt"
+          bash scripts/package-release.sh "${PLATFORM_TAG}"
 
       - name: Upload staging artifacts
         uses: actions/upload-artifact@v4
@@ -139,6 +141,7 @@ jobs:
           name: release-linux-x86_64
           path: |
             staging/
+            archives/
             SHA256SUMS-linux-x86_64.txt
             build/logs/
           if-no-files-found: error
@@ -150,8 +153,8 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -eu
-          gh release upload "$TAG" staging/* "SHA256SUMS-linux-x86_64.txt" --clobber
-          gh release view "$TAG" --json assets --jq '.assets[].name' | grep -c -- '-linux-x86_64$' || true
+          gh release upload "$TAG" archives/* "SHA256SUMS-linux-x86_64.txt" --clobber
+          gh release view "$TAG" --json assets --jq '.assets[].name' | grep -c -- '-linux-x86_64\.tar\.gz$' || true
 
   macos-arm64:
     name: macOS arm64 binaries
@@ -243,8 +246,7 @@ jobs:
             echo "error: no macOS binaries were produced" >&2
             exit 1
           fi
-          (cd staging && shasum -a 256 ./* > ../SHA256SUMS-${PLATFORM_TAG}.txt)
-          cat "SHA256SUMS-${PLATFORM_TAG}.txt"
+          bash scripts/package-release.sh "${PLATFORM_TAG}"
 
       - name: Upload staging artifacts
         uses: actions/upload-artifact@v4
@@ -252,6 +254,7 @@ jobs:
           name: release-macos-arm64
           path: |
             staging/
+            archives/
             SHA256SUMS-macos-arm64.txt
             build/logs/
           if-no-files-found: error
@@ -263,8 +266,31 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -eu
-          gh release upload "$TAG" staging/* "SHA256SUMS-macos-arm64.txt" --clobber
-          gh release view "$TAG" --json assets --jq '.assets[].name' | grep -c -- '-macos-arm64$' || true
+          gh release upload "$TAG" archives/* "SHA256SUMS-macos-arm64.txt" --clobber
+          gh release view "$TAG" --json assets --jq '.assets[].name' | grep -c -- '-macos-arm64\.tar\.gz$' || true
+
+  combined-checksums:
+    name: Combined SHA256SUMS.txt
+    needs: [linux-x86_64, macos-arm64]
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+    steps:
+      - name: Download both platform checksum files
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          pattern: release-*
+      - name: Merge and attach SHA256SUMS.txt
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -eu
+          cat artifacts/release-linux-x86_64/SHA256SUMS-linux-x86_64.txt \
+              artifacts/release-macos-arm64/SHA256SUMS-macos-arm64.txt > SHA256SUMS.txt
+          gh release upload "$TAG" SHA256SUMS.txt --clobber
+          cat SHA256SUMS.txt
 
   # ---------------------------------------------------------------------------
   # windows-x86_64 — DISABLED (kept as a skeleton for when a Windows compiler

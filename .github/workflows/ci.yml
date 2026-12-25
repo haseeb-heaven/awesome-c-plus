@@ -25,10 +25,10 @@ jobs:
           set -eu
           for f in README.md LICENSE CONTRIBUTING.md docs/BUILDING.md docs/CONVENTIONS.md \
                    scripts/bootstrap-toolchain.sh scripts/build-all.sh scripts/test-all.sh \
-                   scripts/bench-all.sh .github/workflows/ci.yml; do
+                   scripts/bench-all.sh scripts/package-release.sh .github/workflows/ci.yml; do
             test -f "$f" || { echo "missing: $f"; exit 1; }
           done
-          for s in scripts/bootstrap-toolchain.sh scripts/build-all.sh scripts/test-all.sh scripts/bench-all.sh; do
+          for s in scripts/bootstrap-toolchain.sh scripts/build-all.sh scripts/test-all.sh scripts/bench-all.sh scripts/package-release.sh; do
             test -x "$s" || { echo "not executable: $s"; exit 1; }
           done
       - name: Shell syntax check
