@@ -1,0 +1,7 @@
+----- buffer *scratch* (4 bytes) -----
+abcd
+----- end -----
+----- buffer *scratch* (6 bytes) -----
+abcdef
+----- end -----
+SCRIPT OK: undo.script (6 lines, 0 assertions, 10 keys)

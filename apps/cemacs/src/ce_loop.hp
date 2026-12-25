@@ -1,0 +1,976 @@
+/* ce_loop.hp — terminal raw mode, input decoding, script driver, selftest. */
+#ifndef CE_LOOP_HP
+#define CE_LOOP_HP
+
+#include "ce_ui.hp"
+#include "ce_cmd.hp"
+
+static struct termios g_saved_termios;
+static bool g_raw_active = false;
+static volatile sig_atomic_t g_winch_flag = 0;
+
+static void on_sigwinch(int sig) {
+    (void)sig;
+    g_winch_flag = 1;
+}
+
+static void term_enter_raw(void) {
+    if (tcgetattr(STDIN_FILENO, &g_saved_termios) != 0) return;
+    struct termios raw = g_saved_termios;
+    raw.c_iflag &= ~(tcflag_t)(BRKINT | ICRNL | INPCK | ISTRIP | IXON);
+    raw.c_oflag &= ~(tcflag_t)(OPOST);
+    raw.c_cflag |= (tcflag_t)CS8;
+    raw.c_lflag &= ~(tcflag_t)(ECHO | ICANON | IEXTEN | ISIG);
+    raw.c_cc[VMIN] = 1;
+    raw.c_cc[VTIME] = 0;
+    tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw);
+    g_raw_active = true;
+    const char *enter = "\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H";
+    size_t wrote = fwrite(enter, 1, strlen(enter), stdout);
+    (void)wrote;
+    fflush(stdout);
+}
+
+static void term_leave_raw(void) {
+    if (!g_raw_active) return;
+    const char *leave = "\x1b[0m\x1b[?25h\x1b[?1049l";
+    size_t wrote = fwrite(leave, 1, strlen(leave), stdout);
+    (void)wrote;
+    fflush(stdout);
+    tcsetattr(STDIN_FILENO, TCSAFLUSH, &g_saved_termios);
+    g_raw_active = false;
+}
+
+static void term_query_size(int *w, int *h) {
+    struct winsize ws;
+    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0 && ws.ws_row > 0) {
+        *w = ws.ws_col;
+        *h = ws.ws_row;
+    }
+}
+
+static int read_byte_timeout(int fd, int ms) {
+    fd_set rfds;
+    FD_ZERO(&rfds);
+    FD_SET(fd, &rfds);
+    struct timeval tv;
+    tv.tv_sec = ms / 1000;
+    tv.tv_usec = (ms % 1000) * 1000;
+    int r = select(fd + 1, &rfds, NULL, NULL, &tv);
+    if (r <= 0) return -1;
+    unsigned char c;
+    ssize_t n = read(fd, &c, 1);
+    if (n != 1) return -1;
+    return (int)c;
+}
+
+static int read_byte_block(int fd) {
+    for (;;) {
+        unsigned char c;
+        ssize_t n = read(fd, &c, 1);
+        if (n == 1) return (int)c;
+        if (n < 0 && errno == EINTR) continue;
+        return -1;
+    }
+}
+
+static uint32_t read_utf8_cp(int first) {
+    uint32_t cp = (uint32_t)first;
+    int extra = 0;
+    if ((first & 0xE0) == 0xC0) {
+        cp = (uint32_t)(first & 0x1F);
+        extra = 1;
+    } else if ((first & 0xF0) == 0xE0) {
+        cp = (uint32_t)(first & 0x0F);
+        extra = 2;
+    } else if ((first & 0xF8) == 0xF0) {
+        cp = (uint32_t)(first & 0x07);
+        extra = 3;
+    } else {
+        return '?';
+    }
+    for (int i = 0; i < extra; i++) {
+        int b = read_byte_block(STDIN_FILENO);
+        if (b < 0) break;
+        cp = (cp << 6) | (uint32_t)(b & 0x3F);
+    }
+    return cp;
+}
+
+static uint32_t csi_to_key(const char *params, char final) {
+    switch (final) {
+    case 'A': return K_UP;
+    case 'B': return K_DOWN;
+    case 'C': return K_RIGHT;
+    case 'D': return K_LEFT;
+    case 'H': return K_HOME;
+    case 'F': return K_END;
+    case 'Z': return K_TAB;
+    case '~': {
+        int n = atoi(params);
+        switch (n) {
+        case 1: case 7: return K_HOME;
+        case 2: return K_INS;
+        case 3: return K_DEL;
+        case 4: case 8: return K_END;
+        case 5: return K_PGUP;
+        case 6: return K_PGDN;
+        case 11: return K_F1;
+        case 12: return K_F2;
+        case 13: return K_F3;
+        case 14: return K_F4;
+        case 15: return K_F5;
+        case 17: return K_F6;
+        case 18: return K_F7;
+        case 19: return K_F8;
+        case 20: return K_F9;
+        case 21: return K_F10;
+        case 23: return K_F11;
+        case 24: return K_F12;
+        default: return K_NONE;
+        }
+    }
+    default: return K_NONE;
+    }
+}
+
+/* Returns false on EOF/terminal close, true when a key was decoded. */
+static bool read_key_interactive(Key *k) {
+    memset(k, 0, sizeof *k);
+    int c = read_byte_block(STDIN_FILENO);
+    if (c < 0) return false;
+    if (c == 0x1b) {
+        int nx = read_byte_timeout(STDIN_FILENO, 25);
+        if (nx < 0) {
+            k->cp = K_ESC;
+            return true;
+        }
+        if (nx == '[') {
+            char params[32];
+            int pn = 0;
+            int fin = 0;
+            for (;;) {
+                int b = read_byte_timeout(STDIN_FILENO, 40);
+                if (b < 0) break;
+                if (b >= 0x40 && b <= 0x7e) {
+                    fin = b;
+                    break;
+                }
+                if (pn < (int)sizeof params - 1) params[pn++] = (char)b;
+            }
+            params[pn] = 0;
+            if (fin) {
+                k->cp = csi_to_key(params, (char)fin);
+                return true;
+            }
+            return false;
+        }
+        if (nx == 'O') {
+            int b = read_byte_timeout(STDIN_FILENO, 40);
+            if (b < 0) return false;
+            switch (b) {
+            case 'P': k->cp = K_F1; break;
+            case 'Q': k->cp = K_F2; break;
+            case 'R': k->cp = K_F3; break;
+            case 'S': k->cp = K_F4; break;
+            case 'H': k->cp = K_HOME; break;
+            case 'F': k->cp = K_END; break;
+            case 'A': k->cp = K_UP; break;
+            case 'B': k->cp = K_DOWN; break;
+            case 'C': k->cp = K_RIGHT; break;
+            case 'D': k->cp = K_LEFT; break;
+            default: k->cp = K_NONE; break;
+            }
+            return true;
+        }
+        /* Meta chord */
+        k->mods = KEY_META;
+        if (nx == 0x7f) {
+            k->cp = K_BACKSPACE;
+            return true;
+        }
+        if (nx < 32) {
+            k->mods |= KEY_CTRL;
+            k->cp = (uint32_t)(nx + 'a' - 1);
+            return true;
+        }
+        if (nx < 128) {
+            k->cp = (uint32_t)nx;
+            return true;
+        }
+        k->cp = read_utf8_cp(nx);
+        return true;
+    }
+    if (c == 0x7f) {
+        k->cp = K_BACKSPACE;
+        return true;
+    }
+    if (c == 0x0d) {
+        k->cp = K_RET;
+        return true;
+    }
+    if (c == 0x09) {
+        k->cp = K_TAB;
+        return true;
+    }
+    if (c == 0x00) {
+        k->mods = KEY_CTRL;
+        k->cp = ' ';
+        return true;
+    }
+    if (c < 32) {
+        k->mods = KEY_CTRL;
+        k->cp = (uint32_t)(c + 'a' - 1);
+        if (c == 0x0a) k->cp = 'j';
+        return true;
+    }
+    if (c < 128) {
+        k->cp = (uint32_t)c;
+        return true;
+    }
+    k->cp = read_utf8_cp(c);
+    return true;
+}
+
+static void run_interactive(Editor *ed) {
+    ed->interactive = true;
+    term_query_size(&ed->screen_w, &ed->screen_h);
+    if (ed->screen_w < 20) ed->screen_w = 80;
+    if (ed->screen_h < 6) ed->screen_h = 24;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_sigwinch;
+    sigaction(SIGWINCH, &sa, NULL);
+    term_enter_raw();
+    if (!ed->screen) {
+        ed->screen = (Screen *)xmalloc(sizeof(Screen));
+        screen_init(ed->screen, ed->screen_w, ed->screen_h);
+    } else {
+        screen_resize(ed->screen, ed->screen_w, ed->screen_h);
+    }
+    while (!ed->quit) {
+        if (g_winch_flag) {
+            g_winch_flag = 0;
+            term_query_size(&ed->screen_w, &ed->screen_h);
+            if (ed->screen_w < 20) ed->screen_w = 80;
+            if (ed->screen_h < 6) ed->screen_h = 24;
+        }
+        draw_frame(ed);
+        screen_flush(ed, ed->screen);
+        Key k;
+        if (!read_key_interactive(&k)) break;
+        if (k.cp == K_NONE) continue;
+        ce_setkey(ed, &k);
+    }
+    term_leave_raw();
+}
+
+/* ---- script driver ------------------------------------------------------- */
+
+static void feed_text(Editor *ed, const char *s) {
+    size_t n = strlen(s);
+    size_t i = 0;
+    while (i < n && !ed->quit) {
+        uint32_t cp;
+        int k = utf8_decode(s + i, n - i, &cp);
+        Key key;
+        memset(&key, 0, sizeof key);
+        key.cp = cp;
+        ce_setkey(ed, &key);
+        i += (size_t)k;
+    }
+}
+
+static void feed_token(Editor *ed, const char *tok) {
+    if (ed->quit) return;
+    Key k;
+    if (key_parse_chord(tok, &k)) {
+        ce_setkey(ed, &k);
+        return;
+    }
+    feed_text(ed, tok);
+}
+
+static void feed_keys_line(Editor *ed, const char *arg) {
+    char *copy = xstrdup(arg);
+    char *save = NULL;
+    for (char *tok = strtok_r(copy, " \t", &save); tok; tok = strtok_r(NULL, " \t", &save)) {
+        feed_token(ed, tok);
+        if (ed->quit) break;
+    }
+    free(copy);
+}
+
+static void unescape_text(const char *in, Str *out) {
+    for (size_t i = 0; in[i]; i++) {
+        if (in[i] == '\\' && in[i + 1]) {
+            char e = in[i + 1];
+            if (e == 'n') { str_addc(out, '\n'); i++; continue; }
+            if (e == 't') { str_addc(out, '\t'); i++; continue; }
+            if (e == 'r') { str_addc(out, '\r'); i++; continue; }
+            if (e == 'e') { str_addc(out, 27); i++; continue; }
+            if (e == 's') { str_addc(out, ' '); i++; continue; }
+            if (e == '\\') { str_addc(out, '\\'); i++; continue; }
+        }
+        str_addc(out, in[i]);
+    }
+}
+
+static bool contains_bytes(const char *data, size_t len, const char *needle, size_t nl) {
+    if (nl == 0) return true;
+    if (nl > len) return false;
+    for (size_t i = 0; i + nl <= len; i++) {
+        if (data[i] == needle[0] && memcmp(data + i, needle, nl) == 0) return true;
+    }
+    return false;
+}
+
+static bool buffer_contains(const Buffer *b, const char *needle) {
+    return contains_bytes(b->text ? b->text : "", b->len, needle, strlen(needle));
+}
+
+/* Render the current frame and report whether the plain-text screen contains `needle`. */
+static bool screen_contains(Editor *ed, const char *needle) {
+    if (!ed->screen) {
+        ed->screen = (Screen *)xmalloc(sizeof(Screen));
+        screen_init(ed->screen, ed->screen_w, ed->screen_h);
+    }
+    draw_frame(ed);
+    Screen *s = ed->screen;
+    Str all;
+    str_init(&all);
+    char enc[8];
+    for (int y = 0; y < s->h; y++) {
+        for (int x = 0; x < s->w; x++) {
+            Cell *c = &s->cells[y * s->w + x];
+            int n = utf8_encode(c->cp ? c->cp : ' ', enc);
+            str_addn(&all, enc, (size_t)n);
+        }
+        str_addc(&all, '\n');
+    }
+    size_t nl = strlen(needle);
+    bool found = false;
+    if (nl > 0 && nl <= all.len) {
+        for (size_t i = 0; i + nl <= all.len; i++) {
+            if (all.data[i] == needle[0] && memcmp(all.data + i, needle, nl) == 0) {
+                found = true;
+                break;
+            }
+        }
+    }
+    str_free(&all);
+    return found;
+}
+
+/* Runs one session script. Returns 0 when every line and assertion passed. */
+static int script_run_text_q(Editor *ed, const char *text, const char *label, bool *out_failed, bool quiet) {
+    int lineno = 0;
+    int asserts = 0;
+    int fails = 0;
+    char *copy = xstrdup(text);
+    char *save = NULL;
+    for (char *line = strtok_r(copy, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
+        lineno++;
+        size_t ll = strlen(line);
+        while (ll > 0 && (line[ll - 1] == '\r' || line[ll - 1] == ' ')) line[--ll] = 0;
+        char *p = line;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == 0 || *p == '#') continue;
+        char *delim = NULL;
+        bool colon_first = false;
+        for (char *q = p; *q; q++) {
+            if (*q == ':') {
+                delim = q;
+                colon_first = true;
+                break;
+            }
+            if (*q == ' ' || *q == '\t') {
+                delim = q;
+                break;
+            }
+        }
+        char name[64];
+        const char *arg = "";
+        if (delim) {
+            size_t nl = (size_t)(delim - p);
+            if (nl >= sizeof name) nl = sizeof name - 1;
+            memcpy(name, p, nl);
+            name[nl] = 0;
+            arg = delim + 1;
+            while (*arg == ' ' || *arg == '\t') arg++;
+            if (!colon_first && *arg == ':') {
+                arg++;
+                while (*arg == ' ' || *arg == '\t') arg++;
+            }
+        } else {
+            snprintf(name, sizeof name, "%s", p);
+        }
+        /* trim trailing whitespace of directive name */
+        size_t nlen = strlen(name);
+        while (nlen > 0 && (name[nlen - 1] == ' ' || name[nlen - 1] == '\t')) name[--nlen] = 0;
+
+        char msg[512];
+        msg[0] = 0;
+        if (strcmp(name, "type") == 0) {
+            feed_text(ed, arg);
+        } else if (strcmp(name, "keys") == 0) {
+            feed_keys_line(ed, arg);
+        } else if (strcmp(name, "eval") == 0) {
+            char err[256];
+            err[0] = 0;
+            SVal *v = lisp_eval_string(ed, arg, err, sizeof err);
+            if (err[0]) snprintf(msg, sizeof msg, "eval error: %s", err);
+            else {
+                Str out;
+                str_init(&out);
+                lisp_print_val(&out, v);
+                printf("eval => %s\n", out.data ? out.data : "nil");
+                str_free(&out);
+            }
+            asserts++;
+        } else if (strcmp(name, "resize") == 0) {
+            int w = 80, h = 24;
+            if (sscanf(arg, "%dx%d", &w, &h) == 2 && w > 0 && h > 0) {
+                ed->screen_w = w;
+                ed->screen_h = h;
+                if (ed->screen) screen_resize(ed->screen, w, h);
+            }
+        } else if (strcmp(name, "assert-buffer") == 0) {
+            Str want;
+            str_init(&want);
+            unescape_text(arg, &want);
+            Buffer *b = cur_buf(ed);
+            asserts++;
+            if (!b) snprintf(msg, sizeof msg, "no current buffer");
+            else if (b->len != want.len || memcmp(b->text ? b->text : "", want.data ? want.data : "", want.len) != 0) {
+                snprintf(msg, sizeof msg, "buffer mismatch: want %d bytes, got %d bytes", (int)want.len, (int)b->len);
+            }
+            str_free(&want);
+        } else if (strcmp(name, "assert-contains") == 0) {
+            Str want;
+            str_init(&want);
+            unescape_text(arg, &want);
+            asserts++;
+            Buffer *b = cur_buf(ed);
+            if (!b || !buffer_contains(b, want.data ? want.data : "")) {
+                snprintf(msg, sizeof msg, "buffer does not contain '%s'", want.data ? want.data : "");
+            }
+            str_free(&want);
+        } else if (strcmp(name, "assert-not-contains") == 0) {
+            Str want;
+            str_init(&want);
+            unescape_text(arg, &want);
+            asserts++;
+            Buffer *b = cur_buf(ed);
+            if (b && buffer_contains(b, want.data ? want.data : "")) {
+                snprintf(msg, sizeof msg, "buffer unexpectedly contains '%s'", want.data ? want.data : "");
+            }
+            str_free(&want);
+        } else if (strcmp(name, "assert-echo") == 0) {
+            Str want;
+            str_init(&want);
+            unescape_text(arg, &want);
+            asserts++;
+            if (!strstr(ed->echo, want.data ? want.data : "")) {
+                snprintf(msg, sizeof msg, "echo '%s' does not contain '%s'", ed->echo, want.data ? want.data : "");
+            }
+            str_free(&want);
+        } else if (strcmp(name, "assert-point") == 0) {
+            asserts++;
+            Window *w = cur_win(ed);
+            int want = atoi(arg);
+            if (!w || w->point != want) snprintf(msg, sizeof msg, "point is %d, want %d", w ? w->point : -1, want);
+        } else if (strcmp(name, "assert-line") == 0) {
+            asserts++;
+            Window *w = cur_win(ed);
+            Buffer *b = cur_buf(ed);
+            int want = atoi(arg);
+            int got = (w && b) ? line_number_of(b, w->point) + 1 : -1;
+            if (got != want) snprintf(msg, sizeof msg, "line is %d, want %d", got, want);
+        } else if (strcmp(name, "assert-col") == 0) {
+            asserts++;
+            Window *w = cur_win(ed);
+            Buffer *b = cur_buf(ed);
+            int want = atoi(arg);
+            int got = (w && b) ? (w->point - line_start_of(b, w->point)) + 1 : -1;
+            if (got != want) snprintf(msg, sizeof msg, "col is %d, want %d", got, want);
+        } else if (strcmp(name, "assert-mode") == 0) {
+            asserts++;
+            Buffer *b = cur_buf(ed);
+            if (!b || strcmp(b->mode, arg) != 0) snprintf(msg, sizeof msg, "mode is '%s', want '%s'", b ? b->mode : "(none)", arg);
+        } else if (strcmp(name, "assert-buffer-name") == 0) {
+            asserts++;
+            Buffer *b = cur_buf(ed);
+            if (!b || strcmp(b->name, arg) != 0) snprintf(msg, sizeof msg, "buffer is '%s', want '%s'", b ? b->name : "(none)", arg);
+        } else if (strcmp(name, "assert-modified") == 0) {
+            asserts++;
+            Buffer *b = cur_buf(ed);
+            bool want = strcmp(arg, "yes") == 0;
+            if (!b || b->modified != want) snprintf(msg, sizeof msg, "modified is %s, want %s", (b && b->modified) ? "yes" : "no", arg);
+        } else if (strcmp(name, "assert-windows") == 0) {
+            asserts++;
+            int cnt = 0;
+            win_count_leaves(ed->root, &cnt);
+            if (cnt != atoi(arg)) snprintf(msg, sizeof msg, "window count is %d, want %s", cnt, arg);
+        } else if (strcmp(name, "assert-file-contains") == 0) {
+            char path[1024];
+            path[0] = 0;
+            const char *sp = strchr(arg, ' ');
+            Str want;
+            str_init(&want);
+            if (sp) {
+                size_t pl = (size_t)(sp - arg);
+                if (pl >= sizeof path) pl = sizeof path - 1;
+                memcpy(path, arg, pl);
+                path[pl] = 0;
+                unescape_text(sp + 1, &want);
+            }
+            asserts++;
+            char expanded[2048];
+            path_expand(path, expanded, sizeof expanded);
+            char *data = NULL;
+            size_t len = 0;
+            if (file_read_all(expanded, &data, &len, NULL) != 0) {
+                snprintf(msg, sizeof msg, "file %s is missing", path);
+            } else {
+                if (!contains_bytes(data, len, want.data ? want.data : "", want.len))
+                    snprintf(msg, sizeof msg, "file %s does not contain '%s'", path, want.data ? want.data : "");
+                free(data);
+            }
+            str_free(&want);
+        } else if (strcmp(name, "assert-file-exists") == 0) {
+            asserts++;
+            char expanded[2048];
+            path_expand(arg, expanded, sizeof expanded);
+            if (!file_exists(expanded)) snprintf(msg, sizeof msg, "file %s does not exist", arg);
+        } else if (strcmp(name, "assert-file-missing") == 0) {
+            asserts++;
+            char expanded[2048];
+            path_expand(arg, expanded, sizeof expanded);
+            if (file_exists(expanded)) snprintf(msg, sizeof msg, "file %s unexpectedly exists", arg);
+        } else if (strcmp(name, "assert-screen-contains") == 0) {
+            Str want;
+            str_init(&want);
+            unescape_text(arg, &want);
+            asserts++;
+            if (!screen_contains(ed, want.data ? want.data : "")) {
+                snprintf(msg, sizeof msg, "screen does not contain '%s'", want.data ? want.data : "");
+            }
+            str_free(&want);
+        } else if (strcmp(name, "assert-screen-not-contains") == 0) {
+            Str want;
+            str_init(&want);
+            unescape_text(arg, &want);
+            asserts++;
+            if (screen_contains(ed, want.data ? want.data : "")) {
+                snprintf(msg, sizeof msg, "screen unexpectedly contains '%s'", want.data ? want.data : "");
+            }
+            str_free(&want);
+        } else if (strcmp(name, "dump-buffer") == 0) {
+            Buffer *b = cur_buf(ed);
+            if (b) {
+                printf("----- buffer %s (%d bytes) -----\n", b->name, (int)b->len);
+                if (b->len) fwrite(b->text, 1, b->len, stdout);
+                if (b->len == 0 || b->text[b->len - 1] != '\n') printf("\n");
+                printf("----- end -----\n");
+            }
+        } else if (strcmp(name, "dump-echo") == 0) {
+            printf("echo: %s\n", ed->echo);
+        } else if (strcmp(name, "dump-screen") == 0) {
+            if (!ed->screen) {
+                ed->screen = (Screen *)xmalloc(sizeof(Screen));
+                screen_init(ed->screen, ed->screen_w, ed->screen_h);
+            }
+            draw_frame(ed);
+            dump_screen_plain(ed);
+        } else if (strcmp(name, "assert-init-error") == 0) {
+            /* expects the last echo to be an init/eval error */
+            asserts++;
+            if (!ed->echo_error) snprintf(msg, sizeof msg, "expected an error in the echo area, got '%s'", ed->echo);
+        } else {
+            snprintf(msg, sizeof msg, "unknown directive: %s", name);
+        }
+        if (msg[0]) {
+            fails++;
+            if (!quiet) fprintf(stderr, "FAIL %s:%d: %s\n", label, lineno, msg);
+        }
+    }
+    free(copy);
+    if (out_failed) *out_failed = fails > 0;
+    if (fails == 0) printf("SCRIPT OK: %s (%d lines, %d assertions, %ld keys)\n", path_base(label), lineno, asserts, ed->keys_processed);
+    return fails > 0 ? 1 : 0;
+}
+
+static int script_run_text(Editor *ed, const char *text, const char *label, bool *out_failed) {
+    return script_run_text_q(ed, text, label, out_failed, false);
+}
+
+static int script_run_file(Editor *ed, const char *path, bool *out_failed) {
+    char *data = NULL;
+    size_t len = 0;
+    if (file_read_all(path, &data, &len, NULL) != 0) {
+        fprintf(stderr, "cemacs: cannot read script %s\n", path);
+        if (out_failed) *out_failed = true;
+        return 2;
+    }
+    int rc = script_run_text(ed, data, path, out_failed);
+    free(data);
+    return rc;
+}
+
+
+/* ---- selftest ------------------------------------------------------------ */
+
+static int g_st_pass = 0;
+static int g_st_fail = 0;
+
+static void st_report(const char *name, bool ok, const char *detail) {
+    if (ok) {
+        g_st_pass++;
+        printf("PASS %s\n", name);
+    } else {
+        g_st_fail++;
+        printf("FAIL %s%s%s\n", name, detail ? " — " : "", detail ? detail : "");
+    }
+}
+
+static Editor *st_editor(void) {
+    Editor *ed = (Editor *)xmalloc(sizeof(Editor));
+    ed_init(ed);
+    ce_register_commands(ed);
+    ce_setup_keymaps(ed);
+    ed->screen_w = 100;
+    ed->screen_h = 30;
+    ed->screen = (Screen *)xmalloc(sizeof(Screen));
+    screen_init(ed->screen, 100, 30);
+    return ed;
+}
+
+static Buffer *st_buffer(Editor *ed, const char *name, const char *text) {
+    Buffer *b = ed_find_buffer_name(ed, name);
+    if (b) {
+        for (int i = 0; i < b->nundo; i++) group_free(&b->undo[i]);
+        b->nundo = 0;
+        b->undo_pos = 0;
+        b->len = 0;
+        if (b->text) b->text[0] = 0;
+        b->modified = false;
+        b->readonly = false;
+        b->is_dired = false;
+        b->entries = NULL;
+        b->nentries = 0;
+    } else {
+        b = buf_new(ed, name);
+    }
+    snprintf(b->mode, sizeof b->mode, "fundamental");
+    b->path[0] = 0;
+    if (text) buf_insert_raw(b, 0, text, strlen(text));
+    ed_show_buffer(ed, b, 0);
+    return b;
+}
+
+static bool st_eval_num(Editor *ed, const char *src, double want) {
+    char err[256];
+    err[0] = 0;
+    SVal *v = lisp_eval_string(ed, src, err, sizeof err);
+    if (err[0]) return false;
+    return v && v->t == SV_NUM && v->num == want;
+}
+
+static int run_selftest(void) {
+    Editor *ed = st_editor();
+
+    {
+        Buffer *b = st_buffer(ed, "*st-buffer*", "");
+        edit_insert(ed, b, 0, "hello", 5);
+        edit_end(ed, b);
+        bool ok = b->len == 5 && b->modified;
+        buf_undo(ed, b);
+        ok = ok && b->len == 0;
+        buf_redo(ed, b);
+        ok = ok && b->len == 5 && memcmp(b->text, "hello", 5) == 0;
+        st_report("buffer: insert, undo, redo", ok, NULL);
+    }
+    {
+        Buffer *b = st_buffer(ed, "*st-lines*", "abc\ndef\nghi");
+        bool ok = line_count_of(b) == 3 && line_number_of(b, 5) == 1 && line_begin_pos(b, 2) == 8 &&
+                  line_end_of(b, 5) == 7 && line_start_of(b, 5) == 4;
+        st_report("buffer: line helpers", ok, NULL);
+    }
+    {
+        Buffer *b = st_buffer(ed, "*st-find*", "alpha beta gamma");
+        bool ok = buf_find_from(b, "beta", 4, 0, false) == 6 &&
+                  buf_find_back(b, "alpha", 5, 5, false) == 0 &&
+                  buf_find_from(b, "zzz", 3, 0, true) == -1 &&
+                  buf_find_from(b, "alpha", 5, 10, true) == 0;
+        st_report("search: forward, backward, wrap", ok, NULL);
+    }
+    {
+        const char *line = "int main(void) { return 42; } // note";
+        size_t n = strlen(line);
+        int state = 0;
+        unsigned char *cls = (unsigned char *)xmalloc(n + 1);
+        lex_line("cplus", line, n, &state, cls);
+        bool ok = cls[0] == HL_TYPE && cls[4] == HL_SPECIAL && cls[17] == HL_KEYWORD &&
+                  cls[24] == HL_NUMBER && cls[30] == HL_COMMENT && cls[3] == HL_TEXT;
+        free(cls);
+        st_report("lexer: cplus token classes", ok, NULL);
+    }
+    {
+        const char *line = "def f(x): return 'hi'  # c";
+        size_t n = strlen(line);
+        int state = 0;
+        unsigned char *cls = (unsigned char *)xmalloc(n + 1);
+        lex_line("python", line, n, &state, cls);
+        bool ok = cls[0] == HL_KEYWORD && cls[10] == HL_KEYWORD && cls[17] == HL_STRING && cls[23] == HL_COMMENT;
+        free(cls);
+        st_report("lexer: python token classes", ok, NULL);
+    }
+    {
+        bool ok = st_eval_num(ed, "(+ 1 2 (* 3 4))", 15) &&
+                  st_eval_num(ed, "(- 10 3 2)", 5) &&
+                  st_eval_num(ed, "(/ 9 2)", 4.5) &&
+                  st_eval_num(ed, "(mod 10 3)", 1);
+        st_report("lisp: arithmetic", ok, NULL);
+    }
+    {
+        char err[256];
+        err[0] = 0;
+        lisp_eval_string(ed, "(defun fact (n) (if (<= n 1) 1 (* n (fact (- n 1)))))", err, sizeof err);
+        bool ok = st_eval_num(ed, "(fact 5)", 120) && st_eval_num(ed, "(fact 10)", 3628800);
+        st_report("lisp: defun and recursion", ok, NULL);
+    }
+    {
+        char err[256];
+        err[0] = 0;
+        SVal *v = lisp_eval_string(ed, "(concat \"foo\" \"-\" (format \"%d\" 7))", err, sizeof err);
+        bool ok = !err[0] && v && v->t == SV_STR && strcmp(v->str, "foo-7") == 0 && st_eval_num(ed, "(length \"abcd\")", 4);
+        st_report("lisp: strings, format, length", ok, NULL);
+    }
+    {
+        ed->tab_width = 8;
+        char err[256];
+        err[0] = 0;
+        lisp_eval_string(ed, "(setq tab-width 4) (setq line-numbers nil)", err, sizeof err);
+        bool ok = !err[0] && ed->tab_width == 4 && ed->line_numbers == false;
+        lisp_eval_string(ed, "(setq tab-width 8) (setq line-numbers t)", err, sizeof err);
+        st_report("lisp: setq drives editor variables", ok, NULL);
+    }
+    {
+        bool ok = st_eval_num(ed, "(let ((x 10)) (funcall (lambda (y) (+ x y)) 5))", 15);
+        st_report("lisp: let and closures", ok, NULL);
+    }
+    {
+        bool ok = st_eval_num(ed, "(length (map (lambda (x) (* x x)) (list 1 2 3)))", 3) &&
+                  st_eval_num(ed, "(nth 2 (list 1 2 3))", 3);
+        st_report("lisp: map and list builtins", ok, NULL);
+    }
+    {
+        bool ok = st_eval_num(ed, "(if (= 1 2) 1 0)", 0) && st_eval_num(ed, "(if (and t (not nil)) 1 0)", 1) &&
+                  st_eval_num(ed, "(if (or nil nil) 1 0)", 0) && st_eval_num(ed, "(if nil 1 2)", 2);
+        st_report("lisp: if, and, or, not", ok, NULL);
+    }
+    {
+        Key k;
+        char tok[16];
+        bool ok = key_parse_chord("C-x", &k);
+        key_token(&k, tok, sizeof tok);
+        ok = ok && strcmp(tok, "C-x") == 0;
+        ok = ok && key_parse_chord("M-<", &k);
+        key_token(&k, tok, sizeof tok);
+        ok = ok && strcmp(tok, "M-<") == 0;
+        ok = ok && key_parse_chord("RET", &k);
+        key_token(&k, tok, sizeof tok);
+        ok = ok && strcmp(tok, "RET") == 0;
+        ok = ok && key_parse_chord("SPC", &k);
+        key_token(&k, tok, sizeof tok);
+        ok = ok && strcmp(tok, "SPC") == 0;
+        ok = ok && !key_parse_chord("hello", &k);
+        st_report("keys: parse and canonical token", ok, NULL);
+    }
+    {
+        keymap_add(&ed->global, "C-c t", "about-cemacs");
+        bool partial = false;
+        const char *c1 = lookup_binding(ed, "C-c t", &partial);
+        bool ok = c1 && strcmp(c1, "about-cemacs") == 0;
+        const char *c2 = lookup_binding(ed, "C-c", &partial);
+        ok = ok && c2 == NULL && partial == true;
+        Keymap *tmp = ed_mode_map(ed, "text", true);
+        keymap_add(tmp, "C-c x", "text-mode");
+        Buffer *b = st_buffer(ed, "*st-keys*", "");
+        buf_set_mode(b, "text");
+        const char *c3 = lookup_binding(ed, "C-c x", &partial);
+        ok = ok && c3 && strcmp(c3, "text-mode") == 0;
+        ed->nmode_maps--;
+        st_report("keymap: prefix and mode lookup", ok, NULL);
+    }
+    {
+        Buffer *b = st_buffer(ed, "*st-type*", "");
+        feed_keys_line(ed, "a b c BS d");
+        bool ok = b->len == 3 && memcmp(b->text, "abd", 3) == 0;
+        st_report("keys: self-insert and backspace", ok, NULL);
+    }
+    {
+        Buffer *b = st_buffer(ed, "*st-move*", "abc\ndefgh");
+        feed_keys_line(ed, "RIGHT RIGHT RIGHT DOWN");
+        bool ok = cur_win(ed)->point == 7;
+        feed_keys_line(ed, "C-p C-e");
+        ok = ok && cur_win(ed)->point == 3;
+        feed_keys_line(ed, "M-<");
+        ok = ok && cur_win(ed)->point == 0;
+        feed_keys_line(ed, "M->");
+        ok = ok && cur_win(ed)->point == (int)b->len;
+        st_report("keys: movement commands", ok, NULL);
+    }
+    {
+        Buffer *b = st_buffer(ed, "*st-kill*", "one two\nthree");
+        feed_keys_line(ed, "M-d");
+        bool ok = b->len == 10 && memcmp(b->text, " two\nthree", 10) == 0;
+        feed_keys_line(ed, "C-e C-k C-y");
+        ok = ok && b->len == 10 && memcmp(b->text, " two\nthree", 10) == 0;
+        st_report("keys: kill word and line, yank", ok, NULL);
+    }
+    {
+        Buffer *b = st_buffer(ed, "*st-region*", "alpha beta gamma");
+        feed_keys_line(ed, "C-SPC M-f C-w");
+        bool ok = b->len == 11 && memcmp(b->text, " beta gamma", 11) == 0;
+        feed_keys_line(ed, "C-a C-y");
+        ok = ok && b->len == 16 && memcmp(b->text, "alpha beta gamma", 16) == 0;
+        st_report("keys: mark, kill region, yank", ok, NULL);
+    }
+    {
+        Buffer *b = st_buffer(ed, "*st-undo*", "");
+        feed_keys_line(ed, "a b c");
+        bool ok = b->len == 3 && b->nundo == 3;
+        feed_keys_line(ed, "C-/");
+        ok = ok && b->len == 2 && memcmp(b->text, "ab", 2) == 0;
+        feed_keys_line(ed, "M-_");
+        ok = ok && b->len == 3;
+        st_report("keys: per-command undo groups and redo", ok, NULL);
+    }
+    {
+        st_buffer(ed, "*st-user*", "");
+        char err[256];
+        err[0] = 0;
+        lisp_eval_string(ed, "(command \"insert-hi\" \"Insert hi\" (lambda () (insert \"hi\")))", err, sizeof err);
+        lisp_eval_string(ed, "(global-set-key \"C-c h\" \"insert-hi\")", err, sizeof err);
+        feed_keys_line(ed, "C-c h");
+        Buffer *b = cur_buf(ed);
+        bool ok = !err[0] && b->len == 2 && memcmp(b->text, "hi", 2) == 0 && cmd_find(ed, "insert-hi") != NULL;
+        st_report("init: user command and global-set-key", ok, NULL);
+    }
+    {
+        char dir[] = "/tmp/cemacs-st-XXXXXX";
+        bool ok = false;
+        if (mkdtemp(dir)) {
+            char p[512];
+            snprintf(p, sizeof p, "%s/a.txt", dir);
+            file_write_all(p, "x", 1);
+            snprintf(p, sizeof p, "%s/sub", dir);
+            mkdir(p, 0775);
+            Buffer *b = dired_open_buffer(ed, dir);
+            ed_show_buffer(ed, b, 0);
+            ok = b->is_dired && b->nentries >= 4 && buffer_contains(b, "a.txt/") == false && buffer_contains(b, "a.txt");
+            bool has_sub = false;
+            for (int i = 0; i < b->nentries; i++)
+                if (strcmp(b->entries[i].name, "sub") == 0 && b->entries[i].is_dir) has_sub = true;
+            ok = ok && has_sub;
+            snprintf(p, sizeof p, "%s/a.txt", dir);
+            remove(p);
+            snprintf(p, sizeof p, "%s/sub", dir);
+            rmdir(p);
+            rmdir(dir);
+        }
+        st_report("dired: listing a directory", ok, NULL);
+    }
+    {
+        st_buffer(ed, "*st-isearch*", "foo bar foo");
+        feed_keys_line(ed, "C-s b a r RET");
+        bool ok = cur_win(ed)->point == 4 && ed->mini.kind == MINI_NONE;
+        feed_keys_line(ed, "C-r f o o RET");
+        ok = ok && cur_win(ed)->point == 0;
+        feed_keys_line(ed, "C-s z z RET");
+        ok = ok && cur_win(ed)->point == 0; /* failed search restores the origin */
+        st_report("isearch: forward, backward, failed search restore", ok, NULL);
+    }
+    {
+        Buffer *b = st_buffer(ed, "*st-qr*", "aaa aaa");
+        feed_keys_line(ed, "C-a M-% a RET b RET !");
+        bool ok = b->len == 7 && memcmp(b->text, "bbb bbb", 7) == 0;
+        st_report("query-replace: y/n/! flow", ok, NULL);
+    }
+    {
+        st_buffer(ed, "*st-undef*", "");
+        feed_keys_line(ed, "C-c z");
+        bool ok = ed->echo_error && strstr(ed->echo, "undefined") != NULL && ed->pending[0] == 0;
+        char dbg[256];
+        snprintf(dbg, sizeof dbg, "echo_err=%d echo='%s' pending='%s'", ed->echo_error, ed->echo, ed->pending);
+        st_report("negative: undefined key sequence", ok, ok ? NULL : dbg);
+    }
+    {
+        Buffer *b = st_buffer(ed, "*st-utf8*", "h\xC3\xA9llo");
+        feed_keys_line(ed, "RIGHT RIGHT BS");
+        bool ok = b->len == 4 && cur_win(ed)->point == 1 && memcmp(b->text, "hllo", 4) == 0;
+        st_report("utf8: point steps by codepoint, backspace deletes one", ok, NULL);
+    }
+    {
+        bool failed = false;
+        FILE *saved_err = stderr;
+        (void)saved_err;
+        int rc = script_run_text_q(ed, "keys a b c\nassert-buffer: xyz\n", "<selftest-neg>", &failed, true);
+        bool ok = rc != 0 && failed;
+        st_report("script: failing assertion is detected", ok, NULL);
+    }
+    {
+        st_buffer(ed, "*st-script*", "");
+        bool failed = false;
+        int rc = script_run_text(ed, "keys a b c\nassert-buffer: abc\nassert-point: 3\n", "<selftest-pos>", &failed);
+        bool ok = rc == 0 && !failed;
+        st_report("script: passing session", ok, NULL);
+    }
+    {
+        st_buffer(ed, "*st-win*", "hello");
+        cmd_do_split(ed, true);
+        int cnt = 0;
+        win_count_leaves(ed->root, &cnt);
+        bool ok = cnt == 2;
+        feed_keys_line(ed, "C-x o");
+        ok = ok && ed->active != ed->root->a;
+        feed_keys_line(ed, "C-x 1");
+        cnt = 0;
+        win_count_leaves(ed->root, &cnt);
+        ok = ok && cnt == 1 && ed->root->leaf && ed->active == ed->root;
+        feed_keys_line(ed, "C-x 0");
+        ok = ok && ed->echo_error; /* cannot delete the only window */
+        char dbg[256];
+        snprintf(dbg, sizeof dbg, "cnt=%d leaf=%d at_root=%d echo_err=%d echo='%s'", cnt, ed->root->leaf,
+                 ed->active == ed->root, ed->echo_error, ed->echo);
+        st_report("windows: split, other-window, delete-others, guard", ok, ok ? NULL : dbg);
+    }
+    {
+        Buffer *b = st_buffer(ed, "*st-ws*", "hello");
+        feed_keys_line(ed, "C-x C-b");
+        bool ok = cur_buf(ed) != b && cur_buf(ed)->readonly && buffer_contains(cur_buf(ed), "*st-ws*");
+        char dbg[256];
+        snprintf(dbg, sizeof dbg, "name='%s' ro=%d contains=%d", cur_buf(ed)->name, cur_buf(ed)->readonly,
+                 buffer_contains(cur_buf(ed), "*st-ws*"));
+        ed_show_buffer(ed, b, 0);
+        st_report("buffers: list-buffers creates read-only list", ok, ok ? NULL : dbg);
+    }
+    {
+        Buffer *b = st_buffer(ed, "*st-ro*", "locked");
+        b->readonly = true;
+        feed_keys_line(ed, "x");
+        bool ok = b->len == 6 && ed->echo_error && strstr(ed->echo, "read-only") != NULL;
+        char dbg[256];
+        snprintf(dbg, sizeof dbg, "len=%d echo_err=%d echo='%s' cur='%s'", (int)b->len, ed->echo_error, ed->echo, cur_buf(ed)->name);
+        b->readonly = false;
+        st_report("negative: read-only buffer rejects edits", ok, ok ? NULL : dbg);
+    }
+
+    printf("SELFTEST %s: %d passed, %d failed, %d total\n", g_st_fail == 0 ? "PASS" : "FAIL",
+           g_st_pass, g_st_fail, g_st_pass + g_st_fail);
+    return g_st_fail == 0 ? 0 : 1;
+}
+
+#endif

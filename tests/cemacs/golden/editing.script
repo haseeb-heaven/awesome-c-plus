@@ -1,0 +1,10 @@
+# Golden session: insert, move, kill, yank, undo.
+type hello world
+keys C-a M-f C-k
+dump-buffer
+keys C-e C-y
+dump-buffer
+keys C-/
+dump-buffer
+keys C-/
+dump-buffer

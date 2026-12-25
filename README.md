@@ -95,7 +95,7 @@ accept `--selftest` to run headless.
 - **Memory safety without a rewrite.** C+ adds deterministic RAII/`drop()`
   cleanup, nullability annotations and a static safety analyser on top of C, and
   still compiles through the host Clang/LLVM backend to native binaries.
-- **Built for real apps, not just demos.** These 30 projects exercise the
+- **Built for real apps, not just demos.** These 32 projects exercise the
   language across parsers, databases, servers, TUIs, native macOS apps, games
   and WebAssembly — with numbers to prove they hold up.
 - **Optional zero-heap stdlib.** When you want C++-style containers
@@ -128,6 +128,7 @@ WASM smoke suite in `tests/wasm/`).
 | apps | **[macos-computer-use](apps/macos-computer-use/README.md)** | macOS Accessibility / CoreGraphics automation CLI | Per-action latency for AX queries, clicks and screenshots | ✅ shipped |
 | apps | **[cplus-anything](apps/cplus-anything/README.md)** | LLM porting skill: scripts + `SKILL.md` for translating code to idiomatic C+ | Port time and validation pass-rate on sample programs | ✅ shipped |
 | apps | **[smoo](apps/smoo/README.md)** | Minimal native text editor with a piece-table buffer | Edit latency on a 100 MB file through the piece table | ✅ shipped |
+| apps | **[cemacs](apps/cemacs/README.md)** | Emacs-style extensible terminal editor: buffers, windows, keymaps, major/minor modes, incremental search, dired, C+ mini-language init scripting | Startup, open + edit + save, search and render (vs a Python reference) | ✅ shipped |
 | apps | **[cbrowser](apps/cbrowser/README.md)** | Native AppKit + WebKit browser (CBrowser): tabs, bookmarks bar, find-in-page, per-site zoom | Tiny idle RAM and CPU footprint | ✅ shipped |
 | apps | **[macos-launcher](apps/macos-launcher/README.md)** | Fuzzy hotkey app launcher | Fuzzy match latency and time-to-launch | ✅ shipped |
 | apps | **[theos-reader](apps/theos-reader/README.md)** | Fast memory-mapped reading app for Theos Study Bible | Sustained 120 fps scroll, mmap startup time | ✅ shipped |
@@ -254,6 +255,7 @@ One horizontal reel per group — each cell links to the project README. The row
 <table>
 <tr>
 <td align="center" valign="top"><a href="apps/smoo/README.md"><img src="docs/screenshots/smoo/smoo-editor.png" width="420" alt="smoo native macOS text editor window editing a sample file"></a><br><b>smoo</b><br><sub>minimal native text editor</sub></td>
+<td align="center" valign="top"><a href="apps/cemacs/README.md"><img src="docs/screenshots/cemacs/cemacs-editing.png" width="420" alt="cemacs Emacs-style terminal editor with split windows editing a C+ file and a Markdown note"></a><br><b>cemacs</b><br><sub>Emacs-style extensible terminal editor</sub></td>
 <td align="center" valign="top"><a href="apps/cbrowser/README.md"><img src="docs/screenshots/cbrowser/cbrowser-start.png" width="420" alt="CBrowser native AppKit browser showing its start page"></a><br><b>cbrowser</b><br><sub>native browser (CBrowser) start page</sub></td>
 <td align="center" valign="top"><a href="apps/cbrowser/README.md"><img src="docs/screenshots/cbrowser/cbrowser-local.png" width="420" alt="CBrowser toolbar, bookmarks bar, tabs and a local page rendered by WebKit"></a><br><b>cbrowser</b><br><sub>toolbar, bookmarks, tabs and a WebKit page</sub></td>
 <td align="center" valign="top"><a href="apps/macos-launcher/README.md"><img src="docs/screenshots/macos-launcher/macos-launcher-query.png" width="420" alt="macos-launcher AppKit panel with the fuzzy query chr showing matching applications"></a><br><b>macos-launcher</b><br><sub>Spotlight-style fuzzy hotkey launcher</sub></td>
