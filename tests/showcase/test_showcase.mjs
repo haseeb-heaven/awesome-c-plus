@@ -124,7 +124,11 @@ test('every screenshot resolves to a real PNG file', () => {
 
 test('showcase apps marked browser have a real wasm module in the player catalog', () => {
   const demos = loadDemos().filter((demo) => demo.origin !== 'c-plus' && demo.mode === 'browser');
-  assert.equal(demos.length, 7, 'expected the 7 WebAssembly showcase projects');
+  assert.equal(demos.length, 12, 'expected the 12 WebAssembly showcase projects');
+  const wasmIds = new Set(demos.map((demo) => demo.wasm));
+  for (const id of ['snake', 'maze-3d', 'retro-maze-3d', 'pacman', 'tic-tac-toe']) {
+    assert.ok(wasmIds.has(id), 'missing browser-playable project: ' + id);
+  }
   const catalogIds = playerCatalogIds();
   for (const demo of demos) {
     assert.ok(demo.wasm, 'browser project without a wasm module: ' + demo.id);
@@ -143,7 +147,7 @@ test('every native-only project is honestly marked with a reason and run command
   for (const id of [
     'catatui', 'rivet-actors', 'stillroom-backend', 'macos-computer-use',
     'cplus-anything', 'smoo', 'red-browser', 'macos-launcher', 'theos-reader', 'sewing-pattern',
-    'pacman', 'retro-maze-3d', 'olive-sdl', 'olive-still', 'nuklear-gui', 'microui', 'sokol-cube'
+    'olive-sdl', 'olive-still', 'nuklear-gui', 'microui', 'sokol-cube'
   ]) {
     const demo = demos.find((item) => item.id === id);
     assert.ok(demo, 'missing demo: ' + id);
@@ -158,7 +162,7 @@ test('every native-only project is honestly marked with a reason and run command
 
 test('every browser C+ example maps to a c-plus playground example', () => {
   const demos = loadDemos().filter((demo) => demo.origin === 'c-plus' && demo.mode === 'browser');
-  assert.ok(demos.length >= 19, 'expected the browser playground set');
+  assert.ok(demos.length >= 18, 'expected the browser playground set');
   for (const demo of demos) {
     assert.ok(demo.playground, 'browser demo without playground id: ' + demo.id);
     assert.equal(demo.wasm, undefined, 'c-plus example must not point at the local WASM player: ' + demo.id);

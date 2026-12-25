@@ -12,9 +12,10 @@ Checks the browser/WASM targets of the showcase:
 - `web/build-wasm.sh` lowers Modern C+ (`c+ --emit-c`) and targets wasm32
   without emscripten,
 - when `node` is on PATH, `smoke.mjs` instantiates every module, renders game
-  frames and runs real CLI commands (`uq convert`,
-  `python-parser --json`, `cplusdb shell`, `mu --mock`, `cpip verify`,
-  `cpip verify`).
+  frames for last-drop, formula, snake, maze-3d, retro-maze-3d and pacman
+  (distinct pixels, advancing framebuffer hash, audio events) and runs real
+  CLI commands (`uq convert`, `python-parser --json`, `cplusdb shell`,
+  `mu --mock`, `cpip verify`, `tic-tac-toe`).
 
 ```sh
 python3 -m unittest tests/wasm/test_wasm.py -v

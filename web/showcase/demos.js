@@ -7,9 +7,9 @@ window.CPLUS_DEMOS = [
     "summary": "The real DOOM Episode 1 (shareware) in Modern C+, ported from R44VC0RP/bloom: 320x200 software renderer, all nine maps, monsters, weapons, automap and FM-synth audio.",
     "source": "games/doom-cplus",
     "sourceUrl": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/games/doom-cplus/README.md",
-    "screenshot": "shots/doom-e1m1-gameplay.png",
     "run": "cd games/doom-cplus && ./build.sh && ./bin/doom-cplus --wad /path/to/doom1.wad",
     "mode": "local",
+    "screenshot": "shots/doom-e1m1-gameplay.png",
     "reason": "Needs an SDL3 window and the user-supplied shareware doom1.wad; runs natively."
   },
   {
@@ -19,9 +19,9 @@ window.CPLUS_DEMOS = [
     "summary": "Procedural open-wheel racing game with 5 circuits and 20-car physics.",
     "source": "games/formula-cplus",
     "sourceUrl": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/games/formula-cplus/README.md",
-    "screenshot": "shots/formula-race.png",
     "run": "cd games/formula-cplus && ./build.sh && ./bin/formula-cplus --circuit 0 --laps 3",
     "mode": "browser",
+    "screenshot": "shots/formula-race.png",
     "wasm": "formula"
   },
   {
@@ -31,9 +31,9 @@ window.CPLUS_DEMOS = [
     "summary": "Three-boss arena shooter in a procedurally generated vault with a column renderer and particle bursts.",
     "source": "games/last-drop",
     "sourceUrl": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/games/last-drop/README.md",
-    "screenshot": "shots/last-drop-boss2.png",
     "run": "cd games/last-drop && ./build.sh && ./bin/last-drop",
     "mode": "browser",
+    "screenshot": "shots/last-drop-boss2.png",
     "wasm": "last-drop"
   },
   {
@@ -43,9 +43,9 @@ window.CPLUS_DEMOS = [
     "summary": "Terminal UI toolkit with a double-buffered cell grid and minimal SGR diff renders.",
     "source": "apps/catatui",
     "sourceUrl": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/apps/catatui/README.md",
-    "screenshot": "shots/dashboard.png",
     "run": "cd apps/catatui && ./run.sh",
     "mode": "local",
+    "screenshot": "shots/dashboard.png",
     "reason": "Interactive full-screen terminal demo; uses the native terminal directly."
   },
   {
@@ -55,9 +55,9 @@ window.CPLUS_DEMOS = [
     "summary": "Fast pip-like wheel installer with RECORD SHA-256 verification and an installed manifest.",
     "source": "apps/cpip",
     "sourceUrl": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/apps/cpip/README.md",
-    "screenshot": "shots/session.png",
     "run": "cd apps/cpip && ./build.sh && ./bin/cpip --help",
     "mode": "browser",
+    "screenshot": "shots/session.png",
     "wasm": "cpip"
   },
   {
@@ -67,9 +67,9 @@ window.CPLUS_DEMOS = [
     "summary": "Zero-dependency YAML / JSON / XML / TOML converter with dotted-path queries.",
     "source": "apps/uq",
     "sourceUrl": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/apps/uq/README.md",
-    "screenshot": "shots/session.png",
     "run": "cd apps/uq && ./build.sh && ./bin/uq --help",
     "mode": "browser",
+    "screenshot": "shots/session.png",
     "wasm": "uq"
   },
   {
@@ -79,9 +79,9 @@ window.CPLUS_DEMOS = [
     "summary": "Single-file Git-style database with branches, diffs, three-way merges and restore.",
     "source": "apps/cplusdb",
     "sourceUrl": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/apps/cplusdb/README.md",
-    "screenshot": "shots/session.png",
     "run": "cd apps/cplusdb && ./build.sh && ./bin/cplusdb db.cdb init",
     "mode": "browser",
+    "screenshot": "shots/session.png",
     "wasm": "cplusdb"
   },
   {
@@ -91,9 +91,9 @@ window.CPLUS_DEMOS = [
     "summary": "Zero-copy Python 3 lexer and parser producing JSON, S-expressions, tokens or stats.",
     "source": "apps/python-parser",
     "sourceUrl": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/apps/python-parser/README.md",
-    "screenshot": "shots/ast-output.png",
     "run": "cd apps/python-parser && ./build.sh && ./bin/python-parser --stats demo.py",
     "mode": "browser",
+    "screenshot": "shots/ast-output.png",
     "wasm": "python-parser"
   },
   {
@@ -103,9 +103,9 @@ window.CPLUS_DEMOS = [
     "summary": "Durable realtime actor runtime with message and recovery benchmarks.",
     "source": "apps/rivet-actors",
     "sourceUrl": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/apps/rivet-actors/README.md",
-    "screenshot": "shots/session.png",
     "run": "cd apps/rivet-actors && ./build.sh",
     "mode": "local",
+    "screenshot": "shots/session.png",
     "reason": "Runs a native actor runtime over sockets and durable storage."
   },
   {
@@ -115,9 +115,9 @@ window.CPLUS_DEMOS = [
     "summary": "Minimal HTTP server with a tiny binary and flat RSS under post-benchmark load.",
     "source": "apps/stillroom-backend",
     "sourceUrl": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/apps/stillroom-backend/README.md",
-    "screenshot": "shots/routes.png",
     "run": "cd apps/stillroom-backend && ./build.sh",
     "mode": "local",
+    "screenshot": "shots/routes.png",
     "reason": "Serves HTTP on a real socket; the browser sandbox has no network server."
   },
   {
@@ -127,9 +127,9 @@ window.CPLUS_DEMOS = [
     "summary": "LLM porting skill: scripts and SKILL.md for translating code into idiomatic C+.",
     "source": "apps/cplus-anything",
     "sourceUrl": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/apps/cplus-anything/README.md",
-    "screenshot": "shots/cplus-anything-terminal.png",
     "run": "open apps/cplus-anything/SKILL.md",
     "mode": "local",
+    "screenshot": "shots/cplus-anything-terminal.png",
     "reason": "Prompt and script skill for an external coding agent; not a browser program."
   },
   {
@@ -139,9 +139,9 @@ window.CPLUS_DEMOS = [
     "summary": "macOS Accessibility and CoreGraphics automation CLI: list windows, click, type, screenshot.",
     "source": "apps/macos-computer-use",
     "sourceUrl": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/apps/macos-computer-use/README.md",
-    "screenshot": "shots/cli-terminal.png",
     "run": "cd apps/macos-computer-use && ./build.sh",
     "mode": "local",
+    "screenshot": "shots/cli-terminal.png",
     "reason": "Uses macOS Accessibility and CoreGraphics frameworks; macOS-only native tool."
   },
   {
@@ -151,9 +151,9 @@ window.CPLUS_DEMOS = [
     "summary": "Thin LLM chat CLI with HTTP/SSE streaming, context ring buffer and a mock mode for offline runs.",
     "source": "apps/mu",
     "sourceUrl": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/apps/mu/README.md",
-    "screenshot": "shots/mu-terminal.png",
     "run": "cd apps/mu && ./build.sh && ./bin/mu --help",
     "mode": "browser",
+    "screenshot": "shots/mu-terminal.png",
     "wasm": "mu"
   },
   {
@@ -163,9 +163,9 @@ window.CPLUS_DEMOS = [
     "summary": "Fuzzy hotkey application launcher for macOS.",
     "source": "apps/macos-launcher",
     "sourceUrl": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/apps/macos-launcher/README.md",
-    "screenshot": "shots/macos-launcher-query.png",
     "run": "cd apps/macos-launcher && ./build.sh",
     "mode": "local",
+    "screenshot": "shots/macos-launcher-query.png",
     "reason": "Global hotkey and AppKit window; macOS-only desktop app."
   },
   {
@@ -175,9 +175,9 @@ window.CPLUS_DEMOS = [
     "summary": "Native AppKit + WebKit browser with a tiny idle footprint.",
     "source": "apps/red-browser",
     "sourceUrl": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/apps/red-browser/README.md",
-    "screenshot": "shots/red-browser-start.png",
     "run": "cd apps/red-browser && ./build.sh && ./bin/red-browser",
     "mode": "local",
+    "screenshot": "shots/red-browser-start.png",
     "reason": "Native AppKit + WebKit window; macOS-only desktop app."
   },
   {
@@ -187,9 +187,9 @@ window.CPLUS_DEMOS = [
     "summary": "Cloth simulation and pattern layout tool.",
     "source": "apps/sewing-pattern",
     "sourceUrl": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/apps/sewing-pattern/README.md",
-    "screenshot": "shots/sewing-pattern.png",
     "run": "cd apps/sewing-pattern && ./build.sh",
     "mode": "local",
+    "screenshot": "shots/sewing-pattern.png",
     "reason": "Native AppKit window; macOS-only desktop app."
   },
   {
@@ -199,9 +199,9 @@ window.CPLUS_DEMOS = [
     "summary": "Minimal native text editor with a piece-table buffer.",
     "source": "apps/smoo",
     "sourceUrl": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/apps/smoo/README.md",
-    "screenshot": "shots/smoo-editor.png",
     "run": "cd apps/smoo && ./build.sh && ./bin/smoo",
     "mode": "local",
+    "screenshot": "shots/smoo-editor.png",
     "reason": "Native AppKit/SDL3 desktop window; no browser build."
   },
   {
@@ -211,50 +211,69 @@ window.CPLUS_DEMOS = [
     "summary": "Memory-mapped reading app for Theos Study Bible with sustained scroll performance.",
     "source": "apps/theos-reader",
     "sourceUrl": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/apps/theos-reader/README.md",
-    "screenshot": "shots/theos-reader.png",
     "run": "cd apps/theos-reader && ./build.sh",
     "mode": "local",
+    "screenshot": "shots/theos-reader.png",
     "reason": "Native AppKit window and memory-mapped book data; desktop app."
   },
   {
-    "id": "pacman",
-    "name": "Pac-Man",
+    "id": "maze3d-gui",
+    "name": "maze-3d",
     "category": "Games",
-    "summary": "Single-file Pac-Man clone ported to Modern C+ on sokol (2D arcade game).",
-    "source": "examples/games/pacman/pacman.cp",
-    "run": "sh examples/games/run.sh pacman",
-    "prove": "sh examples/games/verify.sh",
-    "screenshot": "shots/pacman.png",
-    "reason": "Needs a windowed sokol/OpenGL context; the WASM sandbox is terminal-only.",
-    "mode": "local",
-    "sourceUrl": "https://github.com/haseeb-heaven/c-plus/blob/develop/examples/games/pacman/pacman.cp",
-    "origin": "c-plus"
+    "summary": "First-person 16x16 maze in Modern C+: software raycaster shared by the SDL3 window and the WASM build.",
+    "source": "games/maze-3d",
+    "sourceUrl": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/games/maze-3d/README.md",
+    "run": "cd games/maze-3d && ./build.sh && ./bin/maze-3d",
+    "mode": "browser",
+    "screenshot": "shots/maze3d-wasm.png",
+    "wasm": "maze-3d"
+  },
+  {
+    "id": "pacman",
+    "name": "pacman",
+    "category": "Games",
+    "summary": "Arcade Pac-Man: 28x31 maze, 244 pellets, four ghosts with chase targets, frightened mode, lives and levels.",
+    "source": "games/pacman",
+    "sourceUrl": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/games/pacman/README.md",
+    "run": "cd games/pacman && ./build.sh && ./bin/pacman",
+    "mode": "browser",
+    "screenshot": "shots/pacman-wasm.png",
+    "wasm": "pacman"
   },
   {
     "id": "retro-maze-3d",
-    "name": "Retro Maze 3D",
+    "name": "retro-maze-3d",
     "category": "Games",
-    "summary": "First-person 3D maze game from raylib-games, built in Modern C+ (raylib).",
-    "source": "examples/games/retro_maze_3d/retro_maze_3d.cp",
-    "run": "sh examples/games/run.sh retro_maze_3d",
-    "prove": "sh examples/games/verify.sh",
-    "screenshot": "shots/retro_maze_3d.png",
-    "reason": "Needs raylib and an OpenGL window; the WASM sandbox is terminal-only.",
-    "mode": "local",
-    "sourceUrl": "https://github.com/haseeb-heaven/c-plus/blob/develop/examples/games/retro_maze_3d/retro_maze_3d.cp",
-    "origin": "c-plus"
+    "summary": "GameBoy-green first-person maze with title menu, minimap, stamina and a 300 s run to the exit beacon.",
+    "source": "games/retro-maze-3d",
+    "sourceUrl": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/games/retro-maze-3d/README.md",
+    "run": "cd games/retro-maze-3d && ./build.sh && ./bin/retro-maze-3d",
+    "mode": "browser",
+    "screenshot": "shots/retro-maze-wasm.png",
+    "wasm": "retro-maze-3d"
+  },
+  {
+    "id": "snake-gui",
+    "name": "snake",
+    "category": "Games",
+    "summary": "Classic grid snake in Modern C+: eat, grow, avoid walls and your own tail, with WebAudio eat/crash tones.",
+    "source": "games/snake",
+    "sourceUrl": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/games/snake/README.md",
+    "run": "cd games/snake && ./build.sh && ./bin/snake",
+    "mode": "browser",
+    "screenshot": "shots/snake-wasm.png",
+    "wasm": "snake"
   },
   {
     "id": "tic-tac-toe-cli",
-    "name": "Tic-Tac-Toe (CLI game)",
+    "name": "tic-tac-toe",
     "category": "Games",
-    "summary": "Terminal tic-tac-toe against a deterministic opponent, in C+ classes.",
-    "source": "examples/apps/games/tic_tac_toe_cli.cp",
-    "playground": "tic-tac-toe-cli",
-    "run": "printf '5\\n1\\n9\\nq\\n' | ./build/c+ build examples/apps/games/tic_tac_toe_cli.cp --default -I. -o /tmp/ttt && /tmp/ttt",
+    "summary": "Terminal tic-tac-toe against a deterministic opponent, built as a WebAssembly terminal app.",
+    "source": "apps/tic-tac-toe",
+    "sourceUrl": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/apps/tic-tac-toe/README.md",
+    "run": "cd apps/tic-tac-toe && ./build.sh && printf '5\\n2\\nq\\n' | ./bin/tic-tac-toe",
     "mode": "browser",
-    "sourceUrl": "https://github.com/haseeb-heaven/c-plus/blob/develop/examples/apps/games/tic_tac_toe_cli.cp",
-    "origin": "c-plus"
+    "wasm": "tic-tac-toe"
   },
   {
     "id": "olive-sdl",
@@ -391,34 +410,6 @@ window.CPLUS_DEMOS = [
     "reason": "Writes PNG files on disk; run locally with the stb implementation object.",
     "mode": "local",
     "sourceUrl": "https://github.com/haseeb-heaven/c-plus/blob/develop/examples/apps/media/image_proof.cp",
-    "origin": "c-plus"
-  },
-  {
-    "id": "maze3d-gui",
-    "name": "Maze 3D (raylib)",
-    "category": "Apps",
-    "summary": "First-person 3D maze on raylib with a deterministic walk proof.",
-    "source": "examples/apps/games/maze3d_gui.cp",
-    "run": "sh examples/apps/build.sh maze3d_gui && ./examples/apps/out/maze3d_gui",
-    "prove": "sh examples/apps/run.sh",
-    "screenshot": "shots/maze3d_gui.png",
-    "reason": "Needs raylib and a window; the WASM sandbox is terminal-only.",
-    "mode": "local",
-    "sourceUrl": "https://github.com/haseeb-heaven/c-plus/blob/develop/examples/apps/games/maze3d_gui.cp",
-    "origin": "c-plus"
-  },
-  {
-    "id": "snake-gui",
-    "name": "Snake (SDL3)",
-    "category": "Apps",
-    "summary": "2D snake game on SDL3 with audio and a deterministic proof mode.",
-    "source": "examples/apps/games/snake_gui.cp",
-    "run": "sh examples/apps/build.sh snake_gui && ./examples/apps/out/snake_gui",
-    "prove": "sh examples/apps/run.sh",
-    "screenshot": "shots/snake_gui.png",
-    "reason": "Needs SDL3 and a window; the WASM sandbox is terminal-only.",
-    "mode": "local",
-    "sourceUrl": "https://github.com/haseeb-heaven/c-plus/blob/develop/examples/apps/games/snake_gui.cp",
     "origin": "c-plus"
   },
   {

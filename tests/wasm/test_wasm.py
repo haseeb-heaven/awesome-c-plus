@@ -29,11 +29,16 @@ APP_SYMBOLS = [
 TARGETS = {
     "last-drop": GAME_SYMBOLS,
     "formula": GAME_SYMBOLS,
+    "snake": GAME_SYMBOLS,
+    "maze-3d": GAME_SYMBOLS,
+    "retro-maze-3d": GAME_SYMBOLS,
+    "pacman": GAME_SYMBOLS,
     "uq": APP_SYMBOLS,
     "python-parser": APP_SYMBOLS,
     "cplusdb": APP_SYMBOLS,
     "mu": APP_SYMBOLS,
     "cpip": APP_SYMBOLS,
+    "tic-tac-toe": APP_SYMBOLS,
 }
 
 
