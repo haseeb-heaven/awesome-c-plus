@@ -1,4 +1,4 @@
-/* batatui — a terminal UI toolkit in C+ (Ratatui-equivalent subset).
+/* catatui — a terminal UI toolkit in C+ (Ratatui-equivalent subset).
  *
  * Core pieces:
  *   - double-buffered cell grid (flat arena of cells)
@@ -19,12 +19,12 @@
 #include <sys/ioctl.h>
 #include <time.h>
 
-#define BT_DEFAULT 16
-#define BT_BTNONE  255
+#define CT_DEFAULT 16
+#define CT_BTNONE  255
 
 enum {
-    BT_BLACK = 0, BT_RED, BT_GREEN, BT_YELLOW, BT_BLUE, BT_MAGENTA, BT_CYAN, BT_GRAY,
-    BT_DGRAY, BT_LRED, BT_LGREEN, BT_LYELLOW, BT_LBLUE, BT_LMAGENTA, BT_LCYAN, BT_WHITE
+    CT_BLACK = 0, CT_RED, CT_GREEN, CT_YELLOW, CT_BLUE, CT_MAGENTA, CT_CYAN, CT_GRAY,
+    CT_DGRAY, CT_LRED, CT_LGREEN, CT_LYELLOW, CT_LBLUE, CT_LMAGENTA, CT_LCYAN, CT_WHITE
 };
 
 #define ATTR_BOLD      1
@@ -67,7 +67,7 @@ typedef struct {
     int h;
 } Rect;
 
-static int bt_utf8_encode(uint32_t cp, char *out);
+static int ct_utf8_encode(uint32_t cp, char *out);
 
 /* ------------------------------------------------------------------ */
 /* Byte buffer with printf-style append                                */
@@ -121,7 +121,7 @@ class Out {
 
     void append_cp(uint32_t cp) {
         char tmp[4];
-        int n = bt_utf8_encode(cp, tmp);
+        int n = ct_utf8_encode(cp, tmp);
         this->append_n(tmp, (size_t)n);
     }
 
@@ -159,7 +159,7 @@ class Out {
 /* UTF-8 helpers                                                       */
 /* ------------------------------------------------------------------ */
 
-static int bt_utf8_encode(uint32_t cp, char *out) {
+static int ct_utf8_encode(uint32_t cp, char *out) {
     if (cp < 0x80u) {
         out[0] = (char)cp;
         return 1;
@@ -180,7 +180,7 @@ static int bt_utf8_encode(uint32_t cp, char *out) {
     return 4;
 }
 
-static int bt_utf8_decode(const char *s, uint32_t *cp_out) {
+static int ct_utf8_decode(const char *s, uint32_t *cp_out) {
     unsigned char c = (unsigned char)s[0];
     if (c < 0x80u) { *cp_out = c; return 1; }
     if ((c & 0xE0u) == 0xC0u && ((unsigned char)s[1] & 0xC0u) == 0x80u) {
@@ -204,7 +204,7 @@ static int bt_utf8_decode(const char *s, uint32_t *cp_out) {
 }
 
 /* Display width for the common wide glyphs (CJK); 1 otherwise. */
-static int bt_cp_width(uint32_t cp) {
+static int ct_cp_width(uint32_t cp) {
     if (cp >= 0x1100u && cp <= 0x115Fu) return 2;
     if (cp >= 0x2E80u && cp <= 0xA4CFu) return 2;
     if (cp >= 0xAC00u && cp <= 0xD7A3u) return 2;
@@ -217,7 +217,7 @@ static int bt_cp_width(uint32_t cp) {
 /* Buffer (flat arena of cells)                                        */
 /* ------------------------------------------------------------------ */
 
-static int bt_buf_init(Buffer *b, int w, int h) {
+static int ct_buf_init(Buffer *b, int w, int h) {
     if (w <= 0 || h <= 0) return -1;
     b->cells = (Cell *)malloc((size_t)w * (size_t)h * sizeof(Cell));
     if (b->cells == (Cell *)0) return -1;
@@ -225,38 +225,38 @@ static int bt_buf_init(Buffer *b, int w, int h) {
     b->h = h;
     for (int i = 0; i < w * h; i++) {
         b->cells[i].cp = ' ';
-        b->cells[i].fg = BT_DEFAULT;
-        b->cells[i].bg = BT_DEFAULT;
+        b->cells[i].fg = CT_DEFAULT;
+        b->cells[i].bg = CT_DEFAULT;
         b->cells[i].attrs = 0;
         b->cells[i]._pad = 0;
     }
     return 0;
 }
 
-static void bt_buf_free(Buffer *b) {
+static void ct_buf_free(Buffer *b) {
     free(b->cells);
     b->cells = (Cell *)0;
     b->w = 0;
     b->h = 0;
 }
 
-static void bt_buf_clear(Buffer *b) {
+static void ct_buf_clear(Buffer *b) {
     for (int i = 0; i < b->w * b->h; i++) {
         b->cells[i].cp = ' ';
-        b->cells[i].fg = BT_DEFAULT;
-        b->cells[i].bg = BT_DEFAULT;
+        b->cells[i].fg = CT_DEFAULT;
+        b->cells[i].bg = CT_DEFAULT;
         b->cells[i].attrs = 0;
     }
 }
 
-static void bt_buf_put(Buffer *b, int x, int y, uint32_t cp, Style st) {
+static void ct_buf_put(Buffer *b, int x, int y, uint32_t cp, Style st) {
     if (x < 0 || y < 0 || x >= b->w || y >= b->h) return;
     Cell *c = &b->cells[y * b->w + x];
     c->cp = cp;
     c->fg = st.fg;
     c->bg = st.bg;
     c->attrs = st.attrs;
-    int w = bt_cp_width(cp);
+    int w = ct_cp_width(cp);
     if (w == 2 && x + 1 < b->w) {
         Cell *c2 = &b->cells[y * b->w + x + 1];
         c2->cp = 0; /* continuation cell */
@@ -266,44 +266,44 @@ static void bt_buf_put(Buffer *b, int x, int y, uint32_t cp, Style st) {
     }
 }
 
-static void bt_buf_fill(Buffer *b, Rect r, uint32_t cp, Style st) {
+static void ct_buf_fill(Buffer *b, Rect r, uint32_t cp, Style st) {
     for (int y = r.y; y < r.y + r.h; y++)
         for (int x = r.x; x < r.x + r.w; x++)
-            bt_buf_put(b, x, y, cp, st);
+            ct_buf_put(b, x, y, cp, st);
 }
 
 /* Draw UTF-8 text clipped to [x, x+maxw). Returns cells consumed. */
-static int bt_buf_text(Buffer *b, int x, int y, int maxw, const char *s, Style st) {
+static int ct_buf_text(Buffer *b, int x, int y, int maxw, const char *s, Style st) {
     if (maxw <= 0) return 0;
     int col = 0;
     const char *p = s;
     while (*p != 0) {
         uint32_t cp = 0;
-        int n = bt_utf8_decode(p, &cp);
+        int n = ct_utf8_decode(p, &cp);
         p += n;
         if (cp == '\n') break;
         if (cp == '\t') cp = ' ';
-        int cw = bt_cp_width(cp);
+        int cw = ct_cp_width(cp);
         if (col + cw > maxw) break;
-        bt_buf_put(b, x + col, y, cp, st);
+        ct_buf_put(b, x + col, y, cp, st);
         col += cw;
     }
     return col;
 }
 
 /* Draw right-aligned text within maxw. */
-static int bt_buf_text_right(Buffer *b, int x, int y, int maxw, const char *s, Style st) {
+static int ct_buf_text_right(Buffer *b, int x, int y, int maxw, const char *s, Style st) {
     int len = (int)strlen(s);
-    if (len > maxw) return bt_buf_text(b, x, y, maxw, s, st);
-    bt_buf_text(b, x + maxw - len, y, len, s, st);
+    if (len > maxw) return ct_buf_text(b, x, y, maxw, s, st);
+    ct_buf_text(b, x + maxw - len, y, len, s, st);
     return len;
 }
 
-static int bt_rect_contains(Rect r, int x, int y) {
+static int ct_rect_contains(Rect r, int x, int y) {
     return x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h;
 }
 
-static Rect bt_rect_intersect(Rect a, Rect b) {
+static Rect ct_rect_intersect(Rect a, Rect b) {
     int x0 = a.x > b.x ? a.x : b.x;
     int y0 = a.y > b.y ? a.y : b.y;
     int x1 = (a.x + a.w) < (b.x + b.w) ? (a.x + a.w) : (b.x + b.w);
@@ -320,12 +320,12 @@ static Rect bt_rect_intersect(Rect a, Rect b) {
 
 /* Split `r` vertically (stacked) or horizontally (side by side) leaving a gap,
  * placing the first `first` cells in the returned rect and shrinking `r`. */
-#define BT_SPLIT_H 0
-#define BT_SPLIT_V 1
+#define CT_SPLIT_H 0
+#define CT_SPLIT_V 1
 
-static Rect bt_split(Rect *r, int dir, int first, int gap) {
+static Rect ct_split(Rect *r, int dir, int first, int gap) {
     Rect out;
-    if (dir == BT_SPLIT_V) {
+    if (dir == CT_SPLIT_V) {
         if (first < 0) first = 0;
         if (first > r->h - gap) first = r->h - gap;
         if (first < 0) first = 0;
@@ -349,39 +349,39 @@ static Rect bt_split(Rect *r, int dir, int first, int gap) {
 /* Widgets                                                             */
 /* ------------------------------------------------------------------ */
 
-static Style wt_plain(void) { return st_make(BT_DEFAULT, BT_DEFAULT, 0); }
-static Style wt_dim(void) { return st_make(BT_DGRAY, BT_DEFAULT, 0); }
-static Style wt_title(void) { return st_make(BT_LBLUE, BT_DEFAULT, ATTR_BOLD); }
+static Style wt_plain(void) { return st_make(CT_DEFAULT, CT_DEFAULT, 0); }
+static Style wt_dim(void) { return st_make(CT_DGRAY, CT_DEFAULT, 0); }
+static Style wt_title(void) { return st_make(CT_LBLUE, CT_DEFAULT, ATTR_BOLD); }
 
 /* Block: draws a single-line border around `area` with an optional title and
  * returns the inner rect available to child widgets. */
-static Rect bt_block(Buffer *b, Rect area, const char *title, Style border) {
+static Rect ct_block(Buffer *b, Rect area, const char *title, Style border) {
     if (area.w <= 0 || area.h <= 0) {
         Rect z = {area.x, area.y, 0, 0};
         return z;
     }
     if (area.w < 2 || area.h < 2) {
-        bt_buf_fill(b, area, ' ', st_make(BT_DEFAULT, BT_DEFAULT, 0));
+        ct_buf_fill(b, area, ' ', st_make(CT_DEFAULT, CT_DEFAULT, 0));
         Rect z = {area.x, area.y, 0, 0};
         return z;
     }
     int x0 = area.x, y0 = area.y, x1 = area.x + area.w - 1, y1 = area.y + area.h - 1;
-    bt_buf_put(b, x0, y0, 0x250Cu, border);
-    bt_buf_put(b, x1, y0, 0x2510u, border);
-    bt_buf_put(b, x0, y1, 0x2514u, border);
-    bt_buf_put(b, x1, y1, 0x2518u, border);
+    ct_buf_put(b, x0, y0, 0x250Cu, border);
+    ct_buf_put(b, x1, y0, 0x2510u, border);
+    ct_buf_put(b, x0, y1, 0x2514u, border);
+    ct_buf_put(b, x1, y1, 0x2518u, border);
     for (int x = x0 + 1; x < x1; x++) {
-        bt_buf_put(b, x, y0, 0x2500u, border);
-        bt_buf_put(b, x, y1, 0x2500u, border);
+        ct_buf_put(b, x, y0, 0x2500u, border);
+        ct_buf_put(b, x, y1, 0x2500u, border);
     }
     for (int y = y0 + 1; y < y1; y++) {
-        bt_buf_put(b, x0, y, 0x2502u, border);
-        bt_buf_put(b, x1, y, 0x2502u, border);
+        ct_buf_put(b, x0, y, 0x2502u, border);
+        ct_buf_put(b, x1, y, 0x2502u, border);
         for (int x = x0 + 1; x < x1; x++)
-            bt_buf_put(b, x, y, ' ', st_make(BT_DEFAULT, BT_DEFAULT, 0));
+            ct_buf_put(b, x, y, ' ', st_make(CT_DEFAULT, CT_DEFAULT, 0));
     }
     if (title != (const char *)0 && title[0] != 0 && area.w > 4) {
-        bt_buf_text(b, x0 + 2, y0, area.w - 4, title, wt_title());
+        ct_buf_text(b, x0 + 2, y0, area.w - 4, title, wt_title());
     }
     Rect inner;
     inner.x = x0 + 1;
@@ -394,7 +394,7 @@ static Rect bt_block(Buffer *b, Rect area, const char *title, Style border) {
 /* Paragraph: writes text into `area`, wrapping at word boundaries. Returns
  * number of rows used. When `clip` is non-zero the paragraph is truncated to
  * area.h rows, otherwise the last visible row ends with an ellipsis. */
-static int bt_paragraph(Buffer *b, Rect area, const char *text, Style st, int wrap) {
+static int ct_paragraph(Buffer *b, Rect area, const char *text, Style st, int wrap) {
     if (area.w <= 0 || area.h <= 0 || text == (const char *)0) return 0;
     int row = 0;
     const char *p = text;
@@ -425,7 +425,7 @@ static int bt_paragraph(Buffer *b, Rect area, const char *text, Style st, int wr
             int n = take < 511 ? take : 511;
             memcpy(tmp, lp, (size_t)n);
             tmp[n] = 0;
-            int used = bt_buf_text(b, area.x, area.y + row, area.w, tmp, st);
+            int used = ct_buf_text(b, area.x, area.y + row, area.w, tmp, st);
             if (used == 0 && take > 0) used = area.w;
             row++;
             lp += take;
@@ -440,7 +440,7 @@ static int bt_paragraph(Buffer *b, Rect area, const char *text, Style st, int wr
 /* List: one item per row with a marker on the selected row. When the list
  * overflows, a vertical scrollbar is drawn on the right edge. `offset` is a
  * pointer to the scroll offset; it is adjusted so `selected` stays visible. */
-static void bt_list(Buffer *b, Rect area, const char *const *items, int count, int selected,
+static void ct_list(Buffer *b, Rect area, const char *const *items, int count, int selected,
                     const int *offset_ptr, Style base, Style sel, int show_index) {
     if (area.w <= 0 || area.h <= 0 || count <= 0) return;
     int offset = offset_ptr == (const int *)0 ? 0 : *offset_ptr;
@@ -457,18 +457,18 @@ static void bt_list(Buffer *b, Rect area, const char *const *items, int count, i
         Style s = (idx == selected) ? sel : base;
         if (idx == selected) {
             for (int x = 0; x < area.w; x++)
-                bt_buf_put(b, area.x + x, area.y + row, ' ', s);
+                ct_buf_put(b, area.x + x, area.y + row, ' ', s);
         }
         int col = 0;
         if (idx == selected) {
-            col += bt_buf_text(b, area.x, area.y + row, text_w, "\xE2\x96\xB8 ", s);
+            col += ct_buf_text(b, area.x, area.y + row, text_w, "\xE2\x96\xB8 ", s);
         } else {
-            col += bt_buf_text(b, area.x, area.y + row, text_w, "  ", s);
+            col += ct_buf_text(b, area.x, area.y + row, text_w, "  ", s);
         }
         Out line = Out();
         if (show_index) line.printf("%2d ", idx + 1);
         line.append(items[idx]);
-        bt_buf_text(b, area.x + col, area.y + row, text_w - col, line.cstr(), s);
+        ct_buf_text(b, area.x + col, area.y + row, text_w - col, line.cstr(), s);
     }
     if (has_bar) {
         int bx = area.x + area.w - 1;
@@ -479,56 +479,56 @@ static void bt_list(Buffer *b, Rect area, const char *const *items, int count, i
         int pos = max_off > 0 ? (offset * (area.h - thumb)) / max_off : 0;
         for (int row = 0; row < area.h; row++) {
             int in_thumb = row >= pos && row < pos + thumb;
-            bt_buf_put(b, bx, area.y + row, in_thumb ? 0x2588u : 0x2502u,
-                       st_make(in_thumb ? BT_LCYAN : BT_DGRAY, BT_DEFAULT, 0));
+            ct_buf_put(b, bx, area.y + row, in_thumb ? 0x2588u : 0x2502u,
+                       st_make(in_thumb ? CT_LCYAN : CT_DGRAY, CT_DEFAULT, 0));
         }
     }
 }
 
 /* Gauge: bracketed progress bar. With two or more rows, the label sits on
  * the first row (left) and the percentage (right) above the bar. */
-static void bt_gauge(Buffer *b, Rect area, double ratio, const char *label, Style fill, Style empty) {
+static void ct_gauge(Buffer *b, Rect area, double ratio, const char *label, Style fill, Style empty) {
     if (area.w <= 0 || area.h <= 0) return;
     if (ratio < 0.0) ratio = 0.0;
     if (ratio > 1.0) ratio = 1.0;
     int y = area.y + area.h - 1;
     if (area.h >= 2) {
-        Style ls = st_make(BT_GRAY, BT_DEFAULT, 0);
+        Style ls = st_make(CT_GRAY, CT_DEFAULT, 0);
         if (label != (const char *)0 && label[0] != 0)
-            bt_buf_text(b, area.x, area.y, area.w, label, ls);
+            ct_buf_text(b, area.x, area.y, area.w, label, ls);
         Out pct = Out();
         pct.printf("%d%%", (int)(ratio * 100.0 + 0.5));
-        bt_buf_text_right(b, area.x, area.y, area.w, pct.cstr(), st_make(BT_WHITE, BT_DEFAULT, ATTR_BOLD));
+        ct_buf_text_right(b, area.x, area.y, area.w, pct.cstr(), st_make(CT_WHITE, CT_DEFAULT, ATTR_BOLD));
     }
     int bar_w = area.w - 2;
     if (bar_w <= 0) {
-        if (area.h == 1 && label != (const char *)0) bt_buf_text(b, area.x, y, area.w, label, fill);
+        if (area.h == 1 && label != (const char *)0) ct_buf_text(b, area.x, y, area.w, label, fill);
         return;
     }
     int filled = (int)(ratio * (double)bar_w + 0.5);
     if (filled > bar_w) filled = bar_w;
-    bt_buf_put(b, area.x, y, '[', st_make(BT_GRAY, BT_DEFAULT, 0));
+    ct_buf_put(b, area.x, y, '[', st_make(CT_GRAY, CT_DEFAULT, 0));
     for (int i = 0; i < bar_w; i++) {
-        if (i < filled) bt_buf_put(b, area.x + 1 + i, y, 0x2588u, fill);
-        else bt_buf_put(b, area.x + 1 + i, y, 0x2591u, empty);
+        if (i < filled) ct_buf_put(b, area.x + 1 + i, y, 0x2588u, fill);
+        else ct_buf_put(b, area.x + 1 + i, y, 0x2591u, empty);
     }
-    bt_buf_put(b, area.x + area.w - 1, y, ']', st_make(BT_GRAY, BT_DEFAULT, 0));
+    ct_buf_put(b, area.x + area.w - 1, y, ']', st_make(CT_GRAY, CT_DEFAULT, 0));
     if (area.h == 1) {
         Out lbl = Out();
         if (label != (const char *)0 && label[0] != 0) lbl.printf("%s %3d%%", label, (int)(ratio * 100.0 + 0.5));
         else lbl.printf("%3d%%", (int)(ratio * 100.0 + 0.5));
         int lw = (int)lbl.size();
         if (lw > bar_w) {
-            bt_buf_text(b, area.x + 1, y, bar_w, lbl.cstr(), st_make(BT_WHITE, BT_DEFAULT, ATTR_BOLD));
+            ct_buf_text(b, area.x + 1, y, bar_w, lbl.cstr(), st_make(CT_WHITE, CT_DEFAULT, ATTR_BOLD));
         } else {
             int lx = area.x + 1 + (bar_w - lw) / 2;
-            bt_buf_text(b, lx, y, lw, lbl.cstr(), st_make(BT_WHITE, BT_DEFAULT, ATTR_BOLD));
+            ct_buf_text(b, lx, y, lw, lbl.cstr(), st_make(CT_WHITE, CT_DEFAULT, ATTR_BOLD));
         }
     }
 }
 
 /* Sparkline: scale values into eight block glyphs. */
-static void bt_sparkline(Buffer *b, Rect area, const double *values, int n, Style st) {
+static void ct_sparkline(Buffer *b, Rect area, const double *values, int n, Style st) {
     if (area.w <= 0 || area.h <= 0 || n <= 0) return;
     static const uint32_t ticks[8] = {0x2581u, 0x2582u, 0x2583u, 0x2584u,
                                       0x2585u, 0x2586u, 0x2587u, 0x2588u};
@@ -551,14 +551,14 @@ static void bt_sparkline(Buffer *b, Rect area, const double *values, int n, Styl
         } else {
             level = 3;
         }
-        bt_buf_put(b, area.x + i, y, ticks[level], st);
+        ct_buf_put(b, area.x + i, y, ticks[level], st);
     }
 }
 
 /* Table: header row, separator, then rows. Column widths are derived from the
  * widest cell per column (capped to fit `area.w`), with the selected row
  * highlighted across the full width. */
-static void bt_table(Buffer *b, Rect area, const char *const *headers, int ncols,
+static void ct_table(Buffer *b, Rect area, const char *const *headers, int ncols,
                      const char *const *cells, int nrows, const int *widths,
                      int selected, Style head, Style base, Style sel, Style sep) {
     if (area.w <= 0 || area.h <= 0 || ncols <= 0) return;
@@ -596,7 +596,7 @@ static void bt_table(Buffer *b, Rect area, const char *const *headers, int ncols
         for (int c = 0; c < ncols && x < area.x + area.w; c++) {
             int w = cw[c];
             if (x + w > area.x + area.w) w = area.x + area.w - x;
-            bt_buf_text(b, x, area.y + row, w, headers[c], head);
+            ct_buf_text(b, x, area.y + row, w, headers[c], head);
             x += cw[c];
         }
         row++;
@@ -606,7 +606,7 @@ static void bt_table(Buffer *b, Rect area, const char *const *headers, int ncols
         for (int c = 0; c < ncols && x < area.x + area.w; c++) {
             int w = cw[c];
             if (x + w > area.x + area.w) w = area.x + area.w - x;
-            for (int i = 0; i < w; i++) bt_buf_put(b, x + i, area.y + row, 0x2500u, sep);
+            for (int i = 0; i < w; i++) ct_buf_put(b, x + i, area.y + row, 0x2500u, sep);
             x += cw[c];
         }
         row++;
@@ -615,13 +615,13 @@ static void bt_table(Buffer *b, Rect area, const char *const *headers, int ncols
         Style s = (r == selected) ? sel : base;
         if (r == selected) {
             for (int x = 0; x < area.w; x++)
-                bt_buf_put(b, area.x + x, area.y + row, ' ', s);
+                ct_buf_put(b, area.x + x, area.y + row, ' ', s);
         }
         int x = area.x;
         for (int c = 0; c < ncols && x < area.x + area.w; c++) {
             int w = cw[c];
             if (x + w > area.x + area.w) w = area.x + area.w - x;
-            bt_buf_text(b, x, area.y + row, w, cells[r * ncols + c], s);
+            ct_buf_text(b, x, area.y + row, w, cells[r * ncols + c], s);
             x += cw[c];
         }
     }
@@ -632,32 +632,32 @@ static void bt_table(Buffer *b, Rect area, const char *const *headers, int ncols
 /* ANSI writer (diff + full)                                           */
 /* ------------------------------------------------------------------ */
 
-static void bt_emit_sgr(Out *o, Style s) {
+static void ct_emit_sgr(Out *o, Style s) {
     o->append("\x1b[0");
     if (s.attrs & ATTR_BOLD) o->append(";1");
     if (s.attrs & ATTR_DIM) o->append(";2");
     if (s.attrs & ATTR_UNDERLINE) o->append(";4");
     if (s.attrs & ATTR_REVERSE) o->append(";7");
-    if (s.fg != BT_DEFAULT) {
+    if (s.fg != CT_DEFAULT) {
         if (s.fg < 8) o->printf(";%d", 30 + s.fg);
         else o->printf(";%d", 90 + (s.fg - 8));
     }
-    if (s.bg != BT_DEFAULT) {
+    if (s.bg != CT_DEFAULT) {
         if (s.bg < 8) o->printf(";%d", 40 + s.bg);
         else o->printf(";%d", 100 + (s.bg - 8));
     }
     o->append("m");
 }
 
-static int bt_style_eq(Style a, Style b) {
+static int ct_style_eq(Style a, Style b) {
     return a.fg == b.fg && a.bg == b.bg && a.attrs == b.attrs;
 }
 
-static int bt_cell_eq(const Cell *a, const Cell *b) {
+static int ct_cell_eq(const Cell *a, const Cell *b) {
     return a->cp == b->cp && a->fg == b->fg && a->bg == b->bg && a->attrs == b->attrs;
 }
 
-static void bt_cell_style(const Cell *c, Style *out) {
+static void ct_cell_style(const Cell *c, Style *out) {
     out->fg = c->fg;
     out->bg = c->bg;
     out->attrs = c->attrs;
@@ -666,14 +666,14 @@ static void bt_cell_style(const Cell *c, Style *out) {
 /* Emit only the cells that differ from `prev` (or all cells when prev is
  * NULL). Consecutive changed cells in a row with the same style are coalesced
  * into one cursor positioning sequence + text run. */
-static void bt_diff(Buffer *prev, Buffer *cur, Out *out, int has_prev) {
-    Style cur_st = st_make(BT_DEFAULT, BT_DEFAULT, 0);
-    bt_emit_sgr(out, cur_st);
+static void ct_diff(Buffer *prev, Buffer *cur, Out *out, int has_prev) {
+    Style cur_st = st_make(CT_DEFAULT, CT_DEFAULT, 0);
+    ct_emit_sgr(out, cur_st);
     for (int y = 0; y < cur->h; y++) {
         int x = 0;
         while (x < cur->w) {
             const Cell *c = &cur->cells[y * cur->w + x];
-            if (has_prev && bt_cell_eq(c, &prev->cells[y * cur->w + x])) {
+            if (has_prev && ct_cell_eq(c, &prev->cells[y * cur->w + x])) {
                 x++;
                 continue;
             }
@@ -683,9 +683,9 @@ static void bt_diff(Buffer *prev, Buffer *cur, Out *out, int has_prev) {
             }
             out->printf("\x1b[%d;%dH", y + 1, x + 1);
             Style want;
-            bt_cell_style(c, &want);
-            if (!bt_style_eq(want, cur_st)) {
-                bt_emit_sgr(out, want);
+            ct_cell_style(c, &want);
+            if (!ct_style_eq(want, cur_st)) {
+                ct_emit_sgr(out, want);
                 cur_st = want;
             }
             out->append_cp(c->cp);
@@ -693,11 +693,11 @@ static void bt_diff(Buffer *prev, Buffer *cur, Out *out, int has_prev) {
             /* extend the run while the next cells change and keep the same style */
             while (x < cur->w) {
                 const Cell *n = &cur->cells[y * cur->w + x];
-                if (has_prev && bt_cell_eq(n, &prev->cells[y * cur->w + x])) break;
+                if (has_prev && ct_cell_eq(n, &prev->cells[y * cur->w + x])) break;
                 if (n->cp == 0) break;
                 Style ns;
-                bt_cell_style(n, &ns);
-                if (!bt_style_eq(ns, cur_st)) break;
+                ct_cell_style(n, &ns);
+                if (!ct_style_eq(ns, cur_st)) break;
                 out->append_cp(n->cp);
                 x++;
             }
@@ -706,12 +706,12 @@ static void bt_diff(Buffer *prev, Buffer *cur, Out *out, int has_prev) {
     out->append("\x1b[0m");
 }
 
-static void bt_full(Buffer *cur, Out *out) {
-    bt_diff(cur, cur, out, 0);
+static void ct_full(Buffer *cur, Out *out) {
+    ct_diff(cur, cur, out, 0);
 }
 
 /* Plain-text dump of a frame (trailing spaces trimmed, rows separated by \n). */
-static void bt_dump_plain(Buffer *b, Out *out) {
+static void ct_dump_plain(Buffer *b, Out *out) {
     for (int y = 0; y < b->h; y++) {
         int last = b->w - 1;
         while (last >= 0) {
@@ -731,11 +731,11 @@ static void bt_dump_plain(Buffer *b, Out *out) {
 /* Terminal guard (RAII)                                               */
 /* ------------------------------------------------------------------ */
 
-static volatile sig_atomic_t g_bt_signal = 0;
+static volatile sig_atomic_t g_ct_signal = 0;
 
-static void bt_on_signal(int sig) {
+static void ct_on_signal(int sig) {
     (void)sig;
-    g_bt_signal = 1;
+    g_ct_signal = 1;
 }
 
 class TermGuard {
@@ -779,7 +779,7 @@ class TermGuard {
     }
 };
 
-static void bt_term_size(int *w, int *h) {
+static void ct_term_size(int *w, int *h) {
     *w = 80;
     *h = 24;
     struct winsize ws;
@@ -799,17 +799,17 @@ typedef struct {
     int paused;
 } DemoState;
 
-static const char *const BT_PROC_NAMES[12] = {
-    "batatui", "cpsh", "cpip", "uq", "kernel_task", "WindowServer",
+static const char *const CT_PROC_NAMES[12] = {
+    "catatui", "cpsh", "cpip", "uq", "kernel_task", "WindowServer",
     "cfprefsd", "mds_stores", "logd", "dock", "node", "python3"
 };
-static const char *const BT_PROC_USER[12] = {
+static const char *const CT_PROC_USER[12] = {
     "haseeb", "haseeb", "haseeb", "haseeb", "root", "root",
     "haseeb", "root", "root", "haseeb", "haseeb", "haseeb"
 };
-static const char *const BT_EVENTS[9] = {
+static const char *const CT_EVENTS[9] = {
     "tick: frame rendered via ANSI diff",
-    "wheel: batatui 0.1.0 installed",
+    "wheel: catatui 0.1.0 installed",
     "net: no sockets opened (offline demo)",
     "fs: /tmp scratch 4.2 MB free",
     "cpu: load average 0.42 -> 0.51",
@@ -820,7 +820,7 @@ static const char *const BT_EVENTS[9] = {
 };
 
 /* Deterministic pseudo-random load value for (seed, frame). */
-static double bt_sim(int seed, int frame) {
+static double ct_sim(int seed, int frame) {
     double a = (double)(((seed + 1) * 2654435761u) & 0xFFFFu) / 65535.0;
     double b = (double)(((seed + 7) * 40503u + (unsigned)frame * 7919u) & 0xFFFFu) / 65535.0;
     double v = 0.5 + 0.30 * a * __builtin_cos((double)frame * 0.21 + a * 6.28) + 0.20 * b;
@@ -829,13 +829,13 @@ static double bt_sim(int seed, int frame) {
     return v;
 }
 
-static void bt_build_dashboard(Buffer *b, int frame, const DemoState *state) {
-    bt_buf_clear(b);
+static void ct_build_dashboard(Buffer *b, int frame, const DemoState *state) {
+    ct_buf_clear(b);
     int W = b->w, H = b->h;
     Rect full = {0, 0, W, H};
-    Rect inner = bt_block(b, full, " batatui \xC2\xB7 live dashboard ", wt_title());
+    Rect inner = ct_block(b, full, " catatui \xC2\xB7 live dashboard ", wt_title());
     if (inner.w < 24 || inner.h < 5) {
-        bt_buf_text(b, inner.x, inner.y, inner.w, "batatui: terminal too small", st_make(BT_LRED, BT_DEFAULT, 0));
+        ct_buf_text(b, inner.x, inner.y, inner.w, "catatui: terminal too small", st_make(CT_LRED, CT_DEFAULT, 0));
         return;
     }
 
@@ -849,45 +849,45 @@ static void bt_build_dashboard(Buffer *b, int frame, const DemoState *state) {
     if (top_h > body_h) top_h = body_h;
     Rect rest;
     rest.x = inner.x; rest.y = inner.y; rest.w = inner.w; rest.h = body_h;
-    Rect top = bt_split(&rest, BT_SPLIT_V, top_h, 0);
+    Rect top = ct_split(&rest, CT_SPLIT_V, top_h, 0);
     /* trim the trailing blank row of top by re-splitting cleanly */
-    Rect left = bt_split(&top, BT_SPLIT_H, top.w / 2, 0);
+    Rect left = ct_split(&top, CT_SPLIT_H, top.w / 2, 0);
 
     /* --- CPU panel --- */
     {
-        Rect cpu_in = bt_block(b, left, " CPU ", wt_dim());
+        Rect cpu_in = ct_block(b, left, " CPU ", wt_dim());
         if (cpu_in.h >= 1) {
-            double load = 0.25 + 0.65 * bt_sim(0, frame);
+            double load = 0.25 + 0.65 * ct_sim(0, frame);
             char lbl[32];
             snprintf(lbl, sizeof(lbl), "cpu");
-            Rect g = bt_split(&cpu_in, BT_SPLIT_V, 2, 0);
-            bt_gauge(b, g, load, lbl, st_make(BT_LGREEN, BT_DEFAULT, ATTR_BOLD),
-                     st_make(BT_DGRAY, BT_DEFAULT, 0));
+            Rect g = ct_split(&cpu_in, CT_SPLIT_V, 2, 0);
+            ct_gauge(b, g, load, lbl, st_make(CT_LGREEN, CT_DEFAULT, ATTR_BOLD),
+                     st_make(CT_DGRAY, CT_DEFAULT, 0));
             if (cpu_in.h >= 1) {
                 double vals[48];
                 int n = cpu_in.w < 48 ? cpu_in.w : 48;
                 if (n < 1) n = 1;
-                for (int i = 0; i < n; i++) vals[i] = bt_sim(11, frame - (n - 1 - i));
-                bt_sparkline(b, cpu_in, vals, n, st_make(BT_LCYAN, BT_DEFAULT, 0));
+                for (int i = 0; i < n; i++) vals[i] = ct_sim(11, frame - (n - 1 - i));
+                ct_sparkline(b, cpu_in, vals, n, st_make(CT_LCYAN, CT_DEFAULT, 0));
             }
         }
     }
     /* --- Memory panel --- */
     {
-        Rect mem_in = bt_block(b, top, " Memory ", wt_dim());
+        Rect mem_in = ct_block(b, top, " Memory ", wt_dim());
         if (mem_in.h >= 1) {
-            double mem = 0.44 + 0.22 * bt_sim(3, frame / 3);
+            double mem = 0.44 + 0.22 * ct_sim(3, frame / 3);
             char lbl[32];
             snprintf(lbl, sizeof(lbl), "ram");
-            Rect g = bt_split(&mem_in, BT_SPLIT_V, 2, 0);
-            bt_gauge(b, g, mem, lbl, st_make(BT_LYELLOW, BT_DEFAULT, ATTR_BOLD),
-                     st_make(BT_DGRAY, BT_DEFAULT, 0));
+            Rect g = ct_split(&mem_in, CT_SPLIT_V, 2, 0);
+            ct_gauge(b, g, mem, lbl, st_make(CT_LYELLOW, CT_DEFAULT, ATTR_BOLD),
+                     st_make(CT_DGRAY, CT_DEFAULT, 0));
             if (mem_in.h >= 1) {
                 double vals[48];
                 int n = mem_in.w < 48 ? mem_in.w : 48;
                 if (n < 1) n = 1;
-                for (int i = 0; i < n; i++) vals[i] = bt_sim(23, frame / 2 - (n - 1 - i));
-                bt_sparkline(b, mem_in, vals, n, st_make(BT_LMAGENTA, BT_DEFAULT, 0));
+                for (int i = 0; i < n; i++) vals[i] = ct_sim(23, frame / 2 - (n - 1 - i));
+                ct_sparkline(b, mem_in, vals, n, st_make(CT_LMAGENTA, CT_DEFAULT, 0));
             }
         }
     }
@@ -897,8 +897,8 @@ static void bt_build_dashboard(Buffer *b, int frame, const DemoState *state) {
     } else {
         /* reserve footer inside inner by carving rest height = body_h - 1 */
         int table_w = (rest.w * 62) / 100;
-        Rect tarea = bt_split(&rest, BT_SPLIT_H, table_w, 0);
-        Rect table_in = bt_block(b, tarea, " Processes ", wt_dim());
+        Rect tarea = ct_split(&rest, CT_SPLIT_H, table_w, 0);
+        Rect table_in = ct_block(b, tarea, " Processes ", wt_dim());
         const char *cells[48];
         char pids[12][8], cpus[12][8];
         static const char *const hdrs[4] = {"PID", "NAME", "USER", "CPU%"};
@@ -907,125 +907,125 @@ static void bt_build_dashboard(Buffer *b, int frame, const DemoState *state) {
         if (nrows < 0) nrows = 0;
         for (int i = 0; i < nrows; i++) {
             snprintf(pids[i], sizeof(pids[i]), "%d", 1000 + i * 137 + (frame % 7));
-            snprintf(cpus[i], sizeof(cpus[i]), "%4.1f", bt_sim(40 + i, frame) * 24.0);
+            snprintf(cpus[i], sizeof(cpus[i]), "%4.1f", ct_sim(40 + i, frame) * 24.0);
             cells[i * 4 + 0] = pids[i];
-            cells[i * 4 + 1] = BT_PROC_NAMES[i];
-            cells[i * 4 + 2] = BT_PROC_USER[i];
+            cells[i * 4 + 1] = CT_PROC_NAMES[i];
+            cells[i * 4 + 2] = CT_PROC_USER[i];
             cells[i * 4 + 3] = cpus[i];
         }
         static const int colw[4] = {6, 14, 8, 6};
-        bt_table(b, table_in, hdrs, 4, cells, nrows, colw, state->selected,
-                 st_make(BT_LBLUE, BT_DEFAULT, ATTR_BOLD),
-                 st_make(BT_DEFAULT, BT_DEFAULT, 0),
-                 st_make(BT_WHITE, BT_BLUE, ATTR_BOLD),
-                 st_make(BT_DGRAY, BT_DEFAULT, 0));
+        ct_table(b, table_in, hdrs, 4, cells, nrows, colw, state->selected,
+                 st_make(CT_LBLUE, CT_DEFAULT, ATTR_BOLD),
+                 st_make(CT_DEFAULT, CT_DEFAULT, 0),
+                 st_make(CT_WHITE, CT_BLUE, ATTR_BOLD),
+                 st_make(CT_DGRAY, CT_DEFAULT, 0));
 
-        Rect ev_in = bt_block(b, rest, " Events ", wt_dim());
+        Rect ev_in = ct_block(b, rest, " Events ", wt_dim());
         int ev_off = 0;
-        bt_list(b, ev_in, BT_EVENTS, 9, (frame / 8) % 9, &ev_off,
-                st_make(BT_DEFAULT, BT_DEFAULT, 0),
-                st_make(BT_LCYAN, BT_DEFAULT, ATTR_BOLD), 0);
+        ct_list(b, ev_in, CT_EVENTS, 9, (frame / 8) % 9, &ev_off,
+                st_make(CT_DEFAULT, CT_DEFAULT, 0),
+                st_make(CT_LCYAN, CT_DEFAULT, ATTR_BOLD), 0);
     }
 
     /* footer */
     {
-        Style f = st_make(BT_DGRAY, BT_DEFAULT, 0);
+        Style f = st_make(CT_DGRAY, CT_DEFAULT, 0);
         Out foot = Out();
         foot.printf(" frame %04d  |  %s  |  \xE2\x86\x91/\xE2\x86\x93 select  p %s  q quit",
                     frame, state->paused ? "PAUSED" : "running",
                     state->paused ? "resume" : "pause");
         /* clear the row first */
         for (int x = 0; x < inner.w; x++)
-            bt_buf_put(b, inner.x + x, footer_row, ' ', st_make(BT_DEFAULT, BT_DEFAULT, 0));
-        bt_buf_text(b, inner.x, footer_row, inner.w, foot.cstr(), f);
+            ct_buf_put(b, inner.x + x, footer_row, ' ', st_make(CT_DEFAULT, CT_DEFAULT, 0));
+        ct_buf_text(b, inner.x, footer_row, inner.w, foot.cstr(), f);
     }
 }
 
-static void bt_build_gallery(Buffer *b, int frame, const DemoState *state) {
-    bt_buf_clear(b);
+static void ct_build_gallery(Buffer *b, int frame, const DemoState *state) {
+    ct_buf_clear(b);
     Rect full = {0, 0, b->w, b->h};
-    Rect inner = bt_block(b, full, " batatui \xC2\xB7 widget gallery ", wt_title());
+    Rect inner = ct_block(b, full, " catatui \xC2\xB7 widget gallery ", wt_title());
     if (inner.w < 24 || inner.h < 8) {
-        bt_buf_text(b, inner.x, inner.y, inner.w, "batatui: terminal too small", st_make(BT_LRED, BT_DEFAULT, 0));
+        ct_buf_text(b, inner.x, inner.y, inner.w, "catatui: terminal too small", st_make(CT_LRED, CT_DEFAULT, 0));
         return;
     }
     Rect work;
     work.x = inner.x; work.y = inner.y; work.w = inner.w; work.h = inner.h;
     int left_w = inner.w >= 56 ? (inner.w * 45) / 100 : inner.w;
     Rect lcol = work;
-    if (inner.w >= 56) lcol = bt_split(&work, BT_SPLIT_H, left_w, 0);
+    if (inner.w >= 56) lcol = ct_split(&work, CT_SPLIT_H, left_w, 0);
     Rect rcol = work;
 
     /* left column: paragraph, list */
-    Rect pblk = bt_split(&lcol, BT_SPLIT_V, 5, 0);
-    Rect p_in = bt_block(b, pblk, " Paragraph ", wt_dim());
-    bt_paragraph(b, p_in,
-                 "batatui renders into a flat cell arena, diffs it against the "
+    Rect pblk = ct_split(&lcol, CT_SPLIT_V, 5, 0);
+    Rect p_in = ct_block(b, pblk, " Paragraph ", wt_dim());
+    ct_paragraph(b, p_in,
+                 "catatui renders into a flat cell arena, diffs it against the "
                  "previous frame and writes only changed cells. Blocks, paragraphs, "
                  "lists, gauges, sparklines and tables compose over split rects.",
-                 st_make(BT_DEFAULT, BT_DEFAULT, 0), 1);
+                 st_make(CT_DEFAULT, CT_DEFAULT, 0), 1);
 
-    Rect l_in = bt_block(b, lcol, " List ", wt_dim());
+    Rect l_in = ct_block(b, lcol, " List ", wt_dim());
     int off = 0;
     int sels[6] = {0, 1, 2, 3, 4, 5};
     int sel = sels[(state->selected % 6 + 6) % 6];
-    bt_list(b, l_in, BT_PROC_NAMES, 12, sel, &off,
-            st_make(BT_DEFAULT, BT_DEFAULT, 0),
-            st_make(BT_WHITE, BT_BLUE, ATTR_BOLD), 1);
+    ct_list(b, l_in, CT_PROC_NAMES, 12, sel, &off,
+            st_make(CT_DEFAULT, CT_DEFAULT, 0),
+            st_make(CT_WHITE, CT_BLUE, ATTR_BOLD), 1);
 
     /* right column (or below when narrow): gauge, sparkline, table */
-    Rect gblk = bt_split(&rcol, BT_SPLIT_V, 4, 0);
-    Rect g_in = bt_block(b, gblk, " Gauge ", wt_dim());
-    bt_gauge(b, g_in, 0.42 + 0.5 * bt_sim(5, frame), "disk", st_make(BT_LGREEN, BT_DEFAULT, ATTR_BOLD),
-             st_make(BT_DGRAY, BT_DEFAULT, 0));
-    Rect sblk = bt_split(&rcol, BT_SPLIT_V, 3, 0);
-    Rect s_in = bt_block(b, sblk, " Sparkline ", wt_dim());
+    Rect gblk = ct_split(&rcol, CT_SPLIT_V, 4, 0);
+    Rect g_in = ct_block(b, gblk, " Gauge ", wt_dim());
+    ct_gauge(b, g_in, 0.42 + 0.5 * ct_sim(5, frame), "disk", st_make(CT_LGREEN, CT_DEFAULT, ATTR_BOLD),
+             st_make(CT_DGRAY, CT_DEFAULT, 0));
+    Rect sblk = ct_split(&rcol, CT_SPLIT_V, 3, 0);
+    Rect s_in = ct_block(b, sblk, " Sparkline ", wt_dim());
     double vals[64];
     int n = s_in.w < 64 ? s_in.w : 64;
     if (n < 1) n = 1;
-    for (int i = 0; i < n; i++) vals[i] = bt_sim(9, frame - (n - 1 - i));
-    bt_sparkline(b, s_in, vals, n, st_make(BT_LCYAN, BT_DEFAULT, 0));
-    Rect t_in = bt_block(b, rcol, " Table ", wt_dim());
+    for (int i = 0; i < n; i++) vals[i] = ct_sim(9, frame - (n - 1 - i));
+    ct_sparkline(b, s_in, vals, n, st_make(CT_LCYAN, CT_DEFAULT, 0));
+    Rect t_in = ct_block(b, rcol, " Table ", wt_dim());
     static const char *const hdr[3] = {"FORMAT", "DIRECTION", "STATUS"};
     static const char *const gcells[12] = {"json", "-> yaml", "ok", "yaml", "-> toml", "ok",
                                             "toml", "-> xml", "ok", "xml", "-> json", "ok"};
     static const int gallery_colw[3] = {0, 0, 0};
-    bt_table(b, t_in, hdr, 3, gcells, 4, gallery_colw, state->selected % 4,
-             st_make(BT_LBLUE, BT_DEFAULT, ATTR_BOLD), st_make(BT_DEFAULT, BT_DEFAULT, 0),
-             st_make(BT_WHITE, BT_BLUE, ATTR_BOLD), st_make(BT_DGRAY, BT_DEFAULT, 0));
+    ct_table(b, t_in, hdr, 3, gcells, 4, gallery_colw, state->selected % 4,
+             st_make(CT_LBLUE, CT_DEFAULT, ATTR_BOLD), st_make(CT_DEFAULT, CT_DEFAULT, 0),
+             st_make(CT_WHITE, CT_BLUE, ATTR_BOLD), st_make(CT_DGRAY, CT_DEFAULT, 0));
 }
 
-static void bt_render(Buffer *b, int frame, const DemoState *state) {
-    if (state->screen == 1) bt_build_gallery(b, frame, state);
-    else bt_build_dashboard(b, frame, state);
+static void ct_render(Buffer *b, int frame, const DemoState *state) {
+    if (state->screen == 1) ct_build_gallery(b, frame, state);
+    else ct_build_dashboard(b, frame, state);
 }
 
 /* ------------------------------------------------------------------ */
 /* Interactive loop                                                    */
 /* ------------------------------------------------------------------ */
 
-static long long bt_now_ms(void) {
+static long long ct_now_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (long long)ts.tv_sec * 1000LL + (long long)(ts.tv_nsec / 1000000L);
 }
 
-static int bt_interactive(int fps) {
+static int ct_interactive(int fps) {
     TermGuard guard = TermGuard();
     if (guard.enter() != 0) {
-        fprintf(stderr, "batatui: interactive mode needs a terminal (stdin/stdout is not a tty)\n");
+        fprintf(stderr, "catatui: interactive mode needs a terminal (stdin/stdout is not a tty)\n");
         return 2;
     }
-    signal(SIGINT, bt_on_signal);
-    signal(SIGTERM, bt_on_signal);
-    signal(SIGHUP, bt_on_signal);
+    signal(SIGINT, ct_on_signal);
+    signal(SIGTERM, ct_on_signal);
+    signal(SIGHUP, ct_on_signal);
 
     int w = 80, h = 24;
-    bt_term_size(&w, &h);
+    ct_term_size(&w, &h);
     Buffer prev;
     Buffer cur;
-    if (bt_buf_init(&prev, w, h) != 0) return 1;
-    if (bt_buf_init(&cur, w, h) != 0) { bt_buf_free(&prev); return 1; }
+    if (ct_buf_init(&prev, w, h) != 0) return 1;
+    if (ct_buf_init(&cur, w, h) != 0) { ct_buf_free(&prev); return 1; }
     Out out = Out();
     DemoState state;
     state.selected = 0;
@@ -1034,11 +1034,11 @@ static int bt_interactive(int fps) {
 
     int frame = 0;
     long long interval = fps > 0 ? 1000LL / fps : 100LL;
-    long long next = bt_now_ms();
+    long long next = ct_now_ms();
     int running = 1;
     int full = 1;
-    while (running && !g_bt_signal) {
-        long long now = bt_now_ms();
+    while (running && !g_ct_signal) {
+        long long now = ct_now_ms();
         if (now < next) {
             long long wait = next - now;
             if (wait > 50) wait = 50;
@@ -1080,30 +1080,30 @@ static int bt_interactive(int fps) {
         if (!running) break;
         /* resize check */
         int nw = w, nh = h;
-        bt_term_size(&nw, &nh);
+        ct_term_size(&nw, &nh);
         if (nw != w || nh != h) {
             w = nw; h = nh;
             Buffer np; Buffer nc;
-            if (bt_buf_init(&np, w, h) == 0 && bt_buf_init(&nc, w, h) == 0) {
-                bt_buf_free(&prev);
-                bt_buf_free(&cur);
+            if (ct_buf_init(&np, w, h) == 0 && ct_buf_init(&nc, w, h) == 0) {
+                ct_buf_free(&prev);
+                ct_buf_free(&cur);
                 prev = np;
                 cur = nc;
                 full = 1;
             } else {
-                bt_buf_free(&np);
-                bt_buf_free(&nc);
+                ct_buf_free(&np);
+                ct_buf_free(&nc);
             }
         }
         if (!state.paused) frame++;
-        bt_render(&cur, frame, &state);
+        ct_render(&cur, frame, &state);
         out.reset();
         if (full) {
             out.append("\x1b[2J\x1b[H");
-            bt_diff(&cur, &cur, &out, 0);
+            ct_diff(&cur, &cur, &out, 0);
             full = 0;
         } else {
-            bt_diff(&prev, &cur, &out, 1);
+            ct_diff(&prev, &cur, &out, 1);
         }
         if (out.size() > 0) {
             ssize_t ignored = write(STDOUT_FILENO, out.cstr(), out.size());
@@ -1114,8 +1114,8 @@ static int bt_interactive(int fps) {
         prev.cells = cur.cells;
         cur.cells = tmp;
     }
-    bt_buf_free(&prev);
-    bt_buf_free(&cur);
+    ct_buf_free(&prev);
+    ct_buf_free(&cur);
     return 0;
 }
 
@@ -1123,12 +1123,12 @@ static int bt_interactive(int fps) {
 /* Bench mode: frames/sec simulated against a full-redraw baseline     */
 /* ------------------------------------------------------------------ */
 
-static int bt_bench(int frames, int w, int h, int fps_hint) {
+static int ct_bench(int frames, int w, int h, int fps_hint) {
     (void)fps_hint;
     Buffer prev;
     Buffer cur;
-    if (bt_buf_init(&prev, w, h) != 0) return 1;
-    if (bt_buf_init(&cur, w, h) != 0) { bt_buf_free(&prev); return 1; }
+    if (ct_buf_init(&prev, w, h) != 0) return 1;
+    if (ct_buf_init(&cur, w, h) != 0) { ct_buf_free(&prev); return 1; }
     DemoState state;
     state.selected = 0;
     state.screen = 0;
@@ -1138,15 +1138,15 @@ static int bt_bench(int frames, int w, int h, int fps_hint) {
     Out bench = Out();
 
     /* warm up once */
-    bt_render(&prev, 0, &state);
+    ct_render(&prev, 0, &state);
 
     struct timespec t0, t1, t2;
     clock_gettime(CLOCK_MONOTONIC, &t0);
     size_t diff_bytes = 0;
     for (int i = 1; i <= frames; i++) {
-        bt_render(&cur, i, &state);
+        ct_render(&cur, i, &state);
         diff_out.reset();
-        bt_diff(&prev, &cur, &diff_out, 1);
+        ct_diff(&prev, &cur, &diff_out, 1);
         diff_bytes += diff_out.size();
         Cell *tmp = prev.cells;
         prev.cells = cur.cells;
@@ -1155,9 +1155,9 @@ static int bt_bench(int frames, int w, int h, int fps_hint) {
     clock_gettime(CLOCK_MONOTONIC, &t1);
     size_t full_bytes = 0;
     for (int i = 1; i <= frames; i++) {
-        bt_render(&cur, i, &state);
+        ct_render(&cur, i, &state);
         full_out.reset();
-        bt_full(&cur, &full_out);
+        ct_full(&cur, &full_out);
         full_bytes += full_out.size();
     }
     clock_gettime(CLOCK_MONOTONIC, &t2);
@@ -1175,8 +1175,8 @@ static int bt_bench(int frames, int w, int h, int fps_hint) {
                  full_bytes > 0 ? (double)diff_bytes / (double)full_bytes : 0.0,
                  diff_sec > 0.0 ? full_sec / diff_sec : 0.0);
     fputs(bench.cstr(), stdout);
-    bt_buf_free(&prev);
-    bt_buf_free(&cur);
+    ct_buf_free(&prev);
+    ct_buf_free(&cur);
     return 0;
 }
 
@@ -1184,20 +1184,20 @@ static int bt_bench(int frames, int w, int h, int fps_hint) {
 /* CLI                                                                 */
 /* ------------------------------------------------------------------ */
 
-static const char *BT_USAGE =
-    "batatui - terminal UI toolkit in C+\n"
+static const char *CT_USAGE =
+    "catatui - terminal UI toolkit in C+\n"
     "\n"
     "Usage:\n"
-    "  batatui demo [--fps N]                 interactive live dashboard\n"
-    "  batatui snapshot --frame N --width W --height H [--screen dashboard|gallery]\n"
+    "  catatui demo [--fps N]                 interactive live dashboard\n"
+    "  catatui snapshot --frame N --width W --height H [--screen dashboard|gallery]\n"
     "                                         render one frame as plain text\n"
-    "  batatui ansi --frame N --width W --height H\n"
+    "  catatui ansi --frame N --width W --height H\n"
     "                                         render one frame with ANSI escapes\n"
-    "  batatui bench --frames N --width W --height H\n"
+    "  catatui bench --frames N --width W --height H\n"
     "                                         measure diff writer vs full redraw\n"
-    "  batatui --help | --version\n";
+    "  catatui --help | --version\n";
 
-static int bt_parse_int(const char *s, int *out) {
+static int ct_parse_int(const char *s, int *out) {
     if (s == (const char *)0 || s[0] == 0) return -1;
     char *end = nullptr;
     long v = strtol(s, &end, 10);
@@ -1209,32 +1209,32 @@ static int bt_parse_int(const char *s, int *out) {
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        fputs(BT_USAGE, stderr);
+        fputs(CT_USAGE, stderr);
         return 2;
     }
     const char *cmd = argv[1];
     if (strcmp(cmd, "--help") == 0 || strcmp(cmd, "-h") == 0 || strcmp(cmd, "help") == 0) {
-        fputs(BT_USAGE, stdout);
+        fputs(CT_USAGE, stdout);
         return 0;
     }
     if (strcmp(cmd, "--version") == 0 || strcmp(cmd, "-V") == 0) {
-        puts("batatui 0.1.0");
+        puts("catatui 0.1.0");
         return 0;
     }
     if (strcmp(cmd, "demo") == 0) {
         int fps = 10;
         for (int i = 2; i < argc; i++) {
             if (strcmp(argv[i], "--fps") == 0 && i + 1 < argc) {
-                if (bt_parse_int(argv[++i], &fps) != 0 || fps < 1 || fps > 120) {
-                    fprintf(stderr, "batatui: invalid --fps (1..120)\n");
+                if (ct_parse_int(argv[++i], &fps) != 0 || fps < 1 || fps > 120) {
+                    fprintf(stderr, "catatui: invalid --fps (1..120)\n");
                     return 2;
                 }
             } else {
-                fprintf(stderr, "batatui: unknown option '%s'\n", argv[i]);
+                fprintf(stderr, "catatui: unknown option '%s'\n", argv[i]);
                 return 2;
             }
         }
-        return bt_interactive(fps);
+        return ct_interactive(fps);
     }
     if (strcmp(cmd, "snapshot") == 0 || strcmp(cmd, "ansi") == 0 || strcmp(cmd, "bench") == 0) {
         int frame = 0, w = 80, h = 24, frames = 300;
@@ -1243,23 +1243,23 @@ int main(int argc, char **argv) {
         int is_ansi = strcmp(cmd, "ansi") == 0;
         for (int i = 2; i < argc; i++) {
             if (strcmp(argv[i], "--frame") == 0 && i + 1 < argc) {
-                if (bt_parse_int(argv[++i], &frame) != 0 || frame < 0) {
-                    fprintf(stderr, "batatui: invalid --frame\n");
+                if (ct_parse_int(argv[++i], &frame) != 0 || frame < 0) {
+                    fprintf(stderr, "catatui: invalid --frame\n");
                     return 2;
                 }
             } else if (strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
-                if (bt_parse_int(argv[++i], &frames) != 0 || frames < 1) {
-                    fprintf(stderr, "batatui: invalid --frames\n");
+                if (ct_parse_int(argv[++i], &frames) != 0 || frames < 1) {
+                    fprintf(stderr, "catatui: invalid --frames\n");
                     return 2;
                 }
             } else if (strcmp(argv[i], "--width") == 0 && i + 1 < argc) {
-                if (bt_parse_int(argv[++i], &w) != 0) {
-                    fprintf(stderr, "batatui: invalid --width\n");
+                if (ct_parse_int(argv[++i], &w) != 0) {
+                    fprintf(stderr, "catatui: invalid --width\n");
                     return 2;
                 }
             } else if (strcmp(argv[i], "--height") == 0 && i + 1 < argc) {
-                if (bt_parse_int(argv[++i], &h) != 0) {
-                    fprintf(stderr, "batatui: invalid --height\n");
+                if (ct_parse_int(argv[++i], &h) != 0) {
+                    fprintf(stderr, "catatui: invalid --height\n");
                     return 2;
                 }
             } else if (strcmp(argv[i], "--screen") == 0 && i + 1 < argc) {
@@ -1267,45 +1267,45 @@ int main(int argc, char **argv) {
                 if (strcmp(sc, "dashboard") == 0) screen = 0;
                 else if (strcmp(sc, "gallery") == 0) screen = 1;
                 else {
-                    fprintf(stderr, "batatui: unknown screen '%s' (expected dashboard|gallery)\n", sc);
+                    fprintf(stderr, "catatui: unknown screen '%s' (expected dashboard|gallery)\n", sc);
                     return 2;
                 }
             } else {
-                fprintf(stderr, "batatui: unknown option '%s'\n", argv[i]);
+                fprintf(stderr, "catatui: unknown option '%s'\n", argv[i]);
                 return 2;
             }
         }
         if (w < 16 || h < 6) {
-            fprintf(stderr, "batatui: width must be >= 16 and height >= 6 (got %dx%d)\n", w, h);
+            fprintf(stderr, "catatui: width must be >= 16 and height >= 6 (got %dx%d)\n", w, h);
             return 2;
         }
         if (w > 400 || h > 200) {
-            fprintf(stderr, "batatui: width <= 400 and height <= 200\n");
+            fprintf(stderr, "catatui: width <= 400 and height <= 200\n");
             return 2;
         }
-        if (is_bench) return bt_bench(frames, w, h, 0);
+        if (is_bench) return ct_bench(frames, w, h, 0);
         Buffer b;
-        if (bt_buf_init(&b, w, h) != 0) return 1;
+        if (ct_buf_init(&b, w, h) != 0) return 1;
         DemoState state;
         state.selected = 0;
         state.screen = screen;
         state.paused = 0;
-        bt_render(&b, frame, &state);
+        ct_render(&b, frame, &state);
         Out out = Out();
         if (is_ansi) {
             out.append("\x1b[2J\x1b[H");
-            bt_full(&b, &out);
+            ct_full(&b, &out);
             size_t nw = fwrite(out.cstr(), 1, out.size(), stdout);
             (void)nw;
         } else {
-            bt_dump_plain(&b, &out);
+            ct_dump_plain(&b, &out);
             size_t nw = fwrite(out.cstr(), 1, out.size(), stdout);
             (void)nw;
         }
-        bt_buf_free(&b);
+        ct_buf_free(&b);
         return 0;
     }
-    fprintf(stderr, "batatui: unknown command '%s'\n", cmd);
-    fputs(BT_USAGE, stderr);
+    fprintf(stderr, "catatui: unknown command '%s'\n", cmd);
+    fputs(CT_USAGE, stderr);
     return 2;
 }

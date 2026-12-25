@@ -1,4 +1,4 @@
-# batatui benchmark results
+# catatui benchmark results
 
 Measured on this machine: arm, macOS 27.2.1, C+ 0.3.3-alpha release build.
 
@@ -10,4 +10,4 @@ Each run renders 2000 simulated dashboard frames at the given terminal size into
 | 120x40 | 2000 | 2692.5 | 2309.6 | 1.17x | 602 | 10682 | 0.056 |
 | 200x60 | 2000 | 1263.8 | 982.2 | 1.29x | 621 | 21215 | 0.029 |
 
-Reproduce with `python3 benchmarks/batatui/bench.py --write`.
+Reproduce with `python3 benchmarks/catatui/bench.py --write`.

@@ -1,10 +1,10 @@
-# batatui tests
+# catatui tests
 
 End-to-end tests that build the C+ binary (if not already built) and exercise it
 through its CLI and a real pseudo-terminal.
 
 ```sh
-python3 -m unittest tests/batatui/test_batatui.py -v
+python3 -m unittest tests/catatui/test_catatui.py -v
 ```
 
 Coverage:

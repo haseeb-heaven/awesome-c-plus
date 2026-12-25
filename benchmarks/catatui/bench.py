@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Benchmark batatui's render + ANSI diff writer against a full-redraw baseline.
+"""Benchmark catatui's render + ANSI diff writer against a full-redraw baseline.
 
-Both paths run inside the C+ binary (`batatui bench`): each simulated frame
+Both paths run inside the C+ binary (`catatui bench`): each simulated frame
 builds the dashboard widgets into a cell buffer, then either diffs it against
 the previous frame (what the live demo does) or emits the whole buffer (the
 naive redraw baseline). The Python driver just runs it at several terminal
 sizes and writes results.md.
 
-Usage: python3 benchmarks/batatui/bench.py [--frames N] [--write]
+Usage: python3 benchmarks/catatui/bench.py [--frames N] [--write]
 """
 import argparse
 import json
@@ -18,8 +18,8 @@ import sys
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-PROJ = os.path.join(ROOT, "cli-devtools", "batatui")
-BIN = os.path.join(PROJ, "bin", "batatui")
+PROJ = os.path.join(ROOT, "cli-devtools", "catatui")
+BIN = os.path.join(PROJ, "bin", "catatui")
 RESULTS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "results.md")
 
 SIZES = [(80, 24), (120, 40), (200, 60)]
@@ -54,7 +54,7 @@ def main():
               f"byte ratio {r['byte_ratio']:.3f}, speedup {r['speedup']:.2f}x")
 
     md = []
-    md.append("# batatui benchmark results\n")
+    md.append("# catatui benchmark results\n")
     md.append(f"Measured on this machine: {platform.processor() or platform.machine()}, "
               f"macOS {platform.mac_ver()[0]}, C+ 0.3.3-alpha release build.\n")
     md.append(f"Each run renders {args.frames} simulated dashboard frames at the given terminal "
@@ -70,7 +70,7 @@ def main():
             f"{r['diff_bytes']/r['frames']:.0f} | {r['full_bytes']/r['frames']:.0f} | "
             f"{r['byte_ratio']:.3f} |")
     md.append("")
-    md.append("Reproduce with `python3 benchmarks/batatui/bench.py --write`.")
+    md.append("Reproduce with `python3 benchmarks/catatui/bench.py --write`.")
     md.append("")
     text = "\n".join(md)
     if args.write:
