@@ -30,7 +30,7 @@ toolchain.
 
 | Attached to v1.0.0 | Assets |
 | --- | --- |
-| macOS arm64 binaries (21) | [python-parser](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/python-parser-macos-arm64) · [cplusdb](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/cplusdb-macos-arm64) · [rivet-actors](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/rivet-actors-macos-arm64) · [stillroom-backend](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/stillroom-backend-macos-arm64) · [batatui](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/batatui-macos-arm64) · [cpip](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/cpip-macos-arm64) · [uq](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/uq-macos-arm64) · [mu](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/mu-macos-arm64) · [macos-computer-use](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/macos-computer-use-macos-arm64) · [cplus-anything](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/cplus-anything-macos-arm64) · [smoo](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/smoo-macos-arm64) · [red-browser](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/red-browser-macos-arm64) · [macos-launcher](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/macos-launcher-macos-arm64) · [theos-reader](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/theos-reader-macos-arm64) · [sewing-pattern](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/sewing-pattern-macos-arm64) · [doom-cplus](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/doom-cplus-macos-arm64) · [raylib-cplus](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/raylib-cplus-macos-arm64) · [last-drop](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/last-drop-macos-arm64) · [formula-cplus](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/formula-cplus-macos-arm64) · [marrow-diorama](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/marrow-diorama-macos-arm64) · [crow-flock](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/crow-flock-macos-arm64) |
+| macOS arm64 binaries (21) | [python-parser](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/python-parser-macos-arm64) · [cplusdb](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/cplusdb-macos-arm64) · [rivet-actors](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/rivet-actors-macos-arm64) · [stillroom-backend](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/stillroom-backend-macos-arm64) · [catatui](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/catatui-macos-arm64) · [cpip](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/cpip-macos-arm64) · [uq](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/uq-macos-arm64) · [mu](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/mu-macos-arm64) · [macos-computer-use](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/macos-computer-use-macos-arm64) · [cplus-anything](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/cplus-anything-macos-arm64) · [smoo](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/smoo-macos-arm64) · [red-browser](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/red-browser-macos-arm64) · [macos-launcher](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/macos-launcher-macos-arm64) · [theos-reader](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/theos-reader-macos-arm64) · [sewing-pattern](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/sewing-pattern-macos-arm64) · [doom-cplus](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/doom-cplus-macos-arm64) · [raylib-cplus](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/raylib-cplus-macos-arm64) · [last-drop](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/last-drop-macos-arm64) · [formula-cplus](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/formula-cplus-macos-arm64) · [marrow-diorama](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/marrow-diorama-macos-arm64) · [crow-flock](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/crow-flock-macos-arm64) |
 | WebAssembly | [flock.wasm](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/flock.wasm) — the crow-flock boids core, runnable in Node or a browser |
 | Checksums | [SHA256SUMS.txt](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/SHA256SUMS.txt) — SHA-256 for every asset |
 | Linux binaries | Not in v1.0.0 yet — build from source with `scripts/build-all.sh`, or check the [releases page](https://github.com/haseeb-heaven/awesome-c-plus/releases) for newer multi-OS builds |
@@ -83,7 +83,7 @@ end-to-end tests, benchmarks and screenshots.
 | compilers-infra | **[cplusdb](compilers-infra/cplusdb/README.md)** | Single-file Git-style branching database with branch / diff / merge / restore | Branch, diff, merge and restore latency (vs `git` CLI) | ✅ shipped |
 | compilers-infra | **[rivet-actors](compilers-infra/rivet-actors/README.md)** | Durable realtime actor runtime | Messages/sec and recovery time with durable actors | ✅ shipped |
 | compilers-infra | **[stillroom-backend](compilers-infra/stillroom-backend/README.md)** | Minimal HTTP server | Tiny binary size and flat RSS after a post-benchmark load | ✅ shipped |
-| cli-devtools | **[batatui](cli-devtools/batatui/README.md)** | Terminal UI toolkit with a double-buffered cell grid | Full-screen frame render rate (200×60 cell grid) | ✅ shipped |
+| cli-devtools | **[catatui](cli-devtools/catatui/README.md)** | Terminal UI toolkit with a double-buffered cell grid | Full-screen frame render rate (200×60 cell grid) | ✅ shipped |
 | cli-devtools | **[cpip](cli-devtools/cpip/README.md)** | Fast pip-like installer using a local wheel cache | Cached-package install time vs `pip` | ✅ shipped |
 | cli-devtools | **[uq](cli-devtools/uq/README.md)** | Zero-dependency YAML / JSON / XML / TOML converter | Conversion throughput and startup time | ✅ shipped |
 | ai-agents | **[mu](ai-agents/mu/README.md)** | Thin LLM HTTP/SSE streaming CLI chat client | Time-to-first-token and RSS while streaming | ✅ shipped |
@@ -124,7 +124,7 @@ One horizontal reel per category — each cell links to the project README. The 
 
 <table>
 <tr>
-<td align="center" valign="top"><a href="cli-devtools/batatui/README.md"><img src="docs/screenshots/batatui/dashboard.png" width="420" alt="batatui live dashboard rendered as a 96x28 terminal frame"></a><br><b>batatui</b><br><sub>Ratatui-style terminal UI toolkit</sub></td>
+<td align="center" valign="top"><a href="cli-devtools/catatui/README.md"><img src="docs/screenshots/catatui/dashboard.png" width="420" alt="catatui live dashboard rendered as a 96x28 terminal frame"></a><br><b>catatui</b><br><sub>Ratatui-style terminal UI toolkit</sub></td>
 <td align="center" valign="top"><a href="cli-devtools/cpip/README.md"><img src="docs/screenshots/cpip/session.png" width="420" alt="cpip terminal session: install from a local wheelhouse, list, verify and uninstall"></a><br><b>cpip</b><br><sub>offline pip-like wheel installer</sub></td>
 <td align="center" valign="top"><a href="cli-devtools/uq/README.md"><img src="docs/screenshots/uq/session.png" width="420" alt="uq terminal session converting JSON to YAML and TOML, running two get queries, TOML and XML to JSON, and showing a parse error"></a><br><b>uq</b><br><sub>zero-dependency multi-format converter and query tool</sub></td>
 </tr>
@@ -237,19 +237,19 @@ Every app and game was launched on macOS and captured while running. Each entry 
 
 #### cli-devtools
 
-##### batatui — Ratatui-style terminal UI toolkit
+##### catatui — Ratatui-style terminal UI toolkit
 
-> `batatui` is a Ratatui-style terminal UI toolkit: a double-buffered cell grid in a flat arena, an ANSI diff writer that emits only the cells that changed, composable widgets and a resource-managed terminal guard. It ships a live dashboard demo, a snapshot mode for tests and CI, and renders 2,000 dashboard frames at 1,263.8 fps on a 200×60 grid while sending 34x fewer bytes than a full redraw.
+> `catatui` is a Ratatui-style terminal UI toolkit: a double-buffered cell grid in a flat arena, an ANSI diff writer that emits only the cells that changed, composable widgets and a resource-managed terminal guard. It ships a live dashboard demo, a snapshot mode for tests and CI, and renders 2,000 dashboard frames at 1,263.8 fps on a 200×60 grid while sending 34x fewer bytes than a full redraw.
 
-<img src="docs/screenshots/batatui/dashboard.png" width="900" alt="batatui live dashboard rendered as a 96x28 terminal frame">
+<img src="docs/screenshots/catatui/dashboard.png" width="900" alt="catatui live dashboard rendered as a 96x28 terminal frame">
 
 *Live dashboard frame 42 at 96×28 cells.*
 
-<img src="docs/screenshots/batatui/gallery.png" width="900" alt="batatui widget gallery screen showing every widget">
+<img src="docs/screenshots/catatui/gallery.png" width="900" alt="catatui widget gallery screen showing every widget">
 
 *The widget gallery screen.*
 
-[Read the batatui README →](cli-devtools/batatui/README.md)
+[Read the catatui README →](cli-devtools/catatui/README.md)
 
 ---
 
@@ -484,7 +484,7 @@ baseline details.
 | **cplusdb** | `set` **7.74 ms**, `commit` **17.42 ms**, 500-line `diff` **37.11 ms** (medians); 200 records staged in 1.66 s | `git add` one file 22.53 ms; 200 files with git 4.76 s (**2.9x slower** than cplusdb) | [results](benchmarks/cplusdb/results.md) |
 | **rivet-actors** | **24,729 msg/s** on one persistent connection, p50 29 µs / p99 157 µs; restart with 2,025-entry log → first reply **13.3 ms** | Python JSON-lines server 19,580 msg/s (**1.3x**) | [results](benchmarks/rivet-actors/results.md) |
 | **stillroom-backend** | **8,205 req/s** sequential and **20,703 req/s** on 8 connections; spawn → first 200 **14.1 ms**; idle RSS 11.75 MB | Python `ThreadingHTTPServer` 5,046 / 13,141 req/s, 87.6 ms, 21.0 MB (1.6x–6.2x) | [results](benchmarks/stillroom-backend/results.md) |
-| **batatui** | **1,263.8 fps** diff writer at 200×60 (621 B/frame); **6,137.2 fps** at 80×24 | Naive full redraw 982.2 fps at 200×60 (1.29x slower, 34x more bytes/frame) | [results](benchmarks/batatui/results.md) |
+| **catatui** | **1,263.8 fps** diff writer at 200×60 (621 B/frame); **6,137.2 fps** at 80×24 | Naive full redraw 982.2 fps at 200×60 (1.29x slower, 34x more bytes/frame) | [results](benchmarks/catatui/results.md) |
 | **cpip** | 2,000 tiny files: **322.5 ms** fresh (**1.18x**) / 260.9 ms cached (1.05x) vs Python | 3.74 MB wheel: 171.0 ms vs 92.5 ms Python (**0.54x**, slower — own inflater + SHA-256) | [results](benchmarks/cpip/results.md) |
 | **uq** | 13 MB JSON→JSON convert **727.7 ms**; field lookup 368.5 ms | `python3 json` 970.8 ms (**1.33x faster**); lookup 311.5 ms (0.85x) | [results](benchmarks/uq/results.md) |
 | **mu** | Cold start **5.86 ms**, full `--mock` run 5.95 ms, peak RSS 12,048 KB | Python baseline cold start 20.00 ms (**3.4x faster**), RSS 13,024 KB | [results](benchmarks/mu/results.md) |

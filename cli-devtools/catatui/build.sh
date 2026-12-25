@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build batatui with the C+ compiler (macOS / Linux).
+# Build catatui with the C+ compiler (macOS / Linux).
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -16,11 +16,11 @@ if [ -z "$CPLUS" ]; then
 fi
 
 mkdir -p bin
-"$CPLUS" build src/batatui.cp --release -o bin/batatui
-echo "built bin/batatui"
+"$CPLUS" build src/catatui.cp --release -o bin/catatui
+echo "built bin/catatui"
 
 # Keep the release binary in dist/ as well (macOS arm64 host).
 ROOT="$(cd ../.. && pwd)"
-mkdir -p "$ROOT/dist/batatui"
-cp bin/batatui "$ROOT/dist/batatui/batatui-macos-arm64"
-echo "copied dist/batatui/batatui-macos-arm64"
+mkdir -p "$ROOT/dist/catatui"
+cp bin/catatui "$ROOT/dist/catatui/catatui-macos-arm64"
+echo "copied dist/catatui/catatui-macos-arm64"

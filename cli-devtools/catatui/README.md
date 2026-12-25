@@ -1,14 +1,14 @@
-# batatui — a terminal UI toolkit in C+
+# catatui — a terminal UI toolkit in C+
 
-`batatui` is a Ratatui-style terminal UI toolkit written in C+ 0.3.3-alpha: a
+`catatui` is a Ratatui-style terminal UI toolkit written in C+ 0.3.3-alpha: a
 double-buffered cell grid in a flat arena, an ANSI diff writer, composable
 widgets, and a resource-managed terminal guard. It ships with a live dashboard
 demo, a non-interactive snapshot mode for tests and CI, and a frame-rate
 benchmark.
 
-![batatui live dashboard](../../docs/screenshots/batatui/dashboard.png)
+![catatui live dashboard](../../docs/screenshots/catatui/dashboard.png)
 
-![batatui widget gallery](../../docs/screenshots/batatui/gallery.png)
+![catatui widget gallery](../../docs/screenshots/catatui/gallery.png)
 
 ## Why C+
 
@@ -26,11 +26,11 @@ indexing on the cell grid.
   glyph handling. Two buffers are swapped each frame.
 - **ANSI diff writer** — only cells that changed since the previous frame are
   emitted, coalesced into cursor-positioned runs with minimal SGR switches.
-- **Widgets** — `bt_block` (single-line border + title, returns the inner
-  rect), `bt_paragraph` (word wrap), `bt_list` (selection marker, scroll
-  offset and scrollbar), `bt_gauge`, `bt_sparkline` (eight block glyphs),
-  `bt_table` (auto/fixed column widths, highlighted row), and `Rect` layout
-  helpers `bt_split` / `bt_rect_intersect`.
+- **Widgets** — `ct_block` (single-line border + title, returns the inner
+  rect), `ct_paragraph` (word wrap), `ct_list` (selection marker, scroll
+  offset and scrollbar), `ct_gauge`, `ct_sparkline` (eight block glyphs),
+  `ct_table` (auto/fixed column widths, highlighted row), and `Rect` layout
+  helpers `ct_split` / `ct_rect_intersect`.
 - **RAII terminal guard** — enters raw mode + alternate screen; `drop()`
   always restores `termios`, shows the cursor and leaves the alternate screen
   on normal exit, errors and `SIGINT`/`SIGTERM`/`SIGHUP`.
@@ -46,11 +46,11 @@ Requirements: the C+ compiler (`c+` 0.3.3-alpha) on PATH or at
 `~/.capy/work/cplus-sdk/bin/c+`.
 
 ```sh
-./build.sh            # macOS / Linux  → bin/batatui + dist/batatui/batatui-macos-arm64
+./build.sh            # macOS / Linux  → bin/catatui + dist/catatui/catatui-macos-arm64
 ./run.sh              # build if needed, then launch the interactive demo
 ```
 
-Windows: `powershell -File build.ps1` builds `bin/batatui.exe` with the C+
+Windows: `powershell -File build.ps1` builds `bin/catatui.exe` with the C+
 Windows SDK. Native Windows has no `termios`, so the interactive `demo`
 command reports that it needs a POSIX tty; `snapshot`, `ansi` and `bench` are
 portable stdio and work there.
@@ -58,22 +58,22 @@ portable stdio and work there.
 ## Usage
 
 ```sh
-batatui demo [--fps N]                                # live dashboard (needs a tty)
-batatui snapshot --frame 42 --width 96 --height 28    # plain-text frame (dashboard)
-batatui snapshot --frame 5 --width 96 --height 28 --screen gallery
-batatui ansi --frame 42 --width 96 --height 28        # ANSI frame (full coloured render)
-batatui bench --frames 2000 --width 120 --height 40   # frames/sec vs full redraw
-batatui --help | --version
+catatui demo [--fps N]                                # live dashboard (needs a tty)
+catatui snapshot --frame 42 --width 96 --height 28    # plain-text frame (dashboard)
+catatui snapshot --frame 5 --width 96 --height 28 --screen gallery
+catatui ansi --frame 42 --width 96 --height 28        # ANSI frame (full coloured render)
+catatui bench --frames 2000 --width 120 --height 40   # frames/sec vs full redraw
+catatui --help | --version
 ```
 
 `snapshot` prints exactly `height` lines, each at most `width` columns wide,
 with trailing spaces trimmed. Frames are deterministic for a given
 `(frame, width, height, screen)` triple, so tests can assert on them directly.
 
-Example (`batatui snapshot --frame 12 --width 90 --height 26`):
+Example (`catatui snapshot --frame 12 --width 90 --height 26`):
 
 ```
-┌─ batatui · live dashboard ─────────────────────────────────────────────────────────────┐
+┌─ catatui · live dashboard ─────────────────────────────────────────────────────────────┐
 │┌─ CPU ────────────────────────────────────┐┌─ Memory ─────────────────────────────────┐│
 ││cpu                                    74%││ram                                    64%││
 ││[██████████████████████████████░░░░░░░░░░]││[█████████████████████████░░░░░░░░░░░░░░░]││
@@ -88,7 +88,7 @@ Example (`batatui snapshot --frame 12 --width 90 --height 26`):
 ## Tests
 
 ```sh
-python3 -m unittest tests/batatui/test_batatui.py -v
+python3 -m unittest tests/catatui/test_catatui.py -v
 ```
 
 11 end-to-end tests: geometry, widget content, determinism, live frames,
@@ -99,7 +99,7 @@ the cursor and leaves the alternate screen.
 
 ## Benchmark
 
-`python3 benchmarks/batatui/bench.py --write` (2000 simulated frames per size,
+`python3 benchmarks/catatui/bench.py --write` (2000 simulated frames per size,
 C+ 0.3.3-alpha `--release`, Apple Silicon macOS):
 
 | Terminal size | Frames | Diff writer fps | Full redraw fps | Speedup | Diff bytes/frame | Full bytes/frame | Byte ratio |
@@ -110,25 +110,25 @@ C+ 0.3.3-alpha `--release`, Apple Silicon macOS):
 
 The diff writer cuts terminal output by 90–97% and is ~1.2–1.3× faster than
 re-emitting every cell, because most of a frame is still spent building the
-widgets. Full numbers and method: `benchmarks/batatui/results.md`.
+widgets. Full numbers and method: `benchmarks/catatui/results.md`.
 
 ## Screenshots
 
-- `docs/screenshots/batatui/dashboard.png` — dashboard frame 42 (`batatui ansi
+- `docs/screenshots/catatui/dashboard.png` — dashboard frame 42 (`catatui ansi
   --frame 42 --width 96 --height 28` rendered through a terminal-style HTML
   capture).
-- `docs/screenshots/batatui/gallery.png` — widget gallery screen showing every
+- `docs/screenshots/catatui/gallery.png` — widget gallery screen showing every
   widget (`--screen gallery`).
 
 ## Layout
 
 ```
-cli-devtools/batatui/
-  src/batatui.cp      single-translation-unit implementation + CLI
+cli-devtools/catatui/
+  src/catatui.cp      single-translation-unit implementation + CLI
   build.sh, build.ps1, run.sh
   README.md
-tests/batatui/test_batatui.py
-benchmarks/batatui/bench.py, results.md
-docs/screenshots/batatui/*.png
-dist/batatui/batatui-macos-arm64
+tests/catatui/test_catatui.py
+benchmarks/catatui/bench.py, results.md
+docs/screenshots/catatui/*.png
+dist/catatui/catatui-macos-arm64
 ```

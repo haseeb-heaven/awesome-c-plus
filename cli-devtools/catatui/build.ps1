@@ -1,4 +1,4 @@
-# Build batatui on Windows with the C+ compiler.
+# Build catatui on Windows with the C+ compiler.
 # Status: expected to work with the C+ Windows SDK (c+.exe) and a POSIX-emulation
 # layer for termios (MSYS2 / clang-cl clang). The interactive demo uses termios
 # and is not supported on native Windows: `demo` exits with a clear message,
@@ -20,6 +20,6 @@ if (-not (Get-Command $CPlus -ErrorAction SilentlyContinue)) {
 }
 
 New-Item -ItemType Directory -Force -Path bin | Out-Null
-& $CPlus build src/batatui.cp --release -o bin/batatui.exe
+& $CPlus build src/catatui.cp --release -o bin/catatui.exe
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-Write-Host "built bin/batatui.exe"
+Write-Host "built bin/catatui.exe"

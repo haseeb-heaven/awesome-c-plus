@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""End-to-end tests for batatui — a terminal UI toolkit in C+.
+"""End-to-end tests for catatui — a terminal UI toolkit in C+.
 
-Run: python3 -m unittest tests/batatui/test_batatui.py -v
+Run: python3 -m unittest tests/catatui/test_catatui.py -v
 """
 import fcntl
 import json
@@ -16,8 +16,8 @@ import time
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-PROJ = os.path.join(ROOT, "cli-devtools", "batatui")
-BIN = os.path.join(PROJ, "bin", "batatui")
+PROJ = os.path.join(ROOT, "cli-devtools", "catatui")
+BIN = os.path.join(PROJ, "bin", "catatui")
 
 
 def ensure_built():
@@ -26,7 +26,7 @@ def ensure_built():
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-class BatatuiTests(unittest.TestCase):
+class CatatuiTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         ensure_built()
@@ -34,7 +34,7 @@ class BatatuiTests(unittest.TestCase):
     def run_bin(self, *args, check=True):
         p = subprocess.run([BIN, *args], capture_output=True, text=True, timeout=60)
         if check and p.returncode != 0:
-            self.fail(f"batatui {' '.join(args)} failed ({p.returncode}): {p.stderr}")
+            self.fail(f"catatui {' '.join(args)} failed ({p.returncode}): {p.stderr}")
         return p
 
     def snapshot(self, frame=0, w=80, h=24, screen="dashboard"):
@@ -44,7 +44,7 @@ class BatatuiTests(unittest.TestCase):
 
     def test_version_and_help(self):
         p = self.run_bin("--version")
-        self.assertIn("batatui 0.1.0", p.stdout)
+        self.assertIn("catatui 0.1.0", p.stdout)
         p = self.run_bin("--help")
         self.assertIn("snapshot", p.stdout)
         self.assertIn("demo", p.stdout)
@@ -64,7 +64,7 @@ class BatatuiTests(unittest.TestCase):
     def test_dashboard_contains_all_widgets(self):
         text = "\n".join(self.snapshot(frame=12, w=96, h=28))
         for needle in ["live dashboard", "CPU", "Memory", "Processes", "Events",
-                       "PID", "NAME", "USER", "CPU%", "batatui", "kernel_task",
+                       "PID", "NAME", "USER", "CPU%", "catatui", "kernel_task",
                        "frame 0012", "running", "↑/↓ select", "p pause", "q quit"]:
             self.assertIn(needle, text, f"missing {needle!r}")
         # gauge bar glyphs and percent
