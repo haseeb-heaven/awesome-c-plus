@@ -24,6 +24,16 @@
 #include <ctype.h>
 #include <errno.h>
 #include "cplus/cplus.h"
+#include "stdlib/arena.hp"
+/* Vector element type declared before the CTL include: the compiler emits the
+ * vector<...> specialisation right after it. */
+typedef struct {
+    int indent;
+    int line_no;
+    char *text; /* trimmed content, no comment */
+} YLine;
+
+#include "stdlib/ctl/vector.hp"
 
 #define UQ_VERSION "0.1.0"
 
@@ -44,19 +54,29 @@ static void set_err(const char *fmt, ...) {
 /* Growable byte buffer                                                */
 /* ------------------------------------------------------------------ */
 
+/* Growable byte buffer backed by the C+ arena allocator (stdlib_datastack):
+ * no malloc/free, growth is a bump, drop() unmaps the region. */
 class Buf {
+    stdlib_datastack stack;
     char *data;
     size_t len;
     size_t cap;
+    int active;
 
     Buf() {
+        error e = error();
         this->data = (char *)0;
         this->len = 0;
         this->cap = 0;
+        this->active = 0;
+        if (stdlib_datastack_init_vm(&this->stack, 64u * 1024u * 1024u, &e) == STDLIB_OK)
+            this->active = 1;
     }
 
     void drop(void) {
-        free(this->data);
+        error e = error();
+        if (this->active) stdlib_datastack_destroy(&this->stack, &e);
+        this->active = 0;
         this->data = (char *)0;
         this->len = 0;
         this->cap = 0;
@@ -67,20 +87,23 @@ class Buf {
         if (this->data != (char *)0) this->data[0] = 0;
     }
 
-    void reserve(size_t extra) {
+    int reserve(size_t extra) {
         size_t need = this->len + extra + 1u;
-        if (need <= this->cap) return;
+        if (need <= this->cap) return 0;
         size_t ncap = this->cap == 0u ? 512u : this->cap;
         while (ncap < need) ncap *= 2u;
-        char *next = (char *)realloc(this->data, ncap);
-        if (next == (char *)0) abort();
-        this->data = next;
+        error e = error();
+        size_t old_bytes = this->data == (char *)0 ? 0u : this->cap + 1u;
+        void *next = stdlib_datastack_realloc(&this->stack, this->data, old_bytes, ncap + 1u, 16u, &e);
+        if (next == (void *)0) return -1;
+        this->data = (char *)next;
         this->cap = ncap;
         this->data[this->len] = 0;
+        return 0;
     }
 
     void append_n(const char *p, size_t n) {
-        this->reserve(n);
+        if (this->reserve(n) != 0) abort();
         if (n > 0u) memcpy(this->data + this->len, p, n);
         this->len += n;
         this->data[this->len] = 0;
@@ -105,18 +128,8 @@ class Buf {
         int n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
         va_end(ap);
         if (n < 0) return;
-        if ((size_t)n < sizeof(tmp)) {
-            this->append_n(tmp, (size_t)n);
-            return;
-        }
-        char *big = (char *)malloc((size_t)n + 1u);
-        if (big == (char *)0) abort();
-        va_list ap2;
-        va_start(ap2, fmt);
-        vsnprintf(big, (size_t)n + 1u, fmt, ap2);
-        va_end(ap2);
-        this->append_n(big, (size_t)n);
-        free(big);
+        size_t len = (size_t)n < sizeof(tmp) ? (size_t)n : sizeof(tmp) - 1u;
+        this->append_n(tmp, len);
     }
 
     const char *cstr(void) {
@@ -127,6 +140,52 @@ class Buf {
         return this->len;
     }
 };
+
+/* Document arena: every node, member key, string value and child array of the
+ * parse tree is bump-allocated from one VM-backed store (arena.hp datastack)
+ * and released together when the CLI exits. */
+class Doc {
+    stdlib_datastack store;
+    int active;
+
+    Doc() {
+        error e = error();
+        this->active = 0;
+        if (stdlib_datastack_init_vm(&this->store, 512u * 1024u * 1024u, &e) == STDLIB_OK)
+            this->active = 1;
+    }
+
+    void drop(void) {
+        error e = error();
+        if (this->active) stdlib_datastack_destroy(&this->store, &e);
+        this->active = 0;
+    }
+
+    void *alloc(size_t n) {
+        error e = error();
+        if (!this->active) abort();
+        void *p = stdlib_datastack_alloc(&this->store, n, 16u, &e);
+        if (p == (void *)0) abort();
+        return p;
+    }
+
+    char *dup(const char *s, size_t n) {
+        char *r = (char *)this->alloc(n + 2u);
+        if (s != (const char *)0 && n > 0u) memcpy(r, s, n);
+        r[n] = 0;
+        return r;
+    }
+
+    char *dup_str(const char *s) {
+        return this->dup(s, strlen(s));
+    }
+};
+
+static Doc *g_doc = nullptr;
+
+static void *doc_alloc(size_t n) { return g_doc->alloc(n); }
+static char *doc_dup(const char *s, size_t n) { return g_doc->dup(s, n); }
+static char *doc_dup_str(const char *s) { return g_doc->dup_str(s); }
 
 static void utf8_append(Buf *b, uint32_t cp) {
     if (cp < 0x80u) {
@@ -165,27 +224,9 @@ typedef struct Node {
     int cap;
 } Node;
 
-/* Nodes are bump-allocated from arena blocks: the CLI is short-lived and a
- * 13 MB JSON document creates hundreds of thousands of nodes, so per-node
- * calloc dominates otherwise. */
-#define NODE_BLOCK 4096
-typedef struct NodeBlock {
-    struct NodeBlock *next;
-    int used;
-    Node nodes[NODE_BLOCK];
-} NodeBlock;
-
-static NodeBlock *g_nb = nullptr;
-
+/* Nodes, strings and child arrays all live in the Doc arena. */
 static Node *node_new(NType t) {
-    if (g_nb == (NodeBlock *)0 || g_nb->used == NODE_BLOCK) {
-        NodeBlock *b = (NodeBlock *)malloc(sizeof(NodeBlock));
-        if (b == (NodeBlock *)0) abort();
-        b->next = g_nb;
-        b->used = 0;
-        g_nb = b;
-    }
-    Node *n = &g_nb->nodes[g_nb->used++];
+    Node *n = (Node *)doc_alloc(sizeof(Node));
     memset(n, 0, sizeof(Node));
     n->type = t;
     return n;
@@ -213,21 +254,13 @@ static Node *node_float(double v) {
 
 static Node *node_str(const char *s) {
     Node *n = node_new(N_STR);
-    size_t len = strlen(s);
-    char *buf = (char *)malloc(len + 2u);
-    if (buf == (char *)0) abort();
-    memcpy(buf, s, len + 1u);
-    n->sval = buf;
+    n->sval = doc_dup_str(s);
     return n;
 }
 
 static Node *node_strn(const char *s, size_t len) {
     Node *n = node_new(N_STR);
-    char *buf = (char *)malloc(len + 2u);
-    if (buf == (char *)0) abort();
-    memcpy(buf, s, len);
-    buf[len] = 0;
-    n->sval = buf;
+    n->sval = doc_dup(s, len);
     return n;
 }
 
@@ -272,8 +305,7 @@ static void node_add(Node *parent, Node *child) {
     }
     if (parent->count == parent->cap) {
         int ncap = parent->cap * 2;
-        Node **ni = (Node **)malloc((size_t)ncap * sizeof(Node *));
-        if (ni == (Node **)0) abort();
+        Node **ni = (Node **)doc_alloc((size_t)ncap * sizeof(Node *));
         for (int i = 0; i < parent->count; i++) ni[i] = parent->items[i];
         parent->items = ni;
         parent->cap = ncap;
@@ -283,12 +315,7 @@ static void node_add(Node *parent, Node *child) {
 }
 
 static void node_set(Node *obj, const char *key, Node *val) {
-    if (val->key != (char *)0) {
-        free(val->key);
-    }
-    val->key = (char *)malloc(strlen(key) + 2u);
-    if (val->key == (char *)0) abort();
-    strcpy(val->key, key);
+    val->key = doc_dup_str(key);
     node_add(obj, val);
 }
 
@@ -405,11 +432,7 @@ static CPLUS_NULLABLE char *jp_string(Src *p) {
         size_t n = i - start;
         p->col += (int)(n + 1);
         p->pos = i + 1;
-        char *out = (char *)malloc(n + 2u);
-        if (out == (char *)0) abort();
-        memcpy(out, p->s + start, n);
-        out[n] = 0;
-        return out;
+        return doc_dup(p->s + start, n);
     }
     Buf b = Buf();
     b.append_n(p->s + start, i - start);
@@ -480,11 +503,7 @@ static CPLUS_NULLABLE char *jp_string(Src *p) {
             b.append_ch((char)c);
         }
     }
-    size_t n = b.size();
-    char *out = (char *)malloc(n + 2u);
-    if (out == (char *)0) abort();
-    memcpy(out, b.cstr(), n + 1u);
-    return out;
+    return doc_dup(b.cstr(), b.size());
 }
 
 static CPLUS_NULLABLE Node *jp_value(Src *p, int depth) {
@@ -755,35 +774,34 @@ static void json_write(Node *n, Buf *b, int indent, int level, int compact) {
 /* YAML parser (block subset)                                          */
 /* ------------------------------------------------------------------ */
 
-typedef struct {
-    int indent;
-    int line_no;
-    char *text; /* trimmed content, no comment */
-} YLine;
+/* The YAML line table is an arena-policy vector owned by this class; line
+ * text lives in the Doc arena. */
+class YDoc {
+    vector<YLine, arena> lines;
 
-typedef struct {
-    YLine *lines;
-    int count;
-    int cap;
-} YDoc;
-
-static void ydoc_add(YDoc *d, int indent, int line_no, const char *text, size_t len) {
-    if (d->count == d->cap) {
-        int ncap = d->cap == 0 ? 32 : d->cap * 2;
-        YLine *nl = (YLine *)realloc(d->lines, (size_t)ncap * sizeof(YLine));
-        if (nl == (YLine *)0) abort();
-        d->lines = nl;
-        d->cap = ncap;
+    YDoc() {
     }
-    YLine *yl = &d->lines[d->count];
-    yl->indent = indent;
-    yl->line_no = line_no;
-    yl->text = (char *)malloc(len + 2u);
-    if (yl->text == (char *)0) abort();
-    memcpy(yl->text, text, len);
-    yl->text[len] = 0;
-    d->count++;
-}
+
+    void drop(void) {
+        this->lines.drop();
+    }
+
+    int count(void) {
+        return (int)this->lines.length();
+    }
+
+    YLine at(int i) {
+        return this->lines.at((size_t)i);
+    }
+
+    void add(int indent, int line_no, const char *text, size_t len) {
+        YLine yl;
+        yl.indent = indent;
+        yl.line_no = line_no;
+        yl.text = doc_dup(text, len);
+        this->lines.push(yl);
+    }
+};
 
 /* strip a trailing "# comment" outside of quotes */
 static size_t yaml_strip_comment(const char *s, size_t len) {
@@ -963,34 +981,35 @@ static CPLUS_NULLABLE Node *yaml_parse_node(YDoc *d, int *idx, int indent);
 
 /* Parse map entries at exactly `indent` into obj. */
 static int yaml_parse_map_into(YDoc *d, int *idx, int indent, Node *obj) {
-    while (*idx < d->count) {
-        YLine *yl = &d->lines[*idx];
-        if (yl->indent < indent) break;
-        if (yl->indent > indent) {
-            set_err("yaml line %d: unexpected indentation", yl->line_no);
+    int nlines = d->count();
+    while (*idx < nlines) {
+        YLine yl = d->at(*idx);
+        if (yl.indent < indent) break;
+        if (yl.indent > indent) {
+            set_err("yaml line %d: unexpected indentation", yl.line_no);
             return -1;
         }
-        if (yl->text[0] == '-' && (yl->text[1] == ' ' || yl->text[1] == 0)) break;
-        int colon = yaml_find_colon(yl->text, strlen(yl->text));
+        if (yl.text[0] == '-' && (yl.text[1] == ' ' || yl.text[1] == 0)) break;
+        int colon = yaml_find_colon(yl.text, strlen(yl.text));
         if (colon < 0) {
-            set_err("yaml line %d: expected 'key: value'", yl->line_no);
+            set_err("yaml line %d: expected 'key: value'", yl.line_no);
             return -1;
         }
         char key[256];
-        yaml_key(key, sizeof(key), yl->text, (size_t)colon);
+        yaml_key(key, sizeof(key), yl.text, (size_t)colon);
         if (key[0] == 0) {
-            set_err("yaml line %d: empty key", yl->line_no);
+            set_err("yaml line %d: empty key", yl.line_no);
             return -1;
         }
-        const char *rest = yl->text + colon + 1;
+        const char *rest = yl.text + colon + 1;
         while (*rest == ' ' || *rest == '\t') rest++;
         size_t rlen = strlen(rest);
         Node *val;
         (*idx)++;
         if (rlen > 0) {
             val = yaml_scalar(rest, rlen);
-        } else if (*idx < d->count && d->lines[*idx].indent > indent) {
-            val = yaml_parse_node(d, idx, d->lines[*idx].indent);
+        } else if (*idx < nlines && d->at(*idx).indent > indent) {
+            val = yaml_parse_node(d, idx, d->at(*idx).indent);
             if (val == (Node *)0) return -1;
         } else {
             val = node_null();
@@ -1001,33 +1020,34 @@ static int yaml_parse_map_into(YDoc *d, int *idx, int indent, Node *obj) {
 }
 
 static CPLUS_NULLABLE Node *yaml_parse_node(YDoc *d, int *idx, int indent) {
-    if (*idx >= d->count) return node_null();
-    YLine *yl = &d->lines[*idx];
-    if (yl->indent != indent) {
+    int nlines = d->count();
+    if (*idx >= nlines) return node_null();
+    YLine yl = d->at(*idx);
+    if (yl.indent != indent) {
         set_err("yaml line %d: indentation error (expected %d spaces, got %d)",
-                yl->line_no, indent, yl->indent);
+                yl.line_no, indent, yl.indent);
         return (Node *)0;
     }
     /* sequence? */
-    if (yl->text[0] == '-' && (yl->text[1] == ' ' || yl->text[1] == 0)) {
+    if (yl.text[0] == '-' && (yl.text[1] == ' ' || yl.text[1] == 0)) {
         Node *arr = node_new(N_ARR);
-        while (*idx < d->count) {
-            YLine *cur = &d->lines[*idx];
-            if (cur->indent < indent) break;
-            if (cur->indent > indent) {
-                set_err("yaml line %d: unexpected indentation in sequence", cur->line_no);
+        while (*idx < nlines) {
+            YLine cur = d->at(*idx);
+            if (cur.indent < indent) break;
+            if (cur.indent > indent) {
+                set_err("yaml line %d: unexpected indentation in sequence", cur.line_no);
                 return (Node *)0;
             }
-            if (!(cur->text[0] == '-' && (cur->text[1] == ' ' || cur->text[1] == 0))) break;
-            const char *rest = cur->text + 1;
+            if (!(cur.text[0] == '-' && (cur.text[1] == ' ' || cur.text[1] == 0))) break;
+            const char *rest = cur.text + 1;
             while (*rest == ' ' || *rest == '\t') rest++;
             size_t rlen = strlen(rest);
-            int item_col = (int)(rest - cur->text); /* column of content in the original indentation */
+            int item_col = (int)(rest - cur.text); /* column of content in the original indentation */
             (*idx)++;
             Node *item;
             if (rlen == 0) {
-                if (*idx < d->count && d->lines[*idx].indent > indent) {
-                    item = yaml_parse_node(d, idx, d->lines[*idx].indent);
+                if (*idx < nlines && d->at(*idx).indent > indent) {
+                    item = yaml_parse_node(d, idx, d->at(*idx).indent);
                     if (item == (Node *)0) return (Node *)0;
                 } else {
                     item = node_null();
@@ -1045,16 +1065,16 @@ static CPLUS_NULLABLE Node *yaml_parse_node(YDoc *d, int *idx, int indent) {
                     Node *val;
                     if (vlen > 0) {
                         val = yaml_scalar(v, vlen);
-                    } else if (*idx < d->count && d->lines[*idx].indent > indent + 1) {
-                        val = yaml_parse_node(d, idx, d->lines[*idx].indent);
+                    } else if (*idx < nlines && d->at(*idx).indent > indent + 1) {
+                        val = yaml_parse_node(d, idx, d->at(*idx).indent);
                         if (val == (Node *)0) return (Node *)0;
                     } else {
                         val = node_null();
                     }
                     node_set(item, key, val);
                     /* continuation lines of this map are indented to the key column */
-                    if (*idx < d->count && d->lines[*idx].indent > indent) {
-                        int cont = d->lines[*idx].indent;
+                    if (*idx < nlines && d->at(*idx).indent > indent) {
+                        int cont = d->at(*idx).indent;
                         if (cont >= indent + item_col && yaml_parse_map_into(d, idx, cont, item) != 0)
                             return (Node *)0;
                     }
@@ -1073,10 +1093,7 @@ static CPLUS_NULLABLE Node *yaml_parse_node(YDoc *d, int *idx, int indent) {
 }
 
 static CPLUS_NULLABLE Node *yaml_parse(const char *src, size_t len) {
-    YDoc d;
-    d.lines = (YLine *)0;
-    d.count = 0;
-    d.cap = 0;
+    YDoc d = YDoc();
     size_t pos = 0;
     int line_no = 0;
     int doc_started = 0;
@@ -1100,7 +1117,7 @@ static CPLUS_NULLABLE Node *yaml_parse(const char *src, size_t len) {
         if (i >= end) continue;
         size_t text_len = end - i;
         if (text_len == 3 && strncmp(src + i, "---", 3) == 0) {
-            if (doc_started && d.count > 0) {
+            if (doc_started && d.count() > 0) {
                 set_err("yaml line %d: multiple documents are not supported", line_no);
                 return (Node *)0;
             }
@@ -1109,19 +1126,20 @@ static CPLUS_NULLABLE Node *yaml_parse(const char *src, size_t len) {
         }
         if (text_len == 3 && strncmp(src + i, "...", 3) == 0) continue;
         doc_started = 1;
-        ydoc_add(&d, indent, line_no, src + i, text_len);
+        d.add(indent, line_no, src + i, text_len);
     }
-    if (d.count == 0) {
+    if (d.count() == 0) {
         set_err("yaml: empty document");
         return (Node *)0;
     }
     int idx = 0;
-    Node *root = yaml_parse_node(&d, &idx, d.lines[0].indent);
+    Node *root = yaml_parse_node(&d, &idx, d.at(0).indent);
     if (root == (Node *)0) return (Node *)0;
-    if (idx != d.count) {
-        set_err("yaml line %d: trailing content", d.lines[idx].line_no);
+    if (idx != d.count()) {
+        set_err("yaml line %d: trailing content", d.at(idx).line_no);
         return (Node *)0;
     }
+    d.drop();
     return root;
 }
 
@@ -1310,7 +1328,7 @@ static int toml_bare_key_char(int c) {
     return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
 }
 
-/* Read a (possibly dotted, possibly quoted) key. Returns malloc'd dotted string. */
+/* Read a (possibly dotted, possibly quoted) key. Returns an arena-owned dotted string. */
 static CPLUS_NULLABLE char *toml_key(TomlReader *r) {
     Buf b = Buf();
     int first = 1;
@@ -1354,10 +1372,7 @@ static CPLUS_NULLABLE char *toml_key(TomlReader *r) {
         }
         break;
     }
-    char *out = (char *)malloc(b.size() + 2u);
-    if (out == (char *)0) abort();
-    memcpy(out, b.cstr(), b.size() + 1u);
-    return out;
+    return doc_dup(b.cstr(), b.size());
 }
 
 static CPLUS_NULLABLE Node *toml_value(TomlReader *r, int depth);
@@ -1970,19 +1985,16 @@ static void xml_attach(XReader *x, Node *obj, const char *name, Node *content) {
     }
     if (content->type == N_NULL) {
         node_add(obj, content);
-        content->key = (char *)malloc(strlen(name) + 2u);
-        strcpy(content->key, name);
+        content->key = doc_dup_str(name);
         return;
     }
     if (content->type == N_STR) {
-        content->key = (char *)malloc(strlen(name) + 2u);
-        strcpy(content->key, name);
+        content->key = doc_dup_str(name);
         node_add(obj, content);
         return;
     }
     node_add(obj, content);
-    content->key = (char *)malloc(strlen(name) + 2u);
-    strcpy(content->key, name);
+    content->key = doc_dup_str(name);
 }
 
 static CPLUS_NULLABLE Node *xml_element(XReader *x, int depth) {
@@ -2179,8 +2191,7 @@ static CPLUS_NULLABLE Node *xml_parse_root(const char *src, size_t len) {
     if (content->count == 1) {
         Node *v = content->items[0];
         const char *name = v->key == (char *)0 ? "root" : v->key;
-        v->key = (char *)malloc(strlen(name) + 2u);
-        strcpy(v->key, name);
+        v->key = doc_dup_str(name);
         return v;
     }
     return content;
@@ -2395,10 +2406,7 @@ static CPLUS_NULLABLE char *read_all(const char *path, size_t *len_out) {
     }
     if (f != stdin) fclose(f);
     *len_out = b.size();
-    char *out = (char *)malloc(b.size() + 2u);
-    if (out == (char *)0) abort();
-    memcpy(out, b.cstr(), b.size() + 1u);
-    return out;
+    return doc_dup(b.cstr(), b.size());
 }
 
 typedef enum { FMT_NONE, FMT_JSON, FMT_YAML, FMT_TOML, FMT_XML } Fmt;
@@ -2467,6 +2475,8 @@ static const char *UQ_USAGE =
     "Paths use dots and bracketed indexes: 'users[0].name'.\n";
 
 int main(int argc, char **argv) {
+    Doc doc = Doc();
+    g_doc = &doc;
     if (argc < 2) {
         fputs(UQ_USAGE, stderr);
         return 2;

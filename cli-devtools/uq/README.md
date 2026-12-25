@@ -11,9 +11,29 @@ C+ binary, no libraries, no network.
 
 The core is a recursive-descent parser feeding an arena-allocated node tree and
 four serializers — a lot of small state machines over bytes where C's control
-over layout pays off (parsing a 13 MB JSON document in ~0.7 s on this laptop).
+over layout pays off (parsing a 13 MB JSON document in about a second on this laptop).
 C+ adds checked indexing/memory safety in the default safe mode while keeping
 the single-file, zero-dependency footprint.
+
+## Modern C+
+
+`uq` is Modern C+ only: the source compiles in the compiler's default mode
+(no `--legacy-c`) and owns the parse tree through the C+ stdlib.
+
+- **`Doc`** — a document arena class over `stdlib/arena.hp`'s `stdlib_datastack`
+  (512 MB VM reservation, committed on demand): every node, member key, string
+  value and child array of the parse tree is bump-allocated from it and freed
+  with one `drop()` when the CLI exits.
+- **`Buf`** — growable byte buffer whose storage is the arena allocator
+  (`stdlib_datastack_realloc`), used by all four writers and by the
+  JSON/YAML/TOML/XML string unescaping; C+ RAII drops each local `Buf`
+  automatically on every return path, including parse errors.
+- **`YDoc`** — the YAML line table is a `vector<YLine, arena>`
+  (`stdlib/ctl/vector.hp`) with `add()` / `at()` accessors instead of a
+  hand-grown `realloc` array.
+- `Buf.take()`-style ownership transfer is gone: decoded strings are copied into
+  the arena with `doc_dup()`.
+- No `malloc`, `calloc`, `realloc` or `free` calls remain in `src/uq.cp`.
 
 ## Formats and subsets
 
@@ -126,8 +146,8 @@ best of 5 runs, C+ 0.3.3-alpha `--release` on this Apple Silicon macOS machine:
 
 | Workload | uq (C+) | python3 json | Ratio (python / uq) |
 | --- | ---: | ---: | ---: |
-| convert JSON → JSON (compact) | 727.7 ms | 970.8 ms | **1.33x** |
-| get `records[30000].payload --raw` | 368.5 ms | 311.5 ms | **0.85x** |
+| convert JSON → JSON (compact) | 660.8 ms | 945.2 ms | **1.43x** |
+| get `records[30000].payload --raw` | 367.5 ms | 293.9 ms | **0.80x** |
 
 A ratio above 1.0x means `uq` was faster. Full-file conversion is faster than
 CPython's C `json` scanner here; single-field `get` is slightly slower because
