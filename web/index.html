@@ -159,7 +159,7 @@
   (last-drop, formula-cplus, snake, maze-3d, retro-maze-3d, pacman) and the <code>apps/</code> CLI projects
   (uq, python-parser, cplusdb, mu, cpip, tic-tac-toe). Rebuild with <code>web/build-wasm.sh</code>; the wasm modules and
   this page's base64 bundle live under <code>web/wasm/</code>. Works straight from disk (<code>file://</code>) or any static server.</div>
-  <div class="note">Game API per module: <code>cp_init()</code>, <code>cp_frame(dt, held, pressed)</code>, <code>cp_fb()</code>, <code>cp_w()</code>, <code>cp_h()</code>.
+  <div class="note">Game API per module: <code>cp_init()</code>, <code>cp_frame(dt, held, pressed)</code>, <code>cp_drag(ax, az, down)</code> (last-drop), <code>cp_fb()</code>, <code>cp_w()</code>, <code>cp_h()</code>.
   CLI API per module: <code>shim_reset()</code>, <code>shim_vfs_put()</code>, <code>shim_set_argv()</code>, <code>shim_set_stdin()</code>, <code>shim_run()</code>, captured stdout/stderr getters.</div>
 </footer>
 
@@ -183,9 +183,9 @@
   var DEMO_YAML = 'name: c-plus\nversion: 0.3.3\ntags:\n  - wasm\n  - games\n  - compilers\nfeatures:\n  memory_safe: true\n  bounds_checks: true\n';
 
   var CATALOG = [
-    { id: 'last-drop', wasm: 'last-drop', kind: 'game', name: 'last-drop', sub: 'boss-rush arena',
-      tagline: 'Three-boss arena shooter in a procedurally generated vault: column renderer, particle bursts, boss AI and a timed HUD — the same simulation the native window runs.',
-      keys: [['W/S','move'],['A/D','strafe'],['←/→','turn'],['SPACE','shoot'],['SHIFT','run'],['R','restart']] },
+    { id: 'last-drop', wasm: 'last-drop', kind: 'game', name: 'last-drop', sub: 'slingshot of blood',
+      tagline: 'A Modern C+ port of rohit\'s 52 KB "Last Drop": you are the last drop of blood. Drag back and let go to fling yourself through whatever is in the way; a ring closes on you with every heartbeat (release as it touches you and the strike is perfect: harder and free); you are always drying out and kills give blood back; every kill spills and the arena floods in real time; fill the surge bar and pull all the way back to unleash the tsunami; then THE SPINE, THE NEEDLE and THE HEART.',
+      keys: [['drag','pull back + release'],['W/A/S/D','aim'],['SPACE','hold to pull, release to fling'],['R','restart']] },
     { id: 'formula', wasm: 'formula', kind: 'game', name: 'formula-cplus', sub: '20-car racing',
       tagline: 'A 20-car, 5-circuit procedural racing sim. The chase camera follows car 0; an autopilot drives unless you toggle it off with SPACE and take the wheel.',
       keys: [['SPACE','autopilot on/off'],['W/S','throttle / brake'],['A/D','steer'],['R','restart race']] },

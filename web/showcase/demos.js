@@ -28,12 +28,12 @@ window.CPLUS_DEMOS = [
     "id": "last-drop",
     "name": "last-drop",
     "category": "Games 3D",
-    "summary": "Three-boss arena shooter in a procedurally generated vault with a column renderer and particle bursts.",
+    "summary": "You are the last drop of blood: slingshot pull-back, a heartbeat beat ring, a blood flood that spills and merges in real time, a surge tsunami and three bosses (THE SPINE, THE NEEDLE, THE HEART).",
     "source": "games/last-drop",
     "sourceUrl": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/games/last-drop/README.md",
     "run": "cd games/last-drop && ./build.sh && ./bin/last-drop",
     "mode": "browser",
-    "screenshot": "shots/last-drop-boss2.png",
+    "screenshot": "shots/last-drop-spine.png",
     "wasm": "last-drop"
   },
   {

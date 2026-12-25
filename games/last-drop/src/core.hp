@@ -1,0 +1,2314 @@
+/*
+ * last-drop — core game: a faithful Modern C+ port of rohit's "Last Drop"
+ * (buildwithblood.com/build/last-drop, 52 KB, WebGL2 + wasm).
+ *
+ * You ARE the last drop of blood. Pull back and release (slingshot) to fling
+ * yourself through whatever is in the way. A ring closes on you with every
+ * heartbeat: release as the ring touches you and the strike hits harder and
+ * costs no blood. You are always drying out — kills drop blood you drink back.
+ * Kills spill blood and the arena floods in real time; fill the surge bar in
+ * the FLOOD stage and pull all the way back to unleash the tsunami. Then come
+ * the three bosses: THE SPINE, THE NEEDLE and THE HEART.
+ *
+ * Ported values (from the original's wasm: ld_step / ld_start / f_x tables):
+ *   stage beat periods   112, 120, 126, 132, 146, 138, 152  (beat = period/60 s)
+ *   stage spawn budgets  9, 16, 22, 1, 120, 1, 1
+ *   stage alive caps     7, 11, 14, 5, 58, 6, 9
+ *   stage spawn spacing  0.85, 0.62, 0.55, 3.0, 0.11, 2.6, 1.9 s
+ *   release distance     pull * 6.4 + 2.4  (x1.3 on a perfect release)
+ *   perfect window       0.105 s from the beat
+ *   release blood cost   1.6  (0 on a perfect release)
+ *   drying out           (1.5 + 0.12 * stage) blood per second
+ *   tsunami              pull > 0.9 with the surge bar full -> 15 units, surge +0.045 per kill in FLOOD
+ *   blood on a boss kill +40 (cap 100), small kills drop blood orbs that home in
+ *
+ * The arena is real 3D: a bowl floor with a live blood flood heightfield
+ * (spilling, diffusion/merging every frame), a cylindrical wall, the drop,
+ * mobs, the spine/needle/heart bosses, and a z-buffered software triangle
+ * renderer. Includes only standard C headers so the WebAssembly wrapper can
+ * lower this file directly.
+ */
+#ifndef LAST_DROP_CORE_HP
+#define LAST_DROP_CORE_HP
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+#include <math.h>
+
+#define W 960
+#define H 600
+#define PI 3.14159265358979f
+#define TAU 6.28318530717959f
+#define ARENA_R 15.0f
+#define POOL_N 48
+#define POOL_EXT 30.0f
+#define MAX_ENT 48
+#define MAX_SHOTS 96
+#define MAX_ORBS 96
+#define MAX_RINGS 8
+#define MAX_PART 192
+#define MAX_EVENTS 256
+#define NEAR_PLANE 0.12f
+#define FOV_RAD 1.05f
+
+/* ------------------------------------------------------------------ */
+/* framebuffer + 2D helpers                                            */
+/* ------------------------------------------------------------------ */
+
+class Framebuffer {
+    int w;
+    int h;
+    uint32_t *px;
+
+    Framebuffer(int width, int height) {
+        this->w = width;
+        this->h = height;
+        this->px = (uint32_t *)malloc((size_t)width * (size_t)height * sizeof(uint32_t));
+        if (this->px != NULL)
+            memset(this->px, 0, (size_t)width * (size_t)height * sizeof(uint32_t));
+    }
+    Framebuffer(void) {
+        this->w = 0;
+        this->h = 0;
+        this->px = NULL;
+    }
+    int valid(void) { return this->px != NULL; }
+    void drop(void) {
+        if (this->px != NULL) {
+            free(this->px);
+            this->px = NULL;
+        }
+    }
+};
+
+static inline uint32_t rgb(int r, int g, int b) {
+    if (r < 0) r = 0;
+    if (r > 255) r = 255;
+    if (g < 0) g = 0;
+    if (g > 255) g = 255;
+    if (b < 0) b = 0;
+    if (b > 255) b = 255;
+    return ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+}
+static inline uint32_t shade(uint32_t col, float k) {
+    int r = (int)(((col >> 16) & 255) * k);
+    int g = (int)(((col >> 8) & 255) * k);
+    int b = (int)((col & 255) * k);
+    return rgb(r, g, b);
+}
+static inline uint32_t mixc(uint32_t a, uint32_t b, float t) {
+    if (t < 0) t = 0;
+    if (t > 1) t = 1;
+    int ar = (int)((a >> 16) & 255), ag = (int)((a >> 8) & 255), ab = (int)(a & 255);
+    int br = (int)((b >> 16) & 255), bg = (int)((b >> 8) & 255), bb = (int)(b & 255);
+    return rgb((int)(ar + (br - ar) * t), (int)(ag + (bg - ag) * t), (int)(ab + (bb - ab) * t));
+}
+
+static inline int fb_init(Framebuffer *fb, int w, int h) {
+    fb->w = w;
+    fb->h = h;
+    fb->px = (uint32_t *)malloc((size_t)w * (size_t)h * sizeof(uint32_t));
+    if (!fb->px) return 0;
+    memset(fb->px, 0, (size_t)w * (size_t)h * sizeof(uint32_t));
+    return 1;
+}
+static inline void fb_free(Framebuffer *fb) {
+    if (fb->px) free(fb->px);
+    fb->px = NULL;
+}
+static inline void fb_px(Framebuffer *fb, int sx, int sy, uint32_t c) {
+    if (sx < 0 || sy < 0 || sx >= fb->w || sy >= fb->h) return;
+    fb->px[(size_t)sy * (size_t)fb->w + (size_t)sx] = c;
+}
+static inline void fb_blend(Framebuffer *fb, int sx, int sy, uint32_t c, float a) {
+    if (sx < 0 || sy < 0 || sx >= fb->w || sy >= fb->h) return;
+    uint32_t *p = fb->px + (size_t)sy * (size_t)fb->w + (size_t)sx;
+    *p = mixc(*p, c, a);
+}
+static inline void fb_rect(Framebuffer *fb, int rx, int ry, int rw, int rh, uint32_t c) {
+    int x0 = rx < 0 ? 0 : rx, y0 = ry < 0 ? 0 : ry;
+    int x1 = rx + rw > fb->w ? fb->w : rx + rw, y1 = ry + rh > fb->h ? fb->h : ry + rh;
+    for (int yy = y0; yy < y1; yy++) {
+        uint32_t *row = fb->px + (size_t)yy * (size_t)fb->w;
+        for (int xx = x0; xx < x1; xx++) row[xx] = c;
+    }
+}
+static inline void fb_rect_alpha(Framebuffer *fb, int rx, int ry, int rw, int rh, uint32_t c, float a) {
+    int x0 = rx < 0 ? 0 : rx, y0 = ry < 0 ? 0 : ry;
+    int x1 = rx + rw > fb->w ? fb->w : rx + rw, y1 = ry + rh > fb->h ? fb->h : ry + rh;
+    for (int yy = y0; yy < y1; yy++)
+        for (int xx = x0; xx < x1; xx++) fb_blend(fb, xx, yy, c, a);
+}
+static inline void fb_frame(Framebuffer *fb, int rx, int ry, int rw, int rh, uint32_t c) {
+    fb_rect(fb, rx, ry, rw, 1, c);
+    fb_rect(fb, rx, ry + rh - 1, rw, 1, c);
+    fb_rect(fb, rx, ry, 1, rh, c);
+    fb_rect(fb, rx + rw - 1, ry, 1, rh, c);
+}
+static inline void fb_line(Framebuffer *fb, int x0, int y0, int x1, int y1, uint32_t c) {
+    int dx = x1 - x0, dy = y1 - y0;
+    if (dx < 0) dx = -dx;
+    if (dy < 0) dy = -dy;
+    int sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1;
+    int err = dx - dy;
+    for (int guard = 0; guard < 4096; guard++) {
+        fb_px(fb, x0, y0, c);
+        if (x0 == x1 && y0 == y1) break;
+        int e2 = 2 * err;
+        if (e2 > -dy) { err -= dy; x0 += sx; }
+        if (e2 < dx) { err += dx; y0 += sy; }
+    }
+}
+
+/* 5x7 ASCII font, columns are bit rows (bit0 top). Covers 32..127. */
+static const unsigned char FB_FONT[96][5] = {
+{0,0,0,0,0},{0,0,0x5F,0,0},{0,7,0,7,0},{0x14,0x7F,0x14,0x7F,0x14},{0x24,0x2A,0x7F,0x2A,0x12},{0x23,0x13,8,0x64,0x62},
+{0x36,0x49,0x55,0x22,0x50},{0,5,3,0,0},{0,0x1C,0x22,0x41,0},{0,0x41,0x22,0x1C,0},{0x14,8,0x3E,8,0x14},{8,8,0x3E,8,8},
+{0,0x50,0x30,0,0},{8,8,8,8,8},{0,0x60,0x60,0,0},{0x20,0x10,8,4,2},{0x3E,0x51,0x49,0x45,0x3E},{0,0x42,0x7F,0x40,0},
+{0x42,0x61,0x51,0x49,0x46},{0x21,0x41,0x45,0x4B,0x31},{0x18,0x14,0x12,0x7F,0x10},{0x27,0x45,0x45,0x45,0x39},{0x3C,0x4A,0x49,0x49,0x30},
+{1,0x71,9,5,3},{0x36,0x49,0x49,0x49,0x36},{6,0x49,0x49,0x29,0x1E},{0,0x36,0x36,0,0},{0,0x56,0x36,0,0},{8,0x14,0x22,0x41,0},
+{0x14,0x14,0x14,0x14,0x14},{0,0x41,0x22,0x14,8},{2,1,0x51,9,6},{0x32,0x49,0x79,0x41,0x3E},{0x7E,0x11,0x11,0x11,0x7E},
+{0x7F,0x49,0x49,0x49,0x36},{0x3E,0x41,0x41,0x41,0x22},{0x7F,0x41,0x41,0x22,0x1C},{0x7F,0x49,0x49,0x49,0x41},{0x7F,9,9,9,1},
+{0x3E,0x41,0x49,0x49,0x7A},{0x7F,8,8,8,0x7F},{0,0x41,0x7F,0x41,0},{0x20,0x40,0x41,0x3F,1},{0x7F,8,0x14,0x22,0x41},
+{0x7F,0x40,0x40,0x40,0x40},{0x7F,2,0x0C,2,0x7F},{0x7F,4,8,0x10,0x7F},{0x3E,0x41,0x41,0x41,0x3E},{0x7F,9,9,9,6},
+{0x3E,0x41,0x51,0x21,0x5E},{0x7F,9,0x19,0x29,0x46},{0x46,0x49,0x49,0x49,0x31},{1,1,0x7F,1,1},{0x3F,0x40,0x40,0x40,0x3F},
+{0x1F,0x20,0x40,0x20,0x1F},{0x3F,0x40,0x38,0x40,0x3F},{0x63,0x14,8,0x14,0x63},{7,8,0x70,8,7},{0x61,0x51,0x49,0x45,0x43},
+{0,0x7F,0x41,0x41,0},{0x02,4,8,0x10,0x20},{0,0x41,0x41,0x7F,0},{4,2,1,2,4},{0x40,0x40,0x40,0x40,0x40},{0,1,2,4,0},
+{0x20,0x54,0x54,0x54,0x78},{0x7F,0x48,0x44,0x44,0x38},{0x38,0x44,0x44,0x44,0x20},{0x38,0x44,0x44,0x48,0x7F},{0x38,0x54,0x54,0x54,0x18},
+{8,0x7E,9,1,2},{0x0C,0x52,0x52,0x52,0x3E},{0x7F,8,4,4,0x78},{0,0x44,0x7D,0x40,0},{0x20,0x40,0x44,0x3D,0},{0x7F,0x10,0x28,0x44,0},
+{0,0x41,0x7F,0x40,0},{0x7C,4,0x18,4,0x78},{0x7C,8,4,4,0x78},{0x38,0x44,0x44,0x44,0x38},{0x7C,0x14,0x14,0x14,8},{8,0x14,0x14,0x18,0x7C},
+{0x7C,8,4,4,8},{0x48,0x54,0x54,0x54,0x20},{4,0x3F,0x44,0x40,0x20},{0x3C,0x40,0x40,0x20,0x7C},{0x1C,0x20,0x40,0x20,0x1C},
+{0x3C,0x40,0x30,0x40,0x3C},{0x44,0x28,0x10,0x28,0x44},{0x0C,0x50,0x50,0x50,0x3C},{0x44,0x64,0x54,0x4C,0x44},{0,8,0x36,0x41,0},
+{0,0,0x7F,0,0},{0,0x41,0x36,8,0},{0x10,8,8,0x10,8},{0,0,0,0,0}
+};
+
+static inline void fb_glyph(Framebuffer *fb, int gx, int gy, int ch, uint32_t c, int s) {
+    if (ch < 32 || ch > 127) ch = '?';
+    const unsigned char *g = FB_FONT[ch - 32];
+    for (int col = 0; col < 5; col++)
+        for (int row = 0; row < 7; row++)
+            if (g[col] & (1 << row))
+                fb_rect(fb, gx + col * s, gy + row * s, s, s, c);
+}
+static inline void fb_text(Framebuffer *fb, int tx, int ty, const char *s, uint32_t c, int scale) {
+    int cx = tx;
+    for (; *s; s++) { fb_glyph(fb, cx, ty, (unsigned char)*s, c, scale); cx += 6 * scale; }
+}
+static inline void fb_text_shadow(Framebuffer *fb, int tx, int ty, const char *s, uint32_t c, int scale) {
+    fb_text(fb, tx + scale, ty + scale, s, 0x000000, scale);
+    fb_text(fb, tx, ty, s, c, scale);
+}
+static inline int fb_text_w(const char *s, int scale) { return (int)strlen(s) * 6 * scale; }
+
+static inline int fb_ppm(Framebuffer *fb, const char *path) {
+    FILE *f = fopen(path, "wb");
+    int ok = 1;
+    if (!f) return 0;
+    if (fprintf(f, "P6\n%d %d\n255\n", fb->w, fb->h) < 0) ok = 0;
+    unsigned char *row = (unsigned char *)malloc((size_t)fb->w * 3);
+    if (!row) ok = 0;
+    for (int yy = 0; yy < fb->h && ok; yy++) {
+        uint32_t *src = fb->px + (size_t)yy * (size_t)fb->w;
+        for (int xx = 0; xx < fb->w; xx++) {
+            uint32_t c = src[xx];
+            row[xx * 3] = (unsigned char)((c >> 16) & 255);
+            row[xx * 3 + 1] = (unsigned char)((c >> 8) & 255);
+            row[xx * 3 + 2] = (unsigned char)(c & 255);
+        }
+        if (fwrite(row, 1, (size_t)fb->w * 3, f) != (size_t)fb->w * 3) ok = 0;
+    }
+    if (row) free(row);
+    fclose(f);
+    return ok;
+}
+static inline uint32_t fb_hash(const Framebuffer *fb) {
+    uint32_t h = 2166136261u;
+    size_t n = (size_t)fb->w * (size_t)fb->h;
+    for (size_t i = 0; i < n; i++) { h ^= fb->px[i]; h *= 16777619u; }
+    return h;
+}
+
+/* ------------------------------------------------------------------ */
+/* 3D math + camera + software triangle rasterizer                     */
+/* ------------------------------------------------------------------ */
+
+typedef struct { float x, y, z; } V3;
+
+static inline V3 V(float a, float b, float c) { V3 r; r.x = a; r.y = b; r.z = c; return r; }
+static inline V3 vadd(V3 a, V3 b) { return V(a.x + b.x, a.y + b.y, a.z + b.z); }
+static inline V3 vsub(V3 a, V3 b) { return V(a.x - b.x, a.y - b.y, a.z - b.z); }
+static inline V3 vmul(V3 a, float s) { return V(a.x * s, a.y * s, a.z * s); }
+static inline float vdot(V3 a, V3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+static inline V3 vcross(V3 a, V3 b) {
+    return V(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x);
+}
+static inline float vlen(V3 a) { return sqrtf(vdot(a, a)); }
+static inline V3 vnorm(V3 a) {
+    float l = sqrtf(vdot(a, a));
+    if (l < 1e-7f) return V(0, 0, 1);
+    return vmul(a, 1.0f / l);
+}
+
+typedef struct {
+    V3 eye, fwd, right, up;
+    float focal;
+    int w, h;
+    uint32_t *px;
+    float *zb;
+    float fog_r, fog_g, fog_b;
+    float fog_k, fog_start;
+    float time;
+} Cam;
+
+static float g_zbuf[W * H];
+
+typedef struct { float vx, vy, vz; uint32_t col; } CV;
+
+static void cam_raster(Cam *c, float x0, float y0, float z0, uint32_t c0,
+                       float x1, float y1, float z1, uint32_t c1,
+                       float x2, float y2, float z2, uint32_t c2) {
+    float area = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
+    if (fabsf(area) < 0.05f) return;
+    if (area < 0) {
+        float tx = x1; x1 = x2; x2 = tx;
+        float ty = y1; y1 = y2; y2 = ty;
+        float tz = z1; z1 = z2; z2 = tz;
+        uint32_t tc = c1; c1 = c2; c2 = tc;
+        area = -area;
+    }
+    float minfx = fminf(x0, fminf(x1, x2)), maxfx = fmaxf(x0, fmaxf(x1, x2));
+    float minfy = fminf(y0, fminf(y1, y2)), maxfy = fmaxf(y0, fmaxf(y1, y2));
+    if (maxfx < 0 || maxfy < 0 || minfx >= (float)c->w || minfy >= (float)c->h) return;
+    int minx = (int)minfx, maxx = (int)maxfx + 1;
+    int miny = (int)minfy, maxy = (int)maxfy + 1;
+    if (minx < 0) minx = 0;
+    if (miny < 0) miny = 0;
+    if (maxx >= c->w) maxx = c->w - 1;
+    if (maxy >= c->h) maxy = c->h - 1;
+    if (minx > maxx || miny > maxy) return;
+    float inv = 1.0f / area;
+    float a0 = (y1 - y2) * inv, b0 = (x2 - x1) * inv, cc0 = (x1 * y2 - x2 * y1) * inv;
+    float a1 = (y2 - y0) * inv, b1 = (x0 - x2) * inv, cc1 = (x2 * y0 - x0 * y2) * inv;
+    int r0 = (int)((c0 >> 16) & 255), g0 = (int)((c0 >> 8) & 255), b0c = (int)(c0 & 255);
+    int r1 = (int)((c1 >> 16) & 255), g1 = (int)((c1 >> 8) & 255), b1c = (int)(c1 & 255);
+    int r2 = (int)((c2 >> 16) & 255), g2 = (int)((c2 >> 8) & 255), b2c = (int)(c2 & 255);
+    float dr0 = (float)(r0 - r2), dr1 = (float)(r1 - r2);
+    float dg0 = (float)(g0 - g2), dg1 = (float)(g1 - g2);
+    float db0 = (float)(b0c - b2c), db1 = (float)(b1c - b2c);
+    float dz0 = z0 - z2, dz1 = z1 - z2;
+    float fx0 = (float)minx + 0.5f;
+    for (int sy = miny; sy <= maxy; sy++) {
+        float fy = (float)sy + 0.5f;
+        float w0 = a0 * fx0 + b0 * fy + cc0;
+        float w1 = a1 * fx0 + b1 * fy + cc1;
+        uint32_t *prow = c->px + (size_t)sy * (size_t)c->w;
+        float *zrow = c->zb + (size_t)sy * (size_t)c->w;
+        for (int sx = minx; sx <= maxx; sx++) {
+            if (w0 >= -2e-4f && w1 >= -2e-4f && w0 + w1 <= 1.0002f) {
+                float iz = z2 + w0 * dz0 + w1 * dz1;
+                if (iz > zrow[sx]) {
+                    zrow[sx] = iz;
+                    int rr = r2 + (int)(w0 * dr0 + w1 * dr1);
+                    int gg = g2 + (int)(w0 * dg0 + w1 * dg1);
+                    int bb = b2c + (int)(w0 * db0 + w1 * db1);
+                    prow[sx] = ((uint32_t)rr << 16) | ((uint32_t)gg << 8) | (uint32_t)bb;
+                }
+            }
+            w0 += a0;
+            w1 += a1;
+        }
+    }
+}
+
+/* World-space triangle: transform, fog, clip against the near plane, raster. */
+static V3 g_tri_ps[3];
+static uint32_t g_tri_cs[3];
+static CV g_tri_in[3];
+static CV g_tri_out[4];
+static float g_tri_sx[4];
+static float g_tri_sy[4];
+static float g_tri_iz[4];
+static uint32_t g_tri_cc[4];
+
+static void cam_tri(Cam *c, V3 p0, V3 p1, V3 p2, uint32_t c0, uint32_t c1, uint32_t c2) {
+    g_tri_ps[0] = p0; g_tri_ps[1] = p1; g_tri_ps[2] = p2;
+    g_tri_cs[0] = c0; g_tri_cs[1] = c1; g_tri_cs[2] = c2;
+    for (int k = 0; k < 3; k++) {
+        V3 d = vsub(g_tri_ps[k], c->eye);
+        CV v;
+        v.vx = vdot(d, c->right);
+        v.vy = vdot(d, c->up);
+        v.vz = vdot(d, c->fwd);
+        float dist = sqrtf(v.vx * v.vx + v.vy * v.vy + v.vz * v.vz);
+        float f = 0.0f;
+        if (dist > c->fog_start) {
+            f = 1.0f - expf(-(dist - c->fog_start) * c->fog_k);
+            if (f > 0.9f) f = 0.9f;
+        }
+        int r = (int)((g_tri_cs[k] >> 16) & 255), g = (int)((g_tri_cs[k] >> 8) & 255), b = (int)(g_tri_cs[k] & 255);
+        v.col = rgb((int)(r + (c->fog_r - (float)r) * f), (int)(g + (c->fog_g - (float)g) * f),
+                    (int)(b + (c->fog_b - (float)b) * f));
+        g_tri_in[k] = v;
+    }
+    int n = 0;
+    for (int k = 0; k < 3; k++) {
+        CV a = g_tri_in[k];
+        CV b = g_tri_in[(k + 1) % 3];
+        int ain = a.vz >= NEAR_PLANE, bin = b.vz >= NEAR_PLANE;
+        if (ain) g_tri_out[n++] = a;
+        if (ain != bin) {
+            float t = (NEAR_PLANE - a.vz) / (b.vz - a.vz);
+            CV m;
+            m.vx = a.vx + (b.vx - a.vx) * t;
+            m.vy = a.vy + (b.vy - a.vy) * t;
+            m.vz = NEAR_PLANE;
+            m.col = mixc(a.col, b.col, t);
+            g_tri_out[n++] = m;
+        }
+    }
+    if (n < 3) return;
+    for (int k = 0; k < n; k++) {
+        CV ov = g_tri_out[k];
+        if (!(ov.vz > 0.001f)) return;
+        float invz = 1.0f / ov.vz;
+        g_tri_sx[k] = (float)c->w * 0.5f + c->focal * ov.vx * invz;
+        g_tri_sy[k] = (float)c->h * 0.5f - c->focal * ov.vy * invz;
+        g_tri_iz[k] = invz;
+        g_tri_cc[k] = ov.col;
+    }
+    for (int k = 1; k + 1 < n; k++)
+        cam_raster(c, g_tri_sx[0], g_tri_sy[0], g_tri_iz[0], g_tri_cc[0],
+                   g_tri_sx[k], g_tri_sy[k], g_tri_iz[k], g_tri_cc[k],
+                   g_tri_sx[k + 1], g_tri_sy[k + 1], g_tri_iz[k + 1], g_tri_cc[k + 1]);
+}
+
+static void cam_quad(Cam *c, V3 p0, V3 p1, V3 p2, V3 p3, uint32_t c0, uint32_t c1, uint32_t c2, uint32_t c3) {
+    cam_tri(c, p0, p1, p2, c0, c1, c2);
+    cam_tri(c, p0, p2, p3, c0, c2, c3);
+}
+
+/* project a world point to framebuffer pixels; returns 0 when behind the eye */
+static int cam_project(const Cam *c, V3 p, float *sx, float *sy) {
+    V3 d = vsub(p, c->eye);
+    float vz = vdot(d, c->fwd);
+    if (vz < 0.2f) return 0;
+    float vx = vdot(d, c->right), vy = vdot(d, c->up);
+    *sx = (float)c->w * 0.5f + c->focal * vx / vz;
+    *sy = (float)c->h * 0.5f - c->focal * vy / vz;
+    return 1;
+}
+
+#define LD_LX (-0.42f)
+#define LD_LY 0.86f
+#define LD_LZ 0.30f
+
+static inline float lambert(V3 n) {
+    float d = n.x * LD_LX + n.y * LD_LY + n.z * LD_LZ;
+    return d < 0 ? 0 : d;
+}
+static inline uint32_t lit_color(uint32_t base, V3 n, float flash) {
+    uint32_t col = shade(base, 0.42f + 0.72f * lambert(n));
+    if (flash > 0.0f) col = mixc(col, rgb(255, 250, 235), flash > 1 ? 1 : flash);
+    return col;
+}
+
+/* ------------------------------------------------------------------ */
+/* arena floor + blood pool heightfield                                */
+/* ------------------------------------------------------------------ */
+
+static inline float base_h(float px, float pz) {
+    float r2 = px * px + pz * pz;
+    float h = 0.012f * r2 + 0.10f * sinf(px * 0.8f) * cosf(pz * 0.7f);
+    return h;
+}
+
+/* ------------------------------------------------------------------ */
+/* data structures                                                     */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    float px, py, pz, vx, vy, vz;
+    float radius, hp, maxhp, flash, timer, angle, anchor;
+    int kind, alive, link, hit_cd, spawned_by, last_hit;
+} Ent;
+
+typedef struct {
+    float px, py, pz, vx, vy, vz, r, life, dmg;
+    int kind, alive;
+} Shot;
+
+typedef struct {
+    float px, py, pz, vx, vy, vz, life, val;
+    int alive;
+} Orb;
+
+typedef struct {
+    float px, py, pz, vx, vy, vz, life, maxlife, size;
+    uint32_t col;
+} Part;
+
+typedef struct { float px, pz, r, life, maxlife; int alive; } ShockRing;
+typedef struct { float t; int kind; float arg; } SoundEvent;
+
+/* pull vector in world x/z (magnitude 0..1), held = button/keys down, released = one-frame edge */
+typedef struct { float ax, az; int held, released; } Input;
+
+static const int STAGE_BEAT[7] = { 112, 120, 126, 132, 146, 138, 152 };
+static const int STAGE_BUDGET[7] = { 9, 16, 22, 1, 120, 1, 1 };
+static const int STAGE_ALIVE[7] = { 7, 11, 14, 5, 58, 6, 9 };
+static const float STAGE_INTV[7] = { 0.85f, 0.62f, 0.55f, 3.0f, 0.11f, 2.6f, 1.9f };
+static const char *STAGE_NAME[7] = { "BLEED", "THEM", "BONE", "THE SPINE", "FLOOD", "THE NEEDLE", "THE HEART" };
+static const char *STAGE_TIP[7] = {
+    "Release on the beat - the ring closes on you. Let go when it touches.",
+    "Your blood is your life - you are always drying out. Kill to drink.",
+    "Bone breaks easier when it lands on the beat.",
+    "Strike the spine - its segments follow the head.",
+    "You are getting bigger - fill the bar for something stupid.",
+    "Hit it while it drinks.",
+    "Strike through the shock rings."
+};
+static const char *TIP_BLEED_2 = "The ring closes on you. Let go when it touches.";
+
+#define PERFECT_WINDOW 0.105f
+#define RELEASE_COST 1.6f
+#define SPILL_RADIUS 1.35f
+#define POOL_VIS 0.45f
+#define TSUNAMI_TIME 0.9f
+
+/* ------------------------------------------------------------------ */
+/* procedural soundtrack + sfx (pure synthesis, no OS calls)           */
+/* ------------------------------------------------------------------ */
+
+typedef struct { int sr; long long pos; } Music;
+
+/* note tables from the original's ld_score (1048624 lead, 1048720 bass) */
+static const int LD_LEAD_TAB[16] = { 0, 0, 0, 12, 0, 0, 10, 0, 0, 8, 0, 0, 7, 0, 8, 1 };
+static const int LD_BASS_TAB[16] = { 0, 0, 12, 0, 0, 1, 0, 12, 0, 0, 12, 0, 3, 0, 1, 10 };
+static const int LD_ROOTS[8] = { 38, 34, 41, 36, 38, 34, 43, 45 };
+
+/* port of the original's ld_score(step, intensity): returns (bass<<6)|(lead<<11)|flags */
+static int ld_score(int step, int intensity) {
+    int f = step & 15;
+    int l = f & 3;
+    int c = 0;
+    if (l == 0) c |= 1;                       /* kick on the beat */
+    if (l == 2 && intensity > 0) c |= 2;      /* snare on the off-beat */
+    if ((f & 1) == 1 && intensity > 1) c |= 4;  /* hat */
+    if ((f & 7) == 4 && intensity > 1) c |= 8;  /* open tick */
+    if (intensity >= 1 && (l == 1 || l == 3)) c |= 16;  /* bass note */
+    if (intensity >= 2 && ((f & 1) == 0 || l == 3)) c |= 32; /* lead arp note */
+    int g = (step >> 4) & 3;
+    int bass = LD_BASS_TAB[f] + ((step >> 4) & 1) * 12;
+    int lead = LD_LEAD_TAB[f] + (g == 2 ? 12 : 0) + ((step >> 4) & 1) * 7;
+    return (bass << 6) | (lead << 11) | c;
+}
+
+static void music_init(Music *m, int sr) {
+    m->sr = sr;
+    m->pos = 0;
+}
+static inline float ld_noise(uint32_t n) {
+    n ^= n << 13;
+    n ^= n >> 17;
+    n ^= n << 5;
+    return (float)(int32_t)n * (1.0f / 2147483648.0f);
+}
+static inline float ld_midi(float note) { return 440.0f * powf(2.0f, (note - 69.0f) / 12.0f); }
+static inline float ld_sq(float ph) { return (ph - floorf(ph)) < 0.5f ? 1.0f : -1.0f; }
+static inline float ld_saw(float ph) { return 2.0f * (ph - floorf(ph)) - 2.0f; }
+
+/* one sample of the score; beat_bpm drives the tempo (the stage's beat period) */
+static float ld_music_sample(const Music *m, float t, int intensity, float beat_bpm) {
+    float step_dur = 15.0f / beat_bpm;          /* 16th note: period*4/60 */
+    float stepf = t / step_dur;
+    long long ist = (long long)stepf;
+    int st = (int)(ist & 15);
+    float ft = t - (float)ist * step_dur;
+    int bar = (int)((ist >> 4) & 7);
+    int root = LD_ROOTS[bar];
+    int score = ld_score((int)ist, intensity);
+    int flags = score & 63;
+    int bass = (score >> 6) & 31;
+    int lead = (score >> 11) & 31;
+    float out = 0.0f;
+
+    if (flags & 1) {
+        float env = expf(-ft * 12.0f);
+        float ph = TAU * (46.0f * ft + 90.0f * (1.0f - expf(-ft * 30.0f)) / 30.0f);
+        out += sinf(ph) * env * 0.95f;
+    }
+    if (flags & 2) {
+        float nz = ld_noise((uint32_t)m->pos * 2654435761u + 11u);
+        out += (nz * 0.75f * expf(-ft * 24.0f) + sinf(TAU * 185.0f * ft) * 0.35f * expf(-ft * 30.0f)) * 0.55f;
+    }
+    if (flags & 4) {
+        float n1 = ld_noise((uint32_t)m->pos * 2246822519u + 7u);
+        float n2 = ld_noise((uint32_t)m->pos * 2246822519u + 9u);
+        out += (n1 - n2) * expf(-ft * 70.0f) * 0.07f;
+    }
+    if (flags & 8) {
+        float n1 = ld_noise((uint32_t)m->pos * 2246822519u + 21u);
+        out += n1 * expf(-ft * 16.0f) * 0.10f;
+    }
+    if (flags & 16) {
+        float hz = ld_midi((float)(root + bass));
+        float ph = hz * ft;
+        float v = ld_saw(ph) * 0.5f + sinf(TAU * ph) * 0.6f;
+        float env = expf(-ft * 7.0f);
+        if (ft < 0.008f) env *= ft / 0.008f;
+        out += v * env * 0.34f;
+    }
+    if (flags & 32) {
+        float hz = ld_midi((float)(root + 24 + lead));
+        float env = expf(-ft * 10.0f);
+        if (ft < 0.005f) env *= ft / 0.005f;
+        float v = ld_sq(hz * ft) * 0.5f + ld_saw(hz * 1.004f * ft) * 0.3f;
+        out += v * env * 0.14f;
+        for (int e = 1; e <= 2; e++) {
+            float ftt = ft + (float)e * step_dur;
+            out += v * expf(-ftt * 10.0f) * (e == 1 ? 0.4f : 0.18f) * 0.14f;
+        }
+    }
+    if (intensity >= 1) {
+        float env = 0.55f + 0.45f * sinf(TAU * (t / 2.0f) - 1.5708f);
+        float pad = 0.0f;
+        for (int k = 0; k < 3; k++) {
+            int note = root + 24 + (k == 0 ? 0 : (k == 1 ? 3 : 7));
+            float hz = ld_midi((float)note);
+            pad += sinf(TAU * hz * t) * 0.5f + ld_saw(hz * 0.997f * t) * 0.15f;
+        }
+        out += pad * env * 0.05f;
+    }
+    if (intensity >= 2) {
+        float pulse = 0.5f + 0.5f * sinf(TAU * t * 0.5f);
+        out += sinf(TAU * 42.0f * t) * 0.11f * pulse * pulse;
+    }
+    if (out > 0.9f) out = 0.9f + (out - 0.9f) * 0.25f;
+    if (out < -0.9f) out = -0.9f + (out + 0.9f) * 0.25f;
+    return out * 0.62f;
+}
+
+static void music_render(Music *m, float *out, int frames, int channels, int intensity, float beat_bpm) {
+    if (intensity < 0) intensity = 0;
+    if (intensity > 3) intensity = 3;
+    for (int i = 0; i < frames; i++) {
+        float t = (float)((double)m->pos / (double)m->sr);
+        float s = ld_music_sample(m, t, intensity, beat_bpm);
+        if (s > 0.98f) s = 0.98f;
+        if (s < -0.98f) s = -0.98f;
+        if (channels == 2) {
+            out[i * 2] = s;
+            out[i * 2 + 1] = s * 0.96f;
+        } else {
+            out[i] = s;
+        }
+        m->pos++;
+    }
+}
+
+static void sfx_synth(int kind, float *out, int n, int sr) {
+    float dur = (float)n / (float)sr;
+    for (int i = 0; i < n; i++) {
+        float t = (float)i / (float)sr;
+        float v = 0.0f;
+        float nz = ld_noise((uint32_t)i * 2654435761u + (uint32_t)kind * 97u + 3u);
+        if (kind == 0) { /* release / fling */
+            float f = 620.0f + 380.0f * (t / dur);
+            v = (ld_sq(f * t) * 0.35f + ld_saw(f * 0.5f * t) * 0.3f) * expf(-t * 26.0f);
+        } else if (kind == 1) { /* perfect strike ping */
+            v = (sinf(TAU * 1320.0f * t) * 0.6f + sinf(TAU * 1980.0f * t) * 0.3f) * expf(-t * 18.0f) * 0.7f;
+        } else if (kind == 2) { /* kill / drink */
+            v = (ld_sq((240.0f + 300.0f * t) * t) * 0.3f + nz * 0.3f) * expf(-t * 24.0f);
+        } else if (kind == 3) { /* boss death / big spill */
+            float f = 420.0f - 340.0f * (t / dur);
+            v = (sinf(TAU * f * t) * 0.45f + nz * 0.35f + sinf(TAU * 52.0f * t) * 0.5f) * expf(-t * 3.6f);
+        } else if (kind == 4) { /* hurt / dry warning */
+            v = (ld_sq(95.0f * t) * 0.45f + nz * 0.25f) * expf(-t * 20.0f);
+        } else if (kind == 5) { /* heartbeat tick */
+            float env = expf(-t * 26.0f);
+            v = sinf(TAU * (70.0f + 40.0f * (t / dur)) * t) * env * 0.7f;
+        } else if (kind == 6) { /* tsunami */
+            float f = 70.0f + 170.0f * (t / dur);
+            v = (ld_saw(f * t) * 0.45f + nz * 0.4f + sinf(TAU * 36.0f * t) * 0.4f) * sinf(PI * (t < dur ? t / dur : 1.0f)) * 0.6f;
+        } else if (kind == 7) { /* stage banner / boss roar */
+            float f = 70.0f + 45.0f * (t / dur);
+            v = (ld_saw(f * t) * 0.6f + ld_sq(f * 0.5f * t) * 0.4f) * sinf(PI * (t < dur ? t / dur : 1.0f)) * 0.45f;
+        } else if (kind == 8) { /* dried up */
+            float f = 220.0f - 150.0f * (t / dur);
+            v = (ld_saw(f * t) * 0.4f + sinf(TAU * f * 0.5f * t) * 0.4f) * expf(-t * 2.4f) * 0.6f;
+        } else if (kind == 9) { /* victory */
+            float f = 293.66f * (t < dur * 0.33f ? 1.0f : (t < dur * 0.66f ? 1.26f : 1.5f));
+            v = (ld_sq(f * t) * 0.25f + sinf(TAU * f * t) * 0.35f) * expf(-t * 1.6f) * 0.5f;
+        } else { /* splash */
+            v = nz * expf(-t * 30.0f) * 0.5f + sinf(TAU * (300.0f - 180.0f * t / dur) * t) * 0.2f * expf(-t * 20.0f);
+        }
+        if (v > 0.98f) v = 0.98f;
+        if (v < -0.98f) v = -0.98f;
+        out[i] = v;
+    }
+}
+
+static int write_wav16(const char *path, const int16_t *pcm, int frames, int sr, int channels) {
+    unsigned char hdr[44];
+    uint32_t data = (uint32_t)frames * (uint32_t)channels * 2u;
+    uint32_t riff = 36u + data;
+    uint32_t fmt_len = 16u;
+    uint32_t rate = (uint32_t)sr * (uint32_t)channels * 2u;
+    uint16_t fmt = 1, ch = (uint16_t)channels, align = (uint16_t)(channels * 2), bits = 16;
+    uint32_t sr32 = (uint32_t)sr;
+    memcpy(hdr + 0, "RIFF", 4);
+    memcpy(hdr + 4, &riff, 4);
+    memcpy(hdr + 8, "WAVE", 4);
+    memcpy(hdr + 12, "fmt ", 4);
+    memcpy(hdr + 16, &fmt_len, 4);
+    memcpy(hdr + 20, &fmt, 2);
+    memcpy(hdr + 22, &ch, 2);
+    memcpy(hdr + 24, &sr32, 4);
+    memcpy(hdr + 28, &rate, 4);
+    memcpy(hdr + 32, &align, 2);
+    memcpy(hdr + 34, &bits, 2);
+    memcpy(hdr + 36, "data", 4);
+    memcpy(hdr + 40, &data, 4);
+    FILE *f = fopen(path, "wb");
+    if (!f) return 0;
+    int ok = 0;
+    if (fwrite(hdr, 1, 44, f) == 44 && fwrite(pcm, 2, (size_t)frames * (size_t)channels, f) == (size_t)frames * (size_t)channels) ok = 1;
+    fclose(f);
+    return ok;
+}
+
+/* 16 s loop through the 7 stage tempos (4 stages of intensity, 112 -> 152 BPM) */
+static int music_write_wav(const char *path) {
+    const int sr = 22050;
+    const int frames = 22050 * 16;
+    int16_t *pcm = (int16_t *)malloc((size_t)frames * 2 * sizeof(int16_t));
+    if (!pcm) return 0;
+    Music m;
+    music_init(&m, sr);
+    for (int i = 0; i < frames; i++) {
+        float t = (float)i / (float)sr;
+        int seg = (int)(t / 4.0f);
+        if (seg > 3) seg = 3;
+        int inten = seg == 0 ? 0 : (seg == 1 ? 1 : (seg == 2 ? 2 : 3));
+        float bpm = seg == 0 ? 112.0f : (seg == 1 ? 126.0f : (seg == 2 ? 146.0f : 152.0f));
+        m.pos = i;
+        float v = ld_music_sample(&m, t, inten, bpm);
+        if (v > 0.98f) v = 0.98f;
+        if (v < -0.98f) v = -0.98f;
+        int16_t s = (int16_t)(v * 32000.0f);
+        pcm[i * 2] = s;
+        pcm[i * 2 + 1] = s;
+    }
+    int ok = write_wav16(path, pcm, frames, sr, 2);
+    free(pcm);
+    return ok;
+}
+
+/* ------------------------------------------------------------------ */
+/* 3D mesh primitives                                                  */
+/* ------------------------------------------------------------------ */
+
+static const int BOX_FACES[6][4] = {
+    {4, 5, 7, 6}, {0, 1, 3, 2}, {2, 3, 7, 6}, {0, 1, 5, 4}, {1, 3, 7, 5}, {0, 2, 6, 4}
+};
+static V3 g_box_p[8];
+
+static void obox(Cam *c, V3 ctr, V3 ax, V3 ay, V3 az, uint32_t col, float flash) {
+    for (int k = 0; k < 8; k++) {
+        float sx = (k & 1) ? 1.0f : -1.0f;
+        float sy = (k & 2) ? 1.0f : -1.0f;
+        float sz = (k & 4) ? 1.0f : -1.0f;
+        g_box_p[k] = V(ctr.x + ax.x * sx + ay.x * sy + az.x * sz,
+                       ctr.y + ax.y * sx + ay.y * sy + az.y * sz,
+                       ctr.z + ax.z * sx + ay.z * sy + az.z * sz);
+    }
+    for (int f = 0; f < 6; f++) {
+        V3 nrm = f == 0 ? vnorm(az) : (f == 1 ? vnorm(vmul(az, -1.0f)) : (f == 2 ? vnorm(ay) :
+                   (f == 3 ? vnorm(vmul(ay, -1.0f)) : (f == 4 ? vnorm(ax) : vnorm(vmul(ax, -1.0f))))));
+        uint32_t fc = lit_color(col, nrm, flash);
+        V3 a = g_box_p[BOX_FACES[f][0]], b = g_box_p[BOX_FACES[f][1]];
+        V3 d = g_box_p[BOX_FACES[f][2]], e = g_box_p[BOX_FACES[f][3]];
+        cam_tri(c, a, b, d, fc, fc, fc);
+        cam_tri(c, a, d, e, fc, fc, fc);
+    }
+}
+
+static void limb(Cam *c, V3 a, V3 b, float r, uint32_t col, float flash) {
+    V3 d = vsub(b, a);
+    float len = vlen(d);
+    if (len < 1e-4f) return;
+    V3 w = vmul(d, 1.0f / len);
+    V3 ref = fabsf(w.y) < 0.9f ? V(0, 1, 0) : V(1, 0, 0);
+    V3 u = vnorm(vcross(ref, w));
+    V3 v = vnorm(vcross(w, u));
+    obox(c, vmul(vadd(a, b), 0.5f), vmul(u, r), vmul(v, r), vmul(w, len * 0.5f), col, flash);
+}
+
+static void octa(Cam *c, V3 ctr, float r, uint32_t col, float flash) {
+    V3 top = V(ctr.x, ctr.y + r, ctr.z), bot = V(ctr.x, ctr.y - r, ctr.z);
+    for (int k = 0; k < 4; k++) {
+        V3 a = k == 0 ? V(ctr.x + r, ctr.y, ctr.z) : (k == 1 ? V(ctr.x, ctr.y, ctr.z + r) : (k == 2 ? V(ctr.x - r, ctr.y, ctr.z) : V(ctr.x, ctr.y, ctr.z - r)));
+        V3 b = k == 0 ? V(ctr.x, ctr.y, ctr.z + r) : (k == 1 ? V(ctr.x - r, ctr.y, ctr.z) : (k == 2 ? V(ctr.x, ctr.y, ctr.z - r) : V(ctr.x + r, ctr.y, ctr.z)));
+        V3 nt = vnorm(vcross(vsub(b, top), vsub(a, top)));
+        uint32_t ct = lit_color(col, nt, flash);
+        cam_tri(c, top, a, b, ct, ct, ct);
+        V3 nb = vnorm(vcross(vsub(a, bot), vsub(b, bot)));
+        uint32_t cb = lit_color(col, nb, flash);
+        cam_tri(c, bot, b, a, cb, cb, cb);
+    }
+}
+
+/* straight screen-space line drawn into the camera's framebuffer (no allocation) */
+static void draw_seg(Cam *c, V3 a, V3 b, uint32_t col) {
+    float fx0, fy0, fx1, fy1;
+    if (!cam_project(c, a, &fx0, &fy0)) return;
+    if (!cam_project(c, b, &fx1, &fy1)) return;
+    if (fx0 < -4000.0f || fy0 < -4000.0f || fx1 < -4000.0f || fy1 < -4000.0f) return;
+    if (fx0 > 4000.0f || fy0 > 4000.0f || fx1 > 4000.0f || fy1 > 4000.0f) return;
+    int x0 = (int)fx0, y0 = (int)fy0, x1 = (int)fx1, y1 = (int)fy1;
+    int dx = x1 - x0, dy = y1 - y0;
+    if (dx < 0) dx = -dx;
+    if (dy < 0) dy = -dy;
+    int sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1;
+    int err = dx - dy;
+    for (int guard = 0; guard < 2048; guard++) {
+        if (x0 >= 0 && y0 >= 0 && x0 < c->w && y0 < c->h)
+            c->px[(size_t)y0 * (size_t)c->w + (size_t)x0] = col;
+        if (x0 == x1 && y0 == y1) break;
+        int e2 = 2 * err;
+        if (e2 > -dy) { err -= dy; x0 += sx; }
+        if (e2 < dx) { err += dx; y0 += sy; }
+    }
+}
+
+static inline float fx_sq(float v) { return v * v; }
+
+/* ------------------------------------------------------------------ */
+/* Game                                                                */
+/* ------------------------------------------------------------------ */
+
+class Game {
+    /* player (the drop) */
+    float px, py, pz, sx, sz;
+    float aimx, aimz, pull, hold_t, flight, fly_t;
+    float body, size, vol, dry, slide_x, slide_z;
+    int flying, perfect, state, state_t;
+    /* beat */
+    float beat_phase, beat_period;
+    int beat_idx, beat_pulse;
+    /* stages */
+    int stage, spawns_left, spawn_timer_state;
+    float spawn_timer, stage_done_t, tip_t, card_t;
+    char card[48], tip[96];
+    /* economy */
+    float spill_litres, surge, tsunami_t, ts_x, ts_z, ts_dx, ts_dz;
+    int kills, chain, chain_best;
+    /* boss */
+    int boss_kind, boss_alive;
+    float boss_hp, boss_max;
+    /* pool */
+    float pool[POOL_N * POOL_N];
+    float pool_total, pool_max, pool_avg;
+    /* entities */
+    Ent ents[MAX_ENT];
+    Shot shots[MAX_SHOTS];
+    Orb orbs[MAX_ORBS];
+    Part parts[MAX_PART];
+    ShockRing rings[MAX_RINGS];
+    SoundEvent events[MAX_EVENTS];
+    int event_count;
+    float shake, flash, hurt_cd;
+    int hit_serial;
+    uint64_t tick;
+    uint32_t rng;
+    float time;
+    float cam_x, cam_y, cam_z;
+
+    uint32_t rnd(void);
+    float frnd(void);
+    void push_event(int kind, float arg);
+    void set_card(const char *text, float secs);
+    void set_tip(const char *text, float secs);
+    float beat_secs_to_edge(void);
+    int is_perfect_now(void);
+    void pool_clear(void);
+    float pool_at(float wx, float wz);
+    void pool_spill(float wx, float wz, float amount, float radius);
+    void pool_step(float dt);
+    void spawn_mob(int kind);
+    void spawn_spine(void);
+    void spawn_needle(void);
+    void spawn_heart(void);
+    void enter_stage(int idx);
+    void kill_ent(int idx, int perfect);
+    void boss_die(int kind);
+    void spill_burst(float wx, float wy, float wz, int n, uint32_t col, float speed);
+    void add_orb(float ox, float oy, float oz, float val);
+    void launch(int perfect_now);
+    void do_tsunami(void);
+    void trigger_tsunami(void);
+    int alive_mobs(void);
+    int count_kind(int kind);
+    void damage_entity(int idx, int dmg, int perfect_now);
+    void hurt_player(float amount);
+    void render_world(Framebuffer *fb, Cam *c);
+    void render_hud(Framebuffer *fb, const Cam *c);
+
+    void init(void);
+    void step(float dt, Input inp);
+    void render(Framebuffer *fb);
+    Input bot_input(void);
+    void drop(void);
+};
+
+/* --- small helpers --- */
+static inline void fb_line_to(const Cam *c, int x0, int y0, int x1, int y1, uint32_t col) {
+    Framebuffer fb;
+    fb.w = c->w;
+    fb.h = c->h;
+    fb.px = c->px;
+    fb_line(&fb, x0, y0, x1, y1, col);
+}
+
+uint32_t Game::rnd(void) {
+    Game *g = this;
+    uint32_t x = g->rng;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    g->rng = x;
+    return x;
+}
+float Game::frnd(void) {
+    Game *g = this;
+    return (float)(g->rnd() & 0xFFFFu) / 65536.0f;
+}
+
+void Game::push_event(int kind, float arg) {
+    Game *g = this;
+    if (g->event_count < MAX_EVENTS) {
+        g->events[g->event_count].t = g->time;
+        g->events[g->event_count].kind = kind;
+        g->events[g->event_count].arg = arg;
+        g->event_count++;
+    }
+}
+void Game::set_card(const char *text, float secs) {
+    snprintf(this->card, sizeof(this->card), "%s", text);
+    this->card_t = secs;
+}
+void Game::set_tip(const char *text, float secs) {
+    snprintf(this->tip, sizeof(this->tip), "%s", text);
+    this->tip_t = secs;
+}
+
+float Game::beat_secs_to_edge(void) {
+    float ph = this->beat_phase;
+    float d = ph < 0.5f ? ph : 1.0f - ph;
+    return d * 60.0f / this->beat_period;
+}
+int Game::is_perfect_now(void) {
+    return this->beat_secs_to_edge() < PERFECT_WINDOW ? 1 : 0;
+}
+
+void Game::pool_clear(void) {
+    Game *g = this;
+    for (int i = 0; i < POOL_N * POOL_N; i++) g->pool[i] = 0.0f;
+    g->pool_total = 0.0f;
+    g->pool_max = 0.0f;
+    g->pool_avg = 0.0f;
+}
+float Game::pool_at(float wx, float wz) {
+    Game *g = this;
+    float gx = (wx + POOL_EXT * 0.5f) / POOL_EXT * (float)POOL_N;
+    float gz = (wz + POOL_EXT * 0.5f) / POOL_EXT * (float)POOL_N;
+    int ix = (int)gx, iz = (int)gz;
+    if (ix < 0) ix = 0;
+    if (iz < 0) iz = 0;
+    if (ix >= POOL_N) ix = POOL_N - 1;
+    if (iz >= POOL_N) iz = POOL_N - 1;
+    return g->pool[iz * POOL_N + ix];
+}
+void Game::pool_spill(float wx, float wz, float amount, float radius) {
+    Game *g = this;
+    float cell = POOL_EXT / (float)POOL_N;
+    float gx = (wx + POOL_EXT * 0.5f) / cell;
+    float gz = (wz + POOL_EXT * 0.5f) / cell;
+    int ir = (int)(radius / cell) + 1;
+    int cx = (int)gx, cz = (int)gz;
+    float inv_r = 1.0f / radius;
+    float sum = 0.0f;
+    for (int dz = -ir; dz <= ir; dz++) {
+        for (int dx = -ir; dx <= ir; dx++) {
+            int ix = cx + dx, iz = cz + dz;
+            if (ix < 0 || iz < 0 || ix >= POOL_N || iz >= POOL_N) continue;
+            float d = sqrtf((float)dx * (float)dx + (float)dz * (float)dz) * cell;
+            if (d > radius) continue;
+            float w = 1.0f - d * inv_r;
+            w = w * w;
+            sum += w;
+        }
+    }
+    if (sum <= 0.0f) return;
+    for (int dz = -ir; dz <= ir; dz++) {
+        for (int dx = -ir; dx <= ir; dx++) {
+            int ix = cx + dx, iz = cz + dz;
+            if (ix < 0 || iz < 0 || ix >= POOL_N || iz >= POOL_N) continue;
+            float d = sqrtf((float)dx * (float)dx + (float)dz * (float)dz) * cell;
+            if (d > radius) continue;
+            float w = 1.0f - d * inv_r;
+            w = w * w;
+            g->pool[iz * POOL_N + ix] += amount * w / sum;
+        }
+    }
+    g->pool_total += amount;
+}
+
+/* merges / levels the flood every frame and recomputes the volume stats */
+static float g_pool_tmp[POOL_N * POOL_N];
+void Game::pool_step(float dt) {
+    Game *g = this;
+    float k = dt * 6.0f;
+    if (k > 0.32f) k = 0.32f;
+    float total = 0.0f, mx = 0.0f;
+    for (int iz = 0; iz < POOL_N; iz++) {
+        int zl = iz > 0 ? iz - 1 : iz;
+        int zr = iz < POOL_N - 1 ? iz + 1 : iz;
+        for (int ix = 0; ix < POOL_N; ix++) {
+            int xl = ix > 0 ? ix - 1 : ix;
+            int xr = ix < POOL_N - 1 ? ix + 1 : ix;
+            float h = g->pool[iz * POOL_N + ix];
+            float sum = g->pool[iz * POOL_N + xl] + g->pool[iz * POOL_N + xr]
+                      + g->pool[zl * POOL_N + ix] + g->pool[zr * POOL_N + ix];
+            float avg = sum * 0.25f;
+            float v = h + (avg - h) * k;
+            if (v < 0.0f) v = 0.0f;
+            if (v > 4.0f) v = 4.0f;
+            g_pool_tmp[iz * POOL_N + ix] = v;
+        }
+    }
+    for (int i = 0; i < POOL_N * POOL_N; i++) {
+        float v = g_pool_tmp[i];
+        g->pool[i] = v;
+        total += v;
+        if (v > mx) mx = v;
+    }
+    g->pool_total = total;
+    g->pool_max = mx;
+    g->pool_avg = total / (float)(POOL_N * POOL_N);
+}
+
+void Game::spill_burst(float wx, float wy, float wz, int n, uint32_t col, float speed) {
+    Game *g = this;
+    for (int i = 0; i < MAX_PART && n > 0; i++) {
+        if (g->parts[i].life <= 0.0f) {
+            float a = g->frnd() * TAU;
+            float sp = speed * (0.3f + 0.7f * g->frnd());
+            g->parts[i].px = wx; g->parts[i].py = wy; g->parts[i].pz = wz;
+            g->parts[i].vx = cosf(a) * sp; g->parts[i].vy = 1.0f + g->frnd() * speed; g->parts[i].vz = sinf(a) * sp;
+            g->parts[i].life = 0.4f + g->frnd() * 0.6f;
+            g->parts[i].maxlife = g->parts[i].life;
+            g->parts[i].size = 0.07f + g->frnd() * 0.06f;
+            g->parts[i].col = col;
+            n--;
+        }
+    }
+}
+
+void Game::add_orb(float ox, float oy, float oz, float val) {
+    Game *g = this;
+    for (int i = 0; i < MAX_ORBS; i++) {
+        if (!g->orbs[i].alive) {
+            float a = g->frnd() * TAU;
+            g->orbs[i].px = ox; g->orbs[i].py = oy; g->orbs[i].pz = oz;
+            g->orbs[i].vx = cosf(a) * 1.6f; g->orbs[i].vy = 2.4f; g->orbs[i].vz = sinf(a) * 1.6f;
+            g->orbs[i].life = 14.0f;
+            g->orbs[i].val = val;
+            g->orbs[i].alive = 1;
+            return;
+        }
+    }
+}
+
+int Game::count_kind(int kind) {
+    Game *g = this;
+    int n = 0;
+    for (int i = 0; i < MAX_ENT; i++) if (g->ents[i].alive && g->ents[i].kind == kind) n++;
+    return n;
+}
+int Game::alive_mobs(void) {
+    Game *g = this;
+    int n = 0;
+    for (int i = 0; i < MAX_ENT; i++) if (g->ents[i].alive && g->ents[i].kind >= 1 && g->ents[i].kind <= 3) n++;
+    return n;
+}
+
+void Game::spawn_mob(int kind) {
+    Game *g = this;
+    for (int i = 0; i < MAX_ENT; i++) {
+        if (!g->ents[i].alive) {
+            Ent *e = &g->ents[i];
+            memset(e, 0, sizeof(*e));
+            float a = g->frnd() * TAU;
+            float r = 10.5f + g->frnd() * 2.6f;
+            e->kind = kind;
+            e->alive = 1;
+            e->px = cosf(a) * r;
+            e->pz = sinf(a) * r;
+            e->py = base_h(e->px, e->pz) + 1.5f + g->frnd() * 1.2f;
+            e->radius = kind == 2 ? 0.62f : (kind == 3 ? 0.46f : 0.5f);
+            e->maxhp = kind == 2 ? 2.0f : 1.0f;
+            e->hp = e->maxhp;
+            e->vx = -cosf(a) * 0.4f;
+            e->vz = -sinf(a) * 0.4f;
+            e->timer = g->frnd() * 3.0f;
+            e->anchor = 0.8f + g->frnd() * 0.9f;
+            return;
+        }
+    }
+}
+
+void Game::enter_stage(int idx) {
+    Game *g = this;
+    if (idx > 6) idx = 6;
+    g->stage = idx;
+    g->spawns_left = STAGE_BUDGET[idx];
+    g->spawn_timer = 1.4f;
+    g->beat_period = (float)STAGE_BEAT[idx];
+    g->stage_done_t = 0.0f;
+    g->boss_alive = 0;
+    g->boss_kind = 0;
+    g->boss_hp = 0.0f;
+    g->boss_max = 1.0f;
+    g->set_card(STAGE_NAME[idx], (idx == 3 || idx > 4) ? 2.4f : 1.5f);
+    g->set_tip(STAGE_TIP[idx], idx == 0 ? 7.0f : 5.5f);
+    g->push_event(7, (float)idx);
+    if (idx == 3) {
+        g->spawn_spine();
+        g->push_event(7, 3.0f);
+    } else if (idx == 5) {
+        g->spawn_needle();
+        g->push_event(7, 5.0f);
+    } else if (idx == 6) {
+        g->spawn_heart();
+        g->push_event(7, 6.0f);
+    }
+}
+
+void Game::spawn_spine(void) {
+    Game *g = this;
+    g->boss_kind = 4;
+    g->boss_alive = 1;
+    g->boss_max = 26.0f;
+    g->boss_hp = 26.0f;
+    int segs = 26;
+    int made = 0;
+    for (int i = 0; i < MAX_ENT && made < segs; i++) {
+        if (g->ents[i].alive) continue;
+        Ent *e = &g->ents[i];
+        memset(e, 0, sizeof(*e));
+        e->kind = 4;
+        e->alive = 1;
+        e->px = (float)(-made) * 0.42f;
+        e->pz = -6.0f - (float)made * 0.50f;
+        e->py = base_h(e->px, e->pz) + 2.6f + 0.4f * sinf((float)made * 0.5f);
+        e->radius = made == 0 ? 0.56f : 0.42f;
+        e->hp = 1.0f;
+        e->maxhp = 1.0f;
+        e->anchor = (float)made;
+        made++;
+    }
+}
+
+void Game::spawn_needle(void) {
+    Game *g = this;
+    g->boss_kind = 5;
+    g->boss_alive = 1;
+    g->boss_max = 16.0f;
+    g->boss_hp = 16.0f;
+    for (int i = 0; i < MAX_ENT; i++) {
+        if (g->ents[i].alive) continue;
+        Ent *e = &g->ents[i];
+        memset(e, 0, sizeof(*e));
+        e->kind = 5;
+        e->alive = 1;
+        e->px = 0.0f;
+        e->pz = -3.0f;
+        e->py = base_h(e->px, e->pz);
+        e->radius = 1.2f;
+        e->hp = 16.0f;
+        e->maxhp = 16.0f;
+        e->anchor = 1.0f;
+        return;
+    }
+}
+
+void Game::spawn_heart(void) {
+    Game *g = this;
+    g->boss_kind = 6;
+    g->boss_alive = 1;
+    g->boss_max = 16.0f;
+    g->boss_hp = 16.0f;
+    for (int i = 0; i < MAX_ENT; i++) {
+        if (g->ents[i].alive) continue;
+        Ent *e = &g->ents[i];
+        memset(e, 0, sizeof(*e));
+        e->kind = 6;
+        e->alive = 1;
+        e->px = 0.0f;
+        e->pz = 0.0f;
+        e->py = base_h(0.0f, 0.0f) + 2.3f;
+        e->radius = 1.35f;
+        e->hp = 16.0f;
+        e->maxhp = 16.0f;
+        return;
+    }
+}
+
+void Game::init(void) {
+    Game *g = this;
+    g->px = 0.0f; g->pz = 5.6f; g->py = base_h(0.0f, 5.6f) + 0.6f;
+    g->sx = 0.0f; g->sz = 5.6f;
+    g->aimx = 0.0f; g->aimz = -1.0f;
+    g->pull = 0.0f; g->hold_t = 0.0f; g->flight = 0.0f; g->fly_t = 0.0f;
+    g->body = 0.63f; g->size = 0.0f; g->vol = 60.0f; g->dry = 0.0f;
+    g->slide_x = 0.0f; g->slide_z = 0.0f;
+    g->flying = 0; g->perfect = 0; g->state = 1; g->state_t = 0.0f;
+    g->beat_phase = 0.0f; g->beat_period = 112.0f; g->beat_idx = 0; g->beat_pulse = 0;
+    g->stage = 0; g->spawns_left = 0; g->spawn_timer_state = 0; g->spawn_timer = 1.4f;
+    g->stage_done_t = 0.0f; g->tip_t = 0.0f; g->card_t = 0.0f;
+    g->card[0] = 0; g->tip[0] = 0;
+    g->spill_litres = 0.0f; g->surge = 0.0f; g->tsunami_t = 0.0f;
+    g->ts_x = 0.0f; g->ts_z = 0.0f; g->ts_dx = 0.0f; g->ts_dz = -1.0f;
+    g->kills = 0; g->chain = 0; g->chain_best = 0;
+    g->boss_kind = 0; g->boss_alive = 0; g->boss_hp = 0.0f; g->boss_max = 1.0f;
+    g->pool_clear();
+    memset(&g->ents[0], 0, sizeof(g->ents));
+    memset(&g->shots[0], 0, sizeof(g->shots));
+    memset(&g->orbs[0], 0, sizeof(g->orbs));
+    memset(&g->parts[0], 0, sizeof(g->parts));
+    memset(&g->rings[0], 0, sizeof(g->rings));
+    g->event_count = 0;
+    g->shake = 0.0f; g->flash = 0.0f; g->hurt_cd = 0.0f;
+    g->hit_serial = 0;
+    g->tick = 0; g->rng = 0x9E3779B9u; g->time = 0.0f;
+    g->cam_x = g->px; g->cam_y = g->py; g->cam_z = g->pz;
+    g->enter_stage(0);
+    g->card_t = 1.6f;
+}
+
+void Game::hurt_player(float amount) {
+    Game *g = this;
+    if (g->state != 1) return;
+    g->vol -= amount;
+    g->flash = 1.0f;
+    if (g->hurt_cd <= 0.0f) {
+        g->push_event(4, 0.0f);
+        g->hurt_cd = 0.25f;
+    }
+    if (g->vol <= 0.0f) {
+        g->vol = 0.0f;
+        g->state = 2;
+        g->state_t = 0.0f;
+        g->card_t = 0.0f;
+        g->push_event(8, 0.0f);
+    }
+}
+
+void Game::launch(int perfect_now) {
+    Game *g = this;
+    float f = g->pull;
+    if (f < 0.0f) f = 0.0f;
+    if (f > 1.0f) f = 1.0f;
+    g->perfect = perfect_now;
+    if (!perfect_now) {
+        g->vol -= RELEASE_COST;
+        if (g->vol <= 0.0f) {
+            g->vol = 0.0f;
+            g->state = 2;
+            g->push_event(8, 0.0f);
+        }
+    }
+    g->flight = (f * 6.4f + 2.4f) * (perfect_now ? 1.3f : 1.0f);
+    g->fly_t = 0.0f;
+    g->flying = 1;
+    g->hit_serial++;
+    g->sx = g->px; g->sz = g->pz;
+    g->spill_burst(g->px, g->py, g->pz, perfect_now ? 10 : 6, perfect_now ? rgb(255, 236, 210) : rgb(255, 60, 60), 2.4f);
+    g->push_event(perfect_now ? 1 : 0, f);
+    if (perfect_now) g->shake = 0.5f;
+}
+
+void Game::trigger_tsunami(void) {
+    Game *g = this;
+    g->tsunami_t = TSUNAMI_TIME;
+    g->surge = 0.0f;
+    g->hit_serial++;
+    g->ts_x = g->px; g->ts_z = g->pz;
+    g->ts_dx = g->aimx; g->ts_dz = g->aimz;
+    g->flight = 15.0f;
+    g->fly_t = 0.0f;
+    g->flying = 1;
+    g->perfect = 1;
+    g->sx = g->px; g->sz = g->pz;
+    g->shake = 1.8f;
+    g->flash = 0.4f;
+    g->set_card("TSUNAMI", 1.3f);
+    g->set_tip("YOU ARE THE FLOOD", 2.4f);
+    g->push_event(6, 0.0f);
+    g->push_event(9, 0.0f);
+}
+
+void Game::damage_entity(int idx, int dmg, int perfect_now) {
+    Game *g = this;
+    Ent *e = &g->ents[idx];
+    if (!e->alive) return;
+    e->hp -= (float)dmg;
+    e->flash = 1.0f;
+    if (e->kind == 5 || e->kind == 6) {
+        g->boss_hp = e->hp > 0.0f ? e->hp : 0.0f;
+    }
+    if (e->hp <= 0.0f) {
+        g->kill_ent(idx, perfect_now);
+    } else {
+        g->push_event(2, 0.5f);
+        if (e->kind == 5 || e->kind == 6) g->spill_burst(e->px, e->py, e->pz, 6, rgb(255, 90, 90), 3.4f);
+        else g->spill_burst(e->px, e->py, e->pz, 4, rgb(255, 90, 90), 2.6f);
+    }
+}
+
+void Game::kill_ent(int idx, int perfect_now) {
+    Game *g = this;
+    Ent *e = &g->ents[idx];
+    int kind = e->kind;
+    float ex = e->px, ey = e->py, ez = e->pz;
+    e->alive = 0;
+    g->kills++;
+    g->chain++;
+    if (g->chain > g->chain_best) g->chain_best = g->chain;
+    /* litres from the original's kill handler f_o:
+       min(kills, 20) * (kind == 3 ? 14 : kind == 2 ? 8 : 5) * (size + 1), +size*40+40 on a boss */
+    float mult = kind == 3 ? 14.0f : (kind == 2 ? 8.0f : 5.0f);
+    float litres = (g->kills < 20 ? (float)g->kills : 20.0f) * mult * (g->size + 1.0f);
+    g->spill_litres += litres;
+    if (kind >= 4) g->spill_litres += g->size * 40.0f + 40.0f;
+    if (kind >= 4) {
+        g->push_event(3, 0.0f);
+        g->spill_burst(ex, ey, ez, 22, rgb(255, 120, 90), 5.0f);
+        g->shake = g->shake > 0.7f ? g->shake : 0.7f;
+        g->pool_spill(ex, ez, 2.2f, SPILL_RADIUS * 1.6f);
+        if (kind == 4) {
+            /* one spine segment breaks: the boss's health is the segments left */
+            int left = 0;
+            for (int i = 0; i < MAX_ENT; i++) if (g->ents[i].alive && g->ents[i].kind == 4) left++;
+            g->boss_hp = (float)left;
+            if (left == 0) g->boss_die(4);
+        } else {
+            g->boss_hp = 0.0f;
+            g->boss_die(kind);
+        }
+        return;
+    }
+    g->push_event(2, (float)g->chain);
+    g->spill_burst(ex, ey, ez, 8, rgb(255, 50, 60), 3.2f);
+    g->pool_spill(ex, ez, 0.30f + (perfect_now ? 0.14f : 0.0f), SPILL_RADIUS);
+    g->add_orb(ex, ey + 0.3f, ez, kind == 2 ? 10.0f : 6.0f);
+    if (kind == 2) g->add_orb(ex, ey + 0.3f, ez, 6.0f);
+    if (g->stage == 4) {
+        g->surge += 0.045f;
+        if (g->surge > 1.0f) g->surge = 1.0f;
+    }
+    g->shake = g->shake > 0.22f ? g->shake : 0.22f;
+}
+
+void Game::boss_die(int kind) {
+    Game *g = this;
+    g->boss_alive = 0;
+    g->boss_hp = 0.0f;
+    g->spill_litres += 1000.0f;
+    g->vol += 40.0f;
+    if (g->vol > 100.0f) g->vol = 100.0f;
+    g->pool_spill(0.0f, 0.0f, 6.0f, 3.2f);
+    g->push_event(3, 1.0f);
+    g->shake = 1.6f;
+    g->flash = 0.2f;
+    for (int i = 0; i < MAX_ENT; i++) {
+        Ent *e = &g->ents[i];
+        if (!e->alive) continue;
+        if (e->kind >= 1 && e->kind <= 3) {
+            g->spill_burst(e->px, e->py, e->pz, 4, rgb(255, 90, 90), 3.0f);
+            e->alive = 0;
+        }
+    }
+    if (kind == 6) {
+        g->state = 3;
+        g->state_t = 0.0f;
+        g->set_card("YOU ARE THE FLOOD", 5.2f);
+        g->set_tip("", 0.01f);
+        g->push_event(9, 0.0f);
+    }
+}
+
+void Game::step(float dt, Input inp) {
+    Game *g = this;
+    g->tick += 1;
+    g->time += dt;
+    if (g->card_t > 0.0f) g->card_t -= dt;
+    if (g->tip_t > 0.0f) g->tip_t -= dt;
+    g->flash *= expf(-6.0f * dt);
+    g->shake += (0.0f - g->shake) * fminf(1.0f, dt * 5.0f);
+    if (g->hurt_cd > 0.0f) g->hurt_cd -= dt;
+
+    /* beat clock: the ring closes once per beat */
+    g->beat_phase += dt * 0.016667f * g->beat_period;
+    if (g->beat_phase >= 1.0f) {
+        g->beat_phase -= 1.0f;
+        g->beat_idx++;
+        g->beat_pulse = 1;
+        g->push_event(5, 0.0f);
+        if (g->stage == 6 && g->boss_alive && g->boss_hp < 4.0f && g->state == 1 && (g->beat_idx % 6) == 0) {
+            /* the heart sends a shock ring every 6 beats */
+            for (int i = 0; i < MAX_RINGS; i++) {
+                if (!g->rings[i].alive) {
+                    g->rings[i].alive = 1;
+                    g->rings[i].px = 0.0f;
+                    g->rings[i].pz = 0.0f;
+                    g->rings[i].r = 0.6f;
+                    g->rings[i].life = 2.0f;
+                    g->rings[i].maxlife = 2.0f;
+                    break;
+                }
+            }
+            g->push_event(10, 0.0f);
+            g->shake = g->shake > 0.6f ? g->shake : 0.6f;
+        }
+    }
+
+    /* ---------------- pulling / releasing (slingshot) ---------------- */
+    if (g->state == 1) {
+        if (inp.held) {
+            float m = sqrtf(inp.ax * inp.ax + inp.az * inp.az);
+            if (m > 0.08f) {
+                g->pull = m > 1.0f ? 1.0f : m;
+                g->aimx = inp.ax / m;
+                g->aimz = inp.az / m;
+                g->hold_t += dt;
+                if (g->hold_t >= 0.05f && g->hold_t - dt < 0.05f && g->surge >= 1.0f && !g->flying)
+                    g->push_event(14, 0.0f);
+            }
+        }
+        if (inp.released) {
+            if (g->pull > 0.12f && !g->flying) {
+                int perf = g->is_perfect_now();
+                if (g->pull > 0.9f && g->surge >= 1.0f) g->trigger_tsunami();
+                else g->launch(perf);
+            }
+            g->pull = 0.0f;
+            g->hold_t = 0.0f;
+        }
+        if (g->flying) {
+            g->pull = 0.0f;
+            g->hold_t = 0.0f;
+        }
+    }
+
+    /* ---------------- flight: substeps like the original ---------------- */
+    if (g->flying && g->state == 1) {
+        if (g->tsunami_t > 0.0f) {
+            /* the tsunami: a huge wave sweeping the arena along the release line */
+            g->tsunami_t -= dt;
+            float move = dt * 21.0f;
+            g->px += g->ts_dx * move;
+            g->pz += g->ts_dz * move;
+            float dxs = g->px - g->ts_x, dzs = g->pz - g->ts_z;
+            for (int i = 0; i < MAX_ENT; i++) {
+                Ent *e = &g->ents[i];
+                if (!e->alive) continue;
+                float rx = e->px - g->ts_x, rz = e->pz - g->ts_z;
+                float along = rx * g->ts_dx + rz * g->ts_dz;
+                float side = fabsf(rx * g->ts_dz - rz * g->ts_dx);
+                if (along > -4.5f && along < 13.0f && side < 8.0f) g->damage_entity(i, 3, 1);
+            }
+            g->pool_spill(g->px, g->pz, 0.9f, 2.4f);
+            g->spill_burst(g->px, g->py + 0.6f, g->pz, 6, rgb(255, 80, 80), 4.0f);
+            if (g->tsunami_t <= 0.0f || (dxs * dxs + dzs * dzs) > 260.0f) {
+                g->tsunami_t = 0.0f;
+                g->flying = 0;
+                g->flight = 0.0f;
+            }
+        } else {
+            float remaining = g->flight;
+            int guard = 0;
+            while (remaining > 0.0f && guard < 64 && g->state == 1) {
+                float st = remaining < 0.28f ? remaining : 0.28f;
+                float nx = g->px + g->aimx * st;
+                float nz = g->pz + g->aimz * st;
+                float rr = sqrtf(nx * nx + nz * nz);
+                if (rr > 13.5f) {
+                    float k = 13.5f / rr;
+                    nx *= k;
+                    nz *= k;
+                    remaining = 0.0f;
+                }
+                g->px = nx;
+                g->pz = nz;
+                remaining -= st;
+                guard++;
+                g->fly_t += st;
+                float surf = base_h(g->px, g->pz) + g->pool_at(g->px, g->pz) * POOL_VIS;
+                if (surf < g->py - 0.05f) g->py += (surf - g->py) * 0.35f;
+                /* strike radius: body + perfect bonus + size */
+                float sz_bonus = g->size < 1.2f ? g->size : 1.2f;
+                float strike = g->body + 0.18f + (float)g->perfect * 0.35f + sz_bonus * 0.75f;
+                for (int i = 0; i < MAX_ENT; i++) {
+                    Ent *e = &g->ents[i];
+                    if (!e->alive) continue;
+                    if (e->last_hit == g->hit_serial) continue;   /* one strike per body per flight */
+                    float dx = e->px - g->px, dy = e->py - g->py, dz = e->pz - g->pz;
+                    float dist = sqrtf(dx * dx + dy * dy + dz * dz);
+                    if (dist < strike + e->radius * 0.8f) {
+                        e->last_hit = g->hit_serial;
+                        g->damage_entity(i, 1 + g->perfect, g->perfect);
+                    }
+                }
+                for (int i = 0; i < MAX_SHOTS; i++) {
+                    Shot *s = &g->shots[i];
+                    if (!s->alive) continue;
+                    float dx = s->px - g->px, dy = s->py - g->py, dz = s->pz - g->pz;
+                    if (dx * dx + dy * dy + dz * dz < (strike + s->r) * (strike + s->r)) s->alive = 0;
+                }
+            }
+            g->flight = 0.0f;
+            g->flying = 0;
+            g->perfect = 0;
+            g->slide_x = g->aimx * 5.0f;
+            g->slide_z = g->aimz * 5.0f;
+            g->spill_burst(g->px, g->py + 0.2f, g->pz, 5, rgb(255, 70, 70), 2.0f);
+            float surf = base_h(g->px, g->pz) + g->pool_at(g->px, g->pz) * POOL_VIS;
+            if (g->py > surf) g->py = surf;
+        }
+    } else if (g->state == 1) {
+        /* talk slide after landing */
+        if (g->slide_x != 0.0f || g->slide_z != 0.0f) {
+            g->px += g->slide_x * dt;
+            g->pz += g->slide_z * dt;
+            float k = expf(-3.2f * dt);
+            g->slide_x *= k;
+            g->slide_z *= k;
+            if (fabsf(g->slide_x) < 0.05f && fabsf(g->slide_z) < 0.05f) { g->slide_x = 0.0f; g->slide_z = 0.0f; }
+        }
+    }
+    if (g->state == 1) {
+        float rr = sqrtf(g->px * g->px + g->pz * g->pz);
+        if (rr > 13.4f) {
+            float k = 13.4f / rr;
+            g->px *= k;
+            g->pz *= k;
+        }
+    }
+
+    /* ---------------- body size (grows with the spilled blood) ---------------- */
+    {
+        float sz_target = g->spill_litres / 3000.0f;
+        if (sz_target > 1.2f) sz_target = 1.2f;
+        g->size += (sz_target - g->size) * fminf(1.0f, dt * 3.0f);
+        float body_target = (g->size * 0.55f + 1.0f) * (sqrtf(g->vol > 0.0f ? g->vol : 0.0f) * 0.042f + 0.3f) * (1.0f - g->dry);
+        if (body_target < 0.35f) body_target = 0.35f;
+        g->body += (body_target - g->body) * fminf(1.0f, dt * 7.0f);
+    }
+
+    /* ---------------- drying out ---------------- */
+    if (g->state == 1) {
+        float dry_rate = 1.5f + 0.12f * (float)g->stage;
+        g->vol -= dry_rate * dt;
+        if (g->vol <= 0.0f) {
+            g->vol = 0.0f;
+            g->state = 2;
+            g->state_t = 0.0f;
+            g->card_t = 0.0f;
+            g->push_event(8, 0.0f);
+        }
+    } else if (g->state == 2) {
+        g->dry += dt * 0.45f;
+        if (g->dry > 1.0f) g->dry = 1.0f;
+        g->state_t += dt;
+    } else if (g->state == 3) {
+        g->state_t += dt;
+    }
+
+    /* ---------------- entity updates ---------------- */
+    for (int i = 0; i < MAX_ENT; i++) {
+        Ent *e = &g->ents[i];
+        if (!e->alive) continue;
+        if (e->flash > 0.0f) { e->flash -= dt * 5.0f; if (e->flash < 0.0f) e->flash = 0.0f; }
+        float ground = base_h(e->px, e->pz) + g->pool_at(e->px, e->pz) * POOL_VIS;
+        if (e->kind >= 1 && e->kind <= 3) {
+            /* mobs drift toward the drop and bob */
+            e->timer += dt;
+            float dx = g->px - e->px, dz = g->pz - e->pz;
+            float d = sqrtf(dx * dx + dz * dz);
+            if (d > 0.01f) {
+                float sp = e->anchor * (g->state == 1 ? 1.0f : 0.3f);
+                e->vx += (dx / d * sp - e->vx) * fminf(1.0f, dt * 1.5f);
+                e->vz += (dz / d * sp - e->vz) * fminf(1.0f, dt * 1.5f);
+            }
+            e->px += e->vx * dt;
+            e->pz += e->vz * dt;
+            float rr = sqrtf(e->px * e->px + e->pz * e->pz);
+            if (rr > 13.2f) {
+                float k = 13.2f / rr;
+                e->px *= k;
+                e->pz *= k;
+            }
+            e->py = ground + e->radius + 0.55f + 0.22f * sinf(e->timer * 2.4f + e->anchor * 5.0f);
+            if (g->state == 1 && !g->flying && g->tsunami_t <= 0.0f) {
+                float pdx = e->px - g->px, pdy = e->py - g->py, pdz = e->pz - g->pz;
+                if (pdx * pdx + pdy * pdy + pdz * pdz < (e->radius + g->body) * (e->radius + g->body) * 0.6f && e->hit_cd <= 0.0f) {
+                    e->hit_cd = 1.0f;
+                    g->hurt_player(2.0f);
+                    g->slide_x = -pdx * 2.0f;
+                    g->slide_z = -pdz * 2.0f;
+                }
+            }
+            if (e->hit_cd > 0.0f) e->hit_cd -= dt;
+        } else if (e->kind == 4) {
+            /* the spine: head leads, segments follow */
+            e->anchor += 0.0f;
+            if (e->link == 0) {
+                float t = g->time;
+                e->px = 6.4f * cosf(t * 0.55f);
+                e->pz = -1.0f + 6.4f * sinf(t * 0.55f) * 0.8f;
+                e->py = ground + 2.4f + 0.9f * sinf(t * 0.9f);
+            }
+        } else if (e->kind == 5) {
+            /* the needle: rises and drinks from the flood */
+            e->timer += dt;
+            float swirl = 0.15f * sinf(g->time * 0.7f);
+            e->px = swirl * 3.0f;
+            e->pz = -2.0f + swirl * 2.0f;
+            e->py = ground;
+            e->angle = 4.6f + 1.1f * sinf(e->timer * 1.3f);
+            e->anchor = 0.6f + 0.4f * sinf(e->timer * 1.3f + 1.2f);
+        } else if (e->kind == 6) {
+            /* the heart: pulses with the beat */
+            float beat_boost = 1.0f + 0.12f * (float)g->beat_pulse * (1.0f - g->beat_phase);
+            e->py = ground + 2.3f + 0.22f * sinf(g->time * 2.1f) * beat_boost;
+            e->angle = beat_boost;
+        }
+    }
+    /* spine chain follow (after the head is placed) */
+    {
+        int head = -1;
+        for (int i = 0; i < MAX_ENT; i++) {
+            if (!g->ents[i].alive || g->ents[i].kind != 4) continue;
+            head = i;
+            break;
+        }
+        int spine_alive = 0;
+        for (int i = 0; i < MAX_ENT; i++) if (g->ents[i].alive && g->ents[i].kind == 4) spine_alive++;
+        if (head >= 0 && spine_alive > 0) {
+            float hx = g->ents[head].px, hy = g->ents[head].py, hz = g->ents[head].pz;
+            float px_prev = hx, py_prev = hy, pz_prev = hz;
+            int count = 0;
+            for (int i = 0; i < MAX_ENT; i++) {
+                Ent *e = &g->ents[i];
+                if (!e->alive || e->kind != 4 || i == head) continue;
+                count++;
+                float dx = e->px - px_prev, dy = e->py - py_prev, dz = e->pz - pz_prev;
+                float d = sqrtf(dx * dx + dy * dy + dz * dz);
+                float want = 0.58f;
+                float wave = 0.10f * sinf(g->time * 3.0f + (float)count * 0.6f);
+                float k = (d > 0.01f) ? (want / d) : 0.0f;
+                e->px = px_prev + dx * k + sinf(g->time * 1.7f + (float)count * 0.35f) * wave * 0.4f;
+                e->py = py_prev + dy * k;
+                e->pz = pz_prev + dz * k;
+                e->radius = 0.42f;
+                px_prev = e->px; py_prev = e->py; pz_prev = e->pz;
+            }
+            if (fx_sq(g->px - hx) + fx_sq(g->pz - hz) < 1.3f && !g->flying && g->state == 1) {
+                if (g->hurt_cd <= 0.0f) g->hurt_player(3.0f);
+            }
+        }
+    }
+
+    /* ---------------- boss attacks ---------------- */
+    if (g->state == 1) {
+        if (g->boss_kind == 5 && g->boss_alive && g->count_kind(5) > 0) {
+            for (int i = 0; i < MAX_ENT; i++) {
+                Ent *e = &g->ents[i];
+                if (!e->alive || e->kind != 5) continue;
+                if (e->vx <= 0.0f) {
+                    /* shoot every ~1.05 s: 3 aimed needles, every third volley a ring */
+                    e->vx = 1.05f;
+                    e->spawned_by++;
+                }
+                e->vx -= dt;
+                if (e->vx <= 0.0f) {
+                    float dx = g->px - e->px, dz = g->pz - e->pz;
+                    float dl = sqrtf(dx * dx + dz * dz);
+                    if (dl < 0.01f) dl = 0.01f;
+                    float base_ang = atan2f(dz, dx);
+                    float ey = e->py + e->angle * 0.45f;
+                    int ring = (e->spawned_by % 3) == 0;
+                    int n = ring ? 10 : 3;
+                    for (int k = 0; k < n; k++) {
+                        float a = ring ? base_ang + (float)k * (TAU / 10.0f) + g->time : base_ang + ((float)k - 1.0f) * 0.18f;
+                        for (int s = 0; s < MAX_SHOTS; s++) {
+                            if (g->shots[s].alive) continue;
+                            Shot *sh = &g->shots[s];
+                            sh->alive = 1;
+                            sh->kind = ring ? 1 : 0;
+                            sh->px = e->px; sh->py = ey; sh->pz = e->pz;
+                            float sp = ring ? 5.0f : 7.5f;
+                            sh->vx = cosf(a) * sp; sh->vz = sinf(a) * sp;
+                            sh->vy = (g->py + 0.4f - ey) / (dl > 1.0f ? dl : 1.0f) * sp * 0.5f;
+                            sh->r = 0.24f; sh->life = 4.0f; sh->dmg = 4.0f;
+                            break;
+                        }
+                    }
+                    g->push_event(2, 0.7f);
+                    e->flash = 0.8f;
+                    e->angle = 3.8f;
+                }
+            }
+        } else if (g->boss_kind == 6 && g->boss_alive && g->count_kind(6) > 0) {
+            for (int i = 0; i < MAX_ENT; i++) {
+                Ent *e = &g->ents[i];
+                if (!e->alive || e->kind != 6) continue;
+                e->vx -= dt;
+                if (e->vx <= 0.0f) {
+                    e->vx = 1.35f;
+                    for (int k = 0; k < 2; k++) {
+                        float a = g->time * 1.7f + (float)k * PI;
+                        for (int s = 0; s < MAX_SHOTS; s++) {
+                            if (g->shots[s].alive) continue;
+                            Shot *sh = &g->shots[s];
+                            sh->alive = 1;
+                            sh->kind = 2;
+                            sh->px = e->px + cosf(a) * 1.2f; sh->py = e->py; sh->pz = e->pz + sinf(a) * 1.2f;
+                            float dx = g->px - sh->px, dz = g->pz - sh->pz;
+                            float dl = sqrtf(dx * dx + dz * dz);
+                            if (dl < 0.01f) dl = 0.01f;
+                            sh->vx = dx / dl * 4.6f; sh->vz = dz / dl * 4.6f;
+                            sh->vy = (g->py + 0.3f - sh->py) / dl * 4.6f * 0.6f;
+                            sh->r = 0.26f; sh->life = 5.0f; sh->dmg = 4.0f;
+                            break;
+                        }
+                    }
+                    g->push_event(2, 0.9f);
+                    e->flash = 0.7f;
+                }
+            }
+        }
+    }
+
+    /* shock rings expand and hurt on contact */
+    for (int i = 0; i < MAX_RINGS; i++) {
+        ShockRing *r = &g->rings[i];
+        if (!r->alive) continue;
+        r->life -= dt;
+        r->r += dt * 7.5f;
+        if (r->life <= 0.0f || r->r > 14.0f) { r->alive = 0; continue; }
+        if (g->state == 1) {
+            float d = sqrtf(g->px * g->px + g->pz * g->pz);
+            if (fabsf(d - r->r) < 0.45f && g->hurt_cd <= 0.0f) g->hurt_player(5.0f);
+        }
+    }
+
+    /* ---------------- shots ---------------- */
+    for (int i = 0; i < MAX_SHOTS; i++) {
+        Shot *s = &g->shots[i];
+        if (!s->alive) continue;
+        s->life -= dt;
+        if (s->life <= 0.0f) { s->alive = 0; continue; }
+        s->px += s->vx * dt;
+        s->py += s->vy * dt;
+        s->pz += s->vz * dt;
+        float rr = sqrtf(s->px * s->px + s->pz * s->pz);
+        if (rr > 14.2f) { s->alive = 0; continue; }
+        float surf = base_h(s->px, s->pz) + g->pool_at(s->px, s->pz) * POOL_VIS;
+        if (s->py < surf - 0.1f) {
+            s->alive = 0;
+            g->spill_burst(s->px, surf + 0.1f, s->pz, 3, rgb(255, 110, 110), 2.0f);
+            continue;
+        }
+        if (g->state == 1 && g->vol > 0.0f) {
+            float dx = s->px - g->px, dy = s->py - g->py, dz = s->pz - g->pz;
+            float rad = g->body + s->r + 0.1f;
+            if (dx * dx + dy * dy + dz * dz < rad * rad) {
+                s->alive = 0;
+                g->hurt_player(s->dmg);
+                g->slide_x = s->vx * 0.6f;
+                g->slide_z = s->vz * 0.6f;
+            }
+        }
+    }
+
+    /* ---------------- blood orbs (kills give blood back) ---------------- */
+    for (int i = 0; i < MAX_ORBS; i++) {
+        Orb *o = &g->orbs[i];
+        if (!o->alive) continue;
+        o->life -= dt;
+        if (o->life <= 0.0f) { o->alive = 0; continue; }
+        float dx = g->px - o->px, dy = (g->py + 0.1f) - o->py, dz = g->pz - o->pz;
+        float d = sqrtf(dx * dx + dy * dy + dz * dz);
+        if (g->state == 1) {
+            /* the blood you spilled comes back to you: orbs home in from anywhere */
+            float hz = 9.0f + d * 7.0f;
+            if (d > 0.01f) {
+                o->vx += dx / d * hz * dt * 4.0f;
+                o->vy += dy / d * hz * dt * 4.0f;
+                o->vz += dz / d * hz * dt * 4.0f;
+            }
+        } else {
+            o->vy -= 9.0f * dt;
+        }
+        o->px += o->vx * dt;
+        o->py += o->vy * dt;
+        o->pz += o->vz * dt;
+        float surf = base_h(o->px, o->pz) + g->pool_at(o->px, o->pz) * POOL_VIS;
+        if (o->py < surf + 0.12f) {
+            o->py = surf + 0.12f;
+            o->vy = -o->vy * 0.35f;
+        }
+        if (g->state == 1 && d < g->body + 0.45f) {
+            o->alive = 0;
+            g->vol += o->val;
+            if (g->vol > 100.0f) g->vol = 100.0f;
+            g->push_event(2, 0.2f);
+            g->spill_burst(o->px, o->py, o->pz, 3, rgb(255, 80, 80), 1.6f);
+        }
+    }
+
+    /* ---------------- particles ---------------- */
+    for (int i = 0; i < MAX_PART; i++) {
+        Part *pt = &g->parts[i];
+        if (pt->life <= 0.0f) continue;
+        pt->life -= dt;
+        pt->px += pt->vx * dt;
+        pt->py += pt->vy * dt;
+        pt->pz += pt->vz * dt;
+        pt->vy -= 12.0f * dt;
+        float surf = base_h(pt->px, pt->pz) + g->pool_at(pt->px, pt->pz) * POOL_VIS;
+        if (pt->py < surf + 0.02f) {
+            pt->py = surf + 0.02f;
+            pt->vy = -pt->vy * 0.3f;
+        }
+    }
+
+    /* ---------------- flood: spill, merge, level ---------------- */
+    g->pool_step(dt);
+
+    /* ---------------- float on the flood surface ---------------- */
+    if (g->state == 1) {
+        float surf = base_h(g->px, g->pz) + g->pool_at(g->px, g->pz) * POOL_VIS + g->body * 0.62f;
+        if (g->flying) {
+            /* keep the drop near the surface while flying */
+            g->py += (surf - g->py) * fminf(1.0f, dt * 8.0f);
+        } else {
+            g->py += (surf - g->py) * fminf(1.0f, dt * 12.0f);
+        }
+        g->py = g->py < base_h(g->px, g->pz) + 0.3f ? base_h(g->px, g->pz) + 0.3f : g->py;
+    }
+
+    /* ---------------- stage flow ---------------- */
+    if (g->state == 1) {
+        int boss_stage = (g->stage == 3 || g->stage == 5 || g->stage == 6) ? 1 : 0;
+        int live = g->alive_mobs();
+        if (boss_stage) live += (g->boss_alive ? 1 : 0);
+        if (g->spawns_left > 0) {
+            g->spawn_timer -= dt;
+            if (g->spawn_timer <= 0.0f) {
+                if (g->stage == 3) {
+                    g->spawns_left = 0;      /* spine already spawned */
+                } else if (g->stage == 5 || g->stage == 6) {
+                    g->spawns_left = 0;
+                } else if (live < STAGE_ALIVE[g->stage]) {
+                    int kind = 1 + (int)(g->rnd() % 3u);
+                    if (g->stage == 0 && kind == 2) kind = 1;
+                    if (g->stage == 1 && kind == 3) kind = 2;
+                    g->spawn_mob(kind);
+                    g->spawns_left--;
+                    g->spawn_timer = (g->frnd() * 0.6f + 0.7f) * STAGE_INTV[g->stage] / (1.0f + 0.25f * (float)g->beat_idx * 0.0f);
+                } else {
+                    g->spawn_timer = 0.25f;
+                }
+            }
+        } else {
+            if (live == 0) {
+                g->stage_done_t += dt;
+                if (g->stage_done_t > 2.0f) {
+                    if (g->stage < 6) g->enter_stage(g->stage + 1);
+                }
+            } else {
+                g->stage_done_t = 0.0f;
+            }
+        }
+    }
+
+    /* camera focus smoothing */
+    {
+        float k = fminf(1.0f, dt * 5.0f);
+        g->cam_x += (g->px * 0.72f - g->cam_x) * k;
+        g->cam_z += (g->pz * 0.72f - g->cam_z) * k;
+        g->cam_y += (0.6f + g->py * 0.35f - g->cam_y) * k;
+    }
+}
+
+Input Game::bot_input(void) {
+    Game *g = this;
+    Input inp;
+    memset(&inp, 0, sizeof(inp));
+    if (g->state != 1) return inp;
+    /* find a target: live boss first, else the nearest mob, else the heart/spine centre */
+    float tx = 0.0f, ty = 1.5f, tz = -4.0f;
+    int found = 0;
+    float best = 1e9f;
+    for (int i = 0; i < MAX_ENT; i++) {
+        Ent *e = &g->ents[i];
+        if (!e->alive) continue;
+        float dx = e->px - g->px, dz = e->pz - g->pz;
+        float d = dx * dx + dz * dz;
+        float score = d;
+        if (e->kind >= 4) score -= 400.0f;
+        if (score < best) {
+            best = score;
+            tx = e->px; ty = e->py; tz = e->pz;
+            found = 1;
+        }
+    }
+    if (!found) {
+        inp.held = 0;
+        inp.released = 0;
+        return inp;
+    }
+    float dx = tx - g->px, dz = tz - g->pz;
+    float d = sqrtf(dx * dx + dz * dz);
+    if (d < 0.01f) d = 0.01f;
+    float ux = dx / d, uz = dz / d;
+
+    if (g->flying) {
+        inp.held = 0;
+        inp.released = 0;
+        return inp;
+    }
+    float need = (d - 2.4f) / 6.4f;
+    if (need < 0.35f) need = 0.35f;
+    if (need > 1.0f) need = 1.0f;
+    if (g->stage == 4 && g->surge >= 1.0f) need = 1.0f;
+    float grow = 0.45f + 1.6f * (g->hold_t + 1.0f / 60.0f);
+    float cur = grow < need ? grow : need;
+    int ready = cur >= need * 0.99f;
+    inp.held = 1;
+    inp.ax = ux * cur;
+    inp.az = uz * cur;
+    /* release as the heartbeat ring touches the drop */
+    if (ready && g->is_perfect_now() && g->beat_phase > 0.5f) {
+        inp.held = 0;
+        inp.released = 1;
+    }
+    return inp;
+}
+
+void Game::drop(void) {
+    /* no owned heap state in the core; the framebuffer and stage own theirs */
+}
+
+/* ------------------------------------------------------------------ */
+/* rendering                                                           */
+/* ------------------------------------------------------------------ */
+
+static void cam_lookat(Cam *c, V3 eye, V3 target, V3 up) {
+    c->eye = eye;
+    c->fwd = vnorm(vsub(target, eye));
+    c->right = vnorm(vcross(c->fwd, up));
+    c->up = vcross(c->right, c->fwd);
+}
+
+/* vertex height + colour of the arena floor / blood surface, shaded from the
+   real heightfield gradient so the flood reads as liquid, not a flat decal */
+static float surf_h(const Game *g, float wx, float wz) {
+    return base_h(wx, wz) + g->pool_at(wx, wz) * POOL_VIS;
+}
+static uint32_t surface_color(const Game *g, float wx, float wz, float depth, float time, float *out_y) {
+    float e = 0.42f;
+    float c0 = surf_h(g, wx, wz);
+    float hx1 = surf_h(g, wx + e, wz), hx0 = surf_h(g, wx - e, wz);
+    float hz1 = surf_h(g, wx, wz + e), hz0 = surf_h(g, wx, wz - e);
+    V3 n = vnorm(V(-(hx1 - hx0) / (2.0f * e), 1.0f, -(hz1 - hz0) / (2.0f * e)));
+    if (out_y != NULL) *out_y = c0;
+    float l = lambert(n);
+    if (depth < 0.012f) {
+        int ix = (int)floorf(wx * 1.1f), iz = (int)floorf(wz * 1.1f);
+        uint32_t hsh = (uint32_t)(ix * 73856093) ^ (uint32_t)(iz * 19349663);
+        int nn = (int)((hsh >> 7) & 15) - 7;
+        uint32_t rock = rgb(74 + nn, 58 + nn, 64 + nn);
+        return shade(rock, 0.46f + 0.8f * l);
+    }
+    float t = depth / 0.9f;
+    if (t > 1.0f) t = 1.0f;
+    uint32_t col = mixc(rgb(178, 18, 26), rgb(84, 4, 10), t);
+    float light = 0.34f + 0.78f * l;
+    uint32_t c2 = shade(col, light);
+    if (l > 0.93f) c2 = mixc(c2, rgb(255, 210, 200), (l - 0.93f) * 2.2f);
+    if (depth < 0.10f) c2 = mixc(c2, rgb(236, 150, 140), (0.10f - depth) / 0.10f * 0.45f);
+    return c2;
+}
+
+void Game::render_world(Framebuffer *fb, Cam *c) {
+    Game *g = this;
+    /* background: dark blood haze */
+    for (int y_ = 0; y_ < H; y_++) {
+        float t = (float)y_ / (float)H;
+        uint32_t bg = mixc(rgb(7, 3, 5), rgb(40, 6, 10), t);
+        uint32_t *row = fb->px + (size_t)y_ * (size_t)W;
+        for (int x_ = 0; x_ < W; x_++) row[x_] = bg;
+    }
+    memset(g_zbuf, 0, sizeof(g_zbuf));
+
+    /* outer wall */
+    {
+        const int NS = 40;
+        const float zs[4] = { 0.0f, 1.6f, 3.6f, 6.4f };
+        for (int i = 0; i < NS; i++) {
+            float a0 = (float)i * TAU / (float)NS, a1 = (float)(i + 1) * TAU / (float)NS;
+            float c0 = cosf(a0), s0 = sinf(a0), c1 = cosf(a1), s1 = sinf(a1);
+            V3 nn = V(-cosf((a0 + a1) * 0.5f), 0.0f, -sinf((a0 + a1) * 0.5f));
+            for (int j = 0; j < 3; j++) {
+                float za = zs[j], zb = zs[j + 1];
+                int n = ((i * 7 + j * 13) & 7) - 3;
+                uint32_t col = shade(rgb(62 + n, 40 + n, 48 + n), 0.48f + 0.72f * lambert(nn));
+                if (za < g->pool_max * 0.6f) col = mixc(col, rgb(90, 8, 14), 0.4f);
+                V3 p0 = V(c0 * ARENA_R, za, s0 * ARENA_R);
+                V3 p1 = V(c1 * ARENA_R, za, s1 * ARENA_R);
+                V3 p2 = V(c1 * ARENA_R, zb, s1 * ARENA_R);
+                V3 p3 = V(c0 * ARENA_R, zb, s0 * ARENA_R);
+                cam_quad(c, p0, p1, p2, p3, col, col, col, col);
+            }
+        }
+    }
+
+    /* floor + live blood surface (one heightfield mesh) */
+    {
+        const int N = 36;
+        float step = POOL_EXT / (float)N;
+        V3 v[4];
+        uint32_t col[4];
+        for (int iz = 0; iz < N; iz++) {
+            for (int ix = 0; ix < N; ix++) {
+                float x0 = -POOL_EXT * 0.5f + (float)ix * step;
+                float z0 = -POOL_EXT * 0.5f + (float)iz * step;
+                float x1 = x0 + step, z1 = z0 + step;
+                float cx = (x0 + x1) * 0.5f, cz = (z0 + z1) * 0.5f;
+                if (cx * cx + cz * cz > (ARENA_R - 0.05f) * (ARENA_R - 0.05f)) continue;
+                float d[4];
+                float wx_[4], wz_[4];
+                wx_[0] = x0; wz_[0] = z0; wx_[1] = x1; wz_[1] = z0; wx_[2] = x1; wz_[2] = z1; wx_[3] = x0; wz_[3] = z1;
+                for (int k = 0; k < 4; k++) {
+                    d[k] = g->pool_at(wx_[k], wz_[k]);
+                    float vy = 0.0f;
+                    col[k] = surface_color(g, wx_[k], wz_[k], d[k], g->time, &vy);
+                    float wave = d[k] > 0.02f ? 0.030f * sinf(wx_[k] * 2.2f + g->time * 1.9f) + 0.026f * sinf(wz_[k] * 2.6f - g->time * 2.3f) : 0.0f;
+                    v[k] = V(wx_[k], vy + wave, wz_[k]);
+                }
+                cam_quad(c, v[0], v[1], v[2], v[3], col[0], col[1], col[2], col[3]);
+            }
+        }
+    }
+
+    /* shock rings (expanding) drawn on the surface */
+    for (int i = 0; i < MAX_RINGS; i++) {
+        ShockRing *r = &g->rings[i];
+        if (!r->alive) continue;
+        uint32_t rc = rgb(255, 90, 80);
+        int segs = 40;
+        for (int k = 0; k < segs; k++) {
+            float a0 = (float)k * TAU / (float)segs, a1 = (float)(k + 1) * TAU / (float)segs;
+            float x0 = cosf(a0) * r->r, z0 = sinf(a0) * r->r;
+            float x1 = cosf(a1) * r->r, z1 = sinf(a1) * r->r;
+            V3 p0 = V(x0, base_h(x0, z0) + g->pool_at(x0, z0) * POOL_VIS + 0.12f, z0);
+            V3 p1 = V(x1, base_h(x1, z1) + g->pool_at(x1, z1) * POOL_VIS + 0.12f, z1);
+            draw_seg(c, p0, p1, rc);
+            draw_seg(c, V(p0.x, p0.y + 0.12f, p0.z), V(p1.x, p1.y + 0.12f, p1.z), mixc(rc, rgb(255, 255, 255), 0.4f));
+        }
+    }
+
+    /* the drop: a glowing sphere of blood + beat ring + pull/aim indicator */
+    {
+        float bob = 0.06f * sinf(g->time * 3.0f);
+        V3 dp = V(g->px, g->py + bob, g->pz);
+        float rad = g->body * (g->tsunami_t > 0.0f ? 2.6f : 1.0f);
+        uint32_t dc = g->state == 2 ? rgb(96, 52, 52) : rgb(246, 26, 44);
+        octa(c, dp, rad, dc, 0.10f + (g->perfect ? 0.3f : 0.0f));
+        octa(c, dp, rad * 0.58f, mixc(dc, rgb(255, 226, 214), 0.78f), 0.35f);
+        if (g->perfect && g->flying) octa(c, dp, rad * 1.25f, rgb(255, 220, 200), 0.35f);
+
+        /* heartbeat beat ring: closes from 2.7 to 0.95 over the beat */
+        if (g->state == 1) {
+            float bP = g->beat_phase;
+            float br = 2.7f + (0.95f - 2.7f) * bP;
+            float pulse = 1.0f - bP;
+            uint32_t rc = mixc(rgb(255, 70, 56), rgb(255, 240, 220), 0.25f + 0.75f * bP * bP);
+            int segs = 40;
+            for (int k = 0; k < segs; k++) {
+                if ((k & 1) == 0) continue;
+                float a0 = (float)k * TAU / (float)segs, a1 = (float)(k + 1) * TAU / (float)segs;
+                V3 p0 = V(g->px + cosf(a0) * br, 0.9f + 0.14f * pulse, g->pz + sinf(a0) * br);
+                V3 p1 = V(g->px + cosf(a1) * br, 0.9f + 0.14f * pulse, g->pz + sinf(a1) * br);
+                draw_seg(c, p0, p1, rc);
+                V3 q0 = V(p0.x, p0.y - 0.16f, p0.z), q1 = V(p1.x, p1.y - 0.16f, p1.z);
+                draw_seg(c, q0, q1, shade(rc, 0.55f));
+            }
+            if (g->pull > 0.08f && !g->flying) {
+                /* slingshot line + landing reticle */
+                int perf = g->is_perfect_now();
+                float len = 2.4f + 6.4f * g->pull;
+                V3 lp = V(g->px - g->aimx * (0.9f + 1.2f * g->pull), g->py + 0.2f, g->pz - g->aimz * (0.9f + 1.2f * g->pull));
+                uint32_t lc = perf ? rgb(255, 246, 225) : rgb(255, 84, 84);
+                draw_seg(c, dp, lp, lc);
+                draw_seg(c, dp, V(g->px + g->aimx * len, g->py + 0.2f, g->pz + g->aimz * len), shade(lc, 0.6f));
+                /* landing circle */
+                float tx = g->px + g->aimx * len, tz = g->pz + g->aimz * len;
+                int segs2 = 18;
+                for (int k = 0; k < segs2; k++) {
+                    float a0 = (float)k * TAU / (float)segs2, a1 = (float)(k + 1) * TAU / (float)segs2;
+                    float rr = 0.5f + g->size * 0.5f;
+                    V3 q0 = V(tx + cosf(a0) * rr, base_h(tx, tz) + g->pool_at(tx, tz) * POOL_VIS + 0.12f, tz + sinf(a0) * rr);
+                    V3 q1 = V(tx + cosf(a1) * rr, base_h(tx, tz) + g->pool_at(tx, tz) * POOL_VIS + 0.12f, tz + sinf(a1) * rr);
+                    draw_seg(c, q0, q1, lc);
+                }
+            }
+        }
+    }
+
+    /* entities */
+    for (int i = 0; i < MAX_ENT; i++) {
+        Ent *e = &g->ents[i];
+        if (!e->alive) continue;
+        float fl = e->flash;
+        if (e->kind >= 1 && e->kind <= 3) {
+            uint32_t col = e->kind == 2 ? rgb(150, 60, 96) : (e->kind == 3 ? rgb(214, 202, 176) : rgb(120, 30, 52));
+            if (e->kind == 3) {
+                obox(c, V(e->px, e->py, e->pz), V(e->radius, 0, 0), V(0, e->radius * 0.6f, 0), V(0, 0, e->radius * 1.3f), col, fl);
+            } else {
+                octa(c, V(e->px, e->py, e->pz), e->radius * 1.15f, col, fl);
+            }
+            /* health tint */
+            if (e->hp < e->maxhp) octa(c, V(e->px, e->py + e->radius, e->pz), 0.12f, rgb(255, 120, 110), 0.2f);
+        } else if (e->kind == 4) {
+            octa(c, V(e->px, e->py, e->pz), e->radius * (e->anchor < 0.5f ? 1.25f : 1.0f), rgb(226, 208, 184), fl);
+            obox(c, V(e->px, e->py, e->pz), V(e->radius * 0.5f, 0, 0), V(0, e->radius * 0.4f, 0), V(0, 0, e->radius * 0.75f), rgb(140, 40, 52), fl);
+            if (e->anchor < 0.5f) octa(c, V(e->px, e->py + e->radius * 1.3f, e->pz), e->radius * 0.55f, rgb(255, 70, 80), 0.4f);
+        } else if (e->kind == 5) {
+            float hgt = e->angle;
+            V3 a = V(e->px, e->py, e->pz), b = V(e->px, e->py + hgt, e->pz);
+            limb(c, a, b, 0.34f, rgb(150, 140, 160), fl);
+            limb(c, V(e->px, e->py + hgt * 0.55f, e->pz), V(e->px, e->py + hgt * 0.55f, e->pz), 0.01f, rgb(200, 200, 220), 0.2f);
+            octa(c, V(e->px, e->py + hgt * 0.68f, e->pz), 0.7f, rgb(214, 210, 224), 0.15f + fl);
+            octa(c, V(e->px + 0.25f, e->py + hgt * 0.70f, e->pz - 0.1f), 0.22f, rgb(255, 70, 80), 0.4f + fl);
+            if (e->flash > 0.0f && e->flash > 0.1f) octa(c, V(e->px, e->py + hgt * 0.3f, e->pz), 1.5f, rgb(255, 120, 100), 0.25f * e->flash);
+        } else if (e->kind == 6) {
+            float s = 1.0f + 0.16f * (e->angle - 1.0f) * 6.0f;
+            if (s > 1.35f) s = 1.35f;
+            if (s < 0.85f) s = 0.85f;
+            octa(c, V(e->px - 0.5f * s, e->py, e->pz), 0.95f * s, rgb(200, 28, 46), fl);
+            octa(c, V(e->px + 0.5f * s, e->py, e->pz), 0.95f * s, rgb(200, 28, 46), fl);
+            octa(c, V(e->px, e->py - 0.55f * s, e->pz), 0.8f * s, rgb(168, 20, 38), fl);
+            octa(c, V(e->px, e->py + 0.15f, e->pz), 0.42f * s, rgb(255, 130, 120), 0.25f + fl);
+            /* aorta */
+            limb(c, V(e->px, e->py + 0.8f * s, e->pz), V(e->px + 0.4f, e->py + 1.7f * s, e->pz - 0.2f), 0.14f, rgb(150, 24, 40), fl);
+            limb(c, V(e->px - 0.3f, e->py + 0.8f * s, e->pz), V(e->px - 0.6f, e->py + 1.5f * s, e->pz + 0.2f), 0.12f, rgb(150, 24, 40), fl);
+        }
+    }
+
+    /* shots */
+    for (int i = 0; i < MAX_SHOTS; i++) {
+        Shot *s = &g->shots[i];
+        if (!s->alive) continue;
+        uint32_t col = s->kind == 0 ? rgb(255, 90, 80) : (s->kind == 1 ? rgb(255, 170, 120) : rgb(255, 70, 150));
+        octa(c, V(s->px, s->py, s->pz), s->r, col, 0.4f);
+    }
+    /* blood orbs */
+    for (int i = 0; i < MAX_ORBS; i++) {
+        Orb *o = &g->orbs[i];
+        if (!o->alive) continue;
+        octa(c, V(o->px, o->py + 0.08f * sinf(g->time * 5.0f + (float)i), o->pz), 0.17f, rgb(255, 46, 46), 0.25f);
+    }
+    /* particles */
+    for (int i = 0; i < MAX_PART; i++) {
+        Part *pt = &g->parts[i];
+        if (pt->life <= 0.0f) continue;
+        float sx, sy;
+        if (!cam_project(c, V(pt->px, pt->py, pt->pz), &sx, &sy)) continue;
+        int px_ = (int)sx, py_ = (int)sy;
+        if (px_ < 1 || py_ < 1 || px_ >= W - 1 || py_ >= H - 1) continue;
+        V3 d = vsub(V(pt->px, pt->py, pt->pz), c->eye);
+        float vz = vdot(d, c->fwd);
+        if (vz < 0.2f) continue;
+        if (1.0f / vz <= g_zbuf[(size_t)py_ * (size_t)W + (size_t)px_]) continue;
+        int size = (int)(c->focal * pt->size / vz);
+        if (size < 1) size = 1;
+        if (size > 5) size = 5;
+        uint32_t col = shade(pt->col, 0.45f + 0.6f * (pt->life / pt->maxlife));
+        fb_rect(fb, px_ - size, py_ - size, size * 2, size * 2, col);
+    }
+}
+
+static void hud_bar(Framebuffer *fb, int bx, int by, int bw, int bh, float frac, uint32_t fill, uint32_t back) {
+    if (frac < 0.0f) frac = 0.0f;
+    if (frac > 1.0f) frac = 1.0f;
+    fb_rect(fb, bx, by, bw, bh, back);
+    fb_rect(fb, bx, by, (int)((float)bw * frac), bh, fill);
+    fb_frame(fb, bx - 1, by - 1, bw + 2, bh + 2, rgb(8, 5, 8));
+}
+
+void Game::render_hud(Framebuffer *fb, const Cam *c) {
+    Game *g = this;
+    char buf[128];
+
+    /* blood volume (top-left): "bars" + litres spilled */
+    {
+        float vol = g->vol / 100.0f;
+        if (vol < 0.0f) vol = 0.0f;
+        uint32_t fill = (g->vol < 25.0f && ((int)(g->time * 6.0f) & 1)) ? rgb(255, 244, 230) : rgb(227, 18, 47);
+        hud_bar(fb, 26, 26, 420, 14, vol, fill, rgb(50, 22, 26));
+        snprintf(buf, sizeof(buf), "%.2f L", (double)(g->spill_litres / 1000.0f));
+        fb_text_shadow(fb, 462, 18, buf, rgb(240, 230, 218), 2);
+        fb_text(fb, 26, 46, "BLOOD", rgb(200, 160, 160), 1);
+        if (g->vol < 25.0f) fb_text(fb, 76, 46, "DRYING OUT - KILL TO DRINK", rgb(255, 120, 110), 1);
+    }
+
+    /* boss bar (top center) */
+    if (g->boss_alive || g->boss_hp > 0.0f) {
+        const char *nm = g->boss_kind == 4 ? "THE SPINE" : (g->boss_kind == 5 ? "THE NEEDLE" : "THE HEART");
+        int w = 360, bx = (W - w) / 2;
+        fb_text_shadow(fb, bx, 82, nm, rgb(246, 232, 216), 2);
+        hud_bar(fb, bx, 106, w, 12, g->boss_hp / g->boss_max, rgb(240, 226, 210), rgb(48, 22, 26));
+    }
+
+    /* chain combo (right) */
+    if (g->chain > 1) {
+        snprintf(buf, sizeof(buf), "x%d", g->chain);
+        fb_text_shadow(fb, W - 30 - fb_text_w(buf, 4), 120, buf, rgb(255, 40, 66), 4);
+    }
+
+    /* surge bar (bottom center) */
+    if (g->stage == 4 || g->surge > 0.0f) {
+        int w = 420, bx = (W - w) / 2, by = H - 74;
+        int full = g->surge >= 1.0f;
+        const char *st = full ? (g->pull > 0.85f ? "Hold. Let go. Tsunami." : "Full pull. Let go. Tsunami.") : "SURGE";
+        fb_text_shadow(fb, (W - fb_text_w(st, 2)) / 2, by - 26, st, full ? rgb(255, 244, 230) : rgb(255, 90, 90), 2);
+        hud_bar(fb, bx, by, w, 12, g->surge, full ? (g->vol < 50.0f ? rgb(255, 244, 230) : rgb(227, 18, 47)) : rgb(227, 18, 47), rgb(50, 22, 26));
+    }
+
+    /* stage tip (bottom) */
+    if (g->tip_t > 0.0f && g->tip[0]) {
+        int tw = fb_text_w(g->tip, 1);
+        fb_text_shadow(fb, (W - tw) / 2, H - 38, g->tip, rgb(232, 222, 208), 1);
+    } else if (g->state == 1) {
+        const char *k = "DRAG BACK / WASD TO PULL - RELEASE ON THE BEAT - R RESTART - ESC QUIT";
+        fb_text(fb, (W - fb_text_w(k, 1)) / 2, H - 34, k, rgb(140, 116, 116), 1);
+    }
+
+    /* beat pips (bottom-left) */
+    {
+        int n = 4;
+        for (int k = 0; k < n; k++) {
+            int on = ((g->beat_idx & 3) == k);
+            float a = on ? (1.0f - g->beat_phase) : 0.25f;
+            fb_rect_alpha(fb, 26 + k * 18, H - 40, 12, 12, rgb(255, 60, 60), 0.35f + 0.65f * a);
+        }
+        snprintf(buf, sizeof(buf), "%d BPM", (int)(g->beat_period + 0.5f));
+        fb_text(fb, 104, H - 38, buf, rgb(170, 140, 140), 1);
+    }
+
+    /* flood level readout (top-right) */
+    snprintf(buf, sizeof(buf), "FLOOD %.2f m", g->pool_max);
+    fb_text_shadow(fb, W - 190, 22, buf, rgb(255, 120, 110), 2);
+    snprintf(buf, sizeof(buf), "AVG %.2f  LVL %d/7", g->pool_avg, g->stage + 1);
+    fb_text(fb, W - 190, 46, buf, rgb(190, 140, 140), 1);
+
+    /* big card banner */
+    if (g->card_t > 0.0f && g->card[0]) {
+        float a = g->card_t > 0.6f ? 1.0f : g->card_t / 0.6f;
+        int sc = 5;
+        int tw = fb_text_w(g->card, sc);
+        if (tw > W - 40) { sc = 4; tw = fb_text_w(g->card, sc); }
+        if (tw > W - 40) { sc = 3; tw = fb_text_w(g->card, sc); }
+        fb_rect_alpha(fb, 0, 170, W, 90, rgb(6, 3, 4), 0.45f * a);
+        fb_text_shadow(fb, (W - tw) / 2, 190, g->card, mixc(rgb(50, 18, 18), rgb(250, 236, 220), a), sc);
+    }
+
+    /* hurt flash */
+    if (g->flash > 0.02f) fb_rect_alpha(fb, 0, 0, W, H, rgb(200, 20, 30), g->flash * 0.28f);
+
+    /* dried-up / won overlays */
+    if (g->state == 2) {
+        fb_rect_alpha(fb, 0, 0, W, H, rgb(30, 14, 12), 0.55f);
+        const char *m = "DRIED UP";
+        fb_text_shadow(fb, (W - fb_text_w(m, 5)) / 2, H / 2 - 70, m, rgb(255, 100, 90), 5);
+        snprintf(buf, sizeof(buf), "%.2f L spilled - %d kills, x%d chain.", (double)(g->spill_litres / 1000.0f), g->kills, g->chain_best);
+        fb_text(fb, (W - fb_text_w(buf, 2)) / 2, H / 2 - 6, buf, rgb(240, 220, 208), 2);
+        const char *s = "PRESS R TO BLEED AGAIN";
+        fb_text(fb, (W - fb_text_w(s, 1)) / 2, H / 2 + 34, s, rgb(220, 190, 180), 1);
+    } else if (g->state == 3) {
+        fb_rect_alpha(fb, 0, 0, W, H, rgb(26, 8, 10), 0.55f);
+        const char *m = "YOU ARE THE FLOOD";
+        fb_text_shadow(fb, (W - fb_text_w(m, 4)) / 2, H / 2 - 60, m, rgb(255, 232, 210), 4);
+        snprintf(buf, sizeof(buf), "%.2f L spilled - %d kills, x%d chain - %.1f s", (double)(g->spill_litres / 1000.0f), g->kills, g->chain_best, g->time);
+        fb_text(fb, (W - fb_text_w(buf, 1)) / 2, H / 2, buf, rgb(240, 210, 200), 1);
+        const char *s = "PRESS R TO BLEED AGAIN";
+        fb_text(fb, (W - fb_text_w(s, 1)) / 2, H / 2 + 26, s, rgb(200, 170, 160), 1);
+    }
+}
+
+void Game::render(Framebuffer *fb) {
+    Game *g = this;
+    Cam c;
+    memset(&c, 0, sizeof(c));
+    float sh = g->shake;
+    float jx = sinf(g->time * 71.0f) * sh * 0.12f;
+    float jy = cosf(g->time * 53.0f) * sh * 0.10f;
+    V3 target = V(g->cam_x * 0.85f + jx, 0.9f + g->cam_y * 0.4f, g->cam_z * 0.85f - 2.2f);
+    float zoom = (g->stage == 3 || g->stage > 4) ? 15.0f : 16.5f;
+    V3 eye = V(target.x + jy, target.y + 12.2f - g->tsunami_t * 1.6f, target.z + zoom);
+    V3 up = V(sinf(g->time * 0.7f) * 0.012f * (0.4f + sh), 1.0f, 0.0f);
+    cam_lookat(&c, eye, target, up);
+    c.focal = (float)W * 0.5f / tanf(FOV_RAD * 0.5f);
+    c.w = W;
+    c.h = H;
+    c.px = fb->px;
+    c.zb = g_zbuf;
+    float fl = g->pool_max / 3.0f;
+    if (fl > 1.0f) fl = 1.0f;
+    c.fog_r = 30.0f + 60.0f * fl;
+    c.fog_g = 8.0f;
+    c.fog_b = 12.0f;
+    c.fog_k = 0.03f;
+    c.fog_start = 14.0f;
+    c.time = g->time;
+    g->render_world(fb, &c);
+    g->render_hud(fb, &c);
+}
+
+/* ----- state hash for deterministic checks ----- */
+static uint32_t game_state_hash(const Game *g) {
+    uint32_t h = 2166136261u;
+    float vals[12];
+    vals[0] = g->px; vals[1] = g->py; vals[2] = g->pz; vals[3] = g->aimx;
+    vals[4] = g->vol; vals[5] = g->pull; vals[6] = g->spill_litres; vals[7] = g->surge;
+    vals[8] = g->pool_max; vals[9] = g->pool_total; vals[10] = g->time; vals[11] = (float)g->stage;
+    for (int i = 0; i < 12; i++) {
+        uint32_t bits = 0;
+        memcpy(&bits, &vals[i], sizeof(bits));
+        h ^= bits;
+        h *= 16777619u;
+    }
+    h ^= (uint32_t)g->kills * 31u + (uint32_t)g->chain * 7u + (uint32_t)g->boss_hp * 3u;
+    h *= 16777619u;
+    return h;
+}
+
+#endif

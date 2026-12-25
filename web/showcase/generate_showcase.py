@@ -44,10 +44,10 @@ PROJECTS = [
         "id": "last-drop",
         "name": "last-drop",
         "category": "Games 3D",
-        "summary": "Three-boss arena shooter in a procedurally generated vault with a column renderer and particle bursts.",
+        "summary": "You are the last drop of blood: slingshot pull-back, a heartbeat beat ring, a blood flood that spills and merges in real time, a surge tsunami and three bosses (THE SPINE, THE NEEDLE, THE HEART).",
         "dir": "games/last-drop",
         "wasm": "last-drop",
-        "screenshot": "docs/screenshots/last-drop/last-drop-boss2.png",
+        "screenshot": "docs/screenshots/last-drop/last-drop-spine.png",
         "run": "cd games/last-drop && ./build.sh && ./bin/last-drop",
     },
     {
