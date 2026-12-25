@@ -198,6 +198,10 @@ chmod +x uq-linux-x86_64
 - **Triggers**: pushing a tag matching `v*`, or `workflow_dispatch` with a
   `tag` input (default `v1.0.0`; the release for that tag must already exist).
   The workflow file has to be on the default branch for `workflow_dispatch`.
+  By default the build checks out the release tag's commit; pass
+  `source_ref=develop` on dispatch to build from `develop` instead, which
+  picks up portability fixes merged after the tag was cut (assets still
+  attach to the `tag` release).
 - **Jobs**: `linux-x86_64` (`ubuntu-latest`) and `macos-arm64` (`macos-latest`,
   pinned by a `uname -m` check). Each job checks out the tag, runs
   `scripts/bootstrap-toolchain.sh`, exports `CPLUS` / `CPLUS_BIN`, runs every
@@ -217,6 +221,9 @@ To publish a new version:
 gh release create v1.0.1 --title "C+ Showcase v1.0.1" --notes "..."
 gh workflow run release.yml -f tag=v1.0.1
 gh run watch
+
+# re-attach binaries to an existing tag from the latest develop sources:
+gh workflow run release.yml -f tag=v1.0.0 -f source_ref=develop
 ```
 
 ## CI
