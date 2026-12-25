@@ -1,0 +1,340 @@
+name: Release binaries
+
+# Builds the showcase's release binaries on Linux x86_64 and macOS arm64 and
+# attaches them to a tagged GitHub Release.
+#
+# Triggers:
+#   * push a tag matching v*     — builds and uploads for that tag
+#   * workflow_dispatch          — builds and uploads for the `tag` input
+#                                  (default: v1.0.0); the release for that tag
+#                                  must already exist
+#
+# Assets uploaded per platform (same naming as dist/<project>/):
+#   <project>-linux-x86_64
+#   <project>-macos-arm64
+#   SHA256SUMS-linux-x86_64.txt
+#   SHA256SUMS-macos-arm64.txt
+#
+# A few projects are macOS-only by design (macos-computer-use, and the AppKit
+# GUIs of macos-launcher / red-browser / theos-reader / smoo / sewing-pattern,
+# which fall back to headless cores or fail on Linux). Each project is built
+# on its own, failures are reported in the job log and the summary, and the
+# job fails only if nothing at all was produced.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and attach binaries to"
+        required: true
+        default: "v1.0.0"
+  push:
+    tags:
+      - "v*"
+
+concurrency:
+  group: release-binaries-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  linux-x86_64:
+    name: Linux x86_64 binaries
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+    steps:
+      - name: Check out the release tag
+        uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ github.event.inputs.tag || github.ref_name }}
+
+      - name: Install build prerequisites (clang, raylib)
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y clang
+          # raylib-cplus links the system raylib on Linux; best effort, the
+          # project is reported as skipped if the package is not available.
+          sudo apt-get install -y libraylib-dev || echo "libraylib-dev unavailable; raylib-cplus will be skipped"
+
+      - name: Bootstrap C+ toolchain
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          scripts/bootstrap-toolchain.sh
+          echo "$HOME/.capy/work/cplus-sdk/bin" >> "$GITHUB_PATH"
+          echo "CPLUS=$HOME/.capy/work/cplus-sdk/bin/c+" >> "$GITHUB_ENV"
+          echo "CPLUS_BIN=$HOME/.capy/work/cplus-sdk/bin/c+" >> "$GITHUB_ENV"
+
+      - name: Verify C+ compiler
+        run: c+ --version
+
+      - name: Build every project (release) and stage Linux binaries
+        run: |
+          set -uo pipefail
+          export PATH="$HOME/.capy/work/cplus-sdk/bin:$PATH"
+          export CPLUS="$HOME/.capy/work/cplus-sdk/bin/c+"
+          export CPLUS_BIN="$CPLUS"
+          PLATFORM_TAG="linux-x86_64"
+          mkdir -p build/logs staging
+          built=()
+          skipped=()
+          for script in */*/build.sh; do
+            [ -f "$script" ] || continue
+            dir="$(dirname "$script")"
+            proj="$(basename "$dir")"
+            log="build/logs/${proj}-build.log"
+            if (cd "$dir" && bash ./build.sh --release) >"$log" 2>&1; then
+              bin="$dir/bin/$proj"
+              if [ ! -f "$bin" ]; then
+                bin="$(find "$dir/bin" -maxdepth 1 -type f -perm -u+x ! -name '*.o' ! -name '*.wasm' ! -name 'slugify-port' 2>/dev/null | head -n 1)"
+              fi
+              if [ -n "$bin" ] && [ -f "$bin" ]; then
+                out="staging/${proj}-${PLATFORM_TAG}"
+                cp "$bin" "$out"
+                chmod +x "$out"
+                magic="$(od -An -tx1 -N4 "$out" | tr -d ' \n')"
+                if [ "$magic" != "7f454c46" ]; then
+                  echo "SKIP ${proj}: output is not an ELF binary (magic ${magic})"
+                  rm -f "$out"
+                  skipped+=("${proj} (not ELF)")
+                  continue
+                fi
+                built+=("$proj")
+                echo "OK   ${proj} <- ${bin} ($(wc -c < "$out" | tr -d ' ') bytes)"
+              else
+                echo "SKIP ${proj}: build succeeded but no executable in ${dir}/bin"
+                skipped+=("${proj} (no binary)")
+              fi
+            else
+              echo "SKIP ${proj}: build failed on Linux"
+              tail -n 6 "$log" | sed 's/^/    /'
+              skipped+=("$proj")
+            fi
+          done
+          echo
+          echo "Built ${#built[@]} ${PLATFORM_TAG} binaries: ${built[*]:-}"
+          echo "Skipped ${#skipped[@]}: ${skipped[*]:-}"
+          if [ "${#built[@]}" -eq 0 ]; then
+            echo "error: no Linux binaries were produced" >&2
+            exit 1
+          fi
+          (cd staging && sha256sum ./* > ../SHA256SUMS-${PLATFORM_TAG}.txt)
+          cat "SHA256SUMS-${PLATFORM_TAG}.txt"
+
+      - name: Upload staging artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-x86_64
+          path: |
+            staging/
+            SHA256SUMS-linux-x86_64.txt
+            build/logs/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Attach Linux binaries to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -eu
+          gh release upload "$TAG" staging/* "SHA256SUMS-linux-x86_64.txt" --clobber
+          gh release view "$TAG" --json assets --jq '.assets[].name' | grep -c -- '-linux-x86_64$' || true
+
+  macos-arm64:
+    name: macOS arm64 binaries
+    runs-on: macos-latest
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+    steps:
+      - name: Check out the release tag
+        uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ github.event.inputs.tag || github.ref_name }}
+
+      - name: Verify the runner architecture
+        run: |
+          set -eu
+          echo "runner arch: $(uname -m)"
+          [ "$(uname -m)" = "arm64" ] || { echo "error: expected an arm64 macOS runner" >&2; exit 1; }
+
+      # The C+ macOS release binary dynamically links Homebrew's LLVM, z3 and
+      # zstd; GitHub's macOS runners do not ship LLVM 23.x by default.
+      - name: Install C+ runtime dependencies (macOS)
+        run: |
+          set -eu
+          if [ ! -f /opt/homebrew/opt/llvm/lib/libLLVM.23.1.dylib ]; then
+            brew install llvm z3 zstd || brew install llvm@23 z3 zstd
+          fi
+          ls -l /opt/homebrew/opt/llvm/lib/libLLVM.23.1.dylib
+
+      - name: Bootstrap C+ toolchain
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          scripts/bootstrap-toolchain.sh
+          echo "$HOME/.capy/work/cplus-sdk/bin" >> "$GITHUB_PATH"
+          echo "CPLUS=$HOME/.capy/work/cplus-sdk/bin/c+" >> "$GITHUB_ENV"
+          echo "CPLUS_BIN=$HOME/.capy/work/cplus-sdk/bin/c+" >> "$GITHUB_ENV"
+
+      - name: Verify C+ compiler
+        run: c+ --version
+
+      - name: Build every project (release) and stage macOS binaries
+        run: |
+          set -uo pipefail
+          export PATH="$HOME/.capy/work/cplus-sdk/bin:$PATH"
+          export CPLUS="$HOME/.capy/work/cplus-sdk/bin/c+"
+          export CPLUS_BIN="$CPLUS"
+          PLATFORM_TAG="macos-arm64"
+          mkdir -p build/logs staging
+          built=()
+          skipped=()
+          for script in */*/build.sh; do
+            [ -f "$script" ] || continue
+            dir="$(dirname "$script")"
+            proj="$(basename "$dir")"
+            log="build/logs/${proj}-build.log"
+            if (cd "$dir" && bash ./build.sh --release) >"$log" 2>&1; then
+              bin="$dir/bin/$proj"
+              if [ ! -f "$bin" ]; then
+                bin="$(find "$dir/bin" -maxdepth 1 -type f -perm -u+x ! -name '*.o' ! -name '*.wasm' ! -name 'slugify-port' 2>/dev/null | head -n 1)"
+              fi
+              if [ -n "$bin" ] && [ -f "$bin" ]; then
+                out="staging/${proj}-${PLATFORM_TAG}"
+                cp "$bin" "$out"
+                chmod +x "$out"
+                magic="$(od -An -tx1 -N4 "$out" | tr -d ' \n')"
+                if [ "$magic" != "cffaedfe" ]; then
+                  echo "SKIP ${proj}: output is not a Mach-O arm64 binary (magic ${magic})"
+                  rm -f "$out"
+                  skipped+=("${proj} (not Mach-O)")
+                  continue
+                fi
+                built+=("$proj")
+                echo "OK   ${proj} <- ${bin} ($(wc -c < "$out" | tr -d ' ') bytes)"
+              else
+                echo "SKIP ${proj}: build succeeded but no executable in ${dir}/bin"
+                skipped+=("${proj} (no binary)")
+              fi
+            else
+              echo "SKIP ${proj}: build failed on macOS"
+              tail -n 6 "$log" | sed 's/^/    /'
+              skipped+=("$proj")
+            fi
+          done
+          echo
+          echo "Built ${#built[@]} ${PLATFORM_TAG} binaries: ${built[*]:-}"
+          echo "Skipped ${#skipped[@]}: ${skipped[*]:-}"
+          if [ "${#built[@]}" -eq 0 ]; then
+            echo "error: no macOS binaries were produced" >&2
+            exit 1
+          fi
+          (cd staging && shasum -a 256 ./* > ../SHA256SUMS-${PLATFORM_TAG}.txt)
+          cat "SHA256SUMS-${PLATFORM_TAG}.txt"
+
+      - name: Upload staging artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-arm64
+          path: |
+            staging/
+            SHA256SUMS-macos-arm64.txt
+            build/logs/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Attach macOS binaries to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -eu
+          gh release upload "$TAG" staging/* "SHA256SUMS-macos-arm64.txt" --clobber
+          gh release view "$TAG" --json assets --jq '.assets[].name' | grep -c -- '-macos-arm64$' || true
+
+  # ---------------------------------------------------------------------------
+  # windows-x86_64 — DISABLED (kept as a skeleton for when a Windows compiler
+  # binary exists). It does nothing: `if: false` skips the whole job.
+  #
+  # Why it is disabled
+  #   * The C+ v0.3.3-alpha release publishes NO Windows compiler binary. Its
+  #     assets are cplus-v0.3.3-alpha-macos-arm64.tar.gz,
+  #     cplus-v0.3.3-alpha-linux-x86_64.tar.gz, cplus-v0.3.3-alpha-linux-arm64.tar.gz,
+  #     cplus_0.3.3-alpha_{amd64,arm64}.deb and
+  #     cplus-0.3.3_alpha-{x86_64,aarch64}.pkg.tar.zst. Earlier C+ releases have
+  #     no Windows asset either, and scripts/bootstrap-toolchain.sh supports
+  #     macOS and Linux only.
+  #   * A Windows compiler IS buildable from source: the
+  #     haseeb-heaven/c-plus repository's own .github/workflows/release.yml and
+  #     release-assets.yml build windows-x86_64 on windows-2022 (MSVC +
+  #     CMake + Ninja + the official LLVM 20.1.8 clang+llvm-x86_64-pc-windows-msvc
+  #     archive), and compiler/CMakeLists.txt has MSVC branches. That is a full
+  #     LLVM-linked compiler build on every run, and the resulting c+.exe has
+  #     not been validated against the 21 showcase projects.
+  #   * Even with c+.exe, several projects are macOS-only by design
+  #     (macos-computer-use) or ship a build.ps1 that reports the GUI as
+  #     unsupported and documents a headless core (red-browser, theos-reader,
+  #     smoo, sewing-pattern); cplus-anything's checker is POSIX-only.
+  #
+  # To enable later:
+  #   1. Get c+.exe onto the runner — either publish a Windows SDK asset from
+  #      haseeb-heaven/c-plus (its release workflow already constructs the
+  #      windows-x86_64 build) and download it here, or replicate the C+
+  #      release.yml compiler build (clone haseeb-heaven/c-plus, install LLVM
+  #      20.1.8, cmake -G Ninja, cmake --build, then use bin\c+.exe as CPLUS).
+  #   2. Change `if: false` to `if: true` below.
+  #   3. Build each project with its build.ps1 ($env:CPLUS = path to c+.exe),
+  #      copy bin\<project>.exe to staging\<project>-windows-x86_64.exe, write
+  #      SHA256SUMS-windows-x86_64.txt, then
+  #      `gh release upload "$TAG" staging/* SHA256SUMS-windows-x86_64.txt --clobber`.
+  # ---------------------------------------------------------------------------
+  windows-x86_64:
+    name: Windows x86_64 binaries (disabled)
+    if: false
+    runs-on: windows-latest
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+    steps:
+      - name: Check out the release tag
+        uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ github.event.inputs.tag || github.ref_name }}
+
+      - name: Explain why this job is disabled
+        run: |
+          Write-Host "windows-x86_64 is disabled: no published C+ compiler binary for Windows (v0.3.3-alpha)."
+          Write-Host "See the comment above the job in .github/workflows/release.yml and docs/BUILDING.md."
+          exit 1
+
+      # Skeleton once a Windows c+ is available (see the comment above):
+      # - name: Build every project (release) and stage Windows binaries
+      #   shell: bash
+      #   run: |
+      #     set -uo pipefail
+      #     mkdir -p staging build/logs
+      #     for script in */*/build.ps1; do
+      #       dir="$(dirname "$script")"; proj="$(basename "$dir")"
+      #       if (cd "$dir" && pwsh -File ./build.ps1 -Release) >"build/logs/${proj}-build.log" 2>&1 \
+      #          && [ -f "$dir/bin/${proj}.exe" ]; then
+      #         cp "$dir/bin/${proj}.exe" "staging/${proj}-windows-x86_64.exe"
+      #       else
+      #         echo "SKIP ${proj}"
+      #       fi
+      #     done
+      #     (cd staging && sha256sum ./*.exe > ../SHA256SUMS-windows-x86_64.txt)
+      # - name: Upload staging artifacts
+      #   uses: actions/upload-artifact@v4
+      #   with: { name: release-windows-x86_64, path: [staging/, SHA256SUMS-windows-x86_64.txt], if-no-files-found: error }
+      # - name: Attach Windows binaries to the release
+      #   env:
+      #     GH_TOKEN: ${{ github.token }}
+      #     GH_REPO: ${{ github.repository }}
+      #   shell: bash
+      #   run: gh release upload "$TAG" staging/* SHA256SUMS-windows-x86_64.txt --clobber
