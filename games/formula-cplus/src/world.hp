@@ -1,0 +1,846 @@
+/* world.hp — everything around a circuit and the cars themselves, generated
+ * from code (no model or image files): road, kerbs, run-off, barriers, pit
+ * lane, grandstands, townhouses, towers, castle, pines, autumn trees, palms,
+ * rocks, lamps, mountains, and the 20 Formula Blood cars.
+ *
+ * Ported in spirit from the original src/world.blood + src/places.blood +
+ * src/formula.blood (robzilla1738/Formula-Blood, MIT). */
+#ifndef WORLD_H
+#define WORLD_H
+
+#include "render.hp"
+#include "track.hp"
+#include "physics.hp"
+#include "race.hp"
+
+static Theme theme_of(int id) {
+    Theme th;
+    memset(&th, 0, sizeof(th));
+    th.fog_start = 90.0f; th.fog_end = 900.0f;
+    th.sun = vnorm(v3(0.45f, 0.62f, 0.64f));
+    th.sun_r = 0.035f;
+    switch (id) {
+    case 0: /* Bastion — harbour town, afternoon */
+        th.ground = rgb(126, 144, 96); th.ground2 = rgb(152, 148, 132);
+        th.road = rgb(58, 61, 66); th.road2 = rgb(64, 67, 72); th.edge = rgb(232, 228, 216);
+        th.kerb_a = rgb(216, 40, 44); th.kerb_b = rgb(242, 240, 234);
+        th.gravel_c = rgb(199, 176, 122); th.tarmac_c = rgb(74, 77, 82);
+        th.wall_a = rgb(216, 216, 216); th.wall_b = rgb(192, 42, 42);
+        th.fog = rgb(207, 224, 234); th.sky_top = rgb(46, 111, 196); th.sky_mid = rgb(121, 178, 230); th.sky_hor = rgb(217, 233, 242); th.sun_col = rgb(255, 242, 208);
+        th.tree_a = rgb(63, 122, 58); th.tree_b = rgb(86, 140, 66); th.tree_c = rgb(52, 102, 50); th.trunk = rgb(92, 70, 48);
+        th.build_a = rgb(216, 196, 160); th.build_b = rgb(168, 85, 60); th.build_c = rgb(74, 140, 140); th.roof_c = rgb(57, 65, 77);
+        th.glow_a = rgb(255, 217, 138); th.glow_b = rgb(120, 190, 255); th.mountain = rgb(108, 132, 150);
+        th.fog_start = 85.0f; th.fog_end = 580.0f;
+        th.sun = vnorm(v3(0.45f, 0.62f, 0.64f)); th.sun_r = 0.035f;
+        break;
+    case 1: /* Lionheart — autumn parkland under a castle, golden hour */
+        th.ground = rgb(139, 138, 62); th.ground2 = rgb(122, 107, 44);
+        th.road = rgb(56, 58, 62); th.road2 = rgb(62, 64, 68); th.edge = rgb(236, 230, 214);
+        th.kerb_a = rgb(200, 44, 40); th.kerb_b = rgb(240, 236, 224);
+        th.gravel_c = rgb(196, 170, 120); th.tarmac_c = rgb(78, 80, 86);
+        th.wall_a = rgb(214, 214, 206); th.wall_b = rgb(150, 34, 34);
+        th.fog = rgb(230, 194, 144); th.sky_top = rgb(53, 96, 158); th.sky_mid = rgb(201, 138, 74); th.sky_hor = rgb(255, 209, 138); th.sun_col = rgb(255, 226, 168);
+        th.tree_a = rgb(210, 105, 30); th.tree_b = rgb(194, 59, 34); th.tree_c = rgb(224, 160, 42); th.trunk = rgb(92, 66, 44);
+        th.build_a = rgb(154, 148, 140); th.build_b = rgb(122, 116, 110); th.build_c = rgb(106, 100, 94); th.roof_c = rgb(76, 74, 88);
+        th.glow_a = rgb(255, 214, 140); th.glow_b = rgb(255, 180, 90); th.mountain = rgb(120, 112, 96);
+        th.fog_start = 100.0f; th.fog_end = 820.0f;
+        th.sun = vnorm(v3(0.50f, 0.32f, -0.80f)); th.sun_r = 0.050f;
+        break;
+    case 2: /* Obsidian Bay — wet city, midnight, neon */
+        th.ground = rgb(24, 26, 34); th.ground2 = rgb(30, 32, 42);
+        th.road = rgb(30, 34, 44); th.road2 = rgb(36, 40, 52); th.edge = rgb(208, 212, 220);
+        th.kerb_a = rgb(224, 32, 96); th.kerb_b = rgb(56, 216, 232);
+        th.gravel_c = rgb(70, 72, 80); th.tarmac_c = rgb(40, 44, 56);
+        th.wall_a = rgb(42, 47, 61); th.wall_b = rgb(26, 30, 42);
+        th.fog = rgb(13, 16, 32); th.sky_top = rgb(5, 6, 15); th.sky_mid = rgb(14, 15, 38); th.sky_hor = rgb(42, 28, 70); th.sun_col = rgb(191, 208, 255);
+        th.tree_a = rgb(30, 58, 54); th.tree_b = rgb(36, 70, 62); th.tree_c = rgb(24, 46, 44); th.trunk = rgb(50, 42, 38);
+        th.build_a = rgb(20, 24, 38); th.build_b = rgb(29, 34, 51); th.build_c = rgb(15, 18, 28); th.roof_c = rgb(12, 14, 22);
+        th.glow_a = rgb(62, 240, 255); th.glow_b = rgb(255, 62, 165); th.mountain = rgb(20, 22, 38);
+        th.fog_start = 40.0f; th.fog_end = 470.0f;
+        th.night = 1;
+        th.sun = vnorm(v3(0.30f, 0.55f, 0.45f)); th.sun_r = 0.022f;
+        break;
+    case 3: /* Oldwood — mountain forest in the rain */
+        th.ground = rgb(63, 90, 52); th.ground2 = rgb(44, 68, 40);
+        th.road = rgb(48, 52, 58); th.road2 = rgb(54, 58, 64); th.edge = rgb(226, 228, 220);
+        th.kerb_a = rgb(208, 48, 44); th.kerb_b = rgb(238, 238, 232);
+        th.gravel_c = rgb(143, 132, 104); th.tarmac_c = rgb(64, 68, 74);
+        th.wall_a = rgb(200, 200, 200); th.wall_b = rgb(46, 122, 74);
+        th.fog = rgb(169, 182, 178); th.sky_top = rgb(111, 127, 134); th.sky_mid = rgb(154, 168, 168); th.sky_hor = rgb(196, 206, 200); th.sun_col = rgb(232, 236, 230);
+        th.tree_a = rgb(31, 74, 44); th.tree_b = rgb(40, 88, 58); th.tree_c = rgb(26, 63, 39); th.trunk = rgb(74, 58, 44);
+        th.build_a = rgb(120, 96, 72); th.build_b = rgb(92, 72, 54); th.build_c = rgb(106, 86, 66); th.roof_c = rgb(56, 48, 44);
+        th.glow_a = rgb(255, 214, 140); th.glow_b = rgb(160, 210, 255); th.mountain = rgb(92, 110, 100);
+        th.fog_start = 30.0f; th.fog_end = 420.0f;
+        th.rain = 1;
+        th.sun = vnorm(v3(0.25f, 0.75f, 0.20f)); th.sun_r = 0.010f;
+        break;
+    default: /* Dominion — red desert at dusk */
+        th.ground = rgb(180, 92, 54); th.ground2 = rgb(156, 74, 44);
+        th.road = rgb(60, 54, 48); th.road2 = rgb(66, 60, 52); th.edge = rgb(240, 224, 188);
+        th.kerb_a = rgb(216, 176, 64); th.kerb_b = rgb(38, 34, 32);
+        th.gravel_c = rgb(190, 138, 92); th.tarmac_c = rgb(88, 74, 62);
+        th.wall_a = rgb(232, 216, 192); th.wall_b = rgb(176, 42, 32);
+        th.fog = rgb(214, 122, 74); th.sky_top = rgb(43, 28, 72); th.sky_mid = rgb(176, 58, 48); th.sky_hor = rgb(255, 162, 74); th.sun_col = rgb(255, 208, 128);
+        th.tree_a = rgb(62, 106, 58); th.tree_b = rgb(78, 120, 68); th.tree_c = rgb(50, 86, 48); th.trunk = rgb(120, 80, 48);
+        th.build_a = rgb(154, 138, 122); th.build_b = rgb(122, 104, 88); th.build_c = rgb(138, 120, 102); th.roof_c = rgb(106, 74, 58);
+        th.glow_a = rgb(255, 204, 120); th.glow_b = rgb(255, 120, 60); th.mountain = rgb(142, 66, 42);
+        th.fog_start = 100.0f; th.fog_end = 840.0f;
+        th.sun = vnorm(v3(0.85f, 0.10f, -0.45f)); th.sun_r = 0.070f;
+        break;
+    }
+    return th;
+}
+
+/* ---- geometry construction helpers ------------------------------------- */
+
+static void mesh_shade_tri(TriMesh *m, V3 a, V3 b, V3 c, uint32_t col, int lit, const Theme *th, float amb) {
+    if (!lit) { m->push(a, b, c, col); return; }
+    V3 n = vnorm(vcross(vsub(b, a), vsub(c, a)));
+    float br = amb + (1.0f - amb) * fabsf(vdot(n, th->sun));
+    m->push(a, b, c, shadec(col, br));
+}
+
+static void mesh_shade_quad(TriMesh *m, V3 a, V3 b, V3 c, V3 d, uint32_t col, int lit, const Theme *th, float amb) {
+    if (!lit) {
+        m->push(a, b, c, col);
+        m->push(a, c, d, col);
+        return;
+    }
+    V3 n = vnorm(vcross(vsub(b, a), vsub(c, a)));
+    float br = amb + (1.0f - amb) * fabsf(vdot(n, th->sun));
+    uint32_t cc = shadec(col, br);
+    m->push(a, b, c, cc);
+    m->push(a, c, d, cc);
+}
+
+/* A box centred on `ctr` with arbitrary local axes lx (half extents hx), ly (hy), lz (hz). */
+static void mesh_box_axes(TriMesh *m, V3 ctr, V3 lx, V3 ly, V3 lz, float hx, float hy, float hz, uint32_t col, int lit, const Theme *th, float amb) {
+    V3 p[8];
+    for (int i = 0; i < 8; i++) {
+        float sx = (i & 1) ? 1.0f : -1.0f;
+        float sy = (i & 2) ? 1.0f : -1.0f;
+        float sz = (i & 4) ? 1.0f : -1.0f;
+        p[i] = vadd(ctr, vadd(vadd(vscale(lx, hx * sx), vscale(ly, hy * sy)), vscale(lz, hz * sz)));
+    }
+    /* corners: bit0 = +x, bit1 = +y, bit2 = +z */
+    mesh_shade_quad(m, p[0], p[4], p[6], p[2], col, lit, th, amb); /* -x */
+    mesh_shade_quad(m, p[1], p[3], p[7], p[5], col, lit, th, amb); /* +x */
+    mesh_shade_quad(m, p[0], p[1], p[5], p[4], col, lit, th, amb); /* -y */
+    mesh_shade_quad(m, p[2], p[6], p[7], p[3], col, lit, th, amb); /* +y */
+    mesh_shade_quad(m, p[0], p[2], p[3], p[1], col, lit, th, amb); /* -z */
+    mesh_shade_quad(m, p[4], p[5], p[7], p[6], col, lit, th, amb); /* +z */
+}
+
+static void mesh_box_y(TriMesh *m, float cx, float base_y, float cz, float hx, float h, float hz, float yaw, uint32_t col, int lit, const Theme *th, float amb) {
+    V3 lz = v3(sinf(yaw), 0.0f, cosf(yaw));
+    V3 lx = v3(cosf(yaw), 0.0f, -sinf(yaw));
+    V3 ctr = v3(cx, base_y + h * 0.5f, cz);
+    mesh_box_axes(m, ctr, lx, v3(0.0f, 1.0f, 0.0f), lz, hx, h * 0.5f, hz, col, lit, th, amb);
+}
+
+static void mesh_cone(TriMesh *m, float cx, float base_y, float cz, float r, float h, int sides, uint32_t col, int lit, const Theme *th, float amb) {
+    V3 apex = v3(cx, base_y + h, cz);
+    for (int k = 0; k < sides; k++) {
+        float a0 = FTAU * (float)k / (float)sides;
+        float a1 = FTAU * (float)(k + 1) / (float)sides;
+        V3 p0 = v3(cx + cosf(a0) * r, base_y, cz + sinf(a0) * r);
+        V3 p1 = v3(cx + cosf(a1) * r, base_y, cz + sinf(a1) * r);
+        /* alternate two tints so the cone reads as faceted */
+        uint32_t cc = (k % 2 == 0) ? col : shadec(col, 0.88f);
+        mesh_shade_tri(m, p0, p1, apex, cc, lit, th, amb);
+    }
+}
+
+static void mesh_blob(TriMesh *m, float cx, float cy, float cz, float rx, float ry, float rz, uint32_t col, int lit, const Theme *th, float amb, float phase) {
+    V3 top = v3(cx, cy + ry, cz);
+    V3 bot = v3(cx, cy - ry, cz);
+    V3 eq[4];
+    for (int k = 0; k < 4; k++) {
+        float a = phase + FTAU * (float)k / 4.0f;
+        eq[k] = v3(cx + cosf(a) * rx, cy, cz + sinf(a) * rz);
+    }
+    for (int k = 0; k < 4; k++) {
+        int j = (k + 1) % 4;
+        uint32_t cc = (k % 2 == 0) ? col : shadec(col, 0.86f);
+        mesh_shade_tri(m, eq[k], eq[j], top, cc, lit, th, amb);
+        mesh_shade_tri(m, eq[j], eq[k], bot, shadec(cc, 0.72f), lit, th, amb);
+    }
+}
+
+/* ---- scenery pieces ---------------------------------------------------- */
+
+static float lat_height(const Track *t, int i, float lat) {
+    return t->p[i].y + cross_height(t->bank[i], t->half[i], t->kerb[lat >= 0.0f ? 0 : 1][i], lat);
+}
+
+static void scene_pine(TriMesh *m, V3 base, float s, const Theme *th, Rng *rng) {
+    uint32_t trunk = th->trunk;
+    mesh_box_y(m, base.x, base.y - 0.3f, base.z, 0.28f * s, 2.6f * s, 0.28f * s, rng_f(rng) * 3.0f, trunk, 1, th, 0.72f);
+    uint32_t ca = mixc(th->tree_a, th->tree_b, rng_f(rng));
+    for (int k = 0; k < 3; k++) {
+        float y0 = base.y + (1.5f + (float)k * 1.9f) * s;
+        float r = (2.5f - (float)k * 0.55f) * s;
+        mesh_cone(m, base.x, y0, base.z, r, 3.4f * s, 6, k % 2 == 0 ? ca : mixc(ca, th->tree_c, 0.5f), 1, th, 0.62f);
+    }
+}
+
+static void scene_autumn_tree(TriMesh *m, V3 base, float s, const Theme *th, Rng *rng) {
+    mesh_box_y(m, base.x, base.y - 0.3f, base.z, 0.30f * s, 3.0f * s, 0.30f * s, 0.0f, th->trunk, 1, th, 0.72f);
+    uint32_t cols[3];
+    cols[0] = th->tree_a; cols[1] = th->tree_b; cols[2] = th->tree_c;
+    int k0 = rng_pick(rng, 3);
+    for (int k = 0; k < 3; k++) {
+        uint32_t c = cols[(k0 + k) % 3];
+        float ox = rng_range(rng, -0.9f, 0.9f) * s;
+        float oz = rng_range(rng, -0.9f, 0.9f) * s;
+        float oy = (3.2f + (float)k * 1.0f) * s;
+        mesh_blob(m, base.x + ox, base.y + oy, base.z + oz, 2.2f * s, 1.7f * s, 2.2f * s, c, 1, th, 0.6f, rng_f(rng) * 3.0f);
+    }
+}
+
+static void scene_palm(TriMesh *m, V3 base, float s, const Theme *th, Rng *rng) {
+    mesh_box_y(m, base.x, base.y - 0.2f, base.z, 0.22f * s, 5.0f * s, 0.22f * s, 0.0f, th->trunk, 1, th, 0.74f);
+    V3 top = v3(base.x, base.y + 4.8f * s, base.z);
+    for (int k = 0; k < 6; k++) {
+        float a = FTAU * (float)k / 6.0f + rng_f(rng);
+        V3 tip = v3(top.x + cosf(a) * 3.2f * s, top.y - 0.9f * s, top.z + sinf(a) * 3.2f * s);
+        V3 side = v3(top.x + cosf(a + 1.57f) * 0.65f * s, top.y - 0.2f * s, top.z + sinf(a + 1.57f) * 0.65f * s);
+        V3 side2 = v3(top.x - cosf(a + 1.57f) * 0.65f * s, top.y - 0.2f * s, top.z - sinf(a + 1.57f) * 0.65f * s);
+        mesh_shade_tri(m, top, side, tip, th->tree_a, 1, th, 0.62f);
+        mesh_shade_tri(m, top, tip, side2, th->tree_b, 1, th, 0.62f);
+    }
+}
+
+static void scene_cactus(TriMesh *m, V3 base, float s, const Theme *th, Rng *rng) {
+    (void)rng;
+    uint32_t c = th->tree_a;
+    mesh_box_y(m, base.x, base.y, base.z, 0.34f * s, 2.8f * s, 0.34f * s, 0.0f, c, 1, th, 0.62f);
+    mesh_box_y(m, base.x + 0.7f * s, base.y + 0.9f * s, base.z, 0.20f * s, 1.2f * s, 0.20f * s, 0.0f, c, 1, th, 0.62f);
+    mesh_box_y(m, base.x + 0.45f * s, base.y + 1.7f * s, base.z, 0.5f * s, 0.25f * s, 0.22f * s, 0.0f, c, 1, th, 0.62f);
+    mesh_box_y(m, base.x - 0.6f * s, base.y + 1.2f * s, base.z, 0.18f * s, 0.9f * s, 0.18f * s, 0.0f, c, 1, th, 0.62f);
+}
+
+static void scene_rock(TriMesh *m, V3 base, float s, const Theme *th, Rng *rng) {
+    uint32_t c = mixc(th->mountain, th->ground2, 0.35f);
+    float ph = rng_f(rng) * 3.0f;
+    mesh_blob(m, base.x, base.y + 1.4f * s, base.z, 2.6f * s, 1.9f * s, 2.2f * s, c, 1, th, 0.55f, ph);
+    mesh_blob(m, base.x + 1.6f * s, base.y + 0.8f * s, base.z + 1.1f * s, 1.5f * s, 1.2f * s, 1.4f * s, shadec(c, 0.86f), 1, th, 0.55f, ph + 1.0f);
+}
+
+static void scene_lamp(TriMesh *m, V3 base, const Theme *th, float height) {
+    mesh_box_y(m, base.x, base.y, base.z, 0.09f, height, 0.09f, 0.0f, rgb(90, 94, 100), 1, th, 0.7f);
+    uint32_t head = th->night ? th->glow_a : rgb(210, 214, 220);
+    mesh_box_y(m, base.x, base.y + height - 0.15f, base.z, 0.46f, 0.14f, 0.20f, 0.0f, head, th->night ? 0 : 1, th, 0.8f);
+}
+
+static void scene_house(TriMesh *m, V3 base, float w, float d, float h, float yaw, uint32_t wall, uint32_t roof, const Theme *th) {
+    V3 lz = v3(sinf(yaw), 0.0f, cosf(yaw));
+    V3 lx = v3(cosf(yaw), 0.0f, -sinf(yaw));
+    V3 ly = v3(0.0f, 1.0f, 0.0f);
+    V3 ctr = v3(base.x, base.y + h * 0.5f, base.z);
+    mesh_box_axes(m, ctr, lx, ly, lz, w * 0.5f, h * 0.5f, d * 0.5f, wall, 1, th, 0.62f);
+    /* gable roof with the ridge along the local z axis */
+    float rh = fminf(w * 0.42f, 4.2f);
+    V3 fl = vadd(base, vadd(vscale(lx, -w * 0.5f), vscale(ly, h)));
+    V3 fr = vadd(base, vadd(vscale(lx, w * 0.5f), vscale(ly, h)));
+    V3 bl = vadd(base, vadd(vadd(vscale(lx, -w * 0.5f), vscale(ly, h)), vscale(lz, d * 0.5f)));
+    V3 br = vadd(base, vadd(vadd(vscale(lx, w * 0.5f), vscale(ly, h)), vscale(lz, d * 0.5f)));
+    V3 blb = vadd(base, vadd(vadd(vscale(lx, -w * 0.5f), vscale(ly, h)), vscale(lz, -d * 0.5f)));
+    V3 brb = vadd(base, vadd(vadd(vscale(lx, w * 0.5f), vscale(ly, h)), vscale(lz, -d * 0.5f)));
+    V3 r1 = vadd(base, vadd(vscale(ly, h + rh), vscale(lz, d * 0.5f)));
+    V3 r2 = vadd(base, vadd(vscale(ly, h + rh), vscale(lz, -d * 0.5f)));
+    mesh_shade_quad(m, fl, bl, r1, fr, roof, 1, th, 0.58f);
+    mesh_shade_quad(m, fr, r1, r2, brb, roof, 1, th, 0.58f);
+    mesh_shade_quad(m, blb, brb, r2, r1, shadec(roof, 0.85f), 1, th, 0.5f);
+    /* windows on both side faces */
+    int rows = h > 9.0f ? 3 : 2;
+    uint32_t glass = th->night ? th->glow_a : rgb(48, 62, 78);
+    for (int side = -1; side <= 1; side += 2) {
+        V3 nrm = vscale(lx, (float)side);
+        V3 face_c = vadd(base, vadd(vscale(lx, (float)side * (w * 0.5f + 0.03f)), vscale(ly, 0.0f)));
+        for (int r = 0; r < rows; r++) {
+            for (int c = -1; c <= 1; c++) {
+                float wy = 1.6f + (float)r * (h - 2.2f) / (float)rows;
+                V3 wc = vadd(face_c, vadd(vscale(ly, wy), vscale(lz, (float)c * d * 0.30f)));
+                V3 u = vscale(lz, 0.42f);
+                V3 v = vscale(ly, 0.55f);
+                V3 p0 = vsub(wc, u); V3 p1 = vadd(wc, u);
+                V3 p2 = vadd(vadd(wc, u), v); V3 p3 = vadd(vsub(wc, u), v);
+                (void)nrm;
+                Rng wr;
+                wr.s = (uint32_t)(r * 977 + c * 31 + side * 131 + (int)(base.x * 13.0f) + (int)(base.z * 7.0f)) | 1u;
+                int on = th->night ? (rng_pick(&wr, 10) < 7) : 0;
+                mesh_shade_quad(m, p0, p1, p2, p3, on ? glass : (th->night ? shadec(glass, 0.2f) : glass), 0, th, 0.6f);
+            }
+        }
+    }
+}
+
+static void scene_tower(TriMesh *m, V3 base, float w, float d, float h, float yaw, uint32_t wall, const Theme *th, Rng *rng) {
+    V3 lz = v3(sinf(yaw), 0.0f, cosf(yaw));
+    V3 lx = v3(cosf(yaw), 0.0f, -sinf(yaw));
+    V3 ly = v3(0.0f, 1.0f, 0.0f);
+    V3 ctr = v3(base.x, base.y + h * 0.5f, base.z);
+    mesh_box_axes(m, ctr, lx, ly, lz, w * 0.5f, h * 0.5f, d * 0.5f, wall, 1, th, 0.45f);
+    /* glowing window bands on the two long faces */
+    uint32_t g1 = th->glow_a, g2 = th->glow_b, g3 = rgb(255, 186, 80);
+    int floors = (int)(h / 3.2f);
+    for (int side = -1; side <= 1; side += 2) {
+        V3 fn = vscale(lx, (float)(side * 1));
+        V3 fc = vadd(base, vadd(vscale(fn, w * 0.5f + 0.04f), vscale(ly, 0.0f)));
+        for (int fl = 1; fl < floors; fl++) {
+            float fy = (float)fl * 3.2f;
+            if ((int)(rng_f(rng) * 10.0f) < 3) continue;
+            uint32_t gc = rng_pick(rng, 4) == 0 ? g2 : (rng_pick(rng, 5) == 0 ? g3 : g1);
+            float segs = d * 0.36f;
+            for (int c = 0; c < 2; c++) {
+                if ((int)(rng_f(rng) * 10.0f) < 4) continue;
+                float fz = ((float)c - 0.5f) * (d * 0.42f);
+                V3 wc = vadd(fc, vadd(vscale(ly, fy), vscale(lz, fz)));
+                V3 u = vscale(lz, segs * 0.5f);
+                V3 v = vscale(ly, 0.8f);
+                mesh_shade_quad(m, vsub(wc, u), vadd(wc, u), vadd(vadd(wc, u), v), vadd(vsub(wc, u), v), gc, 0, th, 0.6f);
+            }
+        }
+    }
+    /* a neon crown / antenna */
+    V3 top = v3(base.x, base.y + h, base.z);
+    mesh_box_y(m, top.x, top.y, top.z, 0.10f, 2.8f, 0.10f, 0.0f, rgb(70, 74, 84), 1, th, 0.5f);
+    uint32_t neon = rng_pick(rng, 2) == 0 ? th->glow_a : th->glow_b;
+    mesh_box_y(m, top.x, top.y + 2.8f, top.z, 0.18f, 0.5f, 0.18f, 0.0f, neon, 0, th, 0.6f);
+}
+
+static void scene_grandstand(TriMesh *m, const Track *t, int i, int side, const Theme *th) {
+    int k = ((i % t->n) + t->n) % t->n;
+    V3 d = t->d[k], n = t->nrm[k];
+    float face = t->wall[side][k] + 2.4f;
+    V3 c = vmad(t->p[k], n, side * (face + 6.0f));
+    float gy = lat_height(t, k, side * (face + 6.0f));
+    float yaw = atan2f(d.x, d.z);
+    /* three stepped tiers rising away from the track */
+    uint32_t seat = th->night ? rgb(48, 52, 68) : rgb(196, 202, 214);
+    for (int tier = 0; tier < 3; tier++) {
+        float off = face + 2.0f + (float)tier * 3.4f;
+        V3 tc = vmad(t->p[k], n, side * off);
+        mesh_box_y(m, tc.x, gy + (float)tier * 1.2f, tc.z, 15.0f, 1.25f + (float)tier * 1.2f, 1.7f + (float)tier * 0.4f, yaw, tier % 2 == 0 ? seat : shadec(seat, 0.86f), 1, th, 0.6f);
+    }
+    /* back wall + roof */
+    V3 back = vmad(t->p[k], n, side * (face + 12.2f));
+    mesh_box_y(m, back.x, gy, back.z, 15.5f, 8.0f, 0.5f, yaw, th->build_b, 1, th, 0.55f);
+    V3 roof = vmad(t->p[k], n, side * (face + 7.2f));
+    mesh_box_y(m, roof.x, gy + 8.2f, roof.z, 16.0f, 0.35f, 6.6f, yaw, th->roof_c, 1, th, 0.55f);
+    for (int q = 0; q < 4; q++) {
+        float along = ((float)q - 1.5f) * 9.0f;
+        V3 post = vmad(vmad(t->p[k], n, side * (face + 1.4f)), d, along);
+        mesh_box_y(m, post.x, gy, post.z, 0.18f, 8.2f, 0.18f, yaw, rgb(70, 74, 82), 1, th, 0.6f);
+    }
+    /* a banner strip across the front */
+    uint32_t col = th->wall_b;
+    V3 front = vmad(t->p[k], n, side * (face + 0.4f));
+    mesh_box_y(m, front.x, gy + 2.6f, front.z, 15.2f, 0.9f, 0.12f, yaw, col, 1, th, 0.7f);
+}
+
+static void scene_gantry(TriMesh *m, const Track *t, const Theme *th) {
+    int k = 0;
+    V3 d = t->d[k], n = t->nrm[k];
+    float span = t->wall[0][k] + 1.0f;
+    float span2 = t->wall[1][k] + 1.0f;
+    float h = 7.0f;
+    V3 lp = vmad(t->p[k], n, span);
+    V3 rp = vmad(t->p[k], n, -span2);
+    float yaw = atan2f(d.x, d.z);
+    mesh_box_y(m, lp.x, lp.y, lp.z, 0.28f, h, 0.28f, yaw, rgb(60, 64, 70), 1, th, 0.6f);
+    mesh_box_y(m, rp.x, rp.y, rp.z, 0.28f, h, 0.28f, yaw, rgb(60, 64, 70), 1, th, 0.6f);
+    V3 mid = vlerp(lp, rp, 0.5f);
+    float halfspan = (span + span2) * 0.5f;
+    V3 ctr = v3(mid.x, lp.y + h - 0.3f, mid.z);
+    mesh_box_axes(m, ctr, n, v3(0.0f, 1.0f, 0.0f), d, halfspan, 0.35f, 0.35f, rgb(48, 52, 58), 1, th, 0.6f);
+    /* five start lights */
+    for (int q = 0; q < 5; q++) {
+        V3 lpos = vmad(vmad(mid, d, -0.4f), n, ((float)q - 2.0f) * 1.5f);
+        mesh_box_axes(m, v3(lpos.x, lp.y + h - 0.9f, lpos.z), n, v3(0.0f, 1.0f, 0.0f), d, 0.22f, 0.22f, 0.12f, rgb(220, 30, 30), 0, th, 0.8f);
+    }
+}
+
+/* The castle on the hill above Lionheart's parkland. */
+static void scene_castle(TriMesh *m, const Track *t, const Theme *th) {
+    int k = (int)((float)t->n * 0.62f) % t->n;
+    int side = -1;
+    V3 d = t->d[k], n = t->nrm[k];
+    float off = t->wall[side][k] + 70.0f;
+    V3 c = vmad(t->p[k], n, side * off);
+    float gy = lat_height(t, k, side * off) + 26.0f;
+    float yaw = atan2f(d.x, d.z);
+    uint32_t stone = rgb(150, 146, 138), stone2 = rgb(128, 124, 118), roof = rgb(58, 66, 92);
+    /* hill below it */
+    mesh_cone(m, c.x, gy - 28.0f, c.z, 62.0f, 28.0f, 12, mixc(th->ground, th->ground2, 0.5f), 1, th, 0.62f);
+    /* keep */
+    mesh_box_y(m, c.x, gy, c.z, 14.0f, 22.0f, 14.0f, yaw, stone, 1, th, 0.6f);
+    mesh_box_y(m, c.x, gy + 22.0f, c.z, 15.4f, 1.5f, 15.4f, yaw, stone2, 1, th, 0.6f);
+    /* four corner towers with conical roofs */
+    for (int q = 0; q < 4; q++) {
+        float sx = (q & 1) ? 1.0f : -1.0f;
+        float sz = (q & 2) ? 1.0f : -1.0f;
+        V3 tc = vadd(c, vadd(vscale(n, sx * 15.0f), vscale(d, sz * 15.0f)));
+        mesh_box_y(m, tc.x, gy, tc.z, 4.2f, 28.0f + (q % 2) * 6.0f, 4.2f, yaw, stone2, 1, th, 0.6f);
+        mesh_cone(m, tc.x, gy + 28.0f + (float)(q % 2) * 6.0f, tc.z, 5.0f, 9.0f, 8, roof, 1, th, 0.6f);
+    }
+    /* a great banner down the keep face */
+    mesh_box_y(m, c.x + n.x * 14.2f, gy + 8.0f, c.z + n.z * 14.2f, 3.2f, 9.0f, 0.15f, yaw, rgb(158, 30, 38), 1, th, 0.7f);
+}
+
+/* Pit complex: one garage per team along the pit straight, plus a control tower. */
+static void scene_pits(TriMesh *m, const Track *t, const Theme *th) {
+    int side = t->pit;
+    float sg = side == 0 ? 1.0f : -1.0f;
+    for (int team = 0; team < 10; team++) {
+        float mpos = box_at(t, team);
+        int i = (int)((fmodf(mpos + t->len, t->len)) / t->ds) % t->n;
+        if (i < 0) i += t->n;
+        V3 d = t->d[i], n = t->nrm[i];
+        float off = t->half[i] + PIT_FRONT + 7.5f;
+        V3 c = vmad(t->p[i], n, sg * off);
+        float gy = lat_height(t, i, sg * off);
+        float yaw = atan2f(d.x, d.z);
+        uint32_t col = team_color(team);
+        /* garage block: dark body with a team-coloured hatch */
+        mesh_box_y(m, c.x, gy, c.z, 8.4f, 6.8f, 4.6f, yaw, rgb(38, 42, 50), 1, th, 0.55f);
+        V3 face = vmad(c, n, -sg * 4.5f);
+        mesh_box_y(m, face.x, gy + 1.0f, face.z, 6.6f, 3.8f, 0.25f, yaw, col, 1, th, 0.72f);
+        mesh_box_y(m, face.x, gy + 5.0f, face.z, 7.4f, 0.7f, 0.3f, yaw, rgb(224, 226, 230), 1, th, 0.7f);
+        mesh_box_y(m, c.x, gy + 6.8f, c.z, 9.2f, 0.5f, 5.4f, yaw, th->roof_c, 1, th, 0.55f);
+        /* a strip of pit-lane boxes painted on the ground */
+        V3 boxp = vmad(t->p[i], n, sg * (t->half[i] + PIT_BOX));
+        mesh_box_y(m, boxp.x, boxp.y + 0.02f, boxp.z, 0.12f, 0.04f, 7.0f, yaw + 1.5708f, col, 0, th, 0.7f);
+    }
+    /* control tower at the start end */
+    float mpos = box_at(t, 0) - 40.0f;
+    int i = (int)((fmodf(mpos + t->len, t->len)) / t->ds) % t->n;
+    if (i < 0) i += t->n;
+    V3 d = t->d[i], n = t->nrm[i];
+    float off = t->half[i] + PIT_FRONT + 13.0f;
+    V3 c = vmad(t->p[i], n, sg * off);
+    float gy = lat_height(t, i, sg * off);
+    float yaw = atan2f(d.x, d.z);
+    mesh_box_y(m, c.x, gy, c.z, 5.0f, 15.0f, 5.0f, yaw, rgb(46, 52, 62), 1, th, 0.55f);
+    mesh_box_y(m, c.x, gy + 15.0f, c.z, 7.0f, 3.0f, 7.0f, yaw, rgb(28, 34, 44), 1, th, 0.55f);
+    uint32_t glass = th->night ? th->glow_a : rgb(120, 170, 210);
+    mesh_box_y(m, c.x, gy + 16.0f, c.z, 6.2f, 0.9f, 6.2f, yaw, glass, th->night ? 0 : 1, th, 0.7f);
+}
+
+/* ---- the whole circuit scene ------------------------------------------- */
+
+static void scene_ground_plane(TriMesh *m, const Track *t, const Theme *th) {
+    float x0 = t->minx - 420.0f, x1 = t->maxx + 420.0f;
+    float z0 = t->minz - 420.0f, z1 = t->maxz + 420.0f;
+    float gy = -8.0f;
+    int gx = 12, gz = 12;
+    for (int ix = 0; ix < gx; ix++) {
+        for (int iz = 0; iz < gz; iz++) {
+            float ax = mix(x0, x1, (float)ix / (float)gx);
+            float bx = mix(x0, x1, (float)(ix + 1) / (float)gx);
+            float az = mix(z0, z1, (float)iz / (float)gz);
+            float bz = mix(z0, z1, (float)(iz + 1) / (float)gz);
+            V3 a = v3(ax, gy, az), b = v3(bx, gy, az), c = v3(bx, gy, bz), d = v3(ax, gy, bz);
+            mesh_shade_quad(m, a, b, c, d, (ix + iz) % 2 == 0 ? th->ground2 : shadec(th->ground2, 0.92f), 0, th, 0.6f);
+        }
+    }
+}
+
+static void scene_mountains(TriMesh *m, const Track *t, const Theme *th) {
+    int seg = 72;
+    float R = 1350.0f;
+    V3 c = v3(t->cx, 0.0f, t->cz);
+    for (int k = 0; k < seg; k++) {
+        float a0 = FTAU * (float)k / (float)seg;
+        float a1 = FTAU * (float)(k + 1) / (float)seg;
+        float h0 = 120.0f + 150.0f * (0.5f + 0.5f * sinf((float)k * 2.37f)) * (0.5f + 0.5f * sinf((float)k * 0.73f + 1.0f));
+        float h1 = 120.0f + 150.0f * (0.5f + 0.5f * sinf((float)(k + 1) * 2.37f)) * (0.5f + 0.5f * sinf((float)(k + 1) * 0.73f + 1.0f));
+        V3 b0 = v3(c.x + cosf(a0) * R, -20.0f, c.z + sinf(a0) * R);
+        V3 b1 = v3(c.x + cosf(a1) * R, -20.0f, c.z + sinf(a1) * R);
+        V3 p0 = v3(c.x + cosf(a0) * (R + 120.0f), h0, c.z + sinf(a0) * (R + 120.0f));
+        V3 p1 = v3(c.x + cosf(a1) * (R + 120.0f), h1, c.z + sinf(a1) * (R + 120.0f));
+        uint32_t col = mixc(th->mountain, th->fog, k % 2 == 0 ? 0.35f : 0.45f);
+        mesh_shade_tri(m, b0, p0, p1, col, 0, th, 0.6f);
+        mesh_shade_tri(m, b0, p1, b1, shadec(col, 0.9f), 0, th, 0.6f);
+    }
+}
+
+static void scene_build(TriMesh *m, const Track *t, const Theme *th, int id) {
+    m->clear();
+    int n = t->n;
+    Rng rng;
+    rng.s = 0xB100D000u + (uint32_t)id * 7919u + 17u;
+    /* (The far ground is the sky pass's horizon fill; strips carry the near ground.) */
+
+    /* --- road, edge lines, kerbs, run-off and terrain ------------------- */
+    int prev_kerb_col[2] = { 0, 0 };
+    for (int i = 0; i < n; i++) {
+        int j = i + 1;
+        if (j == n) j = 0;
+        float hi = t->half[i], hj = t->half[j];
+        float bi = t->bank[i], bj = t->bank[j];
+        V3 pi = t->p[i], pj = t->p[j];
+        V3 ni = t->nrm[i], nj = t->nrm[j];
+        /* road surface, with a subtle patchwork of two asphalt tones */
+        uint32_t rc = ((i / 9) % 2 == 0) ? th->road : th->road2;
+        if ((t->tarmac[0][i] > 0.5f || t->tarmac[1][i] > 0.5f) && th->rain) rc = shadec(rc, 0.9f);
+        V3 rl0 = v3(pi.x + ni.x * hi, pi.y + bi * hi, pi.z + ni.z * hi);
+        V3 rr0 = v3(pi.x - ni.x * hi, pi.y - bi * hi, pi.z - ni.z * hi);
+        V3 rl1 = v3(pj.x + nj.x * hj, pj.y + bj * hj, pj.z + nj.z * hj);
+        V3 rr1 = v3(pj.x - nj.x * hj, pj.y - bj * hj, pj.z - nj.z * hj);
+        m->push(rl0, rr0, rr1, rc);
+        m->push(rl0, rr1, rl1, rc);
+        /* wet sheen streaks on the evening city circuit */
+        if (th->night && (i % 7) < 2) {
+            V3 o = v3(0.0f, 0.015f, 0.0f);
+            uint32_t sheen = (i % 14 == 0) ? rgb(62, 74, 110) : rgb(48, 56, 88);
+            float w = hi * 0.30f * ((float)((i % 5) + 1) / 5.0f);
+            V3 a = vadd(vmad(pi, ni, w), o); V3 b = vadd(vmad(pi, ni, -w), o);
+            V3 c = vadd(vmad(pj, nj, -w), o); V3 d = vadd(vmad(pj, nj, w), o);
+            m->push(a, b, c, sheen);
+            m->push(a, c, d, sheen);
+        }
+        /* white edge lines */
+        for (int s = 0; s < 2; s++) {
+            float sg = s == 0 ? 1.0f : -1.0f;
+            float in0 = hi - 0.50f, out0 = hi - 0.16f;
+            float in1 = hj - 0.50f, out1 = hj - 0.16f;
+            V3 a = v3(pi.x + ni.x * in0 * sg, pi.y + bi * in0 * sg + 0.02f, pi.z + ni.z * in0 * sg);
+            V3 b = v3(pi.x + ni.x * out0 * sg, pi.y + bi * out0 * sg + 0.02f, pi.z + ni.z * out0 * sg);
+            V3 c = v3(pj.x + nj.x * out1 * sg, pj.y + bj * out1 * sg + 0.02f, pj.z + nj.z * out1 * sg);
+            V3 d = v3(pj.x + nj.x * in1 * sg, pj.y + bj * in1 * sg + 0.02f, pj.z + nj.z * in1 * sg);
+            m->push(a, b, c, th->edge);
+            m->push(a, c, d, th->edge);
+        }
+        /* kerbs on the corners */
+        for (int s = 0; s < 2; s++) {
+            if (t->kerb[s][i] > 0.15f || t->kerb[s][j] > 0.15f) {
+                float sg = s == 0 ? 1.0f : -1.0f;
+                int band = (i / 3) % 2;
+                uint32_t kc = band == 0 ? th->kerb_a : th->kerb_b;
+                float in0 = hi, out0 = hi + 1.15f;
+                float in1 = hj, out1 = hj + 1.15f;
+                float y0i = lat_height(t, i, sg * in0), y0o = lat_height(t, i, sg * out0) + 0.05f;
+                float y1i = lat_height(t, j, sg * in1), y1o = lat_height(t, j, sg * out1) + 0.05f;
+                V3 a = v3(pi.x + ni.x * in0 * sg, y0i + 0.03f, pi.z + ni.z * in0 * sg);
+                V3 b = v3(pi.x + ni.x * out0 * sg, y0o, pi.z + ni.z * out0 * sg);
+                V3 c = v3(pj.x + nj.x * out1 * sg, y1o, pj.z + nj.z * out1 * sg);
+                V3 d = v3(pj.x + nj.x * in1 * sg, y1i + 0.03f, pj.z + nj.z * in1 * sg);
+                m->push(a, b, c, kc);
+                m->push(a, c, d, kc);
+                prev_kerb_col[s] = band;
+            }
+        }
+        /* run-off tarmac / gravel out to the barrier */
+        for (int s = 0; s < 2; s++) {
+            float sg = s == 0 ? 1.0f : -1.0f;
+            float w0 = t->wall[s][i] - 0.35f;
+            float w1 = t->wall[s][j] - 0.35f;
+            float inner = t->half[i] + (t->kerb[s][i] > 0.15f ? 1.15f : 0.0f);
+            float inner1 = t->half[j] + (t->kerb[s][j] > 0.15f ? 1.15f : 0.0f);
+            if (w0 > inner + 0.4f) {
+                uint32_t rc2;
+                int is_tarmac = t->tarmac[s][i] > 0.5f;
+                int is_gravel = !is_tarmac && t->gravel[s][i] > 0.5f;
+                if (!is_tarmac && !is_gravel) continue;
+                rc2 = is_tarmac ? th->tarmac_c : th->gravel_c;
+                V3 a = v3(pi.x + ni.x * inner * sg, lat_height(t, i, sg * inner) + 0.01f, pi.z + ni.z * inner * sg);
+                V3 b = v3(pi.x + ni.x * w0 * sg, lat_height(t, i, sg * w0), pi.z + ni.z * w0 * sg);
+                V3 c = v3(pj.x + nj.x * w1 * sg, lat_height(t, j, sg * w1), pj.z + nj.z * w1 * sg);
+                V3 d = v3(pj.x + nj.x * inner1 * sg, lat_height(t, j, sg * inner1) + 0.01f, pj.z + nj.z * inner1 * sg);
+                m->push(a, b, c, rc2);
+                m->push(a, c, d, rc2);
+            }
+        }
+        /* terrain strips either side (two bands out to 60 m) */
+        for (int s = 0; s < 2; s++) {
+            float sg = s == 0 ? 1.0f : -1.0f;
+            float start0 = t->wall[s][i] + 0.2f;
+            float start1 = t->wall[s][j] + 0.2f;
+            {
+                float e0 = start0;
+                float e1 = start0 + 78.0f;
+                float f0 = start1;
+                float f1 = start1 + 78.0f;
+                uint32_t gc = ((i / 14 + s) % 2 == 0) ? th->ground : th->ground2;
+                V3 a = v3(pi.x + ni.x * sg * e0, lat_height(t, i, sg * e0), pi.z + ni.z * sg * e0);
+                V3 b = v3(pi.x + ni.x * sg * e1, lat_height(t, i, sg * e1) - 1.8f, pi.z + ni.z * sg * e1);
+                V3 c = v3(pj.x + nj.x * sg * f1, lat_height(t, j, sg * f1) - 1.8f, pj.z + nj.z * sg * f1);
+                V3 d = v3(pj.x + nj.x * sg * f0, lat_height(t, j, sg * f0), pj.z + nj.z * sg * f0);
+                mesh_shade_quad(m, a, b, c, d, gc, 0, th, 0.6f);
+            }
+        }
+    }
+
+    /* --- barriers along both sides (every second sample) ----------------- */
+    for (int s = 0; s < 2; s++) {
+        float sg = s == 0 ? 1.0f : -1.0f;
+        float wall_h = (t->tarmac[s][0] > 0.5f && (s == t->pit)) ? 1.0f : 1.15f;
+        for (int i = 0; i < n; i += 2) {
+            int j = i + 2;
+            if (j >= n) j -= n;
+            float w0 = t->wall[s][i], w1 = t->wall[s][j];
+            float y0 = lat_height(t, i, sg * w0), y1 = lat_height(t, j, sg * w1);
+            V3 a = v3(t->p[i].x + t->nrm[i].x * sg * w0, y0, t->p[i].z + t->nrm[i].z * sg * w0);
+            V3 b = v3(t->p[j].x + t->nrm[j].x * sg * w1, y1, t->p[j].z + t->nrm[j].z * sg * w1);
+            V3 c = v3(b.x, y1 + wall_h, b.z);
+            V3 d = v3(a.x, y0 + wall_h, a.z);
+            uint32_t wc = ((i / 8) % 2 == 0) ? th->wall_a : th->wall_b;
+            if (th->night) wc = ((i / 8) % 2 == 0) ? rgb(62, 68, 90) : rgb(40, 44, 60);
+            mesh_shade_quad(m, a, b, c, d, wc, 0, th, 0.6f);
+            /* a thin top rail */
+            V3 a2 = v3(a.x, y0 + wall_h, a.z), b2 = v3(b.x, y1 + wall_h, b.z);
+            V3 c2 = v3(b2.x - t->nrm[j].x * sg * 0.35f, b2.y, b2.z - t->nrm[j].z * sg * 0.35f);
+            V3 d2 = v3(a2.x - t->nrm[i].x * sg * 0.35f, a2.y, a2.z - t->nrm[i].z * sg * 0.35f);
+            mesh_shade_quad(m, a2, b2, c2, d2, shadec(wc, 1.12f), 0, th, 0.6f);
+        }
+    }
+
+    /* --- start/finish chequered line and gantry -------------------------- */
+    {
+        int k0 = 0;
+        V3 n0 = t->nrm[0], d0 = t->d[0];
+        float half = t->half[0];
+        int cells = 20;
+        for (int c = 0; c < cells; c++) {
+            float l0 = -half + (2.0f * half) * (float)c / (float)cells;
+            float l1 = -half + (2.0f * half) * (float)(c + 1) / (float)cells;
+            uint32_t cc = (c % 2 == 0) ? rgb(238, 238, 234) : rgb(24, 24, 28);
+            V3 a = vmad(vmad(t->p[k0], n0, l0), d0, -1.6f);
+            V3 b = vmad(vmad(t->p[k0], n0, l1), d0, -1.6f);
+            V3 cc2 = vmad(b, d0, 3.2f);
+            V3 dd = vmad(a, d0, 3.2f);
+            a.y += 0.03f; b.y += 0.03f; cc2.y += 0.03f; dd.y += 0.03f;
+            m->push(a, b, cc2, cc);
+            m->push(a, cc2, dd, cc);
+        }
+        scene_gantry(m, t, th);
+    }
+    scene_pits(m, t, th);
+    scene_mountains(m, t, th);
+
+    /* --- grandstands at a few corners ------------------------------------ */
+    for (int g = 0; g < 4; g++) {
+        int idx = (int)((float)n * (0.12f + 0.24f * (float)g));
+        idx = idx % n;
+        /* pick the side with more room behind the barrier */
+        float cur = t->k[idx];
+        int side = 0;
+        if (cur > 0.0f) side = 1;
+        scene_grandstand(m, t, idx, side, th);
+    }
+
+    /* --- trackside scenery ----------------------------------------------- */
+    int step = (int)(7.0f / t->ds);
+    if (step < 2) step = 2;
+    for (int i = 0; i < n; i += step) {
+        float mline = track_along_line(t, i);
+        for (int s = 0; s < 2; s++) {
+            int side = s;
+            float sg = side == 0 ? 1.0f : -1.0f;
+            /* keep the pit straight clear of trees and houses */
+            float w = t->wall[side][i];
+            float r = rng_f(&rng);
+            if (id == 0) {
+                if (side == t->pit && mline > -PIT_IN - 120.0f && mline < PIT_OUT + 200.0f) {
+                    if (r < 0.25f) {
+                        V3 b = vmad(t->p[i], t->nrm[i], sg * (w + 2.5f));
+                        b.y = lat_height(t, i, sg * (w + 2.5f));
+                        scene_lamp(m, b, th, 7.0f);
+                    }
+                    continue;
+                }
+                if (r < 0.55f) {
+                    /* townhouse row behind the barrier */
+                    float off = w + 7.0f + rng_f(&rng) * 4.0f;
+                    V3 b = vmad(t->p[i], t->nrm[i], sg * off);
+                    b.y = lat_height(t, i, sg * off) - 0.3f;
+                    float ww = rng_range(&rng, 7.0f, 11.0f);
+                    float dd = rng_range(&rng, 8.0f, 12.0f);
+                    float hh = rng_range(&rng, 8.0f, 15.0f);
+                    uint32_t wall = rng_pick(&rng, 3) == 0 ? th->build_b : (rng_pick(&rng, 2) == 0 ? th->build_c : th->build_a);
+                    wall = mixc(wall, rgb(255, 255, 255), rng_f(&rng) * 0.12f);
+                    float yaw = atan2f(t->d[i].x, t->d[i].z) + rng_range(&rng, -0.08f, 0.08f);
+                    scene_house(m, b, ww, dd, hh, yaw, wall, th->roof_c, th);
+                } else if (r < 0.82f) {
+                    float off = w + 2.2f + rng_f(&rng) * 3.0f;
+                    V3 b = vmad(t->p[i], t->nrm[i], sg * off);
+                    b.y = lat_height(t, i, sg * off);
+                    if (rng_chance(&rng, 0.5f)) scene_palm(m, b, rng_range(&rng, 0.8f, 1.35f), th, &rng);
+                    else scene_lamp(m, b, th, 6.5f);
+                }
+            } else if (id == 1) {
+                if (side == t->pit && mline > -PIT_IN - 110.0f && mline < PIT_OUT + 170.0f) continue;
+                if (r < 0.10f) {
+                    float off = w + 3.0f + rng_f(&rng) * 4.0f;
+                    V3 b = vmad(t->p[i], t->nrm[i], sg * off);
+                    b.y = lat_height(t, i, sg * off);
+                    scene_lamp(m, b, th, 6.5f);
+                } else if (r < 0.90f) {
+                    float off = w + 3.5f + rng_f(&rng) * 22.0f;
+                    V3 b = vmad(t->p[i], t->nrm[i], sg * off);
+                    b.y = lat_height(t, i, sg * off);
+                    scene_autumn_tree(m, b, rng_range(&rng, 0.9f, 1.7f), th, &rng);
+                } else {
+                    float off = w + 8.0f + rng_f(&rng) * 6.0f;
+                    V3 b = vmad(t->p[i], t->nrm[i], sg * off);
+                    b.y = lat_height(t, i, sg * off) - 0.3f;
+                    scene_house(m, b, rng_range(&rng, 8.0f, 12.0f), rng_range(&rng, 9.0f, 12.0f), rng_range(&rng, 7.0f, 10.0f), atan2f(t->d[i].x, t->d[i].z), th->build_a, th->roof_c, th);
+                }
+            } else if (id == 2) {
+                if (side == t->pit && mline > -PIT_IN - 100.0f && mline < PIT_OUT + 150.0f) {
+                    if (r < 0.3f) {
+                        V3 b = vmad(t->p[i], t->nrm[i], sg * (w + 2.0f));
+                        b.y = lat_height(t, i, sg * (w + 2.0f));
+                        scene_lamp(m, b, th, 7.0f);
+                    }
+                    continue;
+                }
+                if (r < 0.15f) {
+                    float off = w + 2.0f + rng_f(&rng) * 2.0f;
+                    V3 b = vmad(t->p[i], t->nrm[i], sg * off);
+                    b.y = lat_height(t, i, sg * off);
+                    scene_lamp(m, b, th, 7.0f);
+                } else if (r < 0.78f) {
+                    float off = w + 4.0f + rng_f(&rng) * 12.0f;
+                    V3 b = vmad(t->p[i], t->nrm[i], sg * off);
+                    b.y = lat_height(t, i, sg * off) - 0.2f;
+                    float hh = rng_range(&rng, 18.0f, 46.0f);
+                    uint32_t wall = rng_pick(&rng, 3) == 0 ? th->build_b : (rng_pick(&rng, 2) == 0 ? th->build_c : th->build_a);
+                    scene_tower(m, b, rng_range(&rng, 10.0f, 16.0f), rng_range(&rng, 10.0f, 16.0f), hh, atan2f(t->d[i].x, t->d[i].z), wall, th, &rng);
+                }
+            } else if (id == 3) {
+                if (side == t->pit && mline > -PIT_IN - 100.0f && mline < PIT_OUT + 150.0f) continue;
+                if (r < 0.07f) {
+                    float off = w + 3.0f + rng_f(&rng) * 3.0f;
+                    V3 b = vmad(t->p[i], t->nrm[i], sg * off);
+                    b.y = lat_height(t, i, sg * off);
+                    scene_lamp(m, b, th, 6.0f);
+                } else if (r < 0.88f) {
+                    float off = w + 4.0f + rng_f(&rng) * 28.0f;
+                    V3 b = vmad(t->p[i], t->nrm[i], sg * off);
+                    b.y = lat_height(t, i, sg * off);
+                    scene_pine(m, b, rng_range(&rng, 1.0f, 2.0f), th, &rng);
+                } else {
+                    float off = w + 9.0f + rng_f(&rng) * 5.0f;
+                    V3 b = vmad(t->p[i], t->nrm[i], sg * off);
+                    b.y = lat_height(t, i, sg * off) - 0.3f;
+                    scene_house(m, b, rng_range(&rng, 8.0f, 12.0f), rng_range(&rng, 8.0f, 11.0f), rng_range(&rng, 5.0f, 8.0f), atan2f(t->d[i].x, t->d[i].z), th->build_a, th->roof_c, th);
+                }
+            } else {
+                if (side == t->pit && mline > -PIT_IN - 100.0f && mline < PIT_OUT + 150.0f) continue;
+                if (r < 0.07f) {
+                    float off = w + 2.5f + rng_f(&rng) * 2.0f;
+                    V3 b = vmad(t->p[i], t->nrm[i], sg * off);
+                    b.y = lat_height(t, i, sg * off);
+                    scene_lamp(m, b, th, 6.5f);
+                } else if (r < 0.42f) {
+                    float off = w + 5.0f + rng_f(&rng) * 30.0f;
+                    V3 b = vmad(t->p[i], t->nrm[i], sg * off);
+                    b.y = lat_height(t, i, sg * off);
+                    scene_rock(m, b, rng_range(&rng, 0.8f, 2.6f), th, &rng);
+                } else if (r < 0.62f) {
+                    float off = w + 3.0f + rng_f(&rng) * 8.0f;
+                    V3 b = vmad(t->p[i], t->nrm[i], sg * off);
+                    b.y = lat_height(t, i, sg * off);
+                    scene_cactus(m, b, rng_range(&rng, 0.8f, 1.5f), th, &rng);
+                } else if (r < 0.72f && fabsf(mline) < 420.0f) {
+                    /* old aerodrome hangars near the start */
+                    float off = w + 14.0f + rng_f(&rng) * 8.0f;
+                    V3 b = vmad(t->p[i], t->nrm[i], sg * off);
+                    b.y = lat_height(t, i, sg * off) - 0.3f;
+                    float yaw = atan2f(t->d[i].x, t->d[i].z);
+                    scene_house(m, b, rng_range(&rng, 14.0f, 20.0f), rng_range(&rng, 16.0f, 22.0f), rng_range(&rng, 6.0f, 9.0f), yaw, th->build_b, th->roof_c, th);
+                }
+            }
+        }
+    }
+    if (id == 1) scene_castle(m, t, th);
+}
+
+/* ---- the car ----------------------------------------------------------- */
+
+static uint32_t compound_color(int compound) {
+    switch (compound) {
+    case 0: return rgb(224, 40, 44);   /* soft */
+    case 1: return rgb(240, 206, 70);  /* medium */
+    case 2: return rgb(226, 228, 232); /* hard */
+    case 3: return rgb(70, 196, 96);   /* intermediate */
+    default: return rgb(66, 132, 232); /* wet */
+    }
+}
+
+/* Builds one 3D car at the Machine's position: body, wings, halo, wheels,
+ * helmet, team livery, compound stripes and the rear rain light. */
+static void car_build(TriMesh *m, const Machine *c, int who, const Theme *th, float clock) {
+    int team = who / 2;
+    uint32_t ink = team_color(team);
+    uint32_t ink2 = mixc(ink, rgb(255, 255, 255), 0.72f);
+    uint32_t dark = rgb(24, 26, 32);
+    uint32_t carbon = rgb(38, 40, 46);
+    V3 f = machine_fwd(c);
+    V3 l = machine_left(c);
+    V3 u = vnorm(c->up);
+    V3 base = c->p;
+    /* wheels first (so the body sits over them) */
+    for (int w = 0; w < 4; w++) {
+        float wx = (w % 2 == 0) ? 0.86f : -0.86f;
+        float wz = (w < 2) ? 1.80f : -1.80f;
+        V3 wc = vadd(base, vadd(vadd(vscale(l, wx), vscale(u, 0.36f)), vscale(f, wz)));
+        mesh_box_axes(m, wc, l, u, f, 0.17f, 0.36f, 0.36f, rgb(20, 21, 26), 1, th, 0.68f);
+        V3 sc = vadd(wc, vscale(l, wx > 0.0f ? 0.19f : -0.19f));
+        mesh_box_axes(m, sc, l, u, f, 0.025f, 0.21f, 0.21f, compound_color(c->compound), 1, th, 0.78f);
+    }
+    /* floor */
+    mesh_box_axes(m, vadd(base, vadd(vscale(u, 0.12f), vscale(f, 0.15f))), l, u, f, 0.60f, 0.035f, 1.55f, carbon, 1, th, 0.6f);
+    /* monocoque and engine cover */
+    mesh_box_axes(m, vadd(base, vadd(vscale(u, 0.42f), vscale(f, 0.10f))), l, u, f, 0.28f, 0.16f, 0.95f, ink, 1, th, 0.66f);
+    mesh_box_axes(m, vadd(base, vadd(vscale(u, 0.58f), vscale(f, -0.55f))), l, u, f, 0.14f, 0.22f, 0.55f, ink, 1, th, 0.66f);
+    /* nose cone */
+    mesh_box_axes(m, vadd(base, vadd(vscale(u, 0.34f), vscale(f, 1.35f))), l, u, f, 0.17f, 0.10f, 0.60f, ink, 1, th, 0.66f);
+    mesh_box_axes(m, vadd(base, vadd(vscale(u, 0.27f), vscale(f, 2.10f))), l, u, f, 0.09f, 0.06f, 0.45f, ink2, 1, th, 0.7f);
+    /* sidepods */
+    for (int s = -1; s <= 1; s += 2) {
+        V3 p = vadd(base, vadd(vadd(vscale(l, 0.46f * (float)s), vscale(u, 0.37f)), vscale(f, -0.35f)));
+        mesh_box_axes(m, p, l, u, f, 0.19f, 0.16f, 0.72f, ink, 1, th, 0.64f);
+        V3 p2 = vadd(base, vadd(vadd(vscale(l, 0.58f * (float)s), vscale(u, 0.45f)), vscale(f, 0.05f)));
+        mesh_box_axes(m, p2, l, u, f, 0.06f, 0.05f, 0.42f, ink2, 1, th, 0.66f);
+    }
+    /* cockpit opening and helmet */
+    mesh_box_axes(m, vadd(base, vadd(vscale(u, 0.60f), vscale(f, 0.20f))), l, u, f, 0.19f, 0.06f, 0.36f, dark, 1, th, 0.7f);
+    mesh_blob(m, base.x + u.x * 0.86f + f.x * 0.18f, base.y + u.y * 0.86f + f.y * 0.18f, base.z + u.z * 0.86f + f.z * 0.18f, 0.115f, 0.115f, 0.13f, ink2, 1, th, 0.72f, 0.6f);
+    /* halo */
+    mesh_box_axes(m, vadd(base, vadd(vscale(u, 0.99f), vscale(f, 0.32f))), l, u, f, 0.27f, 0.02f, 0.04f, dark, 1, th, 0.65f);
+    mesh_box_axes(m, vadd(base, vadd(vscale(u, 0.86f), vscale(f, 0.56f))), l, u, f, 0.025f, 0.13f, 0.025f, dark, 1, th, 0.65f);
+    /* front wing */
+    float dmg = c->damage;
+    if (dmg < 0.78f) {
+        mesh_box_axes(m, vadd(base, vadd(vscale(u, 0.14f), vscale(f, 2.46f))), l, u, f, 0.92f, 0.035f, 0.22f, ink2, 1, th, 0.68f);
+        for (int s = -1; s <= 1; s += 2) {
+            mesh_box_axes(m, vadd(base, vadd(vadd(vscale(l, 0.92f * (float)s), vscale(u, 0.22f)), vscale(f, 2.44f))), l, u, f, 0.025f, 0.18f, 0.25f, ink, 1, th, 0.66f);
+        }
+    }
+    /* rear wing and DRS flap */
+    float flap_open = c->flap;
+    mesh_box_axes(m, vadd(base, vadd(vscale(u, 0.94f + 0.05f * flap_open), vscale(f, -2.06f))), l, u, f, 0.56f, 0.035f, 0.16f, ink, 1, th, 0.66f);
+    if (flap_open > 0.15f) {
+        mesh_box_axes(m, vadd(base, vadd(vscale(u, 1.07f), vscale(f, -2.26f))), l, u, f, 0.53f, 0.022f, 0.09f, shadec(ink2, 0.9f), 1, th, 0.7f);
+    }
+    for (int s = -1; s <= 1; s += 2) {
+        mesh_box_axes(m, vadd(base, vadd(vadd(vscale(l, 0.56f * (float)s), vscale(u, 0.86f)), vscale(f, -2.03f))), l, u, f, 0.025f, 0.23f, 0.24f, ink, 1, th, 0.64f);
+    }
+    mesh_box_axes(m, vadd(base, vadd(vscale(u, 0.60f), vscale(f, -2.14f))), l, u, f, 0.035f, 0.28f, 0.05f, carbon, 1, th, 0.6f);
+    /* rear rain light — glows at night, in the wet, or under braking */
+    uint32_t light = rgb(255, 40, 30);
+    int bright = th->night || th->rain || c->brake > 0.15f;
+    mesh_box_axes(m, vadd(base, vadd(vscale(u, 0.52f), vscale(f, -2.26f))), l, u, f, 0.06f, 0.07f, 0.025f, bright ? light : rgb(140, 24, 20), 0, th, 0.7f);
+    /* boost exhaust glow */
+    if (c->boosting) {
+        float pulse = 0.6f + 0.4f * sinf(clock * 30.0f);
+        uint32_t bc = mixc(rgb(80, 160, 255), rgb(255, 170, 60), pulse);
+        mesh_box_axes(m, vadd(base, vadd(vscale(u, 0.30f), vscale(f, -2.32f))), l, u, f, 0.09f, 0.09f, 0.10f, bc, 0, th, 0.8f);
+    }
+}
+
+#endif

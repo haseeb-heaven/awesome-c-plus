@@ -139,7 +139,9 @@ if [ "$need_games_libc" = "1" ]; then
   echo "== games (software framebuffer -> canvas)"
   build_libc "$GAME_HEAP" "$BUILD/wasm_libc_games.o"
   if want last-drop; then build_core_game last-drop "$ROOT/games/last-drop" "$ROOT/games/last-drop/src/core.hp" "$ROOT/games/last-drop/wasm/lastdrop_wasm.cp"; fi
-  if want formula; then build_game formula "$ROOT/games/formula-cplus" "$ROOT/games/formula-cplus/wasm/formula_wasm.cp"; fi
+  # formula-cplus is now a 3D SDL3 desktop game (games/formula-cplus/src), so it is
+  # no longer built for the browser; web/wasm/formula.wasm keeps the earlier
+  # top-down build that the showcase page still loads.
   if want snake; then build_core_game snake "$ROOT/games/snake" "$ROOT/games/snake/src/core.cp" "$ROOT/games/snake/wasm/snake_wasm.cp"; fi
   if want maze-3d; then build_core_game maze-3d "$ROOT/games/maze-3d" "$ROOT/games/maze-3d/src/core.cp" "$ROOT/games/maze-3d/wasm/maze3d_wasm.cp"; fi
   if want retro-maze-3d; then build_core_game retro-maze-3d "$ROOT/games/retro-maze-3d" "$ROOT/games/retro-maze-3d/src/core.cp" "$ROOT/games/retro-maze-3d/wasm/retromaze_wasm.cp"; fi
