@@ -47,12 +47,22 @@ Clang/LLVM), then point `CPLUS=/path/to/c+` at it.
 The v0.3.3-alpha release publishes a macOS arm64 tarball, Linux tarballs and
 Linux packages, but no native Windows compiler binary yet. Options:
 
-- use WSL2 or Git Bash with the Linux toolchain, or
-- build the C+ compiler from source on Windows.
+- use WSL2 with the Linux toolchain and the Linux binaries (quickest), or
+- build the C+ compiler from source on Windows: the C+ repository's own
+  `.github/workflows/release.yml` builds `windows-x86_64` on `windows-2022`
+  with MSVC, CMake + Ninja and the official
+  `clang+llvm-20.1.8-x86_64-pc-windows-msvc` archive
+  (`cmake -G Ninja -DCPLUS_LLVM_PREFIX=...`, then `cmake --build`). That
+  produces `bin\c+.exe`; put it on `PATH` or set `$env:CPLUS` to its path.
 
-Each project still ships a `build.ps1` for the day `c+.exe` is available: it
-either builds (`.\build.ps1 -Release`) or explains why that project is not
-supported on Windows yet. See the per-project READMEs.
+Each project ships a `build.ps1` for the day `c+.exe` is available: it either
+builds (`.\build.ps1 -Release`) or explains why that project is not supported
+on Windows yet. macOS-only projects (`macos-computer-use`, and the AppKit GUIs
+of `smoo`, `red-browser`, `theos-reader`, `sewing-pattern`, `macos-launcher`)
+document a headless core build with `c+ build`, and `cplus-anything`'s checker
+is POSIX-only. No Windows binaries are attached to GitHub Releases yet; the
+`windows-x86_64` job in `.github/workflows/release.yml` is disabled and
+explains what enabling it takes. See the per-project READMEs.
 
 Tools needed on any platform: `bash`, `clang` (macOS ships it; Linux
 `apt install clang` / `dnf install clang`), `python3` (3.10+), and optionally
@@ -134,11 +144,79 @@ current machine; the recorded results live in
 ## 6. Release binaries
 
 Every project commits a release build to
-`dist/<project>/<project>-macos-arm64` (and other platforms where supported).
-They are built with `--release` and can be run directly:
+`dist/<project>/<project>-macos-arm64`. They are built with `--release` and
+can be run directly:
 
 ```sh
 ./dist/doom-cplus/doom-cplus-macos-arm64
+```
+
+### GitHub Release assets
+
+The [Releases](https://github.com/haseeb-heaven/awesome-c-plus/releases) page
+carries one asset per project and platform, named the same way as `dist/`:
+
+| Asset | Built on | Runs on |
+| --- | --- | --- |
+| `<project>-macos-arm64` | `macos-latest` (arm64 runner) | macOS 13+, Apple Silicon |
+| `<project>-linux-x86_64` | `ubuntu-latest` | Linux x86_64 with glibc |
+| `SHA256SUMS-macos-arm64.txt`, `SHA256SUMS-linux-x86_64.txt` | — | `sha256sum -c` / `shasum -a 256 -c` to verify the downloads |
+| `flock.wasm` | crow-flock's wasm32 build | Node / browsers |
+
+Download and run one:
+
+```sh
+gh release download v1.0.0 -R haseeb-heaven/awesome-c-plus -p 'uq-linux-x86_64'
+chmod +x uq-linux-x86_64
+./uq-linux-x86_64 --help
+```
+
+- **macOS**: the binaries are ad-hoc/locally built (not notarised). If
+  Gatekeeper blocks a download, clear the quarantine bit:
+  `xattr -d com.apple.quarantine <binary>`. Desktop apps and the games open
+  their native window; CLI tools run in Terminal.
+- **Linux**: the binaries are ELF x86_64. CLI tools, servers and TUI tools are
+  the complete application. Desktop apps and the games are compiled from
+  their portable core with a no-op window stub (`src/mac_window_stub.c`), so
+  they are driven headlessly — `--selftest`, `--bench`, or the CLI flags in
+  each project README. `macos-computer-use` is macOS-only and has no Linux
+  asset; `raylib-cplus` links the system raylib (`apt install libraylib-dev`)
+  and is skipped if that package is not available on the runner.
+- **Windows**: no `-windows-x86_64.exe` assets are published. See
+  [Windows](#windows) above — the C+ v0.3.3-alpha release has no Windows
+  compiler binary, so the toolchain would first have to be built from source
+  with MSVC/CMake (which the C+ repository's own CI does for
+  `windows-x86_64`); several projects' GUIs are also AppKit-only, and some
+  `build.ps1` scripts can only build a headless core. The `windows-x86_64`
+  job in `release.yml` is left disabled with the full explanation and the
+  steps to enable it.
+
+### Release pipeline
+
+`.github/workflows/release.yml` builds the assets:
+
+- **Triggers**: pushing a tag matching `v*`, or `workflow_dispatch` with a
+  `tag` input (default `v1.0.0`; the release for that tag must already exist).
+  The workflow file has to be on the default branch for `workflow_dispatch`.
+- **Jobs**: `linux-x86_64` (`ubuntu-latest`) and `macos-arm64` (`macos-latest`,
+  pinned by a `uname -m` check). Each job checks out the tag, runs
+  `scripts/bootstrap-toolchain.sh`, exports `CPLUS` / `CPLUS_BIN`, runs every
+  `<category>/<project>/build.sh --release`, copies the produced binary to
+  `staging/<project>-<os>-<arch>`, checks the file magic (ELF vs Mach-O),
+  writes `SHA256SUMS-<os>-<arch>.txt`, uploads the staging dir with
+  `actions/upload-artifact`, and then attaches them to the release with
+  `gh release upload <tag> ... --clobber`.
+- Per-project build failures (for example `macos-computer-use` on Linux) are
+  logged and skipped; the job fails only if no binary was produced.
+- `permissions: contents: write` with `GH_TOKEN: secrets.GITHUB_TOKEN` is
+  enough; no extra secrets are needed.
+
+To publish a new version:
+
+```sh
+gh release create v1.0.1 --title "C+ Showcase v1.0.1" --notes "..."
+gh workflow run release.yml -f tag=v1.0.1
+gh run watch
 ```
 
 ## CI
