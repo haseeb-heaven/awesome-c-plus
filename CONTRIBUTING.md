@@ -1,7 +1,7 @@
 # Contributing to the C+ Apps & Games Showcase
 
 Thanks for helping build real applications in C+! This repository is a
-showcase of 21 working projects built with the
+showcase of 41 working projects built with the
 [C+ compiler](https://github.com/haseeb-heaven/c-plus). Everything here is
 MIT-licensed and contributions are welcome.
 

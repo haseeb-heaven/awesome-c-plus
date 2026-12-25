@@ -2,7 +2,7 @@
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 ![C+](https://img.shields.io/badge/C%2B-v0.3.3--alpha-6e40c9.svg)
-![Projects: 21](https://img.shields.io/badge/projects-21-brightgreen.svg)
+![Projects: 41](https://img.shields.io/badge/projects-41-brightgreen.svg)
 ![Release: v1.0.0](https://img.shields.io/badge/release-v1.0.0-blue.svg)
 ![Platform: macOS | Linux | Windows](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey.svg)
 
@@ -24,7 +24,7 @@ plus `flock.wasm` and `SHA256SUMS.txt`).
 ## Download / Releases
 
 **Prebuilt binaries are attached to [Release v1.0.0](https://github.com/haseeb-heaven/awesome-c-plus/releases/tag/v1.0.0)**
-— all 21 apps and games, compiled in **release** mode with C+ v0.3.3-alpha for
+— all 41 apps and games, compiled in **release** mode with C+ v0.3.3-alpha for
 **macOS arm64** (Apple Silicon). Each binary is standalone and needs no
 toolchain.
 
@@ -65,7 +65,7 @@ CLI tools — `--help` lists their commands.
 - **Memory safety without a rewrite.** C+ adds deterministic RAII/`drop()`
   cleanup, nullability annotations and a static safety analyser on top of C, and
   still compiles through the host Clang/LLVM backend to native binaries.
-- **Built for real apps, not just demos.** These 21 projects exercise the
+- **Built for real apps, not just demos.** These 41 projects exercise the
   language across parsers, databases, servers, TUIs, native macOS apps, games
   and WebAssembly — with numbers to prove they hold up.
 - **Optional zero-heap stdlib.** When you want C++-style containers
@@ -74,7 +74,7 @@ CLI tools — `--help` lists their commands.
 
 ## Projects
 
-21 projects across five categories — all ✅ shipped, each with a release build,
+41 projects across five categories — all ✅ shipped, each with a release build,
 end-to-end tests, benchmarks and screenshots.
 
 | Category | Project | What it is | Benchmark goal | Status |
@@ -86,6 +86,12 @@ end-to-end tests, benchmarks and screenshots.
 | cli-devtools | **[catatui](cli-devtools/catatui/README.md)** | Terminal UI toolkit with a double-buffered cell grid | Full-screen frame render rate (200×60 cell grid) | ✅ shipped |
 | cli-devtools | **[cpip](cli-devtools/cpip/README.md)** | Fast pip-like installer using a local wheel cache | Cached-package install time vs `pip` | ✅ shipped |
 | cli-devtools | **[uq](cli-devtools/uq/README.md)** | Zero-dependency YAML / JSON / XML / TOML converter | Conversion throughput and startup time | ✅ shipped |
+| cli-devtools | **[cawk](cli-devtools/cawk/README.md)** | AWK core: Blood bawk 0.1.3 port | Fixed-corpus throughput vs bawk | ✅ shipped |
+| cli-devtools | **[cjq](cli-devtools/cjq/README.md)** | JSON query tool: Blood bjq 0.1.2 port | Fixed-corpus throughput vs bjq | ✅ shipped |
+| cli-devtools | **[ctools](cli-devtools/ctools/README.md)** | Drop-in PATH shims and aliases: Blood blood-tools 0.2.1 port | Shim generation time vs blood-tools | ✅ shipped |
+| cli-devtools | **[cgrep](cli-devtools/cgrep/README.md)** | Code searcher: Blood bgrep 0.1.9 port | Fixed-corpus throughput vs bgrep | ✅ shipped |
+| cli-devtools | **[cfd](cli-devtools/cfd/README.md)** | File finder: Blood bfd 0.1.5 port | Fixed-corpus traversal vs bfd | ✅ shipped |
+| cli-devtools | **[cdu](cli-devtools/cdu/README.md)** | Disk-usage analyzer: Blood bdu 0.1.3 port | Fixed-corpus scan vs bdu | ✅ shipped |
 | ai-agents | **[mu](ai-agents/mu/README.md)** | Thin LLM HTTP/SSE streaming CLI chat client | Time-to-first-token and RSS while streaming | ✅ shipped |
 | ai-agents | **[macos-computer-use](ai-agents/macos-computer-use/README.md)** | macOS Accessibility / CoreGraphics automation CLI | Per-action latency for AX queries, clicks and screenshots | ✅ shipped |
 | ai-agents | **[cplus-anything](ai-agents/cplus-anything/README.md)** | LLM porting skill: scripts + `SKILL.md` for translating code to idiomatic C+ | Port time and validation pass-rate on sample programs | ✅ shipped |
@@ -94,12 +100,26 @@ end-to-end tests, benchmarks and screenshots.
 | apps-desktop | **[macos-launcher](apps-desktop/macos-launcher/README.md)** | Fuzzy hotkey app launcher | Fuzzy match latency and time-to-launch | ✅ shipped |
 | apps-desktop | **[theos-reader](apps-desktop/theos-reader/README.md)** | Fast memory-mapped reading app for Theos Study Bible | Sustained 120 fps scroll, mmap startup time | ✅ shipped |
 | apps-desktop | **[sewing-pattern](apps-desktop/sewing-pattern/README.md)** | Cloth simulation and pattern layout tool | Simulation step rate and frame time | ✅ shipped |
+| apps-desktop | **[cedit](apps-desktop/cedit/README.md)** | SDL3 Markdown editor with source/split/preview, highlighting, outline and HTML export | Headless Markdown export time | ✅ shipped |
+| apps-desktop | **[nuklear-gui](apps-desktop/nuklear-gui/README.md)** | Real Nuklear GUI application on SDL3 | Headless GUI proof run time | ✅ shipped |
+| apps-desktop | **[microui](apps-desktop/microui/README.md)** | microui calculator and notes GUI on SDL3 | Headless GUI proof run time | ✅ shipped |
+| apps-desktop | **[olive-demo](apps-desktop/olive-demo/README.md)** | olive.c 2D software renderer still frames and SDL3 demo | Deterministic frame render time | ✅ shipped |
+| apps-desktop | **[stb-demos](apps-desktop/stb-demos/README.md)** | stb image and TrueType text demos | Image and text poster run time | ✅ shipped |
+| apps-desktop | **[calculator](apps-desktop/calculator/README.md)** | Expression calculator: CLI, ANSI TUI and Nuklear GUI | Proof mode run time | ✅ shipped |
+| apps-desktop | **[media-proofs](apps-desktop/media-proofs/README.md)** | image, text, audio and video C+ media proofs | Per-app proof run time | ✅ shipped |
 | games-3d | **[doom-cplus](games-3d/doom-cplus/README.md)** | Doom-style raycaster | Frames per second at full window resolution | ✅ shipped |
 | games-3d | **[raylib-cplus](games-3d/raylib-cplus/README.md)** | raylib C ABI bindings + demos: 8080 emulator, step sequencer, mandelbrot | Demo frame rate and emulated-8080 throughput | ✅ shipped |
 | games-3d | **[last-drop](games-3d/last-drop/README.md)** | 3D arena game | Frame rate / frame time at target resolution | ✅ shipped |
 | games-3d | **[formula-cplus](games-3d/formula-cplus/README.md)** | Procedural racing game with 5 circuits | Frame rate on all 5 circuits | ✅ shipped |
 | games-3d | **[marrow-diorama](games-3d/marrow-diorama/README.md)** | Voxel / diorama sandbox | Frame time with a large voxel scene | ✅ shipped |
 | games-3d | **[crow-flock](games-3d/crow-flock/README.md)** | Boids flock simulation, native + wasm | Agents simulated per frame (native and wasm) | ✅ shipped |
+| games-3d | **[doom-bloom](games-3d/doom-bloom/README.md)** | DOOM (shareware episode 1) engine port of BLOOM with SDL3 host | Headless proof simulation tics/sec | ✅ shipped |
+| games-3d | **[snake](games-3d/snake/README.md)** | SDL3 Snake game with audio | Headless proof run time | ✅ shipped |
+| games-3d | **[maze-3d](games-3d/maze-3d/README.md)** | raylib first-person 3D maze game | Raylib proof run time | ✅ shipped |
+| games-3d | **[tic-tac-toe](games-3d/tic-tac-toe/README.md)** | CLI tic-tac-toe game | Proof run time | ✅ shipped |
+| games-3d | **[pacman](games-3d/pacman/README.md)** | Pac-Man port on sokol (Metal/OpenGL) | 90-frame headless proof run | ✅ shipped |
+| games-3d | **[retro-maze-3d](games-3d/retro-maze-3d/README.md)** | Retro Maze 3D port on raylib | 45-frame headless proof run | ✅ shipped |
+| games-3d | **[sokol-demos](games-3d/sokol-demos/README.md)** | sokol OpenGL triangle and cube demos | Proof render run time | ✅ shipped |
 
 ## Screenshots
 
@@ -127,6 +147,12 @@ One horizontal reel per category — each cell links to the project README. The 
 <td align="center" valign="top"><a href="cli-devtools/catatui/README.md"><img src="docs/screenshots/catatui/dashboard.png" width="420" alt="catatui live dashboard rendered as a 96x28 terminal frame"></a><br><b>catatui</b><br><sub>Ratatui-style terminal UI toolkit</sub></td>
 <td align="center" valign="top"><a href="cli-devtools/cpip/README.md"><img src="docs/screenshots/cpip/session.png" width="420" alt="cpip terminal session: install from a local wheelhouse, list, verify and uninstall"></a><br><b>cpip</b><br><sub>offline pip-like wheel installer</sub></td>
 <td align="center" valign="top"><a href="cli-devtools/uq/README.md"><img src="docs/screenshots/uq/session.png" width="420" alt="uq terminal session converting JSON to YAML and TOML, running two get queries, TOML and XML to JSON, and showing a parse error"></a><br><b>uq</b><br><sub>zero-dependency multi-format converter and query tool</sub></td>
+<td align="center" valign="top"><a href="cli-devtools/cawk/README.md"><img src="docs/screenshots/cawk/session.png" width="420" alt="cawk terminal session running an AWK aggregation and version check"></a><br><b>cawk</b><br><sub>AWK core</sub></td>
+<td align="center" valign="top"><a href="cli-devtools/cjq/README.md"><img src="docs/screenshots/cjq/session.png" width="420" alt="cjq terminal session querying JSON with jq-style filters"></a><br><b>cjq</b><br><sub>JSON query tool</sub></td>
+<td align="center" valign="top"><a href="cli-devtools/ctools/README.md"><img src="docs/screenshots/ctools/session.png" width="420" alt="ctools terminal session initializing zsh aliases, writing shims and printing status JSON"></a><br><b>ctools</b><br><sub>Drop-in PATH shims and aliases</sub></td>
+<td align="center" valign="top"><a href="cli-devtools/cgrep/README.md"><img src="docs/screenshots/cgrep/session.png" width="420" alt="cgrep terminal session searching a fixture tree"></a><br><b>cgrep</b><br><sub>Code searcher</sub></td>
+<td align="center" valign="top"><a href="cli-devtools/cfd/README.md"><img src="docs/screenshots/cfd/session.png" width="420" alt="cfd terminal session finding files by type and literal pattern"></a><br><b>cfd</b><br><sub>File finder</sub></td>
+<td align="center" valign="top"><a href="cli-devtools/cdu/README.md"><img src="docs/screenshots/cdu/session.png" width="420" alt="cdu terminal session reporting apparent sizes"></a><br><b>cdu</b><br><sub>Disk-usage analyzer</sub></td>
 </tr>
 </table>
 
@@ -149,6 +175,13 @@ One horizontal reel per category — each cell links to the project README. The 
 <td align="center" valign="top"><a href="apps-desktop/macos-launcher/README.md"><img src="docs/screenshots/macos-launcher/macos-launcher-query.png" width="420" alt="macos-launcher AppKit panel with the fuzzy query chr showing matching applications"></a><br><b>macos-launcher</b><br><sub>Spotlight-style fuzzy hotkey launcher</sub></td>
 <td align="center" valign="top"><a href="apps-desktop/theos-reader/README.md"><img src="docs/screenshots/theos-reader/theos-reader.png" width="420" alt="theos-reader reading the sample book"></a><br><b>theos-reader</b><br><sub>fast memory-mapped reader</sub></td>
 <td align="center" valign="top"><a href="apps-desktop/sewing-pattern/README.md"><img src="docs/screenshots/sewing-pattern/sewing-pattern.png" width="420" alt="sewing-pattern cloth simulation preview at rest"></a><br><b>sewing-pattern</b><br><sub>cloth constraint solver and pattern layout tool</sub></td>
+<td align="center" valign="top"><a href="apps-desktop/cedit/README.md"><img src="docs/screenshots/cedit/split.png" width="420" alt="cedit split view with highlighted Markdown source, preview and heading outline"></a><br><b>cedit</b><br><sub>SDL3 Markdown editor with source/split/preview</sub></td>
+<td align="center" valign="top"><a href="apps-desktop/nuklear-gui/README.md"><img src="docs/screenshots/nuklear-gui/nuklear_gui.png" width="420" alt="Nuklear GUI window with buttons, slider, checkbox and text field"></a><br><b>nuklear-gui</b><br><sub>Real Nuklear GUI application on SDL3</sub></td>
+<td align="center" valign="top"><a href="apps-desktop/microui/README.md"><img src="docs/screenshots/microui/microui.png" width="420" alt="microui immediate-mode GUI window rendered with SDL3"></a><br><b>microui</b><br><sub>microui calculator and notes GUI on SDL3</sub></td>
+<td align="center" valign="top"><a href="apps-desktop/olive-demo/README.md"><img src="docs/screenshots/olive-demo/frame.png" width="420" alt="olive.c software-rendered 2D triangle frame"></a><br><b>olive-demo</b><br><sub>olive.c 2D software renderer still frames and SDL3 demo</sub></td>
+<td align="center" valign="top"><a href="apps-desktop/stb-demos/README.md"><img src="docs/screenshots/stb-demos/stb_image_plasma.png" width="420" alt="stb_image plasma demo rendered to PNG"></a><br><b>stb-demos</b><br><sub>stb image and TrueType text demos</sub></td>
+<td align="center" valign="top"><a href="apps-desktop/calculator/README.md"><img src="docs/screenshots/calculator/calculator_gui.png" width="420" alt="Nuklear calculator GUI after 2+3*4 = 14"></a><br><b>calculator</b><br><sub>Expression calculator</sub></td>
+<td align="center" valign="top"><a href="apps-desktop/media-proofs/README.md"><img src="docs/screenshots/media-proofs/text_proof.png" width="420" alt="TrueType text rasterised by stdlib/text.hp"></a><br><b>media-proofs</b><br><sub>image</sub></td>
 </tr>
 </table>
 
@@ -162,6 +195,13 @@ One horizontal reel per category — each cell links to the project README. The 
 <td align="center" valign="top"><a href="games-3d/formula-cplus/README.md"><img src="docs/screenshots/formula-cplus/formula-race.png" width="420" alt="formula-cplus procedural racing game on one of its five circuits"></a><br><b>formula-cplus</b><br><sub>procedural racing game with five circuits</sub></td>
 <td align="center" valign="top"><a href="games-3d/marrow-diorama/README.md"><img src="docs/screenshots/marrow-diorama/marrow-diorama.png" width="420" alt="marrow-diorama voxel diorama rendered with a DDA raytracer"></a><br><b>marrow-diorama</b><br><sub>voxel / diorama sandbox</sub></td>
 <td align="center" valign="top"><a href="games-3d/crow-flock/README.md"><img src="docs/screenshots/crow-flock/crow-flock.png" width="420" alt="crow-flock boids flock simulation window with 2048 simulated birds"></a><br><b>crow-flock</b><br><sub>boids flock simulation, native + wasm</sub></td>
+<td align="center" valign="top"><a href="games-3d/doom-bloom/README.md"><img src="docs/screenshots/doom-bloom/doom.png" width="420" alt="doom-bloom engine rendering a DOOM map frame"></a><br><b>doom-bloom</b><br><sub>DOOM (shareware episode 1) engine port of BLOOM with SDL3 host</sub></td>
+<td align="center" valign="top"><a href="games-3d/snake/README.md"><img src="docs/screenshots/snake/snake_gui.png" width="420" alt="Snake game running in an SDL3 window"></a><br><b>snake</b><br><sub>SDL3 Snake game with audio</sub></td>
+<td align="center" valign="top"><a href="games-3d/maze-3d/README.md"><img src="docs/screenshots/maze-3d/maze3d_gui.png" width="420" alt="Maze 3D first-person corridor with exit cube"></a><br><b>maze-3d</b><br><sub>raylib first-person 3D maze game</sub></td>
+<td align="center" valign="top"><a href="games-3d/tic-tac-toe/README.md"><img src="docs/screenshots/tic-tac-toe/session.png" width="420" alt="tic-tac-toe proof output"></a><br><b>tic-tac-toe</b><br><sub>CLI tic-tac-toe game</sub></td>
+<td align="center" valign="top"><a href="games-3d/pacman/README.md"><img src="docs/screenshots/pacman/pacman.gif" width="420" alt="Pac-Man gameplay animation"></a><br><b>pacman</b><br><sub>Pac-Man port on sokol (Metal/OpenGL)</sub></td>
+<td align="center" valign="top"><a href="games-3d/retro-maze-3d/README.md"><img src="docs/screenshots/retro-maze-3d/retro_maze_3d.gif" width="420" alt="Retro Maze 3D gameplay animation"></a><br><b>retro-maze-3d</b><br><sub>Retro Maze 3D port on raylib</sub></td>
+<td align="center" valign="top"><a href="games-3d/sokol-demos/README.md"><img src="docs/screenshots/sokol-demos/sokol_cube.png" width="420" alt="sokol cube demo rendered through OpenGL"></a><br><b>sokol-demos</b><br><sub>sokol OpenGL triangle and cube demos</sub></td>
 </tr>
 </table>
 
@@ -469,6 +509,130 @@ Every app and game was launched on macOS and captured while running. Each entry 
 
 [Read the crow-flock README →](games-3d/crow-flock/README.md)
 
+
+## Apps and games moved from the C+ compiler repository
+
+These projects live here now (and are gone from `haseeb-heaven/c-plus`); each has its own build script, tests, benchmark and screenshots.
+
+### cawk (cli-devtools)
+
+AWK core: Blood bawk 0.1.3 port. See the [cawk README](cli-devtools/cawk/README.md).
+
+![cawk terminal session running an AWK aggregation and version check](docs/screenshots/cawk/session.png)
+
+### cjq (cli-devtools)
+
+JSON query tool: Blood bjq 0.1.2 port. See the [cjq README](cli-devtools/cjq/README.md).
+
+![cjq terminal session querying JSON with jq-style filters](docs/screenshots/cjq/session.png)
+
+### ctools (cli-devtools)
+
+Drop-in PATH shims and aliases: Blood blood-tools 0.2.1 port. See the [ctools README](cli-devtools/ctools/README.md).
+
+![ctools terminal session initializing zsh aliases, writing shims and printing status JSON](docs/screenshots/ctools/session.png)
+
+### cgrep (cli-devtools)
+
+Code searcher: Blood bgrep 0.1.9 port. See the [cgrep README](cli-devtools/cgrep/README.md).
+
+![cgrep terminal session searching a fixture tree](docs/screenshots/cgrep/session.png)
+
+### cfd (cli-devtools)
+
+File finder: Blood bfd 0.1.5 port. See the [cfd README](cli-devtools/cfd/README.md).
+
+![cfd terminal session finding files by type and literal pattern](docs/screenshots/cfd/session.png)
+
+### cdu (cli-devtools)
+
+Disk-usage analyzer: Blood bdu 0.1.3 port. See the [cdu README](cli-devtools/cdu/README.md).
+
+![cdu terminal session reporting apparent sizes](docs/screenshots/cdu/session.png)
+
+### cedit (apps-desktop)
+
+SDL3 Markdown editor with source/split/preview, highlighting, outline and HTML export. See the [cedit README](apps-desktop/cedit/README.md).
+
+![cedit split view with highlighted Markdown source, preview and heading outline](docs/screenshots/cedit/split.png)
+
+### nuklear-gui (apps-desktop)
+
+Real Nuklear GUI application on SDL3. See the [nuklear-gui README](apps-desktop/nuklear-gui/README.md).
+
+![Nuklear GUI window with buttons, slider, checkbox and text field](docs/screenshots/nuklear-gui/nuklear_gui.png)
+
+### microui (apps-desktop)
+
+microui calculator and notes GUI on SDL3. See the [microui README](apps-desktop/microui/README.md).
+
+![microui immediate-mode GUI window rendered with SDL3](docs/screenshots/microui/microui.png)
+
+### olive-demo (apps-desktop)
+
+olive.c 2D software renderer still frames and SDL3 demo. See the [olive-demo README](apps-desktop/olive-demo/README.md).
+
+![olive.c software-rendered 2D triangle frame](docs/screenshots/olive-demo/frame.png)
+
+### stb-demos (apps-desktop)
+
+stb image and TrueType text demos. See the [stb-demos README](apps-desktop/stb-demos/README.md).
+
+![stb_image plasma demo rendered to PNG](docs/screenshots/stb-demos/stb_image_plasma.png)
+
+### calculator (apps-desktop)
+
+Expression calculator: CLI, ANSI TUI and Nuklear GUI. See the [calculator README](apps-desktop/calculator/README.md).
+
+![Nuklear calculator GUI after 2+3*4 = 14](docs/screenshots/calculator/calculator_gui.png)
+
+### media-proofs (apps-desktop)
+
+image, text, audio and video C+ media proofs. See the [media-proofs README](apps-desktop/media-proofs/README.md).
+
+![TrueType text rasterised by stdlib/text.hp](docs/screenshots/media-proofs/text_proof.png)
+
+### doom-bloom (games-3d)
+
+DOOM (shareware episode 1) engine port of BLOOM with SDL3 host. See the [doom-bloom README](games-3d/doom-bloom/README.md).
+
+![doom-bloom engine rendering a DOOM map frame](docs/screenshots/doom-bloom/doom.png)
+
+### snake (games-3d)
+
+SDL3 Snake game with audio. See the [snake README](games-3d/snake/README.md).
+
+![Snake game running in an SDL3 window](docs/screenshots/snake/snake_gui.png)
+
+### maze-3d (games-3d)
+
+raylib first-person 3D maze game. See the [maze-3d README](games-3d/maze-3d/README.md).
+
+![Maze 3D first-person corridor with exit cube](docs/screenshots/maze-3d/maze3d_gui.png)
+
+### tic-tac-toe (games-3d)
+
+CLI tic-tac-toe game. See the [tic-tac-toe README](games-3d/tic-tac-toe/README.md).
+
+![tic-tac-toe proof output](docs/screenshots/tic-tac-toe/session.png)
+
+### pacman (games-3d)
+
+Pac-Man port on sokol (Metal/OpenGL). See the [pacman README](games-3d/pacman/README.md).
+
+![Pac-Man gameplay animation](docs/screenshots/pacman/pacman.gif)
+
+### retro-maze-3d (games-3d)
+
+Retro Maze 3D port on raylib. See the [retro-maze-3d README](games-3d/retro-maze-3d/README.md).
+
+![Retro Maze 3D gameplay animation](docs/screenshots/retro-maze-3d/retro_maze_3d.gif)
+
+### sokol-demos (games-3d)
+
+sokol OpenGL triangle and cube demos. See the [sokol-demos README](games-3d/sokol-demos/README.md).
+
+![sokol cube demo rendered through OpenGL](docs/screenshots/sokol-demos/sokol_cube.png)
 
 ## Benchmarks
 
