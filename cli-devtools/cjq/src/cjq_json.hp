@@ -1,0 +1,613 @@
+/* bjq JSON DOM and parser: arena-allocated values, strict RFC 8259 reading.
+ *
+ * The parser never allocates per byte: strings without escapes are borrowed
+ * slices of the input buffer, containers grow geometrically inside the arena,
+ * and a depth cap turns pathological nesting into a clean diagnostic instead
+ * of a stack overflow. */
+#ifndef CPLUS_CLI_CJQ_JSON_HP
+#define CPLUS_CLI_CJQ_JSON_HP
+
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "stdlib/string.hp"
+
+#define BJ_ARENA_CHUNK ((size_t)65536)
+#define BJ_MAX_DEPTH 512
+
+typedef struct BjChunk {
+    struct BjChunk *next;
+    size_t used;
+    size_t cap;
+} BjChunk;
+
+class BjArena {
+    BjChunk *head;
+
+    BjArena() {
+        this->head = (BjChunk *)0;
+    }
+
+    void drop(void) {
+        BjChunk *c = this->head;
+        while (c != (BjChunk *)0) {
+            BjChunk *next = c->next;
+            free(c);
+            c = next;
+        }
+        this->head = (BjChunk *)0;
+    }
+
+    void *alloc(size_t n) {
+        size_t need = (n + 7u) & ~(size_t)7u;
+        if (need == 0u)
+            need = 8u;
+        BjChunk *c = this->head;
+        if (c == (BjChunk *)0 || c->used + need > c->cap) {
+            size_t cap = BJ_ARENA_CHUNK;
+            if (need > cap)
+                cap = need;
+            BjChunk *nc = (BjChunk *)malloc(sizeof(BjChunk) + cap);
+            if (nc == (BjChunk *)0) abort();
+            nc->next = this->head;
+            nc->used = 0;
+            nc->cap = cap;
+            this->head = nc;
+            c = nc;
+        }
+        void *p = (void *)((unsigned char *)(c + 1) + c->used);
+        c->used += need;
+        return p;
+    }
+
+    void *copy(const void *src, size_t n) {
+        void *dst = this->alloc(n);
+        if (n > 0u)
+            memcpy(dst, src, n);
+        return dst;
+    }
+};
+
+enum BjType { BJ_NULL = 0, BJ_BOOL, BJ_NUM, BJ_STR, BJ_ARR, BJ_OBJ };
+
+typedef struct BjValue BjValue;
+
+typedef struct BjMember {
+    const char *key;
+    size_t klen;
+    BjValue *val;
+} BjMember;
+
+struct BjValue {
+    int type;
+    int boolean;
+    double num;
+    const char *str;
+    size_t len;
+    BjValue **items;
+    BjMember *members;
+    size_t count;
+    size_t cap;
+};
+
+static BjValue *bj_new(BjArena *arena, int type) {
+    BjValue *v = (BjValue *)arena->alloc(sizeof(BjValue));
+    memset(v, 0, sizeof(BjValue));
+    v->type = type;
+    return v;
+}
+
+static BjValue *bj_make_null(BjArena *arena) {
+    return bj_new(arena, BJ_NULL);
+}
+
+static BjValue *bj_make_bool(BjArena *arena, int b) {
+    BjValue *v = bj_new(arena, BJ_BOOL);
+    v->boolean = b != 0;
+    return v;
+}
+
+static BjValue *bj_make_num(BjArena *arena, double d) {
+    BjValue *v = bj_new(arena, BJ_NUM);
+    v->num = d;
+    return v;
+}
+
+static BjValue *bj_make_str(BjArena *arena, const char *s, size_t len) {
+    BjValue *v = bj_new(arena, BJ_STR);
+    v->str = s;
+    v->len = len;
+    return v;
+}
+
+static BjValue *bj_make_arr(BjArena *arena) {
+    return bj_new(arena, BJ_ARR);
+}
+
+static BjValue *bj_grow(BjArena *arena, const void *old, size_t old_bytes,
+                        size_t new_bytes) {
+    void *next = arena->alloc(new_bytes);
+    if (old_bytes > 0u)
+        memcpy(next, old, old_bytes);
+    return next;
+}
+
+static void bj_arr_push(BjArena *arena, BjValue *arr, BjValue *v) {
+    if (arr->count == arr->cap) {
+        size_t ncap = arr->cap == 0u ? 4u : arr->cap * 2u;
+        arr->items = (BjValue **)bj_grow(arena, arr->items,
+                                         arr->count * sizeof(BjValue *),
+                                         ncap * sizeof(BjValue *));
+        arr->cap = ncap;
+    }
+    arr->items[arr->count++] = v;
+}
+
+static int bj_obj_find(const BjValue *obj, const char *key, size_t klen) {
+    size_t i;
+    for (i = 0; i < obj->count; i++) {
+        if (obj->members[i].klen == klen &&
+            memcmp(obj->members[i].key, key, klen) == 0)
+            return (int)i;
+    }
+    return -1;
+}
+
+static void bj_obj_add(BjArena *arena, BjValue *obj, char *key, size_t klen,
+                       BjValue *val) {
+    int existing = bj_obj_find(obj, key, klen);
+    if (existing >= 0) {
+        obj->members[existing].val = val;
+        return;
+    }
+    if (obj->count == obj->cap) {
+        size_t ncap = obj->cap == 0u ? 4u : obj->cap * 2u;
+        obj->members = (BjMember *)bj_grow(arena, obj->members,
+                                           obj->count * sizeof(BjMember),
+                                           ncap * sizeof(BjMember));
+        obj->cap = ncap;
+    }
+    obj->members[obj->count].key = key;
+    obj->members[obj->count].klen = klen;
+    obj->members[obj->count].val = val;
+    obj->count++;
+}
+
+typedef struct {
+    const char *src;
+    size_t len;
+    size_t pos;
+    BjArena *arena;
+    const char *err;
+    size_t err_pos;
+    int depth;
+} BjJsonParser;
+
+static int bj_jp_error(BjJsonParser *p, const char *msg) {
+    p->err = msg;
+    p->err_pos = p->pos;
+    return 0;
+}
+
+static void bj_jp_ws(BjJsonParser *p) {
+    while (p->pos < p->len) {
+        char c = p->src[p->pos];
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r')
+            p->pos++;
+        else
+            break;
+    }
+}
+
+static int bj_hex(int c) {
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if (c >= 'a' && c <= 'f')
+        return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F')
+        return c - 'A' + 10;
+    return -1;
+}
+
+static int bj_utf8_put(char *dst, size_t *n, unsigned cp) {
+    if (cp < 0x80u) {
+        dst[(*n)++] = (char)cp;
+    } else if (cp < 0x800u) {
+        dst[(*n)++] = (char)(0xc0u | (cp >> 6));
+        dst[(*n)++] = (char)(0x80u | (cp & 0x3fu));
+    } else if (cp < 0x10000u) {
+        dst[(*n)++] = (char)(0xe0u | (cp >> 12));
+        dst[(*n)++] = (char)(0x80u | ((cp >> 6) & 0x3fu));
+        dst[(*n)++] = (char)(0x80u | (cp & 0x3fu));
+    } else {
+        dst[(*n)++] = (char)(0xf0u | (cp >> 18));
+        dst[(*n)++] = (char)(0x80u | ((cp >> 12) & 0x3fu));
+        dst[(*n)++] = (char)(0x80u | ((cp >> 6) & 0x3fu));
+        dst[(*n)++] = (char)(0x80u | (cp & 0x3fu));
+    }
+    return 1;
+}
+
+static int bj_read_u16(BjJsonParser *p, unsigned *out) {
+    unsigned cp = 0;
+    int k;
+    if (p->pos + 4u > p->len)
+        return bj_jp_error(p, "incomplete unicode escape");
+    for (k = 0; k < 4; k++) {
+        int h = bj_hex((unsigned char)p->src[p->pos + (size_t)k]);
+        if (h < 0)
+            return bj_jp_error(p, "invalid unicode escape");
+        cp = (cp << 4) | (unsigned)h;
+    }
+    p->pos += 4u;
+    *out = cp;
+    return 1;
+}
+
+static BjValue *bj_jp_string(BjJsonParser *p) {
+    size_t start = ++p->pos;
+    size_t i = p->pos;
+    int escaped = 0;
+    while (i < p->len) {
+        unsigned char c = (unsigned char)p->src[i];
+        if (c == '"')
+            break;
+        if (c == '\\') {
+            escaped = 1;
+            i += 2u;
+            continue;
+        }
+        if (c < 0x20u) {
+            p->pos = i;
+            bj_jp_error(p, "control character in string");
+            return (BjValue *)0;
+        }
+        i++;
+    }
+    if (i >= p->len) {
+        p->pos = p->len;
+        bj_jp_error(p, "unterminated string");
+        return (BjValue *)0;
+    }
+    if (!escaped) {
+        BjValue *v = bj_make_str(p->arena, p->src + start, i - start);
+        p->pos = i + 1u;
+        return v;
+    }
+    BjArena *arena = p->arena;
+    char *buf = (char *)arena->alloc(p->len - start + 1u);
+    size_t n = 0;
+    p->pos = start;
+    while (p->pos < p->len && p->src[p->pos] != '"') {
+        unsigned char c = (unsigned char)p->src[p->pos++];
+        if (c != '\\') {
+            buf[n++] = (char)c;
+            continue;
+        }
+        char e = p->src[p->pos++];
+        switch (e) {
+            case '"': buf[n++] = '"'; break;
+            case '\\': buf[n++] = '\\'; break;
+            case '/': buf[n++] = '/'; break;
+            case 'b': buf[n++] = '\b'; break;
+            case 'f': buf[n++] = '\f'; break;
+            case 'n': buf[n++] = '\n'; break;
+            case 'r': buf[n++] = '\r'; break;
+            case 't': buf[n++] = '\t'; break;
+            case 'u': {
+                unsigned cp = 0;
+                if (!bj_read_u16(p, &cp))
+                    return (BjValue *)0;
+                if (cp >= 0xd800u && cp <= 0xdbffu) {
+                    unsigned lo = 0;
+                    if (p->pos + 2u > p->len || p->src[p->pos] != '\\' ||
+                        p->src[p->pos + 1u] != 'u') {
+                        bj_jp_error(p, "missing low surrogate");
+                        return (BjValue *)0;
+                    }
+                    p->pos += 2u;
+                    if (!bj_read_u16(p, &lo))
+                        return (BjValue *)0;
+                    if (lo < 0xdc00u || lo > 0xdfffu) {
+                        bj_jp_error(p, "invalid low surrogate");
+                        return (BjValue *)0;
+                    }
+                    cp = 0x10000u + ((cp - 0xd800u) << 10) + (lo - 0xdc00u);
+                } else if (cp >= 0xdc00u && cp <= 0xdfffu) {
+                    bj_jp_error(p, "unexpected low surrogate");
+                    return (BjValue *)0;
+                }
+                bj_utf8_put(buf, &n, cp);
+                break;
+            }
+            default:
+                bj_jp_error(p, "invalid escape in string");
+                return (BjValue *)0;
+        }
+    }
+    p->pos++;
+    return bj_make_str(p->arena, buf, n);
+}
+
+/* Object keys are only needed as a slice, so skip building a BjValue. */
+static int bj_jp_key_slice(BjJsonParser *p, const char **out, size_t *out_len) {
+    size_t start = p->pos + 1u;
+    size_t i = start;
+    while (i < p->len) {
+        unsigned char c = (unsigned char)p->src[i];
+        if (c == '"') {
+            p->pos = i + 1u;
+            *out = p->src + start;
+            *out_len = i - start;
+            return 0;
+        }
+        if (c == '\\') {
+            BjValue *v = bj_jp_string(p);
+            if (v == (BjValue *)0)
+                return -1;
+            *out = v->str;
+            *out_len = v->len;
+            return 0;
+        }
+        if (c < 0x20u) {
+            p->pos = i;
+            bj_jp_error(p, "control character in string");
+            return -1;
+        }
+        i++;
+    }
+    p->pos = p->len;
+    bj_jp_error(p, "unterminated string");
+    return -1;
+}
+
+static int bj_is_digit(char c) {
+    return c >= '0' && c <= '9';
+}
+
+static BjValue *bj_jp_string_value(BjJsonParser *p) {
+    return bj_jp_string(p);
+}
+
+static BjValue *bj_jp_number(BjJsonParser *p) {
+    size_t start = p->pos;
+    if (p->src[p->pos] == '-')
+        p->pos++;
+    if (p->pos >= p->len) {
+        bj_jp_error(p, "invalid number");
+        return (BjValue *)0;
+    }
+    if (p->src[p->pos] == '0') {
+        p->pos++;
+        if (p->pos < p->len && bj_is_digit(p->src[p->pos])) {
+            bj_jp_error(p, "leading zero in number");
+            return (BjValue *)0;
+        }
+    } else if (p->src[p->pos] >= '1' && p->src[p->pos] <= '9') {
+        while (p->pos < p->len && bj_is_digit(p->src[p->pos]))
+            p->pos++;
+    } else {
+        bj_jp_error(p, "invalid number");
+        return (BjValue *)0;
+    }
+    if (p->pos < p->len && p->src[p->pos] == '.') {
+        p->pos++;
+        if (p->pos >= p->len || !bj_is_digit(p->src[p->pos])) {
+            bj_jp_error(p, "invalid fraction in number");
+            return (BjValue *)0;
+        }
+        while (p->pos < p->len && bj_is_digit(p->src[p->pos]))
+            p->pos++;
+    }
+    if (p->pos < p->len && (p->src[p->pos] == 'e' || p->src[p->pos] == 'E')) {
+        p->pos++;
+        if (p->pos < p->len && (p->src[p->pos] == '+' || p->src[p->pos] == '-'))
+            p->pos++;
+        if (p->pos >= p->len || !bj_is_digit(p->src[p->pos])) {
+            bj_jp_error(p, "invalid exponent in number");
+            return (BjValue *)0;
+        }
+        while (p->pos < p->len && bj_is_digit(p->src[p->pos]))
+            p->pos++;
+    }
+    size_t n = p->pos - start;
+    char small[64];
+    char *tmp = small;
+    if (n >= sizeof(small)) {
+        BjArena *arena = p->arena;
+        tmp = (char *)arena->alloc(n + 1u);
+    }
+    memcpy(tmp, p->src + start, n);
+    tmp[n] = 0;
+    char *endp = (char *)0;
+    double d = strtod(tmp, &endp);
+    if (endp != tmp + n) {
+        bj_jp_error(p, "invalid number");
+        return (BjValue *)0;
+    }
+    BjValue *v = bj_make_num(p->arena, d);
+    v->str = p->src + start;
+    v->len = n;
+    return v;
+}
+
+static int bj_jp_literal(BjJsonParser *p, const char *word, size_t wlen,
+                         BjValue **out) {
+    if (p->pos + wlen > p->len || memcmp(p->src + p->pos, word, wlen) != 0) {
+        bj_jp_error(p, "invalid literal");
+        return 0;
+    }
+    p->pos += wlen;
+    if (word[0] == 'n')
+        *out = bj_make_null(p->arena);
+    else
+        *out = bj_make_bool(p->arena, word[0] == 't');
+    return 1;
+}
+
+static BjValue *bj_jp_value(BjJsonParser *p);
+
+static BjValue *bj_jp_array(BjJsonParser *p) {
+    BjValue *arr = bj_make_arr(p->arena);
+    p->pos++;
+    bj_jp_ws(p);
+    if (p->pos < p->len && p->src[p->pos] == ']') {
+        p->pos++;
+        return arr;
+    }
+    for (;;) {
+        BjValue *item = bj_jp_value(p);
+        if (item == (BjValue *)0)
+            return (BjValue *)0;
+        bj_arr_push(p->arena, arr, item);
+        bj_jp_ws(p);
+        if (p->pos >= p->len) {
+            bj_jp_error(p, "unterminated array");
+            return (BjValue *)0;
+        }
+        if (p->src[p->pos] == ',') {
+            p->pos++;
+            continue;
+        }
+        if (p->src[p->pos] == ']') {
+            p->pos++;
+            return arr;
+        }
+        bj_jp_error(p, "expected ',' or ']' in array");
+        return (BjValue *)0;
+    }
+}
+
+static BjValue *bj_jp_object(BjJsonParser *p) {
+    BjValue *obj = bj_new(p->arena, BJ_OBJ);
+    p->pos++;
+    bj_jp_ws(p);
+    if (p->pos < p->len && p->src[p->pos] == '}') {
+        p->pos++;
+        return obj;
+    }
+    for (;;) {
+        bj_jp_ws(p);
+        if (p->pos >= p->len || p->src[p->pos] != '"') {
+            bj_jp_error(p, "expected string key in object");
+            return (BjValue *)0;
+        }
+        const char *kptr = (const char *)0;
+        size_t klen = 0;
+        if (bj_jp_key_slice(p, &kptr, &klen) != 0)
+            return (BjValue *)0;
+        bj_jp_ws(p);
+        if (p->pos >= p->len || p->src[p->pos] != ':') {
+            bj_jp_error(p, "expected ':' after object key");
+            return (BjValue *)0;
+        }
+        p->pos++;
+        BjValue *val = bj_jp_value(p);
+        if (val == (BjValue *)0)
+            return (BjValue *)0;
+        bj_obj_add(p->arena, obj, (char *)kptr, klen, val);
+        bj_jp_ws(p);
+        if (p->pos >= p->len) {
+            bj_jp_error(p, "unterminated object");
+            return (BjValue *)0;
+        }
+        if (p->src[p->pos] == ',') {
+            p->pos++;
+            continue;
+        }
+        if (p->src[p->pos] == '}') {
+            p->pos++;
+            return obj;
+        }
+        bj_jp_error(p, "expected ',' or '}' in object");
+        return (BjValue *)0;
+    }
+}
+
+static BjValue *bj_jp_value(BjJsonParser *p) {
+    bj_jp_ws(p);
+    if (p->pos >= p->len) {
+        bj_jp_error(p, "unexpected end of input");
+        return (BjValue *)0;
+    }
+    char c = p->src[p->pos];
+    if (c == '{' || c == '[') {
+        p->depth++;
+        if (p->depth > BJ_MAX_DEPTH) {
+            bj_jp_error(p, "nesting too deep");
+            return (BjValue *)0;
+        }
+        BjValue *v = c == '{' ? bj_jp_object(p) : bj_jp_array(p);
+        p->depth--;
+        return v;
+    }
+    if (c == '"')
+        return bj_jp_string(p);
+    if (c == '-' || bj_is_digit(c))
+        return bj_jp_number(p);
+    if (c == 't') {
+        BjValue *v = (BjValue *)0;
+        if (!bj_jp_literal(p, "true", 4u, &v))
+            return (BjValue *)0;
+        return v;
+    }
+    if (c == 'f') {
+        BjValue *v = (BjValue *)0;
+        if (!bj_jp_literal(p, "false", 5u, &v))
+            return (BjValue *)0;
+        return v;
+    }
+    if (c == 'n') {
+        BjValue *v = (BjValue *)0;
+        if (!bj_jp_literal(p, "null", 4u, &v))
+            return (BjValue *)0;
+        return v;
+    }
+    bj_jp_error(p, "unexpected character");
+    return (BjValue *)0;
+}
+
+static BjValue *bj_parse_next(BjArena *arena, const char *src, size_t len,
+                              size_t *consumed, const char **err,
+                              size_t *err_pos) {
+    BjJsonParser p;
+    p.src = src;
+    p.len = len;
+    p.pos = 0;
+    p.arena = arena;
+    p.err = (const char *)0;
+    p.err_pos = 0;
+    p.depth = 0;
+    BjValue *root = bj_jp_value(&p);
+    if (root == (BjValue *)0) {
+        *err = p.err;
+        *err_pos = p.err_pos;
+        *consumed = p.pos;
+        return (BjValue *)0;
+    }
+    bj_jp_ws(&p);
+    *err = (const char *)0;
+    *err_pos = 0;
+    *consumed = p.pos;
+    return root;
+}
+
+static BjValue *bj_parse_json(BjArena *arena, const char *src, size_t len,
+                              const char **err, size_t *err_pos) {
+    size_t consumed = 0;
+    BjValue *root = bj_parse_next(arena, src, len, &consumed, err, err_pos);
+    if (root == (BjValue *)0)
+        return (BjValue *)0;
+    if (consumed != len) {
+        *err = "trailing data after JSON value";
+        *err_pos = consumed;
+        return (BjValue *)0;
+    }
+    *err = (const char *)0;
+    *err_pos = 0;
+    return root;
+}
+
+#endif

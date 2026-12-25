@@ -1,0 +1,715 @@
+/* bjq query syntax: recursive-descent parser for the documented filter subset.
+ *
+ * Grammar (lowest to highest precedence):
+ *   pipe   := comma ('|' comma)*
+ *   comma  := compare (',' compare)*
+ *   compare := postfix (('=='|'!='|'<'|'<='|'>'|'>=') postfix)?
+ *   postfix:= primary ('.' name | '[' ']' | '[' int ']' | '[' string ']'
+ *                      | '?')*
+ * Values, field names and indices are literals; builtins take fixed arity. */
+#ifndef CPLUS_CLI_CJQ_QUERY_HP
+#define CPLUS_CLI_CJQ_QUERY_HP
+
+#include "cjq_json.hp"
+
+enum BjQKind {
+    BQ_IDENTITY = 0,
+    BQ_FIELD,
+    BQ_INDEX,
+    BQ_ITER,
+    BQ_PIPE,
+    BQ_COMMA,
+    BQ_LITERAL,
+    BQ_LENGTH,
+    BQ_KEYS,
+    BQ_TYPE,
+    BQ_EMPTY,
+    BQ_NOT,
+    BQ_SELECT,
+    BQ_MAP,
+    BQ_ADD,
+    BQ_JOIN,
+    BQ_HAS,
+    BQ_CMP,
+    BQ_OBJECT,
+    BQ_PAIR,
+    BQ_ARRAY,
+    BQ_VAR,
+    BQ_ALT
+};
+
+enum { BQ_LIT_NULL = 0, BQ_LIT_BOOL, BQ_LIT_NUM, BQ_LIT_STR };
+enum { BQ_CMP_EQ = 0, BQ_CMP_NE, BQ_CMP_LT, BQ_CMP_LE, BQ_CMP_GT, BQ_CMP_GE };
+
+typedef struct BjQuery BjQuery;
+
+struct BjQuery {
+    int kind;
+    const char *name;
+    size_t name_len;
+    long index;
+    double num;
+    int boolean;
+    int lit_type;
+    int cmp;
+    int optional;
+    const char *raw;
+    size_t raw_len;
+    BjQuery *a;
+    BjQuery *b;
+    BjQuery *next;
+};
+
+typedef struct {
+    const char *s;
+    size_t len;
+    size_t pos;
+    BjArena *arena;
+    const char *err;
+    size_t err_pos;
+    int depth;
+} BjQParser;
+
+#define BQ_MAX_DEPTH 130
+#define BQ_MAX_SUFFIX_DEPTH 128
+
+static void bq_ws(BjQParser *p) {
+    while (p->pos < p->len) {
+        char c = p->s[p->pos];
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r')
+            p->pos++;
+        else
+            break;
+    }
+}
+
+static BjQuery *bq_fail(BjQParser *p, const char *msg) {
+    p->err = msg;
+    p->err_pos = p->pos;
+    return (BjQuery *)0;
+}
+
+static BjQuery *bq_new(BjQParser *p, int kind) {
+    BjArena *arena = p->arena;
+    BjQuery *q = (BjQuery *)arena->alloc(sizeof(BjQuery));
+    memset(q, 0, sizeof(BjQuery));
+    q->kind = kind;
+    return q;
+}
+
+static int bq_ident_start(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+}
+
+static int bq_ident_char(char c) {
+    return bq_ident_start(c) || (c >= '0' && c <= '9');
+}
+
+static char bq_peek(BjQParser *p) {
+    if (p->pos >= p->len)
+        return 0;
+    return p->s[p->pos];
+}
+
+static int bq_hex4(BjQParser *p, unsigned *out) {
+    unsigned cp = 0;
+    int k;
+    if (p->pos + 4u > p->len) {
+        bq_fail(p, "incomplete unicode escape in string");
+        return 0;
+    }
+    for (k = 0; k < 4; k++) {
+        int h = bj_hex((unsigned char)p->s[p->pos + (size_t)k]);
+        if (h < 0) {
+            bq_fail(p, "invalid unicode escape in string");
+            return 0;
+        }
+        cp = (cp << 4) | (unsigned)h;
+    }
+    p->pos += 4u;
+    *out = cp;
+    return 1;
+}
+
+/* Reads a double-quoted string into arena memory. */
+static int bq_string(BjQParser *p, const char **out, size_t *out_len) {
+    if (bq_peek(p) != '"') {
+        bq_fail(p, "expected string");
+        return 0;
+    }
+    p->pos++;
+    BjArena *arena = p->arena;
+    char *buf = (char *)arena->alloc(p->len - p->pos + 1u);
+    size_t n = 0;
+    while (p->pos < p->len && p->s[p->pos] != '"') {
+        unsigned char c = (unsigned char)p->s[p->pos++];
+        if (c != '\\') {
+            buf[n++] = (char)c;
+            continue;
+        }
+        if (p->pos >= p->len) {
+            bq_fail(p, "unterminated escape in string");
+            return 0;
+        }
+        char e = p->s[p->pos++];
+        switch (e) {
+            case '"': buf[n++] = '"'; break;
+            case '\\': buf[n++] = '\\'; break;
+            case '/': buf[n++] = '/'; break;
+            case 'b': buf[n++] = '\b'; break;
+            case 'f': buf[n++] = '\f'; break;
+            case 'n': buf[n++] = '\n'; break;
+            case 'r': buf[n++] = '\r'; break;
+            case 't': buf[n++] = '\t'; break;
+            case 'u': {
+                unsigned cp = 0;
+                if (!bq_hex4(p, &cp))
+                    return 0;
+                bj_utf8_put(buf, &n, cp);
+                break;
+            }
+            default:
+                bq_fail(p, "invalid escape in string");
+                return 0;
+        }
+    }
+    if (p->pos >= p->len) {
+        bq_fail(p, "unterminated string");
+        return 0;
+    }
+    p->pos++;
+    *out = buf;
+    *out_len = n;
+    return 1;
+}
+
+static BjQuery *bq_parse_pipe(BjQParser *p);
+static BjQuery *bq_compare(BjQParser *p);
+static BjQuery *bq_parse_pipe_inner(BjQParser *p);
+static BjQuery *bq_compare_inner(BjQParser *p);
+
+static BjQuery *bq_parse_pipe(BjQParser *p) {
+    if (p->depth >= BQ_MAX_DEPTH)
+        return bq_fail(p, "query nests more than 64 levels deep");
+    p->depth++;
+    BjQuery *q = bq_parse_pipe_inner(p);
+    p->depth--;
+    return q;
+}
+
+static BjQuery *bq_compare(BjQParser *p) {
+    if (p->depth >= BQ_MAX_DEPTH)
+        return bq_fail(p, "query nests more than 64 levels deep");
+    p->depth++;
+    BjQuery *q = bq_compare_inner(p);
+    p->depth--;
+    return q;
+}
+
+static BjQuery *bq_suffixes(BjQParser *p, BjQuery *node) {
+    int suffix_depth = 0;
+    for (;;) {
+        bq_ws(p);
+        char c = bq_peek(p);
+        if (c != '?' && c != '.' && c != '[')
+            return node;
+        if (++suffix_depth > BQ_MAX_SUFFIX_DEPTH)
+            return bq_fail(p, "query nests more than 64 levels deep");
+        if (c == '?') {
+            p->pos++;
+            node->optional = 1;
+            continue;
+        }
+        if (c == '.') {
+            p->pos++;
+            bq_ws(p);
+            BjQuery *field = bq_new(p, BQ_FIELD);
+            field->a = node;
+            if (bq_peek(p) == '"') {
+                if (!bq_string(p, &field->name, &field->name_len))
+                    return (BjQuery *)0;
+            } else if (bq_ident_start(bq_peek(p))) {
+                size_t start = p->pos;
+                while (p->pos < p->len && bq_ident_char(p->s[p->pos]))
+                    p->pos++;
+                field->name = p->s + start;
+                field->name_len = p->pos - start;
+            } else {
+                return bq_fail(p, "expected field name after '.'");
+            }
+            node = field;
+            continue;
+        }
+        if (c == '[') {
+            p->pos++;
+            bq_ws(p);
+            if (bq_peek(p) == ']') {
+                p->pos++;
+                BjQuery *iter = bq_new(p, BQ_ITER);
+                iter->a = node;
+                node = iter;
+                continue;
+            }
+            if (bq_peek(p) == '"') {
+                BjQuery *field = bq_new(p, BQ_FIELD);
+                field->a = node;
+                if (!bq_string(p, &field->name, &field->name_len))
+                    return (BjQuery *)0;
+                node = field;
+            } else {
+                int neg = 0;
+                if (bq_peek(p) == '-') {
+                    neg = 1;
+                    p->pos++;
+                }
+                if (!(bq_peek(p) >= '0' && bq_peek(p) <= '9'))
+                    return bq_fail(p, "invalid array index");
+                long idx = 0;
+                while (p->pos < p->len && p->s[p->pos] >= '0' &&
+                       p->s[p->pos] <= '9') {
+                    if (idx <= 1000000000L)
+                        idx = idx * 10 + (long)(p->s[p->pos] - '0');
+                    p->pos++;
+                }
+                BjQuery *ix = bq_new(p, BQ_INDEX);
+                ix->a = node;
+                ix->index = neg ? -idx : idx;
+                node = ix;
+            }
+            bq_ws(p);
+            if (bq_peek(p) != ']')
+                return bq_fail(p, "expected ']'");
+            p->pos++;
+            continue;
+        }
+        break;
+    }
+    return node;
+}
+
+static BjQuery *bq_number(BjQParser *p) {
+    size_t start = p->pos;
+    if (bq_peek(p) == '-')
+        p->pos++;
+    if (!(bq_peek(p) >= '0' && bq_peek(p) <= '9'))
+        return bq_fail(p, "invalid number in filter");
+    while (p->pos < p->len && p->s[p->pos] >= '0' && p->s[p->pos] <= '9')
+        p->pos++;
+    if (bq_peek(p) == '.') {
+        p->pos++;
+        if (!(bq_peek(p) >= '0' && bq_peek(p) <= '9'))
+            return bq_fail(p, "invalid number in filter");
+        while (p->pos < p->len && p->s[p->pos] >= '0' && p->s[p->pos] <= '9')
+            p->pos++;
+    }
+    size_t n = p->pos - start;
+    if (n >= 64u)
+        return bq_fail(p, "number too long in filter");
+    char buf[64];
+    memcpy(buf, p->s + start, n);
+    buf[n] = 0;
+    double d = strtod(buf, (char **)0);
+    BjQuery *q = bq_new(p, BQ_LITERAL);
+    q->lit_type = BQ_LIT_NUM;
+    q->num = d;
+    q->raw = p->s + start;
+    q->raw_len = n;
+    return q;
+}
+
+static BjQuery *bq_primary(BjQParser *p) {
+    bq_ws(p);
+    char c = bq_peek(p);
+    if (c == 0)
+        return bq_fail(p, "unexpected end of filter");
+    if (c == '$') {
+        p->pos++;
+        if (!bq_ident_start(bq_peek(p)))
+            return bq_fail(p, "expected variable name after '$'");
+        size_t start = p->pos;
+        while (p->pos < p->len && bq_ident_char(p->s[p->pos]))
+            p->pos++;
+        BjQuery *q = bq_new(p, BQ_VAR);
+        q->name = p->s + start;
+        q->name_len = p->pos - start;
+        return q;
+    }
+    if (c == '{') {
+        p->pos++;
+        BjQuery *obj = bq_new(p, BQ_OBJECT);
+        BjQuery **tail = &obj->a;
+        bq_ws(p);
+        if (bq_peek(p) == '}') {
+            p->pos++;
+            return obj;
+        }
+        for (;;) {
+            bq_ws(p);
+            const char *key = (const char *)0;
+            size_t key_len = 0;
+            BjQuery *pair = bq_new(p, BQ_PAIR);
+            char kc = bq_peek(p);
+            if (kc == '$') {
+                p->pos++;
+                if (!bq_ident_start(bq_peek(p)))
+                    return bq_fail(p, "expected variable name in object");
+                size_t start = p->pos;
+                while (p->pos < p->len && bq_ident_char(p->s[p->pos]))
+                    p->pos++;
+                key = p->s + start;
+                key_len = p->pos - start;
+                BjQuery *var = bq_new(p, BQ_VAR);
+                var->name = key;
+                var->name_len = key_len;
+                pair->a = var;
+            } else if (kc == '"') {
+                if (!bq_string(p, &key, &key_len))
+                    return (BjQuery *)0;
+                bq_ws(p);
+                if (bq_peek(p) != ':')
+                    return bq_fail(p, "expected ':' after object key");
+                p->pos++;
+                bq_ws(p);
+                pair->a = bq_compare(p);
+                if (pair->a == (BjQuery *)0)
+                    return (BjQuery *)0;
+            } else if (bq_ident_start(kc)) {
+                size_t start = p->pos;
+                while (p->pos < p->len && bq_ident_char(p->s[p->pos]))
+                    p->pos++;
+                key = p->s + start;
+                key_len = p->pos - start;
+                bq_ws(p);
+                if (bq_peek(p) == ':') {
+                    p->pos++;
+                    bq_ws(p);
+                    pair->a = bq_compare(p);
+                    if (pair->a == (BjQuery *)0)
+                        return (BjQuery *)0;
+                } else {
+                    BjQuery *id = bq_new(p, BQ_IDENTITY);
+                    BjQuery *fld = bq_new(p, BQ_FIELD);
+                    fld->a = id;
+                    fld->name = key;
+                    fld->name_len = key_len;
+                    pair->a = fld;
+                }
+            } else {
+                return bq_fail(p, "expected key in object");
+            }
+            pair->name = key;
+            pair->name_len = key_len;
+            *tail = pair;
+            tail = &pair->next;
+            bq_ws(p);
+            if (bq_peek(p) == ',') {
+                p->pos++;
+                continue;
+            }
+            if (bq_peek(p) == '}') {
+                p->pos++;
+                return obj;
+            }
+            return bq_fail(p, "expected ',' or '}' in object");
+        }
+    }
+    if (c == '[') {
+        p->pos++;
+        BjQuery *arr = bq_new(p, BQ_ARRAY);
+        bq_ws(p);
+        if (bq_peek(p) == ']') {
+            p->pos++;
+            return arr;
+        }
+        arr->a = bq_parse_pipe(p);
+        if (arr->a == (BjQuery *)0)
+            return (BjQuery *)0;
+        bq_ws(p);
+        if (bq_peek(p) != ']')
+            return bq_fail(p, "expected ']'");
+        p->pos++;
+        return arr;
+    }
+    if (c == '.') {
+        p->pos++;
+        BjQuery *node = bq_new(p, BQ_IDENTITY);
+        if (bq_ident_start(bq_peek(p))) {
+            size_t start = p->pos;
+            while (p->pos < p->len && bq_ident_char(p->s[p->pos]))
+                p->pos++;
+            BjQuery *field = bq_new(p, BQ_FIELD);
+            field->a = node;
+            field->name = p->s + start;
+            field->name_len = p->pos - start;
+            node = field;
+        } else if (bq_peek(p) == '"') {
+            BjQuery *field = bq_new(p, BQ_FIELD);
+            field->a = node;
+            if (!bq_string(p, &field->name, &field->name_len))
+                return (BjQuery *)0;
+            node = field;
+        }
+        return bq_suffixes(p, node);
+    }
+    if (c == '(') {
+        p->pos++;
+        BjQuery *inner = bq_parse_pipe(p);
+        if (inner == (BjQuery *)0)
+            return (BjQuery *)0;
+        bq_ws(p);
+        if (bq_peek(p) != ')')
+            return bq_fail(p, "expected ')'");
+        p->pos++;
+        return bq_suffixes(p, inner);
+    }
+    if (c == '"') {
+        const char *s = (const char *)0;
+        size_t slen = 0;
+        if (!bq_string(p, &s, &slen))
+            return (BjQuery *)0;
+        BjQuery *q = bq_new(p, BQ_LITERAL);
+        q->lit_type = BQ_LIT_STR;
+        q->name = s;
+        q->name_len = slen;
+        return q;
+    }
+    if (c == '-' || (c >= '0' && c <= '9'))
+        return bq_number(p);
+    if (bq_ident_start(c)) {
+        size_t start = p->pos;
+        while (p->pos < p->len && bq_ident_char(p->s[p->pos]))
+            p->pos++;
+        size_t n = p->pos - start;
+        const char *word = p->s + start;
+        if (n == 4u && memcmp(word, "true", 4u) == 0) {
+            BjQuery *q = bq_new(p, BQ_LITERAL);
+            q->lit_type = BQ_LIT_BOOL;
+            q->boolean = 1;
+            return q;
+        }
+        if (n == 5u && memcmp(word, "false", 5u) == 0) {
+            BjQuery *q = bq_new(p, BQ_LITERAL);
+            q->lit_type = BQ_LIT_BOOL;
+            q->boolean = 0;
+            return q;
+        }
+        if (n == 4u && memcmp(word, "null", 4u) == 0) {
+            BjQuery *q = bq_new(p, BQ_LITERAL);
+            q->lit_type = BQ_LIT_NULL;
+            return q;
+        }
+        if (n == 6u && memcmp(word, "length", 6u) == 0)
+            return bq_new(p, BQ_LENGTH);
+        if (n == 4u && memcmp(word, "keys", 4u) == 0)
+            return bq_new(p, BQ_KEYS);
+        if (n == 4u && memcmp(word, "type", 4u) == 0)
+            return bq_new(p, BQ_TYPE);
+        if (n == 5u && memcmp(word, "empty", 5u) == 0)
+            return bq_new(p, BQ_EMPTY);
+        if (n == 3u && memcmp(word, "not", 3u) == 0)
+            return bq_new(p, BQ_NOT);
+        if (n == 3u && memcmp(word, "add", 3u) == 0)
+            return bq_new(p, BQ_ADD);
+        if (n == 6u && memcmp(word, "select", 6u) == 0) {
+            bq_ws(p);
+            if (bq_peek(p) != '(')
+                return bq_fail(p, "expected '(' after select");
+            p->pos++;
+            BjQuery *arg = bq_parse_pipe(p);
+            if (arg == (BjQuery *)0)
+                return (BjQuery *)0;
+            bq_ws(p);
+            if (bq_peek(p) != ')')
+                return bq_fail(p, "expected ')' after select argument");
+            p->pos++;
+            BjQuery *q = bq_new(p, BQ_SELECT);
+            q->a = arg;
+            return q;
+        }
+        if (n == 3u && memcmp(word, "map", 3u) == 0) {
+            bq_ws(p);
+            if (bq_peek(p) != '(')
+                return bq_fail(p, "expected '(' after map");
+            p->pos++;
+            BjQuery *arg = bq_parse_pipe(p);
+            if (arg == (BjQuery *)0)
+                return (BjQuery *)0;
+            bq_ws(p);
+            if (bq_peek(p) != ')')
+                return bq_fail(p, "expected ')' after map argument");
+            p->pos++;
+            BjQuery *q = bq_new(p, BQ_MAP);
+            q->a = arg;
+            return q;
+        }
+        if (n == 4u && memcmp(word, "join", 4u) == 0) {
+            bq_ws(p);
+            if (bq_peek(p) != '(')
+                return bq_fail(p, "expected '(' after join");
+            p->pos++;
+            bq_ws(p);
+            const char *sep = (const char *)0;
+            size_t sep_len = 0;
+            if (!bq_string(p, &sep, &sep_len))
+                return (BjQuery *)0;
+            bq_ws(p);
+            if (bq_peek(p) != ')')
+                return bq_fail(p, "expected ')' after join argument");
+            p->pos++;
+            BjQuery *q = bq_new(p, BQ_JOIN);
+            q->name = sep;
+            q->name_len = sep_len;
+            return q;
+        }
+        if (n == 3u && memcmp(word, "has", 3u) == 0) {
+            bq_ws(p);
+            if (bq_peek(p) != '(')
+                return bq_fail(p, "expected '(' after has");
+            p->pos++;
+            bq_ws(p);
+            const char *key = (const char *)0;
+            size_t key_len = 0;
+            if (!bq_string(p, &key, &key_len))
+                return (BjQuery *)0;
+            bq_ws(p);
+            if (bq_peek(p) != ')')
+                return bq_fail(p, "expected ')' after has argument");
+            p->pos++;
+            BjQuery *q = bq_new(p, BQ_HAS);
+            q->name = key;
+            q->name_len = key_len;
+            return q;
+        }
+        return bq_fail(p, "unknown identifier in filter");
+    }
+    return bq_fail(p, "unexpected character in filter");
+}
+
+static BjQuery *bq_compare_inner(BjQParser *p) {
+    BjQuery *left = bq_primary(p);
+    if (left == (BjQuery *)0)
+        return (BjQuery *)0;
+    left = bq_suffixes(p, left);
+    bq_ws(p);
+    int cmp = -1;
+    if (p->pos + 1u < p->len) {
+        char a = p->s[p->pos];
+        char b = p->s[p->pos + 1u];
+        if (a == '=' && b == '=') cmp = BQ_CMP_EQ;
+        else if (a == '!' && b == '=') cmp = BQ_CMP_NE;
+        else if (a == '<' && b == '=') cmp = BQ_CMP_LE;
+        else if (a == '>' && b == '=') cmp = BQ_CMP_GE;
+    }
+    if (cmp >= 0) {
+        p->pos += 2u;
+        BjQuery *right = bq_compare(p);
+        if (right == (BjQuery *)0)
+            return (BjQuery *)0;
+        BjQuery *q = bq_new(p, BQ_CMP);
+        q->cmp = cmp;
+        q->a = left;
+        q->b = right;
+        return q;
+    }
+    if (bq_peek(p) == '<') cmp = BQ_CMP_LT;
+    else if (bq_peek(p) == '>') cmp = BQ_CMP_GT;
+    if (cmp >= 0) {
+        p->pos++;
+        BjQuery *right = bq_compare(p);
+        if (right == (BjQuery *)0)
+            return (BjQuery *)0;
+        BjQuery *q = bq_new(p, BQ_CMP);
+        q->cmp = cmp;
+        q->a = left;
+        q->b = right;
+        return q;
+    }
+    return left;
+}
+
+static BjQuery *bq_alt(BjQParser *p) {
+    BjQuery *left = bq_compare(p);
+    if (left == (BjQuery *)0)
+        return (BjQuery *)0;
+    for (;;) {
+        bq_ws(p);
+        if (!(p->pos + 1u < p->len && p->s[p->pos] == '/' &&
+              p->s[p->pos + 1u] == '/'))
+            return left;
+        p->pos += 2u;
+        BjQuery *right = bq_compare(p);
+        if (right == (BjQuery *)0)
+            return (BjQuery *)0;
+        BjQuery *q = bq_new(p, BQ_ALT);
+        q->a = left;
+        q->b = right;
+        left = q;
+    }
+}
+
+static BjQuery *bq_comma(BjQParser *p) {
+    BjQuery *left = bq_alt(p);
+    if (left == (BjQuery *)0)
+        return (BjQuery *)0;
+    for (;;) {
+        bq_ws(p);
+        if (bq_peek(p) != ',')
+            return left;
+        p->pos++;
+        BjQuery *right = bq_alt(p);
+        if (right == (BjQuery *)0)
+            return (BjQuery *)0;
+        BjQuery *q = bq_new(p, BQ_COMMA);
+        q->a = left;
+        q->b = right;
+        left = q;
+    }
+}
+
+static BjQuery *bq_parse_pipe_inner(BjQParser *p) {
+    BjQuery *left = bq_comma(p);
+    if (left == (BjQuery *)0)
+        return (BjQuery *)0;
+    for (;;) {
+        bq_ws(p);
+        if (bq_peek(p) != '|')
+            return left;
+        p->pos++;
+        BjQuery *right = bq_comma(p);
+        if (right == (BjQuery *)0)
+            return (BjQuery *)0;
+        BjQuery *q = bq_new(p, BQ_PIPE);
+        q->a = left;
+        q->b = right;
+        left = q;
+    }
+}
+
+static BjQuery *bj_parse_query(BjArena *arena, const char *src, size_t len,
+                               const char **err, size_t *err_pos) {
+    BjQParser p;
+    p.s = src;
+    p.len = len;
+    p.pos = 0;
+    p.arena = arena;
+    p.err = (const char *)0;
+    p.err_pos = 0;
+    p.depth = 0;
+    BjQuery *q = bq_parse_pipe(&p);
+    if (q == (BjQuery *)0) {
+        *err = p.err;
+        *err_pos = p.err_pos;
+        return (BjQuery *)0;
+    }
+    bq_ws(&p);
+    if (p.pos != p.len) {
+        *err = "unexpected trailing characters in filter";
+        *err_pos = p.pos;
+        return (BjQuery *)0;
+    }
+    *err = (const char *)0;
+    *err_pos = 0;
+    return q;
+}
+
+#endif

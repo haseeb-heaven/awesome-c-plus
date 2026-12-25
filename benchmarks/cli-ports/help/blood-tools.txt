@@ -1,0 +1,18 @@
+blood-tools - swap everyday Unix tools to pure-Blood drop-ins
+
+usage: blood-tools <command> [options]
+
+commands:
+  init <zsh|bash|fish> [--only rg,fd,du] [--all]   print a shell snippet to eval/source
+  shim [tool...] [--all] [--no-fallback] [--dir DIR]  install PATH shims
+  unshim [tool...] [--all] [--dir DIR]               remove blood-tools shims
+  status [--json] [--dir DIR] [--log FILE]           what is installed, shimmed and failing over
+
+With no --only/--all, init and shim use the drop-in ready set: rg fd du.
+--all covers: rg fd du jq awk (or bgrep bfd bdu bjq bawk).
+
+Shims run the Blood tool and fall back to the real one on exit 2 (jq also on exit 3) or a
+missing binary, and keep Blood's stderr out of a run the real tool answered; set
+BLOOD_SHIM_OFF=1 to bypass and BLOOD_SHIM_LOG to move the fallback log.
+
+Version 0.2.1.

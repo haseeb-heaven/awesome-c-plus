@@ -1,0 +1,117 @@
+bgrep 0.1.9
+Recursive line-oriented searcher written in Blood.
+
+USAGE:
+  bgrep [OPTIONS] PATTERN [PATH ...]
+  bgrep [OPTIONS] -e PATTERN ... [PATH ...]
+  bgrep --files [PATH ...]
+
+SEARCH OPTIONS:
+  -e, --regexp PATTERN        Pattern to search for (may repeat)
+  -f, --file FILE             Search for patterns from FILE, one per line
+  -F, --fixed-strings         Treat patterns as literal strings
+  -U, --multiline             Enable matching across multiple lines
+      --multiline-dotall      Allow '.' to match newlines when -U is enabled
+  -P, --pcre2                 Enable PCRE2 syntax (lookarounds, backreferences)
+      --auto-hybrid-regex     Use PCRE2 only when the pattern requires it
+      --engine ENGINE         Select regex engine: default, pcre2, or auto
+      --no-unicode            Disable Unicode mode (ASCII \w, \d, \s, \b and case folding)
+      --no-pcre2-unicode      Disable Unicode mode for PCRE2 patterns
+  -i, --ignore-case           Case-insensitive search (Unicode simple folding)
+  -s, --case-sensitive        Case-sensitive search (default)
+  -S, --smart-case            Case-insensitive if pattern has no uppercase
+  -v, --invert-match          Select non-matching lines
+  -w, --word-regexp           Match whole words only (Unicode word boundaries)
+  -x, --line-regexp           Only show matches surrounded by line boundaries
+  -a, --text                  Search binary files as if they were text
+      --binary                Search binary files (print notice, no raw bytes)
+  -z, --search-zip            Search compressed files (gzip, bzip2, xz, lz4, zstd)
+  -m, --max-count NUM         Limit matching lines per file
+  -j, --threads NUM           Number of worker threads (0 = auto)
+      --sort MODE             Sort ascending: none (default), path, modified, accessed, created
+      --sortr MODE            Sort descending: none, path, modified, accessed, created
+      --sort-files            Alias for --sort path
+      --no-sort-files         Disable result sorting (default)
+      --no-config             Never read configuration files
+      --cache / --no-cache    Reuse persistent search cache (opt-in; BGREP_CACHE=1)
+      --mmap / --no-mmap      Check a named file for NUL as ripgrep's mmap or read buffer does
+
+FILTER OPTIONS:
+  -d, --max-depth NUM         Limit directory traversal depth
+      --maxdepth NUM          Alias for --max-depth
+  -L, --follow                Follow symbolic links (with cycle detection)
+      --max-filesize SIZE     Skip walked files larger than SIZE (K/M/G suffix)
+  -g, --glob GLOB             Include or exclude paths matching GLOB
+      --iglob GLOB            Case-insensitive include/exclude GLOB
+      --glob-case-insensitive Process all glob patterns case insensitively
+      --no-glob-case-insensitive
+                              Restore case-sensitive glob matching (default)
+      --ignore-file PATH      Load additional gitignore-format rules from PATH
+      --ignore-file-case-insensitive
+                              Match ignore-file globs case insensitively
+      --no-ignore-dot         Don't read .ignore files
+      --no-ignore-global      Don't read the global gitignore
+      --no-ignore-exclude     Don't read .git/info/exclude
+      --no-ignore-files       Don't read any --ignore-file
+      --one-file-system       Don't cross file system boundaries
+      --require-git           Only respect ignore files inside git repositories (default)
+  -t, --type TYPE             Only search files matching TYPE (repeatable)
+  -T, --type-not TYPE         Exclude files matching TYPE (repeatable)
+      --type-add SPEC         Add a new glob for a file type (NAME:GLOB)
+      --type-clear TYPE       Clear all globs previously defined for TYPE
+      --type-list             Print all built-in file types and exit 0
+  -E, --encoding ENC          Text encoding: auto, none, utf-8, utf-16, utf-16le,
+                              utf-16be, latin1, iso-8859-1, windows-1252, cp1252
+      --no-encoding           Reset encoding to auto (default)
+  -., --hidden                Search hidden files and directories
+      --no-hidden             Don't search hidden files and directories
+      --no-ignore             Ignore .gitignore and .ignore files
+      --no-ignore-vcs         Ignore .gitignore/.git/info/exclude (keep .ignore)
+      --no-ignore-parent      Don't respect ignore files in parent directories
+      --no-require-git        Respect .gitignore files even outside a git repository
+  -u, --unrestricted          Reduce filtering (-u no-ignore, -uu hidden, -uuu binary)
+
+OUTPUT OPTIONS:
+  -c, --count                 Print matching line count per file
+      --count-matches         Print individual match count per file
+      --include-zero          Print 0 counts under -c/--count-matches
+  -l, --files-with-matches    Print paths with at least one match
+      --files-without-match   Print paths with no matches
+      --files                 Print each file that would be searched
+      --json                  Emit ripgrep-compatible JSON Lines
+  -o, --only-matching         Print each matching span on its own line
+  -r, --replace TEXT          Replace matches with TEXT ($0, $1, ${name}, $$)
+  -q, --quiet                 Suppress stdout and exit 0 on first match
+  -p, --pretty                Alias for --color always --heading --line-number
+      --heading               Print file path heading above matches (TTY default)
+      --no-heading            Print file path on every matching line
+  -H, --with-filename         Print file path prefix
+  -I, --no-filename           Suppress file path prefix
+  -n, --line-number           Print 1-based line numbers (TTY default)
+  -N, --no-line-number        Suppress line numbers
+      --column                Print 1-based column number (implies -n)
+      --vimgrep               Print path:line:col:text once per match
+      --stats                 Print summary search statistics
+      --passthru              Print both matching and non-matching lines
+      --crlf                  Treat CRLF (\r\n) as line terminator
+  -b, --byte-offset           Print 0-based byte offset for each line or match
+  -0, --null                  Terminate/separate file paths with NUL bytes
+      --null-data             Use NUL as the line terminator instead of newline
+      --path-separator SEP    Replace '/' in printed paths with SEP
+  -M, --max-columns NUM       Omit lines longer than NUM bytes (0 disables)
+      --max-columns-preview   Print a preview for lines exceeding --max-columns
+  -A, --after-context NUM     Print NUM lines after each match
+  -B, --before-context NUM    Print NUM lines before each match
+  -C, --context NUM           Print NUM lines before and after each match
+      --trim                  Trim leading ASCII whitespace on printed lines
+      --context-separator SEP Print SEP between non-adjacent context groups
+      --no-context-separator  Omit the context group separator
+      --color WHEN            never, always, auto, or ansi
+      --line-buffered         Flush stdout after each output chunk
+      --block-buffered        Buffer stdout in 64 KiB blocks
+      --field-match-separator SEP
+      --field-context-separator SEP
+      --hyperlink-format FMT  none, default (OSC-8 file:// paths), or a terminal's target
+      --no-messages           Suppress file error messages
+  -h, --help                  Print this help message and exit 0
+  -V, --version               Print version and exit 0
