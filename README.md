@@ -103,19 +103,83 @@ end-to-end tests, benchmarks and screenshots.
 
 ## Screenshots
 
+Every app and game was launched on macOS and captured while running. Start with the horizontal film strip below, then scroll the full-size captures further down — each entry has a quick lede, the full-size capture(s) from `docs/screenshots/<project>/`, and a link to the project README.
+
+### Film strip
+
+One horizontal reel per category — each cell links to the project README. The row scrolls sideways when it is wider than the page, like a film strip.
+
+**compilers-infra**
+
+<table>
+<tr>
+<td align="center" valign="top"><a href="compilers-infra/python-parser/README.md"><img src="docs/screenshots/python-parser/ast-output.png" width="420" alt="python-parser printing a JSON AST and a line:col error for a Python sample"></a><br><b>python-parser</b><br><sub>zero-copy Python 3 parser and AST</sub></td>
+<td align="center" valign="top"><a href="compilers-infra/cplusdb/README.md"><img src="docs/screenshots/cplusdb/session.png" width="420" alt="cplusdb terminal session: init, commit, branch and a three-way merge conflict"></a><br><b>cplusdb</b><br><sub>single-file Git-style database</sub></td>
+<td align="center" valign="top"><a href="compilers-infra/rivet-actors/README.md"><img src="docs/screenshots/rivet-actors/session.png" width="420" alt="rivet-actors script check, RPC session and data directory listing"></a><br><b>rivet-actors</b><br><sub>durable realtime actor runtime</sub></td>
+<td align="center" valign="top"><a href="compilers-infra/stillroom-backend/README.md"><img src="docs/screenshots/stillroom-backend/routes.png" width="420" alt="stillroom-backend answering every HTTP route via curl, including arena stats"></a><br><b>stillroom-backend</b><br><sub>minimal HTTP/1.1 JSON server</sub></td>
+</tr>
+</table>
+
+**cli-devtools**
+
+<table>
+<tr>
+<td align="center" valign="top"><a href="cli-devtools/batatui/README.md"><img src="docs/screenshots/batatui/dashboard.png" width="420" alt="batatui live dashboard rendered as a 96x28 terminal frame"></a><br><b>batatui</b><br><sub>Ratatui-style terminal UI toolkit</sub></td>
+<td align="center" valign="top"><a href="cli-devtools/cpip/README.md"><img src="docs/screenshots/cpip/session.png" width="420" alt="cpip terminal session: install from a local wheelhouse, list, verify and uninstall"></a><br><b>cpip</b><br><sub>offline pip-like wheel installer</sub></td>
+<td align="center" valign="top"><a href="cli-devtools/uq/README.md"><img src="docs/screenshots/uq/session.png" width="420" alt="uq terminal session converting JSON to YAML and TOML, running two get queries, TOML and XML to JSON, and showing a parse error"></a><br><b>uq</b><br><sub>zero-dependency multi-format converter and query tool</sub></td>
+</tr>
+</table>
+
+**ai-agents**
+
+<table>
+<tr>
+<td align="center" valign="top"><a href="ai-agents/mu/README.md"><img src="docs/screenshots/mu/mu-terminal.png" width="420" alt="mu terminal session: one-shot mock stream, interactive /ring and /clear"></a><br><b>mu</b><br><sub>thin LLM chat CLI over HTTP/SSE</sub></td>
+<td align="center" valign="top"><a href="ai-agents/macos-computer-use/README.md"><img src="docs/screenshots/macos-computer-use/cli-terminal.png" width="420" alt="macos-computer-use CLI exercising permissions, windows, clipboard and screenshots"></a><br><b>macos-computer-use</b><br><sub>Accessibility + CoreGraphics automation CLI</sub></td>
+<td align="center" valign="top"><a href="ai-agents/cplus-anything/README.md"><img src="docs/screenshots/cplus-anything/cplus-anything-terminal.png" width="420" alt="cplus-anything safety checker output and differential test run"></a><br><b>cplus-anything</b><br><sub>LLM porting skill + checker + differential harness</sub></td>
+</tr>
+</table>
+
+**apps-desktop**
+
+<table>
+<tr>
+<td align="center" valign="top"><a href="apps-desktop/smoo/README.md"><img src="docs/screenshots/smoo/smoo-editor.png" width="420" alt="smoo native macOS text editor window editing a sample file"></a><br><b>smoo</b><br><sub>minimal native text editor</sub></td>
+<td align="center" valign="top"><a href="apps-desktop/red-browser/README.md"><img src="docs/screenshots/red-browser/red-browser-start.png" width="420" alt="red-browser native AppKit browser showing its start page"></a><br><b>red-browser</b><br><sub>tiny native browser</sub></td>
+<td align="center" valign="top"><a href="apps-desktop/macos-launcher/README.md"><img src="docs/screenshots/macos-launcher/macos-launcher-query.png" width="420" alt="macos-launcher AppKit panel with the fuzzy query chr showing matching applications"></a><br><b>macos-launcher</b><br><sub>Spotlight-style fuzzy hotkey launcher</sub></td>
+<td align="center" valign="top"><a href="apps-desktop/theos-reader/README.md"><img src="docs/screenshots/theos-reader/theos-reader.png" width="420" alt="theos-reader reading the sample book"></a><br><b>theos-reader</b><br><sub>fast memory-mapped reader</sub></td>
+<td align="center" valign="top"><a href="apps-desktop/sewing-pattern/README.md"><img src="docs/screenshots/sewing-pattern/sewing-pattern.png" width="420" alt="sewing-pattern cloth simulation preview at rest"></a><br><b>sewing-pattern</b><br><sub>cloth constraint solver and pattern layout tool</sub></td>
+</tr>
+</table>
+
+**games-3d**
+
+<table>
+<tr>
+<td align="center" valign="top"><a href="games-3d/doom-cplus/README.md"><img src="docs/screenshots/doom-cplus/doom-gameplay.png" width="420" alt="doom-cplus Doom-style raycaster gameplay window"></a><br><b>doom-cplus</b><br><sub>Doom-style software raycaster</sub></td>
+<td align="center" valign="top"><a href="games-3d/raylib-cplus/README.md"><img src="docs/screenshots/raylib-cplus/raylib-cplus-demos.png" width="420" alt="raylib-cplus demos window: 8080 emulator, step sequencer and Mandelbrot renderer"></a><br><b>raylib-cplus</b><br><sub>raylib C ABI bindings + three demos</sub></td>
+<td align="center" valign="top"><a href="games-3d/last-drop/README.md"><img src="docs/screenshots/last-drop/last-drop-warden.png" width="420" alt="last-drop 3D arena game, WARDEN boss fight"></a><br><b>last-drop</b><br><sub>3D arena game with three bosses</sub></td>
+<td align="center" valign="top"><a href="games-3d/formula-cplus/README.md"><img src="docs/screenshots/formula-cplus/formula-race.png" width="420" alt="formula-cplus procedural racing game on one of its five circuits"></a><br><b>formula-cplus</b><br><sub>procedural racing game with five circuits</sub></td>
+<td align="center" valign="top"><a href="games-3d/marrow-diorama/README.md"><img src="docs/screenshots/marrow-diorama/marrow-diorama.png" width="420" alt="marrow-diorama voxel diorama rendered with a DDA raytracer"></a><br><b>marrow-diorama</b><br><sub>voxel / diorama sandbox</sub></td>
+<td align="center" valign="top"><a href="games-3d/crow-flock/README.md"><img src="docs/screenshots/crow-flock/crow-flock.png" width="420" alt="crow-flock boids flock simulation window with 2048 simulated birds"></a><br><b>crow-flock</b><br><sub>boids flock simulation, native + wasm</sub></td>
+</tr>
+</table>
+
+### Full-size captures
+
 Every app and game was launched on macOS and captured while running. Each entry below is a quick lede, the full-size capture(s) from `docs/screenshots/<project>/`, and a link to the project README.
 
-### compilers-infra
+#### compilers-infra
 
-#### python-parser — zero-copy Python 3 parser and AST
+##### python-parser — zero-copy Python 3 parser and AST
 
 > `python-parser` lexes and parses Python 3 source straight into a JSON or S-expression AST. Every token and AST literal is a zero-copy `Slice` into the source read once, and nodes are carved from a chunked bump arena, so a 1,000-line file costs a handful of `malloc`s. On this Mac it parses in-process in 2.45 ms — 1.44x faster than CPython's own `ast.parse`.
 
-![python-parser printing a JSON AST and a line:col error for a Python sample](docs/screenshots/python-parser/ast-output.png)
+<img src="docs/screenshots/python-parser/ast-output.png" width="900" alt="python-parser printing a JSON AST and a line:col error for a Python sample">
 
 *JSON / S-expression AST output and a `line:col` error.*
 
-![python-parser token stream, --bench timings and comparison against CPython ast](docs/screenshots/python-parser/tokens-and-bench.png)
+<img src="docs/screenshots/python-parser/tokens-and-bench.png" width="900" alt="python-parser token stream, --bench timings and comparison against CPython ast">
 
 *Token stream, `--bench` timings and the CPython comparison.*
 
@@ -123,15 +187,15 @@ Every app and game was launched on macOS and captured while running. Each entry 
 
 ---
 
-#### cplusdb — single-file Git-style database
+##### cplusdb — single-file Git-style database
 
 > `cplusdb` folds a complete Git-style workflow into one `.cdb` file: content-addressed blobs, snapshot commits, branches, three-way merges with a conflict report, diffs, restore, log and an interactive shell. Staging 200 records takes 1.66 s against git's 4.76 s, and a commit lands in 17 ms.
 
-![cplusdb terminal session: init, commit, branch and a three-way merge conflict](docs/screenshots/cplusdb/session.png)
+<img src="docs/screenshots/cplusdb/session.png" width="900" alt="cplusdb terminal session: init, commit, branch and a three-way merge conflict">
 
 *init → commit → branch → 3-way merge conflict.*
 
-![cplusdb log, diff, verify, compact and benchmark output](docs/screenshots/cplusdb/log-diff-bench.png)
+<img src="docs/screenshots/cplusdb/log-diff-bench.png" width="900" alt="cplusdb log, diff, verify, compact and benchmark output">
 
 *Log, diff, verify, compact and benchmark.*
 
@@ -139,15 +203,15 @@ Every app and game was launched on macOS and captured while running. Each entry 
 
 ---
 
-#### rivet-actors — durable realtime actor runtime
+##### rivet-actors — durable realtime actor runtime
 
 > `rivet-actors` runs actors declared in a small `.rvt` script — named state fields, message handlers and timers — and makes them durable by appending every applied message to an on-disk log. Restart the process and the actors replay back to exactly where they left off; a single-threaded `poll()` loop serves a TCP JSON-lines RPC at 24,729 msg/s.
 
-![rivet-actors script check, RPC session and data directory listing](docs/screenshots/rivet-actors/session.png)
+<img src="docs/screenshots/rivet-actors/session.png" width="900" alt="rivet-actors script check, RPC session and data directory listing">
 
 *Script check, RPC session, data directory.*
 
-![rivet-actors replaying actor state after a restart and running its benchmark](docs/screenshots/rivet-actors/restart-and-bench.png)
+<img src="docs/screenshots/rivet-actors/restart-and-bench.png" width="900" alt="rivet-actors replaying actor state after a restart and running its benchmark">
 
 *State replayed after a restart, and the benchmark.*
 
@@ -155,15 +219,15 @@ Every app and game was launched on macOS and captured while running. Each entry 
 
 ---
 
-#### stillroom-backend — minimal HTTP/1.1 JSON server
+##### stillroom-backend — minimal HTTP/1.1 JSON server
 
 > `stillroom` is a single-threaded HTTP/1.1 JSON backend built around one preallocated request arena that is reset — not freed — after every response. Steady-state handling does no heap allocation and RSS stays flat at ~11.6 MB while it serves 8,205 req/s on one connection and 20,703 req/s across eight.
 
-![stillroom-backend answering every HTTP route via curl, including arena stats](docs/screenshots/stillroom-backend/routes.png)
+<img src="docs/screenshots/stillroom-backend/routes.png" width="900" alt="stillroom-backend answering every HTTP route via curl, including arena stats">
 
 *Every route via curl, including arena stats.*
 
-![stillroom-backend startup, RSS and throughput benchmark against a Python ThreadingHTTPServer](docs/screenshots/stillroom-backend/benchmark.png)
+<img src="docs/screenshots/stillroom-backend/benchmark.png" width="900" alt="stillroom-backend startup, RSS and throughput benchmark against a Python ThreadingHTTPServer">
 
 *Startup / RSS / throughput versus the Python baseline.*
 
@@ -171,17 +235,17 @@ Every app and game was launched on macOS and captured while running. Each entry 
 
 ---
 
-### cli-devtools
+#### cli-devtools
 
-#### batatui — Ratatui-style terminal UI toolkit
+##### batatui — Ratatui-style terminal UI toolkit
 
 > `batatui` is a Ratatui-style terminal UI toolkit: a double-buffered cell grid in a flat arena, an ANSI diff writer that emits only the cells that changed, composable widgets and a resource-managed terminal guard. It ships a live dashboard demo, a snapshot mode for tests and CI, and renders 2,000 dashboard frames at 1,263.8 fps on a 200×60 grid while sending 34x fewer bytes than a full redraw.
 
-![batatui live dashboard rendered as a 96x28 terminal frame](docs/screenshots/batatui/dashboard.png)
+<img src="docs/screenshots/batatui/dashboard.png" width="900" alt="batatui live dashboard rendered as a 96x28 terminal frame">
 
 *Live dashboard frame 42 at 96×28 cells.*
 
-![batatui widget gallery screen showing every widget](docs/screenshots/batatui/gallery.png)
+<img src="docs/screenshots/batatui/gallery.png" width="900" alt="batatui widget gallery screen showing every widget">
 
 *The widget gallery screen.*
 
@@ -189,11 +253,11 @@ Every app and game was launched on macOS and captured while running. Each entry 
 
 ---
 
-#### cpip — offline pip-like wheel installer
+##### cpip — offline pip-like wheel installer
 
 > `cpip` is a single-binary, offline pip subset for local wheelhouses: it reads a wheel's `METADATA` and `RECORD`, verifies every SHA-256, extracts the files into a target directory and keeps a JSON installed manifest for `list`, `uninstall` and `verify`. Everything — ZIP reader, DEFLATE inflater, SHA-256, base64, JSON and CSV parsing — is written from scratch in C+ with no libraries.
 
-![cpip terminal session: install from a local wheelhouse, list, verify and uninstall](docs/screenshots/cpip/session.png)
+<img src="docs/screenshots/cpip/session.png" width="900" alt="cpip terminal session: install from a local wheelhouse, list, verify and uninstall">
 
 *Terminal session: install, list, verify, uninstall.*
 
@@ -201,11 +265,11 @@ Every app and game was launched on macOS and captured while running. Each entry 
 
 ---
 
-#### uq — zero-dependency multi-format converter and query tool
+##### uq — zero-dependency multi-format converter and query tool
 
 > `uq` parses JSON, YAML, TOML and XML into one arena-allocated node tree, writes that tree back out in any of the four formats, and answers dotted-path queries like `uq get records[30000].payload`. One self-contained binary with zero dependencies converts a 13 MB JSON document in 728 ms — 1.33x faster than Python's C-backed `json` module.
 
-![uq terminal session converting JSON to YAML and TOML, running two get queries, TOML and XML to JSON, and showing a parse error](docs/screenshots/uq/session.png)
+<img src="docs/screenshots/uq/session.png" width="900" alt="uq terminal session converting JSON to YAML and TOML, running two get queries, TOML and XML to JSON, and showing a parse error">
 
 *JSON→YAML, two `get` queries, TOML→JSON, XML→JSON and a parse error.*
 
@@ -213,13 +277,13 @@ Every app and game was launched on macOS and captured while running. Each entry 
 
 ---
 
-### ai-agents
+#### ai-agents
 
-#### mu — thin LLM chat CLI over HTTP/SSE
+##### mu — thin LLM chat CLI over HTTP/SSE
 
 > `mu` is a single-binary terminal chat client for any OpenAI-compatible `/chat/completions` SSE endpoint. It streams tokens as they arrive, keeps recent context in a fixed-size ring buffer, appends every turn to a JSONL history file, and supports `/clear`, one-shot `-p` mode and an offline `--mock` mode that exercises the same SSE parser. Cold start is 5.86 ms from a 137 KiB binary.
 
-![mu terminal session: one-shot mock stream, interactive /ring and /clear](docs/screenshots/mu/mu-terminal.png)
+<img src="docs/screenshots/mu/mu-terminal.png" width="900" alt="mu terminal session: one-shot mock stream, interactive /ring and /clear">
 
 *One-shot mock stream, then interactive `/ring` and `/clear`.*
 
@@ -227,15 +291,15 @@ Every app and game was launched on macOS and captured while running. Each entry 
 
 ---
 
-#### macos-computer-use — Accessibility + CoreGraphics automation CLI
+##### macos-computer-use — Accessibility + CoreGraphics automation CLI
 
 > `macos-computer-use` drives a real Mac from the command line: it enumerates windows, captures screenshots, and moves the pointer, types text, presses keys, scrolls and reads or writes the clipboard through the system Accessibility and CoreGraphics APIs. A ~123 KiB binary that starts in 11.4 ms, it typed a 110-character document into TextEdit at 313 chars/s — the saved document is the capture on the right.
 
-![macos-computer-use CLI exercising permissions, windows, clipboard and screenshots](docs/screenshots/macos-computer-use/cli-terminal.png)
+<img src="docs/screenshots/macos-computer-use/cli-terminal.png" width="900" alt="macos-computer-use CLI exercising permissions, windows, clipboard and screenshots">
 
 *CLI: permissions, windows, clipboard, screenshot.*
 
-![TextEdit scratch document typed, saved and captured by macos-computer-use](docs/screenshots/macos-computer-use/textedit-typed.png)
+<img src="docs/screenshots/macos-computer-use/textedit-typed.png" width="900" alt="TextEdit scratch document typed, saved and captured by macos-computer-use">
 
 *The TextEdit scratch document typed and saved by the CLI, captured back as a screenshot.*
 
@@ -243,11 +307,11 @@ Every app and game was launched on macOS and captured while running. Each entry 
 
 ---
 
-#### cplus-anything — LLM porting skill + checker + differential harness
+##### cplus-anything — LLM porting skill + checker + differential harness
 
 > `cplus-anything` is a porting kit for moving code from Python, JavaScript, TypeScript, Ruby, Go or Rust to idiomatic C+: an LLM `SKILL.md`, a deterministic 45-rule hazard scanner that emits a portable checklist, and a differential harness that proves the port behaves identically to the original. Its scanner chews through 120 files and 2,520 lines in 23 ms.
 
-![cplus-anything safety checker output and differential test run](docs/screenshots/cplus-anything/cplus-anything-terminal.png)
+<img src="docs/screenshots/cplus-anything/cplus-anything-terminal.png" width="900" alt="cplus-anything safety checker output and differential test run">
 
 *Checker output and the differential test run.*
 
@@ -255,13 +319,13 @@ Every app and game was launched on macOS and captured while running. Each entry 
 
 ---
 
-### apps-desktop
+#### apps-desktop
 
-#### smoo — minimal native text editor
+##### smoo — minimal native text editor
 
 > `smoo` is a tiny native macOS text editor whose document is a piece table backed by a paged arena: the original file stays immutable, inserts append to 64 KiB add-buffer chunks and deletes just split pieces. The AppKit window hosts a real `NSTextView` with open/save, 64-deep undo/redo and a live status bar; the selftest — including a 150 KB insert and a byte-exact round-trip — runs in 5.4 ms.
 
-![smoo native macOS text editor window editing a sample file](docs/screenshots/smoo/smoo-editor.png)
+<img src="docs/screenshots/smoo/smoo-editor.png" width="900" alt="smoo native macOS text editor window editing a sample file">
 
 *The editor window with a sample file open.*
 
@@ -269,15 +333,15 @@ Every app and game was launched on macOS and captured while running. Each entry 
 
 ---
 
-#### red-browser — tiny native browser
+##### red-browser — tiny native browser
 
 > `red-browser` is a native macOS browser in a 79 KB binary: AppKit window chrome with back/forward, an address bar and a built-in start page, plus a `WKWebView` doing the rendering. With no polling loops or timers, it idles at 0.0 % CPU and opens its window in 357 ms.
 
-![red-browser native AppKit browser showing its start page](docs/screenshots/red-browser/red-browser-start.png)
+<img src="docs/screenshots/red-browser/red-browser-start.png" width="900" alt="red-browser native AppKit browser showing its start page">
 
 *The built-in start page.*
 
-![red-browser rendering a local HTML page in WebKit](docs/screenshots/red-browser/red-browser-local.png)
+<img src="docs/screenshots/red-browser/red-browser-local.png" width="900" alt="red-browser rendering a local HTML page in WebKit">
 
 *A local page rendered by WebKit.*
 
@@ -285,11 +349,11 @@ Every app and game was launched on macOS and captured while running. Each entry 
 
 ---
 
-#### macos-launcher — Spotlight-style fuzzy hotkey launcher
+##### macos-launcher — Spotlight-style fuzzy hotkey launcher
 
 > `macos-launcher` is a Spotlight-style launcher summoned by a Carbon global hotkey (`⌥Space`): it indexes every app in `/Applications`, `/System/Applications` and `~/Applications` into a contiguous pool, then fuzzy-matches from prefix buckets in 3.5 µs per query. Type a few letters, press Return, and the selected app launches.
 
-![macos-launcher AppKit panel with the fuzzy query chr showing matching applications](docs/screenshots/macos-launcher/macos-launcher-query.png)
+<img src="docs/screenshots/macos-launcher/macos-launcher-query.png" width="900" alt="macos-launcher AppKit panel with the fuzzy query chr showing matching applications">
 
 *The fuzzy query “chr” over installed applications.*
 
@@ -297,15 +361,15 @@ Every app and game was launched on macOS and captured while running. Each entry 
 
 ---
 
-#### theos-reader — fast memory-mapped reader
+##### theos-reader — fast memory-mapped reader
 
 > `theos-reader` memory-maps the whole text file, builds a paged line index for O(1) random access to any line, and lays out each frame's visible rows into an arena it resets every frame — 0.200 µs per 42-row frame, 210M rows/s. Scroll, jump chapters with `n`/`p`, and search case-insensitively with a live highlight in the AppKit window.
 
-![theos-reader reading the sample book](docs/screenshots/theos-reader/theos-reader.png)
+<img src="docs/screenshots/theos-reader/theos-reader.png" width="900" alt="theos-reader reading the sample book">
 
 *The sample book, first page.*
 
-![theos-reader search highlight for the query fuzzy](docs/screenshots/theos-reader/theos-reader-search.png)
+<img src="docs/screenshots/theos-reader/theos-reader-search.png" width="900" alt="theos-reader search highlight for the query fuzzy">
 
 *Search highlight for “fuzzy”.*
 
@@ -313,15 +377,15 @@ Every app and game was launched on macOS and captured while running. Each entry 
 
 ---
 
-#### sewing-pattern — cloth constraint solver and pattern layout tool
+##### sewing-pattern — cloth constraint solver and pattern layout tool
 
 > `sewing-pattern` is a cloth solver living entirely in a fixed 2 MiB arena: 384 particles and 1,418 constraints in Structure-of-Arrays layout, stepped at a fixed 1/60 s with zero allocation per step. Drag the gold control points in the live preview, press `G` for a gust, and export the pattern to SVG or JSON — it simulates 86x realtime.
 
-![sewing-pattern cloth simulation preview at rest](docs/screenshots/sewing-pattern/sewing-pattern.png)
+<img src="docs/screenshots/sewing-pattern/sewing-pattern.png" width="900" alt="sewing-pattern cloth simulation preview at rest">
 
 *The settled cloth mesh.*
 
-![sewing-pattern cloth simulation after applying a gust](docs/screenshots/sewing-pattern/sewing-pattern-gust.png)
+<img src="docs/screenshots/sewing-pattern/sewing-pattern-gust.png" width="900" alt="sewing-pattern cloth simulation after applying a gust">
 
 *The same cloth after a gust (G).*
 
@@ -329,13 +393,13 @@ Every app and game was launched on macOS and captured while running. Each entry 
 
 ---
 
-### games-3d
+#### games-3d
 
-#### doom-cplus — Doom-style software raycaster
+##### doom-cplus — Doom-style software raycaster
 
 > `doom-cplus` is a Doom-style software raycaster: DDA rays against a 24×24 arena with four procedural wall textures, distance fog, billboard enemies and a fixed 1/60 s game step shared by the playable window and a deterministic headless mode. It renders 960×600 frames at 180–185 fps on software alone.
 
-![doom-cplus Doom-style raycaster gameplay window](docs/screenshots/doom-cplus/doom-gameplay.png)
+<img src="docs/screenshots/doom-cplus/doom-gameplay.png" width="900" alt="doom-cplus Doom-style raycaster gameplay window">
 
 *Gameplay in the native macOS window.*
 
@@ -343,11 +407,11 @@ Every app and game was launched on macOS and captured while running. Each entry 
 
 ---
 
-#### raylib-cplus — raylib C ABI bindings + three demos
+##### raylib-cplus — raylib C ABI bindings + three demos
 
 > `raylib-cplus` wraps raylib's C ABI in zero-cost `static inline` bindings plus RAII `cleanup` guards that release resources on every exit path. One binary carries three demos: an Intel 8080 emulator running at 83.8M instructions/s, an 8-track step sequencer synthesizing at 692x realtime, and a Mandelbrot renderer at 19.2M px/s.
 
-![raylib-cplus demos window: 8080 emulator, step sequencer and Mandelbrot renderer](docs/screenshots/raylib-cplus/raylib-cplus-demos.png)
+<img src="docs/screenshots/raylib-cplus/raylib-cplus-demos.png" width="900" alt="raylib-cplus demos window: 8080 emulator, step sequencer and Mandelbrot renderer">
 
 *The three demos in one window.*
 
@@ -355,15 +419,15 @@ Every app and game was launched on macOS and captured while running. Each entry 
 
 ---
 
-#### last-drop — 3D arena game with three bosses
+##### last-drop — 3D arena game with three bosses
 
 > `last-drop` is a pseudo-3D raycaster arena game: a seeded 32×32 arena of pillars and textured walls, three bosses fought in sequence — the WARDEN and the LANCER among them — particle bursts, and a procedural audio track synthesized from gameplay events. It holds 142–194 fps at 960×600 while every sprite is depth-sorted per frame.
 
-![last-drop 3D arena game, WARDEN boss fight](docs/screenshots/last-drop/last-drop-warden.png)
+<img src="docs/screenshots/last-drop/last-drop-warden.png" width="900" alt="last-drop 3D arena game, WARDEN boss fight">
 
 *The WARDEN boss fight.*
 
-![last-drop 3D arena game, LANCER boss fight](docs/screenshots/last-drop/last-drop-boss2.png)
+<img src="docs/screenshots/last-drop/last-drop-boss2.png" width="900" alt="last-drop 3D arena game, LANCER boss fight">
 
 *The LANCER boss fight.*
 
@@ -371,11 +435,11 @@ Every app and game was launched on macOS and captured while running. Each entry 
 
 ---
 
-#### formula-cplus — procedural racing game with five circuits
+##### formula-cplus — procedural racing game with five circuits
 
 > `formula-cplus` generates five closed circuits from track-segment lists and races twenty cars around them with flat SoA physics, a top-down software renderer with kerbs, centreline dashes, a minimap and a leaderboard. A fixed 1/60 s step runs 257–300 rendered frames per second and 6M car-steps per second.
 
-![formula-cplus procedural racing game on one of its five circuits](docs/screenshots/formula-cplus/formula-race.png)
+<img src="docs/screenshots/formula-cplus/formula-race.png" width="900" alt="formula-cplus procedural racing game on one of its five circuits">
 
 *A 20-car race on a procedural circuit.*
 
@@ -383,11 +447,11 @@ Every app and game was launched on macOS and captured while running. Each entry 
 
 ---
 
-#### marrow-diorama — voxel / diorama sandbox
+##### marrow-diorama — voxel / diorama sandbox
 
 > `marrow-diorama` builds a 64×32×24 voxel world from a seed, meshes its eight chunks into bump arenas, and renders it with a per-pixel voxel DDA raytracer so every block placed or removed shows up immediately. A full chunk rebuild takes 1.35 ms, and 144,000 primary rays per frame run at 30–33 fps on software.
 
-![marrow-diorama voxel diorama rendered with a DDA raytracer](docs/screenshots/marrow-diorama/marrow-diorama.png)
+<img src="docs/screenshots/marrow-diorama/marrow-diorama.png" width="900" alt="marrow-diorama voxel diorama rendered with a DDA raytracer">
 
 *The voxel diorama sandbox.*
 
@@ -395,15 +459,16 @@ Every app and game was launched on macOS and captured while running. Each entry 
 
 ---
 
-#### crow-flock — boids flock simulation, native + wasm
+##### crow-flock — boids flock simulation, native + wasm
 
 > `crow-flock` simulates 2,048 boids with classic Reynolds separation, alignment and cohesion, accelerated by a spatial hash grid carved from a reusable frame arena — 953k boid-steps/s at 2.15 ms per frame, 4.1x faster than the naive O(N²) path and 24.9x faster than Python. The same core also ships as `flock.wasm`, running in Node at 246 steps/s.
 
-![crow-flock boids flock simulation window with 2048 simulated birds](docs/screenshots/crow-flock/crow-flock.png)
+<img src="docs/screenshots/crow-flock/crow-flock.png" width="900" alt="crow-flock boids flock simulation window with 2048 simulated birds">
 
 *2,048 boids on the native macOS window (the same core builds to `flock.wasm`).*
 
 [Read the crow-flock README →](games-3d/crow-flock/README.md)
+
 
 ## Benchmarks
 
