@@ -2,7 +2,7 @@
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 ![C+](https://img.shields.io/badge/C%2B-v0.3.3--alpha-6e40c9.svg)
-![Projects: 23](https://img.shields.io/badge/projects-23-brightgreen.svg)
+![Projects: 30](https://img.shields.io/badge/projects-30-brightgreen.svg)
 ![Release: v1.0.0](https://img.shields.io/badge/release-v1.0.0-blue.svg)
 ![Platform: macOS | Linux | Windows](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey.svg)
 
@@ -104,7 +104,7 @@ accept `--selftest` to run headless.
 
 ## Projects
 
-29 projects — 22 under `apps/` and 7 under `games/` — all ✅ shipped, each with a
+30 projects — 23 under `apps/` and 7 under `games/` — all ✅ shipped, each with a
 release build, tests and screenshots (the four newest games ship tests through the
 WASM smoke suite in `tests/wasm/`).
 
@@ -131,6 +131,7 @@ WASM smoke suite in `tests/wasm/`).
 | apps | **[macos-launcher](apps/macos-launcher/README.md)** | Fuzzy hotkey app launcher | Fuzzy match latency and time-to-launch | ✅ shipped |
 | apps | **[theos-reader](apps/theos-reader/README.md)** | Fast memory-mapped reading app for Theos Study Bible | Sustained 120 fps scroll, mmap startup time | ✅ shipped |
 | apps | **[sewing-pattern](apps/sewing-pattern/README.md)** | Cloth simulation and pattern layout tool | Simulation step rate and frame time | ✅ shipped |
+| apps | **[celf](apps/celf/README.md)** | ELF64 reader, writer and inspection utilities: header / sections / segments / symbols / relocations / dynamic / notes / strings / hex dump / check, minimal Linux executable and relocatable-object writer, byte and entry-point patching | Inspection latency and RSS vs system `objdump -h` | ✅ shipped |
 | games | **[doom-cplus](games/doom-cplus/README.md)** | Real DOOM Episode 1 shareware in Modern C+ (ported from R44VC0RP/bloom), SDL3 desktop + browser WASM (Play at `web/index.html?app=doom`) | Engine tics per second, binary size, RSS | ✅ shipped |
 | games | **[last-drop](games/last-drop/README.md)** | Port of rohit's Last Drop: slingshot, heartbeat ring, blood flood, 3 bosses | Frame rate / frame time at target resolution | ✅ shipped |
 | apps | **[tic-tac-toe](apps/tic-tac-toe/README.md)** | Terminal tic-tac-toe against a deterministic opponent (native + WASM) | Move selection correctness | ✅ shipped |
@@ -208,6 +209,7 @@ One horizontal reel per group — each cell links to the project README. The row
 <td align="center" valign="top"><a href="apps/catatui/README.md"><img src="docs/screenshots/catatui/gallery.png" width="420" alt="the widget gallery screen"></a><br><b>catatui</b><br><sub>the widget gallery screen</sub></td>
 <td align="center" valign="top"><a href="apps/cpip/README.md"><img src="docs/screenshots/cpip/session.png" width="420" alt="cpip terminal session: install from a local wheelhouse, list, verify and uninstall"></a><br><b>cpip</b><br><sub>offline pip-like wheel installer</sub></td>
 <td align="center" valign="top"><a href="apps/uq/README.md"><img src="docs/screenshots/uq/session.png" width="420" alt="uq terminal session converting JSON to YAML and TOML, running two get queries, TOML and XML to JSON, and showing a parse error"></a><br><b>uq</b><br><sub>zero-dependency multi-format converter and query tool</sub></td>
+<td align="center" valign="top"><a href="apps/celf/README.md"><img src="docs/screenshots/celf/session.png" width="420" alt="celf inspecting a real Linux CI-built ELF64 binary: info, header, sections, symbols, notes, lookup and check"></a><br><b>celf</b><br><sub>ELF64 reader, writer and inspection utilities</sub></td>
 </tr>
 </table>
 
@@ -295,6 +297,7 @@ baseline details.
 | **macos-launcher** | In-process fuzzy query **10.207 µs**; cold CLI query **7.02 ms** median over 127 apps; GUI cold start 242.2 ms; idle RSS 78,624 KB | CLI time is dominated by process start | [results](benchmarks/macos-launcher/results.md) |
 | **theos-reader** | 42-row frame layout **1.981 µs** (21.2M rows/s); `--stats` 9.57 ms; GUI cold start **239.9 ms**; idle RSS 86,080 KB | Binary 123,024 B; idle CPU 4.4 % | [results](benchmarks/theos-reader/results.md) |
 | **sewing-pattern** | **360.69 µs/step** — 2,772 steps/s (**~46x realtime** at 60 Hz) for 384 particles / 1,418 constraints; max stretch 1.1201; GUI cold start 316.7 ms | 20,000 steps in 7.21 s | [results](benchmarks/sewing-pattern/results.md) |
+| **celf** | `sections` on a 796 KB Linux ELF **9.43 ms** (84.4 MB/s, 2,576 KiB RSS); `symbols` 9.19 ms; `check` 11.72 ms; `write exec` 9.38 ms; `--selftest` 17.87 ms (33 checks) | Apple LLVM `objdump -h` 87.14 ms median, 3,408 KiB RSS on the same file (celf **0.11x the time**, lower RSS); binary 167,528 B vs 200,560 B | [results](benchmarks/celf/results.md) |
 | **doom-cplus** | **1219 tics/s** on E1M1 (0.82 ms/tic, 35× realtime at 35 Hz); 991–1957 tics/s across maps; binary 164.9 KiB | Peak RSS 23.2 MiB (proof run) / 32.8 MiB (SDL3 host) | [results](benchmarks/doom-cplus/results.md) |
 | **last-drop** | **89 fps** (11.18 ms) at 300 frames → 82 fps at 600 → **92 fps** (10.93 ms) at 1200, 960×600 software 3D renderer + blood flood mesh | — | [results](benchmarks/last-drop/results.md) |
 | **formula-cplus** | **80–134 fps** (12.5–7.5 ms/frame) for 20 cars + software 3D renderer across all 5 circuits; physics **0.03 ms/frame**; binary 441 KB, RSS 15.9 MB | — | [results](benchmarks/formula-cplus/results.md) |
