@@ -114,6 +114,17 @@ diff --cplusdb a/config b/config
 Only the C standard library is used (`stdio`, `stdlib`, `string`, `time`,
 `stdarg`); the one POSIX call (`gmtime_r`) has a `_WIN32` `gmtime` fallback.
 
+## Run in the browser (WebAssembly)
+
+Built to `web/wasm/cplusdb.wasm` by `web/build-wasm.sh` from this same source
+(`c+ --emit-c` → `clang --target=wasm32 -nostdlib` + `web/wasm_shim`). The
+shim's in-memory file system persists between commands in the browser
+terminal, so the database file survives across runs.
+
+Try it in `web/index.html`: `cplusdb /db.cdb init`, then
+`cplusdb /db.cdb shell` (type `set hello world`, `commit first`, `log` in the
+stdin box) or `cplusdb /db.cdb log`.
+
 ## Tests
 
 ```sh

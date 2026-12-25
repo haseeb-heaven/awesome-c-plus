@@ -97,6 +97,16 @@ $ echo '{"a": }' | uq convert --from json --to yaml -
 uq: parse error: json line 1, col 7: unexpected character '}'
 ```
 
+## Run in the browser (WebAssembly)
+
+Built to `web/wasm/uq.wasm` by `web/build-wasm.sh` from this same source
+(`c+ --emit-c` → `clang --target=wasm32 -nostdlib` + `web/wasm_shim`). The
+shim provides the in-memory file system, argv and stdout capture, so the real
+`main()` parses the command line exactly as the native binary does.
+
+Try it in `web/index.html`: `uq convert --from json --to yaml /demo.json`,
+`uq get targets[1] /demo.json --raw`, `uq convert --from yaml --to toml /config.yaml`.
+
 ## Tests
 
 ```sh

@@ -101,6 +101,26 @@ end-to-end tests, benchmarks and screenshots.
 | games-3d | **[marrow-diorama](games-3d/marrow-diorama/README.md)** | Voxel / diorama sandbox | Frame time with a large voxel scene | ✅ shipped |
 | games-3d | **[crow-flock](games-3d/crow-flock/README.md)** | Boids flock simulation, native + wasm | Agents simulated per frame (native and wasm) | ✅ shipped |
 
+## Run in the browser (WASM)
+
+`web/index.html` is a self-contained showcase page: **5 games** render to a
+canvas (doom-cplus, last-drop, formula-cplus, marrow-diorama, crow-flock) and
+**6 CLI tools** run behind a small terminal (uq, python-parser, cplusdb,
+mu --mock, cpip, and the crow-flock headless sim). Every `.wasm` under
+`web/wasm/` is compiled from the same Modern C+ sources as the native binaries
+— `c+ --emit-c`, then `clang --target=wasm32 -nostdlib` with the freestanding
+mini-libc in `web/wasm_shim/` (no emscripten, no wasi-sdk).
+
+```sh
+open web/index.html                    # works straight from disk (file://)
+python3 -m http.server 8000 -d web     # or any static server
+web/build-wasm.sh                      # rebuild web/wasm/*.wasm + bundle.js
+python3 -m unittest tests/wasm/test_wasm.py -v
+```
+
+raylib-cplus is not in the wasm set: it links raylib's native C ABI, which
+needs raylib's own emscripten build for a browser target.
+
 ## Screenshots
 
 Every app and game was launched on macOS and captured while running. Start with the horizontal film strip below, then scroll the full-size captures further down — each entry has a quick lede, the full-size capture(s) from `docs/screenshots/<project>/`, and a link to the project README.

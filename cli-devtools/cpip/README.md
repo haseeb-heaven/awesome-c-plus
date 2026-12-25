@@ -74,6 +74,15 @@ $ cpip uninstall cplus-cli --target ./env
 Uninstalled cplus-cli-1.2.0 (6 files removed)
 ```
 
+## Run in the browser (WebAssembly)
+
+Built to `web/wasm/cpip.wasm` by `web/build-wasm.sh` from this same source
+(`c+ --emit-c` → `clang --target=wasm32 -nostdlib` + `web/wasm_shim`, which
+also implements the directory/stat calls over its in-memory file system).
+
+Try it in `web/index.html`: `cpip --help`, `cpip list --target /site`,
+`cpip verify --target /site` (installing a wheel needs a wheel file).
+
 ## Tests
 
 ```sh

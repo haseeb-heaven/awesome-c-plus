@@ -1,0 +1,141 @@
+/*
+ * smoke.mjs — run every C+ WebAssembly module under Node to prove it loads and
+ * behaves. Used by tests/wasm/test_wasm.py when node is on PATH.
+ *
+ *   node tests/wasm/smoke.mjs [path-to-web/wasm]
+ */
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const root = path.resolve(here, '..', '..');
+const wasmDir = process.argv[2] || path.join(root, 'web', 'wasm');
+
+const GAMES = ['doom', 'last-drop', 'formula', 'marrow', 'crow-flock'];
+const APPS = ['uq', 'python-parser', 'cplusdb', 'mu', 'cpip', 'crow-flock-sim'];
+
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+let failures = 0;
+
+function check(name, cond, detail) {
+  if (cond) console.log(`  PASS ${name}${detail ? ' — ' + detail : ''}`);
+  else { console.log(`  FAIL ${name}${detail ? ' — ' + detail : ''}`); failures++; }
+}
+
+const compiled = {};
+function moduleFor(name) {
+  if (!compiled[name]) compiled[name] = new WebAssembly.Module(fs.readFileSync(path.join(wasmDir, name + '.wasm')));
+  return compiled[name];
+}
+const imports = { env: { now_ms: () => (typeof performance !== 'undefined' ? performance.now() : Date.now()) } };
+
+async function instantiate(name) {
+  const instance = await WebAssembly.instantiate(moduleFor(name), imports);
+  return instance.exports;
+}
+
+async function testGame(name) {
+  const e = await instantiate(name);
+  for (const sym of ['cp_init', 'cp_reset', 'cp_frame', 'cp_fb', 'cp_w', 'cp_h', 'cp_hash'])
+    if (typeof e[sym] !== 'function') { check(`${name} exports ${sym}`, false); return; }
+  const n = e.cp_init();
+  const w = e.cp_w(), h = e.cp_h();
+  check(`${name} init`, n === w * h && w > 0 && h > 0, `${w}x${h}`);
+  const h0 = e.cp_hash() >>> 0;
+  const held = (1 << 4) | (1 << 3); // W + arrow right
+  for (let i = 0; i < 20; i++) e.cp_frame(1 / 60, held, 0);
+  const h1 = e.cp_hash() >>> 0;
+  const fb = new Uint8Array(e.memory.buffer, e.cp_fb(), w * h * 4);
+  const colors = new Set();
+  let alphaOk = true;
+  for (let i = 0; i < fb.length; i += 4 * 101) {
+    colors.add((fb[i] << 16) | (fb[i + 1] << 8) | fb[i + 2]);
+    if (fb[i + 3] !== 255) alphaOk = false;
+  }
+  check(`${name} renders`, colors.size >= 24 && alphaOk, `distinct=${colors.size}`);
+  check(`${name} advances`, h0 !== h1, `hash ${h0.toString(16)} -> ${h1.toString(16)}`);
+}
+
+async function run(name, argv, { stdin = '', files = {} } = {}) {
+  // a fresh instance per command: the C+ apps keep file-scope static state that
+  // a long-lived instance would carry across runs
+  const e = await instantiate(name);
+  const mem = () => new Uint8Array(e.memory.buffer);
+  e.shim_reset();
+  const scratch = e.shim_scratch();
+  for (const [p, content] of Object.entries(files)) {
+    const pb = enc.encode(p + '\0');
+    mem().set(pb, scratch + 4096);
+    const db = enc.encode(content);
+    mem().set(db, scratch + 8192);
+    e.shim_vfs_put(scratch + 4096, scratch + 8192, db.length);
+  }
+  const ab = enc.encode(argv.join('\0') + '\0');
+  mem().set(ab, scratch + 128 * 1024);
+  e.shim_set_argv(scratch + 128 * 1024, ab.length);
+  if (stdin) {
+    const sb = enc.encode(stdin);
+    mem().set(sb, scratch + 256 * 1024);
+    e.shim_set_stdin(scratch + 256 * 1024, sb.length);
+  }
+  let rc = 0, trap = '';
+  try { rc = e.shim_run(0, 0); } catch (err) { trap = String(err && err.message || err); }
+  const out = dec.decode(mem().slice(e.shim_out_ptr(), e.shim_out_ptr() + e.shim_out_len()));
+  const err = dec.decode(mem().slice(e.shim_err_ptr(), e.shim_err_ptr() + e.shim_err_len()));
+  const filesOut = {};
+  for (let i = 0; i < e.shim_vfs_count(); i++) {
+    const np = e.shim_vfs_name(i);
+    if (!np) continue;
+    let end = np;
+    while (mem()[end]) end++;
+    const nm = dec.decode(mem().slice(np, end));
+    const dp = e.shim_vfs_ptr(np), len = e.shim_vfs_len(np);
+    if (dp && len >= 0) filesOut[nm] = dec.decode(mem().slice(dp, dp + len));
+  }
+  return { rc, out, err, trap, files: filesOut };
+}
+
+const PY = 'def fib(n):\n    return n if n < 2 else fib(n - 1) + fib(n - 2)\n\nprint(fib(10))\n';
+const JSON_DOC = '{"project":"c-plus","wasm":true,"targets":["games","apps","cli"]}';
+const YAML_DOC = 'name: c-plus\nversion: 0.3.3\ntags:\n  - wasm\n  - games\n';
+
+async function testApps() {
+  let r;
+  r = await run('uq', ['uq', 'convert', '--from', 'json', '--to', 'yaml', '/in.json'], { files: { '/in.json': JSON_DOC } });
+  check('uq json -> yaml', r.rc === 0 && r.out.includes('project: c-plus') && r.out.includes('- apps'), r.out.trim().split('\n')[0]);
+  r = await run('uq', ['uq', 'get', 'targets[0]', '/in.json', '--raw'], { files: { '/in.json': JSON_DOC } });
+  check('uq get path', r.rc === 0 && r.out.trim() === 'games', r.out.trim());
+  r = await run('uq', ['uq', 'convert', '--from', 'yaml', '--to', 'toml', '/c.yaml'], { files: { '/c.yaml': YAML_DOC } });
+  check('uq yaml -> toml', r.rc === 0 && r.out.includes('name = "c-plus"'), r.out.trim().split('\n')[0]);
+
+  r = await run('python-parser', ['python-parser', '--stats', '/a.py'], { files: { '/a.py': PY } });
+  check('python-parser stats', r.rc === 0 && r.out.includes('tokens:') && r.out.includes('nodes:'), r.out.trim().replace(/\n/g, ' '));
+  r = await run('python-parser', ['python-parser', '--json', '/a.py'], { files: { '/a.py': PY } });
+  check('python-parser json AST', r.rc === 0 && r.out.includes('"type":"Module"') && r.out.includes('"type":"FunctionDef"'));
+
+  r = await run('cplusdb', ['cplusdb', '/db.cdb', 'init']);
+  check('cplusdb init', r.rc === 0 && !!r.files['/db.cdb'] && r.out.includes('Initialized'));
+  const db = r.files['/db.cdb'];
+  r = await run('cplusdb', ['cplusdb', '/db.cdb', 'shell'], { files: { '/db.cdb': db }, stdin: 'set hello world\ncommit first\nlog\n' });
+  check('cplusdb shell over stdin', r.rc === 0 && r.out.includes('staged hello') && r.out.includes('commit'), r.out.split('\n').filter(l => l.includes('commit')).slice(0, 1).join(''));
+
+  r = await run('mu', ['mu', '--mock', '-p', 'hello wasm']);
+  check('mu --mock', r.rc === 0 && r.out.includes('Hello from mu mock!') && r.out.includes('hello wasm'), r.out.trim());
+
+  r = await run('cpip', ['cpip', 'verify', '--target', '/site']);
+  check('cpip verify', r.rc === 0 && r.out.includes('Nothing installed'), r.out.trim());
+
+  r = await run('crow-flock-sim', ['crow-flock-sim', '--selftest']);
+  check('crow-flock-sim selftest', r.rc === 0 && r.out.includes('SELFTEST PASSED'), (r.out.match(/SELFTEST.*/) || [''])[0]);
+  r = await run('crow-flock-sim', ['crow-flock-sim', '--frames', '120', '--boids', '512']);
+  check('crow-flock-sim frames', r.rc === 0 && r.out.includes('"state_hash":"35ad70c5"'), r.out.trim().slice(0, 80));
+}
+
+console.log('games:');
+for (const g of GAMES) await testGame(g);
+console.log('apps:');
+await testApps();
+if (failures) { console.log(`\n${failures} check(s) failed`); process.exit(1); }
+console.log('\nall wasm smoke checks passed');
