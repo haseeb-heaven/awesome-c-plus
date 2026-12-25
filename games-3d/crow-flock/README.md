@@ -1,8 +1,8 @@
 # crow-flock
 
-Boids flock simulation in C+ with an arena-carved spatial hash grid, a native
-window renderer, an O(N²) reference path, and an optional WebAssembly build of
-the same simulation core.
+Boids flock simulation in C+ with an arena-carved spatial hash grid, a real
+SDL3 window driven by the Modern C+ `Stage` class, an O(N²) reference path, and
+an optional WebAssembly build of the same simulation core.
 
 ![crow-flock](../../docs/screenshots/crow-flock/crow-flock.png)
 
@@ -22,7 +22,13 @@ the same simulation core.
   same integration) — 63x more distance checks at 300 steps.
 - **Rendering** (960x600): dark gradient, optional grid overlay (`G`), boid
   triangles coloured by heading, speed-scaled, HUD with boids, avg speed, avg
-  neighbours, pair checks/frame, tick and FPS.
+  neighbours, pair checks/frame, tick and FPS. The frame is presented by an
+  SDL3 streaming texture through the `Stage` class (window, renderer, input
+  queue, held-key state) — no platform-specific window code.
+- **Modern C+ layers**: `Stage` (`src/stage.hp`, window + input over SDL3, RAII
+  `drop()`), `Framebuffer` (`src/fb.hp`, owns its pixel buffer, `drop()`),
+  `FlockBuf` (owns the simulation state, `drop()`), and the distinct-colour
+  selftest sample stored in a `std::vector<uint32_t, arena>`.
 - **WebAssembly**: `src/flock_core.h` (no libc allocation, no libm needed) is
   compiled freestanding with `clang --target=wasm32 -nostdlib` into a 3.7 KB
   module exporting `flock_init/flock_step/flock_hash/...`. After 120 steps of
@@ -35,20 +41,27 @@ float arrays and a caller-provided arena, shared verbatim by the native C+
 build and the freestanding WASM build. Local pointer views (`float *px =
 f->px`) keep the inner neighbour loop at plain C cost while the rest of the
 program keeps C+'s checked array indexing; the arena guarantees deterministic
-memory use per frame.
+memory use per frame. The host program itself is Modern C+: owning classes
+with `drop()`, a `std::vector<T, arena>` container, and SDL3 (the C+ stdlib's
+window/input backend) instead of any hand-written platform shim.
 
 ## Build / run
 
 ```sh
-./build.sh        # macOS: clang shim + c+ build --release + wasm32 module; Linux: headless binary
-./build.ps1       # Windows headless build (documented)
-./bin/crow-flock                                  # window (macOS), 2048 boids
+./build.sh        # c+ build --release linked with SDL3 + optional wasm32 module
+./build.ps1       # Windows build (set SDL3_DIR to an SDL3 devel tree)
+./bin/crow-flock                                  # SDL3 window, 2048 boids
 ./bin/crow-flock --auto default --seconds 3       # window with grid visible, auto-exit
 ./bin/crow-flock --frames 300 --boids 1000 --ppm f.ppm
 ./bin/crow-flock --selftest
 ./bin/crow-flock --bench 300 --boids 2048          # spatial hash
 ./bin/crow-flock --bench 6 --boids 2048 --naive    # O(N^2) reference
 ```
+
+Window/input library: **SDL3** (`src/stage.hp` wraps SDL3's window, renderer,
+streaming texture and keyboard events; package `sdl3`, `brew install sdl3` on
+macOS, `libsdl3-dev` on Linux). Headless modes (`--frames`, `--selftest`,
+`--bench`) never open a window and need no display.
 
 ## Controls (window)
 
@@ -85,7 +98,9 @@ python3 -m unittest discover -s tests/crow-flock -v
 every boid, grid step == naive step exactly, arena reuse (constant bytes and
 bumps across 30 frames), speed/bounds invariants, determinism, seed
 independence, and a non-trivial render. The test suite also instantiates
-`bin/flock.wasm` in Node and compares its state hash to the native binary.
+`bin/flock.wasm` in Node and compares its state hash to the native binary,
+checks that the window layer is the SDL3 `Stage` (no AppKit shim), and drives
+the windowed mode headlessly with `SDL_VIDEODRIVER=dummy`.
 
 ## Benchmark (2048 boids, 300 steps)
 

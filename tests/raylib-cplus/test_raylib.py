@@ -117,6 +117,19 @@ class RaylibCplusTests(unittest.TestCase):
             z = last_json(run(["--demo", "mandel", "--headless", "--zoom", "32", "--iter", "128"]))
             self.assertNotEqual(a["hash"], z["hash"])
 
+    def test_raylib_cplus_classes(self):
+        """The window/audio layer is raylib through Modern C+ classes with drop()."""
+        src_dir = os.path.join(PROJ, "src")
+        self.assertFalse(os.path.exists(os.path.join(src_dir, "mac_window.m")))
+        self.assertTrue(os.path.exists(os.path.join(src_dir, "raylib_cplus.hp")))
+        hdr = open(os.path.join(src_dir, "raylib_cplus.hp")).read()
+        for cls in ["class RlWindow", "class RlAudio", "class RlTexture", "class RlSound"]:
+            self.assertIn(cls, hdr)
+        self.assertIn("void drop(void)", hdr)
+        main = open(os.path.join(src_dir, "main.cp")).read()
+        self.assertIn("RlWindow win = RlWindow(", main)
+        self.assertNotIn("RL_WINDOW(", main)
+
 
 if __name__ == "__main__":
     unittest.main()

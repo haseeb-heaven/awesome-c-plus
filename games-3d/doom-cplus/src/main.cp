@@ -13,8 +13,9 @@
 #include <time.h>
 #include <unistd.h>
 #include "cplus/cplus.h"
-#include "fb.h"
-#include "mac_window.h"
+#include <cplus/stl.h>
+#include "fb.hp"
+#include "stage.hp"
 
 #define W 960
 #define H 600
@@ -24,6 +25,11 @@
 #define TEX 64
 #define PI 3.14159265f
 #define FOV_TAN 0.72f
+
+class Input {
+    float mf, ms, turn;
+    int shoot, run;
+};
 
 static const char *MAP[MAPH] = {
     "111111111111111111111111",
@@ -58,38 +64,57 @@ static const float SPAWN[MAX_ENEMIES][3] = {
     {18.5f, 16.5f, 2}, {11.5f, 20.5f, 0}, {19.5f,  9.5f, 0}, { 8.5f, 15.5f, 1}
 };
 
-typedef struct {
+class Player {
     float x, y, ang, hp, ammo, kills, shots, hits, score;
     float bob, recoil, hurt_flash;
     int fire_cool, dead;
-} Player;
+};
 
-typedef struct {
+class Enemy {
     float x, y, hp, maxhp, flash, cooldown, alive, kind, wander_t, wx, wy;
-} Enemy;
+};
 
-typedef struct {
+/* The whole arena is one Modern C+ value: the tile map lives in a
+ * std::vector<int, arena> and the game object owns it through drop(). */
+class Game {
     Player pl;
     Enemy en[MAX_ENEMIES];
+    std::vector<int, arena> tiles;
     uint64_t tick;
     uint32_t rng;
     float time;
-} Game;
+
+    uint32_t rnd(void);
+    float frnd(void);
+    int tile_at(int mx, int my);
+    int los(float x0, float y0, float x1, float y1);
+    void player_shoot(void);
+    void init(void);
+    void step(float dt, float mf, float ms, float turn, int shoot, int run);
+    void render_world(Framebuffer *fb);
+    void render_hud(Framebuffer *fb);
+    void render(Framebuffer *fb);
+    Input scripted_input(int bot);
+    void drop(void);
+};
 
 static uint32_t tex[TEX * TEX * 4];
 
-static uint32_t rnd(Game *g) {
+uint32_t Game::rnd(void) {
+    Game *g = this;
     uint32_t x = g->rng;
     x ^= x << 13; x ^= x >> 17; x ^= x << 5;
     g->rng = x;
     return x;
 }
-static float frnd(Game *g) { return (float)(rnd(g) & 0xFFFF) / 65536.0f; }
+float Game::frnd(void) {
+    Game *g = this;
+    return (float)(g->rnd() & 0xFFFFu) / 65536.0f;
+}
 
-static int map_at(int mx, int my) {
+int Game::tile_at(int mx, int my) {
     if (mx < 0 || my < 0 || mx >= MAPW || my >= MAPH) return 1;
-    char c = MAP[my][mx];
-    return c == '.' ? 0 : c - '0';
+    return this->tiles.at(my * MAPW + mx);
 }
 
 static void build_textures(void) {
@@ -120,8 +145,12 @@ static void build_textures(void) {
     }
 }
 
-static void game_init(Game *g) {
-    memset(g, 0, sizeof(*g));
+void Game::init(void) {
+    Game *g = this;
+    memset(&g->pl, 0, sizeof(g->pl));
+    memset(&g->en[0], 0, sizeof(g->en));
+    g->tick = 0;
+    g->time = 0.0f;
     g->rng = 0x12345678u;
     g->pl.x = 2.5f; g->pl.y = 1.5f; g->pl.ang = 0.0f;
     g->pl.hp = 100; g->pl.ammo = 48;
@@ -132,34 +161,42 @@ static void game_init(Game *g) {
         g->en[i].hp = g->en[i].maxhp;
         g->en[i].alive = 1;
     }
+    g->tiles.clear();
+    for (int y = 0; y < MAPH; y++) {
+        for (int x = 0; x < MAPW; x++) {
+            char c = MAP[y][x];
+            g->tiles.push_back(c == '.' ? 0 : c - '0');
+        }
+    }
 }
 
-static int los(Game *g, float x0, float y0, float x1, float y1) {
-    (void)g;
+int Game::los(float x0, float y0, float x1, float y1) {
+    Game *g = this;
     float dx = x1 - x0, dy = y1 - y0;
     float dist = sqrtf(dx * dx + dy * dy);
     if (dist < 0.001f) return 1;
     int steps = (int)(dist / 0.12f) + 1;
     for (int i = 1; i < steps; i++) {
         float t = (float)i / (float)steps;
-        if (map_at((int)(x0 + dx * t), (int)(y0 + dy * t)) > 0) return 0;
+        if (g->tile_at((int)(x0 + dx * t), (int)(y0 + dy * t)) > 0) return 0;
     }
     return 1;
 }
 
-static int try_move(float *x, float *y, float nx, float ny) {
+static int try_move(Game *g, float *x, float *y, float nx, float ny) {
     const float R = 0.26f;
     int blocked = 0;
-    if (map_at((int)(nx + (nx > *x ? R : -R)), (int)*y) == 0 &&
-        map_at((int)(nx + (nx > *x ? R : -R)), (int)(*y + R)) == 0 &&
-        map_at((int)(nx + (nx > *x ? R : -R)), (int)(*y - R)) == 0) *x = nx; else blocked = 1;
-    if (map_at((int)*x, (int)(ny + (ny > *y ? R : -R))) == 0 &&
-        map_at((int)(*x + R), (int)(ny + (ny > *y ? R : -R))) == 0 &&
-        map_at((int)(*x - R), (int)(ny + (ny > *y ? R : -R))) == 0) *y = ny; else blocked = 1;
+    if (g->tile_at((int)(nx + (nx > *x ? R : -R)), (int)*y) == 0 &&
+        g->tile_at((int)(nx + (nx > *x ? R : -R)), (int)(*y + R)) == 0 &&
+        g->tile_at((int)(nx + (nx > *x ? R : -R)), (int)(*y - R)) == 0) *x = nx; else blocked = 1;
+    if (g->tile_at((int)*x, (int)(ny + (ny > *y ? R : -R))) == 0 &&
+        g->tile_at((int)(*x + R), (int)(ny + (ny > *y ? R : -R))) == 0 &&
+        g->tile_at((int)(*x - R), (int)(ny + (ny > *y ? R : -R))) == 0) *y = ny; else blocked = 1;
     return !blocked;
 }
 
-static void player_shoot(Game *g) {
+void Game::player_shoot(void) {
+    Game *g = this;
     Player *p = &g->pl;
     if (p->ammo <= 0 || p->fire_cool > 0 || p->dead) return;
     p->ammo -= 1; p->shots += 1; p->recoil = 1.0f; p->fire_cool = 12;
@@ -174,19 +211,20 @@ static void player_shoot(Game *g) {
         float dot = (ex * dx + ey * dy) / (d > 0.001f ? d : 0.001f);
         float spread = 0.09f + 0.25f / (d + 1.0f);
         if (dot < 1.0f - spread) continue;
-        if (!los(g, p->x, p->y, e->x, e->y)) continue;
+        if (!g->los(p->x, p->y, e->x, e->y)) continue;
         if (d < best_d) { best_d = d; best = i; }
     }
     if (best >= 0) {
         Enemy *e = &g->en[best];
-        float dmg = 30.0f + frnd(g) * 14.0f;
+        float dmg = 30.0f + g->frnd() * 14.0f;
         e->hp -= dmg; e->flash = 1.0f; p->hits += 1;
         if (e->hp <= 0) { e->alive = 0; p->kills += 1; p->score += 100; }
         else p->score += 10;
     }
 }
 
-static void game_step(Game *g, float dt, float mf, float ms, float turn, int shoot, int run) {
+void Game::step(float dt, float mf, float ms, float turn, int shoot, int run) {
+    Game *g = this;
     Player *p = &g->pl;
     g->tick += 1; g->time += dt;
     if (p->dead) return;
@@ -194,7 +232,7 @@ static void game_step(Game *g, float dt, float mf, float ms, float turn, int sho
     float ca = cosf(p->ang), sa = sinf(p->ang);
     float nx = p->x + (ca * mf - sa * ms) * speed * dt;
     float ny = p->y + (sa * mf + ca * ms) * speed * dt;
-    try_move(&p->x, &p->y, nx, ny);
+    try_move(g, &p->x, &p->y, nx, ny);
     p->ang += turn * 2.4f * dt;
     if (p->ang > PI) p->ang -= 2 * PI;
     if (p->ang < -PI) p->ang += 2 * PI;
@@ -202,7 +240,7 @@ static void game_step(Game *g, float dt, float mf, float ms, float turn, int sho
     if (p->fire_cool > 0) p->fire_cool--;
     if (p->recoil > 0) p->recoil -= dt * 6.0f; if (p->recoil < 0) p->recoil = 0;
     if (p->hurt_flash > 0) p->hurt_flash -= dt * 2.5f; if (p->hurt_flash < 0) p->hurt_flash = 0;
-    if (shoot) player_shoot(g);
+    if (shoot) g->player_shoot();
 
     for (int i = 0; i < MAX_ENEMIES; i++) {
         Enemy *e = &g->en[i];
@@ -211,22 +249,22 @@ static void game_step(Game *g, float dt, float mf, float ms, float turn, int sho
         if (e->cooldown > 0) e->cooldown -= dt;
         float ex = p->x - e->x, ey = p->y - e->y;
         float d = sqrtf(ex * ex + ey * ey);
-        int sees = d < 11.0f && los(g, e->x, e->y, p->x, p->y);
+        int sees = d < 11.0f && g->los(e->x, e->y, p->x, p->y);
         float espd = e->kind == 0 ? 1.25f : (e->kind == 1 ? 1.75f : 0.95f);
         if (sees || d < 3.0f) {
             if (d > 0.85f) {
                 e->x += ex / d * espd * dt; e->y += ey / d * espd * dt;
-                if (map_at((int)e->x, (int)e->y) > 0) { e->x -= ex / d * espd * dt; e->y -= ey / d * espd * dt; }
+                if (g->tile_at((int)e->x, (int)e->y) > 0) { e->x -= ex / d * espd * dt; e->y -= ey / d * espd * dt; }
             } else if (e->cooldown <= 0) {
-                p->hp -= 5.0f + frnd(g) * 7.0f;
+                p->hp -= 5.0f + g->frnd() * 7.0f;
                 p->hurt_flash = 1.0f; e->cooldown = 1.05f;
                 if (p->hp <= 0) { p->hp = 0; p->dead = 1; }
             }
         } else {
             e->wander_t -= dt;
-            if (e->wander_t <= 0) { e->wander_t = 1.5f + frnd(g) * 2.0f; e->wx = frnd(g) * 2 - 1; e->wy = frnd(g) * 2 - 1; }
+            if (e->wander_t <= 0) { e->wander_t = 1.5f + g->frnd() * 2.0f; e->wx = g->frnd() * 2 - 1; e->wy = g->frnd() * 2 - 1; }
             float tx = e->x + e->wx * 0.8f * dt, ty = e->y + e->wy * 0.8f * dt;
-            if (map_at((int)tx, (int)ty) == 0) { e->x = tx; e->y = ty; }
+            if (g->tile_at((int)tx, (int)ty) == 0) { e->x = tx; e->y = ty; }
         }
     }
 }
@@ -261,7 +299,8 @@ static inline uint32_t enemy_pixel(int kind, float u, float v) {
     return 0xFFFFFFFFu;
 }
 
-static void render_world(Game *g, Framebuffer *fb) {
+void Game::render_world(Framebuffer *fb) {
+    Game *g = this;
     Player *p = &g->pl;
     int w = fb->w, h = fb->h;
     float dirx = cosf(p->ang), diry = sinf(p->ang);
@@ -283,7 +322,7 @@ static void render_world(Game *g, Framebuffer *fb) {
         while (guard++ < 64) {
             if (sdx < sdy) { sdx += ddX; mapx += stepx; side = 0; }
             else { sdy += ddY; mapy += stepy; side = 1; }
-            tile = map_at(mapx, mapy);
+            tile = g->tile_at(mapx, mapy);
             if (tile > 0) break;
         }
         float dist = side == 0 ? (sdx - ddX) : (sdy - ddY);
@@ -378,7 +417,8 @@ static void render_world(Game *g, Framebuffer *fb) {
     }
 }
 
-static void render_hud(Game *g, Framebuffer *fb) {
+void Game::render_hud(Framebuffer *fb) {
+    Game *g = this;
     Player *p = &g->pl;
     int w = fb->w, h = fb->h;
     fb_rect_alpha(fb, 0, h - 64, w, 64, rgb(10, 10, 14), 0.82f);
@@ -403,7 +443,7 @@ static void render_hud(Game *g, Framebuffer *fb) {
     fb_rect_alpha(fb, mx0 - 4, my0 - 4, MAPW * ms + 8, MAPH * ms + 8, rgb(8, 8, 12), 0.72f);
     for (int y = 0; y < MAPH; y++)
         for (int x = 0; x < MAPW; x++) {
-            int t = map_at(x, y);
+            int t = g->tile_at(x, y);
             if (t > 0) fb_rect(fb, mx0 + x * ms, my0 + y * ms, ms, ms, t == 1 ? rgb(96, 96, 104) : (t == 2 ? rgb(140, 52, 44) : (t == 3 ? rgb(40, 84, 120) : rgb(48, 110, 56))));
         }
     for (int i = 0; i < MAX_ENEMIES; i++) if (g->en[i].alive)
@@ -422,16 +462,18 @@ static void render_hud(Game *g, Framebuffer *fb) {
     }
 }
 
-static void game_render(Game *g, Framebuffer *fb) {
-    render_world(g, fb);
-    render_hud(g, fb);
+void Game::render(Framebuffer *fb) {
+    Game *g = this;
+    g->render_world(fb);
+    g->render_hud(fb);
 }
+
+void Game::drop(void) { this->tiles.clear(); }
 
 /* --- input scripts ------------------------------------------------------ */
 
-typedef struct { float mf, ms, turn; int shoot, run; } Input;
-
-static Input scripted_input(const Game *g, int bot) {
+Input Game::scripted_input(int bot) {
+    Game *g = this;
     Input in = {0, 0, 0, 0, 0};
     if (!bot) return in;
     int t = (int)(g->tick % 480);
@@ -451,9 +493,9 @@ static double now_sec(void) {
 
 static void run_frames(Game *g, Framebuffer *fb, int frames, int render, int bot, CPLUS_NULLABLE const char *ppm) {
     for (int i = 0; i < frames; i++) {
-        Input in = scripted_input(g, bot);
-        game_step(g, 1.0f / 60.0f, in.mf, in.ms, in.turn, in.shoot, in.run);
-        if (render) game_render(g, fb);
+        Input in = g->scripted_input(bot);
+        g->step(1.0f / 60.0f, in.mf, in.ms, in.turn, in.shoot, in.run);
+        if (render) g->render(fb);
     }
     if (ppm && render) fb_ppm(fb, ppm);
 }
@@ -470,30 +512,31 @@ static void print_summary(const Game *g, const Framebuffer *fb, long frames, dou
 
 static int selftest(void) {
     int fails = 0;
-    Game *g = (Game *)malloc(sizeof(Game));
+    Game game = Game();
+    Game *g = &game;
     Framebuffer fb; fb_init(&fb, W, H);
 
-    game_init(g);
+    g->init();
     /* 1. wall collision: run west for 120 frames, x must stay >= 1 */
-    for (int i = 0; i < 120; i++) game_step(g, 1.0f / 60.0f, -1, 0, 0, 0, 1);
+    for (int i = 0; i < 120; i++) g->step(1.0f / 60.0f, -1, 0, 0, 0, 1);
     if (g->pl.x < 1.0f) { printf("FAIL collision x=%.2f\n", g->pl.x); fails++; } else printf("PASS collision x=%.2f\n", g->pl.x);
 
     /* 2. shooting an enemy in line of sight reduces its hp */
-    game_init(g);
+    g->init();
     float hp0 = g->en[0].hp;
     g->pl.ammo = 10;
-    for (int i = 0; i < 4; i++) { game_step(g, 1.0f / 60.0f, 0, 0, 0, 1, 0); for (int k = 0; k < 15; k++) game_step(g, 1.0f / 60.0f, 0, 0, 0, 0, 0); }
+    for (int i = 0; i < 4; i++) { g->step(1.0f / 60.0f, 0, 0, 0, 1, 0); for (int k = 0; k < 15; k++) g->step(1.0f / 60.0f, 0, 0, 0, 0, 0); }
     if (!(g->en[0].hp < hp0 || !g->en[0].alive) || g->pl.hits < 1) { printf("FAIL shooting hp=%.1f hits=%.0f\n", g->en[0].hp, g->pl.hits); fails++; }
     else printf("PASS shooting hits=%.0f enemy_hp=%.1f->%.1f\n", g->pl.hits, hp0, g->en[0].alive ? g->en[0].hp : 0.0f);
 
     /* 3. deterministic 300-frame bot run twice produces identical framebuffer hash */
     uint32_t h1, h2;
-    game_init(g); run_frames(g, &fb, 300, 1, 1, NULL); h1 = fb_hash(&fb);
-    game_init(g); run_frames(g, &fb, 300, 1, 1, NULL); h2 = fb_hash(&fb);
+    g->init(); run_frames(g, &fb, 300, 1, 1, NULL); h1 = fb_hash(&fb);
+    g->init(); run_frames(g, &fb, 300, 1, 1, NULL); h2 = fb_hash(&fb);
     if (h1 != h2) { printf("FAIL determinism %08x != %08x\n", h1, h2); fails++; } else printf("PASS determinism hash=%08x\n", h1);
 
     /* 4. rendering produced non-uniform image (more than 64 distinct colors) */
-    game_init(g); run_frames(g, &fb, 30, 1, 1, NULL);
+    g->init(); run_frames(g, &fb, 30, 1, 1, NULL);
     int distinct = 0; uint32_t seen[512];
     for (int i = 0; i < W * H && distinct < 512; i++) {
         int found = 0;
@@ -504,68 +547,71 @@ static int selftest(void) {
     else printf("PASS render distinct_colors>=64 (%d sampled cap 512)\n", distinct);
 
     /* 5. enemies can be killed by long bot run, kills > 0 */
-    game_init(g); run_frames(g, &fb, 3600, 0, 1, NULL);
+    g->init(); run_frames(g, &fb, 3600, 0, 1, NULL);
     if (g->pl.kills < 1) { printf("FAIL bot kills=%d\n", (int)g->pl.kills); fails++; }
     else printf("PASS bot killed=%d/12 hp=%.0f shots=%d hits=%d\n", (int)g->pl.kills, g->pl.hp, (int)g->pl.shots, (int)g->pl.hits);
 
-    fb_free(&fb); free(g);
+    fb_free(&fb);
     printf("SELFTEST %s (%d failures)\n", fails ? "FAILED" : "PASSED", fails);
     return fails ? 1 : 0;
 }
 
 static int bench(int frames) {
-    Game *g = (Game *)malloc(sizeof(Game));
+    Game game = Game();
+    Game *g = &game;
     Framebuffer fb; fb_init(&fb, W, H);
-    game_init(g);
+    g->init();
     double t0 = now_sec();
     run_frames(g, &fb, frames, 1, 1, NULL);
     double dt = now_sec() - t0;
     double fps = (double)frames / dt;
     printf("{\"mode\":\"bench\",\"frames\":%d,\"seconds\":%.4f,\"ms_per_frame\":%.3f,\"fps\":%.1f,\"hash\":\"%08x\"}\n",
            frames, dt, dt * 1000.0 / (double)frames, fps, fb_hash(&fb));
-    fb_free(&fb); free(g);
+    fb_free(&fb);
     return 0;
 }
 
 static int windowed(CPLUS_NULLABLE const char *auto_spec, CPLUS_NULLABLE const char *shot, double seconds) {
-    Game *g = (Game *)malloc(sizeof(Game));
+    Game game = Game();
+    Game *g = &game;
     Framebuffer fb; fb_init(&fb, W, H);
-    game_init(g);
+    g->init();
     int bot = auto_spec && strcmp(auto_spec, "0") != 0;
-    MacWindow *win = mac_window_open("doom-cplus - C+ raycaster", W, H);
-    double t0 = mac_window_time(win), last = t0, acc = 0;
+    Stage ui = Stage("doom-cplus - C+ raycaster", W, H);
+    if (!ui.ok()) { fprintf(stderr, "doom-cplus: cannot open window: %s\n", SDL_GetError()); fb_free(&fb); return 1; }
+    double t0 = ui.time(), last = t0, acc = 0;
     int running = 1, frame = 0;
     while (running) {
-        double now = mac_window_time(win);
+        double now = ui.time();
         double dt = now - last; last = now;
         if (dt > 0.1) dt = 0.1;
         acc += dt;
         int k;
-        while ((k = mac_window_poll(win)) != 0) {
+        while ((k = ui.poll()) != 0) {
             if (k == KEY_ESC) running = 0;
-            if (k == 'R') game_init(g);
+            if (k == 'R') g->init();
         }
         while (acc >= 1.0 / 60.0) {
-            Input in = scripted_input(g, bot);
+            Input in = g->scripted_input(bot);
             if (!bot) {
-                in.mf = (mac_window_held(win, 'W') || mac_window_held(win, KEY_UP)) - (mac_window_held(win, 'S') || mac_window_held(win, KEY_DOWN));
-                in.ms = (mac_window_held(win, 'D')) - (mac_window_held(win, 'A'));
-                in.turn = (mac_window_held(win, KEY_RIGHT)) - (mac_window_held(win, KEY_LEFT));
-                in.shoot = mac_window_held(win, KEY_SPACE) || mac_window_held(win, 'F');
-                in.run = mac_window_held(win, KEY_SHIFT);
+                in.mf = (ui.held_key('W') || ui.held_key(KEY_UP)) - (ui.held_key('S') || ui.held_key(KEY_DOWN));
+                in.ms = (ui.held_key('D')) - (ui.held_key('A'));
+                in.turn = (ui.held_key(KEY_RIGHT)) - (ui.held_key(KEY_LEFT));
+                in.shoot = ui.held_key(KEY_SPACE) || ui.held_key('F');
+                in.run = ui.held_key(KEY_SHIFT);
             }
-            game_step(g, 1.0f / 60.0f, in.mf, in.ms, in.turn, in.shoot, in.run);
+            g->step(1.0f / 60.0f, in.mf, in.ms, in.turn, in.shoot, in.run);
             acc -= 1.0 / 60.0;
         }
-        game_render(g, &fb);
-        mac_window_present(win, fb.px);
+        g->render(&fb);
+        ui.present(fb.px);
         frame++;
-        if (mac_window_closed(win)) running = 0;
+        if (ui.is_closed()) running = 0;
         if (shot && now - t0 >= seconds) { fb_ppm(&fb, shot); running = 0; }
-        usleep(6000);
+        SDL_Delay(6);
     }
     print_summary(g, &fb, frame, 0);
-    mac_window_close(win); fb_free(&fb); free(g);
+    fb_free(&fb);
     return 0;
 }
 
@@ -588,14 +634,15 @@ int main(int argc, char **argv) {
     if (self) return selftest();
     if (bench_n > 0) return bench(bench_n);
     if (frames >= 0) {
-        Game *g = (Game *)malloc(sizeof(Game));
+        Game game = Game();
+    Game *g = &game;
         Framebuffer fb; fb_init(&fb, W, H);
-        game_init(g);
+        g->init();
         double t0 = now_sec();
         run_frames(g, &fb, frames, 1, 1, ppm);
         double dt = now_sec() - t0;
         print_summary(g, &fb, frames, dt > 0 ? frames / dt : 0.0);
-        fb_free(&fb); free(g);
+        fb_free(&fb);
         return 0;
     }
     return windowed(auto_spec, shot, seconds);

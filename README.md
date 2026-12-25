@@ -421,7 +421,7 @@ Every app and game was launched on macOS and captured while running. Each entry 
 
 <img src="docs/screenshots/doom-cplus/doom-gameplay.png" width="900" alt="doom-cplus Doom-style raycaster gameplay window">
 
-*Gameplay in the native macOS window.*
+*Gameplay in the SDL3 window (Modern C+ `Stage` class).*
 
 [Read the doom-cplus README →](games-3d/doom-cplus/README.md)
 
@@ -429,7 +429,7 @@ Every app and game was launched on macOS and captured while running. Each entry 
 
 ##### raylib-cplus — raylib C ABI bindings + three demos
 
-> `raylib-cplus` wraps raylib's C ABI in zero-cost `static inline` bindings plus RAII `cleanup` guards that release resources on every exit path. One binary carries three demos: an Intel 8080 emulator running at 83.8M instructions/s, an 8-track step sequencer synthesizing at 692x realtime, and a Mandelbrot renderer at 19.2M px/s.
+> `raylib-cplus` wraps raylib's C ABI in zero-cost Modern C+ classes with `drop()` that release resources on every exit path. One binary carries three demos: an Intel 8080 emulator running at 83.8M instructions/s, an 8-track step sequencer synthesizing at 692x realtime, and a Mandelbrot renderer at 19.2M px/s.
 
 <img src="docs/screenshots/raylib-cplus/raylib-cplus-demos.png" width="900" alt="raylib-cplus demos window: 8080 emulator, step sequencer and Mandelbrot renderer">
 
@@ -485,7 +485,7 @@ Every app and game was launched on macOS and captured while running. Each entry 
 
 <img src="docs/screenshots/crow-flock/crow-flock.png" width="900" alt="crow-flock boids flock simulation window with 2048 simulated birds">
 
-*2,048 boids on the native macOS window (the same core builds to `flock.wasm`).*
+*2,048 boids in the SDL3 window (the same core builds to `flock.wasm`).*
 
 [Read the crow-flock README →](games-3d/crow-flock/README.md)
 

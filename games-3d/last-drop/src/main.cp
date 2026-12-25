@@ -17,8 +17,10 @@
 #include <time.h>
 #include <unistd.h>
 #include "cplus/cplus.h"
-#include "fb.h"
-#include "mac_window.h"
+#include <cplus/stl.h>
+#include "fb.hp"
+#include "stage.hp"
+#include "stdlib/audio.hp"
 
 #define W 960
 #define H 600
@@ -30,35 +32,41 @@
 #define PI 3.14159265f
 #define FOV_TAN 0.72f
 
-typedef struct {
+class Player {
     float x, y, ang, hp, maxhp;
     float bob, recoil, hurt_flash;
     int fire_cool, dead;
-} Player;
+};
 
-typedef struct {
+class Boss {
     float x, y, vx, vy, hp, maxhp, flash, fire_cool, special, state_t, dash_x, dash_y, dash_t;
     int kind, alive, active, dying;
+};
 
-} Boss;
-
-typedef struct {
+class Bullet {
     float x, y, vx, vy, life, dmg;
     int owner;   /* 0 = player bolt, 1 = boss bullet, 2 = homing orb */
     int alive;
-} Bullet;
+};
 
-typedef struct {
+class Particle {
     float x, y, z, vx, vy, vz, life;
     uint32_t color;
-} Particle;
+};
 
-typedef struct {
+class SoundEvent {
     float t;
     int kind;
-} SoundEvent;
+};
 
-typedef struct {
+class Input {
+    float mf, ms, turn;
+    int shoot, run;
+};
+
+/* Modern C+ game state: the sound-event log is a std::vector<SoundEvent, arena>,
+ * everything else is a fixed value array, and drop() releases the log. */
+class Game {
     Player pl;
     Boss boss;
     int boss_index;        /* 0,1,2; 3 = all defeated */
@@ -66,36 +74,63 @@ typedef struct {
     float transition;
     Bullet bullets[MAX_BULLETS];
     Particle parts[MAX_PARTICLES];
-    SoundEvent events[MAX_EVENTS];
-    int n_events;
+    std::vector<SoundEvent, arena> events;
     uint64_t tick;
     uint32_t rng;
     float time;
     uint32_t arena[MAPH][MAPW];
-} Game;
 
-static uint32_t rnd(Game *g) {
+    uint32_t rnd(void);
+    float frnd(void);
+    int tile_at(int mx, int my);
+    void push_event(int kind);
+    void gen_arena(uint32_t seed);
+    void spawn_boss(int idx);
+    void init(void);
+    void add_bullet(float x, float y, float vx, float vy, float dmg, int owner, float life);
+    void burst_particles(float x, float y, float z, int n, uint32_t color);
+    void player_fire(void);
+    void boss_fire(void);
+    int boss_move(float nx, float ny);
+    void hurt_boss(float dmg);
+    void hurt_player(float dmg);
+    void step(float dt, float mf, float ms, float turn, int shoot, int run);
+    void render_world(Framebuffer *fb);
+    void render_hud(Framebuffer *fb);
+    void render(Framebuffer *fb);
+    Input bot_input(void);
+    void drop(void);
+};
+
+uint32_t Game::rnd(void) {
+    Game *g = this;
     uint32_t x = g->rng;
     x ^= x << 13; x ^= x >> 17; x ^= x << 5;
     g->rng = x;
     return x;
 }
-static float frnd(Game *g) { return (float)(rnd(g) & 0xFFFF) / 65536.0f; }
-
-static int map_at(const Game *g, int mx, int my) {
-    if (mx < 0 || my < 0 || mx >= MAPW || my >= MAPH) return 1;
-    return g->arena[my][mx] != 0;
+float Game::frnd(void) {
+    Game *g = this;
+    return (float)(g->rnd() & 0xFFFFu) / 65536.0f;
 }
 
-static void push_event(Game *g, int kind) {
-    if (g->n_events < MAX_EVENTS) {
-        g->events[g->n_events].t = g->time;
-        g->events[g->n_events].kind = kind;
-        g->n_events++;
+int Game::tile_at(int mx, int my) {
+    if (mx < 0 || my < 0 || mx >= MAPW || my >= MAPH) return 1;
+    return this->arena[my][mx] != 0;
+}
+
+void Game::push_event(int kind) {
+    Game *g = this;
+    if (g->events.size() < (size_t)MAX_EVENTS) {
+        SoundEvent ev = SoundEvent();
+        ev.t = g->time;
+        ev.kind = kind;
+        g->events.push_back(ev);
     }
 }
 
-static void gen_arena(Game *g, uint32_t seed) {
+void Game::gen_arena(uint32_t seed) {
+    Game *g = this;
     g->rng = seed;
     for (int y = 0; y < MAPH; y++)
         for (int x = 0; x < MAPW; x++)
@@ -109,7 +144,7 @@ static void gen_arena(Game *g, uint32_t seed) {
     }
     /* four seeded random blocks out of the centre zone */
     for (int k = 0; k < 4; k++) {
-        int bx = 5 + (int)(rnd(g) % 22), by = 5 + (int)(rnd(g) % 22);
+        int bx = 5 + (int)(g->rnd() % 22), by = 5 + (int)(g->rnd() % 22);
         if (abs(bx - 16) + abs(by - 16) > 5) {
             g->arena[by][bx] = 3;
             if (bx + 1 < MAPW - 1) g->arena[by][bx + 1] = 3;
@@ -118,7 +153,8 @@ static void gen_arena(Game *g, uint32_t seed) {
     }
 }
 
-static void spawn_boss(Game *g, int idx) {
+void Game::spawn_boss(int idx) {
+    Game *g = this;
     Boss *b = &g->boss;
     memset(b, 0, sizeof(*b));
     b->kind = idx; b->alive = 1; b->active = 1;
@@ -129,7 +165,7 @@ static void spawn_boss(Game *g, int idx) {
     for (int k = 0; k < 12; k++) {
         float a = (float)k * PI / 6.0f + 0.3f;
         float x = 16.5f + cosf(a) * 10.0f, y = 16.5f + sinf(a) * 10.0f;
-        if (map_at(g, (int)x, (int)y)) continue;
+        if (g->tile_at((int)x, (int)y)) continue;
         float d = (x - g->pl.x) * (x - g->pl.x) + (y - g->pl.y) * (y - g->pl.y);
         if (d > best_d) { best_d = d; bx = x; by = y; }
     }
@@ -137,19 +173,31 @@ static void spawn_boss(Game *g, int idx) {
     b->special = 0; b->state_t = 0; b->fire_cool = 1.2f;
 }
 
-static void game_init(Game *g) {
-    memset(g, 0, sizeof(*g));
-    gen_arena(g, 0x5EED1234u);
+void Game::init(void) {
+    Game *g = this;
+    memset(&g->pl, 0, sizeof(g->pl));
+    memset(&g->boss, 0, sizeof(g->boss));
+    memset(&g->bullets[0], 0, sizeof(g->bullets));
+    memset(&g->parts[0], 0, sizeof(g->parts));
+    memset(&g->arena[0][0], 0, sizeof(g->arena));
+    g->events.clear();
+    g->tick = 0;
+    g->time = 0.0f;
+    g->boss_index = 0;
+    g->bosses_defeated = 0;
+    g->transition = 0.0f;
+    g->gen_arena(0x5EED1234u);
     g->pl.x = 16.5f; g->pl.y = 16.5f; g->pl.ang = -PI * 0.5f;
     g->pl.hp = 100; g->pl.maxhp = 100;
     g->pl.fire_cool = 0;
     g->rng = 0xABCDEF01u;
     g->boss_index = 0; g->bosses_defeated = 0;
-    spawn_boss(g, 0);
+    g->spawn_boss(0);
     g->transition = 0;
 }
 
-static void add_bullet(Game *g, float x, float y, float vx, float vy, float dmg, int owner, float life) {
+void Game::add_bullet(float x, float y, float vx, float vy, float dmg, int owner, float life) {
+    Game *g = this;
     for (int i = 0; i < MAX_BULLETS; i++) {
         if (!g->bullets[i].alive) {
             g->bullets[i].x = x; g->bullets[i].y = y; g->bullets[i].vx = vx; g->bullets[i].vy = vy;
@@ -160,29 +208,32 @@ static void add_bullet(Game *g, float x, float y, float vx, float vy, float dmg,
     }
 }
 
-static void burst_particles(Game *g, float x, float y, float z, int n, uint32_t color) {
+void Game::burst_particles(float x, float y, float z, int n, uint32_t color) {
+    Game *g = this;
     for (int i = 0; i < MAX_PARTICLES && n > 0; i++) {
         if (g->parts[i].life <= 0) {
-            float a = frnd(g) * 2 * PI, sp = 1.0f + frnd(g) * 4.0f;
+            float a = g->frnd() * 2 * PI, sp = 1.0f + g->frnd() * 4.0f;
             g->parts[i].x = x; g->parts[i].y = y; g->parts[i].z = z;
-            g->parts[i].vx = cosf(a) * sp; g->parts[i].vy = sinf(a) * sp; g->parts[i].vz = 1.0f + frnd(g) * 3.0f;
-            g->parts[i].life = 0.5f + frnd(g) * 0.5f;
+            g->parts[i].vx = cosf(a) * sp; g->parts[i].vy = sinf(a) * sp; g->parts[i].vz = 1.0f + g->frnd() * 3.0f;
+            g->parts[i].life = 0.5f + g->frnd() * 0.5f;
             g->parts[i].color = color;
             n--;
         }
     }
 }
 
-static void player_fire(Game *g) {
+void Game::player_fire(void) {
+    Game *g = this;
     Player *p = &g->pl;
     if (p->fire_cool > 0 || p->dead) return;
     p->fire_cool = 10; p->recoil = 1.0f;
     float dx = cosf(p->ang), dy = sinf(p->ang);
-    add_bullet(g, p->x + dx * 0.4f, p->y + dy * 0.4f, dx * 12.0f, dy * 12.0f, 34.0f, 0, 1.2f);
-    push_event(g, 0);
+    g->add_bullet(p->x + dx * 0.4f, p->y + dy * 0.4f, dx * 12.0f, dy * 12.0f, 34.0f, 0, 1.2f);
+    g->push_event(0);
 }
 
-static void boss_fire(Game *g) {
+void Game::boss_fire(void) {
+    Game *g = this;
     Boss *b = &g->boss;
     float dx = g->pl.x - b->x, dy = g->pl.y - b->y;
     float d = sqrtf(dx * dx + dy * dy);
@@ -192,58 +243,62 @@ static void boss_fire(Game *g) {
         /* WARDEN: 10-way radial ring */
         for (int k = 0; k < 10; k++) {
             float a = (float)k * (2.0f * PI / 10.0f) + g->time * 0.4f;
-            add_bullet(g, b->x, b->y, cosf(a) * 4.2f, sinf(a) * 4.2f, 9.0f, 1, 4.0f);
+            g->add_bullet(b->x, b->y, cosf(a) * 4.2f, sinf(a) * 4.2f, 9.0f, 1, 4.0f);
         }
         b->fire_cool = 1.7f;
     } else if (b->kind == 1) {
         /* LANCER: 3-shot spread */
         for (int k = -1; k <= 1; k++) {
             float a = atan2f(dy, dx) + (float)k * 0.22f;
-            add_bullet(g, b->x, b->y, cosf(a) * 6.5f, sinf(a) * 6.5f, 11.0f, 1, 3.0f);
+            g->add_bullet(b->x, b->y, cosf(a) * 6.5f, sinf(a) * 6.5f, 11.0f, 1, 3.0f);
         }
         b->fire_cool = 1.15f;
     } else {
         /* OVERLORD: radial burst + two homing orbs */
         for (int k = 0; k < 14; k++) {
             float a = (float)k * (2.0f * PI / 14.0f) - g->time * 0.7f;
-            add_bullet(g, b->x, b->y, cosf(a) * 3.6f, sinf(a) * 3.6f, 10.0f, 1, 4.2f);
+            g->add_bullet(b->x, b->y, cosf(a) * 3.6f, sinf(a) * 3.6f, 10.0f, 1, 4.2f);
         }
         for (int k = -1; k <= 1; k += 2) {
             float a = atan2f(dy, dx) + (float)k * 0.7f;
-            add_bullet(g, b->x, b->y, cosf(a) * 2.6f, sinf(a) * 2.6f, 14.0f, 2, 6.0f);
+            g->add_bullet(b->x, b->y, cosf(a) * 2.6f, sinf(a) * 2.6f, 14.0f, 2, 6.0f);
         }
         b->fire_cool = 2.0f;
     }
-    push_event(g, 2);
+    g->push_event(2);
 }
 
-static int boss_move(Game *g, float nx, float ny) {
-    if (map_at(g, (int)(nx + 0.35f), (int)(ny + 0.35f)) || map_at(g, (int)(nx - 0.35f), (int)(ny - 0.35f)) ||
-        map_at(g, (int)(nx + 0.35f), (int)(ny - 0.35f)) || map_at(g, (int)(nx - 0.35f), (int)(ny + 0.35f))) return 0;
+int Game::boss_move(float nx, float ny) {
+    Game *g = this;
+    if (g->tile_at((int)(nx + 0.35f), (int)(ny + 0.35f)) || g->tile_at((int)(nx - 0.35f), (int)(ny - 0.35f)) ||
+        g->tile_at((int)(nx + 0.35f), (int)(ny - 0.35f)) || g->tile_at((int)(nx - 0.35f), (int)(ny + 0.35f))) return 0;
     g->boss.x = nx; g->boss.y = ny;
     return 1;
 }
 
-static void hurt_boss(Game *g, float dmg) {
+void Game::hurt_boss(float dmg) {
+    Game *g = this;
     Boss *b = &g->boss;
     b->hp -= dmg; b->flash = 1.0f;
     if (b->hp <= 0) {
         b->hp = 0; b->alive = 0;
         g->bosses_defeated++;
-        burst_particles(g, b->x, b->y, 0.5f, 48, b->kind == 0 ? rgb(255, 160, 60) : (b->kind == 1 ? rgb(150, 255, 90) : rgb(255, 80, 110)));
-        push_event(g, 3);
+        g->burst_particles(b->x, b->y, 0.5f, 48, b->kind == 0 ? rgb(255, 160, 60) : (b->kind == 1 ? rgb(150, 255, 90) : rgb(255, 80, 110)));
+        g->push_event(3);
         g->transition = 1.6f;
     }
 }
 
-static void hurt_player(Game *g, float dmg) {
+void Game::hurt_player(float dmg) {
+    Game *g = this;
     Player *p = &g->pl;
     p->hp -= dmg; p->hurt_flash = 1.0f;
-    push_event(g, 4);
+    g->push_event(4);
     if (p->hp <= 0) { p->hp = 0; p->dead = 1; }
 }
 
-static void game_step(Game *g, float dt, float mf, float ms, float turn, int shoot, int run) {
+void Game::step(float dt, float mf, float ms, float turn, int shoot, int run) {
+    Game *g = this;
     Player *p = &g->pl;
     g->tick += 1; g->time += dt;
     for (int i = 0; i < MAX_PARTICLES; i++) {
@@ -262,8 +317,8 @@ static void game_step(Game *g, float dt, float mf, float ms, float turn, int sho
     float ca = cosf(p->ang), sa = sinf(p->ang);
     float nx = p->x + (ca * mf - sa * ms) * speed * dt;
     float ny = p->y + (sa * mf + ca * ms) * speed * dt;
-    if (!map_at(g, (int)(nx + (nx > p->x ? 0.3f : -0.3f)), (int)p->y)) p->x = nx;
-    if (!map_at(g, (int)p->x, (int)(ny + (ny > p->y ? 0.3f : -0.3f)))) p->y = ny;
+    if (!g->tile_at((int)(nx + (nx > p->x ? 0.3f : -0.3f)), (int)p->y)) p->x = nx;
+    if (!g->tile_at((int)p->x, (int)(ny + (ny > p->y ? 0.3f : -0.3f)))) p->y = ny;
     p->ang += turn * 2.5f * dt;
     if (p->ang > PI) p->ang -= 2 * PI;
     if (p->ang < -PI) p->ang += 2 * PI;
@@ -271,7 +326,7 @@ static void game_step(Game *g, float dt, float mf, float ms, float turn, int sho
     if (p->fire_cool > 0) p->fire_cool--;
     if (p->recoil > 0) p->recoil -= dt * 7.0f; if (p->recoil < 0) p->recoil = 0;
     if (p->hurt_flash > 0) p->hurt_flash -= dt * 2.5f; if (p->hurt_flash < 0) p->hurt_flash = 0;
-    if (shoot) player_fire(g);
+    if (shoot) g->player_fire();
 
     /* boss sequence */
     Boss *b = &g->boss;
@@ -285,11 +340,11 @@ static void game_step(Game *g, float dt, float mf, float ms, float turn, int sho
         float ux = dx / d, uy = dy / d;
         if (b->kind == 0) {
             /* WARDEN: slow approach, keeps mid range */
-            if (d > 5.0f) boss_move(g, b->x + ux * 1.05f * dt, b->y + uy * 1.05f * dt);
-            else if (d < 3.5f) boss_move(g, b->x - ux * 0.9f * dt, b->y - uy * 0.9f * dt);
+            if (d > 5.0f) g->boss_move(b->x + ux * 1.05f * dt, b->y + uy * 1.05f * dt);
+            else if (d < 3.5f) g->boss_move(b->x - ux * 0.9f * dt, b->y - uy * 0.9f * dt);
             else { /* sidestep */
                 float s = sinf(g->time * 0.9f) > 0 ? 1.0f : -1.0f;
-                boss_move(g, b->x - uy * s * 1.4f * dt, b->y + ux * s * 1.4f * dt);
+                g->boss_move(b->x - uy * s * 1.4f * dt, b->y + ux * s * 1.4f * dt);
             }
         } else if (b->kind == 1) {
             /* LANCER: circles, then charges straight at the player */
@@ -297,27 +352,27 @@ static void game_step(Game *g, float dt, float mf, float ms, float turn, int sho
             if (b->special > 2.6f) {
                 b->state_t += dt;
                 float dash = 9.5f;
-                if (!boss_move(g, b->x + ux * dash * dt, b->y + uy * dash * dt)) b->special = 0.0f;
+                if (!g->boss_move(b->x + ux * dash * dt, b->y + uy * dash * dt)) b->special = 0.0f;
                 if (b->state_t > 0.55f) { b->state_t = 0; b->special = 0; }
             } else {
-                boss_move(g, b->x - uy * 2.0f * dt + ux * 0.5f * dt, b->y + ux * 2.0f * dt + uy * 0.5f * dt);
+                g->boss_move(b->x - uy * 2.0f * dt + ux * 0.5f * dt, b->y + ux * 2.0f * dt + uy * 0.5f * dt);
             }
         } else {
             /* OVERLORD: strafes at range */
             float orbit = 1.65f;
-            boss_move(g, b->x - uy * orbit * dt - ux * (d > 7.0f ? 0.5f * dt : 0.0f),
+            g->boss_move(b->x - uy * orbit * dt - ux * (d > 7.0f ? 0.5f * dt : 0.0f),
                          b->y + ux * orbit * dt - uy * (d > 7.0f ? 0.5f * dt : 0.0f));
         }
         b->fire_cool -= dt;
-        if (b->fire_cool <= 0 && d < 12.0f) boss_fire(g);
-        if (d < 0.8f) { hurt_player(g, 14.0f * dt * 2.0f); }
+        if (b->fire_cool <= 0 && d < 12.0f) g->boss_fire();
+        if (d < 0.8f) { g->hurt_player(14.0f * dt * 2.0f); }
     } else if (b->dying == 0) {
         b->dying = 1;
     } else if (g->transition > 0) {
         g->transition -= dt;
         if (g->transition <= 0) {
             g->boss_index++;
-            if (g->boss_index < 3) { spawn_boss(g, g->boss_index); }
+            if (g->boss_index < 3) { g->spawn_boss(g->boss_index); }
         }
     }
 
@@ -339,23 +394,23 @@ static void game_step(Game *g, float dt, float mf, float ms, float turn, int sho
             }
         }
         bl->x += bl->vx * dt; bl->y += bl->vy * dt;
-        if (map_at(g, (int)bl->x, (int)bl->y)) { bl->alive = 0; burst_particles(g, bl->x, bl->y, 0.4f, 3, rgb(160, 200, 255)); continue; }
+        if (g->tile_at((int)bl->x, (int)bl->y)) { bl->alive = 0; g->burst_particles(bl->x, bl->y, 0.4f, 3, rgb(160, 200, 255)); continue; }
         if (bl->owner == 0) {
             if (b->alive) {
                 float ex = bl->x - b->x, ey = bl->y - b->y;
                 float rr = b->kind == 2 ? 0.75f : 0.55f;
                 if (ex * ex + ey * ey < rr * rr) {
                     bl->alive = 0;
-                    hurt_boss(g, bl->dmg);
-                    burst_particles(g, bl->x, bl->y, 0.5f, 4, rgb(255, 220, 120));
+                    g->hurt_boss(bl->dmg);
+                    g->burst_particles(bl->x, bl->y, 0.5f, 4, rgb(255, 220, 120));
                 }
             }
         } else {
             float ex = bl->x - p->x, ey = bl->y - p->y;
             if (ex * ex + ey * ey < 0.09f) {
                 bl->alive = 0;
-                hurt_player(g, bl->dmg);
-                burst_particles(g, bl->x, bl->y, 0.5f, 4, rgb(255, 90, 90));
+                g->hurt_player(bl->dmg);
+                g->burst_particles(bl->x, bl->y, 0.5f, 4, rgb(255, 90, 90));
             }
         }
     }
@@ -422,7 +477,8 @@ static uint32_t arena_texel(int tile, int tx, int ty) {
     return rgb(((int)((c >> 16) & 255) + n), ((int)((c >> 8) & 255) + n), ((int)(c & 255) + n));
 }
 
-static void render_world(Game *g, Framebuffer *fb) {
+void Game::render_world(Framebuffer *fb) {
+    Game *g = this;
     Player *p = &g->pl;
     int w = fb->w, h = fb->h;
     float dirx = cosf(p->ang), diry = sinf(p->ang);
@@ -444,7 +500,7 @@ static void render_world(Game *g, Framebuffer *fb) {
         while (guard++ < 64) {
             if (sdx < sdy) { sdx += ddX; mapx += stepx; side = 0; }
             else { sdy += ddY; mapy += stepy; side = 1; }
-            if (map_at(g, mapx, mapy)) { tile = map_at(g, mapx, mapy); break; }
+            if (g->tile_at(mapx, mapy)) { tile = g->tile_at(mapx, mapy); break; }
         }
         float dist = side == 0 ? (sdx - ddX) : (sdy - ddY);
         if (dist < 0.05f) dist = 0.05f;
@@ -572,7 +628,8 @@ static void render_world(Game *g, Framebuffer *fb) {
     }
 }
 
-static void render_hud(Game *g, Framebuffer *fb) {
+void Game::render_hud(Framebuffer *fb) {
+    Game *g = this;
     Player *p = &g->pl;
     Boss *b = &g->boss;
     int w = fb->w, h = fb->h;
@@ -635,10 +692,13 @@ static void render_hud(Game *g, Framebuffer *fb) {
     }
 }
 
-static void game_render(Game *g, Framebuffer *fb) {
-    render_world(g, fb);
-    render_hud(g, fb);
+void Game::render(Framebuffer *fb) {
+    Game *g = this;
+    g->render_world(fb);
+    g->render_hud(fb);
 }
+
+void Game::drop(void) { this->events.clear(); }
 
 /* --- procedural audio -------------------------------------------------- */
 
@@ -690,9 +750,9 @@ static int render_audio(const Game *g, const char *path) {
     float *mix = (float *)calloc((size_t)sr * (size_t)seconds, sizeof(float));
     if (!mix) return 0;
     int n = 0;
-    for (int e = 0; e < g->n_events; e++) {
-        int kind = g->events[e].kind;
-        int start = (int)(g->events[e].t * (float)sr);
+    for (int e = 0; e < (int)g->events.size(); e++) {
+        int kind = g->events.at(e).kind;
+        int start = (int)(g->events.at(e).t * (float)sr);
         int len = kind == 3 ? (int)(0.7f * (float)sr) : (int)(0.12f * (float)sr);
         if (start + len >= sr * seconds) continue;
         synth_voice(kind, mix, start, len, sr);
@@ -712,11 +772,37 @@ static int render_audio(const Game *g, const char *path) {
     return ok;
 }
 
+/* Write one procedural sound effect to a temp WAV so the C+ audio engine
+ * (stdlib/audio.hp over miniaudio) can play it when the event fires. */
+static int write_sfx(int kind) {
+    const int sr = 22050;
+    const char *path = kind == 0 ? "/tmp/last_drop_sfx_0.wav"
+                     : kind == 1 ? "/tmp/last_drop_sfx_1.wav"
+                     : kind == 2 ? "/tmp/last_drop_sfx_2.wav"
+                     : kind == 3 ? "/tmp/last_drop_sfx_3.wav"
+                     : "/tmp/last_drop_sfx_4.wav";
+    int len = kind == 3 ? (int)(0.7f * (float)sr) : (int)(0.12f * (float)sr);
+    float *mix = (float *)calloc((size_t)sr, sizeof(float));
+    if (!mix) return 0;
+    synth_voice(kind, mix, 0, len, sr);
+    int16_t *pcm = (int16_t *)malloc((size_t)len * sizeof(int16_t));
+    if (!pcm) { free(mix); return 0; }
+    for (int i = 0; i < len; i++) {
+        float v = mix[i];
+        if (v > 0.95f) v = 0.95f;
+        if (v < -0.95f) v = -0.95f;
+        pcm[i] = (int16_t)(v * 32000.0f);
+    }
+    int ok = write_wav(path, pcm, len, sr);
+    free(pcm);
+    free(mix);
+    return ok;
+}
+
 /* --- input scripts ----------------------------------------------------- */
 
-typedef struct { float mf, ms, turn; int shoot, run; } Input;
-
-static Input bot_input(const Game *g) {
+Input Game::bot_input(void) {
+    Game *g = this;
     Input in = {0, 0, 0, 0, 1};
     const Player *p = &g->pl;
     const Boss *b = &g->boss;
@@ -747,9 +833,9 @@ static double now_sec(void) {
 
 static void run_frames(Game *g, Framebuffer *fb, int frames, int render, int bot) {
     for (int i = 0; i < frames; i++) {
-        Input in = bot ? bot_input(g) : (Input){0, 0, 0, 0, 0};
-        game_step(g, 1.0f / 60.0f, in.mf, in.ms, in.turn, in.shoot, in.run);
-        if (render) game_render(g, fb);
+        Input in = bot ? g->bot_input() : (Input){0, 0, 0, 0, 0};
+        g->step(1.0f / 60.0f, in.mf, in.ms, in.turn, in.shoot, in.run);
+        if (render) g->render(fb);
     }
 }
 
@@ -757,60 +843,61 @@ static void print_summary(const Game *g, const Framebuffer *fb, long frames, dou
     printf("{\"mode\":\"frames\",\"frames\":%ld,\"boss_index\":%d,\"bosses_defeated\":%d,\"boss_hp\":%.1f,"
            "\"hp\":%.1f,\"dead\":%d,\"events\":%d,\"hash\":\"%08x\",\"fps\":%.1f}\n",
            frames, g->boss_index, g->bosses_defeated, g->boss.hp, g->pl.hp, g->pl.dead,
-           g->n_events, fb_hash(fb), fps);
+           (int)g->events.size(), fb_hash(fb), fps);
 }
 
 static int selftest(void) {
     int fails = 0;
-    Game *g = (Game *)malloc(sizeof(Game));
+    Game game = Game();
+    Game *g = &game;
     Framebuffer fb; fb_init(&fb, W, H);
 
     /* 1. arena generation is deterministic and seeded */
-    game_init(g);
+    g->init();
     int walls1 = 0;
     for (int y = 0; y < MAPH; y++) for (int x = 0; x < MAPW; x++) if (g->arena[y][x]) walls1++;
     uint32_t snap = 2166136261u;
     for (int y = 0; y < MAPH; y++) for (int x = 0; x < MAPW; x++) { snap ^= g->arena[y][x]; snap *= 16777619u; }
-    game_init(g);
+    g->init();
     uint32_t snap2 = 2166136261u;
     for (int y = 0; y < MAPH; y++) for (int x = 0; x < MAPW; x++) { snap2 ^= g->arena[y][x]; snap2 *= 16777619u; }
     if (snap == snap2 && walls1 > 100 && walls1 < 160) printf("PASS arena deterministic walls=%d hash=%08x\n", walls1, snap);
     else { printf("FAIL arena walls=%d snap=%08x/%08x\n", walls1, snap, snap2); fails++; }
 
     /* 2. three boss kinds exist with increasing hp and distinct behaviour */
-    game_init(g);
+    g->init();
     int kinds = 0; float hp_sum = 0;
-    for (int i = 0; i < 3; i++) { spawn_boss(g, i); if (g->boss.kind == i && g->boss.hp > 100) { kinds++; hp_sum += g->boss.hp; } }
+    for (int i = 0; i < 3; i++) { g->spawn_boss(i); if (g->boss.kind == i && g->boss.hp > 100) { kinds++; hp_sum += g->boss.hp; } }
     if (kinds == 3) printf("PASS 3 bosses spawn (hp total %.0f)\n", hp_sum);
     else { printf("FAIL bosses kinds=%d\n", kinds); fails++; }
 
     /* 3. player bolt damages the boss; enough bolts defeat it and advance the boss index */
-    game_init(g);
+    g->init();
     float hp0 = g->boss.hp;
     float bx = g->boss.x, by = g->boss.y;
     g->pl.x = bx - 2.0f; g->pl.y = by; g->pl.ang = 0.0f;
     g->boss.fire_cool = 999.0f;
     for (int i = 0; i < 200 && g->boss.alive; i++) {
         g->boss.x = g->pl.x + 2.0f; g->boss.y = g->pl.y; /* hold the boss in the line of fire */
-        game_step(g, 1.0f / 60.0f, 0, 0, 0, 1, 0);
+        g->step(1.0f / 60.0f, 0, 0, 0, 1, 0);
     }
     if (!g->boss.alive && g->bosses_defeated == 1) printf("PASS boss 0 defeated by player bolts (%.0f -> 0)\n", hp0);
     else { printf("FAIL boss defeat alive=%d hp=%.0f def=%d\n", g->boss.alive, g->boss.hp, g->bosses_defeated); fails++; }
 
     /* 4. bot run: deterministic framebuffer hash, bosses get engaged */
     uint32_t h1, h2;
-    game_init(g); run_frames(g, &fb, 600, 1, 1); h1 = fb_hash(&fb);
-    int defeated = g->bosses_defeated; int ev = g->n_events;
-    game_init(g); run_frames(g, &fb, 600, 1, 1); h2 = fb_hash(&fb);
+    g->init(); run_frames(g, &fb, 600, 1, 1); h1 = fb_hash(&fb);
+    int defeated = g->bosses_defeated; int ev = (int)g->events.size();
+    g->init(); run_frames(g, &fb, 600, 1, 1); h2 = fb_hash(&fb);
     if (h1 == h2 && ev > 10 && defeated >= 0) printf("PASS bot run deterministic hash=%08x events=%d defeated=%d\n", h1, ev, defeated);
     else { printf("FAIL bot determinism %08x vs %08x events=%d\n", h1, h2, ev); fails++; }
 
     /* 5. bot can clear the whole arena given enough time */
-    game_init(g);
+    g->init();
     int f = 0;
     for (; f < 12000; f++) {
-        Input in = bot_input(g);
-        game_step(g, 1.0f / 60.0f, in.mf, in.ms, in.turn, in.shoot, in.run);
+        Input in = g->bot_input();
+        g->step(1.0f / 60.0f, in.mf, in.ms, in.turn, in.shoot, in.run);
         if (g->boss_index >= 3 || g->pl.dead) break;
     }
     if (g->boss_index >= 3 && !g->pl.dead) printf("PASS bot cleared all 3 bosses in %d frames (%.1fs), hp=%.0f\n", f, g->time, g->pl.hp);
@@ -822,11 +909,11 @@ static int selftest(void) {
     FILE *af = fopen(wav, "rb");
     long sz = 0;
     if (af) { fseek(af, 0, SEEK_END); sz = ftell(af); fclose(af); }
-    if (ok && sz > 44 + 100000) printf("PASS procedural audio track %.0f KiB from %d events\n", (double)sz / 1024.0, g->n_events);
+    if (ok && sz > 44 + 100000) printf("PASS procedural audio track %.0f KiB from %d events\n", (double)sz / 1024.0, (int)g->events.size());
     else { printf("FAIL audio ok=%d size=%ld\n", ok, sz); fails++; }
 
     /* 7. render is non-trivial */
-    game_init(g); run_frames(g, &fb, 120, 1, 1);
+    g->init(); run_frames(g, &fb, 120, 1, 1);
     int distinct = 0; uint32_t seen[256];
     for (int i = 0; i < W * H && distinct < 256; i++) {
         int found = 0;
@@ -836,64 +923,85 @@ static int selftest(void) {
     if (distinct >= 48) printf("PASS render distinct_colors>=48 (%d sampled)\n", distinct);
     else { printf("FAIL render distinct=%d\n", distinct); fails++; }
 
-    fb_free(&fb); free(g);
+    fb_free(&fb);
     printf("SELFTEST %s (%d failures)\n", fails ? "FAILED" : "PASSED", fails);
     return fails ? 1 : 0;
 }
 
 static int bench(int frames) {
-    Game *g = (Game *)malloc(sizeof(Game));
+    Game game = Game();
+    Game *g = &game;
     Framebuffer fb; fb_init(&fb, W, H);
-    game_init(g);
+    g->init();
     double t0 = now_sec();
     run_frames(g, &fb, frames, 1, 1);
     double dt = now_sec() - t0;
     printf("{\"mode\":\"bench\",\"frames\":%d,\"seconds\":%.4f,\"ms_per_frame\":%.3f,\"fps\":%.1f,\"hash\":\"%08x\"}\n",
            frames, dt, dt * 1000.0 / (double)frames, (double)frames / dt, fb_hash(&fb));
-    fb_free(&fb); free(g);
+    fb_free(&fb);
     return 0;
 }
 
 static int windowed(const char *auto_spec, CPLUS_NULLABLE const char *shot, double seconds) {
-    Game *g = (Game *)malloc(sizeof(Game));
+    Game game = Game();
+    Game *g = &game;
     Framebuffer fb; fb_init(&fb, W, H);
-    game_init(g);
+    g->init();
     int bot = auto_spec && strcmp(auto_spec, "0") != 0;
-    MacWindow *win = mac_window_open("last-drop - C+ 3D arena", W, H);
-    double t0 = mac_window_time(win), last = t0, acc = 0;
+    Stage ui = Stage("last-drop - C+ 3D arena", W, H);
+    if (!ui.ok()) { fprintf(stderr, "last-drop: cannot open window: %s\n", SDL_GetError()); fb_free(&fb); return 1; }
+    error aerr = error();
+    audio_context actx = audio_context(0, &aerr);
+    audio_engine engine = audio_engine(actx.native(), &aerr);
+    int audio_on = engine.valid();
+    for (int k = 0; k < 5; k++) write_sfx(k);
+    int played = 0;
+    double t0 = ui.time(), last = t0, acc = 0;
     int running = 1, frame = 0;
     while (running) {
-        double now = mac_window_time(win);
+        double now = ui.time();
         double dt = now - last; last = now;
         if (dt > 0.1) dt = 0.1;
         acc += dt;
         int k;
-        while ((k = mac_window_poll(win)) != 0) {
+        while ((k = ui.poll()) != 0) {
             if (k == KEY_ESC) running = 0;
-            if (k == 'R') game_init(g);
+            if (k == 'R') { g->init(); played = 0; }
         }
         while (acc >= 1.0 / 60.0) {
             Input in;
-            if (bot) in = bot_input(g);
+            if (bot) in = g->bot_input();
             else {
-                in.mf = (mac_window_held(win, 'W') || mac_window_held(win, KEY_UP)) - (mac_window_held(win, 'S') || mac_window_held(win, KEY_DOWN));
-                in.ms = (mac_window_held(win, 'D')) - (mac_window_held(win, 'A'));
-                in.turn = (mac_window_held(win, KEY_RIGHT)) - (mac_window_held(win, KEY_LEFT));
-                in.shoot = mac_window_held(win, KEY_SPACE) || mac_window_held(win, 'F');
-                in.run = mac_window_held(win, KEY_SHIFT);
+                in.mf = (ui.held_key('W') || ui.held_key(KEY_UP)) - (ui.held_key('S') || ui.held_key(KEY_DOWN));
+                in.ms = (ui.held_key('D')) - (ui.held_key('A'));
+                in.turn = (ui.held_key(KEY_RIGHT)) - (ui.held_key(KEY_LEFT));
+                in.shoot = ui.held_key(KEY_SPACE) || ui.held_key('F');
+                in.run = ui.held_key(KEY_SHIFT);
             }
-            game_step(g, 1.0f / 60.0f, in.mf, in.ms, in.turn, in.shoot, in.run);
+            g->step(1.0f / 60.0f, in.mf, in.ms, in.turn, in.shoot, in.run);
             acc -= 1.0 / 60.0;
         }
-        game_render(g, &fb);
-        mac_window_present(win, fb.px);
+        if (audio_on) {
+            int evn = (int)g->events.size();
+            for (int e = played; e < evn; e++) {
+                char path[64];
+                snprintf(path, sizeof(path), "/tmp/last_drop_sfx_%d.wav", g->events.at(e).kind);
+                error perr = error();
+                engine.play(path, &perr);
+            }
+            played = evn;
+        }
+        g->render(&fb);
+        ui.present(fb.px);
         frame++;
-        if (mac_window_closed(win)) running = 0;
+        if (ui.is_closed()) running = 0;
         if (shot && now - t0 >= seconds) { fb_ppm(&fb, shot); running = 0; }
-        usleep(6000);
+        SDL_Delay(6);
     }
     print_summary(g, &fb, frame, 0);
-    mac_window_close(win); fb_free(&fb); free(g);
+    engine.drop();
+    actx.drop();
+    fb_free(&fb);
     return 0;
 }
 
@@ -917,16 +1025,17 @@ int main(int argc, char **argv) {
     if (self) return selftest();
     if (bench_n > 0) return bench(bench_n);
     if (frames >= 0) {
-        Game *g = (Game *)malloc(sizeof(Game));
+        Game game = Game();
+    Game *g = &game;
         Framebuffer fb; fb_init(&fb, W, H);
-        game_init(g);
+        g->init();
         double t0 = now_sec();
         run_frames(g, &fb, frames, 1, 1);
         double dt = now_sec() - t0;
         if (ppm) fb_ppm(&fb, ppm);
         if (audio) render_audio(g, audio);
         print_summary(g, &fb, frames, dt > 0 ? (double)frames / dt : 0.0);
-        fb_free(&fb); free(g);
+        fb_free(&fb);
         return 0;
     }
     return windowed(auto_spec, shot, seconds);

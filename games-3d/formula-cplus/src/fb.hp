@@ -6,7 +6,34 @@
 #include <string.h>
 #include <math.h>
 
-typedef struct { int w, h; uint32_t *px; } Framebuffer;
+/* Modern C+ framebuffer: a class that owns its pixel buffer and releases it
+ * deterministically in drop(). fb_init()/fb_free() remain as explicit helpers
+ * for call sites that reuse a buffer. */
+class Framebuffer {
+    int w;
+    int h;
+    uint32_t *px;
+
+    Framebuffer(int width, int height) {
+        this->w = width;
+        this->h = height;
+        this->px = (uint32_t *)malloc((size_t)width * (size_t)height * sizeof(uint32_t));
+        if (this->px != NULL)
+            memset(this->px, 0, (size_t)width * (size_t)height * sizeof(uint32_t));
+    }
+    Framebuffer(void) {
+        this->w = 0;
+        this->h = 0;
+        this->px = NULL;
+    }
+    int valid(void) { return this->px != NULL; }
+    void drop(void) {
+        if (this->px != NULL) {
+            free(this->px);
+            this->px = NULL;
+        }
+    }
+};
 
 static inline uint32_t rgb(int r, int g, int b) {
     if (r < 0) r = 0; if (r > 255) r = 255;
@@ -146,11 +173,12 @@ static inline int fb_text_w(const char *s, int scale) { return (int)strlen(s) * 
 
 static inline int fb_ppm(Framebuffer *fb, const char *path) {
     FILE *f = fopen(path, "wb");
+    int ok = 1;
     if (!f) return 0;
-    fprintf(f, "P6\n%d %d\n255\n", fb->w, fb->h);
+    if (fprintf(f, "P6\n%d %d\n255\n", fb->w, fb->h) < 0) ok = 0;
     unsigned char *row = (unsigned char *)malloc((size_t)fb->w * 3);
-    if (!row) { fclose(f); return 0; }
-    for (int y = 0; y < fb->h; y++) {
+    if (!row) ok = 0;
+    for (int y = 0; y < fb->h && ok; y++) {
         uint32_t *src = fb->px + (size_t)y * (size_t)fb->w;
         for (int x = 0; x < fb->w; x++) {
             uint32_t c = src[x];
@@ -158,11 +186,11 @@ static inline int fb_ppm(Framebuffer *fb, const char *path) {
             row[x * 3 + 1] = (unsigned char)((c >> 8) & 255);
             row[x * 3 + 2] = (unsigned char)(c & 255);
         }
-        fwrite(row, 1, (size_t)fb->w * 3, f);
+        if (fwrite(row, 1, (size_t)fb->w * 3, f) != (size_t)fb->w * 3) ok = 0;
     }
-    free(row);
+    if (row) free(row);
     fclose(f);
-    return 1;
+    return ok;
 }
 static inline uint32_t fb_hash(const Framebuffer *fb) {
     uint32_t h = 2166136261u;

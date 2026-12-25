@@ -2,7 +2,9 @@
 
 A small 3D arena game written in C+: a pseudo-3D raycaster arena with three
 bosses fought in sequence, seeded procedural arena geometry, particle bursts,
-and a procedural audio track synthesized from recorded gameplay events.
+and a procedural audio track synthesized from recorded gameplay events. The
+window and input come from SDL3 through the Modern C+ `Stage` class; sound
+effects play through the C+ `stdlib/audio.hp` engine (miniaudio).
 
 ![last-drop WARDEN fight](../../docs/screenshots/last-drop/last-drop-warden.png)
 ![last-drop LANCER fight](../../docs/screenshots/last-drop/last-drop-boss2.png)
@@ -29,38 +31,45 @@ and a procedural audio track synthesized from recorded gameplay events.
   `ARENA CLEARED` / death overlays.
 - **Procedural audio**: gameplay events (shot, hit, boss fire, boss death,
   player hurt) are timestamped and synthesized into a 10 s 22.05 kHz 16-bit
-  mono WAV with square/saw/sine/noise voices (`--audio out.wav`).
+  mono WAV with square/saw/sine/noise voices (`--audio out.wav`). In the
+  window each event also plays its synthesized one-shot through the C+
+  `stdlib/audio.hp` engine (miniaudio backend).
 - **Fixed timestep** 1/60 s; deterministic seeded RNG.
 
 ## Modes
 
 | Command | What it does |
 | --- | --- |
-| `./bin/last-drop` | native window (macOS AppKit shim), manual controls |
-| `./bin/last-drop --auto default` | native window, built-in bot plays |
+| `./bin/last-drop` | SDL3 window (Modern C+ `Stage`), manual controls, live audio |
+| `./bin/last-drop --auto default` | SDL3 window, built-in bot plays |
 | `./bin/last-drop --frames N [--ppm f.ppm] [--audio f.wav]` | deterministic bot run, JSON summary |
 | `./bin/last-drop --selftest` | 7 assertions (arena, bosses, combat, bot clear, audio, render) |
 | `./bin/last-drop --bench N` | ms/frame and frames/sec |
 
 ## Why C+
 
-The whole game state is one value struct (`Game`) with fixed-size arrays for
-bullets, particles and events — no per-frame heap allocation — and the C+
-compiler inserts checked indexing for the arena and entity tables. The window
-is a tiny Objective-C AppKit shim (`src/mac_window.m`) that presents the
-framebuffer; everything else is C+.
+The whole game state is one Modern C+ class (`Game`) with methods for
+init/step/render and a `std::vector<SoundEvent, arena>` event log drained by
+the audio renderer and the window; bullets and particles stay in fixed value
+arrays so there is no per-frame heap allocation. `Stage` (`src/stage.hp`) owns
+the SDL3 window, renderer, streaming texture and keyboard state, `Framebuffer`
+owns its pixels, and `audio_engine` / `audio_context` from the C+ standard
+library play the sound effects — all released deterministically in `drop()`.
+No hand-written platform shim remains.
 
 ## Build / run
 
 ```sh
-./build.sh                                  # macOS (clang shim + c+ build --release);
-                                            # Linux builds the headless binary
-./build.ps1                                 # Windows headless build (documented)
+./build.sh                                  # c+ build --release + miniaudio object, linked with SDL3
+./build.ps1                                 # Windows build (set SDL3_DIR and MINIAUDIO_DIR)
 ./bin/last-drop --auto default              # play
 ```
 
 The C+ compiler is resolved from `$HOME/.capy/work/cplus-sdk/bin/c+`, then
-`$CPLUS_BIN`, then `PATH`.
+`$CPLUS_BIN`, then `PATH`. Window/input library: **SDL3** (`sdl3` /
+`brew install sdl3` / `libsdl3-dev`). Audio: C+ `stdlib/audio.hp` over
+**miniaudio** (`miniaudio_impl.c` compiled once with clang; set `MINIAUDIO_DIR`
+if the SDK copy is elsewhere). Headless modes need no display or audio device.
 
 ## Controls
 

@@ -17,7 +17,8 @@
 #include <math.h>
 #include <time.h>
 #include "cplus/cplus.h"
-#include "raylib_cplus.h"
+#include <cplus/stl.h>
+#include "raylib_cplus.hp"
 #include "loader8080.h"
 #include "sequencer.h"
 #include "mandelbrot.h"
@@ -291,22 +292,51 @@ static int selftest(void) {
 #define P_W 1360
 #define P_H 660
 
+/* RAII pixel buffers for the two demo panels. */
+class PixBuf {
+    uint32_t *px;
+    int n;
+    PixBuf(int count) {
+        this->n = count;
+        this->px = (uint32_t *)calloc((size_t)count, sizeof(uint32_t));
+    }
+    void drop(void) {
+        if (this->px != NULL) { free(this->px); this->px = NULL; }
+    }
+};
+
+class RgbaBuf {
+    unsigned char *bytes;
+    int n;
+    RgbaBuf(int count) {
+        this->n = count;
+        this->bytes = (unsigned char *)calloc((size_t)count, 4u);
+    }
+    void drop(void) {
+        if (this->bytes != NULL) { free(this->bytes); this->bytes = NULL; }
+    }
+};
+
 static int run_window(int frames, int demo_mask) {
-    RL_WINDOW(win, P_W, P_H, "raylib-cplus - bindings + 8080 / sequencer / mandelbrot");
-    (void)win;
+    RlWindow win = RlWindow(P_W, P_H, "raylib-cplus - bindings + 8080 / sequencer / mandelbrot");
+    if (!win.valid()) { fprintf(stderr, "raylib-cplus: cannot open raylib window\n"); return 1; }
     SetWindowPosition(40, 50);
+    RlAudio audio = RlAudio();
 
     /* panel 1: 8080 VRAM (224x256) scaled 2x */
     const int ew = 224, eh = 256;
-    uint32_t *eimg = (uint32_t *)malloc((size_t)ew * eh * sizeof(uint32_t));
-    unsigned char *ergba = (unsigned char *)malloc((size_t)ew * eh * 4);
+    PixBuf eimgBuf = PixBuf(ew * eh);
+    uint32_t *eimg = eimgBuf.px;
+    RgbaBuf ergbaBuf = RgbaBuf(ew * eh);
+    unsigned char *ergba = ergbaBuf.bytes;
     Image eim = { 0 };
     eim.width = ew; eim.height = eh; eim.mipmaps = 1; eim.format = PIXELFORMAT_UNCOMPRESSED_R8G8B8A8;
-    I8080 *emu = (I8080 *)malloc(sizeof(I8080));
-    emu_frame(eimg, ew, eh, emu, 0);
+    I8080 emu;
+    memset(&emu, 0, sizeof(emu));
+    emu_frame(eimg, ew, eh, &emu, 0);
     u32_to_rgba(eimg, ergba, ew * eh);
     eim.data = ergba;
-    RL_TEXTURE(etex, eim);
+    RlTexture etex = RlTexture(eim);
     Texture2D etex_use = etex.tex;
 
     /* panel 2: sequencer grid */
@@ -315,22 +345,34 @@ static int run_window(int frames, int demo_mask) {
 
     /* panel 3: mandelbrot (320x240) */
     const int mw = 320, mh = 240;
-    uint32_t *mimg = (uint32_t *)malloc((size_t)mw * mh * sizeof(uint32_t));
-    unsigned char *mrgba = (unsigned char *)malloc((size_t)mw * mh * 4);
+    PixBuf mimgBuf = PixBuf(mw * mh);
+    uint32_t *mimg = mimgBuf.px;
+    RgbaBuf mrgbaBuf = RgbaBuf(mw * mh);
+    unsigned char *mrgba = mrgbaBuf.bytes;
     Image mim = { 0 };
     mim.width = mw; mim.height = mh; mim.mipmaps = 1; mim.format = PIXELFORMAT_UNCOMPRESSED_R8G8B8A8;
     mandelbrot_render(mimg, mw, mh, -0.743643887037151, 0.13182590420533, 1.0, 96);
     u32_to_rgba(mimg, mrgba, mw * mh);
     mim.data = mrgba;
-    RL_TEXTURE(mtex, mim);
+    RlTexture mtex = RlTexture(mim);
     Texture2D mtex_use = mtex.tex;
+
+    /* the sequencer renders one bar and plays it through raylib audio */
+    const int seq_bar_samples = SEQ_STEPS * SEQ_STEP_SAMPLES;
+    int16_t *seq_pcm = (int16_t *)malloc((size_t)seq_bar_samples * sizeof(int16_t));
+    int seq_hits[SEQ_TRACKS];
+    seq_render_bar(tracks, seq_pcm, 0, seq_hits);
+    seq_write_wav("/tmp/raylib_cplus_seq.wav", seq_pcm, seq_bar_samples);
+    free(seq_pcm);
+    RlSound seq_sound = RlSound("/tmp/raylib_cplus_seq.wav");
+    if (audio.valid() && seq_sound.valid()) seq_sound.play();
 
     int f = 0;
     while (!WindowShouldClose()) {
         if (frames > 0 && f >= frames) break;
         /* emulator panel: one animation frame */
         if (demo_mask & 1) {
-            emu_frame(eimg, ew, eh, emu, f);
+            emu_frame(eimg, ew, eh, &emu, f);
             u32_to_rgba(eimg, ergba, ew * eh);
             UpdateTexture(etex_use, ergba);
         }
@@ -344,7 +386,7 @@ static int run_window(int frames, int demo_mask) {
         BeginDrawing();
         ClearBackground(rl_rgb(16, 18, 26));
         DrawText("raylib-cplus  -  zero-cost C+ bindings over raylib C ABI", 20, 14, 22, rl_rgb(230, 236, 246));
-        DrawText("RAII guards: RL_WINDOW / RL_TEXTURE / RL_RENDER_TARGET / RL_AUDIO / RL_MODEL", 20, 42, 14, rl_rgb(120, 140, 170));
+        DrawText("Modern C+ classes with drop(): RlWindow / RlTexture / RlRenderTarget / RlAudio / RlModel / RlSound", 20, 42, 14, rl_rgb(120, 140, 170));
 
         /* panel 1 */
         DrawRectangleLines(18, 74, 2 * ew + 4, 2 * eh + 4, rl_rgb(70, 90, 110));
@@ -352,6 +394,8 @@ static int run_window(int frames, int demo_mask) {
         DrawText("INTEL 8080", 20, 600, 18, rl_rgb(120, 255, 170));
         DrawText("ROM at 0x0100 -> 1bpp VRAM at 0x2400", 20, 622, 14, rl_rgb(150, 170, 180));
 
+        /* loop the sequencer bar once per displayed pass */
+        if (audio.valid() && seq_sound.valid() && f > 0 && (f % (6 * SEQ_STEPS)) == 0) seq_sound.play();
         /* panel 2 */
         DrawText("STEP SEQUENCER  8 tracks x 16 steps", 500, 78, 18, rl_rgb(250, 210, 110));
         int gx = 500, gy = 112, cell = 27;
@@ -377,8 +421,7 @@ static int run_window(int frames, int demo_mask) {
         EndDrawing();
         f++;
     }
-    /* RAII guards release textures then close the window at scope exit */
-    free(eimg); free(ergba); free(emu); free(mimg); free(mrgba);
+    /* RAII classes release sound, textures and the window at scope exit */
     return 0;
 }
 

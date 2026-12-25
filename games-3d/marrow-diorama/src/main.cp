@@ -15,8 +15,9 @@
 #include <time.h>
 #include <unistd.h>
 #include "cplus/cplus.h"
-#include "fb.h"
-#include "mac_window.h"
+#include <cplus/stl.h>
+#include "fb.hp"
+#include "stage.hp"
 
 #define W 960
 #define H 600
@@ -58,12 +59,36 @@ typedef struct {
     uint32_t seed;
 } World;
 
-typedef struct {
+/* Modern C+ mesh arena: owns the bump buffer and releases it in drop(). */
+class MeshArena {
     uint8_t *arena;          /* per-frame bump arena for one chunk mesh */
     size_t cap, used;
     MeshStats stats;
     int chunk;               /* index of the chunk currently in the arena */
-} MeshArena;
+
+    MeshArena(void) {
+        this->arena = NULL;
+        this->cap = 0;
+        this->used = 0;
+        this->chunk = -1;
+        this->stats.faces = 0;
+        this->stats.verts = 0;
+        this->stats.bytes = 0;
+        this->stats.hash = 0;
+    }
+    int acquire(size_t cap) {
+        this->cap = cap;
+        this->arena = (uint8_t *)malloc(cap);
+        return this->arena != NULL;
+    }
+    void drop(void) {
+        if (this->arena != NULL) {
+            free(this->arena);
+            this->arena = NULL;
+        }
+        this->cap = 0;
+    }
+};
 
 typedef struct {
     float tx, ty, tz;        /* orbit target */
@@ -404,21 +429,26 @@ static int remove_block(World *w, const Camera *c) {
 
 /* --- frame state -------------------------------------------------------- */
 
-typedef struct {
+/* The diorama runtime as one Modern C+ class with deterministic cleanup. */
+class Diode {
     World world;
     Camera cam;
     MeshArena arena;
     Framebuffer low, fb;
     uint32_t faces, verts, bytes, mesh_hash;
     int placed, removed, selected;
-} Diode;
 
-static void diorama_init(Diode *d) {
+    void init(void);
+    void frame(void);
+    int scripted_action(int frame);
+    void drop(void);
+};
+
+void Diode::init(void) {
+    Diode *d = this;
     world_init(&d->world, 0xD10A0001u);
     camera_init_cam(&d->cam, &d->world);
-    d->arena.cap = ARENA_CAP;
-    d->arena.arena = (uint8_t *)malloc(ARENA_CAP);
-    if (!d->arena.arena) exit(1);
+    if (!d->arena.acquire(ARENA_CAP)) exit(1);
     fb_init(&d->low, RW, RH);
     fb_init(&d->fb, W, H);
     arena_rebuild_all(&d->world, &d->arena, &d->faces, &d->verts, &d->bytes, &d->mesh_hash);
@@ -426,13 +456,21 @@ static void diorama_init(Diode *d) {
     d->placed = 0; d->removed = 0; d->selected = BRICK;
 }
 
-static void diorama_frame(Diode *d) {
+void Diode::frame(void) {
+    Diode *d = this;
     render_voxels(&d->world, &d->cam, &d->low);
     upscale2x(&d->low, &d->fb);
     render_hud(&d->world, &d->arena, &d->cam, d->faces, d->verts, d->bytes, &d->fb);
 }
 
-static int scripted_action(Diode *d, int frame) {
+void Diode::drop(void) {
+    this->low.drop();
+    this->fb.drop();
+    this->arena.drop();
+}
+
+int Diode::scripted_action(int frame) {
+    Diode *d = this;
     int did = 0;
     int cx = (int)d->cam.tx, cy = (int)d->cam.ty, top = 0;
     for (int z = WORLD_Z - 1; z >= 0; z--) if (vox_get(&d->world, cx, cy, z) != 0) { top = z; break; }
@@ -532,9 +570,10 @@ static int selftest(void) {
     free(w3);
 
     /* 6. rendered frame is non-trivial and differs after a block change */
-    Diode *d = (Diode *)malloc(sizeof(Diode));
-    diorama_init(d);
-    diorama_frame(d);
+    Diode dio = Diode();
+    Diode *d = &dio;
+    d->init();
+    d->frame();
     uint32_t fh1 = fb_hash(&d->fb);
     int distinct = 0; uint32_t seen[256];
     for (int i = 0; i < W * H && distinct < 256; i++) {
@@ -547,23 +586,23 @@ static int selftest(void) {
 
     /* 7. scripted placement updates meshes deterministically */
     uint32_t facesA = d->faces; int placed_before = d->placed;
-    for (int f = 0; f < 40; f++) { scripted_action(d, f); diorama_frame(d); }
+    for (int f = 0; f < 40; f++) { d->scripted_action(f); d->frame(); }
     if (d->placed > placed_before && d->faces != facesA) printf("PASS scripted edits placed=%d faces %u -> %u\n", d->placed, facesA, d->faces);
     else { printf("FAIL scripted edits placed=%d faces %u -> %u\n", d->placed, facesA, d->faces); fails++; }
 
-    free(d->arena.arena); fb_free(&d->low); fb_free(&d->fb); free(d);
     free(arena); free(w);
     printf("SELFTEST %s (%d failures)\n", fails ? "FAILED" : "PASSED", fails);
     return fails ? 1 : 0;
 }
 
 static int bench(int frames) {
-    Diode *d = (Diode *)malloc(sizeof(Diode));
-    diorama_init(d);
+    Diode dio = Diode();
+    Diode *d = &dio;
+    d->init();
     double t0 = now_sec();
     for (int i = 0; i < frames; i++) {
         if (i % 20 == 0) { d->cam.yaw += 0.05f; }
-        diorama_frame(d);
+        d->frame();
     }
     double dt = now_sec() - t0;
     /* chunk meshing benchmark: rebuild all 8 chunks 50 times */
@@ -574,24 +613,25 @@ static int bench(int frames) {
     printf("{\"mode\":\"bench\",\"frames\":%d,\"seconds\":%.4f,\"ms_per_frame\":%.3f,\"fps\":%.1f,"
            "\"mesh_ms_per_world\":%.3f,\"faces\":%u,\"hash\":\"%08x\"}\n",
            frames, dt, dt * 1000.0 / (double)frames, (double)frames / dt, mdt * 1000.0 / 50.0, d->faces, fb_hash(&d->fb));
-    free(d->arena.arena); fb_free(&d->low); fb_free(&d->fb); free(d);
     return 0;
 }
 
 static int windowed(const char *auto_spec, CPLUS_NULLABLE const char *shot, double seconds) {
-    Diode *d = (Diode *)malloc(sizeof(Diode));
-    diorama_init(d);
+    Diode dio = Diode();
+    Diode *d = &dio;
+    d->init();
     int bot = auto_spec && strcmp(auto_spec, "0") != 0;
-    MacWindow *win = mac_window_open("marrow-diorama - C+ voxel sandbox", W, H);
-    double t0 = mac_window_time(win), last = t0, acc = 0;
+    Stage ui = Stage("marrow-diorama - C+ voxel sandbox", W, H);
+    if (!ui.ok()) { fprintf(stderr, "marrow-diorama: cannot open window: %s\n", SDL_GetError()); return 1; }
+    double t0 = ui.time(), last = t0, acc = 0;
     int running = 1, frame = 0;
     while (running) {
-        double now = mac_window_time(win);
+        double now = ui.time();
         double dt = now - last; last = now;
         if (dt > 0.1) dt = 0.1;
         acc += dt;
         int k;
-        while ((k = mac_window_poll(win)) != 0) {
+        while ((k = ui.poll()) != 0) {
             if (k == KEY_ESC) running = 0;
             if (k == KEY_LEFT) d->cam.yaw -= 0.12f;
             if (k == KEY_RIGHT) d->cam.yaw += 0.12f;
@@ -619,18 +659,16 @@ static int windowed(const char *auto_spec, CPLUS_NULLABLE const char *shot, doub
         if (d->cam.pitch > 1.45f) d->cam.pitch = 1.45f;
         if (d->cam.dist < 8.0f) d->cam.dist = 8.0f;
         if (d->cam.dist > 80.0f) d->cam.dist = 80.0f;
-        if (bot) { d->cam.yaw += 0.004f; scripted_action(d, frame); }
+        if (bot) { d->cam.yaw += 0.004f; d->scripted_action(frame); }
         while (acc >= 1.0 / 60.0) { acc -= 1.0 / 60.0; }
-        diorama_frame(d);
-        mac_window_present(win, d->fb.px);
+        d->frame();
+        ui.present(d->fb.px);
         frame++;
-        if (mac_window_closed(win)) running = 0;
+        if (ui.is_closed()) running = 0;
         if (shot && now - t0 >= seconds) { fb_ppm(&d->fb, shot); running = 0; }
-        usleep(8000);
+        SDL_Delay(8);
     }
     print_summary(d, frame, 0);
-    mac_window_close(win);
-    free(d->arena.arena); fb_free(&d->low); fb_free(&d->fb); free(d);
     return 0;
 }
 
@@ -652,19 +690,19 @@ int main(int argc, char **argv) {
     if (self) return selftest();
     if (bench_n > 0) return bench(bench_n);
     if (frames >= 0) {
-        Diode *d = (Diode *)malloc(sizeof(Diode));
-        diorama_init(d);
+        Diode dio = Diode();
+        Diode *d = &dio;
+        d->init();
         double t0 = now_sec();
         for (int i = 0; i < frames; i++) {
-            scripted_action(d, i);
+            d->scripted_action(i);
             d->cam.yaw += 0.006f;
-            diorama_frame(d);
+            d->frame();
         }
         double dt = now_sec() - t0;
         if (ppm) fb_ppm(&d->fb, ppm);
         print_summary(d, frames, dt > 0 ? (double)frames / dt : 0.0);
-        free(d->arena.arena); fb_free(&d->low); fb_free(&d->fb); free(d);
-        return 0;
+            return 0;
     }
     return windowed(auto_spec, shot, seconds);
 }

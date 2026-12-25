@@ -6,23 +6,27 @@ Mandelbrot renderer.
 
 ![raylib-cplus demos](../../docs/screenshots/raylib-cplus/raylib-cplus-demos.png)
 
-## The bindings (`src/raylib_cplus.h`)
+## The bindings (`src/raylib_cplus.hp`)
 
-The header is a set of `static inline` wrappers that lower to direct raylib
-calls (no allocation, no indirection, same ABI). The added value is
-deterministic cleanup: RAII guards built on the `cleanup` attribute release
-resources on every exit path — early return, error, or normal scope exit.
+The header is a set of Modern C+ classes that wrap one raylib handle each and
+lower to direct raylib calls (no allocation, no indirection, same ABI). The
+constructor acquires the resource and `drop()` releases it; C+ runs `drop()`
+automatically when the value leaves scope, so every exit path — early return,
+error, or normal end of scope — cleans up exactly once:
 
 ```c
-RL_WINDOW(win, 960, 600, "title") { ... }   // InitWindow / CloseWindow
-RL_AUDIO(audio) { ... }                     // InitAudioDevice / CloseAudioDevice
-RL_TEXTURE(tex, image)                      // LoadTextureFromImage / UnloadTexture
-RL_RENDER_TARGET(rt, 320, 240)              // LoadRenderTexture / UnloadRenderTexture
-RL_MODEL(model, mesh)                       // LoadModelFromMesh / UnloadModel
+RlWindow win = RlWindow(960, 600, "title");     // InitWindow / CloseWindow
+RlAudio audio = RlAudio();                      // InitAudioDevice / CloseAudioDevice
+RlTexture tex = RlTexture(image);               // LoadTextureFromImage / UnloadTexture
+RlRenderTarget rt = RlRenderTarget(320, 240);   // LoadRenderTexture / UnloadRenderTexture
+RlModel model = RlModel(mesh);                  // LoadModelFromMesh / UnloadModel
+RlSound sound = RlSound("clip.wav");            // LoadSound / UnloadSound
 ```
 
 Small value helpers (`rl_rgb`, `rl_rgba`, `rl_mix`, `rl_rect`, `rl_vec2`) keep
-call sites free of compound-literal noise. C+ nullability annotations
+call sites free of compound-literal noise. Panel pixel buffers are owned by
+`PixBuf` / `RgbaBuf` classes with `drop()`; the window plays the sequencer bar
+through raylib audio (`RlSound::play()`). C+ nullability annotations
 (`CPLUS_NULLABLE`) mark the optional CLI outputs.
 
 raylib 6.2 is vendored for macOS arm64 in `vendor/raylib/` (`raylib.h` +
@@ -86,8 +90,9 @@ Headless mode dumps a 320x240 P6 PPM (`--out file.ppm`, `--zoom`, `--iter`).
 
 ## Controls (window)
 
-The combined view is a live dashboard; close the window or press `Esc` to quit.
-`--demo 8080|seq|mandel` shows a single panel.
+The combined view is a live dashboard that also plays the sequencer bar as a
+loop; close the window or press `Esc` to quit. `--demo 8080|seq|mandel` shows a
+single panel.
 
 ## Tests
 
