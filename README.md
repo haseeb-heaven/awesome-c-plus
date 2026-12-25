@@ -2,7 +2,7 @@
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 ![C+](https://img.shields.io/badge/C%2B-v0.3.3--alpha-6e40c9.svg)
-![Projects: 39](https://img.shields.io/badge/projects-39-brightgreen.svg)
+![Projects: 55](https://img.shields.io/badge/projects-55-brightgreen.svg)
 ![Release: v1.0.0](https://img.shields.io/badge/release-v1.0.0-blue.svg)
 ![Platform: macOS | Linux | Windows](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey.svg)
 
@@ -96,7 +96,7 @@ accept `--selftest` to run headless.
 - **Memory safety without a rewrite.** C+ adds deterministic RAII/`drop()`
   cleanup, nullability annotations and a static safety analyser on top of C, and
   still compiles through the host Clang/LLVM backend to native binaries.
-- **Built for real apps, not just demos.** These 42 projects exercise the
+- **Built for real apps, not just demos.** These 55 projects exercise the
   language across parsers, databases, servers, TUIs, native macOS apps, games
   and WebAssembly — with numbers to prove they hold up.
 - **Optional zero-heap stdlib.** When you want C++-style containers
@@ -105,7 +105,7 @@ accept `--selftest` to run headless.
 
 ## Projects
 
-45 projects — 38 under `apps/` and 7 under `games/` — all ✅ shipped, each with a
+55 projects — 48 under `apps/` and 7 under `games/` — all ✅ shipped, each with a
 release build, tests and screenshots (the four newest games ship tests through the
 WASM smoke suite in `tests/wasm/`).
 
@@ -130,7 +130,7 @@ WASM smoke suite in `tests/wasm/`).
 | apps | **[ccurl](apps/ccurl/README.md)** | HTTP/1.1 client library and curl-like CLI (TLS via OpenSSL, gzip/deflate, cookies, chunked, multipart, keep-alive) | Request latency and keep-alive throughput, 16 MiB download, gzip decode and HTTPS vs system curl | ✅ shipped |
 | apps | **[cmemcached](apps/cmemcached/README.md)** | memcached-compatible in-memory cache server (text protocol, expiry, slab-class LRU eviction) | Pipelined SET/GET throughput and latency vs a Python socket baseline | ✅ shipped |
 | apps | **[chaproxy](apps/chaproxy/README.md)** | HTTP + TCP load balancer: weighted round-robin / least-connections, active health checks, retries, timeouts, path routing, stats endpoint | Reverse-proxy throughput vs direct upstream, failover cost, TCP relay throughput | ✅ shipped |
-| apps | **[catatui](apps/catatui/README.md)** | Terminal UI toolkit with a double-buffered cell grid | Full-screen frame render rate (200×60 cell grid) | ✅ shipped |
+| apps | **[catatui](apps/catatui/README.md)** | Ratatui-equivalent terminal UI toolkit: full widget set, braille Chart/Canvas, 256/RGB colours, rich text, layout solver, 14 demos | Full-screen frame render rate + diff vs full redraw (200×60 cell grid) | ✅ shipped |
 | apps | **[cpip](apps/cpip/README.md)** | Fast pip-like installer using a local wheel cache | Cached-package install time vs `pip` | ✅ shipped |
 | apps | **[uq](apps/uq/README.md)** | Zero-dependency YAML / JSON / XML / TOML converter | Conversion throughput and startup time | ✅ shipped |
 | apps | **[cgrep](apps/cgrep/README.md)** | rg-compatible recursive search in Modern C+ (port of Blood bgrep) | Digest-checked throughput vs Blood bgrep 0.1.9 | ✅ shipped |
@@ -246,13 +246,19 @@ One horizontal reel per group — each cell links to the project README. The row
 
 <table>
 <tr>
-<td align="center" valign="top"><a href="apps/catatui/README.md"><img src="docs/screenshots/catatui/dashboard.png" width="420" alt="catatui live dashboard rendered as a 96x28 terminal frame"></a><br><b>catatui</b><br><sub>Ratatui-style terminal UI toolkit</sub></td>
+<td align="center" valign="top"><a href="apps/catatui/README.md"><img src="docs/screenshots/catatui/dashboard.png" width="420" alt="catatui live dashboard demo rendered as a 100x30 terminal frame"></a><br><b>catatui</b><br><sub>Ratatui-equivalent terminal UI toolkit in Modern C+</sub></td>
 <td align="center" valign="top"><a href="apps/catatui/README.md"><img src="docs/screenshots/catatui/gallery.png" width="420" alt="the widget gallery screen"></a><br><b>catatui</b><br><sub>the widget gallery screen</sub></td>
 <td align="center" valign="top"><a href="apps/cpip/README.md"><img src="docs/screenshots/cpip/session.png" width="420" alt="cpip terminal session: install from a local wheelhouse, list, verify and uninstall"></a><br><b>cpip</b><br><sub>offline pip-like wheel installer</sub></td>
 <td align="center" valign="top"><a href="apps/uq/README.md"><img src="docs/screenshots/uq/session.png" width="420" alt="uq terminal session converting JSON to YAML and TOML, running two get queries, TOML and XML to JSON, and showing a parse error"></a><br><b>uq</b><br><sub>zero-dependency multi-format converter and query tool</sub></td>
 <td align="center" valign="top"><a href="apps/celf/README.md"><img src="docs/screenshots/celf/session.png" width="420" alt="celf inspecting a real Linux CI-built ELF64 binary: info, header, sections, symbols, notes, lookup and check"></a><br><b>celf</b><br><sub>ELF64 reader, writer and inspection utilities</sub></td>
 <td align="center" valign="top"><a href="apps/chaproxy/README.md"><img src="docs/screenshots/chaproxy/session.png" width="420" alt="chaproxy terminal session: round-robin requests across two backends, stats output and health-check ejection of a failing backend"></a><br><b>chaproxy</b><br><sub>HTTP + TCP load balancer</sub></td>
 <td align="center" valign="top"><a href="apps/cbash/README.md"><img src="docs/screenshots/cbash/session.png" width="420" alt="cbash running brace expansion, associative arrays, recursion, parameter expansion and process substitution"></a><br><b>cbash</b><br><sub>Bash-inspired shell written in C+</sub></td>
+</tr>
+<tr>
+<td align="center" valign="top"><a href="apps/catatui/README.md"><img src="docs/screenshots/catatui/colours.png" width="420" alt="catatui colours & styles: ANSI 16, 256-colour cube, 24-bit RGB, modifiers"></a><br><b>catatui</b><br><sub>colours & styles: ANSI 16, 256-colour cube, 24-bit RGB, modifiers</sub></td>
+<td align="center" valign="top"><a href="apps/catatui/README.md"><img src="docs/screenshots/catatui/chart.png" width="420" alt="catatui braille chart: line + scatter with axes and legend"></a><br><b>catatui</b><br><sub>braille chart: line + scatter with axes and legend</sub></td>
+<td align="center" valign="top"><a href="apps/catatui/README.md"><img src="docs/screenshots/catatui/calendar.png" width="420" alt="catatui calendar widget with selected day and events"></a><br><b>catatui</b><br><sub>calendar widget with selected day and events</sub></td>
+<td align="center" valign="top"><a href="apps/catatui/README.md"><img src="docs/screenshots/catatui/layout.png" width="420" alt="catatui layout constraint solver: Length / Min / Max / Ratio / Fill and flex modes"></a><br><b>catatui</b><br><sub>layout constraint solver: Length / Min / Max / Ratio / Fill and flex modes</sub></td>
 </tr>
 </table>
 
@@ -381,7 +387,7 @@ baseline details.
 | **cformat** | 4,083-line / 121 KB C+ corpus formatted in **38.11 ms** wall (13.52 ms CPU, **3.03 MB/s**); 1-line startup 18.87 ms | clang-format 17.0.4 856.09 ms wall (95.91 ms CPU) (**22.5x faster** wall, 7.1x CPU); 4.0 vs 32.1 MiB RSS; 150,328 vs 3,099,968 B | [results](benchmarks/cformat/results.md) |
 | **ccurl** | Single request **15.5 ms**, keep-alive batch **0.37 ms/req** (100 requests in 36.8 ms), 16 MiB download **534 MB/s**, HTTPS **23.8 ms** | System curl 8.7.1 (x86_64 under Rosetta): 17.4 ms, 0.51 ms/req, 567 MB/s, 55.6 ms; gzip decode 44 vs 71 MB/s (**1.62x slower**) | [results](benchmarks/ccurl/results.md) |
 | **cmemcached** | Pipelined SET **239,507 ops/s**, pipelined GET **171,526 ops/s** (1.5 µs / 1.0 µs server CPU per op); sequential round-trip median **51.4 µs**; idle RSS 11.73 MB; 200k items at 45.4 MB | Python socket baseline 158,666 / 44,172 ops/s, 55.3 µs median | [results](benchmarks/cmemcached/results.md) |
-| **catatui** | **1,263.8 fps** diff writer at 200×60 (621 B/frame); **6,137.2 fps** at 80×24 | Naive full redraw 982.2 fps at 200×60 (1.29x slower, 34x more bytes/frame) | [results](benchmarks/catatui/results.md) |
+| **catatui** | **227.1 fps** diff writer at 200×60 (748 B/frame); **1,366.4 fps** at 80×24 | Naive full redraw 141.0 fps at 200×60 (1.61x slower, 28x more bytes/frame) | [results](benchmarks/catatui/results.md) |
 | **cpip** | 2,000 tiny files: **322.5 ms** fresh (**1.18x**) / 260.9 ms cached (1.05x) vs Python | 3.74 MB wheel: 171.0 ms vs 92.5 ms Python (**0.54x**, slower — own inflater + SHA-256) | [results](benchmarks/cpip/results.md) |
 | **uq** | 13 MB JSON→JSON convert **727.7 ms**; field lookup 368.5 ms | `python3 json` 970.8 ms (**1.33x faster**); lookup 311.5 ms (0.85x) | [results](benchmarks/uq/results.md) |
 | **cgrep** | Literal search of the 10 MiB tree **23.62 ms**, 4,576 KiB peak RSS | Blood bgrep 0.1.9 15.10 ms (**1.56x slower**); same SHA-256 digest; 137,960 B vs 4,004,480 B | [results](benchmarks/cgrep/results.md) · [combined](benchmarks/cli-ports/results.md) |
