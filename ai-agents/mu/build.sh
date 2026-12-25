@@ -2,7 +2,7 @@
 # Build mu (ai-agents/mu) with the C+ compiler.
 #   sh build.sh
 # Toolchain: c+ v0.3.3-alpha (https://github.com/haseeb-heaven/c-plus).
-# --no-werror keeps the C+ static-safety notes as warnings: mu is plain POSIX
+# keeps the C+ static-safety notes as warnings: mu is plain POSIX
 # systems code (sockets, stdio) and the notes are FFI pointer-extent hints.
 set -eu
 
@@ -21,7 +21,7 @@ if [ -z "${CPLUS:-}" ]; then
 fi
 
 mkdir -p "$HERE/bin" "$ROOT/dist/mu"
-"$CPLUS" build "$HERE/src/main.cp" --release --no-werror -o "$HERE/bin/mu"
+"$CPLUS" build "$HERE/src/main.cp" --release -o "$HERE/bin/mu"
 
 case "$(uname -s)-$(uname -m)" in
     Darwin-arm64)  cp "$HERE/bin/mu" "$ROOT/dist/mu/mu-macos-arm64" ;;

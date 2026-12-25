@@ -1,8 +1,10 @@
 #!/usr/bin/env sh
 # Build macos-computer-use (ai-agents/macos-computer-use).
 #   sh build.sh
-# macOS only: compiles the Objective-C shim with clang, then links the C+ CLI
-# against it and the ApplicationServices / CoreGraphics / AppKit frameworks.
+# macOS only: compiles the Objective-C shim with clang, then links the Modern
+# C+ CLI (default compiler mode, no --legacy-c, no --no-werror) against it and
+# the ApplicationServices / CoreGraphics / AppKit frameworks. The CLI owns its
+# data in C+ stdlib arenas/strings; only the Apple API calls stay native.
 set -eu
 
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -29,7 +31,7 @@ MIN_OS=${MACOSX_DEPLOYMENT_TARGET:-13.0}
 mkdir -p "$HERE/bin" "$HERE/obj" "$ROOT/dist/macos-computer-use"
 "$CC" -c -fobjc-arc -O2 -mmacosx-version-min="$MIN_OS" -Wall -Wextra -Wno-deprecated-declarations \
     "$HERE/src/shim.m" -o "$HERE/obj/shim.o"
-"$CPLUS" build "$HERE/src/main.cp" --release --no-werror -o "$HERE/bin/macos-computer-use" -- \
+"$CPLUS" build "$HERE/src/main.cp" --release -o "$HERE/bin/macos-computer-use" -- \
     "$HERE/obj/shim.o" -framework ApplicationServices -framework CoreGraphics \
     -framework Foundation -framework AppKit -framework UniformTypeIdentifiers
 

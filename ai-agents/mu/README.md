@@ -114,18 +114,37 @@ Measured on this machine (Apple Silicon MacBook Pro, macOS 27.2.0, arm64) with
 
 | Metric | mu (C+ release) | Python baseline |
 | --- | ---: | ---: |
-| Binary size | 140,432 B (137.1 KiB) | n/a |
-| Cold start `--version` (median of 40) | 5.86 ms | 20.00 ms (`python3 -c pass`) |
-| Cold start `--mock -p hi` end-to-end (median of 40) | 5.95 ms | 21.82 ms (equivalent Python script) |
-| Cold start p95 | 6.71 ms | 25.88 ms |
-| Mock stream 24 KB reply | 29.0 ms | 21.3 ms |
-| Peak RSS (one-shot mock) | 12.0 MB | 13.0 MB |
+| Binary size | 337,072 B (329.2 KiB) | n/a |
+| Cold start `--version` (median of 40) | 8.90 ms | 28.88 ms (`python3 -c pass`) |
+| Cold start `--mock -p hi` end-to-end (median of 40) | 10.32 ms | 25.56 ms (equivalent Python script) |
+| Cold start p95 | 12.91 ms | 33.97 ms |
+| Mock stream 24 KB reply | 228.1 ms | 22.6 ms |
+| Peak RSS (one-shot mock) | 12.0 MB | 12.6 MB |
+
+## Modern C+
+
+mu is written in Modern C+ (compiler default mode — no `--legacy-c`, no
+`--no-werror`). Its core data structures live in [`src/mu.hp`](src/mu.hp) as C+
+classes backed by the C+ stdlib; `src/main.cp` is the thin program entry.
+
+- `string` from the C+ stdlib (`stdlib/string.hp`) is the owning RAII text
+  buffer backing SSE line/data/reply state, request bodies, history lines and
+  JSON escaping — replacing manual `malloc`/`realloc` buffers.
+- `vector<size_t, arena>` from the CTL containers (`stdlib/ctl/vector.hp` +
+  `stdlib/arena.hp`) stores the ring buffer's offset/length index lists;
+  message bytes live in one stdlib string pool.
+- `class Ring`, `class SseState` and (POSIX) `class Socket` provide
+  constructors and `drop()` for deterministic lifetimes; the socket closes
+  itself on every return path.
+- Chunked transfer decoding and JSON string scanning use C+ `nullptr` and
+  safe derived slices rather than unchecked pointer arithmetic.
 
 ## Layout
 
 ```
 ai-agents/mu/
-  src/main.cp      CLI, SSE parser, mock source, POSIX HTTP client, curl transport, ring, history
+  src/main.cp      thin program entry
+  src/mu.hp        Modern C+ classes: buffers, SSE parser, ring, mock source, HTTP, CLI
   build.sh         macOS/Linux build
   build.ps1        Windows build (curl transport)
   run.sh           build if needed, then run

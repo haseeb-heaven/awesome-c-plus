@@ -1,17 +1,27 @@
 /*
- * macos-computer-use — macOS Accessibility + CoreGraphics automation CLI in C+.
+ * macos-computer-use — macOS Accessibility + CoreGraphics automation CLI in
+ * Modern C+.
  *
  * Commands: permissions, windows, screenshot, move, click, type, key, scroll,
  *           clipboard get|set, activate.
  *
- * The CLI, argument parsing, formatting and permission gates live in this .cp
- * file; the Apple framework calls live behind a small Objective-C shim
- * (src/shim.m, plain C ABI). Missing permissions produce a clear error and a
- * dedicated exit code (3 = screen recording, 4 = accessibility).
+ * The Apple framework calls stay native behind a small Objective-C shim
+ * (src/shim.m, plain C ABI); this file owns the CLI, argument parsing,
+ * formatting, permission gates and every data structure, using the C+ stdlib:
+ *   - arena.hp arenas for the window list and clipboard buffer (class drop())
+ *   - string<arena> from ctl/string.hp for joined/typed text
+ *   - classes with constructors and drop() for owned lifetimes
+ *
+ * Missing permissions produce a clear error and a dedicated exit code
+ * (3 = screen recording, 4 = accessibility).
  *
  * Build: sh build.sh   (compiles shim.m with clang, then links with c+)
  */
 #include "shim.h"
+#include "cplus/cplus.h"
+#include "stdlib/ctl/string.hp"
+#include "stdlib/arena.hp"
+#include "stdlib/error.hp"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -21,6 +31,109 @@
 #define EXIT_USAGE 2
 #define EXIT_SCREEN_PERM 3
 #define EXIT_AX_PERM 4
+
+/* ------------------------------------------------------------ arena helpers */
+
+static void text_adds(string<arena> *s, const char *p) {
+    while (*p) {
+        s->push_back(*p);
+        p++;
+    }
+}
+
+static void text_addc(string<arena> *s, char ch) { s->push_back(ch); }
+
+static const char *text_c(string<arena> *s) {
+    const char *p = s->c_str();
+    return p ? p : "";
+}
+
+static size_t text_len(string<arena> *s) { return s->len(); }
+
+/* Join argv[from..argc) with single spaces into an arena string. */
+static void join_args(string<arena> *out, int argc, char **argv, int from) {
+    for (int i = from; i < argc; i++) {
+        if (i > from) text_addc(out, ' ');
+        text_adds(out, argv[i]);
+    }
+}
+
+/* Owned arena allocation that destroys itself on scope exit. */
+class ArenaBuffer {
+    stdlib_arena mem;
+    char *data;
+    size_t cap;
+    int ready;
+
+    ArenaBuffer(size_t capacity) {
+        error err = error();
+        this->cap = capacity;
+        this->data = nullptr;
+        this->ready = 0;
+        if (stdlib_arena_init(&this->mem, capacity, &err) == STDLIB_OK) {
+            this->data = (char *)stdlib_arena_alloc(&this->mem, capacity, 16u, &err);
+            if (this->data) this->ready = 1;
+        }
+    }
+
+    int is_ready(void) { return this->ready; }
+
+    size_t size(void) { return this->cap; }
+
+    char *ptr(void) { return this->data; }
+
+    void zero(void) {
+        if (this->data) this->data[0] = 0;
+    }
+
+    void drop(void) {
+        error err = error();
+        stdlib_arena_destroy(&this->mem, &err);
+        this->data = nullptr;
+        this->ready = 0;
+    }
+};
+
+/* Window snapshot list allocated from an arena (drop() frees the arena). */
+class WindowList {
+    stdlib_arena mem;
+    mc_window *items;
+    int cap;
+    int count;
+
+    WindowList(int capacity) {
+        error err = error();
+        this->cap = capacity > 0 ? capacity : 1;
+        this->count = 0;
+        this->items = nullptr;
+        size_t need = (size_t)this->cap * sizeof(mc_window) + 4096u;
+        if (stdlib_arena_init(&this->mem, need, &err) == STDLIB_OK) {
+            this->items = (mc_window *)stdlib_arena_alloc(&this->mem,
+                (size_t)this->cap * sizeof(mc_window), 16u, &err);
+        }
+    }
+
+    int is_ready(void) { return this->items != nullptr ? 1 : 0; }
+
+    mc_window *data(void) { return this->items; }
+
+    int capacity(void) { return this->cap; }
+
+    int count(void) { return this->count; }
+
+    void set_count(int n) { this->count = n; }
+
+    mc_window *at(int i) { return this->items + i; }
+
+    void drop(void) {
+        error err = error();
+        stdlib_arena_destroy(&this->mem, &err);
+        this->items = nullptr;
+        this->count = 0;
+    }
+};
+
+/* ---------------------------------------------------------------- helpers */
 
 static void print_help(FILE *f) {
     fprintf(f,
@@ -117,6 +230,8 @@ static void json_print_escaped(const char *s) {
     putchar('"');
 }
 
+/* --------------------------------------------------------------- commands */
+
 static int cmd_permissions(int argc, char **argv) {
     int request = 0, json = 0;
     for (int i = 0; i < argc; i++) {
@@ -159,24 +274,23 @@ static int cmd_windows(int argc, char **argv) {
     }
     int perm = check_screen_permission();
     if (perm) return perm;
-    int cap = limit;
-    mc_window *wins = (mc_window *)calloc((size_t)cap, sizeof(mc_window));
-    if (!wins) {
+    WindowList wins = WindowList(limit);
+    if (!wins.is_ready()) {
         fprintf(stderr, "windows: out of memory\n");
         return 1;
     }
     char err[512];
     err[0] = 0;
-    int n = mc_list_windows(wins, cap, err, (int)sizeof err);
+    int n = mc_list_windows(wins.data(), wins.capacity(), err, (int)sizeof err);
     if (n < 0) {
         fprintf(stderr, "windows: %s\n", err[0] ? err : "failed to list windows");
-        free(wins);
         return 1;
     }
+    wins.set_count(n);
     if (json) {
         putchar('[');
-        for (int i = 0; i < n; i++) {
-            mc_window *w = &wins[i];
+        for (int i = 0; i < wins.count(); i++) {
+            mc_window *w = wins.at(i);
             if (i) putchar(',');
             printf("{\"id\":%d,\"pid\":%d,\"layer\":%d,\"app\":", w->window_id, w->pid, w->layer);
             json_print_escaped(w->app);
@@ -187,14 +301,13 @@ static int cmd_windows(int argc, char **argv) {
         puts("]");
     } else {
         printf("%8s %7s %5s  %-22s %5s %5s %6s %6s  %s\n", "id", "pid", "layer", "app", "x", "y", "w", "h", "title");
-        for (int i = 0; i < n; i++) {
-            mc_window *w = &wins[i];
+        for (int i = 0; i < wins.count(); i++) {
+            mc_window *w = wins.at(i);
             printf("%8d %7d %5d  %-22.22s %5.0f %5.0f %6.0f %6.0f  %s\n",
                    w->window_id, w->pid, w->layer, w->app, w->x, w->y, w->w, w->h, w->title);
         }
-        fprintf(stderr, "(%d windows)\n", n);
+        fprintf(stderr, "(%d windows)\n", wins.count());
     }
-    free(wins);
     return 0;
 }
 
@@ -286,27 +399,16 @@ static int cmd_type(int argc, char **argv) {
     }
     int perm = check_ax_permission();
     if (perm) return perm;
-    int total = 0;
-    for (int i = 0; i < argc; i++) {
-        if (i > 0) total += 1;
-        total += (int)strlen(argv[i]);
-    }
-    char *text = (char *)malloc((size_t)total + 1);
-    if (!text) return 1;
-    text[0] = 0;
-    for (int i = 0; i < argc; i++) {
-        if (i > 0) strcat(text, " ");
-        strcat(text, argv[i]);
-    }
+    string<arena> text = "";
+    join_args(&text, argc, argv, 0);
     char err[512];
     err[0] = 0;
-    int rc = mc_type_text(text, err, (int)sizeof err);
-    free(text);
+    int rc = mc_type_text(text_c(&text), err, (int)sizeof err);
     if (rc != 0) {
         fprintf(stderr, "type: %s\n", err[0] ? err : "failed");
         return 1;
     }
-    printf("typed %d chars\n", total);
+    printf("typed %d chars\n", (int)text_len(&text));
     return 0;
 }
 
@@ -372,18 +474,16 @@ static int cmd_clipboard(int argc, char **argv) {
             fprintf(stderr, "clipboard get takes no arguments\n");
             return EXIT_USAGE;
         }
-        size_t cap = 1 << 20;
-        char *buf = (char *)malloc(cap);
-        if (!buf) return 1;
-        buf[0] = 0;
-        if (mc_clipboard_get(buf, (int)cap, err, (int)sizeof err) != 0) {
+        ArenaBuffer buf = ArenaBuffer(1u << 20);
+        if (!buf.is_ready()) return 1;
+        buf.zero();
+        if (mc_clipboard_get(buf.ptr(), (int)buf.size(), err, (int)sizeof err) != 0) {
             fprintf(stderr, "clipboard: %s\n", err[0] ? err : "failed");
-            free(buf);
             return 1;
         }
-        fputs(buf, stdout);
-        if (buf[0] && buf[strlen(buf) - 1] != '\n') putchar('\n');
-        free(buf);
+        fputs(buf.ptr(), stdout);
+        size_t blen = strlen(buf.ptr());
+        if (blen > 0 && buf.ptr()[blen - 1] != '\n') putchar('\n');
         return 0;
     }
     if (strcmp(argv[0], "set") == 0) {
@@ -391,25 +491,14 @@ static int cmd_clipboard(int argc, char **argv) {
             fprintf(stderr, "usage: macos-computer-use clipboard set <text>\n");
             return EXIT_USAGE;
         }
-        int total = 0;
-        for (int i = 1; i < argc; i++) {
-            if (i > 1) total += 1;
-            total += (int)strlen(argv[i]);
-        }
-        char *text = (char *)malloc((size_t)total + 1);
-        if (!text) return 1;
-        text[0] = 0;
-        for (int i = 1; i < argc; i++) {
-            if (i > 1) strcat(text, " ");
-            strcat(text, argv[i]);
-        }
-        int rc = mc_clipboard_set(text, err, (int)sizeof err);
-        free(text);
+        string<arena> text = "";
+        join_args(&text, argc, argv, 1);
+        int rc = mc_clipboard_set(text_c(&text), err, (int)sizeof err);
         if (rc != 0) {
             fprintf(stderr, "clipboard: %s\n", err[0] ? err : "failed");
             return 1;
         }
-        printf("clipboard set (%d bytes)\n", total);
+        printf("clipboard set (%d bytes)\n", (int)text_len(&text));
         return 0;
     }
     fprintf(stderr, "clipboard: unknown subcommand '%s'\n", argv[0]);
