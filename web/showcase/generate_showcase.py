@@ -53,7 +53,7 @@ PROJECTS = [
         "id": "formula-cplus",
         "name": "formula-cplus",
         "category": "Games 3D",
-        "summary": "Procedural open-wheel racing game with 5 circuits and 20-car physics.",
+        "summary": "Formula Blood in 3D, running in the browser: the Modern C+ port compiled to WebAssembly — five B-L-O-O-D circuits, 20 cars from 10 teams, chase camera, pit stops and a software 3D renderer.",
         "dir": "games/formula-cplus",
         "wasm": "formula",
         "screenshot": "docs/screenshots/formula-cplus/formula-bastion.png",

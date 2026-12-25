@@ -21,7 +21,8 @@
     Equal: 1 << 19, NumpadAdd: 1 << 19, Minus: 1 << 20, NumpadSubtract: 1 << 20,
     KeyP: 1 << 21, KeyM: 1 << 22, Enter: 1 << 23,
     ControlLeft: 1 << 24, ControlRight: 1 << 24, Escape: 1 << 25,
-    Tab: 1 << 26, KeyY: 1 << 27, KeyN: 1 << 28, Digit5: 1 << 29
+    Tab: 1 << 26, KeyY: 1 << 27, KeyN: 1 << 28, Digit5: 1 << 29,
+    KeyC: 1 << 30, KeyF: 1 << 31
   };
 
   var handle = null;
@@ -386,7 +387,7 @@
       if (hnd.fpsAcc >= 0.5) {
         hnd.fps = hnd.fpsFrames / hnd.fpsAcc;
         hnd.fpsFrames = 0; hnd.fpsAcc = 0;
-        if (opts.onStats) opts.onStats({ fps: hnd.fps, frames: hnd.frames, extra: e.cp_boids ? e.cp_boids() : 0, autopilot: e.cp_autopilot ? e.cp_autopilot() : 0 });
+        if (opts.onStats) opts.onStats({ fps: hnd.fps, frames: hnd.frames, extra: e.cp_boids ? e.cp_boids() : 0, autopilot: e.cp_autopilot ? e.cp_autopilot() : 0, mode: e.cp_mode ? e.cp_mode() : -1, speed: e.cp_speed ? e.cp_speed() : 0 });
       }
       hnd.raf = requestAnimationFrame(tick);
     }

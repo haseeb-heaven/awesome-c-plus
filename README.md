@@ -151,9 +151,13 @@ terminal (uq, python-parser, cplusdb, mu --mock, cpip, tic-tac-toe). Every
 native binaries — `c+ --emit-c`, then `clang --target=wasm32 -nostdlib` with
 the freestanding mini-libc in `web/wasm_shim/` (no emscripten, no wasi-sdk).
 The gallery at `web/showcase/index.html` deep-links every browser build with
-`web/index.html?app=<id>`; DOOM is at `web/index.html?app=doom`. The
-formula-cplus canvas entry is its earlier top-down build: the 3D Formula
-Blood port is a desktop SDL3 game.
+`web/index.html?app=<id>`; DOOM is at `web/index.html?app=doom`.
+
+The formula-cplus canvas entry is the full **3D Formula Blood** port
+(`games/formula-cplus`): the same `game.hp` / `ui.hp` / `render.hp` /
+`physics.hp` sources as the SDL3 desktop binary, lowered without the SDL3
+window/audio layer and driven by keyboard input in the browser (W/S
+throttle/brake, A/D steer, Shift boost, C camera, P pit, R reset, Esc pause).
 
 ▶ **[Play doom-cplus in the browser](https://haseeb-heaven.github.io/awesome-c-plus/index.html?app=doom)** — or open the [showcase gallery](https://haseeb-heaven.github.io/awesome-c-plus/showcase/) and click **Run in browser**. DOOM's shareware `doom1.wad` is shipped as a static asset at
 `web/wasm/doom1.wad` and fetched by the page (so the wasm stays 66 KB); the

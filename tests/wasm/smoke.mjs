@@ -123,6 +123,45 @@ async function testDoom() {
   check('doom audio block', n === 1260 && aud.length === 2520 && peak > 0 && peak <= 2, `peak=${peak.toFixed(3)}`);
 }
 
+/* formula is the 3D Formula Blood port: title -> garage -> grid -> race, then
+ * hold the throttle and steer and confirm the car is actually moving. */
+async function testFormula3D() {
+  const e = await instantiate('formula');
+  for (const sym of ['cp_mode', 'cp_speed'])
+    if (typeof e[sym] !== 'function') { check(`formula exports ${sym}`, false); return; }
+  const w = e.cp_w(), h = e.cp_h();
+  const n = e.cp_init();
+  check('formula 3D init', n === w * h && w === 960 && h === 540, `${w}x${h}`);
+  const mode = () => e.cp_mode();
+  const ENTER = 1 << 23, W_KEY = 1 << 4, RIGHT = 1 << 3, SHIFT = 1 << 9, C_KEY = 1 << 30, ESC = 1 << 25;
+  for (let i = 0; i < 40; i++) e.cp_frame(1 / 60, 0, 0); // title screen paints the hero car
+  e.cp_frame(1 / 60, 0, ENTER);
+  check('formula title -> garage', mode() === 1, `mode=${mode()}`);
+  e.cp_frame(1 / 60, 0, ENTER);
+  check('formula garage starts session', mode() === 2, `mode=${mode()}`);
+  let frames = 0;
+  while (mode() !== 3 && frames < 60 * 20) { e.cp_frame(1 / 60, 0, 0); frames++; }
+  check('formula lights out -> race', mode() === 3, `mode=${mode()} after ${frames} frames`);
+  const h0 = e.cp_hash() >>> 0;
+  let top = 0;
+  for (let i = 0; i < 240; i++) {
+    const held = W_KEY | (i > 120 ? RIGHT : 0) | (i > 180 ? SHIFT : 0);
+    const pressed = i === 5 ? C_KEY : (i === 8 ? ESC : (i === 10 ? ESC : 0));
+    e.cp_frame(1 / 60, held, pressed);
+    if (e.cp_speed() > top) top = e.cp_speed();
+  }
+  const fb = new Uint8Array(e.memory.buffer, e.cp_fb(), w * h * 4);
+  const colors = new Set();
+  let alphaOk = true;
+  for (let i = 0; i < fb.length; i += 4 * 101) {
+    colors.add((fb[i] << 16) | (fb[i + 1] << 8) | fb[i + 2]);
+    if (fb[i + 3] !== 255) alphaOk = false;
+  }
+  check('formula 3D race renders', colors.size >= 24 && alphaOk, `distinct=${colors.size}`);
+  check('formula 3D car drives', top > 20 && e.cp_speed() > 0, `top=${top} km/h, now=${e.cp_speed()}`);
+  check('formula 3D scene animates', h0 !== (e.cp_hash() >>> 0), `hash ${h0.toString(16)} -> ${(e.cp_hash() >>> 0).toString(16)}`);
+}
+
 async function run(name, argv, { stdin = '', files = {} } = {}) {
   // a fresh instance per command: the C+ apps keep file-scope static state that
   // a long-lived instance would carry across runs
@@ -201,6 +240,8 @@ console.log('games:');
 for (const g of GAMES) await testGame(g);
 console.log('doom:');
 await testDoom();
+console.log('formula 3D:');
+await testFormula3D();
 console.log('apps:');
 await testApps();
 if (failures) { console.log(`\n${failures} check(s) failed`); process.exit(1); }

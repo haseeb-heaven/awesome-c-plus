@@ -190,6 +190,22 @@ test('every browser C+ example maps to a c-plus playground example', () => {
   }
 });
 
+test('formula-cplus browser entry is the 3D Formula Blood port', () => {
+  const formula = loadDemos().find((demo) => demo.id === 'formula-cplus');
+  assert.ok(formula, 'missing formula-cplus entry');
+  assert.equal(formula.mode, 'browser');
+  assert.equal(formula.wasm, 'formula');
+  assert.match(formula.summary, /Formula Blood/);
+  assert.match(formula.summary, /3D/);
+  const html = read('index.html');
+  const entry = html.match(/id:\s*'formula'[\s\S]*?keys:\s*\[[\s\S]*?\]\s*\}/);
+  assert.ok(entry, 'formula player catalog entry missing');
+  assert.match(entry[0], /3D Formula Blood/);
+  for (const key of ['Shift', 'camera', 'Esc', 'pit', 'reset']) {
+    assert.ok(entry[0].includes(key), 'formula controls missing: ' + key);
+  }
+});
+
 test('play URL and click handler reach the player or the c-plus playground', () => {
   const win = loadGalleryApp();
   const gallery = win.CPLUSDemoGallery;
