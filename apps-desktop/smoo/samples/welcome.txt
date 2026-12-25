@@ -1,0 +1,27 @@
+smoo — a minimal native text editor written in C+
+==================================================
+
+smoo keeps your document in a piece table: a compact list of references into
+two immutable byte buffers (the original file and an append-only add buffer).
+Both buffers live in a paged arena, so editing never copies the whole document.
+
+Features
+--------
+  * Piece-table buffer in a paged arena (4 KiB pages, 64 KiB add chunks)
+  * Native AppKit window with an NSTextView editor
+  * Open (Cmd+O), Save (Cmd+S), Save As (Cmd+Shift+S)
+  * Undo / Redo (Cmd+Z / Cmd+Shift+Z)
+  * Live status bar: file, line/column, lines, words, characters
+  * Headless `smoo --selftest` exercising insert, delete, undo, spill, save
+
+Try it
+------
+  1. Edit this text — the status bar updates as you type.
+  2. Press Cmd+S to save back to this file.
+  3. Press Cmd+Z to undo an edit.
+
+Why C+?
+-------
+smoo is written in C+ (.cp), compiled with the C+ compiler driver. The piece
+table core is plain C inside the .cp source, linked with a small Objective-C
+shim for the AppKit window. Release builds use -O2.
