@@ -1,0 +1,21 @@
+{
+  "function": "slugify",
+  "cases": [
+    ["Hello, World!"],
+    ["  C+ Porting Skill  "],
+    ["already-a-slug"],
+    ["Multiple   spaces___and---dashes"],
+    ["UPPER lower 123 MiXeD"],
+    ["---leading and trailing---"],
+    [""],
+    ["!!!???"],
+    ["version 2.0.1 release candidate"],
+    ["a"],
+    ["A-B-C"],
+    ["tabs\tand spaces"],
+    ["café crème brûlée"],
+    ["100% pure C++? now C+"],
+    ["  "],
+    ["x-----y"]
+  ]
+}
