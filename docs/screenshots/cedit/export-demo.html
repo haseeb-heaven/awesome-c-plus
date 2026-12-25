@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>demo.md</title>
+<style>
+*{box-sizing:border-box}
+html{background:#10141c;color-scheme:light dark}
+body{margin:0;font:16px/1.65 -apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;background:#10141c;color:#dbe4ee}
+article{max-width:760px;margin:0 auto;padding:48px 28px 80px}
+h1,h2,h3,h4,h5,h6{line-height:1.25;margin:1.6em 0 .6em;color:#f2f7fd;font-weight:700}
+h1{font-size:2em;border-bottom:1px solid #263043;padding-bottom:.3em}
+h2{font-size:1.5em;border-bottom:1px solid #1e2736;padding-bottom:.25em}
+h3{font-size:1.25em}h4{font-size:1.05em}
+p{margin:.8em 0}a{color:#63b3ff;text-decoration:none}
+a:hover{text-decoration:underline}
+code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.9em;background:#1a2230;border:1px solid #263043;border-radius:4px;padding:.12em .35em;color:#f0c987}
+pre{background:#151c28;border:1px solid #263043;border-left:3px solid #3f8cff;border-radius:8px;padding:14px 16px;overflow:auto}
+pre code{background:none;border:0;padding:0;color:#d7e2f0}
+blockquote{margin:1em 0;padding:.2em 1em;border-left:3px solid #3f8cff;background:#141b26;color:#a9b6c8}
+.alert{margin:1em 0;padding:.6em 1em;border-left:4px solid;border-radius:6px;background:#141b26}
+.alert-title{font-weight:700;margin:0 0 .2em;text-transform:uppercase;font-size:.78em;letter-spacing:.08em}
+.alert.note{border-color:#5aa9ff}.alert.note .alert-title{color:#5aa9ff}
+.alert.tip{border-color:#4ec9a0}.alert.tip .alert-title{color:#4ec9a0}
+.alert.important{border-color:#c792ea}.alert.important .alert-title{color:#c792ea}
+.alert.warning{border-color:#e6b450}.alert.warning .alert-title{color:#e6b450}
+.alert.caution{border-color:#f07178}.alert.caution .alert-title{color:#f07178}
+table{border-collapse:collapse;margin:1em 0;width:100%}
+th,td{border:1px solid #2a3446;padding:7px 11px;text-align:left}
+th{background:#182130;color:#eaf1f9}
+tr:nth-child(even) td{background:#131a25}
+li{margin:.25em 0}ul,ol{padding-left:1.6em}
+li.task{list-style:none;margin-left:-1.3em}
+li.task input{margin-right:.45em;vertical-align:middle}
+hr{border:0;border-top:1px solid #2a3446;margin:2em 0}
+del{color:#8796aa}
+body.light{background:#fbfaf7;color:#23282f}
+body.light h1,body.light h2,body.light h3,body.light h4{color:#151a20}
+body.light h1,body.light h2{border-color:#e6e0d6}
+body.light a{color:#0969da}
+body.light code{background:#f1ede5;border-color:#e2dbcf;color:#a2571a}
+body.light pre{background:#f5f1ea;border-color:#e2dbcf;border-left-color:#0969da}
+body.light pre code{color:#23282f}
+body.light blockquote,body.light .alert{background:#f5f1ea;color:#4c5561}
+body.light th{background:#efeae1;color:#1c2229}
+body.light th,body.light td{border-color:#ded7cb}
+body.light tr:nth-child(even) td{background:#f6f2eb}
+</style>
+</head>
+<body>
+<article class="markdown-body">
+<h2>Proof Edit</h2>
+<h1>Cedit Demo</h1>
+<p>A FullBleed-style Markdown editor written in modern C+. It edits real files.</p>
+<h2>Inline styles</h2>
+<p>Text with <strong>bold</strong>, <em>italic</em>, <code>inline code</code>, <del>strike</del> and a <a href="https://example.com">link</a>.</p>
+<h2>Lists</h2>
+<ul>
+<li>First bullet</li>
+<li>Second with <strong>bold</strong><ul>
+<li>Nested bullet</li>
+</ul>
+<li class="task"><input type="checkbox" disabled> Open task</li>
+<li class="task"><input type="checkbox" checked disabled> Done task</li>
+</ul>
+<ol>
+<li>First ordered</li>
+<li>Second ordered</li>
+</ol>
+<h2>Code</h2>
+<pre><code class="language-c">int add(int a, int b) {
+    return a + b; // sum
+}</code></pre>
+<pre><code class="language-python">def greet(name):
+    print(&quot;hello &quot; + name)</code></pre>
+<h2>Quotes and alerts</h2>
+<blockquote>
+<p>A plain blockquote line.</p>
+<p>Second line.</p>
+</blockquote>
+<div class="alert alert-note">
+<div class="alert-title">Note</div>
+<p>Alerts work too.</p>
+</div>
+<h2>Table</h2>
+<table>
+<thead>
+<tr>
+<th style="text-align:left">Feature</th>
+<th style="text-align:center">Status</th>
+<th style="text-align:right">Note</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left">Source highlight</td>
+<td style="text-align:center">yes</td>
+<td style="text-align:right">live</td>
+</tr>
+<tr>
+<td style="text-align:left">Preview</td>
+<td style="text-align:center">yes</td>
+<td style="text-align:right">rendered</td>
+</tr>
+</tbody>
+</table>
+<hr>
+<p>The words omega and omega appear here. Alpha stays capitalised.</p>
+<h2>Slash heading</h2>
+</article>
+</body>
+</html>
