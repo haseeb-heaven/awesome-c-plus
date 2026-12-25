@@ -13,6 +13,33 @@ the audio and feeds keyboard/mouse input.
 ![doom-cplus E1M1 gameplay](../../docs/screenshots/doom-cplus/doom-e1m1-gameplay.png)
 ![doom-cplus automap](../../docs/screenshots/doom-cplus/doom-automap.png)
 
+## Play in the browser
+
+The same pure engine (`src/doom_engine.cp`, no SDL) is compiled to
+WebAssembly and runs in the showcase player:
+
+- Hosted: <https://haseeb-heaven.github.io/awesome-c-plus/index.html?app=doom>
+- Local: `python3 -m http.server 8000 -d web`, then open
+  <http://127.0.0.1:8000/index.html?app=doom> (or the gallery at
+  `web/showcase/` → doom-cplus → **Run in browser**).
+- Rebuild: `./web/build-wasm.sh doom`.
+
+`wasm/doom_wasm.cp` is the wasm host: it runs the engine at 35 Hz from the
+canvas frame callback, maps keyboard bits and streams the engine's 1260-frame
+stereo audio blocks through WebAudio. The shareware WAD ships as a static
+file at `web/wasm/doom1.wad`; the page fetches it and writes it straight into
+the engine's WAD buffer (`cp_wad_ptr()` / `cp_load_wad()`) so
+`web/wasm/doom.wasm` stays **66 KB**. Because of that fetch, DOOM needs an
+HTTP server rather than `file://`.
+
+Controls: `WASD` / arrows move and turn, `A` / `D` strafe, `Ctrl` or `Enter`
+fires and confirms, `Space` uses doors and switches, `Tab` toggles the
+automap, `Shift` walks slowly. Press `Enter` on the title screen, pick a
+skill and `Enter` again to start E1M1.
+
+![doom-cplus in the browser: title screen](../../docs/screenshots/doom-cplus/doom-browser-title.png)
+![doom-cplus in the browser: E1M1 gameplay](../../docs/screenshots/doom-cplus/doom-browser-e1m1.png)
+
 ## Credits and licence
 
 - Engine ported from **R44VC0RP/bloom** — https://github.com/R44VC0RP/bloom —
@@ -60,9 +87,11 @@ The game needs the original **shareware `doom1.wad`, v1.9**:
 - Size: **4,196,020 bytes**
 - MD5: **`f0cefca49926d00903cf57551d901abe`**
 
-The WAD is **not** in this repository (nor is any id Software data). It is
-freely redistributable shareware; download it from a public shareware mirror,
-for example:
+The native build embeds no id Software data and expects a `doom1.wad` you
+supply. The browser player ships the freely redistributable shareware WAD as
+a static asset at `web/wasm/doom1.wad` (same size and MD5), so it needs no
+download. It is freely redistributable shareware; download it from a public
+shareware mirror, for example:
 
 ```sh
 curl -fL -o games/doom-cplus/doom1.wad https://silicon-pirates.com/doom/doom1.wad
@@ -165,6 +194,12 @@ Binary size 168,856 bytes; peak RSS 23,168 KiB (proof run) and 33,536 KiB
 
 Captured from the running SDL3 window on macOS arm64 with the shareware
 `doom1.wad`.
+
+The browser build, captured in headless Chrome from `web/index.html?app=doom`:
+
+| Browser title screen | Browser E1M1 |
+| --- | --- |
+| ![browser title](../../docs/screenshots/doom-cplus/doom-browser-title.png) | ![browser E1M1](../../docs/screenshots/doom-cplus/doom-browser-e1m1.png) |
 
 ## License
 

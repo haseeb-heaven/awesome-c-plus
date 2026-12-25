@@ -8,9 +8,9 @@ window.CPLUS_DEMOS = [
     "source": "games/doom-cplus",
     "sourceUrl": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/games/doom-cplus/README.md",
     "run": "cd games/doom-cplus && ./build.sh && ./bin/doom-cplus --wad /path/to/doom1.wad",
-    "mode": "local",
+    "mode": "browser",
     "screenshot": "shots/doom-e1m1-gameplay.png",
-    "reason": "Needs an SDL3 window and the user-supplied shareware doom1.wad; runs natively."
+    "wasm": "doom"
   },
   {
     "id": "formula-cplus",
@@ -21,7 +21,7 @@ window.CPLUS_DEMOS = [
     "sourceUrl": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/games/formula-cplus/README.md",
     "run": "cd games/formula-cplus && ./build.sh && ./bin/formula-cplus --circuit 0 --laps 3",
     "mode": "browser",
-    "screenshot": "shots/formula-race.png",
+    "screenshot": "shots/formula-bastion.png",
     "wasm": "formula"
   },
   {

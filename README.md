@@ -95,7 +95,7 @@ accept `--selftest` to run headless.
 - **Memory safety without a rewrite.** C+ adds deterministic RAII/`drop()`
   cleanup, nullability annotations and a static safety analyser on top of C, and
   still compiles through the host Clang/LLVM backend to native binaries.
-- **Built for real apps, not just demos.** These 23 projects exercise the
+- **Built for real apps, not just demos.** These 29 projects exercise the
   language across parsers, databases, servers, TUIs, native macOS apps, games
   and WebAssembly — with numbers to prove they hold up.
 - **Optional zero-heap stdlib.** When you want C++-style containers
@@ -104,7 +104,7 @@ accept `--selftest` to run headless.
 
 ## Projects
 
-23 projects — 16 under `apps/` and 7 under `games/` — all ✅ shipped, each with a
+29 projects — 22 under `apps/` and 7 under `games/` — all ✅ shipped, each with a
 release build, tests and screenshots (the four newest games ship tests through the
 WASM smoke suite in `tests/wasm/`).
 
@@ -117,6 +117,12 @@ WASM smoke suite in `tests/wasm/`).
 | apps | **[catatui](apps/catatui/README.md)** | Terminal UI toolkit with a double-buffered cell grid | Full-screen frame render rate (200×60 cell grid) | ✅ shipped |
 | apps | **[cpip](apps/cpip/README.md)** | Fast pip-like installer using a local wheel cache | Cached-package install time vs `pip` | ✅ shipped |
 | apps | **[uq](apps/uq/README.md)** | Zero-dependency YAML / JSON / XML / TOML converter | Conversion throughput and startup time | ✅ shipped |
+| apps | **[cgrep](apps/cgrep/README.md)** | rg-compatible recursive search in Modern C+ (port of Blood bgrep) | Digest-checked throughput vs Blood bgrep 0.1.9 | ✅ shipped |
+| apps | **[cfd](apps/cfd/README.md)** | fd-compatible file finder in Modern C+ (port of Blood bfd) | Digest-checked throughput vs Blood bfd 0.1.5 | ✅ shipped |
+| apps | **[cdu](apps/cdu/README.md)** | Disk-usage analyzer in Modern C+ (port of Blood bdu) | Digest-checked throughput vs Blood bdu 0.1.3 | ✅ shipped |
+| apps | **[cjq](apps/cjq/README.md)** | JSON query/filter engine in Modern C+ (port of Blood bjq) | Digest-checked throughput vs Blood bjq 0.1.2 | ✅ shipped |
+| apps | **[cawk](apps/cawk/README.md)** | AWK interpreter in Modern C+ (port of Blood bawk) | Digest-checked throughput vs Blood bawk 0.1.3 | ✅ shipped |
+| apps | **[ctools](apps/ctools/README.md)** | PATH shim/alias switcher for the Blood CLI suite in Modern C+ (port of blood-tools) | Digest-checked shim install vs Blood blood-tools 0.2.1 | ✅ shipped |
 | apps | **[mu](apps/mu/README.md)** | Thin LLM HTTP/SSE streaming CLI chat client | Time-to-first-token and RSS while streaming | ✅ shipped |
 | apps | **[macos-computer-use](apps/macos-computer-use/README.md)** | macOS Accessibility / CoreGraphics automation CLI | Per-action latency for AX queries, clicks and screenshots | ✅ shipped |
 | apps | **[cplus-anything](apps/cplus-anything/README.md)** | LLM porting skill: scripts + `SKILL.md` for translating code to idiomatic C+ | Port time and validation pass-rate on sample programs | ✅ shipped |
@@ -125,7 +131,7 @@ WASM smoke suite in `tests/wasm/`).
 | apps | **[macos-launcher](apps/macos-launcher/README.md)** | Fuzzy hotkey app launcher | Fuzzy match latency and time-to-launch | ✅ shipped |
 | apps | **[theos-reader](apps/theos-reader/README.md)** | Fast memory-mapped reading app for Theos Study Bible | Sustained 120 fps scroll, mmap startup time | ✅ shipped |
 | apps | **[sewing-pattern](apps/sewing-pattern/README.md)** | Cloth simulation and pattern layout tool | Simulation step rate and frame time | ✅ shipped |
-| games | **[doom-cplus](games/doom-cplus/README.md)** | Real DOOM Episode 1 shareware in Modern C+ (ported from R44VC0RP/bloom) on SDL3 | Engine tics per second, binary size, RSS | ✅ shipped |
+| games | **[doom-cplus](games/doom-cplus/README.md)** | Real DOOM Episode 1 shareware in Modern C+ (ported from R44VC0RP/bloom), SDL3 desktop + browser WASM (Play at `web/index.html?app=doom`) | Engine tics per second, binary size, RSS | ✅ shipped |
 | games | **[last-drop](games/last-drop/README.md)** | Port of rohit's Last Drop: slingshot, heartbeat ring, blood flood, 3 bosses | Frame rate / frame time at target resolution | ✅ shipped |
 | apps | **[tic-tac-toe](apps/tic-tac-toe/README.md)** | Terminal tic-tac-toe against a deterministic opponent (native + WASM) | Move selection correctness | ✅ shipped |
 | games | **[formula-cplus](games/formula-cplus/README.md)** | 3D Formula Blood in Modern C+ (port of robzilla1738/Formula-Blood): 5 B-L-O-O-D circuits, 20 cars, 10 teams, pit stops, championship | Frame rate on all 5 circuits, software 3D renderer | ✅ shipped |
@@ -136,23 +142,31 @@ WASM smoke suite in `tests/wasm/`).
 
 ## Run in the browser (WASM)
 
-`web/index.html` is a self-contained showcase page: **6 games** render to a
-canvas (last-drop, formula-cplus, snake, maze-3d, retro-maze-3d, pacman)
-with keyboard, swipe and on-screen D-pad input plus WebAudio tones, and
-**6 CLI tools** run behind a small terminal (uq, python-parser, cplusdb,
-mu --mock, cpip, tic-tac-toe). Every `.wasm` under `web/wasm/` is compiled from the same
-Modern C+ sources as the native binaries — `c+ --emit-c`, then
-`clang --target=wasm32 -nostdlib` with the freestanding mini-libc in
-`web/wasm_shim/` (no emscripten, no wasi-sdk). The gallery at
-`web/showcase/index.html` deep-links every browser build with
-`web/index.html?app=<id>`. The formula-cplus canvas entry is its earlier
-top-down build: the 3D Formula Blood port is a desktop SDL3 game.
+`web/index.html` is a self-contained showcase page: **7 games** render to a
+canvas (last-drop, formula-cplus, snake, maze-3d, retro-maze-3d, pacman,
+**doom-cplus** — the real DOOM Episode 1 with FM-synth audio) with keyboard,
+swipe and on-screen D-pad input, and **6 CLI tools** run behind a small
+terminal (uq, python-parser, cplusdb, mu --mock, cpip, tic-tac-toe). Every
+`.wasm` under `web/wasm/` is compiled from the same Modern C+ sources as the
+native binaries — `c+ --emit-c`, then `clang --target=wasm32 -nostdlib` with
+the freestanding mini-libc in `web/wasm_shim/` (no emscripten, no wasi-sdk).
+The gallery at `web/showcase/index.html` deep-links every browser build with
+`web/index.html?app=<id>`; DOOM is at `web/index.html?app=doom`. The
+formula-cplus canvas entry is its earlier top-down build: the 3D Formula
+Blood port is a desktop SDL3 game.
+
+▶ **[Play doom-cplus in the browser](https://haseeb-heaven.github.io/awesome-c-plus/index.html?app=doom)** — or open the [showcase gallery](https://haseeb-heaven.github.io/awesome-c-plus/showcase/) and click **Run in browser**. DOOM's shareware `doom1.wad` is shipped as a static asset at
+`web/wasm/doom1.wad` and fetched by the page (so the wasm stays 66 KB); the
+player therefore needs an HTTP server rather than `file://` for DOOM.
+Controls: `WASD` / arrows to move and turn, `Ctrl` / `Enter` to fire and
+confirm, `Space` to use, `Tab` for the automap — press `Enter` on the title
+screen, pick a skill and `Enter` again to start E1M1.
 
 ```sh
-open web/index.html                    # works straight from disk (file://)
-python3 -m http.server 8000 -d web     # or any static server
+open web/index.html                    # other targets work from disk (file://)
+python3 -m http.server 8000 -d web     # serve over http (required for DOOM's WAD fetch)
 web/build-wasm.sh                      # rebuild web/wasm/*.wasm + bundle.js
-web/build-wasm.sh snake pacman         # rebuild selected targets only
+web/build-wasm.sh snake pacman doom    # rebuild selected targets only
 python3 -m unittest tests/wasm/test_wasm.py -v
 node tests/wasm/smoke.mjs              # instantiate every module, render frames
 node tests/showcase/test_showcase.mjs  # gallery manifest + links
@@ -193,6 +207,19 @@ One horizontal reel per group — each cell links to the project README. The row
 </tr>
 </table>
 
+**apps (CLI ports — Modern C+ vs Blood)**
+
+<table>
+<tr>
+<td align="center" valign="top"><a href="apps/cgrep/README.md"><img src="docs/screenshots/cgrep/session.png" width="420" alt="cgrep searching a sample tree: line numbers, counts and --files"></a><br><b>cgrep</b><br><sub>rg-compatible recursive search</sub></td>
+<td align="center" valign="top"><a href="apps/cfd/README.md"><img src="docs/screenshots/cfd/session.png" width="420" alt="cfd finding files by extension, type and depth"></a><br><b>cfd</b><br><sub>fd-compatible file finder</sub></td>
+<td align="center" valign="top"><a href="apps/cdu/README.md"><img src="docs/screenshots/cdu/session.png" width="420" alt="cdu ranked disk usage, flat list and JSON summary"></a><br><b>cdu</b><br><sub>disk usage analyzer</sub></td>
+<td align="center" valign="top"><a href="apps/cjq/README.md"><img src="docs/screenshots/cjq/session.png" width="420" alt="cjq running select, raw output and add filters over JSON"></a><br><b>cjq</b><br><sub>JSON query and filter engine</sub></td>
+<td align="center" valign="top"><a href="apps/cawk/README.md"><img src="docs/screenshots/cawk/session.png" width="420" alt="cawk summing fields and printing with printf and BEGIN blocks"></a><br><b>cawk</b><br><sub>AWK interpreter</sub></td>
+<td align="center" valign="top"><a href="apps/ctools/README.md"><img src="docs/screenshots/ctools/session.png" width="420" alt="ctools printing an init snippet, installing five shims and showing status"></a><br><b>ctools</b><br><sub>PATH shim switcher for the Blood CLI suite</sub></td>
+</tr>
+</table>
+
 **apps (AI agents)**
 
 <table>
@@ -223,7 +250,7 @@ One horizontal reel per group — each cell links to the project README. The row
 
 <table>
 <tr>
-<td align="center" valign="top"><a href="games/doom-cplus/README.md"><img src="docs/screenshots/doom-cplus/doom-e1m1-gameplay.png" width="420" alt="doom-cplus: the real DOOM Episode 1 running in Modern C+, E1M1 gameplay"></a><br><b>doom-cplus</b><br><sub>the real DOOM Episode 1 in Modern C+ (SDL3)</sub></td>
+<td align="center" valign="top"><a href="games/doom-cplus/README.md"><img src="docs/screenshots/doom-cplus/doom-e1m1-gameplay.png" width="420" alt="doom-cplus: the real DOOM Episode 1 running in Modern C+, E1M1 gameplay"></a><br><b>doom-cplus</b><br><sub>the real DOOM Episode 1 in Modern C+ (SDL3 + browser WASM)</sub></td>
 <td align="center" valign="top"><a href="games/last-drop/README.md"><img src="docs/screenshots/last-drop/last-drop-spine.png" width="420" alt="last-drop, a Modern C+ port of rohit's Last Drop, THE SPINE stage"></a><br><b>last-drop</b><br><sub>slingshot, heartbeat ring, blood flood, three bosses</sub></td>
 <td align="center" valign="top"><a href="games/last-drop/README.md"><img src="docs/screenshots/last-drop/last-drop-flood.png" width="420" alt="the FLOOD stage: a full pull unleashes the tsunami"></a><br><b>last-drop</b><br><sub>the FLOOD stage: a full pull unleashes the tsunami</sub></td>
 <td align="center" valign="top"><a href="games/formula-cplus/README.md"><img src="docs/screenshots/formula-cplus/formula-bastion.png" width="420" alt="formula-cplus: Formula Blood in Modern C+, a 20-car grid through Bastion"></a><br><b>formula-cplus</b><br><sub>Formula Blood in 3D: five circuits that spell B L O O D</sub></td>
@@ -250,6 +277,12 @@ baseline details.
 | **catatui** | **1,263.8 fps** diff writer at 200×60 (621 B/frame); **6,137.2 fps** at 80×24 | Naive full redraw 982.2 fps at 200×60 (1.29x slower, 34x more bytes/frame) | [results](benchmarks/catatui/results.md) |
 | **cpip** | 2,000 tiny files: **322.5 ms** fresh (**1.18x**) / 260.9 ms cached (1.05x) vs Python | 3.74 MB wheel: 171.0 ms vs 92.5 ms Python (**0.54x**, slower — own inflater + SHA-256) | [results](benchmarks/cpip/results.md) |
 | **uq** | 13 MB JSON→JSON convert **727.7 ms**; field lookup 368.5 ms | `python3 json` 970.8 ms (**1.33x faster**); lookup 311.5 ms (0.85x) | [results](benchmarks/uq/results.md) |
+| **cgrep** | Literal search of the 10 MiB tree **23.62 ms**, 4,576 KiB peak RSS | Blood bgrep 0.1.9 15.10 ms (**1.56x slower**); same SHA-256 digest; 137,960 B vs 4,004,480 B | [results](benchmarks/cgrep/results.md) · [combined](benchmarks/cli-ports/results.md) |
+| **cfd** | File walk/filter on the tree **7.71 ms**, 1,872 KiB peak RSS | Blood bfd 0.1.5 5.69 ms (**1.36x slower**); same SHA-256 digest; 118,576 B vs 1,599,088 B | [results](benchmarks/cfd/results.md) · [combined](benchmarks/cli-ports/results.md) |
+| **cdu** | `--apparent -s` on the tree **8.05 ms**, 2,240 KiB peak RSS | Blood bdu 0.1.3 6.46 ms (**1.25x slower**); same SHA-256 digest; 135,008 B vs 1,351,088 B | [results](benchmarks/cdu/results.md) · [combined](benchmarks/cli-ports/results.md) |
+| **cjq** | `select(.score >= 90) \| {id, name}` over 60k objects **50.41 ms**, 87,792 KiB peak RSS | Blood bjq 0.1.2 31.30 ms (**1.61x slower**); same SHA-256 digest; 299,536 B vs 3,020,928 B | [results](benchmarks/cjq/results.md) · [combined](benchmarks/cli-ports/results.md) |
+| **cawk** | Field-sum with `END { printf }` over 400k TSV rows **31.45 ms**, 1,872 KiB peak RSS | Blood bawk 0.1.3 18.42 ms (**1.71x slower**); same SHA-256 digest; 316,504 B vs 1,332,672 B | [results](benchmarks/cawk/results.md) · [combined](benchmarks/cli-ports/results.md) |
+| **ctools** | `shim --all` into a fresh directory **5.13 ms**, 1,952 KiB peak RSS | Blood blood-tools 0.2.1 41.51 ms (**0.12x faster**); identical shim files; 281,912 B vs 369,648 B | [results](benchmarks/ctools/results.md) · [combined](benchmarks/cli-ports/results.md) |
 | **mu** | Cold start **2.95 ms**, full `--mock` run 3.07 ms, peak RSS 2,080,768 KB (measured) | Python baseline cold start 17.79 ms (**6.0x faster**), RSS 12,912 KB | [results](benchmarks/mu/results.md) |
 | **macos-computer-use** | Cold start **4.26 ms**; `windows --json` 64.29 ms; full-display screenshot **475 ms** (10.9 MB PNG); types 386 chars/s | `python3 -c pass` 30.59 ms; `screencapture -x` 428 ms | [results](benchmarks/macos-computer-use/results.md) |
 | **cplus-anything** | 120 files / 2,520 lines scanned in **31 ms** (82,187 lines/s, 3,914 files/s); cold start 2.78 ms; binary 292.4 KiB | Python regex checker 269,880 lines/s (faster); `difftest` 16 cases in 78 ms (prebuilt) | [results](benchmarks/cplus-anything/results.md) |
@@ -261,6 +294,7 @@ baseline details.
 | **doom-cplus** | **1219 tics/s** on E1M1 (0.82 ms/tic, 35× realtime at 35 Hz); 991–1957 tics/s across maps; binary 164.9 KiB | Peak RSS 23.2 MiB (proof run) / 32.8 MiB (SDL3 host) | [results](benchmarks/doom-cplus/results.md) |
 | **last-drop** | **89 fps** (11.18 ms) at 300 frames → 82 fps at 600 → **92 fps** (10.93 ms) at 1200, 960×600 software 3D renderer + blood flood mesh | — | [results](benchmarks/last-drop/results.md) |
 | **formula-cplus** | **80–134 fps** (12.5–7.5 ms/frame) for 20 cars + software 3D renderer across all 5 circuits; physics **0.03 ms/frame**; binary 441 KB, RSS 15.9 MB | — | [results](benchmarks/formula-cplus/results.md) |
+| **blood-benchmarks** | C+ ports of 13 anomalyco/blood-benchmarks (42 workloads): 5 CLBG kernels, rapidhash V3, float parsing, JSON DOM, zlib/zstd/lz4/brotli on Silesia-12, markdown, yaml, regex: e.g. `nbody` 417 ms, `mandelbrot` 1092 ms, JSON twitter ×80 577 ms, markdown real-docs 58 ms (median of 3, Apple M2, Safe mode) | vs Blood/C/yyjson/PCRE2/etc. receipt numbers (EPYC) and local C references; C+ is **slower on every row** (Safe-mode checks), 1.1x–23x vs C on the same Mac; see README for per-suite tables | [results](benchmarks/blood-benchmarks/README.md) |
 
 ## Build, test, benchmark
 

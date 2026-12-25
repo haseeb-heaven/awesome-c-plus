@@ -117,6 +117,16 @@ build_core_game() { # build_core_game <name> <project-dir> <core.cp> <wrapper>
   link_wasm "$OUT/$name.wasm" "$obj" "$BUILD/wasm_libc_games.o" -- "$GAME_MEM_INIT" "$GAME_MEM_MAX"
 }
 
+build_doom() { # doom-cplus: the pure BLOOM engine (no SDL); WAD is fetched by the page
+  local name="doom" proj="$ROOT/games/doom-cplus"
+  lower_core "$proj/src/doom_engine.cp" "$BUILD/doom.c" "$name"
+  local obj="$BUILD/doom_wrap.o"
+  clang --target=wasm32 "${CFLAGS[@]}" -x c -DCP_LOWERED_SOURCE="\"$BUILD/doom.c\"" \
+        -I "$proj/src" -c "$proj/wasm/doom_wasm.cp" -o "$obj"
+  # static engine state (~12 MiB) + 24 MiB heap + 1 MiB stack
+  link_wasm "$OUT/doom.wasm" "$obj" "$BUILD/wasm_libc_games.o" -- "$((56 * 1024 * 1024))" "$((96 * 1024 * 1024))"
+}
+
 build_app() { # build_app <name> <src.cp> [include-dir]
   local name="$1" src="$2" inc="${3:-}"
   lower "$src" "$BUILD/$name.c"
@@ -128,7 +138,7 @@ build_app() { # build_app <name> <src.cp> [include-dir]
   link_wasm "$OUT/$name.wasm" "$obj" "$BUILD/wasm_libc_apps.o" -- "$APP_MEM_INIT" "$APP_MEM_MAX"
 }
 
-GAMES=(last-drop formula snake maze-3d retro-maze-3d pacman)
+GAMES=(last-drop formula snake maze-3d retro-maze-3d pacman doom)
 APPS=(uq python-parser cplusdb mu cpip tic-tac-toe)
 need_games_libc=0
 need_apps_libc=0
@@ -146,6 +156,7 @@ if [ "$need_games_libc" = "1" ]; then
   if want maze-3d; then build_core_game maze-3d "$ROOT/games/maze-3d" "$ROOT/games/maze-3d/src/core.cp" "$ROOT/games/maze-3d/wasm/maze3d_wasm.cp"; fi
   if want retro-maze-3d; then build_core_game retro-maze-3d "$ROOT/games/retro-maze-3d" "$ROOT/games/retro-maze-3d/src/core.cp" "$ROOT/games/retro-maze-3d/wasm/retromaze_wasm.cp"; fi
   if want pacman; then build_core_game pacman "$ROOT/games/pacman" "$ROOT/games/pacman/src/core.cp" "$ROOT/games/pacman/wasm/pacman_wasm.cp"; fi
+  if want doom; then build_doom; fi
 fi
 
 if [ "$need_apps_libc" = "1" ]; then
@@ -165,7 +176,7 @@ echo "done -> $OUT"
 python3 - "$OUT" <<'PY'
 import base64, json, os, sys
 out = sys.argv[1]
-names = ["last-drop", "formula", "snake", "maze-3d", "retro-maze-3d", "pacman",
+names = ["last-drop", "formula", "snake", "maze-3d", "retro-maze-3d", "pacman", "doom",
          "uq", "python-parser", "cplusdb", "mu", "cpip", "tic-tac-toe"]
 entries = {}
 for n in names:
