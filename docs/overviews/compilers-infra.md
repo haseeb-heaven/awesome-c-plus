@@ -6,7 +6,7 @@ the C+ compiler `c+` v0.3.3-alpha and released as macOS arm64 binaries under
 
 | Project | What it is | Tests | Benchmark |
 | --- | --- | ---: | --- |
-| [python-parser](../../apps/python-parser/) | zero-copy Python 3 lexer + parser → JSON / S-expression AST | 39 | [results.md](../../benchmarks/python-parser/results.md) |
+| [cpython](../../apps/cpython/) | zero-copy Python 3 lexer + parser → JSON / S-expression AST | 39 | [results.md](../../benchmarks/cpython/results.md) |
 | [cplusdb](../../apps/cplusdb/) | single-file Git-style record database: branches, 3-way merge, diff, restore, shell | 30 | [results.md](../../benchmarks/cplusdb/results.md) |
 | [rivet-actors](../../apps/rivet-actors/) | durable actor runtime: mailboxes, timers, append-only state logs, TCP JSON-lines RPC | 23 | [results.md](../../benchmarks/rivet-actors/results.md) |
 | [stillroom-backend](../../apps/stillroom-backend/) | minimal HTTP/1.1 JSON server with request arenas, items API, bench + stats endpoints | 24 | [results.md](../../benchmarks/stillroom-backend/results.md) |
@@ -14,7 +14,7 @@ the C+ compiler `c+` v0.3.3-alpha and released as macOS arm64 binaries under
 Run everything:
 
 ```sh
-python3 -m pytest tests/python-parser tests/cplusdb tests/rivet-actors tests/stillroom-backend -q
+python3 -m pytest tests/cpython tests/cplusdb tests/rivet-actors tests/stillroom-backend -q
 ```
 
 `apps/tools/termshot.m` is a small macOS CoreGraphics/CoreText helper that renders

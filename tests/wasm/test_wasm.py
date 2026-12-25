@@ -39,7 +39,7 @@ TARGETS = {
     "pacman": GAME_SYMBOLS,
     "doom": DOOM_SYMBOLS,
     "uq": APP_SYMBOLS,
-    "python-parser": APP_SYMBOLS,
+    "cpython": APP_SYMBOLS,
     "cplusdb": APP_SYMBOLS,
     "mu": APP_SYMBOLS,
     "cpip": APP_SYMBOLS,

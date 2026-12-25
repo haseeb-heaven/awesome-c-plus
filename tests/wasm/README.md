@@ -14,7 +14,7 @@ Checks the browser/WASM targets of the showcase:
 - when `node` is on PATH, `smoke.mjs` instantiates every module, renders game
   frames for last-drop, formula, snake, maze-3d, retro-maze-3d and pacman
   (distinct pixels, advancing framebuffer hash, audio events) and runs real
-  CLI commands (`uq convert`, `python-parser --json`, `cplusdb shell`,
+  CLI commands (`uq convert`, `cpython --json`, `cplusdb shell`,
   `mu --mock`, `cpip verify`, `tic-tac-toe`).
 
 ```sh
