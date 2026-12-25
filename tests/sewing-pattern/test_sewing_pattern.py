@@ -156,23 +156,40 @@ class SewingGuiTest(unittest.TestCase):
                 'tell application "System Events" to tell (first process whose unix id is '
                 f'{proc.pid}) to set frontmost to true'
             )
-            subprocess.run(["osascript", "-e", script], capture_output=True, text=True)
-            time.sleep(0.3)
-            # G = gust, S = export SVG + JSON
+
+            def activate():
+                # Focus can be stolen while the suite runs under load, so re-activate
+                # before every keystroke.
+                subprocess.run(["osascript", "-e", script], capture_output=True, text=True)
+                time.sleep(0.3)
+
+            activate()
+            # G = gust, S = export SVG + JSON. The app is launched with --warm 60,
+            # so a reload under load can export at exactly step 60; press S again
+            # until the simulator has advanced past the warm-up steps.
             subprocess.run(["osascript", "-e", 'tell application "System Events" to keystroke "g"'],
                            capture_output=True, text=True)
             time.sleep(0.4)
-            subprocess.run(["osascript", "-e", 'tell application "System Events" to keystroke "s"'],
-                           capture_output=True, text=True)
-            ok = False
-            for _ in range(20):
-                time.sleep(0.2)
-                if svg.exists() and js.exists():
-                    ok = True
-                    break
-            self.assertTrue(ok, "pressing S did not export sewing-pattern.svg/.json")
+            data = None
+            exported = False
+            for _ in range(10):
+                for p in (svg, js):
+                    p.unlink(missing_ok=True)
+                activate()
+                subprocess.run(["osascript", "-e", 'tell application "System Events" to keystroke "s"'],
+                               capture_output=True, text=True)
+                for _ in range(20):
+                    time.sleep(0.2)
+                    if svg.exists() and js.exists():
+                        exported = True
+                        break
+                if exported:
+                    data = json.loads(js.read_text())
+                    if data["meta"]["steps"] > 60:
+                        break
+                time.sleep(0.5)
+            self.assertTrue(exported, "pressing S did not export sewing-pattern.svg/.json")
             self.assertIn("<svg", svg.read_text()[:500])
-            data = json.loads(js.read_text())
             self.assertGreater(data["meta"]["steps"], 60)
             self.assertEqual(len(data["particles"]), 384)
             self.assertIsNone(proc.poll(), "sewing-pattern exited early")

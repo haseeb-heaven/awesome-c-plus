@@ -7,7 +7,7 @@ pointers, arenas, `drop()` cleanup), then proving the port behaves identically.
 | Piece | File | What it does |
 | --- | --- | --- |
 | Porting skill | [`SKILL.md`](SKILL.md) | The instructions an LLM follows: workflow, type/idiom map, per-language recipes, C+ 0.3.3-alpha compiler quirks, definition of done |
-| Checker CLI | `src/main.cp` → `bin/cplus-anything` | Deterministic scanner (45 rules) that finds porting hazards and emits a **C+ port checklist** in Markdown, plain text or JSON |
+| Checker CLI | `src/main.cp` → `bin/cplus-anything` | Deterministic scanner (44 rules) that finds porting hazards and emits a **C+ port checklist** in Markdown, plain text or JSON |
 | Differential harness | `scripts/difftest.py` | Runs the original Python function and the compiled C+ port on the same cases and compares outputs |
 | Worked example | `examples/slugify/` | `slugify.py` → `slugify.cp` (`class` + `drop()`, `Slice` views) with 16 diff-tested cases |
 | Sample input | `examples/sample_original.py` + `examples/sample_checklist.md` | A realistic Python helper and the checklist the checker generates for it |
@@ -54,7 +54,7 @@ cplus-anything version | help
 ```sh
 bin/cplus-anything scan examples/sample_original.py            # markdown checklist (excerpts in examples/sample_checklist.md)
 bin/cplus-anything scan --format json --fail-on high src/*.py  # CI gate: exit 1 on any high finding
-bin/cplus-anything rules --format markdown                     # all 45 rules + C+ guidance
+bin/cplus-anything rules --format markdown                     # all 44 rules + C+ guidance
 ```
 
 Each finding carries a rule id, severity, line number, the matched line, and
