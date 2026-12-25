@@ -22,6 +22,9 @@
 #include <ctype.h>
 #include <errno.h>
 #include <regex.h>
+#include <dirent.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 static const struct Rule RULES[] = {
     /* ---- Python ---- */
@@ -249,10 +252,9 @@ int parse_format(const char *s) {
 /* ------------------------------------------------------------- data model */
 
 static char *dup_n(const char *s, size_t n) {
-    char *p = (char *)malloc(n + 2);
+    char *p = (char *)calloc(n + 1, 1);
     if (!p) return nullptr;
-    memcpy(p, s, n);
-    p[n] = 0;
+    if (n > 0) memcpy(p, s, n);
     return p;
 }
 
@@ -502,6 +504,488 @@ void emit_rules(int format) {
     }
 }
 
+/* --------------------------------------------- analyze / plan (blood-anything parity) */
+
+#define CA_MAX_FUNCS 2048
+
+typedef struct {
+    char file[512];
+    int line;
+    char name[128];
+    char lang[16];
+    char cls[16];
+    char reason[128];
+} CaFunc;
+
+static CaFunc g_funcs[CA_MAX_FUNCS];
+static int g_nfuncs = 0;
+
+static int ca_ext_is(const char *path, const char *ext) {
+    size_t pl = strlen(path), el = strlen(ext);
+    if (pl <= el) return 0;
+    return strcmp(path + pl - el, ext) == 0;
+}
+
+static const char *ca_lang_name(const char *path) {
+    if (ca_ext_is(path, ".py")) return "python";
+    if (ca_ext_is(path, ".js") || ca_ext_is(path, ".mjs")) return "js";
+    if (ca_ext_is(path, ".ts") || ca_ext_is(path, ".tsx")) return "ts";
+    if (ca_ext_is(path, ".rb")) return "ruby";
+    if (ca_ext_is(path, ".go")) return "go";
+    if (ca_ext_is(path, ".rs")) return "rust";
+    if (ca_ext_is(path, ".c") || ca_ext_is(path, ".h")) return "c";
+    return "";
+}
+
+static int ca_is_ident(int ch) {
+    return isalnum(ch) || ch == '_';
+}
+
+/* Copy the function name that starts at p (skipping spaces) into out. */
+static int ca_take_name(const char *p, char *out, size_t cap) {
+    while (*p == ' ' || *p == '\t') p++;
+    size_t n = 0;
+    while (*p && (ca_is_ident((unsigned char)*p) || *p == '$')) {
+        if (n + 1 < cap) out[n++] = *p;
+        p++;
+    }
+    out[n] = '\0';
+    return n > 0;
+}
+
+static int ca_starts(const char *s, const char *prefix) {
+    while (*prefix) {
+        if (*s != *prefix) return 0;
+        s++;
+        prefix++;
+    }
+    return 1;
+}
+
+/* Detect a top-level function definition line. Returns 1 and fills name. */
+static int ca_def_on_line(const char *lang, const char *line, char *name, size_t cap) {
+    const char *p = line;
+    if (lang[0] == 'p') { /* python */
+        p = line;
+        if (ca_starts(p, "async def ")) return ca_take_name(p + 10, name, cap);
+        if (ca_starts(p, "def ")) return ca_take_name(p + 4, name, cap);
+        return 0;
+    }
+    if (strcmp(lang, "js") == 0 || strcmp(lang, "ts") == 0) {
+        const char *q = strstr(line, "function ");
+        if (q != NULL) return ca_take_name(q + 9, name, cap);
+        q = strstr(line, "= (");
+        if (q == NULL) q = strstr(line, "= async (");
+        if (q != NULL) {
+            /* name is the identifier before '=' */
+            const char *e = q;
+            while (e > line && (e[-1] == ' ' || e[-1] == '\t')) e--;
+            const char *b = e;
+            while (b > line && ca_is_ident((unsigned char)b[-1])) b--;
+            if (e > b) {
+                size_t n = (size_t)(e - b);
+                if (n >= cap) n = cap - 1;
+                memcpy(name, b, n);
+                name[n] = '\0';
+                return 1;
+            }
+        }
+        return 0;
+    }
+    if (strcmp(lang, "ruby") == 0) {
+        if (ca_starts(line, "def ")) return ca_take_name(line + 4, name, cap);
+        return 0;
+    }
+    if (strcmp(lang, "go") == 0) {
+        if (ca_starts(line, "func ")) {
+            p = line + 5;
+            if (*p == '(') {
+                const char *close = strchr(p, ')');
+                if (close != NULL) p = close + 1;
+            }
+            return ca_take_name(p, name, cap);
+        }
+        return 0;
+    }
+    if (strcmp(lang, "rust") == 0) {
+        const char *q = strstr(line, "fn ");
+        if (q != NULL && (q == line || q[-1] == ' ')) return ca_take_name(q + 3, name, cap);
+        return 0;
+    }
+    if (strcmp(lang, "c") == 0) {
+        if (line[0] == ' ' || line[0] == '\t' || line[0] == '#' || line[0] == '/' || line[0] == '*' || line[0] == '}') return 0;
+        const char *op = strchr(line, '(');
+        if (op == NULL) return 0;
+        const char *e = op;
+        while (e > line && (e[-1] == ' ' || e[-1] == '\t')) e--;
+        const char *b = e;
+        while (b > line && ca_is_ident((unsigned char)b[-1])) b--;
+        if (e == b) return 0;
+        size_t n = (size_t)(e - b);
+        if (n >= cap) n = cap - 1;
+        memcpy(name, b, n);
+        name[n] = '\0';
+        if (strcmp(name, "if") == 0 || strcmp(name, "for") == 0 || strcmp(name, "while") == 0 ||
+            strcmp(name, "switch") == 0 || strcmp(name, "return") == 0 || strcmp(name, "sizeof") == 0)
+            return 0;
+        return 1;
+    }
+    return 0;
+}
+
+static int ca_body_has(const char *body, const char *needle) {
+    return strstr(body, needle) != NULL;
+}
+
+static void ca_add_func(const char *path, const char *lang, int line, const char *name, const char *cls, const char *reason) {
+    if (g_nfuncs >= CA_MAX_FUNCS) return;
+    CaFunc *f = &g_funcs[g_nfuncs++];
+    snprintf(f->file, sizeof f->file, "%s", path);
+    snprintf(f->lang, sizeof f->lang, "%s", lang);
+    f->line = line;
+    snprintf(f->name, sizeof f->name, "%s", name);
+    snprintf(f->cls, sizeof f->cls, "%s", cls);
+    snprintf(f->reason, sizeof f->reason, "%s", reason);
+}
+
+static void ca_analyze_file(const char *path) {
+    const char *lang = ca_lang_name(path);
+    if (lang[0] == '\0') return;
+    FILE *f = fopen(path, "r");
+    if (f == NULL) return;
+    char **lines = (char **)calloc(4000, sizeof(char *));
+    int nlines = 0;
+    if (lines == NULL) {
+        fclose(f);
+        return;
+    }
+    char buf[4096];
+    while (nlines < 4000 && fgets(buf, sizeof buf, f) != NULL) {
+        size_t bl = strlen(buf);
+        char *copy = (char *)malloc(bl + 1);
+        if (copy == NULL) break;
+        memcpy(copy, buf, bl + 1);
+        lines[nlines++] = copy;
+    }
+    fclose(f);
+    for (int i = 0; i < nlines; i++) {
+        char name[128];
+        if (!ca_def_on_line(lang, lines[i], name, sizeof name)) continue;
+        /* collect the body for classification */
+        char body[8192];
+        body[0] = '\0';
+        int end = i + 1;
+        if (strcmp(lang, "python") == 0) {
+            while (end < nlines) {
+                const char *ln = lines[end];
+                if (ln[0] != ' ' && ln[0] != '\t' && ln[0] != '\n' && ln[0] != '\r' && ln[0] != '#' && ln[0] != '\0') break;
+                if (strlen(body) + strlen(ln) + 2 < sizeof body) strcat(body, ln);
+                end++;
+            }
+        } else {
+            int depth = 0;
+            int started = 0;
+            for (int k = i; k < nlines && k < i + 400; k++) {
+                const char *ln = lines[k];
+                for (const char *c = ln; *c; c++) {
+                    if (*c == '{') { depth++; started = 1; }
+                    else if (*c == '}') depth--;
+                }
+                if (strlen(body) + strlen(ln) + 2 < sizeof body) strcat(body, ln);
+                if (started && depth <= 0) { end = k + 1; break; }
+                if (!started && strchr(ln, ':') != NULL && k > i) { end = k + 1; break; }
+                if (k == i + 399) end = k + 1;
+            }
+        }
+        const char *cls = "automatic";
+        const char *why = "no dynamic or IO features in the body";
+        if (strcmp(lang, "python") == 0) {
+            int manual = 0;
+            const char *markers[] = {"eval(", "exec(", "compile(", "__import__", "open(", "subprocess", "os.system",
+                                     "socket", "requests", "threading", "multiprocessing", "asyncio", "yield ", "global ",
+                                     "nonlocal ", "getattr(", "setattr(", "globals(", "locals(", "importlib", "pickle",
+                                     "ctypes", "*args", "**kwargs", NULL};
+            for (int mi = 0; markers[mi] != NULL; mi++) {
+                if (ca_body_has(body, markers[mi])) {
+                    manual = 1;
+                    why = markers[mi];
+                    break;
+                }
+            }
+            if (manual) {
+                cls = "manual";
+            } else {
+                /* typed signature: every parameter annotated and a return annotation */
+                const char *open = strchr(lines[i], '(');
+                const char *close = open != NULL ? strchr(open, ')') : NULL;
+                int typed = 1;
+                if (open == NULL || close == NULL) {
+                    typed = 0;
+                } else {
+                    char params[512];
+                    size_t pn = (size_t)(close - open - 1);
+                    if (pn >= sizeof params) pn = sizeof params - 1;
+                    memcpy(params, open + 1, pn);
+                    params[pn] = '\0';
+                    const char *pp = params;
+                    while (*pp) {
+                        while (*pp == ' ' || *pp == ',') pp++;
+                        if (*pp == '\0') break;
+                        const char *comma = strchr(pp, ',');
+                        size_t seg = comma != NULL ? (size_t)(comma - pp) : strlen(pp);
+                        char one[128];
+                        if (seg >= sizeof one) seg = sizeof one - 1;
+                        memcpy(one, pp, seg);
+                        one[seg] = '\0';
+                        if (strchr(one, ':') == NULL && strcmp(one, "self") != 0 && strcmp(one, "cls") != 0) typed = 0;
+                        pp += seg;
+                        if (comma != NULL) pp++;
+                    }
+                    if (strchr(close, ':') == NULL) typed = 0;
+                }
+                if (!typed) {
+                    cls = "needs_types";
+                    why = "add parameter and return type annotations";
+                }
+            }
+        } else if (strcmp(lang, "js") == 0) {
+            cls = "needs_types";
+            why = "JavaScript parameters are untyped; supply a signature";
+        } else {
+            /* other typed languages: mark anything with dynamic/IO markers manual */
+            const char *markers[] = {"eval", "exec", "unsafe", "any ", "interface{}", "dynamic", "reflect", NULL};
+            for (int mi = 0; markers[mi] != NULL; mi++) {
+                if (ca_body_has(body, markers[mi])) {
+                    cls = "manual";
+                    why = markers[mi];
+                    break;
+                }
+            }
+        }
+        ca_add_func(path, lang, i + 1, name, cls, why);
+        (void)end;
+    }
+    for (int i = 0; i < nlines; i++) free(lines[i]);
+    free(lines);
+}
+
+static void ca_walk(const char *path, int depth) {
+    if (depth > 8) return;
+    struct stat stt;
+    if (stat(path, &stt) != 0) return;
+    if (S_ISREG(stt.st_mode)) {
+        ca_analyze_file(path);
+        return;
+    }
+    if (!S_ISDIR(stt.st_mode)) return;
+    DIR *d = opendir(path);
+    if (d == NULL) return;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (e->d_name[0] == '.') continue;
+        if (strcmp(e->d_name, "node_modules") == 0 || strcmp(e->d_name, "target") == 0 || strcmp(e->d_name, "build") == 0) continue;
+        char child[1024];
+        if (snprintf(child, sizeof child, "%s/%s", path, e->d_name) >= (int)sizeof child) continue;
+        ca_walk(child, depth + 1);
+    }
+    closedir(d);
+}
+
+static int ca_cmd_analyze_or_plan(int argc, char **argv, int plan) {
+    int json = 0;
+    const char *root = ".";
+    const char *only_fn = "";
+    for (int i = 2; i < argc; i++) {
+        const char *a = argv[i];
+        if (strcmp(a, "--json") == 0) json = 1;
+        else if (strcmp(a, "--format") == 0 && i + 1 < argc) {
+            const char *v = argv[++i];
+            if (strcmp(v, "json") == 0) json = 1;
+            else if (strcmp(v, "markdown") != 0 && strcmp(v, "text") != 0) {
+                fprintf(stderr, "%s: unknown format '%s'\n", plan ? "plan" : "analyze", v);
+                return 2;
+            }
+        } else if (strcmp(a, "--function") == 0 && i + 1 < argc) {
+            only_fn = argv[++i];
+        } else if (a[0] == '-' && a[1] != 0) {
+            fprintf(stderr, "%s: unknown option '%s'\n", plan ? "plan" : "analyze", a);
+            return 2;
+        } else {
+            root = a;
+        }
+    }
+    g_nfuncs = 0;
+    ca_walk(root, 0);
+    int n_auto = 0, n_types = 0, n_manual = 0;
+    for (int i = 0; i < g_nfuncs; i++) {
+        if (strcmp(g_funcs[i].cls, "automatic") == 0) n_auto++;
+        else if (strcmp(g_funcs[i].cls, "needs_types") == 0) n_types++;
+        else n_manual++;
+    }
+    if (!plan) {
+        if (json) {
+            putchar('[');
+            int emitted = 0;
+            for (int i = 0; i < g_nfuncs; i++) {
+                if (only_fn[0] && strcmp(g_funcs[i].name, only_fn) != 0) continue;
+                if (emitted++) putchar(',');
+                printf("{\"file\":");
+                json_out_string(g_funcs[i].file);
+                printf(",\"line\":%d,\"name\":", g_funcs[i].line);
+                json_out_string(g_funcs[i].name);
+                printf(",\"language\":");
+                json_out_string(g_funcs[i].lang);
+                putchar('}');
+            }
+            printf("]\n");
+        } else {
+            for (int i = 0; i < g_nfuncs; i++) {
+                if (only_fn[0] && strcmp(g_funcs[i].name, only_fn) != 0) continue;
+                printf("%s:%d\t%s\t%s\n", g_funcs[i].file, g_funcs[i].line, g_funcs[i].lang, g_funcs[i].name);
+            }
+            fprintf(stderr, "(%d top-level function(s))\n", g_nfuncs);
+        }
+        return 0;
+    }
+    /* plan: classify automatic / needs_types / manual */
+    if (json) {
+        fputs("{\"functions\":[", stdout);
+        int emitted = 0;
+        for (int i = 0; i < g_nfuncs; i++) {
+            if (only_fn[0] && strcmp(g_funcs[i].name, only_fn) != 0) continue;
+            if (emitted++) putchar(',');
+            printf("{\"file\":");
+            json_out_string(g_funcs[i].file);
+            printf(",\"line\":%d,\"name\":", g_funcs[i].line);
+            json_out_string(g_funcs[i].name);
+            printf(",\"language\":");
+            json_out_string(g_funcs[i].lang);
+            printf(",\"class\":");
+            json_out_string(g_funcs[i].cls);
+            printf(",\"reason\":");
+            json_out_string(g_funcs[i].reason);
+            putchar('}');
+        }
+        printf("],\"counts\":{\"automatic\":%d,\"needs_types\":%d,\"manual\":%d}}\n", n_auto, n_types, n_manual);
+        return 0;
+    }
+    printf("# cplus-anything plan — %s\n\n", root);
+    printf("%d function(s): **%d automatic**, **%d needs_types**, **%d manual**\n\n", g_nfuncs, n_auto, n_types, n_manual);
+    printf("| Function | Location | Language | Class | Why |\n| --- | --- | --- | --- | --- |\n");
+    for (int i = 0; i < g_nfuncs; i++) {
+        if (only_fn[0] && strcmp(g_funcs[i].name, only_fn) != 0) continue;
+        printf("| `%s` | `%s:%d` | %s | **%s** | %s |\n", g_funcs[i].name, g_funcs[i].file, g_funcs[i].line,
+               g_funcs[i].lang, g_funcs[i].cls, g_funcs[i].reason);
+    }
+    return 0;
+}
+
+static int ca_cmd_doctor(void) {
+    int ok = 0;
+    printf("cplus-anything doctor\n");
+    printf("  compiler   : ");
+    FILE *p = popen("c+ --version 2>/dev/null || \"$HOME/.capy/work/cplus-sdk/bin/c+\" --version 2>/dev/null", "r");
+    char line[256];
+    line[0] = '\0';
+    if (p != NULL) {
+        if (fgets(line, sizeof line, p) != NULL) {
+            size_t n = strlen(line);
+            while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = '\0';
+        }
+        pclose(p);
+    }
+    if (line[0]) {
+        printf("found (%s)\n", line);
+        ok++;
+    } else {
+        printf("missing — install the C+ SDK to compile ports\n");
+    }
+    printf("  clang      : %s\n", system("command -v clang >/dev/null 2>&1") == 0 ? "found" : "missing");
+    printf("  python3    : %s\n", system("command -v python3 >/dev/null 2>&1") == 0 ? "found" : "missing");
+    printf("  skill      : SKILL.md %s\n", access("SKILL.md", R_OK) == 0 ? "found in cwd" : "not in cwd (use `cplus-anything guide`)");
+    return ok > 0 ? 0 : 1;
+}
+
+static int ca_cmd_guide(int argc, char **argv) {
+    const char *topic = "workflow";
+    for (int i = 2; i < argc; i++) {
+        if (strcmp(argv[i], "--json") == 0) {
+            printf("{\"topics\":[\"workflow\",\"semantics\",\"verification\",\"delivery\"]}\n");
+            return 0;
+        }
+        if (argv[i][0] != '-') topic = argv[i];
+    }
+    if (strcmp(topic, "semantics") == 0) {
+        printf("# Semantics mapping\n\n- Python int -> i64 (watch big integers), float -> f64\n- dict -> typed struct or Map\n- str -> Slice / string view; copy only when owning\n- list -> vector<T> or slice<T>\n- exceptions -> error return values checked at the call site\n- None -> optional<T>\n- classes -> class with drop()\n");
+        return 0;
+    }
+    if (strcmp(topic, "verification") == 0) {
+        printf("# Verification\n\n1. Record inputs and outputs from the original.\n2. Compile the C+ port with `c+ build`.\n3. Run scripts/difftest.py over the recorded cases and require byte-identical output.\n4. Add edge cases: empty input, unicode, bounds, error paths.\n");
+        return 0;
+    }
+    if (strcmp(topic, "delivery") == 0) {
+        printf("# Delivery\n\n- Keep one function per port with a typed signature.\n- Ship the original, the port and the case file together.\n- Replace callers only after the diff harness passes.\n- Delete the old code path once no caller uses it.\n");
+        return 0;
+    }
+    printf("# Workflow\n\n1. `cplus-anything plan <root>` lists functions as automatic, needs_types or manual.\n2. `cplus-anything scan <file>` gives the C+ checklist of hazards to remove.\n3. Write the port in Modern C+ using slices, arenas and class drop().\n4. `python3 scripts/difftest.py` proves the port matches the original.\n5. `cplus-anything verify` checks the compiler and runtimes.\n");
+    return 0;
+}
+
+static int ca_cmd_selftest(void) {
+    int pass = 0, total = 0;
+    /* analyze a tiny inline python source written to a temp file */
+    const char *tmp = "/tmp/cplus_anything_selftest.py";
+    FILE *f = fopen(tmp, "w");
+    if (f == NULL) return 1;
+    fputs("def add(a: int, b: int) -> int:\n    return a + b\n\ndef dyn(x):\n    return eval(x)\n\ndef untyped(a, b):\n    return a * b\n", f);
+    fclose(f);
+    g_nfuncs = 0;
+    ca_analyze_file(tmp);
+    total++;
+    if (g_nfuncs == 3) pass++; else printf("FAIL: expected 3 functions, got %d\n", g_nfuncs);
+    total++;
+    if (g_nfuncs == 3 && strcmp(g_funcs[0].cls, "automatic") == 0) pass++; else printf("FAIL: add() should be automatic\n");
+    total++;
+    if (g_nfuncs == 3 && strcmp(g_funcs[1].cls, "manual") == 0) pass++; else printf("FAIL: dyn() should be manual\n");
+    total++;
+    if (g_nfuncs == 3 && strcmp(g_funcs[2].cls, "needs_types") == 0) pass++; else printf("FAIL: untyped() should need types\n");
+    total++;
+    if (g_nfuncs == 3 && strcmp(g_funcs[0].name, "add") == 0 && g_funcs[0].line == 1) pass++; else printf("FAIL: add() name/line\n");
+    remove(tmp);
+    printf("cplus-anything selftest: %d/%d checks\n", pass, total);
+    if (pass == total) {
+        printf("SELFTEST PASS %d/%d\n", pass, total);
+        return 0;
+    }
+    printf("SELFTEST FAIL %d/%d\n", pass, total);
+    return 1;
+}
+
+static int ca_cmd_worth_it(int argc, char **argv) {
+    if (argc < 3) {
+        fprintf(stderr, "usage: cplus-anything worth-it <script.py>\n");
+        return 2;
+    }
+    char cmd[2048];
+    snprintf(cmd, sizeof cmd, "python3 -m cProfile -s cumtime \"%s\" 2>/dev/null | head -25", argv[2]);
+    printf("# worth-it — profile of %s\n\n", argv[2]);
+    FILE *p = popen(cmd, "r");
+    if (p == NULL) return 1;
+    char line[512];
+    int any = 0;
+    while (fgets(line, sizeof line, p) != NULL) {
+        fputs(line, stdout);
+        any = 1;
+    }
+    pclose(p);
+    if (!any) {
+        fprintf(stderr, "worth-it: could not profile %s\n", argv[2]);
+        return 1;
+    }
+    printf("\nPort the function with the largest cumtime first; the speedup ceiling is the share of the run it and its callees take.\n");
+    return 0;
+}
+
 static void print_help(FILE *f) {
     fprintf(f,
         "cplus-anything " CA_VERSION " — deterministic C+ porting checker & checklist generator\n"
@@ -509,6 +993,12 @@ static void print_help(FILE *f) {
         "usage:\n"
         "  cplus-anything scan [options] <file>...   scan sources and emit a C+ port checklist\n"
         "  cplus-anything rules [--format ...]       list every detection rule and its C+ guidance\n"
+        "  cplus-anything analyze [root] [--json]    list top-level functions without executing code\n"
+        "  cplus-anything plan [root] [--json]       classify automatic / needs_types / manual ports\n"
+        "  cplus-anything guide [topic]              workflow, semantics, verification, delivery\n"
+        "  cplus-anything doctor                     check the C+ compiler and runtimes\n"
+        "  cplus-anything selftest                   verify the planner on planted cases\n"
+        "  cplus-anything worth-it <script.py>       profile a Python workload (cProfile)\n"
         "  cplus-anything version | help\n"
         "\n"
         "scan options:\n"
@@ -542,6 +1032,12 @@ int main(int argc, char **argv) {
     int min_sev = SEV_LOW;
     int fail_on = SEV_HIGH;
 
+    if (strcmp(cmd, "analyze") == 0) return ca_cmd_analyze_or_plan(argc, argv, 0);
+    if (strcmp(cmd, "plan") == 0) return ca_cmd_analyze_or_plan(argc, argv, 1);
+    if (strcmp(cmd, "guide") == 0) return ca_cmd_guide(argc, argv);
+    if (strcmp(cmd, "doctor") == 0) return ca_cmd_doctor();
+    if (strcmp(cmd, "selftest") == 0) return ca_cmd_selftest();
+    if (strcmp(cmd, "worth-it") == 0) return ca_cmd_worth_it(argc, argv);
     if (strcmp(cmd, "rules") == 0) {
         for (int i = 2; i < argc; i++) {
             if (strcmp(argv[i], "--format") == 0 && i + 1 < argc) {

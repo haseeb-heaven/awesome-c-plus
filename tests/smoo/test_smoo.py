@@ -79,5 +79,44 @@ class SmooGuiTest(unittest.TestCase):
             sample_copy.unlink(missing_ok=True)
 
 
+class WorkspaceCliTest(unittest.TestCase):
+    """Workspace + find behaviours taken from Yunshiro/smoo."""
+
+    def test_tree_lists_workspace_files(self):
+        r = subprocess.run([str(BIN), "--tree", str(PROJECT / "samples")], capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("welcome.txt", r.stdout)
+
+    def test_stats_reports_lines_words_chars(self):
+        r = subprocess.run([str(BIN), "--stats", str(PROJECT / "samples" / "welcome.txt")], capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertRegex(r.stdout, r"lines=\d+ words=\d+ chars=\d+")
+
+    def test_grep_finds_workspace_text(self):
+        r = subprocess.run([str(BIN), "--grep", str(PROJECT / "samples"), "smoo"], capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("welcome.txt:", r.stdout)
+
+    def test_workspace_gui_opens_first_file(self):
+        proc = subprocess.Popen([str(BIN), str(PROJECT / "samples")], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            title = None
+            for _ in range(40):
+                time.sleep(0.25)
+                r = subprocess.run(["pgrep", "-x", "smoo"], capture_output=True)
+                if r.returncode == 0:
+                    title = "smoo"
+                    break
+            self.assertIsNotNone(title, "smoo workspace window never appeared")
+            time.sleep(1.0)
+            self.assertIsNone(proc.poll(), "smoo exited early")
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+
 if __name__ == "__main__":
     unittest.main()

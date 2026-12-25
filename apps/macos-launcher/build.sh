@@ -9,11 +9,19 @@ if [ -x "$SDK/bin/c+" ]; then
 fi
 CPLUS="${CPLUS:-c+}"
 
-mkdir -p "$HERE/bin"
+mkdir -p "$HERE/bin" "$HERE/obj"
+
+if [ "$(uname -s)" = "Darwin" ]; then
+  clang -c -fobjc-arc -O2 -mmacosx-version-min="${MACOSX_DEPLOYMENT_TARGET:-13.0}" -Wall -Wextra \
+    "$HERE/src/mac_shim.m" -o "$HERE/obj/mac_shim.o"
+  SHIM_LINK=("$HERE/obj/mac_shim.o" -framework Cocoa -framework ApplicationServices -framework Foundation)
+else
+  SHIM_LINK=()
+fi
 
 "$CPLUS" build "$HERE/src/launcher_core.cp" --release --sanitize=none \
   -I"$SDK" -I/opt/homebrew/include -o "$HERE/bin/macos-launcher" -- \
-  -L/opt/homebrew/lib -Wl,-rpath,/opt/homebrew/lib -lSDL3 -Wno-unused-command-line-argument
+  "${SHIM_LINK[@]}" -L/opt/homebrew/lib -Wl,-rpath,/opt/homebrew/lib -lSDL3 -Wno-unused-command-line-argument
 
 case "$(uname -s)-$(uname -m)" in
   Darwin-arm64)

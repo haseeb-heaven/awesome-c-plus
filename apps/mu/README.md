@@ -73,6 +73,27 @@ Options (`mu --help` has the full list):
 | `--quiet` | | | suppress the `[mu] N chunks · ttft …` stats line |
 | `--timeout <sec>` | | `120` | curl transport timeout |
 
+### Harness parity (mu-harness flags)
+
+Modelled on mameli/mu-harness (the Rust original): `--pipe` is a hermetic
+one-shot (`--no-tools --no-session --no-config`) that reads the prompt from
+`-p` or from stdin and writes only the reply to stdout; `--jsonl` emits
+`{"type":"meta"}`, `{"type":"delta","text":...}` and `{"type":"done",...}`
+events; `--session <id>` / `-c` append to `~/.config/mu-harness/sessions/<id>.jsonl`
+(override the folder with `MU_SESSION_DIR`) with `meta` and `message`
+records and replay earlier messages as context; `--reasoning` or a
+`provider/model:high` suffix sends `reasoning_effort`; `--temperature`,
+`--json-schema`, `--append-system-prompt` / `--system-prompt` (with `@file`),
+`--retries` (transient HTTP 429/5xx and network errors) and `--max-turns`
+round out the flag set.
+
+```sh
+cat transcript.txt | mu --pipe -p "Clean up punctuation"   # only the reply on stdout
+mu --jsonl -p "hello"                                       # structured events
+mu --session notes -p "first" ; mu -c -p "follow-up"        # append-only session log
+mu -p "hi" --model gpt-4o:high --temperature 0.2 --retries 2
+```
+
 ### Transports
 
 - `http://…` — **raw POSIX sockets**: sends the request, decodes chunked or

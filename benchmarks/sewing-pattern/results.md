@@ -6,18 +6,18 @@ Run with `python3 benchmarks/sewing-pattern/bench.py`.
 
 | Metric | Value |
 | --- | --- |
-| Release binary size (`bin/sewing-pattern`) | 96,896 bytes |
-| 20,000-step `--bench` wall time | 4,406.96 ms |
-| Per-step time | 220.35 µs |
-| Throughput | 4,538 steps/s (~86× realtime at 60 Hz) |
+| Release binary size (`bin/sewing-pattern`) | 103,608 bytes |
+| 20,000-step `--bench` wall time | 7,213.80 ms |
+| Per-step time | 360.69 µs |
+| Throughput | 2,772 steps/s (~46× realtime at 60 Hz) |
 | Settled max stretch ratio | 1.1201 |
 | Settled average stretch deviation | 0.0062 |
 | `--selftest` (10 checks, ~2,000 sim steps, 2 exports) | 450 ms |
 | SVG export (120 steps) | 12,340 bytes |
 | JSON export (120 steps) | 53,881 bytes |
-| GUI cold start (launch → window visible) | 370.8 ms |
-| RSS while running 60 fps preview | 124,352 KB |
-| CPU while running 60 fps preview | 21.9 % (one core) |
+| GUI cold start (launch → window visible) | 316.7 ms |
+| RSS while running 60 fps preview | 90,896 KB |
+| CPU while running 60 fps preview | 5.6 % |
 
 Raw output:
 

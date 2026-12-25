@@ -519,11 +519,203 @@ static int sew_selftest(void) {
 }
 
 
+/* ---------- pattern pieces (Clothing3D pattern.json compatible) ---------- */
+
+#define SEW_MAX_PIECES 32
+#define SEW_MAX_POINTS 256
+
+typedef struct {
+    float x;
+    float y;
+    int curve;
+} SewPPoint;
+
+typedef struct {
+    char name[64];
+    int closed;
+    int npts;
+    SewPPoint pts[SEW_MAX_POINTS];
+    float perimeter;
+    float area;
+    float minx, miny, maxx, maxy;
+} SewPiece;
+
+static SewPiece g_pieces[SEW_MAX_PIECES];
+static int g_npieces = 0;
+
+static const char *sew_skip_ws(const char *p) {
+    while (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t') p++;
+    return p;
+}
+
+static char sew_pattern_buf[1048576];
+
+static int sew_load_pattern(const char *path) {
+    g_npieces = 0;
+    FILE *f = fopen(path, "r");
+    if (f == NULL) return -1;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    int too_big = (sz <= 0 || sz > 1048575) ? 1 : 0;
+    size_t got = 0;
+    if (!too_big) got = fread(sew_pattern_buf, 1, (size_t)sz, f);
+    fclose(f);
+    if (too_big) return -1;
+    char *buf = sew_pattern_buf;
+    buf[got] = '\0';
+    const char *p = strstr(buf, "\"pieces\"");
+    if (p == NULL) return -1;
+    p = strchr(p, '[');
+    if (p == NULL) return -1;
+    p++;
+    while (*p && g_npieces < SEW_MAX_PIECES) {
+        p = sew_skip_ws(p);
+        if (*p == ']') break;
+        if (*p == ',') { p++; continue; }
+        if (*p != '{') { p++; continue; }
+        /* one piece object: find its closing brace at depth 0 */
+        int depth = 0;
+        const char *start = p;
+        const char *end = p;
+        for (; *end; end++) {
+            if (*end == '{') depth++;
+            else if (*end == '}') {
+                depth--;
+                if (depth == 0) { end++; break; }
+            }
+        }
+        if (end == start) break;
+        SewPiece *pc = &g_pieces[g_npieces];
+        memset(pc, 0, sizeof(*pc));
+        pc->closed = 1;
+        const char *np = strstr(start, "\"name\"");
+        if (np != NULL && np < end) {
+            const char *q1 = strchr(np, '"');
+            if (q1 != NULL && q1 < end) {
+                const char *q2 = strchr(q1 + (q1 == np + 6 ? 0 : 1), '"');
+                /* find the opening quote of the value: the first quote after the colon */
+                const char *colon = strchr(np, ':');
+                if (colon != NULL && colon < end) {
+                    q1 = strchr(colon, '"');
+                    if (q1 != NULL && q1 < end) {
+                        q2 = strchr(q1 + 1, '"');
+                        if (q2 != NULL && q2 < end) {
+                            size_t nl = (size_t)(q2 - q1 - 1);
+                            if (nl >= sizeof pc->name) nl = sizeof pc->name - 1;
+                            memcpy(pc->name, q1 + 1, nl);
+                            pc->name[nl] = '\0';
+                        }
+                    }
+                }
+            }
+        }
+        if (pc->name[0] == '\0') snprintf(pc->name, sizeof pc->name, "piece%d", g_npieces + 1);
+        const char *cp = strstr(start, "\"closed\"");
+        if (cp != NULL && cp < end && strstr(cp, "false") != NULL && strstr(cp, "false") < end) pc->closed = 0;
+        /* points: each {"pos":{"x":..,"y":..},"kind":"..."} */
+        const char *sp = start;
+        while (sp < end && pc->npts < SEW_MAX_POINTS) {
+            const char *pos = strstr(sp, "\"pos\"");
+            if (pos == NULL || pos >= end) break;
+            const char *px = strstr(pos, "\"x\"");
+            const char *py = strstr(pos, "\"y\"");
+            if (px == NULL || py == NULL || px >= end || py >= end) break;
+            float x = (float)strtod(strchr(px, ':') + 1, NULL);
+            float y = (float)strtod(strchr(py, ':') + 1, NULL);
+            int curve = 0;
+            const char *kind = strstr(pos, "\"kind\"");
+            if (kind != NULL && kind < end) {
+                const char *colon = strchr(kind, ':');
+                const char *q1 = colon != NULL ? strchr(colon, '"') : NULL;
+                if (q1 != NULL && q1 < end) {
+                    const char *q2 = strchr(q1 + 1, '"');
+                    if (q2 != NULL && q2 < end && (size_t)(q2 - q1 - 1) >= 5 && strncasecmp(q1 + 1, "Curve", 5) == 0) curve = 1;
+                }
+            }
+            SewPPoint *pt = &pc->pts[pc->npts++];
+            pt->x = x;
+            pt->y = y;
+            pt->curve = curve;
+            sp = py + 2;
+        }
+        /* measurements */
+        int n = pc->npts;
+        if (n > 0) {
+            pc->minx = pc->maxx = pc->pts[0].x;
+            pc->miny = pc->maxy = pc->pts[0].y;
+            for (int i = 0; i < n; i++) {
+                if (pc->pts[i].x < pc->minx) pc->minx = pc->pts[i].x;
+                if (pc->pts[i].x > pc->maxx) pc->maxx = pc->pts[i].x;
+                if (pc->pts[i].y < pc->miny) pc->miny = pc->pts[i].y;
+                if (pc->pts[i].y > pc->maxy) pc->maxy = pc->pts[i].y;
+            }
+            double per = 0.0, area2 = 0.0;
+            int segs = pc->closed ? n : n - 1;
+            for (int i = 0; i < segs; i++) {
+                SewPPoint *a = &pc->pts[i];
+                SewPPoint *b = &pc->pts[(i + 1) % n];
+                double dx = b->x - a->x;
+                double dy = b->y - a->y;
+                per += sqrt(dx * dx + dy * dy);
+                area2 += (double)a->x * b->y - (double)b->x * a->y;
+            }
+            pc->perimeter = (float)per;
+            pc->area = pc->closed ? (float)fabs(area2 / 2.0) : 0.0f;
+        }
+        g_npieces++;
+        p = end;
+    }
+    return g_npieces > 0 ? 0 : -1;
+}
+
+static void sew_pattern_svg(const char *out_path) {
+    FILE *f = fopen(out_path, "w");
+    if (f == NULL) return;
+    float minx = 1e9f, miny = 1e9f, maxx = -1e9f, maxy = -1e9f;
+    for (int i = 0; i < g_npieces; i++) {
+        if (g_pieces[i].minx < minx) minx = g_pieces[i].minx;
+        if (g_pieces[i].miny < miny) miny = g_pieces[i].miny;
+        if (g_pieces[i].maxx > maxx) maxx = g_pieces[i].maxx;
+        if (g_pieces[i].maxy > maxy) maxy = g_pieces[i].maxy;
+    }
+    float w = (maxx - minx) + 40.0f;
+    float h = (maxy - miny) + 40.0f;
+    fprintf(f, "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 %.0f %.0f' width='%.0f' height='%.0f'>\n", w, h, w, h);
+    fprintf(f, "<rect width='100%%' height='100%%' fill='#faf8f3'/>\n");
+    for (int i = 0; i < g_npieces; i++) {
+        SewPiece *pc = &g_pieces[i];
+        fprintf(f, "<g id='%s'><polygon points='", pc->name[0] ? "piece" : "piece");
+        for (int k = 0; k < pc->npts; k++) {
+            fprintf(f, "%.1f,%.1f ", pc->pts[k].x - minx + 20.0f, pc->pts[k].y - miny + 20.0f);
+        }
+        fprintf(f, "' fill='none' stroke='#c0392b' stroke-width='1.5'/>");
+        for (int k = 0; k < pc->npts; k++) {
+            fprintf(f, "<circle cx='%.1f' cy='%.1f' r='%s' fill='%s'/>", pc->pts[k].x - minx + 20.0f,
+                    pc->pts[k].y - miny + 20.0f, pc->pts[k].curve ? "3" : "2.5", pc->pts[k].curve ? "#2980b9" : "#2c3e50");
+        }
+        fprintf(f, "<text x='%.1f' y='%.1f' font-family='sans-serif' font-size='11' fill='#444'>%s</text></g>\n",
+                pc->minx - minx + 20.0f, pc->miny - miny + 14.0f, pc->name);
+    }
+    fprintf(f, "</svg>\n");
+    fclose(f);
+}
+
+static void sew_pattern_print(void) {
+    printf("pieces=%d\n", g_npieces);
+    for (int i = 0; i < g_npieces; i++) {
+        SewPiece *pc = &g_pieces[i];
+        printf("piece %s closed=%d points=%d perimeter=%.1f area=%.1f bounds=%.1f,%.1f,%.1f,%.1f\n",
+               pc->name, pc->closed, pc->npts, pc->perimeter, pc->area, pc->minx, pc->miny, pc->maxx, pc->maxy);
+    }
+}
+
 int sew_run_gui(int cols, int rows, int steps_before_show) {
     (void)cols; (void)rows; (void)steps_before_show;
     cplus_gfx_window g = {0};
     if (!cplus_gfx_open(&g, "sewing-pattern", 980, 660)) return 1;
     int running = 1;
+    int show_pattern = g_npieces > 0 ? 1 : 0;
     struct timespec prev;
     clock_gettime(CLOCK_MONOTONIC, &prev);
     for (int frame = 0; running; frame++) {
@@ -533,6 +725,7 @@ int sew_run_gui(int cols, int rows, int steps_before_show) {
             else if (ev.type == SDL_EVENT_KEY_DOWN) {
                 SDL_Keycode key = ev.key.key;
                 if (key == SDLK_ESCAPE) running = 0;
+                else if (key == SDLK_TAB) show_pattern = !show_pattern;
                 else if (key == SDLK_G) sew_gust(&g_cloth);
                 else if (key == SDLK_SPACE) g_cloth.paused = !g_cloth.paused;
                 else if (key == SDLK_R) sew_reset(&g_cloth);
@@ -553,6 +746,46 @@ int sew_run_gui(int cols, int rows, int steps_before_show) {
         if (dt > 0.1) dt = 0.1;
         sew_advance(&g_cloth, dt);
         cplus_gfx_clear(&g, 27, 31, 42);
+        if (show_pattern && g_npieces > 0) {
+            float pminx = 1e9f, pminy = 1e9f, pmaxx = -1e9f, pmaxy = -1e9f;
+            for (int i = 0; i < g_npieces; i++) {
+                if (g_pieces[i].minx < pminx) pminx = g_pieces[i].minx;
+                if (g_pieces[i].miny < pminy) pminy = g_pieces[i].miny;
+                if (g_pieces[i].maxx > pmaxx) pmaxx = g_pieces[i].maxx;
+                if (g_pieces[i].maxy > pmaxy) pmaxy = g_pieces[i].maxy;
+            }
+            float pw = (pmaxx - pminx) + 80.0f;
+            float ph = (pmaxy - pminy) + 80.0f;
+            float ps = 880.0f / pw;
+            if (ph * ps > 560.0f) ps = 560.0f / ph;
+            int ox = 290;
+            int oy = 0;
+            for (int i = 0; i < g_npieces; i++) {
+                SewPiece *pc = &g_pieces[i];
+                for (int k = 0; k < pc->npts; k++) {
+                    if (!pc->closed && k + 1 >= pc->npts) break;
+                    int a = k;
+                    int b = (k + 1) % pc->npts;
+                    cplus_gfx_line(&g, ox + (int)((pc->pts[a].x - pminx + 40.0f) * ps), oy + (int)((pc->pts[a].y - pminy + 40.0f) * ps),
+                                   ox + (int)((pc->pts[b].x - pminx + 40.0f) * ps), oy + (int)((pc->pts[b].y - pminy + 40.0f) * ps), 240, 170, 96);
+                }
+                for (int k = 0; k < pc->npts; k++) {
+                    cplus_gfx_circle(&g, ox + (int)((pc->pts[k].x - pminx + 40.0f) * ps), oy + (int)((pc->pts[k].y - pminy + 40.0f) * ps),
+                                     4, pc->pts[k].curve ? 90 : 255, pc->pts[k].curve ? 170 : 209, pc->pts[k].curve ? 240 : 102);
+                }
+            }
+            cplus_gfx_color(&g, 235, 232, 224);
+            cplus_gfx_text(&g, 20, 20, "Pattern view (Clothing3D pattern.json)");
+            for (int i = 0; i < g_npieces && i < 12; i++) {
+                char pline[160];
+                snprintf(pline, sizeof pline, "%-14s %d pts  perim %.1f  area %.1f", g_pieces[i].name, g_pieces[i].npts, g_pieces[i].perimeter, g_pieces[i].area);
+                cplus_gfx_text(&g, 20, 44 + i * 16, pline);
+            }
+            cplus_gfx_text(&g, 16, 640, "pattern view  Tab: cloth / pattern  Esc quit");
+            cplus_gfx_present(&g);
+            SDL_Delay(16);
+            continue;
+        }
         const Cloth *c = &g_cloth;
         float scene_w = c->margin * 2.0f + (float)(c->cols - 1) * c->spacing;
         float scene_h = c->floor_y + 40.0f;
@@ -579,7 +812,7 @@ int sew_run_gui(int cols, int rows, int steps_before_show) {
         }
         cplus_gfx_color(&g, 230, 228, 220);
         char info[256];
-        snprintf(info, sizeof(info), "sewing-pattern %dx%d  step %ld  G gust  S export  Space pause  R reset", c->cols, c->rows, c->steps);
+        snprintf(info, sizeof(info), "sewing-pattern %dx%d  step %ld  G gust  S export  Space pause  R reset  Tab pattern", c->cols, c->rows, c->steps);
         cplus_gfx_text(&g, 16, 640, info);
         cplus_gfx_present(&g);
         SDL_Delay(16);
@@ -589,6 +822,7 @@ int sew_run_gui(int cols, int rows, int steps_before_show) {
 }
 
 int main(int argc, char **argv) {
+    int pattern_gui = 0;
     char **args = argv;
     int steps = -1;
     int bench = 0;
@@ -628,6 +862,27 @@ int main(int argc, char **argv) {
         } else if (strcmp(args[i], "--warm") == 0 && i + 1 < argc) {
             warm = atoi(args[i + 1]);
             i++;
+        } else if (strcmp(args[i], "--pattern") == 0 && i + 1 < argc) {
+            if (sew_load_pattern(args[i + 1]) != 0) {
+                fprintf(stderr, "sewing-pattern: cannot read pattern %s\n", args[i + 1]);
+                return 1;
+            }
+            sew_pattern_print();
+            return 0;
+        } else if (strcmp(args[i], "--pattern-svg") == 0 && i + 2 < argc) {
+            if (sew_load_pattern(args[i + 1]) != 0) {
+                fprintf(stderr, "sewing-pattern: cannot read pattern %s\n", args[i + 1]);
+                return 1;
+            }
+            sew_pattern_svg(args[i + 2]);
+            printf("wrote %s (%d pieces)\n", args[i + 2], g_npieces);
+            return 0;
+        } else if (strcmp(args[i], "--pattern-gui") == 0 && i + 1 < argc) {
+            if (sew_load_pattern(args[i + 1]) != 0) {
+                fprintf(stderr, "sewing-pattern: cannot read pattern %s\n", args[i + 1]);
+                return 1;
+            }
+            pattern_gui = 1;
         } else if (strcmp(args[i], "--version") == 0) {
             printf("sewing-pattern 1.0.0 (C+ cloth solver)\n");
             return 0;
@@ -638,6 +893,9 @@ int main(int argc, char **argv) {
             printf("       sewing-pattern --export-svg <file>  write the pattern mesh as SVG\n");
             printf("       sewing-pattern --export-json <file> write particles/constraints as JSON\n");
             printf("       sewing-pattern --cols C --rows R --iterations I\n");
+            printf("       sewing-pattern --pattern <file.json>  read a Clothing3D pattern: per-piece perimeter/area/bounds\n");
+            printf("       sewing-pattern --pattern-svg <file.json> <out.svg>  render pattern pieces\n");
+            printf("       sewing-pattern --pattern-gui <file.json>  open the pattern view (Tab toggles the cloth)\n");
             printf("       sewing-pattern --selftest           headless physics/export checks\n");
             printf("       sewing-pattern --version\n");
             return 0;

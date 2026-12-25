@@ -23,6 +23,35 @@ permissions  windows  screenshot  move  click  type  key  scroll  clipboard  act
   permission returns a dedicated exit code (4 / 3) with instructions and a
   `permissions --request` prompt trigger, instead of a silent no-op.
 
+## Agent tool surface (blood-computer-use parity)
+
+Modelled on robzilla1738/blood-computer-use's six tools and the same command
+surface, on top of the accessibility (AX) tree of any window:
+
+| Command | What it does |
+| --- | --- |
+| `tools [--mode read\|ask\|full]` | print the tool JSON (`guide` + `tools` with JSON schemas and annotations) |
+| `view [--window W] [--find WORD] [--read] [--json] [--depth N]` | accessibility outline of a window with refs (`- button "7" [ref=e14]`) |
+| `act <steps-json> [--window W]` | run steps: `click`, `double_click`, `right_click`, `type`, `press`, `scroll`, `wait`, `menu`, `window` — by `ref`, by `role`+`name`, or by `at: [x, y]` |
+| `look <file.png> [--window W\|screen]` | capture a window or the screen |
+| `open <app> [files ...]` | open an app (optionally with files or URLs) |
+| `script [--language applescript\|javascript] <code>` | run AppleScript / JXA through `osascript` |
+| `call <tool> [json] [--mode M] [--picture f]` | run one tool and print what it says |
+| `run [--mode M]` | read `{"tool": ..., "given": {...}}` JSONL lines on stdin, answer with `{"text": ..., "refused": false}` JSONL |
+| `mcp [--mode M]` | serve `initialize` / `tools/list` / `tools/call` over MCP on stdio |
+
+```sh
+macos-computer-use windows
+macos-computer-use view --window Calculator
+macos-computer-use act '{"window":"Calculator","steps":[{"do":"click","name":"7"},{"do":"click","name":"Multiply"},{"do":"click","name":"6"},{"do":"click","name":"Equals"}]}'
+macos-computer-use call script '{"code":"return 6 * 7"}'
+macos-computer-use mcp --mode full
+```
+
+Modes: `read` looks and never acts (mutating tools are refused with
+`mode read: ...`), `ask` (default) and `full` allow the tools; the original's
+confirmation dialog is not reproduced in the CLI.
+
 ## Build (macOS only)
 
 ```sh
