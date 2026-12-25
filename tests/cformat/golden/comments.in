@@ -1,0 +1,12 @@
+// leading comment
+int alpha=1; // first
+long long beta=2; // second
+/* inline */ int gamma=3;
+void f(void){
+/* multi
+ * line
+ * comment
+ */
+int x=0; // set
+x=x+1; // bump
+}
