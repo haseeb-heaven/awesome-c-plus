@@ -136,12 +136,11 @@ WASM smoke suite in `tests/wasm/`).
 
 ## Run in the browser (WASM)
 
-`web/index.html` is a self-contained showcase page: **7 games** render to a
-canvas (doom-cplus, last-drop, formula-cplus, snake, maze-3d, retro-maze-3d,
-pacman) with keyboard, swipe and on-screen D-pad input plus WebAudio tones,
-and **6 CLI
-tools** run behind a small terminal (uq, python-parser, cplusdb, mu --mock,
-cpip, tic-tac-toe). Every `.wasm` under `web/wasm/` is compiled from the same
+`web/index.html` is a self-contained showcase page: **6 games** render to a
+canvas (last-drop, formula-cplus, snake, maze-3d, retro-maze-3d, pacman)
+with keyboard, swipe and on-screen D-pad input plus WebAudio tones, and
+**6 CLI tools** run behind a small terminal (uq, python-parser, cplusdb,
+mu --mock, cpip, tic-tac-toe). Every `.wasm` under `web/wasm/` is compiled from the same
 Modern C+ sources as the native binaries — `c+ --emit-c`, then
 `clang --target=wasm32 -nostdlib` with the freestanding mini-libc in
 `web/wasm_shim/` (no emscripten, no wasi-sdk). The gallery at

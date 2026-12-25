@@ -7,9 +7,9 @@ window.CPLUS_DEMOS = [
     "summary": "The real DOOM Episode 1 (shareware) in Modern C+, ported from R44VC0RP/bloom: 320x200 software renderer, all nine maps, monsters, weapons, automap and FM-synth audio.",
     "source": "games/doom-cplus",
     "sourceUrl": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/games/doom-cplus/README.md",
-    "screenshot": "shots/doom-e1m1-gameplay.png",
     "run": "cd games/doom-cplus && ./build.sh && ./bin/doom-cplus --wad /path/to/doom1.wad",
     "mode": "local",
+    "screenshot": "shots/doom-e1m1-gameplay.png",
     "reason": "Needs an SDL3 window and the user-supplied shareware doom1.wad; runs natively."
   },
   {
