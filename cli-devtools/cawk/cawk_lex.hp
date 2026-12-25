@@ -1,0 +1,451 @@
+/* bawk lexer: awk tokens, string escapes and context-sensitive /regex/. */
+#ifndef CPLUS_CLI_CAWK_LEX_HP
+#define CPLUS_CLI_CAWK_LEX_HP
+
+#include "cawk_base.hp"
+
+enum BwTok {
+    BT_EOF = 0,
+    BT_NEWLINE,
+    BT_NUMBER,
+    BT_STRING,
+    BT_REGEX,
+    BT_IDENT,
+    BT_LBRACE,
+    BT_RBRACE,
+    BT_LPAREN,
+    BT_RPAREN,
+    BT_LBRACKET,
+    BT_RBRACKET,
+    BT_COMMA,
+    BT_SEMI,
+    BT_PLUS,
+    BT_MINUS,
+    BT_STAR,
+    BT_SLASH,
+    BT_PERCENT,
+    BT_CARET,
+    BT_ASSIGN,
+    BT_PLUSEQ,
+    BT_MINUSEQ,
+    BT_MULEQ,
+    BT_DIVEQ,
+    BT_MODEQ,
+    BT_POWEQ,
+    BT_INCR,
+    BT_DECR,
+    BT_EQ,
+    BT_NE,
+    BT_LT,
+    BT_LE,
+    BT_GT,
+    BT_GE,
+    BT_MATCH,
+    BT_NOMATCH,
+    BT_AND,
+    BT_OR,
+    BT_NOT,
+    BT_QUESTION,
+    BT_COLON,
+    BT_DOLLAR,
+    BT_BEGIN,
+    BT_END,
+    BT_IF,
+    BT_ELSE,
+    BT_WHILE,
+    BT_FOR,
+    BT_PRINT,
+    BT_PRINTF,
+    BT_NEXT,
+    BT_EXIT,
+    BT_BREAK,
+    BT_CONTINUE
+};
+
+typedef struct BwLexer {
+    const char *src;
+    size_t len;
+    size_t pos;
+    int line;
+    int expect_operand;
+    BwArena *arena;
+    BwRegexPool *pool;
+    int tok;
+    int tok_line;
+    double num;
+    const char *text;
+    size_t text_len;
+    BwRegex *re;
+    const char *err;
+} BwLexer;
+
+static int bw_ident_start(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+}
+
+static int bw_ident_char(char c) {
+    return bw_ident_start(c) || (c >= '0' && c <= '9');
+}
+
+static void bw_lex_init(BwLexer *lx, const char *src, size_t len,
+                        BwArena *arena, BwRegexPool *pool) {
+    lx->src = src;
+    lx->len = len;
+    lx->pos = 0;
+    lx->line = 1;
+    lx->expect_operand = 1;
+    lx->arena = arena;
+    lx->pool = pool;
+    lx->tok = BT_EOF;
+    lx->tok_line = 1;
+    lx->num = 0.0;
+    lx->text = (const char *)0;
+    lx->text_len = 0;
+    lx->re = (BwRegex *)0;
+    lx->err = (const char *)0;
+}
+
+static void bw_lex_fail(BwLexer *lx, const char *msg) {
+    if (lx->err == (const char *)0)
+        lx->err = msg;
+    lx->tok = BT_EOF;
+}
+
+static int bw_keyword(const char *s, size_t n) {
+    if (n == 5u && memcmp(s, "BEGIN", 5u) == 0) return BT_BEGIN;
+    if (n == 3u && memcmp(s, "END", 3u) == 0) return BT_END;
+    if (n == 2u && memcmp(s, "if", 2u) == 0) return BT_IF;
+    if (n == 4u && memcmp(s, "else", 4u) == 0) return BT_ELSE;
+    if (n == 5u && memcmp(s, "while", 5u) == 0) return BT_WHILE;
+    if (n == 3u && memcmp(s, "for", 3u) == 0) return BT_FOR;
+    if (n == 5u && memcmp(s, "print", 5u) == 0) return BT_PRINT;
+    if (n == 6u && memcmp(s, "printf", 6u) == 0) return BT_PRINTF;
+    if (n == 4u && memcmp(s, "next", 4u) == 0) return BT_NEXT;
+    if (n == 4u && memcmp(s, "exit", 4u) == 0) return BT_EXIT;
+    if (n == 5u && memcmp(s, "break", 5u) == 0) return BT_BREAK;
+    if (n == 8u && memcmp(s, "continue", 8u) == 0) return BT_CONTINUE;
+    return BT_IDENT;
+}
+
+static int bw_lex_escape(BwLexer *lx, char *buf, size_t *n) {
+    char e = lx->src[lx->pos++];
+    switch (e) {
+        case 'n': buf[(*n)++] = '\n'; break;
+        case 't': buf[(*n)++] = '\t'; break;
+        case 'r': buf[(*n)++] = '\r'; break;
+        case 'b': buf[(*n)++] = '\b'; break;
+        case 'f': buf[(*n)++] = '\f'; break;
+        case 'v': buf[(*n)++] = '\v'; break;
+        case 'a': buf[(*n)++] = '\a'; break;
+        case '\\': buf[(*n)++] = '\\'; break;
+        case '"': buf[(*n)++] = '"'; break;
+        case '/': buf[(*n)++] = '/'; break;
+        default:
+            if (e >= '0' && e <= '7') {
+                int v = e - '0';
+                int k;
+                for (k = 0; k < 2 && lx->pos < lx->len; k++) {
+                    char d = lx->src[lx->pos];
+                    if (d < '0' || d > '7')
+                        break;
+                    v = v * 8 + (d - '0');
+                    lx->pos++;
+                }
+                buf[(*n)++] = (char)v;
+            } else {
+                buf[(*n)++] = e;
+            }
+            break;
+    }
+    return 1;
+}
+
+static void bw_lex_string(BwLexer *lx) {
+    char *buf = (char *)lx->arena->alloc(lx->len - lx->pos + 1u);
+    size_t n = 0;
+    lx->pos++;
+    while (lx->pos < lx->len && lx->src[lx->pos] != '"') {
+        char c = lx->src[lx->pos++];
+        if (c == '\n') {
+            bw_lex_fail(lx, "unterminated string");
+            return;
+        }
+        if (c == '\\') {
+            if (lx->pos >= lx->len) {
+                bw_lex_fail(lx, "unterminated string");
+                return;
+            }
+            bw_lex_escape(lx, buf, &n);
+        } else {
+            buf[n++] = c;
+        }
+    }
+    if (lx->pos >= lx->len) {
+        bw_lex_fail(lx, "unterminated string");
+        return;
+    }
+    lx->pos++;
+    lx->tok = BT_STRING;
+    lx->text = buf;
+    lx->text_len = n;
+    lx->expect_operand = 0;
+}
+
+static void bw_lex_regex(BwLexer *lx) {
+    size_t start = ++lx->pos;
+    int closed = 0;
+    while (lx->pos < lx->len) {
+        char c = lx->src[lx->pos];
+        if (c == '\n')
+            break;
+        if (c == '\\' && lx->pos + 1u < lx->len) {
+            lx->pos += 2u;
+            continue;
+        }
+        if (c == '/') {
+            closed = 1;
+            break;
+        }
+        lx->pos++;
+    }
+    if (!closed) {
+        bw_lex_fail(lx, "nonterminated regular expression");
+        return;
+    }
+    size_t n = lx->pos - start;
+    lx->pos++;
+    const char *err = (const char *)0;
+    BwRegex *r;
+    if (n == 0u)
+        r = lx->pool->compile("()", 2u, &err);
+    else
+        r = lx->pool->compile(lx->src + start, n, &err);
+    if (r == (BwRegex *)0) {
+        bw_lex_fail(lx, "invalid regular expression");
+        return;
+    }
+    lx->tok = BT_REGEX;
+    lx->text = lx->src + start;
+    lx->text_len = n;
+    lx->re = r;
+    lx->expect_operand = 0;
+}
+
+static void bw_lex_number(BwLexer *lx) {
+    size_t start = lx->pos;
+    while (lx->pos < lx->len && lx->src[lx->pos] >= '0' &&
+           lx->src[lx->pos] <= '9')
+        lx->pos++;
+    if (lx->pos < lx->len && lx->src[lx->pos] == '.') {
+        lx->pos++;
+        while (lx->pos < lx->len && lx->src[lx->pos] >= '0' &&
+               lx->src[lx->pos] <= '9')
+            lx->pos++;
+    }
+    if (lx->pos < lx->len &&
+        (lx->src[lx->pos] == 'e' || lx->src[lx->pos] == 'E')) {
+        size_t save = lx->pos;
+        lx->pos++;
+        if (lx->pos < lx->len &&
+            (lx->src[lx->pos] == '+' || lx->src[lx->pos] == '-'))
+            lx->pos++;
+        int ed = 0;
+        while (lx->pos < lx->len && lx->src[lx->pos] >= '0' &&
+               lx->src[lx->pos] <= '9') {
+            lx->pos++;
+            ed++;
+        }
+        if (ed == 0)
+            lx->pos = save;
+    }
+    lx->tok = BT_NUMBER;
+    lx->num = bw_to_num_bytes(lx->src + start, lx->pos - start);
+    lx->expect_operand = 0;
+}
+
+static void bw_lex_next(BwLexer *lx) {
+    while (lx->pos < lx->len) {
+        char c = lx->src[lx->pos];
+        if (c == ' ' || c == '\t' || c == '\r') {
+            lx->pos++;
+            continue;
+        }
+        if (c == '\\' && lx->pos + 1u < lx->len &&
+            lx->src[lx->pos + 1u] == '\n') {
+            lx->pos += 2u;
+            lx->line++;
+            continue;
+        }
+        if (c == '#') {
+            while (lx->pos < lx->len && lx->src[lx->pos] != '\n')
+                lx->pos++;
+            continue;
+        }
+        break;
+    }
+    lx->tok_line = lx->line;
+    if (lx->pos >= lx->len) {
+        lx->tok = BT_EOF;
+        return;
+    }
+    char c = lx->src[lx->pos];
+    if (c == '\n') {
+        lx->pos++;
+        lx->line++;
+        lx->tok = BT_NEWLINE;
+        lx->expect_operand = 1;
+        return;
+    }
+    if (c == '"') {
+        bw_lex_string(lx);
+        return;
+    }
+    if ((c >= '0' && c <= '9') ||
+        (c == '.' && lx->pos + 1u < lx->len &&
+         lx->src[lx->pos + 1u] >= '0' && lx->src[lx->pos + 1u] <= '9')) {
+        bw_lex_number(lx);
+        return;
+    }
+    if (c == '/' && lx->expect_operand) {
+        bw_lex_regex(lx);
+        return;
+    }
+    if (bw_ident_start(c)) {
+        size_t start = lx->pos++;
+        while (lx->pos < lx->len && bw_ident_char(lx->src[lx->pos]))
+            lx->pos++;
+        lx->text = lx->src + start;
+        lx->text_len = lx->pos - start;
+        lx->tok = bw_keyword(lx->text, lx->text_len);
+        lx->expect_operand = lx->tok == BT_IDENT ? 0 : 1;
+        return;
+    }
+    lx->pos++;
+    lx->expect_operand = 1;
+    switch (c) {
+        case '{': lx->tok = BT_LBRACE; break;
+        case '}': lx->tok = BT_RBRACE; lx->expect_operand = 0; break;
+        case '(': lx->tok = BT_LPAREN; break;
+        case ')': lx->tok = BT_RPAREN; lx->expect_operand = 0; break;
+        case '[': lx->tok = BT_LBRACKET; break;
+        case ']': lx->tok = BT_RBRACKET; lx->expect_operand = 0; break;
+        case ',': lx->tok = BT_COMMA; break;
+        case ';': lx->tok = BT_SEMI; break;
+        case '+':
+            if (lx->pos < lx->len && lx->src[lx->pos] == '+') {
+                lx->pos++;
+                lx->tok = BT_INCR;
+                lx->expect_operand = 0;
+            } else if (lx->pos < lx->len && lx->src[lx->pos] == '=') {
+                lx->pos++;
+                lx->tok = BT_PLUSEQ;
+            } else {
+                lx->tok = BT_PLUS;
+            }
+            break;
+        case '-':
+            if (lx->pos < lx->len && lx->src[lx->pos] == '-') {
+                lx->pos++;
+                lx->tok = BT_DECR;
+                lx->expect_operand = 0;
+            } else if (lx->pos < lx->len && lx->src[lx->pos] == '=') {
+                lx->pos++;
+                lx->tok = BT_MINUSEQ;
+            } else {
+                lx->tok = BT_MINUS;
+            }
+            break;
+        case '*':
+            if (lx->pos < lx->len && lx->src[lx->pos] == '=') {
+                lx->pos++;
+                lx->tok = BT_MULEQ;
+            } else {
+                lx->tok = BT_STAR;
+            }
+            break;
+        case '/':
+            if (lx->pos < lx->len && lx->src[lx->pos] == '=') {
+                lx->pos++;
+                lx->tok = BT_DIVEQ;
+            } else {
+                lx->tok = BT_SLASH;
+            }
+            break;
+        case '%':
+            if (lx->pos < lx->len && lx->src[lx->pos] == '=') {
+                lx->pos++;
+                lx->tok = BT_MODEQ;
+            } else {
+                lx->tok = BT_PERCENT;
+            }
+            break;
+        case '^':
+            if (lx->pos < lx->len && lx->src[lx->pos] == '=') {
+                lx->pos++;
+                lx->tok = BT_POWEQ;
+            } else {
+                lx->tok = BT_CARET;
+            }
+            break;
+        case '=':
+            if (lx->pos < lx->len && lx->src[lx->pos] == '=') {
+                lx->pos++;
+                lx->tok = BT_EQ;
+            } else {
+                lx->tok = BT_ASSIGN;
+            }
+            break;
+        case '!':
+            if (lx->pos < lx->len && lx->src[lx->pos] == '=') {
+                lx->pos++;
+                lx->tok = BT_NE;
+            } else if (lx->pos < lx->len && lx->src[lx->pos] == '~') {
+                lx->pos++;
+                lx->tok = BT_NOMATCH;
+            } else {
+                lx->tok = BT_NOT;
+            }
+            break;
+        case '<':
+            if (lx->pos < lx->len && lx->src[lx->pos] == '=') {
+                lx->pos++;
+                lx->tok = BT_LE;
+            } else {
+                lx->tok = BT_LT;
+            }
+            break;
+        case '>':
+            if (lx->pos < lx->len && lx->src[lx->pos] == '=') {
+                lx->pos++;
+                lx->tok = BT_GE;
+            } else {
+                lx->tok = BT_GT;
+            }
+            break;
+        case '~': lx->tok = BT_MATCH; break;
+        case '&':
+            if (lx->pos < lx->len && lx->src[lx->pos] == '&') {
+                lx->pos++;
+                lx->tok = BT_AND;
+            } else {
+                bw_lex_fail(lx, "unexpected character '&'");
+            }
+            break;
+        case '|':
+            if (lx->pos < lx->len && lx->src[lx->pos] == '|') {
+                lx->pos++;
+                lx->tok = BT_OR;
+            } else {
+                bw_lex_fail(lx, "unexpected character '|'");
+            }
+            break;
+        case '?': lx->tok = BT_QUESTION; break;
+        case ':': lx->tok = BT_COLON; break;
+        case '$': lx->tok = BT_DOLLAR; break;
+        default:
+            bw_lex_fail(lx, "unexpected character");
+            break;
+    }
+}
+
+#endif

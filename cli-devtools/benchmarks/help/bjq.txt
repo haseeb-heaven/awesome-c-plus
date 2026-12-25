@@ -1,0 +1,29 @@
+bjq - a streaming JSON query tool
+
+Usage: bjq [options] [--] FILTER [FILE...]
+
+Options:
+  -c, --compact-output  one line per value
+  -r, --raw-output      write strings without their quotes
+      --raw-output0     write strings without quotes, NUL after each value
+  -j, --join-output     raw strings, no newline after each value
+  -S, --sort-keys       write objects' keys in sorted order
+  -s, --slurp           read the whole input as one array
+  -R, --raw-input       read each line of input as a string
+  -n, --null-input      run the filter once with null as its input
+  -e, --exit-status     the exit code says whether the last value was truthy
+  -M, --monochrome-output  never colorize output (bjq never does)
+      --unbuffered      flush after every value
+      --tab             indent with one tab per level
+      --indent N        indent with N spaces per level (0..7, default 2)
+  -f, --from-file F     read the filter from a file
+      --arg N V         bind the string VALUE to NAME
+      --argjson N V     bind the JSON value VALUE to NAME
+      --slurpfile N F   bind the JSON values of file F as an array to NAME
+      --rawfile N F     bind the whole text of file F to NAME
+      --args            read the remaining arguments as strings (ARGS.positional)
+      --jsonargs        read the remaining arguments as JSON texts (ARGS.positional)
+  -h, --help            this text
+  -V, --version         the version
+
+With no FILE, or when FILE is -, read standard input (use -- - for a literal -).

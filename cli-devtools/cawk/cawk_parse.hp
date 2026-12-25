@@ -1,0 +1,866 @@
+/* bawk parser: AWK pattern-action rules and expression AST. */
+#ifndef CPLUS_CLI_CAWK_PARSE_HP
+#define CPLUS_CLI_CAWK_PARSE_HP
+
+#include "cawk_lex.hp"
+
+enum BwNodeKind {
+    BN_NUM = 0,
+    BN_STR,
+    BN_REGEX,
+    BN_VAR,
+    BN_FIELD,
+    BN_ASSIGN,
+    BN_BIN,
+    BN_UNARY,
+    BN_PREINC,
+    BN_POSTINC,
+    BN_TERNARY,
+    BN_CALL,
+    BN_BLOCK,
+    BN_PRINT,
+    BN_PRINTF,
+    BN_IF,
+    BN_WHILE,
+    BN_FOR,
+    BN_EXPR,
+    BN_NEXT,
+    BN_EXIT,
+    BN_BREAK,
+    BN_CONTINUE,
+    BN_EMPTY
+};
+
+typedef struct BwNode BwNode;
+
+typedef struct {
+    BwNode **items;
+    size_t len;
+    size_t cap;
+} BwList;
+
+struct BwNode {
+    int kind;
+    int op;
+    double num;
+    const char *str;
+    size_t slen;
+    BwRegex *re;
+    BwNode *a;
+    BwNode *b;
+    BwNode *c;
+    BwNode *d;
+    BwList list;
+};
+
+enum { BR_BEGIN = 0, BR_END, BR_MAIN };
+
+typedef struct BwRule {
+    int kind;
+    BwNode *pattern;
+    BwNode *pattern2;
+    BwNode *action;
+    int in_range;
+} BwRule;
+
+typedef struct BwProgram {
+    BwRule *rules;
+    size_t count;
+    size_t cap;
+} BwProgram;
+
+typedef struct BwParser {
+    BwLexer lx;
+    BwArena *arena;
+    const char *err;
+    int err_line;
+    int depth;
+} BwParser;
+
+#define BW_MAX_EXPR_DEPTH 512
+
+static void bw_p_fail(BwParser *p, const char *msg) {
+    if (p->err == (const char *)0) {
+        p->err = msg;
+        p->err_line = p->lx.tok_line;
+    }
+    p->lx.tok = BT_EOF;
+}
+
+static void bw_p_next(BwParser *p) {
+    bw_lex_next(&p->lx);
+    if (p->lx.err != (const char *)0)
+        bw_p_fail(p, p->lx.err);
+}
+
+static void bw_p_skip_nl(BwParser *p) {
+    while (p->lx.tok == BT_NEWLINE)
+        bw_p_next(p);
+}
+
+static int bw_p_expect(BwParser *p, int tok, const char *msg) {
+    if (p->lx.tok != tok) {
+        bw_p_fail(p, msg);
+        return 0;
+    }
+    bw_p_next(p);
+    return 1;
+}
+
+static BwNode *bw_node(BwParser *p, int kind) {
+    BwArena *arena = p->arena;
+    BwNode *n = (BwNode *)arena->alloc(sizeof(BwNode));
+    memset(n, 0, sizeof(BwNode));
+    n->kind = kind;
+    return n;
+}
+
+static void bw_list_push(BwParser *p, BwList *list, BwNode *item) {
+    if (list->len == list->cap) {
+        size_t ncap = list->cap == 0u ? 4u : list->cap * 2u;
+        BwArena *arena = p->arena;
+        BwNode **next = (BwNode **)arena->alloc(ncap * sizeof(BwNode *));
+        if (list->len > 0u)
+            memcpy(next, list->items, list->len * sizeof(BwNode *));
+        list->items = next;
+        list->cap = ncap;
+    }
+    list->items[list->len++] = item;
+}
+
+static int bw_starts_expr(int tok) {
+    return tok == BT_NUMBER || tok == BT_STRING || tok == BT_REGEX ||
+           tok == BT_IDENT || tok == BT_DOLLAR || tok == BT_LPAREN ||
+           tok == BT_INCR || tok == BT_DECR || tok == BT_NOT ||
+           tok == BT_PLUS || tok == BT_MINUS;
+}
+
+static int bw_starts_concat(int tok) {
+    return tok == BT_NUMBER || tok == BT_STRING || tok == BT_REGEX ||
+           tok == BT_IDENT || tok == BT_DOLLAR || tok == BT_LPAREN;
+}
+
+static int bw_is_lvalue(BwNode *n) {
+    return n->kind == BN_VAR || n->kind == BN_FIELD;
+}
+
+static BwNode *bw_p_expr(BwParser *p);
+static BwNode *bw_p_unary(BwParser *p);
+
+static BwNode *bw_p_dollar(BwParser *p) {
+    bw_p_next(p);
+    BwNode *operand = (BwNode *)0;
+    int tok = p->lx.tok;
+    if (tok == BT_DOLLAR) {
+        operand = bw_p_dollar(p);
+    } else if (tok == BT_LPAREN) {
+        bw_p_next(p);
+        bw_p_skip_nl(p);
+        operand = bw_p_expr(p);
+        if (operand == (BwNode *)0)
+            return (BwNode *)0;
+        bw_p_skip_nl(p);
+        if (!bw_p_expect(p, BT_RPAREN, "expected ')'"))
+            return (BwNode *)0;
+    } else if (tok == BT_NUMBER) {
+        operand = bw_node(p, BN_NUM);
+        operand->num = p->lx.num;
+        bw_p_next(p);
+    } else if (tok == BT_STRING) {
+        operand = bw_node(p, BN_STR);
+        operand->str = p->lx.text;
+        operand->slen = p->lx.text_len;
+        bw_p_next(p);
+    } else if (tok == BT_IDENT) {
+        operand = bw_node(p, BN_VAR);
+        operand->str = p->lx.text;
+        operand->slen = p->lx.text_len;
+        bw_p_next(p);
+    } else {
+        bw_p_fail(p, "expected field index after '$'");
+        return (BwNode *)0;
+    }
+    if (operand == (BwNode *)0)
+        return (BwNode *)0;
+    BwNode *field = bw_node(p, BN_FIELD);
+    field->a = operand;
+    return field;
+}
+
+static const char *bw_builtin_name(const char *s, size_t n) {
+    if (n == 6u && memcmp(s, "length", 6u) == 0) return "length";
+    if (n == 6u && memcmp(s, "substr", 6u) == 0) return "substr";
+    if (n == 5u && memcmp(s, "index", 5u) == 0) return "index";
+    if (n == 7u && memcmp(s, "toupper", 7u) == 0) return "toupper";
+    if (n == 7u && memcmp(s, "tolower", 7u) == 0) return "tolower";
+    if (n == 3u && memcmp(s, "int", 3u) == 0) return "int";
+    if (n == 4u && memcmp(s, "sqrt", 4u) == 0) return "sqrt";
+    return (const char *)0;
+}
+
+static int bw_builtin_arity_ok(const char *name, size_t argc) {
+    if (strcmp(name, "length") == 0)
+        return argc == 0u || argc == 1u;
+    if (strcmp(name, "substr") == 0)
+        return argc == 2u || argc == 3u;
+    if (strcmp(name, "index") == 0)
+        return argc == 2u;
+    if (strcmp(name, "sqrt") == 0)
+        return argc == 1u;
+    return argc == 1u;
+}
+
+static BwNode *bw_p_primary(BwParser *p) {
+    int tok = p->lx.tok;
+    if (tok == BT_NUMBER) {
+        BwNode *n = bw_node(p, BN_NUM);
+        n->num = p->lx.num;
+        bw_p_next(p);
+        return n;
+    }
+    if (tok == BT_STRING) {
+        BwNode *n = bw_node(p, BN_STR);
+        n->str = p->lx.text;
+        n->slen = p->lx.text_len;
+        bw_p_next(p);
+        return n;
+    }
+    if (tok == BT_REGEX) {
+        BwNode *n = bw_node(p, BN_REGEX);
+        n->re = p->lx.re;
+        n->str = p->lx.text;
+        n->slen = p->lx.text_len;
+        bw_p_next(p);
+        return n;
+    }
+    if (tok == BT_DOLLAR)
+        return bw_p_dollar(p);
+    if (tok == BT_LPAREN) {
+        bw_p_next(p);
+        bw_p_skip_nl(p);
+        BwNode *inner = bw_p_expr(p);
+        if (inner == (BwNode *)0)
+            return (BwNode *)0;
+        bw_p_skip_nl(p);
+        if (!bw_p_expect(p, BT_RPAREN, "expected ')'"))
+            return (BwNode *)0;
+        return inner;
+    }
+    if (tok == BT_IDENT) {
+        const char *name = p->lx.text;
+        size_t name_len = p->lx.text_len;
+        const char *builtin = bw_builtin_name(name, name_len);
+        bw_p_next(p);
+        if (p->lx.tok == BT_LPAREN) {
+            if (builtin == (const char *)0) {
+                bw_p_fail(p, "function not defined");
+                return (BwNode *)0;
+            }
+            bw_p_next(p);
+            BwNode *call = bw_node(p, BN_CALL);
+            call->str = builtin;
+            call->slen = strlen(builtin);
+            bw_p_skip_nl(p);
+            if (p->lx.tok != BT_RPAREN) {
+                for (;;) {
+                    BwNode *arg = bw_p_expr(p);
+                    if (arg == (BwNode *)0)
+                        return (BwNode *)0;
+                    bw_list_push(p, &call->list, arg);
+                    bw_p_skip_nl(p);
+                    if (p->lx.tok == BT_COMMA) {
+                        bw_p_next(p);
+                        bw_p_skip_nl(p);
+                        continue;
+                    }
+                    break;
+                }
+            }
+            if (!bw_p_expect(p, BT_RPAREN, "expected ')'"))
+                return (BwNode *)0;
+            if (!bw_builtin_arity_ok(builtin, call->list.len)) {
+                bw_p_fail(p, "wrong number of arguments");
+                return (BwNode *)0;
+            }
+            return call;
+        }
+        BwNode *v = bw_node(p, BN_VAR);
+        v->str = name;
+        v->slen = name_len;
+        return v;
+    }
+    if (tok == BT_INCR || tok == BT_DECR) {
+        int step = tok == BT_INCR ? 1 : -1;
+        bw_p_next(p);
+        BwNode *target = bw_p_primary(p);
+        if (target == (BwNode *)0)
+            return (BwNode *)0;
+        if (!bw_is_lvalue(target)) {
+            bw_p_fail(p, "invalid increment target");
+            return (BwNode *)0;
+        }
+        BwNode *n = bw_node(p, BN_PREINC);
+        n->op = step;
+        n->a = target;
+        return n;
+    }
+    bw_p_fail(p, "unexpected token in expression");
+    return (BwNode *)0;
+}
+
+static BwNode *bw_p_postfix(BwParser *p) {
+    BwNode *node = bw_p_primary(p);
+    if (node == (BwNode *)0)
+        return (BwNode *)0;
+    while (p->lx.tok == BT_INCR || p->lx.tok == BT_DECR) {
+        int step = p->lx.tok == BT_INCR ? 1 : -1;
+        bw_p_next(p);
+        if (!bw_is_lvalue(node)) {
+            bw_p_fail(p, "invalid increment target");
+            return (BwNode *)0;
+        }
+        BwNode *n = bw_node(p, BN_POSTINC);
+        n->op = step;
+        n->a = node;
+        node = n;
+    }
+    return node;
+}
+
+static BwNode *bw_p_power(BwParser *p) {
+    BwNode *left = bw_p_postfix(p);
+    if (left == (BwNode *)0)
+        return (BwNode *)0;
+    if (p->lx.tok == BT_CARET) {
+        bw_p_next(p);
+        bw_p_skip_nl(p);
+        BwNode *right = bw_p_unary(p);
+        if (right == (BwNode *)0)
+            return (BwNode *)0;
+        BwNode *n = bw_node(p, BN_BIN);
+        n->op = BT_CARET;
+        n->a = left;
+        n->b = right;
+        return n;
+    }
+    return left;
+}
+
+static BwNode *bw_p_unary(BwParser *p) {
+    if (p->lx.tok == BT_NOT || p->lx.tok == BT_PLUS ||
+        p->lx.tok == BT_MINUS) {
+        int op = p->lx.tok;
+        if (p->depth >= BW_MAX_EXPR_DEPTH) {
+            bw_p_fail(p, "expression nesting too deep");
+            return (BwNode *)0;
+        }
+        p->depth++;
+        bw_p_next(p);
+        BwNode *operand = bw_p_unary(p);
+        p->depth--;
+        if (operand == (BwNode *)0)
+            return (BwNode *)0;
+        BwNode *n = bw_node(p, BN_UNARY);
+        n->op = op;
+        n->a = operand;
+        return n;
+    }
+    return bw_p_power(p);
+}
+
+static BwNode *bw_p_mult(BwParser *p) {
+    BwNode *left = bw_p_unary(p);
+    if (left == (BwNode *)0)
+        return (BwNode *)0;
+    while (p->lx.tok == BT_STAR || p->lx.tok == BT_SLASH ||
+           p->lx.tok == BT_PERCENT) {
+        int op = p->lx.tok;
+        bw_p_next(p);
+        bw_p_skip_nl(p);
+        BwNode *right = bw_p_unary(p);
+        if (right == (BwNode *)0)
+            return (BwNode *)0;
+        BwNode *n = bw_node(p, BN_BIN);
+        n->op = op;
+        n->a = left;
+        n->b = right;
+        left = n;
+    }
+    return left;
+}
+
+static BwNode *bw_p_add(BwParser *p) {
+    BwNode *left = bw_p_mult(p);
+    if (left == (BwNode *)0)
+        return (BwNode *)0;
+    while (p->lx.tok == BT_PLUS || p->lx.tok == BT_MINUS) {
+        int op = p->lx.tok;
+        bw_p_next(p);
+        bw_p_skip_nl(p);
+        BwNode *right = bw_p_mult(p);
+        if (right == (BwNode *)0)
+            return (BwNode *)0;
+        BwNode *n = bw_node(p, BN_BIN);
+        n->op = op;
+        n->a = left;
+        n->b = right;
+        left = n;
+    }
+    return left;
+}
+
+static BwNode *bw_p_concat(BwParser *p) {
+    BwNode *left = bw_p_add(p);
+    if (left == (BwNode *)0)
+        return (BwNode *)0;
+    while (bw_starts_concat(p->lx.tok)) {
+        BwNode *right = bw_p_add(p);
+        if (right == (BwNode *)0)
+            return (BwNode *)0;
+        BwNode *n = bw_node(p, BN_BIN);
+        n->op = 0;
+        n->a = left;
+        n->b = right;
+        left = n;
+    }
+    return left;
+}
+
+static BwNode *bw_p_match(BwParser *p) {
+    BwNode *left = bw_p_concat(p);
+    if (left == (BwNode *)0)
+        return (BwNode *)0;
+    while (p->lx.tok == BT_MATCH || p->lx.tok == BT_NOMATCH) {
+        int op = p->lx.tok;
+        bw_p_next(p);
+        bw_p_skip_nl(p);
+        BwNode *right = bw_p_concat(p);
+        if (right == (BwNode *)0)
+            return (BwNode *)0;
+        BwNode *n = bw_node(p, BN_BIN);
+        n->op = op;
+        n->a = left;
+        n->b = right;
+        left = n;
+    }
+    return left;
+}
+
+static BwNode *bw_p_comparison(BwParser *p) {
+    BwNode *left = bw_p_match(p);
+    if (left == (BwNode *)0)
+        return (BwNode *)0;
+    int op = p->lx.tok;
+    if (op == BT_EQ || op == BT_NE || op == BT_LT || op == BT_LE ||
+        op == BT_GT || op == BT_GE) {
+        bw_p_next(p);
+        bw_p_skip_nl(p);
+        BwNode *right = bw_p_match(p);
+        if (right == (BwNode *)0)
+            return (BwNode *)0;
+        BwNode *n = bw_node(p, BN_BIN);
+        n->op = op;
+        n->a = left;
+        n->b = right;
+        return n;
+    }
+    return left;
+}
+
+static BwNode *bw_p_and(BwParser *p) {
+    BwNode *left = bw_p_comparison(p);
+    if (left == (BwNode *)0)
+        return (BwNode *)0;
+    while (p->lx.tok == BT_AND) {
+        bw_p_next(p);
+        bw_p_skip_nl(p);
+        BwNode *right = bw_p_comparison(p);
+        if (right == (BwNode *)0)
+            return (BwNode *)0;
+        BwNode *n = bw_node(p, BN_BIN);
+        n->op = BT_AND;
+        n->a = left;
+        n->b = right;
+        left = n;
+    }
+    return left;
+}
+
+static BwNode *bw_p_or(BwParser *p) {
+    BwNode *left = bw_p_and(p);
+    if (left == (BwNode *)0)
+        return (BwNode *)0;
+    while (p->lx.tok == BT_OR) {
+        bw_p_next(p);
+        bw_p_skip_nl(p);
+        BwNode *right = bw_p_and(p);
+        if (right == (BwNode *)0)
+            return (BwNode *)0;
+        BwNode *n = bw_node(p, BN_BIN);
+        n->op = BT_OR;
+        n->a = left;
+        n->b = right;
+        left = n;
+    }
+    return left;
+}
+
+static BwNode *bw_p_ternary(BwParser *p) {
+    if (p->depth >= BW_MAX_EXPR_DEPTH) {
+        bw_p_fail(p, "expression nesting too deep");
+        return (BwNode *)0;
+    }
+    p->depth++;
+    BwNode *cond = bw_p_or(p);
+    if (cond == (BwNode *)0) {
+        p->depth--;
+        return (BwNode *)0;
+    }
+    if (p->lx.tok == BT_QUESTION) {
+        bw_p_next(p);
+        bw_p_skip_nl(p);
+        BwNode *yes = bw_p_expr(p);
+        if (yes == (BwNode *)0) {
+            p->depth--;
+            return (BwNode *)0;
+        }
+        bw_p_skip_nl(p);
+        if (!bw_p_expect(p, BT_COLON, "expected ':' in conditional")) {
+            p->depth--;
+            return (BwNode *)0;
+        }
+        bw_p_skip_nl(p);
+        BwNode *no = bw_p_ternary(p);
+        p->depth--;
+        if (no == (BwNode *)0)
+            return (BwNode *)0;
+        BwNode *n = bw_node(p, BN_TERNARY);
+        n->a = cond;
+        n->b = yes;
+        n->c = no;
+        return n;
+    }
+    p->depth--;
+    return cond;
+}
+
+static int bw_is_assign(int tok) {
+    return tok == BT_ASSIGN || tok == BT_PLUSEQ || tok == BT_MINUSEQ ||
+           tok == BT_MULEQ || tok == BT_DIVEQ || tok == BT_MODEQ ||
+           tok == BT_POWEQ;
+}
+
+static BwNode *bw_p_assignment(BwParser *p) {
+    BwNode *left = bw_p_ternary(p);
+    if (left == (BwNode *)0)
+        return (BwNode *)0;
+    if (bw_is_assign(p->lx.tok)) {
+        int op = p->lx.tok;
+        if (!bw_is_lvalue(left)) {
+            bw_p_fail(p, "invalid assignment target");
+            return (BwNode *)0;
+        }
+        bw_p_next(p);
+        bw_p_skip_nl(p);
+        BwNode *right = bw_p_assignment(p);
+        if (right == (BwNode *)0)
+            return (BwNode *)0;
+        BwNode *n = bw_node(p, BN_ASSIGN);
+        n->op = op;
+        n->a = left;
+        n->b = right;
+        return n;
+    }
+    return left;
+}
+
+static BwNode *bw_p_expr(BwParser *p) {
+    if (p->depth >= BW_MAX_EXPR_DEPTH) {
+        bw_p_fail(p, "expression nesting too deep");
+        return (BwNode *)0;
+    }
+    p->depth++;
+    BwNode *n = bw_p_assignment(p);
+    p->depth--;
+    return n;
+}
+
+static int bw_ends_stmt(int tok) {
+    return tok == BT_NEWLINE || tok == BT_SEMI || tok == BT_RBRACE ||
+           tok == BT_EOF || tok == BT_ELSE;
+}
+
+static BwNode *bw_p_stmt(BwParser *p);
+
+static BwNode *bw_p_block(BwParser *p) {
+    if (!bw_p_expect(p, BT_LBRACE, "expected '{'"))
+        return (BwNode *)0;
+    BwNode *block = bw_node(p, BN_BLOCK);
+    for (;;) {
+        while (p->lx.tok == BT_NEWLINE || p->lx.tok == BT_SEMI)
+            bw_p_next(p);
+        if (p->lx.tok == BT_RBRACE) {
+            bw_p_next(p);
+            return block;
+        }
+        if (p->lx.tok == BT_EOF) {
+            bw_p_fail(p, "missing '}'");
+            return (BwNode *)0;
+        }
+        BwNode *stmt = bw_p_stmt(p);
+        if (stmt == (BwNode *)0)
+            return (BwNode *)0;
+        bw_list_push(p, &block->list, stmt);
+    }
+}
+
+static BwNode *bw_p_arglist(BwParser *p) {
+    BwArena *arena0 = p->arena;
+    BwNode *n = (BwNode *)arena0->alloc(sizeof(BwNode));
+    memset(n, 0, sizeof(BwNode));
+    if (!bw_starts_expr(p->lx.tok))
+        return n;
+    for (;;) {
+        BwNode *arg = bw_p_expr(p);
+        if (arg == (BwNode *)0)
+            return (BwNode *)0;
+        bw_list_push(p, &n->list, arg);
+        if (p->lx.tok == BT_COMMA) {
+            bw_p_next(p);
+            bw_p_skip_nl(p);
+            continue;
+        }
+        return n;
+    }
+}
+
+static BwNode *bw_p_stmt(BwParser *p) {
+    int tok = p->lx.tok;
+    if (tok == BT_LBRACE)
+        return bw_p_block(p);
+    if (tok == BT_SEMI) {
+        bw_p_next(p);
+        return bw_node(p, BN_EMPTY);
+    }
+    if (tok == BT_PRINT) {
+        bw_p_next(p);
+        BwNode *n = bw_p_arglist(p);
+        if (n == (BwNode *)0)
+            return (BwNode *)0;
+        n->kind = BN_PRINT;
+        return n;
+    }
+    if (tok == BT_PRINTF) {
+        bw_p_next(p);
+        BwNode *n = bw_p_arglist(p);
+        if (n == (BwNode *)0)
+            return (BwNode *)0;
+        if (n->list.len == 0u) {
+            bw_p_fail(p, "printf requires a format argument");
+            return (BwNode *)0;
+        }
+        n->kind = BN_PRINTF;
+        return n;
+    }
+    if (tok == BT_IF) {
+        bw_p_next(p);
+        if (!bw_p_expect(p, BT_LPAREN, "expected '(' after if"))
+            return (BwNode *)0;
+        bw_p_skip_nl(p);
+        BwNode *cond = bw_p_expr(p);
+        if (cond == (BwNode *)0)
+            return (BwNode *)0;
+        bw_p_skip_nl(p);
+        if (!bw_p_expect(p, BT_RPAREN, "expected ')' after if condition"))
+            return (BwNode *)0;
+        bw_p_skip_nl(p);
+        BwNode *yes = bw_p_stmt(p);
+        if (yes == (BwNode *)0)
+            return (BwNode *)0;
+        BwNode *n = bw_node(p, BN_IF);
+        n->a = cond;
+        n->b = yes;
+        while (p->lx.tok == BT_SEMI || p->lx.tok == BT_NEWLINE)
+            bw_p_next(p);
+        if (p->lx.tok == BT_ELSE) {
+            bw_p_next(p);
+            bw_p_skip_nl(p);
+            n->c = bw_p_stmt(p);
+            if (n->c == (BwNode *)0)
+                return (BwNode *)0;
+        }
+        return n;
+    }
+    if (tok == BT_WHILE) {
+        bw_p_next(p);
+        if (!bw_p_expect(p, BT_LPAREN, "expected '(' after while"))
+            return (BwNode *)0;
+        bw_p_skip_nl(p);
+        BwNode *cond = bw_p_expr(p);
+        if (cond == (BwNode *)0)
+            return (BwNode *)0;
+        bw_p_skip_nl(p);
+        if (!bw_p_expect(p, BT_RPAREN, "expected ')' after while condition"))
+            return (BwNode *)0;
+        bw_p_skip_nl(p);
+        BwNode *body = bw_p_stmt(p);
+        if (body == (BwNode *)0)
+            return (BwNode *)0;
+        BwNode *n = bw_node(p, BN_WHILE);
+        n->a = cond;
+        n->b = body;
+        return n;
+    }
+    if (tok == BT_FOR) {
+        bw_p_next(p);
+        if (!bw_p_expect(p, BT_LPAREN, "expected '(' after for"))
+            return (BwNode *)0;
+        bw_p_skip_nl(p);
+        BwNode *init = (BwNode *)0;
+        if (p->lx.tok != BT_SEMI) {
+            init = bw_p_expr(p);
+            if (init == (BwNode *)0)
+                return (BwNode *)0;
+        }
+        if (!bw_p_expect(p, BT_SEMI, "expected ';' in for"))
+            return (BwNode *)0;
+        bw_p_skip_nl(p);
+        BwNode *cond = (BwNode *)0;
+        if (p->lx.tok != BT_SEMI) {
+            cond = bw_p_expr(p);
+            if (cond == (BwNode *)0)
+                return (BwNode *)0;
+        }
+        if (!bw_p_expect(p, BT_SEMI, "expected ';' in for"))
+            return (BwNode *)0;
+        bw_p_skip_nl(p);
+        BwNode *step = (BwNode *)0;
+        if (p->lx.tok != BT_RPAREN) {
+            step = bw_p_expr(p);
+            if (step == (BwNode *)0)
+                return (BwNode *)0;
+        }
+        if (!bw_p_expect(p, BT_RPAREN, "expected ')' in for"))
+            return (BwNode *)0;
+        bw_p_skip_nl(p);
+        BwNode *body = bw_p_stmt(p);
+        if (body == (BwNode *)0)
+            return (BwNode *)0;
+        BwNode *n = bw_node(p, BN_FOR);
+        n->a = init;
+        n->b = cond;
+        n->c = step;
+        n->d = body;
+        return n;
+    }
+    if (tok == BT_NEXT) {
+        bw_p_next(p);
+        return bw_node(p, BN_NEXT);
+    }
+    if (tok == BT_BREAK) {
+        bw_p_next(p);
+        return bw_node(p, BN_BREAK);
+    }
+    if (tok == BT_CONTINUE) {
+        bw_p_next(p);
+        return bw_node(p, BN_CONTINUE);
+    }
+    if (tok == BT_EXIT) {
+        bw_p_next(p);
+        BwNode *n = bw_node(p, BN_EXIT);
+        if (bw_starts_expr(p->lx.tok)) {
+            n->a = bw_p_expr(p);
+            if (n->a == (BwNode *)0)
+                return (BwNode *)0;
+        }
+        return n;
+    }
+    BwNode *expr = bw_p_expr(p);
+    if (expr == (BwNode *)0)
+        return (BwNode *)0;
+    if (!bw_ends_stmt(p->lx.tok)) {
+        bw_p_fail(p, "unexpected token after statement");
+        return (BwNode *)0;
+    }
+    BwNode *n = bw_node(p, BN_EXPR);
+    n->a = expr;
+    return n;
+}
+
+static void bw_program_add(BwParser *p, BwProgram *prog, BwRule rule) {
+    if (prog->count == prog->cap) {
+        size_t ncap = prog->cap == 0u ? 8u : prog->cap * 2u;
+        BwArena *arena = p->arena;
+        BwRule *next = (BwRule *)arena->alloc(ncap * sizeof(BwRule));
+        if (prog->count > 0u)
+            memcpy(next, prog->rules, prog->count * sizeof(BwRule));
+        prog->rules = next;
+        prog->cap = ncap;
+    }
+    prog->rules[prog->count++] = rule;
+}
+
+static int bw_parse_program(const char *src, size_t len, BwArena *arena,
+                            BwRegexPool *pool, BwProgram *prog,
+                            const char **err, int *err_line) {
+    BwParser p;
+    memset(&p, 0, sizeof(p));
+    p.arena = arena;
+    bw_lex_init(&p.lx, src, len, arena, pool);
+    bw_lex_next(&p.lx);
+    if (p.lx.err != (const char *)0) {
+        p.err = p.lx.err;
+        p.err_line = p.lx.tok_line;
+    }
+    memset(prog, 0, sizeof(BwProgram));
+    while (p.err == (const char *)0) {
+        while (p.lx.tok == BT_NEWLINE || p.lx.tok == BT_SEMI)
+            bw_p_next(&p);
+        if (p.err != (const char *)0)
+            break;
+        if (p.lx.tok == BT_EOF)
+            break;
+        BwRule rule;
+        memset(&rule, 0, sizeof(rule));
+        if (p.lx.tok == BT_BEGIN || p.lx.tok == BT_END) {
+            rule.kind = p.lx.tok == BT_BEGIN ? BR_BEGIN : BR_END;
+            bw_p_next(&p);
+            bw_p_skip_nl(&p);
+            rule.action = bw_p_block(&p);
+            if (rule.action == (BwNode *)0)
+                break;
+        } else {
+            rule.kind = BR_MAIN;
+            if (p.lx.tok == BT_LBRACE) {
+                rule.action = bw_p_block(&p);
+            } else {
+                rule.pattern = bw_p_expr(&p);
+                if (rule.pattern == (BwNode *)0)
+                    break;
+                if (p.lx.tok == BT_COMMA) {
+                    bw_p_next(&p);
+                    bw_p_skip_nl(&p);
+                    rule.pattern2 = bw_p_expr(&p);
+                    if (rule.pattern2 == (BwNode *)0)
+                        break;
+                }
+                if (p.lx.tok == BT_LBRACE) {
+                    rule.action = bw_p_block(&p);
+                    if (rule.action == (BwNode *)0)
+                        break;
+                }
+            }
+        }
+        bw_program_add(&p, prog, rule);
+    }
+    if (p.err != (const char *)0) {
+        *err = p.err;
+        *err_line = p.err_line;
+        return -1;
+    }
+    *err = (const char *)0;
+    *err_line = 1;
+    return 0;
+}
+
+#endif

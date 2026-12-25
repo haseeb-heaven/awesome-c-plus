@@ -1,0 +1,745 @@
+/* bawk evaluator: variables, lvalues, operators and builtin functions. */
+#ifndef CPLUS_CLI_CAWK_RUN_HP
+#define CPLUS_CLI_CAWK_RUN_HP
+
+#include "cawk_parse.hp"
+
+typedef struct BwVar {
+    const char *name;
+    size_t name_len;
+    BwValue val;
+} BwVar;
+
+static size_t bw_vars_hash(const char *name, size_t len) {
+    size_t h = (size_t)2166136261u;
+    size_t i;
+    for (i = 0; i < len; i++) {
+        h ^= (size_t)(unsigned char)name[i];
+        h *= (size_t)16777619u;
+    }
+    h ^= h >> 16;
+    return h;
+}
+
+class BwVars {
+    BwArena *arena;
+    BwVar *items;
+    size_t count;
+    size_t cap;
+    size_t *slots;
+    size_t slot_cap;
+
+    BwVars(BwArena *a) {
+        this->arena = a;
+        this->items = (BwVar *)0;
+        this->count = 0;
+        this->cap = 0;
+        this->slots = (size_t *)0;
+        this->slot_cap = 0;
+    }
+
+    void drop(void) {
+        size_t i;
+        for (i = 0; i < this->count; i++)
+            bw_release(&this->items[i].val);
+        free(this->items);
+        free(this->slots);
+        this->items = (BwVar *)0;
+        this->slots = (size_t *)0;
+        this->count = 0;
+        this->cap = 0;
+        this->slot_cap = 0;
+    }
+
+    void rehash(size_t want) {
+        size_t ncap = 32u;
+        size_t *fresh;
+        size_t i;
+        while (ncap < want * 2u)
+            ncap *= 2u;
+        fresh = (size_t *)bw_heap_alloc(ncap * sizeof(size_t));
+        if (fresh == (size_t *)0)
+            return;
+        memset(fresh, 0, ncap * sizeof(size_t));
+        for (i = 0; i < this->count; i++) {
+            size_t pos = bw_vars_hash(this->items[i].name,
+                                      this->items[i].name_len) & (ncap - 1u);
+            while (fresh[pos] != 0u)
+                pos = (pos + 1u) & (ncap - 1u);
+            fresh[pos] = i + 1u;
+        }
+        free(this->slots);
+        this->slots = fresh;
+        this->slot_cap = ncap;
+    }
+
+    BwVar *find(const char *name, size_t len) {
+        size_t i;
+        if (this->slots != (size_t *)0 && this->slot_cap > 0u) {
+            size_t mask = this->slot_cap - 1u;
+            size_t pos = bw_vars_hash(name, len) & mask;
+            for (i = 0; i < this->slot_cap; i++) {
+                size_t v = this->slots[pos];
+                if (v == 0u)
+                    return (BwVar *)0;
+                if (this->items[v - 1u].name_len == len &&
+                    memcmp(this->items[v - 1u].name, name, len) == 0)
+                    return &this->items[v - 1u];
+                pos = (pos + 1u) & mask;
+            }
+            return (BwVar *)0;
+        }
+        for (i = 0; i < this->count; i++) {
+            if (this->items[i].name_len == len &&
+                memcmp(this->items[i].name, name, len) == 0)
+                return &this->items[i];
+        }
+        return (BwVar *)0;
+    }
+
+    size_t slot_index(const char *name, size_t len) {
+        BwVar *v = this->find(name, len);
+        if (v == (BwVar *)0) {
+            BwValue zero = bw_num(0.0);
+            this->set(name, len, &zero);
+            v = this->find(name, len);
+        }
+        return (size_t)(v - this->items);
+    }
+
+    void bump_num_at(size_t idx) {
+        BwVar *v = &this->items[idx];
+        double cur = bw_value_num(&v->val);
+        bw_release(&v->val);
+        v->val = bw_num(cur + 1.0);
+    }
+
+    void set(const char *name, size_t len, const BwValue *v) {
+        BwVar *existing = this->find(name, len);
+        if (existing != (BwVar *)0) {
+            bw_release(&existing->val);
+            existing->val = bw_clone(v);
+            return;
+        }
+        if (this->count == this->cap) {
+            size_t ncap = this->cap == 0u ? 16u : this->cap * 2u;
+            this->items = (BwVar *)bw_heap_resize((char *)this->items,
+                                                  ncap * sizeof(BwVar));
+            this->cap = ncap;
+        }
+        BwVar *slot = &this->items[this->count++];
+        BwArena *arena = this->arena;
+        slot->name = (const char *)arena->copy(name, len);
+        slot->name_len = len;
+        slot->val = bw_clone(v);
+        if (this->slots == (size_t *)0 || this->count * 2u > this->slot_cap) {
+            this->rehash(this->count < 16u ? 16u : this->count);
+        } else {
+            size_t mask = this->slot_cap - 1u;
+            size_t pos = bw_vars_hash(slot->name, len) & mask;
+            while (this->slots[pos] != 0u)
+                pos = (pos + 1u) & mask;
+            this->slots[pos] = this->count;
+        }
+    }
+};
+
+typedef struct BwRun {
+    BwArena *arena;
+    BwRegexPool *pool;
+    BwProgram *prog;
+    BwRecord *rec;
+    BwVars *vars;
+    BwOut *out;
+    const char *err;
+    char errbuf[256];
+    int flow;
+    int exit_code;
+    int exit_set;
+    int running_begin;
+} BwRun;
+
+static void bw_fail(BwRun *rt, const char *msg) {
+    if (rt->err == (const char *)0)
+        rt->err = msg;
+}
+
+static BwVar *bw_vars_find(BwVars *vars, const char *name, size_t len) {
+    BwVar *v = vars->find(name, len);
+    return v;
+}
+
+static size_t bw_vars_slot(BwVars *vars, const char *name, size_t len) {
+    return vars->slot_index(name, len);
+}
+
+static void bw_vars_bump(BwVars *vars, size_t idx) {
+    vars->bump_num_at(idx);
+}
+
+static const char *bw_var_text(BwRun *rt, const char *name, size_t nlen,
+                               char *buf, size_t *out_len) {
+    BwVar *v = bw_vars_find(rt->vars, name, nlen);
+    if (v == (BwVar *)0) { *out_len = 0; return ""; }
+    return bw_text(&v->val, buf, out_len);
+}
+
+static const char *bw_cur_fs(BwRun *rt, char *buf, size_t *len) {
+    return bw_var_text(rt, "FS", 2u, buf, len);
+}
+
+static void bw_vars_set(BwVars *vars, const char *name, size_t len,
+                        const BwValue *v) {
+    vars->set(name, len, v);
+}
+
+static void bw_set_var_str(BwRun *rt, const char *name, size_t nlen,
+                           const char *text, size_t tlen, int strnum) {
+    BwValue v = bw_str_borrow(text, tlen);
+    v.strnum = strnum;
+    bw_vars_set(rt->vars, name, nlen, &v);
+}
+
+static void bw_set_var_num(BwRun *rt, const char *name, size_t nlen,
+                           double num) {
+    BwValue v = bw_num(num);
+    bw_vars_set(rt->vars, name, nlen, &v);
+}
+
+static int bw_get_var(BwRun *rt, const char *name, size_t len, BwValue *out) {
+    if (len == 2u && name[0] == 'N' && name[1] == 'F') {
+        *out = bw_num((double)rt->rec->field_count());
+        return 0;
+    }
+    BwVar *v = bw_vars_find(rt->vars, name, len);
+    if (v == (BwVar *)0) {
+        BwValue empty = bw_str_borrow("", 0u);
+        empty.strnum = 1;
+        *out = empty;
+        return 0;
+    }
+    *out = bw_clone(&v->val);
+    return 0;
+}
+
+static BwValue bw_eval(BwRun *rt, BwNode *n);
+
+#define BW_MAX_FIELDS 1048576L
+
+static int bw_field_index(BwRun *rt, double v, long *out) {
+    if (isnan(v) || v < 0.0 || v > (double)BW_MAX_FIELDS) {
+        bw_fail(rt, "trying to access out of range field");
+        return -1;
+    }
+    *out = (long)v;
+    return 0;
+}
+
+static long bw_clamp_long(double v, long lo, long hi) {
+    if (isnan(v))
+        return 0;
+    if (v < (double)lo)
+        return lo;
+    if (v > (double)hi)
+        return hi;
+    return (long)v;
+}
+
+static int bw_set_named(BwRun *rt, const char *name, size_t len,
+                        const BwValue *val) {
+    if (len == 2u && name[0] == 'N' && name[1] == 'F') {
+        double want_d = bw_value_num(val);
+        if (isnan(want_d) || want_d < 0.0 || want_d > (double)BW_MAX_FIELDS) {
+            bw_fail(rt, "NF set to negative or out of range value");
+            return -1;
+        }
+        long want = (long)want_d;
+        char fsbuf[64];
+        char ofsbuf[64];
+        size_t fslen = 0;
+        size_t ofslen = 0;
+        const char *fs = bw_var_text(rt, "FS", 2u, fsbuf, &fslen);
+        const char *ofs = bw_var_text(rt, "OFS", 3u, ofsbuf, &ofslen);
+        (void)fs;
+        (void)fslen;
+        BwRecord *rec = rt->rec;
+        rec->set_nf(want, ofs, ofslen);
+        return 0;
+    }
+    bw_vars_set(rt->vars, name, len, val);
+    return 0;
+}
+
+static int bw_get_field(BwRun *rt, long k, BwValue *out) {
+    if (k < 0 || k > BW_MAX_FIELDS) {
+        bw_fail(rt, "trying to access out of range field");
+        *out = bw_num(0.0);
+        return -1;
+    }
+    BwRecord *rec = rt->rec;
+    *out = rec->field_value(k);
+    return 0;
+}
+
+static int bw_lvalue_get(BwRun *rt, BwNode *node, BwValue *out) {
+    if (node->kind == BN_VAR)
+        return bw_get_var(rt, node->str, node->slen, out);
+    BwValue idx = bw_eval(rt, node->a);
+    if (rt->err != (const char *)0) {
+        bw_release(&idx);
+        *out = bw_num(0.0);
+        return -1;
+    }
+    double dv = bw_value_num(&idx);
+    bw_release(&idx);
+    long k = 0;
+    if (bw_field_index(rt, dv, &k) != 0) {
+        *out = bw_num(0.0);
+        return -1;
+    }
+    return bw_get_field(rt, k, out);
+}
+
+static int bw_lvalue_set(BwRun *rt, BwNode *node, const BwValue *val) {
+    if (node->kind == BN_VAR)
+        return bw_set_named(rt, node->str, node->slen, val);
+    BwValue idx = bw_eval(rt, node->a);
+    if (rt->err != (const char *)0) {
+        bw_release(&idx);
+        return -1;
+    }
+    double dv = bw_value_num(&idx);
+    bw_release(&idx);
+    long k = 0;
+    if (bw_field_index(rt, dv, &k) != 0)
+        return -1;
+    char fsbuf[64];
+    char ofsbuf[64];
+    size_t fslen = 0;
+    size_t ofslen = 0;
+    const char *fs = bw_var_text(rt, "FS", 2u, fsbuf, &fslen);
+    const char *ofs = bw_var_text(rt, "OFS", 3u, ofsbuf, &ofslen);
+    BwRecord *rec = rt->rec;
+    BwRegexPool *pool = rt->pool;
+    return rec->set_field(k, val, pool, fs, fslen, ofs, ofslen);
+}
+
+static int bw_compare_values(BwRun *rt, const BwValue *a, const BwValue *b,
+                             int *result) {
+    int an = 0;
+    int bn = 0;
+    double av = 0.0;
+    double bv = 0.0;
+    if (a->type == BW_NUM) {
+        an = 1;
+        av = a->num;
+    } else if (a->type == BW_STR && a->strnum) {
+        if (a->len == 0u) {
+            an = 1;
+            av = 0.0;
+        } else {
+            an = bw_parse_number(a->str, a->len, &av);
+        }
+    }
+    if (b->type == BW_NUM) {
+        bn = 1;
+        bv = b->num;
+    } else if (b->type == BW_STR && b->strnum) {
+        if (b->len == 0u) {
+            bn = 1;
+            bv = 0.0;
+        } else {
+            bn = bw_parse_number(b->str, b->len, &bv);
+        }
+    }
+    if (an && bn) {
+        *result = av < bv ? -1 : (av > bv ? 1 : 0);
+        return 0;
+    }
+    char abuf[64];
+    char bbuf[64];
+    size_t alen = 0;
+    size_t blen = 0;
+    const char *as = bw_text(a, abuf, &alen);
+    const char *bs = bw_text(b, bbuf, &blen);
+    size_t min = alen < blen ? alen : blen;
+    int cmp = min > 0u ? memcmp(as, bs, min) : 0;
+    if (cmp == 0)
+        cmp = alen < blen ? -1 : (alen > blen ? 1 : 0);
+    *result = cmp;
+    (void)rt;
+    return 0;
+}
+
+static int bw_regex_of(BwRun *rt, const BwValue *v, BwRegex **out) {
+    if (v->type == BW_REGEX) {
+        *out = v->re;
+        return 0;
+    }
+    char buf[64];
+    size_t len = 0;
+    const char *text = bw_text(v, buf, &len);
+    const char *err = (const char *)0;
+    BwRegexPool *pool = rt->pool;
+    *out = pool->compile(text, len, &err);
+    if (*out == (BwRegex *)0) {
+        bw_fail(rt, "invalid regular expression");
+        return -1;
+    }
+    return 0;
+}
+
+static int bw_truthy(BwRun *rt, const BwValue *v) {
+    size_t rlen = 0;
+    BwRecord *rec = rt->rec;
+    const char *rp = rec->record(&rlen);
+    return bw_value_true(v, rt->pool, rp, rlen);
+}
+
+static BwValue bw_apply_arith(BwRun *rt, int op, double l, double r) {
+    if (op == BT_PLUS)
+        return bw_num(l + r);
+    if (op == BT_MINUS)
+        return bw_num(l - r);
+    if (op == BT_STAR)
+        return bw_num(l * r);
+    if (op == BT_CARET)
+        return bw_num(pow(l, r));
+    if (op == BT_PERCENT) {
+        if (r == 0.0) {
+            bw_fail(rt, "division by zero in mod");
+            return bw_num(0.0);
+        }
+        return bw_num(fmod(l, r));
+    }
+    if (r == 0.0) {
+        bw_fail(rt, "division by zero");
+        return bw_num(0.0);
+    }
+    return bw_num(l / r);
+}
+
+static BwValue bw_builtin(BwRun *rt, BwNode *call) {
+    size_t argc = call->list.len;
+    BwValue args[4];
+    size_t i;
+    for (i = 0; i < argc; i++)
+        args[i] = bw_eval(rt, call->list.items[i]);
+    BwValue result = bw_num(0.0);
+    if (rt->err == (const char *)0) {
+        const char *name = call->str;
+        if (strcmp(name, "length") == 0) {
+            if (argc == 0u) {
+                size_t rlen = 0;
+                BwRecord *rec = rt->rec;
+                rec->record(&rlen);
+                result = bw_num((double)rlen);
+            } else if (args[0].type == BW_NUM) {
+                char buf[64];
+                bw_format_num(args[0].num, buf, sizeof(buf));
+                result = bw_num((double)strlen(buf));
+            } else {
+                result = bw_num((double)args[0].len);
+            }
+        } else if (strcmp(name, "substr") == 0) {
+            char sbuf[64];
+            size_t slen = 0;
+            const char *s = bw_text(&args[0], sbuf, &slen);
+            long start = bw_clamp_long(bw_value_num(&args[1]), -2147483647L,
+                                       2147483647L);
+            long end = (long)slen;
+            if (argc == 3u) {
+                long n = bw_clamp_long(bw_value_num(&args[2]), -2147483647L,
+                                       2147483647L);
+                if (start < 1)
+                    start = 1;
+                if (n < 0)
+                    n = 0;
+                if ((long)slen - (start - 1) < n)
+                    end = (long)slen;
+                else
+                    end = start - 1 + n;
+            } else if (start < 1) {
+                start = 1;
+            }
+            if (start - 1 > (long)slen)
+                start = (long)slen + 1;
+            string out = string("");
+            long k;
+            for (k = start - 1; k < end; k++)
+                out.push_back(s[k]);
+            result = bw_str_copy(out.c_str(), out.len());
+        } else if (strcmp(name, "index") == 0) {
+            char sbuf[64];
+            char tbuf[64];
+            size_t slen = 0;
+            size_t tlen = 0;
+            const char *s = bw_text(&args[0], sbuf, &slen);
+            const char *t = bw_text(&args[1], tbuf, &tlen);
+            long found = 0;
+            if (tlen == 0u) {
+                found = 1;
+            } else if (tlen <= slen) {
+                size_t k;
+                for (k = 0; k + tlen <= slen; k++) {
+                    if (memcmp(s + k, t, tlen) == 0) {
+                        found = (long)k + 1;
+                        break;
+                    }
+                }
+            }
+            result = bw_num((double)found);
+        } else if (strcmp(name, "toupper") == 0 ||
+                   strcmp(name, "tolower") == 0) {
+            char sbuf[64];
+            size_t slen = 0;
+            const char *s = bw_text(&args[0], sbuf, &slen);
+            int up = strcmp(name, "toupper") == 0;
+            string out = string("");
+            size_t k;
+            for (k = 0; k < slen; k++) {
+                char c = s[k];
+                if (up && c >= 'a' && c <= 'z')
+                    c = (char)(c - 'a' + 'A');
+                else if (!up && c >= 'A' && c <= 'Z')
+                    c = (char)(c - 'A' + 'a');
+                out.push_back(c);
+            }
+            result = bw_str_copy(out.c_str(), out.len());
+        } else if (strcmp(name, "int") == 0) {
+            result = bw_num(trunc(bw_value_num(&args[0])));
+        } else {
+            result = bw_num(sqrt(bw_value_num(&args[0])));
+        }
+    }
+    for (i = 0; i < argc; i++)
+        bw_release(&args[i]);
+    return result;
+}
+
+static int bw_cmp_op_value(int op, int cmp) {
+    if (op == BT_EQ) return cmp == 0;
+    if (op == BT_NE) return cmp != 0;
+    if (op == BT_LT) return cmp < 0;
+    if (op == BT_LE) return cmp <= 0;
+    if (op == BT_GT) return cmp > 0;
+    return cmp >= 0;
+}
+
+/* Direct `$kNUM <op> NUM` evaluation: the shape every awk filter uses. */
+static int bw_eval_field_num_cmp(BwRun *rt, BwNode *n, BwValue *out) {
+    BwNode *l = n->a;
+    BwNode *r = n->b;
+    long k = 0;
+    BwValue field;
+    double fv = 0.0;
+    double rv = r->num;
+    int hit = 0;
+    if (l->kind != BN_FIELD || l->a->kind != BN_NUM || r->kind != BN_NUM)
+        return 0;
+    if (n->op != BT_EQ && n->op != BT_NE && n->op != BT_LT &&
+        n->op != BT_LE && n->op != BT_GT && n->op != BT_GE)
+        return 0;
+    if (bw_field_index(rt, l->a->num, &k) != 0) {
+        *out = bw_num(0.0);
+        return 1;
+    }
+    field = rt->rec->field_value(k);
+    if (field.len == 0u || bw_parse_number(field.str, field.len, &fv)) {
+        hit = bw_cmp_op_value(n->op, fv < rv ? -1 : (fv > rv ? 1 : 0));
+    } else {
+        char rbuf[64];
+        size_t rlen = 0;
+        const char *rtext = bw_text(r, rbuf, &rlen);
+        size_t min = field.len < rlen ? field.len : rlen;
+        int cmp = min > 0u ? memcmp(field.str, rtext, min) : 0;
+        if (cmp == 0)
+            cmp = field.len < rlen ? -1 : (field.len > rlen ? 1 : 0);
+        hit = bw_cmp_op_value(n->op, cmp);
+    }
+    *out = bw_num(hit ? 1.0 : 0.0);
+    return 1;
+}
+
+static BwValue bw_eval(BwRun *rt, BwNode *n) {
+    if (n->kind == BN_BIN) {
+        BwValue fast;
+        if (bw_eval_field_num_cmp(rt, n, &fast))
+            return fast;
+    }
+    if (n->kind == BN_NUM)
+        return bw_num(n->num);
+    if (n->kind == BN_STR)
+        return bw_str_borrow(n->str, n->slen);
+    if (n->kind == BN_REGEX) {
+        BwValue v;
+        v.type = BW_REGEX;
+        v.strnum = 0;
+        v.num = 0.0;
+        v.str = (const char *)0;
+        v.len = 0u;
+        v.owned = (char *)0;
+        v.re = n->re;
+        return v;
+    }
+    if (n->kind == BN_VAR) {
+        BwValue out = bw_num(0.0);
+        bw_get_var(rt, n->str, n->slen, &out);
+        return out;
+    }
+    if (n->kind == BN_FIELD) {
+        BwValue idx = bw_eval(rt, n->a);
+        BwValue out = bw_num(0.0);
+        if (rt->err == (const char *)0) {
+            long k = 0;
+            if (bw_field_index(rt, bw_value_num(&idx), &k) == 0)
+                bw_get_field(rt, k, &out);
+        }
+        bw_release(&idx);
+        return out;
+    }
+    if (n->kind == BN_ASSIGN) {
+        BwValue rhs = bw_eval(rt, n->b);
+        if (rt->err != (const char *)0) {
+            bw_release(&rhs);
+            return bw_num(0.0);
+        }
+        if (n->op == BT_ASSIGN) {
+            bw_lvalue_set(rt, n->a, &rhs);
+            return rhs;
+        }
+        BwValue cur = bw_num(0.0);
+        bw_lvalue_get(rt, n->a, &cur);
+        if (rt->err == (const char *)0) {
+            int op = BT_ASSIGN;
+            if (n->op == BT_PLUSEQ) op = BT_PLUS;
+            else if (n->op == BT_MINUSEQ) op = BT_MINUS;
+            else if (n->op == BT_MULEQ) op = BT_STAR;
+            else if (n->op == BT_DIVEQ) op = BT_SLASH;
+            else if (n->op == BT_MODEQ) op = BT_PERCENT;
+            else op = BT_CARET;
+            BwValue next = bw_apply_arith(rt, op, bw_value_num(&cur),
+                                          bw_value_num(&rhs));
+            if (rt->err == (const char *)0)
+                bw_lvalue_set(rt, n->a, &next);
+            bw_release(&cur);
+            bw_release(&rhs);
+            return next;
+        }
+        bw_release(&cur);
+        bw_release(&rhs);
+        return bw_num(0.0);
+    }
+    if (n->kind == BN_UNARY) {
+        BwValue v = bw_eval(rt, n->a);
+        BwValue out = v;
+        if (n->op == BT_NOT) {
+            int t = rt->err == (const char *)0 ? bw_truthy(rt, &v) : 0;
+            bw_release(&v);
+            return bw_num(t ? 0.0 : 1.0);
+        }
+        out = bw_num(n->op == BT_MINUS ? -bw_value_num(&v)
+                                       : bw_value_num(&v));
+        bw_release(&v);
+        return out;
+    }
+    if (n->kind == BN_PREINC || n->kind == BN_POSTINC) {
+        BwValue cur = bw_num(0.0);
+        bw_lvalue_get(rt, n->a, &cur);
+        if (rt->err != (const char *)0) {
+            bw_release(&cur);
+            return bw_num(0.0);
+        }
+        double old = bw_value_num(&cur);
+        bw_release(&cur);
+        BwValue next = bw_num(old + (double)n->op);
+        bw_lvalue_set(rt, n->a, &next);
+        return n->kind == BN_PREINC ? next : bw_num(old);
+    }
+    if (n->kind == BN_TERNARY) {
+        BwValue cond = bw_eval(rt, n->a);
+        int truth = rt->err == (const char *)0 ? bw_truthy(rt, &cond) : 0;
+        bw_release(&cond);
+        if (rt->err != (const char *)0)
+            return bw_num(0.0);
+        return bw_eval(rt, truth ? n->b : n->c);
+    }
+    if (n->kind == BN_CALL)
+        return bw_builtin(rt, n);
+    if (n->kind == BN_BIN) {
+        if (n->op == BT_AND || n->op == BT_OR) {
+            BwValue left = bw_eval(rt, n->a);
+            int lt = rt->err == (const char *)0 ? bw_truthy(rt, &left) : 0;
+            bw_release(&left);
+            if (rt->err != (const char *)0)
+                return bw_num(0.0);
+            if (n->op == BT_AND && !lt)
+                return bw_num(0.0);
+            if (n->op == BT_OR && lt)
+                return bw_num(1.0);
+            BwValue right = bw_eval(rt, n->b);
+            int rtruth = rt->err == (const char *)0 ? bw_truthy(rt, &right) : 0;
+            bw_release(&right);
+            return bw_num(rtruth ? 1.0 : 0.0);
+        }
+        BwValue left = bw_eval(rt, n->a);
+        if (rt->err != (const char *)0) {
+            bw_release(&left);
+            return bw_num(0.0);
+        }
+        BwValue right = bw_eval(rt, n->b);
+        if (rt->err != (const char *)0) {
+            bw_release(&left);
+            bw_release(&right);
+            return bw_num(0.0);
+        }
+        BwValue out = bw_num(0.0);
+        if (n->op == BT_MATCH || n->op == BT_NOMATCH) {
+            char lbuf[64];
+            size_t llen = 0;
+            const char *lt = bw_text(&left, lbuf, &llen);
+            BwRegex *spec = (BwRegex *)0;
+            if (bw_regex_of(rt, &right, &spec) == 0) {
+                BwRegexPool *pool = rt->pool;
+                int hit = pool->matches(spec, lt, llen);
+                if (n->op == BT_NOMATCH)
+                    hit = !hit;
+                out = bw_num(hit ? 1.0 : 0.0);
+            }
+        } else if (n->op == BT_EQ || n->op == BT_NE || n->op == BT_LT ||
+                   n->op == BT_LE || n->op == BT_GT || n->op == BT_GE) {
+            int cmp = 0;
+            bw_compare_values(rt, &left, &right, &cmp);
+            int hit = 0;
+            if (n->op == BT_EQ) hit = cmp == 0;
+            else if (n->op == BT_NE) hit = cmp != 0;
+            else if (n->op == BT_LT) hit = cmp < 0;
+            else if (n->op == BT_LE) hit = cmp <= 0;
+            else if (n->op == BT_GT) hit = cmp > 0;
+            else hit = cmp >= 0;
+            out = bw_num(hit ? 1.0 : 0.0);
+        } else if (n->op == 0) {
+            char lbuf[64];
+            char rbuf[64];
+            size_t llen = 0;
+            size_t rlen = 0;
+            const char *lt = bw_text(&left, lbuf, &llen);
+            const char *rtx = bw_text(&right, rbuf, &rlen);
+            char *joined = bw_heap_alloc(llen + rlen + 1u);
+            memcpy(joined, lt, llen);
+            memcpy(joined + llen, rtx, rlen);
+            joined[llen + rlen] = 0;
+            out = bw_str_own(joined, llen + rlen);
+            out.strnum = 0;
+        } else {
+            out = bw_apply_arith(rt, n->op, bw_value_num(&left),
+                                 bw_value_num(&right));
+        }
+        bw_release(&left);
+        bw_release(&right);
+        return out;
+    }
+    return bw_num(0.0);
+}
+
+#endif

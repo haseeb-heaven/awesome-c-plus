@@ -1,0 +1,75 @@
+bfd 0.1.5 — a file finder in Blood
+
+usage: bfd [OPTIONS] [PATTERN] [PATH...]
+
+  -e, --extension EXT     only files with this extension (repeatable)
+  -t, --type TYPE         f|file, d|directory|dir, l|symlink, x|executable, e|empty,
+                          s|socket, p|pipe, b|block-device, c|char-device (repeatable)
+  -d, --max-depth N       do not descend deeper than N
+      --min-depth N       only entries at least N deep
+      --exact-depth N     only entries exactly N deep
+  -H, --hidden            include hidden entries (--no-hidden overrides it)
+  -I, --no-ignore         do not read .fdignore, .gitignore, .ignore or .git/info/exclude
+      --no-ignore-vcs     keep .ignore and .fdignore, skip .gitignore/.git/info/exclude
+      --ignore-vcs        undo --no-ignore-vcs
+      --no-ignore-parent  skip .gitignore/.ignore/.fdignore above each search root
+      --ignore-parent     undo --no-ignore-parent
+      --no-require-git    apply git ignore files outside a repository too
+      --require-git       undo --no-require-git (the default)
+      --ignore-file FILE  also read FILE as a .gitignore-format rule file (repeatable, lowest tier)
+      --ignore-contain NAME   skip a directory holding an entry named NAME (e.g. CACHEDIR.TAG)
+  -u, --unrestricted      -H -I
+  -L, --follow            follow symbolic links
+      --no-follow         do not follow symbolic links (default)
+  -E, --exclude GLOB      skip entries matching GLOB (repeatable; a malformed glob is refused)
+  -C, --base-directory DIR   run the search from DIR (records print relative to it)
+      --search-path DIR   an alternative root set to a positional PATH (repeatable)
+      --tracked           list Git's tracked files under each PATH (reads .git/index, no tree walk)
+      --and PATTERN       also require PATTERN (repeatable; a regex unless -g/-F/--exact)
+  -S, --size SPEC         only files of this size: [+|-]N[b|k|m|g|t|ki|mi|gi|ti] (repeatable)
+      --changed-within WHEN   only entries modified in the last WHEN (10min, 2h, 3d, 1w, 1mo, 1y, 2 hours) or after a date (2020-01-01, 2020-01-01T12:00:00Z)
+      --change-newer-than WHEN, --newer WHEN, --changed-after WHEN   aliases of --changed-within
+      --changed-before WHEN   only entries modified before that same kind of WHEN
+      --change-older-than WHEN, --older WHEN   aliases of --changed-before
+  -o, --owner USER:GROUP  only entries owned by USER and/or GROUP (a numeric id, a name from
+                          /etc/passwd or /etc/group, or on macOS a Directory Services account;
+                          a leading ! excludes; POSIX only, refused on Windows)
+  -x, --exec CMD...       run CMD once per result instead of printing it
+  -X, --exec-batch CMD... run CMD once with every result (placeholders: {}, {/}, {//}, {.}, {/.})
+      --batch-size N      the most results one -X child takes (0 = bfd's own cap)
+  -j, --threads N         worker threads for parallel search (0 = auto: up to 32, or 8 on
+                          macOS; 1 = serial)
+  -1                      stop after the first result
+  -l, --list-details      list results like 'ls -l -h' (one row per entry, as fd's batch ls)
+      --max-results N     stop after N results
+      --prune             do not descend into directories that match
+      --one-file-system   do not cross filesystem boundaries
+  -F, --fixed-strings     PATTERN is a plain substring (alias: --literal)
+  -g, --glob              PATTERN is a shell glob
+      --exact             PATTERN must equal the whole name (or path with -p), literally
+      --regex             PATTERN is a regular expression (the default; undoes -g)
+  -p, --full-path         match the full absolute path, as fd does
+  -i, --ignore-case       fold ASCII case (default: smart case)
+  -s, --case-sensitive    never fold case
+  -0, --print0            end each path with NUL
+  -a, --absolute-path     print absolute paths (--relative-path overrides it)
+      --relative-path     undo -a/--absolute-path
+      --path-separator SEP    print SEP between path components instead of the native separator
+      --format TEMPLATE   print TEMPLATE per result: {}, {/}, {//}, {.}, {/.}; {{ and }} are literal
+      --strip-cwd-prefix[=auto|always|never]  drop a leading ./ (default: auto; keeps ./ for -0, -x/-X, or explicit PATH)
+  -c, --color WHEN        never, always or auto
+      --hyperlink[=auto|always|never]  wrap each path in an OSC 8 file:// link (bare = auto)
+  -q, --quiet             no output; stop at the first match
+      --has-results       alias for --quiet: exit 1 when nothing matched
+      --show-errors       report entries the walk could not read (fd is quiet by default)
+  -h, --help              this text
+  -V, --version           the version
+
+.fdignore rules outrank .ignore, .gitignore and the global gitignore, as in fd.
+--tracked reads the file set from Git's index: exactly the paths 'git ls-files' names under each
+PATH, so untracked and ignored files never appear and a deleted path still does. It reads
+<git_dir>/index and lists nothing else, stat'ing a worktree file only for -t e, -t x, -S and
+--changed-*. -H still hides dot-entries, -t d matches only submodule entries, and -I/-u/-L/
+--prune/--one-file-system have nothing to act on. Outside a repository it exits 1.
+Exits 0 after a search that ran (1 only for -q/--has-results with no match, when no
+root could be searched, or when --tracked found no repository), 2 on a bad command line.
