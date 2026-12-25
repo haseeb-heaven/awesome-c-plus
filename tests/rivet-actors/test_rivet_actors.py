@@ -405,3 +405,424 @@ def test_usage_errors(tmp_path):
     assert p.returncode == 2 and "unknown command" in p.stderr
     p = subprocess.run([str(binary()), "--version"], capture_output=True, text=True)
     assert p.returncode == 0 and "rivet-actors" in p.stdout
+
+
+# --------------------------------------------------------------------------
+# RivetKit-style API: type + key, actions, events, connections, kv,
+# schedules, sleep and the in-process mock client
+# --------------------------------------------------------------------------
+
+ROOM_SCRIPT = """
+actor room
+    state messages = 0
+    state last = ""
+    event "message"
+    event "online"
+    event "offline"
+
+    action say text
+        add messages 1
+        set last $text
+        kvset "last" $text
+        broadcast "message" $text
+        return messages
+
+    action bump
+        add messages 1
+        broadcast "message" messages
+        return messages
+
+    action recall
+        kvget "last" last
+        return last
+
+    action two a b
+        add messages $a
+        add messages $b
+        return messages
+
+    action whisper text
+        sendto $conn "message" $text
+        return "sent"
+
+    action wait delay who
+        schedule $delay "expire" $who
+        return "scheduled"
+
+    action expire who
+        append last $who
+        broadcast "message" last
+        return last
+
+    action snooze ms
+        sleep $ms
+        return "zzz"
+
+    action forget
+        kvdel "last"
+        return "ok"
+
+    onConnect
+        set conn.user $param.user
+        broadcast "online" $conn.user
+
+    onDisconnect
+        broadcast "offline" $conn.user
+"""
+
+
+class Sub:
+    """A JSON-lines socket that can subscribe to an actor and read replies/events."""
+
+    def __init__(self, port):
+        self.s = socket.create_connection(("127.0.0.1", port), timeout=5)
+        self.s.settimeout(3)
+        self.buf = b""
+
+    def _line(self, timeout=3):
+        self.s.settimeout(timeout)
+        while b"\n" not in self.buf:
+            chunk = self.s.recv(4096)
+            if not chunk:
+                return ""
+            self.buf += chunk
+        line, self.buf = self.buf.split(b"\n", 1)
+        return line.decode()
+
+    def send(self, **req):
+        self.s.sendall((json.dumps(req) + "\n").encode())
+
+    def req(self, **req):
+        self.send(**req)
+        return json.loads(self._line())
+
+    def call(self, type_, key, action, *args):
+        return self.req(op="call", type=type_, key=key, action=action, args=list(args))
+
+    def event(self):
+        line = self._line()
+        assert line, "connection closed before event"
+        return json.loads(line)
+
+    def no_message(self, timeout=0.15):
+        try:
+            return self._line(timeout) == ""
+        except socket.timeout:
+            return True
+
+    def close(self):
+        try:
+            self.s.close()
+        except OSError:
+            pass
+
+
+def room_rt(tmp_path, data_dir=None):
+    return Runtime(tmp_path, ROOM_SCRIPT, data_dir=data_dir, name="room.rvt").start()
+
+
+def test_get_or_create_by_type_and_key(tmp_path):
+    rt = room_rt(tmp_path)
+    try:
+        r = rt.rpc(op="call", type="room", key="a", action="say", args=["hi"])
+        assert r["ok"] is True and r["result"] == 1
+        assert r["actor"] == "room:a" and r["key"] == "a"
+        assert r["state"] == {"messages": 1, "last": "hi"}
+        # same key -> same actor and state
+        r = rt.rpc(op="call", type="room", key="a", action="bump")
+        assert r["result"] == 2 and r["state"]["messages"] == 2
+        # new key -> a fresh actor
+        r = rt.rpc(op="call", type="room", key="b", action="bump")
+        assert r["result"] == 1 and r["state"] == {"messages": 1, "last": ""}
+        # getOrCreate op returns the existing state without creating a duplicate
+        go = rt.rpc(op="getOrCreate", type="room", key="a")
+        assert go["ok"] is True and go["state"]["messages"] == 2
+        names = sorted(a["name"] for a in rt.rpc(op="list")["actors"])
+        assert names == ["room", "room:a", "room:b"]
+        keys = {a["key"] for a in rt.rpc(op="list")["actors"] if a["type"] == "room"}
+        assert keys == {"", "a", "b"}
+        assert (rt.data / "room_3aa.jsonl").exists()
+        assert (rt.data / "room_3ab.jsonl").exists()
+    finally:
+        rt.stop()
+
+
+def test_keyed_actors_survive_restart(tmp_path):
+    rt = room_rt(tmp_path)
+    rt.rpc(op="call", type="room", key="alice", action="say", args=["hello"])
+    rt.rpc(op="call", type="room", key="bob", action="bump")
+    rt.stop()
+    rt2 = room_rt(tmp_path, data_dir=rt.data)
+    try:
+        assert rt2.rpc(op="getOrCreate", type="room", key="alice")["state"] == {"messages": 1, "last": "hello"}
+        assert rt2.rpc(op="getOrCreate", type="room", key="bob")["state"] == {"messages": 1, "last": ""}
+        r = rt2.rpc(op="call", type="room", key="alice", action="bump")
+        assert r["result"] == 2
+    finally:
+        rt2.stop()
+
+
+def test_action_named_params_and_return_values(tmp_path):
+    rt = room_rt(tmp_path)
+    try:
+        r = rt.rpc(op="call", type="room", action="two", args=["3", "4"])
+        assert r["ok"] is True and r["result"] == 7
+        assert r["state"]["messages"] == 7
+        r = rt.rpc(op="call", type="room", action="say", arg="single")
+        assert r["result"] == 8 and r["state"]["last"] == "single"
+        bad = rt.rpc(op="call", type="room", action="nope")
+        assert bad["ok"] is False and "no action" in bad["error"]
+        bad = rt.rpc(op="call", type="ghost", key="x", action="say")
+        assert bad["ok"] is False and "unknown actor type" in bad["error"]
+        bad = rt.rpc(op="call", type="room", action="two", args=["1"])  # missing arg -> 0
+        assert bad["ok"] is True and bad["result"] == 9  # 8 + 1 + missing arg -> 0
+    finally:
+        rt.stop()
+
+
+def test_connect_broadcast_events_hooks_and_connections(tmp_path):
+    rt = room_rt(tmp_path)
+    s1 = s2 = None
+    try:
+        s1 = Sub(rt.port)
+        r = s1.req(op="connect", type="room", key="general", params={"user": "ada"})
+        assert r["ok"] is True and r["conn_id"] == "c1"
+        assert r["params"] == {"user": "ada"} and r["vars"] == {"user": "ada"}
+        assert r["state"] == {"messages": 0, "last": ""}
+        # onConnect broadcast
+        ev = s1.event()
+        assert ev == {"event": "online", "data": "ada", "actor": "room:general"}
+
+        s2 = Sub(rt.port)
+        r = s2.req(op="subscribe", type="room", key="general", params={"user": "bob"})
+        assert r["ok"] is True and r["conn_id"] == "c2"
+        assert r["vars"] == {"user": "bob"}
+        assert s2.event()["data"] == "bob"
+        assert s1.event() == {"event": "online", "data": "bob", "actor": "room:general"}
+
+        conns = s1.req(op="connections", type="room", key="general")
+        assert [c["conn_id"] for c in conns["connections"]] == ["c1", "c2"]
+        assert conns["connections"][0]["params"] == {"user": "ada"}
+        assert conns["connections"][0]["vars"] == {"user": "ada"}
+        assert conns["connections"][1]["actor"] == "room:general"
+        assert rt.rpc(op="stats")["connections"] == 2
+
+        # an action broadcast reaches every connected client
+        r = s2.call("room", "general", "say", "hi all")
+        assert r["ok"] is True and r["result"] == 1
+        assert s2.event() == {"event": "message", "data": "hi all", "actor": "room:general"}
+        assert s1.event() == {"event": "message", "data": "hi all", "actor": "room:general"}
+
+        # sendto targets only the calling connection
+        r = s2.call("room", "general", "whisper", "psst")
+        assert r["result"] == "sent"
+        assert s2.event() == {"event": "message", "data": "psst", "actor": "room:general"}
+        assert s1.no_message()
+
+        # explicit disconnect runs onDisconnect for the other connections
+        r = s2.req(op="disconnect")
+        assert r["ok"] is True and r["disconnected"] is True
+        assert s1.event() == {"event": "offline", "data": "bob", "actor": "room:general"}
+        conns = s1.req(op="connections")["connections"]
+        assert [c["conn_id"] for c in conns] == ["c1"]
+        # the disconnected socket can connect again
+        r = s2.req(op="connect", type="room", key="general", params={"user": "bob"})
+        assert r["ok"] is True and r["conn_id"] == "c3"
+        assert s2.event()["event"] == "online"
+        assert s1.event()["event"] == "online"
+
+        # closing the socket outright also runs onDisconnect
+        s2.close()
+        s2 = None
+        assert s1.event() == {"event": "offline", "data": "bob", "actor": "room:general"}
+
+        # connect creates a brand new keyed actor and reports its state
+        s3 = Sub(rt.port)
+        r = s3.req(op="connect", type="room", key="fresh", params={"user": "eve"})
+        assert r["ok"] is True and r["actor"] == "room:fresh" and r["state"]["messages"] == 0
+        assert s3.event()["data"] == "eve"
+        s3.close()
+    finally:
+        if s1:
+            s1.close()
+        if s2:
+            s2.close()
+        rt.stop()
+
+
+def test_durable_schedule_fires_after_restart(tmp_path):
+    rt = room_rt(tmp_path)
+    s = Sub(rt.port)
+    s.req(op="connect", type="room", key="sched", params={"user": "ada"})
+    assert s.event()["event"] == "online"
+    r = s.call("room", "sched", "wait", "300", "later")
+    assert r["ok"] is True and r["result"] == "scheduled"
+    assert (rt.data / "room_3asched.sched.jsonl").exists()
+    s.close()
+    rt.stop()
+
+    rt2 = room_rt(tmp_path, data_dir=rt.data)
+    s2 = Sub(rt2.port)
+    try:
+        s2.req(op="connect", type="room", key="sched", params={"user": "ada"})
+        assert s2.event()["event"] == "online"
+        ev = s2.event()
+        assert ev == {"event": "message", "data": "later", "actor": "room:sched"}
+        state = rt2.rpc(op="getOrCreate", type="room", key="sched")["state"]
+        assert state["last"] == "later"
+    finally:
+        s2.close()
+        rt2.stop()
+
+
+def test_rpc_schedule_op(tmp_path):
+    rt = room_rt(tmp_path)
+    try:
+        r = rt.rpc(op="schedule", type="room", key="k", delay_ms=120, action="expire", arg="due")
+        assert r["ok"] is True and r["id"] >= 1
+        time.sleep(0.35)
+        state = rt.rpc(op="getOrCreate", type="room", key="k")["state"]
+        assert state["last"] == "due"
+        bad = rt.rpc(op="schedule", type="room", key="k", delay_ms=10, action="nope")
+        assert bad["ok"] is False and "unknown action" in bad["error"]
+    finally:
+        rt.stop()
+
+
+def test_kv_actions_rpc_and_restart(tmp_path):
+    rt = room_rt(tmp_path)
+    try:
+        rt.rpc(op="call", type="room", key="kv", action="say", args=["alpha"])
+        g = rt.rpc(op="kv.get", type="room", key="kv", k="last")
+        assert g["ok"] is True and g["value"] == "alpha" and g["found"] is True
+        r = rt.rpc(op="call", type="room", key="kv", action="recall")
+        assert r["result"] == "alpha"
+        s = rt.rpc(op="kv.set", type="room", key="kv", k="visits", v="42")
+        assert s["ok"] is True and s["value"] == 42
+        listing = rt.rpc(op="kv.list", type="room", key="kv")["kv"]
+        assert listing == {"last": "alpha", "visits": 42}
+        d = rt.rpc(op="call", type="room", key="kv", action="forget")
+        assert d["result"] == "ok"
+        assert rt.rpc(op="kv.get", type="room", key="kv", k="last")["found"] is False
+        missing = rt.rpc(op="kv.get", type="room", key="other", k="nope")
+        assert missing["found"] is False
+    finally:
+        rt.stop()
+    rt2 = room_rt(tmp_path, data_dir=rt.data)
+    try:
+        listing = rt2.rpc(op="kv.list", type="room", key="kv")["kv"]
+        assert listing == {"visits": 42}
+        r = rt2.rpc(op="call", type="room", key="kv", action="recall")
+        assert r["result"] == ""  # "last" was forgotten, survives the restart
+        rt2.rpc(op="call", type="room", key="kv", action="say", args=["beta"])
+    finally:
+        rt2.stop()
+    rt3 = room_rt(tmp_path, data_dir=rt.data)
+    try:
+        assert rt3.rpc(op="call", type="room", key="kv", action="recall")["result"] == "beta"
+    finally:
+        rt3.stop()
+
+
+def test_sleep_marks_actor_and_wakes_on_request(tmp_path):
+    rt = room_rt(tmp_path)
+    try:
+        r = rt.rpc(op="call", type="room", key="nap", action="snooze", args=["150"])
+        assert r["result"] == "zzz"
+        actors = {a["name"]: a for a in rt.rpc(op="list")["actors"]}
+        assert actors["room:nap"]["sleeping"] is True
+        time.sleep(0.3)
+        actors = {a["name"]: a for a in rt.rpc(op="list")["actors"]}
+        assert actors["room:nap"]["sleeping"] is False
+
+        rt.rpc(op="call", type="room", key="nap", action="snooze", args=["5000"])
+        assert {a["name"]: a for a in rt.rpc(op="list")["actors"]}["room:nap"]["sleeping"] is True
+        # any request wakes the actor immediately
+        g = rt.rpc(op="getOrCreate", type="room", key="nap")
+        assert g["sleeping"] is False
+    finally:
+        rt.stop()
+
+
+def test_cli_call(tmp_path):
+    rt = room_rt(tmp_path)
+    try:
+        p = rt.cli("call", rt.port, "room:cli", "say", "hey")
+        reply = json.loads(p.stdout)
+        assert reply["ok"] is True and reply["result"] == 1 and reply["key"] == "cli"
+        p = rt.cli("call", rt.port, "room", "bump")
+        assert json.loads(p.stdout)["result"] == 1
+        p = rt.cli("call", rt.port, "room", "nope", check=False)
+        assert p.returncode == 1 and json.loads(p.stdout)["ok"] is False
+    finally:
+        rt.stop()
+
+
+def test_mock_in_process_no_network(tmp_path):
+    script = tmp_path / "room.rvt"
+    script.write_text(ROOM_SCRIPT)
+    p = subprocess.run([str(binary()), "mock", str(script), "room:k.say", "hello"],
+                       capture_output=True, text=True, timeout=10)
+    assert p.returncode == 0, p.stderr
+    reply = json.loads(p.stdout)
+    assert reply["ok"] is True and reply["result"] == 1
+    assert reply["state"] == {"messages": 1, "last": "hello"}
+    assert reply["events"] == [{"event": "message", "data": "hello", "actor": "room:k"}]
+
+    # bracket key syntax and multiple args
+    p = subprocess.run([str(binary()), "mock", str(script), "room[sum].two", "3", "4"],
+                       capture_output=True, text=True, timeout=10)
+    reply = json.loads(p.stdout)
+    assert reply["result"] == 7 and reply["key"] == "sum"
+
+    # no --data: each invocation starts from the script's defaults
+    p = subprocess.run([str(binary()), "mock", str(script), "room:k.bump"],
+                       capture_output=True, text=True, timeout=10)
+    assert json.loads(p.stdout)["result"] == 1
+
+    # --data gives a durable in-process store shared across mock invocations
+    data = tmp_path / "mockdata"
+    args = [str(binary()), "mock", str(script), "--data", str(data)]
+    p = subprocess.run([str(binary()), "mock", str(script), "room:k.say", "first", "--data", str(data)],
+                       capture_output=True, text=True, timeout=10)
+    assert json.loads(p.stdout)["result"] == 1
+    p = subprocess.run([str(binary()), "mock", str(script), "room:k.bump", "--data", str(data)],
+                       capture_output=True, text=True, timeout=10)
+    assert json.loads(p.stdout)["result"] == 2
+    p = subprocess.run([str(binary()), "mock", str(script), "room:k.recall", "--data", str(data)],
+                       capture_output=True, text=True, timeout=10)
+    assert json.loads(p.stdout)["result"] == "first"
+
+    # unknown action fails with exit code 1
+    p = subprocess.run([str(binary()), "mock", str(script), "room.nope"],
+                       capture_output=True, text=True, timeout=10)
+    assert p.returncode == 1 and json.loads(p.stdout)["ok"] is False
+
+
+def test_check_reports_new_dsl_and_validates(tmp_path):
+    p = tmp_path / "room.rvt"
+    p.write_text(ROOM_SCRIPT)
+    out = subprocess.run([str(binary()), "check", str(p)], capture_output=True, text=True).stdout
+    assert "actor room: 2 field(s), 11 handler(s), 0 timer(s)" in out
+    assert 'event "message"' in out
+    assert 'action "say" text:' in out
+    assert "broadcast message $text" in out
+    assert "return messages" in out
+    assert "onConnect: connset user=$param.user" in out
+    assert "onDisconnect:" in out
+    assert "schedule $delay expire $who" in out
+
+    bad_cases = [
+        ('actor a\n  event "ok"\n  action go\n    broadcast "nope" 1\n', "undeclared event"),
+        ('actor a\n  action go\n    schedule 10 "missing"\n', "unknown action"),
+        ('actor a\n  action go\n    kvget "k" ghost\n    return 1\n', "undeclared field"),
+        ('actor a\n  onConnect\n    set conn.x 1\n  onDisconnect\n    set conn.y 2\n', None),
+    ]
+    for body, fragment in bad_cases:
+        q = tmp_path / "bad.rvt"
+        q.write_text(body)
+        proc = subprocess.run([str(binary()), "check", str(q)], capture_output=True, text=True)
+        if fragment is None:
+            assert proc.returncode == 0, proc.stderr
+        else:
+            assert proc.returncode == 1 and fragment in proc.stderr
