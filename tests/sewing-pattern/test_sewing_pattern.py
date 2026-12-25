@@ -134,7 +134,7 @@ class SewingHeadlessTest(unittest.TestCase):
         self.assertIn("sewing-pattern", r.stdout)
 
 
-@unittest.skipUnless(sys.platform == "darwin", "AppKit GUI test runs on macOS only")
+@unittest.skipUnless(sys.platform == "darwin", "SDL3 GUI test runs on macOS only")
 class SewingGuiTest(unittest.TestCase):
     def test_window_runs_and_exports(self):
         out_dir = Path.home() / "sewing-pattern-out"

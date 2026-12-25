@@ -8,14 +8,14 @@ A fast text reader written in C+: the file is **memory-mapped**, a **paged line 
 
 ## Why C+?
 
-The index, layout, search and benchmark loop live in `src/theos_core.cp` (plain C in a `.cp` source compiled with the C+ driver, `--release`). The AppKit window is a custom `NSView` that draws the rows the C+ layout produced (`src/reader.m`), linked into the same binary. The alpha 0.3.3 analyzer cannot verify the mmap/arena owner lifetimes, so the driver runs with `--legacy-c`.
+The index, layout, search, benchmark loop and SDL3 window/UI live in `src/theos_core.cp` with its API declared in `src/theos_core.h`, compiled by the C+ driver in default checked mode (`c+ build --release`) on the C+ stdlib SDL3 facade (`stdlib/gfx_sdl3.hp`, `stdlib/input.hp`).
 
 ## How it works
 
 * **mmap text** — `open` + `mmap(PROT_READ, MAP_PRIVATE)`; zero copies of the file.
 * **Paged line index** — line descriptors `(offset, length)` live in 1024-line pages, so a 10M-line file is a linked list of pages with O(1) lookup by page number.
 * **Chapters** — lines starting with `#`/`##` or `Chapter N` are indexed as chapters with their titles.
-* **Arena-backed layout** — `theos_layout` resets a 16 KiB-page arena each frame and allocates one 24-byte row descriptor per visible line; the AppKit view draws them with truncation. No per-frame `malloc`.
+* **Arena-backed layout** — `theos_layout` resets a 16 KiB-page arena each frame and allocates one 24-byte row descriptor per visible line; the SDL3 view draws them with truncation. No per-frame `malloc`.
 * **Search** — case-insensitive scan over the mmap maps byte hits back to line numbers with a binary search over the line index.
 
 ## Usage
@@ -39,7 +39,7 @@ export PATH="$HOME/.capy/work/cplus-sdk/bin:$PATH"
 ```
 
 Linux: `./build.sh` builds the headless CLI (`--stats`, `--chapters`, `--search`, `--bench-scroll`, `--selftest`).
-Windows: see `build.ps1` (GUI unsupported: AppKit shim; headless command documented).
+Windows: see `build.ps1` (requires SDL3 development files).
 
 ## Tests
 

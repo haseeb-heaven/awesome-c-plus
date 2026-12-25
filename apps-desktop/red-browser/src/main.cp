@@ -1,12 +1,14 @@
-/* red-browser - tiny native browser (AppKit + WKWebView)
+/* red-browser - tiny native browser (Modern C+ SDL3 window/UI)
  * C+ side: CLI parsing, URL normalization, embedded start page.
  */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
-
-extern void rb_run(const char *start_url, const char *start_page_html);
+#include "cplus/cplus.h"
+#include "red_browser.h"
+#include "stdlib/gfx_sdl3.hp"
+#include "stdlib/input.hp"
 
 static const char *START_PAGE_HEAD =
     "<!doctype html><html><head><meta charset='utf-8'><title>Red Browser</title>"
@@ -23,13 +25,13 @@ static const char *START_PAGE_HEAD =
     ".hint{margin-top:24px;font-size:12px;color:#a27572;}"
     "</style></head><body><div class='card'>"
     "<div class='mark'>R</div><h1>Red Browser</h1>"
-    "<p class='sub'>A tiny native browser written in C+ &middot; AppKit window, WKWebView engine, zero idle CPU.</p>"
+    "<p class='sub'>A tiny native browser written in C+ &middot; SDL3 window, built-in start page, near-zero idle CPU.</p>"
     "<div class='links'>";
 
 static const char *START_PAGE_LINKS =
     "<a href='https://github.com/haseeb-heaven/c-plus'>C+ language &rarr;</a>"
     "<a href='https://github.com/haseeb-heaven/c-plus-showcase'>C+ Showcase &rarr;</a>"
-    "<a href='https://developer.apple.com/documentation/webkit/wkwebview'>WKWebView docs &rarr;</a>"
+    "<a href='https://github.com/libsdl-org/SDL'>SDL3 &rarr;</a>"
     "<a href='https://en.wikipedia.org/wiki/Web_browser'>Browser history &rarr;</a>"
     "</div><p class='hint'>Type a URL or search term in the address bar and press Return.</p>"
     "</div></body></html>";
@@ -53,34 +55,37 @@ static int rb_has_scheme(const char *s) {
 }
 
 static int rb_url_encode_spaces(const char *in, char *out, size_t cap) {
+    const char *s = in;
+    char *dst = out;
     size_t w = 0;
-    for (size_t i = 0; in[i] != '\0'; i++) {
-        unsigned char c = (unsigned char)in[i];
-        const char *rep = NULL;
+    for (size_t i = 0; s[i] != '\0'; i++) {
+        unsigned char c = (unsigned char)s[i];
         char tmp[4];
-        if (c == ' ') rep = "+";
-        else if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+        size_t rn = 0;
+        if (c == ' ') {
+            tmp[0] = '+'; tmp[1] = '\0'; rn = 1;
+        } else if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
                  c == '-' || c == '_' || c == '.' || c == '~') {
-            tmp[0] = (char)c; tmp[1] = '\0'; rep = tmp;
+            tmp[0] = (char)c; tmp[1] = '\0'; rn = 1;
         } else {
             snprintf(tmp, sizeof(tmp), "%%%02X", c);
-            rep = tmp;
+            rn = strlen(tmp);
         }
-        size_t rn = strlen(rep);
         if (w + rn + 1 >= cap) return 0;
-        memcpy(out + w, rep, rn);
+        memcpy(dst + w, tmp, rn);
         w += rn;
     }
-    out[w] = '\0';
+    dst[w] = '\0';
     return 1;
 }
 
 /* Normalize a user-typed address bar entry to a loadable URL string. */
 int rb_normalize_url(const char *input, char *out, size_t cap) {
     if (input == NULL || out == NULL || cap < 16) return 0;
-    while (*input == ' ' || *input == '\t' || *input == '\n') input++;
-    size_t len = strlen(input);
-    while (len > 0 && (input[len - 1] == ' ' || input[len - 1] == '\t' || input[len - 1] == '\n' || input[len - 1] == '\r')) len--;
+    const char *in = input;
+    while (*in == ' ' || *in == '\t' || *in == '\n') in++;
+    size_t len = strlen(in);
+    while (len > 0 && (in[len - 1] == ' ' || in[len - 1] == '\t' || in[len - 1] == '\n' || in[len - 1] == '\r')) len--;
     if (len == 0) {
         snprintf(out, cap, "about:blank");
         return 1;
@@ -88,7 +93,7 @@ int rb_normalize_url(const char *input, char *out, size_t cap) {
     if (len >= cap) return 0;
     char trimmed[2048];
     if (len >= sizeof(trimmed)) len = sizeof(trimmed) - 1;
-    memcpy(trimmed, input, len);
+    memcpy(trimmed, in, len);
     trimmed[len] = '\0';
     if (rb_has_scheme(trimmed)) {
         memcpy(out, trimmed, len + 1);
@@ -154,40 +159,163 @@ static int rb_selftest(void) {
     return 1;
 }
 
+
+/* ---------- Modern C+ SDL3 window layer ---------- */
+
+static void rb_html_to_text(const char *html, CPLUS_NULLABLE char *out, size_t cap) {
+    const char *h = html;
+    size_t w = 0;
+    int in_tag = 0;
+    for (size_t i = 0; h[i] != '\0'; i++) {
+        char c = h[i];
+        if (c == '<') { in_tag = 1; continue; }
+        if (c == '>') {
+            in_tag = 0;
+            if (w + 1 < cap) out[w++] = ' ';
+            continue;
+        }
+        if (!in_tag) {
+            if (c == '\n' || c == '\r' || c == '\t') c = ' ';
+            if (w + 1 < cap) out[w++] = c;
+        }
+    }
+    out[w] = '\0';
+}
+
+static int rb_read_local_file(const char *path, CPLUS_NULLABLE char *out, size_t cap) {
+    FILE *f = fopen(path, "rb");
+    if (f == NULL) return 0;
+    size_t got = fread(out, 1, cap - 1, f);
+    fclose(f);
+    out[got] = '\0';
+    return 1;
+}
+
+static void rb_show_page(const char *address, CPLUS_NULLABLE const char *page, char *out, size_t cap) {
+    if (page != NULL && page[0] != '\0') {
+        rb_html_to_text(page, out, cap);
+        return;
+    }
+    if (address != NULL && strncmp(address, "file://", 7) == 0) {
+        if (rb_read_local_file(address + 7, out, cap)) return;
+    }
+    if (address != NULL && address[0] != '\0') {
+        snprintf(out, cap, "Red Browser\\n\\n%s\\n\\n(remote pages are shown as plain text in this SDL3 build)", address);
+    } else {
+        snprintf(out, cap, "Red Browser");
+    }
+}
+
+void rb_run(CPLUS_NULLABLE const char *start_url, const char *start_page_html) {
+    cplus_gfx_window g = {0};
+    if (!cplus_gfx_open(&g, "Red Browser", 960, 640)) return;
+    SDL_StartTextInput(g.window);
+    char address[1024];
+    if (start_url != NULL) snprintf(address, sizeof(address), "%s", start_url);
+    else address[0] = '\0';
+    CPLUS_NULLABLE char *page_buf = (CPLUS_NULLABLE char *)malloc(262144);
+    CPLUS_NULLABLE char *text_buf = (CPLUS_NULLABLE char *)malloc(262144);
+    if (page_buf == NULL || text_buf == NULL) {
+        free(page_buf); free(text_buf);
+        cplus_gfx_close(&g);
+        return;
+    }
+    rb_show_page(address, start_page_html, text_buf, 262144);
+    int running = 1;
+    for (int frame = 0; running; frame++) {
+        SDL_Event ev;
+        while (SDL_PollEvent(&ev)) {
+            if (ev.type == SDL_EVENT_QUIT) running = 0;
+            else if (ev.type == SDL_EVENT_TEXT_INPUT) {
+                const char *t = ev.text.text;
+                if (t != NULL) {
+                    size_t al = strlen(address);
+                    size_t tl = strlen(t);
+                    if (al + tl < sizeof(address) - 1) strcat(address, t);
+                }
+            } else if (ev.type == SDL_EVENT_KEY_DOWN) {
+                SDL_Keycode key = ev.key.key;
+                if (key == SDLK_ESCAPE) running = 0;
+                else if (key == SDLK_BACKSPACE) {
+                    size_t al = strlen(address);
+                    if (al > 0) address[al - 1] = '\0';
+                } else if (key == SDLK_RETURN || key == SDLK_KP_ENTER) {
+                    char normalized[2048];
+                    if (rb_normalize_url(address, normalized, sizeof(normalized))) {
+                        snprintf(address, sizeof(address), "%s", normalized);
+                        char content[262144];
+                        content[0] = '\0';
+                        if (strncmp(normalized, "file://", 7) == 0) {
+                            rb_read_local_file(normalized + 7, content, sizeof(content));
+                        }
+                        if (content[0] != '\0') rb_html_to_text(content, text_buf, 262144);
+                        else rb_show_page(normalized, NULL, text_buf, 262144);
+                    }
+                }
+            }
+        }
+        cplus_gfx_clear(&g, 255, 247, 245);
+        cplus_gfx_rect(&g, 0, 0, 960, 44, 255, 255, 255);
+        cplus_gfx_rect(&g, 12, 8, 936, 28, 255, 240, 238);
+        cplus_gfx_color(&g, 136, 30, 35);
+        cplus_gfx_text(&g, 18, 16, address[0] ? address : "Type a URL or search term and press Return");
+        cplus_gfx_color(&g, 42, 20, 20);
+        int row = 0;
+        size_t pos = 0;
+        size_t full = strlen(text_buf);
+        char line[130];
+        while (pos < full && row < 34) {
+            size_t n = full - pos;
+            if (n > 110) n = 110;
+            memcpy(line, text_buf + pos, n);
+            line[n] = '\0';
+            cplus_gfx_text(&g, 16, 60 + row * 15, line);
+            pos += n;
+            row++;
+        }
+        cplus_gfx_present(&g);
+        SDL_Delay(16);
+    }
+    free(page_buf);
+    free(text_buf);
+    cplus_gfx_close(&g);
+}
+
 int main(int argc, char **argv) {
-    const char *url = NULL;
+    char **args = argv;
+    CPLUS_NULLABLE const char *url = NULL;
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--selftest") == 0) {
+        if (strcmp(args[i], "--selftest") == 0) {
             return rb_selftest();
-        } else if (strcmp(argv[i], "--version") == 0) {
-            printf("red-browser 1.0.0 (C+ / AppKit + WKWebView)\n");
+        } else if (strcmp(args[i], "--version") == 0) {
+            printf("red-browser 1.0.0 (C+ / SDL3)\n");
             return 0;
-        } else if (strcmp(argv[i], "--dump-startpage") == 0) {
+        } else if (strcmp(args[i], "--dump-startpage") == 0) {
             const char *html = rb_start_page_html();
             fputs(html, stdout);
             fputc('\n', stdout);
             if (html != START_PAGE_HEAD) free((void *)html);
             return 0;
-        } else if (strcmp(argv[i], "--normalize") == 0 && i + 1 < argc) {
+        } else if (strcmp(args[i], "--normalize") == 0 && i + 1 < argc) {
             char out[1024];
-            if (rb_normalize_url(argv[i + 1], out, sizeof(out))) {
+            if (rb_normalize_url(args[i + 1], out, sizeof(out))) {
                 printf("%s\n", out);
                 return 0;
             }
             return 1;
-        } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+        } else if (strcmp(args[i], "--help") == 0 || strcmp(args[i], "-h") == 0) {
             printf("usage: red-browser [url]\n");
             printf("       red-browser --selftest         headless URL/start-page tests\n");
             printf("       red-browser --normalize <q>    print the normalized URL\n");
             printf("       red-browser --dump-startpage   print the embedded start page HTML\n");
             printf("       red-browser --version\n");
             return 0;
-        } else if (argv[i][0] != '-') {
-            url = argv[i];
+        } else if (args[i][0] != '-') {
+            url = args[i];
         }
     }
     char normalized[2048];
-    const char *go = NULL;
+    CPLUS_NULLABLE const char *go = NULL;
     if (url != NULL && rb_normalize_url(url, normalized, sizeof(normalized))) go = normalized;
     rb_run(go, rb_start_page_html());
     return 0;

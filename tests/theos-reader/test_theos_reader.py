@@ -100,7 +100,7 @@ class TheosHeadlessTest(unittest.TestCase):
         self.assertIn("theos-reader", r.stdout)
 
 
-@unittest.skipUnless(sys.platform == "darwin", "AppKit GUI test runs on macOS only")
+@unittest.skipUnless(sys.platform == "darwin", "SDL3 GUI test runs on macOS only")
 class TheosGuiTest(unittest.TestCase):
     def test_window_opens_and_scrolls(self):
         proc = subprocess.Popen([str(BIN), str(SAMPLE)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

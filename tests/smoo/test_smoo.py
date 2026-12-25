@@ -48,7 +48,7 @@ class SmooHeadlessTest(unittest.TestCase):
         self.assertIn("SELFTEST PASS 11/11", res.stdout)
 
 
-@unittest.skipUnless(sys.platform == "darwin", "AppKit GUI test runs on macOS only")
+@unittest.skipUnless(sys.platform == "darwin", "SDL3 GUI test runs on macOS only")
 class SmooGuiTest(unittest.TestCase):
     def test_launch_window_with_sample(self):
         sample_copy = Path("/tmp") / f"smoo_test_{os.getpid()}.txt"

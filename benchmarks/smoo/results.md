@@ -27,4 +27,4 @@ Raw output:
 
 Notes:
 * The selftest exercises insert/delete/undo/redo, a 150 KB insert that spills across three 64 KiB add-buffer chunks, byte-exact round-trip through disk, and arena growth.
-* GUI RSS is dominated by AppKit + CoreText; the arena itself is under 2 MB including undo snapshots.
+* GUI RSS is dominated by SDL3 + the window surface; the arena itself is under 2 MB including undo snapshots.

@@ -8,57 +8,16 @@
 #include <stdint.h>
 #include <math.h>
 #include <time.h>
+#include "cplus/cplus.h"
 
-#define SEW_ARENA_BYTES (2u * 1024u * 1024u)
-#define SEW_MAX_COLS 40
-#define SEW_MAX_ROWS 28
-#define SEW_MAX_PARTICLES (SEW_MAX_COLS * SEW_MAX_ROWS)
-#define SEW_MAX_CONSTRAINTS (SEW_MAX_PARTICLES * 3)
-#define SEW_FIXED_DT (1.0f / 60.0f)
-#define SEW_GRAVITY 900.0f
-#define SEW_DAMPING 0.985f
-#define SEW_DEFAULT_ITERS 8
-#define SEW_HANDLES 3
-
-typedef struct {
-    /* particle SoA */
-    float *px;
-    float *py;
-    float *ox;
-    float *oy;
-    float *pinx;
-    float *piny;
-    uint8_t *pinned;
-    /* constraint SoA */
-    int *ca;
-    int *cb;
-    float *crest;
-    float *cstiff;
-    int n;
-    int nc;
-    int cols;
-    int rows;
-    float spacing;
-    float margin;
-    float floor_y;
-    int *handles;
-    int nhandles;
-    int iterations;
-    float wind_base;
-    float wind;
-    float time;
-    int paused;
-    long steps;
-    double acc;
-    /* fixed arena */
-    unsigned char *arena;
-    size_t arena_used;
-    size_t arena_cap;
-} Cloth;
+#include "cloth_core.h"
+#include "stdlib/gfx_sdl3.hp"
+#include "stdlib/input.hp"
+#include <sys/stat.h>
 
 static Cloth g_cloth;
 
-static void *sew_alloc(Cloth *c, size_t bytes) {
+static CPLUS_NULLABLE void *sew_alloc(Cloth *c, size_t bytes) {
     size_t need = (bytes + 7u) & ~(size_t)7u;
     if (c->arena_used + need > c->arena_cap) return NULL;
     unsigned char *p = c->arena + c->arena_used;
@@ -523,20 +482,20 @@ static int sew_selftest(void) {
     const char *json = "/tmp/sew_selftest.json";
     int a = sew_export_svg(&g_cloth, svg);
     int b = sew_export_json(&g_cloth, json);
-    FILE *f = fopen(json, "rb");
+    FILE *fj = fopen(json, "rb");
     long jsz = 0;
-    if (f != NULL) {
-        fseek(f, 0, SEEK_END);
-        jsz = ftell(f);
-        fclose(f);
+    if (fj != NULL) {
+        fseek(fj, 0, SEEK_END);
+        jsz = ftell(fj);
+        fclose(fj);
     }
-    f = fopen(svg, "rb");
+    FILE *fs = fopen(svg, "rb");
     char head[256];
     size_t got = 0;
-    if (f != NULL) {
-        got = fread(head, 1, sizeof(head) - 1, f);
+    if (fs != NULL) {
+        got = fread(head, 1, sizeof(head) - 1, fs);
         head[got] = '\0';
-        fclose(f);
+        fclose(fs);
     }
     if (a && b && jsz > 5000 && strstr(head, "<svg") != NULL) pass++;
     else printf("FAIL: export svg=%d json=%d size=%ld\n", a, b, jsz);
@@ -559,51 +518,120 @@ static int sew_selftest(void) {
     return 1;
 }
 
-extern int sew_run_gui(int cols, int rows, int steps_before_show);
+
+int sew_run_gui(int cols, int rows, int steps_before_show) {
+    (void)cols; (void)rows; (void)steps_before_show;
+    cplus_gfx_window g = {0};
+    if (!cplus_gfx_open(&g, "sewing-pattern", 980, 660)) return 1;
+    int running = 1;
+    struct timespec prev;
+    clock_gettime(CLOCK_MONOTONIC, &prev);
+    for (int frame = 0; running; frame++) {
+        SDL_Event ev;
+        while (SDL_PollEvent(&ev)) {
+            if (ev.type == SDL_EVENT_QUIT) running = 0;
+            else if (ev.type == SDL_EVENT_KEY_DOWN) {
+                SDL_Keycode key = ev.key.key;
+                if (key == SDLK_ESCAPE) running = 0;
+                else if (key == SDLK_G) sew_gust(&g_cloth);
+                else if (key == SDLK_SPACE) g_cloth.paused = !g_cloth.paused;
+                else if (key == SDLK_R) sew_reset(&g_cloth);
+                else if (key == SDLK_S) {
+                    const char *home = getenv("HOME");
+                    char dir[512];
+                    if (home != NULL) snprintf(dir, sizeof(dir), "%s/sewing-pattern-out", home);
+                    else snprintf(dir, sizeof(dir), "/tmp/sewing-pattern-out");
+                    mkdir(dir, 0755);
+                    sew_gui_export(dir);
+                }
+            }
+        }
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        double dt = (double)(now.tv_sec - prev.tv_sec) + (double)(now.tv_nsec - prev.tv_nsec) / 1e9;
+        prev = now;
+        if (dt > 0.1) dt = 0.1;
+        sew_advance(&g_cloth, dt);
+        cplus_gfx_clear(&g, 27, 31, 42);
+        const Cloth *c = &g_cloth;
+        float scene_w = c->margin * 2.0f + (float)(c->cols - 1) * c->spacing;
+        float scene_h = c->floor_y + 40.0f;
+        float scale = 920.0f / scene_w;
+        if (scene_h * scale > 620.0f) scale = 620.0f / scene_h;
+        int ox = 20;
+        int oy = 20;
+        cplus_gfx_line(&g, ox, oy + (int)(c->floor_y * scale), ox + (int)(scene_w * scale), oy + (int)(c->floor_y * scale), 90, 100, 125);
+        cplus_gfx_color(&g, 242, 166, 90);
+        for (int k = 0; k < c->nc; k++) {
+            int a = c->ca[k];
+            int b = c->cb[k];
+            if (a < 0 || a >= c->n || b < 0 || b >= c->n) continue;
+            int x1 = ox + (int)(c->px[a] * scale);
+            int y1 = oy + (int)(c->py[a] * scale);
+            int x2 = ox + (int)(c->px[b] * scale);
+            int y2 = oy + (int)(c->py[b] * scale);
+            cplus_gfx_line(&g, x1, y1, x2, y2, 242, 166, 90);
+        }
+        for (int h = 0; h < c->nhandles; h++) {
+            int idx = c->handles[h];
+            if (idx < 0 || idx >= c->n) continue;
+            cplus_gfx_circle(&g, ox + (int)(c->px[idx] * scale), oy + (int)(c->py[idx] * scale), 8, 255, 209, 102);
+        }
+        cplus_gfx_color(&g, 230, 228, 220);
+        char info[256];
+        snprintf(info, sizeof(info), "sewing-pattern %dx%d  step %ld  G gust  S export  Space pause  R reset", c->cols, c->rows, c->steps);
+        cplus_gfx_text(&g, 16, 640, info);
+        cplus_gfx_present(&g);
+        SDL_Delay(16);
+    }
+    cplus_gfx_close(&g);
+    return 0;
+}
 
 int main(int argc, char **argv) {
+    char **args = argv;
     int steps = -1;
     int bench = 0;
     int cols = 24;
     int rows = 16;
-    const char *svg_path = NULL;
-    const char *json_path = NULL;
+    CPLUS_NULLABLE const char *svg_path = NULL;
+    CPLUS_NULLABLE const char *json_path = NULL;
     int iterations = 8;
     int warm = 0;
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--selftest") == 0) {
+        if (strcmp(args[i], "--selftest") == 0) {
             return sew_selftest();
-        } else if (strcmp(argv[i], "--steps") == 0 && i + 1 < argc) {
-            steps = atoi(argv[i + 1]);
+        } else if (strcmp(args[i], "--steps") == 0 && i + 1 < argc) {
+            steps = atoi(args[i + 1]);
             i++;
-        } else if (strcmp(argv[i], "--bench") == 0) {
+        } else if (strcmp(args[i], "--bench") == 0) {
             bench = 1;
-            if (i + 1 < argc && argv[i + 1][0] != '-') {
-                steps = atoi(argv[i + 1]);
+            if (i + 1 < argc && args[i + 1][0] != '-') {
+                steps = atoi(args[i + 1]);
                 i++;
             }
-        } else if (strcmp(argv[i], "--export-svg") == 0 && i + 1 < argc) {
-            svg_path = argv[i + 1];
+        } else if (strcmp(args[i], "--export-svg") == 0 && i + 1 < argc) {
+            svg_path = args[i + 1];
             i++;
-        } else if (strcmp(argv[i], "--export-json") == 0 && i + 1 < argc) {
-            json_path = argv[i + 1];
+        } else if (strcmp(args[i], "--export-json") == 0 && i + 1 < argc) {
+            json_path = args[i + 1];
             i++;
-        } else if (strcmp(argv[i], "--cols") == 0 && i + 1 < argc) {
-            cols = atoi(argv[i + 1]);
+        } else if (strcmp(args[i], "--cols") == 0 && i + 1 < argc) {
+            cols = atoi(args[i + 1]);
             i++;
-        } else if (strcmp(argv[i], "--rows") == 0 && i + 1 < argc) {
-            rows = atoi(argv[i + 1]);
+        } else if (strcmp(args[i], "--rows") == 0 && i + 1 < argc) {
+            rows = atoi(args[i + 1]);
             i++;
-        } else if (strcmp(argv[i], "--iterations") == 0 && i + 1 < argc) {
-            iterations = atoi(argv[i + 1]);
+        } else if (strcmp(args[i], "--iterations") == 0 && i + 1 < argc) {
+            iterations = atoi(args[i + 1]);
             i++;
-        } else if (strcmp(argv[i], "--warm") == 0 && i + 1 < argc) {
-            warm = atoi(argv[i + 1]);
+        } else if (strcmp(args[i], "--warm") == 0 && i + 1 < argc) {
+            warm = atoi(args[i + 1]);
             i++;
-        } else if (strcmp(argv[i], "--version") == 0) {
+        } else if (strcmp(args[i], "--version") == 0) {
             printf("sewing-pattern 1.0.0 (C+ cloth solver)\n");
             return 0;
-        } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+        } else if (strcmp(args[i], "--help") == 0 || strcmp(args[i], "-h") == 0) {
             printf("usage: sewing-pattern                      open the simulator window\n");
             printf("       sewing-pattern --steps N            run N fixed steps headless, print stats\n");
             printf("       sewing-pattern --bench [N]          time N steps (default 20000)\n");
