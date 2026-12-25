@@ -140,6 +140,17 @@ class WasmArtifacts(unittest.TestCase):
         html = read_text(os.path.join(WEB, "index.html"))
         self.assertIn("id: 'doom'", html)
         self.assertIn("wasm: 'doom'", html)
+    def test_formula_is_the_3d_port(self):
+        path = os.path.join(WASM_DIR, "formula.wasm")
+        if not os.path.exists(path):
+            self.skipTest("formula.wasm missing")
+        exports = wasm_exports(read_bytes(path))
+        for sym in ("cp_mode", "cp_speed"):
+            self.assertIn(sym, exports, f"formula.wasm does not export {sym}")
+        script = read_text(os.path.join(WEB, "build-wasm.sh"))
+        self.assertIn("formula_core.cp", script)
+        self.assertIn("extract_lowered.py", script)
+        self.assertNotIn("top-down build", script)
 
     def test_build_script_lowers_modern_cplus(self):
         script = read_text(os.path.join(WEB, "build-wasm.sh"))

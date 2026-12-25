@@ -147,6 +147,28 @@ time trial), circuit, team, rival level, assists (full, braking only, none).
 SDL_VIDEODRIVER=dummy ./bin/formula-cplus --seconds 1 --shot win.ppm --mute
 ```
 
+## Browser build (WASM)
+
+![formula-cplus 3D race in the browser canvas](../../docs/screenshots/formula-cplus/formula-wasm.png)
+
+The same 3D game runs in the browser canvas player
+(`web/index.html?app=formula`). `web/build-wasm.sh formula` lowers
+`wasm/formula_core.cp` — which includes `src/ui.hp`, the same `game.hp`,
+`world.hp`, `render.hp`, `physics.hp`, `race.hp` tree the native binary uses,
+without the SDL3 window (`stage.hp`) and audio (`audio.hp`) layer — and links
+it with `wasm/formula_wasm.cp` and the freestanding shim for
+`clang --target=wasm32`. The wrapper maps the browser key bitmask onto the
+native `Pad` (same controls as above: W/S or arrows, Shift boost, C camera,
+P pit, R reset, F assists, Esc pause) and blits the 960x540 software
+framebuffer to the canvas, so the 3D chase camera, 20-car grid, five B-L-O-O-D
+circuits and HUD are the native renderer. Native-only in the browser: the SDL3
+audio stream (the game is silent there) and resizing (the canvas stays
+960x540).
+
+```sh
+web/build-wasm.sh formula     # rebuild web/wasm/formula.wasm + bundle.js
+```
+
 ## Tests
 
 ```sh

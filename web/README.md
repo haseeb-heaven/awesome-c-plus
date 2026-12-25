@@ -34,6 +34,21 @@ CLI apps export the harness API
 (`shim_reset`, `shim_vfs_put`, `shim_set_argv`, `shim_set_stdin`, `shim_run`,
 `shim_out_ptr/len`, `shim_err_ptr/len`) on top of their lowered `main()`.
 
+`formula` is the 3D Formula Blood port (`games/formula-cplus`). Its wasm build
+lives in `games/formula-cplus/wasm/`: `formula_core.cp` includes the same
+`src/ui.hp` game tree as the desktop binary (no SDL3 window/audio layer) and
+`formula_wasm.cp` is the canvas wrapper. Its header tree is too large for the
+`flatten_hp.py` → `--emit-c` path (the C+ frontend traps on that flattened
+file), so `build-wasm.sh` lowers it with `c+ -E` and
+`web/wasm_shim/extract_lowered.py` keeps the lowered C+ body (dropping the
+host libc headers in favour of this shim). It exports `cp_mode()` and
+`cp_speed()` alongside the standard game API so the page HUD can show the race
+state and speed. The browser replacement for SDL3: keyboard bitmasks become
+the game's native `Pad` (W/S/↑/↓ throttle and brake, A/D/←/→ steer, Shift ERS
+boost, C camera, P pit call, R reset, F assists, Esc pause/back, Enter
+confirm), and the 960x540 software framebuffer is blitted to the canvas.
+Audio (SDL3 stream) is native-only.
+
 ```sh
 open index.html                      # from disk
 python3 -m http.server 8000          # or serve this folder

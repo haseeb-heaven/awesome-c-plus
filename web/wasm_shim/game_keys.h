@@ -36,4 +36,6 @@
 #define CPK_Y      (1u << 27)
 #define CPK_N      (1u << 28)
 #define CPK_5      (1u << 29)
+#define CPK_C      (1u << 30)
+#define CPK_F      (1u << 31)
 #endif

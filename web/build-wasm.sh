@@ -32,6 +32,10 @@ APP_HEAP=$((48 * 1024 * 1024))
 # 40 MiB: last-drop statics (z-buffer + RGBA) + heap need ~34 MiB
 GAME_MEM_INIT=$((40 * 1024 * 1024))
 GAME_MEM_MAX=$((80 * 1024 * 1024))
+# formula-cplus (3D): 260k-triangle world mesh + scratch mesh + the 960x540
+# framebuffers need a larger initial memory than the 2D games.
+FORMULA_MEM_INIT=$((64 * 1024 * 1024))
+FORMULA_MEM_MAX=$((128 * 1024 * 1024))
 APP_MEM_INIT=$((56 * 1024 * 1024))
 APP_MEM_MAX=$((128 * 1024 * 1024))
 
@@ -127,6 +131,25 @@ build_doom() { # doom-cplus: the pure BLOOM engine (no SDL); WAD is fetched by t
   link_wasm "$OUT/doom.wasm" "$obj" "$BUILD/wasm_libc_games.o" -- "$((56 * 1024 * 1024))" "$((96 * 1024 * 1024))"
 }
 
+# formula-cplus — the 3D Formula Blood port (games/formula-cplus). It is the
+# same game.hp / ui.hp / render.hp / physics.hp / race.hp source tree as the
+# SDL3 desktop binary, lowered without SDL3 (games/formula-cplus/wasm). Its
+# header tree is too large for the flatten_hp -> --emit-c path (the C+
+# frontend traps on that flattened file), so it is lowered with `c+ -E` and
+# extract_lowered.py keeps the lowered C+ body for the wasm backend.
+build_formula() {
+  local entry="$ROOT/games/formula-cplus/wasm/formula_core.cp"
+  local pre="$BUILD/formula.pre.c"
+  rm -f "$pre" "$BUILD/formula.c"
+  "$CPLUS" build "$entry" --release --no-werror -E -o "$pre" >"$BUILD/lower.log" 2>&1 || true
+  if [ ! -s "$pre" ]; then echo "error: c+ could not lower $entry (see $BUILD/lower.log)" >&2; exit 1; fi
+  python3 "$SHIM/extract_lowered.py" "$pre" "$BUILD/formula.c"
+  local obj="$BUILD/formula_wrap.o"
+  clang --target=wasm32 "${CFLAGS[@]}" -x c -DCP_LOWERED_SOURCE="\"$BUILD/formula.c\"" \
+        -c "$ROOT/games/formula-cplus/wasm/formula_wasm.cp" -o "$obj"
+  link_wasm "$OUT/formula.wasm" "$obj" "$BUILD/wasm_libc_games.o" -- "$FORMULA_MEM_INIT" "$FORMULA_MEM_MAX"
+}
+
 build_app() { # build_app <name> <src.cp> [include-dir]
   local name="$1" src="$2" inc="${3:-}"
   lower "$src" "$BUILD/$name.c"
@@ -149,9 +172,7 @@ if [ "$need_games_libc" = "1" ]; then
   echo "== games (software framebuffer -> canvas)"
   build_libc "$GAME_HEAP" "$BUILD/wasm_libc_games.o"
   if want last-drop; then build_core_game last-drop "$ROOT/games/last-drop" "$ROOT/games/last-drop/src/core.hp" "$ROOT/games/last-drop/wasm/lastdrop_wasm.cp"; fi
-  # formula-cplus is now a 3D SDL3 desktop game (games/formula-cplus/src), so it is
-  # no longer built for the browser; web/wasm/formula.wasm keeps the earlier
-  # top-down build that the showcase page still loads.
+  if want formula; then build_formula; fi
   if want snake; then build_core_game snake "$ROOT/games/snake" "$ROOT/games/snake/src/core.cp" "$ROOT/games/snake/wasm/snake_wasm.cp"; fi
   if want maze-3d; then build_core_game maze-3d "$ROOT/games/maze-3d" "$ROOT/games/maze-3d/src/core.cp" "$ROOT/games/maze-3d/wasm/maze3d_wasm.cp"; fi
   if want retro-maze-3d; then build_core_game retro-maze-3d "$ROOT/games/retro-maze-3d" "$ROOT/games/retro-maze-3d/src/core.cp" "$ROOT/games/retro-maze-3d/wasm/retromaze_wasm.cp"; fi

@@ -159,7 +159,7 @@
   (last-drop, formula-cplus, snake, maze-3d, retro-maze-3d, pacman, doom-cplus) and the <code>apps/</code> CLI projects
   (uq, python-parser, cplusdb, mu, cpip, tic-tac-toe). Rebuild with <code>web/build-wasm.sh</code>; the wasm modules and
   this page's base64 bundle live under <code>web/wasm/</code>. Works straight from disk (<code>file://</code>) or any static server.</div>
-  <div class="note">Game API per module: <code>cp_init()</code>, <code>cp_frame(dt, held, pressed)</code>, <code>cp_drag(ax, az, down)</code> (last-drop), <code>cp_fb()</code>, <code>cp_w()</code>, <code>cp_h()</code>.
+  <div class="note">Game API per module: <code>cp_init()</code>, <code>cp_frame(dt, held, pressed)</code>, <code>cp_drag(ax, az, down)</code> (last-drop), <code>cp_mode()</code> / <code>cp_speed()</code> (formula-cplus), <code>cp_fb()</code>, <code>cp_w()</code>, <code>cp_h()</code>.
   CLI API per module: <code>shim_reset()</code>, <code>shim_vfs_put()</code>, <code>shim_set_argv()</code>, <code>shim_set_stdin()</code>, <code>shim_run()</code>, captured stdout/stderr getters.</div>
 </footer>
 
@@ -186,9 +186,9 @@
     { id: 'last-drop', wasm: 'last-drop', kind: 'game', name: 'last-drop', sub: 'slingshot of blood',
       tagline: 'A Modern C+ port of rohit\'s 52 KB "Last Drop": you are the last drop of blood. Drag back and let go to fling yourself through whatever is in the way; a ring closes on you with every heartbeat (release as it touches you and the strike is perfect: harder and free); you are always drying out and kills give blood back; every kill spills and the arena floods in real time; fill the surge bar and pull all the way back to unleash the tsunami; then THE SPINE, THE NEEDLE and THE HEART.',
       keys: [['drag','pull back + release'],['W/A/S/D','aim'],['SPACE','hold to pull, release to fling'],['R','restart']] },
-    { id: 'formula', wasm: 'formula', kind: 'game', name: 'formula-cplus', sub: '20-car racing',
-      tagline: 'A 20-car, 5-circuit procedural racing sim. The chase camera follows car 0; an autopilot drives unless you toggle it off with SPACE and take the wheel.',
-      keys: [['SPACE','autopilot on/off'],['W/S','throttle / brake'],['A/D','steer'],['R','restart race']] },
+    { id: 'formula', wasm: 'formula', kind: 'game', name: 'formula-cplus', sub: '3D Formula Blood — 20-car racing',
+      tagline: 'Formula Blood ported to Modern C+ and compiled to WebAssembly: five 3D circuits whose outlines spell B L O O D, 20 cars from 10 teams, per-tyre physics, pit stops, DRS, ERS boost, weather, a chase camera and a software 3D renderer — the same engine as the desktop SDL3 game. Press Enter on the title screen, configure the session in the garage, then Enter to race.',
+      keys: [['W/S or ↑/↓','throttle / brake'],['A/D or ←/→','steer'],['Shift','ERS boost'],['C','camera'],['P','pit call'],['R','reset car'],['F','assists'],['Enter','start / confirm'],['Esc','pause / back']] },
     { id: 'snake', wasm: 'snake', kind: 'game', name: 'snake', sub: 'classic grid snake',
       tagline: 'Classic snake in C+: eat the food, grow, avoid the walls and your own tail. Eat and crash tones play through WebAudio.',
       keys: [['Arrows/WASD','steer'],['P','pause'],['R','restart']] },
@@ -287,7 +287,7 @@
       onStats: function (s) {
         fpsEl.innerHTML = 'fps <b>' + s.fps.toFixed(0) + '</b>';
         framesEl.innerHTML = 'frames <b>' + s.frames + '</b>';
-        if (c.wasm === 'formula') extraEl.innerHTML = 'autopilot <b>' + (s.autopilot ? 'on' : 'off') + '</b>';
+        if (c.wasm === 'formula') extraEl.innerHTML = 'speed <b>' + s.speed + ' km/h</b> · <b>' + (['title','garage','grid','race','done'][s.mode] || 'title') + '</b>';
         else extraEl.innerHTML = 'framebuffer <b>960×600</b>';
       }
     }).catch(function (err) {

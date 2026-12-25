@@ -593,6 +593,52 @@ int sprintf(char *buf, const char *fmt, ...) {
     va_end(ap);
     return r;
 }
+/* Fortified entry points: clang lowers __builtin___snprintf_chk / memset_chk
+ * (emitted when host headers or the C+ lowering expand the _chk forms) to
+ * these symbols. */
+void *__memset_chk(void *dst, int c, size_t n, size_t dstlen) {
+    (void)dstlen;
+    return memset(dst, c, n);
+}
+void *__memcpy_chk(void *dst, const void *src, size_t n, size_t dstlen) {
+    (void)dstlen;
+    return memcpy(dst, src, n);
+}
+void *__memmove_chk(void *dst, const void *src, size_t n, size_t dstlen) {
+    (void)dstlen;
+    return memmove(dst, src, n);
+}
+char *__strcpy_chk(char *dst, const char *src, size_t dstlen) {
+    (void)dstlen;
+    return strcpy(dst, src);
+}
+char *__strncpy_chk(char *dst, const char *src, size_t n, size_t dstlen) {
+    (void)dstlen;
+    return strncpy(dst, src, n);
+}
+int __snprintf_chk(char *buf, size_t n, int flag, size_t buflen, const char *fmt, ...) {
+    (void)flag;
+    (void)buflen;
+    va_list ap;
+    va_start(ap, fmt);
+    int r = vsnprintf(buf, n, fmt, ap);
+    va_end(ap);
+    return r;
+}
+int __vsnprintf_chk(char *buf, size_t n, int flag, size_t buflen, const char *fmt, va_list ap) {
+    (void)flag;
+    (void)buflen;
+    return vsnprintf(buf, n, fmt, ap);
+}
+int __sprintf_chk(char *buf, int flag, size_t buflen, const char *fmt, ...) {
+    (void)flag;
+    (void)buflen;
+    va_list ap;
+    va_start(ap, fmt);
+    int r = vsprintf(buf, fmt, ap);
+    va_end(ap);
+    return r;
+}
 int vfprintf(FILE *f, const char *fmt, va_list ap) {
     Emit e = { NULL, 0, 0, f == stderr ? 1 : 0 };
     return vformat(&e, fmt, ap);

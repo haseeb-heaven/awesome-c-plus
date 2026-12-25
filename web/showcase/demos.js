@@ -16,7 +16,7 @@ window.CPLUS_DEMOS = [
     "id": "formula-cplus",
     "name": "formula-cplus",
     "category": "Games 3D",
-    "summary": "Procedural open-wheel racing game with 5 circuits and 20-car physics.",
+    "summary": "Formula Blood in 3D, running in the browser: the Modern C+ port compiled to WebAssembly \u2014 five B-L-O-O-D circuits, 20 cars from 10 teams, chase camera, pit stops and a software 3D renderer.",
     "source": "games/formula-cplus",
     "sourceUrl": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/games/formula-cplus/README.md",
     "run": "cd games/formula-cplus && ./build.sh && ./bin/formula-cplus --circuit 0 --laps 3",
