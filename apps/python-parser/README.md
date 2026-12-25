@@ -20,26 +20,34 @@ bytes: 23123
 
 | Area | Coverage |
 | --- | --- |
-| Lexer | indentation (INDENT/DEDENT/NEWLINE), line continuation, comments, all operator forms, numbers (hex/bin/oct/underscores/exponents), strings incl. raw/byte/f-strings, triple quotes |
-| Statements | `if/elif/else`, `while`, `for/else`, `try/except/else/finally`, `with`, `def` (async too), `class`, decorators, `return`, `yield`/`yield from`, `raise ... from`, `del`, `assert`, `global`, `nonlocal`, `import`, `from ... import`, `pass`, `break`, `continue`, `match`/`case` |
-| Expressions | full precedence ladder, chained comparisons, ternary, lambdas, walrus `:=`, calls with `*args`/`**kwargs`, subscripts and slices, attribute access, list/dict/set/tuple literals and unpacking, all four comprehension forms plus generator expressions, `await`, `Starred` |
-| AST | `Module`, `Arguments`/`Arg`, `keyword`, `comprehension`, `alias`, `WithItem`, `ExceptHandler`, `match_case`, `Unpack` (dict `**`) and the Python expression nodes — each with `line`/`col` |
+| Lexer | indentation (INDENT/DEDENT/NEWLINE), line continuation, comments, all operator forms, numbers (hex/bin/oct/underscores/exponents), strings incl. raw/byte/f/t-strings, triple quotes |
+| Statements | `if/elif/else`, `while`, `for/else`, `try/except/else/finally` (incl. `except A, B:`), `with` (incl. parenthesized with-items), `def` (async too, PEP 695 type params), `class` (PEP 695 type params), decorators, `return`, `yield`/`yield from`, `raise ... from`, `del`, `assert`, `global`, `nonlocal`, `import`, `from ... import`, `lazy import` / `lazy from ... import` (PEP 810), `type X[T] = ...` (PEP 695), `pass`, `break`, `continue`, `match`/`case` |
+| Expressions | full precedence ladder, chained comparisons as one `Compare` node (`ops` + `comparators`, like CPython), ternary, lambdas, walrus `:=`, calls with `*args`/`**kwargs`, subscripts and slices (including open-ended `a[1:]`), attribute access, list/dict/set/tuple literals and unpacking, all four comprehension forms plus generator expressions, `await`, `Starred` |
+| f-strings | parsed into `JoinedStr` with `Constant` and `FormattedValue { value, conversion, format_spec }` — conversions `!r`/`!s`/`!a`, format specs with nested fields, `{{`/`}}` escapes, `=` debug specifier (source text kept, default `!r`), nested and same-quote f-strings (PEP 701), implicit concatenation of adjacent strings, raw f-strings |
+| t-strings | `t"..."` (PEP 750) parses to `TemplateStr` with `Constant` and `Interpolation { value, str, conversion, format_spec }` |
+| match patterns | dedicated CPython node types: `MatchValue`, `MatchSingleton`, `MatchSequence`, `MatchStar`, `MatchMapping` (`keys`, `patterns`, `rest`), `MatchClass` (`cls`, `patterns`, `kwd_attrs`, `kwd_patterns`), `MatchAs` (capture / `as` / wildcard `_`) and `MatchOr` (`|`) |
+| AST | `Module`, `Arguments`/`Arg`, `keyword`, `comprehension`, `alias`, `WithItem`, `ExceptHandler`, `match_case`, `Unpack` (dict `**`), `JoinedStr`/`FormattedValue`, `TemplateStr`/`Interpolation`, the match-pattern nodes, `TypeAlias`/`TypeVar`/`TypeVarTuple`/`ParamSpec` and the Python expression nodes — each with `line`/`col` |
 | Errors | `file:line:col: SyntaxError: message` on stderr, exit code 1; exit code 2 for usage errors |
 
-Deliberate simplifications (documented, tested):
+### Fidelity mapping (original: Astral's Python parser / CPython `ast`)
 
-* f-strings are kept **raw** as `Constant { kind: "fstring", value: <source lexeme> }` — no
-  `JoinedStr`/`FormattedValue` decomposition yet (the lexeme, including its prefix, is
-  preserved slice-for-slice).
-* `match` patterns are parsed with the expression grammar (`Constant`, `BinOp` for `|`,
-  `List`, `Dict`, `Call`, `Name`, plus `MatchAs` for `as`/capture) rather than Python's
-  dedicated pattern node types.
-* Python 3.15-only syntax is not supported: PEP 810 `lazy import`, PEP 701 same-quote
-  nested f-strings, PEP 750 `t"..."` strings are read as plain string constants.
+The original project this app is modelled on is Charlie Marsh's Python parser work
+(Astral's parser for Python, ported to Blood in the original showcase). We do not have
+that Blood port's source, so behaviour was compared against the reference semantics it
+implements: CPython 3.15's own `ast.parse` and the Python 3.15 grammar.
 
-Against this machine's Python 3.15 standard library, 138 of 153 top-level `.py` modules
-parse; the 15 failures are all `lazy import` or same-quote nested f-strings, both new in
-3.15.
+| Original feature (CPython `ast` / ruff parser) | Our implementation |
+| --- | --- |
+| Full Python 3.15 grammar | All 153 top-level `.py` modules of this machine's Python 3.15 standard library parse (tested) |
+| f-strings as `JoinedStr` / `FormattedValue` (PEP 701) | Lexer scans interpolations with nested brackets/strings; parser builds `JoinedStr`/`FormattedValue` nodes, conversions, format specs, debug `=`, nested same-quote f-strings |
+| `t"..."` template strings (PEP 750) | `TemplateStr` / `Interpolation` nodes with `str` source text |
+| `match` patterns with dedicated nodes (PEP 634) | Dedicated pattern parser producing the CPython node types |
+| `lazy import` / `lazy from` (PEP 810) | `is_lazy: true` flag on `Import` / `ImportFrom` |
+| Generic type params and type aliases (PEP 695) | `type_params` (`TypeVar`, `TypeVarTuple`, `ParamSpec`) on `def`/`class`, `TypeAlias` statement |
+| Chained comparisons as one `Compare(ops, comparators)` | Single `Compare` node with `ops` list and `comparators` list |
+| Node-type histogram parity with CPython | Every top-level stdlib module (153) matches CPython's `ast` node-type histogram exactly (tested) |
+| Error messages with location | `file:line:col: SyntaxError: ...` with exit code 1 (tested against an error corpus) |
+| *Not covered* | CPython's exact error message wording and suggestion hints, `Node` positions beyond line/column (end positions), byte offsets, `ctx` (Store/Load) fields, `Constant` numeric value typing (numbers stay as source text) |
 
 ## Modern C+
 
@@ -118,11 +126,11 @@ Try it in `web/index.html`: `python-parser --stats /demo.py`,
 ## Tests
 
 ```sh
-python3 -m pytest tests/python-parser -q      # 39 tests
+python3 -m pytest tests/python-parser -q      # 47 tests
 ```
 
-The suite parses a six-file corpus, compares node-type histograms and every
-function/class definition (name + line) against CPython 3.15's own `ast.parse`, checks
+The suite parses a seven-file corpus (including a modern-syntax file with f-strings, t-strings, match patterns, lazy imports and PEP 695 type parameters), compares node-type histograms and every compares node-type histograms and every
+function/class definition (name + line) against CPython 3.15's own `ast.parse` (and does the same histogram check for every stdlib module when a CPython 3.15 stdlib is present), checks
 the S-expression emitter's balance, the error corpus (line and column for each broken
 file) and the CLI surface. See `tests/python-parser/README.md`.
 

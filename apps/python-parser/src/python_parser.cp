@@ -91,9 +91,13 @@ static void buf_putint(string<arena> *b, long v) {
 /* ------------------------------------------------------------------ */
 
 static const char *g_file = "<stdin>";
+static int g_line_shift = 0;   /* offsets applied to f-string sub-parse errors */
+static int g_col_shift = 0;
 
 static void syntax_die(int line, int col, const char *fmt, ...) {
     va_list ap;
+    if (line == 1) col += g_col_shift;
+    line += g_line_shift;
     fprintf(stderr, "%s:%d:%d: SyntaxError: ", g_file, line, col);
     va_start(ap, fmt);
     vfprintf(stderr, fmt, ap);
@@ -172,12 +176,115 @@ static int string_prefix_len(const char *s, int i, int n) {
     return -1;
 }
 
+/* Scan a replacement field expression: starts just after '{' and returns the
+   index just past the matching '}'.  Handles nested brackets, nested strings
+   (including same-quote f-strings, PEP 701) and comments.  Returns -1 when the
+   input ends first. */
+static int scan_fexpr(const char *src, int n, int i);
+
+static int scan_string(const char *src, int n, int qpos, int is_fmt, int *pline) {
+    char q = src[qpos];
+    int triple = (qpos + 2 < n && src[qpos + 1] == q && src[qpos + 2] == q);
+    int i = qpos + (triple ? 3 : 1);
+    while (i < n) {
+        char c = src[i];
+        if (c == '\\') {
+            if (i + 1 < n && src[i + 1] == '\n') (*pline)++;
+            i += 2;
+            continue;
+        }
+        if (is_fmt && c == '{') {
+            if (i + 1 < n && src[i + 1] == '{') { i += 2; continue; }
+            i = scan_fexpr(src, n, i + 1);
+            if (i < 0) return -1;
+            continue;
+        }
+        if (is_fmt && c == '}' && i + 1 < n && src[i + 1] == '}') { i += 2; continue; }
+        if (c == q) {
+            if (!triple) return i + 1;
+            if (i + 2 < n && src[i + 1] == q && src[i + 2] == q) return i + 3;
+        }
+        if (c == '\n') (*pline)++;
+        i++;
+    }
+    return -1;
+}
+
+static int expr_string_prefix(const char *src, int j, int start) {
+    int len = j - start;
+    if (len < 1 || len > 2) return 0;
+    for (int k = start; k < j; k++) {
+        char c = (char)tolower((unsigned char)src[k]);
+        if (!(c == 'r' || c == 'b' || c == 'f' || c == 'u' || c == 't')) return 0;
+    }
+    for (int k = start; k < j; k++) {
+        char c = (char)tolower((unsigned char)src[k]);
+        if (c == 'f' || c == 't') return 1;
+    }
+    return 2;
+}
+
+static int scan_fexpr(const char *src, int n, int i) {
+    int depth = 1;
+    while (i < n) {
+        char c = src[i];
+        if (c == '\\') { i += 2; continue; }
+        if (c == '\'' || c == '"') {
+            int l = 0;
+            i = scan_string(src, n, i, 0, &l);
+            if (i < 0) return -1;
+            continue;
+        }
+        if (is_ident_start((unsigned char)c)) {
+            int j = i;
+            while (j < n && is_ident_cont((unsigned char)src[j])) j++;
+            if (j < n && (src[j] == '\'' || src[j] == '"')) {
+                int pfx = expr_string_prefix(src, j, i);
+                if (pfx > 0) {
+                    int l = 0;
+                    i = scan_string(src, n, j, pfx == 1, &l);
+                    if (i < 0) return -1;
+                    continue;
+                }
+            }
+            i = j;
+            continue;
+        }
+        if (c == '{' || c == '(' || c == '[') { depth++; i++; continue; }
+        if (c == '}' || c == ')' || c == ']') {
+            if (c == '}' && depth == 1) return i + 1;
+            depth--;
+            i++;
+            continue;
+        }
+        i++;
+    }
+    return -1;
+}
+
 static int lex_string(Lex *lx, int line, int col, int start) {
     const char *src = lx->src;
     int n = lx->len;
     int p = start;
     while (p < n && src[p] != '\'' && src[p] != '"') p++;
     if (p >= n) syntax_die(line, col, "unterminated string literal");
+    int is_fmt = 0;
+    for (int k = start; k < p; k++) {
+        char c = (char)tolower((unsigned char)src[k]);
+        if (c == 'f' || c == 't') is_fmt = 1;
+    }
+    if (is_fmt) {
+        int l = lx->line;
+        int end = scan_string(src, n, p, 1, &l);
+        if (end < 0) syntax_die(line, col, "unterminated string literal");
+        /* re-scan the prefix up to p for newlines (never any, but keep exact) */
+        lx->line = l;
+        int ls = end - 1;
+        while (ls > p && src[ls] != '\n') ls--;
+        lx->line_start = (src[ls] == '\n') ? ls + 1 : lx->line_start;
+        lx->pos = end;
+        return end - start;
+    }
     char q = src[p];
     int triple = (p + 2 < n && src[p + 1] == q && src[p + 2] == q);
     int i = p + (triple ? 3 : 1);
@@ -396,12 +503,14 @@ typedef struct Node Node;
 
 typedef struct {
     const char *key;
-    int kind;            /* 0 str, 1 node, 2 list, 3 bool */
+    int kind;            /* 0 str, 1 node, 2 list, 3 bool, 4 list of strings */
     Slice str;
     Node *node;
     Node **items;
     int n, cap;
     int b;
+    Slice *strs;
+    int sn, scap;
 } Field;
 
 struct Node {
@@ -434,6 +543,17 @@ static Field *fget(Node *n, const char *key, int kind) {
 static void set_str(Node *n, const char *key, Slice s) { fget(n, key, 0)->str = s; }
 static void set_cstr(Node *n, const char *key, const char *s) { fget(n, key, 0)->str = slice_cstr(s); }
 static void set_bool(Node *n, const char *key, int v) { fget(n, key, 3)->b = v; }
+static void add_str(Node *n, const char *key, Slice s) {
+    Field *f = fget(n, key, 4);
+    if (f->sn == f->scap) {
+        int nc = f->scap ? f->scap * 2 : 8;
+        Slice *ns = (Slice *)arena_alloc(sizeof(Slice) * (size_t)nc);
+        if (f->sn) memcpy(ns, f->strs, sizeof(Slice) * (size_t)f->sn);
+        f->strs = ns;
+        f->scap = nc;
+    }
+    f->strs[f->sn++] = s;
+}
 static void set_node(Node *n, const char *key, Node *child) { fget(n, key, 1)->node = child; }
 static void add_node(Node *n, const char *key, Node *child) {
     Field *f = fget(n, key, 2);
@@ -641,19 +761,24 @@ static Node *parse_comparison(Parser *p) {
     Node *left = parse_bitor(p);
     const char *op = "";
     int k = comp_op_at(p, &op);
-    /* chained comparisons nest: a < b < c  ->  Compare(Compare(a,<,b),<,c) */
+    if (!k) return left;
+    /* chained comparisons are one Compare node: ops[i] compares comparators[i-1]
+       with comparators[i] (CPython ast shape: left, ops, comparators). */
+    Node *n = nd("Compare", left->line, left->col);
+    set_node(n, "left", left);
+    fget(n, "ops", 4);
+    fget(n, "comparators", 2);
     while (k) {
         advance(p);
         if (k == 2) advance(p);
-        Node *right = parse_bitor(p);
-        Node *n = nd("Compare", left->line, left->col);
-        set_node(n, "left", left);
-        set_cstr(n, "op", op);
-        set_node(n, "right", right);
-        left = n;
+        Slice os;
+        os.p = op;
+        os.len = (int)strlen(op);
+        add_str(n, "ops", os);
+        add_node(n, "comparators", parse_bitor(p));
         k = comp_op_at(p, &op);
     }
-    return left;
+    return n;
 }
 
 static Node *binop(const char *type, Node *left, Node *right, Slice op) {
@@ -801,8 +926,10 @@ static Node *parse_call_args(Parser *p, Node *call) {
 static Node *make_slice_item(Parser *p) {
     Node *lower = nullptr, *upper = nullptr, *step = nullptr;
     Token *t = cur(p);
+    int had_colon = 0;
     if (!is_op(p, ":")) lower = parse_namedexpr(p);
     if (is_op(p, ":")) {
+        had_colon = 1;
         advance(p);
         if (!is_op(p, ":") && !is_op(p, "]") && !is_op(p, ",")) upper = parse_expr(p);
         if (is_op(p, ":")) {
@@ -810,7 +937,7 @@ static Node *make_slice_item(Parser *p) {
             if (!is_op(p, "]") && !is_op(p, ",")) step = parse_expr(p);
         }
     }
-    if (!upper && !step && lower) return lower;
+    if (!had_colon) return lower;
     Node *n = nd("Slice", t->line, t->col);
     set_node(n, "lower", lower);
     set_node(n, "upper", upper);
@@ -949,6 +1076,368 @@ static Node *parse_yield(Parser *p) {
     return n;
 }
 
+/* ------------------------------------------------------------------ */
+/* f-strings and t-strings (PEP 701 parsing, PEP 750 templates)       */
+/* ------------------------------------------------------------------ */
+
+static int hex_val(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static void utf8_push(string<arena> *out, unsigned int cp) {
+    if (cp < 0x80) out->push((char)cp);
+    else if (cp < 0x800) {
+        out->push((char)(0xC0 | (cp >> 6)));
+        out->push((char)(0x80 | (cp & 0x3F)));
+    } else if (cp < 0x10000) {
+        out->push((char)(0xE0 | (cp >> 12)));
+        out->push((char)(0x80 | ((cp >> 6) & 0x3F)));
+        out->push((char)(0x80 | (cp & 0x3F)));
+    } else {
+        out->push((char)(0xF0 | (cp >> 18)));
+        out->push((char)(0x80 | ((cp >> 12) & 0x3F)));
+        out->push((char)(0x80 | ((cp >> 6) & 0x3F)));
+        out->push((char)(0x80 | (cp & 0x3F)));
+    }
+}
+
+/* Decode Python string escapes.  Raw strings are copied verbatim. */
+static Slice decode_py_escapes(const char *src, int n, int is_raw) {
+    string<arena> out = "";
+    int i = 0;
+    while (i < n) {
+        char c = src[i];
+        if (c != '\\' || is_raw) { out.push(c); i++; continue; }
+        if (i + 1 >= n) { out.push('\\'); i++; continue; }
+        char e = src[i + 1];
+        i += 2;
+        switch (e) {
+            case 'n': out.push('\n'); break;
+            case 't': out.push('\t'); break;
+            case 'r': out.push('\r'); break;
+            case '\\': out.push('\\'); break;
+            case '\'': out.push('\''); break;
+            case '"': out.push('"'); break;
+            case 'a': out.push('\a'); break;
+            case 'b': out.push('\b'); break;
+            case 'f': out.push('\f'); break;
+            case 'v': out.push('\v'); break;
+            case '0': out.push('\0'); break;
+            case '\n': break;
+            case 'x': {
+                int h1 = (i < n) ? hex_val(src[i]) : -1;
+                int h2 = (i + 1 < n) ? hex_val(src[i + 1]) : -1;
+                if (h1 >= 0 && h2 >= 0) { out.push((char)(h1 * 16 + h2)); i += 2; }
+                else { out.push('\\'); out.push(e); }
+                break;
+            }
+            case 'u':
+            case 'U': {
+                int digits = (e == 'u') ? 4 : 8;
+                unsigned int cp = 0;
+                int ok = (i + digits <= n);
+                for (int k = 0; ok && k < digits; k++) {
+                    int h = hex_val(src[i + k]);
+                    if (h < 0) ok = 0;
+                    else cp = cp * 16 + (unsigned int)h;
+                }
+                if (ok) { utf8_push(&out, cp); i += digits; }
+                else { out.push('\\'); out.push(e); }
+                break;
+            }
+            case 'N': {
+                if (i < n && src[i] == '{') {
+                    int j = i + 1;
+                    while (j < n && src[j] != '}') j++;
+                    if (j < n) { i = j + 1; out.push('?'); break; }
+                }
+                out.push('\\'); out.push(e);
+                break;
+            }
+            default: out.push('\\'); out.push(e); break;
+        }
+    }
+    int olen = (int)out.length();
+    char *obuf = (char *)arena_alloc((size_t)olen + 1);
+    for (int k = 0; k < olen; k++) obuf[k] = out.c_str()[k];
+    obuf[olen] = 0;
+    Slice res;
+    res.p = obuf;
+    res.len = olen;
+    return res;
+}
+
+static void shift_positions(Node *n, int base_line, int base_col) {
+    if (!n) return;
+    if (n->line == 1) { n->col += base_col - 1; n->line = base_line; }
+    else n->line += base_line - 1;
+    for (int i = 0; i < n->nf; i++) {
+        Field *f = &n->f[i];
+        if (f->kind == 1) shift_positions(f->node, base_line, base_col);
+        else if (f->kind == 2)
+            for (int k = 0; k < f->n; k++) shift_positions(f->items[k], base_line, base_col);
+    }
+}
+
+/* Parse one replacement-field expression (a fresh sub-lex over a copy). */
+static Node *parse_sub_expr(const char *text, int len, int base_line, int base_col) {
+    while (len > 0 && (text[0] == ' ' || text[0] == '\t' || text[0] == '\n' || text[0] == '\r')) {
+        text++; len--; base_col++;
+    }
+    while (len > 0) {
+        char c = text[len - 1];
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') len--;
+        else break;
+    }
+    if (len == 0) syntax_die(base_line, base_col, "empty expression in f-string");
+    char *copy = (char *)arena_alloc((size_t)len + 1);
+    memcpy(copy, text, (size_t)len);
+    copy[len] = 0;
+    TokVec tv;
+    memset(&tv, 0, sizeof(tv));
+    Lex lx;
+    memset(&lx, 0, sizeof(lx));
+    lx.src = copy;
+    lx.len = len;
+    lx.line = 1;
+    lx.line_start = 0;
+    lex_run(&lx, &tv);
+    Parser sub;
+    sub.t = tv.v;
+    sub.n = tv.n;
+    sub.i = 0;
+    int sl = g_line_shift, sc = g_col_shift;
+    g_line_shift = base_line - 1;
+    g_col_shift = base_col - 1;
+    Node *e = parse_exprlist(&sub, 1);
+    g_line_shift = sl;
+    g_col_shift = sc;
+    shift_positions(e, base_line, base_col);
+    return e;
+}
+
+/* Position of byte `offset` inside a token text, as file line/col. */
+static void text_pos(Token *t, int offset, int *out_line, int *out_col) {
+    int line = t->line, col = t->col, last = 0;
+    for (int i = 0; i < offset && i < t->text.len; i++) {
+        if (t->text.p[i] == '\n') { line++; last = i + 1; }
+    }
+    *out_line = line;
+    *out_col = (last > 0) ? (offset - last + 1) : (col + offset);
+}
+
+static void fs_add_const(Node *joined, Slice lit) {
+    Field *f = fget(joined, "values", 2);
+    if (f->n > 0) {
+        Node *last = f->items[f->n - 1];
+        if (strcmp(last->type, "Constant") == 0) {
+            Slice prev = fget(last, "value", 0)->str;
+            int mlen = prev.len + lit.len;
+            char *mbuf = (char *)arena_alloc((size_t)mlen + 1);
+            memcpy(mbuf, prev.p, (size_t)prev.len);
+            memcpy(mbuf + prev.len, lit.p, (size_t)lit.len);
+            mbuf[mlen] = 0;
+            Slice mv;
+            mv.p = mbuf;
+            mv.len = mlen;
+            set_str(last, "value", mv);
+            return;
+        }
+    }
+    Node *c = nd("Constant", joined->line, joined->col);
+    set_cstr(c, "kind", "str");
+    set_str(c, "value", lit);
+    add_node(joined, "values", c);
+}
+
+static void parse_fstring_body(Node *joined, const char *s, int start, int end,
+                               Token *t, int is_raw, int is_template);
+
+static void parse_fstring_field(Node *joined, const char *s, int fs, int fe,
+                                Token *t, int is_raw, int is_template) {
+    int depth = 0, colon = -1, bang = -1, i = fs;
+    while (i < fe) {
+        char c = s[i];
+        if (c == '\'' || c == '"') {
+            int l = 0;
+            i = scan_string(s, fe, i, 0, &l);
+            if (i < 0) break;
+            continue;
+        }
+        if (is_ident_start((unsigned char)c)) {
+            int j = i;
+            while (j < fe && is_ident_cont((unsigned char)s[j])) j++;
+            if (j < fe && (s[j] == '\'' || s[j] == '"')) {
+                int pfx = expr_string_prefix(s, j, i);
+                if (pfx > 0) {
+                    int l = 0;
+                    i = scan_string(s, fe, j, pfx == 1, &l);
+                    if (i < 0) break;
+                    continue;
+                }
+            }
+            i = j;
+            continue;
+        }
+        if (c == '(' || c == '[' || c == '{') { depth++; i++; continue; }
+        if (c == ')' || c == ']' || c == '}') { depth--; i++; continue; }
+        if (depth == 0 && bang < 0 && c == '!' && !(i + 1 < fe && s[i + 1] == '=')) { bang = i; i += 2; continue; }
+        if (depth == 0 && c == ':') { colon = i; break; }
+        i++;
+    }
+    int expr_end = (bang >= 0) ? bang : (colon >= 0 ? colon : fe);
+    int conv = -1;
+    if (bang >= 0 && bang + 1 < fe) {
+        char cc = s[bang + 1];
+        if (cc == 'r') conv = 114;
+        else if (cc == 's') conv = 115;
+        else if (cc == 'a') conv = 97;
+        else syntax_die(t->line, t->col, "f-string: invalid conversion character: expected 's', 'r', or 'a'");
+    }
+    if (bang >= 0 && colon < 0) expr_end = bang;
+    int debug = 0;
+    int eq_pos = -1;
+    int k = expr_end - 1;
+    while (k >= fs && (s[k] == ' ' || s[k] == '\t' || s[k] == '\n' || s[k] == '\r')) k--;
+    if (k >= fs && s[k] == '=') {
+        int pk = k - 1;
+        while (pk >= fs && (s[pk] == ' ' || s[pk] == '\t' || s[pk] == '\n' || s[pk] == '\r')) pk--;
+        char pc = (pk >= fs) ? s[pk] : 0;
+        if (!(pc == '=' || pc == '!' || pc == '<' || pc == '>' || pc == ':' || pc == '+' || pc == '-' ||
+              pc == '*' || pc == '/' || pc == '%' || pc == '&' || pc == '|' || pc == '^' || pc == '@')) {
+            debug = 1;
+            eq_pos = k;
+            if (conv < 0) conv = 114;
+        }
+    }
+    int eline = 0, ecol = 0;
+    text_pos(t, (debug ? fs : fs), &eline, &ecol);
+    if (debug) {
+        Slice ds = decode_py_escapes(s + fs, expr_end - fs, is_raw);
+        fs_add_const(joined, ds);
+    }
+    int expr_stop = debug ? eq_pos : expr_end;
+    Node *expr = parse_sub_expr(s + fs, expr_stop - fs, eline, ecol);
+
+    Node *fv = nd(is_template ? "Interpolation" : "FormattedValue", eline, ecol);
+    set_node(fv, "value", expr);
+    if (is_template) {
+        int tlen = expr_stop - fs;
+        while (tlen > 0 && (s[fs + tlen - 1] == ' ' || s[fs + tlen - 1] == '\t')) tlen--;
+        int tstart = 0;
+        while (tstart < tlen && (s[fs + tstart] == ' ' || s[fs + tstart] == '\t')) tstart++;
+        Slice src_expr;
+        src_expr.p = s + fs + tstart;
+        src_expr.len = tlen - tstart;
+        set_str(fv, "str", src_expr);
+    }
+    char *cb = (char *)arena_alloc(8);
+    snprintf(cb, 8, "%d", conv);
+    set_str(fv, "conversion", slice_cstr(cb));
+    if (colon >= 0) {
+        Node *spec = nd("JoinedStr", eline, ecol);
+        fget(spec, "values", 2);
+        parse_fstring_body(spec, s, colon + 1, fe, t, is_raw, is_template);
+        set_node(fv, "format_spec", spec);
+    } else {
+        fget(fv, "format_spec", 1)->node = nullptr;
+    }
+    add_node(joined, "values", fv);
+}
+
+static void parse_fstring_body(Node *joined, const char *s, int start, int end,
+                               Token *t, int is_raw, int is_template) {
+    int chunk = start;
+    int i = start;
+    while (i < end) {
+        char c = s[i];
+        if (c == '{') {
+            if (i + 1 < end && s[i + 1] == '{') {
+                if (i > chunk) {
+                    Slice ls = decode_py_escapes(s + chunk, i - chunk, is_raw);
+                    if (ls.len) fs_add_const(joined, ls);
+                }
+                Slice one;
+                one.p = "{";
+                one.len = 1;
+                fs_add_const(joined, one);
+                i += 2;
+                chunk = i;
+                continue;
+            }
+            if (i > chunk) {
+                Slice ls = decode_py_escapes(s + chunk, i - chunk, is_raw);
+                if (ls.len) fs_add_const(joined, ls);
+            }
+            int fend = scan_fexpr(s, end, i + 1);
+            if (fend < 0) syntax_die(t->line, t->col, "f-string: expecting '}'");
+            parse_fstring_field(joined, s, i + 1, fend - 1, t, is_raw, is_template);
+            i = fend;
+            chunk = i;
+            continue;
+        }
+        if (c == '}' && i + 1 < end && s[i + 1] == '}') {
+            if (i > chunk) {
+                Slice ls = decode_py_escapes(s + chunk, i - chunk, is_raw);
+                if (ls.len) fs_add_const(joined, ls);
+            }
+            Slice one;
+            one.p = "}";
+            one.len = 1;
+            fs_add_const(joined, one);
+            i += 2;
+            chunk = i;
+            continue;
+        }
+        if (c == '\\') { i += 2; continue; }
+        i++;
+    }
+    if (end > chunk) {
+        Slice ls = decode_py_escapes(s + chunk, end - chunk, is_raw);
+        if (ls.len) fs_add_const(joined, ls);
+    }
+}
+
+typedef struct { int kind; int plen; int is_raw; } StrPrefix;
+
+static StrPrefix string_prefix_flags(Slice text) {
+    StrPrefix r;
+    r.kind = 0;
+    r.plen = 0;
+    r.is_raw = 0;
+    const char *tp = text.p;
+    if (tp == nullptr) return r;
+    int p = 0;
+    while (p < text.len && tp[p] != '\'' && tp[p] != '"') {
+        char c = (char)tolower((unsigned char)tp[p]);
+        if (c == 'r') r.is_raw = 1;
+        p++;
+    }
+    r.plen = p;
+    for (int k = 0; k < p; k++) {
+        char c = (char)tolower((unsigned char)tp[k]);
+        if (c == 'f' && r.kind == 0) r.kind = 1;
+        if (c == 't') r.kind = 2;
+    }
+    return r;
+}
+
+static void parse_fstring_token(Node *joined, Token *t, int kind) {
+    Slice text = t->text;
+    StrPrefix pf = string_prefix_flags(text);
+    int plen = pf.plen;
+    int is_raw = pf.is_raw;
+    if (plen >= text.len) syntax_die(t->line, t->col, "unterminated string literal");
+    char q = text.p[plen];
+    int triple = (plen + 2 < text.len && text.p[plen + 1] == q && text.p[plen + 2] == q);
+    int start = plen + (triple ? 3 : 1);
+    int end = text.len - (triple ? 3 : 1);
+    parse_fstring_body(joined, text.p, start, end, t, is_raw, kind == 2);
+}
+
 static Node *parse_atom(Parser *p) {
     Token *t = cur(p);
     if (t->kind == T_NAME) {
@@ -966,21 +1455,43 @@ static Node *parse_atom(Parser *p) {
     }
     if (t->kind == T_STRING) {
         int nstr = 0;
-        const char *prefix = t->text.p;
-        size_t plen = 0;
-        while (plen < (size_t)t->text.len && prefix[plen] != '\'' && prefix[plen] != '"') plen++;
-        int is_f = 0;
-        for (size_t k = 0; k < plen; k++)
-            if (prefix[k] == 'f' || prefix[k] == 'F' || prefix[k] == 't' || prefix[k] == 'T') is_f = 1;
-        Token *last = t;
-        advance(p);
-        nstr = 1;
-        while (cur(p)->kind == T_STRING) { advance(p); nstr++; }
+        Token *toks[512];
+        int has_f = 0, has_t = 0;
+        while (cur(p)->kind == T_STRING && nstr < 512) {
+            Token *tk = cur(p);
+            toks[nstr++] = tk;
+            StrPrefix pf = string_prefix_flags(tk->text);
+            if (pf.kind == 1) has_f = 1;
+            if (pf.kind == 2) has_t = 1;
+            advance(p);
+        }
+        if (has_f || has_t) {
+            Node *joined = nd(has_t && !has_f ? "TemplateStr" : "JoinedStr", t->line, t->col);
+            fget(joined, "values", 2);
+            for (int k = 0; k < nstr; k++) {
+                Token *tk = toks[k];
+                StrPrefix pf = string_prefix_flags(tk->text);
+                int plen = pf.plen;
+                int is_raw = pf.is_raw;
+                int kind = pf.kind;
+                if (kind == 1 || kind == 2) {
+                    parse_fstring_token(joined, tk, kind);
+                } else {
+                    char q = tk->text.p[plen];
+                    int triple = (plen + 2 < tk->text.len && tk->text.p[plen + 1] == q && tk->text.p[plen + 2] == q);
+                    int start = plen + (triple ? 3 : 1);
+                    int end = tk->text.len - (triple ? 3 : 1);
+                    if (end < start) end = start;
+                    Slice ls = decode_py_escapes(tk->text.p + start, end - start, is_raw);
+                    fs_add_const(joined, ls);
+                }
+            }
+            return joined;
+        }
         Node *n = nd("Constant", t->line, t->col);
-        set_cstr(n, "kind", is_f ? "fstring" : "str");
+        set_cstr(n, "kind", "str");
         set_str(n, "value", t->text);
         if (nstr > 1) set_bool(n, "implicit_concat", 1);
-        (void)last;
         return n;
     }
     if (t->kind == T_KEYWORD) {
@@ -1300,6 +1811,32 @@ static Node *parse_if_from_elif(Parser *p) {
     return n;
 }
 
+static void parse_type_params_into(Parser *p, Node *owner) {
+    if (!is_op(p, "[")) return;
+    advance(p);
+    while (!is_op(p, "]") && cur(p)->kind != T_EOF) {
+        Token *t = cur(p);
+        if (is_op(p, "*") || is_op(p, "**")) {
+            int two = (t->text.len == 2);
+            advance(p);
+            Token *nm = expect_name(p);
+            Node *tp = nd(two ? "ParamSpec" : "TypeVarTuple", t->line, t->col);
+            set_str(tp, "name", nm->text);
+            add_node(owner, "type_params", tp);
+        } else {
+            Token *nm = expect_name(p);
+            Node *tp = nd("TypeVar", nm->line, nm->col);
+            set_str(tp, "name", nm->text);
+            if (is_op(p, ":")) { advance(p); set_node(tp, "bound", parse_expr(p)); }
+            if (is_op(p, "=")) { advance(p); set_node(tp, "default_value", parse_expr(p)); }
+            add_node(owner, "type_params", tp);
+        }
+        if (is_op(p, ",")) advance(p);
+        else break;
+    }
+    expect_op(p, "]");
+}
+
 static Node *parse_funcdef(Parser *p, int is_async) {
     Token *t = cur(p);
     expect_kw(p, "def");
@@ -1307,6 +1844,7 @@ static Node *parse_funcdef(Parser *p, int is_async) {
     Node *n = nd("FunctionDef", t->line, t->col);
     set_str(n, "name", name->text);
     if (is_async) set_bool(n, "is_async", 1);
+    parse_type_params_into(p, n);
     Node *args = nd("Arguments", cur(p)->line, cur(p)->col);
     parse_params(p, args);
     set_node(n, "args", args);
@@ -1325,6 +1863,7 @@ static Node *parse_classdef(Parser *p) {
     Token *name = expect_name(p);
     Node *n = nd("ClassDef", t->line, t->col);
     set_str(n, "name", name->text);
+    parse_type_params_into(p, n);
     if (is_op(p, "(")) {
         advance(p);
         while (!is_op(p, ")")) {
@@ -1373,12 +1912,37 @@ static Node *parse_while(Parser *p) {
     return n;
 }
 
+static int with_paren_items(Parser *p) {
+    /* at '(' after `with`: does a top-level ',' or `as` appear before the
+       matching ')'?  If so it is a parenthesized list of with-items. */
+    int depth = 0;
+    for (int k = 0; k < 256; k++) {
+        Token *tk = peek(p, k);
+        if (tk->kind == T_EOF) return 0;
+        if (tk->kind == T_OP) {
+            if (slice_eq(tk->text, "(") || slice_eq(tk->text, "[") || slice_eq(tk->text, "{")) depth++;
+            else if (slice_eq(tk->text, ")") || slice_eq(tk->text, "]") || slice_eq(tk->text, "}")) {
+                depth--;
+                if (depth == 0) return 0;
+            } else if (depth == 1 && slice_eq(tk->text, ",")) return 1;
+        }
+        if (depth == 1 && tk->kind == T_KEYWORD && slice_eq(tk->text, "as")) return 1;
+    }
+    return 0;
+}
+
 static Node *parse_with(Parser *p, int is_async) {
     Token *t = cur(p);
     expect_kw(p, "with");
     Node *n = nd("With", t->line, t->col);
     if (is_async) set_bool(n, "is_async", 1);
+    int paren = 0;
+    if (is_op(p, "(") && with_paren_items(p)) {
+        paren = 1;
+        advance(p);
+    }
     while (1) {
+        if (paren && is_op(p, ")")) break;
         Node *item = nd("WithItem", cur(p)->line, cur(p)->col);
         set_node(item, "context_expr", parse_expr(p));
         if (is_kw(p, "as")) { advance(p); set_node(item, "optional_vars", parse_star_targets(p, 0)); }
@@ -1386,6 +1950,7 @@ static Node *parse_with(Parser *p, int is_async) {
         if (is_op(p, ",")) { advance(p); continue; }
         break;
     }
+    if (paren) expect_op(p, ")");
     expect_op(p, ":");
     parse_suite(p, n, "body");
     return n;
@@ -1402,7 +1967,18 @@ static Node *parse_try(Parser *p) {
         advance(p);
         Node *h = nd("ExceptHandler", et->line, et->col);
         if (!is_op(p, ":")) {
-            set_node(h, "exc_type", parse_expr(p));
+            Node *exc = parse_expr(p);
+            if (is_op(p, ",")) {
+                Node *tup = nd("Tuple", exc->line, exc->col);
+                add_node(tup, "elts", exc);
+                while (is_op(p, ",")) {
+                    advance(p);
+                    if (is_op(p, ":") || is_kw(p, "as")) break;
+                    add_node(tup, "elts", parse_expr(p));
+                }
+                exc = tup;
+            }
+            set_node(h, "exc_type", exc);
             if (is_kw(p, "as")) { advance(p); set_str(h, "name", expect_name(p)->text); }
         }
         expect_op(p, ":");
@@ -1498,6 +2074,27 @@ static Node *parse_import_from(Parser *p) {
 
 static Node *parse_small(Parser *p) {
     Token *t = cur(p);
+    if (t->kind == T_NAME && slice_eq(t->text, "type") && peek(p, 1)->kind == T_NAME) {
+        /* PEP 695 type alias statement: `type X[T] = value` */
+        Token *kw = cur(p);
+        advance(p);
+        Token *nm = expect_name(p);
+        Node *al = nd("TypeAlias", kw->line, kw->col);
+        Node *name_node = nd("Name", nm->line, nm->col);
+        set_str(name_node, "id", nm->text);
+        set_node(al, "name", name_node);
+        parse_type_params_into(p, al);
+        expect_op(p, "=");
+        set_node(al, "value", parse_exprlist(p, 0));
+        return al;
+    }
+    if (t->kind == T_NAME && slice_eq(t->text, "lazy") && peek(p, 1)->kind == T_KEYWORD &&
+        (slice_eq(peek(p, 1)->text, "import") || slice_eq(peek(p, 1)->text, "from"))) {
+        advance(p);
+        Node *imp = is_kw(p, "import") ? parse_import(p) : parse_import_from(p);
+        set_bool(imp, "is_lazy", 1);
+        return imp;
+    }
     if (t->kind == T_KEYWORD) {
         if (slice_eq(t->text, "pass")) { advance(p); return nd("Pass", t->line, t->col); }
         if (slice_eq(t->text, "break")) { advance(p); return nd("Break", t->line, t->col); }
@@ -1618,13 +2215,190 @@ static void parse_decorated(Parser *p, Node *owner, const char *field) {
     add_node(owner, field, def);
 }
 
+static Node *parse_pattern_or(Parser *p);
+
+static Node *parse_pattern_literal(Parser *p) {
+    Token *t = cur(p);
+    if (is_op(p, "-")) {
+        advance(p);
+        Token *n = cur(p);
+        if (n->kind != T_NUMBER) parse_die(p, "invalid pattern literal");
+        advance(p);
+        Node *c = nd("Constant", t->line, t->col);
+        set_cstr(c, "kind", "number");
+        char *nb = (char *)arena_alloc((size_t)n->text.len + 2);
+        nb[0] = '-';
+        memcpy(nb + 1, n->text.p, (size_t)n->text.len);
+        nb[n->text.len + 1] = 0;
+        Slice sv;
+        sv.p = nb;
+        sv.len = n->text.len + 1;
+        set_str(c, "value", sv);
+        return c;
+    }
+    if (t->kind == T_NUMBER || t->kind == T_STRING) return parse_atom(p);
+    if (is_kw(p, "None") || is_kw(p, "True") || is_kw(p, "False") || is_op(p, "...")) return parse_atom(p);
+    parse_die(p, "expected a literal pattern");
+    return nullptr;
+}
+
+static Node *pat_maybe_star(Parser *p) {
+    if (is_op(p, "*")) {
+        Token *t = cur(p);
+        advance(p);
+        Node *st = nd("MatchStar", t->line, t->col);
+        Token *nm = expect_name(p);
+        if (!slice_eq(nm->text, "_")) set_str(st, "name", nm->text);
+        return st;
+    }
+    return parse_pattern_or(p);
+}
+
+static Node *pat_closed(Parser *p) {
+    Token *t = cur(p);
+    if (is_kw(p, "None") || is_kw(p, "True") || is_kw(p, "False")) {
+        advance(p);
+        Node *n = nd("MatchSingleton", t->line, t->col);
+        set_str(n, "value", t->text);
+        return n;
+    }
+    if (is_op(p, "[")) {
+        advance(p);
+        Node *seq = nd("MatchSequence", t->line, t->col);
+        fget(seq, "patterns", 2);
+        while (!is_op(p, "]")) {
+            add_node(seq, "patterns", pat_maybe_star(p));
+            if (is_op(p, ",")) advance(p);
+            else break;
+        }
+        expect_op(p, "]");
+        return seq;
+    }
+    if (is_op(p, "(")) {
+        advance(p);
+        if (is_op(p, ")")) {
+            advance(p);
+            Node *seq = nd("MatchSequence", t->line, t->col);
+            fget(seq, "patterns", 2);
+            return seq;
+        }
+        Node *first = pat_maybe_star(p);
+        if (is_op(p, ",")) {
+            Node *seq = nd("MatchSequence", t->line, t->col);
+            add_node(seq, "patterns", first);
+            while (is_op(p, ",")) {
+                advance(p);
+                if (is_op(p, ")")) break;
+                add_node(seq, "patterns", pat_maybe_star(p));
+            }
+            expect_op(p, ")");
+            return seq;
+        }
+        expect_op(p, ")");
+        return first;
+    }
+    if (is_op(p, "{")) {
+        advance(p);
+        Node *m = nd("MatchMapping", t->line, t->col);
+        fget(m, "keys", 2);
+        fget(m, "patterns", 2);
+        while (!is_op(p, "}")) {
+            if (is_op(p, "**")) {
+                advance(p);
+                Token *nm = expect_name(p);
+                if (!slice_eq(nm->text, "_")) set_str(m, "rest", nm->text);
+            } else {
+                Node *key = parse_pattern_literal(p);
+                add_node(m, "keys", key);
+                expect_op(p, ":");
+                add_node(m, "patterns", parse_pattern_or(p));
+            }
+            if (is_op(p, ",")) advance(p);
+            else break;
+        }
+        expect_op(p, "}");
+        return m;
+    }
+    if (t->kind == T_NUMBER || t->kind == T_STRING || is_op(p, "-")) {
+        Node *lit = parse_pattern_literal(p);
+        Node *v = nd("MatchValue", t->line, t->col);
+        set_node(v, "value", lit);
+        return v;
+    }
+    if (t->kind == T_NAME) {
+        advance(p);
+        Node *val = nd("Name", t->line, t->col);
+        set_str(val, "id", t->text);
+        int dotted = 0;
+        while (is_op(p, ".")) {
+            advance(p);
+            Token *nm = expect_name(p);
+            Node *at = nd("Attribute", val->line, val->col);
+            set_node(at, "value", val);
+            set_str(at, "attr", nm->text);
+            val = at;
+            dotted = 1;
+        }
+        if (is_op(p, "(")) {
+            advance(p);
+            Node *cls = nd("MatchClass", t->line, t->col);
+            set_node(cls, "cls", val);
+            fget(cls, "patterns", 2);
+            fget(cls, "kwd_attrs", 4);
+            fget(cls, "kwd_patterns", 2);
+            while (!is_op(p, ")")) {
+                if (cur(p)->kind == T_NAME && peek(p, 1)->kind == T_OP && slice_eq(peek(p, 1)->text, "=")) {
+                    Token *attr = cur(p);
+                    advance(p);
+                    advance(p);
+                    add_str(cls, "kwd_attrs", attr->text);
+                    add_node(cls, "kwd_patterns", pat_maybe_star(p));
+                } else {
+                    add_node(cls, "patterns", pat_maybe_star(p));
+                }
+                if (is_op(p, ",")) advance(p);
+                else break;
+            }
+            expect_op(p, ")");
+            return cls;
+        }
+        if (dotted) {
+            Node *v = nd("MatchValue", t->line, t->col);
+            set_node(v, "value", val);
+            return v;
+        }
+        if (slice_eq(t->text, "_")) {
+            Node *w = nd("MatchAs", t->line, t->col);
+            return w;
+        }
+        Node *cap = nd("MatchAs", t->line, t->col);
+        set_str(cap, "name", t->text);
+        return cap;
+    }
+    parse_die(p, "invalid pattern");
+    return nullptr;
+}
+
+static Node *parse_pattern_or(Parser *p) {
+    Node *first = pat_closed(p);
+    if (!is_op(p, "|")) return first;
+    Node *or_n = nd("MatchOr", first->line, first->col);
+    add_node(or_n, "patterns", first);
+    while (is_op(p, "|")) {
+        advance(p);
+        add_node(or_n, "patterns", pat_closed(p));
+    }
+    return or_n;
+}
+
 static Node *parse_pattern_as(Parser *p) {
-    Node *first = parse_or(p);
+    Node *first = parse_pattern_or(p);
     if (is_kw(p, "as")) {
         advance(p);
+        Token *nm = expect_name(p);
         Node *a = nd("MatchAs", first->line, first->col);
         set_node(a, "pattern", first);
-        set_str(a, "name", expect_name(p)->text);
+        set_str(a, "name", nm->text);
         return a;
     }
     return first;
@@ -1777,7 +2551,14 @@ static void emit_json(Node *n, string<arena> *b) {
         if (f->kind == 0) json_str(b, f->str);
         else if (f->kind == 1) emit_json(f->node, b);
         else if (f->kind == 3) buf_puts(b, f->b ? "true" : "false");
-        else {
+        else if (f->kind == 4) {
+            buf_putc(b, '[');
+            for (int k = 0; k < f->sn; k++) {
+                if (k) buf_putc(b, ',');
+                json_str(b, f->strs[k]);
+            }
+            buf_putc(b, ']');
+        } else {
             buf_putc(b, '[');
             for (int k = 0; k < f->n; k++) {
                 if (k) buf_putc(b, ',');
@@ -1824,7 +2605,14 @@ static void emit_sexp(Node *n, string<arena> *b) {
         if (f->kind == 0) sexp_str(b, f->str);
         else if (f->kind == 1) emit_sexp(f->node, b);
         else if (f->kind == 3) buf_puts(b, f->b ? "#t" : "#f");
-        else {
+        else if (f->kind == 4) {
+            buf_putc(b, '(');
+            for (int k = 0; k < f->sn; k++) {
+                if (k) buf_putc(b, ' ');
+                sexp_str(b, f->strs[k]);
+            }
+            buf_putc(b, ')');
+        } else {
             buf_putc(b, '(');
             for (int k = 0; k < f->n; k++) {
                 if (k) buf_putc(b, ' ');

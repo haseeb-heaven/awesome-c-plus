@@ -9,6 +9,7 @@ import os
 import shutil
 import subprocess
 import sys
+import sysconfig
 from pathlib import Path
 
 import pytest
@@ -79,17 +80,15 @@ def hist_ours(doc):
 
 def hist_cpython(tree):
     """Node-type histogram of CPython's ast, normalised to the names the C+
-    parser uses (async variants folded, operators/contexts dropped, f-strings
-    collapsed to a single Constant, dict ** unpack keys dropped)."""
+    parser uses (async variants folded, operators/contexts dropped, dict **
+    unpack keys dropped). JoinedStr/FormattedValue/TemplateStr/Interpolation
+    are counted like every other node."""
     skip = (ast.operator, ast.unaryop, ast.boolop, ast.cmpop, ast.expr_context)
     rename = {"asyncfunctiondef": "functiondef", "asyncfor": "for", "asyncwith": "with"}
     c = collections.Counter()
     stack = [tree]
     while stack:
         n = stack.pop()
-        if isinstance(n, ast.JoinedStr):
-            c["constant"] += 1
-            continue
         if isinstance(n, skip):
             continue
         name = type(n).__name__.lower()
@@ -124,7 +123,7 @@ def names_cpython(tree):
     return sorted(out, key=lambda t: (t[2], t[1]))
 
 
-CORPUS_FILES = ["basics.py", "classes.py", "comprehensions.py", "functions.py"]
+CORPUS_FILES = ["basics.py", "classes.py", "comprehensions.py", "functions.py", "modern.py"]
 CONTROL_FILE = "control.py"
 
 
@@ -171,11 +170,11 @@ def test_expressions_and_precedence():
 def test_comparison_chain():
     doc = parse_code("ok = 0 <= n < 10 == limit\n")
     node = doc["body"][0]["value"]
-    ops = []
-    while node["type"] == "Compare":
-        ops.append(node["op"])
-        node = node["left"]
-    assert ops == ["==", "<", "<="]
+    # CPython shape: one Compare node with ops + comparators
+    assert node["type"] == "Compare"
+    assert node["left"]["value"] == "0"
+    assert node["ops"] == ["<=", "<", "=="]
+    assert [c.get("value") or c.get("id") for c in node["comparators"]] == ["n", "10", "limit"]
 
 
 def test_call_keywords_and_starargs():
@@ -221,9 +220,10 @@ def test_control_flow_and_match():
     cases = matches[0]["cases"]
     assert len(cases) == 8
     patterns = [c["pattern"]["type"] for c in cases]
-    assert patterns == ["Constant", "BinOp", "List", "Dict", "Call", "List", "Name", "Name"]
-    assert cases[-1]["pattern"]["id"] == "_"
-    assert cases[-2]["pattern"]["id"] == "other"
+    assert patterns == ["MatchSingleton", "MatchOr", "MatchSequence", "MatchMapping",
+                        "MatchClass", "MatchSequence", "MatchAs", "MatchAs"]
+    assert "name" not in cases[-1]["pattern"]            # wildcard `_`
+    assert cases[-2]["pattern"]["name"] == "other"       # capture pattern
     # guard on the `case other if other > 10`
     guarded = [c for c in cases if c.get("guard")]
     assert len(guarded) == 1 and guarded[0]["guard"]["type"] == "Compare"
@@ -396,11 +396,112 @@ def test_walrus_and_lambda():
     assert fn["args"]["defaults"][0]["value"] == "2"
 
 
-def test_fstring_kept_raw():
+def test_fstring_joined_str_and_formatted_value():
     doc = parse_code('msg = f"value={x!r:>10}"\n')
-    const = doc["body"][0]["value"]
-    assert const["type"] == "Constant" and const["kind"] == "fstring"
-    assert const["value"] == 'f"value={x!r:>10}"'
+    joined = doc["body"][0]["value"]
+    assert joined["type"] == "JoinedStr"
+    text, field = joined["values"]
+    assert text["type"] == "Constant" and text["value"] == "value="
+    assert field["type"] == "FormattedValue"
+    assert field["value"]["type"] == "Name" and field["value"]["id"] == "x"
+    assert field["conversion"] == "114"                    # ord('r')
+    spec = field["format_spec"]
+    assert spec["type"] == "JoinedStr" and spec["values"][0]["value"] == ">10"
+
+
+def test_fstring_matches_cpython_structure():
+    src = (
+        'a = f"plain"\n'
+        'b = f"{x + 1}"\n'
+        'c = f"{x=}"\n'
+        'd = f"{x!s} {y:.2f} {{escaped}}"\n'
+        'e = f"{f\'{inner}\'}"\n'          # PEP 701 nested same-quote f-string
+        'g = "pre " f"{x}" " post"\n'         # implicit concatenation
+        'h = rf"\\d+{x}"\n'
+    )
+    doc = parse_code(src)
+    exprs = {stmt["targets"][0]["id"]: stmt["value"] for stmt in doc["body"]}
+    # a: no replacement field -> JoinedStr holding one Constant
+    assert exprs["a"]["type"] == "JoinedStr"
+    assert [v["type"] for v in exprs["a"]["values"]] == ["Constant"]
+    assert exprs["a"]["values"][0]["value"] == "plain"
+    # b: expression value
+    bv = exprs["b"]["values"][0]
+    assert bv["type"] == "FormattedValue" and bv["value"]["type"] == "BinOp"
+    assert bv["conversion"] == "-1" and bv["format_spec"] is None
+    # c: debug specifier keeps the source text and defaults to !r
+    cvals = exprs["c"]["values"]
+    assert cvals[0]["value"] == "x="
+    assert cvals[1]["conversion"] == "114" and cvals[1]["value"]["id"] == "x"
+    # d: conversions, spec, doubled braces
+    dvals = exprs["d"]["values"]
+    assert [v["type"] for v in dvals] == ["FormattedValue", "Constant", "FormattedValue", "Constant"]
+    assert dvals[0]["conversion"] == "115"                # s
+    assert dvals[1]["value"] == " "
+    assert dvals[2]["format_spec"]["values"][0]["value"] == ".2f"
+    assert dvals[3]["value"] == " {escaped}"
+    # e: nested f-string parsed as a real expression
+    ev = exprs["e"]["values"][0]["value"]
+    assert ev["type"] == "JoinedStr"
+    assert ev["values"][0]["value"]["id"] == "inner"
+    # g: strings concatenated around an f-string join into one JoinedStr
+    gvals = exprs["g"]["values"]
+    assert gvals[0]["value"] == "pre " and gvals[-1]["value"] == " post"
+    assert gvals[1]["type"] == "FormattedValue"
+    # h: raw f-string keeps the backslash
+    assert exprs["h"]["values"][0]["value"] == "\\d+"
+
+
+def test_tstring_template_str():
+    doc = parse_code('msg = t"hi {name!r}"\n')
+    tpl = doc["body"][0]["value"]
+    assert tpl["type"] == "TemplateStr"
+    text, interp = tpl["values"]
+    assert text["value"] == "hi "
+    assert interp["type"] == "Interpolation"
+    assert interp["str"] == "name"
+    assert interp["value"]["type"] == "Name" and interp["value"]["id"] == "name"
+    assert interp["conversion"] == "114"
+
+
+def test_match_pattern_nodes_match_cpython():
+    src = (
+        "match value:\n"
+        "    case None: pass\n"
+        "    case 0 | 1: pass\n"
+        "    case [a, *rest]: pass\n"
+        "    case {'k': v, **extra}: pass\n"
+        "    case Point(x=0, y=0): pass\n"
+        "    case str() as s: pass\n"
+        "    case _: pass\n"
+    )
+    ours = parse_code(src)
+    tree = ast.parse(src)
+    ours_pats = [c["pattern"]["type"] for c in ours["body"][0]["cases"]]
+    theirs_pats = [type(c.pattern).__name__ for c in tree.body[0].cases]
+    assert ours_pats == theirs_pats
+    oh, th = hist_ours(ours), hist_cpython(tree)
+    diff = {k: (th.get(k, 0), oh.get(k, 0)) for k in set(oh) | set(th)
+            if th.get(k, 0) != oh.get(k, 0)}
+    assert diff == {}, diff
+    mapping = ours["body"][0]["cases"][3]["pattern"]
+    assert mapping["rest"] == "extra" and mapping["keys"][0]["value"] == "'k'"
+    cls = ours["body"][0]["cases"][4]["pattern"]
+    assert cls["cls"]["id"] == "Point" and cls["kwd_attrs"] == ["x", "y"]
+
+
+def test_lazy_import_flag():
+    doc = parse_code("lazy import os\nlazy from os import path\nimport sys\n")
+    imp, frm, plain = doc["body"]
+    assert imp["type"] == "Import" and imp["is_lazy"] is True
+    assert frm["type"] == "ImportFrom" and frm["is_lazy"] is True
+    assert "is_lazy" not in plain
+
+
+def test_fstring_syntax_error_reports_location():
+    proc = run(["-e", 'x = f"{1 + }"\n'], check=False)
+    assert proc.returncode == 1 and "SyntaxError" in proc.stderr
+    assert proc.stderr.startswith("<string>:1:")
 
 
 def test_multiline_and_continuations():
@@ -450,3 +551,19 @@ def test_no_temp_files_left_behind(tmp_path):
     before = set(os.listdir(tmp_path))
     run([str(CORPUS / "basics.py")])
     assert set(os.listdir(tmp_path)) == before
+
+
+def test_stdlib_modules_match_cpython_histograms():
+    """Every top-level module of the local Python 3 stdlib parses and has the
+    same node-type histogram as CPython's own ast (skips when no stdlib ships)."""
+    stdlib = sysconfig.get_paths()["stdlib"]
+    files = sorted(Path(stdlib).glob("*.py"))
+    if len(files) < 20:
+        pytest.skip("no CPython stdlib available")
+    for path in files:
+        tree = ast.parse(path.read_text())
+        doc = parse_file(path)
+        ours, theirs = hist_ours(doc), hist_cpython(tree)
+        diff = {k: (theirs.get(k, 0), ours.get(k, 0)) for k in set(ours) | set(theirs)
+                if theirs.get(k, 0) != ours.get(k, 0)}
+        assert diff == {}, f"{path.name}: {diff}"
