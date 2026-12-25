@@ -5,18 +5,20 @@ Numbers are from a single run on the machine named below; re-run to refresh.
 
 ## cplusdb benchmark
 
-- 200 records staged, 30-commit history, 500-line record diff
+- 200 text records written, 500-field JSON record diff between snapshots
 - Host: arm64 / macOS 27.2.1 / Python 3.15.3 / git git version 2.39.1
 
 | Operation | median ms | mean ms | min ms |
 | --- | ---: | ---: | ---: |
-| `set` one record (new process, incl. startup) | 7.74 | 8.28 | 6.20 |
-| `commit` (fresh process: replay log + snapshot) | 17.42 | 18.05 | 15.21 |
-| `log --oneline` (open db + replay 36 commits) | 19.74 | 21.72 | 17.97 |
-| `show HEAD record/0000` (open + replay + blob read) | 21.84 | 22.06 | 16.61 |
-| `diff` of a 500-line record (1 line changed) | 37.11 | 37.81 | 29.47 |
-| baseline: `git add` one file (new process) | 22.53 | 23.82 | 17.26 |
+| `put` one text record (new process: open, replay, append) | 87.28 | 115.02 | 6.49 |
+| `get <id> --raw` (new process: open + replay + read) | 304.59 | 309.22 | 286.03 |
+| `snapshot create` (new process) | 312.60 | 316.36 | 295.15 |
+| `log` (open db + replay the whole history) | 326.45 | 330.77 | 291.59 |
+| `scan --keys` (open + list every live key) | 307.29 | 308.22 | 285.22 |
+| `diff snapshot:a snapshot:b --values` (500-field JSON, 1 changed) | 331.71 | 338.91 | 324.70 |
+| baseline: `git add` one file (new process) | 24.99 | 25.29 | 17.48 |
+| baseline: `git log --oneline` (new process) | 23.79 | 24.07 | 17.73 |
 
-- Staging 200 records with cplusdb: 1.66 s total (8.3 ms/record).
-- Same 200 files with git: 4.76 s total (23.8 ms/file); first commit 52.1 ms vs cplusdb commit 17.4 ms.
-- Database file after the run: 423653 bytes for 235 blobs/commits; the git repository `.git` is 52873 bytes.
+- Writing 200 records with cplusdb: 23.00 s total (115.0 ms/record).
+- Same 200 files with git: 5.06 s total (25.3 ms/file); first commit 57.0 ms vs cplusdb `snapshot create` 312.6 ms.
+- Database file after the run: 554907 bytes for 201 live documents + history; the git repository `.git` is 52874 bytes.

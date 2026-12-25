@@ -2006,6 +2006,10 @@ static int handle_rpc(Runtime *rt, ConnTable *ct, int cslot, char *line, string<
         sb_adds(out, "{\"ok\":true,\"connections\":[");
         int first = 1;
         if (ct) {
+            /* list in connection-creation order (c1, c2, ...), independent of
+               which socket slot the OS accepted first */
+            int idx[MAX_CLIENTS];
+            int nmatch = 0;
             for (int s = 0; s < MAX_CLIENTS; s++) {
                 Conn *c = ct->slot(s);
                 if (!c->active || !c->has_conn) continue;
@@ -2014,6 +2018,28 @@ static int handle_rpc(Runtime *rt, ConnTable *ct, int cslot, char *line, string<
                 const char *t = rt->defs[a->def].name;
                 if (has_type && strcmp(t, filter_type) != 0) continue;
                 if (has_key && strcmp(a->key, filter_key) != 0) continue;
+                idx[nmatch++] = s;
+            }
+            for (int x = 1; x < nmatch; x++) {
+                int cur = idx[x];
+                Conn *cc = ct->slot(cur);
+                long cseq = (cc->id[0] == 'c') ? atol(cc->id + 1) : 0;
+                int y = x - 1;
+                while (y >= 0) {
+                    Conn *pc = ct->slot(idx[y]);
+                    long pseq = (pc->id[0] == 'c') ? atol(pc->id + 1) : 0;
+                    if (pseq <= cseq) break;
+                    idx[y + 1] = idx[y];
+                    y--;
+                }
+                idx[y + 1] = cur;
+            }
+            for (int x = 0; x < nmatch; x++) {
+                int s = idx[x];
+                Conn *c = ct->slot(s);
+                if (c->actor < 0 || c->actor >= rt->nactors) continue;
+                Actor *a = &rt->actors[c->actor];
+                const char *t = rt->defs[a->def].name;
                 if (!first) sb_addc(out, ',');
                 first = 0;
                 sb_adds(out, "{\"conn_id\":");
