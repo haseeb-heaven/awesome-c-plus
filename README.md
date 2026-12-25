@@ -2,7 +2,7 @@
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 ![C+](https://img.shields.io/badge/C%2B-v0.3.3--alpha-6e40c9.svg)
-![Projects: 18](https://img.shields.io/badge/projects-18-brightgreen.svg)
+![Projects: 23](https://img.shields.io/badge/projects-23-brightgreen.svg)
 ![Release: v1.0.0](https://img.shields.io/badge/release-v1.0.0-blue.svg)
 ![Platform: macOS | Linux | Windows](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey.svg)
 
@@ -95,7 +95,7 @@ accept `--selftest` to run headless.
 - **Memory safety without a rewrite.** C+ adds deterministic RAII/`drop()`
   cleanup, nullability annotations and a static safety analyser on top of C, and
   still compiles through the host Clang/LLVM backend to native binaries.
-- **Built for real apps, not just demos.** These 18 projects exercise the
+- **Built for real apps, not just demos.** These 23 projects exercise the
   language across parsers, databases, servers, TUIs, native macOS apps, games
   and WebAssembly — with numbers to prove they hold up.
 - **Optional zero-heap stdlib.** When you want C++-style containers
@@ -104,8 +104,9 @@ accept `--selftest` to run headless.
 
 ## Projects
 
-18 projects — 15 under `apps/` and 3 under `games/` — all ✅ shipped, each with a
-release build, end-to-end tests, benchmarks and screenshots.
+23 projects — 16 under `apps/` and 7 under `games/` — all ✅ shipped, each with a
+release build, tests and screenshots (the four newest games ship tests through the
+WASM smoke suite in `tests/wasm/`).
 
 | Group | Project | What it is | Benchmark goal | Status |
 | --- | --- | --- | --- | --- |
@@ -126,22 +127,34 @@ release build, end-to-end tests, benchmarks and screenshots.
 | apps | **[sewing-pattern](apps/sewing-pattern/README.md)** | Cloth simulation and pattern layout tool | Simulation step rate and frame time | ✅ shipped |
 | games | **[doom-cplus](games/doom-cplus/README.md)** | Real DOOM Episode 1 shareware in Modern C+ (ported from R44VC0RP/bloom) on SDL3 | Engine tics per second, binary size, RSS | ✅ shipped |
 | games | **[last-drop](games/last-drop/README.md)** | 3D arena game | Frame rate / frame time at target resolution | ✅ shipped |
+| apps | **[tic-tac-toe](apps/tic-tac-toe/README.md)** | Terminal tic-tac-toe against a deterministic opponent (native + WASM) | Move selection correctness | ✅ shipped |
 | games | **[formula-cplus](games/formula-cplus/README.md)** | Procedural racing game with 5 circuits | Frame rate on all 5 circuits | ✅ shipped |
+| games | **[snake](games/snake/README.md)** | Classic grid snake (native SDL3 + WASM canvas) | 60 fps grid render | ✅ shipped |
+| games | **[maze-3d](games/maze-3d/README.md)** | First-person 16×16 raycast maze (native SDL3 + WASM canvas) | 60 fps raycast render | ✅ shipped |
+| games | **[retro-maze-3d](games/retro-maze-3d/README.md)** | GameBoy-green first-person maze with title, stamina and timer | 60 fps raycast render | ✅ shipped |
+| games | **[pacman](games/pacman/README.md)** | Arcade Pac-Man with four-ghost AI, frightened mode and levels | 60 fps maze render | ✅ shipped |
 
 ## Run in the browser (WASM)
 
-`web/index.html` is a self-contained showcase page: **2 games** render to a
-canvas (last-drop, formula-cplus) and **5 CLI tools** run behind a small terminal
-(uq, python-parser, cplusdb, mu --mock, cpip). Every `.wasm` under
-`web/wasm/` is compiled from the same Modern C+ sources as the native binaries
-— `c+ --emit-c`, then `clang --target=wasm32 -nostdlib` with the freestanding
-mini-libc in `web/wasm_shim/` (no emscripten, no wasi-sdk).
+`web/index.html` is a self-contained showcase page: **6 games** render to a
+canvas (last-drop, formula-cplus, snake, maze-3d, retro-maze-3d, pacman)
+with keyboard, swipe and on-screen D-pad input plus WebAudio tones, and
+**6 CLI tools** run behind a small terminal (uq, python-parser, cplusdb,
+mu --mock, cpip, tic-tac-toe). Every `.wasm` under `web/wasm/` is compiled from the same
+Modern C+ sources as the native binaries — `c+ --emit-c`, then
+`clang --target=wasm32 -nostdlib` with the freestanding mini-libc in
+`web/wasm_shim/` (no emscripten, no wasi-sdk). The gallery at
+`web/showcase/index.html` deep-links every browser build with
+`web/index.html?app=<id>`.
 
 ```sh
 open web/index.html                    # works straight from disk (file://)
 python3 -m http.server 8000 -d web     # or any static server
 web/build-wasm.sh                      # rebuild web/wasm/*.wasm + bundle.js
+web/build-wasm.sh snake pacman         # rebuild selected targets only
 python3 -m unittest tests/wasm/test_wasm.py -v
+node tests/wasm/smoke.mjs              # instantiate every module, render frames
+node tests/showcase/test_showcase.mjs  # gallery manifest + links
 ```
 
 
@@ -213,6 +226,10 @@ One horizontal reel per group — each cell links to the project README. The row
 <td align="center" valign="top"><a href="games/last-drop/README.md"><img src="docs/screenshots/last-drop/last-drop-warden.png" width="420" alt="last-drop 3D arena game, WARDEN boss fight"></a><br><b>last-drop</b><br><sub>3D arena game with three bosses</sub></td>
 <td align="center" valign="top"><a href="games/last-drop/README.md"><img src="docs/screenshots/last-drop/last-drop-boss2.png" width="420" alt="the LANCER boss fight"></a><br><b>last-drop</b><br><sub>the LANCER boss fight</sub></td>
 <td align="center" valign="top"><a href="games/formula-cplus/README.md"><img src="docs/screenshots/formula-cplus/formula-race.png" width="420" alt="formula-cplus procedural racing game on one of its five circuits"></a><br><b>formula-cplus</b><br><sub>procedural racing game with five circuits</sub></td>
+<td align="center" valign="top"><a href="games/snake/README.md"><img src="games/snake/snake-wasm.png" width="420" alt="snake game frame rendered by the C+ WASM build"></a><br><b>snake</b><br><sub>classic grid snake, native + WASM</sub></td>
+<td align="center" valign="top"><a href="games/maze-3d/README.md"><img src="games/maze-3d/maze3d-wasm.png" width="420" alt="maze-3d first-person raycast frame rendered by the C+ WASM build"></a><br><b>maze-3d</b><br><sub>first-person 16×16 raycast maze</sub></td>
+<td align="center" valign="top"><a href="games/retro-maze-3d/README.md"><img src="games/retro-maze-3d/retro-maze-wasm.png" width="420" alt="retro-maze-3d GameBoy-green maze frame rendered by the C+ WASM build"></a><br><b>retro-maze-3d</b><br><sub>GameBoy-green maze with stamina and timer</sub></td>
+<td align="center" valign="top"><a href="games/pacman/README.md"><img src="games/pacman/pacman-wasm.png" width="420" alt="pacman arcade maze frame rendered by the C+ WASM build"></a><br><b>pacman</b><br><sub>arcade Pac-Man with four-ghost AI</sub></td>
 </tr>
 </table>
 

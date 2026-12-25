@@ -2,6 +2,7 @@
 bin/
 build/
 *.o
+.cplus-tmp-*
 *.obj
 *.a
 *.so

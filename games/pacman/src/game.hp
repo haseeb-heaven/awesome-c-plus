@@ -1,0 +1,680 @@
+/* game.hp — Pac-Man in Modern C+: maze, ghosts and software rendering.
+ *
+ * A compact arcade Pac-Man: 28x31 maze, 244 pellets and four power pellets,
+ * four ghosts with the classic Blinky/Pinky/Inky/Clyde chase targets, scatter
+ * and chase phases, frightened mode, lives, levels and a score.  The same core
+ * runs in the native SDL3 window and in the WebAssembly canvas build.
+ *
+ * Controls: arrows/WASD turn (Pac-Man reverses immediately), P pauses,
+ * R restarts. Sound events: 1 = pellet, 2 = power pellet, 3 = eat ghost,
+ * 4 = death, 5 = level clear.
+ */
+#ifndef PACMAN_GAME_HP
+#define PACMAN_GAME_HP
+#include <stdint.h>
+#include <stdio.h>
+#include <math.h>
+#include <string.h>
+#include "../../common/fb.hp"
+
+#define PAC_CELL 20
+#define PAC_COLS 28
+#define PAC_ROWS 31
+#define PAC_HUD_H 46
+#define PAC_W (PAC_COLS * PAC_CELL)
+#define PAC_H (PAC_ROWS * PAC_CELL + PAC_HUD_H)
+#define PAC_PI 3.14159265f
+
+#define PAC_KEY_UP (1u << 0)
+#define PAC_KEY_DOWN (1u << 1)
+#define PAC_KEY_LEFT (1u << 2)
+#define PAC_KEY_RIGHT (1u << 3)
+#define PAC_KEY_W (1u << 4)
+#define PAC_KEY_A (1u << 5)
+#define PAC_KEY_S (1u << 6)
+#define PAC_KEY_D (1u << 7)
+#define PAC_KEY_R (1u << 12)
+#define PAC_KEY_P (1u << 21)
+
+#define PAC_DIR_RIGHT 0
+#define PAC_DIR_LEFT 1
+#define PAC_DIR_UP 2
+#define PAC_DIR_DOWN 3
+#define PAC_DIR_NONE 4
+
+#define PAC_STATE_PLAY 0
+#define PAC_STATE_DYING 1
+#define PAC_STATE_CLEAR 2
+#define PAC_STATE_OVER 3
+
+#define PAC_GHOST_HOUSE 0
+#define PAC_GHOST_HUNT 1
+#define PAC_GHOST_FRIGHT 2
+#define PAC_GHOST_EATEN 3
+
+class PacGame {
+    char grid[PAC_ROWS][PAC_COLS + 1];
+    int pellets_left;
+    int score;
+    int lives;
+    int level;
+    int state;
+    float state_timer;
+    float clock;
+    int paused;
+    int sound;
+    float fright_timer;
+    int ghost_combo;
+    int scatter;
+    float phase_timer;
+    uint32_t rng;
+
+    int ptx, pty, pdir, pdesire;
+    float pprog;
+    int gtx[4], gty[4], gdir[4], gstate[4];
+    float gprog[4];
+    float grelease[4];
+    float gbob[4];
+
+    char tile_at(int tx, int ty);
+    int walkable_pac(int tx, int ty);
+    int walkable_ghost(int tx, int ty);
+    int is_house(int tx, int ty);
+    int maze_wall(int tx, int ty);
+    void reset_positions(void);
+    void load_level(void);
+    void pac_arrive(void);
+    void pac_advance(float dist);
+    void ghost_target(int i, int *tx, int *ty);
+    int ghost_walkable_for(int i, int tx, int ty);
+    void ghost_choose_dir(int i);
+    void ghost_advance(int i, float dist);
+    void eat_at(void);
+    void check_collisions(void);
+    float entity_x(int tx, int ty, int dir, float prog, int *out_tx);
+    void draw_pacman(Framebuffer *fb, int cx, int cy, int r, int dir, float mouth);
+    void draw_ghost(Framebuffer *fb, int i, int cx, int cy);
+    void draw_maze(Framebuffer *fb);
+
+public:
+    void reset(void);
+    void step(float dt, unsigned held, unsigned pressed);
+    void render(Framebuffer *fb);
+    int take_sound(void) { int s = this->sound; this->sound = 0; return s; }
+    int get_score(void) { return this->score; }
+    int get_state(void) { return this->state; }
+};
+
+static const int PAC_DX[4] = {1, -1, 0, 0};
+static const int PAC_DY[4] = {0, 0, -1, 1};
+static int pac_opp(int d) { return d < 0 ? -1 : (d ^ 1); }
+
+static const char PAC_MAZE[PAC_ROWS][PAC_COLS + 1] = {
+    "############################",
+    "#............##............#",
+    "#.####.#####.##.#####.####.#",
+    "#o####.#####.##.#####.####o#",
+    "#.####.#####.##.#####.####.#",
+    "#..........................#",
+    "#.####.##.########.##.####.#",
+    "#.####.##.########.##.####.#",
+    "#......##....##....##......#",
+    "######.##### ## #####.######",
+    "     #.##### ## #####.#     ",
+    "     #.##          ##.#     ",
+    "     #.## ###--### ##.#     ",
+    "######.## #      # ##.######",
+    "      .   #      #   .      ",
+    "######.## #      # ##.######",
+    "     #.## ######## ##.#     ",
+    "     #.##          ##.#     ",
+    "     #.## ######## ##.#     ",
+    "######.## ######## ##.######",
+    "#............##............#",
+    "#.####.#####.##.#####.####.#",
+    "#.####.#####.##.#####.####.#",
+    "#o..##.......  .......##..o#",
+    "###.##.##.########.##.##.###",
+    "###.##.##.########.##.##.###",
+    "#......##....##....##......#",
+    "#.##########.##.##########.#",
+    "#.##########.##.##########.#",
+    "#..........................#",
+    "############################",
+};
+
+char PacGame::tile_at(int tx, int ty) {
+    if (ty < 0 || ty >= PAC_ROWS)
+        return '#';
+    int wx = tx % PAC_COLS;
+    if (wx < 0) wx += PAC_COLS;
+    if (wx < 0 || wx >= PAC_COLS) wx = 0;
+    return this->grid[ty][wx];
+}
+
+int PacGame::is_house(int tx, int ty) {
+    return (ty >= 12 && ty <= 15 && tx >= 11 && tx <= 16);
+}
+
+int PacGame::maze_wall(int tx, int ty) {
+    if (tx < 0 || tx >= PAC_COLS || ty < 0 || ty >= PAC_ROWS)
+        return 1;
+    return PAC_MAZE[ty][tx] == '#';
+}
+
+int PacGame::walkable_pac(int tx, int ty) {
+    char c = this->tile_at(tx, ty);
+    if (c == '#') return 0;
+    if (c == '-') return 0;
+    if (this->is_house(tx, ty)) return 0;
+    return 1;
+}
+
+int PacGame::walkable_ghost(int tx, int ty) {
+    return this->tile_at(tx, ty) != '#';
+}
+
+void PacGame::reset_positions(void) {
+    this->ptx = 13;
+    this->pty = 23;
+    this->pdir = PAC_DIR_LEFT;
+    this->pdesire = PAC_DIR_NONE;
+    this->pprog = 0.0f;
+
+    this->gtx[0] = 13; this->gty[0] = 11; this->gdir[0] = PAC_DIR_LEFT;
+    this->gtx[1] = 13; this->gty[1] = 14; this->gdir[1] = PAC_DIR_UP;
+    this->gtx[2] = 11; this->gty[2] = 14; this->gdir[2] = PAC_DIR_UP;
+    this->gtx[3] = 16; this->gty[3] = 14; this->gdir[3] = PAC_DIR_UP;
+    for (int i = 0; i < 4; i++) {
+        this->gprog[i] = 0.0f;
+        this->gbob[i] = (float)i * 0.7f;
+    }
+    this->gstate[0] = PAC_GHOST_HUNT;
+    this->grelease[0] = 0.0f;
+    this->gstate[1] = PAC_GHOST_HOUSE; this->grelease[1] = 1.5f;
+    this->gstate[2] = PAC_GHOST_HOUSE; this->grelease[2] = 3.5f;
+    this->gstate[3] = PAC_GHOST_HOUSE; this->grelease[3] = 5.5f;
+    this->fright_timer = 0.0f;
+    this->ghost_combo = 0;
+    this->scatter = 1;
+    this->phase_timer = 7.0f;
+}
+
+void PacGame::load_level(void) {
+    for (int y = 0; y < PAC_ROWS; y++)
+        for (int x = 0; x < PAC_COLS; x++)
+            this->grid[y][x] = PAC_MAZE[y][x];
+    this->pellets_left = 0;
+    for (int y = 0; y < PAC_ROWS; y++)
+        for (int x = 0; x < PAC_COLS; x++)
+            if (this->grid[y][x] == '.' || this->grid[y][x] == 'o')
+                this->pellets_left++;
+    this->reset_positions();
+}
+
+void PacGame::reset(void) {
+    this->score = 0;
+    this->lives = 3;
+    this->level = 1;
+    this->state = PAC_STATE_PLAY;
+    this->state_timer = 0.0f;
+    this->clock = 0.0f;
+    this->paused = 0;
+    this->sound = 0;
+    this->rng = 0x51a7c3u;
+    this->load_level();
+}
+
+void PacGame::eat_at(void) {
+    char c = this->tile_at(this->ptx, this->pty);
+    if (c == '.') {
+        int wx = this->ptx % PAC_COLS;
+        if (wx < 0) wx += PAC_COLS;
+        this->grid[this->pty][wx] = ' ';
+        this->score += 10;
+        this->pellets_left--;
+        this->sound = 1;
+    } else if (c == 'o') {
+        int wx = this->ptx % PAC_COLS;
+        if (wx < 0) wx += PAC_COLS;
+        this->grid[this->pty][wx] = ' ';
+        this->score += 50;
+        this->pellets_left--;
+        this->fright_timer = 7.0f + (float)(this->level - 1) * 0.5f;
+        if (this->fright_timer > 10.0f) this->fright_timer = 10.0f;
+        this->ghost_combo = 0;
+        for (int i = 0; i < 4; i++) {
+            if (this->gstate[i] == PAC_GHOST_HUNT) {
+                this->gstate[i] = PAC_GHOST_FRIGHT;
+                this->gdir[i] = pac_opp(this->gdir[i]);
+            }
+        }
+        this->sound = 2;
+    }
+    if (this->pellets_left <= 0) {
+        this->state = PAC_STATE_CLEAR;
+        this->state_timer = 1.6f;
+        this->sound = 5;
+    }
+}
+
+void PacGame::pac_advance(float dist) {
+    int guard = 0;
+    while (dist > 0.0001f && guard++ < 16) {
+        if (this->pdir < 4 && this->pdesire == pac_opp(this->pdir) && this->pprog > 0.0f) {
+            int rx = this->ptx + PAC_DX[this->pdir];
+            int ry = this->pty + PAC_DY[this->pdir];
+            this->ptx = rx;
+            this->pty = ry;
+            this->pprog = 1.0f - this->pprog;
+            this->pdir = this->pdesire;
+        }
+        if (this->pdir < 4 && this->pdesire >= 0 && this->pdesire < 4 && this->pprog == 0.0f) {
+            if (this->walkable_pac(this->ptx + PAC_DX[this->pdesire], this->pty + PAC_DY[this->pdesire]))
+                this->pdir = this->pdesire;
+        }
+        if (this->pdir >= 4) {
+            if (this->pdesire >= 0 && this->pdesire < 4 &&
+                this->walkable_pac(this->ptx + PAC_DX[this->pdesire], this->pty + PAC_DY[this->pdesire])) {
+                this->pdir = this->pdesire;
+                this->pprog = 0.0f;
+            } else {
+                return;
+            }
+        }
+        float room = 1.0f - this->pprog;
+        if (dist < room) {
+            this->pprog += dist;
+            return;
+        }
+        dist -= room;
+        this->ptx = this->ptx + PAC_DX[this->pdir];
+        this->pty = this->pty + PAC_DY[this->pdir];
+        this->pprog = 0.0f;
+        this->eat_at();
+        if (this->state != PAC_STATE_PLAY)
+            return;
+    }
+}
+
+void PacGame::ghost_target(int i, int *tx, int *ty) {
+    int px = this->ptx, py = this->pty;
+    int pdx = 0, pdy = 0;
+    if (this->pdir < 4) {
+        pdx = PAC_DX[this->pdir];
+        pdy = PAC_DY[this->pdir];
+    }
+    if (this->scatter) {
+        if (i == 0) { *tx = PAC_COLS - 1; *ty = 0; }
+        else if (i == 1) { *tx = 0; *ty = 0; }
+        else if (i == 2) { *tx = PAC_COLS - 1; *ty = PAC_ROWS - 1; }
+        else { *tx = 0; *ty = PAC_ROWS - 1; }
+        return;
+    }
+    if (i == 0) {
+        *tx = px; *ty = py;
+    } else if (i == 1) {
+        *tx = px + pdx * 4; *ty = py + pdy * 4;
+    } else if (i == 2) {
+        int ax = px + pdx * 2, ay = py + pdy * 2;
+        int bx = this->gtx[0], by = this->gty[0];
+        *tx = ax + (ax - bx);
+        *ty = ay + (ay - by);
+    } else {
+        float dx = (float)(px - this->gtx[3]);
+        float dy = (float)(py - this->gty[3]);
+        if (dx * dx + dy * dy > 64.0f) { *tx = px; *ty = py; }
+        else { *tx = 0; *ty = PAC_ROWS - 1; }
+    }
+}
+
+int PacGame::ghost_walkable_for(int i, int tx, int ty) {
+    if (!this->walkable_ghost(tx, ty))
+        return 0;
+    if (this->is_house(tx, ty))
+        return 0;
+    if (this->tile_at(tx, ty) == '-')
+        return 0;
+    (void)i;
+    return 1;
+}
+
+void PacGame::ghost_choose_dir(int i) {
+    int tx = 0, ty = 0;
+    int frightened = this->gstate[i] == PAC_GHOST_FRIGHT;
+    if (!frightened)
+        this->ghost_target(i, &tx, &ty);
+    int rev = pac_opp(this->gdir[i]);
+    int best_dir = -1;
+    float best_score = 1e30f;
+    for (int d = 0; d < 4; d++) {
+        if (d == rev) continue;
+        int nx = this->gtx[i] + PAC_DX[d];
+        int ny = this->gty[i] + PAC_DY[d];
+        if (!this->ghost_walkable_for(i, nx, ny))
+            continue;
+        float score;
+        if (frightened) {
+            this->rng = this->rng * 1664525u + 1013904223u;
+            score = (float)(this->rng & 1023u);
+        } else {
+            float dx = (float)(nx - tx);
+            float dy = (float)(ny - ty);
+            score = dx * dx + dy * dy;
+        }
+        if (best_dir < 0 || score < best_score) {
+            best_dir = d;
+            best_score = score;
+        }
+    }
+    if (best_dir < 0) {
+        int nx = this->gtx[i] + PAC_DX[rev];
+        int ny = this->gty[i] + PAC_DY[rev];
+        if (this->ghost_walkable_for(i, nx, ny))
+            best_dir = rev;
+    }
+    if (best_dir >= 0) {
+        this->gdir[i] = best_dir;
+        this->gprog[i] = 0.0f;
+    } else {
+        this->gdir[i] = PAC_DIR_NONE;
+    }
+}
+
+void PacGame::ghost_advance(int i, float dist) {
+    int guard = 0;
+    while (dist > 0.0001f && guard++ < 16) {
+        if (this->gdir[i] >= 4) {
+            this->ghost_choose_dir(i);
+            if (this->gdir[i] >= 4) return;
+        }
+        float room = 1.0f - this->gprog[i];
+        if (dist < room) {
+            this->gprog[i] += dist;
+            return;
+        }
+        dist -= room;
+        this->gtx[i] = this->gtx[i] + PAC_DX[this->gdir[i]];
+        this->gty[i] = this->gty[i] + PAC_DY[this->gdir[i]];
+        this->gprog[i] = 0.0f;
+        this->ghost_choose_dir(i);
+    }
+}
+
+void PacGame::check_collisions(void) {
+    float px = (float)this->ptx;
+    float py = (float)this->pty;
+    if (this->pdir < 4) {
+        px += (float)PAC_DX[this->pdir] * this->pprog;
+        py += (float)PAC_DY[this->pdir] * this->pprog;
+    }
+    for (int i = 0; i < 4; i++) {
+        if (this->gstate[i] == PAC_GHOST_HOUSE)
+            continue;
+        float gx = (float)this->gtx[i];
+        float gy = (float)this->gty[i];
+        if (this->gdir[i] < 4) {
+            gx += (float)PAC_DX[this->gdir[i]] * this->gprog[i];
+            gy += (float)PAC_DY[this->gdir[i]] * this->gprog[i];
+        }
+        float dx = gx - px;
+        if (dx > (float)PAC_COLS * 0.5f) dx -= (float)PAC_COLS;
+        if (dx < -(float)PAC_COLS * 0.5f) dx += (float)PAC_COLS;
+        float dy = gy - py;
+        if (dx * dx + dy * dy < 0.42f) {
+            if (this->gstate[i] == PAC_GHOST_FRIGHT) {
+                int bonus = 200;
+                for (int k = 0; k < this->ghost_combo; k++) bonus *= 2;
+                if (bonus > 3200) bonus = 3200;
+                this->score += bonus;
+                this->ghost_combo++;
+                this->gstate[i] = PAC_GHOST_HOUSE;
+                this->grelease[i] = 1.6f;
+                this->gtx[i] = 13;
+                this->gty[i] = 14;
+                this->gprog[i] = 0.0f;
+                this->gdir[i] = PAC_DIR_UP;
+                this->sound = 3;
+            } else if (this->gstate[i] == PAC_GHOST_HUNT) {
+                this->state = PAC_STATE_DYING;
+                this->state_timer = 1.3f;
+                this->sound = 4;
+                return;
+            }
+        }
+    }
+}
+
+void PacGame::step(float dt, unsigned held, unsigned pressed) {
+    if (dt > 0.1f) dt = 0.1f;
+    if (pressed & PAC_KEY_R) {
+        this->reset();
+        return;
+    }
+    if (pressed & PAC_KEY_P)
+        this->paused = !this->paused;
+    if (held & (PAC_KEY_RIGHT | PAC_KEY_D))
+        this->pdesire = PAC_DIR_RIGHT;
+    if (held & (PAC_KEY_LEFT | PAC_KEY_A))
+        this->pdesire = PAC_DIR_LEFT;
+    if (held & (PAC_KEY_UP | PAC_KEY_W))
+        this->pdesire = PAC_DIR_UP;
+    if (held & (PAC_KEY_DOWN | PAC_KEY_S))
+        this->pdesire = PAC_DIR_DOWN;
+    if (this->paused)
+        return;
+    this->clock += dt;
+    if (this->state == PAC_STATE_DYING) {
+        this->state_timer -= dt;
+        if (this->state_timer <= 0.0f) {
+            this->lives--;
+            if (this->lives <= 0) {
+                this->state = PAC_STATE_OVER;
+            } else {
+                this->state = PAC_STATE_PLAY;
+                this->reset_positions();
+            }
+        }
+        return;
+    }
+    if (this->state == PAC_STATE_CLEAR) {
+        this->state_timer -= dt;
+        if (this->state_timer <= 0.0f) {
+            this->level++;
+            this->state = PAC_STATE_PLAY;
+            this->load_level();
+        }
+        return;
+    }
+    if (this->state != PAC_STATE_PLAY)
+        return;
+
+    if (this->fright_timer > 0.0f) {
+        this->fright_timer -= dt;
+        if (this->fright_timer <= 0.0f) {
+            this->fright_timer = 0.0f;
+            for (int i = 0; i < 4; i++)
+                if (this->gstate[i] == PAC_GHOST_FRIGHT)
+                    this->gstate[i] = PAC_GHOST_HUNT;
+        }
+    }
+    this->phase_timer -= dt;
+    if (this->phase_timer <= 0.0f) {
+        this->scatter = !this->scatter;
+        this->phase_timer = this->scatter ? 7.0f : 20.0f;
+    }
+
+    float pac_speed = 6.4f;
+    this->pac_advance(pac_speed * dt);
+
+    float ghost_speed = 5.2f + (float)(this->level - 1) * 0.20f;
+    if (ghost_speed > 6.6f) ghost_speed = 6.6f;
+    for (int i = 0; i < 4; i++) {
+        if (this->gstate[i] == PAC_GHOST_HOUSE) {
+            this->gbob[i] += dt;
+            this->grelease[i] -= dt;
+            if (this->grelease[i] <= 0.0f) {
+                this->gstate[i] = this->fright_timer > 0.0f ? PAC_GHOST_FRIGHT : PAC_GHOST_HUNT;
+                this->gtx[i] = 13;
+                this->gty[i] = 11;
+                this->gprog[i] = 0.0f;
+                this->gdir[i] = PAC_DIR_LEFT;
+            }
+            continue;
+        }
+        float sp = (this->gstate[i] == PAC_GHOST_FRIGHT) ? 3.3f : ghost_speed;
+        this->ghost_advance(i, sp * dt);
+    }
+    this->check_collisions();
+}
+
+void PacGame::draw_pacman(Framebuffer *fb, int cx, int cy, int r, int dir, float mouth) {
+    float facing = 0.0f;
+    if (dir == PAC_DIR_LEFT) facing = PAC_PI;
+    else if (dir == PAC_DIR_UP) facing = -PAC_PI * 0.5f;
+    else if (dir == PAC_DIR_DOWN) facing = PAC_PI * 0.5f;
+    for (int y = -r; y <= r; y++) {
+        for (int x = -r; x <= r; x++) {
+            if (x * x + y * y > r * r) continue;
+            float ang = atan2f((float)y, (float)x);
+            float d = ang - facing;
+            while (d > PAC_PI) d -= 2.0f * PAC_PI;
+            while (d < -PAC_PI) d += 2.0f * PAC_PI;
+            if (fabsf(d) < mouth) continue;
+            uint32_t c = (x * x + y * y > (r - 3) * (r - 3)) ? rgb(255, 190, 40) : rgb(255, 235, 90);
+            fb_px(fb, cx + x, cy + y, c);
+        }
+    }
+}
+
+void PacGame::draw_ghost(Framebuffer *fb, int i, int cx, int cy) {
+    int st = this->gstate[i];
+    int dir = this->gdir[i];
+    uint32_t body = rgb(230, 60, 60);
+    if (i == 1) body = rgb(255, 150, 200);
+    if (i == 2) body = rgb(60, 220, 240);
+    if (i == 3) body = rgb(250, 170, 60);
+    int bob = 0;
+    if (st == PAC_GHOST_HOUSE)
+        bob = (int)(sinf(this->gbob[i] * 4.0f) * 3.0f);
+    if (st == PAC_GHOST_FRIGHT) body = rgb(40, 70, 230);
+    int r = 8;
+    if (st != PAC_GHOST_EATEN) {
+        fb_circle(fb, cx, cy - 1 + bob, r, body);
+        fb_rect(fb, cx - r, cy - 1 + bob, r * 2 + 1, r + 2, body);
+        fb_circle(fb, cx - 5, cy + 7 + bob, 3, body);
+        fb_circle(fb, cx, cy + 8 + bob, 3, body);
+        fb_circle(fb, cx + 5, cy + 7 + bob, 3, body);
+        if (st == PAC_GHOST_FRIGHT) {
+            fb_circle(fb, cx - 3, cy - 2 + bob, 2, rgb(240, 240, 255));
+            fb_circle(fb, cx + 3, cy - 2 + bob, 2, rgb(240, 240, 255));
+            for (int k = -5; k <= 5; k += 2)
+                fb_rect(fb, cx + k, cy + 4 + bob + ((k / 2) % 2 == 0 ? 0 : 2), 2, 2, rgb(240, 240, 255));
+        }
+    }
+    if (st != PAC_GHOST_FRIGHT) {
+        int ex = 0, ey = 0;
+        if (dir == PAC_DIR_LEFT) ex = -2;
+        if (dir == PAC_DIR_RIGHT) ex = 2;
+        if (dir == PAC_DIR_UP) ey = -2;
+        if (dir == PAC_DIR_DOWN) ey = 2;
+        fb_circle(fb, cx - 3, cy - 2 + bob, 3, rgb(255, 255, 255));
+        fb_circle(fb, cx + 3, cy - 2 + bob, 3, rgb(255, 255, 255));
+        fb_circle(fb, cx - 3 + ex, cy - 2 + bob + ey, 2, rgb(30, 70, 220));
+        fb_circle(fb, cx + 3 + ex, cy - 2 + bob + ey, 2, rgb(30, 70, 220));
+    }
+}
+
+void PacGame::draw_maze(Framebuffer *fb) {
+    int oy = PAC_HUD_H;
+    for (int ty = 0; ty < PAC_ROWS; ty++) {
+        for (int tx = 0; tx < PAC_COLS; tx++) {
+            int x = tx * PAC_CELL;
+            int y = oy + ty * PAC_CELL;
+            char c = this->grid[ty][tx];
+            if (c == '#') {
+                fb_rect(fb, x, y, PAC_CELL, PAC_CELL, rgb(10, 12, 46));
+                uint32_t edge = rgb(74, 104, 255);
+                int t = 3;
+                if (this->maze_wall(tx, ty - 1) == 0)
+                    fb_rect(fb, x, y + t, PAC_CELL, 2, edge);
+                if (this->maze_wall(tx, ty + 1) == 0)
+                    fb_rect(fb, x, y + PAC_CELL - t - 2, PAC_CELL, 2, edge);
+                if (this->maze_wall(tx - 1, ty) == 0)
+                    fb_rect(fb, x + t, y, 2, PAC_CELL, edge);
+                if (this->maze_wall(tx + 1, ty) == 0)
+                    fb_rect(fb, x + PAC_CELL - t - 2, y, 2, PAC_CELL, edge);
+            } else if (c == '.') {
+                fb_circle(fb, x + PAC_CELL / 2, y + PAC_CELL / 2, 2, rgb(255, 215, 170));
+            } else if (c == 'o') {
+                float pulse = 0.6f + 0.4f * sinf(this->clock * 6.0f);
+                fb_circle(fb, x + PAC_CELL / 2, y + PAC_CELL / 2, 5, rgb(255, 225, 180));
+                fb_circle(fb, x + PAC_CELL / 2, y + PAC_CELL / 2, (int)(3.0f * pulse), rgb(255, 245, 220));
+            } else if (c == '-') {
+                fb_rect(fb, x, y + PAC_CELL / 2 - 2, PAC_CELL, 4, rgb(255, 170, 220));
+            }
+        }
+    }
+}
+
+void PacGame::render(Framebuffer *fb) {
+    char buf[64];
+    for (int y = 0; y < PAC_H; y++) {
+        float t = (float)y / (float)PAC_H;
+        uint32_t row = mixc(rgb(8, 10, 28), rgb(3, 4, 12), t);
+        for (int x = 0; x < PAC_W; x++)
+            fb->px[(size_t)y * (size_t)PAC_W + (size_t)x] = row;
+    }
+    fb_rect(fb, 0, 0, PAC_W, PAC_HUD_H, rgb(14, 18, 44));
+    fb_rect(fb, 0, PAC_HUD_H - 2, PAC_W, 2, rgb(50, 70, 150));
+    fb_text(fb, 12, 8, "C+ PAC-MAN", rgb(255, 225, 90), 2);
+    snprintf(buf, sizeof(buf), "SCORE %d", this->score);
+    fb_text(fb, 190, 10, buf, rgb(240, 240, 250), 2);
+    snprintf(buf, sizeof(buf), "LEVEL %d", this->level);
+    fb_text(fb, 360, 10, buf, rgb(130, 220, 255), 2);
+    for (int i = 0; i < this->lives; i++) {
+        fb_circle(fb, 480 + i * 22, 22, 7, rgb(255, 225, 90));
+        fb_rect(fb, 480 + i * 22, 18, 10, 8, rgb(14, 18, 44));
+    }
+
+    this->draw_maze(fb);
+
+    int oy = PAC_HUD_H;
+    int cell = PAC_CELL;
+    if (this->state != PAC_STATE_DYING && this->state != PAC_STATE_CLEAR) {
+        for (int i = 0; i < 4; i++) {
+            int d = this->gdir[i] < 4 ? this->gdir[i] : 0;
+            float fx = (float)this->gtx[i] + (float)PAC_DX[d] * this->gprog[i];
+            float fy = (float)this->gty[i] + (float)PAC_DY[d] * this->gprog[i];
+            int cx = (int)(fx * (float)cell) + cell / 2;
+            int cy = oy + (int)(fy * (float)cell) + cell / 2;
+            this->draw_ghost(fb, i, cx, cy);
+        }
+    }
+
+    /* Pac-Man, animated mouth and a shrinking death animation */
+    int ppx = (int)(((float)this->ptx + (this->pdir < 4 ? (float)PAC_DX[this->pdir] * this->pprog : 0.0f)) * cell) + cell / 2;
+    int ppy = oy + (int)(((float)this->pty + (this->pdir < 4 ? (float)PAC_DY[this->pdir] * this->pprog : 0.0f)) * cell) + cell / 2;
+    if (this->state == PAC_STATE_DYING) {
+        float k = 1.0f - this->state_timer / 1.3f;
+        int r = (int)(8.0f * (1.0f - k));
+        if (r > 1) this->draw_pacman(fb, ppx, ppy, r, this->pdir, 0.2f + k * 2.6f);
+    } else if (this->state != PAC_STATE_CLEAR && this->state != PAC_STATE_OVER) {
+        float mouth = 0.16f + 0.22f * fabsf(sinf(this->clock * 9.0f));
+        this->draw_pacman(fb, ppx, ppy, 8, this->pdir < 4 ? this->pdir : PAC_DIR_LEFT, mouth);
+    }
+
+    if (this->state == PAC_STATE_OVER) {
+        fb_rect_alpha(fb, PAC_W / 2 - 160, oy + 260, 320, 96, rgb(10, 12, 34), 0.9f);
+        fb_frame(fb, PAC_W / 2 - 160, oy + 260, 320, 96, rgb(90, 120, 255));
+        fb_text(fb, PAC_W / 2 - 104, oy + 278, "GAME OVER", rgb(255, 120, 120), 3);
+        fb_text(fb, PAC_W / 2 - 92, oy + 326, "Press R to restart", rgb(220, 225, 245), 1);
+    } else if (this->paused) {
+        fb_rect_alpha(fb, PAC_W / 2 - 90, oy + 280, 180, 52, rgb(10, 12, 34), 0.9f);
+        fb_frame(fb, PAC_W / 2 - 90, oy + 280, 180, 52, rgb(90, 120, 255));
+        fb_text(fb, PAC_W / 2 - 42, oy + 298, "PAUSED", rgb(255, 225, 90), 2);
+    } else if (this->state == PAC_STATE_CLEAR) {
+        fb_text(fb, PAC_W / 2 - 96, oy + 200, "LEVEL CLEAR", rgb(130, 255, 160), 2);
+    }
+}
+#endif

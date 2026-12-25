@@ -12,8 +12,8 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, '..', '..');
 const wasmDir = process.argv[2] || path.join(root, 'web', 'wasm');
 
-const GAMES = ['last-drop', 'formula'];
-const APPS = ['uq', 'python-parser', 'cplusdb', 'mu', 'cpip'];
+const GAMES = ['last-drop', 'formula', 'snake', 'maze-3d', 'retro-maze-3d', 'pacman'];
+const APPS = ['uq', 'python-parser', 'cplusdb', 'mu', 'cpip', 'tic-tac-toe'];
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -43,8 +43,9 @@ async function testGame(name) {
   const n = e.cp_init();
   const w = e.cp_w(), h = e.cp_h();
   check(`${name} init`, n === w * h && w > 0 && h > 0, `${w}x${h}`);
-  const h0 = e.cp_hash() >>> 0;
   const held = (1 << 4) | (1 << 3); // W + arrow right
+  if (name === 'retro-maze-3d') e.cp_frame(1 / 60, 0, 1 << 23); // Enter starts the run from the title menu
+  const h0 = e.cp_hash() >>> 0;
   for (let i = 0; i < 20; i++) e.cp_frame(1 / 60, held, 0);
   const h1 = e.cp_hash() >>> 0;
   const fb = new Uint8Array(e.memory.buffer, e.cp_fb(), w * h * 4);
@@ -56,6 +57,11 @@ async function testGame(name) {
   }
   check(`${name} renders`, colors.size >= 24 && alphaOk, `distinct=${colors.size}`);
   check(`${name} advances`, h0 !== h1, `hash ${h0.toString(16)} -> ${h1.toString(16)}`);
+  if (typeof e.cp_sound === 'function') {
+    let events = 0;
+    for (let i = 0; i < 120; i++) { e.cp_frame(1 / 60, held, 0); if (e.cp_sound()) events++; }
+    check(`${name} audio events`, events > 0, `events=${events}`);
+  }
 }
 
 async function run(name, argv, { stdin = '', files = {} } = {}) {
@@ -126,6 +132,9 @@ async function testApps() {
 
   r = await run('cpip', ['cpip', 'verify', '--target', '/site']);
   check('cpip verify', r.rc === 0 && r.out.includes('Nothing installed'), r.out.trim());
+
+  r = await run('tic-tac-toe', ['tic-tac-toe'], { stdin: '5\n2\nq\n' });
+  check('tic-tac-toe turn', r.rc === 0 && r.out.includes('tic-tac-toe') && r.out.includes('| X |') && r.out.includes('bye'), r.out.trim().split('\n')[0]);
 
 }
 
