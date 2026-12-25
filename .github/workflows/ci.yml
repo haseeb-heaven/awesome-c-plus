@@ -1,0 +1,88 @@
+name: CI
+
+on:
+  push:
+    branches: [develop]
+  pull_request:
+    branches: [develop]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  scaffold-check:
+    name: Scripts and docs sanity
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify required root files exist
+        run: |
+          set -eu
+          for f in README.md LICENSE CONTRIBUTING.md docs/BUILDING.md docs/CONVENTIONS.md \
+                   scripts/bootstrap-toolchain.sh scripts/build-all.sh scripts/test-all.sh \
+                   scripts/bench-all.sh .github/workflows/ci.yml; do
+            test -f "$f" || { echo "missing: $f"; exit 1; }
+          done
+          for s in scripts/bootstrap-toolchain.sh scripts/build-all.sh scripts/test-all.sh scripts/bench-all.sh; do
+            test -x "$s" || { echo "not executable: $s"; exit 1; }
+          done
+      - name: Shell syntax check
+        run: |
+          set -eu
+          for s in scripts/*.sh; do bash -n "$s"; done
+          echo "all scripts parse"
+
+  build-and-test:
+    name: Build and test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install pytest
+        run: python3 -m pip install --user pytest
+
+      - name: Bootstrap C+ toolchain
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          scripts/bootstrap-toolchain.sh
+          echo "$HOME/.capy/work/cplus-sdk/bin" >> "$GITHUB_PATH"
+
+      - name: Verify C+ compiler
+        run: c+ --version
+
+      # Best effort while the 21 projects are still landing on develop:
+      # build-all.sh and test-all.sh tolerate missing project folders and
+      # report the ok/failed summary in their log. Once all projects have
+      # merged, remove `continue-on-error` from these two steps so failures
+      # block the PR.
+      - name: Build all projects (release, best effort)
+        continue-on-error: true
+        run: scripts/build-all.sh --release
+
+      - name: Run all tests (best effort)
+        continue-on-error: true
+        run: scripts/test-all.sh
+
+      - name: Upload build and test logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-${{ matrix.os }}
+          path: build/logs/
+          if-no-files-found: ignore
+          retention-days: 7
