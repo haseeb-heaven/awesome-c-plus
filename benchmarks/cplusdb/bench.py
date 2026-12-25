@@ -17,7 +17,7 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-PROJECT = ROOT / "compilers-infra" / "cplusdb"
+PROJECT = ROOT / "apps" / "cplusdb"
 BIN = PROJECT / "bin" / "cplusdb"
 RESULTS = Path(__file__).resolve().parent / "results.md"
 

@@ -1,6 +1,6 @@
 # macos-computer-use benchmark results
 
-Binary: `dist/macos-computer-use/macos-computer-use-macos-arm64` (release build).
+Binary: `dist/macos-computer-use-macos-arm64` (release build).
 
 | Operation | macos-computer-use (C+ release) | Baseline |
 | --- | ---: | ---: |

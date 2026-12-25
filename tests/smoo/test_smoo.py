@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-PROJECT = ROOT / "apps-desktop" / "smoo"
+PROJECT = ROOT / "apps" / "smoo"
 BIN = PROJECT / "bin" / "smoo"
 SAMPLE = PROJECT / "samples" / "welcome.txt"
 WINID = Path.home() / ".capy" / "work" / "tools" / "winid"
@@ -42,7 +42,7 @@ class SmooHeadlessTest(unittest.TestCase):
         self.assertIn("--selftest", help_.stdout)
 
     def test_release_binary_present(self):
-        dist = ROOT / "dist" / "smoo" / "smoo-macos-arm64"
+        dist = ROOT / "apps" / "smoo" / "dist" / "smoo-macos-arm64"
         self.assertTrue(dist.exists(), f"missing {dist}")
         res = subprocess.run([str(dist), "--selftest"], capture_output=True, text=True)
         self.assertIn("SELFTEST PASS 11/11", res.stdout)

@@ -75,7 +75,7 @@ python3 -m pip install --user pytest
 ## 2. Build one project
 
 ```sh
-cd <category>/<project>
+cd <group>/<project>
 ./build.sh --release        # or --debug; release is the default
 ./bin/<project>
 ```
@@ -89,7 +89,7 @@ CPLUS=/path/to/c+ ./build.sh --release
 On Windows (PowerShell), when the project supports it:
 
 ```powershell
-cd <category>\<project>
+cd <group>\<project>
 .\build.ps1 -Release
 .\bin\<project>.exe
 ```
@@ -99,10 +99,10 @@ cd <category>\<project>
 ```sh
 scripts/build-all.sh                 # release build of every project
 scripts/build-all.sh --debug         # debug builds
-scripts/build-all.sh doom-cplus uq   # only named projects
+scripts/build-all.sh uq mu   # only named projects
 ```
 
-The script runs every `<category>/<project>/build.sh`, continues past
+The script runs every `<group>/<project>/build.sh` under `apps/` and `games/`, continues past
 failures, writes per-project logs to `build/logs/<project>-build.log`, and
 prints an ok/failed summary table. It exits non-zero if any project failed.
 It finds `c+` on `PATH`, via `$CPLUS`, or at `~/.capy/work/cplus-sdk/bin/c+`.
@@ -138,17 +138,16 @@ python3 benchmarks/<project>/bench.py
 ```
 
 Each `benchmarks/<project>/bench.py` prints the numbers it measured on the
-current machine; the recorded results live in
-`benchmarks/<project>/results.md`.
+current machine; the recorded results live in `benchmarks/<project>/results.md`.
 
 ## 6. Release binaries
 
 Every project commits a release build to
-`dist/<project>/<project>-macos-arm64`. They are built with `--release` and
-can be run directly:
+`<group>/<project>/dist/<project>-macos-arm64`. They are built with `--release`
+and can be run directly:
 
 ```sh
-./dist/doom-cplus/doom-cplus-macos-arm64
+./games/last-drop/dist/last-drop-macos-arm64
 ```
 
 ### GitHub Release assets
@@ -161,7 +160,6 @@ carries one asset per project and platform, named the same way as `dist/`:
 | `<project>-macos-arm64` | `macos-latest` (arm64 runner) | macOS 13+, Apple Silicon |
 | `<project>-linux-x86_64` | `ubuntu-latest` | Linux x86_64 with glibc (CLI tools, servers, TUI tools and the games' headless cores) |
 | `SHA256SUMS-macos-arm64.txt`, `SHA256SUMS-linux-x86_64.txt` | — | `sha256sum -c` / `shasum -a 256 -c` to verify the downloads |
-| `flock.wasm` | crow-flock's wasm32 build | Node / browsers |
 
 Download and run one:
 
@@ -178,14 +176,11 @@ chmod +x uq-linux-x86_64
 - **Linux**: the binaries are ELF x86_64. CLI tools, servers, TUI tools and
   the six games build on Linux — the games link a no-op window stub
   (`src/mac_window_stub.c`) and are driven headlessly with `--selftest`,
-  `--bench`, or the CLI flags in each project README. In v1.0.0 that covers
-  14 of the 21 projects. The workflow skips the rest:
-  `macos-computer-use` is macOS-only by design; `macos-launcher`,
+  `--bench`, or the CLI flags in each project README. The workflow skips
+  the rest: `macos-computer-use` is macOS-only by design; `macos-launcher`,
   `red-browser`, `smoo`, `theos-reader` and `sewing-pattern` compile their C+
   core on Linux but their entry point calls the AppKit `*_gui` shim, which has
-  no non-macOS stub; `raylib-cplus` needs the system raylib
-  (`pkg-config raylib`), and Ubuntu 24.04's apt repositories have no
-  `libraylib-dev`, so it is skipped on the runner.
+  no non-macOS stub.
 - **Windows**: no `-windows-x86_64.exe` assets are published. See
   [Windows](#windows) above — the C+ v0.3.3-alpha release has no Windows
   compiler binary, so the toolchain would first have to be built from source
@@ -209,7 +204,7 @@ chmod +x uq-linux-x86_64
 - **Jobs**: `linux-x86_64` (`ubuntu-latest`) and `macos-arm64` (`macos-latest`,
   pinned by a `uname -m` check). Each job checks out the tag, runs
   `scripts/bootstrap-toolchain.sh`, exports `CPLUS` / `CPLUS_BIN`, runs every
-  `<category>/<project>/build.sh --release`, copies the produced binary to
+  `<group>/<project>/build.sh --release`, copies the produced binary to
   `staging/<project>-<os>-<arch>`, checks the file magic (ELF vs Mach-O),
   writes `SHA256SUMS-<os>-<arch>.txt`, uploads the staging dir with
   `actions/upload-artifact`, and then attaches them to the release with
@@ -236,7 +231,7 @@ gh workflow run release.yml -f tag=v1.0.0 -f source_ref=develop
 pushes and pull requests to `develop`: it bootstraps the toolchain with
 `scripts/bootstrap-toolchain.sh`, checks the scripts, then runs
 `scripts/build-all.sh` and `scripts/test-all.sh`. Build and test steps are
-best-effort while the 21 projects are still landing (see the comments in the
+best-effort while the apps and games are still landing (see the comments in the
 workflow) and logs are uploaded as artifacts.
 
 ## Troubleshooting

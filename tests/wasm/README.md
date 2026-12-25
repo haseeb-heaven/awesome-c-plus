@@ -14,7 +14,7 @@ Checks the browser/WASM targets of the showcase:
 - when `node` is on PATH, `smoke.mjs` instantiates every module, renders game
   frames and runs real CLI commands (`uq convert`,
   `python-parser --json`, `cplusdb shell`, `mu --mock`, `cpip verify`,
-  `crow-flock-sim --selftest`).
+  `cpip verify`).
 
 ```sh
 python3 -m unittest tests/wasm/test_wasm.py -v

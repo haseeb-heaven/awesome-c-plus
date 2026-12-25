@@ -22,7 +22,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-DEMOS = ROOT / "demos"
+DEMOS = ROOT / "apps" / "demos"
 SRC = HERE / "src"
 BIN = HERE / "bin"
 

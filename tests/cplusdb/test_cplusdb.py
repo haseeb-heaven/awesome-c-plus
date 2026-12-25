@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-PROJECT = ROOT / "compilers-infra" / "cplusdb"
+PROJECT = ROOT / "apps" / "cplusdb"
 BIN = PROJECT / "bin" / "cplusdb"
 
 _memo = {}

@@ -12,7 +12,7 @@ name: Release binaries
 #                                  to include portability fixes merged after
 #                                  the tag was cut).
 #
-# Assets uploaded per platform (same naming as dist/<project>/):
+# Assets uploaded per platform (same naming as <group>/<project>/dist/):
 #   <project>-linux-x86_64
 #   <project>-macos-arm64
 #   SHA256SUMS-linux-x86_64.txt
@@ -90,9 +90,10 @@ jobs:
           mkdir -p build/logs staging
           built=()
           skipped=()
-          for script in */*/build.sh; do
+          for script in apps/*/build.sh games/*/build.sh; do
             [ -f "$script" ] || continue
             dir="$(dirname "$script")"
+            [ "$dir" = "apps/demos" ] && continue
             proj="$(basename "$dir")"
             log="build/logs/${proj}-build.log"
             if (cd "$dir" && bash ./build.sh --release) >"$log" 2>&1; then
@@ -203,9 +204,10 @@ jobs:
           mkdir -p build/logs staging
           built=()
           skipped=()
-          for script in */*/build.sh; do
+          for script in apps/*/build.sh games/*/build.sh; do
             [ -f "$script" ] || continue
             dir="$(dirname "$script")"
+            [ "$dir" = "apps/demos" ] && continue
             proj="$(basename "$dir")"
             log="build/logs/${proj}-build.log"
             if (cd "$dir" && bash ./build.sh --release) >"$log" 2>&1; then
@@ -326,7 +328,7 @@ jobs:
       #   run: |
       #     set -uo pipefail
       #     mkdir -p staging build/logs
-      #     for script in */*/build.ps1; do
+      #     for script in apps/*/build.ps1 games/*/build.ps1; do
       #       dir="$(dirname "$script")"; proj="$(basename "$dir")"
       #       if (cd "$dir" && pwsh -File ./build.ps1 -Release) >"build/logs/${proj}-build.log" 2>&1 \
       #          && [ -f "$dir/bin/${proj}.exe" ]; then

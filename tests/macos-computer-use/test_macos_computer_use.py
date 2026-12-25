@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end tests for macos-computer-use (ai-agents/macos-computer-use).
+"""End-to-end tests for macos-computer-use (apps/macos-computer-use).
 
 Drives the real release binary against a non-destructive target: a scratch
 TextEdit document opened from a temp file. Verifies window listing, screen and
@@ -20,8 +20,8 @@ import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 CANDIDATES = [
-    ROOT / "ai-agents" / "macos-computer-use" / "bin" / "macos-computer-use",
-    ROOT / "dist" / "macos-computer-use" / "macos-computer-use-macos-arm64",
+    ROOT / "apps" / "macos-computer-use" / "bin" / "macos-computer-use",
+    ROOT / "apps" / "macos-computer-use" / "dist" / "macos-computer-use-macos-arm64",
 ]
 MCU = next((p for p in CANDIDATES if p.exists()), CANDIDATES[0])
 

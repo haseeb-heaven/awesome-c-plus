@@ -21,7 +21,7 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
-PROJ = os.path.join(ROOT, "cli-devtools", "uq")
+PROJ = os.path.join(ROOT, "apps", "uq")
 BIN = os.path.join(PROJ, "bin", "uq")
 RESULTS = os.path.join(HERE, "results.md")
 

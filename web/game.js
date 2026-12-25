@@ -1,7 +1,7 @@
 /*
  * game.js — canvas harness for the C+ WebAssembly game targets.
  *
- * Every game wasm exports the same small API (see games-3d/<game>/wasm):
+ * Every game wasm exports the same small API (see games/<game>/wasm):
  *   cp_init() -> pixel count (0 on failure)
  *   cp_frame(dt, held, pressed)  — advance one tick and render into the buffer
  *   cp_fb()  -> pointer to RGBA8888 pixels, cp_w() / cp_h(), cp_hash()
@@ -85,14 +85,6 @@
       hnd.lastT = now;
       if (dt > 0.1) dt = 0.1;
       if (dt < 0) dt = 0;
-      // Marrow raytraces 480x300 in software; render it at ~30 Hz so the
-      // camera still feels smooth instead of flooding the main thread.
-      if (name === 'marrow') {
-        hnd.acc += dt;
-        if (hnd.acc < 1 / 30) { hnd.raf = requestAnimationFrame(tick); return; }
-        dt = hnd.acc;
-        hnd.acc = 0;
-      }
       e.cp_frame(dt, hnd.held, hnd.pressed);
       hnd.pressed = 0;
       var mem = e.memory.buffer;

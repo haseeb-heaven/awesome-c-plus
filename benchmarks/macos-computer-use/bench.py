@@ -27,8 +27,8 @@ import time
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 CANDIDATES = [
-    ROOT / "dist" / "macos-computer-use" / "macos-computer-use-macos-arm64",
-    ROOT / "ai-agents" / "macos-computer-use" / "bin" / "macos-computer-use",
+    ROOT / "apps" / "macos-computer-use" / "dist" / "macos-computer-use-macos-arm64",
+    ROOT / "apps" / "macos-computer-use" / "bin" / "macos-computer-use",
 ]
 MCU = next((p for p in CANDIDATES if p.exists()), None)
 
@@ -159,7 +159,7 @@ def main():
     if "--write" in sys.argv:
         doc = (
             "# macos-computer-use benchmark results\n\n"
-            "Binary: `dist/macos-computer-use/macos-computer-use-macos-arm64` (release build).\n\n"
+            "Binary: `dist/macos-computer-use-macos-arm64` (release build).\n\n"
             + body
             + "\n" + info + "\n\n"
             "Notes:\n\n"

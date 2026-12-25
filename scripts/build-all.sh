@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Build every <category>/<project>/build.sh in the showcase.
+# Build every <group>/<project>/build.sh in the showcase (apps/ and games/).
 #
 # Usage: scripts/build-all.sh [--release|--debug] [project ...]
 #
 #   --release   Pass --release to each build.sh (default)
 #   --debug     Pass --debug to each build.sh
-#   project     Optional project names (or category/project) to build
+#   project     Optional project names (or group/project) to build
 #
 # Each build.sh runs from its own folder, is passed the build mode, and must
 # honor $CPLUS. Per-project logs are written to build/logs/<project>-build.log.
@@ -13,7 +13,7 @@
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-CATEGORIES=(compilers-infra cli-devtools ai-agents apps-desktop games-3d)
+GROUP_DIRS=(apps games)
 MODE="--release"
 FILTER=()
 
@@ -79,8 +79,8 @@ matches_filter() {
 }
 
 projects=()
-for cat in "${CATEGORIES[@]}"; do
-  for script in "$ROOT/$cat"/*/build.sh; do
+for group in "${GROUP_DIRS[@]}"; do
+  for script in "$ROOT/$group"/*/build.sh; do
     [ -f "$script" ] || continue
     rel="${script#"$ROOT"/}"
     rel="${rel%/build.sh}"
@@ -91,7 +91,7 @@ for cat in "${CATEGORIES[@]}"; do
 done
 
 if [ "${#projects[@]}" -eq 0 ]; then
-  echo "No projects with a build.sh found under: ${CATEGORIES[*]}"
+  echo "No projects with a build.sh found under: ${GROUP_DIRS[*]}"
   exit 0
 fi
 

@@ -1,14 +1,14 @@
 # cplus-anything tests
 
-End-to-end tests for `ai-agents/cplus-anything`.
+End-to-end tests for `apps/cplus-anything`.
 
 ```sh
-sh ai-agents/cplus-anything/build.sh
+sh apps/cplus-anything/build.sh
 python3 tests/cplus-anything/test_cplus_anything.py -v
 ```
 
-- Uses the checker at `ai-agents/cplus-anything/bin/cplus-anything` if present,
-  otherwise `dist/cplus-anything/cplus-anything-macos-arm64`.
+- Uses the checker at `apps/cplus-anything/bin/cplus-anything` if present,
+  otherwise `dist/cplus-anything-macos-arm64`.
 - The checker tests write small fixture files to a temp directory for every
   supported language (Python, JS, TS, Ruby, Go, Rust, C) and assert the exact
   rule ids, line numbers, severities, formats and exit codes.

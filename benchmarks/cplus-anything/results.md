@@ -1,6 +1,6 @@
 # cplus-anything benchmark results
 
-Binary: `dist/cplus-anything/cplus-anything-macos-arm64`; example port `ai-agents/cplus-anything/bin/slugify-port`.
+Binary: `dist/cplus-anything-macos-arm64`; example port `apps/cplus-anything/bin/slugify-port`.
 
 | Operation | cplus-anything (C+ release) | Baseline |
 | --- | ---: | ---: |

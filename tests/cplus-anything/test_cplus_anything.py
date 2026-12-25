@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end tests for cplus-anything (ai-agents/cplus-anything).
+"""End-to-end tests for cplus-anything (apps/cplus-anything).
 
 Covers the deterministic checker CLI (all languages, formats, exit codes) and
 the differential-test harness with the worked slugify example.
@@ -15,10 +15,10 @@ import tempfile
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-PROJECT = ROOT / "ai-agents" / "cplus-anything"
+PROJECT = ROOT / "apps" / "cplus-anything"
 CANDIDATES = [
     PROJECT / "bin" / "cplus-anything",
-    ROOT / "dist" / "cplus-anything" / "cplus-anything-macos-arm64",
+    ROOT / "apps" / "cplus-anything" / "dist" / "cplus-anything-macos-arm64",
 ]
 BIN = next((p for p in CANDIDATES if p.exists()), CANDIDATES[0])
 DIFFTEST = PROJECT / "scripts" / "difftest.py"

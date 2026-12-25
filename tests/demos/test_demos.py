@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""End-to-end tests for the C+ language demos (demos/A_hello ... P_std_library).
+"""End-to-end tests for the C+ language demos (apps/demos/A_hello ... P_std_library).
 
 Run:
     python3 -m pytest tests/demos -q
 or:
     python3 -m unittest discover -s tests/demos -t tests/demos -p 'test_*.py' -v
 
-The suite builds every demo with demos/build.sh (honoring $CPLUS, release mode)
+The suite builds every demo with apps/demos/build.sh (honoring $CPLUS, release mode)
 and then runs each binary, asserting real output.  Demo B intentionally
 triggers an out-of-bounds read and must abort with the C+ bounds diagnostic.
 """
@@ -18,9 +18,9 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-DEMOS = ROOT / "demos"
+DEMOS = ROOT / "apps" / "demos"
 BIN = DEMOS / "bin"
-DIST = ROOT / "dist" / "demos"
+DIST = ROOT / "apps" / "demos" / "dist"
 
 EXPECTED = {
     "A_hello": "Hello from C+\n",
@@ -80,7 +80,7 @@ class DemoBuildTest(unittest.TestCase):
 
     def test_02_dist_binaries_on_macos_arm64(self):
         if platform.system() != "Darwin" or platform.machine() != "arm64":
-            self.skipTest("dist/demos macOS arm64 binaries only built on Apple Silicon")
+            self.skipTest("apps/demos/dist macOS arm64 binaries only built on Apple Silicon")
         for name in ALL_DEMOS:
             binary = DIST / f"{name}-macos-arm64"
             with self.subTest(demo=name):

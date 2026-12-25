@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-PROJECT = ROOT / "apps-desktop" / "macos-launcher"
+PROJECT = ROOT / "apps" / "macos-launcher"
 BIN = PROJECT / "bin" / "macos-launcher"
 WINID = Path.home() / ".capy" / "work" / "tools" / "winid"
 
@@ -36,7 +36,7 @@ class LauncherHeadlessTest(unittest.TestCase):
     def test_binary_and_release(self):
         self.assertTrue(BIN.exists())
         self.assertGreater(BIN.stat().st_size, 10_000)
-        dist = ROOT / "dist" / "macos-launcher" / "macos-launcher-macos-arm64"
+        dist = ROOT / "apps" / "macos-launcher" / "dist" / "macos-launcher-macos-arm64"
         self.assertTrue(dist.exists(), f"missing {dist}")
 
     def test_selftest(self):

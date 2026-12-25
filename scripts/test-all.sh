@@ -18,7 +18,7 @@ while [ $# -gt 0 ]; do
       sed -n '2,10p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
-    -*) 
+    -*)
       echo "unknown option: $1" >&2
       exit 2
       ;;

@@ -1,6 +1,6 @@
 # mu benchmark results
 
-Binary: `dist/mu/mu-macos-arm64`, built with `c+ build src/main.cp --release`.
+Binary: `dist/mu-macos-arm64`, built with `c+ build src/main.cp --release`.
 
 | Metric | mu (C+ release) | Python baseline |
 | --- | ---: | ---: |

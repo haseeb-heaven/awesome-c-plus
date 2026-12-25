@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-PROJECT = ROOT / "apps-desktop" / "sewing-pattern"
+PROJECT = ROOT / "apps" / "sewing-pattern"
 BIN = PROJECT / "bin" / "sewing-pattern"
 WINID = Path.home() / ".capy" / "work" / "tools" / "winid"
 

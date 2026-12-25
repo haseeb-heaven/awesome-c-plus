@@ -20,7 +20,7 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-PROJECT = ROOT / "compilers-infra" / "rivet-actors"
+PROJECT = ROOT / "apps" / "rivet-actors"
 BIN = PROJECT / "bin" / "rivet-actors"
 RESULTS = Path(__file__).resolve().parent / "results.md"
 

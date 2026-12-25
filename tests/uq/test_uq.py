@@ -10,7 +10,7 @@ import tempfile
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-PROJ = os.path.join(ROOT, "cli-devtools", "uq")
+PROJ = os.path.join(ROOT, "apps", "uq")
 BIN = os.path.join(PROJ, "bin", "uq")
 
 

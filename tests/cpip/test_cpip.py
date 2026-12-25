@@ -14,7 +14,7 @@ import unittest
 import zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-PROJ = os.path.join(ROOT, "cli-devtools", "cpip")
+PROJ = os.path.join(ROOT, "apps", "cpip")
 BIN = os.path.join(PROJ, "bin", "cpip")
 
 
