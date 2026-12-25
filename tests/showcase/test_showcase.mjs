@@ -1,0 +1,239 @@
+/*
+ * C+ showcase gallery tests.
+ *
+ * Run from the repository root:
+ *   node tests/showcase/test_showcase.mjs
+ *
+ * Covers the static gallery page, the generated manifest (screenshots resolve,
+ * browser entries point at a real wasm module in the player catalog or the
+ * c-plus playground, native-only entries carry a reason and run command), and
+ * the click handler that opens the player.
+ */
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
+import { fileURLToPath } from 'node:url';
+
+const testsDir = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(testsDir, '..', '..');
+const webDir = path.join(repoRoot, 'web');
+const showcaseDir = path.join(webDir, 'showcase');
+
+const tests = [];
+let passed = 0;
+
+function test(name, fn) {
+  tests.push({ name, fn });
+}
+
+function read(relativePath) {
+  return fs.readFileSync(path.join(webDir, relativePath), 'utf8');
+}
+
+function loadScript(relativePath, sandbox) {
+  vm.createContext(sandbox);
+  vm.runInContext(read(relativePath), sandbox, { filename: relativePath });
+  return sandbox;
+}
+
+function loadDemos() {
+  const sandbox = { window: {}, console };
+  sandbox.window.window = sandbox.window;
+  loadScript('showcase/demos.js', sandbox);
+  return sandbox.window.CPLUS_DEMOS;
+}
+
+function loadGalleryApp() {
+  const sandbox = { window: { location: { href: '' } }, console };
+  sandbox.window.window = sandbox.window;
+  loadScript('showcase/demos.js', sandbox);
+  loadScript('showcase/app.js', sandbox);
+  return sandbox.window;
+}
+
+function playerCatalogIds() {
+  const html = read('index.html');
+  const ids = new Set();
+  for (const match of html.matchAll(/\{\s*id:\s*'([^']+)',\s*wasm:\s*'([^']+)'/g)) {
+    ids.add(match[1]);
+    ids.add(match[2]);
+  }
+  return ids;
+}
+
+const CPLUS_PLAYGROUND = 'https://haseeb-heaven.github.io/c-plus/playground/';
+
+// ---------- Page ----------
+
+test('showcase page exists and wires the gallery scripts', () => {
+  const html = read('showcase/index.html');
+  assert.match(html, /id="gallery"/);
+  assert.match(html, /id="demo-search"/);
+  assert.match(html, /id="demo-filter"/);
+  assert.match(html, /<script src="demos\.js"><\/script>/);
+  assert.match(html, /<script src="app\.js"><\/script>/);
+  assert.match(html, /rel="canonical" href="https:\/\/haseeb-heaven\.github\.io\/awesome-c-plus\/showcase\/"/);
+});
+
+test('the WASM player links to the showcase gallery and reads ?app=', () => {
+  const html = read('index.html');
+  assert.match(html, /href="showcase\/"/);
+  assert.match(html, /new URLSearchParams\(location\.search\)\.get\('app'\)/);
+});
+
+test('manifest covers the showcase categories and every entry has its fields', () => {
+  const demos = loadDemos();
+  const categories = new Set(demos.map((demo) => demo.category));
+  for (const required of [
+    'Games 3D', 'CLI & devtools', 'Compilers & infra', 'AI agents', 'Desktop apps',
+    'Games', 'Olive 2D', 'Apps', 'Graphics demos', 'SafeLibs', 'C+ STL', 'Modern C ports'
+  ]) {
+    assert.ok(categories.has(required), 'missing category: ' + required);
+  }
+  assert.ok(!categories.has('Standard library'), 'Standard library demos must stay out of the gallery');
+  const ids = new Set();
+  for (const demo of demos) {
+    assert.equal(typeof demo.id, 'string');
+    assert.ok(demo.id.length > 0);
+    assert.ok(!ids.has(demo.id), 'duplicate demo id: ' + demo.id);
+    ids.add(demo.id);
+    assert.ok(demo.name && demo.summary, 'missing name/summary: ' + demo.id);
+    assert.ok(demo.source, 'missing source: ' + demo.id);
+    assert.ok(demo.run, 'missing run command: ' + demo.id);
+    assert.ok(demo.mode === 'browser' || demo.mode === 'local', 'bad mode: ' + demo.id);
+    assert.match(demo.sourceUrl, /^https:\/\/github\.com\/haseeb-heaven\/(awesome-c-plus|c-plus)\/blob\/develop\//);
+  }
+});
+
+test('every screenshot resolves to a real PNG file', () => {
+  const demos = loadDemos();
+  for (const demo of demos) {
+    if (!demo.screenshot) {
+      continue;
+    }
+    const shot = path.join(showcaseDir, demo.screenshot);
+    assert.ok(fs.existsSync(shot), 'missing screenshot file: ' + demo.screenshot);
+    const bytes = fs.readFileSync(shot);
+    assert.ok(bytes.length > 100, 'screenshot too small: ' + demo.screenshot);
+    assert.equal(bytes.subarray(0, 4).toString('hex'), '89504e47', 'not a PNG: ' + demo.screenshot);
+  }
+});
+
+// ---------- Browser entries ----------
+
+test('showcase apps marked browser have a real wasm module in the player catalog', () => {
+  const demos = loadDemos().filter((demo) => demo.origin !== 'c-plus' && demo.mode === 'browser');
+  assert.equal(demos.length, 10, 'expected the 10 WebAssembly showcase projects');
+  const catalogIds = playerCatalogIds();
+  for (const demo of demos) {
+    assert.ok(demo.wasm, 'browser project without a wasm module: ' + demo.id);
+    assert.ok(catalogIds.has(demo.wasm), 'player catalog has no entry for wasm id: ' + demo.wasm);
+    const modulePath = path.join(webDir, 'wasm', demo.wasm + '.wasm');
+    assert.ok(fs.existsSync(modulePath), 'missing wasm module: ' + demo.wasm + '.wasm');
+    const bytes = fs.readFileSync(modulePath);
+    assert.ok(bytes.length > 1024, 'wasm module too small: ' + demo.wasm + '.wasm');
+    assert.equal(bytes.subarray(0, 4).toString('hex'), '0061736d', 'bad wasm magic: ' + demo.wasm + '.wasm');
+    assert.equal(demo.playground, undefined, demo.id + ' must not point at a c-plus playground example');
+  }
+});
+
+test('every native-only project is honestly marked with a reason and run command', () => {
+  const demos = loadDemos();
+  for (const id of [
+    'raylib-cplus', 'catatui', 'rivet-actors', 'stillroom-backend', 'macos-computer-use',
+    'cplus-anything', 'smoo', 'red-browser', 'macos-launcher', 'theos-reader', 'sewing-pattern',
+    'pacman', 'retro-maze-3d', 'olive-sdl', 'olive-still', 'nuklear-gui', 'microui', 'sokol-cube'
+  ]) {
+    const demo = demos.find((item) => item.id === id);
+    assert.ok(demo, 'missing demo: ' + id);
+    assert.equal(demo.mode, 'local', id + ' must be marked native-only');
+    assert.ok(demo.reason, id + ' needs an honest reason');
+    assert.ok(demo.run, id + ' needs a run command');
+    assert.ok(demo.screenshot, id + ' needs a screenshot');
+    assert.equal(demo.wasm, undefined, id + ' must not ship a dead browser player');
+    assert.equal(demo.playground, undefined, id + ' must not ship a dead Play button');
+  }
+});
+
+test('every browser C+ example maps to a c-plus playground example', () => {
+  const demos = loadDemos().filter((demo) => demo.origin === 'c-plus' && demo.mode === 'browser');
+  assert.ok(demos.length >= 19, 'expected the browser playground set');
+  for (const demo of demos) {
+    assert.ok(demo.playground, 'browser demo without playground id: ' + demo.id);
+    assert.equal(demo.wasm, undefined, 'c-plus example must not point at the local WASM player: ' + demo.id);
+    assert.match(demo.sourceUrl, /^https:\/\/github\.com\/haseeb-heaven\/c-plus\/blob\/develop\//);
+  }
+});
+
+test('play URL and click handler reach the player or the c-plus playground', () => {
+  const win = loadGalleryApp();
+  const gallery = win.CPLUSDemoGallery;
+  assert.ok(gallery);
+  const demos = win.CPLUS_DEMOS;
+  const wasmDemo = demos.find((demo) => demo.mode === 'browser' && demo.wasm);
+  assert.ok(wasmDemo);
+  assert.equal(gallery.playUrl(wasmDemo), '../index.html?app=' + encodeURIComponent(wasmDemo.wasm));
+  assert.equal(gallery.openInPlayground(wasmDemo), '../index.html?app=' + encodeURIComponent(wasmDemo.wasm));
+  assert.equal(win.location.href, '../index.html?app=' + encodeURIComponent(wasmDemo.wasm));
+
+  const playgroundDemo = demos.find((demo) => demo.mode === 'browser' && demo.playground);
+  assert.ok(playgroundDemo);
+  assert.equal(
+    gallery.playUrl(playgroundDemo),
+    CPLUS_PLAYGROUND + '?example=' + encodeURIComponent(playgroundDemo.playground)
+  );
+  assert.equal(gallery.playUrl(demos.find((demo) => demo.mode === 'local')), '');
+});
+
+test('clicking the Run button in a rendered card opens the player', () => {
+  function makeNode(tag) {
+    return {
+      tag,
+      className: '',
+      textContent: '',
+      children: [],
+      attrs: {},
+      listeners: {},
+      setAttribute(name, value) { this.attrs[name] = value; },
+      appendChild(child) { this.children.push(child); return child; },
+      addEventListener(name, fn) { this.listeners[name] = fn; }
+    };
+  }
+  const sandbox = {
+    window: { location: { href: '' } },
+    console,
+    document: {
+      createElement: makeNode,
+      getElementById: () => null,
+      addEventListener: () => {}
+    }
+  };
+  sandbox.window.window = sandbox.window;
+  loadScript('showcase/demos.js', sandbox);
+  loadScript('showcase/app.js', sandbox);
+  const wasmDemo = sandbox.window.CPLUS_DEMOS.find((demo) => demo.mode === 'browser' && demo.wasm);
+  const root = makeNode('div');
+  sandbox.window.CPLUSDemoGallery.render(root, [wasmDemo]);
+  function find(node, predicate) {
+    if (predicate(node)) return node;
+    for (const child of node.children || []) {
+      const found = find(child, predicate);
+      if (found) return found;
+    }
+    return null;
+  }
+  const button = find(root, (node) => node.tag === 'button' && node.className === 'demo-play');
+  assert.ok(button, 'Run button not rendered');
+  assert.equal(typeof button.listeners.click, 'function');
+  button.listeners.click();
+  assert.equal(sandbox.window.location.href, '../index.html?app=' + encodeURIComponent(wasmDemo.wasm));
+});
+
+for (const { name, fn } of tests) {
+  await fn();
+  passed++;
+  console.log('PASS ' + name);
+}
+
+console.log('\nshowcase gallery tests: ' + passed + ' passed, 0 failed');
