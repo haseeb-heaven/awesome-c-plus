@@ -17,7 +17,7 @@ $ rivet-actors send 7800 counter add 10
 $ rivet-actors stop 7800
 ```
 
-![rivet-actors session](docs/screenshots/rivet-actors/session.png)
+![rivet-actors session](../../docs/screenshots/rivet-actors/session.png)
 
 ## Actor scripts (`.rvt`)
 
@@ -170,7 +170,7 @@ number includes the durability cost (a Python server doing the same work reaches
 
 | | |
 | --- | --- |
-| ![session](docs/screenshots/rivet-actors/session.png) | ![restart and benchmark](docs/screenshots/rivet-actors/restart-and-bench.png) |
+| ![session](../../docs/screenshots/rivet-actors/session.png) | ![restart and benchmark](../../docs/screenshots/rivet-actors/restart-and-bench.png) |
 | script check, RPC session, data directory | state replayed after a restart, benchmark |
 
 ## Files

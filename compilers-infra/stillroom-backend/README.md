@@ -14,7 +14,7 @@ $ curl -s -X POST -d '{"name":"widget","value":42}' localhost:8080/api/items
 {"created":{"id":1,"name":"widget","value":42,"created_ms":1798193672357}}
 ```
 
-![stillroom routes](docs/screenshots/stillroom-backend/routes.png)
+![stillroom routes](../../docs/screenshots/stillroom-backend/routes.png)
 
 ## Routes
 
@@ -117,7 +117,7 @@ counters come from `/api/stats`. Full output: `benchmarks/stillroom-backend/resu
 
 | | |
 | --- | --- |
-| ![routes](docs/screenshots/stillroom-backend/routes.png) | ![benchmark](docs/screenshots/stillroom-backend/benchmark.png) |
+| ![routes](../../docs/screenshots/stillroom-backend/routes.png) | ![benchmark](../../docs/screenshots/stillroom-backend/benchmark.png) |
 | every route via curl, including arena stats | startup/RSS/throughput vs the Python baseline |
 
 ## Notes from development

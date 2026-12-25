@@ -15,7 +15,7 @@ $ cplusdb notes.cdb log --oneline
 59ae455 (HEAD -> main) initial commit
 ```
 
-![cplusdb session](docs/screenshots/cplusdb/session.png)
+![cplusdb session](../../docs/screenshots/cplusdb/session.png)
 
 ## How it works
 
@@ -151,7 +151,7 @@ versus 53 KB for git's compressed `.git`. Full table in
 
 | | |
 | --- | --- |
-| ![session](docs/screenshots/cplusdb/session.png) | ![history, diff, benchmark](docs/screenshots/cplusdb/log-diff-bench.png) |
+| ![session](../../docs/screenshots/cplusdb/session.png) | ![history, diff, benchmark](../../docs/screenshots/cplusdb/log-diff-bench.png) |
 | init → commit → branch → 3-way merge conflict | log, diff, verify, compact, benchmark |
 
 ## Design notes
