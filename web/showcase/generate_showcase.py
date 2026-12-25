@@ -61,6 +61,55 @@ PROJECTS = [
         "run": "cd games/formula-cplus && ./build.sh && ./bin/formula-cplus --circuit 0 --laps 3",
     },
     {
+        "id": "snake-gui",
+        "name": "snake",
+        "category": "Games",
+        "summary": "Classic grid snake in Modern C+: eat, grow, avoid walls and your own tail, with WebAudio eat/crash tones.",
+        "dir": "games/snake",
+        "wasm": "snake",
+        "screenshot": "games/snake/snake-wasm.png",
+        "run": "cd games/snake && ./build.sh && ./bin/snake",
+    },
+    {
+        "id": "maze3d-gui",
+        "name": "maze-3d",
+        "category": "Games",
+        "summary": "First-person 16x16 maze in Modern C+: software raycaster shared by the SDL3 window and the WASM build.",
+        "dir": "games/maze-3d",
+        "wasm": "maze-3d",
+        "screenshot": "games/maze-3d/maze3d-wasm.png",
+        "run": "cd games/maze-3d && ./build.sh && ./bin/maze-3d",
+    },
+    {
+        "id": "retro-maze-3d",
+        "name": "retro-maze-3d",
+        "category": "Games",
+        "summary": "GameBoy-green first-person maze with title menu, minimap, stamina and a 300 s run to the exit beacon.",
+        "dir": "games/retro-maze-3d",
+        "wasm": "retro-maze-3d",
+        "screenshot": "games/retro-maze-3d/retro-maze-wasm.png",
+        "run": "cd games/retro-maze-3d && ./build.sh && ./bin/retro-maze-3d",
+    },
+    {
+        "id": "pacman",
+        "name": "pacman",
+        "category": "Games",
+        "summary": "Arcade Pac-Man: 28x31 maze, 244 pellets, four ghosts with chase targets, frightened mode, lives and levels.",
+        "dir": "games/pacman",
+        "wasm": "pacman",
+        "screenshot": "games/pacman/pacman-wasm.png",
+        "run": "cd games/pacman && ./build.sh && ./bin/pacman",
+    },
+    {
+        "id": "tic-tac-toe-cli",
+        "name": "tic-tac-toe",
+        "category": "Games",
+        "summary": "Terminal tic-tac-toe against a deterministic opponent, built as a WebAssembly terminal app.",
+        "dir": "apps/tic-tac-toe",
+        "wasm": "tic-tac-toe",
+        "run": "cd apps/tic-tac-toe && ./build.sh && printf '5\\n2\\nq\\n' | ./bin/tic-tac-toe",
+    },
+    {
         "id": "uq",
         "name": "uq",
         "category": "CLI & devtools",
@@ -250,17 +299,21 @@ def main() -> int:
             "summary": project["summary"],
             "source": project["dir"],
             "sourceUrl": REPO_URL + project["dir"] + "/README.md",
-            "screenshot": copy_shot(project["screenshot"]),
             "run": project["run"],
             "mode": "browser" if project.get("wasm") else "local",
         }
+        if project.get("screenshot"):
+            entry["screenshot"] = copy_shot(project["screenshot"])
         if project.get("wasm"):
             entry["wasm"] = project["wasm"]
         else:
             entry["reason"] = project.get("reason") or "Native-only build."
         entries.append(entry)
 
+    project_ids = {project["id"] for project in PROJECTS}
     for carried in json.loads(DATA_FILE.read_text(encoding="utf-8")):
+        if carried.get("id") in project_ids:
+            continue
         entry = dict(carried)
         entry["origin"] = "c-plus"
         entries.append(entry)
