@@ -1,0 +1,3839 @@
+/*
+ * cvi_editor.hp — editor state machine: modes, motions, operators, text
+ * objects, registers, marks, undo/redo, visual mode, macros, dot repeat and
+ * ex commands. Rendering and terminal I/O live in cvi_render.hp and
+ * cvi_term.hp; this module is headless and fully scriptable.
+ */
+#ifndef CVI_EDITOR_HP
+#define CVI_EDITOR_HP
+
+#include "cvi_util.hp"
+#include "cvi_buf.hp"
+#include "cvi_regex.hp"
+#include "cvi_syntax.hp"
+
+/* --------------------------------------------------------------- constants */
+
+enum {
+    MODE_NORMAL = 0,
+    MODE_INSERT,
+    MODE_VISUAL,
+    MODE_VLINE,
+    MODE_COMMAND
+};
+
+enum {
+    PN_NONE = 0,
+    PN_FIND,
+    PN_G,
+    PN_REG,
+    PN_OBJ,
+    PN_MARKJMP,
+    PN_REPLACE,
+    PN_MARKSET,
+    PN_MACROREC,
+    PN_MACROPLAY,
+    PN_WIN,
+    PN_Z,
+    PN_INDENT_MOTION
+};
+
+typedef struct {
+    int count;
+    int op;
+    int op_count;
+    char reg;
+    int state;
+    int find_cmd;
+    int find_char;
+    int obj_inner;
+} Pending;
+
+typedef struct {
+    int used;
+    int buf;
+    int cy;
+    int cx;
+    int top;
+    int left;
+    int want_x;
+    int x;
+    int y;
+    int w;
+    int h;
+} Win;
+
+typedef struct {
+    int used;
+    int kind; /* 0 leaf, 1 stacked (top/bottom), 2 side-by-side */
+    int a;
+    int b;
+    int win;
+    int parent;
+    int ratio; /* permille of child a */
+} LNode;
+
+typedef struct {
+    CPLUS_NULLABLE char *text;
+    int len;
+    int linewise;
+} Reg;
+
+typedef struct {
+    CPLUS_NULLABLE char *text;
+    int len;
+} Macro;
+
+typedef struct {
+    int valid;
+    int sy;
+    int sx;
+    int ey;
+    int ex;
+    int linewise;
+} Range;
+
+typedef struct {
+    int valid;
+    int cy;
+    int cx;
+    int linewise;
+    int inclusive;
+    int jump;
+    int forward;
+} Motion;
+
+typedef struct Editor {
+    Buffer bufs[MAX_BUF];
+    int nbuf;
+    Win wins[MAX_WIN];
+    LNode nodes[MAX_NODES];
+    int root;
+    Reg regs[MAX_REG];
+    Macro macros[26];
+
+    char search_pat[MAX_PAT];
+    int search_dir;
+    int search_hl;
+
+    int opt_number;
+    int opt_relnum;
+    int opt_tabstop;
+    int opt_icase;
+    int opt_hlsearch;
+    int opt_expandtab;
+    int shiftwidth;
+
+    int mode;
+    char cmdline[MAX_CMD];
+    int cmdlen;
+    char msg[MAX_MSG];
+    int msg_err;
+    int msg_sticky;
+
+    Pending pend;
+    int anchor_y;
+    int anchor_x;
+
+    int last_jump_y;
+    int last_jump_x;
+    int has_last_jump;
+
+    int last_find_char;
+    int last_find_cmd;
+
+    char last_subpat[MAX_PAT];
+    char last_subrepl[MAX_REPL];
+    char last_subflags[16];
+
+    BStr dot_keys;
+    int dot_valid;
+    BStr cmd_rec;
+    int cmd_recording;
+    int cmd_modified;
+    int dot_replaying;
+    int change_group;
+
+    int rec_reg;
+    BStr rec_keys;
+    int playing_macro;
+    int macro_play_depth;
+
+    int quit;
+    int exit_code;
+    int scr_w;
+    int scr_h;
+    int suppress_want;
+    int active;
+    int last_macro;
+} Editor;
+
+/* --------------------------------------------------------------- accessors */
+
+static Win *cur_win(Editor *ed) {
+    int a = ed->active;
+    if (a < 0 || a >= MAX_WIN || !ed->wins[a].used) {
+        for (int i = 0; i < MAX_WIN; i++) {
+            if (ed->wins[i].used) {
+                ed->active = i;
+                return &ed->wins[i];
+            }
+        }
+        return &ed->wins[0];
+    }
+    return &ed->wins[a];
+}
+
+static int cur_win_index(Editor *ed) {
+    cur_win(ed);
+    return ed->active;
+}
+
+static void ed_feed_key(Editor *ed, int key);
+static void ed_dot_replay(Editor *ed);
+static void ed_play_macro(Editor *ed, char name);
+
+static int win_count(Editor *ed) {
+    int n = 0;
+    for (int i = 0; i < MAX_WIN; i++) if (ed->wins[i].used) n++;
+    return n;
+}
+
+static Buffer *win_buf(Editor *ed, Win *w) {
+    int bi = cvi_clamp(w->buf, 0, ed->nbuf - 1);
+    return &ed->bufs[bi];
+}
+
+static Buffer *cur_buf(Editor *ed) {
+    return win_buf(ed, cur_win(ed));
+}
+
+static void ed_msg(Editor *ed, const char *text) {
+    cvi_snprintf(ed->msg, MAX_MSG, "%s", text != NULL ? text : "");
+    ed->msg_err = 0;
+}
+
+static void ed_err(Editor *ed, const char *text) {
+    cvi_snprintf(ed->msg, MAX_MSG, "%s", text != NULL ? text : "");
+    ed->msg_err = 1;
+}
+
+static void ed_clear_msg(Editor *ed) {
+    ed->msg[0] = '\0';
+    ed->msg_err = 0;
+}
+
+static void pend_reset(Editor *ed) {
+    ed->pend.count = 0;
+    ed->pend.op = 0;
+    ed->pend.op_count = 0;
+    ed->pend.reg = 0;
+    ed->pend.state = PN_NONE;
+    ed->pend.find_cmd = 0;
+    ed->pend.find_char = 0;
+    ed->pend.obj_inner = 0;
+}
+
+static int pend_idle(const Editor *ed) {
+    return ed->pend.state == PN_NONE && ed->pend.op == 0 && ed->pend.count == 0;
+}
+
+static void win_clamp(Win *w, Buffer *b) {
+    if (w->cy < 0) w->cy = 0;
+    if (w->cy >= b->nlines) w->cy = b->nlines - 1;
+    int maxx = b->lines[w->cy].len;
+    if (w->cx < 0) w->cx = 0;
+    if (w->cx > maxx) w->cx = maxx;
+}
+
+/* Normal/visual mode cursor may not sit past the last character. */
+static void win_clamp_normal(Win *w, Buffer *b) {
+    win_clamp(w, b);
+    int len = b->lines[w->cy].len;
+    if (len > 0 && w->cx >= len) w->cx = utf8_prev_pub(b->lines[w->cy].t, len);
+    else if (len == 0) w->cx = 0;
+    if (len > 0 && w->cx >= len) w->cx = len - 1;
+}
+
+static int first_nonblank(const Buffer *b, int y) {
+    if (y < 0 || y >= b->nlines) return 0;
+    const Line *l = &b->lines[y];
+    if (l->t == NULL) return 0;
+    int x = 0;
+    while (x < l->len && (l->t[x] == ' ' || l->t[x] == '\t')) x++;
+    if (x >= l->len) {
+        /* caret on an all-blank line lands on the last character */
+        return l->len > 0 ? l->len - 1 : 0;
+    }
+    return x;
+}
+
+static int line_is_blank(const Buffer *b, int y) {
+    if (y < 0 || y >= b->nlines) return 1;
+    const Line *l = &b->lines[y];
+    if (l->t == NULL) return 1;
+    for (int i = 0; i < l->len; i++) {
+        if (l->t[i] != ' ' && l->t[i] != '\t') return 0;
+    }
+    return 1;
+}
+
+/* --------------------------------------------------------------- registers */
+
+static int reg_index(char name) {
+    if (name >= 'a' && name <= 'z') return name - 'a' + 1;
+    if (name >= 'A' && name <= 'Z') return name - 'A' + 1;
+    return 0;
+}
+
+static void reg_free(Reg *r) {
+    if (r->text != NULL) free(r->text);
+    r->text = NULL;
+    r->len = 0;
+    r->linewise = 0;
+}
+
+static void reg_set(Reg *r, const char *text, int len, int linewise, int append) {
+    if (append && r->text != NULL) {
+        CPLUS_NULLABLE char *np = (CPLUS_NULLABLE char *)malloc((size_t)(r->len + len + 1));
+        if (np == NULL) return;
+        memcpy(np, r->text, (size_t)r->len);
+        if (len > 0) memcpy(np + r->len, text, (size_t)len);
+        np[r->len + len] = '\0';
+        free(r->text);
+        r->text = np;
+        r->len += len;
+    } else {
+        if (r->text != NULL) free(r->text);
+        r->text = NULL;
+        r->len = 0;
+        if (len > 0) {
+            CPLUS_NULLABLE char *np = (CPLUS_NULLABLE char *)malloc((size_t)len + 1);
+            if (np == NULL) return;
+            memcpy(np, text, (size_t)len);
+            np[len] = '\0';
+            r->text = np;
+        }
+        r->len = len;
+    }
+    r->linewise = linewise;
+}
+
+static void ed_reg_set(Editor *ed, char name, const char *text, int len, int linewise) {
+    int idx = reg_index(name);
+    int append = (name >= 'A' && name <= 'Z');
+    reg_set(&ed->regs[idx], text, len, linewise, append);
+    if (name != '_' && idx == 0) {
+        /* unnamed register mirrors the last yank/delete */
+    }
+}
+
+static Reg *ed_reg_get(Editor *ed, char name) {
+    static Reg empty;
+    int idx = reg_index(name);
+    if (name == '_') {
+        empty.text = NULL;
+        empty.len = 0;
+        empty.linewise = 0;
+        return &empty;
+    }
+    return &ed->regs[idx];
+}
+
+/* ------------------------------------------------------------- change undo */
+
+static void ed_begin_change(Editor *ed) {
+    if (ed->change_group) return;
+    Win *w = cur_win(ed);
+    Buffer *b = cur_buf(ed);
+    buf_undo_push(b, w->cy, w->cx);
+    ed->change_group = 1;
+    ed->cmd_modified = 1;
+}
+
+/* -------------------------------------------------------- window / layout */
+
+static int node_alloc(Editor *ed) {
+    for (int i = 0; i < MAX_NODES; i++) {
+        if (!ed->nodes[i].used) {
+            ed->nodes[i].used = 1;
+            ed->nodes[i].kind = 0;
+            ed->nodes[i].a = -1;
+            ed->nodes[i].b = -1;
+            ed->nodes[i].win = -1;
+            ed->nodes[i].parent = -1;
+            ed->nodes[i].ratio = 500;
+            return i;
+        }
+    }
+    return -1;
+}
+
+static void layout_reset(Editor *ed) {
+    for (int i = 0; i < MAX_NODES; i++) ed->nodes[i].used = 0;
+    int r = node_alloc(ed);
+    ed->nodes[r].kind = 0;
+    ed->nodes[r].win = 0;
+    ed->root = r;
+}
+
+static void layout_apply_node(Editor *ed, int ni, int x, int y, int w, int h) {
+    if (ni < 0 || ni >= MAX_NODES) return;
+    LNode *n = &ed->nodes[ni];
+    if (!n->used) return;
+    if (n->kind == 0) {
+        if (n->win >= 0 && n->win < MAX_WIN && ed->wins[n->win].used) {
+            ed->wins[n->win].x = x;
+            ed->wins[n->win].y = y;
+            ed->wins[n->win].w = w;
+            ed->wins[n->win].h = h;
+        }
+        return;
+    }
+    if (w < 2 || h < 2) {
+        /* Degenerate: give everything to the first child. */
+        layout_apply_node(ed, n->a, x, y, w, h);
+        layout_apply_node(ed, n->b, x, y, 0, 0);
+        return;
+    }
+    if (n->kind == 1) {
+        int ha = (int)((long long)h * n->ratio / 1000);
+        if (ha < 2) ha = 2;
+        if (ha > h - 2) ha = h - 2;
+        if (ha < 1) ha = 1;
+        layout_apply_node(ed, n->a, x, y, w, ha);
+        layout_apply_node(ed, n->b, x, y + ha, w, h - ha);
+    } else {
+        int wa = (int)((long long)w * n->ratio / 1000);
+        if (wa < 8) wa = 8;
+        if (wa > w - 8) wa = w - 8;
+        if (wa < 1) wa = 1;
+        layout_apply_node(ed, n->a, x, y, wa, h);
+        layout_apply_node(ed, n->b, x + wa, y, w - wa, h);
+    }
+}
+
+static void layout_apply(Editor *ed) {
+    int body_h = ed->scr_h - 1;
+    if (body_h < 1) body_h = 1;
+    int w = ed->scr_w > 0 ? ed->scr_w : 80;
+    layout_apply_node(ed, ed->root, 0, 0, w, body_h);
+}
+
+static int layout_find_leaf(Editor *ed, int wi) {
+    for (int i = 0; i < MAX_NODES; i++) {
+        LNode *n = &ed->nodes[i];
+        if (n->used && n->kind == 0 && n->win == wi) return i;
+    }
+    return -1;
+}
+
+static void layout_reparent(Editor *ed, int ni, int parent) {
+    if (ni < 0 || ni >= MAX_NODES) return;
+    if (!ed->nodes[ni].used) return;
+    ed->nodes[ni].parent = parent;
+    if (ed->nodes[ni].kind != 0) {
+        layout_reparent(ed, ed->nodes[ni].a, ni);
+        layout_reparent(ed, ed->nodes[ni].b, ni);
+    }
+}
+
+static void win_ensure_visible(Editor *ed, Win *w, Buffer *b_unused) {
+    (void)b_unused;
+    if (w->top < 0) w->top = 0;
+    if (w->left < 0) w->left = 0;
+    int ch = w->h - 1;
+    if (ch < 1) ch = 1;
+    int cw = w->w > 0 ? w->w : 80;
+    if (w->cy < w->top) w->top = w->cy;
+    if (w->cy >= w->top + ch) w->top = w->cy - ch + 1;
+    if (w->top < 0) w->top = 0;
+    /* horizontal scrolling is adjusted by the renderer using the display column */
+    if (w->left > cw - 1) w->left = cw - 1 >= 0 ? cw - 1 : 0;
+    (void)ed;
+}
+
+/* Pick a free window slot, falling back to appending. */
+static int win_alloc(Editor *ed) {
+    for (int i = 0; i < MAX_WIN; i++) {
+        if (!ed->wins[i].used) {
+            memset(&ed->wins[i], 0, sizeof(Win));
+            ed->wins[i].used = 1;
+            return i;
+        }
+    }
+    return -1;
+}
+
+/* Close window wi without quitting the editor. Returns 1 if closed. */
+static int win_close(Editor *ed, int wi) {
+    if (wi < 0 || wi >= MAX_WIN || !ed->wins[wi].used) return 0;
+    if (win_count(ed) <= 1) return 0;
+    int leaf = layout_find_leaf(ed, wi);
+    if (leaf < 0) return 0;
+    LNode *ln = &ed->nodes[leaf];
+    int p = ln->parent;
+    if (p >= 0 && ed->nodes[p].used) {
+        LNode *pn = &ed->nodes[p];
+        int sib = pn->a == leaf ? pn->b : pn->a;
+        int gp = pn->parent;
+        LNode copy = ed->nodes[sib];
+        ed->nodes[p].kind = copy.kind;
+        ed->nodes[p].a = copy.a;
+        ed->nodes[p].b = copy.b;
+        ed->nodes[p].win = copy.win;
+        ed->nodes[p].ratio = copy.ratio;
+        ed->nodes[sib].used = 0;
+        ln->used = 0;
+        if (gp < 0) {
+            ed->root = p;
+            ed->nodes[p].parent = -1;
+        }
+        layout_reparent(ed, p, ed->nodes[p].parent);
+    } else {
+        ln->used = 0;
+    }
+    ed->wins[wi].used = 0;
+    if (ed->active == wi) {
+        for (int i = 0; i < MAX_WIN; i++) {
+            if (ed->wins[i].used) {
+                ed->active = i;
+                break;
+            }
+        }
+    }
+    Win *nw = cur_win(ed);
+    win_clamp_normal(nw, win_buf(ed, nw));
+    layout_apply(ed);
+    return 1;
+}
+
+/* --------------------------------------------------------------- motions */
+
+static int pos_at_end(Buffer *b, int y, int x) {
+    if (y >= b->nlines - 1 && x >= b->lines[y].len) return 1;
+    return 0;
+}
+
+static void pos_step(Buffer *b, int *y, int *x) {
+    if (*x < b->lines[*y].len) {
+        *x += 1;
+        return;
+    }
+    if (*y + 1 < b->nlines) {
+        *y += 1;
+        *x = 0;
+    }
+}
+
+static int pos_prev(Buffer *b, int *y, int *x) {
+    if (*x > 0) {
+        *x -= 1;
+        return 1;
+    }
+    if (*y > 0) {
+        *y -= 1;
+        *x = b->lines[*y].len;
+        return 1;
+    }
+    return 0;
+}
+
+static int pos_class(Buffer *b, int y, int x, int big) {
+    if (y < 0 || y >= b->nlines) return 0;
+    const Line *l = &b->lines[y];
+    if (x >= l->len || l->t == NULL) return 0;
+    unsigned char c = (unsigned char)l->t[x];
+    if (big) return (c == ' ' || c == '\t') ? 0 : 1;
+    return cvi_char_class(c);
+}
+
+static Motion motion_invalid(void) {
+    Motion m;
+    m.valid = 0;
+    m.cy = 0;
+    m.cx = 0;
+    m.linewise = 0;
+    m.inclusive = 0;
+    m.jump = 0;
+    m.forward = 0;
+    return m;
+}
+
+static Motion motion_make(int cy, int cx) {
+    Motion m;
+    m.valid = 1;
+    m.cy = cy;
+    m.cx = cx;
+    m.linewise = 0;
+    m.inclusive = 0;
+    m.jump = 0;
+    m.forward = 0;
+    return m;
+}
+
+static Motion m_left(Win *w, Buffer *b, int count) {
+    int x = w->cx;
+    const char *s = b->lines[w->cy].t;
+    for (int i = 0; i < count && x > 0; i++) x = utf8_prev_pub(s, x);
+    Motion m = motion_make(w->cy, x);
+    return m;
+}
+
+static Motion m_right(Win *w, Buffer *b, int count) {
+    int x = w->cx;
+    int len = b->lines[w->cy].len;
+    const char *s = b->lines[w->cy].t;
+    for (int i = 0; i < count; i++) {
+        int nx = utf8_next_pub(s, len, x);
+        if (nx == x) break;
+        x = nx;
+    }
+    if (len > 0 && x >= len) x = utf8_prev_pub(s, len);
+    Motion m = motion_make(w->cy, x);
+    return m;
+}
+
+static Motion m_vert(Win *w, Buffer *b, int count, int dir) {
+    int y = w->cy + dir * count;
+    if (y < 0) y = 0;
+    if (y >= b->nlines) y = b->nlines - 1;
+    int want = w->want_x;
+    if (want < 0) want = 0;
+    int len = b->lines[y].len;
+    int x = want;
+    if (len == 0) x = 0;
+    else {
+        if (x >= len) x = utf8_prev_pub(b->lines[y].t, len);
+        /* snap to a codepoint boundary */
+        while (x > 0 && ((unsigned char)b->lines[y].t[x] & 0xC0) == 0x80) x--;
+    }
+    Motion m = motion_make(y, x);
+    m.linewise = 1;
+    return m;
+}
+
+static Motion m_word(Win *w, Buffer *b, int count, int dir, int big, int for_change) {
+    int y = w->cy;
+    int x = w->cx;
+    if (dir > 0) {
+        if (for_change) {
+            /* cw behaves like ce */
+            for (int k = 0; k < count; k++) {
+                int cls = pos_class(b, y, x, big);
+                if (cls != 0) {
+                    /* stay on the current word's last char if this is the first step */
+                    if (k == 0) {
+                        while (!pos_at_end(b, y, x) && pos_class(b, y, x, big) == cls) {
+                            int ny = y, nx = x;
+                            pos_step(b, &ny, &nx);
+                            if (pos_class(b, ny, nx, big) != cls) break;
+                            y = ny;
+                            x = nx;
+                        }
+                        continue;
+                    }
+                }
+                pos_step(b, &y, &x);
+                while (!pos_at_end(b, y, x) && pos_class(b, y, x, big) == 0) pos_step(b, &y, &x);
+                cls = pos_class(b, y, x, big);
+                while (!pos_at_end(b, y, x)) {
+                    int ny = y, nx = x;
+                    pos_step(b, &ny, &nx);
+                    if (pos_class(b, ny, nx, big) != cls) break;
+                    y = ny;
+                    x = nx;
+                }
+            }
+            Motion m = motion_make(y, x);
+            m.inclusive = 1;
+            m.forward = 1;
+            return m;
+        }
+        for (int k = 0; k < count; k++) {
+            int cls = pos_class(b, y, x, big);
+            if (cls != 0) {
+                while (!pos_at_end(b, y, x) && pos_class(b, y, x, big) == cls) pos_step(b, &y, &x);
+            }
+            while (!pos_at_end(b, y, x) && pos_class(b, y, x, big) == 0) pos_step(b, &y, &x);
+        }
+        Motion m = motion_make(y, x);
+        m.forward = 1;
+        return m;
+    }
+    /* backward */
+    for (int k = 0; k < count; k++) {
+        pos_prev(b, &y, &x);
+        while (pos_class(b, y, x, big) == 0) {
+            if (!pos_prev(b, &y, &x)) break;
+        }
+        int cls = pos_class(b, y, x, big);
+        while (cls != 0) {
+            int ty = y, tx = x;
+            if (!pos_prev(b, &ty, &tx)) break;
+            if (pos_class(b, ty, tx, big) != cls) break;
+            y = ty;
+            x = tx;
+        }
+    }
+    Motion m = motion_make(y, x);
+    m.forward = 0;
+    return m;
+}
+
+static Motion m_word_end(Win *w, Buffer *b, int count, int big) {
+    int y = w->cy;
+    int x = w->cx;
+    for (int k = 0; k < count; k++) {
+        pos_step(b, &y, &x);
+        while (!pos_at_end(b, y, x) && pos_class(b, y, x, big) == 0) pos_step(b, &y, &x);
+        int cls = pos_class(b, y, x, big);
+        while (!pos_at_end(b, y, x)) {
+            int ny = y, nx = x;
+            pos_step(b, &ny, &nx);
+            if (pos_class(b, ny, nx, big) != cls) break;
+            y = ny;
+            x = nx;
+        }
+    }
+    Motion m = motion_make(y, x);
+    m.inclusive = 1;
+    m.forward = 1;
+    return m;
+}
+
+static int line_find_char(const Buffer *b, int y, int from_x, int ch, int forward) {
+    const Line *l = &b->lines[y];
+    if (l->t == NULL) return -1;
+    if (forward) {
+        for (int x = from_x; x < l->len; x++) {
+            if ((unsigned char)l->t[x] == (unsigned char)ch) return x;
+        }
+    } else {
+        for (int x = from_x; x >= 0 && x < l->len; x--) {
+            if ((unsigned char)l->t[x] == (unsigned char)ch) return x;
+        }
+    }
+    return -1;
+}
+
+static Motion m_find(Win *w, Buffer *b, int count, int cmd, int ch) {
+    int y = w->cy;
+    int x = w->cx;
+    const Line *l = &b->lines[y];
+    int forward = (cmd == 'f' || cmd == 't');
+    int until = (cmd == 't' || cmd == 'T');
+    int pos = x;
+    for (int k = 0; k < count; k++) {
+        int from = forward ? pos + 1 : pos - 1;
+        int at = line_find_char(b, y, from, ch, forward);
+        if (at < 0 || at >= l->len) return motion_invalid();
+        pos = at;
+    }
+    if (until) pos += forward ? -1 : 1;
+    if (pos < 0 || pos >= l->len) return motion_invalid();
+    Motion m = motion_make(y, pos);
+    m.inclusive = 1;
+    m.forward = forward;
+    return m;
+}
+
+/* Matching bracket scan across the buffer, starting from the bracket at (y,x). */
+static int bracket_match(Buffer *b, int y, int x, int *oy, int *ox, int *found) {
+    const Line *l = &b->lines[y];
+    if (l->t == NULL || x >= l->len) return 0;
+    unsigned char c = (unsigned char)l->t[x];
+    int open = 0, close = 0;
+    int dir = 1;
+    if (c == '(') { open = '('; close = ')'; dir = 1; }
+    else if (c == ')') { open = '('; close = ')'; dir = -1; }
+    else if (c == '[') { open = '['; close = ']'; dir = 1; }
+    else if (c == ']') { open = '['; close = ']'; dir = -1; }
+    else if (c == '{') { open = '{'; close = '}'; dir = 1; }
+    else if (c == '}') { open = '{'; close = '}'; dir = -1; }
+    else return 0;
+    *found = 1;
+    int depth = 1;
+    int cy = y;
+    int cx = x + dir;
+    for (;;) {
+        const Line *cl = &b->lines[cy];
+        if (cx < 0 || cx >= cl->len) {
+            if (dir > 0) {
+                cy++;
+                if (cy >= b->nlines) break;
+                cx = 0;
+            } else {
+                cy--;
+                if (cy < 0) break;
+                cx = b->lines[cy].len - 1;
+            }
+            continue;
+        }
+        unsigned char cc = cl->t != NULL ? (unsigned char)cl->t[cx] : 0;
+        if (cc == (unsigned char)open) {
+            if (dir > 0) depth++;
+            else {
+                depth--;
+                if (depth == 0) {
+                    *oy = cy;
+                    *ox = cx;
+                    return 1;
+                }
+            }
+        } else if (cc == (unsigned char)close) {
+            if (dir < 0) depth++;
+            else {
+                depth--;
+                if (depth == 0) {
+                    *oy = cy;
+                    *ox = cx;
+                    return 1;
+                }
+            }
+        }
+        cx += dir;
+    }
+    return 0;
+}
+
+static Motion m_percent(Win *w, Buffer *b, int count) {
+    (void)count;
+    int y = w->cy;
+    int x = w->cx;
+    int ty = 0, tx = 0;
+    int found = 0;
+    if (!bracket_match(b, y, x, &ty, &tx, &found)) {
+        /* Scan forward on the current line for a bracket. */
+        const Line *l = &b->lines[y];
+        int start = -1;
+        if (l->t != NULL) {
+            for (int k = x; k < l->len; k++) {
+                char c = l->t[k];
+                if (c == '(' || c == ')' || c == '[' || c == ']' || c == '{' || c == '}') {
+                    start = k;
+                    break;
+                }
+            }
+        }
+        if (start < 0) return motion_invalid();
+        if (!bracket_match(b, y, start, &ty, &tx, &found)) return motion_invalid();
+    }
+    Motion m = motion_make(ty, tx);
+    m.inclusive = 1;
+    m.jump = 1;
+    m.forward = (ty > y || (ty == y && tx > x));
+    return m;
+}
+
+static Motion m_paragraph(Win *w, Buffer *b, int count, int dir) {
+    int y = w->cy;
+    for (int k = 0; k < count; k++) {
+        if (dir > 0) {
+            int ny = y + 1;
+            while (ny < b->nlines && !line_is_blank(b, ny)) ny++;
+            if (ny >= b->nlines) {
+                y = b->nlines - 1;
+                break;
+            }
+            y = ny;
+        } else {
+            int ny = y - 1;
+            while (ny > 0 && !line_is_blank(b, ny)) ny--;
+            if (y == 0) {
+                y = 0;
+                break;
+            }
+            y = ny;
+        }
+    }
+    Motion m = motion_make(y, 0);
+    m.linewise = 1;
+    m.jump = 1;
+    m.forward = dir > 0;
+    return m;
+}
+
+/* Search helpers shared with n/N and * / #. */
+static int search_forward(Buffer *b, const char *pat, int icase, int sy, int sx, int *oy, int *ox) {
+    ReProg re;
+    if (!re_compile(&re, pat, icase)) return 0;
+    for (int pass = 0; pass < 2; pass++) {
+        int y0 = pass == 0 ? sy : 0;
+        int y1 = pass == 0 ? b->nlines - 1 : sy;
+        for (int y = y0; y <= y1; y++) {
+            const Line *l = &b->lines[y];
+            int from = 0;
+            if (pass == 0 && y == sy) from = sx;
+            int ms = 0, me = 0;
+            if (re_search_line(&re, line_str(l), l->len, from, &ms, &me)) {
+                if (pass == 1 && y == sy && ms >= sx) {
+                    /* wrapped all the way around to the start of the line */
+                }
+                *oy = y;
+                *ox = ms;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static int search_backward(Buffer *b, const char *pat, int icase, int sy, int sx, int *oy, int *ox) {
+    ReProg re;
+    if (!re_compile(&re, pat, icase)) return 0;
+    int want_len = 0;
+    (void)want_len;
+    for (int pass = 0; pass < 2; pass++) {
+        int y0 = pass == 0 ? sy : b->nlines - 1;
+        int y1 = pass == 0 ? 0 : sy;
+        for (int y = y0; y >= y1; y--) {
+            const Line *l = &b->lines[y];
+            int limit = (pass == 0 && y == sy) ? sx : l->len + 1;
+            int best_s = -1, best_e = -1;
+            int pos = 0;
+            for (;;) {
+                int ms = 0, me = 0;
+                if (!re_search_line(&re, line_str(l), l->len, pos, &ms, &me)) break;
+                if (ms < limit) {
+                    best_s = ms;
+                    best_e = me;
+                }
+                pos = me > ms ? me : ms + 1;
+                if (pos > l->len) break;
+            }
+            if (best_s >= 0) {
+                *oy = y;
+                *ox = best_s;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+/* --------------------------------------------------------- ranges and ops */
+
+static void range_order(Range *r) {
+    if (r->ey < r->sy || (r->ey == r->sy && r->ex < r->sx)) {
+        int ty = r->sy;
+        r->sy = r->ey;
+        r->ey = ty;
+        int tx = r->sx;
+        r->sx = r->ex;
+        r->ex = tx;
+    }
+}
+
+static void range_advance_end(Buffer *b, Range *r) {
+    if (r->ex < b->lines[r->ey].len) {
+        r->ex += 1;
+    } else if (r->ey + 1 < b->nlines) {
+        r->ey += 1;
+        r->ex = 0;
+    }
+}
+
+static Range range_from_motion(const Win *w, Buffer *b, Motion m, int for_change) {
+    Range r;
+    r.valid = 0;
+    r.sy = 0;
+    r.sx = 0;
+    r.ey = 0;
+    r.ex = 0;
+    r.linewise = 0;
+    if (!m.valid) return r;
+    r.valid = 1;
+    if (m.linewise) {
+        r.sy = cvi_min(w->cy, m.cy);
+        r.ey = cvi_max(w->cy, m.cy);
+        r.sx = 0;
+        r.ex = 0;
+        r.linewise = 1;
+        return r;
+    }
+    int cy = w->cy, cx = w->cx;
+    int forward = (m.cy > cy) || (m.cy == cy && m.cx >= cx);
+    if (forward) {
+        r.sy = cy;
+        r.sx = cx;
+        r.ey = m.cy;
+        r.ex = m.cx;
+        if (m.inclusive) range_advance_end(b, &r);
+        else if (!for_change && r.ex == 0 && r.ey > r.sy) {
+            r.ey -= 1;
+            r.ex = b->lines[r.ey].len;
+        }
+    } else {
+        r.sy = m.cy;
+        r.sx = m.cx;
+        r.ey = cy;
+        r.ex = cx;
+        if (m.inclusive) range_advance_end(b, &r);
+    }
+    r.linewise = 0;
+    return r;
+}
+
+static void ed_apply_indent(Editor *ed, Range r, int dir) {
+    Buffer *b = cur_buf(ed);
+    ed_begin_change(ed);
+    int sw = ed->shiftwidth > 0 ? ed->shiftwidth : 4;
+    for (int y = r.sy; y <= r.ey && y < b->nlines; y++) {
+        Line *l = &b->lines[y];
+        if (l->len == 0) continue;
+        if (dir > 0) {
+            char pad[64];
+            int n = sw < 60 ? sw : 60;
+            for (int k = 0; k < n; k++) pad[k] = ' ';
+            line_insert(l, 0, pad, n);
+        } else {
+            int k = 0;
+            int col = 0;
+            while (k < l->len && col < sw) {
+                if (l->t[k] == ' ') {
+                    k++;
+                    col++;
+                } else if (l->t[k] == '\t') {
+                    k++;
+                    col += ed->opt_tabstop > 0 ? ed->opt_tabstop : 4;
+                } else {
+                    break;
+                }
+            }
+            if (k > 0) line_erase(l, 0, k);
+        }
+    }
+}
+
+/* Perform an operator over a range. op: 'd', 'c', 'y', '>', '<'. */
+static void ed_apply_op_range(Editor *ed, int op, Range r, char regname) {
+    Win *w = cur_win(ed);
+    Buffer *b = cur_buf(ed);
+    if (!r.valid) return;
+    if (r.sy < 0) r.sy = 0;
+    if (r.ey >= b->nlines) r.ey = b->nlines - 1;
+    if (r.sy > r.ey) {
+        int t = r.sy;
+        r.sy = r.ey;
+        r.ey = t;
+        t = r.sx;
+        r.sx = r.ex;
+        r.ex = t;
+    }
+    if (op == '>' || op == '<') {
+        ed_apply_indent(ed, r, op == '>' ? 1 : -1);
+        w->cy = r.sy;
+        w->cx = first_nonblank(b, r.sy);
+        win_clamp_normal(w, b);
+        w->want_x = w->cx;
+        return;
+    }
+    BStr txt;
+    bstr_init(&txt);
+    buf_extract(b, r.sy, r.sx, r.ey, r.ex, r.linewise, &txt);
+    char reg = regname != 0 ? regname : ed->pend.reg;
+    if (op == 'y') {
+        if (reg != '_') ed_reg_set(ed, reg, bstr_c(&txt), txt.len, r.linewise);
+        if (r.linewise) {
+            cvi_snprintf(ed->msg, MAX_MSG, "%d line%s yanked", r.ey - r.sy + 1, (r.ey - r.sy + 1) == 1 ? "" : "s");
+            ed->msg_err = 0;
+        } else {
+            cvi_snprintf(ed->msg, MAX_MSG, "%d character%s yanked", txt.len, txt.len == 1 ? "" : "s");
+            ed->msg_err = 0;
+        }
+        w->cy = r.sy;
+        w->cx = r.sx;
+        win_clamp_normal(w, b);
+        w->want_x = w->cx;
+        bstr_free(&txt);
+        return;
+    }
+    if (op == 'd' || op == 'c') {
+        ed_begin_change(ed);
+        if (reg != '_') ed_reg_set(ed, reg, bstr_c(&txt), txt.len, r.linewise);
+        buf_delete_range(b, r.sy, r.sx, r.ey, r.ex, r.linewise);
+        w->cy = r.sy;
+        w->cx = r.sx;
+        win_clamp(w, b);
+        if (op == 'c') {
+            ed->mode = MODE_INSERT;
+            if (w->cy >= b->nlines) w->cy = b->nlines - 1;
+            win_clamp(w, b);
+        } else {
+            win_clamp_normal(w, b);
+            w->want_x = w->cx;
+            ed_clear_msg(ed);
+        }
+    }
+    bstr_free(&txt);
+}
+
+static void ed_paste(Editor *ed, int after, int count) {
+    Win *w = cur_win(ed);
+    Buffer *b = cur_buf(ed);
+    char reg = ed->pend.reg != 0 ? ed->pend.reg : '"';
+    Reg *rg = ed_reg_get(ed, reg);
+    if (rg->text == NULL || rg->len == 0) {
+        cvi_snprintf(ed->msg, MAX_MSG, "E353: Nothing in register %c", reg == '"' ? '"' : reg);
+        ed->msg_err = 1;
+        return;
+    }
+    if (count < 1) count = 1;
+    ed_begin_change(ed);
+    if (rg->linewise) {
+        int at = after ? w->cy + 1 : w->cy;
+        int first_line = at;
+        int pos = 0;
+        for (int rep = 0; rep < count; rep++) {
+            pos = 0;
+            for (int i = 0; i <= rg->len; i++) {
+                if (i == rg->len || rg->text[i] == '\n') {
+                    if (i > pos || i < rg->len) {
+                        if (i == rg->len && pos >= rg->len) break;
+                        buf_insert_line_at(b, at);
+                        line_set(&b->lines[at], rg->text + pos, i - pos);
+                        at++;
+                    }
+                    pos = i + 1;
+                    if (i == rg->len) break;
+                }
+            }
+        }
+        if (at > first_line) {
+            w->cy = first_line;
+            w->cx = first_nonblank(b, first_line);
+        }
+        win_clamp_normal(w, b);
+        w->want_x = w->cx;
+    } else {
+        int x = after ? utf8_next_pub(b->lines[w->cy].t, b->lines[w->cy].len, w->cx) : w->cx;
+        if (after && x == w->cx && w->cx >= b->lines[w->cy].len && b->lines[w->cy].len > 0) x = w->cx + 1;
+        if (x > b->lines[w->cy].len) x = b->lines[w->cy].len;
+        int py = w->cy, px = x;
+        for (int rep = 0; rep < count; rep++) {
+            int oy = py, ox = px;
+            buf_insert(b, py, px, rg->text, rg->len, &oy, &ox);
+            px = ox;
+            py = oy;
+        }
+        w->cy = py;
+        w->cx = px;
+        win_clamp_normal(w, b);
+        w->want_x = w->cx;
+    }
+}
+
+
+/* Vim-style join: insert one space between lines when needed. */
+static void ed_join_lines(Editor *ed, Buffer *b, int y, int count) {
+    if (y < 0 || y >= b->nlines) return;
+    int last = y + count - 1;
+    if (last >= b->nlines) last = b->nlines - 1;
+    for (int i = y + 1; i <= last; i++) {
+        Line *prev = &b->lines[y];
+        const Line *next = &b->lines[i];
+        int need_space = 0;
+        if (prev->len > 0 && next->len > 0) {
+            char pc = prev->t[prev->len - 1];
+            char nc = next->t[0];
+            if (pc != ' ' && pc != '\t' && nc != ')' && nc != ']' && nc != '}') need_space = 1;
+        }
+        if (need_space) line_insert(prev, prev->len, " ", 1);
+        /* strip leading whitespace of the appended line */
+        const char *ns = next->t != NULL ? next->t : "";
+        int skip = 0;
+        while (skip < next->len && (ns[skip] == ' ' || ns[skip] == '\t') && (prev->len > 0 || skip == 0)) skip++;
+        if (skip > 0 && next->len == 0) skip = 0;
+        if (next->len - skip > 0) line_insert(prev, prev->len, ns + skip, next->len - skip);
+    }
+    for (int i = last; i > y; i--) buf_remove_line_at(b, i);
+    b->modified = 1;
+    b->version++;
+    b->syn_valid = 0;
+    (void)ed;
+}
+
+/* Replace the character under the cursor (r<char>). */
+static void ed_replace_char(Editor *ed, int key, int count) {
+    Win *w = cur_win(ed);
+    Buffer *b = cur_buf(ed);
+    Line *l = &b->lines[w->cy];
+    if (l->len == 0) {
+        ed_err(ed, "E486: nothing to replace");
+        return;
+    }
+    char tmp[8];
+    int n = 0;
+    if (key < 256) {
+        tmp[0] = (char)key;
+        n = 1;
+    } else {
+        n = utf8_encode_pub(key, tmp);
+    }
+    if (n <= 0) return;
+    ed_begin_change(ed);
+    int x = w->cx;
+    for (int k = 0; k < count && x < l->len; k++) {
+        int step = utf8_next_pub(l->t, l->len, x) - x;
+        if (step != n) {
+            line_erase(l, x, step);
+            line_insert(l, x, tmp, n);
+        } else {
+            for (int j = 0; j < n; j++) l->t[x + j] = tmp[j];
+        }
+        x += n;
+    }
+    w->cx = x < l->len ? x : utf8_prev_pub(l->t, l->len);
+    win_clamp_normal(w, b);
+    w->want_x = w->cx;
+}
+
+/* ---------------------------------------------------------- text objects */
+
+static Range object_range(Editor *ed, Win *w, Buffer *b, int inner, int obj, int count) {
+    Range r;
+    r.valid = 0;
+    r.sy = 0;
+    r.sx = 0;
+    r.ey = 0;
+    r.ex = 0;
+    r.linewise = 0;
+    int y = w->cy;
+    int x = w->cx;
+    const Line *l = &b->lines[y];
+    if (obj == 'w' || obj == 'W') {
+        int big = obj == 'W';
+        int cls = pos_class(b, y, x, big);
+        int sy = y, sx = x;
+        int ey = y, ex = x;
+        if (cls == 0) {
+            /* on whitespace: select the whitespace run (inner) */
+            while (sx > 0 && pos_class(b, y, sx - 1, big) == 0) sx--;
+            while (ex < l->len && pos_class(b, y, ex, big) == 0) ex++;
+        } else {
+            while (sx > 0 && pos_class(b, y, sx - 1, big) == cls) sx--;
+            while (ex < l->len && pos_class(b, y, ex, big) == cls) ex++;
+        }
+        if (!inner) {
+            if (cls != 0) {
+                /* include trailing whitespace, or leading if none follows */
+                int tx = ex;
+                while (tx < l->len && pos_class(b, y, tx, big) == 0) tx++;
+                if (tx > ex) ex = tx;
+                else {
+                    int lx = sx;
+                    while (lx > 0 && pos_class(b, y, lx - 1, big) == 0) lx--;
+                    sx = lx;
+                }
+            } else {
+                /* on whitespace: include the following word too */
+                int tx = ex;
+                while (tx < l->len && pos_class(b, y, tx, big) != 0) tx++;
+                ex = tx;
+            }
+        }
+        r.valid = 1;
+        r.sy = sy;
+        r.sx = sx;
+        r.ey = ey;
+        r.ex = ex;
+        return r;
+    }
+    if (obj == '"' || obj == '\'' || obj == '`') {
+        int q = obj;
+        int open = -1;
+        for (int k = x; k >= 0; k--) {
+            if (l->t != NULL && l->t[k] == (char)q) {
+                open = k;
+                break;
+            }
+        }
+        int close = -1;
+        if (open >= 0) {
+            int start = (open == x) ? open : open;
+            for (int k = start + 1; k < l->len; k++) {
+                if (l->t[k] == (char)q) {
+                    close = k;
+                    break;
+                }
+            }
+            if (close < 0 && open == x) {
+                /* cursor on a closing quote: look for the opener */
+                open = -1;
+                for (int k = x - 1; k >= 0; k--) {
+                    if (l->t[k] == (char)q) {
+                        open = k;
+                        break;
+                    }
+                }
+                if (open >= 0) close = x;
+            }
+        }
+        if (open < 0 || close < 0) {
+            /* try the next quote pair after the cursor */
+            int o2 = -1, c2 = -1;
+            for (int k = x + 1; k < l->len; k++) {
+                if (l->t[k] == (char)q) {
+                    o2 = k;
+                    break;
+                }
+            }
+            if (o2 >= 0) {
+                for (int k = o2 + 1; k < l->len; k++) {
+                    if (l->t[k] == (char)q) {
+                        c2 = k;
+                        break;
+                    }
+                }
+            }
+            if (o2 < 0 || c2 < 0) return r;
+            open = o2;
+            close = c2;
+        }
+        r.valid = 1;
+        r.sy = y;
+        r.ey = y;
+        r.sx = inner ? open + 1 : open;
+        r.ex = inner ? close : close + 1;
+        return r;
+    }
+    if (obj == '(' || obj == ')' || obj == 'b' || obj == '[' || obj == ']' || obj == '{' || obj == '}' || obj == 'B') {
+        int openc = '(';
+        int closec = ')';
+        if (obj == '[' || obj == ']') { openc = '['; closec = ']'; }
+        if (obj == '{' || obj == '}' || obj == 'B') { openc = '{'; closec = '}'; }
+        /* find the enclosing opener by scanning backwards with depth */
+        int oy = -1, ox = -1;
+        int depth = 0;
+        int cy = y, cx = x;
+        if (l->t != NULL && x < l->len && l->t[x] == (char)openc) {
+            oy = y;
+            ox = x;
+        } else {
+            for (;;) {
+                if (l->t != NULL && cx < l->len) {
+                    char c = l->t[cx];
+                    if (c == (char)closec) depth++;
+                    else if (c == (char)openc) {
+                        if (depth == 0) {
+                            oy = cy;
+                            ox = cx;
+                            break;
+                        }
+                        depth--;
+                    }
+                }
+                cx--;
+                if (cx < 0) {
+                    cy--;
+                    if (cy < 0) break;
+                    cx = b->lines[cy].len - 1;
+                }
+            }
+        }
+        if (oy < 0) return r;
+        /* find the matching closer forward */
+        int final_y = -1, final_x = -1;
+        depth = 0;
+        cy = oy;
+        cx = ox;
+        for (;;) {
+            const Line *cl = &b->lines[cy];
+            if (cl->t != NULL && cx < cl->len) {
+                char c = cl->t[cx];
+                if (c == (char)openc) depth++;
+                else if (c == (char)closec) {
+                    depth--;
+                    if (depth == 0) {
+                        final_y = cy;
+                        final_x = cx;
+                        break;
+                    }
+                }
+            }
+            cx++;
+            if (cx >= cl->len) {
+                cy++;
+                if (cy >= b->nlines) break;
+                cx = 0;
+            }
+        }
+        if (final_y < 0) return r;
+        r.valid = 1;
+        r.sy = oy;
+        r.sx = inner ? ox + 1 : ox;
+        r.ey = final_y;
+        r.ex = inner ? final_x : final_x + 1;
+        if (r.sy == r.ey && r.ex <= r.sx) return r;
+        return r;
+    }
+    if (obj == 'p' || obj == 'P') {
+        int sy = y;
+        int ey = y;
+        if (line_is_blank(b, y)) {
+            while (sy > 0 && line_is_blank(b, sy - 1)) sy--;
+            while (ey + 1 < b->nlines && line_is_blank(b, ey + 1)) ey++;
+            r.valid = 1;
+            r.linewise = 1;
+            r.sy = sy;
+            r.ey = ey;
+            return r;
+        }
+        while (sy > 0 && !line_is_blank(b, sy - 1)) sy--;
+        while (ey + 1 < b->nlines && !line_is_blank(b, ey + 1)) ey++;
+        if (!inner) {
+            if (ey + 1 < b->nlines && line_is_blank(b, ey + 1)) {
+                while (ey + 1 < b->nlines && line_is_blank(b, ey + 1)) ey++;
+            } else {
+                while (sy > 0 && line_is_blank(b, sy - 1)) sy--;
+            }
+        }
+        r.valid = 1;
+        r.linewise = 1;
+        r.sy = sy;
+        r.ey = ey;
+        return r;
+    }
+    (void)count;
+    return r;
+}
+
+/* -------------------------------------------------------------- insert mode */
+
+static void finish_insert_mode(Editor *ed) {
+    Win *w = cur_win(ed);
+    Buffer *b = cur_buf(ed);
+    ed->mode = MODE_NORMAL;
+    if (w->cx > 0) w->cx = utf8_prev_pub(b->lines[w->cy].t, w->cx);
+    win_clamp_normal(w, b);
+    w->want_x = w->cx;
+}
+
+static void insert_text_at_cursor(Editor *ed, const char *s, int n) {
+    Win *w = cur_win(ed);
+    Buffer *b = cur_buf(ed);
+    if (n <= 0) return;
+    ed_begin_change(ed);
+    int oy = w->cy, ox = w->cx;
+    buf_insert(b, w->cy, w->cx, s, n, &oy, &ox);
+    w->cy = oy;
+    w->cx = ox;
+    w->want_x = w->cx;
+}
+
+static void insert_key(Editor *ed, int key) {
+    Win *w = cur_win(ed);
+    Buffer *b = cur_buf(ed);
+    Line *l = &b->lines[w->cy];
+    if (key == K_ESC || key == K_CTRLL('c')) {
+        finish_insert_mode(ed);
+        return;
+    }
+    if (key == K_ENTER) {
+        ed_begin_change(ed);
+        int oy = w->cy, ox = w->cx;
+        buf_split_line(b, w->cy, w->cx, &oy, &ox);
+        w->cy = oy;
+        w->cx = ox;
+        w->want_x = w->cx;
+        return;
+    }
+    if (key == K_BACKSPACE) {
+        if (w->cx == 0) {
+            if (w->cy > 0) {
+                ed_begin_change(ed);
+                int prev_len = b->lines[w->cy - 1].len;
+                buf_join_lines(b, w->cy - 1, 2);
+                w->cy -= 1;
+                w->cx = prev_len;
+                w->want_x = w->cx;
+            }
+            return;
+        }
+        ed_begin_change(ed);
+        l = &b->lines[w->cy];
+        int px = utf8_prev_pub(l->t, w->cx);
+        line_erase(l, px, w->cx - px);
+        w->cx = px;
+        w->want_x = w->cx;
+        return;
+    }
+    if (key == K_DEL) {
+        l = &b->lines[w->cy];
+        if (w->cx < l->len) {
+            ed_begin_change(ed);
+            int nx = utf8_next_pub(l->t, l->len, w->cx);
+            line_erase(l, w->cx, nx - w->cx);
+        } else if (w->cy + 1 < b->nlines) {
+            ed_begin_change(ed);
+            buf_join_lines(b, w->cy, 2);
+        }
+        return;
+    }
+    if (key == K_TAB) {
+        char tb = '\t';
+        insert_text_at_cursor(ed, &tb, 1);
+        return;
+    }
+    if (key == K_LEFT) {
+        if (w->cx > 0) w->cx = utf8_prev_pub(l->t, w->cx);
+        else if (w->cy > 0) {
+            w->cy -= 1;
+            w->cx = b->lines[w->cy].len;
+        }
+        w->want_x = w->cx;
+        return;
+    }
+    if (key == K_RIGHT) {
+        if (w->cx < l->len) w->cx = utf8_next_pub(l->t, l->len, w->cx);
+        else if (w->cy + 1 < b->nlines) {
+            w->cy += 1;
+            w->cx = 0;
+        }
+        w->want_x = w->cx;
+        return;
+    }
+    if (key == K_UP) {
+        if (w->cy > 0) {
+            w->cy -= 1;
+            int len = b->lines[w->cy].len;
+            if (w->cx > len) w->cx = len;
+            while (w->cx > 0 && ((unsigned char)b->lines[w->cy].t[w->cx] & 0xC0) == 0x80) w->cx--;
+        }
+        w->want_x = w->cx;
+        return;
+    }
+    if (key == K_DOWN) {
+        if (w->cy + 1 < b->nlines) {
+            w->cy += 1;
+            int len = b->lines[w->cy].len;
+            if (w->cx > len) w->cx = len;
+            while (w->cx > 0 && ((unsigned char)b->lines[w->cy].t[w->cx] & 0xC0) == 0x80) w->cx--;
+        }
+        w->want_x = w->cx;
+        return;
+    }
+    if (key == K_HOME) {
+        w->cx = 0;
+        w->want_x = 0;
+        return;
+    }
+    if (key == K_END) {
+        w->cx = l->len;
+        w->want_x = w->cx;
+        return;
+    }
+    if (key == K_CTRLL('w')) {
+        if (w->cx == 0) return;
+        ed_begin_change(ed);
+        l = &b->lines[w->cy];
+        int x = w->cx;
+        while (x > 0 && (l->t[x - 1] == ' ' || l->t[x - 1] == '\t')) x--;
+        int cls = x > 0 ? cvi_char_class((unsigned char)l->t[x - 1]) : 0;
+        while (x > 0 && cvi_char_class((unsigned char)l->t[x - 1]) == cls) x--;
+        line_erase(l, x, w->cx - x);
+        w->cx = x;
+        w->want_x = w->cx;
+        return;
+    }
+    if (key == K_CTRLL('u')) {
+        if (w->cx == 0) return;
+        ed_begin_change(ed);
+        l = &b->lines[w->cy];
+        line_erase(l, 0, w->cx);
+        w->cx = 0;
+        w->want_x = 0;
+        return;
+    }
+    if (key >= 32 && key < 0x110000) {
+        char tmp[8];
+        int n = key < 256 ? (tmp[0] = (char)key, 1) : utf8_encode_pub(key, tmp);
+        insert_text_at_cursor(ed, tmp, n);
+        return;
+    }
+}
+
+/* -------------------------------------------------------------- visual mode */
+
+static Range visual_range(Editor *ed) {
+    Win *w = cur_win(ed);
+    Buffer *b = cur_buf(ed);
+    Range r;
+    r.valid = 1;
+    r.sy = 0;
+    r.sx = 0;
+    r.ey = 0;
+    r.ex = 0;
+    r.linewise = 0;
+    int ay = ed->anchor_y;
+    int ax = ed->anchor_x;
+    if (ay >= b->nlines) ay = b->nlines - 1;
+    if (ax > b->lines[ay].len) ax = b->lines[ay].len;
+    if (ed->mode == MODE_VLINE) {
+        r.sy = cvi_min(ay, w->cy);
+        r.ey = cvi_max(ay, w->cy);
+        r.linewise = 1;
+        return r;
+    }
+    int before = (ay < w->cy) || (ay == w->cy && ax <= w->cx);
+    if (before) {
+        r.sy = ay;
+        r.sx = ax;
+        r.ey = w->cy;
+        r.ex = w->cx;
+    } else {
+        r.sy = w->cy;
+        r.sx = w->cx;
+        r.ey = ay;
+        r.ex = ax;
+    }
+    if (r.ex < b->lines[r.ey].len) r.ex += 1;
+    else if (r.ey + 1 < b->nlines) {
+        r.ey += 1;
+        r.ex = 0;
+    }
+    return r;
+}
+
+static void visual_exit(Editor *ed) {
+    ed->mode = MODE_NORMAL;
+    pend_reset(ed);
+    Win *w = cur_win(ed);
+    Buffer *b = cur_buf(ed);
+    win_clamp_normal(w, b);
+    w->want_x = w->cx;
+}
+
+static void visual_set_object(Editor *ed, Range r) {
+    Win *w = cur_win(ed);
+    Buffer *b = cur_buf(ed);
+    if (!r.valid) return;
+    if (r.linewise) {
+        ed->anchor_y = r.sy;
+        ed->anchor_x = 0;
+        w->cy = r.ey;
+        w->cx = 0;
+        win_clamp_normal(w, b);
+        return;
+    }
+    ed->anchor_y = r.sy;
+    ed->anchor_x = r.sx;
+    int end_y = r.ey;
+    int end_x = r.ex > r.sx || r.ey > r.sy ? r.ex - 1 : r.ex;
+    if (end_x < 0) end_x = 0;
+    w->cy = end_y;
+    w->cx = end_x;
+    win_clamp_normal(w, b);
+}
+
+static void visual_key(Editor *ed, int key) {
+    Win *w = cur_win(ed);
+    Buffer *b = cur_buf(ed);
+    Pending *pn = &ed->pend;
+
+    /* text objects: i/a + object */
+    if (pn->state == PN_OBJ) {
+        Range r = object_range(ed, w, b, pn->obj_inner, key, 1);
+        pend_reset(ed);
+        if (r.valid) visual_set_object(ed, r);
+        return;
+    }
+
+    if (key == K_ESC || key == K_CTRLL('c')) {
+        visual_exit(ed);
+        return;
+    }
+    if (key == 'v') {
+        if (ed->mode == MODE_VISUAL) visual_exit(ed);
+        else ed->mode = MODE_VISUAL;
+        return;
+    }
+    if (key == 'V') {
+        if (ed->mode == MODE_VLINE) visual_exit(ed);
+        else ed->mode = MODE_VLINE;
+        return;
+    }
+    if (key == 'o') {
+        int ty = ed->anchor_y, tx = ed->anchor_x;
+        ed->anchor_y = w->cy;
+        ed->anchor_x = w->cx;
+        w->cy = ty;
+        w->cx = tx;
+        win_clamp_normal(w, b);
+        return;
+    }
+    if (key >= '1' && key <= '9') {
+        pn->count = pn->count * 10 + (key - '0');
+        return;
+    }
+    if (key == '0' && pn->count > 0) {
+        pn->count = pn->count * 10;
+        return;
+    }
+    if (key == 'i' || key == 'a') {
+        pn->state = PN_OBJ;
+        pn->obj_inner = (key == 'i');
+        return;
+    }
+    if (key == '"') {
+        pn->state = PN_REG;
+        return;
+    }
+    if (key == ':') {
+        ed->mode = MODE_COMMAND;
+        cvi_snprintf(ed->cmdline, MAX_CMD, "'<,'>");
+        ed->cmdlen = (int)strlen(ed->cmdline);
+        pend_reset(ed);
+        return;
+    }
+    /* operators */
+    if (key == 'd' || key == 'x' || key == 'c' || key == 'y' || key == 's') {
+        Range r = visual_range(ed);
+        int op = key == 'x' || key == 's' ? 'd' : key;
+        char reg = pn->reg;
+        ed->mode = MODE_NORMAL;
+        pend_reset(ed);
+        ed_apply_op_range(ed, op, r, reg);
+        if (key == 's' || key == 'c') ed->mode = MODE_INSERT;
+        if (ed->mode == MODE_NORMAL) {
+            win_clamp_normal(w, b);
+            w->want_x = w->cx;
+        }
+        return;
+    }
+    if (key == '>' || key == '<') {
+        Range r = visual_range(ed);
+        ed->mode = MODE_NORMAL;
+        pend_reset(ed);
+        ed_apply_op_range(ed, key, r, 0);
+        return;
+    }
+    if (key == 'J') {
+        Range r = visual_range(ed);
+        ed_begin_change(ed);
+        ed_join_lines(ed, b, r.sy, r.ey - r.sy + 1);
+        w->cy = r.sy;
+        w->cx = 0;
+        visual_exit(ed);
+        return;
+    }
+    if (key == 'p' || key == 'P') {
+        char reg = pn->reg != 0 ? pn->reg : '"';
+        Reg *rg = ed_reg_get(ed, reg);
+        if (rg->text == NULL || rg->len == 0) {
+            ed_err(ed, "E353: Nothing in register");
+            visual_exit(ed);
+            return;
+        }
+        BStr kept;
+        bstr_init(&kept);
+        bstr_addn(&kept, rg->text, rg->len);
+        int kept_linewise = rg->linewise;
+        Range r = visual_range(ed);
+        ed->mode = MODE_NORMAL;
+        pend_reset(ed);
+        ed_begin_change(ed);
+        buf_delete_range(b, r.sy, r.sx, r.ey, r.ex, r.linewise);
+        w->cy = r.sy;
+        w->cx = r.sx;
+        win_clamp(w, b);
+        ed_reg_set(ed, 0, bstr_c(&kept), kept.len, kept_linewise);
+        ed_paste(ed, 1, 1);
+        bstr_free(&kept);
+        win_clamp_normal(w, b);
+        w->want_x = w->cx;
+        return;
+    }
+    if (key == '~' || key == 'u' || key == 'U') {
+        Range r = visual_range(ed);
+        ed_begin_change(ed);
+        int y0 = r.sy, y1 = r.ey;
+        if (r.linewise) {
+            y1 = r.ey;
+        }
+        for (int y = y0; y <= y1 && y < b->nlines; y++) {
+            Line *l = &b->lines[y];
+            int a = (y == r.sy && !r.linewise) ? r.sx : 0;
+            int e = (y == r.ey && !r.linewise) ? r.ex : l->len;
+            for (int x = a; x < e && x < l->len; x++) {
+                unsigned char c = (unsigned char)l->t[x];
+                if (key == '~') {
+                    if (islower(c)) l->t[x] = (char)toupper(c);
+                    else if (isupper(c)) l->t[x] = (char)tolower(c);
+                } else if (key == 'u') {
+                    l->t[x] = (char)tolower(c);
+                } else {
+                    l->t[x] = (char)toupper(c);
+                }
+            }
+        }
+        b->version++;
+        visual_exit(ed);
+        return;
+    }
+    /* motions extend the selection */
+    Motion m = motion_invalid();
+    int count = pn->count > 0 ? pn->count : 1;
+    switch (key) {
+        case 'h': case K_LEFT: m = m_left(w, b, count); break;
+        case 'l': case K_RIGHT: m = m_right(w, b, count); break;
+        case 'j': case K_DOWN: m = m_vert(w, b, count, 1); break;
+        case 'k': case K_UP: m = m_vert(w, b, count, -1); break;
+        case 'w': m = m_word(w, b, count, 1, 0, 0); break;
+        case 'W': m = m_word(w, b, count, 1, 1, 0); break;
+        case 'b': m = m_word(w, b, count, -1, 0, 0); break;
+        case 'B': m = m_word(w, b, count, -1, 1, 0); break;
+        case 'e': m = m_word_end(w, b, count, 0); break;
+        case 'E': m = m_word_end(w, b, count, 1); break;
+        case '0': m = motion_make(w->cy, 0); break;
+        case '^': m = motion_make(w->cy, first_nonblank(b, w->cy)); break;
+        case '$': m = motion_make(w->cy, b->lines[w->cy].len > 0 ? b->lines[w->cy].len - 1 : 0); break;
+        case 'G': m = motion_make(count > 1 || pn->count > 0 ? cvi_clamp(count - 1, 0, b->nlines - 1) : b->nlines - 1, 0); m.linewise = 1; break;
+        case 'g': pn->state = PN_G; return;
+        case '%': m = m_percent(w, b, count); break;
+        case '{': m = m_paragraph(w, b, count, -1); break;
+        case '}': m = m_paragraph(w, b, count, 1); break;
+        case 'f': case 'F': case 't': case 'T':
+            pn->state = PN_FIND;
+            pn->find_cmd = key;
+            if (pn->count == 0) pn->count = 1;
+            return;
+        case ';': if (ed->last_find_cmd) { m = m_find(w, b, count, ed->last_find_cmd, ed->last_find_char); } break;
+        case ',': if (ed->last_find_cmd) { int inv = ed->last_find_cmd == 'f' ? 'F' : ed->last_find_cmd == 'F' ? 'f' : ed->last_find_cmd == 't' ? 'T' : 't'; m = m_find(w, b, count, inv, ed->last_find_char); } break;
+        default: break;
+    }
+    pend_reset(ed);
+    if (m.valid) {
+        w->cy = m.cy;
+        w->cx = m.cx;
+        win_clamp_normal(w, b);
+        w->want_x = w->cx;
+    }
+    (void)pn;
+}
+
+/* -------------------------------------------------------------- ex commands */
+
+static int buffer_find_by_path(Editor *ed, const char *path) {
+    for (int i = 0; i < ed->nbuf; i++) {
+        if (ed->bufs[i].named && strcmp(ed->bufs[i].path, path) == 0) return i;
+    }
+    return -1;
+}
+
+static int ed_open_buffer(Editor *ed, const char *path, int announce) {
+    if (path != NULL && path[0] != '\0') {
+        int existing = buffer_find_by_path(ed, path);
+        if (existing >= 0) return existing;
+    }
+    if (ed->nbuf >= MAX_BUF) {
+        ed_err(ed, "E36: Not enough room for another buffer");
+        return -1;
+    }
+    int bi = ed->nbuf;
+    buf_init(&ed->bufs[bi]);
+    ed->nbuf++;
+    Buffer *b = &ed->bufs[bi];
+    if (path != NULL && path[0] != '\0') {
+        int rc = buf_load_file(b, path);
+        buf_set_path(b, path);
+        b->syntax = syn_detect(path);
+        if (rc != 0) {
+            b->modified = 0;
+            if (announce) {
+                cvi_snprintf(ed->msg, MAX_MSG, "\"%s\" [New File]", path);
+                ed->msg_err = 0;
+            }
+        } else {
+            if (announce) {
+                cvi_snprintf(ed->msg, MAX_MSG, "\"%s\" %dL, %d bytes", path, b->nlines, b->nlines);
+                ed->msg_err = 0;
+            }
+        }
+    }
+    return bi;
+}
+
+static void ed_switch_buffer(Editor *ed, int bi) {
+    Win *w = cur_win(ed);
+    if (bi < 0 || bi >= ed->nbuf) return;
+    w->buf = bi;
+    w->top = 0;
+    w->left = 0;
+    win_clamp_normal(w, win_buf(ed, w));
+    w->want_x = w->cx;
+}
+
+static int ed_split(Editor *ed, int vertical, const char *path) {
+    if (win_count(ed) >= MAX_WIN) {
+        ed_err(ed, "E36: Too many windows");
+        return 0;
+    }
+    int curidx = cur_win_index(ed);
+    Win *oldw = &ed->wins[curidx];
+    int newindex = -1;
+    for (int i = 0; i < MAX_WIN; i++) {
+        if (!ed->wins[i].used) {
+            newindex = i;
+            break;
+        }
+    }
+    if (newindex < 0) return 0;
+    int leaf = layout_find_leaf(ed, curidx);
+    if (leaf < 0) return 0;
+    int na = node_alloc(ed);
+    int nb = node_alloc(ed);
+    if (na < 0 || nb < 0) {
+        if (na >= 0) ed->nodes[na].used = 0;
+        if (nb >= 0) ed->nodes[nb].used = 0;
+        ed_err(ed, "E36: Layout is full");
+        return 0;
+    }
+    Win *nw = &ed->wins[newindex];
+    memset(nw, 0, sizeof(Win));
+    nw->used = 1;
+    nw->buf = oldw->buf;
+    nw->cy = oldw->cy;
+    nw->cx = oldw->cx;
+    nw->top = oldw->top;
+    nw->left = oldw->left;
+    nw->want_x = oldw->want_x;
+    ed->nodes[na].kind = 0;
+    ed->nodes[na].win = curidx;
+    ed->nodes[na].parent = leaf;
+    ed->nodes[nb].kind = 0;
+    ed->nodes[nb].win = newindex;
+    ed->nodes[nb].parent = leaf;
+    ed->nodes[leaf].kind = vertical ? 2 : 1;
+    ed->nodes[leaf].a = na;
+    ed->nodes[leaf].b = nb;
+    ed->nodes[leaf].win = -1;
+    ed->nodes[leaf].ratio = 500;
+    /* New pane becomes the active window. */
+    ed->active = newindex;
+    if (path != NULL && path[0] != '\0') {
+        int bi = ed_open_buffer(ed, path, 1);
+        if (bi >= 0) {
+            nw = &ed->wins[newindex];
+            nw->buf = bi;
+            nw->cy = 0;
+            nw->cx = 0;
+            nw->top = 0;
+            nw->left = 0;
+            nw->want_x = 0;
+            nw->used = 1;
+        }
+    }
+    layout_apply(ed);
+    return 1;
+}
+
+static void ed_close_or_quit(Editor *ed, int force) {
+    Win *w = cur_win(ed);
+    Buffer *b = cur_buf(ed);
+    if (win_count(ed) > 1) {
+        int wi = cur_win_index(ed);
+        win_close(ed, wi);
+        Win *nw = cur_win(ed);
+        win_clamp_normal(nw, win_buf(ed, nw));
+        return;
+    }
+    if (b->modified && !force) {
+        ed_err(ed, "E37: No write since last change (add ! to override)");
+        return;
+    }
+    ed->quit = 1;
+    ed->exit_code = 0;
+}
+
+static int ed_save_buffer(Editor *ed, Buffer *b, const char *to_path, int force, int quiet) {
+    const char *path = to_path != NULL && to_path[0] != '\0' ? to_path : (b->named ? b->path : NULL);
+    if (path == NULL) {
+        ed_err(ed, "E32: No file name");
+        return 0;
+    }
+    if (!force && to_path == NULL) {
+        /* Overwriting an existing file that this buffer did not load is fine for :w;
+         * only :e needs force. */
+    }
+    int rc = buf_write_file(b, path);
+    if (rc != 0) {
+        cvi_snprintf(ed->msg, MAX_MSG, "E212: Can't open file for writing: %s", path);
+        ed->msg_err = 1;
+        return 0;
+    }
+    if (to_path != NULL && to_path[0] != '\0') {
+        int existing = buffer_find_by_path(ed, to_path);
+        if (existing < 0 || &ed->bufs[existing] == b) {
+            buf_set_path(b, to_path);
+            b->syntax = syn_detect(to_path);
+        }
+    }
+    b->modified = 0;
+    if (!quiet) {
+        cvi_snprintf(ed->msg, MAX_MSG, "\"%s\" %dL, %d bytes written", path, b->nlines, b->nlines);
+        ed->msg_err = 0;
+    }
+    return 1;
+}
+
+/* Apply a :substitute over a line range [y1, y2]. */
+static int ed_substitute(Editor *ed, int y1, int y2, const char *pat, const char *repl, int flags_global, int flags_icase, int *count_out) {
+    Buffer *b = cur_buf(ed);
+    ReProg re;
+    if (!re_compile(&re, pat, flags_icase || ed->opt_icase)) {
+        ed_err(ed, "E486: invalid pattern");
+        return 0;
+    }
+    if (y1 < 0) y1 = 0;
+    if (y2 >= b->nlines) y2 = b->nlines - 1;
+    ed_begin_change(ed);
+    int total = 0;
+    for (int y = y1; y <= y2 && y < b->nlines; y++) {
+        BStr out;
+        bstr_init(&out);
+        const Line *l = &b->lines[y];
+        const char *s = line_str(l);
+        int pos = 0;
+        int line_hits = 0;
+        int changed = 0;
+        while (pos <= l->len) {
+            int ms = 0, me = 0;
+            if (!re_search_line(&re, s, l->len, pos, &ms, &me)) break;
+            if (me == ms) {
+                if (ms >= l->len) break;
+                bstr_addn(&out, s + pos, ms - pos + 1);
+                pos = ms + 1;
+                continue;
+            }
+            bstr_addn(&out, s + pos, ms - pos);
+            /* expand replacement */
+            for (int k = 0; repl[k] != '\0'; k++) {
+                char rc = repl[k];
+                if (rc == '&') {
+                    bstr_addn(&out, s + ms, me - ms);
+                } else if (rc == '\\' && repl[k + 1] != '\0') {
+                    char nc = repl[k + 1];
+                    if (nc == 'n' || nc == 'r') bstr_addc(&out, '\n');
+                    else if (nc == 't') bstr_addc(&out, '\t');
+                    else bstr_addc(&out, nc);
+                    k++;
+                } else {
+                    bstr_addc(&out, rc);
+                }
+            }
+            pos = me;
+            line_hits++;
+            total++;
+            changed = 1;
+            if (!flags_global) break;
+        }
+        if (changed) {
+            if (pos < l->len) bstr_addn(&out, s + pos, l->len - pos);
+            /* line edits may contain newlines: rebuild via buf_insert on a cleared line */
+            Line *ln = &b->lines[y];
+            line_set(ln, "", 0);
+            line_insert(ln, 0, bstr_c(&out), out.len);
+        }
+        bstr_free(&out);
+        (void)line_hits;
+    }
+    if (total == 0) {
+        /* Undo the empty snapshot we pushed? Keep undo clean by leaving it. */
+        ed_err(ed, "E486: Pattern not found");
+        if (count_out != NULL) *count_out = 0;
+        return 0;
+    }
+    if (count_out != NULL) *count_out = total;
+    return 1;
+}
+
+/* Parse a :s command body. Returns 1 if parsed. */
+static int parse_substitute(Editor *ed, const char *args, char *pat, char *repl, int *flags_global, int *flags_icase) {
+    const char *p = args;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p == '\0') {
+        /* repeat last substitute */
+        if (ed->last_subpat[0] == '\0') return 0;
+        cvi_snprintf(pat, MAX_PAT, "%s", ed->last_subpat);
+        cvi_snprintf(repl, MAX_REPL, "%s", ed->last_subrepl);
+        *flags_global = strchr(ed->last_subflags, 'g') != NULL;
+        *flags_icase = strchr(ed->last_subflags, 'i') != NULL;
+        return 1;
+    }
+    char delim = *p;
+    if (isalnum((unsigned char)delim) || delim == '\\' || delim == '"' || delim == '|' || delim == ' ') return 0;
+    p++;
+    int pi = 0;
+    while (*p != '\0' && *p != delim) {
+        if (*p == '\\' && p[1] == delim) {
+            if (pi < MAX_PAT - 1) pat[pi++] = delim;
+            p += 2;
+            continue;
+        }
+        if (pi < MAX_PAT - 1) pat[pi++] = *p;
+        p++;
+    }
+    pat[pi] = '\0';
+    if (*p != delim) return 0;
+    p++;
+    int ri = 0;
+    while (*p != '\0' && *p != delim) {
+        if (*p == '\\' && p[1] == delim) {
+            if (ri < MAX_REPL - 1) repl[ri++] = delim;
+            p += 2;
+            continue;
+        }
+        if (ri < MAX_REPL - 1) repl[ri++] = *p;
+        p++;
+    }
+    repl[ri] = '\0';
+    if (*p != delim) return 0;
+    p++;
+    *flags_global = 0;
+    *flags_icase = 0;
+    while (*p != '\0' && *p != ' ' && *p != '\t') {
+        if (*p == 'g') *flags_global = 1;
+        if (*p == 'i') *flags_icase = 1;
+        p++;
+    }
+    return 1;
+}
+
+/* Parse a leading line range. Returns 1 if a range was present. */
+static int parse_range(Editor *ed, const char **pp, int *y1, int *y2) {
+    const char *p = *pp;
+    Buffer *b = cur_buf(ed);
+    Win *w = cur_win(ed);
+    while (*p == ' ') p++;
+    if (strncmp(p, "%", 1) == 0) {
+        *y1 = 0;
+        *y2 = b->nlines - 1;
+        p += 1;
+        *pp = p;
+        return 1;
+    }
+    if (strncmp(p, "'<,'>", 5) == 0) {
+        *y1 = cvi_min(ed->anchor_y, w->cy);
+        *y2 = cvi_max(ed->anchor_y, w->cy);
+        if (*y1 < 0) *y1 = 0;
+        if (*y2 >= b->nlines) *y2 = b->nlines - 1;
+        p += 5;
+        *pp = p;
+        return 1;
+    }
+    int have = 0;
+    int a = 0, c = 0;
+    for (int part = 0; part < 2; part++) {
+        while (*p == ' ') p++;
+        int val = -1;
+        if (*p == '.') {
+            val = w->cy;
+            p++;
+        } else if (*p == '$') {
+            val = b->nlines - 1;
+            p++;
+        } else if (*p >= '0' && *p <= '9') {
+            val = 0;
+            while (*p >= '0' && *p <= '9') {
+                val = val * 10 + (*p - '0');
+                p++;
+            }
+            val -= 1;
+        } else if (*p == '\'' && p[1] >= 'a' && p[1] <= 'z') {
+            Mark *mk = &b->marks[p[1] - 'a'];
+            if (mk->set) val = mk->y;
+            p += 2;
+        } else {
+            break;
+        }
+        if (part == 0) {
+            a = val;
+            c = val;
+            have = 1;
+            if (*p == ',') {
+                p++;
+                continue;
+            }
+            break;
+        } else {
+            c = val;
+            break;
+        }
+    }
+    if (!have) return 0;
+    *y1 = cvi_min(a, c);
+    *y2 = cvi_max(a, c);
+    if (*y1 < 0) *y1 = 0;
+    if (*y2 >= b->nlines) *y2 = b->nlines - 1;
+    *pp = p;
+    return 1;
+}
+
+static void ex_execute_line(Editor *ed, const char *line);
+
+static void ex_set(Editor *ed, const char *args) {
+    const char *p = args;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p == '\0') {
+        cvi_snprintf(ed->msg, MAX_MSG, "number=%d relativenumber=%d tabstop=%d shiftwidth=%d ignorecase=%d hlsearch=%d expandtab=%d",
+                     ed->opt_number, ed->opt_relnum, ed->opt_tabstop, ed->shiftwidth, ed->opt_icase, ed->opt_hlsearch, ed->opt_expandtab);
+        ed->msg_err = 0;
+        return;
+    }
+    while (*p != '\0') {
+        char tok[64];
+        int ti = 0;
+        while (*p == ' ' || *p == '\t') p++;
+        while (*p != '\0' && *p != ' ' && *p != '\t') {
+            if (ti < 63) tok[ti++] = *p;
+            p++;
+        }
+        tok[ti] = '\0';
+        if (ti == 0) break;
+        int val = 1;
+        char name[64];
+        cvi_snprintf(name, sizeof(name), "%s", tok);
+        char *eq = strchr(name, '=');
+        if (eq != NULL) {
+            *eq = '\0';
+            val = atoi(eq + 1);
+        }
+        if (strcmp(name, "number") == 0 || strcmp(name, "nu") == 0) ed->opt_number = val;
+        else if (strcmp(name, "nonumber") == 0 || strcmp(name, "nonu") == 0) ed->opt_number = 0;
+        else if (strcmp(name, "relativenumber") == 0 || strcmp(name, "rnu") == 0) ed->opt_relnum = val;
+        else if (strcmp(name, "norelativenumber") == 0 || strcmp(name, "nornu") == 0) ed->opt_relnum = 0;
+        else if (strcmp(name, "tabstop") == 0 || strcmp(name, "ts") == 0) {
+            if (val >= 1 && val <= 32) ed->opt_tabstop = val;
+        } else if (strcmp(name, "shiftwidth") == 0 || strcmp(name, "sw") == 0) {
+            if (val >= 1 && val <= 32) ed->shiftwidth = val;
+        } else if (strcmp(name, "ignorecase") == 0 || strcmp(name, "ic") == 0) ed->opt_icase = 1;
+        else if (strcmp(name, "noignorecase") == 0 || strcmp(name, "noic") == 0) ed->opt_icase = 0;
+        else if (strcmp(name, "hlsearch") == 0 || strcmp(name, "hls") == 0) ed->opt_hlsearch = 1;
+        else if (strcmp(name, "nohlsearch") == 0 || strcmp(name, "noh") == 0) {
+            ed->opt_hlsearch = 0;
+            ed->search_hl = 0;
+        } else if (strcmp(name, "expandtab") == 0 || strcmp(name, "et") == 0) ed->opt_expandtab = 1;
+        else if (strcmp(name, "noexpandtab") == 0 || strcmp(name, "noet") == 0) ed->opt_expandtab = 0;
+        else cvi_snprintf(ed->msg, MAX_MSG, "E518: Unknown option: %s", name);
+    }
+}
+
+static void ex_do_search(Editor *ed, const char *pat, int dir) {
+    Win *w = cur_win(ed);
+    Buffer *b = cur_buf(ed);
+    if (pat == NULL || pat[0] == '\0') return;
+    cvi_snprintf(ed->search_pat, MAX_PAT, "%s", pat);
+    ed->search_dir = dir;
+    ed->search_hl = 1;
+    ed->opt_hlsearch = 1;
+    int oy = 0, ox = 0;
+    int found = 0;
+    if (dir > 0) {
+        found = search_forward(b, pat, ed->opt_icase, w->cy, w->cx + 1, &oy, &ox);
+    } else {
+        found = search_backward(b, pat, ed->opt_icase, w->cy, w->cx, &oy, &ox);
+    }
+    if (found) {
+        ed->last_jump_y = w->cy;
+        ed->last_jump_x = w->cx;
+        ed->has_last_jump = 1;
+        w->cy = oy;
+        w->cx = ox;
+        win_clamp_normal(w, b);
+        w->want_x = w->cx;
+        ed->msg[0] = '\0';
+    } else {
+        cvi_snprintf(ed->msg, MAX_MSG, "E486: Pattern not found: %s", pat);
+        ed->msg_err = 1;
+    }
+}
+
+/* Execute an ex command (without leading ':'). */
+static void ex_execute_line(Editor *ed, const char *line) {
+    Win *w = cur_win(ed);
+    Buffer *b = cur_buf(ed);
+    const char *p = line;
+    while (*p == ' ') p++;
+    if (*p == '/' || *p == '?') {
+        int dir = *p == '/' ? 1 : -1;
+        const char *pat = p + 1;
+        if (*pat == '\0') {
+            if (ed->search_pat[0] == '\0') {
+                ed_err(ed, "E35: No previous regular expression");
+                return;
+            }
+            pat = ed->search_pat;
+            char keep[MAX_PAT];
+            cvi_snprintf(keep, MAX_PAT, "%s", pat);
+            ex_do_search(ed, keep, dir);
+            return;
+        }
+        ex_do_search(ed, pat, dir);
+        return;
+    }
+    int y1 = w->cy, y2 = w->cy;
+    int has_range = parse_range(ed, &p, &y1, &y2);
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p == '\0') {
+        if (has_range) {
+            w->cy = cvi_clamp(y1, 0, b->nlines - 1);
+            w->cx = first_nonblank(b, w->cy);
+            win_clamp_normal(w, b);
+            w->want_x = w->cx;
+        }
+        return;
+    }
+    /* bare number: :42 */
+    if (*p >= '0' && *p <= '9') {
+        int n = atoi(p);
+        ed_clear_msg(ed);
+        if (n > 0) {
+            w->cy = cvi_clamp(n - 1, 0, b->nlines - 1);
+            w->cx = first_nonblank(b, w->cy);
+            win_clamp_normal(w, b);
+            w->want_x = w->cx;
+        }
+        return;
+    }
+    ed_clear_msg(ed);
+
+    /* commands that take the rest of the line as argument */
+    if (strncmp(p, "wq", 2) == 0 && (p[2] == '\0' || p[2] == ' ')) {
+        const char *arg = p + 2;
+        while (*arg == ' ') arg++;
+        if (ed_save_buffer(ed, b, *arg != '\0' ? arg : NULL, 1, 0)) {
+            ed_close_or_quit(ed, 1);
+        }
+        return;
+    }
+    if (strncmp(p, "wa", 2) == 0 && (p[2] == '\0' || p[2] == ' ')) {
+        int all_ok = 1;
+        for (int i = 0; i < ed->nbuf; i++) {
+            if (ed->bufs[i].named && ed->bufs[i].modified) {
+                if (!ed_save_buffer(ed, &ed->bufs[i], NULL, 1, 1)) all_ok = 0;
+            }
+        }
+        if (all_ok) ed_msg(ed, "all buffers written");
+        return;
+    }
+    if (strncmp(p, "write", 5) == 0 && (p[5] == '\0' || p[5] == ' ')) p += 5;
+    if (strncmp(p, "w", 1) == 0 && (p[0] == 'w') && (p[1] == '\0' || p[1] == ' ' || p[1] == '!')) {
+        p++;
+        int force = 0;
+        if (*p == '!') {
+            force = 1;
+            p++;
+        }
+        while (*p == ' ') p++;
+        char path[MAX_PATH];
+        cvi_snprintf(path, MAX_PATH, "%s", p);
+        /* strip trailing whitespace */
+        int pl = (int)strlen(path);
+        while (pl > 0 && (path[pl - 1] == ' ' || path[pl - 1] == '\t')) path[--pl] = '\0';
+        if (has_range) {
+            /* :2,4w file writes those lines */
+            BStr tmp;
+            bstr_init(&tmp);
+            buf_extract(b, y1, 0, y2, 0, 1, &tmp);
+            FILE *f = fopen(path[0] != '\0' ? path : (b->named ? b->path : ""), "wb");
+            if (f == NULL) {
+                ed_err(ed, "E212: Can't open file for writing");
+            } else {
+                if (tmp.len > 0) fwrite(bstr_c(&tmp), 1, (size_t)tmp.len, f);
+                fclose(f);
+                cvi_snprintf(ed->msg, MAX_MSG, "\"%s\" %dL written", path, y2 - y1 + 1);
+            }
+            bstr_free(&tmp);
+            return;
+        }
+        ed_save_buffer(ed, b, path, force, 0);
+        return;
+    }
+    if (strcmp(p, "x") == 0 || strcmp(p, "xit") == 0 || strcmp(p, "exit") == 0) {
+        if (b->modified && b->named) {
+            if (!ed_save_buffer(ed, b, NULL, 1, 0)) return;
+        } else if (b->modified && !b->named) {
+            ed_err(ed, "E32: No file name");
+            return;
+        }
+        ed_close_or_quit(ed, 1);
+        return;
+    }
+    if (strncmp(p, "qall", 4) == 0 || strncmp(p, "qa", 2) == 0) {
+        const char *r = p + 1;
+        while (*r == 'a' || *r == 'l') r++;
+        int force = 0;
+        while (*r == ' ' || *r == '!') {
+            if (*r == '!') force = 1;
+            r++;
+        }
+        if (!force) {
+            for (int i = 0; i < ed->nbuf; i++) {
+                if (ed->bufs[i].modified) {
+                    ed_err(ed, "E37: No write since last change (add ! to override)");
+                    return;
+                }
+            }
+        }
+        ed->quit = 1;
+        ed->exit_code = 0;
+        return;
+    }
+    if (strncmp(p, "quit", 4) == 0) p += 4;
+    if (p[0] == 'q' && (p[1] == '\0' || p[1] == '!' || p[1] == 'a')) {
+        int force = 0;
+        p++;
+        if (*p == '!') {
+            force = 1;
+            p++;
+        }
+        while (*p == ' ') p++;
+        if (strncmp(p, "all", 3) == 0) {
+            if (!force) {
+                for (int i = 0; i < ed->nbuf; i++) {
+                    if (ed->bufs[i].modified) {
+                        ed_err(ed, "E37: No write since last change (add ! to override)");
+                        return;
+                    }
+                }
+            }
+            ed->quit = 1;
+            ed->exit_code = 0;
+            return;
+        }
+        ed_close_or_quit(ed, force);
+        return;
+    }
+    if (strncmp(p, "edit", 4) == 0) p += 4;
+    if (p[0] == 'e' && (p[1] == '\0' || p[1] == '!' || p[1] == ' ')) {
+        p++;
+        int force = 0;
+        if (*p == '!') {
+            force = 1;
+            p++;
+        }
+        while (*p == ' ') p++;
+        if (*p == '\0') {
+            /* reload current file */
+            if (!b->named) {
+                ed_err(ed, "E32: No file name");
+                return;
+            }
+            if (b->modified && !force) {
+                ed_err(ed, "E37: No write since last change (add ! to override)");
+                return;
+            }
+            if (buf_load_file(b, b->path) != 0) {
+                ed_err(ed, "E484: Can't open file");
+                return;
+            }
+            b->modified = 0;
+            w->cy = 0;
+            w->cx = 0;
+            cvi_snprintf(ed->msg, MAX_MSG, "\"%s\" %dL", b->path, b->nlines);
+            return;
+        }
+        if (b->modified && !force) {
+            ed_err(ed, "E37: No write since last change (add ! to override)");
+            return;
+        }
+        int bi = ed_open_buffer(ed, p, 1);
+        if (bi >= 0) ed_switch_buffer(ed, bi);
+        return;
+    }
+    if (strncmp(p, "split", 5) == 0 || strncmp(p, "sp", 2) == 0) {
+        const char *arg = strncmp(p, "split", 5) == 0 ? p + 5 : p + 2;
+        while (*arg == ' ') arg++;
+        ed_split(ed, 0, *arg != '\0' ? arg : NULL);
+        return;
+    }
+    if (strncmp(p, "vsplit", 6) == 0 || strncmp(p, "vsp", 3) == 0) {
+        const char *arg = strncmp(p, "vsplit", 6) == 0 ? p + 6 : p + 3;
+        while (*arg == ' ') arg++;
+        ed_split(ed, 1, *arg != '\0' ? arg : NULL);
+        return;
+    }
+    if (strcmp(p, "only") == 0) {
+        while (win_count(ed) > 1) {
+            int wi = -1;
+            for (int i = 0; i < MAX_WIN; i++) {
+                if (ed->wins[i].used && i != cur_win_index(ed)) {
+                    wi = i;
+                    break;
+                }
+            }
+            if (wi < 0) break;
+            win_close(ed, wi);
+        }
+        return;
+    }
+    if (strcmp(p, "close") == 0) {
+        if (win_count(ed) > 1) win_close(ed, cur_win_index(ed));
+        else ed_close_or_quit(ed, 0);
+        return;
+    }
+    if (strncmp(p, "bnext", 5) == 0 || strcmp(p, "bn") == 0 || strcmp(p, "bN") == 0) {
+        if (ed->nbuf <= 1) {
+            ed_err(ed, "E85: No buffers");
+            return;
+        }
+        int cur = cvi_clamp(w->buf, 0, ed->nbuf - 1);
+        int next = strcmp(p, "bN") == 0 ? cur - 1 : cur + 1;
+        if (next < 0) next = ed->nbuf - 1;
+        if (next >= ed->nbuf) next = 0;
+        ed_switch_buffer(ed, next);
+        cvi_snprintf(ed->msg, MAX_MSG, "\"%s\"", ed->bufs[next].named ? ed->bufs[next].path : "[No Name]");
+        return;
+    }
+    if (strncmp(p, "bprev", 5) == 0 || strcmp(p, "bp") == 0) {
+        if (ed->nbuf <= 1) {
+            ed_err(ed, "E85: No buffers");
+            return;
+        }
+        int cur = cvi_clamp(w->buf, 0, ed->nbuf - 1);
+        int prev = cur - 1;
+        if (prev < 0) prev = ed->nbuf - 1;
+        ed_switch_buffer(ed, prev);
+        cvi_snprintf(ed->msg, MAX_MSG, "\"%s\"", ed->bufs[prev].named ? ed->bufs[prev].path : "[No Name]");
+        return;
+    }
+    if (strncmp(p, "bdelete", 7) == 0 || strncmp(p, "bd", 2) == 0) {
+        int cur = cvi_clamp(w->buf, 0, ed->nbuf - 1);
+        if (b->modified) {
+            ed_err(ed, "E89: No write since last change for buffer");
+            return;
+        }
+        if (ed->nbuf <= 1) {
+            buf_free(b);
+            buf_init(b);
+            ed_msg(ed, "buffer deleted");
+            return;
+        }
+        buf_free(&ed->bufs[cur]);
+        for (int i = cur; i + 1 < ed->nbuf; i++) ed->bufs[i] = ed->bufs[i + 1];
+        ed->nbuf--;
+        /* move any window showing a higher buffer index down by one */
+        for (int i = 0; i < MAX_WIN; i++) {
+            if (!ed->wins[i].used) continue;
+            if (ed->wins[i].buf > cur) ed->wins[i].buf--;
+            if (ed->wins[i].buf >= ed->nbuf) ed->wins[i].buf = ed->nbuf - 1;
+        }
+        int nb = cur < ed->nbuf ? cur : ed->nbuf - 1;
+        ed_switch_buffer(ed, nb);
+        return;
+    }
+    if (p[0] == 'b' && (p[1] == ' ' || (p[1] >= '0' && p[1] <= '9'))) {
+        int n = atoi(p + 1);
+        if (n < 1 || n > ed->nbuf) {
+            ed_err(ed, "E86: Buffer does not exist");
+            return;
+        }
+        ed_switch_buffer(ed, n - 1);
+        cvi_snprintf(ed->msg, MAX_MSG, "\"%s\"", ed->bufs[n - 1].named ? ed->bufs[n - 1].path : "[No Name]");
+        return;
+    }
+    if (strcmp(p, "ls") == 0 || strcmp(p, "buffers") == 0 || strcmp(p, "files") == 0) {
+        BStr out;
+        bstr_init(&out);
+        for (int i = 0; i < ed->nbuf; i++) {
+            bstr_addf(&out, "%d%s %s%s ", i + 1, i == w->buf ? "%" : " ",
+                      ed->bufs[i].named ? ed->bufs[i].path : "[No Name]",
+                      ed->bufs[i].modified ? " [+]" : "");
+        }
+        cvi_snprintf(ed->msg, MAX_MSG, "%s", bstr_c(&out));
+        ed->msg_err = 0;
+        bstr_free(&out);
+        return;
+    }
+    if (strcmp(p, "d") == 0 || strcmp(p, "delete") == 0 || strncmp(p, "d ", 2) == 0 || strcmp(p, "dl") == 0) {
+        char reg = 0;
+        const char *arg = p;
+        while (*arg && *arg != ' ') arg++;
+        while (*arg == ' ') arg++;
+        if (*arg >= 'a' && *arg <= 'z') reg = *arg;
+        Range r;
+        r.valid = 1;
+        r.linewise = 1;
+        r.sy = cvi_clamp(y1, 0, b->nlines - 1);
+        r.ey = cvi_clamp(y2, 0, b->nlines - 1);
+        r.sx = 0;
+        r.ex = 0;
+        ed_apply_op_range(ed, 'd', r, reg);
+        return;
+    }
+    if (strncmp(p, "substitute", 10) == 0) p += 10;
+    if (p[0] == 's' && (p[1] == '\0' || p[1] == ' ' || !isalnum((unsigned char)p[1]))) {
+        const char *args = p + 1;
+        char pat[MAX_PAT];
+        char repl[MAX_REPL];
+        int flags_global = 0, flags_icase = 0;
+        pat[0] = '\0';
+        repl[0] = '\0';
+        if (!parse_substitute(ed, args, pat, repl, &flags_global, &flags_icase)) {
+            ed_err(ed, "E471: Argument required");
+            return;
+        }
+        int cnt = 0;
+        int ok = ed_substitute(ed, y1, y2, pat, repl, flags_global, flags_icase, &cnt);
+        if (ok) {
+            cvi_snprintf(ed->last_subpat, MAX_PAT, "%s", pat);
+            cvi_snprintf(ed->last_subrepl, MAX_REPL, "%s", repl);
+            char fl[4];
+            int fi = 0;
+            if (flags_global) fl[fi++] = 'g';
+            if (flags_icase) fl[fi++] = 'i';
+            fl[fi] = '\0';
+            cvi_snprintf(ed->last_subflags, 16, "%s", fl);
+            int lines_hit = cnt > 0 ? cnt : 0;
+            cvi_snprintf(ed->msg, MAX_MSG, "%d substitution%s", lines_hit, lines_hit == 1 ? "" : "s");
+            ed->msg_err = 0;
+            w->cy = cvi_clamp(y1, 0, b->nlines - 1);
+            w->cx = 0;
+            win_clamp_normal(w, b);
+        }
+        return;
+    }
+    if (strncmp(p, "set", 3) == 0) {
+        ex_set(ed, p + 3);
+        return;
+    }
+    if (strcmp(p, "noh") == 0 || strcmp(p, "nohlsearch") == 0) {
+        ed->opt_hlsearch = 0;
+        ed->search_hl = 0;
+        return;
+    }
+    if (strcmp(p, "noh") == 0) return;
+    if (strncmp(p, "normal", 6) == 0 && (p[6] == ' ' || p[6] == '\0')) {
+        const char *keys = p + 6;
+        while (*keys == ' ') keys++;
+        if (*keys == '\0') return;
+        int saved_group = ed->change_group;
+        for (int y = y1; y <= y2 && y < b->nlines; y++) {
+            w->cy = y;
+            w->cx = 0;
+            win_clamp_normal(w, b);
+            BStr k;
+            bstr_init(&k);
+            bstr_adds(&k, keys);
+            /* append ESC to leave insert mode if left open */
+            int pos = 0;
+            while (pos < k.len) {
+                int key = 0;
+                int consumed = keys_decode_next(bstr_c(&k), k.len, &pos, &key);
+                if (consumed <= 0) break;
+                ed_feed_key(ed, key);
+            }
+            if (ed->mode == MODE_INSERT) ed_feed_key(ed, K_ESC);
+            pend_reset(ed);
+            ed->mode = MODE_NORMAL;
+            bstr_free(&k);
+        }
+        ed->change_group = saved_group;
+        return;
+    }
+    if (strncmp(p, "read", 4) == 0 || (p[0] == 'r' && (p[1] == ' '))) {
+        const char *arg = strncmp(p, "read", 4) == 0 ? p + 4 : p + 1;
+        while (*arg == ' ') arg++;
+        if (*arg == '\0') {
+            ed_err(ed, "E471: Argument required");
+            return;
+        }
+        Buffer tmp;
+        buf_init(&tmp);
+        if (buf_load_file(&tmp, arg) != 0) {
+            buf_free(&tmp);
+            cvi_snprintf(ed->msg, MAX_MSG, "E484: Can't open file %s", arg);
+            ed->msg_err = 1;
+            return;
+        }
+        ed_begin_change(ed);
+        int at = y2 + 1;
+        for (int i = 0; i < tmp.nlines; i++) {
+            buf_insert_line_at(b, at + i);
+            line_set(&b->lines[at + i], line_str(&tmp.lines[i]), tmp.lines[i].len);
+        }
+        cvi_snprintf(ed->msg, MAX_MSG, "\"%s\" %d lines read", arg, tmp.nlines);
+        ed->msg_err = 0;
+        buf_free(&tmp);
+        return;
+    }
+    if (strncmp(p, "undo", 4) == 0 || strcmp(p, "u") == 0) {
+        int cy = w->cy, cx = w->cx;
+        if (buf_undo(b, &cy, &cx)) {
+            w->cy = cy;
+            w->cx = cx;
+            win_clamp_normal(w, b);
+            w->want_x = w->cx;
+        } else {
+            ed_err(ed, "Already at oldest change");
+        }
+        return;
+    }
+    if (strncmp(p, "redo", 4) == 0) {
+        int cy = w->cy, cx = w->cx;
+        if (buf_redo(b, &cy, &cx)) {
+            w->cy = cy;
+            w->cx = cx;
+            win_clamp_normal(w, b);
+            w->want_x = w->cx;
+        } else {
+            ed_err(ed, "Already at newest change");
+        }
+        return;
+    }
+    if (strcmp(p, "reg") == 0 || strcmp(p, "registers") == 0) {
+        BStr out;
+        bstr_init(&out);
+        if (ed->regs[0].len > 0) bstr_addf(&out, "\"\" %d chars  ", ed->regs[0].len);
+        for (int i = 1; i < MAX_REG; i++) {
+            if (ed->regs[i].len > 0) bstr_addf(&out, "\"%c\" %d%s  ", 'a' + i - 1, ed->regs[i].len, ed->regs[i].linewise ? "L" : "c");
+        }
+        cvi_snprintf(ed->msg, MAX_MSG, "registers: %s", out.len > 0 ? bstr_c(&out) : "(empty)");
+        ed->msg_err = 0;
+        bstr_free(&out);
+        return;
+    }
+    if (strcmp(p, "marks") == 0) {
+        BStr out;
+        bstr_init(&out);
+        for (int i = 0; i < 26; i++) {
+            if (b->marks[i].set) bstr_addf(&out, "'%c %d:%d  ", 'a' + i, b->marks[i].y + 1, b->marks[i].x + 1);
+        }
+        cvi_snprintf(ed->msg, MAX_MSG, "marks: %s", out.len > 0 ? bstr_c(&out) : "(none)");
+        ed->msg_err = 0;
+        bstr_free(&out);
+        return;
+    }
+    if (strcmp(p, "version") == 0) {
+        cvi_snprintf(ed->msg, MAX_MSG, "cvi %s", CVI_VERSION);
+        return;
+    }
+    if (strcmp(p, "pwd") == 0) {
+        char cwd[MAX_PATH];
+        if (getcwd(cwd, sizeof(cwd)) != NULL) ed_msg(ed, cwd);
+        return;
+    }
+    if (strcmp(p, "help") == 0 || strcmp(p, "h") == 0) {
+        ed_msg(ed, "cvi: run 'cvi --help' for the command and key reference");
+        return;
+    }
+    /* numeric target after a range: :42 handled above; anything else is unknown */
+    {
+        BStr unknown;
+        bstr_init(&unknown);
+        bstr_adds(&unknown, p);
+        cvi_snprintf(ed->msg, MAX_MSG, "E492: Not an editor command: %s", bstr_c(&unknown));
+        ed->msg_err = 1;
+        bstr_free(&unknown);
+    }
+}
+
+/* -------------------------------------------------------- command line mode */
+
+static void command_key(Editor *ed, int key) {
+    if (key == K_ESC || key == K_CTRLL('c')) {
+        ed->mode = MODE_NORMAL;
+        ed->cmdline[0] = '\0';
+        ed->cmdlen = 0;
+        pend_reset(ed);
+        ed_clear_msg(ed);
+        return;
+    }
+    if (key == K_BACKSPACE) {
+        if (ed->cmdlen > 0) {
+            ed->cmdlen--;
+            ed->cmdline[ed->cmdlen] = '\0';
+        }
+        if (ed->cmdlen == 0) {
+            ed->mode = MODE_NORMAL;
+        }
+        return;
+    }
+    if (key == K_CTRLL('u')) {
+        ed->cmdlen = 0;
+        ed->cmdline[0] = '\0';
+        return;
+    }
+    if (key == K_ENTER) {
+        char line[MAX_CMD];
+        cvi_snprintf(line, MAX_CMD, "%s", ed->cmdline);
+        ed->cmdline[0] = '\0';
+        ed->cmdlen = 0;
+        ed->mode = MODE_NORMAL;
+        pend_reset(ed);
+        ex_execute_line(ed, line);
+        return;
+    }
+    if (key >= 32 && key < 0x110000) {
+        char tmp[8];
+        int n = key < 256 ? (tmp[0] = (char)key, 1) : utf8_encode_pub(key, tmp);
+        if (ed->cmdlen + n < MAX_CMD - 1) {
+            memcpy(ed->cmdline + ed->cmdlen, tmp, (size_t)n);
+            ed->cmdlen += n;
+            ed->cmdline[ed->cmdlen] = '\0';
+        }
+    }
+}
+
+/* ------------------------------------------------------------ motion result */
+
+static void ed_apply_motion(Editor *ed, Motion m, int total_count) {
+    Win *w = cur_win(ed);
+    Buffer *b = cur_buf(ed);
+    Pending *pn = &ed->pend;
+    if (!m.valid) {
+        pend_reset(ed);
+        return;
+    }
+    if (pn->op == 0) {
+        if (m.jump) {
+            ed->last_jump_y = w->cy;
+            ed->last_jump_x = w->cx;
+            ed->has_last_jump = 1;
+        }
+        w->cy = m.cy;
+        w->cx = m.cx;
+        win_clamp_normal(w, b);
+        if (!ed->suppress_want) w->want_x = w->cx;
+        pend_reset(ed);
+        return;
+    }
+    int op = pn->op;
+    Range r = range_from_motion(w, b, m, op == 'c');
+    pend_reset(ed);
+    ed_apply_op_range(ed, op, r, 0);
+    (void)total_count;
+}
+
+static void ed_line_op(Editor *ed, int op, int count) {
+    Win *w = cur_win(ed);
+    Buffer *b = cur_buf(ed);
+    Range r;
+    r.valid = 1;
+    r.linewise = 1;
+    r.sy = w->cy;
+    r.ey = cvi_min(b->nlines - 1, w->cy + count - 1);
+    r.sx = 0;
+    r.ex = 0;
+    char reg = ed->pend.reg;
+    pend_reset(ed);
+    ed_apply_op_range(ed, op, r, reg);
+}
+
+static void ed_motion_key(Editor *ed, int key, int count) {
+    Win *w = cur_win(ed);
+    Buffer *b = cur_buf(ed);
+    Pending *pn = &ed->pend;
+    Motion m = motion_invalid();
+    int for_change = pn->op == 'c';
+    switch (key) {
+        case 'h': case K_LEFT: m = m_left(w, b, count); break;
+        case 'l': case K_RIGHT: m = m_right(w, b, count); break;
+        case 'j': case K_DOWN: m = m_vert(w, b, count, 1); break;
+        case 'k': case K_UP: m = m_vert(w, b, count, -1); break;
+        case 'w': m = m_word(w, b, count, 1, 0, for_change); break;
+        case 'W': m = m_word(w, b, count, 1, 1, for_change); break;
+        case 'b': m = m_word(w, b, count, -1, 0, 0); break;
+        case 'B': m = m_word(w, b, count, -1, 1, 0); break;
+        case 'e': m = m_word_end(w, b, count, 0); break;
+        case 'E': m = m_word_end(w, b, count, 1); break;
+        case '0': m = motion_make(w->cy, 0); break;
+        case '^': m = motion_make(w->cy, first_nonblank(b, w->cy)); break;
+        case '$': {
+            int y = cvi_min(b->nlines - 1, w->cy + count - 1);
+            int len = b->lines[y].len;
+            m = motion_make(y, len > 0 ? utf8_prev_pub(b->lines[y].t, len) : 0);
+            m.inclusive = 1;
+            m.forward = 1;
+            break;
+        }
+        case '%': m = m_percent(w, b, count); break;
+        case '{': m = m_paragraph(w, b, count, -1); break;
+        case '}': m = m_paragraph(w, b, count, 1); break;
+        case ';':
+            if (ed->last_find_cmd != 0) m = m_find(w, b, count, ed->last_find_cmd, ed->last_find_char);
+            break;
+        case ',':
+            if (ed->last_find_cmd != 0) {
+                int inv = ed->last_find_cmd == 'f' ? 'F' : ed->last_find_cmd == 'F' ? 'f' : ed->last_find_cmd == 't' ? 'T' : 't';
+                m = m_find(w, b, count, inv, ed->last_find_char);
+            }
+            break;
+        case 'n': {
+            if (ed->search_pat[0] == '\0') {
+                ed_err(ed, "E35: No previous regular expression");
+                pend_reset(ed);
+                return;
+            }
+            int oy = 0, ox = 0;
+            int dir = ed->search_dir >= 0 ? 1 : -1;
+            int found = dir > 0 ? search_forward(b, ed->search_pat, ed->opt_icase, w->cy, w->cx + 1, &oy, &ox)
+                                : search_backward(b, ed->search_pat, ed->opt_icase, w->cy, w->cx, &oy, &ox);
+            if (!found) {
+                cvi_snprintf(ed->msg, MAX_MSG, "E486: Pattern not found: %s", ed->search_pat);
+                ed->msg_err = 1;
+                pend_reset(ed);
+                return;
+            }
+            m = motion_make(oy, ox);
+            m.jump = 1;
+            break;
+        }
+        case 'N': {
+            if (ed->search_pat[0] == '\0') {
+                ed_err(ed, "E35: No previous regular expression");
+                pend_reset(ed);
+                return;
+            }
+            int oy = 0, ox = 0;
+            int dir = ed->search_dir >= 0 ? -1 : 1;
+            int found = dir > 0 ? search_forward(b, ed->search_pat, ed->opt_icase, w->cy, w->cx + 1, &oy, &ox)
+                                : search_backward(b, ed->search_pat, ed->opt_icase, w->cy, w->cx, &oy, &ox);
+            if (!found) {
+                cvi_snprintf(ed->msg, MAX_MSG, "E486: Pattern not found: %s", ed->search_pat);
+                ed->msg_err = 1;
+                pend_reset(ed);
+                return;
+            }
+            m = motion_make(oy, ox);
+            m.jump = 1;
+            break;
+        }
+        default:
+            m = motion_invalid();
+            break;
+    }
+    (void)for_change;
+    int total = pn->count > 0 ? pn->count : 1;
+    (void)total;
+    ed_apply_motion(ed, m, count);
+}
+
+/* --------------------------------------------------------- normal mode keys */
+
+static void ed_start_insert(Editor *ed, int y, int x) {
+    Win *w = cur_win(ed);
+    Buffer *b = cur_buf(ed);
+    w->cy = cvi_clamp(y, 0, b->nlines - 1);
+    w->cx = cvi_clamp(x, 0, b->lines[w->cy].len);
+    ed->mode = MODE_INSERT;
+}
+
+static void normal_key(Editor *ed, int key) {
+    Win *w = cur_win(ed);
+    Buffer *b = cur_buf(ed);
+    Pending *pn = &ed->pend;
+
+    /* --- pending sub-states ------------------------------------------- */
+    if (pn->state == PN_REG) {
+        if ((key >= 'a' && key <= 'z') || (key >= 'A' && key <= 'Z') || key == '_' || key == '"') {
+            pn->reg = (char)key;
+            pn->state = PN_NONE;
+        } else if (key == K_ESC) {
+            pend_reset(ed);
+        } else {
+            pend_reset(ed);
+        }
+        return;
+    }
+    if (pn->state == PN_FIND) {
+        if (key < 256 && key >= 32) {
+            ed->last_find_cmd = pn->find_cmd;
+            ed->last_find_char = key;
+            int count = pn->count > 0 ? pn->count : 1;
+            Motion m = m_find(w, b, count, pn->find_cmd, key);
+            pend_reset(ed);
+            ed_apply_motion(ed, m, count);
+        } else {
+            pend_reset(ed);
+        }
+        return;
+    }
+    if (pn->state == PN_G) {
+        if (key == 'g') {
+            int count = pn->count;
+            int ty = count > 0 ? count - 1 : 0;
+            ty = cvi_clamp(ty, 0, b->nlines - 1);
+            Motion m = motion_make(ty, first_nonblank(b, ty));
+            m.linewise = 1;
+            m.jump = 1;
+            pend_reset(ed);
+            ed_apply_motion(ed, m, count);
+        } else if (key == '_') {
+            int y = cvi_min(b->nlines - 1, w->cy + (pn->count > 0 ? pn->count - 1 : 0));
+            int x = 0;
+            const Line *l = &b->lines[y];
+            if (l->len > 0) {
+                x = l->len - 1;
+                while (x > 0 && (l->t[x] == ' ' || l->t[x] == '\t')) x--;
+            }
+            Motion m = motion_make(y, x);
+            m.inclusive = 1;
+            pend_reset(ed);
+            ed_apply_motion(ed, m, 0);
+        } else if (key == 'e' || key == 'E') {
+            int count = pn->count > 0 ? pn->count : 1;
+            Motion m = m_word_end(w, b, count, key == 'E');
+            /* ge: end of previous word */
+            int y = w->cy, x = w->cx;
+            for (int k = 0; k < count; k++) {
+                pos_prev(b, &y, &x);
+                while (pos_class(b, y, x, key == 'E') == 0) {
+                    if (!pos_prev(b, &y, &x)) break;
+                }
+                int cls = pos_class(b, y, x, key == 'E');
+                while (cls != 0) {
+                    int ty = y, tx = x;
+                    if (!pos_prev(b, &ty, &tx)) break;
+                    if (pos_class(b, ty, tx, key == 'E') != cls) break;
+                    y = ty;
+                    x = tx;
+                }
+            }
+            m = motion_make(y, x);
+            m.inclusive = 1;
+            pend_reset(ed);
+            ed_apply_motion(ed, m, count);
+        } else {
+            pend_reset(ed);
+        }
+        return;
+    }
+    if (pn->state == PN_OBJ) {
+        int inner = pn->obj_inner;
+        Range r = object_range(ed, w, b, inner, key, 1);
+        int op = pn->op;
+        pend_reset(ed);
+        if (!r.valid) return;
+        if (op == 0) return;
+        ed_apply_op_range(ed, op, r, 0);
+        return;
+    }
+    if (pn->state == PN_MARKJMP) {
+        if (key == '`' || key == '\'') {
+            if (ed->has_last_jump) {
+                w->cy = cvi_clamp(ed->last_jump_y, 0, b->nlines - 1);
+                w->cx = (key == '\'') ? first_nonblank(b, w->cy) : cvi_clamp(ed->last_jump_x, 0, b->lines[w->cy].len);
+                win_clamp_normal(w, b);
+                w->want_x = w->cx;
+            }
+            pend_reset(ed);
+            return;
+        }
+        if (key >= 'a' && key <= 'z') {
+            Mark *mk = &b->marks[key - 'a'];
+            if (mk->set) {
+                if (mk->y >= 0 && mk->y < b->nlines) {
+                    ed->last_jump_y = w->cy;
+                    ed->last_jump_x = w->cx;
+                    ed->has_last_jump = 1;
+                    w->cy = mk->y;
+                    w->cx = key == '\'' || pn->find_char == '\'' ? first_nonblank(b, mk->y) : mk->x;
+                    win_clamp_normal(w, b);
+                    w->want_x = w->cx;
+                }
+            } else {
+                ed_err(ed, "E20: Mark not set");
+            }
+            pend_reset(ed);
+            return;
+        }
+        pend_reset(ed);
+        return;
+    }
+    if (pn->state == PN_MARKSET) {
+        if (key >= 'a' && key <= 'z') {
+            b->marks[key - 'a'].y = w->cy;
+            b->marks[key - 'a'].x = w->cx;
+            b->marks[key - 'a'].set = 1;
+        }
+        pend_reset(ed);
+        return;
+    }
+    if (pn->state == PN_REPLACE) {
+        if (key < 256 || key >= 0x1001) {
+            int count = pn->count > 0 ? pn->count : 1;
+            pend_reset(ed);
+            if (key < 0x1000 || key >= 0x110000) ed_replace_char(ed, key, count);
+            return;
+        }
+        pend_reset(ed);
+        return;
+    }
+    if (pn->state == PN_MACROREC) {
+        if (key >= 'a' && key <= 'z') {
+            ed->rec_reg = key - 'a';
+            bstr_clear(&ed->rec_keys);
+            cvi_snprintf(ed->msg, MAX_MSG, "recording @%c", key);
+            ed->msg_err = 0;
+        }
+        pend_reset(ed);
+        return;
+    }
+    if (pn->state == PN_MACROPLAY) {
+        if (key >= 'a' && key <= 'z') {
+            pend_reset(ed);
+            ed_play_macro(ed, key);
+            return;
+        }
+        if (key == '@') {
+            pend_reset(ed);
+            if (ed->last_macro >= 0) ed_play_macro(ed, (char)('a' + ed->last_macro));
+            return;
+        }
+        pend_reset(ed);
+        return;
+    }
+    if (pn->state == PN_Z) {
+        if (pn->find_char == 'Z') {
+            /* ZZ / ZQ */
+            if (key == 'Z') {
+                pend_reset(ed);
+                if (ed_save_buffer(ed, b, NULL, 1, 0)) ed_close_or_quit(ed, 1);
+                return;
+            }
+            if (key == 'Q') {
+                pend_reset(ed);
+                ed_close_or_quit(ed, 1);
+                return;
+            }
+            pend_reset(ed);
+            return;
+        }
+        if (key == 't' || key == '\r' || key == 'h') {
+            w->top = w->cy;
+        } else if (key == 'z' || key == '.') {
+            int ch = w->h - 1;
+            if (ch < 1) ch = 1;
+            w->top = w->cy - ch / 2;
+            if (w->top < 0) w->top = 0;
+        } else if (key == 'b') {
+            int ch = w->h - 1;
+            if (ch < 1) ch = 1;
+            w->top = w->cy - ch + 1;
+            if (w->top < 0) w->top = 0;
+        }
+        pend_reset(ed);
+        return;
+    }
+    if (pn->state == PN_WIN) {
+        pend_reset(ed);
+        int cur = cur_win_index(ed);
+        if (key == 'w' || key == K_CTRLL('w')) {
+            for (int step = 1; step <= MAX_WIN; step++) {
+                int ni = (cur + step) % MAX_WIN;
+                if (ed->wins[ni].used) {
+                    ed->active = ni;
+                    break;
+                }
+            }
+            return;
+        }
+        if (key == 'h' || key == 'k' || key == 'j' || key == 'l') {
+            Win *cw = &ed->wins[cur];
+            int ccx = cw->x + cw->w / 2;
+            int ccy = cw->y + cw->h / 2;
+            int best = -1;
+            int bestd = 0;
+            for (int i = 0; i < MAX_WIN; i++) {
+                if (!ed->wins[i].used || i == cur) continue;
+                Win *ow = &ed->wins[i];
+                if ((key == 'h' || key == 'l') && ow->y != cw->y) {
+                    if (!(ow->y <= cw->y && ow->y + ow->h >= cw->y + cw->h)) continue;
+                }
+                if ((key == 'j' || key == 'k') && ow->x != cw->x) {
+                    if (!(ow->x <= cw->x && ow->x + ow->w >= cw->x + cw->w)) continue;
+                }
+                int ocx = ow->x + ow->w / 2;
+                int ocy = ow->y + ow->h / 2;
+                int ok = 0;
+                int d = 0;
+                if (key == 'h' && ocx < ccx) { ok = 1; d = ccx - ocx; }
+                if (key == 'l' && ocx > ccx) { ok = 1; d = ocx - ccx; }
+                if (key == 'k' && ocy < ccy) { ok = 1; d = ccy - ocy; }
+                if (key == 'j' && ocy > ccy) { ok = 1; d = ocy - ccy; }
+                if (ok && (best < 0 || d < bestd)) {
+                    best = i;
+                    bestd = d;
+                }
+            }
+            if (best >= 0) ed->active = best;
+            return;
+        }
+        if (key == 'c' || key == 'q') {
+            ed_close_or_quit(ed, 0);
+            return;
+        }
+        if (key == 'o') {
+            ex_execute_line(ed, "only");
+            return;
+        }
+        if (key == 's') {
+            ex_execute_line(ed, "split");
+            return;
+        }
+        if (key == 'v') {
+            ex_execute_line(ed, "vsplit");
+            return;
+        }
+        return;
+    }
+
+    /* --- counts -------------------------------------------------------- */
+    if (key >= '1' && key <= '9') {
+        pn->count = pn->count * 10 + (key - '0');
+        return;
+    }
+    if (key == '0' && pn->count > 0) {
+        pn->count = pn->count * 10;
+        return;
+    }
+
+    int count = pn->count > 0 ? pn->count : 1;
+
+    /* --- if an operator is pending, this key is its motion or doubled op */
+    if (pn->op != 0) {
+        int op = pn->op;
+        if (key == op && (op == 'd' || op == 'c' || op == 'y')) {
+            int n = pn->op_count > 0 ? pn->op_count : 1;
+            n = n * (pn->count > 0 ? pn->count : 1);
+            ed_line_op(ed, op, n);
+            return;
+        }
+        if ((key == '>' || key == '<') && pn->op == key) {
+            int n = (pn->op_count > 0 ? pn->op_count : 1) * (pn->count > 0 ? pn->count : 1);
+            ed_line_op(ed, op, n);
+            return;
+        }
+        if (key == 'i' || key == 'a') {
+            pn->state = PN_OBJ;
+            pn->obj_inner = (key == 'i');
+            return;
+        }
+        if (key == 'g') {
+            pn->state = PN_G;
+            return;
+        }
+        if (key == 'f' || key == 'F' || key == 't' || key == 'T') {
+            pn->state = PN_FIND;
+            pn->find_cmd = key;
+            return;
+        }
+        if (key == '`' || key == '\'') {
+            pn->state = PN_MARKJMP;
+            pn->find_char = key;
+            return;
+        }
+        if (key == K_ESC) {
+            pend_reset(ed);
+            return;
+        }
+        ed_motion_key(ed, key, count);
+        return;
+    }
+
+    /* --- plain normal commands ---------------------------------------- */
+    switch (key) {
+        case 'h': case 'j': case 'k': case 'l': case K_LEFT: case K_RIGHT: case K_UP: case K_DOWN:
+        case 'w': case 'W': case 'b': case 'B': case 'e': case 'E':
+        case '0': case '^': case '$': case '%': case '{': case '}': case ';': case ',':
+        case 'n': case 'N':
+            ed_motion_key(ed, key, count);
+            return;
+        case '\'': case '`':
+            pn->state = PN_MARKJMP;
+            pn->find_char = key;
+            return;
+        case 'f': case 'F': case 't': case 'T':
+            pn->state = PN_FIND;
+            pn->find_cmd = key;
+            return;
+        case 'g':
+            pn->state = PN_G;
+            return;
+        case 'G': {
+            int ty = pn->count > 0 ? count - 1 : b->nlines - 1;
+            ty = cvi_clamp(ty, 0, b->nlines - 1);
+            Motion m = motion_make(ty, first_nonblank(b, ty));
+            m.linewise = 1;
+            m.jump = 1;
+            pend_reset(ed);
+            ed_apply_motion(ed, m, count);
+            return;
+        }
+        case '"':
+            pn->state = PN_REG;
+            return;
+        case 'd': case 'c': case 'y':
+            pn->op = key;
+            pn->op_count = pn->count;
+            pn->count = 0;
+            return;
+        case '>': case '<':
+            pn->op = key;
+            pn->op_count = pn->count;
+            pn->count = 0;
+            return;
+        case 'i':
+            w->cx = cvi_clamp(w->cx, 0, b->lines[w->cy].len);
+            ed->mode = MODE_INSERT;
+            pend_reset(ed);
+            return;
+        case 'a': {
+            int len = b->lines[w->cy].len;
+            int nx = w->cx;
+            if (len > 0) nx = utf8_next_pub(b->lines[w->cy].t, len, w->cx);
+            ed_start_insert(ed, w->cy, nx);
+            pend_reset(ed);
+            return;
+        }
+        case 'I':
+            ed_start_insert(ed, w->cy, first_nonblank(b, w->cy));
+            pend_reset(ed);
+            return;
+        case 'A':
+            ed_start_insert(ed, w->cy, b->lines[w->cy].len);
+            pend_reset(ed);
+            return;
+        case 'o': {
+            ed_begin_change(ed);
+            buf_insert_line_at(b, w->cy + 1);
+            ed_start_insert(ed, w->cy + 1, 0);
+            pend_reset(ed);
+            return;
+        }
+        case 'O': {
+            ed_begin_change(ed);
+            buf_insert_line_at(b, w->cy);
+            ed_start_insert(ed, w->cy, 0);
+            pend_reset(ed);
+            return;
+        }
+        case 'x': {
+            if (b->lines[w->cy].len == 0 || w->cx >= b->lines[w->cy].len) {
+                pend_reset(ed);
+                return;
+            }
+            Range r;
+            r.valid = 1;
+            r.sy = w->cy;
+            r.sx = w->cx;
+            r.ey = w->cy;
+            r.ex = w->cx;
+            int target = count;
+            int guard = 0;
+            while (guard < target && (r.ey < b->nlines)) {
+                if (r.ex < b->lines[r.ey].len) r.ex++;
+                else if (r.ey + 1 < b->nlines) {
+                    r.ey++;
+                    r.ex = 0;
+                } else break;
+                guard++;
+            }
+            if (guard > 1 && r.ex == 0 && r.ey > r.sy) {
+                r.ey--;
+                r.ex = b->lines[r.ey].len;
+            }
+            r.linewise = 0;
+            pend_reset(ed);
+            ed_apply_op_range(ed, 'd', r, 0);
+            return;
+        }
+        case 'X': {
+            if (w->cx == 0) {
+                pend_reset(ed);
+                return;
+            }
+            ed->pend.op = 'd';
+            Motion m = m_left(w, b, count);
+            Range r = range_from_motion(w, b, m, 0);
+            pend_reset(ed);
+            ed_apply_op_range(ed, 'd', r, 0);
+            return;
+        }
+        case 'D': {
+            Range r;
+            r.valid = 1;
+            r.sy = w->cy;
+            r.sx = w->cx;
+            r.ey = w->cy;
+            r.ex = b->lines[w->cy].len;
+            r.linewise = 0;
+            pend_reset(ed);
+            ed_apply_op_range(ed, 'd', r, 0);
+            return;
+        }
+        case 'C': {
+            Range r;
+            r.valid = 1;
+            r.sy = w->cy;
+            r.sx = w->cx;
+            r.ey = w->cy;
+            r.ex = b->lines[w->cy].len;
+            r.linewise = 0;
+            pend_reset(ed);
+            ed_apply_op_range(ed, 'c', r, 0);
+            return;
+        }
+        case 's': {
+            if (b->lines[w->cy].len == 0) {
+                ed->mode = MODE_INSERT;
+                pend_reset(ed);
+                return;
+            }
+            Range r;
+            r.valid = 1;
+            r.sy = w->cy;
+            r.sx = w->cx;
+            r.ey = w->cy;
+            r.ex = w->cx;
+            for (int k = 0; k < count; k++) {
+                if (r.ex < b->lines[r.ey].len) range_advance_end(b, &r);
+                else break;
+            }
+            r.linewise = 0;
+            pend_reset(ed);
+            ed_apply_op_range(ed, 'c', r, 0);
+            return;
+        }
+        case 'S': {
+            int n = pn->count > 0 ? count : 1;
+            pend_reset(ed);
+            ed_line_op(ed, 'c', n);
+            return;
+        }
+        case 'Y': {
+            int n = pn->count > 0 ? count : 1;
+            pend_reset(ed);
+            ed_line_op(ed, 'y', n);
+            return;
+        }
+        case 'p':
+            ed_paste(ed, 1, count);
+            pend_reset(ed);
+            return;
+        case 'P':
+            ed_paste(ed, 0, count);
+            pend_reset(ed);
+            return;
+        case 'u': {
+            ed->pend.count = 0;
+            int cy = w->cy, cx = w->cx;
+            if (buf_undo(b, &cy, &cx)) {
+                w->cy = cy;
+                w->cx = cx;
+                win_clamp_normal(w, b);
+                w->want_x = w->cx;
+                ed_clear_msg(ed);
+            } else {
+                ed_err(ed, "Already at oldest change");
+            }
+            pend_reset(ed);
+            ed->cmd_modified = 0;
+            return;
+        }
+        case K_CTRLL('r'): {
+            int cy = w->cy, cx = w->cx;
+            if (buf_redo(b, &cy, &cx)) {
+                w->cy = cy;
+                w->cx = cx;
+                win_clamp_normal(w, b);
+                w->want_x = w->cx;
+                ed_clear_msg(ed);
+            } else {
+                ed_err(ed, "Already at newest change");
+            }
+            pend_reset(ed);
+            ed->cmd_modified = 0;
+            return;
+        }
+        case 'r':
+            pn->state = PN_REPLACE;
+            return;
+        case '~': {
+            Line *l = &b->lines[w->cy];
+            if (l->len == 0) {
+                pend_reset(ed);
+                return;
+            }
+            ed_begin_change(ed);
+            int x = w->cx;
+            for (int k = 0; k < count && x < l->len; k++) {
+                unsigned char c = (unsigned char)l->t[x];
+                if (islower(c)) l->t[x] = (char)toupper(c);
+                else if (isupper(c)) l->t[x] = (char)tolower(c);
+                int nx = utf8_next_pub(l->t, l->len, x);
+                if (nx == x) break;
+                x = nx;
+            }
+            w->cx = x < l->len ? x : (l->len > 0 ? utf8_prev_pub(l->t, l->len) : 0);
+            win_clamp_normal(w, b);
+            w->want_x = w->cx;
+            pend_reset(ed);
+            return;
+        }
+        case 'J': {
+            ed_begin_change(ed);
+            int n = count > 1 ? count : 2;
+            int first = w->cy;
+            int cx_before = b->lines[first].len;
+            ed_join_lines(ed, b, first, n);
+            w->cx = cvi_min(cx_before, b->lines[first].len);
+            win_clamp_normal(w, b);
+            w->want_x = w->cx;
+            pend_reset(ed);
+            return;
+        }
+        case 'v':
+            ed->mode = MODE_VISUAL;
+            ed->anchor_y = w->cy;
+            ed->anchor_x = w->cx;
+            pend_reset(ed);
+            return;
+        case 'V':
+            ed->mode = MODE_VLINE;
+            ed->anchor_y = w->cy;
+            ed->anchor_x = w->cx;
+            pend_reset(ed);
+            return;
+        case ':':
+            ed->mode = MODE_COMMAND;
+            ed->cmdline[0] = '\0';
+            ed->cmdlen = 0;
+            pend_reset(ed);
+            return;
+        case '/':
+            ed->mode = MODE_COMMAND;
+            ed->cmdline[0] = '/';
+            ed->cmdlen = 1;
+            ed->cmdline[1] = '\0';
+            pend_reset(ed);
+            return;
+        case '?':
+            ed->mode = MODE_COMMAND;
+            ed->cmdline[0] = '?';
+            ed->cmdlen = 1;
+            ed->cmdline[1] = '\0';
+            pend_reset(ed);
+            return;
+        case '*': case '#': {
+            /* search for the word under the cursor */
+            const Line *l = &b->lines[w->cy];
+            if (l->t == NULL || l->len == 0) {
+                pend_reset(ed);
+                return;
+            }
+            int sx = w->cx;
+            int cls = cvi_char_class((unsigned char)l->t[sx]);
+            if (cls == 0) {
+                while (sx < l->len && cvi_char_class((unsigned char)l->t[sx]) == 0) sx++;
+                if (sx >= l->len) {
+                    pend_reset(ed);
+                    return;
+                }
+                cls = cvi_char_class((unsigned char)l->t[sx]);
+            }
+            int ex = sx;
+            int ls = sx;
+            while (ls > 0 && cvi_char_class((unsigned char)l->t[ls - 1]) == cls) ls--;
+            while (ex < l->len && cvi_char_class((unsigned char)l->t[ex]) == cls) ex++;
+            char word[MAX_PAT];
+            int wn = ex - ls;
+            if (wn > MAX_PAT - 1) wn = MAX_PAT - 1;
+            memcpy(word, l->t + ls, (size_t)wn);
+            word[wn] = '\0';
+            /* escape regex metacharacters */
+            char esc[MAX_PAT];
+            int ei = 0;
+            for (int k = 0; k < wn && ei < MAX_PAT - 3; k++) {
+                char c = word[k];
+                if (strchr(".[]*+?^$\\", c) != NULL) esc[ei++] = '\\';
+                esc[ei++] = c;
+            }
+            esc[ei] = '\0';
+            ed->search_pat[0] = '\0';
+            cvi_snprintf(ed->search_pat, MAX_PAT, "%s", esc);
+            ed->search_dir = key == '*' ? 1 : -1;
+            ed->search_hl = 1;
+            ed->opt_hlsearch = 1;
+            int oy = 0, ox = 0;
+            int found = 0;
+            if (key == '*') {
+                /* if the cursor is on a word, search from the start of it */
+                found = search_forward(b, esc, ed->opt_icase, w->cy, ls + (ls == w->cx ? 1 : 0), &oy, &ox);
+                if (!found) found = search_forward(b, esc, ed->opt_icase, w->cy, w->cx + 1, &oy, &ox);
+            } else {
+                found = search_backward(b, esc, ed->opt_icase, w->cy, ls, &oy, &ox);
+            }
+            pend_reset(ed);
+            if (found) {
+                ed->last_jump_y = w->cy;
+                ed->last_jump_x = w->cx;
+                ed->has_last_jump = 1;
+                w->cy = oy;
+                w->cx = ox;
+                win_clamp_normal(w, b);
+                w->want_x = w->cx;
+                ed_clear_msg(ed);
+            } else {
+                cvi_snprintf(ed->msg, MAX_MSG, "E486: Pattern not found: %s", esc);
+                ed->msg_err = 1;
+            }
+            return;
+        }
+        case 'm':
+            pn->state = PN_MARKSET;
+            return;
+        case 'q':
+            if (ed->rec_reg >= 0) {
+                int r = ed->rec_reg;
+                ed->rec_reg = -1;
+                if (ed->macros[r].text != NULL) free(ed->macros[r].text);
+                ed->macros[r].text = NULL;
+                ed->macros[r].len = ed->rec_keys.len;
+                if (ed->rec_keys.len > 0) {
+                    CPLUS_NULLABLE char *cp = (CPLUS_NULLABLE char *)malloc((size_t)ed->rec_keys.len);
+                    if (cp != NULL) {
+                        memcpy(cp, bstr_c(&ed->rec_keys), (size_t)ed->rec_keys.len);
+                        ed->macros[r].text = cp;
+                    }
+                }
+                ed->rec_keys.len = 0;
+                ed->msg[0] = '\0';
+                pend_reset(ed);
+                return;
+            }
+            pn->state = PN_MACROREC;
+            return;
+        case '@':
+            pn->state = PN_MACROPLAY;
+            return;
+        case K_CTRLL('w'):
+            pn->state = PN_WIN;
+            return;
+        case 'z':
+            pn->state = PN_Z;
+            return;
+        case 'Z':
+            pn->state = PN_Z;
+            pn->find_char = 'Z';
+            return;
+        case '.':
+            if (ed->dot_valid) {
+                ed_dot_replay(ed);
+            } else {
+                ed_err(ed, "E30: No previous command");
+            }
+            pend_reset(ed);
+            return;
+        case K_CTRLL('g'):
+            cvi_snprintf(ed->msg, MAX_MSG, "\"%s\" %dL, %d bytes  line %d/%d", b->named ? b->path : "[No Name]", b->nlines, b->modified, w->cy + 1, b->nlines);
+            ed->msg_err = 0;
+            pend_reset(ed);
+            return;
+        case K_CTRLL('c'):
+            pend_reset(ed);
+            ed_clear_msg(ed);
+            return;
+        case K_ESC:
+            pend_reset(ed);
+            ed_clear_msg(ed);
+            return;
+        case ' ': {
+            Motion m = m_right(w, b, count);
+            pend_reset(ed);
+            ed_apply_motion(ed, m, count);
+            return;
+        }
+        case K_BACKSPACE: {
+            Motion m = m_left(w, b, count);
+            pend_reset(ed);
+            ed_apply_motion(ed, m, count);
+            return;
+        }
+        case '+': case K_ENTER: {
+            int y = cvi_min(b->nlines - 1, w->cy + count);
+            Motion m = motion_make(y, first_nonblank(b, y));
+            m.linewise = 1;
+            pend_reset(ed);
+            ed_apply_motion(ed, m, count);
+            return;
+        }
+        case '-': {
+            int y = cvi_max(0, w->cy - count);
+            Motion m = motion_make(y, first_nonblank(b, y));
+            m.linewise = 1;
+            pend_reset(ed);
+            ed_apply_motion(ed, m, count);
+            return;
+        }
+        default:
+            pend_reset(ed);
+            return;
+    }
+}
+
+/* ------------------------------------------------- feed key / dot / macro */
+
+static void ed_dot_replay(Editor *ed) {
+    BStr copy;
+    bstr_init(&copy);
+    bstr_addn(&copy, bstr_c(&ed->dot_keys), ed->dot_keys.len);
+    ed->dot_replaying = 1;
+    ed->cmd_recording = 0;
+    int pos = 0;
+    while (pos < copy.len && !ed->quit) {
+        int key = 0;
+        int consumed = keys_decode_next(bstr_c(&copy), copy.len, &pos, &key);
+        if (consumed <= 0) break;
+        ed_feed_key(ed, key);
+    }
+    ed->dot_replaying = 0;
+    bstr_free(&copy);
+}
+
+static void ed_play_macro(Editor *ed, char name) {
+    int idx = name - 'a';
+    if (idx < 0 || idx >= 26) return;
+    if (ed->macros[idx].text == NULL || ed->macros[idx].len == 0) {
+        cvi_snprintf(ed->msg, MAX_MSG, "E748: No such macro %c", name);
+        ed->msg_err = 1;
+        return;
+    }
+    if (ed->macro_play_depth > 16) {
+        ed_err(ed, "E223: recursive macro playback");
+        return;
+    }
+    ed->last_macro = idx;
+    int saved = ed->rec_reg;
+    ed->rec_reg = -1;
+    ed->macro_play_depth++;
+    ed->playing_macro = 1;
+    BStr copy;
+    bstr_init(&copy);
+    bstr_addn(&copy, ed->macros[idx].text, ed->macros[idx].len);
+    int pos = 0;
+    while (pos < copy.len && !ed->quit) {
+        int key = 0;
+        int consumed = keys_decode_next(bstr_c(&copy), copy.len, &pos, &key);
+        if (consumed <= 0) break;
+        ed_feed_key(ed, key);
+    }
+    bstr_free(&copy);
+    ed->macro_play_depth--;
+    ed->playing_macro = ed->macro_play_depth > 0 ? 1 : 0;
+    ed->rec_reg = saved;
+}
+
+static void ed_feed_key(Editor *ed, int key) {
+    if (ed->quit) return;
+    if (ed->mode == MODE_NORMAL && pend_idle(ed) && !ed->change_group && !ed->cmd_recording && !ed->dot_replaying) {
+        ed->cmd_recording = 1;
+        ed->cmd_modified = 0;
+        bstr_clear(&ed->cmd_rec);
+    }
+    if (ed->cmd_recording) keys_encode_key(&ed->cmd_rec, key);
+    if (ed->rec_reg >= 0 && !ed->playing_macro) keys_encode_key(&ed->rec_keys, key);
+
+    switch (ed->mode) {
+        case MODE_NORMAL: normal_key(ed, key); break;
+        case MODE_INSERT: insert_key(ed, key); break;
+        case MODE_VISUAL:
+        case MODE_VLINE: visual_key(ed, key); break;
+        case MODE_COMMAND: command_key(ed, key); break;
+        default: break;
+    }
+
+    if (ed->mode == MODE_NORMAL && pend_idle(ed)) {
+        ed->change_group = 0;
+        if (ed->cmd_recording) {
+            if (ed->cmd_modified && !ed->dot_replaying && ed->cmd_rec.len > 0) {
+                bstr_clear(&ed->dot_keys);
+                bstr_addn(&ed->dot_keys, bstr_c(&ed->cmd_rec), ed->cmd_rec.len);
+                ed->dot_valid = 1;
+            }
+            ed->cmd_recording = 0;
+            bstr_clear(&ed->cmd_rec);
+            ed->cmd_modified = 0;
+        }
+    }
+}
+
+/* ------------------------------------------------------------ lifecycle */
+
+static void ed_init(Editor *ed) {
+    memset(ed, 0, sizeof(*ed));
+    ed->opt_number = 1;
+    ed->opt_relnum = 0;
+    ed->opt_tabstop = 4;
+    ed->opt_icase = 0;
+    ed->opt_hlsearch = 1;
+    ed->opt_expandtab = 0;
+    ed->shiftwidth = 4;
+    ed->search_dir = 1;
+    ed->rec_reg = -1;
+    ed->last_macro = -1;
+    ed->active = 0;
+    ed->scr_w = 80;
+    ed->scr_h = 24;
+    bstr_init(&ed->dot_keys);
+    bstr_init(&ed->cmd_rec);
+    bstr_init(&ed->rec_keys);
+    pend_reset(ed);
+    for (int i = 0; i < MAX_REG; i++) {
+        ed->regs[i].text = NULL;
+        ed->regs[i].len = 0;
+        ed->regs[i].linewise = 0;
+    }
+    for (int i = 0; i < 26; i++) {
+        ed->macros[i].text = NULL;
+        ed->macros[i].len = 0;
+    }
+    ed->wins[0].used = 1;
+    ed->wins[0].buf = 0;
+    ed->wins[0].want_x = 0;
+    layout_reset(ed);
+    ed->nbuf = 0;
+    ed_open_buffer(ed, NULL, 0);
+    layout_apply(ed);
+}
+
+static void ed_free(Editor *ed) {
+    for (int i = 0; i < ed->nbuf; i++) buf_free(&ed->bufs[i]);
+    for (int i = 0; i < MAX_REG; i++) reg_free(&ed->regs[i]);
+    for (int i = 0; i < 26; i++) {
+        if (ed->macros[i].text != NULL) free(ed->macros[i].text);
+        ed->macros[i].text = NULL;
+        ed->macros[i].len = 0;
+    }
+    bstr_free(&ed->dot_keys);
+    bstr_free(&ed->cmd_rec);
+    bstr_free(&ed->rec_keys);
+}
+
+/* Open a file at startup (or as an extra buffer). Returns buffer index. */
+static int ed_open_file(Editor *ed, const char *path) {
+    Win *w = cur_win(ed);
+    int unnamed = !ed->bufs[0].named && ed->nbuf == 1 && w->buf == 0 && !ed->bufs[0].modified && ed->bufs[0].nlines == 1 && ed->bufs[0].lines[0].len == 0;
+    if (unnamed && path != NULL && path[0] != '\0') {
+        int rc = buf_load_file(&ed->bufs[0], path);
+        buf_set_path(&ed->bufs[0], path);
+        ed->bufs[0].syntax = syn_detect(path);
+        if (rc != 0) {
+            cvi_snprintf(ed->msg, MAX_MSG, "\"%s\" [New File]", path);
+            ed->msg_err = 0;
+        } else {
+            cvi_snprintf(ed->msg, MAX_MSG, "\"%s\" %dL", path, ed->bufs[0].nlines);
+            ed->msg_err = 0;
+        }
+        ed->bufs[0].modified = 0;
+        return 0;
+    }
+    int bi = ed_open_buffer(ed, path, 1);
+    if (bi >= 0) ed_switch_buffer(ed, bi);
+    return bi;
+}
+
+#endif
