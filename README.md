@@ -125,7 +125,7 @@ WASM smoke suite in `tests/wasm/`).
 | apps | **[macos-launcher](apps/macos-launcher/README.md)** | Fuzzy hotkey app launcher | Fuzzy match latency and time-to-launch | ✅ shipped |
 | apps | **[theos-reader](apps/theos-reader/README.md)** | Fast memory-mapped reading app for Theos Study Bible | Sustained 120 fps scroll, mmap startup time | ✅ shipped |
 | apps | **[sewing-pattern](apps/sewing-pattern/README.md)** | Cloth simulation and pattern layout tool | Simulation step rate and frame time | ✅ shipped |
-| games | **[doom-cplus](games/doom-cplus/README.md)** | Real DOOM Episode 1 shareware in Modern C+ (ported from R44VC0RP/bloom) on SDL3 | Engine tics per second, binary size, RSS | ✅ shipped |
+| games | **[doom-cplus](games/doom-cplus/README.md)** | Real DOOM Episode 1 shareware in Modern C+ (ported from R44VC0RP/bloom), SDL3 desktop + browser WASM (Play at `web/index.html?app=doom`) | Engine tics per second, binary size, RSS | ✅ shipped |
 | games | **[last-drop](games/last-drop/README.md)** | Port of rohit's Last Drop: slingshot, heartbeat ring, blood flood, 3 bosses | Frame rate / frame time at target resolution | ✅ shipped |
 | apps | **[tic-tac-toe](apps/tic-tac-toe/README.md)** | Terminal tic-tac-toe against a deterministic opponent (native + WASM) | Move selection correctness | ✅ shipped |
 | games | **[formula-cplus](games/formula-cplus/README.md)** | 3D Formula Blood in Modern C+ (port of robzilla1738/Formula-Blood): 5 B-L-O-O-D circuits, 20 cars, 10 teams, pit stops, championship | Frame rate on all 5 circuits, software 3D renderer | ✅ shipped |
@@ -136,23 +136,31 @@ WASM smoke suite in `tests/wasm/`).
 
 ## Run in the browser (WASM)
 
-`web/index.html` is a self-contained showcase page: **6 games** render to a
-canvas (last-drop, formula-cplus, snake, maze-3d, retro-maze-3d, pacman)
-with keyboard, swipe and on-screen D-pad input plus WebAudio tones, and
-**6 CLI tools** run behind a small terminal (uq, python-parser, cplusdb,
-mu --mock, cpip, tic-tac-toe). Every `.wasm` under `web/wasm/` is compiled from the same
-Modern C+ sources as the native binaries — `c+ --emit-c`, then
-`clang --target=wasm32 -nostdlib` with the freestanding mini-libc in
-`web/wasm_shim/` (no emscripten, no wasi-sdk). The gallery at
-`web/showcase/index.html` deep-links every browser build with
-`web/index.html?app=<id>`. The formula-cplus canvas entry is its earlier
-top-down build: the 3D Formula Blood port is a desktop SDL3 game.
+`web/index.html` is a self-contained showcase page: **7 games** render to a
+canvas (last-drop, formula-cplus, snake, maze-3d, retro-maze-3d, pacman,
+**doom-cplus** — the real DOOM Episode 1 with FM-synth audio) with keyboard,
+swipe and on-screen D-pad input, and **6 CLI tools** run behind a small
+terminal (uq, python-parser, cplusdb, mu --mock, cpip, tic-tac-toe). Every
+`.wasm` under `web/wasm/` is compiled from the same Modern C+ sources as the
+native binaries — `c+ --emit-c`, then `clang --target=wasm32 -nostdlib` with
+the freestanding mini-libc in `web/wasm_shim/` (no emscripten, no wasi-sdk).
+The gallery at `web/showcase/index.html` deep-links every browser build with
+`web/index.html?app=<id>`; DOOM is at `web/index.html?app=doom`. The
+formula-cplus canvas entry is its earlier top-down build: the 3D Formula
+Blood port is a desktop SDL3 game.
+
+▶ **[Play doom-cplus in the browser](https://haseeb-heaven.github.io/awesome-c-plus/index.html?app=doom)** — or open the [showcase gallery](https://haseeb-heaven.github.io/awesome-c-plus/showcase/) and click **Run in browser**. DOOM's shareware `doom1.wad` is shipped as a static asset at
+`web/wasm/doom1.wad` and fetched by the page (so the wasm stays 66 KB); the
+player therefore needs an HTTP server rather than `file://` for DOOM.
+Controls: `WASD` / arrows to move and turn, `Ctrl` / `Enter` to fire and
+confirm, `Space` to use, `Tab` for the automap — press `Enter` on the title
+screen, pick a skill and `Enter` again to start E1M1.
 
 ```sh
-open web/index.html                    # works straight from disk (file://)
-python3 -m http.server 8000 -d web     # or any static server
+open web/index.html                    # other targets work from disk (file://)
+python3 -m http.server 8000 -d web     # serve over http (required for DOOM's WAD fetch)
 web/build-wasm.sh                      # rebuild web/wasm/*.wasm + bundle.js
-web/build-wasm.sh snake pacman         # rebuild selected targets only
+web/build-wasm.sh snake pacman doom    # rebuild selected targets only
 python3 -m unittest tests/wasm/test_wasm.py -v
 node tests/wasm/smoke.mjs              # instantiate every module, render frames
 node tests/showcase/test_showcase.mjs  # gallery manifest + links
@@ -223,7 +231,7 @@ One horizontal reel per group — each cell links to the project README. The row
 
 <table>
 <tr>
-<td align="center" valign="top"><a href="games/doom-cplus/README.md"><img src="docs/screenshots/doom-cplus/doom-e1m1-gameplay.png" width="420" alt="doom-cplus: the real DOOM Episode 1 running in Modern C+, E1M1 gameplay"></a><br><b>doom-cplus</b><br><sub>the real DOOM Episode 1 in Modern C+ (SDL3)</sub></td>
+<td align="center" valign="top"><a href="games/doom-cplus/README.md"><img src="docs/screenshots/doom-cplus/doom-e1m1-gameplay.png" width="420" alt="doom-cplus: the real DOOM Episode 1 running in Modern C+, E1M1 gameplay"></a><br><b>doom-cplus</b><br><sub>the real DOOM Episode 1 in Modern C+ (SDL3 + browser WASM)</sub></td>
 <td align="center" valign="top"><a href="games/last-drop/README.md"><img src="docs/screenshots/last-drop/last-drop-spine.png" width="420" alt="last-drop, a Modern C+ port of rohit's Last Drop, THE SPINE stage"></a><br><b>last-drop</b><br><sub>slingshot, heartbeat ring, blood flood, three bosses</sub></td>
 <td align="center" valign="top"><a href="games/last-drop/README.md"><img src="docs/screenshots/last-drop/last-drop-flood.png" width="420" alt="the FLOOD stage: a full pull unleashes the tsunami"></a><br><b>last-drop</b><br><sub>the FLOOD stage: a full pull unleashes the tsunami</sub></td>
 <td align="center" valign="top"><a href="games/formula-cplus/README.md"><img src="docs/screenshots/formula-cplus/formula-bastion.png" width="420" alt="formula-cplus: Formula Blood in Modern C+, a 20-car grid through Bastion"></a><br><b>formula-cplus</b><br><sub>Formula Blood in 3D: five circuits that spell B L O O D</sub></td>

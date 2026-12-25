@@ -26,6 +26,10 @@ APP_SYMBOLS = [
     "shim_reset", "shim_scratch", "shim_vfs_put", "shim_set_argv", "shim_set_stdin",
     "shim_run", "shim_out_ptr", "shim_out_len", "shim_err_ptr", "shim_err_len",
 ]
+DOOM_SYMBOLS = GAME_SYMBOLS + [
+    "cp_wad_ptr", "cp_load_wad", "cp_mode", "cp_level", "cp_tic",
+    "cp_px", "cp_py", "cp_audio_ptr", "cp_audio_frames",
+]
 TARGETS = {
     "last-drop": GAME_SYMBOLS,
     "formula": GAME_SYMBOLS,
@@ -33,6 +37,7 @@ TARGETS = {
     "maze-3d": GAME_SYMBOLS,
     "retro-maze-3d": GAME_SYMBOLS,
     "pacman": GAME_SYMBOLS,
+    "doom": DOOM_SYMBOLS,
     "uq": APP_SYMBOLS,
     "python-parser": APP_SYMBOLS,
     "cplusdb": APP_SYMBOLS,
@@ -123,6 +128,18 @@ class WasmArtifacts(unittest.TestCase):
         self.assertIn("window.CP_WASM_B64", bundle)
         for name in TARGETS:
             self.assertIn(f'"{name}"', bundle, f"bundle.js is missing {name}")
+
+    def test_doom_wad_asset(self):
+        path = os.path.join(WASM_DIR, "doom1.wad")
+        self.assertTrue(os.path.exists(path), "missing web/wasm/doom1.wad (shareware v1.9)")
+        data = read_bytes(path)
+        self.assertEqual(len(data), 4196020)
+        self.assertEqual(data[:4], b"IWAD")
+        import hashlib
+        self.assertEqual(hashlib.md5(data).hexdigest(), "f0cefca49926d00903cf57551d901abe")
+        html = read_text(os.path.join(WEB, "index.html"))
+        self.assertIn("id: 'doom'", html)
+        self.assertIn("wasm: 'doom'", html)
 
     def test_build_script_lowers_modern_cplus(self):
         script = read_text(os.path.join(WEB, "build-wasm.sh"))
