@@ -1,0 +1,484 @@
+/* cwget — HTTP transport: one libcurl easy handle per transfer, Range
+ * requests, response-header capture, error classification and retry policy. */
+#ifndef CWGET_TRANSFER_HP
+#define CWGET_TRANSFER_HP
+
+#include <curl/curl.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include "options.hp"
+#include "progress.hp"
+#include "util.hp"
+
+#define CW_PROTOCOLS "http,https"
+
+typedef struct ResponseMeta {
+    long http_code;
+    unsigned long long content_length;
+    int has_content_length;
+    int accept_ranges;
+    int has_range;
+    unsigned long long cr_start;
+    unsigned long long cr_end;
+    unsigned long long cr_total;
+    unsigned long long star_total;   /* 416 responses carry a star total */
+    int chunked;
+    long redirects;
+} ResponseMeta;
+
+typedef struct XferSink {
+    int mode;             /* 0 discard (probe), 1 sequential file, 2 ranged file */
+    int fd;
+    long long offset;     /* where the next byte lands */
+    long long max_len;    /* ranged: bytes allowed for this attempt (-1 unlimited) */
+    unsigned long long probe_bytes;    /* probe only: stop after this many body bytes */
+    int seq_resume;       /* sequential: requested resume offset (0 = fresh) */
+    unsigned long long expect_from;    /* ranged: requested start byte */
+    unsigned long long expect_total;   /* ranged: total the segment plan was built for */
+    unsigned long long expected_len;   /* ranged: bytes the plan expects (0 = derive) */
+    Progress *prog;
+    int seg_index;
+} XferSink;
+
+typedef struct XferCtx {
+    ResponseMeta meta;
+    int fd;
+    int sink_mode;
+    long long offset;
+    long long max_len;
+    unsigned long long written;
+    int reject;
+    char reject_reason[160];
+    int no_range_support;
+    int seq_resume;
+    unsigned long long probe_bytes;
+    int rewound;
+    Progress *prog;
+    int seg_index;
+    unsigned long long expect_from;
+    unsigned long long expect_total;
+} XferCtx;
+
+typedef struct TransferOutcome {
+    int ok;
+    int exit_code;       /* 0 ok, 1 local sink error, 4 network, 8 HTTP/protocol */
+    int fatal;           /* 1: retrying the same mirror will not help */
+    long http_code;
+    unsigned long long written;
+    unsigned long long total;       /* full resource size when known */
+    int range_ok;
+    int no_range_support;
+    int rejected;
+    int rewound;
+    char error[256];
+} TransferOutcome;
+
+static const char *http_reason(long code) {
+    switch (code) {
+    case 400: return "Bad Request";
+    case 401: return "Unauthorized";
+    case 403: return "Forbidden";
+    case 404: return "Not Found";
+    case 405: return "Method Not Allowed";
+    case 408: return "Request Timeout";
+    case 410: return "Gone";
+    case 416: return "Range Not Satisfiable";
+    case 429: return "Too Many Requests";
+    case 500: return "Internal Server Error";
+    case 502: return "Bad Gateway";
+    case 503: return "Service Unavailable";
+    case 504: return "Gateway Timeout";
+    default: return "Error";
+    }
+}
+
+static void xfer_meta_reset(ResponseMeta *m) {
+    memset(m, 0, sizeof(*m));
+}
+
+static long parse_status_line(const char *line) {
+    const char *p = line;
+    while (*p != '\0' && *p != ' ')
+        p++;
+    while (*p == ' ')
+        p++;
+    {
+        long code = 0;
+        int digits = 0;
+        while (*p >= '0' && *p <= '9' && digits < 3) {
+            code = code * 10 + (*p - '0');
+            p++;
+            digits++;
+        }
+        if (digits == 3)
+            return code;
+    }
+    return 0;
+}
+
+static size_t xfer_header_cb(char *buffer, size_t size, size_t nitems, void *userdata) {
+    XferCtx *ctx = (XferCtx *)userdata;
+    size_t len = size * nitems;
+    char line[1024];
+    size_t n;
+
+    if (ctx == NULL || buffer == NULL)
+        return 0;
+    n = len < sizeof(line) - 1u ? len : sizeof(line) - 1u;
+    memcpy(line, buffer, n);
+    line[n] = '\0';
+    while (n > 0 && (line[n - 1] == '\r' || line[n - 1] == '\n'))
+        line[--n] = '\0';
+
+    if (cw_starts_with_ci(line, "HTTP/")) {
+        long code = parse_status_line(line);
+        xfer_meta_reset(&ctx->meta);
+        ctx->meta.http_code = code;
+        if (ctx->sink_mode == 2 && code == 200) {
+            ctx->no_range_support = 1;
+            ctx->reject = 1;
+            snprintf(ctx->reject_reason, sizeof(ctx->reject_reason), "server ignored the Range request");
+        }
+        if (ctx->sink_mode == 1 && code == 200 && ctx->seq_resume > 0 && !ctx->rewound) {
+            /* The server cannot resume: restart the file at byte 0. */
+            if (ftruncate(ctx->fd, 0) == 0) {
+                ctx->offset = 0;
+                ctx->written = 0;
+                ctx->rewound = 1;
+                if (ctx->prog != NULL)
+                    progress_rewind(ctx->prog);
+            }
+        }
+        return len;
+    }
+    if (cw_starts_with_ci(line, "Content-Length:")) {
+        const char *v = line + 15;
+        unsigned long long cl = 0;
+        while (*v == ' ')
+            v++;
+        if (parse_ull(v, &cl)) {
+            ctx->meta.content_length = cl;
+            ctx->meta.has_content_length = 1;
+            if (ctx->sink_mode == 1 && !ctx->meta.chunked && ctx->prog != NULL) {
+                if (ctx->meta.http_code == 200)
+                    progress_set_total(ctx->prog, cl);
+                else if (ctx->meta.http_code == 206 && ctx->meta.has_range && ctx->meta.cr_total > 0)
+                    progress_set_total(ctx->prog, ctx->meta.cr_total);
+            }
+        }
+    } else if (cw_starts_with_ci(line, "Content-Range:")) {
+        unsigned long long s = 0, e = 0, t = 0;
+        const char *star = strstr(line + 14, "*/");
+        if (star != NULL) {
+            unsigned long long st = 0;
+            if (parse_ull(star + 2, &st))
+                ctx->meta.star_total = st;
+        }
+        if (parse_content_range(line + 14, &s, &e, &t)) {
+            ctx->meta.has_range = 1;
+            ctx->meta.cr_start = s;
+            ctx->meta.cr_end = e;
+            ctx->meta.cr_total = t;
+            if (ctx->sink_mode == 1 && ctx->prog != NULL && t > 0)
+                progress_set_total(ctx->prog, t);
+            if (ctx->sink_mode == 2) {
+                if (s != ctx->expect_from) {
+                    ctx->reject = 1;
+                    snprintf(ctx->reject_reason, sizeof(ctx->reject_reason),
+                             "server returned range from %llu, expected %llu", s, ctx->expect_from);
+                } else if (ctx->expect_total > 0 && t != ctx->expect_total) {
+                    ctx->reject = 1;
+                    snprintf(ctx->reject_reason, sizeof(ctx->reject_reason),
+                             "remote size changed (%llu, expected %llu)", t, ctx->expect_total);
+                }
+            }
+        }
+    } else if (cw_starts_with_ci(line, "Accept-Ranges:")) {
+        const char *v = line + 14;
+        while (*v == ' ')
+            v++;
+        if (cw_starts_with_ci(v, "bytes"))
+            ctx->meta.accept_ranges = 1;
+    } else if (cw_starts_with_ci(line, "Transfer-Encoding:")) {
+        if (strstr(line + 18, "chunked") != NULL)
+            ctx->meta.chunked = 1;
+    }
+    return len;
+}
+
+static size_t xfer_write_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
+    XferCtx *ctx = (XferCtx *)userdata;
+    size_t bytes;
+    size_t to_write;
+
+    if (ctx == NULL || ptr == NULL)
+        return 0;
+    if (ctx->reject)
+        return 0;
+    if (size == 0 || nmemb == 0)
+        return 0;
+    if (nmemb > ((size_t)-1) / size)
+        return 0;
+    bytes = size * nmemb;
+
+    if (ctx->sink_mode == 0) {
+        /* Probe: headers are already captured; drop the body and stop early. */
+        ctx->written += bytes;
+        if (ctx->probe_bytes > 0 && ctx->written >= ctx->probe_bytes)
+            return 0;
+        return bytes;
+    }
+    if (ctx->meta.http_code >= 400) {
+        /* Error body: never let it touch the output file. */
+        return bytes;
+    }
+
+    to_write = bytes;
+    if (ctx->sink_mode == 2 && ctx->max_len >= 0) {
+        unsigned long long room = (unsigned long long)ctx->max_len > ctx->written
+                                      ? (unsigned long long)ctx->max_len - ctx->written
+                                      : 0ULL;
+        if (room == 0)
+            return 0;
+        if ((unsigned long long)to_write > room)
+            to_write = (size_t)room;
+    }
+    if (!cw_write_all(ctx->fd, ptr, to_write, ctx->offset)) {
+        ctx->reject = 1;
+        snprintf(ctx->reject_reason, sizeof(ctx->reject_reason), "write error: %s", strerror(errno));
+        return 0;
+    }
+    ctx->offset += (long long)to_write;
+    ctx->written += (unsigned long long)to_write;
+    if (ctx->prog != NULL && to_write > 0)
+        progress_add(ctx->prog, ctx->seg_index, (unsigned long long)to_write);
+    return bytes;
+}
+
+static int xfer_setup(CURL *h, const Options *o, const char *url, XferCtx *ctx,
+                      struct curl_slist **out_slist) {
+    struct curl_slist *slist = NULL;
+
+    curl_easy_setopt(h, CURLOPT_URL, url);
+    curl_easy_setopt(h, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(h, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(h, CURLOPT_MAXREDIRS, (long)o->max_redirects);
+#if defined(LIBCURL_VERSION_NUM) && LIBCURL_VERSION_NUM >= 0x075500
+    curl_easy_setopt(h, CURLOPT_PROTOCOLS_STR, CW_PROTOCOLS);
+    curl_easy_setopt(h, CURLOPT_REDIR_PROTOCOLS_STR, CW_PROTOCOLS);
+#else
+    {
+        long mask = (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS);
+        curl_easy_setopt(h, CURLOPT_PROTOCOLS, mask);
+        curl_easy_setopt(h, CURLOPT_REDIR_PROTOCOLS, mask);
+    }
+#endif
+    curl_easy_setopt(h, CURLOPT_USERAGENT, o->user_agent);
+    curl_easy_setopt(h, CURLOPT_CONNECTTIMEOUT, (long)o->connect_timeout);
+    if (o->timeout > 0) {
+        curl_easy_setopt(h, CURLOPT_LOW_SPEED_LIMIT, 1L);
+        curl_easy_setopt(h, CURLOPT_LOW_SPEED_TIME, (long)o->timeout);
+    }
+    if (o->userpwd[0] != '\0')
+        curl_easy_setopt(h, CURLOPT_USERPWD, o->userpwd);
+    if (o->limit_rate > 0)
+        curl_easy_setopt(h, CURLOPT_MAX_RECV_SPEED_LARGE, (curl_off_t)o->limit_rate);
+    for (int i = 0; i < o->header_count; i++) {
+        struct curl_slist *next = curl_slist_append(slist, o->headers[i]);
+        if (next == NULL) {
+            if (slist != NULL)
+                curl_slist_free_all(slist);
+            return 0;
+        }
+        slist = next;
+    }
+    if (slist != NULL)
+        curl_easy_setopt(h, CURLOPT_HTTPHEADER, slist);
+    curl_easy_setopt(h, CURLOPT_HEADERFUNCTION, xfer_header_cb);
+    curl_easy_setopt(h, CURLOPT_HEADERDATA, ctx);
+    curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, xfer_write_cb);
+    curl_easy_setopt(h, CURLOPT_WRITEDATA, ctx);
+    curl_easy_setopt(h, CURLOPT_NOPROGRESS, 1L);
+    *out_slist = slist;
+    return 1;
+}
+
+static int http_code_retryable(long code) {
+    return code == 408 || code == 429 || code == 500 || code == 502 || code == 503 || code == 504;
+}
+
+static int curl_rc_retryable(CURLcode rc) {
+    switch (rc) {
+    case CURLE_COULDNT_RESOLVE_PROXY:
+    case CURLE_COULDNT_RESOLVE_HOST:
+    case CURLE_COULDNT_CONNECT:
+    case CURLE_OPERATION_TIMEDOUT:
+    case CURLE_PARTIAL_FILE:
+    case CURLE_SSL_CONNECT_ERROR:
+    case CURLE_GOT_NOTHING:
+    case CURLE_SEND_ERROR:
+    case CURLE_RECV_ERROR:
+    case CURLE_HTTP2:
+    case CURLE_HTTP2_STREAM:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+/* Execute one request described by `sink`.  `range_from`/`range_to` are the
+ * inclusive byte range for ranged transfers; sequential transfers pass the
+ * resume offset as range_from (range_to -1, is_ranged 0). */
+static void xfer_run(const Options *o, const char *url, const XferSink *sink,
+                     TransferOutcome *out, long long range_from, long long range_to,
+                     int is_ranged) {
+    CURL *h;
+    CURLcode rc;
+    XferCtx ctx;
+    char errbuf[CURL_ERROR_SIZE];
+    char range[64];
+    long http_code = 0;
+    struct curl_slist *slist = NULL;
+
+    memset(out, 0, sizeof(*out));
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.fd = sink->fd;
+    ctx.sink_mode = sink->mode;
+    ctx.offset = sink->offset;
+    ctx.max_len = sink->max_len;
+    ctx.probe_bytes = sink->probe_bytes;
+    ctx.seq_resume = sink->seq_resume;
+    ctx.expect_from = sink->expect_from;
+    ctx.expect_total = sink->expect_total;
+    ctx.prog = sink->prog;
+    ctx.seg_index = sink->seg_index;
+
+    h = curl_easy_init();
+    if (h == NULL) {
+        snprintf(out->error, sizeof(out->error), "curl_easy_init failed");
+        out->exit_code = 1;
+        return;
+    }
+    errbuf[0] = '\0';
+    if (!xfer_setup(h, o, url, &ctx, &slist)) {
+        snprintf(out->error, sizeof(out->error), "failed to prepare request headers");
+        out->exit_code = 1;
+        out->fatal = 1;
+        curl_easy_cleanup(h);
+        return;
+    }
+    curl_easy_setopt(h, CURLOPT_ERRORBUFFER, errbuf);
+    if (is_ranged || range_from > 0) {
+        if (is_ranged && range_to >= 0)
+            snprintf(range, sizeof(range), "%lld-%lld", range_from, range_to);
+        else
+            snprintf(range, sizeof(range), "%lld-", range_from);
+        curl_easy_setopt(h, CURLOPT_RANGE, range);
+    }
+    rc = curl_easy_perform(h);
+    curl_easy_getinfo(h, CURLINFO_RESPONSE_CODE, &http_code);
+    curl_easy_getinfo(h, CURLINFO_REDIRECT_COUNT, &ctx.meta.redirects);
+    if (slist != NULL)
+        curl_slist_free_all(slist);
+
+    ctx.meta.http_code = http_code;
+    out->http_code = http_code;
+    out->written = ctx.written;
+    out->range_ok = (http_code == 206 && ctx.meta.has_range &&
+                     ctx.meta.cr_start == (unsigned long long)range_from) ? 1 : 0;
+    out->no_range_support = ctx.no_range_support;
+    out->rejected = ctx.reject;
+    out->rewound = ctx.rewound;
+    out->total = 0;
+    if (ctx.meta.has_range && ctx.meta.cr_total > 0)
+        out->total = ctx.meta.cr_total;
+    else if (http_code == 200 && ctx.meta.has_content_length && !ctx.meta.chunked)
+        out->total = ctx.meta.content_length;
+
+    if (ctx.reject) {
+        snprintf(out->error, sizeof(out->error), "%s", ctx.reject_reason);
+        out->exit_code = ctx.no_range_support ? 8 : 1;
+        out->fatal = 1;
+        curl_easy_cleanup(h);
+        return;
+    }
+    if (http_code == 416 && ctx.meta.star_total > 0) {
+        out->total = ctx.meta.star_total;
+        snprintf(out->error, sizeof(out->error), "HTTP 416 %s (resource is %llu bytes)",
+                 http_reason(416), ctx.meta.star_total);
+        out->exit_code = 8;
+        out->fatal = 1;
+        curl_easy_cleanup(h);
+        return;
+    }
+    if (http_code >= 400) {
+        snprintf(out->error, sizeof(out->error), "HTTP %ld %s", http_code, http_reason(http_code));
+        out->exit_code = 8;
+        out->fatal = http_code_retryable(http_code) ? 0 : 1;
+        curl_easy_cleanup(h);
+        return;
+    }
+    if (sink->mode == 0 && rc == CURLE_WRITE_ERROR && http_code >= 200 && http_code < 400) {
+        /* Probe intentionally stopped after reading the headers. */
+        out->ok = 1;
+        out->exit_code = 0;
+        curl_easy_cleanup(h);
+        return;
+    }
+    if (rc != CURLE_OK) {
+        if (errbuf[0] != '\0')
+            snprintf(out->error, sizeof(out->error), "%s", errbuf);
+        else
+            snprintf(out->error, sizeof(out->error), "%s", curl_easy_strerror(rc));
+        out->exit_code = rc == CURLE_WRITE_ERROR ? 1 : 4;
+        out->fatal = curl_rc_retryable((CURLcode)rc) ? 0 : 1;
+        curl_easy_cleanup(h);
+        return;
+    }
+    if (is_ranged && http_code != 206) {
+        snprintf(out->error, sizeof(out->error), "expected 206 Partial Content, got %ld", http_code);
+        out->exit_code = 8;
+        out->fatal = 1;
+        curl_easy_cleanup(h);
+        return;
+    }
+    out->ok = 1;
+    out->exit_code = 0;
+    curl_easy_cleanup(h);
+}
+
+/* Capability probe: request the first byte and read the headers.  Returns 1
+ * when the server answered 200/206 with usable metadata. */
+static int xfer_probe(const Options *o, const char *url, TransferOutcome *out,
+                      int *range_supported, unsigned long long *total) {
+    XferSink sink;
+    *range_supported = 0;
+    *total = 0;
+    memset(&sink, 0, sizeof(sink));
+    sink.mode = 0;
+    sink.fd = -1;
+    sink.max_len = -1;
+    sink.probe_bytes = 64;
+    xfer_run(o, url, &sink, out, 0, 0, 1);
+    if (out->http_code == 206) {
+        *range_supported = 1;
+        *total = out->total;
+        out->ok = 1;
+        out->exit_code = 0;
+        return 1;
+    }
+    if (out->http_code == 200) {
+        *range_supported = 0;
+        *total = out->total;
+        out->ok = 1;
+        out->exit_code = 0;
+        return 1;
+    }
+    return 0;
+}
+
+#endif

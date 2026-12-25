@@ -1,6 +1,6 @@
 [
   {
-    "project": "python-parser",
+    "project": "cpython",
     "workload": "Parse sample_1000.py (793 lines, 23 KB) once in a fresh process (`--stats` vs `python3 -c 'ast.parse'`)",
     "cplus_time_ms": 13.323,
     "baseline_name": "CPython 3.15 `ast.parse` (fresh process)",
