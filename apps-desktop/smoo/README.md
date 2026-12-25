@@ -58,7 +58,7 @@ Measured on this Apple Silicon MacBook Pro (macOS 27, arm64), `benchmarks/smoo/b
 | Idle RSS | 107 MB (AppKit baseline) |
 | Idle CPU | 0.0 % |
 
-See [benchmarks/smoo/results.md](benchmarks/smoo/results.md).
+See [benchmarks/smoo/results.md](../../benchmarks/smoo/results.md).
 
 ## Screenshots
 

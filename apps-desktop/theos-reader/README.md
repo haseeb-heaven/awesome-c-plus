@@ -61,4 +61,4 @@ Measured on this Apple Silicon MacBook Pro (macOS 27, arm64) with `benchmarks/th
 | Idle RSS | 122.6 MB |
 | Idle CPU | 0.1 % |
 
-See [benchmarks/theos-reader/results.md](benchmarks/theos-reader/results.md).
+See [benchmarks/theos-reader/results.md](../../benchmarks/theos-reader/results.md).

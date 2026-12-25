@@ -65,4 +65,4 @@ Measured on this Apple Silicon MacBook Pro (macOS 27, arm64) with `benchmarks/ma
 | Idle RSS | 93.1 MB |
 | Idle CPU | 0.1 % |
 
-See [benchmarks/macos-launcher/results.md](benchmarks/macos-launcher/results.md).
+See [benchmarks/macos-launcher/results.md](../../benchmarks/macos-launcher/results.md).
