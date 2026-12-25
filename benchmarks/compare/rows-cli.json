@@ -165,7 +165,7 @@
     "disk_usage_baseline_bytes": 85846471,
     "disk_usage_ratio": 254.68,
     "disk_usage_note": "python3 executable 0.03 MB + libpython 5.89 MB + stdlib 79.9 MB",
-    "notes": "`mu --mock -p hi` (offline SSE stream parsed + written) vs a Python SSE client generating and parsing the same event stream. Cold start: C+ `--version` is also measured in the project benchmark (~9 ms). 24 KB reply (24000 chars): C+ 167 ms vs Python 67 ms (0.40x) \u2014 C+ loses on long streams because the mock re-parses ~4,800 SSE events; on short prompts C+ wins on start-up."
+    "notes": "`mu --mock -p hi` (offline SSE stream parsed + written) vs a Python SSE client generating and parsing the same event stream. Cold start: C+ `--version` is also measured in the project benchmark (~9 ms). 24 KB reply (24000 chars): C+ 167 ms vs Python 67 ms (0.40x) \u2014 C+ is slower on long streams because the mock re-parses ~4,800 SSE events; on short prompts C+ wins on start-up."
   },
   {
     "project": "macos-computer-use",
@@ -228,6 +228,6 @@
     "disk_usage_baseline_bytes": 33520,
     "disk_usage_ratio": 0.34,
     "disk_usage_note": "plain-C baseline binary 33520 B compiled from benchmarks/demos/src",
-    "notes": "`bounds_sum`: 4 \u00d7 4M element sum through a bounds-checked C+ managed array vs a malloc'd plain-C loop (`cc -O2`). The other language-feature benchmarks also lose to plain C: alloc_churn 88.5 vs 3.7 ms (0.04x), guard_mutex 14.5 vs 7.7 ms (0.53x), class 80.1 vs 4.8 ms (0.06x). Every C+ benchmark prints the same result as its C baseline."
+    "notes": "`bounds_sum`: 4 \u00d7 4M element sum through a bounds-checked C+ managed array vs a malloc'd plain-C loop (`cc -O2`). The other language-feature benchmarks are also slower than plain C: alloc_churn 88.5 vs 3.7 ms (0.04x), guard_mutex 14.5 vs 7.7 ms (0.53x), class 80.1 vs 4.8 ms (0.06x). Every C+ benchmark prints the same result as its C baseline."
   }
 ]
