@@ -1,0 +1,9 @@
+usage: bawk [-F fs] [-v var=value] [-f progfile | 'prog'] [file ...]
+POSIX pattern scanning and processing language in pure Blood.
+  -F fs          set the field separator FS
+  -v var=value   assign value to variable var before BEGIN
+  -f progfile    read AWK program source from progfile (repeatable)
+  --posix        strict POSIX mode (disables traditional -F t and sub \\ extensions)
+  -safe          only read initial operands/stdin; disable other file/process I/O
+  -h, --help     show this help
+  -V, --version  show the version

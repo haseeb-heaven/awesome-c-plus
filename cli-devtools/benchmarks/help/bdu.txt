@@ -1,0 +1,37 @@
+bdu 0.1.3 — fast pure-Blood disk usage analyzer
+
+usage: bdu [OPTIONS] [PATH...]
+
+  --top N                 show top N entries (default 20; unlimited for --tree/--paths-only/-0)
+  --json                  emit compact structured JSON summary
+  --by-ext                include breakdown by file extension
+  --flat                  single ranked list of dirs and files
+  --tree                  indented tree with subcell Unicode bars
+  -d, --max-depth N       limit output depth to N levels
+  --min-bytes SIZE        only show entries >= SIZE (e.g. 10M, 1.5G)
+  -a, --apparent          use apparent file sizes instead of disk blocks
+  --paths-only            print matching paths only (largest first)
+  -0, --print0            NUL-delimited paths (implies --paths-only)
+  -j, --threads N         worker threads for parallel scan (0 = auto)
+  -E, --exclude GLOB      exclude entries matching GLOB (repeatable)
+  --exclude-caches        skip directories containing CACHEDIR.TAG
+  --exclude-kernfs        skip virtual kernel filesystems (/proc, /sys, /dev)
+  -x, --one-file-system   do not cross filesystem boundaries
+  -o, --export-json FILE  export ncdu JSON v1 (`-` for stdout)
+  -f, --import-file FILE  import ncdu JSON v1 (`-` for stdin)
+  -r, --read-only         disable delete in interactive TUI
+  --no-tui                force non-interactive summary on a TTY
+  --si                    use decimal SI units (1000-based; k/M/G in du output)
+  -s, --summarize         print one total line per path (du-style)
+  -c, --total             add a grand total line (du-style)
+  -L, --dereference       follow symlinks (operands and file links)
+  -l, --count-links       count hard links once per name instead of once per inode
+  -b                      apparent bytes, block size 1 (du -b)
+  -k                      print 1K blocks (du-style)
+  -m                      print 1M blocks (du-style)
+  -B, --block-size SIZE   scale sizes by SIZE (e.g. -B1M, -B4096; K/KiB=1024, KB=1000)
+  -h, --human-readable    human sizes (du -h); implies the ranked view
+  -t, --threshold SIZE    only print entries >= SIZE (or <= |SIZE| if negative)
+      --sort KEY          order ranked rows by size, name, or count
+      --help              show this help
+  -V, --version           show version

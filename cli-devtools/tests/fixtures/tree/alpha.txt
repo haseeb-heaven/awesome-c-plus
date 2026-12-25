@@ -1,0 +1,5 @@
+alpha one
+two ALPHA
+alpha alpha
+beta
+last alpha

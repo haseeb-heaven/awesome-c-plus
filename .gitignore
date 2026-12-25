@@ -31,3 +31,6 @@ venv/
 # binaries are committed under <group>/<project>/dist/<project>-<os>-<arch> so
 # every project ships a runnable artifact (see docs/CONVENTIONS.md). Large
 # binaries live there; Git LFS is not used in this repository.
+
+# CLI benchmark corpus and raw outputs
+cli-devtools/benchmarks/out/
