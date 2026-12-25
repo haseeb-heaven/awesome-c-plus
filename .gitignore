@@ -37,3 +37,6 @@ benchmarks/cli-ports/out/
 
 # C+ preprocessor scratch files
 apps/chaproxy/src/*-E
+
+# termshot helper binary built from apps/tools/termshot.m
+apps/tools/termshot

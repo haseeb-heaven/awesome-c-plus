@@ -49,6 +49,18 @@ window.CPLUS_DEMOS = [
     "reason": "Interactive full-screen terminal demo; uses the native terminal directly."
   },
   {
+    "id": "chtop",
+    "name": "chtop",
+    "category": "CLI & devtools",
+    "summary": "Interactive process monitor: live CPU/RSS/threads table, sort, tree view, filter, thread view and signal menu (libproc on macOS, /proc on Linux).",
+    "source": "apps/chtop",
+    "sourceUrl": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/apps/chtop/README.md",
+    "run": "cd apps/chtop && ./run.sh",
+    "mode": "local",
+    "screenshot": "shots/chtop-main.png",
+    "reason": "Interactive full-screen terminal monitor; the snapshot/JSON modes are CLI-scriptable."
+  },
+  {
     "id": "cpip",
     "name": "cpip",
     "category": "CLI & devtools",
@@ -59,6 +71,18 @@ window.CPLUS_DEMOS = [
     "mode": "browser",
     "screenshot": "shots/session.png",
     "wasm": "cpip"
+  },
+  {
+    "id": "ctmux",
+    "name": "ctmux",
+    "category": "CLI & devtools",
+    "summary": "Terminal multiplexer: sessions, windows, split panes, a PTY per pane, scrollback with copy mode and search, detach/attach.",
+    "source": "apps/ctmux",
+    "sourceUrl": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/apps/ctmux/README.md",
+    "run": "cd apps/ctmux && ./run.sh",
+    "mode": "local",
+    "screenshot": "shots/two-panes.png",
+    "reason": "Interactive full-screen terminal multiplexer driven by a real keyboard and PTY."
   },
   {
     "id": "uq",
