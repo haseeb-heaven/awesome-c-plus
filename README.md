@@ -2,7 +2,7 @@
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 ![C+](https://img.shields.io/badge/C%2B-v0.3.3--alpha-6e40c9.svg)
-![Projects: 23](https://img.shields.io/badge/projects-23-brightgreen.svg)
+![Projects: 30](https://img.shields.io/badge/projects-30-brightgreen.svg)
 ![Release: v1.0.0](https://img.shields.io/badge/release-v1.0.0-blue.svg)
 ![Platform: macOS | Linux | Windows](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey.svg)
 
@@ -104,13 +104,14 @@ accept `--selftest` to run headless.
 
 ## Projects
 
-29 projects — 22 under `apps/` and 7 under `games/` — all ✅ shipped, each with a
+30 projects — 23 under `apps/` and 7 under `games/` — all ✅ shipped, each with a
 release build, tests and screenshots (the four newest games ship tests through the
 WASM smoke suite in `tests/wasm/`).
 
 | Group | Project | What it is | Benchmark goal | Status |
 | --- | --- | --- | --- | --- |
 | apps | **[python-parser](apps/python-parser/README.md)** | Zero-copy C+ Python parser and AST | Parse throughput vs CPython `ast` | ✅ shipped |
+| apps | **[ccplus](apps/ccplus/README.md)** | C11/C17 compiler frontend in Modern C+: preprocessor, lexer, parser, type checker, diagnostics, JSON/IR/C emitters | Frontend throughput vs `clang -fsyntax-only` | ✅ shipped |
 | apps | **[cplusdb](apps/cplusdb/README.md)** | Single-file Git-style branching database with branch / diff / merge / restore | Branch, diff, merge and restore latency (vs `git` CLI) | ✅ shipped |
 | apps | **[rivet-actors](apps/rivet-actors/README.md)** | Durable realtime actor runtime | Messages/sec and recovery time with durable actors | ✅ shipped |
 | apps | **[stillroom-backend](apps/stillroom-backend/README.md)** | Minimal HTTP server | Tiny binary size and flat RSS after a post-benchmark load | ✅ shipped |
@@ -275,6 +276,7 @@ baseline details.
 | Project | Headline measured result | Baseline / comparison | Full results |
 | --- | --- | --- | --- |
 | **python-parser** | In-process lex + parse + AST: **2.452 ms** on a 23 KB / 793-line file (**9.4 MB/s**); full JSON-AST subprocess 10.882 ms | CPython 3.15 `ast.parse` 3.532 ms in-process (**1.44x faster**; 2.54x faster than a CPython subprocess) | [results](benchmarks/python-parser/results.md) |
+| **ccplus** | C11/C17 frontend: **17,345 lines/s** and **132,061 tokens/s** over 9,341 lines; the generated 8,017-line file checks in 433.07 ms; 21-case `--selftest` passes | `clang -fsyntax-only` 390.4 ms on the 8,017-line file (**1.11x slower**); small-file total is dominated by clang's startup and SDK headers | [results](benchmarks/ccplus/results.md) |
 | **cplusdb** | `set` **7.74 ms**, `commit` **17.42 ms**, 500-line `diff` **37.11 ms** (medians); 200 records staged in 1.66 s | `git add` one file 22.53 ms; 200 files with git 4.76 s (**2.9x slower** than cplusdb) | [results](benchmarks/cplusdb/results.md) |
 | **rivet-actors** | **24,729 msg/s** on one persistent connection, p50 29 µs / p99 157 µs; restart with 2,025-entry log → first reply **13.3 ms** | Python JSON-lines server 19,580 msg/s (**1.3x**) | [results](benchmarks/rivet-actors/results.md) |
 | **stillroom-backend** | **8,205 req/s** sequential and **20,703 req/s** on 8 connections; spawn → first 200 **14.1 ms**; idle RSS 11.75 MB | Python `ThreadingHTTPServer` 5,046 / 13,141 req/s, 87.6 ms, 21.0 MB (1.6x–6.2x) | [results](benchmarks/stillroom-backend/results.md) |
