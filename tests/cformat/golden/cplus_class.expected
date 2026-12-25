@@ -1,0 +1,19 @@
+class Point {
+    int x;
+    int y;
+    Point(int a, int b) {
+        this->x = a;
+        this->y = b;
+    }
+    int sum(void) {
+        return self->x + self->y;
+    }
+    void drop(void) {
+        printf("drop %d\n", this->sum());
+    }
+};
+int main(void) {
+    Point p = Point(2, 3);
+    print("sum=", p.sum());
+    return 0;
+}

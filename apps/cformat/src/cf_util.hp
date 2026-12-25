@@ -1,0 +1,272 @@
+/* cformat shared utilities: growable byte buffer, owned string list,
+ * file reading and atomic writing. */
+#ifndef CPLUS_APPS_CFORMAT_UTIL_HP
+#define CPLUS_APPS_CFORMAT_UTIL_HP
+
+#include <errno.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include "cplus/cplus.h"
+
+typedef struct CfBuf {
+    char *data;
+    size_t len;
+    size_t cap;
+} CfBuf;
+
+static void cf_buf_init(CfBuf *b) {
+    b->data = (char *)0;
+    b->len = 0;
+    b->cap = 0;
+}
+
+static void cf_buf_free(CfBuf *b) {
+    free(b->data);
+    b->data = (char *)0;
+    b->len = 0;
+    b->cap = 0;
+}
+
+static int cf_buf_reserve(CfBuf *b, size_t extra) {
+    size_t need = b->len + extra + 1u;
+    if (need <= b->cap)
+        return 0;
+    size_t ncap = b->cap == 0u ? 256u : b->cap;
+    while (ncap < need) {
+        if (ncap > ((size_t)-1) / 2u)
+            return -1;
+        ncap *= 2u;
+    }
+    char *next = (char *)realloc(b->data, ncap);
+    if (next == (char *)0)
+        return -1;
+    b->data = next;
+    b->cap = ncap;
+    return 0;
+}
+
+static void cf_buf_putn(CfBuf *b, const char *p, size_t n) {
+    if (n == 0u)
+        return;
+    if (cf_buf_reserve(b, n) != 0)
+        abort();
+    memcpy(b->data + b->len, p, n);
+    b->len += n;
+    b->data[b->len] = 0;
+}
+
+static void cf_buf_putc(CfBuf *b, char c) {
+    if (cf_buf_reserve(b, 1u) != 0)
+        abort();
+    b->data[b->len++] = c;
+    b->data[b->len] = 0;
+}
+
+static void cf_buf_puts(CfBuf *b, const char *s) {
+    cf_buf_putn(b, s, strlen(s));
+}
+
+static void cf_buf_spaces(CfBuf *b, size_t n) {
+    size_t i;
+    for (i = 0; i < n; i++)
+        cf_buf_putc(b, ' ');
+}
+
+static void cf_buf_clear(CfBuf *b) {
+    b->len = 0;
+    if (b->data != (char *)0)
+        b->data[0] = 0;
+}
+
+/* Owned array of heap strings (used for lines and the diff). */
+typedef struct CfStrList {
+    char **items;
+    size_t *lens;
+    size_t count;
+    size_t cap;
+} CfStrList;
+
+static void cf_slist_init(CfStrList *l) {
+    l->items = (char **)0;
+    l->lens = (size_t *)0;
+    l->count = 0;
+    l->cap = 0;
+}
+
+static void cf_slist_free(CfStrList *l) {
+    size_t i;
+    for (i = 0; i < l->count; i++)
+        free(l->items[i]);
+    free(l->items);
+    free(l->lens);
+    l->items = (char **)0;
+    l->lens = (size_t *)0;
+    l->count = 0;
+    l->cap = 0;
+}
+
+static int cf_slist_reserve(CfStrList *l, size_t want) {
+    if (want <= l->cap)
+        return 0;
+    size_t ncap = l->cap == 0u ? 16u : l->cap;
+    while (ncap < want) {
+        if (ncap > ((size_t)-1) / 2u)
+            return -1;
+        ncap *= 2u;
+    }
+    char **ni = (char **)realloc(l->items, ncap * sizeof(char *));
+    if (ni == (char **)0)
+        return -1;
+    l->items = ni;
+    size_t *nl = (size_t *)realloc(l->lens, ncap * sizeof(size_t));
+    if (nl == (size_t *)0)
+        return -1;
+    l->lens = nl;
+    l->cap = ncap;
+    return 0;
+}
+
+static int cf_slist_push_n(CfStrList *l, const char *p, size_t n) {
+    if (cf_slist_reserve(l, l->count + 1u) != 0)
+        return -1;
+    char *copy = (char *)malloc(n + 1u);
+    if (copy == (char *)0)
+        return -1;
+    if (n > 0u)
+        memcpy(copy, p, n);
+    copy[n] = 0;
+    l->items[l->count] = copy;
+    l->lens[l->count] = n;
+    l->count += 1u;
+    return 0;
+}
+
+static int cf_slist_push(CfStrList *l, const char *s) {
+    return cf_slist_push_n(l, s, strlen(s));
+}
+
+/* Reads a whole file (or stdin when path is "-"). Returns 0 on success. */
+static int cf_read_stream(FILE *fp, char **out, size_t *out_len) {
+    CfBuf b;
+    cf_buf_init(&b);
+    char chunk[16384];
+    size_t got;
+    while ((got = fread(chunk, 1u, sizeof(chunk), fp)) > 0u)
+        cf_buf_putn(&b, chunk, got);
+    if (ferror(fp) != 0) {
+        cf_buf_free(&b);
+        return -1;
+    }
+    if (b.data == (char *)0) {
+        if (cf_buf_reserve(&b, 1u) != 0)
+            return -1;
+        b.data[0] = 0;
+    }
+    *out = b.data;
+    *out_len = b.len;
+    return 0;
+}
+
+static int cf_read_path(const char *path, char **out, size_t *out_len,
+                        char *err, size_t errcap) {
+    struct stat st;
+    if (strcmp(path, "-") == 0)
+        return cf_read_stream(stdin, out, out_len) == 0 ? 0 : -1;
+    if (stat(path, &st) == 0 && S_ISDIR(st.st_mode)) {
+        snprintf(err, errcap, "%s: is a directory", path);
+        return -1;
+    }
+    errno = 0;
+    FILE *fp = fopen(path, "rb");
+    if (fp == (FILE *)0) {
+        snprintf(err, errcap, "cannot read '%s': %s", path,
+                 strerror(errno != 0 ? errno : ENOENT));
+        return -1;
+    }
+    int rc = cf_read_stream(fp, out, out_len);
+    fclose(fp);
+    if (rc != 0)
+        snprintf(err, errcap, "cannot read '%s': %s", path, strerror(errno));
+    return rc;
+}
+
+/* Writes text to a sibling temp file and renames it over path. Preserves the
+ * existing file mode when possible. Returns 0 on success. */
+static int cf_write_path_atomic(const char *path, const char *text, size_t len,
+                                char *err, size_t errcap) {
+    size_t plen = strlen(path);
+    CfBuf tmp;
+    cf_buf_init(&tmp);
+    cf_buf_puts(&tmp, path);
+    cf_buf_puts(&tmp, ".cformat-tmp");
+    mode_t mode = (mode_t)0644;
+    struct stat st;
+    if (stat(path, &st) == 0)
+        mode = st.st_mode & (mode_t)07777;
+    FILE *fp = fopen(tmp.data, "wb");
+    if (fp == (FILE *)0) {
+        snprintf(err, errcap, "cannot write '%s': %s", path, strerror(errno));
+        cf_buf_free(&tmp);
+        return -1;
+    }
+    size_t wrote = len > 0u ? fwrite(text, 1u, len, fp) : 0u;
+    int ok = wrote == len && fflush(fp) == 0;
+    int saved = errno;
+    if (fclose(fp) != 0)
+        ok = 0;
+    if (!ok) {
+        snprintf(err, errcap, "cannot write '%s': %s", path,
+                 strerror(saved != 0 ? saved : EIO));
+        unlink(tmp.data);
+        cf_buf_free(&tmp);
+        return -1;
+    }
+    if (chmod(tmp.data, mode) != 0) {
+        /* non-fatal: keep the default mode */
+    }
+    if (rename(tmp.data, path) != 0) {
+        snprintf(err, errcap, "cannot replace '%s': %s", path, strerror(errno));
+        unlink(tmp.data);
+        cf_buf_free(&tmp);
+        return -1;
+    }
+    cf_buf_free(&tmp);
+    (void)plen;
+    return 0;
+}
+
+static int cf_streq_n(const char *s, size_t n, const char *lit) {
+    size_t m = strlen(lit);
+    return n == m && memcmp(s, lit, m) == 0;
+}
+
+static int cf_bytes_equal(const char *a, size_t alen, const char *b,
+                          size_t blen) {
+    size_t i;
+    if (alen != blen)
+        return 0;
+    for (i = 0; i < alen; i++) {
+        if (a[i] != b[i])
+            return 0;
+    }
+    return 1;
+}
+
+/* Does [s, s+n) contain the needle? */
+static int cf_contains_n(const char *s, size_t n, const char *needle) {
+    size_t m = strlen(needle);
+    size_t i;
+    if (m == 0u || n < m)
+        return 0;
+    for (i = 0; i + m <= n; i++) {
+        if (memcmp(s + i, needle, m) == 0)
+            return 1;
+    }
+    return 0;
+}
+
+#endif
