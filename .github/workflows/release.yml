@@ -7,7 +7,10 @@ name: Release binaries
 #   * push a tag matching v*     — builds and uploads for that tag
 #   * workflow_dispatch          — builds and uploads for the `tag` input
 #                                  (default: v1.0.0); the release for that tag
-#                                  must already exist
+#                                  must already exist. Builds the tag's commit
+#                                  unless `source_ref` is given (e.g. `develop`
+#                                  to include portability fixes merged after
+#                                  the tag was cut).
 #
 # Assets uploaded per platform (same naming as dist/<project>/):
 #   <project>-linux-x86_64
@@ -28,6 +31,10 @@ on:
         description: "Release tag to build and attach binaries to"
         required: true
         default: "v1.0.0"
+      source_ref:
+        description: "Git ref to build from (default: the release tag itself; use develop to include fixes merged after the tag)"
+        required: false
+        default: ""
   push:
     tags:
       - "v*"
@@ -49,7 +56,7 @@ jobs:
       - name: Check out the release tag
         uses: actions/checkout@v4
         with:
-          ref: refs/tags/${{ github.event.inputs.tag || github.ref_name }}
+          ref: ${{ github.event.inputs.source_ref || format('refs/tags/{0}', github.event.inputs.tag || github.ref_name) }}
 
       - name: Install build prerequisites (clang, raylib)
         run: |
@@ -155,7 +162,7 @@ jobs:
       - name: Check out the release tag
         uses: actions/checkout@v4
         with:
-          ref: refs/tags/${{ github.event.inputs.tag || github.ref_name }}
+          ref: ${{ github.event.inputs.source_ref || format('refs/tags/{0}', github.event.inputs.tag || github.ref_name) }}
 
       - name: Verify the runner architecture
         run: |
@@ -305,7 +312,7 @@ jobs:
       - name: Check out the release tag
         uses: actions/checkout@v4
         with:
-          ref: refs/tags/${{ github.event.inputs.tag || github.ref_name }}
+          ref: ${{ github.event.inputs.source_ref || format('refs/tags/{0}', github.event.inputs.tag || github.ref_name) }}
 
       - name: Explain why this job is disabled
         run: |
