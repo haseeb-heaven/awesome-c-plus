@@ -3,8 +3,7 @@
 
 The gallery has two sources of entries:
 
-* the showcase projects in this repository (games/, apps/,
-  apps/, apps/, apps/) — entries with a `wasm` id
+* the showcase projects in this repository (games/ and apps/) — entries with a `wasm` id
   run in the browser through web/index.html (?app=<id>); the rest are
   marked native-only with their real build/run command;
 * the runnable C+ example gallery carried over from the c-plus site

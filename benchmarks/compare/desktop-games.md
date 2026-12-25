@@ -1,4 +1,4 @@
-# apps-desktop + games-3d — C+ vs the original stack
+# apps + games — C+ vs the original stack
 
 Measured on this Apple Silicon MacBook Pro (arm64, macOS 27.2.1) with the C+ v0.3.3-alpha
 release binaries built by each project's `build.sh`; baselines are Python 3.9.6 (Xcode CLT) /
@@ -12,6 +12,9 @@ release binaries built by each project's `build.sh`; baselines are Python 3.9.6 
 
 ## Comparison table
 
+
+> **Removed projects.** `crow-flock`, `marrow-diorama` and `raylib-cplus` were dropped from the repository in #29, so their rows are no longer measured or linked here.
+
 | Name | Binary Size | RAM Usage | Disk Usage | C+ Faster/Slower |
 | --- | --- | --- | --- | --- |
 | [smoo](../smoo/results.md) | 121 KB vs 198 KB python3 + Tk script (1.6x smaller) | 84.2 MB vs 65.2 MB (1.3x more) | 121 KB vs 23.7 MB (201x smaller) | 1.13x faster (GUI startup) |
@@ -22,9 +25,6 @@ release binaries built by each project's `build.sh`; baselines are Python 3.9.6 
 | [doom-cplus](../doom-cplus/results.md) | 334 KB vs 33 KB node launcher (10.2x bigger) | 19.7 MB vs 50.1 MB (2.5x less) | 334 KB vs 58.3 MB (179x smaller) | 0.94x slower — C+ is slower here (ms/frame) |
 | [last-drop](../last-drop/results.md) | 971 KB vs 33 KB node launcher (29.5x bigger) | 19.7 MB vs 51.8 MB (2.6x less) | 971 KB vs 58.3 MB (62x smaller) | 1.64x faster (ms/frame) |
 | [formula-cplus](../formula-cplus/results.md) | 330 KB vs 33 KB node launcher (10.2x bigger) | 19.9 MB vs 58.0 MB (2.9x less) | 330 KB vs 58.3 MB (181x smaller) | 0.51x slower — C+ is slower here (ms/frame) |
-| [marrow-diorama](../marrow-diorama/results.md) | 304 KB vs 33 KB node launcher (10.2x bigger) | 20.3 MB vs 51.2 MB (2.5x less) | 304 KB vs 58.3 MB (196x smaller) | 1.60x faster (ms/frame) |
-| [crow-flock](../crow-flock/results.md) | 311 KB vs 33 KB node launcher (10.2x bigger) | 17.6 MB vs 49.0 MB (2.8x less) | 311 KB vs 58.3 MB (192x smaller) | 1.09x faster (ms/frame) |
-| [raylib-cplus](../raylib-cplus/results.md) | 1.4 MB vs 33 KB node launcher (29.5x bigger) | 16.7 MB vs 44.7 MB (2.7x less) | 1.4 MB vs 58.3 MB (42x smaller) | 1.47x faster (Mandelbrot render) |
 
 ## Per-project results
 
@@ -36,9 +36,6 @@ release binaries built by each project's `build.sh`; baselines are Python 3.9.6 
 - **doom-cplus** — 960x600 software raycaster, 600 fixed-step frames (CPU ms per frame). C+ **4.50 ms** vs Node.js 26 (V8) port of the raycast wall+floor pass **4.24 ms** → **0.94x slower — C+ is slower here**. RAM 19.7 MB vs 50.1 MB; binary 334 KB vs baseline footprint 58.3 MB (179x smaller on disk).
 - **last-drop** — 960x600 raycast arena + 3-boss simulation, 600 frames (CPU ms per frame). C+ **5.44 ms** vs Node.js 26 (V8) port of the raycast wall+floor pass **8.93 ms** → **1.64x faster**. RAM 19.7 MB vs 51.8 MB; binary 971 KB vs baseline footprint 58.3 MB (62x smaller on disk).
 - **formula-cplus** — 960x600 top-down track + 20-car render, 600 frames (CPU ms per frame). C+ **2.51 ms** vs Node.js 26 (V8) port of the top-down track+car render **1.27 ms** → **0.51x slower — C+ is slower here**. RAM 19.9 MB vs 58.0 MB; binary 330 KB vs baseline footprint 58.3 MB (181x smaller on disk).
-- **marrow-diorama** — 480x300 voxel DDA raytrace upscaled 2x to 960x600, 300 frames (CPU ms per frame). C+ **30.72 ms** vs Node.js 26 (V8) port of the voxel DDA raytrace **49.07 ms** → **1.60x faster**. RAM 20.3 MB vs 51.2 MB; binary 304 KB vs baseline footprint 58.3 MB (196x smaller on disk).
-- **crow-flock** — 2048 boids with spatial hash grid, 1000 fixed 1/60 s steps (CPU ms per frame). C+ **0.94 ms** vs Node.js 26 (V8) baseline.mjs - same grid algorithm **1.03 ms** → **1.09x faster**. RAM 17.6 MB vs 49.0 MB; binary 311 KB vs baseline footprint 58.3 MB (192x smaller on disk).
-- **raylib-cplus** — Mandelbrot 320x240 at max_iter 128 (ms per render). C+ **4.06 ms** vs Node.js 26 (V8) Mandelbrot kernel **5.96 ms** → **1.47x faster**. RAM 16.7 MB vs 44.7 MB; binary 1.4 MB vs baseline footprint 58.3 MB (42x smaller on disk).
 
 ## Method
 

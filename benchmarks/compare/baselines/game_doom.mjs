@@ -1,5 +1,5 @@
 // Node.js (V8) baseline for doom-cplus: port of the 960x600 software raycast
-// wall + floor + ceiling pass from games-3d/doom-cplus/src/main.cp.
+// wall + floor + ceiling pass from games/doom-cplus/src/doom_engine.cp.
 // Game simulation, sprites, weapon and HUD are not ported; the camera rotates
 // across frames so the wall pass does the same per-frame work as the game.
 // Usage: node game_doom.mjs [frames]

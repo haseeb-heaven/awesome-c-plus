@@ -1,6 +1,6 @@
 // Node.js (V8) baseline for formula-cplus: port of the 960x600 top-down render
 // (grass clear, 135 track quads, kerbs, centreline, 20 cars) from
-// games-3d/formula-cplus/src/main.cp. The 20-car physics step and HUD/minimap
+// games/formula-cplus/src/main.cp. The 20-car physics step and HUD/minimap
 // are not ported; cars sit on the starting grid as in Race::init.
 // Usage: node game_formula.mjs [frames]
 

@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Cross-project comparison: C+ CLI/infra/AI binaries vs runnable baselines.
 
-For every project in compilers-infra, cli-devtools, ai-agents (plus the demos
-folder) this runs the project's own benchmark workload with the C+ binary and
-with a baseline of the original stack, measuring:
+For every project under apps/ (plus the demos folder) this runs the
+project's own benchmark workload with the C+ binary and with a baseline of the original stack, measuring:
 
   * wall time of the workload (median and min of N runs after warm-up)
   * peak resident set size (/usr/bin/time -l, or ps -o rss= for servers)
@@ -53,28 +52,28 @@ DEVNULL = subprocess.DEVNULL
 # --------------------------------------------------------------------------
 
 BIN = {
-    "python-parser": ROOT / "dist" / "python-parser" / "python-parser-macos-arm64",
-    "cplusdb": ROOT / "dist" / "cplusdb" / "cplusdb-macos-arm64",
-    "rivet-actors": ROOT / "dist" / "rivet-actors" / "rivet-actors-macos-arm64",
-    "stillroom-backend": ROOT / "dist" / "stillroom-backend" / "stillroom-backend-macos-arm64",
-    "catatui": ROOT / "dist" / "catatui" / "catatui-macos-arm64",
-    "cpip": ROOT / "dist" / "cpip" / "cpip-macos-arm64",
-    "uq": ROOT / "dist" / "uq" / "uq-macos-arm64",
-    "mu": ROOT / "dist" / "mu" / "mu-macos-arm64",
-    "macos-computer-use": ROOT / "dist" / "macos-computer-use" / "macos-computer-use-macos-arm64",
-    "cplus-anything": ROOT / "dist" / "cplus-anything" / "cplus-anything-macos-arm64",
+    "python-parser": ROOT / "apps" / "python-parser" / "dist" / "python-parser-macos-arm64",
+    "cplusdb": ROOT / "apps" / "cplusdb" / "dist" / "cplusdb-macos-arm64",
+    "rivet-actors": ROOT / "apps" / "rivet-actors" / "dist" / "rivet-actors-macos-arm64",
+    "stillroom-backend": ROOT / "apps" / "stillroom-backend" / "dist" / "stillroom-backend-macos-arm64",
+    "catatui": ROOT / "apps" / "catatui" / "dist" / "catatui-macos-arm64",
+    "cpip": ROOT / "apps" / "cpip" / "dist" / "cpip-macos-arm64",
+    "uq": ROOT / "apps" / "uq" / "dist" / "uq-macos-arm64",
+    "mu": ROOT / "apps" / "mu" / "dist" / "mu-macos-arm64",
+    "macos-computer-use": ROOT / "apps" / "macos-computer-use" / "dist" / "macos-computer-use-macos-arm64",
+    "cplus-anything": ROOT / "apps" / "cplus-anything" / "dist" / "cplus-anything-macos-arm64",
 }
 FALLBACK = {
-    "python-parser": ROOT / "compilers-infra" / "python-parser" / "bin" / "python-parser",
-    "cplusdb": ROOT / "compilers-infra" / "cplusdb" / "bin" / "cplusdb",
-    "rivet-actors": ROOT / "compilers-infra" / "rivet-actors" / "bin" / "rivet-actors",
-    "stillroom-backend": ROOT / "compilers-infra" / "stillroom-backend" / "bin" / "stillroom",
-    "catatui": ROOT / "cli-devtools" / "catatui" / "bin" / "catatui",
-    "cpip": ROOT / "cli-devtools" / "cpip" / "bin" / "cpip",
-    "uq": ROOT / "cli-devtools" / "uq" / "bin" / "uq",
-    "mu": ROOT / "ai-agents" / "mu" / "bin" / "mu",
-    "macos-computer-use": ROOT / "ai-agents" / "macos-computer-use" / "bin" / "macos-computer-use",
-    "cplus-anything": ROOT / "ai-agents" / "cplus-anything" / "bin" / "cplus-anything",
+    "python-parser": ROOT / "apps" / "python-parser" / "bin" / "python-parser",
+    "cplusdb": ROOT / "apps" / "cplusdb" / "bin" / "cplusdb",
+    "rivet-actors": ROOT / "apps" / "rivet-actors" / "bin" / "rivet-actors",
+    "stillroom-backend": ROOT / "apps" / "stillroom-backend" / "bin" / "stillroom",
+    "catatui": ROOT / "apps" / "catatui" / "bin" / "catatui",
+    "cpip": ROOT / "apps" / "cpip" / "bin" / "cpip",
+    "uq": ROOT / "apps" / "uq" / "bin" / "uq",
+    "mu": ROOT / "apps" / "mu" / "bin" / "mu",
+    "macos-computer-use": ROOT / "apps" / "macos-computer-use" / "bin" / "macos-computer-use",
+    "cplus-anything": ROOT / "apps" / "cplus-anything" / "bin" / "cplus-anything",
 }
 for _k in list(BIN):
     if not BIN[_k].exists() and FALLBACK[_k].exists():
@@ -294,7 +293,7 @@ def make_row(project, workload, cplus_time_ms, baseline_name, baseline_time_ms,
 
 
 # --------------------------------------------------------------------------
-# compilers-infra
+# apps — compilers & infrastructure
 # --------------------------------------------------------------------------
 
 def bench_python_parser():
@@ -684,7 +683,7 @@ def wait_http_custom(port, timeout=8.0):
 
 
 # --------------------------------------------------------------------------
-# cli-devtools
+# apps — CLI & devtools
 # --------------------------------------------------------------------------
 
 def run_curses_in_pty(frames, w, h):
@@ -928,7 +927,7 @@ def bench_uq():
 
 
 # --------------------------------------------------------------------------
-# ai-agents
+# apps — AI agents
 # --------------------------------------------------------------------------
 
 PY_SSE = r'''
@@ -1303,7 +1302,7 @@ def build_markdown(rows, details, host):
                "bytes converted to KB). For long-running servers (rivet-actors, stillroom-backend) the server process's "
                "RSS is read with `ps -o rss= -p <pid>` after the client run. The Python curses baseline reports "
                "`getrusage(RUSAGE_SELF).ru_maxrss`.")
-    out.append("- **Binary size:** the release binary on disk (`dist/<project>/<project>-macos-arm64`) vs the baseline "
+    out.append("- **Binary size:** the release binary on disk (`apps/<project>/dist/<project>-macos-arm64`) vs the baseline "
                "executable (python3, git, screencapture, the Node runtime, or the `cc -O2` plain-C binary).")
     out.append("- **Disk usage (installed footprint):** the C+ binary alone vs the original stack's runtime needed to run "
                "it: python3 executable + libpython + the full stdlib tree (`sysconfig` paths, measured on disk); git binary "

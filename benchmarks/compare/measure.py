@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Comparison harness for apps-desktop + games-3d.
+"""Comparison harness for apps + games.
 
 Measures the C+ release binary against a runnable baseline of the original
 stack for every project and writes benchmarks/compare/rows-desktop-games.json.
@@ -317,11 +317,11 @@ def make_row(project, workload, cplus_time_ms, baseline_name, baseline_time_ms,
     return row
 
 
-# ---- apps-desktop ---------------------------------------------------------
+# ---- apps ---------------------------------------------------------
 def measure_smoo():
     proj = "smoo"
-    binp = ROOT / "apps-desktop" / "smoo" / "bin" / "smoo"
-    sample = ROOT / "apps-desktop" / "smoo" / "samples" / "welcome.txt"
+    binp = ROOT / "apps" / "smoo" / "bin" / "smoo"
+    sample = ROOT / "apps" / "smoo" / "samples" / "welcome.txt"
     big = Path("/tmp/smoo_compare_150k.txt")
     text = sample.read_text()
     big.write_text((text * (150 * 1024 // max(1, len(text)) + 1))[:150 * 1024])
@@ -364,8 +364,8 @@ def measure_smoo():
 
 def measure_red_browser():
     proj = "red-browser"
-    binp = ROOT / "apps-desktop" / "red-browser" / "bin" / "red-browser"
-    home = (ROOT / "apps-desktop" / "red-browser" / "samples" / "home.html").as_uri()
+    binp = ROOT / "apps" / "red-browser" / "bin" / "red-browser"
+    home = (ROOT / "apps" / "red-browser" / "samples" / "home.html").as_uri()
     log("[red-browser] C+ GUI startup / idle RSS ...")
     gui = gui_startup([str(binp), home], settle=5.0, runs=5)
     st = measure_runs([str(binp), "--selftest"], runs=5)
@@ -405,7 +405,7 @@ def measure_red_browser():
 
 def measure_macos_launcher():
     proj = "macos-launcher"
-    binp = ROOT / "apps-desktop" / "macos-launcher" / "bin" / "macos-launcher"
+    binp = ROOT / "apps" / "macos-launcher" / "bin" / "macos-launcher"
     log("[macos-launcher] C+ CLI query + mdfind baseline ...")
     q_ms, _, _ = wall_median([str(binp), "--query", "chr", "--limit", "10"], runs=7)
     q_rss = measure_runs([str(binp), "--query", "chr", "--limit", "10"], runs=1, warmup=0)["rss_kb"]
@@ -447,8 +447,8 @@ def measure_macos_launcher():
 
 def measure_theos_reader():
     proj = "theos-reader"
-    binp = ROOT / "apps-desktop" / "theos-reader" / "bin" / "theos-reader"
-    sample = ROOT / "apps-desktop" / "theos-reader" / "samples" / "sample.txt"
+    binp = ROOT / "apps" / "theos-reader" / "bin" / "theos-reader"
+    sample = ROOT / "apps" / "theos-reader" / "samples" / "sample.txt"
     N_C, N_PY = 20000, 20000
 
     log("[theos-reader] C+ frame layout + Python baseline ...")
@@ -493,7 +493,7 @@ def measure_theos_reader():
 
 def measure_sewing_pattern():
     proj = "sewing-pattern"
-    binp = ROOT / "apps-desktop" / "sewing-pattern" / "bin" / "sewing-pattern"
+    binp = ROOT / "apps" / "sewing-pattern" / "bin" / "sewing-pattern"
     N_C, N_PY = 20000, 500
     log("[sewing-pattern] C+ solver + Python cloth baseline ...")
     cr = measure_runs([str(binp), "--bench", str(N_C)], runs=3)
@@ -526,43 +526,7 @@ def measure_sewing_pattern():
     )
 
 
-# ---- games-3d -------------------------------------------------------------
-def measure_crow_flock():
-    proj = "crow-flock"
-    binp = ROOT / "games-3d" / "crow-flock" / "bin" / "crow-flock"
-    node_src = ROOT / "benchmarks" / "crow-flock" / "baseline.mjs"
-    py_src = ROOT / "benchmarks" / "crow-flock" / "baseline.py"
-    N_C, N_N, N_PY = 1000, 1000, 60
-    log("[crow-flock] C+ vs Node/Python baselines ...")
-    cr = measure_runs([str(binp), "--bench", str(N_C), "--boids", "2048"], runs=3)
-    c_ms = cr["cpu_ms"] / N_C
-    nr = measure_runs([NODE, str(node_src), "2048", str(N_N)], runs=3)
-    n_ms = nr["cpu_ms"] / N_N
-    pr = measure_runs([SYS_PY, str(py_src), "2048", str(N_PY)], runs=1, warmup=0)
-    py_ms = pr["cpu_ms"] / N_PY
-
-    n_fp, n_parts = node_footprint(node_src)
-    note = (
-        f"2048 boids, spatial hash grid, 1/60 s step; CPU time per frame: C+ {c_ms:.3f} ms, Node 26 "
-        f"baseline {n_ms:.3f} ms, Python 3.9 baseline {py_ms:.1f} ms (60 frames). Node is the primary "
-        "baseline; if speedup < 1 the C+ build is slower than V8 on this microbenchmark."
-    )
-    return make_row(
-        proj,
-        "2048 boids with spatial hash grid, 1000 fixed 1/60 s steps (CPU ms per frame)",
-        c_ms, "Node.js 26 (V8) baseline.mjs - same grid algorithm", n_ms,
-        cr["rss_kb"], nr["rss_kb"], file_bytes(binp), n_fp,
-        "node 26 launcher 34 KB + libnode 61.1 MB + baseline.mjs 5 KB = ~61 MB",
-        note,
-        extra={
-            "time_metric": "CPU ms per frame (user+sys / frames, median of 3)",
-            "cplus_steps_per_sec": round(1000.0 / c_ms, 1),
-            "baseline_steps_per_sec": round(1000.0 / n_ms, 1),
-            "python_baseline_ms_per_frame": round(py_ms, 2),
-            "baseline_footprint_parts": n_parts,
-        },
-    )
-
+# ---- games -------------------------------------------------------------
 
 def _kernel_row(proj, builder, node_script, node_frames, workload, c_work_units, note_extra=""):
     """Generic C+ vs Node render-kernel comparison using CPU time per unit."""
@@ -597,7 +561,7 @@ def _kernel_row(proj, builder, node_script, node_frames, workload, c_work_units,
 
 def measure_doom():
     proj = "doom-cplus"
-    binp = ROOT / "games-3d" / "doom-cplus" / "bin" / "doom-cplus"
+    binp = ROOT / "games" / "doom-cplus" / "bin" / "doom-cplus"
     node_src = BASELINES / "game_doom.mjs"
     return _kernel_row(
         proj,
@@ -614,7 +578,7 @@ def measure_doom():
 
 def measure_last_drop():
     proj = "last-drop"
-    binp = ROOT / "games-3d" / "last-drop" / "bin" / "last-drop"
+    binp = ROOT / "games" / "last-drop" / "bin" / "last-drop"
     node_src = BASELINES / "game_lastdrop.mjs"
     return _kernel_row(
         proj,
@@ -630,7 +594,7 @@ def measure_last_drop():
 
 def measure_formula():
     proj = "formula-cplus"
-    binp = ROOT / "games-3d" / "formula-cplus" / "bin" / "formula-cplus"
+    binp = ROOT / "games" / "formula-cplus" / "bin" / "formula-cplus"
     node_src = BASELINES / "game_formula.mjs"
     return _kernel_row(
         proj,
@@ -644,59 +608,7 @@ def measure_formula():
     )
 
 
-def measure_marrow():
-    proj = "marrow-diorama"
-    binp = ROOT / "games-3d" / "marrow-diorama" / "bin" / "marrow-diorama"
-    node_src = BASELINES / "game_marrow.mjs"
-    return _kernel_row(
-        proj,
-        {"binp": binp, "c_cmd": [str(binp), "--bench", "300"], "c_units": 300, "node_units": 20,
-         "baseline_name": "Node.js 26 (V8) port of the voxel DDA raytrace"},
-        node_src, 20,
-        "480x300 voxel DDA raytrace upscaled 2x to 960x600, 300 frames (CPU ms per frame)",
-        300,
-        "C+ --bench also runs 50 chunk-mesh rebuilds inside the process (about 70 ms CPU total); the Node "
-        "baseline ports world generation + the 480x300 voxel DDA raytrace and 2x upscale (HUD/mesher omitted).",
-    )
 
-
-def measure_raylib():
-    proj = "raylib-cplus"
-    binp = ROOT / "games-3d" / "raylib-cplus" / "bin" / "raylib-cplus"
-    node_src = BASELINES / "game_raylib_mandel.mjs"
-    log("[raylib-cplus] mandelbrot C+ vs Node (in-process timers) ...")
-    c_vals, c_rss = [], None
-    for _ in range(3):
-        mr = measure_runs([str(binp), "--demo", "mandel", "--headless", "--iter", "128"], runs=1, warmup=0)
-        d = parse_last_json_any(mr["stdout"])
-        c_vals.append(d["ms"])
-        c_rss = mr["rss_kb"]
-    c_ms = median(c_vals)
-    n_vals, n_rss = [], None
-    for _ in range(3):
-        mr = measure_runs([NODE, str(node_src), "50"], runs=1, warmup=0)
-        d = parse_json_last(mr["stdout"])
-        n_vals.append(d["ms_per_rep"])
-        n_rss = mr["rss_kb"]
-    n_ms = median(n_vals)
-    n_fp, n_parts = node_footprint(node_src)
-    note = (
-        f"In-process timer per 320x240 max_iter-128 render: C+ {c_ms:.3f} ms vs Node {n_ms:.3f} ms "
-        "(both are timers inside the measured program, median of 3; process-startup overhead is excluded). "
-        "The C+ binary also contains the 8080 emulator and step sequencer (not compared here); the Node "
-        "baseline ports only the Mandelbrot kernel. The original JS/Web demos were not runnable locally."
-    )
-    return make_row(
-        proj, "Mandelbrot 320x240 at max_iter 128 (ms per render)",
-        c_ms, "Node.js 26 (V8) Mandelbrot kernel", n_ms,
-        c_rss, n_rss, file_bytes(binp), n_fp,
-        "node 26 launcher 34 KB + libnode 61.1 MB + game_raylib_mandel.mjs 2 KB = ~61 MB",
-        note,
-        extra={
-            "time_metric": "in-process ms per render (median of 3)",
-            "baseline_footprint_parts": n_parts,
-        },
-    )
 
 
 MEASURERS = {
@@ -708,9 +620,6 @@ MEASURERS = {
     "doom-cplus": measure_doom,
     "last-drop": measure_last_drop,
     "formula-cplus": measure_formula,
-    "marrow-diorama": measure_marrow,
-    "crow-flock": measure_crow_flock,
-    "raylib-cplus": measure_raylib,
 }
 
 
