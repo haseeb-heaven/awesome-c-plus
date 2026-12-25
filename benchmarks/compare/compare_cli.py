@@ -52,7 +52,7 @@ DEVNULL = subprocess.DEVNULL
 # --------------------------------------------------------------------------
 
 BIN = {
-    "python-parser": ROOT / "apps" / "python-parser" / "dist" / "python-parser-macos-arm64",
+    "cpython": ROOT / "apps" / "cpython" / "dist" / "cpython-macos-arm64",
     "cplusdb": ROOT / "apps" / "cplusdb" / "dist" / "cplusdb-macos-arm64",
     "rivet-actors": ROOT / "apps" / "rivet-actors" / "dist" / "rivet-actors-macos-arm64",
     "stillroom-backend": ROOT / "apps" / "stillroom-backend" / "dist" / "stillroom-backend-macos-arm64",
@@ -64,7 +64,7 @@ BIN = {
     "cplus-anything": ROOT / "apps" / "cplus-anything" / "dist" / "cplus-anything-macos-arm64",
 }
 FALLBACK = {
-    "python-parser": ROOT / "apps" / "python-parser" / "bin" / "python-parser",
+    "cpython": ROOT / "apps" / "cpython" / "bin" / "cpython",
     "cplusdb": ROOT / "apps" / "cplusdb" / "bin" / "cplusdb",
     "rivet-actors": ROOT / "apps" / "rivet-actors" / "bin" / "rivet-actors",
     "stillroom-backend": ROOT / "apps" / "stillroom-backend" / "bin" / "stillroom",
@@ -296,9 +296,9 @@ def make_row(project, workload, cplus_time_ms, baseline_name, baseline_time_ms,
 # apps — compilers & infrastructure
 # --------------------------------------------------------------------------
 
-def bench_python_parser():
-    mod = import_bench("benchmarks/python-parser/bench.py")
-    binp = str(BIN["python-parser"])
+def bench_cpython():
+    mod = import_bench("benchmarks/cpython/bench.py")
+    binp = str(BIN["cpython"])
     sample = mod.SAMPLE
     c_cmd = [binp, "--stats", str(sample)]
     p_cmd = [sys.executable, "-c", "import ast,sys; ast.parse(open(sys.argv[1]).read())", str(sample)]
@@ -348,7 +348,7 @@ def bench_python_parser():
         f"In-process: C+ {c_inproc_ms:.2f} ms vs CPython ast.parse {py_inproc_ms:.2f} ms.",
         rust_note.strip() if rust_note else "Rust baseline skipped.",
     ]
-    row = make_row("python-parser",
+    row = make_row("cpython",
                    "Parse sample_1000.py (793 lines, 23 KB) once in a fresh process (`--stats` vs `python3 -c 'ast.parse'`)",
                    fine["median_ms"], "CPython 3.15 `ast.parse` (fresh process)", ptime["median_ms"],
                    crss, prss, cbin, pexe, pfoot, pnote, notes)
@@ -1196,7 +1196,7 @@ def bench_demos():
 # --------------------------------------------------------------------------
 
 ORDER = [
-    ("python-parser", bench_python_parser),
+    ("cpython", bench_cpython),
     ("cplusdb", bench_cplusdb),
     ("rivet-actors", bench_rivet_actors),
     ("stillroom-backend", bench_stillroom),

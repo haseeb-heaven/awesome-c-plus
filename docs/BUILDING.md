@@ -58,7 +58,7 @@ Linux packages, but no native Windows compiler binary yet. Options:
 Each project ships a `build.ps1` for the day `c+.exe` is available: it either
 builds (`.\build.ps1 -Release`) or explains why that project is not supported
 on Windows yet. macOS-only projects (`macos-computer-use`, and the AppKit GUIs
-of `smoo`, `red-browser`, `theos-reader`, `sewing-pattern`, `macos-launcher`)
+of `smoo`, `cbrowser`, `theos-reader`, `sewing-pattern`, `macos-launcher`)
 document a headless core build with `c+ build`, and `cplus-anything`'s checker
 is POSIX-only. No Windows binaries are attached to GitHub Releases yet; the
 `windows-x86_64` job in `.github/workflows/release.yml` is disabled and
@@ -131,7 +131,7 @@ It finds `c+` on `PATH`, via `$CPLUS`, or at `~/.capy/work/cplus-sdk/bin/c+`.
 
 ```sh
 scripts/test-all.sh                  # every tests/<project>/
-scripts/test-all.sh python-parser    # only named projects
+scripts/test-all.sh cpython    # only named projects
 ```
 
 Each project's suite is plain Python: `tests/<project>/test_*.py`. The root
@@ -208,7 +208,7 @@ On macOS also clear the quarantine flag if Gatekeeper blocks it:
   (`src/mac_window_stub.c`) and are driven headlessly with `--selftest`,
   `--bench`, or the CLI flags in each project README. The workflow skips
   the rest: `macos-computer-use` is macOS-only by design; `macos-launcher`,
-  `red-browser`, `smoo`, `theos-reader` and `sewing-pattern` compile their C+
+  `cbrowser`, `smoo`, `theos-reader` and `sewing-pattern` compile their C+
   core on Linux but their entry point calls the AppKit `*_gui` shim, which has
   no non-macOS stub.
 - **Windows**: no `-windows-x86_64.exe` assets are published. See
