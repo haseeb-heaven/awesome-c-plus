@@ -1,30 +1,37 @@
-/* game.hp — Pac-Man in Modern C+: maze, ghosts and software rendering.
+/* game.hp — Pac-Man in Modern C+: a faithful port of floooh/pacman.c
+ * (Andre Weissflog's C port of the Namco arcade Pac-Man, MIT).
  *
- * A compact arcade Pac-Man: 28x31 maze, 244 pellets and four power pellets,
- * four ghosts with the classic Blinky/Pinky/Inky/Clyde chase targets, scatter
- * and chase phases, frightened mode, lives, levels and a score.  The same core
- * runs in the native SDL3 window and in the WebAssembly canvas build.
+ * The maze, the tile/pixel movement, the ghost house, the four ghost AIs,
+ * scatter/chase timers, frightened mode, fruit, scoring and the attract
+ * screen follow pacman.c one-to-one, on the original 224x288 logical
+ * resolution (28x36 tiles of 8x8, the playfield is rows 3..33) drawn at 3x
+ * with procedural arcade-style sprites.  Actors move at one logical pixel
+ * per 60 Hz tick, exactly like the original.
  *
- * Controls: arrows/WASD turn (Pac-Man reverses immediately), P pauses,
- * R restarts. Sound events: 1 = pellet, 2 = power pellet, 3 = eat ghost,
- * 4 = death, 5 = level clear.
+ * Controls: arrows / WASD turn, P pauses, R returns to the attract screen.
  */
 #ifndef PACMAN_GAME_HP
 #define PACMAN_GAME_HP
 #include <stdint.h>
 #include <stdio.h>
-#include <math.h>
+#include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include "../../common/fb.hp"
 
-#define PAC_CELL 20
+/* logical (arcade) resolution: 28x36 tiles of 8x8 = 224x288, drawn 3x */
+#define PAC_SCALE 3
+#define PAC_LOG_W 224
+#define PAC_LOG_H 288
+#define PAC_W (PAC_LOG_W * PAC_SCALE)
+#define PAC_H (PAC_LOG_H * PAC_SCALE)
 #define PAC_COLS 28
-#define PAC_ROWS 31
-#define PAC_HUD_H 46
-#define PAC_W (PAC_COLS * PAC_CELL)
-#define PAC_H (PAC_ROWS * PAC_CELL + PAC_HUD_H)
-#define PAC_PI 3.14159265f
+#define PAC_ROWS 36
+#define PAC_TILE 8
+#define PAC_NUM_DOTS 244
+#define PAC_LIVES 3
 
+/* input bitmask — must match web/wasm_shim/game_keys.h and web/game.js */
 #define PAC_KEY_UP (1u << 0)
 #define PAC_KEY_DOWN (1u << 1)
 #define PAC_KEY_LEFT (1u << 2)
@@ -33,648 +40,1484 @@
 #define PAC_KEY_A (1u << 5)
 #define PAC_KEY_S (1u << 6)
 #define PAC_KEY_D (1u << 7)
+#define PAC_KEY_SPACE (1u << 8)
+#define PAC_KEY_ENTER (1u << 23)
 #define PAC_KEY_R (1u << 12)
 #define PAC_KEY_P (1u << 21)
 
-#define PAC_DIR_RIGHT 0
-#define PAC_DIR_LEFT 1
-#define PAC_DIR_UP 2
-#define PAC_DIR_DOWN 3
-#define PAC_DIR_NONE 4
+/* sound event ids (queued by the core, consumed by web/game.js or native audio) */
+#define SND_DOT 1
+#define SND_PILL 2
+#define SND_GHOST 3
+#define SND_DEATH 4
+#define SND_CLEAR 5
+#define SND_FRUIT 6
+#define SND_PRELUDE 7
+#define SND_WEEOOH 8
+#define SND_FRIGHT 9
 
-#define PAC_STATE_PLAY 0
-#define PAC_STATE_DYING 1
-#define PAC_STATE_CLEAR 2
-#define PAC_STATE_OVER 3
+/* directions (same numbering as pacman.c) */
+#define D_RIGHT 0
+#define D_DOWN 1
+#define D_LEFT 2
+#define D_UP 3
 
-#define PAC_GHOST_HOUSE 0
-#define PAC_GHOST_HUNT 1
-#define PAC_GHOST_FRIGHT 2
-#define PAC_GHOST_EATEN 3
+/* ghost AI states */
+#define GS_NONE 0
+#define GS_CHASE 1
+#define GS_SCATTER 2
+#define GS_FRIGHT 3
+#define GS_EYES 4
+#define GS_HOUSE 5
+#define GS_LEAVE 6
+#define GS_ENTER 7
+
+/* freeze bits */
+#define F_PRELUDE 1
+#define F_READY 2
+#define F_EAT_GHOST 4
+#define F_DEAD 8
+#define F_WON 16
+
+/* time triggers */
+#define TR_INTRO 0
+#define TR_GAME 1
+#define TR_READY 2
+#define TR_ROUND 3
+#define TR_WON 4
+#define TR_OVER 5
+#define TR_DOT 6
+#define TR_PILL 7
+#define TR_GHOST 8
+#define TR_PAC 9
+#define TR_FRUIT 10
+#define TR_FORCE 11
+#define TR_FRUIT_ACT 12
+#define TR_FADEIN 13
+#define TR_FADEOUT 14
+#define TR_N 15
+#define TR_NONE 0xFFFFFFFFu
+
+/* tick timings (60 Hz), straight from pacman.c */
+#define PAC_FADE_TICKS 30
+#define PAC_READY_TICKS (2 * 60 + 10)
+#define PAC_GHOST_FREEZE 60
+#define PAC_EATEN_TICKS 60
+#define PAC_DEATH_TICKS 150
+#define PAC_GAMEOVER_TICKS (3 * 60)
+#define PAC_ROUNDWON_TICKS (4 * 60)
+#define PAC_FRUIT_TICKS (10 * 60)
+#define PAC_PRELUDE_TICKS (2 * 60)
+
+/* arcade palette */
+#define C_BLACK 0x000000u
+#define C_WALL 0x2121FFu
+#define C_DOT 0xFFB8AEu
+#define C_PAC 0xFFFF00u
+#define C_BLINKY 0xFF0000u
+#define C_PINKY 0xFFB8FFu
+#define C_INKY 0x00FFFFu
+#define C_CLYDE 0xFFB852u
+#define C_FRIGHT 0x2121FFu
+#define C_WHITE 0xFFFFFFu
+#define C_PUPIL 0x2121FFu
+#define C_TEXT 0xFFFFFFu
+#define C_READY 0xFFFF00u
+#define C_PLAYER1 0x00FFFFu
+#define C_GAMEOVER 0xFF0000u
+
+/* the playfield of pacman.c (rows 3..33), one char per tile;
+   ' ' walkable empty, '.' dot, 'P' energizer, '-' ghost-house door,
+   every other glyph is a wall tile. */
+static const char *PAC_MAZE_MAP[31] = {
+    "0UUUUUUUUUUUU45UUUUUUUUUUUU1",
+    "L............rl............R",
+    "L.ebbf.ebbbf.rl.ebbbf.ebbf.R",
+    "LPr  l.r   l.rl.r   l.r  lPR",
+    "L.guuh.guuuh.gh.guuuh.guuh.R",
+    "L..........................R",
+    "L.ebbf.ef.ebbbbbbf.ef.ebbf.R",
+    "L.guuh.rl.guuyxuuh.rl.guuh.R",
+    "L......rl....rl....rl......R",
+    "2BBBBf.rzbbf rl ebbwl.eBBBB3",
+    "     L.rxuuh gh guuyl.R     ",
+    "     L.rl          rl.R     ",
+    "     L.rl mjs--tjn rl.R     ",
+    "UUUUUh.gh i      q gh.gUUUUU",
+    "      .   i      q   .      ",
+    "BBBBBf.ef i      q ef.eBBBBB",
+    "     L.rl okkkkkkp rl.R     ",
+    "     L.rl          rl.R     ",
+    "     L.rl ebbbbbbf rl.R     ",
+    "0UUUUh.gh guuyxuuh gh.gUUUU1",
+    "L............rl............R",
+    "L.ebbf.ebbbf.rl.ebbbf.ebbf.R",
+    "L.guyl.guuuh.gh.guuuh.rxuh.R",
+    "LP..rl.......  .......rl..PR",
+    "6bf.rl.ef.ebbbbbbf.ef.rl.eb8",
+    "7uh.gh.rl.guuyxuuh.rl.gh.gu9",
+    "L......rl....rl....rl......R",
+    "L.ebbbbwzbbf.rl.ebbwzbbbbf.R",
+    "L.guuuuuuuuh.gh.guuuuuuuuh.R",
+    "L..........................R",
+    "2BBBBBBBBBBBBBBBBBBBBBBBBBB3",
+};
+
+/* fruit per round 0.. (pacman.c levelspec_table) and its bonus in points */
+static const int PAC_FRUIT_ROUND[21] = { 1, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 8, 8, 8, 8, 8, 8, 8 };
+static const int PAC_FRUIT_BONUS[9] = { 0, 100, 300, 500, 700, 1000, 2000, 3000, 5000 };
+static const int PAC_FRIGHT_TICKS[21] = {
+    6 * 60, 5 * 60, 4 * 60, 3 * 60, 2 * 60, 5 * 60, 2 * 60, 2 * 60, 1 * 60, 5 * 60,
+    2 * 60, 1 * 60, 1 * 60, 3 * 60, 1 * 60, 1 * 60, 1, 1 * 60, 1, 1, 1
+};
+
+static const int PAC_DX[4] = { 1, 0, -1, 0 };
+static const int PAC_DY[4] = { 0, 1, 0, -1 };
+static const int PAC_SCATTER_X[4] = { 25, 2, 27, 0 };
+static const int PAC_SCATTER_Y[4] = { 0, 0, 34, 34 };
+static const int PAC_HOUSE_X[4] = { 14 * 8, 14 * 8, 12 * 8, 16 * 8 };
+static const int PAC_HOUSE_Y[4] = { 17 * 8 + 4, 17 * 8 + 4, 17 * 8 + 4, 17 * 8 + 4 };
+
+/* ---- procedural sprite drawing (logical 224x288 pixels, 3x on screen) ---- */
+static inline void pac_lpx(Framebuffer *fb, int x, int y, uint32_t c) {
+    fb_rect(fb, x * PAC_SCALE, y * PAC_SCALE, PAC_SCALE, PAC_SCALE, c);
+}
+
+static void pac_draw_pacman(Framebuffer *fb, int ox, int oy, int dir, int phase, uint32_t col) {
+    /* phase 0 = mouth open, 1 = half, 2 = closed */
+    float mouth = 0.0f;
+    if (phase == 0) mouth = 0.64f;
+    else if (phase == 1) mouth = 0.30f;
+    float face = 0.0f;
+    if (dir == D_LEFT) face = 3.14159265f;
+    else if (dir == D_UP) face = -1.57079633f;
+    else if (dir == D_DOWN) face = 1.57079633f;
+    for (int py = 0; py < 16; py++) {
+        for (int px = 0; px < 16; px++) {
+            float dx = (float)px + 0.5f - 8.0f;
+            float dy = (float)py + 0.5f - 8.0f;
+            if (dx * dx + dy * dy > 49.0f) continue;
+            if (mouth > 0.0f) {
+                float a = atan2f(dy, dx) - face;
+                if (a > 3.14159265f) a -= 6.2831853f;
+                if (a < -3.14159265f) a += 6.2831853f;
+                if (a > -mouth && a < mouth) continue;
+            }
+            pac_lpx(fb, ox + px, oy + py, col);
+        }
+    }
+}
+
+static void pac_draw_death(Framebuffer *fb, int ox, int oy, int frame) {
+    /* mouth opens wider and wider until the body is gone (12 frames) */
+    float mouth = 0.25f + (float)frame * (3.14159265f - 0.25f) / 11.0f;
+    if (frame >= 11) return;
+    for (int py = 0; py < 16; py++) {
+        for (int px = 0; px < 16; px++) {
+            float dx = (float)px + 0.5f - 8.0f;
+            float dy = (float)py + 0.5f - 8.0f;
+            if (dx * dx + dy * dy > 49.0f) continue;
+            float a = atan2f(dy, dx);
+            if (a > -mouth && a < mouth) continue;
+            pac_lpx(fb, ox + px, oy + py, C_PAC);
+        }
+    }
+}
+
+static void pac_draw_ghost(Framebuffer *fb, int ox, int oy, int kind, int dir, int phase, int mode, int blink) {
+    /* mode 0 = normal, 1 = frightened, 2 = eyes only */
+    uint32_t body = C_BLINKY;
+    if (kind == 1) body = C_PINKY;
+    else if (kind == 2) body = C_INKY;
+    else if (kind == 3) body = C_CLYDE;
+    uint32_t feat = C_WHITE;
+    uint32_t pupil = C_PUPIL;
+    if (mode == 1) {
+        body = blink ? C_WHITE : C_FRIGHT;
+        feat = blink ? C_GAMEOVER : C_WHITE;
+        pupil = feat;
+    }
+    if (mode != 2) {
+        for (int py = 0; py < 16; py++) {
+            for (int px = 0; px < 16; px++) {
+                int filled = 0;
+                if (py >= 1 && py <= 11) {
+                    if (py <= 8) {
+                        float dx = (float)px + 0.5f - 8.0f;
+                        float dy = (float)py + 0.5f - 8.0f;
+                        if (dx * dx + dy * dy <= 49.0f) filled = 1;
+                    } else if (px >= 1 && px <= 14) {
+                        filled = 1;
+                    }
+                } else if (py >= 12 && py <= 14) {
+                    int m = (px + (phase ? 2 : 0)) % 4;
+                    if (px >= 1 && px <= 14) {
+                        if (py == 12) filled = 1;
+                        else if (py == 13) filled = (m != 3);
+                        else filled = (m == 0 || m == 1);
+                    }
+                }
+                if (filled) pac_lpx(fb, ox + px, oy + py, body);
+            }
+        }
+    }
+    if (mode == 1) {
+        /* frightened face: two square eyes and a zig-zag mouth */
+        for (int e = 0; e < 2; e++) {
+            int ex = e == 0 ? 4 : 10;
+            for (int yy = 0; yy < 2; yy++)
+                for (int xx = 0; xx < 2; xx++)
+                    pac_lpx(fb, ox + ex + xx, oy + 6 + yy, feat);
+        }
+        for (int px = 2; px <= 13; px++) {
+            int row = 11 + ((px % 4) < 2 ? 0 : 1);
+            if (px % 4 != 3) pac_lpx(fb, ox + px, oy + row, feat);
+        }
+        return;
+    }
+    /* eyes: whites + pupils shifted towards the travel direction */
+    float ex[2];
+    ex[0] = 5.1f;
+    ex[1] = 10.9f;
+    float ey = 6.4f;
+    for (int e = 0; e < 2; e++) {
+        for (int py = 2; py <= 10; py++) {
+            for (int px = 0; px < 16; px++) {
+                float dx = ((float)px + 0.5f - ex[e]) / 2.3f;
+                float dy = ((float)py + 0.5f - ey) / 2.9f;
+                if (dx * dx + dy * dy <= 1.0f) pac_lpx(fb, ox + px, oy + py, C_WHITE);
+            }
+        }
+        float pxc = ex[e] + (float)PAC_DX[dir] * 1.25f;
+        float pyc = ey + (float)PAC_DY[dir] * 1.35f;
+        for (int py = 2; py <= 10; py++) {
+            for (int px = 0; px < 16; px++) {
+                float dx = (float)px + 0.5f - pxc;
+                float dy = (float)py + 0.5f - pyc;
+                if (dx * dx + dy * dy <= 1.7f) pac_lpx(fb, ox + px, oy + py, pupil);
+            }
+        }
+    }
+}
+
+static void pac_draw_fruit(Framebuffer *fb, int ox, int oy, int fruit) {
+    uint32_t red = 0xDE0000u, green = 0x00C000u, yellow = 0xFFD800u, purple = 0xB060FFu;
+    uint32_t white = 0xFFFFFFu, orange = 0xFF8040u, grey = 0xD0D0E0u;
+    if (fruit == 1) { /* cherries */
+        for (int py = 0; py < 16; py++) {
+            for (int px = 0; px < 16; px++) {
+                float x = (float)px + 0.5f, y = (float)py + 0.5f;
+                float d1 = (x - 4.5f) * (x - 4.5f) + (y - 10.5f) * (y - 10.5f);
+                float d2 = (x - 11.0f) * (x - 11.0f) + (y - 11.0f) * (y - 11.0f);
+                if (d1 <= 10.5f || d2 <= 10.5f) pac_lpx(fb, ox + px, oy + py, red);
+            }
+        }
+        for (int k = 0; k < 7; k++) {
+            pac_lpx(fb, ox + 4 + k / 2, oy + 7 - k, green);
+            pac_lpx(fb, ox + 11 - k / 3, oy + 8 - k, green);
+        }
+        pac_lpx(fb, ox + 3, oy + 9, white);
+        pac_lpx(fb, ox + 10, oy + 10, white);
+    } else if (fruit == 2) { /* strawberry */
+        for (int py = 0; py < 16; py++) {
+            for (int px = 0; px < 16; px++) {
+                float x = (float)px + 0.5f - 8.0f, y = (float)py + 0.5f - 9.5f;
+                float w = 5.0f - (y < 0.0f ? -y * 0.55f : 0.0f);
+                if (y > -4.0f && y < 5.5f && x * x <= w * w * (1.0f - y * y / 45.0f)) pac_lpx(fb, ox + px, oy + py, red);
+            }
+        }
+        for (int px = 4; px <= 11; px++) { pac_lpx(fb, ox + px, oy + 3, green); }
+        pac_lpx(fb, ox + 7, oy + 1, green); pac_lpx(fb, ox + 8, oy + 1, green); pac_lpx(fb, ox + 7, oy + 2, green);
+        pac_lpx(fb, ox + 6, oy + 7, white); pac_lpx(fb, ox + 10, oy + 8, white); pac_lpx(fb, ox + 7, oy + 11, white); pac_lpx(fb, ox + 5, oy + 10, white);
+    } else if (fruit == 3) { /* peach */
+        for (int py = 0; py < 16; py++) {
+            for (int px = 0; px < 16; px++) {
+                float x = (float)px + 0.5f - 8.0f, y = (float)py + 0.5f - 9.5f;
+                if (x * x + y * y <= 22.0f) pac_lpx(fb, ox + px, oy + py, orange);
+            }
+        }
+        pac_lpx(fb, ox + 7, oy + 2, green); pac_lpx(fb, ox + 8, oy + 3, green); pac_lpx(fb, ox + 9, oy + 3, green);
+        pac_lpx(fb, ox + 5, oy + 7, yellow); pac_lpx(fb, ox + 6, oy + 7, yellow);
+    } else if (fruit == 4) { /* apple */
+        for (int py = 0; py < 16; py++) {
+            for (int px = 0; px < 16; px++) {
+                float x = (float)px + 0.5f - 8.0f, y = (float)py + 0.5f - 9.5f;
+                if (x * x / 26.0f + y * y / 20.0f <= 1.0f) pac_lpx(fb, ox + px, oy + py, red);
+            }
+        }
+        pac_lpx(fb, ox + 8, oy + 3, green); pac_lpx(fb, ox + 9, oy + 2, green); pac_lpx(fb, ox + 7, oy + 2, green);
+        pac_lpx(fb, ox + 5, oy + 7, white);
+    } else if (fruit == 5) { /* grapes */
+        for (int r = 0; r < 3; r++) {
+            for (int c = 0; c < 3 - (r == 2 ? 1 : 0); c++) {
+                float cx = 5.0f + c * 3.2f - (r == 2 ? 1.6f : 0.0f);
+                float cy = 6.0f + r * 3.2f;
+                for (int py = 0; py < 16; py++)
+                    for (int px = 0; px < 16; px++) {
+                        float dx = (float)px + 0.5f - cx - 1.0f, dy = (float)py + 0.5f - cy;
+                        if (dx * dx + dy * dy <= 3.4f) pac_lpx(fb, ox + px, oy + py, purple);
+                    }
+            }
+        }
+        pac_lpx(fb, ox + 8, oy + 1, green); pac_lpx(fb, ox + 9, oy + 2, green); pac_lpx(fb, ox + 8, oy + 2, green);
+    } else if (fruit == 6) { /* galaxian flagship */
+        for (int py = 0; py < 16; py++) {
+            for (int px = 0; px < 16; px++) {
+                int ax = px > 8 ? px - 8 : 8 - px;
+                float ayp = (float)py + 0.5f;
+                if (ayp <= 12.0f && (float)ax <= 1.2f + (ayp - 3.0f) * 0.75f && ayp >= 3.0f) pac_lpx(fb, ox + px, oy + py, yellow);
+                else if (ayp >= 8.0f && ayp <= 11.0f && ax <= 6 && (float)ax >= 1.0f + (ayp - 8.0f) * 0.0f && px % 2 == 0) pac_lpx(fb, ox + px, oy + py, C_INKY);
+            }
+        }
+        pac_lpx(fb, ox + 8, oy + 5, C_GAMEOVER);
+    } else if (fruit == 7) { /* bell */
+        for (int py = 0; py < 16; py++) {
+            for (int px = 0; px < 16; px++) {
+                float y = (float)py + 0.5f - 2.0f;
+                if (y < 0.0f || y > 11.0f) continue;
+                float w = 1.0f + y * 0.55f;
+                if (y < 8.0f && fabsf((float)px + 0.5f - 8.0f) <= w) pac_lpx(fb, ox + px, oy + py, yellow);
+                else if (y >= 8.0f && y <= 11.0f && fabsf((float)px + 0.5f - 8.0f) <= w + 0.4f) pac_lpx(fb, ox + px, oy + py, yellow);
+            }
+        }
+        pac_lpx(fb, ox + 7, oy + 13, white); pac_lpx(fb, ox + 8, oy + 13, white);
+    } else if (fruit == 8) { /* key */
+        for (int py = 0; py < 16; py++) {
+            for (int px = 0; px < 16; px++) {
+                float x = (float)px + 0.5f - 8.0f, y = (float)py + 0.5f - 5.0f;
+                float r = sqrtf(x * x + y * y);
+                if (r >= 1.4f && r <= 3.2f) pac_lpx(fb, ox + px, oy + py, grey);
+            }
+        }
+        for (int py = 8; py <= 14; py++) { pac_lpx(fb, ox + 7, oy + py, grey); pac_lpx(fb, ox + 8, oy + py, grey); }
+        pac_lpx(fb, ox + 9, oy + 12, grey); pac_lpx(fb, ox + 10, oy + 12, grey);
+        pac_lpx(fb, ox + 9, oy + 14, grey); pac_lpx(fb, ox + 10, oy + 14, grey);
+    }
+}
+
+/* draw text on the tile grid: 8 logical px per character, 7 px tall glyphs */
+static void pac_text(Framebuffer *fb, int tx, int ty, const char *s, uint32_t col) {
+    int x = tx * 8 + 1;
+    int y = ty * 8;
+    for (; *s; s++) {
+        int ch = (unsigned char)*s;
+        if (ch < 32 || ch > 127) ch = ' ';
+        const unsigned char *g = FB_FONT[ch - 32];
+        for (int c = 0; c < 5; c++)
+            for (int r = 0; r < 7; r++)
+                if (g[c] & (1 << r)) pac_lpx(fb, x + c, y + r, col);
+        x += 8;
+    }
+}
+
+static void pac_text_end(Framebuffer *fb, int tx_right, int ty, const char *s, uint32_t col) {
+    int n = (int)strlen(s);
+    pac_text(fb, tx_right - n + 1, ty, s, col);
+}
 
 class PacGame {
-    char grid[PAC_ROWS][PAC_COLS + 1];
-    int pellets_left;
-    int score;
-    int lives;
-    int level;
-    int state;
-    float state_timer;
-    float clock;
+    char grid[PAC_ROWS][PAC_COLS];
+    uint8_t bgmask[PAC_LOG_W * PAC_LOG_H];
+    int bg_ready;
+
+    uint32_t tick;
+    float acc;
     int paused;
-    int sound;
-    float fright_timer;
-    int ghost_combo;
-    int scatter;
-    float phase_timer;
+    int screen;      /* 0 = attract screen, 1 = game */
+    uint32_t tr[TR_N];
+
+    int freeze;
+    int round_num;
+    uint32_t score;
+    uint32_t hiscore;
+    int lives;
+    int ghosts_eaten;
+    int dots_eaten;
+    int global_dot_active;
+    int global_dot_counter;
+    int active_fruit;
+    int game_over_shown;
+    int actors_ready;
+    int fruit_score_show;
+    int anykey;
+    int in_enabled;
+    int in_up, in_down, in_left, in_right;
     uint32_t rng;
 
-    int ptx, pty, pdir, pdesire;
-    float pprog;
-    int gtx[4], gty[4], gdir[4], gstate[4];
-    float gprog[4];
-    float grelease[4];
-    float gbob[4];
+    /* actors, positions are sprite centres in logical pixels */
+    int ppx, ppy, pdir, panim;
+    int gpx[4], gpy[4], gdir[4], gnext[4], gstate[4], ganim[4];
+    int gtx[4], gty[4];
+    uint32_t gfright[4], geaten[4];
+    int gdot[4], glimit[4];
 
-    char tile_at(int tx, int ty);
-    int walkable_pac(int tx, int ty);
-    int walkable_ghost(int tx, int ty);
-    int is_house(int tx, int ty);
-    int maze_wall(int tx, int ty);
-    void reset_positions(void);
-    void load_level(void);
-    void pac_arrive(void);
-    void pac_advance(float dist);
-    void ghost_target(int i, int *tx, int *ty);
-    int ghost_walkable_for(int i, int tx, int ty);
-    void ghost_choose_dir(int i);
-    void ghost_advance(int i, float dist);
-    void eat_at(void);
-    void check_collisions(void);
-    float entity_x(int tx, int ty, int dir, float prog, int *out_tx);
-    void draw_pacman(Framebuffer *fb, int cx, int cy, int r, int dir, float mouth);
-    void draw_ghost(Framebuffer *fb, int i, int cx, int cy);
-    void draw_maze(Framebuffer *fb);
+    int sq[16];
+    int sq_head, sq_tail;
+
+    /* ---- trigger helpers (same semantics as pacman.c) ---- */
+    void tr_start(int i) { this->tr[i] = this->tick + 1; }
+    void tr_after(int i, uint32_t d) { this->tr[i] = this->tick + d; }
+    void tr_stop(int i) { this->tr[i] = TR_NONE; }
+    int tr_now(int i) { return this->tr[i] == this->tick; }
+    uint32_t tr_since(int i) {
+        if (this->tr[i] == TR_NONE) return TR_NONE;
+        if (this->tick >= this->tr[i]) return this->tick - this->tr[i];
+        return TR_NONE;
+    }
+    int tr_after_once(int i, uint32_t n) { return this->tr_since(i) == n; }
+    int tr_at_least(int i, uint32_t n) { uint32_t s = this->tr_since(i); return s != TR_NONE && s >= n; }
+    int tr_before(int i, uint32_t n) { uint32_t s = this->tr_since(i); return s != TR_NONE && s < n; }
+
+    void snd_push(int id) {
+        int next = (this->sq_tail + 1) & 15;
+        if (next == this->sq_head) return;
+        this->sq[this->sq_tail] = id;
+        this->sq_tail = next;
+    }
+    void snd_clear(void) { this->sq_head = this->sq_tail = 0; }
+
+    uint32_t xorshift32(void) {
+        uint32_t x = this->rng;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        this->rng = x;
+        return x;
+    }
+
+    /* ---- maze ---- */
+    int is_wall(int tx, int ty) {
+        if (tx < 0 || tx >= PAC_COLS || ty < 3 || ty > 33) return 0;
+        return this->grid[ty][tx] == '#';
+    }
+    int is_blocking(int tx, int ty) {
+        if (tx < 0) tx = 0; else if (tx >= PAC_COLS) tx = PAC_COLS - 1;
+        if (ty < 3) ty = 3; else if (ty >= PAC_ROWS - 2) ty = PAC_ROWS - 3;
+        char c = this->grid[ty][tx];
+        return c == '#' || c == '-';
+    }
+    int in_tunnel(int tx, int ty) { return ty == 17 && (tx <= 5 || tx >= 22); }
+    int in_redzone(int tx, int ty) { return tx >= 11 && tx <= 16 && (ty == 14 || ty == 26); }
+
+    void load_maze(void) {
+        for (int y = 0; y < PAC_ROWS; y++)
+            for (int x = 0; x < PAC_COLS; x++)
+                this->grid[y][x] = ' ';
+        for (int y = 0; y < 31; y++) {
+            const char *row = PAC_MAZE_MAP[y];
+            for (int x = 0; x < PAC_COLS; x++) {
+                char c = row[x];
+                char g = '#';
+                if (c == '.') g = '.';
+                else if (c == 'P') g = 'o';
+                else if (c == ' ') g = ' ';
+                else if (c == '-') g = '-';
+                this->grid[y + 3][x] = g;
+            }
+        }
+    }
+
+    /* wall pixel mask: double-line blue walls with rounded convex corners */
+    void build_bg(void) {
+        memset(this->bgmask, 0, sizeof(this->bgmask));
+        for (int ty = 3; ty <= 33; ty++) {
+            for (int tx = 0; tx < PAC_COLS; tx++) {
+                if (this->grid[ty][tx] != '#') continue;
+                int n = this->is_wall(tx, ty - 1);
+                int s = this->is_wall(tx, ty + 1);
+                int w = this->is_wall(tx - 1, ty);
+                int e = this->is_wall(tx + 1, ty);
+                int ox = tx * 8, oy = ty * 8;
+                for (int py = 0; py < 8; py++) {
+                    for (int px = 0; px < 8; px++) {
+                        int ink = 0;
+                        if (!n && (py == 0 || py == 2)) ink = 1;
+                        if (!s && (py == 7 || py == 5)) ink = 1;
+                        if (!w && (px == 0 || px == 2)) ink = 1;
+                        if (!e && (px == 7 || px == 5)) ink = 1;
+                        /* rounded convex corners */
+                        if (!n && !e && px >= 4 && py <= 3) {
+                            float dx = (float)px + 0.5f - 4.0f, dy = (float)py + 0.5f - 4.0f;
+                            float r = sqrtf(dx * dx + dy * dy);
+                            ink = ((r >= 3.0f && r <= 4.0f) || (r >= 1.0f && r <= 2.0f));
+                        } else if (!n && !w && px <= 3 && py <= 3) {
+                            float dx = (float)px + 0.5f - 4.0f, dy = (float)py + 0.5f - 4.0f;
+                            float r = sqrtf(dx * dx + dy * dy);
+                            ink = ((r >= 3.0f && r <= 4.0f) || (r >= 1.0f && r <= 2.0f));
+                        } else if (!s && !e && px >= 4 && py >= 4) {
+                            float dx = (float)px + 0.5f - 4.0f, dy = (float)py + 0.5f - 4.0f;
+                            float r = sqrtf(dx * dx + dy * dy);
+                            ink = ((r >= 3.0f && r <= 4.0f) || (r >= 1.0f && r <= 2.0f));
+                        } else if (!s && !w && px <= 3 && py >= 4) {
+                            float dx = (float)px + 0.5f - 4.0f, dy = (float)py + 0.5f - 4.0f;
+                            float r = sqrtf(dx * dx + dy * dy);
+                            ink = ((r >= 3.0f && r <= 4.0f) || (r >= 1.0f && r <= 2.0f));
+                        }
+                        if (ink) this->bgmask[(oy + py) * PAC_LOG_W + (ox + px)] = 1;
+                    }
+                }
+            }
+        }
+        this->bg_ready = 1;
+    }
+
+    /* ---- movement (ported from pacman.c) ---- */
+    int can_move(int x, int y, int dir, int corner) {
+        int dx = PAC_DX[dir], dy = PAC_DY[dir];
+        int mx = 4 - (x % 8), my = 4 - (y % 8);
+        int move_mid = (dy != 0) ? my : mx;
+        int perp_mid = (dy != 0) ? mx : my;
+        int tx = x / 8 + dx, ty = y / 8 + dy;
+        int blocked = this->is_blocking(tx, ty);
+        if ((!corner && perp_mid != 0) || (blocked && move_mid == 0)) return 0;
+        return 1;
+    }
+
+    void move_xy(int dir, int corner, int x, int y, int *ox, int *oy) {
+        int dx = PAC_DX[dir], dy = PAC_DY[dir];
+        int nx = x + dx, ny = y + dy;
+        if (corner) {
+            int mx = 4 - (nx % 8), my = 4 - (ny % 8);
+            if (dx != 0) {
+                if (my < 0) ny--;
+                else if (my > 0) ny++;
+            } else if (dy != 0) {
+                if (mx < 0) nx--;
+                else if (mx > 0) nx++;
+            }
+        }
+        if (nx < 0) nx = PAC_LOG_W - 1;
+        else if (nx >= PAC_LOG_W) nx = 0;
+        *ox = nx;
+        *oy = ny;
+    }
+
+    int input_dir(int default_dir) {
+        if (!this->in_enabled) return default_dir;
+        if (this->in_up) return D_UP;
+        if (this->in_down) return D_DOWN;
+        if (this->in_right) return D_RIGHT;
+        if (this->in_left) return D_LEFT;
+        return default_dir;
+    }
+
+    int fruit_of_round(int r) {
+        if (r < 0) return 0;
+        if (r > 20) r = 20;
+        return PAC_FRUIT_ROUND[r];
+    }
+    int fright_ticks_of_round(int r) {
+        if (r < 0) r = 0;
+        if (r > 20) r = 20;
+        return PAC_FRIGHT_TICKS[r];
+    }
+
+    /* ---- round / game setup ---- */
+    void game_init(void) {
+        this->in_enabled = 1;
+        this->tr_stop(TR_WON);
+        this->tr_stop(TR_OVER);
+        this->tr_stop(TR_DOT);
+        this->tr_stop(TR_PILL);
+        this->tr_stop(TR_GHOST);
+        this->tr_stop(TR_PAC);
+        this->tr_stop(TR_FRUIT);
+        this->tr_stop(TR_FORCE);
+        this->tr_stop(TR_FRUIT_ACT);
+        this->round_num = 0;
+        this->freeze = F_PRELUDE;
+        this->lives = PAC_LIVES;
+        this->global_dot_active = 0;
+        this->global_dot_counter = 0;
+        this->dots_eaten = 0;
+        this->score = 0;
+        this->ghosts_eaten = 0;
+        this->active_fruit = 0;
+        this->game_over_shown = 0;
+        this->actors_ready = 0;
+        this->fruit_score_show = 0;
+        this->load_maze();
+    }
+
+    void game_round_init(void) {
+        if (this->dots_eaten == PAC_NUM_DOTS) {
+            this->round_num++;
+            this->dots_eaten = 0;
+            this->load_maze();
+            this->global_dot_active = 0;
+        } else {
+            if (this->lives != PAC_LIVES) {
+                this->global_dot_active = 1;
+                this->global_dot_counter = 0;
+            }
+            this->lives--;
+        }
+        this->active_fruit = 0;
+        this->freeze = F_READY;
+        this->rng = 0x12345678u;
+        this->ghosts_eaten = 0;
+        this->tr_stop(TR_WON);
+        this->tr_stop(TR_OVER);
+        this->tr_stop(TR_DOT);
+        this->tr_stop(TR_PILL);
+        this->tr_stop(TR_GHOST);
+        this->tr_stop(TR_PAC);
+        this->tr_stop(TR_FRUIT);
+        this->tr_stop(TR_FRUIT_ACT);
+        this->tr_start(TR_FORCE);
+
+        this->ppx = 14 * 8;
+        this->ppy = 26 * 8 + 4;
+        this->pdir = D_LEFT;
+        this->panim = 0;
+
+        for (int i = 0; i < 4; i++) {
+            this->gpx[i] = PAC_HOUSE_X[i];
+            this->gpy[i] = PAC_HOUSE_Y[i];
+            this->gdir[i] = D_UP;
+            this->gnext[i] = D_UP;
+            this->gtx[i] = 0;
+            this->gty[i] = 0;
+            this->ganim[i] = 0;
+            this->gfright[i] = TR_NONE;
+            this->geaten[i] = TR_NONE;
+            this->gdot[i] = 0;
+            this->glimit[i] = 0;
+        }
+        /* Blinky starts outside the house looking left, in scatter mode */
+        this->gpx[0] = 14 * 8;
+        this->gpy[0] = 14 * 8 + 4;
+        this->gdir[0] = D_LEFT;
+        this->gnext[0] = D_LEFT;
+        this->gstate[0] = GS_SCATTER;
+        /* Pinky waits in the middle of the house, moving down */
+        this->gstate[1] = GS_HOUSE;
+        this->gdir[1] = D_DOWN;
+        this->gnext[1] = D_DOWN;
+        /* Inky (left) and Clyde (right) wait and leave after 30 / 60 dots */
+        this->gstate[2] = GS_HOUSE;
+        this->glimit[2] = 30;
+        this->gstate[3] = GS_HOUSE;
+        this->glimit[3] = 60;
+        this->game_over_shown = 0;
+        this->actors_ready = 1;
+        this->fruit_score_show = 0;
+    }
+
+    /* ---- pac-man ---- */
+    int pac_should_move(void) {
+        if (this->tr_now(TR_DOT)) return 0;
+        if (this->tr_since(TR_PILL) < 3) return 0;
+        return (this->tick % 8) != 0;
+    }
+
+    void dots_eaten_update(void) {
+        this->dots_eaten++;
+        if (this->dots_eaten == PAC_NUM_DOTS) {
+            this->tr_start(TR_WON);
+            this->snd_clear();
+        } else if (this->dots_eaten == 70 || this->dots_eaten == 170) {
+            this->tr_start(TR_FRUIT_ACT);
+        }
+        this->snd_push(SND_DOT);
+    }
+
+    void ghosthouse_dot_counters(void) {
+        if (this->global_dot_active) {
+            this->global_dot_counter++;
+        } else {
+            for (int i = 0; i < 4; i++) {
+                if (this->gdot[i] < this->glimit[i]) {
+                    this->gdot[i]++;
+                    break;
+                }
+            }
+        }
+    }
+
+    /* ---- ghosts ---- */
+    int scatter_chase_phase(void) {
+        uint32_t t = this->tr_since(TR_ROUND);
+        if (t == TR_NONE) t = 0;
+        if (t < 7 * 60) return GS_SCATTER;
+        if (t < 27 * 60) return GS_CHASE;
+        if (t < 34 * 60) return GS_SCATTER;
+        if (t < 54 * 60) return GS_CHASE;
+        if (t < 59 * 60) return GS_SCATTER;
+        if (t < 79 * 60) return GS_CHASE;
+        if (t < 84 * 60) return GS_SCATTER;
+        return GS_CHASE;
+    }
+
+    int ghost_speed(int i) {
+        int st = this->gstate[i];
+        if (st == GS_HOUSE || st == GS_LEAVE) return this->tick & 1;
+        if (st == GS_FRIGHT) return this->tick & 1;
+        if (st == GS_EYES || st == GS_ENTER) return (this->tick & 1) ? 1 : 2;
+        int tx = this->gpx[i] / 8, ty = this->gpy[i] / 8;
+        if (this->in_tunnel(tx, ty)) return ((this->tick * 2) % 4) ? 1 : 0;
+        return (this->tick % 7) ? 1 : 0;
+    }
+
+    int near2(int x, int y, int tx, int ty, int tol) {
+        return abs(x - tx) <= tol && abs(y - ty) <= tol;
+    }
+
+    void update_ghost_state(int i) {
+        int new_state = this->gstate[i];
+        int st = this->gstate[i];
+        if (st == GS_EYES) {
+            if (this->near2(this->gpx[i], this->gpy[i], 14 * 8, 14 * 8 + 4, 1))
+                new_state = GS_ENTER;
+        } else if (st == GS_ENTER) {
+            if (this->near2(this->gpx[i], this->gpy[i], PAC_HOUSE_X[i], PAC_HOUSE_Y[i], 1))
+                new_state = GS_LEAVE;
+        } else if (st == GS_HOUSE) {
+            if (this->tr_after_once(TR_FORCE, 4 * 60)) {
+                new_state = GS_LEAVE;
+                this->tr_start(TR_FORCE);
+            } else if (this->global_dot_active) {
+                if (i == 1 && this->global_dot_counter == 7) new_state = GS_LEAVE;
+                else if (i == 2 && this->global_dot_counter == 17) new_state = GS_LEAVE;
+                else if (i == 3 && this->global_dot_counter == 32) {
+                    new_state = GS_LEAVE;
+                    this->global_dot_active = 0;
+                }
+            } else if (this->gdot[i] == this->glimit[i]) {
+                new_state = GS_LEAVE;
+            }
+        } else if (st == GS_LEAVE) {
+            if (this->gpy[i] == 14 * 8 + 4) new_state = GS_SCATTER;
+        } else {
+            if (this->tr_before_gf(i, (uint32_t)this->fright_ticks_of_round(this->round_num)))
+                new_state = GS_FRIGHT;
+            else
+                new_state = this->scatter_chase_phase();
+        }
+        if (new_state != st) {
+            if (st == GS_LEAVE) {
+                this->gnext[i] = D_LEFT;
+                this->gdir[i] = D_LEFT;
+            } else if (st == GS_ENTER) {
+                this->gfright[i] = TR_NONE;
+            } else if (st == GS_FRIGHT) {
+                /* no reversal when frightened ends */
+            } else if (st == GS_SCATTER || st == GS_CHASE) {
+                this->gnext[i] = this->gdir[i] ^ 2;
+            }
+            this->gstate[i] = new_state;
+        }
+    }
+
+    int tr_before_gf(int i, uint32_t n) {
+        if (this->gfright[i] == TR_NONE) return 0;
+        uint32_t s = this->tick - this->gfright[i];
+        return s < n;
+    }
+
+    void update_ghost_target(int i) {
+        int tx = this->gtx[i], ty = this->gty[i];
+        int st = this->gstate[i];
+        if (st == GS_SCATTER) {
+            tx = PAC_SCATTER_X[i];
+            ty = PAC_SCATTER_Y[i];
+        } else if (st == GS_CHASE) {
+            int pmx = this->ppx / 8, pmy = this->ppy / 8;
+            int pdx = PAC_DX[this->pdir], pdy = PAC_DY[this->pdir];
+            if (i == 0) {
+                tx = pmx; ty = pmy;
+            } else if (i == 1) {
+                tx = pmx + pdx * 4; ty = pmy + pdy * 4;
+            } else if (i == 2) {
+                int bx = this->gpx[0] / 8, by = this->gpy[0] / 8;
+                int ax = pmx + pdx * 2, ay = pmy + pdy * 2;
+                tx = bx + (ax - bx) * 2;
+                ty = by + (ay - by) * 2;
+            } else {
+                int gx = this->gpx[3] / 8, gy = this->gpy[3] / 8;
+                int dx = gx - pmx, dy = gy - pmy;
+                if (dx * dx + dy * dy > 64) { tx = pmx; ty = pmy; }
+                else { tx = PAC_SCATTER_X[3]; ty = PAC_SCATTER_Y[3]; }
+            }
+        } else if (st == GS_FRIGHT) {
+            tx = (int)(this->xorshift32() % (uint32_t)PAC_COLS);
+            ty = (int)(this->xorshift32() % (uint32_t)PAC_ROWS);
+        } else if (st == GS_EYES) {
+            tx = 13; ty = 14;
+        }
+        this->gtx[i] = tx;
+        this->gty[i] = ty;
+    }
+
+    int update_ghost_dir(int i) {
+        int st = this->gstate[i];
+        int x = this->gpx[i], y = this->gpy[i];
+        if (st == GS_HOUSE) {
+            if (y <= 17 * 8) this->gnext[i] = D_DOWN;
+            else if (y >= 18 * 8) this->gnext[i] = D_UP;
+            this->gdir[i] = this->gnext[i];
+            return 1;
+        } else if (st == GS_LEAVE) {
+            if (x == 14 * 8) {
+                if (y > 14 * 8 + 4) this->gnext[i] = D_UP;
+            } else {
+                int mid_y = 17 * 8 + 4;
+                if (y > mid_y) this->gnext[i] = D_UP;
+                else if (y < mid_y) this->gnext[i] = D_DOWN;
+                else this->gnext[i] = (x > 14 * 8) ? D_LEFT : D_RIGHT;
+            }
+            this->gdir[i] = this->gnext[i];
+            return 1;
+        } else if (st == GS_ENTER) {
+            int tty = y / 8;
+            int hx = PAC_HOUSE_X[i], hy = PAC_HOUSE_Y[i];
+            if (tty == 14) {
+                if (x != 14 * 8) this->gnext[i] = (x < 14 * 8) ? D_RIGHT : D_LEFT;
+                else this->gnext[i] = D_DOWN;
+            } else if (y == hy) {
+                this->gnext[i] = (x < hx) ? D_RIGHT : D_LEFT;
+            }
+            this->gdir[i] = this->gnext[i];
+            return 1;
+        }
+        /* scatter / chase / frightened: pick a direction at tile midpoints */
+        int mx = 4 - (x % 8), my = 4 - (y % 8);
+        if (mx == 0 && my == 0) {
+            this->gdir[i] = this->gnext[i];
+            int lx = x / 8 + PAC_DX[this->gdir[i]];
+            int ly = y / 8 + PAC_DY[this->gdir[i]];
+            static const int order[4] = { D_UP, D_LEFT, D_DOWN, D_RIGHT };
+            int min_dist = 1000000;
+            for (int k = 0; k < 4; k++) {
+                int d = order[k];
+                if (this->in_redzone(lx, ly) && d == D_UP && st != GS_EYES) continue;
+                if (d == (this->gdir[i] ^ 2)) continue;
+                int cxx = lx + PAC_DX[d], cyy = ly + PAC_DY[d];
+                /* clamped_tile_pos */
+                if (cxx < 0) cxx = 0; else if (cxx >= PAC_COLS) cxx = PAC_COLS - 1;
+                if (cyy < 3) cyy = 3; else if (cyy >= PAC_ROWS - 2) cyy = PAC_ROWS - 3;
+                if (this->is_blocking(cxx, cyy)) continue;
+                int ddx = cxx - this->gtx[i], ddy = cyy - this->gty[i];
+                int dist = ddx * ddx + ddy * ddy;
+                if (dist < min_dist) {
+                    min_dist = dist;
+                    this->gnext[i] = d;
+                }
+            }
+        }
+        return 0;
+    }
+
+    /* ---- the central Pac-Man and ghost update (60 Hz) ---- */
+    void update_actors(void) {
+        if (this->pac_should_move()) {
+            int wanted = this->input_dir(this->pdir);
+            int nx = 0, ny = 0;
+            if (this->can_move(this->ppx, this->ppy, wanted, 1)) this->pdir = wanted;
+            if (this->can_move(this->ppx, this->ppy, this->pdir, 1)) {
+                this->move_xy(this->pdir, 1, this->ppx, this->ppy, &nx, &ny);
+                this->ppx = nx;
+                this->ppy = ny;
+                this->panim++;
+            }
+            int tx = this->ppx / 8, ty = this->ppy / 8;
+            if (this->grid[ty][tx] == '.') {
+                this->grid[ty][tx] = ' ';
+                this->score += 10;
+                this->tr_start(TR_DOT);
+                this->tr_start(TR_FORCE);
+                this->dots_eaten_update();
+                this->ghosthouse_dot_counters();
+            }
+            if (this->grid[ty][tx] == 'o') {
+                this->grid[ty][tx] = ' ';
+                this->score += 50;
+                this->dots_eaten_update();
+                this->tr_start(TR_PILL);
+                this->ghosts_eaten = 0;
+                for (int i = 0; i < 4; i++) this->gfright[i] = this->tick + 1;
+                this->snd_push(SND_PILL);
+                this->snd_push(SND_FRIGHT);
+            }
+            if (this->active_fruit != 0) {
+                int fx = (this->ppx + 4) / 8;
+                if (fx == 14 && ty == 20) {
+                    this->tr_start(TR_FRUIT);
+                    this->score += (uint32_t)(PAC_FRUIT_BONUS[this->active_fruit] * 1);
+                    this->fruit_score_show = this->active_fruit;
+                    this->active_fruit = 0;
+                    this->snd_push(SND_FRUIT);
+                }
+            }
+            for (int i = 0; i < 4; i++) {
+                int gx = this->gpx[i] / 8, gy = this->gpy[i] / 8;
+                if (gx == tx && gy == ty) {
+                    if (this->gstate[i] == GS_FRIGHT) {
+                        this->gstate[i] = GS_EYES;
+                        this->geaten[i] = this->tick + 1;
+                        this->tr_start(TR_GHOST);
+                        this->ghosts_eaten++;
+                        this->score += (uint32_t)(100u << this->ghosts_eaten);
+                        this->freeze |= F_EAT_GHOST;
+                        this->snd_push(SND_GHOST);
+                    } else if (this->gstate[i] == GS_CHASE || this->gstate[i] == GS_SCATTER) {
+                        this->snd_clear();
+                        this->tr_start(TR_PAC);
+                        this->freeze |= F_DEAD;
+                        if (this->lives > 0) this->tr_after(TR_READY, PAC_EATEN_TICKS + PAC_DEATH_TICKS);
+                        else this->tr_after(TR_OVER, PAC_EATEN_TICKS + PAC_DEATH_TICKS);
+                    }
+                }
+            }
+        }
+
+        for (int i = 0; i < 4; i++) {
+            this->update_ghost_state(i);
+            this->update_ghost_target(i);
+            int n = this->ghost_speed(i);
+            for (int k = 0; k < n; k++) {
+                int force = this->update_ghost_dir(i);
+                if (force || this->can_move(this->gpx[i], this->gpy[i], this->gdir[i], 0)) {
+                    int nx = 0, ny = 0;
+                    this->move_xy(this->gdir[i], 0, this->gpx[i], this->gpy[i], &nx, &ny);
+                    this->gpx[i] = nx;
+                    this->gpy[i] = ny;
+                    this->ganim[i]++;
+                }
+            }
+        }
+    }
+
+    void game_tick(void) {
+        if (this->tr_now(TR_GAME)) {
+            this->tr_start(TR_FADEIN);
+            this->tr_after(TR_READY, PAC_PRELUDE_TICKS);
+            this->snd_push(SND_PRELUDE);
+            this->game_init();
+        }
+        if (this->tr_now(TR_READY)) {
+            this->game_round_init();
+            this->tr_after(TR_ROUND, PAC_READY_TICKS);
+        }
+        if (this->tr_now(TR_ROUND)) {
+            this->freeze &= ~F_READY;
+            this->snd_push(SND_WEEOOH);
+        }
+        if (this->tr_now(TR_FRUIT_ACT))
+            this->active_fruit = this->fruit_of_round(this->round_num);
+        else if (this->tr_after_once(TR_FRUIT_ACT, PAC_FRUIT_TICKS))
+            this->active_fruit = 0;
+
+        if (this->tr_after_once(TR_PILL, (uint32_t)this->fright_ticks_of_round(this->round_num)))
+            this->snd_push(SND_WEEOOH);
+
+        if (this->freeze & F_EAT_GHOST) {
+            if (this->tr_after_once(TR_GHOST, PAC_GHOST_FREEZE)) this->freeze &= ~F_EAT_GHOST;
+        }
+        if (this->tr_after_once(TR_PAC, PAC_EATEN_TICKS)) this->snd_push(SND_DEATH);
+        if (this->tr_after_once(TR_FRUIT, 2 * 60)) this->fruit_score_show = 0;
+
+        if (this->freeze == 0) this->update_actors();
+
+        if (this->score > this->hiscore) this->hiscore = this->score;
+
+        if (this->tr_now(TR_WON)) {
+            this->freeze |= F_WON;
+            this->tr_after(TR_READY, PAC_ROUNDWON_TICKS);
+        }
+        if (this->tr_now(TR_OVER)) {
+            this->game_over_shown = 1;
+            this->tr_after(TR_FADEOUT, PAC_GAMEOVER_TICKS);
+            this->tr_after(TR_INTRO, PAC_GAMEOVER_TICKS + PAC_FADE_TICKS);
+        }
+    }
+
+    void intro_tick(void) {
+        if (this->tr_now(TR_INTRO)) {
+            this->snd_clear();
+            this->tr_start(TR_FADEIN);
+            this->in_enabled = 1;
+            this->active_fruit = 0;
+            this->game_over_shown = 0;
+            this->freeze = 0;
+        }
+        if (this->anykey && this->in_enabled) {
+            this->in_enabled = 0;
+            this->tr_start(TR_FADEOUT);
+            this->tr_after(TR_GAME, PAC_FADE_TICKS);
+        }
+    }
+
+    int compute_fade(void) {
+        int f = 0;
+        uint32_t s = this->tr_since(TR_FADEIN);
+        if (s != TR_NONE && s < PAC_FADE_TICKS) f = 255 - (int)(255 * s / PAC_FADE_TICKS);
+        if (this->tr_after_once(TR_FADEIN, PAC_FADE_TICKS)) f = 0;
+        s = this->tr_since(TR_FADEOUT);
+        if (s != TR_NONE && s < PAC_FADE_TICKS) f = (int)(255 * s / PAC_FADE_TICKS);
+        if (this->tr_after_once(TR_FADEOUT, PAC_FADE_TICKS)) f = 255;
+        return f;
+    }
+
+    void blit_bg(Framebuffer *fb, uint32_t wall) {
+        for (int ly = 0; ly < PAC_LOG_H; ly++) {
+            const uint8_t *m = this->bgmask + (size_t)ly * (size_t)PAC_LOG_W;
+            for (int k = 0; k < PAC_SCALE; k++) {
+                uint32_t *dst = fb->px + (size_t)(ly * PAC_SCALE + k) * (size_t)PAC_W;
+                for (int lx = 0; lx < PAC_LOG_W; lx++) {
+                    uint32_t c = m[lx] ? wall : C_BLACK;
+                    dst[lx * 3] = c;
+                    dst[lx * 3 + 1] = c;
+                    dst[lx * 3 + 2] = c;
+                }
+            }
+        }
+    }
+
+    void render_intro(Framebuffer *fb) {
+        fb_clear(fb, C_BLACK);
+        pac_text(fb, 3, 0, "1UP   HIGH SCORE   2UP", C_TEXT);
+        char buf[32];
+        pac_text_end(fb, 6, 1, "00", C_TEXT);
+        if (this->hiscore > 0) {
+            snprintf(buf, sizeof(buf), "%u", (unsigned)this->hiscore);
+            pac_text_end(fb, 16, 1, buf, C_TEXT);
+        }
+        pac_text(fb, 7, 5, "CHARACTER / NICKNAME", C_TEXT);
+        pac_text(fb, 3, 35, "CREDIT  0", C_TEXT);
+
+        uint32_t elapsed = this->tr_since(TR_INTRO);
+        if (elapsed == TR_NONE) elapsed = 0;
+        uint32_t delay = 30;
+        const char *names[4] = { "-SHADOW", "-SPEEDY", "-BASHFUL", "-POKEY" };
+        const char *nicks[4] = { "BLINKY", "PINKY", "INKY", "CLYDE" };
+        for (int i = 0; i < 4; i++) {
+            int y = 3 * i + 6;
+            delay += 30;
+            if (elapsed >= delay) {
+                pac_draw_ghost(fb, 4 * 8, y * 8, i, D_RIGHT, (int)((elapsed / 8) & 1), 0, 0);
+            }
+            delay += 60;
+            if (elapsed >= delay) {
+                uint32_t c = C_TEXT;
+                if (i == 0) c = C_BLINKY;
+                else if (i == 1) c = C_PINKY;
+                else if (i == 2) c = C_INKY;
+                else c = C_CLYDE;
+                pac_text(fb, 7, y + 1, names[i], c);
+            }
+            delay += 30;
+            if (elapsed >= delay) {
+                uint32_t c = C_TEXT;
+                if (i == 0) c = C_BLINKY;
+                else if (i == 1) c = C_PINKY;
+                else if (i == 2) c = C_INKY;
+                else c = C_CLYDE;
+                pac_text(fb, 17, y + 1, nicks[i], c);
+            }
+        }
+        delay += 60;
+        if (elapsed >= delay) {
+            pac_lpx(fb, 10 * 8 + 3, 24 * 8 + 3, C_DOT);
+            pac_lpx(fb, 10 * 8 + 4, 24 * 8 + 3, C_DOT);
+            pac_lpx(fb, 10 * 8 + 3, 24 * 8 + 4, C_DOT);
+            pac_lpx(fb, 10 * 8 + 4, 24 * 8 + 4, C_DOT);
+            pac_text(fb, 12, 24, "10 PTS", C_TEXT);
+            for (int py = 0; py < 7; py++)
+                for (int px = 0; px < 7; px++) {
+                    float dx = (float)px + 0.5f - 3.5f, dy = (float)py + 0.5f - 3.5f;
+                    if (dx * dx + dy * dy <= 11.0f) pac_lpx(fb, 10 * 8 + px, 26 * 8 + py, C_DOT);
+                }
+            pac_text(fb, 12, 26, "50 PTS", C_TEXT);
+        }
+        delay += 60;
+        if (elapsed >= delay) {
+            if ((elapsed & 0x20) == 0) pac_text(fb, 3, 31, "PRESS ANY KEY TO START!", C_READY);
+        }
+    }
+
+    void render_game(Framebuffer *fb) {
+        if (!this->bg_ready) this->build_bg();
+        int white = 0;
+        if ((this->freeze & F_WON) && this->tr_at_least(TR_WON, 60)) {
+            uint32_t s = this->tr_since(TR_WON);
+            if ((s & 0x10) == 0) white = 1;
+        }
+        this->blit_bg(fb, white ? C_WHITE : C_WALL);
+
+        /* dots and energizers */
+        for (int ty = 3; ty <= 33; ty++) {
+            for (int tx = 0; tx < PAC_COLS; tx++) {
+                char c = this->grid[ty][tx];
+                if (c == '.') {
+                    pac_lpx(fb, tx * 8 + 3, ty * 8 + 3, C_DOT);
+                    pac_lpx(fb, tx * 8 + 4, ty * 8 + 3, C_DOT);
+                    pac_lpx(fb, tx * 8 + 3, ty * 8 + 4, C_DOT);
+                    pac_lpx(fb, tx * 8 + 4, ty * 8 + 4, C_DOT);
+                } else if (c == '-') {
+                    for (int px = 0; px < 8; px++) {
+                        pac_lpx(fb, tx * 8 + px, ty * 8 + 3, C_PINKY);
+                        pac_lpx(fb, tx * 8 + px, ty * 8 + 4, C_PINKY);
+                    }
+                } else if (c == 'o') {
+                    if (this->freeze == 0 && (this->tick & 8) == 0) continue;
+                    for (int py = 0; py < 7; py++)
+                        for (int px = 0; px < 7; px++) {
+                            float dx = (float)px + 0.5f - 3.5f, dy = (float)py + 0.5f - 3.5f;
+                            if (dx * dx + dy * dy <= 11.0f) pac_lpx(fb, tx * 8 + px, ty * 8 + py, C_DOT);
+                        }
+                }
+            }
+        }
+
+        /* bonus fruit */
+        if (this->active_fruit != 0) pac_draw_fruit(fb, 13 * 8, 19 * 8 + 4, this->active_fruit);
+
+        /* ghosts */
+        int hide_ghosts = 0;
+        if ((this->freeze & F_DEAD) && this->tr_at_least(TR_PAC, PAC_EATEN_TICKS)) hide_ghosts = 1;
+        if (this->freeze & F_WON) hide_ghosts = 1;
+        if (this->game_over_shown) hide_ghosts = 0;
+        if (!hide_ghosts && this->actors_ready) {
+            for (int i = 0; i < 4; i++) {
+                int ox = this->gpx[i] - 8, oy = this->gpy[i] - 8;
+                int st = this->gstate[i];
+                int dir = this->gdir[i];
+                int phase = (int)((this->ganim[i] / 8) & 1);
+                if (st == GS_EYES) {
+                    if (this->geaten[i] != TR_NONE && this->tick - this->geaten[i] < PAC_GHOST_FREEZE) {
+                        char buf[16];
+                        int pts = 100 << this->ghosts_eaten;
+                        snprintf(buf, sizeof(buf), "%d", pts);
+                        pac_text(fb, (this->gpx[i] / 8) - 1, (this->gpy[i] / 8), buf, 0x00FFFF);
+                    } else {
+                        pac_draw_ghost(fb, ox, oy, i, this->gnext[i], phase, 2, 0);
+                    }
+                } else if (st == GS_ENTER) {
+                    pac_draw_ghost(fb, ox, oy, i, dir, phase, 2, 0);
+                } else if (st == GS_FRIGHT) {
+                    uint32_t since = (this->gfright[i] == TR_NONE) ? 0 : this->tick - this->gfright[i];
+                    int blink = 0;
+                    if (since > (uint32_t)(this->fright_ticks_of_round(this->round_num) - 60))
+                        blink = (int)((since & 0x10) != 0);
+                    pac_draw_ghost(fb, ox, oy, i, dir, (int)((since / 4) & 1), 1, blink);
+                } else {
+                    pac_draw_ghost(fb, ox, oy, i, this->gnext[i], phase, 0, 0);
+                }
+            }
+        }
+
+        /* pac-man */
+        {
+            int ox = this->ppx - 8, oy = this->ppy - 8;
+            if (!this->actors_ready) {
+                /* prelude: actors are not placed yet */
+            } else if (this->freeze & F_EAT_GHOST) {
+                /* hidden while the score shows */
+            } else if ((this->freeze & (F_PRELUDE | F_READY)) != 0) {
+                pac_draw_pacman(fb, ox, oy, this->pdir, 2, C_PAC);
+            } else if ((this->freeze & F_DEAD) != 0) {
+                uint32_t s = this->tr_since(TR_PAC);
+                if (s != TR_NONE && s >= PAC_EATEN_TICKS) {
+                    int frame = (int)((s - PAC_EATEN_TICKS) / 8);
+                    if (frame > 11) frame = 11;
+                    pac_draw_death(fb, ox, oy, frame);
+                } else {
+                    pac_draw_pacman(fb, ox, oy, this->pdir, 2, C_PAC);
+                }
+            } else {
+                int phase = (int)((this->panim / 2) & 3);
+                if (phase == 3) phase = 1;
+                pac_draw_pacman(fb, ox, oy, this->pdir, phase, C_PAC);
+            }
+        }
+
+        /* HUD: score, high score, lives, harvested fruit */
+        char buf[32];
+        pac_text(fb, 9, 0, "HIGH SCORE", C_TEXT);
+        snprintf(buf, sizeof(buf), "%u", (unsigned)this->score);
+        pac_text_end(fb, 6, 1, buf, C_TEXT);
+        if (this->hiscore > 0) {
+            snprintf(buf, sizeof(buf), "%u", (unsigned)this->hiscore);
+            pac_text_end(fb, 16, 1, buf, C_TEXT);
+        }
+        for (int i = 0; i < this->lives && i < PAC_LIVES; i++) {
+            pac_draw_pacman(fb, (2 + 2 * i) * 8, 34 * 8, D_RIGHT, 0, C_PAC);
+        }
+        {
+            int fx = 24;
+            for (int r = this->round_num - 6; r <= this->round_num; r++) {
+                if (r < 0) continue;
+                pac_draw_fruit(fb, fx * 8, 34 * 8, this->fruit_of_round(r));
+                fx -= 2;
+            }
+        }
+
+        /* READY! / PLAYER ONE / GAME OVER */
+        if (this->freeze & F_PRELUDE) {
+            pac_text(fb, 9, 14, "PLAYER ONE", C_PLAYER1);
+            pac_text(fb, 11, 20, "READY!", C_READY);
+        } else if (this->freeze & F_READY) {
+            pac_text(fb, 11, 20, "READY!", C_READY);
+        }
+        if (this->game_over_shown) pac_text(fb, 9, 20, "GAME  OVER", C_GAMEOVER);
+
+        /* bonus-fruit score shown for two seconds after it was eaten */
+        if (this->fruit_score_show > 0) {
+            snprintf(buf, sizeof(buf), "%d", PAC_FRUIT_BONUS[this->fruit_score_show]);
+            pac_text(fb, 12, 20, buf, C_PINKY);
+        }
+    }
 
 public:
-    void reset(void);
-    void step(float dt, unsigned held, unsigned pressed);
-    void render(Framebuffer *fb);
-    int take_sound(void) { int s = this->sound; this->sound = 0; return s; }
-    int get_score(void) { return this->score; }
-    int get_state(void) { return this->state; }
-};
+    PacGame(void) {
+        this->tick = 0;
+        this->hiscore = 0;
+        this->bg_ready = 0;
+        this->paused = 0;
+        this->screen = 0;
+        this->freeze = 0;
+        this->lives = PAC_LIVES;
+        this->score = 0;
+        this->round_num = 0;
+        this->dots_eaten = 0;
+        this->ghosts_eaten = 0;
+        this->global_dot_active = 0;
+        this->global_dot_counter = 0;
+        this->active_fruit = 0;
+        this->game_over_shown = 0;
+        this->actors_ready = 0;
+        this->fruit_score_show = 0;
+        this->anykey = 0;
+        this->in_enabled = 1;
+        this->in_up = this->in_down = this->in_left = this->in_right = 0;
+        this->rng = 0x12345678u;
+        this->ppx = 14 * 8;
+        this->ppy = 26 * 8 + 4;
+        this->pdir = D_LEFT;
+        this->panim = 0;
+        for (int i = 0; i < 4; i++) {
+            this->gpx[i] = 0; this->gpy[i] = 0; this->gdir[i] = D_LEFT; this->gnext[i] = D_LEFT;
+            this->gstate[i] = GS_NONE; this->ganim[i] = 0; this->gtx[i] = 0; this->gty[i] = 0;
+            this->gfright[i] = TR_NONE; this->geaten[i] = TR_NONE;
+            this->gdot[i] = 0; this->glimit[i] = 0;
+        }
+        for (int i = 0; i < TR_N; i++) this->tr[i] = TR_NONE;
+        this->sq_head = this->sq_tail = 0;
+        this->acc = 0.0f;
+        this->load_maze();
+    }
 
-static const int PAC_DX[4] = {1, -1, 0, 0};
-static const int PAC_DY[4] = {0, 0, -1, 1};
-static int pac_opp(int d) { return d < 0 ? -1 : (d ^ 1); }
+    void reset(void) {
+        this->bg_ready = 0;
+        this->tick = 0;
+        this->acc = 0.0f;
+        this->paused = 0;
+        this->screen = 0;
+        this->freeze = 0;
+        this->hiscore = 0;
+        this->score = 0;
+        this->lives = PAC_LIVES;
+        this->round_num = 0;
+        this->dots_eaten = 0;
+        this->ghosts_eaten = 0;
+        this->global_dot_active = 0;
+        this->global_dot_counter = 0;
+        this->active_fruit = 0;
+        this->game_over_shown = 0;
+        this->actors_ready = 0;
+        this->fruit_score_show = 0;
+        this->anykey = 0;
+        this->in_enabled = 1;
+        this->in_up = this->in_down = this->in_left = this->in_right = 0;
+        this->rng = 0x12345678u;
+        this->ppx = 14 * 8;
+        this->ppy = 26 * 8 + 4;
+        this->pdir = D_LEFT;
+        this->panim = 0;
+        for (int i = 0; i < 4; i++) {
+            this->gpx[i] = 0; this->gpy[i] = 0; this->gdir[i] = D_LEFT; this->gnext[i] = D_LEFT;
+            this->gstate[i] = GS_NONE; this->ganim[i] = 0; this->gtx[i] = 0; this->gty[i] = 0;
+            this->gfright[i] = TR_NONE; this->geaten[i] = TR_NONE;
+            this->gdot[i] = 0; this->glimit[i] = 0;
+        }
+        for (int i = 0; i < TR_N; i++) this->tr[i] = TR_NONE;
+        this->sq_head = this->sq_tail = 0;
+        this->load_maze();
+        this->tr_start(TR_INTRO);
+    }
 
-static const char PAC_MAZE[PAC_ROWS][PAC_COLS + 1] = {
-    "############################",
-    "#............##............#",
-    "#.####.#####.##.#####.####.#",
-    "#o####.#####.##.#####.####o#",
-    "#.####.#####.##.#####.####.#",
-    "#..........................#",
-    "#.####.##.########.##.####.#",
-    "#.####.##.########.##.####.#",
-    "#......##....##....##......#",
-    "######.##### ## #####.######",
-    "     #.##### ## #####.#     ",
-    "     #.##          ##.#     ",
-    "     #.## ###--### ##.#     ",
-    "######.## #      # ##.######",
-    "      .   #      #   .      ",
-    "######.## #      # ##.######",
-    "     #.## ######## ##.#     ",
-    "     #.##          ##.#     ",
-    "     #.## ######## ##.#     ",
-    "######.## ######## ##.######",
-    "#............##............#",
-    "#.####.#####.##.#####.####.#",
-    "#.####.#####.##.#####.####.#",
-    "#o..##.......  .......##..o#",
-    "###.##.##.########.##.##.###",
-    "###.##.##.########.##.##.###",
-    "#......##....##....##......#",
-    "#.##########.##.##########.#",
-    "#.##########.##.##########.#",
-    "#..........................#",
-    "############################",
-};
+    void update_input(unsigned held) {
+        this->in_up = (held & (PAC_KEY_UP | PAC_KEY_W)) != 0;
+        this->in_down = (held & (PAC_KEY_DOWN | PAC_KEY_S)) != 0;
+        this->in_left = (held & (PAC_KEY_LEFT | PAC_KEY_A)) != 0;
+        this->in_right = (held & (PAC_KEY_RIGHT | PAC_KEY_D)) != 0;
+    }
 
-char PacGame::tile_at(int tx, int ty) {
-    if (ty < 0 || ty >= PAC_ROWS)
-        return '#';
-    int wx = tx % PAC_COLS;
-    if (wx < 0) wx += PAC_COLS;
-    if (wx < 0 || wx >= PAC_COLS) wx = 0;
-    return this->grid[ty][wx];
-}
+    void tick_once(unsigned held, unsigned pressed) {
+        this->tick++;
+        this->update_input(held);
+        if (this->in_enabled && pressed != 0) this->anykey = 1;
+        if (this->tr_now(TR_INTRO)) this->screen = 0;
+        if (this->tr_now(TR_GAME)) this->screen = 1;
+        if (this->screen == 0) this->intro_tick();
+        else this->game_tick();
+    }
 
-int PacGame::is_house(int tx, int ty) {
-    return (ty >= 12 && ty <= 15 && tx >= 11 && tx <= 16);
-}
+    void step(float dt, unsigned held, unsigned pressed) {
+        if (pressed & PAC_KEY_R) {
+            this->reset();
+            return;
+        }
+        if (pressed & PAC_KEY_P) this->paused = !this->paused;
+        if (this->paused) return;
+        if (dt < 0.0f) dt = 0.0f;
+        if (dt > 0.1f) dt = 0.1f;
+        this->acc += dt;
+        int guard = 0;
+        while (this->acc >= (1.0f / 60.0f) && guard < 8) {
+            this->acc -= (1.0f / 60.0f);
+            this->tick_once(held, pressed);
+            guard++;
+        }
+        if (guard >= 8) this->acc = 0.0f;
+    }
 
-int PacGame::maze_wall(int tx, int ty) {
-    if (tx < 0 || tx >= PAC_COLS || ty < 0 || ty >= PAC_ROWS)
+    void render(Framebuffer *fb) {
+        if (this->screen == 0) this->render_intro(fb);
+        else this->render_game(fb);
+        int f = this->compute_fade();
+        if (f > 0) fb_rect_alpha(fb, 0, 0, PAC_W, PAC_H, 0x000000, (float)f / 255.0f);
+        if (this->paused) {
+            fb_rect_alpha(fb, PAC_W / 2 - 120, PAC_H / 2 - 34, 240, 56, 0x000010, 0.85f);
+            fb_frame(fb, PAC_W / 2 - 120, PAC_H / 2 - 34, 240, 56, C_WALL);
+            pac_text(fb, 11, 17, "PAUSED", C_READY);
+        }
+    }
+
+    int take_sound(void) {
+        if (this->sq_head == this->sq_tail) return 0;
+        int id = this->sq[this->sq_head];
+        this->sq_head = (this->sq_head + 1) & 15;
+        return id;
+    }
+
+    int get_score(void) { return (int)this->score; }
+    int get_hiscore(void) { return (int)this->hiscore; }
+    int get_lives(void) { return this->lives; }
+    int get_round(void) { return this->round_num; }
+    int get_dots_eaten(void) { return this->dots_eaten; }
+    int get_screen(void) { return this->screen; }
+    int get_freeze(void) { return this->freeze; }
+    int get_fruit(void) { return this->active_fruit; }
+    int get_ghosts_eaten(void) { return this->ghosts_eaten; }
+    int is_paused(void) { return this->paused; }
+    int get_tick(void) { return (int)this->tick; }
+
+    int get_state(void) {
+        if (this->screen == 0) return 0;
+        if (this->game_over_shown) return 4;
+        if (this->freeze & F_DEAD) return 2;
+        if (this->freeze & F_WON) return 3;
         return 1;
-    return PAC_MAZE[ty][tx] == '#';
-}
-
-int PacGame::walkable_pac(int tx, int ty) {
-    char c = this->tile_at(tx, ty);
-    if (c == '#') return 0;
-    if (c == '-') return 0;
-    if (this->is_house(tx, ty)) return 0;
-    return 1;
-}
-
-int PacGame::walkable_ghost(int tx, int ty) {
-    return this->tile_at(tx, ty) != '#';
-}
-
-void PacGame::reset_positions(void) {
-    this->ptx = 13;
-    this->pty = 23;
-    this->pdir = PAC_DIR_LEFT;
-    this->pdesire = PAC_DIR_NONE;
-    this->pprog = 0.0f;
-
-    this->gtx[0] = 13; this->gty[0] = 11; this->gdir[0] = PAC_DIR_LEFT;
-    this->gtx[1] = 13; this->gty[1] = 14; this->gdir[1] = PAC_DIR_UP;
-    this->gtx[2] = 11; this->gty[2] = 14; this->gdir[2] = PAC_DIR_UP;
-    this->gtx[3] = 16; this->gty[3] = 14; this->gdir[3] = PAC_DIR_UP;
-    for (int i = 0; i < 4; i++) {
-        this->gprog[i] = 0.0f;
-        this->gbob[i] = (float)i * 0.7f;
     }
-    this->gstate[0] = PAC_GHOST_HUNT;
-    this->grelease[0] = 0.0f;
-    this->gstate[1] = PAC_GHOST_HOUSE; this->grelease[1] = 1.5f;
-    this->gstate[2] = PAC_GHOST_HOUSE; this->grelease[2] = 3.5f;
-    this->gstate[3] = PAC_GHOST_HOUSE; this->grelease[3] = 5.5f;
-    this->fright_timer = 0.0f;
-    this->ghost_combo = 0;
-    this->scatter = 1;
-    this->phase_timer = 7.0f;
-}
 
-void PacGame::load_level(void) {
-    for (int y = 0; y < PAC_ROWS; y++)
-        for (int x = 0; x < PAC_COLS; x++)
-            this->grid[y][x] = PAC_MAZE[y][x];
-    this->pellets_left = 0;
-    for (int y = 0; y < PAC_ROWS; y++)
-        for (int x = 0; x < PAC_COLS; x++)
-            if (this->grid[y][x] == '.' || this->grid[y][x] == 'o')
-                this->pellets_left++;
-    this->reset_positions();
-}
+    int pellets_left(void) {
+        int n = 0;
+        for (int y = 3; y <= 33; y++)
+            for (int x = 0; x < PAC_COLS; x++)
+                if (this->grid[y][x] == '.' || this->grid[y][x] == 'o') n++;
+        return n;
+    }
+    int wall_at(int tx, int ty) { return this->is_blocking(tx, ty); }
+    int tile_ch(int tx, int ty) { return (int)(unsigned char)this->grid[ty][tx]; }
+    int in_tunnel_at(int tx, int ty) { return this->in_tunnel(tx, ty); }
+    int redzone_at(int tx, int ty) { return this->in_redzone(tx, ty); }
 
-void PacGame::reset(void) {
-    this->score = 0;
-    this->lives = 3;
-    this->level = 1;
-    this->state = PAC_STATE_PLAY;
-    this->state_timer = 0.0f;
-    this->clock = 0.0f;
-    this->paused = 0;
-    this->sound = 0;
-    this->rng = 0x51a7c3u;
-    this->load_level();
-}
+    int get_px(void) { return this->ppx; }
+    int get_py(void) { return this->ppy; }
+    int get_pdir(void) { return this->pdir; }
+    int get_gx(int i) { return this->gpx[i]; }
+    int get_gy(int i) { return this->gpy[i]; }
+    int get_gdir(int i) { return this->gdir[i]; }
+    int get_gnext(int i) { return this->gnext[i]; }
+    int get_gstate(int i) { return this->gstate[i]; }
+    int get_gtx(int i) { return this->gtx[i]; }
+    int get_gty(int i) { return this->gty[i]; }
+    int get_gdot(int i) { return this->gdot[i]; }
+    int get_glives_reserves(void) { return this->lives; }
+    int get_gcounters(void) { return this->global_dot_counter + (this->global_dot_active ? 1000 : 0); }
+    int get_ghost_speed(int i) { return this->ghost_speed(i); }
+    int get_fright_ticks(void) { return this->fright_ticks_of_round(this->round_num); }
+    int get_fruit_of_round(int r) { return this->fruit_of_round(r); }
 
-void PacGame::eat_at(void) {
-    char c = this->tile_at(this->ptx, this->pty);
-    if (c == '.') {
-        int wx = this->ptx % PAC_COLS;
-        if (wx < 0) wx += PAC_COLS;
-        this->grid[this->pty][wx] = ' ';
-        this->score += 10;
-        this->pellets_left--;
-        this->sound = 1;
-    } else if (c == 'o') {
-        int wx = this->ptx % PAC_COLS;
-        if (wx < 0) wx += PAC_COLS;
-        this->grid[this->pty][wx] = ' ';
-        this->score += 50;
-        this->pellets_left--;
-        this->fright_timer = 7.0f + (float)(this->level - 1) * 0.5f;
-        if (this->fright_timer > 10.0f) this->fright_timer = 10.0f;
-        this->ghost_combo = 0;
+    /* ---- deterministic test hooks ---- */
+    int dbg_can_move(int x, int y, int dir, int corner) { return this->can_move(x, y, dir, corner); }
+    void dbg_move(int dir, int corner, int x, int y, int *ox, int *oy) { this->move_xy(dir, corner, x, y, ox, oy); }
+    int dbg_pac_should_move(void) { return this->pac_should_move(); }
+    void dbg_tick(unsigned held) { this->tick_once(held, 0); }
+    void dbg_tick_press(unsigned held, unsigned pressed) { this->tick_once(held, pressed); }
+    void dbg_place_pac(int x, int y, int dir) { this->ppx = x; this->ppy = y; this->pdir = dir; this->panim = 0; }
+    void dbg_place_ghost(int i, int x, int y, int dir, int state) {
+        this->gpx[i] = x; this->gpy[i] = y; this->gdir[i] = dir; this->gnext[i] = dir; this->gstate[i] = state;
+    }
+    void dbg_set_fright(int i, uint32_t since) { this->gfright[i] = this->tick - since; }
+    void dbg_set_round_since(uint32_t since) { this->tr[TR_ROUND] = this->tick - since; }
+    void dbg_update_target(int i) { this->update_ghost_target(i); }
+    void dbg_update_state(int i) { this->update_ghost_state(i); }
+    int dbg_update_dir(int i) { return this->update_ghost_dir(i); }
+    void dbg_set_pac(int x, int y, int dir) { this->dbg_place_pac(x, y, dir); }
+    void dbg_set_freeze(int f) { this->freeze = f; }
+    void dbg_set_lives(int n) { this->lives = n; }
+    void dbg_set_round(int r) { this->round_num = r; }
+    void dbg_set_dots(int n) { this->dots_eaten = n; }
+    void dbg_set_score(int n) { this->score = (uint32_t)n; }
+    void dbg_set_fruit(int f) { this->active_fruit = f; }
+    void dbg_clear_ghost(int i) { this->gstate[i] = GS_NONE; this->gpx[i] = 0; this->gpy[i] = 0; }
+    void dbg_start_play(void) {
+        this->screen = 1;
+        this->tr_stop(TR_INTRO);
+        this->game_init();
+        this->game_round_init();
+        this->freeze = 0;
+        this->tr_stop(TR_READY);
+        this->tr_stop(TR_ROUND);
+        this->tr_start(TR_ROUND);
+    }
+    void dbg_round_init(void) { this->game_round_init(); }
+    void dbg_force_dots(int n, int dots) {
+        /* leave exactly `n` dots on the board and record n eaten */
+        int left = n;
+        for (int y = 3; y <= 33; y++)
+            for (int x = 0; x < PAC_COLS; x++)
+                if (this->grid[y][x] == '.' || this->grid[y][x] == 'o') {
+                    if (left > 0) left--;
+                    else this->grid[y][x] = ' ';
+                }
+        this->dots_eaten = dots;
+    }
+    void dbg_set_tile(int x, int y, int ch) { this->grid[y][x] = (char)ch; }
+    void dbg_setup_dot_at(int x, int y) { this->grid[y][x] = '.'; }
+    void dbg_kill_ghosts(void) { for (int i = 0; i < 4; i++) { this->gstate[i] = GS_NONE; } }
+    void dbg_place_all_ghosts_house(void) {
+        for (int i = 1; i < 4; i++) { this->gpx[i] = PAC_HOUSE_X[i]; this->gpy[i] = PAC_HOUSE_Y[i]; this->gstate[i] = GS_HOUSE; }
+    }
+    void dbg_set_rng(uint32_t v) { this->rng = v; }
+    int dbg_sound_count(void) { return this->sq_tail - this->sq_head; }
+    void dbg_hold_house(void) {
         for (int i = 0; i < 4; i++) {
-            if (this->gstate[i] == PAC_GHOST_HUNT) {
-                this->gstate[i] = PAC_GHOST_FRIGHT;
-                this->gdir[i] = pac_opp(this->gdir[i]);
-            }
+            this->gpx[i] = PAC_HOUSE_X[i];
+            this->gpy[i] = PAC_HOUSE_Y[i];
+            this->gdir[i] = D_UP;
+            this->gnext[i] = D_UP;
+            this->gstate[i] = GS_HOUSE;
+            this->gdot[i] = 0;
+            this->glimit[i] = 1000000;
         }
-        this->sound = 2;
+        this->global_dot_active = 0;
+        this->tr[TR_FORCE] = this->tick + 1000000u;
     }
-    if (this->pellets_left <= 0) {
-        this->state = PAC_STATE_CLEAR;
-        this->state_timer = 1.6f;
-        this->sound = 5;
-    }
-}
-
-void PacGame::pac_advance(float dist) {
-    int guard = 0;
-    while (dist > 0.0001f && guard++ < 16) {
-        if (this->pdir < 4 && this->pdesire == pac_opp(this->pdir) && this->pprog > 0.0f) {
-            int rx = this->ptx + PAC_DX[this->pdir];
-            int ry = this->pty + PAC_DY[this->pdir];
-            this->ptx = rx;
-            this->pty = ry;
-            this->pprog = 1.0f - this->pprog;
-            this->pdir = this->pdesire;
-        }
-        if (this->pdir < 4 && this->pdesire >= 0 && this->pdesire < 4 && this->pprog == 0.0f) {
-            if (this->walkable_pac(this->ptx + PAC_DX[this->pdesire], this->pty + PAC_DY[this->pdesire]))
-                this->pdir = this->pdesire;
-        }
-        if (this->pdir >= 4) {
-            if (this->pdesire >= 0 && this->pdesire < 4 &&
-                this->walkable_pac(this->ptx + PAC_DX[this->pdesire], this->pty + PAC_DY[this->pdesire])) {
-                this->pdir = this->pdesire;
-                this->pprog = 0.0f;
-            } else {
-                return;
-            }
-        }
-        float room = 1.0f - this->pprog;
-        if (dist < room) {
-            this->pprog += dist;
-            return;
-        }
-        dist -= room;
-        this->ptx = this->ptx + PAC_DX[this->pdir];
-        this->pty = this->pty + PAC_DY[this->pdir];
-        this->pprog = 0.0f;
-        this->eat_at();
-        if (this->state != PAC_STATE_PLAY)
-            return;
-    }
-}
-
-void PacGame::ghost_target(int i, int *tx, int *ty) {
-    int px = this->ptx, py = this->pty;
-    int pdx = 0, pdy = 0;
-    if (this->pdir < 4) {
-        pdx = PAC_DX[this->pdir];
-        pdy = PAC_DY[this->pdir];
-    }
-    if (this->scatter) {
-        if (i == 0) { *tx = PAC_COLS - 1; *ty = 0; }
-        else if (i == 1) { *tx = 0; *ty = 0; }
-        else if (i == 2) { *tx = PAC_COLS - 1; *ty = PAC_ROWS - 1; }
-        else { *tx = 0; *ty = PAC_ROWS - 1; }
-        return;
-    }
-    if (i == 0) {
-        *tx = px; *ty = py;
-    } else if (i == 1) {
-        *tx = px + pdx * 4; *ty = py + pdy * 4;
-    } else if (i == 2) {
-        int ax = px + pdx * 2, ay = py + pdy * 2;
-        int bx = this->gtx[0], by = this->gty[0];
-        *tx = ax + (ax - bx);
-        *ty = ay + (ay - by);
-    } else {
-        float dx = (float)(px - this->gtx[3]);
-        float dy = (float)(py - this->gty[3]);
-        if (dx * dx + dy * dy > 64.0f) { *tx = px; *ty = py; }
-        else { *tx = 0; *ty = PAC_ROWS - 1; }
-    }
-}
-
-int PacGame::ghost_walkable_for(int i, int tx, int ty) {
-    if (!this->walkable_ghost(tx, ty))
-        return 0;
-    if (this->is_house(tx, ty))
-        return 0;
-    if (this->tile_at(tx, ty) == '-')
-        return 0;
-    (void)i;
-    return 1;
-}
-
-void PacGame::ghost_choose_dir(int i) {
-    int tx = 0, ty = 0;
-    int frightened = this->gstate[i] == PAC_GHOST_FRIGHT;
-    if (!frightened)
-        this->ghost_target(i, &tx, &ty);
-    int rev = pac_opp(this->gdir[i]);
-    int best_dir = -1;
-    float best_score = 1e30f;
-    for (int d = 0; d < 4; d++) {
-        if (d == rev) continue;
-        int nx = this->gtx[i] + PAC_DX[d];
-        int ny = this->gty[i] + PAC_DY[d];
-        if (!this->ghost_walkable_for(i, nx, ny))
-            continue;
-        float score;
-        if (frightened) {
-            this->rng = this->rng * 1664525u + 1013904223u;
-            score = (float)(this->rng & 1023u);
-        } else {
-            float dx = (float)(nx - tx);
-            float dy = (float)(ny - ty);
-            score = dx * dx + dy * dy;
-        }
-        if (best_dir < 0 || score < best_score) {
-            best_dir = d;
-            best_score = score;
-        }
-    }
-    if (best_dir < 0) {
-        int nx = this->gtx[i] + PAC_DX[rev];
-        int ny = this->gty[i] + PAC_DY[rev];
-        if (this->ghost_walkable_for(i, nx, ny))
-            best_dir = rev;
-    }
-    if (best_dir >= 0) {
-        this->gdir[i] = best_dir;
-        this->gprog[i] = 0.0f;
-    } else {
-        this->gdir[i] = PAC_DIR_NONE;
-    }
-}
-
-void PacGame::ghost_advance(int i, float dist) {
-    int guard = 0;
-    while (dist > 0.0001f && guard++ < 16) {
-        if (this->gdir[i] >= 4) {
-            this->ghost_choose_dir(i);
-            if (this->gdir[i] >= 4) return;
-        }
-        float room = 1.0f - this->gprog[i];
-        if (dist < room) {
-            this->gprog[i] += dist;
-            return;
-        }
-        dist -= room;
-        this->gtx[i] = this->gtx[i] + PAC_DX[this->gdir[i]];
-        this->gty[i] = this->gty[i] + PAC_DY[this->gdir[i]];
-        this->gprog[i] = 0.0f;
-        this->ghost_choose_dir(i);
-    }
-}
-
-void PacGame::check_collisions(void) {
-    float px = (float)this->ptx;
-    float py = (float)this->pty;
-    if (this->pdir < 4) {
-        px += (float)PAC_DX[this->pdir] * this->pprog;
-        py += (float)PAC_DY[this->pdir] * this->pprog;
-    }
-    for (int i = 0; i < 4; i++) {
-        if (this->gstate[i] == PAC_GHOST_HOUSE)
-            continue;
-        float gx = (float)this->gtx[i];
-        float gy = (float)this->gty[i];
-        if (this->gdir[i] < 4) {
-            gx += (float)PAC_DX[this->gdir[i]] * this->gprog[i];
-            gy += (float)PAC_DY[this->gdir[i]] * this->gprog[i];
-        }
-        float dx = gx - px;
-        if (dx > (float)PAC_COLS * 0.5f) dx -= (float)PAC_COLS;
-        if (dx < -(float)PAC_COLS * 0.5f) dx += (float)PAC_COLS;
-        float dy = gy - py;
-        if (dx * dx + dy * dy < 0.42f) {
-            if (this->gstate[i] == PAC_GHOST_FRIGHT) {
-                int bonus = 200;
-                for (int k = 0; k < this->ghost_combo; k++) bonus *= 2;
-                if (bonus > 3200) bonus = 3200;
-                this->score += bonus;
-                this->ghost_combo++;
-                this->gstate[i] = PAC_GHOST_HOUSE;
-                this->grelease[i] = 1.6f;
-                this->gtx[i] = 13;
-                this->gty[i] = 14;
-                this->gprog[i] = 0.0f;
-                this->gdir[i] = PAC_DIR_UP;
-                this->sound = 3;
-            } else if (this->gstate[i] == PAC_GHOST_HUNT) {
-                this->state = PAC_STATE_DYING;
-                this->state_timer = 1.3f;
-                this->sound = 4;
-                return;
-            }
-        }
-    }
-}
-
-void PacGame::step(float dt, unsigned held, unsigned pressed) {
-    if (dt > 0.1f) dt = 0.1f;
-    if (pressed & PAC_KEY_R) {
-        this->reset();
-        return;
-    }
-    if (pressed & PAC_KEY_P)
-        this->paused = !this->paused;
-    if (held & (PAC_KEY_RIGHT | PAC_KEY_D))
-        this->pdesire = PAC_DIR_RIGHT;
-    if (held & (PAC_KEY_LEFT | PAC_KEY_A))
-        this->pdesire = PAC_DIR_LEFT;
-    if (held & (PAC_KEY_UP | PAC_KEY_W))
-        this->pdesire = PAC_DIR_UP;
-    if (held & (PAC_KEY_DOWN | PAC_KEY_S))
-        this->pdesire = PAC_DIR_DOWN;
-    if (this->paused)
-        return;
-    this->clock += dt;
-    if (this->state == PAC_STATE_DYING) {
-        this->state_timer -= dt;
-        if (this->state_timer <= 0.0f) {
-            this->lives--;
-            if (this->lives <= 0) {
-                this->state = PAC_STATE_OVER;
-            } else {
-                this->state = PAC_STATE_PLAY;
-                this->reset_positions();
-            }
-        }
-        return;
-    }
-    if (this->state == PAC_STATE_CLEAR) {
-        this->state_timer -= dt;
-        if (this->state_timer <= 0.0f) {
-            this->level++;
-            this->state = PAC_STATE_PLAY;
-            this->load_level();
-        }
-        return;
-    }
-    if (this->state != PAC_STATE_PLAY)
-        return;
-
-    if (this->fright_timer > 0.0f) {
-        this->fright_timer -= dt;
-        if (this->fright_timer <= 0.0f) {
-            this->fright_timer = 0.0f;
-            for (int i = 0; i < 4; i++)
-                if (this->gstate[i] == PAC_GHOST_FRIGHT)
-                    this->gstate[i] = PAC_GHOST_HUNT;
-        }
-    }
-    this->phase_timer -= dt;
-    if (this->phase_timer <= 0.0f) {
-        this->scatter = !this->scatter;
-        this->phase_timer = this->scatter ? 7.0f : 20.0f;
-    }
-
-    float pac_speed = 6.4f;
-    this->pac_advance(pac_speed * dt);
-
-    float ghost_speed = 5.2f + (float)(this->level - 1) * 0.20f;
-    if (ghost_speed > 6.6f) ghost_speed = 6.6f;
-    for (int i = 0; i < 4; i++) {
-        if (this->gstate[i] == PAC_GHOST_HOUSE) {
-            this->gbob[i] += dt;
-            this->grelease[i] -= dt;
-            if (this->grelease[i] <= 0.0f) {
-                this->gstate[i] = this->fright_timer > 0.0f ? PAC_GHOST_FRIGHT : PAC_GHOST_HUNT;
-                this->gtx[i] = 13;
-                this->gty[i] = 11;
-                this->gprog[i] = 0.0f;
-                this->gdir[i] = PAC_DIR_LEFT;
-            }
-            continue;
-        }
-        float sp = (this->gstate[i] == PAC_GHOST_FRIGHT) ? 3.3f : ghost_speed;
-        this->ghost_advance(i, sp * dt);
-    }
-    this->check_collisions();
-}
-
-void PacGame::draw_pacman(Framebuffer *fb, int cx, int cy, int r, int dir, float mouth) {
-    float facing = 0.0f;
-    if (dir == PAC_DIR_LEFT) facing = PAC_PI;
-    else if (dir == PAC_DIR_UP) facing = -PAC_PI * 0.5f;
-    else if (dir == PAC_DIR_DOWN) facing = PAC_PI * 0.5f;
-    for (int y = -r; y <= r; y++) {
-        for (int x = -r; x <= r; x++) {
-            if (x * x + y * y > r * r) continue;
-            float ang = atan2f((float)y, (float)x);
-            float d = ang - facing;
-            while (d > PAC_PI) d -= 2.0f * PAC_PI;
-            while (d < -PAC_PI) d += 2.0f * PAC_PI;
-            if (fabsf(d) < mouth) continue;
-            uint32_t c = (x * x + y * y > (r - 3) * (r - 3)) ? rgb(255, 190, 40) : rgb(255, 235, 90);
-            fb_px(fb, cx + x, cy + y, c);
-        }
-    }
-}
-
-void PacGame::draw_ghost(Framebuffer *fb, int i, int cx, int cy) {
-    int st = this->gstate[i];
-    int dir = this->gdir[i];
-    uint32_t body = rgb(230, 60, 60);
-    if (i == 1) body = rgb(255, 150, 200);
-    if (i == 2) body = rgb(60, 220, 240);
-    if (i == 3) body = rgb(250, 170, 60);
-    int bob = 0;
-    if (st == PAC_GHOST_HOUSE)
-        bob = (int)(sinf(this->gbob[i] * 4.0f) * 3.0f);
-    if (st == PAC_GHOST_FRIGHT) body = rgb(40, 70, 230);
-    int r = 8;
-    if (st != PAC_GHOST_EATEN) {
-        fb_circle(fb, cx, cy - 1 + bob, r, body);
-        fb_rect(fb, cx - r, cy - 1 + bob, r * 2 + 1, r + 2, body);
-        fb_circle(fb, cx - 5, cy + 7 + bob, 3, body);
-        fb_circle(fb, cx, cy + 8 + bob, 3, body);
-        fb_circle(fb, cx + 5, cy + 7 + bob, 3, body);
-        if (st == PAC_GHOST_FRIGHT) {
-            fb_circle(fb, cx - 3, cy - 2 + bob, 2, rgb(240, 240, 255));
-            fb_circle(fb, cx + 3, cy - 2 + bob, 2, rgb(240, 240, 255));
-            for (int k = -5; k <= 5; k += 2)
-                fb_rect(fb, cx + k, cy + 4 + bob + ((k / 2) % 2 == 0 ? 0 : 2), 2, 2, rgb(240, 240, 255));
-        }
-    }
-    if (st != PAC_GHOST_FRIGHT) {
-        int ex = 0, ey = 0;
-        if (dir == PAC_DIR_LEFT) ex = -2;
-        if (dir == PAC_DIR_RIGHT) ex = 2;
-        if (dir == PAC_DIR_UP) ey = -2;
-        if (dir == PAC_DIR_DOWN) ey = 2;
-        fb_circle(fb, cx - 3, cy - 2 + bob, 3, rgb(255, 255, 255));
-        fb_circle(fb, cx + 3, cy - 2 + bob, 3, rgb(255, 255, 255));
-        fb_circle(fb, cx - 3 + ex, cy - 2 + bob + ey, 2, rgb(30, 70, 220));
-        fb_circle(fb, cx + 3 + ex, cy - 2 + bob + ey, 2, rgb(30, 70, 220));
-    }
-}
-
-void PacGame::draw_maze(Framebuffer *fb) {
-    int oy = PAC_HUD_H;
-    for (int ty = 0; ty < PAC_ROWS; ty++) {
-        for (int tx = 0; tx < PAC_COLS; tx++) {
-            int x = tx * PAC_CELL;
-            int y = oy + ty * PAC_CELL;
-            char c = this->grid[ty][tx];
-            if (c == '#') {
-                fb_rect(fb, x, y, PAC_CELL, PAC_CELL, rgb(10, 12, 46));
-                uint32_t edge = rgb(74, 104, 255);
-                int t = 3;
-                if (this->maze_wall(tx, ty - 1) == 0)
-                    fb_rect(fb, x, y + t, PAC_CELL, 2, edge);
-                if (this->maze_wall(tx, ty + 1) == 0)
-                    fb_rect(fb, x, y + PAC_CELL - t - 2, PAC_CELL, 2, edge);
-                if (this->maze_wall(tx - 1, ty) == 0)
-                    fb_rect(fb, x + t, y, 2, PAC_CELL, edge);
-                if (this->maze_wall(tx + 1, ty) == 0)
-                    fb_rect(fb, x + PAC_CELL - t - 2, y, 2, PAC_CELL, edge);
-            } else if (c == '.') {
-                fb_circle(fb, x + PAC_CELL / 2, y + PAC_CELL / 2, 2, rgb(255, 215, 170));
-            } else if (c == 'o') {
-                float pulse = 0.6f + 0.4f * sinf(this->clock * 6.0f);
-                fb_circle(fb, x + PAC_CELL / 2, y + PAC_CELL / 2, 5, rgb(255, 225, 180));
-                fb_circle(fb, x + PAC_CELL / 2, y + PAC_CELL / 2, (int)(3.0f * pulse), rgb(255, 245, 220));
-            } else if (c == '-') {
-                fb_rect(fb, x, y + PAC_CELL / 2 - 2, PAC_CELL, 4, rgb(255, 170, 220));
-            }
-        }
-    }
-}
-
-void PacGame::render(Framebuffer *fb) {
-    char buf[64];
-    for (int y = 0; y < PAC_H; y++) {
-        float t = (float)y / (float)PAC_H;
-        uint32_t row = mixc(rgb(8, 10, 28), rgb(3, 4, 12), t);
-        for (int x = 0; x < PAC_W; x++)
-            fb->px[(size_t)y * (size_t)PAC_W + (size_t)x] = row;
-    }
-    fb_rect(fb, 0, 0, PAC_W, PAC_HUD_H, rgb(14, 18, 44));
-    fb_rect(fb, 0, PAC_HUD_H - 2, PAC_W, 2, rgb(50, 70, 150));
-    fb_text(fb, 12, 8, "C+ PAC-MAN", rgb(255, 225, 90), 2);
-    snprintf(buf, sizeof(buf), "SCORE %d", this->score);
-    fb_text(fb, 190, 10, buf, rgb(240, 240, 250), 2);
-    snprintf(buf, sizeof(buf), "LEVEL %d", this->level);
-    fb_text(fb, 360, 10, buf, rgb(130, 220, 255), 2);
-    for (int i = 0; i < this->lives; i++) {
-        fb_circle(fb, 480 + i * 22, 22, 7, rgb(255, 225, 90));
-        fb_rect(fb, 480 + i * 22, 18, 10, 8, rgb(14, 18, 44));
-    }
-
-    this->draw_maze(fb);
-
-    int oy = PAC_HUD_H;
-    int cell = PAC_CELL;
-    if (this->state != PAC_STATE_DYING && this->state != PAC_STATE_CLEAR) {
-        for (int i = 0; i < 4; i++) {
-            int d = this->gdir[i] < 4 ? this->gdir[i] : 0;
-            float fx = (float)this->gtx[i] + (float)PAC_DX[d] * this->gprog[i];
-            float fy = (float)this->gty[i] + (float)PAC_DY[d] * this->gprog[i];
-            int cx = (int)(fx * (float)cell) + cell / 2;
-            int cy = oy + (int)(fy * (float)cell) + cell / 2;
-            this->draw_ghost(fb, i, cx, cy);
-        }
-    }
-
-    /* Pac-Man, animated mouth and a shrinking death animation */
-    int ppx = (int)(((float)this->ptx + (this->pdir < 4 ? (float)PAC_DX[this->pdir] * this->pprog : 0.0f)) * cell) + cell / 2;
-    int ppy = oy + (int)(((float)this->pty + (this->pdir < 4 ? (float)PAC_DY[this->pdir] * this->pprog : 0.0f)) * cell) + cell / 2;
-    if (this->state == PAC_STATE_DYING) {
-        float k = 1.0f - this->state_timer / 1.3f;
-        int r = (int)(8.0f * (1.0f - k));
-        if (r > 1) this->draw_pacman(fb, ppx, ppy, r, this->pdir, 0.2f + k * 2.6f);
-    } else if (this->state != PAC_STATE_CLEAR && this->state != PAC_STATE_OVER) {
-        float mouth = 0.16f + 0.22f * fabsf(sinf(this->clock * 9.0f));
-        this->draw_pacman(fb, ppx, ppy, 8, this->pdir < 4 ? this->pdir : PAC_DIR_LEFT, mouth);
-    }
-
-    if (this->state == PAC_STATE_OVER) {
-        fb_rect_alpha(fb, PAC_W / 2 - 160, oy + 260, 320, 96, rgb(10, 12, 34), 0.9f);
-        fb_frame(fb, PAC_W / 2 - 160, oy + 260, 320, 96, rgb(90, 120, 255));
-        fb_text(fb, PAC_W / 2 - 104, oy + 278, "GAME OVER", rgb(255, 120, 120), 3);
-        fb_text(fb, PAC_W / 2 - 92, oy + 326, "Press R to restart", rgb(220, 225, 245), 1);
-    } else if (this->paused) {
-        fb_rect_alpha(fb, PAC_W / 2 - 90, oy + 280, 180, 52, rgb(10, 12, 34), 0.9f);
-        fb_frame(fb, PAC_W / 2 - 90, oy + 280, 180, 52, rgb(90, 120, 255));
-        fb_text(fb, PAC_W / 2 - 42, oy + 298, "PAUSED", rgb(255, 225, 90), 2);
-    } else if (this->state == PAC_STATE_CLEAR) {
-        fb_text(fb, PAC_W / 2 - 96, oy + 200, "LEVEL CLEAR", rgb(130, 255, 160), 2);
-    }
-}
+    int dbg_is_fright(int i) { return this->tr_before_gf(i, (uint32_t)this->fright_ticks_of_round(this->round_num)); }
+    int dbg_pellets_scan(void) { return this->pellets_left(); }
+};
 #endif

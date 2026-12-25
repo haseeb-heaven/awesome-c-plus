@@ -55,24 +55,68 @@
     5: { f: 660, d: 0.16, w: 'square', g: 0.06 }
   };
 
-  function playTone(id) {
-    var ctx = ensureAudio();
-    if (!ctx) return;
-    if (ctx.state === 'suspended') ctx.resume();
-    var spec = TONES[id] || TONES[1];
-    var t = ctx.currentTime;
+  /* The Pac-Man intro tune and arcade sound ids (1 chomp, 2 energizer,
+   * 3 ghost eaten, 4 death, 5 round clear, 6 fruit, 7 prelude jingle,
+   * 8 siren, 9 frightened wobble), played as square waves like the arcade. */
+  var PAC_TONES = {
+    1: { f: 300, d: 0.055, w: 'square', g: 0.05 },
+    2: { f: 230, d: 0.2, w: 'square', g: 0.06, to: 120 },
+    3: { f: 320, d: 0.3, w: 'square', g: 0.07, to: 1220 },
+    4: { f: 760, d: 1.0, w: 'sawtooth', g: 0.08, to: 90 },
+    5: { f: 660, d: 0.3, w: 'square', g: 0.06 },
+    6: { f: 880, d: 0.18, w: 'triangle', g: 0.07, to: 1400 },
+    7: { seq: [
+      [493.88, .105], [987.77, .105], [739.99, .105], [622.25, .105], [987.77, .105], [739.99, .105], [622.25, .21],
+      [523.25, .105], [1046.5, .105], [783.99, .105], [659.25, .105], [1046.5, .105], [783.99, .105], [659.25, .21],
+      [493.88, .105], [987.77, .105], [739.99, .105], [622.25, .105], [987.77, .105], [739.99, .105], [622.25, .21],
+      [622.25, .085], [659.25, .085], [698.46, .085], [698.46, .085], [739.99, .085], [783.99, .085],
+      [783.99, .085], [830.61, .085], [880, .085], [987.77, .34]
+    ] },
+    8: { seq: [[385, .16], [300, .16], [385, .16], [300, .16], [385, .16], [300, .16], [385, .16]] },
+    9: { seq: [[185, .09], [150, .09], [185, .09], [150, .09], [185, .09], [150, .09], [185, .09], [150, .09]] }
+  };
+  var pacChomp = 0;
+
+  function blip(ctx, spec, t) {
     var osc = ctx.createOscillator();
     var gain = ctx.createGain();
-    osc.type = spec.w;
+    osc.type = spec.w || 'square';
     osc.frequency.setValueAtTime(spec.f, t);
-    if (id === 3) osc.frequency.exponentialRampToValueAtTime(spec.f * 1.5, t + spec.d);
-    if (id === 4) osc.frequency.exponentialRampToValueAtTime(spec.f * 0.55, t + spec.d);
+    if (spec.to) osc.frequency.exponentialRampToValueAtTime(spec.to, t + spec.d);
     gain.gain.setValueAtTime(spec.g, t);
     gain.gain.exponentialRampToValueAtTime(0.0005, t + spec.d);
     osc.connect(gain);
     gain.connect(ctx.destination);
     osc.start(t);
     osc.stop(t + spec.d + 0.02);
+  }
+
+  function playTone(id, game) {
+    var ctx = ensureAudio();
+    if (!ctx) return;
+    if (ctx.state === 'suspended') ctx.resume();
+    var t = ctx.currentTime;
+    if (game === 'pacman' && PAC_TONES[id]) {
+      var ps = PAC_TONES[id];
+      if (ps.seq) {
+        var at = t;
+        for (var i = 0; i < ps.seq.length; i++) {
+          blip(ctx, { f: ps.seq[i][0], d: ps.seq[i][1] * 0.92, w: 'square', g: 0.05 }, at);
+          at += ps.seq[i][1];
+        }
+        return;
+      }
+      if (id === 1) {
+        pacChomp ^= 1;
+        blip(ctx, { f: pacChomp ? 225 : 305, d: ps.d, w: 'square', g: ps.g }, t);
+        return;
+      }
+      blip(ctx, ps, t);
+      return;
+    }
+    var spec = TONES[id] || TONES[1];
+    blip(ctx, { f: spec.f, d: spec.d, w: spec.w, g: spec.g,
+      to: id === 3 ? spec.f * 1.5 : (id === 4 ? spec.f * 0.55 : 0) }, t);
   }
 
   function stop() {
@@ -271,7 +315,7 @@
       hnd.pressed = 0;
       if (typeof e.cp_sound === 'function') {
         var s = e.cp_sound();
-        if (s) playTone(s);
+        if (s) playTone(s, name);
       }
       var mem = e.memory.buffer;
       var fb = e.cp_fb();

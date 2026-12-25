@@ -93,7 +93,7 @@ PROJECTS = [
         "id": "pacman",
         "name": "pacman",
         "category": "Games",
-        "summary": "Arcade Pac-Man: 28x31 maze, 244 pellets, four ghosts with chase targets, frightened mode, lives and levels.",
+        "summary": "Faithful Modern C+ port of floooh/pacman.c: arcade 28x31 maze with wall collisions and cornering, ghost house, tunnel, Blinky/Pinky/Inky/Clyde AI, scatter/chase timers, frightened ghosts, fruit, lives and levels.",
         "dir": "games/pacman",
         "wasm": "pacman",
         "screenshot": "games/pacman/pacman-wasm.png",

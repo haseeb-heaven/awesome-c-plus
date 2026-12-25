@@ -45,6 +45,12 @@ async function testGame(name) {
   check(`${name} init`, n === w * h && w > 0 && h > 0, `${w}x${h}`);
   const held = (1 << 4) | (1 << 3); // W + arrow right
   if (name === 'retro-maze-3d') e.cp_frame(1 / 60, 0, 1 << 23); // Enter starts the run from the title menu
+  if (name === 'pacman') {
+    // pacman opens on the arcade attract screen: press any key, wait for the
+    // prelude + READY! (280 ticks), then the maze and actors are on screen
+    e.cp_frame(1 / 60, 0, 1 << 23);
+    for (let i = 0; i < 300; i++) e.cp_frame(1 / 60, 0, 0);
+  }
   const h0 = e.cp_hash() >>> 0;
   for (let i = 0; i < 20; i++) e.cp_frame(1 / 60, held, 0);
   const h1 = e.cp_hash() >>> 0;
@@ -55,7 +61,10 @@ async function testGame(name) {
     colors.add((fb[i] << 16) | (fb[i + 1] << 8) | fb[i + 2]);
     if (fb[i + 3] !== 255) alphaOk = false;
   }
-  check(`${name} renders`, colors.size >= 24 && alphaOk, `distinct=${colors.size}`);
+  // pacman uses the exact arcade palette (black, maze blue, pale pellets,
+  // Pac-Man yellow and the four ghost colours + white text): 11 colours
+  const minColors = name === 'pacman' ? 8 : 24;
+  check(`${name} renders`, colors.size >= minColors && alphaOk, `distinct=${colors.size}`);
   check(`${name} advances`, h0 !== h1, `hash ${h0.toString(16)} -> ${h1.toString(16)}`);
   if (typeof e.cp_sound === 'function') {
     let events = 0;
