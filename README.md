@@ -3,6 +3,7 @@
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 ![C+](https://img.shields.io/badge/C%2B-v0.3.3--alpha-6e40c9.svg)
 ![Projects: 21](https://img.shields.io/badge/projects-21-brightgreen.svg)
+![Release: v1.0.0](https://img.shields.io/badge/release-v1.0.0-blue.svg)
 ![Platform: macOS | Linux | Windows](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey.svg)
 
 Real-world CLI tools, desktop apps, AI utilities and games built in **C+** —
@@ -11,6 +12,49 @@ the memory-safe, C-compatible language from
 
 Every project here is a real, working implementation with a release build, an
 end-to-end test suite, measured benchmarks and screenshots. No stubs.
+
+**⬇️ [Download v1.0.0](https://github.com/haseeb-heaven/awesome-c-plus/releases/tag/v1.0.0)**
+— prebuilt release binaries for every app and game (21 macOS arm64 binaries,
+plus `flock.wasm` and `SHA256SUMS.txt`).
+
+**Jump to:** [Download](#download--releases) · [Screenshots](#screenshots) ·
+[Benchmarks](#benchmarks) · [Projects](#projects) ·
+[Build, test, benchmark](#build-test-benchmark)
+
+## Download / Releases
+
+**Prebuilt binaries are attached to [Release v1.0.0](https://github.com/haseeb-heaven/awesome-c-plus/releases/tag/v1.0.0)**
+— all 21 apps and games, compiled in **release** mode with C+ v0.3.3-alpha for
+**macOS arm64** (Apple Silicon). Each binary is standalone and needs no
+toolchain.
+
+| Attached to v1.0.0 | Assets |
+| --- | --- |
+| macOS arm64 binaries (21) | [python-parser](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/python-parser-macos-arm64) · [cplusdb](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/cplusdb-macos-arm64) · [rivet-actors](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/rivet-actors-macos-arm64) · [stillroom-backend](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/stillroom-backend-macos-arm64) · [batatui](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/batatui-macos-arm64) · [cpip](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/cpip-macos-arm64) · [uq](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/uq-macos-arm64) · [mu](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/mu-macos-arm64) · [macos-computer-use](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/macos-computer-use-macos-arm64) · [cplus-anything](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/cplus-anything-macos-arm64) · [smoo](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/smoo-macos-arm64) · [red-browser](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/red-browser-macos-arm64) · [macos-launcher](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/macos-launcher-macos-arm64) · [theos-reader](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/theos-reader-macos-arm64) · [sewing-pattern](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/sewing-pattern-macos-arm64) · [doom-cplus](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/doom-cplus-macos-arm64) · [raylib-cplus](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/raylib-cplus-macos-arm64) · [last-drop](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/last-drop-macos-arm64) · [formula-cplus](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/formula-cplus-macos-arm64) · [marrow-diorama](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/marrow-diorama-macos-arm64) · [crow-flock](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/crow-flock-macos-arm64) |
+| WebAssembly | [flock.wasm](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/flock.wasm) — the crow-flock boids core, runnable in Node or a browser |
+| Checksums | [SHA256SUMS.txt](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/SHA256SUMS.txt) — SHA-256 for every asset |
+| Linux binaries | Not in v1.0.0 yet — build from source with `scripts/build-all.sh`, or check the [releases page](https://github.com/haseeb-heaven/awesome-c-plus/releases) for newer multi-OS builds |
+
+### How to run a release binary
+
+```sh
+# 1. download the binary (or grab it from dist/<project>/ in a checkout)
+gh release download v1.0.0 -R haseeb-heaven/awesome-c-plus -p 'uq-macos-arm64'
+
+# 2. make it executable, clear Gatekeeper's quarantine flag if needed
+chmod +x uq-macos-arm64
+xattr -d com.apple.quarantine uq-macos-arm64 2>/dev/null || true
+
+# 3. verify the checksum (from SHA256SUMS.txt) and run it
+gh release download v1.0.0 -R haseeb-heaven/awesome-c-plus -p 'SHA256SUMS.txt'
+shasum -a 256 -c SHA256SUMS.txt --ignore-missing
+./uq-macos-arm64 --help
+```
+
+Every binary in `dist/<project>/` is the same build that ships in the release.
+The GUI apps (`smoo`, `red-browser`, `macos-launcher`, `theos-reader`,
+`sewing-pattern`) and games open a native macOS window; the other projects are
+CLI tools — `--help` lists their commands.
 
 ## Why C+
 
@@ -30,79 +74,204 @@ end-to-end test suite, measured benchmarks and screenshots. No stubs.
 
 ## Projects
 
-21 projects across five categories. **Status** moves from 🚧 *in progress* to
-✅ *shipped* as each project's pull request lands on `develop`.
+21 projects across five categories — all ✅ shipped, each with a release build,
+end-to-end tests, benchmarks and screenshots.
 
-| Category | Project | What it is | Benchmark goal | README | Status |
-| --- | --- | --- | --- | --- | --- |
-| compilers-infra | **python-parser** | Zero-copy C+ Python parser and AST | Parse throughput vs CPython `ast` | [README](compilers-infra/python-parser/README.md) | 🚧 |
-| compilers-infra | **cplusdb** | Single-file Git-style branching database with branch / diff / merge / restore | Branch, diff, merge and restore latency (vs `git` CLI) | [README](compilers-infra/cplusdb/README.md) | 🚧 |
-| compilers-infra | **rivet-actors** | Durable realtime actor runtime | Messages/sec and recovery time with durable actors | [README](compilers-infra/rivet-actors/README.md) | 🚧 |
-| compilers-infra | **stillroom-backend** | Minimal HTTP server | Tiny binary size and flat RSS after a post-benchmark load | [README](compilers-infra/stillroom-backend/README.md) | 🚧 |
-| cli-devtools | **batatui** | Terminal UI toolkit with a double-buffered cell grid | Full-screen frame render rate (200×60 cell grid) | [README](cli-devtools/batatui/README.md) | 🚧 |
-| cli-devtools | **cpip** | Fast pip-like installer using a local wheel cache | Cached-package install time vs `pip` | [README](cli-devtools/cpip/README.md) | 🚧 |
-| cli-devtools | **uq** | Zero-dependency YAML / JSON / XML / TOML converter | Conversion throughput and startup time | [README](cli-devtools/uq/README.md) | 🚧 |
-| ai-agents | **mu** | Thin LLM HTTP/SSE streaming CLI chat client | Time-to-first-token and RSS while streaming | [README](ai-agents/mu/README.md) | 🚧 |
-| ai-agents | **macos-computer-use** | macOS Accessibility / CoreGraphics automation CLI | Per-action latency for AX queries, clicks and screenshots | [README](ai-agents/macos-computer-use/README.md) | 🚧 |
-| ai-agents | **cplus-anything** | LLM porting skill: scripts + `SKILL.md` for translating code to idiomatic C+ | Port time and validation pass-rate on sample programs | [README](ai-agents/cplus-anything/README.md) | 🚧 |
-| apps-desktop | **smoo** | Minimal native text editor with a piece-table buffer | Edit latency on a 100 MB file through the piece table | [README](apps-desktop/smoo/README.md) | 🚧 |
-| apps-desktop | **red-browser** | Native AppKit + WebKit browser | Tiny idle RAM and CPU footprint | [README](apps-desktop/red-browser/README.md) | 🚧 |
-| apps-desktop | **macos-launcher** | Fuzzy hotkey app launcher | Fuzzy match latency and time-to-launch | [README](apps-desktop/macos-launcher/README.md) | 🚧 |
-| apps-desktop | **theos-reader** | Fast memory-mapped reading app for Theos Study Bible | Sustained 120 fps scroll, mmap startup time | [README](apps-desktop/theos-reader/README.md) | 🚧 |
-| apps-desktop | **sewing-pattern** | Cloth simulation and pattern layout tool | Simulation step rate and frame time | [README](apps-desktop/sewing-pattern/README.md) | 🚧 |
-| games-3d | **doom-cplus** | Doom-style raycaster | Frames per second at full window resolution | [README](games-3d/doom-cplus/README.md) | 🚧 |
-| games-3d | **raylib-cplus** | raylib C ABI bindings + demos: 8080 emulator, step sequencer, mandelbrot | Demo frame rate and emulated-8080 throughput | [README](games-3d/raylib-cplus/README.md) | 🚧 |
-| games-3d | **last-drop** | 3D arena game | Frame rate / frame time at target resolution | [README](games-3d/last-drop/README.md) | 🚧 |
-| games-3d | **formula-cplus** | Procedural racing game with 5 circuits | Frame rate on all 5 circuits | [README](games-3d/formula-cplus/README.md) | 🚧 |
-| games-3d | **marrow-diorama** | Voxel / diorama sandbox | Frame time with a large voxel scene | [README](games-3d/marrow-diorama/README.md) | 🚧 |
-| games-3d | **crow-flock** | Boids flock simulation, native + wasm | Agents simulated per frame (native and wasm) | [README](games-3d/crow-flock/README.md) | 🚧 |
+| Category | Project | What it is | Benchmark goal | Status |
+| --- | --- | --- | --- | --- |
+| compilers-infra | **[python-parser](compilers-infra/python-parser/README.md)** | Zero-copy C+ Python parser and AST | Parse throughput vs CPython `ast` | ✅ shipped |
+| compilers-infra | **[cplusdb](compilers-infra/cplusdb/README.md)** | Single-file Git-style branching database with branch / diff / merge / restore | Branch, diff, merge and restore latency (vs `git` CLI) | ✅ shipped |
+| compilers-infra | **[rivet-actors](compilers-infra/rivet-actors/README.md)** | Durable realtime actor runtime | Messages/sec and recovery time with durable actors | ✅ shipped |
+| compilers-infra | **[stillroom-backend](compilers-infra/stillroom-backend/README.md)** | Minimal HTTP server | Tiny binary size and flat RSS after a post-benchmark load | ✅ shipped |
+| cli-devtools | **[batatui](cli-devtools/batatui/README.md)** | Terminal UI toolkit with a double-buffered cell grid | Full-screen frame render rate (200×60 cell grid) | ✅ shipped |
+| cli-devtools | **[cpip](cli-devtools/cpip/README.md)** | Fast pip-like installer using a local wheel cache | Cached-package install time vs `pip` | ✅ shipped |
+| cli-devtools | **[uq](cli-devtools/uq/README.md)** | Zero-dependency YAML / JSON / XML / TOML converter | Conversion throughput and startup time | ✅ shipped |
+| ai-agents | **[mu](ai-agents/mu/README.md)** | Thin LLM HTTP/SSE streaming CLI chat client | Time-to-first-token and RSS while streaming | ✅ shipped |
+| ai-agents | **[macos-computer-use](ai-agents/macos-computer-use/README.md)** | macOS Accessibility / CoreGraphics automation CLI | Per-action latency for AX queries, clicks and screenshots | ✅ shipped |
+| ai-agents | **[cplus-anything](ai-agents/cplus-anything/README.md)** | LLM porting skill: scripts + `SKILL.md` for translating code to idiomatic C+ | Port time and validation pass-rate on sample programs | ✅ shipped |
+| apps-desktop | **[smoo](apps-desktop/smoo/README.md)** | Minimal native text editor with a piece-table buffer | Edit latency on a 100 MB file through the piece table | ✅ shipped |
+| apps-desktop | **[red-browser](apps-desktop/red-browser/README.md)** | Native AppKit + WebKit browser | Tiny idle RAM and CPU footprint | ✅ shipped |
+| apps-desktop | **[macos-launcher](apps-desktop/macos-launcher/README.md)** | Fuzzy hotkey app launcher | Fuzzy match latency and time-to-launch | ✅ shipped |
+| apps-desktop | **[theos-reader](apps-desktop/theos-reader/README.md)** | Fast memory-mapped reading app for Theos Study Bible | Sustained 120 fps scroll, mmap startup time | ✅ shipped |
+| apps-desktop | **[sewing-pattern](apps-desktop/sewing-pattern/README.md)** | Cloth simulation and pattern layout tool | Simulation step rate and frame time | ✅ shipped |
+| games-3d | **[doom-cplus](games-3d/doom-cplus/README.md)** | Doom-style raycaster | Frames per second at full window resolution | ✅ shipped |
+| games-3d | **[raylib-cplus](games-3d/raylib-cplus/README.md)** | raylib C ABI bindings + demos: 8080 emulator, step sequencer, mandelbrot | Demo frame rate and emulated-8080 throughput | ✅ shipped |
+| games-3d | **[last-drop](games-3d/last-drop/README.md)** | 3D arena game | Frame rate / frame time at target resolution | ✅ shipped |
+| games-3d | **[formula-cplus](games-3d/formula-cplus/README.md)** | Procedural racing game with 5 circuits | Frame rate on all 5 circuits | ✅ shipped |
+| games-3d | **[marrow-diorama](games-3d/marrow-diorama/README.md)** | Voxel / diorama sandbox | Frame time with a large voxel scene | ✅ shipped |
+| games-3d | **[crow-flock](games-3d/crow-flock/README.md)** | Boids flock simulation, native + wasm | Agents simulated per frame (native and wasm) | ✅ shipped |
 
 ## Screenshots
 
-Every app and game is launched and verified on macOS; the captures live in
-`docs/screenshots/<project>/` and are added as each project merges. Each line
-below links to the project's screenshot folder — the links resolve as the
-images land.
+Every app and game was launched on macOS and captured while running; the PNGs
+live in `docs/screenshots/<project>/` and are shown below at full size, grouped
+by category. Click a project name to open its README.
 
-<!-- Template for inline images once a screenshot exists:
-![python-parser](docs/screenshots/python-parser/main.png)
--->
+### compilers-infra
 
-**compilers-infra**
+![python-parser printing a JSON AST and a line:col error for a Python sample](docs/screenshots/python-parser/ast-output.png)
 
-- **python-parser** — [docs/screenshots/python-parser/](docs/screenshots/python-parser/)
-- **cplusdb** — [docs/screenshots/cplusdb/](docs/screenshots/cplusdb/)
-- **rivet-actors** — [docs/screenshots/rivet-actors/](docs/screenshots/rivet-actors/)
-- **stillroom-backend** — [docs/screenshots/stillroom-backend/](docs/screenshots/stillroom-backend/)
+**python-parser** — JSON / S-expression AST output and a `line:col` error (see the [python-parser README](compilers-infra/python-parser/README.md)).
 
-**cli-devtools**
+![python-parser token stream, --bench timings and comparison against CPython ast](docs/screenshots/python-parser/tokens-and-bench.png)
 
-- **batatui** — [docs/screenshots/batatui/](docs/screenshots/batatui/)
-- **cpip** — [docs/screenshots/cpip/](docs/screenshots/cpip/)
-- **uq** — [docs/screenshots/uq/](docs/screenshots/uq/)
+**python-parser** — token stream, `--bench` timings and the CPython comparison.
 
-**ai-agents**
+![cplusdb terminal session: init, commit, branch and a three-way merge conflict](docs/screenshots/cplusdb/session.png)
 
-- **mu** — [docs/screenshots/mu/](docs/screenshots/mu/)
-- **macos-computer-use** — [docs/screenshots/macos-computer-use/](docs/screenshots/macos-computer-use/)
-- **cplus-anything** — [docs/screenshots/cplus-anything/](docs/screenshots/cplus-anything/)
+**cplusdb** — init → commit → branch → 3-way merge conflict (see the [cplusdb README](compilers-infra/cplusdb/README.md)).
 
-**apps-desktop**
+![cplusdb log, diff, verify, compact and benchmark output](docs/screenshots/cplusdb/log-diff-bench.png)
 
-- **smoo** — [docs/screenshots/smoo/](docs/screenshots/smoo/)
-- **red-browser** — [docs/screenshots/red-browser/](docs/screenshots/red-browser/)
-- **macos-launcher** — [docs/screenshots/macos-launcher/](docs/screenshots/macos-launcher/)
-- **theos-reader** — [docs/screenshots/theos-reader/](docs/screenshots/theos-reader/)
-- **sewing-pattern** — [docs/screenshots/sewing-pattern/](docs/screenshots/sewing-pattern/)
+**cplusdb** — log, diff, verify, compact, benchmark.
 
-**games-3d**
+![rivet-actors script check, RPC session and data directory listing](docs/screenshots/rivet-actors/session.png)
 
-- **doom-cplus** — [docs/screenshots/doom-cplus/](docs/screenshots/doom-cplus/)
-- **raylib-cplus** — [docs/screenshots/raylib-cplus/](docs/screenshots/raylib-cplus/)
-- **last-drop** — [docs/screenshots/last-drop/](docs/screenshots/last-drop/)
-- **formula-cplus** — [docs/screenshots/formula-cplus/](docs/screenshots/formula-cplus/)
-- **marrow-diorama** — [docs/screenshots/marrow-diorama/](docs/screenshots/marrow-diorama/)
-- **crow-flock** — [docs/screenshots/crow-flock/](docs/screenshots/crow-flock/)
+**rivet-actors** — script check, RPC session, data directory (see the [rivet-actors README](compilers-infra/rivet-actors/README.md)).
+
+![rivet-actors replaying actor state after a restart and running its benchmark](docs/screenshots/rivet-actors/restart-and-bench.png)
+
+**rivet-actors** — state replayed after a restart, benchmark.
+
+![stillroom-backend answering every HTTP route via curl, including arena stats](docs/screenshots/stillroom-backend/routes.png)
+
+**stillroom-backend** — every route via curl, including arena stats (see the [stillroom-backend README](compilers-infra/stillroom-backend/README.md)).
+
+![stillroom-backend startup, RSS and throughput benchmark against a Python ThreadingHTTPServer](docs/screenshots/stillroom-backend/benchmark.png)
+
+**stillroom-backend** — startup / RSS / throughput vs the Python baseline.
+
+### cli-devtools
+
+![batatui live dashboard rendered as a 96x28 terminal frame](docs/screenshots/batatui/dashboard.png)
+
+**batatui** — live dashboard frame 42 at 96×28 cells (see the [batatui README](cli-devtools/batatui/README.md)).
+
+![batatui widget gallery screen showing every widget](docs/screenshots/batatui/gallery.png)
+
+**batatui** — widget gallery screen.
+
+![cpip terminal session: install from a local wheelhouse, list, verify and uninstall](docs/screenshots/cpip/session.png)
+
+**cpip** — terminal session: install, list, verify, uninstall (see the [cpip README](cli-devtools/cpip/README.md)).
+
+![uq terminal session converting JSON to YAML and TOML, running two get queries, TOML and XML to JSON, and showing a parse error](docs/screenshots/uq/session.png)
+
+**uq** — JSON→YAML, two `get` queries, TOML→JSON, XML→JSON, and a parse error (see the [uq README](cli-devtools/uq/README.md)).
+
+### ai-agents
+
+![mu terminal session: one-shot mock stream, interactive /ring and /clear](docs/screenshots/mu/mu-terminal.png)
+
+**mu** — terminal session: one-shot mock stream, interactive `/ring` and `/clear` (see the [mu README](ai-agents/mu/README.md)).
+
+![macos-computer-use CLI exercising permissions, windows, clipboard and screenshots](docs/screenshots/macos-computer-use/cli-terminal.png)
+
+**macos-computer-use** — CLI: permissions, windows, clipboard, screenshot (see the [macos-computer-use README](ai-agents/macos-computer-use/README.md)).
+
+![TextEdit scratch document typed, saved and captured by macos-computer-use](docs/screenshots/macos-computer-use/textedit-typed.png)
+
+**macos-computer-use** — TextEdit scratch document typed, saved and captured.
+
+![cplus-anything safety checker output and differential test run](docs/screenshots/cplus-anything/cplus-anything-terminal.png)
+
+**cplus-anything** — checker output and the differential test run (see the [cplus-anything README](ai-agents/cplus-anything/README.md)).
+
+### apps-desktop
+
+![smoo native macOS text editor window editing a sample file](docs/screenshots/smoo/smoo-editor.png)
+
+**smoo** — native text editor window with a piece-table buffer (see the [smoo README](apps-desktop/smoo/README.md)).
+
+![red-browser native AppKit browser showing its start page](docs/screenshots/red-browser/red-browser-start.png)
+
+**red-browser** — start page (see the [red-browser README](apps-desktop/red-browser/README.md)).
+
+![red-browser rendering a local HTML page in WebKit](docs/screenshots/red-browser/red-browser-local.png)
+
+**red-browser** — local page rendered by WebKit.
+
+![macos-launcher AppKit panel with the fuzzy query chr showing matching applications](docs/screenshots/macos-launcher/macos-launcher-query.png)
+
+**macos-launcher** — fuzzy query “chr” over installed applications (see the [macos-launcher README](apps-desktop/macos-launcher/README.md)).
+
+![theos-reader reading the sample book](docs/screenshots/theos-reader/theos-reader.png)
+
+**theos-reader** — first page of the sample book (see the [theos-reader README](apps-desktop/theos-reader/README.md)).
+
+![theos-reader search highlight for the query fuzzy](docs/screenshots/theos-reader/theos-reader-search.png)
+
+**theos-reader** — search highlight for “fuzzy”.
+
+![sewing-pattern cloth simulation preview at rest](docs/screenshots/sewing-pattern/sewing-pattern.png)
+
+**sewing-pattern** — settled cloth mesh preview (see the [sewing-pattern README](apps-desktop/sewing-pattern/README.md)).
+
+![sewing-pattern cloth simulation after applying a gust](docs/screenshots/sewing-pattern/sewing-pattern-gust.png)
+
+**sewing-pattern** — after a gust (G).
+
+### games-3d
+
+![doom-cplus Doom-style raycaster gameplay window](docs/screenshots/doom-cplus/doom-gameplay.png)
+
+**doom-cplus** — Doom-style raycaster (see the [doom-cplus README](games-3d/doom-cplus/README.md)).
+
+![raylib-cplus demos window: 8080 emulator, step sequencer and Mandelbrot renderer](docs/screenshots/raylib-cplus/raylib-cplus-demos.png)
+
+**raylib-cplus** — 8080 emulator, step sequencer, Mandelbrot (see the [raylib-cplus README](games-3d/raylib-cplus/README.md)).
+
+![last-drop 3D arena game, WARDEN boss fight](docs/screenshots/last-drop/last-drop-warden.png)
+
+**last-drop** — WARDEN boss fight (see the [last-drop README](games-3d/last-drop/README.md)).
+
+![last-drop 3D arena game, LANCER boss fight](docs/screenshots/last-drop/last-drop-boss2.png)
+
+**last-drop** — LANCER boss fight.
+
+![formula-cplus procedural racing game on one of its five circuits](docs/screenshots/formula-cplus/formula-race.png)
+
+**formula-cplus** — 20-car race on a procedural circuit (see the [formula-cplus README](games-3d/formula-cplus/README.md)).
+
+![marrow-diorama voxel diorama rendered with a DDA raytracer](docs/screenshots/marrow-diorama/marrow-diorama.png)
+
+**marrow-diorama** — voxel diorama sandbox (see the [marrow-diorama README](games-3d/marrow-diorama/README.md)).
+
+![crow-flock boids flock simulation window with 2048 simulated birds](docs/screenshots/crow-flock/crow-flock.png)
+
+**crow-flock** — boids flock with a spatial hash grid, native + `flock.wasm` (see the [crow-flock README](games-3d/crow-flock/README.md)).
+
+## Benchmarks
+
+Every project ships a `benchmarks/<project>/bench.py` and a
+[`results.md`](benchmarks/README.md) with numbers **measured on this Apple
+Silicon MacBook Pro (arm64, macOS 27.2.1)** using the C+ v0.3.3-alpha release
+build. Headline numbers below; each link opens the full table, method and
+baseline details.
+
+| Project | Headline measured result | Baseline / comparison | Full results |
+| --- | --- | --- | --- |
+| **python-parser** | In-process lex + parse + AST: **2.452 ms** on a 23 KB / 793-line file (**9.4 MB/s**); full JSON-AST subprocess 10.882 ms | CPython 3.15 `ast.parse` 3.532 ms in-process (**1.44x faster**; 2.54x faster than a CPython subprocess) | [results](benchmarks/python-parser/results.md) |
+| **cplusdb** | `set` **7.74 ms**, `commit` **17.42 ms**, 500-line `diff` **37.11 ms** (medians); 200 records staged in 1.66 s | `git add` one file 22.53 ms; 200 files with git 4.76 s (**2.9x slower** than cplusdb) | [results](benchmarks/cplusdb/results.md) |
+| **rivet-actors** | **24,729 msg/s** on one persistent connection, p50 29 µs / p99 157 µs; restart with 2,025-entry log → first reply **13.3 ms** | Python JSON-lines server 19,580 msg/s (**1.3x**) | [results](benchmarks/rivet-actors/results.md) |
+| **stillroom-backend** | **8,205 req/s** sequential and **20,703 req/s** on 8 connections; spawn → first 200 **14.1 ms**; idle RSS 11.75 MB | Python `ThreadingHTTPServer` 5,046 / 13,141 req/s, 87.6 ms, 21.0 MB (1.6x–6.2x) | [results](benchmarks/stillroom-backend/results.md) |
+| **batatui** | **1,263.8 fps** diff writer at 200×60 (621 B/frame); **6,137.2 fps** at 80×24 | Naive full redraw 982.2 fps at 200×60 (1.29x slower, 34x more bytes/frame) | [results](benchmarks/batatui/results.md) |
+| **cpip** | 2,000 tiny files: **322.5 ms** fresh (**1.18x**) / 260.9 ms cached (1.05x) vs Python | 3.74 MB wheel: 171.0 ms vs 92.5 ms Python (**0.54x**, slower — own inflater + SHA-256) | [results](benchmarks/cpip/results.md) |
+| **uq** | 13 MB JSON→JSON convert **727.7 ms**; field lookup 368.5 ms | `python3 json` 970.8 ms (**1.33x faster**); lookup 311.5 ms (0.85x) | [results](benchmarks/uq/results.md) |
+| **mu** | Cold start **5.86 ms**, full `--mock` run 5.95 ms, peak RSS 12,048 KB | Python baseline cold start 20.00 ms (**3.4x faster**), RSS 13,024 KB | [results](benchmarks/mu/results.md) |
+| **macos-computer-use** | Cold start **11.39 ms**; `windows --json` 83.51 ms; full-display screenshot **416 ms** (6.9 MB PNG); types 313 chars/s | `python3 -c pass` 25.66 ms; `screencapture -x` 313 ms | [results](benchmarks/macos-computer-use/results.md) |
+| **cplus-anything** | 120 files / 2,520 lines scanned in **23 ms** (109,740 lines/s, 5,226 files/s); cold start 2.48 ms; binary 50.2 KiB | Python regex checker 315,039 lines/s (2.9x faster); `difftest` 16 cases in 47 ms (prebuilt) | [results](benchmarks/cplus-anything/results.md) |
+| **smoo** | `--selftest` (150 KB insert + byte-exact round-trip) **5.38 ms**; GUI cold start **239.3 ms**; idle RSS 107,216 KB | Binary 95,032 B; idle CPU 0.0 % | [results](benchmarks/smoo/results.md) |
+| **red-browser** | `--selftest` **5.59 ms**; GUI cold start **357.3 ms**; idle CPU **0.0 %**; idle RSS 112,864 KB | Binary 78,760 B | [results](benchmarks/red-browser/results.md) |
+| **macos-launcher** | In-process fuzzy query **3.502 µs**; cold CLI query **7.56 ms** median over 127 apps; GUI cold start 324.3 ms; idle RSS 93,072 KB | CLI time is dominated by process start | [results](benchmarks/macos-launcher/results.md) |
+| **theos-reader** | 42-row frame layout **0.200 µs** (209.8M rows/s); `--stats` 7.84 ms; GUI cold start **314.0 ms**; idle RSS 122,576 KB | Binary 97,488 B; idle CPU 0.1 % | [results](benchmarks/theos-reader/results.md) |
+| **sewing-pattern** | **220.35 µs/step** — 4,538 steps/s (**~86x realtime** at 60 Hz) for 384 particles / 1,418 constraints; max stretch 1.1201; GUI cold start 370.8 ms | 20,000 steps in 4.41 s | [results](benchmarks/sewing-pattern/results.md) |
+| **doom-cplus** | **180–185 fps** (5.42–5.57 ms/frame) at 960×600 software render, headless | — | [results](benchmarks/doom-cplus/results.md) |
+| **raylib-cplus** | 8080 emulator **83.8M instructions/s**; step sequencer **692x realtime**; Mandelbrot **19.2M px/s** | Headless (no window / GPU) | [results](benchmarks/raylib-cplus/results.md) |
+| **last-drop** | **194 fps** (5.16 ms) at 300 frames → 158 fps at 600 → **142 fps** (7.05 ms) at 1200, 960×600 raycaster | — | [results](benchmarks/last-drop/results.md) |
+| **formula-cplus** | **257–300 fps** (3.89–3.33 ms/frame); 20-car physics **6.00M car-steps/s** | — | [results](benchmarks/formula-cplus/results.md) |
+| **marrow-diorama** | **30.5–32.9 fps** (32.8–30.4 ms/frame) at 480×300 voxel DDA raytrace; 8-chunk mesh rebuild 1.33–1.40 ms (6.6M faces/s) | — | [results](benchmarks/marrow-diorama/results.md) |
+| **crow-flock** | **465.5 steps/s** — 2.15 ms/frame, 953k boid-steps/s for 2,048 boids | **4.1x** over C+ naive O(N²), **24.9x** over Python, 0.84x of Node/V8; WASM 246.0 steps/s | [results](benchmarks/crow-flock/results.md) |
 
 ## Build, test, benchmark
 
@@ -137,49 +306,6 @@ v0.3.3-alpha yet.
 Full instructions (toolchain download, single project, tests without pytest,
 troubleshooting) are in [docs/BUILDING.md](docs/BUILDING.md). The layout and
 build-script contract are in [docs/CONVENTIONS.md](docs/CONVENTIONS.md).
-
-## Repository structure
-
-```text
-.
-├── compilers-infra/         python-parser · cplusdb · rivet-actors · stillroom-backend
-├── cli-devtools/            batatui · cpip · uq
-├── ai-agents/               mu · macos-computer-use · cplus-anything
-├── apps-desktop/            smoo · red-browser · macos-launcher · theos-reader · sewing-pattern
-├── games-3d/                doom-cplus · raylib-cplus · last-drop · formula-cplus · marrow-diorama · crow-flock
-├── tests/<project>/         Python end-to-end tests (test_*.py)
-├── benchmarks/<project>/    bench.py + results.md (measured numbers)
-├── docs/
-│   ├── BUILDING.md          toolchain, build, test, benchmark guide
-│   ├── CONVENTIONS.md       layout and build-script contract
-│   └── screenshots/<project>/  screenshots
-├── dist/<project>/          release binaries: <project>-<os>-<arch>
-├── scripts/                 bootstrap-toolchain.sh · build-all.sh · test-all.sh · bench-all.sh
-├── .github/workflows/ci.yml macOS + Linux CI
-├── CONTRIBUTING.md
-└── LICENSE                  MIT
-```
-
-Inside a project folder: `src/` (`.cp` sources), `build.sh`, `build.ps1`,
-`run.sh`, `README.md`, and `bin/` (git-ignored build output).
-
-## Releases
-
-Release builds live in `dist/<project>/` and are committed with the source
-(no Git LFS), named `<project>-<os>-<arch>`:
-
-| Artifact | Where |
-| --- | --- |
-| `dist/<project>/<project>-macos-arm64` | Prebuilt release binary for every project (Apple Silicon) |
-| `dist/<project>/<project>-linux-<arch>` | Added where the project supports Linux |
-| `dist/<project>/<project>-windows-x86_64.exe` | Added where the project supports Windows |
-
-```sh
-./dist/uq/uq-macos-arm64 --help
-```
-
-Tagged **GitHub Releases** bundle the same binaries for download. Each project
-README lists the artifacts it ships and how to run them.
 
 ## Contributing
 
