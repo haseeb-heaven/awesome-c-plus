@@ -37,6 +37,46 @@ derived from the geometry, exactly as in the original's `circuit.blood`:
 | **O** | Oldwood | 6900 m | 24 | Mountain forest in the rain |
 | **D** | Dominion | 5600 m | 26 | Red desert at dusk |
 
+\n## Gap audit vs the original Formula-Blood
+
+Audited against `robzilla1738/Formula-Blood` (MIT) at HEAD (`src/` is ~13.7k
+lines of Blood) and against the live game at formula-blood.vercel.app.
+Status: **exact** = same data / same algorithm / same layout; **partial** = the
+feature is there but drawn or modelled more simply; **missing** = not in the
+port.
+
+| # | Original feature | Original source | This port | State |
+| --- | --- | --- | --- | --- |
+| 1 | Five B-L-O-O-D circuit outlines (corner tables, radii, heights) | `circuit.blood` `corners` | `track.hp` `CORNERS` | exact — same tables, lengths 3650/5800/4950/6900/5600 m, apex counts 22/28/22/24/26 |
+| 2 | Venue settings: hour, cloud, wet, rain, laps, haze, road half-width | `circuit.blood` `venue` | `track.hp` `venue_of` | exact — same numbers per circuit |
+| 3 | Corner rounding, smoothing, camber, crests, elevation | `circuit.blood` | `track.hp` | exact (transcribed) |
+| 4 | Racing line (elastic wire), corner speed solver (full and low-downforce) | `circuit.blood` | `track.hp` | exact |
+| 5 | Kerbs, run-off, gravel, tarmac, walls, DRS zones, pit lane, pit boxes | `circuit.blood` | `track.hp` | exact |
+| 6 | Per-tyre physics: load transfer, grip vs slip, downforce, drag, power, gears, brakes, ERS battery, DRS flap, damage, rubber, heat, wear | `drive.blood` `Machine.step` | `physics.hp` `machine_step` | exact (constants and equations transcribed line for line) |
+| 7 | Barrier contact, two-car contact | `drive.blood` | `physics.hp` | exact |
+| 8 | Rival driving: pilot on the line, lane fighting, pace by skill, slipstream, DRS, pit calls, damage calls | `race.blood` `think` / `lane` | `race.hp` | exact |
+| 9 | Twenty cars, ten teams, driver names, codes, numbers, skills, colours | `race.blood` | `race.hp` | exact |
+| 10 | Grid line-up (qualifying order with a reserve for the player), 5 lights, start hold | `race.blood` / `game.blood` | `race.hp` / `game.hp` | exact |
+| 11 | Lap counting, lap timing, fastest lap, positions, gaps, points 25-18-15-12-10-8-6-4-2-1 | `race.blood` | `race.hp` | exact |
+| 12 | Pit stops: call, pit-lane path, per-team box, stop time, new tyres, repairs | `race.blood` | `race.hp` | exact |
+| 13 | Penalties and flags | `race.blood` (`penalty` field, `flag`) | `race.hp` | exact — the original never sets `penalty`; its flag is cosmetic (finish / slow car) and both are mirrored |
+| 14 | Assists FULL / BRAKING / OFF, keenness, rival levels ROOKIE..LEGEND | `game.blood` `pedals`, `level_of` | `game.hp` | exact |
+| 15 | Five-round championship with carried grid, standings, champion | `game.blood` | `game.hp` | exact |
+| 16 | Time trial with per-circuit best lap | `game.blood` (`best`) | `game.hp` (`best_ms`) | exact in a session; the original also keeps it in browser storage, ours is in memory only |
+| 17 | Garage menu: wordmark, team steppers + drivers, five lettered circuit cards, session tabs, circuit note + stats, RIVALS/ASSISTS steppers, TO THE GRID | `screen.blood` `draw_menu` | `ui.hp` `draw_garage` | exact layout and keys (arrows / F / T / H / Enter) |
+| 18 | Garage showroom: car, crew, tyre stacks, work bench, light tubes, walls, red guide lines | `showroom.blood`, `crew.blood` | `showroom.hp` | partial — the set and crew are there, built from boxes; the original's meshes are far more detailed |
+| 19 | Title card: wordmark over the car, PRESS ENTER | `screen.blood` `draw_title` + `film.blood` `title_camera` | `ui.hp` `draw_title` | partial — the card is the same; the original's camera is a motion-blurred film shot |
+| 20 | Race HUD: timing tower, clock, dashboard (rev lights, gear, speed, pedals, battery, wing), tyre ring, position, minimap, lights, engineer calls, WRONG WAY, HOLD | `screen.blood` `draw_track`, `dash`, `tower`, `minimap` | `ui.hp` `draw_hud` | exact layout; same panels and live values |
+| 21 | Pre-race arrival film (4 cuts), starting-grid film, podium ceremony, champion crown | `film.blood`, `screen.blood` `draw_grid`, `draw_podium` | — | **missing** — the port goes straight to the lights; results are a table |
+| 22 | Renderer: WebGL2 renderer with lighting, shadows, reflections, bloom, motion blur, HDR | `shade.blood`, `render.blood` | `render.hp` | **partial** — a software rasteriser: perspective, z-buffer, fog, flat shading, 768x432 3D upscaled to 960x540 |
+| 23 | Sky and weather: gradient, sun, stars, rain streaks, weather tint | `sky.blood`, `shade.blood` | `render.hp` | partial — gradient sky, sun glow, stars, rain; no animated clouds or shader tint |
+| 24 | World content: town, towers, harbour houses, castle, autumn trees, pines, cacti, grandstands, gantries, pit buildings, mountains, lamps, props | `world.blood`, `places.blood`, `town.blood`, `props.blood`, `flora.blood`, `wild.blood` | `world.hp` | partial — every category exists per venue but with fewer and simpler pieces |
+| 25 | Car model: sculpted body, wings, halo, wheels, livery, helmet | `formula.blood`, `mesh.blood` | `world.hp` `car_build` | partial — the same parts from boxes; the original is a detailed mesh |
+| 26 | Typeface: two custom italic cuts | `type.blood`, `font.blood` | `font.hp` | partial — a 5x7 bitmap face; no italics |
+| 27 | Audio: recorded engine, tyres, ambient, impacts, spotter voices, music | `audio.blood`, `score.blood`, `audio/out` | `audio.hp` | partial — synthesised engine, wind, boost whine over SDL3; silent in the browser |
+| 28 | Controls: keyboard, gamepad, touch steering wheel and buttons | `game.blood` `read_input` | `main.cp` / `formula_wasm.cp` | partial — keyboard only (desktop F/T/H, browser F/Q/E for the menu) |
+| 29 | Share poster | `screen.blood` `draw_poster` | — | missing |
+
 ## What is in the game
 
 - **Twenty cars, ten teams** (`BLOOD`, `ANOMALY`, `OPENCODE`, `KESTREL`, …)
@@ -64,10 +104,24 @@ derived from the geometry, exactly as in the original's `circuit.blood`:
   projection, near-plane clipping, z-buffer, flat shading, distance fog, sky
   gradient with sun and stars, and a 768x432 3D view upscaled to 960x540 with
   the HUD drawn at full resolution.
-- **HUD and menus**: position, lap, timer, speed and gear, ERS, tyres, damage,
-  boost, live top-8 leaderboard with gaps, minimap, title screen, garage
-  (session / circuit / team / rival level / assists, circuit card with the
-  letter outline), results, championship table and pause.
+- **HUD and menus** (laid out as in the original's `screen.blood`): the timing
+  tower top left (LAP band and the full 20-car order with gaps, team bars and
+  compound letters, the player's row in white), the clock top right (lap time,
+  BEST, time-trial RECORD), the dashboard bottom centre (15 rev lights, gear,
+  speed, throttle/brake bars, BATTERY bar, WING indicator), the tyre ring with
+  its wear bar, the position, the minimap bottom right, the five start lights
+  and the engineer's radio calls.
+- **The garage showroom** (`src/showroom.hp`): a 3D set built from code — floor
+  with red guide lines, panelled concrete walls, ceiling light tubes, a work
+  bench, tool cabinets, stacked slicks and two crew members — with the team's
+  car parked in it and a slow camera drift. Over it sits the original menu:
+  the wordmark, team steppers with both drivers, five lettered circuit cards
+  with their real outlines, and the card with the GRAND PRIX / SEASON / TIME
+  TRIAL tabs, circuit note and stats (LENGTH, LAPS, ROAD, LIGHT, YOUR BEST
+  LAP), RIVALS and ASSISTS steppers and the red TO THE GRID button.
+- **Title card**: the wordmark over a close shot of the car in the showroom.
+- **Results, championship table and pause**: classification, season standings,
+  circuit record and the champion after five rounds.
 - **Audio**: synthesised engine (sawtooth revs by gear and speed), wind and
   boost whine, through an SDL3 audio stream (`class Audio`, silence with
   `--mute`).
@@ -82,6 +136,7 @@ The port keeps the original's structure, so the two can be read side by side:
 | `drive.blood` | `physics.hp` | `Machine` per-tyre physics, pedals, grip, rubber, bite, barrier contact, pit lane |
 | `race.blood` | `race.hp` | `Driver` / `Race`, the 20-car grid, rival thinking and lane choice, pit path and box, slipstream and DRS, lap counting, points |
 | `game.blood` | `game.hp` | `Game`: title / garage / grid / race / done, grand prix, season and time trial, grid line-up, assists, cameras |
+| `showroom.blood`, `crew.blood` | `showroom.hp` | the garage showroom set, the crew and the parked car |
 | `hud.blood` | `ui.hp` | HUD, title, garage, result and championship tables, pause, minimap |
 | `world.blood`, `town.blood`, `props.blood`, `places.blood` | `world.hp` | per-venue themes, terrain and heights, road / kerbs / walls mesh, gantries, pits, grandstands, mountains, venue scenery, the car model |
 | `render.blood`, `gfx.blood`, `mesh.blood`, `sky.blood` | `render.hp` | `TriMesh`, projection, clipping, z-buffer, shading, fog, sky, sun, stars, rain, spray and smoke puffs |
@@ -91,9 +146,10 @@ The port keeps the original's structure, so the two can be read side by side:
 | `main.blood` | `main.cp` | CLI and the SDL3 window loop |
 
 Not ported: the original's WebGL2 shaders and lighting model (replaced by a
-software rasteriser with flat shading and fog), its pre-race films, driver
-portraits/people, and its recorded voices and music (replaced by synthesis).
-Gamepad and touch input are replaced by keyboard.
+software rasteriser with flat shading and fog), its pre-race arrival film,
+grid film and podium ceremony, its detailed procedural people, its recorded
+voices and music (replaced by synthesis), and gamepad/touch input. See the gap
+audit below for the state of every feature.
 
 ## Why C+
 
@@ -131,8 +187,10 @@ need no display and no SDL at all.
 | `Enter` | start / confirm (menus) |
 | `Esc` | pause / back |
 
-Garage: `↑`/`↓` pick a row, `←`/`→` change it — session (grand prix, season,
-time trial), circuit, team, rival level, assists (full, braking only, none).
+Garage (same keys as the original): `←`/`→` circuit, `↑`/`↓` team, `F` session
+(grand prix, season, time trial), `T` rivals (rookie, pro, elite, legend),
+`H` assists (full, braking, off), `Enter` to the grid, `Esc` back to the title.
+In the car `H` cycles assists.
 
 ### Headless modes (deterministic, JSON on stdout)
 
