@@ -15,7 +15,7 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
-#include "app/cli_common.hp"
+#include "cli_common.hp"
 
 #define BFD_VERSION "0.1.5"
 #define BFD_MAX_BUFFER 2048

@@ -1,7 +1,7 @@
 #!/bin/sh
 # Build all six C+ CLI ports into build (override with CLI_BIN_DIR).
 set -eu
-ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 CPLUS=${CPLUS_BIN:-"$ROOT/build/c+"}
 OUT=${CLI_BIN_DIR:-"$ROOT/build"}
 if [ ! -x "$CPLUS" ]; then

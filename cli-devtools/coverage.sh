@@ -4,7 +4,7 @@
 # clang coverage instrumentation, run the end-to-end test suite, and map
 # llvm-cov line counts back to the original .cp/.hp source lines.
 set -eu
-ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 CPLUS=${CPLUS_BIN:-"$ROOT/build/c+"}
 COV_DIR=${CLI_COV_DIR:-"$ROOT/build/cov"}
 CC=${CLI_COV_CC:-clang}
