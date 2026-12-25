@@ -61,11 +61,11 @@ jobs:
         with:
           ref: ${{ github.event.inputs.source_ref || format('refs/tags/{0}', github.event.inputs.tag || github.ref_name) }}
 
-      - name: Install build prerequisites (clang)
+      - name: Install build prerequisites (clang, OpenSSL, zlib)
         run: |
           set -eu
           sudo apt-get update
-          sudo apt-get install -y clang
+          sudo apt-get install -y clang libssl-dev zlib1g-dev pkg-config
 
       - name: Bootstrap C+ toolchain
         env:

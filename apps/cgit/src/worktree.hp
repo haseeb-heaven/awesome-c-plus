@@ -1,0 +1,150 @@
+/* Working tree materialisation: blobs <-> files, tree flattening. */
+#ifndef CGIT_WORKTREE_HP
+#define CGIT_WORKTREE_HP
+
+static int worktree_write_data(struct Repo *r, const char *relpath, uint32_t mode, const unsigned char *data,
+                               size_t len) {
+    char *full = repo_workpath(r, relpath);
+    int rc;
+    if ((mode & 0170000u) == 0120000u) {
+        char *target = cg_strndup((const char *)data, len);
+        unlink(full);
+        rc = symlink(target, full) == 0 ? 0 : -1;
+        cg_free(target);
+    } else {
+        if (cg_is_dir(full) && !cg_is_symlink(full))
+            cg_rm_rf(full);
+        rc = cg_write_file(full, data, len);
+        if (rc == 0)
+            cg_chmod(full, (mode & 0111u) != 0u ? 1 : 0);
+    }
+    cg_free(full);
+    return rc;
+}
+
+static int worktree_checkout_blob(struct Repo *r, const char *relpath, uint32_t mode, const struct Oid *oid) {
+    int type = CGIT_OBJ_NONE;
+    struct Buf data;
+    int rc;
+    buf_init(&data);
+    rc = obj_read(r, oid, &type, &data);
+    if (rc == 0 && type != CGIT_OBJ_BLOB)
+        rc = -1;
+    if (rc == 0)
+        rc = worktree_write_data(r, relpath, mode, data.data, data.len);
+    buf_free(&data);
+    return rc;
+}
+
+/* Removes a worktree file and prunes any directories left empty. */
+static void worktree_remove(struct Repo *r, const char *relpath) {
+    char *full = repo_workpath(r, relpath);
+    if (cg_is_dir(full) && !cg_is_symlink(full))
+        cg_rm_rf(full);
+    else
+        unlink(full);
+    {
+        char *dir = cg_dirname(full);
+        cg_prune_empty_dirs(dir, r->workdir);
+        cg_free(dir);
+    }
+    cg_free(full);
+}
+
+static int tree_flatten_to_index(struct Repo *r, const struct Oid *treeoid, const char *prefix, struct Index *ix) {
+    struct Tree t;
+    size_t i;
+    if (obj_read_tree(r, treeoid, &t) != 0)
+        return -1;
+    for (i = 0; i < t.count; i++) {
+        const struct TreeEnt *e = &t.ents[i];
+        char *path = prefix[0] == '\0' ? cg_strdup(e->name) : cg_fmt("%s/%s", prefix, e->name);
+        int rc = 0;
+        if (tree_entry_is_dir(e)) {
+            rc = tree_flatten_to_index(r, &e->oid, path, ix);
+        } else if ((e->mode & 0170000u) != 0160000u) {
+            struct IndexEnt le;
+            memset(&le, 0, sizeof(struct IndexEnt));
+            le.path = path;
+            le.mode = e->mode;
+            le.oid = e->oid;
+            index_put(ix, &le);
+        }
+        cg_free(path);
+        if (rc != 0) {
+            tree_free(&t);
+            return -1;
+        }
+    }
+    tree_free(&t);
+    return 0;
+}
+
+/* Writes every stage-0 index entry to the worktree when it differs. */
+static int worktree_checkout_index(struct Repo *r, struct Index *ix) {
+    size_t i;
+    for (i = 0; i < ix->count; i++) {
+        struct IndexEnt *e = &ix->ents[i];
+        if (e->stage != 0)
+            continue;
+        if (index_worktree_differs(r, e))
+            worktree_checkout_blob(r, e->path, e->mode, &e->oid);
+    }
+    return 0;
+}
+
+/* Builds an index from a tree object. */
+static int index_from_tree(struct Repo *r, const struct Oid *treeoid, struct Index *ix) {
+    index_init(ix);
+    if (oid_is_zero(treeoid))
+        return 0;
+    return tree_flatten_to_index(r, treeoid, "", ix);
+}
+
+/* Recursively serialises ix[start..end) (all under `prefix`) into a tree. */
+static int build_tree_rec(struct Repo *r, struct Index *ix, size_t start, size_t end, const char *prefix,
+                          struct Oid *out) {
+    struct Tree t;
+    size_t plen = strlen(prefix);
+    size_t i = start;
+    int rc = 0;
+    tree_init(&t);
+    while (i < end) {
+        const char *rel = ix->ents[i].path + plen;
+        const char *slash = strchr(rel, '/');
+        if (slash == (const char *)0) {
+            if (ix->ents[i].stage == 0)
+                tree_push(&t, ix->ents[i].mode, rel, strlen(rel), &ix->ents[i].oid);
+            i++;
+            continue;
+        }
+        {
+            size_t namelen = (size_t)(slash - rel);
+            char *child_prefix = cg_fmt("%s%.*s/", prefix, (int)namelen, rel);
+            size_t child_len = strlen(child_prefix);
+            size_t j = i;
+            struct Oid sub;
+            while (j < end && strncmp(ix->ents[j].path, child_prefix, child_len) == 0)
+                j++;
+            rc = build_tree_rec(r, ix, i, j, child_prefix, &sub);
+            if (rc == 0)
+                tree_push(&t, CGIT_MODE_DIR, rel, namelen, &sub);
+            cg_free(child_prefix);
+            if (rc != 0)
+                break;
+            i = j;
+        }
+    }
+    if (rc == 0)
+        rc = tree_write(r, &t, out);
+    tree_free(&t);
+    return rc;
+}
+
+/* Serialises the stage-0 index entries into a tree object. */
+static int tree_from_index(struct Repo *r, struct Index *ix, struct Oid *out) {
+    index_sort(ix);
+    return build_tree_rec(r, ix, 0u, ix->count, "", out);
+}
+
+#endif
