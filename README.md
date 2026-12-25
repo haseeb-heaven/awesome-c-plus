@@ -2,7 +2,7 @@
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 ![C+](https://img.shields.io/badge/C%2B-v0.3.3--alpha-6e40c9.svg)
-![Projects: 23](https://img.shields.io/badge/projects-23-brightgreen.svg)
+![Projects: 30](https://img.shields.io/badge/projects-30-brightgreen.svg)
 ![Release: v1.0.0](https://img.shields.io/badge/release-v1.0.0-blue.svg)
 ![Platform: macOS | Linux | Windows](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey.svg)
 
@@ -95,7 +95,7 @@ accept `--selftest` to run headless.
 - **Memory safety without a rewrite.** C+ adds deterministic RAII/`drop()`
   cleanup, nullability annotations and a static safety analyser on top of C, and
   still compiles through the host Clang/LLVM backend to native binaries.
-- **Built for real apps, not just demos.** These 29 projects exercise the
+- **Built for real apps, not just demos.** These 30 projects exercise the
   language across parsers, databases, servers, TUIs, native macOS apps, games
   and WebAssembly — with numbers to prove they hold up.
 - **Optional zero-heap stdlib.** When you want C++-style containers
@@ -104,7 +104,7 @@ accept `--selftest` to run headless.
 
 ## Projects
 
-29 projects — 22 under `apps/` and 7 under `games/` — all ✅ shipped, each with a
+30 projects — 23 under `apps/` and 7 under `games/` — all ✅ shipped, each with a
 release build, tests and screenshots (the four newest games ship tests through the
 WASM smoke suite in `tests/wasm/`).
 
@@ -121,6 +121,7 @@ WASM smoke suite in `tests/wasm/`).
 | apps | **[cfd](apps/cfd/README.md)** | fd-compatible file finder in Modern C+ (port of Blood bfd) | Digest-checked throughput vs Blood bfd 0.1.5 | ✅ shipped |
 | apps | **[cdu](apps/cdu/README.md)** | Disk-usage analyzer in Modern C+ (port of Blood bdu) | Digest-checked throughput vs Blood bdu 0.1.3 | ✅ shipped |
 | apps | **[cjq](apps/cjq/README.md)** | JSON query/filter engine in Modern C+ (port of Blood bjq) | Digest-checked throughput vs Blood bjq 0.1.2 | ✅ shipped |
+| apps | **[clsp](apps/clsp/README.md)** | Language Server Protocol framework in Modern C+: JSON-RPC 2.0 stdio transport, dispatcher, LSP server with JSON and C+ sample analyzers | LSP request round-trip throughput; JSON and C+ diagnostics throughput | ✅ shipped |
 | apps | **[cawk](apps/cawk/README.md)** | AWK interpreter in Modern C+ (port of Blood bawk) | Digest-checked throughput vs Blood bawk 0.1.3 | ✅ shipped |
 | apps | **[ctools](apps/ctools/README.md)** | PATH shim/alias switcher for the Blood CLI suite in Modern C+ (port of blood-tools) | Digest-checked shim install vs Blood blood-tools 0.2.1 | ✅ shipped |
 | apps | **[mu](apps/mu/README.md)** | Thin LLM HTTP/SSE streaming CLI chat client | Time-to-first-token and RSS while streaming | ✅ shipped |
@@ -221,6 +222,7 @@ One horizontal reel per group — each cell links to the project README. The row
 <td align="center" valign="top"><a href="apps/cjq/README.md"><img src="docs/screenshots/cjq/session.png" width="420" alt="cjq running select, raw output and add filters over JSON"></a><br><b>cjq</b><br><sub>JSON query and filter engine</sub></td>
 <td align="center" valign="top"><a href="apps/cawk/README.md"><img src="docs/screenshots/cawk/session.png" width="420" alt="cawk summing fields and printing with printf and BEGIN blocks"></a><br><b>cawk</b><br><sub>AWK interpreter</sub></td>
 <td align="center" valign="top"><a href="apps/ctools/README.md"><img src="docs/screenshots/ctools/session.png" width="420" alt="ctools printing an init snippet, installing five shims and showing status"></a><br><b>ctools</b><br><sub>PATH shim switcher for the Blood CLI suite</sub></td>
+<td align="center" valign="top"><a href="apps/clsp/README.md"><img src="docs/screenshots/clsp/session.png" width="420" alt="clsp selftest, check diagnostics and a real stdio LSP round-trip"></a><br><b>clsp</b><br><sub>Language Server Protocol framework</sub></td>
 </tr>
 </table>
 
@@ -285,6 +287,7 @@ baseline details.
 | **cfd** | File walk/filter on the tree **7.71 ms**, 1,872 KiB peak RSS | Blood bfd 0.1.5 5.69 ms (**1.36x slower**); same SHA-256 digest; 118,576 B vs 1,599,088 B | [results](benchmarks/cfd/results.md) · [combined](benchmarks/cli-ports/results.md) |
 | **cdu** | `--apparent -s` on the tree **8.05 ms**, 2,240 KiB peak RSS | Blood bdu 0.1.3 6.46 ms (**1.25x slower**); same SHA-256 digest; 135,008 B vs 1,351,088 B | [results](benchmarks/cdu/results.md) · [combined](benchmarks/cli-ports/results.md) |
 | **cjq** | `select(.score >= 90) \| {id, name}` over 60k objects **50.41 ms**, 87,792 KiB peak RSS | Blood bjq 0.1.2 31.30 ms (**1.61x slower**); same SHA-256 digest; 299,536 B vs 3,020,928 B | [results](benchmarks/cjq/results.md) · [combined](benchmarks/cli-ports/results.md) |
+| **clsp** | LSP hover **6,318 req/s** over stdio (158 µs mean); `didChange`→diagnostics p50 **7.51 ms** on 61 KiB JSON; `check` 2.10 MB JSON **126.9 ms** CPU (84.3 MiB RSS); C+ 174 KiB **11.2 ms** (443k lines/s); binary 218,040 B | CPython `json.loads` 91.0 ms on the same file (**1.39x slower** for clsp check incl. diagnostics + outline) | [results](benchmarks/clsp/results.md) |
 | **cawk** | Field-sum with `END { printf }` over 400k TSV rows **31.45 ms**, 1,872 KiB peak RSS | Blood bawk 0.1.3 18.42 ms (**1.71x slower**); same SHA-256 digest; 316,504 B vs 1,332,672 B | [results](benchmarks/cawk/results.md) · [combined](benchmarks/cli-ports/results.md) |
 | **ctools** | `shim --all` into a fresh directory **5.13 ms**, 1,952 KiB peak RSS | Blood blood-tools 0.2.1 41.51 ms (**0.12x faster**); identical shim files; 281,912 B vs 369,648 B | [results](benchmarks/ctools/results.md) · [combined](benchmarks/cli-ports/results.md) |
 | **mu** | Cold start **2.95 ms**, full `--mock` run 3.07 ms, peak RSS 2,080,768 KB (measured) | Python baseline cold start 17.79 ms (**6.0x faster**), RSS 12,912 KB | [results](benchmarks/mu/results.md) |

@@ -1,0 +1,1020 @@
+/* clsp — shared analysis values plus the JSON sample analyzer.
+ *
+ * The JSON analyzer parses a document into a position-carrying node tree and
+ * derives: syntax diagnostics, duplicate-key warnings, a DocumentSymbol
+ * outline, key references (for definition / references), and node paths for
+ * hover. */
+#ifndef CLSP_ANALYSIS_HP
+#define CLSP_ANALYSIS_HP
+
+#include "clsp_base.hp"
+#include "clsp_json.hp"
+#include "clsp_text.hp"
+
+/* LSP SymbolKind values used by both analyzers. */
+#define SK_FILE 1
+#define SK_MODULE 2
+#define SK_NAMESPACE 3
+#define SK_PACKAGE 4
+#define SK_CLASS 5
+#define SK_METHOD 6
+#define SK_PROPERTY 7
+#define SK_FIELD 8
+#define SK_CONSTRUCTOR 9
+#define SK_ENUM 10
+#define SK_INTERFACE 11
+#define SK_FUNCTION 12
+#define SK_VARIABLE 13
+#define SK_CONSTANT 14
+#define SK_STRING 15
+#define SK_NUMBER 16
+#define SK_BOOLEAN 17
+#define SK_ARRAY 18
+#define SK_OBJECT 19
+#define SK_KEY 20
+#define SK_NULL 21
+#define SK_ENUM_MEMBER 22
+#define SK_STRUCT 23
+
+#define SEV_ERROR 1
+#define SEV_WARNING 2
+#define SEV_INFO 3
+#define SEV_HINT 4
+
+#define CLSP_MAX_DIAGS 500
+#define CLSP_MAX_SYMBOLS 5000
+
+typedef struct ClspDiag {
+    int line;
+    int col;
+    int end_line;
+    int end_col;
+    int severity;
+    const char *code;
+    char *message;
+} ClspDiag;
+
+typedef struct DiagList {
+    ClspDiag *items;
+    size_t count;
+    size_t cap;
+} DiagList;
+
+static void diag_add(Arena *a, DiagList *l, int sl, int sc, int el, int ec, int sev, const char *code, const char *msg) {
+    if (l->count >= CLSP_MAX_DIAGS) return;
+    if (l->count == l->cap) {
+        size_t ncap = l->cap == 0 ? 8u : l->cap * 2u;
+        ClspDiag *ni = (ClspDiag *)a->alloc(ncap * sizeof(ClspDiag));
+        if (l->count > 0) memcpy(ni, l->items, l->count * sizeof(ClspDiag));
+        l->items = ni;
+        l->cap = ncap;
+    }
+    ClspDiag *d = &l->items[l->count++];
+    d->line = sl;
+    d->col = sc;
+    d->end_line = el;
+    d->end_col = ec;
+    d->severity = sev;
+    d->code = code;
+    d->message = a->strdup(msg);
+}
+
+typedef struct ClspSym {
+    char *name;
+    int kind;
+    char *detail;
+    int line;
+    int col;
+    int end_line;
+    int end_col;
+    int sel_line;
+    int sel_col;
+    int sel_end_line;
+    int sel_end_col;
+    int parent;
+} ClspSym;
+
+typedef struct SymList {
+    ClspSym *items;
+    size_t count;
+    size_t cap;
+} SymList;
+
+static int sym_add(Arena *a, SymList *l, const char *name, int kind, const char *detail,
+                   int line, int col, int end_line, int end_col,
+                   int sel_line, int sel_col, int sel_end_line, int sel_end_col, int parent) {
+    if (l->count >= CLSP_MAX_SYMBOLS) return -1;
+    if (l->count == l->cap) {
+        size_t ncap = l->cap == 0 ? 16u : l->cap * 2u;
+        ClspSym *ni = (ClspSym *)a->alloc(ncap * sizeof(ClspSym));
+        if (l->count > 0) memcpy(ni, l->items, l->count * sizeof(ClspSym));
+        l->items = ni;
+        l->cap = ncap;
+    }
+    int idx = (int)l->count++;
+    ClspSym *s = &l->items[idx];
+    s->name = a->strdup(name);
+    s->kind = kind;
+    s->detail = a->strdup(detail != (const char *)0 ? detail : "");
+    s->line = line;
+    s->col = col;
+    s->end_line = end_line;
+    s->end_col = end_col;
+    s->sel_line = sel_line;
+    s->sel_col = sel_col;
+    s->sel_end_line = sel_end_line;
+    s->sel_end_col = sel_end_col;
+    s->parent = parent;
+    return idx;
+}
+
+/* ====================================================================== */
+/* JSON sample analyzer                                                   */
+/* ====================================================================== */
+
+typedef struct JNode {
+    JKind kind;
+    size_t start;
+    size_t end;
+    char *str;
+    size_t slen;
+    double num;
+    int bval;
+    char **keys;
+    size_t *key_starts;
+    size_t *key_ends;
+    struct JNode **kids;
+    size_t count;
+    size_t cap;
+} JNode;
+
+typedef struct JKeyRef {
+    char *name;
+    size_t start;
+    size_t end;
+    char *path;
+    char *type_desc;
+    size_t val_start;
+    size_t val_end;
+    int val_kind;
+} JKeyRef;
+
+typedef struct JKeyRefList {
+    JKeyRef *items;
+    size_t count;
+    size_t cap;
+} JKeyRefList;
+
+typedef struct JNodeRef {
+    JNode *node;
+    char *path;
+} JNodeRef;
+
+typedef struct JNodeRefList {
+    JNodeRef *items;
+    size_t count;
+    size_t cap;
+} JNodeRefList;
+
+typedef struct JAnalysis {
+    int lang;
+    DiagList diags;
+    SymList syms;
+    JNode *root;
+    JKeyRefList keys;
+    JNodeRefList nodes;
+    int syntax_ok;
+} JAnalysis;
+
+static JNode *jnode_new(Arena *a, JKind kind, size_t start, size_t end) {
+    JNode *n = (JNode *)a->alloc(sizeof(JNode));
+    n->kind = kind;
+    n->start = start;
+    n->end = end;
+    return n;
+}
+
+static void jnode_add(Arena *a, JNode *obj, char *key, size_t ks, size_t ke, JNode *kid) {
+    if (obj->count == obj->cap) {
+        size_t ncap = obj->cap == 0 ? 4u : obj->cap * 2u;
+        JNode **nk = (JNode **)a->alloc(ncap * sizeof(JNode *));
+        if (obj->count > 0) memcpy(nk, obj->kids, obj->count * sizeof(JNode *));
+        obj->kids = nk;
+        if (obj->kind == JV_OBJ) {
+            char **names = (char **)a->alloc(ncap * sizeof(char *));
+            size_t *kstarts = (size_t *)a->alloc(ncap * sizeof(size_t));
+            size_t *kends = (size_t *)a->alloc(ncap * sizeof(size_t));
+            if (obj->count > 0) {
+                memcpy(names, obj->keys, obj->count * sizeof(char *));
+                memcpy(kstarts, obj->key_starts, obj->count * sizeof(size_t));
+                memcpy(kends, obj->key_ends, obj->count * sizeof(size_t));
+            }
+            obj->keys = names;
+            obj->key_starts = kstarts;
+            obj->key_ends = kends;
+        }
+        obj->cap = ncap;
+    }
+    obj->kids[obj->count] = kid;
+    if (obj->kind == JV_OBJ) {
+        obj->keys[obj->count] = key;
+        obj->key_starts[obj->count] = ks;
+        obj->key_ends[obj->count] = ke;
+    }
+    obj->count++;
+}
+
+typedef struct JParseCtx {
+    Arena *a;
+    const ClspDoc *doc;
+    const char *s;
+    size_t n;
+    size_t pos;
+    int depth;
+    int failed;
+    DiagList *diags;
+} JParseCtx;
+
+static void jc_diag(JParseCtx *c, size_t s0, size_t s1, int sev, const char *code, const char *msg) {
+    int sl = 0, sc = 0, el = 0, ec = 0;
+    doc_pos_at(c->doc, s0, &sl, &sc);
+    if (s1 <= s0) {
+        el = sl;
+        ec = sc + 1;
+    } else {
+        doc_pos_at(c->doc, s1, &el, &ec);
+    }
+    diag_add(c->a, c->diags, sl, sc, el, ec, sev, code, msg);
+}
+
+static void jc_errorf(JParseCtx *c, size_t s0, size_t s1, const char *msg) {
+    if (c->failed) return;
+    c->failed = 1;
+    jc_diag(c, s0, s1, SEV_ERROR, "json-syntax", msg);
+}
+
+static void jc_ws(JParseCtx *c) {
+    while (c->pos < c->n) {
+        char ch = c->s[c->pos];
+        if (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r') c->pos++;
+        else break;
+    }
+}
+
+static int jc_hexval(char ch) {
+    if (ch >= '0' && ch <= '9') return ch - '0';
+    if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+    if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+    return -1;
+}
+
+static void jc_utf8(Buf *b, unsigned cp) {
+    if (cp < 0x80u) {
+        b->append_c((char)cp);
+    } else if (cp < 0x800u) {
+        b->append_c((char)(0xC0u | (cp >> 6)));
+        b->append_c((char)(0x80u | (cp & 0x3Fu)));
+    } else if (cp < 0x10000u) {
+        b->append_c((char)(0xE0u | (cp >> 12)));
+        b->append_c((char)(0x80u | ((cp >> 6) & 0x3Fu)));
+        b->append_c((char)(0x80u | (cp & 0x3Fu)));
+    } else {
+        b->append_c((char)(0xF0u | (cp >> 18)));
+        b->append_c((char)(0x80u | ((cp >> 12) & 0x3Fu)));
+        b->append_c((char)(0x80u | ((cp >> 6) & 0x3Fu)));
+        b->append_c((char)(0x80u | (cp & 0x3Fu)));
+    }
+}
+
+static int jc_hex4(const char *s, size_t n, size_t pos, unsigned *out) {
+    if (pos + 4u > n) return -1;
+    unsigned v = 0;
+    for (size_t i = 0; i < 4u; i++) {
+        int d = jc_hexval(s[pos + i]);
+        if (d < 0) return -1;
+        v = (v << 4) | (unsigned)d;
+    }
+    *out = v;
+    return 0;
+}
+
+/* Parses a string at c->pos (the opening quote). On success sets *o_end to
+ * the offset after the closing quote and returns the decoded text. */
+static int jc_string(JParseCtx *c, size_t *o_end, char **o_str, size_t *o_len) {
+    size_t start = c->pos;
+    c->pos++;
+    Buf b = Buf();
+    int closed = 0;
+    while (c->pos < c->n) {
+        unsigned char ch = (unsigned char)c->s[c->pos];
+        if (ch == '"') {
+            c->pos++;
+            closed = 1;
+            break;
+        }
+        if (ch == '\n' || ch == '\r') {
+            jc_errorf(c, start, c->pos, "unterminated string (newline in string)");
+            break;
+        }
+        if (ch < 0x20u) {
+            jc_errorf(c, c->pos, c->pos + 1, "control character in string");
+            break;
+        }
+        if (ch == '\\') {
+            if (c->pos + 1u >= c->n) {
+                jc_errorf(c, start, c->n, "unterminated string (escape at end of input)");
+                break;
+            }
+            char e = c->s[c->pos + 1u];
+            size_t esc = c->pos;
+            c->pos += 2u;
+            if (e == '"') b.append_c('"');
+            else if (e == '\\') b.append_c('\\');
+            else if (e == '/') b.append_c('/');
+            else if (e == 'b') b.append_c('\b');
+            else if (e == 'f') b.append_c('\f');
+            else if (e == 'n') b.append_c('\n');
+            else if (e == 'r') b.append_c('\r');
+            else if (e == 't') b.append_c('\t');
+            else if (e == 'u') {
+                unsigned u1 = 0;
+                if (jc_hex4(c->s, c->n, c->pos, &u1) != 0) {
+                    char m[64];
+                    snprintf(m, sizeof(m), "invalid \\u escape (expected 4 hex digits)");
+                    jc_errorf(c, esc, c->pos + 4u <= c->n ? c->pos + 4u : c->n, m);
+                    break;
+                }
+                c->pos += 4u;
+                unsigned cp = u1;
+                if (u1 >= 0xD800u && u1 <= 0xDBFFu) {
+                    unsigned u2 = 0;
+                    if (c->pos + 6u <= c->n && c->s[c->pos] == '\\' && c->s[c->pos + 1u] == 'u' &&
+                        jc_hex4(c->s, c->n, c->pos + 2u, &u2) == 0 && u2 >= 0xDC00u && u2 <= 0xDFFFu) {
+                        c->pos += 6u;
+                        cp = 0x10000u + ((u1 - 0xD800u) << 10) + (u2 - 0xDC00u);
+                    } else {
+                        jc_errorf(c, esc, c->pos, "unpaired high surrogate in \\u escape");
+                        break;
+                    }
+                } else if (u1 >= 0xDC00u && u1 <= 0xDFFFu) {
+                    jc_errorf(c, esc, c->pos, "unpaired low surrogate in \\u escape");
+                    break;
+                }
+                jc_utf8(&b, cp);
+            } else {
+                char m[64];
+                snprintf(m, sizeof(m), "invalid escape sequence '\\%c'", e);
+                jc_errorf(c, esc, esc + 2u, m);
+                break;
+            }
+        } else {
+            b.append_c((char)ch);
+            c->pos++;
+        }
+    }
+    if (!c->failed && !closed) jc_errorf(c, start, c->pos, "unterminated string");
+    if (c->failed) {
+        b.drop();
+        *o_end = c->pos;
+        return 0;
+    }
+    *o_len = b.len;
+    *o_str = c->a->strndup(b.len > 0 ? b.cstr() : "", b.len);
+    b.drop();
+    *o_end = c->pos;
+    return 1;
+}
+
+static JNode *jc_value(JParseCtx *c);
+
+static JNode *jc_number(JParseCtx *c) {
+    size_t start = c->pos;
+    if (c->pos < c->n && c->s[c->pos] == '-') c->pos++;
+    if (c->pos >= c->n) {
+        jc_errorf(c, start, c->pos, "invalid number");
+        return jnode_new(c->a, JV_NUM, start, c->pos);
+    }
+    if (c->s[c->pos] == '0') {
+        c->pos++;
+        if (c->pos < c->n && c->s[c->pos] >= '0' && c->s[c->pos] <= '9') {
+            jc_errorf(c, start, c->pos + 1, "invalid number: leading zero");
+            return jnode_new(c->a, JV_NUM, start, c->pos);
+        }
+    } else if (c->s[c->pos] >= '1' && c->s[c->pos] <= '9') {
+        while (c->pos < c->n && c->s[c->pos] >= '0' && c->s[c->pos] <= '9') c->pos++;
+    } else {
+        jc_errorf(c, start, c->pos + 1 <= c->n ? c->pos + 1 : c->n, "invalid number");
+        return jnode_new(c->a, JV_NUM, start, c->pos);
+    }
+    if (c->pos < c->n && c->s[c->pos] == '.') {
+        c->pos++;
+        if (c->pos >= c->n || c->s[c->pos] < '0' || c->s[c->pos] > '9') {
+            jc_errorf(c, start, c->pos <= c->n ? c->pos : c->n, "invalid number: expected digit after '.'");
+            return jnode_new(c->a, JV_NUM, start, c->pos);
+        }
+        while (c->pos < c->n && c->s[c->pos] >= '0' && c->s[c->pos] <= '9') c->pos++;
+    }
+    if (c->pos < c->n && (c->s[c->pos] == 'e' || c->s[c->pos] == 'E')) {
+        c->pos++;
+        if (c->pos < c->n && (c->s[c->pos] == '+' || c->s[c->pos] == '-')) c->pos++;
+        if (c->pos >= c->n || c->s[c->pos] < '0' || c->s[c->pos] > '9') {
+            jc_errorf(c, start, c->pos <= c->n ? c->pos : c->n, "invalid number: expected exponent digits");
+            return jnode_new(c->a, JV_NUM, start, c->pos);
+        }
+        while (c->pos < c->n && c->s[c->pos] >= '0' && c->s[c->pos] <= '9') c->pos++;
+    }
+    JNode *n = jnode_new(c->a, JV_NUM, start, c->pos);
+    size_t len = c->pos - start;
+    if (len < 64u) {
+        char tmp[64];
+        memcpy(tmp, c->s + start, len);
+        tmp[len] = 0;
+        n->num = strtod(tmp, (char **)0);
+    }
+    return n;
+}
+
+static unsigned long jc_strhash(const char *s) {
+    unsigned long h = 5381u;
+    while (*s) {
+        h = ((h << 5) + h) + (unsigned long)(unsigned char)*s;
+        s++;
+    }
+    return h;
+}
+
+/* Returns 1 when s is already in the open-addressing set; otherwise inserts it
+ * (arena-backed, grows at 70% load) and returns 0. */
+static int jc_set_has(Arena *a, char ***p_tab, size_t *p_cap, size_t *p_count, const char *s) {
+    if (*p_cap == 0) {
+        *p_cap = 16u;
+        *p_tab = (char **)a->alloc((*p_cap) * sizeof(char *));
+    } else if ((*p_count + 1u) * 10u >= (*p_cap) * 7u) {
+        size_t ocap = *p_cap;
+        char **otab = *p_tab;
+        *p_cap = ocap * 2u;
+        *p_tab = (char **)a->alloc((*p_cap) * sizeof(char *));
+        for (size_t i = 0; i < ocap; i++) {
+            if (otab[i] == (char *)0) continue;
+            size_t idx = jc_strhash(otab[i]) & (*p_cap - 1u);
+            while ((*p_tab)[idx] != (char *)0) idx = (idx + 1u) & (*p_cap - 1u);
+            (*p_tab)[idx] = otab[i];
+        }
+    }
+    size_t mask = *p_cap - 1u;
+    size_t idx = jc_strhash(s) & mask;
+    while ((*p_tab)[idx] != (char *)0) {
+        if (strcmp((*p_tab)[idx], s) == 0) return 1;
+        idx = (idx + 1u) & mask;
+    }
+    (*p_tab)[idx] = (char *)s;
+    (*p_count)++;
+    return 0;
+}
+
+static JNode *jc_object(JParseCtx *c) {
+    size_t start = c->pos;
+    c->pos++;
+    c->depth++;
+    JNode *node = jnode_new(c->a, JV_OBJ, start, start);
+    jc_ws(c);
+    if (c->pos < c->n && c->s[c->pos] == '}') {
+        c->pos++;
+        node->end = c->pos;
+        c->depth--;
+        return node;
+    }
+    char **htab = (char **)0;
+    size_t hcap = 0;
+    size_t hcount = 0;
+    while (!c->failed) {
+        jc_ws(c);
+        if (c->pos >= c->n) {
+            jc_errorf(c, start, start + 1, "unterminated object: expected '}'");
+            break;
+        }
+        if (c->s[c->pos] != '"') {
+            jc_errorf(c, c->pos, c->pos + 1, "expected property name in double quotes");
+            break;
+        }
+        size_t ks = c->pos;
+        size_t ke = 0;
+        char *kname = (char *)0;
+        size_t klen = 0;
+        if (!jc_string(c, &ke, &kname, &klen)) break;
+        if (jc_set_has(c->a, &htab, &hcap, &hcount, kname)) {
+            char m[128];
+            snprintf(m, sizeof(m), "duplicate key \"%.64s\"", kname);
+            jc_diag(c, ks, ke, SEV_WARNING, "duplicate-key", m);
+        }
+        jc_ws(c);
+        if (c->pos >= c->n || c->s[c->pos] != ':') {
+            jc_errorf(c, c->pos, c->pos + 1 <= c->n ? c->pos + 1 : c->n, "expected ':' after property name");
+            break;
+        }
+        c->pos++;
+        JNode *val = jc_value(c);
+        if (c->failed) break;
+        jnode_add(c->a, node, kname, ks, ke, val);
+        jc_ws(c);
+        if (c->pos >= c->n) {
+            jc_errorf(c, start, start + 1, "unterminated object: expected '}'");
+            break;
+        }
+        char ch = c->s[c->pos];
+        if (ch == ',') {
+            c->pos++;
+            jc_ws(c);
+            if (c->pos < c->n && c->s[c->pos] == '}') {
+                jc_errorf(c, c->pos, c->pos + 1, "trailing comma in object");
+                break;
+            }
+            continue;
+        }
+        if (ch == '}') {
+            c->pos++;
+            node->end = c->pos;
+            c->depth--;
+            return node;
+        }
+        jc_errorf(c, c->pos, c->pos + 1, "expected ',' or '}' after property value");
+        break;
+    }
+    node->end = c->pos;
+    c->depth--;
+    return node;
+}
+
+static JNode *jc_array(JParseCtx *c) {
+    size_t start = c->pos;
+    c->pos++;
+    c->depth++;
+    JNode *node = jnode_new(c->a, JV_ARR, start, start);
+    jc_ws(c);
+    if (c->pos < c->n && c->s[c->pos] == ']') {
+        c->pos++;
+        node->end = c->pos;
+        c->depth--;
+        return node;
+    }
+    while (!c->failed) {
+        jc_ws(c);
+        if (c->pos >= c->n) {
+            jc_errorf(c, start, start + 1, "unterminated array: expected ']'");
+            break;
+        }
+        JNode *val = jc_value(c);
+        if (c->failed) break;
+        jnode_add(c->a, node, (char *)0, 0, 0, val);
+        jc_ws(c);
+        if (c->pos >= c->n) {
+            jc_errorf(c, start, start + 1, "unterminated array: expected ']'");
+            break;
+        }
+        char ch = c->s[c->pos];
+        if (ch == ',') {
+            c->pos++;
+            jc_ws(c);
+            if (c->pos < c->n && c->s[c->pos] == ']') {
+                jc_errorf(c, c->pos, c->pos + 1, "trailing comma in array");
+                break;
+            }
+            continue;
+        }
+        if (ch == ']') {
+            c->pos++;
+            node->end = c->pos;
+            c->depth--;
+            return node;
+        }
+        jc_errorf(c, c->pos, c->pos + 1, "expected ',' or ']' in array");
+        break;
+    }
+    node->end = c->pos;
+    c->depth--;
+    return node;
+}
+
+static JNode *jc_value(JParseCtx *c) {
+    jc_ws(c);
+    if (c->pos >= c->n) {
+        jc_errorf(c, c->n, c->n, "unexpected end of input");
+        return jnode_new(c->a, JV_NULL, c->n, c->n);
+    }
+    if (c->depth >= 64) {
+        jc_errorf(c, c->pos, c->pos + 1, "nesting too deep (limit 64)");
+        return jnode_new(c->a, JV_NULL, c->pos, c->pos);
+    }
+    char ch = c->s[c->pos];
+    if (ch == '{') return jc_object(c);
+    if (ch == '[') return jc_array(c);
+    if (ch == '"') {
+        size_t sstart = c->pos;
+        size_t end = c->pos;
+        char *str = (char *)0;
+        size_t slen = 0;
+        int ok = jc_string(c, &end, &str, &slen);
+        JNode *n = jnode_new(c->a, JV_STR, sstart, end);
+        if (ok) {
+            n->str = str;
+            n->slen = slen;
+        }
+        return n;
+    }
+    if (ch == 't') {
+        if (c->pos + 4u <= c->n && memcmp(c->s + c->pos, "true", 4) == 0) {
+            JNode *n = jnode_new(c->a, JV_BOOL, c->pos, c->pos + 4u);
+            n->bval = 1;
+            c->pos += 4u;
+            return n;
+        }
+        jc_errorf(c, c->pos, c->pos + 1, "invalid literal: expected 'true'");
+        return jnode_new(c->a, JV_NULL, c->pos, c->pos);
+    }
+    if (ch == 'f') {
+        if (c->pos + 5u <= c->n && memcmp(c->s + c->pos, "false", 5) == 0) {
+            JNode *n = jnode_new(c->a, JV_BOOL, c->pos, c->pos + 5u);
+            n->bval = 0;
+            c->pos += 5u;
+            return n;
+        }
+        jc_errorf(c, c->pos, c->pos + 1, "invalid literal: expected 'false'");
+        return jnode_new(c->a, JV_NULL, c->pos, c->pos);
+    }
+    if (ch == 'n') {
+        if (c->pos + 4u <= c->n && memcmp(c->s + c->pos, "null", 4) == 0) {
+            JNode *n = jnode_new(c->a, JV_NULL, c->pos, c->pos + 4u);
+            c->pos += 4u;
+            return n;
+        }
+        jc_errorf(c, c->pos, c->pos + 1, "invalid literal: expected 'null'");
+        return jnode_new(c->a, JV_NULL, c->pos, c->pos);
+    }
+    if (ch == '-' || (ch >= '0' && ch <= '9')) return jc_number(c);
+    char m[96];
+    if (isprint((unsigned char)ch)) snprintf(m, sizeof(m), "unexpected character '%c'", ch);
+    else snprintf(m, sizeof(m), "unexpected character (byte 0x%02x)", (unsigned)(unsigned char)ch);
+    jc_errorf(c, c->pos, c->pos + 1, m);
+    return jnode_new(c->a, JV_NULL, c->pos, c->pos);
+}
+
+/* ---- symbol / path walk ------------------------------------------------ */
+
+typedef struct JWalk {
+    Arena *a;
+    const ClspDoc *doc;
+    SymList *syms;
+    JKeyRefList *keys;
+    JNodeRefList *nodes;
+} JWalk;
+
+static const char *jk_kind_name(int kind) {
+    if (kind == JV_OBJ) return "object";
+    if (kind == JV_ARR) return "array";
+    if (kind == JV_STR) return "string";
+    if (kind == JV_NUM) return "number";
+    if (kind == JV_BOOL) return "boolean";
+    return "null";
+}
+
+static int jk_sym_kind(int kind) {
+    if (kind == JV_OBJ) return SK_OBJECT;
+    if (kind == JV_ARR) return SK_ARRAY;
+    if (kind == JV_STR) return SK_STRING;
+    if (kind == JV_NUM) return SK_NUMBER;
+    if (kind == JV_BOOL) return SK_BOOLEAN;
+    return SK_NULL;
+}
+
+static void jw_type_desc(Arena *a, const JNode *n, char *out, size_t cap) {
+    if (n->kind == JV_OBJ) snprintf(out, cap, "object · %zu key%s", n->count, n->count == 1 ? "" : "s");
+    else if (n->kind == JV_ARR) snprintf(out, cap, "array · %zu item%s", n->count, n->count == 1 ? "" : "s");
+    else if (n->kind == JV_STR) snprintf(out, cap, "string · %zu char%s", n->slen, n->slen == 1 ? "" : "s");
+    else if (n->kind == JV_NUM) {
+        if (n->num == (double)(long long)n->num && n->num >= -9007199254740992.0 && n->num <= 9007199254740992.0)
+            snprintf(out, cap, "number · %lld", (long long)n->num);
+        else snprintf(out, cap, "number · %g", n->num);
+    } else if (n->kind == JV_BOOL) snprintf(out, cap, "boolean · %s", n->bval ? "true" : "false");
+    else snprintf(out, cap, "null");
+}
+
+static void jw_push_node(JWalk *w, JNode *n, const char *path) {
+    JNodeRefList *l = w->nodes;
+    if (l->count == l->cap) {
+        size_t ncap = l->cap == 0 ? 32u : l->cap * 2u;
+        JNodeRef *ni = (JNodeRef *)w->a->alloc(ncap * sizeof(JNodeRef));
+        if (l->count > 0) memcpy(ni, l->items, l->count * sizeof(JNodeRef));
+        l->items = ni;
+        l->cap = ncap;
+    }
+    l->items[l->count].node = n;
+    l->items[l->count].path = w->a->strdup(path);
+    l->count++;
+}
+
+static void jw_push_key(JWalk *w, const char *name, size_t ks, size_t ke, const char *path, const char *desc, const JNode *val) {
+    JKeyRefList *l = w->keys;
+    if (l->count == l->cap) {
+        size_t ncap = l->cap == 0 ? 32u : l->cap * 2u;
+        JKeyRef *ni = (JKeyRef *)w->a->alloc(ncap * sizeof(JKeyRef));
+        if (l->count > 0) memcpy(ni, l->items, l->count * sizeof(JKeyRef));
+        l->items = ni;
+        l->cap = ncap;
+    }
+    JKeyRef *k = &l->items[l->count++];
+    k->name = w->a->strdup(name);
+    k->start = ks;
+    k->end = ke;
+    k->path = w->a->strdup(path);
+    k->type_desc = w->a->strdup(desc);
+    k->val_start = val->start;
+    k->val_end = val->end;
+    k->val_kind = (int)val->kind;
+}
+
+static void jw_walk(JWalk *w, JNode *node, const char *path, int parent_sym) {
+    jw_push_node(w, node, path);
+    if (node->kind == JV_OBJ) {
+        for (size_t i = 0; i < node->count; i++) {
+            JNode *kid = node->kids[i];
+            const char *key = node->keys[i];
+            Buf p = Buf();
+            p.append(path);
+            p.append_c('.');
+            p.append(key);
+            char *cpath = w->a->strdup(p.cstr());
+            p.drop();
+            char desc[96];
+            jw_type_desc(w->a, kid, desc, sizeof(desc));
+            jw_push_key(w, key, node->key_starts[i], node->key_ends[i], cpath, desc, kid);
+            int sl = 0, sc = 0, el = 0, ec = 0;
+            doc_pos_at(w->doc, node->key_starts[i], &sl, &sc);
+            doc_pos_at(w->doc, node->key_ends[i], &el, &ec);
+            int vl = 0, vc = 0, v2l = 0, v2c = 0;
+            doc_pos_at(w->doc, kid->start, &vl, &vc);
+            doc_pos_at(w->doc, kid->end, &v2l, &v2c);
+            int idx = sym_add(w->a, w->syms, key, jk_sym_kind((int)kid->kind), desc, vl, vc, v2l, v2c, sl, sc, el, ec, parent_sym);
+            jw_walk(w, kid, cpath, idx);
+        }
+    } else if (node->kind == JV_ARR) {
+        for (size_t i = 0; i < node->count; i++) {
+            Buf p = Buf();
+            p.append(path);
+            p.appendf("[%zu]", i);
+            char *cpath = w->a->strdup(p.cstr());
+            p.drop();
+            jw_walk(w, node->kids[i], cpath, parent_sym);
+        }
+    }
+}
+
+/* Runs the JSON analyzer over doc, filling an (already reset) JAnalysis. */
+static void json_analyze(Arena *a, const ClspDoc *doc, JAnalysis *an) {
+    an->lang = LANG_JSON;
+    JParseCtx c;
+    c.a = a;
+    c.doc = doc;
+    c.s = doc->text;
+    c.n = doc->len;
+    c.pos = 0;
+    c.depth = 0;
+    c.failed = 0;
+    c.diags = &an->diags;
+    JNode *root = (JNode *)0;
+    jc_ws(&c);
+    if (c.pos < c.n) {
+        root = jc_value(&c);
+        if (!c.failed) {
+            jc_ws(&c);
+            if (c.pos != c.n) jc_errorf(&c, c.pos, c.pos + 1, "unexpected trailing content after top-level value");
+        }
+    }
+    if (root == (JNode *)0) {
+        root = jnode_new(a, JV_NULL, 0, 0);
+        an->syntax_ok = c.failed ? 0 : 1;
+    } else {
+        an->syntax_ok = c.failed ? 0 : 1;
+    }
+    an->root = root;
+    if (an->syntax_ok) {
+        JWalk w;
+        w.a = a;
+        w.doc = doc;
+        w.syms = &an->syms;
+        w.keys = &an->keys;
+        w.nodes = &an->nodes;
+        jw_walk(&w, root, "$", -1);
+    }
+}
+
+/* ---- JSON feature helpers ---------------------------------------------- */
+
+static JKeyRef *json_key_at(const ClspDoc *d, JAnalysis *an, size_t off) {
+    for (size_t i = 0; i < an->keys.count; i++) {
+        JKeyRef *k = &an->keys.items[i];
+        if (off >= k->start && off < k->end) return k;
+        if (off == k->end && k->end > k->start && d->text[k->end - 1u] == '"') return k;
+    }
+    return (JKeyRef *)0;
+}
+
+static JNodeRef *json_node_at(JAnalysis *an, size_t off, JNodeRef *skip) {
+    JNodeRef *best = (JNodeRef *)0;
+    for (size_t i = 0; i < an->nodes.count; i++) {
+        JNodeRef *n = &an->nodes.items[i];
+        if (n == skip) continue;
+        if (off >= n->node->start && off < n->node->end) {
+            if (best == (JNodeRef *)0) best = n;
+            else if ((n->node->end - n->node->start) <= (best->node->end - best->node->start)) best = n;
+        }
+    }
+    return best;
+}
+
+/* JSON key occurrences: collection over all open docs (for references) or
+ * within one document (for definition). */
+typedef struct JKeyHit {
+    char *uri;
+    int line;
+    int col;
+    int end_line;
+    int end_col;
+} JKeyHit;
+
+typedef struct JKeyHitList {
+    JKeyHit *items;
+    size_t count;
+    size_t cap;
+} JKeyHitList;
+
+static void jkeyhit_add(Arena *a, JKeyHitList *l, const char *uri, int sl, int sc, int el, int ec) {
+    if (l->count == l->cap) {
+        size_t ncap = l->cap == 0 ? 16u : l->cap * 2u;
+        JKeyHit *ni = (JKeyHit *)a->alloc(ncap * sizeof(JKeyHit));
+        if (l->count > 0) memcpy(ni, l->items, l->count * sizeof(JKeyHit));
+        l->items = ni;
+        l->cap = ncap;
+    }
+    JKeyHit *h = &l->items[l->count++];
+    h->uri = a->strdup(uri);
+    h->line = sl;
+    h->col = sc;
+    h->end_line = el;
+    h->end_col = ec;
+}
+
+/* Completion context codes for JSON. */
+#define JCTX_OTHER 0
+#define JCTX_KEY 1
+#define JCTX_VALUE 2
+#define JCTX_IN_STRING_KEY 3
+#define JCTX_IN_STRING_VALUE 4
+
+typedef struct JCtxFrame {
+    char kind;
+    int state;
+} JCtxFrame;
+
+typedef struct JCtxResult {
+    int kind;
+    char prefix[128];
+    int in_object;
+} JCtxResult;
+
+/* Lightweight lexer/state machine over text[0..off) for completion context. */
+static void json_ctx_at(const ClspDoc *d, size_t off, JCtxResult *out) {
+    out->kind = JCTX_OTHER;
+    out->prefix[0] = 0;
+    out->in_object = 0;
+    JCtxFrame stack[64];
+    int depth = 0;
+    size_t i = 0;
+    if (off > d->len) off = d->len;
+    while (i < off) {
+        char ch = d->text[i];
+        if (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r') {
+            i++;
+            continue;
+        }
+        if (ch == '"') {
+            size_t s = i;
+            int key_pos = depth > 0 && stack[depth - 1].kind == '{' && stack[depth - 1].state == 0;
+            i++;
+            int closed = 0;
+            while (i < off) {
+                char c2 = d->text[i];
+                if (c2 == '\\') {
+                    i += 2;
+                    continue;
+                }
+                if (c2 == '"') {
+                    i++;
+                    closed = 1;
+                    break;
+                }
+                i++;
+            }
+            if (!closed) {
+                size_t p = s + 1u;
+                size_t n = off - p;
+                if (n >= sizeof(out->prefix)) n = sizeof(out->prefix) - 1u;
+                memcpy(out->prefix, d->text + p, n);
+                out->prefix[n] = 0;
+                out->kind = key_pos ? JCTX_IN_STRING_KEY : JCTX_IN_STRING_VALUE;
+                out->in_object = depth > 0 && stack[depth - 1].kind == '{';
+                return;
+            }
+            if (key_pos) stack[depth - 1].state = 1;
+            else if (depth > 0) stack[depth - 1].state = (stack[depth - 1].kind == '{') ? 3 : 2;
+            continue;
+        }
+        if (ch == '{' || ch == '[') {
+            if (depth < 64) {
+                stack[depth].kind = ch;
+                stack[depth].state = 0;
+                depth++;
+            }
+            i++;
+            continue;
+        }
+        if (ch == '}') {
+            if (depth > 0) depth--;
+            if (depth > 0) stack[depth - 1].state = (stack[depth - 1].kind == '{') ? 3 : 2;
+            i++;
+            continue;
+        }
+        if (ch == ']') {
+            if (depth > 0) depth--;
+            if (depth > 0) stack[depth - 1].state = (stack[depth - 1].kind == '{') ? 3 : 2;
+            i++;
+            continue;
+        }
+        if (ch == ':') {
+            if (depth > 0 && stack[depth - 1].kind == '{') stack[depth - 1].state = 2;
+            i++;
+            continue;
+        }
+        if (ch == ',') {
+            if (depth > 0) stack[depth - 1].state = 0;
+            i++;
+            continue;
+        }
+        /* scalar literal / number / unknown: consume token */
+        size_t s = i;
+        int saved_state = depth > 0 ? stack[depth - 1].state : 0;
+        char saved_kind = depth > 0 ? stack[depth - 1].kind : ' ';
+        while (i < off) {
+            char c2 = d->text[i];
+            if (c2 == ' ' || c2 == '\t' || c2 == '\n' || c2 == '\r' || c2 == ',' || c2 == '}' || c2 == ']' ||
+                c2 == ':' || c2 == '"' || c2 == '{' || c2 == '[')
+                break;
+            i++;
+        }
+        if (i == s) i++;
+        if (i >= off) {
+            size_t n = off - s;
+            if (n >= sizeof(out->prefix)) n = sizeof(out->prefix) - 1u;
+            memcpy(out->prefix, d->text + s, n);
+            out->prefix[n] = 0;
+            out->in_object = depth > 0 && saved_kind == '{';
+            if (depth == 0) out->kind = JCTX_VALUE;
+            else if (saved_kind == '{') {
+                if (saved_state == 0) out->kind = JCTX_KEY;
+                else if (saved_state == 1 || saved_state == 2) out->kind = JCTX_VALUE;
+                else out->kind = JCTX_OTHER;
+            } else {
+                out->kind = saved_state == 0 ? JCTX_VALUE : JCTX_OTHER;
+            }
+            return;
+        }
+        if (depth > 0) stack[depth - 1].state = (stack[depth - 1].kind == '{') ? 3 : 2;
+    }
+    out->in_object = depth > 0 && stack[depth - 1].kind == '{';
+    if (depth == 0) {
+        out->kind = JCTX_VALUE;
+        return;
+    }
+    if (stack[depth - 1].kind == '{') {
+        int st = stack[depth - 1].state;
+        if (st == 0) out->kind = JCTX_KEY;
+        else if (st == 1 || st == 2) out->kind = JCTX_VALUE;
+        else out->kind = JCTX_OTHER;
+    } else {
+        int st = stack[depth - 1].state;
+        out->kind = st == 0 ? JCTX_VALUE : JCTX_OTHER;
+    }
+    /* identifier prefix directly before the cursor */
+    size_t p = off;
+    while (p > 0) {
+        char c2 = d->text[p - 1u];
+        if ((c2 >= 'a' && c2 <= 'z') || (c2 >= 'A' && c2 <= 'Z') || (c2 >= '0' && c2 <= '9') || c2 == '_' || c2 == '$')
+            p--;
+        else break;
+    }
+    size_t n = off - p;
+    if (n >= sizeof(out->prefix)) n = sizeof(out->prefix) - 1u;
+    memcpy(out->prefix, d->text + p, n);
+    out->prefix[n] = 0;
+}
+
+#endif
