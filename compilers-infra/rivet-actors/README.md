@@ -123,6 +123,23 @@ One line per applied message: sequence number, message, argument, wall-clock
 timestamp and the resulting full state. Files are opened `O_APPEND` and never
 rewritten.
 
+## Modern C+
+
+The runtime is Modern C+ in the default compiler mode (no `--legacy-c`);
+`src/rivet_actors.cp` is built on the C+ SDK stdlib.
+
+* **Mailboxes** — `Mailbox` is a class backed by a `vector<MailEntry, arena>`
+  from `stdlib/ctl/vector.hp` (arena policy). Queued messages are structs in
+  the vector, so the old per-message `malloc`/`free` ring buffer is gone.
+* **Text** — every JSON log line and RPC reply is built in an arena-backed
+  `string<arena>` from `stdlib/ctl/string.hp` and dropped right after it is
+  written (`actor_log_line`, `handle_rpc`, the client commands).
+* **Runtime** — `Runtime` is a class owning the definitions, instances and the
+  `Mailbox`, with an explicit `init()`/`drop()`; the client buffers are static
+  storage, so the process performs no heap allocation.
+* **Arena** — reclaimed text comes from `stdlib/arena.hp` / `stdlib/error.hp`
+  rather than `realloc` helpers.
+
 ## Build
 
 ```sh

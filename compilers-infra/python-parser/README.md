@@ -41,6 +41,25 @@ Against this machine's Python 3.15 standard library, 138 of 153 top-level `.py` 
 parse; the 15 failures are all `lazy import` or same-quote nested f-strings, both new in
 3.15.
 
+## Modern C+
+
+The parser is Modern C+ in the default compiler mode (no `--legacy-c`);
+`src/python_parser.cp` is built on the C+ SDK stdlib.
+
+* **Arena** — the AST bump allocator is `AstArena`, a class wrapping a
+  `stdlib_arena` (`stdlib/arena.hp`): `stdlib_arena_alloc` backs every node,
+  field list and token array, and `stdlib_arena_do_reset` rewinds it between
+  parses in `--bench` runs (`stdlib_arena_destroy` on `drop()`). A second
+  `AstArena` holds the source buffer.
+* **Text** — JSON, S-expression and `--bench`/`--stats` output are assembled in
+  arena-backed `string<arena>` (`stdlib/ctl/string.hp`) instead of a hand-rolled
+  realloc buffer; long identifiers (dotted names) are copied into the AST arena
+  from a builder string.
+* **Slices** — tokens and literal fields are borrowed `Slice {ptr, len}` views
+  over the source buffer (no copying); the parser never frees or owns them.
+* **Lifetimes** — `AstArena` instances are created in `main` and released at
+  scope exit; the output builders are dropped after each emission.
+
 ## Build
 
 Toolchain: the C+ compiler `c+` (v0.3.3-alpha). The SDK is expected on `PATH` or at
@@ -110,22 +129,22 @@ file) and the CLI surface. See `tests/python-parser/README.md`.
 ## Benchmark
 
 Input: `tests/python-parser/corpus/sample_1000.py` (793 lines, 23.1 KB, 6155 tokens,
-3448 C+ AST nodes). Apple M2, macOS 27.2.1, Python 3.15.3, 21 runs, medians.
+3448 C+ AST nodes). Apple M2, macOS 27.2.1, Python 3.15.3, 15 runs, medians.
 
 | Measurement | median ms | throughput |
 | --- | ---: | ---: |
-| C+ `python-parser --bench` (in-process parse) | 2.45 | 9.4 MB/s |
-| CPython 3.15 `ast.parse` (in-process) | 3.53 | 6.5 MB/s |
-| CPython `ast.parse` + `ast.walk` (in-process) | 5.87 | 3.9 MB/s |
-| C+ `python-parser` (subprocess incl. JSON output) | 10.88 | 2.1 MB/s |
-| CPython `ast.parse` (fresh subprocess) | 27.59 | 0.8 MB/s |
+| C+ `python-parser --bench` (in-process parse) | 2.26 | 10.2 MB/s |
+| CPython 3.15 `ast.parse` (in-process) | 3.49 | 6.6 MB/s |
+| CPython `ast.parse` + `ast.walk` (in-process) | 6.12 | 3.8 MB/s |
+| C+ `python-parser` (subprocess incl. JSON output) | 12.95 | 1.8 MB/s |
+| CPython `ast.parse` (fresh subprocess) | 25.33 | 0.9 MB/s |
 
-C+ is ~1.4x faster than CPython on the parse itself and ~2.5x faster end-to-end as a
+C+ is ~1.5x faster than CPython on the parse itself and ~2x faster end-to-end as a
 CLI because the process starts in a fraction of a Python interpreter's time. Full table
 with min/mean/stdev in `benchmarks/python-parser/results.md`; re-measure with:
 
 ```sh
-python3 benchmarks/python-parser/bench.py --runs 21 --write
+python3 benchmarks/python-parser/bench.py --write
 ```
 
 ## Screenshots

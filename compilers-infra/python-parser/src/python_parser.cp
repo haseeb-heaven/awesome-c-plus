@@ -7,7 +7,12 @@
  *
  * CLI:  python-parser [--json|--sexp|--tokens|--stats] [file.py|-]
  */
-#include "cplus/cplus.h"
+#include <cplus/cplus.h>
+
+#include "stdlib/arena.hp"
+#include "stdlib/error.hp"
+#include "stdlib/ctl/string.hp"
+#include "stdlib/string.hp"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -17,10 +22,14 @@
 #include <time.h>
 
 /* ------------------------------------------------------------------ */
-/* slices + arena + string buffer                                      */
+/* safe slices (Slice), arena, text buffer                       */
 /* ------------------------------------------------------------------ */
 
-typedef struct { const char *p; int len; } Slice;
+#define AST_ARENA_BYTES ((size_t)16u * 1024u * 1024u)
+#define SRC_ARENA_BYTES ((size_t)4u * 1024u * 1024u)
+
+/* borrowed view over source bytes (ptr + len; no copy, no owner) */
+typedef struct Slice { const char *p; int len; } Slice;
 
 static Slice slice(const char *p, int len) { Slice s = { p, len }; return s; }
 static Slice slice_cstr(const char *p) { Slice s = { p, (int)strlen(p) }; return s; }
@@ -29,61 +38,52 @@ static int slice_eq(Slice s, const char *lit) {
     return s.len == n && memcmp(s.p, lit, (size_t)n) == 0;
 }
 
-typedef struct Chunk { struct Chunk *next; size_t used, cap; char *data; } Chunk;
-static Chunk *g_chunk = nullptr;
+/* bump arena over the stdlib arena: every AST node and lookup array lives here */
+class AstArena {
+    stdlib_arena mem;
+    int ready;
 
-static void *arena_alloc(size_t n) {
-    n = (n + 15u) & ~(size_t)15u;
-    if (!g_chunk || g_chunk->used + n > g_chunk->cap) {
-        size_t cap = n > (size_t)(1 << 20) ? n : (size_t)(1 << 20);
-        Chunk *c = (Chunk *)malloc(sizeof(Chunk) + cap);
-        if (!c) { fprintf(stderr, "python-parser: out of memory\n"); exit(2); }
-        c->next = g_chunk; c->used = 0; c->cap = cap; c->data = (char *)(c + 1);
-        g_chunk = c;
+    AstArena(size_t bytes) {
+        error e = error();
+        this->ready = 0;
+        if (stdlib_arena_init(&this->mem, bytes, &e) == STDLIB_OK) this->ready = 1;
     }
-    void *p = g_chunk->data + g_chunk->used;
-    g_chunk->used += n;
-    return p;
-}
 
-static void arena_reset(void) {
-    while (g_chunk) {
-        Chunk *next = g_chunk->next;
-        free(g_chunk);
-        g_chunk = next;
+    int is_ready(void) { return this->ready; }
+
+    void *alloc(size_t n) {
+        error e = error();
+        void *p = stdlib_arena_alloc(&this->mem, n, 16, &e);
+        if (p == nullptr) { fprintf(stderr, "python-parser: out of memory\n"); exit(2); }
+        return p;
     }
-}
 
-static void *xrealloc(void *p, size_t n) {
-    void *q = realloc(p, n);
-    if (!q && n) { fprintf(stderr, "python-parser: out of memory\n"); exit(2); }
-    return q;
-}
-
-typedef struct { char *p; size_t len, cap; } Buf;
-static void buf_reserve(Buf *b, size_t extra) {
-    if (b->len + extra + 1 > b->cap) {
-        size_t nc = b->cap ? b->cap * 2 : 4096;
-        while (nc < b->len + extra + 1) nc *= 2;
-        b->p = (char *)xrealloc(b->p, nc);
-        b->cap = nc;
+    void reset(void) {
+        error e = error();
+        stdlib_arena_do_reset(&this->mem, &e);
     }
+
+    void drop(void) {
+        error e = error();
+        stdlib_arena_destroy(&this->mem, &e);
+    }
+};
+
+static AstArena *g_ast = nullptr;
+
+static void *arena_alloc(size_t n) { return g_ast->alloc(n); }
+static void arena_reset(void) { g_ast->reset(); }
+
+/* growable output text: arena-backed CTL string<arena> */
+static void buf_putn(string<arena> *b, const char *s, size_t n) {
+    for (size_t i = 0; i < n; i++) b->push(s[i]);
 }
-static void buf_putn(Buf *b, const char *s, size_t n) {
-    buf_reserve(b, n);
-    memcpy(b->p + b->len, s, n);
-    b->len += n;
-    b->p[b->len] = 0;
-}
-static void buf_puts(Buf *b, const char *s) { buf_putn(b, s, strlen(s)); }
-static void buf_putc(Buf *b, char c) { buf_putn(b, &c, 1); }
-static void buf_putint(Buf *b, long v) {
-    char tmp[24];
-    int k = 0;
-    unsigned long u;
-    if (v < 0) { buf_putc(b, '-'); u = (unsigned long)(-(v + 1)) + 1ul; } else u = (unsigned long)v;
-    do { tmp[k++] = (char)('0' + (int)(u % 10ul)); u /= 10ul; } while (u);
-    while (k > 0) buf_putc(b, tmp[--k]);
+static void buf_puts(string<arena> *b, const char *s) { b->append(s); }
+static void buf_putc(string<arena> *b, char c) { b->push(c); }
+static void buf_putint(string<arena> *b, long v) {
+    char tmp[32];
+    snprintf(tmp, sizeof(tmp), "%ld", v);
+    b->append(tmp);
 }
 
 /* ------------------------------------------------------------------ */
@@ -117,8 +117,11 @@ typedef struct { Token *v; int n, cap; } TokVec;
 
 static void tv_push(TokVec *tv, TokKind k, Slice s, int line, int col) {
     if (tv->n == tv->cap) {
-        tv->cap = tv->cap ? tv->cap * 2 : 256;
-        tv->v = (Token *)xrealloc(tv->v, (size_t)tv->cap * sizeof(Token));
+        int nc = tv->cap ? tv->cap * 2 : 256;
+        Token *nv = (Token *)arena_alloc(sizeof(Token) * (size_t)nc);
+        if (tv->n) memcpy(nv, tv->v, sizeof(Token) * (size_t)tv->n);
+        tv->v = nv;
+        tv->cap = nc;
     }
     Token *t = &tv->v[tv->n++];
     t->kind = k; t->text = s; t->line = line; t->col = col;
@@ -436,8 +439,11 @@ static void add_node(Node *n, const char *key, Node *child) {
     Field *f = fget(n, key, 2);
     if (child == nullptr) return;
     if (f->n == f->cap) {
-        f->cap = f->cap ? f->cap * 2 : 8;
-        f->items = (Node **)xrealloc(f->items, (size_t)f->cap * sizeof(Node *));
+        int nc = f->cap ? f->cap * 2 : 8;
+        Node **ni = (Node **)arena_alloc(sizeof(Node *) * (size_t)nc);
+        if (f->n) memcpy(ni, f->items, sizeof(Node *) * (size_t)f->n);
+        f->items = ni;
+        f->cap = nc;
     }
     f->items[f->n++] = child;
 }
@@ -1408,7 +1414,7 @@ static Node *parse_try(Parser *p) {
     return n;
 }
 
-static void parse_dotted_name(Parser *p, Buf *b) {
+static void parse_dotted_name(Parser *p, string<arena> *b) {
     Token *t = expect_name(p);
     buf_putn(b, t->text.p, (size_t)t->text.len);
     while (is_op(p, ".")) {
@@ -1419,15 +1425,26 @@ static void parse_dotted_name(Parser *p, Buf *b) {
     }
 }
 
+/* the dotted name is copied into the AST arena so the view outlives the builder */
+static Slice arena_view(string<arena> *b) {
+    int n = (int)b->length();
+    char *p = (char *)arena_alloc((size_t)n + 1);
+    memcpy(p, b->c_str(), (size_t)n);
+    p[n] = 0;
+    Slice s = { p, n };
+    return s;
+}
+
 static Node *parse_import(Parser *p) {
     Token *t = cur(p);
     expect_kw(p, "import");
     Node *n = nd("Import", t->line, t->col);
     while (1) {
         Node *alias = nd("Alias", cur(p)->line, cur(p)->col);
-        Buf b; memset(&b, 0, sizeof(b));
+        string<arena> b = "";
         parse_dotted_name(p, &b);
-        set_str(alias, "name", slice(b.p, (int)b.len));
+        set_str(alias, "name", arena_view(&b));
+        b.drop();
         if (is_kw(p, "as")) { advance(p); set_str(alias, "asname", expect_name(p)->text); }
         add_node(n, "names", alias);
         if (is_op(p, ",")) { advance(p); continue; }
@@ -1445,9 +1462,10 @@ static Node *parse_import_from(Parser *p) {
         level += (int)cur(p)->text.len;
         advance(p);
     }
-    Buf b; memset(&b, 0, sizeof(b));
+    string<arena> b = "";
     if (cur(p)->kind == T_NAME) parse_dotted_name(p, &b);
-    set_str(n, "module", slice(b.p, (int)b.len));
+    set_str(n, "module", arena_view(&b));
+    b.drop();
     if (level > 0) {
         char *lv = (char *)arena_alloc(32);
         int k = 0;
@@ -1719,7 +1737,7 @@ static Node *parse_module(Parser *p) {
 /* emitters                                                            */
 /* ------------------------------------------------------------------ */
 
-static void json_str(Buf *b, Slice s) {
+static void json_str(string<arena> *b, Slice s) {
     buf_putc(b, '"');
     const unsigned char *p = (const unsigned char *)s.p;
     for (int i = 0; i < s.len; i++) {
@@ -1742,7 +1760,7 @@ static void json_str(Buf *b, Slice s) {
     buf_putc(b, '"');
 }
 
-static void emit_json(Node *n, Buf *b) {
+static void emit_json(Node *n, string<arena> *b) {
     if (!n) { buf_puts(b, "null"); return; }
     buf_puts(b, "{\"type\":\"");
     buf_puts(b, n->type);
@@ -1780,7 +1798,7 @@ static int sexp_atom_ok(Slice s) {
     return 1;
 }
 
-static void sexp_str(Buf *b, Slice s) {
+static void sexp_str(string<arena> *b, Slice s) {
     if (sexp_atom_ok(s)) { buf_putn(b, s.p, (size_t)s.len); return; }
     buf_putc(b, '"');
     for (int i = 0; i < s.len; i++) {
@@ -1794,7 +1812,7 @@ static void sexp_str(Buf *b, Slice s) {
     buf_putc(b, '"');
 }
 
-static void emit_sexp(Node *n, Buf *b) {
+static void emit_sexp(Node *n, string<arena> *b) {
     if (!n) { buf_puts(b, "nil"); return; }
     buf_putc(b, '(');
     buf_puts(b, n->type);
@@ -1834,18 +1852,20 @@ static void count_nodes(Node *n, int *total, int *depth, int d) {
 /* main                                                                */
 /* ------------------------------------------------------------------ */
 
-static char *read_all(FILE *fp, int *out_len) {
-    size_t cap = 1 << 16, len = 0;
-    char *buf = (char *)xrealloc(nullptr, cap);
-    for (;;) {
-        if (len + 65536 > cap) { cap *= 2; buf = (char *)xrealloc(buf, cap); }
-        size_t got = fread(buf + len, 1, 65536, fp);
-        len += got;
-        if (got == 0) break;
+static char *read_all(AstArena *src, FILE *fp, int *out_len) {
+    string<arena> buf = "";
+    char chunk[65536];
+    size_t got;
+    while ((got = fread(chunk, 1, sizeof(chunk), fp)) > 0) {
+        for (size_t i = 0; i < got; i++) buf.push(chunk[i]);
     }
-    buf[len] = 0;
-    *out_len = (int)len;
-    return buf;
+    int len = (int)buf.length();
+    char *out = (char *)src->alloc((size_t)len + 1);
+    memcpy(out, buf.c_str(), (size_t)len);
+    out[len] = 0;
+    buf.drop();
+    *out_len = len;
+    return out;
 }
 
 static void print_tokens(TokVec *tv) {
@@ -1902,21 +1922,26 @@ int main(int argc, char **argv) {
         else path = a;
     }
 
+    AstArena ast = AstArena(AST_ARENA_BYTES);
+    AstArena src_mem = AstArena(SRC_ARENA_BYTES);
+    if (!ast.is_ready() || !src_mem.is_ready()) { fprintf(stderr, "python-parser: cannot allocate the arena\n"); return 2; }
+    g_ast = &ast;
+
     char *src = nullptr;
     int len = 0;
     if (code) {
         len = (int)strlen(code);
-        src = (char *)xrealloc(nullptr, (size_t)len + 1);
+        src = (char *)src_mem.alloc((size_t)len + 1);
         memcpy(src, code, (size_t)len + 1);
         g_file = "<string>";
     } else if (path) {
         FILE *fp = fopen(path, "rb");
         if (!fp) { fprintf(stderr, "python-parser: cannot open '%s'\n", path); return 2; }
-        src = read_all(fp, &len);
+        src = read_all(&src_mem, fp, &len);
         fclose(fp);
         g_file = path;
     } else {
-        src = read_all(stdin, &len);
+        src = read_all(&src_mem, stdin, &len);
         g_file = "<stdin>";
     }
 
@@ -1939,19 +1964,18 @@ int main(int argc, char **argv) {
             nodes = 0;
             count_nodes(bmod, &nodes, &depth, 0);
             toks = btv.n;
-            free(btv.v);
         }
         timespec_get(&t1, TIME_UTC);
         double total_ms = (double)(t1.tv_sec - t0.tv_sec) * 1000.0 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e6;
-        Buf sb;
-        sb.p = nullptr; sb.len = 0; sb.cap = 0;
+        string<arena> sb = "";
         buf_puts(&sb, "parses: "); buf_putint(&sb, bench);
         buf_puts(&sb, "\ntotal_us: "); buf_putint(&sb, (long)(total_ms * 1000.0));
         buf_puts(&sb, "\nper_parse_us: "); buf_putint(&sb, (long)(total_ms * 1000.0 / bench));
         buf_puts(&sb, "\nnodes: "); buf_putint(&sb, nodes);
         buf_puts(&sb, "\ntokens: "); buf_putint(&sb, toks);
         buf_putc(&sb, '\n');
-        if (fwrite(sb.p, 1, sb.len, stdout) != sb.len) return 2;
+        if (fwrite(sb.c_str(), 1, sb.length(), stdout) != sb.length()) return 2;
+        sb.drop();
         return 0;
     }
 
@@ -1976,19 +2000,20 @@ int main(int argc, char **argv) {
     if (mode == 3) {
         int total = 0, depth = 0;
         count_nodes(mod, &total, &depth, 0);
-        Buf sb; sb.p = nullptr; sb.len = 0; sb.cap = 0;
+        string<arena> sb = "";
         buf_puts(&sb, "tokens: "); buf_putint(&sb, tv.n);
         buf_puts(&sb, "\nnodes: "); buf_putint(&sb, total);
         buf_puts(&sb, "\ndepth: "); buf_putint(&sb, depth);
         buf_puts(&sb, "\nbytes: "); buf_putint(&sb, len); buf_putc(&sb, '\n');
-        if (fwrite(sb.p, 1, sb.len, stdout) != sb.len) return 2;
+        if (fwrite(sb.c_str(), 1, sb.length(), stdout) != sb.length()) return 2;
+        sb.drop();
         return 0;
     }
 
-    Buf out;
-    out.p = nullptr; out.len = 0; out.cap = 0;
+    string<arena> out = "";
     if (mode == 0) { emit_json(mod, &out); buf_putc(&out, '\n'); }
     else { emit_sexp(mod, &out); buf_putc(&out, '\n'); }
-    if (out.len && fwrite(out.p, 1, out.len, stdout) != out.len) return 2;
+    if (out.length() && fwrite(out.c_str(), 1, out.length(), stdout) != out.length()) return 2;
+    out.drop();
     return 0;
 }

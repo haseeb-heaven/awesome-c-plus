@@ -15,7 +15,13 @@
  *   rivet-actors stop <port>
  *   rivet-actors check <script.rvt>
  */
-#include "cplus/cplus.h"
+#include <cplus/cplus.h>
+
+#include "stdlib/arena.hp"
+#include "stdlib/error.hp"
+#include "stdlib/ctl/vector.hp"
+#include "stdlib/ctl/string.hp"
+#include "stdlib/string.hp"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -72,12 +78,60 @@ typedef struct {
     TimerDef timers[MAX_TIMERS];
 } ActorDef;
 
+static void copy_str(char *dst, size_t cap, const char *src);
+
+/* one queued message: the actor it targets, the message and its argument */
+typedef struct MailEntry {
+    int actor;
+    char msg[64];
+    char arg[VAL_LEN];
+} MailEntry;
+
+/* actor mailboxes: a CTL vector in the arena policy (no malloc per message) */
+class Mailbox {
+    vector<MailEntry, arena> q;
+
+    Mailbox(void) { }
+
+    int pending(int actor) {
+        int n = 0;
+        for (int i = 0; i < (int)this->q.length(); i++) {
+            MailEntry e = this->q.at((size_t)i);
+            if (e.actor == actor) n++;
+        }
+        return n;
+    }
+
+    int push_for(int actor, const char *msg, const char *arg) {
+        MailEntry e;
+        if (this->pending(actor) >= MB_SIZE) return 0;
+        memset(&e, 0, sizeof(e));
+        e.actor = actor;
+        copy_str(e.msg, sizeof(e.msg), msg);
+        copy_str(e.arg, sizeof(e.arg), arg ? arg : "");
+        return this->q.push(e) == 0 ? 1 : 0;
+    }
+
+    int pop_for(int actor, char *msg, char *arg) {
+        for (int i = 0; i < (int)this->q.length(); i++) {
+            MailEntry e = this->q.at((size_t)i);
+            if (e.actor == actor) {
+                copy_str(msg, 64, e.msg);
+                copy_str(arg, VAL_LEN, e.arg);
+                this->q.erase((size_t)i);
+                return 1;
+            }
+        }
+        return 0;
+    }
+
+    void drop(void) { this->q.drop(); }
+};
+
 typedef struct {
     char name[64];
     int def;                         /* index into defs */
     char values[MAX_FIELDS][VAL_LEN];
-    char *mailbox[MB_SIZE];
-    int mb_head, mb_tail, mb_count;
     long next_timer[MAX_TIMERS];
     char log_path[512];
     int log_fd;
@@ -86,7 +140,8 @@ typedef struct {
     int created;
 } Actor;
 
-typedef struct {
+/* runtime: the actor tables, the script definitions and the message mailboxes */
+class Runtime {
     ActorDef defs[MAX_DEFS];
     int ndefs;
     Actor actors[MAX_ACTORS];
@@ -94,9 +149,21 @@ typedef struct {
     char data_dir[384];
     long total_messages;
     int verbose;
-} Runtime;
+    Mailbox mailbox;
 
-static Runtime g_rt;
+    /* the runtime tables are large, so the single instance lives in static
+       storage and is initialised explicitly instead of constructed on a stack */
+    void init(void) {
+        this->ndefs = 0;
+        this->nactors = 0;
+        this->data_dir[0] = 0;
+        this->total_messages = 0;
+        this->verbose = 0;
+        this->mailbox = Mailbox();
+    }
+
+    void drop(void) { this->mailbox.drop(); }
+};
 
 /* ------------------------------------------------------------------ */
 /* small helpers                                                       */
@@ -130,71 +197,47 @@ static long wall_time(void) {
     return (long)time(nullptr);
 }
 
-static char *xstrdup(const char *s) {
-    size_t n = strlen(s);
-    char *r = (char *)malloc(n + 1);
-    if (!r) { fprintf(stderr, "rivet: out of memory\n"); exit(2); }
-    memcpy(r, s, n + 1);
-    return r;
+/* growable UTF-8 text: arena-backed CTL string<arena>, no manual free */
+static void sb_adds(string<arena> *s, const char *p) { s->append(p); }
+static void sb_addc(string<arena> *s, char c) {
+    char one[2];
+    one[0] = c;
+    one[1] = 0;
+    s->append(one);
 }
-
-/* growable string buffer */
-typedef struct { char *p; int len, cap; } Str;
-static void str_init(Str *s) { s->p = nullptr; s->len = 0; s->cap = 0; }
-static void str_reserve(Str *s, int extra) {
-    if (s->len + extra + 1 > s->cap) {
-        int nc = s->cap ? s->cap * 2 : 256;
-        while (nc < s->len + extra + 1) nc *= 2;
-        char *np = (char *)realloc(s->p, (size_t)nc);
-        if (!np) { fprintf(stderr, "rivet: out of memory\n"); exit(2); }
-        s->p = np;
-        s->cap = nc;
-    }
-}
-static void str_addn(Str *s, const char *p, int n) {
-    str_reserve(s, n);
-    memcpy(s->p + s->len, p, (size_t)n);
-    s->len += n;
-    s->p[s->len] = 0;
-}
-static void str_adds(Str *s, const char *p) { str_addn(s, p, (int)strlen(p)); }
-static void str_addc(Str *s, char c) { str_addn(s, &c, 1); }
-static void str_addint(Str *s, long v) {
-    char tmp[24];
-    int k = 0;
-    unsigned long u;
-    if (v < 0) { str_addc(s, '-'); u = (unsigned long)(-(v + 1)) + 1ul; } else u = (unsigned long)v;
-    do { tmp[k++] = (char)('0' + (int)(u % 10ul)); u /= 10ul; } while (u);
-    while (k > 0) str_addc(s, tmp[--k]);
+static void sb_addint(string<arena> *s, long v) {
+    char tmp[32];
+    snprintf(tmp, sizeof(tmp), "%ld", v);
+    s->append(tmp);
 }
 
 /* JSON string escaping (quotes, backslash, control chars) */
-static void json_quote(Str *s, const char *p) {
-    str_addc(s, '"');
+static void json_quote(string<arena> *s, const char *p) {
+    sb_addc(s, '"');
     for (int i = 0; p[i]; i++) {
         unsigned char c = (unsigned char)p[i];
-        if (c == '"') str_adds(s, "\\\"");
-        else if (c == '\\') str_adds(s, "\\\\");
-        else if (c == '\n') str_adds(s, "\\n");
-        else if (c == '\r') str_adds(s, "\\r");
-        else if (c == '\t') str_adds(s, "\\t");
+        if (c == '"') sb_adds(s, "\\\"");
+        else if (c == '\\') sb_adds(s, "\\\\");
+        else if (c == '\n') sb_adds(s, "\\n");
+        else if (c == '\r') sb_adds(s, "\\r");
+        else if (c == '\t') sb_adds(s, "\\t");
         else if (c < 0x20) {
             static const char *hex = "0123456789abcdef";
-            str_adds(s, "\\u00");
-            str_addc(s, hex[(c >> 4) & 15]);
-            str_addc(s, hex[c & 15]);
-        } else str_addc(s, (char)c);
+            sb_adds(s, "\\u00");
+            sb_addc(s, hex[(c >> 4) & 15]);
+            sb_addc(s, hex[c & 15]);
+        } else sb_addc(s, (char)c);
     }
-    str_addc(s, '"');
+    sb_addc(s, '"');
 }
 
-static void json_number_or_string(Str *s, const char *v) {
+static void json_number_or_string(string<arena> *s, const char *v) {
     int numeric = v[0] != 0;
     int i = 0;
     if (v[0] == '-') i = 1;
     if (v[i] == 0) numeric = 0;
     for (; v[i]; i++) if (!isdigit((unsigned char)v[i])) numeric = 0;
-    if (numeric) str_adds(s, v);
+    if (numeric) sb_adds(s, v);
     else json_quote(s, v);
 }
 
@@ -497,34 +540,35 @@ static int find_actor(Runtime *rt, const char *name) {
 }
 
 static void actor_log_line(Runtime *rt, Actor *a, const char *msg, const char *arg) {
-    (void)rt;
-    ActorDef *def = &g_rt.defs[a->def];
-    Str s; str_init(&s);
-    str_adds(&s, "{\"seq\":");
-    str_addint(&s, a->seq);
-    str_adds(&s, ",\"msg\":");
+    ActorDef *def = &rt->defs[a->def];
+    string<arena> s = "";
+    sb_adds(&s, "{\"seq\":");
+    sb_addint(&s, a->seq);
+    sb_adds(&s, ",\"msg\":");
     json_quote(&s, msg);
-    str_adds(&s, ",\"arg\":");
+    sb_adds(&s, ",\"arg\":");
     json_quote(&s, arg);
-    str_adds(&s, ",\"ts\":");
-    str_addint(&s, wall_time());
-    str_adds(&s, ",\"state\":{");
+    sb_adds(&s, ",\"ts\":");
+    sb_addint(&s, wall_time());
+    sb_adds(&s, ",\"state\":{");
     for (int f = 0; f < def->nfields; f++) {
-        if (f) str_addc(&s, ',');
+        if (f) sb_addc(&s, ',');
         json_quote(&s, def->field_names[f]);
-        str_addc(&s, ':');
+        sb_addc(&s, ':');
         json_number_or_string(&s, a->values[f]);
     }
-    str_adds(&s, "}}\n");
+    sb_adds(&s, "}}\n");
     if (a->log_fd >= 0) {
+        size_t len = s.length();
         size_t off = 0;
-        while (off < (size_t)s.len) {
-            ssize_t w = write(a->log_fd, s.p + off, (size_t)s.len - off);
+        const char *p = s.c_str();
+        while (off < len) {
+            ssize_t w = write(a->log_fd, p + off, len - off);
             if (w <= 0) break;
             off += (size_t)w;
         }
     }
-    free(s.p);
+    s.drop();
 }
 
 static int actor_start(Runtime *rt, int defi, const char *instance, char *err, size_t errcap) {
@@ -569,32 +613,12 @@ static int actor_field_index(ActorDef *def, const char *name) {
     return -1;
 }
 
-static int actor_enqueue(Actor *a, const char *msg, const char *arg) {
-    if (a->mb_count >= MB_SIZE) return 0;
-    Str s; str_init(&s);
-    str_adds(&s, msg);
-    str_addc(&s, '|');
-    str_adds(&s, arg ? arg : "");
-    a->mailbox[a->mb_tail] = xstrdup(s.p);
-    free(s.p);
-    a->mb_tail = (a->mb_tail + 1) % MB_SIZE;
-    a->mb_count++;
-    return 1;
+static int actor_enqueue(Runtime *rt, int ai, const char *msg, const char *arg) {
+    return rt->mailbox.push_for(ai, msg, arg);
 }
 
-static int actor_pop(Actor *a, char *msg, char *arg) {
-    if (a->mb_count == 0) return 0;
-    char *s = a->mailbox[a->mb_head];
-    a->mb_head = (a->mb_head + 1) % MB_SIZE;
-    a->mb_count--;
-    char *bar = strchr(s, '|');
-    if (bar) {
-        *bar = 0;
-        copy_str(msg, 64, s);
-        copy_str(arg, VAL_LEN, bar + 1);
-    } else copy_str(msg, 64, s);
-    free(s);
-    return 1;
+static int actor_pop(Runtime *rt, int ai, char *msg, char *arg) {
+    return rt->mailbox.pop_for(ai, msg, arg);
 }
 
 /* apply one message to an actor (no reply); returns 1 if a handler matched */
@@ -608,12 +632,12 @@ static int actor_apply(Runtime *rt, int ai, const char *msg, const char *arg) {
         Action *act = &h->actions[k];
         if (act->op == A_REPLY) continue;
         if (act->op == A_EMIT) {
-            actor_enqueue(a, act->msg, "");
+            actor_enqueue(rt, ai, act->msg, "");
             continue;
         }
         if (act->op == A_SEND) {
             int ti = find_actor(rt, act->target);
-            if (ti >= 0) actor_enqueue(&rt->actors[ti], act->msg, "");
+            if (ti >= 0) actor_enqueue(rt, ti, act->msg, "");
             continue;
         }
         int f = actor_field_index(def, act->field);
@@ -650,7 +674,7 @@ static void runtime_drain(Runtime *rt) {
         any = 0;
         for (int i = 0; i < rt->nactors; i++) {
             char msg[64], arg[VAL_LEN];
-            while (actor_pop(&rt->actors[i], msg, arg)) {
+            while (actor_pop(rt, i, msg, arg)) {
                 actor_apply(rt, i, msg, arg);
                 any = 1;
             }
@@ -662,57 +686,57 @@ static void runtime_drain(Runtime *rt) {
 /* RPC                                                                 */
 /* ------------------------------------------------------------------ */
 
-static void state_json(Str *s, Actor *a) {
-    ActorDef *def = &g_rt.defs[a->def];
-    str_addc(s, '{');
+static void state_json(Runtime *rt, string<arena> *s, Actor *a) {
+    ActorDef *def = &rt->defs[a->def];
+    sb_addc(s, '{');
     for (int f = 0; f < def->nfields; f++) {
-        if (f) str_addc(s, ',');
+        if (f) sb_addc(s, ',');
         json_quote(s, def->field_names[f]);
-        str_addc(s, ':');
+        sb_addc(s, ':');
         json_number_or_string(s, a->values[f]);
     }
-    str_addc(s, '}');
+    sb_addc(s, '}');
 }
 
-static void rpc_error(Str *out, const char *msg) {
-    str_adds(out, "{\"ok\":false,\"error\":");
+static void rpc_error(string<arena> *out, const char *msg) {
+    sb_adds(out, "{\"ok\":false,\"error\":");
     json_quote(out, msg);
-    str_adds(out, "}");
+    sb_adds(out, "}");
 }
 
-static int handle_rpc(Runtime *rt, char *line, Str *out, int *should_stop) {
+static int handle_rpc(Runtime *rt, char *line, string<arena> *out, int *should_stop) {
     char op[32];
     if (!json_get(line, "op", op, sizeof(op))) { rpc_error(out, "missing 'op'"); return 1; }
     if (strcmp(op, "stop") == 0) {
-        str_adds(out, "{\"ok\":true,\"stopping\":true}");
+        sb_adds(out, "{\"ok\":true,\"stopping\":true}");
         *should_stop = 1;
         return 1;
     }
     if (strcmp(op, "list") == 0) {
-        str_adds(out, "{\"ok\":true,\"actors\":[");
+        sb_adds(out, "{\"ok\":true,\"actors\":[");
         for (int i = 0; i < rt->nactors; i++) {
-            if (i) str_addc(out, ',');
-            str_adds(out, "{\"name\":");
+            if (i) sb_addc(out, ',');
+            sb_adds(out, "{\"name\":");
             json_quote(out, rt->actors[i].name);
-            str_adds(out, ",\"type\":");
+            sb_adds(out, ",\"type\":");
             json_quote(out, rt->defs[rt->actors[i].def].name);
-            str_adds(out, ",\"processed\":");
-            str_addint(out, rt->actors[i].processed);
-            str_adds(out, ",\"state\":");
-            state_json(out, &rt->actors[i]);
-            str_addc(out, '}');
+            sb_adds(out, ",\"processed\":");
+            sb_addint(out, rt->actors[i].processed);
+            sb_adds(out, ",\"state\":");
+            state_json(rt, out, &rt->actors[i]);
+            sb_addc(out, '}');
         }
-        str_adds(out, "]}");
+        sb_adds(out, "]}");
         return 1;
     }
     if (strcmp(op, "stats") == 0) {
-        str_adds(out, "{\"ok\":true,\"actors\":");
-        str_addint(out, rt->nactors);
-        str_adds(out, ",\"messages\":");
-        str_addint(out, rt->total_messages);
-        str_adds(out, ",\"uptime_ms\":");
-        str_addint(out, now_ms());
-        str_adds(out, "}");
+        sb_adds(out, "{\"ok\":true,\"actors\":");
+        sb_addint(out, rt->nactors);
+        sb_adds(out, ",\"messages\":");
+        sb_addint(out, rt->total_messages);
+        sb_adds(out, ",\"uptime_ms\":");
+        sb_addint(out, now_ms());
+        sb_adds(out, "}");
         return 1;
     }
     if (strcmp(op, "spawn") == 0) {
@@ -728,11 +752,11 @@ static int handle_rpc(Runtime *rt, char *line, Str *out, int *should_stop) {
         snprintf(reg, sizeof(reg), "%s/instances.txt", rt->data_dir);
         FILE *rf = fopen(reg, "ab");
         if (rf) { fprintf(rf, "%s %s\n", type, name); fclose(rf); }
-        str_adds(out, "{\"ok\":true,\"actor\":");
+        sb_adds(out, "{\"ok\":true,\"actor\":");
         json_quote(out, name);
-        str_adds(out, ",\"state\":");
-        state_json(out, &rt->actors[ai]);
-        str_adds(out, "}");
+        sb_adds(out, ",\"state\":");
+        state_json(rt, out, &rt->actors[ai]);
+        sb_adds(out, "}");
         return 1;
     }
     if (strcmp(op, "get") == 0) {
@@ -740,13 +764,13 @@ static int handle_rpc(Runtime *rt, char *line, Str *out, int *should_stop) {
         if (!json_get(line, "actor", actor, sizeof(actor))) { rpc_error(out, "missing 'actor'"); return 1; }
         int ai = find_actor(rt, actor);
         if (ai < 0) { rpc_error(out, "unknown actor"); return 1; }
-        str_adds(out, "{\"ok\":true,\"actor\":");
+        sb_adds(out, "{\"ok\":true,\"actor\":");
         json_quote(out, actor);
-        str_adds(out, ",\"state\":");
-        state_json(out, &rt->actors[ai]);
-        str_adds(out, ",\"processed\":");
-        str_addint(out, rt->actors[ai].processed);
-        str_adds(out, "}");
+        sb_adds(out, ",\"state\":");
+        state_json(rt, out, &rt->actors[ai]);
+        sb_adds(out, ",\"processed\":");
+        sb_addint(out, rt->actors[ai].processed);
+        sb_adds(out, "}");
         return 1;
     }
     if (strcmp(op, "send") == 0) {
@@ -762,13 +786,13 @@ static int handle_rpc(Runtime *rt, char *line, Str *out, int *should_stop) {
         if (!known) { rpc_error(out, "no handler for message"); return 1; }
         actor_apply(rt, ai, msg, arg);
         runtime_drain(rt);
-        str_adds(out, "{\"ok\":true,\"actor\":");
+        sb_adds(out, "{\"ok\":true,\"actor\":");
         json_quote(out, actor);
-        str_adds(out, ",\"msg\":");
+        sb_adds(out, ",\"msg\":");
         json_quote(out, msg);
-        str_adds(out, ",\"state\":");
-        state_json(out, &rt->actors[ai]);
-        str_adds(out, "}");
+        sb_adds(out, ",\"state\":");
+        state_json(rt, out, &rt->actors[ai]);
+        sb_adds(out, "}");
         return 1;
     }
     rpc_error(out, "unknown op");
@@ -814,10 +838,10 @@ static int client_call(int port, const char *request) {
     return strstr(buf, "\"ok\":true") ? 0 : 1;
 }
 
-static void request_escape(Str *s, const char *p) {
+static void request_escape(string<arena> *s, const char *p) {
     for (; *p; p++) {
-        if (*p == '"' || *p == '\\') str_addc(s, '\\');
-        str_addc(s, *p);
+        if (*p == '"' || *p == '\\') sb_addc(s, '\\');
+        sb_addc(s, *p);
     }
 }
 
@@ -852,6 +876,10 @@ static void usage(void) {
 
 static volatile sig_atomic_t g_stop = 0;
 static void on_signal(int sig) { (void)sig; g_stop = 1; }
+
+/* per-client input buffers, fixed capacity (no heap) */
+static char g_client_buf[(size_t)MAX_CLIENTS * 8192];
+static int g_client_len[MAX_CLIENTS];
 
 static int cmd_run(Runtime *rt, int argc, char **argv) {
     const char *script = nullptr;
@@ -931,9 +959,8 @@ static int cmd_run(Runtime *rt, int argc, char **argv) {
     struct pollfd fds[MAX_CLIENTS + 1];
     int client_ids[MAX_CLIENTS];
     int nclients = 0;
-    char *cbuf = (char *)malloc((size_t)MAX_CLIENTS * 8192);
-    int *clen = (int *)calloc(MAX_CLIENTS, sizeof(int));
-    if (!cbuf || !clen) { free(cbuf); free(clen); fprintf(stderr, "rivet: out of memory\n"); return 2; }
+    char *cbuf = g_client_buf;
+    int *clen = g_client_len;
 
     while (!g_stop) {
         /* timer wake-up */
@@ -993,12 +1020,12 @@ static int cmd_run(Runtime *rt, int argc, char **argv) {
             char *nl;
             while ((nl = strchr(buf, '\n')) != nullptr) {
                 *nl = 0;
-                Str out; str_init(&out);
+                string<arena> out = "";
                 int stop = 0;
                 handle_rpc(rt, buf, &out, &stop);
-                str_addc(&out, '\n');
-                if (send(client_ids[i], out.p, (size_t)out.len, 0) < 0) { /* client went away */ }
-                free(out.p);
+                sb_addc(&out, '\n');
+                if (send(client_ids[i], out.c_str(), out.length(), 0) < 0) { /* client went away */ }
+                out.drop();
                 int rest = clen[i] - (int)(nl - buf) - 1;
                 memmove(buf, nl + 1, (size_t)rest + 1);
                 clen[i] = rest;
@@ -1014,7 +1041,7 @@ static int cmd_run(Runtime *rt, int argc, char **argv) {
             ActorDef *def = &rt->defs[a->def];
             for (int t = 0; t < def->ntimers; t++) {
                 if (now >= a->next_timer[t]) {
-                    actor_enqueue(a, def->timers[t].msg, "");
+                    actor_enqueue(rt, i, def->timers[t].msg, "");
                     a->next_timer[t] = now + def->timers[t].interval_ms;
                     fired++;
                 }
@@ -1026,8 +1053,6 @@ static int cmd_run(Runtime *rt, int argc, char **argv) {
     for (int i = 0; i < nclients; i++) close(client_ids[i]);
     close(lfd);
     for (int i = 0; i < rt->nactors; i++) if (rt->actors[i].log_fd >= 0) close(rt->actors[i].log_fd);
-    free(cbuf);
-    free(clen);
     printf("rivet-actors stopped (%ld messages processed)\n", rt->total_messages);
     return 0;
 }
@@ -1059,39 +1084,42 @@ static int cmd_check(Runtime *rt, const char *script) {
     return 0;
 }
 
+static Runtime g_rt;
+
 int main(int argc, char **argv) {
     if (argc < 2) { usage(); return 2; }
-    memset(&g_rt, 0, sizeof(g_rt));
+    g_rt.init();
+    Runtime *rt = &g_rt;
     const char *cmd = argv[1];
     if (strcmp(cmd, "--help") == 0 || strcmp(cmd, "help") == 0) { usage(); return 0; }
     if (strcmp(cmd, "--version") == 0) { printf("rivet-actors 0.1.0\n"); return 0; }
-    if (strcmp(cmd, "run") == 0) return cmd_run(&g_rt, argc - 2, argv + 2);
+    if (strcmp(cmd, "run") == 0) return cmd_run(rt, argc - 2, argv + 2);
     if (strcmp(cmd, "check") == 0) {
         if (argc < 3) { usage(); return 2; }
-        return cmd_check(&g_rt, argv[2]);
+        return cmd_check(rt, argv[2]);
     }
     if (strcmp(cmd, "send") == 0) {
         if (argc < 5) { usage(); return 2; }
-        Str s; str_init(&s);
-        str_adds(&s, "{\"op\":\"send\",\"actor\":\"");
+        string<arena> s = "";
+        sb_adds(&s, "{\"op\":\"send\",\"actor\":\"");
         request_escape(&s, argv[3]);
-        str_adds(&s, "\",\"msg\":\"");
+        sb_adds(&s, "\",\"msg\":\"");
         request_escape(&s, argv[4]);
-        str_adds(&s, "\",\"arg\":\"");
+        sb_adds(&s, "\",\"arg\":\"");
         if (argc > 5) request_escape(&s, argv[5]);
-        str_adds(&s, "\"}\n");
-        int rc = client_call(atoi(argv[2]), s.p);
-        free(s.p);
+        sb_adds(&s, "\"}\n");
+        int rc = client_call(atoi(argv[2]), s.c_str());
+        s.drop();
         return rc;
     }
     if (strcmp(cmd, "get") == 0) {
         if (argc < 4) { usage(); return 2; }
-        Str s; str_init(&s);
-        str_adds(&s, "{\"op\":\"get\",\"actor\":\"");
+        string<arena> s = "";
+        sb_adds(&s, "{\"op\":\"get\",\"actor\":\"");
         request_escape(&s, argv[3]);
-        str_adds(&s, "\"}\n");
-        int rc = client_call(atoi(argv[2]), s.p);
-        free(s.p);
+        sb_adds(&s, "\"}\n");
+        int rc = client_call(atoi(argv[2]), s.c_str());
+        s.drop();
         return rc;
     }
     if (strcmp(cmd, "list") == 0) {
@@ -1108,14 +1136,14 @@ int main(int argc, char **argv) {
     }
     if (strcmp(cmd, "spawn") == 0) {
         if (argc < 5) { usage(); return 2; }
-        Str s; str_init(&s);
-        str_adds(&s, "{\"op\":\"spawn\",\"actor\":\"");
+        string<arena> s = "";
+        sb_adds(&s, "{\"op\":\"spawn\",\"actor\":\"");
         request_escape(&s, argv[3]);
-        str_adds(&s, "\",\"name\":\"");
+        sb_adds(&s, "\",\"name\":\"");
         request_escape(&s, argv[4]);
-        str_adds(&s, "\"}\n");
-        int rc = client_call(atoi(argv[2]), s.p);
-        free(s.p);
+        sb_adds(&s, "\"}\n");
+        int rc = client_call(atoi(argv[2]), s.c_str());
+        s.drop();
         return rc;
     }
     fprintf(stderr, "rivet: unknown command '%s'\n", cmd);

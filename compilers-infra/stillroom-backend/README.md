@@ -40,8 +40,9 @@ Errors are JSON: `{"error":"not found","status":404}` (400 malformed request,
   with no `free()`. `/api/stats` reports `capacity`, `high_water`, `used_now`,
   `resets` (== requests) and `overflows` (0 in normal operation). If a request
   would overflow the arena the handler answers `500 {"error":"request too large for the arena"}` and the arena is still reset.
-* **No heap in the hot path** — the server touches no `malloc` while serving;
-  the only heap allocations happen once at startup (arena, connection table).
+* **No heap in the hot path** — the server touches no `malloc` at all: the
+  request arena comes from the stdlib arena reservation, responses from
+  arena-backed CTL strings, and the connection table is static storage.
 * **Event loop** — one `poll()` over the listener and up to 128 connections,
   non-blocking sockets, per-connection input/output buffers, keep-alive by
   default for HTTP/1.1 (`Connection: close` and HTTP/1.0 close instead), plus
@@ -50,6 +51,28 @@ Errors are JSON: `{"error":"not found","status":404}` (400 malformed request,
   stillroom is a backend skeleton, not a database (see `cplusdb` for that).
 * **Items' POST** reads `name` (bounded to 63 bytes) and an optional integer
   `value` (default 0) from a flat JSON object.
+
+## Modern C+
+
+The implementation is Modern C+ in the default compiler mode (no `--legacy-c`):
+`src/stillroom.cp` builds against the C+ SDK stdlib rather than plain-C
+patterns.
+
+* **Arena** — `RequestArena` wraps a `stdlib_arena` (`stdlib/arena.hp`):
+  `stdlib_arena_init` sizes the block, `stdlib_arena_alloc` carves zeroed bytes
+  (refusal is a counted overflow) and `stdlib_arena_do_reset` rewinds it once
+  per request.
+* **Containers** — the item table is a `vector<Item, arena>` from
+  `stdlib/ctl/vector.hp` inside the `ItemStore` class, and every JSON response
+  (body and header) is built in an arena-backed `string<arena>` from
+  `stdlib/ctl/string.hp` inside the `Json` class. Routes are matched with a
+  `string_view` (`stdlib/string.hp`).
+* **Lifetimes** — `RequestArena`, `ItemStore`, `Json` and `Stillroom` are
+  classes with constructors and `drop()`; the per-request `Json` builders are
+  dropped after each response and the arena is released when `Stillroom` leaves
+  `main`.
+* The connection table is a static `Conn[MAX_CONNS]` array, so the server
+  performs no heap allocation at all (the arena is a stdlib VM reservation).
 
 ## Build
 
