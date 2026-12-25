@@ -124,14 +124,14 @@ release build, end-to-end tests, benchmarks and screenshots.
 | apps | **[macos-launcher](apps/macos-launcher/README.md)** | Fuzzy hotkey app launcher | Fuzzy match latency and time-to-launch | ✅ shipped |
 | apps | **[theos-reader](apps/theos-reader/README.md)** | Fast memory-mapped reading app for Theos Study Bible | Sustained 120 fps scroll, mmap startup time | ✅ shipped |
 | apps | **[sewing-pattern](apps/sewing-pattern/README.md)** | Cloth simulation and pattern layout tool | Simulation step rate and frame time | ✅ shipped |
-| games | **[doom-cplus](games/doom-cplus/README.md)** | Doom-style raycaster | Frames per second at full window resolution | ✅ shipped |
+| games | **[doom-cplus](games/doom-cplus/README.md)** | Real DOOM Episode 1 shareware in Modern C+ (ported from R44VC0RP/bloom) on SDL3 | Engine tics per second, binary size, RSS | ✅ shipped |
 | games | **[last-drop](games/last-drop/README.md)** | 3D arena game | Frame rate / frame time at target resolution | ✅ shipped |
 | games | **[formula-cplus](games/formula-cplus/README.md)** | Procedural racing game with 5 circuits | Frame rate on all 5 circuits | ✅ shipped |
 
 ## Run in the browser (WASM)
 
-`web/index.html` is a self-contained showcase page: **3 games** render to a
-canvas (doom-cplus, last-drop, formula-cplus) and **5 CLI tools** run behind a small terminal
+`web/index.html` is a self-contained showcase page: **2 games** render to a
+canvas (last-drop, formula-cplus) and **5 CLI tools** run behind a small terminal
 (uq, python-parser, cplusdb, mu --mock, cpip). Every `.wasm` under
 `web/wasm/` is compiled from the same Modern C+ sources as the native binaries
 — `c+ --emit-c`, then `clang --target=wasm32 -nostdlib` with the freestanding
@@ -209,7 +209,7 @@ One horizontal reel per group — each cell links to the project README. The row
 
 <table>
 <tr>
-<td align="center" valign="top"><a href="games/doom-cplus/README.md"><img src="docs/screenshots/doom-cplus/doom-gameplay.png" width="420" alt="doom-cplus Doom-style raycaster gameplay window"></a><br><b>doom-cplus</b><br><sub>Doom-style software raycaster</sub></td>
+<td align="center" valign="top"><a href="games/doom-cplus/README.md"><img src="docs/screenshots/doom-cplus/doom-e1m1-gameplay.png" width="420" alt="doom-cplus: the real DOOM Episode 1 running in Modern C+, E1M1 gameplay"></a><br><b>doom-cplus</b><br><sub>the real DOOM Episode 1 in Modern C+ (SDL3)</sub></td>
 <td align="center" valign="top"><a href="games/last-drop/README.md"><img src="docs/screenshots/last-drop/last-drop-warden.png" width="420" alt="last-drop 3D arena game, WARDEN boss fight"></a><br><b>last-drop</b><br><sub>3D arena game with three bosses</sub></td>
 <td align="center" valign="top"><a href="games/last-drop/README.md"><img src="docs/screenshots/last-drop/last-drop-boss2.png" width="420" alt="the LANCER boss fight"></a><br><b>last-drop</b><br><sub>the LANCER boss fight</sub></td>
 <td align="center" valign="top"><a href="games/formula-cplus/README.md"><img src="docs/screenshots/formula-cplus/formula-race.png" width="420" alt="formula-cplus procedural racing game on one of its five circuits"></a><br><b>formula-cplus</b><br><sub>procedural racing game with five circuits</sub></td>
@@ -240,7 +240,7 @@ baseline details.
 | **macos-launcher** | In-process fuzzy query **3.502 µs**; cold CLI query **7.56 ms** median over 127 apps; GUI cold start 324.3 ms; idle RSS 93,072 KB | CLI time is dominated by process start | [results](benchmarks/macos-launcher/results.md) |
 | **theos-reader** | 42-row frame layout **0.200 µs** (209.8M rows/s); `--stats` 7.84 ms; GUI cold start **314.0 ms**; idle RSS 122,576 KB | Binary 97,488 B; idle CPU 0.1 % | [results](benchmarks/theos-reader/results.md) |
 | **sewing-pattern** | **220.35 µs/step** — 4,538 steps/s (**~86x realtime** at 60 Hz) for 384 particles / 1,418 constraints; max stretch 1.1201; GUI cold start 370.8 ms | 20,000 steps in 4.41 s | [results](benchmarks/sewing-pattern/results.md) |
-| **doom-cplus** | **180–185 fps** (5.42–5.57 ms/frame) at 960×600 software render, headless | — | [results](benchmarks/doom-cplus/results.md) |
+| **doom-cplus** | **1219 tics/s** on E1M1 (0.82 ms/tic, 35× realtime at 35 Hz); 991–1957 tics/s across maps; binary 164.9 KiB | Peak RSS 23.2 MiB (proof run) / 32.8 MiB (SDL3 host) | [results](benchmarks/doom-cplus/results.md) |
 | **last-drop** | **194 fps** (5.16 ms) at 300 frames → 158 fps at 600 → **142 fps** (7.05 ms) at 1200, 960×600 raycaster | — | [results](benchmarks/last-drop/results.md) |
 | **formula-cplus** | **257–300 fps** (3.89–3.33 ms/frame); 20-car physics **6.00M car-steps/s** | — | [results](benchmarks/formula-cplus/results.md) |
 
