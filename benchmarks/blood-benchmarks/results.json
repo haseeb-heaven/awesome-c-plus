@@ -11,16 +11,14 @@
       "name": "clbg/nbody",
       "group": "clbg-kernels",
       "notes": "N=5000000",
-      "reps": 5,
+      "reps": 3,
       "wall_ms": [
-        559.03,
-        430.31,
-        541.69,
-        383.84,
-        391.66
+        416.78,
+        469.97,
+        406.76
       ],
-      "median_ms": 430.31,
-      "min_ms": 383.84,
+      "median_ms": 416.78,
+      "min_ms": 406.76,
       "peak_rss_mib": 11.64,
       "parity": "PASS"
     },
@@ -28,16 +26,14 @@
       "name": "clbg/spectral-norm",
       "group": "clbg-kernels",
       "notes": "N=2500",
-      "reps": 5,
+      "reps": 3,
       "wall_ms": [
-        368.62,
-        365.85,
-        392.64,
-        366.89,
-        374.67
+        395.1,
+        399.06,
+        417.67
       ],
-      "median_ms": 368.62,
-      "min_ms": 365.85,
+      "median_ms": 399.06,
+      "min_ms": 395.1,
       "peak_rss_mib": 11.72,
       "parity": "PASS"
     },
@@ -45,16 +41,14 @@
       "name": "clbg/fannkuch-redux",
       "group": "clbg-kernels",
       "notes": "N=10",
-      "reps": 5,
+      "reps": 3,
       "wall_ms": [
-        852.06,
-        706.61,
-        714.44,
-        666.42,
-        667.02
+        716.82,
+        667.36,
+        621.41
       ],
-      "median_ms": 706.61,
-      "min_ms": 666.42,
+      "median_ms": 667.36,
+      "min_ms": 621.41,
       "peak_rss_mib": 11.67,
       "parity": "PASS"
     },
@@ -62,16 +56,14 @@
       "name": "clbg/mandelbrot",
       "group": "clbg-kernels",
       "notes": "N=4000",
-      "reps": 5,
+      "reps": 3,
       "wall_ms": [
-        1018.86,
-        1005.63,
-        1006.75,
-        1055.08,
-        1079.21
+        1021.21,
+        1091.5,
+        1231.17
       ],
-      "median_ms": 1018.86,
-      "min_ms": 1005.63,
+      "median_ms": 1091.5,
+      "min_ms": 1021.21,
       "peak_rss_mib": 13.66,
       "parity": "PASS"
     },
@@ -79,33 +71,29 @@
       "name": "clbg/binary-trees",
       "group": "clbg-kernels",
       "notes": "N=16",
-      "reps": 5,
+      "reps": 3,
       "wall_ms": [
-        6585.49,
-        6650.27,
-        9392.6,
-        11256.96,
-        9007.9
+        6882.88,
+        6569.5,
+        5634.54
       ],
-      "median_ms": 9007.9,
-      "min_ms": 6585.49,
-      "peak_rss_mib": 49.89,
+      "median_ms": 6569.5,
+      "min_ms": 5634.54,
+      "peak_rss_mib": 49.66,
       "parity": "PASS"
     },
     {
       "name": "smhasher3-hash/16b",
       "group": "smhasher3-hash",
       "notes": "bench 16 40000000",
-      "reps": 5,
+      "reps": 3,
       "wall_ms": [
-        486.52,
-        280.78,
-        335.26,
-        287.39,
-        293.76
+        279.66,
+        265.54,
+        280.5
       ],
-      "median_ms": 293.76,
-      "min_ms": 280.78,
+      "median_ms": 279.66,
+      "min_ms": 265.54,
       "peak_rss_mib": 11.69,
       "parity": "PASS"
     },
@@ -113,16 +101,14 @@
       "name": "smhasher3-hash/64b",
       "group": "smhasher3-hash",
       "notes": "bench 64 20000000",
-      "reps": 5,
+      "reps": 3,
       "wall_ms": [
-        367.81,
-        524.41,
-        415.13,
-        358.42,
-        254.76
+        226.94,
+        255.31,
+        238.57
       ],
-      "median_ms": 367.81,
-      "min_ms": 254.76,
+      "median_ms": 238.57,
+      "min_ms": 226.94,
       "peak_rss_mib": 11.69,
       "parity": "PASS"
     },
@@ -130,16 +116,14 @@
       "name": "smhasher3-hash/256b",
       "group": "smhasher3-hash",
       "notes": "bench 256 15000000",
-      "reps": 5,
+      "reps": 3,
       "wall_ms": [
-        371.37,
-        432.11,
-        518.57,
-        500.92,
-        420.69
+        320.83,
+        330.35,
+        308.51
       ],
-      "median_ms": 432.11,
-      "min_ms": 371.37,
+      "median_ms": 320.83,
+      "min_ms": 308.51,
       "peak_rss_mib": 11.69,
       "parity": "PASS"
     },
@@ -147,16 +131,14 @@
       "name": "smhasher3-hash/64mib",
       "group": "smhasher3-hash",
       "notes": "bench 67108864 128",
-      "reps": 5,
+      "reps": 3,
       "wall_ms": [
-        891.97,
-        850.39,
-        849.86,
-        737.78,
-        871.05
+        827.71,
+        641.98,
+        624.61
       ],
-      "median_ms": 850.39,
-      "min_ms": 737.78,
+      "median_ms": 641.98,
+      "min_ms": 624.61,
       "peak_rss_mib": 75.72,
       "parity": "PASS"
     },
@@ -164,33 +146,29 @@
       "name": "float-url/floats",
       "group": "float-url",
       "notes": "floats.txt 2,000,000 lines / 32,707,230 B",
-      "reps": 5,
+      "reps": 3,
       "wall_ms": [
-        503.36,
-        465.22,
-        475.6,
-        457.49,
-        524.01
+        307.15,
+        258.96,
+        267.84
       ],
-      "median_ms": 475.6,
-      "min_ms": 457.49,
-      "peak_rss_mib": 42.91,
+      "median_ms": 267.84,
+      "min_ms": 258.96,
+      "peak_rss_mib": 42.92,
       "parity": "PASS"
     },
     {
       "name": "json/dom-twitter",
       "group": "json",
       "notes": "twitter.json x80",
-      "reps": 5,
+      "reps": 3,
       "wall_ms": [
-        839.01,
-        630.88,
-        589.85,
-        662.89,
-        742.25
+        499.07,
+        578.02,
+        577.29
       ],
-      "median_ms": 662.89,
-      "min_ms": 589.85,
+      "median_ms": 577.29,
+      "min_ms": 499.07,
       "peak_rss_mib": 13.34,
       "parity": "PASS"
     },
@@ -198,16 +176,14 @@
       "name": "json/dom-citm_catalog",
       "group": "json",
       "notes": "citm_catalog.json x30",
-      "reps": 5,
+      "reps": 3,
       "wall_ms": [
-        566.16,
-        521.69,
-        413.98,
-        804.78,
-        493.81
+        371.52,
+        354.29,
+        363.86
       ],
-      "median_ms": 521.69,
-      "min_ms": 413.98,
+      "median_ms": 363.86,
+      "min_ms": 354.29,
       "peak_rss_mib": 15.09,
       "parity": "PASS"
     },
@@ -215,16 +191,14 @@
       "name": "json/dom-canada",
       "group": "json",
       "notes": "canada.json x20",
-      "reps": 5,
+      "reps": 3,
       "wall_ms": [
-        1062.16,
-        688.85,
-        664.17,
-        666.7,
-        956.78
+        568.19,
+        561.0,
+        561.62
       ],
-      "median_ms": 688.85,
-      "min_ms": 664.17,
+      "median_ms": 561.62,
+      "min_ms": 561.0,
       "peak_rss_mib": 17.77,
       "parity": "PASS"
     },
@@ -232,17 +206,450 @@
       "name": "json/dom-gsoc-2018",
       "group": "json",
       "notes": "gsoc-2018.json x20",
-      "reps": 5,
+      "reps": 3,
       "wall_ms": [
-        968.19,
-        1012.99,
-        1280.56,
-        1181.6,
-        1044.53
+        649.94,
+        722.44,
+        844.76
       ],
-      "median_ms": 1044.53,
-      "min_ms": 968.19,
+      "median_ms": 722.44,
+      "min_ms": 649.94,
       "peak_rss_mib": 18.64,
+      "parity": "PASS"
+    },
+    {
+      "name": "zlib/compress-L1",
+      "group": "zlib",
+      "notes": "Silesia-12 211.9 MB, zlib L1",
+      "reps": 3,
+      "wall_ms": [
+        841.13,
+        838.47,
+        846.45
+      ],
+      "median_ms": 841.13,
+      "min_ms": 838.47,
+      "peak_rss_mib": 278.44,
+      "parity": "PASS"
+    },
+    {
+      "name": "zlib/compress-L6",
+      "group": "zlib",
+      "notes": "Silesia-12 211.9 MB, zlib L6",
+      "reps": 3,
+      "wall_ms": [
+        1980.28,
+        2107.43,
+        1880.28
+      ],
+      "median_ms": 1980.28,
+      "min_ms": 1880.28,
+      "peak_rss_mib": 279.08,
+      "parity": "PASS"
+    },
+    {
+      "name": "zlib/compress-L9",
+      "group": "zlib",
+      "notes": "Silesia-12 211.9 MB, zlib L9",
+      "reps": 3,
+      "wall_ms": [
+        4077.82,
+        6300.06,
+        5152.19
+      ],
+      "median_ms": 5152.19,
+      "min_ms": 4077.82,
+      "peak_rss_mib": 279.06,
+      "parity": "PASS"
+    },
+    {
+      "name": "zlib/decompress",
+      "group": "zlib",
+      "notes": "Silesia-12 x3, zlib L6 dump",
+      "reps": 3,
+      "wall_ms": [
+        1021.81,
+        1503.19,
+        1178.33
+      ],
+      "median_ms": 1178.33,
+      "min_ms": 1021.81,
+      "peak_rss_mib": 342.89,
+      "parity": "PASS"
+    },
+    {
+      "name": "zstd/compress-warm",
+      "group": "zstd",
+      "notes": "Silesia-12 211.9 MB, libzstd L3",
+      "reps": 3,
+      "wall_ms": [
+        756.76,
+        1265.89,
+        999.16
+      ],
+      "median_ms": 999.16,
+      "min_ms": 756.76,
+      "peak_rss_mib": 265.23,
+      "parity": "PASS"
+    },
+    {
+      "name": "zstd/compress-stream22",
+      "group": "zstd",
+      "notes": "Silesia-12 211.9 MB, libzstd windowLog 22 L3 stream",
+      "reps": 3,
+      "wall_ms": [
+        3045.65,
+        2746.41,
+        2872.69
+      ],
+      "median_ms": 2872.69,
+      "min_ms": 2746.41,
+      "peak_rss_mib": 265.23,
+      "parity": "PASS"
+    },
+    {
+      "name": "zstd/decompress-warm",
+      "group": "zstd",
+      "notes": "Silesia-12 x3, libzstd L3 dump",
+      "reps": 3,
+      "wall_ms": [
+        1286.16,
+        1250.91,
+        1147.69
+      ],
+      "median_ms": 1250.91,
+      "min_ms": 1147.69,
+      "peak_rss_mib": 327.45,
+      "parity": "PASS"
+    },
+    {
+      "name": "lz4/block-compress",
+      "group": "lz4",
+      "notes": "Silesia-12 x3, LZ4 block",
+      "reps": 3,
+      "wall_ms": [
+        1288.24,
+        1294.2,
+        1343.03
+      ],
+      "median_ms": 1294.2,
+      "min_ms": 1288.24,
+      "peak_rss_mib": 263.42,
+      "parity": "PASS"
+    },
+    {
+      "name": "lz4/block-decompress",
+      "group": "lz4",
+      "notes": "Silesia-12 x10, LZ4 block dump",
+      "reps": 3,
+      "wall_ms": [
+        2013.19,
+        1103.83,
+        1106.04
+      ],
+      "median_ms": 1106.04,
+      "min_ms": 1103.83,
+      "peak_rss_mib": 358.98,
+      "parity": "PASS"
+    },
+    {
+      "name": "lz4/frame-compress",
+      "group": "lz4",
+      "notes": "Silesia-12 x2, LZ4 frame",
+      "reps": 3,
+      "wall_ms": [
+        979.72,
+        1351.32,
+        1335.45
+      ],
+      "median_ms": 1335.45,
+      "min_ms": 979.72,
+      "peak_rss_mib": 263.17,
+      "parity": "PASS"
+    },
+    {
+      "name": "lz4/frame-decompress",
+      "group": "lz4",
+      "notes": "Silesia-12 x5, LZ4 frame dump",
+      "reps": 3,
+      "wall_ms": [
+        1121.22,
+        1015.7,
+        1219.99
+      ],
+      "median_ms": 1121.22,
+      "min_ms": 1015.7,
+      "peak_rss_mib": 363.14,
+      "parity": "PASS"
+    },
+    {
+      "name": "brotli/decode-reuse-q1",
+      "group": "brotli",
+      "notes": "Silesia-12 q1 x2, reuse buffer",
+      "reps": 3,
+      "wall_ms": [
+        3239.3,
+        3145.56,
+        3265.72
+      ],
+      "median_ms": 3239.3,
+      "min_ms": 3145.56,
+      "peak_rss_mib": 204.31,
+      "parity": "PASS"
+    },
+    {
+      "name": "brotli/decode-reuse-q6",
+      "group": "brotli",
+      "notes": "Silesia-12 q6 x2, reuse buffer",
+      "reps": 3,
+      "wall_ms": [
+        3935.07,
+        3790.77,
+        3067.73
+      ],
+      "median_ms": 3790.77,
+      "min_ms": 3067.73,
+      "peak_rss_mib": 202.58,
+      "parity": "PASS"
+    },
+    {
+      "name": "brotli/decode-fresh-q6",
+      "group": "brotli",
+      "notes": "Silesia-12 q6 x2, fresh buffer",
+      "reps": 3,
+      "wall_ms": [
+        2196.44,
+        1840.88,
+        2128.23
+      ],
+      "median_ms": 2128.23,
+      "min_ms": 1840.88,
+      "peak_rss_mib": 214.05,
+      "parity": "PASS"
+    },
+    {
+      "name": "markdown/real-docs-cm",
+      "group": "markdown",
+      "notes": "real_docs.md commonmark",
+      "reps": 3,
+      "wall_ms": [
+        92.87,
+        52.96,
+        57.95
+      ],
+      "median_ms": 57.95,
+      "min_ms": 52.96,
+      "peak_rss_mib": 30.3,
+      "parity": "PASS"
+    },
+    {
+      "name": "markdown/real-docs-gfm",
+      "group": "markdown",
+      "notes": "real_docs.md gfm",
+      "reps": 3,
+      "wall_ms": [
+        57.02,
+        55.58,
+        57.36
+      ],
+      "median_ms": 57.02,
+      "min_ms": 55.58,
+      "peak_rss_mib": 30.2,
+      "parity": "PASS"
+    },
+    {
+      "name": "markdown/cm-spec-20x",
+      "group": "markdown",
+      "notes": "cm_spec_20x.md commonmark",
+      "reps": 3,
+      "wall_ms": [
+        54.35,
+        73.91,
+        64.71
+      ],
+      "median_ms": 64.71,
+      "min_ms": 54.35,
+      "peak_rss_mib": 35.0,
+      "parity": "PASS"
+    },
+    {
+      "name": "markdown/gfm-spec-16x",
+      "group": "markdown",
+      "notes": "gfm_spec_16x.md gfm",
+      "reps": 3,
+      "wall_ms": [
+        57.23,
+        63.62,
+        63.47
+      ],
+      "median_ms": 63.47,
+      "min_ms": 57.23,
+      "peak_rss_mib": 30.06,
+      "parity": "PASS"
+    },
+    {
+      "name": "yaml/k8s",
+      "group": "yaml",
+      "notes": "k8s.yaml x30",
+      "reps": 3,
+      "wall_ms": [
+        2069.73,
+        2701.61,
+        2103.15
+      ],
+      "median_ms": 2103.15,
+      "min_ms": 2069.73,
+      "peak_rss_mib": 14.31,
+      "parity": "PASS"
+    },
+    {
+      "name": "yaml/gha",
+      "group": "yaml",
+      "notes": "gha.yaml x150",
+      "reps": 3,
+      "wall_ms": [
+        1355.54,
+        1169.08,
+        1439.57
+      ],
+      "median_ms": 1355.54,
+      "min_ms": 1169.08,
+      "peak_rss_mib": 12.53,
+      "parity": "PASS"
+    },
+    {
+      "name": "yaml/flow",
+      "group": "yaml",
+      "notes": "flow.yaml x30",
+      "reps": 3,
+      "wall_ms": [
+        1870.11,
+        1637.18,
+        1381.18
+      ],
+      "median_ms": 1637.18,
+      "min_ms": 1381.18,
+      "peak_rss_mib": 13.59,
+      "parity": "PASS"
+    },
+    {
+      "name": "regex/literal-sherlock",
+      "group": "regex",
+      "notes": "en-sampled.txt x1000",
+      "reps": 3,
+      "wall_ms": [
+        59.85,
+        59.31,
+        59.54
+      ],
+      "median_ms": 59.54,
+      "min_ms": 59.31,
+      "peak_rss_mib": 12.95,
+      "parity": "PASS"
+    },
+    {
+      "name": "regex/alt7-names",
+      "group": "regex",
+      "notes": "en-sampled.txt x300",
+      "reps": 3,
+      "wall_ms": [
+        288.07,
+        276.43,
+        291.02
+      ],
+      "median_ms": 288.07,
+      "min_ms": 276.43,
+      "peak_rss_mib": 12.95,
+      "parity": "PASS"
+    },
+    {
+      "name": "regex/ci-sherlock",
+      "group": "regex",
+      "notes": "en-sampled.txt x200",
+      "reps": 3,
+      "wall_ms": [
+        205.35,
+        208.42,
+        226.52
+      ],
+      "median_ms": 208.42,
+      "min_ms": 205.35,
+      "peak_rss_mib": 13.0,
+      "parity": "PASS"
+    },
+    {
+      "name": "regex/word-ing",
+      "group": "regex",
+      "notes": "en-sampled.txt x40",
+      "reps": 3,
+      "wall_ms": [
+        219.03,
+        179.24,
+        184.45
+      ],
+      "median_ms": 184.45,
+      "min_ms": 179.24,
+      "peak_rss_mib": 13.02,
+      "parity": "PASS"
+    },
+    {
+      "name": "regex/email-src",
+      "group": "regex",
+      "notes": "rust-src-tools.txt x10",
+      "reps": 3,
+      "wall_ms": [
+        281.26,
+        277.44,
+        283.53
+      ],
+      "median_ms": 281.26,
+      "min_ms": 277.44,
+      "peak_rss_mib": 19.23,
+      "parity": "PASS"
+    },
+    {
+      "name": "regex/date-iso",
+      "group": "regex",
+      "notes": "rust-src-tools.txt x25",
+      "reps": 3,
+      "wall_ms": [
+        38.0,
+        37.81,
+        40.82
+      ],
+      "median_ms": 38.0,
+      "min_ms": 37.81,
+      "peak_rss_mib": 19.19,
+      "parity": "PASS"
+    },
+    {
+      "name": "regex/bounded-dot",
+      "group": "regex",
+      "notes": "en-sampled.txt x250",
+      "reps": 3,
+      "wall_ms": [
+        27.68,
+        28.92,
+        26.49
+      ],
+      "median_ms": 27.68,
+      "min_ms": 26.49,
+      "peak_rss_mib": 12.97,
+      "parity": "PASS"
+    },
+    {
+      "name": "regex/quoted-str",
+      "group": "regex",
+      "notes": "rust-src-tools.txt x15",
+      "reps": 3,
+      "wall_ms": [
+        51.42,
+        50.78,
+        41.84
+      ],
+      "median_ms": 50.78,
+      "min_ms": 41.84,
+      "peak_rss_mib": 19.22,
       "parity": "PASS"
     }
   ]
