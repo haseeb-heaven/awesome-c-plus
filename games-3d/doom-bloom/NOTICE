@@ -1,0 +1,16 @@
+This directory contains a Modern C+ port of BLOOM, a DOOM engine originally
+written from scratch in Blood:
+
+    https://github.com/R44VC0RP/bloom
+    Copyright (c) R44VC0RP and BLOOM contributors
+    Licensed under the GNU General Public License, version 2.0 (GPL-2.0).
+
+BLOOM and this port implement the shareware episode of DOOM. DOOM and the
+contents of doom1.wad belong to id Software. This port is not affiliated with
+or endorsed by id Software or by the BLOOM authors.
+
+The port preserves the original engine's behaviour and tables, translated
+from Blood into Modern C+ source files (app/doom/doom_engine.cp,
+app/doom/doom_engine.h). The SDL3 host (app/doom/doom.cp) is new code for this
+repository and is likewise distributed under GPL-2.0. See LICENSE for the
+full license text.
