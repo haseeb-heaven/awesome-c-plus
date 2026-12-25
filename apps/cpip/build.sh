@@ -16,7 +16,7 @@ if [ -z "$CPLUS" ]; then
 fi
 
 mkdir -p bin
-"$CPLUS" build src/cpip.cp --release -o bin/cpip
+"$CPLUS" build src/cpip.cp --release --sanitize=none -o bin/cpip
 echo "built bin/cpip"
 
 mkdir -p dist

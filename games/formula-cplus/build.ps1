@@ -8,5 +8,5 @@ if (-not $cplus) { $cplus = (Get-Command "c+" -ErrorAction SilentlyContinue).Sou
 if (-not $cplus) { throw "C+ compiler not found. Install the C+ SDK and add c+.exe to PATH or set CPLUS_BIN." }
 if (-not $env:SDL3_DIR) { throw "SDL3_DIR not set. Download SDL3-devel for VC and point SDL3_DIR at it." }
 New-Item -ItemType Directory -Force -Path "$dir\bin" | Out-Null
-& $cplus build "$dir\src\main.cp" --release --no-werror -I"$env:SDL3_DIR\include" -o "$dir\bin\formula-cplus.exe" -- "$env:SDL3_DIR\lib\x64\SDL3.lib"
+& $cplus build "$dir\src\main.cp" --release --sanitize=none --no-werror -I"$env:SDL3_DIR\include" -o "$dir\bin\formula-cplus.exe" -- "$env:SDL3_DIR\lib\x64\SDL3.lib"
 Write-Host "built $dir\bin\formula-cplus.exe"

@@ -14,6 +14,6 @@ $CPlus = if ($env:CPLUS) { $env:CPLUS } else { "c+" }
 New-Item -ItemType Directory -Force -Path (Join-Path $Here "bin") | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $Root "dist\mu") | Out-Null
 
-& $CPlus build (Join-Path $Here "src\main.cp") --release -o (Join-Path $Here "bin\mu.exe")
+& $CPlus build (Join-Path $Here "src\main.cp") --release --sanitize=none -o (Join-Path $Here "bin\mu.exe")
 if ($LASTEXITCODE -ne 0) { throw "c+ build failed with exit code $LASTEXITCODE" }
 Write-Host "built $(Join-Path $Here 'bin\mu.exe')"

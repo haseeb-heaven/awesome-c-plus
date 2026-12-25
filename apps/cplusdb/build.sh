@@ -7,5 +7,5 @@ if ! command -v c+ >/dev/null 2>&1; then
 fi
 command -v c+ >/dev/null 2>&1 || { echo "error: c+ compiler not found (see README: toolchain)" >&2; exit 1; }
 mkdir -p bin
-c+ build src/cplusdb.cp --release -o bin/cplusdb
+c+ build src/cplusdb.cp --release --sanitize=none -o bin/cplusdb
 echo "built bin/cplusdb"

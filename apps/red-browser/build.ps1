@@ -9,6 +9,6 @@
 #   c+ build src\main.cp --release -o bin\red-browser.exe
 #
 # Build on macOS (./build.sh) for the full browser.
-Write-Host "red-browser builds on Windows with SDL3: c+ build src\main.cp --release -I<SDL3 include> -o bin\red-browser.exe -- -lSDL3"
-Write-Host "Headless CLI can be built with: c+ build src\main.cp --release -o bin\red-browser.exe"
+Write-Host "red-browser builds on Windows with SDL3: c+ build src\main.cp --release --sanitize=none -I<SDL3 include> -o bin\red-browser.exe -- -lSDL3"
+Write-Host "Headless CLI can be built with: c+ build src\main.cp --release --sanitize=none -o bin\red-browser.exe"
 exit 0

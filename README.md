@@ -42,6 +42,13 @@ a `.tar.gz` stores the Unix mode, so extracting it gives a ready-to-run file.
 
 ### How to run a release binary
 
+GitHub and browser downloads strip the executable bit, so a raw binary lands as
+`-rw-r--r--`. Make it executable and run it in one line:
+
+```sh
+chmod +x ./name-macos-arm64 && ./name-macos-arm64
+```
+
 ```sh
 # 1. download the archive (or grab the binary from <group>/<project>/dist/ in a checkout)
 gh release download v1.0.0 -R haseeb-heaven/awesome-c-plus -p 'uq-macos-arm64.tar.gz'
@@ -60,10 +67,24 @@ xattr -d com.apple.quarantine uq-macos-arm64 2>/dev/null || true
 ./uq-macos-arm64 --help
 ```
 
-Every binary in `<group>/<project>/dist/` is the same build that ships in the release.
-The GUI apps (`smoo`, `red-browser`, `macos-launcher`, `theos-reader`,
-`sewing-pattern`) and games open a native macOS window; the other projects are
-CLI tools — `--help` lists their commands.
+The CLI tools and demos are self-contained and link only the system library
+(`/usr/lib/libSystem.B.dylib`). The windowed desktop apps (`smoo`, `red-browser`,
+`macos-launcher`, `theos-reader`, `sewing-pattern`) and games (`last-drop`,
+`formula-cplus`) use the system SDL3 shared library, so install it once with
+Homebrew before running them:
+
+```sh
+brew install sdl3
+```
+
+Release binaries are built with `--release --sanitize=none`: the C+ compiler's
+own runtime safety checks stay enabled, while the dynamic UBSan dylib
+(`libclang_rt.ubsan_osx_dynamic.dylib`) is dropped so they run on machines
+without Homebrew LLVM. `macos-computer-use` links only macOS system frameworks.
+Every binary in `<group>/<project>/dist/` is the same build that ships in the
+release. The GUI apps and games open a native macOS window; the other projects
+are CLI tools — `--help` lists their commands, and the windowed binaries also
+accept `--selftest` to run headless.
 
 ## Why C+
 

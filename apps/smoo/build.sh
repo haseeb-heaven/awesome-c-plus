@@ -11,7 +11,7 @@ CPLUS="${CPLUS:-c+}"
 
 mkdir -p "$HERE/bin"
 
-"$CPLUS" build "$HERE/src/smoo_core.cp" --release \
+"$CPLUS" build "$HERE/src/smoo_core.cp" --release --sanitize=none \
   -I"$SDK" -I/opt/homebrew/include -o "$HERE/bin/smoo" -- \
   -L/opt/homebrew/lib -Wl,-rpath,/opt/homebrew/lib -lSDL3 -Wno-unused-command-line-argument
 

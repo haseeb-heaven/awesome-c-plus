@@ -72,6 +72,26 @@ Tools needed on any platform: `bash`, `clang` (macOS ships it; Linux
 python3 -m pip install --user pytest
 ```
 
+## Running downloaded release binaries (macOS)
+
+GitHub strips the executable bit on download, so raw binaries arrive as
+`-rw-r--r--`. Run them with:
+
+```sh
+chmod +x ./name-macos-arm64 && ./name-macos-arm64
+```
+
+Release builds pass `--release --sanitize=none` to `c+` so they link only the
+system library (`/usr/lib/libSystem.B.dylib`) plus, for windowed apps and games,
+SDL3. The C+ compiler's own `--release` runtime safety checks stay enabled; only
+the dynamic UBSan dylib (`libclang_rt.ubsan_osx_dynamic.dylib`) is dropped so the
+binary runs on machines without a matching Clang runtime. Install SDL3 first for
+the windowed apps and games:
+
+```sh
+brew install sdl3
+```
+
 ## 2. Build one project
 
 ```sh

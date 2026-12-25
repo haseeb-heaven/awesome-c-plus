@@ -16,7 +16,7 @@ if [ -z "$CPLUS" ]; then
 fi
 
 mkdir -p bin
-"$CPLUS" build src/catatui.cp --release -o bin/catatui
+"$CPLUS" build src/catatui.cp --release --sanitize=none -o bin/catatui
 echo "built bin/catatui"
 
 # Keep the release binary in dist/ as well (macOS arm64 host).

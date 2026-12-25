@@ -7,5 +7,5 @@ if ! command -v c+ >/dev/null 2>&1; then
 fi
 command -v c+ >/dev/null 2>&1 || { echo "error: c+ compiler not found (see README: toolchain)" >&2; exit 1; }
 mkdir -p bin
-c+ build src/rivet_actors.cp --release -o bin/rivet-actors
+c+ build src/rivet_actors.cp --release --sanitize=none -o bin/rivet-actors
 echo "built bin/rivet-actors"

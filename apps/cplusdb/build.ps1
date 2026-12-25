@@ -13,6 +13,6 @@ if (-not (Get-Command c+ -ErrorAction SilentlyContinue)) {
     exit 1
 }
 New-Item -ItemType Directory -Force -Path bin | Out-Null
-& c+ build src/cplusdb.cp --release -o bin/cplusdb.exe
+& c+ build src/cplusdb.cp --release --sanitize=none -o bin/cplusdb.exe
 if ($LASTEXITCODE -ne 0) { Write-Error "build failed"; exit $LASTEXITCODE }
 Write-Host "built bin/cplusdb.exe"

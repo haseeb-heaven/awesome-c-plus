@@ -9,6 +9,6 @@
 #
 # That binary supports --steps N, --bench, --export-svg, --export-json and
 # --selftest. Run build.sh on macOS for the full interactive app.
-Write-Host "sewing-pattern builds on Windows with SDL3: c+ build src\cloth_core.cp --release -I<SDL3 include> -o bin\sewing-pattern.exe -- -lSDL3"
+Write-Host "sewing-pattern builds on Windows with SDL3: c+ build src\cloth_core.cp --release --sanitize=none -I<SDL3 include> -o bin\sewing-pattern.exe -- -lSDL3"
 
 exit 0

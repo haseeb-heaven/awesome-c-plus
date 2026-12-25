@@ -32,5 +32,5 @@ case "$(uname -s)" in
   Linux) EXTRA_LIBS="-lpthread -ldl -lm" ;;
 esac
 # shellcheck disable=SC2086
-"$CPLUS" build "$DIR/src/main.cp" --release --no-werror $SDL_CFLAGS -I"$MINIAUDIO" -o "$DIR/bin/last-drop" -- "$DIR/build/miniaudio.o" $SDL_LIBS $EXTRA_LIBS -lm
+"$CPLUS" build "$DIR/src/main.cp" --release --sanitize=none --no-werror $SDL_CFLAGS -I"$MINIAUDIO" -o "$DIR/bin/last-drop" -- "$DIR/build/miniaudio.o" $SDL_LIBS $EXTRA_LIBS -lm
 echo "built $DIR/bin/last-drop"

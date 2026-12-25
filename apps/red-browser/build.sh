@@ -11,7 +11,7 @@ CPLUS="${CPLUS:-c+}"
 
 mkdir -p "$HERE/bin"
 
-"$CPLUS" build "$HERE/src/main.cp" --release \
+"$CPLUS" build "$HERE/src/main.cp" --release --sanitize=none \
   -I"$SDK" -I/opt/homebrew/include -o "$HERE/bin/red-browser" -- \
   -L/opt/homebrew/lib -Wl,-rpath,/opt/homebrew/lib -lSDL3 -Wno-unused-command-line-argument
 

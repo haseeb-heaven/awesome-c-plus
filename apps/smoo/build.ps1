@@ -9,5 +9,5 @@
 #
 # The binary supports the full windowed editor as well as `smoo --selftest`
 # and `smoo --version`.
-Write-Host "Build smoo on Windows with SDL3: c+ build src/smoo_core.cp --release -I<SDL3 include> -o bin\smoo.exe -- -lSDL3"
+Write-Host "Build smoo on Windows with SDL3: c+ build src/smoo_core.cp --release --sanitize=none -I<SDL3 include> -o bin\smoo.exe -- -lSDL3"
 exit 0

@@ -19,6 +19,6 @@ if (-not (Get-Command $CPlus -ErrorAction SilentlyContinue)) {
 }
 
 New-Item -ItemType Directory -Force -Path bin | Out-Null
-& $CPlus build src/uq.cp --release -o bin/uq.exe
+& $CPlus build src/uq.cp --release --sanitize=none -o bin/uq.exe
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Write-Host "built bin/uq.exe"

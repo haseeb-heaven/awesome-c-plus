@@ -20,7 +20,7 @@ if [ -z "${CPLUS:-}" ]; then
 fi
 
 mkdir -p "$HERE/bin" "$HERE/dist"
-"$CPLUS" build "$HERE/src/main.cp" --release -o "$HERE/bin/mu"
+"$CPLUS" build "$HERE/src/main.cp" --release --sanitize=none -o "$HERE/bin/mu"
 
 case "$(uname -s)-$(uname -m)" in
     Darwin-arm64)  cp "$HERE/bin/mu" "$HERE/dist/mu-macos-arm64" ;;
