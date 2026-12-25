@@ -1,0 +1,491 @@
+/* macos-launcher - fuzzy hotkey launcher
+ * Prefix-indexed fuzzy matcher over a contiguous pool of app names.
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+#include <strings.h>
+#include <dirent.h>
+#include <ctype.h>
+#include <sys/stat.h>
+#include <pwd.h>
+#include <time.h>
+
+#define LCH_MAX_APPS 4096
+#define LCH_POOL_BYTES (1u << 19)
+#define LCH_MAX_QUERY 128
+
+typedef struct {
+    uint32_t name_off;
+    uint32_t path_off;
+    uint16_t idx;      /* index of bucket order entry */
+} LchApp;
+
+typedef struct {
+    char *pool;
+    uint32_t pool_used;
+    uint32_t pool_cap;
+    LchApp apps[LCH_MAX_APPS];
+    int napps;
+    uint16_t order[LCH_MAX_APPS * 6];
+    uint16_t sorted[LCH_MAX_APPS];
+    int bucket_start[27];
+    int bucket_end[27];
+} LchIndex;
+
+typedef struct {
+    int score;
+    const char *name;
+    const char *path;
+} LchHit;
+
+static LchIndex g_index;
+static int g_index_ready = 0;
+
+static int lch_bucket_of(char c) {
+    c = (char)tolower((unsigned char)c);
+    if (c >= 'a' && c <= 'z') return c - 'a';
+    return 26;
+}
+
+static char *lch_pool_dup(LchIndex *idx, const char *s) {
+    size_t n = strlen(s) + 1;
+    if (idx->pool_used + n > idx->pool_cap) return NULL;
+    char *dst = idx->pool + idx->pool_used;
+    memcpy(dst, s, n);
+    idx->pool_used += (uint32_t)n;
+    return dst;
+}
+
+static const char *lch_name(const LchIndex *idx, int i) {
+    return idx->pool + idx->apps[i].name_off;
+}
+
+static const char *lch_path(const LchIndex *idx, int i) {
+    return idx->pool + idx->apps[i].path_off;
+}
+
+static int lch_name_exists(const LchIndex *idx, const char *name) {
+    for (int i = 0; i < idx->napps; i++) {
+        if (strcasecmp(lch_name(idx, i), name) == 0) return 1;
+    }
+    return 0;
+}
+
+static int lch_add(LchIndex *idx, const char *name, const char *path) {
+    if (idx->napps >= LCH_MAX_APPS) return 0;
+    if (lch_name_exists(idx, name)) return 0;
+    char *n = lch_pool_dup(idx, name);
+    if (n == NULL) return 0;
+    char *p = lch_pool_dup(idx, path);
+    if (p == NULL) return 0;
+    int i = idx->napps;
+    idx->apps[i].name_off = (uint32_t)(n - idx->pool);
+    idx->apps[i].path_off = (uint32_t)(p - idx->pool);
+    idx->napps++;
+    return 1;
+}
+
+static int lch_cmp_names(const LchIndex *idx, int a, int b) {
+    const char *na = lch_name(idx, a);
+    const char *nb = lch_name(idx, b);
+    int c = lch_bucket_of(na[0]) - lch_bucket_of(nb[0]);
+    if (c != 0) return c;
+    return strcasecmp(na, nb);
+}
+
+/* Build the prefix index. Every app is sorted by name, then registered in
+ * each first-character bucket of every word in its name ("Google Chrome"
+ * lands in both the G and C buckets), so a query starting with any word
+ * prefix finds it without scanning the whole pool. */
+static int lch_has_word_initial(const char *name, int bucket) {
+    for (size_t i = 0; name[i] != '\0'; i++) {
+        int at_word = (i == 0 || name[i - 1] == ' ' || name[i - 1] == '-' || name[i - 1] == '_');
+        if (!at_word) continue;
+        if (lch_bucket_of(name[i]) == bucket) return 1;
+    }
+    return 0;
+}
+
+static void lch_build_index(LchIndex *idx) {
+    for (int i = 0; i < idx->napps; i++) idx->sorted[i] = (uint16_t)i;
+    for (int si = 1; si < idx->napps; si++) {
+        uint16_t key = idx->sorted[si];
+        int j = si - 1;
+        while (j >= 0 && lch_cmp_names(idx, (int)idx->sorted[j], (int)key) > 0) {
+            idx->sorted[j + 1] = idx->sorted[j];
+            j--;
+        }
+        idx->sorted[j + 1] = key;
+    }
+    int pos = 0;
+    for (int bb = 0; bb < 27; bb++) {
+        idx->bucket_start[bb] = pos;
+        for (int k = 0; k < idx->napps; k++) {
+            int ai = (int)idx->sorted[k];
+            if (lch_has_word_initial(lch_name(idx, ai), bb)) {
+                if (pos < LCH_MAX_APPS * 6) idx->order[pos++] = (uint16_t)ai;
+            }
+        }
+        idx->bucket_end[bb] = pos;
+    }
+}
+
+static int lch_index_dir(LchIndex *idx, const char *dir, const char *suffix) {
+    DIR *d = opendir(dir);
+    if (d == NULL) return 0;
+    struct dirent *e;
+    int added = 0;
+    while ((e = readdir(d)) != NULL) {
+        const char *n = e->d_name;
+        if (n[0] == '.') continue;
+        size_t nl = strlen(n);
+        size_t sl = strlen(suffix);
+        if (nl <= sl) continue;
+        if (strcasecmp(n + nl - sl, suffix) != 0) continue;
+        char full[1024];
+        if (snprintf(full, sizeof(full), "%s/%s", dir, n) >= (int)sizeof(full)) continue;
+        char name[512];
+        size_t take = nl - sl;
+        if (take >= sizeof(name)) take = sizeof(name) - 1;
+        memcpy(name, n, take);
+        name[take] = '\0';
+        if (lch_add(idx, name, full)) added++;
+    }
+    closedir(d);
+    return added;
+}
+
+static void launcher_init(void) {
+    if (g_index_ready) return;
+    memset(&g_index, 0, sizeof(g_index));
+    g_index.pool = (char *)malloc(LCH_POOL_BYTES);
+    g_index.pool_cap = LCH_POOL_BYTES;
+    if (g_index.pool == NULL) {
+        g_index.pool_cap = 0;
+        g_index_ready = 1;
+        return;
+    }
+    lch_index_dir(&g_index, "/Applications", ".app");
+    lch_index_dir(&g_index, "/Applications/Utilities", ".app");
+    lch_index_dir(&g_index, "/System/Applications", ".app");
+    lch_index_dir(&g_index, "/System/Applications/Utilities", ".app");
+    const char *home = getenv("HOME");
+    if (home != NULL) {
+        char userapps[1024];
+        snprintf(userapps, sizeof(userapps), "%s/Applications", home);
+        lch_index_dir(&g_index, userapps, ".app");
+    }
+    lch_build_index(&g_index);
+    g_index_ready = 1;
+}
+
+/* Fuzzy score of a query against an app name. Higher is better, -1 = no match. */
+static int lch_score(const char *name, const char *query) {
+    if (query == NULL || query[0] == '\0') return 0;
+    size_t ql = strlen(query);
+    size_t nl = strlen(name);
+    if (ql > nl) return -1;
+    if (strcasecmp(name, query) == 0) return 1000;
+    if (strncasecmp(name, query, ql) == 0) {
+        int score = 800 - (int)(nl - ql);
+        if (ql == nl || name[ql] == ' ' || name[ql] == '-' || name[ql] == '_') score += 50;
+        return score;
+    }
+    /* word-boundary prefix match */
+    for (size_t wsi = 1; wsi < nl; wsi++) {
+        if ((name[wsi - 1] == ' ' || name[wsi - 1] == '-' || name[wsi - 1] == '_') &&
+            strncasecmp(name + wsi, query, ql) == 0) {
+            int score = 650 - (int)wsi * 2 - (int)(nl - ql);
+            if (score < 1) score = 1;
+            return score;
+        }
+    }
+    /* substring match */
+    for (size_t ssi = 0; ssi + ql <= nl; ssi++) {
+        if (strncasecmp(name + ssi, query, ql) == 0) {
+            int score = 500 - (int)ssi * 3 - (int)(nl - ql);
+            if (score < 1) score = 1;
+            return score;
+        }
+    }
+    /* subsequence match with boundary bonus and gap penalty */
+    size_t qi = 0;
+    int score = 300;
+    size_t prev = 0;
+    int matched_first = -1;
+    for (size_t i = 0; i < nl && qi < ql; i++) {
+        if (tolower((unsigned char)name[i]) == tolower((unsigned char)query[qi])) {
+            int boundary = (i == 0 || name[i - 1] == ' ' || name[i - 1] == '-' || name[i - 1] == '_');
+            if (boundary) score += 12;
+            else if (qi > 0 && i == prev + 1) score += 6;
+            if (qi > 0 && i > prev + 1) score -= (int)(i - prev - 1) * 3;
+            if (matched_first < 0) {
+                matched_first = (int)i;
+                score -= (int)i * 2;
+            }
+            prev = i;
+            qi++;
+        }
+    }
+    if (qi < ql) return -1;
+    score -= (int)(nl - ql);
+    if (score < 1) score = 1;
+    return score;
+}
+
+typedef struct {
+    int score;
+    int app_index;
+} LchCandidate;
+
+static int lch_cmp_candidate(const LchIndex *idx, const LchCandidate *a, const LchCandidate *b) {
+    if (a->score != b->score) return b->score - a->score;
+    const char *na = lch_name(idx, a->app_index);
+    const char *nb = lch_name(idx, b->app_index);
+    size_t la = strlen(na), lb = strlen(nb);
+    if (la != lb) return (int)la - (int)lb;
+    return strcasecmp(na, nb);
+}
+
+/* Query the prefix-indexed matcher. Fills out[] and returns the number of hits. */
+static int lch_query(const LchIndex *idx, const char *query, int limit, LchHit *out) {
+    if (limit <= 0 || out == NULL) return 0;
+    if (query == NULL) query = "";
+    LchCandidate cands[LCH_MAX_APPS];
+    int nc = 0;
+    if (query[0] == '\0') {
+        for (int k = 0; k < idx->napps; k++) {
+            int ai = (int)idx->sorted[k];
+            cands[nc].score = 0;
+            cands[nc].app_index = ai;
+            nc++;
+        }
+    } else {
+        int b = lch_bucket_of(query[0]);
+        int b0 = idx->bucket_start[b];
+        int b1 = idx->bucket_end[b];
+        for (int k = b0; k < b1; k++) {
+            int ai = (int)idx->order[k];
+            int sc = lch_score(lch_name(idx, ai), query);
+            if (sc < 0) continue;
+            cands[nc].score = sc;
+            cands[nc].app_index = ai;
+            nc++;
+        }
+    }
+    /* insertion sort candidates (top matches first) */
+    for (int qi = 1; qi < nc; qi++) {
+        LchCandidate key = cands[qi];
+        int j = qi - 1;
+        while (j >= 0 && lch_cmp_candidate(idx, &cands[j], &key) > 0) {
+            cands[j + 1] = cands[j];
+            j--;
+        }
+        cands[j + 1] = key;
+    }
+    int n = nc < limit ? nc : limit;
+    for (int oi = 0; oi < n; oi++) {
+        out[oi].score = cands[oi].score;
+        out[oi].name = lch_name(idx, cands[oi].app_index);
+        out[oi].path = lch_path(idx, cands[oi].app_index);
+    }
+    return n;
+}
+
+int launcher_query_into(const char *q, int max, LchHit *out) {
+    launcher_init();
+    return lch_query(&g_index, q, max, out);
+}
+
+int launcher_app_count(void) {
+    launcher_init();
+    return g_index.napps;
+}
+
+static int lch_selftest(void) {
+    int pass = 0, total = 0;
+    LchIndex *idx = (LchIndex *)calloc(1, sizeof(LchIndex));
+    if (idx == NULL) return 1;
+    idx->pool = (char *)malloc(LCH_POOL_BYTES);
+    idx->pool_cap = LCH_POOL_BYTES;
+    if (idx->pool == NULL) {
+        free(idx);
+        return 1;
+    }
+    lch_add(idx, "Google Chrome", "/Applications/Google Chrome.app");
+    lch_add(idx, "Chromium", "/Applications/Chromium.app");
+    lch_add(idx, "Chess", "/System/Applications/Chess.app");
+    lch_add(idx, "Character Viewer", "/System/Applications/Character Viewer.app");
+    lch_add(idx, "Chrome Canary", "/Applications/Chrome Canary.app");
+    lch_add(idx, "Calculator", "/System/Applications/Calculator.app");
+    lch_add(idx, "Finder", "/System/Applications/Finder.app");
+    lch_add(idx, "Activity Monitor", "/System/Applications/Activity Monitor.app");
+    lch_add(idx, "chat", "/Applications/chat.app");
+    lch_build_index(idx);
+
+    LchHit hits[16];
+    int n = lch_query(idx, "chr", 8, hits);
+    total++;
+    int idx_google = -1, idx_chromium = -1, idx_canary = -1, idx_chess = -1, idx_calc = -1, idx_char = -1;
+    for (int ri = 0; ri < n; ri++) {
+        if (strcmp(hits[ri].name, "Google Chrome") == 0) idx_google = ri;
+        if (strcmp(hits[ri].name, "Chromium") == 0) idx_chromium = ri;
+        if (strcmp(hits[ri].name, "Chrome Canary") == 0) idx_canary = ri;
+        if (strcmp(hits[ri].name, "Chess") == 0) idx_chess = ri;
+        if (strcmp(hits[ri].name, "Calculator") == 0) idx_calc = ri;
+        if (strcmp(hits[ri].name, "Character Viewer") == 0) idx_char = ri;
+    }
+    /* chr: prefix matches (Chrome Canary, Chromium), word-boundary prefix
+     * (Google Chrome), then pure subsequence (Character Viewer). "Chess" has
+     * no 'r' and "Calculator" has no 'h', so neither may match. */
+    if (n >= 4 && idx_google >= 0 && idx_chromium >= 0 && idx_char >= 0 && idx_chess < 0 && idx_calc < 0) pass++;
+    else printf("FAIL: chr matches n=%d google=%d chromium=%d char=%d chess=%d calc=%d\n", n, idx_google, idx_chromium, idx_char, idx_chess, idx_calc);
+
+    total++;
+    if (idx_google >= 0 && idx_canary >= 0 && idx_chromium >= 0 && idx_char >= 0 &&
+        idx_chromium < idx_canary && idx_canary < idx_google && idx_google < idx_char) pass++;
+    else printf("FAIL: chr ranking chromium=%d canary=%d google=%d char=%d\n", idx_chromium, idx_canary, idx_google, idx_char);
+
+    total++;
+    n = lch_query(idx, "ch", 16, hits);
+    if (n >= 4 && strcmp(hits[0].name, "chat") == 0) pass++;
+    else printf("FAIL: exact match should win for 'ch', top=%s\n", n > 0 ? hits[0].name : "<none>");
+
+    total++;
+    n = lch_query(idx, "chrome", 16, hits);
+    int g_pos = -1, c_pos = -1;
+    for (int ci = 0; ci < n; ci++) {
+        if (strcmp(hits[ci].name, "Google Chrome") == 0) g_pos = ci;
+        if (strcmp(hits[ci].name, "Chrome Canary") == 0) c_pos = ci;
+    }
+    if (n == 2 && c_pos == 0 && g_pos == 1) pass++;
+    else printf("FAIL: 'chrome' ranking n=%d canary=%d google=%d\n", n, c_pos, g_pos);
+
+    total++;
+    n = lch_query(idx, "zzzz", 8, hits);
+    if (n == 0) pass++;
+    else printf("FAIL: nonsense query returned %d\n", n);
+
+    total++;
+    n = lch_query(idx, "", 32, hits);
+    if (n == idx->napps) pass++;
+    else printf("FAIL: empty query returned %d of %d\n", n, idx->napps);
+
+    total++;
+    n = lch_query(idx, "am", 8, hits);
+    int am_ok = 0;
+    for (int ai = 0; ai < n; ai++) if (strcmp(hits[ai].name, "Activity Monitor") == 0) am_ok = 1;
+    if (am_ok) pass++;
+    else printf("FAIL: word-boundary 'am' did not match Activity Monitor\n");
+
+    total++;
+    int buckets_ok = idx->bucket_start[0] == 0 && idx->bucket_end[26] <= LCH_MAX_APPS * 6;
+    for (int bi = 0; bi < 27; bi++) {
+        if (idx->bucket_end[bi] < idx->bucket_start[bi]) buckets_ok = 0;
+        if (bi > 0 && idx->bucket_start[bi] != idx->bucket_end[bi - 1]) buckets_ok = 0;
+    }
+    /* "Google Chrome" must be registered in both G and C buckets */
+    if (buckets_ok && idx->bucket_end[2] - idx->bucket_start[2] >= 4 &&
+        idx->bucket_end[6] - idx->bucket_start[6] >= 1) pass++;
+    else printf("FAIL: prefix index buckets malformed\n");
+
+    printf("macos-launcher selftest: %d/%d checks, synthetic apps=%d\n", pass, total, idx->napps);
+    free(idx->pool);
+    free(idx);
+    if (pass == total) {
+        printf("SELFTEST PASS %d/%d\n", pass, total);
+        return 0;
+    }
+    printf("SELFTEST FAIL %d/%d\n", pass, total);
+    return 1;
+}
+
+extern int launcher_run_gui(const char *initial_query);
+
+int main(int argc, char **argv) {
+    const char *query = NULL;
+    int limit = 10;
+    int json = 0;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--selftest") == 0) {
+            return lch_selftest();
+        } else if (strcmp(argv[i], "--list") == 0) {
+            launcher_init();
+            for (int k = 0; k < g_index.napps; k++) {
+                int ai = (int)g_index.sorted[k];
+                printf("%s\t%s\n", lch_name(&g_index, ai), lch_path(&g_index, ai));
+            }
+            return 0;
+        } else if (strcmp(argv[i], "--bench") == 0) {
+            launcher_init();
+            LchHit bh[16];
+            const int iters = 20000;
+            struct timespec t0;
+            struct timespec t1;
+            clock_gettime(CLOCK_MONOTONIC, &t0);
+            int hitsum = 0;
+            for (int bi = 0; bi < iters; bi++) hitsum += lch_query(&g_index, "chr", 10, bh);
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+            double ns = (double)(t1.tv_sec - t0.tv_sec) * 1e9 + (double)(t1.tv_nsec - t0.tv_nsec);
+            printf("query_us_per_query=%.3f\n", ns / (double)iters / 1000.0);
+            printf("avg_hits=%.2f\n", (double)hitsum / (double)iters);
+            printf("indexed_apps=%d\n", g_index.napps);
+            return 0;
+        } else if (strcmp(argv[i], "--count") == 0) {
+            launcher_init();
+            printf("%d\n", g_index.napps);
+            return 0;
+        } else if (strcmp(argv[i], "--query") == 0 && i + 1 < argc) {
+            query = argv[i + 1];
+            i++;
+        } else if (strcmp(argv[i], "--limit") == 0 && i + 1 < argc) {
+            limit = atoi(argv[i + 1]);
+            if (limit < 1) limit = 1;
+            if (limit > 64) limit = 64;
+            i++;
+        } else if (strcmp(argv[i], "--json") == 0) {
+            json = 1;
+        } else if (strcmp(argv[i], "--version") == 0) {
+            printf("macos-launcher 1.0.0 (C+ fuzzy launcher)\n");
+            return 0;
+        } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+            printf("usage: macos-launcher                 open the launcher (Option+Space toggles it)\n");
+            printf("       macos-launcher --show [query]  open the panel with an initial query\n");
+            printf("       macos-launcher --query <q>     headless: print ranked matches\n");
+            printf("       macos-launcher --list          print indexed apps\n");
+            printf("       macos-launcher --count         print number of indexed apps\n");
+            printf("       macos-launcher --bench         in-process query latency (us/query)\n");
+            printf("       macos-launcher --selftest      headless ranking checks\n");
+            printf("       macos-launcher --version\n");
+            return 0;
+        } else if (strcmp(argv[i], "--show") == 0) {
+            const char *q = "";
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                q = argv[i + 1];
+                i++;
+            }
+            return launcher_run_gui(q);
+        }
+    }
+    if (query != NULL) {
+        launcher_init();
+        LchHit hits[64];
+        int n = lch_query(&g_index, query, limit, hits);
+        if (json) {
+            printf("[\n");
+            for (int ji = 0; ji < n; ji++) {
+                printf("  {\"score\": %d, \"name\": \"%s\", \"path\": \"%s\"}%s\n",
+                       hits[ji].score, hits[ji].name, hits[ji].path, ji + 1 < n ? "," : "");
+            }
+            printf("]\n");
+        } else {
+            for (int ti = 0; ti < n; ti++) {
+                printf("%d\t%s\t%s\n", hits[ti].score, hits[ti].name, hits[ti].path);
+            }
+        }
+        return 0;
+    }
+    return launcher_run_gui(NULL);
+}
