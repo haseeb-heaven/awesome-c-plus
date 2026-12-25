@@ -2,7 +2,7 @@
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 ![C+](https://img.shields.io/badge/C%2B-v0.3.3--alpha-6e40c9.svg)
-![Projects: 23](https://img.shields.io/badge/projects-23-brightgreen.svg)
+![Projects: 30](https://img.shields.io/badge/projects-30-brightgreen.svg)
 ![Release: v1.0.0](https://img.shields.io/badge/release-v1.0.0-blue.svg)
 ![Platform: macOS | Linux | Windows](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey.svg)
 
@@ -95,7 +95,7 @@ accept `--selftest` to run headless.
 - **Memory safety without a rewrite.** C+ adds deterministic RAII/`drop()`
   cleanup, nullability annotations and a static safety analyser on top of C, and
   still compiles through the host Clang/LLVM backend to native binaries.
-- **Built for real apps, not just demos.** These 29 projects exercise the
+- **Built for real apps, not just demos.** These 30 projects exercise the
   language across parsers, databases, servers, TUIs, native macOS apps, games
   and WebAssembly — with numbers to prove they hold up.
 - **Optional zero-heap stdlib.** When you want C++-style containers
@@ -104,7 +104,7 @@ accept `--selftest` to run headless.
 
 ## Projects
 
-29 projects — 22 under `apps/` and 7 under `games/` — all ✅ shipped, each with a
+30 projects — 23 under `apps/` and 7 under `games/` — all ✅ shipped, each with a
 release build, tests and screenshots (the four newest games ship tests through the
 WASM smoke suite in `tests/wasm/`).
 
@@ -139,6 +139,7 @@ WASM smoke suite in `tests/wasm/`).
 | games | **[maze-3d](games/maze-3d/README.md)** | First-person 16×16 raycast maze (native SDL3 + WASM canvas) | 60 fps raycast render | ✅ shipped |
 | games | **[retro-maze-3d](games/retro-maze-3d/README.md)** | GameBoy-green first-person maze with title, stamina and timer | 60 fps raycast render | ✅ shipped |
 | games | **[pacman](games/pacman/README.md)** | Faithful port of floooh/pacman.c: 28×31 maze with wall collisions, ghost house, tunnel, Blinky/Pinky/Inky/Clyde AI, frightened mode, fruit, lives and levels (native SDL3 + WASM) | Frame time / frame rate at 672×864 | ✅ shipped |
+| apps | **[cwget](apps/cwget/README.md)** | Download manager in Modern C+: segmented parallel downloads, Range resume, retries, mirrors, progress bar, queue files, SHA-256 check | Segmented scaling under a per-connection cap vs curl; queue throughput | ✅ shipped |
 
 ## Run in the browser (WASM)
 
@@ -224,6 +225,14 @@ One horizontal reel per group — each cell links to the project README. The row
 </tr>
 </table>
 
+**apps (networking)**
+
+<table>
+<tr>
+<td align="center" valign="top"><a href="apps/cwget/README.md"><img src="docs/screenshots/cwget/session.png" width="420" alt="cwget terminal session: progress bar, segmented download, resume, mirror failover, JSON result and selftest"></a><br><b>cwget</b><br><sub>download manager: segmented, resumable, mirrors</sub></td>
+</tr>
+</table>
+
 **apps (AI agents)**
 
 <table>
@@ -298,6 +307,7 @@ baseline details.
 | **doom-cplus** | **1219 tics/s** on E1M1 (0.82 ms/tic, 35× realtime at 35 Hz); 991–1957 tics/s across maps; binary 164.9 KiB | Peak RSS 23.2 MiB (proof run) / 32.8 MiB (SDL3 host) | [results](benchmarks/doom-cplus/results.md) |
 | **last-drop** | **89 fps** (11.18 ms) at 300 frames → 82 fps at 600 → **92 fps** (10.93 ms) at 1200, 960×600 software 3D renderer + blood flood mesh | — | [results](benchmarks/last-drop/results.md) |
 | **formula-cplus** | **80–134 fps** (12.5–7.5 ms/frame) for 20 cars + software 3D renderer across all 5 circuits; physics **0.03 ms/frame**; binary 441 KB, RSS 15.9 MB | — | [results](benchmarks/formula-cplus/results.md) |
+| **cwget** | 8 MiB resume **64.9 ms**; 32-file queue **219 ms**; cold start **30.5 ms**; 16 MiB loopback 191–210 ms | curl 8.13.0 (same libcurl): resume 169 ms, queue 5.43 s, start 210.8 ms; 16 MiB sequential 177.7 ms (1.18x slower) — segmented scales 1.59x/2.59x/5.30x with a per-connection cap | [results](benchmarks/cwget/results.md) |
 | **blood-benchmarks** | C+ ports of 13 anomalyco/blood-benchmarks (42 workloads): 5 CLBG kernels, rapidhash V3, float parsing, JSON DOM, zlib/zstd/lz4/brotli on Silesia-12, markdown, yaml, regex: e.g. `nbody` 417 ms, `mandelbrot` 1092 ms, JSON twitter ×80 577 ms, markdown real-docs 58 ms (median of 3, Apple M2, Safe mode) | vs Blood/C/yyjson/PCRE2/etc. receipt numbers (EPYC) and local C references; C+ is **slower on every row** (Safe-mode checks), 1.1x–23x vs C on the same Mac; see README for per-suite tables | [results](benchmarks/blood-benchmarks/README.md) |
 
 ## Build, test, benchmark
