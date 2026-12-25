@@ -10,16 +10,16 @@ Numbers are from a single run on the machine named below; re-run to refresh.
 
 | Measurement | value |
 | --- | ---: |
-| Throughput (one persistent connection) | 24,729 msg/s |
-| Per-message median latency | 29 µs |
-| Per-message p99 latency | 157 µs |
-| GET with a fresh TCP connection (median) | 70 µs |
-| CLI `rivet-actors send` incl. process startup (median) | 13.0 ms |
-| Cold start: spawn -> first RPC reply | 9.3 ms |
-| Restart with 2,025-entry log: spawn -> first RPC reply | 13.3 ms |
+| Throughput (one persistent connection) | 14,100 msg/s |
+| Per-message median latency | 48 µs |
+| Per-message p99 latency | 255 µs |
+| GET with a fresh TCP connection (median) | 73 µs |
+| CLI `rivet-actors send` incl. process startup (median) | 6.1 ms |
+| Cold start: spawn -> first RPC reply | 10.9 ms |
+| Restart with 2,025-entry log: spawn -> first RPC reply | 7.8 ms |
 | State after replay | count = 2025 |
-| 20 ms timer: ticks in ~1.0 s | 47 |
-| Baseline: Python JSON-lines server with the same per-message file append | 19,580 msg/s |
+| 20 ms timer: ticks in ~1.0 s | 46 |
+| Baseline: Python JSON-lines server with the same per-message file append | 21,271 msg/s |
 
-- C+ runtime is 1.3x the message throughput of the minimal Python server doing the same work (median latency 29 µs vs 37 µs). The Python server is a bare loop with no mailboxes, timers or scheduling; the gap is the price of the actor machinery.
+- C+ runtime reaches 0.7x the message throughput of the minimal Python server doing the same work (median latency 48 µs vs 36 µs). The Python server is a bare loop with no mailboxes, timers or scheduling; the gap is the price of the actor machinery.
 - Every message is appended to the actor's `.jsonl` log with write() before the reply is sent; the log survives process crashes (no fsync, so a power loss can drop the tail).
