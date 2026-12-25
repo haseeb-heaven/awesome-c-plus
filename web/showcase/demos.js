@@ -85,16 +85,16 @@ window.CPLUS_DEMOS = [
     "wasm": "cplusdb"
   },
   {
-    "id": "python-parser",
-    "name": "python-parser",
+    "id": "cpython",
+    "name": "cpython",
     "category": "Compilers & infra",
     "summary": "Zero-copy Python 3 lexer and parser producing JSON, S-expressions, tokens or stats.",
-    "source": "apps/python-parser",
-    "sourceUrl": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/apps/python-parser/README.md",
-    "run": "cd apps/python-parser && ./build.sh && ./bin/python-parser --stats demo.py",
+    "source": "apps/cpython",
+    "sourceUrl": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/apps/cpython/README.md",
+    "run": "cd apps/cpython && ./build.sh && ./bin/cpython --stats demo.py",
     "mode": "browser",
     "screenshot": "shots/ast-output.png",
-    "wasm": "python-parser"
+    "wasm": "cpython"
   },
   {
     "id": "rivet-actors",
@@ -169,15 +169,15 @@ window.CPLUS_DEMOS = [
     "reason": "Global hotkey and AppKit window; macOS-only desktop app."
   },
   {
-    "id": "red-browser",
-    "name": "red-browser",
+    "id": "cbrowser",
+    "name": "cbrowser",
     "category": "Desktop apps",
     "summary": "Native AppKit + WebKit browser with a tiny idle footprint.",
-    "source": "apps/red-browser",
-    "sourceUrl": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/apps/red-browser/README.md",
-    "run": "cd apps/red-browser && ./build.sh && ./bin/red-browser",
+    "source": "apps/cbrowser",
+    "sourceUrl": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/apps/cbrowser/README.md",
+    "run": "cd apps/cbrowser && ./build.sh && ./bin/cbrowser",
     "mode": "local",
-    "screenshot": "shots/red-browser-start.png",
+    "screenshot": "shots/cbrowser-start.png",
     "reason": "Native AppKit + WebKit window; macOS-only desktop app."
   },
   {

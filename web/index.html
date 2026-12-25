@@ -157,7 +157,7 @@
 <footer>
   <div>Everything on this page is real WebAssembly compiled from the <code>games/</code> projects
   (last-drop, formula-cplus, snake, maze-3d, retro-maze-3d, pacman, doom-cplus, tic-tac-toe) and the <code>apps/</code> CLI projects
-  (uq, python-parser, cplusdb, mu, cpip). Rebuild with <code>web/build-wasm.sh</code>; the wasm modules and
+  (uq, cpython, cplusdb, mu, cpip). Rebuild with <code>web/build-wasm.sh</code>; the wasm modules and
   this page's base64 bundle live under <code>web/wasm/</code>. Works straight from disk (<code>file://</code>) or any static server.</div>
   <div class="note">Game API per module: <code>cp_init()</code>, <code>cp_frame(dt, held, pressed)</code>, <code>cp_drag(ax, az, down)</code> (last-drop), <code>cp_pointer(x, y, down)</code> (tic-tac-toe), <code>cp_mode()</code> / <code>cp_speed()</code> (formula-cplus), <code>cp_fb()</code>, <code>cp_w()</code>, <code>cp_h()</code>.
   CLI API per module: <code>shim_reset()</code>, <code>shim_vfs_put()</code>, <code>shim_set_argv()</code>, <code>shim_set_stdin()</code>, <code>shim_run()</code>, captured stdout/stderr getters.</div>
@@ -214,10 +214,10 @@
       files: { '/demo.json': DEMO_JSON, '/config.yaml': DEMO_YAML },
       examples: ['uq --help', 'uq convert --from json --to yaml /demo.json', 'uq get stats /demo.json', 'uq get targets[1] /demo.json --raw', 'uq convert --from yaml --to toml /config.yaml'],
       welcome: 'try: help   (demo files: /demo.json, /config.yaml)' },
-    { id: 'python-parser', wasm: 'python-parser', kind: 'app', name: 'python-parser', sub: 'Python 3 → AST',
+    { id: 'cpython', wasm: 'cpython', kind: 'app', name: 'cpython', sub: 'Python 3 → AST',
       tagline: 'Zero-copy Python 3 lexer and parser: every token and literal is a slice into the source buffer; AST nodes come from a chunked bump arena. Outputs JSON, S-expressions, tokens or stats.',
       files: { '/demo.py': DEMO_PY },
-      examples: ['python-parser --stats /demo.py', 'python-parser --json /demo.py', 'python-parser --sexp /demo.py', 'python-parser --tokens /demo.py'],
+      examples: ['cpython --stats /demo.py', 'cpython --json /demo.py', 'cpython --sexp /demo.py', 'cpython --tokens /demo.py'],
       welcome: 'try: help   (demo file: /demo.py)' },
     { id: 'cplusdb', wasm: 'cplusdb', kind: 'app', name: 'cplusdb', sub: 'git-style record DB',
       tagline: 'A single-file, append-only record database: content-addressed blobs, snapshots, branches, staging and diff. The file system persists between commands, so init → shell → log works across runs.',

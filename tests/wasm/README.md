@@ -16,7 +16,7 @@ Checks the browser/WASM targets of the showcase:
   tic-tac-toe (distinct pixels, advancing framebuffer hash, audio events;
   tic-tac-toe also exercises `cp_pointer`, the difficulty selector and the
   keyboard cursor) and runs real CLI commands (`uq convert`,
-  `python-parser --json`, `cplusdb shell`, `mu --mock`, `cpip verify`).
+  `cpython --json`, `cplusdb shell`, `mu --mock`, `cpip verify`).
 
 ```sh
 python3 -m unittest tests/wasm/test_wasm.py -v

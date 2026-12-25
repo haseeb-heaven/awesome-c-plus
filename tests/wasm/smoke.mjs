@@ -13,7 +13,7 @@ const root = path.resolve(here, '..', '..');
 const wasmDir = process.argv[2] || path.join(root, 'web', 'wasm');
 
 const GAMES = ['last-drop', 'formula', 'snake', 'maze-3d', 'retro-maze-3d', 'pacman', 'tic-tac-toe'];
-const APPS = ['uq', 'python-parser', 'cplusdb', 'mu', 'cpip'];
+const APPS = ['uq', 'cpython', 'cplusdb', 'mu', 'cpip'];
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -214,10 +214,10 @@ async function testApps() {
   r = await run('uq', ['uq', 'convert', '--from', 'yaml', '--to', 'toml', '/c.yaml'], { files: { '/c.yaml': YAML_DOC } });
   check('uq yaml -> toml', r.rc === 0 && r.out.includes('name = "c-plus"'), r.out.trim().split('\n')[0]);
 
-  r = await run('python-parser', ['python-parser', '--stats', '/a.py'], { files: { '/a.py': PY } });
-  check('python-parser stats', r.rc === 0 && r.out.includes('tokens:') && r.out.includes('nodes:'), r.out.trim().replace(/\n/g, ' '));
-  r = await run('python-parser', ['python-parser', '--json', '/a.py'], { files: { '/a.py': PY } });
-  check('python-parser json AST', r.rc === 0 && r.out.includes('"type":"Module"') && r.out.includes('"type":"FunctionDef"'));
+  r = await run('cpython', ['cpython', '--stats', '/a.py'], { files: { '/a.py': PY } });
+  check('cpython stats', r.rc === 0 && r.out.includes('tokens:') && r.out.includes('nodes:'), r.out.trim().replace(/\n/g, ' '));
+  r = await run('cpython', ['cpython', '--json', '/a.py'], { files: { '/a.py': PY } });
+  check('cpython json AST', r.rc === 0 && r.out.includes('"type":"Module"') && r.out.includes('"type":"FunctionDef"'));
 
   r = await run('cplusdb', ['cplusdb', '/db.cdb', 'init']);
   check('cplusdb init', r.rc === 0 && !!r.files['/db.cdb'] && r.out.includes('Initialized'));
