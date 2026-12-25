@@ -1,5 +1,5 @@
 // Minimal Python tokenizer used only as a third-language baseline for
-// python-parser's lexer benchmark. Same input file, fresh process,
+// cpython's lexer benchmark. Same input file, fresh process,
 // hand-written scanner (no crates). Counts NAME / NUMBER / STRING / OP /
 // NEWLINE tokens and skips comments, blank lines and whitespace.
 

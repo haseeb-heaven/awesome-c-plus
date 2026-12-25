@@ -162,7 +162,7 @@ build_app() { # build_app <name> <src.cp> [include-dir]
 }
 
 GAMES=(last-drop formula snake maze-3d retro-maze-3d pacman doom)
-APPS=(uq python-parser cplusdb mu cpip tic-tac-toe)
+APPS=(uq cpython cplusdb mu cpip tic-tac-toe)
 need_games_libc=0
 need_apps_libc=0
 [ "$MODE" = "--apps-only" ] || for g in "${GAMES[@]}"; do want "$g" && need_games_libc=1; done
@@ -184,7 +184,7 @@ if [ "$need_apps_libc" = "1" ]; then
   echo "== apps / sims (terminal harness)"
   build_libc "$APP_HEAP" "$BUILD/wasm_libc_apps.o"
   if want uq; then build_app uq "$ROOT/apps/uq/src/uq.cp" "$ROOT/apps/uq/src"; fi
-  if want python-parser; then build_app python-parser "$ROOT/apps/python-parser/src/python_parser.cp" "$ROOT/apps/python-parser/src"; fi
+  if want cpython; then build_app cpython "$ROOT/apps/cpython/src/cpython.cp" "$ROOT/apps/cpython/src"; fi
   if want cplusdb; then build_app cplusdb "$ROOT/apps/cplusdb/src/cplusdb.cp" "$ROOT/apps/cplusdb/src"; fi
   if want mu; then build_app mu "$ROOT/apps/mu/src/main.cp" "$ROOT/apps/mu/src"; fi
   if want cpip; then build_app cpip "$ROOT/apps/cpip/src/cpip.cp" "$ROOT/apps/cpip/src"; fi
@@ -198,7 +198,7 @@ python3 - "$OUT" <<'PY'
 import base64, json, os, sys
 out = sys.argv[1]
 names = ["last-drop", "formula", "snake", "maze-3d", "retro-maze-3d", "pacman", "doom",
-         "uq", "python-parser", "cplusdb", "mu", "cpip", "tic-tac-toe"]
+         "uq", "cpython", "cplusdb", "mu", "cpip", "tic-tac-toe"]
 entries = {}
 for n in names:
     p = os.path.join(out, n + ".wasm")
