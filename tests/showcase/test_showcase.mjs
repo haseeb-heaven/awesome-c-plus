@@ -124,7 +124,7 @@ test('every screenshot resolves to a real PNG file', () => {
 
 test('showcase apps marked browser have a real wasm module in the player catalog', () => {
   const demos = loadDemos().filter((demo) => demo.origin !== 'c-plus' && demo.mode === 'browser');
-  assert.equal(demos.length, 7, 'expected the 7 WebAssembly showcase projects');
+  assert.equal(demos.length, 8, 'expected the 8 WebAssembly showcase projects');
   const catalogIds = playerCatalogIds();
   for (const demo of demos) {
     assert.ok(demo.wasm, 'browser project without a wasm module: ' + demo.id);

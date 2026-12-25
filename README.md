@@ -2,7 +2,7 @@
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 ![C+](https://img.shields.io/badge/C%2B-v0.3.3--alpha-6e40c9.svg)
-![Projects: 17](https://img.shields.io/badge/projects-17-brightgreen.svg)
+![Projects: 18](https://img.shields.io/badge/projects-18-brightgreen.svg)
 ![Release: v1.0.0](https://img.shields.io/badge/release-v1.0.0-blue.svg)
 ![Platform: macOS | Linux | Windows](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey.svg)
 
@@ -14,8 +14,8 @@ Every project here is a real, working implementation with a release build, an
 end-to-end test suite, measured benchmarks and screenshots. No stubs.
 
 **⬇️ [Download v1.0.0](https://github.com/haseeb-heaven/awesome-c-plus/releases/tag/v1.0.0)**
-— prebuilt release binaries for every app and game (17 macOS arm64 binaries,
-11 Linux x86_64 binaries, each inside a `.tar.gz` that preserves the executable
+— prebuilt release binaries for every app and game (18 macOS arm64 binaries,
+12 Linux x86_64 binaries, each inside a `.tar.gz` that preserves the executable
 bit, plus `SHA256SUMS.txt`).
 
 **Jump to:** [Download](#download--releases) · [Screenshots](#screenshots) ·
@@ -25,7 +25,7 @@ bit, plus `SHA256SUMS.txt`).
 ## Download / Releases
 
 **Prebuilt binaries are attached to [Release v1.0.0](https://github.com/haseeb-heaven/awesome-c-plus/releases/tag/v1.0.0)**
-— all 17 apps and games, compiled in **release** mode with C+ v0.3.3-alpha for
+— all 18 apps and games, compiled in **release** mode with C+ v0.3.3-alpha for
 **macOS arm64** (Apple Silicon). Each binary is standalone and needs no
 toolchain.
 
@@ -36,9 +36,9 @@ a `.tar.gz` stores the Unix mode, so extracting it gives a ready-to-run file.
 
 | Attached to v1.0.0 | Assets |
 | --- | --- |
-| macOS arm64 binaries (17) | [python-parser](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/python-parser-macos-arm64.tar.gz) · [cplusdb](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/cplusdb-macos-arm64.tar.gz) · [rivet-actors](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/rivet-actors-macos-arm64.tar.gz) · [stillroom-backend](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/stillroom-backend-macos-arm64.tar.gz) · [catatui](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/catatui-macos-arm64.tar.gz) · [cpip](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/cpip-macos-arm64.tar.gz) · [uq](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/uq-macos-arm64.tar.gz) · [mu](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/mu-macos-arm64.tar.gz) · [macos-computer-use](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/macos-computer-use-macos-arm64.tar.gz) · [cplus-anything](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/cplus-anything-macos-arm64.tar.gz) · [smoo](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/smoo-macos-arm64.tar.gz) · [red-browser](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/red-browser-macos-arm64.tar.gz) · [macos-launcher](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/macos-launcher-macos-arm64.tar.gz) · [theos-reader](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/theos-reader-macos-arm64.tar.gz) · [sewing-pattern](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/sewing-pattern-macos-arm64.tar.gz) · [last-drop](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/last-drop-macos-arm64.tar.gz) · [formula-cplus](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/formula-cplus-macos-arm64.tar.gz) |
+| macOS arm64 binaries (18) | [python-parser](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/python-parser-macos-arm64.tar.gz) · [cplusdb](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/cplusdb-macos-arm64.tar.gz) · [rivet-actors](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/rivet-actors-macos-arm64.tar.gz) · [stillroom-backend](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/stillroom-backend-macos-arm64.tar.gz) · [catatui](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/catatui-macos-arm64.tar.gz) · [cpip](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/cpip-macos-arm64.tar.gz) · [uq](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/uq-macos-arm64.tar.gz) · [mu](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/mu-macos-arm64.tar.gz) · [macos-computer-use](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/macos-computer-use-macos-arm64.tar.gz) · [cplus-anything](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/cplus-anything-macos-arm64.tar.gz) · [smoo](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/smoo-macos-arm64.tar.gz) · [red-browser](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/red-browser-macos-arm64.tar.gz) · [macos-launcher](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/macos-launcher-macos-arm64.tar.gz) · [theos-reader](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/theos-reader-macos-arm64.tar.gz) · [sewing-pattern](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/sewing-pattern-macos-arm64.tar.gz) · [doom-cplus](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/doom-cplus-macos-arm64.tar.gz) · [last-drop](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/last-drop-macos-arm64.tar.gz) · [formula-cplus](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/formula-cplus-macos-arm64.tar.gz) |
 | Checksums | [SHA256SUMS.txt](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/SHA256SUMS.txt) — SHA-256 for every asset |
-| Linux x86_64 binaries (11) | [python-parser](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/python-parser-linux-x86_64.tar.gz) · [cplusdb](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/cplusdb-linux-x86_64.tar.gz) · [rivet-actors](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/rivet-actors-linux-x86_64.tar.gz) · [stillroom-backend](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/stillroom-backend-linux-x86_64.tar.gz) · [cpip](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/cpip-linux-x86_64.tar.gz) · [uq](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/uq-linux-x86_64.tar.gz) · [mu](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/mu-linux-x86_64.tar.gz) · [cplus-anything](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/cplus-anything-linux-x86_64.tar.gz) · [formula-cplus](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/formula-cplus-linux-x86_64.tar.gz) · [last-drop](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/last-drop-linux-x86_64.tar.gz) · [catatui](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/catatui-linux-x86_64.tar.gz) (the `catatui` asset is `batatui` renamed; its macOS arm64 binary is still attached as `batatui-macos-arm64`). Not yet on Linux: `macos-computer-use`, `macos-launcher`, `red-browser`, `sewing-pattern`, `smoo`, `theos-reader` — the macOS-only ones; build their headless cores from source with `scripts/build-all.sh` |
+| Linux x86_64 binaries (12) | [python-parser](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/python-parser-linux-x86_64.tar.gz) · [cplusdb](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/cplusdb-linux-x86_64.tar.gz) · [rivet-actors](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/rivet-actors-linux-x86_64.tar.gz) · [stillroom-backend](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/stillroom-backend-linux-x86_64.tar.gz) · [cpip](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/cpip-linux-x86_64.tar.gz) · [uq](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/uq-linux-x86_64.tar.gz) · [mu](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/mu-linux-x86_64.tar.gz) · [cplus-anything](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/cplus-anything-linux-x86_64.tar.gz) · [formula-cplus](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/formula-cplus-linux-x86_64.tar.gz) · [doom-cplus](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/doom-cplus-linux-x86_64.tar.gz) · [last-drop](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/last-drop-linux-x86_64.tar.gz) · [catatui](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/catatui-linux-x86_64.tar.gz) (the `catatui` asset is `batatui` renamed; its macOS arm64 binary is still attached as `batatui-macos-arm64`). Not yet on Linux: `macos-computer-use`, `macos-launcher`, `red-browser`, `sewing-pattern`, `smoo`, `theos-reader` — the macOS-only ones; build their headless cores from source with `scripts/build-all.sh` |
 
 ### How to run a release binary
 
@@ -74,7 +74,7 @@ CLI tools — `--help` lists their commands.
 - **Memory safety without a rewrite.** C+ adds deterministic RAII/`drop()`
   cleanup, nullability annotations and a static safety analyser on top of C, and
   still compiles through the host Clang/LLVM backend to native binaries.
-- **Built for real apps, not just demos.** These 17 projects exercise the
+- **Built for real apps, not just demos.** These 18 projects exercise the
   language across parsers, databases, servers, TUIs, native macOS apps, games
   and WebAssembly — with numbers to prove they hold up.
 - **Optional zero-heap stdlib.** When you want C++-style containers
@@ -83,7 +83,7 @@ CLI tools — `--help` lists their commands.
 
 ## Projects
 
-17 projects — 15 under `apps/` and 2 under `games/` — all ✅ shipped, each with a
+18 projects — 15 under `apps/` and 3 under `games/` — all ✅ shipped, each with a
 release build, end-to-end tests, benchmarks and screenshots.
 
 | Group | Project | What it is | Benchmark goal | Status |
@@ -103,13 +103,14 @@ release build, end-to-end tests, benchmarks and screenshots.
 | apps | **[macos-launcher](apps/macos-launcher/README.md)** | Fuzzy hotkey app launcher | Fuzzy match latency and time-to-launch | ✅ shipped |
 | apps | **[theos-reader](apps/theos-reader/README.md)** | Fast memory-mapped reading app for Theos Study Bible | Sustained 120 fps scroll, mmap startup time | ✅ shipped |
 | apps | **[sewing-pattern](apps/sewing-pattern/README.md)** | Cloth simulation and pattern layout tool | Simulation step rate and frame time | ✅ shipped |
+| games | **[doom-cplus](games/doom-cplus/README.md)** | Doom-style raycaster | Frames per second at full window resolution | ✅ shipped |
 | games | **[last-drop](games/last-drop/README.md)** | 3D arena game | Frame rate / frame time at target resolution | ✅ shipped |
 | games | **[formula-cplus](games/formula-cplus/README.md)** | Procedural racing game with 5 circuits | Frame rate on all 5 circuits | ✅ shipped |
 
 ## Run in the browser (WASM)
 
-`web/index.html` is a self-contained showcase page: **2 games** render to a
-canvas (last-drop, formula-cplus) and **5 CLI tools** run behind a small terminal
+`web/index.html` is a self-contained showcase page: **3 games** render to a
+canvas (doom-cplus, last-drop, formula-cplus) and **5 CLI tools** run behind a small terminal
 (uq, python-parser, cplusdb, mu --mock, cpip). Every `.wasm` under
 `web/wasm/` is compiled from the same Modern C+ sources as the native binaries
 — `c+ --emit-c`, then `clang --target=wasm32 -nostdlib` with the freestanding
@@ -187,6 +188,7 @@ One horizontal reel per group — each cell links to the project README. The row
 
 <table>
 <tr>
+<td align="center" valign="top"><a href="games/doom-cplus/README.md"><img src="docs/screenshots/doom-cplus/doom-gameplay.png" width="420" alt="doom-cplus Doom-style raycaster gameplay window"></a><br><b>doom-cplus</b><br><sub>Doom-style software raycaster</sub></td>
 <td align="center" valign="top"><a href="games/last-drop/README.md"><img src="docs/screenshots/last-drop/last-drop-warden.png" width="420" alt="last-drop 3D arena game, WARDEN boss fight"></a><br><b>last-drop</b><br><sub>3D arena game with three bosses</sub></td>
 <td align="center" valign="top"><a href="games/last-drop/README.md"><img src="docs/screenshots/last-drop/last-drop-boss2.png" width="420" alt="the LANCER boss fight"></a><br><b>last-drop</b><br><sub>the LANCER boss fight</sub></td>
 <td align="center" valign="top"><a href="games/formula-cplus/README.md"><img src="docs/screenshots/formula-cplus/formula-race.png" width="420" alt="formula-cplus procedural racing game on one of its five circuits"></a><br><b>formula-cplus</b><br><sub>procedural racing game with five circuits</sub></td>
@@ -217,6 +219,7 @@ baseline details.
 | **macos-launcher** | In-process fuzzy query **3.502 µs**; cold CLI query **7.56 ms** median over 127 apps; GUI cold start 324.3 ms; idle RSS 93,072 KB | CLI time is dominated by process start | [results](benchmarks/macos-launcher/results.md) |
 | **theos-reader** | 42-row frame layout **0.200 µs** (209.8M rows/s); `--stats` 7.84 ms; GUI cold start **314.0 ms**; idle RSS 122,576 KB | Binary 97,488 B; idle CPU 0.1 % | [results](benchmarks/theos-reader/results.md) |
 | **sewing-pattern** | **220.35 µs/step** — 4,538 steps/s (**~86x realtime** at 60 Hz) for 384 particles / 1,418 constraints; max stretch 1.1201; GUI cold start 370.8 ms | 20,000 steps in 4.41 s | [results](benchmarks/sewing-pattern/results.md) |
+| **doom-cplus** | **180–185 fps** (5.42–5.57 ms/frame) at 960×600 software render, headless | — | [results](benchmarks/doom-cplus/results.md) |
 | **last-drop** | **194 fps** (5.16 ms) at 300 frames → 158 fps at 600 → **142 fps** (7.05 ms) at 1200, 960×600 raycaster | — | [results](benchmarks/last-drop/results.md) |
 | **formula-cplus** | **257–300 fps** (3.89–3.33 ms/frame); 20-car physics **6.00M car-steps/s** | — | [results](benchmarks/formula-cplus/results.md) |
 
