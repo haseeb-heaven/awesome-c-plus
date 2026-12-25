@@ -1,0 +1,340 @@
+/* cinkscape — geometry.hp: cubic flattening, bounds, hit-testing and
+ * point/segment queries used by the rasteriser, editor and GUI. */
+#ifndef CINK_GEOMETRY_HP
+#define CINK_GEOMETRY_HP
+
+#include "svg.hp"
+
+typedef struct { CPLUS_NULLABLE double *x; CPLUS_NULLABLE double *y; int n, cap; } PtBuf;
+
+static inline void ptbuf_init(PtBuf *b) {
+    b->x = NULL; b->y = NULL; b->n = 0; b->cap = 0;
+}
+
+static inline int ptbuf_push(PtBuf *b, double x, double y) {
+    if (b->n >= b->cap) {
+        int cap = b->cap ? b->cap * 2 : 64;
+        CPLUS_NULLABLE double *nx = (CPLUS_NULLABLE double *)realloc(b->x, sizeof(double) * (size_t)cap);
+        if (nx == NULL) return 0;
+        b->x = nx;
+        CPLUS_NULLABLE double *ny = (CPLUS_NULLABLE double *)realloc(b->y, sizeof(double) * (size_t)cap);
+        if (ny == NULL) return 0;
+        b->y = ny;
+        b->cap = cap;
+    }
+    b->x[b->n] = x;
+    b->y[b->n] = y;
+    b->n++;
+    return 1;
+}
+
+static inline void ptbuf_free(PtBuf *b) {
+    free(b->x);
+    free(b->y);
+    b->x = NULL; b->y = NULL; b->n = 0; b->cap = 0;
+}
+
+static void flat_cubic(PtBuf *b, double x0, double y0, double x1, double y1,
+                       double x2, double y2, double x3, double y3, double tol, int depth) {
+    double dx = x3 - x0, dy = y3 - y0;
+    double c1 = dabs((x1 - x0) * dy - (y1 - y0) * dx);
+    double c2 = dabs((x2 - x0) * dy - (y2 - y0) * dx);
+    double chord = sqrt(dx * dx + dy * dy);
+    if (depth >= 12 || (c1 + c2) <= tol * (chord + 1e-12)) {
+        ptbuf_push(b, x3, y3);
+        return;
+    }
+    double x01 = (x0 + x1) / 2, y01 = (y0 + y1) / 2;
+    double x12 = (x1 + x2) / 2, y12 = (y1 + y2) / 2;
+    double x23 = (x2 + x3) / 2, y23 = (y2 + y3) / 2;
+    double x012 = (x01 + x12) / 2, y012 = (y01 + y12) / 2;
+    double x123 = (x12 + x23) / 2, y123 = (y12 + y23) / 2;
+    double xm = (x012 + x123) / 2, ym = (y012 + y123) / 2;
+    flat_cubic(b, x0, y0, x01, y01, x012, y012, xm, ym, tol, depth + 1);
+    flat_cubic(b, xm, ym, x123, y123, x23, y23, x3, y3, tol, depth + 1);
+}
+
+typedef struct { CPLUS_NULLABLE double *x; CPLUS_NULLABLE double *y; int n; int closed; } FlatSub;
+typedef struct { FlatSub subs[CINK_MAX_SUB]; int n; } FlatGeom;
+
+static inline void flat_free(FlatGeom *g) {
+    for (int i = 0; i < g->n; i++) {
+        free(g->subs[i].x);
+        free(g->subs[i].y);
+        g->subs[i].x = NULL;
+        g->subs[i].y = NULL;
+    }
+    g->n = 0;
+}
+
+static inline int seg_is_line(const Shape *s, int a, int b) {
+    return dabs(s->ox[a] - s->nx[a]) < 1e-9 && dabs(s->oy[a] - s->ny[a]) < 1e-9 &&
+           dabs(s->ix[b] - s->nx[b]) < 1e-9 && dabs(s->iy[b] - s->ny[b]) < 1e-9;
+}
+
+/* Flatten a shape (local geometry) through `view` into polylines. Closed
+ * subpaths repeat their first point at the end. */
+static int shape_flatten(const Shape *s, const Mat *view, double tol, FlatGeom *out) {
+    out->n = 0;
+    if (s->kind == SK_TEXT) return 0;
+    Shape tmp = *s;
+    shape_to_path(&tmp);
+    if (tmp.n_sub <= 0) return 0;
+    for (int k = 0; k < tmp.n_sub; k++) {
+        int first = tmp.sub_first[k];
+        int end = tmp.sub_end[k];
+        PtBuf b;
+        ptbuf_init(&b);
+        double sx, sy;
+        mat_apply(view, tmp.nx[first], tmp.ny[first], &sx, &sy);
+        ptbuf_push(&b, sx, sy);
+        for (int i = first + 1; i < end; i++) {
+            int a = i - 1;
+            double x4, y4;
+            mat_apply(view, tmp.nx[i], tmp.ny[i], &x4, &y4);
+            if (seg_is_line(&tmp, a, i)) {
+                ptbuf_push(&b, x4, y4);
+            } else {
+                double x1, y1, x2, y2, x3, y3;
+                mat_apply(view, tmp.ox[a], tmp.oy[a], &x1, &y1);
+                mat_apply(view, tmp.ix[i], tmp.iy[i], &x2, &y2);
+                mat_apply(view, tmp.nx[a], tmp.ny[a], &x3, &y3);
+                flat_cubic(&b, x3, y3, x1, y1, x2, y2, x4, y4, tol, 0);
+            }
+        }
+        if (tmp.sub_closed[k] && end - first > 1) {
+            int a = end - 1;
+            double sxw, syw;
+            mat_apply(view, tmp.nx[first], tmp.ny[first], &sxw, &syw);
+            if (seg_is_line(&tmp, a, first)) {
+                ptbuf_push(&b, sxw, syw);
+            } else {
+                double x1, y1, x2, y2, x3, y3;
+                mat_apply(view, tmp.ox[a], tmp.oy[a], &x1, &y1);
+                mat_apply(view, tmp.ix[first], tmp.iy[first], &x2, &y2);
+                mat_apply(view, tmp.nx[a], tmp.ny[a], &x3, &y3);
+                flat_cubic(&b, x3, y3, x1, y1, x2, y2, sxw, syw, tol, 0);
+            }
+        }
+        if (b.n > 0 && out->n < CINK_MAX_SUB) {
+            FlatSub *fs = &out->subs[out->n++];
+            fs->x = b.x;
+            fs->y = b.y;
+            fs->n = b.n;
+            fs->closed = tmp.sub_closed[k];
+        } else {
+            ptbuf_free(&b);
+        }
+    }
+    return out->n;
+}
+
+static double text_width(const Shape *s) {
+    size_t n = strlen(s->text);
+    return (double)n * 6.0 * (s->font_size / 7.0);
+}
+
+static void text_bbox_local(const Shape *s, Box *b) {
+    double w = text_width(s);
+    double x0 = s->x;
+    if (s->anchor == 1) x0 -= w / 2.0;
+    else if (s->anchor == 2) x0 -= w;
+    b->x0 = x0;
+    b->x1 = x0 + w;
+    b->y0 = s->y - s->font_size;
+    b->y1 = s->y;
+}
+
+static void box_grow(Box *b, double x, double y) {
+    if (x < b->x0) b->x0 = x;
+    if (y < b->y0) b->y0 = y;
+    if (x > b->x1) b->x1 = x;
+    if (y > b->y1) b->y1 = y;
+}
+
+/* Document-space bounding box of a shape's geometry (without stroke). */
+static int shape_bbox(const Shape *s, Box *out) {
+    if (s->kind == SK_TEXT) {
+        Box lb;
+        text_bbox_local(s, &lb);
+        Mat m = shape_mat(s);
+        double cx[4] = {lb.x0, lb.x1, lb.x1, lb.x0};
+        double cy[4] = {lb.y0, lb.y0, lb.y1, lb.y1};
+        double px, py;
+        mat_apply(&m, cx[0], cy[0], &px, &py);
+        out->x0 = px; out->x1 = px; out->y0 = py; out->y1 = py;
+        for (int i = 1; i < 4; i++) {
+            mat_apply(&m, cx[i], cy[i], &px, &py);
+            box_grow(out, px, py);
+        }
+        return 1;
+    }
+    Mat m = shape_mat(s);
+    FlatGeom g;
+    if (shape_flatten(s, &m, 0.05, &g) == 0) {
+        flat_free(&g);
+        return 0;
+    }
+    int any = 0;
+    for (int k = 0; k < g.n; k++) {
+        for (int i = 0; i < g.subs[k].n; i++) {
+            if (!any) {
+                out->x0 = out->x1 = g.subs[k].x[i];
+                out->y0 = out->y1 = g.subs[k].y[i];
+                any = 1;
+            } else {
+                box_grow(out, g.subs[k].x[i], g.subs[k].y[i]);
+            }
+        }
+    }
+    flat_free(&g);
+    return any;
+}
+
+static inline double dist_point_seg(double px, double py, double x0, double y0, double x1, double y1,
+                                    CPLUS_NULLABLE double *t_out) {
+    double dx = x1 - x0, dy = y1 - y0;
+    double len2 = dx * dx + dy * dy;
+    double t = 0.0;
+    if (len2 > 1e-18) t = ((px - x0) * dx + (py - y0) * dy) / len2;
+    if (t < 0.0) t = 0.0;
+    if (t > 1.0) t = 1.0;
+    if (t_out != NULL) *t_out = t;
+    double qx = x0 + dx * t, qy = y0 + dy * t;
+    return sqrt((px - qx) * (px - qx) + (py - qy) * (py - qy));
+}
+
+/* Even-odd point in polygon over all subpaths of the geometry. */
+static int point_in_flat(const FlatGeom *g, double px, double py) {
+    int inside = 0;
+    for (int k = 0; k < g->n; k++) {
+        const FlatSub *fs = &g->subs[k];
+        for (int i = 0; i + 1 < fs->n; i++) {
+            double x0 = fs->x[i], y0 = fs->y[i], x1 = fs->x[i + 1], y1 = fs->y[i + 1];
+            if ((y0 > py) != (y1 > py)) {
+                double xi = x0 + (py - y0) * (x1 - x0) / (y1 - y0);
+                if (px < xi) inside = !inside;
+            }
+        }
+    }
+    return inside;
+}
+
+/* Distance from a document point to the shape outline (stroke-aware). */
+static double shape_distance(const Shape *s, double wx, double wy) {
+    Mat m = shape_mat(s);
+    Mat inv = mat_invert(m);
+    double lx, ly;
+    mat_apply(&inv, wx, wy, &lx, &ly);
+    Mat id = mat_identity();
+    FlatGeom g;
+    if (shape_flatten(s, &id, 0.1, &g) == 0) {
+        flat_free(&g);
+        return 1e30;
+    }
+    double best = 1e30;
+    for (int k = 0; k < g.n; k++) {
+        const FlatSub *fs = &g.subs[k];
+        for (int i = 0; i + 1 < fs->n; i++) {
+            double d = dist_point_seg(lx, ly, fs->x[i], fs->y[i], fs->x[i + 1], fs->y[i + 1], NULL);
+            if (d < best) best = d;
+        }
+        if (fs->n == 1) {
+            double d = sqrt((lx - fs->x[0]) * (lx - fs->x[0]) + (ly - fs->y[0]) * (ly - fs->y[0]));
+            if (d < best) best = d;
+        }
+    }
+    flat_free(&g);
+    return best;
+}
+
+/* Hit test in document space; tol is in document units. */
+static int shape_hit(const Shape *s, double wx, double wy, double tol) {
+    if (s->kind == SK_TEXT) {
+        Box b;
+        if (!shape_bbox(s, &b)) return 0;
+        return wx >= b.x0 - tol && wx <= b.x1 + tol && wy >= b.y0 - tol && wy <= b.y1 + tol;
+    }
+    double scale = 1.0;
+    if (s->has_stroke) scale = 0.5 * s->stroke_width;
+    if (s->has_fill || !s->has_stroke) {
+        Mat m = shape_mat(s);
+        Mat inv = mat_invert(m);
+        double lx, ly;
+        mat_apply(&inv, wx, wy, &lx, &ly);
+        Mat id = mat_identity();
+        FlatGeom g;
+        if (shape_flatten(s, &id, 0.1, &g) > 0) {
+            int inside = point_in_flat(&g, lx, ly);
+            flat_free(&g);
+            if (inside) return 1;
+        } else {
+            flat_free(&g);
+        }
+    }
+    if (s->has_stroke) {
+        double d = shape_distance(s, wx, wy);
+        if (d <= scale + tol) return 1;
+    }
+    return 0;
+}
+
+/* Nearest point on the shape outline in document space. Returns 0 when the
+ * shape has no segments. *seg_index is the flat segment ordinal. */
+static int shape_nearest(const Shape *s, double wx, double wy, CPLUS_NULLABLE double *out_x,
+                         CPLUS_NULLABLE double *out_y, CPLUS_NULLABLE double *out_dist,
+                         CPLUS_NULLABLE int *out_seg) {
+    Mat m = shape_mat(s);
+    Mat inv = mat_invert(m);
+    double lx, ly;
+    mat_apply(&inv, wx, wy, &lx, &ly);
+    Mat id = mat_identity();
+    FlatGeom g;
+    if (shape_flatten(s, &id, 0.08, &g) == 0) {
+        flat_free(&g);
+        return 0;
+    }
+    double best = 1e30, bx = 0, by = 0, bt = 0;
+    int bseg = -1, ord = 0;
+    for (int k = 0; k < g.n; k++) {
+        const FlatSub *fs = &g.subs[k];
+        for (int i = 0; i + 1 < fs->n; i++) {
+            double t = 0;
+            double d = dist_point_seg(lx, ly, fs->x[i], fs->y[i], fs->x[i + 1], fs->y[i + 1], &t);
+            if (d < best) {
+                best = d;
+                bx = fs->x[i] + (fs->x[i + 1] - fs->x[i]) * t;
+                by = fs->y[i] + (fs->y[i + 1] - fs->y[i]) * t;
+                bt = t;
+                bseg = ord;
+            }
+            ord++;
+        }
+    }
+    flat_free(&g);
+    if (bseg < 0) return 0;
+    if (out_x != NULL) *out_x = bx;
+    if (out_y != NULL) *out_y = by;
+    if (out_dist != NULL) *out_dist = best;
+    (void)bt;
+    if (out_seg != NULL) *out_seg = bseg;
+    return 1;
+}
+
+static int doc_bbox(const Doc *d, Box *out) {
+    int any = 0;
+    for (int i = 0; i < d->n; i++) {
+        Box b;
+        if (!shape_bbox(&d->shapes[i], &b)) continue;
+        if (!any) { *out = b; any = 1; }
+        else {
+            if (b.x0 < out->x0) out->x0 = b.x0;
+            if (b.y0 < out->y0) out->y0 = b.y0;
+            if (b.x1 > out->x1) out->x1 = b.x1;
+            if (b.y1 > out->y1) out->y1 = b.y1;
+        }
+    }
+    return any;
+}
+
+#endif

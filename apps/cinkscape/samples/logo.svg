@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="480" height="320" viewBox="0 0 480 320">
+  <rect x="0" y="0" width="480" height="320" rx="24" fill="#10131a"/>
+  <path d="M 80 60 C 80 140 140 180 200 180 C 260 180 320 140 320 60"
+        fill="none" stroke="#5eead4" stroke-width="10"/>
+  <circle cx="80" cy="60" r="10" fill="#facc15" stroke="#10131a" stroke-width="4"/>
+  <circle cx="200" cy="180" r="10" fill="#facc15" stroke="#10131a" stroke-width="4"/>
+  <circle cx="320" cy="60" r="10" fill="#facc15" stroke="#10131a" stroke-width="4"/>
+  <path d="M 360 96 L 420 96 L 400 150 L 380 150 Z" fill="#fb7185" stroke="#fde68a" stroke-width="4"/>
+  <path d="M 80 236 L 170 236 L 170 276 L 80 276 Z" fill="#818cf8" rx="6"/>
+  <ellipse cx="260" cy="256" rx="52" ry="24" fill="#f472b6" opacity="0.9"/>
+  <text x="330" y="266" font-size="26" fill="#e2e8f0">vector</text>
+  <text x="40" y="306" font-size="18" fill="#94a3b8">cinkscape · SVG editor in Modern C+</text>
+</svg>

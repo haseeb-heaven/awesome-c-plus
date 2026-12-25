@@ -1,0 +1,1311 @@
+/* cinkscape — svg.hp: vector document model (rect, circle, ellipse, line,
+ * polygon/polyline-as-path, path, text), an SVG reader and an SVG writer.
+ * Written for Modern C+ (checked mode). */
+#ifndef CINK_SVG_HP
+#define CINK_SVG_HP
+
+#include "common.hp"
+
+#define CINK_MAX_SHAPES 192
+#define CINK_MAX_NODES 192
+#define CINK_MAX_SUB 16
+#define CINK_MAX_TEXT 160
+#define CINK_KAPPA 0.5522847498
+
+enum { SK_PATH = 0, SK_RECT, SK_CIRCLE, SK_ELLIPSE, SK_LINE, SK_TEXT };
+
+typedef struct Shape {
+    int kind;
+    char name[48];
+    /* rect */
+    double x, y, w, h, rx, ry;
+    /* circle / ellipse */
+    double cx, cy, r, erx, ery;
+    /* line */
+    double x1, y1, x2, y2;
+    /* text */
+    char text[CINK_MAX_TEXT];
+    double font_size, anchor; /* 0 start, 1 middle, 2 end */
+    /* path nodes (also used when a shape is converted to a path) */
+    int n_nodes, n_sub;
+    double nx[CINK_MAX_NODES], ny[CINK_MAX_NODES];
+    double ix[CINK_MAX_NODES], iy[CINK_MAX_NODES];
+    double ox[CINK_MAX_NODES], oy[CINK_MAX_NODES];
+    int sub_first[CINK_MAX_SUB], sub_end[CINK_MAX_SUB];
+    unsigned char sub_closed[CINK_MAX_SUB];
+    /* paint */
+    int has_fill, has_stroke;
+    double fr, fg, fb, sr, sg, sb;
+    double fill_op, stroke_op, opacity, stroke_width;
+    /* local -> document transform */
+    double xf[6];
+} Shape;
+
+typedef struct Doc {
+    Shape shapes[CINK_MAX_SHAPES];
+    int n;
+    double vb_x, vb_y, vb_w, vb_h;
+    double width, height;
+    int has_vb;
+} Doc;
+
+static inline Mat shape_mat(const Shape *s) {
+    Mat m = {s->xf[0], s->xf[1], s->xf[2], s->xf[3], s->xf[4], s->xf[5]};
+    return m;
+}
+
+static inline void shape_set_mat(Shape *s, Mat m) {
+    s->xf[0] = m.a; s->xf[1] = m.b; s->xf[2] = m.c;
+    s->xf[3] = m.d; s->xf[4] = m.e; s->xf[5] = m.f;
+}
+
+static inline void shape_defaults(Shape *s) {
+    memset(s, 0, sizeof(*s));
+    s->kind = SK_PATH;
+    s->has_fill = 0;
+    s->fr = 0; s->fg = 0; s->fb = 0;
+    s->sr = 0; s->sg = 0; s->sb = 0;
+    s->fill_op = 1.0;
+    s->stroke_op = 1.0;
+    s->opacity = 1.0;
+    s->stroke_width = 1.0;
+    s->font_size = 16.0;
+    Mat m = mat_identity();
+    shape_set_mat(s, m);
+}
+
+static inline int shapecap_left(const Doc *d) { return CINK_MAX_SHAPES - d->n; }
+
+/* ---- growable string buffer ------------------------------------------- */
+typedef struct { CPLUS_NULLABLE char *data; size_t len, cap; } Str;
+
+static inline void str_init(Str *s) {
+    s->data = NULL;
+    s->len = 0;
+    s->cap = 0;
+}
+
+static inline int str_reserve(Str *s, size_t extra) {
+    size_t need = s->len + extra + 1;
+    if (need <= s->cap) return 1;
+    size_t cap = s->cap ? s->cap * 2 : 512;
+    while (cap < need) cap *= 2;
+    char *p = (char *)realloc(s->data, cap);
+    if (p == NULL) return 0;
+    s->data = p;
+    s->cap = cap;
+    return 1;
+}
+
+static inline void str_addn(Str *s, const char *t, size_t n) {
+    if (!str_reserve(s, n)) return;
+    memcpy(s->data + s->len, t, n);
+    s->len += n;
+    s->data[s->len] = '\0';
+}
+
+static inline void str_add(Str *s, const char *t) { str_addn(s, t, strlen(t)); }
+
+static inline void str_addc(Str *s, char c) { str_addn(s, &c, 1); }
+
+static inline void str_addf(Str *s, const char *fmt, ...) {
+    char tmp[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(tmp, sizeof tmp, fmt, ap);
+    va_end(ap);
+    str_add(s, tmp);
+}
+
+static inline void str_free(Str *s) {
+    free(s->data);
+    s->data = NULL;
+    s->len = 0;
+    s->cap = 0;
+}
+
+/* ---- nodes ------------------------------------------------------------- */
+static inline int shape_add_node(Shape *s, double x, double y, int new_sub) {
+    if (s->n_nodes >= CINK_MAX_NODES) return -1;
+    int i = s->n_nodes++;
+    s->nx[i] = x; s->ny[i] = y;
+    s->ix[i] = x; s->iy[i] = y;
+    s->ox[i] = x; s->oy[i] = y;
+    if (new_sub) {
+        if (s->n_sub >= CINK_MAX_SUB) { s->n_nodes--; return -1; }
+        s->sub_first[s->n_sub] = i;
+        s->sub_end[s->n_sub] = i + 1;
+        s->sub_closed[s->n_sub] = 0;
+        s->n_sub++;
+    } else {
+        if (s->n_sub == 0) {
+            s->sub_first[0] = 0;
+            s->sub_end[0] = 1;
+            s->sub_closed[0] = 0;
+            s->n_sub = 1;
+        } else {
+            s->sub_end[s->n_sub - 1] = s->n_nodes;
+        }
+    }
+    return i;
+}
+
+/* Convert rect / circle / ellipse / line to an editable path (in place). */
+static void shape_to_path(Shape *s) {
+    if (s->kind == SK_PATH || s->kind == SK_TEXT) return;
+    if (s->kind == SK_RECT) {
+        double x = s->x, y = s->y, w = s->w, h = s->h;
+        if (w < 0) { x += w; w = -w; }
+        if (h < 0) { y += h; h = -h; }
+        double rx = s->rx, ry = s->ry;
+        if (rx > 0 && ry <= 0) ry = rx;
+        if (ry > 0 && rx <= 0) rx = ry;
+        if (rx > w / 2) rx = w / 2;
+        if (ry > h / 2) ry = h / 2;
+        s->kind = SK_PATH;
+        s->n_nodes = 0; s->n_sub = 0;
+        if (rx <= 0 || ry <= 0) {
+            shape_add_node(s, x, y, 1);
+            shape_add_node(s, x + w, y, 0);
+            shape_add_node(s, x + w, y + h, 0);
+            shape_add_node(s, x, y + h, 0);
+            s->sub_closed[0] = 1;
+        } else {
+            double k = CINK_KAPPA;
+            int a = shape_add_node(s, x + rx, y, 1);
+            int b = shape_add_node(s, x + w - rx, y, 0);
+            int c = shape_add_node(s, x + w, y + ry, 0);
+            int d = shape_add_node(s, x + w, y + h - ry, 0);
+            int e = shape_add_node(s, x + w - rx, y + h, 0);
+            int f = shape_add_node(s, x + rx, y + h, 0);
+            int g = shape_add_node(s, x, y + h - ry, 0);
+            int hh = shape_add_node(s, x, y + ry, 0);
+            s->ox[b] = x + w - rx + rx * k; s->oy[b] = y;
+            s->ix[c] = x + w; s->iy[c] = y + ry - ry * k;
+            s->ox[d] = x + w; s->oy[d] = y + h - ry + ry * k;
+            s->ix[e] = x + w - rx + rx * k; s->iy[e] = y + h;
+            s->ox[f] = x + rx - rx * k; s->oy[f] = y + h;
+            s->ix[g] = x; s->iy[g] = y + h - ry + ry * k;
+            s->ox[hh] = x; s->oy[hh] = y + ry - ry * k;
+            s->ix[a] = x + rx - rx * k; s->iy[a] = y;
+            s->sub_closed[0] = 1;
+        }
+    } else if (s->kind == SK_CIRCLE || s->kind == SK_ELLIPSE) {
+        double rx = s->kind == SK_CIRCLE ? s->r : s->erx;
+        double ry = s->kind == SK_CIRCLE ? s->r : s->ery;
+        double cx = s->cx, cy = s->cy;
+        s->kind = SK_PATH;
+        s->n_nodes = 0; s->n_sub = 0;
+        int a = shape_add_node(s, cx + rx, cy, 1);
+        int b = shape_add_node(s, cx, cy + ry, 0);
+        int c = shape_add_node(s, cx - rx, cy, 0);
+        int d = shape_add_node(s, cx, cy - ry, 0);
+        double kx = rx * CINK_KAPPA, ky = ry * CINK_KAPPA;
+        s->ox[a] = cx + rx; s->oy[a] = cy + ky;
+        s->ix[b] = cx + kx; s->iy[b] = cy + ry;
+        s->ox[b] = cx - kx; s->oy[b] = cy + ry;
+        s->ix[c] = cx - rx; s->iy[c] = cy + ky;
+        s->ox[c] = cx - rx; s->oy[c] = cy - ky;
+        s->ix[d] = cx - kx; s->iy[d] = cy - ry;
+        s->ox[d] = cx + kx; s->oy[d] = cy - ry;
+        s->ix[a] = cx + rx; s->iy[a] = cy - ky;
+        s->sub_closed[0] = 1;
+    } else if (s->kind == SK_LINE) {
+        double ax = s->x1, ay = s->y1, bx = s->x2, by = s->y2;
+        s->kind = SK_PATH;
+        s->n_nodes = 0; s->n_sub = 0;
+        shape_add_node(s, ax, ay, 1);
+        shape_add_node(s, bx, by, 0);
+    }
+}
+
+/* ---- path data parser -------------------------------------------------- */
+typedef struct {
+    int sub;        /* current subpath, -1 before the first M */
+    double cx, cy;  /* current point */
+    double sx, sy;  /* current subpath start */
+    char prev;      /* previous command letter (uppercase) */
+    double qx, qy;  /* last quadratic control point (for T) */
+} PathState;
+
+static int path_parse_d(Shape *s, const char *d, size_t len) {
+    size_t pos = 0;
+    char cmd = 0;
+    PathState st;
+    memset(&st, 0, sizeof st);
+    st.sub = -1;
+    int last_idx = -1;
+    while (1) {
+        skip_sep(d, len, &pos);
+        if (pos >= len) break;
+        char c = d[pos];
+        if (isalpha((unsigned char)c)) {
+            cmd = c;
+            pos++;
+        } else if (cmd == 0) {
+            return 0;
+        }
+        char up = (char)toupper((unsigned char)cmd);
+        if (up == 'Z') {
+            if (st.sub < 0) return 0;
+            s->sub_closed[st.sub] = 1;
+            /* merge a trailing node that lands on the subpath start */
+            int first = s->sub_first[st.sub];
+            int last = s->sub_end[st.sub] - 1;
+            if (last > first && dabs(s->nx[last] - s->nx[first]) < 1e-9 &&
+                dabs(s->ny[last] - s->ny[first]) < 1e-9) {
+                s->ix[first] = s->ix[last];
+                s->iy[first] = s->iy[last];
+                s->n_nodes--;
+                s->sub_end[st.sub] = last;
+                for (int k = st.sub + 1; k < s->n_sub; k++) {
+                    s->sub_first[k]--;
+                    s->sub_end[k]--;
+                }
+            }
+            st.cx = s->nx[first];
+            st.cy = s->ny[first];
+            st.prev = 'Z';
+            cmd = 0;
+            continue;
+        }
+        if (up == 'M') {
+            double x, y;
+            if (!parse_number(d, len, &pos, &x) || !parse_number(d, len, &pos, &y)) return 0;
+            if (cmd == 'm') { x += st.cx; y += st.cy; }
+            last_idx = shape_add_node(s, x, y, 1);
+            if (last_idx < 0) return 0;
+            st.sub = s->n_sub - 1;
+            st.cx = x; st.cy = y;
+            st.sx = x; st.sy = y;
+            st.prev = 'M';
+            cmd = cmd == 'm' ? 'l' : 'L';
+            continue;
+        }
+        if (st.sub < 0) return 0;
+        if (up == 'L') {
+            double x, y;
+            if (!parse_number(d, len, &pos, &x) || !parse_number(d, len, &pos, &y)) return 0;
+            if (cmd == 'l') { x += st.cx; y += st.cy; }
+            last_idx = shape_add_node(s, x, y, 0);
+            if (last_idx < 0) return 0;
+            st.cx = x; st.cy = y; st.prev = 'L';
+            continue;
+        }
+        if (up == 'H') {
+            double x;
+            if (!parse_number(d, len, &pos, &x)) return 0;
+            if (cmd == 'h') x += st.cx;
+            last_idx = shape_add_node(s, x, st.cy, 0);
+            if (last_idx < 0) return 0;
+            st.cx = x; st.prev = 'H';
+            continue;
+        }
+        if (up == 'V') {
+            double y;
+            if (!parse_number(d, len, &pos, &y)) return 0;
+            if (cmd == 'v') y += st.cy;
+            last_idx = shape_add_node(s, st.cx, y, 0);
+            if (last_idx < 0) return 0;
+            st.cy = y; st.prev = 'V';
+            continue;
+        }
+        if (up == 'C') {
+            double v[6];
+            for (int k = 0; k < 6; k++) {
+                if (!parse_number(d, len, &pos, &v[k])) return 0;
+            }
+            if (cmd == 'c') {
+                for (int k = 0; k < 6; k += 2) { v[k] += st.cx; v[k + 1] += st.cy; }
+            }
+            s->ox[last_idx] = v[0]; s->oy[last_idx] = v[1];
+            last_idx = shape_add_node(s, v[4], v[5], 0);
+            if (last_idx < 0) return 0;
+            s->ix[last_idx] = v[2]; s->iy[last_idx] = v[3];
+            st.cx = v[4]; st.cy = v[5]; st.prev = 'C';
+            continue;
+        }
+        if (up == 'S') {
+            double v[4];
+            for (int k = 0; k < 4; k++) {
+                if (!parse_number(d, len, &pos, &v[k])) return 0;
+            }
+            if (cmd == 's') {
+                for (int k = 0; k < 4; k += 2) { v[k] += st.cx; v[k + 1] += st.cy; }
+            }
+            double c1x = st.cx, c1y = st.cy;
+            if (st.prev == 'C' || st.prev == 'S') {
+                c1x = 2 * st.cx - s->ox[last_idx];
+                c1y = 2 * st.cy - s->oy[last_idx];
+            }
+            s->ox[last_idx] = c1x; s->oy[last_idx] = c1y;
+            last_idx = shape_add_node(s, v[2], v[3], 0);
+            if (last_idx < 0) return 0;
+            s->ix[last_idx] = v[0]; s->iy[last_idx] = v[1];
+            st.cx = v[2]; st.cy = v[3]; st.prev = 'S';
+            continue;
+        }
+        if (up == 'Q' || up == 'T') {
+            double qx, qy, x, y;
+            if (up == 'Q') {
+                if (!parse_number(d, len, &pos, &qx) || !parse_number(d, len, &pos, &qy) ||
+                    !parse_number(d, len, &pos, &x) || !parse_number(d, len, &pos, &y)) return 0;
+                if (cmd == 'q') { qx += st.cx; qy += st.cy; x += st.cx; y += st.cy; }
+            } else {
+                if (!parse_number(d, len, &pos, &x) || !parse_number(d, len, &pos, &y)) return 0;
+                if (cmd == 't') { x += st.cx; y += st.cy; }
+                if (st.prev == 'Q' || st.prev == 'T') {
+                    qx = 2 * st.cx - st.qx; qy = 2 * st.cy - st.qy;
+                } else {
+                    qx = st.cx; qy = st.cy;
+                }
+            }
+            double c1x = st.cx + 2.0 / 3.0 * (qx - st.cx);
+            double c1y = st.cy + 2.0 / 3.0 * (qy - st.cy);
+            double c2x = x + 2.0 / 3.0 * (qx - x);
+            double c2y = y + 2.0 / 3.0 * (qy - y);
+            s->ox[last_idx] = c1x; s->oy[last_idx] = c1y;
+            last_idx = shape_add_node(s, x, y, 0);
+            if (last_idx < 0) return 0;
+            s->ix[last_idx] = c2x; s->iy[last_idx] = c2y;
+            st.qx = qx; st.qy = qy;
+            st.cx = x; st.cy = y; st.prev = up;
+            continue;
+        }
+        if (up == 'A') {
+            double v[7];
+            for (int k = 0; k < 3; k++) {
+                if (!parse_number(d, len, &pos, &v[k])) return 0;
+            }
+            /* flags are single characters 0/1 */
+            skip_sep(d, len, &pos);
+            if (pos >= len || (d[pos] != '0' && d[pos] != '1')) return 0;
+            v[3] = d[pos] == '1' ? 1 : 0; pos++;
+            skip_sep(d, len, &pos);
+            if (pos >= len || (d[pos] != '0' && d[pos] != '1')) return 0;
+            v[4] = d[pos] == '1' ? 1 : 0; pos++;
+            for (int k = 5; k < 7; k++) {
+                if (!parse_number(d, len, &pos, &v[k])) return 0;
+            }
+            double x = v[5], y = v[6];
+            if (cmd == 'a') { x += st.cx; y += st.cy; }
+            double cub[8][6];
+            int nc = 0;
+            arc_to_cubics(st.cx, st.cy, v[0], v[1], v[2], (int)v[3], (int)v[4], x, y, cub, &nc);
+            for (int k = 0; k < nc; k++) {
+                s->ox[last_idx] = cub[k][0]; s->oy[last_idx] = cub[k][1];
+                last_idx = shape_add_node(s, cub[k][4], cub[k][5], 0);
+                if (last_idx < 0) return 0;
+                s->ix[last_idx] = cub[k][2]; s->iy[last_idx] = cub[k][3];
+            }
+            st.cx = x; st.cy = y; st.prev = 'A';
+            continue;
+        }
+        return 0;
+    }
+    return s->n_nodes > 0;
+}
+
+/* ---- attribute helpers ------------------------------------------------- */
+typedef struct { CPLUS_NULLABLE const char *start; size_t len; } Span;
+
+typedef struct {
+    char name[28];
+    Span val;
+} Attr;
+
+static inline int span_eq(Span sp, const char *lit) {
+    size_t n = strlen(lit);
+    return sp.len == n && strncmp(sp.start, lit, n) == 0;
+}
+
+static void decode_span(Span sp, char *out, size_t cap) {
+    size_t o = 0;
+    for (size_t i = 0; i < sp.len && o + 1 < cap; i++) {
+        char c = sp.start[i];
+        if (c == '&') {
+            size_t j = i + 1;
+            while (j < sp.len && sp.start[j] != ';' && j - i < 10) j++;
+            if (j < sp.len && sp.start[j] == ';') {
+                Span ent = {sp.start + i + 1, j - i - 1};
+                char repl = 0;
+                if (span_eq(ent, "amp")) repl = '&';
+                else if (span_eq(ent, "lt")) repl = '<';
+                else if (span_eq(ent, "gt")) repl = '>';
+                else if (span_eq(ent, "quot")) repl = '"';
+                else if (span_eq(ent, "apos")) repl = '\'';
+                else if (ent.len > 1 && ent.start[0] == '#') {
+                    int code = 0;
+                    if (ent.start[1] == 'x' || ent.start[1] == 'X') {
+                        for (size_t k = 2; k < ent.len; k++) {
+                            int h = hex_val(ent.start[k]);
+                            if (h < 0) { code = 0; break; }
+                            code = code * 16 + h;
+                        }
+                    } else {
+                        for (size_t k = 1; k < ent.len; k++) {
+                            if (ent.start[k] < '0' || ent.start[k] > '9') { code = 0; break; }
+                            code = code * 10 + (ent.start[k] - '0');
+                        }
+                    }
+                    if (code > 0 && code < 128) repl = (char)code;
+                }
+                if (repl != 0) {
+                    out[o++] = repl;
+                    i = j;
+                    continue;
+                }
+            }
+        }
+        out[o++] = c;
+    }
+    out[o] = '\0';
+}
+
+static void span_copy(Span sp, char *out, size_t cap) {
+    size_t n = sp.len;
+    if (n >= cap) n = cap - 1;
+    memcpy(out, sp.start, n);
+    out[n] = '\0';
+}
+
+/* ---- transform lists --------------------------------------------------- */
+static int svg_parse_transform(const char *s, Mat *out) {
+    Mat m = mat_identity();
+    size_t len = strlen(s), pos = 0;
+    while (1) {
+        skip_sep(s, len, &pos);
+        if (pos >= len) break;
+        size_t ns = pos;
+        while (pos < len && (isalpha((unsigned char)s[pos]))) pos++;
+        if (pos == ns) return 0;
+        char fname[24];
+        size_t nl = pos - ns;
+        if (nl >= sizeof fname) nl = sizeof(fname) - 1;
+        memcpy(fname, s + ns, nl);
+        fname[nl] = '\0';
+        while (pos < len && s[pos] == ' ') pos++;
+        if (pos >= len || s[pos] != '(') return 0;
+        pos++;
+        size_t vs = pos;
+        while (pos < len && s[pos] != ')') pos++;
+        if (pos >= len) return 0;
+        char args[256];
+        size_t al = pos - vs;
+        if (al >= sizeof args) al = sizeof(args) - 1;
+        memcpy(args, s + vs, al);
+        args[al] = '\0';
+        pos++;
+        double v[6];
+        int n = parse_number_list(args, v, 6);
+        Mat t = mat_identity();
+        if (strcmp(fname, "translate") == 0) {
+            if (n < 1) return 0;
+            t = mat_translate(v[0], n > 1 ? v[1] : 0.0);
+        } else if (strcmp(fname, "scale") == 0) {
+            if (n < 1) return 0;
+            t = mat_scale(v[0], n > 1 ? v[1] : v[0]);
+        } else if (strcmp(fname, "rotate") == 0) {
+            if (n < 1) return 0;
+            if (n >= 3) {
+                t = mat_mul(mat_translate(v[1], v[2]), mat_rotate_deg(v[0]));
+                t = mat_mul(t, mat_translate(-v[1], -v[2]));
+            } else {
+                t = mat_rotate_deg(v[0]);
+            }
+        } else if (strcmp(fname, "skewX") == 0) {
+            if (n < 1) return 0;
+            t.a = 1; t.b = 0; t.c = tan(v[0] * M_PI / 180.0); t.d = 1; t.e = 0; t.f = 0;
+        } else if (strcmp(fname, "skewY") == 0) {
+            if (n < 1) return 0;
+            t.a = 1; t.b = tan(v[0] * M_PI / 180.0); t.c = 0; t.d = 1; t.e = 0; t.f = 0;
+        } else if (strcmp(fname, "matrix") == 0) {
+            if (n != 6) return 0;
+            t.a = v[0]; t.b = v[1]; t.c = v[2]; t.d = v[3]; t.e = v[4]; t.f = v[5];
+        } else {
+            return 0;
+        }
+        m = mat_mul(m, t);
+    }
+    *out = m;
+    return 1;
+}
+
+/* ---- styles ------------------------------------------------------------ */
+typedef struct {
+    int has_fill, has_stroke;
+    double fr, fg, fb, sr, sg, sb;
+    double sw, fill_op, stroke_op, opacity;
+} Style;
+
+static void style_default(Style *st) {
+    st->has_fill = 1;
+    st->fr = 0; st->fg = 0; st->fb = 0;
+    st->has_stroke = 0;
+    st->sr = 0; st->sg = 0; st->sb = 0;
+    st->sw = 1.0;
+    st->fill_op = 1.0;
+    st->stroke_op = 1.0;
+    st->opacity = 1.0;
+}
+
+static int style_apply_prop(Style *st, const char *name, const char *val) {
+    while (*name == ' ') name++;
+    while (*val == ' ') val++;
+    if (strcmp(name, "fill") == 0) {
+        if (strcmp(val, "none") == 0) { st->has_fill = 0; return 1; }
+        double r, g, b;
+        if (!color_parse(val, &r, &g, &b)) return 0;
+        st->has_fill = 1; st->fr = r; st->fg = g; st->fb = b;
+        return 1;
+    }
+    if (strcmp(name, "stroke") == 0) {
+        if (strcmp(val, "none") == 0) { st->has_stroke = 0; return 1; }
+        double r, g, b;
+        if (!color_parse(val, &r, &g, &b)) return 0;
+        st->has_stroke = 1; st->sr = r; st->sg = g; st->sb = b;
+        return 1;
+    }
+    if (strcmp(name, "stroke-width") == 0) {
+        double v;
+        if (parse_number_list(val, &v, 1) != 1 || v < 0) return 0;
+        st->sw = v;
+        return 1;
+    }
+    if (strcmp(name, "opacity") == 0) {
+        double v;
+        if (parse_number_list(val, &v, 1) != 1) return 0;
+        st->opacity = clamp01(v);
+        return 1;
+    }
+    if (strcmp(name, "fill-opacity") == 0) {
+        double v;
+        if (parse_number_list(val, &v, 1) != 1) return 0;
+        st->fill_op = clamp01(v);
+        return 1;
+    }
+    if (strcmp(name, "stroke-opacity") == 0) {
+        double v;
+        if (parse_number_list(val, &v, 1) != 1) return 0;
+        st->stroke_op = clamp01(v);
+        return 1;
+    }
+    return 1; /* other props are ignored */
+}
+
+static int style_apply_inline(Style *st, const char *style) {
+    char buf[1024];
+    snprintf(buf, sizeof buf, "%s", style);
+    char *p = buf;
+    while (*p != '\0') {
+        char *semi = strchr(p, ';');
+        if (semi != NULL) *semi = '\0';
+        char *colon = strchr(p, ':');
+        if (colon != NULL) {
+            *colon = '\0';
+            const char *v = colon + 1;
+            while (*v == ' ') v++;
+            if (!style_apply_prop(st, p, v)) return 0;
+        }
+        if (semi == NULL) break;
+        p = semi + 1;
+    }
+    return 1;
+}
+
+/* ---- parser ------------------------------------------------------------ */
+typedef struct {
+    const char *src;
+    size_t len, pos;
+    Style style[24];
+    Mat xf[24];
+    int depth;
+    int err;
+    char errmsg[200];
+} SParser;
+
+static void sp_set_err(SParser *p, const char *msg) {
+    if (!p->err) {
+        p->err = 1;
+        snprintf(p->errmsg, sizeof p->errmsg, "%s (at byte %lu)", msg, (unsigned long)p->pos);
+    }
+}
+
+static CPLUS_NULLABLE Shape *doc_add(Doc *d) {
+    if (d->n >= CINK_MAX_SHAPES) return NULL;
+    Shape *s = &d->shapes[d->n++];
+    shape_defaults(s);
+    return s;
+}
+
+static void apply_style_to_shape(Shape *s, const Style *st, Mat xf) {
+    s->has_fill = st->has_fill;
+    s->fr = st->fr; s->fg = st->fg; s->fb = st->fb;
+    s->has_stroke = st->has_stroke;
+    s->sr = st->sr; s->sg = st->sg; s->sb = st->sb;
+    s->stroke_width = st->sw;
+    s->fill_op = st->fill_op;
+    s->stroke_op = st->stroke_op;
+    s->opacity = st->opacity;
+    shape_set_mat(s, xf);
+}
+
+static int attr_index(const Attr *attrs, int n, const char *name) {
+    for (int i = 0; i < n; i++) {
+        if (strcmp(attrs[i].name, name) == 0) return i;
+    }
+    return -1;
+}
+
+static double span_leading_number(Span sp, double fallback) {
+    char buf[64];
+    span_copy(sp, buf, sizeof buf);
+    double v;
+    if (parse_number_list(buf, &v, 1) != 1) return fallback;
+    return v;
+}
+
+/* Reads attributes up to the closing '>' / '/>' (self_closing set). */
+static int sp_read_tag(SParser *p, char *tag, size_t tagcap, Attr *attrs, int max_attrs,
+                       int *self_closing) {
+    const char *src = p->src;
+    size_t len = p->len;
+    size_t i = p->pos;
+    size_t ts = i;
+    while (i < len && (isalnum((unsigned char)src[i]) || src[i] == '-' || src[i] == '_' || src[i] == ':')) i++;
+    size_t tl = i - ts;
+    if (tl >= tagcap) tl = tagcap - 1;
+    memcpy(tag, src + ts, tl);
+    tag[tl] = '\0';
+    int na = 0;
+    *self_closing = 0;
+    while (i < len) {
+        while (i < len && (isspace((unsigned char)src[i]))) i++;
+        if (i >= len) { p->pos = i; return 0; }
+        if (src[i] == '>') { i++; break; }
+        if (src[i] == '/' && i + 1 < len && src[i + 1] == '>') { *self_closing = 1; i += 2; break; }
+        if (src[i] == '/') { i++; continue; }
+        size_t ns = i;
+        while (i < len && src[i] != '=' && src[i] != '>' && !isspace((unsigned char)src[i]) && src[i] != '/') i++;
+        size_t nl = i - ns;
+        char aname[28];
+        if (nl >= sizeof aname) nl = sizeof(aname) - 1;
+        memcpy(aname, src + ns, nl);
+        aname[nl] = '\0';
+        while (i < len && isspace((unsigned char)src[i])) i++;
+        Span val = {NULL, 0};
+        if (i < len && src[i] == '=') {
+            i++;
+            while (i < len && isspace((unsigned char)src[i])) i++;
+            if (i < len && (src[i] == '"' || src[i] == '\'')) {
+                char q = src[i++];
+                size_t vs = i;
+                while (i < len && src[i] != q) i++;
+                if (i >= len) { p->pos = i; return 0; }
+                val.start = src + vs;
+                val.len = i - vs;
+                i++;
+            } else {
+                size_t vs = i;
+                while (i < len && !isspace((unsigned char)src[i]) && src[i] != '>' && !(src[i] == '/' && i + 1 < len && src[i + 1] == '>')) i++;
+                val.start = src + vs;
+                val.len = i - vs;
+            }
+        }
+        if (nl > 0 && na < max_attrs) {
+            memcpy(attrs[na].name, aname, nl + 1);
+            attrs[na].val = val;
+            na++;
+        }
+    }
+    p->pos = i;
+    return na;
+}
+
+/* Apply transform + presentation attributes of one element to a group state. */
+static int sp_apply_group_attrs(SParser *p, const Attr *attrs, int na, Style *st, Mat *xf) {
+    int it = attr_index(attrs, na, "transform");
+    if (it >= 0) {
+        char buf[512];
+        span_copy(attrs[it].val, buf, sizeof buf);
+        Mat t;
+        if (!svg_parse_transform(buf, &t)) return 0;
+        *xf = mat_mul(*xf, t);
+    }
+    for (int i = 0; i < na; i++) {
+        if (strcmp(attrs[i].name, "style") == 0) {
+            char buf[1024];
+            span_copy(attrs[i].val, buf, sizeof buf);
+            if (!style_apply_inline(st, buf)) return 0;
+        } else if (i != it && strcmp(attrs[i].name, "id") != 0 &&
+                   strcmp(attrs[i].name, "class") != 0 && strcmp(attrs[i].name, "xmlns") != 0 &&
+                   strcmp(attrs[i].name, "width") != 0 && strcmp(attrs[i].name, "height") != 0 &&
+                   strcmp(attrs[i].name, "viewBox") != 0 && strcmp(attrs[i].name, "version") != 0 &&
+                   strcmp(attrs[i].name, "x") != 0 && strcmp(attrs[i].name, "y") != 0) {
+            char name[60], val[256];
+            span_copy(attrs[i].val, val, sizeof val);
+            if (!style_apply_prop(st, attrs[i].name, val)) return 0;
+        }
+    }
+    return 1;
+}
+
+static CPLUS_NULLABLE const char *TAG_SKIP_TO_CLOSE(const char *src, size_t len, size_t from, const char *tag) {
+    char pat[64];
+    snprintf(pat, sizeof pat, "</%s", tag);
+    size_t pl = strlen(pat);
+    for (size_t i = from; i + pl <= len; i++) {
+        if (strncmp(src + i, pat, pl) == 0) return src + i + pl;
+    }
+    return NULL;
+}
+
+static int svg_parse(const char *src, size_t len, Doc *doc, CPLUS_NULLABLE char *errbuf, size_t errcap) {
+    SParser p;
+    memset(&p, 0, sizeof p);
+    p.src = src;
+    p.len = len;
+    style_default(&p.style[0]);
+    p.xf[0] = mat_identity();
+    doc->n = 0;
+    doc->vb_x = 0; doc->vb_y = 0; doc->vb_w = 800; doc->vb_h = 600;
+    doc->width = 0; doc->height = 0;
+    doc->has_vb = 0;
+    int saw_svg = 0;
+    int overflow = 0;
+
+    while (p.pos < len && !p.err) {
+        size_t q = p.pos;
+        while (q < len && src[q] != '<') q++;
+        p.pos = q;
+        if (q >= len) break;
+        if (q + 4 <= len && strncmp(src + q, "<!--", 4) == 0) {
+            size_t e = q + 4;
+            int closed = 0;
+            while (e + 3 <= len) {
+                if (strncmp(src + e, "-->", 3) == 0) { e += 3; closed = 1; break; }
+                e++;
+            }
+            if (!closed) { p.pos = len; sp_set_err(&p, "unterminated comment"); break; }
+            p.pos = e;
+            continue;
+        }
+        if (q + 9 <= len && strncmp(src + q, "<![CDATA[", 9) == 0) {
+            size_t e = q + 9;
+            int closed = 0;
+            while (e + 3 <= len) {
+                if (strncmp(src + e, "]]>", 3) == 0) { e += 3; closed = 1; break; }
+                e++;
+            }
+            if (!closed) { p.pos = len; sp_set_err(&p, "unterminated CDATA"); break; }
+            p.pos = e;
+            continue;
+        }
+        if (q + 2 <= len && (src[q + 1] == '?' || src[q + 1] == '!')) {
+            size_t e = q + 2;
+            while (e < len && src[e] != '>') e++;
+            if (e >= len) { p.pos = len; sp_set_err(&p, "unterminated declaration"); break; }
+            p.pos = e + 1;
+            continue;
+        }
+        if (q + 2 <= len && src[q + 1] == '/') {
+            p.pos = q + 2;
+            char tag[40];
+            Attr attrs[4];
+            int sc = 0;
+            sp_read_tag(&p, tag, sizeof tag, attrs, 4, &sc);
+            if (strcmp(tag, "g") == 0 && p.depth > 0) p.depth--;
+            continue;
+        }
+        p.pos = q + 1;
+        char tag[40];
+        Attr attrs[48];
+        int sc = 0;
+        int na = sp_read_tag(&p, tag, sizeof tag, attrs, 48, &sc);
+        if (p.pos >= len) {
+            sp_set_err(&p, "unterminated tag");
+            break;
+        }
+        if (strcmp(tag, "svg") == 0) {
+            saw_svg = 1;
+            int iv = attr_index(attrs, na, "viewBox");
+            if (iv < 0) iv = attr_index(attrs, na, "viewbox");
+            if (iv >= 0) {
+                char buf[128];
+                span_copy(attrs[iv].val, buf, sizeof buf);
+                double v[4];
+                if (parse_number_list(buf, v, 4) == 4 && v[2] > 0 && v[3] > 0) {
+                    doc->vb_x = v[0]; doc->vb_y = v[1]; doc->vb_w = v[2]; doc->vb_h = v[3];
+                    doc->has_vb = 1;
+                } else {
+                    sp_set_err(&p, "bad viewBox");
+                    break;
+                }
+            }
+            int iw = attr_index(attrs, na, "width");
+            int ih = attr_index(attrs, na, "height");
+            if (iw >= 0) doc->width = span_leading_number(attrs[iw].val, 0);
+            if (ih >= 0) doc->height = span_leading_number(attrs[ih].val, 0);
+            Style st = p.style[0];
+            Mat xf = p.xf[0];
+            if (!sp_apply_group_attrs(&p, attrs, na, &st, &xf)) {
+                sp_set_err(&p, "bad svg attribute");
+                break;
+            }
+            if (p.depth == 0) { p.style[0] = st; p.xf[0] = xf; }
+            continue;
+        }
+        if (strcmp(tag, "g") == 0) {
+            Style st = p.style[p.depth];
+            Mat xf = p.xf[p.depth];
+            if (!sp_apply_group_attrs(&p, attrs, na, &st, &xf)) {
+                sp_set_err(&p, "bad group attribute");
+                break;
+            }
+            if (!sc && p.depth + 1 < 24) {
+                p.depth++;
+                p.style[p.depth] = st;
+                p.xf[p.depth] = xf;
+            }
+            continue;
+        }
+        if (strcmp(tag, "defs") == 0 || strcmp(tag, "style") == 0 || strcmp(tag, "script") == 0 ||
+            strcmp(tag, "title") == 0 || strcmp(tag, "desc") == 0 || strcmp(tag, "metadata") == 0) {
+            if (!sc) {
+                const char *after = TAG_SKIP_TO_CLOSE(src, len, p.pos, tag);
+                if (after == NULL) { p.pos = len; sp_set_err(&p, "unterminated element"); break; }
+                p.pos = (size_t)(after - src);
+            }
+            continue;
+        }
+        int is_shape = strcmp(tag, "rect") == 0 || strcmp(tag, "circle") == 0 ||
+                       strcmp(tag, "ellipse") == 0 || strcmp(tag, "line") == 0 ||
+                       strcmp(tag, "polyline") == 0 || strcmp(tag, "polygon") == 0 ||
+                       strcmp(tag, "path") == 0 || strcmp(tag, "text") == 0;
+        if (!is_shape) continue;
+        Style st = p.style[p.depth];
+        Mat xf = p.xf[p.depth];
+        int it = attr_index(attrs, na, "transform");
+        Mat local = mat_identity();
+        int bad = 0;
+        if (it >= 0) {
+            char buf[512];
+            span_copy(attrs[it].val, buf, sizeof buf);
+            if (!svg_parse_transform(buf, &local)) bad = 1;
+        }
+        for (int i = 0; i < na; i++) {
+            if (strcmp(attrs[i].name, "style") == 0) {
+                char buf[1024];
+                span_copy(attrs[i].val, buf, sizeof buf);
+                if (!style_apply_inline(&st, buf)) bad = 1;
+            } else if (strcmp(attrs[i].name, "fill") == 0 || strcmp(attrs[i].name, "stroke") == 0 ||
+                       strcmp(attrs[i].name, "stroke-width") == 0 || strcmp(attrs[i].name, "opacity") == 0 ||
+                       strcmp(attrs[i].name, "fill-opacity") == 0 || strcmp(attrs[i].name, "stroke-opacity") == 0) {
+                char buf[256];
+                span_copy(attrs[i].val, buf, sizeof buf);
+                if (!style_apply_prop(&st, attrs[i].name, buf)) bad = 1;
+            }
+        }
+        Mat world = mat_mul(xf, local);
+        if (bad) { sp_set_err(&p, "bad shape attribute"); break; }
+        Shape *s = doc_add(doc);
+        if (s == NULL) { overflow = 1; continue; }
+        int id = attr_index(attrs, na, "id");
+        if (id >= 0) {
+            char buf[48];
+            span_copy(attrs[id].val, buf, sizeof buf);
+            snprintf(s->name, sizeof s->name, "%s", buf);
+        }
+        apply_style_to_shape(s, &st, world);
+        int ok = 1;
+        if (strcmp(tag, "rect") == 0) {
+            s->kind = SK_RECT;
+            int i1 = attr_index(attrs, na, "x"), i2 = attr_index(attrs, na, "y");
+            int i3 = attr_index(attrs, na, "width"), i4 = attr_index(attrs, na, "height");
+            int i5 = attr_index(attrs, na, "rx"), i6 = attr_index(attrs, na, "ry");
+            s->x = i1 >= 0 ? span_leading_number(attrs[i1].val, 0) : 0;
+            s->y = i2 >= 0 ? span_leading_number(attrs[i2].val, 0) : 0;
+            s->w = i3 >= 0 ? span_leading_number(attrs[i3].val, 0) : 0;
+            s->h = i4 >= 0 ? span_leading_number(attrs[i4].val, 0) : 0;
+            s->rx = i5 >= 0 ? span_leading_number(attrs[i5].val, 0) : 0;
+            s->ry = i6 >= 0 ? span_leading_number(attrs[i6].val, 0) : 0;
+            if (s->w <= 0 || s->h <= 0) ok = 0;
+        } else if (strcmp(tag, "circle") == 0) {
+            s->kind = SK_CIRCLE;
+            int i1 = attr_index(attrs, na, "cx"), i2 = attr_index(attrs, na, "cy");
+            int i3 = attr_index(attrs, na, "r");
+            s->cx = i1 >= 0 ? span_leading_number(attrs[i1].val, 0) : 0;
+            s->cy = i2 >= 0 ? span_leading_number(attrs[i2].val, 0) : 0;
+            s->r = i3 >= 0 ? span_leading_number(attrs[i3].val, 0) : 0;
+            if (s->r <= 0) ok = 0;
+        } else if (strcmp(tag, "ellipse") == 0) {
+            s->kind = SK_ELLIPSE;
+            int i1 = attr_index(attrs, na, "cx"), i2 = attr_index(attrs, na, "cy");
+            int i3 = attr_index(attrs, na, "rx"), i4 = attr_index(attrs, na, "ry");
+            s->cx = i1 >= 0 ? span_leading_number(attrs[i1].val, 0) : 0;
+            s->cy = i2 >= 0 ? span_leading_number(attrs[i2].val, 0) : 0;
+            s->erx = i3 >= 0 ? span_leading_number(attrs[i3].val, 0) : 0;
+            s->ery = i4 >= 0 ? span_leading_number(attrs[i4].val, 0) : 0;
+            if (s->erx <= 0 || s->ery <= 0) ok = 0;
+        } else if (strcmp(tag, "line") == 0) {
+            s->kind = SK_LINE;
+            s->has_fill = 0;
+            int i1 = attr_index(attrs, na, "x1"), i2 = attr_index(attrs, na, "y1");
+            int i3 = attr_index(attrs, na, "x2"), i4 = attr_index(attrs, na, "y2");
+            s->x1 = i1 >= 0 ? span_leading_number(attrs[i1].val, 0) : 0;
+            s->y1 = i2 >= 0 ? span_leading_number(attrs[i2].val, 0) : 0;
+            s->x2 = i3 >= 0 ? span_leading_number(attrs[i3].val, 0) : 0;
+            s->y2 = i4 >= 0 ? span_leading_number(attrs[i4].val, 0) : 0;
+        } else if (strcmp(tag, "polyline") == 0 || strcmp(tag, "polygon") == 0) {
+            int ip = attr_index(attrs, na, "points");
+            if (ip < 0) { ok = 0; }
+            else {
+                char buf[4096];
+                span_copy(attrs[ip].val, buf, sizeof buf);
+                double v[2 * CINK_MAX_NODES];
+                int n = parse_number_list(buf, v, 2 * CINK_MAX_NODES);
+                s->kind = SK_PATH;
+                s->n_nodes = 0;
+                s->n_sub = 0;
+                if (n < 4) { ok = 0; }
+                for (int k = 0; k + 1 < n; k += 2) {
+                    if (shape_add_node(s, v[k], v[k + 1], k == 0) < 0) { ok = 0; break; }
+                }
+                if (ok && strcmp(tag, "polygon") == 0 && s->n_sub > 0) s->sub_closed[0] = 1;
+            }
+        } else if (strcmp(tag, "path") == 0) {
+            s->kind = SK_PATH;
+            int ip = attr_index(attrs, na, "d");
+            if (ip < 0) { ok = 0; }
+            else {
+                size_t dcap = attrs[ip].val.len + 1;
+                char *dbuf = (char *)malloc(dcap);
+                if (dbuf == NULL) { ok = 0; }
+                else {
+                    span_copy(attrs[ip].val, dbuf, dcap);
+                    ok = path_parse_d(s, dbuf, strlen(dbuf));
+                    free(dbuf);
+                }
+            }
+        } else if (strcmp(tag, "text") == 0) {
+            s->kind = SK_TEXT;
+            int i1 = attr_index(attrs, na, "x"), i2 = attr_index(attrs, na, "y");
+            int i3 = attr_index(attrs, 48, "font-size"), i4 = attr_index(attrs, 48, "text-anchor");
+            s->x = i1 >= 0 ? span_leading_number(attrs[i1].val, 0) : 0;
+            s->y = i2 >= 0 ? span_leading_number(attrs[i2].val, 0) : 0;
+            s->font_size = i3 >= 0 ? span_leading_number(attrs[i3].val, 16) : 16;
+            if (s->font_size <= 0) s->font_size = 16;
+            if (i4 >= 0) {
+                char ab[24];
+                span_copy(attrs[i4].val, ab, sizeof ab);
+                if (strcmp(ab, "middle") == 0) s->anchor = 1;
+                else if (strcmp(ab, "end") == 0) s->anchor = 2;
+            }
+            /* collect text content up to </text> */
+            if (!sc) {
+                size_t cs = p.pos;
+                size_t ce = cs;
+                size_t after = len;
+                CPLUS_NULLABLE const char *close = TAG_SKIP_TO_CLOSE(src, len, cs, "text");
+                if (close != NULL) {
+                    after = (size_t)(close - src);
+                    ce = cs;
+                    int found = 0;
+                    for (size_t k = cs; k + 6 <= len; k++) {
+                        if (src[k] == '<' && src[k + 1] == '/' && strncmp(src + k + 2, "text", 4) == 0) {
+                            ce = k;
+                            found = 1;
+                            break;
+                        }
+                    }
+                    if (!found) ce = after;
+                    while (after < len && src[after] != '>') after++;
+                    if (after < len) after++;
+                } else {
+                    ce = len;
+                }
+                Span sp = {src + cs, ce - cs};
+                char stripped[1024];
+                size_t so = 0;
+                int intag = 0;
+                for (size_t i = 0; i < sp.len && so + 1 < sizeof stripped; i++) {
+                    char ch = sp.start[i];
+                    if (ch == '<') { intag = 1; continue; }
+                    if (ch == '>') { intag = 0; continue; }
+                    if (!intag) stripped[so++] = ch;
+                }
+                stripped[so] = '\0';
+                Span sp2 = {stripped, so};
+                char raw[1024];
+                decode_span(sp2, raw, sizeof raw);
+                size_t o = 0;
+                for (size_t i = 0; raw[i] != '\0' && o + 1 < sizeof s->text; i++) s->text[o++] = raw[i];
+                s->text[o] = '\0';
+                size_t a = 0, b = o;
+                while (a < b && isspace((unsigned char)s->text[a])) a++;
+                while (b > a && isspace((unsigned char)s->text[b - 1])) b--;
+                memmove(s->text, s->text + a, b - a);
+                s->text[b - a] = '\0';
+                p.pos = after;
+            }
+            if (s->name[0] == '\0') snprintf(s->name, sizeof s->name, "text");
+        }
+        if (!ok) {
+            doc->n--;
+            sp_set_err(&p, "invalid shape geometry");
+            break;
+        }
+    }
+    if (!p.err && !saw_svg) sp_set_err(&p, "no <svg> element");
+    if (p.err) {
+        if (errbuf != NULL && errcap > 0) snprintf(errbuf, errcap, "%s", p.errmsg);
+        return 0;
+    }
+    if (overflow && errbuf != NULL && errcap > 0) {
+        snprintf(errbuf, errcap, "document exceeds %d shapes", CINK_MAX_SHAPES);
+        return 0;
+    }
+    if (doc->width <= 0) doc->width = doc->has_vb ? doc->vb_w : 800;
+    if (doc->height <= 0) doc->height = doc->has_vb ? doc->vb_h : 600;
+    if (!doc->has_vb) { doc->vb_x = 0; doc->vb_y = 0; doc->vb_w = doc->width; doc->vb_h = doc->height; }
+    return 1;
+}
+
+/* ---- serialiser -------------------------------------------------------- */
+static inline const char *shape_kind_name(int k) {
+    switch (k) {
+        case SK_RECT: return "rect";
+        case SK_CIRCLE: return "circle";
+        case SK_ELLIPSE: return "ellipse";
+        case SK_LINE: return "line";
+        case SK_TEXT: return "text";
+        default: return "path";
+    }
+}
+
+static void path_append_d(const Shape *s, Str *out) {
+    int sub = 0;
+    for (int i = 0; i < s->n_nodes; i++) {
+        int first = (sub < s->n_sub) ? s->sub_first[sub] : 0;
+        if (i == first) {
+            char a[32], b[32];
+            fmt_num(a, sizeof a, s->nx[i]); fmt_num(b, sizeof b, s->ny[i]);
+            str_addf(out, "M %s %s", a, b);
+            sub++;
+        } else {
+            int prev = i - 1;
+            int has_c1 = dabs(s->ox[prev] - s->nx[prev]) > 1e-9 || dabs(s->oy[prev] - s->ny[prev]) > 1e-9;
+            int has_c2 = dabs(s->ix[i] - s->nx[i]) > 1e-9 || dabs(s->iy[i] - s->ny[i]) > 1e-9;
+            if (has_c1 || has_c2) {
+                char v[6][32];
+                fmt_num(v[0], 32, s->ox[prev]); fmt_num(v[1], 32, s->oy[prev]);
+                fmt_num(v[2], 32, s->ix[i]); fmt_num(v[3], 32, s->iy[i]);
+                fmt_num(v[4], 32, s->nx[i]); fmt_num(v[5], 32, s->ny[i]);
+                str_addf(out, " C %s %s %s %s %s %s", v[0], v[1], v[2], v[3], v[4], v[5]);
+            } else {
+                char a[32], b[32];
+                fmt_num(a, sizeof a, s->nx[i]); fmt_num(b, sizeof b, s->ny[i]);
+                str_addf(out, " L %s %s", a, b);
+            }
+        }
+        /* close subpath once its last node has been written */
+        if (sub > 0 && sub <= s->n_sub && i == s->sub_end[sub - 1] - 1 && s->sub_closed[sub - 1]) {
+            int f = s->sub_first[sub - 1];
+            int has_c1 = dabs(s->ox[i] - s->nx[i]) > 1e-9 || dabs(s->oy[i] - s->ny[i]) > 1e-9;
+            int has_c2 = dabs(s->ix[f] - s->nx[f]) > 1e-9 || dabs(s->iy[f] - s->ny[f]) > 1e-9;
+            if ((has_c1 || has_c2) && i != f) {
+                char v[6][32];
+                fmt_num(v[0], 32, s->ox[i]); fmt_num(v[1], 32, s->oy[i]);
+                fmt_num(v[2], 32, s->ix[f]); fmt_num(v[3], 32, s->iy[f]);
+                fmt_num(v[4], 32, s->nx[f]); fmt_num(v[5], 32, s->ny[f]);
+                str_addf(out, " C %s %s %s %s %s %s", v[0], v[1], v[2], v[3], v[4], v[5]);
+            }
+            str_add(out, " Z");
+        }
+    }
+}
+
+static void svg_escape(Str *out, const char *t) {
+    for (size_t i = 0; t[i] != '\0'; i++) {
+        char c = t[i];
+        if (c == '&') str_add(out, "&amp;");
+        else if (c == '<') str_add(out, "&lt;");
+        else if (c == '>') str_add(out, "&gt;");
+        else if (c == '"') str_add(out, "&quot;");
+        else str_addc(out, c);
+    }
+}
+
+static void shape_paint_attrs(const Shape *s, Str *out) {
+    char hx[16], num[32];
+    if (s->has_fill) {
+        hex_color(hx, sizeof hx, s->fr, s->fg, s->fb);
+        str_addf(out, " fill=\"%s\"", hx);
+    } else {
+        str_add(out, " fill=\"none\"");
+    }
+    if (s->has_stroke) {
+        hex_color(hx, sizeof hx, s->sr, s->sg, s->sb);
+        str_addf(out, " stroke=\"%s\"", hx);
+        fmt_num(num, sizeof num, s->stroke_width);
+        str_addf(out, " stroke-width=\"%s\"", num);
+    }
+    if (dabs(s->opacity - 1.0) > 1e-9) {
+        snprintf(num, sizeof num, "%.4g", s->opacity);
+        str_addf(out, " opacity=\"%s\"", num);
+    }
+    if (dabs(s->fill_op - 1.0) > 1e-9) {
+        snprintf(num, sizeof num, "%.4g", s->fill_op);
+        str_addf(out, " fill-opacity=\"%s\"", num);
+    }
+    if (dabs(s->stroke_op - 1.0) > 1e-9) {
+        snprintf(num, sizeof num, "%.4g", s->stroke_op);
+        str_addf(out, " stroke-opacity=\"%s\"", num);
+    }
+    if (!mat_is_identity(&(Mat){s->xf[0], s->xf[1], s->xf[2], s->xf[3], s->xf[4], s->xf[5]})) {
+        char m[6][24];
+        snprintf(m[0], 24, "%.6g", s->xf[0]); snprintf(m[1], 24, "%.6g", s->xf[1]);
+        snprintf(m[2], 24, "%.6g", s->xf[2]); snprintf(m[3], 24, "%.6g", s->xf[3]);
+        snprintf(m[4], 24, "%.6g", s->xf[4]); snprintf(m[5], 24, "%.6g", s->xf[5]);
+        str_addf(out, " transform=\"matrix(%s %s %s %s %s %s)\"", m[0], m[1], m[2], m[3], m[4], m[5]);
+    }
+}
+
+static void shape_default_name(const Shape *s, int idx, char *out, size_t cap) {
+    const char *kind = s->kind == SK_RECT ? "rect" : s->kind == SK_CIRCLE ? "circle" :
+                       s->kind == SK_ELLIPSE ? "ellipse" : s->kind == SK_LINE ? "line" :
+                       s->kind == SK_TEXT ? "text" : "path";
+    snprintf(out, cap, "%s-%d", kind, idx + 1);
+}
+
+static CPLUS_NULLABLE char *svg_serialize(const Doc *d, CPLUS_NULLABLE size_t *out_len) {
+    Str out;
+    str_init(&out);
+    str_addf(&out, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"%g\" height=\"%g\" viewBox=\"%g %g %g %g\">\n",
+             d->width, d->height, d->vb_x, d->vb_y, d->vb_w, d->vb_h);
+    for (int i = 0; i < d->n; i++) {
+        const Shape *s = &d->shapes[i];
+        char nm[64];
+        if (s->name[0] != '\0') snprintf(nm, sizeof nm, "%s", s->name);
+        else shape_default_name(s, i, nm, sizeof nm);
+        char num[32];
+        str_add(&out, "  <");
+        if (s->kind == SK_RECT) {
+            str_addf(&out, "rect id=\""); svg_escape(&out, nm); str_add(&out, "\"");
+            fmt_num(num, sizeof num, s->x); str_addf(&out, " x=\"%s\"", num);
+            fmt_num(num, sizeof num, s->y); str_addf(&out, " y=\"%s\"", num);
+            fmt_num(num, sizeof num, s->w); str_addf(&out, " width=\"%s\"", num);
+            fmt_num(num, sizeof num, s->h); str_addf(&out, " height=\"%s\"", num);
+            if (s->rx > 0) { fmt_num(num, sizeof num, s->rx); str_addf(&out, " rx=\"%s\"", num); }
+            if (s->ry > 0) { fmt_num(num, sizeof num, s->ry); str_addf(&out, " ry=\"%s\"", num); }
+            shape_paint_attrs(s, &out);
+            str_add(&out, "/>\n");
+        } else if (s->kind == SK_CIRCLE) {
+            str_addf(&out, "circle id=\""); svg_escape(&out, nm); str_add(&out, "\"");
+            fmt_num(num, sizeof num, s->cx); str_addf(&out, " cx=\"%s\"", num);
+            fmt_num(num, sizeof num, s->cy); str_addf(&out, " cy=\"%s\"", num);
+            fmt_num(num, sizeof num, s->r); str_addf(&out, " r=\"%s\"", num);
+            shape_paint_attrs(s, &out);
+            str_add(&out, "/>\n");
+        } else if (s->kind == SK_ELLIPSE) {
+            str_addf(&out, "ellipse id=\""); svg_escape(&out, nm); str_add(&out, "\"");
+            fmt_num(num, sizeof num, s->cx); str_addf(&out, " cx=\"%s\"", num);
+            fmt_num(num, sizeof num, s->cy); str_addf(&out, " cy=\"%s\"", num);
+            fmt_num(num, sizeof num, s->erx); str_addf(&out, " rx=\"%s\"", num);
+            fmt_num(num, sizeof num, s->ery); str_addf(&out, " ry=\"%s\"", num);
+            shape_paint_attrs(s, &out);
+            str_add(&out, "/>\n");
+        } else if (s->kind == SK_LINE) {
+            str_addf(&out, "line id=\""); svg_escape(&out, nm); str_add(&out, "\"");
+            fmt_num(num, sizeof num, s->x1); str_addf(&out, " x1=\"%s\"", num);
+            fmt_num(num, sizeof num, s->y1); str_addf(&out, " y1=\"%s\"", num);
+            fmt_num(num, sizeof num, s->x2); str_addf(&out, " x2=\"%s\"", num);
+            fmt_num(num, sizeof num, s->y2); str_addf(&out, " y2=\"%s\"", num);
+            shape_paint_attrs(s, &out);
+            str_add(&out, "/>\n");
+        } else if (s->kind == SK_TEXT) {
+            str_addf(&out, "text id=\""); svg_escape(&out, nm); str_add(&out, "\"");
+            fmt_num(num, sizeof num, s->x); str_addf(&out, " x=\"%s\"", num);
+            fmt_num(num, sizeof num, s->y); str_addf(&out, " y=\"%s\"", num);
+            fmt_num(num, sizeof num, s->font_size); str_addf(&out, " font-size=\"%s\"", num);
+            if (s->anchor == 1) str_add(&out, " text-anchor=\"middle\"");
+            if (s->anchor == 2) str_add(&out, " text-anchor=\"end\"");
+            shape_paint_attrs(s, &out);
+            str_add(&out, ">");
+            svg_escape(&out, s->text);
+            str_add(&out, "</text>\n");
+        } else {
+            str_addf(&out, "path id=\""); svg_escape(&out, nm); str_add(&out, "\" d=\"");
+            path_append_d(s, &out);
+            str_add(&out, "\"");
+            shape_paint_attrs(s, &out);
+            str_add(&out, "/>\n");
+        }
+    }
+    str_add(&out, "</svg>\n");
+    if (out.data == NULL) {
+        out.data = (char *)malloc(1);
+        if (out.data != NULL) out.data[0] = '\0';
+        out.len = 0;
+    }
+    if (out_len != NULL) *out_len = out.len;
+    return out.data;
+}
+
+static CPLUS_NULLABLE char *read_whole_file(const char *path, CPLUS_NULLABLE size_t *out_len) {
+    FILE *f = fopen(path, "rb");
+    if (f == NULL) return NULL;
+    CPLUS_NULLABLE char *buf = NULL;
+    long sz = -1;
+    if (fseek(f, 0, SEEK_END) == 0) sz = ftell(f);
+    if (sz >= 0 && sz <= 32 * 1024 * 1024 && fseek(f, 0, SEEK_SET) == 0) {
+        buf = (CPLUS_NULLABLE char *)malloc((size_t)sz + 1);
+        if (buf != NULL) {
+            size_t got = fread(buf, 1, (size_t)sz, f);
+            buf[got] = '\0';
+            if (out_len != NULL) *out_len = got;
+        }
+    }
+    fclose(f);
+    return buf;
+}
+
+static int write_whole_file(const char *path, const char *data, size_t len) {
+    FILE *f = fopen(path, "wb");
+    if (f == NULL) return 0;
+    size_t wrote = fwrite(data, 1, len, f);
+    int ok = wrote == len;
+    if (fclose(f) != 0) ok = 0;
+    return ok;
+}
+
+static CPLUS_NULLABLE Doc *doc_new(void) {
+    Doc *d = (Doc *)calloc(1, sizeof(Doc));
+    if (d == NULL) return NULL;
+    d->vb_x = 0; d->vb_y = 0; d->vb_w = 800; d->vb_h = 600;
+    d->width = 800; d->height = 600;
+    return d;
+}
+
+static int doc_load_file(Doc *d, const char *path, CPLUS_NULLABLE char *errbuf, size_t errcap) {
+    size_t len = 0;
+    char *src = read_whole_file(path, &len);
+    if (src == NULL) {
+        if (errbuf != NULL) snprintf(errbuf, errcap, "cannot read %s", path);
+        return 0;
+    }
+    int ok = svg_parse(src, len, d, errbuf, errcap);
+    free(src);
+    return ok;
+}
+
+static int doc_save_file(const Doc *d, const char *path) {
+    size_t len = 0;
+    char *data = svg_serialize(d, &len);
+    if (data == NULL) return 0;
+    int ok = write_whole_file(path, data, len);
+    free(data);
+    return ok;
+}
+
+#endif

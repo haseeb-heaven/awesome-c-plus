@@ -1,0 +1,1491 @@
+/* cinkscape — gui.hp: SDL3 vector editor window.
+ *
+ * Layout: a toolbar (tools + actions), the rendered canvas, a layers panel
+ * and a status bar. The canvas shows the same software-rasterised RGBA frame
+ * that `cinkscape render` writes to PNG, with vector overlays (selection box,
+ * scale handles, bezier nodes and handles) drawn on top through SDL.
+ *
+ * Tools: Select/move/scale, Node edit, Bezier pen, Rect, Ellipse, Line, Text.
+ * Keyboard: V N B R E L T, Cmd+Z / Shift+Cmd+Z, Cmd+S, Cmd+E, Delete,
+ * arrows nudge, +/- zoom, 0 fit, S snap toggle, G grid cycle, F fill cycle.
+ *
+ * `--script file` replays scripted input through the real SDL event queue
+ * (SDL_PushEvent) so GUI behaviour is covered end to end by tests.
+ */
+#ifndef CINK_GUI_HP
+#define CINK_GUI_HP
+
+#include "stdlib/gfx_sdl3.hp"
+#include "edit.hp"
+
+#define GUI_TOOLBAR_H 46
+#define GUI_PANEL_W 224
+#define GUI_STATUS_H 26
+#define GUI_MAX_BTNS 32
+
+enum { TOOL_SELECT = 0, TOOL_NODE, TOOL_BEZIER, TOOL_RECT, TOOL_ELLIPSE, TOOL_LINE, TOOL_TEXT };
+enum {
+    DRAG_NONE = 0, DRAG_MOVE, DRAG_SCALE, DRAG_NODE, DRAG_HIN, DRAG_HOUT, DRAG_PAN,
+    DRAG_RECT, DRAG_ELLIPSE, DRAG_LINE, DRAG_BEZ_HANDLE
+};
+
+typedef struct Gui {
+    Editor ed;
+    cplus_gfx_window g;
+    CPLUS_NULLABLE SDL_Texture *tex;
+    Image img;
+    int win_w, win_h, canvas_w, canvas_h;
+    int dirty;
+    double zoom, view_ox, view_oy;
+    int tool, dragging;
+    int drag_node, drag_handle, drag_idx;
+    double mouse_x, mouse_y;
+    double press_wx, press_wy;
+    double anchor_x, anchor_y, applied_dx, applied_dy;
+    Shape drag_orig;
+    double node_ox, node_oy, node_hix, node_hiy, node_hox, node_hoy;
+    Box scale_box;
+    int snap_hit;
+    double snap_x, snap_y;
+    int pending_snapshot;
+    int bezier_idx;
+    int text_edit;
+    int running;
+    int frame;
+    int shot_frames;
+    char shot_path[400];
+    char file_path[400];
+    double last_click_t;
+    double last_click_x, last_click_y;
+    char msg[160];
+    /* script */
+    CPLUS_NULLABLE char *script_src;
+    size_t script_len, script_pos;
+    int script_wait;
+    char script_shot[400];
+    int script_has_shot;
+    int script_used;
+    /* buttons */
+    int btn_n;
+    int btn_x[GUI_MAX_BTNS], btn_w[GUI_MAX_BTNS], btn_id[GUI_MAX_BTNS];
+    int pbtn_n;
+    int pbtn_x[8], pbtn_w[8], pbtn_id[8];
+} Gui;
+
+/* ---- small SDL drawing helpers ---------------------------------------- */
+static void g_fill(Gui *a, double x, double y, double w, double h, int r, int gg, int b, int al) {
+    if (a->g.renderer == NULL) return;
+    SDL_SetRenderDrawBlendMode(a->g.renderer, SDL_BLENDMODE_BLEND);
+    SDL_SetRenderDrawColor(a->g.renderer, (Uint8)r, (Uint8)gg, (Uint8)b, (Uint8)al);
+    SDL_FRect fr = {(float)x, (float)y, (float)w, (float)h};
+    SDL_RenderFillRect(a->g.renderer, &fr);
+}
+
+static void g_stroke(Gui *a, double x, double y, double w, double h, int r, int gg, int b, int al) {
+    if (a->g.renderer == NULL) return;
+    SDL_SetRenderDrawBlendMode(a->g.renderer, SDL_BLENDMODE_BLEND);
+    SDL_SetRenderDrawColor(a->g.renderer, (Uint8)r, (Uint8)gg, (Uint8)b, (Uint8)al);
+    SDL_FRect fr = {(float)x, (float)y, (float)w, (float)h};
+    SDL_RenderRect(a->g.renderer, &fr);
+}
+
+static void g_line(Gui *a, double x1, double y1, double x2, double y2, int r, int gg, int b, int al) {
+    if (a->g.renderer == NULL) return;
+    SDL_SetRenderDrawBlendMode(a->g.renderer, SDL_BLENDMODE_BLEND);
+    SDL_SetRenderDrawColor(a->g.renderer, (Uint8)r, (Uint8)gg, (Uint8)b, (Uint8)al);
+    SDL_RenderLine(a->g.renderer, (float)x1, (float)y1, (float)x2, (float)y2);
+}
+
+static void g_text(Gui *a, double x, double y, const char *t, int r, int gg, int b) {
+    if (a->g.renderer == NULL || t == NULL) return;
+    SDL_SetRenderDrawColor(a->g.renderer, (Uint8)r, (Uint8)gg, (Uint8)b, 255);
+    SDL_RenderDebugText(a->g.renderer, (float)x, (float)y, t);
+}
+
+static void g_circle_fill(Gui *a, double cx, double cy, double rad, int r, int gg, int b) {
+    for (int dy = -(int)rad; dy <= (int)rad; dy++) {
+        int dx = (int)sqrt((double)((int)rad * (int)rad - dy * dy));
+        g_fill(a, cx - dx, cy + dy, 2 * dx + 1, 1, r, gg, b, 255);
+    }
+}
+
+static double gui_now(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
+
+static void gui_set_msg(Gui *a, const char *m) {
+    snprintf(a->msg, sizeof a->msg, "%s", m);
+}
+
+/* ---- coordinate mapping ------------------------------------------------ */
+static double gx_of(Gui *a, double wx) { return a->view_ox + wx * a->zoom; }
+static double gy_of(Gui *a, double wy) { return a->view_oy + wy * a->zoom; }
+static double wx_of(Gui *a, double sx) { return (sx - a->view_ox) / a->zoom; }
+static double wy_of(Gui *a, double sy) { return (sy - a->view_oy) / a->zoom; }
+
+static void gui_fit(Gui *a) {
+    Doc *d = a->ed.doc;
+    double vbw = d->vb_w > 0 ? d->vb_w : 800, vbh = d->vb_h > 0 ? d->vb_h : 600;
+    double zx = (double)a->canvas_w / vbw, zy = (double)a->canvas_h / vbh;
+    double z = zx < zy ? zx : zy;
+    z *= 0.92;
+    if (z <= 0) z = 1;
+    a->zoom = z;
+    a->view_ox = ((double)a->canvas_w - vbw * z) / 2.0 - d->vb_x * z;
+    a->view_oy = GUI_TOOLBAR_H + ((double)a->canvas_h - vbh * z) / 2.0 - d->vb_y * z;
+    a->dirty = 1;
+}
+
+static void gui_zoom_at(Gui *a, double factor, double sx, double sy) {
+    double wx = wx_of(a, sx), wy = wy_of(a, sy);
+    double nz = a->zoom * factor;
+    if (nz < 0.02) nz = 0.02;
+    if (nz > 64.0) nz = 64.0;
+    a->zoom = nz;
+    a->view_ox = sx - wx * nz;
+    a->view_oy = sy - wy * nz;
+    a->dirty = 1;
+}
+
+/* 8 bounding-box handles, clockwise from top-left. */
+static void box_handles(const Box *b, double hx[8], double hy[8]) {
+    double mx = (b->x0 + b->x1) / 2.0, my = (b->y0 + b->y1) / 2.0;
+    hx[0] = b->x0; hy[0] = b->y0;
+    hx[1] = mx;    hy[1] = b->y0;
+    hx[2] = b->x1; hy[2] = b->y0;
+    hx[3] = b->x1; hy[3] = my;
+    hx[4] = b->x1; hy[4] = b->y1;
+    hx[5] = mx;    hy[5] = b->y1;
+    hx[6] = b->x0; hy[6] = b->y1;
+    hx[7] = b->x0; hy[7] = my;
+}
+
+/* ---- toolbar / panel --------------------------------------------------- */
+static void gui_layout_buttons(Gui *a) {
+    static const int ids[14] = {100 + TOOL_SELECT, 100 + TOOL_NODE, 100 + TOOL_BEZIER, 100 + TOOL_RECT,
+                                100 + TOOL_ELLIPSE, 100 + TOOL_LINE, 100 + TOOL_TEXT, 200, 201, 202, 203, 206, 204, 205};
+    static const char *labels[14] = {"V Select", "N Node", "B Bezier", "R Rect", "E Ellipse", "L Line",
+                                     "T Text", "Undo", "Redo", "Snap", "Grid", "Fit", "Save", "PNG"};
+    static const int widths[14] = {78, 68, 74, 64, 76, 62, 60, 54, 54, 54, 54, 44, 54, 48};
+    int x = 8;
+    a->btn_n = 0;
+    for (int i = 0; i < 14; i++) {
+        if (i == 7 || i == 11) x += 8;
+        a->btn_x[i] = x;
+        a->btn_w[i] = widths[i];
+        a->btn_id[i] = ids[i];
+        a->btn_n++;
+        x += widths[i] + 4;
+    }
+    (void)labels;
+}
+
+static const char *gui_btn_label(int id) {
+    switch (id) {
+        case 100 + TOOL_SELECT: return "V Select";
+        case 100 + TOOL_NODE: return "N Node";
+        case 100 + TOOL_BEZIER: return "B Bezier";
+        case 100 + TOOL_RECT: return "R Rect";
+        case 100 + TOOL_ELLIPSE: return "E Ellipse";
+        case 100 + TOOL_LINE: return "L Line";
+        case 100 + TOOL_TEXT: return "T Text";
+        case 200: return "Undo";
+        case 201: return "Redo";
+        case 202: return "Snap";
+        case 203: return "Grid";
+        case 206: return "Fit";
+        case 204: return "Save";
+        case 205: return "PNG";
+        case 210: return "Raise";
+        case 211: return "Lower";
+        case 212: return "Del";
+        case 213: return "Fill";
+        case 214: return "Edge";
+        default: return "?";
+    }
+}
+
+static void gui_layout_panel(Gui *a) {
+    static const int ids[5] = {210, 211, 212, 213, 214};
+    static const int widths[5] = {42, 42, 32, 34, 36};
+    int x = a->win_w - GUI_PANEL_W + 8;
+    int y_gap = 4;
+    a->pbtn_n = 0;
+    for (int i = 0; i < 5; i++) {
+        a->pbtn_x[i] = x;
+        a->pbtn_w[i] = widths[i];
+        a->pbtn_id[i] = ids[i];
+        a->pbtn_n++;
+        x += widths[i] + y_gap;
+    }
+}
+
+static int gui_layer_row_y(Gui *a, int row) {
+    return GUI_TOOLBAR_H + 30 + row * 22;
+}
+
+/* ---- actions ------------------------------------------------------------ */
+static void gui_save_svg(Gui *a) {
+    if (a->file_path[0] == '\0') snprintf(a->file_path, sizeof a->file_path, "cinkscape-out.svg");
+    if (doc_save_file(a->ed.doc, a->file_path)) {
+        char m[400];
+        snprintf(m, sizeof m, "saved %s", a->file_path);
+        gui_set_msg(a, m);
+    } else {
+        gui_set_msg(a, "save failed");
+    }
+    a->dirty = 1;
+}
+
+static void gui_export_png_to(Gui *a, const char *out_path) {
+    char path[420];
+    snprintf(path, sizeof path, "%s", out_path);
+    size_t n = strlen(path);
+    if (n > 4 && strcmp(path + n - 4, ".svg") == 0) {
+        snprintf(path + n - 4, sizeof path - (n - 4), ".png");
+    }
+    Doc *d = a->ed.doc;
+    int w = (int)(d->vb_w > 0 ? d->vb_w : 800), h = (int)(d->vb_h > 0 ? d->vb_h : 600);
+    if (w > 4096 || h > 4096) { w = 800; h = 600; }
+    double sx = (double)w / d->vb_w, sy = (double)h / d->vb_h;
+    Mat view = {sx, 0, 0, sy, -d->vb_x * sx, -d->vb_y * sy};
+    unsigned char bg[4] = {255, 255, 255, 255};
+    Image im;
+    if (render_doc(d, w, h, &view, 2, bg, &im)) {
+        int ok = png_write(path, im.px, im.w, im.h);
+        img_free(&im);
+        char m[420];
+        snprintf(m, sizeof m, ok ? "exported %s" : "PNG export failed", path);
+        gui_set_msg(a, m);
+    } else {
+        gui_set_msg(a, "PNG export failed");
+    }
+    a->dirty = 1;
+}
+
+static void gui_export_png(Gui *a) {
+    char base[420];
+    snprintf(base, sizeof base, "%s", a->file_path[0] ? a->file_path : "cinkscape-out.svg");
+    size_t n = strlen(base);
+    if (n > 4 && strcmp(base + n - 4, ".png") == 0) gui_export_png_to(a, base);
+    else if (n > 4 && strcmp(base + n - 4, ".svg") == 0) {
+        snprintf(base + n - 4, sizeof base - (n - 4), ".png");
+        gui_export_png_to(a, base);
+    } else {
+        gui_export_png_to(a, base);
+    }
+}
+
+static const char *FILL_PALETTE[] = {"#6680f2", "#e5484d", "#2fa36b", "#ffb020", "#8e4ec6", "#12a594", "#1d2433", "#ffffff"};
+static const char *STROKE_PALETTE[] = {"#1d2433", "#e5484d", "#4460e6", "#12a594"};
+
+static void gui_cycle_fill(Gui *a) {
+    Editor *e = &a->ed;
+    if (e->sel < 0 || e->sel >= e->doc->n) return;
+    Shape *s = &e->doc->shapes[e->sel];
+    const char *cur = "#000000";
+    if (s->has_fill) hex_color((char[16]){0}, 16, s->fr, s->fg, s->fb);
+    int count = (int)(sizeof(FILL_PALETTE) / sizeof(FILL_PALETTE[0]));
+    int idx = -1;
+    for (int i = 0; i < count; i++) if (strcmp(FILL_PALETTE[i], cur) == 0) idx = i;
+    int next = (idx + 1) % (count + 1);
+    hist_snapshot(e);
+    if (next == count) {
+        s->has_fill = 0;
+        gui_set_msg(a, "fill none");
+    } else {
+        double r, g, b;
+        color_parse(FILL_PALETTE[next], &r, &g, &b);
+        s->has_fill = 1; s->fr = r; s->fg = g; s->fb = b;
+        gui_set_msg(a, "fill changed");
+    }
+    a->dirty = 1;
+}
+
+static void gui_cycle_stroke(Gui *a) {
+    Editor *e = &a->ed;
+    if (e->sel < 0 || e->sel >= e->doc->n) return;
+    Shape *s = &e->doc->shapes[e->sel];
+    hist_snapshot(e);
+    if (!s->has_stroke) {
+        s->has_stroke = 1;
+        s->sr = 29; s->sg = 36; s->sb = 51;
+        if (s->stroke_width < 1) s->stroke_width = 2;
+        gui_set_msg(a, "stroke added");
+    } else {
+        int count = (int)(sizeof(STROKE_PALETTE) / sizeof(STROKE_PALETTE[0]));
+        int idx = -1;
+        for (int i = 0; i < count; i++) {
+            double r, g, b;
+            if (color_parse(STROKE_PALETTE[i], &r, &g, &b) && dabs(r - s->sr) < 1 && dabs(g - s->sg) < 1 && dabs(b - s->sb) < 1) idx = i;
+        }
+        if (idx + 1 >= count) { s->has_stroke = 0; gui_set_msg(a, "stroke none"); }
+        else {
+            double r, g, b;
+            color_parse(STROKE_PALETTE[idx + 1], &r, &g, &b);
+            s->sr = r; s->sg = g; s->sb = b;
+            gui_set_msg(a, "stroke changed");
+        }
+    }
+    a->dirty = 1;
+}
+
+static void gui_action(Gui *a, int id) {
+    Editor *e = &a->ed;
+    if (id >= 100 && id < 100 + 20) {
+        a->tool = id - 100;
+        a->text_edit = 0;
+        char m[64];
+        snprintf(m, sizeof m, "tool: %s", gui_btn_label(id));
+        gui_set_msg(a, m);
+        a->dirty = 1;
+        return;
+    }
+    switch (id) {
+        case 200:
+            if (editor_undo(e)) { a->text_edit = 0; }
+            a->dirty = 1;
+            break;
+        case 201:
+            if (editor_redo(e)) { a->text_edit = 0; }
+            a->dirty = 1;
+            break;
+        case 202:
+            e->snap = !e->snap;
+            gui_set_msg(a, e->snap ? "snap on" : "snap off");
+            a->dirty = 1;
+            break;
+        case 203: {
+            double g = e->grid;
+            if (g >= 16) e->grid = 0;
+            else if (g >= 8) e->grid = 16;
+            else if (g >= 4) e->grid = 8;
+            else e->grid = 4;
+            char m[48];
+            snprintf(m, sizeof m, "grid: %g", e->grid);
+            gui_set_msg(a, m);
+            a->dirty = 1;
+            break;
+        }
+        case 204: gui_save_svg(a); break;
+        case 205: gui_export_png(a); break;
+        case 206: gui_fit(a); gui_set_msg(a, "fit view"); break;
+        case 210:
+            if (e->sel >= 0) {
+                if (e->sel + 1 < e->doc->n) {
+                    hist_snapshot(e);
+                    doc_raise_shape(e->doc, e->sel);
+                    e->sel++;
+                    gui_set_msg(a, "raised");
+                } else gui_set_msg(a, "already on top");
+            }
+            a->dirty = 1;
+            break;
+        case 211:
+            if (e->sel > 0 && e->sel < e->doc->n) {
+                hist_snapshot(e);
+                doc_lower_shape(e->doc, e->sel);
+                e->sel--;
+                gui_set_msg(a, "lowered");
+            } else if (e->sel == 0) {
+                gui_set_msg(a, "already at bottom");
+            }
+            a->dirty = 1;
+            break;
+        case 212:
+            if (e->sel >= 0 && e->sel < e->doc->n) {
+                hist_snapshot(e);
+                doc_delete_shape(e->doc, e->sel);
+                e->sel = -1;
+                e->node_sel = -1;
+                a->text_edit = 0;
+                gui_set_msg(a, "deleted");
+            }
+            a->dirty = 1;
+            break;
+        case 213: gui_cycle_fill(a); break;
+        case 214: gui_cycle_stroke(a); break;
+        default: break;
+    }
+}
+
+/* ---- scripted input ---------------------------------------------------- */
+static int script_next_line(Gui *a, char *out, size_t cap) {
+    if (a->script_src == NULL) return 0;
+    if (a->script_pos >= a->script_len) return 0;
+    size_t p = a->script_pos;
+    size_t s = p;
+    while (p < a->script_len && a->script_src[p] != '\n') p++;
+    size_t e = p;
+    if (p < a->script_len) p++;
+    a->script_pos = p;
+    if (e > s && a->script_src[e - 1] == '\r') e--;
+    size_t n = e - s;
+    if (n >= cap) n = cap - 1;
+    memcpy(out, a->script_src + s, n);
+    out[n] = '\0';
+    return 1;
+}
+
+static SDL_Keycode key_from_name(const char *k) {
+    if (strlen(k) == 1) {
+        char c = k[0];
+        if (c >= 'a' && c <= 'z') return (SDL_Keycode)(SDLK_A + (c - 'a'));
+        if (c >= 'A' && c <= 'Z') return (SDL_Keycode)(SDLK_A + (c - 'A'));
+        if (c >= '0' && c <= '9') return (SDL_Keycode)(SDLK_0 + (c - '0'));
+        if (c == ' ') return SDLK_SPACE;
+        if (c == '+') return SDLK_EQUALS;
+        if (c == '-') return SDLK_MINUS;
+    }
+    if (strcmp(k, "escape") == 0) return SDLK_ESCAPE;
+    if (strcmp(k, "enter") == 0) return SDLK_RETURN;
+    if (strcmp(k, "delete") == 0) return SDLK_DELETE;
+    if (strcmp(k, "backspace") == 0) return SDLK_BACKSPACE;
+    if (strcmp(k, "up") == 0) return SDLK_UP;
+    if (strcmp(k, "down") == 0) return SDLK_DOWN;
+    if (strcmp(k, "left") == 0) return SDLK_LEFT;
+    if (strcmp(k, "right") == 0) return SDLK_RIGHT;
+    if (strcmp(k, "plus") == 0) return SDLK_EQUALS;
+    if (strcmp(k, "minus") == 0) return SDLK_MINUS;
+    if (strcmp(k, "tab") == 0) return SDLK_TAB;
+    return SDLK_UNKNOWN;
+}
+
+static void push_motion(Gui *a, double x, double y, Uint32 buttons) {
+    SDL_Event ev;
+    memset(&ev, 0, sizeof ev);
+    ev.type = SDL_EVENT_MOUSE_MOTION;
+    ev.motion.x = (float)x;
+    ev.motion.y = (float)y;
+    ev.motion.state = buttons;
+    SDL_PushEvent(&ev);
+}
+
+static void push_button(Gui *a, double x, double y, int down, Uint8 button) {
+    SDL_Event ev;
+    memset(&ev, 0, sizeof ev);
+    ev.type = down ? SDL_EVENT_MOUSE_BUTTON_DOWN : SDL_EVENT_MOUSE_BUTTON_UP;
+    ev.button.x = (float)x;
+    ev.button.y = (float)y;
+    ev.button.button = button;
+    ev.button.clicks = 1;
+    SDL_PushEvent(&ev);
+}
+
+static void push_key(Gui *a, SDL_Keycode key, SDL_Keymod mod) {
+    SDL_Event ev;
+    memset(&ev, 0, sizeof ev);
+    ev.type = SDL_EVENT_KEY_DOWN;
+    ev.key.key = key;
+    ev.key.mod = mod;
+    ev.key.scancode = SDL_GetScancodeFromKey(key, NULL);
+    SDL_PushEvent(&ev);
+    SDL_Event up;
+    memset(&up, 0, sizeof up);
+    up.type = SDL_EVENT_KEY_UP;
+    up.key.key = key;
+    up.key.mod = mod;
+    SDL_PushEvent(&up);
+}
+
+static char SCRIPT_TEXT_BUF[160];
+
+static void push_text(Gui *a, const char *text) {
+    SDL_Event ev;
+    memset(&ev, 0, sizeof ev);
+    ev.type = SDL_EVENT_TEXT_INPUT;
+    snprintf(SCRIPT_TEXT_BUF, sizeof SCRIPT_TEXT_BUF, "%s", text);
+    ev.text.text = SCRIPT_TEXT_BUF;
+    SDL_PushEvent(&ev);
+}
+
+/* Executes one script line. Returns 0 when the script is finished. */
+static int gui_script_step(Gui *a) {
+    if (a->script_src == NULL) return 0;
+    if (a->script_wait > 0) {
+        a->script_wait--;
+        return 1;
+    }
+    char line[400];
+    if (!script_next_line(a, line, sizeof line)) return 0;
+    /* strip leading spaces */
+    char *p = line;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p == '\0' || *p == '#') return 1;
+    char cmd[32];
+    size_t k = 0;
+    while (p[k] != '\0' && p[k] != ' ' && k + 1 < sizeof cmd) { cmd[k] = p[k]; k++; }
+    cmd[k] = '\0';
+    char *rest = p + k;
+    while (*rest == ' ') rest++;
+    double v[4];
+    int nv = parse_number_list(rest, v, 4);
+    if (strcmp(cmd, "wait") == 0 && nv >= 1) {
+        double t0 = gui_now();
+        while ((gui_now() - t0) * 1000.0 < v[0]) SDL_Delay(5);
+    } else if (strcmp(cmd, "move") == 0 && nv >= 2) {
+        push_motion(a, v[0], v[1], 0);
+    } else if (strcmp(cmd, "down") == 0 && nv >= 2) {
+        push_motion(a, v[0], v[1], 0);
+        push_button(a, v[0], v[1], 1, SDL_BUTTON_LEFT);
+    } else if (strcmp(cmd, "up") == 0 && nv >= 2) {
+        push_motion(a, v[0], v[1], SDL_BUTTON_LMASK);
+        push_button(a, v[0], v[1], 0, SDL_BUTTON_LEFT);
+    } else if (strcmp(cmd, "click") == 0 && nv >= 2) {
+        push_motion(a, v[0], v[1], 0);
+        push_button(a, v[0], v[1], 1, SDL_BUTTON_LEFT);
+        push_button(a, v[0], v[1], 0, SDL_BUTTON_LEFT);
+    } else if (strcmp(cmd, "dblclick") == 0 && nv >= 2) {
+        push_motion(a, v[0], v[1], 0);
+        push_button(a, v[0], v[1], 1, SDL_BUTTON_LEFT);
+        push_button(a, v[0], v[1], 0, SDL_BUTTON_LEFT);
+        push_button(a, v[0], v[1], 1, SDL_BUTTON_LEFT);
+        push_button(a, v[0], v[1], 0, SDL_BUTTON_LEFT);
+    } else if (strcmp(cmd, "drag") == 0 && nv >= 4) {
+        double x0 = v[0], y0 = v[1], x1 = v[2], y1 = v[3];
+        push_motion(a, x0, y0, 0);
+        push_button(a, x0, y0, 1, SDL_BUTTON_LEFT);
+        for (int i = 1; i <= 6; i++) {
+            double t = (double)i / 6.0;
+            push_motion(a, x0 + (x1 - x0) * t, y0 + (y1 - y0) * t, SDL_BUTTON_LMASK);
+        }
+        push_button(a, x1, y1, 0, SDL_BUTTON_LEFT);
+    } else if (strcmp(cmd, "key") == 0 && rest[0] != '\0') {
+        SDL_Keymod mod = SDL_KMOD_NONE;
+        char buf[128];
+        snprintf(buf, sizeof buf, "%s", rest);
+        char *parts[6];
+        int np = 0;
+        char *q = buf;
+        while (*q != '\0' && np < 6) {
+            parts[np++] = q;
+            while (*q != '\0' && *q != '+') q++;
+            if (*q == '+') { *q = '\0'; q++; }
+        }
+        SDL_Keycode key = SDLK_UNKNOWN;
+        for (int i = 0; i < np; i++) {
+            if (strcmp(parts[i], "cmd") == 0) mod = (SDL_Keymod)(mod | SDL_KMOD_GUI);
+            else if (strcmp(parts[i], "shift") == 0) mod = (SDL_Keymod)(mod | SDL_KMOD_SHIFT);
+            else if (strcmp(parts[i], "ctrl") == 0) mod = (SDL_Keymod)(mod | SDL_KMOD_CTRL);
+            else if (strcmp(parts[i], "alt") == 0) mod = (SDL_Keymod)(mod | SDL_KMOD_ALT);
+            else key = key_from_name(parts[i]);
+        }
+        if (key != SDLK_UNKNOWN) push_key(a, key, mod);
+    } else if (strcmp(cmd, "text") == 0) {
+        push_text(a, rest);
+    } else if (strcmp(cmd, "shot") == 0) {
+        snprintf(a->script_shot, sizeof a->script_shot, "%s", rest);
+        a->script_has_shot = 1; /* captured after this frame renders */
+    } else if (strcmp(cmd, "save") == 0) {
+        snprintf(a->file_path, sizeof a->file_path, "%s", rest);
+        gui_save_svg(a);
+    } else if (strcmp(cmd, "export") == 0) {
+        gui_export_png_to(a, rest);
+    } else if (strcmp(cmd, "quit") == 0) {
+        a->running = 0;
+        return 0;
+    } else if (strcmp(cmd, "echo") == 0) {
+        printf("[script] %s\n", rest);
+        fflush(stdout);
+    }
+    return 1;
+}
+
+/* ---- window screenshot -------------------------------------------------- */
+static int gui_save_window_png(Gui *a, const char *path) {
+    if (a->g.renderer == NULL) return 0;
+    SDL_Surface *surf = SDL_RenderReadPixels(a->g.renderer, NULL);
+    if (surf == NULL) return 0;
+    SDL_Surface *conv = SDL_ConvertSurface(surf, SDL_PIXELFORMAT_RGBA32);
+    SDL_DestroySurface(surf);
+    if (conv == NULL) return 0;
+    int ok = png_write(path, (const unsigned char *)conv->pixels, conv->w, conv->h);
+    SDL_DestroySurface(conv);
+    return ok;
+}
+
+/* ---- input handling ----------------------------------------------------- */
+static void gui_canvas_press(Gui *a, double x, double y) {
+    Editor *e = &a->ed;
+    Doc *d = e->doc;
+    double wx = wx_of(a, x), wy = wy_of(a, y);
+    a->press_wx = wx;
+    a->press_wy = wy;
+    a->snap_hit = 0;
+    a->pending_snapshot = 0;
+
+    if (a->text_edit) {
+        a->text_edit = 0;
+    }
+
+    if (a->tool == TOOL_SELECT) {
+        if (e->sel >= 0 && e->sel < d->n) {
+            Box b;
+            if (shape_bbox(&d->shapes[e->sel], &b)) {
+                double hx[8], hy[8];
+                box_handles(&b, hx, hy);
+                for (int i = 0; i < 8; i++) {
+                    double sx = gx_of(a, hx[i]), sy = gy_of(a, hy[i]);
+                    if (dabs(x - sx) <= 6 && dabs(y - sy) <= 6) {
+                        a->dragging = DRAG_SCALE;
+                        a->drag_handle = i;
+                        a->scale_box = b;
+                        a->drag_orig = d->shapes[e->sel];
+                        a->pending_snapshot = 1;
+                        return;
+                    }
+                }
+            }
+        }
+        int hit = doc_hit_top(d, wx, wy, 5.0 / a->zoom);
+        if (hit >= 0) {
+            e->sel = hit;
+            e->node_sel = -1;
+            a->dragging = DRAG_MOVE;
+            Box b;
+            if (shape_bbox(&d->shapes[hit], &b)) {
+                a->anchor_x = b.x0;
+                a->anchor_y = b.y0;
+            } else {
+                a->anchor_x = 0;
+                a->anchor_y = 0;
+            }
+            a->applied_dx = 0;
+            a->applied_dy = 0;
+            a->pending_snapshot = 1;
+            char m[96];
+            snprintf(m, sizeof m, "selected #%d %s", hit, shape_kind_name(d->shapes[hit].kind));
+            gui_set_msg(a, m);
+        } else {
+            e->sel = -1;
+            e->node_sel = -1;
+            gui_set_msg(a, "selection cleared");
+        }
+        a->dirty = 1;
+        return;
+    }
+
+    if (a->tool == TOOL_NODE) {
+        if (e->sel >= 0 && e->sel < d->n && d->shapes[e->sel].kind == SK_PATH) {
+            Shape *s = &d->shapes[e->sel];
+            Mat m = shape_mat(s);
+            /* nodes first: a degenerate handle sits on its node and must not steal the hit */
+            for (int i = 0; i < s->n_nodes; i++) {
+                double px, py;
+                mat_apply(&m, s->nx[i], s->ny[i], &px, &py);
+                double sx = gx_of(a, px), sy = gy_of(a, py);
+                if (dabs(x - sx) <= 8 && dabs(y - sy) <= 8) {
+                    e->node_sel = i;
+                    a->dragging = DRAG_NODE;
+                    a->drag_node = i;
+                    if (!mat_is_identity(&m)) { hist_snapshot(e); shape_bake(s); }
+                    a->node_ox = s->nx[i]; a->node_oy = s->ny[i];
+                    a->node_hix = s->ix[i]; a->node_hiy = s->iy[i];
+                    a->node_hox = s->ox[i]; a->node_hoy = s->oy[i];
+                    a->pending_snapshot = 1;
+                    a->dirty = 1;
+                    return;
+                }
+            }
+            if (e->node_sel >= 0 && e->node_sel < s->n_nodes) {
+                double px, py, nsx, nsy, sx, sy;
+                mat_apply(&m, s->nx[e->node_sel], s->ny[e->node_sel], &px, &py);
+                nsx = gx_of(a, px); nsy = gy_of(a, py);
+                mat_apply(&m, s->ix[e->node_sel], s->iy[e->node_sel], &px, &py);
+                sx = gx_of(a, px); sy = gy_of(a, py);
+                if (dabs(x - sx) <= 7 && dabs(y - sy) <= 7 && (dabs(sx - nsx) > 2 || dabs(sy - nsy) > 2)) {
+                    a->dragging = DRAG_HIN;
+                    if (!mat_is_identity(&m)) { hist_snapshot(e); shape_bake(s); }
+                    a->pending_snapshot = 1;
+                    return;
+                }
+                mat_apply(&m, s->ox[e->node_sel], s->oy[e->node_sel], &px, &py);
+                sx = gx_of(a, px); sy = gy_of(a, py);
+                if (dabs(x - sx) <= 7 && dabs(y - sy) <= 7 && (dabs(sx - nsx) > 2 || dabs(sy - nsy) > 2)) {
+                    a->dragging = DRAG_HOUT;
+                    if (!mat_is_identity(&m)) { hist_snapshot(e); shape_bake(s); }
+                    a->pending_snapshot = 1;
+                    return;
+                }
+            }
+            /* double click on the outline inserts a node */
+            double now = gui_now();
+            int dbl = (now - a->last_click_t) < 0.45 && dabs(a->last_click_x - x) < 6 && dabs(a->last_click_y - y) < 6;
+            a->last_click_t = now;
+            a->last_click_x = x;
+            a->last_click_y = y;
+            if (dbl) {
+                double ndist = 0, near_x = 0, near_y = 0;
+                if (shape_nearest(s, wx, wy, &near_x, &near_y, &ndist, NULL) && ndist < 14.0 / a->zoom) {
+                    /* find the node whose outgoing segment contains the nearest point */
+                    Mat inv = mat_invert(shape_mat(s));
+                    double lx, ly;
+                    mat_apply(&inv, near_x, near_y, &lx, &ly);
+                    int best_a = -1;
+                    double best_t = 0, best_d = 1e30;
+                    for (int si = 0; si < s->n_sub; si++) {
+                        int first = s->sub_first[si], end = s->sub_end[si];
+                        int segs = end - first - 1 + (s->sub_closed[si] ? 1 : 0);
+                        for (int k = 0; k < segs; k++) {
+                            int na = first + k;
+                            int nb = (na + 1 < end) ? na + 1 : first;
+                            double t = 0;
+                            double d = 0;
+                            if (seg_is_line(s, na, nb)) {
+                                d = dist_point_seg(lx, ly, s->nx[na], s->ny[na], s->nx[nb], s->ny[nb], &t);
+                            } else {
+                                for (int q = 1; q < 64; q++) {
+                                    double tq = (double)q / 64.0;
+                                    double mt = 1.0 - tq;
+                                    double px = mt * mt * mt * s->nx[na] + 3 * mt * mt * tq * s->ox[na] + 3 * mt * tq * tq * s->ix[nb] + tq * tq * tq * s->nx[nb];
+                                    double py = mt * mt * mt * s->ny[na] + 3 * mt * mt * tq * s->oy[na] + 3 * mt * tq * tq * s->iy[nb] + tq * tq * tq * s->ny[nb];
+                                    double dd = sqrt((px - lx) * (px - lx) + (py - ly) * (py - ly));
+                                    if (dd < best_d) { best_d = dd; best_a = na; best_t = tq; }
+                                }
+                                continue;
+                            }
+                            if (d < best_d) { best_d = d; best_a = na; best_t = t; }
+                        }
+                    }
+                    if (best_a >= 0) {
+                        hist_snapshot(e);
+                        int at = shape_split_segment(s, best_a, best_t);
+                        if (at >= 0) {
+                            e->node_sel = at;
+                            gui_set_msg(a, "node inserted");
+                        }
+                    }
+                    a->dirty = 1;
+                }
+                return;
+            }
+        }
+        int hit = doc_hit_top(d, wx, wy, 5.0 / a->zoom);
+        if (hit >= 0) {
+            e->sel = hit;
+            e->node_sel = -1;
+            char m[96];
+            snprintf(m, sizeof m, "selected #%d %s", hit, shape_kind_name(d->shapes[hit].kind));
+            gui_set_msg(a, m);
+        } else {
+            e->sel = -1;
+            e->node_sel = -1;
+        }
+        a->dirty = 1;
+        return;
+    }
+
+    if (a->tool == TOOL_BEZIER) {
+        if (a->bezier_idx < 0 || a->bezier_idx >= d->n) {
+            hist_snapshot(e);
+            int idx = doc_add_path(d);
+            if (idx < 0) { gui_set_msg(a, "shape limit"); return; }
+            a->bezier_idx = idx;
+            e->sel = idx;
+            e->node_sel = -1;
+            Shape *p = &d->shapes[idx];
+            shape_add_line_node(p, wx, wy);
+            a->dragging = DRAG_BEZ_HANDLE;
+            a->pending_snapshot = 0;
+            gui_set_msg(a, "bezier: click to add nodes, click first node to close, Enter to finish");
+            a->dirty = 1;
+            return;
+        }
+        Shape *p = &d->shapes[a->bezier_idx];
+        /* click on the first node closes the path */
+        if (p->n_nodes >= 2) {
+            double fx = gx_of(a, p->nx[0]), fy = gy_of(a, p->ny[0]);
+            if (dabs(x - fx) <= 8 && dabs(y - fy) <= 8) {
+                p->sub_closed[p->n_sub - 1] = 1;
+                a->bezier_idx = -1;
+                gui_set_msg(a, "bezier closed");
+                a->dirty = 1;
+                return;
+            }
+        }
+        hist_snapshot(e);
+        shape_add_line_node(p, wx, wy);
+        a->dragging = DRAG_BEZ_HANDLE;
+        a->dirty = 1;
+        return;
+    }
+
+    if (a->tool == TOOL_RECT || a->tool == TOOL_ELLIPSE || a->tool == TOOL_LINE) {
+        double sx = snap_axis(e, -1, wx, 0, NULL), sy = snap_axis(e, -1, wy, 1, NULL);
+        hist_snapshot(e);
+        int idx = -1;
+        if (a->tool == TOOL_RECT) idx = doc_add_rect(d, sx, sy, 1, 1);
+        else if (a->tool == TOOL_ELLIPSE) idx = doc_add_ellipse(d, sx, sy, 1, 1);
+        else idx = doc_add_line(d, sx, sy, sx + 1, sy + 1);
+        if (idx < 0) { gui_set_msg(a, "shape limit"); return; }
+        e->sel = idx;
+        e->node_sel = -1;
+        a->anchor_x = sx;
+        a->anchor_y = sy;
+        a->dragging = a->tool == TOOL_RECT ? DRAG_RECT : (a->tool == TOOL_ELLIPSE ? DRAG_ELLIPSE : DRAG_LINE);
+        gui_set_msg(a, "drag to size");
+        a->dirty = 1;
+        return;
+    }
+
+    if (a->tool == TOOL_TEXT) {
+        int hit = doc_hit_top(d, wx, wy, 5.0 / a->zoom);
+        if (hit >= 0 && d->shapes[hit].kind == SK_TEXT) {
+            e->sel = hit;
+            e->node_sel = -1;
+            a->text_edit = 1;
+            gui_set_msg(a, "editing text");
+        } else {
+            hist_snapshot(e);
+            int idx = doc_add_text(d, wx, wy, "", 32.0);
+            if (idx < 0) { gui_set_msg(a, "shape limit"); return; }
+            e->sel = idx;
+            e->node_sel = -1;
+            a->text_edit = 1;
+            gui_set_msg(a, "type text, Enter to finish");
+        }
+        a->dirty = 1;
+        return;
+    }
+}
+
+static void gui_canvas_motion(Gui *a, double x, double y) {
+    Editor *e = &a->ed;
+    Doc *d = e->doc;
+    if (a->dragging == DRAG_NONE) return;
+    if (e->sel < 0 || e->sel >= d->n) return;
+    Shape *s = &d->shapes[e->sel];
+    double wx = wx_of(a, x), wy = wy_of(a, y);
+
+    if (a->dragging == DRAG_MOVE) {
+        double dx = wx - a->press_wx, dy = wy - a->press_wy;
+        if (dabs(dx) < 1e-9 && dabs(dy) < 1e-9) return;
+        if (a->pending_snapshot) { hist_snapshot(e); a->pending_snapshot = 0; }
+        double tx = a->anchor_x + dx, ty = a->anchor_y + dy;
+        double sx = snap_axis(e, e->sel, tx, 0, NULL);
+        double sy = snap_axis(e, e->sel, ty, 1, NULL);
+        dx += sx - tx;
+        dy += sy - ty;
+        double inc_x = dx - a->applied_dx, inc_y = dy - a->applied_dy;
+        shape_translate(s, inc_x, inc_y);
+        a->applied_dx = dx;
+        a->applied_dy = dy;
+        a->dirty = 1;
+        return;
+    }
+    if (a->dragging == DRAG_SCALE) {
+        if (a->pending_snapshot) { hist_snapshot(e); a->pending_snapshot = 0; }
+        const Box *b = &a->scale_box;
+        double mx = (b->x0 + b->x1) / 2.0, my = (b->y0 + b->y1) / 2.0;
+        int h = a->drag_handle;
+        int left = (h == 0 || h == 6 || h == 7), right = (h == 2 || h == 3 || h == 4);
+        int top = (h == 0 || h == 1 || h == 2), bottom = (h == 4 || h == 5 || h == 6);
+        double fixed_x = right ? b->x0 : (left ? b->x1 : mx);
+        double fixed_y = bottom ? b->y0 : (top ? b->y1 : my);
+        double target_x = right ? wx : (left ? wx : (right || left ? mx : 0));
+        double target_y = bottom ? wy : (top ? wy : 0);
+        if (!(right || left)) { target_x = mx; }
+        if (!(top || bottom)) { target_y = my; }
+        double w0 = b->x1 - b->x0, h0 = b->y1 - b->y0;
+        double sx = 1.0, sy = 1.0;
+        if (right || left) {
+            double moving_x = right ? b->x1 : b->x0;
+            double base = moving_x - fixed_x;
+            if (dabs(base) > 1e-9) sx = (target_x - fixed_x) / base;
+            if (dabs(sx) < 0.02) sx = sx < 0 ? -0.02 : 0.02;
+        }
+        if (top || bottom) {
+            double moving_y = bottom ? b->y1 : b->y0;
+            double base = moving_y - fixed_y;
+            if (dabs(base) > 1e-9) sy = (target_y - fixed_y) / base;
+            if (dabs(sy) < 0.02) sy = sy < 0 ? -0.02 : 0.02;
+        }
+        if (w0 < 1e-9) sx = 1.0;
+        if (h0 < 1e-9) sy = 1.0;
+        *s = a->drag_orig;
+        /* scale about the opposite corner (or centre along the fixed axis) */
+        shape_scale_about(s, sx, sy, fixed_x, fixed_y);
+        a->dirty = 1;
+        return;
+    }
+    if (a->dragging == DRAG_NODE) {
+        if (a->pending_snapshot) { hist_snapshot(e); a->pending_snapshot = 0; }
+        int i = a->drag_node;
+        double dx = wx - a->press_wx, dy = wy - a->press_wy;
+        double nx = a->node_ox + dx, ny = a->node_oy + dy;
+        double sx = snap_axis(e, e->sel, nx, 0, NULL), sy = snap_axis(e, e->sel, ny, 1, NULL);
+        dx += sx - nx;
+        dy += sy - ny;
+        s->nx[i] = a->node_ox + dx; s->ny[i] = a->node_oy + dy;
+        s->ix[i] = a->node_hix + dx; s->iy[i] = a->node_hiy + dy;
+        s->ox[i] = a->node_hox + dx; s->oy[i] = a->node_hoy + dy;
+        a->dirty = 1;
+        return;
+    }
+    if (a->dragging == DRAG_HIN) {
+        if (a->pending_snapshot) { hist_snapshot(e); a->pending_snapshot = 0; }
+        int i = e->node_sel;
+        if (i >= 0) { s->ix[i] = wx; s->iy[i] = wy; a->dirty = 1; }
+        return;
+    }
+    if (a->dragging == DRAG_HOUT) {
+        if (a->pending_snapshot) { hist_snapshot(e); a->pending_snapshot = 0; }
+        int i = e->node_sel;
+        if (i >= 0) { s->ox[i] = wx; s->oy[i] = wy; a->dirty = 1; }
+        return;
+    }
+    if (a->dragging == DRAG_RECT) {
+        double sx = snap_axis(e, e->sel, wx, 0, NULL), sy = snap_axis(e, e->sel, wy, 1, NULL);
+        s->x = dmin(a->anchor_x, sx); s->y = dmin(a->anchor_y, sy);
+        s->w = dmax(1.0, dabs(sx - a->anchor_x)); s->h = dmax(1.0, dabs(sy - a->anchor_y));
+        a->dirty = 1;
+        return;
+    }
+    if (a->dragging == DRAG_ELLIPSE) {
+        double sx = snap_axis(e, e->sel, wx, 0, NULL), sy = snap_axis(e, e->sel, wy, 1, NULL);
+        double rx = dmax(0.5, dabs(sx - a->anchor_x) / 2.0), ry = dmax(0.5, dabs(sy - a->anchor_y) / 2.0);
+        s->cx = (a->anchor_x + sx) / 2.0; s->cy = (a->anchor_y + sy) / 2.0;
+        if (dabs(rx - ry) < 1e-9) { s->kind = SK_CIRCLE; s->r = rx; }
+        else { s->kind = SK_ELLIPSE; s->erx = rx; s->ery = ry; }
+        a->dirty = 1;
+        return;
+    }
+    if (a->dragging == DRAG_LINE) {
+        double sx = snap_axis(e, e->sel, wx, 0, NULL), sy = snap_axis(e, e->sel, wy, 1, NULL);
+        s->x1 = a->anchor_x; s->y1 = a->anchor_y; s->x2 = sx; s->y2 = sy;
+        a->dirty = 1;
+        return;
+    }
+    if (a->dragging == DRAG_BEZ_HANDLE) {
+        Shape *p = &d->shapes[a->bezier_idx];
+        if (p->n_nodes > 0) {
+            int i = p->n_nodes - 1;
+            p->ox[i] = wx; p->oy[i] = wy;
+            p->ix[i] = 2.0 * p->nx[i] - wx;
+            p->iy[i] = 2.0 * p->ny[i] - wy;
+            a->dirty = 1;
+        }
+        return;
+    }
+}
+
+static void gui_canvas_release(Gui *a, double x, double y) {
+    Editor *e = &a->ed;
+    (void)x; (void)y;
+    if (a->dragging == DRAG_RECT || a->dragging == DRAG_ELLIPSE || a->dragging == DRAG_LINE) {
+        gui_set_msg(a, "shape created");
+    }
+    a->dragging = DRAG_NONE;
+    a->pending_snapshot = 0;
+    a->dirty = 1;
+    (void)e;
+}
+
+static void gui_finish_bezier(Gui *a, int keep) {
+    Editor *e = &a->ed;
+    if (a->bezier_idx >= 0 && a->bezier_idx < e->doc->n) {
+        Shape *p = &e->doc->shapes[a->bezier_idx];
+        if (!keep || p->n_nodes < 2) {
+            /* drop a single-node path */
+            if (p->n_nodes < 2) doc_delete_shape(e->doc, a->bezier_idx);
+            e->sel = -1;
+        }
+    }
+    a->bezier_idx = -1;
+    a->dragging = DRAG_NONE;
+    a->dirty = 1;
+}
+
+static void gui_handle_key(Gui *a, SDL_Keycode key, SDL_Keymod mod) {
+    Editor *e = &a->ed;
+    Doc *d = e->doc;
+    int cmd = ((mod & SDL_KMOD_GUI) != 0 || (mod & SDL_KMOD_CTRL) != 0);
+    int shift = (mod & SDL_KMOD_SHIFT) != 0;
+    if (cmd && key == SDLK_Z) {
+        if (shift) editor_redo(e); else editor_undo(e);
+        a->text_edit = 0;
+        a->dirty = 1;
+        return;
+    }
+    if (cmd && key == SDLK_Y) {
+        editor_redo(e);
+        a->dirty = 1;
+        return;
+    }
+    if (cmd && key == SDLK_S) { gui_save_svg(a); return; }
+    if (cmd && key == SDLK_E) { gui_export_png(a); return; }
+
+    if (a->text_edit && e->sel >= 0 && e->sel < d->n && d->shapes[e->sel].kind == SK_TEXT) {
+        Shape *s = &d->shapes[e->sel];
+        if (key == SDLK_RETURN || key == SDLK_KP_ENTER || key == SDLK_ESCAPE) {
+            a->text_edit = 0;
+            if (s->text[0] == '\0') {
+                doc_delete_shape(d, e->sel);
+                e->sel = -1;
+            }
+            a->dirty = 1;
+            return;
+        }
+        if (key == SDLK_BACKSPACE) {
+            size_t n = strlen(s->text);
+            if (n > 0) s->text[n - 1] = '\0';
+            a->dirty = 1;
+            return;
+        }
+        return;
+    }
+
+    if (key == SDLK_ESCAPE) {
+        if (a->bezier_idx >= 0) gui_finish_bezier(a, 0);
+        else { e->sel = -1; e->node_sel = -1; e->snap_guides = 1; a->dirty = 1; }
+        return;
+    }
+    if (key == SDLK_RETURN || key == SDLK_KP_ENTER) {
+        if (a->bezier_idx >= 0) {
+            gui_finish_bezier(a, 1);
+            return;
+        }
+    }
+    if (key == SDLK_DELETE || key == SDLK_BACKSPACE) {
+        if (a->tool == TOOL_NODE && e->sel >= 0 && e->sel < d->n && d->shapes[e->sel].kind == SK_PATH && e->node_sel >= 0) {
+            hist_snapshot(e);
+            if (shape_delete_node(&d->shapes[e->sel], e->node_sel)) {
+                e->node_sel = -1;
+                gui_set_msg(a, "node deleted");
+            }
+            a->dirty = 1;
+            return;
+        }
+        if (a->bezier_idx >= 0 && d->shapes[a->bezier_idx].n_nodes > 0) {
+            hist_snapshot(e);
+            Shape *p = &d->shapes[a->bezier_idx];
+            shape_delete_node(p, p->n_nodes - 1);
+            a->dirty = 1;
+            return;
+        }
+        if (e->sel >= 0 && e->sel < d->n) {
+            hist_snapshot(e);
+            doc_delete_shape(d, e->sel);
+            e->sel = -1;
+            e->node_sel = -1;
+            gui_set_msg(a, "deleted");
+            a->dirty = 1;
+        }
+        return;
+    }
+    if (key == SDLK_V) { a->tool = TOOL_SELECT; a->dirty = 1; return; }
+    if (key == SDLK_N) { a->tool = TOOL_NODE; a->dirty = 1; return; }
+    if (key == SDLK_B) { a->tool = TOOL_BEZIER; a->dirty = 1; return; }
+    if (key == SDLK_R) { a->tool = TOOL_RECT; a->dirty = 1; return; }
+    if (key == SDLK_E) { a->tool = TOOL_ELLIPSE; a->dirty = 1; return; }
+    if (key == SDLK_L) { a->tool = TOOL_LINE; a->dirty = 1; return; }
+    if (key == SDLK_T) { a->tool = TOOL_TEXT; a->dirty = 1; return; }
+    if (key == SDLK_S) { gui_action(a, 202); return; }
+    if (key == SDLK_G) { gui_action(a, 203); return; }
+    if (key == SDLK_F) { gui_cycle_fill(a); return; }
+    if (key == SDLK_EQUALS || key == SDLK_PLUS || key == SDLK_KP_PLUS) {
+        gui_zoom_at(a, 1.25, a->canvas_w / 2.0, GUI_TOOLBAR_H + a->canvas_h / 2.0);
+        return;
+    }
+    if (key == SDLK_MINUS || key == SDLK_KP_MINUS) {
+        gui_zoom_at(a, 0.8, a->canvas_w / 2.0, GUI_TOOLBAR_H + a->canvas_h / 2.0);
+        return;
+    }
+    if (key == SDLK_0) { gui_fit(a); return; }
+    if (key == SDLK_UP || key == SDLK_DOWN || key == SDLK_LEFT || key == SDLK_RIGHT) {
+        if (e->sel >= 0 && e->sel < d->n) {
+            double step = e->grid > 0 ? e->grid : 1.0;
+            double dx = key == SDLK_LEFT ? -step : (key == SDLK_RIGHT ? step : 0);
+            double dy = key == SDLK_UP ? -step : (key == SDLK_DOWN ? step : 0);
+            hist_snapshot(e);
+            shape_translate(&d->shapes[e->sel], dx, dy);
+            a->dirty = 1;
+        }
+        return;
+    }
+}
+
+static void gui_panel_press(Gui *a, double x, double y) {
+    Editor *e = &a->ed;
+    Doc *d = e->doc;
+    int win_h = a->win_h;
+    int pbtn_y = win_h - GUI_STATUS_H - 36;
+    if (y >= pbtn_y && y <= pbtn_y + 28) {
+        for (int i = 0; i < a->pbtn_n; i++) {
+            if (x >= a->pbtn_x[i] && x <= a->pbtn_x[i] + a->pbtn_w[i]) {
+                gui_action(a, a->pbtn_id[i]);
+                return;
+            }
+        }
+        return;
+    }
+    if (y < GUI_TOOLBAR_H + 26) return;
+    int row = (int)((y - (GUI_TOOLBAR_H + 30)) / 22);
+    if (row < 0) return;
+    int list_h = pbtn_y - (GUI_TOOLBAR_H + 30) - 8;
+    int max_rows = list_h / 22;
+    if (max_rows < 1) max_rows = 1;
+    if (row >= max_rows) return;
+    int idx = d->n - 1 - row;
+    if (idx >= 0 && idx < d->n) {
+        e->sel = idx;
+        e->node_sel = -1;
+        char m[96];
+        snprintf(m, sizeof m, "selected #%d %s", idx, shape_kind_name(d->shapes[idx].kind));
+        gui_set_msg(a, m);
+        a->dirty = 1;
+    }
+}
+
+static void gui_mouse_press(Gui *a, double x, double y, int button) {
+    if (y < GUI_TOOLBAR_H) {
+        for (int i = 0; i < a->btn_n; i++) {
+            if (x >= a->btn_x[i] && x <= a->btn_x[i] + a->btn_w[i]) {
+                gui_action(a, a->btn_id[i]);
+                return;
+            }
+        }
+        return;
+    }
+    if (x >= a->win_w - GUI_PANEL_W && y < a->win_h - GUI_STATUS_H) {
+        gui_panel_press(a, x, y);
+        return;
+    }
+    if (y >= a->win_h - GUI_STATUS_H) return;
+    if (button == SDL_BUTTON_MIDDLE) {
+        a->dragging = DRAG_PAN;
+        a->press_wx = x;
+        a->press_wy = y;
+        return;
+    }
+    if (button == SDL_BUTTON_LEFT) gui_canvas_press(a, x, y);
+}
+
+static void gui_mouse_motion(Gui *a, double x, double y, int buttons) {
+    double dx = x - a->mouse_x, dy = y - a->mouse_y;
+    a->mouse_x = x;
+    a->mouse_y = y;
+    if (a->dragging == DRAG_PAN) {
+        a->view_ox += dx;
+        a->view_oy += dy;
+        a->dirty = 1;
+        return;
+    }
+    (void)buttons;
+    gui_canvas_motion(a, x, y);
+}
+
+static void gui_mouse_release(Gui *a, double x, double y, int button) {
+    if (a->dragging == DRAG_PAN) { a->dragging = DRAG_NONE; return; }
+    if (button == SDL_BUTTON_LEFT) gui_canvas_release(a, x, y);
+}
+
+/* ---- frame rendering --------------------------------------------------- */
+static void gui_resize(Gui *a, int w, int h) {
+    a->win_w = w > 400 ? w : 400;
+    a->win_h = h > 300 ? h : 300;
+    a->canvas_w = a->win_w - GUI_PANEL_W;
+    a->canvas_h = a->win_h - GUI_TOOLBAR_H - GUI_STATUS_H;
+    if (a->canvas_w < 64) a->canvas_w = 64;
+    if (a->canvas_h < 64) a->canvas_h = 64;
+    if (a->tex != NULL) { SDL_DestroyTexture(a->tex); a->tex = NULL; }
+    if (a->img.px != NULL) img_free(&a->img);
+    a->tex = SDL_CreateTexture(a->g.renderer, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STREAMING, a->canvas_w, a->canvas_h);
+    a->dirty = 1;
+}
+
+static void gui_render_canvas(Gui *a) {
+    if (!a->dirty) return;
+    Mat view = {a->zoom, 0, 0, a->zoom, a->view_ox, a->view_oy - GUI_TOOLBAR_H};
+    unsigned char bg[4] = {255, 255, 255, 255};
+    if (a->img.px != NULL) img_free(&a->img);
+    if (!render_doc(a->ed.doc, a->canvas_w, a->canvas_h, &view, 2, bg, &a->img)) return;
+    if (a->tex != NULL) {
+        SDL_UpdateTexture(a->tex, NULL, a->img.px, a->canvas_w * 4);
+        SDL_SetTextureBlendMode(a->tex, SDL_BLENDMODE_NONE);
+    }
+    a->dirty = 0;
+}
+
+static void gui_draw_overlays(Gui *a) {
+    Editor *e = &a->ed;
+    Doc *d = e->doc;
+    /* document frame */
+    g_stroke(a, gx_of(a, d->vb_x), gy_of(a, d->vb_y), d->vb_w * a->zoom, d->vb_h * a->zoom, 180, 186, 200, 255);
+    if (e->sel >= 0 && e->sel < d->n) {
+        Shape *s = &d->shapes[e->sel];
+        Box b;
+        if (shape_bbox(s, &b)) {
+            double x0 = gx_of(a, b.x0), y0 = gy_of(a, b.y0);
+            double x1 = gx_of(a, b.x1), y1 = gy_of(a, b.y1);
+            if (a->tool == TOOL_SELECT) {
+                /* dashed selection box */
+                for (double t = 0; t < 1.0; t += 0.06) {
+                    g_line(a, x0 + (x1 - x0) * t, y0, x0 + (x1 - x0) * dmin(1.0, t + 0.03), y0, 68, 109, 240, 255);
+                    g_line(a, x0 + (x1 - x0) * t, y1, x0 + (x1 - x0) * dmin(1.0, t + 0.03), y1, 68, 109, 240, 255);
+                    g_line(a, x0, y0 + (y1 - y0) * t, x0, y0 + (y1 - y0) * dmin(1.0, t + 0.03), 68, 109, 240, 255);
+                    g_line(a, x1, y0 + (y1 - y0) * t, x1, y0 + (y1 - y0) * dmin(1.0, t + 0.03), 68, 109, 240, 255);
+                }
+                double hx[8], hy[8];
+                box_handles(&b, hx, hy);
+                for (int i = 0; i < 8; i++) {
+                    double sx = gx_of(a, hx[i]), sy = gy_of(a, hy[i]);
+                    g_fill(a, sx - 4, sy - 4, 9, 9, 255, 255, 255, 255);
+                    g_stroke(a, sx - 4, sy - 4, 8, 8, 68, 109, 240, 255);
+                }
+            }
+        }
+        if (a->tool == TOOL_NODE && s->kind == SK_PATH) {
+            Mat m = shape_mat(s);
+            for (int i = 0; i < s->n_nodes; i++) {
+                double px, py;
+                mat_apply(&m, s->nx[i], s->ny[i], &px, &py);
+                double sx = gx_of(a, px), sy = gy_of(a, py);
+                if (i == e->node_sel) {
+                    mat_apply(&m, s->ix[i], s->iy[i], &px, &py);
+                    double hix = gx_of(a, px), hiy = gy_of(a, py);
+                    mat_apply(&m, s->ox[i], s->oy[i], &px, &py);
+                    double hox = gx_of(a, px), hoy = gy_of(a, py);
+                    g_line(a, sx, sy, hix, hiy, 240, 110, 170, 255);
+                    g_line(a, sx, sy, hox, hoy, 240, 110, 170, 255);
+                    g_circle_fill(a, hix, hiy, 4, 240, 110, 170);
+                    g_circle_fill(a, hox, hoy, 4, 240, 110, 170);
+                }
+                g_fill(a, sx - 4, sy - 4, 9, 9, i == e->node_sel ? 255 : 255, i == e->node_sel ? 180 : 255,
+                       i == e->node_sel ? 60 : 255, 255);
+                g_stroke(a, sx - 4, sy - 4, 8, 8, 29, 36, 51, 255);
+            }
+        }
+        if (a->tool == TOOL_BEZIER && a->bezier_idx >= 0 && a->bezier_idx < d->n) {
+            Shape *p = &d->shapes[a->bezier_idx];
+            for (int i = 0; i < p->n_nodes; i++) {
+                double sx = gx_of(a, p->nx[i]), sy = gy_of(a, p->ny[i]);
+                g_fill(a, sx - 4, sy - 4, 9, 9, 255, 190, 60, 255);
+                g_stroke(a, sx - 4, sy - 4, 8, 8, 29, 36, 51, 255);
+            }
+        }
+    }
+}
+
+static void gui_draw_chrome(Gui *a) {
+    Editor *e = &a->ed;
+    Doc *d = e->doc;
+    int w = a->win_w, h = a->win_h;
+    /* toolbar */
+    g_fill(a, 0, 0, w, GUI_TOOLBAR_H, 22, 26, 36, 255);
+    for (int i = 0; i < a->btn_n; i++) {
+        int id = a->btn_id[i];
+        int active = (id >= 100 && id < 120 && (id - 100) == a->tool);
+        if (id == 202 && e->snap) active = 1;
+        if (id == 200 && e->undo_n == 0) active = 0;
+        int r = active ? 68 : 40, gg = active ? 109 : 48, b = active ? 240 : 62;
+        g_fill(a, a->btn_x[i], 8, a->btn_w[i], 30, r, gg, b, 255);
+        g_stroke(a, a->btn_x[i], 8, a->btn_w[i], 30, active ? 150 : 62, active ? 180 : 74, active ? 255 : 96, 255);
+        g_text(a, a->btn_x[i] + 7, 19, gui_btn_label(id), 235, 240, 250);
+        if (id == 203) {
+            char g[24];
+            snprintf(g, sizeof g, "%g", e->grid);
+            g_text(a, a->btn_x[i] + a->btn_w[i] - 12, 19, g, 190, 220, 255);
+        }
+    }
+    /* layers panel */
+    int px = w - GUI_PANEL_W;
+    g_fill(a, px, GUI_TOOLBAR_H, GUI_PANEL_W, h - GUI_TOOLBAR_H - GUI_STATUS_H, 26, 30, 42, 255);
+    g_line(a, px, GUI_TOOLBAR_H, px, h - GUI_STATUS_H, 52, 58, 74, 255);
+    char title[48];
+    snprintf(title, sizeof title, "LAYERS (%d)", d->n);
+    g_text(a, px + 10, GUI_TOOLBAR_H + 8, title, 200, 210, 230);
+    int pbtn_y = h - GUI_STATUS_H - 36;
+    int max_rows = (pbtn_y - (GUI_TOOLBAR_H + 30) - 8) / 22;
+    if (max_rows < 1) max_rows = 1;
+    for (int row = 0; row < max_rows; row++) {
+        int idx = d->n - 1 - row;
+        if (idx < 0) break;
+        int ry = gui_layer_row_y(a, row);
+        int selected = idx == e->sel;
+        g_fill(a, px + 6, ry, GUI_PANEL_W - 12, 21, selected ? 46 : 32, selected ? 70 : 36, selected ? 120 : 52, 255);
+        char nm[64];
+        if (d->shapes[idx].name[0] != '\0') snprintf(nm, sizeof nm, "%s", d->shapes[idx].name);
+        else shape_default_name(&d->shapes[idx], idx, nm, sizeof nm);
+        char line[128];
+        snprintf(line, sizeof line, "#%d %s %s", idx, shape_kind_name(d->shapes[idx].kind), nm);
+        g_text(a, px + 12, ry + 7, line, selected ? 235 : 180, selected ? 240 : 190, selected ? 255 : 205);
+    }
+    gui_layout_panel(a);
+    for (int i = 0; i < a->pbtn_n; i++) {
+        g_fill(a, a->pbtn_x[i], pbtn_y, a->pbtn_w[i], 26, 44, 52, 70, 255);
+        g_stroke(a, a->pbtn_x[i], pbtn_y, a->pbtn_w[i], 26, 66, 78, 100, 255);
+        g_text(a, a->pbtn_x[i] + 5, pbtn_y + 9, gui_btn_label(a->pbtn_id[i]), 225, 232, 245);
+    }
+    /* selected shape readout above panel buttons */
+    if (e->sel >= 0 && e->sel < d->n) {
+        Shape *s = &d->shapes[e->sel];
+        char info[128];
+        Box b;
+        if (shape_bbox(s, &b)) {
+            snprintf(info, sizeof info, "x=%.1f y=%.1f w=%.1f h=%.1f", b.x0, b.y0, b.x1 - b.x0, b.y1 - b.y0);
+        } else {
+            snprintf(info, sizeof info, "(empty)");
+        }
+        g_text(a, px + 10, pbtn_y - 38, info, 170, 200, 235);
+        if (s->kind == SK_PATH) {
+            char ni[48];
+            snprintf(ni, sizeof ni, "nodes=%d subs=%d", s->n_nodes, s->n_sub);
+            g_text(a, px + 10, pbtn_y - 22, ni, 170, 200, 235);
+        } else if (s->kind == SK_TEXT) {
+            g_text(a, px + 10, pbtn_y - 22, s->text, 170, 200, 235);
+        }
+    }
+    /* status bar */
+    g_fill(a, 0, h - GUI_STATUS_H, w, GUI_STATUS_H, 18, 21, 30, 255);
+    char status[600];
+    double wx = wx_of(a, a->mouse_x), wy = wy_of(a, a->mouse_y);
+    const char *tool_name = a->tool == TOOL_SELECT ? "select" : a->tool == TOOL_NODE ? "node" :
+                            a->tool == TOOL_BEZIER ? "bezier" : a->tool == TOOL_RECT ? "rect" :
+                            a->tool == TOOL_ELLIPSE ? "ellipse" : a->tool == TOOL_LINE ? "line" : "text";
+    snprintf(status, sizeof status, "%s  |  tool %s  |  zoom %.0f%%  |  xy %.1f, %.1f  |  snap %s grid %g  |  %s",
+             a->file_path[0] ? a->file_path : "untitled.svg", tool_name, a->zoom * 100.0, wx, wy,
+             e->snap ? "on" : "off", e->grid, a->msg[0] ? a->msg : "ready");
+    g_text(a, 10, h - GUI_STATUS_H + 9, status, 210, 218, 235);
+}
+
+static void gui_render(Gui *a) {
+    g_fill(a, 0, 0, a->win_w, a->win_h, 232, 234, 240, 255);
+    gui_render_canvas(a);
+    if (a->tex != NULL) {
+        SDL_FRect dst = {0, GUI_TOOLBAR_H, (float)a->canvas_w, (float)a->canvas_h};
+        SDL_RenderTexture(a->g.renderer, a->tex, NULL, &dst);
+    }
+    gui_draw_overlays(a);
+    gui_draw_chrome(a);
+}
+
+/* ---- entry point -------------------------------------------------------- */
+static int cink_run_gui(const char *path, const char *script, const char *shot, int frames,
+                        int want_w, int want_h) {
+    Gui *a = (Gui *)calloc(1, sizeof(Gui));
+    if (a == NULL) return 1;
+    Doc *d = doc_new();
+    if (d == NULL) { free(a); return 1; }
+    editor_init(&a->ed, d);
+    a->tool = TOOL_SELECT;
+    a->bezier_idx = -1;
+    a->zoom = 1.0;
+    a->last_click_t = -10.0;
+    a->shot_frames = frames;
+    if (shot != NULL) snprintf(a->shot_path, sizeof a->shot_path, "%s", shot);
+    else a->shot_frames = 0;
+    if (path != NULL) {
+        snprintf(a->file_path, sizeof a->file_path, "%s", path);
+        char err[200];
+        if (!doc_load_file(d, path, err, sizeof err)) {
+            fprintf(stderr, "cinkscape: %s\n", err);
+            free(a);
+            free(d);
+            return 1;
+        }
+    }
+    if (script != NULL) {
+        size_t slen = 0;
+        a->script_src = read_whole_file(script, &slen);
+        if (a->script_src == NULL) {
+            fprintf(stderr, "cinkscape: cannot read script %s\n", script);
+            free(a);
+            free(d);
+            return 1;
+        }
+        a->script_len = slen;
+    }
+    int ww = want_w > 0 ? want_w : 1180;
+    int wh = want_h > 0 ? want_h : 760;
+    if (!cplus_gfx_open(&a->g, "cinkscape", ww, wh)) {
+        fprintf(stderr, "cinkscape: cannot open window (SDL3)\n");
+        free(a->script_src);
+        free(a);
+        free(d);
+        return 1;
+    }
+    SDL_StartTextInput(a->g.window);
+    a->win_w = ww;
+    a->win_h = wh;
+    gui_resize(a, ww, wh);
+    gui_layout_buttons(a);
+    gui_fit(a);
+    {
+        char title[480];
+        const char *base = a->file_path[0] ? a->file_path : "untitled.svg";
+        const char *slash = strrchr(base, '/');
+        if (slash != NULL) base = slash + 1;
+        snprintf(title, sizeof title, "cinkscape - %s", base);
+        SDL_SetWindowTitle(a->g.window, title);
+    }
+    a->running = 1;
+    a->frame = 0;
+    int script_active = a->script_src != NULL;
+    int script_done = 0;
+    while (a->running) {
+        if (script_active && !script_done) {
+            if (!gui_script_step(a)) script_done = 1;
+        }
+        SDL_Event ev;
+        while (SDL_PollEvent(&ev)) {
+            if (ev.type == SDL_EVENT_QUIT) {
+                a->running = 0;
+            } else if (ev.type == SDL_EVENT_WINDOW_RESIZED) {
+                gui_resize(a, ev.window.data1, ev.window.data2);
+            } else if (ev.type == SDL_EVENT_MOUSE_MOTION) {
+                gui_mouse_motion(a, ev.motion.x, ev.motion.y, (int)ev.motion.state);
+            } else if (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
+                gui_mouse_press(a, ev.button.x, ev.button.y, ev.button.button);
+            } else if (ev.type == SDL_EVENT_MOUSE_BUTTON_UP) {
+                gui_mouse_release(a, ev.button.x, ev.button.y, ev.button.button);
+            } else if (ev.type == SDL_EVENT_MOUSE_WHEEL) {
+                double fx = ev.wheel.y > 0 ? 1.1 : 0.9;
+                gui_zoom_at(a, fx, a->canvas_w / 2.0, GUI_TOOLBAR_H + a->canvas_h / 2.0);
+            } else if (ev.type == SDL_EVENT_KEY_DOWN) {
+                gui_handle_key(a, ev.key.key, ev.key.mod);
+            } else if (ev.type == SDL_EVENT_TEXT_INPUT) {
+                if (a->text_edit && a->ed.sel >= 0 && a->ed.sel < a->ed.doc->n &&
+                    a->ed.doc->shapes[a->ed.sel].kind == SK_TEXT) {
+                    Shape *s = &a->ed.doc->shapes[a->ed.sel];
+                    size_t cur = strlen(s->text);
+                    snprintf(s->text + cur, sizeof s->text - cur, "%s", ev.text.text);
+                    a->dirty = 1;
+                }
+            }
+        }
+        gui_render(a);
+        if (a->script_has_shot) {
+            gui_save_window_png(a, a->script_shot);
+            a->script_has_shot = 0;
+        }
+        if (a->shot_frames > 0 && a->frame + 1 >= a->shot_frames) {
+            gui_save_window_png(a, a->shot_path);
+            a->shot_frames = 0;
+            if (!script_active) a->running = 0;
+        }
+        cplus_gfx_present(&a->g);
+        a->frame++;
+        if (script_active && script_done && !a->script_has_shot) {
+            a->running = 0;
+        }
+        SDL_Delay(script_active ? 4 : 12);
+    }
+    if (a->shot_frames > 0 && a->shot_path[0] != '\0') {
+        gui_render(a);
+        gui_save_window_png(a, a->shot_path);
+        cplus_gfx_present(&a->g);
+    }
+    if (a->tex != NULL) SDL_DestroyTexture(a->tex);
+    if (a->img.px != NULL) img_free(&a->img);
+    cplus_gfx_close(&a->g);
+    editor_free(&a->ed);
+    free(a->script_src);
+    free(a);
+    free(d);
+    return 0;
+}
+
+#endif
