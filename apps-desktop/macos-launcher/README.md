@@ -58,11 +58,11 @@ Measured on this Apple Silicon MacBook Pro (macOS 27, arm64) with `benchmarks/ma
 
 | Metric | Value |
 | --- | --- |
-| Release binary size | 99,616 bytes |
+| Release binary size | 99,664 bytes |
 | Indexed apps (this machine) | 127 |
-| Cold CLI query (`--query chr`, start + scan + rank) | 4.52 ms median |
-| GUI cold start to window | 262 ms |
-| Idle RSS | 85.0 MB |
+| Cold CLI query (`--query chr`, start + scan + rank) | 7.56 ms median |
+| GUI cold start to window | 324 ms |
+| Idle RSS | 93.1 MB |
 | Idle CPU | 0.1 % |
 
 See [benchmarks/macos-launcher/results.md](benchmarks/macos-launcher/results.md).
