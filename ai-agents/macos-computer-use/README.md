@@ -123,11 +123,25 @@ Measured on this machine (Apple Silicon MacBook Pro, macOS 27.2.0, arm64,
 | Full-display screenshot (3360×2100, median of 5) | 416 ms · 6.9 MB PNG | screencapture -x: 313 ms |
 | Type 110 chars into TextEdit | 351 ms (313 chars/s) | — |
 
+## Modern C+
+
+The CLI is Modern C+ in the compiler's default mode (no `--legacy-c`, no
+`--no-werror`). Only the Apple Accessibility/CoreGraphics/AppKit calls stay
+native behind the Objective-C shim (`src/shim.m`); every structure, container
+and lifetime in `src/main.cp` uses the C+ stdlib:
+
+- `stdlib/arena.hp` arenas (`class ArenaBuffer`, `class WindowList`) own the
+  clipboard buffer and window snapshot list; their `drop()` destroys the arena.
+- `string<arena>` (`stdlib/ctl/string.hp`) joins typed and clipboard text from
+  `argv` without heap allocation.
+- C+ classes with constructors and `drop()` (`WindowList`, `ArenaBuffer`) own
+  all lifetimes deterministically.
+
 ## Layout
 
 ```
 ai-agents/macos-computer-use/
-  src/main.cp     CLI, argument parsing, permission gates, output formatting
+  src/main.cp     Modern C+ CLI: argument parsing, permission gates, arena-owned data, output formatting
   src/shim.h      C ABI to the Objective-C shim
   src/shim.m      AX/CG/AppKit implementation (clang, ARC)
   build.sh        macOS build (clang shim + c+ link)
