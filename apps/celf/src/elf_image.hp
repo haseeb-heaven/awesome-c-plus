@@ -1,0 +1,961 @@
+/* ELF64 reader, structural validator and table decoders for celf.
+ *
+ * ElfImage owns the mapped file bytes and the parsed section / segment
+ * tables.  Every read is bounds-checked against the file size; the reader
+ * supports both little-endian and big-endian ELF64 files.
+ */
+#ifndef CELF_ELF_IMAGE_HP
+#define CELF_ELF_IMAGE_HP
+
+#include <errno.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include "stdlib/error.hp"
+#include "elf_format.hp"
+
+#define ELF64_EHDR_SIZE 64
+#define ELF64_PHDR_SIZE 56
+#define ELF64_SHDR_SIZE 64
+#define ELF64_SYM_SIZE 24
+#define ELF64_RELA_SIZE 24
+#define ELF64_REL_SIZE 16
+#define ELF64_DYN_SIZE 16
+#define ELF_MAX_FILE_SIZE ((size_t)1024 * 1024 * 1024)
+#define ELF_NAME_CAP 96
+
+class ElfSection {
+    uint32_t name_off;
+    char name[ELF_NAME_CAP];
+    uint32_t type;
+    uint64_t flags;
+    uint64_t addr;
+    uint64_t offset;
+    uint64_t size;
+    uint32_t link;
+    uint32_t info;
+    uint64_t addralign;
+    uint64_t entsize;
+};
+
+class ElfSegment {
+    uint32_t type;
+    uint32_t flags;
+    uint64_t offset;
+    uint64_t vaddr;
+    uint64_t paddr;
+    uint64_t filesz;
+    uint64_t memsz;
+    uint64_t align;
+};
+
+class ElfSymbol {
+    uint32_t name_off;
+    char name[ELF_NAME_CAP];
+    uint64_t value;
+    uint64_t size;
+    uint8_t info;
+    uint8_t other;
+    uint16_t shndx;
+};
+
+class ElfReloc {
+    uint64_t offset;
+    uint32_t type;
+    uint32_t sym;
+    int64_t addend;
+    int has_addend;
+    char sym_name[ELF_NAME_CAP];
+};
+
+class ElfDynEntry {
+    int64_t tag;
+    uint64_t value;
+    char text[192];
+};
+
+class ElfImage {
+    unsigned char *data;
+    size_t size;
+    int big;
+    int parsed;
+    char error[192];
+
+    uint8_t ident[16];
+    uint16_t e_type;
+    uint16_t e_machine;
+    uint32_t e_version;
+    uint64_t e_entry;
+    uint64_t e_phoff;
+    uint64_t e_shoff;
+    uint32_t e_flags;
+    uint16_t e_ehsize;
+    uint16_t e_phentsize;
+    uint16_t e_phnum;
+    uint16_t e_shentsize;
+    uint16_t e_shnum;
+    uint16_t e_shstrndx;
+    uint32_t raw_phnum;
+    uint32_t raw_shnum;
+    uint32_t raw_shstrndx;
+
+    ElfSection *secs;
+    size_t sec_count;
+    ElfSegment *segs;
+    size_t seg_count;
+
+    ElfImage(void) {
+        this->data = (unsigned char *)0;
+        this->size = 0;
+        this->big = 0;
+        this->parsed = 0;
+        this->error[0] = '\0';
+        memset(this->ident, 0, sizeof(this->ident));
+        this->e_type = 0;
+        this->e_machine = 0;
+        this->e_version = 0;
+        this->e_entry = 0;
+        this->e_phoff = 0;
+        this->e_shoff = 0;
+        this->e_flags = 0;
+        this->e_ehsize = 0;
+        this->e_phentsize = 0;
+        this->e_phnum = 0;
+        this->e_shentsize = 0;
+        this->e_shnum = 0;
+        this->e_shstrndx = 0;
+        this->raw_phnum = 0;
+        this->raw_shnum = 0;
+        this->raw_shstrndx = 0;
+        this->secs = (ElfSection *)0;
+        this->sec_count = 0;
+        this->segs = (ElfSegment *)0;
+        this->seg_count = 0;
+    }
+
+    void drop(void) {
+        if (this->data != (unsigned char *)0)
+            stdlib_release(this->data);
+        if (this->secs != (ElfSection *)0)
+            stdlib_release(this->secs);
+        if (this->segs != (ElfSegment *)0)
+            stdlib_release(this->segs);
+        this->data = (unsigned char *)0;
+        this->secs = (ElfSection *)0;
+        this->segs = (ElfSegment *)0;
+        this->size = 0;
+        this->sec_count = 0;
+        this->seg_count = 0;
+    }
+
+    void fail(const char *msg) {
+        snprintf(this->error, sizeof(this->error), "%s", msg);
+    }
+
+    const char *last_error(void) { return this->error; }
+
+    /* ---- raw little/big-endian field readers ------------------------- */
+
+    int has(size_t off, size_t len) {
+        if (off > self->size)
+            return 0;
+        if (len > self->size - off)
+            return 0;
+        return 1;
+    }
+
+    uint8_t u8(size_t off) {
+        if (!self->has(off, 1))
+            return 0;
+        return self->data[off];
+    }
+
+    uint16_t u16(size_t off) {
+        if (!self->has(off, 2))
+            return 0;
+        if (self->big)
+            return (uint16_t)(((uint16_t)self->data[off] << 8) | (uint16_t)self->data[off + 1]);
+        return (uint16_t)((uint16_t)self->data[off] | ((uint16_t)self->data[off + 1] << 8));
+    }
+
+    uint32_t u32(size_t off) {
+        if (!self->has(off, 4))
+            return 0;
+        if (self->big)
+            return ((uint32_t)self->data[off] << 24) | ((uint32_t)self->data[off + 1] << 16) |
+                   ((uint32_t)self->data[off + 2] << 8) | (uint32_t)self->data[off + 3];
+        return (uint32_t)self->data[off] | ((uint32_t)self->data[off + 1] << 8) |
+               ((uint32_t)self->data[off + 2] << 16) | ((uint32_t)self->data[off + 3] << 24);
+    }
+
+    uint64_t u64(size_t off) {
+        uint64_t lo;
+        uint64_t hi;
+        if (!self->has(off, 8))
+            return 0;
+        if (self->big) {
+            hi = (uint64_t)self->u32(off);
+            lo = (uint64_t)self->u32(off + 4);
+            return (hi << 32) | lo;
+        }
+        lo = (uint64_t)self->u32(off);
+        hi = (uint64_t)self->u32(off + 4);
+        return (hi << 32) | lo;
+    }
+
+    int64_t s64(size_t off) { return (int64_t)self->u64(off); }
+
+    /* Copy a NUL-terminated string from the file at `off`, bounded by `limit`
+     * bytes, into out (always NUL-terminated, truncated if needed). */
+    void read_str(size_t off, size_t limit, char *out, size_t outsz) {
+        size_t i;
+        if (outsz == 0)
+            return;
+        out[0] = '\0';
+        if (!self->has(off, 1))
+            return;
+        if (limit > self->size - off)
+            limit = self->size - off;
+        for (i = 0; i < limit && i + 1 < outsz; i++) {
+            unsigned char c = self->data[off + i];
+            if (c == 0)
+                break;
+            out[i] = (char)c;
+        }
+        out[i] = '\0';
+    }
+
+    /* Nonzero when the string at `off` ends with NUL within `limit` bytes. */
+    int str_terminated(size_t off, size_t limit) {
+        size_t i;
+        if (!self->has(off, 1))
+            return 0;
+        if (limit > self->size - off)
+            limit = self->size - off;
+        for (i = 0; i < limit; i++) {
+            if (self->data[off + i] == 0)
+                return 1;
+        }
+        return 0;
+    }
+
+    /* ---- loading ------------------------------------------------------ */
+
+    int load(const char *path) {
+        struct stat st;
+        int fd;
+        size_t got;
+        ssize_t n;
+        if (path == (const char *)0 || path[0] == '\0') {
+            self->fail("empty path");
+            return -1;
+        }
+        fd = open(path, O_RDONLY);
+        if (fd < 0) {
+            snprintf(self->error, sizeof(self->error), "cannot open '%s': %s", path, strerror(errno));
+            return -1;
+        }
+        if (fstat(fd, &st) != 0) {
+            snprintf(self->error, sizeof(self->error), "cannot stat '%s': %s", path, strerror(errno));
+            close(fd);
+            return -1;
+        }
+        if (st.st_size < 0 || (uint64_t)st.st_size > (uint64_t)ELF_MAX_FILE_SIZE) {
+            snprintf(self->error, sizeof(self->error), "'%s' is too large to inspect", path);
+            close(fd);
+            return -1;
+        }
+        self->size = (size_t)st.st_size;
+        self->data = (unsigned char *)stdlib_alloc(self->size > 0 ? self->size : 1);
+        if (self->data == (unsigned char *)0) {
+            self->fail("out of memory");
+            close(fd);
+            return -1;
+        }
+        got = 0;
+        while (got < self->size) {
+            n = read(fd, self->data + got, self->size - got);
+            if (n < 0) {
+                if (errno == EINTR)
+                    continue;
+                snprintf(self->error, sizeof(self->error), "read error on '%s': %s", path, strerror(errno));
+                close(fd);
+                return -1;
+            }
+            if (n == 0)
+                break;
+            got += (size_t)n;
+        }
+        close(fd);
+        if (got != self->size) {
+            snprintf(self->error, sizeof(self->error), "short read on '%s'", path);
+            return -1;
+        }
+        return 0;
+    }
+
+    int parse(void) {
+        size_t i;
+        uint64_t shstr_off;
+        uint64_t shstr_size;
+        if (self->data == (unsigned char *)0) {
+            self->fail("no file loaded");
+            return -1;
+        }
+        if (self->size < ELF64_EHDR_SIZE) {
+            snprintf(self->error, sizeof(self->error), "file is too small for an ELF header (%zu bytes)", self->size);
+            return -1;
+        }
+        if (self->data[0] != 0x7f || self->data[1] != 'E' || self->data[2] != 'L' || self->data[3] != 'F') {
+            self->fail("not an ELF file (bad magic)");
+            return -1;
+        }
+        memcpy(self->ident, self->data, 16);
+        if (self->ident[EI_CLASS] != ELFCLASS64) {
+            if (self->ident[EI_CLASS] == ELFCLASS32)
+                self->fail("ELF32 files are not supported (ELF64 only)");
+            else
+                snprintf(self->error, sizeof(self->error), "unknown ELF class %u", (unsigned)self->ident[EI_CLASS]);
+            return -1;
+        }
+        if (self->ident[EI_DATA] == ELFDATA2LSB)
+            self->big = 0;
+        else if (self->ident[EI_DATA] == ELFDATA2MSB)
+            self->big = 1;
+        else {
+            snprintf(self->error, sizeof(self->error), "unknown ELF data encoding %u", (unsigned)self->ident[EI_DATA]);
+            return -1;
+        }
+        self->e_type = self->u16(16);
+        self->e_machine = self->u16(18);
+        self->e_version = self->u32(20);
+        self->e_entry = self->u64(24);
+        self->e_phoff = self->u64(32);
+        self->e_shoff = self->u64(40);
+        self->e_flags = self->u32(48);
+        self->e_ehsize = self->u16(52);
+        self->e_phentsize = self->u16(54);
+        self->e_phnum = self->u16(56);
+        self->e_shentsize = self->u16(58);
+        self->e_shnum = self->u16(60);
+        self->e_shstrndx = self->u16(62);
+        self->raw_phnum = self->e_phnum;
+        self->raw_shnum = self->e_shnum;
+        self->raw_shstrndx = self->e_shstrndx;
+
+        /* Section 0 carries the real counts when the 16-bit fields overflow. */
+        if (self->e_shoff != 0 && (self->e_shnum == 0 || self->e_shstrndx == SHN_XINDEX || self->e_phnum == PN_XNUM)) {
+            if (self->e_shoff > self->size || self->size - (size_t)self->e_shoff < ELF64_SHDR_SIZE) {
+                self->fail("section header table lies outside the file");
+                return -1;
+            }
+            if (self->e_shnum == 0)
+                self->raw_shnum = (uint32_t)self->u64((size_t)self->e_shoff + 32);
+            if (self->e_shstrndx == SHN_XINDEX)
+                self->raw_shstrndx = self->u32((size_t)self->e_shoff + 40);
+            if (self->e_phnum == PN_XNUM)
+                self->raw_phnum = self->u32((size_t)self->e_shoff + 44);
+        }
+
+        /* Section table */
+        self->sec_count = 0;
+        if (self->e_shoff != 0 && self->raw_shnum > 0) {
+            uint64_t need;
+            if (self->raw_shnum > 1000000u) {
+                snprintf(self->error, sizeof(self->error), "unreasonable section count %u", (unsigned)self->raw_shnum);
+                return -1;
+            }
+            if (self->e_shentsize != ELF64_SHDR_SIZE) {
+                snprintf(self->error, sizeof(self->error), "unsupported section header entry size %u", (unsigned)self->e_shentsize);
+                return -1;
+            }
+            need = (uint64_t)self->raw_shnum * ELF64_SHDR_SIZE;
+            if (self->e_shoff > self->size || need > (uint64_t)self->size - self->e_shoff) {
+                self->fail("section header table lies outside the file");
+                return -1;
+            }
+            self->secs = (ElfSection *)stdlib_alloc((size_t)self->raw_shnum * sizeof(ElfSection));
+            if (self->secs == (ElfSection *)0) {
+                self->fail("out of memory");
+                return -1;
+            }
+            memset(self->secs, 0, (size_t)self->raw_shnum * sizeof(ElfSection));
+            self->sec_count = (size_t)self->raw_shnum;
+            for (i = 0; i < self->sec_count; i++) {
+                size_t off = (size_t)self->e_shoff + i * ELF64_SHDR_SIZE;
+                ElfSection *s = &self->secs[i];
+                s->name_off = self->u32(off);
+                s->type = self->u32(off + 4);
+                s->flags = self->u64(off + 8);
+                s->addr = self->u64(off + 16);
+                s->offset = self->u64(off + 24);
+                s->size = self->u64(off + 32);
+                s->link = self->u32(off + 40);
+                s->info = self->u32(off + 44);
+                s->addralign = self->u64(off + 48);
+                s->entsize = self->u64(off + 56);
+                s->name[0] = '\0';
+            }
+            shstr_off = 0;
+            shstr_size = 0;
+            if (self->raw_shstrndx > 0 && self->raw_shstrndx < self->sec_count) {
+                shstr_off = self->secs[self->raw_shstrndx].offset;
+                shstr_size = self->secs[self->raw_shstrndx].size;
+            }
+            for (i = 0; i < self->sec_count; i++) {
+                ElfSection *s = &self->secs[i];
+                if (shstr_size > 0 && s->name_off < (uint32_t)shstr_size) {
+                    size_t lim = (size_t)(shstr_size - (uint64_t)s->name_off);
+                    self->read_str((size_t)shstr_off + (size_t)s->name_off, lim, s->name, sizeof(s->name));
+                }
+            }
+        }
+
+        /* Program header table */
+        self->seg_count = 0;
+        if (self->e_phoff != 0 && self->raw_phnum > 0) {
+            uint64_t need;
+            if (self->raw_phnum > 1000000u) {
+                snprintf(self->error, sizeof(self->error), "unreasonable segment count %u", (unsigned)self->raw_phnum);
+                return -1;
+            }
+            if (self->e_phentsize != ELF64_PHDR_SIZE) {
+                snprintf(self->error, sizeof(self->error), "unsupported program header entry size %u", (unsigned)self->e_phentsize);
+                return -1;
+            }
+            need = (uint64_t)self->raw_phnum * ELF64_PHDR_SIZE;
+            if (self->e_phoff > self->size || need > (uint64_t)self->size - self->e_phoff) {
+                self->fail("program header table lies outside the file");
+                return -1;
+            }
+            self->segs = (ElfSegment *)stdlib_alloc((size_t)self->raw_phnum * sizeof(ElfSegment));
+            if (self->segs == (ElfSegment *)0) {
+                self->fail("out of memory");
+                return -1;
+            }
+            memset(self->segs, 0, (size_t)self->raw_phnum * sizeof(ElfSegment));
+            self->seg_count = (size_t)self->raw_phnum;
+            for (i = 0; i < self->seg_count; i++) {
+                size_t off = (size_t)self->e_phoff + i * ELF64_PHDR_SIZE;
+                ElfSegment *p = &self->segs[i];
+                p->type = self->u32(off);
+                p->flags = self->u32(off + 4);
+                p->offset = self->u64(off + 8);
+                p->vaddr = self->u64(off + 16);
+                p->paddr = self->u64(off + 24);
+                p->filesz = self->u64(off + 32);
+                p->memsz = self->u64(off + 40);
+                p->align = self->u64(off + 48);
+            }
+        }
+        self->parsed = 1;
+        return 0;
+    }
+
+    /* ---- lookup helpers ----------------------------------------------- */
+
+    size_t find_section(const char *name) {
+        size_t i;
+        for (i = 0; i < self->sec_count; i++) {
+            if (strcmp(self->secs[i].name, name) == 0)
+                return i;
+        }
+        return self->sec_count;
+    }
+
+    size_t find_section_kind(uint32_t type, size_t nth) {
+        size_t i;
+        size_t seen = 0;
+        for (i = 0; i < self->sec_count; i++) {
+            if (self->secs[i].type == type) {
+                if (seen == nth)
+                    return i;
+                seen++;
+            }
+        }
+        return self->sec_count;
+    }
+
+    int section_index_of(uint32_t flags, uint32_t type, size_t *out) {
+        size_t i;
+        for (i = 0; i < self->sec_count; i++) {
+            if ((self->secs[i].flags & flags) == flags && self->secs[i].type == type) {
+                *out = i;
+                return 0;
+            }
+        }
+        return -1;
+    }
+
+    /* ---- symbols ------------------------------------------------------- */
+
+    ElfSymbol * CPLUS_NULLABLE read_symbol_table(size_t sec_index, size_t *out_count) {
+        ElfSection *s;
+        ElfSection *str;
+        size_t count;
+        size_t i;
+        ElfSymbol *items;
+        if (sec_index >= self->sec_count) {
+            self->fail("symbol table section index out of range");
+            return (ElfSymbol *)0;
+        }
+        s = &self->secs[sec_index];
+        if (s->entsize != ELF64_SYM_SIZE) {
+            snprintf(self->error, sizeof(self->error), "symbol table '%s' has entry size %llu (expected 24)",
+                     s->name, (unsigned long long)s->entsize);
+            return (ElfSymbol *)0;
+        }
+        if (s->size > (uint64_t)self->size) {
+            self->fail("symbol table larger than the file");
+            return (ElfSymbol *)0;
+        }
+        if (s->link >= self->sec_count) {
+            snprintf(self->error, sizeof(self->error), "symbol table '%s' links to missing string table %u",
+                     s->name, (unsigned)s->link);
+            return (ElfSymbol *)0;
+        }
+        str = &self->secs[s->link];
+        if (str->type != SHT_STRTAB) {
+            snprintf(self->error, sizeof(self->error), "symbol table '%s' does not link to a string table", s->name);
+            return (ElfSymbol *)0;
+        }
+        if (!self->has((size_t)s->offset, (size_t)s->size)) {
+            snprintf(self->error, sizeof(self->error), "symbol table '%s' lies outside the file", s->name);
+            return (ElfSymbol *)0;
+        }
+        count = (size_t)(s->size / ELF64_SYM_SIZE);
+        items = (ElfSymbol *)stdlib_alloc((count > 0 ? count : 1) * sizeof(ElfSymbol));
+        if (items == (ElfSymbol *)0) {
+            self->fail("out of memory");
+            return (ElfSymbol *)0;
+        }
+        memset(items, 0, (count > 0 ? count : 1) * sizeof(ElfSymbol));
+        for (i = 0; i < count; i++) {
+            size_t off = (size_t)s->offset + i * ELF64_SYM_SIZE;
+            ElfSymbol *sym = &items[i];
+            sym->name_off = self->u32(off);
+            sym->info = self->u8(off + 4);
+            sym->other = self->u8(off + 5);
+            sym->shndx = self->u16(off + 6);
+            sym->value = self->u64(off + 8);
+            sym->size = self->u64(off + 16);
+            if (sym->name_off < str->size) {
+                self->read_str((size_t)str->offset + (size_t)sym->name_off, (size_t)(str->size - (uint64_t)sym->name_off),
+                               sym->name, sizeof(sym->name));
+            } else {
+                sym->name[0] = '\0';
+            }
+        }
+        *out_count = count;
+        return items;
+    }
+
+    /* Find a symbol by name in .symtab then .dynsym.  Returns 0 and fills
+     * `out` (borrowed pointer into `scratch` which the caller releases). */
+    int lookup_symbol(const char *name, ElfSymbol *out, int *out_from_dyn) {
+        size_t kinds[2];
+        size_t k;
+        kinds[0] = SHT_SYMTAB;
+        kinds[1] = SHT_DYNSYM;
+        for (k = 0; k < 2; k++) {
+            size_t idx = self->find_section_kind(kinds[k], 0);
+            ElfSymbol * CPLUS_NULLABLE items;
+            size_t count = 0;
+            size_t i;
+            if (idx >= self->sec_count)
+                continue;
+            items = self->read_symbol_table(idx, &count);
+            if (items == (ElfSymbol *)0)
+                continue;
+            for (i = 1; i < count; i++) {
+                if (items[i].name[0] != '\0' && strcmp(items[i].name, name) == 0) {
+                    *out = items[i];
+                    *out_from_dyn = kinds[k] == SHT_DYNSYM ? 1 : 0;
+                    stdlib_release(items);
+                    return 0;
+                }
+            }
+            stdlib_release(items);
+        }
+        return -1;
+    }
+
+    /* ---- relocations --------------------------------------------------- */
+
+    int read_reloc_table(size_t sec_index, ElfReloc **out_items, size_t *out_count) {
+        ElfSection *s;
+        size_t count;
+        size_t i;
+        size_t ent;
+        int rela;
+        ElfReloc *items;
+        ElfSymbol *syms = (ElfSymbol *)0;
+        size_t sym_count = 0;
+        if (sec_index >= self->sec_count) {
+            self->fail("relocation section index out of range");
+            return -1;
+        }
+        s = &self->secs[sec_index];
+        rela = s->type == SHT_RELA;
+        if (!rela && s->type != SHT_REL) {
+            snprintf(self->error, sizeof(self->error), "section '%s' is not a relocation table", s->name);
+            return -1;
+        }
+        ent = rela ? ELF64_RELA_SIZE : ELF64_REL_SIZE;
+        if (s->entsize != 0 && s->entsize != ent) {
+            snprintf(self->error, sizeof(self->error), "relocation table '%s' has entry size %llu (expected %zu)",
+                     s->name, (unsigned long long)s->entsize, ent);
+            return -1;
+        }
+        if (!self->has((size_t)s->offset, (size_t)s->size)) {
+            snprintf(self->error, sizeof(self->error), "relocation table '%s' lies outside the file", s->name);
+            return -1;
+        }
+        if (s->link < self->sec_count && (self->secs[s->link].type == SHT_SYMTAB || self->secs[s->link].type == SHT_DYNSYM))
+            syms = self->read_symbol_table(s->link, &sym_count);
+        count = (size_t)(s->size / ent);
+        items = (ElfReloc *)stdlib_alloc((count > 0 ? count : 1) * sizeof(ElfReloc));
+        if (items == (ElfReloc *)0) {
+            if (syms != (ElfSymbol *)0)
+                stdlib_release(syms);
+            self->fail("out of memory");
+            return -1;
+        }
+        memset(items, 0, (count > 0 ? count : 1) * sizeof(ElfReloc));
+        for (i = 0; i < count; i++) {
+            size_t off = (size_t)s->offset + i * ent;
+            uint64_t info;
+            ElfReloc *r = &items[i];
+            r->offset = self->u64(off);
+            if (self->big)
+                info = ((uint64_t)self->u32(off + 4) << 32) | (uint64_t)self->u32(off + 8);
+            else
+                info = ((uint64_t)self->u32(off + 12) << 32) | (uint64_t)self->u32(off + 8);
+            r->sym = (uint32_t)(info >> 32);
+            r->type = (uint32_t)(info & 0xffffffffu);
+            r->has_addend = rela;
+            r->addend = rela ? self->s64(off + 16) : 0;
+            if (syms != (ElfSymbol *)0 && r->sym < sym_count)
+                snprintf(r->sym_name, sizeof(r->sym_name), "%s", syms[r->sym].name);
+            else
+                r->sym_name[0] = '\0';
+        }
+        if (syms != (ElfSymbol *)0)
+            stdlib_release(syms);
+        *out_items = items;
+        *out_count = count;
+        return 0;
+    }
+
+    /* ---- dynamic section ---------------------------------------------- */
+
+    int read_dynamic(ElfDynEntry **out_items, size_t *out_count) {
+        size_t idx;
+        ElfSection *s;
+        ElfSection *str;
+        size_t count;
+        size_t i;
+        ElfDynEntry *items;
+        idx = self->find_section_kind(SHT_DYNAMIC, 0);
+        if (idx >= self->sec_count) {
+            self->fail("no .dynamic section in this file");
+            return -1;
+        }
+        s = &self->secs[idx];
+        if (s->entsize != 0 && s->entsize != ELF64_DYN_SIZE) {
+            snprintf(self->error, sizeof(self->error), "'%s' has entry size %llu (expected 16)", s->name,
+                     (unsigned long long)s->entsize);
+            return -1;
+        }
+        if (!self->has((size_t)s->offset, (size_t)s->size)) {
+            snprintf(self->error, sizeof(self->error), "'%s' lies outside the file", s->name);
+            return -1;
+        }
+        str = (ElfSection *)0;
+        if (s->link < self->sec_count && self->secs[s->link].type == SHT_STRTAB)
+            str = &self->secs[s->link];
+        count = (size_t)(s->size / ELF64_DYN_SIZE);
+        items = (ElfDynEntry *)stdlib_alloc((count > 0 ? count : 1) * sizeof(ElfDynEntry));
+        if (items == (ElfDynEntry *)0) {
+            self->fail("out of memory");
+            return -1;
+        }
+        memset(items, 0, (count > 0 ? count : 1) * sizeof(ElfDynEntry));
+        for (i = 0; i < count; i++) {
+            size_t off = (size_t)s->offset + i * ELF64_DYN_SIZE;
+            ElfDynEntry *d = &items[i];
+            d->tag = self->s64(off);
+            d->value = self->u64(off + 8);
+            if (str != (ElfSection *)0 && d->value < str->size) {
+                char raw[128];
+                self->read_str((size_t)str->offset + (size_t)d->value, (size_t)(str->size - d->value), raw, sizeof(raw));
+                if (d->tag == DT_NEEDED)
+                    snprintf(d->text, sizeof(d->text), "Shared library: [%s]", raw);
+                else if (d->tag == DT_SONAME)
+                    snprintf(d->text, sizeof(d->text), "Library soname: [%s]", raw);
+                else if (d->tag == DT_RPATH)
+                    snprintf(d->text, sizeof(d->text), "Library rpath: [%s]", raw);
+                else if (d->tag == DT_RUNPATH)
+                    snprintf(d->text, sizeof(d->text), "Library runpath: [%s]", raw);
+            }
+            if (d->tag == DT_NULL) {
+                count = i + 1;
+                break;
+            }
+        }
+        *out_items = items;
+        *out_count = count;
+        return 0;
+    }
+
+    /* First dynamic NEEDED / SONAME / interpreter string, useful for info. */
+    int interp_path(char *out, size_t outsz) {
+        size_t idx = self->find_section_kind(SHT_PROGBITS, 0);
+        size_t i;
+        out[0] = '\0';
+        idx = self->sec_count;
+        for (i = 0; i < self->sec_count; i++) {
+            if (strcmp(self->secs[i].name, ".interp") == 0) {
+                idx = i;
+                break;
+            }
+        }
+        if (idx < self->sec_count) {
+            ElfSection *s = &self->secs[idx];
+            if (self->has((size_t)s->offset, (size_t)s->size)) {
+                self->read_str((size_t)s->offset, (size_t)s->size, out, outsz);
+                return 0;
+            }
+        }
+        return -1;
+    }
+
+    /* ---- validation ---------------------------------------------------- */
+
+    void validate(FILE *out, int *errors, int *warnings) {
+        int errs = 0;
+        int warns = 0;
+        size_t i;
+        size_t j;
+        size_t strtab_index;
+        size_t strtab_off = 0;
+        size_t strtab_size = 0;
+        if (out == (FILE *)0)
+            out = stdout;
+        if (self->size < ELF64_EHDR_SIZE) {
+            fprintf(out, "error: file is smaller than an ELF64 header\n");
+            *errors = 1;
+            *warnings = 0;
+            return;
+        }
+        if (self->data[0] != 0x7f || self->data[1] != 'E' || self->data[2] != 'L' || self->data[3] != 'F') {
+            fprintf(out, "error: bad ELF magic\n");
+            *errors = 1;
+            *warnings = 0;
+            return;
+        }
+        if (self->ident[EI_CLASS] != ELFCLASS64) {
+            fprintf(out, "error: EI_CLASS is %u (expected ELFCLASS64)\n", (unsigned)self->ident[EI_CLASS]);
+            *errors = 1;
+            *warnings = 0;
+            return;
+        }
+        if (self->ident[EI_DATA] != ELFDATA2LSB && self->ident[EI_DATA] != ELFDATA2MSB) {
+            fprintf(out, "error: EI_DATA is %u (expected LSB or MSB)\n", (unsigned)self->ident[EI_DATA]);
+            errs++;
+        }
+        if (self->ident[EI_VERSION] != EV_CURRENT) {
+            fprintf(out, "error: EI_VERSION is %u (expected 1)\n", (unsigned)self->ident[EI_VERSION]);
+            errs++;
+        }
+        if (self->e_version != EV_CURRENT) {
+            fprintf(out, "error: e_version is %u (expected 1)\n", (unsigned)self->e_version);
+            errs++;
+        }
+        if (self->e_ehsize != ELF64_EHDR_SIZE) {
+            fprintf(out, "error: e_ehsize is %u (expected 64)\n", (unsigned)self->e_ehsize);
+            errs++;
+        }
+        if (elf_type_short(self->e_type) == (const char *)0) {
+            fprintf(out, "warning: unknown e_type %u\n", (unsigned)self->e_type);
+            warns++;
+        }
+        if (elf_machine_name(self->e_machine) == (const char *)0) {
+            fprintf(out, "warning: unknown e_machine %u\n", (unsigned)self->e_machine);
+            warns++;
+        }
+        if (self->raw_phnum > 0) {
+            uint64_t need = (uint64_t)self->raw_phnum * ELF64_PHDR_SIZE;
+            if (self->e_phentsize != ELF64_PHDR_SIZE) {
+                fprintf(out, "error: e_phentsize is %u (expected 56)\n", (unsigned)self->e_phentsize);
+                errs++;
+            }
+            if (self->e_phoff == 0 || self->e_phoff > self->size || need > (uint64_t)self->size - self->e_phoff) {
+                fprintf(out, "error: program header table is outside the file\n");
+                errs++;
+            }
+        }
+        if (self->raw_shnum > 0) {
+            uint64_t need = (uint64_t)self->raw_shnum * ELF64_SHDR_SIZE;
+            if (self->e_shentsize != ELF64_SHDR_SIZE) {
+                fprintf(out, "error: e_shentsize is %u (expected 64)\n", (unsigned)self->e_shentsize);
+                errs++;
+            }
+            if (self->e_shoff == 0 || self->e_shoff > self->size || need > (uint64_t)self->size - self->e_shoff) {
+                fprintf(out, "error: section header table is outside the file\n");
+                errs++;
+            }
+        }
+        if (self->raw_shstrndx != SHN_UNDEF) {
+            if (self->raw_shstrndx >= self->sec_count) {
+                fprintf(out, "error: e_shstrndx %u is not a valid section index\n", (unsigned)self->raw_shstrndx);
+                errs++;
+            } else {
+                if (self->secs[self->raw_shstrndx].type != SHT_STRTAB) {
+                    fprintf(out, "warning: section name string table is not SHT_STRTAB\n");
+                    warns++;
+                }
+                strtab_index = self->raw_shstrndx;
+                strtab_off = (size_t)self->secs[strtab_index].offset;
+                strtab_size = (size_t)self->secs[strtab_index].size;
+                if (!self->has(strtab_off, strtab_size)) {
+                    fprintf(out, "error: section name string table is outside the file\n");
+                    errs++;
+                    strtab_size = 0;
+                }
+            }
+        }
+
+        for (i = 0; i < self->sec_count; i++) {
+            ElfSection *s = &self->secs[i];
+            char label[128];
+            if (s->name[0] != '\0')
+                snprintf(label, sizeof(label), "%s", s->name);
+            else
+                snprintf(label, sizeof(label), "[%zu]", i);
+            if (s->type != SHT_NULL && s->type != SHT_NOBITS && s->size > 0) {
+                if (s->offset > self->size || s->size > (uint64_t)self->size - s->offset) {
+                    fprintf(out, "error: section %s data (offset 0x%llx, size 0x%llx) lies outside the file\n",
+                            label, (unsigned long long)s->offset, (unsigned long long)s->size);
+                    errs++;
+                }
+            }
+            if (s->addralign > 0 && (s->addralign & (s->addralign - 1)) != 0) {
+                fprintf(out, "warning: section %s alignment %llu is not a power of two\n", label,
+                        (unsigned long long)s->addralign);
+                warns++;
+            }
+            if (i > 0 && strtab_size > 0) {
+                if (s->name_off >= strtab_size) {
+                    fprintf(out, "error: section %s name offset %u is outside the section name table\n", label,
+                            (unsigned)s->name_off);
+                    errs++;
+                } else if (!self->str_terminated(strtab_off + s->name_off, strtab_size - s->name_off)) {
+                    fprintf(out, "error: section %s name is not NUL-terminated\n", label);
+                    errs++;
+                }
+            }
+            if (s->link != 0 && s->link >= self->sec_count) {
+                if (s->type == SHT_SYMTAB || s->type == SHT_DYNSYM || s->type == SHT_RELA || s->type == SHT_REL ||
+                    s->type == SHT_DYNAMIC || s->type == SHT_HASH || s->type == SHT_GNU_HASH) {
+                    fprintf(out, "error: section %s links to missing section %u\n", label, (unsigned)s->link);
+                    errs++;
+                }
+            }
+            if (s->type == SHT_SYMTAB || s->type == SHT_DYNSYM) {
+                if (s->entsize != ELF64_SYM_SIZE) {
+                    fprintf(out, "error: section %s entry size is %llu (expected 24)\n", label,
+                            (unsigned long long)s->entsize);
+                    errs++;
+                }
+                if (s->size % ELF64_SYM_SIZE != 0) {
+                    fprintf(out, "error: section %s size is not a multiple of 24\n", label);
+                    errs++;
+                }
+                if (s->link >= self->sec_count || self->secs[s->link].type != SHT_STRTAB) {
+                    fprintf(out, "error: section %s does not link to a string table\n", label);
+                    errs++;
+                }
+            }
+            if (s->type == SHT_RELA || s->type == SHT_REL) {
+                size_t ent = s->type == SHT_RELA ? ELF64_RELA_SIZE : ELF64_REL_SIZE;
+                if (s->entsize != 0 && s->entsize != ent) {
+                    fprintf(out, "error: section %s entry size is %llu (expected %zu)\n", label,
+                            (unsigned long long)s->entsize, ent);
+                    errs++;
+                }
+                if (s->size % ent != 0) {
+                    fprintf(out, "error: section %s size is not a multiple of %zu\n", label, ent);
+                    errs++;
+                }
+            }
+            if (s->type == SHT_DYNAMIC && s->entsize != 0 && s->entsize != ELF64_DYN_SIZE) {
+                fprintf(out, "error: section %s entry size is %llu (expected 16)\n", label, (unsigned long long)s->entsize);
+                errs++;
+            }
+        }
+
+        /* Overlap check between file-backed, non-empty sections. */
+        for (i = 0; i < self->sec_count; i++) {
+            ElfSection *a = &self->secs[i];
+            if (a->type == SHT_NULL || a->type == SHT_NOBITS || a->size == 0)
+                continue;
+            if (a->offset > self->size || a->size > (uint64_t)self->size - a->offset)
+                continue;
+            for (j = i + 1; j < self->sec_count; j++) {
+                ElfSection *b = &self->secs[j];
+                uint64_t a_end;
+                uint64_t b_end;
+                if (b->type == SHT_NULL || b->type == SHT_NOBITS || b->size == 0)
+                    continue;
+                if (b->offset > self->size || b->size > (uint64_t)self->size - b->offset)
+                    continue;
+                a_end = a->offset + a->size;
+                b_end = b->offset + b->size;
+                if (a->offset < b_end && b->offset < a_end) {
+                    fprintf(out, "error: sections [%zu] (%s) and [%zu] (%s) overlap in the file\n", i, a->name, j, b->name);
+                    errs++;
+                }
+            }
+        }
+
+        for (i = 0; i < self->seg_count; i++) {
+            ElfSegment *p = &self->segs[i];
+            if (p->type == PT_NULL)
+                continue;
+            if (p->filesz > 0) {
+                if (p->offset > self->size || p->filesz > (uint64_t)self->size - p->offset) {
+                    fprintf(out, "error: segment %zu (%s) lies outside the file\n", i,
+                            elf_segment_type_name(p->type) ? elf_segment_type_name(p->type) : "?");
+                    errs++;
+                }
+            }
+            if (p->type == PT_LOAD && p->filesz > p->memsz) {
+                fprintf(out, "error: LOAD segment %zu has filesz larger than memsz\n", i);
+                errs++;
+            }
+            if (p->align > 1 && (p->align & (p->align - 1)) != 0) {
+                fprintf(out, "warning: segment %zu alignment %llu is not a power of two\n", i,
+                        (unsigned long long)p->align);
+                warns++;
+            }
+            if (p->type == PT_LOAD && p->align > 1 && (p->vaddr % p->align) != (p->offset % p->align)) {
+                fprintf(out, "warning: LOAD segment %zu vaddr/offset are not congruent modulo alignment\n", i);
+                warns++;
+            }
+        }
+
+        if (self->e_type != ET_REL && self->e_type != ET_DYN && self->e_type != ET_EXEC && self->e_type != ET_CORE) {
+            fprintf(out, "warning: unusual file type %u\n", (unsigned)self->e_type);
+            warns++;
+        }
+        *errors = errs;
+        *warnings = warns;
+    }
+};
+
+#endif
