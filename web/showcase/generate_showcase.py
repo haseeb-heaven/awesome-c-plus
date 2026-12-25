@@ -100,13 +100,14 @@ PROJECTS = [
         "run": "cd games/pacman && ./build.sh && ./bin/pacman",
     },
     {
-        "id": "tic-tac-toe-cli",
+        "id": "tic-tac-toe-gui",
         "name": "tic-tac-toe",
         "category": "Games",
-        "summary": "Terminal tic-tac-toe against a deterministic opponent, built as a WebAssembly terminal app.",
+        "summary": "Tic-tac-toe as a drawn board game in Modern C+: animated X and O strokes, mouse hover and click-to-play, arrow-key cursor, deterministic Easy / Medium / Impossible (perfect minimax) AI and a wins / draws / losses scoreboard — the same core drives the SDL3 window.",
         "dir": "apps/tic-tac-toe",
         "wasm": "tic-tac-toe",
-        "run": "cd apps/tic-tac-toe && ./build.sh && printf '5\\n2\\nq\\n' | ./bin/tic-tac-toe",
+        "screenshot": "docs/screenshots/tic-tac-toe/tic-tac-toe-gui.png",
+        "run": "cd apps/tic-tac-toe && ./build.sh && ./bin/tic-tac-toe",
     },
     {
         "id": "uq",

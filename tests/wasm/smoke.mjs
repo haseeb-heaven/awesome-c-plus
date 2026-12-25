@@ -12,8 +12,8 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, '..', '..');
 const wasmDir = process.argv[2] || path.join(root, 'web', 'wasm');
 
-const GAMES = ['last-drop', 'formula', 'snake', 'maze-3d', 'retro-maze-3d', 'pacman'];
-const APPS = ['uq', 'cpython', 'cplusdb', 'mu', 'cpip', 'tic-tac-toe'];
+const GAMES = ['last-drop', 'formula', 'snake', 'maze-3d', 'retro-maze-3d', 'pacman', 'tic-tac-toe'];
+const APPS = ['uq', 'cpython', 'cplusdb', 'mu', 'cpip'];
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -231,13 +231,50 @@ async function testApps() {
   r = await run('cpip', ['cpip', 'verify', '--target', '/site']);
   check('cpip verify', r.rc === 0 && r.out.includes('Nothing installed'), r.out.trim());
 
-  r = await run('tic-tac-toe', ['tic-tac-toe'], { stdin: '5\n2\nq\n' });
-  check('tic-tac-toe turn', r.rc === 0 && r.out.includes('tic-tac-toe') && r.out.includes('| X |') && r.out.includes('bye'), r.out.trim().split('\n')[0]);
+}
 
+async function testTicTacToe() {
+  const e = await instantiate('tic-tac-toe');
+  for (const sym of ['cp_init', 'cp_reset', 'cp_frame', 'cp_fb', 'cp_w', 'cp_h', 'cp_hash', 'cp_pointer', 'cp_state', 'cp_difficulty'])
+    if (typeof e[sym] !== 'function') { check(`tic-tac-toe exports ${sym}`, false); return; }
+  const n = e.cp_init();
+  const w = e.cp_w(), h = e.cp_h();
+  check('tic-tac-toe init', n === w * h && w === 920 && h === 660, `${w}x${h}`);
+  const h0 = e.cp_hash() >>> 0;
+  // click the centre cell (cell 4): cx = 328 + 180 + 90 = 598, cy = 68 + 180 + 90 = 248
+  e.cp_pointer(598, 248, 1);
+  e.cp_frame(1 / 60, 0, 0);
+  const h1 = e.cp_hash() >>> 0;
+  check('tic-tac-toe click places X and animates', h0 !== h1 && e.cp_state() === 0, `hash ${h0.toString(16)} -> ${h1.toString(16)}`);
+  // Impossible difficulty button: x=142, y=292 + 2*46 + 19 = 403
+  e.cp_pointer(142, 403, 1);
+  check('tic-tac-toe difficulty selector', e.cp_difficulty() === 2, `difficulty=${e.cp_difficulty()}`);
+  e.cp_pointer(598, 248, 1);
+  for (let i = 0; i < 80; i++) e.cp_frame(1 / 60, 0, 0);
+  // keyboard cursor (starts at 4 after reset, now taken) + arrows: move left and place
+  e.cp_frame(1 / 60, 0, 1 << 2);
+  e.cp_frame(1 / 60, 0, 1 << 23);
+  for (let i = 0; i < 60; i++) e.cp_frame(1 / 60, 0, 0);
+  const h2 = e.cp_hash() >>> 0;
+  // new game via keyboard R
+  e.cp_frame(1 / 60, 0, 1 << 12);
+  check('tic-tac-toe R resets round', e.cp_state() === 0 && e.cp_difficulty() === 2, `state=${e.cp_state()} diff=${e.cp_difficulty()}`);
+  const fb = new Uint8Array(e.memory.buffer, e.cp_fb(), w * h * 4);
+  const colors = new Set();
+  let alphaOk = true;
+  for (let i = 0; i < fb.length; i += 4 * 101) {
+    colors.add((fb[i] << 16) | (fb[i + 1] << 8) | fb[i + 2]);
+    if (fb[i + 3] !== 255) alphaOk = false;
+  }
+  check('tic-tac-toe renders', colors.size >= 24 && alphaOk, `distinct=${colors.size}`);
+  let sounds = 0;
+  const h3 = e.cp_hash() >>> 0;
+  for (let i = 0; i < 40; i++) { e.cp_frame(1 / 60, 0, 0); if (e.cp_sound()) sounds++; }
+  check('tic-tac-toe animates', h2 !== h3, `hash ${h2.toString(16)} -> ${e.cp_hash() >>> 0}`);
 }
 
 console.log('games:');
-for (const g of GAMES) await testGame(g);
+for (const g of GAMES) await (g === 'tic-tac-toe' ? testTicTacToe() : testGame(g));
 console.log('doom:');
 await testDoom();
 console.log('formula 3D:');
