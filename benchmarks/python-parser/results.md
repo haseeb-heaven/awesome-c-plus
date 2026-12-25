@@ -7,18 +7,18 @@ Numbers are from a single run on the machine named below; re-run to refresh.
 
 - Input: `tests/python-parser/corpus/sample_1000.py` — 793 lines, 23123 bytes, 6155 tokens, 3448 C+ AST nodes (5246 CPython AST nodes)
 - Host: arm / arm64 / macOS 27.2.1 / Python 3.15.3
-- 21 runs each, median reported (wall clock per invocation)
+- 15 runs each, median reported (wall clock per invocation)
 
 | Measurement | median ms | min ms | mean ms | stdev ms | throughput |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| C+ `python-parser --bench 25` (in-process: lex + parse + build AST, per parse) | 2.452 | 2.452 | 2.452 | 0.000 | 9.4 MB/s |
-| C+ `python-parser --stats` (subprocess: lex + parse + build AST) | 8.915 | 7.850 | 9.934 | 2.185 | 2.6 MB/s |
-| C+ `python-parser` (subprocess: lex + parse + JSON encode + write) | 10.882 | 9.404 | 11.731 | 2.361 | 2.1 MB/s |
-| C+ `python-parser --tokens` (subprocess: lex only) | 9.510 | 8.183 | 9.929 | 1.588 | 2.4 MB/s |
-| CPython 3.15 `ast.parse` (in-process) | 3.532 | 3.412 | 3.937 | 0.846 | 6.5 MB/s |
-| CPython 3.15 `ast.parse` (fresh subprocess, CLI equivalent) | 27.590 | 23.644 | 28.054 | 3.557 | 0.8 MB/s |
-| CPython 3.15 `ast.parse` + `ast.walk` (in-process) | 5.869 | 5.576 | 6.470 | 1.136 | 3.9 MB/s |
+| C+ `python-parser --bench 25` (in-process: lex + parse + build AST, per parse) | 2.264 | 2.264 | 2.264 | 0.000 | 10.2 MB/s |
+| C+ `python-parser --stats` (subprocess: lex + parse + build AST) | 12.528 | 10.400 | 12.997 | 2.020 | 1.8 MB/s |
+| C+ `python-parser` (subprocess: lex + parse + JSON encode + write) | 12.946 | 11.878 | 13.853 | 2.945 | 1.8 MB/s |
+| C+ `python-parser --tokens` (subprocess: lex only) | 11.430 | 10.395 | 11.612 | 0.857 | 2.0 MB/s |
+| CPython 3.15 `ast.parse` (in-process) | 3.487 | 3.422 | 3.674 | 0.478 | 6.6 MB/s |
+| CPython 3.15 `ast.parse` (fresh subprocess, CLI equivalent) | 25.330 | 23.591 | 25.575 | 1.456 | 0.9 MB/s |
+| CPython 3.15 `ast.parse` + `ast.walk` (in-process) | 6.120 | 5.704 | 7.457 | 3.558 | 3.8 MB/s |
 
-- In-process parse: C+ 2.452 ms vs CPython `ast.parse` 3.532 ms — C+ is 1.44x faster on this input.
-- C+ in-process parse vs CPython `ast.parse` + `ast.walk`: 2.39x.
-- C+ full JSON AST invocation vs CPython subprocess `ast.parse`: 2.54x.
+- In-process parse: C+ 2.264 ms vs CPython `ast.parse` 3.487 ms — C+ is 1.54x faster on this input.
+- C+ in-process parse vs CPython `ast.parse` + `ast.walk`: 2.70x.
+- C+ full JSON AST invocation vs CPython subprocess `ast.parse`: 1.96x.

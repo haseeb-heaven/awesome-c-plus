@@ -104,6 +104,26 @@ diff --cplusdb a/config b/config
 +line2 changed
 ```
 
+## Modern C+
+
+The database is Modern C+ in the default compiler mode (no `--legacy-c`);
+`src/cplusdb.cp` is built on the C+ SDK stdlib.
+
+* **Arena-owned model** — `Db` is a class owning a `stdlib_arena`
+  (`stdlib/arena.hp`): every blob payload, key, branch name, commit message and
+  log field is arena-allocated through `Db::dup`/`Db::dupn`, so the original
+  `malloc`/`realloc`/`free` bookkeeping and all its leak paths are gone.
+* **CTL containers** — the blob, commit, ref and staging tables are
+  `vector<Blob*, arena>`, `vector<Commit*, arena>`, `vector<Ref*, arena>` and
+  `vector<Stage*, arena>` (`stdlib/ctl/vector.hp`); the change list, command
+  tokens and diff scratch arrays (`Keys`, `Argv`, `vector<Line, arena>`,
+  `vector<int, arena>`) are CTL vectors too. Records live in the arena, so
+  pointers stay stable while the vectors grow.
+* **Text** — every log record and diff hunk is assembled in an arena-backed
+  `string<arena>` (`stdlib/ctl/string.hp`) and dropped when it has been written.
+* **Lifetimes** — `Db` has a constructor and `drop()`; arena-backed `string`
+  builders are dropped explicitly at the end of each command.
+
 ## Build
 
 ```sh
