@@ -96,7 +96,7 @@ accept `--selftest` to run headless.
 - **Memory safety without a rewrite.** C+ adds deterministic RAII/`drop()`
   cleanup, nullability annotations and a static safety analyser on top of C, and
   still compiles through the host Clang/LLVM backend to native binaries.
-- **Built for real apps, not just demos.** These 42 projects exercise the
+- **Built for real apps, not just demos.** These 56 projects exercise the
   language across parsers, databases, servers, TUIs, native macOS apps, games
   and WebAssembly — with numbers to prove they hold up.
 - **Optional zero-heap stdlib.** When you want C++-style containers
@@ -105,7 +105,7 @@ accept `--selftest` to run headless.
 
 ## Projects
 
-45 projects — 38 under `apps/` and 7 under `games/` — all ✅ shipped, each with a
+56 projects — 49 under `apps/` and 7 under `games/` — all ✅ shipped, each with a
 release build, tests and screenshots (the four newest games ship tests through the
 WASM smoke suite in `tests/wasm/`).
 
@@ -141,6 +141,7 @@ WASM smoke suite in `tests/wasm/`).
 | apps | **[cawk](apps/cawk/README.md)** | AWK interpreter in Modern C+ (port of Blood bawk) | Digest-checked throughput vs Blood bawk 0.1.3 | ✅ shipped |
 | apps | **[ctools](apps/ctools/README.md)** | PATH shim/alias switcher for the Blood CLI suite in Modern C+ (port of blood-tools) | Digest-checked shim install vs Blood blood-tools 0.2.1 | ✅ shipped |
 | apps | **[cbash](apps/cbash/README.md)** | Bash-inspired shell in Modern C+ (parser, expansion, pipelines, traps, interactive line editor) | Output-checked script throughput vs `/bin/bash` | ✅ shipped |
+| apps | **[ccoreutils](apps/ccoreutils/README.md)** | 30 core Unix file, text and process utilities in one Modern C+ multicall binary | Digest-checked median throughput vs macOS system utilities | ✅ shipped |
 | apps | **[mu](apps/mu/README.md)** | Thin LLM HTTP/SSE streaming CLI chat client | Time-to-first-token and RSS while streaming | ✅ shipped |
 | apps | **[macos-computer-use](apps/macos-computer-use/README.md)** | macOS Accessibility / CoreGraphics automation CLI | Per-action latency for AX queries, clicks and screenshots | ✅ shipped |
 | apps | **[cplus-anything](apps/cplus-anything/README.md)** | LLM porting skill: scripts + `SKILL.md` for translating code to idiomatic C+ | Port time and validation pass-rate on sample programs | ✅ shipped |
@@ -275,6 +276,7 @@ One horizontal reel per group — each cell links to the project README. The row
 <td align="center" valign="top"><a href="apps/cjq/README.md"><img src="docs/screenshots/cjq/session.png" width="420" alt="cjq running select, raw output and add filters over JSON"></a><br><b>cjq</b><br><sub>JSON query and filter engine</sub></td>
 <td align="center" valign="top"><a href="apps/cawk/README.md"><img src="docs/screenshots/cawk/session.png" width="420" alt="cawk summing fields and printing with printf and BEGIN blocks"></a><br><b>cawk</b><br><sub>AWK interpreter</sub></td>
 <td align="center" valign="top"><a href="apps/ctools/README.md"><img src="docs/screenshots/ctools/session.png" width="420" alt="ctools printing an init snippet, installing five shims and showing status"></a><br><b>ctools</b><br><sub>PATH shim switcher for the Blood CLI suite</sub></td>
+<td align="center" valign="top"><a href="apps/ccoreutils/README.md"><img src="docs/screenshots/ccoreutils/session.png" width="420" alt="ccoreutils multicall session: version, ls, sort, sha256sum, find, du and selftest"></a><br><b>ccoreutils</b><br><sub>30 core Unix utilities in one multicall binary</sub></td>
 <td align="center" valign="top"><a href="apps/clsp/README.md"><img src="docs/screenshots/clsp/session.png" width="420" alt="clsp selftest, check diagnostics and a real stdio LSP round-trip"></a><br><b>clsp</b><br><sub>Language Server Protocol framework</sub></td>
 </tr>
 </table>
@@ -393,6 +395,7 @@ baseline details.
 | **ctools** | `shim --all` into a fresh directory **5.13 ms**, 1,952 KiB peak RSS | Blood blood-tools 0.2.1 41.51 ms (**0.12x faster**); identical shim files; 281,912 B vs 369,648 B | [results](benchmarks/ctools/results.md) · [combined](benchmarks/cli-ports/results.md) |
 | **cgit** | `init` **18.3 ms**, `add` 100 files **47.1 ms**, `commit` **12.4 ms**, `diff` 1200 lines **23.8 ms**, 3-way `merge` **14.4 ms**, `clone` 20 commits/800 files **785.6 ms** | real `git 2.39.1` on the same machine: init 69.3 ms, add 432.6 ms, commit 99.8 ms, diff 36.2 ms, merge 199.6 ms, clone 705.9 ms; cgit `status` is slower (2.84x–6.06x; no stat cache) | [results](benchmarks/cgit/results.md) |
 | **cbash** | 20k `(( s += i * 2 ))` loop **88.83 ms**; 500 `$()` function calls + array appends **779.77 ms**; startup 9.77 ms; peak RSS 1.8–2.3 MiB; binary 305,368 B | macOS `/bin/bash` 3.2.57 134.98 ms (**0.66x**, 1.52x faster), 1,039.64 ms (**0.75x**), startup 9.57 ms (1.02x); output SHA-256 identical; pipeline startup 1.82x slower; bash binary 1,961,872 B | [results](benchmarks/cbash/results.md) |
+| **ccoreutils** | `cat` 8 MiB **8.13 ms**; `ls -1` 1,000 files **11.50 ms** (0.35x of `/bin/ls`); `cp -R` 2,000 files **364 ms** (0.34x of `/bin/cp`); `sort -n` 100k lines **1,228 ms** | macOS system utilities on the same digest-checked fixtures; `sort` 5.76x slower, `wc`/`sha256sum`/`base64`/`find`/`du` 1.4x–1.9x slower | [results](benchmarks/ccoreutils/results.md) |
 | **mu** | Cold start **2.95 ms**, full `--mock` run 3.07 ms, peak RSS 2,080,768 KB (measured) | Python baseline cold start 17.79 ms (**6.0x faster**), RSS 12,912 KB | [results](benchmarks/mu/results.md) |
 | **macos-computer-use** | Cold start **4.26 ms**; `windows --json` 64.29 ms; full-display screenshot **475 ms** (10.9 MB PNG); types 386 chars/s | `python3 -c pass` 30.59 ms; `screencapture -x` 428 ms | [results](benchmarks/macos-computer-use/results.md) |
 | **cplus-anything** | 120 files / 2,520 lines scanned in **31 ms** (82,187 lines/s, 3,914 files/s); cold start 2.78 ms; binary 292.4 KiB | Python regex checker 269,880 lines/s (faster); `difftest` 16 cases in 78 ms (prebuilt) | [results](benchmarks/cplus-anything/results.md) |

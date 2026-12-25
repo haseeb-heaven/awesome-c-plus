@@ -1,0 +1,426 @@
+/* File and directory utilities: ls, cat, cp, mv, rm, mkdir, touch. */
+#ifndef CCOREUTILS_UT_FS_HP
+#define CCOREUTILS_UT_FS_HP
+
+#include "core.hp"
+
+static void fs_usage_error(const char *msg) {
+    fprintf(stderr, "%s: %s\n", cc_prog, msg);
+}
+
+/* ============================== ls ==================================== */
+
+typedef struct LsEntry {
+    char *name;
+    struct stat st;
+    int is_link;
+    char *link_target;
+} LsEntry;
+
+static int g_ls_time = 0;
+static int g_ls_size = 0;
+static int g_ls_reverse = 0;
+
+static int ls_compare(const void *a, const void *b) {
+    const LsEntry *ea = (const LsEntry *)a;
+    const LsEntry *eb = (const LsEntry *)b;
+    int cmp = 0;
+    if (g_ls_time) {
+        if (ea->st.st_mtime < eb->st.st_mtime) cmp = 1;
+        else if (ea->st.st_mtime > eb->st.st_mtime) cmp = -1;
+    } else if (g_ls_size) {
+        if (ea->st.st_size < eb->st.st_size) cmp = 1;
+        else if (ea->st.st_size > eb->st.st_size) cmp = -1;
+    }
+    if (cmp == 0)
+        cmp = strcmp(ea->name, eb->name);
+    return g_ls_reverse ? -cmp : cmp;
+}
+
+class LsList {
+    LsEntry *items;
+    size_t count;
+    size_t cap;
+
+    void init(void) {
+        this->items = (LsEntry *)0;
+        this->count = 0;
+        this->cap = 0;
+    }
+
+    size_t size(void) { return this->count; }
+
+    LsEntry *at(size_t i) {
+        if (i >= this->count)
+            return (LsEntry *)0;
+        return &this->items[i];
+    }
+
+    int push(const char *name, const struct stat *st, const char *link_target) {
+        LsEntry *e;
+        if (this->count >= this->cap) {
+            size_t next = this->cap == 0 ? (size_t)16 : this->cap * 2u;
+            void *grown = stdlib_realloc(this->items, next * sizeof(LsEntry));
+            if (grown == (void *)0)
+                return -1;
+            this->items = (LsEntry *)grown;
+            this->cap = next;
+        }
+        e = &this->items[this->count];
+        e->name = cc_strdup(name);
+        if (e->name == (char *)0)
+            return -1;
+        e->st = *st;
+        e->is_link = S_ISLNK(st->st_mode) ? 1 : 0;
+        e->link_target = (char *)0;
+        if (link_target != (const char *)0) {
+            e->link_target = cc_strdup(link_target);
+            if (e->link_target == (char *)0)
+                return -1;
+        }
+        this->count += 1u;
+        return 0;
+    }
+
+    void drop(void) {
+        size_t i;
+        for (i = 0; i < this->count; i++) {
+            stdlib_release(this->items[i].name);
+            if (this->items[i].link_target != (char *)0)
+                stdlib_release(this->items[i].link_target);
+        }
+        if (this->items != (LsEntry *)0)
+            stdlib_release(this->items);
+        this->items = (LsEntry *)0;
+        this->count = 0;
+        this->cap = 0;
+    }
+};
+
+static void ls_append_indicator(const struct stat *st, int follow_link, char *out, size_t out_size) {
+    size_t n = strlen(out);
+    char suffix = 0;
+    if (S_ISDIR(st->st_mode))
+        suffix = '/';
+    else if (S_ISLNK(st->st_mode))
+        suffix = '@';
+    else if (S_ISFIFO(st->st_mode))
+        suffix = '|';
+    else if (S_ISSOCK(st->st_mode))
+        suffix = '=';
+    else if (S_ISREG(st->st_mode) && (st->st_mode & (S_IXUSR | S_IXGRP | S_IXOTH)) != 0)
+        suffix = '*';
+    if (suffix != 0 && n + 1u < out_size) {
+        out[n] = suffix;
+        out[n + 1u] = '\0';
+    }
+}
+
+typedef struct LsOpts {
+    int long_mode;
+    int all;
+    int almost_all;
+    int single;
+    int human;
+    int classify;
+    int recursive;
+    int directory;
+    int inode;
+    int blocks;
+    int numeric;
+} LsOpts;
+
+static void ls_long_entry(const LsEntry *e, const LsOpts *opts, int link_w,
+                          int user_w, int group_w, int size_w) {
+    char perms[16];
+    char ubuf[64];
+    char gbuf[64];
+    char sizebuf[64];
+    char timebuf[64];
+    char namebuf[PATH_MAX + 64];
+    struct passwd *pw;
+    struct group *gr;
+    time_t now = time((time_t *)0);
+    int recent;
+    cc_mode_string(e->st.st_mode, perms);
+    if (opts->numeric) {
+        snprintf(ubuf, sizeof(ubuf), "%lu", (unsigned long)e->st.st_uid);
+        snprintf(gbuf, sizeof(gbuf), "%lu", (unsigned long)e->st.st_gid);
+    } else {
+        pw = getpwuid(e->st.st_uid);
+        if (pw != (struct passwd *)0)
+            snprintf(ubuf, sizeof(ubuf), "%s", pw->pw_name);
+        else
+            snprintf(ubuf, sizeof(ubuf), "%lu", (unsigned long)e->st.st_uid);
+        gr = getgrgid(e->st.st_gid);
+        if (gr != (struct group *)0)
+            snprintf(gbuf, sizeof(gbuf), "%s", gr->gr_name);
+        else
+            snprintf(gbuf, sizeof(gbuf), "%lu", (unsigned long)e->st.st_gid);
+    }
+    if (opts->human)
+        cc_human_size((unsigned long long)e->st.st_size, 1024, sizebuf, sizeof(sizebuf));
+    else
+        snprintf(sizebuf, sizeof(sizebuf), "%lld", (long long)e->st.st_size);
+    recent = (e->st.st_mtime > now - 15768000 && e->st.st_mtime <= now + 3600) ? 1 : 0;
+    {
+        struct tm tmv;
+        localtime_r(&e->st.st_mtime, &tmv);
+        if (recent)
+            strftime(timebuf, sizeof(timebuf), "%b %e %H:%M", &tmv);
+        else
+            strftime(timebuf, sizeof(timebuf), "%b %e  %Y", &tmv);
+    }
+    snprintf(namebuf, sizeof(namebuf), "%s", e->name);
+    if (opts->classify)
+        ls_append_indicator(&e->st, 1, namebuf, sizeof(namebuf));
+    if (opts->inode)
+        printf("%*llu ", 8, (unsigned long long)e->st.st_ino);
+    if (opts->blocks)
+        printf("%*lld ", 6, (long long)((e->st.st_blocks + 1) / 2));
+    printf("%s %*d %-*s %-*s %*s %s %s",
+           perms, link_w, (int)e->st.st_nlink, user_w, ubuf, group_w, gbuf,
+           size_w, sizebuf, timebuf, namebuf);
+    if (e->is_link && e->link_target != (const char *)0)
+        printf(" -> %s", e->link_target);
+    putchar('\n');
+}
+
+static int ls_collect(const char *dir, int show_all, int almost_all, int classify,
+                      LsList *out, LsOpts *opts) {
+    DIR *dp;
+    struct dirent *de;
+    int rc = 0;
+    dp = opendir(dir);
+    if (dp == (DIR *)0) {
+        cc_errno(dir);
+        return -1;
+    }
+    while ((de = readdir(dp)) != (struct dirent *)0) {
+        char pathbuf[PATH_MAX];
+        struct stat st;
+        char target[PATH_MAX];
+        const char *name = de->d_name;
+        if (name[0] == '.') {
+            if (!show_all && !almost_all)
+                continue;
+            if (!show_all && almost_all && (strcmp(name, ".") == 0 || strcmp(name, "..") == 0))
+                continue;
+        }
+        snprintf(pathbuf, sizeof(pathbuf), "%s/%s", dir, name);
+        if (lstat(pathbuf, &st) != 0) {
+            if (classify) {
+                memset(&st, 0, sizeof(st));
+                st.st_mode = S_IFREG;
+            } else {
+                cc_errno(pathbuf);
+                rc = -1;
+                continue;
+            }
+        }
+        if (S_ISLNK(st.st_mode)) {
+            ssize_t n = readlink(pathbuf, target, sizeof(target) - 1u);
+            if (n >= 0) {
+                target[n] = '\0';
+                if (opts->long_mode) {
+                    if (out->push(name, &st, target) != 0) { rc = -1; break; }
+                } else {
+                    if (out->push(name, &st, (const char *)0) != 0) { rc = -1; break; }
+                }
+            } else {
+                if (out->push(name, &st, (const char *)0) != 0) { rc = -1; break; }
+            }
+        } else {
+            if (out->push(name, &st, (const char *)0) != 0) { rc = -1; break; }
+        }
+    }
+    closedir(dp);
+    return rc;
+}
+
+static int ls_emit_dir(const char *dir, LsOpts *opts, int show_header) {
+    LsList list = LsList();
+    size_t i;
+    int rc = 0;
+    list.init();
+    if (show_header) {
+        printf("%s:\n", dir);
+    }
+    if (ls_collect(dir, opts->all, opts->almost_all, opts->classify, &list, opts) != 0)
+        rc = 1;
+    if (list.size() > 1u)
+        qsort(list.at(0), list.size(), sizeof(LsEntry), ls_compare);
+    if (opts->long_mode) {
+        int link_w = 1, user_w = 1, group_w = 1, size_w = 1;
+        unsigned long long total_blocks = 0;
+        for (i = 0; i < list.size(); i++) {
+            LsEntry *e = list.at(i);
+            char b1[32], b2[32], b3[32];
+            snprintf(b1, sizeof(b1), "%d", (int)e->st.st_nlink);
+            if ((int)strlen(b1) > link_w) link_w = (int)strlen(b1);
+            {
+                struct passwd *pw = getpwuid(e->st.st_uid);
+                snprintf(b2, sizeof(b2), "%s", pw != (struct passwd *)0 ? pw->pw_name : "0");
+                if ((int)strlen(b2) > user_w) user_w = (int)strlen(b2);
+            }
+            {
+                struct group *gr = getgrgid(e->st.st_gid);
+                snprintf(b3, sizeof(b3), "%s", gr != (struct group *)0 ? gr->gr_name : "0");
+                if ((int)strlen(b3) > group_w) group_w = (int)strlen(b3);
+            }
+            snprintf(b1, sizeof(b1), "%lld", (long long)e->st.st_size);
+            if ((int)strlen(b1) > size_w) size_w = (int)strlen(b1);
+            total_blocks += (unsigned long long)((e->st.st_blocks + 1) / 2);
+        }
+        if (list.size() > 0u)
+            printf("total %llu\n", total_blocks);
+        for (i = 0; i < list.size(); i++)
+            ls_long_entry(list.at(i), opts, link_w, user_w, group_w, size_w);
+    } else {
+        for (i = 0; i < list.size(); i++) {
+            LsEntry *e = list.at(i);
+            char namebuf[PATH_MAX + 64];
+            snprintf(namebuf, sizeof(namebuf), "%s", e->name);
+            if (opts->classify)
+                ls_append_indicator(&e->st, 1, namebuf, sizeof(namebuf));
+            if (opts->inode)
+                printf("%llu %s\n", (unsigned long long)e->st.st_ino, namebuf);
+            else if (opts->blocks)
+                printf("%lld %s\n", (long long)((e->st.st_blocks + 1) / 2), namebuf);
+            else
+                printf("%s\n", namebuf);
+        }
+    }
+    if (opts->recursive) {
+        for (i = 0; i < list.size(); i++) {
+            LsEntry *e = list.at(i);
+            if (!S_ISDIR(e->st.st_mode) || e->is_link)
+                continue;
+            if (strcmp(e->name, ".") == 0 || strcmp(e->name, "..") == 0)
+                continue;
+            {
+                char *sub = cc_join_path(dir, e->name);
+                if (sub != (char *)0) {
+                    putchar('\n');
+                    if (ls_emit_dir(sub, opts, 1) != 0)
+                        rc = 1;
+                    stdlib_release(sub);
+                }
+            }
+        }
+    }
+    list.drop();
+    return rc;
+}
+
+static int cc_ls(int argc, char **argv) {
+    LsOpts opts;
+    StrVec paths = StrVec();
+    int i;
+    int rc = 0;
+    int end_opts = 0;
+    int first_dir = 1;
+    memset(&opts, 0, sizeof(opts));
+    opts.single = 1;
+    g_ls_time = 0;
+    g_ls_size = 0;
+    g_ls_reverse = 0;
+    paths.init();
+    for (i = 1; i < argc; i++) {
+        const char *arg = cc_argv_get(argv, i);
+        const char *p;
+        if (!end_opts && strcmp(arg, "--") == 0) {
+            end_opts = 1;
+            continue;
+        }
+        if (!end_opts && strcmp(arg, "--help") == 0) {
+            printf("Usage: ls [-1aAdFhilnRrst] [file ...]\n");
+            paths.drop();
+            return 0;
+        }
+        if (!end_opts && arg[0] == '-' && arg[1] != '\0' && arg[1] != '-') {
+            if (!cc_bundle_allowed(arg, "1aAldFhirtSsnR")) {
+                cc_error1("illegal option -- %s", arg);
+                paths.drop();
+                return 2;
+            }
+            p = arg + 1;
+            while (*p != '\0') {
+                if (*p == 'l') opts.long_mode = 1;
+                else if (*p == 'a') opts.all = 1;
+                else if (*p == 'A') opts.almost_all = 1;
+                else if (*p == '1') opts.single = 1;
+                else if (*p == 'h') opts.human = 1;
+                else if (*p == 'F') opts.classify = 1;
+                else if (*p == 'R') opts.recursive = 1;
+                else if (*p == 't') g_ls_time = 1;
+                else if (*p == 'S') g_ls_size = 1;
+                else if (*p == 'r') g_ls_reverse = 1;
+                else if (*p == 'd') opts.directory = 1;
+                else if (*p == 'i') opts.inode = 1;
+                else if (*p == 's') opts.blocks = 1;
+                else if (*p == 'n') opts.numeric = 1;
+                p += 1;
+            }
+        } else {
+            paths.push(arg);
+        }
+    }
+    if (paths.size() == 0u)
+        paths.push(".");
+    for (i = 0; i < (int)paths.size(); i++) {
+        const char *path = paths.at((size_t)i);
+        struct stat st;
+        if (lstat(path, &st) != 0) {
+            cc_errno(path);
+            rc = 1;
+            continue;
+        }
+        if (S_ISDIR(st.st_mode) && !opts.directory)
+            continue;
+        if (opts.long_mode) {
+            LsList one = LsList();
+            char target[PATH_MAX];
+            one.init();
+            if (S_ISLNK(st.st_mode)) {
+                ssize_t n = readlink(path, target, sizeof(target) - 1u);
+                if (n >= 0) {
+                    target[n] = '\0';
+                    one.push(path, &st, target);
+                } else {
+                    one.push(path, &st, (const char *)0);
+                }
+            } else {
+                one.push(path, &st, (const char *)0);
+            }
+            ls_long_entry(one.at(0), &opts, 1, 1, 1, 1);
+            one.drop();
+        } else {
+            char namebuf[PATH_MAX + 64];
+            snprintf(namebuf, sizeof(namebuf), "%s", path);
+            if (opts.classify)
+                ls_append_indicator(&st, 1, namebuf, sizeof(namebuf));
+            if (opts.inode)
+                printf("%llu %s\n", (unsigned long long)st.st_ino, namebuf);
+            else if (opts.blocks)
+                printf("%lld %s\n", (long long)((st.st_blocks + 1) / 2), namebuf);
+            else
+                printf("%s\n", namebuf);
+        }
+    }
+    for (i = 0; i < (int)paths.size(); i++) {
+        const char *path = paths.at((size_t)i);
+        struct stat st;
+        if (lstat(path, &st) != 0 || !S_ISDIR(st.st_mode) || opts.directory)
+            continue;
+        if (!first_dir)
+            putchar('\n');
+        first_dir = 0;
+        if (ls_emit_dir(path, &opts, paths.size() > 1u ? 1 : 0) != 0)
+            rc = 1;
+    }
+    paths.drop();
+    return rc;
+}
+
+#endif

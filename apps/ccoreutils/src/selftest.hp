@@ -1,0 +1,342 @@
+/* Self-test for ccoreutils: forks this binary and checks real CLI output. */
+#ifndef CCOREUTILS_SELFTEST_HP
+#define CCOREUTILS_SELFTEST_HP
+
+#include <stdarg.h>
+#include "ut_proc.hp"
+#include "ut_meta.hp"
+
+static char selftest_self[PATH_MAX] = "";
+static char selftest_dir[PATH_MAX] = "";
+
+static int st_run_io(const char *out_path, const char *in_path, StrVec *args) {
+    pid_t pid;
+    int st = 0;
+    char **cargv;
+    size_t n = args->size();
+    cargv = (char **)stdlib_alloc((n + 2u) * sizeof(char *));
+    if (cargv == (char **)0)
+        return 127;
+    {
+        size_t i;
+        cargv[0] = (char *)selftest_self;
+        for (i = 0; i < n; i++)
+            cargv[i + 1u] = (char *)args->at(i);
+        cargv[n + 1u] = (char *)0;
+    }
+    pid = fork();
+    if (pid == 0) {
+        if (in_path != (const char *)0) {
+            if (freopen(in_path, "rb", stdin) == (FILE *)0)
+                _exit(127);
+        }
+        if (out_path != (const char *)0) {
+            if (freopen(out_path, "wb", stdout) == (FILE *)0)
+                _exit(127);
+        }
+        execv(selftest_self, cargv);
+        _exit(127);
+    }
+    stdlib_release(cargv);
+    if (pid < 0)
+        return 127;
+    if (waitpid(pid, &st, 0) < 0)
+        return 127;
+    return WIFEXITED(st) ? WEXITSTATUS(st) : 1;
+}
+
+static int st_cmd(const char *out_path, const char *in_path, ...) {
+    StrVec args = StrVec();
+    va_list ap;
+    const char *a;
+    int rc;
+    args.init();
+    va_start(ap, in_path);
+    while ((a = va_arg(ap, const char *)) != (const char *)0)
+        args.push(a);
+    va_end(ap);
+    rc = st_run_io(out_path, in_path, &args);
+    args.drop();
+    return rc;
+}
+
+static char *st_path(const char *rel) {
+    return cc_join_path(selftest_dir, rel);
+}
+
+static void st_write_file(const char *rel, const char *content) {
+    char *p = st_path(rel);
+    FILE *fp = fopen(p != (char *)0 ? p : "", "wb");
+    if (fp != (FILE *)0) {
+        if (fwrite(content, 1, strlen(content), fp) != strlen(content)) { fclose(fp); return; }
+        fclose(fp);
+    }
+    if (p != (char *)0)
+        stdlib_release(p);
+}
+
+static int st_file_equals(const char *rel, const char *expect) {
+    char *p = st_path(rel);
+    Buf b = Buf();
+    int ok = 0;
+    if (p == (char *)0)
+        return 0;
+    b.init();
+    if (b.read_file(p) == 0 && b.size() == strlen(expect) &&
+        memcmp(b.data() != (const char *)0 ? b.data() : "", expect, b.size()) == 0)
+        ok = 1;
+    if (!ok)
+        fprintf(stderr, "  mismatch in %s: got [%s] want [%s]\n", rel,
+                b.data() != (const char *)0 ? b.data() : "(null)", expect);
+    b.drop();
+    stdlib_release(p);
+    return ok;
+}
+
+static int st_check(const char *name, int ok, int *pass, int *total) {
+    *total += 1;
+    if (ok) {
+        *pass += 1;
+        printf("ok   %s\n", name);
+        return 0;
+    }
+    printf("FAIL %s\n", name);
+    return 1;
+}
+
+static int cc_selftest(void) {
+    int pass = 0, total = 0, failed = 0;
+    setvbuf(stdout, (char *)0, _IONBF, 0);
+    char tmpl[128];
+    char out1[PATH_MAX], out2[PATH_MAX];
+    snprintf(tmpl, sizeof(tmpl), "/tmp/ccoreutils_selftest_XXXXXX");
+    if (mkdtemp(tmpl) == (char *)0) {
+        fprintf(stderr, "selftest: cannot create temp directory: %s\n", strerror(errno));
+        return 1;
+    }
+    snprintf(selftest_dir, sizeof(selftest_dir), "%s", tmpl);
+    if (chdir(selftest_dir) != 0) {
+        fprintf(stderr, "selftest: cannot enter temp directory: %s\n", strerror(errno));
+        return 1;
+    }
+    snprintf(out1, sizeof(out1), "%s/out1.txt", selftest_dir);
+    snprintf(out2, sizeof(out2), "%s/out2.txt", selftest_dir);
+    {
+        char *p = st_path("input.txt");
+        FILE *fp = fopen(p != (char *)0 ? p : "", "wb");
+        if (fp != (FILE *)0) {
+            fprintf(fp, "banana 3\napple 1\ncherry 2\napple 10\n");
+            fclose(fp);
+        }
+        if (p != (char *)0) stdlib_release(p);
+    }
+    /* mkdir / touch / ls */
+    failed |= st_check("mkdir -p creates nested directories",
+                       st_cmd((const char *)0, (const char *)0, "mkdir", "-p", "sub/deep", (const char *)0, (const char *)0, (const char *)0, (const char *)0) == 0,
+                       &pass, &total);
+    {
+        char *p = st_path("sub/deep");
+        struct stat st;
+        failed |= st_check("mkdir -p result is a directory", stat(p != (char *)0 ? p : "", &st) == 0 && S_ISDIR(st.st_mode), &pass, &total);
+        if (p != (char *)0) stdlib_release(p);
+    }
+    failed |= st_check("touch creates empty file",
+                       st_cmd((const char *)0, (const char *)0, "touch", "sub/deep/t.txt", (const char *)0, (const char *)0, (const char *)0, (const char *)0, (const char *)0) == 0 &&
+                       st_file_equals("sub/deep/t.txt", ""), &pass, &total);
+    failed |= st_check("ls lists a directory",
+                       st_cmd(out1, (const char *)0, "ls", "sub/deep", (const char *)0, (const char *)0, (const char *)0, (const char *)0, (const char *)0) == 0 &&
+                       st_file_equals("out1.txt", "t.txt\n"), &pass, &total);
+    failed |= st_check("ls -la shows modes",
+                       st_cmd(out1, (const char *)0, "ls", "-la", "sub/deep", (const char *)0, (const char *)0, (const char *)0, (const char *)0, (const char *)0) == 0, &pass, &total);
+    /* cp / mv / rm */
+    failed |= st_check("cp copies contents",
+                       st_cmd((const char *)0, (const char *)0, "cp", "input.txt", "copy.txt", (const char *)0, (const char *)0, (const char *)0, (const char *)0) == 0 &&
+                       st_file_equals("copy.txt", "banana 3\napple 1\ncherry 2\napple 10\n"), &pass, &total);
+    failed |= st_check("cp -r copies tree",
+                       st_cmd((const char *)0, (const char *)0, "cp", "-r", "sub", "sub2", (const char *)0, (const char *)0, (const char *)0, (const char *)0) == 0 &&
+                       st_file_equals("sub2/deep/t.txt", ""), &pass, &total);
+    failed |= st_check("mv renames file",
+                       st_cmd((const char *)0, (const char *)0, "mv", "copy.txt", "moved.txt", (const char *)0, (const char *)0, (const char *)0, (const char *)0) == 0 &&
+                       st_file_equals("moved.txt", "banana 3\napple 1\ncherry 2\napple 10\n"), &pass, &total);
+    failed |= st_check("rm -rf removes tree",
+                       st_cmd((const char *)0, (const char *)0, "rm", "-rf", "sub2", (const char *)0, (const char *)0, (const char *)0, (const char *)0, (const char *)0) == 0, &pass, &total);
+    {
+        char *p = st_path("sub2");
+        struct stat st;
+        failed |= st_check("rm -rf removed directory", stat(p != (char *)0 ? p : "", &st) != 0, &pass, &total);
+        if (p != (char *)0) stdlib_release(p);
+    }
+    failed |= st_check("rm missing path reports error",
+                       st_cmd(out1, (const char *)0, "rm", "does-not-exist", (const char *)0, (const char *)0, (const char *)0, (const char *)0, (const char *)0) != 0, &pass, &total);
+    /* cat / head / tail / wc */
+    failed |= st_check("cat -n numbers lines",
+                       st_cmd(out1, (const char *)0, "cat", "-n", "input.txt", (const char *)0, (const char *)0, (const char *)0, (const char *)0, (const char *)0) == 0 &&
+                       st_file_equals("out1.txt", "     1\tbanana 3\n     2\tapple 1\n     3\tcherry 2\n     4\tapple 10\n"), &pass, &total);
+    failed |= st_check("head -n 2",
+                       st_cmd(out1, (const char *)0, "head", "-n", "2", "input.txt", (const char *)0, (const char *)0, (const char *)0, (const char *)0, (const char *)0) == 0 &&
+                       st_file_equals("out1.txt", "banana 3\napple 1\n"), &pass, &total);
+    failed |= st_check("tail -n 1",
+                       st_cmd(out1, (const char *)0, "tail", "-n", "1", "input.txt", (const char *)0, (const char *)0, (const char *)0, (const char *)0, (const char *)0) == 0 &&
+                       st_file_equals("out1.txt", "apple 10\n"), &pass, &total);
+    failed |= st_check("tail -n +3 starts at line 3",
+                       st_cmd(out1, (const char *)0, "tail", "-n", "+3", "input.txt", (const char *)0, (const char *)0, (const char *)0, (const char *)0, (const char *)0) == 0 &&
+                       st_file_equals("out1.txt", "cherry 2\napple 10\n"), &pass, &total);
+    failed |= st_check("wc -l counts lines",
+                       st_cmd(out1, (const char *)0, "wc", "-l", "input.txt", (const char *)0, (const char *)0, (const char *)0, (const char *)0, (const char *)0) == 0 &&
+                       st_file_equals("out1.txt", "      4 input.txt\n"), &pass, &total);
+    failed |= st_check("wc -w -c",
+                       st_cmd(out1, (const char *)0, "wc", "-w", "-c", "input.txt", (const char *)0, (const char *)0, (const char *)0, (const char *)0, (const char *)0) == 0 &&
+                       st_file_equals("out1.txt", "      8      35 input.txt\n"), &pass, &total);
+    /* sort / uniq / cut / tr */
+    failed |= st_check("sort -n -k2",
+                       st_cmd(out1, (const char *)0, "sort", "-n", "-k2", "input.txt", (const char *)0, (const char *)0, (const char *)0, (const char *)0, (const char *)0) == 0 &&
+                       st_file_equals("out1.txt", "apple 1\ncherry 2\nbanana 3\napple 10\n"), &pass, &total);
+    failed |= st_check("sort -r",
+                       st_cmd(out1, (const char *)0, "sort", "-r", "input.txt", (const char *)0, (const char *)0, (const char *)0, (const char *)0) == 0 &&
+                       st_file_equals("out1.txt", "cherry 2\nbanana 3\napple 10\napple 1\n"), &pass, &total);
+    st_write_file("dup.txt", "a\na\nb\nc\nc\n");
+    failed |= st_check("uniq -c counts duplicates",
+                       st_cmd(out1, (const char *)0, "uniq", "-c", "dup.txt", (const char *)0, (const char *)0, (const char *)0, (const char *)0, (const char *)0) == 0 &&
+                       st_file_equals("out1.txt", "      2 a\n      1 b\n      2 c\n"), &pass, &total);
+    failed |= st_check("cut -d ' ' -f 1",
+                       st_cmd(out1, (const char *)0, "cut", "-d", " ", "-f", "1", "input.txt", (const char *)0, (const char *)0, (const char *)0, (const char *)0) == 0 &&
+                       st_file_equals("out1.txt", "banana\napple\ncherry\napple\n"), &pass, &total);
+    st_write_file("lower.txt", "hello world\n");
+    /* tee / base64 / sha256sum (use stdin redirection) */
+    {
+        StrVec args = StrVec();
+        char *inp = st_path("lower.txt");
+        args.init();
+        args.push("tr");
+        args.push("a-z");
+        args.push("A-Z");
+        if (st_run_io(out1, inp, &args) == 0 && st_file_equals("out1.txt", "HELLO WORLD\n"))
+            failed |= st_check("tr a-z A-Z", 1, &pass, &total);
+        else
+            failed |= st_check("tr a-z A-Z", 0, &pass, &total);
+        args.drop();
+        if (inp != (char *)0) stdlib_release(inp);
+    }
+    {
+        StrVec args = StrVec();
+        char *inp = st_path("lower.txt");
+        args.init();
+        args.push("tee");
+        args.push("teed.txt");
+        if (st_run_io(out1, inp, &args) == 0 && st_file_equals("out1.txt", "hello world\n") &&
+            st_file_equals("teed.txt", "hello world\n"))
+            failed |= st_check("tee writes stdout and file", 1, &pass, &total);
+        else
+            failed |= st_check("tee writes stdout and file", 0, &pass, &total);
+        args.drop();
+        if (inp != (char *)0) stdlib_release(inp);
+    }
+    st_write_file("abc.txt", "abc");
+    failed |= st_check("sha256sum matches known vector",
+                       st_cmd(out1, (const char *)0, "sha256sum", "abc.txt", (const char *)0, (const char *)0, (const char *)0, (const char *)0, (const char *)0) == 0 &&
+                       st_file_equals("out1.txt", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  abc.txt\n"),
+                       &pass, &total);
+    failed |= st_check("base64 encode roundtrip",
+                       st_cmd(out1, (const char *)0, "base64", "-w", "0", "abc.txt", (const char *)0, (const char *)0, (const char *)0, (const char *)0, (const char *)0) == 0 &&
+                       st_file_equals("out1.txt", "YWJj\n") &&
+                       st_cmd(out2, (const char *)0, "base64", "-d", "out1.txt", (const char *)0, (const char *)0, (const char *)0, (const char *)0, (const char *)0) == 0 &&
+                       st_file_equals("out2.txt", "abc"),
+                       &pass, &total);
+    failed |= st_check("base64 rejects invalid input",
+                       st_cmd(out1, (const char *)0, "base64", "-d", "input.txt", (const char *)0, (const char *)0, (const char *)0, (const char *)0, (const char *)0) != 0, &pass, &total);
+    /* printf / seq / date / sleep / env */
+    failed |= st_check("printf pads numbers",
+                       st_cmd(out1, (const char *)0, "printf", "%05d\\n", "42", (const char *)0, (const char *)0, (const char *)0, (const char *)0, (const char *)0) == 0 &&
+                       st_file_equals("out1.txt", "00042\n"), &pass, &total);
+    failed |= st_check("seq 1 3",
+                       st_cmd(out1, (const char *)0, "seq", "1", "3", (const char *)0, (const char *)0, (const char *)0, (const char *)0, (const char *)0) == 0 &&
+                       st_file_equals("out1.txt", "1\n2\n3\n"), &pass, &total);
+    failed |= st_check("date -u -d @0",
+                       st_cmd(out1, (const char *)0, "date", "-u", "-d", "@0", "+%Y-%m-%d", (const char *)0, (const char *)0, (const char *)0, (const char *)0) == 0 &&
+                       st_file_equals("out1.txt", "1970-01-01\n"), &pass, &total);
+    failed |= st_check("sleep 0.05",
+                       st_cmd((const char *)0, (const char *)0, "sleep", "0.05", (const char *)0, (const char *)0, (const char *)0, (const char *)0, (const char *)0) == 0, &pass, &total);
+    failed |= st_check("env -i FOO=bar",
+                       st_cmd(out1, (const char *)0, "env", "-i", "FOO=bar", (const char *)0, (const char *)0, (const char *)0, (const char *)0, (const char *)0) == 0 &&
+                       st_file_equals("out1.txt", "FOO=bar\n"), &pass, &total);
+    /* stat / chmod / ln / readlink / du / df */
+    failed |= st_check("chmod + stat mode",
+                       st_cmd((const char *)0, (const char *)0, "chmod", "600", "abc.txt", (const char *)0, (const char *)0, (const char *)0, (const char *)0, (const char *)0) == 0 &&
+                       st_cmd(out1, (const char *)0, "stat", "-c", "%a", "abc.txt", (const char *)0, (const char *)0, (const char *)0, (const char *)0, (const char *)0) == 0 &&
+                       st_file_equals("out1.txt", "600\n"), &pass, &total);
+    failed |= st_check("stat -c %s",
+                       st_cmd(out1, (const char *)0, "stat", "-c", "%s", "abc.txt", (const char *)0, (const char *)0, (const char *)0, (const char *)0, (const char *)0) == 0 &&
+                       st_file_equals("out1.txt", "3\n"), &pass, &total);
+    failed |= st_check("ln -s + readlink",
+                       st_cmd((const char *)0, (const char *)0, "ln", "-s", "abc.txt", "link.txt", (const char *)0, (const char *)0, (const char *)0, (const char *)0, (const char *)0) == 0 &&
+                       st_cmd(out1, (const char *)0, "readlink", "link.txt", (const char *)0, (const char *)0, (const char *)0, (const char *)0, (const char *)0) == 0 &&
+                       st_file_equals("out1.txt", "abc.txt\n"), &pass, &total);
+    {
+        char expect[PATH_MAX + 8];
+        char *rp = realpath(selftest_dir, (char *)0);
+        snprintf(expect, sizeof(expect), "%s/abc.txt\n", rp != (char *)0 ? rp : "");
+        if (rp != (char *)0) free(rp);
+        failed |= st_check("readlink -f resolves absolute path",
+                           st_cmd(out1, (const char *)0, "readlink", "-f", "link.txt", (const char *)0, (const char *)0, (const char *)0, (const char *)0, (const char *)0) == 0 &&
+                           st_file_equals("out1.txt", expect), &pass, &total);
+    }
+    failed |= st_check("du -s prints one line",
+                       st_cmd(out1, (const char *)0, "du", "-s", ".", (const char *)0, (const char *)0, (const char *)0, (const char *)0, (const char *)0) == 0, &pass, &total);
+    {
+        Buf b = Buf();
+        int ok = 0;
+        b.init();
+        if (b.read_file(out1) == 0) {
+            int lines = 0;
+            size_t i;
+            for (i = 0; i < b.size(); i++) if (b.data()[i] == '\n') lines += 1;
+            ok = lines == 1;
+        }
+        b.drop();
+        failed |= st_check("du -s output has exactly one line", ok, &pass, &total);
+    }
+    failed |= st_check("df -k lists filesystem",
+                       st_cmd(out1, (const char *)0, "df", "-k", (const char *)0, (const char *)0, (const char *)0, (const char *)0, (const char *)0, (const char *)0) == 0, &pass, &total);
+    /* find / xargs */
+    failed |= st_check("find -name '*.txt'",
+                       st_cmd(out1, (const char *)0, "find", ".", "-name", "*.txt", (const char *)0, (const char *)0, (const char *)0, (const char *)0) == 0, &pass, &total);
+    {
+        Buf b = Buf();
+        int ok = 0;
+        b.init();
+        if (b.read_file(out1) == 0) {
+            const char *s = b.data() != (const char *)0 ? b.data() : "";
+            ok = strstr(s, "./abc.txt") != (const char *)0 && strstr(s, "./input.txt") != (const char *)0;
+        }
+        b.drop();
+        failed |= st_check("find lists expected files", ok, &pass, &total);
+    }
+    {
+        StrVec args = StrVec();
+        char *inp = st_path("dup.txt");
+        args.init();
+        args.push("xargs");
+        args.push("echo");
+        args.push("prefix");
+        if (st_run_io(out1, inp, &args) == 0 && st_file_equals("out1.txt", "prefix a a b c c\n"))
+            failed |= st_check("xargs echoes items", 1, &pass, &total);
+        else
+            failed |= st_check("xargs echoes items", 0, &pass, &total);
+        args.drop();
+        if (inp != (char *)0) stdlib_release(inp);
+    }
+    /* clean up via our own rm */
+    {
+        StrVec args = StrVec();
+        args.init();
+        args.push("rm");
+        args.push("-rf");
+        args.push(selftest_dir);
+        st_run_io((const char *)0, (const char *)0, &args);
+        args.drop();
+    }
+    printf("selftest: %d/%d passed\n", pass, total);
+    return failed ? 1 : 0;
+}
+
+#endif

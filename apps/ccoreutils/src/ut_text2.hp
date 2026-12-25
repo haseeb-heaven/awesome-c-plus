@@ -1,0 +1,1583 @@
+/* Text utilities (part 2): sort, sha256sum, printf, seq, date, sleep, env. */
+#ifndef CCOREUTILS_UT_TEXT2_HP
+#define CCOREUTILS_UT_TEXT2_HP
+
+#include "ut_text.hp"
+
+/* ============================== sort ================================== */
+
+typedef struct SortKey {
+    int start_field;
+    int start_char;
+    int has_end;
+    int end_field;
+    int end_char;
+    int numeric;
+    int reverse;
+    int fold;
+    int blank;
+    int human;
+} SortKey;
+
+typedef struct SortOpts {
+    int reverse;
+    int numeric;
+    int unique;
+    int fold;
+    int blank;
+    int human;
+    int check;
+    int sep_enabled;
+    char sep;
+    SortKey keys[16];
+    int nkeys;
+} SortOpts;
+
+static int sort_field_bounds(const char *line, int field, const SortOpts *opts,
+                             size_t *out_start, size_t *out_end) {
+    size_t len = strlen(line);
+    size_t pos = 0;
+    int f;
+    if (field < 1)
+        return 0;
+    if (opts->sep_enabled) {
+        for (f = 1; f < field; f++) {
+            const char *hit = strchr(line + pos, opts->sep);
+            if (hit == (const char *)0)
+                return 0;
+            pos = (size_t)(hit - line) + 1u;
+        }
+        *out_start = pos;
+        {
+            const char *hit = strchr(line + pos, opts->sep);
+            *out_end = hit != (const char *)0 ? (size_t)(hit - line) : len;
+        }
+        return 1;
+    }
+    for (f = 1; f <= field; f++) {
+        while (pos < len && (line[pos] == ' ' || line[pos] == '\t'))
+            pos += 1u;
+        if (pos >= len)
+            return 0;
+        if (f == field) {
+            *out_start = pos;
+            while (pos < len && line[pos] != ' ' && line[pos] != '\t')
+                pos += 1u;
+            *out_end = pos;
+            return 1;
+        }
+        while (pos < len && line[pos] != ' ' && line[pos] != '\t')
+            pos += 1u;
+    }
+    return 0;
+}
+
+typedef struct SortSlice {
+    const char *ptr;
+    size_t len;
+} SortSlice;
+
+static SortSlice sort_extract(const char *line, const SortKey *key, const SortOpts *opts) {
+    SortSlice out;
+    size_t len = strlen(line);
+    size_t start = 0;
+    size_t end = len;
+    if (key == (const SortKey *)0) {
+        out.ptr = line;
+        out.len = len;
+        return out;
+    }
+    if (!opts->sep_enabled && key->start_field <= 1 && !key->has_end && key->start_char <= 1) {
+        start = 0;
+        end = len;
+    } else {
+        size_t fs = 0, fe = 0;
+        size_t s0 = 0, e0 = len;
+        if (!sort_field_bounds(line, key->start_field, opts, &fs, &fe)) {
+            out.ptr = line + len;
+            out.len = 0;
+            return out;
+        }
+        s0 = fs;
+        if (key->start_char > 1)
+            s0 = fs + (size_t)(key->start_char - 1);
+        if (s0 > fe)
+            s0 = fe;
+        if (key->has_end) {
+            size_t es = 0, ee = 0;
+            if (sort_field_bounds(line, key->end_field > 0 ? key->end_field : key->start_field, opts, &es, &ee)) {
+                e0 = ee;
+                if (key->end_char > 0) {
+                    size_t lim = es + (size_t)key->end_char;
+                    if (lim < e0)
+                        e0 = lim;
+                }
+            }
+        } else if (!opts->sep_enabled && key->start_field > 1) {
+            e0 = len;
+        } else if (opts->sep_enabled) {
+            e0 = len;
+        }
+        if (s0 > len) s0 = len;
+        if (e0 > len) e0 = len;
+        if (e0 < s0) e0 = s0;
+        start = s0;
+        end = e0;
+    }
+    if (key->blank) {
+        while (start < end && (line[start] == ' ' || line[start] == '\t'))
+            start += 1u;
+    }
+    out.ptr = line + start;
+    out.len = end - start;
+    return out;
+}
+
+static double sort_human_number(const char *s) {
+    char *end = (char *)0;
+    double v = strtod(s, &end);
+    if (end == s)
+        return 0.0;
+    if (*end != '\0') {
+        char c = (char)toupper((unsigned char)*end);
+        int power = 0;
+        if (c == 'K') power = 1;
+        else if (c == 'M') power = 2;
+        else if (c == 'G') power = 3;
+        else if (c == 'T') power = 4;
+        else if (c == 'P') power = 5;
+        else if (c == 'E') power = 6;
+        while (power > 0) {
+            v *= 1024.0;
+            power -= 1;
+        }
+    }
+    return v;
+}
+
+static double sort_numeric_number(const SortSlice *s) {
+    char buf[256];
+    size_t n = s->len;
+    if (n >= sizeof(buf))
+        n = sizeof(buf) - 1u;
+    memcpy(buf, s->ptr, n);
+    buf[n] = '\0';
+    return strtod(buf, (char **)0);
+}
+
+static int sort_cmp_slice(const SortSlice *a, const SortSlice *b, int numeric, int human, int fold) {
+    if (numeric || human) {
+        double va, vb;
+        if (human) {
+            char ta[256], tb[256];
+            size_t na = a->len < 255u ? a->len : 255u;
+            size_t nb = b->len < 255u ? b->len : 255u;
+            memcpy(ta, a->ptr, na); ta[na] = '\0';
+            memcpy(tb, b->ptr, nb); tb[nb] = '\0';
+            va = sort_human_number(ta);
+            vb = sort_human_number(tb);
+        } else {
+            va = sort_numeric_number(a);
+            vb = sort_numeric_number(b);
+        }
+        if (va < vb) return -1;
+        if (va > vb) return 1;
+        return 0;
+    }
+    {
+        size_t n = a->len < b->len ? a->len : b->len;
+        size_t i;
+        for (i = 0; i < n; i++) {
+            int ca = (unsigned char)a->ptr[i];
+            int cb = (unsigned char)b->ptr[i];
+            if (fold) {
+                ca = tolower(ca);
+                cb = tolower(cb);
+            }
+            if (ca != cb)
+                return ca < cb ? -1 : 1;
+        }
+        if (a->len == b->len)
+            return 0;
+        return a->len < b->len ? -1 : 1;
+    }
+}
+
+static int sort_compare(const char *la, const char *lb, const SortOpts *opts, int for_unique) {
+    int i;
+    if (opts->nkeys > 0) {
+        for (i = 0; i < opts->nkeys; i++) {
+            const SortKey *k = &opts->keys[i];
+            SortSlice sa = sort_extract(la, k, opts);
+            SortSlice sb = sort_extract(lb, k, opts);
+            int c = sort_cmp_slice(&sa, &sb, k->numeric, k->human, k->fold);
+            if (c != 0)
+                return k->reverse ? -c : c;
+        }
+        if (for_unique)
+            return 0;
+    } else {
+        SortSlice sa, sb;
+        const char *pa = la;
+        const char *pb = lb;
+        if (opts->blank) {
+            while (*pa == ' ' || *pa == '\t') pa += 1;
+            while (*pb == ' ' || *pb == '\t') pb += 1;
+        }
+        sa.ptr = pa; sa.len = strlen(pa);
+        sb.ptr = pb; sb.len = strlen(pb);
+        {
+            int c = sort_cmp_slice(&sa, &sb, opts->numeric, opts->human, opts->fold);
+            if (c != 0)
+                return opts->reverse ? -c : c;
+        }
+        if (for_unique)
+            return 0;
+    }
+    /* last-resort whole-line comparison */
+    if (!for_unique) {
+        int c = strcmp(la, lb);
+        if (c != 0)
+            return c;
+    }
+    return 0;
+}
+
+static void sort_merge(char **arr, char **tmp, size_t lo, size_t hi, const SortOpts *opts) {
+    size_t mid, i, j, k;
+    if (hi - lo <= 1u)
+        return;
+    mid = lo + (hi - lo) / 2u;
+    sort_merge(arr, tmp, lo, mid, opts);
+    sort_merge(arr, tmp, mid, hi, opts);
+    i = lo;
+    j = mid;
+    k = lo;
+    while (i < mid && j < hi) {
+        if (sort_compare(arr[i], arr[j], opts, 0) <= 0) {
+            tmp[k] = arr[i];
+            i += 1u;
+        } else {
+            tmp[k] = arr[j];
+            j += 1u;
+        }
+        k += 1u;
+    }
+    while (i < mid) { tmp[k] = arr[i]; i += 1u; k += 1u; }
+    while (j < hi) { tmp[k] = arr[j]; j += 1u; k += 1u; }
+    for (k = lo; k < hi; k++)
+        arr[k] = tmp[k];
+}
+
+static int sort_parse_key(const char *spec, SortKey *key) {
+    const char *p = spec;
+    long long v = 0;
+    memset(key, 0, sizeof(*key));
+    key->start_field = 1;
+    if (*p < '0' || *p > '9')
+        return -1;
+    v = 0;
+    while (*p >= '0' && *p <= '9') { v = v * 10 + (*p - '0'); p += 1; }
+    key->start_field = (int)v;
+    if (*p == '.') {
+        p += 1;
+        if (*p < '0' || *p > '9') return -1;
+        v = 0;
+        while (*p >= '0' && *p <= '9') { v = v * 10 + (*p - '0'); p += 1; }
+        key->start_char = (int)v;
+    }
+    if (*p == ',') {
+        p += 1;
+        if (*p < '0' || *p > '9') return -1;
+        key->has_end = 1;
+        v = 0;
+        while (*p >= '0' && *p <= '9') { v = v * 10 + (*p - '0'); p += 1; }
+        key->end_field = (int)v;
+        if (*p == '.') {
+            p += 1;
+            if (*p < '0' || *p > '9') return -1;
+            v = 0;
+            while (*p >= '0' && *p <= '9') { v = v * 10 + (*p - '0'); p += 1; }
+            key->end_char = (int)v;
+        }
+    }
+    while (*p != '\0') {
+        if (*p == 'n') key->numeric = 1;
+        else if (*p == 'r') key->reverse = 1;
+        else if (*p == 'f') key->fold = 1;
+        else if (*p == 'b') key->blank = 1;
+        else if (*p == 'h') key->human = 1;
+        else return -1;
+        p += 1;
+    }
+    return 0;
+}
+
+static int cc_sort(int argc, char **argv) {
+    SortOpts opts;
+    StrVec files = StrVec();
+    StrVec lines = StrVec();
+    const char *out_path = (const char *)0;
+    int i;
+    int rc = 0;
+    int end_opts = 0;
+    memset(&opts, 0, sizeof(opts));
+    files.init();
+    lines.init();
+    for (i = 1; i < argc; i++) {
+        const char *arg = cc_argv_get(argv, i);
+        if (!end_opts && strcmp(arg, "--") == 0) { end_opts = 1; continue; }
+        if (!end_opts && strcmp(arg, "--help") == 0) {
+            printf("Usage: sort [-bcfhnru] [-k field] [-t sep] [-o file] [file ...]\n");
+            files.drop(); lines.drop();
+            return 0;
+        }
+        if (!end_opts && (strcmp(arg, "-k") == 0 || strncmp(arg, "-k", 2) == 0) && arg[1] == 'k') {
+            const char *spec;
+            if (arg[2] != '\0') spec = arg + 2;
+            else if (i + 1 < argc) spec = cc_argv_get(argv, ++i);
+            else { cc_error1("option requires an argument -- %s", "k"); files.drop(); lines.drop(); return 2; }
+            if (opts.nkeys >= 16 || sort_parse_key(spec, &opts.keys[opts.nkeys]) != 0) {
+                cc_error1("invalid key: %s", spec);
+                files.drop(); lines.drop();
+                return 2;
+            }
+            opts.nkeys += 1;
+        } else if (!end_opts && arg[0] == '-' && arg[1] == 't' && arg[2] != '\0') {
+            opts.sep = arg[2];
+            opts.sep_enabled = 1;
+        } else if (!end_opts && strcmp(arg, "-t") == 0) {
+            if (i + 1 >= argc) { cc_error1("option requires an argument -- %s", "t"); files.drop(); lines.drop(); return 2; }
+            {
+                const char *s = cc_argv_get(argv, ++i);
+                if (strlen(s) == 0u) { cc_error1("empty tab: %s", s); files.drop(); lines.drop(); return 2; }
+                opts.sep = s[0];
+                opts.sep_enabled = 1;
+            }
+        } else if (!end_opts && strcmp(arg, "-o") == 0) {
+            if (i + 1 >= argc) { cc_error1("option requires an argument -- %s", "o"); files.drop(); lines.drop(); return 2; }
+            out_path = cc_argv_get(argv, ++i);
+        } else if (!end_opts && arg[0] == '-' && arg[1] != '\0' && arg[1] != '-') {
+            if (!cc_bundle_allowed(arg, "bcfhnur")) {
+                cc_error1("illegal option -- %s", arg);
+                files.drop(); lines.drop();
+                return 2;
+            }
+            for (const char *p = arg + 1; *p != '\0'; p++) {
+                if (*p == 'b') opts.blank = 1;
+                else if (*p == 'c') opts.check = 1;
+                else if (*p == 'f') opts.fold = 1;
+                else if (*p == 'h') opts.human = 1;
+                else if (*p == 'n') opts.numeric = 1;
+                else if (*p == 'r') opts.reverse = 1;
+                else if (*p == 'u') opts.unique = 1;
+            }
+        } else {
+            files.push(arg);
+        }
+    }
+    for (i = 0; i < opts.nkeys; i++) {
+        SortKey *k = &opts.keys[i];
+        if (!k->numeric && !k->human) {
+            if (opts.numeric) k->numeric = 1;
+            if (opts.human) k->human = 1;
+        }
+        if (opts.reverse) k->reverse = 1;
+        if (opts.fold) k->fold = 1;
+        if (opts.blank) k->blank = 1;
+    }
+    if (files.size() == 0u)
+        files.push("-");
+    for (i = 0; i < (int)files.size(); i++) {
+        const char *path = files.at((size_t)i);
+        FILE *fp;
+        Buf line = Buf();
+        line.init();
+        if (strcmp(path, "-") == 0)
+            fp = stdin;
+        else
+            fp = fopen(path, "rb");
+        if (fp == (FILE *)0) {
+            cc_errno(path);
+            rc = 2;
+            line.drop();
+            continue;
+        }
+        while (cc_read_line(fp, &line))
+            lines.push(line.data() != (const char *)0 ? line.data() : "");
+        if (fp != stdin)
+            fclose(fp);
+        line.drop();
+    }
+    {
+        size_t n = lines.size();
+        char **arr = (char **)stdlib_alloc((n + 1u) * sizeof(char *));
+        char **tmp = (char **)stdlib_alloc((n + 1u) * sizeof(char *));
+        if (arr == (char **)0 || tmp == (char **)0) {
+            files.drop(); lines.drop();
+            return 2;
+        }
+        for (i = 0; i < (int)n; i++)
+            arr[i] = (char *)lines.at((size_t)i);
+        if (opts.check) {
+            size_t j;
+            for (j = 1; j < n; j++) {
+                if (sort_compare(arr[j - 1], arr[j], &opts, 0) > 0) {
+                    if (files.size() == 1u)
+                        fprintf(stderr, "%s: %s:%lu: disorder: %s\n", cc_prog, files.at(0),
+                                (unsigned long)j + 1u, arr[j]);
+                    else
+                        fprintf(stderr, "%s: disorder: %s\n", cc_prog, arr[j]);
+                    rc = 1;
+                    break;
+                }
+            }
+        } else {
+            sort_merge(arr, tmp, 0, n, &opts);
+            {
+                FILE *out = stdout;
+                if (out_path != (const char *)0) {
+                    out = fopen(out_path, "wb");
+                    if (out == (FILE *)0) {
+                        cc_errno(out_path);
+                        stdlib_release(arr);
+                        stdlib_release(tmp);
+                        files.drop(); lines.drop();
+                        return 2;
+                    }
+                }
+                for (i = 0; i < (int)n; i++) {
+                    if (opts.unique && i > 0 &&
+                        sort_compare(arr[i - 1], arr[i], &opts, 1) == 0)
+                        continue;
+                    fprintf(out, "%s\n", arr[i]);
+                }
+                if (out != stdout)
+                    fclose(out);
+            }
+        }
+        stdlib_release(arr);
+        stdlib_release(tmp);
+    }
+    files.drop();
+    lines.drop();
+    return rc;
+}
+
+/* ============================== sha256sum ============================= */
+
+typedef struct Sha256Ctx {
+    uint32_t state[8];
+    uint64_t bitlen;
+    unsigned char data[64];
+    size_t datalen;
+} Sha256Ctx;
+
+static const uint32_t sha256_k[64] = {
+    0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+    0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+    0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+    0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+    0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+    0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+    0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+    0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
+};
+
+static inline uint32_t sha_rotr(uint32_t x, uint32_t n) {
+    return (x >> n) | (x << (32u - n));
+}
+
+static void sha256_transform(Sha256Ctx *ctx, const unsigned char data[64]) {
+    uint32_t m[64];
+    uint32_t a, b, c, d, e, f, g, h, t1, t2;
+    int i, j;
+    for (i = 0, j = 0; i < 16; i++, j += 4) {
+        m[i] = ((uint32_t)data[j] << 24) | ((uint32_t)data[j + 1] << 16) |
+               ((uint32_t)data[j + 2] << 8) | (uint32_t)data[j + 3];
+    }
+    for (i = 16; i < 64; i++) {
+        uint32_t s0 = sha_rotr(m[i - 15], 7) ^ sha_rotr(m[i - 15], 18) ^ (m[i - 15] >> 3);
+        uint32_t s1 = sha_rotr(m[i - 2], 17) ^ sha_rotr(m[i - 2], 19) ^ (m[i - 2] >> 10);
+        m[i] = m[i - 16] + s0 + m[i - 7] + s1;
+    }
+    a = ctx->state[0]; b = ctx->state[1]; c = ctx->state[2]; d = ctx->state[3];
+    e = ctx->state[4]; f = ctx->state[5]; g = ctx->state[6]; h = ctx->state[7];
+    for (i = 0; i < 64; i++) {
+        uint32_t S1 = sha_rotr(e, 6) ^ sha_rotr(e, 11) ^ sha_rotr(e, 25);
+        uint32_t ch = (e & f) ^ ((~e) & g);
+        uint32_t S0 = sha_rotr(a, 2) ^ sha_rotr(a, 13) ^ sha_rotr(a, 22);
+        uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+        t1 = h + S1 + ch + sha256_k[i] + m[i];
+        t2 = S0 + maj;
+        h = g; g = f; f = e; e = d + t1;
+        d = c; c = b; b = a; a = t1 + t2;
+    }
+    ctx->state[0] += a; ctx->state[1] += b; ctx->state[2] += c; ctx->state[3] += d;
+    ctx->state[4] += e; ctx->state[5] += f; ctx->state[6] += g; ctx->state[7] += h;
+}
+
+static void sha256_init(Sha256Ctx *ctx) {
+    ctx->datalen = 0;
+    ctx->bitlen = 0;
+    ctx->state[0] = 0x6a09e667u; ctx->state[1] = 0xbb67ae85u;
+    ctx->state[2] = 0x3c6ef372u; ctx->state[3] = 0xa54ff53au;
+    ctx->state[4] = 0x510e527fu; ctx->state[5] = 0x9b05688cu;
+    ctx->state[6] = 0x1f83d9abu; ctx->state[7] = 0x5be0cd19u;
+}
+
+static void sha256_update(Sha256Ctx *ctx, const unsigned char *data, size_t len) {
+    size_t i;
+    for (i = 0; i < len; i++) {
+        ctx->data[ctx->datalen] = data[i];
+        ctx->datalen += 1u;
+        if (ctx->datalen == 64u) {
+            sha256_transform(ctx, ctx->data);
+            ctx->bitlen += 512u;
+            ctx->datalen = 0;
+        }
+    }
+}
+
+static void sha256_final(Sha256Ctx *ctx, unsigned char hash[32]) {
+    size_t i = ctx->datalen;
+    if (ctx->datalen < 56u) {
+        ctx->data[i++] = 0x80u;
+        while (i < 56u)
+            ctx->data[i++] = 0x00u;
+    } else {
+        ctx->data[i++] = 0x80u;
+        while (i < 64u)
+            ctx->data[i++] = 0x00u;
+        sha256_transform(ctx, ctx->data);
+        memset(ctx->data, 0, 56u);
+    }
+    ctx->bitlen += (uint64_t)ctx->datalen * 8u;
+    ctx->data[63] = (unsigned char)(ctx->bitlen);
+    ctx->data[62] = (unsigned char)(ctx->bitlen >> 8);
+    ctx->data[61] = (unsigned char)(ctx->bitlen >> 16);
+    ctx->data[60] = (unsigned char)(ctx->bitlen >> 24);
+    ctx->data[59] = (unsigned char)(ctx->bitlen >> 32);
+    ctx->data[58] = (unsigned char)(ctx->bitlen >> 40);
+    ctx->data[57] = (unsigned char)(ctx->bitlen >> 48);
+    ctx->data[56] = (unsigned char)(ctx->bitlen >> 56);
+    sha256_transform(ctx, ctx->data);
+    for (i = 0; i < 4; i++) {
+        hash[i] = (unsigned char)(ctx->state[0] >> (24 - i * 8));
+        hash[i + 4] = (unsigned char)(ctx->state[1] >> (24 - i * 8));
+        hash[i + 8] = (unsigned char)(ctx->state[2] >> (24 - i * 8));
+        hash[i + 12] = (unsigned char)(ctx->state[3] >> (24 - i * 8));
+        hash[i + 16] = (unsigned char)(ctx->state[4] >> (24 - i * 8));
+        hash[i + 20] = (unsigned char)(ctx->state[5] >> (24 - i * 8));
+        hash[i + 24] = (unsigned char)(ctx->state[6] >> (24 - i * 8));
+        hash[i + 28] = (unsigned char)(ctx->state[7] >> (24 - i * 8));
+    }
+}
+
+static void sha256_hex(const unsigned char hash[32], char out[65]) {
+    static const char hex[] = "0123456789abcdef";
+    int i;
+    for (i = 0; i < 32; i++) {
+        out[i * 2] = hex[(hash[i] >> 4) & 0x0f];
+        out[i * 2 + 1] = hex[hash[i] & 0x0f];
+    }
+    out[64] = '\0';
+}
+
+static int sha256_file_hex(const char *path, char out[65]) {
+    FILE *fp;
+    Sha256Ctx ctx;
+    unsigned char hash[32];
+    unsigned char chunk[65536];
+    size_t got;
+    sha256_init(&ctx);
+    if (strcmp(path, "-") == 0) {
+        fp = stdin;
+    } else {
+        fp = fopen(path, "rb");
+        if (fp == (FILE *)0)
+            return -1;
+    }
+    while ((got = fread(chunk, 1, sizeof(chunk), fp)) > 0u)
+        sha256_update(&ctx, chunk, got);
+    if (ferror(fp) != 0) {
+        if (fp != stdin) fclose(fp);
+        return -1;
+    }
+    if (fp != stdin)
+        fclose(fp);
+    sha256_final(&ctx, hash);
+    sha256_hex(hash, out);
+    return 0;
+}
+
+static int sha256_check_stream(FILE *fp, int quiet, int status_only, int warn) {
+    Buf line = Buf();
+    int rc = 0;
+    int bad = 0;
+    int listed = 0;
+    int malformed = 0;
+    line.init();
+    while (cc_read_line(fp, &line)) {
+        const char *s = line.data() != (const char *)0 ? line.data() : "";
+        const char *p = s;
+        char expected[65];
+        char actual[65];
+        const char *name;
+        size_t i;
+        if (*p == '\0')
+            continue;
+        if (*p == '\\')
+            p += 1;
+        for (i = 0; i < 64u; i++) {
+            if (!isxdigit((unsigned char)p[i])) {
+                if (warn || !status_only)
+                    fprintf(stderr, "%s: %s: no properly formatted checksum lines found\n", cc_prog, s);
+                malformed = 1;
+                break;
+            }
+            expected[i] = (char)tolower((unsigned char)p[i]);
+        }
+        if (malformed) {
+            bad = 1;
+            continue;
+        }
+        expected[64] = '\0';
+        if (p[64] != ' ' || (p[65] != ' ' && p[65] != '*')) {
+            if (warn || !status_only)
+                fprintf(stderr, "%s: %s: improperly formatted checksum line\n", cc_prog, s);
+            malformed = 1;
+            bad = 1;
+            continue;
+        }
+        name = p + 66;
+        listed += 1;
+        if (sha256_file_hex(name, actual) != 0) {
+            if (!status_only)
+                printf("%s: FAILED open or read\n", name);
+            bad = 1;
+            continue;
+        }
+        if (strcmp(actual, expected) == 0) {
+            if (!quiet && !status_only)
+                printf("%s: OK\n", name);
+        } else {
+            if (!status_only)
+                printf("%s: FAILED\n", name);
+            bad = 1;
+        }
+    }
+    if (listed == 0 || malformed)
+        rc = 1;
+    if (bad) {
+        rc = 1;
+        if (!status_only)
+            fprintf(stderr, "%s: WARNING: 1 computed checksum did NOT match\n", cc_prog);
+    }
+    line.drop();
+    return rc;
+}
+
+static int cc_sha256sum(int argc, char **argv) {
+    int check = 0, quiet = 0, status_only = 0, warn = 0;
+    StrVec files = StrVec();
+    int i;
+    int rc = 0;
+    int end_opts = 0;
+    files.init();
+    for (i = 1; i < argc; i++) {
+        const char *arg = cc_argv_get(argv, i);
+        if (!end_opts && strcmp(arg, "--") == 0) { end_opts = 1; continue; }
+        if (!end_opts && strcmp(arg, "--help") == 0) {
+            printf("Usage: sha256sum [-c] [--quiet] [--status] [file ...]\n");
+            files.drop();
+            return 0;
+        }
+        if (!end_opts && strcmp(arg, "-c") == 0) check = 1;
+        else if (!end_opts && strcmp(arg, "--check") == 0) check = 1;
+        else if (!end_opts && strcmp(arg, "--quiet") == 0) quiet = 1;
+        else if (!end_opts && strcmp(arg, "--status") == 0) status_only = 1;
+        else if (!end_opts && strcmp(arg, "--warn") == 0) warn = 1;
+        else if (!end_opts && strcmp(arg, "-b") == 0) continue;
+        else if (!end_opts && arg[0] == '-' && arg[1] != '\0' && arg[1] != '-') {
+            if (!cc_bundle_allowed(arg, "cb")) {
+                cc_error1("illegal option -- %s", arg);
+                files.drop();
+                return 2;
+            }
+            for (const char *p = arg + 1; *p != '\0'; p++) {
+                if (*p == 'c') check = 1;
+            }
+        } else {
+            files.push(arg);
+        }
+    }
+    if (files.size() == 0u)
+        files.push("-");
+    if (check) {
+        for (i = 0; i < (int)files.size(); i++) {
+            const char *path = files.at((size_t)i);
+            FILE *fp;
+            if (strcmp(path, "-") == 0)
+                fp = stdin;
+            else
+                fp = fopen(path, "rb");
+            if (fp == (FILE *)0) {
+                cc_errno(path);
+                rc = 1;
+                continue;
+            }
+            if (sha256_check_stream(fp, quiet, status_only, warn) != 0)
+                rc = 1;
+            if (fp != stdin)
+                fclose(fp);
+        }
+    } else {
+        for (i = 0; i < (int)files.size(); i++) {
+            const char *path = files.at((size_t)i);
+            char hex[65];
+            if (sha256_file_hex(path, hex) != 0) {
+                cc_errno(path);
+                rc = 1;
+                continue;
+            }
+            printf("%s  %s\n", hex, path);
+        }
+    }
+    files.drop();
+    return rc;
+}
+
+/* ============================== printf ================================ */
+
+static int printf_unescape(const char *s, Buf *out) {
+    const char *p = s;
+    while (*p != '\0') {
+        if (*p == '\\' && p[1] != '\0') {
+            p += 1;
+            if (*p == 'n') { out->append_c('\n'); p += 1; }
+            else if (*p == 't') { out->append_c('\t'); p += 1; }
+            else if (*p == 'r') { out->append_c('\r'); p += 1; }
+            else if (*p == 'a') { out->append_c('\a'); p += 1; }
+            else if (*p == 'b') { out->append_c('\b'); p += 1; }
+            else if (*p == 'f') { out->append_c('\f'); p += 1; }
+            else if (*p == 'v') { out->append_c('\v'); p += 1; }
+            else if (*p == '\\') { out->append_c('\\'); p += 1; }
+            else if (*p == '"') { out->append_c('"'); p += 1; }
+            else if (*p == '\'') { out->append_c('\''); p += 1; }
+            else if (*p == 'c') { return 1; }
+            else if (*p == 'x') {
+                int v = 0, digits = 0;
+                p += 1;
+                while (digits < 2 && isxdigit((unsigned char)*p)) {
+                    v = v * 16 + (isdigit((unsigned char)*p) ? *p - '0' : tolower((unsigned char)*p) - 'a' + 10);
+                    p += 1;
+                    digits += 1;
+                }
+                out->append_c((char)v);
+            } else if (*p >= '0' && *p <= '7') {
+                int v = 0, digits = 0;
+                while (digits < 3 && *p >= '0' && *p <= '7') {
+                    v = v * 8 + (*p - '0');
+                    p += 1;
+                    digits += 1;
+                }
+                out->append_c((char)v);
+            } else {
+                out->append_c('\\');
+                out->append_c(*p);
+                p += 1;
+            }
+        } else {
+            out->append_c(*p);
+            p += 1;
+        }
+    }
+    return 0;
+}
+
+static const char *printf_next_arg(StrVec *args, int *idx) {
+    if (*idx < (int)args->size()) {
+        const char *a = args->at((size_t)*idx);
+        *idx += 1;
+        return a;
+    }
+    return (const char *)0;
+}
+
+static int printf_one_conversion(const char *spec, const char *arg, int status) {
+    char conv = spec[strlen(spec) - 1u];
+    if (conv == 's' || conv == 'b') {
+        Buf tmp;
+        const char *str = arg != (const char *)0 ? arg : "";
+        char fmt2[64];
+        if (conv == 'b') {
+            size_t flen = strlen(spec);
+            if (flen + 1u < sizeof(fmt2)) {
+                memcpy(fmt2, spec, flen + 1u);
+                fmt2[flen - 1u] = 's';
+                spec = fmt2;
+            }
+            tmp.init();
+            printf_unescape(str, &tmp);
+            str = tmp.data() != (const char *)0 ? tmp.data() : "";
+        }
+        printf(spec, str);
+        if (conv == 'b')
+            tmp.drop();
+        return status;
+    }
+    if (conv == 'c') {
+        int ch = (arg != (const char *)0 && arg[0] != '\0') ? (unsigned char)arg[0] : 0;
+        printf(spec, ch);
+        return status;
+    }
+    if (conv == 'd' || conv == 'i' || conv == 'u' || conv == 'o' || conv == 'x' || conv == 'X') {
+        long long v = 0;
+        if (arg != (const char *)0 && arg[0] != '\0') {
+            char *end = (char *)0;
+            errno = 0;
+            v = strtoll(arg, &end, 0);
+            if (end == arg || *end != '\0' || errno != 0) {
+                cc_error1("'%s' is not a number", arg);
+                status = 1;
+                v = 0;
+            }
+        }
+        printf(spec, v);
+        return status;
+    }
+    if (conv == 'f' || conv == 'F' || conv == 'e' || conv == 'E' || conv == 'g' || conv == 'G') {
+        double v = 0.0;
+        if (arg != (const char *)0 && arg[0] != '\0') {
+            char *end = (char *)0;
+            errno = 0;
+            v = strtod(arg, &end);
+            if (end == arg || *end != '\0') {
+                cc_error1("'%s' is not a number", arg);
+                status = 1;
+                v = 0.0;
+            }
+        }
+        printf(spec, v);
+        return status;
+    }
+    return status;
+}
+
+static int printf_format_pass(const char *fmt, StrVec *args, int *idx, int *status, int *used) {
+    const char *p = fmt;
+    int convs = 0;
+    while (*p != '\0') {
+        if (*p == '\\') {
+            char esc[8];
+            int elen = 0;
+            p += 1;
+            if (*p == '\0') { putchar('\\'); break; }
+            if (*p == 'n') { putchar('\n'); p += 1; }
+            else if (*p == 't') { putchar('\t'); p += 1; }
+            else if (*p == 'r') { putchar('\r'); p += 1; }
+            else if (*p == 'a') { putchar('\a'); p += 1; }
+            else if (*p == 'b') { putchar('\b'); p += 1; }
+            else if (*p == 'f') { putchar('\f'); p += 1; }
+            else if (*p == 'v') { putchar('\v'); p += 1; }
+            else if (*p == '\\') { putchar('\\'); p += 1; }
+            else if (*p == '"') { putchar('"'); p += 1; }
+            else if (*p == '\'') { putchar('\''); p += 1; }
+            else if (*p == 'x') {
+                int v = 0, digits = 0;
+                p += 1;
+                while (digits < 2 && isxdigit((unsigned char)*p)) {
+                    v = v * 16 + (isdigit((unsigned char)*p) ? *p - '0' : tolower((unsigned char)*p) - 'a' + 10);
+                    p += 1;
+                    digits += 1;
+                }
+                putchar(v);
+            } else if (*p >= '0' && *p <= '7') {
+                int v = 0, digits = 0;
+                while (digits < 3 && *p >= '0' && *p <= '7') {
+                    v = v * 8 + (*p - '0');
+                    p += 1;
+                    digits += 1;
+                }
+                putchar(v);
+            } else {
+                putchar('\\');
+                putchar(*p);
+                p += 1;
+            }
+            (void)esc; (void)elen;
+            continue;
+        }
+        if (*p == '%') {
+            char spec[64];
+            size_t slen = 0;
+            const char *q = p + 1;
+            char conv;
+            int missing = 0;
+            if (*q == '%') {
+                putchar('%');
+                p = q + 1;
+                continue;
+            }
+            spec[slen++] = '%';
+            while (*q == '-' || *q == '+' || *q == ' ' || *q == '#' || *q == '0' || *q == '\'') {
+                if (*q != '\'') spec[slen++] = *q;
+                q += 1;
+            }
+            if (*q == '*') {
+                const char *wa = printf_next_arg(args, idx);
+                long long w = 0;
+                if (wa != (const char *)0) {
+                    if (cc_parse_long(wa, &w) != 0) { cc_error1("'%s' is not a number", wa); *status = 1; w = 0; }
+                }
+                {
+                    int wrote = snprintf(spec + slen, (size_t)64u - slen, "%lld", w);
+                    if (wrote > 0 && slen + (size_t)wrote < 64u) slen += (size_t)wrote;
+                }
+                q += 1;
+            } else {
+                while (isdigit((unsigned char)*q) && slen + 1u < 64u)
+                    spec[slen++] = *q++;
+            }
+            if (*q == '.') {
+                spec[slen++] = *q++;
+                if (*q == '*') {
+                    const char *pa = printf_next_arg(args, idx);
+                    long long pr = 0;
+                    if (pa != (const char *)0) {
+                        if (cc_parse_long(pa, &pr) != 0) { cc_error1("'%s' is not a number", pa); *status = 1; pr = 0; }
+                    }
+                    {
+                        int wrote = snprintf(spec + slen, (size_t)64u - slen, "%lld", pr);
+                        if (wrote > 0 && slen + (size_t)wrote < 64u) slen += (size_t)wrote;
+                    }
+                    q += 1;
+                } else {
+                    while (isdigit((unsigned char)*q) && slen + 1u < 64u)
+                        spec[slen++] = *q++;
+                }
+            }
+            while (*q == 'h' || *q == 'l' || *q == 'L' || *q == 'z' || *q == 'j' || *q == 't')
+                q += 1;
+            conv = *q;
+            if (conv == '\0') {
+                cc_stdout(p, strlen(p));
+                break;
+            }
+            if (conv != 's' && conv != 'b' && conv != 'c' && conv != 'd' && conv != 'i' &&
+                conv != 'u' && conv != 'o' && conv != 'x' && conv != 'X' && conv != 'f' &&
+                conv != 'F' && conv != 'e' && conv != 'E' && conv != 'g' && conv != 'G') {
+                cc_stdout(p, (size_t)(q - p + 1));
+                p = q + 1;
+                continue;
+            }
+            if (conv == 'd' || conv == 'i' || conv == 'u' || conv == 'o' || conv == 'x' || conv == 'X') {
+                spec[slen++] = 'l';
+                spec[slen++] = 'l';
+            }
+            spec[slen++] = conv;
+            spec[slen] = '\0';
+            {
+                const char *arg = printf_next_arg(args, idx);
+                if (arg == (const char *)0) {
+                    missing = 1;
+                    arg = (conv == 's' || conv == 'b') ? "" : "0";
+                }
+                *status = printf_one_conversion(spec, arg, *status);
+                (void)missing;
+            }
+            convs += 1;
+            p = q + 1;
+            continue;
+        }
+        putchar(*p);
+        p += 1;
+    }
+    *used = convs;
+    return 0;
+}
+
+static int cc_printf(int argc, char **argv) {
+    StrVec args = StrVec();
+    int idx = 0;
+    int i;
+    int status = 0;
+    const char *fmt;
+    int start = 1;
+    args.init();
+    if (argc >= 2 && strcmp(cc_argv_get(argv, 1), "--help") == 0) {
+        printf("Usage: printf format [argument ...]\n");
+        args.drop();
+        return 0;
+    }
+    if (argc >= 2 && strcmp(cc_argv_get(argv, 1), "--") == 0)
+        start = 2;
+    if (argc <= start) {
+        fprintf(stderr, "usage: printf format [argument ...]\n");
+        args.drop();
+        return 2;
+    }
+    fmt = cc_argv_get(argv, start);
+    for (i = start + 1; i < argc; i++)
+        args.push(cc_argv_get(argv, i));
+    do {
+        int used = 0;
+        printf_format_pass(fmt, &args, &idx, &status, &used);
+        if (used == 0)
+            break;
+    } while (idx < (int)args.size());
+    fflush(stdout);
+    args.drop();
+    return status;
+}
+
+/* ============================== seq =================================== */
+
+static int seq_decimals(const char *s) {
+    const char *dot = strchr(s, '.');
+    int d = 0;
+    if (dot == (const char *)0)
+        return 0;
+    dot += 1;
+    while (*dot >= '0' && *dot <= '9') {
+        d += 1;
+        dot += 1;
+    }
+    return d;
+}
+
+static int cc_seq(int argc, char **argv) {
+    const char *format = (const char *)0;
+    const char *sep = "\n";
+    int equal_width = 0;
+    StrVec nums = StrVec();
+    int i;
+    int end_opts = 0;
+    double first = 1.0, incr = 1.0, last = 0.0;
+    int prec = 0;
+    int width = 0;
+    nums.init();
+    for (i = 1; i < argc; i++) {
+        const char *arg = cc_argv_get(argv, i);
+        if (!end_opts && strcmp(arg, "--") == 0) { end_opts = 1; continue; }
+        if (!end_opts && strcmp(arg, "--help") == 0) {
+            printf("Usage: seq [-w] [-f format] [-s string] [first [incr]] last\n");
+            nums.drop();
+            return 0;
+        }
+        if (!end_opts && strcmp(arg, "-w") == 0) equal_width = 1;
+        else if (!end_opts && strcmp(arg, "-s") == 0 && i + 1 < argc) sep = cc_argv_get(argv, ++i);
+        else if (!end_opts && strcmp(arg, "-f") == 0 && i + 1 < argc) format = cc_argv_get(argv, ++i);
+        else if (!end_opts && arg[0] == '-' && arg[1] != '\0' && arg[1] != '-' &&
+                 !(isdigit((unsigned char)arg[1]) || arg[1] == '.')) {
+            cc_error1("illegal option -- %s", arg);
+            nums.drop();
+            return 2;
+        } else {
+            nums.push(arg);
+        }
+    }
+    if (nums.size() < 1u || nums.size() > 3u) {
+        fprintf(stderr, "usage: seq [-w] [-f format] [-s string] [first [incr]] last\n");
+        nums.drop();
+        return 2;
+    }
+    {
+        const char *sf = nums.size() == 1u ? "1" : nums.at(0);
+        const char *si = nums.size() == 3u ? nums.at(1) : "1";
+        const char *sl = nums.at(nums.size() - 1u);
+        if (cc_parse_double(sf, &first) != 0) { cc_error1("invalid floating point argument: %s", sf); nums.drop(); return 1; }
+        if (cc_parse_double(si, &incr) != 0) { cc_error1("invalid floating point argument: %s", si); nums.drop(); return 1; }
+        if (cc_parse_double(sl, &last) != 0) { cc_error1("invalid floating point argument: %s", sl); nums.drop(); return 1; }
+        if (incr == 0.0) { cc_error1("invalid Zero increment value: %s", si); nums.drop(); return 1; }
+        prec = seq_decimals(sf);
+        if (seq_decimals(si) > prec) prec = seq_decimals(si);
+        if (seq_decimals(sl) > prec) prec = seq_decimals(sl);
+        {
+            char tmp[128];
+            snprintf(tmp, sizeof(tmp), "%.*f", prec, first);
+            width = (int)strlen(tmp);
+            snprintf(tmp, sizeof(tmp), "%.*f", prec, last);
+            if ((int)strlen(tmp) > width) width = (int)strlen(tmp);
+        }
+    }
+    {
+        long long i = 0;
+        int printed = 0;
+        double eps = 1e-9;
+        while (1) {
+            double v = first + (double)i * incr;
+            char out[256];
+            if (incr > 0.0 && v > last + eps)
+                break;
+            if (incr < 0.0 && v < last - eps)
+                break;
+            if (i > 100000000LL)
+                break;
+            if (format != (const char *)0) {
+                snprintf(out, sizeof(out), format, v);
+            } else if (equal_width && format == (const char *)0) {
+                char tmp[128];
+                if (prec == 0)
+                    snprintf(tmp, sizeof(tmp), "%.0f", v);
+                else
+                    snprintf(tmp, sizeof(tmp), "%.*f", prec, v);
+                if ((int)strlen(tmp) < width) {
+                    int zeros = width - (int)strlen(tmp);
+                    int z;
+                    for (z = 0; z < zeros; z++) out[z] = '0';
+                    memcpy(out + zeros, tmp, strlen(tmp) + 1u);
+                } else {
+                    snprintf(out, sizeof(out), "%s", tmp);
+                }
+            } else if (prec == 0) {
+                snprintf(out, sizeof(out), "%.0f", v);
+            } else {
+                snprintf(out, sizeof(out), "%.*f", prec, v);
+            }
+            if (printed)
+                fputs(sep, stdout);
+            fputs(out, stdout);
+            printed = 1;
+            i += 1;
+        }
+        if (printed)
+            putchar('\n');
+    }
+    nums.drop();
+    return 0;
+}
+
+/* ============================== date ================================== */
+
+static int date_parse_string(const char *spec, int utc, time_t *out) {
+    const char *p = spec;
+    while (*p == ' ')
+        p += 1;
+    if (*p == '@') {
+        long long v = 0;
+        if (cc_parse_long(p + 1, &v) != 0)
+            return -1;
+        *out = (time_t)v;
+        return 0;
+    }
+    if (strcmp(p, "now") == 0) {
+        *out = time((time_t *)0);
+        return 0;
+    }
+    if (strcmp(p, "today") == 0 || strcmp(p, "yesterday") == 0 || strcmp(p, "tomorrow") == 0) {
+        time_t now = time((time_t *)0);
+        struct tm tmv;
+        if (utc) gmtime_r(&now, &tmv);
+        else localtime_r(&now, &tmv);
+        tmv.tm_hour = 0;
+        tmv.tm_min = 0;
+        tmv.tm_sec = 0;
+        if (strcmp(p, "yesterday") == 0) tmv.tm_mday -= 1;
+        if (strcmp(p, "tomorrow") == 0) tmv.tm_mday += 1;
+        *out = utc ? timegm(&tmv) : mktime(&tmv);
+        return 0;
+    }
+    {
+        int Y = 0, M = 0, D = 0, h = 0, mi = 0, s = 0;
+        int n = 0;
+        int matched = 0;
+        if (sscanf(p, "%d-%d-%d%n", &Y, &M, &D, &n) == 3) {
+            matched = 1;
+            if (p[n] == 'T' || p[n] == ' ')
+                n += 1;
+            if (p[n] != '\0') {
+                int got = sscanf(p + n, "%d:%d:%d", &h, &mi, &s);
+                if (got < 2)
+                    return -1;
+            }
+        } else if (sscanf(p, "%4d%2d%2d%n", &Y, &M, &D, &n) == 3 && n == 8) {
+            matched = 1;
+            if (p[n] != '\0') {
+                int got = sscanf(p + n, "%2d%2d%2d", &h, &mi, &s);
+                if (got < 2)
+                    return -1;
+            }
+        }
+        if (!matched)
+            return -1;
+        if (M < 1 || M > 12 || D < 1 || D > 31 || h < 0 || h > 23 || mi < 0 || mi > 59 || s < 0 || s > 60)
+            return -1;
+        {
+            struct tm tmv;
+            memset(&tmv, 0, sizeof(tmv));
+            tmv.tm_year = Y - 1900;
+            tmv.tm_mon = M - 1;
+            tmv.tm_mday = D;
+            tmv.tm_hour = h;
+            tmv.tm_min = mi;
+            tmv.tm_sec = s;
+            tmv.tm_isdst = -1;
+            *out = utc ? timegm(&tmv) : mktime(&tmv);
+            return 0;
+        }
+    }
+}
+
+static int cc_date(int argc, char **argv) {
+    int utc = 0;
+    const char *dstr = (const char *)0;
+    const char *rfile = (const char *)0;
+    const char *format = (const char *)0;
+    int i;
+    time_t when = 0;
+    int when_set = 0;
+    for (i = 1; i < argc; i++) {
+        const char *arg = cc_argv_get(argv, i);
+        if (strcmp(arg, "--help") == 0) {
+            printf("Usage: date [-u] [-d datestr] [-r file] [+format]\n");
+            printf("  supported datestr: @EPOCH, now, today, yesterday, tomorrow,\n");
+            printf("  YYYY-MM-DD[ HH:MM[:SS]], YYYYMMDDHHMM[SS]\n");
+            return 0;
+        }
+        if (strcmp(arg, "-u") == 0) utc = 1;
+        else if (strcmp(arg, "-d") == 0 && i + 1 < argc) dstr = cc_argv_get(argv, ++i);
+        else if (strcmp(arg, "-r") == 0 && i + 1 < argc) rfile = cc_argv_get(argv, ++i);
+        else if (arg[0] == '+') format = arg + 1;
+        else {
+            cc_error1("illegal option -- %s", arg);
+            return 2;
+        }
+    }
+    if (dstr != (const char *)0) {
+        if (date_parse_string(dstr, utc, &when) != 0) {
+            cc_error1("invalid date: %s", dstr);
+            return 1;
+        }
+        when_set = 1;
+    } else if (rfile != (const char *)0) {
+        struct stat st;
+        if (stat(rfile, &st) != 0) {
+            cc_errno(rfile);
+            return 1;
+        }
+        when = st.st_mtime;
+        when_set = 1;
+    }
+    if (!when_set)
+        when = time((time_t *)0);
+    {
+        struct tm tmv;
+        const char *fmt = format != (const char *)0 ? format : "%a %b %e %H:%M:%S %Z %Y";
+        if (utc) gmtime_r(&when, &tmv);
+        else localtime_r(&when, &tmv);
+        {
+            const char *p = fmt;
+            char out[512];
+            while (*p != '\0') {
+                if (*p == '%' && p[1] != '\0') {
+                    const char *start = p;
+                    p += 1;
+                    if (*p == 's') {
+                        printf("%lld", (long long)when);
+                        p += 1;
+                        continue;
+                    }
+                    if (*p == 'N') {
+                        printf("000000000");
+                        p += 1;
+                        continue;
+                    }
+                    while (*p == '-' || *p == '_' || *p == '0' || *p == '^' || *p == '#')
+                        p += 1;
+                    if (*p == '\0')
+                        break;
+                    {
+                        char piece[8];
+                        size_t plen = (size_t)(p - start + 1);
+                        if (plen >= sizeof(piece))
+                            plen = sizeof(piece) - 1u;
+                        memcpy(piece, start, plen);
+                        piece[plen] = '\0';
+                        if (strftime(out, sizeof(out), piece, &tmv) == 0u)
+                            out[0] = '\0';
+                        fputs(out, stdout);
+                    }
+                    p += 1;
+                    continue;
+                }
+                if (*p == '\\' && p[1] == 'n') { putchar('\n'); p += 2; continue; }
+                if (*p == '\\' && p[1] == 't') { putchar('\t'); p += 2; continue; }
+                putchar(*p);
+                p += 1;
+            }
+            putchar('\n');
+        }
+    }
+    return 0;
+}
+
+/* ============================== sleep ================================= */
+
+static int sleep_parse_duration(const char *arg, double *out) {
+    const char *p = arg;
+    char *end = (char *)0;
+    double v;
+    if (*p == '\0' || *p == '-' || *p == '+' || isspace((unsigned char)*p))
+        return -1;
+    v = strtod(p, &end);
+    if (end == p || v < 0.0)
+        return -1;
+    if (*end != '\0') {
+        char c = (char)tolower((unsigned char)*end);
+        if (end[1] != '\0')
+            return -1;
+        if (c == 's' || c == 'm' || c == 'h' || c == 'd') {
+            if (c == 'm') v *= 60.0;
+            else if (c == 'h') v *= 3600.0;
+            else if (c == 'd') v *= 86400.0;
+        } else {
+            return -1;
+        }
+    }
+    *out = v;
+    return 0;
+}
+
+static int cc_sleep(int argc, char **argv) {
+    double total = 0.0;
+    int i;
+    if (argc >= 2 && strcmp(cc_argv_get(argv, 1), "--help") == 0) {
+        printf("Usage: sleep number[suffix] ...\n");
+        printf("  suffix s (default), m (minutes), h (hours), d (days); fractional allowed\n");
+        return 0;
+    }
+    if (argc < 2) {
+        fprintf(stderr, "usage: sleep number[suffix] ...\n");
+        return 2;
+    }
+    for (i = 1; i < argc; i++) {
+        double v = 0.0;
+        const char *arg = cc_argv_get(argv, i);
+        if (sleep_parse_duration(arg, &v) != 0) {
+            cc_error1("invalid time interval '%s'", arg);
+            return 1;
+        }
+        total += v;
+    }
+    {
+        struct timespec req;
+        req.tv_sec = (time_t)total;
+        req.tv_nsec = (long)((total - (double)req.tv_sec) * 1e9);
+        if (req.tv_nsec < 0)
+            req.tv_nsec = 0;
+        while (nanosleep(&req, &req) != 0) {
+            if (errno != EINTR)
+                return 1;
+        }
+    }
+    return 0;
+}
+
+/* ============================== env =================================== */
+
+static int env_name_matches(const char *entry, const char *name) {
+    size_t n = strlen(name);
+    return strncmp(entry, name, n) == 0 && entry[n] == '=';
+}
+
+static char *env_join(const char *name, const char *value) {
+    size_t a = strlen(name);
+    size_t b = strlen(value);
+    char *out = (char *)stdlib_alloc(a + b + 2u);
+    if (out == (char *)0)
+        return (char *)0;
+    memcpy(out, name, a);
+    out[a] = '=';
+    memcpy(out + a + 1u, value, b + 1u);
+    return out;
+}
+
+static void env_set(StrVec *list, const char *name, const char *value) {
+    size_t i;
+    char *joined = env_join(name, value);
+    if (joined == (char *)0)
+        return;
+    for (i = 0; i < list->size(); i++) {
+        if (env_name_matches(list->at(i), name)) {
+            list->set_owned(i, joined);
+            return;
+        }
+    }
+    list->push_owned(joined);
+}
+
+static void env_unset(StrVec *list, const char *name) {
+    StrVec keep = StrVec();
+    size_t i;
+    keep.init();
+    for (i = 0; i < list->size(); i++) {
+        if (!env_name_matches(list->at(i), name))
+            keep.push(list->at(i));
+    }
+    list->clear();
+    for (i = 0; i < keep.size(); i++)
+        list->push(keep.at(i));
+    keep.drop();
+}
+
+static int cc_env(int argc, char **argv) {
+    int ignore_env = 0;
+    StrVec list = StrVec();
+    StrVec cmd = StrVec();
+    StrVec unsets = StrVec();
+    int i;
+    int end_opts = 0;
+    list.init();
+    cmd.init();
+    unsets.init();
+    for (i = 1; i < argc; i++) {
+        const char *arg = cc_argv_get(argv, i);
+        if (!end_opts && strcmp(arg, "--") == 0) { end_opts = 1; continue; }
+        if (!end_opts && strcmp(arg, "--help") == 0) {
+            printf("Usage: env [-i] [-u name] [name=value ...] [command [args ...]]\n");
+            list.drop(); cmd.drop(); unsets.drop();
+            return 0;
+        }
+        if (!end_opts && strcmp(arg, "-i") == 0) ignore_env = 1;
+        else if (!end_opts && strcmp(arg, "-u") == 0 && i + 1 < argc) {
+            unsets.push(cc_argv_get(argv, ++i));
+        } else if (!end_opts && strcmp(arg, "--ignore-environment") == 0) ignore_env = 1;
+        else if (!end_opts && strncmp(arg, "--unset=", 8) == 0) {
+            unsets.push(arg + 8);
+        } else if (!end_opts && strcmp(arg, "-") == 0) {
+            ignore_env = 1;
+        } else if (cmd.size() == 0u && strchr(arg, '=') != (char *)0 && arg[0] != '=') {
+            /* NAME=VALUE assignment */
+        } else {
+            cmd.push(arg);
+        }
+    }
+    {
+        /* second pass to collect NAME=VALUE assignments before the command */
+        StrVec assigns = StrVec();
+        int seen_cmd = 0;
+        assigns.init();
+        for (i = 1; i < argc; i++) {
+            const char *arg = cc_argv_get(argv, i);
+            if (strcmp(arg, "--") == 0) break;
+            if (strcmp(arg, "-u") == 0) { i += 1; continue; }
+            if (strcmp(arg, "-i") == 0 || strcmp(arg, "--ignore-environment") == 0 ||
+                strcmp(arg, "-") == 0 || strncmp(arg, "--unset=", 8) == 0)
+                continue;
+            if (!seen_cmd && strchr(arg, '=') != (char *)0 && arg[0] != '=') {
+                assigns.push(arg);
+            } else {
+                seen_cmd = 1;
+            }
+        }
+        if (!ignore_env) {
+            {
+                char **orig = environ;
+                int ei = 0;
+                while (orig != (char **)0 && orig[ei] != (char *)0) {
+                    list.push(orig[ei]);
+                    ei += 1;
+                }
+            }
+        }
+        for (i = 0; i < (int)unsets.size(); i++)
+            env_unset(&list, unsets.at((size_t)i));
+        for (i = 0; i < (int)assigns.size(); i++) {
+            const char *a = assigns.at((size_t)i);
+            const char *eq = strchr(a, '=');
+            char name[256];
+            size_t n = (size_t)(eq - a);
+            if (n >= sizeof(name)) n = sizeof(name) - 1u;
+            memcpy(name, a, n);
+            name[n] = '\0';
+            env_set(&list, name, eq + 1);
+        }
+        assigns.drop();
+    }
+    if (cmd.size() == 0u) {
+        for (i = 0; i < (int)list.size(); i++)
+            printf("%s\n", list.at((size_t)i));
+        list.drop(); cmd.drop(); unsets.drop();
+        return 0;
+    }
+    {
+        size_t n = list.size();
+        char **envp = (char **)stdlib_alloc((n + 1u) * sizeof(char *));
+        if (envp == (char **)0) {
+            list.drop(); cmd.drop(); unsets.drop();
+            return 1;
+        }
+        for (i = 0; i < (int)n; i++)
+            envp[i] = (char *)list.at((size_t)i);
+        envp[n] = (char *)0;
+        {
+            const char *prog = cmd.at(0);
+            char **cargv = (char **)stdlib_alloc((cmd.size() + 1u) * sizeof(char *));
+            if (cargv == (char **)0) {
+                stdlib_release(envp);
+                list.drop(); cmd.drop(); unsets.drop();
+                return 1;
+            }
+            for (i = 0; i < (int)cmd.size(); i++)
+                cargv[i] = (char *)cmd.at((size_t)i);
+            cargv[cmd.size()] = (char *)0;
+            if (strchr(prog, '/') != (char *)0) {
+                execve(prog, cargv, envp);
+                if (errno == EACCES) {
+                    fprintf(stderr, "%s: %s: Permission denied\n", cc_prog, prog);
+                    _exit(126);
+                }
+                fprintf(stderr, "%s: %s: %s\n", cc_prog, prog, strerror(errno));
+                _exit(127);
+            } else {
+                const char *path = (const char *)0;
+                for (i = 0; i < (int)list.size(); i++) {
+                    if (env_name_matches(list.at((size_t)i), "PATH")) {
+                        path = list.at((size_t)i) + 5u;
+                        break;
+                    }
+                }
+                if (path == (const char *)0)
+                    path = "/usr/bin:/bin";
+                {
+                    const char *p = path;
+                    int saw_non_exec = 0;
+                    while (1) {
+                        const char *colon = strchr(p, ':');
+                        size_t len = colon != (const char *)0 ? (size_t)(colon - p) : strlen(p);
+                        char dirbuf[PATH_MAX];
+                        char *candidate;
+                        if (len == 0u)
+                            snprintf(dirbuf, sizeof(dirbuf), ".");
+                        else {
+                            if (len >= sizeof(dirbuf)) len = sizeof(dirbuf) - 1u;
+                            memcpy(dirbuf, p, len);
+                            dirbuf[len] = '\0';
+                        }
+                        candidate = cc_join_path(dirbuf, prog);
+                        if (candidate != (char *)0) {
+                            if (access(candidate, X_OK) == 0) {
+                                execve(candidate, cargv, envp);
+                                if (errno == EACCES) saw_non_exec = 1;
+                            }
+                            stdlib_release(candidate);
+                        }
+                        if (colon == (const char *)0)
+                            break;
+                        p = colon + 1;
+                    }
+                    if (saw_non_exec) {
+                        fprintf(stderr, "%s: %s: Permission denied\n", cc_prog, prog);
+                        _exit(126);
+                    }
+                    fprintf(stderr, "%s: %s: No such file or directory\n", cc_prog, prog);
+                    _exit(127);
+                }
+            }
+        }
+    }
+}
+
+#endif

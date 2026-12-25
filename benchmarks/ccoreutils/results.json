@@ -1,0 +1,102 @@
+{
+  "runs": 5,
+  "quick": false,
+  "workloads": [
+    {
+      "name": "ls -1 (1,000 files)",
+      "cplus_ms": 11.5,
+      "baseline": "ls",
+      "baseline_ms": 32.46,
+      "ratio": 0.35,
+      "note": "faster"
+    },
+    {
+      "name": "ls -l (1,000 files)",
+      "cplus_ms": 14.56,
+      "baseline": "ls",
+      "baseline_ms": 17.65,
+      "ratio": 0.82,
+      "note": "faster"
+    },
+    {
+      "name": "cat 8 MiB",
+      "cplus_ms": 8.13,
+      "baseline": "cat",
+      "baseline_ms": 7.73,
+      "ratio": 1.05,
+      "note": "slower"
+    },
+    {
+      "name": "wc -l 8 MiB",
+      "cplus_ms": 30.06,
+      "baseline": "wc",
+      "baseline_ms": 16.2,
+      "ratio": 1.86,
+      "note": "slower"
+    },
+    {
+      "name": "sha256sum 8 MiB",
+      "cplus_ms": 75.61,
+      "baseline": "shasum",
+      "baseline_ms": 50.86,
+      "ratio": 1.49,
+      "note": "slower"
+    },
+    {
+      "name": "sort -n (100k lines)",
+      "cplus_ms": 1228.48,
+      "baseline": "sort",
+      "baseline_ms": 213.46,
+      "ratio": 5.76,
+      "note": "slower"
+    },
+    {
+      "name": "sort -t' ' -k1,1 (100k lines)",
+      "cplus_ms": 728.44,
+      "baseline": "sort",
+      "baseline_ms": 305.76,
+      "ratio": 2.38,
+      "note": "slower"
+    },
+    {
+      "name": "uniq -c (100k lines)",
+      "cplus_ms": 49.19,
+      "baseline": "uniq",
+      "baseline_ms": 29.32,
+      "ratio": 1.68,
+      "note": "slower"
+    },
+    {
+      "name": "base64 4 MiB",
+      "cplus_ms": 18.85,
+      "baseline": "base64",
+      "baseline_ms": 12.07,
+      "ratio": 1.56,
+      "note": "slower"
+    },
+    {
+      "name": "find -name '*.txt' (2,000 files)",
+      "cplus_ms": 15.62,
+      "baseline": "find",
+      "baseline_ms": 11.04,
+      "ratio": 1.42,
+      "note": "slower"
+    },
+    {
+      "name": "du -sk (2,000 files)",
+      "cplus_ms": 16.53,
+      "baseline": "du",
+      "baseline_ms": 11.17,
+      "ratio": 1.48,
+      "note": "slower"
+    },
+    {
+      "name": "cp -R (2,000 files)",
+      "cplus_ms": 364.4,
+      "baseline": "cp",
+      "baseline_ms": 1075.87,
+      "ratio": 0.34,
+      "note": "faster"
+    }
+  ]
+}
