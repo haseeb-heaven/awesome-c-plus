@@ -1,6 +1,6 @@
 // Node.js (V8) baseline for marrow-diorama: port of world generation + the
 // 480x300 voxel DDA raytrace upscaled 2x to 960x600 from
-// games-3d/marrow-diorama/src/main.cp. HUD and chunk mesher are not ported.
+// marrow-diorama/src/main.cp. HUD and chunk mesher are not ported.
 // Usage: node game_marrow.mjs [frames]
 
 const WX = 64, WY = 32, WZ = 24, W = 960, H = 600, RW = 480, RH = 300;

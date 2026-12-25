@@ -2,7 +2,7 @@
 """Pure-Python cloth solver baseline for sewing-pattern.
 
 Port of the same 24x16 SoA Verlet solver (384 particles, 1,418 constraints,
-8 Gauss-Seidel iterations, 1/60 s step) from apps-desktop/sewing-pattern.
+8 Gauss-Seidel iterations, 1/60 s step) from apps/sewing-pattern.
 Usage: sewing_cloth_py.py --bench N
 """
 import math

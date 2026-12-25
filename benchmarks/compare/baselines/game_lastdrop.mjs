@@ -1,5 +1,5 @@
 // Node.js (V8) baseline for last-drop: port of the 960x600 raycast wall +
-// floor grid pass from games-3d/last-drop/src/main.cp. Boss/bullet/particle
+// floor grid pass from games/last-drop/src/main.cp. Boss/bullet/particle
 // simulation and sprites are not ported; the camera rotates across frames.
 // Usage: node game_lastdrop.mjs [frames]
 
