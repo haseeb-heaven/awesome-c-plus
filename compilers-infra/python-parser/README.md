@@ -86,6 +86,16 @@ Example JSON (one line per parse, keys ordered `type, line, col, fields...`):
  "value":{"type":"Constant","line":1,"col":5,"kind":"number","value":"1"}}]}
 ```
 
+## Run in the browser (WebAssembly)
+
+Built to `web/wasm/python-parser.wasm` by `web/build-wasm.sh` from this same
+source (`c+ --emit-c` → `clang --target=wasm32 -nostdlib` + `web/wasm_shim`),
+so the lexer, parser and AST printers are unchanged. Files are served from the
+shim's in-memory file system.
+
+Try it in `web/index.html`: `python-parser --stats /demo.py`,
+`python-parser --json /demo.py`, `python-parser --sexp /demo.py`.
+
 ## Tests
 
 ```sh

@@ -60,6 +60,21 @@ memory use per frame.
 | `+` / `-` | add / remove 256 boids |
 | `Esc` | quit |
 
+## Run in the browser (WebAssembly)
+
+The same Modern C+ source builds to WebAssembly: `web/build-wasm.sh` lowers
+`src/main.cp` with `c+ --emit-c` and compiles it with
+`clang --target=wasm32 -nostdlib` against the freestanding mini-libc in
+`web/wasm_shim/` (no emscripten, no wasi-sdk). `wasm/crow_wasm.cp` is the thin
+entry wrapper linked with that lowered source.
+
+Exports: `cp_init()` → pixel count, `cp_reset()`, `cp_frame(dt, held, pressed)`
+(advances one tick and renders), `cp_fb()` → RGBA8888 bytes, `cp_w()`,
+`cp_h()`, `cp_hash()`. The key bitmask matches `web/wasm_shim/game_keys.h`.
+
+Open `web/index.html` (or run `web/build-wasm.sh` then serve `web/`) to play
+it: G grid · Space pause · R reseed · +/- add or remove 256 boids.
+
 ## Tests
 
 ```sh

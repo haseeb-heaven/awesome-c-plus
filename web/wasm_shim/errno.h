@@ -1,0 +1,47 @@
+#ifndef _SHIM_ERRNO_H
+#define _SHIM_ERRNO_H
+extern int errno;
+#define EPERM 1
+#define ENOENT 2
+#define EINTR 4
+#define EIO 5
+#define ENXIO 6
+#define E2BIG 7
+#define ENOEXEC 8
+#define EBADF 9
+#define ECHILD 10
+#define EAGAIN 11
+#define ENOMEM 12
+#define EACCES 13
+#define EFAULT 14
+#define EBUSY 16
+#define EEXIST 17
+#define EXDEV 18
+#define ENODEV 19
+#define ENOTDIR 20
+#define EISDIR 21
+#define EINVAL 22
+#define ENFILE 23
+#define EMFILE 24
+#define ENOSPC 28
+#define ESPIPE 29
+#define EROFS 30
+#define EPIPE 32
+#define ENOSYS 38
+#define ENOTEMPTY 39
+#define EWOULDBLOCK EAGAIN
+#define EDOM 33
+#define ERANGE 34
+#define EDEADLK 35
+#define ENAMETOOLONG 36
+#define ENOLCK 37
+#define ENOTEMPTY2 41
+#define EILSEQ 42
+#define ENOTSUP 45
+#define EOVERFLOW 75
+#define ETIMEDOUT 60
+#define ECONNREFUSED 61
+#define ECONNRESET 54
+#define EHOSTUNREACH 65
+#define ENETUNREACH 51
+#endif

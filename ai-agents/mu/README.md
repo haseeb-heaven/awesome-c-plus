@@ -92,6 +92,15 @@ and `{"role":"assistant","content":"…"}`). On start the last *ring capacity*
 messages are loaded into the ring and replayed as context ahead of the new
 prompt. Exchanges in RAM go into the ring and onto disk; `/clear` empties both.
 
+## Run in the browser (WebAssembly)
+
+Built to `web/wasm/mu.wasm` by `web/build-wasm.sh` from this same source
+(`c+ --emit-c` → `clang --target=wasm32 -nostdlib` + `web/wasm_shim`). The
+freestanding runtime has no sockets or `curl`, so the live transports are
+stubbed and the offline `--mock` mode is the one that runs in the browser.
+
+Try it in `web/index.html`: `mu --mock -p "hello wasm"`.
+
 ## Tests
 
 ```sh

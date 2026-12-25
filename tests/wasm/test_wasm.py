@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""WebAssembly target tests for the C+ showcase.
+
+Checks every built .wasm under web/wasm/ without any third-party packages:
+
+  * the file exists, starts with the wasm magic (\\0asm), is non-trivial,
+  * its export section contains the symbols the web harness calls,
+  * web/index.html, web/game.js, web/term.js and web/wasm/bundle.js exist and
+    the page only uses relative paths,
+  * if `node` is available, tests/wasm/smoke.mjs instantiates every module and
+    drives the games (frames change the framebuffer) and apps (real output).
+
+Run: python3 -m unittest tests/wasm/test_wasm.py -v
+"""
+import os
+import shutil
+import subprocess
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+WEB = os.path.join(ROOT, "web")
+WASM_DIR = os.path.join(WEB, "wasm")
+
+GAME_SYMBOLS = ["cp_init", "cp_reset", "cp_frame", "cp_fb", "cp_w", "cp_h", "cp_hash"]
+APP_SYMBOLS = [
+    "shim_reset", "shim_scratch", "shim_vfs_put", "shim_set_argv", "shim_set_stdin",
+    "shim_run", "shim_out_ptr", "shim_out_len", "shim_err_ptr", "shim_err_len",
+]
+TARGETS = {
+    "doom": GAME_SYMBOLS,
+    "last-drop": GAME_SYMBOLS,
+    "formula": GAME_SYMBOLS,
+    "marrow": GAME_SYMBOLS,
+    "crow-flock": GAME_SYMBOLS + ["cp_boids"],
+    "uq": APP_SYMBOLS,
+    "python-parser": APP_SYMBOLS,
+    "cplusdb": APP_SYMBOLS,
+    "mu": APP_SYMBOLS,
+    "cpip": APP_SYMBOLS,
+    "crow-flock-sim": APP_SYMBOLS,
+}
+
+
+def uleb(data, pos):
+    result = shift = 0
+    while True:
+        byte = data[pos]
+        pos += 1
+        result |= (byte & 0x7F) << shift
+        if not byte & 0x80:
+            return result, pos
+        shift += 7
+
+
+def read_bytes(path):
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def read_text(path):
+    with open(path, encoding="utf-8") as f:
+        return f.read()
+
+
+def wasm_exports(data):
+    """Parse the export section (id 7) of a wasm binary -> {name: kind}."""
+    assert data[:4] == b"\0asm", "not a wasm binary"
+    pos = 8
+    exports = {}
+    while pos < len(data):
+        section_id = data[pos]
+        pos += 1
+        size, pos = uleb(data, pos)
+        end = pos + size
+        if section_id == 7:
+            count, p = uleb(data, pos)
+            for _ in range(count):
+                nlen, p = uleb(data, p)
+                name = data[p:p + nlen].decode("utf-8", "replace")
+                p += nlen
+                kind = data[p]
+                p += 1
+                _, p = uleb(data, p)
+                exports[name] = kind
+            break
+        pos = end
+    return exports
+
+
+class WasmArtifacts(unittest.TestCase):
+    def test_every_target_is_built(self):
+        for name in TARGETS:
+            with self.subTest(target=name):
+                path = os.path.join(WASM_DIR, name + ".wasm")
+                self.assertTrue(os.path.exists(path), f"missing {name}.wasm — run web/build-wasm.sh")
+                data = read_bytes(path)
+                self.assertEqual(data[:4], b"\0asm", f"{name}.wasm has no wasm magic")
+                self.assertGreater(len(data), 8 * 1024, f"{name}.wasm is suspiciously small ({len(data)} bytes)")
+                self.assertLess(len(data), 4 * 1024 * 1024, f"{name}.wasm is too large")
+
+    def test_exports(self):
+        for name, required in TARGETS.items():
+            path = os.path.join(WASM_DIR, name + ".wasm")
+            if not os.path.exists(path):
+                self.skipTest(f"{name}.wasm missing")
+            exports = wasm_exports(read_bytes(path))
+            with self.subTest(target=name):
+                self.assertIn("memory", exports)
+                for sym in required:
+                    self.assertIn(sym, exports, f"{name}.wasm does not export {sym}")
+
+    def test_web_harness_files(self):
+        for rel in ["index.html", "game.js", "term.js", "build-wasm.sh", "wasm/bundle.js"]:
+            self.assertTrue(os.path.exists(os.path.join(WEB, rel)), f"missing web/{rel}")
+        html = read_text(os.path.join(WEB, "index.html"))
+        for tag in ["wasm/bundle.js", "game.js", "term.js"]:
+            self.assertIn(tag, html, f"index.html does not load {tag}")
+        # the page must be openable from disk: no absolute or remote asset URLs
+        for bad in ['src="/', "src='http", 'href="http', 'fetch("http']:
+            self.assertNotIn(bad, html)
+        bundle = read_text(os.path.join(WEB, "wasm", "bundle.js"))
+        self.assertIn("window.CP_WASM_B64", bundle)
+        for name in TARGETS:
+            self.assertIn(f'"{name}"', bundle, f"bundle.js is missing {name}")
+
+    def test_build_script_lowers_modern_cplus(self):
+        script = read_text(os.path.join(WEB, "build-wasm.sh"))
+        for needle in ["--emit-c", "--target=wasm32", "wasm_libc.c", "src/main.cp"]:
+            self.assertIn(needle, script, f"build-wasm.sh does not reference {needle}")
+        self.assertNotIn("emcc", script.replace("emscripten", ""), "wasm build must not depend on emscripten")
+
+    def test_node_smoke(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        smoke = os.path.join(ROOT, "tests", "wasm", "smoke.mjs")
+        proc = subprocess.run([node, smoke, WASM_DIR], capture_output=True, text=True, timeout=180)
+        self.assertEqual(proc.returncode, 0, f"smoke failed:\n{proc.stdout}\n{proc.stderr}")
+        self.assertIn("all wasm smoke checks passed", proc.stdout)
+        self.assertEqual(proc.stdout.count("FAIL"), 0, proc.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,335 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>C+ in the Browser — WebAssembly showcase</title>
+<style>
+  :root {
+    --bg: #070a12;
+    --bg2: #0d1220;
+    --panel: rgba(18, 24, 40, 0.82);
+    --panel2: rgba(12, 17, 30, 0.9);
+    --line: rgba(126, 162, 255, 0.14);
+    --text: #e8edf9;
+    --dim: #8291b3;
+    --accent: #63d7ff;
+    --accent2: #a78bfa;
+    --good: #6ee7b7;
+    --bad: #ff8b8b;
+    --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    background:
+      radial-gradient(1100px 600px at 12% -8%, rgba(99, 215, 255, 0.13), transparent 60%),
+      radial-gradient(900px 520px at 92% 4%, rgba(167, 139, 250, 0.14), transparent 62%),
+      linear-gradient(180deg, var(--bg), var(--bg2) 60%, var(--bg));
+    background-attachment: fixed;
+    color: var(--text);
+    font-family: var(--sans);
+    min-height: 100vh;
+    -webkit-font-smoothing: antialiased;
+  }
+  a { color: var(--accent); }
+  header.hero { padding: 34px 28px 18px; max-width: 1280px; margin: 0 auto; }
+  .brand { display: inline-flex; align-items: center; gap: 8px; font: 600 12px/1 var(--mono); letter-spacing: 0.18em; text-transform: uppercase; color: var(--accent); }
+  .brand::before { content: ""; width: 10px; height: 10px; border-radius: 3px; background: linear-gradient(135deg, var(--accent), var(--accent2)); box-shadow: 0 0 18px rgba(99, 215, 255, 0.7); }
+  header.hero h1 { font-size: clamp(26px, 3.4vw, 40px); line-height: 1.1; margin: 12px 0 8px; letter-spacing: -0.02em; }
+  header.hero h1 span { background: linear-gradient(90deg, var(--accent), var(--accent2)); -webkit-background-clip: text; background-clip: text; color: transparent; }
+  header.hero p { color: var(--dim); max-width: 760px; margin: 0; font-size: 15px; line-height: 1.55; }
+  header.hero code { font-family: var(--mono); font-size: 13px; color: #cfe0ff; background: rgba(99, 215, 255, 0.08); padding: 1px 5px; border-radius: 5px; }
+
+  main { display: grid; grid-template-columns: 268px minmax(0, 1fr); gap: 22px; max-width: 1280px; margin: 0 auto; padding: 10px 28px 48px; }
+  @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+
+  aside.sidebar { display: flex; flex-direction: column; gap: 18px; align-self: start; position: sticky; top: 16px; }
+  .group-title { font: 600 11px/1 var(--mono); letter-spacing: 0.16em; text-transform: uppercase; color: var(--dim); margin: 0 0 8px 4px; }
+  .items { display: flex; flex-direction: column; gap: 6px; }
+  .item {
+    position: relative; text-align: left; cursor: pointer; color: var(--text);
+    background: var(--panel2); border: 1px solid var(--line); border-radius: 12px;
+    padding: 10px 12px; display: flex; flex-direction: column; gap: 2px;
+    transition: border-color 0.15s, background 0.15s, transform 0.15s;
+    font-family: var(--sans);
+  }
+  .item:hover { border-color: rgba(99, 215, 255, 0.4); transform: translateY(-1px); }
+  .item.active { border-color: rgba(99, 215, 255, 0.85); background: linear-gradient(180deg, rgba(99, 215, 255, 0.14), rgba(167, 139, 250, 0.08)); box-shadow: 0 0 0 1px rgba(99, 215, 255, 0.25), 0 8px 28px -14px rgba(99, 215, 255, 0.6); }
+  .item .name { font: 600 14px/1.2 var(--mono); }
+  .item .sub { font-size: 12px; color: var(--dim); }
+  .item .tag { position: absolute; top: 9px; right: 10px; font: 600 10px/1 var(--mono); letter-spacing: 0.06em; color: var(--accent); opacity: 0.85; }
+
+  section.stage { background: var(--panel); border: 1px solid var(--line); border-radius: 18px; padding: 20px 22px 22px; backdrop-filter: blur(8px); min-width: 0; }
+  .stage-head { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .stage-head h2 { margin: 0; font-size: 20px; letter-spacing: -0.01em; font-family: var(--mono); }
+  .pill { font: 600 10px/1 var(--mono); letter-spacing: 0.1em; text-transform: uppercase; padding: 5px 8px; border-radius: 999px; border: 1px solid rgba(99, 215, 255, 0.35); color: var(--accent); background: rgba(99, 215, 255, 0.08); }
+  .pill.app { border-color: rgba(167, 139, 250, 0.45); color: var(--accent2); background: rgba(167, 139, 250, 0.09); }
+  .tagline { color: var(--dim); margin: 8px 0 16px; font-size: 14px; line-height: 1.5; }
+
+  .canvas-wrap { position: relative; border-radius: 12px; overflow: hidden; border: 1px solid var(--line); background: #03050b; box-shadow: 0 24px 60px -30px rgba(0, 0, 0, 0.9); }
+  canvas#screen { display: block; width: 100%; height: auto; aspect-ratio: 960 / 600; outline: none; background: #03050b; }
+  .hud { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; font: 12px/1 var(--mono); color: var(--dim); }
+  .hud span { background: var(--panel2); border: 1px solid var(--line); border-radius: 8px; padding: 6px 9px; }
+  .hud b { color: var(--text); font-weight: 600; }
+
+  .keys { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+  .key { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--dim); background: var(--panel2); border: 1px solid var(--line); border-radius: 8px; padding: 4px 8px; }
+  .key kbd { font: 600 11px/1 var(--mono); color: #dbe6ff; background: rgba(126, 162, 255, 0.14); border-radius: 5px; padding: 3px 5px; }
+
+  .examples { margin-top: 14px; display: flex; flex-wrap: wrap; gap: 6px; }
+  .examples button { cursor: pointer; font: 12px/1.2 var(--mono); color: #cfe0ff; background: rgba(99, 215, 255, 0.07); border: 1px solid rgba(99, 215, 255, 0.22); border-radius: 8px; padding: 6px 9px; }
+  .examples button:hover { background: rgba(99, 215, 255, 0.16); border-color: rgba(99, 215, 255, 0.55); }
+
+  /* terminal */
+  .term { border-radius: 12px; overflow: hidden; border: 1px solid var(--line); background: #05070d; box-shadow: 0 24px 60px -30px rgba(0, 0, 0, 0.9); }
+  .term-bar { display: flex; align-items: center; gap: 10px; padding: 9px 12px; background: linear-gradient(180deg, #121a2c, #0c1322); border-bottom: 1px solid var(--line); font: 12px/1 var(--mono); color: var(--dim); }
+  .term-dots { display: inline-flex; gap: 5px; }
+  .term-dots i { width: 9px; height: 9px; border-radius: 50%; background: #2a3450; display: block; }
+  .term-dots i:nth-child(1) { background: #ff6b6b; } .term-dots i:nth-child(2) { background: #ffd166; } .term-dots i:nth-child(3) { background: #6ee7b7; }
+  .term-title { color: var(--text); font-weight: 600; }
+  .term-tag { margin-left: auto; font-size: 10px; letter-spacing: 0.08em; text-transform: uppercase; opacity: 0.7; }
+  .term-out { margin: 0; padding: 14px 16px; height: 380px; overflow: auto; white-space: pre-wrap; word-break: break-word; font: 12.5px/1.55 var(--mono); color: #d7e2f7; }
+  .term-out .dim { color: var(--dim); }
+  .term-out .err { color: var(--bad); }
+  .term-out .cmd { color: var(--accent); }
+  .term-line { display: flex; align-items: center; gap: 8px; border-top: 1px solid var(--line); padding: 10px 14px; background: #080c16; }
+  .term-prompt { font: 600 12.5px/1 var(--mono); color: var(--accent); white-space: nowrap; }
+  .term-input { flex: 1; background: transparent; border: 0; outline: none; color: var(--text); font: 12.5px/1.4 var(--mono); caret-color: var(--accent); }
+  .term-stdin { border-top: 1px solid var(--line); padding: 8px 14px; font: 12px/1.4 var(--mono); color: var(--dim); }
+  .term-stdin summary { cursor: pointer; }
+  .term-stdin-box { width: 100%; height: 92px; margin-top: 8px; resize: vertical; background: #0a0f1c; color: #d7e2f7; border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; font: 12px/1.5 var(--mono); }
+
+  footer { max-width: 1280px; margin: 0 auto; padding: 0 28px 36px; color: var(--dim); font-size: 12.5px; line-height: 1.6; }
+  footer code { font-family: var(--mono); color: #cfe0ff; }
+  .note { margin-top: 10px; font-size: 12px; color: var(--dim); }
+</style>
+</head>
+<body>
+<header class="hero">
+  <div class="brand">C+ showcase · WebAssembly</div>
+  <h1>Modern C+ running <span>in your browser</span></h1>
+  <p>Games and command-line tools compiled from the same Modern C+ sources that build the native binaries:
+     <code>c+ --emit-c</code> then <code>clang --target=wasm32</code> with a small freestanding libc — no emscripten, no wasi-sdk.
+     Pick a target on the left; games draw frames to a canvas, apps run their real <code>main()</code> behind a virtual terminal.</p>
+</header>
+
+<main>
+  <aside class="sidebar">
+    <div>
+      <div class="group-title">Games · canvas</div>
+      <div class="items" id="games"></div>
+    </div>
+    <div>
+      <div class="group-title">Tools &amp; sims · terminal</div>
+      <div class="items" id="apps"></div>
+    </div>
+  </aside>
+
+  <section class="stage" aria-live="polite">
+    <div class="stage-head">
+      <h2 id="title">—</h2>
+      <span class="pill" id="kind">game</span>
+      <span class="pill" id="wasmfile">x.wasm</span>
+    </div>
+    <p class="tagline" id="tagline"></p>
+    <div id="stage-body"></div>
+    <div class="hud" id="hud"></div>
+    <div class="keys" id="keys"></div>
+    <div class="examples" id="examples"></div>
+  </section>
+</main>
+
+<footer>
+  <div>Everything on this page is real WebAssembly compiled from <code>games-3d/*</code>, <code>cli-devtools/*</code>,
+  <code>compilers-infra/*</code> and <code>ai-agents/mu</code>. Rebuild with <code>web/build-wasm.sh</code>; the wasm modules and
+  this page's base64 bundle live under <code>web/wasm/</code>. Works straight from disk (<code>file://</code>) or any static server.</div>
+  <div class="note">Game API per module: <code>cp_init()</code>, <code>cp_frame(dt, held, pressed)</code>, <code>cp_fb()</code>, <code>cp_w()</code>, <code>cp_h()</code>.
+  CLI API per module: <code>shim_reset()</code>, <code>shim_vfs_put()</code>, <code>shim_set_argv()</code>, <code>shim_set_stdin()</code>, <code>shim_run()</code>, captured stdout/stderr getters.</div>
+</footer>
+
+<script src="wasm/bundle.js"></script>
+<script src="game.js"></script>
+<script src="term.js"></script>
+<script>
+(function () {
+  'use strict';
+
+  var DEMO_PY =
+    'class Greeter:\n' +
+    '    def __init__(self, name):\n' +
+    '        self.name = name\n\n' +
+    '    def hello(self):\n' +
+    '        return f"hi {self.name}"\n\n' +
+    'def fib(n):\n' +
+    '    return n if n < 2 else fib(n - 1) + fib(n - 2)\n\n' +
+    'print(fib(10))\n';
+  var DEMO_JSON = '{"project":"c-plus","wasm":true,"targets":["games","apps","cli"],"stats":{"stars":1024,"ratio":0.75}}';
+  var DEMO_YAML = 'name: c-plus\nversion: 0.3.3\ntags:\n  - wasm\n  - games\n  - compilers\nfeatures:\n  memory_safe: true\n  bounds_checks: true\n';
+
+  var CATALOG = [
+    { id: 'doom', wasm: 'doom', kind: 'game', name: 'doom-cplus', sub: 'software raycaster',
+      tagline: 'Doom-style raycaster: DDA wall casting with shaded procedural textures, billboard enemies, hitscan shooting and a HUD. Rendered by game_render() into a 960×600 framebuffer, flushed to the canvas as RGBA.',
+      keys: [['W/S','move'],['A/D','strafe'],['←/→','turn'],['SPACE','shoot'],['SHIFT','run'],['R','restart']] },
+    { id: 'last-drop', wasm: 'last-drop', kind: 'game', name: 'last-drop', sub: 'boss-rush arena',
+      tagline: 'Three-boss arena shooter in a procedurally generated vault: column renderer, particle bursts, boss AI and a timed HUD — the same simulation the native window runs.',
+      keys: [['W/S','move'],['A/D','strafe'],['←/→','turn'],['SPACE','shoot'],['SHIFT','run'],['R','restart']] },
+    { id: 'formula', wasm: 'formula', kind: 'game', name: 'formula-cplus', sub: '20-car racing',
+      tagline: 'A 20-car, 5-circuit procedural racing sim. The chase camera follows car 0; an autopilot drives unless you toggle it off with SPACE and take the wheel.',
+      keys: [['SPACE','autopilot on/off'],['W/S','throttle / brake'],['A/D','steer'],['R','restart race']] },
+    { id: 'marrow', wasm: 'marrow', kind: 'game', name: 'marrow-diorama', sub: 'voxel sandbox',
+      tagline: 'Voxel diorama with chunk meshing in a reusable bump arena and a software raycast at 480×300, upscaled 2× into the 960×600 frame. Edit blocks with SPACE / X.',
+      keys: [['←/→','orbit'],['↑/↓','pitch'],['Q/E','zoom'],['W/A/S/D','pan'],['SPACE','place block'],['X','remove block'],['1-4','block type'],['R','regenerate']] },
+    { id: 'crow-flock', wasm: 'crow-flock', kind: 'game', name: 'crow-flock', sub: 'boids + spatial hash',
+      tagline: '2048 boids flocking through a 40×25 spatial-hash grid carved from a per-frame bump arena. Press G to see the cells that keep neighbour checks local.',
+      keys: [['G','show grid'],['SPACE','pause'],['R','reseed'],['+/-','add / remove 256 boids']] },
+
+    { id: 'uq', wasm: 'uq', kind: 'app', name: 'uq', sub: 'JSON · YAML · TOML · XML',
+      tagline: 'One node tree, four formats: parse and convert between JSON, YAML, TOML and XML, or query by dotted path. Files live in the terminal\'s in-memory file system.',
+      files: { '/demo.json': DEMO_JSON, '/config.yaml': DEMO_YAML },
+      examples: ['uq --help', 'uq convert --from json --to yaml /demo.json', 'uq get stats /demo.json', 'uq get targets[1] /demo.json --raw', 'uq convert --from yaml --to toml /config.yaml'],
+      welcome: 'try: help   (demo files: /demo.json, /config.yaml)' },
+    { id: 'python-parser', wasm: 'python-parser', kind: 'app', name: 'python-parser', sub: 'Python 3 → AST',
+      tagline: 'Zero-copy Python 3 lexer and parser: every token and literal is a slice into the source buffer; AST nodes come from a chunked bump arena. Outputs JSON, S-expressions, tokens or stats.',
+      files: { '/demo.py': DEMO_PY },
+      examples: ['python-parser --stats /demo.py', 'python-parser --json /demo.py', 'python-parser --sexp /demo.py', 'python-parser --tokens /demo.py'],
+      welcome: 'try: help   (demo file: /demo.py)' },
+    { id: 'cplusdb', wasm: 'cplusdb', kind: 'app', name: 'cplusdb', sub: 'git-style record DB',
+      tagline: 'A single-file, append-only record database: content-addressed blobs, snapshots, branches, staging and diff. The file system persists between commands, so init → shell → log works across runs.',
+      examples: ['cplusdb /db.cdb init', 'cplusdb /db.cdb shell', 'cplusdb /db.cdb log'],
+      stdin: 'set hello world\ncommit first\nlog\n',
+      welcome: 'run "cplusdb /db.cdb init", then "cplusdb /db.cdb shell" (open stdin and type commands)' },
+    { id: 'mu', wasm: 'mu', kind: 'app', name: 'mu', sub: 'LLM chat CLI (mock)',
+      tagline: 'Thin OpenAI-compatible chat CLI. Socket and curl transports do not exist in the freestanding runtime, so use the offline --mock mode: it replays an embedded SSE stream through the real parser.',
+      examples: ['mu --help', 'mu --mock -p "hello wasm"', 'mu --mock -p "explain C+ in one line"'],
+      welcome: 'try: mu --mock -p "hello wasm"' },
+    { id: 'cpip', wasm: 'cpip', kind: 'app', name: 'cpip', sub: 'offline wheel installer',
+      tagline: 'Pip-like installer for Python wheels: zip extraction, RECORD SHA-256 verification and an installed manifest. Needs a wheel file to install, so the useful no-file probes are list / verify / help.',
+      examples: ['cpip --help', 'cpip list --target /site', 'cpip verify --target /site'],
+      welcome: 'try: help   (no wheels are preloaded; list and verify work on an empty target)' },
+    { id: 'crow-flock-sim', wasm: 'crow-flock-sim', kind: 'app', name: 'crow-flock-sim', sub: 'boids headless sim',
+      tagline: 'The crow-flock simulation without a window: run N frames and print a one-line JSON summary (avg speed, neighbour checks, arena bytes, state hashes), or run its self-test.',
+      examples: ['crow-flock-sim --selftest', 'crow-flock-sim --frames 600 --boids 2048', 'crow-flock-sim --frames 300 --boids 1024 --seed 7'],
+      welcome: 'try: crow-flock-sim --selftest' }
+  ];
+
+  var byId = {};
+  CATALOG.forEach(function (c) { byId[c.id] = c; });
+
+  var els = {
+    games: document.getElementById('games'), apps: document.getElementById('apps'),
+    title: document.getElementById('title'), kind: document.getElementById('kind'),
+    wasmfile: document.getElementById('wasmfile'), tagline: document.getElementById('tagline'),
+    body: document.getElementById('stage-body'), hud: document.getElementById('hud'),
+    keys: document.getElementById('keys'), examples: document.getElementById('examples')
+  };
+
+  function el(tag, cls, text) {
+    var n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text !== undefined) n.textContent = text;
+    return n;
+  }
+
+  CATALOG.forEach(function (c) {
+    var b = el('button', 'item');
+    b.type = 'button';
+    b.setAttribute('data-id', c.id);
+    b.appendChild(el('span', 'tag', c.kind === 'game' ? 'play' : 'run'));
+    b.appendChild(el('span', 'name', c.name));
+    b.appendChild(el('span', 'sub', c.sub));
+    b.addEventListener('click', function () { select(c.id); });
+    (c.kind === 'game' ? els.games : els.apps).appendChild(b);
+  });
+
+  function markActive(id) {
+    document.querySelectorAll('.item').forEach(function (b) {
+      b.classList.toggle('active', b.getAttribute('data-id') === id);
+    });
+  }
+
+  function renderGame(c) {
+    var wrap = el('div', 'canvas-wrap');
+    var canvas = el('canvas');
+    canvas.id = 'screen';
+    canvas.width = 960; canvas.height = 600;
+    canvas.tabIndex = 0;
+    wrap.appendChild(canvas);
+    els.body.appendChild(wrap);
+    var fpsEl = el('span'); fpsEl.innerHTML = 'fps <b>—</b>';
+    var framesEl = el('span'); framesEl.innerHTML = 'frames <b>0</b>';
+    var extraEl = el('span');
+    els.hud.appendChild(fpsEl); els.hud.appendChild(framesEl); els.hud.appendChild(extraEl);
+    window.CPGame.start(c.wasm, {
+      canvas: canvas,
+      onStats: function (s) {
+        fpsEl.innerHTML = 'fps <b>' + s.fps.toFixed(0) + '</b>';
+        framesEl.innerHTML = 'frames <b>' + s.frames + '</b>';
+        if (c.wasm === 'crow-flock') extraEl.innerHTML = 'boids <b>' + s.extra + '</b>';
+        else if (c.wasm === 'formula') extraEl.innerHTML = 'autopilot <b>' + (s.autopilot ? 'on' : 'off') + '</b>';
+        else if (c.wasm === 'marrow') extraEl.innerHTML = 'raycast <b>480×300 → 2×</b>';
+        else extraEl.innerHTML = 'framebuffer <b>960×600</b>';
+      }
+    }).catch(function (err) {
+      els.body.appendChild(el('div', 'note', 'failed to load ' + c.wasm + '.wasm: ' + err));
+    });
+    document.title = c.name + ' — C+ WASM showcase';
+  }
+
+  function renderApp(c) {
+    var spec = {
+      wasm: c.wasm,
+      files: c.files,
+      examples: c.examples,
+      help: (c.welcome ? c.welcome + '\n' : '') + 'commands:  ' + (c.examples || []).join('\n           ') + '\nbuilt-ins: help · ls · cat FILE · clear',
+      welcome: c.welcome
+    };
+    var handle = window.CPTerm.mount(els.body, spec);
+    if (c.stdin) {
+      var box = els.body.querySelector('.term-stdin-box');
+      if (box) { box.value = c.stdin; }
+    }
+    (c.examples || []).forEach(function (cmd) {
+      var b = el('button', '', cmd);
+      b.type = 'button';
+      b.addEventListener('click', function () { handle.run(cmd); handle.focus(); });
+      els.examples.appendChild(b);
+    });
+    document.title = c.name + ' — C+ WASM showcase';
+  }
+
+  function select(id) {
+    var c = byId[id] || CATALOG[0];
+    window.CPGame.stop();
+    markActive(c.id);
+    els.title.textContent = c.name;
+    els.kind.textContent = c.kind === 'game' ? 'canvas' : 'terminal';
+    els.kind.className = 'pill' + (c.kind === 'game' ? '' : ' app');
+    els.wasmfile.textContent = c.wasm + '.wasm';
+    els.tagline.textContent = c.tagline;
+    els.body.innerHTML = '';
+    els.hud.innerHTML = '';
+    els.keys.innerHTML = '';
+    els.examples.innerHTML = '';
+    (c.keys || []).forEach(function (k) {
+      var s = el('span', 'key');
+      s.appendChild(el('kbd', '', k[0]));
+      s.appendChild(document.createTextNode(k[1]));
+      els.keys.appendChild(s);
+    });
+    if (c.kind === 'game') renderGame(c); else renderApp(c);
+    if (history.replaceState) history.replaceState(null, '', '#' + c.id);
+  }
+
+  window.addEventListener('hashchange', function () {
+    var id = location.hash.replace('#', '');
+    if (byId[id]) select(id);
+  });
+
+  var initial = location.hash.replace('#', '');
+  select(byId[initial] ? initial : 'doom');
+})();
+</script>
+</body>
+</html>
