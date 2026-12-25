@@ -7,5 +7,5 @@ if ! command -v c+ >/dev/null 2>&1; then
 fi
 command -v c+ >/dev/null 2>&1 || { echo "error: c+ compiler not found (see README: toolchain)" >&2; exit 1; }
 mkdir -p bin
-c+ build src/stillroom.cp --release -o bin/stillroom
+c+ build src/stillroom.cp --release --sanitize=none -o bin/stillroom
 echo "built bin/stillroom"

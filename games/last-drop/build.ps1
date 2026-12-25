@@ -14,5 +14,5 @@ if (-not (Test-Path "$dir\build\miniaudio.obj")) {
     if (-not $clang) { throw "clang not found: needed once to compile miniaudio_impl.c." }
     & $clang -c "$env:MINIAUDIO_DIR\miniaudio_impl.c" -O2 -I"$env:MINIAUDIO_DIR" -o "$dir\build\miniaudio.obj"
 }
-& $cplus build "$dir\src\main.cp" --release --no-werror -I"$env:SDL3_DIR\include" -I"$env:MINIAUDIO_DIR" -o "$dir\bin\last-drop.exe" -- "$dir\build\miniaudio.obj" "$env:SDL3_DIR\lib\x64\SDL3.lib"
+& $cplus build "$dir\src\main.cp" --release --sanitize=none --no-werror -I"$env:SDL3_DIR\include" -I"$env:MINIAUDIO_DIR" -o "$dir\bin\last-drop.exe" -- "$dir\build\miniaudio.obj" "$env:SDL3_DIR\lib\x64\SDL3.lib"
 Write-Host "built $dir\bin\last-drop.exe"

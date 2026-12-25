@@ -30,7 +30,7 @@ MIN_OS=${MACOSX_DEPLOYMENT_TARGET:-13.0}
 mkdir -p "$HERE/bin" "$HERE/obj" "$HERE/dist"
 "$CC" -c -fobjc-arc -O2 -mmacosx-version-min="$MIN_OS" -Wall -Wextra -Wno-deprecated-declarations \
     "$HERE/src/shim.m" -o "$HERE/obj/shim.o"
-"$CPLUS" build "$HERE/src/main.cp" --release -o "$HERE/bin/macos-computer-use" -- \
+"$CPLUS" build "$HERE/src/main.cp" --release --sanitize=none -o "$HERE/bin/macos-computer-use" -- \
     "$HERE/obj/shim.o" -framework ApplicationServices -framework CoreGraphics \
     -framework Foundation -framework AppKit -framework UniformTypeIdentifiers
 

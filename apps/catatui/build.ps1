@@ -20,6 +20,6 @@ if (-not (Get-Command $CPlus -ErrorAction SilentlyContinue)) {
 }
 
 New-Item -ItemType Directory -Force -Path bin | Out-Null
-& $CPlus build src/catatui.cp --release -o bin/catatui.exe
+& $CPlus build src/catatui.cp --release --sanitize=none -o bin/catatui.exe
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Write-Host "built bin/catatui.exe"

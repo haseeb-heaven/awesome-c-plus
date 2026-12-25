@@ -8,5 +8,5 @@ if [ -z "${CPLUS:-}" ]; then
     else echo "error: c+ not found (set CPLUS=/path/to/c+)" >&2; exit 1; fi
 fi
 mkdir -p "$HERE/../../bin"
-"$CPLUS" build "$HERE/slugify.cp" --release -o "$HERE/../../bin/slugify-port"
+"$CPLUS" build "$HERE/slugify.cp" --release --sanitize=none -o "$HERE/../../bin/slugify-port"
 echo "built $HERE/../../bin/slugify-port"

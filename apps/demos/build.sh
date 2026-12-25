@@ -67,7 +67,7 @@ for name in "${DEMOS[@]}"; do
   fi
   log="$PROJECT_DIR/bin/$name.build.log"
   printf '==> building %-22s ' "$name"
-  if "$CPLUS" build "$src" "$MODE" -o "$PROJECT_DIR/bin/$name" >"$log" 2>&1; then
+  if "$CPLUS" build "$src" "$MODE" --sanitize=none -o "$PROJECT_DIR/bin/$name" >"$log" 2>&1; then
     printf 'ok\n'
     built+=("$name")
   else

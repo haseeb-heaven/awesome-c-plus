@@ -20,6 +20,6 @@ if (-not (Get-Command $CPlus -ErrorAction SilentlyContinue)) {
 }
 
 New-Item -ItemType Directory -Force -Path bin | Out-Null
-& $CPlus build src/cpip.cp --release -o bin/cpip.exe
+& $CPlus build src/cpip.cp --release --sanitize=none -o bin/cpip.exe
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Write-Host "built bin/cpip.exe"

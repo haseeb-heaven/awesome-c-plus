@@ -16,7 +16,7 @@ if [ -z "$CPLUS" ]; then
 fi
 
 mkdir -p bin
-"$CPLUS" build src/uq.cp --release -o bin/uq
+"$CPLUS" build src/uq.cp --release --sanitize=none -o bin/uq
 echo "built bin/uq"
 
 mkdir -p dist
