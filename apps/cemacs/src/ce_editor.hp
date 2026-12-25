@@ -1,0 +1,958 @@
+/* ce_editor.hp — buffers, undo, windows and the shared editor state. */
+#ifndef CE_EDITOR_HP
+#define CE_EDITOR_HP
+
+#include "ce_base.hp"
+
+typedef struct UndoOp {
+    int pos;
+    int len;
+    bool is_ins;
+    char *text;
+} UndoOp;
+
+typedef struct UndoGroup {
+    UndoOp *ops;
+    int n;
+    int cap;
+    int point_before;
+    int mark_before;
+    bool mark_active_before;
+    int point_after;
+} UndoGroup;
+
+typedef struct DiredEntry {
+    char *name;
+    bool is_dir;
+    long size;
+    long mtime;
+    bool marked;
+} DiredEntry;
+
+typedef struct Buffer {
+    char name[512];
+    char path[2048];
+    char *text;
+    size_t len;
+    size_t cap;
+    int saved_point;
+    UndoGroup *undo;
+    int nundo;
+    int undo_cap;
+    int undo_pos;
+    bool modified;
+    bool readonly;
+    char mode[32];
+    bool is_dired;
+    char dired_dir[2048];
+    DiredEntry *entries;
+    int nentries;
+    struct Buffer *next;
+} Buffer;
+
+typedef struct Window {
+    Buffer *buf;
+    int point;
+    int mark;
+    bool mark_active;
+    int top_line;
+    int left_col;
+} Window;
+
+typedef struct WinNode {
+    bool leaf;
+    struct WinNode *a;
+    struct WinNode *b;
+    bool side_by_side;
+    int x, y, w, h;
+    Window *win;
+} WinNode;
+
+typedef enum {
+    MINI_NONE = 0,
+    MINI_OPEN_FILE,
+    MINI_WRITE_FILE,
+    MINI_SWITCH_BUFFER,
+    MINI_KILL_BUFFER,
+    MINI_MX,
+    MINI_ISEARCH_FWD,
+    MINI_ISEARCH_BWD,
+    MINI_QR_FROM,
+    MINI_QR_TO,
+    MINI_QR_ASK,
+    MINI_REPLACE_FROM,
+    MINI_REPLACE_TO,
+    MINI_DIRED_OPEN,
+    MINI_GOTO_LINE,
+    MINI_SHELL_CMD,
+    MINI_EVAL,
+    MINI_DIRED_CONFIRM_DELETE,
+    MINI_DIRED_RENAME,
+    MINI_DIRED_MKDIR,
+    MINI_DESCRIBE_KEY,
+    MINI_DESCRIBE_CMD,
+    MINI_DESCRIBE_VAR,
+    MINI_LOAD_FILE,
+    MINI_INSERT_FILE
+} MiniKind;
+
+typedef struct {
+    MiniKind kind;
+    MiniKind chain;
+    char chain1[1024];
+    char input[1024];
+    int ilen;
+    int icur;
+    char prompt[192];
+    int search_origin;
+    int search_origin_mark;
+    bool search_origin_mark_active;
+    char qr_from[256];
+    char qr_to[256];
+    int qr_pos;
+    int qr_count;
+    bool qr_active;
+    int describe_slot; /* pending key chord for describe-key */
+} MiniState;
+
+typedef struct {
+    char seq[48];
+    char cmd[64];
+} KeyBind;
+
+typedef struct {
+    char name[32];
+    KeyBind *binds;
+    int n;
+    int cap;
+} Keymap;
+
+typedef struct {
+    char name[64];
+    char doc[256];
+    bool user;      /* defined from the init language */
+    int src_id;     /* index of the stored lambda source for user commands */
+    int fn_id;      /* index into the builtin dispatch table */
+} Cmd;
+
+typedef struct Screen Screen;
+
+typedef struct Editor {
+    Buffer *bufs;
+    Buffer *last_buf;
+    WinNode *root;
+    WinNode *active;
+    MiniState mini;
+    Keymap global;
+    Keymap mode_maps[12];
+    int nmode_maps;
+    Keymap minor_maps[8];
+    int nminor_maps;
+    char pending[96];
+    bool group_open;
+    UndoGroup group;
+    bool quit;
+    int exit_code;
+    char echo[512];
+    bool echo_error;
+    int screen_w;
+    int screen_h;
+    bool interactive;
+    bool script_mode;
+    bool no_init;
+    char init_path[1024];
+    int tab_width;
+    int indent_width;
+    int fill_column;
+    bool line_numbers;
+    bool column_numbers;
+    bool syntax_highlight;
+    bool auto_fill;
+    bool backup_files;
+    bool whitespace_mode;
+    bool overwrite_mode;
+    char kill_ring[16][2048];
+    int kill_lens[16];
+    int nkill;
+    int kill_idx;
+    Cmd *cmds;
+    int ncmds;
+    int cmdcap;
+    long keys_processed;
+    long frames;
+    Screen *screen;
+    int cursor_row;
+    int cursor_col;
+    bool cursor_visible;
+    int hl_pos;
+    int hl_len;
+} Editor;
+
+/* Defined in ce_lisp.hp; called from buffer open/save and the command loop. */
+static void ce_run_hook(Editor *ed, int which);
+
+enum {
+    CE_HOOK_BEFORE_SAVE = 0,
+    CE_HOOK_AFTER_SAVE = 1,
+    CE_HOOK_ON_OPEN = 2,
+    CE_HOOK_NHOOKS = 3
+};
+
+/* ---- buffer text primitives ---------------------------------------------- */
+
+static void buf_reserve(Buffer *b, size_t need) {
+    if (b->cap > need) return;
+    size_t nc = b->cap ? b->cap : 256;
+    while (nc <= need) nc *= 2;
+    b->text = (char *)xrealloc(b->text, nc);
+    b->cap = nc;
+}
+
+static void buf_insert_raw(Buffer *b, int pos, const char *s, size_t n) {
+    if (pos < 0) pos = 0;
+    if ((size_t)pos > b->len) pos = (int)b->len;
+    buf_reserve(b, b->len + n);
+    memmove(b->text + pos + n, b->text + pos, b->len - (size_t)pos);
+    if (n) memcpy(b->text + pos, s, n);
+    b->len += n;
+    b->text[b->len] = 0;
+}
+
+static void buf_delete_raw(Buffer *b, int pos, size_t n) {
+    if (n == 0) return;
+    if (pos < 0) pos = 0;
+    if ((size_t)pos >= b->len) return;
+    if ((size_t)pos + n > b->len) n = b->len - (size_t)pos;
+    memmove(b->text + pos, b->text + pos + n, b->len - (size_t)pos - n);
+    b->len -= n;
+    b->text[b->len] = 0;
+}
+
+/* ---- undo ---------------------------------------------------------------- */
+
+static void group_reset(UndoGroup *g) {
+    for (int i = 0; i < g->n; i++) free(g->ops[i].text);
+    g->n = 0;
+}
+
+static void group_free(UndoGroup *g) {
+    group_reset(g);
+    free(g->ops);
+    g->ops = NULL;
+    g->cap = 0;
+}
+
+static void group_push(UndoGroup *g, int pos, int len, bool is_ins, const char *text, size_t tlen) {
+    if (g->n == g->cap) {
+        g->cap = g->cap ? g->cap * 2 : 16;
+        g->ops = (UndoOp *)xrealloc(g->ops, (size_t)g->cap * sizeof(UndoOp));
+    }
+    UndoOp *op = &g->ops[g->n++];
+    op->pos = pos;
+    op->len = len;
+    op->is_ins = is_ins;
+    op->text = NULL;
+    if (text) op->text = xstrndup(text, tlen);
+}
+
+static void editor_structs_forward(Editor *ed);
+
+static void edit_begin(Editor *ed) {
+    if (ed->group_open) return;
+    if (!ed->active || !ed->active->win) return;
+    group_reset(&ed->group);
+    Window *w = ed->active->win;
+    ed->group.point_before = w->point;
+    ed->group.mark_before = w->mark;
+    ed->group.mark_active_before = w->mark_active;
+    ed->group.point_after = w->point;
+    ed->group_open = true;
+}
+
+static void buf_undo_push(Editor *ed, Buffer *b) {
+    UndoGroup *g = &ed->group;
+    if (!ed->group_open || g->n == 0) {
+        group_reset(g);
+        ed->group_open = false;
+        return;
+    }
+    Window *w = ed->active->win;
+    g->point_after = w->point;
+    /* A new edit discards the redo tail. */
+    for (int i = b->undo_pos; i < b->nundo; i++) group_free(&b->undo[i]);
+    b->nundo = b->undo_pos;
+    if (b->nundo == b->undo_cap) {
+        b->undo_cap = b->undo_cap ? b->undo_cap * 2 : 16;
+        b->undo = (UndoGroup *)xrealloc(b->undo, (size_t)b->undo_cap * sizeof(UndoGroup));
+    }
+    b->undo[b->nundo] = *g;
+    b->nundo++;
+    b->undo_pos = b->nundo;
+    g->ops = NULL;
+    g->n = 0;
+    g->cap = 0;
+    ed->group_open = false;
+}
+
+static void edit_end(Editor *ed, Buffer *b) {
+    if (!ed->group_open) return;
+    buf_undo_push(ed, b);
+}
+
+static void edit_insert(Editor *ed, Buffer *b, int pos, const char *s, size_t n) {
+    if (n == 0) return;
+    edit_begin(ed);
+    group_push(&ed->group, pos, (int)n, true, s, n);
+    buf_insert_raw(b, pos, s, n);
+    b->modified = true;
+}
+
+static void edit_delete(Editor *ed, Buffer *b, int pos, size_t n) {
+    if (n == 0) return;
+    if ((size_t)pos >= b->len) return;
+    if ((size_t)pos + n > b->len) n = b->len - (size_t)pos;
+    edit_begin(ed);
+    group_push(&ed->group, pos, (int)n, false, b->text + pos, n);
+    buf_delete_raw(b, pos, n);
+    b->modified = true;
+}
+
+static void group_apply(Buffer *b, UndoGroup *g, bool inverse) {
+    if (inverse) {
+        for (int i = g->n - 1; i >= 0; i--) {
+            UndoOp *op = &g->ops[i];
+            if (op->is_ins) buf_delete_raw(b, op->pos, (size_t)op->len);
+            else buf_insert_raw(b, op->pos, op->text, (size_t)op->len);
+        }
+    } else {
+        for (int i = 0; i < g->n; i++) {
+            UndoOp *op = &g->ops[i];
+            if (op->is_ins) buf_insert_raw(b, op->pos, op->text, (size_t)op->len);
+            else buf_delete_raw(b, op->pos, (size_t)op->len);
+        }
+    }
+}
+
+static void buf_undo(Editor *ed, Buffer *b) {
+    if (!ed->active || !ed->active->win) return;
+    if (b->undo_pos <= 0) {
+        snprintf(ed->echo, sizeof ed->echo, "No further undo information");
+        ed->echo_error = false;
+        return;
+    }
+    UndoGroup *g = &b->undo[b->undo_pos - 1];
+    group_apply(b, g, true);
+    b->undo_pos--;
+    Window *w = ed->active->win;
+    w->point = g->point_before;
+    if (w->point > (int)b->len) w->point = (int)b->len;
+    w->mark = g->mark_before;
+    w->mark_active = g->mark_active_before;
+    snprintf(ed->echo, sizeof ed->echo, "Undo");
+    ed->echo_error = false;
+}
+
+static void buf_redo(Editor *ed, Buffer *b) {
+    if (!ed->active || !ed->active->win) return;
+    if (b->undo_pos >= b->nundo) {
+        snprintf(ed->echo, sizeof ed->echo, "No redo information");
+        ed->echo_error = false;
+        return;
+    }
+    UndoGroup *g = &b->undo[b->undo_pos];
+    group_apply(b, g, false);
+    b->undo_pos++;
+    Window *w = ed->active->win;
+    w->point = g->point_after;
+    if (w->point > (int)b->len) w->point = (int)b->len;
+    snprintf(ed->echo, sizeof ed->echo, "Redo");
+    ed->echo_error = false;
+}
+
+/* ---- line helpers -------------------------------------------------------- */
+
+static int line_start_of(const Buffer *b, int pos) {
+    if (pos < 0) pos = 0;
+    if ((size_t)pos > b->len) pos = (int)b->len;
+    int i = pos;
+    while (i > 0 && b->text[i - 1] != '\n') i--;
+    return i;
+}
+
+static int line_end_of(const Buffer *b, int pos) {
+    if (pos < 0) pos = 0;
+    if ((size_t)pos > b->len) pos = (int)b->len;
+    int i = pos;
+    while ((size_t)i < b->len && b->text[i] != '\n') i++;
+    return i;
+}
+
+static int line_number_of(const Buffer *b, int pos) {
+    if (pos < 0) pos = 0;
+    if ((size_t)pos > b->len) pos = (int)b->len;
+    int n = 0;
+    for (int i = 0; i < pos; i++)
+        if (b->text[i] == '\n') n++;
+    return n;
+}
+
+static int line_count_of(const Buffer *b) {
+    int n = 1;
+    for (size_t i = 0; i < b->len; i++)
+        if (b->text[i] == '\n') n++;
+    return n;
+}
+
+static int line_begin_pos(const Buffer *b, int lineno) {
+    int n = 0;
+    if (lineno <= 0) return 0;
+    for (size_t i = 0; i < b->len; i++) {
+        if (b->text[i] == '\n') {
+            n++;
+            if (n == lineno) return (int)i + 1;
+        }
+    }
+    return (int)b->len;
+}
+
+/* ---- search -------------------------------------------------------------- */
+
+static int buf_find_from(const Buffer *b, const char *needle, size_t nlen, int from, bool wrap) {
+    if (nlen == 0) return -1;
+    if (from < 0) from = 0;
+    if ((size_t)from > b->len) from = (int)b->len;
+    if (nlen > b->len) return -1;
+    int last = (int)(b->len - nlen);
+    for (int i = from; i <= last; i++) {
+        if (b->text[i] == needle[0] && memcmp(b->text + i, needle, nlen) == 0) return i;
+    }
+    if (wrap) {
+        for (int i = 0; i < from && i <= last; i++) {
+            if (b->text[i] == needle[0] && memcmp(b->text + i, needle, nlen) == 0) return i;
+        }
+    }
+    return -1;
+}
+
+static int buf_find_back(const Buffer *b, const char *needle, size_t nlen, int from, bool wrap) {
+    if (nlen == 0) return -1;
+    if ((size_t)from > b->len) from = (int)b->len;
+    if (nlen > b->len) return -1;
+    int last = (int)(b->len - nlen);
+    int start = from - 1;
+    if (start > last) start = last;
+    for (int i = start; i >= 0; i--) {
+        if (b->text[i] == needle[0] && memcmp(b->text + i, needle, nlen) == 0) return i;
+    }
+    if (wrap) {
+        for (int i = last; i >= 0 && i > start; i--) {
+            if (b->text[i] == needle[0] && memcmp(b->text + i, needle, nlen) == 0) return i;
+        }
+    }
+    return -1;
+}
+
+/* ---- modes --------------------------------------------------------------- */
+
+static const char *mode_from_path(const char *path) {
+    const char *dot = strrchr(path, '.');
+    if (!dot) return "fundamental";
+    if (strcasecmp(dot, ".cp") == 0 || strcasecmp(dot, ".hp") == 0 ||
+        strcasecmp(dot, ".c") == 0 || strcasecmp(dot, ".h") == 0 ||
+        strcasecmp(dot, ".cpp") == 0 || strcasecmp(dot, ".hpp") == 0)
+        return "cplus";
+    if (strcasecmp(dot, ".py") == 0) return "python";
+    if (strcasecmp(dot, ".json") == 0) return "json";
+    if (strcasecmp(dot, ".md") == 0 || strcasecmp(dot, ".markdown") == 0) return "markdown";
+    if (strcasecmp(dot, ".txt") == 0 || strcasecmp(dot, ".text") == 0) return "text";
+    if (strcasecmp(dot, ".sh") == 0 || strcasecmp(dot, ".bash") == 0) return "shell";
+    return "fundamental";
+}
+
+static const char *mode_display_name(const char *mode) {
+    if (strcmp(mode, "cplus") == 0) return "C+";
+    if (strcmp(mode, "python") == 0) return "Python";
+    if (strcmp(mode, "json") == 0) return "JSON";
+    if (strcmp(mode, "markdown") == 0) return "Markdown";
+    if (strcmp(mode, "text") == 0) return "Text";
+    if (strcmp(mode, "dired") == 0) return "Dired";
+    if (strcmp(mode, "shell") == 0) return "Shell";
+    if (strcmp(mode, "help") == 0) return "Help";
+    return "Fundamental";
+}
+
+/* ---- buffers ------------------------------------------------------------- */
+
+static void buf_set_name_from_path(Buffer *b, const char *path) {
+    const char *base = path_base(path);
+    snprintf(b->name, sizeof b->name, "%s", base[0] ? base : path);
+}
+
+static void buf_set_mode(Buffer *b, const char *mode) {
+    snprintf(b->mode, sizeof b->mode, "%s", mode);
+}
+
+/* Make `buf` the current window's buffer, remembering the old buffer's point. */
+static void ed_show_buffer(Editor *ed, Buffer *buf, int point) {
+    if (!ed->active || !ed->active->win || !buf) return;
+    Window *w = ed->active->win;
+    if (w->buf) w->buf->saved_point = w->point;
+    w->buf = buf;
+    w->point = point >= 0 ? point : buf->saved_point;
+    if ((size_t)w->point > buf->len) w->point = (int)buf->len;
+    w->mark_active = false;
+    w->top_line = line_number_of(buf, w->point);
+    w->left_col = 0;
+}
+
+static Buffer *buf_new(Editor *ed, const char *name) {
+    Buffer *b = (Buffer *)xmalloc(sizeof(Buffer));
+    memset(b, 0, sizeof *b);
+    snprintf(b->name, sizeof b->name, "%s", name);
+    snprintf(b->mode, sizeof b->mode, "fundamental");
+    b->next = ed->bufs;
+    ed->bufs = b;
+    ed->last_buf = b;
+    return b;
+}
+
+static void buf_free(Buffer *b) {
+    for (int i = 0; i < b->nundo; i++) group_free(&b->undo[i]);
+    free(b->undo);
+    for (int i = 0; i < b->nentries; i++) free(b->entries[i].name);
+    free(b->entries);
+    free(b->text);
+    free(b);
+}
+
+static Buffer *ed_find_buffer_path(Editor *ed, const char *path) {
+    for (Buffer *b = ed->bufs; b; b = b->next) {
+        if (b->path[0] && strcmp(b->path, path) == 0) return b;
+    }
+    return NULL;
+}
+
+static Buffer *ed_find_buffer_name(Editor *ed, const char *name) {
+    for (Buffer *b = ed->bufs; b; b = b->next) {
+        if (strcmp(b->name, name) == 0) return b;
+    }
+    return NULL;
+}
+
+/* ---- dired --------------------------------------------------------------- */
+
+static void dired_rebuild_text(Buffer *b) {
+    Str s;
+    str_init(&s);
+    for (int i = 0; i < b->nentries; i++) {
+        DiredEntry *e = &b->entries[i];
+        char date[32];
+        time_t t = (time_t)e->mtime;
+        struct tm tm;
+        if (localtime_r(&t, &tm)) strftime(date, sizeof date, "%Y-%m-%d %H:%M", &tm);
+        else snprintf(date, sizeof date, "(no date)");
+        char mark = e->marked ? '*' : ' ';
+        char kind = e->is_dir ? 'd' : '-';
+        str_addf(&s, "  %c%c  %8ld  %s  %s%s\n", mark, kind, e->size, date, e->name, e->is_dir ? "/" : "");
+    }
+    if (s.len == 0) str_add(&s, "  (empty directory)\n");
+    b->len = 0;
+    buf_reserve(b, s.len);
+    memcpy(b->text, s.data, s.len);
+    b->text[s.len] = 0;
+    b->len = s.len;
+    str_free(&s);
+}
+
+static int dired_cmp(const void *pa, const void *pb) {
+    const DiredEntry *a = (const DiredEntry *)pa;
+    const DiredEntry *c = (const DiredEntry *)pb;
+    return strcasecmp(a->name, c->name);
+}
+
+static void dired_read_dir(Buffer *b) {
+    DIR *d = opendir(b->dired_dir);
+    if (!d) return;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        char full[4096];
+        path_join(b->dired_dir, de->d_name, full, sizeof full);
+        struct stat st;
+        if (stat(full, &st) != 0) continue;
+        b->entries = (DiredEntry *)xrealloc(b->entries, (size_t)(b->nentries + 1) * sizeof(DiredEntry));
+        DiredEntry *e = &b->entries[b->nentries++];
+        e->name = xstrdup(de->d_name);
+        e->is_dir = S_ISDIR(st.st_mode);
+        e->size = e->is_dir ? 0 : (long)st.st_size;
+        e->mtime = (long)st.st_mtime;
+        e->marked = false;
+    }
+    closedir(d);
+    qsort(b->entries, (size_t)b->nentries, sizeof(DiredEntry), dired_cmp);
+}
+
+static void dired_refresh(Buffer *b) {
+    /* Remember marks by name so a refresh keeps the user's selection. */
+    for (int i = 0; i < b->nentries; i++) free(b->entries[i].name);
+    free(b->entries);
+    b->entries = NULL;
+    b->nentries = 0;
+    dired_read_dir(b);
+    dired_rebuild_text(b);
+}
+
+/* Returns the entry index shown on 0-based line `lineno`, or -1. */
+static int dired_entry_on_line(const Buffer *b, int lineno) {
+    if (!b->is_dired) return -1;
+    if (lineno < 0 || lineno >= b->nentries) return -1;
+    return lineno;
+}
+
+/* ---- editor messages ----------------------------------------------------- */
+
+static void ed_message(Editor *ed, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(ed->echo, sizeof ed->echo, fmt, ap);
+    va_end(ap);
+    ed->echo_error = false;
+}
+
+static void ed_error(Editor *ed, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(ed->echo, sizeof ed->echo, fmt, ap);
+    va_end(ap);
+    ed->echo_error = true;
+}
+
+/* ---- kill ring ----------------------------------------------------------- */
+
+static void kill_push(Editor *ed, const char *s, size_t n) {
+    if (n == 0) return;
+    if (n > 2047) n = 2047;
+    ed->kill_idx = ed->nkill % 16;
+    memcpy(ed->kill_ring[ed->kill_idx], s, n);
+    ed->kill_ring[ed->kill_idx][n] = 0;
+    ed->kill_lens[ed->kill_idx] = (int)n;
+    ed->nkill++;
+}
+
+static const char *kill_last(Editor *ed, int *out_len) {
+    if (ed->nkill == 0) return NULL;
+    int idx = ed->kill_idx;
+    if (out_len) *out_len = ed->kill_lens[idx];
+    return ed->kill_ring[idx];
+}
+
+/* ---- windows ------------------------------------------------------------- */
+
+static WinNode *win_make_node(Buffer *b) {
+    WinNode *n = (WinNode *)xmalloc(sizeof(WinNode));
+    memset(n, 0, sizeof *n);
+    n->leaf = true;
+    Window *w = (Window *)xmalloc(sizeof(Window));
+    memset(w, 0, sizeof *w);
+    w->buf = b;
+    w->point = b ? b->saved_point : 0;
+    n->win = w;
+    return n;
+}
+
+static void win_free_node(WinNode *n) {
+    if (!n) return;
+    if (n->leaf) free(n->win);
+    else {
+        win_free_node(n->a);
+        win_free_node(n->b);
+    }
+    free(n);
+}
+
+static void win_count_leaves(WinNode *n, int *count) {
+    if (!n) return;
+    if (n->leaf) {
+        (*count)++;
+        return;
+    }
+    win_count_leaves(n->a, count);
+    win_count_leaves(n->b, count);
+}
+
+static void win_layout(WinNode *n, int x, int y, int w, int h) {
+    if (!n) return;
+    n->x = x;
+    n->y = y;
+    n->w = w;
+    n->h = h;
+    if (n->leaf) return;
+    if (n->side_by_side) {
+        int aw = w / 2;
+        int bw = w - aw - 1;
+        if (bw < 4) {
+            aw = w;
+            bw = 0;
+        }
+        win_layout(n->a, x, y, aw, h);
+        win_layout(n->b, x + aw + 1, y, bw, h);
+    } else {
+        int ah = h / 2;
+        int bh = h - ah - 1;
+        if (bh < 2) {
+            ah = h;
+            bh = 0;
+        }
+        win_layout(n->a, x, y, w, ah);
+        win_layout(n->b, x, y + ah + 1, w, bh);
+    }
+}
+
+static bool win_find_leaf(WinNode *n, Window *w) {
+    if (!n) return false;
+    if (n->leaf) return n->win == w;
+    return win_find_leaf(n->a, w) || win_find_leaf(n->b, w);
+}
+
+static void win_replace_node(WinNode *cur, WinNode *repl) {
+    /* Replace cur in-place with the contents of repl (used when deleting). */
+    *cur = *repl;
+    free(repl);
+}
+
+static bool win_reduce_delete(WinNode *n, WinNode *target) {
+    if (!n || n->leaf) return false;
+    if (n->a == target) {
+        WinNode *sib = n->b;
+        win_replace_node(n, sib);
+        return true;
+    }
+    if (n->b == target) {
+        WinNode *sib = n->a;
+        win_replace_node(n, sib);
+        return true;
+    }
+    return win_reduce_delete(n->a, target) || win_reduce_delete(n->b, target);
+}
+
+static void win_collect_leaves(WinNode *n, WinNode **arr, int *n_arr, int max) {
+    if (!n) return;
+    if (n->leaf) {
+        if (*n_arr < max) arr[(*n_arr)++] = n;
+        return;
+    }
+    win_collect_leaves(n->a, arr, n_arr, max);
+    win_collect_leaves(n->b, arr, n_arr, max);
+}
+
+static void win_equalize(WinNode *n) {
+    if (!n) return;
+    if (!n->leaf) {
+        n->side_by_side = !n->side_by_side;
+        win_equalize(n->a);
+        win_equalize(n->b);
+    }
+}
+
+/* ---- buffer open / save -------------------------------------------------- */
+
+static void buf_set_mode(Buffer *b, const char *mode);
+
+static Buffer *dired_open_buffer(Editor *ed, const char *dir_in) {
+    char dir[2048];
+    char expanded[2048];
+    path_expand(dir_in, expanded, sizeof expanded);
+    path_normalize(expanded, dir, sizeof dir);
+    for (Buffer *eb = ed->bufs; eb; eb = eb->next) {
+        if (eb->is_dired && strcmp(eb->dired_dir, dir) == 0) {
+            dired_refresh(eb);
+            return eb;
+        }
+    }
+    Buffer *b = buf_new(ed, "*dired*");
+    b->is_dired = true;
+    snprintf(b->dired_dir, sizeof b->dired_dir, "%s", dir);
+    buf_set_mode(b, "dired");
+    dired_refresh(b);
+    return b;
+}
+
+static Buffer *buf_open_path(Editor *ed, const char *path_in, char *err, size_t errsz, bool *was_dir) {
+    char expanded[2048], path[2048];
+    path_expand(path_in, expanded, sizeof expanded);
+    path_normalize(expanded, path, sizeof path);
+    if (was_dir) *was_dir = false;
+    if (path_is_dir(path)) {
+        if (was_dir) *was_dir = true;
+        return dired_open_buffer(ed, path);
+    }
+    Buffer *existing = ed_find_buffer_path(ed, path);
+    if (existing) return existing;
+    char *data = NULL;
+    size_t len = 0;
+    bool is_dir = false;
+    int rc = file_read_all(path, &data, &len, &is_dir);
+    if (rc == -2) {
+        if (was_dir) *was_dir = true;
+        return dired_open_buffer(ed, path);
+    }
+    if (rc < 0) {
+        struct stat st;
+        if (stat(path, &st) == 0 && access(path, R_OK) != 0) {
+            snprintf(err, errsz, "File %s is not readable", path);
+            return NULL;
+        }
+        data = xstrdup("");
+        len = 0;
+    }
+    Buffer *b = buf_new(ed, path_base(path));
+    snprintf(b->path, sizeof b->path, "%s", path);
+    buf_set_name_from_path(b, path);
+    buf_reserve(b, len);
+    if (len) memcpy(b->text, data, len);
+    b->text[len] = 0;
+    b->len = len;
+    free(data);
+    buf_set_mode(b, mode_from_path(path));
+    return b;
+}
+
+static bool buf_save_to(Editor *ed, Buffer *b, const char *path_in, char *err, size_t errsz) {
+    char expanded[2048], path[2048];
+    if (path_in && path_in[0]) {
+        path_expand(path_in, expanded, sizeof expanded);
+        path_normalize(expanded, path, sizeof path);
+        snprintf(b->path, sizeof b->path, "%s", path);
+        buf_set_name_from_path(b, path);
+    } else {
+        snprintf(path, sizeof path, "%s", b->path);
+    }
+    if (path[0] == 0) {
+        snprintf(err, errsz, "Buffer %s has no file name", b->name);
+        return false;
+    }
+    if (file_exists(path)) {
+        Buffer *other = ed_find_buffer_path(ed, path);
+        if (other && other != b) {
+            snprintf(err, errsz, "File %s is already visited by buffer %s", path, other->name);
+            return false;
+        }
+    }
+    ce_run_hook(ed, CE_HOOK_BEFORE_SAVE);
+    if (ed->backup_files && file_exists(path)) {
+        char *old = NULL;
+        size_t old_len = 0;
+        if (file_read_all(path, &old, &old_len, NULL) == 0) {
+            char bak[2200];
+            snprintf(bak, sizeof bak, "%s~", path);
+            file_write_all(bak, old, old_len);
+            free(old);
+        }
+    }
+    if (file_write_all(path, b->text ? b->text : "", b->len) != 0) {
+        snprintf(err, errsz, "Could not write %s: %s", path, strerror(errno));
+        return false;
+    }
+    b->modified = false;
+    ce_run_hook(ed, CE_HOOK_AFTER_SAVE);
+    return true;
+}
+
+/* ---- keymaps ------------------------------------------------------------- */
+
+static void keymap_init(Keymap *k, const char *name) {
+    memset(k, 0, sizeof *k);
+    snprintf(k->name, sizeof k->name, "%s", name);
+}
+
+/* Collapse whitespace in a key sequence so "C-x   C-s" becomes "C-x C-s". */
+static void key_seq_normalize(const char *in, char *out, size_t outsz) {
+    size_t o = 0;
+    bool pending_space = false;
+    for (size_t i = 0; in[i] && o + 2 < outsz; i++) {
+        unsigned char c = (unsigned char)in[i];
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+            pending_space = o > 0;
+            continue;
+        }
+        if (pending_space && o + 1 < outsz) {
+            out[o++] = ' ';
+            pending_space = false;
+        }
+        out[o++] = (char)c;
+    }
+    out[o] = 0;
+}
+
+static void keymap_add(Keymap *k, const char *seq, const char *cmd) {
+    char norm[48];
+    key_seq_normalize(seq, norm, sizeof norm);
+    if (norm[0] == 0) return;
+    for (int i = 0; i < k->n; i++) {
+        if (strcmp(k->binds[i].seq, norm) == 0) {
+            snprintf(k->binds[i].cmd, sizeof k->binds[i].cmd, "%s", cmd);
+            return;
+        }
+    }
+    if (k->n == k->cap) {
+        k->cap = k->cap ? k->cap * 2 : 64;
+        k->binds = (KeyBind *)xrealloc(k->binds, (size_t)k->cap * sizeof(KeyBind));
+    }
+    snprintf(k->binds[k->n].seq, sizeof k->binds[k->n].seq, "%s", norm);
+    snprintf(k->binds[k->n].cmd, sizeof k->binds[k->n].cmd, "%s", cmd);
+    k->n++;
+}
+
+static const char *keymap_exact(const Keymap *k, const char *norm) {
+    for (int i = 0; i < k->n; i++) {
+        if (strcmp(k->binds[i].seq, norm) == 0) return k->binds[i].cmd;
+    }
+    return NULL;
+}
+
+static bool keymap_seq_starts(const char *seq, const char *prefix) {
+    size_t pl = strlen(prefix);
+    if (strncmp(seq, prefix, pl) != 0) return false;
+    return seq[pl] == ' ';
+}
+
+static bool keymap_has_prefix(const Keymap *k, const char *norm) {
+    for (int i = 0; i < k->n; i++) {
+        if (keymap_seq_starts(k->binds[i].seq, norm)) return true;
+    }
+    return false;
+}
+
+static Keymap *ed_mode_map(Editor *ed, const char *mode, bool create) {
+    for (int i = 0; i < ed->nmode_maps; i++) {
+        if (strcmp(ed->mode_maps[i].name, mode) == 0) return &ed->mode_maps[i];
+    }
+    if (!create || ed->nmode_maps >= 12) return NULL;
+    Keymap *k = &ed->mode_maps[ed->nmode_maps++];
+    keymap_init(k, mode);
+    return k;
+}
+
+/* ---- editor bootstrap ---------------------------------------------------- */
+
+static void ed_init(Editor *ed) {
+    memset(ed, 0, sizeof *ed);
+    ed->tab_width = 8;
+    ed->indent_width = 4;
+    ed->fill_column = 70;
+    ed->line_numbers = true;
+    ed->column_numbers = true;
+    ed->syntax_highlight = true;
+    ed->auto_fill = false;
+    ed->backup_files = false;
+    ed->whitespace_mode = false;
+    ed->screen_w = 80;
+    ed->screen_h = 24;
+    keymap_init(&ed->global, "global");
+    Buffer *scratch = buf_new(ed, "*scratch*");
+    buf_set_mode(scratch, "fundamental");
+    ed->root = win_make_node(scratch);
+    ed->active = ed->root;
+    ed->active->win->point = 0;
+}
+
+#endif
