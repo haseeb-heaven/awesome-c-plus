@@ -1,0 +1,399 @@
+/* game.hp — C+ Retro Maze 3D: GameBoy-green first-person maze.
+ *
+ * A software-rendered port of the C+ raylib demo (GGJ 2021 retro maze): one
+ * 32x32 maze, exit at (19,9), a stamina drain and a 300 s countdown. Screens:
+ * TITLE menu -> GAMEPLAY -> ENDING, plus CREDITS. Keys: W/S walk, A/D strafe,
+ * arrows turn, Enter selects, M toggles the minimap, R restarts the run.
+ * Sound events: 1 = step, 2 = menu move, 3 = select, 4 = found, 5 = lost.
+ */
+#ifndef RETRO_MAZE_GAME_HP
+#define RETRO_MAZE_GAME_HP
+#include <stdint.h>
+#include <stdio.h>
+#include <math.h>
+#include <string.h>
+#include "../../common/fb.hp"
+
+#define RETRO_W 640
+#define RETRO_H 480
+#define RETRO_MAPW 32
+#define RETRO_MAPH 32
+#define RETRO_EXIT_X 19
+#define RETRO_EXIT_Y 9
+#define RETRO_HUD_H 46
+
+#define RM_KEY_UP (1u << 0)
+#define RM_KEY_DOWN (1u << 1)
+#define RM_KEY_LEFT (1u << 2)
+#define RM_KEY_RIGHT (1u << 3)
+#define RM_KEY_W (1u << 4)
+#define RM_KEY_A (1u << 5)
+#define RM_KEY_S (1u << 6)
+#define RM_KEY_D (1u << 7)
+#define RM_KEY_SPACE (1u << 8)
+#define RM_KEY_R (1u << 12)
+#define RM_KEY_M (1u << 22)
+#define RM_KEY_ENTER (1u << 23)
+
+#define RM_SCREEN_TITLE 0
+#define RM_SCREEN_CREDITS 1
+#define RM_SCREEN_GAMEPLAY 2
+#define RM_SCREEN_ENDING 3
+
+class RetroMazeGame {
+    int screen;
+    int menu;
+    float player_x;
+    float player_z;
+    float angle;
+    float stamina;
+    float seconds_left;
+    int won;
+    int show_map;
+    int moved;
+    float stride;
+    float zbuf[RETRO_W];
+    void reset_run(void);
+    int wall_at(int x, int y);
+    int can_stand(float x, float z);
+    void draw_view(Framebuffer *fb);
+    void draw_hud(Framebuffer *fb);
+    void draw_title(Framebuffer *fb);
+    void draw_credits(Framebuffer *fb);
+    void draw_ending(Framebuffer *fb);
+
+public:
+    void reset(void);
+    void step(float dt, unsigned held, unsigned pressed, int *sound);
+    void render(Framebuffer *fb);
+    int get_screen(void) { return this->screen; }
+    int is_won(void) { return this->won; }
+};
+
+static const char RETRO_MAP[RETRO_MAPH][RETRO_MAPW + 1] = {
+    "11111111111111111111111111111111",
+    "10000000001000000010000000100001",
+    "10000000001000000010000000100001",
+    "10111111001001110010011110101101",
+    "10000001001001000010000010101001",
+    "10000001001001000010000010001001",
+    "11111101011101001111110010001001",
+    "10000001001001000000010011111001",
+    "10000001000001000000010010001001",
+    "10011111111111111100010010001001",
+    "10010001000000100100010010000001",
+    "10000001001000100111111111100011",
+    "10010000001000000000000000000001",
+    "11111111111111100000000000100001",
+    "10000000000000111110011100111001",
+    "10000000000000100000000100100001",
+    "10011111111100100001000100100001",
+    "10010000000100100111100100111111",
+    "10010000000100100001000100000001",
+    "10000011100100110001000000010001",
+    "10000010000100011111111110011111",
+    "11111110000100010000010000000001",
+    "10000010001110010000010000000001",
+    "10000010000010010010000001111001",
+    "10000010000010000010000001001001",
+    "10000011110010000011111111001001",
+    "10111010000010010000001000001001",
+    "10010010000010010001001000000001",
+    "10010010011110011101001001111001",
+    "10010000010000000001001001001001",
+    "10010000010000000001000001000001",
+    "11111111111111111111111111111111",
+};
+
+int RetroMazeGame::wall_at(int x, int y) {
+    if (x < 0 || x >= RETRO_MAPW || y < 0 || y >= RETRO_MAPH)
+        return 1;
+    return RETRO_MAP[y & (RETRO_MAPH - 1)][x & (RETRO_MAPW - 1)] == '1';
+}
+
+int RetroMazeGame::can_stand(float x, float z) {
+    if (this->wall_at((int)x, (int)z)) return 0;
+    if (this->wall_at((int)(x - 0.12f), (int)(z - 0.12f))) return 0;
+    if (this->wall_at((int)(x + 0.12f), (int)(z - 0.12f))) return 0;
+    if (this->wall_at((int)(x - 0.12f), (int)(z + 0.12f))) return 0;
+    if (this->wall_at((int)(x + 0.12f), (int)(z + 0.12f))) return 0;
+    return 1;
+}
+
+void RetroMazeGame::reset_run(void) {
+    this->player_x = 2.5f;
+    this->player_z = 23.5f;
+    this->angle = 0.0f;
+    this->stamina = 100.0f;
+    this->seconds_left = 300.0f;
+    this->won = 0;
+    this->moved = 0;
+    this->stride = 0.0f;
+}
+
+void RetroMazeGame::reset(void) {
+    this->screen = RM_SCREEN_TITLE;
+    this->menu = 0;
+    this->show_map = 1;
+    this->reset_run();
+}
+
+void RetroMazeGame::step(float dt, unsigned held, unsigned pressed, int *sound) {
+    if (dt > 0.1f) dt = 0.1f;
+    if (pressed & RM_KEY_M)
+        this->show_map = !this->show_map;
+    if (this->screen == RM_SCREEN_TITLE) {
+        if (pressed & (RM_KEY_UP | RM_KEY_W)) {
+            this->menu--;
+            if (this->menu < 0) this->menu = 0;
+            if (sound) *sound = 2;
+        }
+        if (pressed & (RM_KEY_DOWN | RM_KEY_S)) {
+            this->menu++;
+            if (this->menu > 2) this->menu = 2;
+            if (sound) *sound = 2;
+        }
+        if (pressed & (RM_KEY_SPACE | RM_KEY_ENTER | RM_KEY_R)) {
+            if (sound) *sound = 3;
+            if (this->menu == 0) {
+                this->reset_run();
+                this->screen = RM_SCREEN_GAMEPLAY;
+            } else if (this->menu == 1) {
+                this->screen = RM_SCREEN_CREDITS;
+            } else {
+                this->menu = 0;
+            }
+        }
+        return;
+    }
+    if (this->screen == RM_SCREEN_CREDITS) {
+        if (pressed & (RM_KEY_SPACE | RM_KEY_ENTER | RM_KEY_R)) {
+            this->screen = RM_SCREEN_TITLE;
+            if (sound) *sound = 3;
+        }
+        return;
+    }
+    if (this->screen == RM_SCREEN_ENDING) {
+        if (pressed & (RM_KEY_SPACE | RM_KEY_ENTER | RM_KEY_R)) {
+            this->screen = RM_SCREEN_TITLE;
+            this->menu = 0;
+            if (sound) *sound = 3;
+        }
+        return;
+    }
+    /* gameplay */
+    if (pressed & RM_KEY_R) {
+        this->reset_run();
+        return;
+    }
+    float turn = 0.0f;
+    if (held & RM_KEY_LEFT) turn -= 1.0f;
+    if (held & RM_KEY_RIGHT) turn += 1.0f;
+    this->angle += turn * 2.4f * dt;
+    float fwd = 0.0f, strafe = 0.0f;
+    if (held & (RM_KEY_UP | RM_KEY_W)) fwd += 1.0f;
+    if (held & (RM_KEY_DOWN | RM_KEY_S)) fwd -= 1.0f;
+    if (held & RM_KEY_D) strafe += 1.0f;
+    if (held & RM_KEY_A) strafe -= 1.0f;
+    this->moved = (fwd != 0.0f || strafe != 0.0f) ? 1 : 0;
+    if (this->moved) {
+        float step = 2.9f * dt;
+        float dirx = cosf(this->angle), dirz = sinf(this->angle);
+        float nx = this->player_x + dirx * fwd * step + (-dirz) * strafe * step;
+        float nz = this->player_z + dirz * fwd * step + dirx * strafe * step;
+        if (this->can_stand(nx, this->player_z)) this->player_x = nx;
+        if (this->can_stand(this->player_x, nz)) this->player_z = nz;
+        this->stride += step;
+        if (this->stride > 0.55f) {
+            this->stride = 0.0f;
+            if (sound) *sound = 1;
+        }
+        this->stamina -= 2.4f * dt;
+    }
+    this->seconds_left -= dt;
+    int cx = (int)(this->player_x + 0.5f);
+    int cy = (int)(this->player_z + 0.5f);
+    if (cx == RETRO_EXIT_X && cy == RETRO_EXIT_Y) {
+        this->screen = RM_SCREEN_ENDING;
+        this->won = 1;
+        if (sound) *sound = 4;
+        return;
+    }
+    if (this->seconds_left <= 0.0f || this->stamina < 0.0f) {
+        this->seconds_left = 0.0f;
+        this->stamina = 0.0f;
+        this->screen = RM_SCREEN_ENDING;
+        this->won = 0;
+        if (sound) *sound = 5;
+    }
+}
+
+void RetroMazeGame::draw_view(Framebuffer *fb) {
+    int w = RETRO_W, h = RETRO_H;
+    int y0 = RETRO_HUD_H, y1 = h;
+    int horizon = y0 + (y1 - y0) / 2;
+    for (int y = y0; y < y1; y++) {
+        for (int x = 0; x < w; x++) {
+            uint32_t c;
+            if (y < horizon) {
+                float t = (float)(y - y0) / (float)(horizon - y0 + 1);
+                c = mixc(rgb(110, 150, 27), rgb(48, 98, 48), t);
+            } else {
+                float t = (float)(y - horizon) / (float)(y1 - horizon + 1);
+                c = mixc(rgb(48, 98, 48), rgb(15, 56, 15), t);
+            }
+            fb->px[(size_t)y * (size_t)w + (size_t)x] = c;
+        }
+    }
+    float dirx = cosf(this->angle), dirz = sinf(this->angle);
+    float planex = -dirz * 0.66f, planez = dirx * 0.66f;
+    int view_h = y1 - y0;
+    for (int x = 0; x < w; x++) {
+        float camx = 2.0f * (float)x / (float)w - 1.0f;
+        float rdx = dirx + planex * camx;
+        float rdz = dirz + planez * camx;
+        int mapx = (int)this->player_x;
+        int mapy = (int)this->player_z;
+        float ddx = rdx == 0.0f ? 1e30f : fabsf(1.0f / rdx);
+        float ddz = rdz == 0.0f ? 1e30f : fabsf(1.0f / rdz);
+        int stepx, stepy;
+        float sidex, sidez;
+        if (rdx < 0.0f) { stepx = -1; sidex = (this->player_x - (float)mapx) * ddx; }
+        else { stepx = 1; sidex = ((float)(mapx + 1) - this->player_x) * ddx; }
+        if (rdz < 0.0f) { stepy = -1; sidez = (this->player_z - (float)mapy) * ddz; }
+        else { stepy = 1; sidez = ((float)(mapy + 1) - this->player_z) * ddz; }
+        int side = 0, hit = 0;
+        for (int guard = 0; guard < 96 && !hit; guard++) {
+            if (sidex < sidez) { sidex += ddx; mapx += stepx; side = 0; }
+            else { sidez += ddz; mapy += stepy; side = 1; }
+            if (this->wall_at(mapx, mapy)) hit = 1;
+        }
+        float dist = side == 0 ? sidex - ddx : sidez - ddz;
+        if (dist < 0.05f) dist = 0.05f;
+        this->zbuf[x] = dist;
+        int line_h = (int)((float)view_h / dist);
+        if (line_h < 1) line_h = 1;
+        int ds = horizon - line_h / 2;
+        int de = ds + line_h;
+        if (ds < y0) ds = y0;
+        if (de > y1) de = y1;
+        /* 4 GameBoy-green tiers selected by distance and wall side */
+        uint32_t wall;
+        if (dist < 1.6f) wall = side == 0 ? rgb(48, 98, 48) : rgb(15, 56, 15);
+        else if (dist < 3.4f) wall = side == 0 ? rgb(110, 150, 27) : rgb(48, 98, 48);
+        else wall = side == 0 ? rgb(155, 188, 15) : rgb(110, 150, 27);
+        float wallx = side == 0 ? this->player_z + dist * rdz : this->player_x + dist * rdx;
+        float tex = wallx - floorf(wallx);
+        uint32_t edge = rgb(15, 56, 15);
+        for (int y = ds; y < de; y++) {
+            uint32_t c = wall;
+            if (tex < 0.06f || tex > 0.94f) c = edge;
+            else if (((y - ds) / 5) % 2 == 0 && ((int)(tex * 10.0f)) % 2 == 0)
+                c = shade(wall, 0.86f);
+            fb->px[(size_t)y * (size_t)w + (size_t)x] = c;
+        }
+    }
+    /* exit beacon */
+    float ex = (float)RETRO_EXIT_X + 0.5f - this->player_x;
+    float ez = (float)RETRO_EXIT_Y + 0.5f - this->player_z;
+    float invdet = 1.0f / (planex * dirz - dirx * planez);
+    float tx = invdet * (dirz * ex - dirx * ez);
+    float ty = invdet * (-planez * ex + planex * ez);
+    if (ty > 0.12f) {
+        int sx = (int)((float)w * 0.5f * (1.0f + tx / ty));
+        int sh = (int)((float)view_h / ty * 0.9f);
+        if (sh < 4) sh = 4;
+        int sw = sh / 2;
+        if (sw < 2) sw = 2;
+        int px0 = sx - sw / 2, py0 = horizon - sh / 2;
+        for (int xx = px0; xx < px0 + sw; xx++) {
+            if (xx < 0 || xx >= w || this->zbuf[xx] <= ty) continue;
+            for (int yy = py0; yy < py0 + sh; yy++) {
+                if (yy < y0 || yy >= y1) continue;
+                uint32_t c = (((xx - px0) / 3 + (yy - py0) / 3) % 2 == 0) ? rgb(155, 188, 15) : rgb(220, 230, 120);
+                fb->px[(size_t)yy * (size_t)w + (size_t)xx] = c;
+            }
+        }
+    }
+    if (this->show_map) {
+        int ms = 4, mx = w - RETRO_MAPW * ms - 8, my = y0 + 8;
+        fb_rect_alpha(fb, mx - 4, my - 4, RETRO_MAPW * ms + 8, RETRO_MAPH * ms + 8, rgb(15, 56, 15), 0.78f);
+        for (int y = 0; y < RETRO_MAPH; y++)
+            for (int x = 0; x < RETRO_MAPW; x++)
+                if (this->wall_at(x, y))
+                    fb_rect(fb, mx + x * ms, my + y * ms, ms, ms, rgb(110, 150, 27));
+        fb_rect(fb, mx + (int)this->player_x * ms - 1, my + (int)this->player_z * ms - 1, ms + 2, ms + 2, rgb(230, 240, 140));
+        fb_rect(fb, mx + RETRO_EXIT_X * ms, my + RETRO_EXIT_Y * ms, ms, ms, rgb(220, 230, 120));
+    }
+}
+
+void RetroMazeGame::draw_hud(Framebuffer *fb) {
+    char buf[64];
+    int secs = (int)this->seconds_left;
+    for (int y = 0; y < RETRO_HUD_H; y++)
+        for (int x = 0; x < RETRO_W; x++)
+            fb->px[(size_t)y * (size_t)RETRO_W + (size_t)x] = rgb(15, 56, 15);
+    fb_rect(fb, 0, RETRO_HUD_H - 2, RETRO_W, 2, rgb(48, 98, 48));
+    fb_text(fb, 14, 8, "RETRO MAZE 3D", rgb(155, 188, 15), 2);
+    snprintf(buf, sizeof(buf), "TIME %d:%02d", secs / 60, secs % 60);
+    fb_text(fb, 260, 10, buf, rgb(200, 220, 120), 2);
+    fb_text(fb, 440, 10, "STAMINA", rgb(110, 150, 27), 1);
+    fb_rect(fb, 440, 22, 180, 12, rgb(30, 60, 30));
+    int sb = (int)(this->stamina * 1.8f);
+    if (sb < 0) sb = 0;
+    if (sb > 180) sb = 180;
+    fb_rect(fb, 440, 22, sb, 12, this->stamina > 30.0f ? rgb(155, 188, 15) : rgb(220, 160, 60));
+    fb_text(fb, 14, 30, "Reach the exit beacon - arrows turn, W/S walk, A/D strafe", rgb(150, 175, 90), 1);
+}
+
+void RetroMazeGame::draw_title(Framebuffer *fb) {
+    fb_clear(fb, rgb(155, 188, 15));
+    for (int y = 0; y < RETRO_H; y++) {
+        uint32_t row = mixc(rgb(155, 188, 15), rgb(110, 150, 27), (float)y / (float)RETRO_H);
+        for (int x = 0; x < RETRO_W; x++)
+            fb->px[(size_t)y * (size_t)RETRO_W + (size_t)x] = row;
+    }
+    fb_rect(fb, 70, 60, 500, 96, rgb(48, 98, 48));
+    fb_frame(fb, 70, 60, 500, 96, rgb(15, 56, 15));
+    fb_text(fb, 86, 82, "RETRO MAZE 3D", rgb(230, 235, 160), 4);
+    fb_text(fb, 86, 122, "GGJ 2021 - C+ edition", rgb(155, 188, 15), 1);
+    static const char *items[3] = {"START GAME", "CREDITS", "EXIT GAME"};
+    for (int i = 0; i < 3; i++) {
+        if (i == this->menu)
+            fb_rect(fb, 206, 200 + i * 52 - 4, 228, 34, rgb(48, 98, 48));
+        fb_text(fb, 230, 200 + i * 52, items[i], i == this->menu ? rgb(230, 235, 160) : rgb(48, 98, 48), 2);
+    }
+    fb_text(fb, 70, 404, "Arrows/W-S choose   Enter/Space select   M minimap", rgb(48, 98, 48), 1);
+    fb_text(fb, 70, 428, "A 32x32 maze, 300 s, stamina, one exit beacon.", rgb(110, 150, 27), 1);
+}
+
+void RetroMazeGame::draw_credits(Framebuffer *fb) {
+    fb_clear(fb, rgb(48, 98, 48));
+    fb_text(fb, 90, 60, "RETRO MAZE 3D", rgb(230, 235, 160), 3);
+    fb_text(fb, 90, 120, "Original: Ramon Santamaria (@raysan5)", rgb(155, 188, 15), 2);
+    fb_text(fb, 90, 156, "raylib 3.5 / GGJ 2021 (zlib licence)", rgb(155, 188, 15), 2);
+    fb_text(fb, 90, 212, "Modern C+ port: maze rules and software", rgb(230, 235, 160), 1);
+    fb_text(fb, 90, 234, "raycaster shared by the native and WASM builds.", rgb(230, 235, 160), 1);
+    fb_text(fb, 90, 300, "Enter/Space/R back", rgb(230, 235, 160), 2);
+}
+
+void RetroMazeGame::draw_ending(Framebuffer *fb) {
+    fb_clear(fb, this->won ? rgb(110, 150, 27) : rgb(15, 56, 15));
+    if (this->won) {
+        fb_text(fb, 128, 160, "YOU ARE FOUND!", rgb(230, 235, 160), 4);
+        fb_text(fb, 214, 230, "THE EXIT IS YOURS", rgb(48, 98, 48), 2);
+    } else {
+        fb_text(fb, 128, 160, "YOU ARE LOST...", rgb(155, 188, 15), 4);
+        fb_text(fb, 200, 230, "OUT OF TIME OR STAMINA", rgb(110, 150, 27), 2);
+    }
+    fb_text(fb, 200, 320, "Enter/Space/R back to title", rgb(230, 235, 160), 1);
+}
+
+void RetroMazeGame::render(Framebuffer *fb) {
+    if (this->screen == RM_SCREEN_TITLE) { this->draw_title(fb); return; }
+    if (this->screen == RM_SCREEN_CREDITS) { this->draw_credits(fb); return; }
+    if (this->screen == RM_SCREEN_ENDING) { this->draw_ending(fb); return; }
+    this->draw_view(fb);
+    this->draw_hud(fb);
+}
+#endif

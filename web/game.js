@@ -5,7 +5,9 @@
  *   cp_init() -> pixel count (0 on failure)
  *   cp_frame(dt, held, pressed)  — advance one tick and render into the buffer
  *   cp_fb()  -> pointer to RGBA8888 pixels, cp_w() / cp_h(), cp_hash()
- * The key bitmask below mirrors web/wasm_shim/game_keys.h.
+ * Optional: cp_sound() returns a pending sound id (1..5) for WebAudio.
+ * The key bitmask below mirrors web/wasm_shim/game_keys.h.  Games receive
+ * keyboard input, swipe gestures and an on-screen D-pad (touch/mouse).
  */
 (function () {
   'use strict';
@@ -16,16 +18,61 @@
     Space: 1 << 8, ShiftLeft: 1 << 9, ShiftRight: 1 << 9,
     KeyQ: 1 << 10, KeyE: 1 << 11, KeyR: 1 << 12, KeyG: 1 << 13, KeyX: 1 << 14,
     Digit1: 1 << 15, Digit2: 1 << 16, Digit3: 1 << 17, Digit4: 1 << 18,
-    Equal: 1 << 19, NumpadAdd: 1 << 19, Minus: 1 << 20, NumpadSubtract: 1 << 20
+    Equal: 1 << 19, NumpadAdd: 1 << 19, Minus: 1 << 20, NumpadSubtract: 1 << 20,
+    KeyP: 1 << 21, KeyM: 1 << 22, Enter: 1 << 23
   };
 
   var handle = null;
+  var audio = null;
 
   function decode(b64) {
     var bin = atob(b64);
     var out = new Uint8Array(bin.length);
     for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
     return out;
+  }
+
+  function ensureAudio() {
+    if (audio) return audio;
+    var Ctx = window.AudioContext || window.webkitAudioContext;
+    if (!Ctx) return null;
+    try { audio = new Ctx(); } catch (e) { audio = null; }
+    return audio;
+  }
+
+  function resumeAudio() {
+    var ctx = ensureAudio();
+    if (ctx && ctx.state === 'suspended') ctx.resume();
+  }
+
+  /* Synthesised tones for cp_sound() ids; each game maps ids to its own
+   * events (pellet, step, crash, win, ...). */
+  var TONES = {
+    1: { f: 880, d: 0.05, w: 'square', g: 0.06 },
+    2: { f: 240, d: 0.10, w: 'sawtooth', g: 0.07 },
+    3: { f: 1180, d: 0.10, w: 'triangle', g: 0.08 },
+    4: { f: 196, d: 0.28, w: 'sawtooth', g: 0.08 },
+    5: { f: 660, d: 0.16, w: 'square', g: 0.06 }
+  };
+
+  function playTone(id) {
+    var ctx = ensureAudio();
+    if (!ctx) return;
+    if (ctx.state === 'suspended') ctx.resume();
+    var spec = TONES[id] || TONES[1];
+    var t = ctx.currentTime;
+    var osc = ctx.createOscillator();
+    var gain = ctx.createGain();
+    osc.type = spec.w;
+    osc.frequency.setValueAtTime(spec.f, t);
+    if (id === 3) osc.frequency.exponentialRampToValueAtTime(spec.f * 1.5, t + spec.d);
+    if (id === 4) osc.frequency.exponentialRampToValueAtTime(spec.f * 0.55, t + spec.d);
+    gain.gain.setValueAtTime(spec.g, t);
+    gain.gain.exponentialRampToValueAtTime(0.0005, t + spec.d);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(t);
+    osc.stop(t + spec.d + 0.02);
   }
 
   function stop() {
@@ -35,7 +82,106 @@
     if (handle.onKeyDown) window.removeEventListener('keydown', handle.onKeyDown);
     if (handle.onKeyUp) window.removeEventListener('keyup', handle.onKeyUp);
     if (handle.onBlur) window.removeEventListener('blur', handle.onBlur);
+    if (handle.cleanup) handle.cleanup();
     handle = null;
+  }
+
+  function addDpad(hnd, wrap) {
+    var pad = document.createElement('div');
+    pad.className = 'touch-pad';
+    var defs = [
+      ['up', '▲', 1 << 0], ['left', '◀', 1 << 2],
+      ['right', '▶', 1 << 3], ['down', '▼', 1 << 1]
+    ];
+    var buttons = {};
+    defs.forEach(function (d) {
+      var b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'touch-key ' + d[0];
+      b.textContent = d[1];
+      b.setAttribute('aria-label', d[0]);
+      var bit = d[2];
+      function down(ev) {
+        if (ev && ev.preventDefault) ev.preventDefault();
+        resumeAudio();
+        if (!(hnd.held & bit)) hnd.pressed |= bit;
+        hnd.held |= bit;
+        b.classList.add('active');
+      }
+      function up(ev) {
+        if (ev && ev.preventDefault) ev.preventDefault();
+        hnd.held &= ~bit;
+        b.classList.remove('active');
+      }
+      b.addEventListener('pointerdown', down);
+      b.addEventListener('pointerup', up);
+      b.addEventListener('pointerleave', up);
+      b.addEventListener('pointercancel', up);
+      b.addEventListener('touchstart', down, { passive: false });
+      b.addEventListener('touchend', up, { passive: false });
+      b.addEventListener('touchcancel', up, { passive: false });
+      pad.appendChild(b);
+      buttons[d[0]] = b;
+    });
+    wrap.appendChild(pad);
+    hnd.cleanup = function () {
+      if (pad.parentNode) pad.parentNode.removeChild(pad);
+    };
+  }
+
+  function addSwipe(hnd, canvas) {
+    var start = null;
+    function begin(x, y) {
+      resumeAudio();
+      start = { x: x, y: y, bit: 0 };
+    }
+    function move(x, y) {
+      if (!start) return;
+      var dx = x - start.x, dy = y - start.y;
+      if (Math.abs(dx) < 22 && Math.abs(dy) < 22) return;
+      var bit;
+      if (Math.abs(dx) > Math.abs(dy)) bit = dx > 0 ? (1 << 3) : (1 << 2);
+      else bit = dy > 0 ? (1 << 1) : (1 << 0);
+      if (start.bit) hnd.held &= ~start.bit;
+      hnd.pressed |= bit;
+      hnd.held |= bit;
+      start = { x: x, y: y, bit: bit };
+    }
+    function end() {
+      if (start && start.bit) hnd.held &= ~start.bit;
+      start = null;
+    }
+    hnd.onTouchStart = function (ev) {
+      if (ev.touches && ev.touches.length) begin(ev.touches[0].clientX, ev.touches[0].clientY);
+    };
+    hnd.onTouchMove = function (ev) {
+      if (ev.touches && ev.touches.length) { ev.preventDefault(); move(ev.touches[0].clientX, ev.touches[0].clientY); }
+    };
+    hnd.onTouchEnd = function () { end(); };
+    canvas.addEventListener('touchstart', hnd.onTouchStart, { passive: true });
+    canvas.addEventListener('touchmove', hnd.onTouchMove, { passive: false });
+    canvas.addEventListener('touchend', hnd.onTouchEnd, { passive: true });
+    canvas.addEventListener('touchcancel', hnd.onTouchEnd, { passive: true });
+    canvas.addEventListener('pointerdown', function (ev) {
+      if (ev.pointerType === 'touch') return;
+      begin(ev.clientX, ev.clientY);
+    });
+    canvas.addEventListener('pointermove', function (ev) {
+      if (ev.pointerType === 'touch' || ev.buttons !== 1) return;
+      move(ev.clientX, ev.clientY);
+    });
+    canvas.addEventListener('pointerup', function (ev) {
+      if (ev.pointerType === 'touch') return;
+      end();
+    });
+    var prevCleanup = hnd.cleanup;
+    hnd.cleanup = function () {
+      canvas.removeEventListener('touchstart', hnd.onTouchStart);
+      canvas.removeEventListener('touchmove', hnd.onTouchMove);
+      canvas.removeEventListener('touchend', hnd.onTouchEnd);
+      canvas.removeEventListener('touchcancel', hnd.onTouchEnd);
+      if (prevCleanup) prevCleanup();
+    };
   }
 
   async function start(name, opts) {
@@ -51,6 +197,7 @@
     e.cp_init();
     canvas.width = w;
     canvas.height = h;
+    canvas.style.aspectRatio = w + ' / ' + h;
     var ctx = canvas.getContext('2d');
     var img = ctx.createImageData(w, h);
 
@@ -65,6 +212,7 @@
       var bit = KEY_BITS[ev.code];
       if (!bit) return;
       ev.preventDefault();
+      resumeAudio();
       if (!(hnd.held & bit)) hnd.pressed |= bit;
       hnd.held |= bit;
     };
@@ -78,6 +226,8 @@
     window.addEventListener('keydown', hnd.onKeyDown);
     window.addEventListener('keyup', hnd.onKeyUp);
     window.addEventListener('blur', hnd.onBlur);
+    if (canvas.parentNode) addDpad(hnd, canvas.parentNode);
+    addSwipe(hnd, canvas);
 
     function tick(now) {
       if (!hnd.running) return;
@@ -87,6 +237,10 @@
       if (dt < 0) dt = 0;
       e.cp_frame(dt, hnd.held, hnd.pressed);
       hnd.pressed = 0;
+      if (typeof e.cp_sound === 'function') {
+        var s = e.cp_sound();
+        if (s) playTone(s);
+      }
       var mem = e.memory.buffer;
       var fb = e.cp_fb();
       img.data.set(new Uint8Array(mem, fb, w * h * 4));

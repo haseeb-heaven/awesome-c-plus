@@ -7,7 +7,8 @@
 # for the wasm32 target. The same C+ sources that build the native binaries
 # produce the .wasm files; nothing is re-implemented for the browser.
 #
-# Usage: web/build-wasm.sh [--games-only|--apps-only]
+# Usage: web/build-wasm.sh [--games-only|--apps-only] [target ...]
+#   With target names (snake, pacman, tic-tac-toe, ...) only those are built.
 set -euo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -18,6 +19,7 @@ SHIM="$DIR/wasm_shim"
 CPLUS="${CPLUS_BIN:-$HOME/.capy/work/cplus-sdk/bin/c+}"
 [ -x "$CPLUS" ] || CPLUS="$(command -v c+ || true)"
 if [ -z "$CPLUS" ] || [ ! -x "$CPLUS" ]; then echo "error: C+ compiler not found (set CPLUS_BIN)" >&2; exit 1; fi
+SDKDIR="$(cd "$(dirname "$CPLUS")/.." && pwd)"
 if ! clang --target=wasm32 -print-targets 2>/dev/null | grep -q wasm32; then
   echo "error: this clang has no wasm32 target" >&2; exit 1
 fi
@@ -33,7 +35,27 @@ APP_MEM_INIT=$((56 * 1024 * 1024))
 APP_MEM_MAX=$((128 * 1024 * 1024))
 
 mkdir -p "$OUT" "$BUILD"
-MODE="${1:-all}"
+MODE="all"
+TARGETS=()
+for arg in "$@"; do
+  case "$arg" in
+    --games-only|--apps-only) MODE="$arg" ;;
+    *) TARGETS+=("$arg") ;;
+  esac
+done
+want() {
+  local name="$1"
+  local t
+  if [ "${#TARGETS[@]}" -gt 0 ]; then
+    for t in "${TARGETS[@]}"; do [ "$t" = "$name" ] && return 0; done
+    return 1
+  fi
+  case "$MODE" in
+    --apps-only) return 1 ;;
+    --games-only) [ "$name" != "__app" ] && return 0; return 1 ;;
+    *) return 0 ;;
+  esac
+}
 
 lower() { # lower <src.cp> <out.c>
   local src="$1" out="$2"
@@ -42,8 +64,21 @@ lower() { # lower <src.cp> <out.c>
   if [ ! -s "$out" ]; then echo "error: c+ could not lower $src (see $BUILD/lower.log)" >&2; exit 1; fi
 }
 
-build_libc() { # build_libc <heap-bytes> <object>
-  clang --target=wasm32 "${CFLAGS[@]}" -DHEAP_BYTES="$1" -c "$SHIM/wasm_libc.c" -o "$2"
+# c+ --emit-c rewrites .hp includes to short-lived temp files that are gone
+# when c+ exits. Flatten local and SDK .hp headers first so the emitted C is
+# self-contained. See web/wasm_shim/flatten_hp.py.
+lower_core() { # lower_core <src.cp> <out.c> <name>
+  local src="$1" out="$2" name="$3"
+  local flat="$BUILD/$name.flat.cp"
+  python3 "$SHIM/flatten_hp.py" "$src" "$flat" -I "$SDKDIR" -I "$SDKDIR/stdlib"
+  rm -f "$out"
+  CPLUS_KEEP_TEMP=1 "$CPLUS" build "$flat" --release --no-werror --emit-c "$out" -o "$BUILD/_link_probe" >"$BUILD/lower.log" 2>&1 || true
+  if [ ! -s "$out" ]; then echo "error: c+ could not lower $src (see $BUILD/lower.log)" >&2; exit 1; fi
+}
+
+build_libc() { # build_libc <heap-bytes> <object> [extra-flags]
+  local heap="$1" obj="$2"; shift 2 || true
+  clang --target=wasm32 "${CFLAGS[@]}" "$@" -DHEAP_BYTES="$heap" -c "$SHIM/wasm_libc.c" -o "$obj"
 }
 
 link_wasm() { # link_wasm <out.wasm> <objects...> -- <mem-init> <mem-max>
@@ -66,6 +101,15 @@ build_game() { # build_game <name> <project-dir> <wrapper-file>
   link_wasm "$OUT/$name.wasm" "$obj" "$BUILD/wasm_libc_games.o" -- "$GAME_MEM_INIT" "$GAME_MEM_MAX"
 }
 
+build_core_game() { # build_core_game <name> <project-dir> <core.cp> <wrapper>
+  local name="$1" proj="$2" core="$3" wrapper="$4"
+  lower_core "$core" "$BUILD/$name.c" "$name"
+  local obj="$BUILD/${name}_wrap.o"
+  clang --target=wasm32 "${CFLAGS[@]}" -x c -DCP_LOWERED_SOURCE="\"$BUILD/$name.c\"" \
+        -I "$proj/src" -c "$wrapper" -o "$obj"
+  link_wasm "$OUT/$name.wasm" "$obj" "$BUILD/wasm_libc_games.o" -- "$GAME_MEM_INIT" "$GAME_MEM_MAX"
+}
+
 build_app() { # build_app <name> <src.cp> [include-dir]
   local name="$1" src="$2" inc="${3:-}"
   lower "$src" "$BUILD/$name.c"
@@ -77,30 +121,43 @@ build_app() { # build_app <name> <src.cp> [include-dir]
   link_wasm "$OUT/$name.wasm" "$obj" "$BUILD/wasm_libc_apps.o" -- "$APP_MEM_INIT" "$APP_MEM_MAX"
 }
 
-if [ "$MODE" != "--apps-only" ]; then
+GAMES=(last-drop formula snake maze-3d retro-maze-3d pacman)
+APPS=(uq python-parser cplusdb mu cpip tic-tac-toe)
+need_games_libc=0
+need_apps_libc=0
+[ "$MODE" = "--apps-only" ] || for g in "${GAMES[@]}"; do want "$g" && need_games_libc=1; done
+[ "$MODE" = "--games-only" ] || for a in "${APPS[@]}"; do want "$a" && need_apps_libc=1; done
+
+if [ "$need_games_libc" = "1" ]; then
   echo "== games (software framebuffer -> canvas)"
   build_libc "$GAME_HEAP" "$BUILD/wasm_libc_games.o"
-  build_game last-drop   "$ROOT/games/last-drop"      "$ROOT/games/last-drop/wasm/lastdrop_wasm.cp"
-  build_game formula     "$ROOT/games/formula-cplus"  "$ROOT/games/formula-cplus/wasm/formula_wasm.cp"
+  if want last-drop; then build_game last-drop "$ROOT/games/last-drop" "$ROOT/games/last-drop/wasm/lastdrop_wasm.cp"; fi
+  if want formula; then build_game formula "$ROOT/games/formula-cplus" "$ROOT/games/formula-cplus/wasm/formula_wasm.cp"; fi
+  if want snake; then build_core_game snake "$ROOT/games/snake" "$ROOT/games/snake/src/core.cp" "$ROOT/games/snake/wasm/snake_wasm.cp"; fi
+  if want maze-3d; then build_core_game maze-3d "$ROOT/games/maze-3d" "$ROOT/games/maze-3d/src/core.cp" "$ROOT/games/maze-3d/wasm/maze3d_wasm.cp"; fi
+  if want retro-maze-3d; then build_core_game retro-maze-3d "$ROOT/games/retro-maze-3d" "$ROOT/games/retro-maze-3d/src/core.cp" "$ROOT/games/retro-maze-3d/wasm/retromaze_wasm.cp"; fi
+  if want pacman; then build_core_game pacman "$ROOT/games/pacman" "$ROOT/games/pacman/src/core.cp" "$ROOT/games/pacman/wasm/pacman_wasm.cp"; fi
 fi
 
-if [ "$MODE" != "--games-only" ]; then
+if [ "$need_apps_libc" = "1" ]; then
   echo "== apps / sims (terminal harness)"
   build_libc "$APP_HEAP" "$BUILD/wasm_libc_apps.o"
-  build_app uq             "$ROOT/apps/uq/src/uq.cp"                  "$ROOT/apps/uq/src"
-  build_app python-parser  "$ROOT/apps/python-parser/src/python_parser.cp" "$ROOT/apps/python-parser/src"
-  build_app cplusdb        "$ROOT/apps/cplusdb/src/cplusdb.cp"        "$ROOT/apps/cplusdb/src"
-  build_app mu             "$ROOT/apps/mu/src/main.cp"                "$ROOT/apps/mu/src"
-  build_app cpip           "$ROOT/apps/cpip/src/cpip.cp"              "$ROOT/apps/cpip/src"
+  if want uq; then build_app uq "$ROOT/apps/uq/src/uq.cp" "$ROOT/apps/uq/src"; fi
+  if want python-parser; then build_app python-parser "$ROOT/apps/python-parser/src/python_parser.cp" "$ROOT/apps/python-parser/src"; fi
+  if want cplusdb; then build_app cplusdb "$ROOT/apps/cplusdb/src/cplusdb.cp" "$ROOT/apps/cplusdb/src"; fi
+  if want mu; then build_app mu "$ROOT/apps/mu/src/main.cp" "$ROOT/apps/mu/src"; fi
+  if want cpip; then build_app cpip "$ROOT/apps/cpip/src/cpip.cp" "$ROOT/apps/cpip/src"; fi
+  if want tic-tac-toe; then build_app tic-tac-toe "$ROOT/apps/tic-tac-toe/src/main.cp" "$ROOT/apps/tic-tac-toe/src"; fi
 fi
 
 echo "done -> $OUT"
 
-# Emit the base64 bundle the page loads (so it also works from file://.
+# Emit the base64 bundle the page loads (so it also works from file://).
 python3 - "$OUT" <<'PY'
 import base64, json, os, sys
 out = sys.argv[1]
-names = ["last-drop", "formula", "uq", "python-parser", "cplusdb", "mu", "cpip"]
+names = ["last-drop", "formula", "snake", "maze-3d", "retro-maze-3d", "pacman",
+         "uq", "python-parser", "cplusdb", "mu", "cpip", "tic-tac-toe"]
 entries = {}
 for n in names:
     p = os.path.join(out, n + ".wasm")

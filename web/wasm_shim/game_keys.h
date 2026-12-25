@@ -27,4 +27,7 @@
 #define CPK_4      (1u << 18)
 #define CPK_PLUS   (1u << 19)
 #define CPK_MINUS  (1u << 20)
+#define CPK_P      (1u << 21)
+#define CPK_M      (1u << 22)
+#define CPK_ENTER  (1u << 23)
 #endif

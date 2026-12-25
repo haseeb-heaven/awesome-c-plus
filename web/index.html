@@ -104,6 +104,15 @@
   .term-stdin summary { cursor: pointer; }
   .term-stdin-box { width: 100%; height: 92px; margin-top: 8px; resize: vertical; background: #0a0f1c; color: #d7e2f7; border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; font: 12px/1.5 var(--mono); }
 
+
+  .touch-pad { position: absolute; right: 12px; bottom: 12px; display: grid; grid-template-columns: repeat(3, 34px); grid-template-rows: repeat(2, 34px); gap: 4px; opacity: 0.72; user-select: none; touch-action: none; }
+  .touch-key { cursor: pointer; font: 13px/1 var(--mono); color: #cfe0ff; background: rgba(12, 17, 30, 0.72); border: 1px solid rgba(126, 162, 255, 0.28); border-radius: 8px; padding: 0; }
+  .touch-key.active { background: rgba(99, 215, 255, 0.28); border-color: rgba(99, 215, 255, 0.7); }
+  .touch-key.up { grid-column: 2; grid-row: 1; }
+  .touch-key.left { grid-column: 1; grid-row: 2; }
+  .touch-key.right { grid-column: 3; grid-row: 2; }
+  .touch-key.down { grid-column: 2; grid-row: 2; }
+
   footer { max-width: 1280px; margin: 0 auto; padding: 0 28px 36px; color: var(--dim); font-size: 12.5px; line-height: 1.6; }
   footer code { font-family: var(--mono); color: #cfe0ff; }
   .note { margin-top: 10px; font-size: 12px; color: var(--dim); }
@@ -146,8 +155,9 @@
 </main>
 
 <footer>
-  <div>Everything on this page is real WebAssembly compiled from <code>games/formula-cplus</code> and the
-  <code>apps/</code> CLI projects (uq, python-parser, cplusdb, mu, cpip). Rebuild with <code>web/build-wasm.sh</code>; the wasm modules and
+  <div>Everything on this page is real WebAssembly compiled from the <code>games/</code> projects
+  (last-drop, formula-cplus, snake, maze-3d, retro-maze-3d, pacman) and the <code>apps/</code> CLI projects
+  (uq, python-parser, cplusdb, mu, cpip, tic-tac-toe). Rebuild with <code>web/build-wasm.sh</code>; the wasm modules and
   this page's base64 bundle live under <code>web/wasm/</code>. Works straight from disk (<code>file://</code>) or any static server.</div>
   <div class="note">Game API per module: <code>cp_init()</code>, <code>cp_frame(dt, held, pressed)</code>, <code>cp_fb()</code>, <code>cp_w()</code>, <code>cp_h()</code>.
   CLI API per module: <code>shim_reset()</code>, <code>shim_vfs_put()</code>, <code>shim_set_argv()</code>, <code>shim_set_stdin()</code>, <code>shim_run()</code>, captured stdout/stderr getters.</div>
@@ -179,6 +189,18 @@
     { id: 'formula', wasm: 'formula', kind: 'game', name: 'formula-cplus', sub: '20-car racing',
       tagline: 'A 20-car, 5-circuit procedural racing sim. The chase camera follows car 0; an autopilot drives unless you toggle it off with SPACE and take the wheel.',
       keys: [['SPACE','autopilot on/off'],['W/S','throttle / brake'],['A/D','steer'],['R','restart race']] },
+    { id: 'snake', wasm: 'snake', kind: 'game', name: 'snake', sub: 'classic grid snake',
+      tagline: 'Classic snake in C+: eat the food, grow, avoid the walls and your own tail. Eat and crash tones play through WebAudio.',
+      keys: [['Arrows/WASD','steer'],['P','pause'],['R','restart']] },
+    { id: 'maze-3d', wasm: 'maze-3d', kind: 'game', name: 'maze-3d', sub: 'first-person 16×16 maze',
+      tagline: 'A software-raycast 3D maze: walk the 16×16 walls from the top-left corner to the green exit pillar. The same game.hp drives the native SDL3 window.',
+      keys: [['W/↑','forward'],['S/↓','back'],['A/D','turn'],['R','restart']] },
+    { id: 'retro-maze-3d', wasm: 'retro-maze-3d', kind: 'game', name: 'retro-maze-3d', sub: 'GameBoy-green 3D maze',
+      tagline: 'GameBoy-green first-person maze: title menu, a 32×32 maze, 300 s countdown and a stamina bar. Reach the blinking exit beacon at cell (19,9).',
+      keys: [['W/S','walk'],['A/D','strafe'],['←/→','turn'],['Enter','select'],['M','minimap'],['R','restart']] },
+    { id: 'pacman', wasm: 'pacman', kind: 'game', name: 'pacman', sub: 'arcade Pac-Man',
+      tagline: 'Arcade Pac-Man in C+: 28×31 maze, 244 pellets, four power pellets and four ghosts with Blinky/Pinky/Inky/Clyde chase targets, scatter phases, frightened mode and levels.',
+      keys: [['Arrows/WASD','turn'],['P','pause'],['R','restart']] },
 
     { id: 'uq', wasm: 'uq', kind: 'app', name: 'uq', sub: 'JSON · YAML · TOML · XML',
       tagline: 'One node tree, four formats: parse and convert between JSON, YAML, TOML and XML, or query by dotted path. Files live in the terminal\'s in-memory file system.',
@@ -202,7 +224,12 @@
     { id: 'cpip', wasm: 'cpip', kind: 'app', name: 'cpip', sub: 'offline wheel installer',
       tagline: 'Pip-like installer for Python wheels: zip extraction, RECORD SHA-256 verification and an installed manifest. Needs a wheel file to install, so the useful no-file probes are list / verify / help.',
       examples: ['cpip --help', 'cpip list --target /site', 'cpip verify --target /site'],
-      welcome: 'try: help   (no wheels are preloaded; list and verify work on an empty target)' }
+      welcome: 'try: help   (no wheels are preloaded; list and verify work on an empty target)' },
+    { id: 'tic-tac-toe', wasm: 'tic-tac-toe', kind: 'app', name: 'tic-tac-toe', sub: 'CLI tic-tac-toe',
+      tagline: 'Terminal tic-tac-toe in Modern C+: you are X, the computer is O. The opponent takes a winning move, blocks yours, or falls back to the first free cell. Type a cell number 1-9 and press Enter (or run the whole scripted game).',
+      examples: ['tic-tac-toe'],
+      stdin: '5\n2\nq\n',
+      welcome: 'run: tic-tac-toe   then type 1-9 (q quits) in the stdin box or command' }
   ];
 
   var byId = {};

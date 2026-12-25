@@ -1,0 +1,277 @@
+/* game.hp — C+ first-person 3D maze: rules, software raycaster and HUD.
+ *
+ * The 16x16 maze, start cell, exit cell and controls follow the C+ raylib
+ * maze demo: WASD/arrows walk and turn, find the green exit cube, R resets.
+ * The software raycaster replaces raylib's 3D window so the same core runs
+ * natively (SDL3) and as WebAssembly.  Sound events: 1 = step, 2 = bump,
+ * 3 = exit reached.
+ */
+#ifndef MAZE3D_GAME_HP
+#define MAZE3D_GAME_HP
+#include <stdint.h>
+#include <stdio.h>
+#include <math.h>
+#include <string.h>
+#include "../../common/fb.hp"
+
+#define MAZE3D_W 800
+#define MAZE3D_H 560
+#define MAZE3D_MAPW 16
+#define MAZE3D_MAPH 16
+#define MAZE3D_EXIT_X 14
+#define MAZE3D_EXIT_Y 14
+#define MAZE3D_HUD_H 46
+#define MAZE3D_HELP_H 24
+
+#define MAZE3D_KEY_UP (1u << 0)
+#define MAZE3D_KEY_DOWN (1u << 1)
+#define MAZE3D_KEY_LEFT (1u << 2)
+#define MAZE3D_KEY_RIGHT (1u << 3)
+#define MAZE3D_KEY_W (1u << 4)
+#define MAZE3D_KEY_A (1u << 5)
+#define MAZE3D_KEY_S (1u << 6)
+#define MAZE3D_KEY_D (1u << 7)
+#define MAZE3D_KEY_R (1u << 12)
+
+class Maze3DGame {
+    float player_x;
+    float player_z;
+    float angle;
+    int steps;
+    int won;
+    float stride;
+    float zbuf[MAZE3D_W];
+    int cell_is_wall(int x, int y);
+    int try_move(float dx, float dz, int *sound);
+
+public:
+    void reset(void);
+    void step(float dt, unsigned held, unsigned pressed, int *sound);
+    void render(Framebuffer *fb);
+    int get_steps(void) { return this->steps; }
+    int is_won(void) { return this->won; }
+};
+
+static const char MAZE3D_MAP[MAZE3D_MAPH][MAZE3D_MAPW + 1] = {
+    "1111111111111111",
+    "1000000000000001",
+    "1000000000000001",
+    "1000000000000001",
+    "1000110000000001",
+    "1000110000000001",
+    "1000000000000001",
+    "1000000111000001",
+    "1000000111000001",
+    "1000000111000001",
+    "1000000000000001",
+    "1000000000000001",
+    "1000000000000001",
+    "1000000000000001",
+    "1000000000000001",
+    "1111111111111111",
+};
+
+int Maze3DGame::cell_is_wall(int x, int y) {
+    if (x < 0 || x >= MAZE3D_MAPW || y < 0 || y >= MAZE3D_MAPH)
+        return 1;
+    return MAZE3D_MAP[y & (MAZE3D_MAPH - 1)][x & (MAZE3D_MAPW - 1)] == '1';
+}
+
+int Maze3DGame::try_move(float dx, float dz, int *sound) {
+    float nx = this->player_x + dx;
+    float nz = this->player_z + dz;
+    if (this->cell_is_wall((int)nx, (int)this->player_z))
+        nx = this->player_x;
+    if (this->cell_is_wall((int)this->player_x, (int)nz))
+        nz = this->player_z;
+    if (nx == this->player_x && nz == this->player_z) {
+        if (sound) *sound = 2;
+        return 0;
+    }
+    this->player_x = nx;
+    this->player_z = nz;
+    this->steps++;
+    if ((int)this->player_x == MAZE3D_EXIT_X && (int)this->player_z == MAZE3D_EXIT_Y) {
+        if (!this->won) {
+            this->won = 1;
+            if (sound) *sound = 3;
+        }
+    }
+    return 1;
+}
+
+void Maze3DGame::reset(void) {
+    this->player_x = 2.5f;
+    this->player_z = 2.5f;
+    this->angle = 0.0f;
+    this->steps = 0;
+    this->won = 0;
+    this->stride = 0.0f;
+}
+
+void Maze3DGame::step(float dt, unsigned held, unsigned pressed, int *sound) {
+    if (pressed & MAZE3D_KEY_R) {
+        this->reset();
+        return;
+    }
+    if (dt > 0.1f) dt = 0.1f;
+    float turn = 0.0f;
+    if (held & (MAZE3D_KEY_LEFT | MAZE3D_KEY_A)) turn -= 1.0f;
+    if (held & (MAZE3D_KEY_RIGHT | MAZE3D_KEY_D)) turn += 1.0f;
+    this->angle += turn * 2.6f * dt;
+    float fwd = 0.0f;
+    if (held & (MAZE3D_KEY_UP | MAZE3D_KEY_W)) fwd += 1.0f;
+    if (held & (MAZE3D_KEY_DOWN | MAZE3D_KEY_S)) fwd -= 1.0f;
+    if (fwd != 0.0f) {
+        float dist = 4.6f * dt;
+        float dx = cosf(this->angle) * dist * fwd;
+        float dz = sinf(this->angle) * dist * fwd;
+        if (this->try_move(dx, dz, sound)) {
+            this->stride += dist;
+            if (this->stride > 0.5f && sound && *sound == 0) {
+                this->stride = 0.0f;
+                *sound = 1;
+            }
+        } else if (sound && *sound == 0) {
+            this->stride = 0.0f;
+        }
+    }
+}
+
+void Maze3DGame::render(Framebuffer *fb) {
+    int w = MAZE3D_W;
+    int y0 = MAZE3D_HUD_H;
+    int y1 = MAZE3D_H - MAZE3D_HELP_H;
+    int horizon = y0 + (y1 - y0) / 2;
+    char hud[64];
+
+    for (int y = 0; y < y1; y++) {
+        for (int x = 0; x < w; x++) {
+            uint32_t c;
+            if (y < horizon) {
+                float t = (float)(y - y0) / (float)(horizon - y0 + 1);
+                c = mixc(rgb(8, 10, 20), rgb(26, 32, 58), t);
+            } else {
+                float t = (float)(y - horizon) / (float)(y1 - horizon + 1);
+                c = mixc(rgb(34, 36, 44), rgb(14, 15, 20), t);
+            }
+            fb->px[(size_t)y * (size_t)w + (size_t)x] = c;
+        }
+    }
+
+    float dirx = cosf(this->angle);
+    float diry = sinf(this->angle);
+    float planex = -diry * 0.72f;
+    float planey = dirx * 0.72f;
+    int view_h = y1 - y0;
+    for (int x = 0; x < w; x++) {
+        float camx = 2.0f * (float)x / (float)w - 1.0f;
+        float rdx = dirx + planex * camx;
+        float rdy = diry + planey * camx;
+        int mapx = (int)this->player_x;
+        int mapy = (int)this->player_z;
+        float ddx = rdx == 0.0f ? 1e30f : fabsf(1.0f / rdx);
+        float ddy = rdy == 0.0f ? 1e30f : fabsf(1.0f / rdy);
+        int stepx, stepy;
+        float sidex, sidey;
+        if (rdx < 0.0f) { stepx = -1; sidex = (this->player_x - (float)mapx) * ddx; }
+        else { stepx = 1; sidex = ((float)(mapx + 1) - this->player_x) * ddx; }
+        if (rdy < 0.0f) { stepy = -1; sidey = (this->player_z - (float)mapy) * ddy; }
+        else { stepy = 1; sidey = ((float)(mapy + 1) - this->player_z) * ddy; }
+        int side = 0;
+        int hit = 0;
+        for (int guard = 0; guard < 64 && !hit; guard++) {
+            if (sidex < sidey) {
+                sidex += ddx;
+                mapx += stepx;
+                side = 0;
+            } else {
+                sidey += ddy;
+                mapy += stepy;
+                side = 1;
+            }
+            if (this->cell_is_wall(mapx, mapy))
+                hit = 1;
+        }
+        float dist = side == 0 ? sidex - ddx : sidey - ddy;
+        if (dist < 0.05f) dist = 0.05f;
+        this->zbuf[x] = dist;
+        int line_h = (int)((float)view_h / dist);
+        if (line_h < 1) line_h = 1;
+        int ds = horizon - line_h / 2;
+        int de = ds + line_h;
+        if (ds < y0) ds = y0;
+        if (de > y1) de = y1;
+        uint32_t wall = ((mapx + mapy) % 2 == 0) ? rgb(70, 96, 150) : rgb(58, 82, 132);
+        if (side == 1)
+            wall = shade(wall, 0.72f);
+        float fog = 1.0f / (1.0f + dist * 0.10f);
+        wall = shade(wall, fog);
+        float wallx = side == 0 ? this->player_z + dist * rdy : this->player_x + dist * rdx;
+        float tex = wallx - floorf(wallx);
+        uint32_t edge = shade(wall, 0.62f);
+        for (int y = ds; y < de; y++) {
+            uint32_t c = wall;
+            if (tex < 0.04f || tex > 0.96f)
+                c = edge;
+            else if (((y - ds) / 4 + (int)(tex * 8.0f)) % 2 == 0 && ((y - ds) % 6 == 0))
+                c = shade(wall, 0.85f);
+            fb->px[(size_t)y * (size_t)w + (size_t)x] = c;
+        }
+    }
+
+    /* Exit beacon: a tall green pillar at the exit cell, depth-tested. */
+    float ex = (float)MAZE3D_EXIT_X + 0.5f - this->player_x;
+    float ez = (float)MAZE3D_EXIT_Y + 0.5f - this->player_z;
+    float invdet = 1.0f / (planex * diry - dirx * planey);
+    float tx = invdet * (diry * ex - dirx * ez);
+    float ty = invdet * (-planey * ex + planex * ez);
+    if (ty > 0.15f) {
+        int sx = (int)((float)w * 0.5f * (1.0f + tx / ty));
+        int sh = (int)((float)view_h / ty * 0.92f);
+        if (sh < 4) sh = 4;
+        int sw = sh / 2;
+        if (sw < 2) sw = 2;
+        int px0 = sx - sw / 2;
+        int py0 = horizon - sh / 2;
+        for (int xx = px0; xx < px0 + sw; xx++) {
+            if (xx < 0 || xx >= w) continue;
+            if (this->zbuf[xx] <= ty) continue;
+            for (int yy = py0; yy < py0 + sh; yy++) {
+                if (yy < y0 || yy >= y1) continue;
+                float f = (float)(yy - py0) / (float)sh;
+                uint32_t c = mixc(rgb(220, 255, 220), rgb(70, 220, 130), f);
+                if ((xx == px0 || xx == px0 + sw - 1) && !this->won)
+                    c = rgb(190, 255, 210);
+                fb->px[(size_t)yy * (size_t)w + (size_t)xx] = c;
+            }
+        }
+    }
+
+    /* HUD */
+    for (int y = 0; y < MAZE3D_HUD_H; y++)
+        for (int x = 0; x < w; x++)
+            fb->px[(size_t)y * (size_t)w + (size_t)x] = mixc(rgb(18, 24, 40), rgb(26, 34, 56), (float)y / (float)MAZE3D_HUD_H);
+    fb_rect(fb, 0, MAZE3D_HUD_H - 1, w, 1, rgb(52, 74, 116));
+    fb_text(fb, 14, 10, "C+ MAZE 3D", rgb(120, 220, 255), 2);
+    snprintf(hud, sizeof(hud), "STEPS %d", this->steps);
+    fb_text(fb, 260, 12, hud, rgb(120, 225, 160), 2);
+    fb_text(fb, 14, 30, "Find the green exit pillar", rgb(190, 200, 220), 1);
+    fb_text(fb, w - 114, 16, this->won ? "WON" : "60 FPS", this->won ? rgb(120, 250, 160) : rgb(90, 104, 140), 2);
+
+    fb_rect(fb, w / 2 - 3, horizon - 1, 7, 2, rgb(255, 230, 120));
+    fb_rect(fb, w / 2 - 1, horizon - 3, 2, 7, rgb(255, 230, 120));
+
+    for (int y = y1; y < MAZE3D_H; y++)
+        for (int x = 0; x < w; x++)
+            fb->px[(size_t)y * (size_t)w + (size_t)x] = rgb(12, 16, 28);
+    fb_text(fb, 14, MAZE3D_H - 17, "WASD/arrows move & turn   R restart", rgb(120, 130, 155), 1);
+
+    if (this->won) {
+        fb_rect_alpha(fb, w / 2 - 170, horizon - 60, 340, 100, rgb(16, 40, 26), 0.9f);
+        fb_frame(fb, w / 2 - 170, horizon - 60, 340, 100, rgb(80, 220, 140));
+        fb_text(fb, w / 2 - 96, horizon - 44, "EXIT REACHED!", rgb(120, 250, 160), 3);
+        fb_text(fb, w / 2 - 88, horizon + 8, "Press R to restart", rgb(210, 230, 220), 1);
+    }
+}
+#endif
