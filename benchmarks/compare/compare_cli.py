@@ -993,7 +993,7 @@ def bench_mu():
         notes = (f"`mu --mock -p hi` (offline SSE stream parsed + written) vs a Python SSE client generating and parsing "
                  f"the same event stream. Cold start: C+ `--version` is also measured in the project benchmark (~9 ms). "
                  f"24 KB reply ({len(big)} chars): C+ {c_big['median_ms']:.0f} ms vs Python {p_big['median_ms']:.0f} ms "
-                 f"({p_big['median_ms'] / c_big['median_ms']:.2f}x) — C+ loses on long streams because the mock re-parses "
+                 f"({p_big['median_ms'] / c_big['median_ms']:.2f}x) — C+ is slower on long streams because the mock re-parses "
                  f"~4,800 SSE events; on short prompts C+ wins on start-up.")
         details = [
             f"Small mock run (median of {c_small['runs']}): C+ {c_small['median_ms']:.2f} ms vs Python {p_small['median_ms']:.2f} ms.",
@@ -1180,7 +1180,7 @@ def bench_demos():
     other = ", ".join(f"{k} {v['c_ms']:.1f} vs {v['c_ms_baseline']:.1f} ms ({v['c_ms_baseline'] / v['c_ms']:.2f}x)"
                       for k, v in results.items() if k != "bounds_sum")
     notes = (f"`bounds_sum`: 4 × 4M element sum through a bounds-checked C+ managed array vs a malloc'd plain-C loop "
-             f"(`cc -O2`). The other language-feature benchmarks also lose to plain C: {other}. "
+             f"(`cc -O2`). The other language-feature benchmarks are also slower than plain C: {other}. "
              f"Every C+ benchmark prints the same result as its C baseline.")
     details = [f"{k}: C+ {v['c_ms']:.2f} ms vs plain C {v['c_ms_baseline']:.2f} ms ({v['c_ms_baseline'] / v['c_ms']:.2f}x), "
                f"binaries {v['c_bin']} B vs {v['base_bin']} B" for k, v in results.items()]
@@ -1248,7 +1248,7 @@ def verdict_text(row):
     if sp >= 1.05:
         return f"{sp:.2f}x faster"
     if sp <= 0.95:
-        return f"{1 / sp:.2f}x slower — C+ loses here"
+        return f"{1 / sp:.2f}x slower — C+ is slower here"
     return "parity"
 
 
@@ -1259,7 +1259,7 @@ def speed_cell(row):
     if sp >= 1.05:
         return f"{sp:.2f}x faster"
     if sp <= 0.95:
-        return f"{1 / sp:.2f}x slower — C+ loses here"
+        return f"{1 / sp:.2f}x slower — C+ is slower here"
     return "≈1.0x (parity)"
 
 

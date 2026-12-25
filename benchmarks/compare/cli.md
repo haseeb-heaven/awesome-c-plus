@@ -7,16 +7,16 @@ Measured on this machine: macOS 27.2.1 / arm64 / Python 3.15.3 / load avg 8.4, 7
 | Name | Binary Size | RAM Usage | Disk Usage | C+ Faster/Slower |
 | --- | --- | --- | --- | --- |
 | python-parser | 391.7 KB vs 34.6 KB (11.1x larger) | 32.0 MB vs 17.1 MB (1.9x larger) | 391.7 KB vs 85.8 MB (219.2x smaller) | 2.29x faster |
-| cplusdb | 475.6 KB vs 3.3 MB (6.9x smaller) | 28.2 MB vs 7.4 MB (3.8x larger) | 475.6 KB vs 4.1 MB (8.5x smaller) | 1.20x slower — C+ loses here |
+| cplusdb | 475.6 KB vs 3.3 MB (6.9x smaller) | 28.2 MB vs 7.4 MB (3.8x larger) | 475.6 KB vs 4.1 MB (8.5x smaller) | 1.20x slower — C+ is slower here |
 | rivet-actors | 363.7 KB vs 34.6 KB (10.0x larger) | 12.4 MB vs 23.2 MB (1.9x smaller) | 363.7 KB vs 85.8 MB (236.0x smaller) | 1.93x faster |
 | stillroom-backend | 344.0 KB vs 34.6 KB (10.0x larger) | 12.0 MB vs 21.1 MB (1.8x smaller) | 344.0 KB vs 85.8 MB (249.6x smaller) | 1.23x faster |
-| catatui | 363.3 KB vs 34.6 KB (10.0x larger) | 12.0 MB vs 16.4 MB (1.4x smaller) | 363.3 KB vs 85.8 MB (236.3x smaller) | 3.83x slower — C+ loses here |
-| cpip | 417.6 KB vs 34.6 KB (12.5x larger) | 25.4 MB vs 21.9 MB (1.2x larger) | 417.6 KB vs 85.8 MB (205.6x smaller) | 1.79x slower — C+ loses here |
+| catatui | 363.3 KB vs 34.6 KB (10.0x larger) | 12.0 MB vs 16.4 MB (1.4x smaller) | 363.3 KB vs 85.8 MB (236.3x smaller) | 3.83x slower — C+ is slower here |
+| cpip | 417.6 KB vs 34.6 KB (12.5x larger) | 25.4 MB vs 21.9 MB (1.2x larger) | 417.6 KB vs 85.8 MB (205.6x smaller) | 1.79x slower — C+ is slower here |
 | uq | 407.1 KB vs 34.6 KB (11.1x larger) | 158.3 MB vs 117.4 MB (1.3x larger) | 407.1 KB vs 85.8 MB (210.9x smaller) | 1.41x faster |
 | mu | 337.1 KB vs 34.6 KB (10.0x larger) | 12.0 MB vs 14.7 MB (1.2x smaller) | 337.1 KB vs 85.8 MB (254.7x smaller) | 3.55x faster |
-| macos-computer-use | 336.0 KB vs 3.6 MB (10.7x smaller) | 58.5 MB vs 41.9 MB (1.4x larger) | 336.0 KB vs 3.6 MB (10.7x smaller) | 1.19x slower — C+ loses here |
+| macos-computer-use | 336.0 KB vs 3.6 MB (10.7x smaller) | 58.5 MB vs 41.9 MB (1.4x larger) | 336.0 KB vs 3.6 MB (10.7x smaller) | 1.19x slower — C+ is slower here |
 | cplus-anything | 288.7 KB vs 34.6 KB (8.3x larger) | 12.5 MB vs 19.0 MB (1.5x smaller) | 288.7 KB vs 85.8 MB (297.3x smaller) | 1.66x faster |
-| demos | 99.0 KB vs 33.5 KB (2.9x larger) | 27.7 MB vs 17.6 MB (1.6x larger) | 99.0 KB vs 33.5 KB (2.9x larger) | 1.94x slower — C+ loses here |
+| demos | 99.0 KB vs 33.5 KB (2.9x larger) | 27.7 MB vs 17.6 MB (1.6x larger) | 99.0 KB vs 33.5 KB (2.9x larger) | 1.94x slower — C+ is slower here |
 
 Time ratio is the baseline's wall time divided by the C+ wall time on the same workload (> 1.0 means C+ is faster; < 1.0 means the original stack is faster and the row says so). RAM is peak RSS of the process (or the server process for network services). Disk usage is the installed footprint: the C+ binary alone vs the original stack's runtime (python3 + libpython + stdlib, git + dylibs, screencapture, or the plain-C binary).
 
@@ -45,7 +45,7 @@ Time ratio is the baseline's wall time divided by the C+ wall time on the same w
 
 - **Workload:** Stage 200 records (one CLI call each) + first commit; vs git init + 200 `git add` + `git commit`
 - **Baseline:** git 2.39.1 CLI
-- **Verdict:** 1.20x slower — C+ loses here (C+ 2712.39 ms vs git 2.39.1 CLI 2257.95 ms); RAM 28.2 MB vs 7.4 MB; binary 475.6 KB vs 3.3 MB; installed footprint 475.6 KB vs 4.1 MB (git 3.29 MB binary + 0.77 MB linked dylibs (2 files)).
+- **Verdict:** 1.20x slower — C+ is slower here (C+ 2712.39 ms vs git 2.39.1 CLI 2257.95 ms); RAM 28.2 MB vs 7.4 MB; binary 475.6 KB vs 3.3 MB; installed footprint 475.6 KB vs 4.1 MB (git 3.29 MB binary + 0.77 MB linked dylibs (2 files)).
 - Batch: C+ 2712 ms vs git 2258 ms (median of 3).
 - Per-op: `set` 8.9 ms vs `git add` 7.4 ms; single-process peak RSS 28896 KB vs 7600 KB.
 - Storage: .cdb 27.8 KB vs .git 51.5 KB.
@@ -78,7 +78,7 @@ Time ratio is the baseline's wall time divided by the C+ wall time on the same w
 
 - **Workload:** Render 2000 dashboard frames at 120x40 with ANSI-diff output
 - **Baseline:** Python 3.15 curses dashboard renderer in a pty
-- **Verdict:** 3.83x slower — C+ loses here (C+ 1145.02 ms vs Python 3.15 curses dashboard renderer in a pty 299.41 ms); RAM 12.0 MB vs 16.4 MB; binary 363.3 KB vs 34.6 KB; installed footprint 363.3 KB vs 85.8 MB (python3 executable 0.03 MB + libpython 5.89 MB + stdlib 79.9 MB).
+- **Verdict:** 3.83x slower — C+ is slower here (C+ 1145.02 ms vs Python 3.15 curses dashboard renderer in a pty 299.41 ms); RAM 12.0 MB vs 16.4 MB; binary 363.3 KB vs 34.6 KB; installed footprint 363.3 KB vs 85.8 MB (python3 executable 0.03 MB + libpython 5.89 MB + stdlib 79.9 MB).
 - C+ in-memory render+diff: 1847.0 fps; C+ full-redraw baseline: 1617.0 fps (1.14x diff vs full).
 - Python curses in a pty: 7319.2 fps, RSS 16816 KB.
 - **Notes:** 2000 dashboard frames at 120x40. C+ is its in-memory `bench` mode (render into a flat cell buffer + ANSI diff into a memory buffer, no terminal syscalls; 1847 fps). The Python baseline draws an equivalent dashboard with curses into a pty with a real refresh each frame (7319 fps); ncurses does its own diffing and writes the ANSI stream. The comparison is the same workload shape, but the Python path includes terminal I/O that the C+ in-memory mode does not. C+ diff output: 602 B/frame vs 10682 B/frame for full redraw.
@@ -87,7 +87,7 @@ Time ratio is the baseline's wall time divided by the C+ wall time on the same w
 
 - **Workload:** Fresh install of a 304-file, 3.74 MB deflated wheel (unzip + SHA-256 verify + manifest)
 - **Baseline:** Python 3.15 zipfile + zlib + hashlib + json
-- **Verdict:** 1.79x slower — C+ loses here (C+ 189.29 ms vs Python 3.15 zipfile + zlib + hashlib + json 105.67 ms); RAM 25.4 MB vs 21.9 MB; binary 417.6 KB vs 34.6 KB; installed footprint 417.6 KB vs 85.8 MB (python3 executable 0.03 MB + libpython 5.89 MB + stdlib 79.9 MB).
+- **Verdict:** 1.79x slower — C+ is slower here (C+ 189.29 ms vs Python 3.15 zipfile + zlib + hashlib + json 105.67 ms); RAM 25.4 MB vs 21.9 MB; binary 417.6 KB vs 34.6 KB; installed footprint 417.6 KB vs 85.8 MB (python3 executable 0.03 MB + libpython 5.89 MB + stdlib 79.9 MB).
 - benchpkg fresh (median of 7): C+ 189.3 ms vs Python 105.7 ms (best: 181.0 vs 84.4).
 - manyfiles fresh: C+ 347.2 ms vs Python 346.3 ms.
 - **Notes:** Fresh install of `benchpkg` (304 files, 3.74 MB uncompressed, deflated) into an empty target, median of 7 runs. cpip uses its own inflater/SHA-256, Python uses zlib/OpenSSL. Second wheel `manyfiles` (2000 tiny files): C+ 347 ms vs Python 346 ms (1.00x).
@@ -110,13 +110,13 @@ Time ratio is the baseline's wall time divided by the C+ wall time on the same w
 - **Verdict:** 3.55x faster (C+ 7.57 ms vs Python 3.15 SSE client (same event stream) 26.89 ms); RAM 12.0 MB vs 14.7 MB; binary 337.1 KB vs 34.6 KB; installed footprint 337.1 KB vs 85.8 MB (python3 executable 0.03 MB + libpython 5.89 MB + stdlib 79.9 MB).
 - Small mock run (median of 15): C+ 7.57 ms vs Python 26.89 ms.
 - 24 KB mock stream: C+ 167 ms vs Python 67 ms (0.40x).
-- **Notes:** `mu --mock -p hi` (offline SSE stream parsed + written) vs a Python SSE client generating and parsing the same event stream. Cold start: C+ `--version` is also measured in the project benchmark (~9 ms). 24 KB reply (24000 chars): C+ 167 ms vs Python 67 ms (0.40x) — C+ loses on long streams because the mock re-parses ~4,800 SSE events; on short prompts C+ wins on start-up.
+- **Notes:** `mu --mock -p hi` (offline SSE stream parsed + written) vs a Python SSE client generating and parsing the same event stream. Cold start: C+ `--version` is also measured in the project benchmark (~9 ms). 24 KB reply (24000 chars): C+ 167 ms vs Python 67 ms (0.40x) — C+ is slower on long streams because the mock re-parses ~4,800 SSE events; on short prompts C+ wins on start-up.
 
 ### macos-computer-use
 
 - **Workload:** Full-display screenshot (`screenshot out.png` vs `/usr/sbin/screencapture -x out.png`)
 - **Baseline:** macOS `/usr/sbin/screencapture -x`
-- **Verdict:** 1.19x slower — C+ loses here (C+ 410.00 ms vs macOS `/usr/sbin/screencapture -x` 344.86 ms); RAM 58.5 MB vs 41.9 MB; binary 336.0 KB vs 3.6 MB; installed footprint 336.0 KB vs 3.6 MB (screencapture 3.58 MB system binary (uses macOS system frameworks already in the OS)).
+- **Verdict:** 1.19x slower — C+ is slower here (C+ 410.00 ms vs macOS `/usr/sbin/screencapture -x` 344.86 ms); RAM 58.5 MB vs 41.9 MB; binary 336.0 KB vs 3.6 MB; installed footprint 336.0 KB vs 3.6 MB (screencapture 3.58 MB system binary (uses macOS system frameworks already in the OS)).
 - Screenshot: C+ 410 ms vs screencapture 345 ms; RSS 59904 KB vs 42896 KB.
 - Clipboard set+get: C+ 40.6 ms vs pbcopy+pbpaste 28.4 ms.
 - Windows: C+ 81.7 ms vs osascript 311 ms.
@@ -135,10 +135,10 @@ Time ratio is the baseline's wall time divided by the C+ wall time on the same w
 
 - **Workload:** bounds_sum: sum 4 × 4M elements through a bounds-checked C+ managed array vs malloc'd plain-C loop
 - **Baseline:** plain C (`cc -O2`)
-- **Verdict:** 1.94x slower — C+ loses here (C+ 60.61 ms vs plain C (`cc -O2`) 31.22 ms); RAM 27.7 MB vs 17.6 MB; binary 99.0 KB vs 33.5 KB; installed footprint 99.0 KB vs 33.5 KB (plain-C baseline binary 33520 B compiled from benchmarks/demos/src).
+- **Verdict:** 1.94x slower — C+ is slower here (C+ 60.61 ms vs plain C (`cc -O2`) 31.22 ms); RAM 27.7 MB vs 17.6 MB; binary 99.0 KB vs 33.5 KB; installed footprint 99.0 KB vs 33.5 KB (plain-C baseline binary 33520 B compiled from benchmarks/demos/src).
 - bounds_sum: C+ 60.61 ms vs plain C 31.22 ms (0.52x), binaries 98976 B vs 33520 B
 - alloc_churn: C+ 88.55 ms vs plain C 3.67 ms (0.04x), binaries 98976 B vs 33448 B
 - guard_mutex: C+ 14.47 ms vs plain C 7.67 ms (0.53x), binaries 99728 B vs 50296 B
 - class: C+ 80.15 ms vs plain C 4.82 ms (0.06x), binaries 99160 B vs 33440 B
-- **Notes:** `bounds_sum`: 4 × 4M element sum through a bounds-checked C+ managed array vs a malloc'd plain-C loop (`cc -O2`). The other language-feature benchmarks also lose to plain C: alloc_churn 88.5 vs 3.7 ms (0.04x), guard_mutex 14.5 vs 7.7 ms (0.53x), class 80.1 vs 4.8 ms (0.06x). Every C+ benchmark prints the same result as its C baseline.
+- **Notes:** `bounds_sum`: 4 × 4M element sum through a bounds-checked C+ managed array vs a malloc'd plain-C loop (`cc -O2`). The other language-feature benchmarks are also slower than plain C: alloc_churn 88.5 vs 3.7 ms (0.04x), guard_mutex 14.5 vs 7.7 ms (0.53x), class 80.1 vs 4.8 ms (0.06x). Every C+ benchmark prints the same result as its C baseline.
 
