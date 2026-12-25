@@ -2,7 +2,7 @@
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 ![C+](https://img.shields.io/badge/C%2B-v0.3.3--alpha-6e40c9.svg)
-![Projects: 37](https://img.shields.io/badge/projects-37-brightgreen.svg)
+![Projects: 38](https://img.shields.io/badge/projects-38-brightgreen.svg)
 ![Release: v1.0.0](https://img.shields.io/badge/release-v1.0.0-blue.svg)
 ![Platform: macOS | Linux | Windows](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey.svg)
 
@@ -105,7 +105,7 @@ accept `--selftest` to run headless.
 
 ## Projects
 
-37 projects — 30 under `apps/` and 7 under `games/` — all ✅ shipped, each with a
+38 projects — 31 under `apps/` and 7 under `games/` — all ✅ shipped, each with a
 release build, tests and screenshots (the four newest games ship tests through the
 WASM smoke suite in `tests/wasm/`).
 
@@ -120,6 +120,7 @@ WASM smoke suite in `tests/wasm/`).
 | apps | **[cformat](apps/cformat/README.md)** | Token-based C+ source formatter: K&R/Allman braces, spacing, width wrapping, alignment, `--check`/`--diff`/in-place, `// fmt off` | Format throughput vs clang-format 17 | ✅ shipped |
 | apps | **[ccurl](apps/ccurl/README.md)** | HTTP/1.1 client library and curl-like CLI (TLS via OpenSSL, gzip/deflate, cookies, chunked, multipart, keep-alive) | Request latency and keep-alive throughput, 16 MiB download, gzip decode and HTTPS vs system curl | ✅ shipped |
 | apps | **[cmemcached](apps/cmemcached/README.md)** | memcached-compatible in-memory cache server (text protocol, expiry, slab-class LRU eviction) | Pipelined SET/GET throughput and latency vs a Python socket baseline | ✅ shipped |
+| apps | **[chaproxy](apps/chaproxy/README.md)** | HTTP + TCP load balancer: weighted round-robin / least-connections, active health checks, retries, timeouts, path routing, stats endpoint | Reverse-proxy throughput vs direct upstream, failover cost, TCP relay throughput | ✅ shipped |
 | apps | **[catatui](apps/catatui/README.md)** | Terminal UI toolkit with a double-buffered cell grid | Full-screen frame render rate (200×60 cell grid) | ✅ shipped |
 | apps | **[cpip](apps/cpip/README.md)** | Fast pip-like installer using a local wheel cache | Cached-package install time vs `pip` | ✅ shipped |
 | apps | **[uq](apps/uq/README.md)** | Zero-dependency YAML / JSON / XML / TOML converter | Conversion throughput and startup time | ✅ shipped |
@@ -225,6 +226,7 @@ One horizontal reel per group — each cell links to the project README. The row
 <td align="center" valign="top"><a href="apps/cpip/README.md"><img src="docs/screenshots/cpip/session.png" width="420" alt="cpip terminal session: install from a local wheelhouse, list, verify and uninstall"></a><br><b>cpip</b><br><sub>offline pip-like wheel installer</sub></td>
 <td align="center" valign="top"><a href="apps/uq/README.md"><img src="docs/screenshots/uq/session.png" width="420" alt="uq terminal session converting JSON to YAML and TOML, running two get queries, TOML and XML to JSON, and showing a parse error"></a><br><b>uq</b><br><sub>zero-dependency multi-format converter and query tool</sub></td>
 <td align="center" valign="top"><a href="apps/celf/README.md"><img src="docs/screenshots/celf/session.png" width="420" alt="celf inspecting a real Linux CI-built ELF64 binary: info, header, sections, symbols, notes, lookup and check"></a><br><b>celf</b><br><sub>ELF64 reader, writer and inspection utilities</sub></td>
+<td align="center" valign="top"><a href="apps/chaproxy/README.md"><img src="docs/screenshots/chaproxy/session.png" width="420" alt="chaproxy terminal session: round-robin requests across two backends, stats output and health-check ejection of a failing backend"></a><br><b>chaproxy</b><br><sub>HTTP + TCP load balancer</sub></td>
 </tr>
 </table>
 
@@ -346,6 +348,7 @@ baseline details.
 | **formula-cplus** | **80–134 fps** (12.5–7.5 ms/frame) for 20 cars + software 3D renderer across all 5 circuits; physics **0.03 ms/frame**; binary 441 KB, RSS 15.9 MB | — | [results](benchmarks/formula-cplus/results.md) |
 | **cwget** | 8 MiB resume **64.9 ms**; 32-file queue **219 ms**; cold start **30.5 ms**; 16 MiB loopback 191–210 ms | curl 8.13.0 (same libcurl): resume 169 ms, queue 5.43 s, start 210.8 ms; 16 MiB sequential 177.7 ms (1.18x slower) — segmented scales 1.59x/2.59x/5.30x with a per-connection cap | [results](benchmarks/cwget/results.md) |
 | **tic-tac-toe** | Impossible minimax AI **1.69–1.78 ms per game** (~0.2 ms per move); 920×660 software renderer **86–88 fps** (≈11.5 ms/frame); exhaustive proof: 569 terminal games, **0 player wins** | — | [results](benchmarks/tic-tac-toe/results.md) |
+| **chaproxy** | HTTP reverse proxy **1,769 req/s** (p50 1.33 ms) vs direct **5,612 req/s** (3.17× slower); failover with a dead upstream answers every request (762 req/s); TCP relay **276 MiB/s** vs 296 MiB/s direct; binary 218,568 B, RSS 5.8–7.6 MB | Direct upstream over keep-alive (same Python upstream) | [results](benchmarks/chaproxy/results.md) |
 | **blood-benchmarks** | C+ ports of 13 anomalyco/blood-benchmarks (42 workloads): 5 CLBG kernels, rapidhash V3, float parsing, JSON DOM, zlib/zstd/lz4/brotli on Silesia-12, markdown, yaml, regex: e.g. `nbody` 417 ms, `mandelbrot` 1092 ms, JSON twitter ×80 577 ms, markdown real-docs 58 ms (median of 3, Apple M2, Safe mode) | vs Blood/C/yyjson/PCRE2/etc. receipt numbers (EPYC) and local C references; C+ is **slower on every row** (Safe-mode checks), 1.1x–23x vs C on the same Mac; see README for per-suite tables | [results](benchmarks/blood-benchmarks/README.md) |
 
 ## Build, test, benchmark

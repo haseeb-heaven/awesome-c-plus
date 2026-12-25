@@ -1,0 +1,311 @@
+/* chaproxy statistics: counters and the text / JSON / Prometheus renderers
+ * served by the admin listener and the in-band stats path. */
+#ifndef CHAPROXY_STATS_HP
+#define CHAPROXY_STATS_HP
+
+#include "balance.hp"
+#include "config.hp"
+#include "util.hp"
+
+typedef struct GlobalStats {
+    unsigned long long accepts;
+    unsigned long long connections_total;
+    int active_connections;
+    unsigned long long requests_total;
+    unsigned long long succeeded;
+    unsigned long long failed;
+    unsigned long long retries;
+    unsigned long long client_errors;
+    unsigned long long upstream_errors;
+    unsigned long long bytes_client_in;
+    unsigned long long bytes_client_out;
+    unsigned long long bytes_upstream_out;
+    unsigned long long bytes_upstream_in;
+    unsigned long long status_2xx;
+    unsigned long long status_3xx;
+    unsigned long long status_4xx;
+    unsigned long long status_5xx;
+    unsigned long long tcp_connections;
+    unsigned long long tcp_failures;
+    unsigned long long tcp_bytes_c2u;
+    unsigned long long tcp_bytes_u2c;
+} GlobalStats;
+
+static void stats_json_string(Buf *out, const char *s) {
+    const char *p;
+    buf_append_str(out, "\"");
+    for (p = s ? s : ""; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c == '"' || c == '\\') {
+            char esc[3];
+            esc[0] = '\\';
+            esc[1] = (char)c;
+            esc[2] = 0;
+            buf_append_str(out, esc);
+        } else if (c == '\n') {
+            buf_append_str(out, "\\n");
+        } else if (c < 0x20) {
+            buf_printf(out, "\\u%04x", (unsigned)c);
+        } else {
+            buf_append(out, &c, 1);
+        }
+    }
+    buf_append_str(out, "\"");
+}
+
+static double stats_avg_latency_ms(const ServerStats *st) {
+    if (st->latency_count == 0)
+        return 0.0;
+    return (double)st->latency_us_sum / (double)st->latency_count / 1000.0;
+}
+
+static void stats_render_json(const Config *cfg, const GlobalStats *g, long long start_ms,
+                              long long now_ms, Buf *out) {
+    int i, j;
+    long long uptime_ms = now_ms - start_ms;
+    if (uptime_ms < 0)
+        uptime_ms = 0;
+    buf_reset(out);
+    buf_append_str(out, "{\n");
+    buf_printf(out, "  \"version\": \"%s\",\n", CHAPROXY_VERSION);
+    buf_printf(out, "  \"mode\": \"%s\",\n", cfg_mode_name(cfg->mode));
+    buf_printf(out, "  \"algorithm\": \"%s\",\n", cfg_algo_name(cfg->algorithm));
+    buf_append_str(out, "  \"listen\": ");
+    stats_json_string(out, cfg->listen_label);
+    buf_append_str(out, ",\n");
+    buf_printf(out, "  \"uptime_ms\": %lld,\n", uptime_ms);
+    buf_printf(out, "  \"uptime_seconds\": %.3f,\n", (double)uptime_ms / 1000.0);
+    buf_printf(out,
+               "  \"config\": {\"retries\": %d, \"connect_timeout_ms\": %d, "
+               "\"response_timeout_ms\": %d, \"idle_timeout_ms\": %d, "
+               "\"health_check_interval_ms\": %d, \"health_check_timeout_ms\": %d, "
+               "\"max_connections\": %d, \"max_body_bytes\": %lld, "
+               "\"healthy_threshold\": %d, \"unhealthy_threshold\": %d, "
+               "\"fail_open\": %s, \"keepalive\": %s},\n",
+               cfg->retries, cfg->connect_timeout_ms, cfg->response_timeout_ms,
+               cfg->idle_timeout_ms, cfg->health_interval_ms, cfg->health_timeout_ms,
+               cfg->max_connections, cfg->max_body_bytes, cfg->healthy_threshold,
+               cfg->unhealthy_threshold, cfg->fail_open ? "true" : "false",
+               cfg->keepalive ? "true" : "false");
+    buf_printf(out,
+               "  \"requests\": {\"total\": %llu, \"succeeded\": %llu, \"failed\": %llu, "
+               "\"retries\": %llu, \"client_errors\": %llu, \"upstream_errors\": %llu, "
+               "\"in_flight\": %llu},\n",
+               g->requests_total, g->succeeded, g->failed, g->retries, g->client_errors,
+               g->upstream_errors,
+               g->requests_total >= g->succeeded + g->failed
+                   ? g->requests_total - g->succeeded - g->failed
+                   : 0);
+    buf_printf(out,
+               "  \"connections\": {\"total\": %llu, \"active\": %d, \"accepts\": %llu},\n",
+               g->connections_total, g->active_connections, g->accepts);
+    buf_printf(out,
+               "  \"bytes\": {\"client_in\": %llu, \"client_out\": %llu, "
+               "\"upstream_out\": %llu, \"upstream_in\": %llu, \"tcp_client_to_upstream\": "
+               "%llu, \"tcp_upstream_to_client\": %llu},\n",
+               g->bytes_client_in, g->bytes_client_out, g->bytes_upstream_out,
+               g->bytes_upstream_in, g->tcp_bytes_c2u, g->tcp_bytes_u2c);
+    buf_printf(out,
+               "  \"status_classes\": {\"2xx\": %llu, \"3xx\": %llu, \"4xx\": %llu, "
+               "\"5xx\": %llu},\n",
+               g->status_2xx, g->status_3xx, g->status_4xx, g->status_5xx);
+    buf_printf(out,
+               "  \"tcp\": {\"connections\": %llu, \"failures\": %llu},\n",
+               g->tcp_connections, g->tcp_failures);
+    buf_append_str(out, "  \"pools\": [\n");
+    for (i = 0; i < cfg->npools; i++) {
+        const Pool *pool = &cfg->pools[i];
+        buf_append_str(out, "    {\"name\": ");
+        stats_json_string(out, pool->name);
+        buf_append_str(out, ", \"algorithm\": ");
+        stats_json_string(out, cfg_algo_name(balance_pool_algorithm(cfg, i)));
+        buf_printf(out,
+                   ", \"requests\": %llu, \"succeeded\": %llu, \"failed\": %llu, "
+                   "\"retries\": %llu, \"in_flight\": %d, \"bytes_in\": %llu, "
+                   "\"bytes_out\": %llu, \"servers\": [",
+                   pool->requests, pool->succeeded, pool->failed, pool->retries,
+                   pool->inflight, pool->bytes_in, pool->bytes_out);
+        for (j = 0; j < pool->server_count; j++) {
+            const Server *s = &cfg->servers[pool->server_start + j];
+            if (j > 0)
+                buf_append_str(out, ", ");
+            buf_append_str(out, "{\"address\": ");
+            stats_json_string(out, s->label);
+            buf_printf(out,
+                       ", \"weight\": %d, \"healthy\": %s, \"state\": \"%s\", "
+                       "\"active\": %d, \"requests\": %llu, \"failures\": %llu, "
+                       "\"retries\": %llu, \"bytes_in\": %llu, \"bytes_out\": %llu, "
+                       "\"avg_latency_ms\": %.3f, \"health_checks\": %llu, "
+                       "\"health_failures\": %llu, \"consecutive_failures\": %d, "
+                       "\"state_changes\": %d, \"last_check_age_ms\": %lld, "
+                       "\"status_2xx\": %llu, \"status_3xx\": %llu, \"status_4xx\": %llu, "
+                       "\"status_5xx\": %llu}",
+                       s->weight, s->healthy ? "true" : "false",
+                       s->healthy ? "healthy" : "unhealthy", s->st.active, s->st.requests,
+                       s->st.failures, s->st.retries, s->st.bytes_in, s->st.bytes_out,
+                       stats_avg_latency_ms(&s->st), s->st.health_checks,
+                       s->st.health_failures, s->consec_fail, s->state_changes,
+                       s->last_check_ms > 0 ? now_ms - s->last_check_ms : -1,
+                       s->st.status_2xx, s->st.status_3xx, s->st.status_4xx,
+                       s->st.status_5xx);
+        }
+        buf_append_str(out, "]}");
+        if (i + 1 < cfg->npools)
+            buf_append_str(out, ",");
+        buf_append_str(out, "\n");
+    }
+    buf_append_str(out, "  ]\n}\n");
+}
+
+static void stats_render_text(const Config *cfg, const GlobalStats *g, long long start_ms,
+                              long long now_ms, Buf *out) {
+    int i, j;
+    long long uptime_ms = now_ms - start_ms;
+    if (uptime_ms < 0)
+        uptime_ms = 0;
+    buf_reset(out);
+    buf_printf(out, "chaproxy %s  uptime %.1fs  mode=%s  algorithm=%s  listen=%s\n",
+               CHAPROXY_VERSION, (double)uptime_ms / 1000.0, cfg_mode_name(cfg->mode),
+               cfg_algo_name(cfg->algorithm), cfg->listen_label);
+    if (cfg->mode == MODE_TCP) {
+        buf_printf(out,
+                   "connections: total=%llu active=%d failures=%llu bytes_up=%llu "
+                   "bytes_down=%llu\n",
+                   g->tcp_connections, g->active_connections, g->tcp_failures,
+                   g->tcp_bytes_c2u, g->tcp_bytes_u2c);
+    } else {
+        buf_printf(out,
+                   "requests: total=%llu ok=%llu failed=%llu retries=%llu in_flight=%llu "
+                   "client_errors=%llu upstream_errors=%llu\n",
+                   g->requests_total, g->succeeded, g->failed, g->retries,
+                   g->requests_total - g->succeeded - g->failed, g->client_errors,
+                   g->upstream_errors);
+        buf_printf(out, "status: 2xx=%llu 3xx=%llu 4xx=%llu 5xx=%llu\n", g->status_2xx,
+                   g->status_3xx, g->status_4xx, g->status_5xx);
+        buf_printf(out,
+                   "bytes: client_in=%llu client_out=%llu upstream_out=%llu "
+                   "upstream_in=%llu\n",
+                   g->bytes_client_in, g->bytes_client_out, g->bytes_upstream_out,
+                   g->bytes_upstream_in);
+    }
+    for (i = 0; i < cfg->npools; i++) {
+        const Pool *pool = &cfg->pools[i];
+        buf_printf(out,
+                   "pool %s  algorithm=%s  requests=%llu ok=%llu failed=%llu retries=%llu "
+                   "in_flight=%d\n",
+                   pool->name, cfg_algo_name(balance_pool_algorithm(cfg, i)), pool->requests,
+                   pool->succeeded, pool->failed, pool->retries, pool->inflight);
+        for (j = 0; j < pool->server_count; j++) {
+            const Server *s = &cfg->servers[pool->server_start + j];
+            buf_printf(out,
+                       "  server %-22s weight=%d state=%-9s active=%d requests=%llu "
+                       "failures=%llu retries=%llu avg_ms=%.2f checks=%llu "
+                       "check_failures=%llu\n",
+                       s->label, s->weight, s->healthy ? "healthy" : "unhealthy",
+                       s->st.active, s->st.requests, s->st.failures, s->st.retries,
+                       stats_avg_latency_ms(&s->st), s->st.health_checks,
+                       s->st.health_failures);
+        }
+    }
+}
+
+static void stats_render_prometheus(const Config *cfg, const GlobalStats *g,
+                                    long long start_ms, long long now_ms, Buf *out) {
+    int i, j;
+    long long uptime_ms = now_ms - start_ms;
+    if (uptime_ms < 0)
+        uptime_ms = 0;
+    buf_reset(out);
+    buf_append_str(out, "# HELP chaproxy_build_info Build information.\n");
+    buf_append_str(out, "# TYPE chaproxy_build_info gauge\n");
+    buf_printf(out, "chaproxy_build_info{version=\"%s\",mode=\"%s\",algorithm=\"%s\"} 1\n",
+               CHAPROXY_VERSION, cfg_mode_name(cfg->mode), cfg_algo_name(cfg->algorithm));
+    buf_append_str(out, "# TYPE chaproxy_uptime_seconds gauge\n");
+    buf_printf(out, "chaproxy_uptime_seconds %.3f\n", (double)uptime_ms / 1000.0);
+    buf_append_str(out, "# TYPE chaproxy_requests_total counter\n");
+    buf_printf(out, "chaproxy_requests_total %llu\n", g->requests_total);
+    buf_append_str(out, "# TYPE chaproxy_requests_succeeded_total counter\n");
+    buf_printf(out, "chaproxy_requests_succeeded_total %llu\n", g->succeeded);
+    buf_append_str(out, "# TYPE chaproxy_requests_failed_total counter\n");
+    buf_printf(out, "chaproxy_requests_failed_total %llu\n", g->failed);
+    buf_append_str(out, "# TYPE chaproxy_request_retries_total counter\n");
+    buf_printf(out, "chaproxy_request_retries_total %llu\n", g->retries);
+    buf_append_str(out, "# TYPE chaproxy_client_errors_total counter\n");
+    buf_printf(out, "chaproxy_client_errors_total %llu\n", g->client_errors);
+    buf_append_str(out, "# TYPE chaproxy_upstream_errors_total counter\n");
+    buf_printf(out, "chaproxy_upstream_errors_total %llu\n", g->upstream_errors);
+    buf_append_str(out, "# TYPE chaproxy_connections_total counter\n");
+    buf_printf(out, "chaproxy_connections_total %llu\n", g->connections_total);
+    buf_append_str(out, "# TYPE chaproxy_connections_active gauge\n");
+    buf_printf(out, "chaproxy_connections_active %d\n", g->active_connections);
+    buf_append_str(out, "# TYPE chaproxy_requests_in_flight gauge\n");
+    buf_printf(out, "chaproxy_requests_in_flight %llu\n",
+               g->requests_total >= g->succeeded + g->failed
+                   ? g->requests_total - g->succeeded - g->failed
+                   : 0);
+    buf_append_str(out, "# TYPE chaproxy_response_status_total counter\n");
+    buf_printf(out, "chaproxy_response_status_total{class=\"2xx\"} %llu\n", g->status_2xx);
+    buf_printf(out, "chaproxy_response_status_total{class=\"3xx\"} %llu\n", g->status_3xx);
+    buf_printf(out, "chaproxy_response_status_total{class=\"4xx\"} %llu\n", g->status_4xx);
+    buf_printf(out, "chaproxy_response_status_total{class=\"5xx\"} %llu\n", g->status_5xx);
+    buf_append_str(out, "# TYPE chaproxy_bytes_total counter\n");
+    buf_printf(out, "chaproxy_bytes_total{direction=\"client_in\"} %llu\n", g->bytes_client_in);
+    buf_printf(out, "chaproxy_bytes_total{direction=\"client_out\"} %llu\n", g->bytes_client_out);
+    buf_printf(out, "chaproxy_bytes_total{direction=\"upstream_out\"} %llu\n",
+               g->bytes_upstream_out);
+    buf_printf(out, "chaproxy_bytes_total{direction=\"upstream_in\"} %llu\n",
+               g->bytes_upstream_in);
+    buf_printf(out, "chaproxy_bytes_total{direction=\"tcp_up\"} %llu\n", g->tcp_bytes_c2u);
+    buf_printf(out, "chaproxy_bytes_total{direction=\"tcp_down\"} %llu\n", g->tcp_bytes_u2c);
+    for (i = 0; i < cfg->npools; i++) {
+        const Pool *pool = &cfg->pools[i];
+        buf_printf(out, "chaproxy_pool_requests_total{pool=\"%s\"} %llu\n", pool->name,
+                   pool->requests);
+        buf_printf(out, "chaproxy_pool_requests_failed_total{pool=\"%s\"} %llu\n", pool->name,
+                   pool->failed);
+        buf_printf(out, "chaproxy_pool_retries_total{pool=\"%s\"} %llu\n", pool->name,
+                   pool->retries);
+        for (j = 0; j < pool->server_count; j++) {
+            const Server *s = &cfg->servers[pool->server_start + j];
+            buf_printf(out,
+                       "chaproxy_server_healthy{pool=\"%s\",server=\"%s\"} %d\n",
+                       pool->name, s->label, s->healthy ? 1 : 0);
+            buf_printf(out,
+                       "chaproxy_server_active_connections{pool=\"%s\",server=\"%s\"} %d\n",
+                       pool->name, s->label, s->st.active);
+            buf_printf(out,
+                       "chaproxy_server_requests_total{pool=\"%s\",server=\"%s\"} %llu\n",
+                       pool->name, s->label, s->st.requests);
+            buf_printf(out,
+                       "chaproxy_server_failures_total{pool=\"%s\",server=\"%s\"} %llu\n",
+                       pool->name, s->label, s->st.failures);
+            buf_printf(out,
+                       "chaproxy_server_retries_total{pool=\"%s\",server=\"%s\"} %llu\n",
+                       pool->name, s->label, s->st.retries);
+            buf_printf(out,
+                       "chaproxy_server_health_checks_total{pool=\"%s\",server=\"%s\"} %llu\n",
+                       pool->name, s->label, s->st.health_checks);
+            buf_printf(out,
+                       "chaproxy_server_health_failures_total{pool=\"%s\",server=\"%s\"} %llu\n",
+                       pool->name, s->label, s->st.health_failures);
+            buf_printf(out,
+                       "chaproxy_server_latency_seconds_sum{pool=\"%s\",server=\"%s\"} %.6f\n",
+                       pool->name, s->label, (double)s->st.latency_us_sum / 1000000.0);
+            buf_printf(out,
+                       "chaproxy_server_latency_seconds_count{pool=\"%s\",server=\"%s\"} "
+                       "%llu\n",
+                       pool->name, s->label, s->st.latency_count);
+        }
+    }
+}
+
+static void stats_render_index(Buf *out) {
+    buf_reset(out);
+    buf_append_str(out, "chaproxy admin endpoints:\n");
+    buf_append_str(out, "  GET /stats        human readable summary\n");
+    buf_append_str(out, "  GET /stats.json   JSON snapshot\n");
+    buf_append_str(out, "  GET /metrics      Prometheus text exposition\n");
+    buf_append_str(out, "  GET /health       liveness probe (200 ok)\n");
+}
+
+#endif /* CHAPROXY_STATS_HP */
