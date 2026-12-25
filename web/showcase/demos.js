@@ -265,15 +265,28 @@ window.CPLUS_DEMOS = [
     "wasm": "snake"
   },
   {
-    "id": "tic-tac-toe-cli",
+    "id": "tic-tac-toe-gui",
     "name": "tic-tac-toe",
     "category": "Games",
-    "summary": "Terminal tic-tac-toe against a deterministic opponent, built as a WebAssembly terminal app.",
+    "summary": "Tic-tac-toe as a drawn board game in Modern C+: animated X and O strokes, mouse hover and click-to-play, arrow-key cursor, deterministic Easy / Medium / Impossible (perfect minimax) AI and a wins / draws / losses scoreboard \u2014 the same core drives the SDL3 window.",
     "source": "apps/tic-tac-toe",
     "sourceUrl": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/apps/tic-tac-toe/README.md",
-    "run": "cd apps/tic-tac-toe && ./build.sh && printf '5\\n2\\nq\\n' | ./bin/tic-tac-toe",
+    "run": "cd apps/tic-tac-toe && ./build.sh && ./bin/tic-tac-toe",
     "mode": "browser",
+    "screenshot": "shots/tic-tac-toe-gui.png",
     "wasm": "tic-tac-toe"
+  },
+  {
+    "id": "tic-tac-toe-cli",
+    "name": "Tic-Tac-Toe (CLI game)",
+    "category": "Games",
+    "summary": "Terminal tic-tac-toe against a deterministic opponent, in C+ classes.",
+    "source": "examples/apps/games/tic_tac_toe_cli.cp",
+    "playground": "tic-tac-toe-cli",
+    "run": "printf '5\\n1\\n9\\nq\\n' | ./build/c+ build examples/apps/games/tic_tac_toe_cli.cp --default -I. -o /tmp/ttt && /tmp/ttt",
+    "mode": "browser",
+    "sourceUrl": "https://github.com/haseeb-heaven/c-plus/blob/develop/examples/apps/games/tic_tac_toe_cli.cp",
+    "origin": "c-plus"
   },
   {
     "id": "olive-sdl",

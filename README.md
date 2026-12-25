@@ -69,8 +69,8 @@ xattr -d com.apple.quarantine uq-macos-arm64 2>/dev/null || true
 
 The CLI tools and demos are self-contained and link only the system library
 (`/usr/lib/libSystem.B.dylib`). The windowed desktop apps (`smoo`, `red-browser`,
-`macos-launcher`, `theos-reader`, `sewing-pattern`) and games (`last-drop`,
-`formula-cplus`) use the system SDL3 shared library, so install it once with
+`macos-launcher`, `theos-reader`, `sewing-pattern`, `tic-tac-toe`) and games (`last-drop`,
+`formula-cplus`, `snake`, `maze-3d`, `retro-maze-3d`, `pacman`, `doom-cplus`) use the system SDL3 shared library, so install it once with
 Homebrew before running them:
 
 ```sh
@@ -133,7 +133,7 @@ WASM smoke suite in `tests/wasm/`).
 | apps | **[sewing-pattern](apps/sewing-pattern/README.md)** | Cloth simulation and pattern layout tool | Simulation step rate and frame time | ✅ shipped |
 | games | **[doom-cplus](games/doom-cplus/README.md)** | Real DOOM Episode 1 shareware in Modern C+ (ported from R44VC0RP/bloom), SDL3 desktop + browser WASM (Play at `web/index.html?app=doom`) | Engine tics per second, binary size, RSS | ✅ shipped |
 | games | **[last-drop](games/last-drop/README.md)** | Port of rohit's Last Drop: slingshot, heartbeat ring, blood flood, 3 bosses | Frame rate / frame time at target resolution | ✅ shipped |
-| apps | **[tic-tac-toe](apps/tic-tac-toe/README.md)** | Terminal tic-tac-toe against a deterministic opponent (native + WASM) | Move selection correctness | ✅ shipped |
+| apps | **[tic-tac-toe](apps/tic-tac-toe/README.md)** | SDL3 + WASM tic-tac-toe: drawn board, animated X/O strokes, mouse + keyboard, Easy / Medium / Impossible (perfect minimax) AI and scoreboard | Render frame rate and perfect-play AI correctness | ✅ shipped |
 | games | **[formula-cplus](games/formula-cplus/README.md)** | 3D Formula Blood in Modern C+ (port of robzilla1738/Formula-Blood): 5 B-L-O-O-D circuits, 20 cars, 10 teams, pit stops, championship | Frame rate on all 5 circuits, software 3D renderer | ✅ shipped |
 | games | **[snake](games/snake/README.md)** | Classic grid snake (native SDL3 + WASM canvas) | 60 fps grid render | ✅ shipped |
 | games | **[maze-3d](games/maze-3d/README.md)** | First-person 16×16 raycast maze (native SDL3 + WASM canvas) | 60 fps raycast render | ✅ shipped |
@@ -142,11 +142,12 @@ WASM smoke suite in `tests/wasm/`).
 
 ## Run in the browser (WASM)
 
-`web/index.html` is a self-contained showcase page: **7 games** render to a
+`web/index.html` is a self-contained showcase page: **8 games** render to a
 canvas (last-drop, formula-cplus, snake, maze-3d, retro-maze-3d, pacman,
-**doom-cplus** — the real DOOM Episode 1 with FM-synth audio) with keyboard,
-swipe and on-screen D-pad input, and **6 CLI tools** run behind a small
-terminal (uq, python-parser, cplusdb, mu --mock, cpip, tic-tac-toe). Every
+**tic-tac-toe** — mouse hover/click plus keyboard and minimax AI — and
+**doom-cplus**, the real DOOM Episode 1 with FM-synth audio) with keyboard,
+swipe, on-screen D-pad and pointer input, and **5 CLI tools** run behind a
+small terminal (uq, python-parser, cplusdb, mu --mock, cpip). Every
 `.wasm` under `web/wasm/` is compiled from the same Modern C+ sources as the
 native binaries — `c+ --emit-c`, then `clang --target=wasm32 -nostdlib` with
 the freestanding mini-libc in `web/wasm_shim/` (no emscripten, no wasi-sdk).
@@ -258,6 +259,7 @@ One horizontal reel per group — each cell links to the project README. The row
 <td align="center" valign="top"><a href="games/last-drop/README.md"><img src="docs/screenshots/last-drop/last-drop-spine.png" width="420" alt="last-drop, a Modern C+ port of rohit's Last Drop, THE SPINE stage"></a><br><b>last-drop</b><br><sub>slingshot, heartbeat ring, blood flood, three bosses</sub></td>
 <td align="center" valign="top"><a href="games/last-drop/README.md"><img src="docs/screenshots/last-drop/last-drop-flood.png" width="420" alt="the FLOOD stage: a full pull unleashes the tsunami"></a><br><b>last-drop</b><br><sub>the FLOOD stage: a full pull unleashes the tsunami</sub></td>
 <td align="center" valign="top"><a href="games/formula-cplus/README.md"><img src="docs/screenshots/formula-cplus/formula-bastion.png" width="420" alt="formula-cplus: Formula Blood in Modern C+, a 20-car grid through Bastion"></a><br><b>formula-cplus</b><br><sub>Formula Blood in 3D: five circuits that spell B L O O D</sub></td>
+<td align="center" valign="top"><a href="apps/tic-tac-toe/README.md"><img src="docs/screenshots/tic-tac-toe/tic-tac-toe-gui.png" width="420" alt="tic-tac-toe SDL3 window after a win: gold winning line through three X marks and the 1/0/0 scoreboard"></a><br><b>tic-tac-toe</b><br><sub>drawn board, animated X/O, minimax AI (SDL3 + WASM)</sub></td>
 <td align="center" valign="top"><a href="games/snake/README.md"><img src="games/snake/snake-wasm.png" width="420" alt="snake game frame rendered by the C+ WASM build"></a><br><b>snake</b><br><sub>classic grid snake, native + WASM</sub></td>
 <td align="center" valign="top"><a href="games/maze-3d/README.md"><img src="games/maze-3d/maze3d-wasm.png" width="420" alt="maze-3d first-person raycast frame rendered by the C+ WASM build"></a><br><b>maze-3d</b><br><sub>first-person 16×16 raycast maze</sub></td>
 <td align="center" valign="top"><a href="games/retro-maze-3d/README.md"><img src="games/retro-maze-3d/retro-maze-wasm.png" width="420" alt="retro-maze-3d GameBoy-green maze frame rendered by the C+ WASM build"></a><br><b>retro-maze-3d</b><br><sub>GameBoy-green maze with stamina and timer</sub></td>
@@ -298,6 +300,7 @@ baseline details.
 | **doom-cplus** | **1219 tics/s** on E1M1 (0.82 ms/tic, 35× realtime at 35 Hz); 991–1957 tics/s across maps; binary 164.9 KiB | Peak RSS 23.2 MiB (proof run) / 32.8 MiB (SDL3 host) | [results](benchmarks/doom-cplus/results.md) |
 | **last-drop** | **89 fps** (11.18 ms) at 300 frames → 82 fps at 600 → **92 fps** (10.93 ms) at 1200, 960×600 software 3D renderer + blood flood mesh | — | [results](benchmarks/last-drop/results.md) |
 | **formula-cplus** | **80–134 fps** (12.5–7.5 ms/frame) for 20 cars + software 3D renderer across all 5 circuits; physics **0.03 ms/frame**; binary 441 KB, RSS 15.9 MB | — | [results](benchmarks/formula-cplus/results.md) |
+| **tic-tac-toe** | Impossible minimax AI **1.69–1.78 ms per game** (~0.2 ms per move); 920×660 software renderer **86–88 fps** (≈11.5 ms/frame); exhaustive proof: 569 terminal games, **0 player wins** | — | [results](benchmarks/tic-tac-toe/results.md) |
 | **blood-benchmarks** | C+ ports of 13 anomalyco/blood-benchmarks (42 workloads): 5 CLBG kernels, rapidhash V3, float parsing, JSON DOM, zlib/zstd/lz4/brotli on Silesia-12, markdown, yaml, regex: e.g. `nbody` 417 ms, `mandelbrot` 1092 ms, JSON twitter ×80 577 ms, markdown real-docs 58 ms (median of 3, Apple M2, Safe mode) | vs Blood/C/yyjson/PCRE2/etc. receipt numbers (EPYC) and local C references; C+ is **slower on every row** (Safe-mode checks), 1.1x–23x vs C on the same Mac; see README for per-suite tables | [results](benchmarks/blood-benchmarks/README.md) |
 
 ## Build, test, benchmark

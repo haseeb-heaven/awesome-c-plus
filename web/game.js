@@ -314,6 +314,45 @@
     window.addEventListener('keyup', hnd.onKeyUp);
     window.addEventListener('blur', hnd.onBlur);
 
+    /* pointer games (tic-tac-toe): hover + click in canvas pixel space */
+    if (typeof e.cp_pointer === 'function') {
+      var toCanvas = function (ev) {
+        var r = canvas.getBoundingClientRect();
+        var w = r.width || 1, h = r.height || 1;
+        return [
+          Math.round((ev.clientX - r.left) * canvas.width / w),
+          Math.round((ev.clientY - r.top) * canvas.height / h)
+        ];
+      };
+      hnd.onCanvasPointerMove = function (ev) {
+        if (ev.pointerType === 'touch') return;
+        var p = toCanvas(ev);
+        e.cp_pointer(p[0], p[1], 0);
+      };
+      hnd.onCanvasPointerLeave = function () { e.cp_pointer(-1, -1, 0); };
+      hnd.onCanvasPointerDown = function (ev) {
+        if (ev.button !== undefined && ev.button !== 0) return;
+        ev.preventDefault();
+        resumeAudio();
+        var p = toCanvas(ev);
+        e.cp_pointer(p[0], p[1], 1);
+        if (canvas.focus) canvas.focus();
+      };
+      canvas.style.touchAction = 'none';
+      canvas.style.cursor = 'pointer';
+      canvas.addEventListener('pointermove', hnd.onCanvasPointerMove);
+      canvas.addEventListener('pointerleave', hnd.onCanvasPointerLeave);
+      canvas.addEventListener('pointerdown', hnd.onCanvasPointerDown);
+      hnd.pointer = true;
+      var prevPointerCleanup = hnd.cleanup;
+      hnd.cleanup = function () {
+        canvas.removeEventListener('pointermove', hnd.onCanvasPointerMove);
+        canvas.removeEventListener('pointerleave', hnd.onCanvasPointerLeave);
+        canvas.removeEventListener('pointerdown', hnd.onCanvasPointerDown);
+        if (prevPointerCleanup) prevPointerCleanup();
+      };
+    }
+
     /* slingshot games (last-drop): drag back from the drop and release */
     if (e.cp_drag) {
       var drag = { on: false, x0: 0, y0: 0 };
@@ -347,8 +386,10 @@
     }
     var audioStream = typeof e.cp_audio_ptr === 'function' ? startAudioStream(e) : null;
     hnd.lastTic = audioStream && e.cp_tic ? e.cp_tic() : 0;
-    if (canvas.parentNode) addDpad(hnd, canvas.parentNode);
-    addSwipe(hnd, canvas);
+    if (!hnd.pointer) {
+      if (canvas.parentNode) addDpad(hnd, canvas.parentNode);
+      addSwipe(hnd, canvas);
+    }
     var prevCleanup = hnd.cleanup;
     hnd.cleanup = function () {
       if (audioStream) audioStream.stop();
