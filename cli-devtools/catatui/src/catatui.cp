@@ -1,14 +1,17 @@
 /* catatui — a terminal UI toolkit in C+ (Ratatui-equivalent subset).
  *
+ * Modern C+: the cell grid is a `vector<Cell, arena>` owned by the `Buffer`
+ * class, the ANSI output buffer is a `string<arena>`, the column-width table
+ * is a `vector<int, arena>`, and every lifetime is an RAII class with drop().
+ *
  * Core pieces:
- *   - double-buffered cell grid (flat arena of cells)
+ *   - double-buffered cell grid (arena-backed cell vector)
  *   - widgets: block, paragraph, list, gauge, sparkline, table (+ Rect layout splits)
  *   - ANSI diff writer (only changed cells are emitted)
  *   - resource-managed terminal guard restoring termios / screen on exit or error
  *   - interactive dashboard demo and non-interactive snapshot / bench modes
  */
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
 #include <stdarg.h>
@@ -18,6 +21,8 @@
 #include <sys/select.h>
 #include <sys/ioctl.h>
 #include <time.h>
+#include "stdlib/ctl/vector.hp"
+#include "stdlib/ctl/string.hp"
 
 #define CT_DEFAULT 16
 #define CT_BTNONE  255
@@ -55,68 +60,100 @@ typedef struct {
 } Cell;
 
 typedef struct {
-    Cell *cells;
-    int w;
-    int h;
-} Buffer;
-
-typedef struct {
     int x;
     int y;
     int w;
     int h;
 } Rect;
 
-static int ct_utf8_encode(uint32_t cp, char *out);
+/* Flat cell grid backed by an arena-policy vector. Every read/write goes
+ * through the bounds-checked get()/set() accessors instead of raw indexing. */
+class Buffer {
+    vector<Cell, arena> cells;
+    int w;
+    int h;
 
-/* ------------------------------------------------------------------ */
-/* Byte buffer with printf-style append                                */
-/* ------------------------------------------------------------------ */
-
-class Out {
-    char *data;
-    size_t len;
-    size_t cap;
-
-    Out() {
-        this->data = (char *)0;
-        this->len = 0;
-        this->cap = 0;
+    Buffer() {
+        this->w = 0;
+        this->h = 0;
     }
 
     void drop(void) {
-        free(this->data);
-        this->data = (char *)0;
-        this->len = 0;
-        this->cap = 0;
+        this->cells.drop();
+        this->w = 0;
+        this->h = 0;
+    }
+
+    int init(int ww, int hh) {
+        if (ww <= 0 || hh <= 0) return -1;
+        this->cells.clear();
+        this->w = ww;
+        this->h = hh;
+        Cell blank;
+        blank.cp = ' ';
+        blank.fg = CT_DEFAULT;
+        blank.bg = CT_DEFAULT;
+        blank.attrs = 0;
+        blank._pad = 0;
+        int n = ww * hh;
+        for (int i = 0; i < n; i++) this->cells.push(blank);
+        return 0;
+    }
+
+    void clear(void) {
+        Cell blank;
+        blank.cp = ' ';
+        blank.fg = CT_DEFAULT;
+        blank.bg = CT_DEFAULT;
+        blank.attrs = 0;
+        blank._pad = 0;
+        int n = this->w * this->h;
+        for (int i = 0; i < n; i++) this->cells.set((size_t)i, blank);
+    }
+
+    Cell get(int x, int y) {
+        return this->cells.at((size_t)(y * this->w + x));
+    }
+
+    void set(int x, int y, Cell c) {
+        this->cells.set((size_t)(y * this->w + x), c);
+    }
+
+    int width(void) {
+        return this->w;
+    }
+
+    int height(void) {
+        return this->h;
+    }
+};
+
+static int ct_utf8_encode(uint32_t cp, char *out);
+
+/* ------------------------------------------------------------------ */
+/* Byte buffer with printf-style append (arena-backed string)          */
+/* ------------------------------------------------------------------ */
+
+class Out {
+    string<arena> text;
+
+    Out() {
+    }
+
+    void drop(void) {
+        this->text.drop();
     }
 
     void reset(void) {
-        this->len = 0;
-        if (this->data != (char *)0) this->data[0] = 0;
-    }
-
-    void reserve(size_t extra) {
-        size_t need = this->len + extra + 1u;
-        if (need <= this->cap) return;
-        size_t ncap = this->cap == 0u ? 4096u : this->cap;
-        while (ncap < need) ncap *= 2u;
-        char *next = (char *)realloc(this->data, ncap);
-        if (next == (char *)0) abort();
-        this->data = next;
-        this->cap = ncap;
-        this->data[this->len] = 0;
+        this->text.clear();
     }
 
     void append_n(const char *p, size_t n) {
-        this->reserve(n);
-        if (n > 0u) memcpy(this->data + this->len, p, n);
-        this->len += n;
-        this->data[this->len] = 0;
+        for (size_t i = 0; i < n; i++) this->text.push(p[i]);
     }
 
     void append(const char *s) {
-        this->append_n(s, strlen(s));
+        this->text.append(s);
     }
 
     void append_cp(uint32_t cp) {
@@ -126,32 +163,23 @@ class Out {
     }
 
     void printf(const char *fmt, ...) {
-        char tmp[512];
+        char tmp[1024];
         va_list ap;
         va_start(ap, fmt);
         int n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
         va_end(ap);
         if (n < 0) return;
-        if ((size_t)n < sizeof(tmp)) {
-            this->append_n(tmp, (size_t)n);
-            return;
-        }
-        char *big = (char *)malloc((size_t)n + 1u);
-        if (big == (char *)0) abort();
-        va_list ap2;
-        va_start(ap2, fmt);
-        vsnprintf(big, (size_t)n + 1u, fmt, ap2);
-        va_end(ap2);
-        this->append_n(big, (size_t)n);
-        free(big);
+        size_t len = (size_t)n < sizeof(tmp) ? (size_t)n : sizeof(tmp) - 1u;
+        this->append_n(tmp, len);
     }
 
     const char *cstr(void) {
-        return this->data == (char *)0 ? "" : this->data;
+        const char *s = this->text.c_str();
+        return s == (const char *)0 ? "" : s;
     }
 
     size_t size(void) {
-        return this->len;
+        return this->text.length();
     }
 };
 
@@ -214,55 +242,35 @@ static int ct_cp_width(uint32_t cp) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Buffer (flat arena of cells)                                        */
+/* Buffer helpers (operate on the arena-backed cell grid)              */
 /* ------------------------------------------------------------------ */
 
 static int ct_buf_init(Buffer *b, int w, int h) {
-    if (w <= 0 || h <= 0) return -1;
-    b->cells = (Cell *)malloc((size_t)w * (size_t)h * sizeof(Cell));
-    if (b->cells == (Cell *)0) return -1;
-    b->w = w;
-    b->h = h;
-    for (int i = 0; i < w * h; i++) {
-        b->cells[i].cp = ' ';
-        b->cells[i].fg = CT_DEFAULT;
-        b->cells[i].bg = CT_DEFAULT;
-        b->cells[i].attrs = 0;
-        b->cells[i]._pad = 0;
-    }
-    return 0;
-}
-
-static void ct_buf_free(Buffer *b) {
-    free(b->cells);
-    b->cells = (Cell *)0;
-    b->w = 0;
-    b->h = 0;
+    return b->init(w, h);
 }
 
 static void ct_buf_clear(Buffer *b) {
-    for (int i = 0; i < b->w * b->h; i++) {
-        b->cells[i].cp = ' ';
-        b->cells[i].fg = CT_DEFAULT;
-        b->cells[i].bg = CT_DEFAULT;
-        b->cells[i].attrs = 0;
-    }
+    b->clear();
 }
 
 static void ct_buf_put(Buffer *b, int x, int y, uint32_t cp, Style st) {
-    if (x < 0 || y < 0 || x >= b->w || y >= b->h) return;
-    Cell *c = &b->cells[y * b->w + x];
-    c->cp = cp;
-    c->fg = st.fg;
-    c->bg = st.bg;
-    c->attrs = st.attrs;
+    if (x < 0 || y < 0 || x >= b->width() || y >= b->height()) return;
+    Cell c;
+    c.cp = cp;
+    c.fg = st.fg;
+    c.bg = st.bg;
+    c.attrs = st.attrs;
+    c._pad = 0;
+    b->set(x, y, c);
     int w = ct_cp_width(cp);
-    if (w == 2 && x + 1 < b->w) {
-        Cell *c2 = &b->cells[y * b->w + x + 1];
-        c2->cp = 0; /* continuation cell */
-        c2->fg = st.fg;
-        c2->bg = st.bg;
-        c2->attrs = st.attrs;
+    if (w == 2 && x + 1 < b->width()) {
+        Cell c2;
+        c2.cp = 0; /* continuation cell */
+        c2.fg = st.fg;
+        c2.bg = st.bg;
+        c2.attrs = st.attrs;
+        c2._pad = 0;
+        b->set(x + 1, y, c2);
     }
 }
 
@@ -562,8 +570,7 @@ static void ct_table(Buffer *b, Rect area, const char *const *headers, int ncols
                      const char *const *cells, int nrows, const int *widths,
                      int selected, Style head, Style base, Style sel, Style sep) {
     if (area.w <= 0 || area.h <= 0 || ncols <= 0) return;
-    int *cw = (int *)malloc((size_t)ncols * sizeof(int));
-    if (cw == (int *)0) return;
+    vector<int, arena> cw;
     int total = 0;
     for (int c = 0; c < ncols; c++) {
         int w = widths[c];
@@ -576,7 +583,7 @@ static void ct_table(Buffer *b, Rect area, const char *const *headers, int ncols
             w += 2;
             if (w < 4) w = 4;
         }
-        cw[c] = w;
+        cw.push(w);
         total += w;
     }
     if (total > area.w) {
@@ -584,9 +591,9 @@ static void ct_table(Buffer *b, Rect area, const char *const *headers, int ncols
         while (total > area.w) {
             int widest = 0;
             for (int c = 1; c < ncols; c++)
-                if (cw[c] > cw[widest]) widest = c;
-            if (cw[widest] <= 3) break;
-            cw[widest]--;
+                if (cw.at((size_t)c) > cw.at((size_t)widest)) widest = c;
+            if (cw.at((size_t)widest) <= 3) break;
+            cw.set((size_t)widest, cw.at((size_t)widest) - 1);
             total--;
         }
     }
@@ -594,20 +601,20 @@ static void ct_table(Buffer *b, Rect area, const char *const *headers, int ncols
     if (row < area.h) {
         int x = area.x;
         for (int c = 0; c < ncols && x < area.x + area.w; c++) {
-            int w = cw[c];
+            int w = cw.at((size_t)c);
             if (x + w > area.x + area.w) w = area.x + area.w - x;
             ct_buf_text(b, x, area.y + row, w, headers[c], head);
-            x += cw[c];
+            x += cw.at((size_t)c);
         }
         row++;
     }
     if (row < area.h) {
         int x = area.x;
         for (int c = 0; c < ncols && x < area.x + area.w; c++) {
-            int w = cw[c];
+            int w = cw.at((size_t)c);
             if (x + w > area.x + area.w) w = area.x + area.w - x;
             for (int i = 0; i < w; i++) ct_buf_put(b, x + i, area.y + row, 0x2500u, sep);
-            x += cw[c];
+            x += cw.at((size_t)c);
         }
         row++;
     }
@@ -619,13 +626,13 @@ static void ct_table(Buffer *b, Rect area, const char *const *headers, int ncols
         }
         int x = area.x;
         for (int c = 0; c < ncols && x < area.x + area.w; c++) {
-            int w = cw[c];
+            int w = cw.at((size_t)c);
             if (x + w > area.x + area.w) w = area.x + area.w - x;
             ct_buf_text(b, x, area.y + row, w, cells[r * ncols + c], s);
-            x += cw[c];
+            x += cw.at((size_t)c);
         }
     }
-    free(cw);
+    cw.drop();
 }
 
 /* ------------------------------------------------------------------ */
@@ -653,14 +660,14 @@ static int ct_style_eq(Style a, Style b) {
     return a.fg == b.fg && a.bg == b.bg && a.attrs == b.attrs;
 }
 
-static int ct_cell_eq(const Cell *a, const Cell *b) {
-    return a->cp == b->cp && a->fg == b->fg && a->bg == b->bg && a->attrs == b->attrs;
+static int ct_cell_eq(Cell a, Cell b) {
+    return a.cp == b.cp && a.fg == b.fg && a.bg == b.bg && a.attrs == b.attrs;
 }
 
-static void ct_cell_style(const Cell *c, Style *out) {
-    out->fg = c->fg;
-    out->bg = c->bg;
-    out->attrs = c->attrs;
+static void ct_cell_style(Cell c, Style *out) {
+    out->fg = c.fg;
+    out->bg = c.bg;
+    out->attrs = c.attrs;
 }
 
 /* Emit only the cells that differ from `prev` (or all cells when prev is
@@ -669,15 +676,15 @@ static void ct_cell_style(const Cell *c, Style *out) {
 static void ct_diff(Buffer *prev, Buffer *cur, Out *out, int has_prev) {
     Style cur_st = st_make(CT_DEFAULT, CT_DEFAULT, 0);
     ct_emit_sgr(out, cur_st);
-    for (int y = 0; y < cur->h; y++) {
+    for (int y = 0; y < cur->height(); y++) {
         int x = 0;
-        while (x < cur->w) {
-            const Cell *c = &cur->cells[y * cur->w + x];
-            if (has_prev && ct_cell_eq(c, &prev->cells[y * cur->w + x])) {
+        while (x < cur->width()) {
+            Cell c = cur->get(x, y);
+            if (has_prev && ct_cell_eq(c, prev->get(x, y))) {
                 x++;
                 continue;
             }
-            if (c->cp == 0) { /* continuation cell of a wide glyph already emitted */
+            if (c.cp == 0) { /* continuation cell of a wide glyph already emitted */
                 x++;
                 continue;
             }
@@ -688,17 +695,17 @@ static void ct_diff(Buffer *prev, Buffer *cur, Out *out, int has_prev) {
                 ct_emit_sgr(out, want);
                 cur_st = want;
             }
-            out->append_cp(c->cp);
+            out->append_cp(c.cp);
             x++;
             /* extend the run while the next cells change and keep the same style */
-            while (x < cur->w) {
-                const Cell *n = &cur->cells[y * cur->w + x];
-                if (has_prev && ct_cell_eq(n, &prev->cells[y * cur->w + x])) break;
-                if (n->cp == 0) break;
+            while (x < cur->width()) {
+                Cell n = cur->get(x, y);
+                if (has_prev && ct_cell_eq(n, prev->get(x, y))) break;
+                if (n.cp == 0) break;
                 Style ns;
                 ct_cell_style(n, &ns);
                 if (!ct_style_eq(ns, cur_st)) break;
-                out->append_cp(n->cp);
+                out->append_cp(n.cp);
                 x++;
             }
         }
@@ -712,15 +719,15 @@ static void ct_full(Buffer *cur, Out *out) {
 
 /* Plain-text dump of a frame (trailing spaces trimmed, rows separated by \n). */
 static void ct_dump_plain(Buffer *b, Out *out) {
-    for (int y = 0; y < b->h; y++) {
-        int last = b->w - 1;
+    for (int y = 0; y < b->height(); y++) {
+        int last = b->width() - 1;
         while (last >= 0) {
-            uint32_t cp = b->cells[y * b->w + last].cp;
+            uint32_t cp = b->get(last, y).cp;
             if (cp != ' ' && cp != 0) break;
             last--;
         }
         for (int x = 0; x <= last; x++) {
-            uint32_t cp = b->cells[y * b->w + x].cp;
+            uint32_t cp = b->get(x, y).cp;
             if (cp != 0) out->append_cp(cp);
         }
         out->append("\n");
@@ -831,7 +838,7 @@ static double ct_sim(int seed, int frame) {
 
 static void ct_build_dashboard(Buffer *b, int frame, const DemoState *state) {
     ct_buf_clear(b);
-    int W = b->w, H = b->h;
+    int W = b->width(), H = b->height();
     Rect full = {0, 0, W, H};
     Rect inner = ct_block(b, full, " catatui \xC2\xB7 live dashboard ", wt_title());
     if (inner.w < 24 || inner.h < 5) {
@@ -943,7 +950,7 @@ static void ct_build_dashboard(Buffer *b, int frame, const DemoState *state) {
 
 static void ct_build_gallery(Buffer *b, int frame, const DemoState *state) {
     ct_buf_clear(b);
-    Rect full = {0, 0, b->w, b->h};
+    Rect full = {0, 0, b->width(), b->height()};
     Rect inner = ct_block(b, full, " catatui \xC2\xB7 widget gallery ", wt_title());
     if (inner.w < 24 || inner.h < 8) {
         ct_buf_text(b, inner.x, inner.y, inner.w, "catatui: terminal too small", st_make(CT_LRED, CT_DEFAULT, 0));
@@ -1022,10 +1029,12 @@ static int ct_interactive(int fps) {
 
     int w = 80, h = 24;
     ct_term_size(&w, &h);
-    Buffer prev;
-    Buffer cur;
-    if (ct_buf_init(&prev, w, h) != 0) return 1;
-    if (ct_buf_init(&cur, w, h) != 0) { ct_buf_free(&prev); return 1; }
+    Buffer buf_a = Buffer();
+    Buffer buf_b = Buffer();
+    if (ct_buf_init(&buf_a, w, h) != 0) return 1;
+    if (ct_buf_init(&buf_b, w, h) != 0) return 1;
+    Buffer *prev = &buf_a;
+    Buffer *cur = &buf_b;
     Out out = Out();
     DemoState state;
     state.selected = 0;
@@ -1083,39 +1092,30 @@ static int ct_interactive(int fps) {
         ct_term_size(&nw, &nh);
         if (nw != w || nh != h) {
             w = nw; h = nh;
-            Buffer np; Buffer nc;
-            if (ct_buf_init(&np, w, h) == 0 && ct_buf_init(&nc, w, h) == 0) {
-                ct_buf_free(&prev);
-                ct_buf_free(&cur);
-                prev = np;
-                cur = nc;
-                full = 1;
-            } else {
-                ct_buf_free(&np);
-                ct_buf_free(&nc);
-            }
+            if (ct_buf_init(&buf_a, w, h) == 0 && ct_buf_init(&buf_b, w, h) == 0) full = 1;
         }
         if (!state.paused) frame++;
-        ct_render(&cur, frame, &state);
+        ct_render(cur, frame, &state);
         out.reset();
         if (full) {
             out.append("\x1b[2J\x1b[H");
-            ct_diff(&cur, &cur, &out, 0);
+            ct_diff(cur, cur, &out, 0);
             full = 0;
         } else {
-            ct_diff(&prev, &cur, &out, 1);
+            ct_diff(prev, cur, &out, 1);
         }
         if (out.size() > 0) {
             ssize_t ignored = write(STDOUT_FILENO, out.cstr(), out.size());
             (void)ignored;
         }
-        /* swap prev and cur contents */
-        Cell *tmp = prev.cells;
-        prev.cells = cur.cells;
-        cur.cells = tmp;
+        /* swap prev and cur buffers (pointer swap, no cell copies) */
+        Buffer *tmp = prev;
+        prev = cur;
+        cur = tmp;
     }
-    ct_buf_free(&prev);
-    ct_buf_free(&cur);
+    buf_a.drop();
+    buf_b.drop();
+    out.drop();
     return 0;
 }
 
@@ -1125,10 +1125,12 @@ static int ct_interactive(int fps) {
 
 static int ct_bench(int frames, int w, int h, int fps_hint) {
     (void)fps_hint;
-    Buffer prev;
-    Buffer cur;
-    if (ct_buf_init(&prev, w, h) != 0) return 1;
-    if (ct_buf_init(&cur, w, h) != 0) { ct_buf_free(&prev); return 1; }
+    Buffer buf_a = Buffer();
+    Buffer buf_b = Buffer();
+    if (ct_buf_init(&buf_a, w, h) != 0) return 1;
+    if (ct_buf_init(&buf_b, w, h) != 0) return 1;
+    Buffer *prev = &buf_a;
+    Buffer *cur = &buf_b;
     DemoState state;
     state.selected = 0;
     state.screen = 0;
@@ -1138,26 +1140,26 @@ static int ct_bench(int frames, int w, int h, int fps_hint) {
     Out bench = Out();
 
     /* warm up once */
-    ct_render(&prev, 0, &state);
+    ct_render(prev, 0, &state);
 
     struct timespec t0, t1, t2;
     clock_gettime(CLOCK_MONOTONIC, &t0);
     size_t diff_bytes = 0;
     for (int i = 1; i <= frames; i++) {
-        ct_render(&cur, i, &state);
+        ct_render(cur, i, &state);
         diff_out.reset();
-        ct_diff(&prev, &cur, &diff_out, 1);
+        ct_diff(prev, cur, &diff_out, 1);
         diff_bytes += diff_out.size();
-        Cell *tmp = prev.cells;
-        prev.cells = cur.cells;
-        cur.cells = tmp;
+        Buffer *tmp = prev;
+        prev = cur;
+        cur = tmp;
     }
     clock_gettime(CLOCK_MONOTONIC, &t1);
     size_t full_bytes = 0;
     for (int i = 1; i <= frames; i++) {
-        ct_render(&cur, i, &state);
+        ct_render(cur, i, &state);
         full_out.reset();
-        ct_full(&cur, &full_out);
+        ct_full(cur, &full_out);
         full_bytes += full_out.size();
     }
     clock_gettime(CLOCK_MONOTONIC, &t2);
@@ -1175,8 +1177,11 @@ static int ct_bench(int frames, int w, int h, int fps_hint) {
                  full_bytes > 0 ? (double)diff_bytes / (double)full_bytes : 0.0,
                  diff_sec > 0.0 ? full_sec / diff_sec : 0.0);
     fputs(bench.cstr(), stdout);
-    ct_buf_free(&prev);
-    ct_buf_free(&cur);
+    buf_a.drop();
+    buf_b.drop();
+    diff_out.drop();
+    full_out.drop();
+    bench.drop();
     return 0;
 }
 
@@ -1284,7 +1289,7 @@ int main(int argc, char **argv) {
             return 2;
         }
         if (is_bench) return ct_bench(frames, w, h, 0);
-        Buffer b;
+        Buffer b = Buffer();
         if (ct_buf_init(&b, w, h) != 0) return 1;
         DemoState state;
         state.selected = 0;
@@ -1302,7 +1307,8 @@ int main(int argc, char **argv) {
             size_t nw = fwrite(out.cstr(), 1, out.size(), stdout);
             (void)nw;
         }
-        ct_buf_free(&b);
+        out.drop();
+        b.drop();
         return 0;
     }
     fprintf(stderr, "catatui: unknown command '%s'\n", cmd);

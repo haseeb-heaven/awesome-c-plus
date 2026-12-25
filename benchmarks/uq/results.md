@@ -20,13 +20,13 @@ Measured on this machine: arm64, macOS 27.2.1, Python 3.15.3, C+ 0.3.3-alpha rel
 
 | Workload | uq (C+) best | uq median | python3 json best | python3 median | Python / uq |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| convert json → json (compact) | 727.7 ms | 728.3 ms | 970.8 ms | 1008.3 ms | **1.33x** |
-| get records[30000].payload | 368.5 ms | 374.2 ms | 311.5 ms | 313.5 ms | **0.85x** |
+| convert json → json (compact) | 660.8 ms | 735.7 ms | 945.2 ms | 1063.1 ms | **1.43x** |
+| get records[30000].payload | 367.5 ms | 381.4 ms | 293.9 ms | 329.2 ms | **0.80x** |
 
 Interpretation: a ratio above 1.0x means uq took less time than python3 json (a speedup), below
 1.0x means CPython's C-implemented `json` scanner was faster. Measured here: full-file
-convert is **1.33x** (uq vs python) and the single-field `get` is
-**0.85x**. uq parses into an arena-allocated node tree with a single free-less
+convert is **1.43x** (uq vs python) and the single-field `get` is
+**0.80x**. uq parses into an arena-allocated node tree with a single free-less
 parse pass; CPython's `json` is a C extension inside the interpreter, so performance is
 comparable either way depending on the input shape. uq's value is breadth (four formats, one
 tree, one dependency-free binary) more than beating CPython on its home turf.

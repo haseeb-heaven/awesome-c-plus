@@ -18,12 +18,32 @@ and performance while adding the two things a TUI needs: deterministic RAII for
 the terminal guard (`class TermGuard { … void drop(void) }`) and bounds-checked
 indexing on the cell grid.
 
+## Modern C+
+
+The toolkit is written in Modern C+ (compiler default mode, no `--legacy-c`):
+sources are `.cp` files that include the C+ stdlib and own all memory through
+it instead of raw `malloc`/`free`.
+
+- **`Buffer`** is a class holding a `vector<Cell, arena>` (CTL `stdlib/ctl/vector.hp`)
+  with `drop()` to clear the frame; reads and writes go through the
+  bounds-checked `get(x, y)` / `set(x, y, cell)` accessors, not raw cell
+  pointer arithmetic.
+- **`Out`** is an ANSI output builder backed by `string<arena>`
+  (`stdlib/ctl/string.hp`), with `drop()`, `reset()` and `append_cp()`.
+- **`ct_table`** computes its column widths in a `vector<int, arena>`.
+- **`TermGuard`** is an RAII class whose `drop()` restores `termios`, shows the
+  cursor and leaves the alternate screen; the compiler runs it on every exit
+  path.
+- The double-buffered frames are `Buffer` objects swapped as pointers (no
+  cell-array copies), and the bench loop drops all buffers and output objects
+  explicitly.
+
 ## Features
 
-- **Double-buffered cell grid** — every frame is drawn into a flat
-  `malloc`-ed arena of `Cell { codepoint, fg, bg, attrs }` with UTF-8 glyphs,
-  16-colour palette, bold/dim/underline/reverse attributes and wide (CJK)
-  glyph handling. Two buffers are swapped each frame.
+- **Double-buffered cell grid** — every frame is drawn into an arena-backed
+  vector of `Cell { codepoint, fg, bg, attrs }` with UTF-8 glyphs, 16-colour
+  palette, bold/dim/underline/reverse attributes and wide (CJK) glyph
+  handling. Two buffers are swapped by pointer each frame.
 - **ANSI diff writer** — only cells that changed since the previous frame are
   emitted, coalesced into cursor-positioned runs with minimal SGR switches.
 - **Widgets** — `ct_block` (single-line border + title, returns the inner
@@ -104,13 +124,16 @@ C+ 0.3.3-alpha `--release`, Apple Silicon macOS):
 
 | Terminal size | Frames | Diff writer fps | Full redraw fps | Speedup | Diff bytes/frame | Full bytes/frame | Byte ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 80x24 | 2000 | 6137.2 | 4626.7 | 1.33x | 516 | 5454 | 0.095 |
-| 120x40 | 2000 | 2692.5 | 2309.6 | 1.17x | 602 | 10682 | 0.056 |
-| 200x60 | 2000 | 1263.8 | 982.2 | 1.29x | 621 | 21215 | 0.029 |
+| 80x24 | 2000 | 2120.0 | 1702.8 | 1.25x | 516 | 5454 | 0.095 |
+| 120x40 | 2000 | 1091.5 | 740.0 | 1.48x | 602 | 10682 | 0.056 |
+| 200x60 | 2000 | 445.7 | 311.7 | 1.43x | 621 | 21215 | 0.029 |
 
-The diff writer cuts terminal output by 90–97% and is ~1.2–1.3× faster than
+The diff writer cuts terminal output by 90–97% and is ~1.2–1.5× faster than
 re-emitting every cell, because most of a frame is still spent building the
-widgets. Full numbers and method: `benchmarks/catatui/results.md`.
+widgets. These numbers are from the arena-vector build (bounds-checked cell
+access is somewhat slower than the old raw-array indexing; the diff writer
+still runs above 2000 fps at 80x24). Full numbers and method:
+`benchmarks/catatui/results.md`.
 
 ## Screenshots
 

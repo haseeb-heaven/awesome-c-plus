@@ -22,6 +22,33 @@
 #include <sys/types.h>
 #include <errno.h>
 #include "cplus/cplus.h"
+#include "stdlib/arena.hp"
+/* Vector element types are declared before the CTL include: the compiler
+ * emits the vector<...> specialisations right after it. */
+typedef struct {
+    char name[512];
+    uint16_t method;
+    uint32_t comp_size;
+    uint32_t uncomp_size;
+    uint32_t local_off;
+    size_t data_off;
+    size_t cd_pos;
+} ZipEntry;
+
+typedef struct {
+    char path[512];
+    char sha_b64[128];
+    int has_hash;
+} RecordRow;
+
+typedef struct {
+    char path[512];
+    uint8_t *data;
+    size_t size;
+    char sha_hex[65];
+} StagedFile;
+
+#include "stdlib/ctl/vector.hp"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -66,19 +93,30 @@ static const char *CPIP_USAGE =
 /* Growable byte buffer                                                */
 /* ------------------------------------------------------------------ */
 
+/* Growable byte buffer backed by the C+ arena/datastack allocator: the bytes
+ * come from a compiler-managed VM reservation (no malloc/free), growth is a
+ * bump in place, and drop() unmaps the whole region deterministically. */
 class Buf {
+    stdlib_datastack stack;
     char *data;
     size_t len;
     size_t cap;
+    int active;
 
     Buf() {
+        error e = error();
         this->data = (char *)0;
         this->len = 0;
         this->cap = 0;
+        this->active = 0;
+        if (stdlib_datastack_init_vm(&this->stack, 64u * 1024u * 1024u, &e) == STDLIB_OK)
+            this->active = 1;
     }
 
     void drop(void) {
-        free(this->data);
+        error e = error();
+        if (this->active) stdlib_datastack_destroy(&this->stack, &e);
+        this->active = 0;
         this->data = (char *)0;
         this->len = 0;
         this->cap = 0;
@@ -89,20 +127,23 @@ class Buf {
         if (this->data != (char *)0) this->data[0] = 0;
     }
 
-    void reserve(size_t extra) {
+    int reserve(size_t extra) {
         size_t need = this->len + extra + 1u;
-        if (need <= this->cap) return;
+        if (need <= this->cap) return 0;
         size_t ncap = this->cap == 0u ? 256u : this->cap;
         while (ncap < need) ncap *= 2u;
-        char *next = (char *)realloc(this->data, ncap);
-        if (next == (char *)0) abort();
-        this->data = next;
+        error e = error();
+        size_t old_bytes = this->data == (char *)0 ? 0u : this->cap + 1u;
+        void *next = stdlib_datastack_realloc(&this->stack, this->data, old_bytes, ncap + 1u, 16u, &e);
+        if (next == (void *)0) return -1;
+        this->data = (char *)next;
         this->cap = ncap;
         this->data[this->len] = 0;
+        return 0;
     }
 
     void append_n(const char *p, size_t n) {
-        this->reserve(n);
+        if (this->reserve(n) != 0) abort();
         if (n > 0u) memcpy(this->data + this->len, p, n);
         this->len += n;
         this->data[this->len] = 0;
@@ -123,36 +164,43 @@ class Buf {
         int n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
         va_end(ap);
         if (n < 0) return;
-        if ((size_t)n < sizeof(tmp)) {
-            this->append_n(tmp, (size_t)n);
-            return;
-        }
-        char *big = (char *)malloc((size_t)n + 1u);
-        if (big == (char *)0) abort();
-        va_list ap2;
-        va_start(ap2, fmt);
-        vsnprintf(big, (size_t)n + 1u, fmt, ap2);
-        va_end(ap2);
-        this->append_n(big, (size_t)n);
-        free(big);
+        size_t len = (size_t)n < sizeof(tmp) ? (size_t)n : sizeof(tmp) - 1u;
+        this->append_n(tmp, len);
     }
 
     const char *cstr(void) {
         return this->data == (char *)0 ? "" : this->data;
     }
 
+    uint8_t *bytes(void) {
+        return (uint8_t *)this->data;
+    }
+
+    char *data_ptr(void) {
+        return this->data;
+    }
+
     size_t size(void) {
         return this->len;
     }
 
-    char *take(void) {
-        char *r = this->data;
-        this->data = (char *)0;
-        this->len = 0;
-        this->cap = 0;
-        return r;
+    size_t capacity(void) {
+        return this->cap;
+    }
+
+    void set_len(size_t n) {
+        this->len = n;
+        if (this->data != (char *)0 && n <= this->cap) this->data[n] = 0;
     }
 };
+
+/* Free-function accessors: a class pointer stored in a plain struct cannot be
+ * dereferenced with C+ member-call syntax, so inflate goes through these. */
+static size_t buf_size(Buf *b) { return b->size(); }
+static size_t buf_capacity(Buf *b) { return b->capacity(); }
+static uint8_t *buf_bytes(Buf *b) { return b->bytes(); }
+static int buf_reserve(Buf *b, size_t extra) { return b->reserve(extra); }
+static void buf_set_len(Buf *b, size_t n) { b->set_len(n); }
 
 static void buf_json_str(Buf *b, const char *s) {
     b->append_ch('"');
@@ -337,9 +385,7 @@ typedef struct {
     size_t inpos;
     uint64_t bitbuf;
     int bitcnt;
-    uint8_t *out;
-    size_t outlen;
-    size_t outcap;
+    Buf *buf;
     int err;
     const char *msg;
 } Infl;
@@ -365,19 +411,15 @@ static int infl_bits(Infl *z, int n) {
     return v;
 }
 
-static void infl_grow(Infl *z, size_t extra) {
-    size_t need = z->outlen + extra;
-    if (need <= z->outcap) return;
-    size_t ncap = z->outcap == 0u ? 65536u : z->outcap;
-    while (ncap < need) ncap *= 2u;
-    uint8_t *next = (uint8_t *)realloc(z->out, ncap);
-    if (next == (uint8_t *)0) {
+static int infl_grow(Infl *z, size_t extra) {
+    size_t need = buf_size(z->buf) + extra;
+    if (need <= buf_capacity(z->buf)) return 0;
+    if (buf_reserve(z->buf, extra) != 0) {
         z->err = 1;
         z->msg = "out of memory";
-        return;
+        return -1;
     }
-    z->out = next;
-    z->outcap = ncap;
+    return 0;
 }
 
 static uint16_t bit_reverse(uint16_t v, int len) {
@@ -497,14 +539,16 @@ static const uint8_t INFL_DIST_EXTRA[30] = {
 
 static int infl_codes(Infl *z, const Huff *lit, const Huff *dist) {
     for (;;) {
+        size_t outlen = buf_size(z->buf);
         int sym = huff_decode(z, lit);
         if (z->err) return -1;
         if (sym < 256) {
-            if (z->outlen >= z->outcap) {
-                infl_grow(z, 1024u);
-                if (z->err) return -1;
+            if (outlen + 1u > buf_capacity(z->buf)) {
+                if (infl_grow(z, 1024u) != 0) return -1;
             }
-            z->out[z->outlen++] = (uint8_t)sym;
+            uint8_t *o = buf_bytes(z->buf);
+            o[outlen] = (uint8_t)sym;
+            buf_set_len(z->buf, outlen + 1u);
         } else if (sym == 256) {
             return 0;
         } else {
@@ -525,28 +569,24 @@ static int infl_codes(Infl *z, const Huff *lit, const Huff *dist) {
             }
             int distance = (int)INFL_DIST_BASE[dsym] + infl_bits(z, INFL_DIST_EXTRA[dsym]);
             if (z->err) return -1;
-            if (distance <= 0 || (size_t)distance > z->outlen) {
+            if (distance <= 0 || (size_t)distance > outlen) {
                 z->err = 1;
                 z->msg = "distance too far back";
                 return -1;
             }
-            if (z->outlen + (size_t)length > z->outcap) {
-                infl_grow(z, (size_t)length);
-                if (z->err) return -1;
+            if (outlen + (size_t)length > buf_capacity(z->buf)) {
+                if (infl_grow(z, (size_t)length) != 0) return -1;
             }
-            uint8_t *dst = z->out + z->outlen;
+            uint8_t *dst = buf_bytes(z->buf) + outlen;
             if (distance == 1) {
                 uint8_t b = dst[-1];
                 memset(dst, b, (size_t)length);
-                if (length >= 8) {
-                    /* nothing extra: memset already covers the overlap run */
-                }
             } else if (distance >= length) {
                 memcpy(dst, dst - distance, (size_t)length);
             } else {
                 for (int i = 0; i < length; i++) dst[i] = dst[i - distance];
             }
-            z->outlen += (size_t)length;
+            buf_set_len(z->buf, outlen + (size_t)length);
         }
     }
 }
@@ -572,10 +612,10 @@ static int infl_stored(Infl *z) {
         z->msg = "truncated stored block data";
         return -1;
     }
-    infl_grow(z, len);
-    if (z->err) return -1;
-    memcpy(z->out + z->outlen, z->in + z->inpos, len);
-    z->outlen += len;
+    if (infl_grow(z, len) != 0) return -1;
+    size_t outlen = buf_size(z->buf);
+    memcpy(buf_bytes(z->buf) + outlen, z->in + z->inpos, len);
+    buf_set_len(z->buf, outlen + len);
     z->inpos += len;
     return 0;
 }
@@ -665,19 +705,18 @@ static int infl_dynamic(Infl *z, Huff *lit, Huff *dist) {
     return infl_codes(z, lit, dist);
 }
 
-/* Inflate a raw DEFLATE stream. Caller frees *out. Returns 0 on success. */
-static int inflate_raw(const uint8_t *src, size_t srclen, uint8_t **out, size_t *outlen, const char **errmsg) {
+/* Inflate a raw DEFLATE stream into `out` (reset first). Returns 0 on success. */
+static int inflate_raw(const uint8_t *src, size_t srclen, Buf *out, const char **errmsg) {
     Infl z;
     z.in = src;
     z.inlen = srclen;
     z.inpos = 0;
     z.bitbuf = 0;
     z.bitcnt = 0;
-    z.out = (uint8_t *)0;
-    z.outlen = 0;
-    z.outcap = 0;
+    z.buf = out;
     z.err = 0;
     z.msg = "";
+    out->reset();
     Huff lit;
     Huff dist;
     for (;;) {
@@ -698,19 +737,15 @@ static int inflate_raw(const uint8_t *src, size_t srclen, uint8_t **out, size_t 
         if (bfinal) break;
     }
     if (z.err) {
-        free(z.out);
-        *out = (uint8_t *)0;
-        *outlen = 0;
+        out->reset();
         *errmsg = z.msg;
         return -1;
     }
-    *out = z.out;
-    *outlen = z.outlen;
     *errmsg = "";
     return 0;
 }
 
-static CPLUS_NULLABLE uint8_t *read_file(const char *path, size_t *len_out);
+static int read_file(const char *path, Buf *out);
 
 /* ------------------------------------------------------------------ */
 /* ZIP reader                                                          */
@@ -724,51 +759,52 @@ static uint32_t rd32(const uint8_t *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
-typedef struct {
-    char name[512];
-    uint16_t method;
-    uint32_t comp_size;
-    uint32_t uncomp_size;
-    uint32_t local_off;
-    size_t data_off;
-    size_t cd_pos;
-} ZipEntry;
-
-typedef struct {
-    uint8_t *data;
-    size_t len;
+/* An open archive: the file bytes live in the arena-backed Buf and the central
+ * directory is a `vector<ZipEntry, arena>`. drop() releases both. */
+class Zip {
+    Buf data;
+    vector<ZipEntry, arena> entries;
     size_t cd_off;
     size_t cd_end;
     int count;
-    ZipEntry *entries;
-} Zip;
+
+    Zip() {
+        this->data = Buf();
+        this->cd_off = 0;
+        this->cd_end = 0;
+        this->count = 0;
+    }
+
+    void drop(void) {
+        this->entries.drop();
+        this->data.drop();
+        this->cd_off = 0;
+        this->cd_end = 0;
+        this->count = 0;
+    }
+};
 
 static int zip_open(Zip *z, const char *path, const char **err) {
-    z->data = (uint8_t *)0;
-    z->len = 0;
     z->cd_off = 0;
     z->cd_end = 0;
     z->count = 0;
-    z->entries = (ZipEntry *)0;
     *err = "";
-    size_t sz = 0;
-    uint8_t *data = read_file(path, &sz);
-    if (data == (uint8_t *)0) {
+    z->data.reset();
+    if (read_file(path, &z->data) != 0) {
         *err = "cannot read file";
         return -1;
     }
+    size_t sz = z->data.size();
     if (sz < 22u) {
-        free(data);
         *err = "not a zip archive (too small)";
         return -1;
     }
-    z->data = data;
-    z->len = (size_t)sz;
+    const uint8_t *data = z->data.bytes();
     /* find end-of-central-directory record */
-    size_t scan_from = z->len > 65557u ? z->len - 65557u : 0u;
+    size_t scan_from = sz > 65557u ? sz - 65557u : 0u;
     size_t eocd = 0;
     int found = 0;
-    for (size_t i = z->len - 22u + 1u; i > scan_from; i--) {
+    for (size_t i = sz - 22u + 1u; i > scan_from; i--) {
         size_t pos = i - 1u;
         if (rd32(data + pos) == 0x06054b50u) {
             eocd = pos;
@@ -777,119 +813,95 @@ static int zip_open(Zip *z, const char *path, const char **err) {
         }
     }
     if (!found) {
-        free(z->data);
-        z->data = (uint8_t *)0;
+        z->data.reset();
         *err = "not a zip archive (no end-of-central-directory)";
         return -1;
     }
     int entries = (int)rd16(data + eocd + 10);
     size_t cd_size = rd32(data + eocd + 12);
     size_t cd_off = rd32(data + eocd + 16);
-    if (cd_off + cd_size > z->len) {
-        free(z->data);
-        z->data = (uint8_t *)0;
+    if (cd_off + cd_size > sz) {
+        z->data.reset();
         *err = "corrupt central directory";
         return -1;
     }
     z->cd_off = cd_off;
     z->cd_end = cd_off + cd_size;
-    z->count = entries;
-    /* parse the central directory once into a flat table */
-    ZipEntry *tab = (ZipEntry *)malloc((size_t)(entries > 0 ? entries : 1) * sizeof(ZipEntry));
-    if (tab == (ZipEntry *)0) {
-        free(z->data);
-        z->data = (uint8_t *)0;
-        *err = "out of memory";
-        return -1;
-    }
+    /* parse the central directory once into the entry vector */
+    z->entries.clear();
     size_t p = cd_off;
     for (int i = 0; i < entries; i++) {
-        if (p + 46u > z->cd_end || rd32(z->data + p) != 0x02014b50u) {
-            free(tab);
-            free(z->data);
-            z->data = (uint8_t *)0;
+        if (p + 46u > z->cd_end || rd32(data + p) != 0x02014b50u) {
+            z->entries.clear();
+            z->data.reset();
             *err = "corrupt central directory entry";
             return -1;
         }
-        ZipEntry *e = &tab[i];
-        e->method = rd16(z->data + p + 10);
-        e->comp_size = rd32(z->data + p + 20);
-        e->uncomp_size = rd32(z->data + p + 24);
-        size_t nlen = rd16(z->data + p + 28);
-        size_t elen = rd16(z->data + p + 30);
-        size_t clen = rd16(z->data + p + 32);
-        e->local_off = rd32(z->data + p + 42);
-        e->cd_pos = p;
-        size_t ncopy = nlen < sizeof(e->name) - 1 ? nlen : sizeof(e->name) - 1;
-        if (p + 46u + ncopy > z->len) {
-            free(tab);
-            free(z->data);
-            z->data = (uint8_t *)0;
+        ZipEntry e;
+        memset(&e, 0, sizeof(e));
+        e.method = rd16(data + p + 10);
+        e.comp_size = rd32(data + p + 20);
+        e.uncomp_size = rd32(data + p + 24);
+        size_t nlen = rd16(data + p + 28);
+        size_t elen = rd16(data + p + 30);
+        size_t clen = rd16(data + p + 32);
+        e.local_off = rd32(data + p + 42);
+        e.cd_pos = p;
+        size_t ncopy = nlen < sizeof(e.name) - 1 ? nlen : sizeof(e.name) - 1;
+        if (p + 46u + ncopy > sz) {
+            z->entries.clear();
+            z->data.reset();
             *err = "entry name out of bounds";
             return -1;
         }
-        memcpy(e->name, z->data + p + 46u, ncopy);
-        e->name[ncopy] = 0;
-        size_t lo = e->local_off;
-        if (lo + 30u > z->len || rd32(z->data + lo) != 0x04034b50u) {
-            free(tab);
-            free(z->data);
-            z->data = (uint8_t *)0;
+        memcpy(e.name, data + p + 46u, ncopy);
+        e.name[ncopy] = 0;
+        size_t lo = e.local_off;
+        if (lo + 30u > sz || rd32(data + lo) != 0x04034b50u) {
+            z->entries.clear();
+            z->data.reset();
             *err = "bad local file header";
             return -1;
         }
-        size_t lnlen = rd16(z->data + lo + 26);
-        size_t lelen = rd16(z->data + lo + 28);
-        e->data_off = lo + 30u + lnlen + lelen;
-        if (e->data_off + e->comp_size > z->len) {
-            free(tab);
-            free(z->data);
-            z->data = (uint8_t *)0;
+        size_t lnlen = rd16(data + lo + 26);
+        size_t lelen = rd16(data + lo + 28);
+        e.data_off = lo + 30u + lnlen + lelen;
+        if (e.data_off + e.comp_size > sz) {
+            z->entries.clear();
+            z->data.reset();
             *err = "entry data out of bounds";
             return -1;
         }
+        z->entries.push(e);
         p += 46u + nlen + elen + clen;
     }
-    z->entries = tab;
+    z->count = (int)z->entries.length();
     return 0;
 }
 
 static void zip_close(Zip *z) {
-    free(z->entries);
-    z->entries = (ZipEntry *)0;
-    free(z->data);
-    z->data = (uint8_t *)0;
-    z->len = 0;
-    z->count = 0;
+    z->drop();
 }
 
 static int zip_entry(Zip *z, int idx, ZipEntry *e, const char **err) {
     *err = "";
-    if (idx < 0 || idx >= z->count || z->entries == (ZipEntry *)0) {
+    if (idx < 0 || idx >= z->count) {
         *err = "entry index out of range";
         return -1;
     }
-    *e = z->entries[idx];
+    *e = z->entries.at((size_t)idx);
     return 0;
 }
 
-static int zip_extract(Zip *z, const ZipEntry *e, uint8_t **out, size_t *outlen, const char **err) {
+static int zip_extract(Zip *z, const ZipEntry *e, Buf *out, const char **err) {
     *err = "";
-    *out = (uint8_t *)0;
-    *outlen = 0;
+    out->reset();
     if (e->method == 0) {
-        uint8_t *buf = (uint8_t *)malloc(e->comp_size > 0 ? e->comp_size : 1u);
-        if (buf == (uint8_t *)0) {
-            *err = "out of memory";
-            return -1;
-        }
-        if (e->comp_size > 0) memcpy(buf, z->data + e->data_off, e->comp_size);
-        *out = buf;
-        *outlen = e->comp_size;
+        if (e->comp_size > 0) out->append_n((const char *)(z->data.bytes() + e->data_off), e->comp_size);
         return 0;
     }
     if (e->method == 8) {
-        return inflate_raw(z->data + e->data_off, e->comp_size, out, outlen, err);
+        return inflate_raw(z->data.bytes() + e->data_off, e->comp_size, out, err);
     }
     *err = "unsupported zip compression method (only stored and deflate)";
     return -1;
@@ -912,159 +924,172 @@ typedef struct JVal {
     int cap;
 } JVal;
 
-static JVal *jnew(JType t) {
-    JVal *v = (JVal *)calloc(1, sizeof(JVal));
-    if (v == (JVal *)0) abort();
-    v->type = t;
-    return v;
-}
+/* JSON document arena: every node, key, string and child array is bump
+ * allocated from one arena owned by this class, so drop() releases the whole
+ * tree with no per-node free. */
+class JDoc {
+    stdlib_arena arena;
+    Buf scratch;
+    int active;
 
-static void jfree(CPLUS_NULLABLE JVal *v) {
-    if (v == (JVal *)0) return;
-    if (v->type == J_STR) free(v->str);
-    if (v->type == J_ARR || v->type == J_OBJ) {
-        for (int i = 0; i < v->count; i++) {
-            jfree(v->items[i]);
-            if (v->type == J_OBJ && v->keys != (char **)0) free(v->keys[i]);
-        }
-        free(v->items);
-        free(v->keys);
+    JDoc() {
+        error e = error();
+        this->scratch = Buf();
+        this->active = 0;
+        if (stdlib_arena_init(&this->arena, 8u * 1024u * 1024u, &e) == STDLIB_OK)
+            this->active = 1;
     }
-    free(v);
-}
 
-/* Element stores go through pointer helpers: C+ tracks allocation extents for
- * direct indexing and cannot see that realloc grew the array. */
-static void jval_store(JVal **arr, int idx, JVal *item) {
-    arr[idx] = item;
-}
+    void drop(void) {
+        error e = error();
+        if (this->active) stdlib_arena_destroy(&this->arena, &e);
+        this->active = 0;
+        this->scratch.drop();
+    }
 
-static void jkey_store(char **arr, int idx, char *key) {
-    arr[idx] = key;
-}
+    void *alloc(size_t n) {
+        error e = error();
+        if (!this->active) abort();
+        void *p = stdlib_arena_alloc(&this->arena, n, 16u, &e);
+        if (p == (void *)0) abort();
+        return p;
+    }
 
-static void jpush(JVal *v, CPLUS_NULLABLE char *key, JVal *item) {
+    void *grow(void *ptr, size_t old_size, size_t new_size) {
+        void *p = this->alloc(new_size);
+        if (ptr != (void *)0 && old_size > 0u) memcpy(p, ptr, old_size);
+        return p;
+    }
+
+    JVal *new_val(JType t) {
+        JVal *v = (JVal *)this->alloc(sizeof(JVal));
+        memset(v, 0, sizeof(JVal));
+        v->type = t;
+        return v;
+    }
+
+    char *dup(const char *s, size_t n) {
+        char *r = (char *)this->alloc(n + 2u);
+        if (s != (const char *)0 && n > 0u) memcpy(r, s, n);
+        r[n] = 0;
+        return r;
+    }
+
+    char *dup_str(const char *s) {
+        return this->dup(s, strlen(s));
+    }
+};
+
+static void jpush(JDoc *d, JVal *v, CPLUS_NULLABLE char *key, JVal *item) {
     if (v->count == v->cap) {
         int ncap = v->cap == 0 ? 8 : v->cap * 2;
-        JVal **ni = (JVal **)realloc(v->items, (size_t)ncap * sizeof(JVal *));
-        if (ni == (JVal **)0) abort();
-        v->items = ni;
-        if (v->type == J_OBJ) {
-            char **nk = (char **)realloc(v->keys, (size_t)ncap * sizeof(char *));
-            if (nk == (char **)0) abort();
-            v->keys = nk;
-        }
+        v->items = (JVal **)d->grow(v->items, (size_t)v->cap * sizeof(JVal *),
+                                    (size_t)ncap * sizeof(JVal *));
+        if (v->type == J_OBJ)
+            v->keys = (char **)d->grow(v->keys, (size_t)v->cap * sizeof(char *),
+                                       (size_t)ncap * sizeof(char *));
         v->cap = ncap;
     }
-    jval_store(v->items, v->count, item);
-    if (v->type == J_OBJ) jkey_store(v->keys, v->count, key);
+    v->items[v->count] = item;
+    if (v->type == J_OBJ) v->keys[v->count] = key;
     v->count++;
-}
-
-static char *jdup(const char *s, size_t n) {
-    char *r = (char *)malloc(n + 2u);
-    if (r == (char *)0) abort();
-    memcpy(r, s, n + 1u);
-    return r;
 }
 
 static void jskip_ws(const char **p) {
     while (**p == ' ' || **p == '\n' || **p == '\r' || **p == '\t') (*p)++;
 }
 
-static CPLUS_NULLABLE JVal *jparse(const char **p);
+static CPLUS_NULLABLE JVal *jparse(JDoc *d, const char **p);
 
-static CPLUS_NULLABLE char *jparse_string(const char **p) {
+static CPLUS_NULLABLE char *jparse_string(JDoc *d, const char **p) {
     if (**p != '"') return (char *)0;
     (*p)++;
-    Buf b = Buf();
+    d->scratch.reset();
     while (**p != 0 && **p != '"') {
         char c = **p;
         if (c == '\\') {
             (*p)++;
             char e = **p;
             if (e == 0) break;
-            if (e == 'n') b.append_ch('\n');
-            else if (e == 't') b.append_ch('\t');
-            else if (e == 'r') b.append_ch('\r');
+            if (e == 'n') d->scratch.append_ch('\n');
+            else if (e == 't') d->scratch.append_ch('\t');
+            else if (e == 'r') d->scratch.append_ch('\r');
             else if (e == 'u') {
                 unsigned val = 0;
                 for (int i = 0; i < 4; i++) {
                     (*p)++;
                     char h = **p;
-                    int d = 0;
-                    if (h >= '0' && h <= '9') d = h - '0';
-                    else if (h >= 'a' && h <= 'f') d = h - 'a' + 10;
-                    else if (h >= 'A' && h <= 'F') d = h - 'A' + 10;
-                    val = val * 16u + (unsigned)d;
+                    int dig = 0;
+                    if (h >= '0' && h <= '9') dig = h - '0';
+                    else if (h >= 'a' && h <= 'f') dig = h - 'a' + 10;
+                    else if (h >= 'A' && h <= 'F') dig = h - 'A' + 10;
+                    val = val * 16u + (unsigned)dig;
                 }
-                if (val < 0x80u) b.append_ch((char)val);
-                else b.append_ch('?');
-            } else b.append_ch(e);
+                if (val < 0x80u) d->scratch.append_ch((char)val);
+                else d->scratch.append_ch('?');
+            } else d->scratch.append_ch(e);
         } else {
-            b.append_ch(c);
+            d->scratch.append_ch(c);
         }
         (*p)++;
     }
     if (**p == '"') (*p)++;
-    return b.take();
+    return d->dup(d->scratch.cstr(), d->scratch.size());
 }
 
-static CPLUS_NULLABLE JVal *jparse(const char **p) {
+static CPLUS_NULLABLE JVal *jparse(JDoc *d, const char **p) {
     jskip_ws(p);
     char c = **p;
     if (c == '"') {
-        JVal *v = jnew(J_STR);
-        v->str = jparse_string(p);
+        JVal *v = d->new_val(J_STR);
+        v->str = jparse_string(d, p);
         return v;
     }
     if (c == '{') {
         (*p)++;
-        JVal *v = jnew(J_OBJ);
+        JVal *v = d->new_val(J_OBJ);
         jskip_ws(p);
         if (**p == '}') { (*p)++; return v; }
         for (;;) {
             jskip_ws(p);
-            char *key = jparse_string(p);
-            if (key == (char *)0) { jfree(v); return (JVal *)0; }
+            char *key = jparse_string(d, p);
+            if (key == (char *)0) return (JVal *)0;
             jskip_ws(p);
-            if (**p != ':') { free(key); jfree(v); return (JVal *)0; }
+            if (**p != ':') return (JVal *)0;
             (*p)++;
-            JVal *item = jparse(p);
-            if (item == (JVal *)0) { free(key); jfree(v); return (JVal *)0; }
-            jpush(v, key, item);
+            JVal *item = jparse(d, p);
+            if (item == (JVal *)0) return (JVal *)0;
+            jpush(d, v, key, item);
             jskip_ws(p);
             if (**p == ',') { (*p)++; continue; }
             if (**p == '}') { (*p)++; return v; }
-            jfree(v);
             return (JVal *)0;
         }
     }
     if (c == '[') {
         (*p)++;
-        JVal *v = jnew(J_ARR);
+        JVal *v = d->new_val(J_ARR);
         jskip_ws(p);
         if (**p == ']') { (*p)++; return v; }
         for (;;) {
-            JVal *item = jparse(p);
-            if (item == (JVal *)0) { jfree(v); return (JVal *)0; }
-            jpush(v, (char *)0, item);
+            JVal *item = jparse(d, p);
+            if (item == (JVal *)0) return (JVal *)0;
+            jpush(d, v, (char *)0, item);
             jskip_ws(p);
             if (**p == ',') { (*p)++; continue; }
             if (**p == ']') { (*p)++; return v; }
-            jfree(v);
             return (JVal *)0;
         }
     }
-    if (strncmp(*p, "true", 4) == 0) { (*p) += 4; JVal *v = jnew(J_BOOL); v->bval = 1; return v; }
-    if (strncmp(*p, "false", 5) == 0) { (*p) += 5; JVal *v = jnew(J_BOOL); v->bval = 0; return v; }
-    if (strncmp(*p, "null", 4) == 0) { (*p) += 4; return jnew(J_NULL); }
+    if (strncmp(*p, "true", 4) == 0) { (*p) += 4; JVal *v = d->new_val(J_BOOL); v->bval = 1; return v; }
+    if (strncmp(*p, "false", 5) == 0) { (*p) += 5; JVal *v = d->new_val(J_BOOL); v->bval = 0; return v; }
+    if (strncmp(*p, "null", 4) == 0) { (*p) += 4; return d->new_val(J_NULL); }
     char *end = nullptr;
-    double d = strtod(*p, &end);
+    double dv = strtod(*p, &end);
     if (end == *p) return (JVal *)0;
     *p = end;
-    JVal *v = jnew(J_NUM);
-    v->num = d;
+    JVal *v = d->new_val(J_NUM);
+    v->num = dv;
     return v;
 }
 
@@ -1075,16 +1100,15 @@ static CPLUS_NULLABLE JVal *jget(JVal *obj, const char *key) {
     return (JVal *)0;
 }
 
-static int jset(JVal *obj, const char *key, JVal *val) {
+static int jset(JDoc *d, JVal *obj, const char *key, JVal *val) {
     if (obj == (JVal *)0 || obj->type != J_OBJ) return -1;
     for (int i = 0; i < obj->count; i++) {
         if (strcmp(obj->keys[i], key) == 0) {
-            jfree(obj->items[i]);
             obj->items[i] = val;
             return 0;
         }
     }
-    jpush(obj, jdup(key, strlen(key)), val);
+    jpush(d, obj, d->dup_str(key), val);
     return 0;
 }
 
@@ -1092,8 +1116,6 @@ static int jdel(JVal *obj, const char *key) {
     if (obj == (JVal *)0 || obj->type != J_OBJ) return -1;
     for (int i = 0; i < obj->count; i++) {
         if (strcmp(obj->keys[i], key) == 0) {
-            jfree(obj->items[i]);
-            free(obj->keys[i]);
             for (int k = i; k + 1 < obj->count; k++) {
                 obj->items[k] = obj->items[k + 1];
                 obj->keys[k] = obj->keys[k + 1];
@@ -1154,20 +1176,21 @@ static int write_file(const char *path, const uint8_t *data, size_t len) {
     return 0;
 }
 
-static CPLUS_NULLABLE uint8_t *read_file(const char *path, size_t *len_out) {
+static int read_file(const char *path, Buf *out) {
     int fd = open(path, O_RDONLY);
-    if (fd < 0) return (uint8_t *)0;
+    if (fd < 0) return -1;
     struct stat st;
     if (fstat(fd, &st) != 0 || st.st_size < 0) {
         close(fd);
-        return (uint8_t *)0;
+        return -1;
     }
     size_t sz = (size_t)st.st_size;
-    uint8_t *buf = (uint8_t *)malloc(sz + 1u);
-    if (buf == (uint8_t *)0) {
+    out->reset();
+    if (out->reserve(sz + 1u) != 0) {
         close(fd);
-        return (uint8_t *)0;
+        return -1;
     }
+    char *buf = out->data_ptr();
     size_t off = 0;
     while (off < sz) {
         long n = read(fd, buf + off, sz - off);
@@ -1176,12 +1199,12 @@ static CPLUS_NULLABLE uint8_t *read_file(const char *path, size_t *len_out) {
     }
     close(fd);
     if (off != sz) {
-        free(buf);
-        return (uint8_t *)0;
+        out->reset();
+        return -1;
     }
     buf[sz] = 0;
-    *len_out = sz;
-    return buf;
+    out->set_len(sz);
+    return 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1192,26 +1215,24 @@ static int manifest_path(char *out, size_t cap, const char *target) {
     return path_join(out, cap, target, CPIP_MANIFEST);
 }
 
-/* Load the manifest; an absent/invalid manifest yields an empty object. */
-static JVal *manifest_load(const char *target) {
+/* Load the manifest; an absent/invalid manifest yields an empty object.
+ * All nodes live in the JDoc arena. */
+static JVal *manifest_load(JDoc *doc, const char *target) {
     char path[2048];
-    JVal *root = jnew(J_OBJ);
+    JVal *root = doc->new_val(J_OBJ);
     if (manifest_path(path, sizeof(path), target) != 0) return root;
-    size_t len = 0;
-    uint8_t *raw = read_file(path, &len);
-    if (raw == (uint8_t *)0) return root;
-    const char *p = (const char *)raw;
-    JVal *parsed = jparse(&p);
-    free(raw);
+    Buf raw = Buf();
+    if (read_file(path, &raw) != 0) {
+        raw.drop();
+        return root;
+    }
+    const char *p = raw.cstr();
+    JVal *parsed = jparse(doc, &p);
+    raw.drop();
     if (parsed != (JVal *)0 && parsed->type == J_OBJ) {
         JVal *pkgs = jget(parsed, "packages");
-        if (pkgs != (JVal *)0 && pkgs->type == J_OBJ) {
-            jfree(root);
-            root = parsed;
-            return root;
-        }
+        if (pkgs != (JVal *)0 && pkgs->type == J_OBJ) return parsed;
     }
-    jfree(parsed);
     return root;
 }
 
@@ -1265,6 +1286,7 @@ static int manifest_save(const char *target, JVal *root) {
     if (!first) b.append("\n");
     b.append("  }\n}\n");
     int rc = write_file(path, (const uint8_t *)b.cstr(), b.size());
+    b.drop();
     return rc;
 }
 
@@ -1509,158 +1531,156 @@ static int ensure_parent_dirs(const char *filepath) {
 /* Install / list / uninstall / verify                                 */
 /* ------------------------------------------------------------------ */
 
-typedef struct {
-    char path[512];
-    char sha_b64[128];
-    int has_hash;
-} RecordRow;
+/* Arena that holds the staged file contents for one install; the whole batch
+ * is bump-allocated and released together by drop(). */
+class StageArena {
+    stdlib_arena arena;
+    int active;
 
-typedef struct {
-    char path[512];
-    uint8_t *data;
-    size_t size;
-    char sha_hex[65];
-} StagedFile;
+    StageArena(size_t cap) {
+        error e = error();
+        this->active = 0;
+        if (stdlib_arena_init(&this->arena, cap, &e) == STDLIB_OK) this->active = 1;
+    }
+
+    void drop(void) {
+        error e = error();
+        if (this->active) stdlib_arena_destroy(&this->arena, &e);
+        this->active = 0;
+    }
+
+    uint8_t *alloc(size_t n) {
+        error e = error();
+        if (!this->active) return (uint8_t *)0;
+        return (uint8_t *)stdlib_arena_alloc(&this->arena, n, 16u, &e);
+    }
+};
 
 static int install_wheel(const char *wheelpath, const char *target, int force, int quiet) {
-    Zip z;
+    Zip z = Zip();
     const char *err = "";
     if (zip_open(&z, wheelpath, &err) != 0) {
         fprintf(stderr, "cpip: error: %s: %s\n", wheelpath, err);
+        z.drop();
         return 1;
     }
     /* pass 1: locate .dist-info/METADATA and RECORD */
-    uint8_t *meta = (uint8_t *)0;
-    size_t meta_len = 0;
-    uint8_t *record = (uint8_t *)0;
-    size_t record_len = 0;
+    Buf meta = Buf();
+    Buf record = Buf();
+    int have_meta = 0;
+    int have_record = 0;
     char distinfo[256];
     distinfo[0] = 0;
-    for (int i = 0; i < z.count; i++) {
-        ZipEntry *ep = &z.entries[i];
-        size_t nl = strlen(ep->name);
-        if (nl > 9 && strcmp(ep->name + nl - 9, "/METADATA") == 0) {
-            uint8_t *out = (uint8_t *)0;
-            size_t olen = 0;
-            if (zip_extract(&z, ep, &out, &olen, &err) != 0) {
+    int zcount = z.count;
+    for (int i = 0; i < zcount; i++) {
+        ZipEntry ep = z.entries.at((size_t)i);
+        size_t nl = strlen(ep.name);
+        if (nl > 9 && strcmp(ep.name + nl - 9, "/METADATA") == 0) {
+            if (zip_extract(&z, &ep, &meta, &err) != 0) {
                 fprintf(stderr, "cpip: error: %s: METADATA: %s\n", wheelpath, err);
-                zip_close(&z);
-                free(meta);
-                free(record);
+                meta.drop(); record.drop(); z.drop();
                 return 1;
             }
-            free(meta);
-            meta = out;
-            meta_len = olen;
+            have_meta = 1;
             size_t copy = nl - 9 < sizeof(distinfo) ? nl - 9 : sizeof(distinfo) - 1;
-            memcpy(distinfo, ep->name, copy);
+            memcpy(distinfo, ep.name, copy);
             distinfo[copy] = 0;
-        } else if (nl > 7 && strcmp(ep->name + nl - 7, "/RECORD") == 0) {
-            uint8_t *out = (uint8_t *)0;
-            size_t olen = 0;
-            if (zip_extract(&z, ep, &out, &olen, &err) != 0) {
+        } else if (nl > 7 && strcmp(ep.name + nl - 7, "/RECORD") == 0) {
+            if (zip_extract(&z, &ep, &record, &err) != 0) {
                 fprintf(stderr, "cpip: error: %s: RECORD: %s\n", wheelpath, err);
-                zip_close(&z);
-                free(meta);
-                free(record);
+                meta.drop(); record.drop(); z.drop();
                 return 1;
             }
-            free(record);
-            record = out;
-            record_len = olen;
+            have_record = 1;
         }
     }
-    if (meta == (uint8_t *)0 || record == (uint8_t *)0) {
+    if (!have_meta || !have_record) {
         fprintf(stderr, "cpip: error: %s: not a valid wheel (missing METADATA or RECORD)\n", wheelpath);
-        zip_close(&z);
-        free(meta);
-        free(record);
+        meta.drop(); record.drop(); z.drop();
         return 1;
     }
     char meta_name[128], meta_ver[64];
-    if (metadata_field(meta, meta_len, "Name", meta_name, sizeof(meta_name)) != 0)
+    if (metadata_field(meta.bytes(), meta.size(), "Name", meta_name, sizeof(meta_name)) != 0)
         snprintf(meta_name, sizeof(meta_name), "unknown");
-    if (metadata_field(meta, meta_len, "Version", meta_ver, sizeof(meta_ver)) != 0)
+    if (metadata_field(meta.bytes(), meta.size(), "Version", meta_ver, sizeof(meta_ver)) != 0)
         snprintf(meta_ver, sizeof(meta_ver), "0");
     char fname[512], fver[128];
     char wheel_name[128] = "";
     if (wheel_parse_name(wheelpath, fname, sizeof(fname), fver, sizeof(fver)) == 0)
         snprintf(wheel_name, sizeof(wheel_name), "%s", fname);
 
-    /* pass 2: parse RECORD rows */
-    int rcap = 64, rcount = 0;
-    RecordRow *rows = (RecordRow *)malloc((size_t)rcap * sizeof(RecordRow));
-    if (rows == (RecordRow *)0) {
-        fprintf(stderr, "cpip: error: out of memory\n");
-        zip_close(&z);
-        free(meta);
-        free(record);
-        return 1;
-    }
+    /* pass 2: parse RECORD rows into an arena-backed vector */
+    vector<RecordRow, arena> rows;
     size_t ri = 0;
+    size_t record_len = record.size();
+    const char *record_text = record.cstr();
     while (ri < record_len) {
         size_t ls = ri;
-        while (ri < record_len && record[ri] != '\n') ri++;
+        while (ri < record_len && record_text[ri] != '\n') ri++;
         size_t le = ri;
         if (ri < record_len) ri++;
-        if (le > ls && record[le - 1] == '\r') le--;
+        if (le > ls && record_text[le - 1] == '\r') le--;
         if (le == ls) continue;
-        if (rcount == rcap) {
-            rcap *= 2;
-            RecordRow *nr = (RecordRow *)realloc(rows, (size_t)rcap * sizeof(RecordRow));
-            if (nr == (RecordRow *)0) abort();
-            rows = nr;
-        }
         char line[2048];
         size_t ll = le - ls < sizeof(line) - 1 ? le - ls : sizeof(line) - 1;
-        memcpy(line, record + ls, ll);
+        memcpy(line, record_text + ls, ll);
         line[ll] = 0;
+        RecordRow row;
+        memset(&row, 0, sizeof(row));
         long long rsz = -1;
-        if (record_parse_line(line, ll, rows[rcount].path, sizeof(rows[rcount].path),
-                              rows[rcount].sha_b64, sizeof(rows[rcount].sha_b64), &rsz) == 0) {
-            rows[rcount].has_hash = rows[rcount].sha_b64[0] != 0 ? 1 : 0;
-            rcount++;
+        if (record_parse_line(line, ll, row.path, sizeof(row.path),
+                              row.sha_b64, sizeof(row.sha_b64), &rsz) == 0) {
+            row.has_hash = row.sha_b64[0] != 0 ? 1 : 0;
+            rows.push(row);
         }
     }
+    int rcount = (int)rows.length();
 
-    /* pass 3: extract every RECORD entry into memory and verify its SHA-256 */
-    int scap = rcount > 0 ? rcount : 1;
-    StagedFile *staged = (StagedFile *)malloc((size_t)scap * sizeof(StagedFile));
-    if (staged == (StagedFile *)0) {
-        fprintf(stderr, "cpip: error: out of memory\n");
-        free(rows);
-        zip_close(&z);
-        free(meta);
-        free(record);
-        return 1;
+    /* pass 3: extract every RECORD entry into the staging arena and verify SHA-256 */
+    size_t stage_cap = 1024u * 1024u;
+    for (int i = 0; i < zcount; i++) {
+        ZipEntry ze = z.entries.at((size_t)i);
+        stage_cap += (size_t)ze.uncomp_size;
     }
-    int scount = 0;
+    StageArena stage = StageArena(stage_cap);
+    vector<StagedFile, arena> staged;
+    Buf tmp = Buf();
     int failed = 0;
     size_t total_bytes = 0;
     for (int r = 0; r < rcount && !failed; r++) {
-        const char *rpath = rows[r].path;
+        RecordRow row = rows.at((size_t)r);
+        const char *rpath = row.path;
         if (!path_safe(rpath)) {
             fprintf(stderr, "cpip: error: unsafe path in RECORD: %s\n", rpath);
             failed = 1;
             break;
         }
         int found = 0;
-        ZipEntry *match = &z.entries[0];
-        for (int i = 0; i < z.count; i++) {
-            if (strcmp(z.entries[i].name, rpath) == 0) {
-                match = &z.entries[i];
+        ZipEntry match;
+        memset(&match, 0, sizeof(match));
+        for (int i = 0; i < zcount; i++) {
+            ZipEntry ze = z.entries.at((size_t)i);
+            if (strcmp(ze.name, rpath) == 0) {
+                match = ze;
                 found = 1;
                 break;
             }
         }
         if (found) {
-            uint8_t *out = (uint8_t *)0;
-            size_t olen = 0;
-            if (zip_extract(&z, match, &out, &olen, &err) != 0) {
+            if (zip_extract(&z, &match, &tmp, &err) != 0) {
                 fprintf(stderr, "cpip: error: %s: %s: %s\n", wheelpath, rpath, err);
                 failed = 1;
                 break;
             }
+            size_t olen = tmp.size();
+            uint8_t *out = stage.alloc(olen + 1u);
+            if (out == (uint8_t *)0) {
+                fprintf(stderr, "cpip: error: out of memory\n");
+                failed = 1;
+                break;
+            }
+            if (olen > 0u) memcpy(out, tmp.bytes(), olen);
+            out[olen] = 0;
             uint8_t actual[32];
             Sha256 sh;
             sha256_init(&sh);
@@ -1673,22 +1693,23 @@ static int install_wheel(const char *wheelpath, const char *target, int force, i
                 hex[hi * 2 + 1] = hexd[actual[hi] & 15];
             }
             hex[64] = 0;
-            if (rows[r].has_hash) {
+            if (row.has_hash) {
                 uint8_t expect[32];
-                int en = b64_decode(rows[r].sha_b64, expect, sizeof(expect));
+                int en = b64_decode(row.sha_b64, expect, sizeof(expect));
                 if (en != 32 || memcmp(expect, actual, 32) != 0) {
                     fprintf(stderr, "cpip: error: hash mismatch for %s (RECORD sha256=%s, actual=%s)\n",
-                            rpath, rows[r].sha_b64, hex);
-                    free(out);
+                            rpath, row.sha_b64, hex);
                     failed = 1;
                     break;
                 }
             }
-            strcpy(staged[scount].path, rpath);
-            staged[scount].data = out;
-            staged[scount].size = olen;
-            strcpy(staged[scount].sha_hex, hex);
-            scount++;
+            StagedFile sf;
+            memset(&sf, 0, sizeof(sf));
+            snprintf(sf.path, sizeof(sf.path), "%s", rpath);
+            sf.data = out;
+            sf.size = olen;
+            snprintf(sf.sha_hex, sizeof(sf.sha_hex), "%s", hex);
+            staged.push(sf);
             total_bytes += olen;
         }
         if (!found && !failed) {
@@ -1696,81 +1717,86 @@ static int install_wheel(const char *wheelpath, const char *target, int force, i
             failed = 1;
         }
     }
-    free(rows);
-    free(record);
-    free(meta);
-    zip_close(&z);
+    tmp.drop();
+    rows.drop();
+    record.drop();
+    meta.drop();
+    z.drop();
     if (failed) {
-        for (int i = 0; i < scount; i++) free(staged[i].data);
-        free(staged);
+        staged.drop();
+        stage.drop();
         return 1;
     }
+    int scount = (int)staged.length();
 
     /* pass 4: write files into target */
     if (mkdir_p(target) != 0) {
         fprintf(stderr, "cpip: error: cannot create target directory %s\n", target);
-        for (int i = 0; i < scount; i++) free(staged[i].data);
-        free(staged);
+        staged.drop();
+        stage.drop();
         return 1;
     }
     for (int i = 0; i < scount; i++) {
+        StagedFile sf = staged.at((size_t)i);
         char full[2048];
-        if (path_join(full, sizeof(full), target, staged[i].path) != 0 || ensure_parent_dirs(full) != 0) {
-            fprintf(stderr, "cpip: error: cannot create directory for %s\n", staged[i].path);
-            for (int k = 0; k < scount; k++) free(staged[k].data);
-            free(staged);
+        if (path_join(full, sizeof(full), target, sf.path) != 0 || ensure_parent_dirs(full) != 0) {
+            fprintf(stderr, "cpip: error: cannot create directory for %s\n", sf.path);
+            staged.drop();
+            stage.drop();
             return 1;
         }
-        if (write_file(full, staged[i].data, staged[i].size) != 0) {
+        if (write_file(full, sf.data, sf.size) != 0) {
             fprintf(stderr, "cpip: error: cannot write %s: %s\n", full, strerror(errno));
-            for (int k = 0; k < scount; k++) free(staged[k].data);
-            free(staged);
+            staged.drop();
+            stage.drop();
             return 1;
         }
     }
 
     /* pass 5: update manifest */
-    JVal *root = manifest_load(target);
+    JDoc doc = JDoc();
+    JVal *root = manifest_load(&doc, target);
     JVal *pkgs = jget(root, "packages");
     if (pkgs == (JVal *)0) {
-        pkgs = jnew(J_OBJ);
-        jset(root, "packages", pkgs);
+        pkgs = doc.new_val(J_OBJ);
+        jset(&doc, root, "packages", pkgs);
     }
     char pkg_key[128];
     norm_name(meta_name, pkg_key, sizeof(pkg_key));
-    JVal *entry = jnew(J_OBJ);
-    JVal *vname = jnew(J_STR);
-    vname->str = jdup(meta_name, strlen(meta_name));
-    jset(entry, "name", vname);
-    JVal *vver = jnew(J_STR);
-    vver->str = jdup(meta_ver, strlen(meta_ver));
-    jset(entry, "version", vver);
-    JVal *files_arr = jnew(J_ARR);
-    JVal *hashes = jnew(J_OBJ);
+    JVal *entry = doc.new_val(J_OBJ);
+    JVal *vname = doc.new_val(J_STR);
+    vname->str = doc.dup_str(meta_name);
+    jset(&doc, entry, "name", vname);
+    JVal *vver = doc.new_val(J_STR);
+    vver->str = doc.dup_str(meta_ver);
+    jset(&doc, entry, "version", vver);
+    JVal *files_arr = doc.new_val(J_ARR);
+    JVal *hashes = doc.new_val(J_OBJ);
     for (int i = 0; i < scount; i++) {
-        JVal *fs = jnew(J_STR);
-        fs->str = jdup(staged[i].path, strlen(staged[i].path));
-        jpush(files_arr, (char *)0, fs);
-        JVal *hs = jnew(J_STR);
-        hs->str = jdup(staged[i].sha_hex, 64);
-        jset(hashes, staged[i].path, hs);
+        StagedFile sf = staged.at((size_t)i);
+        JVal *fs = doc.new_val(J_STR);
+        fs->str = doc.dup_str(sf.path);
+        jpush(&doc, files_arr, (char *)0, fs);
+        JVal *hs = doc.new_val(J_STR);
+        hs->str = doc.dup(sf.sha_hex, 64);
+        jset(&doc, hashes, sf.path, hs);
     }
-    jset(entry, "files", files_arr);
-    jset(entry, "sha256", hashes);
-    JVal *src = jnew(J_STR);
-    src->str = jdup(wheel_name, strlen(wheel_name));
-    jset(entry, "wheel", src);
-    jset(pkgs, pkg_key, entry);
+    jset(&doc, entry, "files", files_arr);
+    jset(&doc, entry, "sha256", hashes);
+    JVal *src = doc.new_val(J_STR);
+    src->str = doc.dup_str(wheel_name);
+    jset(&doc, entry, "wheel", src);
+    jset(&doc, pkgs, pkg_key, entry);
     if (manifest_save(target, root) != 0) {
         fprintf(stderr, "cpip: error: cannot write manifest in %s\n", target);
-        jfree(root);
-        for (int i = 0; i < scount; i++) free(staged[i].data);
-        free(staged);
+        doc.drop();
+        staged.drop();
+        stage.drop();
         return 1;
     }
-    jfree(root);
-    for (int i = 0; i < scount; i++) free(staged[i].data);
-    free(staged);
+    doc.drop();
+    staged.drop();
+    stage.drop();
 
     if (!quiet) {
         printf("Installed %s-%s (%d files, %zu bytes) into %s\n", meta_name, meta_ver,
@@ -1788,7 +1814,6 @@ static int cmd_install(int argc, char **argv, const char *wheelhouse, const char
     }
     const char *spec = argv[0];
     char wheelpath[2048];
-    const char *err = "";
     int rc = wheel_find(wheelhouse, spec, wheelpath, sizeof(wheelpath));
     if (rc < 0) {
         fprintf(stderr, "cpip: error: cannot resolve %s\n", spec);
@@ -1803,7 +1828,8 @@ static int cmd_install(int argc, char **argv, const char *wheelhouse, const char
 }
 
 static int cmd_list(const char *target, int json_out) {
-    JVal *root = manifest_load(target);
+    JDoc doc = JDoc();
+    JVal *root = manifest_load(&doc, target);
     JVal *pkgs = jget(root, "packages");
     int count = pkgs == (JVal *)0 ? 0 : pkgs->count;
     if (json_out) {
@@ -1811,12 +1837,13 @@ static int cmd_list(const char *target, int json_out) {
         if (pkgs == (JVal *)0) b.append("{}");
         else json_emit(pkgs, &b);
         printf("%s\n", b.cstr());
-        jfree(root);
+        b.drop();
+        doc.drop();
         return 0;
     }
     if (count == 0) {
         printf("No packages installed in %s\n", target);
-        jfree(root);
+        doc.drop();
         return 0;
     }
     printf("%-20s %-12s %-8s %s\n", "Package", "Version", "Files", "Wheel");
@@ -1832,19 +1859,20 @@ static int cmd_list(const char *target, int json_out) {
                fl != (JVal *)0 ? fl->count : 0,
                wh != (JVal *)0 && wh->str != (char *)0 ? wh->str : "-");
     }
-    jfree(root);
+    doc.drop();
     return 0;
 }
 
 static int cmd_uninstall(const char *name, const char *target) {
-    JVal *root = manifest_load(target);
+    JDoc doc = JDoc();
+    JVal *root = manifest_load(&doc, target);
     JVal *pkgs = jget(root, "packages");
     char key[128];
     norm_name(name, key, sizeof(key));
     JVal *entry = jget(pkgs, key);
     if (entry == (JVal *)0) {
         fprintf(stderr, "cpip: error: package '%s' is not installed in %s\n", name, target);
-        jfree(root);
+        doc.drop();
         return 1;
     }
     JVal *fl = jget(entry, "files");
@@ -1874,24 +1902,26 @@ static int cmd_uninstall(const char *name, const char *target) {
     jdel(pkgs, key);
     if (manifest_save(target, root) != 0) {
         fprintf(stderr, "cpip: error: cannot write manifest in %s\n", target);
-        jfree(root);
+        doc.drop();
         return 1;
     }
     printf("Uninstalled %s-%s (%d files removed)\n", name, vbuf, removed);
-    jfree(root);
+    doc.drop();
     return 0;
 }
 
 static int cmd_verify(const char *target) {
-    JVal *root = manifest_load(target);
+    JDoc doc = JDoc();
+    JVal *root = manifest_load(&doc, target);
     JVal *pkgs = jget(root, "packages");
     if (pkgs == (JVal *)0 || pkgs->count == 0) {
         printf("Nothing installed in %s\n", target);
-        jfree(root);
+        doc.drop();
         return 0;
     }
     int checked = 0, bad = 0;
     int npkgs = pkgs->count;
+    Buf data = Buf();
     for (int i = 0; i < npkgs; i++) {
         JVal *e = pkgs->items[i];
         JVal *nm = jget(e, "name");
@@ -1902,17 +1932,15 @@ static int cmd_verify(const char *target) {
             JVal *hv = hashes->items[k];
             char full[2048];
             if (path_join(full, sizeof(full), target, rel) != 0) { bad++; continue; }
-            size_t len = 0;
-            uint8_t *data = read_file(full, &len);
+            int got = read_file(full, &data);
             checked++;
-            if (data == (uint8_t *)0) {
+            if (got != 0) {
                 fprintf(stderr, "cpip: verify: missing file %s\n", rel);
                 bad++;
                 continue;
             }
             char hex[65];
-            sha256_hex(data, len, hex);
-            free(data);
+            sha256_hex(data.bytes(), data.size(), hex);
             if (hv->type == J_STR && hv->str != (char *)0 && strcmp(hv->str, hex) != 0) {
                 fprintf(stderr, "cpip: verify: hash mismatch %s\n", rel);
                 bad++;
@@ -1922,7 +1950,8 @@ static int cmd_verify(const char *target) {
             printf("OK %s (%d files)\n", nm->str, hashes->count);
         }
     }
-    jfree(root);
+    data.drop();
+    doc.drop();
     if (bad > 0) {
         fprintf(stderr, "cpip: verify: %d of %d files failed\n", bad, checked);
         return 1;

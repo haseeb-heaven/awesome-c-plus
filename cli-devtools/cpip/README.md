@@ -20,6 +20,28 @@ and the tool is meant to be a single portable executable. C+ keeps that control
 while the manifest's JSON tree and growable buffers become small RAII classes
 with `drop()` cleanup and the safety mode checks indexes and allocation extents.
 
+## Modern C+
+
+`cpip` is Modern C+ only: the source compiles in the compiler's default mode
+(no `--legacy-c`) and uses the C+ stdlib for all allocation and ownership.
+
+- **`Buf`** — growable byte buffer built on the arena allocator from
+  `stdlib/arena.hp` (`stdlib_datastack` with a VM reservation): growth is a
+  bump, `drop()` unmaps the region. It replaced the old `malloc`/`realloc`
+  buffer and carries the wheel image, extracted files, RECORD text and the
+  manifest writer.
+- **`Zip`** — class owning the wheel bytes (`Buf`) and the central directory
+  as `vector<ZipEntry, arena>` (`stdlib/ctl/vector.hp`); `drop()` releases both.
+- **`JDoc`** — class wrapping a `stdlib_arena`; every manifest JSON node, key,
+  string and child array is bump-allocated from it and freed with one `drop()`
+  instead of a recursive `jfree`.
+- **`StageArena`** — one arena per install holds the verified file payloads;
+  the staged list is a `vector<StagedFile, arena>` and RECORD rows are a
+  `vector<RecordRow, arena>`.
+- The inline DEFLATE writer grows its output through `Buf` (`reserve` /
+  `set_len`) instead of a raw `realloc`.
+- No `malloc`, `calloc`, `realloc` or `free` calls remain in `src/cpip.cp`.
+
 ## Build
 
 ```sh
@@ -102,16 +124,17 @@ algorithm in Python using `zipfile` + `hashlib` + `json`.
 
 | Wheel | Scenario | cpip (C+) | Python baseline | Ratio (py/cpip) |
 | --- | --- | ---: | ---: | ---: |
-| `benchpkg` (304 files, 3.74 MB) | fresh install | 171.0 ms | 92.5 ms | 0.54x |
-| `benchpkg` | cached reinstall | 195.2 ms | 97.6 ms | 0.50x |
-| `manyfiles` (2003 files, 0.22 MB) | fresh install | 322.5 ms | 382.1 ms | 1.18x |
-| `manyfiles` | cached reinstall | 260.9 ms | 274.1 ms | 1.05x |
+| `benchpkg` (304 files, 3.74 MB) | fresh install | 270.4 ms | 104.4 ms | 0.39x |
+| `benchpkg` | cached reinstall | 187.4 ms | 85.6 ms | 0.46x |
+| `manyfiles` (2003 files, 0.22 MB) | fresh install | 492.7 ms | 581.5 ms | 1.18x |
+| `manyfiles` | cached reinstall | 403.4 ms | 327.0 ms | 0.81x |
 
-A ratio above 1.0x means `cpip` was faster. Best of 11 runs (the host was shared with
+A ratio above 1.0x means `cpip` was faster. Best of N runs (the host was shared with
 other builds, so absolute times drift). Honest summary: on the large mixed wheel the
 Python baseline wins because its DEFLATE and SHA-256 come from native zlib/OpenSSL,
 while `cpip` uses its own portable C implementations; on many tiny files the two are at
-parity. Both verify every hash and produce equivalent installed trees.
+parity. Both verify every hash and produce equivalent installed trees. These numbers
+are from the arena-backed Modern C+ build.
 
 Full method, wheel shapes and raw numbers: `benchmarks/cpip/results.md`.
 
