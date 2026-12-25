@@ -37,6 +37,22 @@ jobs:
           for s in scripts/*.sh; do bash -n "$s"; done
           echo "all scripts parse"
 
+  showcase-site:
+    name: Showcase gallery and WASM player
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Run showcase gallery tests
+        run: node tests/showcase/test_showcase.mjs
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Run WASM player tests
+        run: python3 -m unittest tests/wasm/test_wasm.py -v
+
   build-and-test:
     name: Build and test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
