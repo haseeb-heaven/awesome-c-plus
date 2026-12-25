@@ -15,8 +15,9 @@
 #include <time.h>
 #include <unistd.h>
 #include "cplus/cplus.h"
-#include "fb.h"
-#include "mac_window.h"
+#include <cplus/stl.h>
+#include "fb.hp"
+#include "stage.hp"
 
 #define W 960
 #define H 600
@@ -28,6 +29,22 @@ static void arena_init_heap(Arena *a, size_t cap) {
     if (!buf) exit(1);
     arena_attach(a, buf, cap);
 }
+
+/* RAII owner for the simulation state; flock_core.h itself stays C/WASM-clean. */
+class FlockBuf {
+    Flock *flock;
+
+    FlockBuf(void) {
+        this->flock = (Flock *)malloc(sizeof(Flock));
+        if (this->flock == NULL) exit(1);
+    }
+    void drop(void) {
+        if (this->flock != NULL) {
+            free(this->flock);
+            this->flock = NULL;
+        }
+    }
+};
 
 /* --- rendering --------------------------------------------------------- */
 
@@ -116,7 +133,8 @@ static int brute_neighbors(const Flock *f, int i) {
 
 static int selftest(void) {
     int fails = 0;
-    Flock *f = (Flock *)malloc(sizeof(Flock));
+    FlockBuf fbuf = FlockBuf();
+    Flock *f = fbuf.flock;
     Arena arena; arena_init_heap(&arena, ARENA_CAP);
     Framebuffer fb; fb_init(&fb, W, H);
 
@@ -163,8 +181,10 @@ static int selftest(void) {
     else { printf("FAIL neighbour mismatches=%d\n", mismatches); fails++; }
 
     /* 3. step in grid mode equals step in naive mode exactly (same forces) */
-    Flock *a1 = (Flock *)malloc(sizeof(Flock));
-    Flock *a2 = (Flock *)malloc(sizeof(Flock));
+    FlockBuf a1buf = FlockBuf();
+    FlockBuf a2buf = FlockBuf();
+    Flock *a1 = a1buf.flock;
+    Flock *a2 = a2buf.flock;
     flock_init(a1, 400, 7u);
     flock_init(a2, 400, 7u);
     Arena ar; arena_init_heap(&ar, ARENA_CAP);
@@ -194,8 +214,10 @@ static int selftest(void) {
     else { printf("FAIL invariants oob=%d badspeed=%d avg_nb=%.2f\n", oob, badspeed, a1->avg_neighbors); fails++; }
 
     /* 6. determinism: two 120-step runs with 1000 boids give the same state hash */
-    Flock *d1 = (Flock *)malloc(sizeof(Flock));
-    Flock *d2 = (Flock *)malloc(sizeof(Flock));
+    FlockBuf d1buf = FlockBuf();
+    FlockBuf d2buf = FlockBuf();
+    Flock *d1 = d1buf.flock;
+    Flock *d2 = d2buf.flock;
     flock_init(d1, 1000, 1234u); flock_init(d2, 1000, 1234u);
     Arena ad; arena_init_heap(&ad, ARENA_CAP);
     for (int k = 0; k < 120; k++) flock_step(d1, &ad, 1.0f / 60.0f, 0);
@@ -211,23 +233,25 @@ static int selftest(void) {
 
     /* 7. render is non-trivial and shows flock density */
     render_flock(d1, &fb, 1, 60.0);
-    int distinct = 0; uint32_t seen_c[256];
-    for (int i = 0; i < W * H && distinct < 256; i++) {
+    std::vector<uint32_t, arena> seen_c;
+    for (int i = 0; i < W * H && seen_c.size() < 256; i++) {
         int found = 0;
-        for (int j = 0; j < distinct; j++) if (seen_c[j] == fb.px[i]) { found = 1; break; }
-        if (!found) seen_c[distinct++] = fb.px[i];
+        for (int j = 0; j < (int)seen_c.size(); j++) if (seen_c[j] == fb.px[i]) { found = 1; break; }
+        if (!found) seen_c.push_back(fb.px[i]);
     }
+    int distinct = (int)seen_c.size();
     if (distinct >= 48) printf("PASS render distinct_colors>=48 (%d sampled)\n", distinct);
     else { printf("FAIL render distinct=%d\n", distinct); fails++; }
 
-    free(a1); free(a2); free(d1); free(d2); free(arena.base); free(reuse.base); free(ad.base);
-    fb_free(&fb); free(f);
+    free(arena.base); free(reuse.base); free(ad.base);
+    fb_free(&fb);
     printf("SELFTEST %s (%d failures)\n", fails ? "FAILED" : "PASSED", fails);
     return fails ? 1 : 0;
 }
 
 static int bench(int frames, int n, int naive) {
-    Flock *f = (Flock *)malloc(sizeof(Flock));
+    FlockBuf fbuf = FlockBuf();
+    Flock *f = fbuf.flock;
     Arena arena; arena_init_heap(&arena, ARENA_CAP);
     flock_init(f, n, 99u);
     double t0 = now_sec();
@@ -237,34 +261,36 @@ static int bench(int frames, int n, int naive) {
            "\"steps_per_sec\":%.1f,\"boid_steps_per_sec\":%.0f,\"pair_checks_per_frame\":%u,\"arena_used\":%zu,\"hash\":\"%08x\"}\n",
            naive ? "naive" : "grid", frames, n, dt, dt * 1000.0 / (double)frames, (double)frames / dt,
            (double)frames * (double)n / dt, f->pair_checks, arena.used, flock_state_hash(f));
-    free(arena.base); free(f);
+    free(arena.base);
     return 0;
 }
 
 static int windowed(int n, uint32_t seed, const char *auto_spec, CPLUS_NULLABLE const char *shot, double seconds) {
-    Flock *f = (Flock *)malloc(sizeof(Flock));
+    FlockBuf fbuf = FlockBuf();
+    Flock *f = fbuf.flock;
     Arena arena; arena_init_heap(&arena, ARENA_CAP);
     Framebuffer fb; fb_init(&fb, W, H);
     flock_init(f, n, seed);
     int bot = auto_spec && strcmp(auto_spec, "0") != 0;
     int show_grid = 0, paused = 0;
-    MacWindow *win = mac_window_open("crow-flock - C+ boids + spatial hash arena", W, H);
-    double t0 = mac_window_time(win), last = t0, acc = 0, fps = 60.0;
+    Stage ui = Stage("crow-flock - C+ boids + spatial hash arena", W, H);
+    if (!ui.ok()) { fprintf(stderr, "crow-flock: cannot open window: %s\n", SDL_GetError()); free(arena.base); return 1; }
+    double t0 = ui.time(), last = t0, acc = 0, fps = 60.0;
     int running = 1, frame = 0;
     while (running) {
-        double now = mac_window_time(win);
+        double now = ui.time();
         double dt = now - last; last = now;
         if (dt > 0.1) dt = 0.1;
         if (dt > 0.0005) fps = fps * 0.9 + (1.0 / dt) * 0.1;
         acc += dt;
         int k;
-        while ((k = mac_window_poll(win)) != 0) {
+        while ((k = ui.poll()) != 0) {
             if (k == KEY_ESC) running = 0;
             if (k == 'G') show_grid = !show_grid;
             if (k == KEY_SPACE) paused = !paused;
             if (k == 'R') flock_init(f, f->n, (uint32_t)(now * 1000.0) | 1u);
             if (k == '+' || k == '=') flock_init(f, f->n + 256, 123u);
-            if (k == '-' ) flock_init(f, f->n - 256, 123u);
+            if (k == '-') flock_init(f, f->n - 256, 123u);
         }
         while (acc >= 1.0 / 60.0) {
             if (!paused) flock_step(f, &arena, 1.0f / 60.0f, 0);
@@ -272,14 +298,15 @@ static int windowed(int n, uint32_t seed, const char *auto_spec, CPLUS_NULLABLE 
         }
         if (bot && frame == 25) show_grid = 1;
         render_flock(f, &fb, show_grid, fps);
-        mac_window_present(win, fb.px);
+        ui.present(fb.px);
         frame++;
-        if (mac_window_closed(win)) running = 0;
+        if (ui.is_closed()) running = 0;
         if (shot && now - t0 >= seconds) { fb_ppm(&fb, shot); running = 0; }
-        usleep(4000);
+        SDL_Delay(4);
     }
     print_summary(f, &arena, &fb, frame, fps);
-    mac_window_close(win); fb_free(&fb); free(arena.base); free(f);
+    fb_free(&fb);
+    free(arena.base);
     return 0;
 }
 
@@ -305,7 +332,8 @@ int main(int argc, char **argv) {
     if (self) return selftest();
     if (bench_n > 0) return bench(bench_n, n, naive);
     if (frames >= 0) {
-        Flock *f = (Flock *)malloc(sizeof(Flock));
+        FlockBuf fbuf = FlockBuf();
+        Flock *f = fbuf.flock;
         Arena arena; arena_init_heap(&arena, ARENA_CAP);
         Framebuffer fb; fb_init(&fb, W, H);
         flock_init(f, n, seed);
@@ -318,7 +346,7 @@ int main(int argc, char **argv) {
         double dt = now_sec() - t0;
         if (ppm) fb_ppm(&fb, ppm);
         print_summary(f, &arena, &fb, frames, dt > 0 ? (double)frames / dt : 0.0);
-        fb_free(&fb); free(arena.base); free(f);
+        fb_free(&fb); free(arena.base);
         return 0;
     }
     return windowed(n, seed, auto_spec, shot, seconds);

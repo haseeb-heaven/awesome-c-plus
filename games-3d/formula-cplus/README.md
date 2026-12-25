@@ -1,9 +1,9 @@
 # formula-cplus
 
 A procedural racing game in C+: five circuits generated from track-segment
-lists, twenty cars simulated with flat SoA arrays, a top-down software renderer
-with kerbs, centreline dashes, minimap and leaderboard, and a deterministic
-headless race report.
+lists, twenty cars simulated with flat SoA arrays, a top-down renderer with
+kerbs, centreline dashes, minimap and leaderboard, an SDL3 window driven by the
+Modern C+ `Stage` class, and a deterministic headless race report.
 
 ![formula-cplus race](../../docs/screenshots/formula-cplus/formula-race.png)
 
@@ -34,27 +34,33 @@ headless race report.
   road quads, red/white kerbs, dashed centreline, 20 car sprites (body,
   shadow, windscreen), HUD (position, lap, km/h, circuit name), live top-6
   leaderboard, minimap of the whole circuit, race-over overlay.
-- **Modes**: native window, `--auto race` deterministic race report (JSON),
+- **Modes**: SDL3 window, `--auto race` deterministic race report (JSON),
   `--frames N` deterministic snapshot, `--selftest`, `--bench N`, `--ppm`.
 
 ## Why C+
 
-The whole race state is a fixed-size struct of SoA float arrays — one cache
-friendly sweep per timestep, no allocation in the loop. C+ adds checked array
-indexing and nullable pointer annotations on the CLI outputs while keeping the
-C ABI for the tiny AppKit window shim.
+The race is a Modern C+ class (`Race`) with methods for init/step/positions
+over SoA float arrays — one cache-friendly sweep per timestep; each circuit is
+a `Track` class whose segment list is a `std::vector<Seg, arena>`. `Stage`
+(`src/stage.hp`) owns the SDL3 window, renderer, streaming texture and keyboard
+state, and `Framebuffer` owns its pixels — both release in `drop()`. No
+hand-written platform shim remains; window and input are SDL3, the backend used
+by the C+ standard library.
 
 ## Build / run
 
 ```sh
-./build.sh          # macOS: clang shim + c+ build --release; Linux: headless binary
-./build.ps1         # Windows headless build (documented)
-./bin/formula-cplus --circuit 0 --laps 3                 # window, auto-pilot for car 0
+./build.sh          # c+ build --release linked with SDL3 (macOS and Linux)
+./build.ps1         # Windows build via c+ (set SDL3_DIR to an SDL3 devel tree)
+./bin/formula-cplus --circuit 0 --laps 3                 # SDL3 window, auto-pilot for car 0
 ./bin/formula-cplus --auto race --circuit 2 --laps 2     # JSON race report
 ./bin/formula-cplus --frames 300 --circuit 1 --ppm f.ppm # deterministic snapshot
 ./bin/formula-cplus --selftest
 ./bin/formula-cplus --bench 600
 ```
+
+Window/input library: **SDL3** (`sdl3`; `brew install sdl3` on macOS,
+`apt-get install libsdl3-dev` on Linux). Headless modes need no display.
 
 ## Controls (window)
 

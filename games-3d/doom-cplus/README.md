@@ -1,9 +1,10 @@
 # doom-cplus
 
-A Doom-style software raycaster written in C+. One `game_step()` + `game_render()`
-pair drives a native macOS window (AppKit shim in `src/mac_window.m`) and a
-deterministic headless mode, so the same simulation is playable, testable and
-benchmarkable.
+A Doom-style raycaster written in C+. One `Game` class (Modern C+ methods
+`init()`, `step()`, `render()`) drives an SDL3 window — presented through the
+Modern C+ `Stage` class in `src/stage.hp` — and a deterministic headless mode,
+so the same simulation is playable, testable and benchmarkable on macOS, Linux
+and Windows.
 
 ![doom-cplus gameplay](../../docs/screenshots/doom-cplus/doom-gameplay.png)
 
@@ -20,32 +21,38 @@ benchmarkable.
   muzzle flash, spread that tightens with distance.
 - **HUD**: health and ammo bars, kill counter, score, tick, minimap with living
   enemies, crosshair, damage flash, `YOU DIED` / `ARENA CLEARED` screens.
-- **Modes**: native window (`./bin/doom-cplus`), `--frames N` deterministic
+- **Modes**: SDL3 window (`./bin/doom-cplus`), `--frames N` deterministic
   headless run with JSON summary, `--ppm file.ppm` frame dump,
   `--selftest` (5 assertions), `--bench N` (frames/sec).
 
 ## Why C+
 
-The simulation uses static arrays and plain value structs — no heap churn per
-frame — and the C+ compiler checks the indexing into the texture/entity tables
-(`__cplus_bounds_check`) while keeping the C ABI for the AppKit shim. The
-nullable-pointer annotations (`CPLUS_NULLABLE`) make the optional CLI outputs
-explicit at the signature level.
+The whole arena is one Modern C+ value: `class Game` owns the player, enemy
+table and the 24x24 tile map stored in a `std::vector<int, arena>`, with
+methods for init/step/render and a `drop()`; `class Framebuffer` owns its pixel
+buffer and releases it in `drop()`; `class Stage` (`src/stage.hp`) owns the
+SDL3 window, renderer, streaming texture and keyboard state with RAII cleanup.
+There is no hand-written platform code — window, input and timing are SDL3
+(the C+ stdlib's window/input backend), matching `examples/apps/games` and the
+C+ SDK's own SDL3 hosts. The nullable-pointer annotations (`CPLUS_NULLABLE`)
+make the optional CLI outputs explicit at the signature level.
 
 ## Build
 
 ```sh
-./build.sh                 # macOS: clang shim + c+ build --release; Linux: headless binary
-./build.ps1                # Windows: headless binary via c+ (window shim is macOS-only)
+./build.sh                 # c+ build --release linked with SDL3 (macOS and Linux)
+./build.ps1                # Windows build via c+ (set SDL3_DIR to an SDL3 devel tree)
 ```
 
 The C+ compiler is resolved from `$HOME/.capy/work/cplus-sdk/bin/c+`, then
-`$CPLUS_BIN`, then `PATH`.
+`$CPLUS_BIN`, then `PATH`. Window/input library: **SDL3** (package `sdl3`;
+`brew install sdl3` on macOS, `apt-get install libsdl3-dev` on Linux).
+Headless modes need no display.
 
 ## Run
 
 ```sh
-./bin/doom-cplus                    # native window (macOS)
+./bin/doom-cplus                    # SDL3 window
 ./bin/doom-cplus --auto default     # window with built-in bot driving input
 ./bin/doom-cplus --frames 600 --ppm frame.ppm   # headless, JSON summary + frame dump
 ./bin/doom-cplus --selftest         # deterministic assertions

@@ -79,6 +79,31 @@ class LastDropTests(unittest.TestCase):
         self.assertEqual(d["mode"], "bench")
         self.assertGreater(d["fps"], 30.0)
 
+    def test_window_stage_uses_sdl3(self):
+        """The window/input layer is the Modern C+ SDL3 Stage class, not an AppKit shim."""
+        src_dir = os.path.join(PROJ, "src")
+        self.assertFalse(os.path.exists(os.path.join(src_dir, "mac_window.m")))
+        self.assertFalse(os.path.exists(os.path.join(src_dir, "mac_window.h")))
+        self.assertTrue(os.path.exists(os.path.join(src_dir, "stage.hp")))
+        src = open(os.path.join(src_dir, "main.cp")).read()
+        self.assertIn('#include "stage.hp"', src)
+        self.assertNotIn("mac_window", src)
+        self.assertIn("Stage ui = Stage(", src)
+
+    def test_windowed_mode_dummy_video(self):
+        """Exercise the SDL3 Stage present/input loop headlessly with the dummy video driver."""
+        with tempfile.TemporaryDirectory() as td:
+            shot = os.path.join(td, "win.ppm")
+            env = dict(os.environ, SDL_VIDEODRIVER="dummy")
+            r = subprocess.run([BIN] + ["--auto", "default", "--seconds", "0.2", "--shot", shot], capture_output=True, text=True, timeout=120, env=env)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            d = json.loads(r.stdout.strip().splitlines()[-1])
+            self.assertGreaterEqual(d["frames"], 1)
+            with open(shot, "rb") as fh:
+                data = fh.read()
+            self.assertTrue(data.startswith(b"P6\n960 600\n255\n"))
+            self.assertGreater(len(data), 100000)
+
 
 if __name__ == "__main__":
     unittest.main()

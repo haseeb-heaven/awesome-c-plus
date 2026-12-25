@@ -2,7 +2,8 @@
 
 A voxel/diorama sandbox in C+: an 8-chunk voxel world (64x32x24) generated from
 a seed, meshed chunk-by-chunk into a bump arena, and rendered with a per-pixel
-voxel DDA raytracer so block placement and removal show up immediately.
+voxel DDA raytracer so block placement and removal show up immediately. The
+window and input are SDL3, driven through the Modern C+ `Stage` class.
 
 ![marrow-diorama](../../docs/screenshots/marrow-diorama/marrow-diorama.png)
 
@@ -24,28 +25,33 @@ voxel DDA raytracer so block placement and removal show up immediately.
 - **Editing**: centre-screen crosshair raycast; `Space` places the selected
   block (brick / gold / wood / leaf) on the hit face, `X` removes the hit block;
   the world hash and all chunk meshes update instantly.
-- **Modes**: native window, `--frames N` deterministic headless stats,
+- **Modes**: SDL3 window, `--frames N` deterministic headless stats,
   `--selftest`, `--bench N`, `--ppm`.
 
 ## Why C+
 
-The voxel grid and chunk meshes are fixed-size buffers carved from a bump
-arena — no allocation per frame — and the mesher is a tight triple loop over
-chunk voxels. C+ keeps the C ABI for the AppKit window shim while adding
-checked indexing on the world/chunk tables, and its UBSan backstop caught a
-signed-overflow in the hash function during development.
+The diorama runtime is a Modern C+ class (`Diode`) with `init()`, `frame()`,
+`scripted_action()` and `drop()`; the chunk mesh store (`MeshArena`) and the
+two `Framebuffer`s own their memory and release it in `drop()`; the `Stage`
+class (`src/stage.hp`) owns the SDL3 window, renderer, streaming texture and
+keyboard state. The mesher stays a tight triple loop over chunk voxels with no
+allocation per frame, and C+'s UBSan backstop caught a signed-overflow in the
+hash function during development. No AppKit or other platform shim remains.
 
 ## Build / run
 
 ```sh
-./build.sh        # macOS: clang shim + c+ build --release; Linux: headless binary
-./build.ps1       # Windows headless build (documented)
-./bin/marrow-diorama                                   # window (macOS)
+./build.sh        # c+ build --release linked with SDL3 (macOS and Linux)
+./build.ps1       # Windows build via c+ (set SDL3_DIR to an SDL3 devel tree)
+./bin/marrow-diorama                                   # SDL3 window
 ./bin/marrow-diorama --auto default --seconds 3        # window with scripted edits, auto-exit
 ./bin/marrow-diorama --frames 90 --ppm out.ppm         # headless stats + frame dump
 ./bin/marrow-diorama --selftest
 ./bin/marrow-diorama --bench 300
 ```
+
+Window/input library: **SDL3** (`sdl3`; `brew install sdl3` on macOS,
+`apt-get install libsdl3-dev` on Linux). Headless modes need no display.
 
 ## Controls (window)
 

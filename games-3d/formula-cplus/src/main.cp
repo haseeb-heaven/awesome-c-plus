@@ -14,8 +14,9 @@
 #include <time.h>
 #include <unistd.h>
 #include "cplus/cplus.h"
-#include "fb.h"
-#include "mac_window.h"
+#include <cplus/stl.h>
+#include "fb.hp"
+#include "stage.hp"
 
 #define W 960
 #define H 600
@@ -26,18 +27,24 @@
 #define LAT_ACC 27.0f
 #define DS 1.0f
 
-typedef struct { float len, curv, width; } Seg;
+class Seg { float len, curv, width; };
 
-typedef struct {
+/* A circuit: the segment list is a std::vector<Seg, arena>; the sampled
+ * centreline stays in flat arrays because the renderer reads it per pixel. */
+class Track {
     char name[32];
     int segs_n;
-    Seg segs[16];
+    std::vector<Seg, arena> segs;
     int n;                 /* number of 1-unit samples */
     float len;             /* track length in units */
     float px[MAX_PTS], py[MAX_PTS], ang[MAX_PTS], curv[MAX_PTS], width[MAX_PTS];
-} Track;
 
-typedef struct {
+    void drop(void) { this->segs.clear(); }
+};
+
+/* The race state: flat SoA arrays for one cache-friendly sweep per timestep,
+ * driven through Modern C+ methods. */
+class Race {
     int n;
     /* SoA state */
     float x[MAX_CARS], y[MAX_CARS], ang[MAX_CARS], speed[MAX_CARS], lat[MAX_CARS];
@@ -50,7 +57,15 @@ typedef struct {
     int laps_target;
     uint64_t ticks;
     uint32_t rng;
-} Race;
+
+    uint32_t rnd(void);
+    float frnd(void);
+    void init(const Track *t, int laps, uint32_t seed);
+    void update_positions(const Track *t);
+    void step(const Track *t, float dt, int manual_car, float in_accel, float in_lat, int auto_pilot);
+    int done(void);
+    void drop(void) { }
+};
 
 static const Seg CIRCUIT_SEGS[5][10] = {
     /* 0: Apex Ring — long straights, one kink, three sweepers (total turn ~ 2pi) */
@@ -73,14 +88,22 @@ static const char *CIRCUIT_NAMES[5] = { "APEX RING", "VELVET BAY", "IRON LOOP", 
 static const int CIRCUIT_NSEG[5] = { 10, 10, 10, 10, 10 };
 
 static void build_track(Track *t, int cid) {
-    memset(t, 0, sizeof(*t));
+    t->n = 0;
+    t->len = 0.0f;
     snprintf(t->name, sizeof(t->name), "%s", CIRCUIT_NAMES[cid]);
     t->segs_n = CIRCUIT_NSEG[cid];
-    for (int i = 0; i < t->segs_n; i++) t->segs[i] = CIRCUIT_SEGS[cid][i];
+    t->segs.clear();
+    for (int i = 0; i < t->segs_n; i++) {
+        Seg sg = Seg();
+        sg.len = CIRCUIT_SEGS[cid][i].len;
+        sg.curv = CIRCUIT_SEGS[cid][i].curv;
+        sg.width = CIRCUIT_SEGS[cid][i].width;
+        t->segs.push_back(sg);
+    }
 
     /* pass 1: total heading change */
     float a = 0;
-    for (int s = 0; s < t->segs_n; s++) a += t->segs[s].curv * t->segs[s].len;
+    for (int s = 0; s < t->segs_n; s++) a += t->segs.at(s).curv * t->segs.at(s).len;
     float target = a >= 0 ? 2.0f * PI : -2.0f * PI;
     float factor = (fabsf(a) > 1e-4f) ? (target / a) : 1.0f;
 
@@ -89,10 +112,10 @@ static void build_track(Track *t, int cid) {
     a = 0;
     int n = 0;
     for (int s = 0; s < t->segs_n && n < MAX_PTS - 1; s++) {
-        int steps = (int)t->segs[s].len;
-        float k = t->segs[s].curv * factor;
+        int steps = (int)t->segs.at(s).len;
+        float k = t->segs.at(s).curv * factor;
         for (int i = 0; i < steps && n < MAX_PTS - 1; i++) {
-            t->px[n] = x; t->py[n] = y; t->ang[n] = a; t->curv[n] = k; t->width[n] = t->segs[s].width;
+            t->px[n] = x; t->py[n] = y; t->ang[n] = a; t->curv[n] = k; t->width[n] = t->segs.at(s).width;
             x += cosf(a) * DS; y += sinf(a) * DS; a += k * DS;
             n++;
         }
@@ -121,13 +144,17 @@ static inline float wrap_delta(const Track *t, float a, float b) {
     return d;
 }
 
-static uint32_t rnd(Race *r) {
+uint32_t Race::rnd(void) {
+    Race *r = this;
     uint32_t x = r->rng;
     x ^= x << 13; x ^= x >> 17; x ^= x << 5;
     r->rng = x;
     return x;
 }
-static float frnd(Race *r) { return (float)(rnd(r) & 0xFFFF) / 65536.0f; }
+float Race::frnd(void) {
+    Race *r = this;
+    return (float)(r->rnd() & 0xFFFFu) / 65536.0f;
+}
 
 static const uint32_t CAR_COLORS[20] = {
     0xE63946, 0x457B9D, 0x2A9D8F, 0xE9C46A, 0xF4A261, 0x9B5DE5, 0xF15BB5, 0x00BBF9,
@@ -140,12 +167,13 @@ static const char *DRIVER_NAMES[20] = {
     "FRANCO", "ADEYEMI", "LINDQVIST", "TANAKA"
 };
 
-static void race_init(Race *r, const Track *t, int laps, uint32_t seed) {
+void Race::init(const Track *t, int laps, uint32_t seed) {
+    Race *r = this;
     memset(r, 0, sizeof(*r));
     r->n = MAX_CARS; r->laps_target = laps; r->rng = seed;
     for (int i = 0; i < MAX_CARS; i++) {
-        r->skill[i] = 0.86f + frnd(r) * 0.14f;
-        r->pref_lat[i] = (frnd(r) * 2 - 1) * 3.2f;
+        r->skill[i] = 0.86f + r->frnd() * 0.14f;
+        r->pref_lat[i] = (r->frnd() * 2 - 1) * 3.2f;
         r->lat[i] = r->pref_lat[i];
         r->speed[i] = 12.0f;
         /* staggered grid behind the start line, two columns */
@@ -159,7 +187,8 @@ static void race_init(Race *r, const Track *t, int laps, uint32_t seed) {
     }
 }
 
-static void update_positions(Race *r, const Track *t) {
+void Race::update_positions(const Track *t) {
+    Race *r = this;
     int order[MAX_CARS];
     for (int i = 0; i < MAX_CARS; i++) order[i] = i;
     for (int i = 0; i < MAX_CARS; i++)
@@ -179,7 +208,8 @@ static void update_positions(Race *r, const Track *t) {
 }
 
 /* One fixed timestep. lead_car is the car the player controls (or -1 for pure AI). */
-static void race_step(Race *r, const Track *t, float dt, int manual_car, float in_accel, float in_lat, int auto_pilot) {
+void Race::step(const Track *t, float dt, int manual_car, float in_accel, float in_lat, int auto_pilot) {
+    Race *r = this;
     r->ticks++; r->race_time += dt;
     for (int i = 0; i < MAX_CARS; i++) {
         if (r->finished[i]) { r->speed[i] *= 0.995f; continue; }
@@ -262,10 +292,13 @@ static void race_step(Race *r, const Track *t, float dt, int manual_car, float i
         r->y[i] = t->py[ip] + ny * r->lat[i];
         r->ang[i] = a;
     }
-    update_positions(r, t);
+    r->update_positions(t);
 }
 
-static int race_done(const Race *r) { return r->finished_count >= MAX_CARS; }
+int Race::done(void) {
+    Race *r = this;
+    return r->finished_count >= MAX_CARS;
+}
 
 /* --- rendering --------------------------------------------------------- */
 
@@ -432,7 +465,7 @@ float sx = 0.0f, sy = 0.0f, tx = 0.0f, ty = 0.0f;
         int x0 = mox + (int)((r->x[i] - minx) * sc), y0 = moy + (int)((r->y[i] - miny) * sc);
         fb_rect(fb, x0 - 1, y0 - 1, 3, 3, r->color[i]);
     }
-    if (race_done(r)) {
+    if (r->done()) {
         fb_rect_alpha(fb, w / 2 - 210, h / 2 - 50, 420, 100, rgb(6, 8, 14), 0.8f);
         snprintf(buf, sizeof(buf), "RACE OVER   P%d", r->place[me]);
         fb_text_shadow(fb, w / 2 - 110, h / 2 - 20, buf, rgb(255, 220, 100), 3);
@@ -475,39 +508,47 @@ static double now_sec(void) {
 
 static int selftest(void) {
     int fails = 0;
-    Track *tracks = (Track *)malloc(sizeof(Track) * 5);
-    for (int c = 0; c < 5; c++) build_track(&tracks[c], c);
+    Track track0 = Track();
+    Track track1 = Track();
+    Track track2 = Track();
+    Track track3 = Track();
+    Track track4 = Track();
+    Track *tracks[5];
+    tracks[0] = &track0; tracks[1] = &track1; tracks[2] = &track2; tracks[3] = &track3; tracks[4] = &track4;
+    for (int c = 0; c < 5; c++) build_track(tracks[c], c);
 
     /* 1. five distinct circuits, all closed (start/end within 2 units) and > 900 units */
     int distinct = 0;
     for (int c = 0; c < 5; c++) {
-        float gap = hypotf(tracks[c].px[0] - tracks[c].px[tracks[c].n - 1], tracks[c].py[0] - tracks[c].py[tracks[c].n - 1]);
-        if (c > 0 && fabsf(tracks[c].len - tracks[c - 1].len) > 10) distinct++;
-        printf("%s circuit %d: %s len=%.0f pts=%d closure_gap=%.2f\n", gap < 4.0f && tracks[c].len > 900 ? "PASS" : "FAIL", c, tracks[c].name, tracks[c].len, tracks[c].n, gap);
-        if (!(gap < 4.0f && tracks[c].len > 900)) fails++;
+        float gap = hypotf(tracks[c]->px[0] - tracks[c]->px[tracks[c]->n - 1], tracks[c]->py[0] - tracks[c]->py[tracks[c]->n - 1]);
+        if (c > 0 && fabsf(tracks[c]->len - tracks[c - 1]->len) > 10) distinct++;
+        printf("%s circuit %d: %s len=%.0f pts=%d closure_gap=%.2f\n", gap < 4.0f && tracks[c]->len > 900 ? "PASS" : "FAIL", c, tracks[c]->name, tracks[c]->len, tracks[c]->n, gap);
+        if (!(gap < 4.0f && tracks[c]->len > 900)) fails++;
     }
     if (distinct >= 3) printf("PASS five distinct circuit lengths (%d distinct neighbours)\n", distinct);
     else { printf("FAIL distinct lengths=%d\n", distinct); fails++; }
 
-    Race *r = (Race *)malloc(sizeof(Race));
+    Race race = Race();
+    Race *r = &race;
     Framebuffer fb; fb_init(&fb, W, H);
 
     /* 2. determinism: identical 600-step runs give identical state hash */
-    race_init(r, &tracks[0], 2, 0xC0FFEE12u);
-    for (int i = 0; i < 600; i++) race_step(r, &tracks[0], 1.0f / 60.0f, 0, 1, 0, 1);
+    r->init(tracks[0], 2, 0xC0FFEE12u);
+    for (int i = 0; i < 600; i++) r->step(tracks[0], 1.0f / 60.0f, 0, 1, 0, 1);
     uint32_t h1 = 2166136261u;
     for (int i = 0; i < MAX_CARS; i++) { h1 ^= (uint32_t)(r->prog[i] * 100.0f); h1 *= 16777619u; h1 ^= r->lap[i]; h1 *= 16777619u; }
     float p1 = r->prog[0], s1 = r->speed[0];
-    race_init(r, &tracks[0], 2, 0xC0FFEE12u);
-    for (int i = 0; i < 600; i++) race_step(r, &tracks[0], 1.0f / 60.0f, 0, 1, 0, 1);
+    r->init(tracks[0], 2, 0xC0FFEE12u);
+    for (int i = 0; i < 600; i++) r->step(tracks[0], 1.0f / 60.0f, 0, 1, 0, 1);
     uint32_t h2 = 2166136261u;
     for (int i = 0; i < MAX_CARS; i++) { h2 ^= (uint32_t)(r->prog[i] * 100.0f); h2 *= 16777619u; h2 ^= r->lap[i]; h2 *= 16777619u; }
     if (h1 == h2) printf("PASS determinism 600 steps hash=%08x prog0=%.1f speed0=%.1f\n", h1, p1, s1);
     else { printf("FAIL determinism %08x vs %08x\n", h1, h2); fails++; }
 
     /* 3. the 20-car grid has unique slots and every car moved forward */
-    Race *g0 = (Race *)malloc(sizeof(Race));
-    race_init(g0, &tracks[0], 2, 0xC0FFEE12u);
+    Race g0v = Race();
+    Race *g0 = &g0v;
+    g0->init(tracks[0], 2, 0xC0FFEE12u);
     int unique = 1;
     for (int a = 0; a < MAX_CARS; a++)
         for (int b = a + 1; b < MAX_CARS; b++)
@@ -516,25 +557,24 @@ static int selftest(void) {
     for (int i = 0; i < MAX_CARS; i++) if (r->speed[i] > 20.0f && r->prog[i] != g0->prog[i]) moved++;
     if (unique && moved == MAX_CARS) printf("PASS 20-car grid unique, all %d cars moving after 10s (speed0=%.1f)\n", moved, r->speed[0]);
     else { printf("FAIL grid unique=%d moved=%d\n", unique, moved); fails++; }
-    free(g0);
 
     /* 4. full race on every circuit: all cars finish, plausible lap times, winner fastest total */
     for (int c = 0; c < 5; c++) {
-        race_init(r, &tracks[c], 2, 0xA11CE000u + (uint32_t)c * 77u);
+        r->init(tracks[c], 2, 0xA11CE000u + (uint32_t)c * 77u);
         int steps = 0;
-        while (!race_done(r) && steps < 60 * 600) { race_step(r, &tracks[c], 1.0f / 60.0f, 0, 1, 0, 1); steps++; }
+        while (!r->done() && steps < 60 * 600) { r->step(tracks[c], 1.0f / 60.0f, 0, 1, 0, 1); steps++; }
         int fin = r->finished_count;
         float best_lap = 1e9f, worst = 0.0f;
         for (int i = 0; i < MAX_CARS; i++) { if (r->best[i] < best_lap) best_lap = r->best[i]; if (r->total[i] > worst) worst = r->total[i]; }
         int ok = fin == MAX_CARS && best_lap > 5.0f && best_lap < 120.0f && worst > best_lap;
-        printf("%s race %s finished=%d/20 in %.1fs best_lap=%.2fs slowest_total=%.2fs\n", ok ? "PASS" : "FAIL", tracks[c].name, fin, r->race_time, best_lap, worst);
+        printf("%s race %s finished=%d/20 in %.1fs best_lap=%.2fs slowest_total=%.2fs\n", ok ? "PASS" : "FAIL", tracks[c]->name, fin, r->race_time, best_lap, worst);
         if (!ok) fails++;
     }
 
     /* 5. rendering produces a varied frame */
-    race_init(r, &tracks[1], 3, 12345u);
-    for (int i = 0; i < 240; i++) race_step(r, &tracks[1], 1.0f / 60.0f, 0, 1, 0, 1);
-    render_race(r, &tracks[1], &fb, 0);
+    r->init(tracks[1], 3, 12345u);
+    for (int i = 0; i < 240; i++) r->step(tracks[1], 1.0f / 60.0f, 0, 1, 0, 1);
+    render_race(r, tracks[1], &fb, 0);
     int distinct_colors = 0; uint32_t seen[256];
     for (int i = 0; i < W * H && distinct_colors < 256; i++) {
         int found = 0;
@@ -544,20 +584,23 @@ static int selftest(void) {
     if (distinct_colors >= 48) printf("PASS render distinct_colors>=48 (%d sampled)\n", distinct_colors);
     else { printf("FAIL render distinct=%d\n", distinct_colors); fails++; }
 
-    fb_free(&fb); free(r); free(tracks);
+    for (int c = 0; c < 5; c++) tracks[c]->drop();
+    fb_free(&fb);
     printf("SELFTEST %s (%d failures)\n", fails ? "FAILED" : "PASSED", fails);
     return fails ? 1 : 0;
 }
 
 static int bench(int frames, int cid) {
-    Track *t = (Track *)malloc(sizeof(Track));
+    Track track = Track();
+    Track *t = &track;
     build_track(t, cid);
-    Race *r = (Race *)malloc(sizeof(Race));
+    Race race = Race();
+    Race *r = &race;
     Framebuffer fb; fb_init(&fb, W, H);
-    race_init(r, t, 1000000, 0xC0FFEE12u);
+    r->init(t, 1000000, 0xC0FFEE12u);
     double t0 = now_sec();
     for (int i = 0; i < frames; i++) {
-        race_step(r, t, 1.0f / 60.0f, 0, 1, 0, 1);
+        r->step(t, 1.0f / 60.0f, 0, 1, 0, 1);
         render_race(r, t, &fb, 0);
     }
     double dt = now_sec() - t0;
@@ -565,47 +608,50 @@ static int bench(int frames, int cid) {
            "\"car_steps_per_sec\":%.0f,\"hash\":\"%08x\"}\n",
            frames, MAX_CARS, dt, dt * 1000.0 / (double)frames, (double)frames / dt,
            (double)frames * MAX_CARS / dt, fb_hash(&fb));
-    fb_free(&fb); free(r); free(t);
+    t->drop();
+    fb_free(&fb);
     return 0;
 }
 
 static int windowed(const Track *t, int laps, uint32_t seed, const char *auto_spec, CPLUS_NULLABLE const char *shot, double seconds) {
-    Race *r = (Race *)malloc(sizeof(Race));
+    Race race = Race();
+    Race *r = &race;
     Framebuffer fb; fb_init(&fb, W, H);
-    race_init(r, t, laps, seed);
+    r->init(t, laps, seed);
     int autopilot = !(auto_spec && strcmp(auto_spec, "manual") == 0);
-    MacWindow *win = mac_window_open("formula-cplus - C+ procedural racing", W, H);
-    double t0 = mac_window_time(win), last = t0, acc = 0;
+    Stage ui = Stage("formula-cplus - C+ procedural racing", W, H);
+    if (!ui.ok()) { fprintf(stderr, "formula-cplus: cannot open window: %s\n", SDL_GetError()); fb_free(&fb); return 1; }
+    double t0 = ui.time(), last = t0, acc = 0;
     int running = 1, frame = 0;
     while (running) {
-        double now = mac_window_time(win);
+        double now = ui.time();
         double dt = now - last; last = now;
         if (dt > 0.1) dt = 0.1;
         acc += dt;
         int k;
-        while ((k = mac_window_poll(win)) != 0) {
+        while ((k = ui.poll()) != 0) {
             if (k == KEY_ESC) running = 0;
             if (k == KEY_SPACE) autopilot = !autopilot;
-            if (k == 'R') race_init(r, t, laps, seed);
+            if (k == 'R') r->init(t, laps, seed);
         }
         float in_accel = 1.0f, in_lat = 0.0f;
         if (!autopilot) {
-            in_accel = (mac_window_held(win, 'W') || mac_window_held(win, KEY_UP)) ? 1.0f : ((mac_window_held(win, 'S') || mac_window_held(win, KEY_DOWN)) ? -1.0f : 0.4f);
-            in_lat = (mac_window_held(win, 'D') || mac_window_held(win, KEY_RIGHT)) - (mac_window_held(win, 'A') || mac_window_held(win, KEY_LEFT));
+            in_accel = (ui.held_key('W') || ui.held_key(KEY_UP)) ? 1.0f : ((ui.held_key('S') || ui.held_key(KEY_DOWN)) ? -1.0f : 0.4f);
+            in_lat = (ui.held_key('D') || ui.held_key(KEY_RIGHT)) - (ui.held_key('A') || ui.held_key(KEY_LEFT));
         }
         while (acc >= 1.0 / 60.0) {
-            race_step(r, t, 1.0f / 60.0f, 0, in_accel, in_lat, autopilot);
+            r->step(t, 1.0f / 60.0f, 0, in_accel, in_lat, autopilot);
             acc -= 1.0 / 60.0;
         }
         render_race(r, t, &fb, 0);
-        mac_window_present(win, fb.px);
+        ui.present(fb.px);
         frame++;
-        if (mac_window_closed(win)) running = 0;
+        if (ui.is_closed()) running = 0;
         if (shot && now - t0 >= seconds) { fb_ppm(&fb, shot); running = 0; }
-        usleep(6000);
+        SDL_Delay(6);
     }
     print_state(r, t, &fb, frame, 0);
-    mac_window_close(win); fb_free(&fb); free(r);
+    fb_free(&fb);
     return 0;
 }
 
@@ -631,34 +677,38 @@ int main(int argc, char **argv) {
     if (cid < 0 || cid > 4) cid = 0;
     if (laps < 1) laps = 1;
     if (self) return selftest();
-    Track *t = (Track *)malloc(sizeof(Track));
+    Track track = Track();
+    Track *t = &track;
     build_track(t, cid);
-    if (bench_n > 0) { int rc = bench(bench_n, cid); free(t); return rc; }
+    if (bench_n > 0) { int rc = bench(bench_n, cid); t->drop(); return rc; }
     if (frames >= 0) {
-        Race *r = (Race *)malloc(sizeof(Race));
+        Race race = Race();
+    Race *r = &race;
         Framebuffer fb; fb_init(&fb, W, H);
-        race_init(r, t, laps, seed);
+        r->init(t, laps, seed);
         double t0 = now_sec();
         for (int i = 0; i < frames; i++) {
-            race_step(r, t, 1.0f / 60.0f, 0, 1, 0, 1);
+            r->step(t, 1.0f / 60.0f, 0, 1, 0, 1);
             render_race(r, t, &fb, 0);
         }
         double dt = now_sec() - t0;
         if (ppm) fb_ppm(&fb, ppm);
         print_state(r, t, &fb, frames, dt > 0 ? (double)frames / dt : 0.0);
-        fb_free(&fb); free(r); free(t);
+        t->drop();
+    fb_free(&fb);
         return 0;
     }
     if (!strcmp(auto_spec, "race")) {
-        Race *r = (Race *)malloc(sizeof(Race));
-        race_init(r, t, laps, seed);
+        Race race = Race();
+    Race *r = &race;
+        r->init(t, laps, seed);
         int steps = 0;
-        while (!race_done(r) && steps < 60 * 900) { race_step(r, t, 1.0f / 60.0f, 0, 1, 0, 1); steps++; }
+        while (!r->done() && steps < 60 * 900) { r->step(t, 1.0f / 60.0f, 0, 1, 0, 1); steps++; }
         print_race_report(r, t);
-        free(r); free(t);
+        t->drop();
         return 0;
     }
     int rc = windowed(t, laps, seed, auto_spec, shot, seconds);
-    free(t);
+    t->drop();
     return rc;
 }
