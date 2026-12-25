@@ -14,7 +14,7 @@ depth: 9
 bytes: 23123
 ```
 
-![python-parser AST output](docs/screenshots/python-parser/ast-output.png)
+![python-parser AST output](../../docs/screenshots/python-parser/ast-output.png)
 
 ## What it supports
 
@@ -122,7 +122,7 @@ python3 benchmarks/python-parser/bench.py --runs 21 --write
 
 | | |
 | --- | --- |
-| ![AST output](docs/screenshots/python-parser/ast-output.png) | ![tokens and benchmark](docs/screenshots/python-parser/tokens-and-bench.png) |
+| ![AST output](../../docs/screenshots/python-parser/ast-output.png) | ![tokens and benchmark](../../docs/screenshots/python-parser/tokens-and-bench.png) |
 | JSON / S-expression output and a line:col error | token stream, `--bench`, CPython comparison |
 
 ## Files
