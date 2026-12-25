@@ -142,6 +142,26 @@ test('showcase apps marked browser have a real wasm module in the player catalog
   }
 });
 
+test('every in-repo showcase project points at a real folder, README and run script', () => {
+  const demos = loadDemos().filter((demo) => demo.origin !== 'c-plus');
+  for (const demo of demos) {
+    const dir = path.join(repoRoot, demo.source);
+    assert.ok(fs.existsSync(dir), 'missing project folder: ' + demo.source);
+    assert.ok(fs.existsSync(path.join(dir, 'README.md')), 'missing README: ' + demo.source);
+    const cdMatch = demo.run.match(/^cd\s+(\S+)\s+&&\s+(\S+)/);
+    if (cdMatch) {
+      assert.ok(
+        fs.existsSync(path.join(repoRoot, cdMatch[1], cdMatch[2])),
+        'missing run target: ' + demo.run
+      );
+    }
+    const openMatch = demo.run.match(/^open\s+(\S+)/);
+    if (openMatch) {
+      assert.ok(fs.existsSync(path.join(repoRoot, openMatch[1])), 'missing run file: ' + demo.run);
+    }
+  }
+});
+
 test('every native-only project is honestly marked with a reason and run command', () => {
   const demos = loadDemos();
   for (const id of [
