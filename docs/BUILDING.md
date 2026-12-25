@@ -159,7 +159,7 @@ carries one asset per project and platform, named the same way as `dist/`:
 | Asset | Built on | Runs on |
 | --- | --- | --- |
 | `<project>-macos-arm64` | `macos-latest` (arm64 runner) | macOS 13+, Apple Silicon |
-| `<project>-linux-x86_64` | `ubuntu-latest` | Linux x86_64 with glibc |
+| `<project>-linux-x86_64` | `ubuntu-latest` | Linux x86_64 with glibc (CLI tools, servers, TUI tools and the games' headless cores) |
 | `SHA256SUMS-macos-arm64.txt`, `SHA256SUMS-linux-x86_64.txt` | — | `sha256sum -c` / `shasum -a 256 -c` to verify the downloads |
 | `flock.wasm` | crow-flock's wasm32 build | Node / browsers |
 
@@ -175,13 +175,17 @@ chmod +x uq-linux-x86_64
   Gatekeeper blocks a download, clear the quarantine bit:
   `xattr -d com.apple.quarantine <binary>`. Desktop apps and the games open
   their native window; CLI tools run in Terminal.
-- **Linux**: the binaries are ELF x86_64. CLI tools, servers and TUI tools are
-  the complete application. Desktop apps and the games are compiled from
-  their portable core with a no-op window stub (`src/mac_window_stub.c`), so
-  they are driven headlessly — `--selftest`, `--bench`, or the CLI flags in
-  each project README. `macos-computer-use` is macOS-only and has no Linux
-  asset; `raylib-cplus` links the system raylib (`apt install libraylib-dev`)
-  and is skipped if that package is not available on the runner.
+- **Linux**: the binaries are ELF x86_64. CLI tools, servers, TUI tools and
+  the six games build on Linux — the games link a no-op window stub
+  (`src/mac_window_stub.c`) and are driven headlessly with `--selftest`,
+  `--bench`, or the CLI flags in each project README. In v1.0.0 that covers
+  14 of the 21 projects. The workflow skips the rest:
+  `macos-computer-use` is macOS-only by design; `macos-launcher`,
+  `red-browser`, `smoo`, `theos-reader` and `sewing-pattern` compile their C+
+  core on Linux but their entry point calls the AppKit `*_gui` shim, which has
+  no non-macOS stub; `raylib-cplus` needs the system raylib
+  (`pkg-config raylib`), and Ubuntu 24.04's apt repositories have no
+  `libraylib-dev`, so it is skipped on the runner.
 - **Windows**: no `-windows-x86_64.exe` assets are published. See
   [Windows](#windows) above — the C+ v0.3.3-alpha release has no Windows
   compiler binary, so the toolchain would first have to be built from source
