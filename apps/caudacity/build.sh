@@ -23,8 +23,8 @@ for arg in "$@"; do
 done
 
 CPLUS="${CPLUS:-}"
-if [ -z "$CPLUS" ]; then
-  if [ -x "$HOME/.capy/work/cplus-sdk/bin/c+" ]; then
+if [[ -z "$CPLUS" ]]; then
+  if [[ -x "$HOME/.capy/work/cplus-sdk/bin/c+" ]]; then
     CPLUS="$HOME/.capy/work/cplus-sdk/bin/c+"
   elif command -v c+ >/dev/null 2>&1; then
     CPLUS="c+"
@@ -35,10 +35,10 @@ if [ -z "$CPLUS" ]; then
 fi
 
 SDK="${CPLUS_SDK_DIR:-$HOME/.capy/work/cplus-sdk}"
-if [ ! -f "$SDK/stdlib/audio.hp" ] || [ ! -f "$SDK/third_party/miniaudio/miniaudio_impl.c" ]; then
+if [[ ! -f "$SDK/stdlib/audio.hp" || ! -f "$SDK/third_party/miniaudio/miniaudio_impl.c" ]]; then
   # Fall back to the SDK next to the compiler binary.
   CAND="$(cd "$(dirname "$CPLUS")/.." && pwd)"
-  if [ -f "$CAND/stdlib/audio.hp" ] && [ -f "$CAND/third_party/miniaudio/miniaudio_impl.c" ]; then
+  if [[ -f "$CAND/stdlib/audio.hp" && -f "$CAND/third_party/miniaudio/miniaudio_impl.c" ]]; then
     SDK="$CAND"
   else
     echo "error: C+ SDK stdlib/miniaudio not found under $SDK (set CPLUS_SDK_DIR)" >&2
@@ -49,13 +49,13 @@ fi
 if pkg-config --exists sdl3 2>/dev/null; then
   SDL_CFLAGS="$(pkg-config --cflags sdl3)"
   SDL_LIBS="$(pkg-config --libs sdl3)"
-elif [ -f /opt/homebrew/include/SDL3/SDL.h ]; then
+elif [[ -f /opt/homebrew/include/SDL3/SDL.h ]]; then
   SDL_CFLAGS="-I/opt/homebrew/include"
   SDL_LIBS="-L/opt/homebrew/lib -Wl,-rpath,/opt/homebrew/lib -lSDL3"
-elif [ -f /usr/local/include/SDL3/SDL.h ]; then
+elif [[ -f /usr/local/include/SDL3/SDL.h ]]; then
   SDL_CFLAGS="-I/usr/local/include"
   SDL_LIBS="-L/usr/local/lib -Wl,-rpath,/usr/local/lib -lSDL3"
-elif [ -f /usr/include/SDL3/SDL.h ]; then
+elif [[ -f /usr/include/SDL3/SDL.h ]]; then
   SDL_CFLAGS="$(pkg-config --cflags sdl3 2>/dev/null || true)"
   SDL_LIBS="$(pkg-config --libs sdl3 2>/dev/null || echo -lSDL3)"
 else
@@ -70,14 +70,14 @@ fi
 
 OS="$(uname -s)"
 ARCH="$(uname -m)"
-if [ "$OS" = "Darwin" ]; then
+if [[ "$OS" == "Darwin" ]]; then
   MINI_LIBS="-framework CoreAudio -framework AudioToolbox -framework CoreFoundation"
   PLATFORM="macos-arm64"
-  [ "$ARCH" = "x86_64" ] && PLATFORM="macos-x86_64"
+  [[ "$ARCH" == "x86_64" ]] && PLATFORM="macos-x86_64"
 else
   MINI_LIBS="-ldl -lpthread"
   PLATFORM="linux-x86_64"
-  [ "$ARCH" = "aarch64" ] && PLATFORM="linux-aarch64"
+  [[ "$ARCH" == "aarch64" ]] && PLATFORM="linux-aarch64"
 fi
 
 mkdir -p "$DIR/bin" "$DIR/dist"
@@ -85,7 +85,7 @@ mkdir -p "$DIR/bin" "$DIR/dist"
 "$CC" -c -O2 -I"$SDK/third_party/miniaudio" "$SDK/third_party/miniaudio/miniaudio_impl.c" \
   -o "$DIR/bin/miniaudio_impl.o"
 
-if [ "$MODE" = "--release" ]; then
+if [[ "$MODE" == "--release" ]]; then
   BUILD_FLAGS="--release"
 else
   BUILD_FLAGS="--debug"
@@ -95,7 +95,7 @@ fi
   -I"$DIR/src" -I"$SDK" -I"$SDK/third_party/miniaudio" $SDL_CFLAGS \
   -o "$DIR/bin/caudacity" -- "$DIR/bin/miniaudio_impl.o" $SDL_LIBS $MINI_LIBS -lm
 
-if [ "$MODE" = "--release" ]; then
+if [[ "$MODE" == "--release" ]]; then
   cp "$DIR/bin/caudacity" "$DIR/dist/caudacity-$PLATFORM"
   echo "built $DIR/dist/caudacity-$PLATFORM"
 else

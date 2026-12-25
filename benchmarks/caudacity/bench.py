@@ -17,6 +17,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import wave
 from pathlib import Path
@@ -58,7 +59,7 @@ def run_cpp_bench():
     rows = []
     meta = {}
     for line in r.stdout.splitlines():
-        m = re.match(r"^(.+?)\s+([\d.]+) ms\s+([\d.]+) xRT\s+([\d.]+) MB/s", line)
+        m = re.match(r"^([A-Za-z0-9 +><.-]{1,30}?)\s+([0-9.]+) ms\s+([0-9.]+) xRT\s+([0-9.]+) MB/s", line)
         if m and m.group(1).strip() != "operation":
             rows.append((m.group(1).strip(), float(m.group(2)), float(m.group(3)), float(m.group(4))))
         if "channels=" in line:
@@ -73,7 +74,7 @@ def run_cpp_bench():
 def python_baseline(wav_path):
     t0 = time.perf_counter()
     with wave.open(str(wav_path), "rb") as w:
-        ch, sw, rate, n = w.getnchannels(), w.getsampwidth(), w.getframerate(), w.getnframes()
+        rate, n = w.getframerate(), w.getnframes()
         raw = w.readframes(n)
     t_read = time.perf_counter() - t0
     t0 = time.perf_counter()
@@ -81,7 +82,7 @@ def python_baseline(wav_path):
     samples.frombytes(raw)
     g = 10 ** (3.0 / 20.0)
     out = array.array("h", (max(-32768, min(32767, int(s * g))) for s in samples))
-    payload = out.tobytes()
+    del out
     t_gain = time.perf_counter() - t0
     return t_read, t_gain, rate, n
 
@@ -103,8 +104,7 @@ def ffmpeg_baseline(wav_path, tmp_dir):
 def main():
     ensure_bin()
     rows, meta = run_cpp_bench()
-    tmp = Path("/tmp/caudacity_bench_py")
-    tmp.mkdir(exist_ok=True)
+    tmp = Path(tempfile.mkdtemp(prefix="caudacity_bench_"))
     wav_path = tmp / "bench_in.wav"
     make_wav(wav_path)
     t_read, t_gain_py, rate, n = python_baseline(wav_path)
