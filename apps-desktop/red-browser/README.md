@@ -1,6 +1,6 @@
 # red-browser — tiny native browser
 
-A tiny native macOS browser written in C+: an AppKit window chrome with back/forward, an address bar, a built-in start page, and a `WKWebView` rendering engine. Idle CPU is ~0% because there are no timers or polling loops.
+A tiny native browser written in C+: a Modern C+ SDL3 window with an address bar, URL normalization, a built-in start page and a plain-text page view. Idle CPU stays near zero.
 
 | Start page | Local page rendered by WebKit |
 | --- | --- |
@@ -8,7 +8,7 @@ A tiny native macOS browser written in C+: an AppKit window chrome with back/for
 
 ## Why C+?
 
-The CLI, URL normalization and embedded start page are C+ (`.cp`) compiled with the C+ driver; the AppKit + WebKit window is a small Objective-C shim (`src/browser.m`) linked into the same release binary. Since the alpha 0.3.3 analyzer does not handle Objective-C interop or the manual URL helpers, the driver is invoked with `--legacy-c` (plain-C lowering) and `--release` (-O2).
+The CLI, URL normalization, embedded start page and SDL3 window/UI all live in C+ (`src/main.cp` with its API in `src/red_browser.h`), compiled in C+'s default checked mode (`c+ build --release`) on the C+ stdlib SDL3 facade (`stdlib/gfx_sdl3.hp`, `stdlib/input.hp`).
 
 ## Usage
 
@@ -36,8 +36,8 @@ export PATH="$HOME/.capy/work/cplus-sdk/bin:$PATH"
 ./build.sh          # -> bin/red-browser and dist/red-browser/red-browser-macos-arm64
 ```
 
-Linux: `./build.sh` builds the headless CLI (the WKWebView window is macOS-only).
-Windows: see `build.ps1` (GUI unsupported: AppKit/WKWebView are Apple frameworks; headless command documented).
+Linux: `./build.sh` builds the same SDL3 app (install SDL3 development files).
+Windows: see `build.ps1` (requires SDL3 development files).
 
 ## Tests
 

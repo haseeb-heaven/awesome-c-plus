@@ -1,12 +1,12 @@
 # macos-launcher — fuzzy hotkey launcher
 
-A Spotlight-style app launcher written in C+: a **prefix-indexed fuzzy matcher** over a contiguous pool of application names (scanned from `/Applications`, `/System/Applications`, and `~/Applications`), an AppKit panel with live results, and a Carbon global hotkey (`⌥Space`) to toggle it anywhere. Press Return to launch the selected app.
+A Spotlight-style app launcher written in C+: a **prefix-indexed fuzzy matcher** over a contiguous pool of application names (scanned from `/Applications`, `/System/Applications`, and `~/Applications`), an SDL3 panel with live results. Press Return to launch the selected app.
 
 ![macos-launcher with query "chr"](../../docs/screenshots/macos-launcher/macos-launcher-query.png)
 
 ## Why C+?
 
-The index, matcher and ranking live in `src/launcher_core.cp` (plain C in a `.cp` source compiled by the C+ driver with `--release`). The AppKit panel + Carbon hotkey is a compact Objective-C shim linked into the same binary. The alpha 0.3.3 ownership analyzer does not model the index/arena lifetimes, so the driver is run with `--legacy-c` (plain-C lowering).
+The index, matcher, ranking and SDL3 panel/UI live in `src/launcher_core.cp` with its API in `src/launcher_core.h`, compiled by the C+ driver in default checked mode (`c+ build --release`) on the C+ stdlib SDL3 facade (`stdlib/gfx_sdl3.hp`, `stdlib/input.hp`).
 
 ## How the matcher works
 
@@ -41,8 +41,8 @@ export PATH="$HOME/.capy/work/cplus-sdk/bin:$PATH"
 ./build.sh          # -> bin/macos-launcher and dist/macos-launcher/macos-launcher-macos-arm64
 ```
 
-Linux: `./build.sh` builds the headless matcher (CLI + selftest); the AppKit/Carbon panel is macOS-only.
-Windows: see `build.ps1` (GUI unsupported: AppKit/Carbon are Apple frameworks; headless command documented).
+Linux: `./build.sh` builds the same CLI + SDL3 panel (install SDL3 development files).
+Windows: see `build.ps1` (requires SDL3 development files).
 
 ## Tests
 

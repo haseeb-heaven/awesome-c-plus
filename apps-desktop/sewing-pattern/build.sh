@@ -1,26 +1,25 @@
 #!/usr/bin/env bash
-# Build sewing-pattern (C+ cloth constraint solver + AppKit mesh preview).
+# Build sewing-pattern (C+ cloth constraint solver + SDL3 mesh preview).
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$HERE/../.." && pwd)"
-if [ -x "$HOME/.capy/work/cplus-sdk/bin/c+" ]; then
-  export PATH="$HOME/.capy/work/cplus-sdk/bin:$PATH"
+SDK="$HOME/.capy/work/cplus-sdk"
+if [ -x "$SDK/bin/c+" ]; then
+  export PATH="$SDK/bin:$PATH"
 fi
 CPLUS="${CPLUS:-c+}"
 
 mkdir -p "$HERE/bin"
 
-case "$(uname -s)" in
-  Darwin)
-    clang -c "$HERE/src/pattern_view.m" -fobjc-arc -o "$HERE/bin/pattern_view.o"
-    "$CPLUS" build "$HERE/src/cloth_core.cp" --release --legacy-c \
-      -o "$HERE/bin/sewing-pattern" -- "$HERE/bin/pattern_view.o" -framework Cocoa -framework QuartzCore
+"$CPLUS" build "$HERE/src/cloth_core.cp" --release \
+  -I"$SDK" -I/opt/homebrew/include -o "$HERE/bin/sewing-pattern" -- \
+  -L/opt/homebrew/lib -Wl,-rpath,/opt/homebrew/lib -lSDL3 -Wno-unused-command-line-argument
+
+case "$(uname -s)-$(uname -m)" in
+  Darwin-arm64)
     mkdir -p "$REPO/dist/sewing-pattern"
     cp "$HERE/bin/sewing-pattern" "$REPO/dist/sewing-pattern/sewing-pattern-macos-arm64"
-    ;;
-  *)
-    "$CPLUS" build "$HERE/src/cloth_core.cp" --release --legacy-c -o "$HERE/bin/sewing-pattern"
     ;;
 esac
 

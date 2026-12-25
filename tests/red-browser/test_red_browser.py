@@ -77,7 +77,7 @@ class RedBrowserHeadlessTest(unittest.TestCase):
         self.assertIn("red-browser", r.stdout)
 
 
-@unittest.skipUnless(sys.platform == "darwin", "WKWebView GUI test runs on macOS only")
+@unittest.skipUnless(sys.platform == "darwin", "SDL3 GUI test runs on macOS only")
 class RedBrowserGuiTest(unittest.TestCase):
     def test_loads_local_page_and_idles(self):
         url = HOME_HTML.as_uri()

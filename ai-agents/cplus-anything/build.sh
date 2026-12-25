@@ -2,11 +2,9 @@
 # Build cplus-anything: the checker CLI, the worked example port, and the dist binary.
 #   sh build.sh
 #
-# The checker itself is plain C inside a .cp file and is built with
-# `c+ --legacy-c --release`: the c+ 0.3.3-alpha safe-mode bounds pass crashes
-# (SIGILL) on its multi-rule scanner, so it is lowered in legacy-C mode while
-# still being compiled and linked by the C+ compiler. The worked example
-# (examples/slugify/slugify.cp) builds in full safe mode.
+# The checker is built in C+'s default checked mode (c+ build --release) with
+# its data model in src/cplus_anything.h; the worked example
+# (examples/slugify/slugify.cp) builds the same way.
 set -eu
 
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -24,7 +22,7 @@ if [ -z "${CPLUS:-}" ]; then
 fi
 
 mkdir -p "$HERE/bin" "$ROOT/dist/cplus-anything"
-"$CPLUS" build "$HERE/src/main.cp" --release --legacy-c -o "$HERE/bin/cplus-anything"
+"$CPLUS" build "$HERE/src/main.cp" --release -o "$HERE/bin/cplus-anything"
 "$CPLUS" build "$HERE/examples/slugify/slugify.cp" --release -o "$HERE/bin/slugify-port"
 
 case "$(uname -s)-$(uname -m)" in

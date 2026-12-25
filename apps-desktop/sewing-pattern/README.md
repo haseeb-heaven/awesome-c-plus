@@ -8,7 +8,7 @@ A cloth simulator and pattern layout tool written in C+: a **Structure-of-Arrays
 
 ## Why C+?
 
-The solver, exporter and CLI live in `src/cloth_core.cp` (plain C in a `.cp` source compiled with the C+ driver, `--release`). The interactive preview is an AppKit view (`src/pattern_view.m`) that draws directly from the solver's SoA arrays and runs a 60 Hz timer. The alpha 0.3.3 ownership analyzer cannot model the fixed-arena reuse and racy timer state, so the driver runs with `--legacy-c`.
+The solver, exporter, CLI and SDL3 mesh preview live in `src/cloth_core.cp` with its API declared in `src/cloth_core.h`, compiled by the C+ driver in default checked mode (`c+ build --release`) on the C+ stdlib SDL3 facade (`stdlib/gfx_sdl3.hp`, `stdlib/input.hp`).
 
 ## How it works
 
@@ -48,7 +48,7 @@ export PATH="$HOME/.capy/work/cplus-sdk/bin:$PATH"
 ```
 
 Linux: `./build.sh` builds the headless solver/CLI (`--steps`, `--bench`, `--export-*`, `--selftest`).
-Windows: see `build.ps1` (GUI unsupported: AppKit shim; headless command documented).
+Windows: see `build.ps1` (requires SDL3 development files).
 
 ## Tests
 

@@ -142,9 +142,8 @@ This skill ships two executable tools and a worked example:
 - **Global arrays of pointer-typedef types** (for example `regex_t table[N]`)
   can be rewritten incorrectly into `CPLUS_NONNULL(table)` by the safety pass.
   Keep them as a pointer allocated in `main`: `static regex_t *g = nullptr;`.
-- **In `--legacy-c` mode** loop variables are hoisted to function scope, so two
-  `for (int i = ...)` loops in one function collide. Use distinct names, or
-  stay in safe mode with `--no-werror`.
+- **Keep loop variables scoped**: build in default checked mode and use
+  `--no-werror` only when a port intentionally remains plain C.
 - The raw-socket/`getline`/`ssize_t` parts of a port are POSIX; gate them and
   offer a portable fallback on Windows.
 

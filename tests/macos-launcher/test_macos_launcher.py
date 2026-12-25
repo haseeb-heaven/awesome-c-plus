@@ -85,7 +85,7 @@ class LauncherHeadlessTest(unittest.TestCase):
         self.assertIn("macos-launcher", v.stdout)
 
 
-@unittest.skipUnless(sys.platform == "darwin", "AppKit GUI test runs on macOS only")
+@unittest.skipUnless(sys.platform == "darwin", "SDL3 GUI test runs on macOS only")
 class LauncherGuiTest(unittest.TestCase):
     def test_panel_shows_and_launches_selected_app(self):
         proc = subprocess.Popen([str(BIN), "--show", "calculator"],

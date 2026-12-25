@@ -32,11 +32,10 @@ Requires the C+ compiler (`c+` v0.3.3-alpha) and a POSIX system.
 | macOS / Linux | `sh build.sh` (builds the checker, the slugify port, and copies `dist/cplus-anything/cplus-anything-macos-arm64`) |
 | Windows | **unsupported for the checker** — it uses POSIX `<regex.h>` and `getline`; use WSL/Linux, or run `scripts/difftest.py` (pure Python) directly. Documented in `build.ps1`. |
 
-`build.sh` compiles the checker with `c+ build src/main.cp --release --legacy-c`:
-the checker is plain C inside a `.cp` file, and the c+ 0.3.3-alpha safe-mode
-bounds pass crashes (SIGILL) on its multi-rule scanner, so it is lowered in
-legacy-C mode while still compiled and linked by `c+`. The worked example
-builds in full safe mode with no warnings:
+`build.sh` compiles the checker with `c+ build src/main.cp --release` in the
+compiler's default checked mode, with the shared rule/finding/report model and
+scanner entry points declared in `src/cplus_anything.h`. The worked example
+builds the same way with no warnings:
 
 ```sh
 c+ build examples/slugify/slugify.cp --release -o bin/slugify-port

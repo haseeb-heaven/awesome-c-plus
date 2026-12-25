@@ -19,13 +19,13 @@
 <body>
 <header>
   <h1>Rendered by WebKit in a C+ app</h1>
-  <p>This local page proves WKWebView loads, navigates and reports titles back to the native window.</p>
+  <p>This local page proves the SDL3 page view loads local files and addresses.</p>
 </header>
 <main>
   <p>Address bar entry is normalized by C+ code in <code>src/main.cp</code>: bare hosts get <code>https://</code>, search terms become a DuckDuckGo query, and <code>file://</code> URLs load local pages.</p>
   <div class="grid">
-    <div class="card"><h3>AppKit chrome</h3><p>Native window, back/forward buttons controlled by <code>canGoBack</code> / <code>canGoForward</code>.</p></div>
-    <div class="card"><h3>WKWebView engine</h3><p>System WebKit with a non-persistent data store; nothing is written to disk.</p></div>
+    <div class="card"><h3>SDL3 window</h3><p>Modern C+ window and address bar built on the C+ stdlib SDL3 facade.</p></div>
+    <div class="card"><h3>C+ page view</h3><p>Local pages are read and rendered as plain text; nothing is written to disk.</p></div>
     <div class="card"><h3>Zero idle CPU</h3><p>No timers or polling loops; WebKit sleeps when the page is idle.</p></div>
   </div>
 </main>

@@ -12,31 +12,16 @@
  *   cplus-anything rules [--format markdown|json|text]
  *   cplus-anything version | help
  *
- * Build: c+ build src/main.cp --release --no-werror -o bin/cplus-anything
+ * Build: c+ build src/main.cp --release -o bin/cplus-anything (default checked mode)
  */
 #include "cplus/cplus.h"
+#include "cplus_anything.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
 #include <errno.h>
 #include <regex.h>
-
-#define CA_VERSION "0.1.0"
-
-enum { SEV_LOW = 0, SEV_MED = 1, SEV_HIGH = 2 };
-enum { LF_PY = 1, LF_JS = 2, LF_TS = 4, LF_RB = 8, LF_GO = 16, LF_RS = 32, LF_C = 64 };
-enum { FMT_MARKDOWN = 0, FMT_JSON = 1, FMT_TEXT = 2 };
-enum { LANG_UNKNOWN = 0, LANG_PYTHON, LANG_JS, LANG_TS, LANG_RUBY, LANG_GO, LANG_RUST, LANG_C };
-
-struct Rule {
-    const char *id;
-    int langs;
-    int severity;
-    const char *pattern;
-    const char *message;
-    const char *cplus;
-};
 
 static const struct Rule RULES[] = {
     /* ---- Python ---- */
@@ -184,7 +169,6 @@ static const struct Rule RULES[] = {
      "Restructure with loops/helpers; C+ `drop()` runs at block exit."},
 };
 
-#define RULE_COUNT ((int)(sizeof(RULES) / sizeof(RULES[0])))
 
 /* Heap-allocated: the C+ nullability pass rewrites global array declarators of
  * pointer-typedef types into a statement-expression macro, so keep them as
@@ -224,7 +208,7 @@ static int lang_mask(int l) {
     }
 }
 
-static int detect_lang(const char *path) {
+int detect_lang(const char *path) {
     const char *dot = strrchr(path, '.');
     if (!dot) return LANG_UNKNOWN;
     if (strcmp(dot, ".py") == 0 || strcmp(dot, ".pyi") == 0) return LANG_PYTHON;
@@ -237,7 +221,7 @@ static int detect_lang(const char *path) {
     return LANG_UNKNOWN;
 }
 
-static int parse_lang(const char *s) {
+int parse_lang(const char *s) {
     if (strcmp(s, "python") == 0 || strcmp(s, "py") == 0) return LANG_PYTHON;
     if (strcmp(s, "javascript") == 0 || strcmp(s, "js") == 0) return LANG_JS;
     if (strcmp(s, "typescript") == 0 || strcmp(s, "ts") == 0) return LANG_TS;
@@ -248,14 +232,14 @@ static int parse_lang(const char *s) {
     return -1;
 }
 
-static int parse_severity(const char *s) {
+int parse_severity(const char *s) {
     if (strcmp(s, "low") == 0) return SEV_LOW;
     if (strcmp(s, "medium") == 0 || strcmp(s, "med") == 0) return SEV_MED;
     if (strcmp(s, "high") == 0) return SEV_HIGH;
     return -1;
 }
 
-static int parse_format(const char *s) {
+int parse_format(const char *s) {
     if (strcmp(s, "markdown") == 0 || strcmp(s, "md") == 0) return FMT_MARKDOWN;
     if (strcmp(s, "json") == 0) return FMT_JSON;
     if (strcmp(s, "text") == 0 || strcmp(s, "txt") == 0) return FMT_TEXT;
@@ -264,30 +248,17 @@ static int parse_format(const char *s) {
 
 /* ------------------------------------------------------------- data model */
 
-struct Finding {
-    int rule;
-    int line;
-    char *text;
-};
-
-struct Report {
-    const char *path;
-    int lang;
-    long lines;
-    struct Finding *findings;
-    int count;
-    int cap;
-    int counts[3];
-    int triggered[RULE_COUNT];
-    int read_error;
-};
-
 static char *dup_n(const char *s, size_t n) {
-    char *p = (char *)malloc(n + 1);
+    char *p = (char *)malloc(n + 2);
     if (!p) return nullptr;
     memcpy(p, s, n);
     p[n] = 0;
     return p;
+}
+
+int rule_severity(int rule) {
+    if (rule < 0 || rule >= RULE_COUNT) return SEV_LOW;
+    return RULES[rule].severity;
 }
 
 static void report_add(struct Report *r, int rule, int line, const char *text, size_t len) {
@@ -304,7 +275,7 @@ static void report_add(struct Report *r, int rule, int line, const char *text, s
     f->rule = rule;
     f->line = line;
     f->text = dup_n(text, tl);
-    int sev = RULES[rule].severity;
+    int sev = rule_severity(rule);
     r->counts[sev] = r->counts[sev] + 1;
     r->triggered[rule] = 1;
 }
@@ -341,7 +312,7 @@ static void scan_line(struct Report *r, int mask, int min_sev, long lineno, cons
     }
 }
 
-static void scan_file(struct Report *r, int lang_override, int min_sev) {
+void scan_file(struct Report *r, int lang_override, int min_sev) {
     const char *path = r->path;
     memset(r, 0, sizeof(*r));
     r->path = path;
@@ -504,7 +475,7 @@ static void emit_json(struct Report *reps, int nreps) {
     (void)total;
 }
 
-static void emit_rules(int format) {
+void emit_rules(int format) {
     if (format == FMT_JSON) {
         putchar('[');
         for (int i = 0; i < RULE_COUNT; i++) {

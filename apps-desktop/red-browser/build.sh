@@ -1,26 +1,25 @@
 #!/usr/bin/env bash
-# Build red-browser (C+ tiny native browser: AppKit + WKWebView).
+# Build red-browser (C+ tiny browser with an SDL3 window/UI).
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$HERE/../.." && pwd)"
-if [ -x "$HOME/.capy/work/cplus-sdk/bin/c+" ]; then
-  export PATH="$HOME/.capy/work/cplus-sdk/bin:$PATH"
+SDK="$HOME/.capy/work/cplus-sdk"
+if [ -x "$SDK/bin/c+" ]; then
+  export PATH="$SDK/bin:$PATH"
 fi
 CPLUS="${CPLUS:-c+}"
 
 mkdir -p "$HERE/bin"
 
-case "$(uname -s)" in
-  Darwin)
-    clang -c "$HERE/src/browser.m" -fobjc-arc -o "$HERE/bin/browser.o"
-    "$CPLUS" build "$HERE/src/main.cp" --release --legacy-c \
-      -o "$HERE/bin/red-browser" -- "$HERE/bin/browser.o" -framework Cocoa -framework WebKit
+"$CPLUS" build "$HERE/src/main.cp" --release \
+  -I"$SDK" -I/opt/homebrew/include -o "$HERE/bin/red-browser" -- \
+  -L/opt/homebrew/lib -Wl,-rpath,/opt/homebrew/lib -lSDL3 -Wno-unused-command-line-argument
+
+case "$(uname -s)-$(uname -m)" in
+  Darwin-arm64)
     mkdir -p "$REPO/dist/red-browser"
     cp "$HERE/bin/red-browser" "$REPO/dist/red-browser/red-browser-macos-arm64"
-    ;;
-  *)
-    "$CPLUS" build "$HERE/src/main.cp" --release --legacy-c -o "$HERE/bin/red-browser"
     ;;
 esac
 

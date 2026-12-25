@@ -13,67 +13,11 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <time.h>
+#include "cplus/cplus.h"
 
-#define THEOS_LINES_PER_PAGE 1024
-#define THEOS_ARENA_PAGE 16384
-#define THEOS_MAX_MATCHES 4096
-
-typedef struct {
-    uint32_t off;
-    uint32_t len;
-} TheosLine;
-
-typedef struct TheosLinePage {
-    struct TheosLinePage *next;
-    uint32_t first;
-    uint32_t count;
-    TheosLine lines[THEOS_LINES_PER_PAGE];
-} TheosLinePage;
-
-typedef struct {
-    uint32_t line;
-    uint32_t title_off;
-    uint32_t title_len;
-} TheosChapter;
-
-typedef struct TheosArenaPage {
-    struct TheosArenaPage *next;
-    uint32_t used;
-    uint32_t cap;
-    unsigned char *data;
-} TheosArenaPage;
-
-typedef struct {
-    TheosArenaPage *head;
-    TheosArenaPage *cur;
-    uint32_t pages;
-    uint32_t live_allocs;
-} TheosArena;
-
-typedef struct {
-    const char *ptr;
-    uint32_t len;
-    int style;
-    int line;
-} TheosRow;
-
-typedef struct {
-    const char *data;
-    size_t size;
-    int fd;
-    TheosLinePage *line_pages;
-    uint32_t nlines;
-    TheosChapter *chapters;
-    uint32_t nchapters;
-    uint32_t chapters_cap;
-    TheosArena arena;
-    TheosRow rows[256];
-    int row_count;
-    int match_lines[THEOS_MAX_MATCHES];
-    int match_count;
-    char path[512];
-    char chapter_buf[256];
-} Theos;
+#include "theos_core.h"
+#include "stdlib/gfx_sdl3.hp"
+#include "stdlib/input.hp"
 
 static Theos g_theos;
 static int g_theos_open = 0;
@@ -82,7 +26,7 @@ static char g_query[256];
 
 /* ---------- arena ---------- */
 
-static void *theos_arena_alloc(TheosArena *a, size_t n) {
+static CPLUS_NULLABLE void *theos_arena_alloc(TheosArena *a, size_t n) {
     if (n == 0) n = 1;
     size_t need = (n + 7u) & ~(size_t)7u;
     if (a->cur == NULL || (size_t)a->cur->used + need > (size_t)a->cur->cap) {
@@ -146,7 +90,7 @@ static void theos_lines_free(Theos *t) {
     t->nlines = 0;
 }
 
-static TheosLine *theos_line_at(const Theos *t, uint32_t i) {
+static CPLUS_NULLABLE TheosLine *theos_line_at(const Theos *t, uint32_t i) {
     uint32_t page_idx = i / THEOS_LINES_PER_PAGE;
     uint32_t within = i % THEOS_LINES_PER_PAGE;
     TheosLinePage *p = t->line_pages;
@@ -179,15 +123,18 @@ static int theos_lines_push(Theos *t, uint32_t off, uint32_t len) {
 /* ---------- chapters ---------- */
 
 static uint32_t theos_trim_len(const char *s, uint32_t len) {
-    while (len > 0 && (s[len - 1] == '\r' || s[len - 1] == ' ' || s[len - 1] == '\t')) len--;
+    const char *p = s;
+    while (len > 0 && (p[len - 1] == '\r' || p[len - 1] == ' ' || p[len - 1] == '\t')) len--;
     return len;
 }
 
 static void theos_add_chapter(Theos *t, uint32_t line, uint32_t off, uint32_t len) {
     if (t->nchapters == t->chapters_cap) {
         uint32_t nc = t->chapters_cap == 0 ? 64 : t->chapters_cap * 2;
-        TheosChapter *arr = (TheosChapter *)realloc(t->chapters, sizeof(TheosChapter) * nc);
+        TheosChapter *arr = (TheosChapter *)malloc(sizeof(TheosChapter) * nc);
         if (arr == NULL) return;
+        for (uint32_t i = 0; i < t->nchapters; i++) arr[i] = t->chapters[i];
+        if (t->chapters != NULL) free(t->chapters);
         t->chapters = arr;
         t->chapters_cap = nc;
     }
@@ -198,15 +145,16 @@ static void theos_add_chapter(Theos *t, uint32_t line, uint32_t off, uint32_t le
 }
 
 static int theos_is_heading(const char *line, uint32_t len, uint32_t *prefix_len) {
-    if (len >= 2 && line[0] == '#') {
+    const char *l = line;
+    if (len >= 2 && l[0] == '#') {
         uint32_t n = 0;
-        while (n < len && line[n] == '#') n++;
-        if (n >= 1 && n <= 2 && n < len && line[n] == ' ') {
+        while (n < len && l[n] == '#') n++;
+        if (n >= 1 && n <= 2 && n < len && l[n] == ' ') {
             *prefix_len = n + 1;
             return 1;
         }
     }
-    if (len >= 9 && strncasecmp(line, "Chapter ", 8) == 0 && line[8] >= '0' && line[8] <= '9') {
+    if (len >= 9 && strncasecmp(l, "Chapter ", 8) == 0 && l[8] >= '0' && l[8] <= '9') {
         *prefix_len = 0;
         return 1;
     }
@@ -307,6 +255,7 @@ static void theos_close(void) {
 static int theos_layout(const Theos *t, TheosArena *arena, int first_line, int max_rows, TheosRow *out) {
     if (first_line < 0) first_line = 0;
     if (max_rows > 256) max_rows = 256;
+    TheosRow *dst = out;
     int n = 0;
     for (int i = 0; i < max_rows && (uint32_t)(first_line + i) < t->nlines; i++) {
         uint32_t li = (uint32_t)(first_line + i);
@@ -324,7 +273,7 @@ static int theos_layout(const Theos *t, TheosArena *arena, int first_line, int m
         else if (len == 0) r->style = 1;
         else if (g_highlight_line == (int)li) r->style = 3;
         else r->style = 0;
-        out[n] = *r;
+        dst[n] = *r;
         n++;
     }
     return n;
@@ -344,18 +293,20 @@ static int theos_line_of_offset(const Theos *t, size_t off) {
     return (int)lo;
 }
 
-static int theos_search_all(Theos *t, const char *term, int *out, int max_out) {
+static int theos_search_all(Theos *t, CPLUS_NULLABLE const char *term, int *out, int max_out) {
+    const char *q = term;
     int n = 0;
-    if (term == NULL || term[0] == '\0') return 0;
-    size_t tl = strlen(term);
-    snprintf(g_query, sizeof(g_query), "%s", term);
+    if (q == NULL || q[0] == '\0') return 0;
+    int *dst = out;
+    size_t tl = strlen(q);
+    snprintf(g_query, sizeof(g_query), "%s", q);
     int last_line = -1;
     for (size_t i = 0; i + tl <= t->size; i++) {
-        if (tolower((unsigned char)t->data[i]) != tolower((unsigned char)term[0])) continue;
-        if (strncasecmp(t->data + i, term, tl) != 0) continue;
+        if (tolower((unsigned char)t->data[i]) != tolower((unsigned char)q[0])) continue;
+        if (strncasecmp(t->data + i, q, tl) != 0) continue;
         int ln = theos_line_of_offset(t, i);
         if (ln != last_line) {
-            if (n < max_out) out[n] = ln;
+            if (n < max_out) dst[n] = ln;
             n++;
             last_line = ln;
             if (n >= THEOS_MAX_MATCHES) break;
@@ -500,17 +451,18 @@ static int theos_bench_scroll(int frames) {
     struct timespec t1;
     int rows_total = 0;
     int junk = 0;
+    int first = 0;
     for (int s = 0; s < nsamples; s++) {
         clock_gettime(CLOCK_MONOTONIC, &t0);
         for (int b = 0; b < batch; b++) {
-            int f = s * batch + b;
-            int first = (int)(((uint64_t)f * 37u) % span);
             theos_arena_reset(&g_theos.arena);
             int n = theos_layout(&g_theos, &g_theos.arena, first, viewport_rows, rows);
             for (int r = 0; r < n; r++) {
                 rows_total++;
                 junk += (int)rows[r].len + rows[r].style;
             }
+            first += 37;
+            while (first >= (int)span) first -= (int)span;
         }
         clock_gettime(CLOCK_MONOTONIC, &t1);
         double us = (double)(t1.tv_sec - t0.tv_sec) * 1e6 + (double)(t1.tv_nsec - t0.tv_nsec) / 1000.0;
@@ -593,34 +545,91 @@ static int theos_selftest(const char *path) {
     return 1;
 }
 
-extern int theos_run_gui(const char *path);
+
+int theos_run_gui(const char *path) {
+    (void)path;
+    cplus_gfx_window g = {0};
+    if (!cplus_gfx_open(&g, "theos-reader", 940, 640)) return 1;
+    int first = 0;
+    int rows = 38;
+    int running = 1;
+    for (int frame = 0; running; frame++) {
+        SDL_Event ev;
+        while (SDL_PollEvent(&ev)) {
+            if (ev.type == SDL_EVENT_QUIT) running = 0;
+            else if (ev.type == SDL_EVENT_KEY_DOWN) {
+                SDL_Keycode key = ev.key.key;
+                if (key == SDLK_ESCAPE) running = 0;
+                else if (key == SDLK_PAGEDOWN) first += rows - 2;
+                else if (key == SDLK_PAGEUP) { first -= rows - 2; if (first < 0) first = 0; }
+                else if (key == SDLK_DOWN) first++;
+                else if (key == SDLK_UP) { if (first > 0) first--; }
+                else if (key == SDLK_HOME) first = 0;
+                else if (key == SDLK_END) { int tot = theos_total_lines(); if (tot > rows) first = tot - rows; }
+            }
+        }
+        int total = theos_total_lines();
+        if (total < rows) first = 0;
+        if (first > total - rows && total > rows) first = total - rows;
+        theos_fill_rows(first, rows);
+        cplus_gfx_clear(&g, 246, 244, 238);
+        cplus_gfx_rect(&g, 0, 0, 940, 34, 34, 38, 48);
+        cplus_gfx_color(&g, 232, 234, 240);
+        char line[320];
+        snprintf(line, sizeof(line), "theos-reader  %s  %d / %d lines", theos_path(), first + 1, total);
+        cplus_gfx_text(&g, 12, 12, line);
+        int n = theos_fill_rows(first, rows);
+        cplus_gfx_color(&g, 26, 26, 32);
+        for (int i = 0; i < n; i++) {
+            const char *rptr = theos_row_ptr(i);
+            int rlen = theos_row_len(i);
+            int style = theos_row_style(i);
+            int copy = rlen;
+            if (copy > (int)sizeof(line) - 1) copy = (int)sizeof(line) - 1;
+            if (copy > 0) memcpy(line, rptr, (size_t)copy);
+            line[copy] = '\0';
+            if (style == 2) cplus_gfx_color(&g, 150, 44, 38);
+            else if (style == 3) cplus_gfx_color(&g, 30, 90, 170);
+            else if (style == 1) cplus_gfx_color(&g, 170, 170, 170);
+            else cplus_gfx_color(&g, 34, 34, 40);
+            cplus_gfx_text(&g, 14, 46 + i * 15, line);
+        }
+        cplus_gfx_color(&g, 110, 110, 120);
+        cplus_gfx_text(&g, 14, 622, "PageUp/PageDown scroll - Home/End jump - Esc quits");
+        cplus_gfx_present(&g);
+        SDL_Delay(16);
+    }
+    cplus_gfx_close(&g);
+    return 0;
+}
 
 int main(int argc, char **argv) {
-    const char *file = NULL;
-    const char *search = NULL;
+    char **args = argv;
+    CPLUS_NULLABLE const char *file = NULL;
+    CPLUS_NULLABLE const char *search = NULL;
     int bench = 0;
     int frames = 20000;
     int do_stats = 0, do_chapters = 0, do_selftest = 0;
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--search") == 0 && i + 1 < argc) {
-            search = argv[i + 1];
+        if (strcmp(args[i], "--search") == 0 && i + 1 < argc) {
+            search = args[i + 1];
             i++;
-        } else if (strcmp(argv[i], "--bench-scroll") == 0) {
+        } else if (strcmp(args[i], "--bench-scroll") == 0) {
             bench = 1;
-            if (i + 1 < argc && argv[i + 1][0] != '-') {
-                frames = atoi(argv[i + 1]);
+            if (i + 1 < argc && args[i + 1][0] != '-') {
+                frames = atoi(args[i + 1]);
                 i++;
             }
-        } else if (strcmp(argv[i], "--stats") == 0) {
+        } else if (strcmp(args[i], "--stats") == 0) {
             do_stats = 1;
-        } else if (strcmp(argv[i], "--chapters") == 0) {
+        } else if (strcmp(args[i], "--chapters") == 0) {
             do_chapters = 1;
-        } else if (strcmp(argv[i], "--selftest") == 0) {
+        } else if (strcmp(args[i], "--selftest") == 0) {
             do_selftest = 1;
-        } else if (strcmp(argv[i], "--version") == 0) {
+        } else if (strcmp(args[i], "--version") == 0) {
             printf("theos-reader 1.0.0 (C+ mmap reader)\n");
             return 0;
-        } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+        } else if (strcmp(args[i], "--help") == 0 || strcmp(args[i], "-h") == 0) {
             printf("usage: theos-reader <file>                 open the reader GUI\n");
             printf("       theos-reader <file> --stats         file/line/chapter stats\n");
             printf("       theos-reader <file> --chapters      list chapters\n");
@@ -629,8 +638,8 @@ int main(int argc, char **argv) {
             printf("       theos-reader --selftest <file>      headless index/layout checks\n");
             printf("       theos-reader --version\n");
             return 0;
-        } else if (argv[i][0] != '-') {
-            file = argv[i];
+        } else if (args[i][0] != '-') {
+            file = args[i];
         }
     }
     if (do_selftest) {

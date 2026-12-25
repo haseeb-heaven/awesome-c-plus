@@ -1,26 +1,25 @@
 #!/usr/bin/env bash
-# Build macos-launcher (C+ fuzzy launcher with AppKit panel + Carbon hotkey).
+# Build macos-launcher (C+ fuzzy launcher with an SDL3 window/UI).
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$HERE/../.." && pwd)"
-if [ -x "$HOME/.capy/work/cplus-sdk/bin/c+" ]; then
-  export PATH="$HOME/.capy/work/cplus-sdk/bin:$PATH"
+SDK="$HOME/.capy/work/cplus-sdk"
+if [ -x "$SDK/bin/c+" ]; then
+  export PATH="$SDK/bin:$PATH"
 fi
 CPLUS="${CPLUS:-c+}"
 
 mkdir -p "$HERE/bin"
 
-case "$(uname -s)" in
-  Darwin)
-    clang -c "$HERE/src/launcher.m" -fobjc-arc -o "$HERE/bin/launcher.o"
-    "$CPLUS" build "$HERE/src/launcher_core.cp" --release --legacy-c \
-      -o "$HERE/bin/macos-launcher" -- "$HERE/bin/launcher.o" -framework Cocoa -framework Carbon
+"$CPLUS" build "$HERE/src/launcher_core.cp" --release \
+  -I"$SDK" -I/opt/homebrew/include -o "$HERE/bin/macos-launcher" -- \
+  -L/opt/homebrew/lib -Wl,-rpath,/opt/homebrew/lib -lSDL3 -Wno-unused-command-line-argument
+
+case "$(uname -s)-$(uname -m)" in
+  Darwin-arm64)
     mkdir -p "$REPO/dist/macos-launcher"
     cp "$HERE/bin/macos-launcher" "$REPO/dist/macos-launcher/macos-launcher-macos-arm64"
-    ;;
-  *)
-    "$CPLUS" build "$HERE/src/launcher_core.cp" --release --legacy-c -o "$HERE/bin/macos-launcher"
     ;;
 esac
 
