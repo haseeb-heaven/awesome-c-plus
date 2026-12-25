@@ -1,0 +1,249 @@
+{
+  "host": {
+    "machine": "arm64",
+    "cpu": "Apple M2",
+    "os": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+    "python": "3.15.3"
+  },
+  "compiler": "c+ 0.3.3-alpha (Safe mode, --release -O3)",
+  "results": [
+    {
+      "name": "clbg/nbody",
+      "group": "clbg-kernels",
+      "notes": "N=5000000",
+      "reps": 5,
+      "wall_ms": [
+        559.03,
+        430.31,
+        541.69,
+        383.84,
+        391.66
+      ],
+      "median_ms": 430.31,
+      "min_ms": 383.84,
+      "peak_rss_mib": 11.64,
+      "parity": "PASS"
+    },
+    {
+      "name": "clbg/spectral-norm",
+      "group": "clbg-kernels",
+      "notes": "N=2500",
+      "reps": 5,
+      "wall_ms": [
+        368.62,
+        365.85,
+        392.64,
+        366.89,
+        374.67
+      ],
+      "median_ms": 368.62,
+      "min_ms": 365.85,
+      "peak_rss_mib": 11.72,
+      "parity": "PASS"
+    },
+    {
+      "name": "clbg/fannkuch-redux",
+      "group": "clbg-kernels",
+      "notes": "N=10",
+      "reps": 5,
+      "wall_ms": [
+        852.06,
+        706.61,
+        714.44,
+        666.42,
+        667.02
+      ],
+      "median_ms": 706.61,
+      "min_ms": 666.42,
+      "peak_rss_mib": 11.67,
+      "parity": "PASS"
+    },
+    {
+      "name": "clbg/mandelbrot",
+      "group": "clbg-kernels",
+      "notes": "N=4000",
+      "reps": 5,
+      "wall_ms": [
+        1018.86,
+        1005.63,
+        1006.75,
+        1055.08,
+        1079.21
+      ],
+      "median_ms": 1018.86,
+      "min_ms": 1005.63,
+      "peak_rss_mib": 13.66,
+      "parity": "PASS"
+    },
+    {
+      "name": "clbg/binary-trees",
+      "group": "clbg-kernels",
+      "notes": "N=16",
+      "reps": 5,
+      "wall_ms": [
+        6585.49,
+        6650.27,
+        9392.6,
+        11256.96,
+        9007.9
+      ],
+      "median_ms": 9007.9,
+      "min_ms": 6585.49,
+      "peak_rss_mib": 49.89,
+      "parity": "PASS"
+    },
+    {
+      "name": "smhasher3-hash/16b",
+      "group": "smhasher3-hash",
+      "notes": "bench 16 40000000",
+      "reps": 5,
+      "wall_ms": [
+        486.52,
+        280.78,
+        335.26,
+        287.39,
+        293.76
+      ],
+      "median_ms": 293.76,
+      "min_ms": 280.78,
+      "peak_rss_mib": 11.69,
+      "parity": "PASS"
+    },
+    {
+      "name": "smhasher3-hash/64b",
+      "group": "smhasher3-hash",
+      "notes": "bench 64 20000000",
+      "reps": 5,
+      "wall_ms": [
+        367.81,
+        524.41,
+        415.13,
+        358.42,
+        254.76
+      ],
+      "median_ms": 367.81,
+      "min_ms": 254.76,
+      "peak_rss_mib": 11.69,
+      "parity": "PASS"
+    },
+    {
+      "name": "smhasher3-hash/256b",
+      "group": "smhasher3-hash",
+      "notes": "bench 256 15000000",
+      "reps": 5,
+      "wall_ms": [
+        371.37,
+        432.11,
+        518.57,
+        500.92,
+        420.69
+      ],
+      "median_ms": 432.11,
+      "min_ms": 371.37,
+      "peak_rss_mib": 11.69,
+      "parity": "PASS"
+    },
+    {
+      "name": "smhasher3-hash/64mib",
+      "group": "smhasher3-hash",
+      "notes": "bench 67108864 128",
+      "reps": 5,
+      "wall_ms": [
+        891.97,
+        850.39,
+        849.86,
+        737.78,
+        871.05
+      ],
+      "median_ms": 850.39,
+      "min_ms": 737.78,
+      "peak_rss_mib": 75.72,
+      "parity": "PASS"
+    },
+    {
+      "name": "float-url/floats",
+      "group": "float-url",
+      "notes": "floats.txt 2,000,000 lines / 32,707,230 B",
+      "reps": 5,
+      "wall_ms": [
+        503.36,
+        465.22,
+        475.6,
+        457.49,
+        524.01
+      ],
+      "median_ms": 475.6,
+      "min_ms": 457.49,
+      "peak_rss_mib": 42.91,
+      "parity": "PASS"
+    },
+    {
+      "name": "json/dom-twitter",
+      "group": "json",
+      "notes": "twitter.json x80",
+      "reps": 5,
+      "wall_ms": [
+        839.01,
+        630.88,
+        589.85,
+        662.89,
+        742.25
+      ],
+      "median_ms": 662.89,
+      "min_ms": 589.85,
+      "peak_rss_mib": 13.34,
+      "parity": "PASS"
+    },
+    {
+      "name": "json/dom-citm_catalog",
+      "group": "json",
+      "notes": "citm_catalog.json x30",
+      "reps": 5,
+      "wall_ms": [
+        566.16,
+        521.69,
+        413.98,
+        804.78,
+        493.81
+      ],
+      "median_ms": 521.69,
+      "min_ms": 413.98,
+      "peak_rss_mib": 15.09,
+      "parity": "PASS"
+    },
+    {
+      "name": "json/dom-canada",
+      "group": "json",
+      "notes": "canada.json x20",
+      "reps": 5,
+      "wall_ms": [
+        1062.16,
+        688.85,
+        664.17,
+        666.7,
+        956.78
+      ],
+      "median_ms": 688.85,
+      "min_ms": 664.17,
+      "peak_rss_mib": 17.77,
+      "parity": "PASS"
+    },
+    {
+      "name": "json/dom-gsoc-2018",
+      "group": "json",
+      "notes": "gsoc-2018.json x20",
+      "reps": 5,
+      "wall_ms": [
+        968.19,
+        1012.99,
+        1280.56,
+        1181.6,
+        1044.53
+      ],
+      "median_ms": 1044.53,
+      "min_ms": 968.19,
+      "peak_rss_mib": 18.64,
+      "parity": "PASS"
+    }
+  ]
+}
