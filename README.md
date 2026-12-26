@@ -2,7 +2,7 @@
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 ![C+](https://img.shields.io/badge/C%2B-v0.3.3--alpha-6e40c9.svg)
-![Projects: 23](https://img.shields.io/badge/projects-23-brightgreen.svg)
+![Projects: 24](https://img.shields.io/badge/projects-24-brightgreen.svg)
 ![Release: v1.0.0](https://img.shields.io/badge/release-v1.0.0-blue.svg)
 ![Platform: macOS | Linux | Windows](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey.svg)
 
@@ -122,6 +122,7 @@ WASM smoke suite in `tests/wasm/`).
 | apps | **[cdu](apps/cdu/README.md)** | Disk-usage analyzer in Modern C+ (port of Blood bdu) | Digest-checked throughput vs Blood bdu 0.1.3 | ✅ shipped |
 | apps | **[cjq](apps/cjq/README.md)** | JSON query/filter engine in Modern C+ (port of Blood bjq) | Digest-checked throughput vs Blood bjq 0.1.2 | ✅ shipped |
 | apps | **[cawk](apps/cawk/README.md)** | AWK interpreter in Modern C+ (port of Blood bawk) | Digest-checked throughput vs Blood bawk 0.1.3 | ✅ shipped |
+| apps | **[csh](apps/csh/README.md)** | POSIX-compatible shell in Modern C+ — lexer/parser/AST, word expansion, globbing, pipelines, redirections and heredocs, functions, job control, interactive line editing | Shell-language throughput + startup vs `/bin/sh` (bash) | ✅ shipped |
 | apps | **[ctools](apps/ctools/README.md)** | PATH shim/alias switcher for the Blood CLI suite in Modern C+ (port of blood-tools) | Digest-checked shim install vs Blood blood-tools 0.2.1 | ✅ shipped |
 | apps | **[mu](apps/mu/README.md)** | Thin LLM HTTP/SSE streaming CLI chat client | Time-to-first-token and RSS while streaming | ✅ shipped |
 | apps | **[macos-computer-use](apps/macos-computer-use/README.md)** | macOS Accessibility / CoreGraphics automation CLI | Per-action latency for AX queries, clicks and screenshots | ✅ shipped |
@@ -224,6 +225,14 @@ One horizontal reel per group — each cell links to the project README. The row
 </tr>
 </table>
 
+**apps (shell)**
+
+<table>
+<tr>
+<td align="center" valign="top"><a href="apps/csh/README.md"><img src="docs/screenshots/csh/session.png" width="420" alt="csh interactive session: quoting, arithmetic, case, pipeline, function, heredoc and background jobs"></a><br><b>csh</b><br><sub>POSIX-compatible shell: parser, expansion, job control, line editing</sub></td>
+</tr>
+</table>
+
 **apps (AI agents)**
 
 <table>
@@ -286,6 +295,7 @@ baseline details.
 | **cdu** | `--apparent -s` on the tree **8.05 ms**, 2,240 KiB peak RSS | Blood bdu 0.1.3 6.46 ms (**1.25x slower**); same SHA-256 digest; 135,008 B vs 1,351,088 B | [results](benchmarks/cdu/results.md) · [combined](benchmarks/cli-ports/results.md) |
 | **cjq** | `select(.score >= 90) \| {id, name}` over 60k objects **50.41 ms**, 87,792 KiB peak RSS | Blood bjq 0.1.2 31.30 ms (**1.61x slower**); same SHA-256 digest; 299,536 B vs 3,020,928 B | [results](benchmarks/cjq/results.md) · [combined](benchmarks/cli-ports/results.md) |
 | **cawk** | Field-sum with `END { printf }` over 400k TSV rows **31.45 ms**, 1,872 KiB peak RSS | Blood bawk 0.1.3 18.42 ms (**1.71x slower**); same SHA-256 digest; 316,504 B vs 1,332,672 B | [results](benchmarks/cawk/results.md) · [combined](benchmarks/cli-ports/results.md) |
+| **csh** | 20k `while` loop **44.0 ms**, 20k arithmetic steps **49.7 ms**, startup **2.9 ms**, parse-only 5k lines **6.9 ms** | `/bin/sh` (bash 3.2): 85.7 ms, 125.0 ms, 5.0 ms, 107.7 ms — csh faster; 200 pipelines 524 ms vs 557 ms (varies: one session 1021 ms vs 502 ms, slower) | [results](benchmarks/csh/results.md) |
 | **ctools** | `shim --all` into a fresh directory **5.13 ms**, 1,952 KiB peak RSS | Blood blood-tools 0.2.1 41.51 ms (**0.12x faster**); identical shim files; 281,912 B vs 369,648 B | [results](benchmarks/ctools/results.md) · [combined](benchmarks/cli-ports/results.md) |
 | **mu** | Cold start **2.95 ms**, full `--mock` run 3.07 ms, peak RSS 2,080,768 KB (measured) | Python baseline cold start 17.79 ms (**6.0x faster**), RSS 12,912 KB | [results](benchmarks/mu/results.md) |
 | **macos-computer-use** | Cold start **4.26 ms**; `windows --json` 64.29 ms; full-display screenshot **475 ms** (10.9 MB PNG); types 386 chars/s | `python3 -c pass` 30.59 ms; `screencapture -x` 428 ms | [results](benchmarks/macos-computer-use/results.md) |

@@ -1,0 +1,834 @@
+/* csh_lex.hp: shell tokenizer.
+ *
+ * Produces raw WORD tokens (quotes preserved for the expansion pass) plus
+ * operator tokens, IO_NUMBER prefixes and here-document bodies. A source
+ * stack allows alias expansion to push text transparently.
+ */
+#ifndef CSH_LEX_HP
+#define CSH_LEX_HP
+#include "csh_base.hp"
+
+typedef enum {
+    TK_EOF = 0,
+    TK_NEWLINE,
+    TK_WORD,
+    TK_SEMI,
+    TK_AMP,
+    TK_AND_IF,
+    TK_OR_IF,
+    TK_PIPE,
+    TK_DSEMI,
+    TK_LPAREN,
+    TK_RPAREN,
+    TK_LESS,
+    TK_GREAT,
+    TK_DGREAT,
+    TK_LESSGREAT,
+    TK_CLOBBER,
+    TK_DLESS,
+    TK_DLESSDASH,
+    TK_LESSAND,
+    TK_GREATAND,
+    TK_ANDGREAT,
+    TK_AND_DGREAT
+} TokType;
+
+typedef struct {
+    TokType type;
+    char *text;
+    int io_fd;
+    int line;
+    int heredoc_id;
+    size_t start;
+    size_t end;
+} Token;
+
+typedef struct {
+    char *delim;
+    int quoted;
+    int strip_tabs;
+    char *body;
+    int filled;
+} Heredoc;
+
+typedef struct LexSrc {
+    char *text;
+    size_t len;
+    size_t pos;
+    int owned;
+    int trailing_blank;
+    char *alias_name;
+    struct LexSrc *next;
+} LexSrc;
+
+typedef struct {
+    Shell *sh;
+    LexSrc *src;
+    Heredoc *heredocs;
+    int nheredocs;
+    int capheredocs;
+    int pending[64];
+    int npending;
+    int error;
+    char errmsg[256];
+    int incomplete;
+    int line;
+    int pending_io;
+    int at_cmd_start;
+    int alias_next_ok;
+    int expect_redir_target;
+    int saved_cmd_start;
+    char *alias_active[16];
+    int nalias_active;
+} Lexer;
+
+static void lx_init(Lexer *lx, Shell *sh, const char *text) {
+    memset(lx, 0, sizeof(*lx));
+    lx->sh = sh;
+    lx->line = 1;
+    lx->pending_io = -1;
+    lx->at_cmd_start = 1;
+    LexSrc *s = (LexSrc *)csh_xmalloc(sizeof(LexSrc));
+    s->text = (char *)text;
+    s->len = strlen(text);
+    s->pos = 0;
+    s->owned = 0;
+    s->trailing_blank = 0;
+    s->alias_name = (char *)0;
+    s->next = (LexSrc *)0;
+    lx->src = s;
+}
+
+static int lx_alias_is_active(Lexer *lx, const char *name) {
+    for (int i = 0; i < lx->nalias_active; i++) {
+        if (strcmp(lx->alias_active[i], name) == 0) return 1;
+    }
+    return 0;
+}
+
+static void lx_push_alias(Lexer *lx, const char *name, const char *text) {
+    LexSrc *s = (LexSrc *)csh_xmalloc(sizeof(LexSrc));
+    s->text = csh_strdup(text);
+    s->len = strlen(s->text);
+    s->pos = 0;
+    s->owned = 1;
+    s->trailing_blank = (s->len > 0 && (s->text[s->len - 1] == ' ' || s->text[s->len - 1] == '\t')) ? 1 : 0;
+    s->alias_name = csh_strdup(name);
+    s->next = lx->src;
+    lx->src = s;
+    if (lx->nalias_active < 16) lx->alias_active[lx->nalias_active++] = s->alias_name;
+}
+
+static void lx_free(Lexer *lx) {
+    while (lx->src) {
+        LexSrc *n = lx->src->next;
+        if (lx->src->owned) free(lx->src->text);
+        free(lx->src);
+        lx->src = n;
+    }
+    for (int i = 0; i < lx->nheredocs; i++) {
+        free(lx->heredocs[i].delim);
+        free(lx->heredocs[i].body);
+    }
+    free(lx->heredocs);
+    lx->heredocs = (Heredoc *)0;
+    lx->nheredocs = 0;
+    lx->capheredocs = 0;
+}
+
+/* Character access across the source stack (alias texts take priority). */
+static int lx_raw_peek(Lexer *lx, size_t off) {
+    LexSrc *s = lx->src;
+    while (s) {
+        while (s && s->pos >= s->len) s = s->next;
+        if (!s) return -1;
+        if (s->pos + off < s->len) return (unsigned char)s->text[s->pos + off];
+        off -= (s->len - s->pos);
+        s = s->next;
+    }
+    return -1;
+}
+
+static int lx_peek(Lexer *lx) {
+    return lx_raw_peek(lx, 0);
+}
+
+static int lx_peek2(Lexer *lx) {
+    return lx_raw_peek(lx, 1);
+}
+
+static void lx_drop_empty_sources(Lexer *lx) {
+    while (lx->src && lx->src->pos >= lx->src->len) {
+        LexSrc *s = lx->src;
+        lx->src = s->next;
+        if (s->alias_name) {
+            if (s->trailing_blank) lx->alias_next_ok = 1;
+            for (int i = 0; i < lx->nalias_active; i++) {
+                if (lx->alias_active[i] == s->alias_name) {
+                    for (int k = i + 1; k < lx->nalias_active; k++) lx->alias_active[k - 1] = lx->alias_active[k];
+                    lx->nalias_active--;
+                    break;
+                }
+            }
+            free(s->alias_name);
+        }
+        if (s->owned) free(s->text);
+        free(s);
+    }
+}
+
+static int lx_advance(Lexer *lx) {
+    lx_drop_empty_sources(lx);
+    if (!lx->src) return -1;
+    int c = (unsigned char)lx->src->text[lx->src->pos++];
+    if (c == '\n') lx->line++;
+    lx_drop_empty_sources(lx);
+    return c;
+}
+
+static int lx_is_op_char(int c) {
+    return c == '|' || c == '&' || c == ';' || c == '(' || c == ')' || c == '<' || c == '>';
+}
+
+static void lx_error(Lexer *lx, const char *msg, int incomplete) {
+    lx->error = 1;
+    lx->incomplete = incomplete;
+    snprintf(lx->errmsg, sizeof(lx->errmsg), "%s", msg);
+}
+
+/* Copy a balanced $(...) or $((...)) construct, current position at '$'. */
+static void lx_copy_dollar_paren(Lexer *lx, StrBuf *out) {
+    int line0 = lx->line;
+    /* consume '$' '(' */
+    sb_fc(out, (char)lx_advance(lx));
+    sb_fc(out, (char)lx_advance(lx));
+    if (lx_peek(lx) == '(') {
+        /* arithmetic $(( ... )) */
+        sb_fc(out, (char)lx_advance(lx));
+        int depth = 1;
+        while (depth > 0) {
+            int c = lx_peek(lx);
+            if (c < 0) {
+                (void)line0;
+                lx_error(lx, "unexpected end of file: missing `))'", 1);
+                return;
+            }
+            lx_advance(lx);
+            if (c == '\\') {
+                sb_fc(out, (char)c);
+                int c2 = lx_peek(lx);
+                if (c2 >= 0) { lx_advance(lx); sb_fc(out, (char)c2); }
+                continue;
+            }
+            if (c == '\'') {
+                sb_fc(out, (char)c);
+                for (;;) {
+                    int q = lx_peek(lx);
+                    if (q < 0) { lx_error(lx, "unexpected end of file in arithmetic expansion", 1); return; }
+                    lx_advance(lx);
+                    sb_fc(out, (char)q);
+                    if (q == '\'') break;
+                }
+                continue;
+            }
+            if (c == '(') { depth++; sb_fc(out, (char)c); continue; }
+            if (c == ')') {
+                depth--;
+                sb_fc(out, (char)c);
+                if (depth == 0) {
+                    int c2 = lx_peek(lx);
+                    if (c2 == ')') {
+                        lx_advance(lx);
+                        sb_fc(out, (char)c2);
+                    } else {
+                        /* put back: treat as unbalanced; not expected in valid input */
+                        sb_fc(out, ')');
+                    }
+                    break;
+                }
+                continue;
+            }
+            sb_fc(out, (char)c);
+        }
+        return;
+    }
+    int depth = 1;
+    while (depth > 0) {
+        int c = lx_peek(lx);
+        if (c < 0) {
+            lx_error(lx, "unexpected end of file: missing `)'", 1);
+            return;
+        }
+        if (c == '\\') {
+            lx_advance(lx);
+            sb_fc(out, (char)c);
+            int c2 = lx_peek(lx);
+            if (c2 >= 0) { lx_advance(lx); sb_fc(out, (char)c2); }
+            continue;
+        }
+        if (c == '\'') {
+            lx_advance(lx);
+            sb_fc(out, '\'');
+            for (;;) {
+                int q = lx_peek(lx);
+                if (q < 0) { lx_error(lx, "unexpected end of file in command substitution", 1); return; }
+                lx_advance(lx);
+                sb_fc(out, (char)q);
+                if (q == '\'') break;
+            }
+            continue;
+        }
+        if (c == '"') {
+            lx_advance(lx);
+            sb_fc(out, '"');
+            for (;;) {
+                int q = lx_peek(lx);
+                if (q < 0) { lx_error(lx, "unexpected end of file in command substitution", 1); return; }
+                if (q == '\\') {
+                    lx_advance(lx);
+                    sb_fc(out, '\\');
+                    int q2 = lx_peek(lx);
+                    if (q2 >= 0) { lx_advance(lx); sb_fc(out, (char)q2); }
+                    continue;
+                }
+                if (q == '$' && lx_peek2(lx) == '(') {
+                    lx_copy_dollar_paren(lx, out);
+                    continue;
+                }
+                if (q == '`') {
+                    lx_advance(lx);
+                    sb_fc(out, '`');
+                    for (;;) {
+                        int b = lx_peek(lx);
+                        if (b < 0) { lx_error(lx, "unexpected end of file in backquote substitution", 1); return; }
+                        if (b == '\\') {
+                            lx_advance(lx);
+                            sb_fc(out, '\\');
+                            int b2 = lx_peek(lx);
+                            if (b2 >= 0) { lx_advance(lx); sb_fc(out, (char)b2); }
+                            continue;
+                        }
+                        lx_advance(lx);
+                        sb_fc(out, (char)b);
+                        if (b == '`') break;
+                    }
+                    continue;
+                }
+                lx_advance(lx);
+                sb_fc(out, (char)q);
+                if (q == '"') break;
+            }
+            continue;
+        }
+        if (c == '$' && lx_peek2(lx) == '(') {
+            lx_copy_dollar_paren(lx, out);
+            continue;
+        }
+        if (c == '`') {
+            lx_advance(lx);
+            sb_fc(out, '`');
+            for (;;) {
+                int b = lx_peek(lx);
+                if (b < 0) { lx_error(lx, "unexpected end of file in backquote substitution", 1); return; }
+                if (b == '\\') {
+                    lx_advance(lx);
+                    sb_fc(out, '\\');
+                    int b2 = lx_peek(lx);
+                    if (b2 >= 0) { lx_advance(lx); sb_fc(out, (char)b2); }
+                    continue;
+                }
+                lx_advance(lx);
+                sb_fc(out, (char)b);
+                if (b == '`') break;
+            }
+            continue;
+        }
+        if (c == '(') { depth++; lx_advance(lx); sb_fc(out, '('); continue; }
+        if (c == ')') {
+            depth--;
+            lx_advance(lx);
+            sb_fc(out, ')');
+            if (depth == 0) break;
+            continue;
+        }
+        lx_advance(lx);
+        sb_fc(out, (char)c);
+    }
+}
+
+static void lx_copy_backtick(Lexer *lx, StrBuf *out) {
+    lx_advance(lx);
+    sb_fc(out, '`');
+    for (;;) {
+        int c = lx_peek(lx);
+        if (c < 0) {
+            lx_error(lx, "unexpected end of file in backquote substitution", 1);
+            return;
+        }
+        if (c == '\\') {
+            lx_advance(lx);
+            sb_fc(out, '\\');
+            int c2 = lx_peek(lx);
+            if (c2 >= 0) { lx_advance(lx); sb_fc(out, (char)c2); }
+            continue;
+        }
+        lx_advance(lx);
+        sb_fc(out, (char)c);
+        if (c == '`') break;
+    }
+}
+
+/* Read a raw word starting at the current character. Returns 1 on success. */
+static int lx_read_word(Lexer *lx, StrBuf *out) {
+    for (;;) {
+        int c = lx_peek(lx);
+        if (c < 0) break;
+        if (c == ' ' || c == '\t' || c == '\r') break;
+        if (c == '\n') break;
+        if (lx_is_op_char(c)) break;
+        if (c == '\\') {
+            int c2 = lx_peek2(lx);
+            if (c2 == '\n') {
+                lx_advance(lx);
+                lx_advance(lx);
+                continue;
+            }
+            lx_advance(lx);
+            sb_fc(out, '\\');
+            if (c2 >= 0) {
+                lx_advance(lx);
+                sb_fc(out, (char)c2);
+            }
+            continue;
+        }
+        if (c == '\'') {
+            int line0 = lx->line;
+            lx_advance(lx);
+            sb_fc(out, '\'');
+            for (;;) {
+                int q = lx_peek(lx);
+                if (q < 0) {
+                    (void)line0;
+                    lx_error(lx, "unexpected end of file while looking for matching `''", 1);
+                    return 0;
+                }
+                lx_advance(lx);
+                sb_fc(out, (char)q);
+                if (q == '\'') break;
+            }
+            continue;
+        }
+        if (c == '"') {
+            lx_advance(lx);
+            sb_fc(out, '"');
+            for (;;) {
+                int q = lx_peek(lx);
+                if (q < 0) {
+                    lx_error(lx, "unexpected end of file while looking for matching `\"'", 1);
+                    return 0;
+                }
+                if (q == '\\') {
+                    lx_advance(lx);
+                    sb_fc(out, '\\');
+                    int q2 = lx_peek(lx);
+                    if (q2 >= 0) { lx_advance(lx); sb_fc(out, (char)q2); }
+                    continue;
+                }
+                if (q == '$' && lx_peek2(lx) == '(') {
+                    lx_copy_dollar_paren(lx, out);
+                    if (lx->error) return 0;
+                    continue;
+                }
+                if (q == '`') {
+                    lx_copy_backtick(lx, out);
+                    if (lx->error) return 0;
+                    continue;
+                }
+                lx_advance(lx);
+                sb_fc(out, (char)q);
+                if (q == '"') break;
+            }
+            continue;
+        }
+        if (c == '$' && lx_peek2(lx) == '(') {
+            lx_copy_dollar_paren(lx, out);
+            if (lx->error) return 0;
+            continue;
+        }
+        if (c == '$' && lx_peek2(lx) == '{') {
+            /* copy ${...} verbatim so embedded quotes/braces survive */
+            lx_advance(lx);
+            sb_fc(out, '$');
+            lx_advance(lx);
+            sb_fc(out, '{');
+            int depth = 1;
+            while (depth > 0) {
+                int b = lx_peek(lx);
+                if (b < 0) { lx_error(lx, "unexpected end of file in ${...} expansion", 1); return 0; }
+                if (b == '\\') {
+                    lx_advance(lx);
+                    sb_fc(out, '\\');
+                    int b2 = lx_peek(lx);
+                    if (b2 >= 0) { lx_advance(lx); sb_fc(out, (char)b2); }
+                    continue;
+                }
+                if (b == '\'') {
+                    lx_advance(lx);
+                    sb_fc(out, '\'');
+                    for (;;) {
+                        int q = lx_peek(lx);
+                        if (q < 0) { lx_error(lx, "unexpected end of file in ${...} expansion", 1); return 0; }
+                        lx_advance(lx);
+                        sb_fc(out, (char)q);
+                        if (q == '\'') break;
+                    }
+                    continue;
+                }
+                if (b == '"') {
+                    lx_advance(lx);
+                    sb_fc(out, '"');
+                    for (;;) {
+                        int q = lx_peek(lx);
+                        if (q < 0) { lx_error(lx, "unexpected end of file in ${...} expansion", 1); return 0; }
+                        if (q == '\\') {
+                            lx_advance(lx);
+                            sb_fc(out, '\\');
+                            int q2 = lx_peek(lx);
+                            if (q2 >= 0) { lx_advance(lx); sb_fc(out, (char)q2); }
+                            continue;
+                        }
+                        if (q == '$' && lx_peek2(lx) == '(') { lx_copy_dollar_paren(lx, out); if (lx->error) return 0; continue; }
+                        lx_advance(lx);
+                        sb_fc(out, (char)q);
+                        if (q == '"') break;
+                    }
+                    continue;
+                }
+                if (b == '$' && lx_peek2(lx) == '(') { lx_copy_dollar_paren(lx, out); if (lx->error) return 0; continue; }
+                if (b == '`') { lx_copy_backtick(lx, out); if (lx->error) return 0; continue; }
+                if (b == '{') depth++;
+                if (b == '}') depth--;
+                lx_advance(lx);
+                sb_fc(out, (char)b);
+            }
+            continue;
+        }
+        if (c == '`') {
+            lx_copy_backtick(lx, out);
+            if (lx->error) return 0;
+            continue;
+        }
+        lx_advance(lx);
+        sb_fc(out, (char)c);
+    }
+    return 1;
+}
+
+/* Remove quoting from a here-document delimiter (no expansion is performed). */
+static char *csh_unquote_plain(const char *raw, int *was_quoted) {
+    StrBuf b;
+    sb_init(&b);
+    int quoted = 0;
+    for (size_t i = 0; raw[i]; i++) {
+        char c = raw[i];
+        if (c == '\\') {
+            quoted = 1;
+            if (raw[i + 1]) { sb_fc(&b, raw[i + 1]); i++; }
+            else sb_fc(&b, '\\');
+        } else if (c == '\'') {
+            quoted = 1;
+            i++;
+            while (raw[i] && raw[i] != '\'') { sb_fc(&b, raw[i]); i++; }
+        } else if (c == '"') {
+            quoted = 1;
+            i++;
+            while (raw[i] && raw[i] != '"') {
+                if (raw[i] == '\\' && (raw[i + 1] == '"' || raw[i + 1] == '\\' || raw[i + 1] == '$' || raw[i + 1] == '`')) {
+                    sb_fc(&b, raw[i + 1]);
+                    i += 2;
+                } else {
+                    sb_fc(&b, raw[i]);
+                    i++;
+                }
+            }
+        } else {
+            sb_fc(&b, c);
+        }
+    }
+    if (was_quoted) *was_quoted = quoted;
+    return sb_detach(&b);
+}
+
+static int lx_read_line_raw(Lexer *lx, StrBuf *line) {
+    int got = 0;
+    for (;;) {
+        int c = lx_peek(lx);
+        if (c < 0) return got ? 1 : 0;
+        lx_advance(lx);
+        sb_fc(line, (char)c);
+        got = 1;
+        if (c == '\n') return 1;
+    }
+}
+
+static void lx_fill_heredocs(Lexer *lx) {
+    for (int i = 0; i < lx->npending; i++) {
+        int id = lx->pending[i];
+        Heredoc *h = &lx->heredocs[id];
+        StrBuf body;
+        sb_init(&body);
+        int done = 0;
+        for (;;) {
+            StrBuf line;
+            sb_init(&line);
+            int got = lx_read_line_raw(lx, &line);
+            if (!got) {
+                lx_error(lx, "here-document delimited by end-of-file", 1);
+                if (line.data) sb_addn(&body, line.data, line.len);
+                sb_free(&line);
+                break;
+            }
+            size_t n = line.len;
+            if (n > 0 && line.data[n - 1] == '\n') n--;
+            size_t start = 0;
+            if (h->strip_tabs) {
+                while (start < n && line.data[start] == '\t') start++;
+            }
+            if (n - start == strlen(h->delim) && memcmp(line.data + start, h->delim, n - start) == 0) {
+                sb_free(&line);
+                done = 1;
+                break;
+            }
+            if (h->strip_tabs) sb_addn(&body, line.data + start, line.len - start);
+            else sb_addn(&body, line.data, line.len);
+            sb_free(&line);
+        }
+        (void)done;
+        h->body = sb_detach(&body);
+        h->filled = 1;
+    }
+    lx->npending = 0;
+}
+
+static int lx_add_heredoc(Lexer *lx, char *delim, int quoted, int strip_tabs) {
+    if (lx->nheredocs >= lx->capheredocs) {
+        int ncap = lx->capheredocs ? lx->capheredocs * 2 : 8;
+        lx->heredocs = (Heredoc *)csh_xrealloc(lx->heredocs, (size_t)ncap * sizeof(Heredoc));
+        lx->capheredocs = ncap;
+    }
+    int id = lx->nheredocs++;
+    lx->heredocs[id].delim = delim;
+    lx->heredocs[id].quoted = quoted;
+    lx->heredocs[id].strip_tabs = strip_tabs;
+    lx->heredocs[id].body = (char *)0;
+    lx->heredocs[id].filled = 0;
+    if (lx->npending < 64) lx->pending[lx->npending++] = id;
+    return id;
+}
+
+static void lx_skip_blanks(Lexer *lx) {
+    for (;;) {
+        int c = lx_peek(lx);
+        if (c == ' ' || c == '\t' || c == '\r') { lx_advance(lx); continue; }
+        if (c == '\\' && lx_peek2(lx) == '\n') {
+            lx_advance(lx);
+            lx_advance(lx);
+            continue;
+        }
+        break;
+    }
+}
+
+static void tok_clear(Token *t) {
+    free(t->text);
+    t->text = (char *)0;
+}
+
+/* Lex the next token. Returns TK_EOF at end of input. */
+static void lx_next(Lexer *lx, Token *t) {
+    memset(t, 0, sizeof(*t));
+    t->io_fd = -1;
+    t->heredoc_id = -1;
+    for (;;) {
+        lx_skip_blanks(lx);
+        int c = lx_peek(lx);
+        if (c < 0) {
+            t->type = TK_EOF;
+            t->line = lx->line;
+            if (lx->npending > 0) lx_fill_heredocs(lx);
+            return;
+        }
+        t->line = lx->line;
+        t->start = lx->src ? lx->src->pos : 0;
+        if (c == '#') {
+            while (lx_peek(lx) >= 0 && lx_peek(lx) != '\n') lx_advance(lx);
+            continue;
+        }
+        if (c == '\n') {
+            lx_advance(lx);
+            t->type = TK_NEWLINE;
+            lx->at_cmd_start = 1;
+            lx->alias_next_ok = 0;
+            if (lx->npending > 0) lx_fill_heredocs(lx);
+            return;
+        }
+        /* operators */
+        int c2 = lx_peek2(lx);
+        TokType tt = TK_EOF;
+        int oplen = 1;
+        if (c == '&') {
+            if (c2 == '&') { tt = TK_AND_IF; oplen = 2; }
+            else if (c2 == '>') {
+                int c3 = lx_raw_peek(lx, 2);
+                if (c3 == '>') { tt = TK_AND_DGREAT; oplen = 3; }
+                else { tt = TK_ANDGREAT; oplen = 2; }
+            } else { tt = TK_AMP; }
+        } else if (c == '|') {
+            if (c2 == '|') { tt = TK_OR_IF; oplen = 2; }
+            else { tt = TK_PIPE; }
+        } else if (c == ';') {
+            if (c2 == ';') { tt = TK_DSEMI; oplen = 2; }
+            else { tt = TK_SEMI; }
+        } else if (c == '(') { tt = TK_LPAREN; }
+        else if (c == ')') { tt = TK_RPAREN; }
+        else if (c == '<') {
+            if (c2 == '<') {
+                int c3 = lx_raw_peek(lx, 2);
+                tt = (c3 == '-') ? TK_DLESSDASH : TK_DLESS;
+                oplen = (c3 == '-') ? 3 : 2;
+            } else if (c2 == '&') { tt = TK_LESSAND; oplen = 2; }
+            else if (c2 == '>') { tt = TK_LESSGREAT; oplen = 2; }
+            else { tt = TK_LESS; }
+        } else if (c == '>') {
+            if (c2 == '>') { tt = TK_DGREAT; oplen = 2; }
+            else if (c2 == '&') { tt = TK_GREATAND; oplen = 2; }
+            else if (c2 == '|') { tt = TK_CLOBBER; oplen = 2; }
+            else { tt = TK_GREAT; }
+        }
+        if (tt != TK_EOF) {
+            for (int i = 0; i < oplen; i++) lx_advance(lx);
+            t->type = tt;
+            t->io_fd = lx->pending_io;
+            lx->pending_io = -1;
+            int is_redirect = (tt == TK_LESS || tt == TK_GREAT || tt == TK_DGREAT ||
+                               tt == TK_LESSGREAT || tt == TK_CLOBBER || tt == TK_LESSAND ||
+                               tt == TK_GREATAND || tt == TK_ANDGREAT || tt == TK_AND_DGREAT);
+            if (is_redirect) {
+                lx->expect_redir_target = 1;
+                lx->saved_cmd_start = lx->at_cmd_start;
+                lx->at_cmd_start = 0;
+                lx->alias_next_ok = 0;
+            } else if (tt == TK_DLESS || tt == TK_DLESSDASH) {
+                lx->alias_next_ok = 0;
+            } else if (tt == TK_SEMI || tt == TK_AMP || tt == TK_AND_IF || tt == TK_OR_IF ||
+                       tt == TK_PIPE || tt == TK_LPAREN || tt == TK_DSEMI) {
+                lx->at_cmd_start = 1;
+                lx->alias_next_ok = 0;
+            } else if (tt == TK_RPAREN) {
+                lx->at_cmd_start = 0;
+                lx->alias_next_ok = 0;
+            }
+            if (tt == TK_DLESS || tt == TK_DLESSDASH) {
+                lx_skip_blanks(lx);
+                StrBuf delim_raw;
+                sb_init(&delim_raw);
+                int before_line = lx->line;
+                int ok = lx_read_word(lx, &delim_raw);
+                if (!ok || delim_raw.len == 0) {
+                    if (!lx->error) lx_error(lx, "syntax error near unexpected token `newline'", 0);
+                    else if (lx->incomplete) { /* keep */ }
+                    t->type = TK_EOF;
+                    sb_free(&delim_raw);
+                    return;
+                }
+                (void)before_line;
+                char *delim = csh_unquote_plain(delim_raw.data, (int *)0);
+                int quoted = 0;
+                csh_unquote_plain(delim_raw.data, &quoted);
+                sb_free(&delim_raw);
+                int id = lx_add_heredoc(lx, delim, quoted, tt == TK_DLESSDASH);
+                t->type = tt;
+                t->heredoc_id = id;
+                t->text = (char *)0;
+            }
+            return;
+        }
+        /* word */
+        StrBuf w;
+        sb_init(&w);
+        if (!lx_read_word(lx, &w)) {
+            sb_free(&w);
+            t->type = TK_EOF;
+            return;
+        }
+        /* IO number? digits immediately followed by < or > */
+        int all_digits = w.len > 0;
+        for (size_t i = 0; i < w.len; i++) {
+            if (!isdigit((unsigned char)w.data[i])) { all_digits = 0; break; }
+        }
+        if (all_digits) {
+            int nc = lx_peek(lx);
+            if (nc == '<' || nc == '>') {
+                lx->pending_io = atoi(w.data);
+                sb_free(&w);
+                continue;
+            }
+        }
+        /* alias expansion at command position */
+        int plain = w.len > 0;
+        for (size_t k = 0; k < w.len; k++) {
+            char c2 = w.data[k];
+            if (c2 == '\'' || c2 == '"' || c2 == '\\' || c2 == '$' || c2 == '`') { plain = 0; break; }
+        }
+        if (lx->expect_redir_target) {
+            lx->expect_redir_target = 0;
+            lx->at_cmd_start = lx->saved_cmd_start;
+            lx->alias_next_ok = 0;
+            t->type = TK_WORD;
+            t->text = sb_detach(&w);
+            return;
+        }
+        if (plain && (lx->at_cmd_start || lx->alias_next_ok)) {
+            Alias *al = (Alias *)0;
+            for (Alias *a = lx->sh->aliases; a; a = a->next) {
+                if (strcmp(a->name, w.data) == 0) { al = a; break; }
+            }
+            if (al && !lx_alias_is_active(lx, al->name)) {
+                char *val = csh_strdup(al->value);
+                lx_push_alias(lx, al->name, val);
+                lx->at_cmd_start = 1;
+                lx->alias_next_ok = 0;
+                free(val);
+                sb_free(&w);
+                continue;
+            }
+        }
+        int keep_cmd = 0;
+        if (lx->at_cmd_start && plain) {
+            const char *ws = w.data;
+            if (strcmp(ws, "if") == 0 || strcmp(ws, "then") == 0 || strcmp(ws, "else") == 0 ||
+                strcmp(ws, "elif") == 0 || strcmp(ws, "do") == 0 || strcmp(ws, "while") == 0 ||
+                strcmp(ws, "until") == 0 || strcmp(ws, "for") == 0 || strcmp(ws, "case") == 0 ||
+                strcmp(ws, "!") == 0 || strcmp(ws, "{") == 0 || strcmp(ws, "in") == 0) {
+                keep_cmd = 1;
+            } else {
+                /* leading assignment keeps command position */
+                const char *p = ws;
+                if (isalpha((unsigned char)*p) || *p == '_') {
+                    p++;
+                    while (isalnum((unsigned char)*p) || *p == '_') p++;
+                    if (*p == '=' || (*p == '+' && p[1] == '=')) keep_cmd = 1;
+                }
+            }
+        } else if (lx->alias_next_ok && plain) {
+            keep_cmd = 0;
+        }
+        lx->at_cmd_start = keep_cmd;
+        lx->alias_next_ok = 0;
+        t->type = TK_WORD;
+        t->text = sb_detach(&w);
+        return;
+    }
+}
+
+#endif

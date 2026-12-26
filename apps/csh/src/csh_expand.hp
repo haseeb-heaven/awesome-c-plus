@@ -1,0 +1,1726 @@
+/* csh_expand.hp: word expansion.
+ *
+ * Implements the POSIX expansion pipeline: brace-free tilde expansion,
+ * parameter expansion (names, specials, ${...} operators), command
+ * substitution $(...) and `...`, arithmetic $((...)), quote removal, field
+ * splitting on IFS and pathname expansion.
+ */
+#ifndef CSH_EXPAND_HP
+#define CSH_EXPAND_HP
+#include "csh_var.hp"
+
+static int exec_node(Shell *sh, Node *n, int in_child);
+static int eval_arith(Shell *sh, const char *expr, long long *out);
+static char *cmd_subst(Shell *sh, const char *cmd);
+static char *param_value_alloc(Shell *sh, const char *name, int *is_set, int *err);
+static size_t raw_skip_dollar_paren(const char *s, size_t i, size_t end);
+static char *expand_substring_plain(Shell *sh, const char *raw, size_t start, size_t end, int in_dq);
+static char *expand_substring_pattern(Shell *sh, const char *raw, size_t start, size_t end);
+
+#define EXP_NOSPLIT 1
+#define EXP_NOGLOB 2
+
+typedef struct {
+    char *data;
+    unsigned char *prot;
+    size_t len;
+    size_t cap;
+    int present;
+} MaskBuf;
+
+typedef struct {
+    MaskBuf *items;
+    int count;
+    int cap;
+} MaskList;
+
+static void mb_init(MaskBuf *b) {
+    b->data = (char *)0;
+    b->prot = (unsigned char *)0;
+    b->len = 0;
+    b->cap = 0;
+    b->present = 0;
+}
+
+static void mb_reserve(MaskBuf *b, size_t need) {
+    if (b->len + need + 1u <= b->cap) return;
+    size_t ncap = b->cap ? b->cap : 32u;
+    while (ncap < b->len + need + 1u) ncap *= 2u;
+    b->data = (char *)csh_xrealloc(b->data, ncap);
+    b->prot = (unsigned char *)csh_xrealloc(b->prot, ncap);
+    b->cap = ncap;
+}
+
+static void mb_addc(MaskBuf *b, char c, int prot) {
+    mb_reserve(b, 1u);
+    b->data[b->len] = c;
+    b->prot[b->len] = (unsigned char)(prot ? 1 : 0);
+    b->len++;
+    b->data[b->len] = '\0';
+    b->present = 1;
+}
+
+static void mb_addn(MaskBuf *b, const char *s, size_t n, int prot) {
+    if (n == 0u) return;
+    mb_reserve(b, n);
+    memcpy(b->data + b->len, s, n);
+    memset(b->prot + b->len, prot ? 1 : 0, n);
+    b->len += n;
+    b->data[b->len] = '\0';
+    b->present = 1;
+}
+
+static void mb_free(MaskBuf *b) {
+    free(b->data);
+    free(b->prot);
+    mb_init(b);
+}
+
+static void ml_init(MaskList *l) {
+    l->items = (MaskBuf *)0;
+    l->count = 0;
+    l->cap = 0;
+}
+
+static MaskBuf *ml_last(MaskList *l) {
+    if (l->count == 0) {
+        l->items = (MaskBuf *)csh_xmalloc(sizeof(MaskBuf));
+        mb_init(&l->items[0]);
+        l->cap = 1;
+        l->count = 1;
+    }
+    return &l->items[l->count - 1];
+}
+
+static void ml_addn(MaskList *l, const char *s, size_t n, int prot) {
+    MaskBuf *b = ml_last(l);
+    mb_addn(b, s, n, prot);
+}
+
+static void ml_addc(MaskList *l, char c, int prot) {
+    MaskBuf *b = ml_last(l);
+    mb_addc(b, c, prot);
+}
+
+static MaskBuf *ml_newfield(MaskList *l) {
+    if (l->count >= l->cap) {
+        int ncap = l->cap ? l->cap * 2 : 4;
+        l->items = (MaskBuf *)csh_xrealloc(l->items, (size_t)ncap * sizeof(MaskBuf));
+        l->cap = ncap;
+    }
+    MaskBuf *b = &l->items[l->count++];
+    mb_init(b);
+    return b;
+}
+
+static void ml_free(MaskList *l) {
+    for (int i = 0; i < l->count; i++) mb_free(&l->items[i]);
+    free(l->items);
+    l->items = (MaskBuf *)0;
+    l->count = 0;
+    l->cap = 0;
+}
+
+/* ---- raw scanning helpers ---- */
+static size_t raw_skip_squote(const char *s, size_t i, size_t end) {
+    i++;
+    while (i < end && s[i] != '\'') i++;
+    if (i < end) i++;
+    return i;
+}
+
+static size_t raw_skip_backtick(const char *s, size_t i, size_t end) {
+    i++;
+    while (i < end) {
+        if (s[i] == '\\' && i + 1 < end) { i += 2; continue; }
+        if (s[i] == '`') return i + 1;
+        i++;
+    }
+    return end;
+}
+
+static size_t raw_skip_dollar_paren(const char *s, size_t i, size_t end);
+static size_t raw_skip_dquote(const char *s, size_t i, size_t end);
+
+static size_t raw_skip_dquote_inner(const char *s, size_t i, size_t end) {
+    while (i < end) {
+        char c = s[i];
+        if (c == '\\' && i + 1 < end) { i += 2; continue; }
+        if (c == '"') return i + 1;
+        if (c == '$' && i + 1 < end && s[i + 1] == '(') { i = raw_skip_dollar_paren(s, i, end); continue; }
+        if (c == '`') { i = raw_skip_backtick(s, i, end); continue; }
+        i++;
+    }
+    return end;
+}
+
+static size_t raw_skip_dquote(const char *s, size_t i, size_t end) {
+    return raw_skip_dquote_inner(s, i, end);
+}
+
+static size_t raw_skip_dollar_paren(const char *s, size_t i, size_t end) {
+    /* i at '$', s[i+1] == '(' */
+    size_t j = i + 2;
+    if (j < end && s[j] == '(') {
+        /* arithmetic: find "))" with paren depth */
+        j++;
+        int depth = 1;
+        while (j < end) {
+            char c = s[j];
+            if (c == '\\' && j + 1 < end) { j += 2; continue; }
+            if (c == '\'') { j = raw_skip_squote(s, j, end); continue; }
+            if (c == '(') { depth++; j++; continue; }
+            if (c == ')') {
+                depth--;
+                j++;
+                if (depth == 0 && j < end && s[j] == ')') return j + 1;
+                continue;
+            }
+            j++;
+        }
+        return end;
+    }
+    int depth = 1;
+    while (j < end) {
+        char c = s[j];
+        if (c == '\\' && j + 1 < end) { j += 2; continue; }
+        if (c == '\'') { j = raw_skip_squote(s, j, end); continue; }
+        if (c == '"') { j = raw_skip_dquote_inner(s, j, end); continue; }
+        if (c == '`') { j = raw_skip_backtick(s, j, end); continue; }
+        if (c == '$' && j + 1 < end && s[j + 1] == '(') { j = raw_skip_dollar_paren(s, j, end); continue; }
+        if (c == '(') { depth++; j++; continue; }
+        if (c == ')') {
+            depth--;
+            j++;
+            if (depth == 0) return j;
+            continue;
+        }
+        j++;
+    }
+    return end;
+}
+
+static size_t find_dquote_end(const char *s, size_t open, size_t end) {
+    return raw_skip_dquote_inner(s, open + 1, end) - 1;
+}
+static size_t find_dollar_paren_close(const char *s, size_t i, size_t end) {
+    return raw_skip_dollar_paren(s, i, end) - 1;
+}
+static size_t find_brace_end(const char *s, size_t open, size_t end) {
+    size_t j = open + 1;
+    int depth = 1;
+    while (j < end) {
+        char c = s[j];
+        if (c == '\\' && j + 1 < end) { j += 2; continue; }
+        if (c == '\'') { j = raw_skip_squote(s, j, end); continue; }
+        if (c == '"') { j = raw_skip_dquote_inner(s, j, end); continue; }
+        if (c == '`') { j = raw_skip_backtick(s, j, end); continue; }
+        if (c == '$' && j + 1 < end && s[j + 1] == '(') { j = raw_skip_dollar_paren(s, j, end); continue; }
+        if (c == '$' && j + 1 < end && s[j + 1] == '{') { depth++; j += 2; continue; }
+        if (c == '}') {
+            depth--;
+            if (depth == 0) return j;
+            j++;
+            continue;
+        }
+        j++;
+    }
+    return end;
+}
+
+/* ---- arithmetic evaluator ---- */
+typedef struct {
+    Shell *sh;
+    const char *s;
+    size_t pos;
+    int err;
+    char emsg[128];
+} Arith;
+
+static long long arith_assign(Arith *a, int *ok);
+
+static void ar_ws(Arith *a) {
+    while (a->s[a->pos] == ' ' || a->s[a->pos] == '\t' || a->s[a->pos] == '\n') a->pos++;
+}
+
+static void ar_fail(Arith *a, const char *msg) {
+    if (!a->err) {
+        a->err = 1;
+        snprintf(a->emsg, sizeof(a->emsg), "%s", msg);
+    }
+}
+
+static long long ar_primary(Arith *a, int *ok) {
+    ar_ws(a);
+    char c = a->s[a->pos];
+    if (c == '(') {
+        a->pos++;
+        long long v = arith_assign(a, ok);
+        ar_ws(a);
+        if (a->s[a->pos] == ')') a->pos++;
+        else ar_fail(a, "missing `)'");
+        return v;
+    }
+    if (c == '$' && a->s[a->pos + 1] == '(' && a->s[a->pos + 2] == '(') {
+        /* nested $(( )) */
+        size_t start = a->pos;
+        size_t close = raw_skip_dollar_paren(a->s, start, strlen(a->s));
+        char *inner = csh_strndup(a->s + start + 3, close - (start + 3) - 2);
+        long long v = 0;
+        if (!eval_arith(a->sh, inner, &v)) ar_fail(a, "bad arithmetic");
+        free(inner);
+        a->pos = close;
+        return v;
+    }
+    if (c == '$' && a->s[a->pos + 1] == '(') {
+        /* command substitution inside arithmetic */
+        size_t start = a->pos;
+        size_t close = raw_skip_dollar_paren(a->s, start, strlen(a->s));
+        if (close <= start + 3) { ar_fail(a, "bad command substitution"); *ok = 0; return 0; }
+        char *cmd = csh_strndup(a->s + start + 2, (close - 1) - (start + 2));
+        char *res = cmd_subst(a->sh, cmd);
+        free(cmd);
+        long long v = res[0] ? strtoll(res, (char **)0, 0) : 0;
+        free(res);
+        a->pos = close;
+        return v;
+    }
+    if (c == '$') {
+        /* $name / $1 / $? inside arithmetic */
+        size_t j = a->pos + 1;
+        char nm[64];
+        size_t nl = 0;
+        if (isdigit((unsigned char)a->s[j]) || a->s[j] == '?' || a->s[j] == '#') {
+            nm[nl++] = a->s[j++];
+        } else {
+            while (nl + 1 < 64 && (isalnum((unsigned char)a->s[j]) || a->s[j] == '_')) nm[nl++] = a->s[j++];
+        }
+        nm[nl] = '\0';
+        if (nl > 0) {
+            int is_set = 0;
+            int e2 = 0;
+            char *val = param_value_alloc(a->sh, nm, &is_set, &e2);
+            long long v = val[0] ? strtoll(val, (char **)0, 0) : 0;
+            free(val);
+            a->pos = j;
+            return v;
+        }
+    }
+    if (isdigit((unsigned char)c)) {
+        char *endp = (char *)0;
+        errno = 0;
+        long long v = strtoll(a->s + a->pos, &endp, 0);
+        if (endp == a->s + a->pos) { ar_fail(a, "bad number"); *ok = 0; return 0; }
+        a->pos = (size_t)(endp - a->s);
+        return v;
+    }
+    if (isalpha((unsigned char)c) || c == '_') {
+        size_t st = a->pos;
+        while (isalnum((unsigned char)a->s[a->pos]) || a->s[a->pos] == '_') a->pos++;
+        char *name = csh_strndup(a->s + st, a->pos - st);
+        const char *val = var_get(a->sh, name);
+        free(name);
+        if (!val || !val[0]) return 0;
+        char *endp = (char *)0;
+        long long v = strtoll(val, &endp, 0);
+        return v;
+    }
+    ar_fail(a, "syntax error in arithmetic expression");
+    *ok = 0;
+    return 0;
+}
+
+static long long arith_unary(Arith *a, int *ok);
+
+static long long arith_postfix(Arith *a, int *ok) {
+    ar_ws(a);
+    /* prefix ++ / -- */
+    if ((a->s[a->pos] == '+' && a->s[a->pos + 1] == '+') ||
+        (a->s[a->pos] == '-' && a->s[a->pos + 1] == '-')) {
+        int delta = a->s[a->pos] == '+' ? 1 : -1;
+        a->pos += 2;
+        ar_ws(a);
+        size_t st = a->pos;
+        if (!(isalpha((unsigned char)a->s[a->pos]) || a->s[a->pos] == '_')) {
+            ar_fail(a, "bad operand for ++/--");
+            *ok = 0;
+            return 0;
+        }
+        while (isalnum((unsigned char)a->s[a->pos]) || a->s[a->pos] == '_') a->pos++;
+        char *name = csh_strndup(a->s + st, a->pos - st);
+        const char *cur = var_get(a->sh, name);
+        long long v = cur ? strtoll(cur, (char **)0, 0) : 0;
+        v += delta;
+        char buf[32];
+        snprintf(buf, sizeof(buf), "%lld", v);
+        var_set(a->sh, name, buf);
+        free(name);
+        return v;
+    }
+    long long v = ar_primary(a, ok);
+    ar_ws(a);
+    if ((a->s[a->pos] == '+' && a->s[a->pos + 1] == '+') ||
+        (a->s[a->pos] == '-' && a->s[a->pos + 1] == '-')) {
+        /* postfix on a plain identifier: re-derive the name by rewinding is hard;
+         * recompute: locate identifier before a->pos */
+        size_t p = a->pos;
+        while (p > 0 && (isalnum((unsigned char)a->s[p - 1]) || a->s[p - 1] == '_')) p--;
+        int delta = a->s[a->pos] == '+' ? 1 : -1;
+        a->pos += 2;
+        char *name = csh_strndup(a->s + p, a->pos - 2 - p);
+        if (name[0] && (isalpha((unsigned char)name[0]) || name[0] == '_')) {
+            long long nv = v + delta;
+            char buf[32];
+            snprintf(buf, sizeof(buf), "%lld", nv);
+            var_set(a->sh, name, buf);
+            free(name);
+            return v;
+        }
+        free(name);
+        ar_fail(a, "bad operand for ++/--");
+    }
+    return v;
+}
+
+static long long arith_unary(Arith *a, int *ok) {
+    ar_ws(a);
+    char c = a->s[a->pos];
+    if ((c == '+' && a->s[a->pos + 1] == '+') || (c == '-' && a->s[a->pos + 1] == '-')) {
+        return arith_postfix(a, ok);
+    }
+    if (c == '+' ) { a->pos++; return arith_unary(a, ok); }
+    if (c == '-') { a->pos++; return -arith_unary(a, ok); }
+    if (c == '~') { a->pos++; return ~arith_unary(a, ok); }
+    if (c == '!') { a->pos++; return !arith_unary(a, ok); }
+    return arith_postfix(a, ok);
+}
+
+static long long arith_mul(Arith *a, int *ok) {
+    long long v = arith_unary(a, ok);
+    for (;;) {
+        ar_ws(a);
+        char c = a->s[a->pos];
+        if (c == '*') { a->pos++; long long r = arith_unary(a, ok); v = v * r; }
+        else if (c == '/') {
+            a->pos++;
+            long long r = arith_unary(a, ok);
+            if (r == 0) { ar_fail(a, "division by zero"); *ok = 0; return 0; }
+            v = v / r;
+        } else if (c == '%') {
+            a->pos++;
+            long long r = arith_unary(a, ok);
+            if (r == 0) { ar_fail(a, "division by zero"); *ok = 0; return 0; }
+            v = v % r;
+        } else break;
+        if (!*ok) return 0;
+    }
+    return v;
+}
+
+static long long arith_add(Arith *a, int *ok) {
+    long long v = arith_mul(a, ok);
+    for (;;) {
+        ar_ws(a);
+        char c = a->s[a->pos];
+        if (c == '+') { a->pos++; long long r = arith_mul(a, ok); v = v + r; }
+        else if (c == '-') { a->pos++; long long r = arith_mul(a, ok); v = v - r; }
+        else break;
+        if (!*ok) return 0;
+    }
+    return v;
+}
+
+static long long arith_shift(Arith *a, int *ok) {
+    long long v = arith_add(a, ok);
+    for (;;) {
+        ar_ws(a);
+        if (a->s[a->pos] == '<' && a->s[a->pos + 1] == '<') { a->pos += 2; long long r = arith_add(a, ok); v = v << r; }
+        else if (a->s[a->pos] == '>' && a->s[a->pos + 1] == '>') { a->pos += 2; long long r = arith_add(a, ok); v = v >> r; }
+        else break;
+        if (!*ok) return 0;
+    }
+    return v;
+}
+
+static long long arith_rel(Arith *a, int *ok) {
+    long long v = arith_shift(a, ok);
+    for (;;) {
+        ar_ws(a);
+        char c = a->s[a->pos];
+        if (c == '<' && a->s[a->pos + 1] == '=') { a->pos += 2; v = v <= arith_shift(a, ok); }
+        else if (c == '>' && a->s[a->pos + 1] == '=') { a->pos += 2; v = v >= arith_shift(a, ok); }
+        else if (c == '<' && a->s[a->pos + 1] != '<') { a->pos++; v = v < arith_shift(a, ok); }
+        else if (c == '>' && a->s[a->pos + 1] != '>') { a->pos++; v = v > arith_shift(a, ok); }
+        else break;
+        if (!*ok) return 0;
+    }
+    return v;
+}
+
+static long long arith_eq(Arith *a, int *ok) {
+    long long v = arith_rel(a, ok);
+    for (;;) {
+        ar_ws(a);
+        if (a->s[a->pos] == '=' && a->s[a->pos + 1] == '=') { a->pos += 2; v = (v == arith_rel(a, ok)); }
+        else if (a->s[a->pos] == '!' && a->s[a->pos + 1] == '=') { a->pos += 2; v = (v != arith_rel(a, ok)); }
+        else break;
+        if (!*ok) return 0;
+    }
+    return v;
+}
+
+static long long arith_band(Arith *a, int *ok) {
+    long long v = arith_eq(a, ok);
+    for (;;) {
+        ar_ws(a);
+        if (a->s[a->pos] == '&' && a->s[a->pos + 1] != '&') { a->pos++; v = v & arith_eq(a, ok); }
+        else break;
+    }
+    return v;
+}
+
+static long long arith_bxor(Arith *a, int *ok) {
+    long long v = arith_band(a, ok);
+    for (;;) {
+        ar_ws(a);
+        if (a->s[a->pos] == '^') { a->pos++; v = v ^ arith_band(a, ok); }
+        else break;
+    }
+    return v;
+}
+
+static long long arith_bor(Arith *a, int *ok) {
+    long long v = arith_bxor(a, ok);
+    for (;;) {
+        ar_ws(a);
+        if (a->s[a->pos] == '|' && a->s[a->pos + 1] != '|') { a->pos++; v = v | arith_bxor(a, ok); }
+        else break;
+    }
+    return v;
+}
+
+static long long arith_land(Arith *a, int *ok) {
+    long long v = arith_bor(a, ok);
+    for (;;) {
+        ar_ws(a);
+        if (a->s[a->pos] == '&' && a->s[a->pos + 1] == '&') {
+            a->pos += 2;
+            long long r = arith_bor(a, ok);
+            v = (v != 0 && r != 0);
+        } else break;
+    }
+    return v;
+}
+
+static long long arith_lor(Arith *a, int *ok) {
+    long long v = arith_land(a, ok);
+    for (;;) {
+        ar_ws(a);
+        if (a->s[a->pos] == '|' && a->s[a->pos + 1] == '|') {
+            a->pos += 2;
+            long long r = arith_land(a, ok);
+            v = (v != 0 || r != 0);
+        } else break;
+    }
+    return v;
+}
+
+static long long arith_ternary(Arith *a, int *ok) {
+    long long c = arith_lor(a, ok);
+    ar_ws(a);
+    if (a->s[a->pos] == '?') {
+        a->pos++;
+        long long t = arith_assign(a, ok);
+        ar_ws(a);
+        if (a->s[a->pos] == ':') a->pos++;
+        else ar_fail(a, "missing `:' in ternary");
+        long long f = arith_ternary(a, ok);
+        return c ? t : f;
+    }
+    return c;
+}
+
+static size_t ar_ident_at(Arith *a, char **out) {
+    ar_ws(a);
+    size_t st = a->pos;
+    if (!(isalpha((unsigned char)a->s[a->pos]) || a->s[a->pos] == '_')) return 0;
+    while (isalnum((unsigned char)a->s[a->pos]) || a->s[a->pos] == '_') a->pos++;
+    *out = csh_strndup(a->s + st, a->pos - st);
+    return 1;
+}
+
+static long long arith_assign(Arith *a, int *ok) {
+    ar_ws(a);
+    size_t save = a->pos;
+    char *name = (char *)0;
+    if (ar_ident_at(a, &name)) {
+        ar_ws(a);
+        int op = 0; /* 1= 2+= 3-= 4*= 5/= 6%= 7<<= 8>>= 9&= 10^= 11|= */
+        char c = a->s[a->pos];
+        char c2 = a->s[a->pos + 1];
+        size_t adv = 0;
+        if (c == '=' && c2 != '=') { op = 1; adv = 1; }
+        else if (c == '+' && c2 == '=') { op = 2; adv = 2; }
+        else if (c == '-' && c2 == '=') { op = 3; adv = 2; }
+        else if (c == '*' && c2 == '=') { op = 4; adv = 2; }
+        else if (c == '/' && c2 == '=') { op = 5; adv = 2; }
+        else if (c == '%' && c2 == '=') { op = 6; adv = 2; }
+        else if (c == '<' && c2 == '<' && a->s[a->pos + 2] == '=') { op = 7; adv = 3; }
+        else if (c == '>' && c2 == '>' && a->s[a->pos + 2] == '=') { op = 8; adv = 3; }
+        else if (c == '&' && c2 == '=') { op = 9; adv = 2; }
+        else if (c == '^' && c2 == '=') { op = 10; adv = 2; }
+        else if (c == '|' && c2 == '=') { op = 11; adv = 2; }
+        if (op) {
+            a->pos += adv;
+            long long rhs = arith_assign(a, ok);
+            long long v = rhs;
+            if (op != 1) {
+                const char *cur = var_get(a->sh, name);
+                long long old = cur ? strtoll(cur, (char **)0, 0) : 0;
+                if (op == 2) v = old + rhs;
+                else if (op == 3) v = old - rhs;
+                else if (op == 4) v = old * rhs;
+                else if (op == 5) { if (rhs == 0) { ar_fail(a, "division by zero"); *ok = 0; } else v = old / rhs; }
+                else if (op == 6) { if (rhs == 0) { ar_fail(a, "division by zero"); *ok = 0; } else v = old % rhs; }
+                else if (op == 7) v = old << rhs;
+                else if (op == 8) v = old >> rhs;
+                else if (op == 9) v = old & rhs;
+                else if (op == 10) v = old ^ rhs;
+                else if (op == 11) v = old | rhs;
+            }
+            char buf[32];
+            snprintf(buf, sizeof(buf), "%lld", v);
+            var_set(a->sh, name, buf);
+            free(name);
+            return v;
+        }
+        free(name);
+    }
+    a->pos = save;
+    return arith_ternary(a, ok);
+}
+
+static int eval_arith(Shell *sh, const char *expr, long long *out) {
+    Arith a;
+    a.sh = sh;
+    a.s = expr;
+    a.pos = 0;
+    a.err = 0;
+    a.emsg[0] = '\0';
+    int ok = 1;
+    long long v = arith_assign(&a, &ok);
+    ar_ws(&a);
+    if (a.err || !ok) {
+        csh_err_msg("arithmetic: %s", a.emsg[0] ? a.emsg : "syntax error");
+        return 0;
+    }
+    if (a.s[a.pos] != '\0') {
+        csh_err_msg("arithmetic: syntax error near `%s'", a.s + a.pos);
+        return 0;
+    }
+    *out = v;
+    return 1;
+}
+
+/* ---- command substitution ---- */
+static int csh_run_text(Shell *sh, const char *text, int is_subshell);
+
+static char *cmd_subst(Shell *sh, const char *cmd) {
+    int fds[2];
+    if (pipe(fds) != 0) {
+        csh_err_msg("pipe: %s", strerror(errno));
+        return csh_strdup("");
+    }
+    fflush(stdout);
+    fflush(stderr);
+    pid_t pid = fork();
+    if (pid < 0) {
+        csh_err_msg("fork: %s", strerror(errno));
+        close(fds[0]);
+        close(fds[1]);
+        return csh_strdup("");
+    }
+    if (pid == 0) {
+        close(fds[0]);
+        dup2(fds[1], 1);
+        close(fds[1]);
+        signal(SIGINT, SIG_DFL);
+        signal(SIGQUIT, SIG_DFL);
+        signal(SIGPIPE, SIG_DFL);
+        sh->interactive = 0;
+        sh->job_control = 0;
+        sh->in_subshell = 1;
+        sh->cmd_subst_depth++;
+        int st = csh_run_text(sh, cmd, 1);
+        fflush(stdout);
+        _exit(st & 0xff);
+    }
+    close(fds[1]);
+    StrBuf b;
+    sb_init(&b);
+    char tmp[4096];
+    for (;;) {
+        ssize_t n = read(fds[0], tmp, sizeof(tmp));
+        if (n > 0) sb_addn(&b, tmp, (size_t)n);
+        else if (n < 0 && errno == EINTR) continue;
+        else break;
+    }
+    close(fds[0]);
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) { }
+    while (b.len > 0u && b.data[b.len - 1] == '\n') b.len--;
+    if (b.data) b.data[b.len] = '\0';
+    return sb_detach(&b);
+}
+
+/* ---- expansion core ---- */
+static void expand_dollar(Shell *sh, const char *raw, size_t end, size_t *ip, int in_dq,
+                          int in_heredoc, MaskList *out, int *err);
+
+static int is_ifs_char(const char *ifs, char c) {
+    for (const char *p = ifs; p && *p; p++) if (*p == c) return 1;
+    return 0;
+}
+
+static int is_ifs_ws(const char *ifs, char c) {
+    if (c != ' ' && c != '\t' && c != '\n') return 0;
+    return is_ifs_char(ifs, c);
+}
+
+static const char *ifs_value(Shell *sh) {
+    const char *ifs = var_get(sh, "IFS");
+    if (!ifs) return " \t\n";
+    return ifs;
+}
+
+/* Append the value of a parameter (unprotected/protected per flags). */
+static void ml_add_value(Shell *sh, MaskList *out, const char *val, int prot, int *err, int nounset_flag, const char *name) {
+    if (nounset_flag && sh->opt_nounset) {
+        csh_err_msg("%s: unbound variable", name);
+        *err = 1;
+        return;
+    }
+    ml_addn(out, val ? val : "", val ? strlen(val) : 0u, prot);
+}
+
+static void expand_tilde(Shell *sh, const char *raw, size_t end, size_t *ip, MaskList *out) {
+    /* *ip at '~', only called at word start / after '=' or ':' */
+    size_t j = *ip + 1;
+    while (j < end && raw[j] != '/' && raw[j] != ':' && raw[j] != '"' && raw[j] != '\'') j++;
+    char *user = csh_strndup(raw + *ip + 1, j - (*ip + 1));
+    char *home = (char *)0;
+    if (user[0] == '\0') {
+        const char *h = var_get(sh, "HOME");
+        if (h) home = csh_strdup(h);
+    } else {
+        struct passwd *pw = getpwnam(user);
+        if (pw && pw->pw_dir) home = csh_strdup(pw->pw_dir);
+    }
+    free(user);
+    if (home) {
+        ml_addn(out, home, strlen(home), 1);
+        *ip = j;
+        free(home);
+    } else {
+        ml_addc(out, '~', 1);
+        (*ip)++;
+    }
+}
+
+static char *expand_substring_pattern(Shell *sh, const char *raw, size_t start, size_t end);
+
+static char *param_value_alloc(Shell *sh, const char *name, int *is_set, int *err) {
+    *is_set = 0;
+    if (strcmp(name, "?") == 0) { *is_set = 1; return csh_asprintf("%d", sh->last_status); }
+    if (strcmp(name, "$") == 0) { *is_set = 1; return csh_asprintf("%d", (int)sh->shell_pid); }
+    if (strcmp(name, "!") == 0) { *is_set = sh->last_bg_pid > 0; return *is_set ? csh_asprintf("%d", (int)sh->last_bg_pid) : csh_strdup(""); }
+    if (strcmp(name, "#") == 0) { *is_set = 1; return csh_asprintf("%d", sh->npos); }
+    if (strcmp(name, "-") == 0) { *is_set = 1; return opt_flags_string(sh); }
+    if (strcmp(name, "0") == 0) { *is_set = 1; return csh_strdup(sh->argv0); }
+    if (isdigit((unsigned char)name[0]) && name[1] == '\0') {
+        int idx = name[0] - '0';
+        if (idx >= 1 && idx <= sh->npos) { *is_set = 1; return csh_strdup(sh->pos_args[idx - 1]); }
+        return csh_strdup("");
+    }
+    const char *v = var_get(sh, name);
+    if (v) { *is_set = 1; return csh_strdup(v); }
+    (void)err;
+    return csh_strdup("");
+}
+
+static char *escape_pattern_from_raw(MaskBuf *b) {
+    StrBuf sb;
+    sb_init(&sb);
+    for (size_t i = 0; i < b->len; i++) {
+        char c = b->data[i];
+        if (b->prot[i] && (c == '*' || c == '?' || c == '[' || c == ']' || c == '\\')) {
+            sb_fc(&sb, '\\');
+        }
+        sb_fc(&sb, c);
+    }
+    return sb_detach(&sb);
+}
+
+static void expand_dollar_braced(Shell *sh, const char *raw, size_t end, size_t *ip, int in_dq,
+                                 int in_heredoc, MaskList *out, int *err) {
+    size_t i = *ip; /* at '$' */
+    (void)in_heredoc;
+    size_t close = find_brace_end(raw, i + 1, end);
+    if (close >= end) {
+        csh_err_msg("syntax error: missing `}'");
+        *err = 1;
+        *ip = end;
+        return;
+    }
+    size_t j = i + 2;
+    int length_mode = 0;
+    if (j < close && raw[j] == '#' && j + 1 < close && raw[j + 1] != '}') {
+        /* ${#x} vs ${#} */
+        char nx = raw[j + 1];
+        if (nx != ':' && nx != '-' && nx != '=' && nx != '?' && nx != '+' && nx != '%') {
+            length_mode = 1;
+            j++;
+        }
+    }
+    char name[256];
+    size_t nl = 0;
+    if (j < close && (raw[j] == '?' || raw[j] == '$' || raw[j] == '#' || raw[j] == '!' ||
+                      raw[j] == '*' || raw[j] == '@' || raw[j] == '-' || isdigit((unsigned char)raw[j]))) {
+        name[nl++] = raw[j++];
+    } else {
+        while (j < close && nl + 1 < 256 &&
+               (isalnum((unsigned char)raw[j]) || raw[j] == '_')) {
+            name[nl++] = raw[j++];
+        }
+    }
+    name[nl] = '\0';
+    if (nl == 0) {
+        csh_err_msg("syntax error: bad substitution");
+        *err = 1;
+        *ip = close + 1;
+        return;
+    }
+    /* operator? */
+    char op1 = (j < close) ? raw[j] : '\0';
+    char op2 = (j + 1 < close) ? raw[j + 1] : '\0';
+    int colon = 0;
+    char op = '\0';
+    int oplen = 0;
+    if (op1 == ':' && (op2 == '-' || op2 == '=' || op2 == '?' || op2 == '+')) {
+        colon = 1;
+        op = op2;
+        oplen = 2;
+    } else if (op1 == '-' || op1 == '=' || op1 == '?' || op1 == '+') {
+        op = op1;
+        oplen = 1;
+    } else if (op1 == '#' && op2 == '#') {
+        op = '#'; oplen = 2; /* longest prefix */
+    } else if (op1 == '#') {
+        op = '#'; oplen = 1;
+    } else if (op1 == '%' && op2 == '%') {
+        op = '%'; oplen = 2; /* longest suffix marker: handled below */
+    } else if (op1 == '%') {
+        op = '%'; oplen = 1;
+    } else if (op1 != '\0' && !(op1 == '}' )) {
+        csh_err_msg("syntax error: bad substitution in ${%s}", name);
+        *err = 1;
+        *ip = close + 1;
+        return;
+    }
+    int is_long = (oplen == 2 && (op == '#' || op == '%'));
+
+    int is_set = 0;
+    int is_special_at = (strcmp(name, "@") == 0);
+    int is_special_star = (strcmp(name, "*") == 0);
+
+    if (op == '\0' || length_mode) {
+        if (is_special_at || is_special_star) {
+            /* join with first IFS char (or space) */
+            const char *ifs = ifs_value(sh);
+            char sep = ifs[0] ? ifs[0] : ' ';
+            StrBuf jb;
+            sb_init(&jb);
+            if (strcmp(name, "*") == 0) {
+                for (int k = 0; k < sh->npos; k++) {
+                    if (k) sb_fc(&jb, sep);
+                    sb_add(&jb, sh->pos_args[k]);
+                }
+            } else if (in_dq) {
+                /* "$@" handled by caller via word expansion; here "${@}" joins by space */
+                for (int k = 0; k < sh->npos; k++) {
+                    if (k) sb_fc(&jb, ' ');
+                    sb_add(&jb, sh->pos_args[k]);
+                }
+            } else {
+                for (int k = 0; k < sh->npos; k++) {
+                    if (k) sb_fc(&jb, sep);
+                    sb_add(&jb, sh->pos_args[k]);
+                }
+            }
+            char *joined = sb_detach(&jb);
+            if (length_mode) {
+                char lb[32];
+                snprintf(lb, sizeof(lb), "%d", (int)strlen(joined));
+                ml_addn(out, lb, strlen(lb), 1);
+            } else {
+                ml_addn(out, joined, strlen(joined), in_dq ? 1 : 0);
+            }
+            free(joined);
+            *ip = close + 1;
+            return;
+        }
+        char *val = param_value_alloc(sh, name, &is_set, err);
+        if (length_mode) {
+            char lb[32];
+            snprintf(lb, sizeof(lb), "%d", (int)strlen(val));
+            ml_addn(out, lb, strlen(lb), 1);
+            free(val);
+            *ip = close + 1;
+            return;
+        }
+        if (!is_set && sh->opt_nounset) {
+            csh_err_msg("%s: unbound variable", name);
+            *err = 1;
+            free(val);
+            *ip = close + 1;
+            return;
+        }
+        ml_addn(out, val, strlen(val), in_dq ? 1 : 0);
+        free(val);
+        *ip = close + 1;
+        return;
+    }
+
+    /* operator forms */
+    size_t wstart = j + oplen;
+    size_t wend = close;
+    char *val = param_value_alloc(sh, name, &is_set, err);
+    int empty_or_unset = (!is_set) || (colon && val[0] == '\0');
+
+    if (op == '-' || op == '=' || op == '?' || op == '+') {
+        if (op == '-') {
+            if (empty_or_unset) {
+                char *exp = expand_substring_plain(sh, raw, wstart, wend, in_dq);
+                ml_addn(out, exp, strlen(exp), in_dq ? 1 : 0);
+                free(exp);
+            } else {
+                ml_addn(out, val, strlen(val), in_dq ? 1 : 0);
+            }
+        } else if (op == '=') {
+            if (empty_or_unset) {
+                char *exp = expand_substring_plain(sh, raw, wstart, wend, in_dq);
+                if (is_valid_name(name, strlen(name))) {
+                    var_set(sh, name, exp);
+                } else {
+                    csh_err_msg("%s: cannot assign in this way", name);
+                    *err = 1;
+                }
+                ml_addn(out, exp, strlen(exp), in_dq ? 1 : 0);
+                free(exp);
+            } else {
+                ml_addn(out, val, strlen(val), in_dq ? 1 : 0);
+            }
+        } else if (op == '?') {
+            if (empty_or_unset) {
+                char *exp = expand_substring_plain(sh, raw, wstart, wend, in_dq);
+                if (exp[0]) csh_err_msg("%s: %s", name, exp);
+                else csh_err_msg("%s: parameter null or not set", name);
+                free(exp);
+                *err = 1;
+            } else {
+                ml_addn(out, val, strlen(val), in_dq ? 1 : 0);
+            }
+        } else { /* '+' */
+            if (!empty_or_unset) {
+                char *exp = expand_substring_plain(sh, raw, wstart, wend, in_dq);
+                ml_addn(out, exp, strlen(exp), in_dq ? 1 : 0);
+                free(exp);
+            }
+        }
+    } else if (op == '#' || op == '%') {
+        char *pat = expand_substring_pattern(sh, raw, wstart, wend);
+        size_t vlen = strlen(val);
+        const char *res = val;
+        if (op == '#') {
+            /* remove prefix: shortest for '#', longest for '##' */
+            if (!is_long) {
+                for (size_t k = 0; k <= vlen; k++) {
+                    char *pre = csh_strndup(val, k);
+                    if (fnmatch(pat, pre, 0) == 0) { res = val + k; free(pre); break; }
+                    free(pre);
+                }
+            } else {
+                for (size_t k = vlen + 1; k > 0; k--) {
+                    size_t kk = k - 1;
+                    char *pre = csh_strndup(val, kk);
+                    if (fnmatch(pat, pre, 0) == 0) { res = val + kk; free(pre); break; }
+                    free(pre);
+                }
+            }
+        } else {
+            /* remove suffix: shortest for '%', longest for '%%' */
+            if (!is_long) {
+                for (size_t k = 0; k <= vlen; k++) {
+                    if (fnmatch(pat, val + vlen - k, 0) == 0) { res = val; /* length = vlen-k */ 
+                        char *outv = csh_strndup(val, vlen - k);
+                        ml_addn(out, outv, strlen(outv), in_dq ? 1 : 0);
+                        free(outv);
+                        free(pat);
+                        free(val);
+                        *ip = close + 1;
+                        return;
+                    }
+                }
+                res = val;
+            } else {
+                for (size_t k = vlen + 1; k > 0; k--) {
+                    size_t kk = k - 1;
+                    if (fnmatch(pat, val + vlen - kk, 0) == 0) {
+                        char *outv = csh_strndup(val, vlen - kk);
+                        ml_addn(out, outv, strlen(outv), in_dq ? 1 : 0);
+                        free(outv);
+                        free(pat);
+                        free(val);
+                        *ip = close + 1;
+                        return;
+                    }
+                }
+                res = val;
+            }
+        }
+        if (op == '#') {
+            ml_addn(out, res, strlen(res), in_dq ? 1 : 0);
+        }
+        free(pat);
+    }
+    free(val);
+    *ip = close + 1;
+}
+
+static void expand_dollar(Shell *sh, const char *raw, size_t end, size_t *ip, int in_dq,
+                          int in_heredoc, MaskList *out, int *err) {
+    size_t i = *ip;
+    if (*err) { *ip = end; return; }
+    if (i + 1 >= end) {
+        ml_addc(out, '$', 1);
+        *ip = i + 1;
+        return;
+    }
+    char c = raw[i + 1];
+    if (c == '(') {
+        if (i + 2 < end && raw[i + 2] == '(') {
+            size_t close = raw_skip_dollar_paren(raw, i, end);
+            if (close > end || close < i + 5) {
+                csh_err_msg("syntax error: missing `))'");
+                *err = 1;
+                *ip = end;
+                return;
+            }
+            size_t es = i + 3;
+            size_t ee = close - 2;
+            char *expr = csh_strndup(raw + es, ee - es);
+            long long val = 0;
+            if (!eval_arith(sh, expr, &val)) {
+                free(expr);
+                *err = 1;
+                *ip = close;
+                return;
+            }
+            free(expr);
+            char buf[32];
+            snprintf(buf, sizeof(buf), "%lld", val);
+            ml_addn(out, buf, strlen(buf), (in_dq || in_heredoc) ? 1 : 0);
+            *ip = close;
+            return;
+        }
+        size_t close = raw_skip_dollar_paren(raw, i, end);
+        if (close > end || close <= i + 2) {
+            csh_err_msg("syntax error: missing `)'");
+            *err = 1;
+            *ip = end;
+            return;
+        }
+        char *cmd = csh_strndup(raw + i + 2, (close - 1) - (i + 2));
+        char *res = cmd_subst(sh, cmd);
+        free(cmd);
+        ml_addn(out, res, strlen(res), (in_dq || in_heredoc) ? 1 : 0);
+        free(res);
+        *ip = close;
+        return;
+    }
+    if (c == '{') {
+        expand_dollar_braced(sh, raw, end, ip, in_dq, in_heredoc, out, err);
+        return;
+    }
+    if (c == '?' || c == '$' || c == '#' || c == '!' || c == '-' || isdigit((unsigned char)c)) {
+        char nm[2];
+        nm[0] = c;
+        nm[1] = '\0';
+        int is_set = 0;
+        char *val = param_value_alloc(sh, nm, &is_set, err);
+        if (!is_set && sh->opt_nounset) {
+            csh_err_msg("%s: unbound variable", nm);
+            *err = 1;
+        } else {
+            ml_addn(out, val, strlen(val), (in_dq || in_heredoc) ? 1 : 0);
+        }
+        free(val);
+        *ip = i + 2;
+        return;
+    }
+    if (isalpha((unsigned char)c) || c == '_') {
+        size_t j = i + 1;
+        while (j < end && (isalnum((unsigned char)raw[j]) || raw[j] == '_')) j++;
+        char *name = csh_strndup(raw + i + 1, j - (i + 1));
+        int is_set = 0;
+        char *val = param_value_alloc(sh, name, &is_set, err);
+        if (!is_set && sh->opt_nounset) {
+            csh_err_msg("%s: unbound variable", name);
+            *err = 1;
+        } else {
+            ml_addn(out, val, strlen(val), (in_dq || in_heredoc) ? 1 : 0);
+        }
+        free(val);
+        free(name);
+        *ip = j;
+        return;
+    }
+    if (c == '*' || c == '@') {
+        int quoted = in_dq || in_heredoc;
+        const char *ifs = ifs_value(sh);
+        char sep = ifs[0] ? ifs[0] : ' ';
+        if (c == '@' && quoted && !in_heredoc) {
+            /* "$@": each positional parameter becomes its own field */
+            if (sh->npos == 0) {
+                *ip = i + 2;
+                return;
+            }
+            MaskBuf *cur = ml_last(out);
+            if (cur->present || cur->len > 0) {
+                /* content before $@ in same word: first arg joins it */
+            }
+            for (int k = 0; k < sh->npos; k++) {
+                MaskBuf *b;
+                if (k == 0) b = ml_last(out);
+                else b = ml_newfield(out);
+                mb_addn(b, sh->pos_args[k], strlen(sh->pos_args[k]), 1);
+                b->present = 1;
+            }
+        } else if (c == '@' && !quoted) {
+            if (sh->npos == 0) { *ip = i + 2; return; }
+            for (int k = 0; k < sh->npos; k++) {
+                MaskBuf *b = (k == 0) ? ml_last(out) : ml_newfield(out);
+                size_t al = strlen(sh->pos_args[k]);
+                mb_addn(b, sh->pos_args[k], al, 0);
+                if (al == 0) b->present = 0;
+            }
+        } else {
+            StrBuf jb;
+            sb_init(&jb);
+            for (int k = 0; k < sh->npos; k++) {
+                if (k) sb_fc(&jb, sep);
+                sb_add(&jb, sh->pos_args[k]);
+            }
+            char *joined = sb_detach(&jb);
+            ml_addn(out, joined, strlen(joined), quoted ? 1 : 0);
+            free(joined);
+        }
+        *ip = i + 2;
+        return;
+    }
+    ml_addc(out, '$', 1);
+    *ip = i + 1;
+}
+
+static char *expand_substring_plain(Shell *sh, const char *raw, size_t start, size_t end, int in_dq) {
+    MaskList ml;
+    ml_init(&ml);
+    MaskBuf *b = ml_last(&ml);
+    int err = 0;
+    size_t i = start;
+    (void)in_dq;
+    /* Expand the raw substring as if inside double quotes when in_dq, else as an unquoted word. */
+    while (i < end && !err) {
+        char c = raw[i];
+        if (!in_dq && c == '\\' && i + 1 < end) {
+            mb_addc(b, raw[i + 1], 1);
+            i += 2;
+            continue;
+        }
+        if (!in_dq && c == '\'') {
+            i++;
+            while (i < end && raw[i] != '\'') { mb_addc(b, raw[i], 1); i++; }
+            if (i < end) i++;
+            continue;
+        }
+        if (!in_dq && c == '"') {
+            size_t dqend = find_dquote_end(raw, i, end);
+            if (dqend < end) {
+                char *inner = expand_substring_plain(sh, raw, i + 1, dqend, 1);
+                mb_addn(b, inner, strlen(inner), 1);
+                free(inner);
+                i = dqend + 1;
+                continue;
+            }
+            i++;
+            continue;
+        }
+        if (in_dq && c == '\\' && i + 1 < end) {
+            char n = raw[i + 1];
+            if (n == '$' || n == '`' || n == '"' || n == '\\') {
+                mb_addc(b, n, 1);
+                i += 2;
+                continue;
+            }
+            if (n == '\n') { i += 2; continue; }
+            mb_addc(b, '\\', 1);
+            i++;
+            continue;
+        }
+        if (c == '$') {
+            expand_dollar(sh, raw, end, &i, in_dq, 0, &ml, &err);
+            b = ml_last(&ml);
+            continue;
+        }
+        if (c == '`') {
+            size_t bt_end = raw_skip_backtick(raw, i, end);
+            char *inner = csh_strndup(raw + i + 1, (bt_end - 1) - (i + 1));
+            /* unescape backtick contents */
+            StrBuf ub;
+            sb_init(&ub);
+            for (size_t k = 0; k < strlen(inner); k++) {
+                if (inner[k] == '\\' && (inner[k + 1] == '`' || inner[k + 1] == '\\' || inner[k + 1] == '$')) {
+                    sb_fc(&ub, inner[k + 1]);
+                    k++;
+                } else {
+                    sb_fc(&ub, inner[k]);
+                }
+            }
+            char *cmd = sb_detach(&ub);
+            free(inner);
+            char *res = cmd_subst(sh, cmd);
+            free(cmd);
+            mb_addn(b, res, strlen(res), in_dq ? 1 : 0);
+            free(res);
+            i = bt_end;
+            continue;
+        }
+        mb_addc(b, c, 1);
+        i++;
+    }
+    StrBuf out;
+    sb_init(&out);
+    sb_addn(&out, b->data ? b->data : "", b->len);
+    ml_free(&ml);
+    return sb_detach(&out);
+}
+
+static char *expand_substring_pattern(Shell *sh, const char *raw, size_t start, size_t end) {
+    /* Expand a ${x#pat} pattern, escaping quoted metacharacters. */
+    MaskList ml;
+    ml_init(&ml);
+    MaskBuf *b = ml_last(&ml);
+    int err = 0;
+    size_t i = start;
+    while (i < end && !err) {
+        char c = raw[i];
+        if (c == '\\' && i + 1 < end) {
+            mb_addc(b, raw[i + 1], 1);
+            i += 2;
+            continue;
+        }
+        if (c == '\'') {
+            i++;
+            while (i < end && raw[i] != '\'') { mb_addc(b, raw[i], 1); i++; }
+            if (i < end) i++;
+            continue;
+        }
+        if (c == '"') {
+            size_t dqend = find_dquote_end(raw, i, end);
+            if (dqend < end) {
+                char *inner = expand_substring_plain(sh, raw, i + 1, dqend, 1);
+                mb_addn(b, inner, strlen(inner), 1);
+                free(inner);
+                i = dqend + 1;
+                continue;
+            }
+            i++;
+            continue;
+        }
+        if (c == '$') {
+            expand_dollar(sh, raw, end, &i, 0, 0, &ml, &err);
+            b = ml_last(&ml);
+            continue;
+        }
+        if (c == '?' || c == '*' || c == '[' || c == ']') {
+            mb_addc(b, c, 0);
+            i++;
+            continue;
+        }
+        mb_addc(b, c, 0);
+        i++;
+    }
+    char *pat = escape_pattern_from_raw(b);
+    ml_free(&ml);
+    return pat;
+}
+
+static void exp_scan(Shell *sh, const char *raw, size_t start, size_t end, int in_dq,
+                     int in_heredoc, MaskList *out, int *err);
+
+static void exp_scan(Shell *sh, const char *raw, size_t start, size_t end, int in_dq,
+                     int in_heredoc, MaskList *out, int *err) {
+    size_t i = start;
+    while (i < end && !*err) {
+        char c = raw[i];
+        if (in_heredoc) {
+            if (c == '\\' && i + 1 < end) {
+                char n = raw[i + 1];
+                if (n == '$' || n == '`' || n == '\\') {
+                    ml_addc(out, n, 1);
+                    i += 2;
+                    continue;
+                }
+                if (n == '\n') { i += 2; continue; }
+                ml_addc(out, '\\', 1);
+                i++;
+                continue;
+            }
+            if (c == '$') {
+                expand_dollar(sh, raw, end, &i, 1, 1, out, err);
+                continue;
+            }
+            if (c == '`') {
+                size_t bt_end = raw_skip_backtick(raw, i, end);
+                char *inner = csh_strndup(raw + i + 1, (bt_end - 1) - (i + 1));
+                char *res = cmd_subst(sh, inner);
+                free(inner);
+                ml_addn(out, res, strlen(res), 1);
+                free(res);
+                i = bt_end;
+                continue;
+            }
+            ml_addc(out, c, 1);
+            i++;
+            continue;
+        }
+        if (in_dq) {
+            if (c == '\\' && i + 1 < end) {
+                char n = raw[i + 1];
+                if (n == '$' || n == '`' || n == '"' || n == '\\') {
+                    ml_addc(out, n, 1);
+                    i += 2;
+                    continue;
+                }
+                if (n == '\n') { i += 2; continue; }
+                ml_addc(out, '\\', 1);
+                i++;
+                continue;
+            }
+            if (c == '"') { i++; break; }
+            if (c == '$') { expand_dollar(sh, raw, end, &i, 1, 0, out, err); continue; }
+            if (c == '`') {
+                size_t bt_end = raw_skip_backtick(raw, i, end);
+                char *inner = csh_strndup(raw + i + 1, (bt_end - 1) - (i + 1));
+                char *res = cmd_subst(sh, inner);
+                free(inner);
+                ml_addn(out, res, strlen(res), 1);
+                free(res);
+                i = bt_end;
+                continue;
+            }
+            ml_addc(out, c, 1);
+            i++;
+            continue;
+        }
+        if (c == '\\' && i + 1 < end) {
+            if (raw[i + 1] == '\n') { i += 2; continue; }
+            ml_addc(out, raw[i + 1], 1);
+            i += 2;
+            continue;
+        }
+        if (c == '\'') {
+            i++;
+            while (i < end && raw[i] != '\'') { ml_addc(out, raw[i], 1); i++; }
+            if (i < end) i++;
+            MaskBuf *b = ml_last(out);
+            if (b->len == 0) b->present = 1;
+            continue;
+        }
+        if (c == '"') {
+            size_t dqend = find_dquote_end(raw, i, end);
+            MaskBuf *b = ml_last(out);
+            b->present = 1;
+            if (dqend < end) {
+                size_t after = dqend + 1;
+                exp_scan(sh, raw, i + 1, dqend, 1, 0, out, err);
+                i = after;
+            } else {
+                i = end;
+            }
+            continue;
+        }
+        if (c == '$') { expand_dollar(sh, raw, end, &i, 0, 0, out, err); continue; }
+        if (c == '`') {
+            size_t bt_end = raw_skip_backtick(raw, i, end);
+            char *inner = csh_strndup(raw + i + 1, (bt_end - 1) - (i + 1));
+            char *res = cmd_subst(sh, inner);
+            free(inner);
+            ml_addn(out, res, strlen(res), 0);
+            free(res);
+            i = bt_end;
+            continue;
+        }
+        ml_addc(out, c, 0);
+        i++;
+    }
+}
+
+/* ---- splitting and globbing ---- */
+
+static int mask_has_glob(MaskBuf *b) {
+    for (size_t i = 0; i < b->len; i++) {
+        if (b->prot[i]) continue;
+        char c = b->data[i];
+        if (c == '*' || c == '?') return 1;
+        if (c == '[') {
+            for (size_t j = i + 1; j < b->len; j++) {
+                if (b->data[j] == ']' && !b->prot[j]) return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+/* Build a fnmatch pattern for a path component slice [a,b). */
+static char *component_pattern(MaskBuf *b, size_t a, size_t z) {
+    StrBuf sb;
+    sb_init(&sb);
+    for (size_t i = a; i < z; i++) {
+        char c = b->data[i];
+        if (b->prot[i] && (c == '*' || c == '?' || c == '[' || c == ']' || c == '\\')) sb_fc(&sb, '\\');
+        else if (c == '\\') { sb_fc(&sb, '\\'); sb_fc(&sb, '\\'); }
+        sb_fc(&sb, c);
+    }
+    return sb_detach(&sb);
+}
+
+typedef struct {
+    size_t a;
+    size_t z;
+    int has_meta;
+} GlobComp;
+
+static void glob_walk(const char *prefix, MaskBuf *b, GlobComp *comps, int ncomps, int idx, StrVec *out) {
+    if (idx >= ncomps) {
+        struct stat st;
+        if (lstat(prefix[0] ? prefix : ".", &st) == 0) {
+            sv_push_dup(out, prefix);
+        }
+        return;
+    }
+    GlobComp *gc = &comps[idx];
+    char *lit = csh_strndup(b->data + gc->a, gc->z - gc->a);
+    if (!gc->has_meta) {
+        /* literal component: remove escaping (none present in data; data holds real chars) */
+        StrBuf np;
+        sb_init(&np);
+        sb_add(&np, prefix);
+        if (np.len > 0 && np.data[np.len - 1] != '/') sb_fc(&np, '/');
+        sb_add(&np, lit);
+        char *newp = sb_detach(&np);
+        if (idx == ncomps - 1) {
+            struct stat st;
+            if (lstat(newp, &st) == 0) sv_push_dup(out, newp);
+        } else {
+            glob_walk(newp, b, comps, ncomps, idx + 1, out);
+        }
+        free(newp);
+        free(lit);
+        return;
+    }
+    free(lit);
+    char *pat = component_pattern(b, gc->a, gc->z);
+    char *dirpath = csh_strdup(prefix[0] ? prefix : ".");
+    DIR *d = opendir(dirpath);
+    if (d) {
+        struct dirent *de;
+        while ((de = readdir(d)) != (struct dirent *)0) {
+            if (fnmatch(pat, de->d_name, FNM_PERIOD) != 0) continue;
+            StrBuf np;
+            sb_init(&np);
+            sb_add(&np, prefix);
+            if (np.len > 0 && np.data[np.len - 1] != '/') sb_fc(&np, '/');
+            sb_add(&np, de->d_name);
+            char *newp = sb_detach(&np);
+            if (idx == ncomps - 1) {
+                sv_push_dup(out, newp);
+            } else {
+                glob_walk(newp, b, comps, ncomps, idx + 1, out);
+            }
+            free(newp);
+        }
+        closedir(d);
+    }
+    free(dirpath);
+    free(pat);
+}
+
+
+static int cmp_str_ptr(const void *a, const void *b) {
+    const char *sa = *(const char *const *)a;
+    const char *sb = *(const char *const *)b;
+    return strcmp(sa, sb);
+}
+
+/* Append glob expansion of buffer b to out; returns 1 if any match found. */
+static int glob_expand_buf(MaskBuf *b, StrVec *out) {
+    mask_has_glob(b);
+    StrBuf lit;
+    sb_init(&lit);
+    sb_addn(&lit, b->data ? b->data : "", b->len);
+    /* count components */
+    GlobComp comps[256];
+    int nc = 0;
+    size_t i = 0;
+    size_t n = b->len;
+    /* leading slash */
+    while (i < n && b->data[i] == '/') i++;
+    size_t walk_from = 0;
+    /* absolute path handling: prefix starts with '/' */
+    GlobComp tmp[256];
+    while (walk_from < n) {
+        if (n - walk_from == 0) break;
+        size_t start = walk_from;
+        while (walk_from < n && b->data[walk_from] != '/') walk_from++;
+        if (walk_from > start && nc < 256) {
+            tmp[nc].a = start;
+            tmp[nc].z = walk_from;
+            tmp[nc].has_meta = 0;
+            for (size_t k = start; k < walk_from; k++) {
+                if (!b->prot[k] && (b->data[k] == '*' || b->data[k] == '?' || b->data[k] == '[')) tmp[nc].has_meta = 1;
+            }
+            nc++;
+        }
+        while (walk_from < n && b->data[walk_from] == '/') walk_from++;
+    }
+    for (int k = 0; k < nc; k++) comps[k] = tmp[k];
+    int need_dir = (n > 0 && b->data[n - 1] == '/');
+    StrVec matches;
+    sv_init(&matches);
+    int any_meta = 0;
+    for (int k = 0; k < nc; k++) if (comps[k].has_meta) any_meta = 1;
+    if (!any_meta) {
+        sv_free(&matches);
+        sb_free(&lit);
+        return 0;
+    }
+    const char *prefix = (n > 0 && b->data[0] == '/') ? "/" : "";
+    glob_walk(prefix, b, comps, nc, 0, &matches);
+    /* filter for trailing slash */
+    int emitted = 0;
+    for (int k = 0; k < matches.count; k++) {
+        struct stat st;
+        if (need_dir) {
+            if (stat(matches.items[k], &st) != 0 || !S_ISDIR(st.st_mode)) continue;
+            char *withslash = csh_asprintf("%s/", matches.items[k]);
+            sv_push(out, withslash);
+            emitted++;
+        } else {
+            sv_push(out, csh_strdup(matches.items[k]));
+            emitted++;
+        }
+    }
+    /* selection sort matches (small lists typical; qsort simpler) */
+    sv_free(&matches);
+    sb_free(&lit);
+    return emitted > 0 ? 1 : 0;
+}
+
+/* Expand an already-split MaskBuf through globbing or as a literal. */
+static void glob_or_literal(MaskBuf *b, StrVec *out) {
+    if (mask_has_glob(b)) {
+        StrVec g;
+        sv_init(&g);
+        if (glob_expand_buf(b, &g)) {
+            qsort(g.items, (size_t)g.count, sizeof(char *), cmp_str_ptr);
+            for (int k = 0; k < g.count; k++) sv_push(out, g.items[k]);
+            free(g.items);
+            return;
+        }
+        sv_free(&g);
+    }
+    sv_push(out, csh_strndup(b->data ? b->data : "", b->len));
+}
+
+
+/* Split preserving protection into MaskBuf fields, then glob each. */
+static void finalize_maskbuf(Shell *sh, MaskBuf *b, int mode, StrVec *out) {
+    if (!(mode & EXP_NOSPLIT)) {
+        const char *ifs = ifs_value(sh);
+        size_t n = b->len;
+        size_t i = 0;
+        int produced = 0;
+        int do_glob = !(mode & EXP_NOGLOB) && !sh->opt_noglob;
+        if (ifs[0] == '\0') {
+            if (do_glob && mask_has_glob(b)) glob_or_literal(b, out);
+            else sv_push(out, csh_strndup(b->data ? b->data : "", n));
+            return;
+        }
+        while (i < n) {
+            while (i < n && !b->prot[i] && is_ifs_ws(ifs, b->data[i])) i++;
+            if (i >= n) break;
+            MaskBuf f;
+            mb_init(&f);
+            for (;;) {
+                if (i >= n) break;
+                unsigned char prot = b->prot[i];
+                char c = b->data[i];
+                if (!prot && is_ifs_char(ifs, c)) {
+                    if (is_ifs_ws(ifs, c)) {
+                        while (i < n && !b->prot[i] && is_ifs_ws(ifs, b->data[i])) i++;
+                        if (i < n && !b->prot[i] && is_ifs_char(ifs, b->data[i]) && !is_ifs_ws(ifs, b->data[i])) {
+                            i++;
+                            while (i < n && !b->prot[i] && is_ifs_ws(ifs, b->data[i])) i++;
+                        }
+                        break;
+                    } else {
+                        i++;
+                        while (i < n && !b->prot[i] && is_ifs_ws(ifs, b->data[i])) i++;
+                        break;
+                    }
+                }
+                mb_addc(&f, c, prot);
+                i++;
+            }
+            f.present = 1;
+            if (do_glob) glob_or_literal(&f, out);
+            else sv_push(out, csh_strndup(f.data ? f.data : "", f.len));
+            mb_free(&f);
+            produced = 1;
+        }
+        if (!produced && b->present) {
+            MaskBuf empty;
+            mb_init(&empty);
+            empty.present = 1;
+            if (do_glob) glob_or_literal(&empty, out);
+            else sv_push(out, csh_strdup(""));
+            mb_free(&empty);
+        }
+        return;
+    }
+    int do_glob = !(mode & EXP_NOGLOB) && !sh->opt_noglob;
+    if (!b->present && b->len == 0) return;
+    if (do_glob) glob_or_literal(b, out);
+    else sv_push(out, csh_strndup(b->data ? b->data : "", b->len));
+}
+
+/* Main entry: expand a raw shell word into zero or more fields. */
+static void expand_word(Shell *sh, const char *raw, StrVec *out, int mode) {
+    MaskList ml;
+    ml_init(&ml);
+    int err = 0;
+    size_t len = strlen(raw);
+    size_t i = 0;
+    /* tilde expansion at start of word */
+    if (len > 0 && raw[0] == '~') {
+        MaskBuf *b = ml_last(&ml);
+        size_t save = i;
+        (void)save;
+        expand_tilde(sh, raw, len, &i, &ml);
+        b = ml_last(&ml);
+        /* mark not present if HOME was empty string */
+        if (b->len == 0 && var_get(sh, "HOME") && var_get(sh, "HOME")[0] == '\0') b->present = 0;
+    }
+    if (!err && i < len) {
+        exp_scan(sh, raw, i, len, 0, 0, &ml, &err);
+    }
+    if (err) {
+        sh->expand_error = 1;
+        ml_free(&ml);
+        return;
+    }
+    for (int k = 0; k < ml.count; k++) {
+        finalize_maskbuf(sh, &ml.items[k], mode, out);
+    }
+    ml_free(&ml);
+}
+
+/* Expand a word for an assignment (no field splitting, no globbing, tilde after ':' too). */
+static char *expand_assign_value(Shell *sh, const char *raw) {
+    MaskList ml;
+    ml_init(&ml);
+    int err = 0;
+    size_t len = strlen(raw);
+    size_t i = 0;
+    while (i < len && !err) {
+        if (raw[i] == '~' && (i == 0 || raw[i - 1] == ':')) {
+            expand_tilde(sh, raw, len, &i, &ml);
+            continue;
+        }
+        /* find next ':' at top level and process the chunk */
+        size_t j = i;
+        while (j < len) {
+            if (raw[j] == '\\' && j + 1 < len) { j += 2; continue; }
+            if (raw[j] == '\'' ) { j = raw_skip_squote(raw, j, len); continue; }
+            if (raw[j] == '"') { j = raw_skip_dquote(raw, j + 1, len); continue; }
+            if (raw[j] == '$' && j + 1 < len && raw[j + 1] == '(') { j = raw_skip_dollar_paren(raw, j, len); continue; }
+            if (raw[j] == ':' ) break;
+            j++;
+        }
+        if (j > i) exp_scan(sh, raw, i, j, 0, 0, &ml, &err);
+        if (j < len && raw[j] == ':') {
+            ml_addc(&ml, ':', 1);
+            i = j + 1;
+            continue;
+        }
+        i = j;
+    }
+    StrBuf sb;
+    sb_init(&sb);
+    if (ml.count > 0) sb_addn(&sb, ml.items[0].data ? ml.items[0].data : "", ml.items[0].len);
+    ml_free(&ml);
+    if (err) { sb_free(&sb); return (char *)0; }
+    return sb_detach(&sb);
+}
+
+/* Expand a here-document body (no quote processing, no splitting). */
+static char *expand_heredoc(Shell *sh, const char *body) {
+    MaskList ml;
+    ml_init(&ml);
+    int err = 0;
+    size_t len = strlen(body);
+    exp_scan(sh, body, 0, len, 0, 1, &ml, &err);
+    StrBuf sb;
+    sb_init(&sb);
+    if (ml.count > 0) sb_addn(&sb, ml.items[0].data ? ml.items[0].data : "", ml.items[0].len);
+    ml_free(&ml);
+    if (err) { sb_free(&sb); return (char *)0; }
+    return sb_detach(&sb);
+}
+
+/* Expand a case pattern into an fnmatch pattern with quotes escaped. */
+static char *expand_case_pattern(Shell *sh, const char *raw) {
+    MaskList ml;
+    ml_init(&ml);
+    int err = 0;
+    size_t len = strlen(raw);
+    exp_scan(sh, raw, 0, len, 0, 0, &ml, &err);
+    char *pat = escape_pattern_from_raw(&ml.items[0]);
+    ml_free(&ml);
+    return pat;
+}
+
+static int shell_pattern_match(const char *pattern, const char *text) {
+    return fnmatch(pattern, text, 0) == 0;
+}
+
+/* Word matching for case: returns 1 when pattern matches text. */
+static int case_word_match(Shell *sh, const char *raw_pattern, const char *expanded_word) {
+    char *pat = expand_case_pattern(sh, raw_pattern);
+    int m = fnmatch(pat, expanded_word, 0) == 0;
+    free(pat);
+    return m;
+}
+
+#endif

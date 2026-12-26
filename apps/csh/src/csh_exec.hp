@@ -1,0 +1,1238 @@
+/* csh_exec.hp: execution engine, redirections, pipelines and job control. */
+#ifndef CSH_EXEC_HP
+#define CSH_EXEC_HP
+#include "csh_expand.hp"
+
+static int exec_command(Shell *sh, Node *n, int in_child);
+static int exec_node(Shell *sh, Node *n, int in_child);
+static int is_builtin_name(const char *name);
+static int is_special_builtin_name(const char *name);
+static int run_builtin(Shell *sh, const char *name, int argc, char **argv);
+
+typedef struct SavedFd {
+    int fd;
+    int saved;
+    struct SavedFd *next;
+} SavedFd;
+
+typedef struct {
+    char *name;
+    char *value;
+} TmpAssign;
+
+static void set_child_signals(void) {
+    signal(SIGINT, SIG_DFL);
+    signal(SIGQUIT, SIG_DFL);
+    signal(SIGTSTP, SIG_DFL);
+    signal(SIGTTIN, SIG_DFL);
+    signal(SIGTTOU, SIG_DFL);
+    signal(SIGPIPE, SIG_DFL);
+}
+
+/* ---- Job table ---- */
+static void job_remove(Shell *sh, Job *j) {
+    Job **pp = &sh->jobs;
+    while (*pp) {
+        if (*pp == j) {
+            *pp = j->next;
+            if (sh->cur_job_id == j->id) sh->cur_job_id = sh->prev_job_id;
+            if (sh->prev_job_id == j->id) sh->prev_job_id = 0;
+            free(j->cmd);
+            free(j);
+            return;
+        }
+        pp = &(*pp)->next;
+    }
+}
+
+static Job *job_by_id(Shell *sh, int id) {
+    for (Job *j = sh->jobs; j; j = j->next) {
+        if (j->id == id) return j;
+    }
+    return (Job *)0;
+}
+
+static Job *job_by_pid(Shell *sh, pid_t pid) {
+    for (Job *j = sh->jobs; j; j = j->next) {
+        if (j->pgid == pid) return j;
+        for (int i = 0; i < j->npids; i++) if (j->pids[i] == pid) return j;
+    }
+    return (Job *)0;
+}
+
+static Job *job_add(Shell *sh, pid_t pgid, pid_t *pids, int npids, const char *cmd, int state) {
+    Job *j = (Job *)csh_xmalloc(sizeof(Job));
+    memset(j, 0, sizeof(*j));
+    j->id = sh->next_job_id++;
+    j->pgid = pgid;
+    if (npids > 32) npids = 32;
+    j->npids = npids;
+    for (int i = 0; i < npids; i++) j->pids[i] = pids[i];
+    j->state = state;
+    j->cmd = csh_strdup(cmd ? cmd : "");
+    j->status = 0;
+    j->next = (Job *)0;
+    /* append so ids stay in creation order */
+    if (!sh->jobs) sh->jobs = j;
+    else {
+        Job *c = sh->jobs;
+        while (c->next) c = c->next;
+        c->next = j;
+    }
+    if (sh->cur_job_id != 0) sh->prev_job_id = sh->cur_job_id;
+    sh->cur_job_id = j->id;
+    return j;
+}
+
+static void job_reap(Shell *sh, int report) {
+    for (;;) {
+        int st = 0;
+        pid_t p = waitpid(-1, &st, WNOHANG | WUNTRACED);
+        if (p <= 0) break;
+        Job *j = job_by_pid(sh, p);
+        if (!j) continue;
+        if (WIFSTOPPED(st)) {
+            j->state = JOB_STOPPED;
+            j->status = 128 + WSTOPSIG(st);
+        } else {
+            j->status = WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
+            /* mark done when no other pids remain alive */
+            int alive = 0;
+            for (int i = 0; i < j->npids; i++) {
+                if (j->pids[i] == p) continue;
+                if (kill(j->pids[i], 0) == 0) alive = 1;
+            }
+            if (!alive) j->state = JOB_DONE;
+        }
+        if (report && j->state == JOB_DONE && !j->notified) {
+            j->notified = 1;
+            fprintf(stderr, "[%d]+ Done                    %s\n", j->id, j->cmd);
+        }
+    }
+}
+
+static void job_cull_done(Shell *sh) {
+    Job **pp = &sh->jobs;
+    while (*pp) {
+        Job *j = *pp;
+        if (j->state == JOB_DONE && j->notified) {
+            *pp = j->next;
+            if (sh->cur_job_id == j->id) sh->cur_job_id = sh->prev_job_id;
+            if (sh->prev_job_id == j->id) sh->prev_job_id = 0;
+            free(j->cmd);
+            free(j);
+            continue;
+        }
+        pp = &j->next;
+    }
+}
+
+static Job *job_lookup_spec(Shell *sh, const char *spec) {
+    if (!spec || !spec[0]) {
+        if (sh->cur_job_id) return job_by_id(sh, sh->cur_job_id);
+        return sh->jobs;
+    }
+    if (spec[0] == '%') spec++;
+    if (strcmp(spec, "%") == 0 || strcmp(spec, "+") == 0) {
+        return sh->cur_job_id ? job_by_id(sh, sh->cur_job_id) : sh->jobs;
+    }
+    if (strcmp(spec, "-") == 0) {
+        return sh->prev_job_id ? job_by_id(sh, sh->prev_job_id) : (Job *)0;
+    }
+    if (isdigit((unsigned char)spec[0])) {
+        int id = atoi(spec);
+        return job_by_id(sh, id);
+    }
+    for (Job *j = sh->jobs; j; j = j->next) {
+        if (strstr(j->cmd, spec)) return j;
+    }
+    return (Job *)0;
+}
+
+/* ---- Redirections ---- */
+static int save_fd(int fd, int *saved) {
+    int s = fcntl(fd, F_DUPFD, 10);
+    if (s < 0 && errno == EBADF) { *saved = -1; return 0; }
+    if (s < 0) return -1;
+    *saved = s;
+    return 0;
+}
+
+static void record_saved(SavedFd **list, int fd, int saved) {
+    SavedFd *s = (SavedFd *)csh_xmalloc(sizeof(SavedFd));
+    s->fd = fd;
+    s->saved = saved;
+    s->next = *list;
+    *list = s;
+}
+
+static void restore_saved(SavedFd *list) {
+    fflush(stdout);
+    fflush(stderr);
+    while (list) {
+        SavedFd *nx = list->next;
+        if (list->saved >= 0) {
+            dup2(list->saved, list->fd);
+            close(list->saved);
+        } else {
+            close(list->fd);
+        }
+        free(list);
+        list = nx;
+    }
+}
+
+static int dup_target_fd(const char *target) {
+    if (strcmp(target, "-") == 0) return -2;
+    for (const char *p = target; *p; p++) {
+        if (!isdigit((unsigned char)*p)) return -1;
+    }
+    if (!target[0]) return -1;
+    return atoi(target);
+}
+
+static int apply_one_redir(Shell *sh, Redir *r, SavedFd **save_list) {
+    int target = -1;
+    int err = 0;
+    switch (r->type) {
+        case R_IN:
+        case R_OUT:
+        case R_APPEND:
+        case R_RDWR:
+        case R_CLOBBER:
+        case R_BOTH:
+        case R_BOTH_APPEND: {
+            char *word = expand_assign_value(sh, r->target_raw ? r->target_raw : "");
+            if (!word) return 1;
+            int flags = 0;
+            if (r->type == R_IN) flags = O_RDONLY;
+            else if (r->type == R_OUT) flags = O_WRONLY | O_CREAT | O_TRUNC;
+            else if (r->type == R_APPEND) flags = O_WRONLY | O_CREAT | O_APPEND;
+            else if (r->type == R_BOTH) flags = O_WRONLY | O_CREAT | O_TRUNC;
+            else if (r->type == R_BOTH_APPEND) flags = O_WRONLY | O_CREAT | O_APPEND;
+            else if (r->type == R_RDWR) flags = O_RDWR | O_CREAT;
+            else if (r->type == R_CLOBBER) flags = O_WRONLY | O_CREAT | O_TRUNC;
+            if (r->type == R_OUT && sh->opt_noclobber) {
+                struct stat st;
+                if (stat(word, &st) == 0) {
+                    csh_err_msg("%s: cannot overwrite existing file", word);
+                    free(word);
+                    return 1;
+                }
+            }
+            int fd = open(word, flags, 0666);
+            if (fd < 0) {
+                csh_err_msg("%s: %s", word, strerror(errno));
+                free(word);
+                return 1;
+            }
+            free(word);
+            int dest = r->fd;
+            if (r->type == R_BOTH || r->type == R_BOTH_APPEND) {
+                dup2(fd, 1);
+                dup2(fd, 2);
+                if (fd > 2) close(fd);
+                return 0;
+            }
+            if (fd != dest) {
+                dup2(fd, dest);
+                close(fd);
+            }
+            return 0;
+        }
+        case R_DUP_OUT:
+        case R_DUP_IN: {
+            char *word = expand_assign_value(sh, r->target_raw ? r->target_raw : "");
+            if (!word) return 1;
+            int tf = dup_target_fd(word);
+            if (tf == -1) {
+                csh_err_msg("%s: ambiguous redirect", word);
+                free(word);
+                return 1;
+            }
+            free(word);
+            if (tf == -2) {
+                int dfd = r->fd;
+                if (save_list) {
+                    int sv = -1;
+                    if (save_fd(dfd, &sv) == 0) record_saved(save_list, dfd, sv);
+                }
+                close(dfd);
+                return 0;
+            }
+            int dfd = r->fd;
+            if (save_list) {
+                int sv = -1;
+                if (save_fd(dfd, &sv) == 0) record_saved(save_list, dfd, sv);
+            }
+            if (dup2(tf, dfd) < 0) {
+                csh_err_msg("%d: %s", tf, strerror(errno));
+                return 1;
+            }
+            return 0;
+        }
+        case R_HEREDOC: {
+            const char *body_raw = r->heredoc_body ? r->heredoc_body : "";
+            char *body = (char *)0;
+            if (r->heredoc_quoted) body = csh_strdup(body_raw);
+            else {
+                body = expand_heredoc(sh, body_raw);
+                if (!body) return 1;
+            }
+            const char *tmpdir = var_get(sh, "TMPDIR");
+            if (!tmpdir || !tmpdir[0]) tmpdir = "/tmp";
+            char *tmpl = csh_asprintf("%s/csh-hd-XXXXXX", tmpdir);
+            int fd = mkstemp(tmpl);
+            if (fd < 0) {
+                csh_err_msg("cannot create temporary file: %s", strerror(errno));
+                free(tmpl);
+                free(body);
+                return 1;
+            }
+            unlink(tmpl);
+            free(tmpl);
+            size_t blen = strlen(body);
+            size_t off = 0;
+            while (off < blen) {
+                ssize_t w = write(fd, body + off, blen - off);
+                if (w < 0) {
+                    if (errno == EINTR) continue;
+                    break;
+                }
+                off += (size_t)w;
+            }
+            lseek(fd, 0, SEEK_SET);
+            free(body);
+            int dest = r->fd;
+            if (fd != dest) {
+                dup2(fd, dest);
+                close(fd);
+            }
+            return 0;
+        }
+        default:
+            err = 1;
+            break;
+    }
+    (void)target;
+    return err;
+}
+
+/* Apply redirects in the current process; if restore is non-NULL, save fds. */
+static int apply_redirs(Shell *sh, Redir *r, SavedFd **save_list) {
+    for (; r; r = r->next) {
+        if (save_list) {
+            /* pre-save target fds before applying each redirection */
+            int fd = r->fd;
+            if (r->type == R_BOTH || r->type == R_BOTH_APPEND) {
+                int s1 = -1, s2 = -1;
+                if (save_fd(1, &s1) == 0) record_saved(save_list, 1, s1);
+                if (save_fd(2, &s2) == 0) record_saved(save_list, 2, s2);
+            } else if (r->type != R_DUP_OUT && r->type != R_DUP_IN) {
+                int s = -1;
+                if (save_fd(fd, &s) == 0) record_saved(save_list, fd, s);
+            }
+        }
+        if (apply_one_redir(sh, r, save_list) != 0) return 1;
+    }
+    return 0;
+}
+
+/* ---- External command execution ---- */
+static char *find_in_path(Shell *sh, const char *cmd, int *found_noexec) {
+    *found_noexec = 0;
+    const char *path = var_get(sh, "PATH");
+    if (!path) path = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+    const char *p = path;
+    while (1) {
+        const char *colon = strchr(p, ':');
+        size_t dlen = colon ? (size_t)(colon - p) : strlen(p);
+        char *cand;
+        if (dlen == 0) cand = csh_asprintf("./%s", cmd);
+        else cand = csh_asprintf("%.*s/%s", (int)dlen, p, cmd);
+        struct stat st;
+        if (stat(cand, &st) == 0) {
+            if (S_ISDIR(st.st_mode)) {
+                free(cand);
+            } else if (access(cand, X_OK) == 0) {
+                return cand;
+            } else {
+                *found_noexec = 1;
+                free(cand);
+            }
+        } else {
+            free(cand);
+        }
+        if (!colon) break;
+        p = colon + 1;
+    }
+    return (char *)0;
+}
+
+static void apply_tmp_assigns(TmpAssign *as, int nas) {
+    for (int i = 0; i < nas; i++) setenv(as[i].name, as[i].value, 1);
+}
+
+static void free_tmp_assigns(TmpAssign *as, int nas) {
+    for (int i = 0; i < nas; i++) {
+        free(as[i].name);
+        free(as[i].value);
+    }
+    free(as);
+}
+
+static int status_from_wait(int st) {
+    if (WIFEXITED(st)) return WEXITSTATUS(st);
+    if (WIFSIGNALED(st)) return 128 + WTERMSIG(st);
+    if (WIFSTOPPED(st)) return 128 + WSTOPSIG(st);
+    return 0;
+}
+
+static void give_terminal_to(Shell *sh, pid_t pgid) {
+    if (sh->job_control && sh->tty_fd >= 0) {
+        tcsetpgrp(sh->tty_fd, pgid);
+    }
+}
+
+static void reclaim_terminal(Shell *sh) {
+    if (sh->job_control && sh->tty_fd >= 0) {
+        tcsetpgrp(sh->tty_fd, sh->shell_pgid);
+        if (sh->have_tmodes) tcsetattr(sh->tty_fd, TCSANOW, &sh->shell_tmodes);
+    }
+}
+
+static int run_external(Shell *sh, char **argv, Redir *redirs, TmpAssign *as, int nas,
+                        const char *cmdtext) {
+    int noexec = 0;
+    char *path = (char *)0;
+    const char *cmd = argv[0];
+    if (strchr(cmd, '/')) {
+        path = csh_strdup(cmd);
+        struct stat st;
+        if (stat(path, &st) != 0) {
+            csh_err_msg("%s: %s", cmd, strerror(errno));
+            free(path);
+            return 127;
+        }
+        if (S_ISDIR(st.st_mode)) {
+            csh_err_msg("%s: is a directory", cmd);
+            free(path);
+            return 126;
+        }
+        if (access(path, X_OK) != 0) {
+            csh_err_msg("%s: %s", cmd, strerror(errno));
+            free(path);
+            return 126;
+        }
+    } else {
+        path = find_in_path(sh, cmd, &noexec);
+        if (!path) {
+            if (noexec) {
+                csh_err_msg("%s: permission denied", cmd);
+                return 126;
+            }
+            csh_err_msg("%s: command not found", cmd);
+            return 127;
+        }
+    }
+    fflush(stdout);
+    fflush(stderr);
+    pid_t pid = fork();
+    if (pid < 0) {
+        csh_err_msg("fork: %s", strerror(errno));
+        free(path);
+        return 1;
+    }
+    if (pid == 0) {
+        set_child_signals();
+        if (sh->job_control) setpgid(0, 0);
+        apply_tmp_assigns(as, nas);
+        if (apply_redirs(sh, redirs, (SavedFd **)0) != 0) _exit(1);
+        execv(path, argv);
+        if (errno == ENOEXEC) {
+            /* POSIX: run a script without a shebang through /bin/sh */
+            char **nargv = (char **)csh_xmalloc((size_t)(1 + 1 + 1) * sizeof(char *));
+            nargv[0] = csh_strdup("sh");
+            nargv[1] = path;
+            nargv[2] = (char *)0;
+            execv("/bin/sh", nargv);
+        }
+        if (errno == EACCES) {
+            csh_err_msg("%s: permission denied", cmd);
+            _exit(126);
+        }
+        csh_err_msg("%s: %s", cmd, strerror(errno));
+        _exit(127);
+    }
+    int st = 0;
+    if (sh->job_control) {
+        setpgid(pid, pid);
+        give_terminal_to(sh, pid);
+        pid_t w;
+        for (;;) {
+            w = waitpid(pid, &st, WUNTRACED);
+            if (w < 0 && errno == EINTR) continue;
+            break;
+        }
+        if (w == pid && WIFSTOPPED(st)) {
+            pid_t pids[1];
+            pids[0] = pid;
+            Job *j = job_add(sh, pid, pids, 1, cmdtext ? cmdtext : cmd, JOB_STOPPED);
+            j->status = 128 + WSTOPSIG(st);
+            fprintf(stderr, "\n[%d]+ Stopped                 %s\n", j->id, j->cmd);
+            reclaim_terminal(sh);
+            free(path);
+            return 128 + WSTOPSIG(st);
+        }
+        reclaim_terminal(sh);
+    } else {
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) { }
+    }
+    free(path);
+    return status_from_wait(st);
+}
+
+/* ---- Control flow ---- */
+static void flow_throw(Shell *sh, int kind, int status) {
+    sh->flow_kind = kind;
+    sh->flow_status = status;
+    if (!sh->flow) {
+        sh->exit_requested = 1;
+        sh->exit_code = status;
+        if (sh->exit_jmp_set) longjmp(sh->exit_jmp, 1);
+        return;
+    }
+    longjmp(sh->flow->jb, 1);
+}
+
+static void flow_rethrow(Shell *sh) {
+    if (!sh->flow) {
+        if (sh->exit_jmp_set) longjmp(sh->exit_jmp, 1);
+        return;
+    }
+    longjmp(sh->flow->jb, 1);
+}
+
+static void flow_push(FlowFrame *f, Shell *sh) {
+    f->prev = sh->flow;
+    sh->flow = f;
+}
+
+static void flow_pop(FlowFrame *f, Shell *sh) {
+    sh->flow = f->prev;
+}
+
+static void check_errexit(Shell *sh, int st) {
+    if (sh->opt_errexit && st != 0 && sh->errexit_off == 0) {
+        flow_throw(sh, CSH_FLOW_EXIT, st);
+    }
+}
+
+/* Pretty print a command tree for `jobs`, $! and error messages. */
+static void node_text_buf(Node *n, StrBuf *b);
+
+static void word_vec_to_buf(StrVec *v, StrBuf *b) {
+    for (int i = 0; i < v->count; i++) {
+        if (i) sb_fc(b, ' ');
+        sb_add(b, v->items[i]);
+    }
+}
+
+static void node_text_buf(Node *n, StrBuf *b) {
+    if (!n) return;
+    if (n->kind == NODE_LIST) {
+        int first = 1;
+        for (Node *c = n->body; c; c = c->next) {
+            if (!first) sb_add(b, "; ");
+            first = 0;
+            node_text_buf(c, b);
+            if (c->background) sb_add(b, " &");
+        }
+        return;
+    }
+    if (n->kind == NODE_AND_OR) {
+        node_text_buf(n->body, b);
+        sb_add(b, n->is_or ? " || " : " && ");
+        node_text_buf(n->body2, b);
+        return;
+    }
+    if (n->kind == NODE_PIPELINE) {
+        if (n->negate) sb_add(b, "! ");
+        for (Node *c = n->body; c; c = c->next) {
+            if (c != n->body) sb_add(b, " | ");
+            node_text_buf(c, b);
+        }
+        return;
+    }
+    if (n->kind == NODE_SIMPLE) {
+        int first = 1;
+        for (Assign *a = n->assigns; a; a = a->next) {
+            if (!first) sb_fc(b, ' ');
+            first = 0;
+            sb_add(b, a->name);
+            sb_add(b, a->append ? "+=" : "=");
+            sb_add(b, a->raw_value);
+        }
+        if (n->words.count) {
+            if (!first) sb_fc(b, ' ');
+            word_vec_to_buf(&n->words, b);
+        }
+        return;
+    }
+    if (n->kind == NODE_BRACE) { sb_add(b, "{ ...; }"); return; }
+    if (n->kind == NODE_SUBSHELL) { sb_add(b, "( ... )"); return; }
+    if (n->kind == NODE_IF) { sb_add(b, "if ...; then ...; fi"); return; }
+    if (n->kind == NODE_WHILE) { sb_add(b, n->is_until ? "until ...; do ...; done" : "while ...; do ...; done"); return; }
+    if (n->kind == NODE_FOR) { sb_add(b, "for "); sb_add(b, n->for_name ? n->for_name : ""); sb_add(b, " ..."); return; }
+    if (n->kind == NODE_CASE) { sb_add(b, "case ... esac"); return; }
+    if (n->kind == NODE_FUNC) { sb_add(b, n->func_name ? n->func_name : ""); sb_add(b, "() { ...; }"); return; }
+}
+
+static char *node_to_text(Node *n) {
+    StrBuf b;
+    sb_init(&b);
+    node_text_buf(n, &b);
+    return sb_detach(&b);
+}
+
+/* ---- Pipeline / background execution ---- */
+static int wait_foreground_group(Shell *sh, pid_t pgid, pid_t *pids, int npids, const char *cmdtext, int *stopped) {
+    *stopped = 0;
+    int last_st = 0;
+    if (sh->job_control) {
+        give_terminal_to(sh, pgid);
+        int st = 0;
+        for (;;) {
+            pid_t w = waitpid(-pgid, &st, WUNTRACED);
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            last_st = st;
+            if (WIFSTOPPED(st)) {
+                *stopped = 1;
+                break;
+            }
+            /* ECHILD terminates the loop on next iteration; detect remaining */
+            pid_t probe = waitpid(-pgid, &st, WNOHANG | WUNTRACED);
+            if (probe < 0) {
+                if (errno == ECHILD) break;
+            } else if (probe > 0) {
+                last_st = st;
+                if (WIFSTOPPED(st)) { *stopped = 1; break; }
+            }
+        }
+        if (*stopped) {
+            Job *j = job_add(sh, pgid, pids, npids, cmdtext ? cmdtext : "", JOB_STOPPED);
+            j->status = 128 + WSTOPSIG(last_st);
+            fprintf(stderr, "\n[%d]+ Stopped                 %s\n", j->id, j->cmd);
+        }
+        reclaim_terminal(sh);
+        return status_from_wait(last_st);
+    }
+    int status = 0;
+    for (int i = 0; i < npids; i++) {
+        int st = 0;
+        while (waitpid(pids[i], &st, 0) < 0 && errno == EINTR) { }
+        status = status_from_wait(st);
+    }
+    return status;
+}
+
+static int exec_pipeline(Shell *sh, Node *pn, int in_child) {
+    /* single command pipeline */
+    if (!pn->body->next) {
+        int st;
+        st = exec_command(sh, pn->body, in_child);
+        if (pn->negate) st = (st == 0) ? 1 : 0;
+        return st;
+    }
+    Node *stages[64];
+    int ns = 0;
+    for (Node *c = pn->body; c && ns < 64; c = c->next) stages[ns++] = c;
+    int need_pipes = ns - 1;
+    int (*pfds)[2] = (int (*)[2])csh_xmalloc((size_t)(need_pipes > 0 ? need_pipes : 1) * sizeof(int[2]));
+    for (int i = 0; i < need_pipes; i++) {
+        if (pipe(pfds[i]) != 0) {
+            csh_err_msg("pipe: %s", strerror(errno));
+            free(pfds);
+            return 1;
+        }
+    }
+    pid_t pids[64];
+    pid_t pgid = 0;
+    for (int i = 0; i < ns; i++) {
+        fflush(stdout);
+        fflush(stderr);
+        pid_t pid = fork();
+        if (pid < 0) {
+            csh_err_msg("fork: %s", strerror(errno));
+            /* close and wait already-started children */
+            for (int k = 0; k < need_pipes; k++) { close(pfds[k][0]); close(pfds[k][1]); }
+            free(pfds);
+            return 1;
+        }
+        if (pid == 0) {
+            set_child_signals();
+            if (sh->job_control) {
+                if (pgid == 0) setpgid(0, 0);
+                else setpgid(0, pgid);
+            }
+            if (i > 0) {
+                dup2(pfds[i - 1][0], 0);
+            }
+            if (i < ns - 1) {
+                dup2(pfds[i][1], 1);
+            }
+            for (int k = 0; k < need_pipes; k++) {
+                close(pfds[k][0]);
+                close(pfds[k][1]);
+            }
+            sh->job_control = 0;
+            sh->interactive = 0;
+            sh->piped = 1;
+            sh->in_subshell = 1;
+            sh->exit_jmp_set = 0;
+            int st = exec_command(sh, stages[i], 1);
+            fflush(stdout);
+            fflush(stderr);
+            _exit(st & 0xff);
+        }
+        pids[i] = pid;
+        if (i == 0) pgid = pid;
+        if (sh->job_control) setpgid(pid, pgid);
+    }
+    for (int k = 0; k < need_pipes; k++) {
+        close(pfds[k][0]);
+        close(pfds[k][1]);
+    }
+    free(pfds);
+    int stopped = 0;
+    char *ct = node_to_text(pn);
+    int status = wait_foreground_group(sh, pgid, pids, ns, ct, &stopped);
+    free(ct);
+    sh->last_pipe_count = ns;
+    for (int i = 0; i < ns; i++) {
+        sh->last_pipe_pids[i] = pids[i];
+    }
+    if (pn->negate) status = (status == 0) ? 1 : 0;
+    return status;
+}
+
+static int exec_background(Shell *sh, Node *node) {
+    char *text = node_to_text(node);
+    fflush(stdout);
+    fflush(stderr);
+    pid_t pid = fork();
+    if (pid < 0) {
+        csh_err_msg("fork: %s", strerror(errno));
+        free(text);
+        return 1;
+    }
+    if (pid == 0) {
+        set_child_signals();
+        if (sh->job_control) setpgid(0, 0);
+        signal(SIGINT, SIG_IGN);
+        signal(SIGQUIT, SIG_IGN);
+        sh->interactive = 0;
+        sh->job_control = 0;
+        sh->in_subshell = 1;
+        sh->exit_jmp_set = 0;
+        int st = exec_command(sh, node, 1);
+        fflush(stdout);
+        fflush(stderr);
+        _exit(st & 0xff);
+    }
+    if (sh->job_control) setpgid(pid, pid);
+    pid_t pids[1];
+    pids[0] = pid;
+    job_add(sh, pid, pids, 1, text, JOB_RUNNING);
+    sh->last_bg_pid = pid;
+    free(text);
+    return 0;
+}
+
+/* ---- function calls, subshells and compound commands ---- */
+static int call_function(Shell *sh, Func *fn, int argc, char **argv) {
+    if (sh->func_depth >= 200) {
+        csh_err_msg("%s: maximum function nesting exceeded", fn->name);
+        return 1;
+    }
+    char **old_args = sh->pos_args;
+    int old_n = sh->npos;
+    int newn = argc > 1 ? argc - 1 : 0;
+    char **new_args = (char **)csh_xmalloc((size_t)(newn > 0 ? newn : 1) * sizeof(char *));
+    for (int i = 0; i < newn; i++) new_args[i] = csh_strdup(argv[i + 1]);
+    sh->pos_args = new_args;
+    sh->npos = newn;
+    LocalSave *locals = (LocalSave *)0;
+    LocalSave *old_locals = sh->cur_locals;
+    sh->cur_locals = &locals;
+    sh->func_depth++;
+    int status = 0;
+    FlowFrame f;
+    flow_push(&f, sh);
+    if (setjmp(f.jb) == 0) {
+        status = exec_node(sh, fn->body, 0);
+    } else {
+        if (sh->flow_kind == CSH_FLOW_RETURN) {
+            status = sh->flow_status;
+        } else {
+            flow_pop(&f, sh);
+            sh->func_depth--;
+            sh->cur_locals = old_locals;
+            local_restore_all(sh, &locals);
+            csh_free_strv_array(sh->pos_args, sh->npos);
+            sh->pos_args = old_args;
+            sh->npos = old_n;
+            flow_rethrow(sh);
+            return status;
+        }
+    }
+    flow_pop(&f, sh);
+    sh->func_depth--;
+    local_restore_all(sh, &locals);
+    sh->cur_locals = old_locals;
+    csh_free_strv_array(sh->pos_args, sh->npos);
+    sh->pos_args = old_args;
+    sh->npos = old_n;
+    return status;
+}
+
+static int exec_subshell(Shell *sh, Node *n) {
+    fflush(stdout);
+    fflush(stderr);
+    pid_t pid = fork();
+    if (pid < 0) {
+        csh_err_msg("fork: %s", strerror(errno));
+        return 1;
+    }
+    if (pid == 0) {
+        set_child_signals();
+        if (sh->job_control) setpgid(0, 0);
+        sh->interactive = 0;
+        sh->job_control = 0;
+        sh->in_subshell = 1;
+        sh->exit_jmp_set = 0;
+        if (apply_redirs(sh, n->redirs, (SavedFd **)0) != 0) _exit(1);
+        int st = exec_node(sh, n->body, 1);
+        fflush(stdout);
+        fflush(stderr);
+        _exit(st & 0xff);
+    }
+    int st = 0;
+    if (sh->job_control) {
+        setpgid(pid, pid);
+        give_terminal_to(sh, pid);
+        for (;;) {
+            pid_t w = waitpid(pid, &st, WUNTRACED);
+            if (w < 0 && errno == EINTR) continue;
+            break;
+        }
+        reclaim_terminal(sh);
+    } else {
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) { }
+    }
+    return status_from_wait(st);
+}
+
+static int exec_with_redirs(Shell *sh, Redir *redirs, Node *body, int in_child) {
+    if (!redirs) return exec_node(sh, body, in_child);
+    SavedFd *saved = (SavedFd *)0;
+    if (apply_redirs(sh, redirs, &saved) != 0) {
+        restore_saved(saved);
+        return 1;
+    }
+    int st = exec_node(sh, body, in_child);
+    restore_saved(saved);
+    return st;
+}
+
+static int exec_if(Shell *sh, Node *n) {
+    for (IfBranch *b = n->branches; b; b = b->next) {
+        sh->errexit_off++;
+        int cst = exec_node(sh, b->cond, 0);
+        sh->errexit_off--;
+        if (cst == 0) {
+            return exec_node(sh, b->body, 0);
+        }
+    }
+    if (n->body2) return exec_node(sh, n->body2, 0);
+    return 0;
+}
+
+static int exec_while(Shell *sh, Node *n) {
+    int status = 0;
+    sh->loop_depth++;
+    for (;;) {
+        sh->errexit_off++;
+        int cst = exec_node(sh, n->body2, 0);
+        sh->errexit_off--;
+        int ok = n->is_until ? (cst != 0) : (cst == 0);
+        if (!ok) break;
+        FlowFrame f;
+        flow_push(&f, sh);
+        int thrown = setjmp(f.jb) != 0;
+        if (!thrown) status = exec_node(sh, n->body, 0);
+        int kind = thrown ? sh->flow_kind : 0;
+        flow_pop(&f, sh);
+        if (thrown) {
+            if (kind == CSH_FLOW_BREAK) break;
+            if (kind == CSH_FLOW_CONTINUE) continue;
+            sh->loop_depth--;
+            flow_rethrow(sh);
+            return status;
+        }
+    }
+    sh->loop_depth--;
+    return status;
+}
+
+static int exec_for(Shell *sh, Node *n) {
+    StrVec items;
+    sv_init(&items);
+    if (n->for_has_words) {
+        for (int i = 0; i < n->nfor_words; i++) {
+            expand_word(sh, n->for_words[i], &items, 0);
+        }
+    } else {
+        for (int i = 0; i < sh->npos; i++) sv_push_dup(&items, sh->pos_args[i]);
+    }
+    int status = 0;
+    sh->loop_depth++;
+    for (int i = 0; i < items.count; i++) {
+        Var *v = var_find(sh, n->for_name);
+        if (v && v->readonly) {
+            csh_err_msg("%s: readonly variable", n->for_name);
+            status = 1;
+            break;
+        }
+        var_set(sh, n->for_name, items.items[i]);
+        FlowFrame f;
+        flow_push(&f, sh);
+        int thrown = setjmp(f.jb) != 0;
+        if (!thrown) status = exec_node(sh, n->body, 0);
+        int kind = thrown ? sh->flow_kind : 0;
+        flow_pop(&f, sh);
+        if (thrown) {
+            if (kind == CSH_FLOW_BREAK) break;
+            if (kind == CSH_FLOW_CONTINUE) continue;
+            sh->loop_depth--;
+            sv_free(&items);
+            flow_rethrow(sh);
+            return status;
+        }
+    }
+    sh->loop_depth--;
+    sv_free(&items);
+    return status;
+}
+
+static int exec_case(Shell *sh, Node *n) {
+    StrVec wv;
+    sv_init(&wv);
+    expand_word(sh, n->case_word ? n->case_word : "", &wv, EXP_NOSPLIT | EXP_NOGLOB);
+    char *word = wv.count > 0 ? csh_strdup(wv.items[0]) : csh_strdup("");
+    sv_free(&wv);
+    int status = 0;
+    int matched = 0;
+    for (CaseItem *it = n->case_items; it && !matched; it = it->next) {
+        for (int k = 0; k < it->patterns.count; k++) {
+            if (case_word_match(sh, it->patterns.items[k], word)) {
+                matched = 1;
+                if (it->body) status = exec_node(sh, it->body, 0);
+                break;
+            }
+        }
+    }
+    free(word);
+    return status;
+}
+
+static int exec_simple(Shell *sh, Node *n, int in_child) {
+    (void)in_child;
+    int nas = 0;
+    for (Assign *a = n->assigns; a; a = a->next) nas++;
+    TmpAssign *as = (TmpAssign *)0;
+    if (nas > 0) {
+        as = (TmpAssign *)csh_xmalloc((size_t)nas * sizeof(TmpAssign));
+        int k = 0;
+        for (Assign *a = n->assigns; a; a = a->next, k++) {
+            char *val = expand_assign_value(sh, a->raw_value);
+            if (!val) {
+                for (int i = 0; i < k; i++) { free(as[i].name); free(as[i].value); }
+                free(as);
+                return 1;
+            }
+            if (a->append) {
+                const char *old = var_get(sh, a->name);
+                char *joined = csh_asprintf("%s%s", old ? old : "", val);
+                free(val);
+                val = joined;
+            }
+            as[k].name = csh_strdup(a->name);
+            as[k].value = val;
+        }
+    }
+    int xerr = sh->expand_error;
+    sh->expand_error = 0;
+    StrVec words;
+    sv_init(&words);
+    for (int i = 0; i < n->words.count; i++) {
+        expand_word(sh, n->words.items[i], &words, 0);
+    }
+    if (sh->expand_error) xerr = 1;
+    sh->expand_error = 0;
+    if (xerr && !sh->interactive) {
+        sv_free(&words);
+        free_tmp_assigns(as, nas);
+        sh->last_status = 1;
+        flow_throw(sh, CSH_FLOW_EXIT, 1);
+        return 1;
+    }
+    if (xerr) {
+        sv_free(&words);
+        free_tmp_assigns(as, nas);
+        sh->last_status = 1;
+        return 1;
+    }
+    if (words.count == 0) {
+        /* assignment-only command */
+        for (int i = 0; i < nas; i++) {
+            var_set(sh, as[i].name, as[i].value);
+            if (sh->opt_allexport) var_export(sh, as[i].name);
+        }
+        free_tmp_assigns(as, nas);
+        int st = 0;
+        if (n->redirs) {
+            SavedFd *saved = (SavedFd *)0;
+            if (apply_redirs(sh, n->redirs, &saved) != 0) st = 1;
+            restore_saved(saved);
+        }
+        sv_free(&words);
+        return st;
+    }
+    if (sh->opt_xtrace) {
+        const char *ps4 = var_get(sh, "PS4");
+        if (!ps4) ps4 = "+ ";
+        fprintf(stderr, "%s", ps4);
+        for (int i = 0; i < nas; i++) fprintf(stderr, "%s=%s ", as[i].name, as[i].value);
+        for (int i = 0; i < words.count; i++) {
+            if (i) fputc(' ', stderr);
+            fprintf(stderr, "%s", words.items[i]);
+        }
+        fputc('\n', stderr);
+    }
+    char *cmd = words.items[0];
+    char **argv = words.items;
+    int argc = words.count;
+    int has_slash = (strchr(cmd, '/') != (char *)0);
+    int status = 0;
+
+    int special = 0;
+    int builtin = 0;
+    Func *fn = (Func *)0;
+    if (!has_slash) {
+        if (is_special_builtin_name(cmd)) { special = 1; builtin = 1; }
+        else {
+            fn = func_find(sh, cmd);
+            if (!fn) {
+                if (is_builtin_name(cmd)) builtin = 1;
+            }
+        }
+    }
+
+    if (builtin || fn) {
+        /* temporary assignments */
+        if (special) {
+            for (int i = 0; i < nas; i++) var_set(sh, as[i].name, as[i].value);
+        } else {
+            /* save old values for restore */
+            char **names = (char **)csh_xmalloc((size_t)(nas > 0 ? nas : 1) * sizeof(char *));
+            char **oldv = (char **)csh_xmalloc((size_t)(nas > 0 ? nas : 1) * sizeof(char *));
+            int *had = (int *)csh_xmalloc((size_t)(nas > 0 ? nas : 1) * sizeof(int));
+            for (int i = 0; i < nas; i++) {
+                Var *v = var_find(sh, as[i].name);
+                names[i] = csh_strdup(as[i].name);
+                had[i] = v ? 1 : 0;
+                oldv[i] = v ? csh_strdup(v->value) : (char *)0;
+                var_set(sh, as[i].name, as[i].value);
+            }
+            SavedFd *saved = (SavedFd *)0;
+            int rst = 0;
+            if (n->redirs) rst = apply_redirs(sh, n->redirs, &saved);
+            if (rst != 0) status = 1;
+            else if (fn) status = call_function(sh, fn, argc, argv);
+            else status = run_builtin(sh, cmd, argc, argv);
+            restore_saved(saved);
+            for (int i = 0; i < nas; i++) {
+                if (had[i]) var_set(sh, names[i], oldv[i]);
+                else var_unset(sh, names[i]);
+                free(names[i]);
+                free(oldv[i]);
+            }
+            free(names);
+            free(oldv);
+            free(had);
+            free_tmp_assigns(as, nas);
+            sv_free(&words);
+            return status;
+        }
+        if (strcmp(cmd, "exec") == 0 && argc == 1 && n->redirs) {
+            int rst = apply_redirs(sh, n->redirs, (SavedFd **)0);
+            free_tmp_assigns(as, nas);
+            sv_free(&words);
+            return rst == 0 ? 0 : 1;
+        }
+        SavedFd *saved = (SavedFd *)0;
+        int rst = 0;
+        if (n->redirs) rst = apply_redirs(sh, n->redirs, &saved);
+        if (rst != 0) {
+            restore_saved(saved);
+            free_tmp_assigns(as, nas);
+            sv_free(&words);
+            return 1;
+        }
+        status = run_builtin(sh, cmd, argc, argv);
+        restore_saved(saved);
+        free_tmp_assigns(as, nas);
+        sv_free(&words);
+        return status;
+    }
+
+    char *text = node_to_text(n);
+    status = run_external(sh, argv, n->redirs, as, nas, text);
+    free(text);
+    free_tmp_assigns(as, nas);
+    sv_free(&words);
+    return status;
+}
+
+static int exec_compound_redirs(Shell *sh, Node *n) {
+    SavedFd *saved = (SavedFd *)0;
+    if (n->redirs) {
+        if (apply_redirs(sh, n->redirs, &saved) != 0) {
+            restore_saved(saved);
+            return 1;
+        }
+    }
+    int st;
+    if (n->kind == NODE_IF) st = exec_if(sh, n);
+    else if (n->kind == NODE_FOR) st = exec_for(sh, n);
+    else if (n->kind == NODE_WHILE) st = exec_while(sh, n);
+    else st = exec_case(sh, n);
+    restore_saved(saved);
+    return st;
+}
+
+static int exec_command(Shell *sh, Node *n, int in_child) {
+    switch (n->kind) {
+        case NODE_SIMPLE:
+            return exec_simple(sh, n, in_child);
+        case NODE_BRACE:
+            return exec_with_redirs(sh, n->redirs, n->body, in_child);
+        case NODE_SUBSHELL:
+            return exec_subshell(sh, n);
+        case NODE_IF:
+        case NODE_FOR:
+        case NODE_WHILE:
+        case NODE_CASE:
+            return exec_compound_redirs(sh, n);
+        case NODE_FUNC:
+            func_define(sh, n->func_name, n->body);
+            n->body = (Node *)0; /* ownership transferred */
+            return 0;
+        default:
+            return 0;
+    }
+}
+
+static int exec_node(Shell *sh, Node *n, int in_child) {
+    if (!n) return 0;
+    int st = 0;
+    switch (n->kind) {
+        case NODE_LIST: {
+            int last = sh->last_status;
+            for (Node *c = n->body; c; c = c->next) {
+                if (c->background) {
+                    last = exec_background(sh, c);
+                    sh->last_status = last;
+                } else {
+                    last = exec_node(sh, c, in_child);
+                    sh->last_status = last;
+                    if (c->kind != NODE_AND_OR && !c->negate) check_errexit(sh, last);
+                }
+                if (sh->exit_requested) break;
+            }
+            return last;
+        }
+        case NODE_AND_OR: {
+            sh->errexit_off++;
+            int lst = exec_node(sh, n->body, in_child);
+            sh->errexit_off--;
+            if ((!n->is_or && lst == 0) || (n->is_or && lst != 0)) {
+                st = exec_node(sh, n->body2, in_child);
+            } else {
+                st = lst;
+            }
+            sh->last_status = st;
+            return st;
+        }
+        case NODE_PIPELINE: {
+            if (n->negate) sh->errexit_off++;
+            st = exec_pipeline(sh, n, in_child);
+            if (n->negate) sh->errexit_off--;
+            break;
+        }
+        default:
+            if (n->negate) sh->errexit_off++;
+            st = exec_command(sh, n, in_child);
+            if (n->negate) sh->errexit_off--;
+            if (n->negate) st = (st == 0) ? 1 : 0;
+            break;
+    }
+    sh->last_status = st;
+    if (!n->negate) check_errexit(sh, st);
+    return st;
+}
+
+/* Parse and execute shell text in the current process. */
+static int csh_run_text(Shell *sh, const char *text, int is_subshell) {
+    (void)is_subshell;
+    Parser p;
+    memset(&p, 0, sizeof(p));
+    lx_init(&p.lx, sh, text);
+    int last = sh->last_status;
+    for (;;) {
+        if (sh->exit_requested) break;
+        Node *cmd = parse_next_command(&p);
+        if (!cmd) {
+            const char *msg = p.errmsg[0] ? p.errmsg : (p.lx.errmsg[0] ? p.lx.errmsg : "syntax error");
+            fprintf(stderr, "%s: %s\n", csh_progname(), msg);
+            last = 2;
+            break;
+        }
+        fixup_heredocs(cmd, &p.lx);
+        int is_empty = (cmd->kind == NODE_LIST && cmd->body == NULL);
+        if (!is_empty) {
+            if (!sh->opt_noexec) {
+                last = exec_node(sh, cmd, 0);
+                sh->last_status = last;
+            }
+        }
+        free_node(cmd);
+        if (p.error) {
+            fprintf(stderr, "%s: %s\n", csh_progname(), p.errmsg);
+            last = 2;
+            break;
+        }
+        Token *t = p_peek(&p);
+        if (t->type == TK_EOF && !p.error) break;
+        if (is_empty) continue;
+    }
+    p_clear_ahead(&p);
+    lx_free(&p.lx);
+    return last;
+}
+
+#endif
