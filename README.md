@@ -31,10 +31,9 @@ generated per-project matrix.
 
 **Prebuilt binaries are attached to [Release v1.0.0](https://github.com/haseeb-heaven/awesome-c-plus/releases/tag/v1.0.0)**,
 compiled in **release** mode with C+ v0.3.3-alpha. Release coverage is partial:
-the table below is generated from the release's actual asset list (run
-`python3 scripts/gen_release_table.py` to refresh it), so it lists what is
-attached today — not what the source tree supports. Build anything missing from
-source with `scripts/build-all.sh`; see
+the table below is generated from the release's actual asset list, so it lists
+what is attached today — not what the source tree supports. Build anything
+missing from source with `scripts/build-all.sh`; see
 [docs/PLATFORM_SUPPORT_MATRIX.md](docs/PLATFORM_SUPPORT_MATRIX.md) for how each
 project builds on macOS, Linux and Windows.
 
@@ -428,6 +427,14 @@ build-script contract are in [docs/CONVENTIONS.md](docs/CONVENTIONS.md).
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the branch model (`feature/<slug>`
 → `develop`), the project checklist, and the conventions every PR is held to.
 
+## Security
+
+Report vulnerabilities privately through GitHub's **Security → Report a
+vulnerability** flow — see [SECURITY.md](SECURITY.md) for scope and response
+times. The current supply-chain posture and open items are in
+[docs/audit/SECURITY_AUDIT.md](docs/audit/SECURITY_AUDIT.md).
+
 ## License
 
-[MIT](LICENSE) © Haseeb Mir
+[MIT](LICENSE) © Haseeb Mir, except `games/doom-cplus`, which is GPL-2.0 (see
+its [LICENSE](games/doom-cplus/LICENSE)).

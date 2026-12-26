@@ -13,22 +13,22 @@ Image decoding/encoding goes through `stb_image` / `stb_image_write` (C ABI,
 vendored with the C+ SDK), the window and UI are SDL3, and text is rasterised
 from the system font with `stb_truetype`.
 
-![cgimp editing a landscape: two layers, brush strokes and a rectangular selection](../../docs/screenshots/cgimp/cgimp-editing.png)
+![cgimp editing a landscape: two layers, brush strokes and a rectangular selection](docs/screenshots/cgimp/cgimp-editing.png)
 
 *A real session on the bundled `samples/landscape.png`: two layers, a soft brush
 stroke, a brush line and an active rectangular selection (marching ants).*
 
-![cgimp native macOS window](../../docs/screenshots/cgimp/cgimp-editor.png)
+![cgimp native macOS window](docs/screenshots/cgimp/cgimp-editor.png)
 
 *The native macOS window (`cgimp gui samples/landscape.png`) captured live.*
 
-![cgimp in the browser: landscape sample with brush strokes, a filled selection, a lasso selection and a second layer](../../docs/screenshots/cgimp/cgimp-browser.png)
+![cgimp in the browser: landscape sample with brush strokes, a filled selection, a lasso selection and a second layer](docs/screenshots/cgimp/cgimp-browser.png)
 
 *cgimp compiled to WebAssembly running in the browser: brush and pencil strokes, a
 flood-filled rectangular selection, an active lasso selection (marching ants), a
 second layer, and the tool/palette/filter/layer panels around the canvas.*
 
-![cgimp browser export: merged layers after grayscale, contrast and blur inside a selection, cropped and exported to PNG](../../docs/screenshots/cgimp/cgimp-browser-export.png)
+![cgimp browser export: merged layers after grayscale, contrast and blur inside a selection, cropped and exported to PNG](docs/screenshots/cgimp/cgimp-browser-export.png)
 
 *The same browser session after merging layers, applying grayscale + contrast
 (and gaussian blur inside the lasso selection), cropping to a rectangular

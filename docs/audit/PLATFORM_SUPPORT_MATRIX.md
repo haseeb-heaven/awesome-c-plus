@@ -251,3 +251,10 @@ for f in apps/*/dist/*-macos-arm64 games/*/dist/*-macos-arm64; do
   otool -L "$f" | tail -n +2 | grep -vE '^\s*(/usr/lib|/System)' && echo "   ^ $f"
 done
 ```
+
+## Phase 2 fix status (CSH-110)
+
+- The authoritative, generated matrix now lives at [docs/PLATFORM_SUPPORT_MATRIX.md](../PLATFORM_SUPPORT_MATRIX.md) and is linked from the root README and `docs/BUILDING.md`. It covers 75 projects (68 apps + 7 games) and was re-derived from the current tree: 72/75 have `dist/`; Linux is gated only for `cbrowser`, `cobs`, `macos-computer-use`; `build.ps1` is 39 functional (untested), 4 recipe-only, 28 documented unsupported, 4 missing; 12 WASM builds; 24 macOS dist binaries link Homebrew dylibs (SDL3 ×20, openssl@4 ×3, curl ×1, UBSan ×2).
+- README/BUILDING platform claims were aligned with the matrix: platform badge is "macOS release | Linux & Windows source", the runtime dependency table names the real Homebrew libraries, and the Linux/Windows notes in `docs/BUILDING.md` match the build scripts.
+- The release download table in README is now derived from the live `gh release view v1.0.0` asset list (0 dead links); it reflects the current v1.0.0 assets rather than claiming full coverage. Regenerating the release itself remains the release workstream.
+- **Still open:** no Linux CI build/test, no Windows job, no release-consistency check (A3-PLAT-04/05); these are CI/release workstream items.

@@ -54,9 +54,10 @@ Options: `-c command`, `-i` force interactive, `-n`, `-e` (errexit), `-u`
 
 ### Windows
 
-Windows is not supported: `build.ps1` explains the reason and exits non-zero —
-the source is POSIX-only (it uses `fork`, `waitpid`, `pipe`, `dup2`, `termios`,
-`st_mtimespec`). Use WSL or a Linux/macOS host.
+`build.ps1` builds `bin/cbash.exe` with the C+ Windows SDK; the source is
+POSIX-only (it uses `fork`, `waitpid`, `pipe`, `dup2`, `termios`, `st_mtimespec`)
+so a native Windows build is not supported — the script documents this and
+exits with a clear message. Use WSL or a Linux/macOS host.
 
 ## Usage examples
 

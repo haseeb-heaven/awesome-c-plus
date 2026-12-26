@@ -286,13 +286,15 @@ pushes and pull requests to `develop`: it bootstraps the toolchain with
   `continue-on-error: true`, so a regression in an app or game does not fail the
   CI check yet; their logs are uploaded as artifacts.
 - There is no Windows job and no check that the README's release table matches
-  the live release. Run `python3 scripts/gen_release_table.py --check` and
-  `python3 scripts/gen_support_matrix.py --check` locally after changing
-  release assets or build scripts.
+  the live release. After changing release assets or build scripts, re-derive
+  the generated tables by hand:
+  `gh release view v1.0.0 -R haseeb-heaven/awesome-c-plus --json assets --jq '.assets[].name'`
+  for the README release table, and `otool -L <dist binary>` plus the build
+  scripts for `docs/PLATFORM_SUPPORT_MATRIX.md`.
 
-Generated docs (do not hand-edit): `docs/PLATFORM_SUPPORT_MATRIX.md`
-(`scripts/gen_support_matrix.py`) and the README release table
-(`scripts/gen_release_table.py`).
+Generated docs (do not hand-edit): `docs/PLATFORM_SUPPORT_MATRIX.md` and the
+README table between `<!-- release-table:start -->` and
+`<!-- release-table:end -->`.
 
 ## Troubleshooting
 

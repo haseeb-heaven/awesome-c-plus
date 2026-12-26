@@ -1,7 +1,9 @@
 # Platform Support Matrix
 
-Generated from the repository by `scripts/gen_support_matrix.py` — do not edit by hand;
-re-run the script after touching a `build.sh`, `build.ps1`, `web/wasm/` or a `dist/` binary.
+Derived from the repository itself — do not edit by hand; re-derive the affected
+rows after touching a `build.sh`, `build.ps1`, `web/wasm/` or a `dist/` binary
+(flags and gates from the scripts, `web/wasm/` listing, `otool -L` on
+`dist/<project>-macos-arm64`).
 
 - **Projects:** 75 (68 under `apps/`, 7 under `games/`).
 - **macOS arm64:** 72/75 have a committed `dist/<project>-macos-arm64` release build.

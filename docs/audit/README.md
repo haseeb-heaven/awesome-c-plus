@@ -34,7 +34,7 @@ User-facing docs were rewritten to match reality; the audit files above remain a
 | A3-SAFE-02 (51 `--no-werror`, 0 `--strict`) | documented | counts in `docs/SAFETY_GUARANTEES.md` and generated `docs/PLATFORM_SUPPORT_MATRIX.md`; build scripts not changed |
 | A3-SAFE-03 (ObjC shims) | documented | `docs/SAFETY_GUARANTEES.md`, root README Safety section |
 | A3-SAFE-04 (UBSan dylib in two dist binaries) | documented | runtime dependency table in `README.md` and `docs/PLATFORM_SUPPORT_MATRIX.md` |
-| A3-DOC-01 (dead release links) | fixed | README release table now generated from `gh release view` by `scripts/gen_release_table.py`; 0 dead links |
+| A3-DOC-01 (dead release links) | fixed | README release table now generated from `gh release view` asset names; 0 dead links |
 | A3-DOC-02 (every project has…) | fixed | README states the four exceptions accurately |
 | A3-DOC-04 (project count) | fixed | 75 consistently (68 apps + 7 games) |
 | A3-DOC-05 (dist = release) | fixed | claim removed; docs state the two builds are separate |

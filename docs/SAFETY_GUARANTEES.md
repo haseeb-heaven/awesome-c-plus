@@ -69,7 +69,7 @@ generation tags on raw pointers, and C interop is trusted by default.
 
 ## How this repository builds
 
-Measured over the 75 projects by `scripts/gen_support_matrix.py`:
+Measured over the 75 projects' `build.sh` scripts:
 
 | Flag | `build.sh` scripts | Effect |
 | --- | ---: | --- |
