@@ -1,515 +1,139 @@
-# Master audit — Workstream A1: project inventory, release integrity, CI
+# Master Audit — C+ Apps & Games Showcase
 
-Date: 2026-12-26
-Repository: `haseeb-heaven/awesome-c-plus`
-Base commit: `develop` @ `331799eb86ae1f81e3d7bd93d1accd1891094fad`
-Machine: Apple Silicon MacBook Pro (macOS arm64), toolchain `~/.capy/work/cplus-sdk/bin/c+` (`C+ 0.3.3-alpha`)
-Companion documents: [`PROJECT_INVENTORY.json`](PROJECT_INVENTORY.json) (machine-readable, one entry per project), [`RELEASE_VERIFICATION.md`](RELEASE_VERIFICATION.md) (full release evidence)
+**Date:** 2026-12-26
+**Repository:** `haseeb-heaven/awesome-c-plus`
+**Snapshot:** `develop` @ `d192974` (audit evidence collected at `331799e`, reconciled against `d192974`)
+**Machine:** Apple M2 MacBook Pro (macOS arm64, 8 GB), compiler `c+ 0.3.3-alpha`
+**Status:** Phase 1 synthesis — consolidates workstreams A1 (inventory/release), A2 (quality/benchmarks), A3 (docs/safety/platform/security/ecosystem) and A4 (Modern C+ adoption) into one register. Companion: [`docs/IMPLEMENTATION_ROADMAP.md`](../IMPLEMENTATION_ROADMAP.md).
 
-Scope of this workstream: inventory, advertised counts, release integrity, CI
-gates, compiler pin, platform availability claims. Application quality and
-benchmark numbers are covered by A2; docs/prose facts and modern-C+ adoption by
-A3/A4.
+This document replaces the provisional A1-only master audit. The detailed evidence lives in the workstream documents linked below; every finding ID in the register maps to one or more of them.
 
-## Verdict
-
-- 74 projects exist and every one is linked from the root README (`67` under
-  `apps/`, `7` under `games/`), so the headline badge `Projects: 74` and the
-  "74 projects — 67 under `apps/` and 7 under `games/`" line are accurate.
-- Every **release** claim is stale. `v1.0.0` is a 21-project snapshot from a
-  retired repository layout, 78 commits behind `develop`; its assets cover 17 of
-  74 projects on macOS arm64 and 11 of 74 on Linux x86_64, and 5 of the 31
-  release links in the README 404.
-- CI cannot catch any of this: builds and tests are marked
-  `continue-on-error: true`, and the release workflow tolerates any number of
-  per-project build failures.
-- The compiler pin (`C+ v0.3.3-alpha`) conflicts with upstream `v0.4.0-alpha`,
-  and the sources do not compile under `v0.4.0-alpha` (4 of 4 sampled projects
-  failed).
-
-## 1. Inventory
-
-`PROJECT_INVENTORY.json` has one object per project with: `slug`, `folder`,
-`kind`, `loc` (code LOC and per-extension breakdown), `primary_sources`
-(path/LOC/bytes for each source), `build` (`build.sh`, `build.ps1` and its
-classification, Linux statement), `tests` (dir, files, test-function count,
-README), `benchmark` (`bench.py`, `results.md`), `screenshots` (dir, files,
-README references), `dist` (tracked artifacts), `readme` (size + platform
-mentions), `language_constructs` (classes, RAII `drop()` methods, CTL headers,
-`cplus/cplus.h`), and `release_v1_0_0` (which asset, if any, exists per
-platform).
-
-Generated with `~/.capy/work/a1/inventory.py` (reads the checkout and the
-release asset list) — rerun after any project change.
-
-### Totals
-
-| Metric | Value |
-| --- | ---: |
-| Projects | 74 (67 apps, 7 games) |
-| Code LOC (`.cp`/`.hp`/`.h`/`.c`/`.m` in `src/`) | 335,574 (apps 320,363; games 15,211) |
-| `.cp` sources / `.hp` headers / `.m` shims | 97 / 256 / 5 |
-| Test files / test functions under `tests/<project>/` | 110 / 3,368 |
-| Screenshots in `docs/screenshots/<project>/` | 209 (201 referenced from READMEs) |
-| Tracked `dist/<project>-macos-arm64` binaries | 71 of 74 |
-| Projects with a `benchmarks/<project>/bench.py` + `results.md` | 70 of 74 |
-| Projects with a Windows `build.ps1` that invokes the compiler | 46 |
-| Projects whose `build.ps1` explicitly declines Windows | 24 |
-| Projects with no `build.ps1` | 4 (`maze-3d`, `pacman`, `retro-maze-3d`, `snake`) |
-| Projects with a `v1.0.0` macOS arm64 asset | 17 |
-| Projects with a `v1.0.0` Linux x86_64 asset | 11 |
-
-Largest by LOC: `cbash` (12,290), `csqlite` (9,701), `cgit` (9,408), `cpg`
-(9,363), `ccplus` (8,999). Smallest: `snake` (355), `maze-3d` (390),
-`retro-maze-3d` (525). Most test functions: `cbash` (222), `csh` (141),
-`credis` (130).
-
-### Language-construct summary (from source scan)
-
-- 109 `class` definitions across 34 projects; 873 `drop()` occurrences across
-  35 projects (RAII classes such as `catatui`'s `Buffer`).
-- 47 projects include `cplus/cplus.h`; the rest include the C headers directly.
-- SDK helpers used: `stdlib/ctl/vector.hp` (7 projects), `stdlib/ctl/string.hp`
-  (8), `stdlib/string.hp` (10), `stdlib/arena.hp` (11), `stdlib/error.hp` (20),
-  plus project-local `.hp` headers.
-- 5 projects use an Objective-C `.m` shim for macOS APIs (`cbrowser`, `cobs`,
-  `macos-computer-use`, `macos-launcher`, `smoo`), as CREW.md permits.
-- `games/common/{fb.hp,stage.hp}` are shared headers included by the SDL3
-  games (not counted in per-project LOC).
-
-### Structural anomalies (data only; findings below)
-
-| Anomaly | Detail |
+| Workstream | Detailed documents |
 | --- | --- |
-| Non-project directories | `apps/demos` (16 C+ language demos), `apps/tools` (screenshot scripts), `games/common` (shared headers) — excluded from the 74 |
-| Extra `tests/` dirs | `tests/{cli-ports,release,showcase,wasm}` are repo-level suites, not projects (76 dirs for 74 projects) |
-| Extra `benchmarks/` dirs | `benchmarks/{blood-benchmarks,cli-ports,compare}` (74 dirs for 74 projects) |
-| Extra screenshots dir | `docs/screenshots/web` |
-| Missing per-project tests/bench/screenshots/dist | `maze-3d`, `retro-maze-3d`, `snake` (screenshots live in `games/<slug>/*.png` instead) |
-| Missing benchmark | `cedit` (plus the three games above) |
-| Tracked non-binary under `dist/` | `apps/cduck/dist/cduck.h` |
+| A1 — Inventory, release integrity, CI | [PROJECT_INVENTORY.json](PROJECT_INVENTORY.json), [RELEASE_VERIFICATION.md](RELEASE_VERIFICATION.md) |
+| A2 — Application quality, benchmark integrity | [PROJECT_QUALITY_REPORT.md](PROJECT_QUALITY_REPORT.md), [BENCHMARK_AUDIT.md](BENCHMARK_AUDIT.md), [quality_report.json](quality_report.json) |
+| A3 — Docs facts, safety, platform, security, ecosystem | [DOCUMENTATION_FACTS.md](DOCUMENTATION_FACTS.md), [SAFETY_GUARANTEES.md](SAFETY_GUARANTEES.md), [PLATFORM_SUPPORT_MATRIX.md](PLATFORM_SUPPORT_MATRIX.md), [SECURITY_AUDIT.md](SECURITY_AUDIT.md), [ECOSYSTEM_GAP_ANALYSIS.md](ECOSYSTEM_GAP_ANALYSIS.md) |
+| A4 — Modern C+ adoption | [MODERN_CPLUS_AUDIT.md](../MODERN_CPLUS_AUDIT.md), [MODERN_CPLUS_INVENTORY.json](../MODERN_CPLUS_INVENTORY.json), [MODERN_CPLUS_MIGRATION_PLAN.md](../MODERN_CPLUS_MIGRATION_PLAN.md) |
 
-## 2. Findings
+## 1. Executive verdict
 
-Severity: **Critical** = published artifact contradicts the project's core
-promise; **High** = false or broken public claim, or a gate that lets
-regressions through; **Medium** = incorrect/stale public information or
-structural contract breach; **Low** = hygiene.
+The showcase is a large, real, buildable body of work: **75 projects (68 apps + 7 games)**, ~336k LOC of C+ sources, 75/75 release builds that succeed on this Mac, and clean end-to-end runs for the majority of projects. It is **not release-ready** in its current public-facing state.
 
-| ID | Severity | Title |
+Four release blockers (P0) stand out:
+
+1. **The published release is not this project.** `v1.0.0` is a 21-project snapshot from the retired category layout, 78 commits behind `develop` at the audit snapshot. It covers 17/75 projects on macOS arm64 and 11/75 on Linux, five README download links 404, and the release binaries are not the binaries committed in `dist/`.
+2. **CI cannot fail on a broken build or test.** Both `Build all projects` and `Run all tests` are `continue-on-error: true`; the release workflow silently skips projects that fail to build. A red tree produces green checks.
+3. **The test suite is red on this Mac.** `scripts/test-all.sh` reports 61/75 ok, 14 failed: three genuine defects (`cformat`, `stillroom-backend`, `pacman`) and eleven failures caused by GUI tests that are not lock-aware on a locked macOS session.
+4. **C+ is oversold as "memory-safe".** The compiler's own documentation states C+ is an experimental alpha and not memory-safe in every situation; 50 of 74 audited build scripts pass `--no-werror`, none uses `--strict`, six Objective-C shims (3,479 LOC) sit outside C+ analysis, and two committed release binaries still link the UBSan runtime.
+
+P1 risks cluster around the compiler pin (`0.3.3-alpha` vs upstream `0.4.0-alpha`, and every sampled project fails to compile under 0.4.0), benchmark headline integrity (one unit bug reports 2.0 MiB as "2,080,768 KB", several headlines mix measurement boundaries or workloads), missing deliverables for three games plus `cedit`'s benchmark, an unreproducible release pipeline, absent supply-chain controls (no SECURITY.md, no SBOM, incomplete licence inventory), and Windows/Linux claims that nothing verifies.
+
+### Headline facts
+
+| Metric | Value | Source |
+| --- | ---: | --- |
+| Projects | 75 (68 apps, 7 games) incl. `cwasm` | develop @ `d192974` |
+| Code LOC (`src/`, snapshot of 74 + `cwasm`) | 335,574 (A1 snapshot) | A1 |
+| Test files / test functions | 110 / 3,368 | A1 |
+| Screenshots | 209 in `docs/screenshots/` (74 snapshot) | A1 |
+| Release build (`scripts/build-all.sh --release`) | 75/75 ok, 468 s | A2 |
+| Test suite (`scripts/test-all.sh`) | 61/75 ok, 14 failed, 1,070 s | A2 |
+| Benchmarks | 72 `results.md` / 73 `bench.py`; missing for `cedit`, `maze-3d`, `retro-maze-3d`, `snake` | A2 |
+| `build.ps1` | 40 functional, 28 explicit unsupported, 2 silent no-ops, 4 missing (snapshot) | A3 |
+| `--sanitize=none` in `build.sh` | 71 of 76 current scripts; missing in `cmemcached`, `tic-tac-toe`, `maze-3d`, `retro-maze-3d`, `snake` | rechecked @ `d192974` |
+| Release `v1.0.0` assets | 88 checksummed; 17 macOS + 11 Linux project binaries (incl. 16 demo binaries, 44 tarballs) | A1 |
+| Compiler pin | repo & SDK `0.3.3-alpha`; upstream latest `0.4.0-alpha` | A1/A3/A4 |
+| Modern C+ adoption | 30 YES / 32 PARTIAL / 12 NO (74 projects) | A4 |
+| Raw allocation call sites | 3,119 across 55 projects (`malloc`/`calloc`/`realloc`/`free`/`strdup`) | A4 |
+
+## 2. What changed since the audit snapshot
+
+Reconciled on `develop` @ `d192974` (2026-12-26):
+
+- **`cwasm` shipped** (PR #102, issue HAS-31) — the last mission item that was undelivered at audit time. README now says 75 projects / 68 apps / 7 games, matching the tree.
+- **Phase 2 production upgrades landed**: `cgimp` browser-playable WASM (#107), `cbrowser` production desktop browser (#109), `smoo` production editor (#110), `theos-reader` production reader (#111).
+- Still open and verified on current `develop`: `v1.0.0` release table in root README (18/12 claims, dead links), `continue-on-error` in `.github/workflows/ci.yml`, "memory-safe" wording in `README.md` and `docs/BUILDING.md`, the five release scripts without `--sanitize=none`, `maze-3d`/`retro-maze-3d`/`snake` still without `tests/`, `benchmarks/`, `docs/screenshots/<project>/` and `build.ps1`; `cedit` still without a benchmark. The three games now carry `wasm/` builds and a `.png` screenshot inside `games/<slug>/` (A1-17 still applies).
+
+## 3. Severity model
+
+| Level | Definition | Gate |
 | --- | --- | --- |
-| A1-01 | Critical | Release v1.0.0 covers 17 of 74 projects and is built from a 21-project tag in the retired layout |
-| A1-02 | High | README release table has 5 dead asset links and wrong binary counts (18/12 vs 17/11) |
-| A1-03 | High | Release title/body/asset-count disagree; 4 tag-era projects never shipped |
-| A1-04 | High | "Every dist binary is the same build that ships in the release" is false |
-| A1-05 | High | Current release.yml cannot reproduce the published asset set |
-| A1-06 | High | Compiler pin (0.3.3-alpha) conflicts with upstream 0.4.0-alpha; sources fail under 0.4.0-alpha |
-| A1-07 | High | CI build and test steps are `continue-on-error: true` — red builds/tests pass CI |
-| A1-08 | Medium | Release workflow silently drops projects that fail to build |
-| A1-09 | Medium | All 44 release tarballs contain a macOS AppleDouble `._` member |
-| A1-10 | Medium | README's "all ✅ shipped, each with a release build, tests and screenshots" is false for 4 projects |
-| A1-11 | Medium | Project-count drift across README, CONTRIBUTING, ROADMAP |
-| A1-12 | Medium | Benchmark table covers 70 of 74 projects |
-| A1-13 | Medium | Platform claims (macOS/Linux/Windows badge, per-project READMEs) exceed what builds and releases support |
-| A1-14 | Medium | CI has no Windows job and no check that coverage/release state matches the repo |
-| A1-15 | Low | Four games have no `build.ps1` |
-| A1-16 | Low | Two `build.sh` files are committed non-executable (`100644`) |
-| A1-17 | Low | Three games keep screenshots inside `games/<slug>/` instead of `docs/screenshots/<slug>/` |
-| A1-18 | Low | Stale release-workflow comments ("21 showcase projects", Windows premise) |
-| A1-19 | Low | `combined-checksums` is all-or-nothing per platform |
-| A1-20 | Info | Checksums, archive permissions and binary identity verify (pass) |
+| **P0 — Release blocker** | Published or documented artifact contradicts the project's core promise; hidden red state; an unsafe claim a reader would rely on. | Must be fixed before any release or public showcase update. |
+| **P1 — Must fix (Phase 2)** | False public claim, missing required deliverable, benchmark integrity defect, absent critical control. | Must close in Phase 2. |
+| **P2 — Should fix** | Stale or incorrect information, inconsistent methodology, missing hardening. | Schedule in Phase 2/3. |
+| **P3 — Hygiene** | Polish, metadata, edge cases. | Best-effort. |
 
----
+A1 used Critical/High/Medium/Low, A2 used P1–P3, A3 used HIGH/MEDIUM/LOW, A4 used adoption verdicts. They are normalised here to P0–P3.
 
-### A1-01 — Critical — Release v1.0.0 covers 17 of 74 projects and is built from the retired layout
+## 4. Consolidated findings register
 
-- **Severity:** Critical
-- **Affected files:** GitHub release `v1.0.0`, tag `v1.0.0`, `README.md` lines 18–41
-- **Reproduction:**
-  ```sh
-  export GH_TOKEN=$(gh auth token --user haseeb-heaven)
-  gh release view v1.0.0 -R haseeb-heaven/awesome-c-plus --json assets --jq '.assets|length'   # 91
-  git log -1 --format='%H %ci' v1.0.0        # a06f2c2 2026-12-25 16:15:56 +0530
-  git rev-list --count v1.0.0..HEAD          # 78
-  git ls-tree --name-only v1.0.0             # ai-agents apps-desktop cli-devtools compilers-infra games-3d dist ...
-  ```
-- **Evidence:** the 91 assets are 17 macOS project binaries, 11 Linux project
-  binaries, 16 demo binaries, 44 `.tar.gz`, 3 checksum files. 57 current
-  projects have no macOS binary and 63 have no Linux binary. The tag tree has 21
-  project folders in the retired category layout with a flat top-level `dist/`;
-  `develop` uses `apps/` + `games/` with per-project `dist/`. Full breakdown in
-  `RELEASE_VERIFICATION.md` §1 and §5.
-- **Recommended fix:** cut `v1.1.0` from current `develop` with the release
-  workflow after A1-05/A1-08 are fixed; either delete or mark `v1.0.0` as
-  historical, and stop linking it as "every app and game".
-- **Acceptance criteria:** a release whose asset list contains
-  `<slug>-macos-arm64.tar.gz` for all 74 projects that build on macOS (and
-  Linux for the supported set), generated by a workflow run whose log lists
-  `Built 74 macos-arm64 binaries`; README links resolve (`curl -sI` 200).
-- **Workstream:** A1 (release).
+`Status` is the state of the finding on `develop` @ `d192974` where it was rechecked; otherwise it reflects the source report.
 
-### A1-02 — High — README release table has 5 dead links and wrong counts
+### P0 — Release blockers
 
-- **Severity:** High
-- **Affected files:** `README.md` lines 18–19, 28, 39, 41
-- **Reproduction:**
-  ```sh
-  rg -n "18 macOS|12 Linux|all 18 apps" README.md
-  gh release view v1.0.0 -R haseeb-heaven/awesome-c-plus --json assets --jq '.assets[].name'
-  ```
-- **Evidence:** README says "18 macOS arm64 binaries, 12 Linux x86_64 binaries"
-  and "all 18 apps and games". The release has 17 project binaries on macOS and
-  11 on Linux. Of 31 unique release links in README, 5 are 404:
-  `cpython-macos-arm64.tar.gz`, `cpython-linux-x86_64.tar.gz`,
-  `cbrowser-macos-arm64.tar.gz`, `doom-cplus-macos-arm64.tar.gz`,
-  `doom-cplus-linux-x86_64.tar.gz`. The README also claims "the `catatui` asset
-  is `batatui` renamed; its macOS arm64 binary is still attached as
-  `batatui-macos-arm64`" — no `batatui` asset exists; `catatui-macos-arm64`
-  does.
-- **Recommended fix:** regenerate the release table from the actual asset list
-  (one link per existing asset; drop the `batatui` note), or better, add a CI
-  check that every release URL in README exists (A1-14).
-- **Acceptance criteria:** script comparing `README.md` release links against
-  `gh release view --json assets` reports 0 missing and count sentences match
-  the asset list.
-- **Workstream:** A1 (release/docs).
-
-### A1-03 — High — Release title/body/asset-count disagree; 4 tag-era projects never shipped
-
-- **Severity:** High
-- **Affected files:** GitHub release `v1.0.0` (title, body), tag tree
-- **Reproduction:** `gh release list -R haseeb-heaven/awesome-c-plus` and the
-  release body.
-- **Evidence:** the release name is `C+ Showcase v1.0.0 — 21 apps & games in C+`;
-  the body opens `# C+ Showcase v1.0.0 — 17 apps & games in C+` and says
-  "Every project in the showcase (15 under `apps/`, 2 under `games/`)". The
-  tag's 21 projects include `crow-flock`, `doom-cplus`, `marrow-diorama`,
-  `raylib-cplus` — none of which has an asset. The body also says Linux covers
-  "the 11 CLI/server tools", contradicting the README's 12.
-- **Recommended fix:** release notes are generated by
-  `.github/workflows/release.yml` from the build summary (counts produced by the
-  workflow), not hand-written.
-- **Acceptance criteria:** the release title, body and asset list agree on
-  project count and platform split.
-- **Workstream:** A1 (release).
-
-### A1-04 — High — "Every dist binary is the same build that ships in the release" is false
-
-- **Severity:** High
-- **Affected files:** `README.md` ("Every binary in `<group>/<project>/dist/` is
-  the same build that ships in the release"), release assets
-- **Reproduction:** download the 17 macOS project binaries and compare bytes
-  with `apps/*/dist/*-macos-arm64`, `games/*/dist/*-macos-arm64`.
-- **Evidence:** 17 of 17 released project binaries differ from the tracked
-  `dist/` binaries on `develop` (`cmp`); 16 of 16 demo binaries are identical.
-  Every released binary also differs from the tag's `dist/` (see
-  `RELEASE_VERIFICATION.md` §6).
-- **Recommended fix:** make `dist/` binaries the only source of release assets
-  (package from `dist/`), or remove the sentence and regenerate both from one
-  build.
-- **Acceptance criteria:** SHA-256 of every released binary equals the SHA-256
-  of the corresponding tracked `dist/` binary, or the README no longer claims
-  they match.
-- **Workstream:** A1 (release).
-
-### A1-05 — High — Current release.yml cannot reproduce the published asset set
-
-- **Severity:** High
-- **Affected files:** `.github/workflows/release.yml`, `tests/release/test_release_archive.py`
-- **Reproduction:** read `release.yml`'s build loop and upload steps; compare
-  with the release asset list.
-- **Evidence:** the workflow skips `apps/demos` (`[ "$dir" = "apps/demos" ] &&
-  continue`) yet 16 demo binaries are attached; it uploads only
-  `archives/*` (and the test asserts raw staging binaries are never uploaded)
-  yet 44 raw binaries are attached. The published assets therefore come from an
-  older workflow or manual uploads.
-- **Recommended fix:** either reintroduce demos into the workflow and stop
-  attaching raw binaries (update README), or update the workflow and its test to
-  match the intended contract; then regenerate the release once so assets and
-  workflow agree.
-- **Acceptance criteria:** a fresh `workflow_dispatch` run on `develop` produces
-  the same set of asset names as the published release, and
-  `tests/release/test_release_archive.py` passes against that state.
-- **Workstream:** A1 (release/CI).
-
-### A1-06 — High — Compiler pin conflicts with upstream; sources fail under 0.4.0-alpha
-
-- **Severity:** High
-- **Affected files:** `scripts/bootstrap-toolchain.sh`, `docs/BUILDING.md`,
-  `docs/CONVENTIONS.md`, every `build.sh`/`build.ps1` message, sources with
-  embedded `0.3.3-alpha` strings
-- **Reproduction:**
-  ```sh
-  gh release list -R haseeb-heaven/c-plus            # v0.4.0-alpha 2026-12-25, v0.3.3-alpha 2026-12-23
-  gh release view v0.4.0-alpha -R haseeb-heaven/c-plus --json assets \
-    --jq '.assets[].name'                            # includes windows-x86_64.zip, windows-arm64.zip, macos-x86_64
-  gh release download v0.4.0-alpha -R haseeb-heaven/c-plus -p 'cplus-v0.4.0-alpha-macos-arm64.tar.gz'
-  mkdir -p /tmp/cplus040 && tar xzf cplus-v0.4.0-alpha-macos-arm64.tar.gz -C /tmp/cplus040
-  cp -R apps/uq /tmp/compat-uq && cd /tmp/compat-uq
-  CPLUS=/tmp/cplus040/bin/c+ bash ./build.sh --release   # 36 errors
-  ```
-- **Evidence:** repo pins `v0.3.3-alpha` everywhere (bootstrap default, docs,
-  build-script error text, compiled-in version strings, installed toolchain
-  `C+ 0.3.3-alpha`). Upstream latest is `v0.4.0-alpha` (2026-12-25T18:20:36Z)
-  and is the first release with Windows compiler archives. Sampled builds under
-  0.4.0 fail: `uq` 36 errors (`[CPLUS-FFI] snprintf … as index`), `catatui` 2,
-  `csqlite` 27, `cpython` 2 (`[CPLUS-LIFETIME]` dangling `g_ast`). So the pin is
-  code-enforced and an upgrade is a migration.
-- **Recommended fix:** treat the 0.4.0-alpha upgrade as a dedicated migration
-  item (fix `[CPLUS-FFI] snprintf` and lifetime findings project-wide, add a
-  toolchain-version matrix in CI), and update the pin + docs in the same change;
-  until then keep `v0.3.3-alpha` documented as intentional.
-- **Acceptance criteria:** either all 74 projects build and pass tests under
-  `v0.4.0-alpha` with the pinned version switched in
-  `bootstrap-toolchain.sh` and docs, or docs explicitly state that 0.3.3-alpha
-  is pinned and why.
-- **Workstream:** A1 (pin verification) → A4 (migration).
-
-### A1-07 — High — CI build/test steps are `continue-on-error: true`
-
-- **Severity:** High
-- **Affected files:** `.github/workflows/ci.yml` lines 99–110
-- **Reproduction:** `rg -n "continue-on-error|Best effort" .github/workflows/ci.yml`
-- **Evidence:**
-  ```
-  104: - name: Build all projects (release, best effort)
-  105:   continue-on-error: true
-  108: - name: Run all tests (best effort)
-  109:   continue-on-error: true
-  ```
-  with the comment "Once all projects have merged, remove `continue-on-error`
-  from these two steps so failures block the PR." All 74 projects have merged.
-  Today a PR whose builds and tests all fail still gets a green CI check; only
-  `scaffold-check`, `showcase-site` (node + wasm tests) and `c+ --version` are
-  blocking.
-- **Recommended fix:** drop `continue-on-error` from both steps (and from the
-  workflow contract), keep the ok/failed summary in the log.
-- **Acceptance criteria:** a deliberately broken `build.sh` or failing test
-  makes the `build-and-test` job fail; a clean `develop` run is green on both
-  matrix OSes.
-- **Workstream:** A1 (CI) → Phase 2 fix.
-
-### A1-08 — Medium — Release workflow silently drops projects that fail to build
-
-- **Severity:** Medium
-- **Affected files:** `.github/workflows/release.yml` build loops
-- **Reproduction:** read `release.yml` lines ~95–140 (Linux) and ~220–260
-  (macOS); the job fails only if `${#built[@]} -eq 0`.
-- **Evidence:** a failing project is logged `SKIP` and omitted; there is no
-  expected-project list or minimum count. This is the mechanism that leaves a
-  release missing 57 of 74 projects while the job reports success.
-- **Recommended fix:** derive the expected project list from `apps/*`
-  + `games/*`, fail if any expected project is skipped (with an explicit
-  allowlist for macOS-only/Linux-unsupported projects), and publish the
-  built/skipped lists into the release body.
-- **Acceptance criteria:** removing one project's build.sh or breaking one build
-  fails the release job; the workflow summary enumerates built and skipped
-  projects and count.
-- **Workstream:** A1 (release/CI).
-
-### A1-09 — Medium — All 44 release tarballs contain a macOS AppleDouble `._` member
-
-- **Severity:** Medium
-- **Affected files:** `scripts/package-release.sh`, release assets
-- **Reproduction:**
-  ```sh
-  tar -tzvf uq-macos-arm64.tar.gz     # ._uq-macos-arm64  then  uq-macos-arm64
-  ```
-- **Evidence:** 44/44 archives have two members: the binary (`0755`, identical
-  to the raw asset) and a `._<name>` AppleDouble entry (avg 163 bytes). On Linux
-  extraction this leaves a junk file beside the executable.
-- **Recommended fix:** in `scripts/package-release.sh` create archives with
-  `COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -czf …` (or `bsdtar
-  --no-xattrs`), and extend `tests/release/test_release_archive.py` to assert a
-  single member.
-- **Acceptance criteria:** every archive has exactly one member, mode 0755, name
-  equal to its basename.
-- **Workstream:** A1 (release).
-
-### A1-10 — Medium — "all ✅ shipped, each with a release build, tests and screenshots" is false for 4 projects
-
-- **Severity:** Medium
-- **Affected files:** `README.md` line 108, `apps/maze-3d`→`games/maze-3d`,
-  `games/snake`, `games/retro-maze-3d`, `apps/cedit`
-- **Reproduction:** query `PROJECT_INVENTORY.json` for `tests.exists == false`
-  or `benchmark.bench_py == null` or `dist.artifacts == []`.
-- **Evidence:** `maze-3d`, `retro-maze-3d`, `snake` have no `tests/<project>/`
-  directory, no benchmark, no `dist/` binary and no `docs/screenshots/<project>/`
-  directory (their screenshot lives in `games/<slug>/<slug>-wasm.png`); `cedit`
-  has no `benchmarks/cedit/bench.py` or `results.md`. README line 108 still
-  claims all 74 are "all ✅ shipped, each with a release build, tests and
-  screenshots"; line 99 says "These 73 projects".
-- **Recommended fix:** add the missing test dirs (even a minimal
-  build/run/selftest e2e), benchmarks and dist binaries for the four projects,
-  or annotate the README; correct the "73" to "74".
-- **Acceptance criteria:** every one of the 74 entries in
-  `PROJECT_INVENTORY.json` has non-null `tests.test_file_count > 0`, `bench_py`,
-  `results_md`, `screenshots.count > 0` and `dist.artifacts` (or the README
-  explains the exception).
-- **Workstream:** A1 (inventory) → Phase 2/3 fixes.
-
-### A1-11 — Medium — Project-count drift across docs
-
-- **Severity:** Medium
-- **Affected files:** `README.md:99`, `CONTRIBUTING.md:4`, `docs/ROADMAP.md:14`
-- **Reproduction:** `rg -n "working projects|These 73 projects|shipped projects" README.md CONTRIBUTING.md docs/ROADMAP.md`
-- **Evidence:** README line 99 says "These 73 projects"; `CONTRIBUTING.md:4`
-  says "showcase of 17 working projects"; `docs/ROADMAP.md:14` says "29 shipped
-  projects under `apps/` (22) and `games/` (7)" and still lists retired slugs
-  (`python-parser`, `red-browser`, `batatui`). Actual: 74 (67 + 7).
-- **Recommended fix:** make counts generated (a docs test) or update the three
-  files; retire or rewrite ROADMAP.
-- **Acceptance criteria:** a repository grep finds only `74` / `67` / `7` for
-  project counts in README, CONTRIBUTING and ROADMAP.
-- **Workstream:** A1 (docs counts) → A3.
-
-### A1-12 — Medium — Benchmark table covers 70 of 74 projects
-
-- **Severity:** Medium
-- **Affected files:** `README.md` benchmark table, `benchmarks/cedit`, the three games
-- **Reproduction:** count `**[slug](benchmarks/slug/results.md)**` rows in README
-  (`70`) and compare against the 74 project slugs.
-- **Evidence:** missing rows: `cedit`, `maze-3d`, `retro-maze-3d`, `snake`. The
-  same three games are listed in the gallery with the note "no benchmark table".
-- **Recommended fix:** add `bench.py` + `results.md` for the four (a simple
-  self-test timing for the games is enough), or explicitly list them as
-  benchmark-exempt in the README table.
-- **Acceptance criteria:** benchmark table rows == project count (or documented
-  exemptions).
-- **Workstream:** A1 (inventory) / A2 (benchmarks).
-
-### A1-13 — Medium — Platform claims exceed build and release support
-
-- **Severity:** Medium
-- **Affected files:** `README.md:7` badge, project READMEs, `build.ps1` files, `.github/workflows/release.yml`
-- **Reproduction:** see `RELEASE_VERIFICATION.md` §5; compare
-  `PROJECT_INVENTORY.json` `release_v1_0_0`, `build.build_ps1_status`,
-  `readme.claims`.
-- **Evidence:** README badge advertises `macOS | Linux | Windows`; 0 Windows
-  assets exist (release job `if: false`), 11/74 have Linux assets, 46 projects
-  have a functional `build.ps1`, 24 explicitly decline Windows, 4 have none.
-  25 project READMEs mention Windows while their `build.ps1` refuses to build or
-  is missing (e.g. `cbash` README says "`build.ps1` builds `bin/cbash.exe`" but
-  `apps/cbash/build.ps1` prints "does not target native Windows" and exits 1).
-  60 project READMEs mention Linux although no Linux release asset exists.
-- **Recommended fix:** either (a) keep the Windows badge only after the
-  0.4.0-alpha migration enables Windows builds, or (b) change the badge to
-  `macOS | Linux (source)` and add a per-project support matrix generated from
-  `build.sh`/`build.ps1`; fix the `cbash` README sentence.
-- **Acceptance criteria:** README platform badge matches the release asset
-  matrix; no project README claims a platform its build script refuses.
-- **Workstream:** A1 (platform claims) / A3.
-
-### A1-14 — Medium — CI has no Windows job and no release/coverage assertions
-
-- **Severity:** Medium
-- **Affected files:** `.github/workflows/ci.yml`, `tests/release/test_release_archive.py`
-- **Reproduction:** read `ci.yml` matrix (`os: [macos-latest, ubuntu-latest]`);
-  run `python3 -m unittest tests/release/test_release_archive.py` (passes).
-- **Evidence:** CI only checks workflow *text* for release packaging; it never
-  checks the published release (5 dead README links, 57 missing projects) and
-  has no Windows runner. `tests/release` only runs inside `scripts/test-all.sh`,
-  which is non-blocking (A1-07).
-- **Recommended fix:** add a blocking `release-consistency` CI job (asset names
-  vs README links vs `PROJECT_INVENTORY`/project dirs) and make
-  `tests/release` a blocking step; add a Windows job once 0.4.0-alpha is adopted.
-- **Acceptance criteria:** a PR that adds a project or edits a release link
-  fails CI if the README/release mapping is inconsistent; a Windows job reports
-  status.
-- **Workstream:** A1 (CI).
-
-### A1-15 — Low — Four games have no `build.ps1`
-
-- **Severity:** Low
-- **Affected files:** `games/maze-3d`, `games/pacman`, `games/retro-maze-3d`, `games/snake`
-- **Reproduction:** loop over `apps/*/build.ps1 games/*/build.ps1`.
-- **Evidence:** 70 of 74 projects have `build.ps1`; the four above have only
-  `build.sh`. CREW.md requires a `build.ps1` (functional or explicitly
-  unsupported).
-- **Recommended fix:** add `build.ps1` scripts that either build or exit with
-  the documented "no Windows C+ compiler for 0.3.3-alpha" message.
-- **Acceptance criteria:** every project folder contains `build.sh` and
-  `build.ps1`.
-- **Workstream:** A1 (inventory).
-
-### A1-16 — Low — Two `build.sh` files are non-executable in git
-
-- **Severity:** Low
-- **Affected files:** `apps/ccoreutils/build.sh`, `apps/chaproxy/build.sh`
-- **Reproduction:** `git ls-files -s apps/ccoreutils/build.sh apps/chaproxy/build.sh`
-  → both `100644` (compare `apps/uq/build.sh` `100755`).
-- **Evidence:** scripts invoke them as `bash ./build.sh`, so current runners
-  work, but `./build.sh` directly fails and the file mode breaches convention.
-- **Recommended fix:** `git update-index --chmod=+x` and re-commit.
-- **Acceptance criteria:** all 74 `build.sh` files are `100755`.
-- **Workstream:** A1 (inventory).
-
-### A1-17 — Low — Three games keep screenshots outside `docs/screenshots/<project>/`
-
-- **Severity:** Low
-- **Affected files:** `games/maze-3d/maze3d-wasm.png`, `games/retro-maze-3d/retro-maze-wasm.png`, `games/snake/snake-wasm.png`
-- **Reproduction:** `git ls-files 'games/*/*.png'`
-- **Evidence:** CREW.md layout requires `docs/screenshots/<project>/`; these
-  three games have no directory there and their READMEs point into `games/`.
-- **Recommended fix:** move the PNGs to `docs/screenshots/<slug>/` and update
-  the README image paths (and the root README rows).
-- **Acceptance criteria:** `docs/screenshots/<slug>/` exists for all 74 projects
-  and all README `src=` paths under `games/` resolve.
-- **Workstream:** A1 (inventory).
-
-### A1-18 — Low — Stale release-workflow comments
-
-- **Severity:** Low
-- **Affected files:** `.github/workflows/release.yml` lines 24–28, 296–324
-- **Reproduction:** `rg -n "21 showcase|macOS-only by design" .github/workflows/release.yml`
-- **Evidence:** the disabled Windows job comment says "not been validated
-  against the 21 showcase projects" (now 74) and the header says "A few
-  projects are macOS-only by design" listing only 5, while 63 projects have no
-  Linux asset. The Windows comment also states no Windows compiler binary
-  exists, which is true only for 0.3.3-alpha.
-- **Recommended fix:** update the comments to reference the 74 projects, the
-  platform matrix, and the 0.4.0-alpha Windows compilers.
-- **Acceptance criteria:** no hard-coded stale counts in workflow comments.
-- **Workstream:** A1 (CI docs).
-
-### A1-19 — Low — `combined-checksums` is all-or-nothing per platform
-
-- **Severity:** Low
-- **Affected files:** `.github/workflows/release.yml` (`combined-checksums` job)
-- **Reproduction:** read `needs: [linux-x86_64, macos-arm64]`.
-- **Evidence:** if either platform job fails, `SHA256SUMS.txt` is not written
-  and the release keeps a stale combined file (currently correct: 88 entries).
-- **Recommended fix:** run `combined-checksums` with `if: always()` and merge
-  whichever per-platform checksum files exist, or make it fail loudly with the
-  release blocked.
-- **Acceptance criteria:** partial failure is visible and not silently absorbed.
-- **Workstream:** A1 (release).
-
-### A1-20 — Info — Checksums, archive permissions and binary identity verify
-
-- **Severity:** Info (pass)
-- **Evidence:** 88/88 entries in `SHA256SUMS.txt` verify (`shasum -a 256 -c`),
-  66/66 macOS and 22/22 Linux; every archive's real member is `0755` and
-  byte-identical to the raw asset; macOS binaries are Mach-O arm64, Linux
-  binaries ELF x86-64; `uq --help`, `mu --version` (`mu 0.1.0`), `catatui
-  --version` (`catatui 0.1.0`) run after `chmod +x`.
-- **Recommended fix:** none; keep the verification in CI after the release
-  regeneration (A1-14).
-- **Workstream:** A1.
-
-## 3. CI audit (summary of the workflow state)
-
-| Workflow | Trigger | Blocking checks | Problem |
+| Master ID | Finding | Sources | Status |
 | --- | --- | --- | --- |
-| `ci.yml` | push/PR to `develop`, dispatch | `scaffold-check` (file presence + `bash -n`), `showcase-site` (node + wasm tests), `c+ --version` | `Build all projects` and `Run all tests` have `continue-on-error: true` (A1-07); matrix is macOS + Linux only (A1-14); no benchmark/coverage/release check |
-| `release.yml` | tag `v*`, dispatch | archives uploaded | per-project skips tolerated (A1-08); Windows job `if: false` (A1-13); cannot reproduce published assets (A1-05); `._` members (A1-09) |
-| `pages.yml` | push to `develop` touching `web/**`, dispatch | showcase gallery tests | fine |
+| **MA-01** | Release `v1.0.0` is a retired-layout snapshot covering 17/75 macOS and 11/75 Linux projects; 5 README download links 404; release binaries ≠ committed `dist/` binaries (17/17 hashes differ); 44 tarballs carry AppleDouble `._` members. | A1-01, A1-02, A1-03, A1-04, A1-09, A3-PLAT-01, A3-DOC-01, A3-DOC-05, A3-SEC-03, A2-PQ-002 | Open |
+| **MA-02** | CI hides failures: `continue-on-error: true` on build and test steps, release workflow skips failed projects and cannot reproduce the published asset set, no coverage/release-consistency assertions, no Windows job, unpinned actions. | A1-05, A1-07, A1-08, A1-14, A1-19, A3-DOC-13, A3-SEC-04 | Open |
+| **MA-03** | Test suite is not green: 61/75 ok, 14 failed — 3 real defects (`cformat` idempotency includes intentionally invalid example; `stillroom-backend` message mismatch; `pacman` browser gameplay assertions) and 11 GUI failures on a locked session because tests are not lock-aware. | A2-PQ-004, A2-PQ-005, A2-PQ-006, A2-PQ-007, A2-PQ-009 | Open |
+| **MA-04** | Safety overclaim: root README/BUILDING say "the memory-safe, C-compatible language" while the compiler docs say experimental alpha and not memory-safe in every situation; 50/74 build scripts use `--no-werror`, none `--strict`; 6 ObjC shims (3,479 LOC) outside C+ analysis; `cmemcached` and `tic-tac-toe` dist binaries link `libclang_rt.ubsan_osx_dynamic.dylib`; WASM pipeline is lower-only; safety limits unstated. | A3-SAFE-01…07, A2-PQ-003, A3-DOC-03 | Open |
 
-## 4. Bottom line for Phase 2
+### P1 — Must fix in Phase 2
 
-Priorities in order: A1-01/A1-03/A1-02 (regenerate the release from `develop`
-and regenerate the README release table from the asset list), A1-05/A1-08/A1-09
-(fix the release pipeline before cutting the new tag), A1-07/A1-14 (make build,
-test and release-consistency checks blocking), then A1-06 (0.4.0-alpha
-migration, which also unlocks Windows), then the inventory gaps (A1-10, A1-12,
-A1-15–A1-17) and doc count drift (A1-11, A1-13).
+| Master ID | Finding | Sources | Status |
+| --- | --- | --- | --- |
+| **MA-05** | Compiler pin conflict: repo/SDK pin `0.3.3-alpha`; upstream ships `0.4.0-alpha` (first with Windows compilers). 4/4 sampled projects fail under 0.4.0 (`uq` 36 errors, `catatui` 2, `csqlite` 27, `cpython` 2). Upgrading is a migration, not a version bump. | A1-06, A3-SAFE-06, A3-PLAT-07, A4 | Open — decision |
+| **MA-06** | Missing deliverables: `maze-3d`, `retro-maze-3d`, `snake` have no tests, benchmarks, `docs/screenshots/` directory, `dist` binary or `build.ps1`; `cedit` has no benchmark; root README claims every project ships tests/benchmarks/screenshots and benchmark table covers only 70/74; screenshots kept inside `games/<slug>/`. | A2-PQ-001, A2-PQ-008, A1-10, A1-12, A1-15, A1-17, A3-PLAT-02, A3-DOC-02, A2-BM-008 | Open |
+| **MA-07** | Benchmark correctness defects: `mu` RSS unit bug reports 2,032 KiB as "2,080,768 KB" and its results table is stale; `cshell-parser` README headline mixes in-process 133 ms with cold `dash` 62 ms (true cold ratio 4.5x slower vs dash, 8.1x vs bash); `sewing-pattern` table contradicts its own JSON; `cblender` 2,310x compares different algorithms; `cpip` reports best-of as median; `crsync` prose 4.1x vs table 5.1x; `macos-launcher` CPU 1.5% vs JSON 0.1%; `mu` README hides 6–8x streaming slowdown. | A2-BM-001…009 | Open |
+| **MA-08** | Headline comparability: several root-README ratios compare non-equivalent work, platforms or measurement boundaries (`caudacity`, `ccplus`, `ccurl` Rosetta, `cnginx` vs Python, `cpg` TCP vs in-process, `cduck` parse-per-query vs preloaded, `cleveldb` SQLite journal OFF, `cinkscape` in-process vs process, `cobs` resolution mismatch, `cformat` different output, `cwriter` pandoc under load, `cwireshark` tcpdump raw, `csqlite` fastest-only, `csql-parser`, `ctreesitter`, `cprometheus` mislabeled sample count, `cwget` queue row, `cbrowser` external figures). | A2-BM-010, A2-BM-013, A2-BM-015, A2-BM-016 | Open |
+| **MA-09** | Benchmark method hygiene: statistic varies (best-of/single run where peers use medians), warm-ups mostly unstated, machine/host-load disclosure uneven, flags and baseline provenance unrecorded; cross-document verdict contradictions (`rivet-actors` 1.5x slower vs 1.93x faster; `cplusdb` 4.5x vs 1.20x; `stillroom-backend` 1.7x vs 1.23x); legacy baseline (`bison 2.3`). | A2-BM-004, 005, 006, 007, 008, 010, 011, 012, 014, A2-PQ-009 | Open |
+| **MA-10** | Release pipeline/provenance: `release.yml` skips `apps/demos`, uploads archives though 44 raw binaries were attached, does not emit `._`-free tarballs, no reproducible-build metadata or toolchain provenance, no signing. | A1-05, A1-08, A1-09, A1-19, A3-SEC-03, A3-SEC-06 | Open |
+| **MA-11** | Supply-chain controls missing: no `SECURITY.md`, no SBOM, incomplete licence inventory (`doom-cplus` is GPL-2.0 vs "Everything MIT"), `bootstrap-toolchain.sh` does not verify the compiler tarball checksum, CI actions tag-pinned, no static analysis/fuzzing/sanitizer runs, no automated secret scanning (manual scan found none). | A3-SEC-01…08 | Open |
+| **MA-12** | Platform support overstated: badge claims Windows; no Windows compiler exists so all `build.ps1` scripts are unexecuted (2 are silent no-ops, 4 missing, 28 explicitly unsupported); Linux unverified in current tree and only 11/74 release assets; 25 project READMEs mention Windows where `build.ps1` declines; "only system library + SDL3" is false for 24 binaries; build-script contract drift (`--debug`, `CPLUS` vs `CPLUS_BIN`, output paths). | A1-13, A1-15, A3-PLAT-02…08, A3-DOC-06, A3-DOC-07, A3-DOC-12 | Open |
+| **MA-13** | Documentation drift: `CONTRIBUTING` says 17 projects / everything MIT; `docs/ROADMAP.md` is a stale Phase-0 snapshot; `docs/overviews/*` test counts stale (8 mismatches); broken images in `cduck`/`cgimp`; BUILDING claims every project commits a dist binary and the CI description is stale; project count drift across docs (README now 75 at `d192974`, but internal prose still needs one source of truth). | A3-DOC-04, 08, 09, 10, 11, 12, A1-11 | Open |
+| **MA-14** | Modern C+ adoption is partial: 30 YES / 32 PARTIAL / 12 NO; 55 projects still call raw allocation (3,119 sites); 0 projects use `defer`, `try`/`catch` or memory pools; no bounds annotations; `CPLUS_NULLABLE` is advisory and not lifetime safety. | A4 (audit + migration plan) | Open — plan approved? |
+
+### P2 — Should fix
+
+| Master ID | Finding | Sources | Status |
+| --- | --- | --- | --- |
+| **MA-15** | `cobs` reports "no display available for capture" before validating malformed RTMP URLs. | A2-PQ-010 | Open |
+| **MA-16** | Dependency documentation incomplete for game READMEs; root "self-contained" claim. | A2-PQ-011, A3-DOC-06 | Open |
+| **MA-17** | Ecosystem gaps (compiler + showcase): no official C+ LSP (HIGH), no package manager/manifest/lockfile (HIGH), no CPU/memory profiler integration, no `c+ fmt`, no shared-library authoring guide, no plugin ABI contract (LOW), no `c+ init` scaffolding (LOW), no doc generator (LOW). FFI, CMake/pkg-config, `c+ test/bench`, `cformat`, `clsp`, `cgdb`, grammars already exist. | A3-ECO-01…08 | Open |
+| **MA-18** | Build-script and workflow hygiene: two `build.sh` committed non-executable; stale release-workflow comments; `combined-checksums` all-or-nothing per platform; inputs/flags not uniformly documented. | A1-16, A1-18, A1-19, A3-PLAT-08 | Open |
+| **MA-19** | Toolchain bootstrap trust: `bootstrap-toolchain.sh` downloads without checksum verification; compiler release assets unsigned. | A3-SEC-03 | Open |
+
+### Verified pass (no action)
+
+| Check | Evidence |
+| --- | --- |
+| Release checksums | `shasum -a 256 -c SHA256SUMS.txt`: 88/88 OK |
+| Archive payloads | One real `0755` member per tarball, identical to raw asset (apart from the `._` member, MA-01) |
+| No live secrets | Manual scan in A3 |
+| Showcase manifest tests | `node tests/showcase/test_showcase.mjs`: 12/12 |
+| WASM tests | `python3 -m unittest tests/wasm/test_wasm.py`: 7/7 |
+| Windowed dist `--selftest` | 14/14 rc=0 |
+| Release builds | `scripts/build-all.sh --release`: 75/75 at snapshot |
+
+## 5. Release readiness assessment
+
+| Area | State | Verdict |
+| --- | --- | --- |
+| Source builds | 75/75 by `scripts/build-all.sh --release` | Pass |
+| Tests | 61/75, 3 real defects + 11 env-dependent | **Fail** (MA-03) |
+| Benchmarks | Present for 72/75; several integrity defects | **Conditional** (MA-06…09) |
+| Release artifacts | Stale, partial, unreproducible, unsigned | **Fail** (MA-01, MA-10) |
+| CI | Hides failures | **Fail** (MA-02) |
+| Docs accuracy | Multiple false/misleading claims | **Fail** (MA-04, MA-12, MA-13) |
+| Security posture | No SECURITY.md/SBOM/licence inventory | **Fail** (MA-11) |
+| Modern C+ | 30/74 full adoption | Tracked, not a release gate (MA-14) |
+
+**Bottom line:** do not publish a new release or point the public showcase site at new binaries until MA-01 through MA-04 are closed. [IMPLEMENTATION_ROADMAP.md](../IMPLEMENTATION_ROADMAP.md) sequences the work and states the exit gates.
+
+## 6. Methodology and reproducibility
+
+- **A1** generated the inventory from the checkout plus `gh release view v1.0.0 --json assets`, verified checksums with `shasum -a 256 -c`, and sampled compiler 0.4.0 compatibility builds in `/tmp/compat/`. Script: `~/.capy/work/a1/inventory.py`.
+- **A2** ran `scripts/build-all.sh --release` (468 s) and `scripts/test-all.sh` (1,070 s) on the device, re-ran individual benchmarks (including `benchmarks/mu/bench.py`) and compared prose against raw JSON. Per-project matrices and 73 benchmark reviews are in `docs/audit/quality_report.json`.
+- **A3** probed the installed compiler for static/runtime bounds and null checks, checked every build script's flags, fetched C+ compiler sources at `9c15a75` (`v0.4.0-alpha` docs), and ran the showcase/WASM test suites.
+- **A4** scanned 355 distinct `.cp`/`.hp` files with comments and strings stripped (examples, WASM, vendored excluded) and recorded per-project `file:line` evidence in `docs/MODERN_CPLUS_INVENTORY.json`.
+- Re-run any check after a fix; the register's acceptance criteria live with each finding in the source reports and are restated as task acceptance criteria in the roadmap.

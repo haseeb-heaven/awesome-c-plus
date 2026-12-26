@@ -1,3 +1,7 @@
+# Phase 1 Audit — index
+
+**Synthesis of all four workstreams (A1–A4):** [`MASTER_AUDIT.md`](MASTER_AUDIT.md) (P0–P3 register) and [`docs/IMPLEMENTATION_ROADMAP.md`](../IMPLEMENTATION_ROADMAP.md) (phased tasks and release gates). The pages below are the per-workstream evidence.
+
 # Phase 1 Audit A3 — documentation, safety, platform, security, ecosystem
 
 Snapshot: `haseeb-heaven/awesome-c-plus` at `331799e` (develop, 2026-12-26), toolchain `c+ 0.3.3-alpha`; compiler reference `haseeb-heaven/c-plus` at `9c15a75` (`v0.4.0-alpha` docs). No application source was modified.
