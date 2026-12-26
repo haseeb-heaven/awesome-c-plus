@@ -2,7 +2,7 @@
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 ![C+](https://img.shields.io/badge/C%2B-v0.3.3--alpha-6e40c9.svg)
-![Projects: 38](https://img.shields.io/badge/projects-38-brightgreen.svg)
+![Projects: 39](https://img.shields.io/badge/projects-39-brightgreen.svg)
 ![Release: v1.0.0](https://img.shields.io/badge/release-v1.0.0-blue.svg)
 ![Platform: macOS | Linux | Windows](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey.svg)
 
@@ -147,6 +147,7 @@ WASM smoke suite in `tests/wasm/`).
 | apps | **[macos-launcher](apps/macos-launcher/README.md)** | Fuzzy hotkey app launcher | Fuzzy match latency and time-to-launch | ✅ shipped |
 | apps | **[theos-reader](apps/theos-reader/README.md)** | Fast memory-mapped reading app for Theos Study Bible | Sustained 120 fps scroll, mmap startup time | ✅ shipped |
 | apps | **[sewing-pattern](apps/sewing-pattern/README.md)** | Cloth simulation and pattern layout tool | Simulation step rate and frame time | ✅ shipped |
+| apps | **[cobs](apps/cobs/README.md)** | Screen recorder and RTMP broadcaster (ScreenCaptureKit capture, VideoToolbox H.264, own MP4 muxer + inspector, SDL3 GUI) | 4 s capture rate and dropped frames vs ffmpeg avfoundation | ✅ shipped |
 | apps | **[cwriter](apps/cwriter/README.md)** | Rich-text document editor: headings, bold/italic/underline, lists, tables, images, find/replace, undo/redo, pagination, print preview, Markdown/HTML/RTF/`.cwd` import-export (SDL3) | Import/export, pagination and page-render timings | ✅ shipped |
 | apps | **[celf](apps/celf/README.md)** | ELF64 reader, writer and inspection utilities: header / sections / segments / symbols / relocations / dynamic / notes / strings / hex dump / check, minimal Linux executable and relocatable-object writer, byte and entry-point patching | Inspection latency and RSS vs system `objdump -h` | ✅ shipped |
 | apps | **[cssh](apps/cssh/README.md)** | SSH-2 client and transport in Modern C+ (curve25519, ed25519, AES-GCM, SFTP lite, ProxyJump) | Session setup + encrypted transfer vs OpenSSH `ssh`/`scp` | ✅ shipped |
@@ -303,6 +304,7 @@ One horizontal reel per group — each cell links to the project README. The row
 <td align="center" valign="top"><a href="apps/theos-reader/README.md"><img src="docs/screenshots/theos-reader/theos-reader-search.png" width="420" alt="search highlight for “fuzzy”"></a><br><b>theos-reader</b><br><sub>search highlight for “fuzzy”</sub></td>
 <td align="center" valign="top"><a href="apps/sewing-pattern/README.md"><img src="docs/screenshots/sewing-pattern/sewing-pattern.png" width="420" alt="sewing-pattern cloth simulation preview at rest"></a><br><b>sewing-pattern</b><br><sub>cloth constraint solver and pattern layout tool</sub></td>
 <td align="center" valign="top"><a href="apps/sewing-pattern/README.md"><img src="docs/screenshots/sewing-pattern/sewing-pattern-gust.png" width="420" alt="the cloth after a gust (G)"></a><br><b>sewing-pattern</b><br><sub>the cloth after a gust (G)</sub></td>
+<td align="center" valign="top"><a href="apps/cobs/README.md"><img src="docs/screenshots/cobs/gui-recording.png" width="420" alt="cobs SDL3 control panel previewing the desktop while recording"></a><br><b>cobs</b><br><sub>screen recorder and RTMP broadcaster</sub></td>
 <td align="center" valign="top"><a href="apps/cssh/README.md"><img src="docs/screenshots/cssh/session.png" width="420" alt="cssh running selftest, verbose exec and sftp transfers"></a><br><b>cssh</b><br><sub>SSH-2 client and transport</sub></td>
 </tr>
 <tr>
@@ -381,6 +383,7 @@ baseline details.
 | **macos-launcher** | In-process fuzzy query **10.207 µs**; cold CLI query **7.02 ms** median over 127 apps; GUI cold start 242.2 ms; idle RSS 78,624 KB | CLI time is dominated by process start | [results](benchmarks/macos-launcher/results.md) |
 | **theos-reader** | 42-row frame layout **1.981 µs** (21.2M rows/s); `--stats` 9.57 ms; GUI cold start **239.9 ms**; idle RSS 86,080 KB | Binary 123,024 B; idle CPU 4.4 % | [results](benchmarks/theos-reader/results.md) |
 | **sewing-pattern** | **360.69 µs/step** — 2,772 steps/s (**~46x realtime** at 60 Hz) for 384 particles / 1,418 constraints; max stretch 1.1201; GUI cold start 316.7 ms | 20,000 steps in 7.21 s | [results](benchmarks/sewing-pattern/results.md) |
+| **cobs** | 4 s @1920x1200, 30 fps target: **118 frames**, 29.5 fps delivered, **0 dropped**, 4.57 s wall; RTMP 90 frames in 3.77 s; release binary 253,864 B | ffmpeg 9.1 avfoundation: 116 frames @3360x2100, 29.0 fps, 5.36 s wall | [results](benchmarks/cobs/results.md) |
 | **cwriter** | Markdown → HTML **157.04 ms** (189 KB, 115 pages), Markdown → `.cwd` **45.44 ms**, layout **961 ms**, render page PNG **1,625 ms**; cold start **15.0 ms** | pandoc md → HTML 7,190 ms in the same session (**faster**); binary 453,224 B | [results](benchmarks/cwriter/results.md) |
 | **celf** | `sections` on a 796 KB Linux ELF **9.43 ms** (84.4 MB/s, 2,576 KiB RSS); `symbols` 9.19 ms; `check` 11.72 ms; `write exec` 9.38 ms; `--selftest` 17.87 ms (33 checks) | Apple LLVM `objdump -h` 87.14 ms median, 3,408 KiB RSS on the same file (celf **0.11x the time**, lower RSS); binary 167,528 B vs 200,560 B | [results](benchmarks/celf/results.md) |
 | **cssh** | connect+auth+exec **100.92 ms** median; 8 MiB SFTP get **237.56 ms** (33.7 MiB/s); binary 194,232 B | OpenSSH `ssh` 139.08 ms (1.38x faster); `scp` 940.56 ms (3.96x faster); `ssh cat` 990.92 ms (3.90x faster) | [results](benchmarks/cssh/results.md) |

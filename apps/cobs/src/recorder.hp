@@ -1,0 +1,46 @@
+/* cobs — recording session: bridge video sink -> MP4 muxer or RTMP publisher. */
+#ifndef COBS_RECORDER_HP
+#define COBS_RECORDER_HP
+
+#include <stdint.h>
+#include <stddef.h>
+#include "mp4.hp"
+#include "rtmp.hp"
+
+#define COBS_REC_FILE 0
+#define COBS_REC_STREAM 1
+
+typedef struct {
+    int mode;
+    CobsMp4 mp4;
+    CobsRtmp *rtmp;
+    int avc_header_sent;
+    int width;
+    int height;
+    int fps;
+    volatile int64_t frames;
+    volatile int64_t keyframes;
+    volatile int64_t bytes;
+    volatile int64_t skipped;
+    volatile int errors;
+    int64_t first_pts_us;
+    int64_t last_pts_us;
+    char last_err[256];
+    int failed;
+} CobsRecorder;
+
+int rec_open_file(CobsRecorder *r, const char *path, int faststart, int overwrite,
+                  int width, int height, int fps, char *err, size_t errcap);
+int rec_open_stream(CobsRecorder *r, const char *url, const char *key,
+                    int width, int height, int fps, char *err, size_t errcap);
+
+/* Matches cobs_video_sink; pass &recorder as the bridge user pointer. */
+void rec_on_sample(void *user, const uint8_t *avcc, size_t len, int64_t pts_us,
+                   int64_t dur_us, int is_key, const uint8_t *sps, int sps_len,
+                   const uint8_t *pps, int pps_len);
+
+int rec_close(CobsRecorder *r, char *err, size_t errcap);
+double rec_elapsed_s(const CobsRecorder *r);
+void rec_set_error(CobsRecorder *r, const char *msg);
+
+#endif

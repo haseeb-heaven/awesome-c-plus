@@ -1,0 +1,41 @@
+/* cobs — RTMP 1.0 publish client + FLV/AVC tag writer + AMF0 codec. */
+#ifndef COBS_RTMP_HP
+#define COBS_RTMP_HP
+
+#include <stdint.h>
+#include <stddef.h>
+
+#define RTMP_OK 0
+#define RTMP_ERR_ARG (-1)
+#define RTMP_ERR_NET (-2)
+#define RTMP_ERR_PROTO (-3)
+#define RTMP_ERR_REJECTED (-4)
+
+typedef struct CobsRtmp CobsRtmp;
+
+/* Opens the socket, performs the handshake and publishes to <url>/<key>. */
+CobsRtmp *rtmp_connect(const char *url, const char *key, char *err, size_t errcap);
+
+/* FLV AVC sequence header (sent once before the first keyframe). */
+int rtmp_send_avc_header(CobsRtmp *r, const uint8_t *sps, int sps_len,
+                         const uint8_t *pps, int pps_len, char *err, size_t errcap);
+
+/* One AVCC access unit as an FLV AVC video tag over RTMP. */
+int rtmp_send_video(CobsRtmp *r, const uint8_t *avcc, size_t len, int64_t pts_us,
+                    int is_key, char *err, size_t errcap);
+
+/* Non-blocking read of anything the server sent (pings, callbacks). */
+void rtmp_drain(CobsRtmp *r);
+
+void rtmp_close(CobsRtmp *r);
+
+int64_t rtmp_bytes_sent(const CobsRtmp *r);
+int64_t rtmp_video_frames(const CobsRtmp *r);
+int rtmp_last_server_code(const CobsRtmp *r, char *buf, size_t cap);
+
+/* Helpers exposed for the selftest / unit tests. */
+int rtmp_parse_url(const char *url, char *host, size_t hostcap, int *port,
+                   char *app, size_t appcap, char *err, size_t errcap);
+int rtmp_selftest(char *report, size_t cap);
+
+#endif

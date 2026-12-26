@@ -1,0 +1,96 @@
+/* cobs — ISO BMFF / MP4 muxer and inspector (Modern C+).
+ *
+ * Writes a standards-compliant H.264 video MP4 (ftyp, mdat, moov with
+ * avcC/stts/stss/stsc/stsz/stco or co64) and can parse the result back to
+ * verify it independently of the recorder.
+ */
+#ifndef COBS_MP4_HP
+#define COBS_MP4_HP
+
+#include <stdint.h>
+#include <stddef.h>
+#include <stdio.h>
+
+#define MP4_OK 0
+#define MP4_ERR_IO (-1)
+#define MP4_ERR_ARG (-2)
+#define MP4_ERR_EXISTS (-3)
+#define MP4_ERR_STATE (-4)
+
+typedef struct {
+    int64_t pts_us;
+    int64_t dur_us;
+    uint32_t size;
+    uint64_t offset; /* relative to the first payload byte of mdat */
+    uint8_t key;
+} CobsSample;
+
+typedef struct {
+    FILE *fp;
+    char path[1024];
+    char tmp_path[1024];
+    int faststart;
+    int dest_open;
+    int started;
+    int finalized;
+    int failed;
+    int width;
+    int height;
+    int fps;
+    uint8_t sps[160];
+    int sps_len;
+    uint8_t pps[64];
+    int pps_len;
+    CobsSample *samples;
+    size_t count;
+    size_t cap;
+    uint64_t payload_bytes;
+    uint64_t payload_base;
+    int64_t last_pts_us;
+    int64_t last_dur_us;
+    int dropped;
+} CobsMp4;
+
+typedef struct {
+    char major_brand[8];
+    int faststart;
+    uint64_t file_size;
+    int width;
+    int height;
+    int has_video;
+    char codec[16];
+    char profile_name[24];
+    int profile_idc;
+    int level_idc;
+    int avcc_len_size;
+    int sps_len;
+    int pps_len;
+    int64_t movie_timescale;
+    int64_t media_timescale;
+    int64_t duration_us;
+    int sample_count;
+    int stts_count;
+    int key_count;
+    uint64_t sample_bytes;
+    uint32_t max_sample;
+    uint32_t avg_sample;
+    uint64_t first_sample_offset;
+    uint64_t mdat_offset;
+    uint64_t mdat_size;
+    double fps;
+    double bitrate_bps;
+    int validation_ok;
+    char validation[160];
+} CobsMp4Info;
+
+int mp4_open(CobsMp4 *m, const char *path, int faststart, int overwrite,
+             int width, int height, int fps, char *err, size_t errcap);
+int mp4_write_sample(CobsMp4 *m, const uint8_t *data, size_t len, int64_t pts_us,
+                     int64_t dur_us, int is_key, const uint8_t *sps, int sps_len,
+                     const uint8_t *pps, int pps_len, char *err, size_t errcap);
+int mp4_finalize(CobsMp4 *m, char *err, size_t errcap);
+void mp4_abort(CobsMp4 *m);
+
+int mp4_inspect(const char *path, CobsMp4Info *out, char *err, size_t errcap);
+
+#endif
