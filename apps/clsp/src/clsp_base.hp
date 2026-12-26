@@ -1,0 +1,206 @@
+/* clsp — shared runtime for the Language Server Protocol framework:
+ * a chunked arena bump allocator (request-scoped allocations) and a growable
+ * byte buffer. All owner types are C+ classes with drop() so cleanup runs on
+ * every return path. */
+#ifndef CLSP_BASE_HP
+#define CLSP_BASE_HP
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+#include <stdarg.h>
+#include <ctype.h>
+#include <errno.h>
+
+#define CLSP_VERSION "1.0.0"
+#define CLSP_PROTOCOL_VERSION "3.17"
+
+typedef struct ClspChunk {
+    struct ClspChunk *next;
+    size_t used;
+    size_t cap;
+    unsigned char data[1];
+} ClspChunk;
+
+class Arena {
+    ClspChunk *head;
+    ClspChunk *cur;
+
+    Arena() {
+        this->head = (ClspChunk *)0;
+        this->cur = (ClspChunk *)0;
+    }
+
+    void drop(void) {
+        ClspChunk *c = this->head;
+        while (c != (ClspChunk *)0) {
+            ClspChunk *next = c->next;
+            free(c);
+            c = next;
+        }
+        this->head = (ClspChunk *)0;
+        this->cur = (ClspChunk *)0;
+    }
+
+    void reset(void) {
+        ClspChunk *c = this->head;
+        while (c != (ClspChunk *)0) {
+            c->used = 0;
+            c = c->next;
+        }
+        this->cur = this->head;
+    }
+
+    void *alloc(size_t n) {
+        size_t need = (n + 15u) & ~(size_t)15u;
+        if (need == 0u) need = 16u;
+        ClspChunk *c = this->cur;
+        if (c == (ClspChunk *)0 || c->used + need > c->cap) {
+            ClspChunk *scan = c;
+            while (scan != (ClspChunk *)0 && scan->used + need > scan->cap) scan = scan->next;
+            if (scan != (ClspChunk *)0) {
+                c = scan;
+            } else {
+                size_t cap = 65536u;
+                if (need > cap) cap = need;
+                ClspChunk *nc = (ClspChunk *)malloc(sizeof(ClspChunk) + cap);
+                if (nc == (ClspChunk *)0) abort();
+                nc->next = (ClspChunk *)0;
+                nc->used = 0;
+                nc->cap = cap;
+                if (this->head == (ClspChunk *)0) {
+                    this->head = nc;
+                } else {
+                    ClspChunk *t = this->head;
+                    while (t->next != (ClspChunk *)0) t = t->next;
+                    t->next = nc;
+                }
+                c = nc;
+            }
+            this->cur = c;
+        }
+        void *p = (void *)(c->data + c->used);
+        c->used += need;
+        memset(p, 0, need);
+        return p;
+    }
+
+    char *strndup(const char *s, size_t n) {
+        char *p = (char *)this->alloc(n + 1u);
+        if (n > 0u) memcpy(p, s, n);
+        p[n] = 0;
+        return p;
+    }
+
+    char *strdup(const char *s) {
+        return this->strndup(s, strlen(s));
+    }
+
+    char *fmt(const char *f, ...) {
+        char tmp[512];
+        va_list ap;
+        va_start(ap, f);
+        int n = vsnprintf(tmp, sizeof(tmp), f, ap);
+        va_end(ap);
+        if (n < 0) n = 0;
+        if ((size_t)n >= sizeof(tmp)) n = (int)sizeof(tmp) - 1;
+        return this->strndup(tmp, (size_t)n);
+    }
+};
+
+class Buf {
+    char *data;
+    size_t len;
+    size_t cap;
+
+    Buf() {
+        this->data = (char *)0;
+        this->len = 0;
+        this->cap = 0;
+    }
+
+    void drop(void) {
+        free(this->data);
+        this->data = (char *)0;
+        this->len = 0;
+        this->cap = 0;
+    }
+
+    void reset(void) {
+        this->len = 0;
+        if (this->data != (char *)0) this->data[0] = 0;
+    }
+
+    void reserve(size_t extra) {
+        size_t need = this->len + extra + 1u;
+        if (need <= this->cap) return;
+        size_t ncap = this->cap == 0u ? 256u : this->cap;
+        while (ncap < need) ncap *= 2u;
+        char *nd = (char *)realloc(this->data, ncap);
+        if (nd == (char *)0) abort();
+        this->data = nd;
+        this->cap = ncap;
+    }
+
+    void append_n(const char *p, size_t n) {
+        this->reserve(n);
+        if (n > 0u) memcpy(this->data + this->len, p, n);
+        this->len += n;
+        this->data[this->len] = 0;
+    }
+
+    void append(const char *p) {
+        this->append_n(p, strlen(p));
+    }
+
+    void append_c(char c) {
+        this->append_n(&c, 1u);
+    }
+
+    void appendf(const char *f, ...) {
+        char tmp[1024];
+        va_list ap;
+        va_start(ap, f);
+        int n = vsnprintf(tmp, sizeof(tmp), f, ap);
+        va_end(ap);
+        if (n < 0) return;
+        if ((size_t)n < sizeof(tmp)) {
+            this->append_n(tmp, (size_t)n);
+            return;
+        }
+        char *big = (char *)malloc((size_t)n + 1u);
+        if (big == (char *)0) abort();
+        va_start(ap, f);
+        vsnprintf(big, (size_t)n + 1u, f, ap);
+        va_end(ap);
+        this->append_n(big, (size_t)n);
+        free(big);
+    }
+
+    char *cstr(void) {
+        if (this->data == (char *)0) this->reserve(0u);
+        this->data[this->len] = 0;
+        return this->data;
+    }
+};
+
+static int clsp_streq(const char *a, const char *b) {
+    return strcmp(a, b) == 0;
+}
+
+static int clsp_startswith(const char *s, const char *prefix) {
+    size_t n = strlen(prefix);
+    return strncmp(s, prefix, n) == 0;
+}
+
+static int clsp_ieq(const char *a, const char *b) {
+    while (*a && *b) {
+        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) return 0;
+        a++;
+        b++;
+    }
+    return *a == 0 && *b == 0;
+}
+
+#endif

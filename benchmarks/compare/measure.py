@@ -362,24 +362,24 @@ def measure_smoo():
     )
 
 
-def measure_red_browser():
-    proj = "red-browser"
-    binp = ROOT / "apps" / "red-browser" / "bin" / "red-browser"
-    home = (ROOT / "apps" / "red-browser" / "samples" / "home.html").as_uri()
-    log("[red-browser] C+ GUI startup / idle RSS ...")
+def measure_cbrowser():
+    proj = "cbrowser"
+    binp = ROOT / "apps" / "cbrowser" / "bin" / "cbrowser"
+    home = (ROOT / "apps" / "cbrowser" / "samples" / "home.html").as_uri()
+    log("[cbrowser] C+ GUI startup / idle RSS ...")
     gui = gui_startup([str(binp), home], settle=5.0, runs=5)
     st = measure_runs([str(binp), "--selftest"], runs=5)
 
-    swift = BASELINES / "bin" / "red_browser_wk"
-    log("[red-browser] Swift WKWebView baseline ...")
+    swift = BASELINES / "bin" / "cbrowser_wk"
+    log("[cbrowser] Swift WKWebView baseline ...")
     before_wc = webcontent_pids()
-    sw = ready_startup([str(swift), home], settle=5.0, runs=5, ready_file="/tmp/red_browser_wk_ready",
+    sw = ready_startup([str(swift), home], settle=5.0, runs=5, ready_file="/tmp/cbrowser_wk_ready",
                        extra_rss=lambda: webcontent_rss_since(before_wc))
     wk_fp, wk_parts = webkit_footprint(swift)
     note = (
         f"Wall-clock GUI startup on a loaded shared machine: C+ {gui['startup_ms']:.0f} ms vs Swift "
         f"WKWebView {sw['startup_ms']:.0f} ms (C+ via LaunchServices; Swift via READY file once its window is "
-        "created and the page load is issued). C+ red-browser is an SDL3 window with an embedded start page "
+        "created and the page load is issued). C+ cbrowser is an SDL3 window with an embedded start page "
         "and a plain-text page view (no HTML/CSS engine); the Swift + WKWebView baseline is a real WebKit "
         "browser engine, so this is not a like-for-like rendering comparison. WKWebView idle RSS includes the "
         "WebContent XPC helper (app + new WebContent processes). Documented roadmap Electron reference: "
@@ -613,7 +613,7 @@ def measure_formula():
 
 MEASURERS = {
     "smoo": measure_smoo,
-    "red-browser": measure_red_browser,
+    "cbrowser": measure_cbrowser,
     "macos-launcher": measure_macos_launcher,
     "theos-reader": measure_theos_reader,
     "sewing-pattern": measure_sewing_pattern,

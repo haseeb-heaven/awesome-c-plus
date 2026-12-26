@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>The C+ Writer Field Guide</title>
+<style>
+body { font-family: Georgia, 'Times New Roman', serif; font-size: 16px; line-height: 1.5; color: #1f2328; max-width: 760px; margin: 40px auto; padding: 0 24px; }
+h1 { font-size: 30px; } h2 { font-size: 24px; } h3 { font-size: 19px; } h4 { font-size: 17px; }
+table { border-collapse: collapse; margin: 14px 0; } td, th { border: 1px solid #9aa1a9; padding: 6px 10px; text-align: left; }
+figure { margin: 16px 0; text-align: center; } img { max-width: 100%; }
+</style>
+</head>
+<body>
+<h1>The C+ Writer Field Guide</h1>
+<p>A practical handbook for writing, structuring and publishing documents with <strong>cwriter</strong>, the rich-text editor written in Modern C+.</p>
+<p align="center">A desktop document editor with a real layout engine: pagination, rich text, tables and images.</p>
+<h2>Why a document editor in C+?</h2>
+<p>Most desktop editors hide their layout engine behind layers of frameworks. cwriter keeps the whole pipeline visible: a plain document model, a deterministic paginator built on <strong>stb_truetype</strong> metrics, and an SDL3 renderer that draws exactly what gets exported. Every stage is covered by unit, integration and end-to-end tests.</p>
+<p>The editor is comfortable for real work:</p>
+<ul>
+<li>Write with <strong>bold</strong>, <em>italic</em> and <u>underlined</u> runs across paragraphs.</li>
+<li>Structure long documents with headings, bullet lists and numbered lists.</li>
+<li>Lay out data in tables, and drop figures in from image files.</li>
+<li>Search and replace with the built-in find bar, undo and redo without limits.</li>
+<li>Preview every page together in print preview before exporting.</li>
+</ul>
+<h2>Getting started</h2>
+<p>Create a document from the editor window or convert an existing Markdown file on the command line. The native .cwd format stores the full document as JSON, so it diffs cleanly in version control.</p>
+<ol>
+<li>Open the editor: cwriter samples/welcome.md.</li>
+<li>Click a paragraph and start typing; use the toolbar or Cmd+B / Cmd+I / Cmd+U for inline styling.</li>
+<li>Press Cmd+S to save the editable .cwd copy, then export with the MD, HTML or RTF toolbar buttons.</li>
+<li>Run cwriter --render samples/welcome.md --png page1.png to produce a page image headlessly.</li>
+</ol>
+<h2>The pipeline at a glance</h2>
+<figure><img src="diagram.png" alt="image" width="520"></figure>
+<p align="center">Figure 1 — source formats are parsed into one document model and rendered or exported from there.</p>
+<h2>Format support</h2>
+<p>cwriter imports Markdown and HTML and exports Markdown, HTML, RTF and its own .cwd format. The table below records exactly what the importer and exporters understand today.</p>
+<table>
+<tbody>
+<tr><th>Feature</th><th>CWD</th><th>Markdown</th><th>HTML</th><th>RTF</th></tr>
+<tr><td>Headings (1-4)</td><td>yes</td><td>yes</td><td>yes</td><td>yes</td></tr>
+<tr><td>Bold / italic</td><td>yes</td><td>yes</td><td>yes</td><td>yes</td></tr>
+<tr><td>Underline</td><td>yes</td><td>inline HTML</td><td>yes</td><td>yes</td></tr>
+<tr><td>Bullet + numbered lists</td><td>yes</td><td>yes</td><td>yes</td><td>yes</td></tr>
+<tr><td>Tables</td><td>yes</td><td>yes</td><td>yes</td><td>yes</td></tr>
+<tr><td>Images</td><td>yes</td><td>yes</td><td>yes</td><td>placeholder</td></tr>
+<tr><td>Alignment</td><td>yes</td><td>HTML block</td><td>yes</td><td>yes</td></tr>
+<tr><td>Page pagination</td><td>yes</td><td>computed</td><td>CSS flow</td><td>word-wrap</td></tr>
+</tbody>
+</table>
+<h2>Working with tables</h2>
+<p>Tables are edited cell by cell: click into any cell, type, and use the arrow keys to move between cells. Each cell holds its own styled text, and the layout engine wraps every cell independently before sizing the row to the tallest column.</p>
+<table>
+<tbody>
+<tr><th>Stage</th><th>Input</th><th>Output</th><th>Tested by</th></tr>
+<tr><td>Parse</td><td>.md, .html, .cwd</td><td>document model</td><td>70 self-test checks</td></tr>
+<tr><td>Edit</td><td>keystrokes, toolbar</td><td>model changes + undo</td><td>end-to-end GUI test</td></tr>
+<tr><td>Layout</td><td>document model</td><td>pages, lines, spans</td><td>120-paragraph pagination test</td></tr>
+<tr><td>Render</td><td>layout</td><td>PNG page image</td><td>golden pixel checks</td></tr>
+</tbody>
+</table>
+<h2>Exporting your work</h2>
+<p>Every export is produced by the same functions the test-suite asserts against. A Markdown export round-trips back into an identical document; HTML export embeds a compact style sheet so the output stands alone; RTF export carries character formatting, lists, tables and alignment into any word processor.</p>
+<p>For printing, toggle <strong>Preview</strong> (Cmd+P) to see all pages — the layout places successive pages two to a row at half scale, exactly as they will paginate.</p>
+<p align="center">End of the field guide — happy writing with cwriter.</p>
+</body>
+</html>

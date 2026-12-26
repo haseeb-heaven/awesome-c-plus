@@ -233,8 +233,8 @@ static int headless_frames(int cid, int warm_frames, int frames, uint32_t seed, 
     } else if (screen == 2) {
         game_load_circuit(&g, &world, cid);
         g.mode = M_TITLE;
-        g.clock = 1.0f;
-        g.t = 1.0f;
+        g.clock = 2.0f;
+        g.t = 2.0f;
     } else {
         game_start_session(&g, &world);
         for (int f = 0; f < warm_frames; f++) game_update(&g, pad0(), 1.0f / 60.0f, &world);
@@ -470,7 +470,9 @@ static int windowed(Game *g, TriMesh *world, TriMesh *scratch, uint32_t *px, CPL
             if (key == 'C') p.view = 1;
             if (key == 'R') p.reset = 1;
             if (key == 'P') p.pit = 1;
-            if (key == 'F') p.assist = 1;
+            if (key == 'F') p.kind = 1;
+            if (key == 'T') p.level = 1;
+            if (key == 'H') p.aid = 1;
             if (key == 'Q') running = 0;
         }
         /* held driving keys (menus use the edges above) */
@@ -482,11 +484,8 @@ static int windowed(Game *g, TriMesh *world, TriMesh *scratch, uint32_t *px, CPL
         p.brake = (ui.held_key('S') || ui.held_key(KEY_DOWN)) ? 1.0f : 0.0f;
         p.boost = ui.held_key(KEY_SHIFT) ? 1 : 0;
 
-        if (g->mode == M_GARAGE && p.ok) {
-            game_start_session(g, world);
-        } else {
-            game_update(g, p, dt, world);
-        }
+        game_update(g, p, dt, world);
+        if (g->start_req) { g->start_req = 0; game_start_session(g, world); }
         if (g->mode == M_GARAGE && g->built != g->circuit) game_load_circuit(g, world, g->circuit);
         if ((g->mode == M_RACE || g->mode == M_GRID) && g->built != g->circuit) game_load_circuit(g, world, g->circuit);
         int active = (g->mode == M_RACE || g->mode == M_GRID) && !g->paused;

@@ -166,7 +166,7 @@ test('every native-only project is honestly marked with a reason and run command
   const demos = loadDemos();
   for (const id of [
     'catatui', 'rivet-actors', 'stillroom-backend', 'macos-computer-use',
-    'cplus-anything', 'smoo', 'red-browser', 'macos-launcher', 'theos-reader', 'sewing-pattern',
+    'cplus-anything', 'smoo', 'cbrowser', 'macos-launcher', 'theos-reader', 'sewing-pattern',
     'olive-sdl', 'olive-still', 'nuklear-gui', 'microui', 'sokol-cube'
   ]) {
     const demo = demos.find((item) => item.id === id);
