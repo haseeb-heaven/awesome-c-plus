@@ -1,0 +1,1317 @@
+/*
+ * cshell-parser — AST model, word-part parser, arithmetic parser and POSIX
+ * shell grammar (recursive descent).
+ *
+ * Node role table (see shell kind list):
+ *   SCRIPT      v=complete commands      sv=separators
+ *   LIST        v=and-or lists           sv=separators (";" "&" "\n" "")
+ *   ANDOR       a=left text=&&| || b=right
+ *   PIPELINE    flag=bang  v=commands    sv=operators ("|" "|&")
+ *   SIMPLE      v=assignments w=words u=redirs
+ *   SUBSHELL    a=body u=redirs
+ *   BRACE       a=body u=redirs
+ *   IF          v=conditions w=bodies b=else body u=redirs
+ *   WHILE       flag=until a=cond b=body u=redirs
+ *   FOR         text=name flag=has_in w=words b=body u=redirs
+ *   CASE        a=word v=items u=redirs
+ *   CASE_ITEM   w=patterns a=body(optional) text=terminator op=""; flag2=paren prefix
+ *   FUNC        text=name a=compound body
+ *   REDIR       aux=fd text=op a=target op=heredoc delimiter raw=heredoc body
+ *               flag=heredoc quoted flag2=heredoc strip-tabs
+ *   ASSIGN      text=name a=value word (optional) flag=append
+ *   WORD        v=parts
+ *   LIT         text=decoded literal bytes
+ *   SQUOTE      text=content
+ *   DQUOTE      v=parts
+ *   ANSI        text=decoded $'...' bytes
+ *   PARAM       text=name op=operator a=argument word raw=full source flag=length
+ *   CMDSUB      a=script raw=inner source
+ *   BACKQUOTE   a=script raw=inner source
+ *   ARITH       a=arithmetic expression raw=inner source
+ *   A_NUM       text   A_VAR text (a=index)   A_UNARY text=op a=operand
+ *   A_BINARY    text=op a=left b=right        A_TERNARY a=cond b=then c=else
+ *   A_ASSIGN    text=op a=target b=value      A_PAREN a=inner
+ */
+#ifndef CSHELL_AST_HP
+#define CSHELL_AST_HP
+
+typedef enum {
+    K_SCRIPT = 1, K_LIST, K_ANDOR, K_PIPELINE, K_SIMPLE, K_SUBSHELL, K_BRACE,
+    K_IF, K_WHILE, K_FOR, K_CASE, K_CASE_ITEM, K_FUNC, K_REDIR, K_ASSIGN,
+    K_WORD, K_LIT, K_SQUOTE, K_DQUOTE, K_ANSI, K_PARAM, K_CMDSUB, K_BACKQUOTE, K_ARITH,
+    K_A_NUM, K_A_VAR, K_A_UNARY, K_A_BINARY, K_A_TERNARY, K_A_ASSIGN, K_A_PAREN
+} ShellKind;
+
+typedef struct SNode SNode;
+
+struct SNode {
+    ShellKind kind;
+    int line, col;
+    Slice text;
+    Slice op;
+    Slice aux;
+    Slice raw;
+    char *esc; /* per-byte escape flags for Literal nodes (0/1), may be null */
+    int flag, flag2;
+    SNode *a, *b, *c;
+    SNode **v; int nv, capv;
+    SNode **w; int nw, capw;
+    SNode **u; int nu, capu;
+    Slice *sv; int nsv, capsv;
+};
+
+static SNode *sn_new(ShellKind k, int line, int col) {
+    SNode *n = (SNode *)arena_alloc(sizeof(SNode));
+    memset(n, 0, sizeof(SNode));
+    n->kind = k;
+    n->line = line;
+    n->col = col;
+    return n;
+}
+
+static void sn_grow(SNode ***arr, int *n, int *cap) {
+    int nc = *cap ? *cap * 2 : 4;
+    SNode **na = (SNode **)arena_alloc(sizeof(SNode *) * (size_t)nc);
+    if (*n) memcpy(na, *arr, sizeof(SNode *) * (size_t)*n);
+    *arr = na;
+    *cap = nc;
+}
+static void sn_addv(SNode *n, SNode *c) {
+    if (n->nv == n->capv) sn_grow(&n->v, &n->nv, &n->capv);
+    n->v[n->nv++] = c;
+}
+static void sn_addw(SNode *n, SNode *c) {
+    if (n->nw == n->capw) sn_grow(&n->w, &n->nw, &n->capw);
+    n->w[n->nw++] = c;
+}
+static void sn_addu(SNode *n, SNode *c) {
+    if (n->nu == n->capu) sn_grow(&n->u, &n->nu, &n->capu);
+    n->u[n->nu++] = c;
+}
+static void sn_addsv(SNode *n, Slice s) {
+    if (n->nsv == n->capsv) {
+        int nc = n->capsv ? n->capsv * 2 : 4;
+        Slice *na = (Slice *)arena_alloc(sizeof(Slice) * (size_t)nc);
+        if (n->nsv) memcpy(na, n->sv, sizeof(Slice) * (size_t)n->nsv);
+        n->sv = na;
+        n->capsv = nc;
+    }
+    n->sv[n->nsv++] = s;
+}
+
+static const char *const RESERVED_WORDS[] = {
+    "!", "{", "}", "case", "do", "done", "elif", "else", "esac", "fi", "for",
+    "if", "in", "then", "until", "while", nullptr
+};
+
+static int is_reserved_slice(Slice s) {
+    for (int i = 0; RESERVED_WORDS[i] != nullptr; i++) {
+        if (slice_eq(s, RESERVED_WORDS[i])) return 1;
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* forward declarations                                                */
+/* ------------------------------------------------------------------ */
+
+static SNode *parse_word_raw(const char *p, int len, int line, int col);
+static SNode *parse_script_raw(const char *p, int len, int line, int col);
+
+/* ------------------------------------------------------------------ */
+/* word parts                                                          */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    const char *p;
+    int len;
+    int i;
+    int line, col;
+    int start_line, start_col;
+} WScan;
+
+static char ws_cur(WScan *w) { return w->i < w->len ? w->p[w->i] : '\0'; }
+static char ws_at(WScan *w, int k) { return w->i + k < w->len ? w->p[w->i + k] : '\0'; }
+
+static void ws_adv(WScan *w, int n) {
+    for (int k = 0; k < n && w->i < w->len; k++) {
+        if (w->p[w->i] == '\n') { w->line++; w->col = 1; }
+        else w->col++;
+        w->i++;
+    }
+}
+
+static Slice arena_copy(const char *p, int n) {
+    char *q = (char *)arena_alloc((size_t)n + 1);
+    if (n > 0) memcpy(q, p, (size_t)n);
+    q[n] = '\0';
+    return slice(q, n);
+}
+
+/* use the lexer scanners to find where the construct starting at `from' ends */
+static int scan_end_from(const char *p, int len, int from, int line, int col) {
+    Lexer sub;
+    memset(&sub, 0, sizeof(sub));
+    sub.src = p;
+    sub.len = len;
+    sub.pos = from;
+    sub.line = line;
+    sub.col = col;
+    char c = p[from];
+    if (c == '\'') scan_squote(&sub);
+    else if (c == '"') scan_dquote(&sub);
+    else if (c == '`') scan_backquote(&sub);
+    else if (c == '$') scan_dollar(&sub);
+    else if (c == '\\') sub.pos = from + 2 < len ? from + 2 : len;
+    else sub.pos = from + 1;
+    return sub.pos;
+}
+
+/* position (line, col) reached after consuming w->p[0..idx) from w's start */
+static void ws_pos_at(WScan *w, int idx, int *line, int *col) {
+    int l = w->line, c = w->col;
+    /* w->line / w->col correspond to w->i; rewind by walking from the start */
+    l = w->start_line;
+    c = w->start_col;
+    for (int k = 0; k < idx; k++) {
+        if (w->p[k] == '\n') { l++; c = 1; }
+        else c++;
+    }
+    *line = l;
+    *col = c;
+}
+
+/* WScan needs the starting position for ws_pos_at */
+typedef struct { int _unused; } WScanPosPatch;
+
+static int a_name_start(unsigned char c) { return isalpha(c) || c == '_'; }
+static int a_name_cont(unsigned char c) { return isalnum(c) || c == '_'; }
+
+static int ansi_escape(WScan *w, char *out) {
+    /* w->i is at the backslash of a $'...' string; decode one escape */
+    char c = ws_at(w, 1);
+    if (c == 'n') { *out = '\n'; ws_adv(w, 2); return 1; }
+    if (c == 't') { *out = '\t'; ws_adv(w, 2); return 1; }
+    if (c == 'r') { *out = '\r'; ws_adv(w, 2); return 1; }
+    if (c == 'a') { *out = '\a'; ws_adv(w, 2); return 1; }
+    if (c == 'b') { *out = '\b'; ws_adv(w, 2); return 1; }
+    if (c == 'e' || c == 'E') { *out = 27; ws_adv(w, 2); return 1; }
+    if (c == 'f') { *out = '\f'; ws_adv(w, 2); return 1; }
+    if (c == 'v') { *out = '\v'; ws_adv(w, 2); return 1; }
+    if (c == '\\') { *out = '\\'; ws_adv(w, 2); return 1; }
+    if (c == '\'') { *out = '\''; ws_adv(w, 2); return 1; }
+    if (c == '"') { *out = '"'; ws_adv(w, 2); return 1; }
+    if (c == 'x') {
+        int v = 0, k = 0;
+        while (k < 2 && isxdigit((unsigned char)ws_at(w, 2 + k))) {
+            char h = ws_at(w, 2 + k);
+            v = v * 16 + (h >= '0' && h <= '9' ? h - '0' : (h >= 'a' && h <= 'f' ? h - 'a' + 10 : h - 'A' + 10));
+            k++;
+        }
+        if (k > 0) { *out = (char)v; ws_adv(w, 2 + k); return 1; }
+        *out = 'x'; ws_adv(w, 2); return 1;
+    }
+    if (c >= '0' && c <= '7') {
+        int v = 0, k = 0;
+        while (k < 3 && ws_at(w, 1 + k) >= '0' && ws_at(w, 1 + k) <= '7') {
+            v = v * 8 + (ws_at(w, 1 + k) - '0');
+            k++;
+        }
+        *out = (char)v;
+        ws_adv(w, 1 + k);
+        return 1;
+    }
+    *out = '\\';
+    ws_adv(w, 1);
+    return 1;
+}
+
+/* growable literal run while scanning a word */
+typedef struct { char *p; char *esc; int has_esc; int n, cap; } CharRun;
+static void run_push_e(CharRun *r, char c, int escaped);
+
+static void run_init(CharRun *r) {
+    r->cap = 32;
+    r->n = 0;
+    r->has_esc = 0;
+    r->p = (char *)arena_alloc((size_t)r->cap);
+    r->esc = (char *)arena_alloc((size_t)r->cap);
+}
+static void run_push(CharRun *r, char c) { run_push_e(r, c, 0); }
+static void run_push_e(CharRun *r, char c, int escaped) {
+    if (r->n == r->cap) {
+        int nc = r->cap * 2;
+        char *np = (char *)arena_alloc((size_t)nc);
+        char *ne = (char *)arena_alloc((size_t)nc);
+        memcpy(np, r->p, (size_t)r->n);
+        memcpy(ne, r->esc, (size_t)r->n);
+        r->p = np;
+        r->esc = ne;
+        r->cap = nc;
+    }
+    r->p[r->n] = c;
+    r->esc[r->n] = (char)(escaped ? 1 : 0);
+    if (escaped) r->has_esc = 1;
+    r->n++;
+}
+static void run_flush(CharRun *r, SNode *word) {
+    if (r->n == 0) return;
+    SNode *lit = sn_new(K_LIT, 0, 0);
+    lit->text = arena_copy(r->p, r->n);
+    if (r->has_esc) lit->esc = arena_copy(r->esc, r->n).p;
+    sn_addv(word, lit);
+    r->n = 0;
+    r->has_esc = 0;
+}
+
+static SNode *make_dquote_parts(WScan *w, SNode *word);
+
+/* parse `${...}` content (inner text) into a PARAM node */
+static SNode *parse_brace_param(Slice inner, int line, int col) {
+    SNode *p = sn_new(K_PARAM, line, col);
+    p->raw = inner;
+    int i = 0;
+    int n = inner.len;
+    if (n == 0) syntax_die(line, col, "bad substitution: empty ${}");
+    if (inner.p[0] == '#') {
+        p->flag = 1; /* length */
+        i = 1;
+        if (i >= n) syntax_die(line, col, "bad substitution: `${#}'");
+    } else if (inner.p[0] == '!') {
+        p->op = slice("!", 1);
+        i = 1;
+        if (i >= n) syntax_die(line, col, "bad substitution: `${!}'");
+        p->text = arena_copy(inner.p + i, n - i);
+        return p;
+    }
+    int ns = i;
+    if (i < n && (a_name_start((unsigned char)inner.p[i]))) {
+        while (i < n && a_name_cont((unsigned char)inner.p[i])) i++;
+    } else if (i < n && (isdigit((unsigned char)inner.p[i]) || inner.p[i] == '@' || inner.p[i] == '*' ||
+                         inner.p[i] == '#' || inner.p[i] == '?' || inner.p[i] == '-' || inner.p[i] == '$' || inner.p[i] == '!')) {
+        i++;
+    } else {
+        syntax_die(line, col, "bad substitution: `%.*s'", n, inner.p);
+    }
+    if (i < n && inner.p[i] == '[') {
+        int j = i;
+        while (j < n && inner.p[j] != ']') j++;
+        if (j >= n) syntax_die(line, col, "bad substitution: `%.*s'", n, inner.p);
+        i = j + 1;
+    }
+    p->text = arena_copy(inner.p + ns, i - ns);
+    if (i >= n) return p;
+    /* operator prefix (longest match first) */
+    int olen = 0;
+    if (i + 1 < n) {
+        char a = inner.p[i], b = inner.p[i + 1];
+        if ((a == ':' && (b == '-' || b == '=' || b == '?' || b == '+')) ||
+            (a == '#' && b == '#') || (a == '%' && b == '%') || (a == '/' && b == '/')) olen = 2;
+    }
+    if (olen == 0) {
+        char a = inner.p[i];
+        if (a == '-' || a == '=' || a == '?' || a == '+' || a == '#' || a == '%' || a == ':' || a == '/') olen = 1;
+    }
+    if (olen == 0) syntax_die(line, col, "bad substitution: `%.*s'", n, inner.p);
+    p->op = arena_copy(inner.p + i, olen);
+    i += olen;
+    if (olen == 1 && p->op.p[0] == '!') syntax_die(line, col, "bad substitution: `%.*s'", n, inner.p);
+    p->raw = inner;
+    if (i < n) {
+        Slice arg = slice(inner.p + i, n - i);
+        p->a = parse_word_raw(arg.p, arg.len, line, col);
+    }
+    return p;
+}
+
+/* scan a `${...}` inner span starting at `$' of the outer construct */
+static SNode *parse_brace_construct(WScan *w, int line, int col) {
+    int c16 = 0;
+    int from = w->i;
+    int line0 = w->line, col0 = w->col;
+    (void)c16;
+    int end = scan_end_from(w->p, w->len, from, w->line, w->col);
+    Slice full = slice(w->p + from, end - from);
+    Slice inner = slice(w->p + from + 2, end - from - 3);
+    SNode *p = parse_brace_param(inner, line, col);
+    p->line = line0;
+    p->col = col0;
+    /* keep the raw source of the full `${...}` for diagnostics / printing */
+    p->raw = full;
+    ws_adv(w, end - from);
+    return p;
+}
+
+/* arithmetic expression tokenizer + Pratt parser over `$(( ... ))` inner text */
+typedef enum { AT_EOF = 0, AT_NUM, AT_NAME, AT_OP } ATokType;
+typedef struct { ATokType type; Slice raw; int line, col; } ATok;
+typedef struct { ATok *t; int n; int i; } AParser;
+
+static void a_push(AParser *ap, ATokType type, Slice raw, int line, int col) {
+    ap->t[ap->n].type = type;
+    ap->t[ap->n].raw = raw;
+    ap->t[ap->n].line = line;
+    ap->t[ap->n].col = col;
+    ap->n++;
+}
+
+static int arith_tokenize(const char *p, int len, int line, int col, AParser *ap, int max) {
+    int i = 0, l = line, c = col;
+    ap->n = 0;
+    ap->i = 0;
+    while (i < len) {
+        char ch = p[i];
+        if (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r') {
+            if (ch == '\n') { l++; c = 1; } else c++;
+            i++;
+            continue;
+        }
+        int l0 = l, c0 = c;
+        if (isdigit((unsigned char)ch)) {
+            int s = i;
+            while (i < len && (isalnum((unsigned char)p[i]) || p[i] == '#')) {
+                if (p[i] == '\n') { l++; c = 1; } else c++;
+                i++;
+            }
+            if (ap->n < max) a_push(ap, AT_NUM, slice(p + s, i - s), l0, c0);
+            continue;
+        }
+        if (a_name_start((unsigned char)ch) || ch == '$') {
+            int s = i;
+            if (ch == '$') {
+                c++; i++;
+                if (i < len && p[i] == '{') {
+                    int d = 1;
+                    c++; i++;
+                    while (i < len && d > 0) {
+                        if (p[i] == '{') d++;
+                        else if (p[i] == '}') d--;
+                        if (p[i] == '\n') { l++; c = 1; } else c++;
+                        i++;
+                    }
+                } else {
+                    while (i < len && a_name_cont((unsigned char)p[i])) { c++; i++; }
+                }
+            } else {
+                while (i < len && a_name_cont((unsigned char)p[i])) { c++; i++; }
+            }
+            if (ap->n < max) a_push(ap, AT_NAME, slice(p + s, i - s), l0, c0);
+            continue;
+        }
+        /* operators, longest first */
+        Slice op = slice(p + i, 1);
+        int olen = 1;
+        if (i + 2 < len) {
+            char a = p[i], b = p[i + 1], d = p[i + 2];
+            if ((a == '<' && b == '<' && d == '=') || (a == '>' && b == '>' && d == '=')) olen = 3;
+        }
+        if (olen == 1 && i + 1 < len) {
+            char a = p[i], b = p[i + 1];
+            if ((a == '+' && (b == '=' || b == '+')) || (a == '-' && (b == '=' || b == '-')) ||
+                (a == '*' && b == '=') || (a == '/' && b == '=') || (a == '%' && b == '=') ||
+                (a == '&' && (b == '=' || b == '&')) || (a == '|' && (b == '=' || b == '|')) ||
+                (a == '^' && b == '=') || (a == '=' && b == '=') || (a == '!' && b == '=') ||
+                (a == '<' && (b == '=' || b == '<')) || (a == '>' && (b == '=' || b == '>'))) olen = 2;
+        }
+        op = slice(p + i, olen);
+        if (ap->n < max) a_push(ap, AT_OP, op, l0, c0);
+        i += olen;
+        c += olen;
+    }
+    if (ap->n < max) a_push(ap, AT_EOF, slice("", 0), l, c);
+    return ap->n;
+}
+
+static int a_is_op(AParser *ap, const char *lit) {
+    return ap->t[ap->i].type == AT_OP && slice_eq(ap->t[ap->i].raw, lit);
+}
+static int a_peek_op(AParser *ap, const char *lit) {
+    return ap->t[ap->i].type == AT_OP && slice_eq(ap->t[ap->i].raw, lit);
+}
+
+static void a_bin_prec(Slice op, int *prec, int *right_assoc) {
+    *right_assoc = 0;
+    if (slice_eq(op, ",")) { *prec = 1; return; }
+    if (op.len == 1 && op.p[0] == '=') { *prec = 2; *right_assoc = 1; return; }
+    if (op.len == 2 && (op.p[0] == '+' || op.p[0] == '-' || op.p[0] == '*' || op.p[0] == '/' || op.p[0] == '%' ||
+                        op.p[0] == '&' || op.p[0] == '|' || op.p[0] == '^' || op.p[0] == '<' || op.p[0] == '>') && op.p[1] == '=') {
+        *prec = 2; *right_assoc = 1; return;
+    }
+    if (op.len == 3 && (op.p[2] == '=')) { *prec = 2; *right_assoc = 1; return; }
+    if (slice_eq(op, "||")) { *prec = 4; return; }
+    if (slice_eq(op, "&&")) { *prec = 5; return; }
+    if (slice_eq(op, "|")) { *prec = 6; return; }
+    if (slice_eq(op, "^")) { *prec = 7; return; }
+    if (slice_eq(op, "&")) { *prec = 8; return; }
+    if (slice_eq(op, "==") || slice_eq(op, "!=")) { *prec = 9; return; }
+    if (slice_eq(op, "<") || slice_eq(op, "<=") || slice_eq(op, ">") || slice_eq(op, ">=")) { *prec = 10; return; }
+    if (slice_eq(op, "<<") || slice_eq(op, ">>")) { *prec = 11; return; }
+    if (slice_eq(op, "+") || slice_eq(op, "-")) { *prec = 12; return; }
+    if (slice_eq(op, "*") || slice_eq(op, "/") || slice_eq(op, "%")) { *prec = 13; return; }
+    *prec = -1;
+}
+
+static SNode *a_parse(AParser *ap, int minprec);
+
+static SNode *a_parse_primary(AParser *ap) {
+    ATok *t = &ap->t[ap->i];
+    if (t->type == AT_NUM) {
+        SNode *n = sn_new(K_A_NUM, t->line, t->col);
+        n->text = t->raw;
+        ap->i++;
+        return n;
+    }
+    if (t->type == AT_NAME) {
+        SNode *n = sn_new(K_A_VAR, t->line, t->col);
+        n->text = t->raw;
+        ap->i++;
+        if (a_is_op(ap, "[")) {
+            ap->i++;
+            n->a = a_parse(ap, 1);
+            if (!a_is_op(ap, "]")) syntax_die(t->line, t->col, "expected `]' in arithmetic expression");
+            ap->i++;
+        }
+        return n;
+    }
+    if (t->type == AT_OP && (slice_eq(t->raw, "("))) {
+        ap->i++;
+        SNode *inner = a_parse(ap, 1);
+        if (!a_is_op(ap, ")")) syntax_die(t->line, t->col, "expected `)' in arithmetic expression");
+        ap->i++;
+        SNode *n = sn_new(K_A_PAREN, t->line, t->col);
+        n->a = inner;
+        return n;
+    }
+    if (t->type == AT_OP && (slice_eq(t->raw, "+") || slice_eq(t->raw, "-") || slice_eq(t->raw, "!") ||
+                             slice_eq(t->raw, "~") || slice_eq(t->raw, "++") || slice_eq(t->raw, "--"))) {
+        Slice op = t->raw;
+        ap->i++;
+        SNode *operand = a_parse(ap, 14);
+        SNode *n = sn_new(K_A_UNARY, t->line, t->col);
+        n->text = op;
+        n->a = operand;
+        return n;
+    }
+    syntax_die(t->line, t->col, "unexpected token `%.*s' in arithmetic expression", t->raw.len, t->raw.p);
+    return nullptr;
+}
+
+static SNode *a_parse(AParser *ap, int minprec) {
+    SNode *left = a_parse_primary(ap);
+    while (1) {
+        ATok *t = &ap->t[ap->i];
+        if (t->type != AT_OP) break;
+        if (slice_eq(t->raw, "?") && minprec <= 3) {
+            ap->i++;
+            SNode *then_e = a_parse(ap, 1);
+            if (!a_is_op(ap, ":")) syntax_die(t->line, t->col, "expected `:' in arithmetic conditional");
+            ap->i++;
+            SNode *else_e = a_parse(ap, 3);
+            SNode *n = sn_new(K_A_TERNARY, t->line, t->col);
+            n->a = left;
+            n->b = then_e;
+            n->c = else_e;
+            left = n;
+            continue;
+        }
+        if (slice_eq(t->raw, "++") || slice_eq(t->raw, "--")) {
+            SNode *n = sn_new(K_A_UNARY, t->line, t->col);
+            n->text = t->raw;
+            n->flag = 1; /* postfix */
+            n->a = left;
+            ap->i++;
+            left = n;
+            continue;
+        }
+        int prec = -1, rassoc = 0;
+        a_bin_prec(t->raw, &prec, &rassoc);
+        if (prec < 0 || prec < minprec) break;
+        Slice op = t->raw;
+        int l = t->line, c = t->col;
+        ap->i++;
+        int next_min = rassoc ? prec : prec + 1;
+        SNode *right = a_parse(ap, next_min);
+        SNode *n;
+        if (prec == 2) {
+            n = sn_new(K_A_ASSIGN, l, c);
+        } else {
+            n = sn_new(K_A_BINARY, l, c);
+        }
+        n->text = op;
+        n->a = left;
+        n->b = right;
+        left = n;
+    }
+    return left;
+}
+
+static SNode *parse_arith_raw(const char *p, int len, int line, int col) {
+    AParser ap;
+    ap.t = (ATok *)arena_alloc(sizeof(ATok) * 1024);
+    arith_tokenize(p, len, line, col, &ap, 1024);
+    if (ap.t[0].type == AT_EOF) syntax_die(line, col, "empty arithmetic expansion");
+    SNode *e = a_parse(&ap, 1);
+    if (ap.t[ap.i].type != AT_EOF) {
+        ATok *t = &ap.t[ap.i];
+        syntax_die(t->line, t->col, "unexpected token `%.*s' in arithmetic expression", t->raw.len, t->raw.p);
+    }
+    return e;
+}
+
+static SNode *parse_backquote_construct(WScan *w, int line, int col) {
+    int from = w->i;
+    int line0 = w->line, col0 = w->col;
+    int end = scan_end_from(w->p, w->len, from, w->line, w->col);
+    Slice inner = slice(w->p + from + 1, end - from - 2);
+    /* unescape \` \$ \\ inside backquotes */
+    CharRun un;
+    run_init(&un);
+    for (int i = 0; i < inner.len; i++) {
+        if (inner.p[i] == '\\' && i + 1 < inner.len &&
+            (inner.p[i + 1] == '`' || inner.p[i + 1] == '$' || inner.p[i + 1] == '\\')) {
+            run_push(&un, inner.p[i + 1]);
+            i++;
+        } else {
+            run_push(&un, inner.p[i]);
+        }
+    }
+    SNode *n = sn_new(K_BACKQUOTE, line0, col0);
+    n->raw = inner;
+    Slice decoded = arena_copy(un.p, un.n);
+    n->a = parse_script_raw(decoded.p, decoded.len, line0, col0 + 1);
+    ws_adv(w, end - from);
+    return n;
+}
+
+/* parse the `$...' construct at w->i (w->i points at `$') and append a part to word */
+static void parse_dollar_into(WScan *w, SNode *word) {
+    int from = w->i;
+    int line0 = w->line, col0 = w->col;
+    char n1 = ws_at(w, 1);
+    if (n1 == '\0') {
+        /* trailing literal $ */
+        SNode *lit = sn_new(K_LIT, line0, col0);
+        lit->text = arena_copy("$", 1);
+        sn_addv(word, lit);
+        ws_adv(w, 1);
+        return;
+    }
+    if (n1 == '(' && ws_at(w, 2) == '(') {
+        int end = scan_end_from(w->p, w->len, from, w->line, w->col);
+        Slice inner = slice(w->p + from + 3, end - from - 5);
+        SNode *n = sn_new(K_ARITH, line0, col0);
+        n->raw = arena_copy(inner.p, inner.len);
+        n->a = parse_arith_raw(inner.p, inner.len, line0, col0 + 3);
+        sn_addv(word, n);
+        ws_adv(w, end - from);
+        return;
+    }
+    if (n1 == '(') {
+        int end = scan_end_from(w->p, w->len, from, w->line, w->col);
+        Slice inner = slice(w->p + from + 2, end - from - 3);
+        SNode *n = sn_new(K_CMDSUB, line0, col0);
+        n->raw = arena_copy(inner.p, inner.len);
+        n->a = parse_script_raw(inner.p, inner.len, line0, col0 + 2);
+        sn_addv(word, n);
+        ws_adv(w, end - from);
+        return;
+    }
+    if (n1 == '{') {
+        SNode *n = parse_brace_construct(w, line0, col0);
+        sn_addv(word, n);
+        return;
+    }
+    if (n1 == '\'') {
+        int end = scan_end_from(w->p, w->len, from, w->line, w->col);
+        Slice inner = slice(w->p + from + 2, end - from - 3);
+        CharRun out;
+        run_init(&out);
+        WScan t;
+        memset(&t, 0, sizeof(t));
+        t.p = inner.p ? inner.p : "";
+        t.len = inner.len;
+        t.i = 0;
+        t.line = line0;
+        t.col = col0;
+        while (t.i < t.len) {
+            if (t.p[t.i] == '\\') {
+                char outch = 0;
+                ansi_escape(&t, &outch);
+                run_push(&out, outch);
+            } else {
+                run_push(&out, t.p[t.i]);
+                ws_adv(&t, 1);
+            }
+        }
+        SNode *n = sn_new(K_ANSI, line0, col0);
+        n->text = arena_copy(out.p, out.n);
+        sn_addv(word, n);
+        ws_adv(w, end - from);
+        return;
+    }
+    if (n1 == '"') {
+        int end = scan_end_from(w->p, w->len, from, w->line, w->col);
+        Slice inner = slice(w->p + from + 2, end - from - 3);
+        WScan t;
+        memset(&t, 0, sizeof(t));
+        t.p = inner.p ? inner.p : "";
+        t.len = inner.len;
+        t.i = 0;
+        t.line = line0;
+        t.col = col0 + 2;
+        t.start_line = t.line;
+        t.start_col = t.col;
+        SNode *dq = sn_new(K_DQUOTE, line0, col0);
+        make_dquote_parts(&t, dq);
+        sn_addv(word, dq);
+        ws_adv(w, end - from);
+        return;
+    }
+    unsigned char u = (unsigned char)n1;
+    if (a_name_start(u)) {
+        SNode *p = sn_new(K_PARAM, line0, col0);
+        int k = 1;
+        while (ws_at(w, k) && a_name_cont((unsigned char)ws_at(w, k))) k++;
+        p->text = arena_copy(w->p + from + 1, k - 1);
+        p->raw = slice(w->p + from, k);
+        sn_addv(word, p);
+        ws_adv(w, k);
+        return;
+    }
+    if (isdigit(u) || n1 == '@' || n1 == '*' || n1 == '#' || n1 == '?' || n1 == '-' || n1 == '$' || n1 == '!') {
+        SNode *p = sn_new(K_PARAM, line0, col0);
+        p->text = arena_copy(w->p + from + 1, 1);
+        p->raw = slice(w->p + from, 2);
+        sn_addv(word, p);
+        ws_adv(w, 2);
+        return;
+    }
+    SNode *lit = sn_new(K_LIT, line0, col0);
+    lit->text = arena_copy("$", 1);
+    sn_addv(word, lit);
+    ws_adv(w, 1);
+}
+
+/* scan double-quote contents (up to but not including the closing quote) into parts */
+static SNode *make_dquote_parts(WScan *w, SNode *word) {
+    CharRun run;
+    run_init(&run);
+    while (w->i < w->len) {
+        char c = ws_cur(w);
+        if (c == '"') {
+            run_flush(&run, word);
+            ws_adv(w, 1);
+            return word;
+        }
+        if (c == '\\') {
+            char n = ws_at(w, 1);
+            if (n == '$' || n == '`' || n == '"' || n == '\\') {
+                run_push(&run, n);
+                ws_adv(w, 2);
+            } else if (n == '\n') {
+                ws_adv(w, 2);
+            } else {
+                run_push(&run, '\\');
+                ws_adv(w, 1);
+            }
+            continue;
+        }
+        if (c == '$') {
+            char n = ws_at(w, 1);
+            if (n == '\'' || n == '"') {
+                /* inside double quotes `$'` and `$"` are a literal dollar followed by a quote */
+                run_push(&run, '$');
+                ws_adv(w, 1);
+                continue;
+            }
+            run_flush(&run, word);
+            parse_dollar_into(w, word);
+            continue;
+        }
+        if (c == '`') { run_flush(&run, word); sn_addv(word, parse_backquote_construct(w, w->line, w->col)); continue; }
+        run_push(&run, c);
+        ws_adv(w, 1);
+    }
+    run_flush(&run, word);
+    return word;
+}
+
+static SNode *parse_word_raw(const char *p, int len, int line, int col) {
+    WScan w;
+    memset(&w, 0, sizeof(WScan));
+    w.p = p;
+    w.len = len;
+    w.i = 0;
+    w.line = line;
+    w.col = col;
+    w.start_line = line;
+    w.start_col = col;
+    SNode *word = sn_new(K_WORD, line, col);
+    CharRun run;
+    run_init(&run);
+    while (w.i < w.len) {
+        char c = ws_cur(&w);
+        if (c == '\'') {
+            run_flush(&run, word);
+            int s = w.i;
+            int l0 = w.line, c0 = w.col;
+            int end = scan_end_from(w.p, w.len, s, w.line, w.col);
+            SNode *q = sn_new(K_SQUOTE, l0, c0);
+            q->text = arena_copy(w.p + s + 1, end - s - 2);
+            sn_addv(word, q);
+            ws_adv(&w, end - s);
+            continue;
+        }
+        if (c == '"') {
+            run_flush(&run, word);
+            int s = w.i;
+            int l0 = w.line, c0 = w.col;
+            int end = scan_end_from(w.p, w.len, s, w.line, w.col);
+            WScan t;
+            memset(&t, 0, sizeof(t));
+            t.p = w.p + s + 1;
+            t.len = end - s - 2;
+            t.i = 0;
+            t.line = l0;
+            t.col = c0 + 1;
+            t.start_line = t.line;
+            t.start_col = t.col;
+            SNode *dq = sn_new(K_DQUOTE, l0, c0);
+            make_dquote_parts(&t, dq);
+            sn_addv(word, dq);
+            ws_adv(&w, end - s);
+            continue;
+        }
+        if (c == '\\') {
+            char n = ws_at(&w, 1);
+            if (n == '\n' || n == '\0') {
+                ws_adv(&w, n == '\n' ? 2 : 1);
+            } else {
+                run_push_e(&run, n, 1);
+                ws_adv(&w, 2);
+            }
+            continue;
+        }
+        if (c == '$') { run_flush(&run, word); parse_dollar_into(&w, word); continue; }
+        if (c == '`') { run_flush(&run, word); sn_addv(word, parse_backquote_construct(&w, w.line, w.col)); continue; }
+        run_push(&run, c);
+        ws_adv(&w, 1);
+    }
+    run_flush(&run, word);
+    return word;
+}
+
+/* ------------------------------------------------------------------ */
+/* parser                                                              */
+/* ------------------------------------------------------------------ */
+
+#define STOP_THEN 1
+#define STOP_ELIF 2
+#define STOP_ELSE 4
+#define STOP_FI 8
+#define STOP_DO 16
+#define STOP_DONE 32
+#define STOP_ESAC 64
+#define STOP_BRACE 128
+#define STOP_RPAREN 256
+#define STOP_CASE_SEP 512
+
+typedef struct {
+    Token *t;
+    int n;
+    int i;
+    HereDoc *hd;
+    int nhd;
+    int hidx;
+} Parser;
+
+static Token *cur_t(Parser *p) { return &p->t[p->i]; }
+static Token *peek_t(Parser *p, int k) {
+    int j = p->i + k;
+    if (j >= p->n) j = p->n - 1;
+    return &p->t[j];
+}
+static void adv_t(Parser *p) { if (p->t[p->i].type != TK_EOF) p->i++; }
+
+static int tok_is_op(Token *t, const char *op) { return t->type == TK_OP && slice_eq(t->raw, op); }
+static int tok_is_plain(Token *t, const char *w) { return t->type == TK_WORD && slice_eq(t->raw, w); }
+static int at_op(Parser *p, const char *op) { return tok_is_op(cur_t(p), op); }
+static int at_plain(Parser *p, const char *w) { return tok_is_plain(cur_t(p), w); }
+static int at_any_word(Parser *p) { return cur_t(p)->type == TK_WORD; }
+
+static void skip_newlines(Parser *p) {
+    while (cur_t(p)->type == TK_NEWLINE) adv_t(p);
+}
+
+static void tok_desc(Token *t, char *buf, int n) {
+    if (t->type == TK_EOF) { snprintf(buf, (size_t)n, "end of input"); return; }
+    if (t->type == TK_NEWLINE) { snprintf(buf, (size_t)n, "newline"); return; }
+    snprintf(buf, (size_t)n, "`%.*s'", t->raw.len, t->raw.p);
+}
+
+static void parse_unexpected(Parser *p, const char *want) {
+    Token *t = cur_t(p);
+    char d[128];
+    tok_desc(t, d, sizeof(d));
+    if (want && want[0]) syntax_die(t->line, t->col, "unexpected %s (expected %s)", d, want);
+    syntax_die(t->line, t->col, "unexpected %s", d);
+}
+
+static int is_redirect_op(Token *t) {
+    if (t->type != TK_OP) return 0;
+    Slice s = t->raw;
+    return slice_eq(s, "<") || slice_eq(s, ">") || slice_eq(s, ">>") || slice_eq(s, "<<") ||
+           slice_eq(s, "<<-") || slice_eq(s, "<<<") || slice_eq(s, "<>") || slice_eq(s, ">|") ||
+           slice_eq(s, ">&") || slice_eq(s, "<&") || slice_eq(s, "&>") || slice_eq(s, "&>>");
+}
+
+static int is_stop(Parser *p, int stops) {
+    Token *t = cur_t(p);
+    if (t->type == TK_EOF) return 1;
+    if (t->type == TK_OP) {
+        if ((stops & STOP_RPAREN) && tok_is_op(t, ")")) return 1;
+        if ((stops & STOP_CASE_SEP) && (tok_is_op(t, ";;") || tok_is_op(t, ";&") || tok_is_op(t, ";;&"))) return 1;
+        return 0;
+    }
+    if (t->type != TK_WORD) return 0;
+    if ((stops & STOP_THEN) && tok_is_plain(t, "then")) return 1;
+    if ((stops & STOP_ELIF) && tok_is_plain(t, "elif")) return 1;
+    if ((stops & STOP_ELSE) && tok_is_plain(t, "else")) return 1;
+    if ((stops & STOP_FI) && tok_is_plain(t, "fi")) return 1;
+    if ((stops & STOP_DO) && tok_is_plain(t, "do")) return 1;
+    if ((stops & STOP_DONE) && tok_is_plain(t, "done")) return 1;
+    if ((stops & STOP_ESAC) && tok_is_plain(t, "esac")) return 1;
+    if ((stops & STOP_BRACE) && tok_is_plain(t, "}")) return 1;
+    return 0;
+}
+
+static int valid_name(Slice s) {
+    if (s.len == 0) return 0;
+    if (!a_name_start((unsigned char)s.p[0])) return 0;
+    for (int i = 1; i < s.len; i++) if (!a_name_cont((unsigned char)s.p[i])) return 0;
+    return 1;
+}
+
+/* `name=value' or `name+=value' assignment word */
+static int parse_assignment_raw(Slice raw, Slice *name, Slice *value, int *append) {
+    *append = 0;
+    if (raw.len == 0) return 0;
+    if (!a_name_start((unsigned char)raw.p[0])) return 0;
+    int i = 1;
+    while (i < raw.len && a_name_cont((unsigned char)raw.p[i])) i++;
+    int eq = i;
+    if (eq < raw.len && raw.p[eq] == '+') {
+        if (eq + 1 < raw.len && raw.p[eq + 1] == '=') { *append = 1; eq++; }
+        else return 0;
+    } else if (eq >= raw.len || raw.p[eq] != '=') {
+        return 0;
+    }
+    *name = slice(raw.p, i);
+    *value = slice(raw.p + eq + 1, raw.len - eq - 1);
+    return 1;
+}
+
+static SNode *parse_word_tok(Parser *p, Token *t) {
+    (void)p;
+    return parse_word_raw(t->raw.p, t->raw.len, t->line, t->col);
+}
+
+static SNode *parse_redirect(Parser *p, Slice fd, int fdline, int fdcol) {
+    Token *op = cur_t(p);
+    Slice opname = op->raw;
+    int l = fd.len ? fdline : op->line;
+    int c = fd.len ? fdcol : op->col;
+    adv_t(p);
+    Token *tg = cur_t(p);
+    if (tg->type != TK_WORD) {
+        parse_unexpected(p, "a redirection target");
+    }
+    SNode *r = sn_new(K_REDIR, l, c);
+    r->text = opname;
+    r->aux = fd;
+    r->a = parse_word_tok(p, tg);
+    adv_t(p);
+    if (slice_eq(opname, "<<") || slice_eq(opname, "<<-")) {
+        if (p->hidx >= p->nhd) syntax_die(op->line, op->col, "internal: missing here-document");
+        HereDoc *h = &p->hd[p->hidx++];
+        r->raw = h->body;
+        r->op = h->delim;
+        r->flag = h->quoted;
+        r->flag2 = h->strip;
+    }
+    return r;
+}
+
+static void parse_redirect_list(Parser *p, SNode *owner) {
+    while (1) {
+        Token *t = cur_t(p);
+        if (t->type == TK_IONUM && peek_t(p, 1)->type == TK_OP && is_redirect_op(peek_t(p, 1))) {
+            Slice fd = t->raw;
+            int l = t->line, c = t->col;
+            adv_t(p);
+            sn_addu(owner, parse_redirect(p, fd, l, c));
+            continue;
+        }
+        if (t->type == TK_OP && is_redirect_op(t)) {
+            sn_addu(owner, parse_redirect(p, slice("", 0), 0, 0));
+            continue;
+        }
+        break;
+    }
+}
+
+static SNode *parse_list(Parser *p, int stops);
+
+static SNode *parse_simple(Parser *p) {
+    Token *t0 = cur_t(p);
+    SNode *n = sn_new(K_SIMPLE, t0->line, t0->col);
+    int have_word = 0;
+    while (1) {
+        Token *t = cur_t(p);
+        if (t->type == TK_IONUM && peek_t(p, 1)->type == TK_OP && is_redirect_op(peek_t(p, 1))) {
+            Slice fd = t->raw;
+            int l = t->line, c = t->col;
+            adv_t(p);
+            sn_addu(n, parse_redirect(p, fd, l, c));
+            continue;
+        }
+        if (t->type == TK_OP && is_redirect_op(t)) {
+            sn_addu(n, parse_redirect(p, slice("", 0), 0, 0));
+            continue;
+        }
+        if (t->type == TK_WORD) {
+            if (!have_word) {
+                Slice nm, val;
+                int app = 0;
+                if (parse_assignment_raw(t->raw, &nm, &val, &app)) {
+                    SNode *as = sn_new(K_ASSIGN, t->line, t->col);
+                    as->text = nm;
+                    as->flag = app;
+                    if (val.len > 0) {
+                        int vl = t->line, vc = t->col + (int)(val.p - t->raw.p);
+                        as->a = parse_word_raw(val.p, val.len, vl, vc);
+                    }
+                    sn_addv(n, as);
+                    adv_t(p);
+                    continue;
+                }
+            }
+            sn_addw(n, parse_word_tok(p, t));
+            have_word = 1;
+            adv_t(p);
+            continue;
+        }
+        break;
+    }
+    if (n->nv == 0 && n->nw == 0 && n->nu == 0) {
+        parse_unexpected(p, "a command");
+    }
+    return n;
+}
+
+static SNode *parse_command(Parser *p);
+
+static SNode *parse_subshell(Parser *p) {
+    Token *t = cur_t(p);
+    adv_t(p); /* ( */
+    SNode *n = sn_new(K_SUBSHELL, t->line, t->col);
+    if (at_op(p, ")")) syntax_die(t->line, t->col, "empty subshell `()'");
+    n->a = parse_list(p, STOP_RPAREN);
+    if (!at_op(p, ")")) parse_unexpected(p, "`)'");
+    adv_t(p);
+    parse_redirect_list(p, n);
+    return n;
+}
+
+static SNode *parse_brace(Parser *p) {
+    Token *t = cur_t(p);
+    adv_t(p); /* { */
+    SNode *n = sn_new(K_BRACE, t->line, t->col);
+    if (at_plain(p, "}")) syntax_die(t->line, t->col, "empty brace group `{ }'");
+    n->a = parse_list(p, STOP_BRACE);
+    if (!at_plain(p, "}")) parse_unexpected(p, "`}'");
+    adv_t(p);
+    parse_redirect_list(p, n);
+    return n;
+}
+
+static SNode *parse_if(Parser *p) {
+    Token *t = cur_t(p);
+    adv_t(p);
+    SNode *n = sn_new(K_IF, t->line, t->col);
+    SNode *cond = parse_list(p, STOP_THEN);
+    if (!at_plain(p, "then")) parse_unexpected(p, "`then'");
+    adv_t(p);
+    SNode *body = parse_list(p, STOP_ELIF | STOP_ELSE | STOP_FI);
+    sn_addv(n, cond);
+    sn_addw(n, body);
+    while (at_plain(p, "elif")) {
+        adv_t(p);
+        cond = parse_list(p, STOP_THEN);
+        if (!at_plain(p, "then")) parse_unexpected(p, "`then'");
+        adv_t(p);
+        body = parse_list(p, STOP_ELIF | STOP_ELSE | STOP_FI);
+        sn_addv(n, cond);
+        sn_addw(n, body);
+    }
+    if (at_plain(p, "else")) {
+        adv_t(p);
+        n->b = parse_list(p, STOP_FI);
+    }
+    if (!at_plain(p, "fi")) parse_unexpected(p, "`fi'");
+    adv_t(p);
+    parse_redirect_list(p, n);
+    return n;
+}
+
+static SNode *parse_while(Parser *p, int until) {
+    Token *t = cur_t(p);
+    adv_t(p);
+    SNode *n = sn_new(K_WHILE, t->line, t->col);
+    n->flag = until;
+    n->a = parse_list(p, STOP_DO);
+    if (!at_plain(p, "do")) parse_unexpected(p, "`do'");
+    adv_t(p);
+    n->b = parse_list(p, STOP_DONE);
+    if (!at_plain(p, "done")) parse_unexpected(p, "`done'");
+    adv_t(p);
+    parse_redirect_list(p, n);
+    return n;
+}
+
+static SNode *parse_for(Parser *p) {
+    Token *t = cur_t(p);
+    adv_t(p);
+    Token *nm = cur_t(p);
+    if (nm->type != TK_WORD || !valid_name(nm->raw)) parse_unexpected(p, "a variable name after `for'");
+    SNode *n = sn_new(K_FOR, t->line, t->col);
+    n->text = nm->raw;
+    adv_t(p);
+    /* `for name\n' or `for name;' is legal */
+    while (cur_t(p)->type == TK_NEWLINE) adv_t(p);
+    if (at_plain(p, "in")) {
+        n->flag = 1;
+        adv_t(p);
+        while (cur_t(p)->type == TK_WORD) {
+            sn_addw(n, parse_word_tok(p, cur_t(p)));
+            adv_t(p);
+        }
+        if (at_op(p, ";")) adv_t(p);
+        else if (cur_t(p)->type == TK_NEWLINE) { /* newline separates */ }
+        else if (!at_plain(p, "do")) parse_unexpected(p, "`;', newline or `do'");
+        while (cur_t(p)->type == TK_NEWLINE) adv_t(p);
+    } else if (at_op(p, ";")) {
+        adv_t(p);
+        while (cur_t(p)->type == TK_NEWLINE) adv_t(p);
+    }
+    if (!at_plain(p, "do")) parse_unexpected(p, "`do'");
+    adv_t(p);
+    n->b = parse_list(p, STOP_DONE);
+    if (!at_plain(p, "done")) parse_unexpected(p, "`done'");
+    adv_t(p);
+    parse_redirect_list(p, n);
+    return n;
+}
+
+static SNode *parse_case(Parser *p) {
+    Token *t = cur_t(p);
+    adv_t(p);
+    if (cur_t(p)->type != TK_WORD) parse_unexpected(p, "a word after `case'");
+    SNode *n = sn_new(K_CASE, t->line, t->col);
+    n->a = parse_word_tok(p, cur_t(p));
+    adv_t(p);
+    while (cur_t(p)->type == TK_NEWLINE) adv_t(p);
+    if (!at_plain(p, "in")) parse_unexpected(p, "`in'");
+    adv_t(p);
+    while (1) {
+        while (cur_t(p)->type == TK_NEWLINE) adv_t(p);
+        if (at_plain(p, "esac")) { adv_t(p); break; }
+        if (cur_t(p)->type == TK_EOF) parse_unexpected(p, "`esac'");
+        Token *p0 = cur_t(p);
+        SNode *item = sn_new(K_CASE_ITEM, p0->line, p0->col);
+        if (at_op(p, "(")) { item->flag2 = 1; adv_t(p); }
+        while (1) {
+            Token *pt = cur_t(p);
+            if (pt->type != TK_WORD) {
+                if (pt->type == TK_EOF) parse_unexpected(p, "`)' or `esac'");
+                parse_unexpected(p, "a case pattern");
+            }
+            sn_addw(item, parse_word_tok(p, pt));
+            adv_t(p);
+            if (at_op(p, "|")) { adv_t(p); continue; }
+            break;
+        }
+        if (at_op(p, ")")) adv_t(p);
+        else if (item->flag2) {
+            /* POSIX allows `case x in (a|b)` only with the closing paren required */
+            parse_unexpected(p, "`)'");
+        } else {
+            /* POSIX requires `)' after the pattern list */
+            parse_unexpected(p, "`)'");
+        }
+        skip_newlines(p);
+        if (!(at_op(p, ";;") || at_op(p, ";&") || at_op(p, ";;&")) && !at_plain(p, "esac")) {
+            item->a = parse_list(p, STOP_CASE_SEP | STOP_ESAC);
+        }
+        if (at_op(p, ";;") || at_op(p, ";&") || at_op(p, ";;&")) {
+            item->text = cur_t(p)->raw;
+            adv_t(p);
+        }
+        sn_addv(n, item);
+    }
+    parse_redirect_list(p, n);
+    return n;
+}
+
+static SNode *parse_func(Parser *p) {
+    Token *nm = cur_t(p);
+    SNode *n = sn_new(K_FUNC, nm->line, nm->col);
+    n->text = nm->raw;
+    adv_t(p); /* name */
+    adv_t(p); /* ( */
+    adv_t(p); /* ) */
+    skip_newlines(p);
+    Token *b = cur_t(p);
+    SNode *body = nullptr;
+    if (tok_is_op(b, "(")) body = parse_subshell(p);
+    else if (tok_is_plain(b, "{") ) body = parse_brace(p);
+    else if (tok_is_plain(b, "if")) body = parse_if(p);
+    else if (tok_is_plain(b, "while")) body = parse_while(p, 0);
+    else if (tok_is_plain(b, "until")) body = parse_while(p, 1);
+    else if (tok_is_plain(b, "for")) body = parse_for(p);
+    else if (tok_is_plain(b, "case")) body = parse_case(p);
+    else parse_unexpected(p, "a compound command as the function body");
+    n->a = body;
+    return n;
+}
+
+static SNode *parse_command(Parser *p) {
+    Token *t = cur_t(p);
+    if (tok_is_op(t, "(")) return parse_subshell(p);
+    if (t->type == TK_WORD) {
+        if (slice_eq(t->raw, "{")) return parse_brace(p);
+        if (slice_eq(t->raw, "if")) return parse_if(p);
+        if (slice_eq(t->raw, "while")) return parse_while(p, 0);
+        if (slice_eq(t->raw, "until")) return parse_while(p, 1);
+        if (slice_eq(t->raw, "for")) return parse_for(p);
+        if (slice_eq(t->raw, "case")) return parse_case(p);
+        if (tok_is_op(peek_t(p, 1), "(") && tok_is_op(peek_t(p, 2), ")") && valid_name(t->raw)) {
+            return parse_func(p);
+        }
+        if (slice_eq(t->raw, "then") || slice_eq(t->raw, "elif") || slice_eq(t->raw, "else") ||
+            slice_eq(t->raw, "fi") || slice_eq(t->raw, "do") || slice_eq(t->raw, "done") ||
+            slice_eq(t->raw, "esac") || slice_eq(t->raw, "in") || slice_eq(t->raw, "}")) {
+            parse_unexpected(p, nullptr);
+        }
+    }
+    return parse_simple(p);
+}
+
+static SNode *parse_pipeline(Parser *p) {
+    int bang = 0;
+    Token *bt = cur_t(p);
+    while (at_plain(p, "!")) { bang = 1; adv_t(p); }
+    SNode *first = parse_command(p);
+    if (!at_op(p, "|") && !at_op(p, "|&")) {
+        if (!bang) return first;
+        SNode *pl = sn_new(K_PIPELINE, bt->line, bt->col);
+        pl->flag = 1;
+        sn_addv(pl, first);
+        return pl;
+    }
+    SNode *pl = sn_new(K_PIPELINE, bang ? bt->line : first->line, bang ? bt->col : first->col);
+    pl->flag = bang;
+    sn_addv(pl, first);
+    while (at_op(p, "|") || at_op(p, "|&")) {
+        Slice op = cur_t(p)->raw;
+        adv_t(p);
+        skip_newlines(p);
+        if (cur_t(p)->type == TK_EOF) parse_unexpected(p, "a command after `|'");
+        SNode *next = parse_command(p);
+        sn_addsv(pl, op);
+        sn_addv(pl, next);
+    }
+    return pl;
+}
+
+static SNode *parse_andor(Parser *p) {
+    SNode *left = parse_pipeline(p);
+    while (at_op(p, "&&") || at_op(p, "||")) {
+        Token *op = cur_t(p);
+        adv_t(p);
+        skip_newlines(p);
+        if (cur_t(p)->type == TK_EOF) parse_unexpected(p, "a command after `&&'/`||'");
+        SNode *right = parse_pipeline(p);
+        SNode *n = sn_new(K_ANDOR, op->line, op->col);
+        n->text = op->raw;
+        n->a = left;
+        n->b = right;
+        left = n;
+    }
+    return left;
+}
+
+static SNode *parse_list(Parser *p, int stops) {
+    Token *t0 = cur_t(p);
+    SNode *list = sn_new(K_LIST, t0->line, t0->col);
+    skip_newlines(p);
+    while (!is_stop(p, stops)) {
+        SNode *item = parse_andor(p);
+        sn_addv(list, item);
+        /* separator */
+        int saw_semi = 0, saw_amp = 0, saw_nl = 0;
+        while (1) {
+            Token *t = cur_t(p);
+            if (tok_is_op(t, ";")) { saw_semi = 1; adv_t(p); continue; }
+            if (tok_is_op(t, "&")) { saw_amp = 1; adv_t(p); continue; }
+            if (t->type == TK_NEWLINE) { saw_nl = 1; adv_t(p); continue; }
+            break;
+        }
+        if (saw_amp) sn_addsv(list, slice("&", 1));
+        else if (saw_semi) sn_addsv(list, slice(";", 1));
+        else if (saw_nl) sn_addsv(list, slice("\n", 1));
+        else sn_addsv(list, slice("", 0));
+        if (is_stop(p, stops)) break;
+        if (!saw_semi && !saw_amp && !saw_nl) {
+            parse_unexpected(p, "a command separator or end of input");
+        }
+    }
+    return list;
+}
+
+static SNode *parse_tokens(Token *toks, int ntoks, HereDoc *hd, int nhd) {
+    Parser p;
+    p.t = toks;
+    p.n = ntoks;
+    p.i = 0;
+    p.hd = hd;
+    p.nhd = nhd;
+    p.hidx = 0;
+    SNode *script = sn_new(K_SCRIPT, 1, 1);
+    skip_newlines(&p);
+    while (cur_t(&p)->type != TK_EOF) {
+        SNode *list = parse_list(&p, 0);
+        sn_addv(script, list);
+        skip_newlines(&p);
+        if (cur_t(&p)->type != TK_EOF && list->nv == 0) parse_unexpected(&p, "a command");
+    }
+    return script;
+}
+
+/* lex + parse a complete script held in memory (used for `$(...)` / backquotes) */
+static SNode *parse_script_raw(const char *p, int len, int line, int col) {
+    TokVec tv;
+    memset(&tv, 0, sizeof(tv));
+    Lexer lx;
+    memset(&lx, 0, sizeof(lx));
+    lx.src = p;
+    lx.len = len;
+    lx.pos = 0;
+    lx.line = line;
+    lx.col = col;
+    lx.tv = &tv;
+    lex_run(&lx);
+    return parse_tokens(tv.v, tv.n, lx.hd, lx.nhd);
+}
+
+#endif

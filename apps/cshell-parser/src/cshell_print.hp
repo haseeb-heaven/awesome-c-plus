@@ -1,0 +1,1100 @@
+/*
+ * cshell-parser — emitters: JSON AST, S-expression AST, canonical shell
+ * pretty-printer and node statistics.
+ */
+#ifndef CSHELL_PRINT_HP
+#define CSHELL_PRINT_HP
+
+/* ------------------------------------------------------------------ */
+/* JSON                                                                */
+/* ------------------------------------------------------------------ */
+
+static void json_escape(TextBuf *b, Slice s) {
+    tb_putc(b, '"');
+    for (int i = 0; i < s.len; i++) {
+        unsigned char c = (unsigned char)s.p[i];
+        if (c == '"') tb_puts(b, "\\\"");
+        else if (c == '\\') tb_puts(b, "\\\\");
+        else if (c == '\n') tb_puts(b, "\\n");
+        else if (c == '\r') tb_puts(b, "\\r");
+        else if (c == '\t') tb_puts(b, "\\t");
+        else if (c == '\b') tb_puts(b, "\\b");
+        else if (c == '\f') tb_puts(b, "\\f");
+        else if (c < 0x20) {
+            char tmp[8];
+            snprintf(tmp, sizeof(tmp), "\\u%04x", (unsigned)c);
+            tb_puts(b, tmp);
+        } else tb_putc(b, (char)c);
+    }
+    tb_putc(b, '"');
+}
+
+static void json_head(TextBuf *b, SNode *n, const char *type, int with_pos) {
+    tb_puts(b, "{\"type\":\"");
+    tb_puts(b, type);
+    tb_putc(b, '"');
+    if (with_pos) {
+        tb_puts(b, ",\"line\":");
+        tb_putint(b, n->line);
+        tb_puts(b, ",\"col\":");
+        tb_putint(b, n->col);
+    }
+}
+
+static void json_key(TextBuf *b, const char *key) {
+    tb_putc(b, ',');
+    tb_putc(b, '"');
+    tb_puts(b, key);
+    tb_puts(b, "\":");
+}
+
+static void json_node(TextBuf *b, SNode *n);
+
+static void json_nodes(TextBuf *b, SNode **v, int nv) {
+    tb_putc(b, '[');
+    for (int i = 0; i < nv; i++) {
+        if (i) tb_putc(b, ',');
+        if (v[i]) json_node(b, v[i]);
+        else tb_puts(b, "null");
+    }
+    tb_putc(b, ']');
+}
+
+static void json_arith(TextBuf *b, SNode *n) {
+    if (!n) { tb_puts(b, "null"); return; }
+    switch (n->kind) {
+        case K_A_NUM:
+            json_head(b, n, "Num", 0);
+            json_key(b, "text"); json_escape(b, n->text);
+            tb_putc(b, '}');
+            break;
+        case K_A_VAR:
+            json_head(b, n, "Var", 0);
+            json_key(b, "name"); json_escape(b, n->text);
+            if (n->a) { json_key(b, "index"); json_arith(b, n->a); }
+            tb_putc(b, '}');
+            break;
+        case K_A_UNARY:
+            json_head(b, n, "Unary", 0);
+            json_key(b, "op"); json_escape(b, n->text);
+            if (n->flag) { json_key(b, "postfix"); tb_puts(b, "true"); }
+            json_key(b, "operand"); json_arith(b, n->a);
+            tb_putc(b, '}');
+            break;
+        case K_A_BINARY:
+            json_head(b, n, "Binary", 0);
+            json_key(b, "op"); json_escape(b, n->text);
+            json_key(b, "left"); json_arith(b, n->a);
+            json_key(b, "right"); json_arith(b, n->b);
+            tb_putc(b, '}');
+            break;
+        case K_A_ASSIGN:
+            json_head(b, n, "Assign", 0);
+            json_key(b, "op"); json_escape(b, n->text);
+            json_key(b, "target"); json_arith(b, n->a);
+            json_key(b, "value"); json_arith(b, n->b);
+            tb_putc(b, '}');
+            break;
+        case K_A_TERNARY:
+            json_head(b, n, "Ternary", 0);
+            json_key(b, "cond"); json_arith(b, n->a);
+            json_key(b, "then"); json_arith(b, n->b);
+            json_key(b, "otherwise"); json_arith(b, n->c);
+            tb_putc(b, '}');
+            break;
+        case K_A_PAREN:
+            json_head(b, n, "Paren", 0);
+            json_key(b, "inner"); json_arith(b, n->a);
+            tb_putc(b, '}');
+            break;
+        default:
+            tb_puts(b, "null");
+            break;
+    }
+}
+
+static void json_node(TextBuf *b, SNode *n) {
+    switch (n->kind) {
+        case K_SCRIPT:
+            json_head(b, n, "Script", 1);
+            json_key(b, "commands"); json_nodes(b, n->v, n->nv);
+            tb_putc(b, '}');
+            break;
+        case K_LIST:
+            json_head(b, n, "List", 1);
+            json_key(b, "items"); json_nodes(b, n->v, n->nv);
+            json_key(b, "seps");
+            tb_putc(b, '[');
+            for (int i = 0; i < n->nsv && i < n->nv; i++) {
+                if (i) tb_putc(b, ',');
+                json_escape(b, n->sv[i]);
+            }
+            tb_putc(b, ']');
+            tb_putc(b, '}');
+            break;
+        case K_ANDOR:
+            json_head(b, n, "AndOr", 1);
+            json_key(b, "op"); json_escape(b, n->text);
+            json_key(b, "left"); json_node(b, n->a);
+            json_key(b, "right"); json_node(b, n->b);
+            tb_putc(b, '}');
+            break;
+        case K_PIPELINE:
+            json_head(b, n, "Pipeline", 1);
+            json_key(b, "bang"); tb_puts(b, n->flag ? "true" : "false");
+            json_key(b, "commands"); json_nodes(b, n->v, n->nv);
+            json_key(b, "ops");
+            tb_putc(b, '[');
+            for (int i = 0; i < n->nsv; i++) {
+                if (i) tb_putc(b, ',');
+                json_escape(b, n->sv[i]);
+            }
+            tb_putc(b, ']');
+            tb_putc(b, '}');
+            break;
+        case K_SIMPLE:
+            json_head(b, n, "Simple", 1);
+            json_key(b, "assignments"); json_nodes(b, n->v, n->nv);
+            json_key(b, "words"); json_nodes(b, n->w, n->nw);
+            json_key(b, "redirs"); json_nodes(b, n->u, n->nu);
+            tb_putc(b, '}');
+            break;
+        case K_SUBSHELL:
+            json_head(b, n, "Subshell", 1);
+            json_key(b, "body"); json_node(b, n->a);
+            json_key(b, "redirs"); json_nodes(b, n->u, n->nu);
+            tb_putc(b, '}');
+            break;
+        case K_BRACE:
+            json_head(b, n, "Brace", 1);
+            json_key(b, "body"); json_node(b, n->a);
+            json_key(b, "redirs"); json_nodes(b, n->u, n->nu);
+            tb_putc(b, '}');
+            break;
+        case K_IF:
+            json_head(b, n, "If", 1);
+            json_key(b, "branches");
+            tb_putc(b, '[');
+            for (int i = 0; i < n->nv; i++) {
+                if (i) tb_putc(b, ',');
+                tb_puts(b, "{\"cond\":");
+                json_node(b, n->v[i]);
+                tb_puts(b, ",\"body\":");
+                json_node(b, n->w[i]);
+                tb_putc(b, '}');
+            }
+            tb_putc(b, ']');
+            json_key(b, "else");
+            if (n->b) json_node(b, n->b); else tb_puts(b, "null");
+            json_key(b, "redirs"); json_nodes(b, n->u, n->nu);
+            tb_putc(b, '}');
+            break;
+        case K_WHILE:
+            json_head(b, n, "While", 1);
+            json_key(b, "until"); tb_puts(b, n->flag ? "true" : "false");
+            json_key(b, "cond"); json_node(b, n->a);
+            json_key(b, "body"); json_node(b, n->b);
+            json_key(b, "redirs"); json_nodes(b, n->u, n->nu);
+            tb_putc(b, '}');
+            break;
+        case K_FOR:
+            json_head(b, n, "For", 1);
+            json_key(b, "name"); json_escape(b, n->text);
+            json_key(b, "has_in"); tb_puts(b, n->flag ? "true" : "false");
+            json_key(b, "words"); json_nodes(b, n->w, n->nw);
+            json_key(b, "body"); json_node(b, n->b);
+            json_key(b, "redirs"); json_nodes(b, n->u, n->nu);
+            tb_putc(b, '}');
+            break;
+        case K_CASE:
+            json_head(b, n, "Case", 1);
+            json_key(b, "word"); json_node(b, n->a);
+            json_key(b, "items"); json_nodes(b, n->v, n->nv);
+            json_key(b, "redirs"); json_nodes(b, n->u, n->nu);
+            tb_putc(b, '}');
+            break;
+        case K_CASE_ITEM:
+            json_head(b, n, "CaseItem", 1);
+            json_key(b, "patterns"); json_nodes(b, n->w, n->nw);
+            json_key(b, "body");
+            if (n->a) json_node(b, n->a); else tb_puts(b, "null");
+            json_key(b, "terminator"); json_escape(b, n->text);
+            tb_putc(b, '}');
+            break;
+        case K_FUNC:
+            json_head(b, n, "Func", 1);
+            json_key(b, "name"); json_escape(b, n->text);
+            json_key(b, "body"); json_node(b, n->a);
+            tb_putc(b, '}');
+            break;
+        case K_REDIR:
+            json_head(b, n, "Redirect", 1);
+            json_key(b, "fd");
+            if (n->aux.len) json_escape(b, n->aux); else tb_puts(b, "null");
+            json_key(b, "op"); json_escape(b, n->text);
+            json_key(b, "target"); json_node(b, n->a);
+            if (slice_eq(n->text, "<<") || slice_eq(n->text, "<<-")) {
+                json_key(b, "heredoc");
+                tb_puts(b, "{\"delim\":");
+                json_escape(b, n->op);
+                tb_puts(b, ",\"quoted\":");
+                tb_puts(b, n->flag ? "true" : "false");
+                tb_puts(b, ",\"body\":");
+                json_escape(b, n->raw);
+                tb_putc(b, '}');
+            }
+            tb_putc(b, '}');
+            break;
+        case K_ASSIGN:
+            json_head(b, n, "Assign", 1);
+            json_key(b, "name"); json_escape(b, n->text);
+            if (n->flag) { json_key(b, "append"); tb_puts(b, "true"); }
+            json_key(b, "value");
+            if (n->a) json_node(b, n->a); else tb_puts(b, "null");
+            tb_putc(b, '}');
+            break;
+        case K_WORD:
+            json_head(b, n, "Word", 1);
+            json_key(b, "parts"); json_nodes(b, n->v, n->nv);
+            tb_putc(b, '}');
+            break;
+        case K_LIT:
+            json_head(b, n, "Literal", 0);
+            json_key(b, "text"); json_escape(b, n->text);
+            tb_putc(b, '}');
+            break;
+        case K_SQUOTE:
+            json_head(b, n, "SingleQuote", 0);
+            json_key(b, "text"); json_escape(b, n->text);
+            tb_putc(b, '}');
+            break;
+        case K_DQUOTE:
+            json_head(b, n, "DoubleQuote", 0);
+            json_key(b, "parts"); json_nodes(b, n->v, n->nv);
+            tb_putc(b, '}');
+            break;
+        case K_ANSI:
+            json_head(b, n, "AnsiQuote", 0);
+            json_key(b, "text"); json_escape(b, n->text);
+            tb_putc(b, '}');
+            break;
+        case K_PARAM:
+            json_head(b, n, "Param", 0);
+            json_key(b, "name"); json_escape(b, n->text);
+            if (n->flag) { json_key(b, "length"); tb_puts(b, "true"); }
+            if (n->op.len) { json_key(b, "op"); json_escape(b, n->op); }
+            if (n->a) { json_key(b, "arg"); json_node(b, n->a); }
+            tb_putc(b, '}');
+            break;
+        case K_CMDSUB:
+            json_head(b, n, "CmdSub", 0);
+            json_key(b, "script"); json_node(b, n->a);
+            tb_putc(b, '}');
+            break;
+        case K_BACKQUOTE:
+            json_head(b, n, "Backquote", 0);
+            json_key(b, "script"); json_node(b, n->a);
+            tb_putc(b, '}');
+            break;
+        case K_ARITH:
+            json_head(b, n, "Arith", 0);
+            json_key(b, "expr"); json_arith(b, n->a);
+            tb_putc(b, '}');
+            break;
+        default:
+            json_arith(b, n);
+            break;
+    }
+}
+
+static void emit_json(SNode *script, TextBuf *b) {
+    json_node(b, script);
+}
+
+/* ------------------------------------------------------------------ */
+/* S-expressions                                                       */
+/* ------------------------------------------------------------------ */
+
+static void sexp_escape(TextBuf *b, Slice s) {
+    tb_putc(b, '"');
+    for (int i = 0; i < s.len; i++) {
+        unsigned char c = (unsigned char)s.p[i];
+        if (c == '"') tb_puts(b, "\\\"");
+        else if (c == '\\') tb_puts(b, "\\\\");
+        else if (c == '\n') tb_puts(b, "\\n");
+        else if (c == '\t') tb_puts(b, "\\t");
+        else if (c == '\r') tb_puts(b, "\\r");
+        else tb_putc(b, (char)c);
+    }
+    tb_putc(b, '"');
+}
+
+static void sexp_node(TextBuf *b, SNode *n);
+static void sexp_arith(TextBuf *b, SNode *n);
+
+static void sexp_join(TextBuf *b, SNode **v, int nv) {
+    for (int i = 0; i < nv; i++) {
+        tb_putc(b, ' ');
+        if (v[i]) sexp_node(b, v[i]);
+    }
+}
+
+static void sexp_arith(TextBuf *b, SNode *n) {
+    if (!n) { tb_puts(b, "nil"); return; }
+    switch (n->kind) {
+        case K_A_NUM: tb_puts(b, "(num "); tb_putslice(b, n->text); tb_putc(b, ')'); break;
+        case K_A_VAR:
+            tb_puts(b, "(var "); tb_putslice(b, n->text);
+            if (n->a) { tb_putc(b, ' '); sexp_arith(b, n->a); }
+            tb_putc(b, ')');
+            break;
+        case K_A_UNARY:
+            tb_putc(b, '('); tb_putslice(b, n->text); tb_putc(b, ' '); sexp_arith(b, n->a); tb_putc(b, ')');
+            break;
+        case K_A_BINARY:
+            tb_putc(b, '('); tb_putslice(b, n->text);
+            tb_putc(b, ' '); sexp_arith(b, n->a); tb_putc(b, ' '); sexp_arith(b, n->b); tb_putc(b, ')');
+            break;
+        case K_A_ASSIGN:
+            tb_puts(b, "(set "); tb_putslice(b, n->text);
+            tb_putc(b, ' '); sexp_arith(b, n->a); tb_putc(b, ' '); sexp_arith(b, n->b); tb_putc(b, ')');
+            break;
+        case K_A_TERNARY:
+            tb_puts(b, "(?: "); sexp_arith(b, n->a); tb_putc(b, ' '); sexp_arith(b, n->b);
+            tb_putc(b, ' '); sexp_arith(b, n->c); tb_putc(b, ')');
+            break;
+        case K_A_PAREN:
+            tb_puts(b, "(paren "); sexp_arith(b, n->a); tb_putc(b, ')');
+            break;
+        default: tb_puts(b, "nil"); break;
+    }
+}
+
+static void sexp_node(TextBuf *b, SNode *n) {
+    switch (n->kind) {
+        case K_SCRIPT:
+            tb_puts(b, "(script");
+            for (int i = 0; i < n->nv; i++) { tb_putc(b, ' '); sexp_node(b, n->v[i]); }
+            tb_putc(b, ')');
+            break;
+        case K_LIST:
+            tb_puts(b, "(list");
+            for (int i = 0; i < n->nv; i++) {
+                tb_putc(b, ' ');
+                sexp_node(b, n->v[i]);
+                if (i < n->nsv && n->sv[i].len) {
+                    tb_putc(b, ' ');
+                    tb_putslice(b, n->sv[i]);
+                }
+            }
+            tb_putc(b, ')');
+            break;
+        case K_ANDOR:
+            tb_puts(b, "(");
+            tb_putslice(b, n->text);
+            tb_putc(b, ' ');
+            sexp_node(b, n->a);
+            tb_putc(b, ' ');
+            sexp_node(b, n->b);
+            tb_putc(b, ')');
+            break;
+        case K_PIPELINE:
+            if (n->flag) tb_puts(b, "(bang ");
+            tb_puts(b, "(pipe");
+            sexp_join(b, n->v, n->nv);
+            tb_putc(b, ')');
+            if (n->flag) tb_putc(b, ')');
+            break;
+        case K_SIMPLE:
+            tb_puts(b, "(simple");
+            sexp_join(b, n->v, n->nv);
+            sexp_join(b, n->w, n->nw);
+            sexp_join(b, n->u, n->nu);
+            tb_putc(b, ')');
+            break;
+        case K_SUBSHELL:
+            tb_puts(b, "(subshell ");
+            sexp_node(b, n->a);
+            sexp_join(b, n->u, n->nu);
+            tb_putc(b, ')');
+            break;
+        case K_BRACE:
+            tb_puts(b, "(brace ");
+            sexp_node(b, n->a);
+            sexp_join(b, n->u, n->nu);
+            tb_putc(b, ')');
+            break;
+        case K_IF:
+            tb_puts(b, "(if");
+            for (int i = 0; i < n->nv; i++) {
+                tb_puts(b, " (cond ");
+                sexp_node(b, n->v[i]);
+                tb_puts(b, ") (then ");
+                sexp_node(b, n->w[i]);
+                tb_putc(b, ')');
+            }
+            if (n->b) { tb_puts(b, " (else "); sexp_node(b, n->b); tb_putc(b, ')'); }
+            sexp_join(b, n->u, n->nu);
+            tb_putc(b, ')');
+            break;
+        case K_WHILE:
+            tb_puts(b, n->flag ? "(until " : "(while ");
+            sexp_node(b, n->a);
+            tb_putc(b, ' ');
+            sexp_node(b, n->b);
+            sexp_join(b, n->u, n->nu);
+            tb_putc(b, ')');
+            break;
+        case K_FOR:
+            tb_puts(b, "(for ");
+            tb_putslice(b, n->text);
+            if (n->flag) {
+                tb_puts(b, " (in");
+                sexp_join(b, n->w, n->nw);
+                tb_putc(b, ')');
+            }
+            tb_putc(b, ' ');
+            sexp_node(b, n->b);
+            sexp_join(b, n->u, n->nu);
+            tb_putc(b, ')');
+            break;
+        case K_CASE:
+            tb_puts(b, "(case ");
+            sexp_node(b, n->a);
+            for (int i = 0; i < n->nv; i++) { tb_putc(b, ' '); sexp_node(b, n->v[i]); }
+            sexp_join(b, n->u, n->nu);
+            tb_putc(b, ')');
+            break;
+        case K_CASE_ITEM:
+            tb_puts(b, "(item (");
+            for (int i = 0; i < n->nw; i++) {
+                if (i) tb_putc(b, '|');
+                sexp_node(b, n->w[i]);
+            }
+            tb_puts(b, ") ");
+            if (n->a) sexp_node(b, n->a); else tb_puts(b, "nil");
+            if (n->text.len) { tb_putc(b, ' '); tb_putslice(b, n->text); }
+            tb_putc(b, ')');
+            break;
+        case K_FUNC:
+            tb_puts(b, "(func ");
+            tb_putslice(b, n->text);
+            tb_putc(b, ' ');
+            sexp_node(b, n->a);
+            tb_putc(b, ')');
+            break;
+        case K_REDIR:
+            tb_puts(b, "(redir ");
+            if (n->aux.len) { tb_putslice(b, n->aux); tb_putc(b, ' '); }
+            tb_putslice(b, n->text);
+            tb_putc(b, ' ');
+            sexp_node(b, n->a);
+            if (slice_eq(n->text, "<<") || slice_eq(n->text, "<<-")) {
+                tb_puts(b, " :body ");
+                sexp_escape(b, n->raw);
+            }
+            tb_putc(b, ')');
+            break;
+        case K_ASSIGN:
+            tb_puts(b, "(assign ");
+            tb_putslice(b, n->text);
+            tb_puts(b, n->flag ? " += " : " = ");
+            if (n->a) sexp_node(b, n->a); else tb_puts(b, "(word)");
+            tb_putc(b, ')');
+            break;
+        case K_WORD:
+            tb_puts(b, "(word");
+            sexp_join(b, n->v, n->nv);
+            tb_putc(b, ')');
+            break;
+        case K_LIT:
+            tb_puts(b, "(lit ");
+            sexp_escape(b, n->text);
+            tb_putc(b, ')');
+            break;
+        case K_SQUOTE:
+            tb_puts(b, "(squote ");
+            sexp_escape(b, n->text);
+            tb_putc(b, ')');
+            break;
+        case K_DQUOTE:
+            tb_puts(b, "(dquote");
+            sexp_join(b, n->v, n->nv);
+            tb_putc(b, ')');
+            break;
+        case K_ANSI:
+            tb_puts(b, "(ansi ");
+            sexp_escape(b, n->text);
+            tb_putc(b, ')');
+            break;
+        case K_PARAM:
+            tb_puts(b, "(param ");
+            if (n->flag) tb_putc(b, '#');
+            if (n->op.len) {
+                tb_putc(b, '{');
+                tb_putslice(b, n->text);
+                tb_putslice(b, n->op);
+                if (n->a) { tb_putc(b, ' '); sexp_node(b, n->a); }
+                tb_putc(b, '}');
+            } else {
+                tb_putslice(b, n->text);
+            }
+            tb_putc(b, ')');
+            break;
+        case K_CMDSUB:
+            tb_puts(b, "(cmdsub ");
+            sexp_node(b, n->a);
+            tb_putc(b, ')');
+            break;
+        case K_BACKQUOTE:
+            tb_puts(b, "(bquote ");
+            sexp_node(b, n->a);
+            tb_putc(b, ')');
+            break;
+        case K_ARITH:
+            tb_puts(b, "(arith ");
+            sexp_arith(b, n->a);
+            tb_putc(b, ')');
+            break;
+        default:
+            sexp_arith(b, n);
+            break;
+    }
+}
+
+static void emit_sexp(SNode *script, TextBuf *b) {
+    sexp_node(b, script);
+}
+
+/* ------------------------------------------------------------------ */
+/* canonical pretty-printer                                            */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    Slice body;
+    Slice delim;
+    int strip;
+} PendingHd;
+
+typedef struct {
+    TextBuf *out;
+    PendingHd *hd;
+    int nhd, caphd;
+} PP;
+
+static void pp_flush_heredocs(PP *pp) {
+    for (int i = 0; i < pp->nhd; i++) {
+        PendingHd *h = &pp->hd[i];
+        if (h->body.len > 0) {
+            tb_putslice(pp->out, h->body);
+            if (h->body.p[h->body.len - 1] != '\n') tb_putc(pp->out, '\n');
+        }
+        tb_putslice(pp->out, h->delim);
+        tb_putc(pp->out, '\n');
+    }
+    pp->nhd = 0;
+}
+
+static void pp_nl(PP *pp) {
+    tb_putc(pp->out, '\n');
+    if (pp->nhd > 0) pp_flush_heredocs(pp);
+}
+
+static void pp_indent(PP *pp, int indent) {
+    for (int i = 0; i < indent; i++) tb_puts(pp->out, "    ");
+}
+
+static void pp_node(PP *pp, SNode *n, int indent);
+static void pp_arith(PP *pp, SNode *n);
+static void pp_parts(PP *pp, SNode **v, int nv, int in_dquote);
+
+static void pp_add_hd(PP *pp, Slice body, Slice delim, int strip) {
+    if (pp->nhd == pp->caphd) {
+        int nc = pp->caphd ? pp->caphd * 2 : 8;
+        PendingHd *nv = (PendingHd *)arena_alloc(sizeof(PendingHd) * (size_t)nc);
+        if (pp->nhd) memcpy(nv, pp->hd, sizeof(PendingHd) * (size_t)pp->nhd);
+        pp->hd = nv;
+        pp->caphd = nc;
+    }
+    PendingHd *h = &pp->hd[pp->nhd++];
+    h->body = body;
+    h->delim = delim;
+    h->strip = strip;
+}
+
+static int body_has_line(Slice body, Slice delim) {
+    int i = 0;
+    while (i <= body.len) {
+        int s = i;
+        while (i < body.len && body.p[i] != '\n') i++;
+        int len = i - s;
+        if (len == delim.len && (len == 0 || memcmp(body.p + s, delim.p, (size_t)len) == 0)) return 1;
+        if (i >= body.len) break;
+        i++;
+    }
+    return 0;
+}
+
+static int simple_delim(Slice d) {
+    if (d.len == 0) return 0;
+    for (int i = 0; i < d.len; i++) {
+        unsigned char c = (unsigned char)d.p[i];
+        if (!(isalnum(c) || c == '_')) return 0;
+    }
+    return isalpha((unsigned char)d.p[0]) || d.p[0] == '_';
+}
+
+/* choose a delimiter that is safe to print: simple and absent from the body */
+static Slice choose_delim(Slice wanted, Slice body) {
+    if (simple_delim(wanted) && !body_has_line(body, wanted)) return wanted;
+    char buf[64];
+    for (int k = 0; k < 1000; k++) {
+        if (k == 0) snprintf(buf, sizeof(buf), "CSHELL_EOF");
+        else snprintf(buf, sizeof(buf), "CSHELL_EOF_%d", k);
+        Slice cand = slice_cstr(buf);
+        if (!body_has_line(body, cand)) {
+            /* copy into the arena so it outlives the stack buffer */
+            return arena_copy(cand.p, cand.len);
+        }
+    }
+    return slice_cstr("CSHELL_EOF");
+}
+
+/* esc[i] is 1 when byte i came from a backslash escape in the source */
+static void pp_lit_common(PP *pp, Slice s, const char *esc, int pattern) {
+    for (int i = 0; i < s.len; i++) {
+        unsigned char c = (unsigned char)s.p[i];
+        int was_esc = (esc && esc[i]) ? 1 : 0;
+        int glob = (c == '*' || c == '?' || c == '[' || c == ']');
+        int need = 0;
+        if (c == ' ' || c == '\t' || c == '\n' || c == '|' || c == '&' || c == ';' ||
+            c == '<' || c == '>' || c == '(' || c == ')' || c == '$' || c == '`' ||
+            c == '"' || c == '\'' || c == '\\' || c == '#' || c == '~' || c == '{' || c == '}') {
+            need = 1;
+        }
+        if (glob) {
+            if (was_esc) need = 1;           /* keep an escaped glob literal */
+            else if (!pattern) need = 0;     /* keep globbing in words and patterns */
+        }
+        if (need) tb_putc(pp->out, '\\');
+        tb_putc(pp->out, (char)c);
+    }
+}
+
+static void pp_lit_unquoted(PP *pp, Slice s, const char *esc) {
+    pp_lit_common(pp, s, esc, 0);
+}
+
+static void pp_lit_dquoted(PP *pp, Slice s) {
+    for (int i = 0; i < s.len; i++) {
+        unsigned char c = (unsigned char)s.p[i];
+        if (c == '"' || c == '$' || c == '`' || c == '\\') tb_putc(pp->out, '\\');
+        tb_putc(pp->out, (char)c);
+    }
+}
+
+static void pp_ansi(PP *pp, Slice s) {
+    tb_puts(pp->out, "$'");
+    for (int i = 0; i < s.len; i++) {
+        unsigned char c = (unsigned char)s.p[i];
+        if (c == '\n') tb_puts(pp->out, "\\n");
+        else if (c == '\t') tb_puts(pp->out, "\\t");
+        else if (c == '\r') tb_puts(pp->out, "\\r");
+        else if (c == '\\') tb_puts(pp->out, "\\\\");
+        else if (c == '\'') tb_puts(pp->out, "\\'");
+        else if (c == '\a') tb_puts(pp->out, "\\a");
+        else if (c == '\b') tb_puts(pp->out, "\\b");
+        else if (c == 27) tb_puts(pp->out, "\\e");
+        else if (c == '\f') tb_puts(pp->out, "\\f");
+        else if (c == '\v') tb_puts(pp->out, "\\v");
+        else if (c < 0x20 || c == 0x7f) {
+            char tmp[8];
+            snprintf(tmp, sizeof(tmp), "\\x%02x", (unsigned)c);
+            tb_puts(pp->out, tmp);
+        } else tb_putc(pp->out, (char)c);
+    }
+    tb_putc(pp->out, '\'');
+}
+
+static void pp_script_inline(PP *pp, SNode *script) {
+    if (!script) return;
+    for (int i = 0; i < script->nv; i++) {
+        SNode *list = script->v[i];
+        if (!list) continue;
+        for (int j = 0; j < list->nv; j++) {
+            if (pp->out->n > 0 && j == 0 && i > 0) {
+                char last = pp->out->p[pp->out->n - 1];
+                if (last != ';' && last != '&') tb_puts(pp->out, "; ");
+            }
+            pp_node(pp, list->v[j], 0);
+            Slice sep = (j < list->nsv) ? list->sv[j] : slice("", 0);
+            if (sep.len && !slice_eq(sep, "\n") && j + 1 < list->nv) tb_putslice(pp->out, sep);
+        }
+    }
+}
+
+/* DQUOTE parts need the same per-part handling as words; route them here */
+static void pp_parts(PP *pp, SNode **v, int nv, int in_dquote) {
+    for (int i = 0; i < nv; i++) {
+        SNode *p = v[i];
+        switch (p->kind) {
+            case K_LIT:
+                if (in_dquote) pp_lit_dquoted(pp, p->text);
+                else pp_lit_unquoted(pp, p->text, p->esc);
+                break;
+            case K_SQUOTE:
+                tb_putc(pp->out, '\'');
+                tb_putslice(pp->out, p->text);
+                tb_putc(pp->out, '\'');
+                break;
+            case K_ANSI:
+                pp_ansi(pp, p->text);
+                break;
+            case K_DQUOTE:
+                tb_putc(pp->out, '"');
+                pp_parts(pp, p->v, p->nv, 1);
+                tb_putc(pp->out, '"');
+                break;
+            case K_PARAM:
+                if (p->raw.len) tb_putslice(pp->out, p->raw);
+                else { tb_putc(pp->out, '$'); tb_putslice(pp->out, p->text); }
+                break;
+            case K_CMDSUB:
+                tb_puts(pp->out, "$(");
+                pp_script_inline(pp, p->a);
+                tb_putc(pp->out, ')');
+                break;
+            case K_BACKQUOTE:
+                tb_putc(pp->out, '`');
+                tb_putslice(pp->out, p->raw);
+                tb_putc(pp->out, '`');
+                break;
+            case K_ARITH:
+                tb_puts(pp->out, "$((");
+                pp_arith(pp, p->a);
+                tb_puts(pp->out, "))");
+                break;
+            default:
+                break;
+        }
+    }
+}
+
+/* case patterns: literal text keeps glob characters unless they were escaped */
+static void pp_word_pattern(PP *pp, SNode *word) {
+    for (int i = 0; i < word->nv; i++) {
+        SNode *p = word->v[i];
+        if (p->kind == K_LIT) pp_lit_common(pp, p->text, p->esc, 1);
+        else if (p->kind == K_DQUOTE) {
+            tb_putc(pp->out, '"');
+            pp_parts(pp, p->v, p->nv, 1);
+            tb_putc(pp->out, '"');
+        } else {
+            pp_parts(pp, &p, 1, 0);
+        }
+    }
+}
+
+static int a_prec_of(Slice op) {
+    if (slice_eq(op, ",")) return 1;
+    if (slice_eq(op, "=") || slice_eq(op, "+=") || slice_eq(op, "-=") || slice_eq(op, "*=") ||
+        slice_eq(op, "/=") || slice_eq(op, "%=") || slice_eq(op, "<<=") || slice_eq(op, ">>=") ||
+        slice_eq(op, "&=") || slice_eq(op, "^=") || slice_eq(op, "|=")) return 2;
+    if (slice_eq(op, "||")) return 4;
+    if (slice_eq(op, "&&")) return 5;
+    if (slice_eq(op, "|")) return 6;
+    if (slice_eq(op, "^")) return 7;
+    if (slice_eq(op, "&")) return 8;
+    if (slice_eq(op, "==") || slice_eq(op, "!=")) return 9;
+    if (slice_eq(op, "<") || slice_eq(op, "<=") || slice_eq(op, ">") || slice_eq(op, ">=")) return 10;
+    if (slice_eq(op, "<<") || slice_eq(op, ">>")) return 11;
+    if (slice_eq(op, "+") || slice_eq(op, "-")) return 12;
+    if (slice_eq(op, "*") || slice_eq(op, "/") || slice_eq(op, "%")) return 13;
+    return 14;
+}
+
+static void pp_arith(PP *pp, SNode *n) {
+    if (!n) return;
+    switch (n->kind) {
+        case K_A_NUM:
+            tb_putslice(pp->out, n->text);
+            break;
+        case K_A_VAR:
+            tb_putslice(pp->out, n->text);
+            if (n->a) { tb_putc(pp->out, '['); pp_arith(pp, n->a); tb_putc(pp->out, ']'); }
+            break;
+        case K_A_UNARY:
+            if (n->flag) { pp_arith(pp, n->a); tb_putslice(pp->out, n->text); }
+            else { tb_putslice(pp->out, n->text); pp_arith(pp, n->a); }
+            break;
+        case K_A_BINARY:
+        case K_A_ASSIGN: {
+            int p = a_prec_of(n->text);
+            int paren_l = n->a && (n->a->kind == K_A_BINARY || n->a->kind == K_A_ASSIGN) && a_prec_of(n->a->text) < p;
+            int paren_r = n->b && (n->b->kind == K_A_BINARY || n->b->kind == K_A_ASSIGN) &&
+                          (a_prec_of(n->b->text) < p || (a_prec_of(n->b->text) == p && p != 2));
+            if (paren_l) tb_putc(pp->out, '(');
+            pp_arith(pp, n->a);
+            if (paren_l) tb_putc(pp->out, ')');
+            if (slice_eq(n->text, ",")) tb_puts(pp->out, ", "); else { tb_putc(pp->out, ' '); tb_putslice(pp->out, n->text); tb_putc(pp->out, ' '); }
+            if (paren_r) tb_putc(pp->out, '(');
+            pp_arith(pp, n->b);
+            if (paren_r) tb_putc(pp->out, ')');
+            break;
+        }
+        case K_A_TERNARY:
+            if (n->a && (n->a->kind == K_A_BINARY || n->a->kind == K_A_ASSIGN)) { tb_putc(pp->out, '('); pp_arith(pp, n->a); tb_putc(pp->out, ')'); }
+            else pp_arith(pp, n->a);
+            tb_puts(pp->out, " ? ");
+            pp_arith(pp, n->b);
+            tb_puts(pp->out, " : ");
+            pp_arith(pp, n->c);
+            break;
+        case K_A_PAREN:
+            tb_putc(pp->out, '(');
+            pp_arith(pp, n->a);
+            tb_putc(pp->out, ')');
+            break;
+        default:
+            break;
+    }
+}
+
+static void pp_redir(PP *pp, SNode *r) {
+    if (r->aux.len) tb_putslice(pp->out, r->aux);
+    Slice op = r->text;
+    if (slice_eq(op, "<<") || slice_eq(op, "<<-")) {
+        Slice delim = choose_delim(r->op, r->raw);
+        tb_putslice(pp->out, op);
+        if (r->flag) {
+            tb_putc(pp->out, '\'');
+            tb_putslice(pp->out, delim);
+            tb_putc(pp->out, '\'');
+        } else {
+            tb_putslice(pp->out, delim);
+        }
+        pp_add_hd(pp, r->raw, delim, r->flag2);
+        return;
+    }
+    tb_putslice(pp->out, op);
+    if (r->a) pp_parts(pp, r->a->v, r->a->nv, 0);
+}
+
+static void pp_list_block(PP *pp, SNode *list, int indent) {
+    for (int i = 0; i < list->nv; i++) {
+        pp_indent(pp, indent);
+        pp_node(pp, list->v[i], indent);
+        Slice sep = (i < list->nsv) ? list->sv[i] : slice("", 0);
+        if (slice_eq(sep, "&")) tb_puts(pp->out, " &");
+        pp_nl(pp);
+    }
+}
+
+static void pp_list_inline(PP *pp, SNode *list) {
+    for (int i = 0; i < list->nv; i++) {
+        if (i) tb_puts(pp->out, "; ");
+        pp_node(pp, list->v[i], 0);
+    }
+}
+
+static void pp_simple(PP *pp, SNode *n) {
+    int first = 1;
+    for (int i = 0; i < n->nv; i++) {
+        SNode *a = n->v[i];
+        if (!first) tb_putc(pp->out, ' ');
+        first = 0;
+        tb_putslice(pp->out, a->text);
+        tb_puts(pp->out, a->flag ? "+=" : "=");
+        if (a->a) pp_parts(pp, a->a->v, a->a->nv, 0);
+    }
+    for (int i = 0; i < n->nw; i++) {
+        if (!first) tb_putc(pp->out, ' ');
+        first = 0;
+        pp_parts(pp, n->w[i]->v, n->w[i]->nv, 0);
+    }
+    for (int i = 0; i < n->nu; i++) {
+        if (!first) tb_putc(pp->out, ' ');
+        first = 0;
+        pp_redir(pp, n->u[i]);
+    }
+}
+
+static void pp_trailing_redirs(PP *pp, SNode *n) {
+    for (int i = 0; i < n->nu; i++) {
+        tb_putc(pp->out, ' ');
+        pp_redir(pp, n->u[i]);
+    }
+}
+
+static void pp_node(PP *pp, SNode *n, int indent) {
+    if (!n) return;
+    switch (n->kind) {
+        case K_SIMPLE:
+            pp_simple(pp, n);
+            break;
+        case K_PIPELINE:
+            if (n->flag) tb_puts(pp->out, "! ");
+            for (int i = 0; i < n->nv; i++) {
+                if (i) {
+                    Slice op = (i - 1 < n->nsv) ? n->sv[i - 1] : slice("|", 1);
+                    tb_putc(pp->out, ' ');
+                    tb_putslice(pp->out, op);
+                    tb_putc(pp->out, ' ');
+                }
+                pp_node(pp, n->v[i], indent);
+            }
+            break;
+        case K_ANDOR:
+            pp_node(pp, n->a, indent);
+            tb_putc(pp->out, ' ');
+            tb_putslice(pp->out, n->text);
+            tb_putc(pp->out, ' ');
+            pp_node(pp, n->b, indent);
+            break;
+        case K_SUBSHELL:
+            tb_puts(pp->out, "(\n");
+            pp_list_block(pp, n->a, indent + 1);
+            pp_indent(pp, indent);
+            tb_putc(pp->out, ')');
+            pp_trailing_redirs(pp, n);
+            break;
+        case K_BRACE:
+            tb_puts(pp->out, "{\n");
+            pp_list_block(pp, n->a, indent + 1);
+            pp_indent(pp, indent);
+            tb_putc(pp->out, '}');
+            pp_trailing_redirs(pp, n);
+            break;
+        case K_IF:
+            tb_puts(pp->out, "if ");
+            pp_list_inline(pp, n->v[0]);
+            tb_puts(pp->out, "; then");
+            pp_nl(pp);
+            pp_list_block(pp, n->w[0], indent + 1);
+            for (int i = 1; i < n->nv; i++) {
+                pp_indent(pp, indent);
+                tb_puts(pp->out, "elif ");
+                pp_list_inline(pp, n->v[i]);
+                tb_puts(pp->out, "; then");
+                pp_nl(pp);
+                pp_list_block(pp, n->w[i], indent + 1);
+            }
+            if (n->b) {
+                pp_indent(pp, indent);
+                tb_puts(pp->out, "else");
+                pp_nl(pp);
+                pp_list_block(pp, n->b, indent + 1);
+            }
+            pp_indent(pp, indent);
+            tb_puts(pp->out, "fi");
+            pp_trailing_redirs(pp, n);
+            break;
+        case K_WHILE:
+            tb_puts(pp->out, n->flag ? "until " : "while ");
+            pp_list_inline(pp, n->a);
+            tb_puts(pp->out, "; do");
+            pp_nl(pp);
+            pp_list_block(pp, n->b, indent + 1);
+            pp_indent(pp, indent);
+            tb_puts(pp->out, "done");
+            pp_trailing_redirs(pp, n);
+            break;
+        case K_FOR:
+            tb_puts(pp->out, "for ");
+            tb_putslice(pp->out, n->text);
+            if (n->flag) {
+                tb_puts(pp->out, " in");
+                for (int i = 0; i < n->nw; i++) {
+                    tb_putc(pp->out, ' ');
+                    pp_parts(pp, n->w[i]->v, n->w[i]->nv, 0);
+                }
+            }
+            tb_puts(pp->out, "; do");
+            pp_nl(pp);
+            pp_list_block(pp, n->b, indent + 1);
+            pp_indent(pp, indent);
+            tb_puts(pp->out, "done");
+            pp_trailing_redirs(pp, n);
+            break;
+        case K_CASE:
+            tb_puts(pp->out, "case ");
+            pp_parts(pp, n->a->v, n->a->nv, 0);
+            tb_puts(pp->out, " in");
+            pp_nl(pp);
+            for (int i = 0; i < n->nv; i++) {
+                SNode *it = n->v[i];
+                pp_indent(pp, indent + 1);
+                for (int j = 0; j < it->nw; j++) {
+                    if (j) tb_putc(pp->out, '|');
+                    pp_word_pattern(pp, it->w[j]);
+                }
+                tb_putc(pp->out, ')');
+                pp_nl(pp);
+                if (it->a) pp_list_block(pp, it->a, indent + 2);
+                if (it->text.len) {
+                    pp_indent(pp, indent + 1);
+                    tb_putslice(pp->out, it->text);
+                    pp_nl(pp);
+                }
+            }
+            pp_indent(pp, indent);
+            tb_puts(pp->out, "esac");
+            pp_trailing_redirs(pp, n);
+            break;
+        case K_FUNC:
+            tb_putslice(pp->out, n->text);
+            tb_puts(pp->out, "() ");
+            pp_node(pp, n->a, indent);
+            break;
+        default:
+            break;
+    }
+}
+
+static void emit_pretty(SNode *script, TextBuf *b) {
+    PP pp;
+    pp.out = b;
+    pp.hd = nullptr;
+    pp.nhd = 0;
+    pp.caphd = 0;
+    for (int i = 0; i < script->nv; i++) {
+        SNode *list = script->v[i];
+        for (int j = 0; j < list->nv; j++) {
+            pp_node(&pp, list->v[j], 0);
+            Slice sep = (j < list->nsv) ? list->sv[j] : slice("", 0);
+            if (slice_eq(sep, "&")) tb_puts(b, " &");
+            pp_nl(&pp);
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* statistics                                                          */
+/* ------------------------------------------------------------------ */
+
+static void count_nodes(SNode *n, int *total, int *depth, int d) {
+    if (!n) return;
+    (*total)++;
+    int maxd = d;
+    for (int i = 0; i < n->nv; i++) {
+        int dd = 0;
+        count_nodes(n->v[i], total, &dd, d + 1);
+        if (dd > maxd) maxd = dd;
+    }
+    for (int i = 0; i < n->nw; i++) {
+        int dd = 0;
+        count_nodes(n->w[i], total, &dd, d + 1);
+        if (dd > maxd) maxd = dd;
+    }
+    for (int i = 0; i < n->nu; i++) {
+        int dd = 0;
+        count_nodes(n->u[i], total, &dd, d + 1);
+        if (dd > maxd) maxd = dd;
+    }
+    if (n->a) { int dd = 0; count_nodes(n->a, total, &dd, d + 1); if (dd > maxd) maxd = dd; }
+    if (n->b) { int dd = 0; count_nodes(n->b, total, &dd, d + 1); if (dd > maxd) maxd = dd; }
+    if (n->c) { int dd = 0; count_nodes(n->c, total, &dd, d + 1); if (dd > maxd) maxd = dd; }
+    if (maxd > *depth) *depth = maxd;
+}
+
+#endif

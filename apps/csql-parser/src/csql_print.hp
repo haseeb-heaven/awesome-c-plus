@@ -1,0 +1,1957 @@
+/*
+ * csql-parser — emitters: JSON AST, S-expression AST, canonical SQL
+ * pretty-printer and node statistics.
+ */
+#ifndef CSQL_PRINT_HP
+#define CSQL_PRINT_HP
+
+/* ------------------------------------------------------------------ */
+/* JSON                                                                */
+/* ------------------------------------------------------------------ */
+
+static void json_escape(OutBuf *b, Slice s) {
+    tb_putc(b, '"');
+    for (int i = 0; i < s.len; i++) {
+        unsigned char c = (unsigned char)s.p[i];
+        if (c == '"') tb_puts(b, "\\\"");
+        else if (c == '\\') tb_puts(b, "\\\\");
+        else if (c == '\n') tb_puts(b, "\\n");
+        else if (c == '\r') tb_puts(b, "\\r");
+        else if (c == '\t') tb_puts(b, "\\t");
+        else if (c == '\b') tb_puts(b, "\\b");
+        else if (c == '\f') tb_puts(b, "\\f");
+        else if (c < 0x20) {
+            char tmp[8];
+            snprintf(tmp, sizeof(tmp), "\\u%04x", (unsigned)c);
+            tb_puts(b, tmp);
+        } else tb_putc(b, (char)c);
+    }
+    tb_putc(b, '"');
+}
+
+static void jnode(OutBuf *b, SNode *n);
+
+static void jnodes(OutBuf *b, SNode **v, int nv) {
+    tb_putc(b, '[');
+    for (int i = 0; i < nv; i++) {
+        if (i) tb_putc(b, ',');
+        if (v[i]) jnode(b, v[i]); else tb_puts(b, "null");
+    }
+    tb_putc(b, ']');
+}
+
+static void jkey(OutBuf *b, const char *k, SNode *n) {
+    tb_putc(b, ',');
+    tb_putc(b, '"');
+    tb_puts(b, k);
+    tb_putc(b, '"');
+    tb_putc(b, ':');
+    if (n) jnode(b, n); else tb_puts(b, "null");
+}
+
+static void jkey_nodes(OutBuf *b, const char *k, SNode **v, int nv) {
+    tb_putc(b, ',');
+    tb_putc(b, '"');
+    tb_puts(b, k);
+    tb_puts(b, "\":");
+    jnodes(b, v, nv);
+}
+
+static void jkey_str(OutBuf *b, const char *k, Slice s) {
+    tb_putc(b, ',');
+    tb_putc(b, '"');
+    tb_puts(b, k);
+    tb_puts(b, "\":");
+    json_escape(b, s);
+}
+
+static void jkey_int(OutBuf *b, const char *k, long v) {
+    tb_putc(b, ',');
+    tb_putc(b, '"');
+    tb_puts(b, k);
+    tb_puts(b, "\":");
+    tb_putint(b, v);
+}
+
+static void jkey_bool(OutBuf *b, const char *k, int v) {
+    tb_putc(b, ',');
+    tb_putc(b, '"');
+    tb_puts(b, k);
+    tb_puts(b, "\":");
+    tb_puts(b, v ? "true" : "false");
+}
+
+static void jkey_ident_list(OutBuf *b, const char *k, SNode **v, int nv) {
+    tb_putc(b, ',');
+    tb_putc(b, '"');
+    tb_puts(b, k);
+    tb_puts(b, "\":[");
+    for (int i = 0; i < nv; i++) {
+        if (i) tb_putc(b, ',');
+        json_escape(b, v[i]->text);
+    }
+    tb_putc(b, ']');
+}
+
+static void jhead(OutBuf *b, SNode *n, const char *type) {
+    tb_puts(b, "{\"type\":\"");
+    tb_puts(b, type);
+    tb_putc(b, '"');
+    jkey_int(b, "line", n->line);
+    jkey_int(b, "col", n->col);
+}
+
+static void jname_chain(OutBuf *b, const char *k, SNode *n) {
+    tb_putc(b, ',');
+    tb_putc(b, '"');
+    tb_puts(b, k);
+    tb_puts(b, "\":[");
+    if (n) {
+        for (int i = 0; i < n->nv; i++) {
+            if (i) tb_putc(b, ',');
+            json_escape(b, n->v[i]->text);
+        }
+    }
+    tb_putc(b, ']');
+}
+
+static const char *dir_name(int f) { return f == 1 ? "asc" : (f == 2 ? "desc" : ""); }
+static const char *nulls_name(int f) { return f == 1 ? "first" : (f == 2 ? "last" : ""); }
+
+static void jconstraint(OutBuf *b, SNode *n) {
+    jhead(b, n, "Constraint");
+    if (n->op.len) jkey_str(b, "name", n->op);
+    jkey_str(b, "kind", n->text);
+    if (n->flag) jkey_bool(b, "stored", n->flag);
+    if (n->a) {
+        if (n->kind == Q_CONSTRAINT && n->a->kind == Q_REFS) jkey(b, "references", n->a);
+        else if (n->kind == Q_CONSTRAINT && n->text.len && slice_eq(n->text, "COLLATE")) {
+            jkey_str(b, "collation", n->a->text);
+        } else jkey(b, "value", n->a);
+    }
+    tb_putc(b, '}');
+}
+
+static void jrefs(OutBuf *b, SNode *n) {
+    jhead(b, n, "References");
+    jname_chain(b, "table", n->a);
+    jkey_ident_list(b, "columns", n->w, n->nw);
+    if (n->text.len) jkey_str(b, "on_delete", n->text);
+    if (n->op.len) jkey_str(b, "on_update", n->op);
+    tb_putc(b, '}');
+}
+
+static void jtype(OutBuf *b, SNode *n) {
+    jhead(b, n, "Type");
+    jkey_str(b, "name", n->text);
+    if (n->nv) jkey_nodes(b, "args", n->v, n->nv);
+    if (n->nw) jkey_nodes(b, "fields", n->w, n->nw);
+    if (n->flag) jkey_int(b, "array_dims", n->flag);
+    tb_putc(b, '}');
+}
+
+static void jtable_fields(OutBuf *b, SNode *n) {
+    if (n->b) jkey(b, "alias", n->b);
+    if (n->nw) jkey_ident_list(b, "columns", n->w, n->nw);
+}
+
+static void jnode(OutBuf *b, SNode *n) {
+    switch (n->kind) {
+        case Q_SCRIPT:
+            jhead(b, n, "Script");
+            jkey_nodes(b, "statements", n->v, n->nv);
+            tb_putc(b, '}');
+            break;
+        case Q_WITH:
+            jhead(b, n, "With");
+            jkey_bool(b, "recursive", n->flag);
+            jkey_nodes(b, "ctes", n->v, n->nv);
+            tb_putc(b, '}');
+            break;
+        case Q_CTE:
+            jhead(b, n, "Cte");
+            jkey_str(b, "name", n->text);
+            jkey_ident_list(b, "columns", n->w, n->nw);
+            jkey(b, "query", n->a);
+            if (n->flag) jkey_str(b, "materialized", n->flag == 1 ? slice_cstr("MATERIALIZED") : slice_cstr("NOT MATERIALIZED"));
+            tb_putc(b, '}');
+            break;
+        case Q_SELECT:
+            jhead(b, n, "Select");
+            if (n->a) jkey(b, "with", n->a);
+            jkey(b, "body", n->b);
+            if (n->c) jkey(b, "order_by", n->c);
+            if (n->d) jkey(b, "limit", n->d);
+            if (n->e) jkey(b, "offset", n->e);
+            tb_putc(b, '}');
+            break;
+        case Q_SELECT_CORE:
+            jhead(b, n, "SelectCore");
+            if (n->flag) jkey_str(b, "distinct", n->flag == 1 ? slice_cstr("DISTINCT") : slice_cstr("ALL"));
+            jkey_nodes(b, "results", n->v, n->nv);
+            if (n->nu) jkey_nodes(b, "from", n->u, n->nu);
+            if (n->a) jkey(b, "where", n->a);
+            if (n->b) jkey(b, "group_by", n->b);
+            if (n->c) jkey(b, "having", n->c);
+            if (n->d) jkey(b, "windows", n->d);
+            if (n->e) jkey(b, "qualify", n->e);
+            tb_putc(b, '}');
+            break;
+        case Q_SETOP:
+            jhead(b, n, "SetOp");
+            jkey_str(b, "op", n->text);
+            jkey_bool(b, "all", n->flag);
+            jkey(b, "left", n->a);
+            jkey(b, "right", n->b);
+            tb_putc(b, '}');
+            break;
+        case Q_VALUES:
+            jhead(b, n, "Values");
+            jkey_nodes(b, "rows", n->v, n->nv);
+            tb_putc(b, '}');
+            break;
+        case Q_ROW:
+            jhead(b, n, "Row");
+            jkey_nodes(b, "values", n->v, n->nv);
+            tb_putc(b, '}');
+            break;
+        case Q_RESULT:
+            jhead(b, n, "Result");
+            jkey(b, "expr", n->a);
+            if (n->b) jkey(b, "alias", n->b);
+            tb_putc(b, '}');
+            break;
+        case Q_ORDERBY:
+            jhead(b, n, "OrderBy");
+            jkey_nodes(b, "items", n->v, n->nv);
+            tb_putc(b, '}');
+            break;
+        case Q_ORDERITEM:
+            jhead(b, n, "OrderItem");
+            jkey(b, "expr", n->a);
+            if (n->flag) jkey_str(b, "direction", slice_cstr(dir_name(n->flag)));
+            if (n->flag2) jkey_str(b, "nulls", slice_cstr(nulls_name(n->flag2)));
+            tb_putc(b, '}');
+            break;
+        case Q_TABLE:
+            jhead(b, n, "Table");
+            jname_chain(b, "name", n);
+            jtable_fields(b, n);
+            tb_putc(b, '}');
+            break;
+        case Q_SUBQUERY_TABLE:
+            jhead(b, n, "SubqueryTable");
+            jkey(b, "query", n->a);
+            jtable_fields(b, n);
+            tb_putc(b, '}');
+            break;
+        case Q_FUNC_TABLE:
+            jhead(b, n, "FuncTable");
+            jkey(b, "function", n->a);
+            jtable_fields(b, n);
+            tb_putc(b, '}');
+            break;
+        case Q_TABLE_PAREN:
+            jhead(b, n, "TableParen");
+            jkey(b, "table", n->a);
+            jtable_fields(b, n);
+            tb_putc(b, '}');
+            break;
+        case Q_JOIN:
+            jhead(b, n, "Join");
+            jkey_str(b, "kind", n->text);
+            jkey(b, "left", n->a);
+            jkey(b, "right", n->b);
+            if (n->c) jkey(b, "on", n->c);
+            if (n->nw) jkey_ident_list(b, "using", n->w, n->nw);
+            tb_putc(b, '}');
+            break;
+        case Q_WINDOWDEF:
+            jhead(b, n, "WindowDef");
+            jkey_str(b, "name", n->text);
+            jkey(b, "spec", n->a);
+            tb_putc(b, '}');
+            break;
+        case Q_NULL:
+            jhead(b, n, "Null");
+            tb_putc(b, '}');
+            break;
+        case Q_BOOL:
+            jhead(b, n, "Bool");
+            jkey_bool(b, "value", n->flag);
+            tb_putc(b, '}');
+            break;
+        case Q_NUMBER:
+            jhead(b, n, "Number");
+            jkey_str(b, "value", n->text);
+            tb_putc(b, '}');
+            break;
+        case Q_STRING:
+            jhead(b, n, "String");
+            jkey_str(b, "value", n->text);
+            tb_putc(b, '}');
+            break;
+        case Q_BLOB:
+            jhead(b, n, "Blob");
+            jkey_str(b, "value", n->text);
+            tb_putc(b, '}');
+            break;
+        case Q_PARAM:
+            jhead(b, n, "Param");
+            jkey_str(b, "name", n->text);
+            tb_putc(b, '}');
+            break;
+        case Q_KEYWORD:
+            jhead(b, n, "Keyword");
+            jkey_str(b, "name", n->text);
+            tb_putc(b, '}');
+            break;
+        case Q_IDENT:
+            jhead(b, n, "Ident");
+            jkey_str(b, "name", n->text);
+            if (n->flag) jkey_bool(b, "quoted", 1);
+            tb_putc(b, '}');
+            break;
+        case Q_COLUMN:
+            jhead(b, n, "Column");
+            jname_chain(b, "parts", n);
+            tb_putc(b, '}');
+            break;
+        case Q_STAR:
+            jhead(b, n, "Star");
+            if (n->nv) jname_chain(b, "qualifier", n);
+            tb_putc(b, '}');
+            break;
+        case Q_UNARY:
+            jhead(b, n, "Unary");
+            jkey_str(b, "op", n->text);
+            jkey(b, "operand", n->a);
+            tb_putc(b, '}');
+            break;
+        case Q_BINARY:
+            jhead(b, n, "Binary");
+            jkey_str(b, "op", n->text);
+            jkey(b, "left", n->a);
+            jkey(b, "right", n->b);
+            tb_putc(b, '}');
+            break;
+        case Q_IS:
+            jhead(b, n, "Is");
+            jkey(b, "expr", n->a);
+            if (n->flag) jkey_bool(b, "negated", 1);
+            jkey_str(b, "check", n->flag2 == 0 ? slice_cstr("NULL") : n->flag2 == 1 ? slice_cstr("TRUE") :
+                               n->flag2 == 2 ? slice_cstr("FALSE") : n->flag2 == 4 ? slice_cstr("UNKNOWN") : slice_cstr("DISTINCT FROM"));
+            if (n->b) jkey(b, "expr2", n->b);
+            tb_putc(b, '}');
+            break;
+        case Q_BETWEEN:
+            jhead(b, n, "Between");
+            jkey(b, "expr", n->a);
+            if (n->flag) jkey_bool(b, "negated", 1);
+            if (n->flag2) jkey_bool(b, "symmetric", 1);
+            jkey(b, "low", n->b);
+            jkey(b, "high", n->c);
+            tb_putc(b, '}');
+            break;
+        case Q_IN:
+            jhead(b, n, "In");
+            jkey(b, "expr", n->a);
+            if (n->flag) jkey_bool(b, "negated", 1);
+            jkey(b, "list", n->b);
+            tb_putc(b, '}');
+            break;
+        case Q_LIKE:
+            jhead(b, n, "Like");
+            jkey_str(b, "op", n->text);
+            jkey(b, "expr", n->a);
+            jkey(b, "pattern", n->b);
+            if (n->c) jkey(b, "escape", n->c);
+            if (n->flag) jkey_bool(b, "negated", 1);
+            tb_putc(b, '}');
+            break;
+        case Q_EXISTS:
+            jhead(b, n, "Exists");
+            if (n->flag) jkey_bool(b, "negated", 1);
+            jkey(b, "query", n->a);
+            tb_putc(b, '}');
+            break;
+        case Q_SUBQUERY:
+            jhead(b, n, "Subquery");
+            jkey(b, "query", n->a);
+            tb_putc(b, '}');
+            break;
+        case Q_CASE:
+            jhead(b, n, "Case");
+            if (n->a) jkey(b, "operand", n->a);
+            jkey_nodes(b, "whens", n->v, n->nv);
+            if (n->b) jkey(b, "else", n->b);
+            tb_putc(b, '}');
+            break;
+        case Q_WHEN:
+            jhead(b, n, "When");
+            jkey(b, "when", n->a);
+            jkey(b, "then", n->b);
+            tb_putc(b, '}');
+            break;
+        case Q_CAST:
+            jhead(b, n, "Cast");
+            jkey_str(b, "name", n->text);
+            jkey(b, "expr", n->a);
+            jkey(b, "data_type", n->b);
+            tb_putc(b, '}');
+            break;
+        case Q_COLLATE:
+            jhead(b, n, "Collate");
+            jkey(b, "expr", n->a);
+            jkey_str(b, "collation", n->text);
+            tb_putc(b, '}');
+            break;
+        case Q_FUNC:
+            jhead(b, n, "Function");
+            jname_chain(b, "name", n);
+            if (n->flag) jkey_bool(b, "distinct", 1);
+            if (n->flag2) jkey_bool(b, "star", 1);
+            jkey_nodes(b, "args", n->w, n->nw);
+            if (n->c) jkey(b, "order_by", n->c);
+            if (n->a) jkey(b, "filter", n->a);
+            if (n->d) jkey(b, "within_group", n->d);
+            if (n->b) jkey(b, "over", n->b);
+            tb_putc(b, '}');
+            break;
+        case Q_NAMEDARG:
+            jhead(b, n, "NamedArg");
+            jkey_str(b, "name", n->text);
+            jkey(b, "value", n->a);
+            tb_putc(b, '}');
+            break;
+        case Q_WINDOW:
+            jhead(b, n, "Window");
+            if (n->text.len) jkey_str(b, "base", n->text);
+            if (n->a) jkey(b, "partition_by", n->a);
+            if (n->b) jkey(b, "order_by", n->b);
+            if (n->c) jkey(b, "frame", n->c);
+            tb_putc(b, '}');
+            break;
+        case Q_FRAME:
+            jhead(b, n, "Frame");
+            jkey_str(b, "unit", n->text);
+            jkey(b, "start", n->a);
+            if (n->b) jkey(b, "end", n->b);
+            if (n->flag2) jkey_str(b, "exclude", n->flag2 == 1 ? slice_cstr("CURRENT ROW") : n->flag2 == 2 ? slice_cstr("GROUP") :
+                                             n->flag2 == 3 ? slice_cstr("TIES") : slice_cstr("NO OTHERS"));
+            tb_putc(b, '}');
+            break;
+        case Q_FRAME_BOUND:
+            jhead(b, n, "FrameBound");
+            jkey_str(b, "kind", n->text);
+            if (n->a) jkey(b, "offset", n->a);
+            tb_putc(b, '}');
+            break;
+        case Q_TUPLE:
+            jhead(b, n, "Tuple");
+            jkey_nodes(b, "values", n->v, n->nv);
+            tb_putc(b, '}');
+            break;
+        case Q_EXPRLIST:
+            jhead(b, n, "List");
+            jkey_nodes(b, "items", n->v, n->nv);
+            tb_putc(b, '}');
+            break;
+        case Q_LAMBDA:
+            jhead(b, n, "Lambda");
+            jname_chain(b, "params", n);
+            jkey(b, "body", n->a);
+            tb_putc(b, '}');
+            break;
+        case Q_EXTRACT:
+            jhead(b, n, "Extract");
+            jkey_str(b, "field", n->text);
+            jkey(b, "expr", n->a);
+            tb_putc(b, '}');
+            break;
+        case Q_INSERT:
+            jhead(b, n, "Insert");
+            if (n->a) jkey(b, "with", n->a);
+            if (n->text.len) jkey_str(b, "or", n->text);
+            jkey(b, "table", n->b);
+            jkey_ident_list(b, "columns", n->w, n->nw);
+            if (n->flag) jkey_bool(b, "default_values", 1);
+            if (n->c) jkey(b, "source", n->c);
+            if (n->d) jkey(b, "on_conflict", n->d);
+            if (n->e) jkey(b, "returning", n->e);
+            tb_putc(b, '}');
+            break;
+        case Q_ONCONFLICT:
+            jhead(b, n, "OnConflict");
+            jkey_ident_list(b, "target", n->w, n->nw);
+            if (n->a) jkey(b, "target_where", n->a);
+            jkey_str(b, "action", n->flag ? slice_cstr("UPDATE") : slice_cstr("NOTHING"));
+            if (n->flag) {
+                jkey_nodes(b, "set", n->v, n->nv);
+                if (n->b) jkey(b, "where", n->b);
+            }
+            tb_putc(b, '}');
+            break;
+        case Q_SETITEM:
+            jhead(b, n, "SetItem");
+            if (n->a->kind == Q_EXPRLIST) jkey_ident_list(b, "columns", n->a->v, n->a->nv);
+            else if (n->a->kind == Q_COLUMN) jkey_str(b, "column", n->a->v[n->a->nv - 1]->text);
+            else jkey_str(b, "column", n->a->text);
+            jkey(b, "value", n->b);
+            tb_putc(b, '}');
+            break;
+        case Q_UPDATE:
+            jhead(b, n, "Update");
+            if (n->a) jkey(b, "with", n->a);
+            if (n->text.len) jkey_str(b, "or", n->text);
+            jkey(b, "table", n->b);
+            jkey_nodes(b, "set", n->v, n->nv);
+            if (n->c) jkey(b, "from", n->c);
+            if (n->d) jkey(b, "where", n->d);
+            if (n->e) jkey(b, "returning", n->e);
+            tb_putc(b, '}');
+            break;
+        case Q_DELETE:
+            jhead(b, n, "Delete");
+            if (n->a) jkey(b, "with", n->a);
+            if (n->text.len) jkey_str(b, "or", n->text);
+            jkey(b, "table", n->b);
+            if (n->c) jkey(b, "using", n->c);
+            if (n->d) jkey(b, "where", n->d);
+            if (n->e) jkey(b, "returning", n->e);
+            tb_putc(b, '}');
+            break;
+        case Q_CREATE_TABLE:
+            jhead(b, n, "CreateTable");
+            if (n->flag) jkey_bool(b, "temporary", 1);
+            if (n->flag3) jkey_bool(b, "unlogged", 1);
+            if (n->flag2) jkey_bool(b, "if_not_exists", 1);
+            jkey_str(b, "name", n->a->nv ? n->a->v[0]->text : n->a->text);
+            jkey_nodes(b, "columns", n->v, n->nv);
+            if (n->b) jkey(b, "as", n->b);
+            tb_putc(b, '}');
+            break;
+        case Q_COLDEF:
+            jhead(b, n, "ColumnDef");
+            jkey_str(b, "name", n->a->text);
+            jkey(b, "type", n->b);
+            jkey_nodes(b, "constraints", n->v, n->nv);
+            tb_putc(b, '}');
+            break;
+        case Q_TABLECONSTRAINT:
+            jhead(b, n, "TableConstraint");
+            if (n->a) jkey_str(b, "name", n->a->text);
+            jkey_str(b, "kind", n->text);
+            jkey_ident_list(b, "columns", n->w, n->nw);
+            if (n->b) jkey(b, "check", n->b);
+            if (n->c) jkey(b, "references", n->c);
+            tb_putc(b, '}');
+            break;
+        case Q_CONSTRAINT:
+            jconstraint(b, n);
+            break;
+        case Q_REFS:
+            jrefs(b, n);
+            break;
+        case Q_TYPE:
+            jtype(b, n);
+            break;
+        case Q_CREATE_VIEW:
+            jhead(b, n, "CreateView");
+            if (n->flag) jkey_bool(b, "temporary", 1);
+            if (n->flag2) jkey_bool(b, "or_replace", 1);
+            if (n->flag3) jkey_bool(b, "materialized", 1);
+            if (n->flag4) jkey_bool(b, "if_not_exists", 1);
+            jkey_str(b, "name", n->a->text);
+            jkey_ident_list(b, "columns", n->w, n->nw);
+            jkey(b, "query", n->b);
+            tb_putc(b, '}');
+            break;
+        case Q_CREATE_INDEX:
+            jhead(b, n, "CreateIndex");
+            if (n->flag) jkey_bool(b, "unique", 1);
+            if (n->flag2) jkey_bool(b, "if_not_exists", 1);
+            if (n->a) jkey_str(b, "name", n->a->text);
+            jkey(b, "table", n->b);
+            jkey_nodes(b, "columns", n->v, n->nv);
+            if (n->c) jkey(b, "where", n->c);
+            tb_putc(b, '}');
+            break;
+        case Q_DROP:
+            jhead(b, n, "Drop");
+            jkey_str(b, "object", n->text);
+            if (n->flag) jkey_bool(b, "if_exists", 1);
+            if (n->flag2) jkey_bool(b, "cascade", 1);
+            tb_putc(b, ',');
+            tb_putc(b, '"');
+            tb_puts(b, "names\":[");
+            for (int i = 0; i < n->nv; i++) {
+                if (i) tb_putc(b, ',');
+                json_escape(b, n->v[i]->kind == Q_TABLE ? n->v[i]->v[0]->text : n->v[i]->text);
+            }
+            tb_putc(b, ']');
+            tb_putc(b, '}');
+            break;
+        case Q_ALTER_TABLE:
+            jhead(b, n, "AlterTable");
+            jkey_str(b, "name", n->a->kind == Q_TABLE ? n->a->v[0]->text : n->a->text);
+            jkey_nodes(b, "actions", n->v, n->nv);
+            tb_putc(b, '}');
+            break;
+        case Q_ACTION: {
+            jhead(b, n, "Action");
+            jkey_str(b, "kind", n->text);
+            if (n->flag) jkey_bool(b, "if_exists", 1);
+            if (n->a) {
+                if (n->a->kind == Q_COLDEF) jkey(b, "column_def", n->a);
+                else jkey_str(b, "name", n->a->text);
+            }
+            if (n->b) {
+                if (n->b->kind == Q_IDENT) jkey_str(b, "new_name", n->b->text);
+                else if (n->b->kind == Q_TYPE) jkey(b, "type", n->b);
+                else jkey(b, "value", n->b);
+            }
+            tb_putc(b, '}');
+            break;
+        }
+        case Q_CREATE_SCHEMA:
+            jhead(b, n, "CreateSchema");
+            if (n->flag) jkey_bool(b, "if_not_exists", 1);
+            jkey_str(b, "name", n->a->text);
+            tb_putc(b, '}');
+            break;
+        case Q_CREATE_SEQUENCE:
+            jhead(b, n, "CreateSequence");
+            if (n->flag) jkey_bool(b, "if_not_exists", 1);
+            jkey_str(b, "name", n->a->text);
+            tb_putc(b, '}');
+            break;
+        case Q_PRAGMA:
+            jhead(b, n, "Pragma");
+            jkey_str(b, "name", n->a->text);
+            if (n->b) jkey(b, "value", n->b);
+            tb_putc(b, '}');
+            break;
+        case Q_EXPLAIN:
+            jhead(b, n, "Explain");
+            if (n->flag) jkey_bool(b, "analyze", 1);
+            if (n->flag2) jkey_bool(b, "query_plan", 1);
+            jkey(b, "statement", n->a);
+            tb_putc(b, '}');
+            break;
+        case Q_TRANSACTION:
+            jhead(b, n, "Transaction");
+            jkey_str(b, "kind", n->text);
+            if (n->a) jkey_str(b, "savepoint", n->a->text);
+            tb_putc(b, '}');
+            break;
+        case Q_ATTACH:
+            jhead(b, n, "Attach");
+            jkey(b, "file", n->a);
+            jkey_str(b, "name", n->b->text);
+            tb_putc(b, '}');
+            break;
+        case Q_DETACH:
+            jhead(b, n, "Detach");
+            jkey_str(b, "name", n->a->text);
+            tb_putc(b, '}');
+            break;
+        case Q_TRUNCATE:
+            jhead(b, n, "Truncate");
+            jkey(b, "table", n->a);
+            tb_putc(b, '}');
+            break;
+        default:
+            tb_puts(b, "{\"type\":\"Unknown\"}");
+            break;
+    }
+}
+
+static void emit_json(SNode *script, OutBuf *b) { jnode(b, script); }
+
+/* ------------------------------------------------------------------ */
+/* S-expressions                                                       */
+/* ------------------------------------------------------------------ */
+
+static void sx_escape(OutBuf *b, Slice s) {
+    tb_putc(b, '"');
+    for (int i = 0; i < s.len; i++) {
+        unsigned char c = (unsigned char)s.p[i];
+        if (c == '"') tb_puts(b, "\\\"");
+        else if (c == '\\') tb_puts(b, "\\\\");
+        else if (c == '\n') tb_puts(b, "\\n");
+        else if (c == '\t') tb_puts(b, "\\t");
+        else tb_putc(b, (char)c);
+    }
+    tb_putc(b, '"');
+}
+
+static void sx_node(OutBuf *b, SNode *n);
+
+static void sx_list(OutBuf *b, SNode **v, int nv) {
+    for (int i = 0; i < nv; i++) { tb_putc(b, ' '); if (v[i]) sx_node(b, v[i]); else tb_puts(b, "nil"); }
+}
+static void sx_chain(OutBuf *b, SNode *n) {
+    for (int i = 0; i < n->nv; i++) {
+        if (i) tb_putc(b, '.');
+        tb_putslice(b, n->v[i]->text);
+    }
+}
+
+static void sx_node(OutBuf *b, SNode *n) {
+    if (!n) { tb_puts(b, "nil"); return; }
+    switch (n->kind) {
+        case Q_SCRIPT: tb_puts(b, "(script"); sx_list(b, n->v, n->nv); tb_putc(b, ')'); break;
+        case Q_WITH: tb_puts(b, "(with"); sx_list(b, n->v, n->nv); tb_putc(b, ')'); break;
+        case Q_CTE: tb_puts(b, "(cte "); tb_putslice(b, n->text); tb_putc(b, ' '); sx_node(b, n->a); tb_putc(b, ')'); break;
+        case Q_SELECT:
+            tb_puts(b, "(select");
+            if (n->a) { tb_puts(b, " (with"); }
+            if (n->a) sx_node(b, n->a);
+            if (n->a) tb_putc(b, ')');
+            tb_putc(b, ' '); sx_node(b, n->b);
+            if (n->c) { tb_puts(b, " "); sx_node(b, n->c); }
+            if (n->d) { tb_puts(b, " :limit "); sx_node(b, n->d); }
+            if (n->e) { tb_puts(b, " :offset "); sx_node(b, n->e); }
+            tb_putc(b, ')');
+            break;
+        case Q_SELECT_CORE:
+            tb_puts(b, "(select-core");
+            if (n->flag == 1) tb_puts(b, " :distinct");
+            if (n->flag == 2) tb_puts(b, " :all");
+            sx_list(b, n->v, n->nv);
+            if (n->nu) { tb_puts(b, " :from"); sx_list(b, n->u, n->nu); }
+            if (n->a) { tb_puts(b, " :where "); sx_node(b, n->a); }
+            if (n->b) { tb_puts(b, " :group-by"); sx_list(b, n->b->v, n->b->nv); }
+            if (n->c) { tb_puts(b, " :having "); sx_node(b, n->c); }
+            if (n->d) { tb_puts(b, " :windows"); sx_list(b, n->d->v, n->d->nv); }
+            if (n->e) { tb_puts(b, " :qualify "); sx_node(b, n->e); }
+            tb_putc(b, ')');
+            break;
+        case Q_SETOP:
+            tb_puts(b, "("); tb_putslice(b, n->text); if (n->flag) tb_puts(b, " ALL"); tb_putc(b, ' ');
+            sx_node(b, n->a); tb_putc(b, ' '); sx_node(b, n->b); tb_putc(b, ')');
+            break;
+        case Q_VALUES: tb_puts(b, "(values"); sx_list(b, n->v, n->nv); tb_putc(b, ')'); break;
+        case Q_ROW: tb_puts(b, "(row"); sx_list(b, n->v, n->nv); tb_putc(b, ')'); break;
+        case Q_RESULT:
+            tb_puts(b, "(result "); sx_node(b, n->a);
+            if (n->b) { tb_puts(b, " :as "); tb_putslice(b, n->b->text); }
+            tb_putc(b, ')');
+            break;
+        case Q_ORDERBY: tb_puts(b, "(order-by"); sx_list(b, n->v, n->nv); tb_putc(b, ')'); break;
+        case Q_ORDERITEM:
+            tb_putc(b, '('); sx_node(b, n->a);
+            if (n->flag == 1) tb_puts(b, " asc"); else if (n->flag == 2) tb_puts(b, " desc");
+            if (n->flag2 == 1) tb_puts(b, " nulls-first"); else if (n->flag2 == 2) tb_puts(b, " nulls-last");
+            tb_putc(b, ')');
+            break;
+        case Q_TABLE:
+            tb_puts(b, "(table "); sx_chain(b, n);
+            if (n->b) { tb_puts(b, " :as "); tb_putslice(b, n->b->text); }
+            tb_putc(b, ')');
+            break;
+        case Q_SUBQUERY_TABLE:
+            tb_puts(b, "(subquery-table "); sx_node(b, n->a);
+            if (n->b) { tb_puts(b, " :as "); tb_putslice(b, n->b->text); }
+            tb_putc(b, ')');
+            break;
+        case Q_FUNC_TABLE: tb_puts(b, "(func-table "); sx_node(b, n->a); tb_putc(b, ')'); break;
+        case Q_TABLE_PAREN: tb_puts(b, "(table-paren "); sx_node(b, n->a); tb_putc(b, ')'); break;
+        case Q_JOIN:
+            tb_puts(b, "(join \""); tb_putslice(b, n->text); tb_puts(b, "\" ");
+            sx_node(b, n->a); tb_putc(b, ' '); sx_node(b, n->b);
+            if (n->c) { tb_puts(b, " :on "); sx_node(b, n->c); }
+            if (n->nw) { tb_puts(b, " :using ("); for (int i = 0; i < n->nw; i++) { if (i) tb_putc(b, ' '); tb_putslice(b, n->w[i]->text); } tb_putc(b, ')'); }
+            tb_putc(b, ')');
+            break;
+        case Q_WINDOWDEF: tb_puts(b, "(window "); tb_putslice(b, n->text); tb_putc(b, ' '); sx_node(b, n->a); tb_putc(b, ')'); break;
+        case Q_NULL: tb_puts(b, "null"); break;
+        case Q_BOOL: tb_puts(b, n->flag ? "true" : "false"); break;
+        case Q_NUMBER: tb_putslice(b, n->text); break;
+        case Q_STRING: tb_puts(b, "(string "); sx_escape(b, n->text); tb_putc(b, ')'); break;
+        case Q_BLOB: tb_puts(b, "(blob "); sx_escape(b, n->text); tb_putc(b, ')'); break;
+        case Q_PARAM: tb_putslice(b, n->text); break;
+        case Q_KEYWORD: tb_putslice(b, n->text); break;
+        case Q_IDENT: tb_putslice(b, n->text); break;
+        case Q_COLUMN: tb_puts(b, "(col "); sx_chain(b, n); tb_putc(b, ')'); break;
+        case Q_STAR: tb_puts(b, "(star"); for (int i = 0; i < n->nv; i++) { if (i) tb_putc(b, '.'); tb_putslice(b, n->v[i]->text); } tb_putc(b, ')'); break;
+        case Q_UNARY: tb_putc(b, '('); tb_putslice(b, n->text); tb_putc(b, ' '); sx_node(b, n->a); tb_putc(b, ')'); break;
+        case Q_BINARY:
+            tb_puts(b, "(binop "); tb_putslice(b, n->text); tb_putc(b, ' '); sx_node(b, n->a); tb_putc(b, ' '); sx_node(b, n->b); tb_putc(b, ')');
+            break;
+        case Q_IS:
+            tb_puts(b, "(is "); sx_node(b, n->a);
+            if (n->flag) tb_puts(b, " not");
+            tb_puts(b, n->flag2 == 0 ? " null" : n->flag2 == 1 ? " true" : n->flag2 == 2 ? " false" : n->flag2 == 4 ? " unknown" : " distinct-from");
+            if (n->b) { tb_putc(b, ' '); sx_node(b, n->b); }
+            tb_putc(b, ')');
+            break;
+        case Q_BETWEEN:
+            tb_puts(b, "(between "); sx_node(b, n->a);
+            if (n->flag) tb_puts(b, " not");
+            tb_putc(b, ' '); sx_node(b, n->b); tb_putc(b, ' '); sx_node(b, n->c); tb_putc(b, ')');
+            break;
+        case Q_IN:
+            tb_puts(b, "(in "); sx_node(b, n->a);
+            if (n->flag) tb_puts(b, " not");
+            tb_putc(b, ' '); sx_node(b, n->b); tb_putc(b, ')');
+            break;
+        case Q_LIKE:
+            tb_puts(b, "("); tb_putslice(b, n->text);
+            if (n->flag) tb_puts(b, "-not");
+            tb_putc(b, ' '); sx_node(b, n->a); tb_putc(b, ' '); sx_node(b, n->b);
+            if (n->c) { tb_puts(b, " :escape "); sx_node(b, n->c); }
+            tb_putc(b, ')');
+            break;
+        case Q_EXISTS: tb_puts(b, "(exists "); sx_node(b, n->a); tb_putc(b, ')'); break;
+        case Q_SUBQUERY: tb_puts(b, "(subquery "); sx_node(b, n->a); tb_putc(b, ')'); break;
+        case Q_CASE:
+            tb_puts(b, "(case");
+            if (n->a) { tb_putc(b, ' '); sx_node(b, n->a); }
+            for (int i = 0; i < n->nv; i++) { tb_puts(b, " (when "); sx_node(b, n->v[i]->a); tb_puts(b, " then "); sx_node(b, n->v[i]->b); tb_putc(b, ')'); }
+            if (n->b) { tb_puts(b, " (else "); sx_node(b, n->b); tb_putc(b, ')'); }
+            tb_putc(b, ')');
+            break;
+        case Q_WHEN: tb_puts(b, "(when "); sx_node(b, n->a); tb_putc(b, ' '); sx_node(b, n->b); tb_putc(b, ')'); break;
+        case Q_CAST: tb_puts(b, "(cast "); sx_node(b, n->a); tb_puts(b, " :as "); sx_node(b, n->b); tb_putc(b, ')'); break;
+        case Q_COLLATE: tb_puts(b, "(collate "); sx_node(b, n->a); tb_putc(b, ' '); tb_putslice(b, n->text); tb_putc(b, ')'); break;
+        case Q_FUNC:
+            tb_puts(b, "(call "); sx_chain(b, n);
+            if (n->flag) tb_puts(b, " :distinct");
+            if (n->flag2) tb_puts(b, " *");
+            sx_list(b, n->w, n->nw);
+            if (n->c) { tb_puts(b, " :order-by"); sx_list(b, n->c->v, n->c->nv); }
+            if (n->a) { tb_puts(b, " :filter "); sx_node(b, n->a); }
+            if (n->d) { tb_puts(b, " :within-group"); sx_list(b, n->d->v, n->d->nv); }
+            if (n->b) { tb_puts(b, " :over "); sx_node(b, n->b); }
+            tb_putc(b, ')');
+            break;
+        case Q_NAMEDARG: tb_puts(b, "(named "); tb_putslice(b, n->text); tb_putc(b, ' '); sx_node(b, n->a); tb_putc(b, ')'); break;
+        case Q_WINDOW:
+            tb_puts(b, "(window");
+            if (n->text.len) { tb_putc(b, ' '); tb_putslice(b, n->text); }
+            if (n->a) { tb_puts(b, " :partition-by"); sx_list(b, n->a->v, n->a->nv); }
+            if (n->b) { tb_puts(b, " :order-by"); sx_list(b, n->b->v, n->b->nv); }
+            if (n->c) { tb_puts(b, " :frame "); sx_node(b, n->c); }
+            tb_putc(b, ')');
+            break;
+        case Q_FRAME:
+            tb_puts(b, "("); tb_putslice(b, n->text);
+            if (n->flag) tb_puts(b, " between");
+            tb_putc(b, ' '); sx_node(b, n->a);
+            if (n->b) { tb_putc(b, ' '); sx_node(b, n->b); }
+            tb_putc(b, ')');
+            break;
+        case Q_FRAME_BOUND:
+            tb_putc(b, '('); tb_putslice(b, n->text);
+            if (n->a) { tb_putc(b, ' '); sx_node(b, n->a); }
+            tb_putc(b, ')');
+            break;
+        case Q_TUPLE: tb_puts(b, "(tuple"); sx_list(b, n->v, n->nv); tb_putc(b, ')'); break;
+        case Q_EXPRLIST: tb_puts(b, "(list"); sx_list(b, n->v, n->nv); tb_putc(b, ')'); break;
+        case Q_LAMBDA: tb_puts(b, "(lambda "); sx_node(b, n->a); tb_putc(b, ')'); break;
+        case Q_EXTRACT: tb_puts(b, "(extract "); tb_putslice(b, n->text); tb_putc(b, ' '); sx_node(b, n->a); tb_putc(b, ')'); break;
+        case Q_INSERT:
+            tb_puts(b, "(insert ");
+            sx_node(b, n->b);
+            if (n->nw) { tb_puts(b, " ("); for (int i = 0; i < n->nw; i++) { if (i) tb_putc(b, ' '); tb_putslice(b, n->w[i]->text); } tb_putc(b, ')'); }
+            if (n->flag) tb_puts(b, " default-values");
+            if (n->c) { tb_putc(b, ' '); sx_node(b, n->c); }
+            if (n->d) { tb_puts(b, " :on-conflict "); sx_node(b, n->d); }
+            if (n->e) { tb_puts(b, " :returning"); sx_list(b, n->e->v, n->e->nv); }
+            tb_putc(b, ')');
+            break;
+        case Q_ONCONFLICT:
+            tb_puts(b, "(on-conflict");
+            if (n->flag) tb_puts(b, " :do-update");
+            sx_list(b, n->v, n->nv);
+            tb_putc(b, ')');
+            break;
+        case Q_SETITEM: tb_puts(b, "(set "); if (n->a->kind == Q_EXPRLIST) { sx_list(b, n->a->v, n->a->nv); } else { tb_putslice(b, n->a->text); } tb_putc(b, ' '); sx_node(b, n->b); tb_putc(b, ')'); break;
+        case Q_UPDATE:
+            tb_puts(b, "(update "); sx_node(b, n->b); tb_puts(b, " :set"); sx_list(b, n->v, n->nv);
+            if (n->c) { tb_puts(b, " :from"); sx_list(b, n->c->v, n->c->nv); }
+            if (n->d) { tb_puts(b, " :where "); sx_node(b, n->d); }
+            if (n->e) { tb_puts(b, " :returning"); sx_list(b, n->e->v, n->e->nv); }
+            tb_putc(b, ')');
+            break;
+        case Q_DELETE:
+            tb_puts(b, "(delete "); sx_node(b, n->b);
+            if (n->c) { tb_puts(b, " :using"); sx_list(b, n->c->v, n->c->nv); }
+            if (n->d) { tb_puts(b, " :where "); sx_node(b, n->d); }
+            if (n->e) { tb_puts(b, " :returning"); sx_list(b, n->e->v, n->e->nv); }
+            tb_putc(b, ')');
+            break;
+        case Q_CREATE_TABLE:
+            tb_puts(b, "(create-table ");
+            sx_node(b, n->a);
+            tb_puts(b, " ("); sx_list(b, n->v, n->nv); tb_puts(b, "))");
+            break;
+        case Q_COLDEF: tb_puts(b, "(column "); sx_node(b, n->a); tb_putc(b, ' '); sx_node(b, n->b); sx_list(b, n->v, n->nv); tb_putc(b, ')'); break;
+        case Q_TABLECONSTRAINT: tb_puts(b, "(constraint "); sx_escape(b, n->text); sx_list(b, n->w, n->nw); tb_putc(b, ')'); break;
+        case Q_CONSTRAINT: tb_puts(b, "(constraint "); tb_putslice(b, n->text); if (n->a) { tb_putc(b, ' '); sx_node(b, n->a); } tb_putc(b, ')'); break;
+        case Q_REFS: tb_puts(b, "(references "); sx_node(b, n->a); tb_putc(b, ')'); break;
+        case Q_TYPE: tb_puts(b, "(type "); tb_putslice(b, n->text); tb_putc(b, ')'); break;
+        case Q_CREATE_VIEW: tb_puts(b, "(create-view "); sx_node(b, n->a); tb_puts(b, " :as "); sx_node(b, n->b); tb_putc(b, ')'); break;
+        case Q_CREATE_INDEX: tb_puts(b, "(create-index "); sx_node(b, n->b); tb_putc(b, ')'); break;
+        case Q_DROP: tb_puts(b, "(drop \""); tb_putslice(b, n->text); tb_puts(b, "\""); sx_list(b, n->v, n->nv); tb_putc(b, ')'); break;
+        case Q_ALTER_TABLE: tb_puts(b, "(alter-table "); sx_node(b, n->a); tb_putc(b, ')'); break;
+        case Q_ACTION: tb_puts(b, "(action "); tb_putslice(b, n->text); tb_putc(b, ')'); break;
+        case Q_CREATE_SCHEMA: tb_puts(b, "(create-schema "); sx_node(b, n->a); tb_putc(b, ')'); break;
+        case Q_CREATE_SEQUENCE: tb_puts(b, "(create-sequence "); sx_node(b, n->a); tb_putc(b, ')'); break;
+        case Q_PRAGMA: tb_puts(b, "(pragma "); sx_node(b, n->a); if (n->b) { tb_putc(b, ' '); sx_node(b, n->b); } tb_putc(b, ')'); break;
+        case Q_EXPLAIN: tb_puts(b, "(explain "); sx_node(b, n->a); tb_putc(b, ')'); break;
+        case Q_TRANSACTION: tb_puts(b, "(transaction "); tb_putslice(b, n->text); tb_putc(b, ')'); break;
+        case Q_ATTACH: tb_puts(b, "(attach "); sx_node(b, n->a); tb_putc(b, ')'); break;
+        case Q_DETACH: tb_puts(b, "(detach "); tb_putslice(b, n->a->text); tb_putc(b, ')'); break;
+        case Q_TRUNCATE: tb_puts(b, "(truncate "); sx_node(b, n->a); tb_putc(b, ')'); break;
+        default: tb_puts(b, "(unknown)"); break;
+    }
+}
+
+static void emit_sexp(SNode *script, OutBuf *b) { sx_node(b, script); }
+
+/* ------------------------------------------------------------------ */
+/* canonical pretty-printer                                            */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    OutBuf *out;
+    int compact;
+} QP;
+
+static void qp_nl(QP *pp, int indent) {
+    if (pp->compact) {
+        tb_putc(pp->out, ' ');
+        return;
+    }
+    tb_putc(pp->out, '\n');
+    for (int i = 0; i < indent; i++) tb_puts(pp->out, "  ");
+}
+
+static void qp_expr(QP *pp, SNode *n, int minprec);
+static void qp_query(QP *pp, SNode *n, int indent);
+static void qp_stmt(QP *pp, SNode *n, int indent);
+static void qp_table(QP *pp, SNode *n, int indent);
+static void qp_type(QP *pp, SNode *ty);
+static void qp_window(OutBuf *b, SNode *w);
+static void qp_refs(QP *pp, SNode *r);
+static void qp_expr_list(QP *pp, SNode *l);
+
+static void qp_string(OutBuf *b, Slice s) {
+    tb_putc(b, '\'');
+    for (int i = 0; i < s.len; i++) {
+        if (s.p[i] == '\'') tb_puts(b, "''");
+        else tb_putc(b, s.p[i]);
+    }
+    tb_putc(b, '\'');
+}
+
+static void qp_ident(OutBuf *b, SNode *id) {
+    if (!id) return;
+    if (id->flag) {
+        tb_putc(b, '"');
+        for (int i = 0; i < id->text.len; i++) {
+            if (id->text.p[i] == '"') tb_puts(b, "\"\"");
+            else tb_putc(b, id->text.p[i]);
+        }
+        tb_putc(b, '"');
+    } else {
+        tb_putslice(b, id->text);
+    }
+}
+
+static void qp_chain(OutBuf *b, SNode **v, int nv, const char *sep) {
+    for (int i = 0; i < nv; i++) {
+        if (i) tb_puts(b, sep);
+        qp_ident(b, v[i]);
+    }
+}
+
+static int qp_prec(SNode *n) {
+    if (!n) return 11;
+    switch (n->kind) {
+        case Q_BINARY:
+            if (slice_ieq(n->text, "OR")) return 1;
+            if (slice_ieq(n->text, "AND")) return 2;
+            {
+                int p = expr_op_prec(n->text);
+                return p > 0 ? p : 11;
+            }
+        case Q_UNARY:
+            return slice_ieq(n->text, "NOT") ? 3 : 10;
+        case Q_IS:
+        case Q_BETWEEN:
+        case Q_IN:
+        case Q_LIKE:
+            return 4;
+        case Q_COLLATE:
+            return 9;
+        case Q_CAST:
+            return 11;
+        default:
+            return 11;
+    }
+}
+
+static void qp_subquery_compact(QP *pp, SNode *q) {
+    int saved = pp->compact;
+    pp->compact = 1;
+    qp_query(pp, q, 0);
+    pp->compact = saved;
+}
+
+static void qp_expr_inner(QP *pp, SNode *n) {
+    OutBuf *b = pp->out;
+    if (!n) { tb_puts(b, "NULL"); return; }
+    switch (n->kind) {
+        case Q_NULL: tb_puts(b, "NULL"); break;
+        case Q_BOOL: tb_puts(b, n->flag ? "TRUE" : "FALSE"); break;
+        case Q_NUMBER: tb_putslice(b, n->text); break;
+        case Q_STRING: qp_string(b, n->text); break;
+        case Q_BLOB: tb_puts(b, "X'"); tb_putslice(b, n->text); tb_putc(b, '\''); break;
+        case Q_PARAM: tb_putslice(b, n->text); break;
+        case Q_KEYWORD: tb_putslice(b, n->text); break;
+        case Q_IDENT: qp_ident(b, n); break;
+        case Q_COLUMN: qp_chain(b, n->v, n->nv, "."); break;
+        case Q_STAR:
+            if (n->nv) { qp_chain(b, n->v, n->nv, "."); tb_putc(b, '.'); }
+            tb_putc(b, '*');
+            break;
+        case Q_UNARY:
+            if (slice_ieq(n->text, "NOT")) {
+                tb_puts(b, "NOT ");
+                qp_expr(pp, n->a, 4);
+            } else {
+                tb_putslice(b, n->text);
+                qp_expr(pp, n->a, 10);
+            }
+            break;
+        case Q_BINARY: {
+            int p = qp_prec(n);
+            qp_expr(pp, n->a, p);
+            tb_putc(b, ' ');
+            tb_putslice(b, n->text);
+            tb_putc(b, ' ');
+            qp_expr(pp, n->b, p + 1);
+            break;
+        }
+        case Q_IS:
+            qp_expr(pp, n->a, 5);
+            tb_puts(b, " IS ");
+            if (n->flag) tb_puts(b, "NOT ");
+            if (n->flag2 == 0) tb_puts(b, "NULL");
+            else if (n->flag2 == 1) tb_puts(b, "TRUE");
+            else if (n->flag2 == 2) tb_puts(b, "FALSE");
+            else if (n->flag2 == 4) tb_puts(b, "UNKNOWN");
+            else {
+                tb_puts(b, "DISTINCT FROM ");
+                qp_expr(pp, n->b, 5);
+            }
+            break;
+        case Q_BETWEEN:
+            qp_expr(pp, n->a, 5);
+            if (n->flag) tb_puts(b, " NOT");
+            tb_puts(b, " BETWEEN ");
+            if (n->flag2) tb_puts(b, "SYMMETRIC ");
+            qp_expr(pp, n->b, 5);
+            tb_puts(b, " AND ");
+            qp_expr(pp, n->c, 5);
+            break;
+        case Q_IN:
+            qp_expr(pp, n->a, 5);
+            if (n->flag) tb_puts(b, " NOT");
+            tb_puts(b, " IN (");
+            if (n->b->kind == Q_SUBQUERY) qp_subquery_compact(pp, n->b->a);
+            else {
+                for (int i = 0; i < n->b->nv; i++) {
+                    if (i) tb_puts(b, ", ");
+                    qp_expr(pp, n->b->v[i], 0);
+                }
+            }
+            tb_putc(b, ')');
+            break;
+        case Q_LIKE:
+            qp_expr(pp, n->a, 5);
+            if (n->flag) tb_puts(b, " NOT");
+            tb_putc(b, ' ');
+            tb_putslice(b, n->text);
+            tb_putc(b, ' ');
+            qp_expr(pp, n->b, 5);
+            if (n->c) {
+                tb_puts(b, " ESCAPE ");
+                qp_expr(pp, n->c, 5);
+            }
+            break;
+        case Q_EXISTS:
+            if (n->flag) tb_puts(b, "NOT ");
+            tb_puts(b, "EXISTS (");
+            qp_subquery_compact(pp, n->a);
+            tb_putc(b, ')');
+            break;
+        case Q_SUBQUERY:
+            tb_putc(b, '(');
+            qp_subquery_compact(pp, n->a);
+            tb_putc(b, ')');
+            break;
+        case Q_CASE:
+            tb_puts(b, "CASE");
+            if (n->a) { tb_putc(b, ' '); qp_expr(pp, n->a, 0); }
+            for (int i = 0; i < n->nv; i++) {
+                tb_puts(b, " WHEN ");
+                qp_expr(pp, n->v[i]->a, 0);
+                tb_puts(b, " THEN ");
+                qp_expr(pp, n->v[i]->b, 0);
+            }
+            if (n->b) { tb_puts(b, " ELSE "); qp_expr(pp, n->b, 0); }
+            tb_puts(b, " END");
+            break;
+        case Q_CAST:
+            tb_putslice(b, n->text);
+            tb_putc(b, '(');
+            qp_expr(pp, n->a, 0);
+            tb_puts(b, " AS ");
+            qp_type(pp, n->b);
+            tb_putc(b, ')');
+            break;
+        case Q_COLLATE:
+            qp_expr(pp, n->a, 9);
+            tb_puts(b, " COLLATE ");
+            tb_putslice(b, n->text);
+            break;
+        case Q_FUNC: {
+            qp_chain(b, n->v, n->nv, ".");
+            tb_putc(b, '(');
+            if (n->flag) tb_puts(b, "DISTINCT ");
+            if (n->flag2) tb_putc(b, '*');
+            else {
+                for (int i = 0; i < n->nw; i++) {
+                    if (i) tb_puts(b, ", ");
+                    SNode *arg = n->w[i];
+                    if (arg->kind == Q_NAMEDARG) {
+                        tb_putslice(b, arg->text);
+                        tb_puts(b, " := ");
+                        qp_expr(pp, arg->a, 0);
+                    } else qp_expr(pp, arg, 0);
+                }
+            }
+            if (n->c) {
+                tb_puts(b, " ORDER BY ");
+                for (int i = 0; i < n->c->nv; i++) {
+                    if (i) tb_puts(b, ", ");
+                    qp_expr(pp, n->c->v[i]->a, 0);
+                    if (n->c->v[i]->flag == 1) tb_puts(b, " ASC");
+                    else if (n->c->v[i]->flag == 2) tb_puts(b, " DESC");
+                    if (n->c->v[i]->flag2 == 1) tb_puts(b, " NULLS FIRST");
+                    else if (n->c->v[i]->flag2 == 2) tb_puts(b, " NULLS LAST");
+                }
+            }
+            tb_putc(b, ')');
+            if (n->a) {
+                tb_puts(b, " FILTER (WHERE ");
+                qp_expr(pp, n->a, 0);
+                tb_putc(b, ')');
+            }
+            if (n->d) {
+                tb_puts(b, " WITHIN GROUP (ORDER BY ");
+                for (int i = 0; i < n->d->nv; i++) {
+                    if (i) tb_puts(b, ", ");
+                    qp_expr(pp, n->d->v[i]->a, 0);
+                    if (n->d->v[i]->flag == 1) tb_puts(b, " ASC");
+                    else if (n->d->v[i]->flag == 2) tb_puts(b, " DESC");
+                }
+                tb_putc(b, ')');
+            }
+            if (n->b) {
+                tb_puts(b, " OVER (");
+                qp_window(b, n->b);
+                tb_putc(b, ')');
+            }
+            break;
+        }
+        case Q_TUPLE:
+            tb_putc(b, '(');
+            for (int i = 0; i < n->nv; i++) {
+                if (i) tb_puts(b, ", ");
+                qp_expr(pp, n->v[i], 0);
+            }
+            tb_putc(b, ')');
+            break;
+        case Q_EXTRACT:
+            tb_puts(b, "EXTRACT(");
+            tb_putslice(b, n->text);
+            tb_puts(b, " FROM ");
+            qp_expr(pp, n->a, 0);
+            tb_putc(b, ')');
+            break;
+        default:
+            tb_puts(b, "<expr>");
+            break;
+    }
+}
+
+static void qp_expr(QP *pp, SNode *n, int minprec) {
+    if (!n) { tb_puts(pp->out, "NULL"); return; }
+    int p = qp_prec(n);
+    if (p < minprec) {
+        tb_putc(pp->out, '(');
+        qp_expr_inner(pp, n);
+        tb_putc(pp->out, ')');
+    } else {
+        qp_expr_inner(pp, n);
+    }
+}
+
+static void qp_frame(QP *pp, SNode *f) {
+    OutBuf *b = pp->out;
+    tb_putslice(b, f->text);
+    if (f->flag) {
+        tb_puts(b, " BETWEEN ");
+        if (f->a->a) { qp_expr(pp, f->a->a, 5); tb_putc(b, ' '); }
+        tb_putslice(b, f->a->text);
+        tb_puts(b, " AND ");
+        if (f->b->a) { qp_expr(pp, f->b->a, 5); tb_putc(b, ' '); }
+        tb_putslice(b, f->b->text);
+    } else {
+        tb_putc(b, ' ');
+        if (f->a->a) { qp_expr(pp, f->a->a, 5); tb_putc(b, ' '); }
+        tb_putslice(b, f->a->text);
+    }
+    if (f->flag2 == 1) tb_puts(b, " EXCLUDE CURRENT ROW");
+    else if (f->flag2 == 2) tb_puts(b, " EXCLUDE GROUP");
+    else if (f->flag2 == 3) tb_puts(b, " EXCLUDE TIES");
+    else if (f->flag2 == 4) tb_puts(b, " EXCLUDE NO OTHERS");
+}
+
+static void qp_window(OutBuf *b, SNode *w) {
+    QP tmp;
+    tmp.out = b;
+    tmp.compact = 0;
+    if (w->text.len) tb_putslice(b, w->text);
+    int first = w->text.len ? 0 : 1;
+    if (w->a) {
+        if (!first) tb_putc(b, ' ');
+        tb_puts(b, "PARTITION BY ");
+        for (int i = 0; i < w->a->nv; i++) {
+            if (i) tb_puts(b, ", ");
+            qp_expr(&tmp, w->a->v[i], 0);
+        }
+        first = 0;
+    }
+    if (w->b) {
+        if (!first) tb_putc(b, ' ');
+        tb_puts(b, "ORDER BY ");
+        for (int i = 0; i < w->b->nv; i++) {
+            if (i) tb_puts(b, ", ");
+            qp_expr(&tmp, w->b->v[i]->a, 0);
+            if (w->b->v[i]->flag == 1) tb_puts(b, " ASC");
+            else if (w->b->v[i]->flag == 2) tb_puts(b, " DESC");
+            if (w->b->v[i]->flag2 == 1) tb_puts(b, " NULLS FIRST");
+            else if (w->b->v[i]->flag2 == 2) tb_puts(b, " NULLS LAST");
+        }
+        first = 0;
+    }
+    if (w->c) {
+        if (!first) tb_putc(b, ' ');
+        qp_frame(&tmp, w->c);
+    }
+}
+
+static void qp_type(QP *pp, SNode *ty) {
+    OutBuf *b = pp->out;
+    tb_putslice(b, ty->text);
+    if (ty->nw) {
+        tb_putc(b, '(');
+        for (int i = 0; i < ty->nw; i++) {
+            if (i) tb_puts(b, ", ");
+            qp_ident(b, ty->w[i]->a);
+            tb_putc(b, ' ');
+            qp_type(pp, ty->w[i]->b);
+        }
+        tb_putc(b, ')');
+    } else if (ty->nv) {
+        tb_putc(b, '(');
+        for (int i = 0; i < ty->nv; i++) {
+            if (i) tb_puts(b, ", ");
+            qp_expr(pp, ty->v[i], 0);
+        }
+        tb_putc(b, ')');
+    }
+    for (int i = 0; i < ty->flag; i++) tb_puts(b, "[]");
+}
+
+static void qp_join_tail(QP *pp, SNode *jn, int indent) {
+    OutBuf *b = pp->out;
+    tb_putslice(b, jn->text);
+    tb_putc(b, ' ');
+    qp_table(pp, jn->b, indent);
+    if (jn->c) {
+        tb_puts(b, " ON ");
+        qp_expr(pp, jn->c, 0);
+    } else if (jn->nw) {
+        tb_puts(b, " USING (");
+        qp_chain(b, jn->w, jn->nw, ", ");
+        tb_putc(b, ')');
+    }
+}
+
+static void qp_table(QP *pp, SNode *n, int indent) {
+    OutBuf *b = pp->out;
+    if (!n) return;
+    if (n->kind == Q_JOIN) {
+        qp_table(pp, n->a, indent);
+        qp_nl(pp, indent);
+        qp_join_tail(pp, n, indent);
+        return;
+    }
+    if (n->kind == Q_TABLE) {
+        qp_chain(b, n->v, n->nv, ".");
+        if (n->b) {
+            tb_puts(b, " AS ");
+            qp_ident(b, n->b);
+            if (n->nw) {
+                tb_puts(b, " (");
+                qp_chain(b, n->w, n->nw, ", ");
+                tb_putc(b, ')');
+            }
+        }
+        return;
+    }
+    if (n->kind == Q_SUBQUERY_TABLE) {
+        tb_putc(b, '(');
+        if (pp->compact) {
+            qp_query(pp, n->a, 0);
+        } else {
+            qp_nl(pp, indent + 1);
+            qp_query(pp, n->a, indent + 1);
+            qp_nl(pp, indent);
+        }
+        tb_putc(b, ')');
+        if (n->b) {
+            tb_puts(b, " AS ");
+            qp_ident(b, n->b);
+            if (n->nw) {
+                tb_puts(b, " (");
+                qp_chain(b, n->w, n->nw, ", ");
+                tb_putc(b, ')');
+            }
+        }
+        return;
+    }
+    if (n->kind == Q_FUNC_TABLE) {
+        qp_expr(pp, n->a, 0);
+        if (n->b) {
+            tb_puts(b, " AS ");
+            qp_ident(b, n->b);
+            if (n->nw) {
+                tb_puts(b, " (");
+                qp_chain(b, n->w, n->nw, ", ");
+                tb_putc(b, ')');
+            }
+        }
+        return;
+    }
+    if (n->kind == Q_TABLE_PAREN) {
+        tb_putc(b, '(');
+        qp_table(pp, n->a, indent);
+        tb_putc(b, ')');
+        if (n->b) {
+            tb_puts(b, " AS ");
+            qp_ident(b, n->b);
+        }
+        return;
+    }
+}
+
+static void qp_order_items(QP *pp, SNode *ob) {
+    for (int i = 0; i < ob->nv; i++) {
+        if (i) tb_puts(pp->out, ", ");
+        qp_expr(pp, ob->v[i]->a, 0);
+        if (ob->v[i]->flag == 1) tb_puts(pp->out, " ASC");
+        else if (ob->v[i]->flag == 2) tb_puts(pp->out, " DESC");
+        if (ob->v[i]->flag2 == 1) tb_puts(pp->out, " NULLS FIRST");
+        else if (ob->v[i]->flag2 == 2) tb_puts(pp->out, " NULLS LAST");
+    }
+}
+
+static void qp_query_inner(QP *pp, SNode *n, int indent);
+
+static void qp_setop_child(QP *pp, SNode *n, int indent) {
+    OutBuf *b = pp->out;
+    int need_paren = 0;
+    if (n->kind == Q_SELECT && (n->a || n->c || n->d || n->e)) need_paren = 1;
+    if (n->kind == Q_WITH) need_paren = 1;
+    if (need_paren) {
+        tb_putc(b, '(');
+        if (!pp->compact) { qp_nl(pp, indent + 1); qp_query(pp, n, indent + 1); qp_nl(pp, indent); }
+        else qp_query(pp, n, 0);
+        tb_putc(b, ')');
+    } else {
+        qp_query(pp, n, indent);
+    }
+}
+
+static void qp_select_core(QP *pp, SNode *n, int indent) {
+    OutBuf *b = pp->out;
+    tb_puts(b, "SELECT ");
+    if (n->flag == 1) tb_puts(b, "DISTINCT ");
+    else if (n->flag == 2) tb_puts(b, "ALL ");
+    for (int i = 0; i < n->nv; i++) {
+        if (i) tb_puts(b, ", ");
+        SNode *r = n->v[i];
+        qp_expr(pp, r->a, 0);
+        if (r->b) {
+            tb_puts(b, " AS ");
+            qp_ident(b, r->b);
+        }
+    }
+    if (n->nu) {
+        qp_nl(pp, indent);
+        tb_puts(b, "FROM ");
+        for (int i = 0; i < n->nu; i++) {
+            if (i) tb_puts(b, ", ");
+            qp_table(pp, n->u[i], indent);
+        }
+    }
+    if (n->a) {
+        qp_nl(pp, indent);
+        tb_puts(b, "WHERE ");
+        qp_expr(pp, n->a, 0);
+    }
+    if (n->b) {
+        qp_nl(pp, indent);
+        tb_puts(b, "GROUP BY ");
+        for (int i = 0; i < n->b->nv; i++) {
+            if (i) tb_puts(b, ", ");
+            qp_expr(pp, n->b->v[i], 0);
+        }
+    }
+    if (n->c) {
+        qp_nl(pp, indent);
+        tb_puts(b, "HAVING ");
+        qp_expr(pp, n->c, 0);
+    }
+    if (n->d) {
+        qp_nl(pp, indent);
+        tb_puts(b, "WINDOW ");
+        for (int i = 0; i < n->d->nv; i++) {
+            if (i) tb_puts(b, ", ");
+            tb_putslice(b, n->d->v[i]->text);
+            tb_puts(b, " AS (");
+            qp_window(b, n->d->v[i]->a);
+            tb_putc(b, ')');
+        }
+    }
+    if (n->e) {
+        qp_nl(pp, indent);
+        tb_puts(b, "QUALIFY ");
+        qp_expr(pp, n->e, 0);
+    }
+}
+
+static void qp_with(QP *pp, SNode *w, int indent) {
+    OutBuf *b = pp->out;
+    tb_puts(b, "WITH ");
+    if (w->flag) tb_puts(b, "RECURSIVE ");
+    for (int i = 0; i < w->nv; i++) {
+        SNode *c = w->v[i];
+        if (i) {
+            tb_putc(b, ',');
+            qp_nl(pp, indent);
+        }
+        tb_putslice(b, c->text);
+        if (c->nw) {
+            tb_puts(b, " (");
+            qp_chain(b, c->w, c->nw, ", ");
+            tb_putc(b, ')');
+        }
+        tb_puts(b, " AS ");
+        if (c->flag == 1) tb_puts(b, "MATERIALIZED ");
+        else if (c->flag == 2) tb_puts(b, "NOT MATERIALIZED ");
+        tb_putc(b, '(');
+        if (pp->compact) {
+            qp_query(pp, c->a, 0);
+        } else {
+            qp_nl(pp, indent + 1);
+            qp_query(pp, c->a, indent + 1);
+            qp_nl(pp, indent);
+        }
+        tb_putc(b, ')');
+    }
+}
+
+static void qp_query_inner(QP *pp, SNode *n, int indent) {
+    OutBuf *b = pp->out;
+    if (!n) return;
+    switch (n->kind) {
+        case Q_SELECT:
+            if (n->a) { qp_with(pp, n->a, indent); qp_nl(pp, indent); }
+            qp_query(pp, n->b, indent);
+            if (n->c) {
+                qp_nl(pp, indent);
+                tb_puts(b, "ORDER BY ");
+                qp_order_items(pp, n->c);
+            }
+            if (n->d) {
+                qp_nl(pp, indent);
+                tb_puts(b, "LIMIT ");
+                qp_expr(pp, n->d, 0);
+            }
+            if (n->e) {
+                qp_nl(pp, indent);
+                tb_puts(b, "OFFSET ");
+                qp_expr(pp, n->e, 0);
+            }
+            break;
+        case Q_SELECT_CORE:
+            qp_select_core(pp, n, indent);
+            break;
+        case Q_SETOP:
+            qp_setop_child(pp, n->a, indent);
+            qp_nl(pp, indent);
+            tb_putslice(b, n->text);
+            if (n->flag) tb_puts(b, " ALL");
+            qp_nl(pp, indent);
+            qp_setop_child(pp, n->b, indent);
+            break;
+        case Q_VALUES:
+            tb_puts(b, "VALUES ");
+            for (int i = 0; i < n->nv; i++) {
+                if (i) tb_puts(b, ", ");
+                tb_putc(b, '(');
+                for (int j = 0; j < n->v[i]->nv; j++) {
+                    if (j) tb_puts(b, ", ");
+                    qp_expr(pp, n->v[i]->v[j], 0);
+                }
+                tb_putc(b, ')');
+            }
+            break;
+        case Q_WITH:
+            qp_with(pp, n, indent);
+            break;
+        default:
+            tb_puts(b, "<query>");
+            break;
+    }
+}
+
+static void qp_query(QP *pp, SNode *n, int indent) {
+    int saved = pp->compact;
+    qp_query_inner(pp, n, indent);
+    pp->compact = saved;
+}
+
+/* set/returning expressions */
+static void qp_expr_list(QP *pp, SNode *l) {
+    for (int i = 0; i < l->nv; i++) {
+        if (i) tb_puts(pp->out, ", ");
+        qp_expr(pp, l->v[i], 0);
+    }
+}
+
+static void qp_setitems(QP *pp, SNode **items, int n, int indent) {
+    OutBuf *b = pp->out;
+    for (int i = 0; i < n; i++) {
+        SNode *si = items[i];
+        if (i) {
+            tb_putc(b, ',');
+            qp_nl(pp, indent);
+        }
+        if (si->a->kind == Q_EXPRLIST) {
+            tb_putc(b, '(');
+            qp_chain(b, si->a->v, si->a->nv, ", ");
+            tb_puts(b, ") = ");
+        } else if (si->a->kind == Q_COLUMN) {
+            qp_chain(b, si->a->v, si->a->nv, ".");
+            tb_puts(b, " = ");
+        } else {
+            qp_ident(b, si->a);
+            tb_puts(b, " = ");
+        }
+        qp_expr(pp, si->b, 0);
+    }
+}
+
+static void qp_column_def(QP *pp, SNode *cd) {
+    OutBuf *b = pp->out;
+    qp_ident(b, cd->a);
+    tb_putc(b, ' ');
+    qp_type(pp, cd->b);
+    for (int i = 0; i < cd->nv; i++) {
+        SNode *c = cd->v[i];
+        tb_putc(b, ' ');
+        if (c->op.len) {
+            tb_puts(b, "CONSTRAINT ");
+            tb_putslice(b, c->op);
+            tb_putc(b, ' ');
+        }
+        if (slice_eq(c->text, "REFERENCES")) {
+            qp_refs(pp, c->a);
+            continue;
+        }
+        tb_putslice(b, c->text);
+        if (slice_eq(c->text, "DEFAULT") || slice_eq(c->text, "CHECK") ||
+            slice_eq(c->text, "GENERATED ALWAYS AS")) {
+            tb_putc(b, ' ');
+            if (slice_eq(c->text, "CHECK")) {
+                tb_putc(b, '(');
+                qp_expr(pp, c->a, 0);
+                tb_putc(b, ')');
+            } else {
+                qp_expr(pp, c->a, 0);
+                if (c->flag) tb_puts(b, " STORED");
+            }
+        } else if (slice_eq(c->text, "COLLATE")) {
+            tb_putc(b, ' ');
+            qp_ident(b, c->a);
+        }
+    }
+}
+
+static void qp_refs(QP *pp, SNode *r) {
+    OutBuf *b = pp->out;
+    tb_puts(b, "REFERENCES ");
+    qp_table(pp, r->a, 0);
+    if (r->nw) {
+        tb_puts(b, " (");
+        qp_chain(b, r->w, r->nw, ", ");
+        tb_putc(b, ')');
+    }
+    if (r->text.len) { tb_puts(b, " ON DELETE "); tb_putslice(b, r->text); }
+    if (r->op.len) { tb_puts(b, " ON UPDATE "); tb_putslice(b, r->op); }
+}
+
+static void qp_stmt(QP *pp, SNode *n, int indent) {
+    OutBuf *b = pp->out;
+    if (!n) return;
+    if (n->kind != Q_WITH && n->kind != Q_SELECT && n->a && n->a->kind == Q_WITH) {
+        qp_with(pp, n->a, indent);
+        qp_nl(pp, indent);
+    }
+    switch (n->kind) {
+        case Q_SELECT:
+        case Q_SETOP:
+        case Q_VALUES:
+        case Q_SELECT_CORE:
+            qp_query(pp, n, indent);
+            break;
+        case Q_WITH:
+            qp_with(pp, n, indent);
+            break;
+        case Q_INSERT: {
+            tb_puts(b, "INSERT ");
+            if (n->text.len) { tb_putslice(b, n->text); tb_putc(b, ' '); }
+            tb_puts(b, "INTO ");
+            qp_table(pp, n->b, indent);
+            if (n->nw) {
+                tb_puts(b, " (");
+                qp_chain(b, n->w, n->nw, ", ");
+                tb_putc(b, ')');
+            }
+            if (n->flag) {
+                qp_nl(pp, indent);
+                tb_puts(b, "DEFAULT VALUES");
+            } else {
+                qp_nl(pp, indent);
+                if (n->c->kind == Q_VALUES) qp_query(pp, n->c, indent);
+                else qp_query(pp, n->c, indent);
+            }
+            if (n->d) {
+                qp_nl(pp, indent);
+                tb_puts(b, "ON CONFLICT");
+                if (n->d->nw) {
+                    tb_puts(b, " (");
+                    qp_chain(b, n->d->w, n->d->nw, ", ");
+                    tb_putc(b, ')');
+                }
+                if (n->d->a) {
+                    tb_puts(b, " WHERE ");
+                    qp_expr(pp, n->d->a, 0);
+                }
+                if (n->d->flag) {
+                    tb_puts(b, " DO UPDATE SET");
+                    if (pp->compact) tb_putc(b, ' ');
+                    else { qp_nl(pp, indent + 1); }
+                    qp_setitems(pp, n->d->v, n->d->nv, indent + 1);
+                    if (n->d->b) {
+                        tb_puts(b, " WHERE ");
+                        qp_expr(pp, n->d->b, 0);
+                    }
+                } else {
+                    tb_puts(b, " DO NOTHING");
+                }
+            }
+            if (n->e) {
+                qp_nl(pp, indent);
+                tb_puts(b, "RETURNING ");
+                qp_expr_list(pp, n->e);
+            }
+            break;
+        }
+        case Q_UPDATE: {
+            tb_puts(b, "UPDATE ");
+            if (n->text.len) { tb_putslice(b, n->text); tb_putc(b, ' '); }
+            qp_table(pp, n->b, indent);
+            qp_nl(pp, indent);
+            tb_puts(b, "SET ");
+            qp_setitems(pp, n->v, n->nv, indent + 1);
+            if (n->c) {
+                qp_nl(pp, indent);
+                tb_puts(b, "FROM ");
+                for (int i = 0; i < n->c->nv; i++) {
+                    if (i) tb_puts(b, ", ");
+                    qp_table(pp, n->c->v[i], indent);
+                }
+            }
+            if (n->d) {
+                qp_nl(pp, indent);
+                tb_puts(b, "WHERE ");
+                qp_expr(pp, n->d, 0);
+            }
+            if (n->e) {
+                qp_nl(pp, indent);
+                tb_puts(b, "RETURNING ");
+                qp_expr_list(pp, n->e);
+            }
+            break;
+        }
+        case Q_DELETE: {
+            tb_puts(b, "DELETE ");
+            if (n->text.len) { tb_putslice(b, n->text); tb_putc(b, ' '); }
+            tb_puts(b, "FROM ");
+            qp_table(pp, n->b, indent);
+            if (n->c) {
+                qp_nl(pp, indent);
+                tb_puts(b, "USING ");
+                for (int i = 0; i < n->c->nv; i++) {
+                    if (i) tb_puts(b, ", ");
+                    qp_table(pp, n->c->v[i], indent);
+                }
+            }
+            if (n->d) {
+                qp_nl(pp, indent);
+                tb_puts(b, "WHERE ");
+                qp_expr(pp, n->d, 0);
+            }
+            if (n->e) {
+                qp_nl(pp, indent);
+                tb_puts(b, "RETURNING ");
+                qp_expr_list(pp, n->e);
+            }
+            break;
+        }
+        case Q_CREATE_TABLE: {
+            tb_puts(b, "CREATE ");
+            if (n->flag) tb_puts(b, "TEMP ");
+            if (n->flag3) tb_puts(b, "UNLOGGED ");
+            tb_puts(b, "TABLE ");
+            if (n->flag2) tb_puts(b, "IF NOT EXISTS ");
+            qp_chain(b, n->a->v, n->a->nv, ".");
+            if (n->b && n->nv == 0) {
+                qp_nl(pp, indent);
+                tb_puts(b, "AS ");
+                qp_query(pp, n->b, indent);
+            } else {
+                tb_puts(b, " (");
+                for (int i = 0; i < n->nv; i++) {
+                    if (i) tb_putc(b, ',');
+                    qp_nl(pp, indent + 1);
+                    SNode *it = n->v[i];
+                    if (it->kind == Q_COLDEF) qp_column_def(pp, it);
+                    else {
+                        if (it->a) {
+                            tb_puts(b, "CONSTRAINT ");
+                            qp_ident(b, it->a);
+                            tb_putc(b, ' ');
+                        }
+                        tb_putslice(b, it->text);
+                        if (it->nw) {
+                            tb_puts(b, " (");
+                            qp_chain(b, it->w, it->nw, ", ");
+                            tb_putc(b, ')');
+                        }
+                        if (it->b) {
+                            tb_puts(b, " (");
+                            qp_expr(pp, it->b, 0);
+                            tb_putc(b, ')');
+                        }
+                        if (it->c) {
+                            tb_putc(b, ' ');
+                            qp_refs(pp, it->c);
+                        }
+                    }
+                }
+                if (!pp->compact) qp_nl(pp, indent);
+                tb_putc(b, ')');
+                if (n->b) {
+                    qp_nl(pp, indent);
+                    tb_puts(b, "AS ");
+                    qp_query(pp, n->b, indent);
+                }
+            }
+            break;
+        }
+        case Q_CREATE_VIEW: {
+            tb_puts(b, "CREATE ");
+            if (n->flag2) tb_puts(b, "OR REPLACE ");
+            if (n->flag) tb_puts(b, "TEMP ");
+            if (n->flag3) tb_puts(b, "MATERIALIZED ");
+            tb_puts(b, "VIEW ");
+            if (n->flag4) tb_puts(b, "IF NOT EXISTS ");
+            qp_ident(b, n->a);
+            if (n->nw) {
+                tb_puts(b, " (");
+                qp_chain(b, n->w, n->nw, ", ");
+                tb_putc(b, ')');
+            }
+            qp_nl(pp, indent);
+            tb_puts(b, "AS ");
+            qp_query(pp, n->b, indent);
+            break;
+        }
+        case Q_CREATE_INDEX: {
+            tb_puts(b, "CREATE ");
+            if (n->flag) tb_puts(b, "UNIQUE ");
+            tb_puts(b, "INDEX ");
+            if (n->flag2) tb_puts(b, "IF NOT EXISTS ");
+            if (n->a) { qp_ident(b, n->a); tb_putc(b, ' '); }
+            tb_puts(b, "ON ");
+            qp_table(pp, n->b, indent);
+            tb_puts(b, " (");
+            qp_order_items(pp, (SNode *)n); /* n->v items are ORDERITEMs */
+            tb_putc(b, ')');
+            if (n->c) {
+                tb_puts(b, " WHERE ");
+                qp_expr(pp, n->c, 0);
+            }
+            break;
+        }
+        case Q_DROP: {
+            tb_puts(b, "DROP ");
+            tb_putslice(b, n->text);
+            if (n->flag) tb_puts(b, " IF EXISTS");
+            tb_putc(b, ' ');
+            for (int i = 0; i < n->nv; i++) {
+                if (i) tb_puts(b, ", ");
+                qp_table(pp, n->v[i], indent);
+            }
+            if (n->flag2) tb_puts(b, " CASCADE");
+            break;
+        }
+        case Q_ALTER_TABLE: {
+            tb_puts(b, "ALTER TABLE ");
+            qp_table(pp, n->a, indent);
+            for (int i = 0; i < n->nv; i++) {
+                SNode *act = n->v[i];
+                qp_nl(pp, indent);
+                tb_putslice(b, act->text);
+                tb_putc(b, ' ');
+                if (slice_eq(act->text, "ADD COLUMN")) {
+                    if (act->flag) tb_puts(b, "IF NOT EXISTS ");
+                    qp_column_def(pp, act->a);
+                } else if (slice_eq(act->text, "DROP COLUMN")) {
+                    if (act->flag) tb_puts(b, "IF EXISTS ");
+                    qp_ident(b, act->a);
+                } else if (slice_eq(act->text, "RENAME TO")) {
+                    qp_ident(b, act->a);
+                } else if (slice_eq(act->text, "RENAME COLUMN")) {
+                    qp_ident(b, act->a);
+                    tb_puts(b, " TO ");
+                    qp_ident(b, act->b);
+                } else if (slice_eq(act->text, "ALTER COLUMN SET DEFAULT")) {
+                    qp_ident(b, act->a);
+                    tb_puts(b, " SET DEFAULT ");
+                    qp_expr(pp, act->b, 0);
+                } else if (slice_eq(act->text, "ALTER COLUMN DROP DEFAULT") ||
+                           slice_eq(act->text, "ALTER COLUMN SET NOT NULL") ||
+                           slice_eq(act->text, "ALTER COLUMN DROP NOT NULL")) {
+                    qp_ident(b, act->a);
+                    tb_puts(b, act->text.len > 22 ? " SET " : " ");
+                } else if (slice_eq(act->text, "ALTER COLUMN TYPE")) {
+                    qp_ident(b, act->a);
+                    tb_puts(b, " TYPE ");
+                    qp_type(pp, act->b);
+                }
+                if (i + 1 < n->nv) tb_putc(b, ',');
+            }
+            break;
+        }
+        case Q_CREATE_SCHEMA:
+            tb_puts(b, "CREATE SCHEMA ");
+            if (n->flag) tb_puts(b, "IF NOT EXISTS ");
+            qp_ident(b, n->a);
+            break;
+        case Q_CREATE_SEQUENCE:
+            tb_puts(b, "CREATE SEQUENCE ");
+            if (n->flag) tb_puts(b, "IF NOT EXISTS ");
+            qp_ident(b, n->a);
+            break;
+        case Q_PRAGMA:
+            tb_puts(b, "PRAGMA ");
+            qp_ident(b, n->a);
+            if (n->b) {
+                tb_putc(b, '=');
+                qp_expr(pp, n->b, 0);
+            }
+            break;
+        case Q_EXPLAIN:
+            tb_puts(b, "EXPLAIN ");
+            if (n->flag) tb_puts(b, "ANALYZE ");
+            if (n->flag2) tb_puts(b, "QUERY PLAN ");
+            qp_stmt(pp, n->a, indent);
+            break;
+        case Q_TRANSACTION:
+            tb_putslice(b, n->text);
+            if (n->a) { tb_putc(b, ' '); qp_ident(b, n->a); }
+            break;
+        case Q_ATTACH:
+            tb_puts(b, "ATTACH ");
+            qp_expr(pp, n->a, 0);
+            tb_puts(b, " AS ");
+            qp_ident(b, n->b);
+            break;
+        case Q_DETACH:
+            tb_puts(b, "DETACH ");
+            qp_ident(b, n->a);
+            break;
+        case Q_TRUNCATE:
+            tb_puts(b, "TRUNCATE TABLE ");
+            qp_table(pp, n->a, indent);
+            break;
+        default:
+            tb_puts(b, "<statement>");
+            break;
+    }
+}
+
+static void emit_pretty(SNode *script, OutBuf *b) {
+    QP pp;
+    pp.out = b;
+    pp.compact = 0;
+    for (int i = 0; i < script->nv; i++) {
+        qp_stmt(&pp, script->v[i], 0);
+        tb_putc(b, ';');
+        if (i + 1 < script->nv) tb_putc(b, '\n');
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* statistics                                                          */
+/* ------------------------------------------------------------------ */
+
+static void qcount(SNode *n, int *total, int *depth, int d) {
+    if (!n) return;
+    (*total)++;
+    int maxd = d;
+    for (int i = 0; i < n->nv; i++) { int dd = 0; qcount(n->v[i], total, &dd, d + 1); if (dd > maxd) maxd = dd; }
+    for (int i = 0; i < n->nw; i++) { int dd = 0; qcount(n->w[i], total, &dd, d + 1); if (dd > maxd) maxd = dd; }
+    for (int i = 0; i < n->nu; i++) { int dd = 0; qcount(n->u[i], total, &dd, d + 1); if (dd > maxd) maxd = dd; }
+    SNode *kids[5] = { n->a, n->b, n->c, n->d, n->e };
+    for (int i = 0; i < 5; i++) {
+        if (kids[i]) { int dd = 0; qcount(kids[i], total, &dd, d + 1); if (dd > maxd) maxd = dd; }
+    }
+    if (maxd > *depth) *depth = maxd;
+}
+
+#endif
