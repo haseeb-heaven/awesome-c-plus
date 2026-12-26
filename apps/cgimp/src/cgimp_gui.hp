@@ -1,0 +1,2860 @@
+/* cgimp interactive editor: an SDL3 window with a menu bar, tool strip,
+ * colour palette, layer panel, dialogs and a zoomable/pannable canvas.
+ *
+ * The window is drawn entirely with SDL3 primitives and a stb_truetype glyph
+ * atlas.  It also understands a small script language (--script FILE) that
+ * drives real SDL events through the normal event loop, which is how the
+ * end-to-end GUI tests exercise it (optionally with SDL_VIDEO_DRIVER=dummy).
+ */
+#ifndef CGIMP_GUI_HP
+#define CGIMP_GUI_HP
+
+#include <SDL3/SDL.h>
+#include <stdarg.h>
+#include "stb_truetype.h"
+#include "cgimp_doc.hp"
+
+#define GUI_TOPBAR_H 36
+#define GUI_TOOLBAR_W 52
+#define GUI_PANEL_W 252
+#define GUI_STATUS_H 24
+#define GUI_MENU_ITEM_H 24
+#define GUI_TOOL_COUNT 8
+
+#define CG_TOOL_MOVE 0
+#define CG_TOOL_RECT 1
+#define CG_TOOL_LASSO 2
+#define CG_TOOL_BRUSH 3
+#define CG_TOOL_PENCIL 4
+#define CG_TOOL_ERASER 5
+#define CG_TOOL_FILL 6
+#define CG_TOOL_CROP 7
+
+static const char *k_tool_names[GUI_TOOL_COUNT] = {"Move", "Rect Select", "Lasso", "Brush", "Pencil", "Eraser", "Fill", "Crop"};
+static const char *k_tool_keys[GUI_TOOL_COUNT] = {"V", "R", "L", "B", "N", "E", "G", "C"};
+
+/* 16-colour palette shown in the right-hand panel. */
+static const unsigned int k_palette[16] = {
+    0x000000, 0xffffff, 0xe53935, 0xfb8c00, 0xfdd835, 0x7cb342, 0x2e9e4f, 0x00acc1,
+    0x1e88e5, 0x3949ab, 0x8e24aa, 0xd81b60, 0x6d4c41, 0x757575, 0xbdbdbd, 0xf5f5f5,
+};
+
+enum {
+    ACT_NONE = 0,
+    ACT_NEW, ACT_OPEN, ACT_SAVE, ACT_SAVE_AS, ACT_QUIT,
+    ACT_UNDO, ACT_REDO, ACT_CLEAR, ACT_FILL,
+    ACT_SCALE, ACT_CROP_SEL, ACT_ROT90, ACT_ROT270, ACT_ROT180, ACT_ROT_ANY, ACT_FLIP_H, ACT_FLIP_V,
+    ACT_BLUR, ACT_SHARPEN, ACT_LEVELS, ACT_THRESHOLD, ACT_GRAYSCALE, ACT_INVERT, ACT_BRIGHTNESS, ACT_CONTRAST,
+    ACT_SEL_ALL, ACT_SEL_NONE, ACT_SEL_INVERT,
+    ACT_ZOOM_IN, ACT_ZOOM_OUT, ACT_ZOOM_FIT, ACT_ZOOM_100,
+    ACT_LAYER_ADD, ACT_LAYER_DUP, ACT_LAYER_DEL, ACT_LAYER_UP, ACT_LAYER_DOWN, ACT_LAYER_MERGE
+};
+
+typedef struct {
+    int action;
+    const char *label;
+    const char *shortcut;
+} CgMenuItem;
+
+typedef struct {
+    const char *title;
+    const CgMenuItem *items;
+    int n;
+} CgMenuDef;
+
+static const CgMenuItem k_file_items[] = {
+    {ACT_NEW, "New...", "Ctrl+N"},
+    {ACT_OPEN, "Open...", "Ctrl+O"},
+    {ACT_SAVE, "Save", "Ctrl+S"},
+    {ACT_SAVE_AS, "Save As...", "Ctrl+Shift+S"},
+    {ACT_QUIT, "Quit", "Ctrl+Q"},
+};
+static const CgMenuItem k_edit_items[] = {
+    {ACT_UNDO, "Undo", "Ctrl+Z"},
+    {ACT_REDO, "Redo", "Ctrl+Y"},
+    {ACT_CLEAR, "Clear", "Del"},
+    {ACT_FILL, "Fill with colour", "Shift+Del"},
+};
+static const CgMenuItem k_image_items[] = {
+    {ACT_SCALE, "Scale Image...", ""},
+    {ACT_CROP_SEL, "Crop to Selection", ""},
+    {ACT_ROT90, "Rotate 90 CW", ""},
+    {ACT_ROT270, "Rotate 90 CCW", ""},
+    {ACT_ROT180, "Rotate 180", ""},
+    {ACT_ROT_ANY, "Rotate...", ""},
+    {ACT_FLIP_H, "Flip Horizontal", ""},
+    {ACT_FLIP_V, "Flip Vertical", ""},
+};
+static const CgMenuItem k_filter_items[] = {
+    {ACT_BLUR, "Gaussian Blur...", ""},
+    {ACT_SHARPEN, "Sharpen", ""},
+    {ACT_LEVELS, "Levels...", ""},
+    {ACT_THRESHOLD, "Threshold...", ""},
+    {ACT_GRAYSCALE, "Grayscale", ""},
+    {ACT_INVERT, "Invert", ""},
+    {ACT_BRIGHTNESS, "Brightness...", ""},
+    {ACT_CONTRAST, "Contrast...", ""},
+};
+static const CgMenuItem k_select_items[] = {
+    {ACT_SEL_ALL, "All", "Ctrl+A"},
+    {ACT_SEL_NONE, "None", "Ctrl+D"},
+    {ACT_SEL_INVERT, "Invert", "Ctrl+I"},
+};
+static const CgMenuItem k_view_items[] = {
+    {ACT_ZOOM_IN, "Zoom In", "Ctrl++"},
+    {ACT_ZOOM_OUT, "Zoom Out", "Ctrl+-"},
+    {ACT_ZOOM_FIT, "Fit to Window", "Ctrl+0"},
+    {ACT_ZOOM_100, "Actual Size 100%", "Ctrl+1"},
+};
+static const CgMenuDef k_menus[] = {
+    {"File", k_file_items, 5},
+    {"Edit", k_edit_items, 4},
+    {"Image", k_image_items, 8},
+    {"Filters", k_filter_items, 8},
+    {"Select", k_select_items, 3},
+    {"View", k_view_items, 4},
+};
+#define GUI_MENU_COUNT 6
+
+#define DLG_NONE 0
+#define DLG_NEW 1
+#define DLG_OPEN 2
+#define DLG_SAVE_AS 3
+#define DLG_SCALE 4
+#define DLG_ROTATE 5
+#define DLG_BLUR 6
+#define DLG_LEVELS 7
+#define DLG_THRESHOLD 8
+#define DLG_BRIGHTNESS 9
+#define DLG_CONTRAST 10
+
+#define SCRIPT_MAX_LINES 1024
+#define SCRIPT_MAX_TOKENS 16
+
+typedef struct {
+    int loaded;
+    int px;
+    int ascent;
+    unsigned char *ttf;
+    stbtt_fontinfo info;
+    SDL_Texture *tex;
+    int atlas_w;
+    int atlas_h;
+    int advance[96];
+    int gx[96];
+    int gy[96];
+    int gw[96];
+    int gh[96];
+    int goff_x[96];
+    int goff_y[96];
+    int ok[96];
+} CgFont;
+
+typedef struct {
+    SDL_Window *win;
+    SDL_Renderer *ren;
+    int win_w;
+    int win_h;
+    CPLUS_NULLABLE CgDoc *doc;
+    CgHist hist;
+    char path[512];
+    int dirty;
+    double zoom;
+    double pan_x;
+    double pan_y;
+    int tool;
+    double brush_size;
+    CgRgba fg;
+    /* interaction */
+    int dragging;
+    int drag_mode; /* 0 none, 1 rect select, 2 lasso, 3 crop, 4 pan, 5 stroke, 6 move */
+    double drag_x0, drag_y0, drag_x1, drag_y1;
+    double pan_mx, pan_my, pan_ox, pan_oy;
+    CgStroke stroke;
+    CgImage move_base;
+    CgImage move_lift;
+    int move_lift_x, move_lift_y;
+    int move_sel;
+    int crop_active;
+    double lasso_x[4096];
+    double lasso_y[4096];
+    int lasso_n;
+    int menu_open;
+    int dialog_open;
+    int dialog_kind;
+    int dialog_fresh;
+    char dialog_title[96];
+    char dialog_input[256];
+    char status[256];
+    double status_until;
+    CgImage composite;
+    int composite_dirty;
+    SDL_Texture *canvas_tex;
+    int canvas_tex_w;
+    int canvas_tex_h;
+    SDL_Texture *checker_tex;
+    CgFont font;
+    int quit;
+    double mouse_x;
+    double mouse_y;
+    int space_down;
+    int frame;
+    /* scripted session */
+    int script_active;
+    char *script_buf;
+    char **script_lines;
+    int script_n;
+    int script_pos;
+    int script_wait;
+    char shot_path[512];
+    int has_shot;
+} CgApp;
+
+static void cg_gui_status(CgApp *app, const char *msg);
+
+/* ---------------- small drawing helpers ---------------- */
+
+static void cg_gui_rect(CgApp *app, double x, double y, double w, double h, unsigned char r, unsigned char g, unsigned char b, unsigned char a) {
+    SDL_FRect rc;
+    rc.x = (float)x;
+    rc.y = (float)y;
+    rc.w = (float)w;
+    rc.h = (float)h;
+    SDL_SetRenderDrawColor(app->ren, r, g, b, a);
+    SDL_RenderFillRect(app->ren, &rc);
+}
+
+static void cg_gui_frame(CgApp *app, double x, double y, double w, double h, unsigned char r, unsigned char g, unsigned char b, unsigned char a) {
+    SDL_FRect rc;
+    rc.x = (float)x;
+    rc.y = (float)y;
+    rc.w = (float)w;
+    rc.h = (float)h;
+    SDL_SetRenderDrawColor(app->ren, r, g, b, a);
+    SDL_RenderRect(app->ren, &rc);
+}
+
+static void cg_gui_line(CgApp *app, double x0, double y0, double x1, double y1, unsigned char r, unsigned char g, unsigned char b, unsigned char a) {
+    SDL_SetRenderDrawColor(app->ren, r, g, b, a);
+    SDL_RenderLine(app->ren, (float)x0, (float)y0, (float)x1, (float)y1);
+}
+
+/* ---------------- font (stb_truetype glyph atlas) ---------------- */
+
+static int cg_font_width(const CgFont *f, const char *s) {
+    if (!f->loaded || s == nullptr)
+        return 8 * (int)strlen(s != nullptr ? s : "");
+    int w = 0;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if (*p >= 32 && *p <= 126)
+            w += f->advance[*p - 32];
+        else
+            w += 6;
+    }
+    return w;
+}
+
+static void cg_font_draw(CgApp *app, double x, double y, const char *s, unsigned char r, unsigned char g, unsigned char b) {
+    CgFont *f = &app->font;
+    if (!f->loaded || f->tex == nullptr || s == nullptr)
+        return;
+    SDL_SetTextureColorMod(f->tex, r, g, b);
+    int pen = (int)x;
+    int base = (int)y + f->ascent;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if (*p < 32 || *p > 126)
+            continue;
+        int idx = (int)*p - 32;
+        if (f->ok[idx]) {
+            SDL_FRect src;
+            src.x = (float)f->gx[idx];
+            src.y = (float)f->gy[idx];
+            src.w = (float)f->gw[idx];
+            src.h = (float)f->gh[idx];
+            SDL_FRect dst;
+            dst.x = (float)(pen + f->goff_x[idx]);
+            dst.y = (float)(base + f->goff_y[idx]);
+            dst.w = (float)f->gw[idx];
+            dst.h = (float)f->gh[idx];
+            SDL_RenderTexture(app->ren, f->tex, &src, &dst);
+        }
+        pen += f->advance[idx];
+    }
+}
+
+static void cg_font_draw_right(CgApp *app, double right_x, double y, const char *s, unsigned char r, unsigned char g, unsigned char b) {
+    cg_font_draw(app, right_x - (double)cg_font_width(&app->font, s), y, s, r, g, b);
+}
+
+static int cg_font_load(CgFont *f, SDL_Renderer *ren, int px) {
+    memset(f, 0, sizeof(*f));
+    const char *cands[5];
+    cands[0] = "/System/Library/Fonts/Supplemental/Arial.ttf";
+    cands[1] = "/System/Library/Fonts/Helvetica.ttc";
+    cands[2] = "/System/Library/Fonts/Supplemental/Arial Unicode.ttf";
+    cands[3] = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf";
+    cands[4] = "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf";
+    CPLUS_NULLABLE unsigned char *data = nullptr;
+    for (int i = 0; i < 5 && data == nullptr; i++) {
+        FILE *fp = fopen(cands[i], "rb");
+        if (fp == nullptr)
+            continue;
+        fseek(fp, 0, SEEK_END);
+        long len = ftell(fp);
+        fseek(fp, 0, SEEK_SET);
+        unsigned char *buf = nullptr;
+        size_t got = 0;
+        if (len > 0 && len <= 64 * 1024 * 1024) {
+            buf = (unsigned char *)malloc((size_t)len);
+            if (buf != nullptr)
+                got = fread(buf, 1, (size_t)len, fp);
+        }
+        fclose(fp);
+        if (buf != nullptr && got == (size_t)len)
+            data = buf;
+        else
+            free(buf);
+    }
+    if (data == nullptr)
+        return -1;
+    int off = stbtt_GetFontOffsetForIndex(data, 0);
+    if (off < 0 || !stbtt_InitFont(&f->info, data, off)) {
+        free(data);
+        return -1;
+    }
+    f->ttf = data;
+    f->px = px;
+    float scale = stbtt_ScaleForPixelHeight(&f->info, (float)px);
+    int asc = 0, desc = 0, gap = 0;
+    stbtt_GetFontVMetrics(&f->info, &asc, &desc, &gap);
+    f->ascent = (int)((float)asc * scale + 0.5f);
+    f->atlas_w = 512;
+    f->atlas_h = 192;
+    size_t npix = (size_t)f->atlas_w * (size_t)f->atlas_h;
+    unsigned char *alpha = (unsigned char *)calloc(npix, 1u);
+    unsigned char *rgba = (unsigned char *)calloc(npix * 4u, 1u);
+    if (alpha == nullptr || rgba == nullptr) {
+        free(alpha);
+        free(rgba);
+        free(f->ttf);
+        f->ttf = nullptr;
+        return -1;
+    }
+    int pen_x = 1;
+    int pen_y = 1;
+    int row_h = px + 8;
+    for (int ch = 32; ch <= 126; ch++) {
+        int idx = ch - 32;
+        int adv = 0, lsb = 0;
+        stbtt_GetCodepointHMetrics(&f->info, ch, &adv, &lsb);
+        f->advance[idx] = (int)((float)adv * scale + 0.5f);
+        if (f->advance[idx] < 1)
+            f->advance[idx] = 1;
+        int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+        stbtt_GetCodepointBitmapBox(&f->info, ch, scale, scale, &x0, &y0, &x1, &y1);
+        int gw = x1 - x0;
+        int gh = y1 - y0;
+        if (gw > 0 && gh > 0) {
+            if (pen_x + gw + 2 >= f->atlas_w) {
+                pen_x = 1;
+                pen_y += row_h;
+            }
+            if (pen_y + gh + 2 >= f->atlas_h)
+                continue;
+            stbtt_MakeCodepointBitmap(&f->info, alpha + (size_t)pen_y * (size_t)f->atlas_w + (size_t)pen_x, gw, gh, f->atlas_w, scale, scale, ch);
+            f->gx[idx] = pen_x;
+            f->gy[idx] = pen_y;
+            f->gw[idx] = gw;
+            f->gh[idx] = gh;
+            f->goff_x[idx] = x0;
+            f->goff_y[idx] = y0;
+            f->ok[idx] = 1;
+            pen_x += gw + 2;
+        }
+    }
+    for (size_t i = 0; i < npix; i++) {
+        rgba[i * 4u + 0u] = 255;
+        rgba[i * 4u + 1u] = 255;
+        rgba[i * 4u + 2u] = 255;
+        rgba[i * 4u + 3u] = alpha[i];
+    }
+    f->tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC, f->atlas_w, f->atlas_h);
+    if (f->tex != nullptr) {
+        SDL_UpdateTexture(f->tex, nullptr, rgba, f->atlas_w * 4);
+        SDL_SetTextureBlendMode(f->tex, SDL_BLENDMODE_BLEND);
+        SDL_SetTextureScaleMode(f->tex, SDL_SCALEMODE_LINEAR);
+    }
+    free(alpha);
+    free(rgba);
+    f->loaded = 1;
+    return 0;
+}
+
+static void cg_font_free(CgFont *f) {
+    if (f->tex != nullptr)
+        SDL_DestroyTexture(f->tex);
+    if (f->ttf != nullptr)
+        free(f->ttf);
+    memset(f, 0, sizeof(*f));
+}
+
+/* ---------------- layout ---------------- */
+
+static void cg_gui_viewport(const CgApp *app, int *x, int *y, int *w, int *h) {
+    *x = GUI_TOOLBAR_W;
+    *y = GUI_TOPBAR_H;
+    *w = app->win_w - GUI_TOOLBAR_W - GUI_PANEL_W;
+    *h = app->win_h - GUI_TOPBAR_H - GUI_STATUS_H;
+    if (*w < 64) *w = 64;
+    if (*h < 64) *h = 64;
+}
+
+static void cg_gui_menu_title_rect(CgApp *app, int mi, int *x, int *y, int *w, int *h) {
+    int cx = 64;
+    for (int i = 0; i < mi; i++)
+        cx += cg_font_width(&app->font, k_menus[i].title) + 20;
+    *x = cx;
+    *y = 0;
+    *w = cg_font_width(&app->font, k_menus[mi].title) + 20;
+    *h = GUI_TOPBAR_H;
+}
+
+static int cg_menu_drop_width(CgApp *app, int mi) {
+    int mw = 120;
+    const CgMenuDef *m = &k_menus[mi];
+    for (int i = 0; i < m->n; i++) {
+        int w = cg_font_width(&app->font, m->items[i].label) + cg_font_width(&app->font, m->items[i].shortcut) + 48;
+        if (w > mw)
+            mw = w;
+    }
+    return mw;
+}
+
+static void cg_gui_menu_item_rect(CgApp *app, int mi, int ii, int *x, int *y, int *w, int *h) {
+    int tx, ty, tw, th;
+    cg_gui_menu_title_rect(app, mi, &tx, &ty, &tw, &th);
+    *x = tx;
+    *y = GUI_TOPBAR_H + ii * GUI_MENU_ITEM_H;
+    *w = cg_menu_drop_width(app, mi);
+    *h = GUI_MENU_ITEM_H;
+}
+
+static int cg_hit_menu_title(CgApp *app, double mx, double my) {
+    if (my < 0 || my >= GUI_TOPBAR_H)
+        return -1;
+    for (int i = 0; i < GUI_MENU_COUNT; i++) {
+        int x, y, w, h;
+        cg_gui_menu_title_rect(app, i, &x, &y, &w, &h);
+        if (mx >= x && mx < x + w)
+            return i;
+    }
+    return -1;
+}
+
+static int cg_hit_menu_item(CgApp *app, int mi, double mx, double my) {
+    if (mi < 0 || mi >= GUI_MENU_COUNT)
+        return -1;
+    for (int i = 0; i < k_menus[mi].n; i++) {
+        int x, y, w, h;
+        cg_gui_menu_item_rect(app, mi, i, &x, &y, &w, &h);
+        if (mx >= x && mx < x + w && my >= y && my < y + h)
+            return i;
+    }
+    return -1;
+}
+
+static void cg_gui_tool_rect(CgApp *app, int ti, int *x, int *y, int *w, int *h) {
+    (void)app;
+    *x = 4;
+    *y = GUI_TOPBAR_H + 8 + ti * 46;
+    *w = 44;
+    *h = 40;
+}
+
+static int cg_hit_tool(CgApp *app, double mx, double my) {
+    for (int i = 0; i < GUI_TOOL_COUNT; i++) {
+        int x, y, w, h;
+        cg_gui_tool_rect(app, i, &x, &y, &w, &h);
+        if (mx >= x && mx < x + w && my >= y && my < y + h)
+            return i;
+    }
+    return -1;
+}
+
+static void cg_gui_panel_x(const CgApp *app, int *px) {
+    *px = app->win_w - GUI_PANEL_W;
+}
+
+static void cg_gui_swatch_rect(CgApp *app, int idx, int *x, int *y, int *w, int *h) {
+    int px;
+    cg_gui_panel_x(app, &px);
+    int col = idx % 8;
+    int row = idx / 8;
+    *x = px + 14 + col * 29;
+    *y = GUI_TOPBAR_H + 40 + row * 29;
+    *w = 25;
+    *h = 25;
+}
+
+static int cg_hit_palette(CgApp *app, double mx, double my) {
+    for (int i = 0; i < 16; i++) {
+        int x, y, w, h;
+        cg_gui_swatch_rect(app, i, &x, &y, &w, &h);
+        if (mx >= x && mx < x + w && my >= y && my < y + h)
+            return i;
+    }
+    return -1;
+}
+
+static void cg_gui_size_btn_rect(CgApp *app, int which, int *x, int *y, int *w, int *h) {
+    int px;
+    cg_gui_panel_x(app, &px);
+    *x = px + (which == 0 ? 100 : 168);
+    *y = GUI_TOPBAR_H + 158;
+    *w = 24;
+    *h = 22;
+}
+
+static int cg_hit_size_btn(CgApp *app, double mx, double my) {
+    for (int i = 0; i < 2; i++) {
+        int x, y, w, h;
+        cg_gui_size_btn_rect(app, i, &x, &y, &w, &h);
+        if (mx >= x && mx < x + w && my >= y && my < y + h)
+            return i;
+    }
+    return -1;
+}
+
+static int cg_gui_layer_row_y(const CgApp *app) {
+    return GUI_TOPBAR_H + 246;
+}
+
+static int cg_gui_layer_rows_visible(const CgApp *app) {
+    int avail = app->win_h - GUI_STATUS_H - 44 - cg_gui_layer_row_y(app);
+    int rows = avail / 26;
+    if (rows < 1) rows = 1;
+    if (rows > 12) rows = 12;
+    return rows;
+}
+
+/* Display order: topmost layer first.  Returns layer index or -1. */
+static int cg_hit_layer_row(CgApp *app, double mx, double my, int *on_eye) {
+    if (app->doc == nullptr)
+        return -1;
+    int px;
+    cg_gui_panel_x(app, &px);
+    int y0 = cg_gui_layer_row_y(app);
+    int rows = cg_gui_layer_rows_visible(app);
+    int n = app->doc->n;
+    int shown = n < rows ? n : rows;
+    if (mx < px + 8 || mx >= px + GUI_PANEL_W - 8)
+        return -1;
+    for (int r = 0; r < shown; r++) {
+        int li = n - 1 - r;
+        int ry = y0 + r * 26;
+        if (my >= ry && my < ry + 26) {
+            *on_eye = (mx >= px + 12 && mx < px + 32) ? 1 : 0;
+            return li;
+        }
+    }
+    return -1;
+}
+
+static void cg_gui_layer_btn_rect(CgApp *app, int which, int *x, int *y, int *w, int *h) {
+    int px;
+    cg_gui_panel_x(app, &px);
+    *x = px + 12 + which * 38;
+    *y = app->win_h - GUI_STATUS_H - 34;
+    *w = 36;
+    *h = 26;
+}
+
+static int cg_hit_layer_btn(CgApp *app, double mx, double my) {
+    for (int i = 0; i < 6; i++) {
+        int x, y, w, h;
+        cg_gui_layer_btn_rect(app, i, &x, &y, &w, &h);
+        if (mx >= x && mx < x + w && my >= y && my < y + h)
+            return i;
+    }
+    return -1;
+}
+
+static void cg_gui_dialog_rect(const CgApp *app, int *x, int *y, int *w, int *h) {
+    *w = 480;
+    *h = 156;
+    *x = (app->win_w - *w) / 2;
+    *y = (app->win_h - *h) / 2;
+    if (*x < 0) *x = 0;
+    if (*y < 0) *y = 0;
+}
+
+static void cg_gui_dialog_btn_rect(const CgApp *app, int which, int *x, int *y, int *w, int *h) {
+    int dx, dy, dw, dh;
+    cg_gui_dialog_rect(app, &dx, &dy, &dw, &dh);
+    *w = 84;
+    *h = 28;
+    *x = dx + dw - 16 - (which == 0 ? 2 : 1) * (84 + 8);
+    *y = dy + dh - 16 - 28;
+}
+
+static int cg_hit_dialog_btn(CgApp *app, double mx, double my) {
+    for (int i = 0; i < 2; i++) {
+        int x, y, w, h;
+        cg_gui_dialog_btn_rect(app, i, &x, &y, &w, &h);
+        if (mx >= x && mx < x + w && my >= y && my < y + h)
+            return i;
+    }
+    return -1;
+}
+
+/* ---------------- view transform ---------------- */
+
+static void cg_view_center(CgApp *app) {
+    int vx, vy, vw, vh;
+    cg_gui_viewport(app, &vx, &vy, &vw, &vh);
+    if (app->doc == nullptr)
+        return;
+    app->pan_x = vx + ((double)vw - (double)app->doc->w * app->zoom) / 2.0;
+    app->pan_y = vy + ((double)vh - (double)app->doc->h * app->zoom) / 2.0;
+}
+
+static void cg_view_fit(CgApp *app) {
+    int vx, vy, vw, vh;
+    cg_gui_viewport(app, &vx, &vy, &vw, &vh);
+    if (app->doc == nullptr)
+        return;
+    double zx = ((double)vw - 48.0) / (double)app->doc->w;
+    double zy = ((double)vh - 48.0) / (double)app->doc->h;
+    double z = zx < zy ? zx : zy;
+    if (z > 3.0) z = 3.0;
+    if (z < 0.02) z = 0.02;
+    app->zoom = z;
+    cg_view_center(app);
+}
+
+static void cg_view_zoom_at(CgApp *app, double sx, double sy, double factor) {
+    if (app->doc == nullptr)
+        return;
+    double ix = (sx - app->pan_x) / app->zoom;
+    double iy = (sy - app->pan_y) / app->zoom;
+    double nz = app->zoom * factor;
+    if (nz < 0.02) nz = 0.02;
+    if (nz > 64.0) nz = 64.0;
+    app->zoom = nz;
+    app->pan_x = sx - ix * nz;
+    app->pan_y = sy - iy * nz;
+}
+
+static void cg_view_zoom_center(CgApp *app, double factor) {
+    int vx, vy, vw, vh;
+    cg_gui_viewport(app, &vx, &vy, &vw, &vh);
+    cg_view_zoom_at(app, (double)vx + (double)vw / 2.0, (double)vy + (double)vh / 2.0, factor);
+}
+
+static int cg_canvas_point(CgApp *app, double mx, double my, double *ix, double *iy) {
+    int vx, vy, vw, vh;
+    cg_gui_viewport(app, &vx, &vy, &vw, &vh);
+    if (mx < vx || my < vy || mx >= vx + vw || my >= vy + vh)
+        return 0;
+    *ix = (mx - app->pan_x) / app->zoom;
+    *iy = (my - app->pan_y) / app->zoom;
+    return 1;
+}
+
+static void cg_img_to_win(CgApp *app, double ix, double iy, double *wx, double *wy) {
+    *wx = app->pan_x + ix * app->zoom;
+    *wy = app->pan_y + iy * app->zoom;
+}
+
+/* ---------------- app helpers ---------------- */
+
+static void cg_gui_status(CgApp *app, const char *msg) {
+    snprintf(app->status, sizeof(app->status), "%s", msg != nullptr ? msg : "");
+    app->status_until = (double)SDL_GetTicks() + 6000.0;
+}
+
+static void cg_gui_mark(CgApp *app) {
+    app->composite_dirty = 1;
+    app->dirty = 1;
+}
+
+static void cg_gui_title(CgApp *app) {
+    char line[640];
+    const char *name = app->path[0] != 0 ? app->path : "untitled";
+    snprintf(line, sizeof(line), "cgimp - %s%s", name, app->dirty != 0 ? " *" : "");
+    if (app->win != nullptr)
+        SDL_SetWindowTitle(app->win, line);
+}
+
+static void cg_gui_fx(CgApp *app, int which, double a, double b, double c, const char *label) {
+    if (app->doc == nullptr)
+        return;
+    CPLUS_NULLABLE CgLayer *l = cg_doc_active_layer(app->doc);
+    if (l == nullptr)
+        return;
+    cg_doc_fx_layer(&l->img, which, a, b, c, app->doc->sel);
+    cg_hist_commit(&app->hist, app->doc, label);
+    cg_gui_mark(app);
+    cg_gui_status(app, label);
+}
+
+static int cg_gui_save(CgApp *app, const char *path) {
+    if (app->doc == nullptr)
+        return -1;
+    CgImage flat;
+    cg_doc_render(app->doc, &flat);
+    if (!cg_img_valid(&flat))
+        return -1;
+    char err[256];
+    err[0] = 0;
+    int rc = cg_save(path, &flat, 92, err, sizeof(err));
+    cg_img_free(&flat);
+    if (rc != 0) {
+        cg_gui_status(app, err);
+        return -1;
+    }
+    snprintf(app->path, sizeof(app->path), "%s", path);
+    app->dirty = 0;
+    cg_gui_title(app);
+    char msg[320];
+    snprintf(msg, sizeof(msg), "Saved %s", path);
+    cg_gui_status(app, msg);
+    return 0;
+}
+
+static int cg_gui_open(CgApp *app, const char *path) {
+    CgImage img;
+    char err[256];
+    err[0] = 0;
+    if (cg_load(path, &img, err, sizeof(err)) != 0) {
+        cg_gui_status(app, err);
+        return -1;
+    }
+    CPLUS_NULLABLE CgDoc *nd = cg_doc_from_image(&img);
+    if (nd == nullptr) {
+        cg_img_free(&img);
+        cg_gui_status(app, "Out of memory opening image");
+        return -1;
+    }
+    cg_doc_free(app->doc);
+    app->doc = nd;
+    cg_hist_free(&app->hist);
+    cg_hist_init(&app->hist, app->doc, CG_HISTORY_MAX);
+    snprintf(app->path, sizeof(app->path), "%s", path);
+    app->dirty = 0;
+    app->crop_active = 0;
+    app->composite_dirty = 1;
+    cg_view_fit(app);
+    cg_gui_title(app);
+    char msg[320];
+    snprintf(msg, sizeof(msg), "Opened %s (%dx%d)", path, app->doc->w, app->doc->h);
+    cg_gui_status(app, msg);
+    return 0;
+}
+
+static void cg_gui_new_doc(CgApp *app, int w, int h) {
+    if (w <= 0 || h <= 0 || w > 8192 || h > 8192) {
+        cg_gui_status(app, "Canvas size must be 1..8192");
+        return;
+    }
+    CPLUS_NULLABLE CgDoc *nd = cg_doc_new(w, h, cg_rgba(255, 255, 255, 255));
+    if (nd == nullptr) {
+        cg_gui_status(app, "Out of memory creating canvas");
+        return;
+    }
+    cg_doc_free(app->doc);
+    app->doc = nd;
+    cg_hist_free(&app->hist);
+    cg_hist_init(&app->hist, app->doc, CG_HISTORY_MAX);
+    app->path[0] = 0;
+    app->dirty = 0;
+    app->crop_active = 0;
+    app->composite_dirty = 1;
+    cg_view_fit(app);
+    cg_gui_title(app);
+    char msg[96];
+    snprintf(msg, sizeof(msg), "New %dx%d canvas", w, h);
+    cg_gui_status(app, msg);
+}
+
+static void cg_gui_open_dialog(CgApp *app, int kind) {
+    app->dialog_open = 1;
+    app->dialog_kind = kind;
+    app->dialog_fresh = 1;
+    app->menu_open = -1;
+    app->dialog_input[0] = 0;
+    if (kind == DLG_NEW) {
+        snprintf(app->dialog_title, sizeof(app->dialog_title), "New image  (WxH)");
+        snprintf(app->dialog_input, sizeof(app->dialog_input), "800x600");
+    } else if (kind == DLG_OPEN) {
+        snprintf(app->dialog_title, sizeof(app->dialog_title), "Open image  (path)");
+        snprintf(app->dialog_input, sizeof(app->dialog_input), "%s", "samples/landscape.png");
+    } else if (kind == DLG_SAVE_AS) {
+        snprintf(app->dialog_title, sizeof(app->dialog_title), "Save as  (path)");
+        if (app->path[0] != 0)
+            snprintf(app->dialog_input, sizeof(app->dialog_input), "%s", app->path);
+        else
+            snprintf(app->dialog_input, sizeof(app->dialog_input), "%s", "untitled.png");
+    } else if (kind == DLG_SCALE) {
+        snprintf(app->dialog_title, sizeof(app->dialog_title), "Scale image  (width height)");
+        snprintf(app->dialog_input, sizeof(app->dialog_input), "%d %d", app->doc != nullptr ? app->doc->w : 0, app->doc != nullptr ? app->doc->h : 0);
+    } else if (kind == DLG_ROTATE) {
+        snprintf(app->dialog_title, sizeof(app->dialog_title), "Rotate clockwise  (degrees)");
+        snprintf(app->dialog_input, sizeof(app->dialog_input), "%s", "45");
+    } else if (kind == DLG_BLUR) {
+        snprintf(app->dialog_title, sizeof(app->dialog_title), "Gaussian blur  (sigma)");
+        snprintf(app->dialog_input, sizeof(app->dialog_input), "%s", "2.0");
+    } else if (kind == DLG_LEVELS) {
+        snprintf(app->dialog_title, sizeof(app->dialog_title), "Levels  (black white gamma)");
+        snprintf(app->dialog_input, sizeof(app->dialog_input), "%s", "0 255 1.0");
+    } else if (kind == DLG_THRESHOLD) {
+        snprintf(app->dialog_title, sizeof(app->dialog_title), "Threshold  (level 0-255)");
+        snprintf(app->dialog_input, sizeof(app->dialog_input), "%s", "128");
+    } else if (kind == DLG_BRIGHTNESS) {
+        snprintf(app->dialog_title, sizeof(app->dialog_title), "Brightness  (-1 to 1)");
+        snprintf(app->dialog_input, sizeof(app->dialog_input), "%s", "0.1");
+    } else if (kind == DLG_CONTRAST) {
+        snprintf(app->dialog_title, sizeof(app->dialog_title), "Contrast  (-1 to 1)");
+        snprintf(app->dialog_input, sizeof(app->dialog_input), "%s", "0.2");
+    }
+}
+
+static void cg_gui_apply_crop(CgApp *app) {
+    if (app->doc == nullptr || !app->crop_active)
+        return;
+    double x0 = app->drag_x0 < app->drag_x1 ? app->drag_x0 : app->drag_x1;
+    double y0 = app->drag_y0 < app->drag_y1 ? app->drag_y0 : app->drag_y1;
+    double x1 = app->drag_x0 > app->drag_x1 ? app->drag_x0 : app->drag_x1;
+    double y1 = app->drag_y0 > app->drag_y1 ? app->drag_y0 : app->drag_y1;
+    int ix0 = (int)floor(x0);
+    int iy0 = (int)floor(y0);
+    int ix1 = (int)ceil(x1);
+    int iy1 = (int)ceil(y1);
+    if (ix0 < 0) ix0 = 0;
+    if (iy0 < 0) iy0 = 0;
+    if (ix1 > app->doc->w) ix1 = app->doc->w;
+    if (iy1 > app->doc->h) iy1 = app->doc->h;
+    int cw = ix1 - ix0;
+    int ch = iy1 - iy0;
+    if (cw < 1 || ch < 1) {
+        app->crop_active = 0;
+        cg_gui_status(app, "Crop cancelled (empty rectangle)");
+        return;
+    }
+    if (cg_doc_crop(app->doc, ix0, iy0, cw, ch) != 0) {
+        app->crop_active = 0;
+        cg_gui_status(app, "Crop failed: rectangle outside canvas");
+        return;
+    }
+    cg_hist_commit(&app->hist, app->doc, "Crop");
+    cg_gui_mark(app);
+    app->crop_active = 0;
+    cg_view_fit(app);
+    char msg[80];
+    snprintf(msg, sizeof(msg), "Cropped to %dx%d", cw, ch);
+    cg_gui_status(app, msg);
+}
+
+static void cg_gui_apply_scale(CgApp *app, int nw, int nh) {
+    if (app->doc == nullptr)
+        return;
+    if (nw < 1 || nh < 1 || nw > 32768 || nh > 32768) {
+        cg_gui_status(app, "Scale: dimensions must be 1..32768");
+        return;
+    }
+    cg_doc_resize(app->doc, nw, nh, CG_FILTER_BILINEAR);
+    cg_hist_commit(&app->hist, app->doc, "Scale");
+    cg_gui_mark(app);
+    cg_view_fit(app);
+    char msg[80];
+    snprintf(msg, sizeof(msg), "Scaled to %dx%d", nw, nh);
+    cg_gui_status(app, msg);
+}
+
+static void cg_gui_apply_rotate(CgApp *app, double angle) {
+    if (app->doc == nullptr)
+        return;
+    cg_doc_rotate(app->doc, angle, cg_rgba(0, 0, 0, 0));
+    cg_hist_commit(&app->hist, app->doc, "Rotate");
+    cg_gui_mark(app);
+    cg_view_fit(app);
+    char msg[80];
+    snprintf(msg, sizeof(msg), "Rotated %.0f degrees", angle);
+    cg_gui_status(app, msg);
+}
+
+static void cg_gui_select_all(CgApp *app) {
+    if (app->doc == nullptr)
+        return;
+    cg_doc_sel_all(app->doc);
+    cg_gui_status(app, "Selected all");
+}
+
+static void cg_gui_select_none(CgApp *app) {
+    if (app->doc == nullptr)
+        return;
+    cg_doc_sel_none(app->doc);
+    cg_gui_status(app, "Selection cleared");
+}
+
+static void cg_gui_select_invert(CgApp *app) {
+    if (app->doc == nullptr)
+        return;
+    cg_doc_sel_invert(app->doc);
+    cg_gui_status(app, "Selection inverted");
+}
+
+static void cg_gui_select_rect(CgApp *app, int x, int y, int w, int h) {
+    if (app->doc == nullptr)
+        return;
+    cg_doc_sel_rect(app->doc, x, y, w, h);
+    if (app->doc->sel == nullptr)
+        cg_gui_status(app, "Selection empty");
+    else {
+        char msg[80];
+        snprintf(msg, sizeof(msg), "Selected %dx%d at %d,%d", w, h, x, y);
+        cg_gui_status(app, msg);
+    }
+}
+
+static void cg_gui_clear(CgApp *app) {
+    if (app->doc == nullptr)
+        return;
+    CPLUS_NULLABLE CgLayer *l = cg_doc_active_layer(app->doc);
+    if (l == nullptr)
+        return;
+    int n = cg_clear_area(&l->img, app->doc->sel);
+    if (n > 0) {
+        cg_hist_commit(&app->hist, app->doc, "Clear");
+        cg_gui_mark(app);
+        cg_gui_status(app, "Cleared");
+    }
+}
+
+static void cg_gui_fill(CgApp *app) {
+    if (app->doc == nullptr)
+        return;
+    CPLUS_NULLABLE CgLayer *l = cg_doc_active_layer(app->doc);
+    if (l == nullptr)
+        return;
+    int n = cg_fill_area(&l->img, app->fg, app->doc->sel);
+    if (n > 0) {
+        cg_hist_commit(&app->hist, app->doc, "Fill");
+        cg_gui_mark(app);
+        cg_gui_status(app, "Filled with foreground colour");
+    }
+}
+
+static void cg_gui_undo(CgApp *app) {
+    if (!cg_hist_can_undo(&app->hist)) {
+        cg_gui_status(app, "Nothing to undo");
+        return;
+    }
+    char label[64];
+    snprintf(label, sizeof(label), "Undo: %s", cg_hist_undo_label(&app->hist));
+    CPLUS_NULLABLE CgDoc *d = cg_hist_undo(&app->hist);
+    if (d == nullptr)
+        return;
+    cg_doc_free(app->doc);
+    app->doc = d;
+    app->crop_active = 0;
+    cg_gui_mark(app);
+    cg_gui_status(app, label);
+}
+
+static void cg_gui_redo(CgApp *app) {
+    if (!cg_hist_can_redo(&app->hist)) {
+        cg_gui_status(app, "Nothing to redo");
+        return;
+    }
+    char label[64];
+    snprintf(label, sizeof(label), "Redo: %s", cg_hist_redo_label(&app->hist));
+    CPLUS_NULLABLE CgDoc *d = cg_hist_redo(&app->hist);
+    if (d == nullptr)
+        return;
+    cg_doc_free(app->doc);
+    app->doc = d;
+    app->crop_active = 0;
+    cg_gui_mark(app);
+    cg_gui_status(app, label);
+}
+
+static void cg_gui_crop_to_selection(CgApp *app) {
+    if (app->doc == nullptr || app->doc->sel == nullptr) {
+        cg_gui_status(app, "Crop to Selection needs an active selection");
+        return;
+    }
+    int x0, y0, x1, y1;
+    if (!cg_mask_bbox(app->doc->sel, app->doc->w, app->doc->h, &x0, &y0, &x1, &y1)) {
+        cg_gui_status(app, "Selection is empty");
+        return;
+    }
+    int w = x1 - x0 + 1;
+    int h = y1 - y0 + 1;
+    if (cg_doc_crop(app->doc, x0, y0, w, h) != 0) {
+        cg_gui_status(app, "Crop failed");
+        return;
+    }
+    cg_hist_commit(&app->hist, app->doc, "Crop to Selection");
+    cg_gui_mark(app);
+    cg_view_fit(app);
+    cg_gui_status(app, "Cropped to selection");
+}
+
+static void cg_gui_flip(CgApp *app, int horizontal) {
+    if (app->doc == nullptr)
+        return;
+    cg_doc_flip(app->doc, horizontal);
+    cg_hist_commit(&app->hist, app->doc, horizontal ? "Flip Horizontal" : "Flip Vertical");
+    cg_gui_mark(app);
+    cg_gui_status(app, horizontal ? "Flipped horizontally" : "Flipped vertically");
+}
+
+static void cg_gui_action(CgApp *app, int action) {
+    if (app->doc == nullptr && action != ACT_NEW && action != ACT_OPEN && action != ACT_QUIT) {
+        cg_gui_status(app, "No image open");
+        return;
+    }
+    switch (action) {
+        case ACT_NEW: cg_gui_open_dialog(app, DLG_NEW); break;
+        case ACT_OPEN: cg_gui_open_dialog(app, DLG_OPEN); break;
+        case ACT_SAVE:
+            if (app->path[0] == 0)
+                cg_gui_open_dialog(app, DLG_SAVE_AS);
+            else
+                cg_gui_save(app, app->path);
+            break;
+        case ACT_SAVE_AS: cg_gui_open_dialog(app, DLG_SAVE_AS); break;
+        case ACT_QUIT: app->quit = 1; break;
+        case ACT_UNDO: cg_gui_undo(app); break;
+        case ACT_REDO: cg_gui_redo(app); break;
+        case ACT_CLEAR: cg_gui_clear(app); break;
+        case ACT_FILL: cg_gui_fill(app); break;
+        case ACT_SCALE: cg_gui_open_dialog(app, DLG_SCALE); break;
+        case ACT_CROP_SEL: cg_gui_crop_to_selection(app); break;
+        case ACT_ROT90: cg_gui_apply_rotate(app, 90.0); break;
+        case ACT_ROT270: cg_gui_apply_rotate(app, 270.0); break;
+        case ACT_ROT180: cg_gui_apply_rotate(app, 180.0); break;
+        case ACT_ROT_ANY: cg_gui_open_dialog(app, DLG_ROTATE); break;
+        case ACT_FLIP_H: cg_gui_flip(app, 1); break;
+        case ACT_FLIP_V: cg_gui_flip(app, 0); break;
+        case ACT_BLUR: cg_gui_open_dialog(app, DLG_BLUR); break;
+        case ACT_SHARPEN: cg_gui_fx(app, CG_FX_SHARPEN, 1.0, 0.0, 0.0, "Sharpen"); break;
+        case ACT_LEVELS: cg_gui_open_dialog(app, DLG_LEVELS); break;
+        case ACT_THRESHOLD: cg_gui_open_dialog(app, DLG_THRESHOLD); break;
+        case ACT_GRAYSCALE: cg_gui_fx(app, CG_FX_GRAYSCALE, 0.0, 0.0, 0.0, "Grayscale"); break;
+        case ACT_INVERT: cg_gui_fx(app, CG_FX_INVERT, 0.0, 0.0, 0.0, "Invert"); break;
+        case ACT_BRIGHTNESS: cg_gui_open_dialog(app, DLG_BRIGHTNESS); break;
+        case ACT_CONTRAST: cg_gui_open_dialog(app, DLG_CONTRAST); break;
+        case ACT_SEL_ALL: cg_gui_select_all(app); break;
+        case ACT_SEL_NONE: cg_gui_select_none(app); break;
+        case ACT_SEL_INVERT: cg_gui_select_invert(app); break;
+        case ACT_ZOOM_IN: cg_view_zoom_center(app, 1.25); break;
+        case ACT_ZOOM_OUT: cg_view_zoom_center(app, 0.8); break;
+        case ACT_ZOOM_FIT: cg_view_fit(app); break;
+        case ACT_ZOOM_100: app->zoom = 1.0; cg_view_center(app); break;
+        case ACT_LAYER_ADD: {
+            int at = cg_doc_add_layer(app->doc, nullptr);
+            if (at >= 0) {
+                cg_hist_commit(&app->hist, app->doc, "Add Layer");
+                cg_gui_mark(app);
+                cg_gui_status(app, "Added layer");
+            } else {
+                cg_gui_status(app, "Layer limit reached (32)");
+            }
+            break;
+        }
+        case ACT_LAYER_DUP: {
+            if (cg_doc_duplicate_layer(app->doc) >= 0) {
+                cg_hist_commit(&app->hist, app->doc, "Duplicate Layer");
+                cg_gui_mark(app);
+                cg_gui_status(app, "Duplicated layer");
+            } else {
+                cg_gui_status(app, "Layer limit reached (32)");
+            }
+            break;
+        }
+        case ACT_LAYER_DEL: {
+            if (cg_doc_delete_layer(app->doc) == 0) {
+                cg_hist_commit(&app->hist, app->doc, "Delete Layer");
+                cg_gui_mark(app);
+                cg_gui_status(app, "Deleted layer");
+            } else {
+                cg_gui_status(app, "Cannot delete the only layer");
+            }
+            break;
+        }
+        case ACT_LAYER_UP: {
+            if (cg_doc_move_layer(app->doc, 1) != 0) {
+                cg_hist_commit(&app->hist, app->doc, "Raise Layer");
+                cg_gui_mark(app);
+            }
+            break;
+        }
+        case ACT_LAYER_DOWN: {
+            if (cg_doc_move_layer(app->doc, -1) != 0) {
+                cg_hist_commit(&app->hist, app->doc, "Lower Layer");
+                cg_gui_mark(app);
+            }
+            break;
+        }
+        case ACT_LAYER_MERGE: {
+            if (cg_doc_merge_down(app->doc) == 0) {
+                cg_hist_commit(&app->hist, app->doc, "Merge Down");
+                cg_gui_mark(app);
+                cg_gui_status(app, "Merged layer down");
+            } else {
+                cg_gui_status(app, "No layer below to merge into");
+            }
+            break;
+        }
+        default: break;
+    }
+}
+
+static void cg_gui_dialog_close(CgApp *app) {
+    app->dialog_open = 0;
+    app->dialog_kind = DLG_NONE;
+    app->dialog_input[0] = 0;
+}
+
+static void cg_gui_dialog_submit(CgApp *app) {
+    int kind = app->dialog_kind;
+    char input[256];
+    snprintf(input, sizeof(input), "%s", app->dialog_input);
+    if (kind == DLG_NEW) {
+        const char *x = strchr(input, 'x');
+        if (x == nullptr)
+            x = strchr(input, 'X');
+        if (x == nullptr) {
+            cg_gui_status(app, "New: enter WxH, e.g. 1024x768");
+            return;
+        }
+        int w = 0, h = 0;
+        char a[32];
+        size_t al = (size_t)(x - input);
+        if (al == 0 || al >= sizeof(a)) {
+            cg_gui_status(app, "New: enter WxH, e.g. 1024x768");
+            return;
+        }
+        memcpy(a, input, al);
+        a[al] = 0;
+        if (cg_parse_int(a, &w) != 0 || cg_parse_int(x + 1, &h) != 0 || w <= 0 || h <= 0) {
+            cg_gui_status(app, "New: enter WxH, e.g. 1024x768");
+            return;
+        }
+        cg_gui_dialog_close(app);
+        cg_gui_new_doc(app, w, h);
+    } else if (kind == DLG_OPEN) {
+        if (cg_gui_open(app, input) == 0)
+            cg_gui_dialog_close(app);
+    } else if (kind == DLG_SAVE_AS) {
+        if (input[0] == 0) {
+            cg_gui_status(app, "Save as: enter a path");
+            return;
+        }
+        if (cg_gui_save(app, input) == 0)
+            cg_gui_dialog_close(app);
+    } else if (kind == DLG_SCALE) {
+        int w = 0, h = 0;
+        if (sscanf(input, "%d %d", &w, &h) != 2 || w <= 0 || h <= 0) {
+            cg_gui_status(app, "Scale: enter width and height, e.g. 640 480");
+            return;
+        }
+        cg_gui_dialog_close(app);
+        cg_gui_apply_scale(app, w, h);
+    } else if (kind == DLG_ROTATE) {
+        double angle = 0.0;
+        if (cg_parse_double(input, &angle) != 0) {
+            cg_gui_status(app, "Rotate: enter an angle in degrees");
+            return;
+        }
+        cg_gui_dialog_close(app);
+        cg_gui_apply_rotate(app, angle);
+    } else if (kind == DLG_BLUR) {
+        double sigma = 0.0;
+        if (cg_parse_double(input, &sigma) != 0 || sigma <= 0.0 || sigma > 100.0) {
+            cg_gui_status(app, "Blur: enter a sigma between 0 and 100");
+            return;
+        }
+        cg_gui_dialog_close(app);
+        cg_gui_fx(app, CG_FX_BLUR, sigma, 0.0, 0.0, "Gaussian Blur");
+    } else if (kind == DLG_LEVELS) {
+        double b = 0.0, w = 0.0, g = 0.0;
+        if (sscanf(input, "%lf %lf %lf", &b, &w, &g) != 3 || w <= b || g <= 0.0 || g > 100.0) {
+            cg_gui_status(app, "Levels: enter black white gamma (white > black)");
+            return;
+        }
+        cg_gui_dialog_close(app);
+        cg_gui_fx(app, CG_FX_LEVELS, b, w, g, "Levels");
+    } else if (kind == DLG_THRESHOLD) {
+        double level = 0.0;
+        if (cg_parse_double(input, &level) != 0 || level < 0.0 || level > 255.0) {
+            cg_gui_status(app, "Threshold: enter a level between 0 and 255");
+            return;
+        }
+        cg_gui_dialog_close(app);
+        cg_gui_fx(app, CG_FX_THRESHOLD, level, 0.0, 0.0, "Threshold");
+    } else if (kind == DLG_BRIGHTNESS) {
+        double d = 0.0;
+        if (cg_parse_double(input, &d) != 0 || d < -1.0 || d > 1.0) {
+            cg_gui_status(app, "Brightness: enter a value between -1 and 1");
+            return;
+        }
+        cg_gui_dialog_close(app);
+        cg_gui_fx(app, CG_FX_BRIGHTNESS, d, 0.0, 0.0, "Brightness");
+    } else if (kind == DLG_CONTRAST) {
+        double d = 0.0;
+        if (cg_parse_double(input, &d) != 0 || d < -1.0 || d > 1.0) {
+            cg_gui_status(app, "Contrast: enter a value between -1 and 1");
+            return;
+        }
+        cg_gui_dialog_close(app);
+        cg_gui_fx(app, CG_FX_CONTRAST, d, 0.0, 0.0, "Contrast");
+    }
+}
+
+/* ---------------- canvas interaction ---------------- */
+
+static int cg_doc_point_in(CgApp *app, double px, double py, int *ix, int *iy) {
+    if (app->doc == nullptr)
+        return 0;
+    *ix = (int)floor(px);
+    *iy = (int)floor(py);
+    return *ix >= 0 && *iy >= 0 && *ix < app->doc->w && *iy < app->doc->h;
+}
+
+static int cg_stroke_soft(CgApp *app) {
+    return app->tool == CG_TOOL_BRUSH ? 1 : 0;
+}
+
+static void cg_stroke_apply_dab(CgApp *app, double cx, double cy) {
+    CPLUS_NULLABLE CgLayer *l = cg_doc_active_layer(app->doc);
+    if (l == nullptr)
+        return;
+    cg_stroke_dab(&app->stroke, &l->img, cx, cy, app->brush_size, cg_stroke_soft(app), app->fg, app->tool == CG_TOOL_ERASER ? 1 : 0, app->doc->sel);
+    app->composite_dirty = 1;
+    app->dirty = 1;
+}
+
+static void cg_stroke_apply_segment(CgApp *app, double ax, double ay, double bx, double by) {
+    CPLUS_NULLABLE CgLayer *l = cg_doc_active_layer(app->doc);
+    if (l == nullptr)
+        return;
+    cg_stroke_segment(&app->stroke, &l->img, ax, ay, bx, by, app->brush_size, cg_stroke_soft(app), app->fg, app->tool == CG_TOOL_ERASER ? 1 : 0, app->doc->sel);
+    app->composite_dirty = 1;
+}
+
+/* Moves the active layer pixel content (or the selected lift) by dx, dy. */
+static void cg_move_preview(CgApp *app, int dx, int dy) {
+    CPLUS_NULLABLE CgLayer *l = cg_doc_active_layer(app->doc);
+    if (l == nullptr || !cg_img_valid(&app->move_base))
+        return;
+    int w = l->img.w;
+    int h = l->img.h;
+    if (app->move_sel) {
+        memcpy(l->img.px, app->move_base.px, (size_t)w * (size_t)h * 4u);
+        int lw = app->move_lift.w;
+        int lh = app->move_lift.h;
+        for (int y = 0; y < lh; y++) {
+            for (int x = 0; x < lw; x++) {
+                CgRgba c = cg_get_px(&app->move_lift, x, y);
+                if (c.a == 0)
+                    continue;
+                cg_blend_px(&l->img, app->move_lift_x + x + dx, app->move_lift_y + y + dy, c, (double)c.a / 255.0);
+            }
+        }
+    } else {
+        for (int y = 0; y < h; y++) {
+            for (int x = 0; x < w; x++) {
+                int sx = x - dx;
+                int sy = y - dy;
+                CgRgba c = cg_rgba(0, 0, 0, 0);
+                if (sx >= 0 && sy >= 0 && sx < w && sy < h)
+                    c = cg_get_px(&app->move_base, sx, sy);
+                cg_set_px(&l->img, x, y, c);
+            }
+        }
+    }
+    app->composite_dirty = 1;
+}
+
+static void cg_sel_shift(CgDoc *d, int dx, int dy) {
+    if (d->sel == nullptr)
+        return;
+    size_t n = (size_t)d->w * (size_t)d->h;
+    unsigned char *nm = (unsigned char *)calloc(n, 1u);
+    if (nm == nullptr)
+        return;
+    for (int y = 0; y < d->h; y++) {
+        for (int x = 0; x < d->w; x++) {
+            if (d->sel[(size_t)y * (size_t)d->w + (size_t)x] == 0)
+                continue;
+            int nx = x + dx;
+            int ny = y + dy;
+            if (nx >= 0 && ny >= 0 && nx < d->w && ny < d->h)
+                nm[(size_t)ny * (size_t)d->w + (size_t)nx] = 255;
+        }
+    }
+    free(d->sel);
+    d->sel = nm;
+    cg_doc_sel_drop_if_empty(d);
+}
+
+static void cg_move_begin(CgApp *app, double px, double py) {
+    CPLUS_NULLABLE CgLayer *l = cg_doc_active_layer(app->doc);
+    if (l == nullptr)
+        return;
+    cg_img_free(&app->move_base);
+    cg_img_free(&app->move_lift);
+    app->move_sel = 0;
+    app->move_lift_x = 0;
+    app->move_lift_y = 0;
+    if (app->doc->sel != nullptr) {
+        int x0, y0, x1, y1;
+        if (cg_mask_bbox(app->doc->sel, app->doc->w, app->doc->h, &x0, &y0, &x1, &y1)) {
+            int lw = x1 - x0 + 1;
+            int lh = y1 - y0 + 1;
+            CgImage lift = cg_img_new(lw, lh);
+            CgImage base = cg_img_copy(&l->img);
+            if (cg_img_valid(&lift) && cg_img_valid(&base)) {
+                for (int y = y0; y <= y1; y++) {
+                    for (int x = x0; x <= x1; x++) {
+                        if (app->doc->sel[(size_t)y * (size_t)app->doc->w + (size_t)x] == 0)
+                            continue;
+                        cg_set_px(&lift, x - x0, y - y0, cg_get_px(&base, x, y));
+                        CgRgba clear = cg_rgba(0, 0, 0, 0);
+                        cg_set_px(&base, x, y, clear);
+                    }
+                }
+                app->move_lift = lift;
+                app->move_base = base;
+                app->move_lift_x = x0;
+                app->move_lift_y = y0;
+                app->move_sel = 1;
+            } else {
+                cg_img_free(&lift);
+                cg_img_free(&base);
+            }
+        }
+    }
+    if (!app->move_sel)
+        app->move_base = cg_img_copy(&l->img);
+    app->drag_mode = 6;
+    app->dragging = 1;
+    app->drag_x0 = px;
+    app->drag_y0 = py;
+    app->drag_x1 = px;
+    app->drag_y1 = py;
+}
+
+static void cg_move_finish(CgApp *app) {
+    if (app->drag_mode == 6) {
+        int dx = (int)floor(app->drag_x1 + 0.5) - (int)floor(app->drag_x0 + 0.5);
+        int dy = (int)floor(app->drag_y1 + 0.5) - (int)floor(app->drag_y0 + 0.5);
+        if (dx != 0 || dy != 0) {
+            if (app->move_sel) {
+                cg_sel_shift(app->doc, dx, dy);
+                cg_hist_commit(&app->hist, app->doc, "Move Selection");
+            } else {
+                cg_hist_commit(&app->hist, app->doc, "Move Layer");
+            }
+            cg_gui_mark(app);
+            char msg[80];
+            snprintf(msg, sizeof(msg), "Moved by %d, %d", dx, dy);
+            cg_gui_status(app, msg);
+        }
+    }
+    cg_img_free(&app->move_base);
+    cg_img_free(&app->move_lift);
+    app->move_sel = 0;
+}
+
+static void cg_gui_mouse_down(CgApp *app, double mx, double my, int button) {
+    if (app->dialog_open) {
+        int b = cg_hit_dialog_btn(app, mx, my);
+        if (b == 0)
+            cg_gui_dialog_submit(app);
+        else if (b == 1)
+            cg_gui_dialog_close(app);
+        return;
+    }
+    if (my < GUI_TOPBAR_H) {
+        int mi = cg_hit_menu_title(app, mx, my);
+        if (mi >= 0) {
+            app->menu_open = (app->menu_open == mi) ? -1 : mi;
+            return;
+        }
+        if (app->menu_open >= 0) {
+            int ii = cg_hit_menu_item(app, app->menu_open, mx, my);
+            int mi_open = app->menu_open;
+            app->menu_open = -1;
+            if (ii >= 0) {
+                cg_gui_action(app, k_menus[mi_open].items[ii].action);
+                return;
+            }
+        }
+        app->menu_open = -1;
+        return;
+    }
+    if (app->menu_open >= 0) {
+        int ii = cg_hit_menu_item(app, app->menu_open, mx, my);
+        int mi_open = app->menu_open;
+        app->menu_open = -1;
+        if (ii >= 0)
+            cg_gui_action(app, k_menus[mi_open].items[ii].action);
+        return;
+    }
+    int ti = cg_hit_tool(app, mx, my);
+    if (ti >= 0) {
+        app->tool = ti;
+        app->crop_active = 0;
+        char msg[64];
+        snprintf(msg, sizeof(msg), "Tool: %s", k_tool_names[ti]);
+        cg_gui_status(app, msg);
+        return;
+    }
+    if (mx >= app->win_w - GUI_PANEL_W) {
+        int pal = cg_hit_palette(app, mx, my);
+        if (pal >= 0) {
+            unsigned int v = k_palette[pal];
+            app->fg = cg_rgba((unsigned char)((v >> 16) & 255), (unsigned char)((v >> 8) & 255), (unsigned char)(v & 255), 255);
+            char msg[64];
+            snprintf(msg, sizeof(msg), "Colour #%06x", v);
+            cg_gui_status(app, msg);
+            return;
+        }
+        int sb = cg_hit_size_btn(app, mx, my);
+        if (sb == 0) {
+            app->brush_size = app->brush_size <= 1.0 ? 1.0 : app->brush_size - 1.0;
+            return;
+        }
+        if (sb == 1) {
+            app->brush_size = app->brush_size >= 200.0 ? 200.0 : app->brush_size + 1.0;
+            return;
+        }
+        if (app->doc != nullptr) {
+            int on_eye = 0;
+            int li = cg_hit_layer_row(app, mx, my, &on_eye);
+            if (li >= 0) {
+                if (on_eye) {
+                    app->doc->layers[li].visible = app->doc->layers[li].visible ? 0 : 1;
+                    cg_hist_commit(&app->hist, app->doc, "Toggle Visibility");
+                    cg_gui_mark(app);
+                } else {
+                    app->doc->active = li;
+                }
+                return;
+            }
+        }
+        int lb = cg_hit_layer_btn(app, mx, my);
+        if (lb >= 0) {
+            int acts[6];
+            acts[0] = ACT_LAYER_ADD;
+            acts[1] = ACT_LAYER_DUP;
+            acts[2] = ACT_LAYER_DEL;
+            acts[3] = ACT_LAYER_UP;
+            acts[4] = ACT_LAYER_DOWN;
+            acts[5] = ACT_LAYER_MERGE;
+            cg_gui_action(app, acts[lb]);
+        }
+        return;
+    }
+    if (app->doc == nullptr)
+        return;
+    double px, py;
+    if (!cg_canvas_point(app, mx, my, &px, &py))
+        return;
+    if (button == SDL_BUTTON_MIDDLE || app->space_down != 0) {
+        app->dragging = 1;
+        app->drag_mode = 4;
+        app->pan_mx = mx;
+        app->pan_my = my;
+        app->pan_ox = app->pan_x;
+        app->pan_oy = app->pan_y;
+        return;
+    }
+    if (button != SDL_BUTTON_LEFT)
+        return;
+    if (app->tool == CG_TOOL_BRUSH || app->tool == CG_TOOL_PENCIL || app->tool == CG_TOOL_ERASER) {
+        CPLUS_NULLABLE CgLayer *l = cg_doc_active_layer(app->doc);
+        if (l == nullptr)
+            return;
+        if (cg_stroke_begin(&app->stroke, &l->img) != 0)
+            return;
+        app->dragging = 1;
+        app->drag_mode = 5;
+        app->drag_x0 = floor(px);
+        app->drag_y0 = floor(py);
+        app->drag_x1 = app->drag_x0;
+        app->drag_y1 = app->drag_y0;
+        cg_stroke_apply_dab(app, app->drag_x0, app->drag_y0);
+        return;
+    }
+    if (app->tool == CG_TOOL_FILL) {
+        int ix, iy;
+        if (cg_doc_point_in(app, px, py, &ix, &iy)) {
+            CPLUS_NULLABLE CgLayer *l = cg_doc_active_layer(app->doc);
+            if (l != nullptr) {
+                int n = cg_flood_fill(&l->img, ix, iy, app->fg, 16, app->doc->sel);
+                if (n > 0) {
+                    cg_hist_commit(&app->hist, app->doc, "Fill");
+                    cg_gui_mark(app);
+                    char msg[80];
+                    snprintf(msg, sizeof(msg), "Filled %d pixels", n);
+                    cg_gui_status(app, msg);
+                }
+            }
+        }
+        return;
+    }
+    if (app->tool == CG_TOOL_MOVE) {
+        cg_move_begin(app, px, py);
+        return;
+    }
+    if (app->tool == CG_TOOL_RECT || app->tool == CG_TOOL_CROP) {
+        app->dragging = 1;
+        app->drag_mode = (app->tool == CG_TOOL_RECT) ? 1 : 3;
+        app->drag_x0 = px;
+        app->drag_y0 = py;
+        app->drag_x1 = px;
+        app->drag_y1 = py;
+        app->crop_active = 0;
+        return;
+    }
+    if (app->tool == CG_TOOL_LASSO) {
+        app->dragging = 1;
+        app->drag_mode = 2;
+        app->lasso_n = 0;
+        app->lasso_x[0] = px;
+        app->lasso_y[0] = py;
+        app->lasso_n = 1;
+        app->drag_x0 = px;
+        app->drag_y0 = py;
+        return;
+    }
+}
+
+static void cg_gui_mouse_motion(CgApp *app, double mx, double my, int buttons) {
+    app->mouse_x = mx;
+    app->mouse_y = my;
+    if (!app->dragging) {
+        if ((buttons & SDL_BUTTON_LMASK) != 0 && app->doc != nullptr) {
+            /* button went down outside our hit tests; ignore */
+        }
+        return;
+    }
+    if (app->drag_mode == 4) {
+        app->pan_x = app->pan_ox + (mx - app->pan_mx);
+        app->pan_y = app->pan_oy + (my - app->pan_my);
+        return;
+    }
+    if (app->doc == nullptr)
+        return;
+    double px = (mx - app->pan_x) / app->zoom;
+    double py = (my - app->pan_y) / app->zoom;
+    if (app->drag_mode == 5) {
+        double cx = floor(px);
+        double cy = floor(py);
+        if (cx != app->drag_x1 || cy != app->drag_y1) {
+            cg_stroke_apply_segment(app, app->drag_x1, app->drag_y1, cx, cy);
+            app->drag_x1 = cx;
+            app->drag_y1 = cy;
+        }
+        return;
+    }
+    if (app->drag_mode == 6) {
+        app->drag_x1 = px;
+        app->drag_y1 = py;
+        int dx = (int)floor(app->drag_x1 + 0.5) - (int)floor(app->drag_x0 + 0.5);
+        int dy = (int)floor(app->drag_y1 + 0.5) - (int)floor(app->drag_y0 + 0.5);
+        cg_move_preview(app, dx, dy);
+        return;
+    }
+    if (app->drag_mode == 2) {
+        if (app->lasso_n >= 4096)
+            return;
+        double lx = app->lasso_x[app->lasso_n - 1];
+        double ly = app->lasso_y[app->lasso_n - 1];
+        double d = hypot(px - lx, py - ly);
+        if (d >= 1.0) {
+            app->lasso_x[app->lasso_n] = px;
+            app->lasso_y[app->lasso_n] = py;
+            app->lasso_n++;
+        }
+        return;
+    }
+    app->drag_x1 = px;
+    app->drag_y1 = py;
+}
+
+static void cg_gui_mouse_up(CgApp *app, double mx, double my, int button) {
+    app->mouse_x = mx;
+    app->mouse_y = my;
+    if (!app->dragging)
+        return;
+    if (app->drag_mode == 4) {
+        app->dragging = 0;
+        app->drag_mode = 0;
+        return;
+    }
+    if (app->doc == nullptr) {
+        app->dragging = 0;
+        app->drag_mode = 0;
+        return;
+    }
+    if (app->drag_mode == 5) {
+        cg_stroke_free(&app->stroke);
+        app->dragging = 0;
+        app->drag_mode = 0;
+        const char *label = "Brush";
+        if (app->tool == CG_TOOL_PENCIL)
+            label = "Pencil";
+        else if (app->tool == CG_TOOL_ERASER)
+            label = "Eraser";
+        cg_hist_commit(&app->hist, app->doc, label);
+        cg_gui_mark(app);
+        return;
+    }
+    if (app->drag_mode == 6) {
+        cg_move_finish(app);
+        app->dragging = 0;
+        app->drag_mode = 0;
+        return;
+    }
+    double px = (mx - app->pan_x) / app->zoom;
+    double py = (my - app->pan_y) / app->zoom;
+    if (app->drag_mode == 2) {
+        if (app->lasso_n >= 1 && app->lasso_n < 4096) {
+            app->lasso_x[app->lasso_n] = px;
+            app->lasso_y[app->lasso_n] = py;
+            app->lasso_n++;
+        }
+        if (app->lasso_n >= 3) {
+            cg_doc_sel_lasso(app->doc, app->lasso_x, app->lasso_y, app->lasso_n);
+            if (app->doc->sel != nullptr)
+                cg_gui_status(app, "Lasso selection created");
+            else
+                cg_gui_status(app, "Lasso selection empty");
+        }
+        app->dragging = 0;
+        app->drag_mode = 0;
+        return;
+    }
+    app->drag_x1 = px;
+    app->drag_y1 = py;
+    if (app->drag_mode == 1) {
+        double x0 = app->drag_x0 < app->drag_x1 ? app->drag_x0 : app->drag_x1;
+        double y0 = app->drag_y0 < app->drag_y1 ? app->drag_y0 : app->drag_y1;
+        double x1 = app->drag_x0 > app->drag_x1 ? app->drag_x0 : app->drag_x1;
+        double y1 = app->drag_y0 > app->drag_y1 ? app->drag_y0 : app->drag_y1;
+        int ix0 = (int)floor(x0);
+        int iy0 = (int)floor(y0);
+        int ix1 = (int)ceil(x1);
+        int iy1 = (int)ceil(y1);
+        if (ix0 < 0) ix0 = 0;
+        if (iy0 < 0) iy0 = 0;
+        if (ix1 > app->doc->w) ix1 = app->doc->w;
+        if (iy1 > app->doc->h) iy1 = app->doc->h;
+        if (ix1 - ix0 >= 1 && iy1 - iy0 >= 1)
+            cg_gui_select_rect(app, ix0, iy0, ix1 - ix0, iy1 - iy0);
+        else
+            cg_gui_status(app, "Selection too small");
+    } else if (app->drag_mode == 3) {
+        double x0 = app->drag_x0 < app->drag_x1 ? app->drag_x0 : app->drag_x1;
+        double y0 = app->drag_y0 < app->drag_y1 ? app->drag_y0 : app->drag_y1;
+        double x1 = app->drag_x0 > app->drag_x1 ? app->drag_x0 : app->drag_x1;
+        double y1 = app->drag_y0 > app->drag_y1 ? app->drag_y0 : app->drag_y1;
+        if (x1 - x0 >= 2.0 && y1 - y0 >= 2.0) {
+            app->crop_active = 1;
+            cg_gui_status(app, "Crop: press Enter to apply, Esc to cancel");
+        } else {
+            app->crop_active = 0;
+        }
+    }
+    app->dragging = 0;
+    app->drag_mode = 0;
+}
+
+static void cg_gui_wheel(CgApp *app, double mx, double my, double dy) {
+    if (app->doc == nullptr || app->dialog_open)
+        return;
+    int vx, vy, vw, vh;
+    cg_gui_viewport(app, &vx, &vy, &vw, &vh);
+    if (mx < vx || my < vy || mx >= vx + vw || my >= vy + vh)
+        return;
+    double factor = dy > 0 ? 1.15 : (1.0 / 1.15);
+    cg_view_zoom_at(app, mx, my, factor);
+}
+
+static void cg_gui_text_input(CgApp *app, const char *text) {
+    if (!app->dialog_open || text == nullptr)
+        return;
+    if (app->dialog_fresh != 0) {
+        app->dialog_input[0] = 0;
+        app->dialog_fresh = 0;
+    }
+    size_t len = strlen(app->dialog_input);
+    size_t tlen = strlen(text);
+    if (len + tlen >= sizeof(app->dialog_input) - 1)
+        return;
+    memcpy(app->dialog_input + len, text, tlen);
+    app->dialog_input[len + tlen] = 0;
+}
+
+static void cg_gui_key(CgApp *app, int scancode, int mod, int down) {
+    if (!down) {
+        if (scancode == SDL_SCANCODE_SPACE)
+            app->space_down = 0;
+        return;
+    }
+    if (app->dialog_open) {
+        if (scancode == SDL_SCANCODE_RETURN || scancode == SDL_SCANCODE_KP_ENTER) {
+            cg_gui_dialog_submit(app);
+        } else if (scancode == SDL_SCANCODE_ESCAPE) {
+            cg_gui_dialog_close(app);
+        } else if (scancode == SDL_SCANCODE_BACKSPACE) {
+            if (app->dialog_fresh != 0) {
+                app->dialog_input[0] = 0;
+                app->dialog_fresh = 0;
+            } else {
+                size_t len = strlen(app->dialog_input);
+                if (len > 0)
+                    app->dialog_input[len - 1] = 0;
+            }
+        }
+        return;
+    }
+    int ctrl = (mod & SDL_KMOD_CTRL) != 0;
+    int shift = (mod & SDL_KMOD_SHIFT) != 0;
+    if (app->menu_open >= 0 && scancode == SDL_SCANCODE_ESCAPE) {
+        app->menu_open = -1;
+        return;
+    }
+    if (ctrl) {
+        if (scancode == SDL_SCANCODE_Z) {
+            if (shift)
+                cg_gui_redo(app);
+            else
+                cg_gui_undo(app);
+        } else if (scancode == SDL_SCANCODE_Y) {
+            cg_gui_redo(app);
+        } else if (scancode == SDL_SCANCODE_S) {
+            if (shift)
+                cg_gui_open_dialog(app, DLG_SAVE_AS);
+            else
+                cg_gui_action(app, ACT_SAVE);
+        } else if (scancode == SDL_SCANCODE_O) {
+            cg_gui_open_dialog(app, DLG_OPEN);
+        } else if (scancode == SDL_SCANCODE_N) {
+            cg_gui_open_dialog(app, DLG_NEW);
+        } else if (scancode == SDL_SCANCODE_Q) {
+            app->quit = 1;
+        } else if (scancode == SDL_SCANCODE_A) {
+            cg_gui_select_all(app);
+        } else if (scancode == SDL_SCANCODE_D) {
+            cg_gui_select_none(app);
+        } else if (scancode == SDL_SCANCODE_I) {
+            cg_gui_select_invert(app);
+        } else if (scancode == SDL_SCANCODE_0) {
+            cg_view_fit(app);
+        } else if (scancode == SDL_SCANCODE_1) {
+            app->zoom = 1.0;
+            cg_view_center(app);
+        } else if (scancode == SDL_SCANCODE_EQUALS || scancode == SDL_SCANCODE_KP_PLUS) {
+            cg_view_zoom_center(app, 1.25);
+        } else if (scancode == SDL_SCANCODE_MINUS || scancode == SDL_SCANCODE_KP_MINUS) {
+            cg_view_zoom_center(app, 0.8);
+        }
+        return;
+    }
+    if (scancode == SDL_SCANCODE_V) app->tool = CG_TOOL_MOVE;
+    else if (scancode == SDL_SCANCODE_R) app->tool = CG_TOOL_RECT;
+    else if (scancode == SDL_SCANCODE_L) app->tool = CG_TOOL_LASSO;
+    else if (scancode == SDL_SCANCODE_B) app->tool = CG_TOOL_BRUSH;
+    else if (scancode == SDL_SCANCODE_N) app->tool = CG_TOOL_PENCIL;
+    else if (scancode == SDL_SCANCODE_E) app->tool = CG_TOOL_ERASER;
+    else if (scancode == SDL_SCANCODE_G) app->tool = CG_TOOL_FILL;
+    else if (scancode == SDL_SCANCODE_C) app->tool = CG_TOOL_CROP;
+    else if (scancode == SDL_SCANCODE_LEFTBRACKET) {
+        if (app->brush_size > 1.0)
+            app->brush_size -= 1.0;
+    } else if (scancode == SDL_SCANCODE_RIGHTBRACKET) {
+        if (app->brush_size < 200.0)
+            app->brush_size += 1.0;
+    } else if (scancode == SDL_SCANCODE_DELETE || scancode == SDL_SCANCODE_BACKSPACE) {
+        if (shift)
+            cg_gui_fill(app);
+        else
+            cg_gui_clear(app);
+    } else if (scancode == SDL_SCANCODE_SPACE) {
+        app->space_down = 1;
+    } else if (scancode == SDL_SCANCODE_ESCAPE) {
+        if (app->crop_active) {
+            app->crop_active = 0;
+            cg_gui_status(app, "Crop cancelled");
+        } else if (app->dragging) {
+            app->dragging = 0;
+            app->drag_mode = 0;
+        } else if (app->doc != nullptr && app->doc->sel != nullptr) {
+            cg_gui_select_none(app);
+        }
+    } else if (scancode == SDL_SCANCODE_RETURN || scancode == SDL_SCANCODE_KP_ENTER) {
+        if (app->crop_active)
+            cg_gui_apply_crop(app);
+    }
+}
+
+/* ---------------- rendering ---------------- */
+
+static void cg_gui_sync_texture(CgApp *app) {
+    if (app->doc == nullptr)
+        return;
+    if (!app->composite_dirty && app->canvas_tex != nullptr)
+        return;
+    cg_img_free(&app->composite);
+    cg_doc_render(app->doc, &app->composite);
+    if (!cg_img_valid(&app->composite))
+        return;
+    if (app->canvas_tex == nullptr || app->canvas_tex_w != app->composite.w || app->canvas_tex_h != app->composite.h) {
+        if (app->canvas_tex != nullptr)
+            SDL_DestroyTexture(app->canvas_tex);
+        app->canvas_tex = SDL_CreateTexture(app->ren, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STREAMING, app->composite.w, app->composite.h);
+        app->canvas_tex_w = app->composite.w;
+        app->canvas_tex_h = app->composite.h;
+    }
+    if (app->canvas_tex != nullptr) {
+        SDL_UpdateTexture(app->canvas_tex, nullptr, app->composite.px, app->composite.w * 4);
+        SDL_SetTextureScaleMode(app->canvas_tex, app->zoom >= 2.0 ? SDL_SCALEMODE_NEAREST : SDL_SCALEMODE_LINEAR);
+    }
+    app->composite_dirty = 0;
+}
+
+static void cg_gui_draw_tool_icon(CgApp *app, int tool, double bx, double by, int active) {
+    unsigned char r = active ? 250 : 206;
+    unsigned char g = active ? 250 : 212;
+    unsigned char b = active ? 250 : 224;
+    double cx = bx + 22;
+    double cy = by + 17;
+    if (tool == CG_TOOL_MOVE) {
+        cg_gui_line(app, cx - 9, cy, cx + 9, cy, r, g, b, 255);
+        cg_gui_line(app, cx, cy - 9, cx, cy + 9, r, g, b, 255);
+        cg_gui_line(app, cx - 9, cy, cx - 5, cy - 4, r, g, b, 255);
+        cg_gui_line(app, cx - 9, cy, cx - 5, cy + 4, r, g, b, 255);
+        cg_gui_line(app, cx + 9, cy, cx + 5, cy - 4, r, g, b, 255);
+        cg_gui_line(app, cx + 9, cy, cx + 5, cy + 4, r, g, b, 255);
+    } else if (tool == CG_TOOL_RECT) {
+        cg_gui_frame(app, cx - 10, cy - 8, 20, 16, r, g, b, 255);
+        cg_gui_line(app, cx - 10, cy - 8, cx - 6, cy - 8, r, g, b, 255);
+    } else if (tool == CG_TOOL_LASSO) {
+        cg_gui_line(app, cx - 9, cy - 2, cx - 4, cy - 8, r, g, b, 255);
+        cg_gui_line(app, cx - 4, cy - 8, cx + 5, cy - 8, r, g, b, 255);
+        cg_gui_line(app, cx + 5, cy - 8, cx + 10, cy - 1, r, g, b, 255);
+        cg_gui_line(app, cx + 10, cy - 1, cx + 2, cy + 7, r, g, b, 255);
+        cg_gui_line(app, cx + 2, cy + 7, cx - 8, cy + 5, r, g, b, 255);
+        cg_gui_line(app, cx - 8, cy + 5, cx - 6, cy + 9, r, g, b, 255);
+    } else if (tool == CG_TOOL_BRUSH) {
+        cg_gui_line(app, cx - 8, cy + 8, cx + 7, cy - 7, r, g, b, 255);
+        cg_gui_line(app, cx - 7, cy + 8, cx + 8, cy - 7, r, g, b, 255);
+        cg_gui_line(app, cx - 9, cy + 8, cx - 7, cy + 5, r, g, b, 255);
+    } else if (tool == CG_TOOL_PENCIL) {
+        cg_gui_line(app, cx - 8, cy + 8, cx + 8, cy - 8, r, g, b, 255);
+        cg_gui_line(app, cx - 9, cy + 9, cx - 6, cy + 6, r, g, b, 255);
+    } else if (tool == CG_TOOL_ERASER) {
+        cg_gui_rect(app, cx - 9, cy - 4, 16, 10, r, g, b, 120);
+        cg_gui_frame(app, cx - 9, cy - 4, 16, 10, r, g, b, 255);
+        cg_gui_line(app, cx - 5, cy + 6, cx + 8, cy + 6, r, g, b, 255);
+    } else if (tool == CG_TOOL_FILL) {
+        cg_gui_line(app, cx - 9, cy - 2, cx - 2, cy - 8, r, g, b, 255);
+        cg_gui_line(app, cx - 2, cy - 8, cx + 6, cy - 1, r, g, b, 255);
+        cg_gui_line(app, cx + 6, cy - 1, cx - 1, cy + 6, r, g, b, 255);
+        cg_gui_line(app, cx - 1, cy + 6, cx - 9, cy - 2, r, g, b, 255);
+        cg_gui_rect(app, cx + 7, cy + 1, 3, 4, r, g, b, 255);
+    } else if (tool == CG_TOOL_CROP) {
+        cg_gui_line(app, cx - 8, cy - 10, cx - 8, cy + 6, r, g, b, 255);
+        cg_gui_line(app, cx - 8, cy + 6, cx + 8, cy + 6, r, g, b, 255);
+        cg_gui_line(app, cx - 10, cy - 6, cx + 6, cy - 6, r, g, b, 255);
+        cg_gui_line(app, cx + 6, cy - 6, cx + 6, cy + 10, r, g, b, 255);
+    }
+}
+
+static void cg_gui_render(CgApp *app) {
+    SDL_GetWindowSize(app->win, &app->win_w, &app->win_h);
+    if (app->win_w < 640) app->win_w = 640;
+    if (app->win_h < 480) app->win_h = 480;
+    SDL_SetRenderDrawColor(app->ren, 30, 32, 39, 255);
+    SDL_RenderClear(app->ren);
+
+    int vx, vy, vw, vh;
+    cg_gui_viewport(app, &vx, &vy, &vw, &vh);
+
+    /* ---- canvas ---- */
+    SDL_Rect clip;
+    clip.x = vx;
+    clip.y = vy;
+    clip.w = vw;
+    clip.h = vh;
+    SDL_SetRenderClipRect(app->ren, &clip);
+    cg_gui_rect(app, vx, vy, vw, vh, 34, 36, 44, 255);
+    if (app->doc != nullptr) {
+        cg_gui_sync_texture(app);
+        SDL_FRect dst;
+        dst.x = (float)app->pan_x;
+        dst.y = (float)app->pan_y;
+        dst.w = (float)((double)app->doc->w * app->zoom);
+        dst.h = (float)((double)app->doc->h * app->zoom);
+        if (app->checker_tex != nullptr)
+            SDL_RenderTextureTiled(app->ren, app->checker_tex, nullptr, 1.0f, &dst);
+        if (app->canvas_tex != nullptr)
+            SDL_RenderTexture(app->ren, app->canvas_tex, nullptr, &dst);
+        cg_gui_frame(app, dst.x, dst.y, dst.w, dst.h, 10, 11, 14, 255);
+
+        /* selection outline */
+        if (app->doc->sel != nullptr) {
+            const unsigned char *m = app->doc->sel;
+            int w = app->doc->w;
+            int h = app->doc->h;
+            double z = app->zoom;
+            for (int y = 0; y < h; y++) {
+                for (int x = 0; x < w; x++) {
+                    if (m[(size_t)y * (size_t)w + (size_t)x] == 0)
+                        continue;
+                    int dash = ((x + y) / 4) % 2;
+                    unsigned char c = dash != 0 ? 20 : 250;
+                    double sx0 = app->pan_x + (double)x * z;
+                    double sy0 = app->pan_y + (double)y * z;
+                    if (y == 0 || m[(size_t)(y - 1) * (size_t)w + (size_t)x] == 0)
+                        cg_gui_line(app, sx0, sy0, sx0 + z, sy0, c, c, c, 255);
+                    if (x == 0 || m[(size_t)y * (size_t)w + (size_t)(x - 1)] == 0)
+                        cg_gui_line(app, sx0, sy0, sx0, sy0 + z, c, c, c, 255);
+                    if (x == w - 1 || m[(size_t)y * (size_t)w + (size_t)(x + 1)] == 0)
+                        cg_gui_line(app, sx0 + z, sy0, sx0 + z, sy0 + z, c, c, c, 255);
+                    if (y == h - 1 || m[(size_t)(y + 1) * (size_t)w + (size_t)x] == 0)
+                        cg_gui_line(app, sx0, sy0 + z, sx0 + z, sy0 + z, c, c, c, 255);
+                }
+            }
+        }
+        /* live drag overlays */
+        if (app->dragging && app->drag_mode == 1) {
+            double x0 = app->pan_x + (app->drag_x0 < app->drag_x1 ? app->drag_x0 : app->drag_x1) * app->zoom;
+            double y0 = app->pan_y + (app->drag_y0 < app->drag_y1 ? app->drag_y0 : app->drag_y1) * app->zoom;
+            double x1 = app->pan_x + (app->drag_x0 > app->drag_x1 ? app->drag_x0 : app->drag_x1) * app->zoom;
+            double y1 = app->pan_y + (app->drag_y0 > app->drag_y1 ? app->drag_y0 : app->drag_y1) * app->zoom;
+            cg_gui_frame(app, x0, y0, x1 - x0, y1 - y0, 255, 255, 255, 255);
+        }
+        if (app->dragging && app->drag_mode == 2) {
+            for (int i = 1; i < app->lasso_n; i++) {
+                cg_gui_line(app, app->pan_x + app->lasso_x[i - 1] * app->zoom, app->pan_y + app->lasso_y[i - 1] * app->zoom,
+                            app->pan_x + app->lasso_x[i] * app->zoom, app->pan_y + app->lasso_y[i] * app->zoom, 255, 255, 255, 255);
+            }
+        }
+        if (app->crop_active || (app->dragging && app->drag_mode == 3)) {
+            double x0 = app->pan_x + (app->drag_x0 < app->drag_x1 ? app->drag_x0 : app->drag_x1) * app->zoom;
+            double y0 = app->pan_y + (app->drag_y0 < app->drag_y1 ? app->drag_y0 : app->drag_y1) * app->zoom;
+            double x1 = app->pan_x + (app->drag_x0 > app->drag_x1 ? app->drag_x0 : app->drag_x1) * app->zoom;
+            double y1 = app->pan_y + (app->drag_y0 > app->drag_y1 ? app->drag_y0 : app->drag_y1) * app->zoom;
+            cg_gui_frame(app, x0 - 1, y0 - 1, x1 - x0 + 2, y1 - y0 + 2, 12, 12, 12, 255);
+            cg_gui_frame(app, x0, y0, x1 - x0, y1 - y0, 255, 214, 64, 255);
+            cg_gui_frame(app, x0 + 1, y0 + 1, x1 - x0 - 2, y1 - y0 - 2, 255, 214, 64, 255);
+        }
+        if ((app->tool == CG_TOOL_BRUSH || app->tool == CG_TOOL_PENCIL || app->tool == CG_TOOL_ERASER) && !app->dragging) {
+            double ix, iy;
+            if (cg_canvas_point(app, app->mouse_x, app->mouse_y, &ix, &iy)) {
+                double r = app->brush_size * app->zoom / 2.0;
+                double cx = app->pan_x + ix * app->zoom;
+                double cy = app->pan_y + iy * app->zoom;
+                if (r >= 1.5) {
+                    double prev_x = cx + r;
+                    double prev_y = cy;
+                    for (int k = 1; k <= 24; k++) {
+                        double a = 6.283185307179586 * (double)k / 24.0;
+                        double nx = cx + cos(a) * r;
+                        double ny = cy + sin(a) * r;
+                        cg_gui_line(app, prev_x, prev_y, nx, ny, 250, 250, 250, 200);
+                        prev_x = nx;
+                        prev_y = ny;
+                    }
+                }
+            }
+        }
+    } else {
+        const char *msg = "cgimp - no image open.  File > Open... (Ctrl+O) or File > New... (Ctrl+N)";
+        double tw = (double)cg_font_width(&app->font, msg);
+        cg_font_draw(app, (double)vx + ((double)vw - tw) / 2.0, (double)vy + (double)vh / 2.0 - 8.0, msg, 170, 176, 190);
+    }
+    SDL_SetRenderClipRect(app->ren, nullptr);
+
+    /* ---- top bar ---- */
+    cg_gui_rect(app, 0, 0, app->win_w, GUI_TOPBAR_H, 24, 26, 33, 255);
+    cg_gui_line(app, 0, GUI_TOPBAR_H - 0.5, app->win_w, GUI_TOPBAR_H - 0.5, 48, 52, 64, 255);
+    cg_font_draw(app, 12, 9, "cgimp", 255, 214, 64);
+    for (int i = 0; i < GUI_MENU_COUNT; i++) {
+        int x, y, w, h;
+        cg_gui_menu_title_rect(app, i, &x, &y, &w, &h);
+        if (app->menu_open == i)
+            cg_gui_rect(app, x, y, w, h, 52, 56, 70, 255);
+        cg_font_draw(app, x + 10, 9, k_menus[i].title, 226, 230, 238);
+    }
+    if (app->doc != nullptr) {
+        char info[160];
+        snprintf(info, sizeof(info), "%dx%d  %.0f%%%s", app->doc->w, app->doc->h, app->zoom * 100.0, app->dirty != 0 ? "  *" : "");
+        cg_font_draw_right(app, (double)(app->win_w - GUI_PANEL_W - 14), 9, info, 150, 158, 175);
+    }
+
+    /* ---- tool strip ---- */
+    cg_gui_rect(app, 0, GUI_TOPBAR_H, GUI_TOOLBAR_W, app->win_h - GUI_TOPBAR_H - GUI_STATUS_H, 28, 30, 38, 255);
+    cg_gui_line(app, GUI_TOOLBAR_W - 0.5, GUI_TOPBAR_H, GUI_TOOLBAR_W - 0.5, app->win_h - GUI_STATUS_H, 48, 52, 64, 255);
+    for (int i = 0; i < GUI_TOOL_COUNT; i++) {
+        int x, y, w, h;
+        cg_gui_tool_rect(app, i, &x, &y, &w, &h);
+        int active = app->tool == i;
+        if (active)
+            cg_gui_rect(app, x, y, w, h, 56, 92, 168, 255);
+        else {
+            cg_gui_rect(app, x, y, w, h, 36, 39, 50, 255);
+            cg_gui_frame(app, x, y, w, h, 48, 52, 64, 255);
+        }
+        cg_gui_draw_tool_icon(app, i, x, y, active);
+        cg_font_draw(app, x + 15, y + 26, k_tool_keys[i], active ? 255 : 150, active ? 255 : 158, active ? 255 : 176);
+    }
+
+    /* ---- right panel ---- */
+    int px;
+    cg_gui_panel_x(app, &px);
+    cg_gui_rect(app, px, GUI_TOPBAR_H, GUI_PANEL_W, app->win_h - GUI_TOPBAR_H - GUI_STATUS_H, 26, 28, 36, 255);
+    cg_gui_line(app, px + 0.5, GUI_TOPBAR_H, px + 0.5, app->win_h - GUI_STATUS_H, 48, 52, 64, 255);
+    cg_font_draw(app, px + 14, GUI_TOPBAR_H + 12, "COLOUR", 138, 148, 170);
+    for (int i = 0; i < 16; i++) {
+        int x, y, w, h;
+        cg_gui_swatch_rect(app, i, &x, &y, &w, &h);
+        unsigned int v = k_palette[i];
+        cg_gui_rect(app, x, y, w, h, (unsigned char)((v >> 16) & 255), (unsigned char)((v >> 8) & 255), (unsigned char)(v & 255), 255);
+        int sel = app->fg.r == (unsigned char)((v >> 16) & 255) && app->fg.g == (unsigned char)((v >> 8) & 255) && app->fg.b == (unsigned char)(v & 255);
+        if (sel)
+            cg_gui_frame(app, x - 2, y - 2, w + 4, h + 4, 255, 214, 64, 255);
+        else
+            cg_gui_frame(app, x, y, w, h, 70, 74, 90, 255);
+    }
+    cg_gui_rect(app, px + 14, GUI_TOPBAR_H + 102, 34, 34, app->fg.r, app->fg.g, app->fg.b, 255);
+    cg_gui_frame(app, px + 13, GUI_TOPBAR_H + 101, 36, 36, 220, 224, 232, 255);
+    char hex[32];
+    cg_format_color(app->fg, hex, sizeof(hex));
+    cg_font_draw(app, px + 58, GUI_TOPBAR_H + 104, "Foreground", 196, 202, 214);
+    cg_font_draw(app, px + 58, GUI_TOPBAR_H + 119, hex, 255, 255, 255);
+
+    cg_font_draw(app, px + 14, GUI_TOPBAR_H + 160, "Size", 138, 148, 170);
+    for (int i = 0; i < 2; i++) {
+        int x, y, w, h;
+        cg_gui_size_btn_rect(app, i, &x, &y, &w, &h);
+        cg_gui_rect(app, x, y, w, h, 48, 52, 68, 255);
+        cg_gui_frame(app, x, y, w, h, 72, 78, 96, 255);
+        cg_font_draw(app, x + 8, y + 3, i == 0 ? "-" : "+", 232, 236, 244);
+    }
+    char szbuf[24];
+    snprintf(szbuf, sizeof(szbuf), "%.0f", app->brush_size);
+    cg_font_draw(app, px + 134, GUI_TOPBAR_H + 163, szbuf, 255, 255, 255);
+
+    cg_gui_line(app, px + 12, GUI_TOPBAR_H + 190.5, px + GUI_PANEL_W - 12, GUI_TOPBAR_H + 190.5, 48, 52, 64, 255);
+    cg_font_draw(app, px + 14, GUI_TOPBAR_H + 200, "LAYERS", 138, 148, 170);
+
+    if (app->doc != nullptr) {
+        int y0 = cg_gui_layer_row_y(app);
+        int rows = cg_gui_layer_rows_visible(app);
+        int n = app->doc->n;
+        int shown = n < rows ? n : rows;
+        for (int r = 0; r < shown; r++) {
+            int li = n - 1 - r;
+            int ry = y0 + r * 26;
+            CgLayer *l = &app->doc->layers[li];
+            if (li == app->doc->active)
+                cg_gui_rect(app, px + 8, ry, GUI_PANEL_W - 16, 24, 52, 92, 168, 255);
+            else
+                cg_gui_rect(app, px + 8, ry, GUI_PANEL_W - 16, 24, 34, 37, 48, 255);
+            /* eye box */
+            cg_gui_frame(app, px + 13, ry + 4, 15, 15, l->visible ? 170 : 80, l->visible ? 200 : 86, l->visible ? 240 : 100, 255);
+            if (l->visible)
+                cg_gui_rect(app, px + 17, ry + 8, 7, 7, 250, 214, 64, 255);
+            cg_font_draw(app, px + 36, ry + 4, l->name, l->visible ? 226 : 120, l->visible ? 230 : 124, l->visible ? 238 : 138);
+            char op[16];
+            snprintf(op, sizeof(op), "%d%%", (int)(l->opacity * 100.0 + 0.5));
+            cg_font_draw_right(app, (double)(px + GUI_PANEL_W - 16), ry + 4, op, 140, 148, 166);
+        }
+    }
+    int lb_y = app->win_h - GUI_STATUS_H - 34;
+    const char *lb_labels[6] = {"+", "Dup", "Del", "Up", "Dn", "Mrg"};
+    for (int i = 0; i < 6; i++) {
+        int x, y, w, h;
+        cg_gui_layer_btn_rect(app, i, &x, &y, &w, &h);
+        cg_gui_rect(app, x, y, w, h, 44, 48, 62, 255);
+        cg_gui_frame(app, x, y, w, h, 68, 74, 92, 255);
+        int tw = cg_font_width(&app->font, lb_labels[i]);
+        cg_font_draw(app, x + (w - tw) / 2, y + 5, lb_labels[i], 224, 228, 238);
+    }
+
+    /* ---- status bar ---- */
+    int sy = app->win_h - GUI_STATUS_H;
+    cg_gui_rect(app, 0, sy, app->win_w, GUI_STATUS_H, 20, 22, 28, 255);
+    cg_gui_line(app, 0, sy + 0.5, app->win_w, sy + 0.5, 48, 52, 64, 255);
+    if (app->status[0] != 0 && (double)SDL_GetTicks() < app->status_until) {
+        cg_font_draw(app, 12, sy + 4, app->status, 255, 214, 64);
+    } else {
+        char left[128];
+        snprintf(left, sizeof(left), "Tool: %s   size %.0f", k_tool_names[app->tool], app->brush_size);
+        cg_font_draw(app, 12, sy + 4, left, 170, 178, 196);
+    }
+    if (app->doc != nullptr) {
+        double ix, iy;
+        char right[160];
+        if (cg_canvas_point(app, app->mouse_x, app->mouse_y, &ix, &iy))
+            snprintf(right, sizeof(right), "x=%d  y=%d   %.0f%%", (int)floor(ix), (int)floor(iy), app->zoom * 100.0);
+        else
+            snprintf(right, sizeof(right), "%.0f%%", app->zoom * 100.0);
+        cg_font_draw_right(app, (double)(app->win_w - 14), sy + 4, right, 170, 178, 196);
+        if (app->doc->sel != nullptr) {
+            char selbuf[48];
+            snprintf(selbuf, sizeof(selbuf), "selection %.0f%%", cg_doc_sel_coverage(app->doc) * 100.0);
+            cg_font_draw(app, 300, sy + 4, selbuf, 150, 190, 240);
+        }
+    }
+
+    /* ---- open menu dropdown ---- */
+    if (app->menu_open >= 0 && app->menu_open < GUI_MENU_COUNT) {
+        const CgMenuDef *m = &k_menus[app->menu_open];
+        int mw = cg_menu_drop_width(app, app->menu_open);
+        int tx, ty, tw, th;
+        cg_gui_menu_title_rect(app, app->menu_open, &tx, &ty, &tw, &th);
+        cg_gui_rect(app, tx + 2, GUI_TOPBAR_H + 2, mw, m->n * GUI_MENU_ITEM_H + 4, 12, 13, 17, 150);
+        cg_gui_rect(app, tx, GUI_TOPBAR_H, mw, m->n * GUI_MENU_ITEM_H + 4, 38, 41, 54, 255);
+        cg_gui_frame(app, tx, GUI_TOPBAR_H, mw, m->n * GUI_MENU_ITEM_H + 4, 76, 82, 104, 255);
+        for (int i = 0; i < m->n; i++) {
+            int ix, iy, iw, ih;
+            cg_gui_menu_item_rect(app, app->menu_open, i, &ix, &iy, &iw, &ih);
+            if (app->mouse_x >= ix && app->mouse_x < ix + iw && app->mouse_y >= iy && app->mouse_y < iy + ih)
+                cg_gui_rect(app, ix + 1, iy, iw - 2, ih, 56, 92, 168, 255);
+            cg_font_draw(app, ix + 12, iy + 4, m->items[i].label, 228, 232, 240);
+            if (m->items[i].shortcut[0] != 0)
+                cg_font_draw_right(app, (double)(ix + iw - 10), iy + 4, m->items[i].shortcut, 140, 148, 168);
+        }
+    }
+
+    /* ---- modal dialog ---- */
+    if (app->dialog_open) {
+        cg_gui_rect(app, 0, 0, app->win_w, app->win_h, 0, 0, 0, 120);
+        int dx, dy, dw, dh;
+        cg_gui_dialog_rect(app, &dx, &dy, &dw, &dh);
+        cg_gui_rect(app, dx + 4, dy + 4, dw, dh, 8, 9, 12, 170);
+        cg_gui_rect(app, dx, dy, dw, dh, 42, 45, 58, 255);
+        cg_gui_frame(app, dx, dy, dw, dh, 92, 100, 124, 255);
+        cg_font_draw(app, dx + 18, dy + 16, app->dialog_title, 255, 214, 64);
+        cg_gui_rect(app, dx + 18, dy + 52, dw - 36, 32, 22, 24, 31, 255);
+        cg_gui_frame(app, dx + 18, dy + 52, dw - 36, 32, 110, 130, 180, 255);
+        cg_font_draw(app, dx + 26, dy + 60, app->dialog_input, 240, 242, 248);
+        int iw = cg_font_width(&app->font, app->dialog_input);
+        cg_gui_rect(app, dx + 26 + iw + 1, dy + 58, 1.5, 20, 255, 214, 64, 255);
+        cg_font_draw(app, dx + 18, dy + 94, "Enter: confirm    Esc: cancel    Backspace: delete", 150, 158, 178);
+        for (int i = 0; i < 2; i++) {
+            int bx, by, bw, bh;
+            cg_gui_dialog_btn_rect(app, i, &bx, &by, &bw, &bh);
+            cg_gui_rect(app, bx, by, bw, bh, i == 0 ? 56 : 58, i == 0 ? 92 : 62, i == 0 ? 168 : 82, 255);
+            cg_gui_frame(app, bx, by, bw, bh, 96, 104, 128, 255);
+            const char *lbl = i == 0 ? "OK" : "Cancel";
+            int tw = cg_font_width(&app->font, lbl);
+            cg_font_draw(app, bx + (bw - tw) / 2, by + 6, lbl, 236, 240, 248);
+        }
+    }
+}
+
+static int cg_gui_shot(CgApp *app, const char *path) {
+    cg_gui_render(app);
+    SDL_Surface *s = SDL_RenderReadPixels(app->ren, nullptr);
+    if (s == nullptr) {
+        fprintf(stderr, "cgimp: screenshot readback failed: %s\n", SDL_GetError());
+        return -1;
+    }
+    int w = s->w;
+    int h = s->h;
+    unsigned char *rgb = (unsigned char *)malloc((size_t)w * (size_t)h * 3u);
+    if (rgb == nullptr) {
+        SDL_DestroySurface(s);
+        return -1;
+    }
+    if (!SDL_ConvertPixels(w, h, s->format, s->pixels, s->pitch, SDL_PIXELFORMAT_RGB24, rgb, w * 3)) {
+        fprintf(stderr, "cgimp: screenshot pixel conversion failed: %s\n", SDL_GetError());
+        free(rgb);
+        SDL_DestroySurface(s);
+        return -1;
+    }
+    int rc = cg_write_png_rgb(path, w, h, rgb);
+    free(rgb);
+    SDL_DestroySurface(s);
+    if (rc == 0)
+        printf("cgimp: screenshot %s (%dx%d)\n", path, w, h);
+    return rc;
+}
+
+/* ---------------- scripted sessions ---------------- */
+
+static int cg_script_load(CgApp *app, const char *path) {
+    FILE *fp = fopen(path, "rb");
+    if (fp == nullptr) {
+        fprintf(stderr, "cgimp: cannot open script '%s'\n", path);
+        return -1;
+    }
+    fseek(fp, 0, SEEK_END);
+    long len = ftell(fp);
+    fseek(fp, 0, SEEK_SET);
+    char *buf = nullptr;
+    size_t got = 0;
+    if (len > 0 && len <= 1024 * 1024) {
+        buf = (char *)malloc((size_t)len + 1u);
+        if (buf != nullptr)
+            got = fread(buf, 1, (size_t)len, fp);
+    }
+    fclose(fp);
+    if (buf == nullptr || got != (size_t)len) {
+        if (buf != nullptr)
+            free(buf);
+        fprintf(stderr, "cgimp: script '%s' is empty, too large or unreadable\n", path);
+        return -1;
+    }
+    app->script_buf = buf;
+    app->script_buf[got] = 0;
+    app->script_lines = (char **)malloc(SCRIPT_MAX_LINES * sizeof(char *));
+    if (app->script_lines == nullptr) {
+        free(app->script_buf);
+        app->script_buf = nullptr;
+        return -1;
+    }
+    app->script_n = 0;
+    app->script_pos = 0;
+    app->script_lines[app->script_n++] = app->script_buf;
+    for (size_t i = 0; i < got && app->script_n < SCRIPT_MAX_LINES; i++) {
+        if (app->script_buf[i] == '\n') {
+            app->script_buf[i] = 0;
+            if (i + 1 < got)
+                app->script_lines[app->script_n++] = app->script_buf + i + 1;
+        }
+    }
+    app->script_active = 1;
+    return 0;
+}
+
+static void cg_push_mouse_motion(CgApp *app, double x, double y, int down) {
+    (void)app;
+    SDL_Event ev;
+    SDL_zero(ev);
+    ev.type = SDL_EVENT_MOUSE_MOTION;
+    ev.motion.x = (float)x;
+    ev.motion.y = (float)y;
+    ev.motion.state = down ? SDL_BUTTON_LMASK : 0;
+    SDL_PushEvent(&ev);
+}
+
+static void cg_push_mouse_button(CgApp *app, double x, double y, int down, int button) {
+    (void)app;
+    SDL_Event ev;
+    SDL_zero(ev);
+    ev.type = down ? SDL_EVENT_MOUSE_BUTTON_DOWN : SDL_EVENT_MOUSE_BUTTON_UP;
+    ev.button.x = (float)x;
+    ev.button.y = (float)y;
+    ev.button.button = (Uint8)button;
+    ev.button.down = down ? 1 : 0;
+    ev.button.clicks = 1;
+    SDL_PushEvent(&ev);
+}
+
+static void cg_push_key(CgApp *app, SDL_Scancode sc, int mod) {
+    (void)app;
+    SDL_Event ev;
+    SDL_zero(ev);
+    ev.type = SDL_EVENT_KEY_DOWN;
+    ev.key.scancode = sc;
+    ev.key.key = SDL_GetKeyFromScancode(sc, (SDL_Keymod)mod, 1);
+    ev.key.mod = (SDL_Keymod)mod;
+    ev.key.down = 1;
+    SDL_PushEvent(&ev);
+    SDL_Event ev2;
+    SDL_zero(ev2);
+    ev2.type = SDL_EVENT_KEY_UP;
+    ev2.key.scancode = sc;
+    ev2.key.key = ev.key.key;
+    ev2.key.mod = (SDL_Keymod)mod;
+    ev2.key.down = 0;
+    SDL_PushEvent(&ev2);
+}
+
+static void cg_push_text(CgApp *app, const char *text) {
+    (void)app;
+    SDL_Event ev;
+    SDL_zero(ev);
+    ev.type = SDL_EVENT_TEXT_INPUT;
+    ev.text.text = text;
+    SDL_PushEvent(&ev);
+}
+
+static SDL_Scancode cg_scancode_by_name(const char *name) {
+    if (strcmp(name, "enter") == 0 || strcmp(name, "return") == 0) return SDL_SCANCODE_RETURN;
+    if (strcmp(name, "escape") == 0 || strcmp(name, "esc") == 0) return SDL_SCANCODE_ESCAPE;
+    if (strcmp(name, "backspace") == 0) return SDL_SCANCODE_BACKSPACE;
+    if (strcmp(name, "delete") == 0) return SDL_SCANCODE_DELETE;
+    if (strcmp(name, "space") == 0) return SDL_SCANCODE_SPACE;
+    if (strcmp(name, "tab") == 0) return SDL_SCANCODE_TAB;
+    if (strcmp(name, "leftbracket") == 0) return SDL_SCANCODE_LEFTBRACKET;
+    if (strcmp(name, "rightbracket") == 0) return SDL_SCANCODE_RIGHTBRACKET;
+    if (strcmp(name, "plus") == 0 || strcmp(name, "equals") == 0) return SDL_SCANCODE_EQUALS;
+    if (strcmp(name, "minus") == 0) return SDL_SCANCODE_MINUS;
+    if (strcmp(name, "0") == 0) return SDL_SCANCODE_0;
+    if (strcmp(name, "1") == 0) return SDL_SCANCODE_1;
+    if (strlen(name) == 1) {
+        char c = (char)tolower((unsigned char)name[0]);
+        if (c >= 'a' && c <= 'z')
+            return (SDL_Scancode)(SDL_SCANCODE_A + (c - 'a'));
+    }
+    return SDL_SCANCODE_UNKNOWN;
+}
+
+/* Splits `line` in place into up to SCRIPT_MAX_TOKENS tokens. */
+static int cg_script_tokenize(char *line, char **tokens) {
+    int n = 0;
+    size_t len = strlen(line);
+    size_t i = 0;
+    while (i < len && n < SCRIPT_MAX_TOKENS) {
+        while (i < len && (line[i] == ' ' || line[i] == '\t' || line[i] == '\r'))
+            i++;
+        if (i >= len)
+            break;
+        if (line[i] == '#')
+            break;
+        if (line[i] == '"') {
+            i++;
+            tokens[n++] = line + i;
+            while (i < len && line[i] != '"')
+                i++;
+            if (i < len)
+                line[i++] = 0;
+        } else {
+            tokens[n++] = line + i;
+            while (i < len && line[i] != ' ' && line[i] != '\t' && line[i] != '\r')
+                i++;
+            if (i < len)
+                line[i++] = 0;
+        }
+    }
+    return n;
+}
+
+static void cg_script_print_state(CgApp *app) {
+    const char *tool = "none";
+    if (app->tool >= 0 && app->tool < GUI_TOOL_COUNT)
+        tool = k_tool_names[app->tool];
+    const char *sel = "none";
+    if (app->doc != nullptr && app->doc->sel != nullptr)
+        sel = "active";
+    if (app->doc == nullptr) {
+        printf("state tool=%s zoom=%.1f doc=none layers=0 active=-1 sel=%s dirty=%d path=%s\n", tool, app->zoom * 100.0, sel, app->dirty, app->path);
+    } else {
+        printf("state tool=%s zoom=%.1f doc=%dx%d layers=%d active=%d sel=%s dirty=%d path=%s\n",
+               tool, app->zoom * 100.0, app->doc->w, app->doc->h, app->doc->n, app->doc->active, sel, app->dirty, app->path);
+    }
+    fflush(stdout);
+}
+
+static void cg_script_menu_click(CgApp *app, const char *menu_name, const char *item_name) {
+    int mi = -1;
+    for (int i = 0; i < GUI_MENU_COUNT; i++) {
+        if (strcasecmp(k_menus[i].title, menu_name) == 0)
+            mi = i;
+    }
+    if (mi < 0) {
+        fprintf(stderr, "cgimp: script: unknown menu '%s'\n", menu_name);
+        return;
+    }
+    int ii = -1;
+    int want_idx = -1;
+    if (cg_parse_int(item_name, &want_idx) == 0)
+        ii = (want_idx >= 0 && want_idx < k_menus[mi].n) ? want_idx : -1;
+    else {
+        for (int i = 0; i < k_menus[mi].n; i++) {
+            if (strncasecmp(k_menus[mi].items[i].label, item_name, strlen(item_name)) == 0)
+                ii = i;
+        }
+    }
+    if (ii < 0) {
+        fprintf(stderr, "cgimp: script: unknown item '%s' in menu '%s'\n", item_name, menu_name);
+        return;
+    }
+    int tx, ty, tw, th, ix, iy, iw, ih;
+    cg_gui_menu_title_rect(app, mi, &tx, &ty, &tw, &th);
+    cg_gui_menu_item_rect(app, mi, ii, &ix, &iy, &iw, &ih);
+    double mx = (double)tx + (double)tw / 2.0;
+    double my = (double)th / 2.0;
+    cg_push_mouse_motion(app, mx, my, 0);
+    cg_push_mouse_button(app, mx, my, 1, SDL_BUTTON_LEFT);
+    cg_push_mouse_button(app, mx, my, 0, SDL_BUTTON_LEFT);
+    double ixm = (double)ix + (double)iw / 2.0;
+    double iym = (double)iy + (double)ih / 2.0;
+    cg_push_mouse_motion(app, ixm, iym, 0);
+    cg_push_mouse_button(app, ixm, iym, 1, SDL_BUTTON_LEFT);
+    cg_push_mouse_button(app, ixm, iym, 0, SDL_BUTTON_LEFT);
+}
+
+/* Executes one script command.  Returns 1 while the script has more work. */
+static int cg_script_step(CgApp *app) {
+    if (!app->script_active)
+        return 0;
+    if (app->script_wait > 0) {
+        app->script_wait--;
+        return 1;
+    }
+    while (app->script_pos < app->script_n) {
+        char *line = app->script_lines[app->script_pos++];
+        char *tok[SCRIPT_MAX_TOKENS];
+        int nt = cg_script_tokenize(line, tok);
+        if (nt == 0)
+            continue;
+        const char *cmd = tok[0];
+        if (strcmp(cmd, "open") == 0 && nt >= 2) {
+            cg_gui_open(app, tok[1]);
+        } else if (strcmp(cmd, "new") == 0 && nt >= 2) {
+            int w = 0, h = 0;
+            if (sscanf(tok[1], "%dx%d", &w, &h) == 2)
+                cg_gui_new_doc(app, w, h);
+        } else if (strcmp(cmd, "tool") == 0 && nt >= 2) {
+            const char *want = tok[1];
+            if (strcasecmp(want, "rect") == 0 || strcasecmp(want, "rect-select") == 0 || strcasecmp(want, "select") == 0)
+                want = "Rect Select";
+            for (int i = 0; i < GUI_TOOL_COUNT; i++) {
+                if (strcasecmp(want, k_tool_names[i]) == 0 || (strlen(want) == 1 && strcasecmp(want, k_tool_keys[i]) == 0))
+                    app->tool = i;
+            }
+        } else if (strcmp(cmd, "color") == 0 && nt >= 2) {
+            CgRgba c;
+            if (cg_parse_color(tok[1], &c) == 0)
+                app->fg = c;
+        } else if (strcmp(cmd, "size") == 0 && nt >= 2) {
+            double v = 0.0;
+            if (cg_parse_double(tok[1], &v) == 0 && v >= 1.0 && v <= 200.0)
+                app->brush_size = v;
+        } else if (strcmp(cmd, "drag") == 0 && nt >= 5) {
+            double x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+            int steps = 12;
+            cg_parse_double(tok[1], &x0);
+            cg_parse_double(tok[2], &y0);
+            cg_parse_double(tok[3], &x1);
+            cg_parse_double(tok[4], &y1);
+            if (nt >= 6)
+                cg_parse_int(tok[5], &steps);
+            if (steps < 1) steps = 1;
+            double wx0, wy0, wx1, wy1;
+            cg_img_to_win(app, x0, y0, &wx0, &wy0);
+            cg_img_to_win(app, x1, y1, &wx1, &wy1);
+            cg_push_mouse_motion(app, wx0, wy0, 0);
+            cg_push_mouse_button(app, wx0, wy0, 1, SDL_BUTTON_LEFT);
+            for (int s = 1; s <= steps; s++) {
+                double t = (double)s / (double)steps;
+                cg_push_mouse_motion(app, wx0 + (wx1 - wx0) * t, wy0 + (wy1 - wy0) * t, 1);
+            }
+            cg_push_mouse_button(app, wx1, wy1, 0, SDL_BUTTON_LEFT);
+        } else if (strcmp(cmd, "input") == 0 && nt >= 2) {
+            if (app->dialog_open) {
+                snprintf(app->dialog_input, sizeof(app->dialog_input), "%s", tok[1]);
+                app->dialog_fresh = 0;
+            }
+        } else if (strcmp(cmd, "mousedown") == 0 && nt >= 3) {
+            double x = 0, y = 0, wx, wy;
+            cg_parse_double(tok[1], &x);
+            cg_parse_double(tok[2], &y);
+            cg_img_to_win(app, x, y, &wx, &wy);
+            cg_push_mouse_motion(app, wx, wy, 0);
+            cg_push_mouse_button(app, wx, wy, 1, SDL_BUTTON_LEFT);
+        } else if (strcmp(cmd, "moveto") == 0 && nt >= 3) {
+            double x = 0, y = 0, wx, wy;
+            cg_parse_double(tok[1], &x);
+            cg_parse_double(tok[2], &y);
+            cg_img_to_win(app, x, y, &wx, &wy);
+            cg_push_mouse_motion(app, wx, wy, 1);
+        } else if (strcmp(cmd, "mouseup") == 0 && nt >= 3) {
+            double x = 0, y = 0, wx, wy;
+            cg_parse_double(tok[1], &x);
+            cg_parse_double(tok[2], &y);
+            cg_img_to_win(app, x, y, &wx, &wy);
+            cg_push_mouse_motion(app, wx, wy, 1);
+            cg_push_mouse_button(app, wx, wy, 0, SDL_BUTTON_LEFT);
+        } else if (strcmp(cmd, "uiclick") == 0 && nt >= 3) {
+            double wx = 0.0, wy = 0.0;
+            cg_parse_double(tok[1], &wx);
+            cg_parse_double(tok[2], &wy);
+            cg_push_mouse_motion(app, wx, wy, 0);
+            cg_push_mouse_button(app, wx, wy, 1, SDL_BUTTON_LEFT);
+            cg_push_mouse_button(app, wx, wy, 0, SDL_BUTTON_LEFT);
+        } else if (strcmp(cmd, "click") == 0 && nt >= 3) {
+            double x = 0, y = 0, wx, wy;
+            cg_parse_double(tok[1], &x);
+            cg_parse_double(tok[2], &y);
+            cg_img_to_win(app, x, y, &wx, &wy);
+            cg_push_mouse_motion(app, wx, wy, 0);
+            cg_push_mouse_button(app, wx, wy, 1, SDL_BUTTON_LEFT);
+            cg_push_mouse_button(app, wx, wy, 0, SDL_BUTTON_LEFT);
+        } else if (strcmp(cmd, "wheel") == 0 && nt >= 2) {
+            double dy = 0.0;
+            cg_parse_double(tok[1], &dy);
+            int vx, vy, vw, vh;
+            cg_gui_viewport(app, &vx, &vy, &vw, &vh);
+            SDL_Event ev;
+            SDL_zero(ev);
+            ev.type = SDL_EVENT_MOUSE_WHEEL;
+            ev.wheel.x = 0.0f;
+            ev.wheel.y = (float)dy;
+            ev.wheel.mouse_x = (float)(vx + vw / 2);
+            ev.wheel.mouse_y = (float)(vy + vh / 2);
+            SDL_PushEvent(&ev);
+        } else if (strcmp(cmd, "key") == 0 && nt >= 2) {
+            int mod = 0;
+            char buf[64];
+            const char *keyname = nullptr;
+            if (nt >= 3) {
+                if (strcasecmp(tok[1], "ctrl") == 0)
+                    mod |= SDL_KMOD_CTRL;
+                else if (strcasecmp(tok[1], "shift") == 0)
+                    mod |= SDL_KMOD_SHIFT;
+                else if (strcasecmp(tok[1], "alt") == 0)
+                    mod |= SDL_KMOD_ALT;
+                keyname = tok[2];
+            } else {
+                snprintf(buf, sizeof(buf), "%s", tok[1]);
+                char *cursor = buf;
+                keyname = buf;
+                for (;;) {
+                    char *plus = strchr(cursor, '+');
+                    const char *part = cursor;
+                    if (plus != nullptr) {
+                        *plus = 0;
+                    }
+                    int matched_mod = 0;
+                    if (strcasecmp(part, "ctrl") == 0) {
+                        mod |= SDL_KMOD_CTRL;
+                        matched_mod = 1;
+                    } else if (strcasecmp(part, "shift") == 0) {
+                        mod |= SDL_KMOD_SHIFT;
+                        matched_mod = 1;
+                    } else if (strcasecmp(part, "alt") == 0) {
+                        mod |= SDL_KMOD_ALT;
+                        matched_mod = 1;
+                    }
+                    if (matched_mod) {
+                        if (plus == nullptr)
+                            break;
+                        cursor = plus + 1;
+                        continue;
+                    }
+                    keyname = part;
+                    break;
+                }
+            }
+            if (keyname != nullptr) {
+                SDL_Scancode sc = cg_scancode_by_name(keyname);
+                cg_push_key(app, sc, mod);
+            }
+        } else if (strcmp(cmd, "type") == 0 && nt >= 2) {
+            cg_push_text(app, tok[1]);
+        } else if (strcmp(cmd, "menu") == 0 && nt >= 3) {
+            cg_script_menu_click(app, tok[1], tok[2]);
+        } else if (strcmp(cmd, "fx") == 0 && nt >= 2) {
+            if (strcmp(tok[1], "blur") == 0 && nt >= 3) {
+                double s = 0;
+                cg_parse_double(tok[2], &s);
+                cg_gui_fx(app, CG_FX_BLUR, s, 0, 0, "Gaussian Blur");
+            } else if (strcmp(tok[1], "sharpen") == 0) {
+                double a = 1.0;
+                if (nt >= 3)
+                    cg_parse_double(tok[2], &a);
+                cg_gui_fx(app, CG_FX_SHARPEN, a, 0, 0, "Sharpen");
+            } else if (strcmp(tok[1], "levels") == 0 && nt >= 5) {
+                double b = 0, w = 255, g = 1.0;
+                cg_parse_double(tok[2], &b);
+                cg_parse_double(tok[3], &w);
+                cg_parse_double(tok[4], &g);
+                cg_gui_fx(app, CG_FX_LEVELS, b, w, g, "Levels");
+            } else if (strcmp(tok[1], "threshold") == 0 && nt >= 3) {
+                double v = 128;
+                cg_parse_double(tok[2], &v);
+                cg_gui_fx(app, CG_FX_THRESHOLD, v, 0, 0, "Threshold");
+            } else if (strcmp(tok[1], "grayscale") == 0) {
+                cg_gui_fx(app, CG_FX_GRAYSCALE, 0, 0, 0, "Grayscale");
+            } else if (strcmp(tok[1], "invert") == 0) {
+                cg_gui_fx(app, CG_FX_INVERT, 0, 0, 0, "Invert");
+            } else if (strcmp(tok[1], "brightness") == 0 && nt >= 3) {
+                double v = 0.1;
+                cg_parse_double(tok[2], &v);
+                cg_gui_fx(app, CG_FX_BRIGHTNESS, v, 0, 0, "Brightness");
+            } else if (strcmp(tok[1], "contrast") == 0 && nt >= 3) {
+                double v = 0.2;
+                cg_parse_double(tok[2], &v);
+                cg_gui_fx(app, CG_FX_CONTRAST, v, 0, 0, "Contrast");
+            }
+        } else if (strcmp(cmd, "undo") == 0) {
+            cg_gui_undo(app);
+        } else if (strcmp(cmd, "redo") == 0) {
+            cg_gui_redo(app);
+        } else if (strcmp(cmd, "save") == 0 && nt >= 2) {
+            cg_gui_save(app, tok[1]);
+        } else if (strcmp(cmd, "dump") == 0 && nt >= 2) {
+            if (app->doc != nullptr) {
+                CgImage flat;
+                cg_doc_render(app->doc, &flat);
+                char err[256];
+                err[0] = 0;
+                if (cg_img_valid(&flat) && cg_save(tok[1], &flat, 92, err, sizeof(err)) != 0)
+                    fprintf(stderr, "cgimp: dump failed: %s\n", err);
+                cg_img_free(&flat);
+            }
+        } else if (strcmp(cmd, "select") == 0 && nt >= 2) {
+            if (strcmp(tok[1], "all") == 0)
+                cg_gui_select_all(app);
+            else if (strcmp(tok[1], "none") == 0)
+                cg_gui_select_none(app);
+            else if (strcmp(tok[1], "invert") == 0)
+                cg_gui_select_invert(app);
+            else if (strcmp(tok[1], "rect") == 0 && nt >= 6) {
+                int x = 0, y = 0, w = 0, h = 0;
+                cg_parse_int(tok[2], &x);
+                cg_parse_int(tok[3], &y);
+                cg_parse_int(tok[4], &w);
+                cg_parse_int(tok[5], &h);
+                cg_gui_select_rect(app, x, y, w, h);
+            }
+        } else if (strcmp(cmd, "zoomin") == 0) {
+            cg_view_zoom_center(app, 1.25);
+        } else if (strcmp(cmd, "zoomout") == 0) {
+            cg_view_zoom_center(app, 0.8);
+        } else if (strcmp(cmd, "fit") == 0) {
+            cg_view_fit(app);
+        } else if (strcmp(cmd, "zoom") == 0 && nt >= 2) {
+            double pct = 100.0;
+            cg_parse_double(tok[1], &pct);
+            app->zoom = pct / 100.0;
+            cg_view_center(app);
+        } else if (strcmp(cmd, "action") == 0 && nt >= 2) {
+            if (strcmp(tok[1], "layer-add") == 0) cg_gui_action(app, ACT_LAYER_ADD);
+            else if (strcmp(tok[1], "layer-dup") == 0) cg_gui_action(app, ACT_LAYER_DUP);
+            else if (strcmp(tok[1], "layer-del") == 0) cg_gui_action(app, ACT_LAYER_DEL);
+            else if (strcmp(tok[1], "layer-up") == 0) cg_gui_action(app, ACT_LAYER_UP);
+            else if (strcmp(tok[1], "layer-down") == 0) cg_gui_action(app, ACT_LAYER_DOWN);
+            else if (strcmp(tok[1], "layer-merge") == 0) cg_gui_action(app, ACT_LAYER_MERGE);
+            else if (strcmp(tok[1], "clear") == 0) cg_gui_action(app, ACT_CLEAR);
+            else if (strcmp(tok[1], "fill") == 0) cg_gui_action(app, ACT_FILL);
+            else if (strcmp(tok[1], "crop-to-selection") == 0) cg_gui_action(app, ACT_CROP_SEL);
+            else if (strcmp(tok[1], "rot90") == 0) cg_gui_action(app, ACT_ROT90);
+            else if (strcmp(tok[1], "rot270") == 0) cg_gui_action(app, ACT_ROT270);
+            else if (strcmp(tok[1], "rot180") == 0) cg_gui_action(app, ACT_ROT180);
+            else if (strcmp(tok[1], "flip-h") == 0) cg_gui_action(app, ACT_FLIP_H);
+            else if (strcmp(tok[1], "flip-v") == 0) cg_gui_action(app, ACT_FLIP_V);
+        } else if (strcmp(cmd, "scale") == 0 && nt >= 3) {
+            int w = 0, h = 0;
+            cg_parse_int(tok[1], &w);
+            cg_parse_int(tok[2], &h);
+            cg_gui_apply_scale(app, w, h);
+        } else if (strcmp(cmd, "rotate") == 0 && nt >= 2) {
+            double angle = 0.0;
+            cg_parse_double(tok[1], &angle);
+            cg_gui_apply_rotate(app, angle);
+        } else if (strcmp(cmd, "state") == 0) {
+            cg_script_print_state(app);
+        } else if (strcmp(cmd, "wait") == 0) {
+            int nf = 1;
+            if (nt >= 2)
+                cg_parse_int(tok[1], &nf);
+            if (nf > 0)
+                app->script_wait = nf;
+        } else if (strcmp(cmd, "shot") == 0 && nt >= 2) {
+            cg_gui_shot(app, tok[1]);
+        } else if (strcmp(cmd, "quit") == 0) {
+            app->quit = 1;
+        } else {
+            fprintf(stderr, "cgimp: script: unknown command '%s'\n", cmd);
+        }
+        return app->quit == 0 && app->script_pos < app->script_n ? 1 : (app->quit == 0 && app->script_wait > 0 ? 1 : 0);
+    }
+    app->script_active = 0;
+    return 0;
+}
+
+/* ---------------- entry point ---------------- */
+
+static void cg_gui_handle_event(CgApp *app, SDL_Event *ev) {
+    switch (ev->type) {
+        case SDL_EVENT_QUIT:
+            app->quit = 1;
+            break;
+        case SDL_EVENT_KEY_DOWN:
+            cg_gui_key(app, (int)ev->key.scancode, (int)ev->key.mod, 1);
+            break;
+        case SDL_EVENT_KEY_UP:
+            cg_gui_key(app, (int)ev->key.scancode, (int)ev->key.mod, 0);
+            break;
+        case SDL_EVENT_TEXT_INPUT:
+            cg_gui_text_input(app, ev->text.text);
+            break;
+        case SDL_EVENT_MOUSE_MOTION:
+            cg_gui_mouse_motion(app, (double)ev->motion.x, (double)ev->motion.y, (int)ev->motion.state);
+            break;
+        case SDL_EVENT_MOUSE_BUTTON_DOWN:
+            app->mouse_x = (double)ev->button.x;
+            app->mouse_y = (double)ev->button.y;
+            cg_gui_mouse_down(app, (double)ev->button.x, (double)ev->button.y, (int)ev->button.button);
+            break;
+        case SDL_EVENT_MOUSE_BUTTON_UP:
+            cg_gui_mouse_up(app, (double)ev->button.x, (double)ev->button.y, (int)ev->button.button);
+            break;
+        case SDL_EVENT_MOUSE_WHEEL:
+            cg_gui_wheel(app, (double)ev->wheel.mouse_x, (double)ev->wheel.mouse_y, (double)ev->wheel.y);
+            break;
+        default:
+            break;
+    }
+}
+
+static int cg_gui_main(int argc, char **argv) {
+    const char *open_path = nullptr;
+    const char *script_path = nullptr;
+    const char *shot_path = nullptr;
+    int win_w = 1280;
+    int win_h = 800;
+    for (int i = 2; i < argc; i++) {
+        const char *a = argv[i];
+        if (strcmp(a, "--script") == 0 && i + 1 < argc) {
+            script_path = argv[++i];
+        } else if (strcmp(a, "--shot") == 0 && i + 1 < argc) {
+            shot_path = argv[++i];
+        } else if (strcmp(a, "--window") == 0 && i + 1 < argc) {
+            int w = 0, h = 0;
+            if (sscanf(argv[++i], "%dx%d", &w, &h) != 2 || w < 640 || h < 480) {
+                fprintf(stderr, "cgimp: --window expects WxH (at least 640x480)\n");
+                return 2;
+            }
+            win_w = w;
+            win_h = h;
+        } else if (strcmp(a, "--help") == 0 || strcmp(a, "-h") == 0) {
+            printf("Usage: cgimp gui [FILE] [--script SCRIPT] [--shot OUT.png] [--window WxH]\n");
+            return 0;
+        } else if (a[0] == '-') {
+            fprintf(stderr, "cgimp: gui: unknown option '%s'\n", a);
+            return 2;
+        } else {
+            open_path = a;
+        }
+    }
+
+    CgApp app;
+    memset(&app, 0, sizeof(app));
+    app.tool = CG_TOOL_BRUSH;
+    app.brush_size = 12.0;
+    app.fg = cg_rgba(30, 136, 229, 255);
+    app.zoom = 1.0;
+    app.menu_open = -1;
+    app.composite_dirty = 1;
+
+    if (!SDL_Init(SDL_INIT_VIDEO)) {
+        fprintf(stderr, "cgimp: SDL_Init failed: %s\n", SDL_GetError());
+        return 1;
+    }
+    app.win = SDL_CreateWindow("cgimp", win_w, win_h, SDL_WINDOW_RESIZABLE);
+    if (app.win == nullptr) {
+        fprintf(stderr, "cgimp: cannot create window: %s\n", SDL_GetError());
+        SDL_Quit();
+        return 1;
+    }
+    app.ren = SDL_CreateRenderer(app.win, nullptr);
+    if (app.ren == nullptr) {
+        fprintf(stderr, "cgimp: cannot create renderer: %s\n", SDL_GetError());
+        SDL_DestroyWindow(app.win);
+        SDL_Quit();
+        return 1;
+    }
+    SDL_SetRenderDrawBlendMode(app.ren, SDL_BLENDMODE_BLEND);
+    SDL_SetRenderVSync(app.ren, 1);
+    SDL_StartTextInput(app.win);
+    cg_font_load(&app.font, app.ren, 15);
+
+    /* checkerboard tile for transparent pixels */
+    {
+        unsigned char *chk = (unsigned char *)malloc(16u * 16u * 4u);
+        if (chk != nullptr) {
+            for (int y = 0; y < 16; y++) {
+                for (int x = 0; x < 16; x++) {
+                    int light = ((x / 8) + (y / 8)) % 2;
+                    unsigned char *p = chk + (size_t)(y * 16 + x) * 4u;
+                    p[0] = light ? 78 : 62;
+                    p[1] = light ? 82 : 66;
+                    p[2] = light ? 94 : 78;
+                    p[3] = 255;
+                }
+            }
+            app.checker_tex = SDL_CreateTexture(app.ren, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC, 16, 16);
+            if (app.checker_tex != nullptr) {
+                SDL_UpdateTexture(app.checker_tex, nullptr, chk, 16 * 4);
+                SDL_SetTextureScaleMode(app.checker_tex, SDL_SCALEMODE_NEAREST);
+            }
+            free(chk);
+        }
+    }
+
+    SDL_GetWindowSize(app.win, &app.win_w, &app.win_h);
+    if (open_path != nullptr)
+        cg_gui_open(&app, open_path);
+    if (script_path != nullptr) {
+        if (cg_script_load(&app, script_path) != 0) {
+            SDL_DestroyRenderer(app.ren);
+            SDL_DestroyWindow(app.win);
+            SDL_Quit();
+            return 1;
+        }
+    }
+    if (shot_path != nullptr) {
+        snprintf(app.shot_path, sizeof(app.shot_path), "%s", shot_path);
+        app.has_shot = 1;
+    }
+    cg_gui_title(&app);
+
+    int shot_done = 0;
+    while (app.quit == 0) {
+        SDL_Event ev;
+        while (SDL_PollEvent(&ev))
+            cg_gui_handle_event(&app, &ev);
+        if (app.script_active)
+            cg_script_step(&app);
+        cg_gui_render(&app);
+        if (!app.script_active && app.has_shot && !shot_done) {
+            cg_gui_shot(&app, app.shot_path);
+            shot_done = 1;
+            app.quit = 1;
+        }
+        SDL_RenderPresent(app.ren);
+        SDL_Delay(1);
+        if (script_path != nullptr && !app.script_active)
+            app.quit = 1;
+    }
+
+    SDL_StopTextInput(app.win);
+    if (app.doc != nullptr)
+        cg_doc_free(app.doc);
+    cg_hist_free(&app.hist);
+    cg_img_free(&app.composite);
+    cg_img_free(&app.move_base);
+    cg_img_free(&app.move_lift);
+    if (app.canvas_tex != nullptr)
+        SDL_DestroyTexture(app.canvas_tex);
+    if (app.checker_tex != nullptr)
+        SDL_DestroyTexture(app.checker_tex);
+    cg_font_free(&app.font);
+    if (app.script_buf != nullptr)
+        free(app.script_buf);
+    if (app.script_lines != nullptr)
+        free(app.script_lines);
+    SDL_DestroyRenderer(app.ren);
+    SDL_DestroyWindow(app.win);
+    SDL_Quit();
+    return 0;
+}
+
+#endif

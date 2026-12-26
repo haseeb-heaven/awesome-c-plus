@@ -279,6 +279,16 @@ PROJECTS = [
         "reason": "Native AppKit window; macOS-only desktop app.",
         "run": "cd apps/sewing-pattern && ./build.sh",
     },
+    {
+        "id": "cgimp",
+        "name": "cgimp",
+        "category": "Desktop apps",
+        "summary": "Layered raster image editor in Modern C+: brush/pencil/eraser/fill, rect and lasso selections, move/scale/crop/rotate/flip, gaussian blur, sharpen, levels, threshold and 32-step undo/redo over PNG/JPEG/BMP, with an SDL3 GUI and a headless filter CLI.",
+        "dir": "apps/cgimp",
+        "screenshot": "docs/screenshots/cgimp/cgimp-editor.png",
+        "reason": "Native SDL3 window; macOS arm64 binary shipped, Linux builds from source.",
+        "run": "cd apps/cgimp && ./build.sh && ./bin/cgimp gui samples/landscape.png",
+    },
 ]
 
 CATEGORY_ORDER = [

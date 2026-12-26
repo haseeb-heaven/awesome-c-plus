@@ -1,0 +1,249 @@
+/* cgimp pixel filters: gaussian blur, unsharp sharpen, levels, threshold,
+ * grayscale, invert, brightness and contrast.  Every filter works in place on
+ * an RGBA8 bitmap and is deterministic (no RNG, no threading).
+ */
+#ifndef CGIMP_FILTER_HP
+#define CGIMP_FILTER_HP
+
+#include "cgimp_image.hp"
+
+/* Separable gaussian convolution of all four channels.  Edges replicate. */
+static inline CgImage cg_img_blur(const CgImage *src, double sigma) {
+    CgImage out = cg_img_empty();
+    if (!cg_img_valid(src))
+        return out;
+    if (sigma < 0.0)
+        sigma = 0.0;
+    if (sigma > 100.0)
+        sigma = 100.0;
+    int radius = (int)ceil(sigma * 3.0);
+    if (radius < 1)
+        radius = 1;
+    if (radius > 150)
+        radius = 150;
+    int klen = radius * 2 + 1;
+    double *k = (double *)calloc((size_t)klen, sizeof(double));
+    if (k == nullptr)
+        return out;
+    double sum = 0.0;
+    for (int i = -radius; i <= radius; i++) {
+        double v = exp(-((double)i * (double)i) / (2.0 * sigma * sigma));
+        k[i + radius] = v;
+        sum += v;
+    }
+    for (int i = 0; i < klen; i++)
+        k[i] /= sum;
+
+    int w = src->w;
+    int h = src->h;
+    size_t total = (size_t)w * (size_t)h;
+    float *tmp = (float *)malloc(total * 4u * sizeof(float));
+    if (tmp == nullptr) {
+        free(k);
+        return out;
+    }
+    /* Horizontal pass. */
+    for (int y = 0; y < h; y++) {
+        const unsigned char *row = src->px + (size_t)y * (size_t)w * 4u;
+        float *dst = tmp + (size_t)y * (size_t)w * 4u;
+        for (int x = 0; x < w; x++) {
+            double acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+            for (int i = -radius; i <= radius; i++) {
+                int sx = x + i;
+                if (sx < 0) sx = 0;
+                if (sx >= w) sx = w - 1;
+                double kv = k[i + radius];
+                const unsigned char *p = row + (size_t)sx * 4u;
+                acc0 += kv * (double)p[0];
+                acc1 += kv * (double)p[1];
+                acc2 += kv * (double)p[2];
+                acc3 += kv * (double)p[3];
+            }
+            dst[(size_t)x * 4u + 0u] = (float)acc0;
+            dst[(size_t)x * 4u + 1u] = (float)acc1;
+            dst[(size_t)x * 4u + 2u] = (float)acc2;
+            dst[(size_t)x * 4u + 3u] = (float)acc3;
+        }
+    }
+    out = cg_img_new(w, h);
+    if (!cg_img_valid(&out)) {
+        free(tmp);
+        free(k);
+        return out;
+    }
+    /* Vertical pass. */
+    for (int y = 0; y < h; y++) {
+        unsigned char *row = out.px + (size_t)y * (size_t)w * 4u;
+        for (int x = 0; x < w; x++) {
+            double acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+            for (int i = -radius; i <= radius; i++) {
+                int sy = y + i;
+                if (sy < 0) sy = 0;
+                if (sy >= h) sy = h - 1;
+                double kv = k[i + radius];
+                const float *p = tmp + ((size_t)sy * (size_t)w + (size_t)x) * 4u;
+                acc0 += kv * (double)p[0];
+                acc1 += kv * (double)p[1];
+                acc2 += kv * (double)p[2];
+                acc3 += kv * (double)p[3];
+            }
+            unsigned char *o = row + (size_t)x * 4u;
+            o[0] = cg_clamp_u8(acc0);
+            o[1] = cg_clamp_u8(acc1);
+            o[2] = cg_clamp_u8(acc2);
+            o[3] = cg_clamp_u8(acc3);
+        }
+    }
+    free(tmp);
+    free(k);
+    return out;
+}
+
+static inline void cg_filter_blur(CgImage *img, double sigma) {
+    if (!cg_img_valid(img))
+        return;
+    CgImage blurred = cg_img_blur(img, sigma);
+    if (!cg_img_valid(&blurred))
+        return;
+    cg_img_free(img);
+    *img = blurred;
+}
+
+/* Unsharp mask: out = src + amount * (src - blur(src, 1.0)), RGB only. */
+static inline void cg_filter_sharpen(CgImage *img, double amount) {
+    if (!cg_img_valid(img) || amount <= 0.0)
+        return;
+    CgImage blurred = cg_img_blur(img, 1.0);
+    if (!cg_img_valid(&blurred))
+        return;
+    size_t n = (size_t)img->w * (size_t)img->h;
+    for (size_t i = 0; i < n; i++) {
+        for (int c = 0; c < 3; c++) {
+            double s = (double)img->px[i * 4u + (size_t)c];
+            double b = (double)blurred.px[i * 4u + (size_t)c];
+            img->px[i * 4u + (size_t)c] = cg_clamp_u8(s + amount * (s - b));
+        }
+    }
+    cg_img_free(&blurred);
+}
+
+/* Levels: out = ((in - black) / (white - black)) ^ (1 / gamma) * 255 on RGB. */
+static inline void cg_filter_levels(CgImage *img, double black, double white, double gamma) {
+    if (!cg_img_valid(img))
+        return;
+    if (white <= black)
+        white = black + 1.0;
+    if (gamma <= 0.0)
+        gamma = 1.0;
+    size_t n = (size_t)img->w * (size_t)img->h;
+    double inv_gamma = 1.0 / gamma;
+    for (size_t i = 0; i < n; i++) {
+        for (int c = 0; c < 3; c++) {
+            double v = (double)img->px[i * 4u + (size_t)c];
+            double t = (v - black) / (white - black);
+            t = cg_clamp_d(t, 0.0, 1.0);
+            if (inv_gamma != 1.0)
+                t = pow(t, inv_gamma);
+            img->px[i * 4u + (size_t)c] = cg_clamp_u8(t * 255.0);
+        }
+    }
+}
+
+/* Threshold on BT.601 luma: >= level becomes white, the rest black. */
+static inline void cg_filter_threshold(CgImage *img, double level) {
+    if (!cg_img_valid(img))
+        return;
+    size_t n = (size_t)img->w * (size_t)img->h;
+    for (size_t i = 0; i < n; i++) {
+        double r = (double)img->px[i * 4u + 0u];
+        double g = (double)img->px[i * 4u + 1u];
+        double b = (double)img->px[i * 4u + 2u];
+        double luma = 0.299 * r + 0.587 * g + 0.114 * b;
+        unsigned char v = luma >= level ? 255 : 0;
+        img->px[i * 4u + 0u] = v;
+        img->px[i * 4u + 1u] = v;
+        img->px[i * 4u + 2u] = v;
+    }
+}
+
+static inline void cg_filter_grayscale(CgImage *img) {
+    if (!cg_img_valid(img))
+        return;
+    size_t n = (size_t)img->w * (size_t)img->h;
+    for (size_t i = 0; i < n; i++) {
+        double r = (double)img->px[i * 4u + 0u];
+        double g = (double)img->px[i * 4u + 1u];
+        double b = (double)img->px[i * 4u + 2u];
+        unsigned char v = cg_clamp_u8(0.299 * r + 0.587 * g + 0.114 * b);
+        img->px[i * 4u + 0u] = v;
+        img->px[i * 4u + 1u] = v;
+        img->px[i * 4u + 2u] = v;
+    }
+}
+
+static inline void cg_filter_invert(CgImage *img) {
+    if (!cg_img_valid(img))
+        return;
+    size_t n = (size_t)img->w * (size_t)img->h;
+    for (size_t i = 0; i < n; i++) {
+        img->px[i * 4u + 0u] = (unsigned char)(255 - img->px[i * 4u + 0u]);
+        img->px[i * 4u + 1u] = (unsigned char)(255 - img->px[i * 4u + 1u]);
+        img->px[i * 4u + 2u] = (unsigned char)(255 - img->px[i * 4u + 2u]);
+    }
+}
+
+/* delta in [-1, 1], mapped to [-255, 255]. */
+static inline void cg_filter_brightness(CgImage *img, double delta) {
+    if (!cg_img_valid(img))
+        return;
+    double add = delta * 255.0;
+    size_t n = (size_t)img->w * (size_t)img->h;
+    for (size_t i = 0; i < n; i++) {
+        for (int c = 0; c < 3; c++)
+            img->px[i * 4u + (size_t)c] = cg_clamp_u8((double)img->px[i * 4u + (size_t)c] + add);
+    }
+}
+
+/* amount in [-1, 1]: positive steepens contrast around mid-grey. */
+static inline void cg_filter_contrast(CgImage *img, double amount) {
+    if (!cg_img_valid(img))
+        return;
+    double factor = 1.0 + cg_clamp_d(amount, -1.0, 1.0);
+    size_t n = (size_t)img->w * (size_t)img->h;
+    for (size_t i = 0; i < n; i++) {
+        for (int c = 0; c < 3; c++) {
+            double v = (double)img->px[i * 4u + (size_t)c];
+            img->px[i * 4u + (size_t)c] = cg_clamp_u8((v - 128.0) * factor + 128.0);
+        }
+    }
+}
+
+/* Blends a filtered result over the original according to a selection mask
+ * (0 = keep original, 255 = take the filtered pixel). */
+static inline void cg_blend_masked(CgImage *dst, const CgImage *filtered, CPLUS_NULLABLE const unsigned char *mask) {
+    if (!cg_img_valid(dst) || !cg_img_valid(filtered))
+        return;
+    if (dst->w != filtered->w || dst->h != filtered->h)
+        return;
+    size_t n = (size_t)dst->w * (size_t)dst->h;
+    if (mask == nullptr) {
+        memcpy(dst->px, filtered->px, n * 4u);
+        return;
+    }
+    for (size_t i = 0; i < n; i++) {
+        double t = (double)mask[i] / 255.0;
+        if (t <= 0.0)
+            continue;
+        if (t >= 1.0) {
+            memcpy(dst->px + i * 4u, filtered->px + i * 4u, 4u);
+            continue;
+        }
+        for (int c = 0; c < 4; c++) {
+            double a = (double)dst->px[i * 4u + (size_t)c];
+            double b = (double)filtered->px[i * 4u + (size_t)c];
+            dst->px[i * 4u + (size_t)c] = cg_clamp_u8(a + (b - a) * t);
+        }
+    }
+}
+
+#endif

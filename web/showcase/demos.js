@@ -193,6 +193,18 @@ window.CPLUS_DEMOS = [
     "reason": "Native AppKit + WebKit window; macOS-only desktop app."
   },
   {
+    "id": "cgimp",
+    "name": "cgimp",
+    "category": "Desktop apps",
+    "summary": "Layered raster image editor in Modern C+: brush/pencil/eraser/fill, rect and lasso selections, move/scale/crop/rotate/flip, gaussian blur, sharpen, levels, threshold and 32-step undo/redo over PNG/JPEG/BMP, with an SDL3 GUI and a headless filter CLI.",
+    "source": "apps/cgimp",
+    "sourceUrl": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/apps/cgimp/README.md",
+    "run": "cd apps/cgimp && ./build.sh && ./bin/cgimp gui samples/landscape.png",
+    "mode": "local",
+    "screenshot": "shots/cgimp-editor.png",
+    "reason": "Native SDL3 window; macOS arm64 binary shipped, Linux builds from source."
+  },
+  {
     "id": "macos-launcher",
     "name": "macos-launcher",
     "category": "Desktop apps",

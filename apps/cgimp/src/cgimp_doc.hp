@@ -1,0 +1,560 @@
+/* cgimp document model: a stack of RGBA layers, a selection mask and a
+ * snapshot-based undo/redo history shared by the GUI and --selftest.
+ */
+#ifndef CGIMP_DOC_HP
+#define CGIMP_DOC_HP
+
+#include "cgimp_filter.hp"
+#include "cgimp_ops.hp"
+
+#define CG_FX_BLUR 0
+#define CG_FX_SHARPEN 1
+#define CG_FX_LEVELS 2
+#define CG_FX_THRESHOLD 3
+#define CG_FX_GRAYSCALE 4
+#define CG_FX_INVERT 5
+#define CG_FX_BRIGHTNESS 6
+#define CG_FX_CONTRAST 7
+
+#define CG_LAYER_MAX 32
+#define CG_HISTORY_MAX 32
+
+typedef struct {
+    char name[64];
+    CgImage img;
+    int visible;
+    double opacity; /* 0..1 */
+    int blend;      /* CG_BLEND_* */
+} CgLayer;
+
+typedef struct {
+    int w;
+    int h;
+    CPLUS_NULLABLE CgLayer *layers;
+    int n;
+    int cap;
+    int active;
+    CPLUS_NULLABLE unsigned char *sel; /* NULL when nothing is selected */
+} CgDoc;
+
+/* ---- selection helpers ---- */
+
+static inline void cg_doc_sel_none(CgDoc *d) {
+    if (d->sel != nullptr)
+        free(d->sel);
+    d->sel = nullptr;
+}
+
+static inline int cg_doc_sel_ensure(CgDoc *d) {
+    if (d->sel == nullptr) {
+        d->sel = cg_mask_calloc(d->w, d->h);
+        if (d->sel == nullptr)
+            return -1;
+    }
+    return 0;
+}
+
+static inline void cg_doc_sel_drop_if_empty(CgDoc *d) {
+    if (d->sel != nullptr && cg_mask_count(d->sel, d->w, d->h) == 0) {
+        free(d->sel);
+        d->sel = nullptr;
+    }
+}
+
+static inline void cg_doc_sel_all(CgDoc *d) {
+    if (cg_doc_sel_ensure(d) != 0)
+        return;
+    memset(d->sel, 255, (size_t)d->w * (size_t)d->h);
+}
+
+static inline void cg_doc_sel_rect(CgDoc *d, int x, int y, int w, int h) {
+    if (cg_doc_sel_ensure(d) != 0)
+        return;
+    memset(d->sel, 0, (size_t)d->w * (size_t)d->h);
+    cg_mask_fill_rect(d->sel, d->w, d->h, x, y, w, h, 255);
+    cg_doc_sel_drop_if_empty(d);
+}
+
+static inline void cg_doc_sel_lasso(CgDoc *d, const double *xs, const double *ys, int n) {
+    if (cg_doc_sel_ensure(d) != 0)
+        return;
+    memset(d->sel, 0, (size_t)d->w * (size_t)d->h);
+    cg_mask_fill_polygon(d->sel, d->w, d->h, xs, ys, n, 255);
+    cg_doc_sel_drop_if_empty(d);
+}
+
+static inline void cg_doc_sel_invert(CgDoc *d) {
+    if (d->sel == nullptr) {
+        cg_doc_sel_all(d);
+        return;
+    }
+    cg_mask_invert(d->sel, d->w, d->h);
+    cg_doc_sel_drop_if_empty(d);
+}
+
+static inline double cg_doc_sel_coverage(CPLUS_NULLABLE const CgDoc *d) {
+    if (d == nullptr || d->sel == nullptr)
+        return 0.0;
+    return (double)cg_mask_count(d->sel, d->w, d->h) / ((double)d->w * (double)d->h);
+}
+
+/* ---- layers ---- */
+
+static inline CPLUS_NULLABLE CgLayer *cg_doc_active_layer(CgDoc *d) {
+    if (d->n <= 0 || d->active < 0 || d->active >= d->n)
+        return nullptr;
+    return &d->layers[d->active];
+}
+
+static inline int cg_doc_reserve(CgDoc *d, int need) {
+    if (need <= d->cap)
+        return 0;
+    int ncap = d->cap == 0 ? 4 : d->cap * 2;
+    while (ncap < need)
+        ncap *= 2;
+    CgLayer *nl = (CgLayer *)realloc(d->layers, (size_t)ncap * sizeof(CgLayer));
+    if (nl == nullptr)
+        return -1;
+    d->layers = nl;
+    d->cap = ncap;
+    return 0;
+}
+
+static inline CPLUS_NULLABLE CgDoc *cg_doc_new(int w, int h, CgRgba bg) {
+    if (w <= 0 || h <= 0 || w > 32768 || h > 32768)
+        return nullptr;
+    CgDoc *d = (CgDoc *)calloc(1, sizeof(CgDoc));
+    if (d == nullptr)
+        return nullptr;
+    d->w = w;
+    d->h = h;
+    d->sel = nullptr;
+    if (cg_doc_reserve(d, 1) != 0) {
+        free(d);
+        return nullptr;
+    }
+    CgImage im = cg_img_new_fill(w, h, bg);
+    if (!cg_img_valid(&im)) {
+        free(d->layers);
+        free(d);
+        return nullptr;
+    }
+    CgLayer *l = &d->layers[0];
+    snprintf(l->name, sizeof(l->name), "Background");
+    l->img = im;
+    l->visible = 1;
+    l->opacity = 1.0;
+    l->blend = CG_BLEND_NORMAL;
+    d->n = 1;
+    d->active = 0;
+    return d;
+}
+
+/* Wraps a decoded image as a one-layer document; takes ownership of *img. */
+static inline CPLUS_NULLABLE CgDoc *cg_doc_from_image(CPLUS_NULLABLE CgImage *img) {
+    if (img == nullptr || !cg_img_valid(img))
+        return nullptr;
+    CgDoc *d = (CgDoc *)calloc(1, sizeof(CgDoc));
+    if (d == nullptr)
+        return nullptr;
+    d->w = img->w;
+    d->h = img->h;
+    if (cg_doc_reserve(d, 1) != 0) {
+        free(d);
+        return nullptr;
+    }
+    CgLayer *l = &d->layers[0];
+    snprintf(l->name, sizeof(l->name), "Background");
+    l->img = *img;
+    l->visible = 1;
+    l->opacity = 1.0;
+    l->blend = CG_BLEND_NORMAL;
+    d->n = 1;
+    d->active = 0;
+    *img = cg_img_empty();
+    return d;
+}
+
+static inline void cg_doc_free(CPLUS_NULLABLE CgDoc *d) {
+    if (d == nullptr)
+        return;
+    for (int i = 0; i < d->n; i++)
+        cg_img_free(&d->layers[i].img);
+    free(d->layers);
+    cg_doc_sel_none(d);
+    free(d);
+}
+
+static inline CPLUS_NULLABLE CgDoc *cg_doc_clone(CPLUS_NULLABLE const CgDoc *src) {
+    if (src == nullptr)
+        return nullptr;
+    CgDoc *d = (CgDoc *)calloc(1, sizeof(CgDoc));
+    if (d == nullptr)
+        return nullptr;
+    d->w = src->w;
+    d->h = src->h;
+    d->active = src->active;
+    if (cg_doc_reserve(d, src->n) != 0) {
+        free(d);
+        return nullptr;
+    }
+    for (int i = 0; i < src->n; i++) {
+        d->layers[i] = src->layers[i];
+        d->layers[i].img = cg_img_copy(&src->layers[i].img);
+        if (!cg_img_valid(&d->layers[i].img)) {
+            d->n = i;
+            cg_doc_free(d);
+            return nullptr;
+        }
+    }
+    d->n = src->n;
+    if (src->sel != nullptr) {
+        d->sel = (unsigned char *)malloc((size_t)src->w * (size_t)src->h);
+        if (d->sel == nullptr) {
+            cg_doc_free(d);
+            return nullptr;
+        }
+        memcpy(d->sel, src->sel, (size_t)src->w * (size_t)src->h);
+    }
+    return d;
+}
+
+static inline void cg_doc_render(CPLUS_NULLABLE const CgDoc *d, CgImage *out) {
+    if (out == nullptr)
+        return;
+    *out = cg_img_new(d->w, d->h);
+    if (!cg_img_valid(out))
+        return;
+    for (int i = 0; i < d->n; i++) {
+        const CgLayer *l = &d->layers[i];
+        if (!l->visible)
+            continue;
+        cg_compose_layer(out, &l->img, l->opacity, l->blend);
+    }
+}
+
+static inline int cg_doc_add_layer(CgDoc *d, CPLUS_NULLABLE const char *name) {
+    if (d->n >= CG_LAYER_MAX)
+        return -1;
+    if (cg_doc_reserve(d, d->n + 1) != 0)
+        return -1;
+    CgImage im = cg_img_new(d->w, d->h);
+    if (!cg_img_valid(&im))
+        return -1;
+    int at = d->active + 1;
+    if (at < 0) at = 0;
+    if (at > d->n) at = d->n;
+    for (int i = d->n; i > at; i--)
+        d->layers[i] = d->layers[i - 1];
+    CgLayer *l = &d->layers[at];
+    memset(l, 0, sizeof(*l));
+    if (name != nullptr && *name != 0)
+        snprintf(l->name, sizeof(l->name), "%s", name);
+    else
+        snprintf(l->name, sizeof(l->name), "Layer %d", d->n + 1);
+    l->img = im;
+    l->visible = 1;
+    l->opacity = 1.0;
+    l->blend = CG_BLEND_NORMAL;
+    d->n++;
+    d->active = at;
+    return at;
+}
+
+static inline int cg_doc_duplicate_layer(CgDoc *d) {
+    if (d->n <= 0 || d->n >= CG_LAYER_MAX)
+        return -1;
+    CgLayer *src = cg_doc_active_layer(d);
+    if (src == nullptr)
+        return -1;
+    if (cg_doc_reserve(d, d->n + 1) != 0)
+        return -1;
+    CgImage copy = cg_img_copy(&src->img);
+    if (!cg_img_valid(&copy))
+        return -1;
+    src = &d->layers[d->active]; /* reserve may move the array */
+    int at = d->active + 1;
+    for (int i = d->n; i > at; i--)
+        d->layers[i] = d->layers[i - 1];
+    CgLayer *l = &d->layers[at];
+    memset(l, 0, sizeof(*l));
+    snprintf(l->name, sizeof(l->name), "%.50s copy", src->name);
+    l->img = copy;
+    l->visible = src->visible;
+    l->opacity = src->opacity;
+    l->blend = src->blend;
+    d->n++;
+    d->active = at;
+    return at;
+}
+
+static inline int cg_doc_delete_layer(CgDoc *d) {
+    if (d->n <= 1 || d->active < 0 || d->active >= d->n)
+        return -1;
+    cg_img_free(&d->layers[d->active].img);
+    for (int i = d->active; i < d->n - 1; i++)
+        d->layers[i] = d->layers[i + 1];
+    d->n--;
+    if (d->active >= d->n)
+        d->active = d->n - 1;
+    return 0;
+}
+
+/* dir +1 moves the active layer up (towards the top of the stack). */
+static inline int cg_doc_move_layer(CgDoc *d, int dir) {
+    int to = d->active + dir;
+    if (d->active < 0 || d->active >= d->n || to < 0 || to >= d->n)
+        return 0;
+    CgLayer tmp = d->layers[d->active];
+    d->layers[d->active] = d->layers[to];
+    d->layers[to] = tmp;
+    d->active = to;
+    return 1;
+}
+
+static inline int cg_doc_merge_down(CgDoc *d) {
+    if (d->active <= 0 || d->active >= d->n)
+        return -1;
+    CgLayer *top = &d->layers[d->active];
+    CgLayer *bot = &d->layers[d->active - 1];
+    if (top->visible)
+        cg_compose_layer(&bot->img, &top->img, top->opacity, top->blend);
+    bot->opacity = 1.0;
+    bot->visible = 1;
+    bot->blend = CG_BLEND_NORMAL;
+    cg_img_free(&top->img);
+    for (int i = d->active; i < d->n - 1; i++)
+        d->layers[i] = d->layers[i + 1];
+    d->n--;
+    d->active--;
+    return 0;
+}
+
+/* ---- document-wide geometry ---- */
+
+static inline void cg_doc_resize(CgDoc *d, int nw, int nh, int filter) {
+    cg_doc_sel_none(d);
+    for (int i = 0; i < d->n; i++) {
+        CgImage r = cg_resize(&d->layers[i].img, nw, nh, filter);
+        if (!cg_img_valid(&r))
+            return;
+        cg_img_free(&d->layers[i].img);
+        d->layers[i].img = r;
+    }
+    d->w = nw;
+    d->h = nh;
+}
+
+static inline int cg_doc_crop(CgDoc *d, int x, int y, int w, int h) {
+    if (w <= 0 || h <= 0 || x < 0 || y < 0 || x + w > d->w || y + h > d->h)
+        return -1;
+    for (int i = 0; i < d->n; i++) {
+        CgImage out;
+        if (cg_crop(&d->layers[i].img, x, y, w, h, &out) != 0)
+            return -1;
+        cg_img_free(&d->layers[i].img);
+        d->layers[i].img = out;
+    }
+    d->w = w;
+    d->h = h;
+    cg_doc_sel_none(d);
+    return 0;
+}
+
+static inline void cg_doc_rotate(CgDoc *d, double degrees, CgRgba bg) {
+    cg_doc_sel_none(d);
+    int nw = 0, nh = 0;
+    for (int i = 0; i < d->n; i++) {
+        CgImage r = cg_rotate(&d->layers[i].img, degrees, bg);
+        if (!cg_img_valid(&r))
+            return;
+        cg_img_free(&d->layers[i].img);
+        d->layers[i].img = r;
+        nw = r.w;
+        nh = r.h;
+    }
+    if (nw > 0 && nh > 0) {
+        d->w = nw;
+        d->h = nh;
+    }
+}
+
+static inline void cg_doc_flip(CgDoc *d, int horizontal) {
+    for (int i = 0; i < d->n; i++) {
+        CgImage r = cg_flip(&d->layers[i].img, horizontal);
+        if (!cg_img_valid(&r))
+            return;
+        cg_img_free(&d->layers[i].img);
+        d->layers[i].img = r;
+    }
+    if (horizontal != 0 && d->sel != nullptr) {
+        for (int y = 0; y < d->h; y++) {
+            for (int x = 0; x < d->w / 2; x++) {
+                size_t a = (size_t)y * (size_t)d->w + (size_t)x;
+                size_t b = (size_t)y * (size_t)d->w + (size_t)(d->w - 1 - x);
+                unsigned char tmp = d->sel[a];
+                d->sel[a] = d->sel[b];
+                d->sel[b] = tmp;
+            }
+        }
+    }
+}
+
+/* ---- generic filter dispatch (single bitmap) ---- */
+
+static inline void cg_fx_apply(CgImage *img, int which, double a, double b, double c) {
+    switch (which) {
+        case CG_FX_BLUR: cg_filter_blur(img, a); break;
+        case CG_FX_SHARPEN: cg_filter_sharpen(img, a); break;
+        case CG_FX_LEVELS: cg_filter_levels(img, a, b, c); break;
+        case CG_FX_THRESHOLD: cg_filter_threshold(img, a); break;
+        case CG_FX_GRAYSCALE: cg_filter_grayscale(img); break;
+        case CG_FX_INVERT: cg_filter_invert(img); break;
+        case CG_FX_BRIGHTNESS: cg_filter_brightness(img, a); break;
+        case CG_FX_CONTRAST: cg_filter_contrast(img, a); break;
+        default: break;
+    }
+}
+
+/* Applies a filter to a layer, honouring the document selection. */
+static inline void cg_doc_fx_layer(CgImage *img, int which, double a, double b, double c, CPLUS_NULLABLE const unsigned char *sel) {
+    if (!cg_img_valid(img))
+        return;
+    if (sel == nullptr) {
+        cg_fx_apply(img, which, a, b, c);
+        return;
+    }
+    CgImage copy = cg_img_copy(img);
+    if (!cg_img_valid(&copy))
+        return;
+    cg_fx_apply(&copy, which, a, b, c);
+    cg_blend_masked(img, &copy, sel);
+    cg_img_free(&copy);
+}
+
+/* ---- undo / redo history (one full snapshot per step) ---- */
+
+typedef struct {
+    CPLUS_NULLABLE CgDoc **states;
+    CPLUS_NULLABLE char (*labels)[48];
+    int n;
+    int cur;
+    int cap;
+    int max_states;
+} CgHist;
+
+static inline void cg_hist_free(CPLUS_NULLABLE CgHist *h) {
+    if (h == nullptr)
+        return;
+    for (int i = 0; i < h->n; i++)
+        cg_doc_free(h->states[i]);
+    free(h->states);
+    free(h->labels);
+    memset(h, 0, sizeof(*h));
+}
+
+static inline int cg_hist_init(CgHist *h, const CgDoc *doc, int max_states) {
+    memset(h, 0, sizeof(*h));
+    if (max_states < 2)
+        max_states = 2;
+    h->max_states = max_states;
+    h->cap = max_states + 1;
+    h->states = (CgDoc **)calloc((size_t)h->cap, sizeof(CgDoc *));
+    h->labels = (char (*)[48])calloc((size_t)h->cap, 48u);
+    if (h->states == nullptr || h->labels == (char (*)[48])0) {
+        cg_hist_free(h);
+        return -1;
+    }
+    h->states[0] = cg_doc_clone(doc);
+    if (h->states[0] == nullptr) {
+        cg_hist_free(h);
+        return -1;
+    }
+    snprintf(h->labels[0], 48, "Open");
+    h->n = 1;
+    h->cur = 0;
+    return 0;
+}
+
+static inline int cg_hist_commit(CgHist *h, const CgDoc *doc, CPLUS_NULLABLE const char *label) {
+    if (h == nullptr || doc == nullptr)
+        return -1;
+    for (int i = h->cur + 1; i < h->n; i++)
+        cg_doc_free(h->states[i]);
+    h->n = h->cur + 1;
+    if (h->n >= h->cap) {
+        /* drop the oldest snapshot to make room */
+        cg_doc_free(h->states[0]);
+        for (int i = 1; i < h->n; i++) {
+            h->states[i - 1] = h->states[i];
+            memcpy(h->labels[i - 1], h->labels[i], 48u);
+        }
+        h->n--;
+        h->cur--;
+    }
+    CgDoc *snap = cg_doc_clone(doc);
+    if (snap == nullptr)
+        return -1;
+    h->states[h->n] = snap;
+    snprintf(h->labels[h->n], 48, "%s", label != nullptr ? label : "Edit");
+    h->cur = h->n;
+    h->n++;
+    return 0;
+}
+
+static inline int cg_hist_can_undo(CPLUS_NULLABLE const CgHist *h) {
+    return h != nullptr && h->cur > 0;
+}
+
+static inline int cg_hist_can_redo(CPLUS_NULLABLE const CgHist *h) {
+    return h != nullptr && h->cur + 1 < h->n;
+}
+
+/* Returns a fresh clone of the previous/next state, or NULL at the ends. */
+static inline CPLUS_NULLABLE CgDoc *cg_hist_undo(CgHist *h) {
+    if (!cg_hist_can_undo(h))
+        return nullptr;
+    CgDoc *snap = cg_doc_clone(h->states[h->cur - 1]);
+    if (snap != nullptr)
+        h->cur--;
+    return snap;
+}
+
+static inline CPLUS_NULLABLE CgDoc *cg_hist_redo(CgHist *h) {
+    if (!cg_hist_can_redo(h))
+        return nullptr;
+    CgDoc *snap = cg_doc_clone(h->states[h->cur + 1]);
+    if (snap != nullptr)
+        h->cur++;
+    return snap;
+}
+
+static inline const char *cg_hist_undo_label(CPLUS_NULLABLE const CgHist *h) {
+    if (!cg_hist_can_undo(h))
+        return "";
+    return h->labels[h->cur];
+}
+
+static inline const char *cg_hist_redo_label(CPLUS_NULLABLE const CgHist *h) {
+    if (!cg_hist_can_redo(h))
+        return "";
+    return h->labels[h->cur + 1];
+}
+
+/* History size in bytes (snapshots x doc bytes) - used by --selftest. */
+static inline size_t cg_hist_bytes(CPLUS_NULLABLE const CgHist *h) {
+    if (h == nullptr)
+        return 0;
+    size_t total = 0;
+    for (int i = 0; i < h->n; i++) {
+        const CgDoc *d = h->states[i];
+        total += sizeof(CgDoc);
+        for (int j = 0; j < d->n; j++)
+            total += (size_t)d->layers[j].img.w * (size_t)d->layers[j].img.h * 4u;
+        if (d->sel != nullptr)
+            total += (size_t)d->w * (size_t)d->h;
+    }
+    return total;
+}
+
+#endif
