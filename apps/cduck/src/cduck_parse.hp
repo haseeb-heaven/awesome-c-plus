@@ -1,0 +1,958 @@
+/* cduck_parse.hp — recursive-descent parser for the cduck SQL subset. */
+#ifndef CDUCK_PARSE_HP
+#define CDUCK_PARSE_HP
+
+typedef struct Parser {
+    Lexer lx;
+    Token cur;
+    Token peek;
+    int has_peek;
+    int failed;
+    const char *src;
+} Parser;
+
+static void p_advance(Parser *p) {
+    if (p->has_peek) {
+        p->cur = p->peek;
+        p->has_peek = 0;
+    } else {
+        p->cur = lex_next(&p->lx);
+    }
+    if (p->cur.kind == TK_INVALID && !p->failed) p->failed = 1;
+}
+
+static Token p_peek(Parser *p) {
+    if (!p->has_peek) {
+        p->peek = lex_next(&p->lx);
+        p->has_peek = 1;
+        if (p->peek.kind == TK_INVALID && !p->failed) p->failed = 1;
+    }
+    return p->peek;
+}
+
+static void p_init(Parser *p, const char *sql) {
+    memset(p, 0, sizeof(*p));
+    p->src = sql;
+    lex_init(&p->lx, sql);
+    p->cur = lex_next(&p->lx);
+    if (p->cur.kind == TK_INVALID) p->failed = 1;
+}
+
+static void p_fail(Parser *p, const char *msg) {
+    if (p->failed) return;
+    p->failed = 1;
+    int off = (int)(p->cur.s - p->src);
+    if (p->cur.kind == TK_EOF) set_err("syntax error at end of statement: %s", msg);
+    else set_err("syntax error at position %d near '%.*s': %s", off, p->cur.len > 24 ? 24 : p->cur.len,
+                 p->cur.s ? p->cur.s : "", msg);
+}
+
+static int tok_kw(Token *t, const char *kw) {
+    if (t->kind != TK_IDENT) return 0;
+    return kw_eq(t->s, t->len, kw);
+}
+
+static int p_is_kw(Parser *p, const char *kw) { return tok_kw(&p->cur, kw); }
+
+static int p_accept_kw(Parser *p, const char *kw) {
+    if (p_is_kw(p, kw)) {
+        p_advance(p);
+        return 1;
+    }
+    return 0;
+}
+
+static int p_expect_kind(Parser *p, TokKind k, const char *what) {
+    if (p->cur.kind != k) {
+        char buf[96];
+        snprintf(buf, sizeof(buf), "expected %s", what);
+        p_fail(p, buf);
+        return 0;
+    }
+    p_advance(p);
+    return 1;
+}
+
+static int p_expect_kw(Parser *p, const char *kw) {
+    if (!p_is_kw(p, kw)) {
+        char buf[96];
+        snprintf(buf, sizeof(buf), "expected %s", kw);
+        p_fail(p, buf);
+        return 0;
+    }
+    p_advance(p);
+    return 1;
+}
+
+static char *p_take_ident(Parser *p) {
+    if (p->cur.kind != TK_IDENT && p->cur.kind != TK_QIDENT) {
+        p_fail(p, "expected identifier");
+        return nullptr;
+    }
+    char *s;
+    if (p->cur.kind == TK_QIDENT) {
+        s = qm_strndup(p->cur.str ? p->cur.str : "", p->cur.slen);
+    } else {
+        s = qm_strndup(p->cur.s, p->cur.len);
+    }
+    p_advance(p);
+    return s;
+}
+
+static Expr *parse_expr(Parser *p);
+static Expr *parse_or(Parser *p);
+static Expr *parse_and(Parser *p);
+static Expr *parse_not(Parser *p);
+static Expr *parse_cmp(Parser *p);
+static Expr *parse_add(Parser *p);
+static Expr *parse_mul(Parser *p);
+static Expr *parse_unary(Parser *p);
+static Expr *parse_primary(Parser *p);
+
+static int is_clause_kw(Token *t) {
+    static const char *kws[] = {"FROM", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET",
+                                "UNION", "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "CROSS",
+                                "ON", "USING", "AS", "ASC", "DESC", "NULLS", "OVER", "WHEN",
+                                "THEN", "ELSE", "END", "AND", "OR", "BY", "IN", "IS", "LIKE",
+                                "ILIKE", "BETWEEN", "NOT", "SET", "INTO", "VALUES"};
+    for (int i = 0; i < (int)(sizeof(kws) / sizeof(kws[0])); i++) {
+        if (tok_kw(t, kws[i])) return 1;
+    }
+    return 0;
+}
+
+static Expr *parse_case(Parser *p) {
+    /* current token is CASE */
+    p_advance(p);
+    Expr *e = ex_new(EX_CASE);
+    if (!p_is_kw(p, "WHEN")) {
+        e->lhs = parse_expr(p);
+        if (e->lhs == nullptr) return nullptr;
+    }
+    int nwhen = 0;
+    while (p_accept_kw(p, "WHEN")) {
+        Expr *w = parse_expr(p);
+        if (w == nullptr) return nullptr;
+        if (!p_expect_kw(p, "THEN")) return nullptr;
+        Expr *t = parse_expr(p);
+        if (t == nullptr) return nullptr;
+        ex_add_arg(e, w);
+        ex_add_arg(e, t);
+        nwhen++;
+    }
+    if (nwhen == 0) {
+        p_fail(p, "CASE requires at least one WHEN");
+        return nullptr;
+    }
+    if (p_accept_kw(p, "ELSE")) {
+        Expr *el = parse_expr(p);
+        if (el == nullptr) return nullptr;
+        ex_add_arg(e, el);
+    }
+    if (!p_expect_kw(p, "END")) return nullptr;
+    return e;
+}
+
+static int parse_cast_type(Parser *p) {
+    if (p_is_kw(p, "INT") || p_is_kw(p, "INTEGER") || p_is_kw(p, "BIGINT") || p_is_kw(p, "SMALLINT")) {
+        p_advance(p);
+        return TY_INT;
+    }
+    if (p_is_kw(p, "DOUBLE") || p_is_kw(p, "REAL") || p_is_kw(p, "FLOAT")) {
+        p_advance(p);
+        if (p_is_kw(p, "PRECISION")) p_advance(p);
+        return TY_DOUBLE;
+    }
+    if (p_is_kw(p, "STRING") || p_is_kw(p, "TEXT") || p_is_kw(p, "VARCHAR") || p_is_kw(p, "CHAR")) {
+        p_advance(p);
+        if (p->cur.kind == TK_LPAREN) {
+            p_advance(p);
+            while (p->cur.kind != TK_RPAREN && p->cur.kind != TK_EOF) p_advance(p);
+            if (!p_expect_kind(p, TK_RPAREN, "')'")) return -1;
+        }
+        return TY_STR;
+    }
+    if (p_is_kw(p, "BOOL") || p_is_kw(p, "BOOLEAN")) {
+        p_advance(p);
+        return TY_BOOL;
+    }
+    p_fail(p, "unknown CAST target type");
+    return -1;
+}
+
+static Expr *parse_cast(Parser *p) {
+    p_advance(p); /* CAST */
+    if (!p_expect_kind(p, TK_LPAREN, "'('")) return nullptr;
+    Expr *e = ex_new(EX_CAST);
+    e->lhs = parse_expr(p);
+    if (e->lhs == nullptr) return nullptr;
+    if (!p_expect_kw(p, "AS")) return nullptr;
+    e->cast_type = parse_cast_type(p);
+    if (e->cast_type < 0) return nullptr;
+    if (!p_expect_kind(p, TK_RPAREN, "')'")) return nullptr;
+    return e;
+}
+
+static int func_lookup_agg(const char *name, int len) {
+    if (kw_eq(name, len, "count")) return AG_COUNT;
+    if (kw_eq(name, len, "sum")) return AG_SUM;
+    if (kw_eq(name, len, "avg")) return AG_AVG;
+    if (kw_eq(name, len, "min")) return AG_MIN;
+    if (kw_eq(name, len, "max")) return AG_MAX;
+    return -1;
+}
+
+static int func_lookup_window(const char *name, int len) {
+    if (kw_eq(name, len, "row_number")) return WF_ROW_NUMBER;
+    if (kw_eq(name, len, "rank")) return WF_RANK;
+    if (kw_eq(name, len, "dense_rank")) return WF_DENSE_RANK;
+    if (kw_eq(name, len, "ntile")) return WF_NTILE;
+    if (kw_eq(name, len, "lag")) return WF_LAG;
+    if (kw_eq(name, len, "lead")) return WF_LEAD;
+    if (kw_eq(name, len, "first_value")) return WF_FIRST_VALUE;
+    if (kw_eq(name, len, "last_value")) return WF_LAST_VALUE;
+    return -1;
+}
+
+static int func_lookup_scalar(const char *name, int len) {
+    if (kw_eq(name, len, "abs")) return FN_ABS;
+    if (kw_eq(name, len, "round")) return FN_ROUND;
+    if (kw_eq(name, len, "floor")) return FN_FLOOR;
+    if (kw_eq(name, len, "ceil") || kw_eq(name, len, "ceiling")) return FN_CEIL;
+    if (kw_eq(name, len, "sqrt")) return FN_SQRT;
+    if (kw_eq(name, len, "power") || kw_eq(name, len, "pow")) return FN_POWER;
+    if (kw_eq(name, len, "mod")) return FN_MOD;
+    if (kw_eq(name, len, "length") || kw_eq(name, len, "char_length")) return FN_LENGTH;
+    if (kw_eq(name, len, "upper")) return FN_UPPER;
+    if (kw_eq(name, len, "lower")) return FN_LOWER;
+    if (kw_eq(name, len, "substr") || kw_eq(name, len, "substring")) return FN_SUBSTR;
+    if (kw_eq(name, len, "trim")) return FN_TRIM;
+    if (kw_eq(name, len, "ltrim")) return FN_LTRIM;
+    if (kw_eq(name, len, "rtrim")) return FN_RTRIM;
+    if (kw_eq(name, len, "replace")) return FN_REPLACE;
+    if (kw_eq(name, len, "concat")) return FN_CONCAT;
+    if (kw_eq(name, len, "coalesce")) return FN_COALESCE;
+    if (kw_eq(name, len, "nullif")) return FN_NULLIF;
+    if (kw_eq(name, len, "ifnull")) return FN_IFNULL;
+    if (kw_eq(name, len, "greatest")) return FN_GREATEST;
+    if (kw_eq(name, len, "least")) return FN_LEAST;
+    if (kw_eq(name, len, "typeof")) return FN_TYPEOF;
+    return -1;
+}
+
+static int parse_frame_bound(Parser *p, int *kind, int *n) {
+    *n = 0;
+    if (p_accept_kw(p, "UNBOUNDED")) {
+        if (p_accept_kw(p, "PRECEDING")) {
+            *kind = 0;
+            return 1;
+        }
+        if (p_accept_kw(p, "FOLLOWING")) {
+            *kind = 4;
+            return 1;
+        }
+        p_fail(p, "expected PRECEDING or FOLLOWING after UNBOUNDED");
+        return 0;
+    }
+    if (p_accept_kw(p, "CURRENT")) {
+        if (!p_expect_kw(p, "ROW")) return 0;
+        *kind = 2;
+        return 1;
+    }
+    if (p->cur.kind == TK_INT) {
+        int64_t v = p->cur.ival;
+        if (v < 0 || v > 1000000000LL) {
+            p_fail(p, "frame offset out of range");
+            return 0;
+        }
+        *n = (int)v;
+        p_advance(p);
+        if (p_accept_kw(p, "PRECEDING")) {
+            *kind = 1;
+            return 1;
+        }
+        if (p_accept_kw(p, "FOLLOWING")) {
+            *kind = 3;
+            return 1;
+        }
+        p_fail(p, "expected PRECEDING or FOLLOWING after frame offset");
+        return 0;
+    }
+    p_fail(p, "expected frame bound");
+    return 0;
+}
+
+static int parse_window_spec(Parser *p, Expr *e) {
+    if (!p_expect_kind(p, TK_LPAREN, "'(' after OVER")) return 0;
+    if (p_accept_kw(p, "PARTITION")) {
+        if (!p_expect_kw(p, "BY")) return 0;
+        for (;;) {
+            Expr *pe = parse_expr(p);
+            if (pe == nullptr) return 0;
+            ex_add_part(e, pe);
+            if (p->cur.kind != TK_COMMA) break;
+            p_advance(p);
+        }
+    }
+    if (p_accept_kw(p, "ORDER")) {
+        if (!p_expect_kw(p, "BY")) return 0;
+        for (;;) {
+            OrderItem it;
+            memset(&it, 0, sizeof(it));
+            it.e = parse_expr(p);
+            if (it.e == nullptr) return 0;
+            if (p_accept_kw(p, "DESC")) it.desc = 1;
+            else p_accept_kw(p, "ASC");
+            if (p_accept_kw(p, "NULLS")) {
+                if (p_accept_kw(p, "FIRST")) { it.nulls_first = 1; it.nulls_set = 1; }
+                else if (p_accept_kw(p, "LAST")) { it.nulls_first = 0; it.nulls_set = 1; }
+                else { p_fail(p, "expected FIRST or LAST after NULLS"); return 0; }
+            }
+            ex_add_order(e, it);
+            if (p->cur.kind != TK_COMMA) break;
+            p_advance(p);
+        }
+    }
+    if (p_is_kw(p, "ROWS") || p_is_kw(p, "RANGE")) {
+        e->frame_unit = p_is_kw(p, "ROWS") ? 0 : 1;
+        e->has_frame = 1;
+        p_advance(p);
+        if (p_accept_kw(p, "BETWEEN")) {
+            if (!parse_frame_bound(p, &e->fstart_kind, &e->fstart_n)) return 0;
+            if (!p_expect_kw(p, "AND")) return 0;
+            if (!parse_frame_bound(p, &e->fend_kind, &e->fend_n)) return 0;
+        } else {
+            if (!parse_frame_bound(p, &e->fstart_kind, &e->fstart_n)) return 0;
+            e->fend_kind = 2;
+            e->fend_n = 0;
+        }
+    }
+    if (!p_expect_kind(p, TK_RPAREN, "')'")) return 0;
+    return 1;
+}
+
+static Expr *parse_func_call(Parser *p, const char *name, int namelen) {
+    /* current token is '(' */
+    p_advance(p);
+    Expr *e = ex_new(EX_FUNC);
+    int agg = func_lookup_agg(name, namelen);
+    int win = func_lookup_window(name, namelen);
+    int scalar = func_lookup_scalar(name, namelen);
+
+    if (p_accept_kw(p, "DISTINCT")) {
+        if (agg < 0) {
+            p_fail(p, "DISTINCT is only valid inside an aggregate function");
+            return nullptr;
+        }
+        e->agg_distinct = 1;
+    }
+    if (p->cur.kind == TK_STAR && p_peek(p).kind == TK_RPAREN) {
+        if (agg != AG_COUNT) {
+            p_fail(p, "'*' is only valid as count(*)");
+            return nullptr;
+        }
+        e->agg_star = 1;
+        p_advance(p);
+    } else if (p->cur.kind != TK_RPAREN) {
+        for (;;) {
+            Expr *a = parse_expr(p);
+            if (a == nullptr) return nullptr;
+            ex_add_arg(e, a);
+            if (p->cur.kind != TK_COMMA) break;
+            p_advance(p);
+        }
+    }
+    if (!p_expect_kind(p, TK_RPAREN, "')'")) return nullptr;
+
+    if (p_is_kw(p, "OVER")) {
+        int wid = win >= 0 ? win : agg;
+        if (wid < 0) {
+            p_fail(p, "OVER is only valid after a window or aggregate function");
+            return nullptr;
+        }
+        p_advance(p);
+        e->kind = EX_WINDOW;
+        e->is_window = 1;
+        e->func = wid;
+        if (!parse_window_spec(p, e)) return nullptr;
+        return e;
+    }
+
+    if (win >= 0) {
+        p_fail(p, "window function requires an OVER clause");
+        return nullptr;
+    }
+    if (agg >= 0) {
+        e->kind = EX_AGG;
+        e->func = agg;
+        if (agg == AG_COUNT) {
+            if (!e->agg_star && e->nargs != 1) {
+                p_fail(p, "count() takes one argument or '*'");
+                return nullptr;
+            }
+        } else if (e->nargs != 1 || e->agg_star) {
+            p_fail(p, "aggregate takes exactly one argument");
+            return nullptr;
+        }
+        return e;
+    }
+    if (scalar >= 0) {
+        e->kind = EX_FUNC;
+        e->func = scalar;
+        return e;
+    }
+    set_err("unknown function '%.*s'", namelen, name);
+    p->failed = 1;
+    return nullptr;
+}
+
+static Expr *parse_primary(Parser *p) {
+    if (p->failed) return nullptr;
+    Token t = p->cur;
+    if (t.kind == TK_INT) {
+        Expr *e = ex_new(EX_LIT);
+        e->lit = val_int(t.ival);
+        p_advance(p);
+        return e;
+    }
+    if (t.kind == TK_DOUBLE) {
+        Expr *e = ex_new(EX_LIT);
+        e->lit = val_double(t.dval);
+        p_advance(p);
+        return e;
+    }
+    if (t.kind == TK_STRING) {
+        Expr *e = ex_new(EX_LIT);
+        e->lit = val_str(t.str, t.slen);
+        p_advance(p);
+        return e;
+    }
+    if (t.kind == TK_STAR) {
+        Expr *e = ex_new(EX_STAR);
+        p_advance(p);
+        return e;
+    }
+    if (t.kind == TK_LPAREN) {
+        p_advance(p);
+        Expr *e = parse_expr(p);
+        if (e == nullptr) return nullptr;
+        if (!p_expect_kind(p, TK_RPAREN, "')'")) return nullptr;
+        return e;
+    }
+    if (t.kind == TK_QIDENT) {
+        char *name = p_take_ident(p);
+        if (name == nullptr) return nullptr;
+        Expr *e = ex_new(EX_COL);
+        e->name = name;
+        return e;
+    }
+    if (t.kind == TK_IDENT) {
+        if (kw_eq(t.s, t.len, "NULL")) {
+            Expr *e = ex_new(EX_LIT);
+            e->lit = val_null();
+            p_advance(p);
+            return e;
+        }
+        if (kw_eq(t.s, t.len, "TRUE")) {
+            Expr *e = ex_new(EX_LIT);
+            e->lit = val_bool(1);
+            p_advance(p);
+            return e;
+        }
+        if (kw_eq(t.s, t.len, "FALSE")) {
+            Expr *e = ex_new(EX_LIT);
+            e->lit = val_bool(0);
+            p_advance(p);
+            return e;
+        }
+        if (kw_eq(t.s, t.len, "CASE")) return parse_case(p);
+        if (kw_eq(t.s, t.len, "CAST")) return parse_cast(p);
+        if (kw_eq(t.s, t.len, "NOT")) {
+            p_advance(p);
+            Expr *e = ex_new(EX_UNARY);
+            e->op = OP_NOT;
+            e->lhs = parse_unary(p);
+            return e;
+        }
+        if (kw_eq(t.s, t.len, "EXISTS") || kw_eq(t.s, t.len, "SELECT")) {
+            p_fail(p, "subqueries are not supported by cduck");
+            return nullptr;
+        }
+        char *name = qm_strndup(t.s, t.len);
+        int namelen = t.len;
+        p_advance(p);
+
+        if (p->cur.kind == TK_LPAREN) {
+            return parse_func_call(p, name, namelen);
+        }
+        if (p->cur.kind == TK_DOT) {
+            p_advance(p);
+            if (p->cur.kind == TK_STAR) {
+                p_advance(p);
+                Expr *e = ex_new(EX_STAR);
+                e->qual = name;
+                return e;
+            }
+            char *col = p_take_ident(p);
+            if (col == nullptr) return nullptr;
+            Expr *e = ex_new(EX_COL);
+            e->qual = name;
+            e->name = col;
+            return e;
+        }
+        Expr *e = ex_new(EX_COL);
+        e->name = name;
+        return e;
+    }
+    p_fail(p, "expected expression");
+    return nullptr;
+}
+
+static Expr *parse_unary(Parser *p) {
+    if (p->cur.kind == TK_MINUS) {
+        p_advance(p);
+        Expr *e = ex_new(EX_UNARY);
+        e->op = OP_NEG;
+        e->lhs = parse_unary(p);
+        return e;
+    }
+    if (p->cur.kind == TK_PLUS) {
+        p_advance(p);
+        return parse_unary(p);
+    }
+    return parse_primary(p);
+}
+
+static Expr *parse_mul(Parser *p) {
+    Expr *l = parse_unary(p);
+    if (l == nullptr) return nullptr;
+    for (;;) {
+        ExOpKind op;
+        if (p->cur.kind == TK_STAR) op = OP_MUL;
+        else if (p->cur.kind == TK_SLASH) op = OP_DIV;
+        else if (p->cur.kind == TK_PERCENT) op = OP_MOD;
+        else break;
+        p_advance(p);
+        Expr *r = parse_unary(p);
+        if (r == nullptr) return nullptr;
+        Expr *e = ex_new(EX_BINARY);
+        e->op = op;
+        e->lhs = l;
+        e->rhs = r;
+        l = e;
+    }
+    return l;
+}
+
+static Expr *parse_add(Parser *p) {
+    Expr *l = parse_mul(p);
+    if (l == nullptr) return nullptr;
+    for (;;) {
+        ExOpKind op;
+        if (p->cur.kind == TK_PLUS) op = OP_ADD;
+        else if (p->cur.kind == TK_MINUS) op = OP_SUB;
+        else if (p->cur.kind == TK_CONCAT) op = OP_CONCAT;
+        else break;
+        p_advance(p);
+        Expr *r = parse_mul(p);
+        if (r == nullptr) return nullptr;
+        Expr *e = ex_new(EX_BINARY);
+        e->op = op;
+        e->lhs = l;
+        e->rhs = r;
+        l = e;
+    }
+    return l;
+}
+
+static Expr *parse_cmp(Parser *p) {
+    Expr *l = parse_add(p);
+    if (l == nullptr) return nullptr;
+
+    /* IS [NOT] nullptr */
+    if (p_is_kw(p, "IS")) {
+        p_advance(p);
+        int neg = p_accept_kw(p, "NOT");
+        if (!p_expect_kw(p, "NULL")) return nullptr;
+        Expr *e = ex_new(EX_ISNULL);
+        e->lhs = l;
+        e->neg = neg;
+        return e;
+    }
+
+    /* [NOT] IN / BETWEEN / LIKE / ILIKE */
+    int is_not = 0;
+    Token nxt = p_peek(p);
+    if (p_is_kw(p, "NOT")) {
+        if (tok_kw(&nxt, "IN") || tok_kw(&nxt, "BETWEEN") || tok_kw(&nxt, "LIKE") || tok_kw(&nxt, "ILIKE")) {
+            p_advance(p);
+            is_not = 1;
+        }
+    }
+    if (p_is_kw(p, "IN")) {
+        p_advance(p);
+        if (!p_expect_kind(p, TK_LPAREN, "'(' after IN")) return nullptr;
+        Expr *e = ex_new(EX_IN);
+        e->lhs = l;
+        e->neg = is_not;
+        if (p_is_kw(p, "SELECT")) {
+            p_fail(p, "subqueries are not supported by cduck");
+            return nullptr;
+        }
+        if (p->cur.kind != TK_RPAREN) {
+            for (;;) {
+                Expr *a = parse_expr(p);
+                if (a == nullptr) return nullptr;
+                ex_add_arg(e, a);
+                if (p->cur.kind != TK_COMMA) break;
+                p_advance(p);
+            }
+        }
+        if (!p_expect_kind(p, TK_RPAREN, "')'")) return nullptr;
+        return e;
+    }
+    if (p_is_kw(p, "BETWEEN")) {
+        p_advance(p);
+        Expr *e = ex_new(EX_BETWEEN);
+        e->lhs = l;
+        e->neg = is_not;
+        Expr *lo = parse_add(p);
+        if (lo == nullptr) return nullptr;
+        if (!p_expect_kw(p, "AND")) return nullptr;
+        Expr *hi = parse_add(p);
+        if (hi == nullptr) return nullptr;
+        ex_add_arg(e, lo);
+        ex_add_arg(e, hi);
+        return e;
+    }
+    if (p_is_kw(p, "LIKE") || p_is_kw(p, "ILIKE")) {
+        int ci = p_is_kw(p, "ILIKE");
+        p_advance(p);
+        Expr *pat = parse_add(p);
+        if (pat == nullptr) return nullptr;
+        Expr *e = ex_new(EX_LIKE);
+        e->lhs = l;
+        e->rhs = pat;
+        e->neg = is_not;
+        e->like_ci = ci;
+        return e;
+    }
+
+    ExOpKind op;
+    int have = 0;
+    switch (p->cur.kind) {
+        case TK_EQ: op = OP_EQ; have = 1; break;
+        case TK_NE: op = OP_NE; have = 1; break;
+        case TK_LT: op = OP_LT; have = 1; break;
+        case TK_LE: op = OP_LE; have = 1; break;
+        case TK_GT: op = OP_GT; have = 1; break;
+        case TK_GE: op = OP_GE; have = 1; break;
+        default: break;
+    }
+    if (!have) return l;
+    p_advance(p);
+    Expr *r = parse_add(p);
+    if (r == nullptr) return nullptr;
+    Expr *e = ex_new(EX_BINARY);
+    e->op = op;
+    e->lhs = l;
+    e->rhs = r;
+    return e;
+}
+
+static Expr *parse_not(Parser *p) {
+    if (p_is_kw(p, "NOT")) {
+        p_advance(p);
+        Expr *e = ex_new(EX_UNARY);
+        e->op = OP_NOT;
+        e->lhs = parse_not(p);
+        return e;
+    }
+    return parse_cmp(p);
+}
+
+static Expr *parse_and(Parser *p) {
+    Expr *l = parse_not(p);
+    if (l == nullptr) return nullptr;
+    while (p_accept_kw(p, "AND")) {
+        Expr *r = parse_not(p);
+        if (r == nullptr) return nullptr;
+        Expr *e = ex_new(EX_BINARY);
+        e->op = OP_AND;
+        e->lhs = l;
+        e->rhs = r;
+        l = e;
+    }
+    return l;
+}
+
+static Expr *parse_or(Parser *p) {
+    Expr *l = parse_and(p);
+    if (l == nullptr) return nullptr;
+    while (p_accept_kw(p, "OR")) {
+        Expr *r = parse_and(p);
+        if (r == nullptr) return nullptr;
+        Expr *e = ex_new(EX_BINARY);
+        e->op = OP_OR;
+        e->lhs = l;
+        e->rhs = r;
+        l = e;
+    }
+    return l;
+}
+
+static Expr *parse_expr(Parser *p) { return parse_or(p); }
+
+static void parse_order_item_into(Parser *p, OrderItem *it) {
+    memset(it, 0, sizeof(*it));
+    it->e = parse_expr(p);
+    if (it->e == nullptr) return;
+    if (p_accept_kw(p, "DESC")) it->desc = 1;
+    else p_accept_kw(p, "ASC");
+    if (p_accept_kw(p, "NULLS")) {
+        if (p_accept_kw(p, "FIRST")) { it->nulls_first = 1; it->nulls_set = 1; }
+        else if (p_accept_kw(p, "LAST")) { it->nulls_first = 0; it->nulls_set = 1; }
+        else p_fail(p, "expected FIRST or LAST after NULLS");
+    }
+}
+
+static TableRef *parse_table_primary(Parser *p) {
+    TableRef *tr = (TableRef *)qm_alloc(sizeof(TableRef));
+    if (p->cur.kind == TK_STRING) {
+        tr->kind = TR_FILE;
+        tr->path = qm_strndup(p->cur.str, p->cur.slen);
+        tr->file_format = 0;
+        p_advance(p);
+    } else if ((p_is_kw(p, "read_csv") || p_is_kw(p, "read_parquet")) && p_peek(p).kind == TK_LPAREN) {
+        int fmt = p_is_kw(p, "read_csv") ? 1 : 2;
+        p_advance(p);
+        p_advance(p); /* '(' */
+        if (p->cur.kind != TK_STRING) {
+            p_fail(p, "expected file path string literal");
+            return nullptr;
+        }
+        tr->kind = TR_FUNC;
+        tr->path = qm_strndup(p->cur.str, p->cur.slen);
+        tr->file_format = fmt;
+        p_advance(p);
+        if (p->cur.kind == TK_COMMA) {
+            /* optional named format parameter is not supported */
+            p_fail(p, "read_csv/read_parquet take exactly one path argument in cduck");
+            return nullptr;
+        }
+        if (!p_expect_kind(p, TK_RPAREN, "')'")) return nullptr;
+    } else if (p->cur.kind == TK_IDENT || p->cur.kind == TK_QIDENT) {
+        char *name = p_take_ident(p);
+        if (name == nullptr) return nullptr;
+        /* dotted names: allow a.b */
+        while (p->cur.kind == TK_DOT) {
+            p_advance(p);
+            char *part = p_take_ident(p);
+            if (part == nullptr) return nullptr;
+            Sb sb;
+            sb_init(&sb);
+            sb_puts(&sb, name);
+            sb_putc(&sb, '.');
+            sb_puts(&sb, part);
+            name = qm_strndup(sb.p ? sb.p : "", sb.n);
+        }
+        tr->kind = TR_TABLE;
+        tr->name = name;
+    } else {
+        p_fail(p, "expected table reference");
+        return nullptr;
+    }
+    if (p_accept_kw(p, "AS")) {
+        tr->alias = p_take_ident(p);
+        if (tr->alias == nullptr) return nullptr;
+    } else if ((p->cur.kind == TK_IDENT && !is_clause_kw(&p->cur)) || p->cur.kind == TK_QIDENT) {
+        tr->alias = p_take_ident(p);
+    }
+    return tr;
+}
+
+static TableRef *parse_from(Parser *p) {
+    TableRef *head = parse_table_primary(p);
+    if (head == nullptr) return nullptr;
+    TableRef *tail = head;
+    for (;;) {
+        int jt = -1;
+        if (p->cur.kind == TK_COMMA) {
+            jt = 4;
+            p_advance(p);
+        } else if (p_is_kw(p, "JOIN")) {
+            jt = 0;
+            p_advance(p);
+        } else if (p_is_kw(p, "INNER")) {
+            p_advance(p);
+            if (!p_expect_kw(p, "JOIN")) return nullptr;
+            jt = 0;
+        } else if (p_is_kw(p, "LEFT")) {
+            p_advance(p);
+            p_accept_kw(p, "OUTER");
+            if (!p_expect_kw(p, "JOIN")) return nullptr;
+            jt = 1;
+        } else if (p_is_kw(p, "RIGHT")) {
+            p_advance(p);
+            p_accept_kw(p, "OUTER");
+            if (!p_expect_kw(p, "JOIN")) return nullptr;
+            jt = 2;
+        } else if (p_is_kw(p, "FULL")) {
+            p_advance(p);
+            p_accept_kw(p, "OUTER");
+            if (!p_expect_kw(p, "JOIN")) return nullptr;
+            jt = 3;
+        } else if (p_is_kw(p, "CROSS")) {
+            p_advance(p);
+            if (!p_expect_kw(p, "JOIN")) return nullptr;
+            jt = 4;
+        } else {
+            break;
+        }
+        TableRef *tr = parse_table_primary(p);
+        if (tr == nullptr) return nullptr;
+        tr->jtype = jt;
+        if (jt != 4) {
+            if (p_accept_kw(p, "ON")) {
+                tr->on = parse_expr(p);
+                if (tr->on == nullptr) return nullptr;
+            } else if (p_accept_kw(p, "USING")) {
+                if (!p_expect_kind(p, TK_LPAREN, "'(' after USING")) return nullptr;
+                for (;;) {
+                    char *c = p_take_ident(p);
+                    if (c == nullptr) return nullptr;
+                    if (tr->nusing == 0) {
+                        tr->using_cols = (char **)qm_alloc(sizeof(char *) * 64);
+                    }
+                    if (tr->nusing >= 64) {
+                        p_fail(p, "too many USING columns");
+                        return nullptr;
+                    }
+                    tr->using_cols[tr->nusing++] = c;
+                    if (p->cur.kind != TK_COMMA) break;
+                    p_advance(p);
+                }
+                if (!p_expect_kind(p, TK_RPAREN, "')'")) return nullptr;
+            } else {
+                p_fail(p, "JOIN requires ON or USING");
+                return nullptr;
+            }
+        }
+        tail->next = tr;
+        tail = tr;
+    }
+    return head;
+}
+
+static SelectStmt *parse_select_stmt(Parser *p) {
+    SelectStmt *s = stmt_new();
+    if (p_accept_kw(p, "EXPLAIN")) {
+        s->explain = 1;
+        if (p_accept_kw(p, "ANALYZE")) s->explain = 2;
+    }
+    if (!p_expect_kw(p, "SELECT")) return nullptr;
+    if (p_accept_kw(p, "DISTINCT")) s->distinct = 1;
+    else p_accept_kw(p, "ALL");
+
+    for (;;) {
+        SelectItem it;
+        memset(&it, 0, sizeof(it));
+        if (p->cur.kind == TK_STAR) {
+            it.e = ex_new(EX_STAR);
+            p_advance(p);
+        } else if ((p->cur.kind == TK_IDENT || p->cur.kind == TK_QIDENT) && p_peek(p).kind == TK_DOT) {
+            /* could be qual.* or a qualified column */
+            char *qual = p_take_ident(p);
+            if (qual == nullptr) return nullptr;
+            p_advance(p); /* '.' */
+            if (p->cur.kind == TK_STAR) {
+                it.e = ex_new(EX_STAR);
+                it.e->qual = qual;
+                p_advance(p);
+            } else {
+                char *col = p_take_ident(p);
+                if (col == nullptr) return nullptr;
+                if (p->cur.kind == TK_LPAREN) {
+                    set_err("qualified function names are not supported");
+                    p->failed = 1;
+                    return nullptr;
+                }
+                it.e = ex_new(EX_COL);
+                it.e->qual = qual;
+                it.e->name = col;
+            }
+        } else {
+            it.e = parse_expr(p);
+            if (it.e == nullptr) return nullptr;
+        }
+        if (p_accept_kw(p, "AS")) {
+            it.alias = p_take_ident(p);
+            if (it.alias == nullptr) return nullptr;
+        } else if ((p->cur.kind == TK_IDENT && !is_clause_kw(&p->cur)) || p->cur.kind == TK_QIDENT) {
+            it.alias = p_take_ident(p);
+        }
+        stmt_add_item(s, it);
+        if (p->cur.kind != TK_COMMA) break;
+        p_advance(p);
+    }
+
+    if (p_accept_kw(p, "FROM")) {
+        s->from = parse_from(p);
+        if (s->from == nullptr) return nullptr;
+    }
+    if (p_accept_kw(p, "WHERE")) {
+        s->where = parse_expr(p);
+        if (s->where == nullptr) return nullptr;
+    }
+    if (p_accept_kw(p, "GROUP")) {
+        if (!p_expect_kw(p, "BY")) return nullptr;
+        for (;;) {
+            Expr *g = parse_expr(p);
+            if (g == nullptr) return nullptr;
+            stmt_add_group(s, g);
+            if (p->cur.kind != TK_COMMA) break;
+            p_advance(p);
+        }
+    }
+    if (p_accept_kw(p, "HAVING")) {
+        s->having = parse_expr(p);
+        if (s->having == nullptr) return nullptr;
+    }
+    if (p_accept_kw(p, "ORDER")) {
+        if (!p_expect_kw(p, "BY")) return nullptr;
+        for (;;) {
+            OrderItem it;
+            parse_order_item_into(p, &it);
+            if (p->failed) return nullptr;
+            stmt_add_order(s, it);
+            if (p->cur.kind != TK_COMMA) break;
+            p_advance(p);
+        }
+    }
+    if (p_accept_kw(p, "LIMIT")) {
+        s->limit = parse_expr(p);
+        if (s->limit == nullptr) return nullptr;
+    }
+    if (p_accept_kw(p, "OFFSET")) {
+        s->offset = parse_expr(p);
+        if (s->offset == nullptr) return nullptr;
+    }
+    if (p_is_kw(p, "UNION") || p_is_kw(p, "INTERSECT") || p_is_kw(p, "EXCEPT")) {
+        p_fail(p, "set operations are not supported by cduck");
+        return nullptr;
+    }
+    return s;
+}
+
+/* Parse one statement; leaves the parser positioned before ';' or at EOF. */
+static SelectStmt *parse_statement(Parser *p) {
+    SelectStmt *s = parse_select_stmt(p);
+    if (s == nullptr) return nullptr;
+    if (p->cur.kind != TK_EOF && p->cur.kind != TK_SEMI) {
+        p_fail(p, "unexpected token after statement");
+        return nullptr;
+    }
+    return s;
+}
+
+#endif
