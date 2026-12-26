@@ -7,8 +7,9 @@
 #
 #   c+ build src\theos_core.cp --release -o bin\theos-reader.exe
 #
-# That binary supports --stats, --chapters, --search, --bench-scroll and
-# --selftest; it does not open a window. Run build.sh on macOS for the full app.
-Write-Host "theos-reader builds on Windows with SDL3: c+ build src\theos_core.cp --release --sanitize=none -I<SDL3 include> -o bin\theos-reader.exe -- -lSDL3"
+# That binary supports the full reader (--stats, --chapters, --toc, --search,
+# --page/--pages, bookmarks/highlights, library, settings, --selftest) and the
+# SDL3 window; the native macOS menu bar is macOS-only. Link zlib (-lz) as well.
+Write-Host "theos-reader builds on Windows with SDL3 + zlib: c+ build src\theos_core.cp --release --sanitize=none -I<SDL3 include> -I<zlib include> -o bin\theos-reader.exe -- -lSDL3 -lz"
 
 exit 0

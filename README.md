@@ -193,7 +193,7 @@ shows its screenshot beside the one-line description and headline benchmark verd
 | **[apps/cgdb](apps/cgdb/README.md)** — Terminal debugger frontend for LLDB: source view, breakpoints, stepping, locals/stack/registers/memory panes<br><sub>Start-up to breakpoint · **parity**</sub> | <img src="docs/screenshots/cgdb/tui-local.png" width="360" alt="cgdb screenshot"> |
 | **[apps/cbrowser](apps/cbrowser/README.md)** — Native AppKit + WebKit browser (CBrowser): tabs, history, bookmarks, downloads, private windows, JS dialogs, error/TLS pages, find-in-page, per-site zoom, settings, session restore<br><sub>--selftest (39 checks) · `0.020 s`</sub> | <img src="docs/screenshots/cbrowser/cbrowser-local.png" width="360" alt="cbrowser screenshot"> |
 | **[apps/macos-launcher](apps/macos-launcher/README.md)** — Fuzzy hotkey app launcher<br><sub>Cold CLI fuzzy query over 127 apps · `0.00702 s`</sub> | <img src="docs/screenshots/macos-launcher/macos-launcher-query.png" width="360" alt="macos-launcher screenshot"> |
-| **[apps/theos-reader](apps/theos-reader/README.md)** — Fast memory-mapped reading app for Theos Study Bible<br><sub>Cold CLI --stats · `0.00957 s`</sub> | <img src="docs/screenshots/theos-reader/theos-reader.png" width="360" alt="theos-reader screenshot"> |
+| **[apps/theos-reader](apps/theos-reader/README.md)** — Production desktop reader: mmap text + Markdown/HTML/EPUB import, pagination, TOC, search, persisted bookmarks/highlights, library, themes, macOS menus<br><sub>Open + index 2.2 MB book · **C+ faster 2.3x**</sub> | <img src="docs/screenshots/theos-reader/theos-reader.png" width="360" alt="theos-reader screenshot"> |
 | **[apps/sewing-pattern](apps/sewing-pattern/README.md)** — Cloth simulation and pattern layout tool<br><sub>20,000-step cloth simulation · `7.21 s`</sub> | <img src="docs/screenshots/sewing-pattern/sewing-pattern.png" width="360" alt="sewing-pattern screenshot"> |
 | **[apps/cobs](apps/cobs/README.md)** — Screen recorder and RTMP broadcaster (ScreenCaptureKit capture, VideoToolbox H.264, own MP4 muxer + inspector, SDL3 GUI)<br><sub>4 s 1920x1200 screen capture · **C+ faster 1.2x**</sub> | <img src="docs/screenshots/cobs/gui-recording.png" width="360" alt="cobs screenshot"> |
 | **[apps/cwriter](apps/cwriter/README.md)** — Rich-text document editor: headings, bold/italic/underline, lists, tables, images, find/replace, undo/redo, pagination, print preview, Markdown/HTML/RTF/`.cwd` import-export (SDL3)<br><sub>Markdown to HTML, 189 KB · **C+ faster 46x**</sub> | <img src="docs/screenshots/cwriter/cwriter-window.png" width="360" alt="cwriter screenshot"> |
@@ -335,7 +335,7 @@ table, method and baseline details.
 | **[sewing-pattern](benchmarks/sewing-pattern/results.md)** | 20,000-step cloth simulation | — | 7.21 | — |
 | **[smoo](benchmarks/smoo/results.md)** | Case-insensitive match count, 5 MB | 0.00570 | 0.01382 | C+ slower 2.4x |
 | **[stillroom-backend](benchmarks/stillroom-backend/results.md)** | 5,000 sequential GETs | 1.20 | 0.714 | C+ faster 1.7x |
-| **[theos-reader](benchmarks/theos-reader/results.md)** | Cold CLI --stats | — | 0.00957 | — |
+| **[theos-reader](benchmarks/theos-reader/results.md)** | Open + index 2.2 MB book | 0.03159 | 0.01393 | C+ faster 2.3x |
 | **[tic-tac-toe](benchmarks/tic-tac-toe/results.md)** | 200 Impossible-AI games | — | 0.356 | — |
 | **[uq](benchmarks/uq/results.md)** | Convert 13 MB JSON to JSON | 0.945 | 0.661 | C+ faster 1.4x |
 
