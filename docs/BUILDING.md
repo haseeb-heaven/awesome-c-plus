@@ -210,7 +210,9 @@ On macOS also clear the quarantine flag if Gatekeeper blocks it:
   the rest: `macos-computer-use` is macOS-only by design; `macos-launcher`,
   `cbrowser`, `smoo`, `theos-reader` and `sewing-pattern` compile their C+
   core on Linux but their entry point calls the AppKit `*_gui` shim, which has
-  no non-macOS stub.
+  no non-macOS stub. `cinkscape` uses SDL3 + zlib instead: with `libsdl3-dev`
+  and `zlib1g-dev` installed, `apps/cinkscape/build.sh` builds there and the
+  CLI (`render`, `edit`, `--selftest`) runs headlessly.
 - **Windows**: no `-windows-x86_64.exe` assets are published. See
   [Windows](#windows) above — the C+ v0.3.3-alpha release has no Windows
   compiler binary, so the toolchain would first have to be built from source
