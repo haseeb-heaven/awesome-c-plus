@@ -146,6 +146,21 @@ probes behind it.
   (`std::vector`, `std::map`, `std::string`, spans) or arena/datastack memory
   policies, the C+ SDK ships them without requiring the C++ ABI.
 
+## Blood CLI ports
+
+Six tools ported from the [Blood](https://github.com/anomalyco/blood) CLI suite to Modern C+ — source, build scripts, tests, differential checks and digest-checked benchmarks live in this repository:
+
+| Port | Blood original | Source + build | Tests | Differential check | Measured comparison |
+| --- | --- | --- | --- | --- | --- |
+| **[cawk](apps/cawk/README.md)** | bawk 0.1.3 | `apps/cawk/src/`, `apps/cawk/build.sh` / `build.ps1` | `tests/cawk/test_cawk.py` | `tests/cawk/differential.py` | 31.45 ms vs 18.42 ms (1.71x slower) |
+| **[cjq](apps/cjq/README.md)** | bjq 0.1.2 | `apps/cjq/src/`, `apps/cjq/build.sh` / `build.ps1` | `tests/cjq/test_cjq.py` | `tests/cjq/differential.py` | 50.41 ms vs 31.30 ms (1.61x slower) |
+| **[ctools](apps/ctools/README.md)** | blood-tools 0.2.1 | `apps/ctools/src/`, `apps/ctools/build.sh` / `build.ps1` | `tests/ctools/test_ctools.py` | `tests/ctools/differential.py` | 5.13 ms vs 41.51 ms (8.1x faster) |
+| **[cgrep](apps/cgrep/README.md)** | bgrep 0.1.9 | `apps/cgrep/src/`, `apps/cgrep/build.sh` / `build.ps1` | `tests/cgrep/test_cgrep.py`, `tests/cli-ports/run_cli_tests.sh` | Blood output digest in the benchmark harness | 23.62 ms vs 15.10 ms (1.56x slower) |
+| **[cfd](apps/cfd/README.md)** | bfd 0.1.5 | `apps/cfd/src/`, `apps/cfd/build.sh` / `build.ps1` | `tests/cfd/test_cfd.py`, `tests/cli-ports/run_cli_tests.sh` | Blood output digest in the benchmark harness | 7.71 ms vs 5.69 ms (1.36x slower) |
+| **[cdu](apps/cdu/README.md)** | bdu 0.1.3 | `apps/cdu/src/`, `apps/cdu/build.sh` / `build.ps1` | `tests/cdu/test_cdu.py`, `tests/cli-ports/run_cli_tests.sh` | Blood output digest in the benchmark harness | 8.05 ms vs 6.46 ms (1.25x slower) |
+
+The benchmark harness is [`benchmarks/cli-ports/`](benchmarks/cli-ports/README.md) (`gen_corpus.py`, `measure.py`, `bench.py`, `run_suite.sh`): both binaries run the same generated corpus and must produce byte-identical output before timing. Combined numbers are in [`benchmarks/cli-ports/results.md`](benchmarks/cli-ports/results.md), per-port details in `benchmarks/<port>/results.md`.
+
 ## Projects & screenshots
 
 75 projects — 68 under `apps/` and 7 under `games/`. Every card links to the
