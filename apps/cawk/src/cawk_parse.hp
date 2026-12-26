@@ -71,6 +71,9 @@ typedef struct BwProgram {
     int uses_nr;
     int uses_fnr;
     int assigns_fs;
+    int uses_nf;
+    int dyn_field;
+    int max_field;
 } BwProgram;
 
 typedef struct BwParser {
@@ -827,6 +830,29 @@ static void bw_scan_node_vars(BwNode *n, int *nr, int *fnr, int *afs) {
         bw_scan_node_vars(n->list.items[i], nr, fnr, afs);
 }
 
+static void bw_scan_node_fields(BwNode *n, BwProgram *prog) {
+    size_t i;
+    if (n == (BwNode *)0)
+        return;
+    if (n->kind == BN_FIELD) {
+        if (n->a != (BwNode *)0 && n->a->kind == BN_NUM) {
+            int idx = (int)n->a->num;
+            if (idx > prog->max_field)
+                prog->max_field = idx;
+        } else {
+            prog->dyn_field = 1;
+        }
+    }
+    if (n->kind == BN_VAR && n->slen == 2u && memcmp(n->str, "NF", 2u) == 0)
+        prog->uses_nf = 1;
+    bw_scan_node_fields(n->a, prog);
+    bw_scan_node_fields(n->b, prog);
+    bw_scan_node_fields(n->c, prog);
+    bw_scan_node_fields(n->d, prog);
+    for (i = 0; i < n->list.len; i++)
+        bw_scan_node_fields(n->list.items[i], prog);
+}
+
 static void bw_scan_program_vars(BwProgram *prog) {
     size_t i;
     for (i = 0; i < prog->count; i++) {
@@ -836,6 +862,11 @@ static void bw_scan_program_vars(BwProgram *prog) {
                           &prog->uses_fnr, &prog->assigns_fs);
         bw_scan_node_vars(prog->rules[i].action, &prog->uses_nr,
                           &prog->uses_fnr, &prog->assigns_fs);
+    }
+    for (i = 0; i < prog->count; i++) {
+        bw_scan_node_fields(prog->rules[i].pattern, prog);
+        bw_scan_node_fields(prog->rules[i].pattern2, prog);
+        bw_scan_node_fields(prog->rules[i].action, prog);
     }
 }
 

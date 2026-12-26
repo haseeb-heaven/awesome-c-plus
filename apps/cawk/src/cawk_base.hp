@@ -678,6 +678,8 @@ class BwRecord {
     size_t nf;
     size_t fcap;
     int has_owned;
+    int split_all;
+    char split_c;
 
     BwRecord() {
         this->rec = (char *)0;
@@ -687,6 +689,8 @@ class BwRecord {
         this->nf = 0;
         this->fcap = 0;
         this->has_owned = 0;
+        this->split_all = 1;
+        this->split_c = ' ';
     }
 
     void drop(void) {
@@ -742,7 +746,9 @@ class BwRecord {
         }
     }
 
-    void split_char(char c) {
+    /* Splits on c, stopping once `limit` fields exist (0 = the whole record).
+     * split_all records whether the fields present are the complete set. */
+    void split_char(char c, size_t limit) {
         const char *p = this->rec;
         const char *end = this->rec + this->rec_len;
         const char *start = p;
@@ -750,11 +756,17 @@ class BwRecord {
         BwField *fl;
         size_t nf;
         size_t need;
+        size_t maxf;
+        this->split_c = c;
         if (this->rec_len == 0u) {
             this->add_field(this->rec, 0u);
+            this->split_all = 1;
             return;
         }
-        need = this->nf + this->rec_len + 1u;
+        maxf = limit == 0u ? this->rec_len + 1u : limit;
+        if (maxf > this->rec_len + 1u)
+            maxf = this->rec_len + 1u;
+        need = this->nf + maxf;
         if (need > this->fcap) {
             size_t ncap = this->fcap == 0u ? 16u : this->fcap;
             while (ncap < need)
@@ -779,6 +791,11 @@ class BwRecord {
                 fl[nf].owned = (char *)0;
                 nf++;
                 start = hit + 1;
+                if (nf == maxf) {
+                    this->nf = nf;
+                    this->split_all = 0;
+                    return;
+                }
                 m &= m - 1ULL;
             }
             p += 8;
@@ -790,6 +807,11 @@ class BwRecord {
                 fl[nf].owned = (char *)0;
                 nf++;
                 start = p + 1;
+                if (nf == maxf) {
+                    this->nf = nf;
+                    this->split_all = 0;
+                    return;
+                }
             }
             p++;
         }
@@ -798,6 +820,17 @@ class BwRecord {
         fl[nf].owned = (char *)0;
         nf++;
         this->nf = nf;
+        this->split_all = 1;
+    }
+
+    /* Complete the split when a caller needs more fields than were produced. */
+    void ensure_fields(size_t k) {
+        if (this->split_all)
+            return;
+        if (k > 0u && k <= this->nf)
+            return;
+        this->clear_fields();
+        this->split_char(this->split_c, 0u);
     }
 
     void split_regex(BwRegex *r) {
@@ -831,6 +864,7 @@ class BwRecord {
     /* Returns 0 on success, -1 when a multi-character FS is not a valid ERE. */
     int split(BwRegexPool *pool, const char *fs, size_t fs_len) {
         this->clear_fields();
+        this->split_all = 1;
         if (fs_len == 1u && fs[0] == ' ') {
             this->split_whitespace();
             return 0;
@@ -840,7 +874,7 @@ class BwRecord {
             return 0;
         }
         if (fs_len == 1u) {
-            this->split_char(fs[0]);
+            this->split_char(fs[0], 0u);
             return 0;
         }
         const char *err = (const char *)0;
@@ -861,14 +895,27 @@ class BwRecord {
         return this->split(pool, fs, fs_len);
     }
 
-    int set_borrowed_char(const char *p, size_t len, char c) {
+    /* Takes the record without splitting it; a later field access splits. */
+    int set_borrowed_unsplit(const char *p, size_t len, char c) {
         if (this->rec_owned)
             free(this->rec);
         this->rec = (char *)p;
         this->rec_len = len;
         this->rec_owned = 0;
         this->clear_fields();
-        this->split_char(c);
+        this->split_c = c;
+        this->split_all = 0;
+        return 0;
+    }
+
+    int set_borrowed_char(const char *p, size_t len, char c, size_t limit) {
+        if (this->rec_owned)
+            free(this->rec);
+        this->rec = (char *)p;
+        this->rec_len = len;
+        this->rec_owned = 0;
+        this->clear_fields();
+        this->split_char(c, limit);
         return 0;
     }
 
@@ -887,7 +934,19 @@ class BwRecord {
         return this->rec;
     }
 
-    size_t field_count(void) { return this->nf; }
+    size_t field_count(void) {
+        this->ensure_fields(0u);
+        return this->nf;
+    }
+
+    BwField *field_at(long k) {
+        if (k < 1)
+            return (BwField *)0;
+        this->ensure_fields((size_t)k);
+        if ((size_t)k > this->nf)
+            return (BwField *)0;
+        return &this->fields[(size_t)k - 1u];
+    }
 
     BwValue field_value(long k) {
         if (k == 0) {
@@ -896,6 +955,7 @@ class BwRecord {
             return v0;
         }
         size_t idx = (size_t)(k - 1);
+        this->ensure_fields((size_t)k);
         if (idx >= this->nf)
             return bw_str_borrow("", 0u);
         BwValue v = bw_str_borrow(this->fields[idx].p, this->fields[idx].len);
@@ -941,6 +1001,7 @@ class BwRecord {
             return this->set_owned(copy, len, pool, fs, fs_len);
         }
         size_t idx = (size_t)(k - 1);
+        this->ensure_fields(0u);
         while (this->nf <= idx)
             this->add_field("", 0u);
         char buf[64];
@@ -962,6 +1023,7 @@ class BwRecord {
         if (n < 0)
             n = 0;
         size_t want = (size_t)n;
+        this->ensure_fields(0u);
         while (this->nf > want) {
             this->nf--;
             free(this->fields[this->nf].owned);

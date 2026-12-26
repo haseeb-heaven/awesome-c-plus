@@ -582,6 +582,14 @@ static int bw_process_stream(BwRun *rt, FILE *fp, const char *filename) {
     int fs_stable = !rt->prog->assigns_fs;
     int fs_char_mode = 0;
     char fs_char = ' ';
+    size_t field_limit = 0u;
+    int need_fields = 1;
+    if (!rt->prog->uses_nf && !rt->prog->dyn_field) {
+        if (rt->prog->max_field > 0)
+            field_limit = (size_t)rt->prog->max_field;
+        else
+            need_fields = 0;
+    }
     if (fs_stable) {
         fs = bw_cur_fs(rt, fsbuf, &fslen);
         if (fslen == 1u && fs[0] != ' ')
@@ -594,8 +602,12 @@ static int bw_process_stream(BwRun *rt, FILE *fp, const char *filename) {
         BwRegexPool *pool = rt->pool;
         int brc;
         if (fs_char_mode) {
-            brc = rec->set_borrowed_char(reader.data(), reader.length(),
-                                         fs_char);
+            if (need_fields)
+                brc = rec->set_borrowed_char(reader.data(), reader.length(),
+                                             fs_char, field_limit);
+            else
+                brc = rec->set_borrowed_unsplit(reader.data(), reader.length(),
+                                                fs_char);
         } else {
             if (!fs_stable) {
                 fslen = 0;

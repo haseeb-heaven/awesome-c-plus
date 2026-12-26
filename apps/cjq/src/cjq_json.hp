@@ -163,7 +163,7 @@ static void bj_obj_add(BjArena *arena, BjValue *obj, char *key, size_t klen,
         return;
     }
     if (obj->count == obj->cap) {
-        size_t ncap = obj->cap == 0u ? 4u : obj->cap * 2u;
+        size_t ncap = obj->cap == 0u ? 6u : obj->cap * 2u;
         obj->members = (BjMember *)bj_grow(arena, obj->members,
                                            obj->count * sizeof(BjMember),
                                            ncap * sizeof(BjMember));

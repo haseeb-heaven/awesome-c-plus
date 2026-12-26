@@ -1,8 +1,12 @@
 # Building the showcase
 
 Everything here is built with the **C+** compiler (`c+`, release
-v0.3.3-alpha). C+ is a memory-safe, C-compatible language: `.cp` sources keep
-the C ABI and standard headers, and may use C+ safety features where they help.
+v0.3.3-alpha). C+ is a C-compatible language with compiler- and runtime-assisted
+safety checks for supported patterns — an experimental alpha that is **not
+memory-safe in every situation** (see the compiler's
+[LIMITATIONS.md](https://github.com/haseeb-heaven/c-plus/blob/main/docs/LIMITATIONS.md)
+and [SAFETY_GUARANTEES.md](SAFETY_GUARANTEES.md)). `.cp` sources keep the C ABI
+and standard headers, and may use C+ safety features where they help.
 
 ## 1. Get the compiler
 
@@ -55,14 +59,15 @@ Linux packages, but no native Windows compiler binary yet. Options:
   (`cmake -G Ninja -DCPLUS_LLVM_PREFIX=...`, then `cmake --build`). That
   produces `bin\c+.exe`; put it on `PATH` or set `$env:CPLUS` to its path.
 
-Each project ships a `build.ps1` for the day `c+.exe` is available: it either
-builds (`.\build.ps1 -Release`) or explains why that project is not supported
-on Windows yet. macOS-only projects (`macos-computer-use`, and the AppKit GUIs
-of `smoo`, `cbrowser`, `theos-reader`, `sewing-pattern`, `macos-launcher`)
-document a headless core build with `c+ build`, and `cplus-anything`'s checker
-is POSIX-only. No Windows binaries are attached to GitHub Releases yet; the
-`windows-x86_64` job in `.github/workflows/release.yml` is disabled and
-explains what enabling it takes. See the per-project READMEs.
+Each project ships a `build.ps1` for the day `c+.exe` is available. As of the
+current tree: 39 are functional scripts that invoke the compiler (never executed
+in CI because no Windows compiler exists), 4 print a build recipe and exit 0
+without building, 28 document that the project is unsupported on native Windows
+and exit non-zero, and 4 games have no `build.ps1`. No Windows
+binaries are attached to GitHub Releases; the `windows-x86_64` job in
+`.github/workflows/release.yml` is disabled and explains what enabling it takes.
+The generated [PLATFORM_SUPPORT_MATRIX.md](PLATFORM_SUPPORT_MATRIX.md) lists the
+exact status per project.
 
 Tools needed on any platform: `bash`, `clang` (macOS ships it; Linux
 `apt install clang` / `dnf install clang`), `python3` (3.10+), and optionally
@@ -81,16 +86,18 @@ GitHub strips the executable bit on download, so raw binaries arrive as
 chmod +x ./name-macos-arm64 && ./name-macos-arm64
 ```
 
-Release builds pass `--release --sanitize=none` to `c+` so they link only the
-system library (`/usr/lib/libSystem.B.dylib`) plus, for windowed apps and games,
-SDL3. The C+ compiler's own `--release` runtime safety checks stay enabled; only
-the dynamic UBSan dylib (`libclang_rt.ubsan_osx_dynamic.dylib`) is dropped so the
-binary runs on machines without a matching Clang runtime. Install SDL3 first for
-the windowed apps and games:
-
-```sh
-brew install sdl3
-```
+Most release builds pass `--release --sanitize=none` to `c+`: the compiler's
+release-mode runtime checks stay enabled, and the dynamic UBSan dylib is dropped
+so the binary runs without a matching Clang runtime. 48 of the 72 committed
+macOS binaries then link only system libraries; 24 link Homebrew libraries —
+SDL3 for 20 windowed apps and games (`brew install sdl3`), `openssl@4` for
+`ccurl`, `cnginx` and `cssh` (`brew install openssl@4`), `curl` for `cpostman`
+(`brew install curl`), and the UBSan dylib for `cmemcached` and `tic-tac-toe`
+(their build scripts omit `--sanitize=none`; `brew install llvm`). The exact
+per-project list and non-system dylibs are in
+[PLATFORM_SUPPORT_MATRIX.md](PLATFORM_SUPPORT_MATRIX.md). The `dist/` binaries
+and the GitHub release assets are built in separate runs and are not guaranteed
+to be byte-identical.
 
 ## 2. Build one project
 
@@ -100,7 +107,11 @@ cd <group>/<project>
 ./bin/<project>
 ```
 
-`build.sh` honors `CPLUS` and prints the binary path as its last line:
+`build.sh` resolves the compiler from `$CPLUS` or `c+` on `PATH` (12 of 75
+scripts define a `CPLUS="${CPLUS:-c+}"` default; export `CPLUS` or put `c+` on
+`PATH` for the rest). Most honor `--debug`/`--release` (release is the
+default), though 38 of 75 scripts always build in release mode.
+The generated matrix records the flags each script actually passes:
 
 ```sh
 CPLUS=/path/to/c+ ./build.sh --release
@@ -162,9 +173,10 @@ current machine; the recorded results live in `benchmarks/<project>/results.md`.
 
 ## 6. Release binaries
 
-Every project commits a release build to
-`<group>/<project>/dist/<project>-macos-arm64`. They are built with `--release`
-and can be run directly:
+72 of the 75 projects commit a release build to
+`<group>/<project>/dist/<project>-macos-arm64` (the exceptions are the
+browser-only WASM games `maze-3d`, `retro-maze-3d` and `snake`). They are built
+with `--release` and can be run directly:
 
 ```sh
 ./games/last-drop/dist/last-drop-macos-arm64
@@ -203,17 +215,17 @@ On macOS also clear the quarantine flag if Gatekeeper blocks it:
   Gatekeeper blocks a download, clear the quarantine bit:
   `xattr -d com.apple.quarantine <binary>`. Desktop apps and the games open
   their native window; CLI tools run in Terminal.
-- **Linux**: the binaries are ELF x86_64. CLI tools, servers, TUI tools and
-  the games build on Linux — the games link a no-op window stub
-  (`src/mac_window_stub.c`) and are driven headlessly with `--selftest`,
-  `--bench`, or the CLI flags in each project README. The workflow skips
-  the rest: `macos-computer-use` is macOS-only by design; `caudacity` needs
-  SDL3 development files (`libsdl3-dev`) on Linux; `macos-launcher`,
-  `cbrowser`, `smoo`, `theos-reader` and `sewing-pattern` compile their C+
-  core on Linux but their entry point calls the AppKit `*_gui` shim, which has
-  no non-macOS stub. `cinkscape` uses SDL3 + zlib instead: with `libsdl3-dev`
-  and `zlib1g-dev` installed, `apps/cinkscape/build.sh` builds there and the
-  CLI (`render`, `edit`, `--selftest`) runs headlessly.
+- **Linux**: the binaries are ELF x86_64. Only three projects are macOS-only at
+  the build-script level — `cbrowser`, `cobs` and `macos-computer-use` exit on
+  non-Darwin. Every other `build.sh` is source-portable or needs Linux
+  development packages: SDL3 (`libsdl3-dev`) for the windowed apps and games,
+  OpenSSL/zlib or pkg-config for `ccurl`, `cnginx`, `cssh`, `cwget`, and
+  Homebrew library paths that are hard-coded in several scripts (see
+  `PLATFORM_SUPPORT_MATRIX.md`). Source-level portability is not verified
+  release output: the release workflow still skips projects that do not build
+  on Linux, and no Linux binary is exercised by the default `test-all` run on
+  this Mac. The games build a no-op window stub (`src/mac_window_stub.c`) and
+  are driven headlessly with `--selftest`, `--bench`, or CLI flags.
 - **Windows**: no `-windows-x86_64.exe` assets are published. See
   [Windows](#windows) above — the C+ v0.3.3-alpha release has no Windows
   compiler binary, so the toolchain would first have to be built from source
@@ -266,9 +278,23 @@ gh workflow run release.yml -f tag=v1.0.0 -f source_ref=develop
 `.github/workflows/ci.yml` runs on `macos-latest` and `ubuntu-latest` for
 pushes and pull requests to `develop`: it bootstraps the toolchain with
 `scripts/bootstrap-toolchain.sh`, checks the scripts, then runs
-`scripts/build-all.sh` and `scripts/test-all.sh`. Build and test steps are
-best-effort while the apps and games are still landing (see the comments in the
-workflow) and logs are uploaded as artifacts.
+`scripts/build-all.sh` and `scripts/test-all.sh`. Current failure semantics:
+
+- **Blocking:** the file-presence/syntax scaffold check and the showcase site
+  tests (`node tests/showcase/test_showcase.mjs`, WASM tests).
+- **Non-blocking:** the full build and test steps are marked
+  `continue-on-error: true`, so a regression in an app or game does not fail the
+  CI check yet; their logs are uploaded as artifacts.
+- There is no Windows job and no check that the README's release table matches
+  the live release. After changing release assets or build scripts, re-derive
+  the generated tables by hand:
+  `gh release view v1.0.0 -R haseeb-heaven/awesome-c-plus --json assets --jq '.assets[].name'`
+  for the README release table, and `otool -L <dist binary>` plus the build
+  scripts for `docs/PLATFORM_SUPPORT_MATRIX.md`.
+
+Generated docs (do not hand-edit): `docs/PLATFORM_SUPPORT_MATRIX.md` and the
+README table between `<!-- release-table:start -->` and
+`<!-- release-table:end -->`.
 
 ## Troubleshooting
 
