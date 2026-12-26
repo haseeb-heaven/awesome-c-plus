@@ -1,0 +1,399 @@
+/* LLDB bridge transport for cgdb.
+ *
+ * Spawns `lldb -b -o "script exec(open(<bridge.py>).read())"` with the bridge
+ * talking newline-delimited JSON over two named pipes in a private temp dir
+ * (the debugged program's stdout/stderr land in a capture file instead).
+ */
+#ifndef CGDB_BACKEND_HP
+#define CGDB_BACKEND_HP
+
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "cjson.hp"
+
+typedef struct Backend {
+    pid_t pid;
+    int wfd;
+    int rfd;
+    int out_fd;
+    int started;
+    int next_id;
+    char dir[256];
+    char bridge_path[400];
+    char in_path[400];
+    char out_path[400];
+    char out_file[400];
+    char log_path[400];
+    unsigned char *rbuf;
+    size_t rlen;
+    size_t rcap;
+    long long out_offset;
+} Backend;
+
+static long long backend_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000LL + (long long)(ts.tv_nsec / 1000000L);
+}
+
+static int backend_write_all(int fd, const char *data, size_t len) {
+    size_t done = 0;
+    while (done < len) {
+        ssize_t n = write(fd, data + done, len - done);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            return -1;
+        }
+        done += (size_t)n;
+    }
+    return 0;
+}
+
+/* Reads one newline-terminated line from the response pipe within timeout. */
+static int backend_read_line(Backend *b, char *line, size_t line_sz, int timeout_ms) {
+    long long deadline = backend_now_ms() + (long long)timeout_ms;
+    for (;;) {
+        size_t i;
+        char *nl = (char *)memchr(b->rbuf, '\n', b->rlen);
+        struct pollfd pfd;
+        int left;
+        if (nl != (char *)0) {
+            size_t n = (size_t)(nl - (char *)b->rbuf);
+            if (n >= line_sz)
+                n = line_sz - 1u;
+            memcpy(line, b->rbuf, n);
+            line[n] = '\0';
+            memmove(b->rbuf, b->rbuf + (nl - (char *)b->rbuf) + 1,
+                    b->rlen - (nl - (char *)b->rbuf) - 1u);
+            b->rlen -= (nl - (char *)b->rbuf) + 1u;
+            return 0;
+        }
+        left = (int)(deadline - backend_now_ms());
+        if (left <= 0)
+            return -1;
+        pfd.fd = b->rfd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        {
+            int pr = poll(&pfd, 1, left);
+            if (pr < 0) {
+                if (errno == EINTR)
+                    continue;
+                return -1;
+            }
+            if (pr == 0)
+                return -1;
+        }
+        if (b->rlen + 1024u > b->rcap) {
+            size_t next = b->rcap == 0u ? (size_t)8192 : b->rcap * 2u;
+            unsigned char *grown;
+            while (next < b->rlen + 1024u)
+                next *= 2u;
+            grown = (unsigned char *)stdlib_realloc(b->rbuf, next);
+            if (grown == (unsigned char *)0)
+                return -1;
+            b->rbuf = grown;
+            b->rcap = next;
+        }
+        {
+            ssize_t n = read(b->rfd, b->rbuf + b->rlen, b->rcap - b->rlen);
+            if (getenv("CGDB_DEBUG") != (char *)0)
+                fprintf(stderr, "[cgdb] read n=%ld rlen=%zu rcap=%zu revents=%d\n",
+                        (long)n, b->rlen, b->rcap, pfd.revents);
+            if (n < 0) {
+                if (errno == EINTR)
+                    continue;
+                return -1;
+            }
+            if (n == 0)
+                return -1;
+            b->rlen += (size_t)n;
+        }
+        (void)i;
+    }
+}
+
+/* Sends one JSON request object and waits for the matching response. */
+static int backend_send(Backend *b, const char *request, JVal **resp,
+                        int timeout_ms, char *err, size_t errsz) {
+    char line[131072];
+    char *payload;
+    size_t plen;
+    int want_id;
+    SB buf;
+    sb_init(&buf);
+    sb_puts(&buf, request);
+    sb_putc(&buf, '\n');
+    plen = buf.len;
+    payload = buf.p;
+    if (b->wfd < 0 || !b->started) {
+        if (err != (char *)0 && errsz > 0u)
+            snprintf(err, errsz, "backend is not running");
+        sb_free(&buf);
+        return -1;
+    }
+    if (getenv("CGDB_DEBUG") != (char *)0)
+        fprintf(stderr, "[cgdb] -> id=%d bytes=%zu %.60s\n", b->next_id, plen, payload);
+    if (backend_write_all(b->wfd, payload, plen) != 0) {
+        if (err != (char *)0 && errsz > 0u)
+            snprintf(err, errsz, "backend pipe write failed");
+        sb_free(&buf);
+        return -1;
+    }
+    sb_free(&buf);
+    want_id = b->next_id;
+    for (;;) {
+        char jerr[160];
+        JVal *v;
+        if (backend_read_line(b, line, sizeof(line), timeout_ms) != 0) {
+            if (getenv("CGDB_DEBUG") != (char *)0)
+                fprintf(stderr, "[cgdb] <- timeout waiting for id=%d\n", want_id);
+            if (err != (char *)0 && errsz > 0u)
+                snprintf(err, errsz, "backend timed out or closed the pipe");
+            return -1;
+        }
+        if (getenv("CGDB_DEBUG") != (char *)0)
+            fprintf(stderr, "[cgdb] <- id=%d bytes=%zu\n", want_id, strlen(line));
+        v = jparse(line, jerr, sizeof(jerr));
+        if (v == (JVal *)0) {
+            if (err != (char *)0 && errsz > 0u)
+                snprintf(err, errsz, "bad response from backend: %s", jerr);
+            return -1;
+        }
+        if (jint(jget(v, "id"), -1) != want_id) {
+            jfree(v);
+            continue;
+        }
+        *resp = v;
+        return 0;
+    }
+}
+
+/* Begins building a request object: {"id":N,"cmd":"<cmd>".  The caller appends
+ * fields and the closing brace, then calls backend_send(). */
+static int backend_request(Backend *b, SB *req, const char *cmd) {
+    b->next_id++;
+    sb_reset(req);
+    sb_printf(req, "{\"id\":%d,\"cmd\":", b->next_id);
+    sb_json_str(req, cmd);
+    return b->next_id;
+}
+
+/* Reads whatever the debugged program wrote since the last call. */
+static void backend_drain_output(Backend *b, SB *sink) {
+    long long size;
+    char chunk[4096];
+    if (b->out_fd < 0)
+        return;
+    size = (long long)lseek(b->out_fd, 0, SEEK_END);
+    if (size < 0)
+        return;
+    if (size < b->out_offset)
+        b->out_offset = 0;
+    while (b->out_offset < size) {
+        size_t want = (size_t)(size - b->out_offset);
+        ssize_t n;
+        if (want > sizeof(chunk))
+            want = sizeof(chunk);
+        n = pread(b->out_fd, chunk, want, (off_t)b->out_offset);
+        if (n <= 0)
+            break;
+        sb_putn(sink, chunk, (size_t)n);
+        b->out_offset += (long long)n;
+    }
+}
+
+static int backend_start(Backend *b, const char *bridge_src, const char *lldb_bin,
+                         char *err, size_t errsz) {
+    char tmpl[128];
+    char script_arg[512];
+    int lfd;
+    int devnull;
+    pid_t pid;
+    char line[4096];
+    char jerr[160];
+    JVal *hello = (JVal *)0;
+
+    memset(b, 0, sizeof(*b));
+    b->pid = -1;
+    b->wfd = -1;
+    b->rfd = -1;
+    b->out_fd = -1;
+
+    snprintf(tmpl, sizeof(tmpl), "/tmp/cgdb-XXXXXX");
+    if (mkdtemp(tmpl) == (char *)0) {
+        if (err != (char *)0 && errsz > 0u)
+            snprintf(err, errsz, "cannot create temp dir (errno %d)", errno);
+        return -1;
+    }
+    snprintf(b->dir, sizeof(b->dir), "%s", tmpl);
+    snprintf(b->bridge_path, sizeof(b->bridge_path), "%s/bridge.py", b->dir);
+    snprintf(b->in_path, sizeof(b->in_path), "%s/in.pipe", b->dir);
+    snprintf(b->out_path, sizeof(b->out_path), "%s/out.pipe", b->dir);
+    snprintf(b->out_file, sizeof(b->out_file), "%s/program.out", b->dir);
+    snprintf(b->log_path, sizeof(b->log_path), "%s/lldb.log", b->dir);
+
+    lfd = open(b->bridge_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (lfd < 0 || backend_write_all(lfd, bridge_src, strlen(bridge_src)) != 0) {
+        if (lfd >= 0)
+            close(lfd);
+        if (err != (char *)0 && errsz > 0u)
+            snprintf(err, errsz, "cannot write bridge script (errno %d)", errno);
+        return -1;
+    }
+    close(lfd);
+
+    b->out_fd = open(b->out_file, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    if (b->out_fd >= 0)
+        fcntl(b->out_fd, F_SETFD, FD_CLOEXEC);
+    if (b->out_fd < 0 || mkfifo(b->in_path, 0600) != 0 || mkfifo(b->out_path, 0600) != 0) {
+        if (err != (char *)0 && errsz > 0u)
+            snprintf(err, errsz, "cannot prepare bridge pipes (errno %d)", errno);
+        return -1;
+    }
+    b->rfd = open(b->out_path, O_RDONLY | O_NONBLOCK);
+    if (b->rfd >= 0)
+        fcntl(b->rfd, F_SETFD, FD_CLOEXEC);
+    if (b->rfd < 0) {
+        if (err != (char *)0 && errsz > 0u)
+            snprintf(err, errsz, "cannot open response pipe (errno %d)", errno);
+        return -1;
+    }
+
+    pid = fork();
+    if (pid < 0) {
+        if (err != (char *)0 && errsz > 0u)
+            snprintf(err, errsz, "fork failed (errno %d)", errno);
+        return -1;
+    }
+    if (pid == 0) {
+        /* Do not leak our pipe/file descriptors into lldb: it polls its open
+         * input descriptors and would steal response bytes from the FIFO. */
+        close(b->rfd);
+        close(b->out_fd);
+        setenv("CGDB_PIPE_IN", b->in_path, 1);
+        setenv("CGDB_PIPE_OUT", b->out_path, 1);
+        setenv("CGDB_OUT_FILE", b->out_file, 1);
+        devnull = open("/dev/null", O_RDONLY);
+        if (devnull >= 0) {
+            dup2(devnull, 0);
+            close(devnull);
+        }
+        {
+            int logfd = open(b->log_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (logfd >= 0) {
+                dup2(logfd, 1);
+                dup2(logfd, 2);
+                close(logfd);
+            }
+        }
+        snprintf(script_arg, sizeof(script_arg),
+                 "script exec(open('%s').read())", b->bridge_path);
+        execlp(lldb_bin, lldb_bin, "-b", "-o", script_arg, (char *)0);
+        _exit(127);
+    }
+    b->pid = pid;
+
+    if (backend_read_line(b, line, sizeof(line), 90000) != 0) {
+        if (err != (char *)0 && errsz > 0u)
+            snprintf(err, errsz, "LLDB bridge did not start (is '%s' installed?)", lldb_bin);
+        return -1;
+    }
+    hello = jparse(line, jerr, sizeof(jerr));
+    if (hello == (JVal *)0 || !jbool(jget(hello, "ready"), 0)) {
+        if (err != (char *)0 && errsz > 0u)
+            snprintf(err, errsz, "unexpected bridge greeting: %s", jerr);
+        jfree(hello);
+        return -1;
+    }
+    jfree(hello);
+
+    b->wfd = open(b->in_path, O_WRONLY);
+    if (b->wfd < 0) {
+        if (err != (char *)0 && errsz > 0u)
+            snprintf(err, errsz, "cannot open request pipe (errno %d)", errno);
+        return -1;
+    }
+    b->started = 1;
+    return 0;
+}
+
+static void backend_close(Backend *b) {
+    if (!b->started && b->pid <= 0) {
+        if (b->rfd >= 0)
+            close(b->rfd);
+        if (b->out_fd >= 0)
+            close(b->out_fd);
+        if (b->rbuf != (unsigned char *)0)
+            stdlib_release(b->rbuf);
+        memset(b, 0, sizeof(*b));
+        b->pid = -1;
+        b->wfd = -1;
+        b->rfd = -1;
+        b->out_fd = -1;
+        return;
+    }
+    if (b->wfd >= 0) {
+        const char *bye = "{\"id\":0,\"cmd\":\"quit\"}\n";
+        (void)backend_write_all(b->wfd, bye, strlen(bye));
+        close(b->wfd);
+        b->wfd = -1;
+    }
+    if (b->rfd >= 0) {
+        close(b->rfd);
+        b->rfd = -1;
+    }
+    if (b->out_fd >= 0) {
+        close(b->out_fd);
+        b->out_fd = -1;
+    }
+    if (b->pid > 0) {
+        int status = 0;
+        int waited = 0;
+        for (waited = 0; waited < 300; waited += 20) {
+            pid_t w = waitpid(b->pid, &status, WNOHANG);
+            if (w == b->pid) {
+                b->pid = -1;
+                break;
+            }
+            struct timespec ts;
+            ts.tv_sec = 0;
+            ts.tv_nsec = 20 * 1000000L;
+            nanosleep(&ts, (struct timespec *)0);
+        }
+        if (b->pid > 0) {
+            kill(b->pid, SIGKILL);
+            waitpid(b->pid, &status, 0);
+            b->pid = -1;
+        }
+    }
+    if (b->dir[0] != '\0') {
+        unlink(b->bridge_path);
+        unlink(b->in_path);
+        unlink(b->out_path);
+        unlink(b->out_file);
+        unlink(b->log_path);
+        rmdir(b->dir);
+    }
+    if (b->rbuf != (unsigned char *)0)
+        stdlib_release(b->rbuf);
+    b->started = 0;
+    memset(b->dir, 0, sizeof(b->dir));
+    b->rbuf = (unsigned char *)0;
+    b->rlen = 0;
+    b->rcap = 0;
+}
+
+#endif
