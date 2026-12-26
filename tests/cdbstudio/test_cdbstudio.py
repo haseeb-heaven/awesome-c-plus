@@ -702,22 +702,30 @@ class CdbLiveGuiTest(CdbTestCase):
         time.sleep(0.6)
         # double-click the "name" cell of row 1: logical (417, 115) at window scale 1.25
         cell = f"{ox + int(417 * 1.25)},{oy + int(115 * 1.25)}"
-        subprocess.run(["cliclick", f"c:{cell}"], check=True)
-        time.sleep(0.3)
-        subprocess.run(["cliclick", f"dc:{cell}"], check=True)
-        time.sleep(0.4)
-        for _ in range(14):
-            subprocess.run(["cliclick", "kp:delete"], check=True)
-            time.sleep(0.08)
-        for ch in "Widget Max":
-            subprocess.run(["cliclick", "-w", "90", f"t:{ch}"], check=True)
-            time.sleep(0.12)
-        time.sleep(0.3)
-        subprocess.run(["cliclick", "kp:return"], check=True)
-        time.sleep(0.4)
-        # Save CSV button (toolbar: logical x 550, y 49)
-        subprocess.run(["cliclick", f"c:{ox + int(550 * 1.25)},{oy + int(49 * 1.25)}"], check=True)
-        time.sleep(0.5)
+        save_btn = f"{ox + int(550 * 1.25)},{oy + int(49 * 1.25)}"
+        # the click/edit/type/save sequence is retried: macOS may absorb the activation
+        # click and synthetic typing can drop keys when the event queue is busy
+        for _attempt in range(4):
+            _osascript(f'tell application "System Events" to set frontmost of (first process whose unix id is {proc.pid}) to true')
+            time.sleep(0.4)
+            subprocess.run(["cliclick", f"c:{cell}"], check=True)
+            time.sleep(0.3)
+            subprocess.run(["cliclick", f"dc:{cell}"], check=True)
+            time.sleep(0.5)
+            for _ in range(16):
+                subprocess.run(["cliclick", "kp:delete"], check=True)
+                time.sleep(0.1)
+            for ch in "Widget Max":
+                subprocess.run(["cliclick", "-w", "110", f"t:{ch}"], check=True)
+                time.sleep(0.14)
+            time.sleep(0.3)
+            subprocess.run(["cliclick", "kp:return"], check=True)
+            time.sleep(0.5)
+            # Save CSV button (toolbar: logical x 550, y 49)
+            subprocess.run(["cliclick", f"c:{save_btn}"], check=True)
+            time.sleep(0.6)
+            if "Widget Max" in dst.read_text():
+                break
         self.assertIn("Widget Max", dst.read_text())
 
 
