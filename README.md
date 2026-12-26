@@ -95,7 +95,7 @@ accept `--selftest` to run headless.
 - **Memory safety without a rewrite.** C+ adds deterministic RAII/`drop()`
   cleanup, nullability annotations and a static safety analyser on top of C, and
   still compiles through the host Clang/LLVM backend to native binaries.
-- **Built for real apps, not just demos.** These 29 projects exercise the
+- **Built for real apps, not just demos.** These 31 projects exercise the
   language across parsers, databases, servers, TUIs, native macOS apps, games
   and WebAssembly — with numbers to prove they hold up.
 - **Optional zero-heap stdlib.** When you want C++-style containers
@@ -104,13 +104,15 @@ accept `--selftest` to run headless.
 
 ## Projects
 
-29 projects — 22 under `apps/` and 7 under `games/` — all ✅ shipped, each with a
+31 projects — 24 under `apps/` and 7 under `games/` — all ✅ shipped, each with a
 release build, tests and screenshots (the four newest games ship tests through the
 WASM smoke suite in `tests/wasm/`).
 
 | Group | Project | What it is | Benchmark goal | Status |
 | --- | --- | --- | --- | --- |
 | apps | **[python-parser](apps/python-parser/README.md)** | Zero-copy C+ Python parser and AST | Parse throughput vs CPython `ast` | ✅ shipped |
+| apps | **[cflex](apps/cflex/README.md)** | Lex/flex-style lexer generator: regex → NFA → DFA → minimized DFA → C+ lexer | DFA generation time and generated lexer throughput vs flex 2.6.4 | ✅ shipped |
+| apps | **[cbison](apps/cbison/README.md)** | Yacc/bison-style LALR(1) parser generator: grammar → LALR tables → C+ parser | Table generation vs GNU Bison 2.3; JSON parse throughput vs CPython | ✅ shipped |
 | apps | **[cplusdb](apps/cplusdb/README.md)** | Single-file Git-style branching database with branch / diff / merge / restore | Branch, diff, merge and restore latency (vs `git` CLI) | ✅ shipped |
 | apps | **[rivet-actors](apps/rivet-actors/README.md)** | Durable realtime actor runtime | Messages/sec and recovery time with durable actors | ✅ shipped |
 | apps | **[stillroom-backend](apps/stillroom-backend/README.md)** | Minimal HTTP server | Tiny binary size and flat RSS after a post-benchmark load | ✅ shipped |
@@ -197,6 +199,10 @@ One horizontal reel per group — each cell links to the project README. The row
 <td align="center" valign="top"><a href="apps/rivet-actors/README.md"><img src="docs/screenshots/rivet-actors/restart-and-bench.png" width="420" alt="state replayed after a restart, plus the benchmark"></a><br><b>rivet-actors</b><br><sub>state replayed after a restart, plus the benchmark</sub></td>
 <td align="center" valign="top"><a href="apps/stillroom-backend/README.md"><img src="docs/screenshots/stillroom-backend/routes.png" width="420" alt="stillroom-backend answering every HTTP route via curl, including arena stats"></a><br><b>stillroom-backend</b><br><sub>minimal HTTP/1.1 JSON server</sub></td>
 <td align="center" valign="top"><a href="apps/stillroom-backend/README.md"><img src="docs/screenshots/stillroom-backend/benchmark.png" width="420" alt="startup, RSS and throughput vs the Python baseline"></a><br><b>stillroom-backend</b><br><sub>startup, RSS and throughput vs the Python baseline</sub></td>
+<td align="center" valign="top"><a href="apps/cflex/README.md"><img src="docs/screenshots/cflex/session.png" width="420" alt="cflex selftest, stats and the minimized DFA for the tokens.l example"></a><br><b>cflex</b><br><sub>lex/flex-style lexer generator</sub></td>
+<td align="center" valign="top"><a href="apps/cflex/README.md"><img src="docs/screenshots/cflex/generated-lexer.png" width="420" alt="a generated C+ lexer tokenizing input, plus the 160-rule benchmark spec stats"></a><br><b>cflex</b><br><sub>generated lexer and benchmark spec stats</sub></td>
+<td align="center" valign="top"><a href="apps/cbison/README.md"><img src="docs/screenshots/cbison/session.png" width="420" alt="cbison selftest and the generated calculator parser evaluating expressions"></a><br><b>cbison</b><br><sub>yacc/bison-style LALR(1) parser generator</sub></td>
+<td align="center" valign="top"><a href="apps/cbison/README.md"><img src="docs/screenshots/cbison/states-and-json.png" width="420" alt="cbison grammar stats, LALR(1) states with lookaheads and the JSON validator output"></a><br><b>cbison</b><br><sub>LALR(1) states and the cbison + cflex JSON validator</sub></td>
 </tr>
 </table>
 
@@ -275,6 +281,8 @@ baseline details.
 | Project | Headline measured result | Baseline / comparison | Full results |
 | --- | --- | --- | --- |
 | **python-parser** | In-process lex + parse + AST: **2.452 ms** on a 23 KB / 793-line file (**9.4 MB/s**); full JSON-AST subprocess 10.882 ms | CPython 3.15 `ast.parse` 3.532 ms in-process (**1.44x faster**; 2.54x faster than a CPython subprocess) | [results](benchmarks/python-parser/results.md) |
+| **cflex** | 160-rule spec → 3,066 NFA → 787 minimized DFA states (24 classes, 85,992 B tables) in **191.64 ms**; generated lexer tokenizes 6.4 MB at **26.6 MB/s** (1,138,412 tokens) | flex 2.6.4: 30.09 ms to generate (**6.4x slower**); flex+clang lexer 99.4 MB/s (**3.73x slower**); same token count; 116,088 B vs 52,744 B | [results](benchmarks/cflex/results.md) |
+| **cbison** | 189-rule grammar → **318 LALR(1) states in 11.34 ms**; JSON validator **26.84 ms** for 2.10 MB (**78.2 MB/s**), 51,720 B binary | GNU Bison 2.3 24.96 ms (**2.2x faster**); CPython `json.loads` 87.39 ms (**3.3x faster**) | [results](benchmarks/cbison/results.md) |
 | **cplusdb** | `set` **7.74 ms**, `commit` **17.42 ms**, 500-line `diff` **37.11 ms** (medians); 200 records staged in 1.66 s | `git add` one file 22.53 ms; 200 files with git 4.76 s (**2.9x slower** than cplusdb) | [results](benchmarks/cplusdb/results.md) |
 | **rivet-actors** | **24,729 msg/s** on one persistent connection, p50 29 µs / p99 157 µs; restart with 2,025-entry log → first reply **13.3 ms** | Python JSON-lines server 19,580 msg/s (**1.3x**) | [results](benchmarks/rivet-actors/results.md) |
 | **stillroom-backend** | **8,205 req/s** sequential and **20,703 req/s** on 8 connections; spawn → first 200 **14.1 ms**; idle RSS 11.75 MB | Python `ThreadingHTTPServer` 5,046 / 13,141 req/s, 87.6 ms, 21.0 MB (1.6x–6.2x) | [results](benchmarks/stillroom-backend/results.md) |
