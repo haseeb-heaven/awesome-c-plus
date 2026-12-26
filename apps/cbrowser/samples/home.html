@@ -22,11 +22,11 @@
   <p>This local page is rendered by WKWebView inside a native AppKit window driven by C+.</p>
 </header>
 <main>
-  <p>Address bar entry is normalized by C+ code in <code>src/main.cp</code>: bare hosts get <code>https://</code>, search terms become a DuckDuckGo query, and <code>file://</code> URLs load local pages.</p>
+  <p>Address bar entry is normalized by C+ code in <code>src/main.cp</code>: bare hosts get <code>https://</code> (localhost gets <code>http://</code>), search terms use the configured search engine, and <code>file://</code> URLs load local pages.</p>
   <div class="grid">
     <div class="card"><h3>AppKit window</h3><p>Native window with Back / Forward / Home / Reload, address bar, bookmarks bar, tab pills and a + button; C+ owns the URL rules.</p></div>
-    <div class="card"><h3>WKWebView engine</h3><p>Real WebKit rendering with a non-persistent data store; only bookmarks.json and zoom.json are saved by C+.</p></div>
-    <div class="card"><h3>Find, zoom &amp; shortcuts</h3><p>⌘F find-in-page, ⌘+ / ⌘- / ⌘0 zoom persisted per site, ⌘L address, ⌘T / ⌘W tabs, ⌘[ / ⌘] history.</p></div>
+    <div class="card"><h3>WKWebView engine</h3><p>Real WebKit rendering; normal windows keep cookies, private windows use an ephemeral store. C+ persists bookmarks, history, session, zoom, settings and downloads.</p></div>
+    <div class="card"><h3>Find, zoom &amp; shortcuts</h3><p>⌘F find-in-page, ⌘+ / ⌘- / ⌘0 zoom persisted per site, ⌘T / ⌘W / ⇧⌘T tabs, ⌘Y history, ⌥⌘L downloads, ⌘, settings.</p></div>
   </div>
 </main>
 </body>

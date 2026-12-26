@@ -191,7 +191,7 @@ shows its screenshot beside the one-line description and headline benchmark verd
 | **[apps/cstudio](apps/cstudio/README.md)** — Native SDL3 development studio (IDE): explorer, tabbed highlighted editor, outline, find/replace, pty terminal, build/test runner, compiler diagnostics, LLDB debugger, LSP client/server, themes<br><sub>Project search over 206 kB · **C+ slower 1.4x**</sub> | <img src="docs/screenshots/cstudio/editor.png" width="360" alt="cstudio screenshot"> |
 | **[apps/cvi](apps/cvi/README.md)** — Vim-inspired modal terminal editor (modes, motions, operators, text objects, registers, marks, undo, search/substitute, ex commands, buffers, splits, syntax highlighting)<br><sub>Open 10,000-line file, quit · **C+ faster 3.8x**</sub> | <img src="docs/screenshots/cvi/main.png" width="360" alt="cvi screenshot"> |
 | **[apps/cgdb](apps/cgdb/README.md)** — Terminal debugger frontend for LLDB: source view, breakpoints, stepping, locals/stack/registers/memory panes<br><sub>Start-up to breakpoint · **parity**</sub> | <img src="docs/screenshots/cgdb/tui-local.png" width="360" alt="cgdb screenshot"> |
-| **[apps/cbrowser](apps/cbrowser/README.md)** — Native AppKit + WebKit browser (CBrowser): tabs, bookmarks bar, find-in-page, per-site zoom<br><sub>--selftest (18 checks) · `0.107 s`</sub> | <img src="docs/screenshots/cbrowser/cbrowser-start.png" width="360" alt="cbrowser screenshot"> |
+| **[apps/cbrowser](apps/cbrowser/README.md)** — Native AppKit + WebKit browser (CBrowser): tabs, history, bookmarks, downloads, private windows, JS dialogs, error/TLS pages, find-in-page, per-site zoom, settings, session restore<br><sub>--selftest (39 checks) · `0.020 s`</sub> | <img src="docs/screenshots/cbrowser/cbrowser-local.png" width="360" alt="cbrowser screenshot"> |
 | **[apps/macos-launcher](apps/macos-launcher/README.md)** — Fuzzy hotkey app launcher<br><sub>Cold CLI fuzzy query over 127 apps · `0.00702 s`</sub> | <img src="docs/screenshots/macos-launcher/macos-launcher-query.png" width="360" alt="macos-launcher screenshot"> |
 | **[apps/theos-reader](apps/theos-reader/README.md)** — Fast memory-mapped reading app for Theos Study Bible<br><sub>Cold CLI --stats · `0.00957 s`</sub> | <img src="docs/screenshots/theos-reader/theos-reader.png" width="360" alt="theos-reader screenshot"> |
 | **[apps/sewing-pattern](apps/sewing-pattern/README.md)** — Cloth simulation and pattern layout tool<br><sub>20,000-step cloth simulation · `7.21 s`</sub> | <img src="docs/screenshots/sewing-pattern/sewing-pattern.png" width="360" alt="sewing-pattern screenshot"> |
@@ -269,7 +269,7 @@ table, method and baseline details.
 | **[cbash](benchmarks/cbash/results.md)** | 20k arithmetic loop | 0.135 | 0.089 | C+ faster 1.5x |
 | **[cbison](benchmarks/cbison/results.md)** | LALR(1) table build, 189 rules | 0.025 | 0.011 | C+ faster 2.2x |
 | **[cblender](benchmarks/cblender/results.md)** | Ray trace 96x72 vs Python reference | 17.1 | 0.0074 | C+ faster 2310x |
-| **[cbrowser](benchmarks/cbrowser/results.md)** | --selftest (18 checks) | — | 0.107 | — |
+| **[cbrowser](benchmarks/cbrowser/results.md)** | --selftest (39 checks) | — | 0.020 | — |
 | **[ccoreutils](benchmarks/ccoreutils/results.md)** | ls -1 on 1,000 files | 0.032 | 0.011 | C+ faster 2.8x |
 | **[ccplus](benchmarks/ccplus/results.md)** | Check 9,341-line C corpus | 2.76 | 0.539 | C+ faster 5.1x |
 | **[ccurl](benchmarks/ccurl/results.md)** | HTTPS GET /hello (median) | 0.056 | 0.024 | C+ faster 2.3x |
