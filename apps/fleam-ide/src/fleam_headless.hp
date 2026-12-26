@@ -1,0 +1,520 @@
+/* fleam_headless.hp — the line-oriented test driver behind
+ * `fleam-ide --headless` and `fleam-ide --exec "..."`.
+ *
+ * Every command prints one JSON object on its own line, so tests can
+ * exercise the same App that the SDL3 window runs: buffers, undo, find,
+ * replace, folder search, completion, hover, go-to-definition, command
+ * dispatch, diagnostics, the LSP client and the DAP debugger.
+ */
+#ifndef FLEAM_HEADLESS_HP
+#define FLEAM_HEADLESS_HP
+
+#include "fleam_app.hp"
+
+static void h_json(FILE *out, Str *s) {
+    if (s->p != (CPLUS_NULLABLE char *)0) fwrite(s->p, 1, (size_t)s->len, out);
+    fputc('\n', out);
+    fflush(out);
+}
+
+static void h_unescape(const char *src, Str *dst) {
+    sb_clear(dst);
+    for (int i = 0; src[i]; i++) {
+        if (src[i] == '\\' && src[i + 1]) {
+            char c = src[i + 1];
+            if (c == 'n') { sb_ch(dst, '\n'); i++; }
+            else if (c == 't') { sb_ch(dst, '\t'); i++; }
+            else if (c == '\\') { sb_ch(dst, '\\'); i++; }
+            else sb_ch(dst, src[i]);
+        } else sb_ch(dst, src[i]);
+    }
+}
+
+static void h_state(App *a, Str *o, const char *cmd) {
+    Doc *d = app_doc(a);
+    sb_add(o, "{\"cmd\":");
+    json_quote(o, cmd);
+    sb_add(o, ",\"ok\":true,");
+    if (d != (CPLUS_NULLABLE Doc *)0) {
+        sb_add(o, "\"path\":");
+        json_quote(o, d->path);
+        sb_fmt(o, ",\"dirty\":%d,\"line\":%d,\"col\":%d,\"sel\":%d,\"len\":%d,\"lines\":%d,\"lang\":", d->dirty, doc_cur_line(d) + 1, doc_cur_col(d) + 1, doc_has_sel(d) ? (d->pos - d->anchor > 0 ? d->pos - d->anchor : d->anchor - d->pos) : 0, d->len, doc_line_count(d));
+        json_quote(o, lang_name(d->lang));
+    } else {
+        sb_add(o, "\"path\":\"\",\"dirty\":0,\"line\":0,\"col\":0,\"sel\":0,\"len\":0,\"lines\":0,\"lang\":\"\"");
+    }
+    sb_fmt(o, ",\"tabs\":%d,\"ndiags\":%d,\"nundo\":%d,\"nredo\":%d,\"kind\":", a->ndocs, d != (CPLUS_NULLABLE Doc *)0 ? d->ndiag : 0, d != (CPLUS_NULLABLE Doc *)0 ? d->nundo : 0, d != (CPLUS_NULLABLE Doc *)0 ? d->nredo : 0);
+    json_quote(o, kind_name(a->kind));
+    sb_add(o, ",\"root\":");
+    json_quote(o, a->root);
+    sb_fmt(o, ",\"proc\":%d,\"lsp\":%d,\"debug\":%d,\"debug_stopped\":%d,\"find_hits\":%d,\"cands\":%d,\"bp\":%d,\"undo_ok\":%d}", a->proc_running, a->lsp.state, a->dap.state, a->dap.state == 4 ? 1 : 0, a->find_hits, a->ncands, d != (CPLUS_NULLABLE Doc *)0 ? d->nbp : 0, 1);
+}
+
+static void h_diags(App *a, Str *o, const char *cmd) {
+    Doc *d = app_doc(a);
+    sb_add(o, "{\"cmd\":");
+    json_quote(o, cmd);
+    sb_add(o, ",\"ok\":true,\"diags\":[");
+    if (d != (CPLUS_NULLABLE Doc *)0) {
+        for (int i = 0; i < d->ndiag; i++) {
+            if (i > 0) sb_ch(o, ',');
+            Diag *g = &d->diags[i];
+            sb_fmt(o, "{\"line\":%d,\"col\":%d,\"end\":%d,\"sev\":%d,\"msg\":", g->line, g->col, g->end_col, g->severity);
+            json_quote(o, g->msg);
+            sb_ch(o, '}');
+        }
+    }
+    sb_add(o, "]}");
+}
+
+static void h_cmd_key(App *a, const char *chord, Str *o, const char *cmd) {
+    /* parse ctrl+/cmd+/meta+/shift+/alt+ prefixes, then the key name */
+    int ctrl = 0, shift = 0, alt = 0;
+    char key[32];
+    key[0] = 0;
+    const char *p = chord;
+    while (p[0]) {
+        if (!strncasecmp(p, "ctrl+", 5)) { ctrl = 1; p += 5; }
+        else if (!strncasecmp(p, "cmd+", 4)) { ctrl = 1; p += 4; }
+        else if (!strncasecmp(p, "meta+", 5)) { ctrl = 1; p += 5; }
+        else if (!strncasecmp(p, "shift+", 6)) { shift = 1; p += 6; }
+        else if (!strncasecmp(p, "alt+", 4)) { alt = 1; p += 4; }
+        else break;
+    }
+    if (!strcasecmp(p, "tab")) {
+        /* Tab accepts an open suggestion, else inserts spaces */
+        if (a->cand_active) app_action(a, "accept_complete");
+        else {
+            Doc *d = app_doc(a);
+            if (d != (CPLUS_NULLABLE Doc *)0) { doc_tab(d); app_touch(a); }
+        }
+        sb_add(o, "{\"cmd\":\"key\",\"ok\":true,\"action\":\"tab\"}");
+        return;
+    }
+    int kl = (int)strlen(p);
+    if (kl == 1) { key[0] = (char)toupper((unsigned char)p[0]); key[1] = 0; }
+    else {
+        cpyn(key, sizeof(key), p);
+        for (int i = 0; key[i]; i++) key[i] = (char)toupper((unsigned char)key[i]);
+    }
+    const char *act = keymap_action(key, ctrl, shift, alt);
+    if (act == (const char *)0) {
+        sb_add(o, "{\"cmd\":\"key\",\"ok\":false,\"error\":\"unbound\"}");
+        return;
+    }
+    app_action(a, act);
+    sb_add(o, "{\"cmd\":\"key\",\"ok\":true,\"action\":");
+    json_quote(o, act);
+    sb_ch(o, '}');
+    (void)cmd;
+}
+
+/* Parses one command line and writes the JSON response to out. */
+static int headless_line(App *a, char *line, FILE *out) {
+    Str o;
+    Str tmp;
+    sb_init(&o);
+    sb_init(&tmp);
+    int nl = (int)strlen(line);
+    while (nl > 0 && (line[nl - 1] == '\n' || line[nl - 1] == '\r')) line[--nl] = 0;
+    while (line[0] == ' ' || line[0] == '\t') memmove(line, line + 1, (size_t)nl--);
+    if (nl == 0 || line[0] == '#') { sb_free(&o); sb_free(&tmp); return 1; }
+    char *arg = line;
+    while (*arg && *arg != ' ') arg++;
+    if (*arg) { *arg = 0; arg++; }
+    const char *cmd = line;
+    Doc *d = app_doc(a);
+    int quit = 0;
+
+    if (!strcmp(cmd, "quit") || !strcmp(cmd, "exit")) { quit = 1; sb_add(&o, "{\"cmd\":\"quit\",\"ok\":true}"); }
+    else if (!strcmp(cmd, "open")) { int r = app_open_tab(a, arg, 0, 0); sb_fmt(&o, "{\"cmd\":\"open\",\"ok\":%s,\"tab\":%d}", r >= 0 ? "true" : "false", r); }
+    else if (!strcmp(cmd, "root")) { app_set_root(a, arg); sb_add(&o, "{\"cmd\":\"root\",\"ok\":true,\"kind\":"); json_quote(&o, kind_name(a->kind)); sb_ch(&o, '}'); }
+    else if (!strcmp(cmd, "newfile")) {
+        int ok = app_file_create(a, arg, 0);
+        if (ok) app_open_tab(a, arg, 0, 0);
+        sb_fmt(&o, "{\"cmd\":\"newfile\",\"ok\":%s}", ok ? "true" : "false");
+    }
+    else if (!strcmp(cmd, "mkdir")) { int ok = app_file_create(a, arg, 1); sb_fmt(&o, "{\"cmd\":\"mkdir\",\"ok\":%s}", ok ? "true" : "false"); }
+    else if (!strcmp(cmd, "rename")) {
+        char *to = arg;
+        while (*to && *to != ' ') to++;
+        if (*to) { *to = 0; to++; }
+        int ok = app_file_rename(a, arg, to);
+        sb_fmt(&o, "{\"cmd\":\"rename\",\"ok\":%s}", ok ? "true" : "false");
+    }
+    else if (!strcmp(cmd, "delete")) { int ok = app_file_delete(a, arg); sb_fmt(&o, "{\"cmd\":\"delete\",\"ok\":%s}", ok ? "true" : "false"); }
+    else if (!strcmp(cmd, "close")) { app_close_tab(a); sb_add(&o, "{\"cmd\":\"close\",\"ok\":true}"); }
+    else if (!strcmp(cmd, "save")) { app_save(a); h_state(a, &o, "save"); }
+    else if (!strcmp(cmd, "type") || !strcmp(cmd, "insert")) {
+        h_unescape(arg, &tmp);
+        if (d != (CPLUS_NULLABLE Doc *)0) {
+            doc_insert_edit(d, tmp.p != (CPLUS_NULLABLE char *)0 ? tmp.p : "", tmp.len);
+            app_touch(a);
+        }
+        h_state(a, &o, "type");
+    }
+    else if (!strcmp(cmd, "backspace")) { if (d != NULL) { doc_backspace(d); app_touch(a); } h_state(a, &o, "backspace"); }
+    else if (!strcmp(cmd, "deletech")) { if (d != NULL) { doc_delete(d); app_touch(a); } h_state(a, &o, "deletech"); }
+    else if (!strcmp(cmd, "enter")) { if (d != NULL) { doc_newline(d); app_touch(a); } h_state(a, &o, "enter"); }
+    else if (!strcmp(cmd, "tab")) { if (d != NULL) { doc_tab(d); app_touch(a); } h_state(a, &o, "tab"); }
+    else if (!strcmp(cmd, "shifttab")) { if (d != NULL) { doc_shift_tab(d); app_touch(a); } h_state(a, &o, "shifttab"); }
+    else if (!strcmp(cmd, "goto")) {
+        char *colon = strchr(arg, ':');
+        int line = atoi(arg);
+        int col = 1;
+        if (colon != (char *)0) col = atoi(colon + 1);
+        if (d != NULL && line > 0) {
+            if (col < 1) col = 1;
+            d->pos = line_col_to_pos(d->text, d->len, line - 1, col - 1);
+            d->anchor = -1;
+            d->want_col = -1;
+        }
+        h_state(a, &o, "goto");
+    }
+    else if (!strcmp(cmd, "move")) {
+        int extend = 0;
+        char dir[32];
+        cpyn(dir, sizeof(dir), arg);
+        char *sp = strchr(dir, ' ');
+        if (sp != (char *)0) { *sp = 0; if (strstr(sp + 1, "ext") != (char *)0 || strstr(sp + 1, "sel") != (char *)0) extend = 1; }
+        int m = M_RIGHT;
+        if (!strcmp(dir, "left")) m = M_LEFT;
+        else if (!strcmp(dir, "right")) m = M_RIGHT;
+        else if (!strcmp(dir, "up")) m = M_UP;
+        else if (!strcmp(dir, "down")) m = M_DOWN;
+        else if (!strcmp(dir, "home")) m = M_HOME;
+        else if (!strcmp(dir, "end")) m = M_END;
+        else if (!strcmp(dir, "wordleft")) m = M_WORDL;
+        else if (!strcmp(dir, "wordright")) m = M_WORDR;
+        else if (!strcmp(dir, "docstart")) m = M_DOCSTART;
+        else if (!strcmp(dir, "docend")) m = M_DOCEND;
+        else if (!strcmp(dir, "pgup")) m = M_PGUP;
+        else if (!strcmp(dir, "pgdn")) m = M_PGDN;
+        if (d != NULL) doc_move(d, m, extend, 20);
+        h_state(a, &o, "move");
+    }
+    else if (!strcmp(cmd, "select")) {
+        char *colon = strchr(arg, ':');
+        int line = atoi(arg);
+        int col = colon != (char *)0 ? atoi(colon + 1) : 1;
+        if (d != NULL) {
+            if (d->anchor < 0) d->anchor = d->pos;
+            d->pos = line_col_to_pos(d->text, d->len, line - 1, col - 1);
+        }
+        h_state(a, &o, "select");
+    }
+    else if (!strcmp(cmd, "find") || !strcmp(cmd, "find_cs")) {
+        sb_set(&a->find_q, arg);
+        a->find_cs = !strcmp(cmd, "find_cs");
+        app_find_open(a, FIND_QUERY);
+        app_find_refresh(a);
+        sb_fmt(&o, "{\"cmd\":\"find\",\"ok\":%s,\"hits\":%d,", a->find_hits > 0 ? "true" : "false", a->find_hits);
+        if (d != NULL) {
+            int line = 0, col = 0;
+            pos_to_line_col(d->text, d->len, d->anchor >= 0 ? (d->anchor < d->pos ? d->anchor : d->pos) : d->pos, &line, &col);
+            sb_fmt(&o, "\"line\":%d,\"col\":%d}", line + 1, col + 1);
+        } else sb_add(&o, "\"line\":0,\"col\":0}");
+    }
+    else if (!strcmp(cmd, "find_next") || !strcmp(cmd, "find_prev")) {
+        app_action(a, cmd);
+        sb_fmt(&o, "{\"cmd\":\"%s\",\"ok\":true,", cmd);
+        if (d != NULL) {
+            int line = 0, col = 0;
+            pos_to_line_col(d->text, d->len, d->pos, &line, &col);
+            sb_fmt(&o, "\"line\":%d,\"col\":%d}", line + 1, col + 1);
+        } else sb_add(&o, "\"line\":0,\"col\":0}");
+    }
+    else if (!strcmp(cmd, "replace_with")) { sb_set(&a->find_rep, arg); sb_add(&o, "{\"cmd\":\"replace_with\",\"ok\":true}"); }
+    else if (!strcmp(cmd, "replace_one")) { app_replace_one(a); h_state(a, &o, "replace_one"); }
+    else if (!strcmp(cmd, "replace_all")) { app_replace_all(a); h_state(a, &o, "replace_all"); }
+    else if (!strcmp(cmd, "find_replace")) {
+        /* find_replace <query> <replacement> */
+        char *q = arg;
+        char *r = arg;
+        while (*r && *r != ' ') r++;
+        if (*r) { *r = 0; r++; }
+        sb_set(&a->find_q, q);
+        sb_set(&a->find_rep, r);
+        app_find_open(a, FIND_REPLACE);
+        app_find_refresh(a);
+        int n = 0;
+        if (d != NULL) { n = doc_replace_all(d, q, r, 0); app_touch(a); }
+        sb_fmt(&o, "{\"cmd\":\"find_replace\",\"ok\":true,\"replaced\":%d}", n);
+    }
+    else if (!strcmp(cmd, "find_folder") || !strcmp(cmd, "search")) {
+        sb_set(&a->find_q, arg);
+        app_find_open(a, FIND_FOLDER);
+        app_find_folder_update(a);
+        sb_fmt(&o, "{\"cmd\":\"find_folder\",\"ok\":true,\"hits\":[");
+        for (int i = 0; i < a->nhits; i++) {
+            if (i > 0) sb_ch(&o, ',');
+            sb_add(&o, "{\"file\":");
+            json_quote(&o, a->hits[i].file);
+            sb_fmt(&o, ",\"line\":%d,\"col\":%d,\"preview\":", a->hits[i].line, a->hits[i].col);
+            json_quote(&o, a->hits[i].preview);
+            sb_ch(&o, '}');
+        }
+        sb_add(&o, "]}");
+    }
+    else if (!strcmp(cmd, "hit")) {
+        int idx = atoi(arg);
+        if (idx >= 0 && idx < a->nhits) {
+            char full[FLEAM_PATH];
+            path_join(full, sizeof(full), a->root, a->hits[idx].file);
+            app_open_tab(a, full, a->hits[idx].line, 0);
+            Doc *hd = app_doc(a);
+            if (hd != NULL) {
+                hd->pos = line_col_to_pos(hd->text, hd->len, a->hits[idx].line - 1, a->hits[idx].col);
+                hd->anchor = -1;
+            }
+            h_state(a, &o, "hit");
+        } else sb_add(&o, "{\"cmd\":\"hit\",\"ok\":false}");
+    }
+    else if (!strcmp(cmd, "hover")) {
+        app_hover_here(a);
+        if (lsp_is_ready(&a->lsp)) app_wait_lsp(a, 1500);
+        sb_fmt(&o, "{\"cmd\":\"hover\",\"ok\":%s,\"text\":", a->hover_active ? "true" : "false");
+        json_quote(&o, a->hover.p != (CPLUS_NULLABLE char *)0 ? a->hover.p : "");
+        sb_ch(&o, '}');
+    }
+    else if (!strcmp(cmd, "complete")) {
+        app_candidates_refresh(a);
+        if (lsp_is_ready(&a->lsp) && d != NULL) {
+            app_lsp_sync(a);
+            lsp_complete(&a->lsp, d);
+            app_wait_lsp(a, 1200);
+            app_tick(a);
+        }
+        sb_add(&o, "{\"cmd\":\"complete\",\"ok\":true,\"cands\":[");
+        for (int i = 0; i < a->ncands; i++) {
+            if (i > 0) sb_ch(&o, ',');
+            sb_add(&o, "{\"label\":");
+            json_quote(&o, a->cands[i].label);
+            sb_add(&o, ",\"kind\":");
+            json_quote(&o, a->cands[i].kind);
+            sb_add(&o, ",\"detail\":");
+            json_quote(&o, a->cands[i].detail);
+            sb_ch(&o, '}');
+        }
+        sb_add(&o, "]}");
+    }
+    else if (!strcmp(cmd, "accept")) { app_accept_completion(a); h_state(a, &o, "accept"); }
+    else if (!strcmp(cmd, "goto_def")) {
+        char before[FLEAM_PATH];
+        cpyn(before, sizeof(before), d != NULL ? d->path : "");
+        app_goto_def(a);
+        Doc *nd = app_doc(a);
+        int found = nd != NULL && strcmp(nd->path, before) != 0;
+        if (nd != NULL && !found) {
+            /* same file: found if the cursor moved onto an indexed line */
+            int line = doc_cur_line(nd) + 1;
+            for (int i = 0; i < a->index.n; i++) if (!strcmp(a->index.syms[i].file, nd->path) && a->index.syms[i].line == line) found = 1;
+        }
+        sb_fmt(&o, "{\"cmd\":\"goto_def\",\"ok\":%s,\"file\":", found ? "true" : "false");
+        json_quote(&o, nd != NULL ? nd->path : "");
+        sb_fmt(&o, ",\"line\":%d,\"col\":%d}", nd != NULL ? doc_cur_line(nd) + 1 : 0, nd != NULL ? doc_cur_col(nd) + 1 : 0);
+    }
+    else if (!strcmp(cmd, "back")) { app_back(a); h_state(a, &o, "back"); }
+    else if (!strcmp(cmd, "action")) {
+        int ok = app_action(a, arg);
+        sb_fmt(&o, "{\"cmd\":\"action\",\"ok\":%s,\"action\":", ok ? "true" : "false");
+        json_quote(&o, arg);
+        sb_ch(&o, '}');
+    }
+    else if (!strcmp(cmd, "key")) { h_cmd_key(a, arg, &o, "key"); }
+    else if (!strcmp(cmd, "state")) h_state(a, &o, "state");
+    else if (!strcmp(cmd, "text")) { sb_add(&o, "{\"cmd\":\"text\",\"ok\":true,\"text\":"); json_quote(&o, d != NULL ? d->text : ""); sb_ch(&o, '}'); }
+    else if (!strcmp(cmd, "diags")) h_diags(a, &o, "diags");
+    else if (!strcmp(cmd, "console")) { sb_add(&o, "{\"cmd\":\"console\",\"ok\":true,\"text\":"); json_quote(&o, a->console.p != (CPLUS_NULLABLE char *)0 ? a->console.p : ""); sb_ch(&o, '}'); }
+    else if (!strcmp(cmd, "symbols")) {
+        sb_add(&o, "{\"cmd\":\"symbols\",\"ok\":true,\"syms\":[");
+        for (int i = 0; i < a->index.n; i++) {
+            if (i > 0) sb_ch(&o, ',');
+            sb_add(&o, "{\"name\":");
+            json_quote(&o, a->index.syms[i].name);
+            sb_add(&o, ",\"kind\":");
+            json_quote(&o, a->index.syms[i].kind);
+            sb_fmt(&o, ",\"line\":%d,\"file\":", a->index.syms[i].line);
+            json_quote(&o, path_base(a->index.syms[i].file));
+            sb_add(&o, ",\"sig\":");
+            json_quote(&o, a->index.syms[i].sig);
+            sb_ch(&o, '}');
+        }
+        sb_add(&o, "]}");
+    }
+    else if (!strcmp(cmd, "tree")) {
+        sb_add(&o, "{\"cmd\":\"tree\",\"ok\":true,\"entries\":[");
+        for (int i = 0; i < a->tree.n; i++) {
+            if (i > 0) sb_ch(&o, ',');
+            sb_add(&o, "{\"path\":");
+            json_quote(&o, a->tree.e[i].path);
+            sb_add(&o, ",\"name\":");
+            json_quote(&o, a->tree.e[i].name);
+            sb_fmt(&o, ",\"depth\":%d,\"dir\":%d,\"open\":%d}", a->tree.e[i].depth, a->tree.e[i].is_dir, a->tree.e[i].expanded);
+        }
+        sb_add(&o, "]}");
+    }
+    else if (!strcmp(cmd, "treetoggle")) {
+        /* expand or collapse the tree entry with this name */
+        for (int i = 0; i < a->tree.n; i++) {
+            if (!strcmp(a->tree.e[i].name, arg)) {
+                if (tree_is_expanded(&a->tree, a->tree.e[i].path)) tree_collapse(&a->tree, a->tree.e[i].path);
+                else tree_expand(&a->tree, a->tree.e[i].path);
+                tree_refresh(&a->tree, a->root, 1);
+                break;
+            }
+        }
+        sb_add(&o, "{\"cmd\":\"treetoggle\",\"ok\":true}");
+    }
+    else if (!strcmp(cmd, "breakpoint")) {
+        int line = arg[0] ? atoi(arg) : 0;
+        app_toggle_breakpoint(a, line);
+        sb_add(&o, "{\"cmd\":\"breakpoint\",\"ok\":true,\"bps\":[");
+        if (d != NULL) {
+            for (int i = 0; i < d->nbp; i++) {
+                if (i > 0) sb_ch(&o, ',');
+                sb_fmt(&o, "%d", d->bps[i]);
+            }
+        }
+        sb_add(&o, "]}");
+    }
+    else if (!strcmp(cmd, "eval")) {
+        int v = a->dap.eval_ver;
+        if (a->dap.state == 4) dap_evaluate(&a->dap, arg);
+        long long t0 = now_ms();
+        while (now_ms() - t0 < 1500) {
+            app_tick(a);
+            if (a->dap.eval_ver != v) break;
+            msleep(5);
+        }
+        sb_add(&o, "{\"cmd\":\"eval\",\"ok\":true,\"result\":");
+        json_quote(&o, a->dap.eval_out);
+        sb_ch(&o, '}');
+    }
+    else if (!strcmp(cmd, "debug_state")) {
+        sb_fmt(&o, "{\"cmd\":\"debug_state\",\"ok\":true,\"state\":%d,\"stopped\":%d,\"reason\":%d,\"file\":", a->dap.state, a->dap.state == 4 ? 1 : 0, a->dap.stop_reason);
+        json_quote(&o, a->dap.stop_file);
+        sb_fmt(&o, ",\"line\":%d,\"frames\":[", a->dap.stop_line);
+        for (int i = 0; i < a->dap.nframes; i++) {
+            if (i > 0) sb_ch(&o, ',');
+            sb_add(&o, "{\"name\":");
+            json_quote(&o, a->dap.frames[i].name);
+            sb_fmt(&o, ",\"line\":%d}", a->dap.frames[i].line);
+        }
+        sb_add(&o, "],\"vars\":[");
+        for (int i = 0; i < a->dap.nvars; i++) {
+            if (i > 0) sb_ch(&o, ',');
+            sb_add(&o, "{\"name\":");
+            json_quote(&o, a->dap.vars[i].name);
+            sb_add(&o, ",\"value\":");
+            json_quote(&o, a->dap.vars[i].value);
+            sb_ch(&o, '}');
+        }
+        sb_add(&o, "],\"eval\":");
+        json_quote(&o, a->dap.eval_out);
+        sb_ch(&o, '}');
+    }
+    else if (!strcmp(cmd, "waitdebug")) {
+        int ms = arg[0] ? atoi(arg) : 20000;
+        long long t0 = now_ms();
+        while (now_ms() - t0 < ms) {
+            app_tick(a);
+            if (a->dap.state == 4) {
+                long long t1 = now_ms();
+                while (now_ms() - t1 < 1500 && a->dap.nframes == 0 && a->dap.state == 4) { app_tick(a); msleep(5); }
+                t1 = now_ms();
+                while (now_ms() - t1 < 600 && a->dap.nvars == 0 && a->dap.state == 4) { app_tick(a); msleep(5); }
+                break;
+            }
+            if (a->dap.state == 5 || a->dap.state == 6 || a->dap.state == 0) {
+                if (a->proc_running == 0) break;
+            }
+            msleep(5);
+        }
+        app_tick(a);
+        sb_fmt(&o, "{\"cmd\":\"waitdebug\",\"ok\":true,\"state\":%d,\"stopped\":%d,\"reason\":%d,\"file\":", a->dap.state, a->dap.state == 4 ? 1 : 0, a->dap.stop_reason);
+        json_quote(&o, a->dap.stop_file);
+        sb_fmt(&o, ",\"line\":%d,\"frames\":[", a->dap.stop_line);
+        for (int i = 0; i < a->dap.nframes; i++) {
+            if (i > 0) sb_ch(&o, ',');
+            sb_add(&o, "{\"name\":");
+            json_quote(&o, a->dap.frames[i].name);
+            sb_fmt(&o, ",\"line\":%d}", a->dap.frames[i].line);
+        }
+        sb_add(&o, "],\"vars\":[");
+        for (int i = 0; i < a->dap.nvars; i++) {
+            if (i > 0) sb_ch(&o, ',');
+            sb_add(&o, "{\"name\":");
+            json_quote(&o, a->dap.vars[i].name);
+            sb_add(&o, ",\"value\":");
+            json_quote(&o, a->dap.vars[i].value);
+            sb_ch(&o, '}');
+        }
+        sb_add(&o, "]}");
+    }
+    else if (!strcmp(cmd, "waitidle")) {
+        int ms = arg[0] ? atoi(arg) : 15000;
+        app_wait_idle(a, ms);
+        h_state(a, &o, "waitidle");
+    }
+    else if (!strcmp(cmd, "waitlsp")) {
+        int ms = arg[0] ? atoi(arg) : 3000;
+        app_tick(a);
+        long long t0 = now_ms();
+        while (now_ms() - t0 < ms && a->lsp.state == 1) { app_tick(a); msleep(5); }
+        if (a->lsp.state == 2) { app_tick(a); app_wait_lsp(a, ms); }
+        sb_fmt(&o, "{\"cmd\":\"waitlsp\",\"ok\":true,\"lsp\":%d,\"ndiags\":%d}", a->lsp.state, d != NULL ? d->ndiag : 0);
+    }
+    else if (!strcmp(cmd, "waitdiag")) {
+        int ms = arg[0] ? atoi(arg) : 5000;
+        int ver = a->lsp.diag_ver;
+        long long t0 = now_ms();
+        while (now_ms() - t0 < ms) {
+            app_tick(a);
+            if (a->lsp.diag_ver != ver) break;
+            msleep(5);
+        }
+        h_diags(a, &o, "waitdiag");
+    }
+    else if (!strcmp(cmd, "sleep")) { int ms = atoi(arg); msleep(ms); sb_add(&o, "{\"cmd\":\"sleep\",\"ok\":true}"); }
+    else if (!strcmp(cmd, "lspstop")) { if (a->lsp.state != 0) lsp_stop(&a->lsp); lsp_init(&a->lsp); sb_add(&o, "{\"cmd\":\"lspstop\",\"ok\":true}"); }
+    else if (!strcmp(cmd, "commands")) {
+        sb_add(&o, "{\"cmd\":\"commands\",\"ok\":true,\"list\":[\"open\",\"root\",\"newfile\",\"mkdir\",\"rename\",\"delete\",\"close\",\"save\",\"type\",\"backspace\",\"deletech\",\"enter\",\"tab\",\"shifttab\",\"goto\",\"move\",\"select\",\"find\",\"find_cs\",\"find_next\",\"find_prev\",\"replace_with\",\"replace_one\",\"replace_all\",\"find_replace\",\"find_folder\",\"hit\",\"hover\",\"complete\",\"accept\",\"goto_def\",\"back\",\"action\",\"key\",\"state\",\"text\",\"diags\",\"console\",\"tree\",\"treetoggle\",\"breakpoint\",\"debug_state\",\"waitidle\",\"waitlsp\",\"waitdiag\",\"sleep\",\"quit\"]}");
+    }
+    else {
+        sb_add(&o, "{\"cmd\":");
+        json_quote(&o, cmd);
+        sb_add(&o, ",\"ok\":false,\"error\":\"unknown command\"}");
+    }
+    h_json(out, &o);
+    sb_free(&o);
+    sb_free(&tmp);
+    return quit ? 0 : 1;
+}
+
+static int headless_run(App *a, FILE *in, FILE *out) {
+    char line[4096];
+    while (fgets(line, (int)sizeof(line), in) != (char *)0) {
+        if (!headless_line(a, line, out)) break;
+    }
+    return 0;
+}
+
+static int headless_exec(App *a, const char *script, FILE *out) {
+    int n = (int)strlen(script);
+    char *copy = (char *)malloc((size_t)n + 1);
+    if (copy == (char *)0) return 1;
+    memcpy(copy, script, (size_t)n + 1);
+    int start = 0;
+    for (int i = 0; i <= n; i++) {
+        if (i == n || copy[i] == ';' || copy[i] == '\n') {
+            copy[i] = 0;
+            if (!headless_line(a, copy + start, out)) break;
+            start = i + 1;
+        }
+    }
+    free(copy);
+    return 0;
+}
+
+#endif

@@ -146,6 +146,7 @@ WASM smoke suite in `tests/wasm/`).
 | apps | **[macos-computer-use](apps/macos-computer-use/README.md)** | macOS Accessibility / CoreGraphics automation CLI | Per-action latency for AX queries, clicks and screenshots | ✅ shipped |
 | apps | **[cplus-anything](apps/cplus-anything/README.md)** | LLM porting skill: scripts + `SKILL.md` for translating code to idiomatic C+ | Port time and validation pass-rate on sample programs | ✅ shipped |
 | apps | **[smoo](apps/smoo/README.md)** | Native text editor: tabs, workspace tree, find/replace, syntax highlighting, command palette, piece-table buffer | Keystroke latency and find time on a 5 MB file | ✅ shipped |
+| apps | **[fleam-ide](apps/fleam-ide/README.md)** | Full SDL3 desktop IDE for C+ / Blood in Modern C+ (port of anartz/Blood-Ide): tabs, explorer, find/replace, completion, hover, go-to-definition, LSP, diagnostics, lldb-dap debugger, run/test, themes, i18n | Cold start, edit/find/index latency, GUI RSS | ✅ shipped |
 | apps | **[cemacs](apps/cemacs/README.md)** | Emacs-style extensible terminal editor: buffers, windows, keymaps, major/minor modes, incremental search, dired, C+ mini-language init scripting | Startup, open + edit + save, search and render (vs a Python reference) | ✅ shipped |
 | apps | **[cbrowser](apps/cbrowser/README.md)** | Native AppKit + WebKit browser (CBrowser): tabs, bookmarks bar, find-in-page, per-site zoom | Tiny idle RAM and CPU footprint | ✅ shipped |
 | apps | **[macos-launcher](apps/macos-launcher/README.md)** | Fuzzy hotkey app launcher | Fuzzy match latency and time-to-launch | ✅ shipped |
@@ -351,6 +352,9 @@ One horizontal reel per group — each cell links to the project README. The row
 <tr>
 <td align="center" valign="top"><a href="apps/cstudio/README.md"><img src="docs/screenshots/cstudio/editor.png" width="420" alt="cstudio native C+ IDE editing the hello-cplus sample project with syntax highlighting, outline and problems panels"></a><br><b>cstudio</b><br><sub>full development studio (IDE) in C+ on SDL3</sub></td>
 <td align="center" valign="top"><a href="apps/cstudio/README.md"><img src="docs/screenshots/cstudio/debugger.png" width="420" alt="cstudio debug panel stopped at main.cp:13 in main with locals shown"></a><br><b>cstudio</b><br><sub>LLDB debugger + compiler diagnostics + build/test</sub></td>
+<td align="center" valign="top"><a href="apps/fleam-ide/README.md"><img src="docs/screenshots/fleam-ide/01-editor.png" width="420" alt="fleam-ide SDL3 editor window with tabs, file explorer and status bar"></a><br><b>fleam-ide</b><br><sub>SDL3 desktop IDE for C+ and Blood projects</sub></td>
+<td align="center" valign="top"><a href="apps/fleam-ide/README.md"><img src="docs/screenshots/fleam-ide/06-debugger.png" width="420" alt="fleam-ide stopped at a breakpoint in an lldb-dap debug session"></a><br><b>fleam-ide</b><br><sub>debugger stopped at a breakpoint (lldb-dap)</sub></td>
+<td align="center" valign="top"><a href="apps/fleam-ide/README.md"><img src="docs/screenshots/fleam-ide/03-autocomplete.png" width="420" alt="fleam-ide completion popup listing project symbols"></a><br><b>fleam-ide</b><br><sub>completion popup from the project index</sub></td>
 </tr>
 </table>
 
@@ -414,6 +418,7 @@ baseline details.
 | **macos-computer-use** | Cold start **4.26 ms**; `windows --json` 64.29 ms; full-display screenshot **475 ms** (10.9 MB PNG); types 386 chars/s | `python3 -c pass` 30.59 ms; `screencapture -x` 428 ms | [results](benchmarks/macos-computer-use/results.md) |
 | **cplus-anything** | 120 files / 2,520 lines scanned in **31 ms** (82,187 lines/s, 3,914 files/s); cold start 2.78 ms; binary 292.4 KiB | Python regex checker 269,880 lines/s (faster); `difftest` 16 cases in 78 ms (prebuilt) | [results](benchmarks/cplus-anything/results.md) |
 | **smoo** | 5 MB / 87k-line file: open **8.9 ms**, insert **0.31 µs** per keystroke, find (12,858 matches) **28.1 ms**, RSS **22.9 MB**; `--selftest` 95 checks **12.6 ms**; GUI launch (5 MB) 1.21 s | Binary 204 KiB; 500 KB file: open 0.6 ms, RSS 10.6 MB | [results](benchmarks/smoo/results.md) |
+| **fleam-ide** | Cold start **8.5 ms**; edit round trip **479 µs**; undo 56 µs; index 200 files **13.5 ms**; completion 0.06 ms; replace all (400 hits) 4.0 ms; GUI idle RSS 80.7 MB | `c+ check` diagnostic round trip 985 ms (compiler-bound); release binary 321 KB | [results](benchmarks/fleam-ide/results.md) |
 | **cbrowser** | Native AppKit + WKWebView with bookmarks/find/zoom; `--selftest` **106.8 ms** (18 checks); GUI cold start **2,998.1 ms**; idle CPU **0.0 %**; idle RSS 26,672 KB | Binary 196,328 B; WebKit renders in its own content process | [results](benchmarks/cbrowser/results.md) |
 | **macos-launcher** | In-process fuzzy query **10.207 µs**; cold CLI query **7.02 ms** median over 127 apps; GUI cold start 242.2 ms; idle RSS 78,624 KB | CLI time is dominated by process start | [results](benchmarks/macos-launcher/results.md) |
 | **theos-reader** | 42-row frame layout **1.981 µs** (21.2M rows/s); `--stats` 9.57 ms; GUI cold start **239.9 ms**; idle RSS 86,080 KB | Binary 123,024 B; idle CPU 4.4 % | [results](benchmarks/theos-reader/results.md) |

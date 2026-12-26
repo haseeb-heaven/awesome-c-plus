@@ -1,0 +1,9 @@
+{
+  "lang": "en",
+  "theme": "midnight",
+  "project_name": "fleam-demo",
+  "check": "c+ check {file}",
+  "run": "c+ build {file} --release -o /tmp/fleam-demo-bin && /tmp/fleam-demo-bin",
+  "test": "c+ check {file}",
+  "lsp": "{self} --lsp"
+}

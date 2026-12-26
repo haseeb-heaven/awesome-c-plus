@@ -1,0 +1,2469 @@
+/* fleam_core.hp — the headless heart of Fleam IDE for C+.
+ *
+ * Text buffer with undo/redo, find / replace, syntax highlighting tokens,
+ * project indexing (symbols, completion, hover, go-to-definition), compiler
+ * diagnostics parsing, project tree, folder search, config, themes, keymap
+ * and English/Spanish strings.  No SDL here: everything in this file is
+ * exercised by `fleam-ide --selftest`, `--headless` and the LSP server.
+ */
+#ifndef FLEAM_CORE_HP
+#define FLEAM_CORE_HP
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <stdint.h>
+#include <stdarg.h>
+#include <ctype.h>
+#include <dirent.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <limits.h>
+#include "cplus/cplus.h"
+
+#define FLEAM_PATH 1024
+#define FLEAM_MAX_TABS 24
+#define FLEAM_UNDO 200
+#define FLEAM_DIAGS 80
+#define FLEAM_BPS 64
+#define FLEAM_SEARCH_MAX 5000
+#define FLEAM_SYMS_MAX 6000
+#define FLEAM_INDEX_FILES 300
+
+/* ------------------------------------------------------------------ */
+/* growable string                                                     */
+/* ------------------------------------------------------------------ */
+typedef struct Str {
+    CPLUS_NULLABLE char *p;
+    int len;
+    int cap;
+} Str;
+
+static void sb_init(Str *s) {
+    s->p = (CPLUS_NULLABLE char *)0;
+    s->len = 0;
+    s->cap = 0;
+}
+
+static void sb_free(Str *s) {
+    if (s->p != (CPLUS_NULLABLE char *)0) free(s->p);
+    sb_init(s);
+}
+
+static void sb_reserve(Str *s, int need) {
+    if (need + 1 <= s->cap) return;
+    int cap = s->cap < 16 ? 16 : s->cap;
+    while (cap < need + 1) cap = cap * 2;
+    char *np = (char *)realloc(s->p, (size_t)cap);
+    if (np == (char *)0) return;
+    s->p = np;
+    s->cap = cap;
+}
+
+static void sb_addn(Str *s, const char *p, int n) {
+    if (n <= 0 || p == (const char *)0) return;
+    sb_reserve(s, s->len + n);
+    if (s->p == (CPLUS_NULLABLE char *)0) return;
+    memcpy(s->p + s->len, p, (size_t)n);
+    s->len += n;
+    s->p[s->len] = 0;
+}
+
+static void sb_add(Str *s, const char *p) {
+    if (p == (const char *)0) return;
+    sb_addn(s, p, (int)strlen(p));
+}
+
+static void sb_ch(Str *s, char c) {
+    sb_addn(s, &c, 1);
+}
+
+static void sb_clear(Str *s) {
+    s->len = 0;
+    if (s->p != (CPLUS_NULLABLE char *)0) s->p[0] = 0;
+}
+
+static void sb_fmt(Str *s, const char *fmt, ...) {
+    char buf[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    sb_add(s, buf);
+}
+
+static void sb_set(Str *s, const char *p) {
+    sb_clear(s);
+    sb_add(s, p);
+}
+
+/* ------------------------------------------------------------------ */
+/* small helpers                                                       */
+/* ------------------------------------------------------------------ */
+static void cpyn(char *dst, int cap, const char *src) {
+    if (cap <= 0) return;
+    int i = 0;
+    if (src != (const char *)0) {
+        while (src[i] && i < cap - 1) { dst[i] = src[i]; i++; }
+    }
+    dst[i] = 0;
+}
+
+static void catn(char *dst, int cap, const char *src) {
+    if (cap <= 0) return;
+    int n = (int)strlen(dst);
+    int i = 0;
+    if (src != (const char *)0) {
+        while (src[i] && n + i < cap - 1) { dst[n + i] = src[i]; i++; }
+    }
+    dst[n + i] = 0;
+}
+
+static int is_ident_ch(int c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+}
+
+static int is_ident_start(int c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+}
+
+static int is_digit_ch(int c) { return c >= '0' && c <= '9'; }
+
+static int ci_eq_n(const char *a, const char *b, int n) {
+    for (int i = 0; i < n; i++) {
+        int ca = (unsigned char)a[i], cb = (unsigned char)b[i];
+        if (tolower(ca) != tolower(cb)) return 0;
+        if (ca == 0) return 1;
+    }
+    return 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* paths                                                               */
+/* ------------------------------------------------------------------ */
+static void path_join(char *out, int cap, const char *a, const char *b) {
+    if (b == (const char *)0) b = "";
+    if (b[0] == '/') { cpyn(out, cap, b); return; }
+    cpyn(out, cap, a);
+    int n = (int)strlen(out);
+    if (n > 0 && out[n - 1] != '/') catn(out, cap, "/");
+    catn(out, cap, b);
+}
+
+static const char *path_base(const char *p) {
+    const char *b = p;
+    for (int i = 0; p[i]; i++) if (p[i] == '/') b = p + i + 1;
+    return b;
+}
+
+static void path_dir(char *out, int cap, const char *p) {
+    cpyn(out, cap, p);
+    int n = (int)strlen(out);
+    while (n > 1 && out[n - 1] == '/') { out[n - 1] = 0; n--; }
+    while (n > 0 && out[n - 1] != '/') n--;
+    if (n == 0) { cpyn(out, cap, "."); return; }
+    if (n == 1) { cpyn(out, cap, "/"); return; }
+    out[n - 1] = 0;
+}
+
+static const char *path_ext(const char *p) {
+    const char *base = path_base(p);
+    const char *dot = (const char *)0;
+    for (int i = 0; base[i]; i++) if (base[i] == '.') dot = base + i;
+    if (dot == (const char *)0) return "";
+    return dot;
+}
+
+static int path_exists(const char *p) {
+    struct stat st;
+    return stat(p, &st) == 0;
+}
+
+static int path_isdir(const char *p) {
+    struct stat st;
+    if (stat(p, &st) != 0) return 0;
+    return S_ISDIR(st.st_mode) ? 1 : 0;
+}
+
+/* Collapse "./", "//" and "/.." and make the path absolute against the cwd. */
+static void path_norm(char *out, int cap, const char *p) {
+    char tmp[FLEAM_PATH * 2];
+    if (p[0] == '~' && (p[1] == '/' || p[1] == 0)) {
+        const char *home = getenv("HOME");
+        if (home == (const char *)0) home = "";
+        snprintf(tmp, sizeof(tmp), "%s%s", home, p + 1);
+        p = tmp;
+    }
+    char full[FLEAM_PATH * 2];
+    if (p[0] != '/') {
+        char cwd[FLEAM_PATH];
+        if (getcwd(cwd, sizeof(cwd)) == (char *)0) cpyn(cwd, sizeof(cwd), "/");
+        snprintf(full, sizeof(full), "%s/%s", cwd, p);
+    } else {
+        cpyn(full, sizeof(full), p);
+    }
+    const char *segs[256];
+    int seglen[256];
+    int nseg = 0;
+    int i = 0;
+    while (full[i]) {
+        while (full[i] == '/') i++;
+        if (!full[i]) break;
+        int start = i;
+        while (full[i] && full[i] != '/') i++;
+        const char *s = full + start;
+        int sl = i - start;
+        if (sl == 1 && s[0] == '.') continue;
+        if (sl == 2 && s[0] == '.' && s[1] == '.') {
+            if (nseg > 0) nseg--;
+            continue;
+        }
+        if (nseg < 256) { segs[nseg] = s; seglen[nseg] = sl; nseg++; }
+    }
+    int o = 0;
+    if (nseg == 0) { cpyn(out, cap, "/"); return; }
+    for (int k = 0; k < nseg; k++) {
+        if (o < cap - 1) out[o++] = '/';
+        for (int j = 0; j < seglen[k] && o < cap - 1; j++) out[o++] = segs[k][j];
+    }
+    out[o] = 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* file IO                                                             */
+/* ------------------------------------------------------------------ */
+/* Reads a whole file.  Returns a malloc'd NUL-terminated buffer, sets
+ * *len, or returns NULL when the file cannot be read. */
+static CPLUS_NULLABLE char *file_read(const char *path, int *len) {
+    FILE *f = fopen(path, "rb");
+    CPLUS_NULLABLE char *buf = (CPLUS_NULLABLE char *)0;
+    if (f == (FILE *)0) return buf;
+    long n = -1;
+    if (fseek(f, 0, SEEK_END) == 0) {
+        n = ftell(f);
+        if (n >= 0 && n <= 8 * 1024 * 1024) {
+            fseek(f, 0, SEEK_SET);
+            buf = (char *)malloc((size_t)n + 1);
+            if (buf != (CPLUS_NULLABLE char *)0) {
+                size_t rd = fread(buf, 1, (size_t)n, f);
+                buf[rd] = 0;
+                *len = (int)rd;
+            }
+        }
+    }
+    fclose(f);
+    return buf;
+}
+
+static int file_write(const char *path, const char *data, int len) {
+    FILE *f = fopen(path, "wb");
+    if (f == (FILE *)0) return 0;
+    size_t wr = len > 0 ? fwrite(data, 1, (size_t)len, f) : 0;
+    int ok = fclose(f) == 0 && (int)wr == len;
+    return ok;
+}
+
+static int mkdir_p(const char *path) {
+    char tmp[FLEAM_PATH];
+    cpyn(tmp, sizeof(tmp), path);
+    int n = (int)strlen(tmp);
+    if (n == 0) return 0;
+    if (tmp[n - 1] == '/') tmp[n - 1] = 0;
+    for (int i = 1; tmp[i]; i++) {
+        if (tmp[i] == '/') {
+            tmp[i] = 0;
+            mkdir(tmp, 0755);
+            tmp[i] = '/';
+        }
+    }
+    if (mkdir(tmp, 0755) != 0 && !path_isdir(tmp)) return 0;
+    return 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* languages                                                           */
+/* ------------------------------------------------------------------ */
+#define LANG_TEXT 0
+#define LANG_CPLUS 1
+#define LANG_BLOOD 2
+#define LANG_SHELL 3
+#define LANG_MARKDOWN 4
+#define LANG_JSON 5
+
+static int lang_from_path(const char *path) {
+    const char *e = path_ext(path);
+    if (!strcmp(e, ".cp") || !strcmp(e, ".hp") || !strcmp(e, ".h") || !strcmp(e, ".c")) return LANG_CPLUS;
+    if (!strcmp(e, ".blood")) return LANG_BLOOD;
+    if (!strcmp(e, ".sh") || !strcmp(e, ".bash") || !strcmp(e, ".zsh")) return LANG_SHELL;
+    if (!strcmp(e, ".md")) return LANG_MARKDOWN;
+    if (!strcmp(e, ".json")) return LANG_JSON;
+    return LANG_TEXT;
+}
+
+static const char *lang_name(int lang) {
+    switch (lang) {
+    case LANG_CPLUS: return "C+";
+    case LANG_BLOOD: return "Blood";
+    case LANG_SHELL: return "Shell";
+    case LANG_MARKDOWN: return "Markdown";
+    case LANG_JSON: return "JSON";
+    default: return "Text";
+    }
+}
+
+static const char *CPLUS_KEYWORDS =
+    " auto break case char const continue default do double else enum extern float for goto if "
+    "int long register return short signed sizeof static struct switch typedef union unsigned void volatile while "
+    " class drop fn let mut pub impl match defer try catch throw new this self true false null nullptr "
+    " bool size_t ssize_t uint8_t uint16_t uint32_t uint64_t int8_t int16_t int32_t int64_t "
+    " CPLUS_NULLABLE inline restrict";
+
+static const char *BLOOD_KEYWORDS =
+    " fn let mut const if else while for return struct enum match pub use mod impl trait true false "
+    " null break continue loop defer as in is not and or type where extern";
+
+static const char *CPLUS_TYPES =
+    " int char void float double long short unsigned signed bool size_t ssize_t uint8_t uint16_t uint32_t uint64_t "
+    " int8_t int16_t int32_t int64_t FILE DIR";
+
+static int word_in_list(const char *word, const char *list) {
+    int wl = (int)strlen(word);
+    if (wl == 0) return 0;
+    const char *p = list;
+    while (*p) {
+        while (*p == ' ') p++;
+        const char *s = p;
+        while (*p && *p != ' ') p++;
+        if (p - s == wl && strncmp(s, word, (size_t)wl) == 0) return 1;
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* document + undo                                                     */
+/* ------------------------------------------------------------------ */
+typedef struct DocSnap {
+    CPLUS_NULLABLE char *text;
+    int len;
+    int pos;
+    int anchor;
+} DocSnap;
+
+typedef struct Diag {
+    int line;      /* 1-based */
+    int col;       /* 0-based byte column */
+    int end_col;   /* 0-based exclusive end on the same line */
+    int severity;  /* 0 error, 1 warning, 2 info/note */
+    char msg[240];
+} Diag;
+
+#define M_LEFT 0
+#define M_RIGHT 1
+#define M_UP 2
+#define M_DOWN 3
+#define M_HOME 4
+#define M_END 5
+#define M_WORDL 6
+#define M_WORDR 7
+#define M_DOCSTART 8
+#define M_DOCEND 9
+#define M_PGUP 10
+#define M_PGDN 11
+
+typedef struct Doc {
+    CPLUS_NULLABLE char *text;
+    int len;
+    int cap;
+    int pos;
+    int anchor; /* -1 = no selection */
+    int want_col; /* -1 = recompute */
+    int dirty;
+    int lang;
+    char path[FLEAM_PATH];
+    CPLUS_NULLABLE DocSnap *undo;
+    int nundo;
+    int cundo;
+    CPLUS_NULLABLE DocSnap *redo;
+    int nredo;
+    int credo;
+    Diag diags[FLEAM_DIAGS];
+    int ndiag;
+    int diag_stale;
+    int bps[FLEAM_BPS];
+    int nbp;
+    int scroll_line;
+    int scroll_col;
+    int complete_ver;
+    int hover_row;
+    int hover_col;
+    int fold_hint;
+} Doc;
+
+static void doc_init(Doc *d) {
+    memset(d, 0, sizeof(*d));
+    d->anchor = -1;
+    d->want_col = -1;
+    d->hover_row = -1;
+    d->hover_col = -1;
+}
+
+static void doc_free(Doc *d) {
+    if (d->text != (CPLUS_NULLABLE char *)0) free(d->text);
+    d->text = (CPLUS_NULLABLE char *)0;
+    if (d->undo != (CPLUS_NULLABLE DocSnap *)0) {
+        for (int i = 0; i < d->nundo; i++) if (d->undo[i].text != (CPLUS_NULLABLE char *)0) free(d->undo[i].text);
+        free(d->undo);
+    }
+    d->undo = (CPLUS_NULLABLE DocSnap *)0;
+    if (d->redo != (CPLUS_NULLABLE DocSnap *)0) {
+        for (int i = 0; i < d->nredo; i++) if (d->redo[i].text != (CPLUS_NULLABLE char *)0) free(d->redo[i].text);
+        free(d->redo);
+    }
+    d->redo = (CPLUS_NULLABLE DocSnap *)0;
+}
+
+static void doc_free_snap_list(DocSnap *arr, int n) {
+    for (int i = 0; i < n; i++) {
+        if (arr[i].text != (CPLUS_NULLABLE char *)0) free(arr[i].text);
+        arr[i].text = (CPLUS_NULLABLE char *)0;
+    }
+}
+
+static void doc_clear_undo(Doc *d) {
+    if (d->undo != (CPLUS_NULLABLE DocSnap *)0) doc_free_snap_list(d->undo, d->cundo);
+    d->nundo = 0;
+    if (d->redo != (CPLUS_NULLABLE DocSnap *)0) doc_free_snap_list(d->redo, d->nredo);
+    d->nredo = 0;
+}
+
+static void doc_reserve(Doc *d, int need) {
+    if (need + 1 <= d->cap) return;
+    int cap = d->cap < 256 ? 256 : d->cap;
+    while (cap < need + 1) cap = cap * 2;
+    char *np = (char *)realloc(d->text, (size_t)cap);
+    if (np == (char *)0) return;
+    d->text = np;
+    d->cap = cap;
+}
+
+static void doc_set_text(Doc *d, const char *text, int len) {
+    if (d->text == (CPLUS_NULLABLE char *)0) d->cap = 0;
+    doc_reserve(d, len);
+    if (d->text != (CPLUS_NULLABLE char *)0) {
+        if (len > 0 && text != (const char *)0) memcpy(d->text, text, (size_t)len);
+        d->text[len] = 0;
+    }
+    d->len = len;
+    d->pos = 0;
+    d->anchor = -1;
+    d->want_col = -1;
+    d->dirty = 0;
+    d->ndiag = 0;
+    d->nbp = 0;
+    d->scroll_line = 0;
+    d->scroll_col = 0;
+    doc_clear_undo(d);
+}
+
+static int doc_load(Doc *d, const char *path) {
+    int len = 0;
+    char *buf = file_read(path, &len);
+    if (buf == (char *)0) return 0;
+    doc_set_text(d, buf, len);
+    free(buf);
+    cpyn(d->path, sizeof(d->path), path);
+    d->lang = lang_from_path(path);
+    return 1;
+}
+
+static int doc_save(Doc *d) {
+    if (d->path[0] == 0) return 0;
+    int ok = file_write(d->path, d->text == (CPLUS_NULLABLE char *)0 ? "" : d->text, d->len);
+    if (ok) d->dirty = 0;
+    return ok;
+}
+
+static void doc_push_snap(Doc *d, DocSnap **arr, int *n, int *cap, DocSnap *out) {
+    if (*n == *cap) {
+        int ncap = *cap == 0 ? 32 : *cap * 2;
+        if (ncap > FLEAM_UNDO) ncap = FLEAM_UNDO;
+        if (*n == ncap) {
+            /* drop the oldest snapshot */
+            if ((*arr)[0].text != (CPLUS_NULLABLE char *)0) free((*arr)[0].text);
+            for (int i = 1; i < *n; i++) (*arr)[i - 1] = (*arr)[i];
+            (*n)--;
+        }
+        DocSnap *na = (DocSnap *)realloc(*arr, sizeof(DocSnap) * (size_t)(*n + 1 < ncap ? *n + 1 : ncap));
+        if (na == (DocSnap *)0) return;
+        *arr = na;
+        *cap = ncap;
+    }
+    *out = (*arr)[*n];
+    (*n)++;
+}
+
+/* Take a snapshot of the current text before an edit. */
+static void doc_snapshot(Doc *d) {
+    DocSnap s;
+    memset(&s, 0, sizeof(s));
+    int n = d->nundo;
+    int cap = d->cundo;
+    if (n == cap) {
+        int ncap = cap == 0 ? 32 : cap * 2;
+        if (ncap > FLEAM_UNDO) ncap = FLEAM_UNDO;
+        if (n >= ncap) {
+            if (d->undo != (CPLUS_NULLABLE DocSnap *)0 && d->undo[0].text != (CPLUS_NULLABLE char *)0) free(d->undo[0].text);
+            if (d->undo != (CPLUS_NULLABLE DocSnap *)0) {
+                for (int i = 1; i < n; i++) d->undo[i - 1] = d->undo[i];
+            }
+            n--;
+        }
+        DocSnap *na = (DocSnap *)realloc(d->undo, sizeof(DocSnap) * (size_t)ncap);
+        if (na == (DocSnap *)0) return;
+        d->undo = na;
+        cap = ncap;
+    }
+    s.text = (char *)malloc((size_t)d->len + 1);
+    if (s.text == (char *)0) return;
+    if (d->len > 0 && d->text != (CPLUS_NULLABLE char *)0) memcpy(s.text, d->text, (size_t)d->len);
+    s.text[d->len] = 0;
+    s.len = d->len;
+    s.pos = d->pos;
+    s.anchor = d->anchor;
+    d->undo[n] = s;
+    d->nundo = n + 1;
+    d->cundo = cap;
+    if (d->redo != (CPLUS_NULLABLE DocSnap *)0) doc_free_snap_list(d->redo, d->nredo);
+    d->nredo = 0;
+}
+
+static void doc_restore_snap(Doc *d, DocSnap *s) {
+    doc_reserve(d, s->len);
+    if (d->text != (CPLUS_NULLABLE char *)0) {
+        if (s->len > 0 && s->text != (CPLUS_NULLABLE char *)0) memcpy(d->text, s->text, (size_t)s->len);
+        d->text[s->len] = 0;
+    }
+    d->len = s->len;
+    d->pos = s->pos;
+    d->anchor = s->anchor;
+    d->want_col = -1;
+    d->dirty = 1;
+}
+
+static int doc_undo(Doc *d) {
+    if (d->nundo == 0 || d->undo == (CPLUS_NULLABLE DocSnap *)0) return 0;
+    DocSnap cur;
+    memset(&cur, 0, sizeof(cur));
+    cur.text = (char *)malloc((size_t)d->len + 1);
+    if (cur.text == (char *)0) return 0;
+    if (d->len > 0 && d->text != (CPLUS_NULLABLE char *)0) memcpy(cur.text, d->text, (size_t)d->len);
+    cur.text[d->len] = 0;
+    cur.len = d->len;
+    cur.pos = d->pos;
+    cur.anchor = d->anchor;
+    /* push current onto redo */
+    int n = d->nredo;
+    int cap = d->credo;
+    if (n >= cap) {
+        int ncap = cap == 0 ? 32 : cap * 2;
+        if (ncap > FLEAM_UNDO) ncap = FLEAM_UNDO;
+        if (n >= ncap) {
+            if (d->redo[0].text != (CPLUS_NULLABLE char *)0) free(d->redo[0].text);
+            for (int i = 1; i < n; i++) d->redo[i - 1] = d->redo[i];
+            n--;
+        }
+        DocSnap *nr = (DocSnap *)realloc(d->redo, sizeof(DocSnap) * (size_t)ncap);
+        if (nr == (DocSnap *)0) { free(cur.text); return 0; }
+        d->redo = nr;
+        cap = ncap;
+    }
+    d->redo[n] = cur;
+    d->nredo = n + 1;
+    d->credo = cap;
+    DocSnap prev = d->undo[d->nundo - 1];
+    d->nundo--;
+    doc_restore_snap(d, &prev);
+    return 1;
+}
+
+static int doc_redo(Doc *d) {
+    if (d->nredo == 0 || d->redo == (CPLUS_NULLABLE DocSnap *)0) return 0;
+    DocSnap cur;
+    memset(&cur, 0, sizeof(cur));
+    cur.text = (char *)malloc((size_t)d->len + 1);
+    if (cur.text == (char *)0) return 0;
+    if (d->len > 0 && d->text != (CPLUS_NULLABLE char *)0) memcpy(cur.text, d->text, (size_t)d->len);
+    cur.text[d->len] = 0;
+    cur.len = d->len;
+    cur.pos = d->pos;
+    cur.anchor = d->anchor;
+    int n = d->nundo;
+    int cap = d->cundo;
+    if (n >= cap) {
+        int ncap = cap == 0 ? 32 : cap * 2;
+        if (ncap > FLEAM_UNDO) ncap = FLEAM_UNDO;
+        if (n >= ncap) {
+            if (d->undo[0].text != (CPLUS_NULLABLE char *)0) free(d->undo[0].text);
+            for (int i = 1; i < n; i++) d->undo[i - 1] = d->undo[i];
+            n--;
+        }
+        DocSnap *nu = (DocSnap *)realloc(d->undo, sizeof(DocSnap) * (size_t)ncap);
+        if (nu == (DocSnap *)0) { free(cur.text); return 0; }
+        d->undo = nu;
+        cap = ncap;
+    }
+    d->undo[n] = cur;
+    d->nundo = n + 1;
+    d->cundo = cap;
+    DocSnap next = d->redo[d->nredo - 1];
+    d->nredo--;
+    doc_restore_snap(d, &next);
+    return 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* positions                                                           */
+/* ------------------------------------------------------------------ */
+static void pos_to_line_col(const char *text, int len, int pos, int *line, int *col) {
+    int l = 0, c = 0;
+    if (pos > len) pos = len;
+    if (pos < 0) pos = 0;
+    for (int i = 0; i < pos; i++) {
+        if (text[i] == '\n') { l++; c = 0; } else c++;
+    }
+    *line = l;
+    *col = c;
+}
+
+static int line_col_to_pos(const char *text, int len, int line, int col) {
+    int l = 0, i = 0;
+    while (i < len && l < line) {
+        if (text[i] == '\n') l++;
+        i++;
+    }
+    int n = 0;
+    while (i < len && text[i] != '\n' && n < col) { i++; n++; }
+    return i;
+}
+
+static int doc_line_count(const Doc *d) {
+    int n = 1;
+    for (int i = 0; i < d->len; i++) if (d->text[i] == '\n') n++;
+    return n;
+}
+
+static void doc_line_range(const Doc *d, int line, int *start, int *end) {
+    int l = 0, i = 0;
+    while (i < d->len && l < line) {
+        if (d->text[i] == '\n') l++;
+        i++;
+    }
+    int s = i;
+    while (i < d->len && d->text[i] != '\n') i++;
+    *start = s;
+    *end = i;
+}
+
+static int doc_cur_line(const Doc *d) {
+    int l = 0, c = 0;
+    pos_to_line_col(d->text == (CPLUS_NULLABLE char *)0 ? "" : d->text, d->len, d->pos, &l, &c);
+    return l;
+}
+
+static int doc_cur_col(const Doc *d) {
+    int l = 0, c = 0;
+    pos_to_line_col(d->text == (CPLUS_NULLABLE char *)0 ? "" : d->text, d->len, d->pos, &l, &c);
+    return c;
+}
+
+static void doc_sel_range(const Doc *d, int *from, int *to) {
+    if (d->anchor < 0 || d->anchor == d->pos) { *from = d->pos; *to = d->pos; return; }
+    if (d->anchor < d->pos) { *from = d->anchor; *to = d->pos; }
+    else { *from = d->pos; *to = d->anchor; }
+}
+
+static int doc_has_sel(const Doc *d) { return d->anchor >= 0 && d->anchor != d->pos; }
+
+static void doc_clamp(Doc *d) {
+    if (d->pos < 0) d->pos = 0;
+    if (d->pos > d->len) d->pos = d->len;
+    if (d->anchor > d->len) d->anchor = d->len;
+}
+
+/* ------------------------------------------------------------------ */
+/* raw editing                                                         */
+/* ------------------------------------------------------------------ */
+static void doc_raw_insert(Doc *d, int at, const char *s, int n) {
+    if (n <= 0) return;
+    if (at < 0) at = 0;
+    if (at > d->len) at = d->len;
+    doc_reserve(d, d->len + n);
+    if (d->text == (CPLUS_NULLABLE char *)0) return;
+    memmove(d->text + at + n, d->text + at, (size_t)(d->len - at));
+    memcpy(d->text + at, s, (size_t)n);
+    d->len += n;
+    d->text[d->len] = 0;
+}
+
+static void doc_raw_delete(Doc *d, int from, int to) {
+    if (from < 0) from = 0;
+    if (to > d->len) to = d->len;
+    if (to <= from) return;
+    if (d->text == (CPLUS_NULLABLE char *)0) return;
+    memmove(d->text + from, d->text + to, (size_t)(d->len - to));
+    d->len -= to - from;
+    d->text[d->len] = 0;
+}
+
+/* Snapshot + insert at cursor, replacing any selection. */
+static void doc_insert_edit(Doc *d, const char *s, int n) {
+    doc_snapshot(d);
+    int from = 0, to = 0;
+    doc_sel_range(d, &from, &to);
+    if (to > from) doc_raw_delete(d, from, to);
+    d->pos = from;
+    d->anchor = -1;
+    doc_raw_insert(d, from, s, n);
+    d->pos = from + n;
+    d->dirty = 1;
+    d->want_col = -1;
+}
+
+static int doc_delete_selection(Doc *d) {
+    int from = 0, to = 0;
+    doc_sel_range(d, &from, &to);
+    if (to <= from) return 0;
+    doc_snapshot(d);
+    doc_raw_delete(d, from, to);
+    d->pos = from;
+    d->anchor = -1;
+    d->dirty = 1;
+    d->want_col = -1;
+    return 1;
+}
+
+static void doc_backspace(Doc *d) {
+    if (doc_delete_selection(d)) return;
+    if (d->pos <= 0) return;
+    doc_snapshot(d);
+    int from = d->pos - 1;
+    int to = d->pos;
+    /* delete a whole UTF-8 sequence */
+    while (from > 0 && ((unsigned char)d->text[from] & 0xC0) == 0x80) from--;
+    doc_raw_delete(d, from, to);
+    d->pos = from;
+    d->dirty = 1;
+    d->want_col = -1;
+}
+
+static void doc_delete(Doc *d) {
+    if (doc_delete_selection(d)) return;
+    if (d->pos >= d->len) return;
+    doc_snapshot(d);
+    int to = d->pos + 1;
+    while (to < d->len && ((unsigned char)d->text[to] & 0xC0) == 0x80) to++;
+    doc_raw_delete(d, d->pos, to);
+    d->dirty = 1;
+    d->want_col = -1;
+}
+
+static void doc_newline(Doc *d) {
+    int ls = 0, le = 0;
+    int line = doc_cur_line(d);
+    doc_line_range(d, line, &ls, &le);
+    int indent = 0;
+    while (ls + indent < d->pos && (d->text[ls + indent] == ' ' || d->text[ls + indent] == '\t')) indent++;
+    char extra[8];
+    int ne = 0;
+    /* one more level after an opening brace */
+    int k = d->pos - 1;
+    while (k >= ls && (d->text[k] == ' ' || d->text[k] == '\t')) k--;
+    if (k >= ls && (d->text[k] == '{' || d->text[k] == '(')) {
+        for (int i = 0; i < 4 && ne < 7; i++) extra[ne++] = ' ';
+    }
+    doc_snapshot(d);
+    int from = 0, to = 0;
+    doc_sel_range(d, &from, &to);
+    if (to > from) { doc_raw_delete(d, from, to); d->pos = from; }
+    d->anchor = -1;
+    char buf[64];
+    int n = 0;
+    buf[n++] = '\n';
+    for (int i = 0; i < indent && n < 60; i++) buf[n++] = d->text[ls + i];
+    for (int i = 0; i < ne && n < 60; i++) buf[n++] = extra[i];
+    doc_raw_insert(d, d->pos, buf, n);
+    d->pos += n;
+    d->dirty = 1;
+    d->want_col = -1;
+}
+
+static void doc_tab(Doc *d) {
+    int from = 0, to = 0;
+    doc_sel_range(d, &from, &to);
+    int l1 = 0, c1 = 0, l2 = 0, c2 = 0;
+    pos_to_line_col(d->text, d->len, from, &l1, &c1);
+    pos_to_line_col(d->text, d->len, to, &l2, &c2);
+    if (l1 == l2) {
+        doc_insert_edit(d, "    ", 4);
+        return;
+    }
+    int cur_pos = d->pos;
+    doc_snapshot(d);
+    for (int line = l1; line <= l2; line++) {
+        int ls = 0, le = 0;
+        doc_line_range(d, line, &ls, &le);
+        if (le <= ls) continue; /* skip empty lines */
+        int at = ls;
+        doc_raw_insert(d, at, "    ", 4);
+        if (at <= cur_pos) cur_pos += 4;
+    }
+    d->pos = cur_pos;
+    d->anchor = -1;
+    d->dirty = 1;
+}
+
+static void doc_shift_tab(Doc *d) {
+    int from = 0, to = 0;
+    doc_sel_range(d, &from, &to);
+    int l1 = 0, c1 = 0, l2 = 0, c2 = 0;
+    pos_to_line_col(d->text, d->len, from, &l1, &c1);
+    pos_to_line_col(d->text, d->len, to, &l2, &c2);
+    if (l1 == l2) {
+        int ls = 0, le = 0;
+        doc_line_range(d, l1, &ls, &le);
+        int n = 0;
+        while (n < 4 && ls + n < d->pos && d->text[ls + n] == ' ') n++;
+        if (n > 0) {
+            doc_snapshot(d);
+            doc_raw_delete(d, ls, ls + n);
+            d->pos -= n;
+            d->dirty = 1;
+        }
+        return;
+    }
+    int cur_pos = d->pos;
+    doc_snapshot(d);
+    for (int line = l1; line <= l2; line++) {
+        int ls = 0, le = 0;
+        doc_line_range(d, line, &ls, &le);
+        int n = 0;
+        while (n < 4 && ls + n < le && d->text[ls + n] == ' ') n++;
+        if (n > 0) {
+            doc_raw_delete(d, ls, ls + n);
+            if (ls < cur_pos) cur_pos -= n;
+        }
+    }
+    d->pos = cur_pos;
+    d->anchor = -1;
+    d->dirty = 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* movement                                                            */
+/* ------------------------------------------------------------------ */
+static void doc_move_left(Doc *d) { if (d->pos > 0) d->pos--; }
+static void doc_move_right(Doc *d) { if (d->pos < d->len) d->pos++; }
+
+static void doc_move_vertical(Doc *d, int dir) {
+    int l = 0, c = 0;
+    pos_to_line_col(d->text, d->len, d->pos, &l, &c);
+    if (d->want_col < 0) d->want_col = c;
+    int count = doc_line_count(d);
+    int nl = l + dir;
+    if (nl < 0) nl = 0;
+    if (nl >= count) nl = count - 1;
+    d->pos = line_col_to_pos(d->text, d->len, nl, d->want_col);
+}
+
+static void doc_move_home(Doc *d) {
+    int l = 0, c = 0;
+    pos_to_line_col(d->text, d->len, d->pos, &l, &c);
+    int ls = 0, le = 0;
+    doc_line_range(d, l, &ls, &le);
+    int indent = ls;
+    while (indent < le && (d->text[indent] == ' ' || d->text[indent] == '\t')) indent++;
+    d->pos = (d->pos == indent) ? ls : indent;
+    d->want_col = -1;
+}
+
+static void doc_move_end(Doc *d) {
+    int l = 0, c = 0;
+    pos_to_line_col(d->text, d->len, d->pos, &l, &c);
+    int ls = 0, le = 0;
+    doc_line_range(d, l, &ls, &le);
+    d->pos = le;
+    d->want_col = -1;
+}
+
+static void doc_move_word(Doc *d, int dir) {
+    int p = d->pos;
+    if (dir < 0) {
+        while (p > 0 && !is_ident_ch((unsigned char)d->text[p - 1])) p--;
+        while (p > 0 && is_ident_ch((unsigned char)d->text[p - 1])) p--;
+    } else {
+        while (p < d->len && !is_ident_ch((unsigned char)d->text[p])) p++;
+        while (p < d->len && is_ident_ch((unsigned char)d->text[p])) p++;
+    }
+    d->pos = p;
+    d->want_col = -1;
+}
+
+static void doc_move(Doc *d, int dir, int extend, int page) {
+    if (!extend) d->anchor = -1;
+    int old = d->pos;
+    switch (dir) {
+    case M_LEFT: doc_move_left(d); break;
+    case M_RIGHT: doc_move_right(d); break;
+    case M_UP: doc_move_vertical(d, -1); break;
+    case M_DOWN: doc_move_vertical(d, 1); break;
+    case M_HOME: doc_move_home(d); break;
+    case M_END: doc_move_end(d); break;
+    case M_WORDL: doc_move_word(d, -1); break;
+    case M_WORDR: doc_move_word(d, 1); break;
+    case M_DOCSTART: d->pos = 0; d->want_col = -1; break;
+    case M_DOCEND: d->pos = d->len; d->want_col = -1; break;
+    case M_PGUP: for (int i = 0; i < page; i++) doc_move_vertical(d, -1); break;
+    case M_PGDN: for (int i = 0; i < page; i++) doc_move_vertical(d, 1); break;
+    default: break;
+    }
+    if (extend) {
+        if (d->anchor < 0) d->anchor = old;
+    } else {
+        d->anchor = -1;
+    }
+    if (dir != M_UP && dir != M_DOWN && dir != M_PGUP && dir != M_PGDN) d->want_col = -1;
+    doc_clamp(d);
+}
+
+static void doc_select_all(Doc *d) {
+    d->anchor = 0;
+    d->pos = d->len;
+}
+
+static int doc_copy(const Doc *d, Str *out) {
+    int from = 0, to = 0;
+    doc_sel_range(d, &from, &to);
+    if (to <= from) return 0;
+    sb_clear(out);
+    sb_addn(out, d->text + from, to - from);
+    return 1;
+}
+
+static int doc_cut(Doc *d, Str *out) {
+    if (!doc_copy(d, out)) return 0;
+    doc_delete_selection(d);
+    return 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* find / replace                                                      */
+/* ------------------------------------------------------------------ */
+static int chr_lower(int c) { return (c >= 'A' && c <= 'Z') ? c + 32 : c; }
+
+static int match_at(const char *text, int len, int at, const char *q, int ql, int cs) {
+    if (at < 0 || at + ql > len) return 0;
+    for (int i = 0; i < ql; i++) {
+        int a = (unsigned char)text[at + i];
+        int b = (unsigned char)q[i];
+        if (cs) { if (a != b) return 0; }
+        else if (chr_lower(a) != chr_lower(b)) return 0;
+    }
+    return 1;
+}
+
+static int find_forward(const char *text, int len, const char *q, int from, int cs) {
+    int ql = (int)strlen(q);
+    if (ql == 0) return -1;
+    for (int i = from; i + ql <= len; i++) if (match_at(text, len, i, q, ql, cs)) return i;
+    return -1;
+}
+
+static int find_backward(const char *text, int len, const char *q, int from, int cs) {
+    int ql = (int)strlen(q);
+    if (ql == 0) return -1;
+    if (from > len - ql) from = len - ql;
+    for (int i = from; i >= 0; i--) if (match_at(text, len, i, q, ql, cs)) return i;
+    return -1;
+}
+
+/* Selects the next/previous match; returns 1 when found. */
+static int doc_find(Doc *d, const char *q, int cs, int dir, int wrap) {
+    if (q[0] == 0) return 0;
+    int ql = (int)strlen(q);
+    int start = 0;
+    if (dir >= 0) {
+        start = doc_has_sel(d) ? (d->pos > d->anchor ? d->pos : d->anchor) : d->pos;
+        int at = find_forward(d->text, d->len, q, start, cs);
+        if (at < 0 && wrap) at = find_forward(d->text, d->len, q, 0, cs);
+        if (at < 0) return 0;
+        d->anchor = at;
+        d->pos = at + ql;
+    } else {
+        start = doc_has_sel(d) ? (d->pos < d->anchor ? d->pos : d->anchor) : d->pos;
+        int at = find_backward(d->text, d->len, q, start - 1, cs);
+        if (at < 0 && wrap) at = find_backward(d->text, d->len, q, d->len, cs);
+        if (at < 0) return 0;
+        d->anchor = at + ql;
+        d->pos = at;
+    }
+    d->want_col = -1;
+    return 1;
+}
+
+static int doc_replace_current(Doc *d, const char *q, const char *rep, int cs) {
+    int ql = (int)strlen(q);
+    if (ql == 0) return 0;
+    int from = 0, to = 0;
+    doc_sel_range(d, &from, &to);
+    if (to - from != ql || !match_at(d->text, d->len, from, q, ql, cs)) {
+        if (!doc_find(d, q, cs, 1, 1)) return 0;
+        doc_sel_range(d, &from, &to);
+    }
+    doc_snapshot(d);
+    doc_raw_delete(d, from, to);
+    int rl = (int)strlen(rep);
+    doc_raw_insert(d, from, rep, rl);
+    d->pos = from + rl;
+    d->anchor = -1;
+    d->dirty = 1;
+    return 1;
+}
+
+/* Replaces every match as one undo step. */
+static int doc_replace_all(Doc *d, const char *q, const char *rep, int cs) {
+    int ql = (int)strlen(q);
+    int rl = (int)strlen(rep);
+    if (ql == 0) return 0;
+    int count = 0;
+    for (int i = 0; i + ql <= d->len;) {
+        if (match_at(d->text, d->len, i, q, ql, cs)) { count++; i += ql; } else i++;
+    }
+    if (count == 0) return 0;
+    doc_snapshot(d);
+    Str out;
+    sb_init(&out);
+    int i = 0;
+    while (i < d->len) {
+        if (match_at(d->text, d->len, i, q, ql, cs)) {
+            sb_addn(&out, rep, rl);
+            i += ql;
+        } else {
+            sb_ch(&out, d->text[i]);
+            i++;
+        }
+    }
+    doc_reserve(d, out.len);
+    if (d->text != (CPLUS_NULLABLE char *)0 && out.p != (CPLUS_NULLABLE char *)0) memcpy(d->text, out.p, (size_t)out.len);
+    if (d->text != (CPLUS_NULLABLE char *)0) d->text[out.len] = 0;
+    d->len = out.len;
+    if (d->pos > d->len) d->pos = d->len;
+    d->anchor = -1;
+    d->dirty = 1;
+    sb_free(&out);
+    return count;
+}
+
+/* Counts matches of q in the document. */
+static int doc_count_matches(const Doc *d, const char *q, int cs) {
+    int ql = (int)strlen(q);
+    int n = 0;
+    if (ql == 0 || d->text == (CPLUS_NULLABLE char *)0) return 0;
+    for (int i = 0; i + ql <= d->len;) {
+        if (match_at(d->text, d->len, i, q, ql, cs)) { n++; i += ql; } else i++;
+    }
+    return n;
+}
+
+/* ------------------------------------------------------------------ */
+/* syntax highlighting                                                 */
+/* ------------------------------------------------------------------ */
+#define TK_TEXT 0
+#define TK_KEYWORD 1
+#define TK_TYPE 2
+#define TK_STRING 3
+#define TK_COMMENT 4
+#define TK_NUMBER 5
+#define TK_PREPROC 6
+#define TK_FUNC 7
+#define TK_PUNCT 8
+#define TK_TAG 9
+
+typedef struct Tok {
+    uint8_t kind;
+    int start;
+    int len;
+} Tok;
+
+#define HL_ST_NORMAL 0
+#define HL_ST_COMMENT 1
+#define HL_ST_STRING 2
+
+/* Tokenises one line.  *state carries block-comment state across lines.
+ * Returns the number of tokens written. */
+static int hl_line(const char *s, int len, int lang, int *state, Tok *out, int cap) {
+    int n = 0;
+    int i = 0;
+    int st = *state;
+    while (i < len) {
+        if (st == HL_ST_COMMENT) {
+            int start = i;
+            while (i < len) {
+                if (i + 1 < len && s[i] == '*' && s[i + 1] == '/') { i += 2; st = HL_ST_NORMAL; break; }
+                i++;
+            }
+            if (n < cap) { out[n].kind = TK_COMMENT; out[n].start = start; out[n].len = i - start; n++; }
+            continue;
+        }
+        char c = s[i];
+        if (lang == LANG_TEXT) {
+            if (n < cap) { out[n].kind = TK_TEXT; out[n].start = 0; out[n].len = len; n++; }
+            return n;
+        }
+        if (lang == LANG_SHELL) {
+            if (c == '#') {
+                if (n < cap) { out[n].kind = TK_COMMENT; out[n].start = i; out[n].len = len - i; n++; }
+                return n;
+            }
+            if (c == '"' || c == '\'') {
+                int start = i;
+                char q = c;
+                i++;
+                while (i < len && s[i] != q) { if (s[i] == '\\' && i + 1 < len) i++; i++; }
+                if (i < len) i++;
+                if (n < cap) { out[n].kind = TK_STRING; out[n].start = start; out[n].len = i - start; n++; }
+                continue;
+            }
+            if (is_digit_ch((unsigned char)c)) {
+                int start = i;
+                while (i < len && (is_ident_ch((unsigned char)s[i]) || s[i] == '.')) i++;
+                if (n < cap) { out[n].kind = TK_NUMBER; out[n].start = start; out[n].len = i - start; n++; }
+                continue;
+            }
+            if (is_ident_start((unsigned char)c)) {
+                int start = i;
+                while (i < len && (is_ident_ch((unsigned char)s[i]) || s[i] == '-')) i++;
+                int wl = i - start;
+                char w[64];
+                int cn = wl < 63 ? wl : 63;
+                memcpy(w, s + start, (size_t)cn);
+                w[cn] = 0;
+                if (word_in_list(w, "if then else elif fi for do done while case esac in function return local export echo cd exit set source")) {
+                    if (n < cap) { out[n].kind = TK_KEYWORD; out[n].start = start; out[n].len = wl; n++; }
+                } else if (n < cap) { out[n].kind = TK_TEXT; out[n].start = start; out[n].len = wl; n++; }
+                continue;
+            }
+            i++;
+            continue;
+        }
+        if (lang == LANG_MARKDOWN) {
+            int bol = 1;
+            for (int k = 0; k < i; k++) if (s[k] != ' ' && s[k] != '\t') { bol = 0; break; }
+            if (c == '#' && bol) {
+                if (n < cap) { out[n].kind = TK_KEYWORD; out[n].start = i; out[n].len = len - i; n++; }
+                return n;
+            }
+            if (c == '`') {
+                int start = i;
+                i++;
+                while (i < len && s[i] != '`') i++;
+                if (i < len) i++;
+                if (n < cap) { out[n].kind = TK_STRING; out[n].start = start; out[n].len = i - start; n++; }
+                continue;
+            }
+            if (c == '[') {
+                int start = i;
+                while (i < len && s[i] != ']') i++;
+                if (i < len) i++;
+                if (n < cap) { out[n].kind = TK_FUNC; out[n].start = start; out[n].len = i - start; n++; }
+                continue;
+            }
+            i++;
+            continue;
+        }
+        if (lang == LANG_JSON) {
+            if (c == '"') {
+                int start = i;
+                i++;
+                while (i < len && s[i] != '"') { if (s[i] == '\\' && i + 1 < len) i++; i++; }
+                if (i < len) i++;
+                if (n < cap) { out[n].kind = TK_STRING; out[n].start = start; out[n].len = i - start; n++; }
+                continue;
+            }
+            if (is_digit_ch((unsigned char)c) || (c == '-' && i + 1 < len && is_digit_ch((unsigned char)s[i + 1]))) {
+                int start = i;
+                i++;
+                while (i < len && (is_ident_ch((unsigned char)s[i]) || s[i] == '.')) i++;
+                if (n < cap) { out[n].kind = TK_NUMBER; out[n].start = start; out[n].len = i - start; n++; }
+                continue;
+            }
+            if (is_ident_start((unsigned char)c)) {
+                int start = i;
+                while (i < len && is_ident_ch((unsigned char)s[i])) i++;
+                if (n < cap) { out[n].kind = TK_KEYWORD; out[n].start = start; out[n].len = i - start; n++; }
+                continue;
+            }
+            i++;
+            continue;
+        }
+        /* C+ / Blood */
+        if (c == '/' && i + 1 < len && s[i + 1] == '/') {
+            if (n < cap) { out[n].kind = TK_COMMENT; out[n].start = i; out[n].len = len - i; n++; }
+            return n;
+        }
+        if (c == '/' && i + 1 < len && s[i + 1] == '*') {
+            int start = i;
+            i += 2;
+            st = HL_ST_COMMENT;
+            /* close on the same line? */
+            while (i < len) {
+                if (i + 1 < len && s[i] == '*' && s[i + 1] == '/') { i += 2; st = HL_ST_NORMAL; break; }
+                i++;
+            }
+            if (n < cap) { out[n].kind = TK_COMMENT; out[n].start = start; out[n].len = i - start; n++; }
+            continue;
+        }
+        if (c == '"' || c == '\'') {
+            int start = i;
+            char q = c;
+            i++;
+            while (i < len && s[i] != q) { if (s[i] == '\\' && i + 1 < len) i++; i++; }
+            if (i < len) i++;
+            if (n < cap) { out[n].kind = TK_STRING; out[n].start = start; out[n].len = i - start; n++; }
+            continue;
+        }
+        if (c == '#' && (i == 0 || s[i - 1] == ' ' || s[i - 1] == '\t') && lang == LANG_CPLUS) {
+            /* preprocessor only when it is the first non-blank on the line */
+            int bol = 1;
+            for (int k = 0; k < i; k++) if (s[k] != ' ' && s[k] != '\t') { bol = 0; break; }
+            if (bol) {
+                if (n < cap) { out[n].kind = TK_PREPROC; out[n].start = i; out[n].len = len - i; n++; }
+                return n;
+            }
+        }
+        if (is_digit_ch((unsigned char)c)) {
+            int start = i;
+            while (i < len && (is_ident_ch((unsigned char)s[i]) || s[i] == '.')) i++;
+            if (n < cap) { out[n].kind = TK_NUMBER; out[n].start = start; out[n].len = i - start; n++; }
+            continue;
+        }
+        if (is_ident_start((unsigned char)c)) {
+            int start = i;
+            while (i < len && is_ident_ch((unsigned char)s[i])) i++;
+            int wl = i - start;
+            char w[96];
+            int cn = wl < 95 ? wl : 95;
+            memcpy(w, s + start, (size_t)cn);
+            w[cn] = 0;
+            uint8_t kind = TK_TEXT;
+            if (lang == LANG_CPLUS) {
+                if (word_in_list(w, CPLUS_TYPES)) kind = TK_TYPE;
+                else if (word_in_list(w, CPLUS_KEYWORDS)) kind = TK_KEYWORD;
+            } else {
+                if (word_in_list(w, BLOOD_KEYWORDS)) kind = TK_KEYWORD;
+            }
+            if (kind == TK_TEXT) {
+                int j = i;
+                while (j < len && (s[j] == ' ' || s[j] == '\t')) j++;
+                if (j < len && s[j] == '(') kind = TK_FUNC;
+            }
+            if (n < cap) { out[n].kind = kind; out[n].start = start; out[n].len = wl; n++; }
+            continue;
+        }
+        /* a run of punctuation and spaces keeps its own token so the editor
+         * draws every character of the line */
+        {
+            int start = i;
+            while (i < len) {
+                char d = s[i];
+                if (is_ident_start((unsigned char)d) || is_digit_ch((unsigned char)d)) break;
+                if (d == '"' || d == '\'' || d == '/' || (d == '#' && lang == LANG_CPLUS)) break;
+                i++;
+            }
+            if (i == start) i++;
+            if (n < cap) { out[n].kind = TK_PUNCT; out[n].start = start; out[n].len = i - start; n++; }
+        }
+    }
+    *state = st;
+    return n;
+}
+
+/* Computes the block-comment state at the start of each line of a document.
+ * states must hold doc_line_count(d) ints. */
+static void hl_line_states(const Doc *d, int *states) {
+    int line = 0;
+    int st = HL_ST_NORMAL;
+    states[0] = st;
+    int i = 0;
+    while (i < d->len) {
+        int start = i;
+        while (i < d->len && d->text[i] != '\n') i++;
+        int len = i - start;
+        Tok toks[128];
+        char lbuf[1024];
+        int cn = len < 1023 ? len : 1023;
+        memcpy(lbuf, d->text + start, (size_t)cn);
+        hl_line(lbuf, cn, d->lang, &st, toks, 128);
+        line++;
+        if (line < doc_line_count(d)) states[line] = st;
+        if (i < d->len) i++;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* diagnostics                                                         */
+/* ------------------------------------------------------------------ */
+static int diag_severity_of(const char *kind) {
+    if (!strncmp(kind, "fatal", 5) || !strncmp(kind, "error", 5)) return 0;
+    if (!strncmp(kind, "warning", 7)) return 1;
+    return 2;
+}
+
+static void doc_clear_diags(Doc *d) { d->ndiag = 0; d->diag_stale = 0; }
+
+static void doc_add_diag(Doc *d, int line, int col, int end_col, int severity, const char *msg) {
+    if (d->ndiag >= FLEAM_DIAGS) return;
+    Diag *g = &d->diags[d->ndiag];
+    g->line = line;
+    g->col = col;
+    g->end_col = end_col > col ? end_col : col;
+    g->severity = severity;
+    cpyn(g->msg, sizeof(g->msg), msg);
+    d->ndiag++;
+}
+
+/* Finds the diagnostic (if any) covering a 1-based line. */
+static CPLUS_NULLABLE Diag *doc_diag_at_line(Doc *d, int line) {
+    for (int i = 0; i < d->ndiag; i++) {
+        if (d->diags[i].line == line) return &d->diags[i];
+    }
+    return (CPLUS_NULLABLE Diag *)0;
+}
+
+/* Parses compiler output into diagnostic records for `active`.
+ * Recognised forms:
+ *   path:line:col: error|warning|note|fatal error: message
+ *   path:line: error|warning: message
+ * Returns the number of diagnostics added. */
+static int diag_parse_output(Doc *d, const char *out, const char *root) {
+    if (d == (Doc *)0) return 0;
+    int added = 0;
+    const char *p = out;
+    while (*p) {
+        const char *eol = strchr(p, '\n');
+        int ll = eol ? (int)(eol - p) : (int)strlen(p);
+        char line[1024];
+        int cn = ll < 1023 ? ll : 1023;
+        memcpy(line, p, (size_t)cn);
+        line[cn] = 0;
+        if (ll < 1023) line[ll] = 0;
+        /* skip leading spaces */
+        int s = 0;
+        while (line[s] == ' ' || line[s] == '\t') s++;
+        /* find ":<digits>:" */
+        char *q = line + s;
+        char *first = (char *)0;
+        for (int i = 0; q[i]; i++) if (q[i] == ':') { first = q + i; break; }
+        if (first != (char *)0 && first[1] >= '0' && first[1] <= '9') {
+            *first = 0;
+            char *rest = first + 1;
+            int lno = atoi(rest);
+            char *c2 = strchr(rest, ':');
+            int cno = 1;
+            char *scan = rest;
+            if (c2 != (char *)0) {
+                int cval = atoi(c2 + 1);
+                if (cval > 0) cno = cval;
+                scan = c2 + 1;
+            }
+            const char *kind = (const char *)0;
+            char *msg = (char *)0;
+            char *loc = strstr(scan, "error:");
+            if (loc != (char *)0) { kind = "error"; msg = loc + 6; }
+            else {
+                loc = strstr(scan, "warning:");
+                if (loc != (char *)0) { kind = "warning"; msg = loc + 8; }
+                else {
+                    loc = strstr(scan, "note:");
+                    if (loc != (char *)0) { kind = "note"; msg = loc + 5; }
+                }
+            }
+            if (kind != (char *)0) {
+                while (*msg == ' ') msg++;
+                char full[FLEAM_PATH];
+                if (q[0] == '/') {
+                    cpyn(full, sizeof(full), q);
+                } else {
+                    char joinbuf[FLEAM_PATH];
+                    if (root != (const char *)0 && root[0]) path_join(joinbuf, sizeof(joinbuf), root, q);
+                    else cpyn(joinbuf, sizeof(joinbuf), q);
+                    path_norm(full, sizeof(full), joinbuf);
+                }
+                if (strcmp(full, d->path) == 0) {
+                    doc_add_diag(d, lno, cno - 1, cno - 1, diag_severity_of(kind), msg);
+                    added++;
+                }
+            }
+        }
+        if (eol == (const char *)0) break;
+        p = eol + 1;
+    }
+    if (added > 0) d->diag_stale = 0;
+    return added;
+}
+
+/* ------------------------------------------------------------------ */
+/* project index: declarations for completion, hover and goto-def     */
+/* ------------------------------------------------------------------ */
+typedef struct Sym {
+    char file[FLEAM_PATH];
+    int line;
+    char name[96];
+    char kind[16];
+    char sig[200];
+    char doc[200];
+} Sym;
+
+typedef struct ProjIndex {
+    char root[FLEAM_PATH];
+    CPLUS_NULLABLE Sym *syms;
+    int n;
+    int cap;
+    int files;
+    int built;
+} ProjIndex;
+
+static void proj_index_free(ProjIndex *ix) {
+    if (ix->syms != (CPLUS_NULLABLE Sym *)0) free(ix->syms);
+    ix->syms = (CPLUS_NULLABLE Sym *)0;
+    ix->n = 0;
+    ix->cap = 0;
+    ix->built = 0;
+}
+
+static void proj_index_add(ProjIndex *ix, const char *file, int line, const char *name, const char *kind, const char *sig, const char *doc) {
+    if (ix->n >= FLEAM_SYMS_MAX) return;
+    if (ix->n == ix->cap) {
+        int ncap = ix->cap == 0 ? 128 : ix->cap * 2;
+        if (ncap > FLEAM_SYMS_MAX) ncap = FLEAM_SYMS_MAX;
+        Sym *ns = (Sym *)realloc(ix->syms, sizeof(Sym) * (size_t)ncap);
+        if (ns == (Sym *)0) return;
+        ix->syms = ns;
+        ix->cap = ncap;
+    }
+    Sym *s = &ix->syms[ix->n];
+    cpyn(s->file, sizeof(s->file), file);
+    s->line = line;
+    cpyn(s->name, sizeof(s->name), name);
+    cpyn(s->kind, sizeof(s->kind), kind);
+    cpyn(s->sig, sizeof(s->sig), sig);
+    cpyn(s->doc, sizeof(s->doc), doc);
+    ix->n++;
+}
+
+static void trim_ws(char *s) {
+    int n = (int)strlen(s);
+    while (n > 0 && (s[n - 1] == ' ' || s[n - 1] == '\t' || s[n - 1] == '\r' || s[n - 1] == '\n')) s[--n] = 0;
+    int s0 = 0;
+    while (s[s0] == ' ' || s[s0] == '\t') s0++;
+    if (s0 > 0) memmove(s, s + s0, (size_t)(n - s0 + 1));
+}
+
+static int is_decl_noise(const char *name) {
+    static const char *noise[] = {
+        "if", "for", "while", "switch", "return", "sizeof", "else", "do", "case", "goto", "typedef",
+        "struct", "class", "enum", "union", "fn", "let", "def", "function", "break", "continue",
+        "include", "define", "ifdef", "ifndef", "endif", "pragma", "CPLUS_NULLABLE", "static", "inline", "const", (const char *)0
+    };
+    for (int i = 0; noise[i] != (const char *)0; i++) if (!strcmp(name, noise[i])) return 1;
+    return 0;
+}
+
+/* Extracts the declared name from a C-style line: returns 1 when the line is
+ * a function, struct/class, enum, macro or global declaration. */
+static int parse_decl(const char *line, char *name, int ncap, char *kind, int kcap, int *has_body) {
+    *name = 0;
+    *kind = 0;
+    *has_body = 0;
+    char s[512];
+    cpyn(s, sizeof(s), line);
+    trim_ws(s);
+    int n = (int)strlen(s);
+    if (n < 3) return 0;
+    if (s[0] == '#' ) {
+        /* #define NAME */
+        if (!strncmp(s, "#define", 7)) {
+            int i = 7;
+            while (s[i] == ' ' || s[i] == '\t') i++;
+            int st = i;
+            while (is_ident_ch((unsigned char)s[i])) i++;
+            if (i > st) {
+                int cn = i - st;
+                if (cn >= ncap) cn = ncap - 1;
+                memcpy(name, s + st, (size_t)cn);
+                name[cn] = 0;
+                cpyn(kind, kcap, "macro");
+                return 1;
+            }
+        }
+        return 0;
+    }
+    /* skip a leading 'static'/'inline'/'extern' */
+    char *p = s;
+    for (int k = 0; k < 3; k++) {
+        if (!strncmp(p, "static ", 7)) p += 7;
+        else if (!strncmp(p, "inline ", 7)) p += 7;
+        else if (!strncmp(p, "extern ", 7)) p += 7;
+        else if (!strncmp(p, "pub ", 4)) p += 4;
+        else break;
+    }
+    if (p[0] == '/' || p[0] == '*' || p[0] == '}' || p[0] == '{' || p[0] == ')' || p[0] == 0) return 0;
+    /* struct / class / enum NAME */
+    if (!strncmp(p, "struct ", 7) || !strncmp(p, "class ", 6) || !strncmp(p, "enum ", 5) || !strncmp(p, "union ", 6) || !strncmp(p, "typedef struct ", 15)) {
+        int kw = !strncmp(p, "struct ", 7) ? 7 : (!strncmp(p, "class ", 6) ? 6 : (!strncmp(p, "enum ", 5) ? 5 : (!strncmp(p, "union ", 6) ? 6 : 15)));
+        char *q = p + kw;
+        while (*q == ' ') q++;
+        int st = 0;
+        while (is_ident_ch((unsigned char)q[st])) st++;
+        if (st == 0) return 0;
+        int cn = st < ncap ? st : ncap - 1;
+        memcpy(name, q, (size_t)cn);
+        name[cn] = 0;
+        if (is_decl_noise(name)) return 0;
+        cpyn(kind, kcap, !strncmp(p, "class ", 6) ? "class" : (!strncmp(p, "enum ", 5) ? "enum" : "struct"));
+        if (strchr(q, '{') != (char *)0) *has_body = 1;
+        return 1;
+    }
+    /* Blood style: name :: fn(...) */
+    {
+        int st = 0;
+        while (is_ident_ch((unsigned char)p[st])) st++;
+        if (st > 0) {
+            int j = st;
+            while (p[j] == ' ') j++;
+            if (p[j] == ':' && p[j + 1] == ':') {
+                int cn = st < ncap ? st : ncap - 1;
+                memcpy(name, p, (size_t)cn);
+                name[cn] = 0;
+                if (is_decl_noise(name)) return 0;
+                cpyn(kind, kcap, "fn");
+                return 1;
+            }
+        }
+    }
+    /* function: return type ... name(...)  */
+    {
+        char *paren = strchr(p, '(');
+        if (paren != (char *)0) {
+            /* name is the identifier just before '(' */
+            char *e = paren;
+            while (e > p && (e[-1] == ' ' || e[-1] == '\t')) e--;
+            char *st = e;
+            while (st > p && is_ident_ch((unsigned char)st[-1])) st--;
+            if (e > st && !strchr(st, '=') && !strchr(p, ';') ) {
+                int cn = (int)(e - st);
+                if (cn >= ncap) cn = ncap - 1;
+                memcpy(name, st, (size_t)cn);
+                name[cn] = 0;
+                if (!is_decl_noise(name) && (st > p || !strncmp(p, "main", 4))) {
+                    const char *tail = paren;
+                    if (strchr(tail, '{') != (char *)0 || (n > 0 && s[n - 1] == '{')) *has_body = 1;
+                    cpyn(kind, kcap, "fn");
+                    return 1;
+                }
+            }
+        }
+    }
+    /* global variable: ends with ';' and has a type + name with no '=' '(' */
+    if (n > 4 && s[n - 1] == ';' && strchr(s, '(') == (char *)0) {
+        if (!strncmp(s, "return ", 7) || !strncmp(s, "typedef ", 8)) return 0;
+        char *e = s + n - 1;
+        while (e > s && (e[-1] == ' ' || e[-1] == '\t')) e--;
+        char *st = e;
+        while (st > s && is_ident_ch((unsigned char)st[-1])) st--;
+        if (e > st && st > s) {
+            int cn = (int)(e - st);
+            if (cn >= ncap) cn = ncap - 1;
+            memcpy(name, st, (size_t)cn);
+            name[cn] = 0;
+            if (!is_decl_noise(name) && !is_decl_noise(s)) {
+                cpyn(kind, kcap, "var");
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static void proj_index_file(ProjIndex *ix, const char *path) {
+    int len = 0;
+    char *text = file_read(path, &len);
+    if (text == (char *)0) return;
+    int line = 0;
+    int i = 0;
+    char docbuf[200];
+    docbuf[0] = 0;
+    while (i <= len) {
+        int start = i;
+        while (i < len && text[i] != '\n') i++;
+        int ll = i - start;
+        line++;
+        char lbuf[1024];
+        int cn = ll < 1023 ? ll : 1023;
+        if (cn > 0) memcpy(lbuf, text + start, (size_t)cn);
+        lbuf[cn] = 0;
+        if (ll < 1023) lbuf[ll] = 0;
+        char trimmed[1024];
+        cpyn(trimmed, sizeof(trimmed), lbuf);
+        trim_ws(trimmed);
+        if (trimmed[0] == '/' && trimmed[1] == '/') {
+            if (strlen(docbuf) < 120) { catn(docbuf, sizeof(docbuf), trimmed + 2); catn(docbuf, sizeof(docbuf), " "); }
+        } else if (trimmed[0] == '/' && trimmed[1] == '*') {
+            char *endc = strstr(trimmed, "*/");
+            char part[200];
+            cpyn(part, sizeof(part), trimmed + 2);
+            if (endc != (char *)0) { int pl = (int)(endc - (trimmed + 2)); if (pl >= 0 && pl < 199) part[pl] = 0; }
+            if (strlen(docbuf) < 120) { catn(docbuf, sizeof(docbuf), part); catn(docbuf, sizeof(docbuf), " "); }
+        } else {
+            char name[96], kind[16];
+            int body = 0;
+            if (parse_decl(trimmed, name, sizeof(name), kind, sizeof(kind), &body)) {
+                proj_index_add(ix, path, line, name, kind, trimmed, docbuf);
+                docbuf[0] = 0;
+            } else if (trimmed[0] != 0) {
+                docbuf[0] = 0;
+            }
+        }
+        if (i >= len) break;
+        i++;
+    }
+    free(text);
+}
+
+static void proj_walk(ProjIndex *ix, const char *dir, int depth) {
+    if (depth > 6 || ix->files >= FLEAM_INDEX_FILES) return;
+    DIR *dp = opendir(dir);
+    if (dp == (DIR *)0) return;
+    struct dirent *de;
+    while ((de = readdir(dp)) != (struct dirent *)0) {
+        const char *nm = de->d_name;
+        if (nm[0] == '.') continue;
+        if (!strcmp(nm, "build") || !strcmp(nm, "bin") || !strcmp(nm, "dist") || !strcmp(nm, "node_modules")) continue;
+        char full[FLEAM_PATH];
+        path_join(full, sizeof(full), dir, nm);
+        if (path_isdir(full)) {
+            proj_walk(ix, full, depth + 1);
+            const char *e = path_ext(full);
+            (void)e;
+            continue;
+        }
+        const char *e = path_ext(nm);
+        if (strcmp(e, ".cp") == 0 || strcmp(e, ".hp") == 0 || strcmp(e, ".blood") == 0 || strcmp(e, ".h") == 0) {
+            if (ix->files >= FLEAM_INDEX_FILES) break;
+            ix->files++;
+            proj_index_file(ix, full);
+        }
+    }
+    closedir(dp);
+}
+
+static void proj_index_build(ProjIndex *ix, const char *root) {
+    proj_index_free(ix);
+    cpyn(ix->root, sizeof(ix->root), root);
+    if (root == (const char *)0 || root[0] == 0) { ix->built = 1; return; }
+    proj_walk(ix, root, 0);
+    ix->built = 1;
+}
+
+static CPLUS_NULLABLE Sym *proj_find_sym(ProjIndex *ix, const char *name, const char *prefer_file) {
+    if (ix->syms == (CPLUS_NULLABLE Sym *)0) return (CPLUS_NULLABLE Sym *)0;
+    Sym *fallback = (CPLUS_NULLABLE Sym *)0;
+    for (int i = 0; i < ix->n; i++) {
+        if (strcmp(ix->syms[i].name, name) == 0) {
+            if (prefer_file != (const char *)0 && strcmp(ix->syms[i].file, prefer_file) == 0) return &ix->syms[i];
+            if (fallback == (CPLUS_NULLABLE Sym *)0) fallback = &ix->syms[i];
+        }
+    }
+    return fallback;
+}
+
+static int word_at(const char *text, int len, int pos, char *out, int cap, int *wstart, int *wend) {
+    int s = pos;
+    if (s > len) s = len;
+    if (s == len || !is_ident_ch((unsigned char)text[s])) {
+        if (s > 0 && is_ident_ch((unsigned char)text[s - 1])) s--;
+        else return 0;
+    }
+    int a = s;
+    while (a > 0 && is_ident_ch((unsigned char)text[a - 1])) a--;
+    int b = s;
+    while (b < len && is_ident_ch((unsigned char)text[b])) b++;
+    if (b == a) return 0;
+    int cn = b - a;
+    if (cn >= cap) cn = cap - 1;
+    memcpy(out, text + a, (size_t)cn);
+    out[cn] = 0;
+    if (wstart != (int *)0) *wstart = a;
+    if (wend != (int *)0) *wend = b;
+    return 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* completion                                                          */
+/* ------------------------------------------------------------------ */
+#define CAND_MAX 64
+typedef struct Cand {
+    char label[64];
+    char kind[12];
+    char detail[96];
+} Cand;
+
+static void cand_add(Cand *out, int *n, int cap, const char *label, const char *kind, const char *detail) {
+    if (*n >= cap) return;
+    for (int i = 0; i < *n; i++) if (strcmp(out[i].label, label) == 0) return;
+    cpyn(out[*n].label, sizeof(out[*n].label), label);
+    cpyn(out[*n].kind, sizeof(out[*n].kind), kind);
+    cpyn(out[*n].detail, sizeof(out[*n].detail), detail);
+    (*n)++;
+}
+
+/* members of struct/class `type` collected from indexed files */
+static int members_of_type(ProjIndex *ix, const char *type, const char *cur_path, const char *cur_text,
+                           Cand *out, int *n, int cap) {
+    int found = 0;
+    for (int k = -1; k < ix->n; k++) {
+        const char *tf = cur_text;
+        int tlen = cur_text != (const char *)0 ? (int)strlen(cur_text) : 0;
+        char head[128];
+        snprintf(head, sizeof(head), "struct %s", type);
+        int hl = (int)strlen(head);
+        char head2[128];
+        snprintf(head2, sizeof(head2), "class %s", type);
+        int hl2 = (int)strlen(head2);
+        const char *line = cur_text;
+        if (k >= 0) {
+            if (strstr(ix->syms[k].sig, head) == (char *)0 && strstr(ix->syms[k].sig, head2) == (char *)0) continue;
+            int flen = 0;
+            tf = file_read(ix->syms[k].file, &flen);
+            if (tf == (char *)0) continue;
+            tlen = flen;
+            line = tf;
+        }
+        /* find the head line, then scan to the closing brace */
+        const char *hit = strstr(line, head);
+        if (hit == (const char *)0) hit = strstr(line, head2);
+        if (hit != (const char *)0) {
+            int brace = 0;
+            const char *p = hit;
+            const char *line_start = hit;
+            const char *end = line + tlen;
+            while (p < end) {
+                if (*p == '{') brace++;
+                if (*p == '}') { brace--; if (brace <= 0) break; }
+                if (*p == '\n') {
+                    if (brace > 0 && p > line_start) {
+                        char lbuf[256];
+                        int ll = (int)(p - line_start);
+                        int cn = ll < 255 ? ll : 255;
+                        memcpy(lbuf, line_start, (size_t)cn);
+                        lbuf[cn] = 0;
+                        trim_ws(lbuf);
+                        if (lbuf[0] != 0 && lbuf[0] != '/' && lbuf[0] != '}' && lbuf[0] != '{' && lbuf[0] != '#') {
+                            char nm[64], kd[16];
+                            int body = 0;
+                            const char *semi = strchr(lbuf, ';');
+                            if (semi != (const char *)0) {
+                                if (parse_decl(lbuf, nm, sizeof(nm), kd, sizeof(kd), &body)) {
+                                    if (!strcmp(kd, "var")) {
+                                        cand_add(out, n, cap, nm, "field", lbuf);
+                                        found++;
+                                    }
+                                }
+                            } else {
+                                if (parse_decl(lbuf, nm, sizeof(nm), kd, sizeof(kd), &body) && !strcmp(kd, "fn")) {
+                                    cand_add(out, n, cap, nm, "method", lbuf);
+                                    found++;
+                                }
+                            }
+                        }
+                    }
+                    line_start = p + 1;
+                }
+                p++;
+            }
+        }
+        if (k >= 0) free((void *)tf);
+        if (found > 0 && k < 0) break;
+    }
+    (void)cur_path;
+    return found;
+}
+
+/* Computes completions for the cursor.  Returns count. */
+static int doc_complete(Doc *d, ProjIndex *ix, Cand *out, int cap, char *prefix_out, int pcap) {
+    int n = 0;
+    if (prefix_out != (char *)0 && pcap > 0) prefix_out[0] = 0;
+    if (d->text == (CPLUS_NULLABLE char *)0) return 0;
+    int p = d->pos;
+    if (p > d->len) p = d->len;
+    int ws = p;
+    while (ws > 0 && is_ident_ch((unsigned char)d->text[ws - 1])) ws--;
+    int plen = p - ws;
+    char prefix[64];
+    int cn = plen < 63 ? plen : 63;
+    if (cn > 0) memcpy(prefix, d->text + ws, (size_t)cn);
+    prefix[cn] = 0;
+    if (prefix_out != (char *)0 && pcap > 0) cpyn(prefix_out, pcap, prefix);
+    int prefix_len = (int)strlen(prefix);
+    int after_dot = 0;
+    {
+        int k = ws - 1;
+        while (k >= 0 && (d->text[k] == ' ' || d->text[k] == '\t')) k--;
+        if (k >= 0 && d->text[k] == '.') after_dot = 1;
+    }
+    if (after_dot) {
+        int k = ws - 1;
+        while (k >= 0 && (d->text[k] == ' ' || d->text[k] == '\t' || d->text[k] == '.')) k--;
+        int e = k + 1;
+        while (k >= 0 && is_ident_ch((unsigned char)d->text[k])) k--;
+        int s = k + 1;
+        char recv[64];
+        int rl = e - s;
+        if (rl > 0 && rl < 63) {
+            memcpy(recv, d->text + s, (size_t)rl);
+            recv[rl] = 0;
+        } else recv[0] = 0;
+        char type[96];
+        type[0] = 0;
+        if (recv[0]) {
+            int rn = (int)strlen(recv);
+            for (int i = 0; i + rn <= d->len; i++) {
+                if (strncmp(d->text + i, recv, (size_t)rn) == 0) {
+                    int before = i - 1;
+                    if (before >= 0 && (is_ident_ch((unsigned char)d->text[before]) || d->text[before] == '.')) continue;
+                    int after = i + rn;
+                    if (after < d->len && is_ident_ch((unsigned char)d->text[after])) continue;
+                    int b = before;
+                    while (b >= 0 && d->text[b] == ' ') b--;
+                    int te = b + 1;
+                    while (b >= 0 && is_ident_ch((unsigned char)d->text[b])) b--;
+                    int ts = b + 1;
+                    if (te - ts > 0 && te - ts < 95) {
+                        int pp = ts - 1;
+                        while (pp >= 0 && d->text[pp] == ' ') pp--;
+                        if (pp >= 0 && d->text[pp] == '.') continue;
+                        memcpy(type, d->text + ts, (size_t)(te - ts));
+                        type[te - ts] = 0;
+                        break;
+                    }
+                }
+            }
+        }
+        if (type[0] && ix->built) members_of_type(ix, type, d->path, d->text, out, &n, cap);
+        if (prefix_len > 0) {
+            int w = 0;
+            for (int i = 0; i < n; i++) {
+                if (!strncasecmp(out[i].label, prefix, (size_t)prefix_len)) { if (w != i) out[w] = out[i]; w++; }
+            }
+            n = w;
+        }
+        return n;
+    }
+    if (d->lang == LANG_CPLUS) {
+        const char *kw = CPLUS_KEYWORDS;
+        const char *p = kw;
+        while (*p) {
+            while (*p == ' ') p++;
+            const char *s = p;
+            while (*p && *p != ' ') p++;
+            int wl = (int)(p - s);
+            if (wl > 0 && wl < 63) {
+                char w[64];
+                memcpy(w, s, (size_t)wl);
+                w[wl] = 0;
+                if (prefix_len == 0 || !strncasecmp(w, prefix, (size_t)prefix_len)) cand_add(out, &n, cap, w, "keyword", "C+ keyword");
+            }
+        }
+    } else if (d->lang == LANG_BLOOD) {
+        const char *p = BLOOD_KEYWORDS;
+        while (*p) {
+            while (*p == ' ') p++;
+            const char *s = p;
+            while (*p && *p != ' ') p++;
+            int wl = (int)(p - s);
+            if (wl > 0 && wl < 63) {
+                char w[64];
+                memcpy(w, s, (size_t)wl);
+                w[wl] = 0;
+                if (prefix_len == 0 || !strncasecmp(w, prefix, (size_t)prefix_len)) cand_add(out, &n, cap, w, "keyword", "Blood keyword");
+            }
+        }
+    }
+    /* project symbols */
+    if (ix->built && ix->syms != (CPLUS_NULLABLE Sym *)0) {
+        for (int i = 0; i < ix->n && n < cap; i++) {
+            Sym *s = &ix->syms[i];
+            if (prefix_len == 0 || !strncasecmp(s->name, prefix, (size_t)prefix_len)) {
+                cand_add(out, &n, cap, s->name, s->kind, s->sig);
+            }
+        }
+    }
+    /* words in the current document */
+    int i = 0;
+    while (i < d->len && n < cap) {
+        if (is_ident_start((unsigned char)d->text[i])) {
+            int s = i;
+            while (i < d->len && is_ident_ch((unsigned char)d->text[i])) i++;
+            int wl = i - s;
+            if (wl >= 3 && wl < 63) {
+                char w[64];
+                memcpy(w, d->text + s, (size_t)wl);
+                w[wl] = 0;
+                if (prefix_len == 0 || !strncasecmp(w, prefix, (size_t)prefix_len)) cand_add(out, &n, cap, w, "word", "");
+            }
+        } else i++;
+    }
+    return n;
+}
+
+/* ------------------------------------------------------------------ */
+/* hover + go to definition                                            */
+/* ------------------------------------------------------------------ */
+static void sym_lookup_at(Doc *d, ProjIndex *ix, Str *out, int *found, char *target_file, int fcap, int *target_line) {
+    *found = 0;
+    if (d->text == (CPLUS_NULLABLE char *)0) return;
+    char word[96];
+    if (!word_at(d->text, d->len, d->pos, word, sizeof(word), (int *)0, (int *)0)) return;
+    Sym *s = proj_find_sym(ix, word, d->path);
+    if (s == (CPLUS_NULLABLE Sym *)0) return;
+    *found = 1;
+    if (target_file != (char *)0 && fcap > 0) cpyn(target_file, fcap, s->file);
+    if (target_line != (int *)0) *target_line = s->line;
+    sb_fmt(out, "%s  (%s, %s:%d)", s->sig, s->kind, path_base(s->file), s->line);
+    if (s->doc[0]) { sb_add(out, "\n"); sb_add(out, s->doc); }
+}
+
+/* ------------------------------------------------------------------ */
+/* project tree                                                        */
+/* ------------------------------------------------------------------ */
+typedef struct TreeEntry {
+    char path[FLEAM_PATH];
+    char name[160];
+    int depth;
+    int is_dir;
+    int expanded;
+} TreeEntry;
+
+#define FLEAM_TREE_MAX 400
+#define FLEAM_EXPANDED_MAX 64
+
+typedef struct Tree {
+    TreeEntry e[FLEAM_TREE_MAX];
+    int n;
+    char expanded[FLEAM_EXPANDED_MAX][FLEAM_PATH];
+    int nexp;
+    int sel;
+    int scroll;
+} Tree;
+
+static int tree_is_expanded(Tree *t, const char *path) {
+    for (int i = 0; i < t->nexp; i++) if (strcmp(t->expanded[i], path) == 0) return 1;
+    return 0;
+}
+
+static void tree_expand(Tree *t, const char *path) {
+    if (tree_is_expanded(t, path)) return;
+    if (t->nexp >= FLEAM_EXPANDED_MAX) return;
+    cpyn(t->expanded[t->nexp], FLEAM_PATH, path);
+    t->nexp++;
+}
+
+static void tree_collapse(Tree *t, const char *path) {
+    for (int i = 0; i < t->nexp; i++) {
+        if (strcmp(t->expanded[i], path) == 0) {
+            for (int j = i + 1; j < t->nexp; j++) cpyn(t->expanded[j - 1], FLEAM_PATH, t->expanded[j]);
+            t->nexp--;
+            return;
+        }
+    }
+}
+
+static int tree_cmp(const void *a, const void *b) {
+    const TreeEntry *x = (const TreeEntry *)a;
+    const TreeEntry *y = (const TreeEntry *)b;
+    if (x->is_dir != y->is_dir) return y->is_dir - x->is_dir;
+    return strcasecmp(x->name, y->name);
+}
+
+static void tree_walk(Tree *t, const char *dir, int depth) {
+    if (depth > 8 || t->n >= FLEAM_TREE_MAX) return;
+    TreeEntry *tmp = (TreeEntry *)malloc(sizeof(TreeEntry) * 256);
+    if (tmp == (TreeEntry *)0) return;
+    int cnt = 0;
+    DIR *dp = opendir(dir);
+    if (dp == (DIR *)0) { free(tmp); return; }
+    struct dirent *de;
+    while ((de = readdir(dp)) != (struct dirent *)0) {
+        const char *nm = de->d_name;
+        if (nm[0] == '.') continue;
+        if (!strcmp(nm, "build") || !strcmp(nm, "node_modules")) continue;
+        if (cnt >= 256) break;
+        char full[FLEAM_PATH];
+        path_join(full, sizeof(full), dir, nm);
+        TreeEntry *e = &tmp[cnt++];
+        cpyn(e->path, sizeof(e->path), full);
+        cpyn(e->name, sizeof(e->name), nm);
+        e->depth = depth;
+        e->is_dir = path_isdir(full);
+        e->expanded = 0;
+    }
+    closedir(dp);
+    qsort(tmp, (size_t)cnt, sizeof(TreeEntry), tree_cmp);
+    for (int i = 0; i < cnt; i++) {
+        if (t->n >= FLEAM_TREE_MAX) break;
+        t->e[t->n] = tmp[i];
+        t->n++;
+        if (tmp[i].is_dir && tree_is_expanded(t, tmp[i].path)) tree_walk(t, tmp[i].path, depth + 1);
+    }
+    free(tmp);
+}
+
+static void tree_refresh(Tree *t, const char *root, int keep_sel) {
+    int old_sel = keep_sel ? t->sel : 0;
+    t->n = 0;
+    if (root != (const char *)0 && root[0] != 0 && path_isdir(root)) tree_walk(t, root, 0);
+    if (old_sel >= t->n) old_sel = t->n > 0 ? t->n - 1 : 0;
+    t->sel = old_sel;
+}
+
+/* ------------------------------------------------------------------ */
+/* find in folder                                                      */
+/* ------------------------------------------------------------------ */
+typedef struct SearchHit {
+    char file[FLEAM_PATH];
+    int line;
+    int col;
+    int len;
+    char preview[120];
+} SearchHit;
+
+static int search_in_file(const char *path, const char *q, int cs, SearchHit *hits, int *nhits, int cap, const char *root) {
+    int len = 0;
+    char *text = file_read(path, &len);
+    if (text == (char *)0) return 0;
+    /* skip binary */
+    int scan = len < 1024 ? len : 1024;
+    for (int i = 0; i < scan; i++) if (text[i] == 0) { free(text); return 0; }
+    int ql = (int)strlen(q);
+    int line = 1;
+    int i = 0;
+    while (i < len && *nhits < cap) {
+        int ls = i;
+        while (i < len && text[i] != '\n') i++;
+        int ll = i - ls;
+        int col = find_forward(text + ls, ll, q, 0, cs);
+        while (col >= 0 && *nhits < cap) {
+            SearchHit *h = &hits[*nhits];
+            char rel[FLEAM_PATH];
+            cpyn(rel, sizeof(rel), path);
+            int rl = (int)strlen(root);
+            if (rl > 0 && !strncmp(path, root, (size_t)rl) && path[rl] == '/') cpyn(rel, sizeof(rel), path + rl + 1);
+            cpyn(h->file, sizeof(h->file), rel);
+            h->line = line;
+            h->col = col;
+            h->len = ql;
+            int pl = ll < 110 ? ll : 110;
+            memcpy(h->preview, text + ls, (size_t)pl);
+            h->preview[pl] = 0;
+            /* strip leading whitespace in the preview */
+            int sp = 0;
+            while (sp < pl - 1 && (h->preview[sp] == ' ' || h->preview[sp] == '\t')) sp++;
+            if (sp > 0) memmove(h->preview, h->preview + sp, (size_t)(pl - sp + 1));
+            (*nhits)++;
+            col = find_forward(text + ls, ll, q, col + ql, cs);
+        }
+        if (i < len) i++;
+        line++;
+    }
+    free(text);
+    return 1;
+}
+
+static const char *SEARCH_SKIP[] = { "build", "bin", "dist", "node_modules", ".git", "third_party", (const char *)0 };
+
+static void search_walk(const char *dir, const char *q, int cs, SearchHit *hits, int *nhits, int cap, const char *root, int depth) {
+    if (depth > 7 || *nhits >= cap) return;
+    DIR *dp = opendir(dir);
+    if (dp == (DIR *)0) return;
+    struct dirent *de;
+    while ((de = readdir(dp)) != (struct dirent *)0 && *nhits < cap) {
+        const char *nm = de->d_name;
+        if (nm[0] == '.') continue;
+        int skip = 0;
+        for (int i = 0; SEARCH_SKIP[i] != (const char *)0; i++) if (!strcmp(nm, SEARCH_SKIP[i])) skip = 1;
+        if (skip) continue;
+        char full[FLEAM_PATH];
+        path_join(full, sizeof(full), dir, nm);
+        struct stat st;
+        if (lstat(full, &st) != 0) continue;
+        if (S_ISLNK(st.st_mode)) continue;
+        if (S_ISDIR(st.st_mode)) { search_walk(full, q, cs, hits, nhits, cap, root, depth + 1); continue; }
+        if (!S_ISREG(st.st_mode) || st.st_size > 1024 * 1024) continue;
+        search_in_file(full, q, cs, hits, nhits, cap, root);
+    }
+    closedir(dp);
+}
+
+static int search_folder(const char *root, const char *q, int cs, SearchHit *hits, int cap) {
+    if (q[0] == 0) return 0;
+    int n = 0;
+    search_walk(root, q, cs, hits, &n, cap, root, 0);
+    return n;
+}
+
+/* ------------------------------------------------------------------ */
+/* project kind, config, commands                                      */
+/* ------------------------------------------------------------------ */
+#define KIND_NONE 0
+#define KIND_CPLUS 1
+#define KIND_BLOOD 2
+
+typedef struct Config {
+    char lang[8];
+    char theme[24];
+    char check_cmd[300];
+    char build_cmd[300];
+    char test_cmd[300];
+    char run_cmd[300];
+    char debug_cmd[300];
+    char lsp_cmd[300];
+    int live_errors;
+    int scale_pct;
+    char project_name[128];
+    char test_runner[FLEAM_PATH];
+} Config;
+
+static int count_ext(const char *root, const char *ext, int max_depth) {
+    DIR *dp = opendir(root);
+    if (dp == (DIR *)0) return 0;
+    int n = 0;
+    struct dirent *de;
+    while ((de = readdir(dp)) != (struct dirent *)0) {
+        const char *nm = de->d_name;
+        if (nm[0] == '.') continue;
+        if (!strcmp(nm, "build") || !strcmp(nm, "bin") || !strcmp(nm, "dist") || !strcmp(nm, "node_modules")) continue;
+        char full[FLEAM_PATH];
+        path_join(full, sizeof(full), root, nm);
+        if (path_isdir(full)) {
+            if (max_depth > 0) n += count_ext(full, ext, max_depth - 1);
+        } else {
+            const char *e = path_ext(nm);
+            if (strcmp(e, ext) == 0) n++;
+        }
+        if (n > 200) break;
+    }
+    closedir(dp);
+    return n;
+}
+
+static int detect_kind(const char *root) {
+    if (root == (const char *)0 || root[0] == 0) return KIND_NONE;
+    char p[FLEAM_PATH];
+    path_join(p, sizeof(p), root, "workspace.blood");
+    if (path_exists(p)) return KIND_BLOOD;
+    if (count_ext(root, ".blood", 3) > 0) return KIND_BLOOD;
+    if (count_ext(root, ".cp", 3) > 0 || count_ext(root, ".hp", 3) > 0) return KIND_CPLUS;
+    return KIND_NONE;
+}
+
+static const char *kind_name(int k) {
+    switch (k) {
+    case KIND_CPLUS: return "C+";
+    case KIND_BLOOD: return "Blood";
+    default: return "Generic";
+    }
+}
+
+/* Looks for scripts/test-all.sh near the project (this showcase repo). */
+static int find_test_runner(const char *root, char *out, int cap) {
+    char dir[FLEAM_PATH];
+    cpyn(dir, sizeof(dir), root);
+    for (int i = 0; i < 4; i++) {
+        char p[FLEAM_PATH];
+        path_join(p, sizeof(p), dir, "scripts/test-all.sh");
+        if (path_exists(p)) { cpyn(out, cap, p); return 1; }
+        char up[FLEAM_PATH];
+        path_dir(up, sizeof(up), dir);
+        if (!strcmp(up, dir)) break;
+        cpyn(dir, sizeof(dir), up);
+    }
+    return 0;
+}
+
+/* Reads a small flat JSON config: {"key": "value", "key": 1, "key": true} */
+static void config_load(Config *c, const char *root) {
+    memset(c, 0, sizeof(*c));
+    cpyn(c->lang, sizeof(c->lang), "en");
+    cpyn(c->theme, sizeof(c->theme), "midnight");
+    c->live_errors = 1;
+    c->scale_pct = 100;
+    if (root != (const char *)0 && root[0]) cpyn(c->project_name, sizeof(c->project_name), path_base(root));
+    char p[FLEAM_PATH];
+    path_join(p, sizeof(p), root, ".fleam.json");
+    int len = 0;
+    char *text = file_read(p, &len);
+    if (text == (char *)0) return;
+    int i = 0;
+    while (i < len) {
+        while (i < len && text[i] != '"') i++;
+        if (i >= len) break;
+        i++;
+        char key[64];
+        int kn = 0;
+        while (i < len && text[i] != '"' && kn < 63) key[kn++] = text[i++];
+        key[kn] = 0;
+        if (i < len) i++;
+        while (i < len && (text[i] == ' ' || text[i] == ':' || text[i] == '\n' || text[i] == '\t' || text[i] == '\r')) i++;
+        if (i < len && text[i] == '"') {
+            i++;
+            char val[300];
+            int vn = 0;
+            while (i < len && text[i] != '"' && vn < 299) {
+                if (text[i] == '\\' && i + 1 < len) i++;
+                val[vn++] = text[i++];
+            }
+            val[vn] = 0;
+            if (i < len) i++;
+            if (!strcmp(key, "lang")) cpyn(c->lang, sizeof(c->lang), val);
+            else if (!strcmp(key, "theme")) cpyn(c->theme, sizeof(c->theme), val);
+            else if (!strcmp(key, "check")) cpyn(c->check_cmd, sizeof(c->check_cmd), val);
+            else if (!strcmp(key, "build")) cpyn(c->build_cmd, sizeof(c->build_cmd), val);
+            else if (!strcmp(key, "test")) cpyn(c->test_cmd, sizeof(c->test_cmd), val);
+            else if (!strcmp(key, "run")) cpyn(c->run_cmd, sizeof(c->run_cmd), val);
+            else if (!strcmp(key, "debug")) cpyn(c->debug_cmd, sizeof(c->debug_cmd), val);
+            else if (!strcmp(key, "lsp")) cpyn(c->lsp_cmd, sizeof(c->lsp_cmd), val);
+            else if (!strcmp(key, "project_name")) cpyn(c->project_name, sizeof(c->project_name), val);
+        } else {
+            char rest[32];
+            int rn = 0;
+            while (i < len && text[i] != ',' && text[i] != '}' && text[i] != '\n' && rn < 31) rest[rn++] = text[i++];
+            rest[rn] = 0;
+            trim_ws(rest);
+            if (!strcmp(key, "live_errors")) c->live_errors = !strncmp(rest, "true", 4);
+            else if (!strcmp(key, "scale")) { int v = atoi(rest); if (v >= 80 && v <= 200) c->scale_pct = v; }
+        }
+    }
+    free(text);
+}
+
+/* Expands {file} {dir} {root} {stem} {name} {tmp} {project} in a command. */
+static void cmd_expand(char *out, int cap, const char *tmpl, const char *file, const char *root, const char *self) {
+    out[0] = 0;
+    for (int i = 0; tmpl[i]; i++) {
+        if (tmpl[i] == '{') {
+            char key[32];
+            int kn = 0;
+            int j = i + 1;
+            while (tmpl[j] && tmpl[j] != '}' && kn < 31) key[kn++] = tmpl[j++];
+            key[kn] = 0;
+            if (tmpl[j] == '}') {
+                char val[FLEAM_PATH];
+                val[0] = 0;
+                if (!strcmp(key, "file")) cpyn(val, sizeof(val), file);
+                else if (!strcmp(key, "dir")) path_dir(val, sizeof(val), file);
+                else if (!strcmp(key, "root")) cpyn(val, sizeof(val), root);
+                else if (!strcmp(key, "name")) cpyn(val, sizeof(val), path_base(root));
+                else if (!strcmp(key, "project")) cpyn(val, sizeof(val), path_base(root));
+                else if (!strcmp(key, "self")) cpyn(val, sizeof(val), self);
+                else if (!strcmp(key, "tmp")) cpyn(val, sizeof(val), "/tmp");
+                else if (!strcmp(key, "stem")) {
+                    cpyn(val, sizeof(val), path_base(file));
+                    char *dot = strrchr(val, '.');
+                    if (dot != (char *)0) *dot = 0;
+                }
+                catn(out, cap, val);
+                i = j;
+                continue;
+            }
+        }
+        char cc[2];
+        cc[0] = tmpl[i];
+        cc[1] = 0;
+        catn(out, cap, cc);
+    }
+}
+
+/* Fills default commands for the project kind when no .fleam.json set them. */
+static void config_defaults(Config *c, const char *root, int kind, const char *self) {
+    char runner[FLEAM_PATH];
+    runner[0] = 0;
+    if (kind == KIND_CPLUS) {
+        if (c->check_cmd[0] == 0) cpyn(c->check_cmd, sizeof(c->check_cmd), "c+ check {file}");
+        if (c->build_cmd[0] == 0) cpyn(c->build_cmd, sizeof(c->build_cmd), "c+ build {file} --release -o /tmp/fleam-{stem}.bin");
+        if (c->run_cmd[0] == 0) cpyn(c->run_cmd, sizeof(c->run_cmd), "c+ run {file}");
+        if (c->test_cmd[0] == 0) {
+            if (find_test_runner(root, runner, sizeof(runner))) {
+                snprintf(c->test_cmd, sizeof(c->test_cmd), "bash %s {name}", runner);
+                cpyn(c->test_runner, sizeof(c->test_runner), runner);
+            } else {
+                cpyn(c->test_cmd, sizeof(c->test_cmd), "c+ check {file}");
+            }
+        }
+        if (c->debug_cmd[0] == 0) cpyn(c->debug_cmd, sizeof(c->debug_cmd), "{self} --debug-file {file}");
+        if (c->lsp_cmd[0] == 0) cpyn(c->lsp_cmd, sizeof(c->lsp_cmd), "{self} --lsp");
+    } else if (kind == KIND_BLOOD) {
+        if (c->check_cmd[0] == 0) cpyn(c->check_cmd, sizeof(c->check_cmd), "blood check {root}");
+        if (c->build_cmd[0] == 0) cpyn(c->build_cmd, sizeof(c->build_cmd), "blood build {root}");
+        if (c->run_cmd[0] == 0) cpyn(c->run_cmd, sizeof(c->run_cmd), "blood run {file}");
+        if (c->test_cmd[0] == 0) cpyn(c->test_cmd, sizeof(c->test_cmd), "blood test {root}");
+        if (c->debug_cmd[0] == 0) cpyn(c->debug_cmd, sizeof(c->debug_cmd), "blood debug {file}");
+        if (c->lsp_cmd[0] == 0) cpyn(c->lsp_cmd, sizeof(c->lsp_cmd), "blood lsp");
+    }
+    (void)root;
+}
+
+/* ------------------------------------------------------------------ */
+/* English / Spanish strings                                           */
+/* ------------------------------------------------------------------ */
+typedef struct TrEntry { const char *key; const char *en; const char *es; } TrEntry;
+
+static const TrEntry FLEAM_TR[] = {
+    { "app", "Fleam IDE", "Fleam IDE" },
+    { "no_folder", "No folder opened", "Ninguna carpeta abierta" },
+    { "open_folder", "Open folder", "Abrir carpeta" },
+    { "new_file", "New file", "Nuevo archivo" },
+    { "new_folder", "New folder", "Nueva carpeta" },
+    { "rename", "Rename", "Renombrar" },
+    { "delete", "Delete", "Eliminar" },
+    { "save", "Save", "Guardar" },
+    { "saved", "Saved", "Guardado" },
+    { "unsaved", "Unsaved changes", "Cambios sin guardar" },
+    { "find", "Find", "Buscar" },
+    { "replace", "Replace", "Reemplazar" },
+    { "replace_all", "Replace all", "Reemplazar todo" },
+    { "find_folder", "Find in folder", "Buscar en carpeta" },
+    { "match_case", "Aa", "Aa" },
+    { "no_matches", "No matches", "Sin resultados" },
+    { "matches", "matches", "coincidencias" },
+    { "console", "Output", "Salida" },
+    { "problems", "Problems", "Problemas" },
+    { "debug", "Debug", "Depurar" },
+    { "call_stack", "Call stack", "Pila de llamadas" },
+    { "variables", "Variables", "Variables" },
+    { "watch", "Evaluate", "Evaluar" },
+    { "breakpoints", "Breakpoints", "Puntos de parada" },
+    { "check", "Check", "Comprobar" },
+    { "test", "Test", "Probar" },
+    { "run", "Run", "Ejecutar" },
+    { "debug_run", "Debug", "Depurar" },
+    { "stop", "Stop", "Detener" },
+    { "step_over", "Next", "Siguiente" },
+    { "step_into", "Into", "Entrar" },
+    { "step_out", "Out", "Salir" },
+    { "continue", "Continue", "Continuar" },
+    { "pause", "Pause", "Pausar" },
+    { "stopped", "Paused", "En pausa" },
+    { "running", "Running", "Ejecutando" },
+    { "ready", "Ready", "Listo" },
+    { "live_errors", "Live errors", "Errores en vivo" },
+    { "shortcuts", "Shortcuts", "Atajos" },
+    { "goto_def", "Go to definition", "Ir a la definición" },
+    { "hover", "Info", "Información" },
+    { "complete", "Suggest", "Sugerir" },
+    { "undo", "Undo", "Deshacer" },
+    { "redo", "Redo", "Rehacer" },
+    { "cut", "Cut", "Cortar" },
+    { "copy", "Copy", "Copiar" },
+    { "paste", "Paste", "Pegar" },
+    { "confirm_delete", "Delete? Press Y to confirm", "¿Eliminar? Pulsa Y para confirmar" },
+    { "enter_name", "Name:", "Nombre:" },
+    { "enter_find", "Find:", "Buscar:" },
+    { "enter_replace", "Replace with:", "Reemplazar por:" },
+    { "enter_folder_find", "Find in folder:", "Buscar en carpeta:" },
+    { "lsp_starting", "Language server: starting", "Servidor de lenguaje: iniciando" },
+    { "lsp_ready", "Language server: ready", "Servidor de lenguaje: listo" },
+    { "lsp_off", "Language server: off", "Servidor de lenguaje: apagado" },
+    { "debugger_ready", "Debugger: ready", "Depurador: listo" },
+    { "debugger_error", "Debugger: failed to start", "Depurador: no se pudo iniciar" },
+    { "no_debugger", "No debugger found (lldb-dap)", "No se encontró el depurador (lldb-dap)" },
+    { "eval_prompt", "Expression:", "Expresión:" },
+    { "project", "Project", "Proyecto" },
+    { "line", "Line", "Línea" },
+    { "col", "Col", "Col" },
+    { "errors", "errors", "errores" },
+    { "warnings", "warnings", "avisos" },
+    { "running_cmd", "Running", "Ejecutando" },
+    { "done", "Done", "Terminado" },
+    { "failed", "Failed", "Falló" },
+    { "chosen", "selected", "seleccionado" },
+    { (const char *)0, "", "" }
+};
+
+static const char *tr(const Config *c, const char *key) {
+    int es = c != (const Config *)0 && c->lang[0] == 'e' && c->lang[1] == 's';
+    for (int i = 0; FLEAM_TR[i].key != (const char *)0; i++) {
+        if (!strcmp(FLEAM_TR[i].key, key)) return es ? FLEAM_TR[i].es : FLEAM_TR[i].en;
+    }
+    return key;
+}
+
+/* ------------------------------------------------------------------ */
+/* keymap                                                              */
+/* ------------------------------------------------------------------ */
+typedef struct KeyBind {
+    const char *action;
+    const char *key;
+    int ctrl;
+    int shift;
+    int alt;
+} KeyBind;
+
+/* Ctrl is ⌘ on macOS: matching is done on the "primary modifier" flag. */
+static const KeyBind FLEAM_KEYS[] = {
+    { "save", "S", 1, 0, 0 },
+    { "close_tab", "W", 1, 0, 0 },
+    { "new_file", "N", 1, 0, 0 },
+    { "rename", "F2", 0, 0, 0 },
+    { "find", "F", 1, 0, 0 },
+    { "replace", "H", 1, 0, 0 },
+    { "find_folder", "F", 1, 1, 0 },
+    { "find_next", "F3", 0, 0, 0 },
+    { "find_prev", "F3", 0, 1, 0 },
+    { "check", "F7", 0, 0, 0 },
+    { "test", "F8", 0, 0, 0 },
+    { "run", "F5", 0, 0, 0 },
+    { "debug_toggle", "F6", 0, 0, 0 },
+    { "breakpoint_toggle", "F9", 0, 0, 0 },
+    { "step_over", "F10", 0, 0, 0 },
+    { "step_into", "F11", 0, 0, 0 },
+    { "step_out", "F11", 0, 1, 0 },
+    { "stop", "F5", 0, 1, 0 },
+    { "undo", "Z", 1, 0, 0 },
+    { "redo", "Y", 1, 0, 0 },
+    { "cut", "X", 1, 0, 0 },
+    { "copy", "C", 1, 0, 0 },
+    { "paste", "V", 1, 0, 0 },
+    { "hover", "F1", 0, 0, 0 },
+    { "goto_def", "F12", 0, 0, 0 },
+    { "back", "LEFT", 0, 0, 1 },
+    { "complete", "SPACE", 1, 0, 0 },
+    { "accept_complete", "TAB", 0, 0, 0 },
+    { "quit", "Q", 1, 0, 0 },
+    { "open_folder", "O", 1, 0, 0 },
+    { "shortcuts", "F1", 0, 1, 0 },
+    { "select_all", "A", 1, 0, 0 },
+    { (const char *)0, "", 0, 0, 0 }
+};
+
+/* Looks up the action for a key symbol (SDL keycode name: "F5", "S", ...). */
+static const char *keymap_action(const char *key, int ctrl, int shift, int alt) {
+    for (int i = 0; FLEAM_KEYS[i].action != (const char *)0; i++) {
+        if (!strcmp(FLEAM_KEYS[i].key, key) && FLEAM_KEYS[i].ctrl == ctrl && FLEAM_KEYS[i].shift == shift && FLEAM_KEYS[i].alt == alt) return FLEAM_KEYS[i].action;
+    }
+    return (const char *)0;
+}
+
+/* ------------------------------------------------------------------ */
+/* short markdown-ish renderer for README-style docs (not needed)      */
+/* ------------------------------------------------------------------ */
+#endif
