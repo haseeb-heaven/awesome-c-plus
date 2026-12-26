@@ -1,0 +1,423 @@
+/*
+ * cshell-parser — POSIX shell lexer.
+ *
+ * The lexer emits WORD tokens whose raw text still carries quotes, escapes and
+ * expansions (the word parser in cshell_ast.hp turns them into parts), and OP
+ * / NEWLINE / IONUM tokens. Here-documents are consumed by the lexer when the
+ * newline that ends the command line is reached and stored in a table in order
+ * of `<<` appearance; the parser attaches them to the matching redirect.
+ */
+#ifndef CSHELL_LEXER_HP
+#define CSHELL_LEXER_HP
+
+typedef enum { TK_EOF = 0, TK_WORD, TK_OP, TK_NEWLINE, TK_IONUM } TokType;
+
+typedef struct { TokType type; Slice raw; int line, col; } Token;
+typedef struct { Token *v; int n, cap; } TokVec;
+
+/* one pending/complete here-document, in `<<` appearance order */
+typedef struct {
+    Slice raw;      /* delimiter exactly as written (quotes included) */
+    Slice delim;    /* de-quoted delimiter */
+    Slice body;     /* body bytes, without the delimiter line */
+    int quoted;     /* delimiter had quotes/escapes: body is not expanded */
+    int strip;      /* <<- : leading tabs stripped from body and delimiter lines */
+    int line, col;
+} HereDoc;
+
+typedef struct {
+    const char *src;
+    int len;
+    int pos;
+    int line;
+    int col;
+    TokVec *tv;
+    HereDoc *hd;
+    int nhd;
+    int caphd;
+    int first_pending;
+    int hd_wait; /* 0 none, 1 `<<-', 2 `<<' */
+    int in_dq;   /* depth of double-quoted strings being scanned */
+} Lexer;
+
+static char lx_peek(Lexer *lx, int k) {
+    if (lx->pos + k >= lx->len) return '\0';
+    return lx->src[lx->pos + k];
+}
+
+static void lx_adv(Lexer *lx, int n) {
+    for (int i = 0; i < n && lx->pos < lx->len; i++) {
+        char c = lx->src[lx->pos];
+        if (c == '\n') { lx->line++; lx->col = 1; }
+        else lx->col++;
+        lx->pos++;
+    }
+}
+
+static void tv_push(TokVec *tv, TokType type, Slice raw, int line, int col) {
+    if (tv->n == tv->cap) {
+        int nc = tv->cap ? tv->cap * 2 : 256;
+        Token *nv = (Token *)arena_alloc(sizeof(Token) * (size_t)nc);
+        if (tv->n) memcpy(nv, tv->v, sizeof(Token) * (size_t)tv->n);
+        tv->v = nv;
+        tv->cap = nc;
+    }
+    Token *t = &tv->v[tv->n++];
+    t->type = type;
+    t->raw = raw;
+    t->line = line;
+    t->col = col;
+}
+
+static void lex_push_op(Lexer *lx, Slice raw, int line, int col) {
+    tv_push(lx->tv, TK_OP, raw, line, col);
+}
+
+static void lex_push_word(Lexer *lx, Slice raw, int line, int col) {
+    tv_push(lx->tv, TK_WORD, raw, line, col);
+    if (lx->hd_wait) {
+        if (lx->nhd == lx->caphd) {
+            int nc = lx->caphd ? lx->caphd * 2 : 8;
+            HereDoc *nv = (HereDoc *)arena_alloc(sizeof(HereDoc) * (size_t)nc);
+            if (lx->nhd) memcpy(nv, lx->hd, sizeof(HereDoc) * (size_t)lx->nhd);
+            lx->hd = nv;
+            lx->caphd = nc;
+        }
+        HereDoc *h = &lx->hd[lx->nhd++];
+        char *out = (char *)arena_alloc((size_t)raw.len + 2);
+        int outn = 0, quoted = 0;
+        {
+            int i = 0, k = 0;
+            while (i < raw.len) {
+                char c = raw.p[i];
+                if (c == '\\') {
+                    quoted = 1;
+                    if (i + 1 < raw.len) { out[k++] = raw.p[i + 1]; i += 2; } else i++;
+                } else if (c == '\'') {
+                    quoted = 1;
+                    i++;
+                    while (i < raw.len && raw.p[i] != '\'') out[k++] = raw.p[i++];
+                    if (i < raw.len) i++;
+                } else if (c == '"') {
+                    quoted = 1;
+                    i++;
+                    while (i < raw.len && raw.p[i] != '"') {
+                        if (raw.p[i] == '\\' && i + 1 < raw.len &&
+                            (raw.p[i + 1] == '"' || raw.p[i + 1] == '\\' || raw.p[i + 1] == '$' || raw.p[i + 1] == '`')) {
+                            out[k++] = raw.p[i + 1];
+                            i += 2;
+                        } else out[k++] = raw.p[i++];
+                    }
+                    if (i < raw.len) i++;
+                } else if (c == '$' && i + 1 < raw.len && raw.p[i + 1] == '\'') {
+                    quoted = 1;
+                    i += 2;
+                    while (i < raw.len && raw.p[i] != '\'') {
+                        if (raw.p[i] == '\\' && i + 1 < raw.len) {
+                            char e = raw.p[i + 1];
+                            if (e == 'n') { out[k++] = '\n'; i += 2; }
+                            else if (e == 't') { out[k++] = '\t'; i += 2; }
+                            else if (e == 'r') { out[k++] = '\r'; i += 2; }
+                            else { out[k++] = e; i += 2; }
+                        } else out[k++] = raw.p[i++];
+                    }
+                    if (i < raw.len) i++;
+                } else {
+                    out[k++] = raw.p[i++];
+                }
+            }
+            outn = k;
+            out[k] = '\0';
+        }
+        h->raw = raw;
+        h->delim = slice(out, outn);
+        h->body = slice("", 0);
+        h->quoted = quoted;
+        h->strip = (lx->hd_wait == 1) ? 1 : 0;
+        h->line = line;
+        h->col = col;
+        lx->hd_wait = 0;
+    }
+}
+
+/* forward declarations for the validating scanners */
+static void scan_dollar(Lexer *lx);
+
+static void scan_squote(Lexer *lx) {
+    int l0 = lx->line, c0 = lx->col;
+    lx_adv(lx, 1);
+    while (lx->pos < lx->len && lx->src[lx->pos] != '\'') lx_adv(lx, 1);
+    if (lx->pos >= lx->len) syntax_die(l0, c0, "unterminated single-quoted string");
+    lx_adv(lx, 1);
+}
+
+static void scan_ansi(Lexer *lx) {
+    int l0 = lx->line, c0 = lx->col;
+    lx_adv(lx, 2);
+    while (lx->pos < lx->len) {
+        char c = lx->src[lx->pos];
+        if (c == '\\') { lx_adv(lx, lx->pos + 1 < lx->len ? 2 : 1); continue; }
+        if (c == '\'') { lx_adv(lx, 1); return; }
+        lx_adv(lx, 1);
+    }
+    syntax_die(l0, c0, "unterminated $'...' string");
+}
+
+static void scan_backquote(Lexer *lx) {
+    int l0 = lx->line, c0 = lx->col;
+    lx_adv(lx, 1);
+    while (lx->pos < lx->len) {
+        char c = lx->src[lx->pos];
+        if (c == '\\') { lx_adv(lx, lx->pos + 1 < lx->len ? 2 : 1); continue; }
+        if (c == '`') { lx_adv(lx, 1); return; }
+        lx_adv(lx, 1);
+    }
+    syntax_die(l0, c0, "unterminated backquote substitution");
+}
+
+static void scan_dquote(Lexer *lx) {
+    int l0 = lx->line, c0 = lx->col;
+    lx->in_dq++;
+    lx_adv(lx, 1);
+    while (lx->pos < lx->len) {
+        char c = lx->src[lx->pos];
+        if (c == '"') { lx_adv(lx, 1); lx->in_dq--; return; }
+        if (c == '\\') { lx_adv(lx, lx->pos + 1 < lx->len ? 2 : 1); continue; }
+        if (c == '$') { scan_dollar(lx); continue; }
+        if (c == '`') { scan_backquote(lx); continue; }
+        lx_adv(lx, 1);
+    }
+    lx->in_dq--;
+    syntax_die(l0, c0, "unterminated double-quoted string");
+}
+
+static void scan_cmdsub(Lexer *lx) {
+    int l0 = lx->line, c0 = lx->col;
+    int depth = 1;
+    lx_adv(lx, 2);
+    while (lx->pos < lx->len) {
+        char c = lx->src[lx->pos];
+        if (c == '\'') { scan_squote(lx); continue; }
+        if (c == '"') { scan_dquote(lx); continue; }
+        if (c == '\\') { lx_adv(lx, lx->pos + 1 < lx->len ? 2 : 1); continue; }
+        if (c == '`') { scan_backquote(lx); continue; }
+        if (c == '(') { depth++; lx_adv(lx, 1); continue; }
+        if (c == ')') {
+            depth--;
+            lx_adv(lx, 1);
+            if (depth == 0) return;
+            continue;
+        }
+        if (c == '$') { scan_dollar(lx); continue; }
+        if (c == '#') {
+            char prev = (lx->pos > 0) ? lx->src[lx->pos - 1] : ' ';
+            if (prev == ' ' || prev == '\t' || prev == '\n' || prev == '(' || prev == ';' || prev == '|' || prev == '&') {
+                while (lx->pos < lx->len && lx->src[lx->pos] != '\n') lx_adv(lx, 1);
+                continue;
+            }
+        }
+        lx_adv(lx, 1);
+    }
+    syntax_die(l0, c0, "unterminated command substitution");
+}
+
+static void scan_arith(Lexer *lx) {
+    int l0 = lx->line, c0 = lx->col;
+    int depth = 0;
+    lx_adv(lx, 3);
+    while (lx->pos < lx->len) {
+        char c = lx->src[lx->pos];
+        if (c == '(') { depth++; lx_adv(lx, 1); continue; }
+        if (c == ')') {
+            if (depth > 0) { depth--; lx_adv(lx, 1); continue; }
+            if (lx_peek(lx, 1) == ')') { lx_adv(lx, 2); return; }
+            lx_adv(lx, 1);
+            continue;
+        }
+        if (c == '\'') { scan_squote(lx); continue; }
+        if (c == '"') { scan_dquote(lx); continue; }
+        if (c == '`') { scan_backquote(lx); continue; }
+        if (c == '\\') { lx_adv(lx, lx->pos + 1 < lx->len ? 2 : 1); continue; }
+        if (c == '$') { scan_dollar(lx); continue; }
+        lx_adv(lx, 1);
+    }
+    syntax_die(l0, c0, "unterminated arithmetic expansion");
+}
+
+static void scan_brace(Lexer *lx) {
+    int l0 = lx->line, c0 = lx->col;
+    int depth = 1;
+    lx_adv(lx, 2);
+    while (lx->pos < lx->len) {
+        char c = lx->src[lx->pos];
+        if (c == '}') {
+            depth--;
+            lx_adv(lx, 1);
+            if (depth == 0) return;
+            continue;
+        }
+        if (c == '\'') { scan_squote(lx); continue; }
+        if (c == '"') { scan_dquote(lx); continue; }
+        if (c == '`') { scan_backquote(lx); continue; }
+        if (c == '\\') { lx_adv(lx, lx->pos + 1 < lx->len ? 2 : 1); continue; }
+        if (c == '$') {
+            char n = lx_peek(lx, 1);
+            if (n == '{' || n == '(' || n == '\'' || n == '"') { scan_dollar(lx); continue; }
+            lx_adv(lx, 1);
+            continue;
+        }
+        lx_adv(lx, 1);
+    }
+    syntax_die(l0, c0, "unterminated parameter expansion (missing `}')");
+}
+
+static int lex_is_name_start(unsigned char c) { return isalpha(c) || c == '_'; }
+static int lex_is_name_cont(unsigned char c) { return isalnum(c) || c == '_'; }
+
+static void scan_dollar(Lexer *lx) {
+    char n = lx_peek(lx, 1);
+    if (n == '(') {
+        if (lx_peek(lx, 2) == '(') scan_arith(lx);
+        else scan_cmdsub(lx);
+        return;
+    }
+    if (n == '{') { scan_brace(lx); return; }
+    if (n == '\'' && lx->in_dq == 0) { scan_ansi(lx); return; }
+    if (n == '"' && lx->in_dq == 0) { lx_adv(lx, 1); scan_dquote(lx); return; }
+    unsigned char u = (unsigned char)n;
+    if (lex_is_name_start(u)) {
+        lx_adv(lx, 2);
+        while (lx->pos < lx->len && lex_is_name_cont((unsigned char)lx->src[lx->pos])) lx_adv(lx, 1);
+        return;
+    }
+    if (isdigit(u) || n == '@' || n == '*' || n == '#' || n == '?' || n == '-' || n == '$' || n == '!') {
+        lx_adv(lx, 2);
+        return;
+    }
+    lx_adv(lx, 1); /* lone `$' is a literal */
+}
+
+static int is_word_break(char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' ||
+           c == '|' || c == '&' || c == ';' || c == '<' || c == '>' || c == '(' || c == ')';
+}
+
+static void scan_word(Lexer *lx) {
+    while (lx->pos < lx->len) {
+        char c = lx->src[lx->pos];
+        if (is_word_break(c)) break;
+        if (c == '\'') { scan_squote(lx); continue; }
+        if (c == '"') { scan_dquote(lx); continue; }
+        if (c == '\\') {
+            if (lx->pos + 1 < lx->len) {
+                if (lx->src[lx->pos + 1] == '\n') { lx_adv(lx, 2); continue; }
+                lx_adv(lx, 2);
+            } else {
+                lx_adv(lx, 1);
+            }
+            continue;
+        }
+        if (c == '$') { scan_dollar(lx); continue; }
+        if (c == '`') { scan_backquote(lx); continue; }
+        lx_adv(lx, 1);
+    }
+}
+
+static const char *const LEX_OPS[] = {
+    "<<-", "<<<", "&>>", ";;&", "<<", "<>", "<&", ">>", ">&", ">|", "&>",
+    "&&", "||", "|&", ";;", ";&", "|", "&", ";", "<", ">", "(", ")", nullptr
+};
+
+static int match_operator(const char *p, int rem) {
+    for (int i = 0; LEX_OPS[i] != nullptr; i++) {
+        int n = (int)strlen(LEX_OPS[i]);
+        if (n <= rem && memcmp(p, LEX_OPS[i], (size_t)n) == 0) return n;
+    }
+    return 0;
+}
+
+/* read pending here-document bodies; called right after a NEWLINE was emitted */
+static void lex_heredocs(Lexer *lx) {
+    for (int i = lx->first_pending; i < lx->nhd; i++) {
+        HereDoc *h = &lx->hd[i];
+        int body_start = lx->pos;
+        int body_end = lx->pos;
+        int found = 0;
+        while (lx->pos <= lx->len) {
+            int ls = lx->pos;
+            int le = ls;
+            while (le < lx->len && lx->src[le] != '\n') le++;
+            int cmp = ls;
+            if (h->strip) {
+                while (cmp < le && lx->src[cmp] == '\t') cmp++;
+            }
+            int len = le - cmp;
+            if (len == h->delim.len && (len == 0 || memcmp(lx->src + cmp, h->delim.p, (size_t)len) == 0)) {
+                h->body = slice(lx->src + body_start, body_end - body_start);
+                found = 1;
+                if (le < lx->len) lx_adv(lx, le + 1 - lx->pos);
+                else lx_adv(lx, le - lx->pos);
+                break;
+            }
+            if (le >= lx->len) break;
+            body_end = le + 1;
+            lx_adv(lx, le + 1 - lx->pos);
+        }
+        if (!found) syntax_die(h->line, h->col, "unterminated here-document (wanted `%.*s')", h->delim.len, h->delim.p);
+    }
+    lx->first_pending = lx->nhd;
+}
+
+static void lex_run(Lexer *lx) {
+    while (1) {
+        while (lx->pos < lx->len) {
+            char c = lx->src[lx->pos];
+            if (c == ' ' || c == '\t' || c == '\r') { lx_adv(lx, 1); continue; }
+            break;
+        }
+        int l0 = lx->line, c0 = lx->col;
+        if (lx->pos >= lx->len) {
+            tv_push(lx->tv, TK_EOF, slice("", 0), l0, c0);
+            return;
+        }
+        char c = lx->src[lx->pos];
+        if (c == '\n') {
+            lx_adv(lx, 1);
+            tv_push(lx->tv, TK_NEWLINE, slice("\n", 1), l0, c0);
+            if (lx->first_pending < lx->nhd) lex_heredocs(lx);
+            continue;
+        }
+        if (c == '#') {
+            while (lx->pos < lx->len && lx->src[lx->pos] != '\n') lx_adv(lx, 1);
+            continue;
+        }
+        /* a backslash-newline is a line continuation, not the start of a word */
+        if (c == '\\' && lx_peek(lx, 1) == '\n') {
+            lx_adv(lx, 2);
+            continue;
+        }
+        if (c >= '0' && c <= '9') {
+            int j = lx->pos;
+            while (j < lx->len && lx->src[j] >= '0' && lx->src[j] <= '9') j++;
+            if (j < lx->len && (lx->src[j] == '<' || lx->src[j] == '>')) {
+                tv_push(lx->tv, TK_IONUM, slice(lx->src + lx->pos, j - lx->pos), l0, c0);
+                lx_adv(lx, j - lx->pos);
+                continue;
+            }
+        }
+        int oplen = match_operator(lx->src + lx->pos, lx->len - lx->pos);
+        if (oplen > 0) {
+            Slice op = slice(lx->src + lx->pos, oplen);
+            lex_push_op(lx, op, l0, c0);
+            if (oplen == 2 && op.p[0] == '<' && op.p[1] == '<') lx->hd_wait = 2;
+            if (oplen == 3 && op.p[0] == '<' && op.p[1] == '<' && op.p[2] == '-') lx->hd_wait = 1;
+            lx_adv(lx, oplen);
+            continue;
+        }
+        int p0 = lx->pos;
+        scan_word(lx);
+        lex_push_word(lx, slice(lx->src + p0, lx->pos - p0), l0, c0);
+    }
+}
+
+#endif

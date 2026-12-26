@@ -105,7 +105,7 @@ accept `--selftest` to run headless.
 
 ## Projects
 
-43 projects — 36 under `apps/` and 7 under `games/` — all ✅ shipped, each with a
+45 projects — 38 under `apps/` and 7 under `games/` — all ✅ shipped, each with a
 release build, tests and screenshots (the four newest games ship tests through the
 WASM smoke suite in `tests/wasm/`).
 
@@ -115,6 +115,8 @@ WASM smoke suite in `tests/wasm/`).
 | apps | **[ccplus](apps/ccplus/README.md)** | C11/C17 compiler frontend in Modern C+: preprocessor, lexer, parser, type checker, diagnostics, JSON/IR/C emitters | Frontend throughput vs `clang -fsyntax-only` | ✅ shipped |
 | apps | **[cflex](apps/cflex/README.md)** | Lex/flex-style lexer generator: regex → NFA → DFA → minimized DFA → C+ lexer | DFA generation time and generated lexer throughput vs flex 2.6.4 | ✅ shipped |
 | apps | **[cbison](apps/cbison/README.md)** | Yacc/bison-style LALR(1) parser generator: grammar → LALR tables → C+ parser | Table generation vs GNU Bison 2.3; JSON parse throughput vs CPython | ✅ shipped |
+| apps | **[cshell-parser](apps/cshell-parser/README.md)** | POSIX shell lexer, parser, AST and pretty-printer | Parse throughput vs `dash -n` / `bash -n` | ✅ shipped |
+| apps | **[csql-parser](apps/csql-parser/README.md)** | SQL lexer, parser, AST and pretty-printer (SQLite / DuckDB / PostgreSQL core) | Parse throughput vs SQLite prepare | ✅ shipped |
 | apps | **[cplusdb](apps/cplusdb/README.md)** | Single-file Git-style branching database with branch / diff / merge / restore | Branch, diff, merge and restore latency (vs `git` CLI) | ✅ shipped |
 | apps | **[csqlite](apps/csqlite/README.md)** | Embedded single-file relational SQL database: pager + rollback journal, B+tree, SQL DDL/DML, transactions, prepared-statement C API, CLI & REPL | Bulk insert, indexed lookup and update throughput vs Python `sqlite3` in-process | ✅ shipped |
 | apps | **[cleveldb](apps/cleveldb/README.md)** | Embedded LSM-tree ordered key-value database (WAL, skip-list memtable, Bloom-filtered SSTables, leveled compaction, snapshots, iterators) | Read/write throughput and disk footprint vs SQLite 3 | ✅ shipped |
@@ -254,6 +256,15 @@ One horizontal reel per group — each cell links to the project README. The row
 </tr>
 </table>
 
+**apps (shell and SQL parsers)**
+
+<table>
+<tr>
+<td align="center" valign="top"><a href="apps/cshell-parser/README.md"><img src="docs/screenshots/cshell-parser/session.png" width="420" alt="cshell-parser pretty-printing a loop, printing tokens, stats and a line:col syntax error"></a><br><b>cshell-parser</b><br><sub>POSIX shell lexer, parser, AST and pretty-printer</sub></td>
+<td align="center" valign="top"><a href="apps/csql-parser/README.md"><img src="docs/screenshots/csql-parser/session.png" width="420" alt="csql-parser pretty-printing a joined grouped query, tokenizing SQL, printing stats and a syntax error"></a><br><b>csql-parser</b><br><sub>SQL lexer, parser, AST and pretty-printer</sub></td>
+</tr>
+</table>
+
 **apps (CLI ports — Modern C+ vs Blood)**
 
 <table>
@@ -356,6 +367,8 @@ baseline details.
 | **ccplus** | C11/C17 frontend: **17,345 lines/s** and **132,061 tokens/s** over 9,341 lines; the generated 8,017-line file checks in 433.07 ms; 21-case `--selftest` passes | `clang -fsyntax-only` 390.4 ms on the 8,017-line file (**1.11x slower**); small-file total is dominated by clang's startup and SDK headers | [results](benchmarks/ccplus/results.md) |
 | **cflex** | 160-rule spec → 3,066 NFA → 787 minimized DFA states (24 classes, 85,992 B tables) in **191.64 ms**; generated lexer tokenizes 6.4 MB at **26.6 MB/s** (1,138,412 tokens) | flex 2.6.4: 30.09 ms to generate (**6.4x slower**); flex+clang lexer 99.4 MB/s (**3.73x slower**); same token count; 116,088 B vs 52,744 B | [results](benchmarks/cflex/results.md) |
 | **cbison** | 189-rule grammar → **318 LALR(1) states in 11.34 ms**; JSON validator **26.84 ms** for 2.10 MB (**78.2 MB/s**), 51,720 B binary | GNU Bison 2.3 24.96 ms (**2.2x faster**); CPython `json.loads` 87.39 ms (**3.3x faster**) | [results](benchmarks/cbison/results.md) |
+| **cshell-parser** | In-process lex + parse + AST over a 320 KiB POSIX shell corpus (12,762 lines): **133.2 ms** (**2.3 MB/s**); cold `--check` 281.2 ms | `dash -n` 62.1 ms (**4.53x slower**); `bash -n` 34.6 ms (**8.14x slower**); both only syntax-check and build no AST | [results](benchmarks/cshell-parser/results.md) |
+| **csql-parser** | In-process lex + parse + AST over a 263 KiB SQL corpus (1,120 statements): **9.24 ms** (**27.8 MB/s**); cold `--check` 40.6 ms | SQLite 3.55 prepare (`EXPLAIN`) 146.74 ms in-process (**15.9x faster**); pretty-printed corpus returns identical SQLite results | [results](benchmarks/csql-parser/results.md) |
 | **cplusdb** | `set` **7.74 ms**, `commit` **17.42 ms**, 500-line `diff` **37.11 ms** (medians); 200 records staged in 1.66 s | `git add` one file 22.53 ms; 200 files with git 4.76 s (**2.9x slower** than cplusdb) | [results](benchmarks/cplusdb/results.md) |
 | **csqlite** | 5,000 rows: bulk `INSERT` **11.27 ms**; 5,000 rowid lookups **13.41 ms**; 5,000 indexed updates **16.95 ms**; autocommit (fsync per row) **97.04 ms** | Python `sqlite3` in-process: 13.56 / 41.47 / 9.99 / 89.25 ms; csqlite 1.25x geometric mean (faster on lookups and bulk insert, 8.67x slower on index range count) | [results](benchmarks/csqlite/results.md) |
 | **cleveldb** | In-process **305,174 writes/s** (29.1 MB/s), **81,881 random gets/s**, **1.9M entries/s** scan; 100k-key DB **116 B/key** on disk | SQLite 3: bulk load **1.99x slower**, random reads **2.05x slower**, scan **1.37x slower**; footprint **1.24x smaller** than SQLite | [results](benchmarks/cleveldb/results.md) |

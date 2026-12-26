@@ -1,0 +1,2002 @@
+/*
+ * csql-parser — SQL AST model and parser (recursive descent + precedence
+ * climbing for expressions).
+ *
+ * Node roles (kind: fields):
+ *   SCRIPT          v=statements
+ *   WITH            v=CTEs  a=body  flag=recursive
+ *   CTE             text=name  w=column names  a=query  flag=materialized (1 yes, 2 not)
+ *   SELECT          a=WITH  b=body  c=order by  d=limit  e=offset
+ *   SELECT_CORE     flag=distinct (0 no, 1 DISTINCT, 2 ALL)  v=results  u=from items
+ *                   a=where  b=group by (EXPRLIST)  c=having  d=window defs (EXPRLIST)  e=qualify
+ *   SETOP           text=UNION|INTERSECT|EXCEPT  flag=all  a=left  b=right
+ *   VALUES          v=ROW nodes              ROW  v=expressions
+ *   RESULT          a=expr  b=alias (IDENT or null)
+ *   ORDERBY         v=ORDERITEM              ORDERITEM  a=expr  flag=0/1 ASC/2 DESC  flag2=0/1 FIRST/2 LAST
+ *   TABLE           v=name parts  b=alias  w=column aliases
+ *   SUBQUERY_TABLE  a=query  b=alias  w=column aliases
+ *   FUNC_TABLE      a=function expr  b=alias  w=column aliases
+ *   TABLE_PAREN     a=table ref  b=alias  w=column aliases
+ *   JOIN            text=join type  a=left  b=right  c=on expr  w=using columns
+ *   WINDOWDEF       text=name  a=WINDOW
+ *   NULL / BOOL(flag) / NUMBER / STRING / BLOB / PARAM / KEYWORD (text)
+ *   IDENT           text=name  flag=quoted
+ *   COLUMN          v=IDENT parts              STAR  v=IDENT prefix parts (may be empty)
+ *   UNARY           text=op  a=operand          BINARY  text=op  a=left  b=right
+ *   IS              a=expr  flag=not  flag2=0 NULL/1 TRUE/2 FALSE/3 DISTINCT FROM/4 UNKNOWN  b=expr
+ *   BETWEEN         a=expr  b=low  c=high  flag=negated  flag2=symmetric
+ *   IN              a=expr  b=TUPLE|SUBQUERY|EXPRLIST  flag=negated
+ *   LIKE            text=LIKE|ILIKE|GLOB|REGEXP|MATCH  a=expr  b=pattern  c=escape  flag=negated
+ *   EXISTS          a=subquery  flag=not            SUBQUERY  a=query
+ *   CASE            a=operand(or null)  v=WHEN  b=else      WHEN  a=cond  b=result
+ *   CAST            text=CAST|TRY_CAST  a=expr  b=TYPE      COLLATE  a=expr  text=collation
+ *   FUNC            v=name parts  w=args  flag=distinct  flag2=star(arg *)  a=filter  b=over(WINDOW)
+ *                   c=arg ORDER BY  d=WITHIN GROUP ORDER BY
+ *   NAMEDARG        text=name  a=expr
+ *   WINDOW          text=base name  a=partition(EXPRLIST)  b=order by  c=frame
+ *   FRAME           text=unit  flag=between  a=start  b=end  flag2=exclude(0 none,1 CURRENT ROW,2 GROUP,3 TIES,4 NO OTHERS)
+ *   FRAME_BOUND     text=kind  a=offset expr
+ *   TUPLE           v=exprs                  EXPRLIST  v=exprs
+ *   LAMBDA          v=params  a=body         EXTRACT  text=field  a=expr
+ *   INSERT          a=WITH  b=table  w=columns  c=source  d=ONCONFLICT  e=returning(EXPRLIST)
+ *                   text=OR action  flag=default values
+ *   ONCONFLICT      w=target columns  a=target where  v=SETITEMs  b=update where  flag=1 update
+ *   SETITEM         a=target (IDENT|COLUMN|EXPRLIST)  b=expr
+ *   UPDATE          a=WITH  b=table  v=SETITEMs  c=from(EXPRLIST)  d=where  e=returning  text=OR action
+ *   DELETE          a=WITH  b=table  c=using(EXPRLIST)  d=where  e=returning  text=OR action
+ *   CREATE_TABLE    a=name  v=COLDEF/TABLECONSTRAINT  b=AS select  flag=temp  flag2=if not exists  flag3=unlogged
+ *   COLDEF          a=name  b=TYPE  v=CONSTRAINTs
+ *   TABLECONSTRAINT text=kind  a=name(or null)  w=columns  b=check expr  c=REFERENCES
+ *   CONSTRAINT      text=kind  op=constraint name  a=expr|REFERENCES|IDENT  flag=stored(generated)
+ *   REFERENCES      a=table  w=columns  text=ON DELETE action  op=ON UPDATE action
+ *   TYPE            text=base name (uppercase)  v=args  w=field COLDEFs  flag=array dims
+ *   CREATE_VIEW     a=name  w=columns  b=query  flag=temp  flag2=or replace  flag3=materialized  flag4=if not exists
+ *   CREATE_INDEX    a=name  b=table  v=ORDERITEMs  c=where  flag=unique  flag2=if not exists
+ *   DROP            text=object kind  v=names  flag=if exists  flag2=cascade
+ *   ALTER_TABLE     a=name  v=ACTIONs
+ *   ACTION          text=kind  a=name|COLDEF  b=extra ident/type/expr  flag=if exists
+ *   CREATE_SCHEMA   a=name  flag=if not exists       CREATE_SEQUENCE  a=name  flag=if not exists
+ *   PRAGMA          a=name  b=value expr             EXPLAIN  a=stmt  flag=analyze  flag2=query plan
+ *   TRANSACTION     text=BEGIN|COMMIT|ROLLBACK|END|SAVEPOINT|RELEASE  a=name
+ *   ATTACH          a=expr  b=name                   DETACH  a=name       TRUNCATE  a=table
+ */
+#ifndef CSQL_AST_HP
+#define CSQL_AST_HP
+
+typedef enum {
+    Q_SCRIPT = 1, Q_WITH, Q_CTE, Q_SELECT, Q_SELECT_CORE, Q_SETOP, Q_VALUES, Q_ROW,
+    Q_RESULT, Q_ORDERBY, Q_ORDERITEM, Q_TABLE, Q_SUBQUERY_TABLE, Q_FUNC_TABLE,
+    Q_TABLE_PAREN, Q_JOIN, Q_WINDOWDEF,
+    Q_NULL, Q_BOOL, Q_NUMBER, Q_STRING, Q_BLOB, Q_PARAM, Q_KEYWORD, Q_IDENT, Q_COLUMN,
+    Q_STAR, Q_UNARY, Q_BINARY, Q_IS, Q_BETWEEN, Q_IN, Q_LIKE, Q_EXISTS, Q_SUBQUERY,
+    Q_CASE, Q_WHEN, Q_CAST, Q_COLLATE, Q_FUNC, Q_NAMEDARG, Q_WINDOW, Q_PARTITION,
+    Q_FRAME, Q_FRAME_BOUND, Q_TUPLE, Q_EXPRLIST, Q_LAMBDA, Q_EXTRACT,
+    Q_INSERT, Q_ONCONFLICT, Q_SETITEM, Q_UPDATE, Q_DELETE,
+    Q_CREATE_TABLE, Q_COLDEF, Q_TABLECONSTRAINT, Q_CONSTRAINT, Q_REFS, Q_TYPE,
+    Q_CREATE_VIEW, Q_CREATE_INDEX, Q_DROP, Q_ALTER_TABLE, Q_ACTION, Q_CREATE_SCHEMA,
+    Q_CREATE_SEQUENCE, Q_PRAGMA, Q_EXPLAIN, Q_TRANSACTION, Q_ATTACH, Q_DETACH, Q_TRUNCATE
+} SqlKind;
+
+typedef struct SNode SNode;
+
+struct SNode {
+    SqlKind kind;
+    int line, col;
+    Slice text;
+    Slice op;
+    int flag, flag2, flag3, flag4;
+    SNode *a, *b, *c, *d, *e;
+    SNode **v; int nv, capv;
+    SNode **w; int nw, capw;
+    SNode **u; int nu, capu;
+};
+
+static SNode *qn_new(SqlKind k, int line, int col) {
+    SNode *n = (SNode *)arena_alloc(sizeof(SNode));
+    memset(n, 0, sizeof(SNode));
+    n->kind = k;
+    n->line = line;
+    n->col = col;
+    return n;
+}
+static void qn_grow(SNode ***arr, int *n, int *cap) {
+    int nc = *cap ? *cap * 2 : 4;
+    SNode **na = (SNode **)arena_alloc(sizeof(SNode *) * (size_t)nc);
+    if (*n) memcpy(na, *arr, sizeof(SNode *) * (size_t)*n);
+    *arr = na;
+    *cap = nc;
+}
+static void qn_addv(SNode *n, SNode *c) {
+    if (n->nv == n->capv) qn_grow(&n->v, &n->nv, &n->capv);
+    n->v[n->nv++] = c;
+}
+static void qn_addw(SNode *n, SNode *c) {
+    if (n->nw == n->capw) qn_grow(&n->w, &n->nw, &n->capw);
+    n->w[n->nw++] = c;
+}
+static void qn_addu(SNode *n, SNode *c) {
+    if (n->nu == n->capu) qn_grow(&n->u, &n->nu, &n->capu);
+    n->u[n->nu++] = c;
+}
+
+static Slice sql_upper(const char *p, int n) {
+    char *q = (char *)arena_alloc((size_t)n + 1);
+    for (int i = 0; i < n; i++) q[i] = (char)toupper((unsigned char)p[i]);
+    q[n] = '\0';
+    return slice(q, n);
+}
+static Slice upper_copy_slice(Slice s) { return sql_upper(s.p, s.len); }
+
+/* ------------------------------------------------------------------ */
+/* parser state and token helpers                                      */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    SqlToken *t;
+    int n;
+    int i;
+} QParser;
+
+static SqlToken *qcur(QParser *p) { return &p->t[p->i]; }
+static SqlToken *qpeek(QParser *p, int k) {
+    int j = p->i + k;
+    if (j >= p->n) j = p->n - 1;
+    return &p->t[j];
+}
+static void qadv(QParser *p) { if (p->t[p->i].type != SQ_EOF) p->i++; }
+
+static int q_tok_kw(SqlToken *t, const char *kw) { return t->type == SQ_WORD && slice_ieq(t->text, kw); }
+static int at_kw(QParser *p, const char *kw) { return q_tok_kw(qcur(p), kw); }
+static int peek_kw(QParser *p, int k, const char *kw) { return q_tok_kw(qpeek(p, k), kw); }
+static int at_op(QParser *p, const char *op) { return qcur(p)->type == SQ_OP && slice_eq(qcur(p)->raw, op); }
+static int peek_op(QParser *p, int k, const char *op) { return qpeek(p, k)->type == SQ_OP && slice_eq(qpeek(p, k)->raw, op); }
+static int accept_kw(QParser *p, const char *kw) {
+    if (at_kw(p, kw)) { qadv(p); return 1; }
+    return 0;
+}
+static int accept_op(QParser *p, const char *op) {
+    if (at_op(p, op)) { qadv(p); return 1; }
+    return 0;
+}
+
+static void q_tok_desc(SqlToken *t, char *buf, int n) {
+    if (t->type == SQ_EOF) { snprintf(buf, (size_t)n, "end of input"); return; }
+    if (t->type == SQ_STRING) { snprintf(buf, (size_t)n, "string literal"); return; }
+    if (t->type == SQ_QIDENT) { snprintf(buf, (size_t)n, "quoted identifier"); return; }
+    snprintf(buf, (size_t)n, "`%.*s'", t->text.len, t->text.p);
+}
+static void q_unexpected(QParser *p, const char *want) {
+    SqlToken *t = qcur(p);
+    char d[128];
+    q_tok_desc(t, d, sizeof(d));
+    if (want && want[0]) syntax_die(t->line, t->col, "unexpected %s (expected %s)", d, want);
+    syntax_die(t->line, t->col, "unexpected %s", d);
+}
+static void expect_kw(QParser *p, const char *kw) {
+    if (accept_kw(p, kw)) return;
+    char want[64];
+    snprintf(want, sizeof(want), "`%s'", kw);
+    q_unexpected(p, want);
+}
+static void expect_op(QParser *p, const char *op) {
+    if (accept_op(p, op)) return;
+    char want[32];
+    snprintf(want, sizeof(want), "`%s'", op);
+    q_unexpected(p, want);
+}
+
+static int is_word_or_qident(SqlToken *t) { return t->type == SQ_WORD || t->type == SQ_QIDENT; }
+
+static SNode *parse_ident(QParser *p) {
+    SqlToken *t = qcur(p);
+    if (t->type == SQ_QIDENT) {
+        SNode *n = qn_new(Q_IDENT, t->line, t->col);
+        n->text = t->text;
+        n->flag = 1;
+        qadv(p);
+        return n;
+    }
+    if (t->type == SQ_WORD) {
+        SNode *n = qn_new(Q_IDENT, t->line, t->col);
+        n->text = t->text;
+        qadv(p);
+        return n;
+    }
+    q_unexpected(p, "an identifier");
+    return nullptr;
+}
+
+static const char *const Q_ALIAS_STOP[] = {
+    "FROM", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "WINDOW", "QUALIFY",
+    "UNION", "INTERSECT", "EXCEPT", "RETURNING", "ON", "USING", "JOIN", "INNER", "LEFT",
+    "RIGHT", "FULL", "CROSS", "NATURAL", "INTO", "SET", "VALUES", "AS", "THEN", "WHEN",
+    "ELSE", "END", "ASC", "DESC", "NULLS", "FETCH", "FOR", "DO", "CONFLICT", "BY", "AND",
+    "OR", "NOT", "IS", "IN", "LIKE", "BETWEEN", "SELECT", "WITH", "DEFAULT", "TO", nullptr
+};
+static int is_alias_stop(Slice w) {
+    for (int i = 0; Q_ALIAS_STOP[i] != nullptr; i++) if (slice_ieq(w, Q_ALIAS_STOP[i])) return 1;
+    return 0;
+}
+static int at_alias(QParser *p) {
+    SqlToken *t = qcur(p);
+    if (t->type == SQ_QIDENT) return 1;
+    if (t->type == SQ_WORD && !is_alias_stop(t->text)) return 1;
+    return 0;
+}
+/* optional `AS alias' or a bare alias word */
+static SNode *parse_optional_alias(QParser *p) {
+    if (accept_kw(p, "AS")) return parse_ident(p);
+    if (at_alias(p)) return parse_ident(p);
+    return nullptr;
+}
+static void parse_optional_column_aliases(QParser *p, SNode *owner) {
+    if (!at_op(p, "(")) return;
+    /* only treat as a column-alias list directly after the alias */
+    qadv(p);
+    while (!at_op(p, ")")) {
+        qn_addw(owner, parse_ident(p));
+        if (!accept_op(p, ",")) break;
+    }
+    expect_op(p, ")");
+}
+
+/* forward declarations */
+static SNode *parse_expr(QParser *p);
+static SNode *parse_expr_prec(QParser *p, int minprec);
+static SNode *parse_query(QParser *p);
+static SNode *parse_statement(QParser *p);
+static SNode *parse_type(QParser *p);
+static SNode *parse_query_after_with(QParser *p, SNode *with_node);
+static SNode *parse_insert(QParser *p, SNode *with_node);
+static SNode *parse_update(QParser *p, SNode *with_node);
+static SNode *parse_delete(QParser *p, SNode *with_node);
+
+/* ------------------------------------------------------------------ */
+/* expressions                                                         */
+/* ------------------------------------------------------------------ */
+
+static const char *const Q_EXPR_KEYWORDS[] = {
+    "CURRENT_DATE", "CURRENT_TIME", "CURRENT_TIMESTAMP", "CURRENT_USER",
+    "SESSION_USER", "CURRENT_CATALOG", "CURRENT_SCHEMA", "LOCALTIME",
+    "LOCALTIMESTAMP", nullptr
+};
+
+static int expr_op_prec(Slice op) {
+    if (slice_eq(op, "||")) return 8;
+    if (slice_eq(op, "+") || slice_eq(op, "-")) return 6;
+    if (slice_eq(op, "*") || slice_eq(op, "/") || slice_eq(op, "%")) return 7;
+    if (slice_eq(op, "|") || slice_eq(op, "&") || slice_eq(op, "<<") || slice_eq(op, ">>")) return 5;
+    if (slice_eq(op, "=") || slice_eq(op, "==") || slice_eq(op, "!=") || slice_eq(op, "<>") ||
+        slice_eq(op, "<") || slice_eq(op, "<=") || slice_eq(op, ">") || slice_eq(op, ">=")) return 4;
+    if (slice_eq(op, "->") || slice_eq(op, "->>")) return 5;
+    return -1;
+}
+
+static SNode *q_unary(const char *op, SNode *operand, int line, int col) {
+    SNode *n = qn_new(Q_UNARY, line, col);
+    n->text = slice_cstr(op);
+    n->a = operand;
+    return n;
+}
+
+static SNode *parse_orderby_items(QParser *p); /* list of ORDERITEM */
+
+static SNode *parse_windowspec(QParser *p); /* after '(' consumed; consumes ')' */
+
+static SNode *parse_case_expr(QParser *p) {
+    SqlToken *t = qcur(p);
+    qadv(p);
+    SNode *n = qn_new(Q_CASE, t->line, t->col);
+    if (!at_kw(p, "WHEN")) n->a = parse_expr(p);
+    while (accept_kw(p, "WHEN")) {
+        SqlToken *wt = qcur(p);
+        SNode *w = qn_new(Q_WHEN, wt->line, wt->col);
+        w->a = parse_expr(p);
+        expect_kw(p, "THEN");
+        w->b = parse_expr(p);
+        qn_addv(n, w);
+    }
+    if (n->nv == 0) syntax_die(t->line, t->col, "CASE expression needs at least one WHEN");
+    if (accept_kw(p, "ELSE")) n->b = parse_expr(p);
+    expect_kw(p, "END");
+    return n;
+}
+
+static SNode *parse_cast_expr(QParser *p, const char *name) {
+    SqlToken *t = qcur(p);
+    qadv(p);
+    expect_op(p, "(");
+    SNode *n = qn_new(Q_CAST, t->line, t->col);
+    n->text = slice_cstr(name);
+    n->a = parse_expr(p);
+    expect_kw(p, "AS");
+    n->b = parse_type(p);
+    expect_op(p, ")");
+    return n;
+}
+
+static SNode *parse_extract_expr(QParser *p) {
+    SqlToken *t = qcur(p);
+    qadv(p);
+    expect_op(p, "(");
+    SqlToken *f = qcur(p);
+    if (f->type != SQ_WORD && f->type != SQ_QIDENT && f->type != SQ_STRING) q_unexpected(p, "a field name");
+    SNode *n = qn_new(Q_EXTRACT, t->line, t->col);
+    n->text = sql_upper(f->text.p, f->text.len);
+    qadv(p);
+    expect_kw(p, "FROM");
+    n->a = parse_expr(p);
+    expect_op(p, ")");
+    return n;
+}
+
+static SNode *parse_func_call(QParser *p, SNode **name_parts, int nparts, int line, int col) {
+    SNode *fn = qn_new(Q_FUNC, line, col);
+    for (int i = 0; i < nparts; i++) qn_addv(fn, name_parts[i]);
+    expect_op(p, "(");
+    if (accept_kw(p, "DISTINCT")) fn->flag = 1;
+    else accept_kw(p, "ALL");
+    if (accept_op(p, "*")) {
+        fn->flag2 = 1;
+        expect_op(p, ")");
+    } else {
+        if (!at_op(p, ")")) {
+            while (1) {
+                if (qcur(p)->type == SQ_WORD && peek_op(p, 1, ":=")) {
+                    SNode *na = qn_new(Q_NAMEDARG, qcur(p)->line, qcur(p)->col);
+                    na->text = qcur(p)->text;
+                    qadv(p);
+                    qadv(p);
+                    na->a = parse_expr(p);
+                    qn_addw(fn, na);
+                } else {
+                    qn_addw(fn, parse_expr(p));
+                }
+                if (at_kw(p, "ORDER")) {
+                    qadv(p);
+                    expect_kw(p, "BY");
+                    fn->c = parse_orderby_items(p);
+                }
+                if (!accept_op(p, ",")) break;
+            }
+        }
+        expect_op(p, ")");
+    }
+    if (at_kw(p, "FILTER") && peek_op(p, 1, "(")) {
+        qadv(p);
+        expect_op(p, "(");
+        expect_kw(p, "WHERE");
+        fn->a = parse_expr(p);
+        expect_op(p, ")");
+    }
+    if (at_kw(p, "WITHIN")) {
+        qadv(p);
+        expect_kw(p, "GROUP");
+        expect_op(p, "(");
+        expect_kw(p, "ORDER");
+        expect_kw(p, "BY");
+        fn->d = parse_orderby_items(p);
+        expect_op(p, ")");
+    }
+    if (accept_kw(p, "OVER")) {
+        if (accept_op(p, "(")) {
+            fn->b = parse_windowspec(p);
+        } else {
+            SNode *w = qn_new(Q_WINDOW, qcur(p)->line, qcur(p)->col);
+            SNode *nm = parse_ident(p);
+            w->text = nm->text;
+            fn->b = w;
+        }
+    }
+    return fn;
+}
+
+static const char *const Q_RESERVED_EXPR[] = {
+    "FROM", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "UNION", "INTERSECT",
+    "EXCEPT", "JOIN", "ON", "USING", "INTO", "VALUES", "SET", "SELECT", "WITH", "AS", "AND",
+    "OR", "THEN", "WHEN", "ELSE", "END", "BY", "ASC", "DESC", "NULLS", "FETCH", "RETURNING",
+    "CONFLICT", "DO", "CREATE", "TABLE", "DROP", "ALTER", "INSERT", "UPDATE", "DELETE",
+    "DISTINCT", "QUALIFY", "WINDOW", nullptr
+};
+static int is_reserved_expr(Slice w) {
+    for (int i = 0; Q_RESERVED_EXPR[i] != nullptr; i++) if (slice_ieq(w, Q_RESERVED_EXPR[i])) return 1;
+    return 0;
+}
+
+static SNode *parse_primary(QParser *p) {
+    SqlToken *t = qcur(p);
+    if (t->type == SQ_NUMBER) {
+        SNode *n = qn_new(Q_NUMBER, t->line, t->col);
+        n->text = t->text;
+        qadv(p);
+        return n;
+    }
+    if (t->type == SQ_STRING) {
+        SNode *n = qn_new(Q_STRING, t->line, t->col);
+        n->text = t->text;
+        qadv(p);
+        return n;
+    }
+    if (t->type == SQ_PARAM) {
+        SNode *n = qn_new(Q_PARAM, t->line, t->col);
+        n->text = t->text;
+        qadv(p);
+        return n;
+    }
+    if (t->type == SQ_QIDENT) {
+        /* identifier chain possibly followed by '(' or '.*' */
+        SNode *parts[16];
+        int np = 0;
+        int l = t->line, c = t->col;
+        parts[np++] = parse_ident(p);
+        while (at_op(p, ".")) {
+            qadv(p);
+            if (accept_op(p, "*")) {
+                SNode *st = qn_new(Q_STAR, l, c);
+                for (int i = 0; i < np; i++) qn_addv(st, parts[i]);
+                return st;
+            }
+            if (np >= 16) syntax_die(l, c, "identifier chain too long");
+            parts[np++] = parse_ident(p);
+        }
+        if (np == 1 && at_op(p, "(")) return parse_func_call(p, parts, 1, l, c);
+        if (np == 1) return parts[0];
+        SNode *col = qn_new(Q_COLUMN, l, c);
+        for (int i = 0; i < np; i++) qn_addv(col, parts[i]);
+        return col;
+    }
+    if (t->type == SQ_OP) {
+        Slice op = t->raw;
+        if (slice_eq(op, "(")) {
+            qadv(p);
+            if (at_kw(p, "SELECT") || at_kw(p, "WITH") || at_kw(p, "VALUES")) {
+                SNode *q = parse_query(p);
+                expect_op(p, ")");
+                SNode *n = qn_new(Q_SUBQUERY, t->line, t->col);
+                n->a = q;
+                return n;
+            }
+            SNode *first = parse_expr(p);
+            if (accept_op(p, ",")) {
+                SNode *tup = qn_new(Q_TUPLE, t->line, t->col);
+                qn_addv(tup, first);
+                while (1) {
+                    qn_addv(tup, parse_expr(p));
+                    if (!accept_op(p, ",")) break;
+                }
+                expect_op(p, ")");
+                return tup;
+            }
+            expect_op(p, ")");
+            return first;
+        }
+        if (slice_eq(op, "*")) {
+            qadv(p);
+            return qn_new(Q_STAR, t->line, t->col);
+        }
+        if (slice_eq(op, "-") || slice_eq(op, "+") || slice_eq(op, "~")) {
+            Slice uop = op;
+            qadv(p);
+            SNode *operand = parse_expr_prec(p, 10);
+            SNode *n = qn_new(Q_UNARY, t->line, t->col);
+            n->text = uop;
+            n->a = operand;
+            return n;
+        }
+        q_unexpected(p, "an expression");
+    }
+    if (t->type == SQ_WORD) {
+        if (slice_ieq(t->text, "NULL")) {
+            qadv(p);
+            return qn_new(Q_NULL, t->line, t->col);
+        }
+        if (slice_ieq(t->text, "TRUE") || slice_ieq(t->text, "FALSE")) {
+            SNode *n = qn_new(Q_BOOL, t->line, t->col);
+            n->flag = slice_ieq(t->text, "TRUE") ? 1 : 0;
+            qadv(p);
+            return n;
+        }
+        if (slice_ieq(t->text, "CASE")) return parse_case_expr(p);
+        if (slice_ieq(t->text, "CAST")) return parse_cast_expr(p, "CAST");
+        if (slice_ieq(t->text, "TRY_CAST")) return parse_cast_expr(p, "TRY_CAST");
+        if (slice_ieq(t->text, "EXTRACT")) return parse_extract_expr(p);
+        if (slice_ieq(t->text, "EXISTS")) {
+            qadv(p);
+            expect_op(p, "(");
+            SNode *q = parse_query(p);
+            expect_op(p, ")");
+            SNode *n = qn_new(Q_EXISTS, t->line, t->col);
+            n->a = q;
+            return n;
+        }
+        for (int i = 0; Q_EXPR_KEYWORDS[i] != nullptr; i++) {
+            if (slice_ieq(t->text, Q_EXPR_KEYWORDS[i])) {
+                SNode *n = qn_new(Q_KEYWORD, t->line, t->col);
+                n->text = sql_upper(t->text.p, t->text.len);
+                qadv(p);
+                if (at_op(p, "(")) {
+                    /* CURRENT_TIMESTAMP(3) */
+                    qadv(p);
+                    SNode *arg = parse_expr(p);
+                    expect_op(p, ")");
+                    SNode *fn = qn_new(Q_FUNC, t->line, t->col);
+                    SNode *nm = qn_new(Q_IDENT, t->line, t->col);
+                    nm->text = n->text;
+                    qn_addv(fn, nm);
+                    qn_addw(fn, arg);
+                    return fn;
+                }
+                return n;
+            }
+        }
+        /* identifier or function call; reserved words are never bare identifiers */
+        if (is_reserved_expr(t->text) && !peek_op(p, 1, "(")) q_unexpected(p, "an expression");
+        SNode *parts[16];
+        int np = 0;
+        int l = t->line, c = t->col;
+        parts[np++] = parse_ident(p);
+        while (at_op(p, ".")) {
+            qadv(p);
+            if (accept_op(p, "*")) {
+                SNode *st = qn_new(Q_STAR, l, c);
+                for (int i = 0; i < np; i++) qn_addv(st, parts[i]);
+                return st;
+            }
+            if (np >= 16) syntax_die(l, c, "identifier chain too long");
+            parts[np++] = parse_ident(p);
+        }
+        if (at_op(p, "(")) return parse_func_call(p, parts, np, l, c);
+        if (np == 1) return parts[0];
+        SNode *col = qn_new(Q_COLUMN, l, c);
+        for (int i = 0; i < np; i++) qn_addv(col, parts[i]);
+        return col;
+    }
+    q_unexpected(p, "an expression");
+    return nullptr;
+}
+
+/* list of `expr [ASC|DESC] [NULLS FIRST|LAST]' items */
+static SNode *parse_orderby_items(QParser *p) {
+    SqlToken *t0 = qcur(p);
+    SNode *n = qn_new(Q_ORDERBY, t0->line, t0->col);
+    while (1) {
+        SqlToken *t = qcur(p);
+        SNode *it = qn_new(Q_ORDERITEM, t->line, t->col);
+        it->a = parse_expr(p);
+        if (accept_kw(p, "ASC")) it->flag = 1;
+        else if (accept_kw(p, "DESC")) it->flag = 2;
+        if (accept_kw(p, "NULLS")) {
+            if (accept_kw(p, "FIRST")) it->flag2 = 1;
+            else { expect_kw(p, "LAST"); it->flag2 = 2; }
+        }
+        qn_addv(n, it);
+        if (!accept_op(p, ",")) break;
+    }
+    return n;
+}
+
+static SNode *parse_frame_bound(QParser *p) {
+    SqlToken *t = qcur(p);
+    SNode *n = qn_new(Q_FRAME_BOUND, t->line, t->col);
+    if (accept_kw(p, "UNBOUNDED")) {
+        if (accept_kw(p, "PRECEDING")) n->text = slice_cstr("UNBOUNDED PRECEDING");
+        else { expect_kw(p, "FOLLOWING"); n->text = slice_cstr("UNBOUNDED FOLLOWING"); }
+        return n;
+    }
+    if (accept_kw(p, "CURRENT")) {
+        expect_kw(p, "ROW");
+        n->text = slice_cstr("CURRENT ROW");
+        return n;
+    }
+    n->a = parse_expr_prec(p, 5);
+    if (accept_kw(p, "PRECEDING")) n->text = slice_cstr("PRECEDING");
+    else { expect_kw(p, "FOLLOWING"); n->text = slice_cstr("FOLLOWING"); }
+    return n;
+}
+
+static SNode *parse_frame(QParser *p) {
+    SqlToken *t = qcur(p);
+    SNode *f = qn_new(Q_FRAME, t->line, t->col);
+    f->text = sql_upper(t->text.p, t->text.len);
+    qadv(p);
+    if (accept_kw(p, "BETWEEN")) {
+        f->flag = 1;
+        f->a = parse_frame_bound(p);
+        expect_kw(p, "AND");
+        f->b = parse_frame_bound(p);
+    } else {
+        f->a = parse_frame_bound(p);
+    }
+    if (accept_kw(p, "EXCLUDE")) {
+        if (accept_kw(p, "CURRENT")) { expect_kw(p, "ROW"); f->flag2 = 1; }
+        else if (accept_kw(p, "GROUP")) f->flag2 = 2;
+        else if (accept_kw(p, "TIES")) f->flag2 = 3;
+        else if (accept_kw(p, "NO")) { expect_kw(p, "OTHERS"); f->flag2 = 4; }
+        else q_unexpected(p, "CURRENT ROW, GROUP, TIES or NO OTHERS");
+    }
+    return f;
+}
+
+static SNode *parse_windowspec(QParser *p) {
+    SqlToken *t = qcur(p);
+    SNode *w = qn_new(Q_WINDOW, t->line, t->col);
+    if (qcur(p)->type == SQ_WORD && !at_kw(p, "PARTITION") && !at_kw(p, "ORDER") &&
+        !at_kw(p, "ROWS") && !at_kw(p, "RANGE") && !at_kw(p, "GROUPS")) {
+        SNode *base = parse_ident(p);
+        w->text = base->text;
+    } else if (qcur(p)->type == SQ_QIDENT) {
+        SNode *base = parse_ident(p);
+        w->text = base->text;
+    }
+    if (accept_kw(p, "PARTITION")) {
+        expect_kw(p, "BY");
+        SNode *pl = qn_new(Q_EXPRLIST, qcur(p)->line, qcur(p)->col);
+        while (1) {
+            qn_addv(pl, parse_expr(p));
+            if (!accept_op(p, ",")) break;
+        }
+        w->a = pl;
+    }
+    if (accept_kw(p, "ORDER")) {
+        expect_kw(p, "BY");
+        w->b = parse_orderby_items(p);
+    }
+    if (at_kw(p, "ROWS") || at_kw(p, "RANGE") || at_kw(p, "GROUPS")) w->c = parse_frame(p);
+    expect_op(p, ")");
+    return w;
+}
+
+/* parse `(a, b) [: ...]' or `(...' helper for IN lists */
+static SNode *parse_in_rhs(QParser *p) {
+    /* '(' already consumed */
+    if (at_kw(p, "SELECT") || at_kw(p, "WITH") || at_kw(p, "VALUES")) {
+        SNode *q = parse_query(p);
+        expect_op(p, ")");
+        SNode *sub = qn_new(Q_SUBQUERY, q->line, q->col);
+        sub->a = q;
+        return sub;
+    }
+    SNode *l = qn_new(Q_TUPLE, qcur(p)->line, qcur(p)->col);
+    if (accept_op(p, ")")) return l;
+    while (1) {
+        qn_addv(l, parse_expr(p));
+        if (!accept_op(p, ",")) break;
+    }
+    expect_op(p, ")");
+    return l;
+}
+
+static SNode *parse_expr_prec(QParser *p, int minprec) {
+    SNode *left;
+    if (minprec <= 3 && at_kw(p, "NOT")) {
+        SqlToken *t = qcur(p);
+        qadv(p);
+        SNode *operand = parse_expr_prec(p, 4);
+        left = q_unary("NOT", operand, t->line, t->col);
+    } else {
+        left = parse_primary(p);
+    }
+    while (1) {
+        SqlToken *t = qcur(p);
+        if (t->type == SQ_OP && slice_eq(t->raw, "::")) {
+            qadv(p);
+            SNode *ty = parse_type(p);
+            SNode *c = qn_new(Q_CAST, t->line, t->col);
+            c->text = slice_cstr("CAST");
+            c->a = left;
+            c->b = ty;
+            left = c;
+            continue;
+        }
+        if (t->type == SQ_WORD && slice_ieq(t->text, "COLLATE")) {
+            if (9 < minprec) break;
+            qadv(p);
+            SqlToken *ct = qcur(p);
+            if (ct->type != SQ_WORD && ct->type != SQ_QIDENT && ct->type != SQ_STRING) q_unexpected(p, "a collation name");
+            SNode *c = qn_new(Q_COLLATE, t->line, t->col);
+            c->text = ct->type == SQ_STRING ? ct->text : upper_copy_slice(ct->text);
+            c->a = left;
+            qadv(p);
+            left = c;
+            continue;
+        }
+        if (minprec <= 4) {
+            int neg = 0;
+            int saved = p->i;
+            if (at_kw(p, "NOT")) {
+                int nk = p->i + 1;
+                SqlToken *nt = &p->t[nk < p->n ? nk : p->n - 1];
+                if (q_tok_kw(nt, "IN") || q_tok_kw(nt, "BETWEEN") || q_tok_kw(nt, "LIKE") ||
+                    q_tok_kw(nt, "ILIKE") || q_tok_kw(nt, "GLOB") || q_tok_kw(nt, "REGEXP") || q_tok_kw(nt, "MATCH")) {
+                    neg = 1;
+                    qadv(p);
+                }
+            }
+            if (at_kw(p, "IN")) {
+                SqlToken *it = qcur(p);
+                qadv(p);
+                expect_op(p, "(");
+                SNode *in = qn_new(Q_IN, it->line, it->col);
+                in->a = left;
+                in->b = parse_in_rhs(p);
+                in->flag = neg;
+                left = in;
+                continue;
+            }
+            if (at_kw(p, "BETWEEN")) {
+                SqlToken *bt = qcur(p);
+                qadv(p);
+                SNode *bn = qn_new(Q_BETWEEN, bt->line, bt->col);
+                bn->a = left;
+                if (accept_kw(p, "SYMMETRIC")) bn->flag2 = 1;
+                bn->b = parse_expr_prec(p, 5);
+                expect_kw(p, "AND");
+                bn->c = parse_expr_prec(p, 5);
+                bn->flag = neg;
+                left = bn;
+                continue;
+            }
+            if (at_kw(p, "LIKE") || at_kw(p, "ILIKE") || at_kw(p, "GLOB") || at_kw(p, "REGEXP") || at_kw(p, "MATCH")) {
+                SqlToken *lt = qcur(p);
+                SNode *lk = qn_new(Q_LIKE, lt->line, lt->col);
+                lk->text = sql_upper(lt->text.p, lt->text.len);
+                qadv(p);
+                lk->a = left;
+                lk->b = parse_expr_prec(p, 5);
+                if (accept_kw(p, "ESCAPE")) lk->c = parse_expr_prec(p, 5);
+                lk->flag = neg;
+                left = lk;
+                continue;
+            }
+            if (neg) p->i = saved; /* NOT not followed by a supported operator */
+            if (at_kw(p, "IS")) {
+                SqlToken *ist = qcur(p);
+                qadv(p);
+                int not = accept_kw(p, "NOT");
+                SNode *is = qn_new(Q_IS, ist->line, ist->col);
+                is->a = left;
+                is->flag = not;
+                if (accept_kw(p, "NULL")) is->flag2 = 0;
+                else if (accept_kw(p, "TRUE")) is->flag2 = 1;
+                else if (accept_kw(p, "FALSE")) is->flag2 = 2;
+                else if (accept_kw(p, "UNKNOWN")) is->flag2 = 4;
+                else if (accept_kw(p, "DISTINCT")) {
+                    expect_kw(p, "FROM");
+                    is->flag2 = 3;
+                    is->b = parse_expr_prec(p, 5);
+                } else q_unexpected(p, "NULL, TRUE, FALSE, UNKNOWN or DISTINCT FROM");
+                left = is;
+                continue;
+            }
+            if (at_kw(p, "ISNULL")) {
+                SqlToken *ist = qcur(p);
+                qadv(p);
+                SNode *is = qn_new(Q_IS, ist->line, ist->col);
+                is->a = left;
+                is->flag2 = 0;
+                left = is;
+                continue;
+            }
+            if (at_kw(p, "NOTNULL")) {
+                SqlToken *ist = qcur(p);
+                qadv(p);
+                SNode *is = qn_new(Q_IS, ist->line, ist->col);
+                is->a = left;
+                is->flag = 1;
+                is->flag2 = 0;
+                left = is;
+                continue;
+            }
+        }
+        /* AND / OR */
+        if (minprec <= 2 && at_kw(p, "AND")) {
+            SqlToken *ot = qcur(p);
+            qadv(p);
+            SNode *b = qn_new(Q_BINARY, ot->line, ot->col);
+            b->text = slice_cstr("AND");
+            b->a = left;
+            b->b = parse_expr_prec(p, 3);
+            left = b;
+            continue;
+        }
+        if (minprec <= 1 && at_kw(p, "OR")) {
+            SqlToken *ot = qcur(p);
+            qadv(p);
+            SNode *b = qn_new(Q_BINARY, ot->line, ot->col);
+            b->text = slice_cstr("OR");
+            b->a = left;
+            b->b = parse_expr_prec(p, 2);
+            left = b;
+            continue;
+        }
+        if (t->type == SQ_OP) {
+            int prec = expr_op_prec(t->raw);
+            if (prec < 0 || prec < minprec) break;
+            Slice op = t->raw;
+            int l = t->line, c = t->col;
+            qadv(p);
+            SNode *right = parse_expr_prec(p, prec + 1);
+            SNode *b = qn_new(Q_BINARY, l, c);
+            b->text = op;
+            b->a = left;
+            b->b = right;
+            left = b;
+            continue;
+        }
+        break;
+    }
+    return left;
+}
+
+static SNode *parse_expr(QParser *p) { return parse_expr_prec(p, 1); }
+
+/* comma-separated expression list into EXPRLIST */
+static SNode *parse_expr_list(QParser *p) {
+    SNode *l = qn_new(Q_EXPRLIST, qcur(p)->line, qcur(p)->col);
+    while (1) {
+        qn_addv(l, parse_expr(p));
+        if (!accept_op(p, ",")) break;
+    }
+    return l;
+}
+
+/* ------------------------------------------------------------------ */
+/* types                                                               */
+/* ------------------------------------------------------------------ */
+
+static void type_append(OutBuf *b, Slice s) {
+    if (b->n) tb_putc(b, ' ');
+    for (int i = 0; i < s.len; i++) tb_putc(b, (char)toupper((unsigned char)s.p[i]));
+}
+
+static SNode *parse_type(QParser *p) {
+    SqlToken *t = qcur(p);
+    if (t->type != SQ_WORD && t->type != SQ_QIDENT) q_unexpected(p, "a data type");
+    OutBuf b;
+    ob_init(&b);
+    type_append(&b, t->text);
+    qadv(p);
+    /* multi-word type continuations */
+    while (qcur(p)->type == SQ_WORD) {
+        if (at_kw(p, "PRECISION") || at_kw(p, "VARYING")) {
+            type_append(&b, qcur(p)->text);
+            qadv(p);
+            continue;
+        }
+        if (at_kw(p, "BIG") && b.n >= 8 && memcmp(b.p + b.n - 8, "UNSIGNED", 8) == 0) {
+            type_append(&b, qcur(p)->text);
+            qadv(p);
+            continue;
+        }
+        if (at_kw(p, "INT") && b.n >= 3 && memcmp(b.p + b.n - 3, "BIG", 3) == 0) {
+            type_append(&b, qcur(p)->text);
+            qadv(p);
+            continue;
+        }
+        if (at_kw(p, "WITH") || at_kw(p, "WITHOUT")) {
+            type_append(&b, qcur(p)->text);
+            qadv(p);
+            expect_kw(p, "TIME");
+            type_append(&b, slice_cstr("TIME"));
+            expect_kw(p, "ZONE");
+            type_append(&b, slice_cstr("ZONE"));
+            continue;
+        }
+        break;
+    }
+    SNode *ty = qn_new(Q_TYPE, t->line, t->col);
+    ty->text = arena_copy(b.p, b.n);
+    if (accept_op(p, "(")) {
+        int is_struct = slice_eq(ty->text, "STRUCT") || slice_eq(ty->text, "UNION") || slice_eq(ty->text, "MAP");
+        if (is_struct) {
+            while (!at_op(p, ")")) {
+                SqlToken *ft = qcur(p);
+                SNode *fd = qn_new(Q_COLDEF, ft->line, ft->col);
+                fd->a = parse_ident(p);
+                fd->b = parse_type(p);
+                qn_addw(ty, fd);
+                if (!accept_op(p, ",")) break;
+            }
+        } else {
+            while (!at_op(p, ")")) {
+                qn_addv(ty, parse_expr(p));
+                if (!accept_op(p, ",")) break;
+            }
+        }
+        expect_op(p, ")");
+    }
+    while (qcur(p)->type == SQ_QIDENT && qcur(p)->text.len == 0) {
+        ty->flag++;
+        qadv(p);
+    }
+    return ty;
+}
+
+/* ------------------------------------------------------------------ */
+/* queries                                                             */
+/* ------------------------------------------------------------------ */
+
+static SNode *parse_table_ref(QParser *p);
+
+static SNode *parse_table_target(QParser *p) {
+    SqlToken *t = qcur(p);
+    if (!is_word_or_qident(t) && !at_op(p, "(")) q_unexpected(p, "a table name");
+    if (accept_op(p, "(")) {
+        SNode *inner = parse_table_ref(p);
+        expect_op(p, ")");
+        SNode *n = qn_new(Q_TABLE_PAREN, t->line, t->col);
+        n->a = inner;
+        n->b = parse_optional_alias(p);
+        return n;
+    }
+    if (qcur(p)->type == SQ_WORD && is_alias_stop(qcur(p)->text)) q_unexpected(p, "a table name");
+    SNode *parts[8];
+    int np = 0;
+    parts[np++] = parse_ident(p);
+    while (at_op(p, ".")) {
+        qadv(p);
+        if (np >= 8) syntax_die(t->line, t->col, "table name too long");
+        parts[np++] = parse_ident(p);
+    }
+    SNode *n = qn_new(Q_TABLE, t->line, t->col);
+    for (int i = 0; i < np; i++) qn_addv(n, parts[i]);
+    return n;
+}
+
+static SNode *parse_from_item(QParser *p);
+
+static SNode *parse_from_item(QParser *p) {
+    SNode *left = parse_table_ref(p);
+    while (1) {
+        int is_join = 0;
+        const char *jtype = "";
+        int natural = 0;
+        if (at_kw(p, "NATURAL")) {
+            qadv(p);
+            natural = 1;
+            if (at_kw(p, "LEFT") || at_kw(p, "RIGHT") || at_kw(p, "FULL")) {
+                if (accept_kw(p, "LEFT")) jtype = natural ? "NATURAL LEFT JOIN" : "LEFT JOIN";
+                else if (accept_kw(p, "RIGHT")) jtype = natural ? "NATURAL RIGHT JOIN" : "RIGHT JOIN";
+                else if (accept_kw(p, "FULL")) jtype = natural ? "NATURAL FULL JOIN" : "FULL JOIN";
+                if (accept_kw(p, "OUTER")) {
+                    if (slice_eq(slice_cstr(jtype), "LEFT JOIN")) jtype = "LEFT OUTER JOIN";
+                    else if (slice_eq(slice_cstr(jtype), "RIGHT JOIN")) jtype = "RIGHT OUTER JOIN";
+                    else if (slice_eq(slice_cstr(jtype), "FULL JOIN")) jtype = "FULL OUTER JOIN";
+                }
+            } else {
+                jtype = "NATURAL JOIN";
+            }
+            expect_kw(p, "JOIN");
+            is_join = 1;
+        } else if (accept_kw(p, "JOIN")) {
+            jtype = "JOIN";
+            is_join = 1;
+        } else if (at_kw(p, "INNER")) {
+            qadv(p);
+            expect_kw(p, "JOIN");
+            jtype = "INNER JOIN";
+            is_join = 1;
+        } else if (at_kw(p, "CROSS")) {
+            qadv(p);
+            expect_kw(p, "JOIN");
+            jtype = "CROSS JOIN";
+            is_join = 1;
+        } else if (at_kw(p, "LEFT") || at_kw(p, "RIGHT") || at_kw(p, "FULL")) {
+            int left_join = at_kw(p, "LEFT");
+            int right_join = at_kw(p, "RIGHT");
+            qadv(p);
+            int outer = accept_kw(p, "OUTER");
+            expect_kw(p, "JOIN");
+            if (left_join) jtype = outer ? "LEFT OUTER JOIN" : "LEFT JOIN";
+            else if (right_join) jtype = outer ? "RIGHT OUTER JOIN" : "RIGHT JOIN";
+            else jtype = outer ? "FULL OUTER JOIN" : "FULL JOIN";
+            is_join = 1;
+        }
+        if (!is_join) break;
+        SqlToken *jt = qcur(p);
+        SNode *jn = qn_new(Q_JOIN, jt->line, jt->col);
+        jn->text = slice_cstr(jtype);
+        jn->a = left;
+        jn->b = parse_table_ref(p);
+        int is_cross_or_natural = natural || slice_eq(jn->text, "CROSS JOIN");
+        if (!is_cross_or_natural) {
+            if (accept_kw(p, "ON")) jn->c = parse_expr(p);
+            else if (accept_kw(p, "USING")) {
+                expect_op(p, "(");
+                while (1) {
+                    qn_addw(jn, parse_ident(p));
+                    if (!accept_op(p, ",")) break;
+                }
+                expect_op(p, ")");
+            } else q_unexpected(p, "ON or USING");
+        }
+        left = jn;
+    }
+    return left;
+}
+
+static SNode *parse_table_ref(QParser *p) {
+    SqlToken *t = qcur(p);
+    if (accept_op(p, "(")) {
+        if (at_kw(p, "SELECT") || at_kw(p, "WITH") || at_kw(p, "VALUES")) {
+            SNode *q = parse_query(p);
+            expect_op(p, ")");
+            SNode *n = qn_new(Q_SUBQUERY_TABLE, t->line, t->col);
+            n->a = q;
+            n->b = parse_optional_alias(p);
+            if (n->b) parse_optional_column_aliases(p, n);
+            else if (at_op(p, "(")) parse_optional_column_aliases(p, n);
+            return n;
+        }
+        SNode *inner = parse_from_item(p);
+        expect_op(p, ")");
+        SNode *n = qn_new(Q_TABLE_PAREN, t->line, t->col);
+        n->a = inner;
+        n->b = parse_optional_alias(p);
+        if (n->b) parse_optional_column_aliases(p, n);
+        return n;
+    }
+    if (qcur(p)->type == SQ_WORD && is_alias_stop(qcur(p)->text)) q_unexpected(p, "a table name");
+    if (!is_word_or_qident(qcur(p))) q_unexpected(p, "a table name");
+    SNode *parts[8];
+    int np = 0;
+    parts[np++] = parse_ident(p);
+    while (at_op(p, ".")) {
+        qadv(p);
+        if (np >= 8) syntax_die(t->line, t->col, "table name too long");
+        parts[np++] = parse_ident(p);
+    }
+    if (at_op(p, "(")) {
+        /* table-valued function call */
+        SNode *fn = parse_func_call(p, parts, np, t->line, t->col);
+        SNode *n = qn_new(Q_FUNC_TABLE, t->line, t->col);
+        n->a = fn;
+        n->b = parse_optional_alias(p);
+        if (n->b) parse_optional_column_aliases(p, n);
+        return n;
+    }
+    SNode *n = qn_new(Q_TABLE, t->line, t->col);
+    for (int i = 0; i < np; i++) qn_addv(n, parts[i]);
+    n->b = parse_optional_alias(p);
+    if (n->b) parse_optional_column_aliases(p, n);
+    return n;
+}
+
+static void parse_from_into(QParser *p, SNode *owner) {
+    while (1) {
+        qn_addu(owner, parse_from_item(p));
+        if (!accept_op(p, ",")) break;
+    }
+}
+
+static SNode *parse_result_item(QParser *p) {
+    SqlToken *t = qcur(p);
+    SNode *r = qn_new(Q_RESULT, t->line, t->col);
+    r->a = parse_expr(p);
+    if (accept_kw(p, "AS")) {
+        SqlToken *at = qcur(p);
+        if (at->type == SQ_STRING) {
+            SNode *id = qn_new(Q_IDENT, at->line, at->col);
+            id->text = at->text;
+            id->flag = 1;
+            qadv(p);
+            r->b = id;
+        } else {
+            r->b = parse_ident(p);
+        }
+    } else if (at_alias(p)) {
+        r->b = parse_ident(p);
+    }
+    return r;
+}
+
+static SNode *parse_select_core(QParser *p) {
+    SqlToken *t = qcur(p);
+    qadv(p); /* SELECT */
+    SNode *n = qn_new(Q_SELECT_CORE, t->line, t->col);
+    if (accept_kw(p, "DISTINCT")) n->flag = 1;
+    else if (accept_kw(p, "ALL")) n->flag = 2;
+    while (1) {
+        qn_addv(n, parse_result_item(p));
+        if (!accept_op(p, ",")) break;
+    }
+    if (accept_kw(p, "INTO")) {
+        /* SELECT ... INTO table: parsed and rejected as unsupported */
+        syntax_die(t->line, t->col, "SELECT INTO is not supported");
+    }
+    if (accept_kw(p, "FROM")) parse_from_into(p, n);
+    if (accept_kw(p, "WHERE")) n->a = parse_expr(p);
+    if (at_kw(p, "GROUP")) {
+        qadv(p);
+        expect_kw(p, "BY");
+        n->b = parse_expr_list(p);
+    }
+    if (accept_kw(p, "HAVING")) n->c = parse_expr(p);
+    if (at_kw(p, "WINDOW")) {
+        qadv(p);
+        SNode *wl = qn_new(Q_EXPRLIST, qcur(p)->line, qcur(p)->col);
+        while (1) {
+            SqlToken *wt = qcur(p);
+            SNode *wd = qn_new(Q_WINDOWDEF, wt->line, wt->col);
+            SNode *nm = parse_ident(p);
+            wd->text = nm->text;
+            expect_kw(p, "AS");
+            expect_op(p, "(");
+            wd->a = parse_windowspec(p);
+            qn_addv(wl, wd);
+            if (!accept_op(p, ",")) break;
+        }
+        n->d = wl;
+    }
+    if (accept_kw(p, "QUALIFY")) {
+        n->e = parse_expr(p);
+        /* keep window list in d; qualify in e */
+    }
+    return n;
+}
+
+static SNode *parse_values(QParser *p) {
+    SqlToken *t = qcur(p);
+    qadv(p); /* VALUES */
+    SNode *n = qn_new(Q_VALUES, t->line, t->col);
+    while (1) {
+        SqlToken *rt = qcur(p);
+        SNode *row = qn_new(Q_ROW, rt->line, rt->col);
+        expect_op(p, "(");
+        while (1) {
+            qn_addv(row, parse_expr(p));
+            if (!accept_op(p, ",")) break;
+        }
+        expect_op(p, ")");
+        qn_addv(n, row);
+        if (!accept_op(p, ",")) break;
+    }
+    return n;
+}
+
+static SNode *parse_query_term(QParser *p) {
+    if (at_kw(p, "SELECT")) return parse_select_core(p);
+    if (at_kw(p, "VALUES")) return parse_values(p);
+    if (at_op(p, "(")) {
+        qadv(p);
+        SNode *q = parse_query(p);
+        expect_op(p, ")");
+        return q;
+    }
+    q_unexpected(p, "SELECT, VALUES or `('");
+    return nullptr;
+}
+
+static SNode *parse_setop_chain(QParser *p) {
+    SNode *left = parse_query_term(p);
+    while (at_kw(p, "UNION") || at_kw(p, "INTERSECT") || at_kw(p, "EXCEPT")) {
+        SqlToken *ot = qcur(p);
+        Slice op = sql_upper(ot->text.p, ot->text.len);
+        qadv(p);
+        int all = 0;
+        if (accept_kw(p, "ALL")) all = 1;
+        else accept_kw(p, "DISTINCT");
+        SNode *right = parse_query_term(p);
+        SNode *s = qn_new(Q_SETOP, ot->line, ot->col);
+        s->text = op;
+        s->flag = all;
+        s->a = left;
+        s->b = right;
+        left = s;
+    }
+    return left;
+}
+
+static SNode *parse_query_after_with(QParser *p, SNode *with_node) {
+    SNode *body = parse_setop_chain(p);
+    SNode *sel = qn_new(Q_SELECT, body->line, body->col);
+    sel->a = with_node;
+    sel->b = body;
+    if (at_kw(p, "ORDER")) {
+        qadv(p);
+        expect_kw(p, "BY");
+        sel->c = parse_orderby_items(p);
+    }
+    while (at_kw(p, "LIMIT") || at_kw(p, "OFFSET")) {
+        if (accept_kw(p, "LIMIT")) {
+            SNode *e1 = parse_expr(p);
+            if (accept_op(p, ",")) {
+                /* SQLite: LIMIT offset, count */
+                SNode *e2 = parse_expr(p);
+                sel->e = e1;
+                sel->d = e2;
+            } else {
+                sel->d = e1;
+                if (accept_kw(p, "OFFSET")) sel->e = parse_expr(p);
+            }
+        } else if (accept_kw(p, "OFFSET")) {
+            sel->e = parse_expr(p);
+            accept_kw(p, "ROW");
+            accept_kw(p, "ROWS");
+        }
+    }
+    return sel;
+}
+
+static SNode *parse_query(QParser *p) {
+    if (at_kw(p, "WITH")) {
+        SqlToken *wt = qcur(p);
+        qadv(p);
+        SNode *w = qn_new(Q_WITH, wt->line, wt->col);
+        if (accept_kw(p, "RECURSIVE")) w->flag = 1;
+        while (1) {
+            SqlToken *ct = qcur(p);
+            SNode *cte = qn_new(Q_CTE, ct->line, ct->col);
+            if (!is_word_or_qident(qcur(p))) q_unexpected(p, "a CTE name");
+            cte->text = qcur(p)->text;
+            int qflag = qcur(p)->type == SQ_QIDENT;
+            qadv(p);
+            if (at_op(p, "(")) {
+                qadv(p);
+                while (1) {
+                    qn_addw(cte, parse_ident(p));
+                    if (!accept_op(p, ",")) break;
+                }
+                expect_op(p, ")");
+            }
+            expect_kw(p, "AS");
+            if (accept_kw(p, "NOT")) {
+                expect_kw(p, "MATERIALIZED");
+                cte->flag = 2;
+            } else if (accept_kw(p, "MATERIALIZED")) {
+                cte->flag = 1;
+            }
+            expect_op(p, "(");
+            cte->a = parse_query(p);
+            expect_op(p, ")");
+            (void)qflag;
+            qn_addv(w, cte);
+            if (!accept_op(p, ",")) break;
+        }
+        if (at_kw(p, "INSERT")) return parse_insert(p, w);
+        if (at_kw(p, "UPDATE")) return parse_update(p, w);
+        if (at_kw(p, "DELETE")) return parse_delete(p, w);
+        return parse_query_after_with(p, w);
+    }
+    return parse_query_after_with(p, nullptr);
+}
+
+/* ------------------------------------------------------------------ */
+/* DML                                                                 */
+/* ------------------------------------------------------------------ */
+
+static SNode *parse_on_conflict(QParser *p) {
+    SqlToken *t = qcur(p);
+    expect_kw(p, "ON");
+    expect_kw(p, "CONFLICT");
+    SNode *oc = qn_new(Q_ONCONFLICT, t->line, t->col);
+    if (accept_op(p, "(")) {
+        while (1) {
+            qn_addw(oc, parse_ident(p));
+            if (!accept_op(p, ",")) break;
+        }
+        expect_op(p, ")");
+        if (accept_kw(p, "WHERE")) oc->a = parse_expr(p);
+    }
+    expect_kw(p, "DO");
+    if (accept_kw(p, "NOTHING")) {
+        oc->flag = 0;
+    } else {
+        expect_kw(p, "UPDATE");
+        expect_kw(p, "SET");
+        oc->flag = 1;
+        while (1) {
+            SqlToken *st = qcur(p);
+            SNode *si = qn_new(Q_SETITEM, st->line, st->col);
+            if (accept_op(p, "(")) {
+                SNode *cols = qn_new(Q_EXPRLIST, st->line, st->col);
+                while (1) {
+                    qn_addv(cols, parse_ident(p));
+                    if (!accept_op(p, ",")) break;
+                }
+                expect_op(p, ")");
+                si->a = cols;
+            } else {
+                si->a = parse_ident(p);
+            }
+            expect_op(p, "=");
+            si->b = parse_expr(p);
+            qn_addv(oc, si);
+            if (!accept_op(p, ",")) break;
+        }
+        if (accept_kw(p, "WHERE")) oc->b = parse_expr(p);
+    }
+    return oc;
+}
+
+static SNode *parse_set_list(QParser *p, SNode *owner) {
+    while (1) {
+        SqlToken *st = qcur(p);
+        SNode *si = qn_new(Q_SETITEM, st->line, st->col);
+        if (accept_op(p, "(")) {
+            SNode *cols = qn_new(Q_EXPRLIST, st->line, st->col);
+            while (1) {
+                qn_addv(cols, parse_ident(p));
+                if (!accept_op(p, ",")) break;
+            }
+            expect_op(p, ")");
+            si->a = cols;
+        } else {
+            SNode *col = parse_ident(p);
+            if (at_op(p, ".")) {
+                qadv(p);
+                SNode *fld = parse_ident(p);
+                SNode *c2 = qn_new(Q_COLUMN, col->line, col->col);
+                qn_addv(c2, col);
+                qn_addv(c2, fld);
+                col = c2;
+            }
+            si->a = col;
+        }
+        expect_op(p, "=");
+        si->b = parse_expr(p);
+        qn_addv(owner, si);
+        if (!accept_op(p, ",")) break;
+    }
+}
+
+static SNode *parse_returning(QParser *p) {
+    return parse_expr_list(p);
+}
+
+static SNode *parse_insert(QParser *p, SNode *with_node) {
+    SqlToken *t = qcur(p);
+    SNode *n = qn_new(Q_INSERT, t->line, t->col);
+    n->a = with_node;
+    if (accept_kw(p, "REPLACE")) {
+        n->text = slice_cstr("OR REPLACE");
+    } else {
+        expect_kw(p, "INSERT");
+        if (at_kw(p, "OR")) {
+            qadv(p);
+            SqlToken *a = qcur(p);
+            if (a->type != SQ_WORD) q_unexpected(p, "REPLACE, IGNORE, ABORT, FAIL or ROLLBACK");
+            OutBuf b;
+            ob_init(&b);
+            tb_puts(&b, "OR ");
+            Slice up = sql_upper(a->text.p, a->text.len);
+            tb_putslice(&b, up);
+            n->text = arena_copy(b.p, b.n);
+            qadv(p);
+        } else {
+            n->text = slice("", 0);
+        }
+    }
+    expect_kw(p, "INTO");
+    n->b = parse_table_target(p);
+    if (n->b->kind == Q_TABLE) {
+        if (accept_kw(p, "AS")) n->b->b = parse_ident(p);
+        else if (at_alias(p)) n->b->b = parse_ident(p);
+    }
+    if (at_op(p, "(")) {
+        qadv(p);
+        while (1) {
+            qn_addw(n, parse_ident(p));
+            if (!accept_op(p, ",")) break;
+        }
+        expect_op(p, ")");
+    }
+    if (at_kw(p, "DEFAULT")) {
+        qadv(p);
+        expect_kw(p, "VALUES");
+        n->flag = 1;
+    } else if (at_kw(p, "VALUES")) {
+        n->c = parse_values(p);
+    } else {
+        n->c = parse_query(p);
+    }
+    if (at_kw(p, "ON") && peek_kw(p, 1, "CONFLICT")) n->d = parse_on_conflict(p);
+    if (at_kw(p, "ON") && peek_kw(p, 1, "DUPLICATE")) syntax_die(qcur(p)->line, qcur(p)->col, "ON DUPLICATE KEY UPDATE is not supported");
+    if (accept_kw(p, "RETURNING")) n->e = parse_returning(p);
+    return n;
+}
+
+static SNode *parse_update(QParser *p, SNode *with_node) {
+    SqlToken *t = qcur(p);
+    qadv(p);
+    SNode *n = qn_new(Q_UPDATE, t->line, t->col);
+    n->a = with_node;
+    if (at_kw(p, "OR")) {
+        qadv(p);
+        SqlToken *a = qcur(p);
+        if (a->type != SQ_WORD) q_unexpected(p, "REPLACE, IGNORE, ABORT, FAIL or ROLLBACK");
+        OutBuf b;
+        ob_init(&b);
+        tb_puts(&b, "OR ");
+        Slice up = sql_upper(a->text.p, a->text.len);
+        tb_putslice(&b, up);
+        n->text = arena_copy(b.p, b.n);
+        qadv(p);
+    } else {
+        n->text = slice("", 0);
+    }
+    n->b = parse_table_target(p);
+    if (n->b->kind == Q_TABLE) {
+        if (accept_kw(p, "AS")) n->b->b = parse_ident(p);
+        else if (at_alias(p)) n->b->b = parse_ident(p);
+    }
+    expect_kw(p, "SET");
+    parse_set_list(p, n);
+    if (accept_kw(p, "FROM")) {
+        SNode *fl = qn_new(Q_EXPRLIST, qcur(p)->line, qcur(p)->col);
+        while (1) {
+            qn_addv(fl, parse_from_item(p));
+            if (!accept_op(p, ",")) break;
+        }
+        n->c = fl;
+    }
+    if (accept_kw(p, "WHERE")) n->d = parse_expr(p);
+    if (accept_kw(p, "RETURNING")) n->e = parse_returning(p);
+    return n;
+}
+
+static SNode *parse_delete(QParser *p, SNode *with_node) {
+    SqlToken *t = qcur(p);
+    qadv(p);
+    SNode *n = qn_new(Q_DELETE, t->line, t->col);
+    n->a = with_node;
+    expect_kw(p, "FROM");
+    n->b = parse_table_target(p);
+    if (n->b->kind == Q_TABLE) {
+        if (accept_kw(p, "AS")) n->b->b = parse_ident(p);
+        else if (at_alias(p)) n->b->b = parse_ident(p);
+    }
+    if (accept_kw(p, "USING")) {
+        SNode *fl = qn_new(Q_EXPRLIST, qcur(p)->line, qcur(p)->col);
+        while (1) {
+            qn_addv(fl, parse_from_item(p));
+            if (!accept_op(p, ",")) break;
+        }
+        n->c = fl;
+    }
+    if (accept_kw(p, "WHERE")) n->d = parse_expr(p);
+    if (accept_kw(p, "RETURNING")) n->e = parse_returning(p);
+    return n;
+}
+
+/* ------------------------------------------------------------------ */
+/* DDL                                                                 */
+/* ------------------------------------------------------------------ */
+
+static SNode *parse_refs(QParser *p) {
+    SqlToken *t = qcur(p);
+    SNode *r = qn_new(Q_REFS, t->line, t->col);
+    r->a = parse_table_target(p);
+    if (accept_op(p, "(")) {
+        while (1) {
+            qn_addw(r, parse_ident(p));
+            if (!accept_op(p, ",")) break;
+        }
+        expect_op(p, ")");
+    }
+    while (at_kw(p, "ON")) {
+        qadv(p);
+        int is_del = accept_kw(p, "DELETE");
+        if (!is_del) expect_kw(p, "UPDATE");
+        OutBuf b;
+        ob_init(&b);
+        if (accept_kw(p, "CASCADE")) tb_puts(&b, "CASCADE");
+        else if (accept_kw(p, "RESTRICT")) tb_puts(&b, "RESTRICT");
+        else if (accept_kw(p, "NO")) { expect_kw(p, "ACTION"); tb_puts(&b, "NO ACTION"); }
+        else if (accept_kw(p, "SET")) {
+            if (accept_kw(p, "NULL")) tb_puts(&b, "SET NULL");
+            else { expect_kw(p, "DEFAULT"); tb_puts(&b, "SET DEFAULT"); }
+        } else q_unexpected(p, "a referential action");
+        Slice act = arena_copy(b.p, b.n);
+        if (is_del) r->text = act; else r->op = act;
+    }
+    if (accept_kw(p, "MATCH")) {
+        SqlToken *m = qcur(p);
+        if (m->type != SQ_WORD) q_unexpected(p, "a MATCH type");
+        qadv(p);
+    }
+    return r;
+}
+
+static SNode *parse_column_def(QParser *p) {
+    SqlToken *t = qcur(p);
+    SNode *cd = qn_new(Q_COLDEF, t->line, t->col);
+    cd->a = parse_ident(p);
+    cd->b = parse_type(p);
+    while (1) {
+        SqlToken *ct = qcur(p);
+        Slice cname = slice("", 0);
+        if (accept_kw(p, "CONSTRAINT")) {
+            SNode *cn = parse_ident(p);
+            cname = cn->text;
+        }
+        SNode *c = qn_new(Q_CONSTRAINT, ct->line, ct->col);
+        c->op = cname;
+        if (at_kw(p, "NOT") && peek_kw(p, 1, "NULL")) {
+            qadv(p);
+            qadv(p);
+            c->text = slice_cstr("NOT NULL");
+        } else if (accept_kw(p, "NULL")) {
+            c->text = slice_cstr("NULL");
+        } else if (at_kw(p, "PRIMARY") && peek_kw(p, 1, "KEY")) {
+            qadv(p);
+            qadv(p);
+            accept_kw(p, "ASC");
+            accept_kw(p, "DESC");
+            int autoinc = accept_kw(p, "AUTOINCREMENT");
+            c->text = slice_cstr(autoinc ? "PRIMARY KEY AUTOINCREMENT" : "PRIMARY KEY");
+        } else if (accept_kw(p, "UNIQUE")) {
+            c->text = slice_cstr("UNIQUE");
+        } else if (accept_kw(p, "DEFAULT")) {
+            c->text = slice_cstr("DEFAULT");
+            if (accept_op(p, "(")) {
+                c->a = parse_expr(p);
+                expect_op(p, ")");
+            } else {
+                c->a = parse_expr_prec(p, 10);
+            }
+        } else if (accept_kw(p, "CHECK")) {
+            expect_op(p, "(");
+            c->a = parse_expr(p);
+            expect_op(p, ")");
+            c->text = slice_cstr("CHECK");
+        } else if (accept_kw(p, "REFERENCES")) {
+            c->a = parse_refs(p);
+            c->text = slice_cstr("REFERENCES");
+        } else if (accept_kw(p, "COLLATE")) {
+            c->a = parse_ident(p);
+            c->text = slice_cstr("COLLATE");
+        } else if (accept_kw(p, "GENERATED")) {
+            expect_kw(p, "ALWAYS");
+            expect_kw(p, "AS");
+            expect_op(p, "(");
+            c->a = parse_expr(p);
+            expect_op(p, ")");
+            if (accept_kw(p, "STORED")) c->flag = 1;
+            else accept_kw(p, "VIRTUAL");
+            c->text = slice_cstr("GENERATED ALWAYS AS");
+        } else if (accept_kw(p, "AUTOINCREMENT")) {
+            c->text = slice_cstr("AUTOINCREMENT");
+        } else if (accept_kw(p, "AUTO_INCREMENT")) {
+            c->text = slice_cstr("AUTO_INCREMENT");
+        } else if (accept_kw(p, "UNSIGNED")) {
+            c->text = slice_cstr("UNSIGNED");
+        } else {
+            if (cname.len) syntax_die(ct->line, ct->col, "expected a column constraint after CONSTRAINT name");
+            break;
+        }
+        qn_addv(cd, c);
+    }
+    return cd;
+}
+
+static void parse_ident_list_parens(QParser *p, SNode *owner) {
+    expect_op(p, "(");
+    while (1) {
+        qn_addw(owner, parse_ident(p));
+        accept_kw(p, "ASC");
+        accept_kw(p, "DESC");
+        if (!accept_op(p, ",")) break;
+    }
+    expect_op(p, ")");
+}
+
+static SNode *parse_table_constraint(QParser *p) {
+    SqlToken *t = qcur(p);
+    SNode *tc = qn_new(Q_TABLECONSTRAINT, t->line, t->col);
+    if (accept_kw(p, "CONSTRAINT")) tc->a = parse_ident(p);
+    if (at_kw(p, "PRIMARY")) {
+        qadv(p);
+        expect_kw(p, "KEY");
+        tc->text = slice_cstr("PRIMARY KEY");
+        parse_ident_list_parens(p, tc);
+    } else if (accept_kw(p, "UNIQUE")) {
+        tc->text = slice_cstr("UNIQUE");
+        parse_ident_list_parens(p, tc);
+    } else if (accept_kw(p, "CHECK")) {
+        expect_op(p, "(");
+        tc->b = parse_expr(p);
+        expect_op(p, ")");
+        tc->text = slice_cstr("CHECK");
+    } else if (at_kw(p, "FOREIGN")) {
+        qadv(p);
+        expect_kw(p, "KEY");
+        tc->text = slice_cstr("FOREIGN KEY");
+        parse_ident_list_parens(p, tc);
+        expect_kw(p, "REFERENCES");
+        tc->c = parse_refs(p);
+    } else {
+        q_unexpected(p, "PRIMARY KEY, UNIQUE, CHECK or FOREIGN KEY");
+    }
+    return tc;
+}
+
+static int at_table_constraint(QParser *p) {
+    if (at_kw(p, "CONSTRAINT")) return 1;
+    if (at_kw(p, "PRIMARY") && peek_kw(p, 1, "KEY")) return 1;
+    if (at_kw(p, "UNIQUE") || at_kw(p, "CHECK")) return 1;
+    if (at_kw(p, "FOREIGN") && peek_kw(p, 1, "KEY")) return 1;
+    return 0;
+}
+
+/* declarations for CREATE parsing are defined in parse_statement below */
+
+/* ------------------------------------------------------------------ */
+/* statement dispatch                                                  */
+/* ------------------------------------------------------------------ */
+
+static SNode *parse_create(QParser *p) {
+    SqlToken *t = qcur(p);
+    qadv(p); /* CREATE */
+    int or_replace = 0, temp = 0, unique = 0, materialized = 0, unlogged = 0;
+    while (1) {
+        if (at_kw(p, "OR") && peek_kw(p, 1, "REPLACE")) { qadv(p); qadv(p); or_replace = 1; continue; }
+        if (accept_kw(p, "TEMP")) { temp = 1; continue; }
+        if (accept_kw(p, "TEMPORARY")) { temp = 1; continue; }
+        if (accept_kw(p, "UNLOGGED")) { unlogged = 1; continue; }
+        if (accept_kw(p, "UNIQUE")) { unique = 1; continue; }
+        if (accept_kw(p, "MATERIALIZED")) { materialized = 1; continue; }
+        break;
+    }
+    if (accept_kw(p, "TABLE")) {
+        SNode *n = qn_new(Q_CREATE_TABLE, t->line, t->col);
+        n->flag = temp;
+        n->flag3 = unlogged;
+        if (at_kw(p, "IF")) {
+            qadv(p);
+            expect_kw(p, "NOT");
+            expect_kw(p, "EXISTS");
+            n->flag2 = 1;
+        }
+        SNode *nm = parse_table_target(p);
+        if (nm->kind == Q_TABLE) {
+            SNode *col = qn_new(Q_COLUMN, nm->line, nm->col);
+            for (int i = 0; i < nm->nv; i++) qn_addv(col, nm->v[i]);
+            n->a = col;
+        } else n->a = nm;
+        if (accept_op(p, "(")) {
+            if (at_op(p, ")")) syntax_die(qcur(p)->line, qcur(p)->col, "CREATE TABLE needs at least one column");
+            while (!at_op(p, ")")) {
+                if (at_table_constraint(p)) qn_addv(n, parse_table_constraint(p));
+                else qn_addv(n, parse_column_def(p));
+                if (!accept_op(p, ",")) break;
+            }
+            expect_op(p, ")");
+            if (at_kw(p, "WITHOUT")) {
+                qadv(p);
+                expect_kw(p, "ROWID");
+            }
+        } else if (accept_kw(p, "AS")) {
+            n->b = parse_query(p);
+        } else {
+            q_unexpected(p, "a column list or AS");
+        }
+        return n;
+    }
+    if (accept_kw(p, "VIEW")) {
+        SNode *n = qn_new(Q_CREATE_VIEW, t->line, t->col);
+        n->flag = temp;
+        n->flag2 = or_replace;
+        n->flag3 = materialized;
+        if (at_kw(p, "IF")) {
+            qadv(p);
+            expect_kw(p, "NOT");
+            expect_kw(p, "EXISTS");
+            n->flag4 = 1;
+        }
+        n->a = parse_ident(p);
+        if (accept_op(p, "(")) {
+            while (1) {
+                qn_addw(n, parse_ident(p));
+                if (!accept_op(p, ",")) break;
+            }
+            expect_op(p, ")");
+        }
+        expect_kw(p, "AS");
+        n->b = parse_query(p);
+        return n;
+    }
+    if (accept_kw(p, "INDEX")) {
+        SNode *n = qn_new(Q_CREATE_INDEX, t->line, t->col);
+        n->flag = unique;
+        if (at_kw(p, "IF")) {
+            qadv(p);
+            expect_kw(p, "NOT");
+            expect_kw(p, "EXISTS");
+            n->flag2 = 1;
+        }
+        if (at_kw(p, "ON")) {
+            /* CREATE INDEX ON t (...) without a name (sqlite allows? duckdb too) */
+        } else {
+            n->a = parse_ident(p);
+        }
+        expect_kw(p, "ON");
+        n->b = parse_table_target(p);
+        expect_op(p, "(");
+        while (1) {
+            SqlToken *it = qcur(p);
+            SNode *item = qn_new(Q_ORDERITEM, it->line, it->col);
+            item->a = parse_expr(p);
+            if (accept_kw(p, "ASC")) item->flag = 1;
+            else if (accept_kw(p, "DESC")) item->flag = 2;
+            qn_addv(n, item);
+            if (!accept_op(p, ",")) break;
+        }
+        expect_op(p, ")");
+        if (accept_kw(p, "WHERE")) n->c = parse_expr(p);
+        return n;
+    }
+    if (accept_kw(p, "SCHEMA")) {
+        SNode *n = qn_new(Q_CREATE_SCHEMA, t->line, t->col);
+        if (at_kw(p, "IF")) {
+            qadv(p);
+            expect_kw(p, "NOT");
+            expect_kw(p, "EXISTS");
+            n->flag = 1;
+        }
+        n->a = parse_ident(p);
+        return n;
+    }
+    if (accept_kw(p, "SEQUENCE")) {
+        SNode *n = qn_new(Q_CREATE_SEQUENCE, t->line, t->col);
+        if (at_kw(p, "IF")) {
+            qadv(p);
+            expect_kw(p, "NOT");
+            expect_kw(p, "EXISTS");
+            n->flag = 1;
+        }
+        n->a = parse_ident(p);
+        return n;
+    }
+    q_unexpected(p, "TABLE, VIEW, INDEX, SCHEMA or SEQUENCE after CREATE");
+    return nullptr;
+}
+
+static SNode *parse_drop(QParser *p) {
+    SqlToken *t = qcur(p);
+    qadv(p);
+    Slice kind;
+    if (accept_kw(p, "MATERIALIZED")) {
+        expect_kw(p, "VIEW");
+        kind = slice_cstr("MATERIALIZED VIEW");
+    } else if (accept_kw(p, "TABLE")) kind = slice_cstr("TABLE");
+    else if (accept_kw(p, "VIEW")) kind = slice_cstr("VIEW");
+    else if (accept_kw(p, "INDEX")) kind = slice_cstr("INDEX");
+    else if (accept_kw(p, "SCHEMA")) kind = slice_cstr("SCHEMA");
+    else if (accept_kw(p, "SEQUENCE")) kind = slice_cstr("SEQUENCE");
+    else { q_unexpected(p, "TABLE, VIEW, INDEX, SCHEMA or SEQUENCE"); return nullptr; }
+    SNode *n = qn_new(Q_DROP, t->line, t->col);
+    n->text = kind;
+    if (at_kw(p, "IF")) {
+        qadv(p);
+        expect_kw(p, "EXISTS");
+        n->flag = 1;
+    }
+    while (1) {
+        qn_addv(n, parse_table_target(p));
+        if (!accept_op(p, ",")) break;
+    }
+    if (accept_kw(p, "CASCADE")) n->flag2 = 1;
+    else accept_kw(p, "RESTRICT");
+    return n;
+}
+
+static SNode *parse_alter(QParser *p) {
+    SqlToken *t = qcur(p);
+    qadv(p);
+    expect_kw(p, "TABLE");
+    SNode *n = qn_new(Q_ALTER_TABLE, t->line, t->col);
+    n->a = parse_table_target(p);
+    while (1) {
+        SqlToken *at = qcur(p);
+        SNode *act = qn_new(Q_ACTION, at->line, at->col);
+        if (accept_kw(p, "ADD")) {
+            accept_kw(p, "COLUMN");
+            if (at_kw(p, "IF")) {
+                qadv(p);
+                expect_kw(p, "NOT");
+                expect_kw(p, "EXISTS");
+                act->flag = 1;
+            }
+            act->text = slice_cstr("ADD COLUMN");
+            act->a = parse_column_def(p);
+        } else if (accept_kw(p, "DROP")) {
+            accept_kw(p, "COLUMN");
+            if (at_kw(p, "IF")) {
+                qadv(p);
+                expect_kw(p, "EXISTS");
+                act->flag = 1;
+            }
+            act->text = slice_cstr("DROP COLUMN");
+            act->a = parse_ident(p);
+        } else if (accept_kw(p, "RENAME")) {
+            if (accept_kw(p, "TO")) {
+                act->text = slice_cstr("RENAME TO");
+                act->a = parse_ident(p);
+            } else {
+                accept_kw(p, "COLUMN");
+                act->text = slice_cstr("RENAME COLUMN");
+                act->a = parse_ident(p);
+                expect_kw(p, "TO");
+                act->b = parse_ident(p);
+            }
+        } else if (accept_kw(p, "ALTER")) {
+            accept_kw(p, "COLUMN");
+            SNode *cn = parse_ident(p);
+            if (accept_kw(p, "SET")) {
+                if (accept_kw(p, "DEFAULT")) {
+                    act->text = slice_cstr("ALTER COLUMN SET DEFAULT");
+                    act->a = cn;
+                    act->b = parse_expr(p);
+                } else if (at_kw(p, "NOT") && peek_kw(p, 1, "NULL")) {
+                    qadv(p);
+                    qadv(p);
+                    act->text = slice_cstr("ALTER COLUMN SET NOT NULL");
+                    act->a = cn;
+                } else q_unexpected(p, "DEFAULT or NOT NULL");
+            } else if (accept_kw(p, "DROP")) {
+                if (accept_kw(p, "DEFAULT")) {
+                    act->text = slice_cstr("ALTER COLUMN DROP DEFAULT");
+                    act->a = cn;
+                } else {
+                    expect_kw(p, "NOT");
+                    expect_kw(p, "NULL");
+                    act->text = slice_cstr("ALTER COLUMN DROP NOT NULL");
+                    act->a = cn;
+                }
+            } else if (accept_kw(p, "TYPE")) {
+                act->text = slice_cstr("ALTER COLUMN TYPE");
+                act->a = cn;
+                act->b = parse_type(p);
+            } else {
+                q_unexpected(p, "SET, DROP or TYPE");
+            }
+        } else {
+            q_unexpected(p, "ADD, DROP, RENAME or ALTER");
+        }
+        qn_addv(n, act);
+        if (!accept_op(p, ",")) break;
+    }
+    return n;
+}
+
+static int cur_word_is_pragma_value(QParser *p) {
+    return qcur(p)->type == SQ_WORD && (at_kw(p, "ON") || at_kw(p, "OFF") || at_kw(p, "TRUE") || at_kw(p, "FALSE"));
+}
+
+static SNode *parse_pragma(QParser *p) {
+    SqlToken *t = qcur(p);
+    qadv(p);
+    SNode *n = qn_new(Q_PRAGMA, t->line, t->col);
+    n->a = parse_ident(p);
+    if (accept_op(p, "=")) {
+        if (cur_word_is_pragma_value(p)) {
+            n->b = qn_new(Q_KEYWORD, qcur(p)->line, qcur(p)->col);
+            n->b->text = sql_upper(qcur(p)->text.p, qcur(p)->text.len);
+            qadv(p);
+        } else n->b = parse_expr(p);
+    } else if (accept_op(p, "(")) {
+        n->b = parse_expr(p);
+        expect_op(p, ")");
+    }
+    return n;
+}
+
+static SNode *parse_explain(QParser *p) {
+    SqlToken *t = qcur(p);
+    qadv(p);
+    SNode *n = qn_new(Q_EXPLAIN, t->line, t->col);
+    if (accept_kw(p, "ANALYZE")) n->flag = 1;
+    if (at_kw(p, "QUERY") && peek_kw(p, 1, "PLAN")) {
+        qadv(p);
+        qadv(p);
+        n->flag2 = 1;
+    }
+    n->a = parse_statement(p);
+    return n;
+}
+
+static SNode *parse_transaction(QParser *p) {
+    SqlToken *t = qcur(p);
+    SNode *n = qn_new(Q_TRANSACTION, t->line, t->col);
+    if (accept_kw(p, "BEGIN") || accept_kw(p, "START")) {
+        if (t->type == SQ_WORD && slice_ieq(t->text, "START")) expect_kw(p, "TRANSACTION");
+        n->text = slice_cstr("BEGIN");
+        accept_kw(p, "TRANSACTION");
+        accept_kw(p, "IMMEDIATE");
+        accept_kw(p, "DEFERRED");
+        accept_kw(p, "EXCLUSIVE");
+        accept_kw(p, "WORK");
+    } else if (accept_kw(p, "COMMIT") || accept_kw(p, "END")) {
+        n->text = slice_cstr("COMMIT");
+        accept_kw(p, "TRANSACTION");
+        accept_kw(p, "WORK");
+    } else if (accept_kw(p, "ROLLBACK")) {
+        n->text = slice_cstr("ROLLBACK");
+        accept_kw(p, "TRANSACTION");
+        accept_kw(p, "WORK");
+        if (accept_kw(p, "TO")) {
+            accept_kw(p, "SAVEPOINT");
+            n->text = slice_cstr("ROLLBACK TO");
+            n->a = parse_ident(p);
+        }
+    } else if (accept_kw(p, "SAVEPOINT")) {
+        n->text = slice_cstr("SAVEPOINT");
+        n->a = parse_ident(p);
+    } else if (accept_kw(p, "RELEASE")) {
+        accept_kw(p, "SAVEPOINT");
+        n->text = slice_cstr("RELEASE");
+        n->a = parse_ident(p);
+    } else {
+        q_unexpected(p, "BEGIN, COMMIT, ROLLBACK, SAVEPOINT or RELEASE");
+    }
+    return n;
+}
+
+static SNode *parse_attach(QParser *p) {
+    SqlToken *t = qcur(p);
+    if (accept_kw(p, "ATTACH")) {
+        accept_kw(p, "DATABASE");
+        SNode *n = qn_new(Q_ATTACH, t->line, t->col);
+        n->a = parse_expr(p);
+        expect_kw(p, "AS");
+        n->b = parse_ident(p);
+        return n;
+    }
+    qadv(p); /* DETACH */
+    accept_kw(p, "DATABASE");
+    SNode *n = qn_new(Q_DETACH, t->line, t->col);
+    n->a = parse_ident(p);
+    return n;
+}
+
+static SNode *parse_truncate(QParser *p) {
+    SqlToken *t = qcur(p);
+    qadv(p);
+    accept_kw(p, "TABLE");
+    SNode *n = qn_new(Q_TRUNCATE, t->line, t->col);
+    n->a = parse_table_target(p);
+    return n;
+}
+
+static SNode *parse_statement(QParser *p) {
+    SqlToken *t = qcur(p);
+    if (t->type == SQ_EOF) q_unexpected(p, "a statement");
+    if (t->type == SQ_WORD) {
+        if (slice_ieq(t->text, "SELECT") || slice_ieq(t->text, "VALUES") || slice_ieq(t->text, "WITH")) return parse_query(p);
+        if (slice_ieq(t->text, "INSERT") || slice_ieq(t->text, "REPLACE")) return parse_insert(p, nullptr);
+        if (slice_ieq(t->text, "UPDATE")) return parse_update(p, nullptr);
+        if (slice_ieq(t->text, "DELETE")) return parse_delete(p, nullptr);
+        if (slice_ieq(t->text, "CREATE")) return parse_create(p);
+        if (slice_ieq(t->text, "DROP")) return parse_drop(p);
+        if (slice_ieq(t->text, "ALTER")) return parse_alter(p);
+        if (slice_ieq(t->text, "PRAGMA")) return parse_pragma(p);
+        if (slice_ieq(t->text, "EXPLAIN")) return parse_explain(p);
+        if (slice_ieq(t->text, "BEGIN") || slice_ieq(t->text, "COMMIT") || slice_ieq(t->text, "ROLLBACK") ||
+            slice_ieq(t->text, "END") || slice_ieq(t->text, "SAVEPOINT") || slice_ieq(t->text, "RELEASE") ||
+            slice_ieq(t->text, "START")) return parse_transaction(p);
+        if (slice_ieq(t->text, "ATTACH") || slice_ieq(t->text, "DETACH")) return parse_attach(p);
+        if (slice_ieq(t->text, "TRUNCATE")) return parse_truncate(p);
+    }
+    if (t->type == SQ_OP && slice_eq(t->raw, "(")) return parse_query(p);
+    q_unexpected(p, "a SQL statement");
+    return nullptr;
+}
+
+static SNode *parse_script_tokens(SqlToken *toks, int ntoks) {
+    QParser p;
+    p.t = toks;
+    p.n = ntoks;
+    p.i = 0;
+    SNode *script = qn_new(Q_SCRIPT, 1, 1);
+    while (1) {
+        while (accept_op(&p, ";")) { }
+        if (qcur(&p)->type == SQ_EOF) break;
+        qn_addv(script, parse_statement(&p));
+        if (qcur(&p)->type == SQ_EOF) break;
+        if (!accept_op(&p, ";")) q_unexpected(&p, "`;' or end of input");
+    }
+    return script;
+}
+
+#endif
