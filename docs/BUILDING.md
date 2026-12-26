@@ -207,7 +207,8 @@ On macOS also clear the quarantine flag if Gatekeeper blocks it:
   the games build on Linux — the games link a no-op window stub
   (`src/mac_window_stub.c`) and are driven headlessly with `--selftest`,
   `--bench`, or the CLI flags in each project README. The workflow skips
-  the rest: `macos-computer-use` is macOS-only by design; `macos-launcher`,
+  the rest: `macos-computer-use` is macOS-only by design; `caudacity` needs
+  SDL3 development files (`libsdl3-dev`) on Linux; `macos-launcher`,
   `cbrowser`, `smoo`, `theos-reader` and `sewing-pattern` compile their C+
   core on Linux but their entry point calls the AppKit `*_gui` shim, which has
   no non-macOS stub.

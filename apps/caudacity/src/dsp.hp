@@ -1,0 +1,902 @@
+/*
+ * dsp.hp — buffer management, DSP operations, undo/redo and the editing
+ * session used by both the CLI command chain and the SDL3 GUI.
+ *
+ * All samples are interleaved float32; ranges are half-open frame ranges
+ * [start, end). Every mutating session operation first snapshots the buffer
+ * onto the undo stack, so any edit can be undone and redone.
+ */
+#ifndef CAUDACITY_DSP_HP
+#define CAUDACITY_DSP_HP
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdarg.h>
+#include <math.h>
+#include "caudacity.h"
+
+#define CAU_PI 3.14159265358979323846
+
+/* ------------------------------------------------------------------ */
+/* Buffer management                                                   */
+/* ------------------------------------------------------------------ */
+
+void audio_init(Audio *a) {
+    a->channels = 1;
+    a->rate = 44100;
+    a->frames = 0;
+    a->cap = 0;
+    a->data = NULL;
+}
+
+void audio_free(Audio *a) {
+    if (a->data != NULL)
+        free(a->data);
+    a->data = NULL;
+    a->frames = 0;
+    a->cap = 0;
+}
+
+int audio_reserve(Audio *a, size_t frames) {
+    size_t need;
+    float *p;
+    if (a->channels < 1)
+        a->channels = 1;
+    if (frames > (size_t)1 << 30)
+        return 0;
+    need = frames * (size_t)a->channels;
+    if (frames <= a->cap && a->data != NULL)
+        return 1;
+    if (a->data == NULL)
+        a->cap = 0;
+    if (a->cap < 64)
+        a->cap = 64;
+    while (a->cap < frames) {
+        if (a->cap > ((size_t)1 << 40) / 2)
+            return 0;
+        a->cap *= 2;
+    }
+    p = (float *)realloc(a->data, a->cap * (size_t)a->channels * sizeof(float));
+    if (p == NULL)
+        return 0;
+    a->data = p;
+    (void)need;
+    return 1;
+}
+
+int audio_resize(Audio *a, size_t frames) {
+    size_t old;
+    if (!audio_reserve(a, frames))
+        return 0;
+    old = a->frames;
+    if (frames > old)
+        memset(a->data + old * (size_t)a->channels, 0, (frames - old) * (size_t)a->channels * sizeof(float));
+    a->frames = frames;
+    return 1;
+}
+
+int audio_set(Audio *a, int channels, int rate, size_t frames) {
+    float *fresh = NULL;
+    if (channels < 1 || channels > CAU_MAX_CHANNELS || rate < 1)
+        return 0;
+    if (a->channels != channels) {
+        if (frames > 0) {
+            fresh = (float *)calloc(frames * (size_t)channels, sizeof(float));
+            if (fresh == NULL)
+                return 0;
+        }
+        audio_free(a);
+        a->channels = channels;
+        a->data = fresh;
+        a->cap = frames;
+        a->frames = frames;
+    } else {
+        if (!audio_resize(a, frames))
+            return 0;
+        if (frames > 0)
+            memset(a->data, 0, frames * (size_t)channels * sizeof(float));
+    }
+    a->rate = rate;
+    return 1;
+}
+
+int audio_clone(Audio *dst, const Audio *src) {
+    Audio tmp;
+    audio_init(&tmp);
+    if (!audio_set(&tmp, src->channels, src->rate, src->frames))
+        return 0;
+    if (src->frames > 0)
+        memcpy(tmp.data, src->data, src->frames * (size_t)src->channels * sizeof(float));
+    audio_free(dst);
+    *dst = tmp;
+    return 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* Measurements                                                        */
+/* ------------------------------------------------------------------ */
+
+double dsp_peak(const Audio *a, size_t start, size_t end) {
+    double peak = 0.0;
+    size_t i;
+    if (end > a->frames)
+        end = a->frames;
+    if (start >= end)
+        return 0.0;
+    for (i = start * (size_t)a->channels; i < end * (size_t)a->channels; i++) {
+        double v = fabs((double)a->data[i]);
+        if (v > peak)
+            peak = v;
+    }
+    return peak;
+}
+
+double dsp_peak_db(const Audio *a, size_t start, size_t end) {
+    double p = dsp_peak(a, start, end);
+    if (p <= 0.0)
+        return -INFINITY;
+    return 20.0 * log10(p);
+}
+
+double dsp_rms(const Audio *a, size_t start, size_t end) {
+    double sum = 0.0;
+    size_t i, n;
+    if (end > a->frames)
+        end = a->frames;
+    if (start >= end)
+        return 0.0;
+    n = (end - start) * (size_t)a->channels;
+    for (i = start * (size_t)a->channels; i < end * (size_t)a->channels; i++)
+        sum += (double)a->data[i] * (double)a->data[i];
+    return sqrt(sum / (double)n);
+}
+
+double dsp_rms_db(const Audio *a, size_t start, size_t end) {
+    double r = dsp_rms(a, start, end);
+    if (r <= 0.0)
+        return -INFINITY;
+    return 20.0 * log10(r);
+}
+
+/* ------------------------------------------------------------------ */
+/* Gain, normalize, silence, fade, reverse                             */
+/* ------------------------------------------------------------------ */
+
+int dsp_gain(Audio *a, size_t start, size_t end, double gain) {
+    size_t i;
+    if (a->data == NULL || start > a->frames || end > a->frames || start > end)
+        return 0;
+    for (i = start * (size_t)a->channels; i < end * (size_t)a->channels; i++)
+        a->data[i] = (float)((double)a->data[i] * gain);
+    return 1;
+}
+
+int dsp_gain_db(Audio *a, size_t start, size_t end, double db) {
+    double g;
+    if (db != db || db < -200.0 || db > 200.0)
+        return 0;
+    g = pow(10.0, db / 20.0);
+    return dsp_gain(a, start, end, g);
+}
+
+int dsp_normalize(Audio *a, size_t start, size_t end, double peak_db, double *out_gain) {
+    double peak, target, g;
+    if (peak_db != peak_db || peak_db > 0.0 || peak_db < -120.0)
+        return 0;
+    if (a->data == NULL || start > a->frames || end > a->frames || start > end)
+        return 0;
+    peak = dsp_peak(a, start, end);
+    if (out_gain != NULL)
+        *out_gain = 1.0;
+    if (peak <= 1e-12)
+        return 1;
+    target = pow(10.0, peak_db / 20.0);
+    g = target / peak;
+    if (out_gain != NULL)
+        *out_gain = g;
+    return dsp_gain(a, start, end, g);
+}
+
+/* Linear fade: the first sample of a fade-in is silent and the gain ramps to
+ * unity over fade_frames; a fade-out ends silent on the last sample. */
+int dsp_fade(Audio *a, size_t start, size_t end, int fade_in, size_t fade_frames) {
+    size_t len, n, i, base, c;
+    if (a->data == NULL || start > a->frames || end > a->frames || start > end)
+        return 0;
+    len = end - start;
+    n = fade_frames;
+    if (n > len)
+        n = len;
+    if (n == 0)
+        return 1;
+    base = fade_in ? start : (end - n);
+    for (i = 0; i < n; i++) {
+        double g;
+        if (fade_in)
+            g = (double)i / (double)n;
+        else
+            g = (double)(n - 1 - i) / (double)n;
+        for (c = 0; c < (size_t)a->channels; c++) {
+            size_t idx = (base + i) * (size_t)a->channels + c;
+            a->data[idx] = (float)((double)a->data[idx] * g);
+        }
+    }
+    return 1;
+}
+
+int dsp_silence(Audio *a, size_t start, size_t end) {
+    if (a->data == NULL || start > a->frames || end > a->frames || start > end)
+        return 0;
+    if (end > start)
+        memset(a->data + start * (size_t)a->channels, 0, (end - start) * (size_t)a->channels * sizeof(float));
+    return 1;
+}
+
+int dsp_reverse(Audio *a, size_t start, size_t end) {
+    size_t i, j;
+    int c;
+    if (a->data == NULL || start > a->frames || end > a->frames || start > end)
+        return 0;
+    i = start;
+    j = end;
+    while (i + 1 < j) {
+        j--;
+        for (c = 0; c < a->channels; c++) {
+            float t = a->data[i * (size_t)a->channels + (size_t)c];
+            a->data[i * (size_t)a->channels + (size_t)c] = a->data[j * (size_t)a->channels + (size_t)c];
+            a->data[j * (size_t)a->channels + (size_t)c] = t;
+        }
+        i++;
+    }
+    return 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* Cut / insert / trim / channels                                      */
+/* ------------------------------------------------------------------ */
+
+int dsp_delete(Audio *a, size_t start, size_t end) {
+    size_t tail;
+    if (a->data == NULL || start > a->frames || end > a->frames || start > end)
+        return 0;
+    tail = a->frames - end;
+    if (tail > 0)
+        memmove(a->data + start * (size_t)a->channels,
+                a->data + end * (size_t)a->channels,
+                tail * (size_t)a->channels * sizeof(float));
+    a->frames = a->frames - (end - start);
+    return 1;
+}
+
+/* Insert `frames` interleaved frames at `at`, converting channels if needed. */
+int dsp_insert(Audio *a, size_t at, const float *src, size_t frames, int src_channels) {
+    size_t tail;
+    int c, d;
+    if (src_channels < 1 || src_channels > CAU_MAX_CHANNELS)
+        return 0;
+    if (at > a->frames)
+        return 0;
+    if (frames == 0)
+        return 1;
+    if (src == NULL)
+        return 0;
+    if (frames > ((size_t)1 << 30) - a->frames)
+        return 0;
+    tail = a->frames - at;
+    if (!audio_resize(a, a->frames + frames))
+        return 0;
+    if (tail > 0)
+        memmove(a->data + (at + frames) * (size_t)a->channels,
+                a->data + at * (size_t)a->channels,
+                tail * (size_t)a->channels * sizeof(float));
+    if (src_channels == a->channels) {
+        memcpy(a->data + at * (size_t)a->channels, src, frames * (size_t)a->channels * sizeof(float));
+    } else {
+        for (size_t i = 0; i < frames; i++) {
+            if (src_channels > a->channels) {
+                for (d = 0; d < a->channels; d++) {
+                    double sum = 0.0;
+                    int step = src_channels / a->channels;
+                    for (c = 0; c < step; c++)
+                        sum += (double)src[i * (size_t)src_channels + (size_t)(d * step + c)];
+                    a->data[(at + i) * (size_t)a->channels + (size_t)d] = (float)(sum / step);
+                }
+            } else {
+                for (d = 0; d < a->channels; d++)
+                    a->data[(at + i) * (size_t)a->channels + (size_t)d] = src[i * (size_t)src_channels];
+            }
+        }
+    }
+    return 1;
+}
+
+int dsp_trim(Audio *a, size_t start, size_t end) {
+    size_t keep;
+    if (a->data == NULL || start > a->frames || end > a->frames || start >= end)
+        return 0;
+    keep = end - start;
+    if (start > 0)
+        memmove(a->data, a->data + start * (size_t)a->channels, keep * (size_t)a->channels * sizeof(float));
+    a->frames = keep;
+    return 1;
+}
+
+/* Mono <-> stereo (and N -> M average/downmix, duplicate/upmix). */
+int dsp_convert_channels(Audio *a, int new_channels) {
+    int old_channels, c, d;
+    size_t i;
+    float *fresh;
+    if (new_channels < 1 || new_channels > CAU_MAX_CHANNELS)
+        return 0;
+    if (a->channels == new_channels)
+        return 1;
+    old_channels = a->channels;
+    fresh = (float *)malloc((a->frames > 0 ? a->frames : 1) * (size_t)new_channels * sizeof(float));
+    if (fresh == NULL)
+        return 0;
+    for (i = 0; i < a->frames; i++) {
+        if (new_channels < old_channels) {
+            int step = old_channels / new_channels;
+            for (d = 0; d < new_channels; d++) {
+                double sum = 0.0;
+                for (c = 0; c < step; c++)
+                    sum += (double)a->data[i * (size_t)old_channels + (size_t)(d * step + c)];
+                fresh[i * (size_t)new_channels + (size_t)d] = (float)(sum / step);
+            }
+        } else {
+            for (d = 0; d < new_channels; d++)
+                fresh[i * (size_t)new_channels + (size_t)d] = a->data[i * (size_t)old_channels + (size_t)(d % old_channels)];
+        }
+    }
+    free(a->data);
+    a->data = fresh;
+    a->channels = new_channels;
+    a->cap = a->frames;
+    return 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* Biquad filters (RBJ audio EQ cookbook)                              */
+/* ------------------------------------------------------------------ */
+
+static int biquad_valid_freq(double rate, double freq) {
+    return rate > 0.0 && freq > 0.0 && freq < rate * 0.5;
+}
+
+static void biquad_set(Biquad *q, double b0, double b1, double b2, double a0, double a1, double a2) {
+    if (a0 == 0.0)
+        a0 = 1.0;
+    q->b0 = b0 / a0;
+    q->b1 = b1 / a0;
+    q->b2 = b2 / a0;
+    q->a1 = a1 / a0;
+    q->a2 = a2 / a0;
+}
+
+int biquad_lowpass(Biquad *q, double rate, double freq, double qval) {
+    double w0, cw, alpha;
+    if (!biquad_valid_freq(rate, freq))
+        return 0;
+    if (qval <= 0.0)
+        qval = 0.7071067811865476;
+    w0 = 2.0 * CAU_PI * freq / rate;
+    cw = cos(w0);
+    alpha = sin(w0) / (2.0 * qval);
+    biquad_set(q, (1.0 - cw) / 2.0, 1.0 - cw, (1.0 - cw) / 2.0, 1.0 + alpha, -2.0 * cw, 1.0 - alpha);
+    return 1;
+}
+
+int biquad_highpass(Biquad *q, double rate, double freq, double qval) {
+    double w0, cw, alpha;
+    if (!biquad_valid_freq(rate, freq))
+        return 0;
+    if (qval <= 0.0)
+        qval = 0.7071067811865476;
+    w0 = 2.0 * CAU_PI * freq / rate;
+    cw = cos(w0);
+    alpha = sin(w0) / (2.0 * qval);
+    biquad_set(q, (1.0 + cw) / 2.0, -(1.0 + cw), (1.0 + cw) / 2.0, 1.0 + alpha, -2.0 * cw, 1.0 - alpha);
+    return 1;
+}
+
+int biquad_peaking(Biquad *q, double rate, double freq, double qval, double gain_db) {
+    double A, w0, cw, alpha;
+    if (!biquad_valid_freq(rate, freq) || gain_db != gain_db || gain_db < -60.0 || gain_db > 60.0)
+        return 0;
+    if (qval <= 0.0)
+        qval = 1.0;
+    A = pow(10.0, gain_db / 40.0);
+    w0 = 2.0 * CAU_PI * freq / rate;
+    cw = cos(w0);
+    alpha = sin(w0) / (2.0 * qval);
+    biquad_set(q, 1.0 + alpha * A, -2.0 * cw, 1.0 - alpha * A, 1.0 + alpha / A, -2.0 * cw, 1.0 - alpha / A);
+    return 1;
+}
+
+int biquad_lowshelf(Biquad *q, double rate, double freq, double gain_db) {
+    double A, w0, cw, alpha, sa, ap1, am1;
+    if (!biquad_valid_freq(rate, freq) || gain_db != gain_db || gain_db < -60.0 || gain_db > 60.0)
+        return 0;
+    A = pow(10.0, gain_db / 40.0);
+    w0 = 2.0 * CAU_PI * freq / rate;
+    cw = cos(w0);
+    alpha = sin(w0) / 2.0 * sqrt(2.0); /* shelf slope S = 1 */
+    sa = 2.0 * sqrt(A) * alpha;
+    ap1 = A + 1.0;
+    am1 = A - 1.0;
+    biquad_set(q,
+               A * (ap1 - am1 * cw + sa),
+               2.0 * A * (am1 - ap1 * cw),
+               A * (ap1 - am1 * cw - sa),
+               ap1 + am1 * cw + sa,
+               -2.0 * (am1 + ap1 * cw),
+               ap1 + am1 * cw - sa);
+    return 1;
+}
+
+int biquad_highshelf(Biquad *q, double rate, double freq, double gain_db) {
+    double A, w0, cw, alpha, sa, ap1, am1;
+    if (!biquad_valid_freq(rate, freq) || gain_db != gain_db || gain_db < -60.0 || gain_db > 60.0)
+        return 0;
+    A = pow(10.0, gain_db / 40.0);
+    w0 = 2.0 * CAU_PI * freq / rate;
+    cw = cos(w0);
+    alpha = sin(w0) / 2.0 * sqrt(2.0);
+    sa = 2.0 * sqrt(A) * alpha;
+    ap1 = A + 1.0;
+    am1 = A - 1.0;
+    biquad_set(q,
+               A * (ap1 + am1 * cw + sa),
+               -2.0 * A * (am1 + ap1 * cw),
+               A * (ap1 + am1 * cw - sa),
+               ap1 - am1 * cw + sa,
+               2.0 * (am1 - ap1 * cw),
+               ap1 - am1 * cw - sa);
+    return 1;
+}
+
+void dsp_biquad_apply(Audio *a, size_t start, size_t end, const Biquad *q) {
+    int c;
+    if (a->data == NULL || q == NULL)
+        return;
+    if (end > a->frames)
+        end = a->frames;
+    if (start >= end)
+        return;
+    for (c = 0; c < a->channels; c++) {
+        double z1 = 0.0, z2 = 0.0;
+        for (size_t i = start; i < end; i++) {
+            double x = (double)a->data[i * (size_t)a->channels + (size_t)c];
+            double y = q->b0 * x + z1;
+            z1 = q->b1 * x - q->a1 * y + z2;
+            z2 = q->b2 * x - q->a2 * y;
+            a->data[i * (size_t)a->channels + (size_t)c] = (float)y;
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* History                                                             */
+/* ------------------------------------------------------------------ */
+
+void history_clear(Session *s) {
+    int i;
+    for (i = 0; i < s->hist.undo_n; i++)
+        free(s->hist.undo[i].data);
+    for (i = 0; i < s->hist.redo_n; i++)
+        free(s->hist.redo[i].data);
+    s->hist.undo_n = 0;
+    s->hist.redo_n = 0;
+}
+
+static int history_grow(Snapshot **arr, int *cap, int n) {
+    Snapshot *p;
+    int nc;
+    if (n < *cap)
+        return 1;
+    nc = (*cap == 0) ? 8 : (*cap * 2);
+    p = (Snapshot *)realloc(*arr, (size_t)nc * sizeof(Snapshot));
+    if (p == NULL)
+        return 0;
+    *arr = p;
+    *cap = nc;
+    return 1;
+}
+
+static void history_trim(Session *s) {
+    size_t total = 0;
+    int i;
+    for (i = 0; i < s->hist.undo_n; i++)
+        total += s->hist.undo[i].frames * (size_t)s->hist.undo[i].channels * sizeof(float);
+    while (s->hist.undo_n > 1 && (s->hist.undo_n > s->hist.limit || total > s->hist.bytes_limit)) {
+        total -= s->hist.undo[0].frames * (size_t)s->hist.undo[0].channels * sizeof(float);
+        free(s->hist.undo[0].data);
+        memmove(&s->hist.undo[0], &s->hist.undo[1], (size_t)(s->hist.undo_n - 1) * sizeof(Snapshot));
+        s->hist.undo_n--;
+    }
+}
+
+int history_push(Session *s) {
+    Snapshot snap;
+    float *copy = NULL;
+    size_t bytes = s->a.frames * (size_t)s->a.channels * sizeof(float);
+    if (bytes > 0) {
+        copy = (float *)malloc(bytes);
+        if (copy == NULL)
+            return 0;
+        memcpy(copy, s->a.data, bytes);
+    }
+    snap.data = copy;
+    snap.frames = s->a.frames;
+    snap.channels = s->a.channels;
+    snap.rate = s->a.rate;
+    if (!history_grow(&s->hist.undo, &s->hist.undo_cap, s->hist.undo_n)) {
+        free(copy);
+        return 0;
+    }
+    s->hist.undo[s->hist.undo_n++] = snap;
+    {
+        int i;
+        for (i = 0; i < s->hist.redo_n; i++)
+            free(s->hist.redo[i].data);
+        s->hist.redo_n = 0;
+    }
+    history_trim(s);
+    return 1;
+}
+
+static void audio_take(Audio *a, Snapshot *snap) {
+    free(a->data);
+    a->data = snap->data;
+    a->frames = snap->frames;
+    a->channels = snap->channels;
+    a->rate = snap->rate;
+    a->cap = snap->frames;
+    snap->data = NULL;
+}
+
+int history_undo(Session *s) {
+    Snapshot cur, prev;
+    if (s->hist.undo_n <= 0)
+        return 0;
+    prev = s->hist.undo[--s->hist.undo_n];
+    cur.data = NULL;
+    cur.frames = s->a.frames;
+    cur.channels = s->a.channels;
+    cur.rate = s->a.rate;
+    if (s->a.frames > 0) {
+        size_t bytes = s->a.frames * (size_t)s->a.channels * sizeof(float);
+        cur.data = (float *)malloc(bytes);
+        if (cur.data == NULL) {
+            s->hist.undo_n++;
+            return 0;
+        }
+        memcpy(cur.data, s->a.data, bytes);
+    }
+    if (!history_grow(&s->hist.redo, &s->hist.redo_cap, s->hist.redo_n)) {
+        free(cur.data);
+        s->hist.undo_n++;
+        return 0;
+    }
+    s->hist.redo[s->hist.redo_n++] = cur;
+    audio_take(&s->a, &prev);
+    s->dirty = 1;
+    if (s->a.frames == 0) {
+        s->cursor = 0;
+        s->sel_active = 0;
+    } else {
+        if (s->cursor > s->a.frames)
+            s->cursor = s->a.frames;
+        if (s->sel_active) {
+            if (s->sel_b > s->a.frames)
+                s->sel_b = s->a.frames;
+            if (s->sel_a >= s->sel_b)
+                s->sel_active = 0;
+        }
+    }
+    return 1;
+}
+
+int history_redo(Session *s) {
+    Snapshot cur, next;
+    if (s->hist.redo_n <= 0)
+        return 0;
+    next = s->hist.redo[--s->hist.redo_n];
+    cur.data = NULL;
+    cur.frames = s->a.frames;
+    cur.channels = s->a.channels;
+    cur.rate = s->a.rate;
+    if (s->a.frames > 0) {
+        size_t bytes = s->a.frames * (size_t)s->a.channels * sizeof(float);
+        cur.data = (float *)malloc(bytes);
+        if (cur.data == NULL) {
+            s->hist.redo_n++;
+            return 0;
+        }
+        memcpy(cur.data, s->a.data, bytes);
+    }
+    if (!history_grow(&s->hist.undo, &s->hist.undo_cap, s->hist.undo_n)) {
+        free(cur.data);
+        s->hist.redo_n++;
+        return 0;
+    }
+    s->hist.undo[s->hist.undo_n++] = cur;
+    audio_take(&s->a, &next);
+    s->dirty = 1;
+    if (s->cursor > s->a.frames)
+        s->cursor = s->a.frames;
+    if (s->sel_active) {
+        if (s->sel_b > s->a.frames)
+            s->sel_b = s->a.frames;
+        if (s->sel_a >= s->sel_b)
+            s->sel_active = 0;
+    }
+    return 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* Session                                                             */
+/* ------------------------------------------------------------------ */
+
+void session_init(Session *s) {
+    memset(s, 0, sizeof(*s));
+    audio_init(&s->a);
+    audio_init(&s->clip);
+    s->hist.limit = 64;
+    s->hist.bytes_limit = (size_t)512 * 1024 * 1024;
+    s->export_fmt = CAU_FMT_WAV16;
+    s->status[0] = '\0';
+}
+
+void session_free(Session *s) {
+    audio_free(&s->a);
+    audio_free(&s->clip);
+    history_clear(s);
+    free(s->hist.undo);
+    free(s->hist.redo);
+    s->hist.undo = NULL;
+    s->hist.redo = NULL;
+    s->hist.undo_cap = 0;
+    s->hist.redo_cap = 0;
+}
+
+void session_set_audio(Session *s, Audio *a, const char *path) {
+    audio_free(&s->a);
+    s->a = *a;
+    a->data = NULL;
+    a->frames = 0;
+    a->cap = 0;
+    history_clear(s);
+    s->dirty = 0;
+    s->cursor = 0;
+    s->sel_active = 0;
+    s->sel_a = 0;
+    s->sel_b = 0;
+    if (path != NULL)
+        snprintf(s->path, sizeof(s->path), "%s", path);
+    else
+        s->path[0] = '\0';
+}
+
+void session_selection_clear(Session *s) {
+    s->sel_active = 0;
+    s->sel_a = 0;
+    s->sel_b = 0;
+}
+
+void session_selection_set(Session *s, size_t a, size_t b) {
+    if (a > b) {
+        size_t t = a;
+        a = b;
+        b = t;
+    }
+    if (b > s->a.frames)
+        b = s->a.frames;
+    if (a > s->a.frames)
+        a = s->a.frames;
+    if (a == b) {
+        s->sel_active = 0;
+        s->sel_a = s->sel_b = 0;
+        return;
+    }
+    s->sel_active = 1;
+    s->sel_a = a;
+    s->sel_b = b;
+}
+
+int session_selection_or_all(const Session *s, size_t *start, size_t *end) {
+    if (s->sel_active && s->sel_b > s->sel_a) {
+        *start = s->sel_a;
+        *end = s->sel_b;
+    } else {
+        *start = 0;
+        *end = s->a.frames;
+    }
+    return s->sel_active;
+}
+
+void session_status(Session *s, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(s->status, sizeof(s->status), fmt, ap);
+    va_end(ap);
+}
+
+int session_copy(Session *s, size_t start, size_t end) {
+    if (start >= end || end > s->a.frames)
+        return 0;
+    audio_free(&s->clip);
+    audio_init(&s->clip);
+    if (!audio_set(&s->clip, s->a.channels, s->a.rate, end - start))
+        return 0;
+    memcpy(s->clip.data, s->a.data + start * (size_t)s->a.channels, (end - start) * (size_t)s->a.channels * sizeof(float));
+    s->has_clip = 1;
+    return 1;
+}
+
+int session_cut(Session *s, size_t start, size_t end) {
+    if (start >= end || end > s->a.frames)
+        return 0;
+    if (!history_push(s))
+        return 0;
+    if (!session_copy(s, start, end)) {
+        (void)history_undo(s);
+        return 0;
+    }
+    dsp_delete(&s->a, start, end);
+    if (s->cursor > s->a.frames)
+        s->cursor = s->a.frames;
+    s->cursor = start;
+    session_selection_clear(s);
+    s->dirty = 1;
+    return 1;
+}
+
+int session_paste(Session *s, size_t at) {
+    if (!s->has_clip || s->clip.frames == 0 || at > s->a.frames)
+        return 0;
+    if (s->a.frames == 0) {
+        if (!history_push(s))
+            return 0;
+        if (!audio_set(&s->a, s->clip.channels, s->clip.rate, s->clip.frames))
+            return 0;
+        memcpy(s->a.data, s->clip.data, s->clip.frames * (size_t)s->clip.channels * sizeof(float));
+    } else {
+        if (!history_push(s))
+            return 0;
+        if (!dsp_insert(&s->a, at, s->clip.data, s->clip.frames, s->clip.channels)) {
+            (void)history_undo(s);
+            return 0;
+        }
+    }
+    s->cursor = at + s->clip.frames;
+    if (s->cursor > s->a.frames)
+        s->cursor = s->a.frames;
+    s->dirty = 1;
+    return 1;
+}
+
+int session_trim(Session *s, size_t start, size_t end) {
+    if (start >= end || end > s->a.frames)
+        return 0;
+    if (!history_push(s))
+        return 0;
+    dsp_trim(&s->a, start, end);
+    s->cursor = 0;
+    session_selection_clear(s);
+    s->dirty = 1;
+    return 1;
+}
+
+int session_silence(Session *s, size_t start, size_t end) {
+    if (start >= end || end > s->a.frames)
+        return 0;
+    if (!history_push(s))
+        return 0;
+    dsp_silence(&s->a, start, end);
+    s->dirty = 1;
+    return 1;
+}
+
+int session_fade(Session *s, size_t start, size_t end, int fade_in, size_t fade_frames) {
+    if (start >= end || end > s->a.frames || fade_frames == 0)
+        return 0;
+    if (!history_push(s))
+        return 0;
+    dsp_fade(&s->a, start, end, fade_in, fade_frames);
+    s->dirty = 1;
+    return 1;
+}
+
+int session_normalize(Session *s, size_t start, size_t end, double peak_db) {
+    if (start >= end || end > s->a.frames)
+        return 0;
+    if (peak_db != peak_db || peak_db > 0.0 || peak_db < -120.0)
+        return 0;
+    if (!history_push(s))
+        return 0;
+    dsp_normalize(&s->a, start, end, peak_db, NULL);
+    s->dirty = 1;
+    return 1;
+}
+
+int session_amplify(Session *s, size_t start, size_t end, double db) {
+    if (start >= end || end > s->a.frames || db != db || db < -200.0 || db > 200.0)
+        return 0;
+    if (!history_push(s))
+        return 0;
+    dsp_gain_db(&s->a, start, end, db);
+    s->dirty = 1;
+    return 1;
+}
+
+int session_reverse(Session *s, size_t start, size_t end) {
+    if (start >= end || end > s->a.frames)
+        return 0;
+    if (!history_push(s))
+        return 0;
+    dsp_reverse(&s->a, start, end);
+    s->dirty = 1;
+    return 1;
+}
+
+int session_eq(Session *s, size_t start, size_t end, int band, double freq, double gain_db, double qval) {
+    Biquad q;
+    int ok = 0;
+    if (start >= end || end > s->a.frames)
+        return 0;
+    if (band == 0)
+        ok = biquad_lowshelf(&q, (double)s->a.rate, freq, gain_db);
+    else if (band == 1)
+        ok = biquad_peaking(&q, (double)s->a.rate, freq, qval, gain_db);
+    else if (band == 2)
+        ok = biquad_highshelf(&q, (double)s->a.rate, freq, gain_db);
+    if (!ok)
+        return 0;
+    if (!history_push(s))
+        return 0;
+    dsp_biquad_apply(&s->a, start, end, &q);
+    s->dirty = 1;
+    return 1;
+}
+
+int session_filter(Session *s, size_t start, size_t end, int highpass, double freq, double qval) {
+    Biquad q;
+    int ok;
+    if (start >= end || end > s->a.frames)
+        return 0;
+    ok = highpass ? biquad_highpass(&q, (double)s->a.rate, freq, qval)
+                  : biquad_lowpass(&q, (double)s->a.rate, freq, qval);
+    if (!ok)
+        return 0;
+    if (!history_push(s))
+        return 0;
+    dsp_biquad_apply(&s->a, start, end, &q);
+    s->dirty = 1;
+    return 1;
+}
+
+int session_convert_channels(Session *s, int channels) {
+    if (channels < 1 || channels > CAU_MAX_CHANNELS || channels == s->a.channels)
+        return channels >= 1 && channels <= CAU_MAX_CHANNELS;
+    if (!history_push(s))
+        return 0;
+    if (!dsp_convert_channels(&s->a, channels)) {
+        (void)history_undo(s);
+        return 0;
+    }
+    s->sel_active = 0;
+    s->dirty = 1;
+    return 1;
+}
+
+int session_undo(Session *s) {
+    return history_undo(s);
+}
+
+int session_redo(Session *s) {
+    return history_redo(s);
+}
+
+#endif
