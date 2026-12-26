@@ -1,0 +1,1382 @@
+/*
+ * cdb_gui.hp - cdbstudio SDL3 interface (included by cdbstudio.cp).
+ *
+ * Immediate-mode UI drawn with the SDL3 renderer (SDL_RenderDebugText 8x8
+ * font). The same draw code runs against a real window and against an
+ * off-screen software surface for `--render out.bmp` headless frames.
+ */
+#ifndef CDB_GUI_HP
+#define CDB_GUI_HP
+
+#include <SDL3/SDL.h>
+#include "cdbstudio.h"
+
+#define UI_LW 1024
+#define UI_LH 680
+#define UI_HEADER_H 34
+#define UI_TOOLBAR_H 30
+#define UI_SIDEBAR_W 214
+#define UI_STATUS_H 26
+#define UI_ROW_H 18
+#define UI_HEAD_H 20
+#define UI_BTN_H 20
+#define UI_GRID_ROWID_W 56
+#define UI_COLS_MAX 192
+#define UI_SQL_MAX 4096
+#define UI_MAX_ROWS 190
+
+enum {
+    BTN_NONE = 0,
+    BTN_TAB_DATA,
+    BTN_TAB_SQL,
+    BTN_TAB_SCHEMA,
+    BTN_TAB_HIST,
+    BTN_RUN,
+    BTN_RELOAD,
+    BTN_ADD_ROW,
+    BTN_DEL_ROW,
+    BTN_SAVE_CSV,
+    BTN_EXPORT_CSV,
+    BTN_EXPORT_JSON,
+    BTN_CLEAR_SQL,
+    BTN_CLEAR_HIST
+};
+
+typedef struct {
+    CdbConn conn;
+    int connected;
+    char db_label[CDB_PATH_MAX];
+    CdbTableList tables;
+    int sel_table;
+    CdbResult grid;
+    int grid_loaded;
+    char grid_table[256];
+    int colw[UI_COLS_MAX];
+    int sel_row;
+    int sel_col;
+    int first_row;
+    int first_col;
+    int editing;
+    char edit_buf[1024];
+    int edit_len;
+    char sql[UI_SQL_MAX];
+    int sql_len;
+    int sql_cursor;
+    CdbResult qres;
+    int qres_valid;
+    char qerr[512];
+    CdbColumnList cols;
+    int cols_loaded;
+    char ddl[4096];
+    CdbHistList hist;
+    int tab; /* 0 data, 1 sql, 2 schema, 3 history */
+    char status[512];
+    int status_err;
+    char hist_path[CDB_PATH_MAX];
+    char export_dir[CDB_PATH_MAX];
+    float mx;
+    float my;
+    float grid_x;
+    float grid_y;
+    float grid_w;
+    float grid_h;
+    int grid_rows_visible;
+    int hist_hits[24];
+    int hist_hit_count;
+    int export_seq;
+} CdbApp;
+
+typedef struct {
+    float x;
+    float y;
+    float w;
+    float h;
+    int id;
+    int enabled;
+} UiBtn;
+
+static CdbApp g_app;
+static CPLUS_NULLABLE SDL_Renderer *g_ren = NULL;
+static float g_scale = 1.5f;
+static UiBtn g_btns[48];
+static int g_nbtns = 0;
+
+/* ---------- drawing primitives ---------- */
+
+static void ui_rect(float x, float y, float w, float h, int r, int g, int b) {
+    if (g_ren == NULL) return;
+    SDL_SetRenderDrawColor(g_ren, (Uint8)r, (Uint8)g, (Uint8)b, 255);
+    SDL_FRect rc;
+    rc.x = x;
+    rc.y = y;
+    rc.w = w;
+    rc.h = h;
+    SDL_RenderFillRect(g_ren, &rc);
+}
+
+static void ui_frame(float x, float y, float w, float h, int r, int g, int b) {
+    ui_rect(x, y, w, 1, r, g, b);
+    ui_rect(x, y + h - 1, w, 1, r, g, b);
+    ui_rect(x, y, 1, h, r, g, b);
+    ui_rect(x + w - 1, y, 1, h, r, g, b);
+}
+
+static void ui_text(float x, float y, const char *s, int r, int g, int b) {
+    if (g_ren == NULL || s == NULL) return;
+    SDL_SetRenderDrawColor(g_ren, (Uint8)r, (Uint8)g, (Uint8)b, 255);
+    SDL_RenderDebugText(g_ren, x, y, s);
+}
+
+static float ui_textw(const char *s) {
+    return (float)strlen(s != NULL ? s : "") * 8.0f;
+}
+
+/* Print at most maxw logical px of text; control bytes become spaces, bytes
+ * above ASCII become '?' because the SDL debug font is 7-bit ASCII. */
+static void ui_text_fit(float x, float y, float maxw, const char *s, int r, int g, int b) {
+    char tmp[512];
+    int maxchars = (int)(maxw / 8.0f);
+    if (maxchars < 1 || s == NULL) return;
+    if (maxchars > 509) maxchars = 509;
+    int n = 0;
+    for (const unsigned char *p = (const unsigned char *)s; *p != '\0' && n < maxchars; p++) {
+        if (*p == '\n' || *p == '\r' || *p == '\t') tmp[n++] = ' ';
+        else if (*p < 0x20) tmp[n++] = ' ';
+        else if (*p >= 0x80) tmp[n++] = '?';
+        else tmp[n++] = (char)*p;
+        if (n == maxchars && p[1] != '\0') {
+            if (maxchars > 3) {
+                tmp[n - 2] = '.';
+                tmp[n - 1] = '.';
+            }
+            break;
+        }
+    }
+    tmp[n] = '\0';
+    ui_text(x, y, tmp, r, g, b);
+}
+
+static void ui_button_begin(void) {
+    g_nbtns = 0;
+}
+
+static void ui_button_w(float x, float y, float w, const char *label, int id, int enabled, int active) {
+    int hover = enabled && g_app.mx >= x && g_app.mx < x + w && g_app.my >= y && g_app.my < y + UI_BTN_H;
+    float tx = x + 8.0f;
+    float tw = ui_textw(label);
+    if (tw + 16.0f < w) tx = x + (w - tw) / 2.0f;
+    if (enabled) {
+        if (active) ui_rect(x, y, w, UI_BTN_H, 52, 104, 172);
+        else if (hover) ui_rect(x, y, w, UI_BTN_H, 58, 74, 102);
+        else ui_rect(x, y, w, UI_BTN_H, 38, 46, 62);
+        ui_frame(x, y, w, UI_BTN_H, 72, 88, 116);
+        ui_text(tx, y + 6, label, active ? 245 : 220, active ? 248 : 228, active ? 255 : 240);
+    } else {
+        ui_rect(x, y, w, UI_BTN_H, 28, 33, 44);
+        ui_frame(x, y, w, UI_BTN_H, 44, 52, 66);
+        ui_text(tx, y + 6, label, 96, 106, 124);
+    }
+    if (g_nbtns < 48) {
+        g_btns[g_nbtns].x = x;
+        g_btns[g_nbtns].y = y;
+        g_btns[g_nbtns].w = w;
+        g_btns[g_nbtns].h = UI_BTN_H;
+        g_btns[g_nbtns].id = id;
+        g_btns[g_nbtns].enabled = enabled;
+        g_nbtns++;
+    }
+}
+
+static void ui_button(float x, float y, const char *label, int id, int enabled, int active) {
+    float w = ui_textw(label) + 16;
+    if (w < 44) w = 44;
+    ui_button_w(x, y, w, label, id, enabled, active);
+}
+
+static int ui_button_at(float x, float y) {
+    for (int i = g_nbtns - 1; i >= 0; i--) {
+        if (!g_btns[i].enabled) continue;
+        if (x >= g_btns[i].x && x < g_btns[i].x + g_btns[i].w && y >= g_btns[i].y &&
+            y < g_btns[i].y + g_btns[i].h)
+            return g_btns[i].id;
+    }
+    return BTN_NONE;
+}
+
+/* ---------- app helpers ---------- */
+
+static void app_status(CdbApp *a, int is_err, const char *fmt, ...) {
+    char tmp[480];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(tmp, sizeof(tmp), fmt, ap);
+    va_end(ap);
+    snprintf(a->status, sizeof(a->status), "%s", tmp);
+    a->status_err = is_err;
+}
+
+static int app_grid_is_editable(const CdbApp *a) {
+    return a->tab == 0 && a->grid_loaded && a->grid.has_rowid && !a->conn.read_only;
+}
+
+static void app_grid_layout(CdbApp *a, const CdbResult *r) {
+    for (int c = 0; c < r->ncols && c < UI_COLS_MAX; c++) {
+        int w = (int)strlen(r->cols[c]) * 8 + 14;
+        for (int row = 0; row < r->nrows; row++) {
+            int idx = row * r->ncols + c;
+            int len = r->nulls[idx] ? 4 : (int)strlen(r->cells[idx] != NULL ? r->cells[idx] : "");
+            int cw = len * 8 + 14;
+            if (cw > w) w = cw;
+            if (w > 280) break;
+        }
+        if (w < 64) w = 64;
+        if (w > 280) w = 280;
+        a->colw[c] = w;
+    }
+}
+
+static void app_select_table(CdbApp *a, int idx) {
+    if (!a->connected || idx < 0 || idx >= a->tables.count) return;
+    a->sel_table = idx;
+    a->editing = 0;
+    const char *name = a->tables.items[idx].name;
+    snprintf(a->grid_table, sizeof(a->grid_table), "%s", name);
+    char err[384];
+    err[0] = '\0';
+    cdb_result_free(&a->grid);
+    a->grid_loaded = 0;
+    if (cdb_table_data(&a->conn, name, &a->grid, err, sizeof(err))) {
+        a->grid_loaded = 1;
+        app_grid_layout(a, &a->grid);
+        a->sel_row = 0;
+        a->sel_col = 0;
+        a->first_row = 0;
+        a->first_col = 0;
+    } else {
+        app_status(a, 1, "cannot open table %s: %s", name, err);
+    }
+    cdb_columns_free(&a->cols);
+    a->cols_loaded = 0;
+    a->ddl[0] = '\0';
+    if (cdb_table_columns(&a->conn, name, &a->cols, err, sizeof(err))) a->cols_loaded = 1;
+    char *ddl = cdb_table_ddl(&a->conn, name);
+    if (ddl != NULL) {
+        snprintf(a->ddl, sizeof(a->ddl), "%s", ddl);
+        free(ddl);
+    }
+}
+
+static void app_refresh_tables(CdbApp *a, int reload_current) {
+    char keep[256];
+    keep[0] = '\0';
+    int had = a->sel_table >= 0 && a->sel_table < a->tables.count;
+    if (had) snprintf(keep, sizeof(keep), "%s", a->tables.items[a->sel_table].name);
+    cdb_tables_free(&a->tables);
+    char err[384];
+    err[0] = '\0';
+    if (!cdb_tables(&a->conn, &a->tables, err, sizeof(err))) {
+        app_status(a, 1, "cannot list tables: %s", err);
+        a->sel_table = -1;
+        return;
+    }
+    int idx = -1;
+    for (int i = 0; i < a->tables.count; i++) {
+        if (had && strcmp(a->tables.items[i].name, keep) == 0) {
+            idx = i;
+            break;
+        }
+    }
+    if (idx < 0 && a->tables.count > 0) idx = 0;
+    a->sel_table = idx;
+    if (reload_current && idx >= 0) {
+        int row = a->sel_row, col = a->sel_col;
+        app_select_table(a, idx);
+        if (row < a->grid.nrows) a->sel_row = row;
+        if (col < a->grid.ncols) a->sel_col = col;
+    }
+}
+
+static void app_reload_table(CdbApp *a) {
+    if (!a->connected) return;
+    int idx = a->sel_table;
+    int row = a->sel_row, col = a->sel_col;
+    app_refresh_tables(a, 0);
+    if (idx >= 0 && idx < a->tables.count) {
+        app_select_table(a, idx);
+        if (row < a->grid.nrows) a->sel_row = row;
+        if (col < a->grid.ncols) a->sel_col = col;
+    }
+    if (a->grid_loaded)
+        app_status(a, 0, "reloaded %s (%d rows shown%s)", a->grid_table, a->grid.nrows,
+                   a->grid.truncated ? ", truncated" : "");
+}
+
+static void app_hist_record(CdbApp *a, const char *sql, int ok, double ms, int rows) {
+    cdb_history_append(a->hist_path, sql, ok, ms, rows);
+    int cap = a->hist.cap;
+    if (a->hist.count == cap) {
+        int ncap = cap == 0 ? 64 : cap * 2;
+        CdbHistEntry *ni = (CdbHistEntry *)realloc(a->hist.items, (size_t)ncap * sizeof(CdbHistEntry));
+        if (ni == NULL) return;
+        a->hist.items = ni;
+        a->hist.cap = ncap;
+    }
+    time_t now = time(NULL);
+    struct tm tmv;
+    localtime_r(&now, &tmv);
+    char ts[48];
+    strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &tmv);
+    CdbHistEntry *e = &a->hist.items[a->hist.count];
+    e->ts = (char *)malloc(strlen(ts) + 1);
+    e->sql = (char *)malloc(strlen(sql) + 1);
+    if (e->ts == NULL || e->sql == NULL) {
+        free(e->ts);
+        free(e->sql);
+        return;
+    }
+    strcpy(e->ts, ts);
+    strcpy(e->sql, sql);
+    e->ok = ok;
+    e->ms = ms;
+    e->rows = rows;
+    a->hist.count++;
+}
+
+static void app_run_sql(CdbApp *a) {
+    if (!a->connected) {
+        app_status(a, 1, "no database connected");
+        return;
+    }
+    const char *p = a->sql;
+    while (*p == ' ' || *p == '\n' || *p == '\t' || *p == '\r') p++;
+    if (*p == '\0') {
+        app_status(a, 0, "nothing to run - type a SQL statement in the editor");
+        return;
+    }
+    char err[512];
+    err[0] = '\0';
+    cdb_result_free(&a->qres);
+    a->qres_valid = 0;
+    if (cdb_query(&a->conn, a->sql, &a->qres, err, sizeof(err))) {
+        a->qres_valid = 1;
+        a->qerr[0] = '\0';
+        a->sel_row = 0;
+        a->sel_col = 0;
+        a->first_row = 0;
+        a->first_col = 0;
+        if (a->qres.ncols > 0) app_grid_layout(a, &a->qres);
+        app_hist_record(a, a->sql, 1, a->qres.elapsed_ms, a->qres.nrows);
+        if (a->qres.ncols > 0)
+            app_status(a, 0, "OK - %d row(s)%s in %.2f ms", a->qres.nrows,
+                       a->qres.truncated ? " (truncated)" : "", a->qres.elapsed_ms);
+        else
+            app_status(a, 0, "OK - %d row(s) changed in %.2f ms", a->qres.rows_changed,
+                       a->qres.elapsed_ms);
+        if (a->qres.ncols == 0) app_refresh_tables(a, 1);
+    } else {
+        snprintf(a->qerr, sizeof(a->qerr), "%s", err);
+        app_status(a, 1, "SQL error: %s", err);
+        app_hist_record(a, a->sql, 0, 0, 0);
+    }
+}
+
+static void app_start_edit(CdbApp *a) {
+    if (!app_grid_is_editable(a)) {
+        if (a->tab == 0 && a->grid_loaded && !a->grid.has_rowid)
+            app_status(a, 1, "this result has no rowid (view or WITHOUT ROWID) - read-only");
+        else if (a->tab == 0 && a->connected && a->conn.read_only)
+            app_status(a, 1, "database is read-only");
+        return;
+    }
+    if (a->sel_row < 0 || a->sel_row >= a->grid.nrows || a->sel_col < 0 || a->sel_col >= a->grid.ncols)
+        return;
+    int idx = a->sel_row * a->grid.ncols + a->sel_col;
+    const char *v = (a->grid.nulls[idx] || a->grid.cells[idx] == NULL) ? "" : a->grid.cells[idx];
+    snprintf(a->edit_buf, sizeof(a->edit_buf), "%s", v);
+    a->edit_len = (int)strlen(a->edit_buf);
+    a->editing = 1;
+    app_status(a, 0, "editing rowid %lld.%s - Enter to save, Esc to cancel", a->grid.rowids[a->sel_row],
+               a->grid.cols[a->sel_col]);
+}
+
+static void app_commit_edit(CdbApp *a) {
+    if (!a->editing) return;
+    a->editing = 0;
+    if (!a->grid_loaded || a->sel_row < 0 || a->sel_row >= a->grid.nrows) return;
+    long long rowid = a->grid.rowids[a->sel_row];
+    const char *col = a->grid.cols[a->sel_col];
+    char colcopy[256];
+    snprintf(colcopy, sizeof(colcopy), "%s", col);
+    char err[384];
+    err[0] = '\0';
+    int row = a->sel_row, c = a->sel_col;
+    if (cdb_update_cell(&a->conn, a->grid_table, rowid, colcopy, a->edit_buf, 0, err, sizeof(err))) {
+        app_reload_table(a);
+        if (row < a->grid.nrows) a->sel_row = row;
+        if (c < a->grid.ncols) a->sel_col = c;
+        app_status(a, 0, "updated %s (rowid %lld) -> \"%s\"%s", colcopy, rowid, a->edit_buf,
+                   a->conn.kind == CDB_KIND_CSV ? "  [CSV modified - Save CSV to write the file]" : "");
+    } else {
+        app_status(a, 1, "update failed: %s", err);
+    }
+}
+
+static void app_add_row(CdbApp *a) {
+    if (!a->connected || a->sel_table < 0 || a->conn.read_only) {
+        app_status(a, 1, "cannot add a row here");
+        return;
+    }
+    long long new_rowid = -1;
+    char err[384];
+    err[0] = '\0';
+    if (cdb_insert_row(&a->conn, a->grid_table, &new_rowid, err, sizeof(err))) {
+        app_reload_table(a);
+        for (int i = 0; i < a->grid.nrows; i++) {
+            if (a->grid.rowids[i] == new_rowid) {
+                a->sel_row = i;
+                break;
+            }
+        }
+        app_status(a, 0, "inserted rowid %lld into %s%s", new_rowid, a->grid_table,
+                   a->conn.kind == CDB_KIND_CSV ? "  [CSV modified - Save CSV to write the file]" : "");
+    } else {
+        app_status(a, 1, "insert failed: %s", err);
+    }
+}
+
+static void app_delete_row(CdbApp *a) {
+    if (!app_grid_is_editable(a) || a->grid.nrows == 0) {
+        app_status(a, 1, "cannot delete: select a row in an editable table");
+        return;
+    }
+    long long rowid = a->grid.rowids[a->sel_row];
+    int row = a->sel_row;
+    char err[384];
+    err[0] = '\0';
+    if (cdb_delete_row(&a->conn, a->grid_table, rowid, err, sizeof(err))) {
+        app_reload_table(a);
+        if (a->sel_row >= a->grid.nrows) a->sel_row = a->grid.nrows > 0 ? a->grid.nrows - 1 : 0;
+        if (a->sel_row < 0) a->sel_row = 0;
+        app_status(a, 0, "deleted rowid %lld from %s%s", rowid, a->grid_table,
+                   a->conn.kind == CDB_KIND_CSV ? "  [CSV modified - Save CSV to write the file]" : "");
+        (void)row;
+    } else {
+        app_status(a, 1, "delete failed: %s", err);
+    }
+}
+
+static void app_export(CdbApp *a, int as_json, int from_query) {
+    const CdbResult *r = from_query ? &a->qres : &a->grid;
+    if (from_query && !a->qres_valid) {
+        app_status(a, 1, "nothing to export - run a query first");
+        return;
+    }
+    if (!from_query && !a->grid_loaded) {
+        app_status(a, 1, "nothing to export - open a table first");
+        return;
+    }
+    char label[128];
+    if (from_query) snprintf(label, sizeof(label), "query");
+    else snprintf(label, sizeof(label), "%s", a->grid_table);
+    for (char *p = label; *p != '\0'; p++) {
+        if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9') || *p == '_'))
+            *p = '_';
+    }
+    char path[CDB_PATH_MAX];
+    snprintf(path, sizeof(path), "%s/%s-export%d.%s", a->export_dir, label, ++a->export_seq,
+             as_json ? "json" : "csv");
+    char err[384];
+    err[0] = '\0';
+    int ok = as_json ? cdb_result_to_json(r, path, err, sizeof(err))
+                     : cdb_result_to_csv(r, path, err, sizeof(err));
+    if (ok) app_status(a, 0, "exported %d row(s) to %s", r->nrows, path);
+    else app_status(a, 1, "export failed: %s", err);
+}
+
+static void app_save_csv(CdbApp *a) {
+    if (!a->connected || a->conn.kind != CDB_KIND_CSV) {
+        app_status(a, 1, "Save CSV only applies to CSV connections");
+        return;
+    }
+    char err[384];
+    err[0] = '\0';
+    if (cdb_save_csv(&a->conn, err, sizeof(err))) app_status(a, 0, "saved %s", a->conn.path);
+    else app_status(a, 1, "save failed: %s", err);
+}
+
+static void app_init(CdbApp *a, const char *db_path, const char *initial_sql, int tab) {
+    memset(a, 0, sizeof(*a));
+    a->sel_table = -1;
+    a->tab = tab >= 0 && tab <= 3 ? tab : (initial_sql != NULL ? 1 : 0);
+    cdb_history_path(a->hist_path, sizeof(a->hist_path), NULL);
+    cdb_history_load(a->hist_path, &a->hist);
+    getcwd(a->export_dir, sizeof(a->export_dir));
+    if (db_path != NULL && db_path[0] != '\0') {
+        char err[384];
+        err[0] = '\0';
+        if (cdb_open(&a->conn, db_path, err, sizeof(err))) {
+            a->connected = 1;
+            snprintf(a->db_label, sizeof(a->db_label), "%s", db_path);
+            app_refresh_tables(a, 1);
+            if (a->grid_loaded)
+                app_status(a, 0, "connected: %s %s - %d table(s)", a->conn.kind == CDB_KIND_CSV ? "CSV" : "SQLite",
+                           a->conn.path, a->tables.count);
+            else
+                app_status(a, 0, "connected: %s (%d table(s))", a->conn.path, a->tables.count);
+        } else {
+            app_status(a, 1, "cannot open %s: %s", db_path, err);
+            snprintf(a->db_label, sizeof(a->db_label), "%s", db_path);
+        }
+    } else {
+        snprintf(a->db_label, sizeof(a->db_label), "no database");
+        app_status(a, 0, "no database - launch with: cdbstudio --db <file.sqlite|csv>");
+    }
+    if (initial_sql != NULL && initial_sql[0] != '\0') {
+        snprintf(a->sql, sizeof(a->sql), "%s", initial_sql);
+        a->sql_len = (int)strlen(a->sql);
+        a->sql_cursor = a->sql_len;
+        app_run_sql(a);
+    } else {
+        snprintf(a->sql, sizeof(a->sql), "SELECT * FROM %s LIMIT 50;", a->sel_table >= 0 ? a->tables.items[a->sel_table].name : "sqlite_master");
+        a->sql_len = (int)strlen(a->sql);
+        a->sql_cursor = a->sql_len;
+    }
+}
+
+static void app_shutdown(CdbApp *a) {
+    cdb_result_free(&a->grid);
+    cdb_result_free(&a->qres);
+    cdb_columns_free(&a->cols);
+    cdb_tables_free(&a->tables);
+    cdb_history_free(&a->hist);
+    if (a->connected) cdb_close(&a->conn);
+    a->connected = 0;
+}
+
+/* ---------- SQL editor text ops ---------- */
+
+static void sql_insert_text(CdbApp *a, const char *s) {
+    size_t n = strlen(s);
+    if (n == 0) return;
+    if ((int)(a->sql_len + n) >= UI_SQL_MAX - 1) return;
+    if (a->sql_cursor < 0) a->sql_cursor = 0;
+    if (a->sql_cursor > a->sql_len) a->sql_cursor = a->sql_len;
+    memmove(a->sql + a->sql_cursor + n, a->sql + a->sql_cursor, (size_t)(a->sql_len - a->sql_cursor + 1));
+    memcpy(a->sql + a->sql_cursor, s, n);
+    a->sql_len += (int)n;
+    a->sql_cursor += (int)n;
+}
+
+static void sql_backspace(CdbApp *a) {
+    if (a->sql_cursor <= 0) return;
+    memmove(a->sql + a->sql_cursor - 1, a->sql + a->sql_cursor, (size_t)(a->sql_len - a->sql_cursor + 1));
+    a->sql_cursor--;
+    a->sql_len--;
+}
+
+static void sql_delete(CdbApp *a) {
+    if (a->sql_cursor >= a->sql_len) return;
+    memmove(a->sql + a->sql_cursor, a->sql + a->sql_cursor + 1, (size_t)(a->sql_len - a->sql_cursor));
+    a->sql_len--;
+}
+
+static void sql_clear(CdbApp *a) {
+    a->sql[0] = '\0';
+    a->sql_len = 0;
+    a->sql_cursor = 0;
+}
+
+/* ---------- layout helpers ---------- */
+
+static float sidebar_item_y(int idx) {
+    return UI_HEADER_H + UI_TOOLBAR_H + 26.0f + (float)idx * 22.0f;
+}
+
+static float content_x(void) {
+    return (float)UI_SIDEBAR_W + 8.0f;
+}
+
+static float content_w(void) {
+    return (float)UI_LW - content_x() - 8.0f;
+}
+
+static float content_y(void) {
+    return (float)(UI_HEADER_H + UI_TOOLBAR_H + 6);
+}
+
+static float content_h(void) {
+    return (float)UI_LH - content_y() - (float)UI_STATUS_H - 6.0f;
+}
+
+/* ---------- frame drawing ---------- */
+
+static void draw_sidebar(CdbApp *a) {
+    float y0 = (float)(UI_HEADER_H + UI_TOOLBAR_H);
+    float y1 = (float)(UI_LH - UI_STATUS_H);
+    ui_rect(0, y0, (float)UI_SIDEBAR_W, y1 - y0, 26, 31, 42);
+    ui_rect((float)UI_SIDEBAR_W - 1, y0, 1, y1 - y0, 48, 58, 78);
+    char head[64];
+    snprintf(head, sizeof(head), "TABLES (%d)", a->tables.count);
+    ui_text(10, y0 + 8, head, 140, 152, 172);
+    for (int i = 0; i < a->tables.count; i++) {
+        float iy = sidebar_item_y(i);
+        if (iy > y1 - 40) break;
+        int sel = i == a->sel_table;
+        int hover = a->mx >= 0 && a->mx < (float)UI_SIDEBAR_W - 4 && a->my >= iy && a->my < iy + 21;
+        if (sel) ui_rect(4, iy, (float)UI_SIDEBAR_W - 9, 21, 44, 68, 108);
+        else if (hover) ui_rect(4, iy, (float)UI_SIDEBAR_W - 9, 21, 36, 44, 60);
+        if (sel) ui_rect(4, iy, 3, 21, 88, 166, 255);
+        ui_text_fit(12, iy + 6, (float)UI_SIDEBAR_W - 96, a->tables.items[i].name, sel ? 236 : 208, sel ? 242 : 216, sel ? 252 : 232);
+        char meta[48];
+        if (strcmp(a->tables.items[i].kind, "view") == 0) snprintf(meta, sizeof(meta), "view");
+        else snprintf(meta, sizeof(meta), "%lld", a->tables.items[i].rows);
+        ui_text((float)UI_SIDEBAR_W - 10 - ui_textw(meta), iy + 6, meta, 128, 140, 160);
+    }
+    if (a->tables.count == 0) {
+        ui_text_fit(10, y0 + 34, (float)UI_SIDEBAR_W - 20,
+                    a->connected ? "No tables in this database yet." : "Open a SQLite or CSV file with --db", 130, 142, 160);
+    }
+    /* connection badge at the bottom */
+    if (a->connected) {
+        char badge[256];
+        snprintf(badge, sizeof(badge), "%s%s", a->conn.kind == CDB_KIND_CSV ? "CSV - in-memory SQLite" : "SQLite",
+                 a->conn.read_only ? " - read-only" : (a->conn.kind == CDB_KIND_CSV && a->conn.dirty ? " - unsaved changes" : ""));
+        ui_rect(0, y1 - 28, (float)UI_SIDEBAR_W - 1, 28, 22, 27, 36);
+        if (a->conn.dirty) ui_text_fit(10, y1 - 20, (float)UI_SIDEBAR_W - 18, badge, 250, 204, 120);
+        else ui_text_fit(10, y1 - 20, (float)UI_SIDEBAR_W - 18, badge, 150, 170, 150);
+    }
+}
+
+static void draw_header(CdbApp *a) {
+    ui_rect(0, 0, (float)UI_LW, (float)UI_HEADER_H, 16, 20, 28);
+    ui_rect(0, (float)UI_HEADER_H - 1, (float)UI_LW, 1, 44, 54, 74);
+    ui_text(12, 12, "cdbstudio", 88, 166, 255);
+    ui_text(96, 12, CDB_VERSION, 110, 122, 142);
+    ui_text_fit(160, 12, (float)UI_LW - 520, a->db_label, 214, 222, 236);
+    static const char *tabs[4] = {"Data", "SQL", "Schema", "History"};
+    int ids[4] = {BTN_TAB_DATA, BTN_TAB_SQL, BTN_TAB_SCHEMA, BTN_TAB_HIST};
+    float x = (float)UI_LW - 4 * 82.0f - 8.0f;
+    for (int i = 0; i < 4; i++) {
+        ui_button_w(x + (float)i * 82.0f, 7, 76, tabs[i], ids[i], 1, a->tab == i);
+    }
+}
+
+static void draw_toolbar(CdbApp *a) {
+    float y = (float)UI_HEADER_H;
+    ui_rect(0, y, (float)UI_LW, (float)UI_TOOLBAR_H, 22, 27, 37);
+    ui_rect(0, y + UI_TOOLBAR_H - 1, (float)UI_LW, 1, 48, 58, 78);
+    float x = content_x();
+    float by = y + 5;
+    int has_table = a->connected && a->sel_table >= 0;
+    int can_edit = app_grid_is_editable(a);
+    if (a->tab == 0) {
+        ui_button(x, by, "Reload", BTN_RELOAD, has_table, 0);
+        x += ui_textw("Reload") + 24;
+        ui_button(x, by, "+ Add Row", BTN_ADD_ROW, has_table && !a->conn.read_only && a->grid_loaded && a->grid.has_rowid, 0);
+        x += ui_textw("+ Add Row") + 24;
+        ui_button(x, by, "- Delete Row", BTN_DEL_ROW, can_edit && a->grid.nrows > 0, 0);
+        x += ui_textw("- Delete Row") + 24;
+        ui_button(x, by, "Save CSV", BTN_SAVE_CSV, a->connected && a->conn.kind == CDB_KIND_CSV && a->conn.dirty, 0);
+        x += ui_textw("Save CSV") + 24;
+        ui_button(x, by, "Export CSV", BTN_EXPORT_CSV, a->grid_loaded, 0);
+        x += ui_textw("Export CSV") + 24;
+        ui_button(x, by, "Export JSON", BTN_EXPORT_JSON, a->grid_loaded, 0);
+    } else if (a->tab == 1) {
+        ui_button(x, by, "Run  (F5)", BTN_RUN, a->connected, 0);
+        x += ui_textw("Run  (F5)") + 24;
+        ui_button(x, by, "Export CSV", BTN_EXPORT_CSV, a->qres_valid, 0);
+        x += ui_textw("Export CSV") + 24;
+        ui_button(x, by, "Export JSON", BTN_EXPORT_JSON, a->qres_valid, 0);
+        x += ui_textw("Export JSON") + 24;
+        ui_button(x, by, "Clear", BTN_CLEAR_SQL, a->sql_len > 0, 0);
+    } else if (a->tab == 2) {
+        ui_button(x, by, "Reload", BTN_RELOAD, has_table, 0);
+    } else {
+        ui_button(x, by, "Clear History", BTN_CLEAR_HIST, a->hist.count > 0, 0);
+    }
+}
+
+/* Draw a result grid inside the current region. Returns the height used. */
+static void draw_grid(CdbApp *a, const CdbResult *r, int allow_edit) {
+    float x = a->grid_x;
+    float y = a->grid_y;
+    float w = a->grid_w;
+    float h = a->grid_h;
+    a->grid_rows_visible = 0;
+    ui_rect(x, y, w, h, 17, 21, 29);
+    ui_frame(x, y, w, h, 44, 54, 74);
+    if (r == NULL || r->ncols == 0) {
+        ui_text(x + 10, y + 10, "No result to display", 128, 140, 160);
+        return;
+    }
+    ui_rect(x + 1, y + 1, w - 2, (float)UI_HEAD_H - 1, 40, 50, 70);
+    float cx = x;
+    if (r->has_rowid) {
+        ui_text(cx + 6, y + 6, "rowid", 128, 142, 166);
+        ui_rect(cx + UI_GRID_ROWID_W - 1, y + 1, 1, h - 2, 40, 48, 64);
+        cx += UI_GRID_ROWID_W;
+    }
+    for (int c = a->first_col; c < r->ncols && c < UI_COLS_MAX; c++) {
+        int cw = a->colw[c];
+        if (cw <= 0) cw = 64;
+        if (cx + 24 > x + w) break;
+        ui_text_fit(cx + 6, y + 6, (float)cw - 10, r->cols[c], 206, 220, 242);
+        ui_rect(cx + (float)cw - 1, y + 1, 1, h - 2, 38, 46, 62);
+        cx += (float)cw;
+    }
+    int rows_vis = (int)((h - (float)UI_HEAD_H - 20.0f) / (float)UI_ROW_H);
+    if (rows_vis < 1) rows_vis = 1;
+    a->grid_rows_visible = rows_vis;
+    if (a->first_row < 0) a->first_row = 0;
+    if (a->first_row > 0 && a->first_row > r->nrows - 1) a->first_row = r->nrows > 0 ? r->nrows - 1 : 0;
+    for (int vi = 0; vi < rows_vis && a->first_row + vi < r->nrows; vi++) {
+        int row = a->first_row + vi;
+        float ry = y + (float)UI_HEAD_H + (float)vi * (float)UI_ROW_H;
+        int selected_row = row == a->sel_row;
+        if (selected_row) ui_rect(x + 1, ry, w - 2, (float)UI_ROW_H, 34, 54, 88);
+        else ui_rect(x + 1, ry, w - 2, (float)UI_ROW_H, (vi & 1) ? 27 : 21, (vi & 1) ? 33 : 26, (vi & 1) ? 44 : 35);
+        float ccx = x;
+        if (r->has_rowid) {
+            char rb[32];
+            snprintf(rb, sizeof(rb), "%lld", r->rowids[row]);
+            ui_text(ccx + 6, ry + 5, rb, selected_row ? 178 : 110, selected_row ? 196 : 122, selected_row ? 232 : 144);
+            ccx += UI_GRID_ROWID_W;
+        }
+        for (int c = a->first_col; c < r->ncols && c < UI_COLS_MAX; c++) {
+            int cw = a->colw[c];
+            if (cw <= 0) cw = 64;
+            if (ccx + 24 > x + w) break;
+            int idx = row * r->ncols + c;
+            int sel_cell = selected_row && c == a->sel_col;
+            if (sel_cell && allow_edit && a->editing) {
+                ui_rect(ccx + 1, ry, (float)cw - 2, (float)UI_ROW_H, 78, 66, 28);
+                ui_frame(ccx + 1, ry, (float)cw - 2, (float)UI_ROW_H, 250, 204, 120);
+                ui_text_fit(ccx + 5, ry + 5, (float)cw - 12, a->edit_buf, 255, 244, 200);
+            } else {
+                if (sel_cell) ui_frame(ccx, ry, (float)cw - 1, (float)UI_ROW_H, 88, 166, 255);
+                if (r->nulls[idx]) {
+                    ui_text(ccx + 6, ry + 5, "NULL", 150, 126, 96);
+                } else {
+                    ui_text_fit(ccx + 6, ry + 5, (float)cw - 10, r->cells[idx] != NULL ? r->cells[idx] : "",
+                                sel_cell ? 250 : 214, sel_cell ? 248 : 222, sel_cell ? 255 : 236);
+                }
+            }
+            ccx += (float)cw;
+        }
+    }
+    if (r->nrows == 0) {
+        ui_text(x + 10, y + (float)UI_HEAD_H + 8, "0 rows", 128, 140, 160);
+    }
+    /* scroll indicators */
+    float foot_y = y + h - 17;
+    char foot[160];
+    int last_vis = a->first_row + rows_vis;
+    if (last_vis > r->nrows) last_vis = r->nrows;
+    snprintf(foot, sizeof(foot), "rows %d-%d of %d%s%s", r->nrows > 0 ? a->first_row + 1 : 0, last_vis, r->nrows,
+             r->truncated ? " (truncated)" : "", a->first_col > 0 ? "  <- scrolled columns" : "");
+    ui_text(x + 8, foot_y + 4, foot, 120, 132, 152);
+    if (last_vis < r->nrows) ui_text(x + w - 110, foot_y + 4, "PgDn / wheel (down)", 120, 132, 152);
+    if (r->ncols > 0 && a->first_col < r->ncols - 1) {
+        float total = 0;
+        for (int c = a->first_col; c < r->ncols && c < UI_COLS_MAX; c++) total += (float)(a->colw[c] > 0 ? a->colw[c] : 64);
+        if (total > w - 2) ui_text(x + w - 150, foot_y + 4, "-> cols (Alt+<-/->)", 120, 132, 152);
+    }
+}
+
+static void draw_data_tab(CdbApp *a) {
+    float x = content_x();
+    float y = content_y();
+    float w = content_w();
+    if (!a->connected) {
+        ui_rect(x, y, w, 120, 24, 29, 40);
+        ui_frame(x, y, w, 120, 48, 58, 78);
+        ui_text(x + 14, y + 14, "No database connected", 214, 222, 236);
+        ui_text(x + 14, y + 34, "Usage: cdbstudio --db <file.sqlite | file.csv>", 150, 162, 182);
+        ui_text(x + 14, y + 50, "Then pick a table on the left to browse and edit rows.", 150, 162, 182);
+        ui_text(x + 14, y + 74, "Switch to the SQL tab to run queries; Schema shows DDL; History lists past queries.", 128, 140, 160);
+        return;
+    }
+    if (a->sel_table < 0) {
+        ui_text(x, y, "This database has no tables yet - use the SQL tab to create one.", 150, 162, 182);
+        return;
+    }
+    char title[320];
+    CdbTableInfo *ti = &a->tables.items[a->sel_table];
+    snprintf(title, sizeof(title), "%s %s  -  %lld rows  -  %d columns", ti->kind, ti->name, ti->rows, ti->ncols);
+    ui_text(x, y, title, 214, 222, 236);
+    ui_text_fit(x + ui_textw(title) + 16, y, w - ui_textw(title) - 16,
+                a->conn.read_only ? "read-only" : "double-click a cell or press Enter to edit", 128, 140, 160);
+    a->grid_x = x;
+    a->grid_y = y + 16;
+    a->grid_w = w;
+    a->grid_h = content_h() - 16;
+    draw_grid(a, &a->grid, 1);
+}
+
+static void draw_sql_tab(CdbApp *a) {
+    float x = content_x();
+    float y = content_y();
+    float w = content_w();
+    float ed_h = 132;
+    ui_rect(x, y, w, ed_h, 14, 18, 26);
+    ui_frame(x, y, w, ed_h, 88, 166, 255);
+    ui_text(x + 8, y + 6, "SQL", 88, 166, 255);
+    ui_text(x + w - 216, y + 6, "F5 / Ctrl+Enter to run", 118, 130, 150);
+    /* render the editor lines, scrolling to keep the cursor visible */
+    int maxc = (int)((w - 20) / 8.0f);
+    if (maxc < 10) maxc = 10;
+    int visible_lines = (int)((ed_h - 28) / 14.0f);
+    if (visible_lines < 1) visible_lines = 1;
+    /* cursor line + column */
+    int cur_line = 0, cur_col = 0;
+    for (int i = 0; i < a->sql_cursor && i < a->sql_len; i++) {
+        if (a->sql[i] == '\n') {
+            cur_line++;
+            cur_col = 0;
+        } else {
+            cur_col++;
+        }
+    }
+    int first_line = 0;
+    int total_wrap_lines = 1 + cur_line;
+    if (total_wrap_lines > visible_lines) first_line = total_wrap_lines - visible_lines;
+    int line_no = 0;
+    int drawn = 0;
+    int cursor_drawn = 0;
+    int i = 0;
+    while (i <= a->sql_len) {
+        int start = i;
+        while (i < a->sql_len && a->sql[i] != '\n') i++;
+        int end = i;
+        if (line_no >= first_line) {
+            /* wrap this logical line into maxc chunks */
+            for (int seg = 0; seg * maxc <= end - start; seg++) {
+                int s0 = start + seg * maxc;
+                int s1 = s0 + maxc;
+                if (s1 > end) s1 = end;
+                if (s0 > end) break;
+                if (drawn < visible_lines) {
+                    float lx = x + 10;
+                    float ly = y + 24 + (float)drawn * 14.0f;
+                    char chunk[256];
+                    int n = s1 - s0;
+                    if (n > 250) n = 250;
+                    for (int k = 0; k < n; k++) chunk[k] = a->sql[s0 + k];
+                    chunk[n] = '\0';
+                    if (line_no == cur_line && cur_col >= seg * maxc && cur_col <= seg * maxc + maxc && !cursor_drawn) {
+                        int off = cur_col - seg * maxc;
+                        if (off > n) off = n;
+                        char left[256];
+                        if (off > 250) off = 250;
+                        memcpy(left, chunk, (size_t)off);
+                        left[off] = '\0';
+                        float caret_x = lx + (float)off * 8.0f;
+                        ui_text(lx, ly, left, 236, 240, 248);
+                        ui_rect(caret_x, ly, 6, 9, 88, 166, 255);
+                        if (off < n) ui_text(caret_x + 8, ly, chunk + off, 236, 240, 248);
+                        cursor_drawn = 1;
+                    } else if (n > 0) {
+                        ui_text(lx, ly, chunk, line_no == cur_line ? 236 : 204, line_no == cur_line ? 240 : 214, line_no == cur_line ? 248 : 232);
+                    }
+                    drawn++;
+                }
+            }
+        }
+        line_no++;
+        if (i >= a->sql_len) break;
+        i++;
+    }
+    if (!cursor_drawn && drawn < visible_lines) {
+        /* cursor beyond the drawn text: show an empty caret line */
+        ui_text(x + 10, y + 24 + (float)drawn * 14.0f, "", 236, 240, 248);
+    }
+    /* results area */
+    float ry = y + ed_h + 6;
+    float rh = content_h() - ed_h - 6;
+    if (a->qres_valid && a->qres.ncols > 0) {
+        char head[192];
+        snprintf(head, sizeof(head), "Result - %d row(s) in %.2f ms%s", a->qres.nrows, a->qres.elapsed_ms,
+                 a->qres.truncated ? " (truncated)" : "");
+        ui_text(x, ry, head, 160, 200, 170);
+        a->grid_x = x;
+        a->grid_y = ry + 16;
+        a->grid_w = w;
+        a->grid_h = rh - 16;
+        draw_grid(a, &a->qres, 0);
+    } else if (a->qerr[0] != '\0') {
+        ui_rect(x, ry, w, 44, 60, 26, 30);
+        ui_frame(x, ry, w, 44, 248, 113, 113);
+        ui_text_fit(x + 10, ry + 8, w - 20, "SQL error:", 248, 160, 160);
+        ui_text_fit(x + 10, ry + 24, w - 20, a->qerr, 248, 190, 190);
+    } else if (a->qres_valid) {
+        ui_text(x, ry, "Statement executed (no rows returned) - status bar shows rows changed.", 150, 162, 182);
+    } else {
+        ui_text(x, ry, "Write SQL above and press F5 or Ctrl+Enter.", 130, 142, 160);
+    }
+}
+
+static void draw_schema_tab(CdbApp *a) {
+    float x = content_x();
+    float y = content_y();
+    float w = content_w();
+    if (!a->connected || a->sel_table < 0) {
+        ui_text(x, y, "Select a table on the left to inspect its schema.", 150, 162, 182);
+        return;
+    }
+    char head[300];
+    snprintf(head, sizeof(head), "Schema - %s", a->grid_table);
+    ui_text(x, y, head, 214, 222, 236);
+    int colx[6] = {0, 56, 236, 356, 452, 500};
+    static const char *hdrs[6] = {"#", "Column", "Type", "Not null", "PK", "Default"};
+    float ty = y + 22;
+    ui_rect(x, ty, w, (float)UI_HEAD_H, 40, 50, 70);
+    for (int i = 0; i < 6; i++) ui_text(x + (float)colx[i] + 6, ty + 6, hdrs[i], 180, 194, 216);
+    for (int i = 0; i < a->cols.count; i++) {
+        float cy = ty + (float)UI_HEAD_H + (float)i * (float)UI_ROW_H;
+        if (cy > y + content_h() - 150) break;
+        CdbColumn *c = &a->cols.items[i];
+        ui_rect(x, cy, w, (float)UI_ROW_H, (i & 1) ? 27 : 21, (i & 1) ? 33 : 26, (i & 1) ? 44 : 35);
+        char num[16];
+        snprintf(num, sizeof(num), "%d", i);
+        ui_text(x + (float)colx[0] + 6, cy + 5, num, 128, 140, 160);
+        ui_text_fit(x + (float)colx[1] + 6, cy + 5, 172, c->name, 228, 234, 244);
+        ui_text_fit(x + (float)colx[2] + 6, cy + 5, 112, c->type[0] != '\0' ? c->type : "(none)", 140, 190, 240);
+        ui_text(x + (float)colx[3] + 6, cy + 5, c->notnull ? "yes" : "no", c->notnull ? 220 : 130, c->notnull ? 230 : 140, c->notnull ? 240 : 160);
+        ui_text(x + (float)colx[4] + 6, cy + 5, c->pk ? "yes" : "no", c->pk ? 250 : 130, c->pk ? 204 : 140, c->pk ? 120 : 160);
+        ui_text_fit(x + (float)colx[5] + 6, cy + 5, w - (float)colx[5] - 12, c->dflt != NULL ? c->dflt : "", 180, 190, 208);
+    }
+    float dy = ty + (float)UI_HEAD_H + (float)a->cols.count * (float)UI_ROW_H + 14;
+    if (dy > y + content_h() - 60) dy = y + content_h() - 80;
+    ui_text(x, dy, "DDL", 88, 166, 255);
+    float box_h = y + content_h() - (dy + 16);
+    ui_rect(x, dy + 16, w, box_h, 14, 18, 26);
+    ui_frame(x, dy + 16, w, box_h, 46, 56, 76);
+    int maxc = (int)((w - 20) / 8.0f);
+    if (maxc < 10) maxc = 10;
+    int line = 0;
+    size_t len = strlen(a->ddl);
+    for (size_t i = 0; i < len && line < 10;) {
+        size_t seg = len - i;
+        if ((int)seg > maxc) seg = (size_t)maxc;
+        char chunk[256];
+        if (seg > 250) seg = 250;
+        memcpy(chunk, a->ddl + i, seg);
+        chunk[seg] = '\0';
+        ui_text_fit(x + 10, dy + 26 + (float)line * 14.0f, w - 20, chunk, 196, 214, 172);
+        line++;
+        i += seg;
+        while (i < len && (a->ddl[i] == '\n' || a->ddl[i] == '\r')) i++;
+    }
+}
+
+static void draw_history_tab(CdbApp *a) {
+    float x = content_x();
+    float y = content_y();
+    float w = content_w();
+    a->hist_hit_count = 0;
+    ui_text(x, y, "Query history (newest first) - click a query to load it into the editor", 140, 152, 172);
+    float ry = y + 18;
+    int shown = 0;
+    for (int i = a->hist.count - 1; i >= 0 && shown < 28; i--, shown++) {
+        CdbHistEntry *e = &a->hist.items[i];
+        float ey = ry + (float)shown * 22.0f;
+        if (ey > y + content_h() - 22) break;
+        int hover = a->mx >= x && a->mx < x + w && a->my >= ey && a->my < ey + 20;
+        ui_rect(x, ey, w, 20, hover ? 36 : ((shown & 1) ? 27 : 21), hover ? 48 : ((shown & 1) ? 33 : 26), hover ? 70 : ((shown & 1) ? 44 : 35));
+        ui_text(x + 6, ey + 6, e->ts, 128, 140, 160);
+        ui_text(x + 172, ey + 6, e->ok ? "OK " : "ERR", e->ok ? 110 : 248, e->ok ? 200 : 130, e->ok ? 140 : 130);
+        char meta[64];
+        snprintf(meta, sizeof(meta), "%7.2fms %5dr", e->ms, e->rows);
+        ui_text(x + 208, ey + 6, meta, 160, 176, 150);
+        ui_text_fit(x + 304, ey + 6, w - 314, e->sql, 214, 222, 236);
+        if (a->hist_hit_count < 24) a->hist_hits[a->hist_hit_count++] = i;
+    }
+    if (a->hist.count == 0) {
+        ui_text(x, y + 26, "No queries recorded yet - run one in the SQL tab.", 130, 142, 160);
+    }
+}
+
+static void draw_status(CdbApp *a) {
+    float y = (float)(UI_LH - UI_STATUS_H);
+    ui_rect(0, y, (float)UI_LW, (float)UI_STATUS_H, 20, 25, 34);
+    ui_rect(0, y, (float)UI_LW, 1, 48, 58, 78);
+    if (a->status_err) ui_frame(4, y + 2, (float)UI_LW - 8, (float)UI_STATUS_H - 4, 140, 60, 60);
+    ui_text_fit(12, y + 9, (float)UI_LW - 24, a->status, a->status_err ? 248 : 190, a->status_err ? 120 : 204, a->status_err ? 120 : 186);
+}
+
+static void draw_frame(CdbApp *a) {
+    if (g_ren == NULL) return;
+    SDL_SetRenderDrawColor(g_ren, 15, 18, 25, 255);
+    SDL_RenderClear(g_ren);
+    ui_rect(0, 0, (float)UI_LW, (float)UI_LH, 15, 18, 25);
+    ui_button_begin();
+    draw_header(a);
+    draw_sidebar(a);
+    draw_toolbar(a);
+    if (a->tab == 0) draw_data_tab(a);
+    else if (a->tab == 1) draw_sql_tab(a);
+    else if (a->tab == 2) draw_schema_tab(a);
+    else draw_history_tab(a);
+    draw_status(a);
+}
+
+/* ---------- interaction ---------- */
+
+static void grid_scroll_into_view(CdbApp *a, int nrows, int *first_row, int *sel_row) {
+    int vis = a->grid_rows_visible > 0 ? a->grid_rows_visible : 20;
+    if (nrows <= 0) {
+        *sel_row = 0;
+        *first_row = 0;
+        return;
+    }
+    if (*sel_row < 0) *sel_row = 0;
+    if (*sel_row >= nrows) *sel_row = nrows - 1;
+    if (*sel_row < *first_row) *first_row = *sel_row;
+    if (*sel_row >= *first_row + vis) *first_row = *sel_row - vis + 1;
+    if (*first_row < 0) *first_row = 0;
+}
+
+static void app_click(CdbApp *a, float mx, float my, int clicks) {
+    a->mx = mx;
+    a->my = my;
+    int btn = ui_button_at(mx, my);
+    if (btn != BTN_NONE) {
+        switch (btn) {
+            case BTN_TAB_DATA: a->tab = 0; a->editing = 0; break;
+            case BTN_TAB_SQL: a->tab = 1; a->editing = 0; break;
+            case BTN_TAB_SCHEMA: a->tab = 2; a->editing = 0; break;
+            case BTN_TAB_HIST: a->tab = 3; a->editing = 0; break;
+            case BTN_RUN: app_run_sql(a); break;
+            case BTN_RELOAD: app_reload_table(a); break;
+            case BTN_ADD_ROW: app_add_row(a); break;
+            case BTN_DEL_ROW: app_delete_row(a); break;
+            case BTN_SAVE_CSV: app_save_csv(a); break;
+            case BTN_EXPORT_CSV: app_export(a, 0, a->tab == 1); break;
+            case BTN_EXPORT_JSON: app_export(a, 1, a->tab == 1); break;
+            case BTN_CLEAR_SQL: sql_clear(a); break;
+            case BTN_CLEAR_HIST:
+                cdb_history_clear(a->hist_path);
+                cdb_history_free(&a->hist);
+                app_status(a, 0, "history cleared");
+                break;
+            default: break;
+        }
+        return;
+    }
+    /* sidebar table list */
+    if (mx < (float)UI_SIDEBAR_W - 2 && my >= sidebar_item_y(0) && my < (float)(UI_LH - UI_STATUS_H - 30)) {
+        int idx = (int)((my - sidebar_item_y(0)) / 22.0f);
+        if (idx >= 0 && idx < a->tables.count) {
+            app_select_table(a, idx);
+            return;
+        }
+    }
+    /* history list */
+    if (a->tab == 3) {
+        for (int i = 0; i < a->hist_hit_count; i++) {
+            float ey = content_y() + 18.0f + (float)i * 22.0f;
+            if (my >= ey && my < ey + 20.0f && mx >= content_x() && mx < content_x() + content_w()) {
+                int hi = a->hist_hits[i];
+                if (hi >= 0 && hi < a->hist.count) {
+                    snprintf(a->sql, sizeof(a->sql), "%s", a->hist.items[hi].sql);
+                    a->sql_len = (int)strlen(a->sql);
+                    a->sql_cursor = a->sql_len;
+                    a->tab = 1;
+                    app_status(a, 0, "loaded query from history - press F5 to run");
+                }
+                return;
+            }
+        }
+        return;
+    }
+    /* grid click */
+    if (a->tab != 0 && a->tab != 1) return;
+    const CdbResult *r = a->tab == 0 ? &a->grid : &a->qres;
+    int grid_ok = a->tab == 0 ? a->grid_loaded : a->qres_valid;
+    if (!grid_ok || r->ncols == 0) return;
+    if (mx < a->grid_x || my < a->grid_y || mx >= a->grid_x + a->grid_w || my >= a->grid_y + a->grid_h) {
+        if (a->editing) app_commit_edit(a);
+        return;
+    }
+    if (my < a->grid_y + (float)UI_HEAD_H) return;
+    int row = a->first_row + (int)((my - a->grid_y - (float)UI_HEAD_H) / (float)UI_ROW_H);
+    if (row < 0 || row >= r->nrows) return;
+    float ccx = a->grid_x + (r->has_rowid ? (float)UI_GRID_ROWID_W : 0.0f);
+    int col = -1;
+    for (int c = a->first_col; c < r->ncols && c < UI_COLS_MAX; c++) {
+        float cw = (float)(a->colw[c] > 0 ? a->colw[c] : 64);
+        if (mx >= ccx && mx < ccx + cw) {
+            col = c;
+            break;
+        }
+        ccx += cw;
+    }
+    if (col < 0) return;
+    if (a->editing) {
+        if (row != a->sel_row || col != a->sel_col) {
+            app_commit_edit(a);
+        } else {
+            return;
+        }
+    }
+    a->sel_row = row;
+    a->sel_col = col;
+    if (clicks >= 2 && a->tab == 0) app_start_edit(a);
+}
+
+static void app_wheel(CdbApp *a, float dy) {
+    if (a->tab != 0 && a->tab != 1) return;
+    const CdbResult *r = a->tab == 0 ? &a->grid : &a->qres;
+    int loaded = a->tab == 0 ? a->grid_loaded : a->qres_valid;
+    if (!loaded) return;
+    int step = (int)dy * 3;
+    if (step == 0) step = dy > 0 ? 3 : -3;
+    int nr = a->first_row - step;
+    if (nr < 0) nr = 0;
+    if (nr > r->nrows - 1) nr = r->nrows > 0 ? r->nrows - 1 : 0;
+    a->first_row = nr;
+}
+
+static void app_text(CdbApp *a, const char *text) {
+    if (text == NULL) return;
+    if (a->editing) {
+        size_t n = strlen(text);
+        if (a->edit_len + (int)n < (int)sizeof(a->edit_buf) - 1) {
+            memcpy(a->edit_buf + a->edit_len, text, n);
+            a->edit_len += (int)n;
+            a->edit_buf[a->edit_len] = '\0';
+        }
+        return;
+    }
+    if (a->tab == 1) sql_insert_text(a, text);
+}
+
+static void app_key(CdbApp *a, const SDL_Event *ev, int *running) {
+    SDL_Keycode key = ev->key.key;
+    SDL_Keymod mod = ev->key.mod;
+    int ctrl = (mod & (SDL_KMOD_CTRL | SDL_KMOD_GUI)) != 0;
+    if (ctrl && key == SDLK_Q) {
+        *running = 0;
+        return;
+    }
+    if (a->editing) {
+        if (key == SDLK_RETURN || key == SDLK_KP_ENTER) {
+            app_commit_edit(a);
+        } else if (key == SDLK_ESCAPE) {
+            a->editing = 0;
+            app_status(a, 0, "edit cancelled");
+        } else if (key == SDLK_BACKSPACE) {
+            if (a->edit_len > 0) a->edit_buf[--a->edit_len] = '\0';
+        }
+        return;
+    }
+    if (key == SDLK_F5) {
+        if (a->tab == 1) app_run_sql(a);
+        else if (a->tab == 0) app_reload_table(a);
+        return;
+    }
+    if (ctrl && (key == SDLK_RETURN || key == SDLK_KP_ENTER)) {
+        if (a->tab == 1) app_run_sql(a);
+        return;
+    }
+    if (a->tab == 1) {
+        if (key == SDLK_BACKSPACE) sql_backspace(a);
+        else if (key == SDLK_DELETE) sql_delete(a);
+        else if (key == SDLK_RETURN || key == SDLK_KP_ENTER) sql_insert_text(a, "\n");
+        else if (key == SDLK_TAB) sql_insert_text(a, "  ");
+        else if (key == SDLK_LEFT) {
+            if (a->sql_cursor > 0) a->sql_cursor--;
+        } else if (key == SDLK_RIGHT) {
+            if (a->sql_cursor < a->sql_len) a->sql_cursor++;
+        } else if (key == SDLK_UP) {
+            int c = a->sql_cursor;
+            int ls = c;
+            while (ls > 0 && a->sql[ls - 1] != '\n') ls--;
+            if (ls > 0) {
+                int prev = ls - 1;
+                int ps = prev;
+                while (ps > 0 && a->sql[ps - 1] != '\n') ps--;
+                int off = c - ls;
+                int plen = prev - ps;
+                a->sql_cursor = ps + (off < plen ? off : plen);
+            }
+        } else if (key == SDLK_DOWN) {
+            int c = a->sql_cursor;
+            int ls = c;
+            while (ls > 0 && a->sql[ls - 1] != '\n') ls--;
+            int le = c;
+            while (le < a->sql_len && a->sql[le] != '\n') le++;
+            if (le < a->sql_len) {
+                int ns = le + 1;
+                int ne = ns;
+                while (ne < a->sql_len && a->sql[ne] != '\n') ne++;
+                int off = c - ls;
+                int nlen = ne - ns;
+                a->sql_cursor = ns + (off < nlen ? off : nlen);
+            }
+        } else if (key == SDLK_HOME) {
+            while (a->sql_cursor > 0 && a->sql[a->sql_cursor - 1] != '\n') a->sql_cursor--;
+        } else if (key == SDLK_END) {
+            while (a->sql_cursor < a->sql_len && a->sql[a->sql_cursor] != '\n') a->sql_cursor++;
+        }
+        return;
+    }
+    if (a->tab != 0 && a->tab != 2) return;
+    if (a->tab == 2) return;
+    const CdbResult *r = &a->grid;
+    if (!a->grid_loaded || r->nrows == 0) return;
+    int moved = 0;
+    if (key == SDLK_UP) {
+        a->sel_row--;
+        moved = 1;
+    } else if (key == SDLK_DOWN) {
+        a->sel_row++;
+        moved = 1;
+    } else if (key == SDLK_LEFT) {
+        a->sel_col--;
+        moved = 1;
+    } else if (key == SDLK_RIGHT) {
+        a->sel_col++;
+        moved = 1;
+    } else if (key == SDLK_PAGEUP) {
+        a->sel_row -= 15;
+        a->first_row -= 15;
+        moved = 1;
+    } else if (key == SDLK_PAGEDOWN) {
+        a->sel_row += 15;
+        moved = 1;
+    } else if (key == SDLK_HOME) {
+        a->sel_row = 0;
+        a->first_row = 0;
+        a->first_col = 0;
+        moved = 1;
+    } else if (key == SDLK_END) {
+        a->sel_row = r->nrows - 1;
+        moved = 1;
+    } else if (key == SDLK_RETURN || key == SDLK_KP_ENTER || key == SDLK_F2) {
+        app_start_edit(a);
+        return;
+    } else if (key == SDLK_DELETE || key == SDLK_BACKSPACE) {
+        app_delete_row(a);
+        return;
+    }
+    if (!moved) return;
+    if (a->sel_col < 0) a->sel_col = 0;
+    if (a->sel_col >= r->ncols) a->sel_col = r->ncols - 1;
+    if (a->sel_col < a->first_col) a->first_col = a->sel_col;
+    grid_scroll_into_view(a, r->nrows, &a->first_row, &a->sel_row);
+}
+
+/* ---------- entry points ---------- */
+
+int cdb_run_gui(const char *db_path, const char *initial_sql, int tab, int frames) {
+    if (!SDL_Init(SDL_INIT_VIDEO)) {
+        fprintf(stderr, "cdbstudio: SDL init failed: %s\n", SDL_GetError());
+        return 1;
+    }
+    char title[1200];
+    snprintf(title, sizeof(title), "cdbstudio — %s", db_path != NULL && db_path[0] != '\0' ? db_path : "no database");
+    SDL_Window *win = SDL_CreateWindow(title, 1280, 850, SDL_WINDOW_RESIZABLE);
+    if (win == NULL) {
+        fprintf(stderr, "cdbstudio: cannot create window: %s\n", SDL_GetError());
+        SDL_Quit();
+        return 1;
+    }
+    SDL_Renderer *ren = SDL_CreateRenderer(win, NULL);
+    if (ren == NULL) {
+        fprintf(stderr, "cdbstudio: cannot create renderer: %s\n", SDL_GetError());
+        SDL_DestroyWindow(win);
+        SDL_Quit();
+        return 1;
+    }
+    g_ren = ren;
+    int ww = 1280, wh = 850;
+    SDL_GetWindowSize(win, &ww, &wh);
+    g_scale = (float)ww / (float)UI_LW;
+    if ((float)wh / (float)UI_LH < g_scale) g_scale = (float)wh / (float)UI_LH;
+    if (g_scale < 0.5f) g_scale = 0.5f;
+    SDL_SetRenderScale(ren, g_scale, g_scale);
+    SDL_StartTextInput(win);
+    app_init(&g_app, db_path, initial_sql, tab);
+    int running = 1;
+    long long frame = 0;
+    while (running) {
+        SDL_Event ev;
+        while (SDL_PollEvent(&ev)) {
+            switch (ev.type) {
+                case SDL_EVENT_QUIT:
+                    running = 0;
+                    break;
+                case SDL_EVENT_MOUSE_MOTION:
+                    g_app.mx = ev.motion.x / g_scale;
+                    g_app.my = ev.motion.y / g_scale;
+                    break;
+                case SDL_EVENT_MOUSE_BUTTON_DOWN:
+                    if (ev.button.button == SDL_BUTTON_LEFT) {
+                        g_app.mx = ev.button.x / g_scale;
+                        g_app.my = ev.button.y / g_scale;
+                        app_click(&g_app, g_app.mx, g_app.my, ev.button.clicks);
+                    }
+                    break;
+                case SDL_EVENT_MOUSE_WHEEL:
+                    app_wheel(&g_app, ev.wheel.y);
+                    break;
+                case SDL_EVENT_TEXT_INPUT:
+                    app_text(&g_app, ev.text.text);
+                    break;
+                case SDL_EVENT_KEY_DOWN:
+                    app_key(&g_app, &ev, &running);
+                    break;
+                default:
+                    break;
+            }
+        }
+        draw_frame(&g_app);
+        SDL_RenderPresent(ren);
+        frame++;
+        if (frames > 0 && frame >= frames) running = 0;
+        SDL_Delay(16);
+    }
+    app_shutdown(&g_app);
+    SDL_StopTextInput(win);
+    SDL_DestroyRenderer(ren);
+    SDL_DestroyWindow(win);
+    SDL_Quit();
+    g_ren = NULL;
+    return g_app.status_err ? 0 : 0;
+}
+
+int cdb_render_frame(const char *db_path, const char *initial_sql, int tab,
+                     const char *out_bmp, int scale) {
+    if (scale <= 0 || scale > 400) scale = 150;
+    int sw = UI_LW * scale / 100;
+    int sh = UI_LH * scale / 100;
+    SDL_Surface *surf = SDL_CreateSurface(sw, sh, SDL_PIXELFORMAT_XRGB8888);
+    if (surf == NULL) {
+        fprintf(stderr, "cdbstudio: cannot create render surface: %s\n", SDL_GetError());
+        return 0;
+    }
+    SDL_Renderer *ren = SDL_CreateSoftwareRenderer(surf);
+    if (ren == NULL) {
+        fprintf(stderr, "cdbstudio: cannot create software renderer: %s\n", SDL_GetError());
+        SDL_DestroySurface(surf);
+        return 0;
+    }
+    g_ren = ren;
+    g_scale = (float)scale / 100.0f;
+    SDL_SetRenderScale(ren, g_scale, g_scale);
+    g_app.mx = -100;
+    g_app.my = -100;
+    app_init(&g_app, db_path, initial_sql, tab);
+    draw_frame(&g_app);
+    SDL_RenderPresent(ren);
+    int ok = SDL_SaveBMP(surf, out_bmp) ? 1 : 0;
+    if (!ok) fprintf(stderr, "cdbstudio: cannot save %s: %s\n", out_bmp, SDL_GetError());
+    app_shutdown(&g_app);
+    SDL_DestroyRenderer(ren);
+    SDL_DestroySurface(surf);
+    g_ren = NULL;
+    return ok;
+}
+
+#endif

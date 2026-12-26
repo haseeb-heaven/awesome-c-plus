@@ -193,6 +193,18 @@ window.CPLUS_DEMOS = [
     "reason": "Native AppKit + WebKit window; macOS-only desktop app."
   },
   {
+    "id": "cdbstudio",
+    "name": "cdbstudio",
+    "category": "Desktop apps",
+    "summary": "Desktop database studio for SQLite and CSV: browse tables, run SQL, edit rows, schema/DDL, export CSV/JSON, query history.",
+    "source": "apps/cdbstudio",
+    "sourceUrl": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/apps/cdbstudio/README.md",
+    "run": "cd apps/cdbstudio && ./build.sh && ./bin/cdbstudio --db data.db",
+    "mode": "local",
+    "screenshot": "shots/cdbstudio-live-window.png",
+    "reason": "Native SDL3 desktop window; no browser build."
+  },
+  {
     "id": "macos-launcher",
     "name": "macos-launcher",
     "category": "Desktop apps",
