@@ -7,7 +7,7 @@ into typed column vectors, runs `SELECT` queries through a batch-at-a-time
 functions, distinct, sort, limit — and prints aligned tables, JSON, NDJSON or
 CSV. It ships as a CLI and as an embeddable static library (`libcduck.a`).
 
-![cduck terminal session](docs/screenshots/cduck/session.png)
+![cduck terminal session](../../docs/screenshots/cduck/session.png)
 
 *Header image: `docs/screenshots/cduck/session.png` — `--version`, `--selftest`,
 a three-table join with `GROUP BY`/`HAVING`, a window function over a Parquet

@@ -1,3 +1,10 @@
+> **Historical document — Phase 0 snapshot (2026-12-25).** This roadmap records
+> the planning audit taken before the HAS-7…HAS-50 expansion; counts, project
+> names and statuses below are out of date (the showcase now has 75 projects
+> and the expansion is complete except for in-flight items listed in
+> `docs/audit/MASTER_AUDIT.md`). For current state read `README.md` and the
+> audit under `docs/audit/`. Do not use this file as a status source.
+
 # C+ Expansion Roadmap (Phase 0 audit)
 
 Measured on macOS arm64 (Apple Silicon MacBook Pro), C+ **0.3.3-alpha**, default
