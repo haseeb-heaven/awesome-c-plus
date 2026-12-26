@@ -1,0 +1,980 @@
+/* ctreesitter parser: ordered-choice recursive-descent over a compiled grammar,
+ * lazy tokenization with error recovery, and incremental tree editing that
+ * reparses only the smallest affected subtree and reuses everything else. */
+#ifndef CT_PARSE_HP
+#define CT_PARSE_HP
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+#include "ct_tree.hp"
+
+#define CT_PARSE_MAX_DEPTH 400
+
+typedef struct CtTok {
+    int sym;
+    uint32_t start;
+    uint32_t end;
+} CtTok;
+
+typedef struct CtLexer {
+    CtGrammar *g;
+    const char *src;
+    size_t len;
+    CtRxScratch scratch;
+} CtLexer;
+
+typedef struct CtOut {
+    CtNode *v;
+    uint32_t n;
+    uint32_t cap;
+} CtOut;
+
+typedef struct CtParser {
+    CtGrammar *g;
+    const char *src;
+    size_t len;
+    CtLexer lx;
+    size_t scan_pos;
+    int scan_idx;
+    int pending_base;
+    int cur_idx;
+    CtTok *toks;
+    int ntok;
+    int ctok;
+    int have_cur;
+    CtTok cur;
+    CtOut out;
+    int recover;
+    int depth;
+    long steps;
+    long max_steps;
+    uint32_t last_end;
+    long consumed_tokens;
+} CtParser;
+
+typedef struct CtSnap {
+    int scan_idx;
+    int pending_base;
+    int have_cur;
+    CtTok cur;
+    int cur_idx;
+    uint32_t out_n;
+    uint32_t last_end;
+    long steps;
+    long consumed_tokens;
+} CtSnap;
+
+/* ---------- lexer ---------- */
+
+static void ct_lexer_init(CtLexer *lx, CtGrammar *g, const char *src, size_t len) {
+    lx->g = g;
+    lx->src = src;
+    lx->len = len;
+    ct_rx_scratch_init(&lx->scratch);
+}
+
+static void ct_lexer_free(CtLexer *lx) {
+    ct_rx_scratch_free(&lx->scratch);
+}
+
+static int ct_token_flags(CtGrammar *g, int sym) {
+    if (sym == CT_SYM_ERROR)
+        return CT_F_TOKEN;
+    if (sym < 0 || sym >= g->nsyms)
+        return CT_F_TOKEN;
+    CtSym *s = &g->syms[sym];
+    if (s->kind == CT_KIND_LITERAL)
+        return CT_F_TOKEN;
+    return CT_F_TOKEN | (s->named ? CT_F_NAMED : 0);
+}
+
+/* Lex one token at pos; returns 0 at end of input. */
+static int ct_lex_one(CtLexer *lx, size_t pos, CtTok *out) {
+    CtGrammar *g = lx->g;
+    if (pos >= lx->len)
+        return 0;
+    int best_sym = 0;
+    size_t best_len = 0;
+    unsigned char c0 = (unsigned char)lx->src[pos];
+    int id;
+    for (id = g->lit_head[c0]; id >= 0; id = g->lit_next[id]) {
+        size_t L = strlen(g->syms[id].name);
+        if (L > best_len && pos + L <= lx->len && memcmp(lx->src + pos, g->syms[id].name, L) == 0) {
+            best_len = L;
+            best_sym = id;
+        }
+    }
+    int i;
+    for (i = 0; i < g->nsyms; i++) {
+        CtSym *s = &g->syms[i];
+        if (s->kind != CT_KIND_TOKEN || !s->rx_ready)
+            continue;
+        int end = ct_rx_match_at(&s->rx, &lx->scratch, lx->src, lx->len, pos);
+        if (end > (int)pos) {
+            size_t L = (size_t)end - pos;
+            if (L > best_len) {
+                best_len = L;
+                best_sym = i;
+            }
+        }
+    }
+    if (best_sym == 0) {
+        out->sym = CT_SYM_ERROR;
+        out->start = (uint32_t)pos;
+        out->end = (uint32_t)(pos + 1);
+        return 1;
+    }
+    out->sym = best_sym;
+    out->start = (uint32_t)pos;
+    out->end = (uint32_t)(pos + best_len);
+    return 1;
+}
+
+/* ---------- output helpers ---------- */
+
+static uint32_t ps_out_push(CtOut *o, uint32_t kind, uint32_t start, uint32_t end, uint32_t flags, uint32_t field) {
+    if (o->n + 1 > o->cap) {
+        uint32_t ncap = o->cap == 0 ? 1024 : o->cap * 2;
+        CtNode *nn = (CtNode *)ct_realloc_or_die(o->v, (size_t)ncap * sizeof(CtNode));
+        if (nn == (CtNode *)0) {
+            fprintf(stderr, "ctreesitter: out of memory\n");
+            exit(70);
+        }
+        o->v = nn;
+        o->cap = ncap;
+    }
+    uint32_t idx = o->n++;
+    CtNode *nd = &o->v[idx];
+    nd->kind = kind;
+    nd->start = start;
+    nd->end = end;
+    nd->first_child = CT_NONE;
+    nd->child_count = 0;
+    nd->field = field;
+    nd->subtree_size = 1;
+    nd->flags = flags;
+    return idx;
+}
+
+static void ps_out_finalize(CtOut *o, uint32_t idx) {
+    uint32_t i = idx + 1;
+    uint32_t count = 0;
+    uint32_t total = 0;
+    while (i < o->n) {
+        count++;
+        total += o->v[i].subtree_size;
+        i += o->v[i].subtree_size;
+    }
+    o->v[idx].first_child = count > 0 ? idx + 1 : CT_NONE;
+    o->v[idx].child_count = count;
+    o->v[idx].subtree_size = 1 + total;
+}
+
+static CtRule *ct_rule_for_sym(CtGrammar *g, int sym) {
+    int i;
+    for (i = 0; i < g->nrules; i++)
+        if (g->rules[i].sym == sym)
+            return &g->rules[i];
+    return (CtRule *)0;
+}
+
+static int ct_item_expect_sym(CtItem *it, int depth) {
+    if (depth > 8)
+        return CT_SYM_MISSING;
+    if (it->type == 0)
+        return it->sym;
+    if (it->group != (CtAlt *)0 && it->group->n > 0 && it->group->seqs[0].n > 0)
+        return ct_item_expect_sym(&it->group->seqs[0].items[0], depth + 1);
+    return CT_SYM_MISSING;
+}
+
+/* ---------- parser state ---------- */
+
+static void ps_init(CtParser *p, CtGrammar *g, const char *src, size_t len, int recover) {
+    memset(p, 0, sizeof(*p));
+    p->g = g;
+    p->src = src;
+    p->len = len;
+    ct_lexer_init(&p->lx, g, src, len);
+    p->scan_pos = 0;
+    p->recover = recover;
+    p->max_steps = 50000000L;
+}
+
+static void ps_free(CtParser *p) {
+    ct_lexer_free(&p->lx);
+    free(p->toks);
+    free(p->out.v);
+}
+
+static void ps_save(CtParser *p, CtSnap *s) {
+    s->scan_idx = p->scan_idx;
+    s->pending_base = p->pending_base;
+    s->have_cur = p->have_cur;
+    s->cur = p->cur;
+    s->cur_idx = p->cur_idx;
+    s->out_n = p->out.n;
+    s->last_end = p->last_end;
+    s->steps = p->steps;
+    s->consumed_tokens = p->consumed_tokens;
+}
+
+static void ps_restore(CtParser *p, CtSnap *s) {
+    p->scan_idx = s->scan_idx;
+    p->pending_base = s->pending_base;
+    p->have_cur = s->have_cur;
+    p->cur = s->cur;
+    p->cur_idx = s->cur_idx;
+    p->out.n = s->out_n;
+    p->last_end = s->last_end;
+    p->steps = s->steps;
+    p->consumed_tokens = s->consumed_tokens;
+}
+
+/* Return the current significant token, lexing into the persistent token cache
+ * as needed. Tokens are never re-lexed after a backtrack. */
+static CtTok *ps_peek(CtParser *p) {
+    while (!p->have_cur) {
+        if (p->scan_idx >= p->ntok) {
+            CtTok tk;
+            if (p->steps++ > p->max_steps || !ct_lex_one(&p->lx, p->scan_pos, &tk)) {
+                p->cur.sym = 0;
+                p->cur.start = p->cur.end = (uint32_t)p->len;
+                p->cur_idx = -1;
+                p->have_cur = 1;
+                break;
+            }
+            if (p->ntok + 1 > p->ctok) {
+                int ncap = p->ctok == 0 ? 64 : p->ctok * 2;
+                p->toks = (CtTok *)ct_realloc_or_die(p->toks, (size_t)ncap * sizeof(CtTok));
+                p->ctok = ncap;
+            }
+            p->toks[p->ntok++] = tk;
+            p->scan_pos = (size_t)tk.end;
+        }
+        CtTok *c = &p->toks[p->scan_idx++];
+        if (ct_grammar_is_extra(p->g, c->sym))
+            continue;
+        p->cur = *c;
+        p->cur_idx = p->scan_idx - 1;
+        p->have_cur = 1;
+    }
+    return &p->cur;
+}
+
+static void ps_flush_pending(CtParser *p) {
+    int end;
+    if (p->have_cur)
+        end = p->cur_idx >= 0 ? p->cur_idx : p->ntok;
+    else
+        end = p->ntok;
+    int i;
+    for (i = p->pending_base; i < end; i++) {
+        CtTok *tk = &p->toks[i];
+        if (!ct_grammar_is_extra(p->g, tk->sym))
+            continue;
+        if (!p->g->syms[tk->sym].named)
+            continue;
+        ps_out_push(&p->out, (uint32_t)tk->sym, tk->start, tk->end,
+                    (uint32_t)ct_token_flags(p->g, tk->sym) | CT_F_EXTRA, 0);
+    }
+    p->pending_base = end;
+}
+
+static uint32_t ps_consume_leaf(CtParser *p, uint32_t flags, uint32_t field) {
+    CtTok t = *ps_peek(p);
+    ps_flush_pending(p);
+    uint32_t idx = ps_out_push(&p->out, (uint32_t)t.sym, t.start, t.end, flags, field);
+    p->last_end = t.end;
+    p->consumed_tokens++;
+    if (p->cur_idx >= 0)
+        p->pending_base = p->cur_idx + 1;
+    p->have_cur = 0;
+    return idx;
+}
+
+/* Consume the current token as a leaf node using its natural token flags. */
+static uint32_t ps_take_cur(CtParser *p) {
+    CtTok *c = ps_peek(p);
+    uint32_t flags = (uint32_t)ct_token_flags(p->g, c->sym);
+    return ps_consume_leaf(p, flags, 0);
+}
+
+/* ---------- error recovery ---------- */
+
+static int ps_recover_item(CtParser *p, CtItem *it);
+static int ps_error_chunk(CtParser *p, int root_sym);
+
+static int ps_parse_item_rep(CtParser *p, CtItem *it);
+static int ps_parse_seq(CtParser *p, CtSeq *sq);
+
+static int ps_parse_item_rep(CtParser *p, CtItem *it);
+
+static int ps_match_single(CtParser *p, CtItem *it);
+static int ps_parse_rule(CtParser *p, int rule_sym);
+static int ps_parse_alt(CtParser *p, CtAlt *alt);
+
+/* Alternation inside a rule body. The enclosing rule decides whether this is a
+ * strict pass (p->recover == 0) or a recovery pass, so recovery is never dialed
+ * back here: a group matched in recovery mode keeps recovering its tail. */
+static int ps_parse_alt(CtParser *p, CtAlt *alt) {
+    CtSnap sn;
+    ps_save(p, &sn);
+    int a;
+    for (a = 0; a < alt->n; a++) {
+        ps_restore(p, &sn);
+        if (ps_parse_seq(p, &alt->seqs[a]))
+            return 1;
+    }
+    ps_restore(p, &sn);
+    return 0;
+}
+
+static int ps_match_single(CtParser *p, CtItem *it) {
+    uint32_t o0 = p->out.n;
+    int ok = 0;
+    if (it->type == 0) {
+        int sym = it->sym;
+        if (sym < 0 || sym >= p->g->nsyms)
+            return 0;
+        CtSym *s = &p->g->syms[sym];
+        if (s->kind == CT_KIND_LITERAL || s->kind == CT_KIND_TOKEN) {
+            CtTok *tk = ps_peek(p);
+            if (tk->sym == sym) {
+                ps_consume_leaf(p, (uint32_t)ct_token_flags(p->g, sym), 0);
+                ok = 1;
+            }
+        } else if (s->kind == CT_KIND_RULE) {
+            ok = ps_parse_rule(p, sym);
+        }
+    } else if (it->group != (CtAlt *)0) {
+        ok = ps_parse_alt(p, it->group);
+    }
+    if (ok && it->field != 0 && p->out.n > o0)
+        p->out.v[o0].field = (uint32_t)it->field;
+    return ok;
+}
+
+static int ps_parse_item_rep(CtParser *p, CtItem *it) {
+    int count = 0;
+    int min_rep = it->min_rep;
+    int max_rep = it->max_rep;
+    while (count < min_rep) {
+        long c0 = p->consumed_tokens;
+        if (!ps_match_single(p, it))
+            return 0;
+        if (p->consumed_tokens == c0 && it->type == 0 && p->g->syms[it->sym].kind == CT_KIND_RULE) {
+            /* nullable recursion: refuse to spin */
+            return 0;
+        }
+        count++;
+    }
+    for (;;) {
+        if (max_rep >= 0 && count >= max_rep)
+            break;
+        CtSnap sn;
+        ps_save(p, &sn);
+        long c0 = p->consumed_tokens;
+        if (ps_match_single(p, it)) {
+            if (p->consumed_tokens == c0) {
+                ps_restore(p, &sn);
+                break;
+            }
+            count++;
+            continue;
+        }
+        ps_restore(p, &sn);
+        if (p->recover && min_rep == 0 && max_rep < 0 && count > 0) {
+            CtTok *tk = ps_peek(p);
+            if (tk->sym != 0 && !ct_grammar_is_sync(p->g, tk->sym) && !ct_first_contains(p->g, it, tk->sym)) {
+                if (ps_recover_item(p, it))
+                    continue;
+            }
+        }
+        break;
+    }
+    return 1;
+}
+
+static int ps_parse_seq(CtParser *p, CtSeq *sq) {
+    int progressed = 0;
+    int k;
+    for (k = 0; k < sq->n; k++) {
+        CtItem *it = &sq->items[k];
+        CtSnap sn;
+        ps_save(p, &sn);
+        if (ps_parse_item_rep(p, it)) {
+            if (p->out.n > sn.out_n || p->consumed_tokens != sn.consumed_tokens)
+                progressed = 1;
+            continue;
+        }
+        ps_restore(p, &sn);
+        if (p->recover && progressed) {
+            int consumed = ps_recover_item(p, it);
+            if (consumed) {
+                CtSnap after;
+                ps_save(p, &after);
+                if (ps_parse_item_rep(p, it)) {
+                    progressed = 1;
+                    continue;
+                }
+                ps_restore(p, &after);
+            }
+            progressed = 1;
+            continue;
+        }
+        return 0;
+    }
+    return 1;
+}
+
+static int ps_is_closer_sym(CtGrammar *g, int sym) {
+    if (sym < 0 || sym >= g->nsyms)
+        return 0;
+    if (g->syms[sym].kind != CT_KIND_LITERAL)
+        return 0;
+    const char *n = g->syms[sym].name;
+    return (n[0] == '}' || n[0] == ')' || n[0] == ']') && n[1] == 0;
+}
+
+static int ps_recover_item(CtParser *p, CtItem *it) {
+    CtTok *tk = ps_peek(p);
+    if (tk->sym == 0 || ct_grammar_is_sync(p->g, tk->sym)) {
+        int ks = ct_item_expect_sym(it, 0);
+        if (tk->sym != 0 && tk->sym != ks && ps_is_closer_sym(p->g, ks)) {
+            /* A closing delimiter is expected but junk appeared: swallow the junk
+             * up to the expected delimiter (or EOF) so the container can close. */
+            uint32_t start = tk->start;
+            uint32_t enode = ps_out_push(&p->out, CT_SYM_ERROR, start, start, CT_F_ERROR | CT_F_NAMED, 0);
+            int consumed = 0;
+            for (;;) {
+                CtTok *c = ps_peek(p);
+                if (c->sym == 0 || c->sym == ks)
+                    break;
+                ps_take_cur(p);
+                consumed++;
+            }
+            if (consumed == 0) {
+                p->out.n = enode;
+                ps_flush_pending(p);
+                ps_out_push(&p->out, (uint32_t)ks, tk->start, tk->start, CT_F_MISSING | CT_F_NAMED, (uint32_t)it->field);
+                return 0;
+            }
+            ps_out_finalize(&p->out, enode);
+            p->out.v[enode].end = p->last_end;
+            return 1;
+        }
+        ps_flush_pending(p);
+        ps_out_push(&p->out, (uint32_t)ks, tk->start, tk->start, CT_F_MISSING | CT_F_NAMED, (uint32_t)it->field);
+        return 0;
+    }
+    uint32_t start = tk->start;
+    uint32_t enode = ps_out_push(&p->out, CT_SYM_ERROR, start, start, CT_F_ERROR | CT_F_NAMED, 0);
+    int consumed = 0;
+    for (;;) {
+        CtTok *c = ps_peek(p);
+        if (c->sym == 0)
+            break;
+        if (consumed > 0) {
+            if (ct_grammar_is_sync(p->g, c->sym))
+                break;
+            if (ct_first_contains(p->g, it, c->sym))
+                break;
+        }
+        ps_take_cur(p);
+        consumed++;
+    }
+    if (consumed == 0) {
+        p->out.n = enode;
+        return 0;
+    }
+    ps_out_finalize(&p->out, enode);
+    p->out.v[enode].end = p->last_end;
+    return 1;
+}
+
+/* Consume at least one token (and up to the next sync token or FIRST(root_sym)) as an ERROR node. */
+static int ps_error_chunk(CtParser *p, int root_sym) {
+    CtItem it;
+    memset(&it, 0, sizeof(it));
+    it.type = 0;
+    it.sym = root_sym;
+    it.min_rep = 1;
+    it.max_rep = 1;
+    CtTok *tk = ps_peek(p);
+    if (tk->sym == 0)
+        return 0;
+    uint32_t start = tk->start;
+    uint32_t enode = ps_out_push(&p->out, CT_SYM_ERROR, start, start, CT_F_ERROR | CT_F_NAMED, 0);
+    int consumed = 0;
+    for (;;) {
+        CtTok *c = ps_peek(p);
+        if (c->sym == 0)
+            break;
+        if (consumed > 0) {
+            if (ct_grammar_is_sync(p->g, c->sym))
+                break;
+            if (ct_first_contains(p->g, &it, c->sym))
+                break;
+        }
+        ps_take_cur(p);
+        consumed++;
+    }
+    ps_out_finalize(&p->out, enode);
+    p->out.v[enode].end = p->last_end;
+    return consumed > 0;
+}
+
+static int ps_parse_rule(CtParser *p, int rule_sym) {
+    CtRule *r = ct_rule_for_sym(p->g, rule_sym);
+    if (r == (CtRule *)0)
+        return 0;
+    if (p->depth >= CT_PARSE_MAX_DEPTH)
+        return 0;
+    CtSnap sn;
+    ps_save(p, &sn);
+    uint32_t start = ps_peek(p)->start;
+    uint32_t node_idx = ps_out_push(&p->out, (uint32_t)rule_sym, start, start, CT_F_NAMED, 0);
+    CtSnap body_sn;
+    ps_save(p, &body_sn);
+    p->depth++;
+    int saved_recover = p->recover;
+    int a;
+    int ok = 0;
+    int pass;
+    for (pass = 0; pass < 2 && !ok; pass++) {
+        if (pass == 1 && !saved_recover)
+            break;
+        p->recover = pass == 0 ? 0 : saved_recover;
+        for (a = 0; a < r->body.n; a++) {
+            ps_restore(p, &body_sn);
+            p->out.n = node_idx + 1;
+            if (ps_parse_seq(p, &r->body.seqs[a])) {
+                ok = 1;
+                break;
+            }
+        }
+    }
+    p->recover = saved_recover;
+    p->depth--;
+    if (!ok) {
+        ps_restore(p, &sn);
+        return 0;
+    }
+    ps_out_finalize(&p->out, node_idx);
+    p->out.v[node_idx].end = p->last_end;
+    return 1;
+}
+
+/* Parse the root rule into the given placeholder node, with document-level
+ * error recovery. Always succeeds and consumes the whole input. */
+static void ps_parse_document(CtParser *p, int root_sym, uint32_t root_idx) {
+    CtRule *r = ct_rule_for_sym(p->g, root_sym);
+    int guard = 0;
+    while (guard++ < 1000000) {
+        if (ps_peek(p)->sym == 0)
+            break;
+        CtSnap sn;
+        ps_save(p, &sn);
+        uint32_t out0 = p->out.n;
+        long c0 = p->consumed_tokens;
+        int ok = 0;
+        int a;
+        int saved_recover = p->recover;
+        int pass;
+        for (pass = 0; pass < 2 && !ok; pass++) {
+            p->recover = pass == 0 ? 0 : saved_recover;
+            for (a = 0; a < r->body.n; a++) {
+                ps_restore(p, &sn);
+                p->out.n = out0;
+                if (ps_parse_seq(p, &r->body.seqs[a])) {
+                    ok = 1;
+                    break;
+                }
+            }
+        }
+        p->recover = saved_recover;
+        if (!ok) {
+            ps_restore(p, &sn);
+            p->out.n = out0;
+            if (!ps_error_chunk(p, root_sym)) {
+                /* forced single-token error to guarantee progress */
+                CtTok t = *ps_peek(p);
+                if (t.sym == 0)
+                    break;
+                uint32_t en = ps_out_push(&p->out, CT_SYM_ERROR, t.start, t.start, CT_F_ERROR | CT_F_NAMED, 0);
+                ps_take_cur(p);
+                ps_out_finalize(&p->out, en);
+                p->out.v[en].end = t.end;
+            }
+            continue;
+        }
+        if (p->consumed_tokens == c0) {
+            /* matched nothing: force an error chunk to make progress */
+            if (!ps_error_chunk(p, root_sym)) {
+                CtTok *tk = ps_peek(p);
+                if (tk->sym == 0)
+                    break;
+                uint32_t s0 = tk->start;
+                uint32_t en = ps_out_push(&p->out, CT_SYM_ERROR, s0, s0, CT_F_ERROR | CT_F_NAMED, 0);
+                ps_take_cur(p);
+                ps_out_finalize(&p->out, en);
+                p->out.v[en].end = p->last_end;
+            }
+            continue;
+        }
+        if (ps_peek(p)->sym == 0)
+            break;
+        /* trailing tokens after a successful root parse */
+        if (!ps_error_chunk(p, root_sym)) {
+            CtTok t = *ps_peek(p);
+            if (t.sym == 0)
+                break;
+            uint32_t en = ps_out_push(&p->out, CT_SYM_ERROR, t.start, t.start, CT_F_ERROR | CT_F_NAMED, 0);
+            ps_take_cur(p);
+            ps_out_finalize(&p->out, en);
+            p->out.v[en].end = t.end;
+        }
+    }
+    /* trailing extras at EOF belong to the root node */
+    if (ps_peek(p)->sym == 0) {
+        int before = (int)p->out.n;
+        ps_flush_pending(p);
+        (void)before;
+    }
+    ps_out_finalize(&p->out, root_idx);
+    p->out.v[root_idx].end = p->last_end;
+}
+
+/* Core parse from byte offset start. Returns end offset (last consumed byte).
+ * nodes_out/n_out receive a malloc'ed preorder node array. */
+static uint32_t ct_parse_core(CtGrammar *g, const char *src, size_t len, size_t start, int root_sym,
+                              int recover, int require_eof, CtNode **nodes_out, uint32_t *n_out, int *succeeded) {
+    CtParser p;
+    ps_init(&p, g, src, len, recover);
+    p.scan_pos = start;
+    int ok = 0;
+    if (!recover) {
+        ok = ps_parse_rule(&p, root_sym);
+        if (ok) {
+            CtTok *tk = ps_peek(&p);
+            if (require_eof && tk->sym != 0) {
+                ok = 0;
+            } else if (!require_eof) {
+                /* fragment parse: leave trailing extras pending */
+            } else {
+                /* attach trailing extras to the root */
+                uint32_t before = p.out.n;
+                ps_flush_pending(&p);
+                if (p.out.n > before && p.out.n > 0) {
+                    uint32_t added = p.out.n - before;
+                    p.out.v[0].child_count += added;
+                    p.out.v[0].subtree_size += added;
+                    p.out.v[0].end = (uint32_t)len;
+                }
+            }
+        }
+    } else {
+        uint32_t start_pos = (uint32_t)start;
+        uint32_t root_idx = ps_out_push(&p.out, (uint32_t)root_sym, start_pos, start_pos, CT_F_NAMED, 0);
+        ps_parse_document(&p, root_sym, root_idx);
+        ok = 1;
+    }
+    uint32_t end_pos = p.last_end;
+    if (end_pos < (uint32_t)start)
+        end_pos = (uint32_t)start;
+    *nodes_out = p.out.v;
+    *n_out = p.out.n;
+    *succeeded = ok;
+    p.out.v = (CtNode *)0;
+    ps_free(&p);
+    return end_pos;
+}
+
+static void ct_tree_recompute_errors(CtTree *t) {
+    t->has_error = 0;
+    t->error_count = 0;
+    uint32_t i;
+    for (i = 0; i < t->n; i++) {
+        if (t->nodes[i].flags & (CT_F_ERROR | CT_F_MISSING)) {
+            t->has_error = 1;
+            t->error_count++;
+        }
+    }
+}
+
+/* Full parse of src; tries a strict parse first and falls back to error recovery. */
+static void ct_parse_full(CtGrammar *g, const char *src, size_t len, CtTree *t) {
+    CtNode *nodes = (CtNode *)0;
+    uint32_t n = 0;
+    int ok = 0;
+    ct_parse_core(g, src, len, 0, g->root_rule, 0, 1, &nodes, &n, &ok);
+    if (!ok) {
+        free(nodes);
+        nodes = (CtNode *)0;
+        n = 0;
+        ct_parse_core(g, src, len, 0, g->root_rule, 1, 1, &nodes, &n, &ok);
+    }
+    ct_tree_clear(t);
+    t->g = g;
+    ct_tree_set_source(t, src, len);
+    free(t->nodes);
+    t->nodes = nodes;
+    t->n = n;
+    t->cap = n;
+    ct_tree_recompute_errors(t);
+}
+
+/* ---------- incremental editing ---------- */
+
+typedef struct CtEditStats {
+    int was_full;
+    int levels;
+    uint32_t reused_nodes;
+    uint32_t reparsed_nodes;
+    uint32_t reparsed_bytes;
+} CtEditStats;
+
+static void ct_edit_stats_init(CtEditStats *s) {
+    memset(s, 0, sizeof(*s));
+}
+
+/* Binary search the direct child of node that contains [start, old_end].
+ * Returns CT_NONE when the edit falls in a gap between children. */
+static uint32_t ct_child_containing(CtTree *t, uint32_t node, uint32_t start, uint32_t old_end) {
+    CtNode *nd = &t->nodes[node];
+    uint32_t lo = 0;
+    uint32_t hi = nd->child_count;
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        uint32_t ci = ct_child_index(t, node, mid);
+        if (t->nodes[ci].start <= start)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    if (lo == 0)
+        return CT_NONE;
+    uint32_t ci = ct_child_index(t, node, lo - 1);
+    CtNode *ch = &t->nodes[ci];
+    if (ch->start <= start && old_end <= ch->end)
+        return ci;
+    return CT_NONE;
+}
+
+/* Fill path[0..plen) with the chain root -> innermost node containing the edit. */
+static int ct_find_candidate_path(CtTree *t, uint32_t start, uint32_t old_end, uint32_t *path, int *plen) {
+    *plen = 0;
+    if (t->n == 0)
+        return -1;
+    uint32_t idx = 0;
+    for (;;) {
+        CtNode *nd = &t->nodes[idx];
+        if (!(nd->start <= start && old_end <= nd->end) || *plen >= 480)
+            return -1;
+        path[(*plen)++] = idx;
+        uint32_t ci = ct_child_containing(t, idx, start, old_end);
+        if (ci == CT_NONE)
+            return (int)idx;
+        idx = ci;
+    }
+}
+
+static uint32_t splice_shift(uint32_t v, uint32_t old_end, long delta) {
+    return v >= old_end ? (uint32_t)((long)v + delta) : v;
+}
+
+static int ct_frag_has_error(CtNode *v, uint32_t n) {
+    uint32_t i;
+    for (i = 0; i < n; i++)
+        if (v[i].flags & (CT_F_ERROR | CT_F_MISSING))
+            return 1;
+    return 0;
+}
+
+static int ct_reparse_candidate(CtTree *t, uint32_t cand, const char *newsrc, size_t newlen,
+                                uint32_t expected_end, CtNode **frag_out, uint32_t *fn_out) {
+    CtNode *old = &t->nodes[cand];
+    if (old->flags & (CT_F_ERROR | CT_F_MISSING))
+        return 0;
+    CtGrammar *g = t->g;
+    if (old->kind == CT_SYM_ERROR || old->kind == CT_SYM_MISSING || old->kind >= (uint32_t)g->nsyms)
+        return 0;
+    CtSym *sym = &g->syms[old->kind];
+    if (sym->kind == CT_KIND_RULE) {
+        CtNode *frag = (CtNode *)0;
+        uint32_t fn = 0;
+        int ok = 0;
+        uint32_t end = ct_parse_core(g, newsrc, newlen, old->start, (int)old->kind, 0, 0, &frag, &fn, &ok);
+        if (!ok || end != expected_end || fn == 0 || ct_frag_has_error(frag, fn)) {
+            free(frag);
+            return 0;
+        }
+        *frag_out = frag;
+        *fn_out = fn;
+        return 1;
+    }
+    /* leaf token: match at exactly old->start and require the same symbol */
+    CtLexer lx;
+    ct_lexer_init(&lx, g, newsrc, newlen);
+    CtTok tk;
+    int have = ct_lex_one(&lx, old->start, &tk);
+    int ok = have && tk.sym == (int)old->kind && tk.end == expected_end && tk.start == old->start;
+    ct_lexer_free(&lx);
+    if (!ok)
+        return 0;
+    CtNode *frag = (CtNode *)malloc(sizeof(CtNode));
+    if (frag == (CtNode *)0) {
+        fprintf(stderr, "ctreesitter: out of memory\n");
+        exit(70);
+    }
+    frag[0].kind = old->kind;
+    frag[0].start = old->start;
+    frag[0].end = expected_end;
+    frag[0].first_child = CT_NONE;
+    frag[0].child_count = 0;
+    frag[0].field = old->field;
+    frag[0].subtree_size = 1;
+    frag[0].flags = old->flags;
+    *frag_out = frag;
+    *fn_out = 1;
+    return 1;
+}
+
+/* Splice the reparsed fragment into the tree. path[0..plen) is the ancestor
+ * chain ending in the candidate at path[plen - 1]. */
+static void ct_splice_fragment(CtTree *t, uint32_t *path, int plen, CtNode *frag, uint32_t fn,
+                               uint32_t old_end, long delta, uint32_t old_cand_field) {
+    uint32_t cand = path[plen - 1];
+    uint32_t cand_size = t->nodes[cand].subtree_size;
+    uint32_t oldn = t->n;
+    uint32_t newn = oldn - cand_size + fn;
+    CtNode *nn = (CtNode *)malloc((size_t)newn * sizeof(CtNode));
+    if (nn == (CtNode *)0) {
+        fprintf(stderr, "ctreesitter: out of memory\n");
+        exit(70);
+    }
+    if (cand > 0)
+        memcpy(nn, t->nodes, (size_t)cand * sizeof(CtNode));
+    int a;
+    long size_delta = (long)fn - (long)cand_size;
+    for (a = 0; a < plen - 1; a++) {
+        uint32_t ai = path[a];
+        nn[ai].end = splice_shift(nn[ai].end, old_end, delta);
+        nn[ai].start = splice_shift(nn[ai].start, old_end, delta);
+        nn[ai].subtree_size = (uint32_t)((long)nn[ai].subtree_size + size_delta);
+    }
+    uint32_t k;
+    for (k = 0; k < fn; k++) {
+        CtNode f = frag[k];
+        if (k == 0)
+            f.field = old_cand_field;
+        f.first_child = f.first_child == CT_NONE ? CT_NONE : f.first_child + cand;
+        nn[cand + k] = f;
+    }
+    uint32_t old_i = cand + cand_size;
+    uint32_t new_i = cand + fn;
+    for (; old_i < oldn; old_i++, new_i++) {
+        CtNode f = t->nodes[old_i];
+        f.start = splice_shift(f.start, old_end, delta);
+        f.end = splice_shift(f.end, old_end, delta);
+        if (f.first_child != CT_NONE)
+            f.first_child = (uint32_t)((long)f.first_child + size_delta);
+        nn[new_i] = f;
+    }
+    free(t->nodes);
+    t->nodes = nn;
+    t->n = newn;
+    t->cap = newn;
+}
+
+/* Apply an edit [start, old_end) -> repl text; reparse incrementally.
+ * Returns 1 when the edit was spliced from a partial reparse, 0 on a full reparse. */
+static int ct_tree_edit(CtTree *t, size_t start, size_t old_end, const char *repl, size_t repl_len, CtEditStats *stats) {
+    CtEditStats local;
+    if (stats == (CtEditStats *)0)
+        stats = &local;
+    ct_edit_stats_init(stats);
+    if (start > t->src_len)
+        start = t->src_len;
+    if (old_end > t->src_len)
+        old_end = t->src_len;
+    if (old_end < start)
+        old_end = start;
+    long delta = (long)repl_len - (long)(old_end - start);
+    size_t newlen = (size_t)((long)t->src_len + delta);
+    char *newsrc = (char *)malloc(newlen + 1);
+    if (newsrc == (char *)0) {
+        fprintf(stderr, "ctreesitter: out of memory\n");
+        exit(70);
+    }
+    if (start > 0)
+        memcpy(newsrc, t->src, start);
+    if (repl_len > 0)
+        memcpy(newsrc + start, repl, repl_len);
+    size_t tail = t->src_len - old_end;
+    if (tail > 0)
+        memcpy(newsrc + start + repl_len, t->src + old_end, tail);
+    newsrc[newlen] = 0;
+
+    uint32_t path[512];
+    int plen = 0;
+    if (t->n > 0 && ct_find_candidate_path(t, (uint32_t)start, (uint32_t)old_end, path, &plen) >= 0) {
+        int level = 0;
+        while (plen > 0) {
+            uint32_t c = path[plen - 1];
+            CtNode old = t->nodes[c];
+            uint32_t expected_end;
+            if (old.end >= (uint32_t)old_end)
+                expected_end = (uint32_t)((long)old.end + delta);
+            else
+                expected_end = old.end;
+            CtNode *frag = (CtNode *)0;
+            uint32_t fn = 0;
+            if (ct_reparse_candidate(t, c, newsrc, newlen, expected_end, &frag, &fn)) {
+                uint32_t oldn = t->n;
+                uint32_t cand_size = old.subtree_size;
+                ct_splice_fragment(t, path, plen, frag, fn, (uint32_t)old_end, delta, old.field);
+                free(frag);
+                free(t->src);
+                t->src = newsrc;
+                t->src_len = newlen;
+                ct_tree_recompute_errors(t);
+                stats->was_full = 0;
+                stats->levels = level;
+                stats->reused_nodes = oldn - cand_size;
+                stats->reparsed_nodes = fn;
+                stats->reparsed_bytes = expected_end > old.start ? expected_end - old.start : 0;
+                return 1;
+            }
+            plen--;
+            level++;
+        }
+    }
+    free(newsrc);
+    /* fallback: full parse of the edited text */
+    char *edited = (char *)malloc(newlen + 1);
+    if (edited == (char *)0) {
+        fprintf(stderr, "ctreesitter: out of memory\n");
+        exit(70);
+    }
+    if (start > 0)
+        memcpy(edited, t->src, start);
+    if (repl_len > 0)
+        memcpy(edited + start, repl, repl_len);
+    if (tail > 0)
+        memcpy(edited + start + repl_len, t->src + old_end, tail);
+    edited[newlen] = 0;
+    ct_parse_full(t->g, edited, newlen, t);
+    free(edited);
+    stats->was_full = 1;
+    stats->levels = 0;
+    stats->reused_nodes = 0;
+    stats->reparsed_nodes = t->n;
+    stats->reparsed_bytes = (uint32_t)newlen;
+    return 0;
+}
+
+#endif

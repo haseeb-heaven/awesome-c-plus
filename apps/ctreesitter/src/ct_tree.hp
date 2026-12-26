@@ -1,0 +1,381 @@
+/* ctreesitter concrete syntax tree: flat preorder node array with byte ranges,
+ * s-expression / JSON serialization, and diagnostics helpers. */
+#ifndef CT_TREE_HP
+#define CT_TREE_HP
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include "ct_grammar.hp"
+
+#define CT_F_NAMED 1u
+#define CT_F_EXTRA 2u
+#define CT_F_ERROR 4u
+#define CT_F_MISSING 8u
+#define CT_F_TOKEN 16u
+#define CT_NONE 0xFFFFFFFFu
+
+typedef struct CtNode {
+    uint32_t kind;
+    uint32_t start;
+    uint32_t end;
+    uint32_t first_child; /* CT_NONE when leaf */
+    uint32_t child_count;
+    uint32_t field; /* 0 = none, else 1-based field id */
+    uint32_t subtree_size; /* this node plus all descendants */
+    uint32_t flags;
+} CtNode;
+
+typedef struct CtTree {
+    CtNode *nodes;
+    uint32_t n;
+    uint32_t cap;
+    char *src;
+    size_t src_len;
+    CtGrammar *g;
+    int has_error;
+    uint32_t error_count;
+} CtTree;
+
+typedef struct CtBuf {
+    char *data;
+    size_t len;
+    size_t cap;
+} CtBuf;
+
+static void ct_buf_init(CtBuf *b) {
+    b->data = (char *)0;
+    b->len = 0;
+    b->cap = 0;
+}
+
+static void ct_buf_free(CtBuf *b) {
+    free(b->data);
+    b->data = (char *)0;
+    b->len = 0;
+    b->cap = 0;
+}
+
+static void ct_buf_reserve(CtBuf *b, size_t extra) {
+    if (b->len + extra + 1 > b->cap) {
+        size_t ncap = b->cap == 0 ? 4096 : b->cap * 2;
+        while (ncap < b->len + extra + 1)
+            ncap *= 2;
+        char *nd = (char *)ct_realloc_or_die(b->data, ncap);
+        if (nd == (char *)0) {
+            fprintf(stderr, "ctreesitter: out of memory\n");
+            exit(70);
+        }
+        b->data = nd;
+        b->cap = ncap;
+    }
+}
+
+static void ct_buf_append(CtBuf *b, const char *p, size_t n) {
+    ct_buf_reserve(b, n);
+    if (n > 0)
+        memcpy(b->data + b->len, p, n);
+    b->len += n;
+    b->data[b->len] = 0;
+}
+
+static void ct_buf_puts(CtBuf *b, const char *s) {
+    ct_buf_append(b, s, strlen(s));
+}
+
+static void ct_buf_putc(CtBuf *b, char c) {
+    ct_buf_append(b, &c, 1);
+}
+
+static void ct_buf_printf(CtBuf *b, const char *fmt, ...) {
+    char tmp[512];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
+    va_end(ap);
+    if (n < 0)
+        return;
+    if ((size_t)n < sizeof(tmp)) {
+        ct_buf_append(b, tmp, (size_t)n);
+    } else {
+        char *big = (char *)malloc((size_t)n + 1);
+        if (big == (char *)0)
+            return;
+        va_start(ap, fmt);
+        vsnprintf(big, (size_t)n + 1, fmt, ap);
+        va_end(ap);
+        ct_buf_append(b, big, (size_t)n);
+        free(big);
+    }
+}
+
+static void ct_tree_init(CtTree *t, CtGrammar *g) {
+    memset(t, 0, sizeof(*t));
+    t->g = g;
+}
+
+static void ct_tree_free(CtTree *t) {
+    free(t->nodes);
+    free(t->src);
+    memset(t, 0, sizeof(*t));
+}
+
+static void ct_tree_clear(CtTree *t) {
+    t->n = 0;
+    t->has_error = 0;
+    t->error_count = 0;
+}
+
+static void ct_tree_set_source(CtTree *t, const char *src, size_t len) {
+    free(t->src);
+    t->src = (char *)malloc(len + 1);
+    if (t->src == (char *)0) {
+        fprintf(stderr, "ctreesitter: out of memory\n");
+        exit(70);
+    }
+    if (len > 0)
+        memcpy(t->src, src, len);
+    t->src[len] = 0;
+    t->src_len = len;
+}
+
+static uint32_t ct_tree_push(CtTree *t, uint32_t kind, uint32_t start, uint32_t end, uint32_t flags, uint32_t field) {
+    if (t->n + 1 > t->cap) {
+        uint32_t ncap = t->cap == 0 ? 1024 : t->cap * 2;
+        CtNode *nn = (CtNode *)ct_realloc_or_die(t->nodes, (size_t)ncap * sizeof(CtNode));
+        if (nn == (CtNode *)0) {
+            fprintf(stderr, "ctreesitter: out of memory\n");
+            exit(70);
+        }
+        t->nodes = nn;
+        t->cap = ncap;
+    }
+    uint32_t idx = t->n++;
+    CtNode *nd = &t->nodes[idx];
+    nd->kind = kind;
+    nd->start = start;
+    nd->end = end;
+    nd->first_child = CT_NONE;
+    nd->child_count = 0;
+    nd->field = field;
+    nd->subtree_size = 1;
+    nd->flags = flags;
+    if (flags & (CT_F_ERROR | CT_F_MISSING)) {
+        t->has_error = 1;
+        t->error_count++;
+    }
+    return idx;
+}
+
+static int ct_tree_node_is_named(CtTree *t, const CtNode *nd) {
+    (void)t;
+    return (nd->flags & CT_F_NAMED) != 0;
+}
+
+/* Index of the k-th direct child of node (children subtrees are laid out
+ * consecutively in the preorder node array). */
+static uint32_t ct_child_index(CtTree *t, uint32_t node, uint32_t k) {
+    CtNode *nd = &t->nodes[node];
+    uint32_t idx = nd->first_child;
+    while (k > 0) {
+        idx += t->nodes[idx].subtree_size;
+        k--;
+    }
+    return idx;
+}
+
+/* 1-based line and column for a byte offset. */
+static void ct_tree_line_col(CtTree *t, size_t off, int *line, int *col) {
+    size_t i;
+    int ln = 1;
+    int cl = 1;
+    if (off > t->src_len)
+        off = t->src_len;
+    for (i = 0; i < off; i++) {
+        if (t->src[i] == '\n') {
+            ln++;
+            cl = 1;
+        } else {
+            cl++;
+        }
+    }
+    *line = ln;
+    *col = cl;
+}
+
+/* 0-based row/col (tree-sitter convention) for JSON output. */
+static void ct_tree_point(CtTree *t, size_t off, int *row, int *col) {
+    size_t i;
+    int r = 0;
+    int c = 0;
+    if (off > t->src_len)
+        off = t->src_len;
+    for (i = 0; i < off; i++) {
+        if (t->src[i] == '\n') {
+            r++;
+            c = 0;
+        } else {
+            c++;
+        }
+    }
+    *row = r;
+    *col = c;
+}
+
+static void ct_json_escape(CtBuf *b, const char *s, size_t n) {
+    size_t i;
+    ct_buf_putc(b, '"');
+    for (i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '"')
+            ct_buf_puts(b, "\\\"");
+        else if (c == '\\')
+            ct_buf_puts(b, "\\\\");
+        else if (c == '\n')
+            ct_buf_puts(b, "\\n");
+        else if (c == '\r')
+            ct_buf_puts(b, "\\r");
+        else if (c == '\t')
+            ct_buf_puts(b, "\\t");
+        else if (c < 0x20)
+            ct_buf_printf(b, "\\u%04x", c);
+        else
+            ct_buf_putc(b, (char)c);
+    }
+    ct_buf_putc(b, '"');
+}
+
+static void ct_sexp_escape(CtBuf *b, const char *s, size_t n) {
+    size_t i;
+    ct_buf_putc(b, '"');
+    for (i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '"' || c == '\\')
+            ct_buf_putc(b, '\\');
+        if (c == '\n') {
+            ct_buf_puts(b, "\\n");
+        } else if (c == '\t') {
+            ct_buf_puts(b, "\\t");
+        } else if (c == '\r') {
+            ct_buf_puts(b, "\\r");
+        } else {
+            ct_buf_putc(b, (char)c);
+        }
+    }
+    ct_buf_putc(b, '"');
+}
+
+static void ct_tree_sexp_node(CtTree *t, CtBuf *b, uint32_t idx) {
+    CtNode *nd = &t->nodes[idx];
+    CtGrammar *g = t->g;
+    if (nd->field != 0)
+        ct_buf_printf(b, "%s: ", g->fields[nd->field - 1]);
+    if (nd->flags & CT_F_MISSING) {
+        ct_buf_printf(b, "(MISSING %s)", ct_sym_name(g, (int)nd->kind));
+        return;
+    }
+    if (nd->flags & CT_F_ERROR) {
+        ct_buf_puts(b, "(ERROR");
+        uint32_t i;
+        for (i = 0; i < nd->child_count; i++)
+            ct_buf_putc(b, ' '), ct_tree_sexp_node(t, b, ct_child_index(t, idx, i));
+        ct_buf_putc(b, ')');
+        return;
+    }
+    if (g->syms[nd->kind].kind == CT_KIND_LITERAL) {
+        const char *lit = g->syms[nd->kind].name;
+        ct_sexp_escape(b, lit, strlen(lit));
+        return;
+    }
+    if (!(nd->flags & CT_F_NAMED)) {
+        /* unnamed token rule: print its source text */
+        ct_sexp_escape(b, t->src + nd->start, (size_t)(nd->end - nd->start));
+        return;
+    }
+    ct_buf_printf(b, "(%s", ct_sym_name(g, (int)nd->kind));
+    uint32_t i;
+    for (i = 0; i < nd->child_count; i++) {
+        ct_buf_putc(b, ' ');
+        ct_tree_sexp_node(t, b, ct_child_index(t, idx, i));
+    }
+    ct_buf_putc(b, ')');
+}
+
+static void ct_tree_write_sexp(CtTree *t, CtBuf *b) {
+    if (t->n == 0)
+        return;
+    ct_tree_sexp_node(t, b, 0);
+}
+
+static void ct_tree_json_node(CtTree *t, CtBuf *b, uint32_t idx) {
+    CtNode *nd = &t->nodes[idx];
+    CtGrammar *g = t->g;
+    int sr, sc, er, ec;
+    ct_tree_point(t, nd->start, &sr, &sc);
+    ct_tree_point(t, nd->end, &er, &ec);
+    ct_buf_puts(b, "{\"kind\":");
+    ct_json_escape(b, ct_sym_name(g, (int)nd->kind), strlen(ct_sym_name(g, (int)nd->kind)));
+    ct_buf_puts(b, ",\"named\":");
+    ct_buf_puts(b, (nd->flags & CT_F_NAMED) ? "true" : "false");
+    ct_buf_printf(b, ",\"start_byte\":%u,\"end_byte\":%u", nd->start, nd->end);
+    ct_buf_printf(b, ",\"start_point\":{\"row\":%d,\"column\":%d},\"end_point\":{\"row\":%d,\"column\":%d}", sr, sc, er, ec);
+    if (nd->field != 0) {
+        ct_buf_puts(b, ",\"field\":");
+        ct_json_escape(b, g->fields[nd->field - 1], strlen(g->fields[nd->field - 1]));
+    }
+    if (nd->flags & CT_F_ERROR)
+        ct_buf_puts(b, ",\"error\":true");
+    if (nd->flags & CT_F_MISSING)
+        ct_buf_puts(b, ",\"missing\":true");
+    if (nd->flags & CT_F_EXTRA)
+        ct_buf_puts(b, ",\"extra\":true");
+    if (nd->child_count == 0 && !(nd->flags & CT_F_MISSING)) {
+        ct_buf_puts(b, ",\"text\":");
+        ct_json_escape(b, t->src + nd->start, (size_t)(nd->end - nd->start));
+    }
+    if (nd->child_count > 0) {
+        ct_buf_puts(b, ",\"children\":[");
+        uint32_t i;
+        for (i = 0; i < nd->child_count; i++) {
+            if (i > 0)
+                ct_buf_putc(b, ',');
+            ct_tree_json_node(t, b, ct_child_index(t, idx, i));
+        }
+        ct_buf_putc(b, ']');
+    }
+    ct_buf_putc(b, '}');
+}
+
+static void ct_tree_write_json(CtTree *t, CtBuf *b) {
+    ct_buf_puts(b, "{\"grammar\":");
+    const char *gn = t->g->name != (char *)0 ? t->g->name : "";
+    ct_json_escape(b, gn, strlen(gn));
+    ct_buf_printf(b, ",\"source_bytes\":%zu,\"node_count\":%u,\"has_error\":%s,\"error_count\":%u,\"root\":",
+                  t->src_len, t->n, t->has_error ? "true" : "false", t->error_count);
+    if (t->n > 0)
+        ct_tree_json_node(t, b, 0);
+    else
+        ct_buf_puts(b, "null");
+    ct_buf_putc(b, '}');
+}
+
+/* Depth-first walk: calls cb(ctx, tree, node_index, depth). Stops early when cb returns non-zero. */
+typedef int (*CtNodeCb)(void *ctx, CtTree *t, uint32_t idx, int depth);
+
+static int ct_tree_walk(CtTree *t, uint32_t idx, int depth, CtNodeCb cb, void *ctx) {
+    int r = cb(ctx, t, idx, depth);
+    if (r != 0)
+        return r;
+    CtNode *nd = &t->nodes[idx];
+    uint32_t i;
+    for (i = 0; i < nd->child_count; i++) {
+        r = ct_tree_walk(t, ct_child_index(t, idx, i), depth + 1, cb, ctx);
+        if (r != 0)
+            return r;
+    }
+    return 0;
+}
+
+#endif
