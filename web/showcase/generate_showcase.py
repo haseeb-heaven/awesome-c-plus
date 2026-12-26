@@ -40,16 +40,6 @@ PROJECTS = [
         "run": "cd games/doom-cplus && ./build.sh && ./bin/doom-cplus --wad /path/to/doom1.wad",
     },
     {
-        "id": "last-drop",
-        "name": "last-drop",
-        "category": "Games 3D",
-        "summary": "You are the last drop of blood: slingshot pull-back, a heartbeat beat ring, a blood flood that spills and merges in real time, a surge tsunami and three bosses (THE SPINE, THE NEEDLE, THE HEART).",
-        "dir": "games/last-drop",
-        "wasm": "last-drop",
-        "screenshot": "docs/screenshots/last-drop/last-drop-spine.png",
-        "run": "cd games/last-drop && ./build.sh && ./bin/last-drop",
-    },
-    {
         "id": "formula-cplus",
         "name": "formula-cplus",
         "category": "Games 3D",
@@ -318,16 +308,6 @@ PROJECTS = [
         "screenshot": "docs/screenshots/theos-reader/theos-reader.png",
         "reason": "Native AppKit window and memory-mapped book data; desktop app.",
         "run": "cd apps/theos-reader && ./build.sh",
-    },
-    {
-        "id": "sewing-pattern",
-        "name": "sewing-pattern",
-        "category": "Desktop apps",
-        "summary": "Cloth simulation and pattern layout tool.",
-        "dir": "apps/sewing-pattern",
-        "screenshot": "docs/screenshots/sewing-pattern/sewing-pattern.png",
-        "reason": "Native AppKit window; macOS-only desktop app.",
-        "run": "cd apps/sewing-pattern && ./build.sh",
     },
     {
         "id": "cgimp",
