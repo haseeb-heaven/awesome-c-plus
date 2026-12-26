@@ -67,7 +67,7 @@ Every project ships an executable `build.sh` that:
 3. Honors the `CPLUS` environment variable as the compiler to use:
    `CPLUS="${CPLUS:-c+}"` (never hardcodes a path to `c+` or `cc`).
 4. Accepts an optional mode argument: `--release` (default) or `--debug` and
-   turns it into the matching `c+` flag (`c+ build src/main.cp --release -o bin/<name>`).
+   turns it into the matching `c+` flag (`c+ src/main.cp --release -o bin/<name>`).
 5. Produces the executable at `bin/<name>` inside the project folder
    (`bin/<name>.exe` is not needed on POSIX; GUI apps are plain executables too).
 6. Prints the path of the built binary as the **last line of stdout**
@@ -91,7 +91,7 @@ for arg in "$@"; do
 done
 
 mkdir -p "$PROJECT_DIR/bin"
-"$CPLUS" build "$PROJECT_DIR/src/main.cp" "$MODE" -o "$PROJECT_DIR/bin/demo"
+"$CPLUS" "$PROJECT_DIR/src/main.cp" "$MODE" -o "$PROJECT_DIR/bin/demo"
 echo "bin/demo"
 ```
 
@@ -177,7 +177,7 @@ notes.
 
 | Script | What it does |
 | --- | --- |
-| `scripts/bootstrap-toolchain.sh` | Downloads and installs C+ v0.3.3-alpha into `~/.capy/work/cplus-sdk` (or `$CPLUS_SDK_DIR`). Idempotent. |
+| `scripts/bootstrap-toolchain.sh` | Downloads and installs C+ v0.4.0-alpha into `~/.capy/work/cplus-sdk-0.4.0` (or `$CPLUS_SDK_DIR`). Idempotent. |
 | `scripts/build-all.sh` | Runs every `<group>/<project>/build.sh` with `--release` (default), prints an ok/failed summary. |
 | `scripts/test-all.sh` | Runs pytest (or unittest discovery) for every `tests/<project>/`, prints a summary. |
 | `scripts/bench-all.sh` | Runs every `benchmarks/<project>/bench.py`, prints a summary. |

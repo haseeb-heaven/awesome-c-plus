@@ -1,7 +1,7 @@
 #!/usr/bin/env sh
 # Build mu (apps/mu) with the C+ compiler.
 #   sh build.sh
-# Toolchain: c+ v0.3.3-alpha (https://github.com/haseeb-heaven/c-plus).
+# Toolchain: c+ v0.4.0-alpha (https://github.com/haseeb-heaven/c-plus).
 # keeps the C+ static-safety notes as warnings: mu is plain POSIX
 # systems code (sockets, stdio) and the notes are FFI pointer-extent hints.
 set -eu
@@ -9,18 +9,18 @@ set -eu
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 
 if [ -z "${CPLUS:-}" ]; then
-    if [ -x "$HOME/.capy/work/cplus-sdk/bin/c+" ]; then
-        CPLUS="$HOME/.capy/work/cplus-sdk/bin/c+"
+    if [ -x "$HOME/.capy/work/cplus-sdk-0.4.0/bin/c+" ]; then
+        CPLUS="$HOME/.capy/work/cplus-sdk-0.4.0/bin/c+"
     elif command -v c+ >/dev/null 2>&1; then
         CPLUS=c+
     else
-        echo "error: c+ compiler not found. Install the C+ SDK (v0.3.3-alpha) and put it on PATH, or set CPLUS=/path/to/c+." >&2
+        echo "error: c+ compiler not found. Install the C+ SDK (v0.4.0-alpha) and put it on PATH, or set CPLUS=/path/to/c+." >&2
         exit 1
     fi
 fi
 
 mkdir -p "$HERE/bin" "$HERE/dist"
-"$CPLUS" build "$HERE/src/main.cp" --release --sanitize=none -o "$HERE/bin/mu"
+"$CPLUS" "$HERE/src/main.cp" --release --sanitize=none --no-werror -o "$HERE/bin/mu"
 
 case "$(uname -s)-$(uname -m)" in
     Darwin-arm64)  cp "$HERE/bin/mu" "$HERE/dist/mu-macos-arm64" ;;

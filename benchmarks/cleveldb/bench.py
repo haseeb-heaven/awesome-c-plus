@@ -40,7 +40,7 @@ def ensure_binary():
         need = any(p.stat().st_mtime > m for p in SRC.glob("cldb.*"))
     if need:
         env = dict(os.environ)
-        env["PATH"] = os.path.expanduser("~/.capy/work/cplus-sdk/bin") + os.pathsep + env.get("PATH", "")
+        env["PATH"] = os.path.expanduser("~/.capy/work/cplus-sdk-0.4.0/bin") + os.pathsep + env.get("PATH", "")
         subprocess.run(["bash", str(PROJECT / "build.sh")], check=True, env=env, cwd=str(PROJECT))
 
 

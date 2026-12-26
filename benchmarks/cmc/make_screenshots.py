@@ -230,7 +230,7 @@ def main():
                       "* apps/cdu - disk usage explorer\n"
                       "* apps/cjq - JSON query tool\n\n"
                       "## Build\n\n"
-                      "    export PATH=\"$HOME/.capy/work/cplus-sdk/bin:$PATH\"\n"
+                      "    export PATH=\"$HOME/.capy/work/cplus-sdk-0.4.0/bin:$PATH\"\n"
                       "    bash apps/cmc/build.sh --release\n\n"
                       "## Test\n\n"
                       "    python3 -m unittest tests/cmc/test_cmc.py\n\n"

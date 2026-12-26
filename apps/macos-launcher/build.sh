@@ -19,7 +19,7 @@ else
   SHIM_LINK=()
 fi
 
-"$CPLUS" build "$HERE/src/launcher_core.cp" --release --sanitize=none \
+"$CPLUS" "$HERE/src/launcher_core.cp" --release --sanitize=none --no-werror \
   -I"$SDK" -I/opt/homebrew/include -o "$HERE/bin/macos-launcher" -- \
   "${SHIM_LINK[@]}" -L/opt/homebrew/lib -Wl,-rpath,/opt/homebrew/lib -lSDL3 -Wno-unused-command-line-argument
 

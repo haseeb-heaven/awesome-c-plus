@@ -32,7 +32,7 @@ def ensure_binary():
                 break
     if need:
         env = dict(os.environ)
-        sdk = os.path.expanduser("~/.capy/work/cplus-sdk/bin")
+        sdk = os.path.expanduser("~/.capy/work/cplus-sdk-0.4.0/bin")
         env["PATH"] = sdk + os.pathsep + env.get("PATH", "")
         subprocess.run(["bash", str(PROJECT / "build.sh")], check=True, env=env, cwd=str(PROJECT))
 

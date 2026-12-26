@@ -45,7 +45,7 @@ def ensure_built():
     if obj.exists():
         return
     env = dict(os.environ)
-    env["PATH"] = os.path.expanduser("~/.capy/work/cplus-sdk/bin") + os.pathsep + env.get("PATH", "")
+    env["PATH"] = os.path.expanduser("~/.capy/work/cplus-sdk-0.4.0/bin") + os.pathsep + env.get("PATH", "")
     subprocess.run(["bash", str(PROJECT / "build.sh")], check=True, env=env, cwd=PROJECT)
 
 
@@ -53,7 +53,7 @@ def build_runner():
     BUILD.mkdir(parents=True, exist_ok=True)
     exe = BUILD / "bench_runner"
     runtime = os.environ.get("CSQLITE_CPLUS_RUNTIME") or os.path.expanduser(
-        "~/.capy/work/cplus-sdk/lib/libcplus_runtime.a")
+        "~/.capy/work/cplus-sdk-0.4.0/lib/libcplus_runtime.a")
     if not os.path.isfile(runtime):
         sys.exit("C+ runtime archive not found; set CSQLITE_CPLUS_RUNTIME to libcplus_runtime.a")
     cmd = [

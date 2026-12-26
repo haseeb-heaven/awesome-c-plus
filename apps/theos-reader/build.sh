@@ -32,7 +32,7 @@ if [ "$(uname -s)" = "Darwin" ]; then
   MIN_OS="${MACOSX_DEPLOYMENT_TARGET:-13.0}"
   "$CC" -c -fobjc-arc -O2 -mmacosx-version-min="$MIN_OS" -Wall -Wextra \
     "$HERE/src/theos_menu.m" -o "$HERE/bin/theos_menu.o"
-  "$CPLUS" build "$HERE/src/theos_core.cp" --release --sanitize=none \
+  "$CPLUS" "$HERE/src/theos_core.cp" --release --sanitize=none \
     -I"$SDK" $SDL_CFLAGS -o "$HERE/bin/theos-reader" -- \
     "$HERE/bin/theos_menu.o" -framework Cocoa -framework AppKit -framework Foundation \
     -lz $SDL_LIBS -Wno-unused-command-line-argument
@@ -43,7 +43,7 @@ if [ "$(uname -s)" = "Darwin" ]; then
       ;;
   esac
 else
-  "$CPLUS" build "$HERE/src/theos_core.cp" --release --sanitize=none \
+  "$CPLUS" "$HERE/src/theos_core.cp" --release --sanitize=none \
     -I"$SDK" $SDL_CFLAGS -o "$HERE/bin/theos-reader" -- \
     -lz $SDL_LIBS -Wno-unused-command-line-argument
 fi

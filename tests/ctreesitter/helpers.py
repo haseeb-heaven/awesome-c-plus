@@ -18,7 +18,7 @@ def ensure_built():
         return
     if not BINARY.exists():
         env = os.environ.copy()
-        sdk = Path.home() / ".capy" / "work" / "cplus-sdk" / "bin"
+        sdk = Path.home() / ".capy" / "work" / "cplus-sdk-0.4.0" / "bin"
         if sdk.exists():
             env["PATH"] = f"{sdk}:{env.get('PATH', '')}"
         subprocess.run(

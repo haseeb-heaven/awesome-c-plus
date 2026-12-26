@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Download and install the C+ compiler toolchain for this host.
 #
-# Installs the C+ v0.3.3-alpha release asset matching the host OS/arch into
-# $CPLUS_SDK_DIR (default: ~/.capy/work/cplus-sdk) and prints the PATH line.
+# Installs the C+ v0.4.0-alpha release asset matching the host OS/arch into
+# $CPLUS_SDK_DIR (default: ~/.capy/work/cplus-sdk-0.4.0) and prints the PATH line.
 # Idempotent: re-running when the requested version is already installed is a
 # no-op. Pass --force to reinstall.
 #
@@ -10,26 +10,26 @@
 #   scripts/bootstrap-toolchain.sh [--force] [--version <tag>] [--dir <path>]
 #
 # Environment:
-#   CPLUS_SDK_DIR   install directory (default: $HOME/.capy/work/cplus-sdk)
-#   CPLUS_VERSION   release tag (default: v0.3.3-alpha)
+#   CPLUS_SDK_DIR   install directory (default: $HOME/.capy/work/cplus-sdk-0.4.0)
+#   CPLUS_VERSION   release tag (default: v0.4.0-alpha)
 #   CPLUS_TARBALL   use a local tarball instead of downloading
 set -euo pipefail
 
-CPLUS_VERSION="${CPLUS_VERSION:-v0.3.3-alpha}"
+CPLUS_VERSION="${CPLUS_VERSION:-v0.4.0-alpha}"
 CPLUS_REPO="${CPLUS_REPO:-haseeb-heaven/c-plus}"
-CPLUS_SDK_DIR="${CPLUS_SDK_DIR:-$HOME/.capy/work/cplus-sdk}"
+CPLUS_SDK_DIR="${CPLUS_SDK_DIR:-$HOME/.capy/work/cplus-sdk-0.4.0}"
 FORCE=0
 
 usage() {
   cat <<'EOF'
 Usage: scripts/bootstrap-toolchain.sh [options]
 
-Installs the C+ compiler (c+) into $CPLUS_SDK_DIR (default ~/.capy/work/cplus-sdk).
+Installs the C+ compiler (c+) into $CPLUS_SDK_DIR (default ~/.capy/work/cplus-sdk-0.4.0).
 
 Options:
   --force, -f        Reinstall even when the requested version is present
-  --version <tag>    Release tag to install (default: v0.3.3-alpha)
-  --dir <path>       Install directory (default: $CPLUS_SDK_DIR or ~/.capy/work/cplus-sdk)
+  --version <tag>    Release tag to install (default: v0.4.0-alpha)
+  --dir <path>       Install directory (default: $CPLUS_SDK_DIR or ~/.capy/work/cplus-sdk-0.4.0)
   -h, --help         Show this help
 
 Environment:
@@ -180,8 +180,7 @@ if ! "$CPLUS_SDK_DIR/bin/c+" --version | head -n 1; then
   {
     echo "error: C+ was installed to $CPLUS_SDK_DIR but does not run on this machine." >&2
     if [ "$PLATFORM" = "macos" ]; then
-      echo "The macOS release binary links against Homebrew LLVM, z3 and zstd." >&2
-      echo "Install them (brew install llvm z3 zstd) and re-run this script." >&2
+      echo "On macOS the release bundle resolves libLLVM.dylib and libzstd.1.dylib from ../lib; check that lib/ was extracted and is readable." >&2
     else
       echo "Check the missing libraries reported above and install them with your package manager." >&2
     fi

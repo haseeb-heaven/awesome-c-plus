@@ -28,7 +28,7 @@ def find_cplus():
     env = os.environ.get("CPLUS")
     if env and os.path.isfile(env):
         return env
-    sdk = Path.home() / ".capy" / "work" / "cplus-sdk" / "bin" / "c+"
+    sdk = Path.home() / ".capy" / "work" / "cplus-sdk-0.4.0" / "bin" / "c+"
     if sdk.is_file():
         return str(sdk)
     found = shutil.which("c+")
@@ -53,7 +53,7 @@ def run_cflex(args, input_text=None, cwd=None, timeout=60):
 def compile_cplus(src, out):
     if CPLUS is None:
         raise unittest.SkipTest("C+ compiler not found")
-    p = subprocess.run([CPLUS, "build", str(src), "--release", "--default",
+    p = subprocess.run([CPLUS, str(src), "--release", "--default",
                         "--no-werror", "--sanitize=none", "-o", str(out)],
                        capture_output=True, text=True, timeout=600)
     if p.returncode != 0:

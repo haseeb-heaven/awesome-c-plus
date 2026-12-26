@@ -37,7 +37,7 @@ OUT = HERE / "rows-desktop-games.json"
 CWD = ROOT
 ENV = dict(os.environ)
 
-SDK = Path.home() / ".capy" / "work" / "cplus-sdk" / "bin"
+SDK = Path.home() / ".capy" / "work" / "cplus-sdk-0.4.0" / "bin"
 if SDK.exists():
     ENV["PATH"] = f"{SDK}:{ENV.get('PATH', '')}"
 

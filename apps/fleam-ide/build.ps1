@@ -19,7 +19,7 @@ if (-not $sdk) {
 New-Item -ItemType Directory -Force -Path "$here\bin" | Out-Null
 New-Item -ItemType Directory -Force -Path "$here\dist" | Out-Null
 
-& $cplus build "$here\src\main.cp" --release --sanitize=none `
+& $cplus "$here\src\main.cp" --release --sanitize=none `
   -I"$sdk\include" -o "$here\bin\fleam-ide.exe" -- `
   -L"$sdk\lib" -lSDL3 -lSDL3main -luser32 -lgdi32 -lwinmm -limm -lole32 -loleaut32 -luuid -lavrt -lshell32 -lsetupapi
 

@@ -196,7 +196,7 @@ class DemoHarnessTest(unittest.TestCase):
     def test_constant_out_of_bounds_index_is_rejected_at_compile_time(self):
         cplus = os.environ.get("CPLUS")
         if not cplus:
-            sdk = Path.home() / ".capy" / "work" / "cplus-sdk" / "bin" / "c+"
+            sdk = Path.home() / ".capy" / "work" / "cplus-sdk-0.4.0" / "bin" / "c+"
             cplus = str(sdk) if sdk.exists() else "c+"
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / "badconst.c"
@@ -209,7 +209,7 @@ class DemoHarnessTest(unittest.TestCase):
                 "}\n"
             )
             proc = subprocess.run(
-                [cplus, "build", str(src), "-o", str(Path(tmp) / "badconst")],
+                [cplus, str(src), "-o", str(Path(tmp) / "badconst")],
                 capture_output=True, timeout=120,
             )
             self.assertNotEqual(proc.returncode, 0)

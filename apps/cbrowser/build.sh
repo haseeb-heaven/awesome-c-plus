@@ -24,7 +24,7 @@ mkdir -p "$HERE/bin" "$HERE/obj"
 "$CC" -c -fobjc-arc -O2 -mmacosx-version-min="$MIN_OS" -Wall -Wextra \
   "$HERE/src/bridge.m" -o "$HERE/obj/bridge.o"
 
-"$CPLUS" build "$HERE/src/main.cp" --release --sanitize=none --no-werror \
+"$CPLUS" "$HERE/src/main.cp" --release --sanitize=none --no-werror \
   -I"$SDK" -o "$HERE/bin/cbrowser" -- \
   "$HERE/obj/bridge.o" -framework Cocoa -framework AppKit -framework WebKit \
   -framework Foundation -framework UniformTypeIdentifiers -framework Security

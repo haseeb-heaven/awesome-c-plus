@@ -18,7 +18,7 @@ if (-not (Get-Command $CPlus -ErrorAction SilentlyContinue)) {
     $default = Join-Path $env:USERPROFILE ".capy\work\cplus-sdk\bin\c+.exe"
     if (Test-Path $default) { $CPlus = $default }
     else {
-        Write-Error "C+ compiler not found. Install c+ 0.3.3-alpha or pass -CPlus <path>."
+        Write-Error "C+ compiler not found. Install c+ 0.4.0-alpha or pass -CPlus <path>."
         exit 1
     }
 }

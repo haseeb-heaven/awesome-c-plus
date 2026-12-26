@@ -23,7 +23,7 @@ if (-not $CPLUS) {
 New-Item -ItemType Directory -Force -Path (Join-Path $Here "bin") | Out-Null
 $Out = Join-Path $Here "bin\cinkscape.exe"
 Write-Host "Building cinkscape with $CPLUS ..."
-& $CPLUS build (Join-Path $Here "src\main.cp") --release --sanitize=none --no-werror `
+& $CPLUS (Join-Path $Here "src\main.cp") --release --sanitize=none --no-werror `
     "-I$SdlInclude" -o $Out -- "-L$SdlLib" -lSDL3 -lz
 if ($LASTEXITCODE -ne 0) { throw "cinkscape build failed" }
 Write-Host "built $Out"

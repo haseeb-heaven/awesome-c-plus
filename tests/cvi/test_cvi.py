@@ -30,7 +30,7 @@ CR = "\\n"
 
 def _toolchain_env() -> dict:
     env = os.environ.copy()
-    sdk_bin = Path.home() / ".capy" / "work" / "cplus-sdk" / "bin"
+    sdk_bin = Path.home() / ".capy" / "work" / "cplus-sdk-0.4.0" / "bin"
     if sdk_bin.is_dir() and not env.get("CPLUS"):
         env["CPLUS"] = str(sdk_bin / "c+")
     parts = env.get("PATH", "").split(os.pathsep)

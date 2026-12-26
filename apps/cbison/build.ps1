@@ -11,13 +11,13 @@ if (-not (Get-Command $CPlus -ErrorAction SilentlyContinue)) {
     $default = Join-Path $env:USERPROFILE ".capy\work\cplus-sdk\bin\c+.exe"
     if (Test-Path $default) { $CPlus = $default }
     else {
-        Write-Error "C+ compiler not found. Install c+ 0.3.3-alpha for Windows or pass -CPlus <path>."
+        Write-Error "C+ compiler not found. Install c+ 0.4.0-alpha for Windows or pass -CPlus <path>."
         exit 1
     }
 }
 
 New-Item -ItemType Directory -Force -Path bin, dist | Out-Null
-& $CPlus build src/cbison.cp --release --default --no-werror --sanitize=none -I src -o bin/cbison.exe
+& $CPlus src/cbison.cp --release --default --no-werror --sanitize=none -I src -o bin/cbison.exe
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Copy-Item bin/cbison.exe dist/cbison-windows-x86_64.exe -Force
 Write-Host "built bin/cbison.exe"

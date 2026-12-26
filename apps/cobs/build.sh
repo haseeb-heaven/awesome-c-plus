@@ -31,7 +31,7 @@ mkdir -p "$HERE/bin" "$HERE/obj"
 "$CC" -c -fobjc-arc -fblocks -O2 -mmacosx-version-min="$MIN_OS" -Wall -Wextra \
   "$HERE/src/bridge.m" -o "$HERE/obj/bridge.o"
 
-"$CPLUS" build "$HERE/src/main.cp" "$HERE/src/mp4.cp" "$HERE/src/rtmp.cp" \
+"$CPLUS" "$HERE/src/main.cp" "$HERE/src/mp4.cp" "$HERE/src/rtmp.cp" \
   "$HERE/src/recorder.cp" "$HERE/src/gui.cp" \
   "$MODE" --default --no-werror --sanitize=none -I"$HERE/src" -I"$SDK" -I/opt/homebrew/include \
   -o "$HERE/bin/cobs" -- \

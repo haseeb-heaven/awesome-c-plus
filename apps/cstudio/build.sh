@@ -25,7 +25,7 @@ else
   EXTRA_LINK=(-lSDL3)
 fi
 
-"$CPLUS" build "$PROJECT_DIR/src/main.cp" "$MODE" --default --no-werror --sanitize=none \
+"$CPLUS" "$PROJECT_DIR/src/main.cp" "$MODE" --default --no-werror --sanitize=none \
   -I"$PROJECT_DIR/src" -I"$SDK" -I/opt/homebrew/include \
   -o "$PROJECT_DIR/bin/cstudio" -- \
   "${EXTRA_LINK[@]}" -Wno-unused-command-line-argument

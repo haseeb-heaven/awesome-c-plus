@@ -19,7 +19,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 PROJECT = ROOT / "apps" / "cstudio"
 BIN = PROJECT / "bin" / "cstudio"
-SDK_BIN = Path.home() / ".capy" / "work" / "cplus-sdk" / "bin"
+SDK_BIN = Path.home() / ".capy" / "work" / "cplus-sdk-0.4.0" / "bin"
 
 ENV = dict(os.environ)
 ENV["PATH"] = os.pathsep.join([str(SDK_BIN), ENV.get("PATH", "")])

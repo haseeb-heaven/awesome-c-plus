@@ -12,7 +12,7 @@ def test_c_api_end_to_end(tmp_path):
     obj = os.path.join(APP, "bin", "csqlite.o")
     assert os.path.isfile(obj), "build.sh must produce bin/csqlite.o"
     runtime = os.environ.get("CSQLITE_CPLUS_RUNTIME") or os.path.expanduser(
-        "~/.capy/work/cplus-sdk/lib/libcplus_runtime.a")
+        "~/.capy/work/cplus-sdk-0.4.0/lib/libcplus_runtime.a")
     if not os.path.isfile(runtime):
         import pytest
         pytest.skip("C+ runtime archive not found; set CSQLITE_CPLUS_RUNTIME")

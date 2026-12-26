@@ -30,7 +30,7 @@ def ensure_built():
         _BUILT = True
         return BIN
     env = dict(os.environ)
-    env.setdefault("CPLUS", os.path.expanduser("~/.capy/work/cplus-sdk/bin/c+"))
+    env.setdefault("CPLUS", os.path.expanduser("~/.capy/work/cplus-sdk-0.4.0/bin/c+"))
     subprocess.run(["bash", os.path.join(APP, "build.sh"), "--release"], check=True, env=env,
                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     _BUILT = True

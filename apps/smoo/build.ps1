@@ -5,7 +5,7 @@
 # src/smoo_font.m) are replaced by built-in fallbacks in smoo_ui.cp, so a
 # Windows build only needs SDL3 and zlib development libraries.
 #
-# The C+ 0.3.3-alpha toolchain has no Windows build in this repository and
+# The C+ 0.4.0-alpha toolchain has no Windows build in this repository and
 # the Windows target is not validated in CI, so this script documents the
 # expected command and exits non-zero instead of pretending to succeed:
 #

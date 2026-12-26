@@ -1,7 +1,7 @@
 # C+ Apps & Games Showcase
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
-![C+](https://img.shields.io/badge/C%2B-v0.3.3--alpha-6e40c9.svg)
+![C+](https://img.shields.io/badge/C%2B-v0.4.0--alpha-6e40c9.svg)
 ![Projects: 75](https://img.shields.io/badge/projects-75-brightgreen.svg)
 
 ![Release: v1.0.0](https://img.shields.io/badge/release-v1.0.0-blue.svg)
@@ -30,7 +30,7 @@ generated per-project matrix.
 ## Download / Releases
 
 **Prebuilt binaries are attached to [Release v1.0.0](https://github.com/haseeb-heaven/awesome-c-plus/releases/tag/v1.0.0)**,
-compiled in **release** mode with C+ v0.3.3-alpha. Release coverage is partial:
+compiled in **release** mode with C+ v0.4.0-alpha. Release coverage is partial:
 the table below is generated from the release's actual asset list, so it lists
 what is attached today — not what the source tree supports. Build anything
 missing from source with `scripts/build-all.sh`; see
@@ -105,7 +105,7 @@ commands, and the windowed binaries also accept `--selftest` to run headless.
 
 ## Safety guarantees
 
-C+ v0.3.3-alpha is an **experimental alpha and not memory-safe in every
+C+ v0.4.0-alpha is an **experimental alpha and not memory-safe in every
 situation** — the compiler's own [LIMITATIONS.md](https://github.com/haseeb-heaven/c-plus/blob/main/docs/LIMITATIONS.md)
 says so. It provides compiler- and runtime-assisted checks for supported
 patterns: nullability diagnostics, RAII/`drop()` cleanup, known-extent bounds
@@ -320,7 +320,7 @@ node tests/showcase/test_showcase.mjs  # gallery manifest + links
 ## Benchmarks
 
 Seconds for the headline benchmark of each project, measured on this Apple Silicon
-MacBook Pro (arm64, macOS) with the C+ v0.3.3-alpha release build. **Original** is the
+MacBook Pro (arm64, macOS) with the C+ v0.4.0-alpha release build. **Original** is the
 baseline named in each project's results table; **—** marks a project benchmarked
 against its own workload (no baseline measured). The project name links to the full
 table, method and baseline details.
@@ -405,12 +405,12 @@ see its README for per-suite tables.
 
 ## Build, test, benchmark
 
-Requires the C+ compiler (v0.3.3-alpha) and Python 3. On macOS and Linux:
+Requires the C+ compiler (v0.4.0-alpha) and Python 3. On macOS and Linux:
 
 ```sh
-# 1. install the toolchain into ~/.capy/work/cplus-sdk (idempotent)
+# 1. install the toolchain into ~/.capy/work/cplus-sdk-0.4.0 (idempotent)
 scripts/bootstrap-toolchain.sh
-export PATH="$HOME/.capy/work/cplus-sdk/bin:$PATH"
+export PATH="$HOME/.capy/work/cplus-sdk-0.4.0/bin:$PATH"
 
 # 2. build every project (release) — or build one:
 scripts/build-all.sh
@@ -430,8 +430,8 @@ summary.
 
 **Windows:** each project ships a `build.ps1` (functional or clearly marked
 unsupported for that OS API). See [docs/BUILDING.md](docs/BUILDING.md) for the
-platform note — a native Windows C+ compiler binary is not published for
-v0.3.3-alpha yet.
+platform note — C+ v0.4.0-alpha publishes Windows compiler zips, but they are
+untested by this repository's CI.
 
 Full instructions (toolchain download, single project, tests without pytest,
 troubleshooting) are in [docs/BUILDING.md](docs/BUILDING.md). The layout and

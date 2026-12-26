@@ -1,4 +1,4 @@
-# Build mu on Windows with the C+ compiler (c+ v0.3.3-alpha).
+# Build mu on Windows with the C+ compiler (c+ v0.4.0-alpha).
 #
 # Functional status: the source compiles on Windows (the raw POSIX-socket
 # transport is compiled out under _WIN32); every http:// and https:// URL goes
@@ -14,6 +14,6 @@ $CPlus = if ($env:CPLUS) { $env:CPLUS } else { "c+" }
 New-Item -ItemType Directory -Force -Path (Join-Path $Here "bin") | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $Root "dist\mu") | Out-Null
 
-& $CPlus build (Join-Path $Here "src\main.cp") --release --sanitize=none -o (Join-Path $Here "bin\mu.exe")
+& $CPlus (Join-Path $Here "src\main.cp") --release --sanitize=none -o (Join-Path $Here "bin\mu.exe")
 if ($LASTEXITCODE -ne 0) { throw "c+ build failed with exit code $LASTEXITCODE" }
 Write-Host "built $(Join-Path $Here 'bin\mu.exe')"

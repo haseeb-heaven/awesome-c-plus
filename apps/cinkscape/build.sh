@@ -32,7 +32,7 @@ fi
 mkdir -p "$HERE/bin"
 
 # shellcheck disable=SC2086
-"$CPLUS" build "$HERE/src/main.cp" --release --sanitize=none --no-werror \
+"$CPLUS" "$HERE/src/main.cp" --release --sanitize=none --no-werror \
   -I"$SDK" $SDL_CFLAGS -o "$HERE/bin/cinkscape" -- $SDL_LIBS -lz -lm
 
 case "$(uname -s)-$(uname -m)" in

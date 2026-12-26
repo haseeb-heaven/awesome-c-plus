@@ -15,7 +15,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 PROJECT = ROOT / "apps" / "fleam-ide"
 BIN = PROJECT / "bin" / "fleam-ide"
 DEMO = PROJECT / "examples" / "fleam-demo"
-SDK = pathlib.Path.home() / ".capy" / "work" / "cplus-sdk"
+SDK = pathlib.Path.home() / ".capy" / "work" / "cplus-sdk-0.4.0"
 
 
 def binary():

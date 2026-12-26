@@ -135,6 +135,7 @@ Format per finding: **Sources → Affected files → Evidence → Recommended fi
 - **Affected files:** `.github/workflows/*`, `docs/BUILDING.md`, `scripts/bootstrap-toolchain.sh`, every `build.sh`.
 - **Evidence:** installed SDK and repo pin `0.3.3-alpha`; upstream `v0.4.0-alpha` released 2026-12-25 with the first Windows compilers; sampled builds under 0.4.0 fail (`uq` 36 errors, `catatui` 2, `csqlite` 27, `cpython` 2).
 - **Fix:** decide D1 — migrate to 0.4.0-alpha as its own workstream after Phase 2 is green (fix compile errors per project, rerun tests/benchmarks, rebuild dist), or hold 0.3.3 and correct docs/claims and the Windows badge.
+- **Status (2026-12-26): decided — migrate.** Shared pin/CI/scripts/docs moved to 0.4.0-alpha; per-project source fixes tracked in [../MIGRATION_0.4.0.md](../MIGRATION_0.4.0.md) (open until 75/75 build on 0.4.0).
 - **Acceptance:** either 75/75 build + green tests on 0.4.0-alpha with docs updated, or docs explicitly state the pin rationale and Windows is marked untested.
 - **Workstream:** 3A–3B.
 

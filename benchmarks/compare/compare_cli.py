@@ -1146,7 +1146,7 @@ def bench_cplus_anything():
 def bench_demos():
     mod = import_bench("benchmarks/demos/bench.py")
     env = dict(os.environ)
-    env["PATH"] = os.path.expanduser("~/.capy/work/cplus-sdk/bin") + os.pathsep + env.get("PATH", "")
+    env["PATH"] = os.path.expanduser("~/.capy/work/cplus-sdk-0.4.0/bin") + os.pathsep + env.get("PATH", "")
     old = os.environ.get("PATH", "")
     os.environ["PATH"] = env["PATH"]
     try:

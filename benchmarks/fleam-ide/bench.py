@@ -25,7 +25,7 @@ import time
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 BIN = ROOT / "apps" / "fleam-ide" / "bin" / "fleam-ide"
 DEMO = ROOT / "apps" / "fleam-ide" / "examples" / "fleam-demo"
-SDK = pathlib.Path.home() / ".capy" / "work" / "cplus-sdk"
+SDK = pathlib.Path.home() / ".capy" / "work" / "cplus-sdk-0.4.0"
 
 
 def env():

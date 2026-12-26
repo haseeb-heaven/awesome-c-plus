@@ -4,7 +4,7 @@
 #   Window, input and audio output: SDL3 (pkg-config sdl3, or /opt/homebrew)
 set -euo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-CPLUS="${CPLUS_BIN:-$HOME/.capy/work/cplus-sdk/bin/c+}"
+CPLUS="${CPLUS_BIN:-$HOME/.capy/work/cplus-sdk-0.4.0/bin/c+}"
 if [ ! -x "$CPLUS" ]; then CPLUS="$(command -v c+ || true)"; fi
 if [ -z "$CPLUS" ]; then echo "error: C+ compiler not found (set CPLUS_BIN)" >&2; exit 1; fi
 if pkg-config --exists sdl3 2>/dev/null; then
@@ -22,7 +22,7 @@ else
 fi
 mkdir -p "$DIR/bin" "$DIR/dist"
 # shellcheck disable=SC2086
-"$CPLUS" build "$DIR/src/doom.cp" "$DIR/src/doom_engine.cp" \
+"$CPLUS" "$DIR/src/doom.cp" "$DIR/src/doom_engine.cp" \
   --release --default --no-werror --sanitize=none \
   -I"$DIR/src" $SDL_CFLAGS -o "$DIR/bin/doom-cplus" -- $SDL_LIBS -lm
 echo "built $DIR/bin/doom-cplus"
