@@ -1,0 +1,16 @@
+const char *name(int k)
+{
+    switch (k)
+    {
+        case 0:
+            return "zero";
+        case 1:
+        case 2:
+            return "small";
+        default:
+            {
+                break;
+            }
+    }
+    return "?";
+}

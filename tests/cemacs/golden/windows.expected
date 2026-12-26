@@ -1,0 +1,6 @@
+----- buffer input.txt (51 bytes) -----
+NOTE:alpha beta gamma
+delta epsilon
+zeta eta theta
+----- end -----
+SCRIPT OK: windows.script (12 lines, 4 assertions, 25 keys)

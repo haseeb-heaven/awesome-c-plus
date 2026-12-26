@@ -1,0 +1,39 @@
+$ cssh --version
+cssh 0.1.0
+
+$ cssh --selftest
+ok 1 - wire: u8/u32/u64/string/mpint round-trip
+ok 10 - x25519: RFC 7748 public key A
+ok 15 - ed25519: RFC 8032 signature for the empty message
+ok 22 - aes-256-gcm: modified tag is rejected
+ok 28 - known_hosts: plain host match
+ok 44 - keys: openssh-key-v1 ed25519 private key parses
+ok 49 - framing: packet with a wrong key fails authentication
+49/49 tests passed
+
+$ cssh -v -p 22222 -i userkey -o UserKnownHostsFile=known_hosts 127.0.0.1 'uname -sr; echo connected as $(whoami)'
+debug: remote software version SSH-2.0-OpenSSH_10.5
+debug: kex: algorithm curve25519-sha256, host key ssh-ed25519, cipher c2s aes256-gcm@openssh.com / s2c aes256-gcm@openssh.com
+debug: host key SHA256:BygbLiwXbksUHzXyfmifRUbYzO9vLWrxowL8klB1ijQ verified ([127.0.0.1]:22222)
+debug: authenticated as haseeb-mir using publickey (userkey)
+Darwin 27.2.0
+connected as haseeb-mir
+
+$ cssh -p 22222 -i userkey -o UserKnownHostsFile=known_hosts 127.0.0.1 sftp-ls /tmp/cssh-demo
+drwxr-xr-x        160 .
+drwxrwxrwx      12736 ..
+drwxr-xr-x         64 sub
+-rw-r--r--         16 notes.md
+-rw-r--r--         14 data.txt
+
+$ cssh -p 22222 -i userkey -o UserKnownHostsFile=known_hosts 127.0.0.1 sftp-put /tmp/cssh-demo/notes.md /tmp/cssh-demo/copy.md
+/tmp/cssh-demo/notes.md -> /tmp/cssh-demo/copy.md (16 bytes)
+
+$ cssh -p 22222 -i userkey -o UserKnownHostsFile=known_hosts 127.0.0.1 sftp-get /tmp/cssh-demo/copy.md /tmp/cssh-demo/back.md
+/tmp/cssh-demo/copy.md -> /tmp/cssh-demo/back.md (16 bytes)
+
+$ cmp /tmp/cssh-demo/notes.md /tmp/cssh-demo/back.md && echo roundtrip-ok
+roundtrip-ok
+
+$ cssh -p 22222 -i userkey -o UserKnownHostsFile=known_hosts -J haseeb-mir@127.0.0.1:22222 127.0.0.1 'echo via-proxy-jump'
+via-proxy-jump

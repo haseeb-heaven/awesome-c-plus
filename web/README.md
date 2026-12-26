@@ -17,10 +17,19 @@ A single self-contained page that runs the C+ showcase in the browser:
 Games export `cp_init()`, `cp_reset()`, `cp_frame(dt, held, pressed)`,
 `cp_fb()`, `cp_w()`, `cp_h()`, `cp_hash()`, and optionally `cp_sound()` (a
 pending WebAudio event id). The canvas harness adds keyboard, swipe and
-on-screen D-pad controls (`web/game.js`). Games built from shared cores
-(snake, maze-3d, retro-maze-3d, pacman) lower `src/core.cp` through
-`web/wasm_shim/flatten_hp.py`, which inlines `.hp` headers before `c+ --emit-c`
-because c+ deletes its temporary lowered headers.
+on-screen D-pad controls (`web/game.js`); modules that export
+`cp_pointer(x, y, down)` instead get pointer hover and click in canvas pixel
+space (and skip the D-pad/swipe layer). Games built from shared cores
+(snake, maze-3d, retro-maze-3d, pacman, tic-tac-toe) lower `src/core.cp`
+through `web/wasm_shim/flatten_hp.py`, which inlines `.hp` headers before
+`c+ --emit-c` because c+ deletes its temporary lowered headers.
+
+`tic-tac-toe` (`web/wasm/tic-tac-toe.wasm`, `?app=tic-tac-toe`) is the GUI
+board game from `apps/tic-tac-toe`: the same `src/game.hp` core as the SDL3
+window renders the drawn board, animated X/O strokes, hover highlight,
+minimax AI, scoreboard and difficulty selector to the canvas. Mouse clicks
+reach `cp_pointer(x, y, down)`; the arrow keys, Enter, R and 1/2/3 go through
+the shared key bitmask.
 
 `doom-cplus` (`web/wasm/doom.wasm`, `?app=doom`) wraps the pure engine
 `games/doom-cplus/src/doom_engine.cp` in `games/doom-cplus/wasm/doom_wasm.cp`:

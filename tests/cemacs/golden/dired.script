@@ -1,0 +1,18 @@
+# Golden session: dired listing, marking and deleting entries.
+keys C-x d adir RET
+assert-mode: dired
+assert-contains: a.txt
+assert-contains: sub/
+keys n n
+keys d
+keys d
+keys x
+type yes
+keys RET
+assert-echo: Deleted 2 entries
+assert-file-missing: adir/a.txt
+assert-file-missing: adir/b.txt
+assert-file-exists: adir/sub/c.txt
+assert-buffer-name: *dired*
+assert-not-contains: a.txt
+assert-contains: sub/
