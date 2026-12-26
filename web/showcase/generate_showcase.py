@@ -333,10 +333,10 @@ PROJECTS = [
         "id": "cgimp",
         "name": "cgimp",
         "category": "Desktop apps",
-        "summary": "Layered raster image editor in Modern C+: brush/pencil/eraser/fill, rect and lasso selections, move/scale/crop/rotate/flip, gaussian blur, sharpen, levels, threshold and 32-step undo/redo over PNG/JPEG/BMP, with an SDL3 GUI and a headless filter CLI.",
+        "summary": "Layered raster image editor in Modern C+, running in the browser as WebAssembly: brush/pencil/eraser/fill, rect and lasso selections, crop/rotate/flip, gaussian blur, sharpen, grayscale, invert, contrast, brightness, threshold, layers, undo/redo and PNG export. The same editor core drives the native SDL3 window and the wasm canvas.",
         "dir": "apps/cgimp",
-        "screenshot": "docs/screenshots/cgimp/cgimp-editor.png",
-        "reason": "Native SDL3 window; macOS arm64 binary shipped, Linux builds from source.",
+        "wasm": "cgimp",
+        "screenshot": "docs/screenshots/cgimp/cgimp-browser.png",
         "run": "cd apps/cgimp && ./build.sh && ./bin/cgimp gui samples/landscape.png",
     },
 ]

@@ -541,20 +541,4 @@ static inline const char *cg_hist_redo_label(CPLUS_NULLABLE const CgHist *h) {
     return h->labels[h->cur + 1];
 }
 
-/* History size in bytes (snapshots x doc bytes) - used by --selftest. */
-static inline size_t cg_hist_bytes(CPLUS_NULLABLE const CgHist *h) {
-    if (h == nullptr)
-        return 0;
-    size_t total = 0;
-    for (int i = 0; i < h->n; i++) {
-        const CgDoc *d = h->states[i];
-        total += sizeof(CgDoc);
-        for (int j = 0; j < d->n; j++)
-            total += (size_t)d->layers[j].img.w * (size_t)d->layers[j].img.h * 4u;
-        if (d->sel != nullptr)
-            total += (size_t)d->w * (size_t)d->h;
-    }
-    return total;
-}
-
 #endif

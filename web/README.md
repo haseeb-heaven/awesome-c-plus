@@ -39,6 +39,17 @@ the page writes shareware `web/wasm/doom1.wad` into `cp_wad_ptr()` and calls
 WebAudio. Controls: WASD/arrows move, `Ctrl`/`Enter` fire/confirm, `Space`
 use, `Tab` automap.
 
+`cgimp` (`web/wasm/cgimp.wasm`, `?app=cgimp`) is the raster image editor from
+`apps/cgimp`: `apps/cgimp/wasm/cgimp_core.cp` includes the same `cgimp_doc.hp`
+core as the native SDL3 build (layers, selection masks, brush/fill engine,
+filters, geometry, undo/redo) and `cgimp_wasm.cp` exports the editor API
+(`cp_load_rgba`, `cp_begin_stroke`/`cp_stroke_to`/`cp_end_stroke`,
+`cp_rect_select`, `cp_lasso_*`, `cp_fill_at`, `cp_apply_filter`, `cp_crop`,
+`cp_add_layer`, `cp_undo`/`cp_redo`, `cp_fb`/`cp_w`/`cp_h`). `web/cgimp.js`
+draws the browser toolbar and canvas from those RGBA buffers; the sample
+landscape is bundled as a data URL in `web/cgimp-sample.js` so the page works
+from `file://`. PNG export uses the browser's PNG encoder.
+
 CLI apps export the harness API
 (`shim_reset`, `shim_vfs_put`, `shim_set_argv`, `shim_set_stdin`, `shim_run`,
 `shim_out_ptr/len`, `shim_err_ptr/len`) on top of their lowered `main()`.
