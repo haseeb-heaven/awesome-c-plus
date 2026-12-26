@@ -1,0 +1,138 @@
+/* chaproxy balancing and health state: smooth weighted round-robin,
+ * least-connections with rotating tie-break, route prefix matching and the
+ * active health-check state machine. */
+#ifndef CHAPROXY_BALANCE_HP
+#define CHAPROXY_BALANCE_HP
+
+#include <string.h>
+
+#include "config.hp"
+
+static int balance_pool_algorithm(const Config *cfg, int pool_idx) {
+    int a = cfg->pools[pool_idx].algorithm;
+    return a >= 0 ? a : cfg->algorithm;
+}
+
+/* Pick an upstream server index (global) for pool `pool_idx`, skipping any
+ * server flagged in `excluded` (MAX_SERVERS bytes, may be NULL).  Unhealthy
+ * servers are skipped unless fail_open is enabled and no healthy server
+ * remains.  Returns -1 when nothing is eligible. */
+static int balance_select(Config *cfg, int pool_idx, const unsigned char *excluded) {
+    Pool *pool = &cfg->pools[pool_idx];
+    int algo = balance_pool_algorithm(cfg, pool_idx);
+    int i;
+    int healthy_eligible = 0;
+    int any_eligible = 0;
+    int use_healthy_only = 1;
+    int chosen = -1;
+
+    if (pool->server_count <= 0)
+        return -1;
+    for (i = 0; i < pool->server_count; i++) {
+        int idx = pool->server_start + i;
+        if (excluded && excluded[idx])
+            continue;
+        any_eligible++;
+        if (cfg->servers[idx].healthy)
+            healthy_eligible++;
+    }
+    if (any_eligible == 0)
+        return -1;
+    if (healthy_eligible == 0) {
+        if (!cfg->fail_open)
+            return -1;
+        use_healthy_only = 0;
+    }
+
+    if (algo == ALGO_LEAST_CONNECTIONS) {
+        int best_active = 0x7fffffff;
+        for (i = 0; i < pool->server_count; i++) {
+            int local = (pool->rr_cursor + i) % pool->server_count;
+            int idx = pool->server_start + local;
+            Server *s = &cfg->servers[idx];
+            if (excluded && excluded[idx])
+                continue;
+            if (use_healthy_only && !s->healthy)
+                continue;
+            if (s->st.active < best_active) {
+                best_active = s->st.active;
+                chosen = idx;
+            }
+        }
+        if (chosen >= 0)
+            pool->rr_cursor = (chosen - pool->server_start + 1) % pool->server_count;
+        return chosen;
+    }
+
+    /* smooth weighted round-robin */
+    {
+        int total = 0;
+        int best_weight = -0x7fffffff;
+        for (i = 0; i < pool->server_count; i++) {
+            int idx = pool->server_start + i;
+            Server *s = &cfg->servers[idx];
+            if (excluded && excluded[idx])
+                continue;
+            if (use_healthy_only && !s->healthy)
+                continue;
+            s->current_weight += s->weight;
+            total += s->weight;
+            if (s->current_weight > best_weight) {
+                best_weight = s->current_weight;
+                chosen = idx;
+            }
+        }
+        if (chosen >= 0)
+            cfg->servers[chosen].current_weight -= total;
+    }
+    return chosen;
+}
+
+/* Longest prefix match of `path` against the configured routes.  Returns the
+ * pool index, or -1 when no route matches. */
+static int route_match(const Config *cfg, const char *path) {
+    int i;
+    int best = -1;
+    int best_len = -1;
+    for (i = 0; i < cfg->nroutes; i++) {
+        int plen = cfg->routes[i].prefix_len;
+        if (plen <= best_len)
+            continue;
+        if (strncmp(path, cfg->routes[i].prefix, (size_t)plen) == 0) {
+            best = cfg->routes[i].pool_idx;
+            best_len = plen;
+        }
+    }
+    return best;
+}
+
+/* Aggregate one active health-check outcome.  Returns +1 when the server
+ * turned healthy, -1 when it turned unhealthy, 0 otherwise. */
+static int health_apply_check(Config *cfg, int server_idx, int ok) {
+    Server *s = &cfg->servers[server_idx];
+    s->st.health_checks++;
+    s->last_check_ms = cp_now_ms();
+    if (ok) {
+        s->consec_fail = 0;
+        if (s->consec_ok < 1000000)
+            s->consec_ok++;
+        if (!s->healthy && s->consec_ok >= cfg->healthy_threshold) {
+            s->healthy = 1;
+            s->state_changes++;
+            return 1;
+        }
+    } else {
+        s->st.health_failures++;
+        s->consec_ok = 0;
+        if (s->consec_fail < 1000000)
+            s->consec_fail++;
+        if (s->healthy && s->consec_fail >= cfg->unhealthy_threshold) {
+            s->healthy = 0;
+            s->state_changes++;
+            return -1;
+        }
+    }
+    return 0;
+}
+
+#endif /* CHAPROXY_BALANCE_HP */

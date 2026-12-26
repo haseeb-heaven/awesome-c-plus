@@ -1,0 +1,58 @@
+{
+  "binary_bytes": 218568,
+  "cpu": "Apple Silicon arm64",
+  "cpu_model": "Apple M2",
+  "http_direct": {
+    "requests": 2000,
+    "errors": 0,
+    "elapsed_s": 0.356,
+    "req_per_s": 5611.8,
+    "p50_ms": 0.601,
+    "p95_ms": 2.419,
+    "p99_ms": 4.316,
+    "mean_ms": 0.853
+  },
+  "http_proxy_2upstreams": {
+    "requests": 2000,
+    "errors": 0,
+    "elapsed_s": 1.13,
+    "req_per_s": 1769.4,
+    "p50_ms": 1.333,
+    "p95_ms": 7.286,
+    "p99_ms": 79.365,
+    "mean_ms": 3.934
+  },
+  "http_slowdown": 3.17,
+  "proxy_rss_kb_after_http_bench": 5808,
+  "failover_with_dead_first": {
+    "requests": 400,
+    "errors": 0,
+    "elapsed_s": 0.525,
+    "req_per_s": 761.9,
+    "p50_ms": 1.087,
+    "p95_ms": 35.461,
+    "p99_ms": 69.992,
+    "mean_ms": 5.031
+  },
+  "healthy_single_upstream": {
+    "requests": 400,
+    "errors": 0,
+    "elapsed_s": 0.111,
+    "req_per_s": 3611.8,
+    "p50_ms": 0.564,
+    "p95_ms": 1.812,
+    "p99_ms": 3.303,
+    "mean_ms": 1.046
+  },
+  "failover_retries_recorded": 660,
+  "tcp_relay": {
+    "payload_mib": 16.0,
+    "direct_mib_per_s": 296.1,
+    "proxy_mib_per_s": 276.3,
+    "direct_seconds": 0.054,
+    "proxy_seconds": 0.058,
+    "direct_bytes_echoed": 16777216,
+    "proxy_bytes_echoed": 16777216,
+    "proxy_rss_kb": 7600
+  }
+}

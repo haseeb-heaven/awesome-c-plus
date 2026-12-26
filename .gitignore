@@ -34,3 +34,6 @@ venv/
 
 # CLI benchmark corpus and raw outputs
 benchmarks/cli-ports/out/
+
+# C+ preprocessor scratch files
+apps/chaproxy/src/*-E
