@@ -1052,10 +1052,20 @@ static void ed_apply_op_range(Editor *ed, int op, Range r, char regname) {
     if (op == 'd' || op == 'c') {
         ed_begin_change(ed);
         if (reg != '_') ed_reg_set(ed, reg, bstr_c(&txt), txt.len, r.linewise);
-        buf_delete_range(b, r.sy, r.sx, r.ey, r.ex, r.linewise);
-        w->cy = r.sy;
-        w->cx = r.sx;
-        win_clamp(w, b);
+        if (op == 'c' && r.linewise) {
+            /* A linewise change clears the lines in place (like Vim's cc). */
+            for (int y = r.sy; y <= r.ey && y < b->nlines; y++) line_set(&b->lines[y], "", 0);
+            b->modified = 1;
+            b->version++;
+            b->syn_valid = 0;
+            if (w->cy >= b->nlines) w->cy = b->nlines - 1;
+            w->cx = 0;
+        } else {
+            buf_delete_range(b, r.sy, r.sx, r.ey, r.ex, r.linewise);
+            w->cy = r.sy;
+            w->cx = r.sx;
+            win_clamp(w, b);
+        }
         if (op == 'c') {
             ed->mode = MODE_INSERT;
             if (w->cy >= b->nlines) w->cy = b->nlines - 1;
@@ -1996,19 +2006,45 @@ static int ed_substitute(Editor *ed, int y1, int y2, const char *pat, const char
         const Line *l = &b->lines[y];
         const char *s = line_str(l);
         int pos = 0;
-        int line_hits = 0;
         int changed = 0;
-        while (pos <= l->len) {
+        int last_empty = -1;
+        int guard = 0;
+        while (pos <= l->len && guard < 100000) {
+            guard++;
             int ms = 0, me = 0;
             if (!re_search_line(&re, s, l->len, pos, &ms, &me)) break;
             if (me == ms) {
-                if (ms >= l->len) break;
-                bstr_addn(&out, s + pos, ms - pos + 1);
+                if (ms > last_empty) {
+                    bstr_addn(&out, s + pos, ms - pos);
+                    /* expand replacement */
+                    for (int k = 0; repl[k] != '\0'; k++) {
+                        char rc = repl[k];
+                        if (rc == '&') {
+                            /* empty match: & expands to nothing */
+                        } else if (rc == '\\' && repl[k + 1] != '\0') {
+                            char nc = repl[k + 1];
+                            if (nc == 'n' || nc == 'r') bstr_addc(&out, '\n');
+                            else if (nc == 't') bstr_addc(&out, '\t');
+                            else bstr_addc(&out, nc);
+                            k++;
+                        } else {
+                            bstr_addc(&out, rc);
+                        }
+                    }
+                    total++;
+                    last_empty = ms;
+                    changed = 1;
+                }
+                if (ms >= l->len) {
+                    pos = ms;
+                    break;
+                }
+                bstr_addn(&out, s + ms, 1);
                 pos = ms + 1;
+                if (!flags_global) break;
                 continue;
             }
             bstr_addn(&out, s + pos, ms - pos);
-            /* expand replacement */
             for (int k = 0; repl[k] != '\0'; k++) {
                 char rc = repl[k];
                 if (rc == '&') {
@@ -2024,20 +2060,17 @@ static int ed_substitute(Editor *ed, int y1, int y2, const char *pat, const char
                 }
             }
             pos = me;
-            line_hits++;
             total++;
             changed = 1;
             if (!flags_global) break;
         }
         if (changed) {
             if (pos < l->len) bstr_addn(&out, s + pos, l->len - pos);
-            /* line edits may contain newlines: rebuild via buf_insert on a cleared line */
             Line *ln = &b->lines[y];
             line_set(ln, "", 0);
             line_insert(ln, 0, bstr_c(&out), out.len);
         }
         bstr_free(&out);
-        (void)line_hits;
     }
     if (total == 0) {
         /* Undo the empty snapshot we pushed? Keep undo clean by leaving it. */
@@ -2563,6 +2596,18 @@ static void ex_execute_line(Editor *ed, const char *line) {
         ed_apply_op_range(ed, 'd', r, reg);
         return;
     }
+    if ((p[0] == '>' || p[0] == '<') && (p[1] == '\0' || p[1] == ' ' || p[1] == '>')) {
+        int dir = p[0] == '>' ? 1 : -1;
+        Range r;
+        r.valid = 1;
+        r.linewise = 1;
+        r.sy = cvi_clamp(y1, 0, b->nlines - 1);
+        r.ey = cvi_clamp(y2, 0, b->nlines - 1);
+        r.sx = 0;
+        r.ex = 0;
+        ed_apply_op_range(ed, dir > 0 ? '>' : '<', r, 0);
+        return;
+    }
     if (strncmp(p, "substitute", 10) == 0) p += 10;
     if (p[0] == 's' && (p[1] == '\0' || p[1] == ' ' || !isalnum((unsigned char)p[1]))) {
         const char *args = p + 1;
@@ -2942,7 +2987,7 @@ static void normal_key(Editor *ed, int key) {
         if (key < 256 && key >= 32) {
             ed->last_find_cmd = pn->find_cmd;
             ed->last_find_char = key;
-            int count = pn->count > 0 ? pn->count : 1;
+            int count = (pn->op_count > 0 && pn->op != 0 ? pn->op_count : 1) * (pn->count > 0 ? pn->count : 1);
             Motion m = m_find(w, b, count, pn->find_cmd, key);
             pend_reset(ed);
             ed_apply_motion(ed, m, count);
@@ -3230,7 +3275,10 @@ static void normal_key(Editor *ed, int key) {
             pend_reset(ed);
             return;
         }
-        ed_motion_key(ed, key, count);
+        {
+            int mult = (pn->op_count > 0 ? pn->op_count : 1) * (pn->count > 0 ? pn->count : 1);
+            ed_motion_key(ed, key, mult);
+        }
         return;
     }
 

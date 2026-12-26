@@ -364,30 +364,45 @@ static void render_window(Editor *ed, int wi, int scr_w, BStr *out, int *cur_row
         }
         if (col < ww) cell_text(&row_cells[col++], " ", 1, ma, -1);
 
-        /* filename */
-        char left[512];
-        const char *fname = b->named ? b->path : "[No Name]";
-        cvi_snprintf(left, sizeof(left), " %s%s", fname, b->modified ? " [+]" : "");
-        for (int k = 0; left[k] != '\0' && col < ww; k++) {
-            char ch[2];
-            ch[0] = left[k];
-            ch[1] = '\0';
-            cell_text(&row_cells[col++], ch, 1, sa, -1);
-        }
-        /* right side: line:col  pct%  syntax */
+        /* right side: visual label, line:col, percentage */
         const char *kind = (ed->mode == MODE_VISUAL) ? "-- VISUAL --" : (ed->mode == MODE_VLINE) ? "-- VISUAL LINE --" : "";
         int colno = w->cx + 1;
         int pct = b->nlines > 0 ? (w->cy + 1) * 100 / b->nlines : 0;
         char right[128];
         cvi_snprintf(right, sizeof(right), " %s %d:%d  %d%% ", kind, w->cy + 1, colno, pct);
         int rl = (int)strlen(right);
-        int start = ww - rl;
-        if (start > col) {
+        int rstart = ww - rl;
+        /* filename, truncated from the left when the window is narrow */
+        char fbuf[600];
+        const char *fname = b->named ? b->path : "[No Name]";
+        const char *suffix = b->modified ? " [+]" : "";
+        int avail = (rstart > col + 2) ? (rstart - col - 2) : (ww - col);
+        int need = (int)strlen(fname) + (int)strlen(suffix);
+        if (need <= avail || avail <= 0) {
+            cvi_snprintf(fbuf, sizeof(fbuf), "%s%s", fname, suffix);
+        } else {
+            int keep = avail - 3 - (int)strlen(suffix);
+            if (keep < 0) keep = 0;
+            int fn = (int)strlen(fname);
+            if (keep > fn) keep = fn;
+            cvi_snprintf(fbuf, sizeof(fbuf), "...%s%s", fname + (fn - keep), suffix);
+        }
+        {
+            char left[640];
+            cvi_snprintf(left, sizeof(left), " %s", fbuf);
+            for (int k = 0; left[k] != '\0' && col < ww; k++) {
+                char ch[2];
+                ch[0] = left[k];
+                ch[1] = '\0';
+                cell_text(&row_cells[col++], ch, 1, sa, -1);
+            }
+        }
+        if (rstart > col) {
             for (int k = 0; k < rl; k++) {
                 char ch[2];
                 ch[0] = right[k];
                 ch[1] = '\0';
-                cell_text(&row_cells[start + k], ch, 1, sa, -1);
+                cell_text(&row_cells[rstart + k], ch, 1, sa, -1);
             }
         }
         emit_row(out, term_row, w->x + 1, row_cells, ww);
