@@ -13,7 +13,7 @@
 #include "exec.hp"
 #include "wire.hp"
 
-static int g_shutdown = 0;
+static volatile sig_atomic_t g_shutdown = 0;
 
 static void on_signal(int sig) {
     (void)sig;
@@ -711,7 +711,9 @@ static int cli_interactive(Client *c, const char *mode) {
     int quit = 0;
     while (!quit) {
         if (stmt.len == 0) {
-            printf(c->txn_status == 'T' ? "%s=*> " : (c->txn_status == 'E' ? "%s=!> " : "%s=> "), c->database);
+            if (c->txn_status == 'T') printf("%s=*> ", c->database);
+            else if (c->txn_status == 'E') printf("%s=!> ", c->database);
+            else printf("%s=> ", c->database);
         } else {
             printf("%s-> ", c->database);
         }
@@ -1175,18 +1177,18 @@ static int cmd_serve(int argc, char **argv) {
             close(cfd);
             continue;
         }
-        ConnArgs *ca = (ConnArgs *)calloc(1, sizeof(ConnArgs));
-        ca->E = E;
-        ca->fd = cfd;
-        ca->auth = &g_srv.auth;
-        ca->conn_id = ++g_srv.next_conn_id;
+        ConnArgs *args = (ConnArgs *)calloc(1, sizeof(ConnArgs));
+        args->E = E;
+        args->fd = cfd;
+        args->auth = &g_srv.auth;
+        args->conn_id = ++g_srv.next_conn_id;
         pthread_t th;
         pthread_attr_t attr;
         pthread_attr_init(&attr);
         pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-        if (pthread_create(&th, &attr, connection_thread, ca) != 0) {
+        if (pthread_create(&th, &attr, connection_thread, args) != 0) {
             close(cfd);
-            free(ca);
+            free(args);
         }
         pthread_attr_destroy(&attr);
     }
@@ -1277,7 +1279,7 @@ static int cmd_client(int argc, char **argv) {
     } else if (file) {
         FILE *f = fopen(file, "rb");
         if (!f) {
-            fprintf(stderr, "cpg: could not open %s: %s\n", file, strerror(errno));
+            fprintf(stderr, "cpg: could not open %s: %s\n", file ? file : "", strerror(errno));
             close(c.fd);
             return 1;
         }

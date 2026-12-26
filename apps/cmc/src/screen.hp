@@ -142,7 +142,7 @@ static int cmc_text_cols(const char *s, int maxbytes) {
     int i = 0;
     if (s == (const char *)0) return 0;
     while (s[i] != 0 && (maxbytes < 0 || i < maxbytes)) {
-        uint32_t cp;
+        uint32_t cp = 0;
         int n = cmc_utf8_next(s + i, &cp);
         int w = cmc_cp_width(cp);
         if (w == 0 && cp >= 0x20u) w = 1;
@@ -325,7 +325,7 @@ class Screen {
         int col = 0;
         if (s == (const char *)0) return 0;
         while (s[i] != 0 && col < maxw) {
-            uint32_t cp;
+            uint32_t cp = 0;
             int n = cmc_utf8_next(s + i, &cp);
             int cw = cmc_cp_width(cp);
             int cx = x + col;

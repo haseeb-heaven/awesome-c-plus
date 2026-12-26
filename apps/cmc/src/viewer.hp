@@ -277,7 +277,7 @@ static void viewer_render(Viewer *v, Screen *s) {
         if (end > start && buf_bytes(&v->data)[end - 1] == '\n') end--;
         if (end > start && buf_bytes(&v->data)[end - 1] == '\r') end--;
         for (i = start; i < end; i++) {
-            uint32_t cp;
+            uint32_t cp = 0;
             int n;
             int cw;
             unsigned char c = buf_bytes(&v->data)[i];

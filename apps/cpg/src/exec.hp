@@ -390,7 +390,7 @@ static int lookup_column(Engine *E, Expr *e, RowCtx *ctx, Value *out) {
 }
 
 static Value render_value(const Value *v) {
-    Buf b;
+    Buf b = { nullptr, 0, 0 };
     buf_init(&b);
     val_render(v, &b);
     Value out = val_text_len(b.data ? b.data : "", (int)b.len);
@@ -492,7 +492,7 @@ static int eval_scalar_func(Engine *E, Expr *e, RowCtx *ctx, Value **params, int
             rc = -1;
         }
     } else if (strcmp(f, "concat") == 0) {
-        Buf b;
+        Buf b = { nullptr, 0, 0 };
         buf_init(&b);
         for (int i = 0; i < na && i < 4; i++) val_render(&a[i], &b);
         *out = val_text_len(b.data ? b.data : "", (int)b.len);
@@ -569,7 +569,7 @@ static int eval_expr(Engine *E, Expr *e, RowCtx *ctx, Value **params, int nparam
             Value l;
             if (eval_expr(E, e->l, ctx, params, nparams, group, rep, &l) != 0) return -1;
             if (strcmp(e->op, "NOT") == 0) {
-                int b;
+                int b = 0;
                 if (value_to_bool(&l, &b) < 0) {
                     *out = val_null();
                 } else {
@@ -600,7 +600,7 @@ static int eval_expr(Engine *E, Expr *e, RowCtx *ctx, Value **params, int nparam
                     val_clear(&l);
                     return -1;
                 }
-                int lb, rb;
+                int lb = 0, rb = 0;
                 int ln = value_to_bool(&l, &lb);
                 int rn = value_to_bool(&r, &rb);
                 val_clear(&l);
@@ -645,7 +645,7 @@ static int eval_expr(Engine *E, Expr *e, RowCtx *ctx, Value **params, int nparam
                 } else {
                     Value lt = l.type == VAL_TEXT ? val_copy(&l) : render_value(&l);
                     Value rt = r.type == VAL_TEXT ? val_copy(&r) : render_value(&r);
-                    Buf b;
+                    Buf b = { nullptr, 0, 0 };
                     buf_init(&b);
                     buf_add(&b, lt.s, (size_t)lt.slen);
                     buf_add(&b, rt.s, (size_t)rt.slen);
@@ -881,7 +881,7 @@ static int coerce_to(Engine *E, Value *v, ColType ct, const char *colname) {
         }
         if (v->type == VAL_TEXT) {
             const char *s = v->s ? v->s : "";
-            int b;
+            int b = 0;
             if (str_ieq(s, "t") || str_ieq(s, "true") || str_ieq(s, "1") || str_ieq(s, "yes") || str_ieq(s, "on") || str_ieq(s, "y")) b = 1;
             else if (str_ieq(s, "f") || str_ieq(s, "false") || str_ieq(s, "0") || str_ieq(s, "no") || str_ieq(s, "off") || str_ieq(s, "n")) b = 0;
             else {
@@ -1020,15 +1020,19 @@ static int validate_expr(Engine *E, Expr *e, RowCtx *sample, int allow_agg) {
                     colx = e->r;
                     vx = e->l;
                 }
-                if (colx && vx && vx->lit.type == VAL_TEXT) {
-                    ColType ct = expr_type(E, colx, sample);
-                    if (ct == CT_INT || ct == CT_FLOAT || ct == CT_BOOL) {
-                        Value tmp = val_copy(&vx->lit);
-                        if (coerce_to(E, &tmp, ct, colx->col) != 0) {
-                            val_clear(&tmp);
-                            return -1;
+                if (colx != nullptr) {
+                    if (vx != nullptr) {
+                        if (vx->lit.type == VAL_TEXT) {
+                            ColType ct = expr_type(E, colx, sample);
+                            if (ct == CT_INT || ct == CT_FLOAT || ct == CT_BOOL) {
+                                Value tmp = val_copy(&vx->lit);
+                                if (coerce_to(E, &tmp, ct, colx->col) != 0) {
+                                    val_clear(&tmp);
+                                    return -1;
+                                }
+                                val_clear(&tmp);
+                            }
                         }
-                        val_clear(&tmp);
                     }
                 }
             }
@@ -1215,8 +1219,9 @@ static int plan_index(Engine *E, Stmt *s, Value **params, int nparams, IndexPlan
             continue;
         }
         Value v;
+        if (colside == nullptr) continue;
         if (!expr_const_value(E, valexpr, params, nparams, &v)) continue;
-        int ci = table_col_index(tbl, colside->col);
+        int ci = colside != nullptr ? table_col_index(tbl, colside->col) : -1;
         if (ci < 0) {
             val_clear(&v);
             continue;
@@ -1458,7 +1463,7 @@ typedef struct {
 } Group;
 
 static char *group_key_for(Engine *E, Stmt *s, RowCtx *ctx, Value **params, int nparams, int *outlen) {
-    Buf b;
+    Buf b = { nullptr, 0, 0 };
     buf_init(&b);
     for (int i = 0; i < s->ngroup; i++) {
         Value v;
@@ -1470,7 +1475,11 @@ static char *group_key_for(Engine *E, Stmt *s, RowCtx *ctx, Value **params, int 
         val_clear(&v);
     }
     *outlen = (int)b.len;
-    return b.data ? b.data : xstrdup("");
+    {
+        char *res = b.data ? xstrdup(b.data) : xstrdup("");
+        buf_free(&b);
+        return res;
+    }
 }
 
 static int select_has_agg(Stmt *s) {
@@ -1484,7 +1493,7 @@ static int select_has_agg(Stmt *s) {
     return 0;
 }
 
-static int expand_select_items(Engine *E, Stmt *s, RowCtx *ctx, SelectItem **out_items, int *out_n) {
+static SelectItem *expand_select_items(Engine *E, Stmt *s, RowCtx *ctx, int *out_n) {
     SelectItem *items = nullptr;
     int n = 0;
     for (int i = 0; i < s->nitems; i++) {
@@ -1523,14 +1532,12 @@ static int expand_select_items(Engine *E, Stmt *s, RowCtx *ctx, SelectItem **out
                     /* only free synthesized ones (safe to leave to stmt cleanup? free all) */
                 }
             }
-            *out_items = nullptr;
-            *out_n = 0;
-            return -1;
+            *out_n = -1;
+            return nullptr;
         }
     }
-    *out_items = items;
     *out_n = n;
-    return 0;
+    return items;
 }
 
 static void free_expanded_items(SelectItem *items, int n) {
@@ -1593,19 +1600,24 @@ static int exec_select(Engine *E, Session *S, Stmt *s, Value **params, int npara
     /* expand * */
     RowCtx sample = vsample;
     if (rows.n > 0) sample = rows.ctxs[0];
-    SelectItem *items = nullptr;
+    SelectItem *selitems = nullptr;
     int nitems = 0;
     if (s->nfrom == 0) {
         /* build dummy bindings for star validation */
         sample.nb = 0;
     }
-    if (expand_select_items(E, s, &sample, &items, &nitems) != 0) {
+    selitems = expand_select_items(E, s, &sample, &nitems);
+    if (nitems < 0) {
+        tuplist_free(&rows);
+        return -1;
+    }
+    if (nitems > 0 && selitems == nullptr) {
         tuplist_free(&rows);
         return -1;
     }
     for (int i = 0; i < nitems; i++) {
-        if (validate_expr(E, items[i].expr, &vsample, 1) != 0) {
-            free_expanded_items(items, nitems);
+        if (validate_expr(E, selitems[i].expr, &vsample, 1) != 0) {
+            free_expanded_items(selitems, nitems);
             tuplist_free(&rows);
             return -1;
         }
@@ -1613,9 +1625,9 @@ static int exec_select(Engine *E, Session *S, Stmt *s, Value **params, int npara
     /* columns */
     for (int i = 0; i < nitems; i++) {
         char nm[64];
-        if (items[i].alias[0]) str_copy(nm, sizeof(nm), items[i].alias);
-        else expr_default_name(items[i].expr, nm, sizeof(nm));
-        ColType ct = expr_type(E, items[i].expr, &sample);
+        if (selitems[i].alias[0]) str_copy(nm, sizeof(nm), selitems[i].alias);
+        else expr_default_name(selitems[i].expr, nm, sizeof(nm));
+        ColType ct = expr_type(E, selitems[i].expr, &sample);
         result_add_col(res, nm, ct);
     }
     int is_agg = select_has_agg(s) || s->ngroup > 0;
@@ -1628,10 +1640,10 @@ static int exec_select(Engine *E, Session *S, Stmt *s, Value **params, int npara
         for (int r = 0; r < rows.n; r++) {
             Value *outrow = (Value *)calloc((size_t)(nitems > 0 ? nitems : 1), sizeof(Value));
             for (int i = 0; i < nitems; i++) {
-                if (eval_expr(E, items[i].expr, &rows.ctxs[r], params, nparams, nullptr, 0, &outrow[i]) != 0) {
+                if (eval_expr(E, selitems[i].expr, &rows.ctxs[r], params, nparams, nullptr, 0, &outrow[i]) != 0) {
                     for (int c = 0; c < i; c++) val_clear(&outrow[c]);
                     free(outrow);
-                    free_expanded_items(items, nitems);
+                    free_expanded_items(selitems, nitems);
                     tuplist_free(&rows);
                     return -1;
                 }
@@ -1641,8 +1653,13 @@ static int exec_select(Engine *E, Session *S, Stmt *s, Value **params, int npara
     } else {
         /* grouping */
         int ng = 0;
-        Group *groups = nullptr;
-        int gcap = 0;
+        int gcap = 16;
+        Group *groups = (Group *)calloc((size_t)gcap, sizeof(Group));
+        if (groups == nullptr) {
+            free_expanded_items(selitems, nitems);
+            tuplist_free(&rows);
+            return -1;
+        }
         if (s->ngroup == 0) {
             Group g;
             memset(&g, 0, sizeof(g));
@@ -1651,10 +1668,9 @@ static int exec_select(Engine *E, Session *S, Stmt *s, Value **params, int npara
             g.cap = rows.n > 0 ? rows.n : 1;
             g.tuples = (int *)malloc(sizeof(int) * (size_t)g.cap);
             for (int i = 0; i < rows.n; i++) g.tuples[i] = i;
-            groups = (Group *)malloc(sizeof(Group));
             groups[0] = g;
             ng = 1;
-            gcap = 1;
+            gcap = 16;
         } else {
             int hcap = 64;
             while (hcap < rows.n * 2) hcap *= 2;
@@ -1670,7 +1686,7 @@ static int exec_select(Engine *E, Session *S, Stmt *s, Value **params, int npara
                     }
                     free(groups);
                     free(buckets);
-                    free_expanded_items(items, nitems);
+                    free_expanded_items(selitems, nitems);
                     tuplist_free(&rows);
                     return -1;
                 }
@@ -1689,8 +1705,20 @@ static int exec_select(Engine *E, Session *S, Stmt *s, Value **params, int npara
                 }
                 if (found < 0) {
                     if (ng >= gcap) {
-                        gcap = gcap ? gcap * 2 : 16;
-                        groups = (Group *)xrealloc(groups, sizeof(Group) * (size_t)gcap);
+                        gcap = gcap * 2;
+                        Group *grown = (Group *)realloc(groups, sizeof(Group) * (size_t)gcap);
+                        if (grown == nullptr) {
+                            for (int i = 0; i < ng; i++) {
+                                free(groups[i].key);
+                                free(groups[i].tuples);
+                            }
+                            free(groups);
+                            free(buckets);
+                            free_expanded_items(selitems, nitems);
+                            tuplist_free(&rows);
+                            return -1;
+                        }
+                        groups = grown;
                     }
                     Group *g = &groups[ng];
                     memset(g, 0, sizeof(Group));
@@ -1728,7 +1756,7 @@ static int exec_select(Engine *E, Session *S, Stmt *s, Value **params, int npara
                         free(groups[i].tuples);
                     }
                     free(groups);
-                    free_expanded_items(items, nitems);
+                    free_expanded_items(selitems, nitems);
                     tuplist_free(&rows);
                     return -1;
                 }
@@ -1742,7 +1770,7 @@ static int exec_select(Engine *E, Session *S, Stmt *s, Value **params, int npara
             }
             Value *outrow = (Value *)calloc((size_t)(nitems > 0 ? nitems : 1), sizeof(Value));
             for (int i = 0; i < nitems; i++) {
-                if (eval_expr(E, items[i].expr, &rows.ctxs[0], params, nparams, &gl, rep, &outrow[i]) != 0) {
+                if (eval_expr(E, selitems[i].expr, &rows.ctxs[0], params, nparams, &gl, rep, &outrow[i]) != 0) {
                     for (int c = 0; c < i; c++) val_clear(&outrow[c]);
                     free(outrow);
                     free(gl.ctxs);
@@ -1751,7 +1779,7 @@ static int exec_select(Engine *E, Session *S, Stmt *s, Value **params, int npara
                         free(groups[k].tuples);
                     }
                     free(groups);
-                    free_expanded_items(items, nitems);
+                    free_expanded_items(selitems, nitems);
                     tuplist_free(&rows);
                     return -1;
                 }
@@ -1846,7 +1874,7 @@ static int exec_select(Engine *E, Session *S, Stmt *s, Value **params, int npara
             free(keys);
             free(desc);
             free(nf);
-            free_expanded_items(items, nitems);
+            free_expanded_items(selitems, nitems);
             tuplist_free(&rows);
             return -1;
         }
@@ -1867,14 +1895,14 @@ static int exec_select(Engine *E, Session *S, Stmt *s, Value **params, int npara
     if (s->limit) {
         Value v;
         if (eval_expr(E, s->limit, &sample, params, nparams, nullptr, 0, &v) != 0) {
-            free_expanded_items(items, nitems);
+            free_expanded_items(selitems, nitems);
             tuplist_free(&rows);
             return -1;
         }
         if (v.type != VAL_NULL) {
             if (coerce_to(E, &v, CT_INT, "limit") != 0) {
                 val_clear(&v);
-                free_expanded_items(items, nitems);
+                free_expanded_items(selitems, nitems);
                 tuplist_free(&rows);
                 return -1;
             }
@@ -1885,14 +1913,14 @@ static int exec_select(Engine *E, Session *S, Stmt *s, Value **params, int npara
     if (s->offset) {
         Value v;
         if (eval_expr(E, s->offset, &sample, params, nparams, nullptr, 0, &v) != 0) {
-            free_expanded_items(items, nitems);
+            free_expanded_items(selitems, nitems);
             tuplist_free(&rows);
             return -1;
         }
         if (v.type != VAL_NULL) {
             if (coerce_to(E, &v, CT_INT, "offset") != 0) {
                 val_clear(&v);
-                free_expanded_items(items, nitems);
+                free_expanded_items(selitems, nitems);
                 tuplist_free(&rows);
                 return -1;
             }
@@ -1920,7 +1948,7 @@ static int exec_select(Engine *E, Session *S, Stmt *s, Value **params, int npara
         res->nrows = w;
     }
     snprintf(res->tag, sizeof(res->tag), "SELECT %d", res->nrows);
-    free_expanded_items(items, nitems);
+    free_expanded_items(selitems, nitems);
     tuplist_free(&rows);
     return 0;
 }
@@ -2348,7 +2376,7 @@ static int exec_describe(Engine *E, const char *name, Result *res) {
         row[1] = val_text(coltype_name(t->cols[c].type));
         row[2] = val_bool(t->cols[c].notnull);
         if (t->cols[c].has_default) {
-            Buf b;
+            Buf b = { nullptr, 0, 0 };
             buf_init(&b);
             val_render(&t->cols[c].defval, &b);
             row[3] = val_text_len(b.data ? b.data : "", (int)b.len);

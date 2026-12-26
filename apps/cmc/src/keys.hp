@@ -157,7 +157,7 @@ static int key_decode(const unsigned char *buf, size_t len, Key *out, int max, s
                     i += 2u;
                     continue;
                 } else {
-                    uint32_t cp;
+                    uint32_t cp = 0;
                     int n = cmc_utf8_next((const char *)(buf + i + 1u), &cp);
                     out[count++] = key_make(K_CHAR, cp, KM_ALT);
                     i += 1u + (size_t)n;
@@ -190,7 +190,7 @@ static int key_decode(const unsigned char *buf, size_t len, Key *out, int max, s
             continue;
         }
         {
-            uint32_t cp;
+            uint32_t cp = 0;
             int n = cmc_utf8_next((const char *)(buf + i), &cp);
             out[count++] = key_make(K_CHAR, cp, 0);
             i += (size_t)n;

@@ -122,8 +122,11 @@ static int32_t read_i32(const unsigned char *p) { return (int32_t)read_u32(p); }
 
 /* ---------------- string helpers ---------------- */
 
+static void *(*g_realloc_fn)(void *, size_t) = realloc;
+static void (*g_free_fn)(void *) = free;
+
 static void *xrealloc(void *p, size_t n) {
-    void *q = realloc(p, n);
+    void *q = g_realloc_fn(p, n);
     if (!q && n > 0) {
         fprintf(stderr, "cpg: out of memory\n");
         exit(1);

@@ -6,6 +6,7 @@
 
 #include "cgimp_filter.hp"
 #include "cgimp_ops.hp"
+static void (*cg_doc_release)(void *) = free;
 
 #define CG_FX_BLUR 0
 #define CG_FX_SHARPEN 1
@@ -130,13 +131,13 @@ static inline CPLUS_NULLABLE CgDoc *cg_doc_new(int w, int h, CgRgba bg) {
     d->h = h;
     d->sel = nullptr;
     if (cg_doc_reserve(d, 1) != 0) {
-        free(d);
+        cg_doc_release(d);
         return nullptr;
     }
     CgImage im = cg_img_new_fill(w, h, bg);
     if (!cg_img_valid(&im)) {
-        free(d->layers);
-        free(d);
+        cg_doc_release(d->layers);
+        cg_doc_release(d);
         return nullptr;
     }
     CgLayer *l = &d->layers[0];
@@ -160,7 +161,7 @@ static inline CPLUS_NULLABLE CgDoc *cg_doc_from_image(CPLUS_NULLABLE CgImage *im
     d->w = img->w;
     d->h = img->h;
     if (cg_doc_reserve(d, 1) != 0) {
-        free(d);
+        cg_doc_release(d);
         return nullptr;
     }
     CgLayer *l = &d->layers[0];
@@ -180,9 +181,9 @@ static inline void cg_doc_free(CPLUS_NULLABLE CgDoc *d) {
         return;
     for (int i = 0; i < d->n; i++)
         cg_img_free(&d->layers[i].img);
-    free(d->layers);
+    cg_doc_release(d->layers);
     cg_doc_sel_none(d);
-    free(d);
+    cg_doc_release(d);
 }
 
 static inline CPLUS_NULLABLE CgDoc *cg_doc_clone(CPLUS_NULLABLE const CgDoc *src) {
@@ -195,7 +196,7 @@ static inline CPLUS_NULLABLE CgDoc *cg_doc_clone(CPLUS_NULLABLE const CgDoc *src
     d->h = src->h;
     d->active = src->active;
     if (cg_doc_reserve(d, src->n) != 0) {
-        free(d);
+        cg_doc_release(d);
         return nullptr;
     }
     for (int i = 0; i < src->n; i++) {

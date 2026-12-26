@@ -292,7 +292,9 @@ static void cmc_norm(const char *in, char *dst, size_t cap) {
         if (len == 1 && tmp[s] == '.') continue;
         if (len == 2 && tmp[s] == '.' && tmp[s + 1] == '.') {
             if (nseg > 0) {
-                CmcSeg t = segs[nseg - 1];
+                int ti = nseg - 1;
+                if (ti < 0) ti = 0;
+                CmcSeg t = segs[ti];
                 if (t.len == 2 && tmp[t.start] == '.' && tmp[t.start + 1] == '.') {
                     if (nseg < 256) {
                         segs[nseg].start = s;

@@ -651,7 +651,7 @@ static void cg_selftest_suite(void) {
     cg_chk(cg_parse_color("red", &c) == 0 && c.r == 255 && c.g == 0 && c.b == 0, "colour: named colour", "wrong channels");
     cg_chk(cg_parse_color("#12345", &c) != 0 && cg_parse_color("zzz", &c) != 0, "colour: reject malformed", "accepted bad input");
     cg_chk(cg_parse_color("#11223344", &c) == 0 && c.a == 0x44, "colour: parse alpha", "alpha wrong");
-    int iv;
+    int iv = 0;
     double dv;
     cg_chk(cg_parse_int("42", &iv) == 0 && iv == 42 && cg_parse_int("4x", &iv) != 0, "numbers: integer parse/reject", "bad");
     cg_chk(cg_parse_double("2.5", &dv) == 0 && cg_parse_double("", &dv) != 0, "numbers: double parse/reject", "bad");

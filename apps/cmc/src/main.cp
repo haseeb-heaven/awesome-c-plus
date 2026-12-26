@@ -723,7 +723,7 @@ static int selftest_editor(const char *base) {
         const char *s = " there";
         const char *t = s;
         while (*t != 0) {
-            uint32_t cp;
+            uint32_t cp = 0;
             int n = cmc_utf8_next(t, &cp);
             editor_key(&ed, key_make(K_CHAR, cp, 0));
             t += n;

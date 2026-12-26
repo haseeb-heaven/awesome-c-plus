@@ -260,8 +260,8 @@ static void send_row_description(Conn *c, Result *cols) {
         buf_add_u32(&b, 0); /* table oid */
         unsigned char attn[2] = {0, 0};
         buf_add(&b, attn, 2);
-        uint32_t oid;
-        int size;
+        uint32_t oid = 0;
+        int size = 0;
         oid_for_coltype(cols->coltypes[i], &oid, &size);
         buf_add_u32(&b, oid);
         unsigned char sz[2];
@@ -368,7 +368,7 @@ static int do_auth(Conn *c, AuthConfig *ac, const char *user) {
         conn_put_msg(c, 'R', (const unsigned char *)b.data, (int)b.len);
         buf_free(&b);
         if (conn_flush(c) != 0) return -1;
-        char type;
+        char type = 0;
         Buf body;
         buf_init(&body);
         if (conn_read_message(c, &type, &body) != 0 || type != 'p') {
@@ -409,7 +409,7 @@ static int do_auth(Conn *c, AuthConfig *ac, const char *user) {
         conn_put_msg(c, 'R', (const unsigned char *)b.data, (int)b.len);
         buf_free(&b);
         if (conn_flush(c) != 0) return -1;
-        char type;
+        char type = 0;
         Buf body;
         buf_init(&body);
         if (conn_read_message(c, &type, &body) != 0 || type != 'p') {
@@ -685,11 +685,11 @@ static int extended_parse(Conn *c, Session *S, const unsigned char *body, int bl
 static Value guess_param_value(const unsigned char *p, int len) {
     if (len < 0) return val_null();
     char tmp[512];
-    int n = len < (int)sizeof(tmp) - 1 ? len : (int)sizeof(tmp) - 1;
-    memcpy(tmp, p, (size_t)n);
-    tmp[n] = '\0';
+    int plen = len < (int)sizeof(tmp) - 1 ? len : (int)sizeof(tmp) - 1;
+    memcpy(tmp, p, (size_t)plen);
+    tmp[plen] = '\0';
     /* integer? */
-    if (n > 0) {
+    if (plen > 0) {
         char *endp = nullptr;
         errno = 0;
         long long x = strtoll(tmp, &endp, 10);
@@ -970,6 +970,7 @@ static void *connection_thread(void *arg) {
     Engine *E = ca->E;
     AuthConfig *ac = ca->auth;
     Conn c;
+    Session *S = nullptr;
     __sync_add_and_fetch(&g_conn_count, 1);
     conn_init(&c, ca->fd);
     int one = 1;
@@ -1039,7 +1040,7 @@ static void *connection_thread(void *arg) {
         conn_put_msg(&c, 'K', (const unsigned char *)k.data, (int)k.len);
         buf_free(&k);
     }
-    Session *S = (Session *)calloc(1, sizeof(Session));
+    S = (Session *)calloc(1, sizeof(Session));
     session_init(S, E);
     str_copy(S->user, sizeof(S->user), user);
     str_copy(S->database, sizeof(S->database), database);
@@ -1049,6 +1050,7 @@ static void *connection_thread(void *arg) {
         for (int i = 0; S->txn.in_txn && i < 0; i++) {
         }
         free(S);
+        S = nullptr;
         goto done;
     }
     PortalSet portals;
@@ -1144,8 +1146,8 @@ static void *connection_thread(void *arg) {
     if (S->txn.in_txn) tx_rollback(E, &S->txn);
     pthread_mutex_unlock(&E->mu);
     session_free_preps(S);
-    free(S);
 done:
+    if (S != nullptr) free(S);
     conn_free(&c);
     close(c.fd);
     free(ca);

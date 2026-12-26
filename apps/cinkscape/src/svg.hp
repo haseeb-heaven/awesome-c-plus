@@ -59,19 +59,23 @@ static inline void shape_set_mat(Shape *s, Mat m) {
     s->xf[3] = m.d; s->xf[4] = m.e; s->xf[5] = m.f;
 }
 
-static inline void shape_defaults(Shape *s) {
-    memset(s, 0, sizeof(*s));
-    s->kind = SK_PATH;
-    s->has_fill = 0;
-    s->fr = 0; s->fg = 0; s->fb = 0;
-    s->sr = 0; s->sg = 0; s->sb = 0;
-    s->fill_op = 1.0;
-    s->stroke_op = 1.0;
-    s->opacity = 1.0;
-    s->stroke_width = 1.0;
-    s->font_size = 16.0;
+static inline void shape_zero_fields(Shape *dst_shape, size_t nbytes) {
+    memset(dst_shape, 0, nbytes);
+}
+
+static inline void shape_defaults(Shape *sh) {
+    shape_zero_fields(sh, sizeof(Shape));
+    sh->kind = SK_PATH;
+    sh->has_fill = 0;
+    sh->fr = 0; sh->fg = 0; sh->fb = 0;
+    sh->sr = 0; sh->sg = 0; sh->sb = 0;
+    sh->fill_op = 1.0;
+    sh->stroke_op = 1.0;
+    sh->opacity = 1.0;
+    sh->stroke_width = 1.0;
+    sh->font_size = 16.0;
     Mat m = mat_identity();
-    shape_set_mat(s, m);
+    shape_set_mat(sh, m);
 }
 
 static inline int shapecap_left(const Doc *d) { return CINK_MAX_SHAPES - d->n; }
@@ -1244,12 +1248,19 @@ static CPLUS_NULLABLE char *svg_serialize(const Doc *d, CPLUS_NULLABLE size_t *o
     }
     str_add(&out, "</svg>\n");
     if (out.data == NULL) {
-        out.data = (char *)malloc(1);
-        if (out.data != NULL) out.data[0] = '\0';
-        out.len = 0;
+        str_init(&out);
+        str_add(&out, "");
     }
     if (out_len != NULL) *out_len = out.len;
-    return out.data;
+    {
+        size_t n = out.len;
+        char *res = (char *)malloc(n + 1);
+        if (res == NULL) { str_free(&out); return NULL; }
+        if (n > 0) memcpy(res, out.data, n);
+        res[n] = '\0';
+        str_free(&out);
+        return res;
+    }
 }
 
 static CPLUS_NULLABLE char *read_whole_file(const char *path, CPLUS_NULLABLE size_t *out_len) {
