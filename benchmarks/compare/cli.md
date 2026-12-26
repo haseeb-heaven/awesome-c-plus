@@ -6,7 +6,7 @@ Measured on this machine: macOS 27.2.1 / arm64 / Python 3.15.3 / load avg 8.4, 7
 
 | Name | Binary Size | RAM Usage | Disk Usage | C+ Faster/Slower |
 | --- | --- | --- | --- | --- |
-| python-parser | 391.7 KB vs 34.6 KB (11.1x larger) | 32.0 MB vs 17.1 MB (1.9x larger) | 391.7 KB vs 85.8 MB (219.2x smaller) | 2.29x faster |
+| cpython | 391.7 KB vs 34.6 KB (11.1x larger) | 32.0 MB vs 17.1 MB (1.9x larger) | 391.7 KB vs 85.8 MB (219.2x smaller) | 2.29x faster |
 | cplusdb | 475.6 KB vs 3.3 MB (6.9x smaller) | 28.2 MB vs 7.4 MB (3.8x larger) | 475.6 KB vs 4.1 MB (8.5x smaller) | 1.20x slower — C+ is slower here |
 | rivet-actors | 363.7 KB vs 34.6 KB (10.0x larger) | 12.4 MB vs 23.2 MB (1.9x smaller) | 363.7 KB vs 85.8 MB (236.0x smaller) | 1.93x faster |
 | stillroom-backend | 344.0 KB vs 34.6 KB (10.0x larger) | 12.0 MB vs 21.1 MB (1.8x smaller) | 344.0 KB vs 85.8 MB (249.6x smaller) | 1.23x faster |
@@ -31,7 +31,7 @@ Time ratio is the baseline's wall time divided by the C+ wall time on the same w
 
 ## Per-project detail
 
-### python-parser
+### cpython
 
 - **Workload:** Parse sample_1000.py (793 lines, 23 KB) once in a fresh process (`--stats` vs `python3 -c 'ast.parse'`)
 - **Baseline:** CPython 3.15 `ast.parse` (fresh process)

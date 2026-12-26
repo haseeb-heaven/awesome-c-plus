@@ -1,0 +1,574 @@
+/* clsp — zero-dependency JSON DOM for JSON-RPC 2.0 payloads.
+ *
+ * Strict RFC 8259 parser (numbers, strings with \uXXXX and surrogate pairs,
+ * arrays, objects, true/false/null), compact serializer, builders and typed
+ * accessors. Every node lives in the caller's Arena; a whole message is freed
+ * in one arena reset. */
+#ifndef CLSP_JSON_HP
+#define CLSP_JSON_HP
+
+#include "clsp_base.hp"
+
+typedef enum {
+    JV_NULL = 0,
+    JV_BOOL,
+    JV_NUM,
+    JV_STR,
+    JV_ARR,
+    JV_OBJ
+} JKind;
+
+typedef struct JVal JVal;
+
+struct JVal {
+    JKind kind;
+    int bval;
+    double num;
+    char *str;
+    size_t len;
+    JVal **items;
+    size_t count;
+    size_t cap;
+    char **keys;
+    size_t *keylens;
+};
+
+#define CLSP_JSON_DEPTH_MAX 64
+
+typedef struct JParse {
+    const char *s;
+    size_t n;
+    size_t pos;
+    int depth;
+    char errmsg[160];
+    size_t erroff;
+    int failed;
+    Arena *a;
+} JParse;
+
+static JVal *jv_new(Arena *a, JKind kind) {
+    JVal *v = (JVal *)a->alloc(sizeof(JVal));
+    v->kind = kind;
+    return v;
+}
+
+static JVal *jv_null(Arena *a) {
+    return jv_new(a, JV_NULL);
+}
+
+static JVal *jv_bool(Arena *a, int b) {
+    JVal *v = jv_new(a, JV_BOOL);
+    v->bval = b ? 1 : 0;
+    return v;
+}
+
+static JVal *jv_num(Arena *a, double d) {
+    JVal *v = jv_new(a, JV_NUM);
+    v->num = d;
+    return v;
+}
+
+static JVal *jv_int(Arena *a, long long x) {
+    return jv_num(a, (double)x);
+}
+
+static JVal *jv_strn(Arena *a, const char *s, size_t n) {
+    JVal *v = jv_new(a, JV_STR);
+    v->str = a->strndup(s, n);
+    v->len = n;
+    return v;
+}
+
+static JVal *jv_str(Arena *a, const char *s) {
+    return jv_strn(a, s, strlen(s));
+}
+
+static JVal *jv_arr(Arena *a) {
+    return jv_new(a, JV_ARR);
+}
+
+static JVal *jv_obj(Arena *a) {
+    return jv_new(a, JV_OBJ);
+}
+
+static void jarr_push(Arena *a, JVal *arr, JVal *item) {
+    if (arr->count == arr->cap) {
+        size_t ncap = arr->cap == 0 ? 4 : arr->cap * 2;
+        JVal **ni = (JVal **)a->alloc(ncap * sizeof(JVal *));
+        if (arr->count > 0) memcpy(ni, arr->items, arr->count * sizeof(JVal *));
+        arr->items = ni;
+        arr->cap = ncap;
+    }
+    arr->items[arr->count] = item;
+    arr->count++;
+}
+
+static void jobj_set(Arena *a, JVal *obj, const char *key, JVal *val) {
+    if (obj->count == obj->cap) {
+        size_t ncap = obj->cap == 0 ? 4 : obj->cap * 2;
+        JVal **ni = (JVal **)a->alloc(ncap * sizeof(JVal *));
+        char **nk = (char **)a->alloc(ncap * sizeof(char *));
+        size_t *nl = (size_t *)a->alloc(ncap * sizeof(size_t));
+        if (obj->count > 0) {
+            memcpy(ni, obj->items, obj->count * sizeof(JVal *));
+            memcpy(nk, obj->keys, obj->count * sizeof(char *));
+            memcpy(nl, obj->keylens, obj->count * sizeof(size_t));
+        }
+        obj->items = ni;
+        obj->keys = nk;
+        obj->keylens = nl;
+        obj->cap = ncap;
+    }
+    obj->keys[obj->count] = a->strdup(key);
+    obj->keylens[obj->count] = strlen(key);
+    obj->items[obj->count] = val;
+    obj->count++;
+}
+
+static JVal *jobj_get(const JVal *obj, const char *key) {
+    if (obj == (const JVal *)0 || obj->kind != JV_OBJ) return (JVal *)0;
+    size_t klen = strlen(key);
+    for (size_t i = 0; i < obj->count; i++) {
+        if (obj->keylens[i] == klen && memcmp(obj->keys[i], key, klen) == 0) return obj->items[i];
+    }
+    return (JVal *)0;
+}
+
+static int jobj_has(const JVal *obj, const char *key) {
+    return jobj_get(obj, key) != (JVal *)0;
+}
+
+static const char *jobj_str(const JVal *obj, const char *key, const char *dflt) {
+    JVal *v = jobj_get(obj, key);
+    if (v == (JVal *)0 || v->kind != JV_STR) return dflt;
+    return v->str;
+}
+
+static int jobj_int(const JVal *obj, const char *key, int dflt) {
+    JVal *v = jobj_get(obj, key);
+    if (v == (JVal *)0 || v->kind != JV_NUM) return dflt;
+    if (v->num > 2147483647.0 || v->num < -2147483648.0) return dflt;
+    return (int)v->num;
+}
+
+static int jobj_bool(const JVal *obj, const char *key, int dflt) {
+    JVal *v = jobj_get(obj, key);
+    if (v == (JVal *)0 || v->kind != JV_BOOL) return dflt;
+    return v->bval;
+}
+
+/* ---- parser ------------------------------------------------------------ */
+
+static void jp_fail(JParse *p, size_t off, const char *msg) {
+    if (p->failed) return;
+    p->failed = 1;
+    p->erroff = off;
+    snprintf(p->errmsg, sizeof(p->errmsg), "%s", msg);
+}
+
+static void jp_ws(JParse *p) {
+    while (p->pos < p->n) {
+        char c = p->s[p->pos];
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') p->pos++;
+        else break;
+    }
+}
+
+static int jp_hex4(const char *s, size_t n, size_t pos, unsigned *out) {
+    if (pos + 4u > n) return -1;
+    unsigned v = 0;
+    for (size_t i = 0; i < 4u; i++) {
+        char c = s[pos + i];
+        unsigned d;
+        if (c >= '0' && c <= '9') d = (unsigned)(c - '0');
+        else if (c >= 'a' && c <= 'f') d = (unsigned)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') d = (unsigned)(c - 'A' + 10);
+        else return -1;
+        v = (v << 4) | d;
+    }
+    *out = v;
+    return 0;
+}
+
+static void jp_utf8(Buf *b, unsigned cp) {
+    if (cp < 0x80u) {
+        b->append_c((char)cp);
+    } else if (cp < 0x800u) {
+        b->append_c((char)(0xC0u | (cp >> 6)));
+        b->append_c((char)(0x80u | (cp & 0x3Fu)));
+    } else if (cp < 0x10000u) {
+        b->append_c((char)(0xE0u | (cp >> 12)));
+        b->append_c((char)(0x80u | ((cp >> 6) & 0x3Fu)));
+        b->append_c((char)(0x80u | (cp & 0x3Fu)));
+    } else {
+        b->append_c((char)(0xF0u | (cp >> 18)));
+        b->append_c((char)(0x80u | ((cp >> 12) & 0x3Fu)));
+        b->append_c((char)(0x80u | ((cp >> 6) & 0x3Fu)));
+        b->append_c((char)(0x80u | (cp & 0x3Fu)));
+    }
+}
+
+/* Parses a JSON string starting at the opening quote. Returns arena string. */
+static char *jp_string(JParse *p, size_t *out_len) {
+    size_t start = p->pos;
+    if (p->pos >= p->n || p->s[p->pos] != '"') {
+        jp_fail(p, start, "expected string");
+        return (char *)0;
+    }
+    p->pos++;
+    Buf b = Buf();
+    int closed = 0;
+    while (p->pos < p->n) {
+        unsigned char c = (unsigned char)p->s[p->pos];
+        if (c == '"') {
+            p->pos++;
+            closed = 1;
+            break;
+        }
+        if (c < 0x20u) {
+            jp_fail(p, p->pos, "control character in string");
+            break;
+        }
+        if (c == '\\') {
+            if (p->pos + 1u >= p->n) {
+                jp_fail(p, p->pos, "unterminated escape sequence");
+                break;
+            }
+            char e = p->s[p->pos + 1u];
+            p->pos += 2u;
+            if (e == '"') b.append_c('"');
+            else if (e == '\\') b.append_c('\\');
+            else if (e == '/') b.append_c('/');
+            else if (e == 'b') b.append_c('\b');
+            else if (e == 'f') b.append_c('\f');
+            else if (e == 'n') b.append_c('\n');
+            else if (e == 'r') b.append_c('\r');
+            else if (e == 't') b.append_c('\t');
+            else if (e == 'u') {
+                unsigned u1 = 0;
+                if (jp_hex4(p->s, p->n, p->pos, &u1) != 0) {
+                    jp_fail(p, p->pos, "invalid \\u escape");
+                    break;
+                }
+                p->pos += 4u;
+                unsigned cp = u1;
+                if (u1 >= 0xD800u && u1 <= 0xDBFFu) {
+                    unsigned u2 = 0;
+                    if (p->pos + 6u <= p->n && p->s[p->pos] == '\\' && p->s[p->pos + 1u] == 'u' &&
+                        jp_hex4(p->s, p->n, p->pos + 2u, &u2) == 0 && u2 >= 0xDC00u && u2 <= 0xDFFFu) {
+                        p->pos += 6u;
+                        cp = 0x10000u + ((u1 - 0xD800u) << 10) + (u2 - 0xDC00u);
+                    } else {
+                        jp_fail(p, p->pos, "unpaired surrogate in \\u escape");
+                        break;
+                    }
+                } else if (u1 >= 0xDC00u && u1 <= 0xDFFFu) {
+                    jp_fail(p, p->pos - 4u, "unpaired surrogate in \\u escape");
+                    break;
+                }
+                jp_utf8(&b, cp);
+            } else {
+                char m[64];
+                snprintf(m, sizeof(m), "invalid escape sequence");
+                jp_fail(p, p->pos - 2u, m);
+                break;
+            }
+        } else {
+            b.append_c((char)c);
+            p->pos++;
+        }
+    }
+    if (!p->failed && !closed) jp_fail(p, start, "unterminated string");
+    if (p->failed) {
+        b.drop();
+        return (char *)0;
+    }
+    if (out_len != (size_t *)0) *out_len = b.len;
+    char *res = p->a->strndup(b.len > 0 ? b.cstr() : "", b.len);
+    b.drop();
+    return res;
+}
+
+static JVal *jp_value(JParse *p);
+
+static JVal *jp_array(JParse *p) {
+    size_t start = p->pos;
+    p->pos++;
+    JVal *arr = jv_arr(p->a);
+    jp_ws(p);
+    if (p->pos < p->n && p->s[p->pos] == ']') {
+        p->pos++;
+        return arr;
+    }
+    while (!p->failed) {
+        JVal *v = jp_value(p);
+        if (p->failed) return arr;
+        jarr_push(p->a, arr, v);
+        jp_ws(p);
+        if (p->pos >= p->n) {
+            jp_fail(p, start, "unterminated array");
+            return arr;
+        }
+        char c = p->s[p->pos];
+        if (c == ',') {
+            p->pos++;
+            continue;
+        }
+        if (c == ']') {
+            p->pos++;
+            return arr;
+        }
+        jp_fail(p, p->pos, "expected ',' or ']' in array");
+        return arr;
+    }
+    return arr;
+}
+
+static JVal *jp_object(JParse *p) {
+    size_t start = p->pos;
+    p->pos++;
+    JVal *obj = jv_obj(p->a);
+    jp_ws(p);
+    if (p->pos < p->n && p->s[p->pos] == '}') {
+        p->pos++;
+        return obj;
+    }
+    while (!p->failed) {
+        jp_ws(p);
+        if (p->pos >= p->n) {
+            jp_fail(p, start, "unterminated object");
+            return obj;
+        }
+        if (p->s[p->pos] != '"') {
+            jp_fail(p, p->pos, "expected property name string");
+            return obj;
+        }
+        size_t klen = 0;
+        char *key = jp_string(p, &klen);
+        if (p->failed) return obj;
+        jp_ws(p);
+        if (p->pos >= p->n || p->s[p->pos] != ':') {
+            jp_fail(p, p->pos, "expected ':' after property name");
+            return obj;
+        }
+        p->pos++;
+        JVal *v = jp_value(p);
+        if (p->failed) return obj;
+        jobj_set(p->a, obj, key, v);
+        jp_ws(p);
+        if (p->pos >= p->n) {
+            jp_fail(p, start, "unterminated object");
+            return obj;
+        }
+        char c = p->s[p->pos];
+        if (c == ',') {
+            p->pos++;
+            continue;
+        }
+        if (c == '}') {
+            p->pos++;
+            return obj;
+        }
+        jp_fail(p, p->pos, "expected ',' or '}' in object");
+        return obj;
+    }
+    return obj;
+}
+
+static JVal *jp_number(JParse *p) {
+    size_t start = p->pos;
+    if (p->pos < p->n && p->s[p->pos] == '-') p->pos++;
+    if (p->pos >= p->n) {
+        jp_fail(p, start, "invalid number");
+        return jv_null(p->a);
+    }
+    if (p->s[p->pos] == '0') {
+        p->pos++;
+        if (p->pos < p->n && p->s[p->pos] >= '0' && p->s[p->pos] <= '9') {
+            jp_fail(p, start, "invalid number: leading zero");
+            return jv_null(p->a);
+        }
+    } else if (p->s[p->pos] >= '1' && p->s[p->pos] <= '9') {
+        while (p->pos < p->n && p->s[p->pos] >= '0' && p->s[p->pos] <= '9') p->pos++;
+    } else {
+        jp_fail(p, p->pos, "invalid number");
+        return jv_null(p->a);
+    }
+    if (p->pos < p->n && p->s[p->pos] == '.') {
+        p->pos++;
+        if (p->pos >= p->n || p->s[p->pos] < '0' || p->s[p->pos] > '9') {
+            jp_fail(p, p->pos, "invalid number: expected digit after '.'");
+            return jv_null(p->a);
+        }
+        while (p->pos < p->n && p->s[p->pos] >= '0' && p->s[p->pos] <= '9') p->pos++;
+    }
+    if (p->pos < p->n && (p->s[p->pos] == 'e' || p->s[p->pos] == 'E')) {
+        p->pos++;
+        if (p->pos < p->n && (p->s[p->pos] == '+' || p->s[p->pos] == '-')) p->pos++;
+        if (p->pos >= p->n || p->s[p->pos] < '0' || p->s[p->pos] > '9') {
+            jp_fail(p, p->pos, "invalid number: expected exponent digits");
+            return jv_null(p->a);
+        }
+        while (p->pos < p->n && p->s[p->pos] >= '0' && p->s[p->pos] <= '9') p->pos++;
+    }
+    size_t len = p->pos - start;
+    char tmp[64];
+    if (len >= sizeof(tmp)) {
+        jp_fail(p, start, "number literal too long");
+        return jv_null(p->a);
+    }
+    memcpy(tmp, p->s + start, len);
+    tmp[len] = 0;
+    return jv_num(p->a, strtod(tmp, (char **)0));
+}
+
+static JVal *jp_value(JParse *p) {
+    jp_ws(p);
+    if (p->pos >= p->n) {
+        jp_fail(p, p->pos, "unexpected end of input");
+        return jv_null(p->a);
+    }
+    if (p->depth >= CLSP_JSON_DEPTH_MAX) {
+        jp_fail(p, p->pos, "nesting too deep");
+        return jv_null(p->a);
+    }
+    char c = p->s[p->pos];
+    if (c == '{') {
+        p->depth++;
+        JVal *v = jp_object(p);
+        p->depth--;
+        return v;
+    }
+    if (c == '[') {
+        p->depth++;
+        JVal *v = jp_array(p);
+        p->depth--;
+        return v;
+    }
+    if (c == '"') {
+        size_t sl = 0;
+        char *s = jp_string(p, &sl);
+        if (p->failed) return jv_null(p->a);
+        JVal *v = jv_new(p->a, JV_STR);
+        v->str = s;
+        v->len = sl;
+        return v;
+    }
+    if (c == 't' && p->pos + 4u <= p->n && memcmp(p->s + p->pos, "true", 4) == 0) {
+        p->pos += 4u;
+        return jv_bool(p->a, 1);
+    }
+    if (c == 'f' && p->pos + 5u <= p->n && memcmp(p->s + p->pos, "false", 5) == 0) {
+        p->pos += 5u;
+        return jv_bool(p->a, 0);
+    }
+    if (c == 'n' && p->pos + 4u <= p->n && memcmp(p->s + p->pos, "null", 4) == 0) {
+        p->pos += 4u;
+        return jv_null(p->a);
+    }
+    if (c == '-' || (c >= '0' && c <= '9')) return jp_number(p);
+    jp_fail(p, p->pos, "unexpected character");
+    return jv_null(p->a);
+}
+
+/* Returns the parsed root or NULL. On failure, errmsg/erroff describe the
+ * first error (byte offset into src). */
+static JVal *json_parse(Arena *a, const char *src, size_t len, char *errmsg, size_t errcap, size_t *erroff) {
+    JParse p;
+    p.s = src;
+    p.n = len;
+    p.pos = 0;
+    p.depth = 0;
+    p.errmsg[0] = 0;
+    p.erroff = 0;
+    p.failed = 0;
+    p.a = a;
+    JVal *v = jp_value(&p);
+    if (!p.failed) {
+        jp_ws(&p);
+        if (p.pos != p.n) jp_fail(&p, p.pos, "unexpected trailing characters");
+    }
+    if (p.failed) {
+        if (errmsg != (char *)0 && errcap > 0u) snprintf(errmsg, errcap, "%s", p.errmsg);
+        if (erroff != (size_t *)0) *erroff = p.erroff;
+        return (JVal *)0;
+    }
+    return v;
+}
+
+/* ---- serializer -------------------------------------------------------- */
+
+static void json_write_strn(Buf *b, const char *s, size_t n) {
+    b->append_c('"');
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '"') b->append("\\\"");
+        else if (c == '\\') b->append("\\\\");
+        else if (c == '\n') b->append("\\n");
+        else if (c == '\r') b->append("\\r");
+        else if (c == '\t') b->append("\\t");
+        else if (c == '\b') b->append("\\b");
+        else if (c == '\f') b->append("\\f");
+        else if (c < 0x20u) b->appendf("\\u%04x", (unsigned)c);
+        else b->append_c((char)c);
+    }
+    b->append_c('"');
+}
+
+static void json_write_str(Buf *b, const char *s) {
+    json_write_strn(b, s, strlen(s));
+}
+
+static void json_write_num(Buf *b, double d) {
+    if (d != d) {
+        b->append("null");
+        return;
+    }
+    double r = (double)(long long)d;
+    if (d == r && d >= -9007199254740992.0 && d <= 9007199254740992.0) {
+        b->appendf("%lld", (long long)d);
+    } else {
+        b->appendf("%.17g", d);
+    }
+}
+
+static void json_write(Buf *b, const JVal *v) {
+    if (v == (const JVal *)0) {
+        b->append("null");
+        return;
+    }
+    switch (v->kind) {
+        case JV_NULL:
+            b->append("null");
+            break;
+        case JV_BOOL:
+            b->append(v->bval ? "true" : "false");
+            break;
+        case JV_NUM:
+            json_write_num(b, v->num);
+            break;
+        case JV_STR:
+            json_write_strn(b, v->str != (char *)0 ? v->str : "", v->len);
+            break;
+        case JV_ARR:
+            b->append_c('[');
+            for (size_t i = 0; i < v->count; i++) {
+                if (i > 0) b->append_c(',');
+                json_write(b, v->items[i]);
+            }
+            b->append_c(']');
+            break;
+        case JV_OBJ:
+            b->append_c('{');
+            for (size_t i = 0; i < v->count; i++) {
+                if (i > 0) b->append_c(',');
+                json_write_strn(b, v->keys[i], v->keylens[i]);
+                b->append_c(':');
+                json_write(b, v->items[i]);
+            }
+            b->append_c('}');
+            break;
+    }
+}
+
+#endif

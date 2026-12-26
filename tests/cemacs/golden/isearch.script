@@ -1,0 +1,11 @@
+# Golden session: incremental search forward and backward.
+keys C-x C-f input.txt RET
+keys C-s g a m m a RET
+assert-point: 11
+keys C-r z e t a RET
+assert-point: 31
+keys C-s e p s i l o n RET
+assert-point: 23
+keys C-r a l p h a RET
+assert-point: 0
+dump-buffer

@@ -166,7 +166,7 @@ test('every native-only project is honestly marked with a reason and run command
   const demos = loadDemos();
   for (const id of [
     'catatui', 'rivet-actors', 'stillroom-backend', 'macos-computer-use',
-    'cplus-anything', 'smoo', 'red-browser', 'macos-launcher', 'theos-reader', 'sewing-pattern',
+    'cplus-anything', 'smoo', 'cbrowser', 'macos-launcher', 'theos-reader', 'sewing-pattern',
     'olive-sdl', 'olive-still', 'nuklear-gui', 'microui', 'sokol-cube'
   ]) {
     const demo = demos.find((item) => item.id === id);
@@ -204,6 +204,29 @@ test('formula-cplus browser entry is the 3D Formula Blood port', () => {
   for (const key of ['Shift', 'camera', 'Esc', 'pit', 'reset']) {
     assert.ok(entry[0].includes(key), 'formula controls missing: ' + key);
   }
+});
+
+test('formula-cplus browser steering and car depth test stay fixed', () => {
+  const gameJs = read('game.js');
+  const keys = fs.readFileSync(path.join(webDir, 'wasm_shim', 'game_keys.h'), 'utf8');
+  const jsBit = (code) => {
+    const m = gameJs.match(new RegExp('\\b' + code + ':\\s*1\\s*<<\\s*(\\d+)'));
+    assert.ok(m, 'game.js has no key bit for ' + code);
+    return 1 << Number(m[1]);
+  };
+  const cBit = (name) => {
+    const m = keys.match(new RegExp('#define ' + name + '\\s+\\(1u << (\\d+)\\)'));
+    assert.ok(m, 'game_keys.h has no ' + name);
+    return 1 << Number(m[1]);
+  };
+  for (const [code, macro] of [['ArrowLeft', 'CPK_LEFT'], ['ArrowRight', 'CPK_RIGHT'], ['KeyA', 'CPK_A'], ['KeyD', 'CPK_D']]) {
+    assert.equal(jsBit(code), cBit(macro), 'game.js bit for ' + code + ' must match ' + macro);
+  }
+  const wrapper = fs.readFileSync(path.join(repoRoot, 'games', 'formula-cplus', 'wasm', 'formula_wasm.cp'), 'utf8');
+  assert.match(wrapper, /held & \(CPK_A \| CPK_LEFT\)\) steer \+= 1\.0f/, 'A/Left must steer left (+1)');
+  assert.match(wrapper, /held & \(CPK_D \| CPK_RIGHT\)\) steer -= 1\.0f/, 'D/Right must steer right (-1)');
+  const renderHp = fs.readFileSync(path.join(repoRoot, 'games', 'formula-cplus', 'src', 'render.hp'), 'utf8');
+  assert.match(renderHp, /float z = za \+ beta \* dz1 \+ \(1\.0f - alpha - beta\) \* dz2;/, 'rasterizer depth must use the matching barycentrics');
 });
 
 test('play URL and click handler reach the player or the c-plus playground', () => {

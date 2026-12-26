@@ -1,0 +1,420 @@
+/*
+ * cpg — ast.hp: dynamic values and the SQL abstract syntax tree.
+ */
+#ifndef CPG_AST_HP
+#define CPG_AST_HP
+
+/* ---------------- dynamic values ---------------- */
+
+typedef enum {
+    VAL_NULL = 0,
+    VAL_INT,
+    VAL_FLOAT,
+    VAL_TEXT,
+    VAL_BOOL
+} ValType;
+
+typedef struct {
+    ValType type;
+    long long i;
+    double d;
+    char *s;
+    int slen;
+} Value;
+
+static Value val_null(void) {
+    Value v;
+    memset(&v, 0, sizeof(v));
+    v.type = VAL_NULL;
+    return v;
+}
+
+static Value val_int(long long x) {
+    Value v;
+    memset(&v, 0, sizeof(v));
+    v.type = VAL_INT;
+    v.i = x;
+    v.d = (double)x;
+    return v;
+}
+
+static Value val_float(double x) {
+    Value v;
+    memset(&v, 0, sizeof(v));
+    v.type = VAL_FLOAT;
+    v.d = x;
+    v.i = (long long)x;
+    return v;
+}
+
+static Value val_bool(int b) {
+    Value v;
+    memset(&v, 0, sizeof(v));
+    v.type = VAL_BOOL;
+    v.i = b ? 1 : 0;
+    v.d = b ? 1.0 : 0.0;
+    return v;
+}
+
+static Value val_text_len(const char *s, int len) {
+    Value v;
+    memset(&v, 0, sizeof(v));
+    v.type = VAL_TEXT;
+    v.slen = len;
+    v.s = (char *)malloc((size_t)len + 1);
+    if (!v.s) {
+        fprintf(stderr, "cpg: out of memory\n");
+        exit(1);
+    }
+    if (len > 0 && s) memcpy(v.s, s, (size_t)len);
+    v.s[len] = '\0';
+    return v;
+}
+
+static Value val_text(const char *s) {
+    if (!s) return val_null();
+    return val_text_len(s, (int)strlen(s));
+}
+
+static void val_clear(Value *v) {
+    if (v->type == VAL_TEXT && v->s) free(v->s);
+    v->s = nullptr;
+    v->slen = 0;
+    v->type = VAL_NULL;
+}
+
+static Value val_copy(const Value *v) {
+    if (v->type == VAL_TEXT) return val_text_len(v->s ? v->s : "", v->slen);
+    return *v;
+}
+
+/* Render a value in PostgreSQL text output format. */
+static void val_render(const Value *v, Buf *out) {
+    if (v->type == VAL_NULL) return;
+    if (v->type == VAL_INT) {
+        buf_addf(out, "%lld", v->i);
+    } else if (v->type == VAL_BOOL) {
+        buf_adds(out, v->i ? "t" : "f");
+    } else if (v->type == VAL_FLOAT) {
+        char tmp[64];
+        snprintf(tmp, sizeof(tmp), "%.15g", v->d);
+        if (!strchr(tmp, '.') && !strchr(tmp, 'e') && !strchr(tmp, 'E')) strcat(tmp, ".0");
+        buf_adds(out, tmp);
+    } else if (v->type == VAL_TEXT) {
+        if (v->s) buf_add(out, v->s, (size_t)v->slen);
+    }
+}
+
+static const char *val_type_name(ValType t) {
+    switch (t) {
+        case VAL_INT: return "integer";
+        case VAL_FLOAT: return "double precision";
+        case VAL_TEXT: return "text";
+        case VAL_BOOL: return "boolean";
+        default: return "null";
+    }
+}
+
+/* Compare two non-null values numerically/lexicographically. */
+static int val_cmp_nonnull(const Value *a, const Value *b) {
+    if (a->type == VAL_TEXT && b->type == VAL_TEXT) {
+        int minlen = a->slen < b->slen ? a->slen : b->slen;
+        int c = minlen > 0 ? memcmp(a->s, b->s, (size_t)minlen) : 0;
+        if (c != 0) return c < 0 ? -1 : 1;
+        if (a->slen == b->slen) return 0;
+        return a->slen < b->slen ? -1 : 1;
+    }
+    if (a->type == VAL_BOOL && b->type == VAL_BOOL) {
+        if (a->i == b->i) return 0;
+        return a->i < b->i ? -1 : 1;
+    }
+    double x, y;
+    if (a->type == VAL_INT) x = (double)a->i;
+    else if (a->type == VAL_FLOAT) x = a->d;
+    else if (a->type == VAL_BOOL) x = (double)a->i;
+    else x = atof(a->s ? a->s : "0");
+    if (b->type == VAL_INT) y = (double)b->i;
+    else if (b->type == VAL_FLOAT) y = b->d;
+    else if (b->type == VAL_BOOL) y = (double)b->i;
+    else y = atof(b->s ? b->s : "0");
+    if (a->type == VAL_INT && b->type == VAL_INT) {
+        if (a->i == b->i) return 0;
+        return a->i < b->i ? -1 : 1;
+    }
+    if (x == y) return 0;
+    return x < y ? -1 : 1;
+}
+
+/* psql-style aligned rendering is done by the CLI; this is the canonical text. */
+static int value_truthy(const Value *v) {
+    if (v->type == VAL_NULL) return -1;
+    if (v->type == VAL_BOOL) return v->i ? 1 : 0;
+    if (v->type == VAL_INT) return v->i != 0;
+    if (v->type == VAL_FLOAT) return v->d != 0.0;
+    if (v->type == VAL_TEXT) return (v->i != 0);
+    return 0;
+}
+
+/* ---------------- expression nodes ---------------- */
+
+typedef enum {
+    EX_LIT = 1,
+    EX_COL,
+    EX_BINOP,
+    EX_UNOP,
+    EX_FUNC,
+    EX_STAR,
+    EX_PARAM,
+    EX_ISNULL,
+    EX_IN,
+    EX_BETWEEN
+} ExprKind;
+
+typedef struct Expr Expr;
+
+struct Expr {
+    ExprKind kind;
+    Value lit;
+    char col[64];
+    char tbl[64];
+    char op[16];
+    char func[32];
+    Expr *l;
+    Expr *r;
+    Expr *x;
+    Expr **args;
+    int nargs;
+    int star_arg;
+    int param;
+    int negated;
+    Expr **list;
+    int nlist;
+};
+
+static Expr *expr_new(ExprKind k) {
+    Expr *e = (Expr *)calloc(1, sizeof(Expr));
+    if (!e) {
+        fprintf(stderr, "cpg: out of memory\n");
+        exit(1);
+    }
+    e->kind = k;
+    return e;
+}
+
+static void expr_free(Expr *e) {
+    if (!e) return;
+    expr_free(e->l);
+    expr_free(e->r);
+    expr_free(e->x);
+    for (int i = 0; i < e->nargs; i++) expr_free(e->args[i]);
+    if (e->args) free(e->args);
+    for (int i = 0; i < e->nlist; i++) expr_free(e->list[i]);
+    if (e->list) free(e->list);
+    free(e);
+}
+
+static Expr *expr_clone(const Expr *e) {
+    if (!e) return nullptr;
+    Expr *n = expr_new(e->kind);
+    n->lit = val_copy(&e->lit);
+    str_copy(n->col, sizeof(n->col), e->col);
+    str_copy(n->tbl, sizeof(n->tbl), e->tbl);
+    str_copy(n->op, sizeof(n->op), e->op);
+    str_copy(n->func, sizeof(n->func), e->func);
+    n->l = expr_clone(e->l);
+    n->r = expr_clone(e->r);
+    n->x = expr_clone(e->x);
+    n->param = e->param;
+    n->star_arg = e->star_arg;
+    n->negated = e->negated;
+    n->nargs = e->nargs;
+    if (e->nargs > 0) {
+        n->args = (Expr **)calloc((size_t)e->nargs, sizeof(Expr *));
+        for (int i = 0; i < e->nargs; i++) n->args[i] = expr_clone(e->args[i]);
+    }
+    n->nlist = e->nlist;
+    if (e->nlist > 0) {
+        n->list = (Expr **)calloc((size_t)e->nlist, sizeof(Expr *));
+        for (int i = 0; i < e->nlist; i++) n->list[i] = expr_clone(e->list[i]);
+    }
+    return n;
+}
+
+/* ---------------- statements ---------------- */
+
+typedef enum {
+    ST_EMPTY = 0,
+    ST_SELECT,
+    ST_INSERT,
+    ST_UPDATE,
+    ST_DELETE,
+    ST_CREATE_TABLE,
+    ST_DROP_TABLE,
+    ST_CREATE_INDEX,
+    ST_DROP_INDEX,
+    ST_BEGIN,
+    ST_COMMIT,
+    ST_ROLLBACK,
+    ST_SHOW,
+    ST_SET,
+    ST_EXPLAIN,
+    ST_PREPARE,
+    ST_EXECUTE,
+    ST_DEALLOCATE,
+    ST_TRUNCATE,
+    ST_CHECKPOINT,
+    ST_SHOW_TABLES,
+    ST_DESCRIBE
+} StmtKind;
+
+typedef enum {
+    CT_INT = 0,
+    CT_FLOAT,
+    CT_TEXT,
+    CT_BOOL
+} ColType;
+
+typedef struct {
+    Expr *expr;
+    char alias[64];
+    int is_star;
+    int star_table_only;
+} SelectItem;
+
+typedef struct {
+    char table[64];
+    char alias[64];
+    int join_type; /* 0 = first table, 1 = inner join, 2 = left join */
+    Expr *on;
+} TableRef;
+
+typedef struct {
+    Expr *expr;
+    int desc;
+    int nulls_first;
+    int has_nulls_order;
+} OrderItem;
+
+typedef struct {
+    char name[64];
+    ColType type;
+    int notnull;
+    int primary;
+    int unique;
+    Expr *defexpr;
+} ColumnDef;
+
+typedef struct Stmt Stmt;
+
+typedef struct {
+    char col[64];
+    Expr *expr;
+} SetItem;
+
+typedef struct {
+    char name[64];
+    int if_not_exists;
+    ColumnDef cols[CPG_MAX_COLS];
+    int ncols;
+    char pk_cols[8][64];
+    int npk;
+} CreateTableStmt;
+
+struct Stmt {
+    StmtKind kind;
+    /* SELECT */
+    SelectItem *items;
+    int nitems;
+    int distinct;
+    TableRef *from;
+    int nfrom;
+    Expr *where;
+    Expr **group_by;
+    int ngroup;
+    Expr *having;
+    OrderItem *order;
+    int norder;
+    Expr *limit;
+    Expr *offset;
+    /* INSERT */
+    char table[64];
+    char **ins_cols;
+    int nins_cols;
+    Expr ***ins_rows;
+    int *ins_rowlens;
+    int nins_rows;
+    /* UPDATE / DELETE / DDL */
+    SetItem *sets;
+    int nsets;
+    CreateTableStmt *ct;
+    char name[64];
+    char idx_col[64];
+    int idx_unique;
+    int if_exists;
+    /* SHOW / SET / EXPLAIN / PREPARE / EXECUTE */
+    char show_var[128];
+    char set_val[256];
+    Stmt *sub;
+    int explain_analyze;
+    char prep_name[64];
+    char prep_sql[8192];
+    Expr **exec_args;
+    int nargs;
+};
+
+static Stmt *stmt_new(StmtKind k) {
+    Stmt *s = (Stmt *)calloc(1, sizeof(Stmt));
+    if (!s) {
+        fprintf(stderr, "cpg: out of memory\n");
+        exit(1);
+    }
+    s->kind = k;
+    return s;
+}
+
+static void stmt_free(Stmt *s) {
+    if (!s) return;
+    for (int i = 0; i < s->nitems; i++) {
+        expr_free(s->items[i].expr);
+    }
+    if (s->items) free(s->items);
+    for (int i = 0; i < s->nfrom; i++) expr_free(s->from[i].on);
+    if (s->from) free(s->from);
+    expr_free(s->where);
+    for (int i = 0; i < s->ngroup; i++) expr_free(s->group_by[i]);
+    if (s->group_by) free(s->group_by);
+    expr_free(s->having);
+    for (int i = 0; i < s->norder; i++) expr_free(s->order[i].expr);
+    if (s->order) free(s->order);
+    expr_free(s->limit);
+    expr_free(s->offset);
+    for (int i = 0; i < s->nins_cols; i++) free(s->ins_cols[i]);
+    if (s->ins_cols) free(s->ins_cols);
+    for (int i = 0; i < s->nins_rows; i++) {
+        for (int j = 0; j < s->ins_rowlens[i]; j++) expr_free(s->ins_rows[i][j]);
+        free(s->ins_rows[i]);
+    }
+    if (s->ins_rows) free(s->ins_rows);
+    if (s->ins_rowlens) free(s->ins_rowlens);
+    for (int i = 0; i < s->nsets; i++) expr_free(s->sets[i].expr);
+    if (s->sets) free(s->sets);
+    if (s->ct) {
+        for (int i = 0; i < s->ct->ncols; i++) expr_free(s->ct->cols[i].defexpr);
+        for (int i = 0; i < s->ct->npk; i++) (void)i;
+        free(s->ct);
+    }
+    stmt_free(s->sub);
+    for (int i = 0; i < s->nargs; i++) expr_free(s->exec_args[i]);
+    if (s->exec_args) free(s->exec_args);
+    free(s);
+}
+
+typedef struct {
+    Stmt **stmts;
+    int nstmts;
+    int nparams;
+    char error[512];
+    char errcode[8];
+} ParseResult;
+
+#endif /* CPG_AST_HP */

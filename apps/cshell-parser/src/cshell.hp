@@ -1,0 +1,53 @@
+/*
+ * cshell-parser — umbrella header and embeddable library API.
+ *
+ *   ShellArena *ast = ...   (one arena per thread; reset between parses)
+ *   TokVec tv; HereDoc *hd; int nhd;
+ *   lex_source(arena, src, len, line, col, &tv, &hd, &nhd);
+ *   SNode *script = cshell_parse(src, len, line, col);   // jmp-guarded
+ *   emit_json(script, &buf); emit_sexp(...); emit_pretty(...);
+ *
+ * See examples/embed.cp for a complete embedding program.
+ */
+#ifndef CSHELL_HP
+#define CSHELL_HP
+
+#include "cshell_core.hp"
+#include "cshell_lexer.hp"
+#include "cshell_ast.hp"
+#include "cshell_print.hp"
+
+/* lex a source buffer into tokens + here-docs (arena allocated) */
+static void cshell_lex(const char *src, int len, int line, int col, TokVec *tv, HereDoc **hd, int *nhd) {
+    memset(tv, 0, sizeof(*tv));
+    Lexer lx;
+    memset(&lx, 0, sizeof(lx));
+    lx.src = src;
+    lx.len = len;
+    lx.pos = 0;
+    lx.line = line;
+    lx.col = col;
+    lx.tv = tv;
+    lex_run(&lx);
+    *hd = lx.hd;
+    *nhd = lx.nhd;
+}
+
+/* parse a script; returns a K_SCRIPT node or nullptr with g_err set */
+static SNode *cshell_try_parse(const char *src, int len, int line, int col) {
+    shell_error_clear();
+    g_err_jmp_armed = 1;
+    if (setjmp(g_err_jmp) != 0) {
+        g_err_jmp_armed = 0;
+        return nullptr;
+    }
+    TokVec tv;
+    HereDoc *hd = nullptr;
+    int nhd = 0;
+    cshell_lex(src, len, line, col, &tv, &hd, &nhd);
+    SNode *script = parse_tokens(tv.v, tv.n, hd, nhd);
+    g_err_jmp_armed = 0;
+    return script;
+}
+
+#endif

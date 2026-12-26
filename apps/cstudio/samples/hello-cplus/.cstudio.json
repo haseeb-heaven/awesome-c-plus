@@ -1,0 +1,7 @@
+{
+  "name": "hello-cplus",
+  "entry": "src/main.cp",
+  "build": "./build.sh",
+  "test": "python3 -m unittest discover -s tests",
+  "theme": "dark"
+}

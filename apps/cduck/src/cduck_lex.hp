@@ -1,0 +1,282 @@
+/* cduck_lex.hp — SQL tokenizer. */
+#ifndef CDUCK_LEX_HP
+#define CDUCK_LEX_HP
+
+typedef enum {
+    TK_EOF = 0,
+    TK_IDENT,
+    TK_QIDENT,
+    TK_INT,
+    TK_DOUBLE,
+    TK_STRING,
+    TK_LPAREN,
+    TK_RPAREN,
+    TK_COMMA,
+    TK_DOT,
+    TK_STAR,
+    TK_PLUS,
+    TK_MINUS,
+    TK_SLASH,
+    TK_PERCENT,
+    TK_EQ,
+    TK_NE,
+    TK_LT,
+    TK_LE,
+    TK_GT,
+    TK_GE,
+    TK_CONCAT,
+    TK_SEMI,
+    TK_INVALID
+} TokKind;
+
+typedef struct Token {
+    TokKind kind;
+    const char *s;
+    int len;
+    int64_t ival;
+    double dval;
+    char *str;
+    int slen;
+} Token;
+
+typedef struct Lexer {
+    const char *src;
+    int pos;
+    int len;
+} Lexer;
+
+static void lex_init(Lexer *lx, const char *sql) {
+    lx->src = sql;
+    lx->pos = 0;
+    lx->len = (int)strlen(sql);
+}
+
+static void lex_skip_ws(Lexer *lx) {
+    for (;;) {
+        while (lx->pos < lx->len && isspace((unsigned char)lx->src[lx->pos])) lx->pos++;
+        if (lx->pos + 1 < lx->len && lx->src[lx->pos] == '-' && lx->src[lx->pos + 1] == '-') {
+            while (lx->pos < lx->len && lx->src[lx->pos] != '\n') lx->pos++;
+            continue;
+        }
+        if (lx->pos + 1 < lx->len && lx->src[lx->pos] == '/' && lx->src[lx->pos + 1] == '*') {
+            lx->pos += 2;
+            while (lx->pos + 1 < lx->len && !(lx->src[lx->pos] == '*' && lx->src[lx->pos + 1] == '/')) lx->pos++;
+            if (lx->pos + 1 < lx->len) lx->pos += 2;
+            else lx->pos = lx->len;
+            continue;
+        }
+        break;
+    }
+}
+
+/* Reads a quoted run (opening quote at pos); returns decoded qm string. */
+static int lex_quoted(Lexer *lx, char quote, char **out, int *outlen) {
+    int cap = 32;
+    int n = 0;
+    char *buf = (char *)qm_alloc((size_t)cap);
+    int i = lx->pos + 1;
+    int closed = 0;
+    while (i < lx->len) {
+        char c = lx->src[i];
+        if (c == quote) {
+            if (i + 1 < lx->len && lx->src[i + 1] == quote) {
+                if (n + 2 > cap) {
+                    int ncap = cap * 2;
+                    char *nb = (char *)qm_alloc((size_t)ncap);
+                    memcpy(nb, buf, (size_t)n);
+                    buf = nb;
+                    cap = ncap;
+                }
+                buf[n++] = quote;
+                i += 2;
+                continue;
+            }
+            closed = 1;
+            i++;
+            break;
+        }
+        if (n + 2 > cap) {
+            int ncap = cap * 2;
+            while (n + 2 > ncap) ncap *= 2;
+            char *nb = (char *)qm_alloc((size_t)ncap);
+            memcpy(nb, buf, (size_t)n);
+            buf = nb;
+            cap = ncap;
+        }
+        buf[n++] = c;
+        i++;
+    }
+    buf[n] = 0;
+    lx->pos = i;
+    if (!closed) {
+        set_err("unterminated quoted literal");
+        return 0;
+    }
+    *out = buf;
+    *outlen = n;
+    return 1;
+}
+
+static Token lex_next(Lexer *lx) {
+    Token t;
+    memset(&t, 0, sizeof(t));
+    lex_skip_ws(lx);
+    if (lx->pos >= lx->len) {
+        t.kind = TK_EOF;
+        return t;
+    }
+    int start = lx->pos;
+    char c = lx->src[start];
+    t.s = lx->src + start;
+
+    if (c == '\'') {
+        char *dec = nullptr;
+        int dl = 0;
+        if (!lex_quoted(lx, '\'', &dec, &dl)) {
+            t.kind = TK_INVALID;
+            t.str = nullptr;
+            t.slen = 0;
+            return t;
+        }
+        t.kind = TK_STRING;
+        t.str = dec;
+        t.slen = dl;
+        t.len = lx->pos - start;
+        return t;
+    }
+    if (c == '"' || c == '`') {
+        char *dec = nullptr;
+        int dl = 0;
+        if (!lex_quoted(lx, c, &dec, &dl)) {
+            t.kind = TK_INVALID;
+            return t;
+        }
+        t.kind = TK_QIDENT;
+        t.str = dec;
+        t.slen = dl;
+        t.len = lx->pos - start;
+        return t;
+    }
+    if (is_ident_start(c)) {
+        int i = start + 1;
+        while (i < lx->len && is_ident_char(lx->src[i])) i++;
+        lx->pos = i;
+        t.kind = TK_IDENT;
+        t.len = i - start;
+        return t;
+    }
+    if (c >= '0' && c <= '9') {
+        int i = start;
+        int is_double = 0;
+        while (i < lx->len && lx->src[i] >= '0' && lx->src[i] <= '9') i++;
+        if (i < lx->len && lx->src[i] == '.' && i + 1 < lx->len && lx->src[i + 1] >= '0' && lx->src[i + 1] <= '9') {
+            is_double = 1;
+            i++;
+            while (i < lx->len && lx->src[i] >= '0' && lx->src[i] <= '9') i++;
+        }
+        if (i < lx->len && (lx->src[i] == 'e' || lx->src[i] == 'E')) {
+            int j = i + 1;
+            if (j < lx->len && (lx->src[j] == '+' || lx->src[j] == '-')) j++;
+            if (j < lx->len && lx->src[j] >= '0' && lx->src[j] <= '9') {
+                is_double = 1;
+                i = j;
+                while (i < lx->len && lx->src[i] >= '0' && lx->src[i] <= '9') i++;
+            }
+        }
+        /* identifiers like 1e or 10abc are rejected */
+        if (i < lx->len && is_ident_start(lx->src[i])) {
+            while (i < lx->len && is_ident_char(lx->src[i])) i++;
+            lx->pos = i;
+            t.kind = TK_INVALID;
+            t.len = i - start;
+            set_err("invalid numeric literal '%.*s'", t.len, t.s);
+            return t;
+        }
+        lx->pos = i;
+        t.len = i - start;
+        if (is_double) {
+            t.kind = TK_DOUBLE;
+            double d = 0.0;
+            if (!parse_double_strict(t.s, t.len, &d)) {
+                t.kind = TK_INVALID;
+                set_err("invalid numeric literal '%.*s'", t.len, t.s);
+                return t;
+            }
+            t.dval = d;
+        } else {
+            int64_t iv = 0;
+            if (!parse_int_strict(t.s, t.len, &iv)) {
+                t.kind = TK_INVALID;
+                set_err("integer literal out of range '%.*s'", t.len, t.s);
+                return t;
+            }
+            t.kind = TK_INT;
+            t.ival = iv;
+        }
+        return t;
+    }
+
+    lx->pos++;
+    t.len = 1;
+    switch (c) {
+        case '(': t.kind = TK_LPAREN; return t;
+        case ')': t.kind = TK_RPAREN; return t;
+        case ',': t.kind = TK_COMMA; return t;
+        case '.': t.kind = TK_DOT; return t;
+        case '*': t.kind = TK_STAR; return t;
+        case '+': t.kind = TK_PLUS; return t;
+        case '-': t.kind = TK_MINUS; return t;
+        case '/': t.kind = TK_SLASH; return t;
+        case '%': t.kind = TK_PERCENT; return t;
+        case ';': t.kind = TK_SEMI; return t;
+        case '=': t.kind = TK_EQ; return t;
+        case '!':
+            if (lx->pos < lx->len && lx->src[lx->pos] == '=') {
+                lx->pos++;
+                t.kind = TK_NE;
+                t.len = 2;
+                return t;
+            }
+            t.kind = TK_INVALID;
+            set_err("unexpected character '!'");
+            return t;
+        case '|':
+            if (lx->pos < lx->len && lx->src[lx->pos] == '|') {
+                lx->pos++;
+                t.kind = TK_CONCAT;
+                t.len = 2;
+                return t;
+            }
+            t.kind = TK_INVALID;
+            set_err("unexpected character '|' (did you mean '||'?)");
+            return t;
+        case '<':
+            if (lx->pos < lx->len && lx->src[lx->pos] == '=') {
+                lx->pos++;
+                t.kind = TK_LE;
+                t.len = 2;
+            } else if (lx->pos < lx->len && lx->src[lx->pos] == '>') {
+                lx->pos++;
+                t.kind = TK_NE;
+                t.len = 2;
+            } else {
+                t.kind = TK_LT;
+            }
+            return t;
+        case '>':
+            if (lx->pos < lx->len && lx->src[lx->pos] == '=') {
+                lx->pos++;
+                t.kind = TK_GE;
+                t.len = 2;
+            } else {
+                t.kind = TK_GT;
+            }
+            return t;
+        default:
+            t.kind = TK_INVALID;
+            set_err("unexpected character '%c'", c);
+            return t;
+    }
+}
+
+#endif

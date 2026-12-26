@@ -1,0 +1,256 @@
+/* cduck_ast.hp — abstract syntax tree for the cduck SQL subset. */
+#ifndef CDUCK_AST_HP
+#define CDUCK_AST_HP
+
+typedef struct Expr Expr;
+
+typedef struct OrderItem {
+    Expr *e;
+    int desc;
+    int nulls_first;
+    int nulls_set;
+} OrderItem;
+
+typedef enum {
+    EX_LIT = 0,
+    EX_COL,
+    EX_STAR,
+    EX_UNARY,
+    EX_BINARY,
+    EX_ISNULL,
+    EX_BETWEEN,
+    EX_IN,
+    EX_LIKE,
+    EX_CASE,
+    EX_CAST,
+    EX_FUNC,
+    EX_AGG,
+    EX_WINDOW
+} ExprKind;
+
+typedef enum {
+    OP_ADD = 0,
+    OP_SUB,
+    OP_MUL,
+    OP_DIV,
+    OP_MOD,
+    OP_CONCAT,
+    OP_EQ,
+    OP_NE,
+    OP_LT,
+    OP_LE,
+    OP_GT,
+    OP_GE,
+    OP_AND,
+    OP_OR,
+    OP_NEG,
+    OP_NOT
+} ExOpKind;
+
+typedef enum {
+    FN_ABS = 0,
+    FN_ROUND,
+    FN_FLOOR,
+    FN_CEIL,
+    FN_SQRT,
+    FN_POWER,
+    FN_MOD,
+    FN_LENGTH,
+    FN_UPPER,
+    FN_LOWER,
+    FN_SUBSTR,
+    FN_TRIM,
+    FN_LTRIM,
+    FN_RTRIM,
+    FN_REPLACE,
+    FN_CONCAT,
+    FN_COALESCE,
+    FN_NULLIF,
+    FN_IFNULL,
+    FN_GREATEST,
+    FN_LEAST,
+    FN_TYPEOF
+} FuncId;
+
+typedef enum {
+    AG_COUNT = 0,
+    AG_SUM,
+    AG_AVG,
+    AG_MIN,
+    AG_MAX,
+    WF_ROW_NUMBER,
+    WF_RANK,
+    WF_DENSE_RANK,
+    WF_NTILE,
+    WF_LAG,
+    WF_LEAD,
+    WF_FIRST_VALUE,
+    WF_LAST_VALUE
+} AggId;
+
+struct Expr {
+    ExprKind kind;
+    ExOpKind op;
+    int neg;          /* NOT IN / NOT LIKE / NOT BETWEEN */
+    int like_ci;      /* ILIKE */
+
+    Value lit;
+
+    char *qual;
+    char *name;
+
+    Expr *lhs;
+    Expr *rhs;
+
+    Expr **args;
+    int nargs;
+    int capargs;
+
+    int cast_type;
+    int func;
+    int agg_star;
+    int agg_distinct;
+
+    /* window specification */
+    int is_window;
+    Expr **part;
+    int npart;
+    int cappart;
+    OrderItem *order;
+    int norder;
+    int caporder;
+    int has_frame;
+    int frame_unit;   /* 0 ROWS, 1 RANGE */
+    int fstart_kind;  /* 0 unbounded preceding, 1 n preceding, 2 current row, 3 n following, 4 unbounded following */
+    int fend_kind;
+    int fstart_n;
+    int fend_n;
+
+    /* binding state filled by the planner */
+    int col_idx;
+    int bound;
+};
+
+typedef struct SelectItem {
+    Expr *e;
+    char *alias;
+    char *label;
+} SelectItem;
+
+typedef enum { TR_FILE = 0, TR_TABLE, TR_FUNC } TableKind;
+
+typedef struct TableRef {
+    TableKind kind;
+    char *path;
+    char *name;
+    char *alias;
+    int file_format;  /* 0 auto, 1 csv, 2 parquet */
+    int jtype;        /* 0 inner, 1 left, 2 right, 3 full, 4 cross */
+    Expr *on;
+    char **using_cols;
+    int nusing;
+    struct TableRef *next;
+} TableRef;
+
+typedef struct SelectStmt {
+    int distinct;
+    SelectItem *items;
+    int nitems;
+    int capitems;
+    TableRef *from;
+    Expr *where;
+    Expr **group;
+    int ngroup;
+    int capgroup;
+    Expr *having;
+    OrderItem *order;
+    int norder;
+    int caporder;
+    Expr *limit;
+    Expr *offset;
+    int explain; /* 0 none, 1 EXPLAIN, 2 EXPLAIN ANALYZE */
+} SelectStmt;
+
+/* ------------------------------------------------------------------ */
+/* AST constructors                                                    */
+/* ------------------------------------------------------------------ */
+
+static Expr *ex_new(ExprKind kind) {
+    Expr *e = (Expr *)qm_alloc(sizeof(Expr));
+    e->kind = kind;
+    e->col_idx = -1;
+    return e;
+}
+
+static void ex_add_arg(Expr *e, Expr *a) {
+    if (e->nargs == e->capargs) {
+        int ncap = e->capargs ? e->capargs * 2 : 4;
+        Expr **np = (Expr **)qm_alloc(sizeof(Expr *) * (size_t)ncap);
+        if (e->args != nullptr) memcpy(np, e->args, sizeof(Expr *) * (size_t)e->nargs);
+        e->args = np;
+        e->capargs = ncap;
+    }
+    e->args[e->nargs++] = a;
+}
+
+static void ex_add_part(Expr *e, Expr *a) {
+    if (e->npart == e->cappart) {
+        int ncap = e->cappart ? e->cappart * 2 : 4;
+        Expr **np = (Expr **)qm_alloc(sizeof(Expr *) * (size_t)ncap);
+        if (e->part != nullptr) memcpy(np, e->part, sizeof(Expr *) * (size_t)e->npart);
+        e->part = np;
+        e->cappart = ncap;
+    }
+    e->part[e->npart++] = a;
+}
+
+static void ex_add_order(Expr *e, OrderItem it) {
+    if (e->norder == e->caporder) {
+        int ncap = e->caporder ? e->caporder * 2 : 4;
+        OrderItem *np = (OrderItem *)qm_alloc(sizeof(OrderItem) * (size_t)ncap);
+        if (e->order != nullptr) memcpy(np, e->order, sizeof(OrderItem) * (size_t)e->norder);
+        e->order = np;
+        e->caporder = ncap;
+    }
+    e->order[e->norder++] = it;
+}
+
+static SelectStmt *stmt_new(void) {
+    SelectStmt *s = (SelectStmt *)qm_alloc(sizeof(SelectStmt));
+    return s;
+}
+
+static void stmt_add_item(SelectStmt *s, SelectItem it) {
+    if (s->nitems == s->capitems) {
+        int ncap = s->capitems ? s->capitems * 2 : 8;
+        SelectItem *np = (SelectItem *)qm_alloc(sizeof(SelectItem) * (size_t)ncap);
+        if (s->items != nullptr) memcpy(np, s->items, sizeof(SelectItem) * (size_t)s->nitems);
+        s->items = np;
+        s->capitems = ncap;
+    }
+    s->items[s->nitems++] = it;
+}
+
+static void stmt_add_group(SelectStmt *s, Expr *e) {
+    if (s->ngroup == s->capgroup) {
+        int ncap = s->capgroup ? s->capgroup * 2 : 4;
+        Expr **np = (Expr **)qm_alloc(sizeof(Expr *) * (size_t)ncap);
+        if (s->group != nullptr) memcpy(np, s->group, sizeof(Expr *) * (size_t)s->ngroup);
+        s->group = np;
+        s->capgroup = ncap;
+    }
+    s->group[s->ngroup++] = e;
+}
+
+static void stmt_add_order(SelectStmt *s, OrderItem it) {
+    if (s->norder == s->caporder) {
+        int ncap = s->caporder ? s->caporder * 2 : 4;
+        OrderItem *np = (OrderItem *)qm_alloc(sizeof(OrderItem) * (size_t)ncap);
+        if (s->order != nullptr) memcpy(np, s->order, sizeof(OrderItem) * (size_t)s->norder);
+        s->order = np;
+        s->caporder = ncap;
+    }
+    s->order[s->norder++] = it;
+}
+
+#endif

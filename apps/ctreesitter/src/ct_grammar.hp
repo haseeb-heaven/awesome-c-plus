@@ -1,0 +1,910 @@
+/* ctreesitter grammar definitions: a declarative .grammar spec compiled into a
+ * symbol table + rule set that the parser executes.
+ *
+ * Spec syntax (see grammars/*.grammar):
+ *   grammar <name>
+ *   extras <token>...            tokens skipped between grammar symbols
+ *   token <name> = /regex/       lexer rule (leading '_' hides it from the tree)
+ *   keyword <word>...            literal tokens that win ties against token regexes
+ *   rule <name> = <expr>         parser rule; expr is PEG-like ordered choice:
+ *                                alt = seq ('|' seq)*, seq = elem+, elem = label? atom
+ *                                quantifier*, atom = rule | token | "literal" | '(' alt ')'
+ *                                label = name ':' (field)
+ *   A rule expression may continue on the next line when that line starts with '|'.
+ */
+#ifndef CT_GRAMMAR_HP
+#define CT_GRAMMAR_HP
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "ct_regex.hp"
+
+#define CT_SYM_UNKNOWN 0
+#define CT_SYM_ERROR 1
+#define CT_SYM_MISSING 2
+#define CT_SYM_EOF 3
+#define CT_SYM_FIRST_USER 4
+
+enum { CT_KIND_UNKNOWN = 0, CT_KIND_RULE = 1, CT_KIND_TOKEN = 2, CT_KIND_LITERAL = 3, CT_KIND_SPECIAL = 4 };
+
+typedef struct CtSym {
+    char *name;
+    int kind;
+    int named;
+    CtRegex rx;
+    int rx_ready;
+} CtSym;
+
+typedef struct CtAlt CtAlt;
+
+typedef struct CtItem {
+    int type; /* 0 = symbol, 1 = group */
+    int sym;
+    int field;
+    int min_rep;
+    int max_rep; /* -1 = unbounded */
+    CtAlt *group;
+} CtItem;
+
+typedef struct CtSeq {
+    CtItem *items;
+    int n;
+    int cap;
+} CtSeq;
+
+struct CtAlt {
+    CtSeq *seqs;
+    int n;
+    int cap;
+};
+
+typedef struct CtRule {
+    int sym;
+    CtAlt body;
+} CtRule;
+
+typedef struct CtGrammar {
+    char *name;
+    CtSym *syms;
+    int nsyms;
+    int cap_syms;
+    CtRule *rules;
+    int nrules;
+    int cap_rules;
+    int *extras;
+    int nextras;
+    int cap_extras;
+    char **fields;
+    int nfields;
+    int cap_fields;
+    int root_rule;
+    int *lit_head; /* 256 bucket heads into lit_next */
+    int *lit_next;
+    int built;
+    int error;
+    char err[256];
+} CtGrammar;
+
+static void ct_grammar_init(CtGrammar *g) {
+    memset(g, 0, sizeof(*g));
+    g->root_rule = 0;
+}
+
+static char *ct_strdup_n(const char *s, size_t n) {
+    char *p = (char *)malloc(n + 1);
+    if (p == (char *)0) {
+        fprintf(stderr, "ctreesitter: out of memory\n");
+        exit(70);
+    }
+    if (n > 0)
+        memcpy(p, s, n);
+    p[n] = 0;
+    return p;
+}
+
+static void ct_grammar_free_group(CtAlt *ga);
+
+static void ct_grammar_free(CtGrammar *g) {
+    int i;
+    for (i = 0; i < g->nsyms; i++) {
+        free(g->syms[i].name);
+        if (g->syms[i].rx_ready)
+            ct_rx_free(&g->syms[i].rx);
+    }
+    free(g->syms);
+    for (i = 0; i < g->nrules; i++) {
+        int j, k;
+        for (j = 0; j < g->rules[i].body.n; j++) {
+            CtSeq *sq = &g->rules[i].body.seqs[j];
+            for (k = 0; k < sq->n; k++) {
+                if (sq->items[k].group != (CtAlt *)0) {
+                    int a, b, c;
+                    CtAlt *ga = sq->items[k].group;
+                    for (a = 0; a < ga->n; a++) {
+                        for (b = 0; b < ga->seqs[a].n; b++) {
+                            if (ga->seqs[a].items[b].group != (CtAlt *)0)
+                                ct_grammar_free_group(ga->seqs[a].items[b].group);
+                        }
+                        free(ga->seqs[a].items);
+                    }
+                    free(ga->seqs);
+                    free(ga);
+                }
+            }
+            free(sq->items);
+        }
+        free(g->rules[i].body.seqs);
+    }
+    free(g->rules);
+    free(g->extras);
+    for (i = 0; i < g->nfields; i++)
+        free(g->fields[i]);
+    free(g->fields);
+    free(g->lit_head);
+    free(g->lit_next);
+    free(g->name);
+    ct_grammar_init(g);
+}
+
+static void ct_grammar_free_group(CtAlt *ga) {
+    int a, b;
+    for (a = 0; a < ga->n; a++) {
+        for (b = 0; b < ga->seqs[a].n; b++) {
+            if (ga->seqs[a].items[b].group != (CtAlt *)0)
+                ct_grammar_free_group(ga->seqs[a].items[b].group);
+        }
+        free(ga->seqs[a].items);
+    }
+    free(ga->seqs);
+    free(ga);
+}
+
+static int ct_grammar_find(CtGrammar *g, const char *name) {
+    int i;
+    for (i = 0; i < g->nsyms; i++) {
+        if (strcmp(g->syms[i].name, name) == 0)
+            return i;
+    }
+    return -1;
+}
+
+static int ct_grammar_add_sym(CtGrammar *g, const char *name, int kind) {
+    if (g->nsyms + 1 > g->cap_syms) {
+        int ncap = g->cap_syms == 0 ? 32 : g->cap_syms * 2;
+        CtSym *ns = (CtSym *)ct_realloc_or_die(g->syms, (size_t)ncap * sizeof(CtSym));
+        if (ns == (CtSym *)0) {
+            fprintf(stderr, "ctreesitter: out of memory\n");
+            exit(70);
+        }
+        g->syms = ns;
+        g->cap_syms = ncap;
+    }
+    int id = g->nsyms++;
+    CtSym *s = &g->syms[id];
+    memset(s, 0, sizeof(*s));
+    s->name = ct_strdup_n(name, strlen(name));
+    s->kind = kind;
+    s->named = (kind == CT_KIND_LITERAL) ? 0 : (name[0] != '_');
+    return id;
+}
+
+static int ct_grammar_sym_ref(CtGrammar *g, const char *name) {
+    int id = ct_grammar_find(g, name);
+    if (id >= 0)
+        return id;
+    return ct_grammar_add_sym(g, name, CT_KIND_UNKNOWN);
+}
+
+static int ct_grammar_literal(CtGrammar *g, const char *text) {
+    int id = ct_grammar_find(g, text);
+    if (id >= 0) {
+        if (g->syms[id].kind == CT_KIND_UNKNOWN)
+            g->syms[id].kind = CT_KIND_LITERAL;
+        return id;
+    }
+    return ct_grammar_add_sym(g, text, CT_KIND_LITERAL);
+}
+
+static int ct_grammar_field(CtGrammar *g, const char *name) {
+    int i;
+    for (i = 0; i < g->nfields; i++) {
+        if (strcmp(g->fields[i], name) == 0)
+            return i + 1;
+    }
+    if (g->nfields + 1 > g->cap_fields) {
+        int ncap = g->cap_fields == 0 ? 16 : g->cap_fields * 2;
+        g->fields = (char **)ct_realloc_or_die(g->fields, (size_t)ncap * sizeof(char *));
+        if (g->fields == (char **)0) {
+            fprintf(stderr, "ctreesitter: out of memory\n");
+            exit(70);
+        }
+        g->cap_fields = ncap;
+    }
+    g->fields[g->nfields] = ct_strdup_n(name, strlen(name));
+    g->nfields++;
+    return g->nfields;
+}
+
+/* ---------- spec tokenizer ---------- */
+
+enum { ST_EOF = 0, ST_NL = 1, ST_IDENT = 2, ST_STRING = 3, ST_REGEX = 4, ST_PUNCT = 5 };
+
+typedef struct CtSpecTok {
+    int type;
+    const char *start;
+    int len;
+    int line;
+} CtSpecTok;
+
+typedef struct CtSpecToks {
+    CtSpecTok *v;
+    int n;
+    int cap;
+} CtSpecToks;
+
+static void ct_spec_push(CtSpecToks *tv, int type, const char *start, int len, int line) {
+    if (tv->n + 1 > tv->cap) {
+        int ncap = tv->cap == 0 ? 64 : tv->cap * 2;
+        tv->v = (CtSpecTok *)ct_realloc_or_die(tv->v, (size_t)ncap * sizeof(CtSpecTok));
+        if (tv->v == (CtSpecTok *)0) {
+            fprintf(stderr, "ctreesitter: out of memory\n");
+            exit(70);
+        }
+        tv->cap = ncap;
+    }
+    CtSpecTok *t = &tv->v[tv->n++];
+    t->type = type;
+    t->start = start;
+    t->len = len;
+    t->line = line;
+}
+
+static int ct_spec_is_ident_start(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+}
+
+static int ct_spec_is_ident_char(char c) {
+    return ct_spec_is_ident_start(c) || (c >= '0' && c <= '9');
+}
+
+static int ct_spec_tokenize(const char *s, size_t len, CtSpecToks *tv, char *err, size_t errsz) {
+    size_t i = 0;
+    int line = 1;
+    while (i < len) {
+        char c = s[i];
+        if (c == ' ' || c == '\t' || c == '\r') {
+            i++;
+            continue;
+        }
+        if (c == '\n') {
+            ct_spec_push(tv, ST_NL, s + i, 1, line);
+            line++;
+            i++;
+            continue;
+        }
+        if (c == '/' && i + 1 < len && s[i + 1] == '/') {
+            while (i < len && s[i] != '\n')
+                i++;
+            continue;
+        }
+        if (c == '#') {
+            while (i < len && s[i] != '\n')
+                i++;
+            continue;
+        }
+        if (ct_spec_is_ident_start(c)) {
+            size_t st = i;
+            i++;
+            while (i < len && ct_spec_is_ident_char(s[i]))
+                i++;
+            ct_spec_push(tv, ST_IDENT, s + st, (int)(i - st), line);
+            continue;
+        }
+        if (c == '"') {
+            size_t st = i;
+            i++;
+            while (i < len && s[i] != '"') {
+                if (s[i] == '\\' && i + 1 < len)
+                    i++;
+                if (i < len && s[i] == '\n') {
+                    snprintf(err, errsz, "line %d: unterminated string literal", line);
+                    return 0;
+                }
+                i++;
+            }
+            if (i >= len) {
+                snprintf(err, errsz, "line %d: unterminated string literal", line);
+                return 0;
+            }
+            i++;
+            ct_spec_push(tv, ST_STRING, s + st, (int)(i - st), line);
+            continue;
+        }
+        if (c == '/') {
+            size_t st = i;
+            i++;
+            while (i < len && s[i] != '/') {
+                if (s[i] == '\\' && i + 1 < len)
+                    i++;
+                if (i < len && s[i] == '\n') {
+                    snprintf(err, errsz, "line %d: unterminated regex literal", line);
+                    return 0;
+                }
+                i++;
+            }
+            if (i >= len) {
+                snprintf(err, errsz, "line %d: unterminated regex literal", line);
+                return 0;
+            }
+            i++;
+            ct_spec_push(tv, ST_REGEX, s + st, (int)(i - st), line);
+            continue;
+        }
+        ct_spec_push(tv, ST_PUNCT, s + i, 1, line);
+        i++;
+    }
+    ct_spec_push(tv, ST_EOF, s + len, 0, line);
+    return 1;
+}
+
+/* Decode a double-quoted spec string token (including quotes) into a heap string. */
+static char *ct_spec_decode_string(const CtSpecTok *t, int *out_len) {
+    char *out = (char *)malloc((size_t)t->len + 1);
+    if (out == (char *)0) {
+        fprintf(stderr, "ctreesitter: out of memory\n");
+        exit(70);
+    }
+    int n = 0;
+    int i;
+    for (i = 1; i < t->len - 1; i++) {
+        char c = t->start[i];
+        if (c == '\\' && i + 1 < t->len - 1) {
+            i++;
+            char e = t->start[i];
+            if (e == 'n')
+                out[n++] = '\n';
+            else if (e == 't')
+                out[n++] = '\t';
+            else if (e == 'r')
+                out[n++] = '\r';
+            else
+                out[n++] = e;
+        } else {
+            out[n++] = c;
+        }
+    }
+    out[n] = 0;
+    if (out_len != (int *)0)
+        *out_len = n;
+    return out;
+}
+
+/* ---------- spec parsing ---------- */
+
+typedef struct CtSpecParser {
+    CtGrammar *g;
+    CtSpecToks *tv;
+    int ti;
+    char *err;
+    size_t errsz;
+    int failed;
+} CtSpecParser;
+
+static CtSpecTok *sp_peek(CtSpecParser *sp, int ahead) {
+    int idx = sp->ti + ahead;
+    if (idx >= sp->tv->n)
+        idx = sp->tv->n - 1;
+    return &sp->tv->v[idx];
+}
+
+static void sp_fail(CtSpecParser *sp, const char *msg) {
+    if (!sp->failed) {
+        sp->failed = 1;
+        snprintf(sp->err, sp->errsz, "line %d: %s", sp_peek(sp, 0)->line, msg);
+    }
+}
+
+static void sp_skip_nl(CtSpecParser *sp) {
+    while (sp_peek(sp, 0)->type == ST_NL)
+        sp->ti++;
+}
+
+static CtAlt *sp_parse_alts(CtSpecParser *sp);
+
+static void sp_item_append(CtSeq *sq, CtItem item) {
+    if (sq->n + 1 > sq->cap) {
+        int ncap = sq->cap == 0 ? 8 : sq->cap * 2;
+        sq->items = (CtItem *)ct_realloc_or_die(sq->items, (size_t)ncap * sizeof(CtItem));
+        if (sq->items == (CtItem *)0) {
+            fprintf(stderr, "ctreesitter: out of memory\n");
+            exit(70);
+        }
+        sq->cap = ncap;
+    }
+    sq->items[sq->n++] = item;
+}
+
+static void sp_alt_append(CtAlt *alt, CtSeq sq) {
+    if (alt->n + 1 > alt->cap) {
+        int ncap = alt->cap == 0 ? 4 : alt->cap * 2;
+        alt->seqs = (CtSeq *)ct_realloc_or_die(alt->seqs, (size_t)ncap * sizeof(CtSeq));
+        if (alt->seqs == (CtSeq *)0) {
+            fprintf(stderr, "ctreesitter: out of memory\n");
+            exit(70);
+        }
+        alt->cap = ncap;
+    }
+    alt->seqs[alt->n++] = sq;
+}
+
+static CtItem sp_parse_atom(CtSpecParser *sp) {
+    CtItem it;
+    memset(&it, 0, sizeof(it));
+    it.type = 0;
+    it.field = 0;
+    it.min_rep = 1;
+    it.max_rep = 1;
+    it.group = (CtAlt *)0;
+    CtSpecTok *t = sp_peek(sp, 0);
+    if (t->type == ST_IDENT) {
+        char *name = ct_strdup_n(t->start, (size_t)t->len);
+        int id = ct_grammar_sym_ref(sp->g, name);
+        free(name);
+        it.type = 0;
+        it.sym = id;
+        sp->ti++;
+    } else if (t->type == ST_STRING) {
+        int slen = 0;
+        char *text = ct_spec_decode_string(t, &slen);
+        int id = ct_grammar_literal(sp->g, text);
+        free(text);
+        it.type = 0;
+        it.sym = id;
+        sp->ti++;
+    } else if (t->type == ST_PUNCT && t->len == 1 && t->start[0] == '(') {
+        sp->ti++;
+        sp_skip_nl(sp);
+        it.type = 1;
+        it.group = sp_parse_alts(sp);
+        sp_skip_nl(sp);
+        if (sp_peek(sp, 0)->type == ST_PUNCT && sp_peek(sp, 0)->len == 1 && sp_peek(sp, 0)->start[0] == ')')
+            sp->ti++;
+        else
+            sp_fail(sp, "expected ')' in rule expression");
+    } else {
+        sp_fail(sp, "expected symbol, literal, or '(' in rule expression");
+    }
+    return it;
+}
+
+static CtItem sp_parse_elem(CtSpecParser *sp) {
+    int field = 0;
+    CtSpecTok *t = sp_peek(sp, 0);
+    CtSpecTok *t1 = sp_peek(sp, 1);
+    if (t->type == ST_IDENT && t1->type == ST_PUNCT && t1->len == 1 && t1->start[0] == ':') {
+        char *fname = ct_strdup_n(t->start, (size_t)t->len);
+        field = ct_grammar_field(sp->g, fname);
+        free(fname);
+        sp->ti += 2;
+    }
+    CtItem it = sp_parse_atom(sp);
+    it.field = field;
+    int has_quant = 0;
+    for (;;) {
+        CtSpecTok *q = sp_peek(sp, 0);
+        if (q->type == ST_PUNCT && q->len == 1 && (q->start[0] == '?' || q->start[0] == '*' || q->start[0] == '+')) {
+            char qc = q->start[0];
+            if (qc == '?') {
+                it.min_rep = 0;
+                it.max_rep = 1;
+            } else if (qc == '*') {
+                it.min_rep = 0;
+                it.max_rep = -1;
+            } else {
+                it.min_rep = 1;
+                it.max_rep = -1;
+            }
+            has_quant = 1;
+            sp->ti++;
+        } else {
+            break;
+        }
+    }
+    (void)has_quant;
+    return it;
+}
+
+static CtSeq sp_parse_seq(CtSpecParser *sp) {
+    CtSeq sq;
+    memset(&sq, 0, sizeof(sq));
+    for (;;) {
+        CtSpecTok *t = sp_peek(sp, 0);
+        if (t->type == ST_IDENT || t->type == ST_STRING ||
+            (t->type == ST_PUNCT && t->len == 1 && t->start[0] == '(')) {
+            if (sp->failed)
+                break;
+            CtItem it = sp_parse_elem(sp);
+            sp_item_append(&sq, it);
+            if (sp->failed)
+                break;
+        } else {
+            break;
+        }
+    }
+    if (sq.n == 0)
+        sp_fail(sp, "empty sequence in rule expression");
+    return sq;
+}
+
+static CtAlt *sp_parse_alts(CtSpecParser *sp) {
+    CtAlt *alt = (CtAlt *)calloc(1, sizeof(CtAlt));
+    if (alt == (CtAlt *)0) {
+        fprintf(stderr, "ctreesitter: out of memory\n");
+        exit(70);
+    }
+    CtSeq sq = sp_parse_seq(sp);
+    sp_alt_append(alt, sq);
+    for (;;) {
+        CtSpecTok *t = sp_peek(sp, 0);
+        if (t->type == ST_PUNCT && t->len == 1 && t->start[0] == '|') {
+            sp->ti++;
+        } else if (t->type == ST_NL) {
+            int k = 0;
+            while (sp_peek(sp, k)->type == ST_NL)
+                k++;
+            CtSpecTok *nt = sp_peek(sp, k);
+            if (nt->type == ST_PUNCT && nt->len == 1 && nt->start[0] == '|') {
+                sp->ti += k + 1;
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+        sp_skip_nl(sp);
+        CtSeq next = sp_parse_seq(sp);
+        sp_alt_append(alt, next);
+        if (sp->failed)
+            break;
+    }
+    return alt;
+}
+
+/* Transfer ownership of the top-level alternative list into a rule. */
+static void sp_adopt_alt(CtRule *rule, CtAlt *alt) {
+    rule->body = *alt;
+    free(alt);
+}
+
+static int ct_grammar_compile(CtGrammar *g, const char *spec, size_t len, char *err, size_t errsz) {
+    if (g->nsyms == 0) {
+        ct_grammar_add_sym(g, "<root>", CT_KIND_SPECIAL);
+        ct_grammar_add_sym(g, "ERROR", CT_KIND_SPECIAL);
+        ct_grammar_add_sym(g, "MISSING", CT_KIND_SPECIAL);
+        ct_grammar_add_sym(g, "EOF", CT_KIND_SPECIAL);
+    }
+    CtSpecToks tv;
+    memset(&tv, 0, sizeof(tv));
+    if (errsz > 0)
+        err[0] = 0;
+    if (!ct_spec_tokenize(spec, len, &tv, err, errsz)) {
+        free(tv.v);
+        return 0;
+    }
+    CtSpecParser sp;
+    memset(&sp, 0, sizeof(sp));
+    sp.g = g;
+    sp.tv = &tv;
+    sp.ti = 0;
+    sp.err = err;
+    sp.errsz = errsz;
+    sp_skip_nl(&sp);
+    if (!(sp_peek(&sp, 0)->type == ST_IDENT && sp_peek(&sp, 0)->len == 7 &&
+          strncmp(sp_peek(&sp, 0)->start, "grammar", 7) == 0)) {
+        sp_fail(&sp, "grammar spec must start with 'grammar <name>'");
+    } else {
+        sp.ti++;
+        CtSpecTok *nt = sp_peek(&sp, 0);
+        if (nt->type == ST_IDENT || nt->type == ST_STRING) {
+            if (nt->type == ST_STRING)
+                g->name = ct_spec_decode_string(nt, (int *)0);
+            else
+                g->name = ct_strdup_n(nt->start, (size_t)nt->len);
+            sp.ti++;
+        } else {
+            sp_fail(&sp, "expected grammar name");
+        }
+    }
+    while (!sp.failed) {
+        sp_skip_nl(&sp);
+        CtSpecTok *t = sp_peek(&sp, 0);
+        if (t->type == ST_EOF)
+            break;
+        if (t->type != ST_IDENT) {
+            sp_fail(&sp, "expected directive (rule, token, keyword, extras)");
+            break;
+        }
+        char kw[32];
+        int klen = t->len < 31 ? t->len : 31;
+        memcpy(kw, t->start, (size_t)klen);
+        kw[klen] = 0;
+        sp.ti++;
+        if (strcmp(kw, "extras") == 0) {
+            while (sp_peek(&sp, 0)->type == ST_IDENT) {
+                CtSpecTok *st = sp_peek(&sp, 0);
+                char *name = ct_strdup_n(st->start, (size_t)st->len);
+                int id = ct_grammar_sym_ref(g, name);
+                free(name);
+                if (g->nextras + 1 > g->cap_extras) {
+                    int ncap = g->cap_extras == 0 ? 8 : g->cap_extras * 2;
+                    g->extras = (int *)ct_realloc_or_die(g->extras, (size_t)ncap * sizeof(int));
+                    g->cap_extras = ncap;
+                }
+                g->extras[g->nextras++] = id;
+                sp.ti++;
+            }
+        } else if (strcmp(kw, "keyword") == 0) {
+            while (sp_peek(&sp, 0)->type == ST_IDENT || sp_peek(&sp, 0)->type == ST_STRING) {
+                CtSpecTok *kt = sp_peek(&sp, 0);
+                char *text;
+                if (kt->type == ST_STRING)
+                    text = ct_spec_decode_string(kt, (int *)0);
+                else
+                    text = ct_strdup_n(kt->start, (size_t)kt->len);
+                ct_grammar_literal(g, text);
+                free(text);
+                sp.ti++;
+            }
+        } else if (strcmp(kw, "token") == 0) {
+            CtSpecTok *nt = sp_peek(&sp, 0);
+            if (nt->type != ST_IDENT) {
+                sp_fail(&sp, "expected token name");
+                break;
+            }
+            char *name = ct_strdup_n(nt->start, (size_t)nt->len);
+            sp.ti++;
+            if (!(sp_peek(&sp, 0)->type == ST_PUNCT && sp_peek(&sp, 0)->len == 1 && sp_peek(&sp, 0)->start[0] == '=')) {
+                sp_fail(&sp, "expected '=' after token name");
+                free(name);
+                break;
+            }
+            sp.ti++;
+            CtSpecTok *rt = sp_peek(&sp, 0);
+            if (rt->type != ST_REGEX) {
+                sp_fail(&sp, "expected /regex/ for token");
+                free(name);
+                break;
+            }
+            int id = ct_grammar_find(g, name);
+            if (id >= 0 && g->syms[id].kind != CT_KIND_UNKNOWN) {
+                sp_fail(&sp, "duplicate symbol definition");
+                free(name);
+                sp.ti++;
+                break;
+            }
+            if (id < 0)
+                id = ct_grammar_add_sym(g, name, CT_KIND_TOKEN);
+            free(name);
+            CtSym *sym = &g->syms[id];
+            sym->kind = CT_KIND_TOKEN;
+            sym->named = sym->name[0] != '_';
+            ct_rx_init(&sym->rx);
+            if (!ct_rx_compile(&sym->rx, rt->start + 1, (size_t)(rt->len - 2))) {
+                snprintf(err, errsz, "line %d: token '%s' regex error: %s", rt->line, sym->name, sym->rx.err);
+                sp.failed = 1;
+            }
+            sym->rx_ready = 1;
+            sp.ti++;
+            if (!(sp_peek(&sp, 0)->type == ST_NL || sp_peek(&sp, 0)->type == ST_EOF)) {
+                sp_fail(&sp, "unexpected text after token definition");
+                break;
+            }
+        } else if (strcmp(kw, "rule") == 0) {
+            CtSpecTok *nt = sp_peek(&sp, 0);
+            if (nt->type != ST_IDENT) {
+                sp_fail(&sp, "expected rule name");
+                break;
+            }
+            char *name = ct_strdup_n(nt->start, (size_t)nt->len);
+            sp.ti++;
+            if (!(sp_peek(&sp, 0)->type == ST_PUNCT && sp_peek(&sp, 0)->len == 1 && sp_peek(&sp, 0)->start[0] == '=')) {
+                sp_fail(&sp, "expected '=' after rule name");
+                free(name);
+                break;
+            }
+            sp.ti++;
+            CtAlt *alt = sp_parse_alts(&sp);
+            if (sp.failed) {
+                free(name);
+                break;
+            }
+            if (!(sp_peek(&sp, 0)->type == ST_NL || sp_peek(&sp, 0)->type == ST_EOF)) {
+                sp_fail(&sp, "unexpected text after rule expression");
+                free(name);
+                break;
+            }
+            int id = ct_grammar_find(g, name);
+            if (id >= 0 && g->syms[id].kind != CT_KIND_UNKNOWN) {
+                sp_fail(&sp, "duplicate symbol definition");
+                free(name);
+                break;
+            }
+            if (id < 0)
+                id = ct_grammar_add_sym(g, name, CT_KIND_RULE);
+            else
+                g->syms[id].kind = CT_KIND_RULE;
+            g->syms[id].named = name[0] != '_';
+            CtRule *rule;
+            if (g->nrules + 1 > g->cap_rules) {
+                int ncap = g->cap_rules == 0 ? 8 : g->cap_rules * 2;
+                g->rules = (CtRule *)ct_realloc_or_die(g->rules, (size_t)ncap * sizeof(CtRule));
+                g->cap_rules = ncap;
+            }
+            rule = &g->rules[g->nrules++];
+            rule->sym = id;
+            sp_adopt_alt(rule, alt);
+            if (g->root_rule == 0)
+                g->root_rule = id;
+            free(name);
+        } else {
+            snprintf(err, errsz, "line %d: unknown directive '%s'", t->line, kw);
+            sp.failed = 1;
+            break;
+        }
+        if (!sp.failed) {
+            CtSpecTok *e = sp_peek(&sp, 0);
+            if (e->type != ST_NL && e->type != ST_EOF) {
+                sp_fail(&sp, "unexpected token at end of directive");
+                break;
+            }
+        }
+    }
+    free(tv.v);
+    if (sp.failed) {
+        g->error = 1;
+        return 0;
+    }
+    /* validation */
+    int i;
+    for (i = 0; i < g->nsyms; i++) {
+        if (g->syms[i].kind == CT_KIND_UNKNOWN) {
+            snprintf(err, errsz, "undefined symbol '%s'", g->syms[i].name);
+            g->error = 1;
+            return 0;
+        }
+    }
+    if (g->nrules == 0) {
+        snprintf(err, errsz, "grammar has no rules");
+        g->error = 1;
+        return 0;
+    }
+    for (i = 0; i < g->nextras; i++) {
+        int s = g->extras[i];
+        if (g->syms[s].kind != CT_KIND_TOKEN) {
+            snprintf(err, errsz, "extra '%s' is not a token", g->syms[s].name);
+            g->error = 1;
+            return 0;
+        }
+    }
+    /* literal lookup buckets by first byte */
+    g->lit_head = (int *)malloc(256 * sizeof(int));
+    g->lit_next = (int *)malloc((size_t)(g->nsyms + 1) * sizeof(int));
+    int k;
+    for (k = 0; k < 256; k++)
+        g->lit_head[k] = -1;
+    for (i = 0; i < g->nsyms; i++) {
+        g->lit_next[i] = -1;
+        if (g->syms[i].kind == CT_KIND_LITERAL) {
+            unsigned char c0 = (unsigned char)g->syms[i].name[0];
+            g->lit_next[i] = g->lit_head[c0];
+            g->lit_head[c0] = i;
+        }
+    }
+    g->built = 1;
+    return 1;
+}
+
+static int ct_grammar_is_extra(CtGrammar *g, int sym) {
+    int i;
+    for (i = 0; i < g->nextras; i++)
+        if (g->extras[i] == sym)
+            return 1;
+    return 0;
+}
+
+static int ct_grammar_is_sync(CtGrammar *g, int sym) {
+    if (sym == 0 || sym == CT_SYM_EOF)
+        return 1;
+    const char *n = g->syms[sym].name;
+    if (g->syms[sym].kind != CT_KIND_LITERAL)
+        return 0;
+    if (n[0] == 0 || n[1] != 0)
+        return 0;
+    char c = n[0];
+    return c == '}' || c == ')' || c == ']' || c == ',' || c == ';';
+}
+
+static const char *ct_sym_name(CtGrammar *g, int sym) {
+    if (sym == CT_SYM_ERROR)
+        return "ERROR";
+    if (sym == CT_SYM_MISSING)
+        return "MISSING";
+    if (sym == CT_SYM_EOF)
+        return "EOF";
+    if (sym < 0 || sym >= g->nsyms)
+        return "<unknown>";
+    return g->syms[sym].name;
+}
+
+/* FIRST set of an item/symbol, as a bitset of length (nsyms+7)/8. */
+static void ct_first_item(CtGrammar *g, CtItem *it, unsigned char *bits, int depth);
+
+static void ct_first_sym(CtGrammar *g, int sym, unsigned char *bits, int depth) {
+    if (depth > 64)
+        return;
+    if (sym < 0 || sym >= g->nsyms)
+        return;
+    CtSym *s = &g->syms[sym];
+    if (s->kind == CT_KIND_TOKEN || s->kind == CT_KIND_LITERAL) {
+        bits[sym >> 3] |= (unsigned char)(1u << (sym & 7));
+        return;
+    }
+    int r;
+    for (r = 0; r < g->nrules; r++) {
+        if (g->rules[r].sym != sym)
+            continue;
+        int i;
+        for (i = 0; i < g->rules[r].body.n; i++) {
+            CtSeq *sq = &g->rules[r].body.seqs[i];
+            int k;
+            int nullable = 1;
+            for (k = 0; k < sq->n; k++) {
+                ct_first_item(g, &sq->items[k], bits, depth + 1);
+                if (sq->items[k].min_rep > 0) {
+                    nullable = 0;
+                    break;
+                }
+            }
+            if (!nullable)
+                continue;
+        }
+    }
+}
+
+static void ct_first_item(CtGrammar *g, CtItem *it, unsigned char *bits, int depth) {
+    if (depth > 64)
+        return;
+    if (it->type == 0) {
+        ct_first_sym(g, it->sym, bits, depth + 1);
+    } else if (it->group != (CtAlt *)0) {
+        int a, b;
+        for (a = 0; a < it->group->n; a++) {
+            CtSeq *sq = &it->group->seqs[a];
+            for (b = 0; b < sq->n; b++) {
+                ct_first_item(g, &sq->items[b], bits, depth + 1);
+                if (sq->items[b].min_rep > 0)
+                    break;
+            }
+        }
+    }
+}
+
+static int ct_first_contains(CtGrammar *g, CtItem *it, int sym) {
+    int nbytes = (g->nsyms + 7) / 8 + 1;
+    unsigned char stackbits[512];
+    unsigned char *bits = nbytes <= (int)sizeof(stackbits) ? stackbits : (unsigned char *)malloc((size_t)nbytes);
+    if (bits != stackbits)
+        memset(bits, 0, (size_t)nbytes);
+    else
+        memset(bits, 0, (size_t)nbytes);
+    ct_first_item(g, it, bits, 0);
+    int found = 0;
+    if (sym >= 0 && sym < g->nsyms)
+        found = (bits[sym >> 3] & (1u << (sym & 7))) != 0;
+    if (bits != stackbits)
+        free(bits);
+    return found;
+}
+
+#endif

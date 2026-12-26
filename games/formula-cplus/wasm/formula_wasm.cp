@@ -55,10 +55,12 @@ static Pad wasm_pad(unsigned held, unsigned pressed) {
     if (pressed & CPK_C) p.view = 1;
     if (pressed & CPK_R) p.reset = 1;
     if (pressed & CPK_P) p.pit = 1;
-    if (pressed & CPK_F) p.assist = 1;
+    if (pressed & CPK_F) p.kind = 1;
+    if (pressed & CPK_Q) p.level = 1;
+    if (pressed & CPK_E) p.aid = 1;
     float steer = 0.0f;
-    if (held & (CPK_D | CPK_RIGHT)) steer += 1.0f;
-    if (held & (CPK_A | CPK_LEFT)) steer -= 1.0f;
+    if (held & (CPK_A | CPK_LEFT)) steer += 1.0f;
+    if (held & (CPK_D | CPK_RIGHT)) steer -= 1.0f;
     p.steer = steer;
     p.gas = (held & (CPK_W | CPK_UP)) ? 1.0f : 0.0f;
     p.brake = (held & (CPK_S | CPK_DOWN)) ? 1.0f : 0.0f;
@@ -98,11 +100,8 @@ __attribute__((export_name("cp_frame"))) void cp_wasm_frame(float dt, unsigned h
     if (dt > 0.05f) dt = 0.05f;
     Pad p = wasm_pad(held, pressed);
     /* Same loop order as the SDL3 window in src/main.cp. */
-    if (g_game.mode == FB_M_GARAGE && p.ok) {
-        game_start_session(&g_game, &g_world);
-    } else {
-        game_update(&g_game, p, dt, &g_world);
-    }
+    game_update(&g_game, p, dt, &g_world);
+    if (g_game.start_req) { g_game.start_req = 0; game_start_session(&g_game, &g_world); }
     if (g_game.mode == FB_M_GARAGE && g_game.built != g_game.circuit) game_load_circuit(&g_game, &g_world, g_game.circuit);
     if ((g_game.mode == FB_M_RACE || g_game.mode == FB_M_GRID) && g_game.built != g_game.circuit) game_load_circuit(&g_game, &g_world, g_game.circuit);
     game_render(&g_game, &g_world, &g_scratch, g_px, dt);
@@ -124,6 +123,20 @@ __attribute__((export_name("cp_hash"))) unsigned cp_wasm_hash(void) {
 }
 
 __attribute__((export_name("cp_mode"))) int cp_wasm_mode(void) { return g_ready ? g_game.mode : 0; }
+
+/* Test hooks: the player's heading, lateral track offset and steering sign. */
+__attribute__((export_name("cp_yaw"))) float cp_wasm_yaw(void) {
+    if (!g_ready || g_game.race.n_cars <= 0) return 0.0f;
+    return g_game.race.cars[0].car.yaw;
+}
+__attribute__((export_name("cp_lat"))) float cp_wasm_lat(void) {
+    if (!g_ready || g_game.race.n_cars <= 0) return 0.0f;
+    return g_game.race.cars[0].car.lat;
+}
+__attribute__((export_name("cp_turn"))) float cp_wasm_turn(void) {
+    if (!g_ready) return 0.0f;
+    return g_game.turn;
+}
 
 __attribute__((export_name("cp_speed"))) int cp_wasm_speed(void) {
     if (!g_ready || g_game.race.n_cars <= 0) return 0;

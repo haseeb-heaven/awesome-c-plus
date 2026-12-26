@@ -1,0 +1,322 @@
+/*
+ * engine.hp — playback and recording through miniaudio (the library behind
+ * the C+ stdlib audio module).
+ *
+ * Playback streams the session's float32 buffer from the play cursor to the
+ * end marker. Recording fills a growable float32 capture buffer from the
+ * default capture device. When no audio hardware is available (CI, headless
+ * shells) the engine falls back to miniaudio's null backend so the same code
+ * path still runs in real time.
+ */
+#ifndef CAUDACITY_ENGINE_HP
+#define CAUDACITY_ENGINE_HP
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+#include "miniaudio.h"
+#include "caudacity.h"
+
+typedef struct {
+    ma_device dev;
+    ma_context ctx;
+    int dev_inited;
+    int ctx_inited;
+    int is_capture;
+    int null_backend;
+    char backend[64];
+    /* playback */
+    const float *play_data;
+    size_t play_channels;
+    size_t play_end;
+    volatile size_t play_pos;
+    volatile int playing;
+    /* capture */
+    Audio cap;
+    volatile size_t cap_frames;
+    size_t cap_alloc;
+    size_t cap_channels;
+    size_t cap_rate;
+    volatile int rec_running;
+} CauEngine;
+
+static void cau_play_callback(ma_device *dev, void *out, const void *in, ma_uint32 frame_count) {
+    CauEngine *e = (CauEngine *)dev->pUserData;
+    float *o = (float *)out;
+    size_t ch, pos, n;
+    (void)in;
+    if (e == NULL || o == NULL)
+        return;
+    ch = e->play_channels;
+    if (ch < 1)
+        ch = 1;
+    memset(o, 0, (size_t)frame_count * ch * sizeof(float));
+    if (e->play_data == NULL)
+        return;
+    pos = e->play_pos;
+    n = 0;
+    if (pos < e->play_end) {
+        n = e->play_end - pos;
+        if (n > (size_t)frame_count)
+            n = (size_t)frame_count;
+        memcpy(o, e->play_data + pos * ch, n * ch * sizeof(float));
+        e->play_pos = pos + n;
+    }
+    if (pos + n >= e->play_end)
+        e->playing = 0;
+}
+
+static void cau_cap_callback(ma_device *dev, void *out, const void *in, ma_uint32 frame_count) {
+    CauEngine *e = (CauEngine *)dev->pUserData;
+    const float *ip = (const float *)in;
+    size_t have, space, n;
+    (void)out;
+    if (e == NULL || ip == NULL)
+        return;
+    if (!e->rec_running)
+        return;
+    have = e->cap_frames;
+    if (have >= e->cap_alloc)
+        return;
+    space = e->cap_alloc - have;
+    n = (size_t)frame_count < space ? (size_t)frame_count : space;
+    memcpy(e->cap.data + have * e->cap_channels, ip, n * e->cap_channels * sizeof(float));
+    e->cap_frames = have + n;
+}
+
+static void cau_engine_teardown(CauEngine *e) {
+    if (e->dev_inited) {
+        ma_device_stop(&e->dev);
+        ma_device_uninit(&e->dev);
+        e->dev_inited = 0;
+    }
+    if (e->ctx_inited) {
+        ma_context_uninit(&e->ctx);
+        e->ctx_inited = 0;
+    }
+    e->playing = 0;
+    e->rec_running = 0;
+}
+
+static int cau_engine_open(CauEngine *e, int capture, int channels, int rate, ma_device_data_proc cb) {
+    ma_device_config cfg;
+    ma_result rc;
+    const char *force_null = getenv("CAUDACITY_AUDIO");
+    cau_engine_teardown(e);
+    e->is_capture = capture;
+    e->null_backend = 0;
+    cfg = ma_device_config_init(capture ? ma_device_type_capture : ma_device_type_playback);
+    cfg.sampleRate = (ma_uint32)rate;
+    if (capture) {
+        cfg.capture.format = ma_format_f32;
+        cfg.capture.channels = (ma_uint32)channels;
+    } else {
+        cfg.playback.format = ma_format_f32;
+        cfg.playback.channels = (ma_uint32)channels;
+    }
+    cfg.dataCallback = cb;
+    cfg.pUserData = e;
+    if (force_null != NULL && strcmp(force_null, "null") == 0) {
+        ma_backend backends[1];
+        backends[0] = ma_backend_null;
+        if (ma_context_init(backends, 1, NULL, &e->ctx) == MA_SUCCESS) {
+            e->ctx_inited = 1;
+            e->null_backend = 1;
+            rc = ma_device_init(&e->ctx, &cfg, &e->dev);
+            if (rc == MA_SUCCESS) {
+                e->dev_inited = 1;
+                snprintf(e->backend, sizeof(e->backend), "null");
+                return 1;
+            }
+        }
+        return 0;
+    }
+    rc = ma_device_init(NULL, &cfg, &e->dev);
+    if (rc == MA_SUCCESS) {
+        e->dev_inited = 1;
+        snprintf(e->backend, sizeof(e->backend), "%s", ma_get_backend_name(e->dev.pContext->backend));
+        return 1;
+    }
+    {
+        ma_backend backends[1];
+        backends[0] = ma_backend_null;
+        if (ma_context_init(backends, 1, NULL, &e->ctx) != MA_SUCCESS)
+            return 0;
+        e->ctx_inited = 1;
+        e->null_backend = 1;
+        rc = ma_device_init(&e->ctx, &cfg, &e->dev);
+        if (rc != MA_SUCCESS)
+            return 0;
+        e->dev_inited = 1;
+        snprintf(e->backend, sizeof(e->backend), "null (no audio device)");
+        return 1;
+    }
+}
+
+void engine_init(void *eng) {
+    CauEngine *e = (CauEngine *)eng;
+    memset(e, 0, sizeof(*e));
+    audio_init(&e->cap);
+    snprintf(e->backend, sizeof(e->backend), "none");
+}
+
+void engine_shutdown(void *eng) {
+    CauEngine *e = (CauEngine *)eng;
+    cau_engine_teardown(e);
+    audio_free(&e->cap);
+    e->play_data = NULL;
+}
+
+int engine_play_start(void *eng, const Audio *a, size_t start, size_t end) {
+    CauEngine *e = (CauEngine *)eng;
+    if (a == NULL || a->frames == 0)
+        return 0;
+    if (end > a->frames)
+        end = a->frames;
+    if (start >= end)
+        return 0;
+    if (!cau_engine_open(e, 0, a->channels, a->rate, cau_play_callback))
+        return 0;
+    e->play_data = a->data;
+    e->play_channels = (size_t)a->channels;
+    e->play_end = end;
+    e->play_pos = start;
+    e->playing = 1;
+    if (ma_device_start(&e->dev) != MA_SUCCESS) {
+        cau_engine_teardown(e);
+        return 0;
+    }
+    return 1;
+}
+
+void engine_play_stop(void *eng) {
+    CauEngine *e = (CauEngine *)eng;
+    e->playing = 0;
+    cau_engine_teardown(e);
+    e->play_data = NULL;
+}
+
+int engine_play_active(void *eng) {
+    CauEngine *e = (CauEngine *)eng;
+    return e->dev_inited && e->playing;
+}
+
+size_t engine_play_position(void *eng) {
+    CauEngine *e = (CauEngine *)eng;
+    size_t p = e->play_pos;
+    if (p > e->play_end)
+        p = e->play_end;
+    return p;
+}
+
+const char *engine_backend(void *eng) {
+    CauEngine *e = (CauEngine *)eng;
+    return e->backend;
+}
+
+int engine_recording(void *eng) {
+    CauEngine *e = (CauEngine *)eng;
+    return e->dev_inited && e->is_capture && e->rec_running;
+}
+
+int engine_record_start(void *eng, int channels, int rate) {
+    CauEngine *e = (CauEngine *)eng;
+    if (channels < 1 || channels > CAU_MAX_CHANNELS || rate < 1000)
+        return 0;
+    if (e->cap.data == NULL || e->cap_channels != (size_t)channels) {
+        audio_free(&e->cap);
+        audio_init(&e->cap);
+        e->cap.cap = (size_t)rate * 30; /* 30 seconds before growing */
+        e->cap.data = (float *)malloc(e->cap.cap * (size_t)channels * sizeof(float));
+        if (e->cap.data == NULL)
+            return 0;
+        e->cap.channels = channels;
+        e->cap.rate = rate;
+        e->cap.frames = 0;
+    }
+    e->cap_alloc = e->cap.cap;
+    e->cap_channels = (size_t)channels;
+    e->cap_rate = (size_t)rate;
+    e->cap_frames = 0;
+    if (!cau_engine_open(e, 1, channels, rate, cau_cap_callback))
+        return 0;
+    e->rec_running = 1;
+    if (ma_device_start(&e->dev) != MA_SUCCESS) {
+        cau_engine_teardown(e);
+        return 0;
+    }
+    return 1;
+}
+
+/* Stop the capture device and hand the recorded frames to `out` (when kept). */
+void engine_record_stop(void *eng, Audio *out, int keep) {
+    CauEngine *e = (CauEngine *)eng;
+    size_t frames = e->cap_frames;
+    e->rec_running = 0;
+    cau_engine_teardown(e);
+    if (out != NULL && keep) {
+        audio_free(out);
+        audio_init(out);
+        if (frames > 0 && audio_set(out, (int)e->cap_channels, (int)e->cap_rate, frames))
+            memcpy(out->data, e->cap.data, frames * e->cap_channels * sizeof(float));
+    }
+    e->cap_frames = 0;
+}
+
+int engine_record_blocking(void *eng, double seconds, int channels, int rate, Audio *out, char *err, size_t err_len) {
+    CauEngine *e = (CauEngine *)eng;
+    size_t target, last;
+    time_t t0;
+    if (seconds <= 0.0 || seconds > 3600.0) {
+        if (err != NULL)
+            snprintf(err, err_len, "record duration must be between 0 and 3600 seconds");
+        return 0;
+    }
+    if (!engine_record_start(eng, channels, rate)) {
+        if (err != NULL)
+            snprintf(err, err_len, "cannot open a capture device (%s)", ma_result_description(MA_ERROR));
+        return 0;
+    }
+    target = (size_t)(seconds * (double)rate + 0.5);
+    last = 0;
+    t0 = time(NULL);
+    while (e->cap_frames < target) {
+        usleep(5000);
+        if (e->cap_frames == last && time(NULL) - t0 > (time_t)(seconds * 2.0 + 4.0))
+            break;
+        last = e->cap_frames;
+        if (e->cap_frames >= e->cap_alloc)
+            break;
+    }
+    engine_record_stop(eng, out, 1);
+    if (out->frames == 0) {
+        if (err != NULL)
+            snprintf(err, err_len, "capture device produced no frames");
+        return 0;
+    }
+    if (out->frames > target)
+        out->frames = target;
+    return 1;
+}
+
+int engine_play_blocking(void *eng, const Audio *a, size_t start, size_t end, char *err, size_t err_len) {
+    CauEngine *e = (CauEngine *)eng;
+    time_t t0;
+    if (!engine_play_start(eng, a, start, end)) {
+        if (err != NULL)
+            snprintf(err, err_len, "cannot open a playback device");
+        return 0;
+    }
+    t0 = time(NULL);
+    while (e->playing) {
+        usleep(10000);
+        if (time(NULL) - t0 > (time_t)((double)(end - start) / (double)(a->rate > 0 ? a->rate : 44100) + 5.0))
+            break;
+    }
+    engine_play_stop(eng);
+    return 1;
+}
+
+#endif

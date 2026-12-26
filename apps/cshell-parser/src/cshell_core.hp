@@ -1,0 +1,168 @@
+/*
+ * cshell-parser — core runtime: slices, bump arena, text buffers, diagnostics.
+ *
+ * Library layout (all headers are include-once, in this order):
+ *   cshell_core.hp    Slice, ShellArena, text builder, ShellError/diag
+ *   cshell_lexer.hp   token kinds, token vector, here-doc table, lexer
+ *   cshell_ast.hp     AST node model, word parser, arithmetic parser, parser
+ *   cshell_print.hp   JSON / S-expression / pretty-printer / node stats
+ *   cshell.hp         umbrella header + public cshell_parse* API
+ */
+#ifndef CSHELL_CORE_HP
+#define CSHELL_CORE_HP
+
+#include <cplus/cplus.h>
+
+/* reserve enough VM for the arena pool: the stdlib default is 64 MiB total */
+#define STDLIB_ARENA_RESERVE ((size_t)384u * 1024u * 1024u)
+#include "stdlib/arena.hp"
+#include "stdlib/error.hp"
+#include "stdlib/ctl/string.hp"
+#include "stdlib/string.hp"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdarg.h>
+#include <ctype.h>
+#include <time.h>
+#include <setjmp.h>
+
+#define CSHELL_VERSION "0.1.0"
+#define CSHELL_AST_ARENA_BYTES ((size_t)320u * 1024u * 1024u)
+#define CSHELL_SRC_ARENA_BYTES ((size_t)16u * 1024u * 1024u)
+
+/* borrowed view over bytes (ptr + len; no copy, no owner) */
+typedef struct Slice { const char *p; int len; } Slice;
+
+static Slice slice(const char *p, int len) { Slice s = { p, len }; return s; }
+static Slice slice_cstr(const char *p) { Slice s = { p, (int)strlen(p) }; return s; }
+static int slice_eq(Slice s, const char *lit) {
+    int n = (int)strlen(lit);
+    return s.len == n && (n == 0 || memcmp(s.p, lit, (size_t)n) == 0);
+}
+static int slice_eqs(Slice a, Slice b) {
+    return a.len == b.len && (a.len == 0 || memcmp(a.p, b.p, (size_t)a.len) == 0);
+}
+
+/* bump arena over the stdlib arena: every AST node, token and lookup array lives here */
+class ShellArena {
+    stdlib_arena mem;
+    int ready;
+
+    ShellArena(size_t bytes) {
+        error e = error();
+        this->ready = 0;
+        if (stdlib_arena_init(&this->mem, bytes, &e) == STDLIB_OK) this->ready = 1;
+    }
+
+    int is_ready(void) { return this->ready; }
+
+    void *alloc(size_t n) {
+        error e = error();
+        void *p = stdlib_arena_alloc(&this->mem, n, 16, &e);
+        if (p == nullptr) { fprintf(stderr, "cshell-parser: out of memory\n"); exit(2); }
+        return p;
+    }
+
+    void reset(void) {
+        error e = error();
+        stdlib_arena_do_reset(&this->mem, &e);
+    }
+
+    void drop(void) {
+        error e = error();
+        stdlib_arena_destroy(&this->mem, &e);
+    }
+};
+
+static ShellArena *g_ast = nullptr;
+
+static void *arena_alloc(size_t n) { return g_ast->alloc(n); }
+static void arena_reset(void) { g_ast->reset(); }
+
+/* growable output buffer carved from the AST arena */
+typedef struct { char *p; int n; int cap; } OutBuf;
+
+static void ob_init(OutBuf *b) {
+    b->cap = 1024;
+    b->n = 0;
+    b->p = (char *)arena_alloc((size_t)b->cap);
+}
+static void ob_grow(OutBuf *b, int extra) {
+    if (b->n + extra <= b->cap) return;
+    int nc = b->cap * 2;
+    while (nc < b->n + extra) nc *= 2;
+    char *np = (char *)arena_alloc((size_t)nc);
+    if (b->n) memcpy(np, b->p, (size_t)b->n);
+    b->p = np;
+    b->cap = nc;
+}
+static void tb_putc(OutBuf *b, char c) {
+    ob_grow(b, 1);
+    b->p[b->n++] = c;
+}
+static void tb_putn(OutBuf *b, const char *s, int n) {
+    ob_grow(b, n);
+    if (n > 0) memcpy(b->p + b->n, s, (size_t)n);
+    b->n += n;
+}
+static void tb_puts(OutBuf *b, const char *s) { tb_putn(b, s, (int)strlen(s)); }
+static void tb_putslice(OutBuf *b, Slice s) { tb_putn(b, s.p, s.len); }
+static void tb_putint(OutBuf *b, long v) {
+    char tmp[32];
+    snprintf(tmp, sizeof(tmp), "%ld", v);
+    tb_puts(b, tmp);
+}
+
+#define TextBuf OutBuf
+
+/* ------------------------------------------------------------------ */
+/* diagnostics                                                         */
+/* ------------------------------------------------------------------ */
+
+#define CSHELL_ERR_MAX 320
+
+typedef struct {
+    int set;
+    int line, col;
+    char msg[CSHELL_ERR_MAX];
+} ShellError;
+
+static ShellError g_err;
+static jmp_buf g_err_jmp;
+static int g_err_jmp_armed = 0;
+
+static void shell_error_set(int line, int col, const char *fmt, ...) {
+    char tmp[CSHELL_ERR_MAX];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(tmp, sizeof(tmp), fmt, ap);
+    va_end(ap);
+    g_err.set = 1;
+    g_err.line = line;
+    g_err.col = col;
+    memcpy(g_err.msg, tmp, sizeof(tmp));
+}
+
+/* report a fatal syntax error; unwinds to the nearest armed shell guard */
+static void syntax_die(int line, int col, const char *fmt, ...) {
+    char tmp[CSHELL_ERR_MAX];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(tmp, sizeof(tmp), fmt, ap);
+    va_end(ap);
+    shell_error_set(line, col, "%s", tmp);
+    if (g_err_jmp_armed) longjmp(g_err_jmp, 1);
+    fprintf(stderr, "SyntaxError: %s\n", g_err.msg);
+    exit(1);
+}
+
+static void shell_error_clear(void) {
+    g_err.set = 0;
+    g_err.line = 0;
+    g_err.col = 0;
+    g_err.msg[0] = '\0';
+}
+
+#endif

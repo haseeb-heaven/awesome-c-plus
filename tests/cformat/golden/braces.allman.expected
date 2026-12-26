@@ -1,0 +1,24 @@
+void classify(int n)
+{
+    if (n < 0)
+    {
+        puts("neg");
+    }
+    else if (n == 0)
+    {
+        puts("zero");
+    }
+    else
+    {
+        while (n > 0)
+        {
+            n--;
+        }
+        puts("pos");
+    }
+    for (int i = 0; i < 3; i++)
+        if (i)
+            puts("i");
+        else
+            puts("zero");
+}

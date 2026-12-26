@@ -1,0 +1,6 @@
+{
+  "name": "ctreesitter",
+  "version": 2,
+  "features": ["parse", "incremental", "query", true, null],
+  "limits": {"depth": 32, "ratio": -1.5e3}
+}

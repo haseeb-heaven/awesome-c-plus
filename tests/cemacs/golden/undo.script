@@ -1,0 +1,6 @@
+# Golden session: per-command undo and redo.
+type abcdef
+keys C-/ C-/
+dump-buffer
+keys M-_ M-_
+dump-buffer

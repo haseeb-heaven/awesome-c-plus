@@ -1,0 +1,11 @@
+CREATE TABLE departments (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE);
+CREATE TABLE employees (id INTEGER PRIMARY KEY, name TEXT NOT NULL, dept_id INTEGER REFERENCES departments(id), salary REAL NOT NULL CHECK (salary > 0), hired_at TEXT DEFAULT '2026-01-01', manager_id INTEGER);
+CREATE TABLE orders (id INTEGER PRIMARY KEY, emp_id INTEGER, amount REAL, status TEXT, created_at TEXT);
+CREATE TABLE items (id INTEGER PRIMARY KEY, order_id INTEGER, sku TEXT, qty INTEGER, price REAL);
+CREATE TABLE tags (order_id INTEGER, tag TEXT);
+CREATE TABLE audit (id INTEGER PRIMARY KEY, msg TEXT);
+INSERT INTO departments VALUES (1,'eng'),(2,'sales'),(3,'ops');
+INSERT INTO employees VALUES (1,'Ada',1,100.5,'2025-01-02',NULL),(2,'Grace',1,120.0,'2025-02-03',1),(3,'Linus',2,90.0,'2025-03-04',1),(4,'Ken',3,80.25,'2025-04-05',3),(5,'Barb',2,95.0,'2025-05-06',2);
+INSERT INTO orders VALUES (1,1,50.0,'paid','2026-01-05'),(2,1,75.5,'open','2026-01-06'),(3,2,20.0,'paid','2026-01-07'),(4,3,120.0,'cancelled','2026-01-08'),(5,5,10.0,'paid','2026-01-09');
+INSERT INTO items VALUES (1,1,'sku-a',2,10.0),(2,1,'sku-b',1,30.0),(3,2,'sku-a',3,10.0),(4,3,'sku-c',4,5.0),(5,4,'sku-b',2,60.0);
+INSERT INTO tags VALUES (1,'urgent'),(1,'vip'),(2,'new'),(3,'vip');

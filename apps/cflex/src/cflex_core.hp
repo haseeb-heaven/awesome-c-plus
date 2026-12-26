@@ -1,0 +1,281 @@
+/* cflex core: checked allocators, growable buffers and vectors, 256-bit
+ * character sets and hashing. Everything else in cflex builds on this header. */
+#ifndef CPLUS_CLI_CFLEX_CORE_HP
+#define CPLUS_CLI_CFLEX_CORE_HP
+
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define CF_MAX_SC 32
+
+static void *cf_xmalloc(size_t n) {
+    void *p = malloc(n == 0u ? 1u : n);
+    if (p == nullptr) {
+        fprintf(stderr, "cflex: out of memory\n");
+        exit(3);
+    }
+    return p;
+}
+
+static void *cf_xrealloc(void *old, size_t n) {
+    void *p = realloc(old, n == 0u ? 1u : n);
+    if (p == nullptr) {
+        fprintf(stderr, "cflex: out of memory\n");
+        exit(3);
+    }
+    return p;
+}
+
+static char *cf_xstrdup(const char *s) {
+    size_t n = strlen(s);
+    char *p = (char *)cf_xmalloc(n + 1u);
+    memcpy(p, s, n + 1u);
+    return p;
+}
+
+static char *cf_xstrndup(const char *s, size_t n) {
+    char *p = (char *)cf_xmalloc(n + 1u);
+    memcpy(p, s, n);
+    p[n] = '\0';
+    return p;
+}
+
+/* Growable byte buffer used for every emitted text block. */
+class CfBuf {
+    char *data;
+    size_t len;
+    size_t cap;
+
+    CfBuf() {
+        this->data = nullptr;
+        this->len = 0u;
+        this->cap = 0u;
+    }
+
+    void drop(void) {
+        free(this->data);
+        this->data = nullptr;
+        this->len = 0u;
+        this->cap = 0u;
+    }
+
+    void ensure(size_t extra) {
+        if (this->len + extra + 1u <= this->cap)
+            return;
+        size_t nc = this->cap == 0u ? 256u : this->cap;
+        while (nc < this->len + extra + 1u)
+            nc *= 2u;
+        char *nd = (char *)cf_xrealloc(this->data, nc);
+        this->data = nd;
+        this->cap = nc;
+    }
+
+    void addn(const char *s, size_t n) {
+        this->ensure(n);
+        if (n > 0u)
+            memcpy(this->data + this->len, s, n);
+        this->len += n;
+        this->data[this->len] = '\0';
+    }
+
+    void add(const char *s) {
+        this->addn(s, strlen(s));
+    }
+
+    void addc(char c) {
+        this->ensure(1u);
+        this->data[this->len++] = c;
+        this->data[this->len] = '\0';
+    }
+
+    void fmt(const char *format, ...) {
+        char tmp[1024];
+        va_list ap;
+        va_start(ap, format);
+        int n = vsnprintf(tmp, sizeof(tmp), format, ap);
+        va_end(ap);
+        if (n < 0)
+            return;
+        if ((size_t)n < sizeof(tmp)) {
+            this->addn(tmp, (size_t)n);
+            return;
+        }
+        char *big = (char *)cf_xmalloc((size_t)n + 1u);
+        va_start(ap, format);
+        vsnprintf(big, (size_t)n + 1u, format, ap);
+        va_end(ap);
+        this->addn(big, (size_t)n);
+        free(big);
+    }
+
+    const char *str(void) {
+        return this->data == nullptr ? "" : this->data;
+    }
+
+    size_t size(void) {
+        return this->len;
+    }
+
+    void clear(void) {
+        this->len = 0u;
+        if (this->data != nullptr)
+            this->data[0] = '\0';
+    }
+};
+
+/* Growable int vector (NFA/DFA worklists, sets of rule ids). */
+class CfIntVec {
+    int *v;
+    int n;
+    int cap;
+
+    CfIntVec() {
+        this->v = nullptr;
+        this->n = 0;
+        this->cap = 0;
+    }
+
+    void drop(void) {
+        free(this->v);
+        this->v = nullptr;
+        this->n = 0;
+        this->cap = 0;
+    }
+
+    void push(int x) {
+        if (this->n == this->cap) {
+            int nc = this->cap == 0 ? 8 : this->cap * 2;
+            int *nv = (int *)cf_xrealloc(this->v, (size_t)nc * sizeof(int));
+            this->v = nv;
+            this->cap = nc;
+        }
+        this->v[this->n++] = x;
+    }
+
+    int size(void) {
+        return this->n;
+    }
+
+    int at(int i) {
+        return this->v[i];
+    }
+
+    int *raw(void) {
+        return this->v;
+    }
+
+    int pop(void) {
+        if (this->n == 0)
+            return -1;
+        return this->v[--this->n];
+    }
+
+    void clear(void) {
+        this->n = 0;
+    }
+};
+
+/* 256-bit character set. */
+typedef struct CfBits {
+    uint64_t w[4];
+} CfBits;
+
+static void cf_bits_zero(CfBits *b) {
+    b->w[0] = 0u;
+    b->w[1] = 0u;
+    b->w[2] = 0u;
+    b->w[3] = 0u;
+}
+
+static void cf_bits_fill(CfBits *b) {
+    b->w[0] = ~(uint64_t)0;
+    b->w[1] = ~(uint64_t)0;
+    b->w[2] = ~(uint64_t)0;
+    b->w[3] = ~(uint64_t)0;
+}
+
+static void cf_bits_set(CfBits *b, int i) {
+    b->w[(unsigned)i >> 6] |= (uint64_t)1 << ((unsigned)i & 63u);
+}
+
+static void cf_bits_clear(CfBits *b, int i) {
+    b->w[(unsigned)i >> 6] &= ~((uint64_t)1 << ((unsigned)i & 63u));
+}
+
+static int cf_bits_test(const CfBits *b, int i) {
+    return (int)((b->w[(unsigned)i >> 6] >> ((unsigned)i & 63u)) & 1u);
+}
+
+static void cf_bits_or(CfBits *dst, const CfBits *src) {
+    dst->w[0] |= src->w[0];
+    dst->w[1] |= src->w[1];
+    dst->w[2] |= src->w[2];
+    dst->w[3] |= src->w[3];
+}
+
+static void cf_bits_and(CfBits *dst, const CfBits *src) {
+    dst->w[0] &= src->w[0];
+    dst->w[1] &= src->w[1];
+    dst->w[2] &= src->w[2];
+    dst->w[3] &= src->w[3];
+}
+
+static void cf_bits_not(CfBits *dst, const CfBits *src) {
+    dst->w[0] = ~src->w[0];
+    dst->w[1] = ~src->w[1];
+    dst->w[2] = ~src->w[2];
+    dst->w[3] = ~src->w[3];
+}
+
+static void cf_bits_set_range(CfBits *b, int lo, int hi) {
+    for (int i = lo; i <= hi; i++)
+        cf_bits_set(b, i);
+}
+
+static int cf_bits_count(const CfBits *b) {
+    int n = 0;
+    for (int i = 0; i < 256; i++)
+        if (cf_bits_test(b, i))
+            n++;
+    return n;
+}
+
+static int cf_bits_equal(const CfBits *a, const CfBits *b) {
+    return a->w[0] == b->w[0] && a->w[1] == b->w[1] && a->w[2] == b->w[2] &&
+           a->w[3] == b->w[3];
+}
+
+static uint64_t cf_hash_mix(uint64_t x) {
+    x ^= x >> 33;
+    x *= (uint64_t)0xff51afd7ed558ccdULL;
+    x ^= x >> 33;
+    x *= (uint64_t)0xc4ceb9fe1a85ec53ULL;
+    x ^= x >> 33;
+    return x;
+}
+
+static uint64_t cf_hash_bytes(const void *p, size_t n) {
+    const unsigned char *b = (const unsigned char *)p;
+    uint64_t h = (uint64_t)1469598103934665603ULL;
+    for (size_t i = 0u; i < n; i++) {
+        h ^= (uint64_t)b[i];
+        h *= (uint64_t)1099511628211ULL;
+    }
+    return h;
+}
+
+static char *cf_trim_dup(const char *s, size_t n) {
+    size_t a = 0u;
+    size_t b = n;
+    while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n'))
+        a++;
+    while (b > a && (s[b - 1u] == ' ' || s[b - 1u] == '\t' || s[b - 1u] == '\r' ||
+                     s[b - 1u] == '\n'))
+        b--;
+    return cf_xstrndup(s + a, b - a);
+}
+
+#endif

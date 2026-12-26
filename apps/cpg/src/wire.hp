@@ -1,0 +1,1156 @@
+/*
+ * cpg — wire.hp: PostgreSQL v3 frontend/backend protocol (subset).
+ *
+ * Supported frontend messages: StartupMessage, SSLRequest (answered 'N'),
+ * GSSENCRequest (answered 'N'), CancelRequest (closes), Query (Q), Parse (P),
+ * Bind (B), Describe (D), Execute (E), Close (C), Sync (S), Flush (H),
+ * Terminate (X), PasswordMessage / SASL responses (p).
+ *
+ * Supported backend messages: AuthenticationOk / MD5Password / SASL /
+ * SASLContinue / SASLFinal, ParameterStatus (S), BackendKeyData (K),
+ * ReadyForQuery (Z), RowDescription (T), DataRow (D), CommandComplete (C),
+ * EmptyQueryResponse (I), ParseComplete (1), BindComplete (2),
+ * CloseComplete (3), ParameterDescription (t), NoData (n), ErrorResponse (E),
+ * NoticeResponse (N).
+ *
+ * Text format only: binary result/parameter formats are rejected with 0A000.
+ */
+#ifndef CPG_WIRE_HP
+#define CPG_WIRE_HP
+
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <arpa/inet.h>
+#include <poll.h>
+#include <signal.h>
+
+#define CPG_MAX_USERS 16
+
+typedef struct {
+    char name[64];
+    char password[128];
+    char md5_stored[64]; /* hex md5(password || user) */
+    unsigned char salt[16];
+    unsigned char stored_key[32];
+    unsigned char server_key[32];
+    int iterations;
+} AuthUser;
+
+typedef struct {
+    int mode; /* 0 = trust, 1 = md5, 2 = scram-sha-256 */
+    AuthUser users[CPG_MAX_USERS];
+    int nusers;
+} AuthConfig;
+
+static const char *auth_mode_name(int mode) {
+    if (mode == 1) return "md5";
+    if (mode == 2) return "scram-sha-256";
+    return "trust";
+}
+
+static int auth_add_user(AuthConfig *ac, const char *spec) {
+    /* spec: name:password */
+    const char *colon = strchr(spec, ':');
+    if (!colon) return -1;
+    if (ac->nusers >= CPG_MAX_USERS) return -1;
+    AuthUser *u = &ac->users[ac->nusers];
+    memset(u, 0, sizeof(AuthUser));
+    size_t nlen = (size_t)(colon - spec);
+    if (nlen >= sizeof(u->name)) nlen = sizeof(u->name) - 1;
+    memcpy(u->name, spec, nlen);
+    u->name[nlen] = '\0';
+    str_copy(u->password, sizeof(u->password), colon + 1);
+    /* md5 stored: md5(password + user) */
+    char pwuser[256];
+    snprintf(pwuser, sizeof(pwuser), "%s%s", u->password, u->name);
+    md5_hex(pwuser, strlen(pwuser), u->md5_stored);
+    /* SCRAM verifier */
+    random_bytes(u->salt, 16);
+    u->iterations = 4096;
+    unsigned char salted[32];
+    pbkdf2_sha256((const unsigned char *)u->password, strlen(u->password), u->salt, 16, u->iterations, salted);
+    unsigned char client_key[32];
+    hmac_sha256(salted, 32, (const unsigned char *)"Client Key", 10, client_key);
+    sha256_buf(client_key, 32, u->stored_key);
+    hmac_sha256(salted, 32, (const unsigned char *)"Server Key", 10, u->server_key);
+    ac->nusers++;
+    return 0;
+}
+
+static AuthUser *auth_find_user(AuthConfig *ac, const char *name) {
+    for (int i = 0; i < ac->nusers; i++) {
+        if (strcmp(ac->users[i].name, name) == 0) return &ac->users[i];
+    }
+    return nullptr;
+}
+
+/* ---------------- connection buffering ---------------- */
+
+typedef struct {
+    int fd;
+    unsigned char buf[8192];
+    int len;
+    int pos;
+    Buf out;
+    int closed;
+} Conn;
+
+static void conn_init(Conn *c, int fd) {
+    memset(c, 0, sizeof(Conn));
+    c->fd = fd;
+    buf_init(&c->out);
+}
+
+static void conn_free(Conn *c) {
+    buf_free(&c->out);
+}
+
+static int conn_read_exact(Conn *c, unsigned char *dst, int n) {
+    int got = 0;
+    while (got < n) {
+        if (c->pos < c->len) {
+            int take = c->len - c->pos;
+            if (take > n - got) take = n - got;
+            memcpy(dst + got, c->buf + c->pos, (size_t)take);
+            c->pos += take;
+            got += take;
+            continue;
+        }
+        ssize_t r = recv(c->fd, c->buf, sizeof(c->buf), 0);
+        if (r <= 0) {
+            c->closed = 1;
+            return -1;
+        }
+        c->len = (int)r;
+        c->pos = 0;
+    }
+    return 0;
+}
+
+static void conn_put_msg(Conn *c, char type, const unsigned char *payload, int len) {
+    buf_addc(&c->out, type);
+    buf_add_u32(&c->out, (uint32_t)(len + 4));
+    if (len > 0) buf_add(&c->out, payload, (size_t)len);
+}
+
+static int conn_flush(Conn *c) {
+    size_t off = 0;
+    while (off < c->out.len) {
+        ssize_t w = send(c->fd, c->out.data + off, c->out.len - off, 0);
+        if (w <= 0) {
+            c->closed = 1;
+            return -1;
+        }
+        off += (size_t)w;
+    }
+    c->out.len = 0;
+    return 0;
+}
+
+/* ---------------- backend message helpers ---------------- */
+
+static void send_error_payload(Conn *c, const char *severity, const char *code, const char *msg) {
+    Buf b;
+    buf_init(&b);
+    buf_addc(&b, 'S');
+    buf_adds(&b, severity);
+    buf_addc(&b, '\0');
+    buf_addc(&b, 'V');
+    buf_adds(&b, severity);
+    buf_addc(&b, '\0');
+    buf_addc(&b, 'C');
+    buf_adds(&b, code);
+    buf_addc(&b, '\0');
+    buf_addc(&b, 'M');
+    buf_adds(&b, msg);
+    buf_addc(&b, '\0');
+    buf_addc(&b, '\0');
+    conn_put_msg(c, 'E', (const unsigned char *)b.data, (int)b.len);
+    buf_free(&b);
+}
+
+static void send_error(Conn *c, const char *code, const char *msg) {
+    send_error_payload(c, "ERROR", code, msg);
+}
+
+static void send_notice(Conn *c, const char *code, const char *msg) {
+    send_error_payload(c, "NOTICE", code, msg);
+}
+
+static void send_fatal(Conn *c, const char *code, const char *msg) {
+    send_error_payload(c, "FATAL", code, msg);
+    conn_flush(c);
+}
+
+static void send_auth_ok(Conn *c) {
+    Buf b;
+    buf_init(&b);
+    buf_add_u32(&b, 0);
+    conn_put_msg(c, 'R', (const unsigned char *)b.data, (int)b.len);
+    buf_free(&b);
+}
+
+static void send_param_status(Conn *c, const char *k, const char *v) {
+    Buf b;
+    buf_init(&b);
+    buf_adds(&b, k);
+    buf_addc(&b, '\0');
+    buf_adds(&b, v);
+    buf_addc(&b, '\0');
+    conn_put_msg(c, 'S', (const unsigned char *)b.data, (int)b.len);
+    buf_free(&b);
+}
+
+static void send_ready(Conn *c, Session *S) {
+    char st = 'I';
+    if (S->txn.in_txn) st = S->txn.aborted ? 'E' : 'T';
+    conn_put_msg(c, 'Z', (const unsigned char *)&st, 1);
+}
+
+static void send_command_complete(Conn *c, const char *tag) {
+    Buf b;
+    buf_init(&b);
+    buf_adds(&b, tag);
+    buf_addc(&b, '\0');
+    conn_put_msg(c, 'C', (const unsigned char *)b.data, (int)b.len);
+    buf_free(&b);
+}
+
+static void send_empty_query(Conn *c) {
+    conn_put_msg(c, 'I', nullptr, 0);
+}
+
+static void send_parse_complete(Conn *c) { conn_put_msg(c, '1', nullptr, 0); }
+static void send_bind_complete(Conn *c) { conn_put_msg(c, '2', nullptr, 0); }
+static void send_close_complete(Conn *c) { conn_put_msg(c, '3', nullptr, 0); }
+static void send_no_data(Conn *c) { conn_put_msg(c, 'n', nullptr, 0); }
+
+static void oid_for_coltype(ColType t, uint32_t *oid, int *size) {
+    switch (t) {
+        case CT_INT:
+            *oid = 20;
+            *size = 8;
+            break;
+        case CT_FLOAT:
+            *oid = 701;
+            *size = 8;
+            break;
+        case CT_BOOL:
+            *oid = 16;
+            *size = 1;
+            break;
+        default:
+            *oid = 25;
+            *size = -1;
+            break;
+    }
+}
+
+static void send_row_description(Conn *c, Result *cols) {
+    Buf b;
+    buf_init(&b);
+    unsigned char n[2];
+    n[0] = (unsigned char)((cols->ncols >> 8) & 0xff);
+    n[1] = (unsigned char)(cols->ncols & 0xff);
+    buf_add(&b, n, 2);
+    for (int i = 0; i < cols->ncols; i++) {
+        buf_adds(&b, cols->colnames[i]);
+        buf_addc(&b, '\0');
+        buf_add_u32(&b, 0); /* table oid */
+        unsigned char attn[2] = {0, 0};
+        buf_add(&b, attn, 2);
+        uint32_t oid;
+        int size;
+        oid_for_coltype(cols->coltypes[i], &oid, &size);
+        buf_add_u32(&b, oid);
+        unsigned char sz[2];
+        sz[0] = (unsigned char)((size >> 8) & 0xff);
+        sz[1] = (unsigned char)(size & 0xff);
+        buf_add(&b, sz, 2);
+        buf_add_i32(&b, -1); /* typmod */
+        unsigned char fmt[2] = {0, 0};
+        buf_add(&b, fmt, 2); /* text format */
+    }
+    conn_put_msg(c, 'T', (const unsigned char *)b.data, (int)b.len);
+    buf_free(&b);
+}
+
+static void send_parameter_description(Conn *c, int nparams) {
+    Buf b;
+    buf_init(&b);
+    unsigned char n[2];
+    n[0] = (unsigned char)((nparams >> 8) & 0xff);
+    n[1] = (unsigned char)(nparams & 0xff);
+    buf_add(&b, n, 2);
+    for (int i = 0; i < nparams; i++) buf_add_u32(&b, 0); /* unspecified oid */
+    conn_put_msg(c, 't', (const unsigned char *)b.data, (int)b.len);
+    buf_free(&b);
+}
+
+static void send_result(Conn *c, Result *r) {
+    if (r->is_rows) {
+        send_row_description(c, r);
+        for (int ri = 0; ri < r->nrows; ri++) {
+            Buf b;
+            buf_init(&b);
+            unsigned char n[2];
+            n[0] = (unsigned char)((r->ncols >> 8) & 0xff);
+            n[1] = (unsigned char)(r->ncols & 0xff);
+            buf_add(&b, n, 2);
+            for (int ci = 0; ci < r->ncols; ci++) {
+                Value *v = &r->rows[ri][ci];
+                if (v->type == VAL_NULL) {
+                    buf_add_i32(&b, -1);
+                } else {
+                    Buf vb;
+                    buf_init(&vb);
+                    val_render(v, &vb);
+                    buf_add_i32(&b, (int)vb.len);
+                    if (vb.len > 0) buf_add(&b, vb.data, vb.len);
+                    buf_free(&vb);
+                }
+            }
+            conn_put_msg(c, 'D', (const unsigned char *)b.data, (int)b.len);
+            buf_free(&b);
+        }
+    }
+    send_command_complete(c, r->tag);
+}
+
+/* ---------------- authentication ---------------- */
+
+/* Read one frontend message: returns type char and body. */
+static int conn_read_message(Conn *c, char *type, Buf *body) {
+    unsigned char hdr[5];
+    if (conn_read_exact(c, hdr, 5) != 0) return -1;
+    *type = (char)hdr[0];
+    int len = read_i32(hdr + 1);
+    if (len < 4 || len > 64 * 1024 * 1024) {
+        c->closed = 1;
+        return -1;
+    }
+    int blen = len - 4;
+    buf_reserve(body, (size_t)blen);
+    body->len = 0;
+    if (blen > 0 && conn_read_exact(c, (unsigned char *)body->data, blen) != 0) return -1;
+    body->len = (size_t)blen;
+    if (body->data) body->data[body->len] = '\0';
+    return 0;
+}
+
+static int cmp_secure(const unsigned char *a, const unsigned char *b, size_t n) {
+    unsigned char diff = 0;
+    for (size_t i = 0; i < n; i++) diff |= (unsigned char)(a[i] ^ b[i]);
+    return diff == 0;
+}
+
+static int do_auth(Conn *c, AuthConfig *ac, const char *user) {
+    if (ac->mode == 0) {
+        send_auth_ok(c);
+        return 0;
+    }
+    AuthUser *au = auth_find_user(ac, user);
+    if (!au) {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "password authentication failed for user \"%s\"", user);
+        send_fatal(c, "28P01", msg);
+        return -1;
+    }
+    if (ac->mode == 1) {
+        /* MD5 */
+        unsigned char salt[4];
+        random_bytes(salt, 4);
+        Buf b;
+        buf_init(&b);
+        buf_add_u32(&b, 5);
+        buf_add(&b, salt, 4);
+        conn_put_msg(c, 'R', (const unsigned char *)b.data, (int)b.len);
+        buf_free(&b);
+        if (conn_flush(c) != 0) return -1;
+        char type;
+        Buf body;
+        buf_init(&body);
+        if (conn_read_message(c, &type, &body) != 0 || type != 'p') {
+            buf_free(&body);
+            return -1;
+        }
+        /* PostgreSQL md5: md5(md5(password || user) hex || raw 4-byte salt) */
+        Md5Ctx mctx;
+        unsigned char mdig[16];
+        md5_init(&mctx);
+        md5_update(&mctx, au->md5_stored, strlen(au->md5_stored));
+        md5_update(&mctx, salt, 4);
+        md5_final(&mctx, mdig);
+        char expect[40];
+        hex_encode(mdig, 16, expect);
+        char full[64];
+        snprintf(full, sizeof(full), "md5%s", expect);
+        const char *got = body.data ? body.data : "";
+        int ok = strcmp(got, full) == 0;
+        buf_free(&body);
+        if (!ok) {
+            char msg[128];
+            snprintf(msg, sizeof(msg), "password authentication failed for user \"%s\"", user);
+            send_fatal(c, "28P01", msg);
+            return -1;
+        }
+        send_auth_ok(c);
+        return 0;
+    }
+    /* SCRAM-SHA-256 */
+    {
+        Buf b;
+        buf_init(&b);
+        buf_add_u32(&b, 10);
+        buf_adds(&b, "SCRAM-SHA-256");
+        buf_addc(&b, '\0');
+        buf_addc(&b, '\0');
+        conn_put_msg(c, 'R', (const unsigned char *)b.data, (int)b.len);
+        buf_free(&b);
+        if (conn_flush(c) != 0) return -1;
+        char type;
+        Buf body;
+        buf_init(&body);
+        if (conn_read_message(c, &type, &body) != 0 || type != 'p') {
+            buf_free(&body);
+            return -1;
+        }
+        /* SASLInitialResponse: mechanism cstring, i32 len, response */
+        int off = 0;
+        const char *mech = body.data ? body.data : "";
+        off = (int)strlen(mech) + 1;
+        if (off + 4 > (int)body.len) {
+            buf_free(&body);
+            send_fatal(c, "08P01", "malformed SASL initial response");
+            return -1;
+        }
+        int rlen = read_i32((const unsigned char *)body.data + off);
+        off += 4;
+        if (rlen < 0 || off + rlen > (int)body.len) {
+            buf_free(&body);
+            send_fatal(c, "08P01", "malformed SASL initial response");
+            return -1;
+        }
+        char *client_first = xstrndup(body.data + off, (size_t)rlen);
+        buf_free(&body);
+        if (strncmp(client_first, "n,,", 3) != 0) {
+            free(client_first);
+            send_fatal(c, "28P01", "unsupported SCRAM channel binding");
+            return -1;
+        }
+        char *first_bare = client_first + 3;
+        /* parse r=<nonce> */
+        char cnonce[256];
+        cnonce[0] = '\0';
+        const char *rp = strstr(first_bare, "r=");
+        if (rp) {
+            rp += 2;
+            int k = 0;
+            while (rp[k] && rp[k] != ',' && k < (int)sizeof(cnonce) - 1) {
+                cnonce[k] = rp[k];
+                k++;
+            }
+            cnonce[k] = '\0';
+        }
+        if (cnonce[0] == '\0') {
+            free(client_first);
+            send_fatal(c, "28P01", "malformed SCRAM client-first-message");
+            return -1;
+        }
+        unsigned char snonce_raw[18];
+        random_bytes(snonce_raw, 18);
+        Buf snb;
+        buf_init(&snb);
+        base64_encode(snonce_raw, 18, &snb);
+        char combined[512];
+        snprintf(combined, sizeof(combined), "%s%s", cnonce, snb.data ? snb.data : "");
+        buf_free(&snb);
+        Buf saltb64;
+        buf_init(&saltb64);
+        base64_encode(au->salt, 16, &saltb64);
+        char server_first[1024];
+        snprintf(server_first, sizeof(server_first), "r=%s,s=%s,i=%d", combined, saltb64.data ? saltb64.data : "", au->iterations);
+        buf_free(&saltb64);
+        Buf sb;
+        buf_init(&sb);
+        buf_add_u32(&sb, 11);
+        buf_adds(&sb, server_first);
+        conn_put_msg(c, 'R', (const unsigned char *)sb.data, (int)sb.len);
+        buf_free(&sb);
+        if (conn_flush(c) != 0) {
+            free(client_first);
+            return -1;
+        }
+        /* read SASLResponse (client-final) */
+        Buf body2;
+        buf_init(&body2);
+        if (conn_read_message(c, &type, &body2) != 0 || type != 'p') {
+            buf_free(&body2);
+            free(client_first);
+            return -1;
+        }
+        char *client_final = xstrndup(body2.data ? body2.data : "", body2.len);
+        buf_free(&body2);
+        /* strip proof: p=... is last attribute */
+        char *pp = strstr(client_final, ",p=");
+        if (!pp) {
+            free(client_first);
+            free(client_final);
+            send_fatal(c, "28P01", "malformed SCRAM client-final-message");
+            return -1;
+        }
+        int final_no_proof_len = (int)(pp - client_final);
+        char *final_no_proof = xstrndup(client_final, (size_t)final_no_proof_len);
+        /* verify r= matches */
+        char *rcheck = strstr(client_final, "r=");
+        int nonce_ok = 0;
+        if (rcheck) {
+            char got_nonce[512];
+            int k = 0;
+            rcheck += 2;
+            while (rcheck[k] && rcheck[k] != ',' && k < (int)sizeof(got_nonce) - 1) {
+                got_nonce[k] = rcheck[k];
+                k++;
+            }
+            got_nonce[k] = '\0';
+            nonce_ok = strcmp(got_nonce, combined) == 0;
+        }
+        Buf authmsg;
+        buf_init(&authmsg);
+        buf_adds(&authmsg, first_bare);
+        buf_addc(&authmsg, ',');
+        buf_adds(&authmsg, server_first);
+        buf_addc(&authmsg, ',');
+        buf_adds(&authmsg, final_no_proof);
+        unsigned char client_sig[32];
+        hmac_sha256(au->stored_key, 32, (const unsigned char *)authmsg.data, authmsg.len, client_sig);
+        unsigned char got_proof[64];
+        int plen = 0;
+        unsigned char proof[64];
+        if (pp && pp[3]) {
+            plen = base64_decode(pp + 3, proof, sizeof(proof));
+        }
+        int ok = 0;
+        if (plen == 32 && nonce_ok) {
+            unsigned char ck[32];
+            for (int i = 0; i < 32; i++) ck[i] = (unsigned char)(proof[i] ^ client_sig[i]);
+            unsigned char hck[32];
+            sha256_buf(ck, 32, hck);
+            ok = cmp_secure(hck, au->stored_key, 32);
+        }
+        free(final_no_proof);
+        free(client_final);
+        free(client_first);
+        (void)got_proof;
+        if (!ok) {
+            buf_free(&authmsg);
+            char msg[128];
+            snprintf(msg, sizeof(msg), "password authentication failed for user \"%s\"", user);
+            send_fatal(c, "28P01", msg);
+            return -1;
+        }
+        /* ServerSignature */
+        unsigned char ssig[32];
+        hmac_sha256(au->server_key, 32, (const unsigned char *)authmsg.data, authmsg.len, ssig);
+        buf_free(&authmsg);
+        Buf s64;
+        buf_init(&s64);
+        base64_encode(ssig, 32, &s64);
+        Buf fin;
+        buf_init(&fin);
+        buf_add_u32(&fin, 12);
+        buf_adds(&fin, "v=");
+        buf_adds(&fin, s64.data ? s64.data : "");
+        conn_put_msg(c, 'R', (const unsigned char *)fin.data, (int)fin.len);
+        buf_free(&fin);
+        buf_free(&s64);
+        send_auth_ok(c);
+        return 0;
+    }
+}
+
+/* ---------------- result sending with error handling ---------------- */
+
+static int simple_query(Conn *c, Session *S, const char *sql) {
+    Engine *E = S->E;
+    /* whitespace-only query -> EmptyQueryResponse */
+    const char *p = sql;
+    while (*p && isspace((unsigned char)*p)) p++;
+    if (*p == '\0') {
+        send_empty_query(c);
+        return 0;
+    }
+    ParseResult pr = parse_sql(sql);
+    if (pr.error[0]) {
+        send_error(c, pr.errcode, pr.error);
+        parse_result_free(&pr);
+        return -1;
+    }
+    if (pr.nstmts == 0) {
+        send_empty_query(c);
+        parse_result_free(&pr);
+        return 0;
+    }
+    int rc = 0;
+    for (int i = 0; i < pr.nstmts; i++) {
+        Result res;
+        result_init(&res);
+        if (session_exec_stmt(S, pr.stmts[i], nullptr, 0, &res) != 0) {
+            send_error(c, S->err_code[0] ? S->err_code : "XX000", S->err_msg[0] ? S->err_msg : "execution failed");
+            result_free(&res);
+            rc = -1;
+            break;
+        }
+        send_result(c, &res);
+        result_free(&res);
+        (void)E;
+    }
+    parse_result_free(&pr);
+    return rc;
+}
+
+/* ---------------- extended query protocol state ---------------- */
+
+typedef struct {
+    char name[64];
+    char stmt_name[64];
+    int active;
+    Value *params;
+    int nparams;
+    int result_binary;
+} Portal;
+
+#define CPG_MAX_PORTALS 8
+
+typedef struct {
+    Portal portals[CPG_MAX_PORTALS];
+    int nportals;
+} PortalSet;
+
+static Portal *portal_find(PortalSet *ps, const char *name) {
+    for (int i = 0; i < ps->nportals; i++) {
+        if (ps->portals[i].active && strcmp(ps->portals[i].name, name) == 0) return &ps->portals[i];
+    }
+    return nullptr;
+}
+
+static void portal_clear(Portal *p) {
+    if (p->params) {
+        for (int i = 0; i < p->nparams; i++) val_clear(&p->params[i]);
+        free(p->params);
+    }
+    p->params = nullptr;
+    p->nparams = 0;
+    p->active = 0;
+}
+
+static void portals_drop_all(PortalSet *ps) {
+    for (int i = 0; i < ps->nportals; i++) portal_clear(&ps->portals[i]);
+    ps->nportals = 0;
+}
+
+static int extended_parse(Conn *c, Session *S, const unsigned char *body, int blen) {
+    int off = 0;
+    const char *name = (const char *)body;
+    off = (int)strlen(name) + 1;
+    if (off >= blen) {
+        send_error(c, "08P01", "malformed Parse message");
+        return -1;
+    }
+    const char *query = (const char *)body + off;
+    off += (int)strlen(query) + 1;
+    if (off + 2 > blen) {
+        send_error(c, "08P01", "malformed Parse message");
+        return -1;
+    }
+    int ntypes = ((int)body[off] << 8) | body[off + 1];
+    (void)ntypes;
+    if (query[0] == '\0') {
+        /* empty query: prepared statement with no statement attached */
+        if (session_prepare(S, name, "") != 0) {
+            send_error(c, S->err_code[0] ? S->err_code : "XX000", S->err_msg);
+            return -1;
+        }
+    } else {
+        if (session_prepare(S, name, query) != 0) {
+            send_error(c, S->err_code[0] ? S->err_code : "42601", S->err_msg);
+            return -1;
+        }
+    }
+    send_parse_complete(c);
+    return 0;
+}
+
+static Value guess_param_value(const unsigned char *p, int len) {
+    if (len < 0) return val_null();
+    char tmp[512];
+    int n = len < (int)sizeof(tmp) - 1 ? len : (int)sizeof(tmp) - 1;
+    memcpy(tmp, p, (size_t)n);
+    tmp[n] = '\0';
+    /* integer? */
+    if (n > 0) {
+        char *endp = nullptr;
+        errno = 0;
+        long long x = strtoll(tmp, &endp, 10);
+        if (endp && *endp == '\0' && errno != ERANGE) {
+            return val_int(x);
+        }
+        endp = nullptr;
+        errno = 0;
+        double d = strtod(tmp, &endp);
+        if (endp && endp != tmp && *endp == '\0' && errno != ERANGE && (strchr(tmp, '.') || strchr(tmp, 'e') || strchr(tmp, 'E'))) {
+            return val_float(d);
+        }
+    }
+    return val_text_len((const char *)p, len);
+}
+
+static int extended_bind(Conn *c, Session *S, PortalSet *ps, const unsigned char *body, int blen) {
+    int off = 0;
+    const char *portal_name = (const char *)body;
+    off = (int)strlen(portal_name) + 1;
+    if (off >= blen) {
+        send_error(c, "08P01", "malformed Bind message");
+        return -1;
+    }
+    const char *stmt_name = (const char *)body + off;
+    off += (int)strlen(stmt_name) + 1;
+    if (off + 2 > blen) {
+        send_error(c, "08P01", "malformed Bind message");
+        return -1;
+    }
+    PreparedStmt *prep = session_find_prep(S, stmt_name);
+    if (!prep) {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "prepared statement \"%s\" does not exist", stmt_name);
+        send_error(c, "26000", msg);
+        return -1;
+    }
+    int nfmt = ((int)body[off] << 8) | body[off + 1];
+    off += 2;
+    for (int i = 0; i < nfmt; i++) {
+        if (off + 2 > blen) {
+            send_error(c, "08P01", "malformed Bind message");
+            return -1;
+        }
+        int fmt = ((int)body[off] << 8) | body[off + 1];
+        off += 2;
+        if (fmt != 0) {
+            send_error(c, "0A000", "binary parameter format is not supported by cpg");
+            return -1;
+        }
+    }
+    if (off + 2 > blen) {
+        send_error(c, "08P01", "malformed Bind message");
+        return -1;
+    }
+    int nparams = ((int)body[off] << 8) | body[off + 1];
+    off += 2;
+    if (nparams != prep->nparams) {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "bind message supplies %d parameters, but prepared statement \"%s\" requires %d", nparams, stmt_name, prep->nparams);
+        send_error(c, "08P01", msg);
+        return -1;
+    }
+    Value *vals = (Value *)calloc((size_t)(nparams > 0 ? nparams : 1), sizeof(Value));
+    int rc = 0;
+    for (int i = 0; i < nparams; i++) {
+        if (off + 4 > blen) {
+            rc = -1;
+            break;
+        }
+        int len = read_i32(body + off);
+        off += 4;
+        if (len < 0) {
+            vals[i] = val_null();
+            continue;
+        }
+        if (off + len > blen) {
+            rc = -1;
+            break;
+        }
+        vals[i] = guess_param_value(body + off, len);
+        off += len;
+    }
+    if (rc != 0) {
+        for (int i = 0; i < nparams; i++) val_clear(&vals[i]);
+        free(vals);
+        send_error(c, "08P01", "malformed Bind message");
+        return -1;
+    }
+    if (off + 2 > blen) {
+        for (int i = 0; i < nparams; i++) val_clear(&vals[i]);
+        free(vals);
+        send_error(c, "08P01", "malformed Bind message");
+        return -1;
+    }
+    int nrfmt = ((int)body[off] << 8) | body[off + 1];
+    off += 2;
+    int result_binary = 0;
+    for (int i = 0; i < nrfmt; i++) {
+        if (off + 2 > blen) {
+            send_error(c, "08P01", "malformed Bind message");
+            return -1;
+        }
+        int fmt = ((int)body[off] << 8) | body[off + 1];
+        off += 2;
+        if (fmt != 0) result_binary = 1;
+    }
+    if (result_binary) {
+        for (int i = 0; i < nparams; i++) val_clear(&vals[i]);
+        free(vals);
+        send_error(c, "0A000", "binary result format is not supported by cpg");
+        return -1;
+    }
+    Portal *p = portal_find(ps, portal_name);
+    if (!p) {
+        if (ps->nportals >= CPG_MAX_PORTALS) {
+            for (int i = 0; i < nparams; i++) val_clear(&vals[i]);
+            free(vals);
+            send_error(c, "53000", "too many portals");
+            return -1;
+        }
+        p = &ps->portals[ps->nportals++];
+        memset(p, 0, sizeof(Portal));
+        str_copy(p->name, sizeof(p->name), portal_name);
+    } else {
+        portal_clear(p);
+    }
+    str_copy(p->stmt_name, sizeof(p->stmt_name), stmt_name);
+    p->params = vals;
+    p->nparams = nparams;
+    p->active = 1;
+    send_bind_complete(c);
+    return 0;
+}
+
+static int extended_describe(Conn *c, Session *S, PortalSet *ps, const unsigned char *body, int blen) {
+    if (blen < 2) {
+        send_error(c, "08P01", "malformed Describe message");
+        return -1;
+    }
+    char kind = (char)body[0];
+    const char *name = (const char *)body + 1;
+    if (kind == 'S') {
+        PreparedStmt *prep = session_find_prep(S, name);
+        if (!prep) {
+            char msg[128];
+            snprintf(msg, sizeof(msg), "prepared statement \"%s\" does not exist", name);
+            send_error(c, "26000", msg);
+            return -1;
+        }
+        send_parameter_description(c, prep->nparams);
+        Result cols;
+        int np = 0;
+        if (session_describe_stmt(S, prep->stmt, &cols, &np) != 0) {
+            send_error(c, S->err_code[0] ? S->err_code : "XX000", S->err_msg);
+            result_free(&cols);
+            return -1;
+        }
+        if (cols.is_rows && cols.ncols > 0) send_row_description(c, &cols);
+        else send_no_data(c);
+        result_free(&cols);
+        return 0;
+    }
+    if (kind == 'P') {
+        Portal *p = portal_find(ps, name);
+        if (!p) {
+            char msg[128];
+            snprintf(msg, sizeof(msg), "portal \"%s\" does not exist", name);
+            send_error(c, "34000", msg);
+            return -1;
+        }
+        PreparedStmt *prep = session_find_prep(S, p->stmt_name);
+        if (!prep) {
+            send_error(c, "26000", "prepared statement does not exist");
+            return -1;
+        }
+        if (!prep->stmt) {
+            send_no_data(c);
+            return 0;
+        }
+        Result cols;
+        int np = 0;
+        if (session_describe_stmt(S, prep->stmt, &cols, &np) != 0) {
+            send_error(c, S->err_code[0] ? S->err_code : "XX000", S->err_msg);
+            result_free(&cols);
+            return -1;
+        }
+        if (cols.is_rows && cols.ncols > 0) send_row_description(c, &cols);
+        else send_no_data(c);
+        result_free(&cols);
+        return 0;
+    }
+    send_error(c, "08P01", "invalid Describe target");
+    return -1;
+}
+
+static int extended_execute(Conn *c, Session *S, PortalSet *ps, const unsigned char *body, int blen, int *was_select) {
+    *was_select = 0;
+    if (blen < 5) {
+        send_error(c, "08P01", "malformed Execute message");
+        return -1;
+    }
+    const char *name = (const char *)body;
+    Portal *p = portal_find(ps, name);
+    if (!p) {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "portal \"%s\" does not exist", name);
+        send_error(c, "34000", msg);
+        return -1;
+    }
+    PreparedStmt *prep = session_find_prep(S, p->stmt_name);
+    if (!prep) {
+        send_error(c, "26000", "prepared statement does not exist");
+        return -1;
+    }
+    if (!prep->stmt) {
+        send_empty_query(c);
+        return 0;
+    }
+    Result res;
+    result_init(&res);
+    Value **argp = nullptr;
+    if (p->nparams > 0) {
+        argp = (Value **)malloc(sizeof(Value *) * (size_t)p->nparams);
+        for (int i = 0; i < p->nparams; i++) argp[i] = &p->params[i];
+    }
+    int exec_rc = session_exec_stmt(S, prep->stmt, argp, p->nparams, &res);
+    if (argp) free(argp);
+    if (exec_rc != 0) {
+        send_error(c, S->err_code[0] ? S->err_code : "XX000", S->err_msg[0] ? S->err_msg : "execution failed");
+        result_free(&res);
+        return -1;
+    }
+    *was_select = res.is_rows;
+    if (res.is_rows) {
+        for (int ri = 0; ri < res.nrows; ri++) {
+            Buf b;
+            buf_init(&b);
+            unsigned char n[2];
+            n[0] = (unsigned char)((res.ncols >> 8) & 0xff);
+            n[1] = (unsigned char)(res.ncols & 0xff);
+            buf_add(&b, n, 2);
+            for (int ci = 0; ci < res.ncols; ci++) {
+                Value *v = &res.rows[ri][ci];
+                if (v->type == VAL_NULL) {
+                    buf_add_i32(&b, -1);
+                } else {
+                    Buf vb;
+                    buf_init(&vb);
+                    val_render(v, &vb);
+                    buf_add_i32(&b, (int)vb.len);
+                    if (vb.len > 0) buf_add(&b, vb.data, vb.len);
+                    buf_free(&vb);
+                }
+            }
+            conn_put_msg(c, 'D', (const unsigned char *)b.data, (int)b.len);
+            buf_free(&b);
+        }
+    }
+    send_command_complete(c, res.tag);
+    result_free(&res);
+    return 0;
+}
+
+/* ---------------- connection handler ---------------- */
+
+static int g_conn_count = 0;
+
+typedef struct {
+    Engine *E;
+    int fd;
+    AuthConfig *auth;
+    long long conn_id;
+} ConnArgs;
+
+static void *connection_thread(void *arg) {
+    ConnArgs *ca = (ConnArgs *)arg;
+    Engine *E = ca->E;
+    AuthConfig *ac = ca->auth;
+    Conn c;
+    __sync_add_and_fetch(&g_conn_count, 1);
+    conn_init(&c, ca->fd);
+    int one = 1;
+    setsockopt(c.fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    unsigned char hdr[4];
+    unsigned char body[4096];
+    int proto = 0;
+    int len = 0;
+    /* startup handshake, possibly preceded by SSL/GSS negotiation */
+    for (;;) {
+        if (conn_read_exact(&c, hdr, 4) != 0) goto done;
+        len = read_i32(hdr);
+        if (len < 8 || len > 10000) {
+            send_fatal(&c, "08P01", "invalid startup packet length");
+            goto done;
+        }
+        if (conn_read_exact(&c, body, len - 4) != 0) goto done;
+        proto = read_i32(body);
+        if (proto == 80877103 || proto == 80877104) {
+            /* SSLRequest or GSSENCRequest: refuse, client continues plaintext */
+            char n = 'N';
+            send(c.fd, &n, 1, 0);
+            continue;
+        }
+        if (proto == 80877102) {
+            /* CancelRequest: acknowledge by closing connection */
+            goto done;
+        }
+        break;
+    }
+    if (proto != 196608) {
+        send_fatal(&c, "0A000", "unsupported frontend protocol version");
+        goto done;
+    }
+    /* parse startup parameters */
+    char user[64] = "";
+    char database[64] = "";
+    int off = 4;
+    while (off < len - 4 && body[off] != '\0') {
+        const char *k = (const char *)body + off;
+        off += (int)strlen(k) + 1;
+        if (off >= len - 4) break;
+        const char *v = (const char *)body + off;
+        off += (int)strlen(v) + 1;
+        if (strcmp(k, "user") == 0) str_copy(user, sizeof(user), v);
+        else if (strcmp(k, "database") == 0) str_copy(database, sizeof(database), v);
+    }
+    if (user[0] == '\0') str_copy(user, sizeof(user), "cpg");
+    if (database[0] == '\0') str_copy(database, sizeof(database), user);
+    if (do_auth(&c, ac, user) != 0) goto done;
+    char vbuf[64];
+    send_param_status(&c, "server_version", "16.0");
+    send_param_status(&c, "server_encoding", "UTF8");
+    send_param_status(&c, "client_encoding", "UTF8");
+    send_param_status(&c, "DateStyle", "ISO, MDY");
+    send_param_status(&c, "TimeZone", "UTC");
+    send_param_status(&c, "standard_conforming_strings", "on");
+    send_param_status(&c, "integer_datetimes", "on");
+    send_param_status(&c, "application_name", "");
+    snprintf(vbuf, sizeof(vbuf), "cpg-%s", CPG_VERSION);
+    send_param_status(&c, "cpg_version", vbuf);
+    {
+        Buf k;
+        buf_init(&k);
+        buf_add_u32(&k, (uint32_t)(getpid() & 0x7fffffff));
+        buf_add_u32(&k, (uint32_t)(ca->conn_id & 0xffffffff));
+        conn_put_msg(&c, 'K', (const unsigned char *)k.data, (int)k.len);
+        buf_free(&k);
+    }
+    Session *S = (Session *)calloc(1, sizeof(Session));
+    session_init(S, E);
+    str_copy(S->user, sizeof(S->user), user);
+    str_copy(S->database, sizeof(S->database), database);
+    send_ready(&c, S);
+    if (conn_flush(&c) != 0) {
+        session_free_preps(S);
+        for (int i = 0; S->txn.in_txn && i < 0; i++) {
+        }
+        free(S);
+        goto done;
+    }
+    PortalSet portals;
+    for (int i = 0; i < CPG_MAX_PORTALS; i++) {
+        memset(&portals.portals[i], 0, sizeof(Portal));
+    }
+    portals.nportals = 0;
+    int in_error = 0;
+    for (;;) {
+        char type = 0;
+        Buf msg;
+        buf_init(&msg);
+        if (conn_read_message(&c, &type, &msg) != 0) {
+            buf_free(&msg);
+            break;
+        }
+        if (type == 'X') {
+            buf_free(&msg);
+            break;
+        }
+        if (S->ext_failed && type != 'S') {
+            buf_free(&msg);
+            continue;
+        }
+        if (type == 'Q') {
+            const char *sql = msg.data ? msg.data : "";
+            if (in_error) in_error = 0;
+            simple_query(&c, S, sql);
+            send_ready(&c, S);
+            conn_flush(&c);
+        } else if (type == 'P') {
+            if (extended_parse(&c, S, (const unsigned char *)msg.data, (int)msg.len) != 0) S->ext_failed = 1;
+        } else if (type == 'B') {
+            if (extended_bind(&c, S, &portals, (const unsigned char *)msg.data, (int)msg.len) != 0) S->ext_failed = 1;
+        } else if (type == 'D') {
+            if (extended_describe(&c, S, &portals, (const unsigned char *)msg.data, (int)msg.len) != 0) S->ext_failed = 1;
+        } else if (type == 'E') {
+            int was_select = 0;
+            if (extended_execute(&c, S, &portals, (const unsigned char *)msg.data, (int)msg.len, &was_select) != 0) S->ext_failed = 1;
+        } else if (type == 'C') {
+            if (msg.len >= 2) {
+                char kind = (char)msg.data[0];
+                const char *name = (const char *)msg.data + 1;
+                if (kind == 'S') {
+                    /* Close on a missing statement is a no-op per the protocol spec */
+                    if (session_deallocate(S, name) != 0) {
+                        S->err_code[0] = '\0';
+                        S->err_msg[0] = '\0';
+                    }
+                    send_close_complete(&c);
+                } else if (kind == 'P') {
+                    Portal *p = portal_find(&portals, name);
+                    if (p) {
+                        portal_clear(p);
+                        send_close_complete(&c);
+                    } else {
+                        send_error(&c, "34000", "portal does not exist");
+                        S->ext_failed = 1;
+                    }
+                } else {
+                    send_error(&c, "08P01", "invalid Close target");
+                    S->ext_failed = 1;
+                }
+            }
+        } else if (type == 'S') {
+            portals_drop_all(&portals);
+            S->ext_failed = 0;
+            send_ready(&c, S);
+            conn_flush(&c);
+        } else if (type == 'H') {
+            conn_flush(&c);
+        } else {
+            send_error(&c, "08P01", "unsupported frontend message type");
+            if (S->ext_failed) {
+                S->ext_failed = 1;
+            } else {
+                send_ready(&c, S);
+                conn_flush(&c);
+            }
+            S->ext_failed = 1;
+        }
+        if (c.closed) {
+            buf_free(&msg);
+            break;
+        }
+        if (c.out.len > 65536) conn_flush(&c);
+        buf_free(&msg);
+    }
+    conn_flush(&c);
+    portals_drop_all(&portals);
+    /* roll back any transaction left open by a disconnecting client */
+    pthread_mutex_lock(&E->mu);
+    if (S->txn.in_txn) tx_rollback(E, &S->txn);
+    pthread_mutex_unlock(&E->mu);
+    session_free_preps(S);
+    free(S);
+done:
+    conn_free(&c);
+    close(c.fd);
+    free(ca);
+    __sync_sub_and_fetch(&g_conn_count, 1);
+    return nullptr;
+}
+
+#endif /* CPG_WIRE_HP */

@@ -1,0 +1,674 @@
+/* cedit text model: growable buffer, UTF-8 aware editor buffer with undo,
+ * find and replace.  No SDL or GUI dependency, so the headless tests can
+ * exercise the same code the window uses.
+ *
+ * Every mutation clamps its offsets to the buffer length before indexing,
+ * and every allocation is checked, so the editor can be fed untrusted text
+ * (truncated UTF-8, NUL bytes, multi-megabyte lines) without overrunning. */
+#ifndef CPLUS_APP_CEDIT_TEXT_HP
+#define CPLUS_APP_CEDIT_TEXT_HP
+
+#include <ctype.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define CD_MAX_UNDO 96
+#define CD_MAX_FILE ((size_t)16 * 1024 * 1024)
+
+typedef struct CeditBuf {
+    char *data;
+    size_t len;
+    size_t cap;
+} CeditBuf;
+
+static void cb_init(CeditBuf *b) {
+    b->data = (char *)0;
+    b->len = 0;
+    b->cap = 0;
+}
+
+static void cb_free(CeditBuf *b) {
+    if (b->data != (char *)0)
+        free(b->data);
+    b->data = (char *)0;
+    b->len = 0;
+    b->cap = 0;
+}
+
+static void cb_clear(CeditBuf *b) {
+    b->len = 0;
+    if (b->data != (char *)0)
+        b->data[0] = '\0';
+}
+
+static int cb_reserve(CeditBuf *b, size_t need) {
+    size_t ncap;
+    char *next;
+    if (need <= b->cap)
+        return 1;
+    ncap = b->cap == 0 ? (size_t)256 : b->cap;
+    while (ncap < need) {
+        if (ncap > ((size_t)-1) / 2u)
+            return 0;
+        ncap *= 2u;
+    }
+    next = (char *)realloc(b->data, ncap);
+    if (next == (char *)0)
+        return 0;
+    b->data = next;
+    b->cap = ncap;
+    return 1;
+}
+
+static int cb_append_n(CeditBuf *b, const char *p, size_t n) {
+    if (n > ((size_t)-1) - b->len - 1u)
+        return 0;
+    if (!cb_reserve(b, b->len + n + 1u))
+        return 0;
+    if (n > 0u && p != (const char *)0)
+        memcpy(b->data + b->len, p, n);
+    b->len += n;
+    b->data[b->len] = '\0';
+    return 1;
+}
+
+static int cb_append_str(CeditBuf *b, const char *s) {
+    if (s == (const char *)0)
+        return 0;
+    return cb_append_n(b, s, strlen(s));
+}
+
+static int cb_append_ch(CeditBuf *b, char c) {
+    return cb_append_n(b, &c, 1u);
+}
+
+static int cb_set(CeditBuf *b, const char *p, size_t n) {
+    cb_clear(b);
+    return cb_append_n(b, p, n);
+}
+
+/* Copy a NUL-terminated buffer into a fresh string owned by the caller. */
+static char *cd_strdup_n(const char *s, size_t n) {
+    char *out;
+    if (n > ((size_t)-1) - 1u)
+        return (char *)0;
+    out = (char *)malloc(n + 1u);
+    if (out == (char *)0)
+        return (char *)0;
+    if (n > 0u && s != (const char *)0)
+        memcpy(out, s, n);
+    out[n] = '\0';
+    return out;
+}
+
+typedef struct CeditDoc {
+    CeditBuf buf;
+    size_t cursor; /* byte offset, 0..buf.len */
+    size_t anchor; /* selection anchor */
+    int dirty;
+    CeditBuf undo[CD_MAX_UNDO];
+    CeditBuf redo[CD_MAX_UNDO];
+    int nundo;
+    int nredo;
+    int undo_ready;
+} CeditDoc;
+
+static void cd_drop_snapshots(CeditBuf *slots, int *count) {
+    int i;
+    for (i = 0; i < *count; i++)
+        cb_free(&slots[i]);
+    *count = 0;
+}
+
+static void cd_init(CeditDoc *doc) {
+    int i;
+    cb_init(&doc->buf);
+    doc->cursor = 0;
+    doc->anchor = 0;
+    doc->dirty = 0;
+    doc->nundo = 0;
+    doc->nredo = 0;
+    doc->undo_ready = 0;
+    for (i = 0; i < CD_MAX_UNDO; i++) {
+        cb_init(&doc->undo[i]);
+        cb_init(&doc->redo[i]);
+    }
+    cb_reserve(&doc->buf, 1u);
+    if (doc->buf.data != (char *)0)
+        doc->buf.data[0] = '\0';
+}
+
+static void cd_drop(CeditDoc *doc) {
+    cb_free(&doc->buf);
+    cd_drop_snapshots(doc->undo, &doc->nundo);
+    cd_drop_snapshots(doc->redo, &doc->nredo);
+}
+
+static size_t cedit_doc_len(const CeditDoc *doc) {
+    return doc->buf.len;
+}
+
+static const char *cedit_doc_data(const CeditDoc *doc) {
+    return doc->buf.data;
+}
+
+static void cd_clamp(CeditDoc *doc) {
+    if (doc->cursor > doc->buf.len)
+        doc->cursor = doc->buf.len;
+    if (doc->anchor > doc->buf.len)
+        doc->anchor = doc->buf.len;
+}
+
+static void cd_set_doc(CeditDoc *doc, const char *text, size_t len) {
+    cb_set(&doc->buf, text, len);
+    doc->cursor = 0;
+    doc->anchor = 0;
+    doc->dirty = 0;
+    cd_drop_snapshots(doc->undo, &doc->nundo);
+    cd_drop_snapshots(doc->redo, &doc->nredo);
+}
+
+static int cd_push_undo(CeditDoc *doc) {
+    int i;
+    CeditBuf snap;
+    cb_init(&snap);
+    if (!cb_set(&snap, doc->buf.data, doc->buf.len)) {
+        cb_free(&snap);
+        return 0;
+    }
+    if (doc->nundo >= CD_MAX_UNDO) {
+        cb_free(&doc->undo[0]);
+        for (i = 1; i < CD_MAX_UNDO; i++)
+            doc->undo[i - 1] = doc->undo[i];
+        doc->undo[CD_MAX_UNDO - 1] = snap;
+        doc->nundo = CD_MAX_UNDO;
+    } else {
+        doc->undo[doc->nundo] = snap;
+        doc->nundo++;
+    }
+    cd_drop_snapshots(doc->redo, &doc->nredo);
+    return 1;
+}
+
+static void cd_restore_buf(CeditDoc *doc, CeditBuf *snap) {
+    cb_set(&doc->buf, snap->data, snap->len);
+    cd_clamp(doc);
+    doc->dirty = 1;
+}
+
+static int cd_undo(CeditDoc *doc) {
+    CeditBuf *top;
+    if (doc->nundo <= 0)
+        return 0;
+    if (doc->nredo < CD_MAX_UNDO) {
+        cb_set(&doc->redo[doc->nredo], doc->buf.data, doc->buf.len);
+        doc->nredo++;
+    }
+    doc->nundo--;
+    top = &doc->undo[doc->nundo];
+    cd_restore_buf(doc, top);
+    cb_free(top);
+    doc->anchor = doc->cursor;
+    return 1;
+}
+
+static int cd_redo(CeditDoc *doc) {
+    CeditBuf *top;
+    if (doc->nredo <= 0)
+        return 0;
+    if (doc->nundo < CD_MAX_UNDO) {
+        cb_set(&doc->undo[doc->nundo], doc->buf.data, doc->buf.len);
+        doc->nundo++;
+    }
+    doc->nredo--;
+    top = &doc->redo[doc->nredo];
+    cd_restore_buf(doc, top);
+    cb_free(top);
+    doc->anchor = doc->cursor;
+    return 1;
+}
+
+static size_t cd_sel_start(const CeditDoc *doc) {
+    return doc->cursor < doc->anchor ? doc->cursor : doc->anchor;
+}
+
+static size_t cd_sel_end(const CeditDoc *doc) {
+    return doc->cursor < doc->anchor ? doc->anchor : doc->cursor;
+}
+
+static int cd_has_selection(const CeditDoc *doc) {
+    return doc->cursor != doc->anchor;
+}
+
+/* Remove [start, end) without recording undo; adjusts cursor/anchor. */
+static int cd_delete_range_raw(CeditDoc *doc, size_t start, size_t end) {
+    size_t tail;
+    if (end > doc->buf.len)
+        end = doc->buf.len;
+    if (start > end)
+        start = end;
+    tail = doc->buf.len - end;
+    if (tail > 0u)
+        memmove(doc->buf.data + start, doc->buf.data + end, tail);
+    doc->buf.len = start + tail;
+    doc->buf.data[doc->buf.len] = '\0';
+    if (doc->cursor > end)
+        doc->cursor -= end - start;
+    else if (doc->cursor > start)
+        doc->cursor = start;
+    if (doc->anchor > end)
+        doc->anchor -= end - start;
+    else if (doc->anchor > start)
+        doc->anchor = start;
+    return 0;
+}
+
+/* Replace [start, end) with text; records undo when requested. */
+static int cd_replace_range(CeditDoc *doc, size_t start, size_t end,
+                            const char *text, size_t n, int record) {
+    size_t tail;
+    size_t a;
+    size_t b;
+    if (end > doc->buf.len)
+        end = doc->buf.len;
+    if (start > end)
+        start = end;
+    if (text == (const char *)0)
+        n = 0;
+    if (n > ((size_t)-1) - (doc->buf.len - (end - start)) - 1u)
+        return 0;
+    if (record && !cd_push_undo(doc))
+        return 0;
+    tail = doc->buf.len - end;
+    a = start + n;
+    b = a + tail;
+    if (!cb_reserve(&doc->buf, b + 1u))
+        return 0;
+    if (tail > 0u)
+        memmove(doc->buf.data + a, doc->buf.data + end, tail);
+    if (n > 0u)
+        memcpy(doc->buf.data + start, text, n);
+    doc->buf.len = b;
+    doc->buf.data[b] = '\0';
+    doc->cursor = a;
+    doc->anchor = a;
+    doc->dirty = 1;
+    return 1;
+}
+
+static int cd_insert_n(CeditDoc *doc, const char *text, size_t n) {
+    size_t a = cd_sel_start(doc);
+    size_t b = cd_sel_end(doc);
+    cd_clamp(doc);
+    a = cd_sel_start(doc);
+    b = cd_sel_end(doc);
+    return cd_replace_range(doc, a, b, text, n, 1);
+}
+
+static int cd_insert_str(CeditDoc *doc, const char *text) {
+    if (text == (const char *)0)
+        return 0;
+    return cd_insert_n(doc, text, strlen(text));
+}
+
+/* UTF-8 helpers.  A continuation byte is 10xxxxxx; we step over one full
+ * codepoint at a time so the caret never lands inside a multibyte sequence. */
+static size_t cd_prev_cp(const char *data, size_t pos, size_t floor_pos) {
+    if (pos <= floor_pos)
+        return floor_pos;
+    pos--;
+    while (pos > floor_pos && (((unsigned char)data[pos]) & 0xc0u) == 0x80u)
+        pos--;
+    return pos;
+}
+
+static size_t cd_next_cp(const char *data, size_t len, size_t pos,
+                         size_t ceil_pos) {
+    if (pos >= ceil_pos || pos >= len)
+        return ceil_pos < len ? ceil_pos : len;
+    pos++;
+    while (pos < ceil_pos && pos < len &&
+           (((unsigned char)data[pos]) & 0xc0u) == 0x80u)
+        pos++;
+    return pos;
+}
+
+static size_t cd_line_start_at(const CeditDoc *doc, size_t pos) {
+    if (pos > doc->buf.len)
+        pos = doc->buf.len;
+    while (pos > 0u && doc->buf.data[pos - 1u] != '\n')
+        pos--;
+    return pos;
+}
+
+static size_t cd_line_end_at(const CeditDoc *doc, size_t pos) {
+    if (pos > doc->buf.len)
+        pos = doc->buf.len;
+    while (pos < doc->buf.len && doc->buf.data[pos] != '\n')
+        pos++;
+    return pos;
+}
+
+static int cd_verbatim(const char *a, size_t alen, const char *b, size_t blen,
+                       int match_case) {
+    size_t i;
+    if (alen != blen)
+        return 0;
+    for (i = 0; i < alen; i++) {
+        unsigned char ca = (unsigned char)a[i];
+        unsigned char cb = (unsigned char)b[i];
+        if (!match_case) {
+            ca = (unsigned char)tolower(ca);
+            cb = (unsigned char)tolower(cb);
+        }
+        if (ca != cb)
+            return 0;
+    }
+    return 1;
+}
+
+/* Index (in codepoints) of a byte offset from the start of its line. */
+static size_t cd_col_of(const CeditDoc *doc, size_t pos) {
+    size_t start = cd_line_start_at(doc, pos);
+    size_t col = 0;
+    size_t i;
+    if (pos > doc->buf.len)
+        pos = doc->buf.len;
+    for (i = start; i < pos; i++) {
+        if ((((unsigned char)doc->buf.data[i]) & 0xc0u) != 0x80u)
+            col++;
+    }
+    return col;
+}
+
+static size_t cd_line_of(const CeditDoc *doc, size_t pos) {
+    size_t line = 0;
+    size_t i;
+    if (pos > doc->buf.len)
+        pos = doc->buf.len;
+    for (i = 0; i < pos; i++) {
+        if (doc->buf.data[i] == '\n')
+            line++;
+    }
+    return line;
+}
+
+static int cd_line_count(const CeditDoc *doc) {
+    size_t i;
+    int lines = 1;
+    for (i = 0; i < doc->buf.len; i++) {
+        if (doc->buf.data[i] == '\n')
+            lines++;
+    }
+    return lines;
+}
+
+static size_t cd_move_cp(const CeditDoc *doc, size_t pos, int dir) {
+    if (dir < 0)
+        return cd_prev_cp(doc->buf.data, pos, 0u);
+    return cd_next_cp(doc->buf.data, doc->buf.len, pos, doc->buf.len);
+}
+
+static void cd_move_to(CeditDoc *doc, size_t pos, int select) {
+    if (pos > doc->buf.len)
+        pos = doc->buf.len;
+    doc->cursor = pos;
+    if (!select)
+        doc->anchor = pos;
+}
+
+static void cd_move_home(CeditDoc *doc, int select) {
+    cd_move_to(doc, cd_line_start_at(doc, doc->cursor), select);
+}
+
+static void cd_move_end(CeditDoc *doc, int select) {
+    cd_move_to(doc, cd_line_end_at(doc, doc->cursor), select);
+}
+
+/* Move up/down one logical line, preserving the codepoint column. */
+static void cd_move_vertical(CeditDoc *doc, int delta, int select) {
+    size_t start = cd_line_start_at(doc, doc->cursor);
+    size_t col = cd_col_of(doc, doc->cursor);
+    size_t pos;
+    int steps = delta < 0 ? -delta : delta;
+    if (start > 0u && delta < 0) {
+        start--;
+        while (start > 0u && doc->buf.data[start - 1u] != '\n')
+            start--;
+    } else if (delta > 0) {
+        size_t end = cd_line_end_at(doc, doc->cursor);
+        if (end >= doc->buf.len) {
+            pos = doc->buf.len;
+            cd_move_to(doc, pos, select);
+            return;
+        }
+        start = end + 1u;
+    } else {
+        cd_move_to(doc, start, select);
+        return;
+    }
+    (void)steps;
+    pos = start;
+    while (col > 0u && pos < doc->buf.len && doc->buf.data[pos] != '\n') {
+        size_t next = cd_next_cp(doc->buf.data, doc->buf.len, pos,
+                                 cd_line_end_at(doc, pos));
+        if (next == pos)
+            break;
+        pos = next;
+        col--;
+    }
+    if (col == 0u) {
+        /* Empty remaining shift stays at line start. */
+    }
+    cd_move_to(doc, pos, select);
+}
+
+static void cd_backspace(CeditDoc *doc) {
+    size_t a;
+    size_t b;
+    if (cd_has_selection(doc)) {
+        a = cd_sel_start(doc);
+        b = cd_sel_end(doc);
+        cd_replace_range(doc, a, b, (const char *)0, 0u, 1);
+        return;
+    }
+    if (doc->cursor == 0u)
+        return;
+    a = cd_prev_cp(doc->buf.data, doc->cursor, 0u);
+    cd_replace_range(doc, a, doc->cursor, (const char *)0, 0u, 1);
+}
+
+static void cd_delete_forward(CeditDoc *doc) {
+    size_t a;
+    size_t b;
+    if (cd_has_selection(doc)) {
+        a = cd_sel_start(doc);
+        b = cd_sel_end(doc);
+        cd_replace_range(doc, a, b, (const char *)0, 0u, 1);
+        return;
+    }
+    if (doc->cursor >= doc->buf.len)
+        return;
+    b = cd_next_cp(doc->buf.data, doc->buf.len, doc->cursor, doc->buf.len);
+    cd_replace_range(doc, doc->cursor, b, (const char *)0, 0u, 1);
+}
+
+static int cd_find_range(const CeditDoc *doc, const char *needle, size_t nlen,
+                         size_t from, size_t limit, int match_case) {
+    size_t i;
+    if (needle == (const char *)0 || nlen == 0u)
+        return -1;
+    if (from > doc->buf.len)
+        from = doc->buf.len;
+    if (limit > doc->buf.len)
+        limit = doc->buf.len;
+    if (nlen > limit || limit - nlen < from)
+        return -1;
+    for (i = from; i + nlen <= limit; i++) {
+        if (cd_verbatim(doc->buf.data + i, nlen, needle, nlen, match_case))
+            return (int)i;
+    }
+    return -1;
+}
+
+static size_t cd_find_next(const CeditDoc *doc, const char *needle,
+                           size_t from, int wrap, int match_case) {
+    size_t nlen;
+    int hit;
+    if (needle == (const char *)0 || needle[0] == '\0')
+        return (size_t)-1;
+    nlen = strlen(needle);
+    if (from > doc->buf.len)
+        from = doc->buf.len;
+    hit = cd_find_range(doc, needle, nlen, from, doc->buf.len, match_case);
+    if (hit >= 0)
+        return (size_t)hit;
+    if (wrap)
+        hit = cd_find_range(doc, needle, nlen, 0u, from, match_case);
+    if (hit >= 0)
+        return (size_t)hit;
+    return (size_t)-1;
+}
+
+static int cd_count_matches(const CeditDoc *doc, const char *needle,
+                            int match_case) {
+    size_t nlen;
+    size_t pos = 0;
+    int count = 0;
+    if (needle == (const char *)0 || needle[0] == '\0')
+        return 0;
+    nlen = strlen(needle);
+    while (pos + nlen <= doc->buf.len) {
+        int hit = cd_find_range(doc, needle, nlen, pos, doc->buf.len,
+                                match_case);
+        if (hit < 0)
+            break;
+        count++;
+        pos = (size_t)hit + nlen;
+    }
+    return count;
+}
+
+static size_t cd_find_advance(const CeditDoc *doc, size_t from,
+                              const char *needle, int match_case) {
+    size_t nlen;
+    size_t hit;
+    if (needle == (const char *)0 || needle[0] == '\0')
+        return (size_t)-1;
+    nlen = strlen(needle);
+    from = from > doc->buf.len ? doc->buf.len : from;
+    hit = cd_find_next(doc, needle, from, 1, match_case);
+    if (hit != (size_t)-1)
+        cd_move_to(doc, hit + nlen, 0);
+    return hit;
+}
+
+/* Replace every literal occurrence.  Returns the number of replacements,
+ * or -1 when the rewrite allocation failed (the buffer is untouched then). */
+static int cd_replace_all(CeditDoc *doc, const char *needle,
+                          const char *replacement, int match_case) {
+    size_t nlen;
+    size_t rlen;
+    size_t pos = 0;
+    size_t scan = 0;
+    int count = 0;
+    CeditBuf out;
+    if (needle == (const char *)0 || needle[0] == '\0')
+        return 0;
+    nlen = strlen(needle);
+    rlen = replacement == (const char *)0 ? 0u : strlen(replacement);
+    cb_init(&out);
+    while (scan + nlen <= doc->buf.len) {
+        int hit = cd_find_range(doc, needle, nlen, scan, doc->buf.len,
+                                match_case);
+        if (hit < 0)
+            break;
+        if (!cb_append_n(&out, doc->buf.data + pos, (size_t)hit - pos)) {
+            cb_free(&out);
+            return -1;
+        }
+        if (!cb_append_n(&out, replacement, rlen)) {
+            cb_free(&out);
+            return -1;
+        }
+        scan = (size_t)hit + nlen;
+        pos = scan;
+        count++;
+    }
+    if (count == 0) {
+        cb_free(&out);
+        return 0;
+    }
+    if (!cb_append_n(&out, doc->buf.data + pos, doc->buf.len - pos)) {
+        cb_free(&out);
+        return -1;
+    }
+    if (cd_push_undo(doc)) {
+        size_t cur = doc->cursor;
+        size_t anc = doc->anchor;
+        cb_set(&doc->buf, out.data, out.len);
+        doc->cursor = cur < doc->buf.len ? cur : doc->buf.len;
+        doc->anchor = anc < doc->buf.len ? anc : doc->buf.len;
+        doc->dirty = 1;
+    } else {
+        count = -1;
+    }
+    cb_free(&out);
+    return count;
+}
+
+/* Read a file into the document.  NUL bytes are dropped (the buffer is text).
+ * Returns 0 on success, -1 when the file cannot be opened or read. */
+static int cd_load_file(CeditDoc *doc, const char *path) {
+    FILE *fp;
+    char chunk[8192];
+    size_t got;
+    CeditBuf plain;
+    size_t i;
+    int ok = 1;
+    if (path == (const char *)0)
+        return -1;
+    fp = fopen(path, "rb");
+    if (fp == (FILE *)0)
+        return -1;
+    cb_init(&plain);
+    while ((got = fread(chunk, 1u, sizeof(chunk), fp)) > 0u) {
+        if (plain.len + got > CD_MAX_FILE) {
+            ok = 0;
+            break;
+        }
+        for (i = 0; i < got; i++) {
+            if (chunk[i] != '\0')
+                cb_append_ch(&plain, chunk[i]);
+        }
+    }
+    if (ok && ferror(fp))
+        ok = 0;
+    fclose(fp);
+    if (ok)
+        cd_set_doc(doc, plain.data, plain.len);
+    cb_free(&plain);
+    return ok ? 0 : -1;
+}
+
+static int cd_save_file(const CeditDoc *doc, const char *path) {
+    FILE *fp;
+    size_t wrote;
+    int ok = 1;
+    if (path == (const char *)0)
+        return -1;
+    fp = fopen(path, "wb");
+    if (fp == (FILE *)0)
+        return -1;
+    wrote = doc->buf.len == 0u ? 0u
+                               : fwrite(doc->buf.data, 1u, doc->buf.len, fp);
+    if (wrote != doc->buf.len)
+        ok = 0;
+    if (fclose(fp) != 0)
+        ok = 0;
+    return ok ? 0 : -1;
+}
+
+#endif

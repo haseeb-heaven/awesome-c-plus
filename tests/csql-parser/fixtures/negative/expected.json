@@ -1,0 +1,206 @@
+{
+  "between_no_and.sql": {
+    "line": 1,
+    "col": 35,
+    "message": "unexpected `2' (expected `AND')",
+    "sqlite_rejects": true
+  },
+  "case_no_end.sql": {
+    "line": 1,
+    "col": 26,
+    "message": "unexpected `;' (expected `END')",
+    "sqlite_rejects": true
+  },
+  "case_without_when.sql": {
+    "line": 1,
+    "col": 13,
+    "message": "unexpected `END' (expected an expression)",
+    "sqlite_rejects": true
+  },
+  "create_empty_cols.sql": {
+    "line": 1,
+    "col": 17,
+    "message": "CREATE TABLE needs at least one column",
+    "sqlite_rejects": true
+  },
+  "create_no_name.sql": {
+    "line": 1,
+    "col": 13,
+    "message": "unexpected `;' (expected a table name)",
+    "sqlite_rejects": true
+  },
+  "create_unclosed.sql": {
+    "line": 1,
+    "col": 27,
+    "message": "unexpected `;' (expected `)')",
+    "sqlite_rejects": true
+  },
+  "cte_no_name.sql": {
+    "line": 1,
+    "col": 17,
+    "message": "unexpected `1' (expected `)')",
+    "sqlite_rejects": true
+  },
+  "cte_no_parens.sql": {
+    "line": 1,
+    "col": 11,
+    "message": "unexpected `SELECT' (expected `(')",
+    "sqlite_rejects": true
+  },
+  "dangling_and.sql": {
+    "line": 1,
+    "col": 32,
+    "message": "unexpected `;' (expected an expression)",
+    "sqlite_rejects": true
+  },
+  "dangling_operator.sql": {
+    "line": 1,
+    "col": 11,
+    "message": "unexpected `;' (expected an expression)",
+    "sqlite_rejects": true
+  },
+  "dangling_union.sql": {
+    "line": 1,
+    "col": 15,
+    "message": "unexpected `;' (expected SELECT, VALUES or `(')",
+    "sqlite_rejects": true
+  },
+  "delete_no_from.sql": {
+    "line": 1,
+    "col": 8,
+    "message": "unexpected `t' (expected `FROM')",
+    "sqlite_rejects": true
+  },
+  "double_from.sql": {
+    "line": 1,
+    "col": 17,
+    "message": "unexpected `FROM' (expected `;' or end of input)",
+    "sqlite_rejects": true
+  },
+  "drop_no_object.sql": {
+    "line": 1,
+    "col": 11,
+    "message": "unexpected `;' (expected a table name)",
+    "sqlite_rejects": true
+  },
+  "empty_select.sql": {
+    "line": 1,
+    "col": 8,
+    "message": "unexpected `FROM' (expected an expression)",
+    "sqlite_rejects": true
+  },
+  "group_without_by.sql": {
+    "line": 1,
+    "col": 23,
+    "message": "unexpected `a' (expected `BY')",
+    "sqlite_rejects": true
+  },
+  "in_unclosed.sql": {
+    "line": 1,
+    "col": 33,
+    "message": "unexpected `;' (expected `)')",
+    "sqlite_rejects": true
+  },
+  "insert_no_table.sql": {
+    "line": 1,
+    "col": 12,
+    "message": "unexpected `;' (expected a table name)",
+    "sqlite_rejects": true
+  },
+  "insert_values_empty.sql": {
+    "line": 1,
+    "col": 21,
+    "message": "unexpected `;' (expected `(')",
+    "sqlite_rejects": true
+  },
+  "join_on_missing_expr.sql": {
+    "line": 1,
+    "col": 31,
+    "message": "unexpected `;' (expected an expression)",
+    "sqlite_rejects": true
+  },
+  "join_without_on.sql": {
+    "line": 1,
+    "col": 23,
+    "message": "unexpected `;' (expected ON or USING)",
+    "sqlite_rejects": true
+  },
+  "like_no_pattern.sql": {
+    "line": 1,
+    "col": 29,
+    "message": "unexpected `;' (expected an expression)",
+    "sqlite_rejects": true
+  },
+  "limit_no_value.sql": {
+    "line": 1,
+    "col": 22,
+    "message": "unexpected `;' (expected an expression)",
+    "sqlite_rejects": true
+  },
+  "missing_table.sql": {
+    "line": 1,
+    "col": 14,
+    "message": "unexpected `;' (expected a table name)",
+    "sqlite_rejects": true
+  },
+  "missing_where_expr.sql": {
+    "line": 1,
+    "col": 22,
+    "message": "unexpected `;' (expected an expression)",
+    "sqlite_rejects": true
+  },
+  "on_conflict_bad.sql": {
+    "line": 1,
+    "col": 46,
+    "message": "unexpected `SOMETHING' (expected `UPDATE')",
+    "sqlite_rejects": true
+  },
+  "order_without_by.sql": {
+    "line": 1,
+    "col": 23,
+    "message": "unexpected `a' (expected `BY')",
+    "sqlite_rejects": true
+  },
+  "trailing_garbage.sql": {
+    "line": 1,
+    "col": 11,
+    "message": "unexpected `nonsense' (expected a SQL statement)",
+    "sqlite_rejects": true
+  },
+  "unclosed_paren.sql": {
+    "line": 1,
+    "col": 14,
+    "message": "unexpected `;' (expected `)')",
+    "sqlite_rejects": true
+  },
+  "unterminated_comment.sql": {
+    "line": 1,
+    "col": 10,
+    "message": "unterminated block comment",
+    "sqlite_rejects": false
+  },
+  "unterminated_ident.sql": {
+    "line": 1,
+    "col": 8,
+    "message": "unterminated quoted identifier",
+    "sqlite_rejects": true
+  },
+  "unterminated_string.sql": {
+    "line": 1,
+    "col": 8,
+    "message": "unterminated string literal",
+    "sqlite_rejects": true
+  },
+  "update_no_set.sql": {
+    "line": 1,
+    "col": 13,
+    "message": "unexpected `;' (expected an identifier)",
+    "sqlite_rejects": true
+  },
+  "update_set_no_eq.sql": {
+    "line": 1,
+    "col": 15,
+    "message": "unexpected `;' (expected `=')",
+    "sqlite_rejects": true
+  }
+}

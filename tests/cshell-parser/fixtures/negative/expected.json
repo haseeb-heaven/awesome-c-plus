@@ -1,0 +1,146 @@
+{
+  "bad_arith.sh": {
+    "line": 1,
+    "col": 13,
+    "message": "unexpected token `*' in arithmetic expression",
+    "dash_rejects": false
+  },
+  "bad_for_name.sh": {
+    "line": 1,
+    "col": 5,
+    "message": "unexpected `1x' (expected a variable name after `for')",
+    "dash_rejects": true
+  },
+  "bad_substitution.sh": {
+    "line": 1,
+    "col": 6,
+    "message": "bad substitution: empty ${}",
+    "dash_rejects": false
+  },
+  "case_no_in.sh": {
+    "line": 2,
+    "col": 1,
+    "message": "unexpected `a' (expected `in')",
+    "dash_rejects": true
+  },
+  "dangling_and.sh": {
+    "line": 2,
+    "col": 1,
+    "message": "unexpected end of input (expected a command after `&&'/`||')",
+    "dash_rejects": true
+  },
+  "dangling_pipe.sh": {
+    "line": 2,
+    "col": 1,
+    "message": "unexpected end of input (expected a command after `|')",
+    "dash_rejects": true
+  },
+  "empty_subshell.sh": {
+    "line": 1,
+    "col": 1,
+    "message": "empty subshell `()'",
+    "dash_rejects": true
+  },
+  "func_no_body.sh": {
+    "line": 2,
+    "col": 1,
+    "message": "unexpected end of input (expected a compound command as the function body)",
+    "dash_rejects": true
+  },
+  "missing_do.sh": {
+    "line": 2,
+    "col": 1,
+    "message": "unexpected `echo' (expected `do')",
+    "dash_rejects": true
+  },
+  "missing_done.sh": {
+    "line": 3,
+    "col": 1,
+    "message": "unexpected end of input (expected `done')",
+    "dash_rejects": true
+  },
+  "missing_esac.sh": {
+    "line": 3,
+    "col": 1,
+    "message": "unexpected end of input (expected `esac')",
+    "dash_rejects": true
+  },
+  "missing_fi.sh": {
+    "line": 3,
+    "col": 1,
+    "message": "unexpected end of input (expected `fi')",
+    "dash_rejects": true
+  },
+  "missing_then.sh": {
+    "line": 3,
+    "col": 1,
+    "message": "unexpected `fi'",
+    "dash_rejects": true
+  },
+  "nested_error.sh": {
+    "line": 3,
+    "col": 10,
+    "message": "unterminated double-quoted string",
+    "dash_rejects": true
+  },
+  "redirect_no_target.sh": {
+    "line": 1,
+    "col": 10,
+    "message": "unexpected newline (expected a redirection target)",
+    "dash_rejects": true
+  },
+  "reserved_word.sh": {
+    "line": 1,
+    "col": 1,
+    "message": "unexpected `then'",
+    "dash_rejects": true
+  },
+  "single_amp_amp.sh": {
+    "line": 1,
+    "col": 5,
+    "message": "unexpected `&' (expected a command)",
+    "dash_rejects": true
+  },
+  "stray_rparen.sh": {
+    "line": 1,
+    "col": 9,
+    "message": "unexpected `)' (expected a command separator or end of input)",
+    "dash_rejects": true
+  },
+  "unterminated_arith.sh": {
+    "line": 1,
+    "col": 6,
+    "message": "unterminated arithmetic expansion",
+    "dash_rejects": true
+  },
+  "unterminated_cmdsub.sh": {
+    "line": 1,
+    "col": 6,
+    "message": "unterminated command substitution",
+    "dash_rejects": true
+  },
+  "unterminated_heredoc.sh": {
+    "line": 1,
+    "col": 7,
+    "message": "unterminated here-document (wanted `EOF')",
+    "dash_rejects": false
+  },
+  "unterminated_param.sh": {
+    "line": 1,
+    "col": 6,
+    "message": "unterminated parameter expansion (missing `}')",
+    "dash_rejects": true
+  },
+  "unterminated_quote.sh": {
+    "line": 1,
+    "col": 6,
+    "message": "unterminated double-quoted string",
+    "dash_rejects": true
+  },
+  "unterminated_squote.sh": {
+    "line": 1,
+    "col": 6,
+    "message": "unterminated single-quoted string",
+    "dash_rejects": true
+  }
+}

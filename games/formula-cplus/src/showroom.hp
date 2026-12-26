@@ -1,0 +1,180 @@
+/* showroom.hp — the garage: a closed set built around the parked car, lit by
+ * a honeycomb of light tubes, with the crew at work.  Everything is code: no
+ * model or image files.  Ported from the original src/showroom.blood +
+ * src/crew.blood (robzilla1738/Formula-Blood, MIT). */
+#ifndef SHOWROOM_H
+#define SHOWROOM_H
+
+#include "world.hp"
+
+#define SHOW_X0 (-10.5f)
+#define SHOW_X1 10.0f
+#define SHOW_Z 9.5f
+#define SHOW_H 5.0f
+
+static Theme showroom_theme(void) {
+    Theme th;
+    memset(&th, 0, sizeof(th));
+    th.ground = rgb(30, 32, 38);
+    th.ground2 = rgb(34, 36, 42);
+    th.fog = rgb(8, 9, 13);
+    th.sky_top = rgb(6, 7, 10);
+    th.sky_mid = rgb(8, 9, 13);
+    th.sky_hor = rgb(10, 11, 16);
+    th.fog_start = 2000.0f;
+    th.fog_end = 4000.0f;
+    th.sun = vnorm(v3(0.25f, 0.92f, 0.30f));
+    return th;
+}
+
+/* A straight light tube between two points at a given height. */
+static void show_tube(TriMesh *m, float x0, float x1, float y, float z, uint32_t col) {
+    mesh_box_axes(m, v3((x0 + x1) * 0.5f, y, z), v3(1.0f, 0.0f, 0.0f), v3(0.0f, 1.0f, 0.0f), v3(0.0f, 0.0f, 1.0f),
+                  fabsf(x1 - x0) * 0.5f, 0.035f, 0.075f, col, 0, NULL, 1.0f);
+}
+
+/* A standing crew member: legs, boots, race suit, shoulders, gloves, helmet. */
+static void show_crew(TriMesh *m, float x, float z, float yaw, uint32_t suit, uint32_t trim, const Theme *th) {
+    V3 l = v3(cosf(yaw), 0.0f, -sinf(yaw));
+    V3 f = v3(sinf(yaw), 0.0f, cosf(yaw));
+    V3 up = v3(0.0f, 1.0f, 0.0f);
+    uint32_t dark = rgb(22, 24, 30);
+    uint32_t boot = rgb(16, 17, 21);
+    uint32_t glove = rgb(230, 230, 232);
+    V3 base = v3(x, 0.0f, z);
+    /* boots and legs */
+    for (int s = -1; s <= 1; s += 2) {
+        V3 lace = vadd(base, vscale(l, 0.115f * (float)s));
+        mesh_box_axes(m, vadd(lace, v3(0.0f, 0.045f, 0.0f)), l, up, f, 0.075f, 0.045f, 0.15f, boot, 1, th, 0.75f);
+        mesh_box_axes(m, vadd(lace, v3(0.0f, 0.45f, 0.0f)), l, up, f, 0.078f, 0.40f, 0.085f, dark, 1, th, 0.72f);
+        mesh_box_axes(m, vadd(lace, vadd(v3(0.0f, 0.62f, 0.0f), vscale(f, 0.0f))), l, up, f, 0.052f, 0.18f, 0.03f, trim, 1, th, 0.80f);
+    }
+    /* hips and torso */
+    mesh_box_axes(m, vadd(base, v3(0.0f, 0.93f, 0.0f)), l, up, f, 0.185f, 0.075f, 0.105f, suit, 1, th, 0.76f);
+    mesh_box_axes(m, vadd(base, v3(0.0f, 1.28f, 0.0f)), l, up, f, 0.195f, 0.29f, 0.105f, suit, 1, th, 0.78f);
+    /* chest trim and shoulder band */
+    mesh_box_axes(m, vadd(base, vadd(v3(0.0f, 1.34f, 0.0f), vscale(f, 0.108f))), l, up, f, 0.075f, 0.20f, 0.006f, trim, 1, th, 0.86f);
+    mesh_box_axes(m, vadd(base, v3(0.0f, 1.56f, 0.0f)), l, up, f, 0.225f, 0.028f, 0.115f, trim, 1, th, 0.82f);
+    /* arms, hanging slightly out */
+    for (int s = -1; s <= 1; s += 2) {
+        V3 sh = vadd(base, vadd(vscale(l, 0.275f * (float)s), v3(0.0f, 1.50f, 0.0f)));
+        mesh_box_axes(m, sh, l, up, f, 0.055f, 0.16f, 0.072f, suit, 1, th, 0.78f);
+        V3 el = vadd(sh, vadd(vscale(l, 0.045f * (float)s), v3(0.0f, -0.30f, 0.02f)));
+        mesh_box_axes(m, el, l, up, f, 0.046f, 0.16f, 0.060f, trim, 1, th, 0.80f);
+        V3 hd = vadd(el, v3(0.0f, -0.185f, 0.02f));
+        mesh_box_axes(m, hd, l, up, f, 0.048f, 0.055f, 0.055f, glove, 1, th, 0.88f);
+    }
+    /* neck and helmet */
+    mesh_box_axes(m, vadd(base, v3(0.0f, 1.63f, 0.0f)), l, up, f, 0.055f, 0.05f, 0.055f, dark, 1, th, 0.72f);
+    V3 hd = vadd(base, v3(0.0f, 1.79f, 0.0f));
+    mesh_blob(m, hd.x, hd.y, hd.z, 0.155f, 0.165f, 0.165f, suit, 0, th, 0.0f, 0.4f);
+    mesh_blob(m, hd.x, hd.y + 0.045f, hd.z, 0.160f, 0.070f, 0.170f, trim, 0, th, 0.0f, 0.4f);
+    /* visor */
+    mesh_box_axes(m, vadd(hd, vscale(f, 0.128f)), l, up, f, 0.105f, 0.045f, 0.035f, rgb(14, 16, 22), 0, th, 1.0f);
+}
+
+/* A stack of slick tyres. */
+static void show_tyres(TriMesh *m, float x, float z, int count, int stripes) {
+    for (int i = 0; i < count; i++) {
+        float y = 0.16f + (float)i * 0.31f;
+        uint32_t c = (stripes && i == count - 1) ? rgb(200, 40, 34) : rgb(20, 21, 25);
+        mesh_box_axes(m, v3(x, y, z), v3(1.0f, 0.0f, 0.0f), v3(0.0f, 1.0f, 0.0f), v3(0.0f, 0.0f, 1.0f),
+                      0.33f, 0.15f, 0.33f, c, 0, NULL, 1.0f);
+    }
+}
+
+/* Builds the whole set into `m`, with the team's car parked at the origin
+ * facing +z and the crew standing beside it. */
+static void showroom_build(TriMesh *m, Game *g, const Theme *th) {
+    uint32_t ink = team_color(g->team);
+    uint32_t ink2 = mixc(ink, rgb(255, 255, 255), 0.70f);
+    uint32_t floor_c = rgb(44, 46, 52);
+    uint32_t floor_c2 = rgb(38, 40, 46);
+    uint32_t wall_c = rgb(34, 36, 43);
+    uint32_t wall_c2 = rgb(27, 29, 35);
+    uint32_t ceil_c = rgb(12, 13, 17);
+    uint32_t tube_c = rgb(238, 240, 246);
+    uint32_t led_c = rgb(226, 42, 30);
+    V3 up = v3(0.0f, 1.0f, 0.0f);
+    V3 ax = v3(1.0f, 0.0f, 0.0f);
+    V3 az = v3(0.0f, 0.0f, 1.0f);
+    /* floor: dark polished concrete with a lighter apron under the car */
+    mesh_shade_quad(m, v3(SHOW_X0, 0.0f, SHOW_Z), v3(SHOW_X1, 0.0f, SHOW_Z), v3(SHOW_X1, 0.0f, -SHOW_Z), v3(SHOW_X0, 0.0f, -SHOW_Z), floor_c, 0, th, 1.0f);
+    mesh_shade_quad(m, v3(-4.6f, 0.004f, 4.4f), v3(4.6f, 0.004f, 4.4f), v3(4.6f, 0.004f, -4.4f), v3(-4.6f, 0.004f, -4.4f), floor_c2, 0, th, 1.0f);
+    /* recessed red guide lines */
+    for (int s = -1; s <= 1; s += 2) {
+        float xx = 2.55f * (float)s;
+        mesh_shade_quad(m, v3(xx - 0.035f, 0.008f, 4.6f), v3(xx + 0.035f, 0.008f, 4.6f), v3(xx + 0.035f, 0.008f, -4.6f), v3(xx - 0.035f, 0.008f, -4.6f), led_c, 0, th, 1.0f);
+    }
+    /* ceiling */
+    mesh_shade_quad(m, v3(SHOW_X0, SHOW_H, SHOW_Z), v3(SHOW_X1, SHOW_H, SHOW_Z), v3(SHOW_X1, SHOW_H, -SHOW_Z), v3(SHOW_X0, SHOW_H, -SHOW_Z), ceil_c, 0, th, 1.0f);
+    /* back wall: concrete panels with shadow gaps, and a red light band */
+    for (int k = 0; k < 16; k++) {
+        float x0 = SHOW_X0 + (float)k * (SHOW_X1 - SHOW_X0) / 16.0f + 0.05f;
+        float x1 = SHOW_X0 + (float)(k + 1) * (SHOW_X1 - SHOW_X0) / 16.0f - 0.05f;
+        uint32_t c = (k % 2 == 0) ? wall_c : wall_c2;
+        mesh_shade_quad(m, v3(x0, 0.0f, -SHOW_Z), v3(x1, 0.0f, -SHOW_Z), v3(x1, SHOW_H, -SHOW_Z), v3(x0, SHOW_H, -SHOW_Z), c, 0, th, 1.0f);
+    }
+    mesh_box_axes(m, v3(0.0f, 2.72f, -SHOW_Z + 0.06f), ax, up, az, 9.6f, 0.045f, 0.03f, led_c, 0, th, 1.0f);
+    mesh_box_axes(m, v3(0.0f, 0.12f, -SHOW_Z + 0.06f), ax, up, az, 9.6f, 0.09f, 0.03f, rgb(20, 21, 26), 0, th, 1.0f);
+    /* side walls */
+    for (int k = 0; k < 8; k++) {
+        float z0 = -SHOW_Z + (float)k * (2.0f * SHOW_Z) / 8.0f + 0.05f;
+        float z1 = -SHOW_Z + (float)(k + 1) * (2.0f * SHOW_Z) / 8.0f - 0.05f;
+        uint32_t c = (k % 2 == 0) ? wall_c : wall_c2;
+        mesh_shade_quad(m, v3(SHOW_X0, 0.0f, z1), v3(SHOW_X0, 0.0f, z0), v3(SHOW_X0, SHOW_H, z0), v3(SHOW_X0, SHOW_H, z1), c, 0, th, 1.0f);
+        mesh_shade_quad(m, v3(SHOW_X1, 0.0f, z0), v3(SHOW_X1, 0.0f, z1), v3(SHOW_X1, SHOW_H, z1), v3(SHOW_X1, SHOW_H, z0), c, 0, th, 1.0f);
+    }
+    /* light tubes: four rows across the ceiling, with a red accent row */
+    for (int r = 0; r < 4; r++) {
+        float z = -7.0f + (float)r * 4.3f;
+        show_tube(m, -9.0f, 9.0f, SHOW_H - 0.42f, z, tube_c);
+        for (int q = 0; q < 9; q++) {
+            float x = -8.0f + (float)q * 2.0f;
+            mesh_box_axes(m, v3(x, SHOW_H - 0.44f, z), ax, up, az, 0.035f, 0.05f, 0.28f, tube_c, 0, th, 1.0f);
+        }
+    }
+    mesh_box_axes(m, v3(0.0f, SHOW_H - 0.20f, -5.6f), ax, up, az, 9.0f, 0.04f, 0.10f, led_c, 0, th, 1.0f);
+    mesh_box_axes(m, v3(0.0f, SHOW_H - 0.20f, 3.6f), ax, up, az, 9.0f, 0.04f, 0.10f, led_c, 0, th, 1.0f);
+    /* service rail and ducts */
+    for (int r = 0; r < 2; r++) {
+        mesh_box_axes(m, v3(0.0f, SHOW_H - 0.75f, -3.5f + (float)r * 7.0f), ax, up, az, 9.4f, 0.16f, 0.16f, rgb(20, 22, 27), 0, th, 1.0f);
+    }
+    /* work bench and tool cabinets along the back wall */
+    mesh_box_axes(m, v3(-4.4f, 0.85f, -SHOW_Z + 0.85f), ax, up, az, 2.6f, 0.85f, 0.55f, rgb(30, 32, 40), 1, th, 0.72f);
+    mesh_box_axes(m, v3(-4.4f, 1.73f, -SHOW_Z + 0.85f), ax, up, az, 2.65f, 0.04f, 0.60f, rgb(70, 72, 80), 1, th, 0.80f);
+    for (int k = 0; k < 5; k++) {
+        mesh_box_axes(m, v3(-6.4f + (float)k * 1.0f, 1.10f, -SHOW_Z + 1.42f), ax, up, az, 0.40f, 0.30f, 0.02f, rgb(46, 49, 58), 1, th, 0.82f);
+        mesh_box_axes(m, v3(-6.4f + (float)k * 1.0f, 1.28f, -SHOW_Z + 1.44f), ax, up, az, 0.16f, 0.02f, 0.012f, ink2, 0, th, 1.0f);
+    }
+    mesh_box_axes(m, v3(4.6f, 1.05f, -SHOW_Z + 0.75f), ax, up, az, 2.2f, 1.05f, 0.62f, rgb(28, 30, 37), 1, th, 0.72f);
+    for (int k = 0; k < 4; k++) {
+        mesh_box_axes(m, v3(4.6f, 0.28f + (float)k * 0.50f, -SHOW_Z + 1.38f), ax, up, az, 2.0f, 0.02f, 0.02f, rgb(52, 55, 64), 0, th, 1.0f);
+    }
+    mesh_box_axes(m, v3(9.4f, 1.85f, -4.0f), az, up, ax, 1.4f, 1.85f, 0.45f, ink, 1, th, 0.70f);
+    mesh_box_axes(m, v3(9.4f, 1.85f, -4.0f), az, up, ax, 0.55f, 0.50f, 0.47f, rgb(18, 19, 24), 0, th, 1.0f);
+    /* stacked slicks, with a couple of red-striped softs on top */
+    for (int r = 0; r < 3; r++) {
+        for (int q = 0; q < 2; q++) {
+            show_tyres(m, -8.4f + (float)q * 0.85f, -6.6f + (float)r * 0.85f, 3 + ((r + q) % 2), (r == 0 && q == 1) || (r == 2 && q == 0));
+        }
+    }
+    /* a second set on the right, near the pit wall */
+    show_tyres(m, 7.6f, -6.0f, 4, 1);
+    show_tyres(m, 8.5f, -6.0f, 4, 0);
+    show_tyres(m, 8.05f, -5.0f, 3, 1);
+
+    /* the crew: one at the cockpit, one further back by the bench */
+    show_crew(m, 2.45f, -1.15f, -0.55f, ink, rgb(240, 240, 240), th);
+    show_crew(m, -2.9f, -2.6f, -0.9f, rgb(40, 42, 50), rgb(230, 230, 232), th);
+
+    /* the car */
+    Machine pool = machine_new();
+    pool.p = v3(0.0f, 0.0f, 0.0f);
+    pool.yaw = 0.0f;
+    pool.up = v3(0.0f, 1.0f, 0.0f);
+    pool.compound = C_SOFT;
+    car_build(m, &pool, g->team * 2, th, g->t);
+}
+
+#endif
