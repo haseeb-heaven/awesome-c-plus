@@ -1,0 +1,461 @@
+/* fleam_dap.hp — the Debug Adapter Protocol client (lldb-dap / gdb).
+ *
+ * Fleam builds the program with symbols, starts `lldb-dap`, and speaks
+ * Content-Length framed JSON to it: breakpoints, continue / pause, next /
+ * step in / step out, the call stack, the variables of the selected
+ * frame, and expression evaluation.
+ */
+#ifndef FLEAM_DAP_HP
+#define FLEAM_DAP_HP
+
+#include "fleam_core.hp"
+#include "fleam_json.hp"
+#include "fleam_proc.hp"
+
+typedef struct DapFrame {
+    int id;
+    int line;
+    char name[96];
+    char file[FLEAM_PATH];
+} DapFrame;
+
+typedef struct DapVar {
+    char name[64];
+    char value[160];
+    char type[48];
+    int depth;
+    int ref;
+} DapVar;
+
+#define DAP_FRAMES 32
+#define DAP_VARS 96
+#define DAP_REQS 96
+
+typedef struct DapClient {
+    Proc proc;
+    int state; /* 0 off, 1 starting, 2 configuring, 3 running, 4 stopped, 5 ended, 6 failed */
+    int seq;
+    int req_seq[DAP_REQS];
+    char req_cmd[DAP_REQS][24];
+    int nreqs;
+    int init_seq;
+    int launch_seq;
+    int conf_seq;
+    int stack_seq;
+    int scopes_seq;
+    int vars_seq;
+    int eval_seq;
+    int thread_id;
+    int nframes;
+    DapFrame frames[DAP_FRAMES];
+    int frame_sel;
+    int nvars;
+    DapVar vars[DAP_VARS];
+    int var_ref;
+    int stop_reason;
+    int stop_line;
+    char stop_file[FLEAM_PATH];
+    char eval_out[512];
+    int eval_ver;
+    int stop_ver;
+    int var_ver;
+    int frame_ver;
+    Str inbuf;
+    Str log;
+    int log_dirty;
+    int events;
+    char program[FLEAM_PATH];
+    char cwd[FLEAM_PATH];
+    char adapter[FLEAM_PATH];
+    int fail_confirmed;
+    int launched;
+} DapClient;
+
+static void dap_init(DapClient *d) {
+    memset(d, 0, sizeof(*d));
+    proc_init(&d->proc);
+    sb_init(&d->inbuf);
+    sb_init(&d->log);
+    d->seq = 1;
+    d->init_seq = -1;
+    d->launch_seq = -1;
+    d->conf_seq = -1;
+    d->stack_seq = -1;
+    d->scopes_seq = -1;
+    d->vars_seq = -1;
+    d->eval_seq = -1;
+    d->stop_reason = -1;
+}
+
+static void dap_stop(DapClient *d) {
+    if (d->proc.active) proc_kill(&d->proc);
+    sb_free(&d->inbuf);
+    sb_free(&d->log);
+    d->state = 0;
+}
+
+static void dap_send(DapClient *d, const char *json) {
+    if (!d->proc.active) return;
+    char hdr[64];
+    int hl = snprintf(hdr, sizeof(hdr), "Content-Length: %d\r\n\r\n", (int)strlen(json));
+    proc_write(&d->proc, hdr, hl);
+    proc_write(&d->proc, json, (int)strlen(json));
+}
+
+static int dap_request(DapClient *d, const char *command, const char *args) {
+    int s = d->seq++;
+    if (d->nreqs < DAP_REQS) {
+        d->req_seq[d->nreqs] = s;
+        cpyn(d->req_cmd[d->nreqs], sizeof(d->req_cmd[d->nreqs]), command);
+        d->nreqs++;
+    }
+    Str m;
+    sb_init(&m);
+    sb_fmt(&m, "{\"seq\":%d,\"type\":\"request\",\"command\":\"%s\",\"arguments\":%s}", s, command, args != (const char *)0 ? args : "{}");
+    dap_send(d, m.p != (CPLUS_NULLABLE char *)0 ? m.p : "{}");
+    sb_free(&m);
+    return s;
+}
+
+/* Locates lldb-dap on this machine.  Returns 1 when found. */
+static int dap_find_adapter(char *out, int cap) {
+    static const char *cands[] = {
+        "/Library/Developer/CommandLineTools/usr/bin/lldb-dap",
+        "/Applications/Xcode.app/Contents/SharedFrameworks/LLDB.framework/Versions/A/Resources/lldb-dap",
+        "/opt/homebrew/opt/llvm/bin/lldb-dap",
+        "/usr/local/opt/llvm/bin/lldb-dap",
+        "/usr/bin/lldb-dap",
+        (const char *)0
+    };
+    for (int i = 0; cands[i] != (const char *)0; i++) {
+        if (access(cands[i], X_OK) == 0) { cpyn(out, cap, cands[i]); return 1; }
+    }
+    Str o;
+    sb_init(&o);
+    if (proc_run_sync("xcrun -f lldb-dap 2>/dev/null", &o, 3000) == 0 && o.len > 0) {
+        char tmp[FLEAM_PATH];
+        cpyn(tmp, sizeof(tmp), o.p != (CPLUS_NULLABLE char *)0 ? o.p : "");
+        trim_ws(tmp);
+        if (tmp[0] && access(tmp, X_OK) == 0) {
+            cpyn(out, cap, tmp);
+            sb_free(&o);
+            return 1;
+        }
+    }
+    sb_free(&o);
+    return 0;
+}
+
+/* Sends setBreakpoints for a document. */
+static void dap_set_breakpoints(DapClient *d, Doc *doc) {
+    if (d->state < 2 || !d->proc.active) return;
+    if (doc->path[0] == 0) return;
+    Str args;
+    sb_init(&args);
+    sb_add(&args, "{\"source\":{\"path\":");
+    json_quote(&args, doc->path);
+    sb_add(&args, "},\"breakpoints\":[");
+    for (int i = 0; i < doc->nbp; i++) {
+        if (i > 0) sb_ch(&args, ',');
+        sb_fmt(&args, "{\"line\":%d}", doc->bps[i]);
+    }
+    sb_add(&args, "]}");
+    dap_request(d, "setBreakpoints", args.p != (CPLUS_NULLABLE char *)0 ? args.p : "{}");
+    sb_free(&args);
+}
+
+static void dap_configure_done(DapClient *d) {
+    if (d->state != 2 || !d->proc.active) return;
+    d->conf_seq = dap_request(d, "configurationDone", "{}");
+    d->state = 3;
+}
+
+static void dap_launch_start(DapClient *d, const char *adapter, const char *program, const char *cwd) {
+    dap_init(d);
+    cpyn(d->adapter, sizeof(d->adapter), adapter);
+    cpyn(d->program, sizeof(d->program), program);
+    cpyn(d->cwd, sizeof(d->cwd), cwd);
+    char *argv[3];
+    argv[0] = (char *)adapter;
+    argv[1] = (char *)0;
+    if (!proc_spawn_argv(&d->proc, argv, 1, 0)) {
+        d->state = 6;
+        d->fail_confirmed = 1;
+        return;
+    }
+    d->state = 1;
+    d->init_seq = dap_request(d, "initialize", "{\"clientID\":\"fleam-ide\",\"clientName\":\"Fleam IDE\",\"adapterID\":\"lldb\",\"pathFormat\":\"path\",\"linesStartAt1\":true,\"columnsStartAt1\":true,\"supportsRunInTerminalRequest\":false}");
+}
+
+static void dap_launch(DapClient *d) {
+    Str args;
+    sb_init(&args);
+    sb_add(&args, "{\"program\":");
+    json_quote(&args, d->program);
+    sb_add(&args, ",\"cwd\":");
+    json_quote(&args, d->cwd[0] ? d->cwd : ".");
+    sb_add(&args, ",\"args\":[],\"stopOnEntry\":false,\"console\":\"internalConsole\"}");
+    d->launch_seq = dap_request(d, "launch", args.p != (CPLUS_NULLABLE char *)0 ? args.p : "{}");
+    sb_free(&args);
+    d->state = 2;
+}
+
+static void dap_continue(DapClient *d) {
+    if (d->state != 4) return;
+    Str a;
+    sb_init(&a);
+    sb_fmt(&a, "{\"threadId\":%d}", d->thread_id);
+    dap_request(d, "continue", a.p != (CPLUS_NULLABLE char *)0 ? a.p : "{}");
+    sb_free(&a);
+    d->state = 3;
+}
+
+static void dap_pause(DapClient *d) {
+    if (d->state != 3) return;
+    Str a;
+    sb_init(&a);
+    sb_fmt(&a, "{\"threadId\":%d}", d->thread_id > 0 ? d->thread_id : 1);
+    dap_request(d, "pause", a.p != (CPLUS_NULLABLE char *)0 ? a.p : "{}");
+    sb_free(&a);
+}
+
+static void dap_step(DapClient *d, const char *command) {
+    if (d->state != 4) return;
+    Str a;
+    sb_init(&a);
+    sb_fmt(&a, "{\"threadId\":%d}", d->thread_id);
+    dap_request(d, command, a.p != (CPLUS_NULLABLE char *)0 ? a.p : "{}");
+    sb_free(&a);
+    d->state = 3;
+}
+
+static void dap_evaluate(DapClient *d, const char *expr) {
+    if (d->state != 4) return;
+    Str a;
+    sb_init(&a);
+    sb_add(&a, "{\"expression\":");
+    json_quote(&a, expr);
+    sb_fmt(&a, ",\"frameId\":%d,\"context\":\"repl\"}", d->frame_sel < d->nframes ? d->frames[d->frame_sel].id : 0);
+    d->eval_seq = dap_request(d, "evaluate", a.p != (CPLUS_NULLABLE char *)0 ? a.p : "{}");
+    sb_free(&a);
+}
+
+static void dap_select_frame(DapClient *d, int idx);
+
+static void dap_request_frame_data(DapClient *d) {
+    Str a;
+    sb_init(&a);
+    sb_fmt(&a, "{\"frameId\":%d}", d->frame_sel < d->nframes ? d->frames[d->frame_sel].id : 0);
+    d->scopes_seq = dap_request(d, "scopes", a.p != (CPLUS_NULLABLE char *)0 ? a.p : "{}");
+    sb_free(&a);
+}
+
+static const char *dap_req_command(DapClient *d, int seq) {
+    for (int i = 0; i < d->nreqs; i++) if (d->req_seq[i] == seq) return d->req_cmd[i];
+    return "";
+}
+
+static void dap_on_stopped(DapClient *d, CPLUS_NULLABLE JVal *body) {
+    d->state = 4;
+    d->thread_id = json_int(json_get(body, "threadId"), 1);
+    d->stop_reason = 0;
+    const char *reason = json_str(json_get(body, "reason"), "");
+    if (!strcmp(reason, "breakpoint")) d->stop_reason = 1;
+    else if (!strcmp(reason, "step")) d->stop_reason = 2;
+    else if (!strcmp(reason, "pause")) d->stop_reason = 3;
+    else if (!strcmp(reason, "exception")) d->stop_reason = 4;
+    d->nframes = 0;
+    d->nvars = 0;
+    d->frame_sel = 0;
+    d->stop_ver++;
+    Str a;
+    sb_init(&a);
+    sb_fmt(&a, "{\"threadId\":%d,\"startFrame\":0,\"levels\":20}", d->thread_id);
+    d->stack_seq = dap_request(d, "stackTrace", a.p != (CPLUS_NULLABLE char *)0 ? a.p : "{}");
+    sb_free(&a);
+}
+
+static void dap_on_stack(DapClient *d, CPLUS_NULLABLE JVal *body) {
+    d->nframes = 0;
+    CPLUS_NULLABLE JVal *arr = json_get(body, "stackFrames");
+    if (arr != (CPLUS_NULLABLE JVal *)0 && arr->type == J_ARR) {
+        for (int i = 0; i < arr->nitems && d->nframes < DAP_FRAMES; i++) {
+            CPLUS_NULLABLE JVal *f = arr->items[i];
+            DapFrame *fr = &d->frames[d->nframes++];
+            memset(fr, 0, sizeof(*fr));
+            fr->id = json_int(json_get(f, "id"), 0);
+            cpyn(fr->name, sizeof(fr->name), json_str(json_get(f, "name"), "?"));
+            fr->line = json_int(json_get(f, "line"), 0);
+            CPLUS_NULLABLE JVal *src = json_get(f, "source");
+            const char *path = json_str(json_get(src, "path"), "");
+            cpyn(fr->file, sizeof(fr->file), path);
+        }
+    }
+    d->frame_sel = 0;
+    d->frame_ver++;
+    if (d->nframes > 0) {
+        cpyn(d->stop_file, sizeof(d->stop_file), d->frames[0].file);
+        d->stop_line = d->frames[0].line;
+        dap_request_frame_data(d);
+    }
+}
+
+static void dap_on_scopes(DapClient *d, CPLUS_NULLABLE JVal *body) {
+    CPLUS_NULLABLE JVal *arr = json_get(body, "scopes");
+    if (arr == (CPLUS_NULLABLE JVal *)0 || arr->type != J_ARR || arr->nitems == 0) return;
+    CPLUS_NULLABLE JVal *sc = arr->items[0];
+    int ref = json_int(json_get(sc, "variablesReference"), 0);
+    if (ref <= 0) return;
+    d->var_ref = ref;
+    Str a;
+    sb_init(&a);
+    sb_fmt(&a, "{\"variablesReference\":%d}", ref);
+    d->vars_seq = dap_request(d, "variables", a.p != (CPLUS_NULLABLE char *)0 ? a.p : "{}");
+    sb_free(&a);
+}
+
+static void dap_on_variables(DapClient *d, CPLUS_NULLABLE JVal *body) {
+    d->nvars = 0;
+    CPLUS_NULLABLE JVal *arr = json_get(body, "variables");
+    if (arr != (CPLUS_NULLABLE JVal *)0 && arr->type == J_ARR) {
+        for (int i = 0; i < arr->nitems && d->nvars < DAP_VARS; i++) {
+            CPLUS_NULLABLE JVal *v = arr->items[i];
+            DapVar *dv = &d->vars[d->nvars++];
+            memset(dv, 0, sizeof(*dv));
+            cpyn(dv->name, sizeof(dv->name), json_str(json_get(v, "name"), ""));
+            cpyn(dv->value, sizeof(dv->value), json_str(json_get(v, "value"), ""));
+            cpyn(dv->type, sizeof(dv->type), json_str(json_get(v, "type"), ""));
+            dv->ref = json_int(json_get(v, "variablesReference"), 0);
+        }
+    }
+    d->var_ver++;
+}
+
+static void dap_handle(DapClient *d, CPLUS_NULLABLE JVal *msg) {
+    if (msg == (CPLUS_NULLABLE JVal *)0) return;
+    d->events++;
+    const char *type = json_str(json_get(msg, "type"), "");
+    if (!strcmp(type, "response")) {
+        int req = json_int(json_get(msg, "request_seq"), -1);
+        const char *cmd = dap_req_command(d, req);
+        CPLUS_NULLABLE JVal *body = json_get(msg, "body");
+        int ok = json_bool(json_get(msg, "success"), 0);
+        if (!strcmp(cmd, "initialize") && req == d->init_seq) {
+            dap_launch(d);
+            return;
+        }
+        if (!strcmp(cmd, "launch") && req == d->launch_seq) {
+            if (!ok) {
+                const char *m = json_str(json_get(msg, "message"), "launch failed");
+                sb_fmt(&d->log, "[debug] launch failed: %s\n", m);
+                d->log_dirty = 1;
+                d->state = 6;
+                return;
+            }
+            d->launched = 1;
+            /* breakpoints are pushed by the caller right after this state */
+            d->state = 2;
+            Str fake;
+            sb_init(&fake);
+            sb_add(&fake, "{\"event\":\"launched\"}");
+            (void)fake;
+            sb_free(&fake);
+            d->stop_ver++;
+            return;
+        }
+        if (!strcmp(cmd, "stackTrace")) { dap_on_stack(d, body); return; }
+        if (!strcmp(cmd, "scopes")) { dap_on_scopes(d, body); return; }
+        if (!strcmp(cmd, "variables")) { dap_on_variables(d, body); return; }
+        if (!strcmp(cmd, "evaluate")) {
+            if (ok) {
+                const char *res = json_str(json_get(body, "result"), "");
+                cpyn(d->eval_out, sizeof(d->eval_out), res);
+            } else {
+                cpyn(d->eval_out, sizeof(d->eval_out), json_str(json_get(msg, "message"), "error"));
+            }
+            d->eval_ver++;
+            return;
+        }
+        if (!strcmp(cmd, "setBreakpoints")) {
+            if (!ok) sb_add(&d->log, "[debug] setBreakpoints failed\n");
+            return;
+        }
+        return;
+    }
+    if (!strcmp(type, "event")) {
+        const char *ev = json_str(json_get(msg, "event"), "");
+        CPLUS_NULLABLE JVal *body = json_get(msg, "body");
+        if (!strcmp(ev, "stopped")) {
+            dap_on_stopped(d, body);
+            return;
+        }
+        if (!strcmp(ev, "output")) {
+            const char *text = json_str(json_get(body, "output"), "");
+            if (text[0]) {
+                sb_add(&d->log, text);
+                d->log_dirty = 1;
+            }
+            return;
+        }
+        if (!strcmp(ev, "terminated") || !strcmp(ev, "exited")) {
+            d->state = 5;
+            d->stop_ver++;
+            return;
+        }
+        if (!strcmp(ev, "initialized")) return;
+        if (!strcmp(ev, "thread")) {
+            int tid = json_int(json_get(body, "threadId"), 0);
+            if (tid > 0 && d->thread_id == 0) d->thread_id = tid;
+            return;
+        }
+        return;
+    }
+}
+
+static int dap_poll(DapClient *d) {
+    if (!d->proc.active) {
+        if (d->state >= 1 && d->state <= 4) d->state = 5;
+        return 0;
+    }
+    int handled = 0;
+    char buf[8192];
+    for (int round = 0; round < 32; round++) {
+        int got = proc_read(&d->proc, buf, (int)sizeof(buf) - 1);
+        if (got <= 0) break;
+        buf[got] = 0;
+        sb_addn(&d->inbuf, buf, got);
+        Str body;
+        sb_init(&body);
+        while (frame_take(&d->inbuf, &body)) {
+            CPLUS_NULLABLE JVal *msg = json_parse(body.p != (CPLUS_NULLABLE char *)0 ? body.p : "", body.len);
+            if (msg != (CPLUS_NULLABLE JVal *)0) {
+                dap_handle(d, msg);
+                jfree(msg);
+                handled++;
+            }
+        }
+        sb_free(&body);
+    }
+    return handled;
+}
+
+static void dap_select_frame(DapClient *d, int idx) {
+    if (idx < 0 || idx >= d->nframes) return;
+    d->frame_sel = idx;
+    d->frame_ver++;
+    dap_request_frame_data(d);
+}
+
+/* Asks lldb for one child of a variable that reported a variablesReference. */
+static void dap_expand_var(DapClient *d, int idx) {
+    if (idx < 0 || idx >= d->nvars) return;
+    int ref = d->vars[idx].ref;
+    if (ref <= 0) return;
+    Str a;
+    sb_init(&a);
+    sb_fmt(&a, "{\"variablesReference\":%d}", ref);
+    dap_request(d, "variables", a.p != (CPLUS_NULLABLE char *)0 ? a.p : "{}");
+    sb_free(&a);
+}
+
+#endif

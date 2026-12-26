@@ -1,0 +1,1171 @@
+/* fleam_app.hp — window-less application state and behaviour.
+ *
+ * Everything the IDE does (tabs, find, replace, folder search, completion,
+ * hover, go-to-definition, check / test / run, the language-server and
+ * debugger sessions, file operations and key dispatch) lives here so that
+ * the SDL3 front end (fleam_ui.hp) and the headless test driver
+ * (fleam_headless.hp) share exactly one implementation.
+ */
+#ifndef FLEAM_APP_HP
+#define FLEAM_APP_HP
+
+#include "fleam_core.hp"
+#include "fleam_proc.hp"
+#include "fleam_lsp.hp"
+#include "fleam_dap.hp"
+
+/* console / command kinds */
+#define CMD_NONE 0
+#define CMD_CHECK 1
+#define CMD_TEST 2
+#define CMD_RUN 3
+#define CMD_BUILD 4
+#define CMD_LIVE 5
+
+/* find bar modes */
+#define FIND_OFF 0
+#define FIND_QUERY 1
+#define FIND_REPLACE 2
+#define FIND_FOLDER 3
+
+/* prompt kinds */
+#define PROMPT_NONE 0
+#define PROMPT_RENAME 1
+#define PROMPT_NEWFILE 2
+#define PROMPT_NEWFOLDER 3
+#define PROMPT_DELETE 4
+#define PROMPT_OPENFOLDER 5
+#define PROMPT_EVAL 6
+#define PROMPT_GOTO 7
+
+#define FLEAM_HITS_MAX 400
+#define FLEAM_BACK_MAX 64
+
+typedef struct App {
+    char self[FLEAM_PATH];
+    char root[FLEAM_PATH];
+    int kind;
+    Config cfg;
+    ProjIndex index;
+    Tree tree;
+    Doc docs[FLEAM_MAX_TABS];
+    int ndocs;
+    int active;
+    int doc_ver[FLEAM_MAX_TABS];
+    Str clip;
+    /* find / replace */
+    int find_mode;
+    Str find_q;
+    Str find_rep;
+    int find_cs;
+    int find_field;
+    int find_hits;
+    SearchHit hits[FLEAM_HITS_MAX];
+    int nhits;
+    int hit_sel;
+    /* completion popup */
+    Cand cands[CAND_MAX];
+    int ncands;
+    int cand_sel;
+    int cand_active;
+    int cand_start;
+    int cand_ver;
+    int lsp_cand_ver;
+    /* hover card */
+    Str hover;
+    int hover_active;
+    long long hover_time;
+    /* console */
+    Str console;
+    /* foreground command */
+    Proc proc;
+    int proc_running;
+    int proc_kind;
+    Str proc_out;
+    /* LSP */
+    LspClient lsp;
+    int lsp_wanted;
+    int lsp_seen_diag;
+    int lsp_seen_cand;
+    int lsp_seen_hover;
+    int lsp_seen_def;
+    long long last_edit_ms;
+    int change_pending;
+    int live_waiting;
+    /* debugger */
+    DapClient dap;
+    Str debug_prog;
+    int debug_building;
+    int debug_wanted;
+    int debug_stopped_at;
+    /* prompt */
+    int prompt_kind;
+    Str prompt_text;
+    char prompt_target[FLEAM_PATH];
+    /* back navigation */
+    int back_n;
+    char back_file[FLEAM_BACK_MAX][FLEAM_PATH];
+    int back_line[FLEAM_BACK_MAX];
+    /* misc */
+    int shortcuts_open;
+    int sidebar;
+    int quit;
+    Str msg;
+    long long msg_ms;
+    int dirties_status;
+    int last_level; /* severity of last command result for tests */
+    Str tmpdir;
+} App;
+
+/* ------------------------------------------------------------------ */
+/* helpers                                                             */
+/* ------------------------------------------------------------------ */
+static void app_set_msg(App *a, const char *fmt, ...) {
+    char buf[256];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    sb_set(&a->msg, buf);
+    a->msg_ms = now_ms();
+}
+
+static void app_console(App *a, const char *text, int len) {
+    if (len <= 0) return;
+    sb_addn(&a->console, text, len);
+    if (a->console.len > 200000) {
+        /* trim the oldest half */
+        int drop = a->console.len - 100000;
+        if (a->console.p != (CPLUS_NULLABLE char *)0) {
+            memmove(a->console.p, a->console.p + drop, (size_t)(a->console.len - drop));
+            a->console.len -= drop;
+            a->console.p[a->console.len] = 0;
+        }
+    }
+}
+
+static void app_console_s(App *a, const char *s) { app_console(a, s, (int)strlen(s)); }
+
+static void app_console_f(App *a, const char *fmt, ...) {
+    char buf[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    app_console_s(a, buf);
+}
+
+static CPLUS_NULLABLE Doc *app_doc(App *a) {
+    if (a->ndocs <= 0 || a->active < 0 || a->active >= a->ndocs) return (CPLUS_NULLABLE Doc *)0;
+    return &a->docs[a->active];
+}
+
+static void app_touch(App *a) {
+    a->last_edit_ms = now_ms();
+    a->change_pending = 1;
+    a->doc_ver[a->active]++;
+}
+
+static void app_init(App *a, const char *self) {
+    memset(a, 0, sizeof(*a));
+    cpyn(a->self, sizeof(a->self), self != (const char *)0 ? self : "fleam-ide");
+    a->active = -1;
+    sb_init(&a->clip);
+    sb_init(&a->find_q);
+    sb_init(&a->find_rep);
+    sb_init(&a->hover);
+    sb_init(&a->console);
+    sb_init(&a->proc_out);
+    sb_init(&a->prompt_text);
+    sb_init(&a->msg);
+    sb_init(&a->debug_prog);
+    sb_init(&a->tmpdir);
+    proc_init(&a->proc);
+    lsp_init(&a->lsp);
+    dap_init(&a->dap);
+    config_load(&a->cfg, "");
+    tree_refresh(&a->tree, "", 0);
+}
+
+static void app_free(App *a) {
+    for (int i = 0; i < a->ndocs; i++) doc_free(&a->docs[i]);
+    a->ndocs = 0;
+    if (a->proc_running) proc_kill(&a->proc);
+    if (a->lsp.state != 0) lsp_stop(&a->lsp);
+    if (a->dap.state != 0) dap_stop(&a->dap);
+    proj_index_free(&a->index);
+    sb_free(&a->clip);
+    sb_free(&a->find_q);
+    sb_free(&a->find_rep);
+    sb_free(&a->hover);
+    sb_free(&a->console);
+    sb_free(&a->proc_out);
+    sb_free(&a->prompt_text);
+    sb_free(&a->msg);
+    sb_free(&a->debug_prog);
+    sb_free(&a->tmpdir);
+}
+
+/* ------------------------------------------------------------------ */
+/* tabs                                                                */
+/* ------------------------------------------------------------------ */
+static int app_find_tab(App *a, const char *path) {
+    for (int i = 0; i < a->ndocs; i++) if (strcmp(a->docs[i].path, path) == 0) return i;
+    return -1;
+}
+
+static void app_activate(App *a, int idx) {
+    if (idx < 0 || idx >= a->ndocs) return;
+    a->active = idx;
+    a->cand_active = 0;
+    a->hover_active = 0;
+    a->lsp_cand_ver = a->lsp.cand_ver;
+}
+
+static int app_open_tab(App *a, const char *path, int line, int select) {
+    char full[FLEAM_PATH];
+    if (path[0] == '/' || a->root[0] == 0) path_norm(full, sizeof(full), path);
+    else {
+        char joinbuf[FLEAM_PATH];
+        path_join(joinbuf, sizeof(joinbuf), a->root, path);
+        path_norm(full, sizeof(full), joinbuf);
+    }
+    int existing = app_find_tab(a, full);
+    if (existing >= 0) {
+        app_activate(a, existing);
+        if (line > 0) {
+            Doc *d = &a->docs[existing];
+            d->pos = line_col_to_pos(d->text, d->len, line - 1, 0);
+            d->anchor = -1;
+            d->want_col = -1;
+        }
+        return existing;
+    }
+    int slot = -1;
+    for (int i = 0; i < FLEAM_MAX_TABS; i++) if (a->docs[i].path[0] == 0) { slot = i; break; }
+    if (slot < 0) {
+        if (a->ndocs >= FLEAM_MAX_TABS) { app_set_msg(a, "Too many tabs"); return -1; }
+        slot = a->ndocs;
+    }
+    Doc *d = &a->docs[slot];
+    doc_init(d);
+    if (!doc_load(d, full)) {
+        app_console_f(a, "Cannot open %s\n", full);
+        app_set_msg(a, "Cannot open %s", path_base(full));
+        return -1;
+    }
+    if (slot == a->ndocs) a->ndocs++;
+    app_activate(a, slot);
+    if (line > 0) {
+        d->pos = line_col_to_pos(d->text, d->len, line - 1, 0);
+        d->anchor = -1;
+        d->want_col = -1;
+    }
+    (void)select;
+    if (lsp_is_ready(&a->lsp)) {
+        a->doc_ver[slot] = 1;
+        lsp_did_open(&a->lsp, d);
+    }
+    app_set_msg(a, "%s", path_base(full));
+    return slot;
+}
+
+static void app_close_tab(App *a) {
+    if (a->ndocs <= 0 || a->active < 0) return;
+    Doc *d = &a->docs[a->active];
+    if (lsp_is_ready(&a->lsp)) lsp_did_close(&a->lsp, d);
+    doc_free(d);
+    for (int i = a->active + 1; i < a->ndocs; i++) {
+        a->docs[i - 1] = a->docs[i];
+        a->doc_ver[i - 1] = a->doc_ver[i];
+    }
+    a->ndocs--;
+    memset(&a->docs[a->ndocs], 0, sizeof(Doc));
+    doc_init(&a->docs[a->ndocs]);
+    if (a->active >= a->ndocs) a->active = a->ndocs - 1;
+    a->cand_active = 0;
+    a->hover_active = 0;
+}
+
+static void app_save(App *a) {
+    Doc *d = app_doc(a);
+    if (d == (CPLUS_NULLABLE Doc *)0) return;
+    if (d->path[0] == 0) return;
+    if (doc_save(d)) {
+        if (lsp_is_ready(&a->lsp)) lsp_did_save(&a->lsp, d);
+        app_set_msg(a, "%s: %s", path_base(d->path), tr(&a->cfg, "saved"));
+        app_console_f(a, "[saved %s]\n", d->path);
+    }
+}
+
+static void app_save_all(App *a) {
+    for (int i = 0; i < a->ndocs; i++) if (a->docs[i].dirty) doc_save(&a->docs[i]);
+}
+
+/* ------------------------------------------------------------------ */
+/* root / project                                                      */
+/* ------------------------------------------------------------------ */
+static void app_lsp_autostart(App *a) {
+    a->lsp_wanted = a->cfg.live_errors;
+}
+
+static void app_set_root(App *a, const char *root) {
+    path_norm(a->root, sizeof(a->root), root);
+    if (!path_isdir(a->root)) {
+        app_console_f(a, "Not a folder: %s\n", a->root);
+        a->root[0] = 0;
+        return;
+    }
+    if (a->lsp.state != 0) { lsp_stop(&a->lsp); a->lsp.state = 0; }
+    config_load(&a->cfg, a->root);
+    a->kind = detect_kind(a->root);
+    config_defaults(&a->cfg, a->root, a->kind, a->self);
+    app_lsp_autostart(a);
+    a->tree.nexp = 0;
+    a->tree.sel = 0;
+    tree_refresh(&a->tree, a->root, 0);
+    proj_index_build(&a->index, a->root);
+    app_console_f(a, "Opened folder %s (%s project)\n", a->root, kind_name(a->kind));
+    app_set_msg(a, "%s: %s", tr(&a->cfg, "project"), path_base(a->root));
+}
+
+/* ------------------------------------------------------------------ */
+/* completion                                                          */
+/* ------------------------------------------------------------------ */
+static void app_candidates_refresh(App *a) {
+    Doc *d = app_doc(a);
+    a->ncands = 0;
+    a->cand_sel = 0;
+    if (d == (CPLUS_NULLABLE Doc *)0) return;
+    char prefix[64];
+    a->cand_start = d->pos;
+    a->ncands = doc_complete(d, &a->index, a->cands, CAND_MAX, prefix, sizeof(prefix));
+    a->cand_start = d->pos - (int)strlen(prefix);
+    a->cand_active = a->ncands > 0 ? 1 : 0;
+}
+
+static void app_accept_completion(App *a) {
+    Doc *d = app_doc(a);
+    if (d == (CPLUS_NULLABLE Doc *)0 || !a->cand_active || a->ncands <= 0) return;
+    if (a->cand_sel < 0 || a->cand_sel >= a->ncands) return;
+    const char *label = a->cands[a->cand_sel].label;
+    int start = a->cand_start;
+    if (start < 0) start = 0;
+    if (start > d->len) start = d->len;
+    if (start > d->pos) start = d->pos;
+    doc_snapshot(d);
+    int n = (int)strlen(label);
+    doc_raw_delete(d, start, d->pos);
+    doc_raw_insert(d, start, label, n);
+    d->pos = start + n;
+    d->anchor = -1;
+    d->dirty = 1;
+    a->cand_active = 0;
+    app_touch(a);
+}
+
+/* ------------------------------------------------------------------ */
+/* hover, go to definition, back                                       */
+/* ------------------------------------------------------------------ */
+
+/* Sends a debounced edit to the server right away so a request that follows
+ * (completion, hover, definition) is answered for the text on screen. */
+static void app_lsp_sync(App *a) {
+    if (!a->change_pending || !lsp_is_ready(&a->lsp)) return;
+    Doc *d = app_doc(a);
+    if (d == (CPLUS_NULLABLE Doc *)0 || !d->path[0]) return;
+    a->change_pending = 0;
+    a->doc_ver[a->active]++;
+    lsp_did_change(&a->lsp, d, a->doc_ver[a->active]);
+}
+
+static void app_hover_here(App *a) {
+    Doc *d = app_doc(a);
+    if (d == (CPLUS_NULLABLE Doc *)0) return;
+    sb_clear(&a->hover);
+    int found = 0;
+    if (a->index.built) sym_lookup_at(d, &a->index, &a->hover, &found, (char *)0, 0, (int *)0);
+    if (!found) {
+        char word[96];
+        if (word_at(d->text, d->len, d->pos, word, sizeof(word), (int *)0, (int *)0)) {
+            sb_fmt(&a->hover, "%s — no definition in this project", word);
+            found = 1;
+        }
+    }
+    int line = doc_cur_line(d) + 1;
+    Diag *g = doc_diag_at_line(d, line);
+    if (g != (CPLUS_NULLABLE Diag *)0) {
+        if (a->hover.len > 0) sb_add(&a->hover, "\n");
+        sb_fmt(&a->hover, "%s: %s", g->severity == 0 ? "error" : (g->severity == 1 ? "warning" : "note"), g->msg);
+        found = 1;
+    }
+    a->hover_active = found ? 1 : 0;
+    a->hover_time = now_ms();
+    app_lsp_sync(a);
+    if (lsp_is_ready(&a->lsp)) lsp_hover(&a->lsp, d);
+}
+
+static void app_push_back(App *a) {
+    Doc *d = app_doc(a);
+    if (d == (CPLUS_NULLABLE Doc *)0) return;
+    if (a->back_n >= FLEAM_BACK_MAX) {
+        for (int i = 1; i < FLEAM_BACK_MAX; i++) {
+            cpyn(a->back_file[i - 1], FLEAM_PATH, a->back_file[i]);
+            a->back_line[i - 1] = a->back_line[i];
+        }
+        a->back_n = FLEAM_BACK_MAX - 1;
+    }
+    cpyn(a->back_file[a->back_n], FLEAM_PATH, d->path);
+    a->back_line[a->back_n] = doc_cur_line(d) + 1;
+    a->back_n++;
+}
+
+static void app_goto_def(App *a) {
+    Doc *d = app_doc(a);
+    if (d == (CPLUS_NULLABLE Doc *)0) return;
+    if (a->index.built) {
+        Str text;
+        sb_init(&text);
+        int found = 0;
+        char tf[FLEAM_PATH];
+        int tl = 0;
+        sym_lookup_at(d, &a->index, &text, &found, tf, sizeof(tf), &tl);
+        sb_free(&text);
+        if (found) {
+            app_push_back(a);
+            app_open_tab(a, tf, tl, 0);
+            app_set_msg(a, "Definition: %s:%d", path_base(tf), tl);
+            return;
+        }
+    }
+    if (lsp_is_ready(&a->lsp)) {
+        app_push_back(a);
+        app_lsp_sync(a);
+        lsp_definition(&a->lsp, d);
+        return;
+    }
+    app_set_msg(a, "No definition found");
+}
+
+static void app_back(App *a) {
+    if (a->back_n <= 0) return;
+    a->back_n--;
+    app_open_tab(a, a->back_file[a->back_n], a->back_line[a->back_n], 0);
+}
+
+/* ------------------------------------------------------------------ */
+/* find / replace / search folder                                      */
+/* ------------------------------------------------------------------ */
+static void app_find_refresh(App *a) {
+    Doc *d = app_doc(a);
+    if (d == (CPLUS_NULLABLE Doc *)0) return;
+    const char *q = a->find_q.p != (CPLUS_NULLABLE char *)0 ? a->find_q.p : "";
+    a->find_hits = doc_count_matches(d, q, a->find_cs);
+    if (q[0] && a->find_mode != FIND_FOLDER) doc_find(d, q, a->find_cs, 1, 1);
+}
+
+static void app_find_open(App *a, int mode) {
+    a->find_mode = mode;
+    a->find_field = 0;
+    a->nhits = 0;
+    if (mode == FIND_FOLDER) {
+        const char *q = a->find_q.p != (CPLUS_NULLABLE char *)0 ? a->find_q.p : "";
+        if (strlen(q) >= 2 && a->root[0]) {
+            a->nhits = search_folder(a->root, q, a->find_cs, a->hits, FLEAM_HITS_MAX);
+            a->hit_sel = 0;
+        }
+    }
+}
+
+static void app_find_folder_update(App *a) {
+    const char *q = a->find_q.p != (CPLUS_NULLABLE char *)0 ? a->find_q.p : "";
+    a->nhits = 0;
+    a->hit_sel = 0;
+    if (strlen(q) >= 2 && a->root[0]) a->nhits = search_folder(a->root, q, a->find_cs, a->hits, FLEAM_HITS_MAX);
+}
+
+static void app_find_refresh_all(App *a) {
+    Doc *d = app_doc(a);
+    if (d == (CPLUS_NULLABLE Doc *)0) return;
+    if (a->find_mode == FIND_FOLDER) {
+        app_find_folder_update(a);
+        /* also highlight matches in the open document */
+        const char *q = a->find_q.p != (CPLUS_NULLABLE char *)0 ? a->find_q.p : "";
+        a->find_hits = doc_count_matches(d, q, a->find_cs);
+        return;
+    }
+    const char *q = a->find_q.p != (CPLUS_NULLABLE char *)0 ? a->find_q.p : "";
+    a->find_hits = doc_count_matches(d, q, a->find_cs);
+    if (q[0]) doc_find(d, q, a->find_cs, 1, 1);
+}
+
+static void app_replace_one(App *a) {
+    Doc *d = app_doc(a);
+    if (d == (CPLUS_NULLABLE Doc *)0) return;
+    const char *q = a->find_q.p != (CPLUS_NULLABLE char *)0 ? a->find_q.p : "";
+    const char *r = a->find_rep.p != (CPLUS_NULLABLE char *)0 ? a->find_rep.p : "";
+    if (doc_replace_current(d, q, r, a->find_cs)) {
+        a->find_hits = doc_count_matches(d, q, a->find_cs);
+        app_touch(a);
+    }
+}
+
+static void app_replace_all(App *a) {
+    Doc *d = app_doc(a);
+    if (d == (CPLUS_NULLABLE Doc *)0) return;
+    const char *q = a->find_q.p != (CPLUS_NULLABLE char *)0 ? a->find_q.p : "";
+    const char *r = a->find_rep.p != (CPLUS_NULLABLE char *)0 ? a->find_rep.p : "";
+    int n = doc_replace_all(d, q, r, a->find_cs);
+    a->find_hits = doc_count_matches(d, q, a->find_cs);
+    if (n > 0) app_touch(a);
+    app_set_msg(a, "%d %s", n, tr(&a->cfg, "matches"));
+}
+
+/* ------------------------------------------------------------------ */
+/* running check / test / run                                          */
+/* ------------------------------------------------------------------ */
+static const char *app_cmd_for(App *a, int kind) {
+    switch (kind) {
+    case CMD_CHECK: return a->cfg.check_cmd;
+    case CMD_TEST: return a->cfg.test_cmd;
+    case CMD_RUN: return a->cfg.run_cmd;
+    case CMD_BUILD: return a->cfg.build_cmd;
+    default: return "";
+    }
+}
+
+static void app_run_command(App *a, int kind) {
+    Doc *d = app_doc(a);
+    if (d == (CPLUS_NULLABLE Doc *)0) {
+        app_set_msg(a, "%s", tr(&a->cfg, "no_folder"));
+        return;
+    }
+    const char *tmpl = app_cmd_for(a, kind);
+    if (tmpl[0] == 0) { app_set_msg(a, "No command configured"); return; }
+    if (a->proc_running) {
+        app_set_msg(a, "A command is already running");
+        return;
+    }
+    /* checking, testing and running save every modified file first */
+    app_save_all(a);
+    if (lsp_is_ready(&a->lsp) && kind != CMD_LIVE) {
+        for (int i = 0; i < a->ndocs; i++) {
+            if (a->docs[i].path[0]) {
+                a->doc_ver[i]++;
+                lsp_did_change(&a->lsp, &a->docs[i], a->doc_ver[i]);
+            }
+        }
+    }
+    char cmd[1600];
+    cmd_expand(cmd, sizeof(cmd), tmpl, d->path, a->root, a->self);
+    if (kind != CMD_LIVE) app_console_f(a, "\n$ %s\n", cmd);
+    sb_clear(&a->proc_out);
+    if (!proc_spawn_sh(&a->proc, cmd, 0, 1)) {
+        app_console_s(a, "[failed to start]\n");
+        app_set_msg(a, "%s", tr(&a->cfg, "failed"));
+        return;
+    }
+    a->proc_running = 1;
+    a->proc_kind = kind;
+    if (kind != CMD_LIVE) app_set_msg(a, "%s: %s", tr(&a->cfg, "running_cmd"), kind == CMD_CHECK ? tr(&a->cfg, "check") : (kind == CMD_TEST ? tr(&a->cfg, "test") : (kind == CMD_RUN ? tr(&a->cfg, "run") : "build")));
+}
+
+static void app_parse_diags(App *a) {
+    const char *out = a->proc_out.p != (CPLUS_NULLABLE char *)0 ? a->proc_out.p : "";
+    int total = 0;
+    for (int i = 0; i < a->ndocs; i++) {
+        Doc *d = &a->docs[i];
+        if (d->path[0] == 0) continue;
+        doc_clear_diags(d);
+        total += diag_parse_output(d, out, a->root);
+    }
+    a->last_level = total;
+    if (total > 0) app_set_msg(a, "%d %s", total, tr(&a->cfg, "errors"));
+}
+
+static void app_finish_command(App *a) {
+    int kind = a->proc_kind;
+    int code = a->proc.exit_code;
+    a->proc_running = 0;
+    a->proc_kind = CMD_NONE;
+    if (kind != CMD_LIVE) app_console_f(a, "\n[%s: exit %d]\n", code == 0 ? tr(&a->cfg, "done") : tr(&a->cfg, "failed"), code);
+    if (kind == CMD_CHECK || kind == CMD_TEST || kind == CMD_LIVE) app_parse_diags(a);
+    if (kind != CMD_LIVE) app_set_msg(a, "%s (exit %d)", code == 0 ? tr(&a->cfg, "done") : tr(&a->cfg, "failed"), code);
+}
+
+static void app_stop_command(App *a) {
+    if (a->proc_running) {
+        proc_kill(&a->proc);
+        a->proc_running = 0;
+        a->proc_kind = CMD_NONE;
+        app_console_s(a, "\n[stopped]\n");
+        app_set_msg(a, "%s", tr(&a->cfg, "stop"));
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* debugger                                                            */
+/* ------------------------------------------------------------------ */
+static int app_debug_program_path(App *a, const char *file, char *out, int cap) {
+    char tmp[FLEAM_PATH];
+    if (a->tmpdir.len > 0) cpyn(tmp, sizeof(tmp), a->tmpdir.p != (CPLUS_NULLABLE char *)0 ? a->tmpdir.p : "/tmp");
+    else {
+        const char *td = getenv("TMPDIR");
+        if (td == (const char *)0) td = "/tmp";
+        cpyn(tmp, sizeof(tmp), td);
+    }
+    char stem[128];
+    cpyn(stem, sizeof(stem), path_base(file));
+    char *dot = strrchr(stem, '.');
+    if (dot != (char *)0) *dot = 0;
+    int n = (int)strlen(tmp);
+    if (n > 0 && tmp[n - 1] == '/') snprintf(out, (size_t)cap, "%sfleam-debug-%d-%s", tmp, (int)getpid(), stem);
+    else snprintf(out, (size_t)cap, "%s/fleam-debug-%d-%s", tmp, (int)getpid(), stem);
+    return 1;
+}
+
+static void app_debug_start(App *a) {
+    Doc *d = app_doc(a);
+    if (d == (CPLUS_NULLABLE Doc *)0 || d->path[0] == 0) { app_set_msg(a, "No file to debug"); return; }
+    if (a->dap.state >= 1 && a->dap.state <= 4) {
+        /* F6 toggles continue / pause */
+        if (a->dap.state == 4) dap_continue(&a->dap);
+        else if (a->dap.state == 3) dap_pause(&a->dap);
+        return;
+    }
+    if (a->proc_running) app_stop_command(a);
+    char adapter[FLEAM_PATH];
+    if (!dap_find_adapter(adapter, sizeof(adapter))) {
+        app_console_s(a, "[debug] no lldb-dap found\n");
+        app_set_msg(a, "%s", tr(&a->cfg, "no_debugger"));
+        return;
+    }
+    app_save_all(a);
+    if (a->kind == KIND_BLOOD) {
+        app_console_s(a, "[debug] Blood debugging needs blood dap; configure \"debug\" for this project\n");
+        app_set_msg(a, "Blood debugger not available");
+        return;
+    }
+    char prog[FLEAM_PATH];
+    app_debug_program_path(a, d->path, prog, sizeof(prog));
+    /* Build an object with symbols and link it ourselves: the C+ front end
+     * emits DWARF into the object and the system linker keeps the debug map,
+     * so lldb sees the C+ source lines (the lowered C is referenced through
+     * #line directives). */
+    char cmd[FLEAM_PATH * 4];
+    snprintf(cmd, sizeof(cmd),
+             "c+ build '%s' --debug -c -o '%s.o' 2>&1 && /usr/bin/clang '%s.o' \"$(dirname \"$(dirname \"$(command -v c+)\")\" )/lib/libcplus_runtime.a\" -fsanitize=undefined -o '%s' 2>&1",
+             d->path, prog, prog, prog);
+    app_console_f(a, "\n$ %s\n", cmd);
+    sb_clear(&a->proc_out);
+    if (!proc_spawn_sh(&a->proc, cmd, 0, 1)) { app_set_msg(a, "Build failed"); return; }
+    a->proc_running = 1;
+    a->proc_kind = CMD_BUILD;
+    a->debug_wanted = 1;
+    a->debug_building = 1;
+    sb_set(&a->debug_prog, prog);
+    app_set_msg(a, "%s: building", tr(&a->cfg, "debug"));
+    (void)adapter;
+}
+
+static void app_debug_launch(App *a) {
+    char adapter[FLEAM_PATH];
+    if (!dap_find_adapter(adapter, sizeof(adapter))) return;
+    char cwd[FLEAM_PATH];
+    path_dir(cwd, sizeof(cwd), a->debug_prog.p != (CPLUS_NULLABLE char *)0 ? a->debug_prog.p : "/");
+    const char *run_cwd = a->root[0] ? a->root : cwd;
+    dap_launch_start(&a->dap, adapter, a->debug_prog.p != (CPLUS_NULLABLE char *)0 ? a->debug_prog.p : "", run_cwd);
+    a->debug_stopped_at = -1;
+    app_set_msg(a, "%s", tr(&a->cfg, "debugger_ready"));
+}
+
+static void app_debug_stop(App *a) {
+    if (a->dap.state != 0) {
+        if (a->dap.proc.active && a->dap.state >= 2) dap_request(&a->dap, "disconnect", "{\"terminateDebuggee\":true}");
+        dap_stop(&a->dap);
+        dap_init(&a->dap);
+    }
+    a->debug_wanted = 0;
+    a->debug_building = 0;
+    app_set_msg(a, "%s", tr(&a->cfg, "ready"));
+}
+
+/* Called from app_tick when the debug build finishes. */
+static void app_debug_after_build(App *a) {
+    if (!a->debug_wanted) return;
+    a->debug_wanted = 0;
+    if (a->proc.exit_code != 0) {
+        app_parse_diags(a);
+        app_set_msg(a, "Build failed");
+        return;
+    }
+    app_debug_launch(a);
+}
+
+/* ------------------------------------------------------------------ */
+/* file operations                                                     */
+/* ------------------------------------------------------------------ */
+static void app_delete_path(const char *path) {
+    struct stat st;
+    if (lstat(path, &st) != 0) return;
+    if (S_ISDIR(st.st_mode)) {
+        DIR *dp = opendir(path);
+        if (dp != (DIR *)0) {
+            struct dirent *de;
+            while ((de = readdir(dp)) != (struct dirent *)0) {
+                if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+                char child[FLEAM_PATH];
+                path_join(child, sizeof(child), path, de->d_name);
+                app_delete_path(child);
+            }
+            closedir(dp);
+        }
+        rmdir(path);
+    } else {
+        unlink(path);
+    }
+}
+
+static void app_resolve(App *a, const char *p, char *out, int cap) {
+    if (p[0] == '/' || a->root[0] == 0) {
+        path_norm(out, cap, p);
+    } else {
+        char jb[FLEAM_PATH];
+        path_join(jb, sizeof(jb), a->root, p);
+        path_norm(out, cap, jb);
+    }
+}
+
+static int app_file_create(App *a, const char *rel, int is_dir) {
+    if (a->root[0] == 0) return 0;
+    char full[FLEAM_PATH];
+    app_resolve(a, rel, full, sizeof(full));
+    if (path_exists(full)) { app_set_msg(a, "Already exists: %s", path_base(full)); return 0; }
+    if (is_dir) {
+        if (!mkdir_p(full)) { app_set_msg(a, "Cannot create folder"); return 0; }
+        app_console_f(a, "[new folder %s]\n", full);
+    } else {
+        if (!file_write(full, "", 0)) { app_set_msg(a, "Cannot create file"); return 0; }
+        app_console_f(a, "[new file %s]\n", full);
+    }
+    tree_refresh(&a->tree, a->root, 1);
+    proj_index_build(&a->index, a->root);
+    return 1;
+}
+
+static int app_file_rename(App *a, const char *from, const char *to) {
+    char f[FLEAM_PATH], t[FLEAM_PATH];
+    app_resolve(a, from, f, sizeof(f));
+    app_resolve(a, to, t, sizeof(t));
+    if (path_exists(t)) { app_set_msg(a, "Already exists: %s", path_base(t)); return 0; }
+    if (rename(f, t) != 0) { app_set_msg(a, "Rename failed"); return 0; }
+    for (int i = 0; i < a->ndocs; i++) {
+        if (strcmp(a->docs[i].path, f) == 0) {
+            cpyn(a->docs[i].path, FLEAM_PATH, t);
+            a->docs[i].lang = lang_from_path(t);
+            a->docs[i].dirty = 1;
+        }
+    }
+    tree_refresh(&a->tree, a->root, 1);
+    proj_index_build(&a->index, a->root);
+    app_console_f(a, "[renamed %s -> %s]\n", f, t);
+    return 1;
+}
+
+static int app_file_delete(App *a, const char *path) {
+    char f[FLEAM_PATH];
+    app_resolve(a, path, f, sizeof(f));
+    for (int i = 0; i < a->ndocs; i++) {
+        if (strcmp(a->docs[i].path, f) == 0) {
+            a->active = i;
+            if (lsp_is_ready(&a->lsp)) lsp_did_close(&a->lsp, &a->docs[i]);
+            doc_free(&a->docs[i]);
+            for (int j = i + 1; j < a->ndocs; j++) a->docs[j - 1] = a->docs[j];
+            a->ndocs--;
+            memset(&a->docs[a->ndocs], 0, sizeof(Doc));
+            doc_init(&a->docs[a->ndocs]);
+            if (a->active >= a->ndocs) a->active = a->ndocs - 1;
+            break;
+        }
+    }
+    app_delete_path(f);
+    tree_refresh(&a->tree, a->root, 1);
+    proj_index_build(&a->index, a->root);
+    app_console_f(a, "[deleted %s]\n", f);
+    return 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* breakpoints                                                         */
+/* ------------------------------------------------------------------ */
+static void app_toggle_breakpoint(App *a, int line) {
+    Doc *d = app_doc(a);
+    if (d == (CPLUS_NULLABLE Doc *)0) return;
+    if (line <= 0) line = doc_cur_line(d) + 1;
+    for (int i = 0; i < d->nbp; i++) {
+        if (d->bps[i] == line) {
+            for (int j = i + 1; j < d->nbp; j++) d->bps[j - 1] = d->bps[j];
+            d->nbp--;
+            if (a->dap.state >= 2) dap_set_breakpoints(&a->dap, d);
+            return;
+        }
+    }
+    if (d->nbp >= FLEAM_BPS) return;
+    d->bps[d->nbp++] = line;
+    /* keep sorted */
+    for (int i = d->nbp - 1; i > 0 && d->bps[i - 1] > d->bps[i]; i--) {
+        int tmp = d->bps[i];
+        d->bps[i] = d->bps[i - 1];
+        d->bps[i - 1] = tmp;
+    }
+    if (a->dap.state >= 2) dap_set_breakpoints(&a->dap, d);
+}
+
+static int app_has_bp(const Doc *d, int line) {
+    for (int i = 0; i < d->nbp; i++) if (d->bps[i] == line) return 1;
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* prompt handling (rename / new / delete / open folder / eval / goto) */
+/* ------------------------------------------------------------------ */
+static void app_prompt_open(App *a, int kind, const char *initial) {
+    a->prompt_kind = kind;
+    sb_set(&a->prompt_text, initial != (const char *)0 ? initial : "");
+}
+
+static void app_prompt_accept(App *a) {
+    int kind = a->prompt_kind;
+    const char *text = a->prompt_text.p != (CPLUS_NULLABLE char *)0 ? a->prompt_text.p : "";
+    a->prompt_kind = PROMPT_NONE;
+    if (kind == PROMPT_OPENFOLDER) {
+        app_set_root(a, text);
+        return;
+    }
+    if (kind == PROMPT_GOTO) {
+        int line = atoi(text);
+        Doc *d = app_doc(a);
+        if (d != (CPLUS_NULLABLE Doc *)0 && line > 0) {
+            d->pos = line_col_to_pos(d->text, d->len, line - 1, 0);
+            d->anchor = -1;
+        }
+        return;
+    }
+    if (kind == PROMPT_EVAL) {
+        if (a->dap.state == 4) dap_evaluate(&a->dap, text);
+        else app_set_msg(a, "Not paused");
+        return;
+    }
+    if (text[0] == 0) return;
+    if (kind == PROMPT_NEWFILE) {
+        char rel[FLEAM_PATH];
+        cpyn(rel, sizeof(rel), a->prompt_target[0] ? a->prompt_target : "");
+        if (rel[0]) {
+            char joined[FLEAM_PATH];
+            path_join(joined, sizeof(joined), rel, text);
+            if (app_file_create(a, joined, 0)) app_open_tab(a, joined, 0, 0);
+        } else if (app_file_create(a, text, 0)) {
+            app_open_tab(a, text, 0, 0);
+        }
+        return;
+    }
+    if (kind == PROMPT_NEWFOLDER) {
+        app_file_create(a, text, 1);
+        return;
+    }
+    if (kind == PROMPT_RENAME) {
+        char target[FLEAM_PATH];
+        cpyn(target, sizeof(target), a->prompt_target);
+        path_dir(target, sizeof(target), target);
+        char joined[FLEAM_PATH];
+        path_join(joined, sizeof(joined), target, text);
+        app_file_rename(a, a->prompt_target, joined);
+        return;
+    }
+    if (kind == PROMPT_DELETE) {
+        if (a->prompt_target[0]) app_file_delete(a, a->prompt_target);
+        return;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* action dispatch (shared by the keymap and the headless driver)      */
+/* ------------------------------------------------------------------ */
+static int app_action(App *a, const char *name) {
+    Doc *d = app_doc(a);
+    if (!strcmp(name, "save")) app_save(a);
+    else if (!strcmp(name, "close_tab")) app_close_tab(a);
+    else if (!strcmp(name, "new_file")) app_prompt_open(a, PROMPT_NEWFILE, "");
+    else if (!strcmp(name, "rename")) {
+        Doc *td = d;
+        if (td != (CPLUS_NULLABLE Doc *)0 && td->path[0]) {
+            cpyn(a->prompt_target, sizeof(a->prompt_target), td->path);
+            app_prompt_open(a, PROMPT_RENAME, path_base(td->path));
+        }
+    }
+    else if (!strcmp(name, "find")) app_find_open(a, FIND_QUERY);
+    else if (!strcmp(name, "replace")) app_find_open(a, FIND_REPLACE);
+    else if (!strcmp(name, "find_folder")) app_find_open(a, FIND_FOLDER);
+    else if (!strcmp(name, "find_next")) {
+        const char *q = a->find_q.p != (CPLUS_NULLABLE char *)0 ? a->find_q.p : "";
+        if (d != (CPLUS_NULLABLE Doc *)0 && q[0]) doc_find(d, q, a->find_cs, 1, 1);
+    }
+    else if (!strcmp(name, "find_prev")) {
+        const char *q = a->find_q.p != (CPLUS_NULLABLE char *)0 ? a->find_q.p : "";
+        if (d != (CPLUS_NULLABLE Doc *)0 && q[0]) doc_find(d, q, a->find_cs, -1, 1);
+    }
+    else if (!strcmp(name, "find_toggle_case")) { a->find_cs = !a->find_cs; app_find_refresh_all(a); }
+    else if (!strcmp(name, "replace_one")) app_replace_one(a);
+    else if (!strcmp(name, "replace_all")) app_replace_all(a);
+    else if (!strcmp(name, "check")) app_run_command(a, CMD_CHECK);
+    else if (!strcmp(name, "test")) app_run_command(a, CMD_TEST);
+    else if (!strcmp(name, "run")) app_run_command(a, CMD_RUN);
+    else if (!strcmp(name, "build")) app_run_command(a, CMD_BUILD);
+    else if (!strcmp(name, "stop")) { app_stop_command(a); app_debug_stop(a); }
+    else if (!strcmp(name, "debug_toggle")) app_debug_start(a);
+    else if (!strcmp(name, "step_over")) dap_step(&a->dap, "next");
+    else if (!strcmp(name, "step_into")) dap_step(&a->dap, "stepIn");
+    else if (!strcmp(name, "step_out")) dap_step(&a->dap, "stepOut");
+    else if (!strcmp(name, "breakpoint_toggle")) app_toggle_breakpoint(a, 0);
+    else if (!strcmp(name, "undo")) { if (d != (CPLUS_NULLABLE Doc *)0 && doc_undo(d)) { app_touch(a); } }
+    else if (!strcmp(name, "redo")) { if (d != (CPLUS_NULLABLE Doc *)0 && doc_redo(d)) { app_touch(a); } }
+    else if (!strcmp(name, "cut")) {
+        if (d != (CPLUS_NULLABLE Doc *)0 && doc_cut(d, &a->clip)) app_touch(a);
+    }
+    else if (!strcmp(name, "copy")) {
+        if (d != (CPLUS_NULLABLE Doc *)0) doc_copy(d, &a->clip);
+    }
+    else if (!strcmp(name, "paste")) {
+        if (d != (CPLUS_NULLABLE Doc *)0 && a->clip.len > 0) {
+            doc_insert_edit(d, a->clip.p != (CPLUS_NULLABLE char *)0 ? a->clip.p : "", a->clip.len);
+            app_touch(a);
+        }
+    }
+    else if (!strcmp(name, "select_all")) { if (d != (CPLUS_NULLABLE Doc *)0) doc_select_all(d); }
+    else if (!strcmp(name, "hover")) app_hover_here(a);
+    else if (!strcmp(name, "goto_def")) app_goto_def(a);
+    else if (!strcmp(name, "back")) app_back(a);
+    else if (!strcmp(name, "complete")) { app_candidates_refresh(a); if (lsp_is_ready(&a->lsp) && d != (CPLUS_NULLABLE Doc *)0) { app_lsp_sync(a); lsp_complete(&a->lsp, d); } }
+    else if (!strcmp(name, "accept_complete")) app_accept_completion(a);
+    else if (!strcmp(name, "open_folder")) app_prompt_open(a, PROMPT_OPENFOLDER, a->root);
+    else if (!strcmp(name, "shortcuts")) a->shortcuts_open = !a->shortcuts_open;
+    else if (!strcmp(name, "sidebar_files")) a->sidebar = 0;
+    else if (!strcmp(name, "sidebar_problems")) a->sidebar = 1;
+    else if (!strcmp(name, "sidebar_debug")) a->sidebar = 2;
+    else if (!strcmp(name, "toggle_live_errors")) {
+        a->cfg.live_errors = !a->cfg.live_errors;
+        if (a->cfg.live_errors) {
+            a->lsp_wanted = 1;
+            if (a->lsp.state == 0) lsp_start(&a->lsp, a->cfg.lsp_cmd, a->root, a->self);
+        } else {
+            if (a->lsp.state != 0) lsp_stop(&a->lsp);
+            lsp_init(&a->lsp);
+            a->lsp_wanted = 0;
+        }
+    }
+    else if (!strcmp(name, "quit")) a->quit = 1;
+    else if (!strcmp(name, "eval")) app_prompt_open(a, PROMPT_EVAL, "");
+    else if (!strcmp(name, "goto_line")) app_prompt_open(a, PROMPT_GOTO, "");
+    else return 0;
+    return 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* the periodic tick: console process, language server, debugger       */
+/* ------------------------------------------------------------------ */
+static void app_tick(App *a) {
+    /* console command */
+    if (a->proc_running) {
+        char buf[4096];
+        for (int r = 0; r < 16; r++) {
+            int got = proc_read(&a->proc, buf, (int)sizeof(buf) - 1);
+            if (got <= 0) break;
+            buf[got] = 0;
+            app_console(a, buf, got);
+            sb_addn(&a->proc_out, buf, got);
+        }
+        if (proc_poll_exit(&a->proc)) {
+            /* drain */
+            for (int r = 0; r < 16; r++) {
+                int got = proc_read(&a->proc, buf, (int)sizeof(buf) - 1);
+                if (got <= 0) break;
+                buf[got] = 0;
+                app_console(a, buf, got);
+                sb_addn(&a->proc_out, buf, got);
+            }
+            proc_close_fd(&a->proc.fd_out);
+            int kind = a->proc_kind;
+            app_finish_command(a);
+            if (kind == CMD_BUILD && a->debug_building) {
+                a->debug_building = 0;
+                app_debug_after_build(a);
+            }
+        }
+    }
+
+    /* language server */
+    if (a->lsp_wanted && a->lsp.state == 0 && a->cfg.lsp_cmd[0] && a->root[0]) {
+        lsp_start(&a->lsp, a->cfg.lsp_cmd, a->root, a->self);
+        if (a->lsp.state == 1) app_console_s(a, "[lsp] starting\n");
+    }
+    if (a->lsp.state != 0) {
+        int before_state = a->lsp.state;
+        lsp_poll(&a->lsp, a->docs, FLEAM_MAX_TABS);
+        if (before_state == 1 && a->lsp.state == 2) {
+            app_console_s(a, "[lsp] ready\n");
+            app_set_msg(a, "%s", tr(&a->cfg, "lsp_ready"));
+            for (int i = 0; i < a->ndocs; i++) {
+                if (a->docs[i].path[0]) {
+                    a->doc_ver[i]++;
+                    lsp_did_open(&a->lsp, &a->docs[i]);
+                }
+            }
+        }
+        if (a->lsp.diag_ver != a->lsp_seen_diag) {
+            a->lsp_seen_diag = a->lsp.diag_ver;
+            Doc *dl = app_doc(a);
+            if (dl != (CPLUS_NULLABLE Doc *)0 && dl->ndiag > 0) {
+                app_console_f(a, "\n$ lsp check %s\n", path_base(dl->path));
+                for (int k = 0; k < dl->ndiag && k < FLEAM_DIAGS; k++) {
+                    Diag *g = &dl->diags[k];
+                    app_console_f(a, "%s:%d:%d: %s: %s\n", path_base(dl->path), g->line, g->col + 1,
+                                  g->severity == 0 ? "error" : (g->severity == 1 ? "warning" : "note"), g->msg);
+                }
+            }
+        }
+        if (before_state == 1 && a->lsp.state == 3) {
+            app_console_s(a, "[lsp] server exited\n");
+            app_set_msg(a, "%s", tr(&a->cfg, "lsp_off"));
+        }
+        if (a->lsp.cand_ver != a->lsp_cand_ver) {
+            a->lsp_cand_ver = a->lsp.cand_ver;
+            if (a->cand_active) {
+                Doc *d = app_doc(a);
+                if (d != (CPLUS_NULLABLE Doc *)0) {
+                    int p = d->pos;
+                    while (p > 0 && is_ident_ch((unsigned char)d->text[p - 1])) p--;
+                    a->cand_start = p;
+                    a->ncands = 0;
+                    for (int i = 0; i < a->lsp.ncands && a->ncands < CAND_MAX; i++) a->cands[a->ncands++] = a->lsp.cands[i];
+                    /* the local list is a superset when the server has no answer */
+                    if (a->ncands == 0) app_candidates_refresh(a);
+                    a->cand_sel = 0;
+                }
+            }
+        }
+        if (a->lsp.hover_ver != a->lsp_seen_hover) {
+            a->lsp_seen_hover = a->lsp.hover_ver;
+            if (a->hover_active && a->lsp.hover_text.len > 0) {
+                sb_clear(&a->hover);
+                sb_add(&a->hover, a->lsp.hover_text.p != (CPLUS_NULLABLE char *)0 ? a->lsp.hover_text.p : "");
+                a->hover_time = now_ms();
+            }
+        }
+        if (a->lsp.def_ver != a->lsp_seen_def) {
+            a->lsp_seen_def = a->lsp.def_ver;
+            if (a->lsp.def_file[0]) {
+                app_open_tab(a, a->lsp.def_file, a->lsp.def_line, 0);
+                app_set_msg(a, "Definition: %s:%d", path_base(a->lsp.def_file), a->lsp.def_line);
+            }
+        }
+        /* debounce edits: tell the server after a short pause */
+        if (a->change_pending && now_ms() - a->last_edit_ms > 350) {
+            a->change_pending = 0;
+            Doc *d = app_doc(a);
+            if (lsp_is_ready(&a->lsp) && d != (CPLUS_NULLABLE Doc *)0 && d->path[0]) {
+                a->doc_ver[a->active]++;
+                lsp_did_change(&a->lsp, d, a->doc_ver[a->active]);
+            } else if (a->cfg.live_errors && !a->proc_running && d != (CPLUS_NULLABLE Doc *)0 && d->path[0] && a->cfg.check_cmd[0]) {
+                app_run_command(a, CMD_LIVE);
+            }
+        }
+    } else if (a->change_pending && now_ms() - a->last_edit_ms > 600 && a->cfg.live_errors) {
+        a->change_pending = 0;
+        Doc *d = app_doc(a);
+        if (!a->proc_running && d != (CPLUS_NULLABLE Doc *)0 && d->path[0] && a->cfg.check_cmd[0]) app_run_command(a, CMD_LIVE);
+    }
+
+    /* debugger */
+    if (a->dap.state != 0) {
+        int before = a->dap.state;
+        dap_poll(&a->dap);
+        if (a->dap.log_dirty) {
+            a->dap.log_dirty = 0;
+            if (a->dap.log.p != (CPLUS_NULLABLE char *)0 && a->dap.log.len > 0) {
+                app_console(a, a->dap.log.p, a->dap.log.len);
+                sb_clear(&a->dap.log);
+            }
+        }
+        if (a->dap.state == 2 && a->dap.launched && a->dap.conf_seq < 0) {
+            for (int i = 0; i < a->ndocs; i++) if (a->docs[i].nbp > 0) dap_set_breakpoints(&a->dap, &a->docs[i]);
+            dap_configure_done(&a->dap);
+            app_console_s(a, "[debug] running\n");
+        }
+        if (a->dap.state == 4 && a->dap.stop_ver != a->debug_stopped_at && a->dap.nframes > 0) {
+            a->debug_stopped_at = a->dap.stop_ver;
+            if (a->dap.stop_file[0]) {
+                app_open_tab(a, a->dap.stop_file, a->dap.stop_line, 0);
+                Doc *sd = app_doc(a);
+                if (sd != (CPLUS_NULLABLE Doc *)0) {
+                    sd->pos = line_col_to_pos(sd->text, sd->len, a->dap.stop_line - 1, 0);
+                    sd->anchor = -1;
+                }
+            }
+            app_set_msg(a, "%s @ %s:%d", tr(&a->cfg, "stopped"), a->dap.stop_file[0] ? path_base(a->dap.stop_file) : "?", a->dap.stop_line);
+        }
+        if (a->dap.state == 5) {
+            app_console_s(a, "\n[debug] program finished\n");
+            dap_stop(&a->dap);
+            dap_init(&a->dap);
+            a->debug_stopped_at = -1;
+            app_set_msg(a, "%s", tr(&a->cfg, "done"));
+        }
+        if (a->dap.state == 6) {
+            app_console_s(a, "[debug] adapter failed\n");
+            dap_stop(&a->dap);
+            dap_init(&a->dap);
+            app_set_msg(a, "%s", tr(&a->cfg, "debugger_error"));
+        }
+    }
+}
+
+/* Runs the tick until nothing is pending, up to timeout_ms. */
+static void app_wait_idle(App *a, int timeout_ms) {
+    long long start = now_ms();
+    for (;;) {
+        app_tick(a);
+        int busy = a->proc_running;
+        if (!busy && a->lsp.state == 0) break;
+        if (!busy) {
+            /* let the language server deliver anything already queued */
+            if (a->lsp.state == 2 || a->lsp.state == 1) {
+                if (now_ms() - start > 120) break;
+            } else break;
+        }
+        if (now_ms() - start > timeout_ms) break;
+        msleep(5);
+    }
+    app_tick(a);
+}
+
+/* Waits for the language server to deliver diagnostics after an edit. */
+static void app_wait_lsp(App *a, int timeout_ms) {
+    long long start = now_ms();
+    if (!lsp_is_ready(&a->lsp)) return;
+    while (now_ms() - start < timeout_ms) {
+        app_tick(a);
+        int handled = lsp_poll(&a->lsp, a->docs, FLEAM_MAX_TABS);
+        if (handled > 0) {
+            /* got traffic; give a moment for the diagnostics notification */
+            long long t2 = now_ms();
+            while (now_ms() - t2 < 350) {
+                if (lsp_poll(&a->lsp, a->docs, FLEAM_MAX_TABS) > 0) t2 = now_ms();
+                msleep(4);
+            }
+            break;
+        }
+        msleep(4);
+    }
+}
+
+#endif

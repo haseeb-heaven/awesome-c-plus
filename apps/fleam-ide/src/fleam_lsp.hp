@@ -1,0 +1,772 @@
+/* fleam_lsp.hp — the language-server conversation (JSON-RPC 2.0 over
+ * Content-Length framed stdio).
+ *
+ * Two halves live here:
+ *   - the client the IDE runs against a server process (completion,
+ *     hover, definition and live diagnostics from publishDiagnostics);
+ *   - `fleam-ide --lsp`, a small C+ language server that uses the C+
+ *     compiler's own `c+ check` for diagnostics and the project index
+ *     for completion / hover / definition.  The IDE can therefore talk
+ *     to itself, and to `blood lsp` for Blood projects.
+ */
+#ifndef FLEAM_LSP_HP
+#define FLEAM_LSP_HP
+
+#include "fleam_core.hp"
+#include "fleam_json.hp"
+#include "fleam_proc.hp"
+
+static void lsp_uri(Str *p, const char *path) {
+    sb_ch(p, '"');
+    json_file_uri(p, path);
+    sb_ch(p, '"');
+}
+
+/* ------------------------------------------------------------------ */
+/* Content-Length framing                                              */
+/* ------------------------------------------------------------------ */
+static int frame_take(Str *inbuf, Str *out) {
+    if (inbuf->p == (CPLUS_NULLABLE char *)0) return 0;
+    /* find header terminator */
+    int hdr_end = -1;
+    for (int i = 0; i + 3 < inbuf->len; i++) {
+        if (inbuf->p[i] == '\r' && inbuf->p[i + 1] == '\n' && inbuf->p[i + 2] == '\r' && inbuf->p[i + 3] == '\n') { hdr_end = i; break; }
+    }
+    if (hdr_end < 0) return 0;
+    int len = -1;
+    for (int i = 0; i < hdr_end; i++) {
+        if ((inbuf->p[i] == 'C' || inbuf->p[i] == 'c') && !strncasecmp(inbuf->p + i, "content-length:", 15)) {
+            len = atoi(inbuf->p + i + 15);
+            break;
+        }
+    }
+    if (len < 0) {
+        /* malformed header: drop it */
+        int drop = hdr_end + 4;
+        memmove(inbuf->p, inbuf->p + drop, (size_t)(inbuf->len - drop));
+        inbuf->len -= drop;
+        inbuf->p[inbuf->len] = 0;
+        return 0;
+    }
+    if (inbuf->len < hdr_end + 4 + len) return 0;
+    sb_clear(out);
+    sb_addn(out, inbuf->p + hdr_end + 4, len);
+    int drop = hdr_end + 4 + len;
+    memmove(inbuf->p, inbuf->p + drop, (size_t)(inbuf->len - drop));
+    inbuf->len -= drop;
+    if (inbuf->p != (CPLUS_NULLABLE char *)0) inbuf->p[inbuf->len] = 0;
+    return 1;
+}
+
+static void frame_write_fd(int fd, const char *body, int len) {
+    char hdr[64];
+    int hl = snprintf(hdr, sizeof(hdr), "Content-Length: %d\r\n\r\n", len);
+    if (write(fd, hdr, (size_t)hl) != hl) return;
+    int sent = 0;
+    while (sent < len) {
+        ssize_t w = write(fd, body + sent, (size_t)(len - sent));
+        if (w <= 0) break;
+        sent += (int)w;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* client                                                              */
+/* ------------------------------------------------------------------ */
+typedef struct LspClient {
+    Proc proc;
+    int state;      /* 0 off, 1 starting, 2 ready, 3 failed */
+    int next_id;
+    int init_id;
+    int complete_id;
+    int hover_id;
+    int def_id;
+    int pid_log;
+    Str inbuf;
+    Cand cands[CAND_MAX];
+    int ncands;
+    int cand_ver;
+    Str hover_text;
+    int hover_ver;
+    char def_file[FLEAM_PATH];
+    int def_line;
+    int def_ver;
+    int diag_ver;
+    int messages;
+} LspClient;
+
+static void lsp_init(LspClient *c) {
+    memset(c, 0, sizeof(*c));
+    proc_init(&c->proc);
+    sb_init(&c->inbuf);
+    sb_init(&c->hover_text);
+    c->next_id = 1;
+    c->complete_id = -1;
+    c->hover_id = -1;
+    c->def_id = -1;
+}
+
+static void lsp_stop(LspClient *c) {
+    if (c->proc.active) proc_kill(&c->proc);
+    c->state = 0;
+    sb_free(&c->inbuf);
+    sb_free(&c->hover_text);
+}
+
+static void lsp_send_raw(LspClient *c, const char *json) {
+    if (!c->proc.active) return;
+    char hdr[64];
+    int hl = snprintf(hdr, sizeof(hdr), "Content-Length: %d\r\n\r\n", (int)strlen(json));
+    proc_write(&c->proc, hdr, hl);
+    proc_write(&c->proc, json, (int)strlen(json));
+}
+
+static void lsp_request(LspClient *c, int *id_out, const char *method, const char *params) {
+    int id = c->next_id++;
+    if (id_out != (int *)0) *id_out = id;
+    Str m;
+    sb_init(&m);
+    sb_fmt(&m, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"method\":\"%s\",\"params\":%s}", id, method, params);
+    lsp_send_raw(c, m.p != (CPLUS_NULLABLE char *)0 ? m.p : "{}");
+    sb_free(&m);
+}
+
+static void lsp_notify(LspClient *c, const char *method, const char *params) {
+    Str m;
+    sb_init(&m);
+    sb_fmt(&m, "{\"jsonrpc\":\"2.0\",\"method\":\"%s\",\"params\":%s}", method, params);
+    lsp_send_raw(c, m.p != (CPLUS_NULLABLE char *)0 ? m.p : "{}");
+    sb_free(&m);
+}
+
+static void lsp_start(LspClient *c, const char *cmd, const char *root, const char *self) {
+    lsp_stop(c);
+    lsp_init(c);
+    char full[FLEAM_PATH * 2];
+    cmd_expand(full, sizeof(full), cmd, "", root, self);
+    if (full[0] == 0) { c->state = 3; return; }
+    if (!proc_spawn_sh(&c->proc, full, 1, 0)) { c->state = 3; return; }
+    c->state = 1;
+    Str params;
+    sb_init(&params);
+    sb_add(&params, "{\"processId\":null,\"clientInfo\":{\"name\":\"fleam-ide\"},\"rootUri\":\"");
+    json_file_uri(&params, root);
+    sb_add(&params, "\",\"capabilities\":{\"textDocument\":{\"completion\":{\"completionItem\":{\"snippetSupport\":false}},\"hover\":{\"contentFormat\":[\"plaintext\"]},\"definition\":{},\"publishDiagnostics\":{}}}}");
+    lsp_request(c, &c->init_id, "initialize", params.p != (CPLUS_NULLABLE char *)0 ? params.p : "{}");
+    sb_free(&params);
+}
+
+static int lsp_is_ready(LspClient *c) { return c->state == 2 && c->proc.active; }
+
+static void lsp_did_open(LspClient *c, Doc *d) {
+    if (!lsp_is_ready(c)) return;
+    Str p;
+    sb_init(&p);
+    sb_add(&p, "{\"textDocument\":{\"uri\":");
+    lsp_uri(&p, d->path);
+    sb_fmt(&p, ",\"languageId\":\"%s\",\"version\":1,\"text\":", d->lang == LANG_BLOOD ? "blood" : "cplus");
+    json_quote(&p, d->text == (CPLUS_NULLABLE char *)0 ? "" : d->text);
+    sb_add(&p, "}}");
+    lsp_notify(c, "textDocument/didOpen", p.p != (CPLUS_NULLABLE char *)0 ? p.p : "{}");
+    sb_free(&p);
+}
+
+static void lsp_did_change(LspClient *c, Doc *d, int version) {
+    if (!lsp_is_ready(c)) return;
+    Str p;
+    sb_init(&p);
+    sb_add(&p, "{\"textDocument\":{\"uri\":");
+    lsp_uri(&p, d->path);
+    sb_fmt(&p, ",\"version\":%d},\"contentChanges\":[{\"text\":", version);
+    json_quote(&p, d->text == (CPLUS_NULLABLE char *)0 ? "" : d->text);
+    sb_add(&p, "}]}");
+    lsp_notify(c, "textDocument/didChange", p.p != (CPLUS_NULLABLE char *)0 ? p.p : "{}");
+    sb_free(&p);
+}
+
+static void lsp_did_save(LspClient *c, Doc *d) {
+    if (!lsp_is_ready(c)) return;
+    Str p;
+    sb_init(&p);
+    sb_add(&p, "{\"textDocument\":{\"uri\":");
+    lsp_uri(&p, d->path);
+    sb_add(&p, "}}");
+    lsp_notify(c, "textDocument/didSave", p.p != (CPLUS_NULLABLE char *)0 ? p.p : "{}");
+    sb_free(&p);
+}
+
+static void lsp_did_close(LspClient *c, Doc *d) {
+    if (!lsp_is_ready(c)) return;
+    Str p;
+    sb_init(&p);
+    sb_add(&p, "{\"textDocument\":{\"uri\":");
+    lsp_uri(&p, d->path);
+    sb_add(&p, "}}");
+    lsp_notify(c, "textDocument/didClose", p.p != (CPLUS_NULLABLE char *)0 ? p.p : "{}");
+    sb_free(&p);
+}
+
+static void lsp_position_params(Str *p, const Doc *d) {
+    int line = 0, col = 0;
+    pos_to_line_col(d->text, d->len, d->pos, &line, &col);
+    sb_add(p, "{\"textDocument\":{\"uri\":");
+    lsp_uri(p, d->path);
+    sb_fmt(p, "},\"position\":{\"line\":%d,\"character\":%d}}", line, col);
+}
+
+static void lsp_complete(LspClient *c, Doc *d) {
+    if (!lsp_is_ready(c)) return;
+    Str p;
+    sb_init(&p);
+    sb_add(&p, "{\"textDocument\":{\"uri\":");
+    lsp_uri(&p, d->path);
+    sb_fmt(&p, "},\"position\":{\"line\":%d,\"character\":%d}}", doc_cur_line(d), doc_cur_col(d));
+    /* use the context-free form so both servers accept it */
+    sb_free(&p);
+    sb_init(&p);
+    lsp_position_params(&p, d);
+    lsp_request(c, &c->complete_id, "textDocument/completion", p.p != (CPLUS_NULLABLE char *)0 ? p.p : "{}");
+    sb_free(&p);
+}
+
+static void lsp_hover(LspClient *c, Doc *d) {
+    if (!lsp_is_ready(c)) return;
+    Str p;
+    sb_init(&p);
+    lsp_position_params(&p, d);
+    lsp_request(c, &c->hover_id, "textDocument/hover", p.p != (CPLUS_NULLABLE char *)0 ? p.p : "{}");
+    sb_free(&p);
+}
+
+static void lsp_definition(LspClient *c, Doc *d) {
+    if (!lsp_is_ready(c)) return;
+    Str p;
+    sb_init(&p);
+    lsp_position_params(&p, d);
+    lsp_request(c, &c->def_id, "textDocument/definition", p.p != (CPLUS_NULLABLE char *)0 ? p.p : "{}");
+    sb_free(&p);
+}
+
+static const char *lsp_kind_name(const char *k) {
+    if (!strcmp(k, "2")) return "method";
+    if (!strcmp(k, "3")) return "fn";
+    if (!strcmp(k, "5")) return "field";
+    if (!strcmp(k, "6")) return "var";
+    if (!strcmp(k, "7")) return "class";
+    if (!strcmp(k, "22")) return "struct";
+    if (!strcmp(k, "14")) return "keyword";
+    return "word";
+}
+
+static void lsp_handle_message(LspClient *c, CPLUS_NULLABLE JVal *msg, Doc *docs, int ndocs) {
+    if (msg == (CPLUS_NULLABLE JVal *)0) return;
+    c->messages++;
+    CPLUS_NULLABLE JVal *idv = json_get(msg, "id");
+    CPLUS_NULLABLE JVal *method = json_get(msg, "method");
+    CPLUS_NULLABLE JVal *result = json_get(msg, "result");
+    CPLUS_NULLABLE JVal *params = json_get(msg, "params");
+    if (idv != (CPLUS_NULLABLE JVal *)0 && method == (CPLUS_NULLABLE JVal *)0) {
+        int id = json_int(idv, -1);
+        if (id == c->init_id && c->state == 1) {
+            c->state = 2;
+            lsp_notify(c, "initialized", "{}");
+            return;
+        }
+        if (id == c->complete_id && result != (CPLUS_NULLABLE JVal *)0) {
+            CPLUS_NULLABLE JVal *arr = result;
+            if (arr->type == J_OBJ) arr = json_get(arr, "items");
+            if (arr != (CPLUS_NULLABLE JVal *)0 && arr->type == J_ARR) {
+                c->ncands = 0;
+                for (int i = 0; i < arr->nitems && c->ncands < CAND_MAX; i++) {
+                    CPLUS_NULLABLE JVal *it = arr->items[i];
+                    const char *label = json_str(json_get(it, "label"), "");
+                    if (label[0] == 0) continue;
+                    const char *kind = lsp_kind_name(json_str(json_get(it, "kind"), ""));
+                    const char *detail = json_str(json_get(it, "detail"), "");
+                    cand_add(c->cands, &c->ncands, CAND_MAX, label, kind, detail);
+                }
+                c->cand_ver++;
+            }
+            return;
+        }
+        if (id == c->hover_id && result != (CPLUS_NULLABLE JVal *)0) {
+            CPLUS_NULLABLE JVal *contents = json_get(result, "contents");
+            sb_clear(&c->hover_text);
+            if (contents != (CPLUS_NULLABLE JVal *)0) {
+                if (contents->type == J_STR) sb_add(&c->hover_text, json_str(contents, ""));
+                else if (contents->type == J_OBJ) sb_add(&c->hover_text, json_str(json_get(contents, "value"), ""));
+                else if (contents->type == J_ARR) {
+                    for (int i = 0; i < contents->nitems; i++) {
+                        CPLUS_NULLABLE JVal *e = contents->items[i];
+                        if (e->type == J_STR) sb_add(&c->hover_text, json_str(e, ""));
+                        else if (e->type == J_OBJ) { sb_add(&c->hover_text, json_str(json_get(e, "value"), "")); sb_add(&c->hover_text, "\n"); }
+                    }
+                }
+            }
+            c->hover_ver++;
+            return;
+        }
+        if (id == c->def_id && result != (CPLUS_NULLABLE JVal *)0) {
+            CPLUS_NULLABLE JVal *loc = result;
+            if (loc->type == J_ARR && loc->nitems > 0) loc = loc->items[0];
+            if (loc != (CPLUS_NULLABLE JVal *)0 && loc->type == J_OBJ) {
+                const char *uri = json_str(json_get(loc, "uri"), "");
+                if (uri[0]) {
+                    json_uri_path(c->def_file, sizeof(c->def_file), uri);
+                    CPLUS_NULLABLE JVal *range = json_get(loc, "range");
+                    CPLUS_NULLABLE JVal *start = json_get(range, "start");
+                    c->def_line = json_int(json_get(start, "line"), 0) + 1;
+                    c->def_ver++;
+                }
+            }
+            return;
+        }
+        return;
+    }
+    if (method != (CPLUS_NULLABLE JVal *)0) {
+        const char *m = json_str(method, "");
+        if (!strcmp(m, "textDocument/publishDiagnostics") && params != (CPLUS_NULLABLE JVal *)0) {
+            const char *uri = json_str(json_get(params, "uri"), "");
+            char path[FLEAM_PATH];
+            json_uri_path(path, sizeof(path), uri);
+            CPLUS_NULLABLE JVal *diags = json_get(params, "diagnostics");
+            int applied = 0;
+            for (int k = 0; k < ndocs; k++) {
+                Doc *d = &docs[k];
+                if (d->path[0] == 0 || strcmp(d->path, path) != 0) continue;
+                doc_clear_diags(d);
+                if (diags != (CPLUS_NULLABLE JVal *)0 && diags->type == J_ARR) {
+                    for (int i = 0; i < diags->nitems && d->ndiag < FLEAM_DIAGS; i++) {
+                        CPLUS_NULLABLE JVal *g = diags->items[i];
+                        CPLUS_NULLABLE JVal *range = json_get(g, "range");
+                        CPLUS_NULLABLE JVal *start = json_get(range, "start");
+                        CPLUS_NULLABLE JVal *end = json_get(range, "end");
+                        int line = json_int(json_get(start, "line"), 0) + 1;
+                        int col = json_int(json_get(start, "character"), 0);
+                        int ecol = json_int(json_get(end, "character"), col + 1);
+                        int sev = json_int(json_get(g, "severity"), 1);
+                        int fs = sev == 1 ? 0 : (sev == 2 ? 1 : 2);
+                        const char *message = json_str(json_get(g, "message"), "");
+                        doc_add_diag(d, line, col, ecol, fs, message);
+                    }
+                }
+                applied = 1;
+            }
+            if (applied) c->diag_ver++;
+        }
+    }
+}
+
+/* Reads whatever the server has sent and applies it.  Returns messages handled. */
+static int lsp_poll(LspClient *c, Doc *docs, int ndocs) {
+    if (!c->proc.active) return 0;
+    int handled = 0;
+    char buf[8192];
+    int got;
+    for (int round = 0; round < 32; round++) {
+        got = proc_read(&c->proc, buf, (int)sizeof(buf) - 1);
+        if (got <= 0) break;
+        buf[got] = 0;
+        sb_addn(&c->inbuf, buf, got);
+        Str body;
+        sb_init(&body);
+        while (frame_take(&c->inbuf, &body)) {
+            CPLUS_NULLABLE JVal *msg = json_parse(body.p != (CPLUS_NULLABLE char *)0 ? body.p : "", body.len);
+            if (msg != (CPLUS_NULLABLE JVal *)0) {
+                lsp_handle_message(c, msg, docs, ndocs);
+                jfree(msg);
+                handled++;
+            }
+        }
+        sb_free(&body);
+    }
+    if (c->state == 1 && !c->proc.active) c->state = 3;
+    return handled;
+}
+
+/* ------------------------------------------------------------------ */
+/* server: fleam-ide --lsp                                             */
+/* ------------------------------------------------------------------ */
+typedef struct LspServerDoc {
+    char uri[FLEAM_PATH];
+    char path[FLEAM_PATH];
+    int lang;
+    CPLUS_NULLABLE char *text;
+    int len;
+    int version;
+} LspServerDoc;
+
+#define LSP_SERVER_DOCS 32
+
+typedef struct LspServer {
+    LspServerDoc docs[LSP_SERVER_DOCS];
+    int ndocs;
+    char root[FLEAM_PATH];
+    ProjIndex ix;
+    long long index_time_ms;
+    char self[FLEAM_PATH];
+    Str inbuf;
+    Str out;
+    int initialized;
+} LspServer;
+
+static void lsrv_send(LspServer *s, const char *json) {
+    frame_write_fd(1, json, (int)strlen(json));
+}
+
+static void lsrv_respond(LspServer *s, CPLUS_NULLABLE JVal *idv, const char *result_json) {
+    Str m;
+    sb_init(&m);
+    if (idv != (CPLUS_NULLABLE JVal *)0 && idv->type == J_STR) {
+        sb_add(&m, "{\"jsonrpc\":\"2.0\",\"id\":");
+        json_quote(&m, idv->str != (CPLUS_NULLABLE char *)0 ? idv->str : "");
+        sb_add(&m, ",\"result\":");
+    } else {
+        sb_fmt(&m, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":", json_int(idv, 0));
+    }
+    sb_add(&m, result_json);
+    sb_ch(&m, '}');
+    lsrv_send(s, m.p != (CPLUS_NULLABLE char *)0 ? m.p : "{}");
+    sb_free(&m);
+}
+
+static void lsrv_notify(LspServer *s, const char *method, const char *params_json) {
+    Str m;
+    sb_init(&m);
+    sb_fmt(&m, "{\"jsonrpc\":\"2.0\",\"method\":\"%s\",\"params\":%s}", method, params_json);
+    lsrv_send(s, m.p != (CPLUS_NULLABLE char *)0 ? m.p : "{}");
+    sb_free(&m);
+}
+
+static CPLUS_NULLABLE LspServerDoc *lsrv_find(LspServer *s, const char *uri) {
+    for (int i = 0; i < s->ndocs; i++) if (strcmp(s->docs[i].uri, uri) == 0) return &s->docs[i];
+    return (CPLUS_NULLABLE LspServerDoc *)0;
+}
+
+static void lsrv_free_doc(LspServerDoc *d) {
+    if (d->text != (CPLUS_NULLABLE char *)0) free(d->text);
+    d->text = (CPLUS_NULLABLE char *)0;
+    d->len = 0;
+}
+
+static CPLUS_NULLABLE LspServerDoc *lsrv_put(LspServer *s, const char *uri, const char *path, const char *text, int len) {
+    CPLUS_NULLABLE LspServerDoc *d = lsrv_find(s, uri);
+    if (d == (CPLUS_NULLABLE LspServerDoc *)0) {
+        if (s->ndocs >= LSP_SERVER_DOCS) return (CPLUS_NULLABLE LspServerDoc *)0;
+        d = &s->docs[s->ndocs++];
+        memset(d, 0, sizeof(*d));
+        cpyn(d->uri, sizeof(d->uri), uri);
+        cpyn(d->path, sizeof(d->path), path);
+        d->lang = lang_from_path(path);
+    }
+    lsrv_free_doc(d);
+    d->text = (char *)malloc((size_t)len + 1);
+    if (d->text == (CPLUS_NULLABLE char *)0) return (CPLUS_NULLABLE LspServerDoc *)0;
+    if (len > 0) memcpy(d->text, text, (size_t)len);
+    d->text[len] = 0;
+    d->len = len;
+    return d;
+}
+
+/* Runs the compiler on the document's text and publishes diagnostics. */
+static void lsrv_check(LspServer *s, LspServerDoc *d) {
+    Str params;
+    sb_init(&params);
+    sb_add(&params, "{\"uri\":");
+    json_quote(&params, d->uri);
+    sb_add(&params, ",\"diagnostics\":[");
+    int count = 0;
+    if (d->lang == LANG_CPLUS || d->lang == LANG_BLOOD) {
+        char dir[FLEAM_PATH];
+        path_dir(dir, sizeof(dir), d->path);
+        /* Write the unsaved text next to the file so relative includes resolve. */
+        char tmp[FLEAM_PATH];
+        snprintf(tmp, sizeof(tmp), "%s/.fleam-check-%d-%s", dir, (int)getpid(), path_base(d->path));
+        int tmp_lang = lang_from_path(tmp);
+        if (tmp_lang == LANG_TEXT) {
+            /* extension lost: append the original extension */
+            const char *ext = path_ext(d->path);
+            int tl = (int)strlen(tmp);
+            snprintf(tmp + tl, sizeof(tmp) - (size_t)tl, "%s", ext);
+        }
+        int wrote = file_write(tmp, d->text != (CPLUS_NULLABLE char *)0 ? d->text : "", d->len);
+        if (wrote) {
+            Doc td;
+            doc_init(&td);
+            cpyn(td.path, sizeof(td.path), tmp);
+            td.lang = d->lang;
+            td.text = (char *)malloc((size_t)d->len + 1);
+            if (td.text != (CPLUS_NULLABLE char *)0) {
+                if (d->len > 0) memcpy(td.text, d->text, (size_t)d->len);
+                td.text[d->len] = 0;
+                td.len = d->len;
+                td.cap = d->len + 1;
+            }
+            Str out;
+            sb_init(&out);
+            if (d->lang == LANG_BLOOD) {
+                proc_run_sync("blood check . 2>&1", &out, 8000);
+            } else {
+                char cmd[FLEAM_PATH * 3];
+                snprintf(cmd, sizeof(cmd), "c+ check '%s' 2>&1", tmp);
+                proc_run_sync(cmd, &out, 15000);
+            }
+            diag_parse_output(&td, out.p != (CPLUS_NULLABLE char *)0 ? out.p : "", s->root[0] ? s->root : dir);
+            for (int i = 0; i < td.ndiag; i++) {
+                if (count > 0) sb_ch(&params, ',');
+                Diag *g = &td.diags[i];
+                sb_fmt(&params, "{\"range\":{\"start\":{\"line\":%d,\"character\":%d},\"end\":{\"line\":%d,\"character\":%d}},\"severity\":%d,\"source\":\"c+\",\"message\":",
+                       g->line - 1, g->col, g->line - 1, g->end_col, g->severity == 0 ? 1 : (g->severity == 1 ? 2 : 3));
+                json_quote(&params, g->msg);
+                sb_ch(&params, '}');
+                count++;
+            }
+            sb_free(&out);
+            doc_free(&td);
+            unlink(tmp);
+        }
+    }
+    sb_add(&params, "]}");
+    lsrv_notify(s, "textDocument/publishDiagnostics", params.p != (CPLUS_NULLABLE char *)0 ? params.p : "{}");
+    sb_free(&params);
+}
+
+static void lsrv_ensure_index(LspServer *s) {
+    long long t = now_ms();
+    if (s->ix.built && t - s->index_time_ms < 2000) return;
+    proj_index_build(&s->ix, s->root);
+    s->index_time_ms = t;
+}
+
+static void lsrv_handle(LspServer *s, CPLUS_NULLABLE JVal *msg) {
+    if (msg == (CPLUS_NULLABLE JVal *)0) return;
+    CPLUS_NULLABLE JVal *idv = json_get(msg, "id");
+    CPLUS_NULLABLE JVal *methodv = json_get(msg, "method");
+    CPLUS_NULLABLE JVal *params = json_get(msg, "params");
+    if (methodv == (CPLUS_NULLABLE JVal *)0) return;
+    const char *method = json_str(methodv, "");
+    if (!strcmp(method, "initialize")) {
+        if (params != (CPLUS_NULLABLE JVal *)0) {
+            const char *root_uri = json_str(json_get(params, "rootUri"), "");
+            if (root_uri[0]) json_uri_path(s->root, sizeof(s->root), root_uri);
+            if (s->root[0] == 0) {
+                const char *rp = json_str(json_get(params, "rootPath"), "");
+                if (rp[0]) cpyn(s->root, sizeof(s->root), rp);
+            }
+        }
+        s->initialized = 1;
+        lsrv_respond(s, idv, "{\"capabilities\":{\"textDocumentSync\":1,\"completionProvider\":{\"triggerCharacters\":[\".\"]},\"hoverProvider\":true,\"definitionProvider\":true}}");
+        return;
+    }
+    if (!strcmp(method, "initialized")) return;
+    if (!strcmp(method, "shutdown")) { lsrv_respond(s, idv, "null"); return; }
+    if (!strcmp(method, "exit")) { exit(0); }
+    if (!strcmp(method, "textDocument/didOpen") && params != (CPLUS_NULLABLE JVal *)0) {
+        CPLUS_NULLABLE JVal *td = json_get(params, "textDocument");
+        const char *uri = json_str(json_get(td, "uri"), "");
+        const char *text = json_str(json_get(td, "text"), "");
+        char path[FLEAM_PATH];
+        json_uri_path(path, sizeof(path), uri);
+        if (s->root[0] == 0) path_dir(s->root, sizeof(s->root), path);
+        CPLUS_NULLABLE LspServerDoc *d = lsrv_put(s, uri, path, text, (int)strlen(text));
+        if (d != (CPLUS_NULLABLE LspServerDoc *)0) lsrv_check(s, d);
+        return;
+    }
+    if (!strcmp(method, "textDocument/didChange") && params != (CPLUS_NULLABLE JVal *)0) {
+        CPLUS_NULLABLE JVal *td = json_get(params, "textDocument");
+        const char *uri = json_str(json_get(td, "uri"), "");
+        CPLUS_NULLABLE JVal *changes = json_get(params, "contentChanges");
+        CPLUS_NULLABLE LspServerDoc *d = lsrv_find(s, uri);
+        if (d == (CPLUS_NULLABLE LspServerDoc *)0) return;
+        if (changes != (CPLUS_NULLABLE JVal *)0 && changes->type == J_ARR && changes->nitems > 0) {
+            const char *text = json_str(json_get(changes->items[changes->nitems - 1], "text"), "");
+            int len = (int)strlen(text);
+            lsrv_free_doc(d);
+            d->text = (char *)malloc((size_t)len + 1);
+            if (d->text == (CPLUS_NULLABLE char *)0) return;
+            if (len > 0) memcpy(d->text, text, (size_t)len);
+            d->text[len] = 0;
+            d->len = len;
+        }
+        lsrv_check(s, d);
+        return;
+    }
+    if (!strcmp(method, "textDocument/didSave") && params != (CPLUS_NULLABLE JVal *)0) {
+        CPLUS_NULLABLE JVal *td = json_get(params, "textDocument");
+        const char *uri = json_str(json_get(td, "uri"), "");
+        CPLUS_NULLABLE LspServerDoc *d = lsrv_find(s, uri);
+        if (d != (CPLUS_NULLABLE LspServerDoc *)0) lsrv_check(s, d);
+        return;
+    }
+    if (!strcmp(method, "textDocument/didClose") && params != (CPLUS_NULLABLE JVal *)0) {
+        CPLUS_NULLABLE JVal *td = json_get(params, "textDocument");
+        const char *uri = json_str(json_get(td, "uri"), "");
+        for (int i = 0; i < s->ndocs; i++) {
+            if (strcmp(s->docs[i].uri, uri) == 0) {
+                lsrv_free_doc(&s->docs[i]);
+                for (int j = i + 1; j < s->ndocs; j++) s->docs[j - 1] = s->docs[j];
+                s->ndocs--;
+                break;
+            }
+        }
+        return;
+    }
+    if (!strcmp(method, "textDocument/completion") && params != (CPLUS_NULLABLE JVal *)0) {
+        CPLUS_NULLABLE JVal *td = json_get(params, "textDocument");
+        const char *uri = json_str(json_get(td, "uri"), "");
+        CPLUS_NULLABLE LspServerDoc *sd = lsrv_find(s, uri);
+        CPLUS_NULLABLE JVal *pos = json_get(params, "position");
+        int line = json_int(json_get(pos, "line"), 0);
+        int ch = json_int(json_get(pos, "character"), 0);
+        Str out;
+        sb_init(&out);
+        if (sd != (CPLUS_NULLABLE LspServerDoc *)0) {
+            lsrv_ensure_index(s);
+            Doc d;
+            doc_init(&d);
+            d.text = sd->text;
+            d.len = sd->len;
+            d.lang = sd->lang;
+            cpyn(d.path, sizeof(d.path), sd->path);
+            d.pos = line_col_to_pos(sd->text != (CPLUS_NULLABLE char *)0 ? sd->text : "", sd->len, line, ch);
+            d.anchor = -1;
+            Cand cands[CAND_MAX];
+            char prefix[64];
+            int n = doc_complete(&d, &s->ix, cands, CAND_MAX, prefix, sizeof(prefix));
+            sb_add(&out, "{\"isIncomplete\":false,\"items\":[");
+            for (int i = 0; i < n; i++) {
+                if (i > 0) sb_ch(&out, ',');
+                sb_add(&out, "{\"label\":");
+                json_quote(&out, cands[i].label);
+                sb_add(&out, ",\"kind\":");
+                const char *kd = cands[i].kind;
+                int k = 1;
+                if (!strcmp(kd, "keyword")) k = 14;
+                else if (!strcmp(kd, "fn")) k = 3;
+                else if (!strcmp(kd, "method")) k = 2;
+                else if (!strcmp(kd, "field")) k = 5;
+                else if (!strcmp(kd, "var")) k = 6;
+                else if (!strcmp(kd, "struct") || !strcmp(kd, "class")) k = 22;
+                sb_fmt(&out, "%d,\"detail\":", k);
+                json_quote(&out, cands[i].detail);
+                sb_ch(&out, '}');
+            }
+            sb_add(&out, "]}");
+        } else {
+            sb_add(&out, "{\"isIncomplete\":false,\"items\":[]}");
+        }
+        lsrv_respond(s, idv, out.p != (CPLUS_NULLABLE char *)0 ? out.p : "{}");
+        sb_free(&out);
+        return;
+    }
+    if (!strcmp(method, "textDocument/hover") && params != (CPLUS_NULLABLE JVal *)0) {
+        CPLUS_NULLABLE JVal *td = json_get(params, "textDocument");
+        const char *uri = json_str(json_get(td, "uri"), "");
+        CPLUS_NULLABLE LspServerDoc *sd = lsrv_find(s, uri);
+        CPLUS_NULLABLE JVal *pos = json_get(params, "position");
+        int line = json_int(json_get(pos, "line"), 0);
+        int ch = json_int(json_get(pos, "character"), 0);
+        Str out;
+        sb_init(&out);
+        int found = 0;
+        if (sd != (CPLUS_NULLABLE LspServerDoc *)0) {
+            lsrv_ensure_index(s);
+            Doc d;
+            doc_init(&d);
+            d.text = sd->text;
+            d.len = sd->len;
+            d.lang = sd->lang;
+            cpyn(d.path, sizeof(d.path), sd->path);
+            d.pos = line_col_to_pos(sd->text != (CPLUS_NULLABLE char *)0 ? sd->text : "", sd->len, line, ch);
+            Str text;
+            sb_init(&text);
+            int f = 0;
+            sym_lookup_at(&d, &s->ix, &text, &f, (char *)0, 0, (int *)0);
+            if (f) {
+                found = 1;
+                sb_add(&out, "{\"contents\":{\"kind\":\"plaintext\",\"value\":");
+                json_quote(&out, text.p != (CPLUS_NULLABLE char *)0 ? text.p : "");
+                sb_add(&out, "}}");
+            }
+            sb_free(&text);
+        }
+        if (!found) sb_add(&out, "null");
+        lsrv_respond(s, idv, out.p != (CPLUS_NULLABLE char *)0 ? out.p : "null");
+        sb_free(&out);
+        return;
+    }
+    if (!strcmp(method, "textDocument/definition") && params != (CPLUS_NULLABLE JVal *)0) {
+        CPLUS_NULLABLE JVal *td = json_get(params, "textDocument");
+        const char *uri = json_str(json_get(td, "uri"), "");
+        CPLUS_NULLABLE LspServerDoc *sd = lsrv_find(s, uri);
+        CPLUS_NULLABLE JVal *pos = json_get(params, "position");
+        int line = json_int(json_get(pos, "line"), 0);
+        int ch = json_int(json_get(pos, "character"), 0);
+        Str out;
+        sb_init(&out);
+        int found = 0;
+        if (sd != (CPLUS_NULLABLE LspServerDoc *)0) {
+            lsrv_ensure_index(s);
+            Doc d;
+            doc_init(&d);
+            d.text = sd->text;
+            d.len = sd->len;
+            cpyn(d.path, sizeof(d.path), sd->path);
+            d.pos = line_col_to_pos(sd->text != (CPLUS_NULLABLE char *)0 ? sd->text : "", sd->len, line, ch);
+            char tf[FLEAM_PATH];
+            int tl = 0;
+            Str text;
+            sb_init(&text);
+            int f = 0;
+            sym_lookup_at(&d, &s->ix, &text, &f, tf, sizeof(tf), &tl);
+            if (f) {
+                found = 1;
+                Str u;
+                sb_init(&u);
+                json_file_uri(&u, tf);
+                sb_add(&out, "{\"uri\":");
+                json_quote(&out, u.p != (CPLUS_NULLABLE char *)0 ? u.p : "");
+                sb_fmt(&out, ",\"range\":{\"start\":{\"line\":%d,\"character\":0},\"end\":{\"line\":%d,\"character\":0}}}", tl - 1, tl - 1);
+                sb_free(&u);
+            }
+            sb_free(&text);
+        }
+        if (!found) sb_add(&out, "null");
+        lsrv_respond(s, idv, out.p != (CPLUS_NULLABLE char *)0 ? out.p : "null");
+        sb_free(&out);
+        return;
+    }
+    if (idv != (CPLUS_NULLABLE JVal *)0) lsrv_respond(s, idv, "null");
+}
+
+static int lsp_serve(const char *self) {
+    LspServer *s = (LspServer *)calloc(1, sizeof(LspServer));
+    if (s == (LspServer *)0) return 1;
+    cpyn(s->self, sizeof(s->self), self != (const char *)0 ? self : "");
+    sb_init(&s->inbuf);
+    sb_init(&s->out);
+    char buf[8192];
+    int running = 1;
+    while (running) {
+        ssize_t r = read(0, buf, sizeof(buf));
+        if (r <= 0) break;
+        sb_addn(&s->inbuf, buf, (int)r);
+        Str body;
+        sb_init(&body);
+        while (frame_take(&s->inbuf, &body)) {
+            CPLUS_NULLABLE JVal *msg = json_parse(body.p != (CPLUS_NULLABLE char *)0 ? body.p : "", body.len);
+            if (msg != (CPLUS_NULLABLE JVal *)0) {
+                lsrv_handle(s, msg);
+                jfree(msg);
+            }
+        }
+        sb_free(&body);
+    }
+    proj_index_free(&s->ix);
+    sb_free(&s->inbuf);
+    sb_free(&s->out);
+    free(s);
+    return 0;
+}
+
+#endif

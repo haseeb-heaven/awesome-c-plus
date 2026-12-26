@@ -1,0 +1,1448 @@
+/* fleam_ui.hp — the SDL3 window: Fleam's own text UI.
+ *
+ * Logical canvas 1280x800, scaled to the window.  Layout: project tree /
+ * problems / debug sidebar on the left, tab bar, code editor with line
+ * numbers, breakpoint margin, selection and match highlights, inline error
+ * markers, find/replace bar, output panel, status bar; popups for
+ * completion, hover info and the shortcut table.
+ */
+#ifndef FLEAM_UI_HP
+#define FLEAM_UI_HP
+
+#include <SDL3/SDL.h>
+#include "fleam_app.hp"
+
+#define UI_W 1280
+#define UI_H 800
+#define CW 8
+#define LH 16
+
+typedef struct Col {
+    unsigned char r, g, b;
+} Col;
+
+typedef struct Theme {
+    Col bg, panel, panel2, border, text, dim, accent, sel, match, cur_match, err, warn, ok, tab_on, tab_off, gutter, caret, line_cur;
+    Col kw, type, str, com, num, pre, func, punct;
+} Theme;
+
+static Col col(int r, int g, int b) { Col c; c.r = (unsigned char)r; c.g = (unsigned char)g; c.b = (unsigned char)b; return c; }
+
+static void theme_set(Theme *t, const char *name) {
+    int light = name != (const char *)0 && !strcmp(name, "light");
+    if (light) {
+        t->bg = col(250, 250, 248); t->panel = col(238, 238, 234); t->panel2 = col(228, 228, 222);
+        t->border = col(196, 196, 190); t->text = col(32, 32, 36); t->dim = col(120, 120, 126);
+        t->accent = col(36, 94, 170); t->sel = col(190, 214, 246); t->match = col(250, 232, 150);
+        t->cur_match = col(246, 180, 90); t->err = col(190, 40, 40); t->warn = col(170, 120, 20);
+        t->ok = col(30, 130, 60); t->tab_on = col(250, 250, 248); t->tab_off = col(232, 232, 227);
+        t->gutter = col(150, 150, 156); t->caret = col(30, 30, 30); t->line_cur = col(240, 242, 246);
+        t->kw = col(140, 40, 150); t->type = col(30, 100, 150); t->str = col(170, 80, 20);
+        t->com = col(110, 130, 110); t->num = col(30, 130, 110); t->pre = col(150, 90, 40);
+        t->func = col(40, 80, 170); t->punct = col(90, 90, 96);
+    } else {
+        t->bg = col(16, 18, 26); t->panel = col(23, 26, 36); t->panel2 = col(30, 34, 48);
+        t->border = col(45, 52, 70); t->text = col(226, 230, 240); t->dim = col(120, 128, 148);
+        t->accent = col(90, 170, 255); t->sel = col(46, 70, 120); t->match = col(84, 74, 24);
+        t->cur_match = col(170, 130, 30); t->err = col(240, 90, 90); t->warn = col(230, 180, 70);
+        t->ok = col(90, 200, 130); t->tab_on = col(30, 34, 48); t->tab_off = col(20, 23, 32);
+        t->gutter = col(96, 106, 130); t->caret = col(240, 240, 220); t->line_cur = col(22, 26, 38);
+        t->kw = col(200, 130, 230); t->type = col(90, 180, 230); t->str = col(230, 160, 90);
+        t->com = col(100, 120, 106); t->num = col(120, 210, 180); t->pre = col(220, 180, 110);
+        t->func = col(120, 170, 255); t->punct = col(150, 160, 180);
+    }
+}
+
+typedef struct Ui {
+    SDL_Window *win;
+    SDL_Renderer *ren;
+    int win_w, win_h;
+    float scale;
+    float vx, vy;
+    int mx, my;
+    int hit;
+    Theme th;
+    /* layout */
+    int sidebar_w;
+    int top_h;
+    int tab_y, tab_h;
+    int ed_x, ed_y, ed_w, ed_h;
+    int con_y, con_h;
+    int status_y;
+    int code_dx; /* code start relative to ed_x */
+    int rows;
+    int console_scroll;
+    int problem_sel;
+    /* popup geometry */
+    int cand_x, cand_y, cand_w, cand_rows;
+    int hover_x, hover_y, hover_w;
+    int hit_x, hit_y, hit_w, hit_rows; /* find in folder list */
+    int find_box_y;
+    /* timing */
+    long long start_ms;
+    int quit_after_cleanup;
+} Ui;
+
+/* ------------------------------------------------------------------ */
+/* drawing helpers                                                     */
+/* ------------------------------------------------------------------ */
+static void fill(SDL_Renderer *r, int x, int y, int w, int h, Col c) {
+    SDL_FRect f;
+    f.x = (float)x; f.y = (float)y; f.w = (float)w; f.h = (float)h;
+    SDL_SetRenderDrawColor(r, c.r, c.g, c.b, 255);
+    SDL_RenderFillRect(r, &f);
+}
+
+static void outline(SDL_Renderer *r, int x, int y, int w, int h, Col c) {
+    SDL_FRect f;
+    f.x = (float)x; f.y = (float)y; f.w = (float)w; f.h = (float)h;
+    SDL_SetRenderDrawColor(r, c.r, c.g, c.b, 255);
+    SDL_RenderRect(r, &f);
+}
+
+static void hline(SDL_Renderer *r, int x, int y, int w, Col c) {
+    SDL_SetRenderDrawColor(r, c.r, c.g, c.b, 255);
+    SDL_RenderLine(r, (float)x, (float)y, (float)(x + w), (float)y);
+}
+
+static void tdraw(SDL_Renderer *r, int x, int y, const char *s, Col c) {
+    if (s == (const char *)0 || s[0] == 0) return;
+    SDL_SetRenderDrawColor(r, c.r, c.g, c.b, 255);
+    SDL_RenderDebugText(r, (float)x, (float)y, s);
+}
+
+/* Draws at most `maxchars` characters of s. */
+static void tdrawn(SDL_Renderer *r, int x, int y, const char *s, int n, int maxchars, Col c) {
+    if (n <= 0 || maxchars <= 0) return;
+    char buf[512];
+    int m = n < maxchars ? n : maxchars;
+    if (m > 510) m = 510;
+    if (s == (const char *)0) return;
+    memcpy(buf, s, (size_t)m);
+    buf[m] = 0;
+    tdraw(r, x, y, buf, c);
+}
+
+static int text_w(const char *s) {
+    return s == (const char *)0 ? 0 : (int)strlen(s) * CW;
+}
+
+/* ------------------------------------------------------------------ */
+/* geometry                                                            */
+/* ------------------------------------------------------------------ */
+static void ui_layout(Ui *u) {
+    u->sidebar_w = 236;
+    u->top_h = 24;
+    u->tab_y = 24;
+    u->tab_h = 24;
+    u->ed_x = u->sidebar_w;
+    u->ed_y = u->tab_y + u->tab_h;
+    u->con_h = 186;
+    u->status_y = UI_H - 22;
+    u->con_y = u->status_y - u->con_h;
+    u->ed_w = UI_W - u->sidebar_w;
+    u->ed_h = u->con_y - u->ed_y;
+    u->code_dx = 64;
+    u->rows = (u->ed_h - 6) / LH;
+}
+
+/* Maps a window pixel to logical canvas coordinates. */
+static void ui_to_logical(Ui *u, float wx, float wy, int *lx, int *ly) {
+    float sc = u->scale > 0.01f ? u->scale : 1.0f;
+    *lx = (int)((wx - u->vx) / sc);
+    *ly = (int)((wy - u->vy) / sc);
+}
+
+static void ui_update_scale(Ui *u) {
+    if (u->win_w <= 0 || u->win_h <= 0) { u->scale = 1.0f; u->vx = 0; u->vy = 0; return; }
+    float sx = (float)u->win_w / (float)UI_W;
+    float sy = (float)u->win_h / (float)UI_H;
+    u->scale = sx < sy ? sx : sy;
+    u->vx = ((float)u->win_w - (float)UI_W * u->scale) * 0.5f;
+    u->vy = ((float)u->win_h - (float)UI_H * u->scale) * 0.5f;
+}
+
+/* ------------------------------------------------------------------ */
+/* editor helpers                                                      */
+/* ------------------------------------------------------------------ */
+static int ui_state_at_line(const Doc *d, int line) {
+    int st = HL_ST_NORMAL;
+    int l = 0;
+    int i = 0;
+    Tok toks[64];
+    while (i < d->len && l < line) {
+        int start = i;
+        while (i < d->len && d->text[i] != '\n') i++;
+        char lbuf[512];
+        int ll = i - start;
+        int cn = ll < 511 ? ll : 511;
+        memcpy(lbuf, d->text + start, (size_t)cn);
+        hl_line(lbuf, cn, d->lang, &st, toks, 64);
+        l++;
+        if (i < d->len) i++;
+    }
+    return st;
+}
+
+/* Finds the tab rectangle for tab i. Returns its x and width. */
+static void ui_tab_rect(App *a, int i, int *tx, int *tw) {
+    int x = 236 + 4;
+    for (int k = 0; k < i && k < a->ndocs; k++) {
+        int nm = (int)strlen(path_base(a->docs[k].path));
+        int w = nm * CW + 34;
+        if (w < 96) w = 96;
+        if (w > 170) w = 170;
+        x += w + 2;
+    }
+    int nm = i < a->ndocs ? (int)strlen(path_base(a->docs[i].path)) : 0;
+    int w = nm * CW + 34;
+    if (w < 96) w = 96;
+    if (w > 170) w = 170;
+    *tx = x;
+    *tw = w;
+}
+
+static void ui_tab_at(App *a, int mx, int my, int *tab, int *on_close) {
+    *tab = -1;
+    *on_close = 0;
+    if (my < 24 || my >= 48) return;
+    for (int i = 0; i < a->ndocs; i++) {
+        int tx = 0, tw = 0;
+        ui_tab_rect(a, i, &tx, &tw);
+        if (mx >= tx && mx < tx + tw) {
+            *tab = i;
+            if (mx >= tx + tw - 18) *on_close = 1;
+            return;
+        }
+    }
+}
+
+/* Parses "path:line:col:" or "path:line:" from a console line.
+ * Returns 1 on success. */
+static int parse_error_location(const char *line, char *file, int fcap, int *lno, int *cno) {
+    const char *s = line;
+    while (*s == ' ' || *s == '\t') s++;
+    if (*s == 0 || *s == '$' || *s == '[') return 0;
+    char *first = (char *)0;
+    for (int i = 0; s[i]; i++) if (s[i] == ':') { first = (char *)s + i; break; }
+    if (first == (char *)0 || first[1] < '0' || first[1] > '9') return 0;
+    int fl = (int)(first - s);
+    if (fl <= 0 || fl >= fcap) return 0;
+    memcpy(file, s, (size_t)fl);
+    file[fl] = 0;
+    const char *rest = first + 1;
+    int l = atoi(rest);
+    int c = 1;
+    const char *c2 = strchr(rest, ':');
+    if (c2 != (const char *)0 && c2[1] >= '0' && c2[1] <= '9') c = atoi(c2 + 1);
+    *lno = l;
+    *cno = c;
+    return l > 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* sidebar                                                             */
+/* ------------------------------------------------------------------ */
+static void ui_sidebar_buttons(App *a, Ui *u, int *bx, int *by, int *bw, int *bh) {
+    (void)a;
+    *bx = 4;
+    *by = u->status_y - 24;
+    *bw = 54;
+    *bh = 18;
+}
+
+static void ui_draw_sidebar(App *a, Ui *u) {
+    SDL_Renderer *r = u->ren;
+    Theme *t = &u->th;
+    int sw = u->sidebar_w;
+    fill(r, 0, u->top_h, sw, UI_H - u->top_h, t->panel);
+    fill(r, sw - 1, u->top_h, 1, UI_H - u->top_h, t->border);
+    /* sidebar tabs */
+    const char *names[3];
+    names[0] = tr(&a->cfg, "project");
+    names[1] = tr(&a->cfg, "problems");
+    names[2] = tr(&a->cfg, "debug");
+    int tw = sw / 3;
+    for (int i = 0; i < 3; i++) {
+        int x = i * tw;
+        Col bg = a->sidebar == i ? t->panel2 : t->panel;
+        fill(r, x, u->top_h, tw - 1, 20, bg);
+        if (a->sidebar == i) hline(r, x, u->top_h + 20, tw - 1, t->accent);
+        tdraw(r, x + 8, u->top_h + 6, names[i], a->sidebar == i ? t->text : t->dim);
+    }
+    hline(r, 0, u->top_h + 21, sw, t->border);
+    int y0 = u->top_h + 26;
+    if (a->sidebar == 0) {
+        /* project tree */
+        int top = a->tree.scroll;
+        int rows = (u->con_y - y0 - 30) / 15;
+        if (a->tree.sel < top) top = a->tree.sel;
+        if (a->tree.sel >= top + rows) top = a->tree.sel - rows + 1;
+        if (top < 0) top = 0;
+        a->tree.scroll = top;
+        for (int i = 0; i < rows && top + i < a->tree.n; i++) {
+            TreeEntry *e = &a->tree.e[top + i];
+            int y = y0 + i * 15;
+            int sel = (top + i == a->tree.sel);
+            if (sel) fill(r, 0, y - 1, sw - 1, 15, t->sel);
+            int x = 8 + e->depth * 10;
+            if (e->is_dir) {
+                int open = tree_is_expanded(&a->tree, e->path);
+                tdraw(r, x, y, open ? "-" : "+", t->accent);
+            }
+            tdrawn(r, x + 10, y, e->name, (int)strlen(e->name), (sw - x - 16) / CW, e->is_dir ? t->accent : t->text);
+        }
+        if (a->tree.n == 0) tdraw(r, 10, y0, tr(&a->cfg, "no_folder"), t->dim);
+        /* file operation buttons */
+        int bx = 4, by = u->status_y - 26, bw = 52, bh = 18;
+        const char *labels[4];
+        labels[0] = "+F";
+        labels[1] = "+D";
+        labels[2] = "REN";
+        labels[3] = "DEL";
+        for (int i = 0; i < 4; i++) {
+            int x = bx + i * (bw + 4);
+            fill(r, x, by, bw, bh, t->panel2);
+            outline(r, x, by, bw, bh, t->border);
+            tdraw(r, x + 10, by + 5, labels[i], t->text);
+        }
+    } else if (a->sidebar == 1) {
+        Doc *d = app_doc(a);
+        int rows = (u->con_y - y0) / 30;
+        if (d == (CPLUS_NULLABLE Doc *)0 || d->ndiag == 0) {
+            tdraw(r, 10, y0, tr(&a->cfg, "no_matches"), t->dim);
+        } else {
+            for (int i = 0; i < d->ndiag && i < rows; i++) {
+                Diag *g = &d->diags[i];
+                int y = y0 + i * 30;
+                Col c = g->severity == 0 ? t->err : (g->severity == 1 ? t->warn : t->dim);
+                char head[64];
+                snprintf(head, sizeof(head), "%s:%d", tr(&a->cfg, "line"), g->line);
+                tdraw(r, 10, y, head, c);
+                tdrawn(r, 10, y + 13, g->msg, (int)strlen(g->msg), (sw - 18) / CW, t->text);
+            }
+        }
+    } else {
+        /* debug panel */
+        int y = y0;
+        Doc *d = app_doc(a);
+        tdraw(r, 10, y, tr(&a->cfg, "breakpoints"), t->accent);
+        y += 16;
+        if (d != (CPLUS_NULLABLE Doc *)0) {
+            for (int i = 0; i < d->nbp && i < 6; i++) {
+                char ln[32];
+                snprintf(ln, sizeof(ln), "%s %d", tr(&a->cfg, "line"), d->bps[i]);
+                tdraw(r, 18, y, ln, t->text);
+                y += 14;
+            }
+        }
+        y += 6;
+        tdraw(r, 10, y, tr(&a->cfg, "call_stack"), t->accent);
+        y += 16;
+        if (a->dap.state == 4) {
+            for (int i = 0; i < a->dap.nframes && i < 6; i++) {
+                int sel = i == a->dap.frame_sel;
+                if (sel) fill(r, 4, y - 1, sw - 12, 14, t->sel);
+                char fl[128];
+                snprintf(fl, sizeof(fl), "%s:%d", a->dap.frames[i].name, a->dap.frames[i].line);
+                tdrawn(r, 14, y, fl, (int)strlen(fl), (sw - 24) / CW, t->text);
+                y += 14;
+            }
+            y += 6;
+            tdraw(r, 10, y, tr(&a->cfg, "variables"), t->accent);
+            y += 16;
+            int maxv = (u->con_y - y - 16) / 14;
+            for (int i = 0; i < a->dap.nvars && i < maxv; i++) {
+                char vl[200];
+                snprintf(vl, sizeof(vl), "%s = %s", a->dap.vars[i].name, a->dap.vars[i].value);
+                tdrawn(r, 14, y, vl, (int)strlen(vl), (sw - 24) / CW, t->text);
+                y += 14;
+            }
+        } else {
+            tdraw(r, 14, y, tr(&a->cfg, "ready"), t->dim);
+            y += 16;
+            tdraw(r, 14, y, "F6 debug  F9 breakpoint", t->dim);
+        }
+    }
+}
+
+/* Clicks inside the sidebar. */
+static int ui_click_sidebar(App *a, Ui *u, int mx, int my) {
+    int sw = u->sidebar_w;
+    if (mx >= sw) return 0;
+    if (my >= u->top_h && my < u->top_h + 21) {
+        int idx = mx / (sw / 3);
+        if (idx < 0) idx = 0;
+        if (idx > 2) idx = 2;
+        a->sidebar = idx;
+        return 1;
+    }
+    int y0 = u->top_h + 26;
+    if (a->sidebar == 0) {
+        int by = u->status_y - 26;
+        if (my >= by && my < by + 18) {
+            int bi = (mx - 4) / 56;
+            char base[FLEAM_PATH];
+            base[0] = 0;
+            if (a->tree.sel >= 0 && a->tree.sel < a->tree.n) {
+                cpyn(base, sizeof(base), a->tree.e[a->tree.sel].path);
+                if (!a->tree.e[a->tree.sel].is_dir) path_dir(base, sizeof(base), base);
+            } else if (a->root[0]) cpyn(base, sizeof(base), a->root);
+            cpyn(a->prompt_target, sizeof(a->prompt_target), base);
+            if (bi == 0) app_prompt_open(a, PROMPT_NEWFILE, "");
+            else if (bi == 1) app_prompt_open(a, PROMPT_NEWFOLDER, "");
+            else if (bi == 2 && a->tree.sel < a->tree.n) app_prompt_open(a, PROMPT_RENAME, a->tree.e[a->tree.sel].name);
+            else if (bi == 3 && a->tree.sel < a->tree.n) {
+                cpyn(a->prompt_target, sizeof(a->prompt_target), a->tree.e[a->tree.sel].path);
+                app_prompt_open(a, PROMPT_DELETE, "");
+            }
+            return 1;
+        }
+        int rows = (u->con_y - y0 - 30) / 15;
+        int row = (my - y0) / 15;
+        int idx = a->tree.scroll + row;
+        if (my >= y0 && row < rows && idx >= 0 && idx < a->tree.n) {
+            a->tree.sel = idx;
+            TreeEntry *e = &a->tree.e[idx];
+            if (e->is_dir) {
+                if (tree_is_expanded(&a->tree, e->path)) tree_collapse(&a->tree, e->path);
+                else tree_expand(&a->tree, e->path);
+                tree_refresh(&a->tree, a->root, 1);
+            } else {
+                app_open_tab(a, e->path, 0, 0);
+            }
+            return 1;
+        }
+        return 1;
+    }
+    if (a->sidebar == 1) {
+        Doc *d = app_doc(a);
+        int row = (my - y0) / 30;
+        if (d != (CPLUS_NULLABLE Doc *)0 && my >= y0 && row >= 0 && row < d->ndiag) {
+            u->problem_sel = row;
+            Diag *g = &d->diags[row];
+            d->pos = line_col_to_pos(d->text, d->len, g->line - 1, g->col);
+            d->anchor = -1;
+            d->want_col = -1;
+            return 1;
+        }
+        return 1;
+    }
+    if (a->sidebar == 2 && a->dap.state == 4) {
+        /* frame list starts at y0 + 16 */
+        int fy = y0 + 16;
+        int row = (my - fy) / 14;
+        if (my >= fy && row >= 0 && row < a->dap.nframes) {
+            dap_select_frame(&a->dap, row);
+            return 1;
+        }
+    }
+    return 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* code editor                                                         */
+/* ------------------------------------------------------------------ */
+static void ui_draw_editor(App *a, Ui *u) {
+    SDL_Renderer *r = u->ren;
+    Theme *t = &u->th;
+    Doc *d = app_doc(a);
+    fill(r, u->ed_x, u->ed_y, u->ed_w, u->ed_h, t->bg);
+    if (d == (CPLUS_NULLABLE Doc *)0) {
+        const char *hint = "No file open — Ctrl+O opens a folder, click a file in the tree";
+        tdraw(r, u->ed_x + 30, u->ed_y + 30, hint, t->dim);
+        return;
+    }
+    int rows = u->rows;
+    int cur_line = doc_cur_line(d);
+    int cur_col = doc_cur_col(d);
+    int max_cols = (u->ed_w - u->code_dx - 12) / CW;
+    if (max_cols < 8) max_cols = 8;
+    /* keep the caret on screen */
+    if (cur_line < d->scroll_line) d->scroll_line = cur_line;
+    if (cur_line >= d->scroll_line + rows) d->scroll_line = cur_line - rows + 1;
+    if (cur_col < d->scroll_col) d->scroll_col = cur_col;
+    if (cur_col >= d->scroll_col + max_cols) d->scroll_col = cur_col - max_cols + 1;
+    if (d->scroll_col > 0 && cur_col >= d->scroll_col + max_cols) d->scroll_col = cur_col - max_cols + 1;
+    int last_line = doc_line_count(d) - 1;
+    int max_scroll = last_line - rows + 1;
+    if (max_scroll < 0) max_scroll = 0;
+    if (d->scroll_line > max_scroll) d->scroll_line = max_scroll;
+    if (d->scroll_line < 0) d->scroll_line = 0;
+
+    int st = ui_state_at_line(d, d->scroll_line);
+    int sel_from = 0, sel_to = 0;
+    doc_sel_range(d, &sel_from, &sel_to);
+    const char *query = a->find_q.p != (CPLUS_NULLABLE char *)0 ? a->find_q.p : "";
+    int qlen = (int)strlen(query);
+    int code_x = u->ed_x + u->code_dx;
+    char lbuf[1024];
+
+    for (int row = 0; row < rows; row++) {
+        int line = d->scroll_line + row;
+        if (line > last_line) break;
+        int y = u->ed_y + 3 + row * LH;
+        int ls = 0, le = 0;
+        doc_line_range(d, line, &ls, &le);
+        int ll = le - ls;
+        if (line == cur_line) fill(r, u->ed_x, y - 1, u->ed_w, LH, t->line_cur);
+        /* gutter line number */
+        char num[16];
+        snprintf(num, sizeof(num), "%4d", line + 1);
+        tdraw(r, u->ed_x + 4, y, num, line == cur_line ? t->text : t->gutter);
+        /* breakpoint marker */
+        if (app_has_bp(d, line + 1)) fill(r, u->ed_x + 44, y + 4, 8, 8, t->err);
+        /* error marker */
+        Diag *g = doc_diag_at_line(d, line + 1);
+        if (g != (CPLUS_NULLABLE Diag *)0) {
+            Col mc = g->severity == 0 ? t->err : (g->severity == 1 ? t->warn : t->dim);
+            fill(r, u->ed_x + 45, y + 15, 7, 1, mc);
+        }
+        /* selection */
+        int sf = sel_from > ls ? sel_from : ls;
+        int st2 = sel_to < le ? sel_to : le;
+        if (st2 > sf) {
+            int cx1 = code_x + (sf - ls - d->scroll_col) * CW;
+            int cx2 = code_x + (st2 - ls - d->scroll_col) * CW;
+            if (cx2 > code_x) fill(r, cx1 < code_x ? code_x : cx1, y, cx2 - (cx1 < code_x ? code_x : cx1), LH, t->sel);
+        }
+        /* find match highlights */
+        if (qlen > 0) {
+            for (int at = 0; at + qlen <= ll; at++) {
+                if (!match_at(d->text + ls, ll, at, query, qlen, a->find_cs)) continue;
+                int is_cur = doc_has_sel(d) && ls + at == (sel_from < sel_to ? sel_from : sel_from) && (sel_to - sel_from == qlen);
+                int hx1 = code_x + (at - d->scroll_col) * CW;
+                int hx2 = code_x + (at + qlen - d->scroll_col) * CW;
+                if (hx2 > code_x && hx1 < u->ed_x + u->ed_w) fill(r, hx1 < code_x ? code_x : hx1, y - 1, hx2 - (hx1 < code_x ? code_x : hx1), LH, is_cur ? t->cur_match : t->match);
+                at += qlen - 1;
+            }
+        }
+        /* tokens */
+        int cn = ll < 1023 ? ll : 1023;
+        if (ll > 0) memcpy(lbuf, d->text + ls, (size_t)cn);
+        else lbuf[0] = 0;
+        int state = st;
+        Tok toks[160];
+        int nt = hl_line(lbuf, cn, d->lang, &state, toks, 160);
+        int max_x = u->ed_x + u->ed_w - 4;
+        if (nt == 0 && cn > 0) {
+            tdrawn(r, code_x - d->scroll_col * CW, y, lbuf, cn, max_cols, t->text);
+        }
+        for (int i = 0; i < nt; i++) {
+            Tok *tk = &toks[i];
+            int x = code_x + (tk->start - d->scroll_col) * CW;
+            if (x + tk->len * CW <= code_x || x >= max_x) continue;
+            Col c = t->text;
+            switch (tk->kind) {
+            case TK_KEYWORD: c = t->kw; break;
+            case TK_TYPE: c = t->type; break;
+            case TK_STRING: c = t->str; break;
+            case TK_COMMENT: c = t->com; break;
+            case TK_NUMBER: c = t->num; break;
+            case TK_PREPROC: c = t->pre; break;
+            case TK_FUNC: c = t->func; break;
+            case TK_PUNCT: c = t->punct; break;
+            default: c = t->text; break;
+            }
+            int dx = 0;
+            if (x < code_x) dx = (code_x - x) / CW;
+            int avail = (max_x - (x + dx * CW)) / CW;
+            tdrawn(r, x + dx * CW, y, lbuf + tk->start + dx, tk->len - dx, avail, c);
+        }
+        /* inline error text at the end of the line */
+        if (g != (CPLUS_NULLABLE Diag *)0) {
+            char msg[200];
+            snprintf(msg, sizeof(msg), "  | %s", g->msg);
+            int ex = code_x + (ll - d->scroll_col) * CW;
+            if (ex < u->ed_x + 40) ex = u->ed_x + 40;
+            int avail = (u->ed_x + u->ed_w - ex - 6) / CW;
+            if (avail > 6) tdrawn(r, ex, y, msg, (int)strlen(msg), avail, g->severity == 0 ? t->err : t->warn);
+        }
+        /* caret */
+        if (line == cur_line && ((SDL_GetTicks() - (Uint64)u->start_ms) / 500) % 2 == 0) {
+            int cx = code_x + (cur_col - d->scroll_col) * CW;
+            if (cx >= code_x - 2 && cx < max_x) fill(r, cx, y, 2, LH - 2, t->caret);
+        }
+        st = state;
+    }
+    /* breakpoint margin hover hint: none */
+    outline(r, u->ed_x, u->ed_y, u->ed_w, u->ed_h, t->border);
+}
+
+/* Editor mouse: returns 1 when the click was consumed. */
+static int ui_click_editor(App *a, Ui *u, int mx, int my) {
+    if (mx < u->ed_x || mx >= u->ed_x + u->ed_w || my < u->ed_y || my >= u->ed_y + u->ed_h) return 0;
+    Doc *d = app_doc(a);
+    if (d == (CPLUS_NULLABLE Doc *)0) return 1;
+    int row = (my - u->ed_y - 3) / LH;
+    if (row < 0) row = 0;
+    int line = d->scroll_line + row;
+    int lines = doc_line_count(d);
+    if (line >= lines) line = lines - 1;
+    /* breakpoint margin: a click puts or takes away a breakpoint */
+    if (mx < u->ed_x + 56) {
+        app_toggle_breakpoint(a, line + 1);
+        return 1;
+    }
+    int col = (mx - (u->ed_x + u->code_dx)) / CW + d->scroll_col;
+    if (col < 0) col = 0;
+    d->pos = line_col_to_pos(d->text, d->len, line, col);
+    d->anchor = -1;
+    d->want_col = col;
+    a->cand_active = 0;
+    a->hover_active = 0;
+    a->find_mode = FIND_OFF;
+    return 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* find bar / prompt / popups                                          */
+/* ------------------------------------------------------------------ */
+static void ui_find_rect(App *a, Ui *u, int *fx, int *fy, int *fw) {
+    *fw = 560;
+    *fx = u->ed_x + u->ed_w - *fw - 8;
+    *fy = u->ed_y + 4;
+    (void)a;
+}
+
+static void ui_draw_find(App *a, Ui *u) {
+    if (a->find_mode == FIND_OFF) return;
+    SDL_Renderer *r = u->ren;
+    Theme *t = &u->th;
+    int fx = 0, fy = 0, fw = 0;
+    ui_find_rect(a, u, &fx, &fy, &fw);
+    int replace = a->find_mode == FIND_REPLACE;
+    int folder = a->find_mode == FIND_FOLDER;
+    int bh = replace ? 56 : 34;
+    fill(r, fx, fy, fw, bh, t->panel2);
+    outline(r, fx, fy, fw, bh, t->accent);
+    u->find_box_y = fy + bh;
+    const char *qlabel = folder ? tr(&a->cfg, "find_folder") : tr(&a->cfg, "find");
+    tdraw(r, fx + 6, fy + 8, qlabel, t->accent);
+    int qx = fx + 6 + 10 * CW;
+    fill(r, qx, fy + 5, fw - (qx - fx) - 76, 16, t->bg);
+    if (a->find_field == 0) outline(r, qx, fy + 5, fw - (qx - fx) - 76, 16, t->accent);
+    tdrawn(r, qx + 3, fy + 8, a->find_q.p != (CPLUS_NULLABLE char *)0 ? a->find_q.p : "", a->find_q.len, (fw - (qx - fx) - 82) / CW, t->text);
+    /* Aa toggle */
+    int ax = fx + fw - 72;
+    fill(r, ax, fy + 4, 26, 18, a->find_cs ? t->accent : t->panel);
+    tdraw(r, ax + 7, fy + 8, tr(&a->cfg, "match_case"), a->find_cs ? t->bg : t->text);
+    char cnt[40];
+    snprintf(cnt, sizeof(cnt), "%d", a->find_hits);
+    tdraw(r, ax + 32, fy + 8, cnt, a->find_hits > 0 ? t->ok : t->dim);
+    if (replace) {
+        tdraw(r, fx + 6, fy + 33, tr(&a->cfg, "replace"), t->accent);
+        int rx = qx;
+        fill(r, rx, fy + 29, fw - (rx - fx) - 142, 16, t->bg);
+        if (a->find_field == 1) outline(r, rx, fy + 29, fw - (rx - fx) - 142, 16, t->accent);
+        tdrawn(r, rx + 3, fy + 32, a->find_rep.p != (CPLUS_NULLABLE char *)0 ? a->find_rep.p : "", a->find_rep.len, (fw - (rx - fx) - 148) / CW, t->text);
+        int bx = fx + fw - 132;
+        fill(r, bx, fy + 28, 34, 18, t->accent);
+        tdraw(r, bx + 13, fy + 32, "1", t->bg);
+        int allw = text_w(tr(&a->cfg, "replace_all")) + 12;
+        fill(r, bx + 38, fy + 28, allw, 18, t->accent);
+        tdraw(r, bx + 44, fy + 32, tr(&a->cfg, "replace_all"), t->bg);
+    }
+    if (folder) {
+        /* results dropdown */
+        int rows = a->nhits < 9 ? a->nhits : 9;
+        int hx = fx, hy = fy + bh + 2, hw = fw + 80;
+        if (hx + hw > UI_W - 4) hw = UI_W - 4 - hx;
+        u->hit_x = hx;
+        u->hit_y = hy + 18;
+        u->hit_w = hw;
+        u->hit_rows = rows;
+        if (rows > 0 || a->find_q.len > 0) {
+            fill(r, hx, hy, hw, 18 + rows * 16 + 4, t->panel2);
+            outline(r, hx, hy, hw, 18 + rows * 16 + 4, t->accent);
+            char head[80];
+            snprintf(head, sizeof(head), "%d %s", a->nhits, tr(&a->cfg, "matches"));
+            tdraw(r, hx + 6, hy + 5, head, a->nhits > 0 ? t->ok : t->dim);
+            for (int i = 0; i < rows; i++) {
+                int y = hy + 20 + i * 16;
+                if (i == a->hit_sel) fill(r, hx + 2, y - 1, hw - 4, 15, t->sel);
+                char row[400];
+                snprintf(row, sizeof(row), "%s:%d  %s", a->hits[i].file, a->hits[i].line, a->hits[i].preview);
+                tdrawn(r, hx + 6, y, row, (int)strlen(row), (hw - 12) / CW, t->text);
+            }
+        }
+    } else {
+        u->hit_rows = 0;
+    }
+}
+
+static int ui_click_find(App *a, Ui *u, int mx, int my) {
+    if (a->find_mode == FIND_OFF) return 0;
+    int fx = 0, fy = 0, fw = 0;
+    ui_find_rect(a, u, &fx, &fy, &fw);
+    int replace = a->find_mode == FIND_REPLACE;
+    if (a->find_mode == FIND_FOLDER && u->hit_rows > 0 && mx >= u->hit_x && mx < u->hit_x + u->hit_w && my >= u->hit_y && my < u->hit_y + u->hit_rows * 16) {
+        int row = (my - u->hit_y) / 16;
+        if (row >= 0 && row < a->nhits) {
+            a->hit_sel = row;
+            char full[FLEAM_PATH];
+            path_join(full, sizeof(full), a->root, a->hits[row].file);
+            app_open_tab(a, full, a->hits[row].line, 0);
+            Doc *d = app_doc(a);
+            if (d != (CPLUS_NULLABLE Doc *)0) {
+                d->pos = line_col_to_pos(d->text, d->len, a->hits[row].line - 1, a->hits[row].col);
+                d->anchor = -1;
+            }
+        }
+        return 1;
+    }
+    if (mx < fx || mx >= fx + fw) return 0;
+    int bh = replace ? 56 : 34;
+    if (my < fy || my >= fy + bh) return 0;
+    if (mx >= fx + fw - 76 && mx < fx + fw - 42 && my < fy + 22) {
+        app_action(a, "find_toggle_case");
+        return 1;
+    }
+    if (replace && my >= fy + 26) {
+        int bx = fx + fw - 132;
+        if (mx >= bx && mx < bx + 34) { app_replace_one(a); return 1; }
+        if (mx >= bx + 38) { app_replace_all(a); return 1; }
+        a->find_field = 1;
+        return 1;
+    }
+    a->find_field = 0;
+    return 1;
+}
+
+static void ui_draw_prompt(App *a, Ui *u) {
+    if (a->prompt_kind == PROMPT_NONE) return;
+    SDL_Renderer *r = u->ren;
+    Theme *t = &u->th;
+    const char *label = tr(&a->cfg, "enter_name");
+    if (a->prompt_kind == PROMPT_OPENFOLDER) label = tr(&a->cfg, "open_folder");
+    else if (a->prompt_kind == PROMPT_RENAME) label = tr(&a->cfg, "rename");
+    else if (a->prompt_kind == PROMPT_NEWFILE) label = tr(&a->cfg, "new_file");
+    else if (a->prompt_kind == PROMPT_NEWFOLDER) label = tr(&a->cfg, "new_folder");
+    else if (a->prompt_kind == PROMPT_DELETE) label = tr(&a->cfg, "confirm_delete");
+    else if (a->prompt_kind == PROMPT_EVAL) label = tr(&a->cfg, "eval_prompt");
+    else if (a->prompt_kind == PROMPT_GOTO) label = tr(&a->cfg, "line");
+    int fx = u->ed_x + 40, fy = u->ed_y + 6, fw = 620, fh = 30;
+    if (fx + fw > UI_W - 8) fw = UI_W - 8 - fx;
+    fill(r, fx, fy, fw, fh, t->panel2);
+    outline(r, fx, fy, fw, fh, t->accent);
+    tdraw(r, fx + 8, fy + 11, label, t->accent);
+    int tx = fx + 8 + (text_w(label) + 8);
+    int tw = fw - (tx - fx) - 10;
+    fill(r, tx, fy + 6, tw, 18, t->bg);
+    outline(r, tx, fy + 6, tw, 18, t->accent);
+    if (a->prompt_kind == PROMPT_DELETE) {
+        tdrawn(r, tx + 4, fy + 11, a->prompt_target, (int)strlen(a->prompt_target), tw / CW - 1, t->text);
+    } else {
+        tdrawn(r, tx + 4, fy + 11, a->prompt_text.p != (CPLUS_NULLABLE char *)0 ? a->prompt_text.p : "", a->prompt_text.len, tw / CW - 1, t->text);
+        int cx = tx + 4 + a->prompt_text.len * CW;
+        if (cx < tx + tw - 2) fill(r, cx, fy + 8, 2, 14, t->caret);
+    }
+}
+
+static void ui_draw_completion(App *a, Ui *u) {
+    if (!a->cand_active || a->ncands <= 0) return;
+    SDL_Renderer *r = u->ren;
+    Theme *t = &u->th;
+    Doc *d = app_doc(a);
+    if (d == (CPLUS_NULLABLE Doc *)0) return;
+    int line = doc_cur_line(d);
+    int col = doc_cur_col(d);
+    int row = line - d->scroll_line;
+    int x = u->ed_x + u->code_dx + (col - d->scroll_col) * CW;
+    int y = u->ed_y + 3 + (row + 1) * LH + 1;
+    int rows = a->ncands < 8 ? a->ncands : 8;
+    int w = 300;
+    if (x + w > u->ed_x + u->ed_w - 4) x = u->ed_x + u->ed_w - 4 - w;
+    if (x < u->ed_x + 4) x = u->ed_x + 4;
+    if (y + rows * 16 + 4 > u->con_y - 4) y = y - rows * 16 - LH - 4;
+    u->cand_x = x;
+    u->cand_y = y;
+    u->cand_w = w;
+    u->cand_rows = rows;
+    fill(r, x, y, w, rows * 16 + 4, t->panel2);
+    outline(r, x, y, w, rows * 16 + 4, t->accent);
+    int top = 0;
+    if (a->cand_sel >= rows) top = a->cand_sel - rows + 1;
+    for (int i = 0; i < rows && top + i < a->ncands; i++) {
+        Cand *c = &a->cands[top + i];
+        int yy = y + 2 + i * 16;
+        if (top + i == a->cand_sel) fill(r, x + 2, yy, w - 4, 15, t->sel);
+        tdraw(r, x + 6, yy + 3, c->label, t->text);
+        Col kc = !strcmp(c->kind, "keyword") ? t->kw : (!strcmp(c->kind, "fn") || !strcmp(c->kind, "method") ? t->func : (!strcmp(c->kind, "field") ? t->type : t->dim));
+        tdrawn(r, x + w - 70, yy + 3, c->kind, (int)strlen(c->kind), 8, kc);
+    }
+}
+
+static void ui_draw_hover(App *a, Ui *u) {
+    if (!a->hover_active || a->hover.len == 0) return;
+    SDL_Renderer *r = u->ren;
+    Theme *t = &u->th;
+    Doc *d = app_doc(a);
+    if (d == (CPLUS_NULLABLE Doc *)0) return;
+    int w = 470;
+    int x = u->ed_x + 70;
+    int y = u->ed_y + 40;
+    if (d != (CPLUS_NULLABLE Doc *)0) {
+        int row = doc_cur_line(d) - d->scroll_line;
+        y = u->ed_y + 3 + (row + 1) * LH + 4;
+        if (y + 80 > u->con_y) y = u->ed_y + 3 + row * LH - 60;
+    }
+    /* wrap into lines of 56 chars */
+    char lines[10][64];
+    int nl = 0;
+    const char *src = a->hover.p != (CPLUS_NULLABLE char *)0 ? a->hover.p : "";
+    int i = 0;
+    while (src[i] && nl < 10) {
+        int n = 0;
+        while (src[i] && src[i] != '\n' && n < 56) lines[nl][n++] = src[i++];
+        lines[nl][n] = 0;
+        nl++;
+        if (src[i] == '\n') i++;
+    }
+    if (nl == 0) return;
+    fill(r, x, y, w, nl * 14 + 10, t->panel2);
+    outline(r, x, y, w, nl * 14 + 10, t->accent);
+    for (int k = 0; k < nl; k++) tdraw(r, x + 8, y + 6 + k * 14, lines[k], k == 0 ? t->text : t->dim);
+    (void)u;
+}
+
+static void ui_draw_shortcuts(App *a, Ui *u) {
+    if (!a->shortcuts_open) return;
+    SDL_Renderer *r = u->ren;
+    Theme *t = &u->th;
+    int w = 560, h = 440;
+    int x = (UI_W - w) / 2, y = (UI_H - h) / 2;
+    fill(r, x, y, w, h, t->panel2);
+    outline(r, x, y, w, h, t->accent);
+    tdraw(r, x + 14, y + 12, tr(&a->cfg, "shortcuts"), t->accent);
+    int row = 0;
+    for (int i = 0; FLEAM_KEYS[i].action != (const char *)0 && row < 24; i++) {
+        const KeyBind *k = &FLEAM_KEYS[i];
+        int yy = y + 34 + row * 16;
+        char chord[64];
+        snprintf(chord, sizeof(chord), "%s%s%s%s", k->ctrl ? "Ctrl+" : "", k->alt ? "Alt+" : "", k->shift ? "Shift+" : "", k->key);
+        tdraw(r, x + 14, yy, chord, t->text);
+        const char *nm = tr(&a->cfg, k->action);
+        tdraw(r, x + 190, yy, nm, t->dim);
+        row++;
+    }
+    tdraw(r, x + 14, y + h - 18, "Esc closes", t->dim);
+}
+
+/* ------------------------------------------------------------------ */
+/* console                                                             */
+/* ------------------------------------------------------------------ */
+static int ui_console_line_count(const App *a) {
+    const char *s = a->console.p != (CPLUS_NULLABLE char *)0 ? a->console.p : "";
+    int n = 1;
+    for (int i = 0; s[i]; i++) if (s[i] == '\n') n++;
+    return n;
+}
+
+/* Returns the console line text (copied) for visual row `row` from the
+ * bottom (0 = last line). */
+static void ui_console_line(const App *a, int from_bottom, char *out, int cap) {
+    const char *s = a->console.p != (CPLUS_NULLABLE char *)0 ? a->console.p : "";
+    int total = (int)strlen(s);
+    /* walk back from the end */
+    int end = total;
+    if (end > 0 && s[end - 1] == '\n') end--;
+    int start = end;
+    int found = 0;
+    for (int k = 0; k < from_bottom; k++) {
+        start = end;
+        while (start > 0 && s[start - 1] != '\n') start--;
+        end = start > 0 ? start - 1 : 0;
+    }
+    start = end;
+    while (start > 0 && s[start - 1] != '\n') start--;
+    int len = end - start;
+    if (len < 0) len = 0;
+    if (len >= cap) len = cap - 1;
+    if (total == 0) len = 0;
+    memcpy(out, s + start, (size_t)len);
+    out[len] = 0;
+}
+
+static void ui_draw_console(App *a, Ui *u) {
+    SDL_Renderer *r = u->ren;
+    Theme *t = &u->th;
+    int x = u->ed_x, y = u->con_y, w = u->ed_w, h = u->con_h;
+    fill(r, x, y, w, h, t->panel);
+    hline(r, x, y, w, t->border);
+    /* header */
+    tdraw(r, x + 8, y + 5, tr(&a->cfg, "console"), t->accent);
+    if (a->proc_running) tdraw(r, x + 70, y + 5, tr(&a->cfg, "running"), t->ok);
+    if (a->dap.state == 4) tdraw(r, x + 150, y + 5, tr(&a->cfg, "stopped"), t->warn);
+    tdraw(r, x + w - 54, y + 5, "clear", t->dim);
+    int rows = (h - 24) / 14;
+    char line[1024];
+    for (int i = 0; i < rows; i++) {
+        ui_console_line(a, rows - 1 - i + u->console_scroll, line, sizeof(line));
+        if (line[0] == 0) continue;
+        int yy = y + 22 + i * 14;
+        char file[FLEAM_PATH];
+        int lno = 0, cno = 1;
+        int is_loc = parse_error_location(line, file, sizeof(file), &lno, &cno);
+        Col c = t->text;
+        if (strstr(line, "error:") != (char *)0) c = t->err;
+        else if (strstr(line, "warning:") != (char *)0) c = t->warn;
+        else if (line[0] == '$') c = t->accent;
+        else if (line[0] == '[') c = t->dim;
+        int maxc = (w - 16) / CW;
+        tdrawn(r, x + 8, yy, line, (int)strlen(line), maxc, c);
+        if (is_loc) hline(r, x + 8 + (int)(strstr(line, file) - line) * CW, yy + 9, (int)strlen(file) * CW, t->accent);
+    }
+}
+
+static int ui_click_console(App *a, Ui *u, int mx, int my) {
+    if (my < u->con_y || mx < u->ed_x || mx >= u->ed_x + u->ed_w) return 0;
+    int x = u->ed_x, y = u->con_y, w = u->ed_w, h = u->con_h;
+    if (my >= y && my < y + 20) {
+        if (mx >= x + w - 60 && mx < x + w - 8 && my < y + 18) { sb_clear(&a->console); }
+        return 1;
+    }
+    int rows = (h - 24) / 14;
+    int row = (my - y - 22) / 14;
+    if (row < 0 || row >= rows) return 1;
+    char line[1024];
+    ui_console_line(a, rows - 1 - row + u->console_scroll, line, sizeof(line));
+    char file[FLEAM_PATH];
+    int lno = 0, cno = 1;
+    if (parse_error_location(line, file, sizeof(file), &lno, &cno)) {
+        char full[FLEAM_PATH];
+        if (file[0] == '/') path_norm(full, sizeof(full), file);
+        else {
+            char jb[FLEAM_PATH];
+            if (a->root[0]) path_join(jb, sizeof(jb), a->root, file);
+            else cpyn(jb, sizeof(jb), file);
+            path_norm(full, sizeof(full), jb);
+        }
+        if (path_exists(full)) {
+            app_open_tab(a, full, lno, 0);
+            Doc *d = app_doc(a);
+            if (d != (CPLUS_NULLABLE Doc *)0) {
+                d->pos = line_col_to_pos(d->text, d->len, lno - 1, cno - 1);
+                d->anchor = -1;
+                d->want_col = -1;
+            }
+        }
+    }
+    return 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* top bar, tabs, status bar                                           */
+/* ------------------------------------------------------------------ */
+static void ui_draw_top(App *a, Ui *u) {
+    SDL_Renderer *r = u->ren;
+    Theme *t = &u->th;
+    fill(r, 0, 0, UI_W, u->top_h, t->panel2);
+    hline(r, 0, u->top_h - 1, UI_W, t->border);
+    char title[FLEAM_PATH + 64];
+    if (a->root[0]) snprintf(title, sizeof(title), "Fleam IDE  -  %s  [%s]", a->root, kind_name(a->kind));
+    else snprintf(title, sizeof(title), "Fleam IDE  -  %s", tr(&a->cfg, "no_folder"));
+    tdraw(r, 8, 8, title, t->text);
+    /* right side buttons */
+    const char *btns[4];
+    btns[0] = tr(&a->cfg, "check");
+    btns[1] = tr(&a->cfg, "test");
+    btns[2] = tr(&a->cfg, "run");
+    btns[3] = tr(&a->cfg, "debug_run");
+    int bx = UI_W - 8;
+    for (int i = 3; i >= 0; i--) {
+        int w = text_w(btns[i]) + 14;
+        bx -= w;
+        fill(r, bx, 3, w, 18, i == 3 ? col(120, 60, 60) : (i == 1 ? col(50, 90, 60) : (i == 0 ? col(50, 70, 110) : col(60, 100, 70))));
+        outline(r, bx, 3, w, 18, t->border);
+        tdraw(r, bx + 7, 8, btns[i], t->text);
+        bx -= 4;
+    }
+}
+
+static void ui_draw_tabs(App *a, Ui *u) {
+    SDL_Renderer *r = u->ren;
+    Theme *t = &u->th;
+    fill(r, 0, u->tab_y, UI_W, u->tab_h, t->panel);
+    for (int i = 0; i < a->ndocs; i++) {
+        int tx = 0, tw = 0;
+        ui_tab_rect(a, i, &tx, &tw);
+        int on = i == a->active;
+        fill(r, tx, u->tab_y + 2, tw, u->tab_h - 2, on ? t->tab_on : t->tab_off);
+        if (on) hline(r, tx, u->tab_y + 1, tw, t->accent);
+        outline(r, tx, u->tab_y + 1, tw, u->tab_h - 2, t->border);
+        const char *nm = path_base(a->docs[i].path);
+        tdrawn(r, tx + 8, u->tab_y + 7, nm, (int)strlen(nm), (tw - 36) / CW, on ? t->text : t->dim);
+        if (a->docs[i].dirty) fill(r, tx + tw - 28, u->tab_y + 9, 6, 6, t->warn);
+        tdraw(r, tx + tw - 18, u->tab_y + 7, "x", t->dim);
+    }
+}
+
+static void ui_draw_status(App *a, Ui *u) {
+    SDL_Renderer *r = u->ren;
+    Theme *t = &u->th;
+    int y = u->status_y;
+    fill(r, 0, y, UI_W, UI_H - y, t->panel2);
+    hline(r, 0, y, UI_W, t->border);
+    /* message */
+    const char *msg = a->msg.p != (CPLUS_NULLABLE char *)0 ? a->msg.p : "";
+    tdrawn(r, 8, y + 7, msg, (int)strlen(msg), 70, t->text);
+    Doc *d = app_doc(a);
+    char right[400];
+    right[0] = 0;
+    if (d != (CPLUS_NULLABLE Doc *)0) {
+        snprintf(right, sizeof(right), "%s %d, %s %d   |   %s   |   %s", tr(&a->cfg, "line"), doc_cur_line(d) + 1, tr(&a->cfg, "col"), doc_cur_col(d) + 1, lang_name(d->lang), d->dirty ? tr(&a->cfg, "unsaved") : tr(&a->cfg, "saved"));
+        if (d->ndiag > 0) {
+            char extra[64];
+            snprintf(extra, sizeof(extra), "   |   %d %s", d->ndiag, tr(&a->cfg, "errors"));
+            catn(right, sizeof(right), extra);
+        }
+    } else {
+        cpyn(right, sizeof(right), tr(&a->cfg, "no_folder"));
+    }
+    char extra[160];
+    extra[0] = 0;
+    if (a->lsp.state == 2) snprintf(extra, sizeof(extra), "   |   %s", tr(&a->cfg, "live_errors"));
+    else if (a->lsp.state == 1) snprintf(extra, sizeof(extra), "   |   %s", tr(&a->cfg, "lsp_starting"));
+    else snprintf(extra, sizeof(extra), "   |   %s: %s", tr(&a->cfg, "live_errors"), a->cfg.live_errors ? "starting" : "off");
+    catn(right, sizeof(right), extra);
+    int rx = UI_W - 8 - text_w(right);
+    if (rx < 8) rx = 8;
+    tdraw(r, rx, y + 7, right, t->dim);
+}
+
+/* ------------------------------------------------------------------ */
+/* input handling                                                      */
+/* ------------------------------------------------------------------ */
+static void app_auto_complete(App *a) {
+    Doc *d = app_doc(a);
+    if (d == (CPLUS_NULLABLE Doc *)0) return;
+    int p = d->pos;
+    int ws = p;
+    while (ws > 0 && is_ident_ch((unsigned char)d->text[ws - 1])) ws--;
+    int plen = p - ws;
+    int after_dot = 0;
+    int k = ws - 1;
+    while (k >= 0 && d->text[k] == ' ') k--;
+    if (k >= 0 && d->text[k] == '.') after_dot = 1;
+    if (after_dot || plen >= 2) {
+        app_candidates_refresh(a);
+        if (!a->cand_active) a->cand_sel = 0;
+    } else {
+        a->cand_active = 0;
+    }
+}
+
+static void ui_text_field_edit(App *a, int which, const char *txt, int is_backspace) {
+    Str *s = which == 0 ? &a->find_q : &a->find_rep;
+    if (a->prompt_kind != PROMPT_NONE) s = &a->prompt_text;
+    if (is_backspace) {
+        if (s->len > 0) {
+            s->len--;
+            if (s->p != (CPLUS_NULLABLE char *)0) s->p[s->len] = 0;
+        }
+    } else {
+        sb_add(s, txt);
+    }
+    if (a->prompt_kind == PROMPT_NONE) {
+        if (a->find_mode == FIND_FOLDER) {
+            if (which == 0) {
+                if (s->len >= 2) app_find_folder_update(a);
+                else { a->nhits = 0; a->find_mode = FIND_FOLDER; }
+            }
+        } else {
+            app_find_refresh_all(a);
+        }
+    }
+}
+
+static void ui_key_name(SDL_Keycode k, char *out, int cap) {
+    out[0] = 0;
+    if (k >= SDLK_F1 && k <= SDLK_F12) snprintf(out, (size_t)cap, "F%d", (int)(k - SDLK_F1 + 1));
+    else if (k >= 'a' && k <= 'z') { out[0] = (char)(k - 32); out[1] = 0; }
+    else if (k >= 'A' && k <= 'Z') { out[0] = (char)k; out[1] = 0; }
+    else if (k >= '0' && k <= '9') { out[0] = (char)k; out[1] = 0; }
+    else if (k == SDLK_LEFT) cpyn(out, cap, "LEFT");
+    else if (k == SDLK_RIGHT) cpyn(out, cap, "RIGHT");
+    else if (k == SDLK_UP) cpyn(out, cap, "UP");
+    else if (k == SDLK_DOWN) cpyn(out, cap, "DOWN");
+    else if (k == SDLK_SPACE) cpyn(out, cap, "SPACE");
+    else if (k == SDLK_TAB) cpyn(out, cap, "TAB");
+}
+
+static void ui_handle_key(App *a, Ui *u, SDL_KeyboardEvent *ke) {
+    SDL_Keymod mod = ke->mod;
+    int ctrl = (mod & (SDL_KMOD_CTRL | SDL_KMOD_GUI)) != 0 ? 1 : 0;
+    int shift = (mod & SDL_KMOD_SHIFT) != 0 ? 1 : 0;
+    int alt = (mod & SDL_KMOD_ALT) != 0 ? 1 : 0;
+    SDL_Keycode k = ke->key;
+    char name[32];
+    ui_key_name(k, name, sizeof(name));
+
+    /* 1. prompt active: a single-line text field */
+    if (a->prompt_kind != PROMPT_NONE) {
+        if (k == SDLK_ESCAPE) { a->prompt_kind = PROMPT_NONE; return; }
+        if (k == SDLK_RETURN || k == SDLK_KP_ENTER) { app_prompt_accept(a); return; }
+        if (k == SDLK_BACKSPACE) { ui_text_field_edit(a, 0, "", 1); return; }
+        if (ctrl && (k == 'v' || k == 'V')) {
+            char *cb = SDL_GetClipboardText();
+            if (cb != (char *)0) { sb_add(&a->prompt_text, cb); SDL_free(cb); }
+            return;
+        }
+        return;
+    }
+
+    /* 2. global shortcuts from the keymap */
+    const char *act = keymap_action(name, ctrl, shift, alt);
+    if (act != (const char *)0) {
+        if (!strcmp(act, "accept_complete")) {
+            /* Tab is handled with the editor keys below */
+        } else if (!strcmp(act, "hover")) {
+            app_action(a, "hover");
+            Doc *d = app_doc(a);
+            if (d != (CPLUS_NULLABLE Doc *)0) {
+                int row = doc_cur_line(d) - d->scroll_line;
+                u->hover_x = u->ed_x + 70;
+                u->hover_y = u->ed_y + (row + 1) * LH + 6;
+            }
+            return;
+        } else if (!strcmp(act, "quit")) {
+            app_action(a, "quit");
+            return;
+        } else {
+            app_action(a, act);
+            if (!strcmp(act, "find") || !strcmp(act, "replace") || !strcmp(act, "find_folder")) {
+                a->cand_active = 0;
+                a->hover_active = 0;
+                a->sidebar = 0;
+            }
+            if (!strcmp(act, "goto_def") || !strcmp(act, "back")) {
+                a->cand_active = 0;
+                a->hover_active = 0;
+            }
+            return;
+        }
+    }
+    if (k == SDLK_ESCAPE) {
+        if (a->shortcuts_open) { a->shortcuts_open = 0; return; }
+        if (a->cand_active) { a->cand_active = 0; return; }
+        if (a->hover_active) { a->hover_active = 0; return; }
+        if (a->find_mode != FIND_OFF) { a->find_mode = FIND_OFF; return; }
+        return;
+    }
+
+    /* 3. find bar focused: typing goes to the fields */
+    if (a->find_mode != FIND_OFF && !(ctrl && (k == 'v' || k == 'V'))) {
+        if (k == SDLK_RETURN || k == SDLK_KP_ENTER) {
+            if (a->find_mode == FIND_REPLACE) {
+                if (a->find_field == 1) app_replace_one(a);
+                else app_action(a, "find_next");
+            } else if (a->find_mode == FIND_FOLDER) {
+                if (a->nhits > 0) {
+                    char full[FLEAM_PATH];
+                    path_join(full, sizeof(full), a->root, a->hits[a->hit_sel].file);
+                    app_open_tab(a, full, a->hits[a->hit_sel].line, 0);
+                    Doc *d = app_doc(a);
+                    if (d != (CPLUS_NULLABLE Doc *)0) {
+                        d->pos = line_col_to_pos(d->text, d->len, a->hits[a->hit_sel].line - 1, a->hits[a->hit_sel].col);
+                        d->anchor = -1;
+                    }
+                }
+            } else {
+                app_action(a, "find_next");
+            }
+            return;
+        }
+        if (k == SDLK_TAB) {
+            if (a->find_mode == FIND_REPLACE) a->find_field = 1 - a->find_field;
+            return;
+        }
+        if (k == SDLK_BACKSPACE) {
+            if (a->find_mode != FIND_FOLDER && a->find_field == 1) ui_text_field_edit(a, 1, "", 1);
+            else ui_text_field_edit(a, 0, "", 1);
+            return;
+        }
+        if (k == SDLK_UP && a->find_mode == FIND_FOLDER && a->hit_sel > 0) { a->hit_sel--; return; }
+        if (k == SDLK_DOWN && a->find_mode == FIND_FOLDER && a->hit_sel + 1 < a->nhits) { a->hit_sel++; return; }
+        return;
+    }
+    if (ctrl && (k == 'v' || k == 'V')) { app_action(a, "paste"); return; }
+
+    Doc *d = app_doc(a);
+    if (d == (CPLUS_NULLABLE Doc *)0) return;
+    int extend = shift;
+    int moved = 1;
+    switch (k) {
+    case SDLK_RETURN:
+    case SDLK_KP_ENTER:
+        if (a->cand_active && a->cand_sel > 0) { app_accept_completion(a); return; }
+        doc_newline(d);
+        app_touch(a);
+        a->cand_active = 0;
+        break;
+    case SDLK_BACKSPACE:
+        doc_backspace(d);
+        app_touch(a);
+        if (a->cand_active) app_auto_complete(a);
+        break;
+    case SDLK_DELETE:
+        doc_delete(d);
+        app_touch(a);
+        break;
+    case SDLK_TAB:
+        if (a->cand_active) { app_accept_completion(a); break; }
+        doc_tab(d);
+        app_touch(a);
+        break;
+    case SDLK_UP:
+        if (a->cand_active) {
+            if (a->cand_sel > 0) a->cand_sel--;
+            else a->cand_sel = a->ncands - 1;
+            return;
+        }
+        doc_move(d, M_UP, extend, 0);
+        break;
+    case SDLK_DOWN:
+        if (a->cand_active) {
+            a->cand_sel = (a->cand_sel + 1) % a->ncands;
+            return;
+        }
+        doc_move(d, M_DOWN, extend, 0);
+        break;
+    case SDLK_LEFT:
+        doc_move(d, M_LEFT, extend, 0);
+        a->cand_active = 0;
+        break;
+    case SDLK_RIGHT:
+        doc_move(d, M_RIGHT, extend, 0);
+        a->cand_active = 0;
+        break;
+    case SDLK_HOME: doc_move(d, M_HOME, extend, 0); break;
+    case SDLK_END: doc_move(d, M_END, extend, 0); break;
+    case SDLK_PAGEUP: doc_move(d, M_PGUP, extend, u->rows - 1); break;
+    case SDLK_PAGEDOWN: doc_move(d, M_PGDN, extend, u->rows - 1); break;
+    default: moved = 0; break;
+    }
+    if (!moved) return;
+    if (k != SDLK_UP && k != SDLK_DOWN) a->cand_sel = 0;
+    if (k != SDLK_TAB) { /* nothing */ }
+}
+
+static void ui_handle_text(App *a, SDL_TextInputEvent *te) {
+    const char *txt = te->text;
+    if (txt == (const char *)0 || txt[0] == 0) return;
+    if (a->prompt_kind != PROMPT_NONE) {
+        if (a->prompt_kind != PROMPT_DELETE) sb_add(&a->prompt_text, txt);
+        return;
+    }
+    if (a->find_mode != FIND_OFF) {
+        if (a->find_mode == FIND_REPLACE && a->find_field == 1) ui_text_field_edit(a, 1, txt, 0);
+        else ui_text_field_edit(a, 0, txt, 0);
+        return;
+    }
+    Doc *d = app_doc(a);
+    if (d == (CPLUS_NULLABLE Doc *)0) return;
+    doc_insert_edit(d, txt, (int)strlen(txt));
+    app_touch(a);
+    app_auto_complete(a);
+}
+
+static void ui_handle_mouse(App *a, Ui *u, SDL_MouseButtonEvent *me) {
+    int mx = 0, my = 0;
+    ui_to_logical(u, me->x, me->y, &mx, &my);
+    u->mx = mx;
+    u->my = my;
+    if (me->button != SDL_BUTTON_LEFT) return;
+    /* top bar buttons */
+    if (my < u->top_h) {
+        const char *btns[4];
+        btns[0] = tr(&a->cfg, "check");
+        btns[1] = tr(&a->cfg, "test");
+        btns[2] = tr(&a->cfg, "run");
+        btns[3] = tr(&a->cfg, "debug_run");
+        int bx = UI_W - 8;
+        for (int i = 3; i >= 0; i--) {
+            int w = text_w(btns[i]) + 14;
+            bx -= w;
+            if (mx >= bx && mx < bx + w) {
+                if (i == 0) app_action(a, "check");
+                else if (i == 1) app_action(a, "test");
+                else if (i == 2) app_action(a, "run");
+                else app_action(a, "debug_toggle");
+                return;
+            }
+            bx -= 4;
+        }
+        return;
+    }
+    /* shortcuts overlay: click anywhere closes */
+    if (a->shortcuts_open) { a->shortcuts_open = 0; return; }
+    /* prompt: ignore clicks outside (keep focus) */
+    if (a->prompt_kind != PROMPT_NONE) return;
+    /* completion popup */
+    if (a->cand_active && a->ncands > 0 && mx >= u->cand_x && mx < u->cand_x + u->cand_w && my >= u->cand_y && my < u->cand_y + u->cand_rows * 16 + 4) {
+        int row = (my - u->cand_y - 2) / 16;
+        int top = a->cand_sel >= u->cand_rows ? a->cand_sel - u->cand_rows + 1 : 0;
+        if (top + row >= 0 && top + row < a->ncands) {
+            a->cand_sel = top + row;
+            app_accept_completion(a);
+        }
+        return;
+    }
+    if (my >= u->con_y) { ui_click_console(a, u, mx, my); return; }
+    if (ui_click_find(a, u, mx, my)) return;
+    if (my >= 24 && my < 48 && mx >= 236) {
+        int tab = -1, on_close = 0;
+        ui_tab_at(a, mx, my, &tab, &on_close);
+        if (tab >= 0) {
+            if (on_close) { a->active = tab; app_close_tab(a); }
+            else app_activate(a, tab);
+            return;
+        }
+        return;
+    }
+    if (ui_click_sidebar(a, u, mx, my)) return;
+    ui_click_editor(a, u, mx, my);
+}
+
+static void ui_handle_wheel(App *a, Ui *u, SDL_MouseWheelEvent *we) {
+    float mx = we->mouse_x, my = we->mouse_y;
+    int lx = 0, ly = 0;
+    ui_to_logical(u, mx, my, &lx, &ly);
+    int dy = (int)we->y;
+    if (ly >= u->con_y) {
+        u->console_scroll -= dy;
+        if (u->console_scroll < 0) u->console_scroll = 0;
+        return;
+    }
+    Doc *d = app_doc(a);
+    if (d == (CPLUS_NULLABLE Doc *)0) return;
+    if (lx >= u->ed_x && ly >= u->ed_y && ly < u->ed_y + u->ed_h) {
+        d->scroll_line -= dy * 3;
+        if (d->scroll_line < 0) d->scroll_line = 0;
+        int maxs = doc_line_count(d) - u->rows;
+        if (maxs < 0) maxs = 0;
+        if (d->scroll_line > maxs) d->scroll_line = maxs;
+    } else if (lx < u->sidebar_w && a->sidebar == 0) {
+        a->tree.sel -= dy;
+        if (a->tree.sel < 0) a->tree.sel = 0;
+        if (a->tree.sel >= a->tree.n) a->tree.sel = a->tree.n > 0 ? a->tree.n - 1 : 0;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* frame                                                               */
+/* ------------------------------------------------------------------ */
+static void ui_draw(App *a, Ui *u) {
+    SDL_Renderer *r = u->ren;
+    Theme *t = &u->th;
+    SDL_SetRenderDrawColor(r, 10, 10, 14, 255);
+    SDL_RenderClear(r);
+    SDL_SetRenderViewport(r, (const SDL_Rect *)0);
+    /* the logical 1280x800 canvas is scaled to the window's pixel size;
+     * the viewport call resets the scale, so set it afterwards */
+    SDL_SetRenderScale(r, u->scale, u->scale);
+    fill(r, 0, 0, UI_W, UI_H, t->bg);
+    ui_draw_top(a, u);
+    ui_draw_sidebar(a, u);
+    ui_draw_tabs(a, u);
+    ui_draw_editor(a, u);
+    ui_draw_console(a, u);
+    ui_draw_status(a, u);
+    ui_draw_find(a, u);
+    ui_draw_prompt(a, u);
+    ui_draw_completion(a, u);
+    ui_draw_hover(a, u);
+    ui_draw_shortcuts(a, u);
+    SDL_SetRenderViewport(r, (const SDL_Rect *)0);
+}
+
+static int fleam_ui_run(App *a) {
+    Ui *u = (Ui *)calloc(1, sizeof(Ui));
+    if (u == (Ui *)0) return 1;
+    if (!SDL_Init(SDL_INIT_VIDEO)) {
+        fprintf(stderr, "fleam-ide: SDL_Init failed: %s\n", SDL_GetError());
+        free(u);
+        return 1;
+    }
+    u->win = SDL_CreateWindow("Fleam IDE", 1440, 900, SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+    if (u->win == (SDL_Window *)0) {
+        fprintf(stderr, "fleam-ide: cannot create window: %s\n", SDL_GetError());
+        SDL_Quit();
+        free(u);
+        return 1;
+    }
+    u->ren = SDL_CreateRenderer(u->win, (const char *)0);
+    if (u->ren == (SDL_Renderer *)0) {
+        fprintf(stderr, "fleam-ide: cannot create renderer: %s\n", SDL_GetError());
+        SDL_DestroyWindow(u->win);
+        SDL_Quit();
+        free(u);
+        return 1;
+    }
+    SDL_SetRenderVSync(u->ren, 1);
+    SDL_StartTextInput(u->win);
+    theme_set(&u->th, a->cfg.theme);
+    ui_layout(u);
+    u->start_ms = (long long)SDL_GetTicks();
+    u->win_w = 1440;
+    u->win_h = 900;
+    SDL_GetWindowSizeInPixels(u->win, &u->win_w, &u->win_h);
+    ui_update_scale(u);
+    if (a->root[0] && a->ndocs == 0) {
+        /* open the first source file so the window is not empty */
+        for (int i = 0; i < a->tree.n; i++) {
+            if (!a->tree.e[i].is_dir && lang_from_path(a->tree.e[i].path) != LANG_TEXT) {
+                app_open_tab(a, a->tree.e[i].path, 0, 0);
+                break;
+            }
+        }
+    }
+    int running = 1;
+    long long last_tick = 0;
+    while (running && !a->quit) {
+        SDL_Event ev;
+        while (SDL_PollEvent(&ev)) {
+            switch (ev.type) {
+            case SDL_EVENT_QUIT:
+                running = 0;
+                break;
+            case SDL_EVENT_WINDOW_RESIZED:
+            case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+                SDL_GetWindowSizeInPixels(u->win, &u->win_w, &u->win_h);
+                ui_update_scale(u);
+                break;
+            case SDL_EVENT_KEY_DOWN:
+                if (!ev.key.repeat) ui_handle_key(a, u, &ev.key);
+                break;
+            case SDL_EVENT_TEXT_INPUT:
+                ui_handle_text(a, &ev.text);
+                break;
+            case SDL_EVENT_MOUSE_BUTTON_DOWN:
+                ui_handle_mouse(a, u, &ev.button);
+                break;
+            case SDL_EVENT_MOUSE_WHEEL:
+                ui_handle_wheel(a, u, &ev.wheel);
+                break;
+            default:
+                break;
+            }
+        }
+        long long now = now_ms();
+        if (now - last_tick > 16) {
+            app_tick(a);
+            last_tick = now;
+        }
+        ui_draw(a, u);
+        SDL_RenderPresent(u->ren);
+        SDL_Delay(4);
+    }
+    SDL_StopTextInput(u->win);
+    SDL_DestroyRenderer(u->ren);
+    SDL_DestroyWindow(u->win);
+    SDL_Quit();
+    free(u);
+    return 0;
+}
+
+#endif

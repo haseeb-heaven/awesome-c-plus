@@ -1,0 +1,322 @@
+/* fleam_json.hp — a small JSON reader/writer for the LSP and DAP clients. */
+#ifndef FLEAM_JSON_HP
+#define FLEAM_JSON_HP
+
+#include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
+
+#define J_NULL 0
+#define J_BOOL 1
+#define J_NUM 2
+#define J_STR 3
+#define J_ARR 4
+#define J_OBJ 5
+
+typedef struct JVal {
+    int type;
+    double num;
+    CPLUS_NULLABLE char *str;
+    CPLUS_NULLABLE struct JVal **items;
+    int nitems;
+    CPLUS_NULLABLE char **keys;
+    CPLUS_NULLABLE struct JVal **vals;
+    int nkeys;
+} JVal;
+
+static CPLUS_NULLABLE JVal *jnew(int type) {
+    CPLUS_NULLABLE JVal *v = (CPLUS_NULLABLE JVal *)calloc(1, sizeof(JVal));
+    if (v != (CPLUS_NULLABLE JVal *)0) v->type = type;
+    return v;
+}
+
+static void jfree(CPLUS_NULLABLE JVal *v) {
+    if (v == (CPLUS_NULLABLE JVal *)0) return;
+    if (v->str != (CPLUS_NULLABLE char *)0) free(v->str);
+    if (v->items != (CPLUS_NULLABLE JVal **)0) {
+        for (int i = 0; i < v->nitems; i++) jfree(v->items[i]);
+        free(v->items);
+    }
+    if (v->keys != (CPLUS_NULLABLE char **)0) {
+        for (int i = 0; i < v->nkeys; i++) {
+            if (v->keys[i] != (CPLUS_NULLABLE char *)0) free(v->keys[i]);
+            jfree(v->vals[i]);
+        }
+        free(v->keys);
+        free(v->vals);
+    }
+    free(v);
+}
+
+typedef struct JParser {
+    const char *s;
+    int n;
+    int i;
+    int err;
+} JParser;
+
+static void jp_ws(JParser *p) {
+    while (p->i < p->n) {
+        char c = p->s[p->i];
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') p->i++;
+        else break;
+    }
+}
+
+static CPLUS_NULLABLE char *jp_string_raw(JParser *p) {
+    if (p->i >= p->n || p->s[p->i] != '"') { p->err = 1; return (CPLUS_NULLABLE char *)0; }
+    p->i++;
+    int cap = 64, len = 0;
+    char *out = (char *)malloc((size_t)cap);
+    if (out == (char *)0) { p->err = 1; return (CPLUS_NULLABLE char *)0; }
+    while (p->i < p->n && p->s[p->i] != '"') {
+        char c = p->s[p->i++];
+        if (c == '\\' && p->i < p->n) {
+            char e = p->s[p->i++];
+            if (e == 'n') c = '\n';
+            else if (e == 't') c = '\t';
+            else if (e == 'r') c = '\r';
+            else if (e == 'b') c = '\b';
+            else if (e == 'f') c = '\f';
+            else if (e == 'u' && p->i + 4 <= p->n) {
+                int cp = 0;
+                for (int k = 0; k < 4; k++) {
+                    char h = p->s[p->i + k];
+                    int d = 0;
+                    if (h >= '0' && h <= '9') d = h - '0';
+                    else if (h >= 'a' && h <= 'f') d = h - 'a' + 10;
+                    else if (h >= 'A' && h <= 'F') d = h - 'A' + 10;
+                    cp = cp * 16 + d;
+                }
+                p->i += 4;
+                if (cp < 0x80) c = (char)cp;
+                else if (cp < 0x800) {
+                    if (len + 2 >= cap) { cap *= 2; char *no = (char *)realloc(out, (size_t)cap); if (no == (char *)0) break; out = no; }
+                    out[len++] = (char)(0xC0 | (cp >> 6));
+                    out[len++] = (char)(0x80 | (cp & 0x3F));
+                    continue;
+                } else {
+                    if (len + 3 >= cap) { cap *= 2; char *no = (char *)realloc(out, (size_t)cap); if (no == (char *)0) break; out = no; }
+                    out[len++] = (char)(0xE0 | (cp >> 12));
+                    out[len++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+                    out[len++] = (char)(0x80 | (cp & 0x3F));
+                    continue;
+                }
+            } else c = e;
+        }
+        if (len + 2 >= cap) {
+            cap *= 2;
+            char *no = (char *)realloc(out, (size_t)cap);
+            if (no == (char *)0) { p->err = 1; break; }
+            out = no;
+        }
+        out[len++] = c;
+    }
+    if (p->i < p->n && p->s[p->i] == '"') p->i++;
+    else p->err = 1;
+    out[len] = 0;
+    return out;
+}
+
+static CPLUS_NULLABLE JVal *jp_value(JParser *p);
+
+static CPLUS_NULLABLE JVal *jp_array(JParser *p) {
+    CPLUS_NULLABLE JVal *v = jnew(J_ARR);
+    if (v == (CPLUS_NULLABLE JVal *)0) return v;
+    p->i++;
+    jp_ws(p);
+    if (p->i < p->n && p->s[p->i] == ']') { p->i++; return v; }
+    int cap = 4;
+    v->items = (CPLUS_NULLABLE JVal **)malloc(sizeof(JVal *) * (size_t)cap);
+    if (v->items == (CPLUS_NULLABLE JVal **)0) { p->err = 1; return v; }
+    while (p->i < p->n) {
+        CPLUS_NULLABLE JVal *item = jp_value(p);
+        if (item == (CPLUS_NULLABLE JVal *)0 || p->err) break;
+        if (v->nitems >= cap) {
+            cap *= 2;
+            CPLUS_NULLABLE JVal **ni = (CPLUS_NULLABLE JVal **)realloc(v->items, sizeof(JVal *) * (size_t)cap);
+            if (ni == (CPLUS_NULLABLE JVal **)0) break;
+            v->items = ni;
+        }
+        v->items[v->nitems++] = item;
+        jp_ws(p);
+        if (p->i < p->n && p->s[p->i] == ',') { p->i++; jp_ws(p); continue; }
+        if (p->i < p->n && p->s[p->i] == ']') { p->i++; break; }
+        p->err = 1;
+        break;
+    }
+    return v;
+}
+
+static CPLUS_NULLABLE JVal *jp_object(JParser *p) {
+    CPLUS_NULLABLE JVal *v = jnew(J_OBJ);
+    if (v == (CPLUS_NULLABLE JVal *)0) return v;
+    p->i++;
+    jp_ws(p);
+    if (p->i < p->n && p->s[p->i] == '}') { p->i++; return v; }
+    int cap = 4;
+    v->keys = (CPLUS_NULLABLE char **)malloc(sizeof(char *) * (size_t)cap);
+    v->vals = (CPLUS_NULLABLE JVal **)malloc(sizeof(JVal *) * (size_t)cap);
+    if (v->keys == (CPLUS_NULLABLE char **)0 || v->vals == (CPLUS_NULLABLE JVal **)0) { p->err = 1; return v; }
+    while (p->i < p->n) {
+        jp_ws(p);
+        CPLUS_NULLABLE char *key = jp_string_raw(p);
+        if (key == (CPLUS_NULLABLE char *)0 || p->err) break;
+        jp_ws(p);
+        if (p->i < p->n && p->s[p->i] == ':') p->i++;
+        CPLUS_NULLABLE JVal *val = jp_value(p);
+        if (val == (CPLUS_NULLABLE JVal *)0 || p->err) { free(key); break; }
+        if (v->nkeys >= cap) {
+            cap *= 2;
+            CPLUS_NULLABLE char **nk = (CPLUS_NULLABLE char **)realloc(v->keys, sizeof(char *) * (size_t)cap);
+            CPLUS_NULLABLE JVal **nv = (CPLUS_NULLABLE JVal **)realloc(v->vals, sizeof(JVal *) * (size_t)cap);
+            if (nk != (CPLUS_NULLABLE char **)0) v->keys = nk;
+            if (nv != (CPLUS_NULLABLE JVal **)0) v->vals = nv;
+        }
+        v->keys[v->nkeys] = key;
+        v->vals[v->nkeys] = val;
+        v->nkeys++;
+        jp_ws(p);
+        if (p->i < p->n && p->s[p->i] == ',') { p->i++; continue; }
+        if (p->i < p->n && p->s[p->i] == '}') { p->i++; break; }
+        p->err = 1;
+        break;
+    }
+    return v;
+}
+
+static CPLUS_NULLABLE JVal *jp_value(JParser *p) {
+    jp_ws(p);
+    if (p->i >= p->n) return (CPLUS_NULLABLE JVal *)0;
+    char c = p->s[p->i];
+    if (c == '{') return jp_object(p);
+    if (c == '[') return jp_array(p);
+    if (c == '"') {
+        CPLUS_NULLABLE JVal *v = jnew(J_STR);
+        if (v == (CPLUS_NULLABLE JVal *)0) return v;
+        v->str = jp_string_raw(p);
+        return v;
+    }
+    if (!strncmp(p->s + p->i, "true", 4)) {
+        p->i += 4;
+        CPLUS_NULLABLE JVal *v = jnew(J_BOOL);
+        if (v != (CPLUS_NULLABLE JVal *)0) v->num = 1;
+        return v;
+    }
+    if (!strncmp(p->s + p->i, "false", 5)) {
+        p->i += 5;
+        CPLUS_NULLABLE JVal *v = jnew(J_BOOL);
+        return v;
+    }
+    if (!strncmp(p->s + p->i, "null", 4)) {
+        p->i += 4;
+        return jnew(J_NULL);
+    }
+    {
+        int start = p->i;
+        while (p->i < p->n) {
+            char d = p->s[p->i];
+            if ((d >= '0' && d <= '9') || d == '-' || d == '+' || d == '.' || d == 'e' || d == 'E') p->i++;
+            else break;
+        }
+        if (p->i == start) { p->err = 1; return (CPLUS_NULLABLE JVal *)0; }
+        CPLUS_NULLABLE JVal *v = jnew(J_NUM);
+        if (v == (CPLUS_NULLABLE JVal *)0) return v;
+        char buf[64];
+        int bl = p->i - start;
+        if (bl > 63) bl = 63;
+        memcpy(buf, p->s + start, (size_t)bl);
+        buf[bl] = 0;
+        v->num = atof(buf);
+        return v;
+    }
+}
+
+static CPLUS_NULLABLE JVal *json_parse(const char *text, int len) {
+    JParser p;
+    p.s = text;
+    p.n = len;
+    p.i = 0;
+    p.err = 0;
+    CPLUS_NULLABLE JVal *v = jp_value(&p);
+    if (p.err) {
+        jfree(v);
+        return (CPLUS_NULLABLE JVal *)0;
+    }
+    return v;
+}
+
+static CPLUS_NULLABLE JVal *json_get(CPLUS_NULLABLE JVal *obj, const char *key) {
+    if (obj == (CPLUS_NULLABLE JVal *)0 || obj->type != J_OBJ) return (CPLUS_NULLABLE JVal *)0;
+    for (int i = 0; i < obj->nkeys; i++) {
+        if (obj->keys != (CPLUS_NULLABLE char **)0 && obj->keys[i] != (CPLUS_NULLABLE char *)0 && strcmp(obj->keys[i], key) == 0) return obj->vals[i];
+    }
+    return (CPLUS_NULLABLE JVal *)0;
+}
+
+static const char *json_str(CPLUS_NULLABLE JVal *v, const char *def) {
+    if (v == (CPLUS_NULLABLE JVal *)0 || v->type != J_STR || v->str == (CPLUS_NULLABLE char *)0) return def;
+    return v->str;
+}
+
+static int json_int(CPLUS_NULLABLE JVal *v, int def) {
+    if (v == (CPLUS_NULLABLE JVal *)0 || v->type != J_NUM) return def;
+    return (int)v->num;
+}
+
+static int json_bool(CPLUS_NULLABLE JVal *v, int def) {
+    if (v == (CPLUS_NULLABLE JVal *)0) return def;
+    if (v->type == J_BOOL) return v->num != 0 ? 1 : 0;
+    if (v->type == J_NUM) return v->num != 0 ? 1 : 0;
+    return def;
+}
+
+/* Writes s (NUL-terminated) with the quotes and escapes a JSON string needs. */
+static void json_escape(Str *out, const char *s) {
+    if (s == (const char *)0) s = "";
+    for (int i = 0; s[i]; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '"' || c == '\\') { sb_ch(out, '\\'); sb_ch(out, (char)c); }
+        else if (c == '\n') sb_add(out, "\\n");
+        else if (c == '\r') sb_add(out, "\\r");
+        else if (c == '\t') sb_add(out, "\\t");
+        else if (c < 0x20) sb_fmt(out, "\\u%04x", c);
+        else sb_ch(out, (char)c);
+    }
+}
+
+static void json_quote(Str *out, const char *s) {
+    sb_ch(out, '"');
+    json_escape(out, s);
+    sb_ch(out, '"');
+}
+
+/* Percent-encodes a path into a file:// URI. */
+static void json_file_uri(Str *out, const char *path) {
+    sb_add(out, "file://");
+    for (int i = 0; path[i]; i++) {
+        unsigned char c = (unsigned char)path[i];
+        if (c == ' ' || c == '#' || c == '?' || c == '%') sb_fmt(out, "%%%02X", c);
+        else sb_ch(out, (char)c);
+    }
+}
+
+/* Decodes a file:// URI into a path. */
+static void json_uri_path(char *out, int cap, const char *uri) {
+    const char *p = uri;
+    if (!strncmp(p, "file://", 7)) p += 7;
+    int o = 0;
+    for (int i = 0; p[i] && o < cap - 1; i++) {
+        if (p[i] == '%' && p[i + 1] && p[i + 2]) {
+            int hi = 0, lo = 0;
+            char a = p[i + 1], b = p[i + 2];
+            hi = (a >= '0' && a <= '9') ? a - '0' : ((a >= 'A' && a <= 'F') ? a - 'A' + 10 : a - 'a' + 10);
+            lo = (b >= '0' && b <= '9') ? b - '0' : ((b >= 'A' && b <= 'F') ? b - 'A' + 10 : b - 'a' + 10);
+            out[o++] = (char)(hi * 16 + lo);
+            i += 2;
+        } else out[o++] = p[i];
+    }
+    out[o] = 0;
+}
+
+#endif

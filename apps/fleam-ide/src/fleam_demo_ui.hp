@@ -1,0 +1,136 @@
+/* fleam_demo_ui.hp — drives the real SDL3 window through a scripted tour
+ * and saves what it draws (used for docs screenshots and for checking the
+ * window renders every panel without a keyboard). */
+#ifndef FLEAM_DEMO_UI_HP
+#define FLEAM_DEMO_UI_HP
+
+#include <SDL3/SDL.h>
+#include "fleam_ui.hp"
+
+static void demo_shot(Ui *u, const char *dir, const char *name) {
+    char path[FLEAM_PATH];
+    snprintf(path, sizeof(path), "%s/%s.bmp", dir, name);
+    SDL_Surface *s = SDL_RenderReadPixels(u->ren, (const SDL_Rect *)0);
+    if (s != (SDL_Surface *)0) {
+        SDL_SaveBMP(s, path);
+        SDL_DestroySurface(s);
+    }
+}
+
+static void demo_frame(App *a, Ui *u, const char *dir, const char *name, int ticks) {
+    for (int i = 0; i < ticks; i++) {
+        app_tick(a);
+        msleep(20);
+    }
+    ui_draw(a, u);
+    SDL_RenderPresent(u->ren);
+    msleep(30);
+    ui_draw(a, u);
+    demo_shot(u, dir, name);
+}
+
+static int fleam_ui_demo(App *a, const char *dir, const char *folder) {
+    Ui *u = (Ui *)calloc(1, sizeof(Ui));
+    if (u == (Ui *)0) return 1;
+    if (!SDL_Init(SDL_INIT_VIDEO)) { fprintf(stderr, "fleam-ide: SDL_Init failed: %s\n", SDL_GetError()); free(u); return 1; }
+    u->win = SDL_CreateWindow("Fleam IDE", 1440, 900, SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+    if (u->win == (SDL_Window *)0) { fprintf(stderr, "fleam-ide: cannot create window: %s\n", SDL_GetError()); SDL_Quit(); free(u); return 1; }
+    u->ren = SDL_CreateRenderer(u->win, (const char *)0);
+    if (u->ren == (SDL_Renderer *)0) { fprintf(stderr, "fleam-ide: cannot create renderer: %s\n", SDL_GetError()); SDL_DestroyWindow(u->win); SDL_Quit(); free(u); return 1; }
+    mkdir_p(dir);
+    theme_set(&u->th, a->cfg.theme);
+    ui_layout(u);
+    u->start_ms = (long long)SDL_GetTicks();
+    SDL_GetWindowSizeInPixels(u->win, &u->win_w, &u->win_h);
+    ui_update_scale(u);
+    if (folder != (const char *)0 && folder[0]) app_set_root(a, folder);
+    app_open_tab(a, "main.cp", 0, 0);
+    app_wait_idle(a, 1500);
+
+    /* 1. the editor with a breakpoint in the margin */
+    a->docs[a->active].pos = line_col_to_pos(a->docs[a->active].text, a->docs[a->active].len, 6, 8);
+    app_toggle_breakpoint(a, 7);
+    app_toggle_breakpoint(a, 10);
+    demo_frame(a, u, dir, "01-editor", 4);
+
+    /* 2. find and replace bar with match highlights */
+    app_action(a, "replace");
+    sb_set(&a->find_q, "printf");
+    sb_set(&a->find_rep, "puts");
+    app_find_refresh_all(a);
+    demo_frame(a, u, dir, "02-find-replace", 2);
+    a->find_mode = FIND_OFF;
+
+    /* 3. autocomplete popup after a prefix */
+    Doc *d = app_doc(a);
+    d->pos = line_col_to_pos(d->text, d->len, 10, 11);
+    doc_insert_edit(d, "fac", 3);
+    app_touch(a);
+    app_candidates_refresh(a);
+    if (a->ncands > 0) a->cand_sel = 0;
+    demo_frame(a, u, dir, "03-autocomplete", 2);
+    a->cand_active = 0;
+    app_action(a, "undo");
+    app_wait_lsp(a, 1200);
+
+    /* 4. hover over factorial */
+    d = app_doc(a);
+    d->pos = line_col_to_pos(d->text, d->len, 7, 35);
+    app_hover_here(a);
+    demo_frame(a, u, dir, "04-hover", 6);
+    a->hover_active = 0;
+
+    /* 5. check: compiler diagnostics inline, in the output and in Problems */
+    d = app_doc(a);
+    d->pos = line_col_to_pos(d->text, d->len, 6, 8);
+    doc_insert_edit(d, "z", 1);
+    app_touch(a);
+    app_action(a, "check");
+    app_wait_idle(a, 20000);
+    app_wait_lsp(a, 1500);
+    a->sidebar = 0;
+    demo_frame(a, u, dir, "05-diagnostics", 2);
+    a->sidebar = 1;
+    demo_frame(a, u, dir, "05-problems-panel", 2);
+    app_action(a, "undo");
+    app_touch(a);
+    app_wait_lsp(a, 1500);
+    d = app_doc(a);
+    d->pos = line_col_to_pos(d->text, d->len, 6, 8);
+
+    /* 6. a debug session stopped at the breakpoint */
+    if (a->dap.state == 0) {
+        app_action(a, "debug_toggle");
+        long long t0 = now_ms();
+        while (now_ms() - t0 < 20000) {
+            app_tick(a);
+            if (a->dap.state == 4 && a->dap.nframes > 0) break;
+            msleep(10);
+        }
+        long long t1 = now_ms();
+        while (now_ms() - t1 < 500 && a->dap.nvars == 0) { app_tick(a); msleep(10); }
+    }
+    a->sidebar = 2;
+    demo_frame(a, u, dir, "06-debugger", 2);
+    app_action(a, "stop");
+
+    /* 7. run: the program's output in the panel */
+    a->sidebar = 0;
+    app_action(a, "run");
+    app_wait_idle(a, 30000);
+    demo_frame(a, u, dir, "07-run", 2);
+
+    /* 8. the shortcut table */
+    a->shortcuts_open = 1;
+    demo_frame(a, u, dir, "08-shortcuts", 2);
+    a->shortcuts_open = 0;
+
+    SDL_StopTextInput(u->win);
+    SDL_DestroyRenderer(u->ren);
+    SDL_DestroyWindow(u->win);
+    SDL_Quit();
+    free(u);
+    return 0;
+}
+
+#endif
