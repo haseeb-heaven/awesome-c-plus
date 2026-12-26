@@ -1,0 +1,488 @@
+/* Shared options and filesystem helpers for crsync. */
+#ifndef CRSYNC_COMMON_HP
+#define CRSYNC_COMMON_HP
+
+#include <errno.h>
+#include <fcntl.h>
+#include <fnmatch.h>
+#include <limits.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <sys/types.h>
+#include <time.h>
+#include <unistd.h>
+#include "crsync_mem.hp"
+
+typedef struct crsync_opts {
+    int recursive;
+    int preserve_perms;
+    int preserve_times;
+    int preserve_links;
+    int dry_run;
+    int delete_extraneous;
+    int checksum;
+    int whole_file;
+    int verbose;
+    int quiet;
+    int show_stats;
+    uint32_t block_size;
+    char **excludes;
+    int exclude_count;
+    int exclude_cap;
+    const char *rsh;
+    const char *rsync_path;
+} crsync_opts;
+
+static void crsync_opts_init(crsync_opts *o) {
+    memset(o, 0, sizeof(*o));
+    o->rsh = "ssh";
+    o->rsync_path = "crsync";
+}
+
+static int crsync_opts_add_exclude(crsync_opts *o, const char *pat) {
+    if (o->exclude_count == o->exclude_cap) {
+        int next = o->exclude_cap == 0 ? 8 : o->exclude_cap * 2;
+        char **grown = (char **)crsync_raw_realloc(o->excludes, (size_t)next * sizeof(char *));
+        if (grown == (char **)0)
+            return -1;
+        o->excludes = grown;
+        o->exclude_cap = next;
+    }
+    {
+        size_t n = strlen(pat) + 1u;
+        char *copy = (char *)crsync_raw_alloc(n);
+        if (copy == (char *)0)
+            return -1;
+        memcpy(copy, pat, n);
+        o->excludes[o->exclude_count++] = copy;
+    }
+    return 0;
+}
+
+static void crsync_opts_free(crsync_opts *o) {
+    int i;
+    for (i = 0; i < o->exclude_count; i++)
+        crsync_raw_free(o->excludes[i]);
+    crsync_raw_free(o->excludes);
+    o->excludes = (char **)0;
+    o->exclude_count = 0;
+    o->exclude_cap = 0;
+}
+
+static int64_t crsync_stat_mtime_ns(const struct stat *st) {
+#if defined(__APPLE__)
+    return (int64_t)st->st_mtimespec.tv_sec * 1000000000LL + (int64_t)st->st_mtimespec.tv_nsec;
+#else
+    return (int64_t)st->st_mtim.tv_sec * 1000000000LL + (int64_t)st->st_mtim.tv_nsec;
+#endif
+}
+
+static struct timespec crsync_ns_to_timespec(int64_t ns) {
+    struct timespec ts;
+    ts.tv_sec = (time_t)(ns / 1000000000LL);
+    ts.tv_nsec = (long)(ns % 1000000000LL);
+    if (ts.tv_nsec < 0) {
+        ts.tv_nsec += 1000000000L;
+        ts.tv_sec -= 1;
+    }
+    return ts;
+}
+
+static int crsync_set_path_times(const char *path, int64_t ns) {
+    struct timespec ts[2];
+    ts[0] = crsync_ns_to_timespec(ns);
+    ts[1] = ts[0];
+    return utimensat(AT_FDCWD, path, ts, 0);
+}
+
+static int crsync_set_fd_times(int fd, int64_t ns) {
+    struct timespec ts[2];
+    ts[0] = crsync_ns_to_timespec(ns);
+    ts[1] = ts[0];
+    return futimens(fd, ts);
+}
+
+/* Glob matcher supporting *, **, ?, [set] and backslash escapes.  `*` and `?`
+ * never cross '/', `**` does.  Returns 1 on match. */
+static int crsync_glob_match(const char *pat, const char *txt) {
+    while (*pat != '\0') {
+        if (pat[0] == '*') {
+            if (pat[1] == '*') {
+                const char *rest = pat + 2;
+                if (*rest == '/') {
+                    const char *t;
+                    if (crsync_glob_match(rest + 1, txt))
+                        return 1;
+                    for (t = txt; *t != '\0'; t++) {
+                        if (*t == '/' && crsync_glob_match(rest + 1, t + 1))
+                            return 1;
+                    }
+                    return 0;
+                }
+                {
+                    const char *t;
+                    for (t = txt;; t++) {
+                        if (crsync_glob_match(rest, t))
+                            return 1;
+                        if (*t == '\0')
+                            break;
+                    }
+                }
+                return 0;
+            }
+            {
+                const char *rest = pat + 1;
+                const char *t;
+                for (t = txt;; t++) {
+                    if (crsync_glob_match(rest, t))
+                        return 1;
+                    if (*t == '\0' || *t == '/')
+                        break;
+                }
+            }
+            return 0;
+        }
+        if (*pat == '?') {
+            if (*txt == '\0' || *txt == '/')
+                return 0;
+            pat++;
+            txt++;
+            continue;
+        }
+        if (*pat == '[') {
+            const char *p = pat + 1;
+            int neg = 0;
+            int matched = 0;
+            int first = 1;
+            if (*p == '!' || *p == '^') {
+                neg = 1;
+                p++;
+            }
+            while (*p != '\0' && (*p != ']' || first)) {
+                first = 0;
+                if (p[1] == '-' && p[2] != '\0' && p[2] != ']') {
+                    if ((unsigned char)*txt >= (unsigned char)p[0] &&
+                        (unsigned char)*txt <= (unsigned char)p[2])
+                        matched = 1;
+                    p += 3;
+                } else {
+                    if (*txt == *p)
+                        matched = 1;
+                    p++;
+                }
+            }
+            if (*p != ']')
+                return 0;
+            if (*txt == '\0' || *txt == '/')
+                return 0;
+            if (matched == neg)
+                return 0;
+            pat = p + 1;
+            txt++;
+            continue;
+        }
+        if (*pat == '\\' && pat[1] != '\0') {
+            pat++;
+            if (*txt != *pat)
+                return 0;
+            pat++;
+            txt++;
+            continue;
+        }
+        if (*txt != *pat)
+            return 0;
+        pat++;
+        txt++;
+    }
+    return *txt == '\0';
+}
+
+/* True when `rel` (relative to the transfer root) is excluded.  Patterns
+ * without a slash match any basename; patterns with a slash match the whole
+ * relative path; a trailing slash restricts the pattern to directories. */
+static int crsync_is_excluded(const crsync_opts *o, const char *rel, int is_dir) {
+    const char *base = strrchr(rel, '/');
+    int i;
+    base = base != (const char *)0 ? base + 1 : rel;
+    for (i = 0; i < o->exclude_count; i++) {
+        const char *p = o->excludes[i];
+        size_t n;
+        char pat[1024];
+        int dir_only = 0;
+        if (p[0] == '\0')
+            continue;
+        n = strlen(p);
+        if (n >= sizeof(pat))
+            n = sizeof(pat) - 1u;
+        memcpy(pat, p, n);
+        pat[n] = '\0';
+        if (n > 0 && pat[n - 1] == '/') {
+            dir_only = 1;
+            pat[n - 1] = '\0';
+        }
+        if (dir_only && !is_dir)
+            continue;
+        if (strchr(pat, '/') == (char *)0) {
+            if (crsync_glob_match(pat, base))
+                return 1;
+        } else {
+            const char *q = pat;
+            while (*q == '/')
+                q++;
+            if (crsync_glob_match(q, rel))
+                return 1;
+        }
+    }
+    return 0;
+}
+
+/* A safe receiver-side relative path: non-empty, relative, no empty, "." or
+ * ".." components, no backslash escapes of the root. */
+static int crsync_relpath_ok(const char *rel) {
+    size_t total;
+    size_t idx = 0;
+    if (rel == (const char *)0 || rel[0] == '\0' || rel[0] == '/')
+        return 0;
+    total = strlen(rel);
+    if (total > 4000u || rel[total - 1u] == '/')
+        return 0;
+    while (idx < total) {
+        size_t seg = idx;
+        size_t len;
+        while (idx < total && rel[idx] != '/')
+            idx++;
+        len = idx - seg;
+        if (len == 0u)
+            return 0;
+        if (len == 1u && rel[seg] == '.')
+            return 0;
+        if (len == 2u && rel[seg] == '.' && rel[seg + 1u] == '.')
+            return 0;
+        if (idx < total)
+            idx++;
+    }
+    return 1;
+}
+
+static char *crsync_strdup(const char *s) {
+    size_t n = strlen(s) + 1u;
+    char *copy = (char *)crsync_raw_alloc(n);
+    if (copy != (char *)0)
+        memcpy(copy, s, n);
+    return copy;
+}
+
+static char *crsync_join(const char *a, const char *b) {
+    size_t la = strlen(a);
+    size_t lb = strlen(b);
+    int slash = (la > 0 && a[la - 1] != '/');
+    char *out = (char *)crsync_raw_alloc(la + (size_t)slash + lb + 1u);
+    if (out == (char *)0)
+        return (char *)0;
+    memcpy(out, a, la);
+    if (slash)
+        out[la] = '/';
+    memcpy(out + la + (size_t)slash, b, lb);
+    out[la + (size_t)slash + lb] = '\0';
+    return out;
+}
+
+/* mkdir -p for a directory path.  Returns 0 when the directory exists. */
+static int crsync_mkdir_p(const char *path) {
+    size_t len;
+    size_t i;
+    struct stat st;
+    char *tmp;
+    int rc = 0;
+    if (path[0] == '\0')
+        return -1;
+    len = strlen(path);
+    if (len >= 4096u)
+        return -1;
+    tmp = (char *)crsync_raw_alloc(len + 1u);
+    if (tmp == (char *)0)
+        return -1;
+    memcpy(tmp, path, len + 1u);
+    while (len > 1u && tmp[len - 1] == '/')
+        tmp[--len] = '\0';
+    if (stat(tmp, &st) == 0) {
+        rc = S_ISDIR(st.st_mode) ? 0 : -1;
+        crsync_raw_free(tmp);
+        return rc;
+    }
+    for (i = 1; i <= len && rc == 0; i++) {
+        if (tmp[i] == '/' || tmp[i] == '\0') {
+            char saved = tmp[i];
+            tmp[i] = '\0';
+            if (mkdir(tmp, 0755) != 0 && errno != EEXIST)
+                rc = -1;
+            tmp[i] = saved;
+        }
+    }
+    crsync_raw_free(tmp);
+    return rc;
+}
+
+static int crsync_mkdir_parent(const char *path) {
+    const char *slash = strrchr(path, '/');
+    char *dir;
+    int rc;
+    if (slash == (const char *)0 || slash == path)
+        return 0;
+    dir = (char *)crsync_raw_alloc((size_t)(slash - path) + 1u);
+    if (dir == (char *)0)
+        return -1;
+    memcpy(dir, path, (size_t)(slash - path));
+    dir[slash - path] = '\0';
+    rc = crsync_mkdir_p(dir);
+    crsync_raw_free(dir);
+    return rc;
+}
+
+/* Read-only memory map of a regular file. */
+typedef struct crsync_map {
+    int fd;
+    uint8_t *data;
+    uint64_t len;
+    int mapped;
+} crsync_map;
+
+/* 0 ok, -1 missing, -2 not a regular file, -3 io error */
+static int crsync_map_open(crsync_map *m, const char *path) {
+    struct stat st;
+    m->fd = -1;
+    m->data = (uint8_t *)0;
+    m->len = 0;
+    m->mapped = 0;
+    m->fd = open(path, O_RDONLY);
+    if (m->fd < 0)
+        return errno == ENOENT || errno == ENOTDIR ? -1 : -3;
+    if (fstat(m->fd, &st) != 0) {
+        close(m->fd);
+        m->fd = -1;
+        return -3;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        close(m->fd);
+        m->fd = -1;
+        return -2;
+    }
+    m->len = (uint64_t)st.st_size;
+    if (m->len > 0) {
+        void *p = mmap((void *)0, (size_t)m->len, PROT_READ, MAP_PRIVATE, m->fd, 0);
+        if (p == MAP_FAILED) {
+            close(m->fd);
+            m->fd = -1;
+            return -3;
+        }
+        m->data = (uint8_t *)p;
+        m->mapped = 1;
+    }
+    return 0;
+}
+
+static void crsync_map_close(crsync_map *m) {
+    if (m->mapped && m->data != (uint8_t *)0)
+        munmap((void *)m->data, (size_t)m->len);
+    if (m->fd >= 0)
+        close(m->fd);
+    m->fd = -1;
+    m->data = (uint8_t *)0;
+    m->len = 0;
+    m->mapped = 0;
+}
+
+/* Open-addressing string set used for --delete bookkeeping. */
+typedef struct crsync_set {
+    char **slots;
+    size_t cap;
+    size_t count;
+} crsync_set;
+
+static uint64_t crsync_hash_str(const char *s) {
+    uint64_t h = 1469598103934665603ULL;
+    while (*s != '\0') {
+        h ^= (uint8_t)*s++;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static void crsync_set_init(crsync_set *s) {
+    s->slots = (char **)0;
+    s->cap = 0;
+    s->count = 0;
+}
+
+static void crsync_set_free(crsync_set *s) {
+    size_t i;
+    for (i = 0; i < s->cap; i++)
+        crsync_raw_free(s->slots[i]);
+    crsync_raw_free(s->slots);
+    s->slots = (char **)0;
+    s->cap = 0;
+    s->count = 0;
+}
+
+static int crsync_set_grow(crsync_set *s, size_t want) {
+    size_t cap = 64u;
+    char **slots;
+    size_t i;
+    while (cap < want * 2u)
+        cap <<= 1;
+    if (cap == s->cap && s->slots != (char **)0)
+        return 0;
+    slots = (char **)crsync_raw_alloc(cap * sizeof(char *));
+    if (slots == (char **)0)
+        return -1;
+    memset(slots, 0, cap * sizeof(char *));
+    for (i = 0; i < s->cap; i++) {
+        if (s->slots[i] != (char *)0) {
+            size_t j = (size_t)(crsync_hash_str(s->slots[i]) & (uint64_t)(cap - 1u));
+            while (slots[j] != (char *)0)
+                j = (j + 1u) & (cap - 1u);
+            slots[j] = s->slots[i];
+        }
+    }
+    crsync_raw_free(s->slots);
+    s->slots = slots;
+    s->cap = cap;
+    return 0;
+}
+
+static int crsync_set_add(crsync_set *s, const char *key) {
+    size_t j;
+    if (crsync_set_grow(s, s->count + 1u) != 0)
+        return -1;
+    j = (size_t)(crsync_hash_str(key) & (uint64_t)(s->cap - 1u));
+    while (s->slots[j] != (char *)0) {
+        if (strcmp(s->slots[j], key) == 0)
+            return 0;
+        j = (j + 1u) & (s->cap - 1u);
+    }
+    s->slots[j] = crsync_strdup(key);
+    if (s->slots[j] == (char *)0)
+        return -1;
+    s->count += 1u;
+    return 0;
+}
+
+static int crsync_set_has(const crsync_set *s, const char *key) {
+    size_t j;
+    if (s->cap == 0)
+        return 0;
+    j = (size_t)(crsync_hash_str(key) & (uint64_t)(s->cap - 1u));
+    while (s->slots[j] != (char *)0) {
+        if (strcmp(s->slots[j], key) == 0)
+            return 1;
+        j = (j + 1u) & (s->cap - 1u);
+    }
+    return 0;
+}
+
+#endif
