@@ -25,18 +25,6 @@ window.CPLUS_DEMOS = [
     "wasm": "formula"
   },
   {
-    "id": "last-drop",
-    "name": "last-drop",
-    "category": "Games 3D",
-    "summary": "You are the last drop of blood: slingshot pull-back, a heartbeat beat ring, a blood flood that spills and merges in real time, a surge tsunami and three bosses (THE SPINE, THE NEEDLE, THE HEART).",
-    "source": "games/last-drop",
-    "sourceUrl": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/games/last-drop/README.md",
-    "run": "cd games/last-drop && ./build.sh && ./bin/last-drop",
-    "mode": "browser",
-    "screenshot": "shots/last-drop-spine.png",
-    "wasm": "last-drop"
-  },
-  {
     "id": "catatui",
     "name": "catatui",
     "category": "CLI & devtools",
@@ -275,18 +263,6 @@ window.CPLUS_DEMOS = [
     "mode": "local",
     "screenshot": "shots/macos-launcher-query.png",
     "reason": "Global hotkey and AppKit window; macOS-only desktop app."
-  },
-  {
-    "id": "sewing-pattern",
-    "name": "sewing-pattern",
-    "category": "Desktop apps",
-    "summary": "Cloth simulation and pattern layout tool.",
-    "source": "apps/sewing-pattern",
-    "sourceUrl": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/apps/sewing-pattern/README.md",
-    "run": "cd apps/sewing-pattern && ./build.sh",
-    "mode": "local",
-    "screenshot": "shots/sewing-pattern.png",
-    "reason": "Native AppKit window; macOS-only desktop app."
   },
   {
     "id": "smoo",
