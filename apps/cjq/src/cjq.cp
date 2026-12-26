@@ -80,10 +80,13 @@ class BjStrVec {
 };
 
 static int bj_read_stream(BjBuf *buf, FILE *fp) {
-    char chunk[8192];
+    char *chunk = (char *)malloc(262144u);
     size_t got;
-    while ((got = fread(chunk, 1u, sizeof(chunk), fp)) > 0u)
+    if (chunk == (char *)0)
+        return -1;
+    while ((got = fread(chunk, 1u, 262144u, fp)) > 0u)
         buf->append(chunk, got);
+    free(chunk);
     return ferror(fp) != 0 ? -1 : 0;
 }
 
@@ -200,6 +203,8 @@ static void bj_next_value(BjArena *arena, const char *src, size_t len,
 }
 
 int main(int argc, char **argv) {
+    static char stdout_buf[1048576];
+    setvbuf(stdout, stdout_buf, _IOFBF, sizeof(stdout_buf));
     BjArena arena = BjArena();
     BjVars vars = BjVars();
     BjBuf filter_buf = BjBuf();
@@ -522,7 +527,7 @@ int main(int argc, char **argv) {
                     input_error = 1;
                     break;
                 }
-                char *src = (char *)arena.copy(input_buf.data, input_buf.len);
+                const char *src = input_buf.data;
                 size_t pos = 0;
                 for (;;) {
                     BjNext nx;
@@ -576,7 +581,7 @@ int main(int argc, char **argv) {
                     rc = 2;
                     break;
                 }
-                char *src = (char *)arena.copy(input_buf.data, input_buf.len);
+                const char *src = input_buf.data;
                 if (raw_input) {
                     size_t pos = 0;
                     while (pos < input_buf.len && !stop) {
