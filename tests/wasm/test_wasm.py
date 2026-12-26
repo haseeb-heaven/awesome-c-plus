@@ -35,6 +35,13 @@ CGIMP_SYMBOLS = [
     "cp_crop", "cp_add_layer", "cp_layer_count", "cp_layer_name",
     "cp_undo", "cp_redo", "cp_can_undo", "cp_can_redo",
 ]
+CODY_SYMBOLS = [
+    "cp_init", "cp_alloc", "cp_free", "cp_doc_count", "cp_open_doc", "cp_close_doc",
+    "cp_doc_len", "cp_text_ptr", "cp_insert", "cp_delete", "cp_undo", "cp_redo",
+    "cp_line_count", "cp_line_of", "cp_line_start", "cp_line_end", "cp_goto", "cp_line_text",
+    "cp_render", "cp_find", "cp_count", "cp_replace", "cp_lineop", "cp_indent",
+    "cp_bracket", "cp_stats", "cp_lang", "cp_lang_name", "cp_detect_lang",
+]
 DOOM_SYMBOLS = GAME_SYMBOLS + [
     "cp_wad_ptr", "cp_load_wad", "cp_mode", "cp_level", "cp_tic",
     "cp_px", "cp_py", "cp_audio_ptr", "cp_audio_frames",
@@ -48,6 +55,7 @@ TARGETS = {
     "pacman": GAME_SYMBOLS,
     "tic-tac-toe": GAME_SYMBOLS,
     "cgimp": CGIMP_SYMBOLS,
+    "cody": CODY_SYMBOLS,
     "doom": DOOM_SYMBOLS,
     "uq": APP_SYMBOLS,
     "cpython": APP_SYMBOLS,
@@ -188,6 +196,22 @@ class WasmArtifacts(unittest.TestCase):
         proc = subprocess.run([shutil.which("node") or "node", script, ROOT], capture_output=True, text=True, timeout=120)
         self.assertEqual(proc.returncode, 0, f"cgimp browser smoke failed:\n{proc.stdout}\n{proc.stderr}")
         self.assertIn("all cgimp browser checks passed", proc.stdout)
+
+    def test_cody_browser_smoke(self):
+        chrome_candidates = [
+            os.environ.get("CHROME_PATH"),
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+            "/usr/bin/google-chrome",
+            "/usr/bin/chromium",
+            "/usr/bin/chromium-browser",
+        ]
+        if not any(c and os.path.exists(c) for c in chrome_candidates):
+            self.skipTest("Chrome/Chromium not installed")
+        script = os.path.join(ROOT, "tests", "wasm", "cody_browser.mjs")
+        proc = subprocess.run([shutil.which("node") or "node", script, ROOT], capture_output=True, text=True, timeout=180)
+        self.assertEqual(proc.returncode, 0, f"cody browser smoke failed:\n{proc.stdout}\n{proc.stderr}")
+        self.assertIn("all cody browser checks passed", proc.stdout)
 
     def test_node_smoke(self):
         node = shutil.which("node")

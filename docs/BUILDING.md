@@ -58,7 +58,7 @@ Linux packages, but no native Windows compiler binary yet. Options:
 Each project ships a `build.ps1` for the day `c+.exe` is available: it either
 builds (`.\build.ps1 -Release`) or explains why that project is not supported
 on Windows yet. macOS-only projects (`macos-computer-use`, and the AppKit GUIs
-of `smoo`, `cbrowser`, `theos-reader`, `sewing-pattern`, `macos-launcher`)
+of `cody`, `cbrowser`, `theos-reader`, `sewing-pattern`, `macos-launcher`)
 document a headless core build with `c+ build`, and `cplus-anything`'s checker
 is POSIX-only. No Windows binaries are attached to GitHub Releases yet; the
 `windows-x86_64` job in `.github/workflows/release.yml` is disabled and
@@ -209,7 +209,7 @@ On macOS also clear the quarantine flag if Gatekeeper blocks it:
   `--bench`, or the CLI flags in each project README. The workflow skips
   the rest: `macos-computer-use` is macOS-only by design; `caudacity` needs
   SDL3 development files (`libsdl3-dev`) on Linux; `macos-launcher`,
-  `cbrowser`, `smoo`, `theos-reader` and `sewing-pattern` compile their C+
+  `cbrowser`, `cody`, `theos-reader` and `sewing-pattern` compile their C+
   core on Linux but their entry point calls the AppKit `*_gui` shim, which has
   no non-macOS stub. `cinkscape` uses SDL3 + zlib instead: with `libsdl3-dev`
   and `zlib1g-dev` installed, `apps/cinkscape/build.sh` builds there and the

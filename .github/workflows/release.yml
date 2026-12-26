@@ -22,7 +22,7 @@ name: Release binaries
 #   SHA256SUMS.txt              (both platforms, written by the last job)
 #
 # A few projects are macOS-only by design (macos-computer-use, and the AppKit
-# GUIs of macos-launcher / cbrowser / theos-reader / smoo / sewing-pattern,
+# GUIs of macos-launcher / cbrowser / theos-reader / cody / sewing-pattern,
 # which fall back to headless cores or fail on Linux). Each project is built
 # on its own, failures are reported in the job log and the summary, and the
 # job fails only if nothing at all was produced.
@@ -313,7 +313,7 @@ jobs:
   #   * Even with c+.exe, several projects are macOS-only by design
   #     (macos-computer-use) or ship a build.ps1 that reports the GUI as
   #     unsupported and documents a headless core (cbrowser, theos-reader,
-  #     smoo, sewing-pattern); cplus-anything's checker is POSIX-only.
+  #     cody, sewing-pattern); cplus-anything's checker is POSIX-only.
   #
   # To enable later:
   #   1. Get c+.exe onto the runner — either publish a Windows SDK asset from

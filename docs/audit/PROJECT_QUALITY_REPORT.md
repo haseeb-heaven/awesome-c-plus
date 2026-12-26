@@ -97,7 +97,7 @@ Audit environment: Apple M2, 8 GB RAM, macOS 27.2.1 (26B131), arm64; C+ 0.3.3-al
 | apps/mu | 2 / 1780 | ok | ok | yes | 1 | yes | yes |  |
 | apps/rivet-actors | 1 / 2694 | ok | ok | yes | 2 | yes | yes |  |
 | apps/sewing-pattern | 2 / 1044 | ok | FAILED | yes | 3 | yes | yes | GUI/locked-screen failure |
-| apps/smoo | 5 / 4958 | ok | FAILED | yes | 6 | yes | yes | GUI/locked-screen failure |
+| apps/cody | 5 / 4958 | ok | FAILED | yes | 6 | yes | yes | GUI/locked-screen failure |
 | apps/stillroom-backend | 1 / 3708 | ok | FAILED | yes | 2 | yes | yes | test message mismatch; real failure |
 | apps/theos-reader | 2 / 922 | ok | FAILED | yes | 2 | yes | yes | GUI/locked-screen failure |
 | apps/tic-tac-toe | 3 / 1464 | ok | ok | yes | 3 | yes | yes |  |
@@ -127,7 +127,7 @@ Non-project suites run by `scripts/test-all.sh`: `tests/cli-ports` ok, `tests/re
 | macos-launcher | 1 / 8 / 0 | GUI panel never appeared while screen locked | environment_locked_screen |
 | pacman | 1 / 11 / 0 | browser_check.mjs gameplay screen/pellet movement assertions failed after Enter+ArrowLeft | product_test_defect |
 | sewing-pattern | 1 / 11 / 0 | GUI window never appeared while screen locked | environment_locked_screen |
-| smoo | 1 / 12 / 0 | GUI window title empty while screen locked | environment_locked_screen |
+| cody | 1 / 12 / 0 | GUI window title empty while screen locked | environment_locked_screen |
 | stillroom-backend | 1 / 37 / 0 | test expects 'no available photo matches the selected names', binary emits 'No available photos. Keep the current picture.' | product_test_defect |
 | theos-reader | 1 / 8 / 0 | GUI window never appeared while screen locked | environment_locked_screen |
 
@@ -199,7 +199,7 @@ for f in apps/cmemcached/bin/cmemcached apps/tic-tac-toe/bin/tic-tac-toe games/m
 
 **Evidence:**
 - run: scripts/test-all.sh -> 'Total: 75 project(s), 61 ok, 14 failed, 1070s' (build-all was 75/75 ok, 468s)
-- failing: cblender, cbrowser, cdbstudio, cformat, cobs, cpostman, cstudio, macos-computer-use, macos-launcher, pacman, sewing-pattern, smoo, stillroom-backend, theos-reader
+- failing: cblender, cbrowser, cdbstudio, cformat, cobs, cpostman, cstudio, macos-computer-use, macos-launcher, pacman, sewing-pattern, cody, stillroom-backend, theos-reader
 - ioreg -n Root -d1 -a shows <key>CGSSessionScreenIsLocked</key><true/> -> GUI window tests cannot see windows while the screen is locked
 - cformat failure: test_idempotent_on_repo_sources includes apps/clsp/examples/broken.cp (intentionally invalid); output: 'cformat: <stdin>:13:29: unterminated string literal'
 - stillroom-backend failure: assert 'no available photo matches the selected names' in 'No available photos. Keep the current picture.'
@@ -283,7 +283,7 @@ ls benchmarks/cedit 2>/dev/null || echo missing
 
 ### A2-PQ-009 [P2] GUI-aware tests are not lock-aware and fail the whole suite when the macOS session is locked
 
-**Affected files:** `tests/cblender/test_cblender.py`, `tests/cbrowser/test_cbrowser.py`, `tests/cdbstudio/test_cdbstudio.py`, `tests/cobs/test_cobs.py`, `tests/cpostman/test_cpostman.py`, `tests/cstudio/test_cstudio.py`, `tests/macos-computer-use/test_macos_computer_use.py`, `tests/macos-launcher/test_macos_launcher.py`, `tests/sewing-pattern/test_sewing_pattern.py`, `tests/smoo/test_smoo.py`, `tests/theos-reader/test_theos_reader.py`
+**Affected files:** `tests/cblender/test_cblender.py`, `tests/cbrowser/test_cbrowser.py`, `tests/cdbstudio/test_cdbstudio.py`, `tests/cobs/test_cobs.py`, `tests/cpostman/test_cpostman.py`, `tests/cstudio/test_cstudio.py`, `tests/macos-computer-use/test_macos_computer_use.py`, `tests/macos-launcher/test_macos_launcher.py`, `tests/sewing-pattern/test_sewing_pattern.py`, `tests/cody/test_cody.py`, `tests/theos-reader/test_theos_reader.py`
 
 **Evidence:**
 - 11 projects failed only their GUI/window/capture tests while the desktop session reported CGSSessionScreenIsLocked=true

@@ -35,7 +35,7 @@ under `tests/<project>/`; `Gate` = has bench + dist binary + screenshot.
 | `red-browser` | apps | Native AppKit + WKWebView browser | 262 (+ `.m` bridge) | 8 | ✅ | ObjC bridge (`bridge.m`, documented shim) | desktop UI reference for cdbstudio/cpostman/cwriter |
 | `rivet-actors` | apps | Durable realtime actor runtime | 2694 | 30 | ✅ | — | ckafka (durable log/actors), cprometheus |
 | `sewing-pattern` | apps | Cloth constraint solver + pattern layout | 953 | 12 | ✅ | — | none |
-| `smoo` | apps | Native text editor with piece-table buffer | 985 | 9 | ✅ | — | cvi, cemacs, cwriter, cstudio (editor buffer core) |
+| `cody` | apps | Code editor (formerly smoo) with piece-table buffer, indent detection, bracket matching, SDL3 UI + browser WASM | 985 | 9 | ✅ | — | cvi, cemacs, cwriter, cstudio (editor buffer core) |
 | `stillroom-backend` | apps | Minimal HTTP server | 3708 | 38 | ✅ | — | cnginx, chaproxy, cprometheus |
 | `theos-reader` | apps | mmap reader app for Theos Study Bible | 828 | 9 | ✅ | — | none |
 | `tic-tac-toe` | apps | Terminal tic-tac-toe vs deterministic opponent | 165 | 3 | ❌ | no dist binary, no bench, no screenshot; GUI remake in CSH-47 | none |
@@ -98,12 +98,12 @@ Feasible = the core runtime primitives the project needs were probed ✅ above
 
 | Issue | Project | Scope | Feasible with C+ 0.3.3-alpha today | Shared deps | Risk |
 | --- | --- | --- | --- | --- | --- |
-| HAS-7 | `cvi` | Vim-style modal terminal editor | Yes — catatui + termios/ioctl/poll ✅; pure CLI | catatui, smoo buffer ideas | low |
+| HAS-7 | `cvi` | Vim-style modal terminal editor | Yes — catatui + termios/ioctl/poll ✅; pure CLI | catatui, cody buffer ideas | low |
 | HAS-8 | `csh` | POSIX shell | Yes — fork/exec/posix_spawn + pty + poll ✅; job control (setpgid/tcsetpgrp) unprobed | cshell-parser, cawk patterns | medium |
 | HAS-9 | `cbash` | Bash-inspired shell | Yes — same primitives; scope larger than csh | cshell-parser, cawk | medium |
 | HAS-10 | `ctmux` | Terminal multiplexer | Yes — posix_openpt/fork/exec/pty ✅, kqueue ✅ (Linux epoll branch to add) | catatui, pty helper | low-medium |
 | HAS-11 | `chtop` | Interactive process monitor | Mostly — reads via sysctl/libproc on macOS, /proc on Linux (unprobed); TUI ✅ | catatui, termios | low |
-| HAS-12 | `cemacs` | Extensible terminal editor | Editor yes; Lisp-subset interpreter is the bulk | catatui, cvi/smoo buffer | high |
+| HAS-12 | `cemacs` | Extensible terminal editor | Editor yes; Lisp-subset interpreter is the bulk | catatui, cvi/cody buffer | high |
 | HAS-13 | `ccoreutils` | Core Unix file/text utilities | Yes — file/fs/process syscalls; CLI only | — | low (define vs cgrep/cfd/cdu) |
 | HAS-14 | `cgit` | Git-compatible VCS | Mostly — zlib in system SDK, SHA-1/256 via OpenSSL ✅; pack/idx protocol in-tree | cplusdb patterns, cssh (transport), ccurl (HTTP) | high |
 | HAS-15 | `cmc` | Midnight-Commander-style file manager | Yes — catatui ✅ + pty preview ✅ — shipped: `apps/cmc` (7,552 LOC, 84 tests, own cell-grid renderer) | catatui, pty helper | low |
@@ -125,7 +125,7 @@ Feasible = the core runtime primitives the project needs were probed ✅ above
 | HAS-31 | `cwasm` | WebAssembly reader/validator | Yes — binary format | — | medium |
 | HAS-32 | `celf` | ELF reader/writer/inspector | Yes — binary format (host-independent) | — | low-medium |
 | HAS-33 | `cgdb` | Debugger frontend | TUI yes; backend via `lldb` child over pty ✅ (ptrace/Mach unprobed) | catatui, pty helper | high |
-| HAS-34 | `cstudio` | Full development studio (IDE) | Shell yes — SDL3 ✅, pty ✅, posix_spawn ✅, c+ JSON diagnostics ✅; LSP/debugger integration pending | smoo, catatui, clsp, cgdb, cformat, cvi | high (largest scope) |
+| HAS-34 | `cstudio` | Full development studio (IDE) | Shell yes — SDL3 ✅, pty ✅, posix_spawn ✅, c+ JSON diagnostics ✅; LSP/debugger integration pending | cody, catatui, clsp, cgdb, cformat, cvi | high (largest scope) |
 | HAS-35 | `cnginx` | HTTP server + reverse proxy | Yes — sockets + kqueue ✅ (epoll on Linux); TLS needs OpenSSL | stillroom-backend, ccurl | medium |
 | HAS-36 | `chaproxy` | Load balancer | Yes — same event loop + threads ✅ | cnginx HTTP core | medium |
 | HAS-37 | `ccurl` | HTTP client/transfer library | Yes — sockets ✅, OpenSSL TLS available via Homebrew | uq, OpenSSL | medium |
@@ -138,7 +138,7 @@ Feasible = the core runtime primitives the project needs were probed ✅ above
 | HAS-44 | `caudacity` | Audio editor | Yes — SDL3 audio / miniaudio (bundled) + SDL3 UI ✅ | SDL3 | medium-high |
 | HAS-45 | `cgimp` | Raster image editor | Yes — stb_image/stb_image_write (bundled) + SDL3 canvas ✅ | SDL3 | high (scope) |
 | HAS-46 | `cinkscape` | Vector editor | Yes — SDL3 UI + own path rasterizer | SDL3 | high |
-| HAS-47 | `cwriter` | Document editor | Yes — SDL3 UI + text layout | smoo buffer, SDL3 | medium-high |
+| HAS-47 | `cwriter` | Document editor | Yes — SDL3 UI + text layout | cody buffer, SDL3 | medium-high |
 | HAS-48 | `cblender` | 3D modelling + rendering | Rendering via formula-cplus software pipeline / mesh3d.hp; modelling UI is very large | formula-cplus patterns, SDL3 | very high |
 | HAS-49 | `cpostman` | API development studio | Yes — SDL3 or catatui UI, HTTP via ccurl, JSON via uq | ccurl, uq, catatui | medium |
 | HAS-50 | `cwireshark` | Network packet analysis | Capture needs `/dev/bpf` (root) or pcap lib; dissection UI via catatui/SDL3 ✅ | catatui / SDL3 | high (privileged capture) |
@@ -148,7 +148,7 @@ Feasible = the core runtime primitives the project needs were probed ✅ above
 ```mermaid
 graph LR
   subgraph existing[Existing shared apps]
-    catatui; uq; smoo; stillroom[stillroom-backend]; rivet[rivet-actors]
+    catatui; uq; cody; stillroom[stillroom-backend]; rivet[rivet-actors]
     cplusdb; pythonparser[python-parser]; cgrep; cfd; cdu; cawk; mu
     formula[formula-cplus]; webwasm[web/build-wasm.sh]
   end
@@ -158,7 +158,7 @@ graph LR
   catatui --> cvi; catatui --> chtop; catatui --> cmc; catatui --> cgdb
   catatui --> cemacs; catatui --> cdbstudio; catatui --> cwireshark; catatui --> cstudio; catatui --> cpostman
   uq --> clsp; uq --> cpostman; uq --> cprometheus; uq --> cdbstudio; uq --> ckafka; uq --> cduck
-  smoo --> cvi; smoo --> cemacs; smoo --> cwriter; smoo --> cstudio
+  cody --> cvi; cody --> cemacs; cody --> cwriter; cody --> cstudio
   stillroom --> cnginx; stillroom --> chaproxy; stillroom --> cprometheus
   rivet --> ckafka; cplusdb --> cleveldb; cplusdb --> cgit
   pythonparser --> ccplus; pythonparser --> ctreesitter; cgrep --> ccoreutils; cfd --> ccoreutils; cdu --> ccoreutils
@@ -179,9 +179,9 @@ available; "patterns" means copy ideas/code, not link):
 
 | Tier | Projects | Blocked by existing apps |
 | --- | --- | --- |
-| 0 — no deps | ccoreutils, cflex, cbison (after cflex), cwasm, celf, cshell-parser, csql-parser, ctreesitter, cmemcached, cleveldb, ctmux, chtop, cmc, cvi, csh, cbash, credis, csqlite, cnginx, cssh, ccplus, cformat, ccurl, cwget, chaproxy, cprometheus, ckafka, cobs, caudacity, cgimp, cinkscape, cwriter, cblender, cwireshark | catatui (via copy), smoo, stillroom-backend, rivet-actors, formula-cplus |
+| 0 — no deps | ccoreutils, cflex, cbison (after cflex), cwasm, celf, cshell-parser, csql-parser, ctreesitter, cmemcached, cleveldb, ctmux, chtop, cmc, cvi, csh, cbash, credis, csqlite, cnginx, cssh, ccplus, cformat, ccurl, cwget, chaproxy, cprometheus, ckafka, cobs, caudacity, cgimp, cinkscape, cwriter, cblender, cwireshark | catatui (via copy), cody, stillroom-backend, rivet-actors, formula-cplus |
 | 1 — one shared lib | cduck (csql-parser, uq), cpg (csqlite, csql-parser), cdbstudio (csqlite, csql-parser, catatui), clsp (uq), cgdb (catatui, pty), cgit (cssh, ccurl, cplusdb patterns) | — |
-| 2 — two+ shared libs | crsync (ccurl + cssh), cpostman (ccurl + uq + catatui), cstudio (smoo + catatui + clsp + cgdb + cformat + cvi) | — |
+| 2 — two+ shared libs | crsync (ccurl + cssh), cpostman (ccurl + uq + catatui), cstudio (cody + catatui + clsp + cgdb + cformat + cvi) | — |
 
 ## 4. Reusable shared infrastructure
 
@@ -194,7 +194,7 @@ canonical file.
 | --- | --- | --- | --- |
 | TUI toolkit (buffer, layout, widgets, events) | `apps/catatui` (3546 LOC) | cvi, chtop, cmc, cgdb, cemacs, cdbstudio, cwireshark, cstudio, cpostman, cbash (optional) | copy module as-is; report improvements back to catatui in a separate PR |
 | JSON / YAML / TOML / XML parse + emit | `apps/uq` (7005 LOC) | clsp, cpostman, cprometheus, cdbstudio, ckafka, cwireshark, cduck, cstudio | copy the JSON subset; keep `cjq`/`uq` CLIs untouched |
-| Piece-table editor buffer | `apps/smoo` | cvi, cemacs, cwriter, cstudio | copy buffer + undo core |
+| Piece-table editor buffer | `apps/cody` | cvi, cemacs, cwriter, cstudio | copy buffer + undo core |
 | HTTP/1.1 server + parser | `apps/stillroom-backend` | cnginx, chaproxy, cprometheus | copy request/response parser |
 | Durable actor log + scheduler | `apps/rivet-actors` | ckafka, cprometheus | copy log/scheduler ideas |
 | Page/versioning store | `apps/cplusdb` | cleveldb, cgit | copy page/diff logic |
@@ -258,7 +258,7 @@ issue order to keep the root README clean.
 | 9 | Safe mode performance | prior `benchmarks/blood-benchmarks`: 1.1×–23× slower than C; datastack bump ~22 ns vs checked heap ~75 ns | hot paths use arenas/CTL policies; benchmark before optimizing |
 | 10 | Device reliability | this audit lost ~15 min when the MacBook went offline (15 drops/24 h) | small PRs per project, resumable work, avoid long foreground builds |
 | 11 | Root README row conflicts across 44 PRs | 44 issues all assigned at once | Captain merges sequentially; one row per thread |
-| 12 | Duplication with shipped apps | ccoreutils vs cgrep/cfd/cdu; cnginx vs stillroom-backend; cvi/cemacs/cwriter vs smoo; cpostman vs mu; ckafka vs rivet-actors | new projects never replace shipped apps; ccoreutils implements the missing utilities and copies patterns |
+| 12 | Duplication with shipped apps | ccoreutils vs cgrep/cfd/cdu; cnginx vs stillroom-backend; cvi/cemacs/cwriter vs cody; cpostman vs mu; ckafka vs rivet-actors | new projects never replace shipped apps; ccoreutils implements the missing utilities and copies patterns |
 
 ## 7. Recommended first milestones
 

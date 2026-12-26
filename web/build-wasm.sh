@@ -43,6 +43,11 @@ APP_MEM_MAX=$((128 * 1024 * 1024))
 CGIMP_HEAP=$((96 * 1024 * 1024))
 CGIMP_MEM_INIT=$((104 * 1024 * 1024))
 CGIMP_MEM_MAX=$((192 * 1024 * 1024))
+# cody (code editor): a document is the piece table + undo snapshots + the
+# highlight state cache; 24 MiB heap is plenty for the browser demo documents.
+CODY_HEAP=$((24 * 1024 * 1024))
+CODY_MEM_INIT=$((32 * 1024 * 1024))
+CODY_MEM_MAX=$((96 * 1024 * 1024))
 
 mkdir -p "$OUT" "$BUILD"
 MODE="all"
@@ -175,6 +180,26 @@ build_cgimp() {
   link_wasm "$OUT/cgimp.wasm" "$obj" "$BUILD/wasm_libc_cgimp.o" -- "$CGIMP_MEM_INIT" "$CGIMP_MEM_MAX"
 }
 
+# cody — the code editor (apps/cody). The browser build lowers the shared
+# editor core (cody_engine.hp with CODY_WASM: piece-table buffer, undo/redo,
+# find/replace + regex, syntax highlighting, line ops, indent detection,
+# bracket matching) with no SDL3, no zlib and no CLI; the page draws the rows
+# returned by cp_render() and sends edits back into the same core.
+build_cody() {
+  local entry="$ROOT/apps/cody/wasm/cody_core_wasm.cp"
+  local flat="$BUILD/cody.flat.cp"
+  python3 "$SHIM/flatten_hp.py" "$entry" "$flat" \
+    -I "$ROOT/apps/cody/src" -I "$ROOT/apps/cody/wasm" -I "$SDKDIR" -I "$SDKDIR/stdlib"
+  rm -f "$BUILD/cody.c"
+  CPLUS_KEEP_TEMP=1 "$CPLUS" build "$flat" --release --sanitize=none --no-werror --emit-c "$BUILD/cody.c" \
+    -o "$BUILD/_link_probe" >"$BUILD/lower.log" 2>&1 || true
+  if [ ! -s "$BUILD/cody.c" ]; then echo "error: c+ could not lower $entry (see $BUILD/lower.log)" >&2; exit 1; fi
+  local obj="$BUILD/cody_wrap.o"
+  clang --target=wasm32 "${CFLAGS[@]}" -x c -DCP_LOWERED_SOURCE="\"$BUILD/cody.c\"" \
+    -I "$ROOT/apps/cody/src" -c "$ROOT/apps/cody/wasm/cody_wasm.cp" -o "$obj"
+  link_wasm "$OUT/cody.wasm" "$obj" "$BUILD/wasm_libc_cody.o" -- "$CODY_MEM_INIT" "$CODY_MEM_MAX"
+}
+
 build_app() { # build_app <name> <src.cp> [include-dir]
   local name="$1" src="$2" inc="${3:-}"
   lower "$src" "$BUILD/$name.c"
@@ -191,10 +216,12 @@ APPS=(uq cpython cplusdb mu cpip)
 need_games_libc=0
 need_apps_libc=0
 need_cgimp=0
+need_cody=0
 if [ "${#TARGETS[@]}" -gt 0 ]; then
-  for t in "${TARGETS[@]}"; do [ "$t" = "cgimp" ] && need_cgimp=1; done
+  for t in "${TARGETS[@]}"; do [ "$t" = "cgimp" ] && need_cgimp=1; [ "$t" = "cody" ] && need_cody=1; done
 else
   [ "$MODE" = "--games-only" ] || need_cgimp=1
+  [ "$MODE" = "--games-only" ] || need_cody=1
 fi
 [ "$MODE" = "--apps-only" ] || for g in "${GAMES[@]}"; do want "$g" && need_games_libc=1; done
 [ "$MODE" = "--games-only" ] || for a in "${APPS[@]}"; do want "$a" && need_apps_libc=1; done
@@ -218,6 +245,12 @@ if [ "$need_cgimp" = "1" ]; then
   build_cgimp
 fi
 
+if [ "$need_cody" = "1" ]; then
+  echo "== editors (code editor -> page canvas)"
+  build_libc "$CODY_HEAP" "$BUILD/wasm_libc_cody.o"
+  build_cody
+fi
+
 if [ "$need_apps_libc" = "1" ]; then
   echo "== apps / sims (terminal harness)"
   build_libc "$APP_HEAP" "$BUILD/wasm_libc_apps.o"
@@ -235,7 +268,7 @@ python3 - "$OUT" <<'PY'
 import base64, json, os, sys
 out = sys.argv[1]
 names = ["last-drop", "formula", "snake", "maze-3d", "retro-maze-3d", "pacman", "doom",
-         "tic-tac-toe", "cgimp", "uq", "cpython", "cplusdb", "mu", "cpip"]
+         "tic-tac-toe", "cgimp", "cody", "uq", "cpython", "cplusdb", "mu", "cpip"]
 entries = {}
 for n in names:
     p = os.path.join(out, n + ".wasm")

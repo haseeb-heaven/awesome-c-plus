@@ -421,6 +421,102 @@ async function testCgimp() {
   check('cgimp composite RGBA output', opaque && fb.length === w0 * h0 * 4);
 }
 
+
+async function testCody() {
+  const e = await instantiate('cody');
+  const required = ['cp_init', 'cp_alloc', 'cp_free', 'cp_doc_count', 'cp_open_doc', 'cp_close_doc',
+    'cp_doc_len', 'cp_text_ptr', 'cp_insert', 'cp_delete', 'cp_undo', 'cp_redo', 'cp_can_undo', 'cp_can_redo',
+    'cp_line_count', 'cp_line_of', 'cp_line_start', 'cp_line_end', 'cp_goto', 'cp_line_text', 'cp_render',
+    'cp_find', 'cp_count', 'cp_replace', 'cp_lineop', 'cp_indent', 'cp_bracket', 'cp_stats', 'cp_lang',
+    'cp_lang_name', 'cp_detect_lang'];
+  for (const sym of required)
+    if (typeof e[sym] !== 'function') { check(`cody exports ${sym}`, false); return; }
+  const put = (str) => {
+    const b = enc.encode(str);
+    const p = e.cp_alloc(b.length + 1);
+    new Uint8Array(e.memory.buffer, p, b.length).set(b);
+    new Uint8Array(e.memory.buffer, p + b.length, 1)[0] = 0;
+    return p;
+  };
+  const text = (idx) => dec.decode(new Uint8Array(e.memory.buffer, e.cp_text_ptr(idx), e.cp_doc_len(idx)));
+  const cstr = (ptr) => {
+    const mem = new Uint8Array(e.memory.buffer);
+    let end = ptr;
+    while (mem[end]) end++;
+    return dec.decode(mem.slice(ptr, end));
+  };
+
+  e.cp_init();
+  check('cody init', e.cp_doc_count() === 0);
+  const src = fs.readFileSync(path.join(root, 'apps', 'cody', 'samples', 'hello.cp'), 'utf8');
+  const srcLen = Buffer.byteLength(src, 'utf8');
+  const tp = put(src), pp = put('/samples/hello.cp');
+  const idx = e.cp_open_doc(pp, tp, srcLen);
+  e.cp_free(tp); e.cp_free(pp);
+  check('cody opens a document', idx === 0 && e.cp_doc_len(0) === srcLen && cstr(e.cp_lang_name(e.cp_lang(0))) === 'C/C++', `${e.cp_doc_len(0)} bytes`);
+
+  const ins = put('/* wasm */\n');
+  const insLen = 11;
+  check('cody insert', e.cp_insert(0, 0, ins, insLen) === 1 && e.cp_doc_len(0) === srcLen + insLen);
+  check('cody text round trip', text(0).startsWith('/* wasm */\nint main') || text(0).startsWith('/* wasm */\n/* hello'), text(0).slice(0, 24));
+  check('cody undo/redo', e.cp_undo(0) === 1 && e.cp_doc_len(0) === srcLen && e.cp_redo(0) === 1 && e.cp_doc_len(0) === srcLen + insLen);
+  e.cp_free(ins);
+  check('cody delete', e.cp_delete(0, 0, insLen) === 1 && e.cp_doc_len(0) === srcLen);
+
+  // render: highlighted rows come back as a text grid + one style byte per cell
+  const rows = 8, cols = 40;
+  const tb = e.cp_alloc(rows * cols), sb = e.cp_alloc(rows * cols);
+  const n = e.cp_render(0, 0, rows, cols, tb, sb);
+  const grid = new Uint8Array(e.memory.buffer, tb, rows * cols);
+  const style = new Uint8Array(e.memory.buffer, sb, rows * cols);
+  const firstRow = dec.decode(grid.slice(0, cols));
+  let styled = 0, comments = 0;
+  for (let i = 0; i < rows * cols; i++) { if (style[i]) styled++; if (style[i] === 3) comments++; }
+  check('cody render returns rows', n === rows && firstRow.startsWith('/* hello.cp'), firstRow.trim().slice(0, 30));
+  check('cody render carries highlight styles', styled > 20 && comments > 5, `styled=${styled} comment=${comments}`);
+  e.cp_free(tb); e.cp_free(sb);
+
+  // find / count / replace (literal + regex)
+  const q = put('int'), out = e.cp_alloc(20);
+  const count = e.cp_count(0, q, 1);
+  const found = e.cp_find(0, q, 0, 1, out);
+  const fr = new Int32Array(e.memory.buffer, out, 5);
+  check('cody find', found === 1 && fr[4] === 1 && fr[0] > 0 && fr[1] === 3 && fr[3] === count, `count=${count} at ${fr[0]}`);
+  const pos0 = fr[0];
+  check('cody find next moves forward', e.cp_find(0, q, pos0 + 1, 1, out) === 1 && new Int32Array(e.memory.buffer, out, 5)[0] > pos0);
+  const rq = put('[0-9]+');
+  check('cody regex count', e.cp_count(0, rq, 3) >= 5, `n=${e.cp_count(0, rq, 3)}`);
+  e.cp_free(q); e.cp_free(rq);
+
+  // line operations: comment line 1 and back
+  const lo = e.cp_line_start(0, 0), hi = e.cp_line_end(0, 0);
+  check('cody line op comment', e.cp_lineop(0, 4, lo, hi, 4, out) === 1 && text(0).startsWith('// /* hello.cp'), text(0).slice(0, 20));
+  check('cody line op uncomment', e.cp_lineop(0, 4, lo, hi, 4, out) === 1 && text(0).startsWith('/* hello.cp'), text(0).slice(0, 20));
+  e.cp_free(out);
+
+  // indent detection + bracket matching
+  const ind = e.cp_alloc(16);
+  check('cody indent detection', e.cp_indent(0, ind) === 1 && new Int32Array(e.memory.buffer, ind, 2)[0] === 0 && new Int32Array(e.memory.buffer, ind, 2)[1] === 4);
+  const np = e.cp_alloc(16);
+  const s = text(0);
+  const at = Buffer.byteLength(s.slice(0, s.indexOf('main(void) {')), 'utf8') + 'main(void) '.length;
+  check('cody bracket matching', e.cp_bracket(0, at, np) === 1 && new Int32Array(e.memory.buffer, np, 2)[1] > at, `open=${new Int32Array(e.memory.buffer, np, 2)[0]}`);
+  e.cp_free(ind); e.cp_free(np);
+
+  // stats + second document + close
+  const st = e.cp_alloc(16);
+  e.cp_stats(0, st);
+  const stats = Array.from(new Int32Array(e.memory.buffer, st, 3));
+  check('cody stats', stats[0] > 20 && stats[1] > 60 && stats[2] === e.cp_doc_len(0), stats.join('/'));
+  e.cp_free(st);
+  const ep = put('');
+  const idx2 = e.cp_open_doc(put('/scratch.txt'), ep, 0);
+  e.cp_free(ep);
+  check('cody second document', idx2 === 1 && e.cp_doc_count() === 2 && e.cp_doc_len(1) === 0);
+  e.cp_close_doc(1);
+  check('cody close document', e.cp_doc_count() === 1 && e.cp_doc_len(0) === srcLen);
+}
+
 console.log('games:');
 for (const g of GAMES) await (g === 'tic-tac-toe' ? testTicTacToe() : testGame(g));
 console.log('doom:');
@@ -431,5 +527,7 @@ console.log('apps:');
 await testApps();
 console.log('cgimp editor:');
 await testCgimp();
+console.log('cody editor:');
+await testCody();
 if (failures) { console.log(`\n${failures} check(s) failed`); process.exit(1); }
 console.log('\nall wasm smoke checks passed');

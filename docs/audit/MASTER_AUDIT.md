@@ -73,7 +73,7 @@ Largest by LOC: `cbash` (12,290), `csqlite` (9,701), `cgit` (9,408), `cpg`
   (8), `stdlib/string.hp` (10), `stdlib/arena.hp` (11), `stdlib/error.hp` (20),
   plus project-local `.hp` headers.
 - 5 projects use an Objective-C `.m` shim for macOS APIs (`cbrowser`, `cobs`,
-  `macos-computer-use`, `macos-launcher`, `smoo`), as CREW.md permits.
+  `macos-computer-use`, `macos-launcher`, `cody`), as CREW.md permits.
 - `games/common/{fb.hp,stage.hp}` are shared headers included by the SDL3
   games (not counted in per-project LOC).
 

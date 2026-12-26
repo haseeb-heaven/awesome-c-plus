@@ -63,7 +63,8 @@ static void err_mem(const char *p, size_t n) {
 #endif
 
 static uint8_t g_heap[HEAP_BYTES] __attribute__((aligned(16)));
-typedef struct Blk { size_t size; struct Blk *next; } Blk;
+typedef struct Blk { size_t size; struct Blk *next; size_t magic; } Blk;
+#define BLK_MAGIC ((size_t)0xB10C4B10u)
 #define NBINS 27
 static Blk *g_bins[NBINS];
 static uint8_t *g_brk;
@@ -94,11 +95,13 @@ static void *xmalloc(size_t n) {
                 if (blk->size >= n + sizeof(Blk) + 64) {
                     Blk *rest = (Blk *)((uint8_t *)blk + sizeof(Blk) + n);
                     rest->size = blk->size - n - sizeof(Blk);
+                    rest->magic = BLK_MAGIC;
                     int rb = bin_for(rest->size);
                     rest->next = g_bins[rb];
                     g_bins[rb] = rest;
                     blk->size = n;
                 }
+                blk->magic = BLK_MAGIC;
                 return (uint8_t *)blk + sizeof(Blk);
             }
             pp = &blk->next;
@@ -110,11 +113,14 @@ static void *xmalloc(size_t n) {
     g_brk += need;
     blk->size = n;
     blk->next = NULL;
+    blk->magic = BLK_MAGIC;
     return (uint8_t *)blk + sizeof(Blk);
 }
 static void xfree(void *p) {
     if (!p) return;
     Blk *blk = (Blk *)((uint8_t *)p - sizeof(Blk));
+    if (blk->magic != BLK_MAGIC) return;
+    blk->magic = 0;
     int b = bin_for(blk->size);
     blk->next = g_bins[b];
     g_bins[b] = blk;
@@ -1168,6 +1174,7 @@ char *getenv(const char *name) {
     return NULL;
 }
 int system(const char *cmd) { (void)cmd; return -1; }
+int unsetenv(const char *name) { if (g_envname[0] && !strcmp(g_envname, name)) g_envname[0] = 0; return 0; }
 
 static void qswap(void *a, void *b, size_t size) {
     unsigned char tmp[256];
@@ -1474,6 +1481,7 @@ int access(const char *path, int mode) { (void)mode; return (vfs_find(path) || v
 int unlink(const char *path) { return remove(path); }
 int rmdir(const char *path) { return 0; }
 int close(int fd) { (void)fd; return 0; }
+int fsync(int fd) { (void)fd; return 0; }
 ssize_t write(int fd, const void *buf, size_t n) {
     if (fd == 1) { out_mem((const char *)buf, n); return (ssize_t)n; }
     if (fd == 2) { err_mem((const char *)buf, n); return (ssize_t)n; }

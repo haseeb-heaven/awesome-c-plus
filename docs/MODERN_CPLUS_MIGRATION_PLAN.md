@@ -145,7 +145,7 @@ Estimates are focused engineer-days including tests and benchmark checks: S = 1�
 ### Wave 2 — Desktop / apps
 
 - Projects: **16** — YES 4, PARTIAL 11, NO 1. Estimated full-wave effort: **37–64 engineer-days**.
-- Selective only: start with `fleam-ide` (383 annotations but manual ownership), `cgimp`, `cinkscape`, `cstudio`, `caudacity`, `cblender`, `smoo`. Keep `cmc` and other YES projects on cleanup-only.
+- Selective only: start with `fleam-ide` (383 annotations but manual ownership), `cgimp`, `cinkscape`, `cstudio`, `caudacity`, `cblender`, `cody`. Keep `cmc` and other YES projects on cleanup-only.
 - Exit criteria: UI/document golden outputs unchanged; ASan/leak clean; no regressions in screenshot tests.
 
 | Project | Status | Effort | Current finding → migration target | Required tests |
@@ -158,7 +158,7 @@ Estimates are focused engineer-days including tests and benchmark checks: S = 1�
 | `cobs` | PARTIAL | M (3–5) | Wrap audio/video ring buffers and SDL/FFmpeg handles in RAII classes; use CTL `vector`/arena for stream queues.; Replace manual `realloc`/`free` with the checked allocator; `defer` encoder teardown; extend the 39 nullability annotations. | tests/cobs tests (CLI, GUI, muxer, record, stream); recorded stream regression |
 | `cstudio` | PARTIAL | M (3–5) | Wrap document/undo/asset buffers in RAII classes; use CTL `vector`/`string<arena>` for text and media storage.; Replace manual malloc/free with the checked allocator; `defer` SDL resources; extend the 56 nullability annotations. | tests/cstudio/test_cstudio.py; editing/save golden outputs |
 | `cwriter` | PARTIAL | M (3–5) | Wrap paragraph/run/document storage in RAII classes; use CTL `vector`/`string<arena>` for text; replace remaining malloc/free.; Complete the 25 nullability annotations; use `defer` for file cleanup; keep golden outputs identical. | tests/cwriter/test_cwriter.py + golden files; document export golden output |
-| `smoo` | PARTIAL | M (3–5) | Wrap UI/document state in RAII classes; use CTL `vector`/`string<arena>` per render/document and replace the 74 malloc/free sites with the checked allocator.; Use `defer` for SDL teardown and extend the 121 nullability annotations. | tests/smoo/test_smoo.py; UI/render golden outputs |
+| `cody` | PARTIAL | M (3–5) | Done 2026-12-26: `CodyDocRef` + `SdlSession` RAII classes, nullability completed (183 sites), core split into `cody_engine.hp` and compiled to wasm. Left: move the document arrays to CTL `vector`/`string<arena>` (blocked on the wasm libc arena policy) and `defer` for file descriptors. | tests/cody/test_cody.py; tests/wasm/smoke.mjs; tests/wasm/cody_browser.mjs; UI/render golden outputs |
 | `macos-launcher` | PARTIAL | S (1–2) | Wrap process/application handles in RAII classes; use the checked allocator, `defer` cleanup, and extend the five nullability annotations. | tests/macos-launcher/test_macos_launcher.py; launch/quit behavior regression |
 | `sewing-pattern` | PARTIAL | S (1–2) | Replace the custom fixed-buffer arena struct with a scoped `stdlib_arena` policy (or document the fixed stack buffer as intentional), wrap cloth state in an RAII class, and complete nullability annotations. | tests/sewing-pattern/test_sewing_pattern.py; cloth selftest output |
 | `theos-reader` | PARTIAL | S (1–2) | Wrap theme-tree/string buffers in RAII classes; use the checked allocator, `defer` file cleanup, and extend the five nullability annotations. | tests/theos-reader/test_theos_reader.py; theme view golden outputs |

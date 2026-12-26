@@ -75,7 +75,7 @@
 | mu | yes (dist) | source-portable (unverified) | functional script (untested) | yes | yes / yes |
 | rivet-actors | yes (dist) | source-portable (unverified) | documented unsupported | — | yes / yes |
 | sewing-pattern | yes (dist) | not gated; Homebrew SDL3 paths hard-coded | documented unsupported | — | yes / no |
-| smoo | yes (dist) | needs SDL3 | silent no-op (exit 0) | — | yes / no |
+| cody | yes (dist) | needs SDL3 | silent no-op (exit 0) | — | yes / no |
 | stillroom-backend | yes (dist) | source-portable (unverified) | documented unsupported | — | yes / yes |
 | theos-reader | yes (dist) | not gated; Homebrew SDL3 paths hard-coded | documented unsupported | — | yes / no |
 | tic-tac-toe | yes (dist) | needs SDL3 dev libs | functional script (untested) | yes | no / no |
@@ -97,7 +97,7 @@ Stale note: `v1.0.0` was built from an older tree (commit `e3b9934`, 2026-12-25T
 | Projects with committed macOS arm64 `dist/` | 71 / 74 | `ls apps/*/dist/*-macos-arm64 games/*/dist/*-macos-arm64`; missing: `snake`, `maze-3d`, `retro-maze-3d` |
 | Projects with `build.sh` | 74 / 74 | verified |
 | Projects with `build.ps1` | 70 / 74 | missing: `snake`, `maze-3d`, `retro-maze-3d`, `pacman` |
-| `build.ps1` that is a silent no-op | 2 | `apps/cedit/build.ps1` (`Write-Host …; exit 0`), `apps/smoo/build.ps1` (`Write-Host …; exit 0`) |
+| `build.ps1` that is a silent no-op | 2 | `apps/cedit/build.ps1` (`Write-Host …; exit 0`), `apps/cody/build.ps1` (`Write-Host …; exit 0`) |
 | `build.ps1` marked unsupported | 28 | `grep -il 'not supported|unsupported' apps/*/build.ps1 games/*/build.ps1` (see per-project table) |
 | Linux build scripts that exit on non-Darwin | 3 | `apps/cbrowser/build.sh:17-20`, `apps/cobs/build.sh:23-26`, `apps/macos-computer-use/build.sh:12-15` |
 | Projects with WASM builds | 13 (8 games + 5 CLI) | `ls web/wasm/*.wasm` |
@@ -147,8 +147,8 @@ Stale note: `v1.0.0` was built from an older tree (commit `e3b9934`, 2026-12-25T
 
 ### A3-PLAT-03 — Two Windows build scripts are silent no-ops
 - **Severity:** MEDIUM
-- **Affected files:** `apps/cedit/build.ps1`, `apps/smoo/build.ps1`
-- **Reproduction:** `cat apps/cedit/build.ps1 apps/smoo/build.ps1`
+- **Affected files:** `apps/cedit/build.ps1`, `apps/cody/build.ps1`
+- **Reproduction:** `cat apps/cedit/build.ps1 apps/cody/build.ps1`
 - **Evidence:** both scripts only `Write-Host "Build … with SDL3: c+ build …"` and `exit 0`; they do not build and do not exit non-zero. `docs/CONVENTIONS.md:98-108` states: "A silent no-op is not acceptable." `docs/BUILDING.md:58-60` says each `build.ps1` "either builds … or explains why that project is not supported".
 - **Recommended fix:** Implement the build invocation for real (both have a documented command in the comment) or mark them explicitly unsupported with a non-zero exit; do one of the two.
 - **Acceptance criteria:** No `build.ps1` contains `exit 0` without invoking `c+ build`; CI greps for silent no-ops.
@@ -175,13 +175,13 @@ Stale note: `v1.0.0` was built from an older tree (commit `e3b9934`, 2026-12-25T
 
 ### A3-PLAT-05 — Linux platform notes in `docs/BUILDING.md` disagree with the build scripts
 - **Severity:** MEDIUM
-- **Affected files:** `docs/BUILDING.md:211-216`, `apps/smoo/build.sh:16-35`, `apps/smoo/README.md:70-73`, `apps/cobs/build.sh:23-26`
+- **Affected files:** `docs/BUILDING.md:211-216`, `apps/cody/build.sh:16-35`, `apps/cody/README.md:70-73`, `apps/cobs/build.sh:23-26`
 - **Reproduction:**
   ```sh
-  grep -n -A3 'else' apps/smoo/build.sh | head -8
+  grep -n -A3 'else' apps/cody/build.sh | head -8
   grep -n -i linux apps/cobs/README.md | head -3
   ```
-- **Evidence:** BUILDING says `smoo` "compile[s] their C+ core on Linux but their entry point calls the AppKit `*_gui` shim, which has no non-macOS stub", but `apps/smoo/build.sh` has an explicit non-Darwin branch that builds the same sources against SDL3 with the `smoo_font.h` fallback and `smoo`'s README documents "On Linux, `build.sh` compiles the same C+ sources against SDL3 without the CoreText shim". BUILDING's Linux-skip list also omits `cobs` (macOS-only: ScreenCaptureKit/VideoToolbox) and does not mention that `theos-reader`/`sewing-pattern` hard-code `-I/opt/homebrew/include` and `-L/opt/homebrew/lib` in their build scripts, which will not work on Linux unless the user edits the script.
+- **Evidence:** BUILDING says `cody` "compile[s] their C+ core on Linux but their entry point calls the AppKit `*_gui` shim, which has no non-macOS stub", but `apps/cody/build.sh` has an explicit non-Darwin branch that builds the same sources against SDL3 with the `cody_font.h` fallback and `cody`'s README documents "On Linux, `build.sh` compiles the same C+ sources against SDL3 without the CoreText shim". BUILDING's Linux-skip list also omits `cobs` (macOS-only: ScreenCaptureKit/VideoToolbox) and does not mention that `theos-reader`/`sewing-pattern` hard-code `-I/opt/homebrew/include` and `-L/opt/homebrew/lib` in their build scripts, which will not work on Linux unless the user edits the script.
 - **Recommended fix:** Regenerate the Linux notes from the actual `build.sh` gates and README declarations instead of hand-maintaining a list.
 - **Acceptance criteria:** BUILDING's Linux support list matches the script-level classification in this matrix.
 - **Workstream:** docs

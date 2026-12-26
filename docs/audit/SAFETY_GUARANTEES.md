@@ -70,7 +70,7 @@ Inventory over `apps/*/build.sh` + `games/*/build.sh` (75 scripts: 74 projects +
 | `--auto-runtime` | 0 | Not used. |
 
 - **No `--sanitize=none`:** `apps/cmemcached/build.sh`, `apps/tic-tac-toe/build.sh`, `games/maze-3d/build.sh`, `games/retro-maze-3d/build.sh`, `games/snake/build.sh`. The committed dist binaries for `cmemcached` and `tic-tac-toe` therefore link `@rpath/libclang_rt.ubsan_osx_dynamic.dylib` (see `A3-SAFE-04`).
-- **Non-C+ source:** 141,835 lines of `.cp`/`.hp`; 6 `.m` Objective-C shims (3,479 lines) — `apps/smoo/src/smoo_font.m`, `apps/cbrowser/src/bridge.m`, `apps/cobs/src/bridge.m`, `apps/macos-computer-use/src/shim.m`, `apps/macos-launcher/src/mac_shim.m`, `apps/tools/termshot.m`. These sit outside the C+ analyser and the root README does not qualify the "built in C+" claim for those projects.
+- **Non-C+ source:** 141,835 lines of `.cp`/`.hp`; 6 `.m` Objective-C shims (3,479 lines) — `apps/cody/src/cody_font.m`, `apps/cbrowser/src/bridge.m`, `apps/cobs/src/bridge.m`, `apps/macos-computer-use/src/shim.m`, `apps/macos-launcher/src/mac_shim.m`, `apps/tools/termshot.m`. These sit outside the C+ analyser and the root README does not qualify the "built in C+" claim for those projects.
 - **WASM build path:** `web/build-wasm.sh` runs `c+ build <src> --release --no-werror --emit-c …` and links with `clang --target=wasm32 -nostdlib` against `web/wasm_shim/` (its own mini-libc). It is not the compiler's `--target=wasm32-wasi` path and carries `--no-werror`; the C+ capability matrix says the detached browser pipeline performs lowering only (no AST/ownership analysis, no STRICT). The showcase README says the WASM builds come from the same sources but does not state the safety-analysis difference.
 
 ## 4. Findings
@@ -115,7 +115,7 @@ Severity scale: **HIGH** = materially false or unsafe claim that a reader would 
 
 ### A3-SAFE-03 — Objective-C/C shims and FFI boundaries are outside the C+ analyser but unmentioned in safety claims
 - **Severity:** MEDIUM
-- **Affected files:** `apps/smoo/src/smoo_font.m`, `apps/cbrowser/src/bridge.m`, `apps/cobs/src/bridge.m`, `apps/macos-computer-use/src/shim.m`, `apps/macos-launcher/src/mac_shim.m`, `apps/tools/termshot.m`; root `README.md` "Why C+"
+- **Affected files:** `apps/cody/src/cody_font.m`, `apps/cbrowser/src/bridge.m`, `apps/cobs/src/bridge.m`, `apps/macos-computer-use/src/shim.m`, `apps/macos-launcher/src/mac_shim.m`, `apps/tools/termshot.m`; root `README.md` "Why C+"
 - **Reproduction:**
   ```sh
   find apps games -name '*.m' | wc -l                      # 6

@@ -155,6 +155,21 @@
   .cgimp-status { font: 11.5px/1.4 var(--mono); color: var(--dim); min-height: 16px; }
   .cgimp-toast { position: fixed; left: 50%; bottom: 26px; transform: translate(-50%, 12px); opacity: 0; pointer-events: none; transition: opacity 0.18s, transform 0.18s; background: rgba(12, 17, 30, 0.96); color: #e8edf9; border: 1px solid rgba(99, 215, 255, 0.4); border-radius: 10px; padding: 8px 14px; font: 12px/1.2 var(--mono); z-index: 20; }
   .cgimp-toast.show { opacity: 1; transform: translate(-50%, 0); }
+  /* cody browser code editor */
+  .cody { display: flex; flex-direction: column; gap: 8px; }
+  .cody-tabs { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .cody-tab { cursor: pointer; font: 12px/1.2 var(--mono); color: #cfe0ff; background: rgba(99, 215, 255, 0.07); border: 1px solid rgba(99, 215, 255, 0.22); border-radius: 8px 8px 0 0; padding: 6px 10px; }
+  .cody-tab.active { background: linear-gradient(180deg, rgba(99, 215, 255, 0.28), rgba(167, 139, 250, 0.18)); border-color: rgba(99, 215, 255, 0.9); color: #ffffff; }
+  .cody-bar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .cody-btn { cursor: pointer; font: 12px/1.2 var(--mono); color: #cfe0ff; background: rgba(99, 215, 255, 0.07); border: 1px solid rgba(99, 215, 255, 0.22); border-radius: 8px; padding: 5px 8px; }
+  .cody-btn:hover { background: rgba(99, 215, 255, 0.16); border-color: rgba(99, 215, 255, 0.55); }
+  .cody-btn.active { background: linear-gradient(180deg, rgba(99, 215, 255, 0.28), rgba(167, 139, 250, 0.18)); border-color: rgba(99, 215, 255, 0.9); color: #ffffff; }
+  .cody-find, .cody-repl { font: 12px/1.2 var(--mono); color: #e8edf9; background: #0b1020; border: 1px solid var(--line); border-radius: 8px; padding: 5px 8px; width: 150px; }
+  .cody-count { font: 11.5px/1.2 var(--mono); color: var(--dim); min-width: 68px; }
+  .cody-stage { border-radius: 12px; overflow: hidden; border: 1px solid var(--line); background: #191b22; box-shadow: 0 24px 60px -30px rgba(0, 0, 0, 0.9); }
+  .cody-canvas { display: block; outline: none; cursor: text; }
+  .cody-status { font: 11.5px/1.4 var(--mono); color: var(--dim); min-height: 16px; }
+  .cody-input { position: absolute; left: -9999px; top: 0; width: 1px; height: 1px; opacity: 0; }
 
   footer { max-width: 1280px; margin: 0 auto; padding: 0 28px 36px; color: var(--dim); font-size: 12.5px; line-height: 1.6; }
   footer code { font-family: var(--mono); color: #cfe0ff; }
@@ -199,8 +214,8 @@
 
 <footer>
   <div>Everything on this page is real WebAssembly compiled from the <code>games/</code> projects
-  (last-drop, formula-cplus, snake, maze-3d, retro-maze-3d, pacman, doom-cplus, tic-tac-toe) and the <code>apps/</code> projects (cgimp, uq, cpython, cplusdb, mu, cpip).
-  The cgimp image editor renders its canvas from a wasm RGBA buffer; the CLI apps run their real <code>main()</code> in a virtual terminal. Rebuild with <code>web/build-wasm.sh</code>; the wasm modules and
+  (last-drop, formula-cplus, snake, maze-3d, retro-maze-3d, pacman, doom-cplus, tic-tac-toe) and the <code>apps/</code> projects (cgimp, cody, uq, cpython, cplusdb, mu, cpip).
+  The cgimp image editor renders its canvas from a wasm RGBA buffer and the cody code editor renders its text rows from the wasm editor core; the CLI apps run their real <code>main()</code> in a virtual terminal. Rebuild with <code>web/build-wasm.sh</code>; the wasm modules and
   this page's base64 bundle live under <code>web/wasm/</code>. Works straight from disk (<code>file://</code>) or any static server.</div>
   <div class="note">cgimp editor API: <code>cp_load_rgba</code>, <code>cp_begin_stroke</code>/<code>cp_stroke_to</code>/<code>cp_end_stroke</code>, <code>cp_rect_select</code>/<code>cp_lasso_*</code>, <code>cp_fill_at</code>, <code>cp_apply_filter</code>, <code>cp_crop</code>, <code>cp_add_layer</code>, <code>cp_undo</code>/<code>cp_redo</code>, <code>cp_fb</code>.
   Game API per module: <code>cp_init()</code>, <code>cp_frame(dt, held, pressed)</code>, <code>cp_drag(ax, az, down)</code> (last-drop), <code>cp_pointer(x, y, down)</code> (tic-tac-toe), <code>cp_mode()</code> / <code>cp_speed()</code> (formula-cplus), <code>cp_fb()</code>, <code>cp_w()</code>, <code>cp_h()</code>.
@@ -212,6 +227,7 @@
 <script src="term.js"></script>
 <script src="cgimp-sample.js"></script>
 <script src="cgimp.js"></script>
+<script src="cody.js"></script>
 <script>
 (function () {
   'use strict';
@@ -257,6 +273,9 @@
     { id: 'cgimp', wasm: 'cgimp', kind: 'editor', name: 'cgimp', sub: 'raster image editor',
       tagline: 'Layered raster image editor in Modern C+ running as WebAssembly: the same editor core as the native SDL3 build (layers, brush/pencil/eraser, rect and lasso selections, flood fill, crop, gaussian blur, sharpen, grayscale, invert, contrast, brightness, threshold and undo/redo). Load the bundled landscape sample, paint, select, fill, filter and add layers, then export the flattened document as PNG.',
       keys: [['drag','paint / select / crop'],['B N E','brush / pencil / eraser'],['R L G C','rect / lasso / fill / crop'],['[ ]','brush size'],['Ctrl+Z / Ctrl+Y','undo / redo'],['Ctrl+A / Ctrl+D / Ctrl+I','select all / none / invert'],['Esc','deselect']] },
+    { id: 'cody', wasm: 'cody', kind: 'editor', name: 'cody', sub: 'code editor in Modern C+',
+      tagline: 'A code editor in Modern C+ running as WebAssembly: the same editor core as the native SDL3 build — a piece-table document, grouped undo/redo, literal and regex find & replace, syntax highlighting for six languages, line operations (comment, indent, duplicate, move, delete, trim), indent detection and bracket matching. Type in the editor, search with the find bar, toggle a line comment and switch tabs; the core renders the rows and takes every edit back.',
+      keys: [['type','insert at the caret'],['click / drag','place caret / select'],['Ctrl+F','focus the find bar'],['.*  Aa','regex / ignore-case search'],['Cmd+/','toggle line comment'],['Tab / Enter','indent / newline with auto-indent'],['Cmd+Z / Shift+Cmd+Z','undo / redo']] },
 
     { id: 'uq', wasm: 'uq', kind: 'app', name: 'uq', sub: 'JSON · YAML · TOML · XML',
       tagline: 'One node tree, four formats: parse and convert between JSON, YAML, TOML and XML, or query by dotted path. Files live in the terminal\'s in-memory file system.',
@@ -345,11 +364,13 @@
   }
 
   function renderEditor(c) {
-    var note = el('div', 'note', 'Loading cgimp.wasm…');
+    var mod = c.wasm === 'cody' ? window.CPCody : window.CPGimp;
+    var note = el('div', 'note', 'Loading ' + c.wasm + '.wasm…');
     els.body.appendChild(note);
-    window.CPGimp.mount(els.body, {}).then(function (h) {
+    mod.mount(els.body, {}).then(function (h) {
       if (note.parentNode) note.parentNode.removeChild(note);
-      var sel = el('span'); sel.innerHTML = 'format <b>PNG export</b>';
+      var sel = el('span');
+      sel.innerHTML = c.wasm === 'cody' ? 'editor <b>C+ core in wasm</b>' : 'format <b>PNG export</b>';
       els.hud.appendChild(sel);
       document.title = c.name + ' — C+ WASM showcase';
     }).catch(function (err) {
@@ -386,6 +407,7 @@
     var c = byId[id] || CATALOG[0];
     window.CPGame.stop();
     if (window.CPGimp) window.CPGimp.stop();
+    if (window.CPCody) window.CPCody.stop();
     markActive(c.id);
     els.title.textContent = c.name;
     els.kind.textContent = c.kind === 'game' ? 'canvas' : (c.kind === 'editor' ? 'editor' : 'terminal');

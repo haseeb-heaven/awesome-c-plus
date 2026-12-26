@@ -31,7 +31,7 @@ Asset breakdown (from the `assets[]` list, 91 entries):
 
 | Kind | Count | Names |
 | --- | ---: | --- |
-| macOS arm64 project binary + `.tar.gz` | 17 + 17 | `catatui`, `cpip`, `cplus-anything`, `cplusdb`, `formula-cplus`, `last-drop`, `macos-computer-use`, `macos-launcher`, `mu`, `python-parser`, `red-browser`, `rivet-actors`, `sewing-pattern`, `smoo`, `stillroom-backend`, `theos-reader`, `uq` |
+| macOS arm64 project binary + `.tar.gz` | 17 + 17 | `catatui`, `cpip`, `cplus-anything`, `cplusdb`, `formula-cplus`, `last-drop`, `macos-computer-use`, `macos-launcher`, `mu`, `python-parser`, `red-browser`, `rivet-actors`, `sewing-pattern`, `cody`, `stillroom-backend`, `theos-reader`, `uq` |
 | Linux x86_64 project binary + `.tar.gz` | 11 + 11 | `catatui`, `cpip`, `cplus-anything`, `cplusdb`, `formula-cplus`, `last-drop`, `mu`, `python-parser`, `rivet-actors`, `stillroom-backend`, `uq` |
 | Demo binaries `A_hello`…`P_std_library` (macOS only) + `.tar.gz` | 16 + 16 | from `apps/demos`, not one of the 74 projects |
 | Checksums | 3 | `SHA256SUMS.txt`, `SHA256SUMS-macos-arm64.txt`, `SHA256SUMS-linux-x86_64.txt` |
@@ -132,7 +132,7 @@ cstudio, ctmux, ctools, ctreesitter, cvi, cwget, cwireshark, cwriter,
 fleam-ide, tic-tac-toe, doom-cplus, maze-3d, pacman, retro-maze-3d, snake`.
 
 Missing on Linux x86_64 (63): the 57 above plus `cbrowser`,
-`macos-computer-use`, `macos-launcher`, `sewing-pattern`, `smoo`,
+`macos-computer-use`, `macos-launcher`, `sewing-pattern`, `cody`,
 `theos-reader`.
 
 The root README claims the opposite: *"prebuilt release binaries for every app
