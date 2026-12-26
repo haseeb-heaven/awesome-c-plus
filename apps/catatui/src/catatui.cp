@@ -41,19 +41,95 @@ enum {
 };
 
 /* Modifier bits (match Ratatui's Modifier names). */
-#define ATTR_BOLD       1
-#define ATTR_DIM        2
-#define ATTR_ITALIC     4
-#define ATTR_UNDERLINED 8
-#define ATTR_REVERSED   16
+#define ATTR_BOLD        1
+#define ATTR_DIM         2
+#define ATTR_ITALIC      4
+#define ATTR_UNDERLINED  8
+#define ATTR_REVERSED    16
+#define ATTR_CROSSED_OUT 32
+#define ATTR_HIDDEN      64
+#define ATTR_SLOW_BLINK  128
+#define ATTR_RAPID_BLINK 256
+
+/* Colour: default (terminal), 16-colour ANSI index, 256-colour index or
+ * 24-bit RGB — the same surface as Ratatui's Color enum. */
+#define COLOR_KIND_DEFAULT 0
+#define COLOR_KIND_INDEXED 1
+#define COLOR_KIND_RGB     2
 
 typedef struct {
-    uint8_t fg;
-    uint8_t bg;
-    uint8_t attrs;
+    uint8_t kind;
+    uint8_t index;
+    uint8_t r;
+    uint8_t g;
+    uint8_t b;
+} Color;
+
+static Color color_default(void) {
+    Color c;
+    c.kind = COLOR_KIND_DEFAULT;
+    c.index = 0;
+    c.r = 0;
+    c.g = 0;
+    c.b = 0;
+    return c;
+}
+
+static Color color_index(uint8_t idx) {
+    Color c;
+    c.kind = COLOR_KIND_INDEXED;
+    c.index = idx;
+    c.r = 0;
+    c.g = 0;
+    c.b = 0;
+    return c;
+}
+
+static Color color_rgb(uint8_t r, uint8_t g, uint8_t b) {
+    Color c;
+    c.kind = COLOR_KIND_RGB;
+    c.index = 0;
+    c.r = r;
+    c.g = g;
+    c.b = b;
+    return c;
+}
+
+/* Named 16-colour presets (Ratatui Color::Red, Color::LightBlue, ...). */
+static Color color_red(void) { return color_index(CT_RED); }
+static Color color_green(void) { return color_index(CT_GREEN); }
+static Color color_yellow(void) { return color_index(CT_YELLOW); }
+static Color color_blue(void) { return color_index(CT_BLUE); }
+static Color color_magenta(void) { return color_index(CT_MAGENTA); }
+static Color color_cyan(void) { return color_index(CT_CYAN); }
+static Color color_gray(void) { return color_index(CT_GRAY); }
+static Color color_dark_gray(void) { return color_index(CT_DGRAY); }
+static Color color_white(void) { return color_index(CT_WHITE); }
+static Color color_black(void) { return color_index(CT_BLACK); }
+
+static int color_is_default(Color c) {
+    return c.kind == COLOR_KIND_DEFAULT;
+}
+
+static int color_eq(Color a, Color b) {
+    if (a.kind != b.kind) return 0;
+    if (a.kind == COLOR_KIND_DEFAULT) return 1;
+    if (a.kind == COLOR_KIND_INDEXED) return a.index == b.index;
+    return a.r == b.r && a.g == b.g && a.b == b.b;
+}
+
+typedef struct {
+    Color fg;
+    Color bg;
+    uint32_t attrs;
 } Style;
 
-static Style style_make(uint8_t fg, uint8_t bg, uint8_t attrs) {
+typedef struct {
+    uint32_t cp;
+    Style style;
+} Cell;
+
+static Style style_make_c(Color fg, Color bg, uint32_t attrs) {
     Style s;
     s.fg = fg;
     s.bg = bg;
@@ -61,8 +137,15 @@ static Style style_make(uint8_t fg, uint8_t bg, uint8_t attrs) {
     return s;
 }
 
+/* Indexed-colour shim kept for the 16-colour palette constants. */
+static Style style_make(uint8_t fg, uint8_t bg, uint32_t attrs) {
+    Color f = fg == CT_DEFAULT ? color_default() : color_index(fg);
+    Color b = bg == CT_DEFAULT ? color_default() : color_index(bg);
+    return style_make_c(f, b, attrs);
+}
+
 static Style style_def(void) {
-    return style_make(CT_DEFAULT, CT_DEFAULT, 0);
+    return style_make_c(color_default(), color_default(), 0);
 }
 
 static Style style_fg(uint8_t c) {
@@ -73,26 +156,51 @@ static Style style_bg(uint8_t c) {
     return style_make(CT_DEFAULT, c, 0);
 }
 
-static Style style_mods(uint8_t attrs) {
-    return style_make(CT_DEFAULT, CT_DEFAULT, attrs);
+static Style style_mods(uint32_t attrs) {
+    return style_make_c(color_default(), color_default(), attrs);
+}
+
+static Style style_fg_c(Color c) {
+    return style_make_c(c, color_default(), 0);
+}
+
+static Style style_bg_c(Color c) {
+    return style_make_c(color_default(), c, 0);
+}
+
+static Style style_colors(Color fg, Color bg) {
+    return style_make_c(fg, bg, 0);
+}
+
+/* Ratatui-style method chain: set fg, bg or add modifiers. */
+static Style style_set_fg(Style s, Color c) {
+    s.fg = c;
+    return s;
+}
+
+static Style style_set_bg(Style s, Color c) {
+    s.bg = c;
+    return s;
+}
+
+static Style style_add_mod(Style s, uint32_t mods) {
+    s.attrs = s.attrs | mods;
+    return s;
+}
+
+static Style style_remove_mod(Style s, uint32_t mods) {
+    s.attrs = s.attrs & ~mods;
+    return s;
 }
 
 /* Later style fields override earlier ones where they are set. */
 static Style style_patch(Style base, Style over) {
     Style out = base;
-    if (over.fg != CT_DEFAULT) out.fg = over.fg;
-    if (over.bg != CT_DEFAULT) out.bg = over.bg;
-    out.attrs = (uint8_t)(base.attrs | over.attrs);
+    if (!color_is_default(over.fg)) out.fg = over.fg;
+    if (!color_is_default(over.bg)) out.bg = over.bg;
+    out.attrs = base.attrs | over.attrs;
     return out;
 }
-
-typedef struct {
-    uint32_t cp;
-    uint8_t fg;
-    uint8_t bg;
-    uint8_t attrs;
-    uint8_t _pad;
-} Cell;
 
 typedef struct {
     int x;
@@ -213,10 +321,7 @@ class Buffer {
         this->h = hh;
         Cell blank;
         blank.cp = ' ';
-        blank.fg = CT_DEFAULT;
-        blank.bg = CT_DEFAULT;
-        blank.attrs = 0;
-        blank._pad = 0;
+        blank.style = style_def();
         int n = ww * hh;
         for (int i = 0; i < n; i++) this->cells.push(blank);
         return 0;
@@ -225,10 +330,7 @@ class Buffer {
     void clear(void) {
         Cell blank;
         blank.cp = ' ';
-        blank.fg = CT_DEFAULT;
-        blank.bg = CT_DEFAULT;
-        blank.attrs = 0;
-        blank._pad = 0;
+        blank.style = style_def();
         int n = this->w * this->h;
         for (int i = 0; i < n; i++) this->cells.set((size_t)i, blank);
     }
@@ -404,6 +506,190 @@ static int text_width_n(const char *s, int nbytes) {
     return w;
 }
 
+#define ALIGN_LEFT   0
+#define ALIGN_CENTER 1
+#define ALIGN_RIGHT  2
+
+static void buf_put(Buffer *b, int x, int y, uint32_t cp, Style st);
+
+/* ------------------------------------------------------------------ */
+/* Text model: Span / Line / Text (Ratatui-style rich text)            */
+/* ------------------------------------------------------------------ */
+
+#define TEXT_MAX_SPANS 8
+#define TEXT_MAX_LINES 64
+#define TEXT_MAX_GLYPHS 2048
+
+typedef struct {
+    const char *text;
+    Style style;
+} TextSpan;
+
+typedef struct {
+    TextSpan spans[TEXT_MAX_SPANS];
+    int count;
+    int alignment;
+    Style style;
+} TextLine;
+
+typedef struct {
+    TextLine lines[TEXT_MAX_LINES];
+    int count;
+} Text;
+
+typedef struct {
+    uint32_t cp;
+    Style style;
+} TextGlyph;
+
+static TextSpan span_text(const char *text, Style st) {
+    TextSpan sp;
+    sp.text = text;
+    sp.style = st;
+    return sp;
+}
+
+/* Span::styled / Span::raw shims (the existing Scrollbar Span constructor
+ * name `span_make` is kept below for the scrollbar widget). */
+static TextSpan span_styled(const char *text, Style st) { return span_text(text, st); }
+static TextSpan span_raw(const char *text) { return span_text(text, style_def()); }
+
+static void text_init(Text *t) {
+    t->count = 0;
+}
+
+static void text_line_init(TextLine *l, int alignment) {
+    l->count = 0;
+    l->alignment = alignment;
+    l->style = style_def();
+}
+
+static void text_line_push(TextLine *l, const char *text, Style st) {
+    if (l->count >= TEXT_MAX_SPANS) return;
+    l->spans[l->count++] = span_text(text, st);
+}
+
+/* Add a line with a single span; returns the line index. */
+static int text_push(Text *t, int alignment, const char *text, Style st) {
+    if (t->count >= TEXT_MAX_LINES) return -1;
+    int idx = t->count++;
+    TextLine *l = &t->lines[idx];
+    text_line_init(l, alignment);
+    text_line_push(l, text, st);
+    return idx;
+}
+
+static int text_line_width(const TextLine *l) {
+    int w = 0;
+    for (int i = 0; i < l->count; i++) {
+        const char *s = l->spans[i].text;
+        if (s == (const char *)0) continue;
+        w += text_width(s);
+    }
+    return w;
+}
+
+static int text_width_max(const Text *t) {
+    int w = 0;
+    for (int i = 0; i < t->count; i++) {
+        int lw = text_line_width(&t->lines[i]);
+        if (lw > w) w = lw;
+    }
+    return w;
+}
+
+static int text_line_glyphs(const TextLine *l, TextGlyph *out, int max) {
+    int n = 0;
+    for (int si = 0; si < l->count && n < max; si++) {
+        Style st = style_patch(l->style, l->spans[si].style);
+        const char *p = l->spans[si].text;
+        if (p == (const char *)0) continue;
+        while (*p != 0 && n < max) {
+            uint32_t cp = 0;
+            int used = ct_utf8_decode(p, &cp);
+            p += used;
+            if (cp == '\n' || cp == '\r') continue;
+            if (cp == '\t') cp = ' ';
+            out[n].cp = cp;
+            out[n].style = st;
+            n++;
+        }
+    }
+    return n;
+}
+
+static void text_emit_slice(Buffer *b, Rect area, int y, const TextGlyph *gl, int start, int end,
+                            int align, Style base) {
+    int w = 0;
+    for (int i = start; i < end; i++) w += ct_cp_width(gl[i].cp);
+    int x = area.x;
+    if (align == ALIGN_CENTER) x += (area.w - w) / 2;
+    else if (align == ALIGN_RIGHT) x += area.w - w;
+    if (x < area.x) x = area.x;
+    int col = 0;
+    for (int i = start; i < end; i++) {
+        int cw = ct_cp_width(gl[i].cp);
+        if (x + col + cw > area.x + area.w) break;
+        buf_put(b, x + col, y, gl[i].cp, style_patch(base, gl[i].style));
+        col += cw;
+    }
+}
+
+/* Render rich text into `area`. Wraps at word boundaries when `wrap` is set
+ * and skips the first `scroll` visual rows. Returns the number of rows used. */
+static int text_render(Buffer *b, Rect area, const Text *t, int wrap, int scroll) {
+    if (t == (const Text *)0 || rect_empty(area)) return 0;
+    static TextGlyph gl[TEXT_MAX_GLYPHS];
+    int row = 0;
+    for (int li = 0; li < t->count; li++) {
+        const TextLine *line = &t->lines[li];
+        int n = text_line_glyphs(line, gl, TEXT_MAX_GLYPHS);
+        int align = line->alignment;
+        if (n == 0) {
+            if (row >= scroll && row - scroll < area.h) row++;
+            else row++;
+            continue;
+        }
+        if (!wrap) {
+            if (row >= scroll && row - scroll < area.h) {
+                int end = 0;
+                while (end < n) end++;
+                text_emit_slice(b, area, area.y + (row - scroll), gl, 0, end, align, line->style);
+            }
+            row++;
+            continue;
+        }
+        int pos = 0;
+        while (pos < n) {
+            int w = 0;
+            int j = pos;
+            int last_space = -1;
+            while (j < n) {
+                int cw = ct_cp_width(gl[j].cp);
+                if (w + cw > area.w && j > pos) break;
+                if (gl[j].cp == ' ') last_space = j;
+                w += cw;
+                j++;
+            }
+            int end = j;
+            int next = j;
+            if (j < n && last_space >= pos) {
+                end = last_space;
+                next = last_space + 1;
+                while (next < n && gl[next].cp == ' ') next++;
+                if (end == pos) { end = j; next = j; }
+            }
+            if (end == pos) { end = pos + 1; next = pos + 1; }
+            if (row >= scroll && row - scroll < area.h) {
+                text_emit_slice(b, area, area.y + (row - scroll), gl, pos, end, align, line->style);
+            }
+            row++;
+            pos = next;
+        }
+    }
+    return row;
+}
+
 /* ------------------------------------------------------------------ */
 /* Buffer drawing helpers                                              */
 /* ------------------------------------------------------------------ */
@@ -412,19 +698,13 @@ static void buf_put(Buffer *b, int x, int y, uint32_t cp, Style st) {
     if (x < 0 || y < 0 || x >= b->width() || y >= b->height()) return;
     Cell c;
     c.cp = cp;
-    c.fg = st.fg;
-    c.bg = st.bg;
-    c.attrs = st.attrs;
-    c._pad = 0;
+    c.style = st;
     b->set(x, y, c);
     int w = ct_cp_width(cp);
     if (w == 2 && x + 1 < b->width()) {
         Cell c2;
         c2.cp = 0; /* continuation cell */
-        c2.fg = st.fg;
-        c2.bg = st.bg;
-        c2.attrs = st.attrs;
-        c2._pad = 0;
+        c2.style = st;
         b->set(x + 1, y, c2);
     }
 }
@@ -439,13 +719,15 @@ static void buf_fill(Buffer *b, Rect r, uint32_t cp, Style st) {
 /* Merge a style into the existing cells without changing glyphs. */
 static void buf_paint(Buffer *b, Rect r, Style st) {
     Rect a = rect_intersect(r, buf_area(b));
-    if (st.fg == CT_DEFAULT && st.bg == CT_DEFAULT && st.attrs == 0) return;
+    if (color_is_default(st.fg) && color_is_default(st.bg) && st.attrs == 0) return;
     for (int y = a.y; y < rect_bottom(a); y++) {
         for (int x = a.x; x < rect_right(a); x++) {
             Cell c = b->get(x, y);
-            if (st.fg != CT_DEFAULT) c.fg = st.fg;
-            if (st.bg != CT_DEFAULT) c.bg = st.bg;
-            c.attrs = (uint8_t)(c.attrs | st.attrs);
+            Style ns = c.style;
+            if (!color_is_default(st.fg)) ns.fg = st.fg;
+            if (!color_is_default(st.bg)) ns.bg = st.bg;
+            ns.attrs = ns.attrs | st.attrs;
+            c.style = ns;
             b->set(x, y, c);
         }
     }
@@ -475,6 +757,30 @@ static int buf_text(Buffer *b, int x, int y, int maxw, const char *s, Style st) 
     return col;
 }
 
+/* Draw UTF-8 text clipped to [x, x+maxw) with a horizontal scroll offset in
+ * cells (used by the input field and single-line scrollers). */
+static int buf_text_n(Buffer *b, int x, int y, int maxw, const char *s, int nbytes, int scroll, Style st) {
+    if (maxw <= 0 || s == (const char *)0) return 0;
+    if (scroll < 0) scroll = 0;
+    int col = 0;
+    int drawn = 0;
+    int i = 0;
+    while (i < nbytes && s[i] != 0) {
+        uint32_t cp = 0;
+        int n = ct_utf8_decode(s + i, &cp);
+        i += n;
+        if (cp == '\n') break;
+        if (cp == '\t') cp = ' ';
+        int cw = ct_cp_width(cp);
+        if (col + cw <= scroll) { col += cw; continue; }
+        if (col - scroll + cw > maxw) break;
+        buf_put(b, x + (col - scroll), y, cp, st);
+        col += cw;
+        drawn++;
+    }
+    return drawn;
+}
+
 /* Draw text inside a whole Rect with horizontal alignment. */
 static int buf_text_align(Buffer *b, Rect area, const char *s, Style st, int align) {
     if (rect_empty(area) || s == (const char *)0) return 0;
@@ -498,10 +804,6 @@ static int buf_text_right(Buffer *b, int x, int y, int maxw, const char *s, Styl
 /* ------------------------------------------------------------------ */
 /* Layout: constraint solver                                           */
 /* ------------------------------------------------------------------ */
-
-#define ALIGN_LEFT   0
-#define ALIGN_CENTER 1
-#define ALIGN_RIGHT  2
 
 #define DIR_HORIZONTAL 0
 #define DIR_VERTICAL   1
@@ -872,6 +1174,7 @@ static Rect block_render(Buffer *b, Rect area, const Block *blk) {
 
 typedef struct {
     const char *text;
+    const Text *rich;
     Style style;
     int alignment;
     int wrap;
@@ -881,6 +1184,7 @@ typedef struct {
 static Paragraph paragraph_make(const char *text, Style st, int wrap, int align) {
     Paragraph p;
     p.text = text;
+    p.rich = (const Text *)0;
     p.style = st;
     p.alignment = align;
     p.wrap = wrap;
@@ -916,10 +1220,26 @@ static int paragraph_fit(const char *s, int len, int maxw, int wrap, int *used_w
     return i;
 }
 
+static Paragraph paragraph_rich(const Text *t, int wrap) {
+    Paragraph p;
+    p.text = (const char *)0;
+    p.rich = t;
+    p.style = style_def();
+    p.alignment = ALIGN_LEFT;
+    p.wrap = wrap;
+    p.scroll = 0;
+    return p;
+}
+
 static void paragraph_render(Buffer *b, Rect area, const Paragraph *p) {
-    if (p == (const Paragraph *)0 || p->text == (const char *)0) return;
+    if (p == (const Paragraph *)0) return;
     if (rect_empty(area)) return;
     buf_fill(b, area, ' ', p->style);
+    if (p->rich != (const Text *)0) {
+        text_render(b, area, p->rich, p->wrap, p->scroll);
+        return;
+    }
+    if (p->text == (const char *)0) return;
     int row = 0;
     const char *s = p->text;
     while (*s != 0) {
@@ -1303,17 +1623,17 @@ static void gauge_render(Buffer *b, Rect area, const Gauge *g) {
     }
     Style base = style_patch(g->style, g->gauge_style);
     buf_fill(b, a, ' ', base);
-    uint8_t fgc = base.fg;
-    uint8_t bgc = base.bg;
+    Color fgc = base.fg;
+    Color bgc = base.bg;
     double fill = (double)a.w * ratio;
     int n = g->unicode ? (int)fill : (int)(fill + 0.5);
     if (n < 0) n = 0;
     if (n > a.w) n = a.w;
     for (int y = a.y; y < rect_bottom(a); y++) {
-        for (int x = 0; x < n; x++) buf_put(b, a.x + x, y, 0x2588u, style_make(fgc, bgc, 0));
+        for (int x = 0; x < n; x++) buf_put(b, a.x + x, y, 0x2588u, style_make_c(fgc, bgc, 0));
         if (g->unicode && n < a.w) {
             int frac = (int)((fill - (double)n) * 8.0 + 0.5);
-            if (frac > 0) buf_put(b, a.x + n, y, block_symbol(frac), style_make(fgc, bgc, 0));
+            if (frac > 0) buf_put(b, a.x + n, y, block_symbol(frac), style_make_c(fgc, bgc, 0));
         }
     }
     int lw = text_width(label);
@@ -1322,7 +1642,7 @@ static void gauge_render(Buffer *b, Rect area, const Gauge *g) {
     int ly = a.y + a.h / 2;
     for (int i = 0; i < lw; i++) {
         if (lx + i >= a.x && lx + i < rect_right(a))
-            buf_put(b, lx + i, ly, ' ', style_make(bgc, fgc, 0));
+            buf_put(b, lx + i, ly, ' ', style_make_c(bgc, fgc, 0));
     }
     buf_text(b, lx, ly, lw, label, g->label_style);
 }
@@ -1683,8 +2003,881 @@ static void spacer_render(Buffer *b, Rect area, Style st) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Braille canvas (2x4 sub-pixels per cell)                            */
+/* ------------------------------------------------------------------ */
+
+#define CANVAS_POINT  0
+#define CANVAS_LINE   1
+#define CANVAS_RECT   2
+#define CANVAS_CIRCLE 3
+
+static void braille_set_dot(Buffer *g, int x, int y, Style st) {
+    int px = g->width() * 2;
+    int py = g->height() * 4;
+    if (x < 0 || y < 0 || x >= px || y >= py) return;
+    int cx = x / 2;
+    int cy = y / 4;
+    int bx = x % 2;
+    int by = y % 4;
+    int bit;
+    if (bx == 0) bit = by == 0 ? 0 : by == 1 ? 1 : by == 2 ? 2 : 6;
+    else bit = by == 0 ? 3 : by == 1 ? 4 : by == 2 ? 5 : 7;
+    Cell c = g->get(cx, cy);
+    uint32_t bits = 0;
+    if (c.cp >= 0x2800u && c.cp <= 0x28FFu) bits = c.cp - 0x2800u;
+    if (bits == 0) c.style = st;
+    bits = bits | (1u << bit);
+    c.cp = 0x2800u + bits;
+    g->set(cx, cy, c);
+}
+
+static void braille_line(Buffer *g, int x0, int y0, int x1, int y1, Style st) {
+    int dx = x1 - x0;
+    if (dx < 0) dx = -dx;
+    int dy = y1 - y0;
+    if (dy < 0) dy = -dy;
+    int sx = x0 < x1 ? 1 : -1;
+    int sy = y0 < y1 ? 1 : -1;
+    int err = dx - dy;
+    int guard = 0;
+    while (guard < 100000) {
+        braille_set_dot(g, x0, y0, st);
+        if (x0 == x1 && y0 == y1) break;
+        int e2 = err * 2;
+        if (e2 > -dy) { err -= dy; x0 += sx; }
+        if (e2 < dx) { err += dx; y0 += sy; }
+        guard++;
+    }
+}
+
+static void braille_rect(Buffer *g, int x0, int y0, int x1, int y1, Style st, int filled) {
+    if (x0 > x1) { int t = x0; x0 = x1; x1 = t; }
+    if (y0 > y1) { int t = y0; y0 = y1; y1 = t; }
+    if (filled) {
+        for (int y = y0; y <= y1; y++)
+            for (int x = x0; x <= x1; x++) braille_set_dot(g, x, y, st);
+    } else {
+        braille_line(g, x0, y0, x1, y0, st);
+        braille_line(g, x1, y0, x1, y1, st);
+        braille_line(g, x1, y1, x0, y1, st);
+        braille_line(g, x0, y1, x0, y0, st);
+    }
+}
+
+static void braille_circle(Buffer *g, int cx, int cy, int r, Style st, int filled) {
+    if (r <= 0) { braille_set_dot(g, cx, cy, st); return; }
+    if (filled) {
+        for (int y = -r; y <= r; y++)
+            for (int x = -r; x <= r; x++)
+                if (x * x + y * y <= r * r) braille_set_dot(g, cx + x, cy + y, st);
+    } else {
+        int x = r;
+        int y = 0;
+        int err = 1 - r;
+        while (x >= y) {
+            braille_set_dot(g, cx + x, cy + y, st);
+            braille_set_dot(g, cx + y, cy + x, st);
+            braille_set_dot(g, cx - y, cy + x, st);
+            braille_set_dot(g, cx - x, cy + y, st);
+            braille_set_dot(g, cx - x, cy - y, st);
+            braille_set_dot(g, cx - y, cy - x, st);
+            braille_set_dot(g, cx + y, cy - x, st);
+            braille_set_dot(g, cx + x, cy - y, st);
+            y++;
+            if (err < 0) err += 2 * y + 1;
+            else { x--; err += 2 * (y - x) + 1; }
+        }
+    }
+}
+
+static void braille_render(Buffer *g, Buffer *b, Rect area, Style base) {
+    for (int cy = 0; cy < g->height(); cy++) {
+        for (int cx = 0; cx < g->width(); cx++) {
+            Cell c = g->get(cx, cy);
+            if (c.cp < 0x2800u || c.cp > 0x28FFu) continue;
+            int tx = area.x + cx;
+            int ty = area.y + cy;
+            if (tx >= area.x + area.w || ty >= area.y + area.h) continue;
+            buf_put(b, tx, ty, c.cp, style_patch(base, c.style));
+        }
+    }
+}
+
+/* Braille glyph for a single dot mask (also used by tests). */
+static uint32_t braille_char(int dots) {
+    if (dots < 0) dots = 0;
+    if (dots > 255) dots = 255;
+    return 0x2800u + (uint32_t)dots;
+}
+
+/* ------------------------------------------------------------------ */
+/* Canvas widget: points / lines / rects / circles in data space       */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    int kind;
+    double x1;
+    double y1;
+    double x2;
+    double y2;
+    Color color;
+    int filled;
+} CanvasShape;
+
+typedef struct {
+    CanvasShape shapes[16];
+    int count;
+    double x_min;
+    double x_max;
+    double y_min;
+    double y_max;
+} CanvasWidget;
+
+static void canvas_init(CanvasWidget *c, double x_min, double x_max, double y_min, double y_max) {
+    c->count = 0;
+    c->x_min = x_min;
+    c->x_max = x_max;
+    c->y_min = y_min;
+    c->y_max = y_max;
+}
+
+static void canvas_add_point(CanvasWidget *c, double x, double y, Color col) {
+    if (c->count >= 16) return;
+    CanvasShape s;
+    s.kind = CANVAS_POINT;
+    s.x1 = x; s.y1 = y; s.x2 = 0.0; s.y2 = 0.0;
+    s.color = col; s.filled = 1;
+    c->shapes[c->count++] = s;
+}
+
+static void canvas_add_line(CanvasWidget *c, double x1, double y1, double x2, double y2, Color col) {
+    if (c->count >= 16) return;
+    CanvasShape s;
+    s.kind = CANVAS_LINE;
+    s.x1 = x1; s.y1 = y1; s.x2 = x2; s.y2 = y2;
+    s.color = col; s.filled = 0;
+    c->shapes[c->count++] = s;
+}
+
+static void canvas_add_rect(CanvasWidget *c, double x1, double y1, double x2, double y2, Color col, int filled) {
+    if (c->count >= 16) return;
+    CanvasShape s;
+    s.kind = CANVAS_RECT;
+    s.x1 = x1; s.y1 = y1; s.x2 = x2; s.y2 = y2;
+    s.color = col; s.filled = filled;
+    c->shapes[c->count++] = s;
+}
+
+static void canvas_add_circle(CanvasWidget *c, double cx, double cy, double r, Color col, int filled) {
+    if (c->count >= 16) return;
+    CanvasShape s;
+    s.kind = CANVAS_CIRCLE;
+    s.x1 = cx; s.y1 = cy; s.x2 = r; s.y2 = 0.0;
+    s.color = col; s.filled = filled;
+    c->shapes[c->count++] = s;
+}
+
+static int canvas_map_x(const CanvasWidget *c, double x, int px) {
+    double span = c->x_max - c->x_min;
+    if (span <= 0.000001) span = 1.0;
+    double t = (x - c->x_min) / span;
+    int v = (int)(t * (double)(px - 1) + 0.5);
+    if (v < 0) v = 0;
+    if (v >= px) v = px - 1;
+    return v;
+}
+
+static int canvas_map_y(const CanvasWidget *c, double y, int py) {
+    double span = c->y_max - c->y_min;
+    if (span <= 0.000001) span = 1.0;
+    double t = (c->y_max - y) / span;
+    int v = (int)(t * (double)(py - 1) + 0.5);
+    if (v < 0) v = 0;
+    if (v >= py) v = py - 1;
+    return v;
+}
+
+static void canvas_render(Buffer *b, Rect area, const CanvasWidget *c) {
+    Rect a = rect_intersect(area, buf_area(b));
+    if (rect_empty(a)) return;
+    buf_fill(b, a, ' ', style_def());
+    Buffer grid = Buffer();
+    if (grid.init(a.w, a.h) != 0) { grid.drop(); return; }
+    int gw = grid.width() * 2;
+    int gh = grid.height() * 4;
+    for (int i = 0; i < c->count; i++) {
+        const CanvasShape *s = &c->shapes[i];
+        Style st = style_fg_c(s->color);
+        if (s->kind == CANVAS_POINT) {
+            braille_set_dot(&grid, canvas_map_x(c, s->x1, gw), canvas_map_y(c, s->y1, gh), st);
+        } else if (s->kind == CANVAS_LINE) {
+            int x0 = canvas_map_x(c, s->x1, gw);
+            int y0 = canvas_map_y(c, s->y1, gh);
+            int x1 = canvas_map_x(c, s->x2, gw);
+            int y1 = canvas_map_y(c, s->y2, gh);
+            braille_line(&grid, x0, y0, x1, y1, st);
+        } else if (s->kind == CANVAS_RECT) {
+            int x0 = canvas_map_x(c, s->x1, gw);
+            int y0 = canvas_map_y(c, s->y1, gh);
+            int x1 = canvas_map_x(c, s->x2, gw);
+            int y1 = canvas_map_y(c, s->y2, gh);
+            braille_rect(&grid, x0, y0, x1, y1, st, s->filled);
+        } else if (s->kind == CANVAS_CIRCLE) {
+            int cx = canvas_map_x(c, s->x1, gw);
+            int cy = canvas_map_y(c, s->y1, gh);
+            double spanx = c->x_max - c->x_min;
+            double spany = c->y_max - c->y_min;
+            if (spanx <= 0.000001) spanx = 1.0;
+            if (spany <= 0.000001) spany = 1.0;
+            int rx = (int)(s->x2 / spanx * (double)(gw - 1) + 0.5);
+            int ry = (int)(s->x2 / spany * (double)(gh - 1) + 0.5);
+            int r = rx < ry ? rx : ry;
+            if (r < 1) r = 1;
+            braille_circle(&grid, cx, cy, r, st, s->filled);
+        }
+    }
+    braille_render(&grid, b, a, style_def());
+    grid.drop();
+}
+
+/* ------------------------------------------------------------------ */
+/* Chart (braille plot with axes, labels and legend)                   */
+/* ------------------------------------------------------------------ */
+
+#define CHART_SCATTER 0
+#define CHART_LINE    1
+#define CHART_BAR     2
+
+typedef struct {
+    const double *x;
+    const double *y;
+    int count;
+    const char *name;
+    Color color;
+    int kind;
+} ChartDataset;
+
+#define CHART_MAX_DATASETS 4
+#define CHART_MAX_TICKS 8
+
+typedef struct {
+    ChartDataset sets[CHART_MAX_DATASETS];
+    int nsets;
+    double x_min;
+    double x_max;
+    double y_min;
+    double y_max;
+    const char *x_title;
+    const char *y_title;
+    double x_ticks[CHART_MAX_TICKS];
+    const char *x_labels[CHART_MAX_TICKS];
+    int nx;
+    double y_ticks[CHART_MAX_TICKS];
+    const char *y_labels[CHART_MAX_TICKS];
+    int ny;
+    int show_legend;
+    int show_axes;
+} Chart;
+
+static void chart_init(Chart *c, double x_min, double x_max, double y_min, double y_max) {
+    c->nsets = 0;
+    c->x_min = x_min;
+    c->x_max = x_max;
+    c->y_min = y_min;
+    c->y_max = y_max;
+    c->x_title = "";
+    c->y_title = "";
+    c->nx = 0;
+    c->ny = 0;
+    c->show_legend = 1;
+    c->show_axes = 1;
+}
+
+static void chart_add_dataset(Chart *c, const double *x, const double *y, int count,
+                              const char *name, Color col, int kind) {
+    if (c->nsets >= CHART_MAX_DATASETS) return;
+    ChartDataset d;
+    d.x = x;
+    d.y = y;
+    d.count = count;
+    d.name = name;
+    d.color = col;
+    d.kind = kind;
+    c->sets[c->nsets++] = d;
+}
+
+static void chart_add_x_tick(Chart *c, double v, const char *label) {
+    if (c->nx >= CHART_MAX_TICKS) return;
+    c->x_ticks[c->nx] = v;
+    c->x_labels[c->nx] = label;
+    c->nx++;
+}
+
+static void chart_add_y_tick(Chart *c, double v, const char *label) {
+    if (c->ny >= CHART_MAX_TICKS) return;
+    c->y_ticks[c->ny] = v;
+    c->y_labels[c->ny] = label;
+    c->ny++;
+}
+
+static int chart_map_x(const Chart *c, double x, int px) {
+    double span = c->x_max - c->x_min;
+    if (span <= 0.000001) span = 1.0;
+    double t = (x - c->x_min) / span;
+    int v = (int)(t * (double)(px - 1) + 0.5);
+    if (v < 0) v = 0;
+    if (v >= px) v = px - 1;
+    return v;
+}
+
+static int chart_map_y(const Chart *c, double y, int py) {
+    double span = c->y_max - c->y_min;
+    if (span <= 0.000001) span = 1.0;
+    double t = (c->y_max - y) / span;
+    int v = (int)(t * (double)(py - 1) + 0.5);
+    if (v < 0) v = 0;
+    if (v >= py) v = py - 1;
+    return v;
+}
+
+static void chart_render(Buffer *b, Rect area, const Chart *c) {
+    Rect a = rect_intersect(area, buf_area(b));
+    if (rect_empty(a) || a.w < 8 || a.h < 4) return;
+    int y_label_w = 0;
+    for (int i = 0; i < c->ny; i++) {
+        int w = text_width(c->y_labels[i]);
+        if (w > y_label_w) y_label_w = w;
+    }
+    if (c->show_axes && y_label_w > 0 && y_label_w + 4 < a.w) y_label_w += 2;
+    int x_label_h = c->show_axes ? 2 : 0;
+    int legend_h = 0;
+    if (c->show_legend) {
+        for (int i = 0; i < c->nsets; i++) {
+            if (c->sets[i].name != (const char *)0 && c->sets[i].name[0] != 0) legend_h = 1;
+        }
+    }
+    int plot_x = a.x + y_label_w + (c->show_axes ? 1 : 0);
+    int plot_y = a.y + legend_h;
+    int plot_w = rect_right(a) - plot_x;
+    int plot_h = rect_bottom(a) - plot_y - x_label_h - 1;
+    if (plot_w < 3 || plot_h < 2) return;
+    Rect plot = rect_make(plot_x, plot_y, plot_w, plot_h);
+
+    if (c->show_axes) {
+        Style axis = style_fg(CT_DGRAY);
+        for (int y = plot.y; y < rect_bottom(plot); y++) buf_put(b, plot.x - 1, y, 0x2502u, axis);
+        for (int x = plot.x - 1; x < rect_right(plot); x++) buf_put(b, x, rect_bottom(plot), 0x2500u, axis);
+        buf_put(b, plot.x - 1, rect_bottom(plot), 0x2514u, axis);
+        for (int i = 0; i < c->ny; i++) {
+            int row = chart_map_y(c, c->y_ticks[i], plot.h);
+            if (row < 0 || row >= plot.h) continue;
+            buf_put(b, plot.x - 2, plot.y + row, 0x253Cu, axis);
+            int lw = text_width(c->y_labels[i]);
+            int lx = plot.x - 3 - lw;
+            if (lx >= a.x) buf_text(b, lx, plot.y + row, lw, c->y_labels[i], style_fg(CT_GRAY));
+        }
+        for (int i = 0; i < c->nx; i++) {
+            int col = chart_map_x(c, c->x_ticks[i], plot.w);
+            if (col < 0 || col >= plot.w) continue;
+            buf_put(b, plot.x + col, rect_bottom(plot), 0x252Cu, axis);
+            int lw = text_width(c->x_labels[i]);
+            int lx = plot.x + col - lw / 2;
+            if (lx >= a.x && lx + lw <= rect_right(a))
+                buf_text(b, lx, rect_bottom(plot) + 1, lw, c->x_labels[i], style_fg(CT_GRAY));
+        }
+        if (c->x_title != (const char *)0 && c->x_title[0] != 0 && a.h > x_label_h + 1) {
+            buf_text_align(b, rect_make(a.x, rect_bottom(a) - 1, a.w, 1), c->x_title,
+                           style_fg(CT_DGRAY), ALIGN_CENTER);
+        }
+    }
+
+    Buffer grid = Buffer();
+    if (grid.init(plot.w, plot.h) != 0) { grid.drop(); return; }
+    int gw = grid.width() * 2;
+    int gh = grid.height() * 4;
+    for (int si = 0; si < c->nsets; si++) {
+        const ChartDataset *d = &c->sets[si];
+        Style st = style_fg_c(d->color);
+        if (d->kind == CHART_BAR) {
+            int base = chart_map_y(c, c->y_min, gh);
+            for (int i = 0; i < d->count - 1; i++) {
+                int x0 = chart_map_x(c, d->x[i], gw);
+                int x1 = chart_map_x(c, d->x[i + 1], gw);
+                int top = chart_map_y(c, d->y[i], gh);
+                if (x1 <= x0) x1 = x0 + 1;
+                braille_rect(&grid, x0, top, x1 - 1, base, st, 1);
+            }
+        } else if (d->kind == CHART_LINE) {
+            for (int i = 0; i + 1 < d->count; i++) {
+                int x0 = chart_map_x(c, d->x[i], gw);
+                int y0 = chart_map_y(c, d->y[i], gh);
+                int x1 = chart_map_x(c, d->x[i + 1], gw);
+                int y1 = chart_map_y(c, d->y[i + 1], gh);
+                braille_line(&grid, x0, y0, x1, y1, st);
+            }
+        } else {
+            for (int i = 0; i < d->count; i++) {
+                int x = chart_map_x(c, d->x[i], gw);
+                int y = chart_map_y(c, d->y[i], gh);
+                braille_set_dot(&grid, x, y, st);
+                braille_set_dot(&grid, x + 1, y, st);
+                braille_set_dot(&grid, x, y + 1, st);
+                braille_set_dot(&grid, x + 1, y + 1, st);
+            }
+        }
+    }
+    braille_render(&grid, b, plot, style_def());
+    grid.drop();
+
+    if (legend_h) {
+        int x = a.x;
+        for (int i = 0; i < c->nsets; i++) {
+            const ChartDataset *d = &c->sets[i];
+            if (d->name == (const char *)0 || d->name[0] == 0) continue;
+            buf_put(b, x, a.y, 0x25A0u, style_fg_c(d->color));
+            x += 2;
+            x += buf_text(b, x, a.y, rect_right(a) - x, d->name, style_fg_c(d->color));
+            x += 2;
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Calendar                                                            */
+/* ------------------------------------------------------------------ */
+
+static int cal_is_leap(int y) {
+    return (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+}
+
+static const int CAL_MDAYS[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+static const char *const CAL_MONTHS[12] = {
+    "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December"
+};
+
+static int cal_days_in_month(int y, int m) {
+    if (m == 1 && cal_is_leap(y)) return 29;
+    if (m < 0 || m > 11) return 30;
+    return CAL_MDAYS[m];
+}
+
+/* Day of week for the first of the month, Monday = 0. */
+static int cal_first_weekday(int y, int m) {
+    static const int t[12] = {0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4};
+    int yy = y;
+    if (m < 2) yy -= 1;
+    int dow = (yy + yy / 4 - yy / 100 + yy / 400 + t[m] + 1) % 7; /* 0 = Sunday */
+    return (dow + 6) % 7; /* Monday = 0 */
+}
+
+typedef struct {
+    int year;
+    int month; /* 0..11 */
+    int day;   /* 1..31, selected */
+    const int *event_days;
+    int nevents;
+    Style style;
+    Style header_style;
+    Style highlight_style;
+    Style event_style;
+} Calendar;
+
+static void calendar_init(Calendar *c, int year, int month, int day) {
+    c->year = year;
+    c->month = month;
+    c->day = day;
+    c->event_days = (const int *)0;
+    c->nevents = 0;
+    c->style = style_def();
+    c->header_style = style_make(CT_LBLUE, CT_DEFAULT, ATTR_BOLD);
+    c->highlight_style = style_make(CT_WHITE, CT_BLUE, ATTR_BOLD);
+    c->event_style = style_fg(CT_LCYAN);
+}
+
+static int calendar_has_event(const Calendar *c, int day) {
+    for (int i = 0; i < c->nevents; i++) if (c->event_days[i] == day) return 1;
+    return 0;
+}
+
+static void calendar_render(Buffer *b, Rect area, const Calendar *c) {
+    Rect a = rect_intersect(area, buf_area(b));
+    if (rect_empty(a)) return;
+    buf_fill(b, a, ' ', c->style);
+    char head[64];
+    snprintf(head, sizeof(head), "%s %d", CAL_MONTHS[c->month], c->year);
+    buf_text_align(b, rect_make(a.x, a.y, a.w, 1), head, c->header_style, ALIGN_CENTER);
+    static const char *const wd[7] = {"Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"};
+    int start = a.y + 1;
+    if (start >= rect_bottom(a)) return;
+    for (int i = 0; i < 7; i++) {
+        Rect cellr = rect_make(a.x + i * 3, start, 3, 1);
+        if (cellr.x + 3 > rect_right(a)) break;
+        buf_text_align(b, cellr, wd[i], c->header_style, ALIGN_CENTER);
+    }
+    int first = cal_first_weekday(c->year, c->month);
+    int ndays = cal_days_in_month(c->year, c->month);
+    int row = start + 1;
+    int col = first;
+    for (int day = 1; day <= ndays; day++) {
+        if (row >= rect_bottom(a)) break;
+        int x = a.x + col * 3;
+        if (x + 3 <= rect_right(a)) {
+            char lbl[8];
+            snprintf(lbl, sizeof(lbl), "%2d ", day);
+            Style st = c->style;
+            if (calendar_has_event(c, day)) st = style_patch(st, c->event_style);
+            if (day == c->day) {
+                buf_fill(b, rect_make(x, row, 3, 1), ' ', c->highlight_style);
+                st = c->highlight_style;
+            }
+            buf_text(b, x, row, 3, lbl, st);
+        }
+        col++;
+        if (col == 7) { col = 0; row++; }
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Throbber (spinner) and LineGauge                                    */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    const char *const *frames;
+    int count;
+    Style style;
+    const char *label;
+} Throbber;
+
+static const char *const THROBBER_BRAILLE[10] = {
+    "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"
+};
+static const char *const THROBBER_DOTS[8] = {"⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "⣷"};
+
+static void throbber_init(Throbber *t, Style st, const char *label) {
+    t->frames = THROBBER_BRAILLE;
+    t->count = 10;
+    t->style = st;
+    t->label = label;
+}
+
+static void throbber_render(Buffer *b, Rect area, const Throbber *t, int frame) {
+    if (rect_empty(area) || t->count <= 0) return;
+    int idx = frame % t->count;
+    if (idx < 0) idx += t->count;
+    int x = area.x;
+    buf_text(b, x, area.y, area.w, t->frames[idx], t->style);
+    x += 2;
+    if (t->label != (const char *)0) buf_text(b, x, area.y, rect_right(area) - x, t->label, t->style);
+}
+
+typedef struct {
+    double ratio;
+    Style line_style;
+    Style filled_style;
+    Style label_style;
+    const char *label;
+} LineGauge;
+
+static void linegauge_init(LineGauge *g, double ratio, const char *label) {
+    g->ratio = ratio;
+    g->line_style = style_fg(CT_GRAY);
+    g->filled_style = style_make(CT_LGREEN, CT_DEFAULT, ATTR_BOLD);
+    g->label_style = style_fg(CT_WHITE);
+    g->label = label;
+}
+
+static void linegauge_render(Buffer *b, Rect area, const LineGauge *g) {
+    Rect a = rect_intersect(area, buf_area(b));
+    if (rect_empty(a) || a.w < 3) return;
+    double ratio = g->ratio;
+    if (ratio < 0.0) ratio = 0.0;
+    if (ratio > 1.0) ratio = 1.0;
+    int inner = a.w - 2;
+    int filled = (int)((double)inner * ratio + 0.5);
+    if (filled > inner) filled = inner;
+    buf_put(b, a.x, a.y, 0x251Cu, g->line_style);
+    for (int i = 0; i < inner; i++) {
+        if (i < filled) buf_put(b, a.x + 1 + i, a.y, 0x2501u, g->filled_style);
+        else buf_put(b, a.x + 1 + i, a.y, 0x2500u, g->line_style);
+    }
+    buf_put(b, a.x + a.w - 1, a.y, 0x2524u, g->line_style);
+    char lbuf[64];
+    const char *label = g->label;
+    if (label == (const char *)0) {
+        snprintf(lbuf, sizeof(lbuf), "%d%%", (int)(ratio * 100.0 + 0.5));
+        label = lbuf;
+    }
+    int lw = text_width(label);
+    if (lw <= inner) {
+        int x = a.x + 1 + (inner - lw) / 2;
+        for (int i = 0; i < lw; i++) buf_put(b, x + i, a.y, ' ', g->label_style);
+        buf_text(b, x, a.y, lw, label, g->label_style);
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Tree (flattened TreeItem list with expand / collapse)               */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    const char *label;
+    int depth;
+    int expanded; /* 1 = open, 0 = collapsed */
+    Style style;
+} TreeItem;
+
+typedef struct {
+    const TreeItem *items;
+    int count;
+    Style style;
+    Style highlight_style;
+    const char *highlight_symbol;
+    int highlight_spacing;
+} Tree;
+
+static void tree_init(Tree *t) {
+    t->items = (const TreeItem *)0;
+    t->count = 0;
+    t->style = style_def();
+    t->highlight_style = style_make(CT_WHITE, CT_BLUE, ATTR_BOLD);
+    t->highlight_symbol = "▸ ";
+    t->highlight_spacing = 1;
+}
+
+/* Walks the items depth-first, skipping children of collapsed nodes. */
+static void tree_render(Buffer *b, Rect area, const Tree *t, ListState *st) {
+    if (rect_empty(area) || t->items == (const TreeItem *)0 || t->count <= 0) return;
+    buf_fill(b, area, ' ', t->style);
+    int expanded_stack[16];
+    for (int i = 0; i < 16; i++) expanded_stack[i] = 1;
+    int visible = 0;
+    int sel_visible = -1;
+    int scroll = st->offset;
+    for (int pass = 0; pass < 2; pass++) {
+        visible = 0;
+        for (int i = 0; i < t->count; i++) {
+            const TreeItem *it = &t->items[i];
+            int d = it->depth;
+            if (d < 0) d = 0;
+            if (d > 15) d = 15;
+            int hidden = 0;
+            for (int k = 0; k < d; k++) if (!expanded_stack[k]) hidden = 1;
+            expanded_stack[d] = it->expanded;
+            if (hidden) continue;
+            int is_selected = (st->selected >= 0 && visible == st->selected);
+            if (pass == 0) {
+                if (is_selected) sel_visible = visible;
+            } else {
+                if (is_selected) {
+                    if (visible < scroll) scroll = visible;
+                    if (visible >= scroll + area.h) scroll = visible - area.h + 1;
+                    if (scroll < 0) scroll = 0;
+                }
+            }
+            visible++;
+        }
+        if (pass == 0) {
+            if (sel_visible < 0) sel_visible = 0;
+        }
+    }
+    if (scroll > 0) { st->offset = scroll; }
+    int max_scroll = visible > area.h ? visible - area.h : 0;
+    if (scroll > max_scroll) scroll = max_scroll;
+    st->offset = scroll;
+
+    for (int i = 0; i < 16; i++) expanded_stack[i] = 1;
+    visible = 0;
+    const char *sym = t->highlight_symbol != (const char *)0 ? t->highlight_symbol : "";
+    int prefix_w = text_width(sym);
+    if (t->highlight_spacing == 2) prefix_w = 0;
+    if (prefix_w > area.w) prefix_w = area.w;
+    for (int i = 0; i < t->count; i++) {
+        const TreeItem *it = &t->items[i];
+        int d = it->depth;
+        if (d < 0) d = 0;
+        if (d > 15) d = 15;
+        int hidden = 0;
+        for (int k = 0; k < d; k++) if (!expanded_stack[k]) hidden = 1;
+        expanded_stack[d] = it->expanded;
+        if (hidden) continue;
+        int row = visible - scroll;
+        visible++;
+        if (row < 0 || row >= area.h) continue;
+        int selected = st->selected >= 0 && visible - 1 == st->selected;
+        Style rowst = selected ? style_patch(t->style, t->highlight_style) : t->style;
+        if (selected) buf_fill(b, rect_row(area, row), ' ', t->highlight_style);
+        int x = area.x;
+        if (prefix_w > 0 && selected) buf_text(b, x, area.y + row, prefix_w, sym, rowst);
+        x += prefix_w;
+        char line[512];
+        int n = 0;
+        for (int k = 0; k < d; k++) {
+            if (n + 3 < 512) { line[n++] = ' '; line[n++] = ' '; }
+        }
+        if (d > 0) {
+            int is_last = 1;
+            for (int j = i + 1; j < t->count; j++) {
+                if (t->items[j].depth < d) break;
+                if (t->items[j].depth == d) { is_last = 0; break; }
+            }
+            const char *conn = is_last ? "└─ " : "├─ ";
+            for (int k = 0; conn[k] != 0 && n + 1 < 512; k++) line[n++] = conn[k];
+        }
+        const char *lbl = it->label != (const char *)0 ? it->label : "";
+        for (int k = 0; lbl[k] != 0 && n + 1 < 512; k++) line[n++] = lbl[k];
+        line[n] = 0;
+        buf_text(b, x, area.y + row, rect_right(area) - x, line, style_patch(rowst, it->style));
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Input field (TextEdit-like helper with cursor + key handling)       */
+/* ------------------------------------------------------------------ */
+
+#define INPUT_MAX 256
+
+typedef struct {
+    char text[INPUT_MAX];
+    int len;
+    int cursor; /* byte offset */
+    int scroll; /* first visible column */
+    Style style;
+    Style cursor_style;
+    const char *placeholder;
+    int focused;
+} InputState;
+
+static void input_init(InputState *in, const char *initial) {
+    memset(in->text, 0, sizeof(in->text));
+    in->len = 0;
+    if (initial != (const char *)0) {
+        int n = (int)strlen(initial);
+        if (n > INPUT_MAX - 1) n = INPUT_MAX - 1;
+        memcpy(in->text, initial, (size_t)n);
+        in->len = n;
+    }
+    in->cursor = in->len;
+    in->scroll = 0;
+    in->style = style_def();
+    in->cursor_style = style_mods(ATTR_REVERSED);
+    in->placeholder = "";
+    in->focused = 1;
+}
+
+/* Move a byte offset to the previous / next UTF-8 boundary. */
+static int input_prev_cp(const InputState *in, int pos) {
+    if (pos <= 0) return 0;
+    pos--;
+    while (pos > 0 && ((unsigned char)in->text[pos] & 0xC0u) == 0x80u) pos--;
+    return pos;
+}
+
+static int input_next_cp(const InputState *in, int pos) {
+    if (pos >= in->len) return in->len;
+    pos++;
+    while (pos < in->len && ((unsigned char)in->text[pos] & 0xC0u) == 0x80u) pos++;
+    return pos;
+}
+
+static void input_move_left(InputState *in, int word) {
+    if (word) {
+        while (in->cursor > 0 && in->text[in->cursor - 1] == ' ') in->cursor--;
+        while (in->cursor > 0 && in->text[in->cursor - 1] != ' ') in->cursor = input_prev_cp(in, in->cursor);
+    } else {
+        in->cursor = input_prev_cp(in, in->cursor);
+    }
+}
+
+static void input_move_right(InputState *in, int word) {
+    if (word) {
+        while (in->cursor < in->len && in->text[in->cursor] == ' ') in->cursor++;
+        while (in->cursor < in->len && in->text[in->cursor] != ' ') in->cursor = input_next_cp(in, in->cursor);
+    } else {
+        in->cursor = input_next_cp(in, in->cursor);
+    }
+}
+
+static int input_insert_bytes(InputState *in, const char *bytes, int n) {
+    if (n <= 0 || in->len + n > INPUT_MAX - 1) return 0;
+    if (in->cursor < 0) in->cursor = 0;
+    if (in->cursor > in->len) in->cursor = in->len;
+    for (int i = in->len - 1; i >= in->cursor; i--) in->text[i + n] = in->text[i];
+    for (int i = 0; i < n; i++) in->text[in->cursor + i] = bytes[i];
+    in->len += n;
+    in->cursor += n;
+    in->text[in->len] = 0;
+    return 1;
+}
+
+static int input_insert_cp(InputState *in, uint32_t cp) {
+    char tmp[4];
+    int n = ct_utf8_encode(cp, tmp);
+    return input_insert_bytes(in, tmp, n);
+}
+
+static int input_backspace(InputState *in) {
+    if (in->cursor <= 0) return 0;
+    int prev = input_prev_cp(in, in->cursor);
+    int n = in->cursor - prev;
+    for (int i = in->cursor; i < in->len; i++) in->text[i - n] = in->text[i];
+    in->len -= n;
+    in->cursor = prev;
+    in->text[in->len] = 0;
+    return 1;
+}
+
+static int input_delete(InputState *in) {
+    if (in->cursor >= in->len) return 0;
+    int next = input_next_cp(in, in->cursor);
+    int n = next - in->cursor;
+    for (int i = next; i < in->len; i++) in->text[i - n] = in->text[i];
+    in->len -= n;
+    in->text[in->len] = 0;
+    return 1;
+}
+
+static void input_render(Buffer *b, Rect area, InputState *in) {
+    Rect a = rect_intersect(area, buf_area(b));
+    if (rect_empty(a)) return;
+    buf_fill(b, a, ' ', in->style);
+    if (in->len == 0 && in->placeholder != (const char *)0 && in->placeholder[0] != 0) {
+        buf_text(b, a.x, a.y, a.w, in->placeholder, style_fg(CT_DGRAY));
+    }
+    /* Cursor column in cells. */
+    int curw = text_width_n(in->text, in->cursor);
+    if (curw < in->scroll) in->scroll = curw;
+    if (curw >= in->scroll + a.w) in->scroll = curw - a.w + 1;
+    if (in->scroll < 0) in->scroll = 0;
+    buf_text_n(b, a.x, a.y, a.w, in->text, in->len, in->scroll, in->style);
+    if (in->focused) {
+        int cx = curw - in->scroll;
+        if (cx >= 0 && cx < a.w) {
+            uint32_t cp = ' ';
+            if (in->cursor < in->len) {
+                int used = ct_utf8_decode(in->text + in->cursor, &cp);
+                (void)used;
+            }
+            buf_put(b, a.x + cx, a.y, cp, style_patch(in->style, in->cursor_style));
+        }
+    }
+}
+
+
+/* ------------------------------------------------------------------ */
 /* ANSI writer (diff + full)                                           */
 /* ------------------------------------------------------------------ */
+
+static void ct_emit_color(Out *o, Color c, int fg) {
+    if (color_is_default(c)) return;
+    if (c.kind == COLOR_KIND_RGB) {
+        o->printf(";%d;2;%d;%d;%d", fg ? 38 : 48, (int)c.r, (int)c.g, (int)c.b);
+        return;
+    }
+    if (c.index < 8) o->printf(";%d", (fg ? 30 : 40) + (int)c.index);
+    else if (c.index < 16) o->printf(";%d", (fg ? 90 : 100) + ((int)c.index - 8));
+    else o->printf(";%d;5;%d", fg ? 38 : 48, (int)c.index);
+}
 
 static void ct_emit_sgr(Out *o, Style s) {
     o->append("\x1b[0");
@@ -1692,35 +2885,27 @@ static void ct_emit_sgr(Out *o, Style s) {
     if (s.attrs & ATTR_DIM) o->append(";2");
     if (s.attrs & ATTR_ITALIC) o->append(";3");
     if (s.attrs & ATTR_UNDERLINED) o->append(";4");
+    if (s.attrs & ATTR_SLOW_BLINK) o->append(";5");
+    if (s.attrs & ATTR_RAPID_BLINK) o->append(";6");
     if (s.attrs & ATTR_REVERSED) o->append(";7");
-    if (s.fg != CT_DEFAULT) {
-        if (s.fg < 8) o->printf(";%d", 30 + s.fg);
-        else o->printf(";%d", 90 + (s.fg - 8));
-    }
-    if (s.bg != CT_DEFAULT) {
-        if (s.bg < 8) o->printf(";%d", 40 + s.bg);
-        else o->printf(";%d", 100 + (s.bg - 8));
-    }
+    if (s.attrs & ATTR_HIDDEN) o->append(";8");
+    if (s.attrs & ATTR_CROSSED_OUT) o->append(";9");
+    ct_emit_color(o, s.fg, 1);
+    ct_emit_color(o, s.bg, 0);
     o->append("m");
 }
 
 static int ct_style_eq(Style a, Style b) {
-    return a.fg == b.fg && a.bg == b.bg && a.attrs == b.attrs;
+    return color_eq(a.fg, b.fg) && color_eq(a.bg, b.bg) && a.attrs == b.attrs;
 }
 
 static int ct_cell_eq(Cell a, Cell b) {
-    return a.cp == b.cp && a.fg == b.fg && a.bg == b.bg && a.attrs == b.attrs;
-}
-
-static void ct_cell_style(Cell c, Style *out) {
-    out->fg = c.fg;
-    out->bg = c.bg;
-    out->attrs = c.attrs;
+    return a.cp == b.cp && ct_style_eq(a.style, b.style);
 }
 
 /* Emit only cells that differ from `prev` (or all cells when has_prev is 0).
  * Consecutive changed cells in a row with the same style are coalesced. */
-static void ct_diff(Buffer *prev, Buffer *cur, Out *out, int has_prev) {
+static void ct_diff_at(Buffer *prev, Buffer *cur, Out *out, int has_prev, int ox, int oy) {
     Style cur_st = style_def();
     ct_emit_sgr(out, cur_st);
     for (int y = 0; y < cur->height(); y++) {
@@ -1735,9 +2920,8 @@ static void ct_diff(Buffer *prev, Buffer *cur, Out *out, int has_prev) {
                 x++;
                 continue;
             }
-            out->printf("\x1b[%d;%dH", y + 1, x + 1);
-            Style want;
-            ct_cell_style(c, &want);
+            out->printf("\x1b[%d;%dH", y + oy + 1, x + ox + 1);
+            Style want = c.style;
             if (!ct_style_eq(want, cur_st)) {
                 ct_emit_sgr(out, want);
                 cur_st = want;
@@ -1748,15 +2932,17 @@ static void ct_diff(Buffer *prev, Buffer *cur, Out *out, int has_prev) {
                 Cell n = cur->get(x, y);
                 if (has_prev && ct_cell_eq(n, prev->get(x, y))) break;
                 if (n.cp == 0) break;
-                Style ns;
-                ct_cell_style(n, &ns);
-                if (!ct_style_eq(ns, cur_st)) break;
+                if (!ct_style_eq(n.style, cur_st)) break;
                 out->append_cp(n.cp);
                 x++;
             }
         }
     }
     out->append("\x1b[0m");
+}
+
+static void ct_diff(Buffer *prev, Buffer *cur, Out *out, int has_prev) {
+    ct_diff_at(prev, cur, out, has_prev, 0, 0);
 }
 
 static void ct_full(Buffer *cur, Out *out) {
@@ -1817,6 +3003,9 @@ class Terminal {
     int backend;
     int full;
     int frames;
+    int ox;
+    int oy;
+    int cursor_visible;
 
     Terminal() {
         this->buf_a = (Buffer *)0;
@@ -1829,6 +3018,9 @@ class Terminal {
         this->backend = BACKEND_ANSI;
         this->full = 1;
         this->frames = 0;
+        this->ox = 0;
+        this->oy = 0;
+        this->cursor_visible = 0;
     }
 
     int init(Buffer *a, Buffer *b, Buffer *scr, int ww, int hh, int bk) {
@@ -1873,6 +3065,8 @@ class Terminal {
     void present(Out *out) {
         if (this->backend == BACKEND_TEST && this->screen != (Buffer *)0) {
             test_backend_present(this->screen, this->cur);
+        } else if (this->ox != 0 || this->oy != 0) {
+            ct_diff_at(this->prev, this->cur, out, this->full ? 0 : 1, this->ox, this->oy);
         } else {
             ansi_backend_present(this->prev, this->cur, out, this->full);
         }
@@ -1881,6 +3075,40 @@ class Terminal {
         this->cur = tmp;
         this->full = 0;
         this->frames++;
+    }
+
+    /* Place the rendered frame at (ox, oy) on the real terminal: an inline
+     * viewport instead of the full alternate screen. */
+    void set_viewport(int x, int y) {
+        this->ox = x;
+        this->oy = y;
+        this->full = 1;
+    }
+
+    void cursor_to(Out *out, int x, int y) {
+        out->printf("\x1b[%d;%dH", y + 1, x + 1);
+    }
+
+    void show_cursor(Out *out) {
+        out->append("\x1b[?25h");
+        this->cursor_visible = 1;
+    }
+
+    void hide_cursor(Out *out) {
+        out->append("\x1b[?25l");
+        this->cursor_visible = 0;
+    }
+
+    void clear(Out *out) {
+        out->append("\x1b[2J\x1b[H");
+    }
+
+    void enter_alternate(Out *out) {
+        out->append("\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H");
+    }
+
+    void leave_alternate(Out *out) {
+        out->append("\x1b[0m\x1b[?25h\x1b[?1049l");
     }
 
     void invalidate(void) {
@@ -2295,6 +3523,47 @@ static void event_format(const Event *ev, Out *o) {
     }
 }
 
+/* Apply a decoded key event; returns 1 when the text or cursor changed. */
+static int input_handle_key(InputState *in, const KeyEvent *k) {
+    if (k->code == KEY_CHAR) {
+        if (k->mods & KEY_MOD_CONTROL) {
+            if (k->ch == 'a') { in->cursor = 0; return 1; }
+            if (k->ch == 'e') { in->cursor = in->len; return 1; }
+            if (k->ch == 'u') { in->len = 0; in->cursor = 0; in->text[0] = 0; return 1; }
+            if (k->ch == 'w') {
+                int before = in->cursor;
+                input_move_left(in, 1);
+                int n = before - in->cursor;
+                if (n > 0) {
+                    for (int i = before; i <= in->len; i++) in->text[i - n] = in->text[i];
+                    in->len -= n;
+                }
+                return 1;
+            }
+            if (k->ch == 'k') {
+                in->len = in->cursor;
+                in->text[in->len] = 0;
+                return 1;
+            }
+            return 0;
+        }
+        if (k->mods & KEY_MOD_ALT) {
+            if (k->ch == 'b') { input_move_left(in, 1); return 1; }
+            if (k->ch == 'f') { input_move_right(in, 1); return 1; }
+            return 0;
+        }
+        return input_insert_cp(in, k->ch);
+    }
+    if (k->code == KEY_BACKSPACE) return input_backspace(in);
+    if (k->code == KEY_DELETE) return input_delete(in);
+    if (k->code == KEY_LEFT) { input_move_left(in, 0); return 1; }
+    if (k->code == KEY_RIGHT) { input_move_right(in, 0); return 1; }
+    if (k->code == KEY_HOME) { in->cursor = 0; return 1; }
+    if (k->code == KEY_END) { in->cursor = in->len; return 1; }
+    return 0;
+}
+
+
 /* ------------------------------------------------------------------ */
 /* Terminal guard (RAII)                                               */
 /* ------------------------------------------------------------------ */
@@ -2309,25 +3578,32 @@ static void ct_on_signal(int sig) {
 class TermGuard {
     struct termios saved;
     int active;
+    int alt;
     int tty_fd;
 
     TermGuard() {
         this->active = 0;
+        this->alt = 0;
         this->tty_fd = -1;
     }
 
     void drop(void) {
         if (this->active) {
             tcsetattr(this->tty_fd, TCSAFLUSH, &this->saved);
-            const char *bye = "\x1b[0m\x1b[?25h\x1b[?1049l";
-            ssize_t ignored = write(STDOUT_FILENO, bye, strlen(bye));
-            (void)ignored;
+            if (this->alt) {
+                const char *bye = "\x1b[0m\x1b[?25h\x1b[?1049l";
+                ssize_t ignored = write(STDOUT_FILENO, bye, strlen(bye));
+                (void)ignored;
+            } else {
+                const char *bye = "\x1b[0m\x1b[?25h\r\n";
+                ssize_t ignored = write(STDOUT_FILENO, bye, strlen(bye));
+                (void)ignored;
+            }
             this->active = 0;
         }
     }
 
-    /* Enter raw mode + alternate screen. Returns 0 on success. */
-    int enter(void) {
+    int enter_raw(void) {
         if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) return -1;
         this->tty_fd = STDIN_FILENO;
         if (tcgetattr(this->tty_fd, &this->saved) != 0) return -1;
@@ -2339,10 +3615,27 @@ class TermGuard {
         raw.c_cc[VMIN] = 0;
         raw.c_cc[VTIME] = 0;
         if (tcsetattr(this->tty_fd, TCSAFLUSH, &raw) != 0) return -1;
+        this->active = 1;
+        return 0;
+    }
+
+    /* Enter raw mode + alternate screen. Returns 0 on success. */
+    int enter(void) {
+        if (this->enter_raw() != 0) return -1;
         const char *hi = "\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H";
         ssize_t ignored = write(STDOUT_FILENO, hi, strlen(hi));
         (void)ignored;
-        this->active = 1;
+        this->alt = 1;
+        return 0;
+    }
+
+    /* Inline viewport: raw mode only, keep the terminal scrollback intact. */
+    int enter_inline(void) {
+        if (this->enter_raw() != 0) return -1;
+        const char *hi = "\x1b[?25l";
+        ssize_t ignored = write(STDOUT_FILENO, hi, strlen(hi));
+        (void)ignored;
+        this->alt = 0;
         return 0;
     }
 };
@@ -2361,11 +3654,30 @@ static void ct_term_size(int *w, int *h) {
 /* Demo state and sample data                                          */
 /* ------------------------------------------------------------------ */
 
+#define CT_DEMO_COUNT 14
+static const char *const CT_DEMOS[CT_DEMO_COUNT] = {
+    "dashboard", "gallery", "colours", "layout", "barchart", "sparkline", "table",
+    "list", "tabs", "gauge", "calendar", "canvas", "chart", "inline"
+};
+
+static int ct_demo_index(const char *name) {
+    if (name == (const char *)0) return -1;
+    for (int i = 0; i < CT_DEMO_COUNT; i++) {
+        if (strcmp(name, CT_DEMOS[i]) == 0) return i;
+    }
+    if (strcmp(name, "widgets") == 0) return 1;
+    return -1;
+}
+
 typedef struct {
     int selected;
-    int screen;      /* 0 = dashboard, 1 = widget gallery */
+    int screen;      /* index into CT_DEMOS */
     int paused;
-    int tab;         /* gallery tab */
+    int tab;         /* tab selector */
+    int cal_year;
+    int cal_month;
+    int cal_day;
+    InputState input;
 } DemoState;
 
 static void demo_state_init(DemoState *st) {
@@ -2374,6 +3686,10 @@ static void demo_state_init(DemoState *st) {
     st->screen = 0;
     st->paused = 0;
     st->tab = 0;
+    st->cal_year = 2026;
+    st->cal_month = 11;
+    st->cal_day = 26;
+    input_init(&st->input, "catatui");
 }
 
 static const char *const CT_PROC_NAMES[12] = {
@@ -2783,6 +4099,752 @@ static void ct_build_gallery(Buffer *b, int frame, const DemoState *state) {
     buf_text(b, footer.x, footer.y, footer.w, fn, style_fg(CT_DGRAY));
 }
 
+
+/* ------------------------------------------------------------------ */
+/* Additional demo screens                                             */
+/* ------------------------------------------------------------------ */
+
+static Rect demo_root(Buffer *b, const char *title) {
+    ct_buf_clear(b);
+    Rect full = rect_make(0, 0, b->width(), b->height());
+    Block root = block_make(title, wt_title());
+    return block_render(b, full, &root);
+}
+
+static Rect demo_panel(Buffer *b, Rect r, const char *title, int border_type) {
+    Block blk = block_make(title, style_fg(CT_DGRAY));
+    blk.border_type = border_type;
+    blk.title_style = style_make(CT_LBLUE, CT_DEFAULT, ATTR_BOLD);
+    return block_render(b, r, &blk);
+}
+
+static void demo_too_small(Buffer *b, Rect inner) {
+    buf_text(b, inner.x, inner.y, inner.w, "catatui: terminal too small", style_fg(CT_LRED));
+}
+
+static void demo_footer(Buffer *b, Rect footer, int frame, const char *hint) {
+    buf_fill(b, footer, ' ', style_def());
+    char fn[240];
+    snprintf(fn, sizeof(fn), " frame %04d  |  %s", frame, hint);
+    buf_text(b, footer.x, footer.y, footer.w, fn, style_fg(CT_DGRAY));
+}
+
+/* --- colours & styles showcase --- */
+static void ct_build_colours(Buffer *b, int frame) {
+    Rect inner = demo_root(b, " catatui \xC2\xB7 colours & styles showcase ");
+    if (inner.w < 40 || inner.h < 12) { demo_too_small(b, inner); return; }
+    Layout lv = layout_new(DIR_VERTICAL);
+    layout_add(&lv, c_length(3));
+    layout_add(&lv, c_length(8));
+    layout_add(&lv, c_length(4));
+    layout_add(&lv, c_length(5));
+    layout_add(&lv, c_fill(1));
+    Rect parts[5];
+    layout_split(&lv, inner, parts, 5);
+
+    {
+        Rect p = demo_panel(b, parts[0], " ANSI 16 colours ", BORDER_ROUNDED);
+        int sw = p.w / 16;
+        if (sw < 2) sw = 2;
+        static const char *const names[16] = {"blk", "red", "grn", "yel", "blu", "mag", "cyn", "gry",
+                                              "dgy", "lrd", "lgr", "lyl", "lbl", "lmg", "lcy", "wht"};
+        for (int i = 0; i < 16; i++) {
+            int x = p.x + i * sw;
+            if (x + sw > p.x + p.w) break;
+            Color bg = color_index((uint8_t)i);
+            Style st = style_make_c(i >= 8 || i == 3 || i == 6 || i == 7 ? color_black() : color_white(), bg, ATTR_BOLD);
+            buf_fill(b, rect_make(x, p.y, sw, 1), ' ', st);
+            buf_text(b, x, p.y, sw, names[i], st);
+        }
+    }
+    {
+        Rect p = demo_panel(b, parts[1], " 256-colour cube (16..231) ", BORDER_ROUNDED);
+        int sw = p.w / 36;
+        if (sw < 1) sw = 1;
+        for (int g = 0; g < 6; g++) {
+            if (g >= p.h) break;
+            for (int r = 0; r < 6; r++) {
+                for (int bl = 0; bl < 6; bl++) {
+                    int col = r * 6 + bl;
+                    int x = p.x + col * sw;
+                    if (x >= p.x + p.w) break;
+                    int idx = 16 + 36 * r + 6 * g + bl;
+                    Color bg = color_index((uint8_t)idx);
+                    Style st = style_make_c(color_default(), bg, 0);
+                    buf_fill(b, rect_make(x, p.y + g, sw, 1), ' ', st);
+                }
+            }
+        }
+    }
+    {
+        Rect p = demo_panel(b, parts[2], " 24-bit RGB gradients ", BORDER_ROUNDED);
+        for (int row = 0; row < 2; row++) {
+            if (row >= p.h) break;
+            for (int x = 0; x < p.w; x++) {
+                double t = p.w > 1 ? (double)x / (double)(p.w - 1) : 0.0;
+                int r, g, bl;
+                if (row == 0) {
+                    r = (int)(255.0 * t);
+                    g = (int)(160.0 * (1.0 - t));
+                    bl = (int)(255.0 * (1.0 - t));
+                } else {
+                    r = (int)(127.5 + 127.5 * __builtin_sin(t * 6.2831853));
+                    g = (int)(127.5 + 127.5 * __builtin_sin(t * 6.2831853 + 2.0943951));
+                    bl = (int)(127.5 + 127.5 * __builtin_sin(t * 6.2831853 + 4.1887902));
+                }
+                Style st = style_make_c(color_default(), color_rgb((uint8_t)r, (uint8_t)g, (uint8_t)bl), 0);
+                buf_put(b, p.x + x, p.y + row, ' ', st);
+            }
+        }
+    }
+    {
+        Rect p = demo_panel(b, parts[3], " Modifiers ", BORDER_ROUNDED);
+        static const char *const mnames[9] = {"bold", "dim", "italic", "underlined", "reversed",
+                                              "crossed_out", "slow_blink", "rapid_blink", "hidden"};
+        static const uint32_t mbits[9] = {ATTR_BOLD, ATTR_DIM, ATTR_ITALIC, ATTR_UNDERLINED, ATTR_REVERSED,
+                                          ATTR_CROSSED_OUT, ATTR_SLOW_BLINK, ATTR_RAPID_BLINK, ATTR_HIDDEN};
+        int colw = p.w / 3;
+        if (colw < 12) colw = 12;
+        for (int i = 0; i < 9; i++) {
+            int cx = p.x + (i % 3) * colw;
+            int cy = p.y + (i / 3);
+            if (cy >= p.y + p.h) break;
+            Style st = style_make(CT_WHITE, CT_DEFAULT, mbits[i]);
+            buf_text(b, cx, cy, colw, mnames[i], st);
+        }
+    }
+    {
+        Rect p = demo_panel(b, parts[4], " Rich text (Span / Line / Text) ", BORDER_ROUNDED);
+        if (p.h < 4) return;
+        Text t;
+        text_init(&t);
+        text_line_init(&t.lines[0], ALIGN_LEFT);
+        text_line_push(&t.lines[0], "catatui ", style_make(CT_LBLUE, CT_DEFAULT, ATTR_BOLD));
+        text_line_push(&t.lines[0], "renders ", style_def());
+        text_line_push(&t.lines[0], "styled spans", style_make_c(color_rgb(255, 140, 0), color_default(), ATTR_BOLD));
+        text_line_push(&t.lines[0], " inside lines that wrap at word boundaries and align left, center or right,", style_def());
+        text_line_push(&t.lines[0], " just like Ratatui's Text -> Line -> Span model.", style_fg(CT_GRAY));
+        t.count = 1;
+        TextLine *l2 = &t.lines[t.count];
+        text_line_init(l2, ALIGN_CENTER);
+        text_line_push(l2, "centered line with ", style_def());
+        text_line_push(l2, "underlined", style_mods(ATTR_UNDERLINED));
+        text_line_push(l2, " and ", style_def());
+        text_line_push(l2, "reversed", style_mods(ATTR_REVERSED));
+        text_line_push(l2, " spans", style_def());
+        t.count = 2;
+        int top_h = 3 < p.h ? 3 : p.h;
+        Rect top = rect_make(p.x, p.y, p.w, top_h);
+        Paragraph pr = paragraph_rich(&t, 1);
+        pr.style = style_def();
+        paragraph_render(b, top, &pr);
+        if (p.h > 4) {
+            int avail = p.h - 4;
+            int idx = frame % avail;
+            for (int i = 0; i < 16; i++) {
+                int x = p.x + i * 2;
+                if (x + 2 > p.x + p.w) break;
+                int c = (i + frame) % 16;
+                buf_fill(b, rect_make(x, p.y + 3 + idx, 2, 1), ' ', style_make_c(color_default(), color_index((uint8_t)c), 0));
+            }
+            char lbl[64];
+            snprintf(lbl, sizeof(lbl), " frame %04d: animated indexed swatches", frame);
+            if (idx + 1 < avail) buf_text(b, p.x, p.y + 4 + idx, p.w, lbl, style_fg(CT_DGRAY));
+        }
+    }
+}
+
+static void demo_label_box(Buffer *b, Rect r, const char *title, const char *detail, Style border_st) {
+    Block blk = block_make(title, border_st);
+    blk.border_type = BORDER_ROUNDED;
+    blk.title_style = style_make(CT_WHITE, CT_DEFAULT, ATTR_BOLD);
+    Rect in = block_render(b, r, &blk);
+    if (detail != (const char *)0 && detail[0] != 0 && in.h >= 1 && in.w >= 4) {
+        buf_text_align(b, rect_row(in, 0), detail, style_fg(CT_GRAY), ALIGN_CENTER);
+    }
+}
+
+/* --- layout constraints showcase --- */
+static void ct_build_layout(Buffer *b, int frame) {
+    (void)frame;
+    Rect inner = demo_root(b, " catatui \xC2\xB7 layout constraints showcase ");
+    if (inner.w < 44 || inner.h < 12) { demo_too_small(b, inner); return; }
+    Layout row = layout_new(DIR_HORIZONTAL);
+    row.spacing = 1;
+    layout_add(&row, c_percentage(25));
+    layout_add(&row, c_fill(1));
+    layout_add(&row, c_length(22));
+    Rect cols[3];
+    layout_split(&row, inner, cols, 3);
+
+    {
+        Layout col = layout_new(DIR_VERTICAL);
+        col.spacing = 1;
+        layout_add(&col, c_length(2));
+        layout_add(&col, c_min(3));
+        layout_add(&col, c_ratio(1, 4));
+        layout_add(&col, c_max(4));
+        layout_add(&col, c_fill(1));
+        Rect rs_len[5];
+        int n = layout_split(&col, cols[0], rs_len, 5);
+        static const char *const len_titles[5] = {"Length(2)", "Min(3)", "Ratio(1,4)", "Max(4)", "Fill(1)"};
+        for (int i = 0; i < n && i < 5; i++) {
+            char d[48];
+            snprintf(d, sizeof(d), "%dx%d", rs_len[i].w, rs_len[i].h);
+            demo_label_box(b, rs_len[i], len_titles[i], d, style_fg(CT_LGREEN));
+        }
+    }
+    {
+        Layout col = layout_new(DIR_VERTICAL);
+        col.spacing = 1;
+        layout_add(&col, c_length(3));
+        layout_add(&col, c_fill(1));
+        layout_add(&col, c_length(3));
+        Rect rs_mid[3];
+        layout_split(&col, cols[1], rs_mid, 3);
+        char d[64];
+        snprintf(d, sizeof(d), "Percentage(25) column %dx%d", rs_mid[0].w, rs_mid[0].h);
+        demo_label_box(b, rs_mid[0], "top strip", d, style_fg(CT_LCYAN));
+        Layout mid = layout_new(DIR_HORIZONTAL);
+        mid.spacing = 1;
+        layout_add(&mid, c_fill(1));
+        layout_add(&mid, c_fill(2));
+        layout_add(&mid, c_min(6));
+        Rect mc_mid[3];
+        layout_split(&mid, rs_mid[1], mc_mid, 3);
+        static const char *const mt_mid[3] = {"Fill(1)", "Fill(2)", "Min(6)"};
+        for (int i = 0; i < 3; i++) {
+            snprintf(d, sizeof(d), "%dx%d", mc_mid[i].w, mc_mid[i].h);
+            demo_label_box(b, mc_mid[i], mt_mid[i], d, style_fg(CT_LYELLOW));
+        }
+        snprintf(d, sizeof(d), "spacing=1 between every cell %dx%d", rs_mid[2].w, rs_mid[2].h);
+        demo_label_box(b, rs_mid[2], "bottom strip", d, style_fg(CT_LMAGENTA));
+    }
+    {
+        Layout col = layout_new(DIR_VERTICAL);
+        col.spacing = 1;
+        for (int i = 0; i < 4; i++) layout_add(&col, c_fill(1));
+        Rect rs_flex[4];
+        layout_split(&col, cols[2], rs_flex, 4);
+        static const char *const flexnames[4] = {"flex=start", "flex=center", "flex=end", "flex=space-between"};
+        static const int flexes[4] = {FLEX_START, FLEX_CENTER, FLEX_END, FLEX_SPACE_BETWEEN};
+        for (int i = 0; i < 4; i++) {
+            Layout fl = layout_new(DIR_HORIZONTAL);
+            fl.flex = flexes[i];
+            layout_add(&fl, c_length(4));
+            layout_add(&fl, c_length(4));
+            Rect fl_items[2];
+            layout_split(&fl, rect_inner(rs_flex[i], 1, 1), fl_items, 2);
+            demo_label_box(b, rs_flex[i], flexnames[i], "", style_fg(CT_DGRAY));
+            for (int k = 0; k < 2; k++) {
+                Block ib = block_make(k == 0 ? "A" : "B", style_fg(CT_LCYAN));
+                ib.border_type = BORDER_ROUNDED;
+                block_render(b, fl_items[k], &ib);
+            }
+        }
+    }
+}
+
+/* --- bar chart demo --- */
+static void ct_build_barchart_demo(Buffer *b, int frame) {
+    Rect inner = demo_root(b, " catatui \xC2\xB7 bar chart demo ");
+    if (inner.w < 44 || inner.h < 12) { demo_too_small(b, inner); return; }
+    Layout row = layout_new(DIR_HORIZONTAL);
+    row.spacing = 1;
+    layout_add(&row, c_percentage(60));
+    layout_add(&row, c_fill(1));
+    Rect cols[2];
+    layout_split(&row, inner, cols, 2);
+    int wobble[4] = {0, 0, 0, 0};
+    for (int i = 0; i < 4; i++) wobble[i] = (int)((frame + i * 3) % 7);
+    {
+        Rect p = demo_panel(b, cols[0], " Vertical groups ", BORDER_ROUNDED);
+        Bar g1[3];
+        bar_set(&g1[0], "Mon", 30 + wobble[0], style_fg(CT_LRED));
+        bar_set(&g1[1], "Tue", 46 + wobble[1], style_fg(CT_LGREEN));
+        bar_set(&g1[2], "Wed", 22 + wobble[2], style_fg(CT_LYELLOW));
+        Bar g2[3];
+        bar_set(&g2[0], "Thu", 38 + wobble[3], style_fg(CT_LBLUE));
+        bar_set(&g2[1], "Fri", 28, style_fg(CT_LMAGENTA));
+        bar_set(&g2[2], "Sat", 52, style_fg(CT_LCYAN));
+        BarGroup grp1;
+        grp1.bars = g1; grp1.count = 3; grp1.label = "Week 1"; grp1.alignment = ALIGN_CENTER;
+        BarGroup grp2;
+        grp2.bars = g2; grp2.count = 3; grp2.label = "Week 2"; grp2.alignment = ALIGN_CENTER;
+        BarChart bc;
+        barchart_init(&bc);
+        bc.groups[0] = grp1;
+        bc.groups[1] = grp2;
+        bc.ngroups = 2;
+        bc.bar_width = 5;
+        bc.bar_gap = 1;
+        bc.group_gap = 1;
+        bc.maximum = 60;
+        bc.label_style = style_fg(CT_GRAY);
+        bc.value_style = style_make(CT_WHITE, CT_DEFAULT, ATTR_BOLD);
+        barchart_render(b, p, &bc);
+    }
+    {
+        Rect p = demo_panel(b, cols[1], " Horizontal bars ", BORDER_ROUNDED);
+        Bar bars[5];
+        bar_set(&bars[0], "cpsh", 48, style_fg(CT_LCYAN));
+        bar_set(&bars[1], "cpip", 36, style_fg(CT_LGREEN));
+        bar_set(&bars[2], "uq", 27, style_fg(CT_LYELLOW));
+        bar_set(&bars[3], "cgrep", 19, style_fg(CT_LMAGENTA));
+        bar_set(&bars[4], "cdu", 12, style_fg(CT_LRED));
+        BarGroup grp;
+        grp.bars = bars; grp.count = 5; grp.label = ""; grp.alignment = ALIGN_LEFT;
+        BarChart bc;
+        barchart_init(&bc);
+        bc.groups[0] = grp;
+        bc.ngroups = 1;
+        bc.direction = DIR_HORIZONTAL;
+        bc.bar_width = 1;
+        bc.bar_gap = 1;
+        bc.maximum = 50;
+        bc.label_style = style_fg(CT_GRAY);
+        bc.value_style = style_make(CT_WHITE, CT_DEFAULT, ATTR_BOLD);
+        barchart_render(b, p, &bc);
+    }
+}
+
+/* --- sparkline demo --- */
+static void ct_build_sparkline_demo(Buffer *b, int frame) {
+    Rect inner = demo_root(b, " catatui \xC2\xB7 sparkline demo ");
+    if (inner.w < 40 || inner.h < 12) { demo_too_small(b, inner); return; }
+    Layout lv = layout_new(DIR_VERTICAL);
+    lv.spacing = 1;
+    layout_add(&lv, c_fill(1));
+    layout_add(&lv, c_fill(2));
+    layout_add(&lv, c_fill(1));
+    Rect parts[3];
+    layout_split(&lv, inner, parts, 3);
+    double vals[128];
+    static const char *const sp_titles[3] = {" CPU  (0..100%)", " Network MB/s  (max=8, rtl)", " Requests/s  (0..250)"};
+    int seeds[3] = {11, 23, 37};
+    double peaks[3] = {1.0, 8.0, 250.0};
+    for (int k = 0; k < 3; k++) {
+        Rect p = demo_panel(b, parts[k], sp_titles[k], BORDER_ROUNDED);
+        int n = p.w < 128 ? p.w : 128;
+        if (n < 1) n = 1;
+        for (int i = 0; i < n; i++) vals[i] = ct_sim(seeds[k], frame - (n - 1 - i)) * peaks[k];
+        Sparkline sp = sparkline_make(vals, n, style_fg(k == 0 ? CT_LGREEN : k == 1 ? CT_LCYAN : CT_LMAGENTA));
+        sp.maximum = peaks[k];
+        sp.rtl = k == 1;
+        sparkline_render(b, p, &sp);
+    }
+}
+
+
+/* --- table demo --- */
+static void ct_build_table_demo(Buffer *b, int frame, const DemoState *state) {
+    Rect inner = demo_root(b, " catatui \xC2\xB7 table demo ");
+    if (inner.w < 40 || inner.h < 10) { demo_too_small(b, inner); return; }
+    static const char *const hdr[6] = {"ID", "SERVICE", "REGION", "STATUS", "LATENCY", "MEMORY"};
+    static const char *const svc_names[16] = {
+        "cpsh", "cpip", "uq", "cgrep", "cfd", "cdu", "cjq", "cawk",
+        "ctools", "mu", "catatui", "cplusdb", "rivet", "stillroom", "python-parser", "smoo"
+    };
+    static const char *const svc_regions[4] = {"us-east", "eu-west", "ap-south", "us-west"};
+    static const char *const svc_states[3] = {"healthy", "degraded", "starting"};
+    const char *cells[96];
+    char ids[16][8];
+    char lats[16][8];
+    char mems[16][8];
+    for (int i = 0; i < 16; i++) {
+        snprintf(ids[i], sizeof(ids[i]), "%03d", 101 + i);
+        snprintf(lats[i], sizeof(lats[i]), "%4.1fms", 4.0 + 31.0 * ct_sim(50 + i, frame));
+        snprintf(mems[i], sizeof(mems[i]), "%4.1fM", 12.0 + 90.0 * ct_sim(70 + i, frame / 2));
+        cells[i * 6 + 0] = ids[i];
+        cells[i * 6 + 1] = svc_names[i];
+        cells[i * 6 + 2] = svc_regions[i % 4];
+        cells[i * 6 + 3] = svc_states[(i + frame / 9) % 3];
+        cells[i * 6 + 4] = lats[i];
+        cells[i * 6 + 5] = mems[i];
+    }
+    TableWidget tw;
+    table_widget_init(&tw);
+    tw.headers = hdr;
+    tw.ncols = 6;
+    tw.cells = cells;
+    tw.nrows = 16;
+    tw.widths[0] = c_length(4);
+    tw.widths[1] = c_length(15);
+    tw.widths[2] = c_length(9);
+    tw.widths[3] = c_length(9);
+    tw.widths[4] = c_fill(1);
+    tw.widths[5] = c_length(8);
+    tw.nwidths = 6;
+    tw.style = style_def();
+    tw.header_style = style_make(CT_LBLUE, CT_DEFAULT, ATTR_BOLD);
+    tw.row_highlight_style = style_make(CT_WHITE, CT_BLUE, ATTR_BOLD);
+    tw.column_highlight_style = style_make(CT_DEFAULT, CT_DEFAULT, ATTR_UNDERLINED);
+    tw.cell_highlight_style = style_make(CT_WHITE, CT_BLUE, ATTR_BOLD | ATTR_UNDERLINED);
+    tw.highlight_symbol = "▸ ";
+    tw.highlight_spacing = 1;
+    tw.column_spacing = 1;
+    TableState ts;
+    table_state_init(&ts);
+    ts.selected = ((state->selected % 16) + 16) % 16;
+    ts.column = ((state->tab % 6) + 6) % 6;
+    table_render(b, inner, &tw, &ts);
+}
+
+/* --- list demo --- */
+static void ct_build_list_demo(Buffer *b, int frame, const DemoState *state) {
+    Rect inner = demo_root(b, " catatui \xC2\xB7 list demo ");
+    if (inner.w < 36 || inner.h < 10) { demo_too_small(b, inner); return; }
+    Layout row = layout_new(DIR_HORIZONTAL);
+    row.spacing = 1;
+    layout_add(&row, c_percentage(42));
+    layout_add(&row, c_fill(1));
+    Rect cols[2];
+    layout_split(&row, inner, cols, 2);
+    static const char *const list_items[20] = {
+        "dashboard", "gallery", "colours", "layout", "barchart", "sparkline",
+        "table", "list", "tabs", "gauge", "calendar", "canvas", "chart", "inline",
+        "block", "paragraph", "tree", "input", "throbber", "line"
+    };
+    {
+        Rect p = demo_panel(b, cols[0], " List (selectable, indexed) ", BORDER_ROUNDED);
+        ListWidget lw;
+        list_widget_init(&lw);
+        lw.items = list_items;
+        lw.count = 20;
+        lw.style = style_def();
+        lw.highlight_style = style_make(CT_WHITE, CT_BLUE, ATTR_BOLD);
+        lw.highlight_symbol = "▸ ";
+        lw.highlight_spacing = 1;
+        lw.show_index = 1;
+        ListState ls;
+        list_state_init(&ls);
+        ls.selected = ((state->selected % 20) + 20) % 20;
+        list_render(b, p, &lw, &ls);
+    }
+    {
+        Rect p = demo_panel(b, cols[1], " Details ", BORDER_ROUNDED);
+        int sel = ((state->selected % 20) + 20) % 20;
+        Text t;
+        text_init(&t);
+        text_line_init(&t.lines[0], ALIGN_LEFT);
+        text_line_push(&t.lines[0], "selected: ", style_fg(CT_GRAY));
+        text_line_push(&t.lines[0], list_items[sel], style_make(CT_LCYAN, CT_DEFAULT, ATTR_BOLD));
+        t.count = 1;
+        text_push(&t, ALIGN_LEFT, "", style_def());
+        text_push(&t, ALIGN_LEFT, "ListState tracks the selected row and a scroll offset;", style_def());
+        text_push(&t, ALIGN_LEFT, "the list moves its viewport so the selection stays visible.", style_def());
+        text_push(&t, ALIGN_LEFT, "", style_def());
+        char fl[64];
+        snprintf(fl, sizeof(fl), "frame %04d  |  up/down to move selection", frame);
+        text_push(&t, ALIGN_LEFT, fl, style_fg(CT_DGRAY));
+        Paragraph pr = paragraph_rich(&t, 1);
+        Rect text_area = p;
+        if (p.h >= 4) {
+            text_area = rect_make(p.x, p.y, p.w, p.h - 2);
+            InputState tmp = state->input;
+            tmp.placeholder = "filter...";
+            tmp.focused = 1;
+            buf_text(b, p.x, p.y + p.h - 2, p.w, "filter (type to edit):", style_fg(CT_DGRAY));
+            input_render(b, rect_row(p, p.h - 1), &tmp);
+        }
+        paragraph_render(b, text_area, &pr);
+    }
+}
+
+/* --- tabs demo --- */
+static void ct_build_tabs_demo(Buffer *b, int frame, const DemoState *state) {
+    Rect inner = demo_root(b, " catatui \xC2\xB7 tabs demo ");
+    if (inner.w < 36 || inner.h < 10) { demo_too_small(b, inner); return; }
+    Layout lv = layout_new(DIR_VERTICAL);
+    layout_add(&lv, c_length(3));
+    layout_add(&lv, c_fill(1));
+    Rect parts[2];
+    layout_split(&lv, inner, parts, 2);
+    static const char *const titles[5] = {" Overview ", " Metrics ", " Logs ", " Config ", " About "};
+    int sel = ((state->tab % 5) + 5) % 5;
+    {
+        Rect p = demo_panel(b, parts[0], " Tabs ", BORDER_ROUNDED);
+        Tabs tabs;
+        tabs_init(&tabs);
+        tabs.titles = titles;
+        tabs.count = 5;
+        tabs.selected = sel;
+        tabs.style = style_def();
+        tabs.highlight_style = style_make(CT_WHITE, CT_BLUE, ATTR_BOLD);
+        tabs.divider = "│";
+        tabs.left = " ";
+        tabs.right = " ";
+        tabs_render(b, p, &tabs);
+    }
+    Rect body = parts[1];
+    if (sel == 0) {
+        Rect p = demo_panel(b, body, " Overview ", BORDER_ROUNDED);
+        Paragraph pr = paragraph_make(
+            "Tabs is a stateless widget: give it a list of titles and the selected index. "
+            "Arrow keys or h/l switch tabs in the live demo, and the body below re-renders the "
+            "active pane with different widgets.", style_def(), 1, ALIGN_LEFT);
+        paragraph_render(b, p, &pr);
+    } else if (sel == 1) {
+        Rect p = demo_panel(b, body, " Metrics ", BORDER_ROUNDED);
+        Gauge g = gauge_make(0.35 + 0.55 * ct_sim(5, frame), "load");
+        g.gauge_style = style_fg(CT_LGREEN);
+        g.label_style = style_make(CT_WHITE, CT_DEFAULT, ATTR_BOLD);
+        gauge_render(b, rect_row(p, 0), &g);
+        if (p.h > 2) {
+            double vals[64];
+            int n = p.w < 64 ? p.w : 64;
+            if (n < 1) n = 1;
+            for (int i = 0; i < n; i++) vals[i] = ct_sim(9, frame - (n - 1 - i));
+            Sparkline sp = sparkline_make(vals, n, style_fg(CT_LCYAN));
+            sp.maximum = 1.0;
+            int sh = p.h - 2 < 3 ? p.h - 2 : 3;
+            sparkline_render(b, rect_make(p.x, p.y + 2, p.w, sh), &sp);
+        }
+    } else if (sel == 2) {
+        Rect p = demo_panel(b, body, " Logs ", BORDER_ROUNDED);
+        static const char *const logs[5] = {
+            "12:00:01 tick  frame rendered via ANSI diff",
+            "12:00:02 input arrow keys move selection",
+            "12:00:03 render 0 full redraws, all diffs",
+            "12:00:04 gc cell arena reused, 0 leaks",
+            "12:00:05 key 'p' pauses, 'q' quits"
+        };
+        for (int i = 0; i < 5; i++) {
+            if (i >= p.h) break;
+            buf_text(b, p.x, p.y + i, p.w, logs[(i + frame / 5) % 5], style_fg(i == 0 ? CT_LCYAN : CT_GRAY));
+        }
+    } else if (sel == 3) {
+        Rect p = demo_panel(b, body, " Config (Tree) ", BORDER_ROUNDED);
+        TreeItem ti[5];
+        ti[0].label = "catatui.toml"; ti[0].depth = 0; ti[0].expanded = 1; ti[0].style = style_def();
+        ti[1].label = "layout"; ti[1].depth = 1; ti[1].expanded = 1; ti[1].style = style_fg(CT_LGREEN);
+        ti[2].label = "flex = space-between"; ti[2].depth = 2; ti[2].expanded = 1; ti[2].style = style_def();
+        ti[3].label = "theme"; ti[3].depth = 1; ti[3].expanded = 1; ti[3].style = style_fg(CT_LYELLOW);
+        ti[4].label = "accent = rgb(255,140,0)"; ti[4].depth = 2; ti[4].expanded = 1; ti[4].style = style_def();
+        Tree tr;
+        tree_init(&tr);
+        tr.items = ti;
+        tr.count = 5;
+        ListState ts;
+        list_state_init(&ts);
+        ts.selected = 2;
+        tree_render(b, p, &tr, &ts);
+    } else {
+        Rect p = demo_panel(b, body, " About ", BORDER_ROUNDED);
+        Paragraph pr = paragraph_make(
+            "catatui is a Ratatui-equivalent toolkit in Modern C+: widgets, state, events, layout "
+            "solver, braille canvas and an ANSI diff backend.", style_def(), 1, ALIGN_LEFT);
+        paragraph_render(b, p, &pr);
+    }
+}
+
+/* --- gauge / line gauge demo --- */
+static void ct_build_gauge_demo(Buffer *b, int frame) {
+    Rect inner = demo_root(b, " catatui \xC2\xB7 gauge demo ");
+    if (inner.w < 36 || inner.h < 12) { demo_too_small(b, inner); return; }
+    Layout lv = layout_new(DIR_VERTICAL);
+    lv.spacing = 1;
+    layout_add(&lv, c_length(5));
+    layout_add(&lv, c_length(5));
+    layout_add(&lv, c_fill(1));
+    Rect parts[3];
+    layout_split(&lv, inner, parts, 3);
+    double ratio = 0.2 + 0.7 * ct_sim(5, frame);
+    {
+        Rect p = demo_panel(b, parts[0], " Gauge (block) ", BORDER_ROUNDED);
+        Gauge g = gauge_make(ratio, "cpu");
+        g.gauge_style = style_fg(CT_LGREEN);
+        g.label_style = style_make(CT_WHITE, CT_DEFAULT, ATTR_BOLD);
+        gauge_render(b, p, &g);
+    }
+    {
+        Rect p = demo_panel(b, parts[1], " Gauge (unicode, 1/8 blocks) ", BORDER_ROUNDED);
+        Gauge g = gauge_make(1.0 - ratio, "disk");
+        g.gauge_style = style_fg(CT_LYELLOW);
+        g.label_style = style_make(CT_WHITE, CT_DEFAULT, ATTR_BOLD);
+        g.unicode = 1;
+        gauge_render(b, p, &g);
+    }
+    {
+        Rect p = demo_panel(b, parts[2], " LineGauge + Throbber ", BORDER_ROUNDED);
+        if (p.h >= 3) {
+            LineGauge a;
+            linegauge_init(&a, ratio, "percentage");
+            a.filled_style = style_make(CT_LGREEN, CT_DEFAULT, ATTR_BOLD);
+            linegauge_render(b, rect_row(p, 0), &a);
+            LineGauge c;
+            linegauge_init(&c, 0.62, "memory 62%");
+            c.filled_style = style_make(CT_LCYAN, CT_DEFAULT, ATTR_BOLD);
+            linegauge_render(b, rect_row(p, 2), &c);
+            if (p.h >= 5) {
+                Throbber th;
+                throbber_init(&th, style_make(CT_LMAGENTA, CT_DEFAULT, ATTR_BOLD), "working...");
+                throbber_render(b, rect_row(p, 4), &th, frame);
+            }
+        }
+    }
+}
+
+/* --- calendar demo --- */
+static void ct_build_calendar_demo(Buffer *b, int frame, const DemoState *state) {
+    Rect inner = demo_root(b, " catatui \xC2\xB7 calendar demo ");
+    if (inner.w < 44 || inner.h < 12) { demo_too_small(b, inner); return; }
+    Layout row = layout_new(DIR_HORIZONTAL);
+    row.spacing = 1;
+    layout_add(&row, c_length(25));
+    layout_add(&row, c_fill(1));
+    Rect cols[2];
+    layout_split(&row, inner, cols, 2);
+    static const int evdays[4] = {3, 10, 14, 26};
+    {
+        Rect p = demo_panel(b, cols[0], " Calendar ", BORDER_ROUNDED);
+        Calendar cal;
+        calendar_init(&cal, state->cal_year, state->cal_month, state->cal_day);
+        cal.event_days = evdays;
+        cal.nevents = 4;
+        calendar_render(b, p, &cal);
+    }
+    {
+        Rect p = demo_panel(b, cols[1], " Events on selected day ", BORDER_ROUNDED);
+        static const char *const events[4] = {
+            "09:30  standup", "11:00  design review: braille canvas",
+            "14:00  port chart widget", "16:30  benchmarks + screenshots"
+        };
+        char head[80];
+        snprintf(head, sizeof(head), "%s %02d, %d", CAL_MONTHS[state->cal_month], state->cal_day, state->cal_year);
+        if (p.h >= 1) buf_text(b, p.x, p.y, p.w, head, style_make(CT_WHITE, CT_DEFAULT, ATTR_BOLD));
+        for (int i = 0; i < 4; i++) {
+            if (p.y + 2 + i >= p.y + p.h) break;
+            buf_text(b, p.x, p.y + 2 + i, p.w, events[i], style_fg(i == frame % 4 ? CT_LCYAN : CT_GRAY));
+        }
+        if (p.h >= 7) buf_text(b, p.x, p.y + 6, p.w, "left/right: day  Tab: next demo", style_fg(CT_DGRAY));
+    }
+}
+
+/* --- canvas demo (braille shapes) --- */
+static void ct_build_canvas_demo(Buffer *b, int frame) {
+    Rect inner = demo_root(b, " catatui \xC2\xB7 canvas / braille demo ");
+    if (inner.w < 44 || inner.h < 10) { demo_too_small(b, inner); return; }
+    Layout row = layout_new(DIR_HORIZONTAL);
+    row.spacing = 1;
+    layout_add(&row, c_fill(1));
+    layout_add(&row, c_percentage(36));
+    Rect cols[2];
+    layout_split(&row, inner, cols, 2);
+    {
+        Rect p = demo_panel(b, cols[0], " Canvas: circle, lines, rect, points ", BORDER_ROUNDED);
+        CanvasWidget cv;
+        canvas_init(&cv, -10.0, 10.0, -5.0, 5.0);
+        canvas_add_circle(&cv, 0.0, 0.0, 4.0, color_rgb(255, 160, 0), 0);
+        canvas_add_circle(&cv, 0.0, 0.0, 1.6, color_cyan(), 1);
+        canvas_add_rect(&cv, -8.0, -4.0, -5.0, -1.0, color_green(), 0);
+        canvas_add_line(&cv, -9.0, 4.0, 9.0, 4.0, color_index(CT_DGRAY));
+        canvas_add_line(&cv, -9.0, -4.0, 9.0, -4.0, color_index(CT_DGRAY));
+        for (int i = 0; i < 9; i++) {
+            double a = (double)(frame + i * 12) * 0.13;
+            canvas_add_point(&cv, 7.0 * __builtin_cos(a), 3.6 * __builtin_sin(a), color_magenta());
+        }
+        canvas_render(b, p, &cv);
+    }
+    {
+        Rect p = demo_panel(b, cols[1], " Braille cell = 2x4 dots ", BORDER_ROUNDED);
+        if (p.h >= 8 && p.w >= 20) {
+            buf_text(b, p.x, p.y, p.w, "Each terminal cell is a 2x4 dot", style_def());
+            buf_text(b, p.x, p.y + 1, p.w, "matrix (Unicode U+2800..U+28FF).", style_def());
+            buf_text(b, p.x, p.y + 3, p.w, "  ⠁ ⠃ ⠇ ⠏ ⠟ ⠿ ⡿ ⣿", style_make(CT_LCYAN, CT_DEFAULT, ATTR_BOLD));
+            buf_text(b, p.x, p.y + 5, p.w, "1 dot .. 255 dots per cell.", style_fg(CT_GRAY));
+            buf_text(b, p.x, p.y + 7, p.w, "Frame-driven orbit of 9 points.", style_fg(CT_DGRAY));
+        }
+    }
+}
+
+/* --- chart demo --- */
+static void ct_build_chart_demo(Buffer *b, int frame) {
+    Rect inner = demo_root(b, " catatui \xC2\xB7 chart demo ");
+    if (inner.w < 44 || inner.h < 12) { demo_too_small(b, inner); return; }
+    double xs[24];
+    double load[24];
+    double target[24];
+    for (int i = 0; i < 24; i++) {
+        xs[i] = (double)i;
+        load[i] = 50.0 + 32.0 * __builtin_sin((double)(i + frame) * 0.38) + 8.0 * __builtin_cos((double)i * 1.7);
+        target[i] = 62.0 + 6.0 * __builtin_sin((double)i * 0.5);
+    }
+    Rect p = demo_panel(b, inner, " Chart (Line + Scatter, braille) ", BORDER_ROUNDED);
+    if (p.w < 30 || p.h < 8) return;
+    Chart c;
+    chart_init(&c, 0.0, 23.0, 0.0, 100.0);
+    chart_add_dataset(&c, xs, load, 24, "load", color_rgb(255, 170, 60), CHART_LINE);
+    chart_add_dataset(&c, xs, target, 24, "target", color_cyan(), CHART_SCATTER);
+    chart_add_x_tick(&c, 0.0, "0");
+    chart_add_x_tick(&c, 6.0, "6");
+    chart_add_x_tick(&c, 12.0, "12");
+    chart_add_x_tick(&c, 18.0, "18");
+    chart_add_x_tick(&c, 23.0, "23");
+    chart_add_y_tick(&c, 0.0, "0");
+    chart_add_y_tick(&c, 25.0, "25");
+    chart_add_y_tick(&c, 50.0, "50");
+    chart_add_y_tick(&c, 75.0, "75");
+    chart_add_y_tick(&c, 100.0, "100");
+    c.x_title = "frame";
+    c.show_legend = 1;
+    c.show_axes = 1;
+    chart_render(b, p, &c);
+}
+
+/* --- inline viewport demo --- */
+static void ct_build_inline_demo(Buffer *b, int frame) {
+    ct_buf_clear(b);
+    Rect full = rect_make(0, 0, b->width(), b->height());
+    if (full.w < 40 || full.h < 10) { demo_too_small(b, full); return; }
+    int vh = full.h - 1 < 10 ? full.h - 1 : 10;
+    int history = full.h - vh - 1;
+    if (history < 0) history = 0;
+    static const char *const hist[8] = {
+        "$ catatui demo --inline",
+        "  inline viewport: renders inside the terminal scrollback,",
+        "  keeping earlier lines intact (no alternate screen).",
+        "$ task run build --release",
+        "  [1/4] compile   ok  0.9s",
+        "  [2/4] link      ok  0.3s",
+        "  [3/4] test      ok  12 suites, 0 failures",
+        "  [4/4] package   working..."
+    };
+    for (int i = 0; i < history && i < 8; i++) {
+        buf_text(b, 0, i, full.w, hist[i], i < 4 ? style_fg(CT_GRAY) : style_def());
+    }
+    Rect vp = rect_make(0, full.h - vh, full.w, vh);
+    Block root = block_make(" inline viewport (10 rows) ", wt_title());
+    Rect in = block_render(b, vp, &root);
+    if (in.h < 3) return;
+    double ratio = 0.25 + 0.65 * ct_sim(7, frame);
+    Gauge g = gauge_make(ratio, "build");
+    g.gauge_style = style_fg(CT_LGREEN);
+    g.label_style = style_make(CT_WHITE, CT_DEFAULT, ATTR_BOLD);
+    gauge_render(b, rect_row(in, 0), &g);
+    double vals[64];
+    int n = in.w < 64 ? in.w : 64;
+    if (n < 1) n = 1;
+    for (int i = 0; i < n; i++) vals[i] = ct_sim(9, frame - (n - 1 - i));
+    Sparkline sp = sparkline_make(vals, n, style_fg(CT_LCYAN));
+    sp.maximum = 1.0;
+    if (in.h >= 4) {
+        int sh = 2 < in.h - 1 ? 2 : in.h - 1;
+        sparkline_render(b, rect_make(in.x, in.y + 1, in.w, sh), &sp);
+    }
+    if (in.h >= 5) {
+        Throbber th;
+        throbber_init(&th, style_make(CT_LMAGENTA, CT_DEFAULT, ATTR_BOLD), "packaging catatui-macos-arm64");
+        throbber_render(b, rect_row(in, 4), &th, frame);
+    }
+    if (in.h >= 6) {
+        char fn[160];
+        snprintf(fn, sizeof(fn), "frame %04d | inline viewport sits at rows %d..%d | q quit", frame,
+                 full.h - vh + 1, full.h);
+        buf_text(b, in.x, in.y + 5, in.w, fn, style_fg(CT_DGRAY));
+    }
+}
+
 /* ------------------------------------------------------------------ */
 /* Per-widget demo screens (used by `catatui widget <name>`)           */
 /* ------------------------------------------------------------------ */
@@ -2928,11 +4990,136 @@ static void ct_build_widget(Buffer *b, const char *name, int frame) {
     } else if (strcmp(name, "spacer") == 0) {
         buf_fill(b, full, '#', style_def());
         spacer_render(b, rect_inner(full, 2, 1), style_def());
+    } else if (strcmp(name, "text") == 0) {
+        Text t;
+        text_init(&t);
+        TextLine *l1 = &t.lines[t.count++];
+        text_line_init(l1, ALIGN_LEFT);
+        text_line_push(l1, "Styled ", style_def());
+        text_line_push(l1, "spans", style_make(CT_LCYAN, CT_DEFAULT, ATTR_BOLD));
+        text_line_push(l1, " in one wrapped ", style_def());
+        text_line_push(l1, "line", style_mods(ATTR_UNDERLINED));
+        text_line_push(l1, ", centred and right-aligned lines below.", style_def());
+        TextLine *l2 = &t.lines[t.count++];
+        text_line_init(l2, ALIGN_CENTER);
+        text_line_push(l2, "centre ", style_fg(CT_LGREEN));
+        text_line_push(l2, "aligned", style_mods(ATTR_BOLD));
+        TextLine *l3 = &t.lines[t.count++];
+        text_line_init(l3, ALIGN_RIGHT);
+        text_line_push(l3, "right aligned", style_fg(CT_LYELLOW));
+        Paragraph pr = paragraph_rich(&t, 1);
+        paragraph_render(b, full, &pr);
+    } else if (strcmp(name, "colors") == 0) {
+        /* 16 ANSI + 256-colour strip + RGB strip + modifiers, one row each */
+        int y = 0;
+        for (int i = 0; i < 16; i++) {
+            int x = i * (full.w / 16);
+            Style st = style_make_c(color_black(), color_index((uint8_t)i), ATTR_BOLD);
+            buf_fill(b, rect_make(x, y, full.w / 16, 2), ' ', st);
+        }
+        y = 3;
+        for (int i = 0; i < 72 && i < full.w; i++) {
+            buf_put(b, i, y, ' ', style_make_c(color_default(), color_index((uint8_t)(16 + i * 3)), 0));
+        }
+        y = 5;
+        for (int x = 0; x < full.w; x++) {
+            int r = full.w > 1 ? x * 255 / (full.w - 1) : 0;
+            buf_put(b, x, y, ' ', style_make_c(color_default(), color_rgb((uint8_t)r, (uint8_t)(255 - r), 128), 0));
+        }
+        y = 7;
+        buf_text(b, 0, y, full.w, "bold dim italic underline reversed", style_def());
+        buf_text(b, 0, y + 1, full.w, "bold", style_mods(ATTR_BOLD));
+        buf_text(b, 6, y + 1, full.w, "dim", style_mods(ATTR_DIM));
+        buf_text(b, 10, y + 1, full.w, "italic", style_mods(ATTR_ITALIC));
+        buf_text(b, 17, y + 1, full.w, "underline", style_mods(ATTR_UNDERLINED));
+        buf_text(b, 27, y + 1, full.w, "reversed", style_mods(ATTR_REVERSED));
+        buf_text(b, 36, y + 1, full.w, "crossed", style_mods(ATTR_CROSSED_OUT));
+    } else if (strcmp(name, "canvas") == 0) {
+        CanvasWidget cv;
+        canvas_init(&cv, -10.0, 10.0, -5.0, 5.0);
+        canvas_add_circle(&cv, 0.0, 0.0, 4.0, color_rgb(255, 160, 0), 0);
+        canvas_add_line(&cv, -9.0, 0.0, 9.0, 0.0, color_cyan());
+        canvas_add_line(&cv, 0.0, -4.5, 0.0, 4.5, color_cyan());
+        canvas_add_rect(&cv, -8.0, -4.0, -5.0, -1.0, color_green(), 0);
+        canvas_add_point(&cv, 7.0, 3.0, color_magenta());
+        canvas_add_circle(&cv, 6.0, -3.0, 1.0, color_red(), 1);
+        canvas_render(b, full, &cv);
+    } else if (strcmp(name, "chart") == 0) {
+        double xs[16];
+        double a[16];
+        double c[16];
+        for (int i = 0; i < 16; i++) {
+            xs[i] = (double)i;
+            a[i] = 50.0 + 35.0 * __builtin_sin((double)(i + frame) * 0.5);
+            c[i] = 50.0 + 20.0 * __builtin_cos((double)i * 0.6);
+        }
+        Chart ch;
+        chart_init(&ch, 0.0, 15.0, 0.0, 100.0);
+        chart_add_dataset(&ch, xs, a, 16, "line", color_rgb(255, 170, 60), CHART_LINE);
+        chart_add_dataset(&ch, xs, c, 16, "scatter", color_cyan(), CHART_SCATTER);
+        chart_add_x_tick(&ch, 0.0, "0");
+        chart_add_x_tick(&ch, 5.0, "5");
+        chart_add_x_tick(&ch, 10.0, "10");
+        chart_add_x_tick(&ch, 15.0, "15");
+        chart_add_y_tick(&ch, 0.0, "0");
+        chart_add_y_tick(&ch, 50.0, "50");
+        chart_add_y_tick(&ch, 100.0, "100");
+        chart_render(b, full, &ch);
+    } else if (strcmp(name, "calendar") == 0) {
+        static const int ev[2] = {3, 26};
+        Calendar cal;
+        calendar_init(&cal, 2026, 11, 26);
+        cal.event_days = ev;
+        cal.nevents = 2;
+        calendar_render(b, full, &cal);
+    } else if (strcmp(name, "throbber") == 0) {
+        Throbber th;
+        throbber_init(&th, style_make(CT_LMAGENTA, CT_DEFAULT, ATTR_BOLD), "working...");
+        throbber_render(b, full, &th, frame);
+    } else if (strcmp(name, "linegauge") == 0) {
+        LineGauge g;
+        linegauge_init(&g, 0.5 + 0.05 * (double)(frame % 11), "progress");
+        linegauge_render(b, full, &g);
+    } else if (strcmp(name, "tree") == 0) {
+        TreeItem ti[6];
+        ti[0].label = "catatui"; ti[0].depth = 0; ti[0].expanded = 1; ti[0].style = style_def();
+        ti[1].label = "widgets"; ti[1].depth = 1; ti[1].expanded = 1; ti[1].style = style_fg(CT_LCYAN);
+        ti[2].label = "block.rs"; ti[2].depth = 2; ti[2].expanded = 1; ti[2].style = style_def();
+        ti[3].label = "chart.rs"; ti[3].depth = 2; ti[3].expanded = 1; ti[3].style = style_def();
+        ti[4].label = "docs"; ti[4].depth = 1; ti[4].expanded = 0; ti[4].style = style_fg(CT_LYELLOW);
+        ti[5].label = "hidden-child"; ti[5].depth = 2; ti[5].expanded = 1; ti[5].style = style_def();
+        Tree tr;
+        tree_init(&tr);
+        tr.items = ti;
+        tr.count = 6;
+        ListState ts;
+        list_state_init(&ts);
+        ts.selected = (frame % 5);
+        tree_render(b, full, &tr, &ts);
+    } else if (strcmp(name, "input") == 0) {
+        InputState in;
+        input_init(&in, "catatui input");
+        in.placeholder = "type here...";
+        for (int i = 0; i < frame % 4; i++) input_move_left(&in, 0);
+        input_render(b, full, &in);
     }
 }
 
 static void ct_render(Buffer *b, int frame, const DemoState *state) {
-    if (state->screen == 1) ct_build_gallery(b, frame, state);
+    int s = state->screen;
+    if (s == 1) ct_build_gallery(b, frame, state);
+    else if (s == 2) ct_build_colours(b, frame);
+    else if (s == 3) ct_build_layout(b, frame);
+    else if (s == 4) ct_build_barchart_demo(b, frame);
+    else if (s == 5) ct_build_sparkline_demo(b, frame);
+    else if (s == 6) ct_build_table_demo(b, frame, state);
+    else if (s == 7) ct_build_list_demo(b, frame, state);
+    else if (s == 8) ct_build_tabs_demo(b, frame, state);
+    else if (s == 9) ct_build_gauge_demo(b, frame);
+    else if (s == 10) ct_build_calendar_demo(b, frame, state);
+    else if (s == 11) ct_build_canvas_demo(b, frame);
+    else if (s == 12) ct_build_chart_demo(b, frame);
+    else if (s == 13) ct_build_inline_demo(b, frame);
     else ct_build_dashboard(b, frame, state);
 }
 
@@ -2947,46 +5134,81 @@ static void ct_render(Buffer *b, int frame, const DemoState *state) {
 static int demo_handle_event(DemoState *st, const Event *ev) {
     if (ev->kind == EVENT_KEY) {
         int code = ev->key.code;
+        /* In the list demo, the input field consumes text keys first. */
+        if (st->screen == 7) {
+            if (code == KEY_CHAR) {
+                if (ev->key.mods & KEY_MOD_CONTROL) {
+                    if (ev->key.ch == 'c' || ev->key.ch == 'd') return DEMO_QUIT;
+                    if (ev->key.ch == 'n') { st->screen = (st->screen + 1) % CT_DEMO_COUNT; return DEMO_REDRAW; }
+                    if (ev->key.ch == 'p') { st->screen = (st->screen + CT_DEMO_COUNT - 1) % CT_DEMO_COUNT; return DEMO_REDRAW; }
+                    return input_handle_key(&st->input, &ev->key) ? DEMO_REDRAW : DEMO_CONTINUE;
+                }
+                if (ev->key.mods & KEY_MOD_ALT) return DEMO_CONTINUE;
+                return input_handle_key(&st->input, &ev->key) ? DEMO_REDRAW : DEMO_CONTINUE;
+            }
+            if (code == KEY_BACKSPACE || code == KEY_DELETE || code == KEY_LEFT || code == KEY_RIGHT ||
+                code == KEY_HOME || code == KEY_END) {
+                return input_handle_key(&st->input, &ev->key) ? DEMO_REDRAW : DEMO_CONTINUE;
+            }
+        }
         if (code == KEY_CHAR) {
             uint32_t ch = ev->key.ch;
             if (ev->key.mods & KEY_MOD_CONTROL) {
                 if (ch == 'c' || ch == 'd') return DEMO_QUIT;
+                if (ch == 'n') { st->screen = (st->screen + 1) % CT_DEMO_COUNT; return DEMO_REDRAW; }
+                if (ch == 'p') { st->screen = (st->screen + CT_DEMO_COUNT - 1) % CT_DEMO_COUNT; return DEMO_REDRAW; }
                 return DEMO_CONTINUE;
             }
             if (ch == 'q') return DEMO_QUIT;
             if (ch == 'p') { st->paused = !st->paused; return DEMO_REDRAW; }
             if (ch == 'g') { st->screen = st->screen == 0 ? 1 : 0; return DEMO_REDRAW; }
-            if (ch == '1') { st->screen = 0; return DEMO_REDRAW; }
-            if (ch == '2') { st->screen = 1; return DEMO_REDRAW; }
-            if (ch == 'j') { st->selected = (st->selected + 1) % 12; return DEMO_REDRAW; }
-            if (ch == 'k') { st->selected = (st->selected + 11) % 12; return DEMO_REDRAW; }
-            if (ch == 'l') { st->tab = (st->tab + 1) % 3; return DEMO_REDRAW; }
-            if (ch == 'h') { st->tab = (st->tab + 2) % 3; return DEMO_REDRAW; }
-        } else if (code == KEY_TAB || code == KEY_BACKTAB) {
-            st->screen = st->screen == 0 ? 1 : 0;
+            if (ch >= '1' && ch <= '9') { st->screen = (int)(ch - '1'); return DEMO_REDRAW; }
+            if (ch == 'j') { st->selected = (st->selected + 1) % 20; return DEMO_REDRAW; }
+            if (ch == 'k') { st->selected = (st->selected + 19) % 20; return DEMO_REDRAW; }
+            if (ch == 'l') { st->tab = (st->tab + 1) % 6; return DEMO_REDRAW; }
+            if (ch == 'h') { st->tab = (st->tab + 5) % 6; return DEMO_REDRAW; }
+        } else if (code == KEY_TAB) {
+            st->screen = (st->screen + 1) % CT_DEMO_COUNT;
+            return DEMO_REDRAW;
+        } else if (code == KEY_BACKTAB) {
+            st->screen = (st->screen + CT_DEMO_COUNT - 1) % CT_DEMO_COUNT;
             return DEMO_REDRAW;
         } else if (code == KEY_UP) {
-            st->selected = (st->selected + 11) % 12;
+            if (st->screen == 10) {
+                st->cal_day -= 7;
+                if (st->cal_day < 1) st->cal_day += cal_days_in_month(st->cal_year, st->cal_month);
+            } else st->selected = (st->selected + 19) % 20;
             return DEMO_REDRAW;
         } else if (code == KEY_DOWN) {
-            st->selected = (st->selected + 1) % 12;
+            if (st->screen == 10) {
+                st->cal_day += 7;
+                int dim = cal_days_in_month(st->cal_year, st->cal_month);
+                if (st->cal_day > dim) st->cal_day -= dim;
+            } else st->selected = (st->selected + 1) % 20;
             return DEMO_REDRAW;
         } else if (code == KEY_LEFT) {
-            st->tab = (st->tab + 2) % 3;
+            if (st->screen == 10) {
+                st->cal_day--;
+                if (st->cal_day < 1) st->cal_day = cal_days_in_month(st->cal_year, st->cal_month);
+            } else st->tab = (st->tab + 5) % 6;
             return DEMO_REDRAW;
         } else if (code == KEY_RIGHT) {
-            st->tab = (st->tab + 1) % 3;
+            if (st->screen == 10) {
+                st->cal_day++;
+                int dim = cal_days_in_month(st->cal_year, st->cal_month);
+                if (st->cal_day > dim) st->cal_day = 1;
+            } else st->tab = (st->tab + 1) % 6;
             return DEMO_REDRAW;
         } else if (code == KEY_ESC) {
             return DEMO_QUIT;
         }
     } else if (ev->kind == EVENT_MOUSE) {
         if (ev->mouse.kind == MOUSE_SCROLL_UP) {
-            st->selected = (st->selected + 11) % 12;
+            st->selected = (st->selected + 19) % 20;
             return DEMO_REDRAW;
         }
         if (ev->mouse.kind == MOUSE_SCROLL_DOWN) {
-            st->selected = (st->selected + 1) % 12;
+            st->selected = (st->selected + 1) % 20;
             return DEMO_REDRAW;
         }
     }
@@ -2999,9 +5221,10 @@ static long long ct_now_ms(void) {
     return (long long)ts.tv_sec * 1000LL + (long long)(ts.tv_nsec / 1000000L);
 }
 
-static int ct_interactive(int fps) {
+static int ct_interactive(int fps, int start_screen, int inline_mode) {
     TermGuard guard = TermGuard();
-    if (guard.enter() != 0) {
+    int entered = inline_mode ? guard.enter_inline() : guard.enter();
+    if (entered != 0) {
         fprintf(stderr, "catatui: interactive mode needs a terminal (stdin/stdout is not a tty)\n");
         return 2;
     }
@@ -3011,14 +5234,26 @@ static int ct_interactive(int fps) {
 
     int w = 80, h = 24;
     ct_term_size(&w, &h);
+    int vh = h;
+    if (inline_mode) {
+        vh = h - 1 < 10 ? h - 1 : 10;
+        if (vh < 3) vh = 3;
+        /* leave room so the viewport starts on a fresh line */
+        const char *nl = "\r\n";
+        ssize_t ignored = write(STDOUT_FILENO, nl, strlen(nl));
+        (void)ignored;
+    }
     Buffer buf_a = Buffer();
     Buffer buf_b = Buffer();
     Buffer screen = Buffer();
     Terminal term = Terminal();
-    if (term.init(&buf_a, &buf_b, &screen, w, h, BACKEND_ANSI) != 0) return 1;
+    if (term.init(&buf_a, &buf_b, &screen, w, vh, BACKEND_ANSI) != 0) return 1;
+    if (inline_mode) term.set_viewport(0, h - vh);
     Out out = Out();
     DemoState state;
     demo_state_init(&state);
+    state.screen = start_screen;
+    int last_screen_seen = state.screen;
     int frame = 0;
     long long interval = fps > 0 ? 1000LL / fps : 100LL;
     long long next = ct_now_ms();
@@ -3070,8 +5305,8 @@ static int ct_interactive(int fps) {
                     memmove(inbuf, inbuf + consumed, inlen - consumed);
                     inlen -= consumed;
                 }
-                if (state.screen != last_screen) {
-                    last_screen = state.screen;
+                if (state.screen != last_screen_seen) {
+                    last_screen_seen = state.screen;
                     term.invalidate();
                     dirty = 1;
                 }
@@ -3091,7 +5326,16 @@ static int ct_interactive(int fps) {
             if (nw != w || nh != h) {
                 w = nw;
                 h = nh;
-                if (term.resize(w, h) == 0) dirty = 1;
+                if (inline_mode) {
+                    int nvh = h - 1 < 10 ? h - 1 : 10;
+                    if (nvh < 3) nvh = 3;
+                    if (term.resize(w, nvh) == 0) {
+                        term.set_viewport(0, h - nvh);
+                        dirty = 1;
+                    }
+                } else if (term.resize(w, h) == 0) {
+                    dirty = 1;
+                }
             }
             if (dirty) {
                 Buffer *cur = term.frame();
@@ -3184,20 +5428,30 @@ static const char *CT_USAGE =
     "catatui - terminal UI toolkit in C+\n"
     "\n"
     "Usage:\n"
-    "  catatui demo [--fps N]                 interactive live dashboard\n"
-    "  catatui snapshot --frame N --width W --height H [--screen dashboard|gallery]\n"
+    "  catatui demo [--fps N] [--demo NAME] [--inline]\n"
+    "                                         interactive demo gallery (Tab cycles demos)\n"
+    "  catatui demos                          list the demo screen names\n"
+    "  catatui render-frame [--demo NAME] [--frame N] [--width W] [--height H] [--ansi]\n"
+    "                                         headless snapshot of one demo frame\n"
+    "  catatui snapshot --frame N --width W --height H [--screen NAME]\n"
     "                                         render one frame as plain text\n"
-    "  catatui ansi --frame N --width W --height H\n"
+    "  catatui ansi --frame N --width W --height H [--screen NAME]\n"
     "                                         render one frame with ANSI escapes\n"
-    "  catatui bench --frames N --width W --height H\n"
+    "  catatui bench --frames N --width W --height H [--screen NAME]\n"
     "                                         measure diff writer vs full redraw\n"
     "  catatui layout --width W --height H --constraints \"Length(4),Fill(1)\"\n"
     "                 [--direction h|v] [--spacing N] [--flex NAME] [--margin H,V]\n"
     "                                         run the constraint solver and print rects\n"
-    "  catatui events --input STRING          decode key/mouse/resize/paste events\n"
+    "  catatui events --input STRING          decode key/mouse/paste events\n"
     "  catatui widget NAME --width W --height H [--frame N] [--ansi]\n"
     "                                         render a single widget screen\n"
-    "  catatui --help | --version\n";
+    "  catatui --help | --version\n"
+    "\n"
+    "Demos: dashboard gallery colours layout barchart sparkline table list tabs\n"
+    "       gauge calendar canvas chart inline\n"
+    "Widgets: block paragraph list table tabs gauge barchart sparkline scrollbar\n"
+    "         clear spacer text colors canvas chart calendar throbber linegauge\n"
+    "         tree input\n";
 
 static int ct_parse_int(const char *s, int *out) {
     if (s == (const char *)0 || s[0] == 0) return -1;
@@ -3408,12 +5662,14 @@ static int ct_command_widget(int argc, char **argv) {
             return 2;
         }
     }
-    static const char *const names[11] = {
+    static const char *const names[20] = {
         "block", "paragraph", "list", "table", "tabs", "gauge",
-        "barchart", "sparkline", "scrollbar", "clear", "spacer"
+        "barchart", "sparkline", "scrollbar", "clear", "spacer",
+        "text", "colors", "canvas", "chart", "calendar", "throbber",
+        "linegauge", "tree", "input"
     };
     int known = 0;
-    for (int i = 0; i < 11; i++) if (strcmp(wname, names[i]) == 0) known = 1;
+    for (int i = 0; i < 20; i++) if (strcmp(wname, names[i]) == 0) known = 1;
     if (!known) {
         fprintf(stderr, "catatui: unknown widget '%s'\n", wname);
         return 2;
@@ -3453,29 +5709,46 @@ int main(int argc, char **argv) {
         puts("catatui 0.1.0");
         return 0;
     }
+    if (strcmp(cmd, "demos") == 0) {
+        for (int i = 0; i < CT_DEMO_COUNT; i++) puts(CT_DEMOS[i]);
+        return 0;
+    }
     if (strcmp(cmd, "demo") == 0) {
         int fps = 10;
+        int start_screen = 0;
+        int inline_mode = 0;
         for (int i = 2; i < argc; i++) {
             if (strcmp(argv[i], "--fps") == 0 && i + 1 < argc) {
                 if (ct_parse_int(argv[++i], &fps) != 0 || fps < 1 || fps > 120) {
                     fprintf(stderr, "catatui: invalid --fps (1..120)\n");
                     return 2;
                 }
+            } else if (strcmp(argv[i], "--demo") == 0 && i + 1 < argc) {
+                start_screen = ct_demo_index(argv[++i]);
+                if (start_screen < 0) {
+                    fprintf(stderr, "catatui: unknown demo '%s'\n", argv[i]);
+                    return 2;
+                }
+            } else if (strcmp(argv[i], "--inline") == 0) {
+                inline_mode = 1;
             } else {
                 fprintf(stderr, "catatui: unknown option '%s'\n", argv[i]);
                 return 2;
             }
         }
-        return ct_interactive(fps);
+        if (inline_mode && start_screen == 0) start_screen = 13;
+        return ct_interactive(fps, start_screen, inline_mode);
     }
     if (strcmp(cmd, "layout") == 0) return ct_command_layout(argc, argv);
     if (strcmp(cmd, "events") == 0) return ct_command_events(argc, argv);
     if (strcmp(cmd, "widget") == 0) return ct_command_widget(argc, argv);
-    if (strcmp(cmd, "snapshot") == 0 || strcmp(cmd, "ansi") == 0 || strcmp(cmd, "bench") == 0) {
+    if (strcmp(cmd, "snapshot") == 0 || strcmp(cmd, "ansi") == 0 || strcmp(cmd, "bench") == 0 ||
+        strcmp(cmd, "render-frame") == 0) {
         int frame = 0, w = 80, h = 24, frames = 300;
         int screen = 0;
         int is_bench = strcmp(cmd, "bench") == 0;
         int is_ansi = strcmp(cmd, "ansi") == 0;
+        int want_ansi = 0;
         for (int i = 2; i < argc; i++) {
             if (strcmp(argv[i], "--frame") == 0 && i + 1 < argc) {
                 if (ct_parse_int(argv[++i], &frame) != 0 || frame < 0) {
@@ -3497,14 +5770,15 @@ int main(int argc, char **argv) {
                     fprintf(stderr, "catatui: invalid --height\n");
                     return 2;
                 }
-            } else if (strcmp(argv[i], "--screen") == 0 && i + 1 < argc) {
+            } else if ((strcmp(argv[i], "--screen") == 0 || strcmp(argv[i], "--demo") == 0) && i + 1 < argc) {
                 const char *sc = argv[++i];
-                if (strcmp(sc, "dashboard") == 0) screen = 0;
-                else if (strcmp(sc, "gallery") == 0 || strcmp(sc, "widgets") == 0) screen = 1;
-                else {
-                    fprintf(stderr, "catatui: unknown screen '%s' (expected dashboard|gallery)\n", sc);
+                screen = ct_demo_index(sc);
+                if (screen < 0) {
+                    fprintf(stderr, "catatui: unknown screen '%s' (see `catatui demos`)\n", sc);
                     return 2;
                 }
+            } else if (strcmp(argv[i], "--ansi") == 0) {
+                want_ansi = 1;
             } else {
                 fprintf(stderr, "catatui: unknown option '%s'\n", argv[i]);
                 return 2;
@@ -3519,6 +5793,7 @@ int main(int argc, char **argv) {
             return 2;
         }
         if (is_bench) return ct_bench(frames, w, h, 0);
+        if (want_ansi) is_ansi = 1;
         Buffer b = Buffer();
         if (ct_buf_init(&b, w, h) != 0) return 1;
         DemoState state;
