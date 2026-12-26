@@ -27,7 +27,7 @@ mkdir -p "$HERE/bin" "$HERE/obj"
 "$CPLUS" build "$HERE/src/main.cp" --release --sanitize=none --no-werror \
   -I"$SDK" -o "$HERE/bin/cbrowser" -- \
   "$HERE/obj/bridge.o" -framework Cocoa -framework AppKit -framework WebKit \
-  -framework Foundation -framework UniformTypeIdentifiers
+  -framework Foundation -framework UniformTypeIdentifiers -framework Security
 
 case "$(uname -s)-$(uname -m)" in
   Darwin-arm64)

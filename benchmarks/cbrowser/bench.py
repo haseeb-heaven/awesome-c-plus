@@ -29,10 +29,28 @@ def main():
             raise SystemExit(r.stderr)
     out = {"binary_bytes": BIN.stat().st_size}
 
-    t0 = time.perf_counter()
-    r = run([str(BIN), "--selftest"])
-    out["selftest_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
-    assert r.returncode == 0
+    self_times = []
+    r = None
+    for _ in range(3):
+        t0 = time.perf_counter()
+        r = run([str(BIN), "--selftest"])
+        self_times.append((time.perf_counter() - t0) * 1000.0)
+        assert r.returncode == 0
+    self_times.sort()
+    out["selftest_ms"] = round(self_times[len(self_times) // 2], 2)
+    out["selftest_checks"] = int(r.stdout.split("cbrowser selftest:")[1].split("/")[0].strip())
+
+    # Headless WebKit render of the local sample page (title + body text).
+    home_url = (PROJECT / "samples" / "home.html").as_uri()
+    render_times = []
+    for _ in range(3):
+        t0 = time.perf_counter()
+        rr = run([str(BIN), "--render", home_url])
+        if rr.returncode == 0:
+            render_times.append((time.perf_counter() - t0) * 1000.0)
+    if render_times:
+        render_times.sort()
+        out["render_home_ms_median"] = round(render_times[len(render_times) // 2], 2)
 
     if sys.platform == "darwin":
         url = (PROJECT / "samples" / "home.html").as_uri()
