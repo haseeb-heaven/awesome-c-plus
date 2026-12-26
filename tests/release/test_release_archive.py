@@ -8,6 +8,8 @@ import hashlib
 import os
 import re
 import subprocess
+import sys
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -15,6 +17,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "package-release.sh"
 WORKFLOW = ROOT / ".github" / "workflows" / "release.yml"
+CI = ROOT / ".github" / "workflows" / "ci.yml"
 README = ROOT / "README.md"
 BUILDING = ROOT / "docs" / "BUILDING.md"
 
@@ -55,6 +58,16 @@ class PackageReleaseTests(unittest.TestCase):
                 self.assertTrue(os.access(extracted, os.X_OK), "exec bit lost in archive")
                 self.assertEqual(extracted.read_bytes(), b"#!/bin/sh\necho ok\n")
 
+    def test_archives_have_one_member_no_appledouble(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _, archives = self._run_script(tmp)
+            for name in ("alpha-macos-arm64", "beta-macos-arm64"):
+                tar = archives / f"{name}.tar.gz"
+                with tarfile.open(tar) as tf:
+                    members = tf.getnames()
+                self.assertEqual(members, [name], f"{tar} has extra members: {members}")
+                self.assertFalse(any(m.startswith("._") for m in members))
+
     def test_checksum_file_covers_every_archive(self):
         with tempfile.TemporaryDirectory() as tmp:
             _, archives = self._run_script(tmp)
@@ -87,6 +100,35 @@ class ReleaseWorkflowContractTests(unittest.TestCase):
         text = WORKFLOW.read_text()
         self.assertIn("combined-checksums:", text)
         self.assertIn('gh release upload "$TAG" SHA256SUMS.txt', text)
+
+    def test_release_workflow_fails_on_missing_expected_projects(self):
+        text = WORKFLOW.read_text()
+        self.assertEqual(text.count("scripts/release_projects.py expected"), 2)
+        self.assertEqual(text.count("was not built on"), 2)
+        self.assertIn("scripts/release-matrix.json", text)
+        self.assertIn("scripts/render-release-notes.py", text)
+        self.assertIn("if: always()", text)
+
+    def test_ci_build_and_test_are_blocking(self):
+        text = CI.read_text()
+        self.assertNotIn("continue-on-error", text)
+        self.assertNotIn("best effort", text.lower())
+        self.assertIn("release-consistency:", text)
+        self.assertIn("scripts/check-release-consistency.py", text)
+
+    def test_release_matrix_matches_repo(self):
+        r = subprocess.run(
+            [sys.executable, str(ROOT / "scripts" / "release_projects.py"), "check"],
+            cwd=ROOT, capture_output=True, text=True,
+        )
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_readme_repository_consistency(self):
+        r = subprocess.run(
+            [sys.executable, str(ROOT / "scripts" / "check-release-consistency.py")],
+            cwd=ROOT, capture_output=True, text=True,
+        )
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
     def test_download_docs_show_extract_and_chmod(self):
         for doc in (README, BUILDING):

@@ -25,7 +25,9 @@ jobs:
           set -eu
           for f in README.md LICENSE CONTRIBUTING.md docs/BUILDING.md docs/CONVENTIONS.md \
                    scripts/bootstrap-toolchain.sh scripts/build-all.sh scripts/test-all.sh \
-                   scripts/bench-all.sh scripts/package-release.sh .github/workflows/ci.yml; do
+                   scripts/bench-all.sh scripts/package-release.sh scripts/release_projects.py \
+                   scripts/check-release-consistency.py scripts/render-release-notes.py \
+                   scripts/release-matrix.json .github/workflows/ci.yml; do
             test -f "$f" || { echo "missing: $f"; exit 1; }
           done
           for s in scripts/bootstrap-toolchain.sh scripts/build-all.sh scripts/test-all.sh scripts/bench-all.sh scripts/package-release.sh; do
@@ -53,6 +55,23 @@ jobs:
       - name: Run WASM player tests
         run: python3 -m unittest tests/wasm/test_wasm.py -v
 
+  release-consistency:
+    name: Release and README consistency
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify release platform matrix
+        run: python3 scripts/release_projects.py check
+      - name: Check README against the published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/check-release-consistency.py --release-tag auto --repo "${{ github.repository }}"
+      - name: Release packaging tests
+        run: python3 -m unittest tests/release/test_release_archive.py -v
+
   build-and-test:
     name: Build and test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -71,10 +90,13 @@ jobs:
       - name: Install pytest
         run: python3 -m pip install --user pytest
 
-      # ccurl links OpenSSL + zlib (see apps/ccurl/build.sh).
-      - name: Install OpenSSL and zlib development packages (Linux)
+      # ccurl links OpenSSL + zlib (see apps/ccurl/build.sh); 15 apps and
+      # games link SDL3.
+      - name: Install OpenSSL, zlib and SDL3 (Linux)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libssl-dev zlib1g-dev pkg-config
+        run: |
+          sudo apt-get update && sudo apt-get install -y libssl-dev zlib1g-dev pkg-config
+          scripts/install-sdl3-linux.sh
 
       # The C+ macOS release binary dynamically links Homebrew's LLVM, z3 and
       # zstd; GitHub's macOS runners do not ship LLVM 23.x by default.
@@ -96,17 +118,10 @@ jobs:
       - name: Verify C+ compiler
         run: c+ --version
 
-      # Best effort while the apps and games are still landing on develop:
-      # build-all.sh and test-all.sh tolerate missing project folders and
-      # report the ok/failed summary in their log. Once all projects have
-      # merged, remove `continue-on-error` from these two steps so failures
-      # block the PR.
-      - name: Build all projects (release, best effort)
-        continue-on-error: true
+      - name: Build all projects (release)
         run: scripts/build-all.sh --release
 
-      - name: Run all tests (best effort)
-        continue-on-error: true
+      - name: Run all tests
         run: scripts/test-all.sh
 
       - name: Upload build and test logs

@@ -21,11 +21,12 @@ name: Release binaries
 #   SHA256SUMS-macos-arm64.txt
 #   SHA256SUMS.txt              (both platforms, written by the last job)
 #
-# A few projects are macOS-only by design (macos-computer-use, and the AppKit
-# GUIs of macos-launcher / cbrowser / theos-reader / smoo / sewing-pattern,
-# which fall back to headless cores or fail on Linux). Each project is built
-# on its own, failures are reported in the job log and the summary, and the
-# job fails only if nothing at all was produced.
+# The expected project list per platform comes from scripts/release-matrix.json
+# (projects that are macOS-only by design are listed there with a reason).
+# Each project is built on its own, but the job FAILS if any expected project
+# is missing or fails to build, and the built/skipped lists are uploaded with
+# the build logs and written into the release body. Raw binaries are never
+# uploaded: only the .tar.gz archives and checksum files are attached.
 
 on:
   workflow_dispatch:
@@ -61,11 +62,12 @@ jobs:
         with:
           ref: ${{ github.event.inputs.source_ref || format('refs/tags/{0}', github.event.inputs.tag || github.ref_name) }}
 
-      - name: Install build prerequisites (clang, OpenSSL, zlib)
+      - name: Install build prerequisites (clang, OpenSSL, zlib, SDL3)
         run: |
           set -eu
           sudo apt-get update
           sudo apt-get install -y clang libssl-dev zlib1g-dev pkg-config
+          scripts/install-sdl3-linux.sh
 
       - name: Bootstrap C+ toolchain
         env:
@@ -87,7 +89,7 @@ jobs:
           export CPLUS="$HOME/.capy/work/cplus-sdk/bin/c+"
           export CPLUS_BIN="$CPLUS"
           PLATFORM_TAG="linux-x86_64"
-          mkdir -p build/logs staging
+          mkdir -p build/logs build/release staging
           built=()
           skipped=()
           for script in apps/*/build.sh games/*/build.sh; do
@@ -124,11 +126,24 @@ jobs:
               skipped+=("$proj")
             fi
           done
+          printf '%s\n' "${built[@]:-}" | sed '/^$/d' > "build/release/built-${PLATFORM_TAG}.txt"
+          printf '%s\n' "${skipped[@]:-}" | sed '/^$/d' > "build/release/skipped-${PLATFORM_TAG}.txt"
           echo
           echo "Built ${#built[@]} ${PLATFORM_TAG} binaries: ${built[*]:-}"
           echo "Skipped ${#skipped[@]}: ${skipped[*]:-}"
-          if [ "${#built[@]}" -eq 0 ]; then
-            echo "error: no Linux binaries were produced" >&2
+          missing=0
+          for proj in $(python3 scripts/release_projects.py expected --platform "${PLATFORM_TAG}"); do
+            found=0
+            for b in "${built[@]:-}"; do
+              [ "$b" = "$proj" ] && { found=1; break; }
+            done
+            if [ "$found" -eq 0 ]; then
+              echo "error: expected project '${proj}' was not built on ${PLATFORM_TAG}" >&2
+              missing=$((missing + 1))
+            fi
+          done
+          if [ "$missing" -gt 0 ]; then
+            echo "error: ${missing} expected project(s) missing from ${PLATFORM_TAG}" >&2
             exit 1
           fi
           bash scripts/package-release.sh "${PLATFORM_TAG}"
@@ -142,6 +157,7 @@ jobs:
             archives/
             SHA256SUMS-linux-x86_64.txt
             build/logs/
+            build/release/
           if-no-files-found: error
           retention-days: 14
 
@@ -201,7 +217,7 @@ jobs:
           export CPLUS="$HOME/.capy/work/cplus-sdk/bin/c+"
           export CPLUS_BIN="$CPLUS"
           PLATFORM_TAG="macos-arm64"
-          mkdir -p build/logs staging
+          mkdir -p build/logs build/release staging
           built=()
           skipped=()
           for script in apps/*/build.sh games/*/build.sh; do
@@ -238,11 +254,24 @@ jobs:
               skipped+=("$proj")
             fi
           done
+          printf '%s\n' "${built[@]:-}" | sed '/^$/d' > "build/release/built-${PLATFORM_TAG}.txt"
+          printf '%s\n' "${skipped[@]:-}" | sed '/^$/d' > "build/release/skipped-${PLATFORM_TAG}.txt"
           echo
           echo "Built ${#built[@]} ${PLATFORM_TAG} binaries: ${built[*]:-}"
           echo "Skipped ${#skipped[@]}: ${skipped[*]:-}"
-          if [ "${#built[@]}" -eq 0 ]; then
-            echo "error: no macOS binaries were produced" >&2
+          missing=0
+          for proj in $(python3 scripts/release_projects.py expected --platform "${PLATFORM_TAG}"); do
+            found=0
+            for b in "${built[@]:-}"; do
+              [ "$b" = "$proj" ] && { found=1; break; }
+            done
+            if [ "$found" -eq 0 ]; then
+              echo "error: expected project '${proj}' was not built on ${PLATFORM_TAG}" >&2
+              missing=$((missing + 1))
+            fi
+          done
+          if [ "$missing" -gt 0 ]; then
+            echo "error: ${missing} expected project(s) missing from ${PLATFORM_TAG}" >&2
             exit 1
           fi
           bash scripts/package-release.sh "${PLATFORM_TAG}"
@@ -256,6 +285,7 @@ jobs:
             archives/
             SHA256SUMS-macos-arm64.txt
             build/logs/
+            build/release/
           if-no-files-found: error
           retention-days: 14
 
@@ -269,13 +299,15 @@ jobs:
           gh release view "$TAG" --json assets --jq '.assets[].name' | grep -c -- '-macos-arm64\.tar\.gz$' || true
 
   combined-checksums:
-    name: Combined SHA256SUMS.txt
+    name: Combined SHA256SUMS.txt and release notes
     needs: [linux-x86_64, macos-arm64]
+    if: always()
     runs-on: ubuntu-latest
     env:
       TAG: ${{ github.event.inputs.tag || github.ref_name }}
     steps:
-      - name: Download both platform checksum files
+      - uses: actions/checkout@v4
+      - name: Download platform artifacts
         uses: actions/download-artifact@v4
         with:
           path: artifacts
@@ -285,18 +317,46 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          set -eu
-          cat artifacts/release-linux-x86_64/SHA256SUMS-linux-x86_64.txt \
-              artifacts/release-macos-arm64/SHA256SUMS-macos-arm64.txt > SHA256SUMS.txt
+          set -u
+          merged=0
+          : > SHA256SUMS.txt
+          for f in artifacts/release-linux-x86_64/SHA256SUMS-linux-x86_64.txt \
+                   artifacts/release-macos-arm64/SHA256SUMS-macos-arm64.txt; do
+            if [ -f "$f" ]; then
+              cat "$f" >> SHA256SUMS.txt
+              merged=$((merged + 1))
+            else
+              echo "warning: missing $f (platform job failed or produced nothing)" >&2
+            fi
+          done
+          if [ "$merged" -eq 0 ]; then
+            echo "error: no platform checksum files available" >&2
+            exit 1
+          fi
           gh release upload "$TAG" SHA256SUMS.txt --clobber
           cat SHA256SUMS.txt
+          python3 scripts/render-release-notes.py --tag "$TAG" \
+            --artifacts artifacts \
+            --matrix scripts/release-matrix.json > release-notes.md
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --notes-file release-notes.md
+          else
+            echo "note: release for $TAG does not exist yet; notes written to release-notes.md" >&2
+          fi
+          if [ "$merged" -ne 2 ]; then
+            echo "error: only ${merged}/2 platform checksum files were available; release is incomplete" >&2
+            exit 1
+          fi
 
   # ---------------------------------------------------------------------------
   # windows-x86_64 — DISABLED (kept as a skeleton for when a Windows compiler
   # binary exists). It does nothing: `if: false` skips the whole job.
   #
   # Why it is disabled
-  #   * The C+ v0.3.3-alpha release publishes NO Windows compiler binary. Its
+  #   * The pinned C+ v0.3.3-alpha release publishes NO Windows compiler binary
+  #     (upstream v0.4.0-alpha is the first release with Windows compilers, but
+  #     the sources do not compile under it yet — see docs/audit/MASTER_AUDIT.md
+  #     A1-06). Its
   #     assets are cplus-v0.3.3-alpha-macos-arm64.tar.gz,
   #     cplus-v0.3.3-alpha-linux-x86_64.tar.gz, cplus-v0.3.3-alpha-linux-arm64.tar.gz,
   #     cplus_0.3.3-alpha_{amd64,arm64}.deb and
@@ -309,7 +369,7 @@ jobs:
   #     CMake + Ninja + the official LLVM 20.1.8 clang+llvm-x86_64-pc-windows-msvc
   #     archive), and compiler/CMakeLists.txt has MSVC branches. That is a full
   #     LLVM-linked compiler build on every run, and the resulting c+.exe has
-  #     not been validated against the 21 showcase projects.
+  #     not been validated against the showcase projects.
   #   * Even with c+.exe, several projects are macOS-only by design
   #     (macos-computer-use) or ship a build.ps1 that reports the GUI as
   #     unsupported and documents a headless core (cbrowser, theos-reader,
