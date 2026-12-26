@@ -378,10 +378,6 @@ class GrowBuf {
             grown = (char *)malloc(next);
             if (grown == (char *)0)
                 return -1;
-            /* malloc() is not registered by the compiler; register the block so
-             * the runtime ledger accepts a later free even if this address was
-             * previously retired and reused. */
-            (void)cplus_register_allocation(grown, next, __FILE__, __LINE__);
             if (this->bytes != (char *)0) {
                 memcpy(grown, this->bytes, this->len);
                 free(this->bytes);
