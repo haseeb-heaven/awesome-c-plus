@@ -1,0 +1,598 @@
+/*
+ * cvi_syntax.hp — line-oriented syntax highlighting for C-like sources, Python,
+ * JavaScript/TypeScript, JSON, Markdown and shell scripts.
+ *
+ * Each line is classified into per-byte token classes. Multi-line constructs
+ * (block comments, triple-quoted strings, fenced code blocks) carry a small
+ * integer state between consecutive lines.
+ */
+#ifndef CVI_SYNTAX_HP
+#define CVI_SYNTAX_HP
+
+#include "cvi_util.hp"
+
+enum {
+    SYN_NONE = 0,
+    SYN_C = 1,
+    SYN_PYTHON = 2,
+    SYN_JS = 3,
+    SYN_JSON = 4,
+    SYN_MD = 5,
+    SYN_SH = 6
+};
+
+enum {
+    TK_NONE = 0,
+    TK_COMMENT = 1,
+    TK_KEYWORD = 2,
+    TK_TYPE = 3,
+    TK_STRING = 4,
+    TK_NUMBER = 5,
+    TK_PREPROC = 6,
+    TK_FUNC = 7,
+    TK_CONST = 8,
+    TK_HEADING = 9
+};
+
+static int syn_ext_is(const char *path, const char *ext) {
+    int pl = (int)strlen(path);
+    int el = (int)strlen(ext);
+    if (pl < el) return 0;
+    return strcasecmp(path + pl - el, ext) == 0;
+}
+
+static int syn_detect(const char *path) {
+    if (path == NULL) return SYN_NONE;
+    if (syn_ext_is(path, ".c") || syn_ext_is(path, ".h") || syn_ext_is(path, ".cp") ||
+        syn_ext_is(path, ".hp") || syn_ext_is(path, ".cpp") || syn_ext_is(path, ".hpp") ||
+        syn_ext_is(path, ".cc") || syn_ext_is(path, ".cxx") || syn_ext_is(path, ".hh") ||
+        syn_ext_is(path, ".m") || syn_ext_is(path, ".mm")) return SYN_C;
+    if (syn_ext_is(path, ".py") || syn_ext_is(path, ".pyw")) return SYN_PYTHON;
+    if (syn_ext_is(path, ".js") || syn_ext_is(path, ".ts") || syn_ext_is(path, ".jsx") ||
+        syn_ext_is(path, ".tsx") || syn_ext_is(path, ".mjs") || syn_ext_is(path, ".cjs")) return SYN_JS;
+    if (syn_ext_is(path, ".json")) return SYN_JSON;
+    if (syn_ext_is(path, ".md") || syn_ext_is(path, ".markdown") || syn_ext_is(path, ".mdx")) return SYN_MD;
+    if (syn_ext_is(path, ".sh") || syn_ext_is(path, ".bash") || syn_ext_is(path, ".zsh")) return SYN_SH;
+    return SYN_NONE;
+}
+
+static const char *syn_name(int syn) {
+    switch (syn) {
+        case SYN_C: return "c";
+        case SYN_PYTHON: return "python";
+        case SYN_JS: return "javascript";
+        case SYN_JSON: return "json";
+        case SYN_MD: return "markdown";
+        case SYN_SH: return "sh";
+        default: return "text";
+    }
+}
+
+static int kw_match(const char *list, const char *w, int n) {
+    const char *p = list;
+    while (*p) {
+        while (*p == ' ') p++;
+        const char *q = p;
+        while (*q && *q != ' ') q++;
+        int m = (int)(q - p);
+        if (m == n && strncmp(p, w, (size_t)n) == 0) return 1;
+        p = q;
+    }
+    return 0;
+}
+
+static const char *C_KEYWORDS =
+    "if else for while do return switch case break continue default struct typedef enum union "
+    "static const extern goto sizeof class template typename namespace using public private "
+    "protected virtual new delete true false null nullptr auto operator friend inline mutable "
+    "explicit constexpr register volatile restrict inline";
+static const char *C_TYPES =
+    "void int char float double long short unsigned signed bool size_t ssize_t int8_t int16_t "
+    "int32_t int64_t uint8_t uint16_t uint32_t uint64_t uintptr_t FILE";
+
+static int syn_c_line(const char *s, int len, int state, unsigned char *out) {
+    int i = 0;
+    int first_nonspace = 1;
+    while (i < len) {
+        unsigned char c = (unsigned char)s[i];
+        if (state == 1) {
+            out[i] = TK_COMMENT;
+            if (c == '*' && i + 1 < len && s[i + 1] == '/') {
+                out[i + 1] = TK_COMMENT;
+                i += 2;
+                state = 0;
+            } else {
+                i++;
+            }
+            continue;
+        }
+        if (c == '/' && i + 1 < len && s[i + 1] == '/') {
+            for (int k = i; k < len; k++) out[k] = TK_COMMENT;
+            break;
+        }
+        if (c == '/' && i + 1 < len && s[i + 1] == '*') {
+            out[i] = TK_COMMENT;
+            out[i + 1] = TK_COMMENT;
+            i += 2;
+            state = 1;
+            first_nonspace = 0;
+            continue;
+        }
+        if (c == '"' || c == '\'') {
+            char q = (char)c;
+            out[i] = TK_STRING;
+            i++;
+            while (i < len) {
+                out[i] = TK_STRING;
+                if (s[i] == '\\' && i + 1 < len) {
+                    out[i + 1] = TK_STRING;
+                    i += 2;
+                    continue;
+                }
+                if (s[i] == q) {
+                    i++;
+                    break;
+                }
+                i++;
+            }
+            first_nonspace = 0;
+            continue;
+        }
+        if (c == '#' && first_nonspace) {
+            for (int k = i; k < len; k++) out[k] = TK_PREPROC;
+            break;
+        }
+        if (isdigit((int)c)) {
+            while (i < len && (isalnum((int)(unsigned char)s[i]) || s[i] == '.' || s[i] == '_' || s[i] == '\'')) {
+                out[i] = TK_NUMBER;
+                i++;
+            }
+            first_nonspace = 0;
+            continue;
+        }
+        if (isalpha((int)c) || c == '_') {
+            int start = i;
+            while (i < len && (isalnum((int)(unsigned char)s[i]) || s[i] == '_')) i++;
+            int n = i - start;
+            int tk = TK_NONE;
+            if (kw_match(C_TYPES, s + start, n)) tk = TK_TYPE;
+            else if (kw_match(C_KEYWORDS, s + start, n)) tk = TK_KEYWORD;
+            else {
+                int j = i;
+                while (j < len && s[j] == ' ') j++;
+                if (j < len && s[j] == '(') tk = TK_FUNC;
+            }
+            for (int k = start; k < i; k++) out[k] = (unsigned char)tk;
+            first_nonspace = 0;
+            continue;
+        }
+        if (c != ' ' && c != '\t') first_nonspace = 0;
+        i++;
+    }
+    return state;
+}
+
+static const char *PY_KEYWORDS =
+    "False None True and as assert async await break class continue def del elif else except "
+    "finally for from global if import in is lambda nonlocal not or pass raise return try while with yield match case";
+static const char *PY_TYPES = "int str float bool list dict set tuple bytes object print len range open";
+
+static int syn_py_line(const char *s, int len, int state, unsigned char *out) {
+    int i = 0;
+    while (i < len) {
+        unsigned char c = (unsigned char)s[i];
+        if (state == 2 || state == 3) {
+            const char *delim = state == 2 ? "\"\"\"" : "'''";
+            out[i] = TK_STRING;
+            if (i + 2 < len && s[i] == delim[0] && s[i + 1] == delim[0] && s[i + 2] == delim[0]) {
+                out[i + 1] = TK_STRING;
+                out[i + 2] = TK_STRING;
+                i += 3;
+                state = 0;
+            } else {
+                i++;
+            }
+            continue;
+        }
+        if (c == '#') {
+            for (int k = i; k < len; k++) out[k] = TK_COMMENT;
+            break;
+        }
+        if ((c == '"' || c == '\'') && i + 2 < len && s[i + 1] == (char)c && s[i + 2] == (char)c) {
+            out[i] = TK_STRING;
+            out[i + 1] = TK_STRING;
+            out[i + 2] = TK_STRING;
+            i += 3;
+            state = c == '"' ? 2 : 3;
+            continue;
+        }
+        if (c == '"' || c == '\'') {
+            char q = (char)c;
+            out[i] = TK_STRING;
+            i++;
+            while (i < len) {
+                out[i] = TK_STRING;
+                if (s[i] == '\\' && i + 1 < len) {
+                    out[i + 1] = TK_STRING;
+                    i += 2;
+                    continue;
+                }
+                if (s[i] == q) {
+                    i++;
+                    break;
+                }
+                i++;
+            }
+            continue;
+        }
+        if (c == '@' && i + 1 < len && isalpha((int)(unsigned char)s[i + 1])) {
+            int start = i;
+            i++;
+            while (i < len && (isalnum((int)(unsigned char)s[i]) || s[i] == '_' || s[i] == '.')) {
+                out[i] = TK_PREPROC;
+                i++;
+            }
+            out[start] = TK_PREPROC;
+            continue;
+        }
+        if (isdigit((int)c)) {
+            while (i < len && (isalnum((int)(unsigned char)s[i]) || s[i] == '.' || s[i] == '_')) {
+                out[i] = TK_NUMBER;
+                i++;
+            }
+            continue;
+        }
+        if (isalpha((int)c) || c == '_') {
+            int start = i;
+            while (i < len && (isalnum((int)(unsigned char)s[i]) || s[i] == '_')) i++;
+            int n = i - start;
+            int tk = TK_NONE;
+            if (kw_match(PY_KEYWORDS, s + start, n)) tk = TK_KEYWORD;
+            else if (kw_match(PY_TYPES, s + start, n)) tk = TK_TYPE;
+            else {
+                int j = i;
+                while (j < len && s[j] == ' ') j++;
+                if (j < len && s[j] == '(') tk = TK_FUNC;
+            }
+            for (int k = start; k < i; k++) out[k] = (unsigned char)tk;
+            continue;
+        }
+        i++;
+    }
+    return state;
+}
+
+static const char *JS_KEYWORDS =
+    "var let const function return if else for while do switch case break continue default new "
+    "class extends super this typeof instanceof in of delete void try catch finally throw async "
+    "await yield import export from as null undefined true false static get set";
+static const char *JS_TYPES = "number string boolean object symbol bigint any never unknown Array Object Promise Map Set console JSON Math Date";
+
+static int syn_js_line(const char *s, int len, int state, unsigned char *out) {
+    int i = 0;
+    while (i < len) {
+        unsigned char c = (unsigned char)s[i];
+        if (state == 1) {
+            out[i] = TK_COMMENT;
+            if (c == '*' && i + 1 < len && s[i + 1] == '/') {
+                out[i + 1] = TK_COMMENT;
+                i += 2;
+                state = 0;
+            } else {
+                i++;
+            }
+            continue;
+        }
+        if (state == 4) {
+            out[i] = TK_STRING;
+            if (c == '\\' && i + 1 < len) {
+                out[i + 1] = TK_STRING;
+                i += 2;
+                continue;
+            }
+            if (c == '`') {
+                i++;
+                state = 0;
+                continue;
+            }
+            i++;
+            continue;
+        }
+        if (c == '/' && i + 1 < len && s[i + 1] == '/') {
+            for (int k = i; k < len; k++) out[k] = TK_COMMENT;
+            break;
+        }
+        if (c == '/' && i + 1 < len && s[i + 1] == '*') {
+            out[i] = TK_COMMENT;
+            out[i + 1] = TK_COMMENT;
+            i += 2;
+            state = 1;
+            continue;
+        }
+        if (c == '"' || c == '\'' || c == '`') {
+            char q = (char)c;
+            out[i] = TK_STRING;
+            i++;
+            if (q == '`') {
+                state = 4;
+                continue;
+            }
+            while (i < len) {
+                out[i] = TK_STRING;
+                if (s[i] == '\\' && i + 1 < len) {
+                    out[i + 1] = TK_STRING;
+                    i += 2;
+                    continue;
+                }
+                if (s[i] == q) {
+                    i++;
+                    break;
+                }
+                i++;
+            }
+            continue;
+        }
+        if (isdigit((int)c)) {
+            while (i < len && (isalnum((int)(unsigned char)s[i]) || s[i] == '.' || s[i] == '_')) {
+                out[i] = TK_NUMBER;
+                i++;
+            }
+            continue;
+        }
+        if (isalpha((int)c) || c == '_' || c == '$') {
+            int start = i;
+            while (i < len && (isalnum((int)(unsigned char)s[i]) || s[i] == '_' || s[i] == '$')) i++;
+            int n = i - start;
+            int tk = TK_NONE;
+            if (kw_match(JS_KEYWORDS, s + start, n)) tk = TK_KEYWORD;
+            else if (kw_match(JS_TYPES, s + start, n)) tk = TK_TYPE;
+            else {
+                int j = i;
+                while (j < len && s[j] == ' ') j++;
+                if (j < len && s[j] == '(') tk = TK_FUNC;
+            }
+            for (int k = start; k < i; k++) out[k] = (unsigned char)tk;
+            continue;
+        }
+        i++;
+    }
+    return state;
+}
+
+static int syn_json_line(const char *s, int len, int state, unsigned char *out) {
+    (void)state;
+    int i = 0;
+    while (i < len) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '"') {
+            int start = i;
+            out[i] = TK_STRING;
+            i++;
+            while (i < len) {
+                out[i] = TK_STRING;
+                if (s[i] == '\\' && i + 1 < len) {
+                    out[i + 1] = TK_STRING;
+                    i += 2;
+                    continue;
+                }
+                if (s[i] == '"') {
+                    i++;
+                    break;
+                }
+                i++;
+            }
+            int j = i;
+            while (j < len && (s[j] == ' ' || s[j] == '\t')) j++;
+            if (j < len && s[j] == ':') {
+                for (int k = start; k < i; k++) out[k] = TK_KEYWORD;
+            }
+            continue;
+        }
+        if (isdigit((int)c) || (c == '-' && i + 1 < len && isdigit((int)(unsigned char)s[i + 1]))) {
+            while (i < len && (isalnum((int)(unsigned char)s[i]) || s[i] == '.' || s[i] == '-' || s[i] == '+' || s[i] == 'e' || s[i] == 'E')) {
+                out[i] = TK_NUMBER;
+                i++;
+            }
+            continue;
+        }
+        if (isalpha((int)c)) {
+            int start = i;
+            while (i < len && isalpha((int)(unsigned char)s[i])) i++;
+            int n = i - start;
+            if (kw_match("true false null", s + start, n)) {
+                for (int k = start; k < i; k++) out[k] = TK_CONST;
+            }
+            continue;
+        }
+        i++;
+    }
+    return 0;
+}
+
+static int syn_md_line(const char *s, int len, int state, unsigned char *out) {
+    int first = 0;
+    while (first < len && s[first] == ' ') first++;
+    int fence = first + 2 < len && s[first] == '`' && s[first + 1] == '`' && s[first + 2] == '`';
+    if (state == 1) {
+        if (fence) {
+            for (int k = 0; k < len; k++) out[k] = TK_PREPROC;
+            return 0;
+        }
+        for (int k = 0; k < len; k++) out[k] = TK_STRING;
+        return 1;
+    }
+    if (fence) {
+        for (int k = 0; k < len; k++) out[k] = TK_PREPROC;
+        return 1;
+    }
+    if (first < len && s[first] == '#') {
+        for (int k = 0; k < len; k++) out[k] = TK_HEADING;
+        return 0;
+    }
+    if (first < len && s[first] == '>') {
+        for (int k = 0; k < len; k++) out[k] = TK_COMMENT;
+        return 0;
+    }
+    if (first < len && (s[first] == '-' || s[first] == '*' || s[first] == '+') && first + 1 < len && s[first + 1] == ' ') {
+        out[first] = TK_PREPROC;
+    }
+    int i = 0;
+    while (i < len) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '`') {
+            int start = i;
+            i++;
+            while (i < len && s[i] != '`') i++;
+            int end = i < len ? i + 1 : len;
+            for (int k = start; k < end && k < len; k++) out[k] = TK_STRING;
+            i = end;
+            continue;
+        }
+        if (c == '*' && i + 1 < len && s[i + 1] == '*') {
+            int start = i;
+            i += 2;
+            while (i + 1 < len && !(s[i] == '*' && s[i + 1] == '*')) i++;
+            int end = i + 1 < len ? i + 2 : len;
+            for (int k = start; k < end && k < len; k++) out[k] = TK_HEADING;
+            i = end;
+            continue;
+        }
+        if (c == '[') {
+            int start = i;
+            i++;
+            while (i < len && s[i] != ']') i++;
+            if (i < len) i++;
+            if (i < len && s[i] == '(') {
+                i++;
+                while (i < len && s[i] != ')') i++;
+                if (i < len) i++;
+            }
+            for (int k = start; k < i; k++) out[k] = TK_FUNC;
+            continue;
+        }
+        i++;
+    }
+    return 0;
+}
+
+static const char *SH_KEYWORDS =
+    "if then else elif fi for do done while until case esac in function select time return local export read echo printf exit set unset shift source alias";
+static const char *SH_TYPES = "cd ls cat grep sed awk find test true false";
+
+static int syn_sh_line(const char *s, int len, int state, unsigned char *out) {
+    (void)state;
+    int i = 0;
+    while (i < len) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '#') {
+            for (int k = i; k < len; k++) out[k] = TK_COMMENT;
+            break;
+        }
+        if (c == '"' || c == '\'') {
+            char q = (char)c;
+            out[i] = TK_STRING;
+            i++;
+            while (i < len) {
+                out[i] = TK_STRING;
+                if (q == '"' && s[i] == '\\' && i + 1 < len) {
+                    out[i + 1] = TK_STRING;
+                    i += 2;
+                    continue;
+                }
+                if (s[i] == q) {
+                    i++;
+                    break;
+                }
+                i++;
+            }
+            continue;
+        }
+        if (c == '$') {
+            int start = i;
+            i++;
+            if (i < len && s[i] == '{') {
+                while (i < len && s[i] != '}') i++;
+                if (i < len) i++;
+            } else {
+                while (i < len && (isalnum((int)(unsigned char)s[i]) || s[i] == '_' || s[i] == '?' || s[i] == '@' || s[i] == '#')) i++;
+            }
+            for (int k = start; k < i; k++) out[k] = TK_CONST;
+            continue;
+        }
+        if (isdigit((int)c)) {
+            while (i < len && (isalnum((int)(unsigned char)s[i]) || s[i] == '.')) {
+                out[i] = TK_NUMBER;
+                i++;
+            }
+            continue;
+        }
+        if (isalpha((int)c) || c == '_') {
+            int start = i;
+            while (i < len && (isalnum((int)(unsigned char)s[i]) || s[i] == '_')) i++;
+            int n = i - start;
+            int tk = TK_NONE;
+            if (kw_match(SH_KEYWORDS, s + start, n)) tk = TK_KEYWORD;
+            else if (kw_match(SH_TYPES, s + start, n)) tk = TK_FUNC;
+            for (int k = start; k < i; k++) out[k] = (unsigned char)tk;
+            continue;
+        }
+        i++;
+    }
+    return 0;
+}
+
+/* Classify one line; writes len token classes into out and returns next state. */
+static int syn_line(int syn, int state, const char *s, int len, unsigned char *out) {
+    for (int k = 0; k < len; k++) out[k] = TK_NONE;
+    switch (syn) {
+        case SYN_C: return syn_c_line(s, len, state, out);
+        case SYN_PYTHON: return syn_py_line(s, len, state, out);
+        case SYN_JS: return syn_js_line(s, len, state, out);
+        case SYN_JSON: return syn_json_line(s, len, state, out);
+        case SYN_MD: return syn_md_line(s, len, state, out);
+        case SYN_SH: return syn_sh_line(s, len, state, out);
+        default: return 0;
+    }
+}
+
+/*
+ * Return the syntax state entering line y, computing and caching states for
+ * intermediate lines as needed. States are invalidated by buf_touch().
+ */
+static int buf_syn_state(Buffer *b, int y) {
+    if (y < 0) return 0;
+    if (y >= b->nlines) y = b->nlines - 1;
+    if (b->syn_cap < b->nlines) {
+        int ncap = b->nlines + 32;
+        CPLUS_NULLABLE unsigned char *ns = (CPLUS_NULLABLE unsigned char *)malloc((size_t)ncap);
+        if (ns == NULL) return 0;
+        if (b->syn_state != NULL) {
+            int keep = b->syn_cap < b->syn_valid ? b->syn_cap : b->syn_valid;
+            memcpy(ns, b->syn_state, (size_t)keep);
+            free(b->syn_state);
+        }
+        b->syn_state = ns;
+        b->syn_cap = ncap;
+    }
+    if (b->syn_state == NULL) return 0;
+    if (b->syn_valid < 1) {
+        b->syn_state[0] = 0;
+        b->syn_valid = 1;
+    }
+    if (y < b->syn_valid) return b->syn_state[y];
+    int maxlen = 1;
+    for (int i = b->syn_valid - 1; i < y; i++) {
+        if (i >= 0 && i < b->nlines && b->lines[i].len > maxlen) maxlen = b->lines[i].len;
+    }
+    CPLUS_NULLABLE unsigned char *tok = (CPLUS_NULLABLE unsigned char *)malloc((size_t)maxlen + 1);
+    if (tok == NULL) return 0;
+    for (int i = b->syn_valid - 1; i < y; i++) {
+        int ns = syn_line(b->syntax, b->syn_state[i], line_str(&b->lines[i]), b->lines[i].len, tok);
+        b->syn_state[i + 1] = (unsigned char)ns;
+    }
+    b->syn_valid = y + 1;
+    free(tok);
+    return b->syn_state[y];
+}
+
+#endif

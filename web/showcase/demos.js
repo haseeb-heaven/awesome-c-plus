@@ -73,6 +73,18 @@ window.CPLUS_DEMOS = [
     "wasm": "cpip"
   },
   {
+    "id": "cvi",
+    "name": "cvi",
+    "category": "CLI & devtools",
+    "summary": "Vim-inspired modal terminal editor: normal/insert/visual/command modes, motions, operators + text objects, registers, marks, undo/redo, search/substitute, macros, buffers, splits and syntax highlighting.",
+    "source": "apps/cvi",
+    "sourceUrl": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/apps/cvi/README.md",
+    "run": "cd apps/cvi && ./build.sh && ./bin/cvi apps/cvi/samples/tour.cp",
+    "mode": "local",
+    "screenshot": "shots/main.png",
+    "reason": "Interactive terminal editor; runs natively on ANSI terminals."
+  },
+  {
     "id": "uq",
     "name": "uq",
     "category": "CLI & devtools",

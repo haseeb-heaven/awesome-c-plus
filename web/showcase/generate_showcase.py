@@ -140,6 +140,16 @@ PROJECTS = [
         "run": "cd apps/catatui && ./run.sh",
     },
     {
+        "id": "cvi",
+        "name": "cvi",
+        "category": "CLI & devtools",
+        "summary": "Vim-inspired modal terminal editor: normal/insert/visual/command modes, motions, operators + text objects, registers, marks, undo/redo, search/substitute, macros, buffers, splits and syntax highlighting.",
+        "dir": "apps/cvi",
+        "screenshot": "docs/screenshots/cvi/main.png",
+        "reason": "Interactive terminal editor; runs natively on ANSI terminals.",
+        "run": "cd apps/cvi && ./build.sh && ./bin/cvi apps/cvi/samples/tour.cp",
+    },
+    {
         "id": "cpython",
         "name": "cpython",
         "category": "Compilers & infra",
