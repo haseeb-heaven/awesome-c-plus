@@ -2,7 +2,7 @@
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 ![C+](https://img.shields.io/badge/C%2B-v0.3.3--alpha-6e40c9.svg)
-![Projects: 46](https://img.shields.io/badge/projects-46-brightgreen.svg)
+![Projects: 58](https://img.shields.io/badge/projects-58-brightgreen.svg)
 ![Release: v1.0.0](https://img.shields.io/badge/release-v1.0.0-blue.svg)
 ![Platform: macOS | Linux | Windows](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey.svg)
 
@@ -69,7 +69,7 @@ xattr -d com.apple.quarantine uq-macos-arm64 2>/dev/null || true
 
 The CLI tools and demos are self-contained and link only the system library
 (`/usr/lib/libSystem.B.dylib`). The windowed desktop apps (`cwriter`, `cedit`, `smoo`, `cbrowser`,
-`macos-launcher`, `theos-reader`, `sewing-pattern`, `tic-tac-toe`, `caudacity`) and games
+`macos-launcher`, `theos-reader`, `sewing-pattern`, `tic-tac-toe`, `caudacity`, `cblender`) and games
 (`last-drop`, `formula-cplus`, `snake`, `maze-3d`, `retro-maze-3d`, `pacman`,
 `doom-cplus`) use the system SDL3 shared library, so install it once with
 Homebrew before running them:
@@ -105,7 +105,7 @@ accept `--selftest` to run headless.
 
 ## Projects
 
-46 projects — 39 under `apps/` and 7 under `games/` — all ✅ shipped, each with a
+58 projects — 51 under `apps/` and 7 under `games/` — all ✅ shipped, each with a
 release build, tests and screenshots (the four newest games ship tests through the
 WASM smoke suite in `tests/wasm/`).
 
@@ -159,6 +159,7 @@ WASM smoke suite in `tests/wasm/`).
 | apps | **[cgit](apps/cgit/README.md)** | Git-compatible version control in Modern C+: SHA-1 objects, packfiles, v2 index, diff, 3-way merge, clone/push/pull | Repo operations vs the real `git` CLI | ✅ shipped |
 | apps | **[cstudio](apps/cstudio/README.md)** | Native SDL3 development studio (IDE): explorer, tabbed highlighted editor, outline, find/replace, pty terminal, build/test runner, compiler diagnostics, LLDB debugger, LSP client/server, themes | Startup, outline, highlight and LSP round-trip latency; search vs ripgrep | ✅ shipped |
 | apps | **[caudacity](apps/caudacity/README.md)** | Waveform audio editor + CLI converter (WAV/AIFF/MP3, DSP effects, SDL3 UI) | DSP throughput and codec speed vs Python/ffmpeg | ✅ shipped |
+| apps | **[cblender](apps/cblender/README.md)** | 3D modelling and rendering studio: mesh primitives, extrude / bevel / chamfer editing, transforms, materials, lights, camera, OBJ import/export, undo/redo, software viewport (shaded / wireframe) and BVH ray tracer to PNG | Raster viewport frame rate, ray-trace time, mesh edit latency | ✅ shipped |
 | games | **[doom-cplus](games/doom-cplus/README.md)** | Real DOOM Episode 1 shareware in Modern C+ (ported from R44VC0RP/bloom), SDL3 desktop + browser WASM (Play at `web/index.html?app=doom`) | Engine tics per second, binary size, RSS | ✅ shipped |
 | games | **[last-drop](games/last-drop/README.md)** | Port of rohit's Last Drop: slingshot, heartbeat ring, blood flood, 3 bosses | Frame rate / frame time at target resolution | ✅ shipped |
 | apps | **[tic-tac-toe](apps/tic-tac-toe/README.md)** | SDL3 + WASM tic-tac-toe: drawn board, animated X/O strokes, mouse + keyboard, Easy / Medium / Impossible (perfect minimax) AI and scoreboard | Render frame rate and perfect-play AI correctness | ✅ shipped |
@@ -334,6 +335,9 @@ One horizontal reel per group — each cell links to the project README. The row
 <td align="center" valign="top"><a href="apps/cssh/README.md"><img src="docs/screenshots/cssh/session.png" width="420" alt="cssh running selftest, verbose exec and sftp transfers"></a><br><b>cssh</b><br><sub>SSH-2 client and transport</sub></td>
 <td align="center" valign="top"><a href="apps/caudacity/README.md"><img src="docs/screenshots/caudacity/gui-editor.png" width="420" alt="caudacity waveform editor: a stereo waveform with a normalized selection band, transport and effect buttons"></a><br><b>caudacity</b><br><sub>waveform audio editor with a normalized selection</sub></td>
 <td align="center" valign="top"><a href="apps/caudacity/README.md"><img src="docs/screenshots/caudacity/cli-selftest.png" width="420" alt="caudacity CLI: info output, edit chain, 53/53 selftest and benchmark table"></a><br><b>caudacity</b><br><sub>CLI: info, edit chain, selftest, benchmark</sub></td>
+<td align="center" valign="top"><a href="apps/cblender/README.md"><img src="docs/screenshots/cblender/cblender-editor.png" width="420" alt="cblender SDL3 editor: studio scene with the Cube selected in the sidebar and a shaded software viewport"></a><br><b>cblender</b><br><sub>3D modelling and rendering studio</sub></td>
+<td align="center" valign="top"><a href="apps/cblender/README.md"><img src="docs/screenshots/cblender/cblender-edit-mode.png" width="420" alt="cblender edit mode: a picked face extruded and bevelled with vertex and edge overlay"></a><br><b>cblender</b><br><sub>edit mode: pick a face, extrude and bevel</sub></td>
+<td align="center" valign="top"><a href="apps/cblender/README.md"><img src="docs/screenshots/cblender/cblender-render-preview.png" width="420" alt="cblender showing a 960x720 ray-traced render with shadows inside the editor"></a><br><b>cblender</b><br><sub>BVH ray-traced still with shadows</sub></td>
 </tr>
 <tr>
 <td align="center" valign="top"><a href="apps/cwriter/README.md"><img src="docs/screenshots/cwriter/cwriter-window.png" width="420" alt="cwriter editing the C+ Writer Field Guide in its SDL3 window"></a><br><b>cwriter</b><br><sub>rich-text document editor</sub></td>
@@ -420,6 +424,7 @@ baseline details.
 | **celf** | `sections` on a 796 KB Linux ELF **9.43 ms** (84.4 MB/s, 2,576 KiB RSS); `symbols` 9.19 ms; `check` 11.72 ms; `write exec` 9.38 ms; `--selftest` 17.87 ms (33 checks) | Apple LLVM `objdump -h` 87.14 ms median, 3,408 KiB RSS on the same file (celf **0.11x the time**, lower RSS); binary 167,528 B vs 200,560 B | [results](benchmarks/celf/results.md) |
 | **cssh** | connect+auth+exec **100.92 ms** median; 8 MiB SFTP get **237.56 ms** (33.7 MiB/s); binary 194,232 B | OpenSSH `ssh` 139.08 ms (1.38x faster); `scp` 940.56 ms (3.96x faster); `ssh cat` 990.92 ms (3.90x faster) | [results](benchmarks/cssh/results.md) |
 | **caudacity** | 30 s stereo 44.1 kHz: **gain 1.13 ms** (26,643 xRT), normalize 5.62 ms, reverse 2.36 ms, WAV16 encode/decode 21.2/5.5 ms, peaking EQ 78.6 ms | Python loop +3 dB 2,586 ms (**2,288x slower**); ffmpeg end-to-end WAV→WAV +3 dB 282 ms (107 xRT) vs caudacity in-process 26.7 ms (1,124 xRT) | [results](benchmarks/caudacity/results.md) |
+| **cblender** | Software viewport **35 ms/frame (28 fps) at 960×640** (Phong per pixel, 1,070-triangle studio scene); BVH ray tracer **64× faster** than brute force (480×320 in 72 ms); extrude / bevel / chamfer **0.2–0.4 µs** | Pure-Python ray-triangle reference on the same scene is ≈ 2,300× slower than the C+ BVH tracer | [results](benchmarks/cblender/results.md) |
 | **doom-cplus** | **1219 tics/s** on E1M1 (0.82 ms/tic, 35× realtime at 35 Hz); 991–1957 tics/s across maps; binary 164.9 KiB | Peak RSS 23.2 MiB (proof run) / 32.8 MiB (SDL3 host) | [results](benchmarks/doom-cplus/results.md) |
 | **last-drop** | **89 fps** (11.18 ms) at 300 frames → 82 fps at 600 → **92 fps** (10.93 ms) at 1200, 960×600 software 3D renderer + blood flood mesh | — | [results](benchmarks/last-drop/results.md) |
 | **formula-cplus** | **80–134 fps** (12.5–7.5 ms/frame) for 20 cars + software 3D renderer across all 5 circuits; physics **0.03 ms/frame**; binary 441 KB, RSS 15.9 MB | — | [results](benchmarks/formula-cplus/results.md) |

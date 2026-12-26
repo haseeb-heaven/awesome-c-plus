@@ -1,0 +1,17 @@
+# golden render scene — deterministic ray-traced still (160x120, 1 sample)
+new plane 8
+color 0.25 0.27 0.3 0.05 8
+new cube 1.6
+color 0.85 0.25 0.15 0.45 64
+move -0.9 0.8 0
+rotate 0 30 0
+face 4
+bevel 0.22 0.12
+new sphere 0.9 24 12
+color 0.12 0.6 0.7 0.6 96
+move 0.7 0.9 0.6
+light dir -0.45 -1 -0.35 1 0.95 0.88 0.9
+light point 3.5 3 4 0.45 0.6 1 1.2
+camera 3.6 2.8 5.2 0 0.6 0.1 38
+save {OUT}/golden.json
+render {OUT}/golden.png 160 120 1

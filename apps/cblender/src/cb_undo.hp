@@ -1,0 +1,81 @@
+/* cb_undo.hp — undo / redo history as a ring of deep-cloned scene snapshots. */
+#ifndef CB_UNDO_HP
+#define CB_UNDO_HP
+
+#include <stdlib.h>
+#include <string.h>
+#include "cb_scene.hp"
+
+#define CB_UNDO_MAX 48
+
+typedef struct UndoStack {
+    Scene *snaps;
+    int n;
+    int cur;
+} UndoStack;
+
+static inline void undo_free(UndoStack *u) {
+    if (u->snaps != NULL) {
+        for (int i = 0; i < u->n; i++) scene_destroy(&u->snaps[i]);
+        free(u->snaps);
+    }
+    u->snaps = NULL;
+    u->n = 0;
+    u->cur = -1;
+}
+
+static inline int undo_init(UndoStack *u) {
+    u->snaps = (Scene *)calloc(CB_UNDO_MAX, sizeof(Scene));
+    if (u->snaps == NULL) return 0;
+    u->n = 0;
+    u->cur = -1;
+    return 1;
+}
+
+/* Reset the history so that snaps[0] is the given scene. */
+static inline int undo_reset(UndoStack *u, const Scene *live) {
+    for (int i = 0; i < u->n; i++) scene_destroy(&u->snaps[i]);
+    u->n = 0;
+    u->cur = -1;
+    if (!scene_clone(&u->snaps[0], live)) return 0;
+    u->n = 1;
+    u->cur = 0;
+    return 1;
+}
+
+/* Record the current (post-edit) scene as the newest state, dropping redo. */
+static inline int undo_push(UndoStack *u, const Scene *live) {
+    for (int i = u->cur + 1; i < u->n; i++) scene_destroy(&u->snaps[i]);
+    u->n = u->cur + 1;
+    if (u->n >= CB_UNDO_MAX) {
+        scene_destroy(&u->snaps[0]);
+        for (int i = 1; i < u->n; i++) u->snaps[i - 1] = u->snaps[i];
+        u->n--;
+        u->cur--;
+    }
+    if (!scene_clone(&u->snaps[u->n], live)) return 0;
+    u->n++;
+    u->cur = u->n - 1;
+    return 1;
+}
+
+static inline int undo_can_undo(const UndoStack *u) { return u->cur > 0; }
+static inline int undo_can_redo(const UndoStack *u) { return u->cur >= 0 && u->cur + 1 < u->n; }
+static inline int undo_depth(const UndoStack *u) { return u->cur + 1; }
+static inline int undo_redo_depth(const UndoStack *u) { return u->n - 1 - u->cur; }
+
+static inline int undo_undo(UndoStack *u, Scene *live) {
+    if (!undo_can_undo(u)) return 0;
+    u->cur--;
+    scene_destroy(live);
+    return scene_clone(live, &u->snaps[u->cur]);
+}
+
+static inline int undo_redo(UndoStack *u, Scene *live) {
+    if (!undo_can_redo(u)) return 0;
+    u->cur++;
+    scene_destroy(live);
+    return scene_clone(live, &u->snaps[u->cur]);
+}
+
+#endif

@@ -1,0 +1,550 @@
+/* cb_scene_io.hp — JSON scene persistence for cblender. */
+#ifndef CB_SCENE_IO_HP
+#define CB_SCENE_IO_HP
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "cb_scene.hp"
+#include "cb_json.hp"
+
+static inline void cbj_num(CbBuf *b, double v) {
+    char t[48];
+    snprintf(t, sizeof(t), "%.9g", v);
+    cbuf_add(b, t);
+}
+
+static inline void cbj_str(CbBuf *b, const char *s) {
+    cbuf_add(b, "\"");
+    for (const char *p = s; *p != '\0'; p++) {
+        char c = *p;
+        if (c == '"' || c == '\\') {
+            char e[3];
+            e[0] = '\\';
+            e[1] = c;
+            e[2] = '\0';
+            cbuf_add(b, e);
+        } else if (c == '\n') {
+            cbuf_add(b, "\\n");
+        } else if (c == '\t') {
+            cbuf_add(b, "\\t");
+        } else {
+            char e[2];
+            e[0] = c;
+            e[1] = '\0';
+            cbuf_add(b, e);
+        }
+    }
+    cbuf_add(b, "\"");
+}
+
+static inline void cbj_vec(CbBuf *b, Vec3 v) {
+    cbuf_add(b, "[");
+    cbj_num(b, (double)v.x);
+    cbuf_add(b, ", ");
+    cbj_num(b, (double)v.y);
+    cbuf_add(b, ", ");
+    cbj_num(b, (double)v.z);
+    cbuf_add(b, "]");
+}
+
+static inline void cbj_rgb(CbBuf *b, uint32_t c) {
+    char t[48];
+    snprintf(t, sizeof(t), "[%d, %d, %d]", (int)((c >> 16) & 255), (int)((c >> 8) & 255), (int)(c & 255));
+    cbuf_add(b, t);
+}
+
+/* Serialize the whole scene; returns a malloc'd string (caller frees) or NULL. */
+static inline char *scene_to_json(const Scene *s) {
+    CbBuf b;
+    cbuf_init(&b);
+    cbuf_add(&b, "{\n  \"name\": ");
+    cbj_str(&b, s->name);
+    cbuf_add(&b, ",\n  \"camera\": {\"pos\": ");
+    cbj_vec(&b, s->cam.pos);
+    cbuf_add(&b, ", \"target\": ");
+    cbj_vec(&b, s->cam.target);
+    cbuf_add(&b, ", \"up\": ");
+    cbj_vec(&b, s->cam.up);
+    cbuf_add(&b, ", \"fov\": ");
+    cbj_num(&b, (double)s->cam.fov_deg);
+    cbuf_add(&b, "},\n  \"ambient\": ");
+    cbj_num(&b, (double)s->ambient);
+    cbuf_add(&b, ",\n  \"background\": {\"top\": ");
+    cbj_rgb(&b, s->bg_top);
+    cbuf_add(&b, ", \"bottom\": ");
+    cbj_rgb(&b, s->bg_bottom);
+    cbuf_add(&b, "},\n  \"materials\": [\n");
+    for (int i = 0; i < s->nmats; i++) {
+        const Material *m = &s->mats[i];
+        cbuf_add(&b, "    {\"name\": ");
+        cbj_str(&b, m->name);
+        cbuf_add(&b, ", \"albedo\": [");
+        cbj_num(&b, (double)m->r);
+        cbuf_add(&b, ", ");
+        cbj_num(&b, (double)m->g);
+        cbuf_add(&b, ", ");
+        cbj_num(&b, (double)m->b);
+        cbuf_add(&b, "], \"specular\": ");
+        cbj_num(&b, (double)m->spec);
+        cbuf_add(&b, ", \"shininess\": ");
+        cbj_num(&b, (double)m->shin);
+        cbuf_add(&b, ", \"emission\": ");
+        cbj_num(&b, (double)m->emis);
+        cbuf_add(&b, i + 1 < s->nmats ? "},\n" : "}\n");
+    }
+    cbuf_add(&b, "  ],\n  \"lights\": [\n");
+    for (int i = 0; i < s->nlights; i++) {
+        const Light *l = &s->lights[i];
+        cbuf_add(&b, "    {\"type\": ");
+        cbj_str(&b, l->type == 0 ? "directional" : "point");
+        if (l->type == 0) {
+            cbuf_add(&b, ", \"dir\": ");
+            cbj_vec(&b, l->dir);
+        } else {
+            cbuf_add(&b, ", \"pos\": ");
+            cbj_vec(&b, l->pos);
+        }
+        cbuf_add(&b, ", \"color\": [");
+        cbj_num(&b, (double)l->r);
+        cbuf_add(&b, ", ");
+        cbj_num(&b, (double)l->g);
+        cbuf_add(&b, ", ");
+        cbj_num(&b, (double)l->b);
+        cbuf_add(&b, "], \"intensity\": ");
+        cbj_num(&b, (double)l->intensity);
+        cbuf_add(&b, i + 1 < s->nlights ? "},\n" : "}\n");
+    }
+    cbuf_add(&b, "  ],\n  \"objects\": [\n");
+    for (int i = 0; i < s->nobjs; i++) {
+        const Obj *o = &s->objs[i];
+        cbuf_add(&b, "    {\"name\": ");
+        cbj_str(&b, o->name);
+        cbuf_add(&b, ", \"material\": ");
+        cbj_str(&b, s->mats[o->mat].name);
+        cbuf_add(&b, ",\n     \"pos\": ");
+        cbj_vec(&b, o->pos);
+        cbuf_add(&b, ", \"rot\": ");
+        cbj_vec(&b, o->rot);
+        cbuf_add(&b, ", \"scale\": ");
+        cbj_vec(&b, o->scale);
+        cbuf_add(&b, ", \"smooth\": ");
+        cbuf_add(&b, o->mesh.smooth ? "true" : "false");
+        cbuf_add(&b, ", \"visible\": ");
+        cbuf_add(&b, o->visible ? "true" : "false");
+        cbuf_add(&b, ",\n     \"positions\": [");
+        for (int v = 0; v < o->mesh.nv; v++) {
+            if (v > 0) cbuf_add(&b, ", ");
+            cbj_num(&b, (double)o->mesh.pos[v].x);
+            cbuf_add(&b, ", ");
+            cbj_num(&b, (double)o->mesh.pos[v].y);
+            cbuf_add(&b, ", ");
+            cbj_num(&b, (double)o->mesh.pos[v].z);
+        }
+        cbuf_add(&b, "],\n     \"faces\": [");
+        for (int fi = 0; fi < o->mesh.nf; fi++) {
+            if (fi > 0) cbuf_add(&b, ", ");
+            cbuf_add(&b, "[");
+            int sides = mesh_face_sides(&o->mesh, fi);
+            for (int k = 0; k < sides; k++) {
+                char t[16];
+                snprintf(t, sizeof(t), "%s%d", k > 0 ? ", " : "", mesh_face_index(&o->mesh, fi, k));
+                cbuf_add(&b, t);
+            }
+            cbuf_add(&b, "]");
+        }
+        cbuf_add(&b, "]}");
+        cbuf_add(&b, i + 1 < s->nobjs ? ",\n" : "\n");
+    }
+    cbuf_add(&b, "  ]\n}\n");
+    return b.data;
+}
+
+static inline void cb_io_err(char *err, size_t errsz, const char *msg) {
+    if (err != NULL && errsz > 0) snprintf(err, errsz, "%s", msg);
+}
+
+/* Load a scene from JSON text. Returns 1 on success; on failure the scene is
+ * left empty and err holds a message. Validation is strict so that a
+ * hand-edited scene never produces out-of-range indices. */
+static inline int scene_load_json(Scene *s, const char *text, char *err, size_t errsz) {
+    if (err != NULL && errsz > 0) err[0] = '\0';
+    JVal *root = j_parse(text, err, errsz);
+    if (root == NULL) return 0;
+    int ok = 0;
+    Scene tmp;
+    scene_init(&tmp);
+    tmp.nmats = 0;
+    tmp.nlights = 0;
+    tmp.nobjs = 0;
+    do {
+        if (root->type != J_OBJ) {
+            cb_io_err(err, errsz, "scene root must be a JSON object");
+            break;
+        }
+        const JVal *name = j_get(root, "name");
+        if (name != NULL) {
+            if (name->type != J_STR) {
+                cb_io_err(err, errsz, "\"name\" must be a string");
+                break;
+            }
+            snprintf(tmp.name, sizeof(tmp.name), "%s", j_str(name, "untitled"));
+        }
+        const JVal *cam = j_get(root, "camera");
+        if (cam != NULL) {
+            if (cam->type != J_OBJ) {
+                cb_io_err(err, errsz, "\"camera\" must be an object");
+                break;
+            }
+            Vec3 p = tmp.cam.pos;
+            Vec3 t = tmp.cam.target;
+            Vec3 u = tmp.cam.up;
+            const JVal *jp = j_get(cam, "pos");
+            const JVal *jt = j_get(cam, "target");
+            const JVal *ju = j_get(cam, "up");
+            if (jp != NULL && !j_vec3(jp, &p)) {
+                cb_io_err(err, errsz, "camera.pos must be [x, y, z]");
+                break;
+            }
+            if (jt != NULL && !j_vec3(jt, &t)) {
+                cb_io_err(err, errsz, "camera.target must be [x, y, z]");
+                break;
+            }
+            if (ju != NULL && !j_vec3(ju, &u)) {
+                cb_io_err(err, errsz, "camera.up must be [x, y, z]");
+                break;
+            }
+            tmp.cam.pos = p;
+            tmp.cam.target = t;
+            tmp.cam.up = u;
+            const JVal *jf = j_get(cam, "fov");
+            if (jf != NULL) {
+                double fov = j_num(jf, 40.0);
+                if (fov < 5.0 || fov > 150.0) {
+                    cb_io_err(err, errsz, "camera.fov must be between 5 and 150");
+                    break;
+                }
+                tmp.cam.fov_deg = (float)fov;
+            }
+        }
+        const JVal *amb = j_get(root, "ambient");
+        if (amb != NULL) {
+            if (!j_is_num(amb)) {
+                cb_io_err(err, errsz, "\"ambient\" must be a number");
+                break;
+            }
+            tmp.ambient = (float)cb_clampf((float)amb->num, 0.0f, 2.0f);
+        }
+        const JVal *bg = j_get(root, "background");
+        if (bg != NULL && bg->type == J_OBJ) {
+            const JVal *jt = j_get(bg, "top");
+            const JVal *jb = j_get(bg, "bottom");
+            if (jt != NULL && jt->type == J_ARR && jt->n == 3) {
+                tmp.bg_top = cb_pack_rgb((int)j_num(jt->items[0], 40.0), (int)j_num(jt->items[1], 50.0), (int)j_num(jt->items[2], 80.0));
+            }
+            if (jb != NULL && jb->type == J_ARR && jb->n == 3) {
+                tmp.bg_bottom = cb_pack_rgb((int)j_num(jb->items[0], 12.0), (int)j_num(jb->items[1], 14.0), (int)j_num(jb->items[2], 22.0));
+            }
+        }
+        const JVal *mats = j_get(root, "materials");
+        if (mats != NULL) {
+            if (mats->type != J_ARR) {
+                cb_io_err(err, errsz, "\"materials\" must be an array");
+                break;
+            }
+            int bad = 0;
+            for (int i = 0; i < mats->n && !bad; i++) {
+                const JVal *m = mats->items[i];
+                if (m == NULL || m->type != J_OBJ) {
+                    cb_io_err(err, errsz, "each material must be an object");
+                    bad = 1;
+                    break;
+                }
+                char mbuf[64];
+                snprintf(mbuf, sizeof(mbuf), "material %d", i);
+                Vec3 alb = v3(0.75f, 0.75f, 0.78f);
+                const JVal *ja = j_get(m, "albedo");
+                if (ja != NULL && !j_vec3(ja, &alb)) {
+                    cb_io_err(err, errsz, "material albedo must be [r, g, b]");
+                    bad = 1;
+                    break;
+                }
+                const JVal *nm = j_get(m, "name");
+                if (nm != NULL && nm->type != J_STR) {
+                    cb_io_err(err, errsz, "material name must be a string");
+                    bad = 1;
+                    break;
+                }
+                int mi = scene_add_material(&tmp, nm != NULL ? j_str(nm, "mat") : mbuf, alb.x, alb.y, alb.z,
+                                            (float)j_num(j_get(m, "specular"), 0.3),
+                                            (float)j_num(j_get(m, "shininess"), 32.0),
+                                            (float)j_num(j_get(m, "emission"), 0.0));
+                if (mi < 0) {
+                    cb_io_err(err, errsz, "too many materials (max 32)");
+                    bad = 1;
+                    break;
+                }
+            }
+            if (bad) break;
+        }
+        const JVal *lights = j_get(root, "lights");
+        if (lights != NULL) {
+            if (lights->type != J_ARR) {
+                cb_io_err(err, errsz, "\"lights\" must be an array");
+                break;
+            }
+            int bad = 0;
+            for (int i = 0; i < lights->n && !bad; i++) {
+                const JVal *l = lights->items[i];
+                if (l == NULL || l->type != J_OBJ) {
+                    cb_io_err(err, errsz, "each light must be an object");
+                    bad = 1;
+                    break;
+                }
+                const char *type = j_str(j_get(l, "type"), "directional");
+                Vec3 col = v3(1.0f, 1.0f, 1.0f);
+                const JVal *jc = j_get(l, "color");
+                if (jc != NULL && !j_vec3(jc, &col)) {
+                    cb_io_err(err, errsz, "light color must be [r, g, b]");
+                    bad = 1;
+                    break;
+                }
+                float inten = (float)j_num(j_get(l, "intensity"), 1.0);
+                int rc = -1;
+                if (strcmp(type, "point") == 0) {
+                    Vec3 p = v3(0.0f, 3.0f, 0.0f);
+                    const JVal *jp = j_get(l, "pos");
+                    if (jp != NULL && !j_vec3(jp, &p)) {
+                        cb_io_err(err, errsz, "point light pos must be [x, y, z]");
+                        bad = 1;
+                        break;
+                    }
+                    rc = scene_add_light_point(&tmp, p, col.x, col.y, col.z, inten);
+                } else if (strcmp(type, "directional") == 0) {
+                    Vec3 dir = v3(0.0f, -1.0f, 0.0f);
+                    const JVal *jd = j_get(l, "dir");
+                    if (jd != NULL && !j_vec3(jd, &dir)) {
+                        cb_io_err(err, errsz, "directional light dir must be [x, y, z]");
+                        bad = 1;
+                        break;
+                    }
+                    rc = scene_add_light_dir(&tmp, dir, col.x, col.y, col.z, inten);
+                } else {
+                    cb_io_err(err, errsz, "light type must be \"directional\" or \"point\"");
+                    bad = 1;
+                    break;
+                }
+                if (rc < 0) {
+                    cb_io_err(err, errsz, "too many lights (max 16)");
+                    bad = 1;
+                    break;
+                }
+            }
+            if (bad) break;
+        }
+        const JVal *objs = j_get(root, "objects");
+        if (objs != NULL) {
+            if (objs->type != J_ARR) {
+                cb_io_err(err, errsz, "\"objects\" must be an array");
+                break;
+            }
+            int bad = 0;
+            for (int i = 0; i < objs->n && !bad; i++) {
+                const JVal *o = objs->items[i];
+                if (o == NULL || o->type != J_OBJ) {
+                    cb_io_err(err, errsz, "each object must be an object");
+                    bad = 1;
+                    break;
+                }
+                const JVal *pos = j_get(o, "positions");
+                const JVal *faces = j_get(o, "faces");
+                if (pos == NULL || pos->type != J_ARR || faces == NULL || faces->type != J_ARR) {
+                    cb_io_err(err, errsz, "object needs \"positions\" and \"faces\" arrays");
+                    bad = 1;
+                    break;
+                }
+                if (pos->n % 3 != 0 || pos->n == 0) {
+                    cb_io_err(err, errsz, "object positions must hold a non-empty multiple of 3 numbers");
+                    bad = 1;
+                    break;
+                }
+                Mesh mesh;
+                mesh_init(&mesh);
+                int nverts = pos->n / 3;
+                for (int v = 0; v < nverts && !bad; v++) {
+                    const JVal *a = pos->items[v * 3];
+                    const JVal *b = pos->items[v * 3 + 1];
+                    const JVal *c = pos->items[v * 3 + 2];
+                    if (!j_is_num(a) || !j_is_num(b) || !j_is_num(c)) {
+                        cb_io_err(err, errsz, "object positions must be numbers");
+                        bad = 1;
+                        break;
+                    }
+                    mesh_add_vertex(&mesh, v3((float)a->num, (float)b->num, (float)c->num));
+                }
+                for (int fi = 0; fi < faces->n && !bad; fi++) {
+                    const JVal *f = faces->items[fi];
+                    if (f == NULL || f->type != J_ARR || f->n < 3 || f->n > CB_MAX_FACE_SIDES) {
+                        cb_io_err(err, errsz, "each face must be an array of 3..16 vertex indices");
+                        bad = 1;
+                        break;
+                    }
+                    int idx[CB_MAX_FACE_SIDES];
+                    for (int k = 0; k < f->n; k++) {
+                        const JVal *iv = f->items[k];
+                        if (!j_is_num(iv) || iv->num < 0.0 || iv->num >= (double)nverts || iv->num != (double)(int)iv->num) {
+                            cb_io_err(err, errsz, "face vertex index out of range");
+                            bad = 1;
+                            break;
+                        }
+                        idx[k] = (int)iv->num;
+                    }
+                    if (bad) break;
+                    if (mesh_add_face(&mesh, idx, f->n) < 0) {
+                        cb_io_err(err, errsz, "face rejected");
+                        bad = 1;
+                        break;
+                    }
+                }
+                if (bad) {
+                    mesh_free(&mesh);
+                    break;
+                }
+                const JVal *jnm = j_get(o, "name");
+                char nm[CB_NAME_LEN];
+                if (jnm != NULL && jnm->type == J_STR) snprintf(nm, sizeof(nm), "%s", j_str(jnm, "Object"));
+                else snprintf(nm, sizeof(nm), "Object");
+                const JVal *jsm = j_get(o, "smooth");
+                mesh.smooth = j_bool(jsm, 0);
+                int idx = scene_add_object(&tmp, nm, &mesh);
+                if (idx < 0) {
+                    mesh_free(&mesh);
+                    cb_io_err(err, errsz, "too many objects (max 32)");
+                    bad = 1;
+                    break;
+                }
+                Obj *dst = &tmp.objs[idx];
+                Vec3 vpos = v3(0.0f, 0.0f, 0.0f);
+                Vec3 vrot = v3(0.0f, 0.0f, 0.0f);
+                Vec3 vscl = v3(1.0f, 1.0f, 1.0f);
+                const JVal *jv;
+                jv = j_get(o, "pos");
+                if (jv != NULL && !j_vec3(jv, &vpos)) {
+                    cb_io_err(err, errsz, "object pos must be [x, y, z]");
+                    bad = 1;
+                    break;
+                }
+                jv = j_get(o, "rot");
+                if (jv != NULL && !j_vec3(jv, &vrot)) {
+                    cb_io_err(err, errsz, "object rot must be [x, y, z]");
+                    bad = 1;
+                    break;
+                }
+                jv = j_get(o, "scale");
+                if (jv != NULL && !j_vec3(jv, &vscl)) {
+                    cb_io_err(err, errsz, "object scale must be [x, y, z]");
+                    bad = 1;
+                    break;
+                }
+                dst->pos = vpos;
+                dst->rot = vrot;
+                dst->scale = vscl;
+                dst->visible = j_bool(j_get(o, "visible"), 1);
+                const JVal *jmat = j_get(o, "material");
+                if (jmat != NULL) {
+                    if (jmat->type == J_STR) {
+                        int mi = scene_find_material(&tmp, j_str(jmat, ""));
+                        if (mi < 0) {
+                            cb_io_err(err, errsz, "object references an unknown material");
+                            bad = 1;
+                            break;
+                        }
+                        dst->mat = mi;
+                    } else if (jmat->type == J_NUM) {
+                        int mi = (int)jmat->num;
+                        if (mi < 0 || mi >= tmp.nmats) {
+                            cb_io_err(err, errsz, "object material index out of range");
+                            bad = 1;
+                            break;
+                        }
+                        dst->mat = mi;
+                    } else {
+                        cb_io_err(err, errsz, "object material must be a name or index");
+                        bad = 1;
+                        break;
+                    }
+                } else {
+                    dst->mat = 0;
+                }
+            }
+            if (bad) break;
+        }
+        if (tmp.nmats == 0) scene_add_material(&tmp, "default", 0.75f, 0.75f, 0.78f, 0.3f, 32.0f, 0.0f);
+        ok = 1;
+    } while (0);
+    j_free(root);
+    if (ok) {
+        *s = tmp;
+        return 1;
+    }
+    scene_destroy(&tmp);
+    return 0;
+}
+
+static inline char *cb_read_file(const char *path, CPLUS_NULLABLE size_t *len_out) {
+    FILE *fp = fopen(path, "rb");
+    if (fp == NULL) return NULL;
+    char *buf = NULL;
+    long size = -1;
+    if (fseek(fp, 0, SEEK_END) == 0) {
+        size = ftell(fp);
+        if (size >= 0 && size <= 64L * 1024L * 1024L) {
+            rewind(fp);
+            buf = (char *)malloc((size_t)size + 1);
+            if (buf != NULL) {
+                size_t got = fread(buf, 1, (size_t)size, fp);
+                buf[got] = '\0';
+                if (len_out != NULL) *len_out = got;
+            }
+        }
+    }
+    fclose(fp);
+    return buf;
+}
+
+/* Write a NUL-terminated text file; returns bytes written or -1 on error. */
+static inline long cb_write_text_file(const char *path, const char *text) {
+    if (path == NULL || text == NULL) return -1;
+    size_t len = strlen(text);
+    FILE *fp = fopen(path, "wb");
+    if (fp == NULL) return -1;
+    size_t n = fwrite(text, 1, len, fp);
+    int cr = fclose(fp);
+    if (n != len || cr != 0) return -1;
+    return (long)n;
+}
+
+/* Export the scene (or one object) to an OBJ file; 1 on success. */
+static inline int cb_write_obj_file(const Scene *s, const char *path, int only, int *faces_out) {
+    if (path == NULL) return 0;
+    FILE *fp = fopen(path, "wb");
+    if (fp == NULL) return 0;
+    int n = scene_export_obj(s, fp, only);
+    int cr = fclose(fp);
+    if (n < 0 || cr != 0) return 0;
+    if (faces_out != NULL) *faces_out = n;
+    return 1;
+}
+
+static inline int scene_load_file(Scene *s, const char *path, char *err, size_t errsz) {
+    char *text = cb_read_file(path, NULL);
+    if (text == NULL) {
+        if (err != NULL && errsz > 0) snprintf(err, errsz, "cannot read %s", path);
+        return 0;
+    }
+    int ok = scene_load_json(s, text, err, errsz);
+    free(text);
+    return ok;
+}
+
+#endif
