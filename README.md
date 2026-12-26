@@ -126,7 +126,7 @@ WASM smoke suite in `tests/wasm/`).
 | apps | **[mu](apps/mu/README.md)** | Thin LLM HTTP/SSE streaming CLI chat client | Time-to-first-token and RSS while streaming | ✅ shipped |
 | apps | **[macos-computer-use](apps/macos-computer-use/README.md)** | macOS Accessibility / CoreGraphics automation CLI | Per-action latency for AX queries, clicks and screenshots | ✅ shipped |
 | apps | **[cplus-anything](apps/cplus-anything/README.md)** | LLM porting skill: scripts + `SKILL.md` for translating code to idiomatic C+ | Port time and validation pass-rate on sample programs | ✅ shipped |
-| apps | **[smoo](apps/smoo/README.md)** | Minimal native text editor with a piece-table buffer | Edit latency on a 100 MB file through the piece table | ✅ shipped |
+| apps | **[smoo](apps/smoo/README.md)** | Native text editor: tabs, workspace tree, find/replace, syntax highlighting, command palette, piece-table buffer | Keystroke latency and find time on a 5 MB file | ✅ shipped |
 | apps | **[red-browser](apps/red-browser/README.md)** | Native AppKit + WebKit browser | Tiny idle RAM and CPU footprint | ✅ shipped |
 | apps | **[macos-launcher](apps/macos-launcher/README.md)** | Fuzzy hotkey app launcher | Fuzzy match latency and time-to-launch | ✅ shipped |
 | apps | **[theos-reader](apps/theos-reader/README.md)** | Fast memory-mapped reading app for Theos Study Bible | Sustained 120 fps scroll, mmap startup time | ✅ shipped |
@@ -239,7 +239,7 @@ One horizontal reel per group — each cell links to the project README. The row
 
 <table>
 <tr>
-<td align="center" valign="top"><a href="apps/smoo/README.md"><img src="docs/screenshots/smoo/smoo-editor.png" width="420" alt="smoo native macOS text editor window editing a sample file"></a><br><b>smoo</b><br><sub>minimal native text editor</sub></td>
+<td align="center" valign="top"><a href="apps/smoo/README.md"><img src="docs/screenshots/smoo/smoo-editor.png" width="420" alt="smoo native macOS text editor with a workspace file tree, tabs and C+ syntax highlighting"></a><br><b>smoo</b><br><sub>native text editor: tabs, file tree, highlighting, find/replace</sub></td>
 <td align="center" valign="top"><a href="apps/red-browser/README.md"><img src="docs/screenshots/red-browser/red-browser-start.png" width="420" alt="red-browser native AppKit browser showing its start page"></a><br><b>red-browser</b><br><sub>tiny native browser</sub></td>
 <td align="center" valign="top"><a href="apps/red-browser/README.md"><img src="docs/screenshots/red-browser/red-browser-local.png" width="420" alt="a local page rendered by WebKit"></a><br><b>red-browser</b><br><sub>a local page rendered by WebKit</sub></td>
 <td align="center" valign="top"><a href="apps/macos-launcher/README.md"><img src="docs/screenshots/macos-launcher/macos-launcher-query.png" width="420" alt="macos-launcher AppKit panel with the fuzzy query chr showing matching applications"></a><br><b>macos-launcher</b><br><sub>Spotlight-style fuzzy hotkey launcher</sub></td>
@@ -290,7 +290,7 @@ baseline details.
 | **mu** | Cold start **2.95 ms**, full `--mock` run 3.07 ms, peak RSS 2,080,768 KB (measured) | Python baseline cold start 17.79 ms (**6.0x faster**), RSS 12,912 KB | [results](benchmarks/mu/results.md) |
 | **macos-computer-use** | Cold start **4.26 ms**; `windows --json` 64.29 ms; full-display screenshot **475 ms** (10.9 MB PNG); types 386 chars/s | `python3 -c pass` 30.59 ms; `screencapture -x` 428 ms | [results](benchmarks/macos-computer-use/results.md) |
 | **cplus-anything** | 120 files / 2,520 lines scanned in **31 ms** (82,187 lines/s, 3,914 files/s); cold start 2.78 ms; binary 292.4 KiB | Python regex checker 269,880 lines/s (faster); `difftest` 16 cases in 78 ms (prebuilt) | [results](benchmarks/cplus-anything/results.md) |
-| **smoo** | `--selftest` (150 KB insert + byte-exact round-trip) **17.07 ms**; GUI cold start **769.6 ms**; idle RSS 93,664 KB | Binary 118,088 B; idle CPU 3.6 % | [results](benchmarks/smoo/results.md) |
+| **smoo** | 5 MB / 87k-line file: open **8.9 ms**, insert **0.31 µs** per keystroke, find (12,858 matches) **28.1 ms**, RSS **22.9 MB**; `--selftest` 95 checks **12.6 ms**; GUI launch (5 MB) 1.21 s | Binary 204 KiB; 500 KB file: open 0.6 ms, RSS 10.6 MB | [results](benchmarks/smoo/results.md) |
 | **red-browser** | Native AppKit + WKWebView; `--selftest` **27.5 ms**; GUI cold start **794.1 ms**; idle CPU **0.0 %**; idle RSS 85,520 KB | Binary 151,832 B; WebKit renders in its own content process | [results](benchmarks/red-browser/results.md) |
 | **macos-launcher** | In-process fuzzy query **10.207 µs**; cold CLI query **7.02 ms** median over 127 apps; GUI cold start 242.2 ms; idle RSS 78,624 KB | CLI time is dominated by process start | [results](benchmarks/macos-launcher/results.md) |
 | **theos-reader** | 42-row frame layout **1.981 µs** (21.2M rows/s); `--stats` 9.57 ms; GUI cold start **239.9 ms**; idle RSS 86,080 KB | Binary 123,024 B; idle CPU 4.4 % | [results](benchmarks/theos-reader/results.md) |
