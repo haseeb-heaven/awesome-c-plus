@@ -12,7 +12,7 @@ and `<<EOF>>` rules, and compiles in the C+ compiler's default safe mode — no 
 ## Why C+
 
 The whole generator is a single C+ program (`.cp` + `.hp` modules) built with `c+`
-0.3.3-alpha: checked allocators, `class` buffers with `drop()` destructors, and every array
+0.4.0-alpha: checked allocators, `class` buffers with `drop()` destructors, and every array
 access in bounds-checked safe mode. The output it generates is also C+: the same compiler
 that builds cflex builds the lexers it produces.
 

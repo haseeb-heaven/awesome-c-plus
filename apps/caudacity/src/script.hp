@@ -201,7 +201,7 @@ int script_exec_argv(Session *s, int argc, char **argv, char *err, size_t err_le
             return 0;
         }
         {
-            size_t a, b;
+            size_t a = 0, b = 0;
             if (!script_parse_time(argv[1], s->a.rate, &a, err, err_len))
                 return 0;
             if (!script_parse_time(argv[2], s->a.rate, &b, err, err_len))
@@ -221,7 +221,7 @@ int script_exec_argv(Session *s, int argc, char **argv, char *err, size_t err_le
         }
     }
     if (strcmp(op, "trim") == 0) {
-        size_t a, b;
+        size_t a = 0, b = 0;
         if (argc != 3) {
             script_err(err, err_len, "usage: trim START END");
             return 0;
@@ -240,7 +240,7 @@ int script_exec_argv(Session *s, int argc, char **argv, char *err, size_t err_le
         return 1;
     }
     if (strcmp(op, "cut") == 0) {
-        size_t start, end, a, b;
+        size_t start = 0, end = 0, a = 0, b = 0;
         int have = (argc == 3);
         if (argc != 1 && argc != 3) {
             script_err(err, err_len, "usage: cut [START END]");
@@ -260,7 +260,7 @@ int script_exec_argv(Session *s, int argc, char **argv, char *err, size_t err_le
         return 1;
     }
     if (strcmp(op, "copy") == 0) {
-        size_t start, end, a, b;
+        size_t start = 0, end = 0, a = 0, b = 0;
         int have = (argc == 3);
         if (argc != 1 && argc != 3) {
             script_err(err, err_len, "usage: copy [START END]");
@@ -284,7 +284,7 @@ int script_exec_argv(Session *s, int argc, char **argv, char *err, size_t err_le
         return 1;
     }
     if (strcmp(op, "paste") == 0) {
-        size_t at;
+        size_t at = 0;
         if (!s->has_clip) {
             script_err(err, err_len, "clipboard is empty: copy or cut first");
             return 0;
@@ -310,7 +310,7 @@ int script_exec_argv(Session *s, int argc, char **argv, char *err, size_t err_le
         return 1;
     }
     if (strcmp(op, "silence") == 0) {
-        size_t start, end, a = 0, b = 0;
+        size_t start = 0, end = 0, a = 0, b = 0;
         int have = (argc == 3);
         if (argc != 1 && argc != 3) {
             script_err(err, err_len, "usage: silence [START END]");
@@ -330,7 +330,7 @@ int script_exec_argv(Session *s, int argc, char **argv, char *err, size_t err_le
         return 1;
     }
     if (strcmp(op, "fade") == 0) {
-        size_t start, end, dur, a = 0, b = 0;
+        size_t start = 0, end = 0, dur = 0, a = 0, b = 0;
         int fade_in, have;
         if (argc != 3 && argc != 5) {
             script_err(err, err_len, "usage: fade in|out DURATION [START END]");
@@ -365,7 +365,7 @@ int script_exec_argv(Session *s, int argc, char **argv, char *err, size_t err_le
         return 1;
     }
     if (strcmp(op, "normalize") == 0) {
-        size_t start, end;
+        size_t start = 0, end = 0;
         double peak = -1.0;
         if (argc > 2) {
             script_err(err, err_len, "usage: normalize [PEAK_DB]");
@@ -391,7 +391,7 @@ int script_exec_argv(Session *s, int argc, char **argv, char *err, size_t err_le
         return 1;
     }
     if (strcmp(op, "amplify") == 0 || strcmp(op, "gain") == 0) {
-        size_t start, end;
+        size_t start = 0, end = 0;
         double db;
         if (argc != 2) {
             script_err(err, err_len, "usage: amplify DB");
@@ -413,7 +413,7 @@ int script_exec_argv(Session *s, int argc, char **argv, char *err, size_t err_le
         return 1;
     }
     if (strcmp(op, "reverse") == 0) {
-        size_t start, end, a = 0, b = 0;
+        size_t start = 0, end = 0, a = 0, b = 0;
         int have = (argc == 3);
         if (argc != 1 && argc != 3) {
             script_err(err, err_len, "usage: reverse [START END]");
@@ -433,7 +433,7 @@ int script_exec_argv(Session *s, int argc, char **argv, char *err, size_t err_le
         return 1;
     }
     if (strcmp(op, "eq") == 0) {
-        size_t start, end;
+        size_t start = 0, end = 0;
         int band;
         double freq, gain, qval = 1.0;
         if (argc != 4 && argc != 5) {
@@ -473,7 +473,7 @@ int script_exec_argv(Session *s, int argc, char **argv, char *err, size_t err_le
         return 1;
     }
     if (strcmp(op, "lowpass") == 0 || strcmp(op, "highpass") == 0) {
-        size_t start, end;
+        size_t start = 0, end = 0;
         double freq, qval = 0.7071067811865476;
         int hp = (op[0] == 'h');
         if (argc != 2 && argc != 3) {
@@ -498,7 +498,7 @@ int script_exec_argv(Session *s, int argc, char **argv, char *err, size_t err_le
         return 1;
     }
     if (strcmp(op, "channels") == 0) {
-        int ch;
+        int ch = 0;
         if (argc != 2) {
             script_err(err, err_len, "usage: channels N");
             return 0;
@@ -517,7 +517,7 @@ int script_exec_argv(Session *s, int argc, char **argv, char *err, size_t err_le
         return 1;
     }
     if (strcmp(op, "format") == 0) {
-        int fmt;
+        int fmt = 0;
         if (argc != 2 || !format_parse(argv[1], &fmt)) {
             script_err(err, err_len, "usage: format wav16|wav24|wav32|wav32f|aiff16|aiff24");
             return 0;
@@ -569,7 +569,7 @@ int script_exec_argv(Session *s, int argc, char **argv, char *err, size_t err_le
         return 1;
     }
     if (strcmp(op, "cursor") == 0) {
-        size_t at;
+        size_t at = 0;
         if (argc != 2 || !script_parse_time(argv[1], s->a.rate, &at, err, err_len))
             return 0;
         if (at > s->a.frames) {
@@ -580,7 +580,7 @@ int script_exec_argv(Session *s, int argc, char **argv, char *err, size_t err_le
         return 1;
     }
     if (strcmp(op, "info") == 0) {
-        size_t start, end;
+        size_t start = 0, end = 0;
         session_selection_or_all(s, &start, &end);
         printf("channels=%d rate=%d frames=%zu duration=%.3f peak_db=%.2f rms_db=%.2f format=%s\n",
                s->a.channels, s->a.rate, s->a.frames,

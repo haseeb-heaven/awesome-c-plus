@@ -11,7 +11,7 @@ yacc `yylex()` / `yyparse()` / `yylval` calling convention, so a lexer generated
 
 ## Why C+
 
-cbison is a single C+ program built with `c+` 0.3.3-alpha; its generated parsers are C+
+cbison is a single C+ program built with `c+` 0.4.0-alpha; its generated parsers are C+
 too and compile in the compiler's default safe mode (no `--legacy-c`). Together with cflex
 it is a complete, self-hosted parser toolchain written in the language it serves.
 

@@ -220,7 +220,7 @@ Address-bar rules (`cb_normalize_url` in `src/main.cp`):
 macOS only (AppKit + WebKit):
 
 ```sh
-export PATH="$HOME/.capy/work/cplus-sdk/bin:$PATH"
+export PATH="$HOME/.capy/work/cplus-sdk-0.4.0/bin:$PATH"
 ./build.sh          # -> bin/cbrowser and dist/cbrowser-macos-arm64
 ```
 

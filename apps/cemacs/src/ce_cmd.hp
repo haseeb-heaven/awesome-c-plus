@@ -129,7 +129,7 @@ static bool key_parse_chord(const char *tok, Key *k) {
         }
     }
     if (s[0] == 0) return false;
-    uint32_t cp;
+    uint32_t cp = 0;
     int n = utf8_decode(s, strlen(s), &cp);
     if (s[n] != 0) return false; /* more than one literal character */
     if (k->mods & KEY_CTRL) {
@@ -314,7 +314,7 @@ static bool can_edit(Editor *ed) {
 
 static int utf8_step_fwd(const Buffer *b, int pos) {
     if ((size_t)pos >= b->len) return pos;
-    uint32_t cp;
+    uint32_t cp = 0;
     int n = utf8_decode(b->text + pos, b->len - (size_t)pos, &cp);
     return pos + n;
 }
@@ -1409,10 +1409,12 @@ static void cmd_dispatch(Editor *ed, int id) {
         WinNode *r = ed->root;
         if (!r->leaf) {
             ed->active->win = NULL; /* keep the active window; only the tree nodes go */
-            win_free_node(r->a);
-            win_free_node(r->b);
+            WinNode *ra = r->a;
+            WinNode *rb = r->b;
             r->a = NULL;
             r->b = NULL;
+            win_free_kid(ra);
+            win_free_kid(rb);
         }
         r->leaf = true;
         r->a = NULL;
@@ -2102,17 +2104,17 @@ static void mini_accept(Editor *ed) {
         Window *w = cur_win(ed);
         if (!b || !w || val[0] == 0) break;
         if (!can_edit(ed)) break;
-        char *data = NULL;
+        char *insdata = NULL;
         size_t len = 0;
         char expanded[2048];
         path_expand(val, expanded, sizeof expanded);
-        if (file_read_all(expanded, &data, &len, NULL) != 0) {
+        if (file_read_all(expanded, &insdata, &len, NULL) != 0) {
             ed_error(ed, "Cannot read %s", val);
             break;
         }
-        edit_insert(ed, b, w->point, data, len);
+        edit_insert(ed, b, w->point, insdata, len);
         w->point += (int)len;
-        free(data);
+        free(insdata);
         ed_message(ed, "Inserted %s", val);
         break;
     }

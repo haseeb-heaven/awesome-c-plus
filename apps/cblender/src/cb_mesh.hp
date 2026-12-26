@@ -568,7 +568,7 @@ static inline int cb_in_list(const int *list, int n, int value) {
 static inline int mesh_selection_verts(const Mesh *m, const int *faces, int nf, int *out, int cap) {
     int n = 0;
     for (int k = 0; k < nf; k++) {
-        int fi = faces[k];
+        int fi = *(faces + k);
         if (fi < 0 || fi >= m->nf) return -1;
         Face f = m->faces[fi];
         for (int i = 0; i < f.n; i++) {
@@ -617,11 +617,11 @@ static inline int mesh_rotate_verts(Mesh *m, const int *verts, int nv, Vec3 pivo
  * Selected faces are rewritten to the duplicated vertices; every boundary
  * edge of the region gets a side quad. out_faces (optional) receives the new
  * side face indices in creation order. Returns 1 on success. */
-static inline int mesh_extrude_faces(Mesh *m, const int *faces, int nf, float dist,
+static inline int mesh_extrude_faces(Mesh *m, const int *sel, int nf, float dist,
                                      int *out_faces, int *out_nf, int cap) {
     if (nf <= 0 || m->nv <= 0) return 0;
     for (int k = 0; k < nf; k++) {
-        if (faces[k] < 0 || faces[k] >= m->nf) return 0;
+        if (*(sel + k) < 0 || *(sel + k) >= m->nf) return 0;
     }
     size_t nvert = (size_t)m->nv;
     int *remap = (int *)malloc(nvert * sizeof(int));
@@ -635,10 +635,10 @@ static inline int mesh_extrude_faces(Mesh *m, const int *faces, int nf, float di
     int ok = 1;
     /* duplicate every vertex used by the selection */
     for (int k = 0; k < nf && ok; k++) {
-        int sides = mesh_face_sides(m, faces[k]);
-        Vec3 n = mesh_face_normal(m, faces[k]);
+        int sides = mesh_face_sides(m, *(sel + k));
+        Vec3 n = mesh_face_normal(m, *(sel + k));
         for (int i = 0; i < sides; i++) {
-            int v = mesh_face_index(m, faces[k], i);
+            int v = mesh_face_index(m, *(sel + k), i);
             if (remap[v] < 0) {
                 int ni = mesh_add_vertex(m, v3_add(m->pos[v], v3_scale(n, dist)));
                 if (ni < 0) {
@@ -650,11 +650,11 @@ static inline int mesh_extrude_faces(Mesh *m, const int *faces, int nf, float di
         }
     }
     if (ok) {
-        for (int k = 0; k < nf; k++) orig[k] = m->faces[faces[k]];
+        for (int k = 0; k < nf; k++) orig[k] = m->faces[*(sel + k)];
         for (int k = 0; k < nf; k++) {
-            int sides = m->faces[faces[k]].n;
+            int sides = m->faces[*(sel + k)].n;
             for (int i = 0; i < sides; i++) {
-                m->faces[faces[k]].v[i] = remap[m->faces[faces[k]].v[i]];
+                m->faces[*(sel + k)].v[i] = remap[m->faces[*(sel + k)].v[i]];
             }
         }
     }
@@ -702,11 +702,11 @@ static inline int mesh_bevel_faces(Mesh *m, const int *faces, int nf, float thic
                                    float depth, int *out_faces, int *out_nf, int cap) {
     if (nf <= 0) return 0;
     for (int k = 0; k < nf; k++) {
-        if (faces[k] < 0 || faces[k] >= m->nf) return 0;
+        if (*(faces + k) < 0 || *(faces + k) >= m->nf) return 0;
     }
     int added = 0;
     for (int k = 0; k < nf; k++) {
-        int fi = faces[k];
+        int fi = *(faces + k);
         Face ring = m->faces[fi];
         Vec3 c = mesh_face_centroid(m, fi);
         Vec3 n = mesh_face_normal(m, fi);
@@ -851,11 +851,11 @@ static inline int mesh_delete_faces(Mesh *m, const int *faces, int nf, int compa
     char *del = (char *)calloc((size_t)(m->nf > 0 ? m->nf : 1), 1);
     if (del == NULL) return 0;
     for (int k = 0; k < nf; k++) {
-        if (faces[k] < 0 || faces[k] >= m->nf) {
+        if (*(faces + k) < 0 || *(faces + k) >= m->nf) {
             free(del);
             return 0;
         }
-        del[faces[k]] = 1;
+        del[*(faces + k)] = 1;
     }
     int w = 0;
     for (int fi = 0; fi < m->nf; fi++) {

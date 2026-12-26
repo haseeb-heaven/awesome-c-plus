@@ -11,10 +11,10 @@ $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
 
 if (-not (Get-Command $CPlus -ErrorAction SilentlyContinue)) {
-    $default = Join-Path $env:USERPROFILE ".capy\work\cplus-sdk\bin\c+.exe"
+    $default = Join-Path $env:USERPROFILE ".capy\work\cplus-sdk-0.4.0\bin\c+.exe"
     if (Test-Path $default) { $CPlus = $default }
     else {
-        Write-Error "C+ compiler not found. Install c+ 0.3.3-alpha for Windows or pass -CPlus <path>."
+        Write-Error "C+ compiler not found. Install c+ 0.4.0-alpha for Windows or pass -CPlus <path>."
         exit 1
     }
 }

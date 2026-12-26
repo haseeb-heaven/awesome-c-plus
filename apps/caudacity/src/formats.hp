@@ -105,6 +105,10 @@ static void cau_double_to_ext80(double v, unsigned char *p) {
         p[2 + i] = (unsigned char)((mant >> (56 - 8 * i)) & 0xff);
 }
 
+static void cau_release_buf(void *p) {
+    free(p);
+}
+
 static unsigned char *cau_read_file(const char *path, size_t *out_len, char *err, size_t err_len) {
     FILE *f;
     struct stat st;
@@ -125,7 +129,7 @@ static unsigned char *cau_read_file(const char *path, size_t *out_len, char *err
     }
     f = fopen(path, "rb");
     if (f == NULL) {
-        free(buf);
+        cau_release_buf(buf);
         if (err != NULL)
             snprintf(err, err_len, "cannot open '%s'", path);
         return NULL;
@@ -133,7 +137,7 @@ static unsigned char *cau_read_file(const char *path, size_t *out_len, char *err
     got = fread(buf, 1, sz, f);
     close_rc = fclose(f);
     if (got != sz || close_rc != 0) {
-        free(buf);
+        cau_release_buf(buf);
         if (err != NULL)
             snprintf(err, err_len, "short read on '%s'", path);
         return NULL;

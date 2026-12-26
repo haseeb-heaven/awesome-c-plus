@@ -69,6 +69,8 @@ static inline JVal *j_alloc(int type) {
     return v;
 }
 
+static void (*cbj_release)(void *) = free;
+
 static inline void j_free(JVal *v) {
     if (v == NULL) return;
     if (v->str != NULL) free(v->str);
@@ -245,7 +247,7 @@ static inline JVal *j_parse_value(JP2 *jp) {
                 jp_space(jp);
                 if (*jp->p != ':') {
                     jp_fail(jp, "expected ':'");
-                    free(key);
+                    cbj_release(key);
                     ok = 0;
                     break;
                 }
@@ -253,11 +255,11 @@ static inline JVal *j_parse_value(JP2 *jp) {
                 JVal *val = j_parse_value(jp);
                 if (val == NULL || !j_push(obj, key, val)) {
                     j_free(val);
-                    free(key);
+                    cbj_release(key);
                     ok = 0;
                     break;
                 }
-                free(key);
+                cbj_release(key);
                 jp_space(jp);
                 if (*jp->p == ',') {
                     jp->p++;
@@ -314,7 +316,7 @@ static inline JVal *j_parse_value(JP2 *jp) {
         if (s != NULL) {
             JVal *v = j_alloc(J_STR);
             if (v == NULL) {
-                free(s);
+                cbj_release(s);
                 jp_fail(jp, "out of memory");
             } else {
                 v->str = s;

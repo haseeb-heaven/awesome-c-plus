@@ -89,6 +89,7 @@ static void r_clear_sel(Runner *r) {
 static int r_sync_verts(Runner *r) {
     Obj *o = NULL;
     if (!r_active(r, &o)) return 0;
+        if (o == NULL) return 0;
     if (r->nsel_faces > 0) {
         int n = mesh_selection_verts(&o->mesh, r->sel_faces, r->nsel_faces, r->sel_verts, CB_MAX_SEL);
         r->nsel_verts = n < 0 ? 0 : n;
@@ -99,6 +100,7 @@ static int r_sync_verts(Runner *r) {
 static int r_sel_verts(Runner *r, int *out, int cap, const char *what) {
     Obj *o = NULL;
     if (!r_active(r, &o)) return -1;
+    if (o == NULL) return -1;
     int n = 0;
     if (r->nsel_verts > 0) {
         for (int i = 0; i < r->nsel_verts && n < cap; i++) out[n++] = r->sel_verts[i];
@@ -273,6 +275,7 @@ static int script_exec(Runner *r, int ntok, char **tok) {
     if (strcmp(cmd, "name") == 0) {
         Obj *o = NULL;
         if (!r_active(r, &o)) return 0;
+        if (o == NULL) return 0;
         if (ntok < 2) {
             r_fail(r, "name: missing new name");
             return 0;
@@ -285,6 +288,7 @@ static int script_exec(Runner *r, int ntok, char **tok) {
     if (strcmp(cmd, "move") == 0) {
         Obj *o = NULL;
         if (!r_active(r, &o)) return 0;
+        if (o == NULL) return 0;
         if (!r_need_nums(r, ntok, tok, 1, 3, f)) return 0;
         o->pos = v3_add(o->pos, v3(f[0], f[1], f[2]));
         undo_push(&r->undo, &r->scene);
@@ -294,6 +298,7 @@ static int script_exec(Runner *r, int ntok, char **tok) {
     if (strcmp(cmd, "rotate") == 0) {
         Obj *o = NULL;
         if (!r_active(r, &o)) return 0;
+        if (o == NULL) return 0;
         if (!r_need_nums(r, ntok, tok, 1, 3, f)) return 0;
         o->rot = v3_add(o->rot, v3(f[0], f[1], f[2]));
         undo_push(&r->undo, &r->scene);
@@ -303,6 +308,7 @@ static int script_exec(Runner *r, int ntok, char **tok) {
     if (strcmp(cmd, "scale") == 0) {
         Obj *o = NULL;
         if (!r_active(r, &o)) return 0;
+        if (o == NULL) return 0;
         if (!r_need_nums(r, ntok, tok, 1, 3, f)) return 0;
         if (f[0] == 0.0f || f[1] == 0.0f || f[2] == 0.0f) {
             r_fail(r, "scale: factors must be non-zero");
@@ -316,6 +322,7 @@ static int script_exec(Runner *r, int ntok, char **tok) {
     if (strcmp(cmd, "color") == 0) {
         Obj *o = NULL;
         if (!r_active(r, &o)) return 0;
+        if (o == NULL) return 0;
         if (!r_need_nums(r, ntok, tok, 1, 3, f)) return 0;
         float spec = 0.3f;
         float shin = 32.0f;
@@ -336,6 +343,7 @@ static int script_exec(Runner *r, int ntok, char **tok) {
     if (strcmp(cmd, "material") == 0) {
         Obj *o = NULL;
         if (!r_active(r, &o)) return 0;
+        if (o == NULL) return 0;
         if (ntok < 2) {
             r_fail(r, "material: missing name");
             return 0;
@@ -355,6 +363,7 @@ static int script_exec(Runner *r, int ntok, char **tok) {
     if (strcmp(cmd, "smooth") == 0) {
         Obj *o = NULL;
         if (!r_active(r, &o)) return 0;
+        if (o == NULL) return 0;
         if (ntok < 2) {
             r_fail(r, "smooth: expected on|off");
             return 0;
@@ -367,6 +376,7 @@ static int script_exec(Runner *r, int ntok, char **tok) {
     if (strcmp(cmd, "face") == 0) {
         Obj *o = NULL;
         if (!r_active(r, &o)) return 0;
+        if (o == NULL) return 0;
         if (ntok < 2) {
             r_fail(r, "face: expected at least one face index");
             return 0;
@@ -404,6 +414,7 @@ static int script_exec(Runner *r, int ntok, char **tok) {
     if (strcmp(cmd, "verts") == 0) {
         Obj *o = NULL;
         if (!r_active(r, &o)) return 0;
+        if (o == NULL) return 0;
         if (ntok < 2) {
             r_fail(r, "verts: expected at least one vertex index");
             return 0;
@@ -438,6 +449,7 @@ static int script_exec(Runner *r, int ntok, char **tok) {
     if (strcmp(cmd, "extrude") == 0) {
         Obj *o = NULL;
         if (!r_active(r, &o)) return 0;
+        if (o == NULL) return 0;
         if (!r_need_nums(r, ntok, tok, 1, 1, f)) return 0;
         if (r->nsel_faces <= 0) {
             r_fail(r, "extrude: select faces first (face <i>...)");
@@ -456,6 +468,7 @@ static int script_exec(Runner *r, int ntok, char **tok) {
     if (strcmp(cmd, "bevel") == 0) {
         Obj *o = NULL;
         if (!r_active(r, &o)) return 0;
+        if (o == NULL) return 0;
         if (!r_need_nums(r, ntok, tok, 1, 2, f)) return 0;
         if (r->nsel_faces <= 0) {
             r_fail(r, "bevel: select faces first (face <i>...)");
@@ -478,6 +491,7 @@ static int script_exec(Runner *r, int ntok, char **tok) {
     if (strcmp(cmd, "chamfer") == 0) {
         Obj *o = NULL;
         if (!r_active(r, &o)) return 0;
+        if (o == NULL) return 0;
         if (!r_need_nums(r, ntok, tok, 1, 1, f)) return 0;
         if (f[0] <= 0.0f || f[0] >= 1.0f) {
             r_fail(r, "chamfer: fraction must be in (0, 1)");
@@ -509,6 +523,7 @@ static int script_exec(Runner *r, int ntok, char **tok) {
     if (strcmp(cmd, "movev") == 0) {
         Obj *o = NULL;
         if (!r_active(r, &o)) return 0;
+        if (o == NULL) return 0;
         if (!r_need_nums(r, ntok, tok, 1, 3, f)) return 0;
         int verts[CB_MAX_SEL];
         int n = r_sel_verts(r, verts, CB_MAX_SEL, "movev");
@@ -524,6 +539,7 @@ static int script_exec(Runner *r, int ntok, char **tok) {
     if (strcmp(cmd, "scalev") == 0) {
         Obj *o = NULL;
         if (!r_active(r, &o)) return 0;
+        if (o == NULL) return 0;
         if (!r_need_nums(r, ntok, tok, 1, 3, f)) return 0;
         if (f[0] == 0.0f || f[1] == 0.0f || f[2] == 0.0f) {
             r_fail(r, "scalev: factors must be non-zero");
@@ -546,6 +562,7 @@ static int script_exec(Runner *r, int ntok, char **tok) {
     if (strcmp(cmd, "rotatev") == 0) {
         Obj *o = NULL;
         if (!r_active(r, &o)) return 0;
+        if (o == NULL) return 0;
         if (!r_need_nums(r, ntok, tok, 1, 3, f)) return 0;
         int verts[CB_MAX_SEL];
         int n = r_sel_verts(r, verts, CB_MAX_SEL, "rotatev");
@@ -565,6 +582,7 @@ static int script_exec(Runner *r, int ntok, char **tok) {
     if (strcmp(cmd, "deletef") == 0) {
         Obj *o = NULL;
         if (!r_active(r, &o)) return 0;
+        if (o == NULL) return 0;
         if (r->nsel_faces <= 0) {
             r_fail(r, "deletef: select faces first");
             return 0;
@@ -1536,7 +1554,7 @@ int main(int argc, char **argv) {
         free(px);
         scene_destroy(&s);
         if (!ok) {
-            fprintf(stderr, "cblender: cannot write %s\n", out_path);
+            fprintf(stderr, "cblender: cannot write %s\n", out_path != NULL ? out_path : "");
             return 1;
         }
         if (is_render && !raster) {
@@ -1586,7 +1604,7 @@ int main(int argc, char **argv) {
         int wok = cb_write_obj_file(&s, out_path, only, &n);
         scene_destroy(&s);
         if (!wok) {
-            fprintf(stderr, "cblender: cannot write %s\n", out_path);
+            fprintf(stderr, "cblender: cannot write %s\n", out_path != NULL ? out_path : "");
             return 1;
         }
         printf("wrote %s (%d faces)\n", out_path, n);
@@ -1617,7 +1635,7 @@ int main(int argc, char **argv) {
         }
         char *text = cb_read_file(in_path, NULL);
         if (text == NULL) {
-            fprintf(stderr, "cblender: cannot read %s\n", in_path);
+            fprintf(stderr, "cblender: cannot read %s\n", in_path != NULL ? in_path : "");
             return 1;
         }
         Mesh m;
@@ -1626,7 +1644,7 @@ int main(int argc, char **argv) {
         int ok = mesh_import_obj(&m, text, &res);
         free(text);
         if (!ok) {
-            fprintf(stderr, "cblender: %s: %s\n", in_path, res.error);
+            fprintf(stderr, "cblender: %s: %s\n", in_path != NULL ? in_path : "", res.error != NULL ? res.error : "");
             return 1;
         }
         Scene s;
@@ -1655,7 +1673,7 @@ int main(int argc, char **argv) {
         long wn = cb_write_text_file(out_path, json);
         free(json);
         if (wn < 0) {
-            fprintf(stderr, "cblender: cannot write %s\n", out_path);
+            fprintf(stderr, "cblender: cannot write %s\n", out_path != NULL ? out_path : "");
             return 1;
         }
         printf("imported %s: %d verts, %d faces -> %s\n", name, verts, faces, out_path);

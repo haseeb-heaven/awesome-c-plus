@@ -13,24 +13,20 @@ static char *cb_read_file(const char *path, size_t *out_len) {
     FILE *fp = fopen(path, "rb");
     if (fp == nullptr)
         return nullptr;
-    size_t cap = 8192u;
-    size_t len = 0u;
+    long sz = -1;
+    if (fseek(fp, 0, SEEK_END) == 0)
+        sz = ftell(fp);
+    if (sz >= 0)
+        rewind(fp);
+    size_t cap = sz >= 0 ? (size_t)sz + 1u : 8192u;
     char *buf = (char *)cb_xmalloc(cap);
-    for (;;) {
-        if (len + 1u >= cap) {
-            cap *= 2u;
-            char *nb = (char *)cb_xrealloc(buf, cap);
-            buf = nb;
-        }
-        size_t got = fread(buf + len, 1u, cap - len - 1u, fp);
-        len += got;
-        if (got == 0u)
-            break;
-    }
-    buf[len] = '\0';
+    size_t got = 0u;
+    if (sz >= 0)
+        got = fread(buf, 1u, (size_t)sz, fp);
     fclose(fp);
+    buf[got] = '\0';
     if (out_len != nullptr)
-        *out_len = len;
+        *out_len = got;
     return buf;
 }
 
@@ -444,7 +440,7 @@ int main(int argc, char **argv) {
         fputs(out.str(), stdout);
         out.drop();
     }
-    if (want_report) {
+    if (want_report && report_path != nullptr) {
         CbBuf out = CbBuf();
         cb_report_text(&out, &g, &t);
         if (cb_write_file(report_path, out.str(), out.size()) != 0) {
