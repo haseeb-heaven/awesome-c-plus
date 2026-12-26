@@ -96,7 +96,7 @@ accept `--selftest` to run headless.
 - **Memory safety without a rewrite.** C+ adds deterministic RAII/`drop()`
   cleanup, nullability annotations and a static safety analyser on top of C, and
   still compiles through the host Clang/LLVM backend to native binaries.
-- **Built for real apps, not just demos.** These 46 projects exercise the
+- **Built for real apps, not just demos.** These 47 projects exercise the
   language across parsers, databases, servers, TUIs, native macOS apps, games
   and WebAssembly — with numbers to prove they hold up.
 - **Optional zero-heap stdlib.** When you want C++-style containers
@@ -105,7 +105,7 @@ accept `--selftest` to run headless.
 
 ## Projects
 
-46 projects — 39 under `apps/` and 7 under `games/` — all ✅ shipped, each with a
+47 projects — 40 under `apps/` and 7 under `games/` — all ✅ shipped, each with a
 release build, tests and screenshots (the four newest games ship tests through the
 WASM smoke suite in `tests/wasm/`).
 
@@ -131,6 +131,7 @@ WASM smoke suite in `tests/wasm/`).
 | apps | **[cmemcached](apps/cmemcached/README.md)** | memcached-compatible in-memory cache server (text protocol, expiry, slab-class LRU eviction) | Pipelined SET/GET throughput and latency vs a Python socket baseline | ✅ shipped |
 | apps | **[chaproxy](apps/chaproxy/README.md)** | HTTP + TCP load balancer: weighted round-robin / least-connections, active health checks, retries, timeouts, path routing, stats endpoint | Reverse-proxy throughput vs direct upstream, failover cost, TCP relay throughput | ✅ shipped |
 | apps | **[catatui](apps/catatui/README.md)** | Terminal UI toolkit with a double-buffered cell grid | Full-screen frame render rate (200×60 cell grid) | ✅ shipped |
+| apps | **[cvi](apps/cvi/README.md)** | Vim-inspired modal terminal editor (modes, motions, operators, text objects, registers, marks, undo, search/substitute, ex commands, buffers, splits, syntax highlighting) | Frame render rate and open/edit latency vs Vim | ✅ shipped |
 | apps | **[cpip](apps/cpip/README.md)** | Fast pip-like installer using a local wheel cache | Cached-package install time vs `pip` | ✅ shipped |
 | apps | **[uq](apps/uq/README.md)** | Zero-dependency YAML / JSON / XML / TOML converter | Conversion throughput and startup time | ✅ shipped |
 | apps | **[cgrep](apps/cgrep/README.md)** | rg-compatible recursive search in Modern C+ (port of Blood bgrep) | Digest-checked throughput vs Blood bgrep 0.1.9 | ✅ shipped |
@@ -250,6 +251,8 @@ One horizontal reel per group — each cell links to the project README. The row
 <tr>
 <td align="center" valign="top"><a href="apps/catatui/README.md"><img src="docs/screenshots/catatui/dashboard.png" width="420" alt="catatui live dashboard rendered as a 96x28 terminal frame"></a><br><b>catatui</b><br><sub>Ratatui-style terminal UI toolkit</sub></td>
 <td align="center" valign="top"><a href="apps/catatui/README.md"><img src="docs/screenshots/catatui/gallery.png" width="420" alt="the widget gallery screen"></a><br><b>catatui</b><br><sub>the widget gallery screen</sub></td>
+<td align="center" valign="top"><a href="apps/cvi/README.md"><img src="docs/screenshots/cvi/main.png" width="420" alt="cvi modal editor editing a C+ source file with relative line numbers and syntax highlighting"></a><br><b>cvi</b><br><sub>Vim-inspired modal editor</sub></td>
+<td align="center" valign="top"><a href="apps/cvi/README.md"><img src="docs/screenshots/cvi/split.png" width="420" alt="cvi vertical split: C+ source on the left, Markdown notes on the right"></a><br><b>cvi</b><br><sub>vertical split with two buffers</sub></td>
 <td align="center" valign="top"><a href="apps/cpip/README.md"><img src="docs/screenshots/cpip/session.png" width="420" alt="cpip terminal session: install from a local wheelhouse, list, verify and uninstall"></a><br><b>cpip</b><br><sub>offline pip-like wheel installer</sub></td>
 <td align="center" valign="top"><a href="apps/uq/README.md"><img src="docs/screenshots/uq/session.png" width="420" alt="uq terminal session converting JSON to YAML and TOML, running two get queries, TOML and XML to JSON, and showing a parse error"></a><br><b>uq</b><br><sub>zero-dependency multi-format converter and query tool</sub></td>
 <td align="center" valign="top"><a href="apps/celf/README.md"><img src="docs/screenshots/celf/session.png" width="420" alt="celf inspecting a real Linux CI-built ELF64 binary: info, header, sections, symbols, notes, lookup and check"></a><br><b>celf</b><br><sub>ELF64 reader, writer and inspection utilities</sub></td>
@@ -395,6 +398,7 @@ baseline details.
 | **ccurl** | Single request **15.5 ms**, keep-alive batch **0.37 ms/req** (100 requests in 36.8 ms), 16 MiB download **534 MB/s**, HTTPS **23.8 ms** | System curl 8.7.1 (x86_64 under Rosetta): 17.4 ms, 0.51 ms/req, 567 MB/s, 55.6 ms; gzip decode 44 vs 71 MB/s (**1.62x slower**) | [results](benchmarks/ccurl/results.md) |
 | **cmemcached** | Pipelined SET **239,507 ops/s**, pipelined GET **171,526 ops/s** (1.5 µs / 1.0 µs server CPU per op); sequential round-trip median **51.4 µs**; idle RSS 11.73 MB; 200k items at 45.4 MB | Python socket baseline 158,666 / 44,172 ops/s, 55.3 µs median | [results](benchmarks/cmemcached/results.md) |
 | **catatui** | **1,263.8 fps** diff writer at 200×60 (621 B/frame); **6,137.2 fps** at 80×24 | Naive full redraw 982.2 fps at 200×60 (1.29x slower, 34x more bytes/frame) | [results](benchmarks/catatui/results.md) |
+| **cvi** | Full 120×40 frame render **136.69 µs** (**7,316 fps**); load 10k lines **0.717 ms**; spawn → open 10k lines → quit **6.85 ms** median; insert 40 chars **16.19 µs**; `:%s/` on 2,000 lines **3.27 ms** | Vim 9.2 `-u NONE -es` open+quit 24.98 ms (cvi **0.27×**, faster); edit+save 30.53 ms vs Vim 41.95 ms (**0.73×**) | [results](benchmarks/cvi/results.md) |
 | **cpip** | 2,000 tiny files: **322.5 ms** fresh (**1.18x**) / 260.9 ms cached (1.05x) vs Python | 3.74 MB wheel: 171.0 ms vs 92.5 ms Python (**0.54x**, slower — own inflater + SHA-256) | [results](benchmarks/cpip/results.md) |
 | **uq** | 13 MB JSON→JSON convert **727.7 ms**; field lookup 368.5 ms | `python3 json` 970.8 ms (**1.33x faster**); lookup 311.5 ms (0.85x) | [results](benchmarks/uq/results.md) |
 | **cgrep** | Literal search of the 10 MiB tree **23.62 ms**, 4,576 KiB peak RSS | Blood bgrep 0.1.9 15.10 ms (**1.56x slower**); same SHA-256 digest; 137,960 B vs 4,004,480 B | [results](benchmarks/cgrep/results.md) · [combined](benchmarks/cli-ports/results.md) |
