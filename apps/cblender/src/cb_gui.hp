@@ -1,0 +1,866 @@
+/* cb_gui.hp — SDL3 interactive editor for cblender.
+ *
+ * One window: a 3D viewport (software rasterizer, shaded / wireframe / both)
+ * next to a live scene sidebar. Mouse orbits, pans and zooms the camera and
+ * clicks pick objects (object mode) or faces (edit mode); keys drive the
+ * modelling tools, the ray-traced still render, OBJ export and save.
+ */
+#ifndef CB_GUI_HP
+#define CB_GUI_HP
+
+#include <SDL3/SDL.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "cb_render.hp"
+#include "cb_undo.hp"
+#include "cb_scene_io.hp"
+
+#define CB_GUI_W 1440
+#define CB_GUI_H 860
+#define CB_GUI_SIDEBAR 336
+#define CB_ENV_PATH 512
+
+typedef struct CbGui {
+    Scene *scene;
+    UndoStack undo;
+    CbView view;
+    int edit_mode;
+    int sel_faces[CB_MAX_SEL];
+    int nsel_faces;
+    int sel_verts[CB_MAX_SEL];
+    int nsel_verts;
+    char status[192];
+    char outdir[CB_ENV_PATH];
+    int frames_left;
+    int show_help;
+    int preview;
+    uint32_t *fb;
+    uint32_t *pfb;
+    int vw;
+    int vh;
+    SDL_Window *win;
+    SDL_Renderer *ren;
+    SDL_Texture *tex;
+    SDL_Texture *ptex;
+    int view_x;
+    int drag;
+    float last_x;
+    float last_y;
+    int quit;
+} CbGui;
+
+static inline void gui_sync(CbGui *g) {
+    g->view.edit_mode = g->edit_mode;
+    g->view.nsel_faces = g->nsel_faces;
+    g->view.nsel_verts = g->nsel_verts;
+    for (int i = 0; i < g->nsel_faces; i++) g->view.sel_faces[i] = g->sel_faces[i];
+    for (int i = 0; i < g->nsel_verts; i++) g->view.sel_verts[i] = g->sel_verts[i];
+}
+
+static inline void gui_say(CbGui *g, const char *msg) {
+    snprintf(g->status, sizeof(g->status), "%s", msg);
+}
+
+static inline int gui_active_valid(const CbGui *g) {
+    return g->view.sel_obj >= 0 && g->view.sel_obj < g->scene->nobjs;
+}
+
+static inline void gui_after_edit(CbGui *g) {
+    if (gui_active_valid(g)) {
+        Mesh *m = &g->scene->objs[g->view.sel_obj].mesh;
+        int w = 0;
+        for (int i = 0; i < g->nsel_faces; i++) {
+            if (g->sel_faces[i] >= 0 && g->sel_faces[i] < m->nf) g->sel_faces[w++] = g->sel_faces[i];
+        }
+        g->nsel_faces = w;
+        w = 0;
+        for (int i = 0; i < g->nsel_verts; i++) {
+            if (g->sel_verts[i] >= 0 && g->sel_verts[i] < m->nv) g->sel_verts[w++] = g->sel_verts[i];
+        }
+        g->nsel_verts = w;
+    } else if (g->view.sel_obj >= g->scene->nobjs) {
+        g->view.sel_obj = g->scene->nobjs > 0 ? g->scene->nobjs - 1 : -1;
+        g->nsel_faces = 0;
+        g->nsel_verts = 0;
+    }
+    undo_push(&g->undo, g->scene);
+    gui_sync(g);
+}
+
+static inline void gui_orbit(CbGui *g, float dx, float dy) {
+    Camera *c = &g->scene->cam;
+    Vec3 off = v3_sub(c->pos, c->target);
+    float dist = v3_len(off);
+    if (dist < 1e-3f) dist = 1e-3f;
+    float yaw = atan2f(off.x, off.z);
+    float pitch = asinf(cb_clampf(off.y / dist, -1.0f, 1.0f));
+    yaw -= dx * 0.008f;
+    pitch += dy * 0.008f;
+    pitch = cb_clampf(pitch, -1.45f, 1.45f);
+    float cp = cosf(pitch);
+    c->pos = v3(c->target.x + dist * cp * sinf(yaw), c->target.y + dist * sinf(pitch), c->target.z + dist * cp * cosf(yaw));
+}
+
+static inline void gui_pan(CbGui *g, float dx, float dy) {
+    Camera *c = &g->scene->cam;
+    Vec3 f = v3_norm(v3_sub(c->target, c->pos));
+    Vec3 r = v3_norm(v3_cross(f, c->up));
+    Vec3 u = v3_cross(r, f);
+    float dist = v3_len(v3_sub(c->pos, c->target));
+    float s = dist * 0.0016f;
+    Vec3 delta = v3_add(v3_scale(r, -dx * s), v3_scale(u, dy * s));
+    c->pos = v3_add(c->pos, delta);
+    c->target = v3_add(c->target, delta);
+}
+
+static inline void gui_zoom(CbGui *g, float wheel) {
+    Camera *c = &g->scene->cam;
+    Vec3 off = v3_sub(c->pos, c->target);
+    float dist = v3_len(off);
+    dist *= (wheel > 0.0f) ? 0.9f : 1.1f;
+    if (dist < 0.4f) dist = 0.4f;
+    if (dist > 120.0f) dist = 120.0f;
+    c->pos = v3_add(c->target, v3_scale(v3_norm(off), dist));
+}
+
+static inline void gui_pick(CbGui *g, float mx, float my) {
+    int w = g->vw;
+    int h = g->vh;
+    CamBasis cam = cam_basis(g->scene, w, h);
+    float fx = (mx + 0.5f) / (float)w;
+    float fy = (my + 0.5f) / (float)h;
+    float ndx = (fx * 2.0f - 1.0f) * cam.tan_half * cam.aspect;
+    float ndy = (1.0f - fy * 2.0f) * cam.tan_half;
+    Vec3 dir = v3_norm(v3_add(cam.f, v3_add(v3_scale(cam.r, ndx), v3_scale(cam.u, ndy))));
+    Ray ray = ray_make(cam.eye, dir);
+    float t = 0.0f;
+    int oi = -1;
+    int fi = -1;
+    if (scene_pick(g->scene, ray, &t, &oi, &fi)) {
+        if (g->view.sel_obj != oi) {
+            g->view.sel_obj = oi;
+            g->nsel_faces = 0;
+            g->nsel_verts = 0;
+        }
+        if (g->edit_mode) {
+            g->nsel_faces = 0;
+            g->sel_faces[0] = fi;
+            g->nsel_faces = 1;
+            g->nsel_verts = mesh_selection_verts(&g->scene->objs[oi].mesh, g->sel_faces, 1, g->sel_verts, CB_MAX_SEL);
+            if (g->nsel_verts < 0) g->nsel_verts = 0;
+        }
+        gui_sync(g);
+    } else if (!g->edit_mode) {
+        g->view.sel_obj = -1;
+        g->nsel_faces = 0;
+        g->nsel_verts = 0;
+        gui_sync(g);
+    }
+}
+
+static inline void gui_move_obj(CbGui *g, Vec3 delta) {
+    if (!gui_active_valid(g)) return;
+    g->scene->objs[g->view.sel_obj].pos = v3_add(g->scene->objs[g->view.sel_obj].pos, delta);
+    gui_after_edit(g);
+}
+
+static inline void gui_rotate_obj(CbGui *g, float deg) {
+    if (!gui_active_valid(g)) return;
+    g->scene->objs[g->view.sel_obj].rot.y += deg;
+    gui_after_edit(g);
+}
+
+static inline void gui_scale_obj(CbGui *g, float k) {
+    if (!gui_active_valid(g)) return;
+    Obj *o = &g->scene->objs[g->view.sel_obj];
+    o->scale = v3_scale(o->scale, k);
+    gui_after_edit(g);
+}
+
+static inline void gui_cycle_material(CbGui *g) {
+    if (!gui_active_valid(g)) return;
+    Obj *o = &g->scene->objs[g->view.sel_obj];
+    o->mat = (o->mat + 1) % g->scene->nmats;
+    gui_after_edit(g);
+}
+
+static inline void gui_do_extrude(CbGui *g) {
+    if (!gui_active_valid(g) || g->nsel_faces <= 0) {
+        gui_say(g, "extrude: select a face first (click in edit mode)");
+        return;
+    }
+    Mesh *m = &g->scene->objs[g->view.sel_obj].mesh;
+    int sides = 0;
+    if (mesh_extrude_faces(m, g->sel_faces, g->nsel_faces, 0.4f, NULL, &sides, 0)) {
+        g->nsel_verts = mesh_selection_verts(m, g->sel_faces, g->nsel_faces, g->sel_verts, CB_MAX_SEL);
+        if (g->nsel_verts < 0) g->nsel_verts = 0;
+        snprintf(g->status, sizeof(g->status), "extruded %d face(s): %d verts, %d faces", g->nsel_faces, m->nv, m->nf);
+        gui_after_edit(g);
+    } else {
+        gui_say(g, "extrude failed");
+    }
+}
+
+static inline void gui_do_bevel(CbGui *g) {
+    if (!gui_active_valid(g) || g->nsel_faces <= 0) {
+        gui_say(g, "bevel: select a face first (click in edit mode)");
+        return;
+    }
+    Mesh *m = &g->scene->objs[g->view.sel_obj].mesh;
+    int rim = 0;
+    if (mesh_bevel_faces(m, g->sel_faces, g->nsel_faces, 0.18f, 0.08f, NULL, &rim, 0)) {
+        g->nsel_verts = mesh_selection_verts(m, g->sel_faces, g->nsel_faces, g->sel_verts, CB_MAX_SEL);
+        if (g->nsel_verts < 0) g->nsel_verts = 0;
+        snprintf(g->status, sizeof(g->status), "bevelled %d face(s): %d verts, %d faces", g->nsel_faces, m->nv, m->nf);
+        gui_after_edit(g);
+    } else {
+        gui_say(g, "bevel failed");
+    }
+}
+
+static inline void gui_do_chamfer(CbGui *g) {
+    if (!gui_active_valid(g)) return;
+    Mesh *m = &g->scene->objs[g->view.sel_obj].mesh;
+    int verts[CB_MAX_SEL];
+    int n = 0;
+    if (g->nsel_verts > 0) {
+        for (int i = 0; i < g->nsel_verts && n < CB_MAX_SEL; i++) verts[n++] = g->sel_verts[i];
+    } else if (g->nsel_faces > 0) {
+        n = mesh_selection_verts(m, g->sel_faces, g->nsel_faces, verts, CB_MAX_SEL);
+        if (n < 0) n = 0;
+    } else {
+        gui_say(g, "chamfer: select a face or vertex first");
+        return;
+    }
+    if (n <= 0 || n > 16) {
+        gui_say(g, "chamfer: select one face (up to 16 corners)");
+        return;
+    }
+    int done = 0;
+    for (int i = n - 1; i >= 0; i--) {
+        if (mesh_chamfer_vertex(m, verts[i], 0.22f) >= 0) done++;
+    }
+    if (done > 0) {
+        mesh_weld(m, 1e-4f);
+        mesh_compact(m);
+        g->nsel_verts = 0;
+        snprintf(g->status, sizeof(g->status), "chamfered %d corner(s): %d verts, %d faces", done, m->nv, m->nf);
+        gui_after_edit(g);
+    } else {
+        gui_say(g, "chamfer failed");
+    }
+}
+
+static inline void gui_do_delete_faces(CbGui *g) {
+    if (!gui_active_valid(g) || g->nsel_faces <= 0) {
+        gui_say(g, "delete: select a face first");
+        return;
+    }
+    Mesh *m = &g->scene->objs[g->view.sel_obj].mesh;
+    if (mesh_delete_faces(m, g->sel_faces, g->nsel_faces, 1)) {
+        g->nsel_faces = 0;
+        g->nsel_verts = 0;
+        snprintf(g->status, sizeof(g->status), "deleted faces: %d verts, %d faces left", m->nv, m->nf);
+        gui_after_edit(g);
+    } else {
+        gui_say(g, "delete failed");
+    }
+}
+
+static inline void gui_move_selection(CbGui *g, Vec3 delta) {
+    if (!gui_active_valid(g)) return;
+    Mesh *m = &g->scene->objs[g->view.sel_obj].mesh;
+    int verts[CB_MAX_SEL];
+    int n = 0;
+    if (g->nsel_verts > 0) {
+        for (int i = 0; i < g->nsel_verts && n < CB_MAX_SEL; i++) verts[n++] = g->sel_verts[i];
+    } else if (g->nsel_faces > 0) {
+        n = mesh_selection_verts(m, g->sel_faces, g->nsel_faces, verts, CB_MAX_SEL);
+        if (n < 0) n = 0;
+    }
+    if (n > 0 && mesh_move_verts(m, verts, n, delta)) {
+        gui_after_edit(g);
+    }
+}
+
+static inline void gui_add_primitive(CbGui *g, int shape) {
+    Mesh m;
+    int created = 0;
+    char name[CB_NAME_LEN];
+    if (shape == 0) {
+        created = mesh_cube(&m, 1.6f);
+        snprintf(name, sizeof(name), "Cube");
+    } else if (shape == 1) {
+        created = mesh_sphere(&m, 0.9f, 24, 12);
+        snprintf(name, sizeof(name), "Sphere");
+    } else if (shape == 2) {
+        created = mesh_plane(&m, 3.0f, 3.0f, 1);
+        snprintf(name, sizeof(name), "Plane");
+    } else if (shape == 3) {
+        created = mesh_cylinder(&m, 0.6f, 1.5f, 24);
+        snprintf(name, sizeof(name), "Cylinder");
+    } else {
+        created = mesh_torus(&m, 0.9f, 0.3f, 24, 12);
+        snprintf(name, sizeof(name), "Torus");
+    }
+    if (!created) {
+        gui_say(g, "add failed");
+        return;
+    }
+    int idx = scene_add_object(g->scene, name, &m);
+    if (idx < 0) {
+        mesh_free(&m);
+        gui_say(g, "scene is full (32 objects)");
+        return;
+    }
+    g->scene->objs[idx].pos = v3(0.0f, shape == 2 ? 0.01f : 0.9f, 0.0f);
+    g->scene->objs[idx].mat = g->scene->nmats > 1 ? (idx % g->scene->nmats) : 0;
+    g->view.sel_obj = idx;
+    g->nsel_faces = 0;
+    g->nsel_verts = 0;
+    snprintf(g->status, sizeof(g->status), "added %s (%d verts, %d faces)", g->scene->objs[idx].name, g->scene->objs[idx].mesh.nv, g->scene->objs[idx].mesh.nf);
+    gui_after_edit(g);
+}
+
+static inline void gui_save_scene(CbGui *g) {
+    char path[CB_ENV_PATH];
+    snprintf(path, sizeof(path), "%s/cblender-scene.json", g->outdir);
+    char *text = scene_to_json(g->scene);
+    if (text == NULL) {
+        gui_say(g, "save failed");
+        return;
+    }
+    long n = cb_write_text_file(path, text);
+    free(text);
+    if (n < 0) {
+        gui_say(g, "save failed: cannot write file");
+        return;
+    }
+    snprintf(g->status, sizeof(g->status), "saved %s", path);
+}
+
+static inline void gui_export_obj(CbGui *g) {
+    char path[CB_ENV_PATH];
+    snprintf(path, sizeof(path), "%s/cblender-export.obj", g->outdir);
+    int n = 0;
+    if (!cb_write_obj_file(g->scene, path, -1, &n)) snprintf(g->status, sizeof(g->status), "export failed");
+    else snprintf(g->status, sizeof(g->status), "exported %d faces to %s", n, path);
+}
+
+static inline void gui_render_still(CbGui *g) {
+    int pw = 960;
+    int ph = 720;
+    uint32_t *buf = (uint32_t *)malloc((size_t)pw * (size_t)ph * sizeof(uint32_t));
+    if (buf == NULL) {
+        gui_say(g, "render failed: out of memory");
+        return;
+    }
+    cb_raytrace(g->scene, pw, ph, 2, 1, buf);
+    char path[CB_ENV_PATH];
+    snprintf(path, sizeof(path), "%s/cblender-render.png", g->outdir);
+    int ok = cb_write_png(path, buf, pw, ph);
+    if (!ok) {
+        free(buf);
+        gui_say(g, "render failed: cannot write PNG");
+        return;
+    }
+    if (g->pfb != NULL) free(g->pfb);
+    g->pfb = buf;
+    g->preview = 1;
+    snprintf(g->status, sizeof(g->status), "rendered %dx%d -> %s (V to return)", pw, ph, path);
+}
+
+static inline void gui_text(SDL_Renderer *ren, float x, float y, const char *s, int r, int g, int b) {
+    SDL_SetRenderDrawColor(ren, (Uint8)r, (Uint8)g, (Uint8)b, 255);
+    SDL_RenderDebugText(ren, x, y, s);
+}
+
+static inline void gui_rect(SDL_Renderer *ren, float x, float y, float w, float h, int r, int g, int b) {
+    SDL_FRect rc;
+    rc.x = x;
+    rc.y = y;
+    rc.w = w;
+    rc.h = h;
+    SDL_SetRenderDrawColor(ren, (Uint8)r, (Uint8)g, (Uint8)b, 255);
+    SDL_RenderFillRect(ren, &rc);
+}
+
+static inline void gui_draw_sidebar(CbGui *g) {
+    SDL_Renderer *ren = g->ren;
+    float x = 14.0f;
+    float y = 14.0f;
+    float line = 13.0f;
+    char buf[128];
+    gui_rect(ren, 0, 0, (float)CB_GUI_SIDEBAR, (float)CB_GUI_H, 23, 26, 34);
+    gui_rect(ren, (float)CB_GUI_SIDEBAR - 1, 0, 1, (float)CB_GUI_H, 52, 58, 74);
+    gui_text(ren, x, y, "CBLENDER 1.0", 244, 184, 86);
+    snprintf(buf, sizeof(buf), "%s MODE", g->edit_mode ? "EDIT" : "OBJECT");
+    gui_text(ren, x + 200, y, buf, 150, 200, 250);
+    y += line + 6;
+    snprintf(buf, sizeof(buf), "scene: %s", g->scene->name);
+    gui_text(ren, x, y, buf, 150, 158, 176);
+    y += line;
+    snprintf(buf, sizeof(buf), "view: %s  grid:%s", g->view.mode == CB_VIEW_SHADED ? "shaded" : (g->view.mode == CB_VIEW_WIRE ? "wireframe" : "shaded+wire"), g->view.grid ? "on" : "off");
+    gui_text(ren, x, y, buf, 150, 158, 176);
+    y += line + 8;
+
+    gui_text(ren, x, y, "OBJECTS", 244, 184, 86);
+    y += line + 2;
+    for (int i = 0; i < g->scene->nobjs && i < 12; i++) {
+        int sel = i == g->view.sel_obj;
+        if (sel) gui_rect(ren, 6, y - 2, (float)CB_GUI_SIDEBAR - 12, line, 58, 44, 26);
+        snprintf(buf, sizeof(buf), "%c [%d] %-16s %4dv %4df", sel ? '>' : ' ', i, g->scene->objs[i].name, g->scene->objs[i].mesh.nv, g->scene->objs[i].mesh.nf);
+        gui_text(ren, x, y, buf, sel ? 255 : 206, sel ? 196 : 212, sel ? 110 : 226);
+        y += line;
+    }
+    if (g->scene->nobjs == 0) {
+        gui_text(ren, x, y, "(empty scene)", 130, 138, 156);
+        y += line;
+    }
+    y += 8;
+
+    if (gui_active_valid(g)) {
+        Obj *o = &g->scene->objs[g->view.sel_obj];
+        gui_text(ren, x, y, "TRANSFORM", 244, 184, 86);
+        y += line + 2;
+        snprintf(buf, sizeof(buf), "pos  %6.2f %6.2f %6.2f", (double)o->pos.x, (double)o->pos.y, (double)o->pos.z);
+        gui_text(ren, x, y, buf, 210, 216, 228);
+        y += line;
+        snprintf(buf, sizeof(buf), "rot  %6.1f %6.1f %6.1f", (double)o->rot.x, (double)o->rot.y, (double)o->rot.z);
+        gui_text(ren, x, y, buf, 210, 216, 228);
+        y += line;
+        snprintf(buf, sizeof(buf), "scale %5.2f %5.2f %5.2f", (double)o->scale.x, (double)o->scale.y, (double)o->scale.z);
+        gui_text(ren, x, y, buf, 210, 216, 228);
+        y += line + 8;
+
+        Material *m = &g->scene->mats[o->mat];
+        gui_text(ren, x, y, "MATERIAL", 244, 184, 86);
+        y += line + 2;
+        gui_rect(ren, x, y, 16, 16, (int)(cb_clampf(m->r, 0.0f, 1.0f) * 255.0f), (int)(cb_clampf(m->g, 0.0f, 1.0f) * 255.0f), (int)(cb_clampf(m->b, 0.0f, 1.0f) * 255.0f));
+        snprintf(buf, sizeof(buf), " %s", m->name);
+        gui_text(ren, x + 22, y + 4, buf, 226, 232, 244);
+        y += 22;
+        snprintf(buf, sizeof(buf), "rgb %.2f %.2f %.2f  spec %.2f", (double)m->r, (double)m->g, (double)m->b, (double)m->spec);
+        gui_text(ren, x, y, buf, 150, 158, 176);
+        y += line + 8;
+
+        if (g->edit_mode) {
+            gui_text(ren, x, y, "EDIT SELECTION", 244, 184, 86);
+            y += line + 2;
+            snprintf(buf, sizeof(buf), "faces: %d   verts: %d", g->nsel_faces, g->nsel_verts);
+            gui_text(ren, x, y, buf, 210, 216, 228);
+            y += line;
+            if (g->nsel_faces > 0) {
+                snprintf(buf, sizeof(buf), "face %d selected", g->sel_faces[0]);
+                gui_text(ren, x, y, buf, 255, 196, 110);
+                y += line;
+            }
+            y += 6;
+        }
+    }
+    y += 4;
+    gui_text(ren, x, y, "QUICK KEYS", 244, 184, 86);
+    y += line + 2;
+    gui_text(ren, x, y, "Tab  edit / object mode", 170, 178, 196);
+    y += line;
+    gui_text(ren, x, y, "W    view mode   G  grid", 170, 178, 196);
+    y += line;
+    gui_text(ren, x, y, "P    ray render  O  export OBJ", 170, 178, 196);
+    y += line;
+    gui_text(ren, x, y, "Cmd+S save      H  all keys", 170, 178, 196);
+    y += line;
+    gui_text(ren, x, y, "[ ]  select object   A/B/N add", 170, 178, 196);
+    y += 10;
+    gui_text(ren, x, y, "STATUS", 244, 184, 86);
+    y += line + 2;
+    /* wrap the status line at 38 chars */
+    const char *st = g->status;
+    int row = 0;
+    while (*st != '\0' && row < 3) {
+        int n = 0;
+        while (st[n] != '\0' && n < 38) n++;
+        int cut = n;
+        while (cut > 0 && st[cut - 1] != ' ' && cut == n && st[n] != '\0') cut--;
+        if (cut <= 0 || st[n] == '\0') cut = n;
+        int len = cut < 100 ? cut : 100;
+        memcpy(buf, st, (size_t)len);
+        buf[len] = '\0';
+        gui_text(ren, x, y, buf, 150, 220, 170);
+        st += cut;
+        if (*st == ' ') st++;
+        y += line;
+        row++;
+    }
+}
+
+static inline void gui_draw_hud(CbGui *g) {
+    SDL_Renderer *ren = g->ren;
+    float vx = (float)(CB_GUI_SIDEBAR + 12);
+    char buf[160];
+    if (g->preview) {
+        gui_text(ren, vx, 12.0f, "RAY-TRACED RENDER  (V to return)", 255, 208, 120);
+        return;
+    }
+    if (g->edit_mode) {
+        snprintf(buf, sizeof(buf), "EDIT MODE | faces %d | verts %d", g->nsel_faces, g->nsel_verts);
+        gui_text(ren, vx, 12.0f, buf, 255, 196, 110);
+    } else {
+        snprintf(buf, sizeof(buf), "OBJECT MODE | %s", g->view.mode == CB_VIEW_SHADED ? "shaded" : (g->view.mode == CB_VIEW_WIRE ? "wireframe" : "shaded+wireframe"));
+        gui_text(ren, vx, 12.0f, buf, 160, 206, 250);
+    }
+    float by = (float)CB_GUI_H - 115.0f;
+    gui_text(ren, vx, by, "drag: orbit | right-drag: pan | wheel: zoom | click: pick", 130, 140, 160);
+    gui_text(ren, vx, by + 13.0f, "Tab edit | E extrude | F bevel | V chamfer | X delete | arrows move", 130, 140, 160);
+    gui_text(ren, vx, by + 26.0f, "A/B/N add cube/sphere/plane | Q/E rotate | +/- scale | [ ] select", 130, 140, 160);
+    if (g->show_help) {
+        float hx = (float)(CB_GUI_SIDEBAR + 24);
+        float hy = 40.0f;
+        gui_rect(ren, hx - 8, hy - 8, 600, 330, 14, 16, 24);
+        gui_text(ren, hx, hy, "CBLENDER KEY REFERENCE", 244, 184, 86);
+        hy += 16;
+        gui_text(ren, hx, hy, "TAB         toggle edit mode (object <-> mesh editing)", 226, 232, 244);
+        hy += 13;
+        gui_text(ren, hx, hy, "W           cycle viewport: shaded / wireframe / both", 226, 232, 244);
+        hy += 13;
+        gui_text(ren, hx, hy, "G           toggle floor grid", 226, 232, 244);
+        hy += 13;
+        gui_text(ren, hx, hy, "A / B / N / C / M   add cube / sphere / plane / cylinder / torus", 226, 232, 244);
+        hy += 13;
+        gui_text(ren, hx, hy, "[ / ]       previous / next object      R  cycle material", 226, 232, 244);
+        hy += 13;
+        gui_text(ren, hx, hy, "Arrows      move object (object mode) or selection (edit mode)", 226, 232, 244);
+        hy += 13;
+        gui_text(ren, hx, hy, "PgUp/PgDn   move along Y        Q / E  rotate object around Y", 226, 232, 244);
+        hy += 13;
+        gui_text(ren, hx, hy, "+ / -       scale object", 226, 232, 244);
+        hy += 13;
+        gui_text(ren, hx, hy, "E           extrude selected faces       F  bevel selected faces", 226, 232, 244);
+        hy += 13;
+        gui_text(ren, hx, hy, "V           chamfer corners of selection X  delete selected faces", 226, 232, 244);
+        hy += 13;
+        gui_text(ren, hx, hy, "P           ray-trace a 960x720 still to cblender-render.png", 226, 232, 244);
+        hy += 13;
+        gui_text(ren, hx, hy, "O           export scene to cblender-export.obj", 226, 232, 244);
+        hy += 13;
+        gui_text(ren, hx, hy, "Cmd/Ctrl+S  save scene JSON   Cmd/Ctrl+Z undo  Shift+Z redo", 226, 232, 244);
+        hy += 13;
+        gui_text(ren, hx, hy, "H           toggle this reference      Esc  quit", 226, 232, 244);
+    }
+}
+
+static inline void gui_key(CbGui *g, int key, int mod, int scancode) {
+    int cmd = (mod & (SDL_KMOD_GUI | SDL_KMOD_CTRL)) != 0;
+    int shift = (mod & SDL_KMOD_SHIFT) != 0;
+    (void)scancode;
+    if (g->preview) {
+        if (key == SDLK_V || key == SDLK_ESCAPE) {
+            g->preview = 0;
+            gui_say(g, "viewport");
+        }
+        return;
+    }
+    if (cmd && key == SDLK_Z) {
+        if (shift) {
+            if (undo_redo(&g->undo, g->scene)) gui_say(g, "redo");
+            else gui_say(g, "nothing to redo");
+        } else {
+            if (undo_undo(&g->undo, g->scene)) gui_say(g, "undo");
+            else gui_say(g, "nothing to undo");
+        }
+        if (g->view.sel_obj >= g->scene->nobjs) g->view.sel_obj = g->scene->nobjs - 1;
+        g->nsel_faces = 0;
+        g->nsel_verts = 0;
+        gui_sync(g);
+        return;
+    }
+    if (cmd && key == SDLK_Y) {
+        if (undo_redo(&g->undo, g->scene)) gui_say(g, "redo");
+        else gui_say(g, "nothing to redo");
+        if (g->view.sel_obj >= g->scene->nobjs) g->view.sel_obj = g->scene->nobjs - 1;
+        g->nsel_faces = 0;
+        g->nsel_verts = 0;
+        gui_sync(g);
+        return;
+    }
+    if (cmd && key == SDLK_S) {
+        gui_save_scene(g);
+        return;
+    }
+    if (key == SDLK_ESCAPE) {
+        g->quit = 1;
+        return;
+    }
+    if (key == SDLK_H) {
+        g->show_help = !g->show_help;
+        return;
+    }
+    if (key == SDLK_TAB) {
+        g->edit_mode = !g->edit_mode;
+        g->nsel_faces = 0;
+        g->nsel_verts = 0;
+        gui_sync(g);
+        gui_say(g, g->edit_mode ? "edit mode: click a face, then E/F/V/X" : "object mode");
+        return;
+    }
+    if (key == SDLK_W) {
+        g->view.mode = (g->view.mode + 1) % 3;
+        gui_say(g, g->view.mode == CB_VIEW_SHADED ? "shaded" : (g->view.mode == CB_VIEW_WIRE ? "wireframe" : "shaded + wireframe"));
+        return;
+    }
+    if (key == SDLK_G) {
+        g->view.grid = !g->view.grid;
+        return;
+    }
+    if (key == SDLK_A) {
+        gui_add_primitive(g, 0);
+        return;
+    }
+    if (key == SDLK_B) {
+        gui_add_primitive(g, 1);
+        return;
+    }
+    if (key == SDLK_N) {
+        gui_add_primitive(g, 2);
+        return;
+    }
+    if (key == SDLK_C) {
+        gui_add_primitive(g, 3);
+        return;
+    }
+    if (key == SDLK_M) {
+        gui_add_primitive(g, 4);
+        return;
+    }
+    if (key == SDLK_LEFTBRACKET) {
+        if (g->scene->nobjs > 0) {
+            g->view.sel_obj = g->view.sel_obj <= 0 ? g->scene->nobjs - 1 : g->view.sel_obj - 1;
+            g->nsel_faces = 0;
+            g->nsel_verts = 0;
+            gui_sync(g);
+        }
+        return;
+    }
+    if (key == SDLK_RIGHTBRACKET) {
+        if (g->scene->nobjs > 0) {
+            g->view.sel_obj = g->view.sel_obj + 1 >= g->scene->nobjs ? 0 : g->view.sel_obj + 1;
+            g->nsel_faces = 0;
+            g->nsel_verts = 0;
+            gui_sync(g);
+        }
+        return;
+    }
+    if (key == SDLK_R) {
+        gui_cycle_material(g);
+        return;
+    }
+    if (key == SDLK_P) {
+        gui_render_still(g);
+        return;
+    }
+    if (key == SDLK_O) {
+        gui_export_obj(g);
+        return;
+    }
+    if (key == SDLK_E && !g->edit_mode) {
+        gui_rotate_obj(g, 15.0f);
+        return;
+    }
+    if (key == SDLK_Q) {
+        gui_rotate_obj(g, -15.0f);
+        return;
+    }
+    if (key == SDLK_EQUALS || key == SDLK_PLUS || key == SDLK_KP_PLUS) {
+        gui_scale_obj(g, 1.1f);
+        return;
+    }
+    if (key == SDLK_MINUS || key == SDLK_KP_MINUS) {
+        gui_scale_obj(g, 1.0f / 1.1f);
+        return;
+    }
+    if (g->edit_mode) {
+        if (key == SDLK_E) {
+            gui_do_extrude(g);
+        } else if (key == SDLK_F) {
+            gui_do_bevel(g);
+        } else if (key == SDLK_V) {
+            gui_do_chamfer(g);
+        } else if (key == SDLK_X) {
+            gui_do_delete_faces(g);
+        } else if (key == SDLK_LEFT) {
+            gui_move_selection(g, v3(-0.2f, 0.0f, 0.0f));
+        } else if (key == SDLK_RIGHT) {
+            gui_move_selection(g, v3(0.2f, 0.0f, 0.0f));
+        } else if (key == SDLK_UP) {
+            gui_move_selection(g, v3(0.0f, 0.0f, -0.2f));
+        } else if (key == SDLK_DOWN) {
+            gui_move_selection(g, v3(0.0f, 0.0f, 0.2f));
+        } else if (key == SDLK_PAGEUP) {
+            gui_move_selection(g, v3(0.0f, 0.2f, 0.0f));
+        } else if (key == SDLK_PAGEDOWN) {
+            gui_move_selection(g, v3(0.0f, -0.2f, 0.0f));
+        }
+    } else if (key == SDLK_LEFT) {
+        gui_move_obj(g, v3(-0.25f, 0.0f, 0.0f));
+    } else if (key == SDLK_RIGHT) {
+        gui_move_obj(g, v3(0.25f, 0.0f, 0.0f));
+    } else if (key == SDLK_UP) {
+        gui_move_obj(g, v3(0.0f, 0.0f, -0.25f));
+    } else if (key == SDLK_DOWN) {
+        gui_move_obj(g, v3(0.0f, 0.0f, 0.25f));
+    } else if (key == SDLK_PAGEUP) {
+        gui_move_obj(g, v3(0.0f, 0.25f, 0.0f));
+    } else if (key == SDLK_PAGEDOWN) {
+        gui_move_obj(g, v3(0.0f, -0.25f, 0.0f));
+    }
+}
+
+static inline void gui_events(CbGui *g) {
+    SDL_Event ev;
+    while (SDL_PollEvent(&ev)) {
+        if (ev.type == SDL_EVENT_QUIT) {
+            g->quit = 1;
+        } else if (ev.type == SDL_EVENT_KEY_DOWN) {
+            if (!ev.key.repeat) gui_key(g, (int)ev.key.key, (int)ev.key.mod, (int)ev.key.scancode);
+        } else if (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
+            float mx = ev.button.x;
+            float my = ev.button.y;
+            if (mx >= (float)CB_GUI_SIDEBAR && !g->preview) {
+                if (ev.button.button == SDL_BUTTON_LEFT) {
+                    g->drag = 1;
+                    g->last_x = mx;
+                    g->last_y = my;
+                    gui_pick(g, mx - (float)CB_GUI_SIDEBAR, my);
+                } else if (ev.button.button == SDL_BUTTON_RIGHT) {
+                    g->drag = 2;
+                    g->last_x = mx;
+                    g->last_y = my;
+                }
+            }
+        } else if (ev.type == SDL_EVENT_MOUSE_BUTTON_UP) {
+            g->drag = 0;
+        } else if (ev.type == SDL_EVENT_MOUSE_MOTION) {
+            if (g->drag != 0 && !g->preview) {
+                float mx = ev.motion.x;
+                float my = ev.motion.y;
+                float dx = mx - g->last_x;
+                float dy = my - g->last_y;
+                g->last_x = mx;
+                g->last_y = my;
+                if (g->drag == 1) gui_orbit(g, dx, dy);
+                else gui_pan(g, dx, dy);
+            }
+        } else if (ev.type == SDL_EVENT_MOUSE_WHEEL) {
+            float mx = ev.wheel.mouse_x;
+            if (mx >= (float)CB_GUI_SIDEBAR) gui_zoom(g, ev.wheel.y);
+        }
+    }
+}
+
+static inline int cb_run_gui(Scene *scene, int frames, const char *outdir) {
+    CbGui g;
+    memset(&g, 0, sizeof(g));
+    g.scene = scene;
+    g.outdir[0] = '\0';
+    if (outdir != NULL && outdir[0] != '\0') snprintf(g.outdir, sizeof(g.outdir), "%s", outdir);
+    else snprintf(g.outdir, sizeof(g.outdir), ".");
+    g.frames_left = frames;
+    if (!undo_init(&g.undo)) return 1;
+    undo_reset(&g.undo, scene);
+    g.vw = CB_GUI_W - CB_GUI_SIDEBAR;
+    g.vh = CB_GUI_H;
+    g.fb = (uint32_t *)malloc((size_t)g.vw * (size_t)g.vh * sizeof(uint32_t));
+    if (g.fb == NULL) {
+        undo_free(&g.undo);
+        return 1;
+    }
+    cb_view_default(&g.view);
+    g.view.sel_obj = scene->nobjs > 1 ? 1 : 0;
+    gui_say(&g, "ready: H shows every key");
+    if (!SDL_Init(SDL_INIT_VIDEO)) {
+        fprintf(stderr, "cblender: SDL_Init failed: %s\n", SDL_GetError());
+        free(g.fb);
+        undo_free(&g.undo);
+        return 1;
+    }
+    g.win = SDL_CreateWindow("cblender 1.0 - 3D modelling and rendering", CB_GUI_W, CB_GUI_H, SDL_WINDOW_RESIZABLE);
+    if (g.win == NULL) {
+        fprintf(stderr, "cblender: SDL_CreateWindow failed: %s\n", SDL_GetError());
+        SDL_Quit();
+        free(g.fb);
+        undo_free(&g.undo);
+        return 1;
+    }
+    g.ren = SDL_CreateRenderer(g.win, NULL);
+    if (g.ren == NULL) {
+        fprintf(stderr, "cblender: SDL_CreateRenderer failed: %s\n", SDL_GetError());
+        SDL_DestroyWindow(g.win);
+        SDL_Quit();
+        free(g.fb);
+        undo_free(&g.undo);
+        return 1;
+    }
+    g.tex = SDL_CreateTexture(g.ren, SDL_PIXELFORMAT_XRGB8888, SDL_TEXTUREACCESS_STREAMING, g.vw, g.vh);
+    if (g.tex == NULL) {
+        fprintf(stderr, "cblender: SDL_CreateTexture failed: %s\n", SDL_GetError());
+        SDL_DestroyRenderer(g.ren);
+        SDL_DestroyWindow(g.win);
+        SDL_Quit();
+        free(g.fb);
+        undo_free(&g.undo);
+        return 1;
+    }
+    SDL_SetTextureScaleMode(g.tex, SDL_SCALEMODE_LINEAR);
+    g.ptex = SDL_CreateTexture(g.ren, SDL_PIXELFORMAT_XRGB8888, SDL_TEXTUREACCESS_STREAMING, 960, 720);
+    if (g.ptex != NULL) SDL_SetTextureScaleMode(g.ptex, SDL_SCALEMODE_LINEAR);
+    int rc = 0;
+    while (!g.quit) {
+        gui_events(&g);
+        if (g.quit) break;
+        gui_sync(&g);
+        cb_viewport(g.scene, &g.view, g.vw, g.vh, g.fb);
+        SDL_UpdateTexture(g.tex, NULL, g.fb, g.vw * 4);
+        SDL_SetRenderDrawColor(g.ren, 12, 14, 20, 255);
+        SDL_RenderClear(g.ren);
+        SDL_FRect dst;
+        dst.x = (float)CB_GUI_SIDEBAR;
+        dst.y = 0.0f;
+        dst.w = (float)g.vw;
+        dst.h = (float)g.vh;
+        if (g.preview && g.pfb != NULL && g.ptex != NULL) {
+            /* letterbox the 960x720 still inside the viewport */
+            float scale = (float)g.vw / 960.0f;
+            float ph = 720.0f * scale;
+            if (ph > (float)g.vh) {
+                scale = (float)g.vh / 720.0f;
+                ph = (float)g.vh;
+            }
+            SDL_UpdateTexture(g.ptex, NULL, g.pfb, 960 * 4);
+            dst.w = 960.0f * scale;
+            dst.h = ph;
+            dst.x = (float)CB_GUI_SIDEBAR + ((float)g.vw - dst.w) * 0.5f;
+            dst.y = ((float)g.vh - ph) * 0.5f;
+            SDL_RenderTexture(g.ren, g.ptex, NULL, &dst);
+        } else {
+            SDL_RenderTexture(g.ren, g.tex, NULL, &dst);
+        }
+        gui_draw_sidebar(&g);
+        gui_draw_hud(&g);
+        SDL_RenderPresent(g.ren);
+        if (g.frames_left > 0) {
+            g.frames_left--;
+            if (g.frames_left == 0) break;
+        }
+    }
+    SDL_DestroyTexture(g.tex);
+    if (g.ptex != NULL) SDL_DestroyTexture(g.ptex);
+    SDL_DestroyRenderer(g.ren);
+    SDL_DestroyWindow(g.win);
+    SDL_Quit();
+    if (g.pfb != NULL) free(g.pfb);
+    free(g.fb);
+    undo_free(&g.undo);
+    return rc;
+}
+
+#endif

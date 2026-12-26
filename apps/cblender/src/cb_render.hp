@@ -1,0 +1,988 @@
+/* cb_render.hp — software rasterizer viewport, BVH ray tracer and PNG writer.
+ *
+ * The viewport is a z-buffered triangle rasterizer with per-pixel Phong
+ * shading (interpolated world position + normal), wireframe overlay, ground
+ * grid, selection outlines and edit-mode vertex/face highlights.
+ * The offline renderer traces primary + shadow rays through a median-split
+ * BVH with stratified supersampling.
+ */
+#ifndef CB_RENDER_HP
+#define CB_RENDER_HP
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include <zlib.h>
+#include "cb_scene.hp"
+
+#define CB_VIEW_SHADED 0
+#define CB_VIEW_WIRE 1
+#define CB_VIEW_BOTH 2
+#define CB_NEAR 0.06f
+
+typedef struct CamBasis {
+    Vec3 eye;
+    Vec3 f;
+    Vec3 r;
+    Vec3 u;
+    float tan_half;
+    float aspect;
+} CamBasis;
+
+static inline CamBasis cam_basis(const Scene *s, int w, int h) {
+    CamBasis cb;
+    cb.eye = s->cam.pos;
+    cb.f = v3_norm(v3_sub(s->cam.target, s->cam.pos));
+    Vec3 r = v3_cross(cb.f, s->cam.up);
+    if (v3_len2(r) < 1e-8f) r = v3_cross(cb.f, v3(0.0f, 0.0f, 1.0f));
+    cb.r = v3_norm(r);
+    cb.u = v3_cross(cb.r, cb.f);
+    float fov = cb_radians(s->cam.fov_deg);
+    cb.tan_half = tanf(fov * 0.5f);
+    if (cb.tan_half < 1e-4f) cb.tan_half = 1e-4f;
+    cb.aspect = (float)w / (float)(h > 0 ? h : 1);
+    return cb;
+}
+
+#define CB_MAX_SEL 128
+
+typedef struct CbView {
+    int mode;
+    int sel_obj;
+    int edit_mode;
+    int sel_faces[CB_MAX_SEL];
+    int nsel_faces;
+    int sel_verts[CB_MAX_SEL];
+    int nsel_verts;
+    int grid;
+} CbView;
+
+static inline void cb_view_default(CbView *v) {
+    memset(v, 0, sizeof(*v));
+    v->mode = CB_VIEW_SHADED;
+    v->sel_obj = -1;
+    v->grid = 1;
+}
+
+typedef struct Raster {
+    uint32_t *px;
+    float *zb;
+    int w;
+    int h;
+    CamBasis cam;
+    const Scene *s;
+} Raster;
+
+typedef struct RSVert {
+    Vec3 vp;
+    Vec3 wp;
+    Vec3 n;
+} RSVert;
+
+static inline void rs_project(const Raster *rs, Vec3 vp, float *sx, float *sy, float *z) {
+    float d = -vp.z;
+    if (d < 1e-5f) d = 1e-5f;
+    float fx = (float)rs->w * 0.5f;
+    float fy = (float)rs->h * 0.5f;
+    *sx = fx + (vp.x / (d * rs->cam.tan_half * rs->cam.aspect)) * fx;
+    *sy = fy - (vp.y / (d * rs->cam.tan_half)) * fy;
+    *z = d;
+}
+
+static inline Vec3 cb_shade_point(const Scene *s, Vec3 wp, Vec3 n, Vec3 view, const Material *m) {
+    float amb = s->ambient;
+    Vec3 col = v3(m->r * amb, m->g * amb, m->b * amb);
+    for (int i = 0; i < s->nlights; i++) {
+        Light l = s->lights[i];
+        Vec3 L;
+        float att = l.intensity;
+        if (l.type == 0) {
+            L = v3_scale(l.dir, -1.0f);
+        } else {
+            Vec3 d = v3_sub(l.pos, wp);
+            float d2 = v3_len2(d);
+            L = v3_norm(d);
+            att = l.intensity / (1.0f + 0.05f * d2);
+        }
+        float ndl = v3_dot(n, L);
+        if (ndl > 0.0f) {
+            col.x += m->r * l.r * att * ndl;
+            col.y += m->g * l.g * att * ndl;
+            col.z += m->b * l.b * att * ndl;
+            if (m->spec > 0.0f) {
+                Vec3 h = v3_norm(v3_add(L, view));
+                float ndh = v3_dot(n, h);
+                if (ndh > 0.55f) {
+                    float sp = powf(ndh, m->shin) * m->spec * att;
+                    col.x += l.r * sp;
+                    col.y += l.g * sp;
+                    col.z += l.b * sp;
+                }
+            }
+        }
+    }
+    col.x += m->r * m->emis;
+    col.y += m->g * m->emis;
+    col.z += m->b * m->emis;
+    return col;
+}
+
+static inline void rs_line(Raster *rs, Vec3 va, Vec3 vb, uint32_t color, float zscale) {
+    /* clip against the near plane (view-space z = -CB_NEAR) */
+    float za = -va.z;
+    float zb2 = -vb.z;
+    if (za < CB_NEAR && zb2 < CB_NEAR) return;
+    if (za < CB_NEAR) {
+        float t = (CB_NEAR - za) / (zb2 - za);
+        va = v3_lerp(va, vb, t);
+    } else if (zb2 < CB_NEAR) {
+        float t = (CB_NEAR - zb2) / (za - zb2);
+        vb = v3_lerp(vb, va, t);
+    }
+    float x0, y0, z0, x1, y1, z1;
+    rs_project(rs, va, &x0, &y0, &z0);
+    rs_project(rs, vb, &x1, &y1, &z1);
+    float dx = x1 - x0;
+    float dy = y1 - y0;
+    int steps = (int)(fabsf(dx) > fabsf(dy) ? fabsf(dx) : fabsf(dy));
+    if (steps < 1) steps = 1;
+    if (steps > rs->w + rs->h) steps = rs->w + rs->h;
+    int r = (int)((color >> 16) & 255);
+    int g = (int)((color >> 8) & 255);
+    int b = (int)(color & 255);
+    for (int i = 0; i <= steps; i++) {
+        float t = (float)i / (float)steps;
+        int x = (int)(x0 + dx * t + 0.5f);
+        int y = (int)(y0 + dy * t + 0.5f);
+        if (x < 0 || y < 0 || x >= rs->w || y >= rs->h) continue;
+        float z = z0 + (z1 - z0) * t;
+        size_t idx = (size_t)y * (size_t)rs->w + (size_t)x;
+        if (z * zscale <= rs->zb[idx]) {
+            rs->px[idx] = cb_pack_rgb(r, g, b);
+        }
+    }
+}
+
+static inline void rs_dot(Raster *rs, Vec3 vp, uint32_t color, int half, float zscale) {
+    if (-vp.z < CB_NEAR) return;
+    float x, y, z;
+    rs_project(rs, vp, &x, &y, &z);
+    int cx = (int)(x + 0.5f);
+    int cy = (int)(y + 0.5f);
+    int r = (int)((color >> 16) & 255);
+    int g = (int)((color >> 8) & 255);
+    int b = (int)(color & 255);
+    for (int dy = -half; dy <= half; dy++) {
+        for (int dx = -half; dx <= half; dx++) {
+            int px = cx + dx;
+            int py = cy + dy;
+            if (px < 0 || py < 0 || px >= rs->w || py >= rs->h) continue;
+            size_t idx = (size_t)py * (size_t)rs->w + (size_t)px;
+            if (z * zscale <= rs->zb[idx]) {
+                rs->px[idx] = cb_pack_rgb(r, g, b);
+            }
+        }
+    }
+}
+
+/* Sutherland–Hodgman clip of a triangle against the near plane. */
+static inline int rs_clip_near(RSVert in[3], RSVert out[4]) {
+    int n = 0;
+    for (int i = 0; i < 3; i++) {
+        RSVert a = in[i];
+        RSVert b = in[(i + 1) % 3];
+        int ina = a.vp.z <= -CB_NEAR;
+        int inb = b.vp.z <= -CB_NEAR;
+        if (ina && n < 4) out[n++] = a;
+        if (ina != inb) {
+            float t = (-CB_NEAR - a.vp.z) / (b.vp.z - a.vp.z);
+            RSVert m;
+            m.vp = v3_lerp(a.vp, b.vp, t);
+            m.wp = v3_lerp(a.wp, b.wp, t);
+            m.n = v3_norm(v3_lerp(a.n, b.n, t));
+            if (n < 4) out[n++] = m;
+        }
+    }
+    return n;
+}
+
+static inline float rs_edge(float ax, float ay, float bx, float by, float px, float py) {
+    return (bx - ax) * (py - ay) - (by - ay) * (px - ax);
+}
+
+static inline void rs_tri(Raster *rs, RSVert a, RSVert b, RSVert c, const Material *m, int tint) {
+    float ax, ay, az, bx, by, bz, cx, cy, cz;
+    rs_project(rs, a.vp, &ax, &ay, &az);
+    rs_project(rs, b.vp, &bx, &by, &bz);
+    rs_project(rs, c.vp, &cx, &cy, &cz);
+    float area = rs_edge(ax, ay, bx, by, cx, cy);
+    if (fabsf(area) < 1e-7f) return;
+    float minx = ax < bx ? ax : bx;
+    if (cx < minx) minx = cx;
+    float maxx = ax > bx ? ax : bx;
+    if (cx > maxx) maxx = cx;
+    float miny = ay < by ? ay : by;
+    if (cy < miny) miny = cy;
+    float maxy = ay > by ? ay : by;
+    if (cy > maxy) maxy = cy;
+    int x0 = (int)floorf(minx);
+    int x1 = (int)ceilf(maxx);
+    int y0 = (int)floorf(miny);
+    int y1 = (int)ceilf(maxy);
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 >= rs->w) x1 = rs->w - 1;
+    if (y1 >= rs->h) y1 = rs->h - 1;
+    if (x0 > x1 || y0 > y1) return;
+    float iza = 1.0f / az;
+    float izb = 1.0f / bz;
+    float izc = 1.0f / cz;
+    float inv_area = 1.0f / area;
+    for (int y = y0; y <= y1; y++) {
+        float py = (float)y + 0.5f;
+        for (int x = x0; x <= x1; x++) {
+            float px = (float)x + 0.5f;
+            float wa = rs_edge(bx, by, cx, cy, px, py) * inv_area;
+            float wb = rs_edge(cx, cy, ax, ay, px, py) * inv_area;
+            float wc = rs_edge(ax, ay, bx, by, px, py) * inv_area;
+            if (wa < 0.0f || wb < 0.0f || wc < 0.0f) continue;
+            float iz = wa * iza + wb * izb + wc * izc;
+            if (iz <= 1e-9f) continue;
+            float depth = 1.0f / iz;
+            size_t idx = (size_t)y * (size_t)rs->w + (size_t)x;
+            if (depth >= rs->zb[idx]) continue;
+            float pa = wa * iza / iz;
+            float pb = wb * izb / iz;
+            float pc = wc * izc / iz;
+            Vec3 wp = v3_add(v3_add(v3_scale(a.wp, pa), v3_scale(b.wp, pb)), v3_scale(c.wp, pc));
+            Vec3 nn = v3_add(v3_add(v3_scale(a.n, pa), v3_scale(b.n, pb)), v3_scale(c.n, pc));
+            Vec3 n = v3_norm(nn);
+            Vec3 view = v3_norm(v3_sub(rs->cam.eye, wp));
+            if (v3_dot(n, view) < 0.0f) n = v3_scale(n, -1.0f);
+            Vec3 col = cb_shade_point(rs->s, wp, n, view, m);
+            if (tint) {
+                col.x = col.x * 0.55f + 0.45f * 1.0f;
+                col.y = col.y * 0.55f + 0.45f * 0.62f;
+                col.z = col.z * 0.55f + 0.45f * 0.18f;
+            }
+            rs->zb[idx] = depth;
+            rs->px[idx] = cb_pack_float(col.x, col.y, col.z);
+        }
+    }
+}
+
+static inline void rs_poly_tri(Raster *rs, RSVert a, RSVert b, RSVert c, const Material *m, int tint) {
+    RSVert in[3];
+    in[0] = a;
+    in[1] = b;
+    in[2] = c;
+    RSVert out[4];
+    int n = rs_clip_near(in, out);
+    for (int i = 1; i + 1 < n; i++) {
+        rs_tri(rs, out[0], out[i], out[i + 1], m, tint);
+    }
+}
+
+static inline int cb_view_has_face(const CbView *v, int fi) {
+    for (int i = 0; i < v->nsel_faces; i++) {
+        if (v->sel_faces[i] == fi) return 1;
+    }
+    return 0;
+}
+
+static inline int cb_view_has_vert(const CbView *v, int vi) {
+    for (int i = 0; i < v->nsel_verts; i++) {
+        if (v->sel_verts[i] == vi) return 1;
+    }
+    return 0;
+}
+
+/* Render the scene viewport into an XRGB8888 buffer of w*h pixels. */
+static inline int cb_viewport(const Scene *s, const CbView *v, int w, int h, uint32_t *px) {
+    if (w <= 0 || h <= 0 || px == NULL) return 0;
+    size_t npix = (size_t)w * (size_t)h;
+    float *zb = (float *)malloc(npix * sizeof(float));
+    if (zb == NULL) return 0;
+    for (size_t i = 0; i < npix; i++) zb[i] = 1e30f;
+    int tr = (int)((s->bg_top >> 16) & 255);
+    int tg = (int)((s->bg_top >> 8) & 255);
+    int tb = (int)(s->bg_top & 255);
+    int br = (int)((s->bg_bottom >> 16) & 255);
+    int bg = (int)((s->bg_bottom >> 8) & 255);
+    int bb = (int)(s->bg_bottom & 255);
+    for (int y = 0; y < h; y++) {
+        float t = (float)y / (float)(h > 1 ? h - 1 : 1);
+        uint32_t c = cb_pack_rgb((int)(tr + (br - tr) * t), (int)(tg + (bg - tg) * t), (int)(tb + (bb - tb) * t));
+        uint32_t *row = px + (size_t)y * (size_t)w;
+        for (int x = 0; x < w; x++) row[x] = c;
+    }
+    Raster rs;
+    rs.px = px;
+    rs.zb = zb;
+    rs.w = w;
+    rs.h = h;
+    rs.cam = cam_basis(s, w, h);
+    rs.s = s;
+
+    if (v->grid) {
+        for (int i = -6; i <= 6; i++) {
+            float f = (float)i;
+            uint32_t cz = i == 0 ? cb_pack_rgb(70, 96, 150) : cb_pack_rgb(46, 54, 74);
+            uint32_t cx = i == 0 ? cb_pack_rgb(150, 76, 76) : cb_pack_rgb(46, 54, 74);
+            Vec3 a = v3(f, 0.002f, -6.0f);
+            Vec3 b = v3(f, 0.002f, 6.0f);
+            Vec3 av = v3(v3_dot(v3_sub(a, rs.cam.eye), rs.cam.r), v3_dot(v3_sub(a, rs.cam.eye), rs.cam.u), -v3_dot(v3_sub(a, rs.cam.eye), rs.cam.f));
+            Vec3 bv = v3(v3_dot(v3_sub(b, rs.cam.eye), rs.cam.r), v3_dot(v3_sub(b, rs.cam.eye), rs.cam.u), -v3_dot(v3_sub(b, rs.cam.eye), rs.cam.f));
+            rs_line(&rs, av, bv, cz, 1.0f);
+            Vec3 c = v3(-6.0f, 0.002f, f);
+            Vec3 d = v3(6.0f, 0.002f, f);
+            Vec3 cv = v3(v3_dot(v3_sub(c, rs.cam.eye), rs.cam.r), v3_dot(v3_sub(c, rs.cam.eye), rs.cam.u), -v3_dot(v3_sub(c, rs.cam.eye), rs.cam.f));
+            Vec3 dv = v3(v3_dot(v3_sub(d, rs.cam.eye), rs.cam.r), v3_dot(v3_sub(d, rs.cam.eye), rs.cam.u), -v3_dot(v3_sub(d, rs.cam.eye), rs.cam.f));
+            rs_line(&rs, cv, dv, cx, 1.0f);
+        }
+    }
+
+    float wire_z = v->mode == CB_VIEW_WIRE ? 1e12f : 0.997f;
+    /* draw near objects first so the z-buffer rejects hidden floor fragments */
+    int order[CB_MAX_OBJECTS];
+    int norder = 0;
+    for (int oi = 0; oi < s->nobjs && oi < CB_MAX_OBJECTS; oi++) {
+        if (!s->objs[oi].has_mesh || !s->objs[oi].visible) continue;
+        order[norder++] = oi;
+    }
+    for (int a = 0; a < norder; a++) {
+        for (int b = a + 1; b < norder; b++) {
+            Vec3 da = v3_sub(s->objs[order[a]].pos, rs.cam.eye);
+            Vec3 db = v3_sub(s->objs[order[b]].pos, rs.cam.eye);
+            if (v3_len2(db) < v3_len2(da)) {
+                int tmp = order[a];
+                order[a] = order[b];
+                order[b] = tmp;
+            }
+        }
+    }
+    for (int oi_pos = 0; oi_pos < norder; oi_pos++) {
+        int oi = order[oi_pos];
+        const Obj *o = &s->objs[oi];
+        if (!o->has_mesh || !o->visible) continue;
+        Mat4 wm = scene_obj_matrix(s, oi);
+        Vec3 *vn = NULL;
+        if (o->mesh.smooth && o->mesh.nv > 0) {
+            vn = (Vec3 *)malloc((size_t)o->mesh.nv * sizeof(Vec3));
+            if (vn != NULL) {
+                mesh_vertex_normals(&o->mesh, vn);
+                for (int i = 0; i < o->mesh.nv; i++) vn[i] = m4_normal(wm, vn[i]);
+            }
+        }
+        int active = (oi == v->sel_obj);
+        const Material *m = &s->mats[o->mat];
+        for (int fi = 0; fi < o->mesh.nf; fi++) {
+            int sides = mesh_face_sides(&o->mesh, fi);
+            Vec3 wp[CB_MAX_FACE_SIDES];
+            RSVert rv[CB_MAX_FACE_SIDES];
+            for (int k = 0; k < sides; k++) {
+                int vi = mesh_face_index(&o->mesh, fi, k);
+                wp[k] = m4_point(wm, o->mesh.pos[vi]);
+            }
+            Vec3 fn = mesh_face_normal(&o->mesh, fi);
+            fn = m4_normal(wm, fn);
+            for (int k = 0; k < sides; k++) {
+                Vec3 p = wp[k];
+                Vec3 d = v3_sub(p, rs.cam.eye);
+                rv[k].wp = p;
+                rv[k].vp = v3(v3_dot(d, rs.cam.r), v3_dot(d, rs.cam.u), -v3_dot(d, rs.cam.f));
+                int vi = mesh_face_index(&o->mesh, fi, k);
+                if (vn != NULL) rv[k].n = vn[vi];
+                else rv[k].n = fn;
+            }
+            int tint = (v->edit_mode && active && cb_view_has_face(v, fi)) ? 1 : 0;
+            if (v->mode != CB_VIEW_WIRE) {
+                for (int k = 1; k + 1 < sides; k++) rs_poly_tri(&rs, rv[0], rv[k], rv[k + 1], m, tint);
+            }
+            if (v->mode != CB_VIEW_SHADED) {
+                uint32_t wc = v->mode == CB_VIEW_WIRE ? cb_pack_rgb(150, 178, 224) : cb_pack_rgb(16, 20, 28);
+                for (int k = 0; k < sides; k++) {
+                    rs_line(&rs, rv[k].vp, rv[(k + 1) % sides].vp, wc, wire_z);
+                }
+            }
+        }
+        if (v->edit_mode && active) {
+            /* topology overlay: edges + vertices of the active object */
+            for (int fi = 0; fi < o->mesh.nf; fi++) {
+                int sides = mesh_face_sides(&o->mesh, fi);
+                int sel = cb_view_has_face(v, fi);
+                uint32_t ec = sel ? cb_pack_rgb(255, 176, 64) : cb_pack_rgb(150, 162, 184);
+                for (int k = 0; k < sides; k++) {
+                    Vec3 p0 = m4_point(wm, o->mesh.pos[mesh_face_index(&o->mesh, fi, k)]);
+                    Vec3 p1 = m4_point(wm, o->mesh.pos[mesh_face_index(&o->mesh, fi, (k + 1) % sides)]);
+                    Vec3 d0 = v3_sub(p0, rs.cam.eye);
+                    Vec3 d1 = v3_sub(p1, rs.cam.eye);
+                    Vec3 a = v3(v3_dot(d0, rs.cam.r), v3_dot(d0, rs.cam.u), -v3_dot(d0, rs.cam.f));
+                    Vec3 b = v3(v3_dot(d1, rs.cam.r), v3_dot(d1, rs.cam.u), -v3_dot(d1, rs.cam.f));
+                    rs_line(&rs, a, b, ec, 0.985f);
+                }
+            }
+            for (int vi = 0; vi < o->mesh.nv; vi++) {
+                Vec3 p = m4_point(wm, o->mesh.pos[vi]);
+                Vec3 d = v3_sub(p, rs.cam.eye);
+                Vec3 pv = v3(v3_dot(d, rs.cam.r), v3_dot(d, rs.cam.u), -v3_dot(d, rs.cam.f));
+                int sel = cb_view_has_vert(v, vi);
+                rs_dot(&rs, pv, sel ? cb_pack_rgb(255, 210, 90) : cb_pack_rgb(232, 236, 246), sel ? 3 : 2, 0.98f);
+            }
+        } else if (active) {
+            for (int fi = 0; fi < o->mesh.nf; fi++) {
+                int sides = mesh_face_sides(&o->mesh, fi);
+                for (int k = 0; k < sides; k++) {
+                    Vec3 p0 = m4_point(wm, o->mesh.pos[mesh_face_index(&o->mesh, fi, k)]);
+                    Vec3 p1 = m4_point(wm, o->mesh.pos[mesh_face_index(&o->mesh, fi, (k + 1) % sides)]);
+                    Vec3 d0 = v3_sub(p0, rs.cam.eye);
+                    Vec3 d1 = v3_sub(p1, rs.cam.eye);
+                    Vec3 a = v3(v3_dot(d0, rs.cam.r), v3_dot(d0, rs.cam.u), -v3_dot(d0, rs.cam.f));
+                    Vec3 b = v3(v3_dot(d1, rs.cam.r), v3_dot(d1, rs.cam.u), -v3_dot(d1, rs.cam.f));
+                    rs_line(&rs, a, b, cb_pack_rgb(255, 176, 64), 0.99f);
+                }
+            }
+        }
+        if (vn != NULL) free(vn);
+    }
+    free(zb);
+    return 1;
+}
+
+/* ---------------------------------------------------------------- ray tracer */
+
+typedef struct RTri {
+    Vec3 p0;
+    Vec3 p1;
+    Vec3 p2;
+    Vec3 n0;
+    Vec3 n1;
+    Vec3 n2;
+    int mat;
+    int smooth;
+} RTri;
+
+typedef struct RBvhNode {
+    Vec3 mn;
+    Vec3 mx;
+    int left;
+    int right;
+    int start;
+    int count;
+} RBvhNode;
+
+typedef struct RTracer {
+    const Scene *s;
+    RTri *tris;
+    int ntris;
+    int *order;
+    RBvhNode *nodes;
+    int nnodes;
+    int cap_nodes;
+    int use_bvh;
+} RTracer;
+
+static inline void rt_free(RTracer *tr) {
+    if (tr->tris != NULL) free(tr->tris);
+    if (tr->order != NULL) free(tr->order);
+    if (tr->nodes != NULL) free(tr->nodes);
+    tr->tris = NULL;
+    tr->order = NULL;
+    tr->nodes = NULL;
+    tr->ntris = 0;
+    tr->nnodes = 0;
+}
+
+static inline int rt_count_tris(const Scene *s) {
+    int total = 0;
+    for (int oi = 0; oi < s->nobjs; oi++) {
+        const Obj *o = &s->objs[oi];
+        if (!o->has_mesh || !o->visible) continue;
+        for (int fi = 0; fi < o->mesh.nf; fi++) {
+            int sides = mesh_face_sides(&o->mesh, fi);
+            if (sides >= 3) total += sides - 2;
+        }
+    }
+    return total;
+}
+
+static inline int rt_build(RTracer *tr, const Scene *s, int use_bvh) {
+    tr->s = s;
+    tr->tris = NULL;
+    tr->order = NULL;
+    tr->nodes = NULL;
+    tr->ntris = 0;
+    tr->nnodes = 0;
+    tr->cap_nodes = 0;
+    tr->use_bvh = use_bvh;
+    int count = rt_count_tris(s);
+    if (count <= 0) return 1;
+    tr->tris = (RTri *)malloc((size_t)count * sizeof(RTri));
+    if (tr->tris == NULL) return 0;
+    int t = 0;
+    for (int oi = 0; oi < s->nobjs; oi++) {
+        const Obj *o = &s->objs[oi];
+        if (!o->has_mesh || !o->visible) continue;
+        Mat4 wm = scene_obj_matrix(s, oi);
+        Vec3 *vn = NULL;
+        if (o->mesh.smooth && o->mesh.nv > 0) {
+            vn = (Vec3 *)malloc((size_t)o->mesh.nv * sizeof(Vec3));
+            if (vn != NULL) {
+                mesh_vertex_normals(&o->mesh, vn);
+                for (int i = 0; i < o->mesh.nv; i++) vn[i] = m4_normal(wm, vn[i]);
+            }
+        }
+        for (int fi = 0; fi < o->mesh.nf; fi++) {
+            int sides = mesh_face_sides(&o->mesh, fi);
+            if (sides < 3) continue;
+            int i0 = mesh_face_index(&o->mesh, fi, 0);
+            Vec3 p0 = m4_point(wm, o->mesh.pos[i0]);
+            Vec3 fn = m4_normal(wm, mesh_face_normal(&o->mesh, fi));
+            Vec3 n0 = fn;
+            if (vn != NULL) n0 = vn[i0];
+            for (int k = 1; k + 1 < sides; k++) {
+                int i1 = mesh_face_index(&o->mesh, fi, k);
+                int i2 = mesh_face_index(&o->mesh, fi, k + 1);
+                RTri *tt = &tr->tris[t];
+                tt->p0 = p0;
+                tt->p1 = m4_point(wm, o->mesh.pos[i1]);
+                tt->p2 = m4_point(wm, o->mesh.pos[i2]);
+                tt->n0 = n0;
+                tt->n1 = vn != NULL ? vn[i1] : fn;
+                tt->n2 = vn != NULL ? vn[i2] : fn;
+                tt->mat = o->mat;
+                tt->smooth = vn != NULL ? 1 : 0;
+                t++;
+            }
+        }
+        if (vn != NULL) free(vn);
+    }
+    tr->ntris = t;
+    if (!use_bvh) return 1;
+    tr->order = (int *)malloc((size_t)t * sizeof(int));
+    tr->cap_nodes = t * 2 + 4;
+    tr->nodes = (RBvhNode *)malloc((size_t)tr->cap_nodes * sizeof(RBvhNode));
+    if (tr->order == NULL || tr->nodes == NULL) {
+        rt_free(tr);
+        return 0;
+    }
+    for (int i = 0; i < t; i++) tr->order[i] = i;
+    return 1;
+}
+
+static inline Vec3 rt_centroid(const RTri *t) {
+    return v3((t->p0.x + t->p1.x + t->p2.x) / 3.0f, (t->p0.y + t->p1.y + t->p2.y) / 3.0f, (t->p0.z + t->p1.z + t->p2.z) / 3.0f);
+}
+
+static inline int rt_build_node(RTracer *tr, int start, int count, int depth) {
+    int ni = tr->nnodes;
+    tr->nnodes++;
+    RTri f0 = tr->tris[tr->order[start]];
+    Vec3 mn = f0.p0;
+    Vec3 mx = f0.p0;
+    Vec3 cmn = rt_centroid(&tr->tris[tr->order[start]]);
+    Vec3 cmx = cmn;
+    for (int i = start; i < start + count; i++) {
+        const RTri *tt = &tr->tris[tr->order[i]];
+        mn = v3_min(mn, v3_min(tt->p0, v3_min(tt->p1, tt->p2)));
+        mx = v3_max(mx, v3_max(tt->p0, v3_max(tt->p1, tt->p2)));
+        Vec3 c = rt_centroid(tt);
+        cmn = v3_min(cmn, c);
+        cmx = v3_max(cmx, c);
+    }
+    RBvhNode *node = &tr->nodes[ni];
+    node->mn = mn;
+    node->mx = mx;
+    node->left = -1;
+    node->right = -1;
+    node->start = start;
+    node->count = count;
+    if (count <= 4 || depth >= 24) return ni;
+    float ex = cmx.x - cmn.x;
+    float ey = cmx.y - cmn.y;
+    float ez = cmx.z - cmn.z;
+    int axis = 0;
+    float ext = ex;
+    if (ey > ext) {
+        axis = 1;
+        ext = ey;
+    }
+    if (ez > ext) {
+        axis = 2;
+        ext = ez;
+    }
+    if (ext < 1e-6f) return ni;
+    float mid = axis == 0 ? (cmn.x + cmx.x) * 0.5f : (axis == 1 ? (cmn.y + cmx.y) * 0.5f : (cmn.z + cmx.z) * 0.5f);
+    int i = start;
+    int j = start + count - 1;
+    while (i <= j) {
+        Vec3 c = rt_centroid(&tr->tris[tr->order[i]]);
+        float v = axis == 0 ? c.x : (axis == 1 ? c.y : c.z);
+        if (v < mid) {
+            i++;
+        } else {
+            int tmp = tr->order[i];
+            tr->order[i] = tr->order[j];
+            tr->order[j] = tmp;
+            j--;
+        }
+    }
+    int left_count = i - start;
+    if (left_count <= 0 || left_count >= count) left_count = count / 2;
+    int li = rt_build_node(tr, start, left_count, depth + 1);
+    int ri = rt_build_node(tr, start + left_count, count - left_count, depth + 1);
+    node = &tr->nodes[ni];
+    node->left = li;
+    node->right = ri;
+    node->count = 0;
+    node->start = 0;
+    return ni;
+}
+
+static inline int ray_box(Ray r, Vec3 mn, Vec3 mx, float tmax) {
+    float t0 = 0.0f;
+    float t1 = tmax;
+    if (fabsf(r.d.x) < 1e-12f) {
+        if (r.o.x < mn.x || r.o.x > mx.x) return 0;
+    } else {
+        float inv = 1.0f / r.d.x;
+        float a = (mn.x - r.o.x) * inv;
+        float b = (mx.x - r.o.x) * inv;
+        if (a > b) {
+            float tmp = a;
+            a = b;
+            b = tmp;
+        }
+        if (a > t0) t0 = a;
+        if (b < t1) t1 = b;
+        if (t0 > t1) return 0;
+    }
+    if (fabsf(r.d.y) < 1e-12f) {
+        if (r.o.y < mn.y || r.o.y > mx.y) return 0;
+    } else {
+        float inv = 1.0f / r.d.y;
+        float a = (mn.y - r.o.y) * inv;
+        float b = (mx.y - r.o.y) * inv;
+        if (a > b) {
+            float tmp = a;
+            a = b;
+            b = tmp;
+        }
+        if (a > t0) t0 = a;
+        if (b < t1) t1 = b;
+        if (t0 > t1) return 0;
+    }
+    if (fabsf(r.d.z) < 1e-12f) {
+        if (r.o.z < mn.z || r.o.z > mx.z) return 0;
+    } else {
+        float inv = 1.0f / r.d.z;
+        float a = (mn.z - r.o.z) * inv;
+        float b = (mx.z - r.o.z) * inv;
+        if (a > b) {
+            float tmp = a;
+            a = b;
+            b = tmp;
+        }
+        if (a > t0) t0 = a;
+        if (b < t1) t1 = b;
+        if (t0 > t1) return 0;
+    }
+    return 1;
+}
+
+static inline int rt_tri_hit(const RTri *tt, Ray r, float tmax, float *t_out, float *u_out, float *v_out) {
+    Vec3 e1 = v3_sub(tt->p1, tt->p0);
+    Vec3 e2 = v3_sub(tt->p2, tt->p0);
+    Vec3 pv = v3_cross(r.d, e2);
+    float det = v3_dot(e1, pv);
+    if (fabsf(det) < 1e-12f) return 0;
+    float inv = 1.0f / det;
+    Vec3 tv = v3_sub(r.o, tt->p0);
+    float u = v3_dot(tv, pv) * inv;
+    if (u < 0.0f || u > 1.0f) return 0;
+    Vec3 qv = v3_cross(tv, e1);
+    float v = v3_dot(r.d, qv) * inv;
+    if (v < 0.0f || u + v > 1.0f) return 0;
+    float t = v3_dot(e2, qv) * inv;
+    if (t < 1e-4f || t > tmax) return 0;
+    *t_out = t;
+    *u_out = u;
+    *v_out = v;
+    return 1;
+}
+
+/* Nearest hit. Returns 1 on hit. */
+static inline int rt_nearest(RTracer *tr, Ray r, float tmax, float *t_out, int *tri_out, float *u_out, float *v_out) {
+    float best = tmax;
+    int btri = -1;
+    float bu = 0.0f;
+    float bv = 0.0f;
+    if (!tr->use_bvh || tr->nnodes <= 0) {
+        for (int i = 0; i < tr->ntris; i++) {
+            float t, u, v;
+            if (rt_tri_hit(&tr->tris[i], r, best, &t, &u, &v)) {
+                best = t;
+                btri = i;
+                bu = u;
+                bv = v;
+            }
+        }
+    } else {
+        int stack[64];
+        int sp = 0;
+        stack[sp++] = 0;
+        while (sp > 0) {
+            int ni = stack[--sp];
+            if (ni < 0 || ni >= tr->nnodes) continue;
+            RBvhNode node = tr->nodes[ni];
+            if (!ray_box(r, node.mn, node.mx, best)) continue;
+            if (node.count > 0) {
+                for (int k = node.start; k < node.start + node.count; k++) {
+                    int ti = tr->order[k];
+                    float t, u, v;
+                    if (rt_tri_hit(&tr->tris[ti], r, best, &t, &u, &v)) {
+                        best = t;
+                        btri = ti;
+                        bu = u;
+                        bv = v;
+                    }
+                }
+            } else {
+                if (sp < 62) {
+                    stack[sp++] = node.left;
+                    stack[sp++] = node.right;
+                }
+            }
+        }
+    }
+    if (btri < 0) return 0;
+    *t_out = best;
+    *tri_out = btri;
+    *u_out = bu;
+    *v_out = bv;
+    return 1;
+}
+
+/* Any-hit test for shadow rays. */
+static inline int rt_occluded(RTracer *tr, Ray r, float tmax) {
+    if (!tr->use_bvh || tr->nnodes <= 0) {
+        for (int i = 0; i < tr->ntris; i++) {
+            float t, u, v;
+            if (rt_tri_hit(&tr->tris[i], r, tmax, &t, &u, &v)) return 1;
+        }
+        return 0;
+    }
+    int stack[64];
+    int sp = 0;
+    stack[sp++] = 0;
+    while (sp > 0) {
+        int ni = stack[--sp];
+        if (ni < 0 || ni >= tr->nnodes) continue;
+        RBvhNode node = tr->nodes[ni];
+        if (!ray_box(r, node.mn, node.mx, tmax)) continue;
+        if (node.count > 0) {
+            for (int k = node.start; k < node.start + node.count; k++) {
+                float t, u, v;
+                if (rt_tri_hit(&tr->tris[tr->order[k]], r, tmax, &t, &u, &v)) return 1;
+            }
+        } else if (sp < 62) {
+            stack[sp++] = node.left;
+            stack[sp++] = node.right;
+        }
+    }
+    return 0;
+}
+
+static inline Vec3 cb_sky(const Scene *s, Vec3 dir) {
+    float t = cb_clampf(dir.y * 0.5f + 0.5f, 0.0f, 1.0f);
+    t = t * t * (3.0f - 2.0f * t);
+    float tr = (float)((s->bg_top >> 16) & 255) / 255.0f;
+    float tg = (float)((s->bg_top >> 8) & 255) / 255.0f;
+    float tb = (float)(s->bg_top & 255) / 255.0f;
+    float br = (float)((s->bg_bottom >> 16) & 255) / 255.0f;
+    float bg = (float)((s->bg_bottom >> 8) & 255) / 255.0f;
+    float bb = (float)(s->bg_bottom & 255) / 255.0f;
+    return v3(br + (tr - br) * t, bg + (tg - bg) * t, bb + (tb - bb) * t);
+}
+
+static inline Vec3 rt_shade(RTracer *tr, Ray ray, float t, int ti, float u, float v) {
+    RTri tri = tr->tris[ti];
+    Vec3 p = ray_at(ray, t);
+    Vec3 gn = v3_norm(v3_cross(v3_sub(tri.p1, tri.p0), v3_sub(tri.p2, tri.p0)));
+    Vec3 n = gn;
+    if (tri.smooth) {
+        n = v3_add(v3_add(v3_scale(tri.n0, 1.0f - u - v), v3_scale(tri.n1, u)), v3_scale(tri.n2, v));
+        if (v3_len2(n) < 1e-12f) n = gn;
+        else n = v3_norm(n);
+    }
+    if (v3_dot(gn, ray.d) > 0.0f) {
+        gn = v3_scale(gn, -1.0f);
+        if (tri.smooth) n = v3_scale(n, -1.0f);
+    }
+    Vec3 view = v3_scale(ray.d, -1.0f);
+    const Material *m = &tr->s->mats[tri.mat];
+    float amb = tr->s->ambient;
+    Vec3 col = v3(m->r * amb, m->g * amb, m->b * amb);
+    Vec3 pb = v3_add(p, v3_scale(gn, 2e-3f));
+    for (int li = 0; li < tr->s->nlights; li++) {
+        Light l = tr->s->lights[li];
+        Vec3 L;
+        float att = l.intensity;
+        float shadow_max = 1e30f;
+        if (l.type == 0) {
+            L = v3_scale(l.dir, -1.0f);
+        } else {
+            Vec3 d = v3_sub(l.pos, p);
+            float dist = v3_len(d);
+            L = v3_norm(d);
+            att = l.intensity / (1.0f + 0.05f * dist * dist);
+            shadow_max = dist - 1e-2f;
+        }
+        float ndl = v3_dot(n, L);
+        if (ndl <= 0.0f) continue;
+        Ray sr = ray_make(pb, L);
+        if (rt_occluded(tr, sr, shadow_max)) continue;
+        col.x += m->r * l.r * att * ndl;
+        col.y += m->g * l.g * att * ndl;
+        col.z += m->b * l.b * att * ndl;
+        if (m->spec > 0.0f) {
+            Vec3 h = v3_norm(v3_add(L, view));
+            float ndh = v3_dot(n, h);
+            if (ndh > 0.0f) {
+                float sp = powf(ndh, m->shin) * m->spec * att;
+                col.x += l.r * sp;
+                col.y += l.g * sp;
+                col.z += l.b * sp;
+            }
+        }
+    }
+    col.x += m->r * m->emis;
+    col.y += m->g * m->emis;
+    col.z += m->b * m->emis;
+    return col;
+}
+
+/* Ray-trace the scene into px (w*h, 0x00RRGGBB). aa = per-axis samples
+ * (1 = one ray per pixel, 2 = 2x2, ...). Returns 1 on success. */
+static inline int cb_raytrace(const Scene *s, int w, int h, int aa, int use_bvh, uint32_t *px) {
+    if (w <= 0 || h <= 0 || px == NULL) return 0;
+    if (aa < 1) aa = 1;
+    if (aa > 4) aa = 4;
+    RTracer tr;
+    if (!rt_build(&tr, s, use_bvh)) return 0;
+    int ok = 1;
+    if (use_bvh && tr.ntris > 0) {
+        tr.nnodes = 0;
+        rt_build_node(&tr, 0, tr.ntris, 0);
+    }
+    CamBasis cam = cam_basis(s, w, h);
+    for (int y = 0; y < h; y++) {
+        for (int x = 0; x < w; x++) {
+            Vec3 acc = v3(0.0f, 0.0f, 0.0f);
+            for (int sy = 0; sy < aa; sy++) {
+                for (int sx = 0; sx < aa; sx++) {
+                    float fx = ((float)x + ((float)sx + 0.5f) / (float)aa) / (float)w;
+                    float fy = ((float)y + ((float)sy + 0.5f) / (float)aa) / (float)h;
+                    float ndx = (fx * 2.0f - 1.0f) * cam.tan_half * cam.aspect;
+                    float ndy = (1.0f - fy * 2.0f) * cam.tan_half;
+                    Vec3 dir = v3_norm(v3_add(cam.f, v3_add(v3_scale(cam.r, ndx), v3_scale(cam.u, ndy))));
+                    Ray ray = ray_make(cam.eye, dir);
+                    float t = 0.0f;
+                    int ti = -1;
+                    float u = 0.0f;
+                    float v = 0.0f;
+                    if (tr.ntris > 0 && rt_nearest(&tr, ray, 1e30f, &t, &ti, &u, &v)) {
+                        Vec3 c = rt_shade(&tr, ray, t, ti, u, v);
+                        acc = v3_add(acc, c);
+                    } else {
+                        acc = v3_add(acc, cb_sky(s, dir));
+                    }
+                }
+            }
+            float inv = 1.0f / (float)(aa * aa);
+            px[(size_t)y * (size_t)w + (size_t)x] = cb_pack_float(acc.x * inv, acc.y * inv, acc.z * inv);
+        }
+    }
+    rt_free(&tr);
+    return ok;
+}
+
+/* ------------------------------------------------------------------- PNG out */
+
+static inline void png_be32(unsigned char *p, uint32_t v) {
+    p[0] = (unsigned char)((v >> 24) & 255);
+    p[1] = (unsigned char)((v >> 16) & 255);
+    p[2] = (unsigned char)((v >> 8) & 255);
+    p[3] = (unsigned char)(v & 255);
+}
+
+static inline int png_chunk(FILE *fp, const char *type, const unsigned char *data, size_t len) {
+    unsigned char hdr[8];
+    png_be32(hdr, (uint32_t)len);
+    memcpy(hdr + 4, type, 4);
+    if (fwrite(hdr, 1, 8, fp) != 8) return 0;
+    if (len > 0 && fwrite(data, 1, len, fp) != len) return 0;
+    uLong crc = crc32(0L, Z_NULL, 0);
+    crc = crc32(crc, (const Bytef *)type, 4);
+    if (len > 0) crc = crc32(crc, (const Bytef *)data, (uInt)len);
+    unsigned char tail[4];
+    png_be32(tail, (uint32_t)crc);
+    if (fwrite(tail, 1, 4, fp) != 4) return 0;
+    return 1;
+}
+
+/* Write an 8-bit RGB PNG. Returns 1 on success. */
+static inline int cb_write_png(const char *path, const uint32_t *px, int w, int h) {
+    if (path == NULL || px == NULL || w <= 0 || h <= 0) return 0;
+    size_t row = 1 + (size_t)w * 3;
+    size_t raw_len = row * (size_t)h;
+    unsigned char *raw = (unsigned char *)malloc(raw_len);
+    if (raw == NULL) return 0;
+    for (int y = 0; y < h; y++) {
+        unsigned char *r = raw + (size_t)y * row;
+        r[0] = 0;
+        for (int x = 0; x < w; x++) {
+            uint32_t c = px[(size_t)y * (size_t)w + (size_t)x];
+            r[1 + (size_t)x * 3] = (unsigned char)((c >> 16) & 255);
+            r[2 + (size_t)x * 3] = (unsigned char)((c >> 8) & 255);
+            r[3 + (size_t)x * 3] = (unsigned char)(c & 255);
+        }
+    }
+    uLongf comp_cap = compressBound((uLong)raw_len);
+    unsigned char *comp = (unsigned char *)malloc((size_t)comp_cap);
+    if (comp == NULL) {
+        free(raw);
+        return 0;
+    }
+    uLongf comp_len = comp_cap;
+    int zr = compress2(comp, &comp_len, raw, (uLong)raw_len, 6);
+    free(raw);
+    if (zr != Z_OK) {
+        free(comp);
+        return 0;
+    }
+    FILE *fp = fopen(path, "wb");
+    if (fp == NULL) {
+        free(comp);
+        return 0;
+    }
+    static const unsigned char sig[8] = {137, 80, 78, 71, 13, 10, 26, 10};
+    int ok = fwrite(sig, 1, 8, fp) == 8;
+    unsigned char ihdr[13];
+    png_be32(ihdr, (uint32_t)w);
+    png_be32(ihdr + 4, (uint32_t)h);
+    ihdr[8] = 8;
+    ihdr[9] = 2;
+    ihdr[10] = 0;
+    ihdr[11] = 0;
+    ihdr[12] = 0;
+    if (ok) ok = png_chunk(fp, "IHDR", ihdr, 13);
+    if (ok) ok = png_chunk(fp, "IDAT", comp, (size_t)comp_len);
+    if (ok) ok = png_chunk(fp, "IEND", NULL, 0);
+    free(comp);
+    fclose(fp);
+    return ok;
+}
+
+#endif

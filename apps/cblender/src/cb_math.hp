@@ -1,0 +1,236 @@
+/* cb_math.hp — vector and matrix math for cblender.
+ *
+ * Matrices are row-major, column-vector convention: p' = M * p.
+ * Every helper is pure and allocation-free, so the geometry and render
+ * headers stay static-inline and compile into a single translation unit.
+ */
+#ifndef CB_MATH_HP
+#define CB_MATH_HP
+
+#include <math.h>
+#include <stdint.h>
+#include <string.h>
+
+typedef struct Vec3 {
+    float x;
+    float y;
+    float z;
+} Vec3;
+
+static inline Vec3 v3(float x, float y, float z) {
+    Vec3 v;
+    v.x = x;
+    v.y = y;
+    v.z = z;
+    return v;
+}
+
+static inline Vec3 v3_add(Vec3 a, Vec3 b) { return v3(a.x + b.x, a.y + b.y, a.z + b.z); }
+static inline Vec3 v3_sub(Vec3 a, Vec3 b) { return v3(a.x - b.x, a.y - b.y, a.z - b.z); }
+static inline Vec3 v3_mul(Vec3 a, Vec3 b) { return v3(a.x * b.x, a.y * b.y, a.z * b.z); }
+static inline Vec3 v3_scale(Vec3 a, float s) { return v3(a.x * s, a.y * s, a.z * s); }
+static inline float v3_dot(Vec3 a, Vec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+static inline Vec3 v3_cross(Vec3 a, Vec3 b) {
+    return v3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x);
+}
+static inline float v3_len2(Vec3 a) { return v3_dot(a, a); }
+static inline float v3_len(Vec3 a) { return sqrtf(v3_len2(a)); }
+static inline Vec3 v3_norm(Vec3 a) {
+    float l = v3_len(a);
+    if (l < 1e-12f) return v3(0.0f, 0.0f, 0.0f);
+    return v3_scale(a, 1.0f / l);
+}
+static inline Vec3 v3_lerp(Vec3 a, Vec3 b, float t) {
+    return v3(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t);
+}
+static inline Vec3 v3_min(Vec3 a, Vec3 b) {
+    return v3(a.x < b.x ? a.x : b.x, a.y < b.y ? a.y : b.y, a.z < b.z ? a.z : b.z);
+}
+static inline Vec3 v3_max(Vec3 a, Vec3 b) {
+    return v3(a.x > b.x ? a.x : b.x, a.y > b.y ? a.y : b.y, a.z > b.z ? a.z : b.z);
+}
+static inline float cb_clampf(float v, float lo, float hi) {
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+static inline float cb_radians(float deg) { return deg * 0.017453292519943295f; }
+static inline float cb_smoothstep(float e0, float e1, float x) {
+    float t = cb_clampf((x - e0) / (e1 - e0), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+/* Row-major 4x4: element (row r, col c) lives at m[r * 4 + c]. */
+typedef struct Mat4 {
+    float m[16];
+} Mat4;
+
+static inline Mat4 m4_identity(void) {
+    Mat4 r;
+    memset(r.m, 0, sizeof(r.m));
+    r.m[0] = 1.0f;
+    r.m[5] = 1.0f;
+    r.m[10] = 1.0f;
+    r.m[15] = 1.0f;
+    return r;
+}
+
+static inline Mat4 m4_mul(Mat4 a, Mat4 b) {
+    Mat4 r;
+    for (int i = 0; i < 4; i++) {
+        for (int j = 0; j < 4; j++) {
+            float s = 0.0f;
+            for (int k = 0; k < 4; k++) s += a.m[i * 4 + k] * b.m[k * 4 + j];
+            r.m[i * 4 + j] = s;
+        }
+    }
+    return r;
+}
+
+static inline Mat4 m4_translate(float x, float y, float z) {
+    Mat4 r = m4_identity();
+    r.m[3] = x;
+    r.m[7] = y;
+    r.m[11] = z;
+    return r;
+}
+
+static inline Mat4 m4_scale(float x, float y, float z) {
+    Mat4 r = m4_identity();
+    r.m[0] = x;
+    r.m[5] = y;
+    r.m[10] = z;
+    return r;
+}
+
+static inline Mat4 m4_rot_x(float deg) {
+    float c = cosf(cb_radians(deg));
+    float s = sinf(cb_radians(deg));
+    Mat4 r = m4_identity();
+    r.m[5] = c;
+    r.m[6] = -s;
+    r.m[9] = s;
+    r.m[10] = c;
+    return r;
+}
+
+static inline Mat4 m4_rot_y(float deg) {
+    float c = cosf(cb_radians(deg));
+    float s = sinf(cb_radians(deg));
+    Mat4 r = m4_identity();
+    r.m[0] = c;
+    r.m[2] = s;
+    r.m[8] = -s;
+    r.m[10] = c;
+    return r;
+}
+
+static inline Mat4 m4_rot_z(float deg) {
+    float c = cosf(cb_radians(deg));
+    float s = sinf(cb_radians(deg));
+    Mat4 r = m4_identity();
+    r.m[0] = c;
+    r.m[1] = -s;
+    r.m[4] = s;
+    r.m[5] = c;
+    return r;
+}
+
+/* T * Ry * Rx * Rz * S — Blender-style XYZ Euler order (X applied first). */
+static inline Mat4 m4_trs(Vec3 pos, Vec3 rot_deg, Vec3 scale) {
+    Mat4 t = m4_translate(pos.x, pos.y, pos.z);
+    Mat4 ry = m4_rot_y(rot_deg.y);
+    Mat4 rx = m4_rot_x(rot_deg.x);
+    Mat4 rz = m4_rot_z(rot_deg.z);
+    Mat4 s = m4_scale(scale.x, scale.y, scale.z);
+    return m4_mul(m4_mul(m4_mul(m4_mul(t, ry), rx), rz), s);
+}
+
+static inline Vec3 m4_point(Mat4 a, Vec3 p) {
+    float x = a.m[0] * p.x + a.m[1] * p.y + a.m[2] * p.z + a.m[3];
+    float y = a.m[4] * p.x + a.m[5] * p.y + a.m[6] * p.z + a.m[7];
+    float z = a.m[8] * p.x + a.m[9] * p.y + a.m[10] * p.z + a.m[11];
+    float w = a.m[12] * p.x + a.m[13] * p.y + a.m[14] * p.z + a.m[15];
+    if (fabsf(w) > 1e-12f && fabsf(w - 1.0f) > 1e-6f) return v3(x / w, y / w, z / w);
+    return v3(x, y, z);
+}
+
+static inline Vec3 m4_dir(Mat4 a, Vec3 d) {
+    return v3(a.m[0] * d.x + a.m[1] * d.y + a.m[2] * d.z,
+              a.m[4] * d.x + a.m[5] * d.y + a.m[6] * d.z,
+              a.m[8] * d.x + a.m[9] * d.y + a.m[10] * d.z);
+}
+
+/* Transform a normal by the inverse-transpose of the upper-left 3x3:
+ * the cofactor matrix (adjugate transpose) scaled by any nonzero factor. */
+static inline Vec3 m4_normal(Mat4 a, Vec3 n) {
+    float c00 = a.m[5] * a.m[10] - a.m[6] * a.m[9];
+    float c01 = -(a.m[4] * a.m[10] - a.m[6] * a.m[8]);
+    float c02 = a.m[4] * a.m[9] - a.m[5] * a.m[8];
+    float c10 = -(a.m[1] * a.m[10] - a.m[2] * a.m[9]);
+    float c11 = a.m[0] * a.m[10] - a.m[2] * a.m[8];
+    float c12 = -(a.m[0] * a.m[9] - a.m[1] * a.m[8]);
+    float c20 = a.m[1] * a.m[6] - a.m[2] * a.m[5];
+    float c21 = -(a.m[0] * a.m[6] - a.m[2] * a.m[4]);
+    float c22 = a.m[0] * a.m[5] - a.m[1] * a.m[4];
+    Vec3 r = v3(c00 * n.x + c01 * n.y + c02 * n.z,
+                c10 * n.x + c11 * n.y + c12 * n.z,
+                c20 * n.x + c21 * n.y + c22 * n.z);
+    return v3_norm(r);
+}
+
+typedef struct Ray {
+    Vec3 o;
+    Vec3 d;
+} Ray;
+
+static inline Ray ray_make(Vec3 o, Vec3 d) {
+    Ray r;
+    r.o = o;
+    r.d = v3_norm(d);
+    return r;
+}
+
+static inline Vec3 ray_at(Ray r, float t) { return v3_add(r.o, v3_scale(r.d, t)); }
+
+/* Möller–Trumbore ray/triangle. Returns 1 on hit with *t and barycentrics. */
+static inline int ray_triangle(Ray r, Vec3 a, Vec3 b, Vec3 c, float *t_out,
+                               float *u_out, float *v_out) {
+    Vec3 e1 = v3_sub(b, a);
+    Vec3 e2 = v3_sub(c, a);
+    Vec3 pv = v3_cross(r.d, e2);
+    float det = v3_dot(e1, pv);
+    if (fabsf(det) < 1e-12f) return 0;
+    float inv = 1.0f / det;
+    Vec3 tv = v3_sub(r.o, a);
+    float u = v3_dot(tv, pv) * inv;
+    if (u < 0.0f || u > 1.0f) return 0;
+    Vec3 qv = v3_cross(tv, e1);
+    float v = v3_dot(r.d, qv) * inv;
+    if (v < 0.0f || u + v > 1.0f) return 0;
+    float t = v3_dot(e2, qv) * inv;
+    if (t < 1e-5f) return 0;
+    *t_out = t;
+    *u_out = u;
+    *v_out = v;
+    return 1;
+}
+
+static inline uint32_t cb_pack_rgb(int r, int g, int b) {
+    if (r < 0) r = 0;
+    if (r > 255) r = 255;
+    if (g < 0) g = 0;
+    if (g > 255) g = 255;
+    if (b < 0) b = 0;
+    if (b > 255) b = 255;
+    return ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+}
+
+static inline uint32_t cb_pack_float(float r, float g, float b) {
+    float rr = cb_clampf(r, 0.0f, 1.0f) * 255.0f + 0.5f;
+    float gg = cb_clampf(g, 0.0f, 1.0f) * 255.0f + 0.5f;
+    float bb = cb_clampf(b, 0.0f, 1.0f) * 255.0f + 0.5f;
+    return cb_pack_rgb((int)rr, (int)gg, (int)bb);
+}
+
+#endif

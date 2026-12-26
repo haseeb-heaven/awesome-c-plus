@@ -1,0 +1,56 @@
+# samples/model.cbs — build a small still life headlessly and render it.
+#
+#   cd apps/cblender/samples
+#   ../bin/cblender script model.cbs
+#
+# Produces model_still.png (ray-traced), model_view.png (raster viewport),
+# model_wire.png (wireframe), model.obj and model.json in this folder.
+
+# ground
+new plane 12
+color 0.24 0.26 0.30 0.05 8
+
+# main hero: a bevelled, extruded pedestal
+new cube 1.8
+name Pedestal
+color 0.86 0.27 0.18 0.45 64
+move -1.1 0.9 0
+rotate 0 24 0
+face 4
+bevel 0.24 0.12
+face 4
+extrude 0.5
+
+# a smooth sphere
+new sphere 0.95 32 16
+name Orb
+color 0.12 0.62 0.70 0.6 96
+move 0.45 0.95 1.15
+
+# a torus ring lying on the ground
+new torus 0.95 0.3 32 16
+name Ring
+color 0.85 0.72 0.32 0.35 40
+move 2.1 0.3 -0.55
+rotate 12 0 0
+
+# a chamfered cone
+new cone 0.7 1.4 24
+name Spire
+color 0.55 0.46 0.85 0.3 48
+move 2.2 1.0 1.35
+verts 8 9 10
+chamfer 0.25
+
+# lighting and camera
+light dir -0.45 -1 -0.35 1 0.95 0.88 0.78
+light point 4.5 3.5 4.5 0.45 0.6 1 1.4
+light point -4.5 2.2 -2.5 1 0.5 0.3 0.9
+camera 5.2 3.7 7.2 0.2 0.75 0.2 38
+
+info
+save model.json
+export-obj model.obj
+render model_still.png 800 600 2
+viewport model_view.png 960 720 shaded
+viewport model_wire.png 960 720 wire
