@@ -58,7 +58,7 @@ jobs:
       TAG: ${{ github.event.inputs.tag || github.ref_name }}
     steps:
       - name: Check out the release tag
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.event.inputs.source_ref || format('refs/tags/{0}', github.event.inputs.tag || github.ref_name) }}
 
@@ -80,7 +80,9 @@ jobs:
           echo "CPLUS_BIN=$HOME/.capy/work/cplus-sdk/bin/c+" >> "$GITHUB_ENV"
 
       - name: Verify C+ compiler
-        run: c+ --version
+        run: |
+          c+ --version
+          scripts/verify-cplus-version.sh
 
       - name: Build every project (release) and stage Linux binaries
         run: |
@@ -149,7 +151,7 @@ jobs:
           bash scripts/package-release.sh "${PLATFORM_TAG}"
 
       - name: Upload staging artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-linux-x86_64
           path: |
@@ -177,7 +179,7 @@ jobs:
       TAG: ${{ github.event.inputs.tag || github.ref_name }}
     steps:
       - name: Check out the release tag
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.event.inputs.source_ref || format('refs/tags/{0}', github.event.inputs.tag || github.ref_name) }}
 
@@ -208,7 +210,9 @@ jobs:
           echo "CPLUS_BIN=$HOME/.capy/work/cplus-sdk/bin/c+" >> "$GITHUB_ENV"
 
       - name: Verify C+ compiler
-        run: c+ --version
+        run: |
+          c+ --version
+          scripts/verify-cplus-version.sh
 
       - name: Build every project (release) and stage macOS binaries
         run: |
@@ -220,11 +224,29 @@ jobs:
           mkdir -p build/logs build/release staging
           built=()
           skipped=()
+          from_dist=()
           for script in apps/*/build.sh games/*/build.sh; do
             [ -f "$script" ] || continue
             dir="$(dirname "$script")"
             [ "$dir" = "apps/demos" ] && continue
             proj="$(basename "$dir")"
+            out="staging/${proj}-${PLATFORM_TAG}"
+            # Package the committed release build when it exists so the
+            # release asset is byte-identical to dist/<project>-macos-arm64.
+            distbin="$dir/dist/${proj}-${PLATFORM_TAG}"
+            if [ -f "$distbin" ]; then
+              cp "$distbin" "$out"
+              chmod +x "$out"
+              magic="$(od -An -tx1 -N4 "$out" | tr -d ' \n')"
+              if [ "$magic" = "cffaedfe" ]; then
+                built+=("$proj")
+                from_dist+=("$proj")
+                echo "OK   ${proj} <- ${distbin} (committed dist, $(wc -c < "$out" | tr -d ' ') bytes)"
+                continue
+              fi
+              echo "WARN ${proj}: committed dist is not Mach-O arm64 (magic ${magic}); rebuilding"
+              rm -f "$out"
+            fi
             log="build/logs/${proj}-build.log"
             if (cd "$dir" && bash ./build.sh --release) >"$log" 2>&1; then
               bin="$dir/bin/$proj"
@@ -232,7 +254,6 @@ jobs:
                 bin="$(find "$dir/bin" -maxdepth 1 -type f -perm -u+x ! -name '*.o' ! -name '*.wasm' ! -name 'slugify-port' 2>/dev/null | head -n 1)"
               fi
               if [ -n "$bin" ] && [ -f "$bin" ]; then
-                out="staging/${proj}-${PLATFORM_TAG}"
                 cp "$bin" "$out"
                 chmod +x "$out"
                 magic="$(od -An -tx1 -N4 "$out" | tr -d ' \n')"
@@ -243,7 +264,7 @@ jobs:
                   continue
                 fi
                 built+=("$proj")
-                echo "OK   ${proj} <- ${bin} ($(wc -c < "$out" | tr -d ' ') bytes)"
+                echo "OK   ${proj} <- ${bin} (built from source, $(wc -c < "$out" | tr -d ' ') bytes)"
               else
                 echo "SKIP ${proj}: build succeeded but no executable in ${dir}/bin"
                 skipped+=("${proj} (no binary)")
@@ -258,6 +279,7 @@ jobs:
           printf '%s\n' "${skipped[@]:-}" | sed '/^$/d' > "build/release/skipped-${PLATFORM_TAG}.txt"
           echo
           echo "Built ${#built[@]} ${PLATFORM_TAG} binaries: ${built[*]:-}"
+          echo "From committed dist: ${#from_dist[@]}"
           echo "Skipped ${#skipped[@]}: ${skipped[*]:-}"
           missing=0
           for proj in $(python3 scripts/release_projects.py expected --platform "${PLATFORM_TAG}"); do
@@ -277,7 +299,7 @@ jobs:
           bash scripts/package-release.sh "${PLATFORM_TAG}"
 
       - name: Upload staging artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-macos-arm64
           path: |
@@ -306,9 +328,9 @@ jobs:
     env:
       TAG: ${{ github.event.inputs.tag || github.ref_name }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Download platform artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: artifacts
           pattern: release-*
@@ -395,7 +417,7 @@ jobs:
       TAG: ${{ github.event.inputs.tag || github.ref_name }}
     steps:
       - name: Check out the release tag
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.event.inputs.source_ref || format('refs/tags/{0}', github.event.inputs.tag || github.ref_name) }}
 

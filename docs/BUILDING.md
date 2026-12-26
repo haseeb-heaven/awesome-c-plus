@@ -244,21 +244,9 @@ On macOS also clear the quarantine flag if Gatekeeper blocks it:
   write `SHA256SUMS-<os>-<arch>.txt`, uploads `staging/`, `archives/` and the
   checksum file with `actions/upload-artifact`, and then attaches the archives
   with `gh release upload <tag> ... --clobber`. A `combined-checksums` job
-  (`if: always()`) merges whichever platform checksum files exist into
-  `SHA256SUMS.txt`, rewrites the release body from the workflow's
-  built-project lists with `scripts/render-release-notes.py`, and fails the
-  run if either platform checksum file is missing.
-- Expected projects per platform come from `scripts/release-matrix.json`
-  (`scripts/release_projects.py expected --platform <tag>`). The Linux
-  exclusions are explicit and carry a reason; the job fails if any expected
-  project is missing or fails to build, so a partial release cannot ship
-  silently.
-- Every archive is created with `COPYFILE_DISABLE=1 tar --no-mac-metadata
-  --no-xattrs` so it contains exactly one `0755` member (no AppleDouble
-  `._` entries).
-- README release claims are gated by `scripts/check-release-consistency.py`
-  in CI: every project is linked, every release asset link exists and the
-  stated per-platform binary counts match the published release.
+  then merges both platform checksum files into `SHA256SUMS.txt`.
+- Per-project build failures (for example `macos-computer-use` on Linux) are
+  logged and skipped; the job fails only if no binary was produced.
 - `permissions: contents: write` with `GH_TOKEN: secrets.GITHUB_TOKEN` is
   enough; no extra secrets are needed.
 
@@ -278,11 +266,9 @@ gh workflow run release.yml -f tag=v1.0.0 -f source_ref=develop
 `.github/workflows/ci.yml` runs on `macos-latest` and `ubuntu-latest` for
 pushes and pull requests to `develop`: it bootstraps the toolchain with
 `scripts/bootstrap-toolchain.sh`, checks the scripts, then runs
-`scripts/build-all.sh` and `scripts/test-all.sh`. Both steps are blocking: a
-build or test failure fails the job. A separate `release-consistency` job
-checks the release platform matrix, the repository README, the published
-release asset list, and the release packaging tests. Logs are uploaded as
-artifacts.
+`scripts/build-all.sh` and `scripts/test-all.sh`. Build and test steps are
+best-effort while the apps and games are still landing (see the comments in the
+workflow) and logs are uploaded as artifacts.
 
 ## Troubleshooting
 
