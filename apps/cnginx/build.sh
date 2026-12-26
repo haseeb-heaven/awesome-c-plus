@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build cnginx with the C+ compiler (c+ v0.3.3-alpha, macOS / Linux).
+# Build cnginx with the C+ compiler (c+ v0.4.0-alpha, macOS / Linux).
 # Requires OpenSSL 3 headers/libs and zlib (both present on macOS via Homebrew,
 # on Linux via libssl-dev + zlib1g-dev).
 set -euo pipefail
@@ -7,12 +7,14 @@ cd "$(dirname "$0")"
 
 CPLUS="${CPLUS:-}"
 if [ -z "$CPLUS" ]; then
-  if [ -x "$HOME/.capy/work/cplus-sdk/bin/c+" ]; then
+  if [ -x "$HOME/.capy/work/cplus-sdk-0.4.0/bin/c+" ]; then
+    CPLUS="$HOME/.capy/work/cplus-sdk-0.4.0/bin/c+"
+  elif [ -x "$HOME/.capy/work/cplus-sdk/bin/c+" ]; then
     CPLUS="$HOME/.capy/work/cplus-sdk/bin/c+"
   elif command -v c+ >/dev/null 2>&1; then
     CPLUS="c+"
   else
-    echo "error: C+ compiler not found. Install c+ 0.3.3-alpha or set CPLUS=/path/to/c+" >&2
+    echo "error: C+ compiler not found. Install c+ 0.4.0-alpha or set CPLUS=/path/to/c+" >&2
     exit 1
   fi
 fi
@@ -41,7 +43,7 @@ if [ ${#SSL_FLAGS[@]} -eq 0 ]; then
 fi
 
 mkdir -p bin
-"$CPLUS" build src/cnginx.cp --release --sanitize=none "${SSL_FLAGS[@]}" -l z -o bin/cnginx
+"$CPLUS" src/cnginx.cp --release --default --no-werror --sanitize=none "${SSL_FLAGS[@]}" -l z -o bin/cnginx
 echo "built bin/cnginx"
 
 mkdir -p dist

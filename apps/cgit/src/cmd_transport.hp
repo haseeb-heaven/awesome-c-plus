@@ -628,7 +628,7 @@ static int clone_local(const char *url, const char *dir, const char *branch_opt,
             return rc_empty;
         }
         sv_free(&existing_heads);
-        fprintf(stderr, "fatal: Remote branch %s not found in upstream origin\n", branch);
+        fprintf(stderr, "fatal: Remote branch %s not found in upstream origin\n", branch ? branch : "");
         cg_free(refpath);
         cg_free(branch);
         cg_free(path);
@@ -745,7 +745,7 @@ static int clone_http(const char *url, const char *dir, const char *branch_opt, 
         cg_free(wantref);
     }
     if (!found) {
-        fprintf(stderr, "fatal: Remote branch %s not found in upstream origin\n", branch);
+        fprintf(stderr, "fatal: Remote branch %s not found in upstream origin\n", branch ? branch : "");
         cg_free(branch);
         http_refs_free(&hr);
         return 128;

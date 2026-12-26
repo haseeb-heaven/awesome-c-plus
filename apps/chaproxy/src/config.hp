@@ -836,16 +836,18 @@ static int config_parse_text(Config *cfg, const char *text, char *err, size_t er
         return -1;
     }
     memcpy(copy, text, len + 1);
-    line = copy;
-    while (line && *line) {
+    size_t off = 0;
+    while (off < len && copy[off] != 0) {
+        char *line = copy + off;
         char *nl = strchr(line, '\n');
+        size_t next_off;
         CfgLineState ls;
         int nt;
         if (nl) {
             *nl = 0;
-            next = nl + 1;
+            next_off = (size_t)(nl - copy) + 1;
         } else {
-            next = nullptr;
+            next_off = len + 1;
         }
         lineno++;
         {
@@ -861,27 +863,25 @@ static int config_parse_text(Config *cfg, const char *text, char *err, size_t er
                 rc = -1;
                 break;
             }
-            if (nt == 0) {
-                line = next;
-                continue;
-            }
-            memset(&ls, 0, sizeof(ls));
-            cp_copy(ls.direct, sizeof(ls.direct), toks[0]);
-            if (nt > 1)
-                cp_copy(ls.a1, sizeof(ls.a1), toks[1]);
-            if (nt > 2)
-                cp_copy(ls.a2, sizeof(ls.a2), toks[2]);
-            if (nt > 3)
-                cp_copy(ls.a3, sizeof(ls.a3), toks[3]);
-            if (nt > 4)
-                cp_copy(ls.a4, sizeof(ls.a4), toks[4]);
-            ls.ntok = nt > 5 ? 5 : nt;
-            if (cfg_parse_directive(cfg, &ls, lineno, err, errsz) != 0) {
-                rc = -1;
-                break;
+            if (nt > 0) {
+                memset(&ls, 0, sizeof(ls));
+                cp_copy(ls.direct, sizeof(ls.direct), toks[0]);
+                if (nt > 1)
+                    cp_copy(ls.a1, sizeof(ls.a1), toks[1]);
+                if (nt > 2)
+                    cp_copy(ls.a2, sizeof(ls.a2), toks[2]);
+                if (nt > 3)
+                    cp_copy(ls.a3, sizeof(ls.a3), toks[3]);
+                if (nt > 4)
+                    cp_copy(ls.a4, sizeof(ls.a4), toks[4]);
+                ls.ntok = nt > 5 ? 5 : nt;
+                if (cfg_parse_directive(cfg, &ls, lineno, err, errsz) != 0) {
+                    rc = -1;
+                    break;
+                }
             }
         }
-        line = next;
+        off = next_off;
     }
     free(copy);
     if (rc != 0)

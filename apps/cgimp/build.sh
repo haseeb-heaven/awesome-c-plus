@@ -2,7 +2,7 @@
 # Build cgimp (C+ raster image editor: headless CLI + SDL3 GUI) on macOS / Linux.
 #
 # Usage: apps/cgimp/build.sh [--release|--debug]
-# Requires the C+ toolchain (c+ 0.3.3-alpha), clang for the stb_image C object,
+# Requires the C+ toolchain (c+ 0.4.0-alpha), clang for the stb_image C object,
 # and SDL3 development files (Homebrew: /opt/homebrew, Linux: pkg-config sdl3).
 set -euo pipefail
 
@@ -25,16 +25,18 @@ done
 
 CPLUS="${CPLUS:-}"
 if [ -z "$CPLUS" ]; then
-  if [ -x "$HOME/.capy/work/cplus-sdk/bin/c+" ]; then
+  if [ -x "$HOME/.capy/work/cplus-sdk-0.4.0/bin/c+" ]; then
+    CPLUS="$HOME/.capy/work/cplus-sdk-0.4.0/bin/c+"
+  elif [ -x "$HOME/.capy/work/cplus-sdk/bin/c+" ]; then
     CPLUS="$HOME/.capy/work/cplus-sdk/bin/c+"
   elif command -v c+ >/dev/null 2>&1; then
     CPLUS="c+"
   else
-    echo "cgimp build: C+ compiler not found (install c+ 0.3.3-alpha or set CPLUS=/path/to/c+)" >&2
+    echo "cgimp build: C+ compiler not found (install c+ 0.4.0-alpha or set CPLUS=/path/to/c+)" >&2
     exit 1
   fi
 fi
-SDK="${CPLUS_SDK_DIR:-$HOME/.capy/work/cplus-sdk}"
+SDK="${CPLUS_SDK_DIR:-$( [ -d "$HOME/.capy/work/cplus-sdk-0.4.0" ] && echo "$HOME/.capy/work/cplus-sdk-0.4.0" || echo "$HOME/.capy/work/cplus-sdk" )}"
 CLANG="${CLANG:-clang}"
 
 # Locate SDL3 (Homebrew on macOS, pkg-config elsewhere).
@@ -88,7 +90,7 @@ fi
 
 # 2. Compile cgimp (C+ safe mode by default: no --legacy-c).
 # shellcheck disable=SC2086
-"$CPLUS" build "$PROJECT_DIR/src/cgimp.cp" "$MODE" --default --no-werror --sanitize=none \
+"$CPLUS" "$PROJECT_DIR/src/cgimp.cp" "$MODE" --default --no-werror --sanitize=none \
   -I"$PROJECT_DIR/src" -I"$STB_DIR" $SDL3_CFLAGS \
   -o "$PROJECT_DIR/bin/cgimp" -- \
   "$STB_OBJ" $SDL3_LIBS -lm -Wno-unused-command-line-argument

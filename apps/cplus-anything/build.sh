@@ -15,14 +15,14 @@ if [ -z "${CPLUS:-}" ]; then
     elif command -v c+ >/dev/null 2>&1; then
         CPLUS=c+
     else
-        echo "error: c+ compiler not found. Install the C+ SDK (v0.3.3-alpha) or set CPLUS=/path/to/c+." >&2
+        echo "error: c+ compiler not found. Install the C+ SDK (v0.4.0-alpha) or set CPLUS=/path/to/c+." >&2
         exit 1
     fi
 fi
 
 mkdir -p "$HERE/bin" "$HERE/dist"
-"$CPLUS" build "$HERE/src/main.cp" --release --sanitize=none -o "$HERE/bin/cplus-anything"
-"$CPLUS" build "$HERE/examples/slugify/slugify.cp" --release --sanitize=none -o "$HERE/bin/slugify-port"
+"$CPLUS" "$HERE/src/main.cp" --release --default --no-werror --sanitize=none -o "$HERE/bin/cplus-anything"
+"$CPLUS" "$HERE/examples/slugify/slugify.cp" --release --default --no-werror --sanitize=none -o "$HERE/bin/slugify-port"
 
 case "$(uname -s)-$(uname -m)" in
     Darwin-arm64)  cp "$HERE/bin/cplus-anything" "$HERE/dist/cplus-anything-macos-arm64" ;;

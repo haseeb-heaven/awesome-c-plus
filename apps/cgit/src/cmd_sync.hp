@@ -838,7 +838,7 @@ static int cmd_checkout(int argc, char **argv) {
         struct Oid start;
         char *refname;
         if (!valid_branch_name(new_branch)) {
-            fprintf(stderr, "fatal: '%s' is not a valid branch name\n", new_branch);
+            fprintf(stderr, "fatal: '%s' is not a valid branch name\n", new_branch ? new_branch : "");
             sv_free(&specs);
             repo_close(&r);
             return 128;
@@ -847,7 +847,7 @@ static int cmd_checkout(int argc, char **argv) {
         {
             struct Oid existing;
             if (ref_resolve_exact(&r, refname, &existing) == 0) {
-                fprintf(stderr, "fatal: a branch named '%s' already exists\n", new_branch);
+                fprintf(stderr, "fatal: a branch named '%s' already exists\n", new_branch ? new_branch : "");
                 cg_free(refname);
                 sv_free(&specs);
                 repo_close(&r);
@@ -857,8 +857,8 @@ static int cmd_checkout(int argc, char **argv) {
         cg_free(refname);
         if (target != (const char *)0) {
             if (rev_resolve_commit(&r, target, &start) != 0) {
-                fprintf(stderr, "fatal: '%s' is not a commit and a branch '%s' cannot be created from it\n", target,
-                        new_branch);
+                fprintf(stderr, "fatal: '%s' is not a commit and a branch '%s' cannot be created from it\n",
+                        target ? target : "", new_branch ? new_branch : "");
                 sv_free(&specs);
                 repo_close(&r);
                 return 128;

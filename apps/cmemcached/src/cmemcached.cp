@@ -343,11 +343,11 @@ static int cache_init(Cache *c, uint64_t max_bytes, int use_eviction, double fac
 
 static void cache_destroy(Cache *c) {
     for (uint32_t i = 0; i < c->nbuckets; i++) {
-        CPLUS_NULLABLE Item *it = c->buckets[i];
-        while (it) {
-            CPLUS_NULLABLE Item *nx = it->hnext;
-            free(it);
-            it = nx;
+        CPLUS_NULLABLE Item *cur = c->buckets[i];
+        while (cur) {
+            CPLUS_NULLABLE Item *nx = cur->hnext;
+            free(cur);
+            cur = nx;
         }
     }
     free(c->buckets);
@@ -1408,15 +1408,16 @@ static void st_contains(const char *name, const char *got, const char *needle) {
 }
 
 static CPLUS_NULLABLE Conn *conn_alloc(int fd) {
-    CPLUS_NULLABLE Conn *c = (Conn *)calloc(1, sizeof(Conn));
-    if (!c) return NULL;
-    c->fd = fd;
-    c->in_cap = INBUF_INIT;
-    c->in = (char *)malloc(c->in_cap);
-    if (!c->in) {
-        free(c);
+    char *inbuf = (char *)malloc(INBUF_INIT);
+    if (!inbuf) return NULL;
+    Conn *c = (Conn *)calloc(1, sizeof(Conn));
+    if (!c) {
+        free(inbuf);
         return NULL;
     }
+    c->fd = fd;
+    c->in_cap = INBUF_INIT;
+    c->in = inbuf;
     return c;
 }
 

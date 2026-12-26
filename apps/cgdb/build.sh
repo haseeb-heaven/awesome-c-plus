@@ -5,12 +5,14 @@ set -euo pipefail
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CPLUS="${CPLUS:-}"
 if [ -z "$CPLUS" ]; then
-  if [ -x "$HOME/.capy/work/cplus-sdk/bin/c+" ]; then
+  if [ -x "$HOME/.capy/work/cplus-sdk-0.4.0/bin/c+" ]; then
+    CPLUS="$HOME/.capy/work/cplus-sdk-0.4.0/bin/c+"
+  elif [ -x "$HOME/.capy/work/cplus-sdk/bin/c+" ]; then
     CPLUS="$HOME/.capy/work/cplus-sdk/bin/c+"
   elif command -v c+ >/dev/null 2>&1; then
     CPLUS="c+"
   else
-    echo "error: C+ compiler not found. Install c+ 0.3.3-alpha or set CPLUS=/path/to/c+" >&2
+    echo "error: C+ compiler not found. Install c+ 0.4.0-alpha or set CPLUS=/path/to/c+" >&2
     exit 1
   fi
 fi
@@ -48,7 +50,7 @@ with open(dst, "w") as fh:
     fh.write("\n".join(out) + "\n")
 PY
 
-"$CPLUS" build "$PROJECT_DIR/src/cgdb.cp" "$MODE" --sanitize=none -o "$PROJECT_DIR/bin/cgdb"
+"$CPLUS" "$PROJECT_DIR/src/cgdb.cp" "$MODE" --default --no-werror --sanitize=none -o "$PROJECT_DIR/bin/cgdb"
 echo "built bin/cgdb"
 
 if [ "$MODE" = "--release" ]; then

@@ -585,8 +585,8 @@ static int cmd_status(int argc, char **argv) {
     }
     for (i = 0; i < (int)all_paths.count; i++) {
         const char *path = all_paths.items[i];
-        char x;
-        int conflict;
+        char x = ' ';
+        int conflict = 0;
         char y = ' ';
         int ii = index_find(&ix, path);
         status_staged_compare(&headix, &ix, path, &x, &conflict);
@@ -673,8 +673,8 @@ static int cmd_status(int argc, char **argv) {
         printf("\nChanges to be committed:\n");
         for (i = 0; i < (int)all_paths.count; i++) {
             const char *path = all_paths.items[i];
-            char x;
-            int conflict;
+            char x = ' ';
+            int conflict = 0;
             status_staged_compare(&headix, &ix, path, &x, &conflict);
             if (x == ' ')
                 continue;
@@ -688,8 +688,8 @@ static int cmd_status(int argc, char **argv) {
         printf("\nChanges not staged for commit:\n");
         for (i = 0; i < (int)all_paths.count; i++) {
             const char *path = all_paths.items[i];
-            char x;
-            int conflict;
+            char x = ' ';
+            int conflict = 0;
             int ii = index_find(&ix, path);
             status_staged_compare(&headix, &ix, path, &x, &conflict);
             if (conflict || ii < 0)
@@ -982,15 +982,15 @@ static int cmd_commit(int argc, char **argv) {
         cg_free(sh);
     }
     if (merging) {
-        char *mpath = repo_gitpath(&r, "MERGE_HEAD");
-        char *mmsg = repo_gitpath(&r, "MERGE_MSG");
-        char *mor = repo_gitpath(&r, "MERGE_MODE");
-        unlink(mpath);
-        unlink(mmsg);
-        unlink(mor);
-        cg_free(mpath);
-        cg_free(mmsg);
-        cg_free(mor);
+        char *m1path = repo_gitpath(&r, "MERGE_HEAD");
+        char *m1msg = repo_gitpath(&r, "MERGE_MSG");
+        char *m1or = repo_gitpath(&r, "MERGE_MODE");
+        unlink(m1path);
+        unlink(m1msg);
+        unlink(m1or);
+        cg_free(m1path);
+        cg_free(m1msg);
+        cg_free(m1or);
     }
     cg_free(branch);
     cg_free(author);
@@ -1820,13 +1820,13 @@ static int cmd_cat_file(int argc, char **argv) {
         return 129;
     }
     if (resolve_any_object(&r, spec, &oid) != 0) {
-        fprintf(stderr, "fatal: Not a valid object name %s\n", spec);
+        fprintf(stderr, "fatal: Not a valid object name %s\n", spec ? spec : "");
         repo_close(&r);
         return 128;
     }
     buf_init(&data);
     if (obj_read(&r, &oid, &type, &data) != 0) {
-        fprintf(stderr, "fatal: Not a valid object name %s\n", spec);
+        fprintf(stderr, "fatal: Not a valid object name %s\n", spec ? spec : "");
         repo_close(&r);
         return 128;
     }
