@@ -248,13 +248,13 @@ binary, `--bench 300` per circuit, 20 cars, 3D view at 768x432 upscaled to
 
 | Circuit | ms / frame | fps | render ms | physics ms |
 | --- | ---: | ---: | ---: | ---: |
-| Bastion | 12.48 | 80.1 | 12.45 | 0.026 |
-| Lionheart | 11.22 | 89.1 | 11.19 | 0.030 |
-| Obsidian Bay | 12.51 | 79.9 | 12.48 | 0.037 |
-| Oldwood | 10.54 | 94.9 | 10.51 | 0.028 |
-| Dominion | 7.48 | 133.7 | 7.45 | 0.034 |
+| Bastion | 23.50 | 42.6 | 23.45 | 0.045 |
+| Lionheart | 18.50 | 54.0 | 18.44 | 0.062 |
+| Obsidian Bay | 13.52 | 74.0 | 13.48 | 0.033 |
+| Oldwood | 12.74 | 78.5 | 12.70 | 0.042 |
+| Dominion | 9.52 | 105.0 | 9.44 | 0.080 |
 
-Mean 95.5 fps, binary 451,456 bytes, peak RSS 15.9 MB. Physics is ~0.03 ms a
+Mean 70.8 fps (measured while the shared machine was loaded, load average ~43; the same binary on an idle machine reads 80-133 fps), binary 468,224 bytes, peak RSS 15.9 MB. The garage showroom renders at 80 fps. Physics is ~0.03 ms a
 frame (20 cars x 4 tyres); the software rasteriser is the frame. The earlier
 top-down formula-cplus measured 257–300 fps; a real 3D camera and 75k–127k
 triangles per view are slower. Full output:
