@@ -33,4 +33,10 @@ typedef struct {
  * or 0 on failure. `rgba` must have `cap` bytes. */
 int smoo_font_build(int px, int bold, SmooFontMetrics *m, unsigned char *rgba, int cap);
 
+/* Native macOS open/save panels. Return 1 with the chosen path in `out`,
+ * 0 when the user cancelled or the platform has no native panels. */
+int smoo_native_supported(void);
+int smoo_native_pick_file(char *out, int cap, int dir_only, const char *start_dir);
+int smoo_native_pick_save(char *out, int cap, const char *suggested_path, const char *start_dir);
+
 #endif

@@ -185,7 +185,7 @@ shows its screenshot beside the one-line description and headline benchmark verd
 
 | Project | Screenshot |
 | --- | --- |
-| **[apps/smoo](apps/smoo/README.md)** — Native text editor: tabs, workspace tree, find/replace, syntax highlighting, command palette, piece-table buffer<br><sub>Find matches in 5 MB file · `0.028 s`</sub> | <img src="docs/screenshots/smoo/smoo-editor.png" width="360" alt="smoo screenshot"> |
+| **[apps/smoo](apps/smoo/README.md)** — Native text editor: tabs (drag reorder), workspace tree, regex find/replace, line operations, syntax highlighting, command palette, themes, preferences screen, atomic save + backup, session restore, piece-table buffer<br><sub>Case-insensitive match count, 5 MB · **C+ slower 2.4x**</sub> | <img src="docs/screenshots/smoo/smoo-editor.png" width="360" alt="smoo screenshot"> |
 | **[apps/fleam-ide](apps/fleam-ide/README.md)** — Full SDL3 desktop IDE for C+ / Blood in Modern C+ (port of anartz/Blood-Ide): tabs, explorer, find/replace, completion, hover, go-to-definition, LSP, diagnostics, lldb-dap debugger, run/test, themes, i18n<br><sub>Index 200-file project · `0.013 s`</sub> | <img src="docs/screenshots/fleam-ide/01-editor.png" width="360" alt="fleam-ide screenshot"> |
 | **[apps/cemacs](apps/cemacs/README.md)** — Emacs-style extensible terminal editor: buffers, windows, keymaps, major/minor modes, incremental search, dired, C+ mini-language init scripting<br><sub>Startup · **C+ faster 76x**</sub> | <img src="docs/screenshots/cemacs/cemacs-editing.png" width="360" alt="cemacs screenshot"> |
 | **[apps/cstudio](apps/cstudio/README.md)** — Native SDL3 development studio (IDE): explorer, tabbed highlighted editor, outline, find/replace, pty terminal, build/test runner, compiler diagnostics, LLDB debugger, LSP client/server, themes<br><sub>Project search over 206 kB · **C+ slower 1.4x**</sub> | <img src="docs/screenshots/cstudio/editor.png" width="360" alt="cstudio screenshot"> |
@@ -329,7 +329,7 @@ table, method and baseline details.
 | **[pacman](benchmarks/pacman/results.md)** | 900 frames at 672x864 | — | 0.159 | — |
 | **[rivet-actors](benchmarks/rivet-actors/results.md)** | 2,000 sends, one connection | 0.094 | 0.142 | C+ slower 1.5x |
 | **[sewing-pattern](benchmarks/sewing-pattern/results.md)** | 20,000-step cloth simulation | — | 7.21 | — |
-| **[smoo](benchmarks/smoo/results.md)** | Find matches in 5 MB file | — | 0.028 | — |
+| **[smoo](benchmarks/smoo/results.md)** | Case-insensitive match count, 5 MB | 0.00570 | 0.01382 | C+ slower 2.4x |
 | **[stillroom-backend](benchmarks/stillroom-backend/results.md)** | 5,000 sequential GETs | 1.20 | 0.714 | C+ faster 1.7x |
 | **[theos-reader](benchmarks/theos-reader/results.md)** | Cold CLI --stats | — | 0.00957 | — |
 | **[tic-tac-toe](benchmarks/tic-tac-toe/results.md)** | 200 Impossible-AI games | — | 0.356 | — |

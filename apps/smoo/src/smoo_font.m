@@ -7,9 +7,66 @@
  */
 #import <Cocoa/Cocoa.h>
 #import <CoreText/CoreText.h>
+#include <stdio.h>
 #include <string.h>
 #include <math.h>
 #include "smoo_font.h"
+
+int smoo_native_supported(void) { return 1; }
+
+static void smoo_copy_nsurl(NSURL *url, char *out, int cap) {
+    if (url == nil || out == NULL || cap <= 0) {
+        if (out != NULL && cap > 0) out[0] = '\0';
+        return;
+    }
+    const char *p = url.path.fileSystemRepresentation;
+    snprintf(out, (size_t)cap, "%s", p != NULL ? p : "");
+}
+
+int smoo_native_pick_file(char *out, int cap, int dir_only, const char *start_dir) {
+    if (out == NULL || cap <= 0) return 0;
+    out[0] = '\0';
+    @autoreleasepool {
+        NSOpenPanel *panel = [NSOpenPanel openPanel];
+        panel.canChooseFiles = dir_only ? NO : YES;
+        panel.canChooseDirectories = dir_only ? YES : NO;
+        panel.allowsMultipleSelection = NO;
+        panel.canCreateDirectories = dir_only ? YES : NO;
+        panel.message = dir_only ? @"Choose a folder to open as the workspace"
+                                 : @"Choose a file to open";
+        panel.prompt = dir_only ? @"Open Folder" : @"Open";
+        if (start_dir != NULL && start_dir[0] != '\0') {
+            panel.directoryURL = [NSURL fileURLWithPath:[NSString stringWithUTF8String:start_dir] isDirectory:YES];
+        }
+        [NSApp activateIgnoringOtherApps:YES];
+        if ([panel runModal] != NSModalResponseOK) return 0;
+        smoo_copy_nsurl(panel.URL, out, cap);
+        return out[0] != '\0';
+    }
+}
+
+int smoo_native_pick_save(char *out, int cap, const char *suggested_path, const char *start_dir) {
+    if (out == NULL || cap <= 0) return 0;
+    out[0] = '\0';
+    @autoreleasepool {
+        NSSavePanel *panel = [NSSavePanel savePanel];
+        panel.canCreateDirectories = YES;
+        panel.message = @"Save file";
+        panel.prompt = @"Save";
+        if (suggested_path != NULL && suggested_path[0] != '\0') {
+            NSString *s = [NSString stringWithUTF8String:suggested_path];
+            panel.nameFieldStringValue = s.lastPathComponent;
+            NSString *dir = s.stringByDeletingLastPathComponent;
+            if (dir.length > 0) panel.directoryURL = [NSURL fileURLWithPath:dir isDirectory:YES];
+        } else if (start_dir != NULL && start_dir[0] != '\0') {
+            panel.directoryURL = [NSURL fileURLWithPath:[NSString stringWithUTF8String:start_dir] isDirectory:YES];
+        }
+        [NSApp activateIgnoringOtherApps:YES];
+        if ([panel runModal] != NSModalResponseOK) return 0;
+        smoo_copy_nsurl(panel.URL, out, cap);
+        return out[0] != '\0';
+    }
+}
 
 int smoo_font_build(int px, int bold, SmooFontMetrics *m, unsigned char *rgba, int cap) {
     if (m == NULL || rgba == NULL || px < 6 || px > 200) return 0;
