@@ -20,7 +20,7 @@ if [ "$(uname -s)" = "Darwin" ]; then
   "$CPLUS" build "$HERE/src/smoo_core.cp" --release --sanitize=none \
     -I"$SDK" -I/opt/homebrew/include -o "$HERE/bin/smoo" -- \
     "$HERE/bin/smoo_font.o" -framework Cocoa -framework CoreText -framework CoreGraphics -framework Foundation \
-    -L/opt/homebrew/lib -Wl,-rpath,/opt/homebrew/lib -lSDL3 -Wno-unused-command-line-argument
+    -L/opt/homebrew/lib -Wl,-rpath,/opt/homebrew/lib -lSDL3 -lz -Wno-unused-command-line-argument
   case "$(uname -m)" in
     arm64)
       mkdir -p "$HERE/dist"
@@ -30,7 +30,7 @@ if [ "$(uname -s)" = "Darwin" ]; then
 else
   "$CPLUS" build "$HERE/src/smoo_core.cp" --release --sanitize=none \
     -I"$SDK" -I/usr/include -o "$HERE/bin/smoo" -- \
-    -lSDL3 -Wno-unused-command-line-argument
+    -lSDL3 -lz -Wno-unused-command-line-argument
 fi
 
 echo "built $HERE/bin/smoo"

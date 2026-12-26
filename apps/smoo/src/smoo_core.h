@@ -77,6 +77,17 @@ typedef struct SmooDoc {
     int group_pushed;
     uint32_t version;
     CPLUS_NULLABLE char *name_hint;
+    int st_lines;
+    int st_words;
+    int st_chars;
+    int st_valid;
+    CPLUS_NULLABLE char *scache;
+    uint32_t scache_len;
+    uint32_t scache_ver;
+    int scache_valid;
+    CPLUS_NULLABLE char *scache_low;
+    uint32_t scache_low_ver;
+    int scache_low_valid;
 } SmooDoc;
 
 /* ------------------------------------------------------------- documents */
@@ -85,6 +96,12 @@ void smoo_doc_free(CPLUS_NULLABLE SmooDoc *d);
 CPLUS_NULLABLE SmooDoc *smoo_doc_from_file(const char *path);
 int smoo_doc_load_file(SmooDoc *d, const char *path);
 int smoo_doc_save_file(const SmooDoc *d, const char *path);
+/* Crash-safe save: writes a temp file in the target directory, fsyncs it,
+ * renames it over the target and fsyncs the directory. When `backup` is set
+ * and the target exists, the previous contents are copied to "<path>~".
+ * Returns 1 on success; on failure returns 0 and writes a reason into `err`. */
+int smoo_doc_save_file_ex(const SmooDoc *d, const char *path, int backup, CPLUS_NULLABLE char *err, int errcap);
+int smoo_path_writable(const char *path);
 int smoo_doc_set_text(CPLUS_NULLABLE SmooDoc *d, CPLUS_NULLABLE const char *text, uint32_t len);
 uint32_t smoo_to_string(const SmooDoc *d, char *out, uint32_t cap);
 int smoo_doc_set_eol(SmooDoc *d, int eol);
@@ -126,6 +143,64 @@ int smoo_find_from(const SmooDoc *d, const char *q, uint32_t from, int backward,
 int smoo_count_matches(const SmooDoc *d, const char *q, int ignore_case);
 int smoo_replace_all(SmooDoc *d, const char *q, const char *repl, int ignore_case);
 int smoo_replace_one(SmooDoc *d, uint32_t pos, const char *q, const char *repl);
+
+/* ------------------------------------------------------------ regex engine */
+typedef struct {
+    uint32_t pos;
+    uint32_t len;
+    uint32_t gpos[10];
+    uint32_t glen[10];
+    int ngroups;
+    int index;
+    int total;
+} SmooRegexMatch;
+
+int smoo_regex_valid(const char *pattern);
+int smoo_regex_find_from(const SmooDoc *d, const char *pattern, uint32_t from, int backward, int wrap, int icase, CPLUS_NULLABLE SmooRegexMatch *out);
+int smoo_regex_count(const SmooDoc *d, const char *pattern, int icase);
+int smoo_regex_replace_all(SmooDoc *d, const char *pattern, const char *repl, int icase);
+int smoo_regex_replace_one(SmooDoc *d, uint32_t pos, const char *pattern, const char *repl, int icase);
+
+/* ----------------------------------------------------------- line operations */
+typedef enum {
+    SMOO_LINEOP_DUPLICATE = 1,
+    SMOO_LINEOP_MOVE_UP,
+    SMOO_LINEOP_MOVE_DOWN,
+    SMOO_LINEOP_COMMENT,
+    SMOO_LINEOP_INDENT,
+    SMOO_LINEOP_OUTDENT,
+    SMOO_LINEOP_DELETE,
+    SMOO_LINEOP_TRIM
+} SmooLineOp;
+
+const char *smoo_comment_prefix(const char *path);
+int smoo_line_op(SmooDoc *d, int op, uint32_t sel_lo, uint32_t sel_hi, const char *comment_prefix, int tab_width, CPLUS_NULLABLE uint32_t *out_lo, CPLUS_NULLABLE uint32_t *out_hi);
+
+/* --------------------------------------------------------------- settings */
+#define SMOO_MAX_SESSION_FILES 16
+typedef struct {
+    int theme;
+    int font_pt;
+    int wrap;
+    int sidebar;
+    int restore_session;
+    int tab_width;
+    int find_regex;
+    int active_tab;
+    char workspace[SMOO_PATH_MAX];
+    int nsession;
+    char session[SMOO_MAX_SESSION_FILES][SMOO_PATH_MAX];
+} SmooSettings;
+
+void smoo_settings_defaults(SmooSettings *s);
+int smoo_settings_load(SmooSettings *s);
+int smoo_settings_save(const SmooSettings *s);
+void smoo_settings_path(char *out, int cap);
+int smoo_theme_from_name(const char *name);
+const char *smoo_theme_name(int theme);
+
+/* ---------------------------------------------------------------- PNG output */
+int smoo_write_png(const char *path, int w, int h, const unsigned char *rgba);
 
 /* ----------------------------------------------------- syntax highlighting */
 typedef enum {
@@ -184,8 +259,11 @@ void smoo_recent_remove(const char *path);
 
 /* -------------------------------------------------------------- benchmarks */
 int smoo_bench_run(const char *path, int iterations);
+int smoo_bench_ui_run(const char *path, int frames);
 
 CPLUS_NULLABLE const char *smoo_selftest_run(void);
 void smoo_run_gui(CPLUS_NULLABLE const char *path, CPLUS_NULLABLE const char *folder);
+void smoo_gui_set_screenshot(const char *out, const char *scene);
+void smoo_gui_add_file(const char *path);
 
 #endif

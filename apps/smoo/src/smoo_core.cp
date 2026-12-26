@@ -25,6 +25,8 @@
 #include <time.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <errno.h>
+#include <zlib.h>
 #include "cplus/cplus.h"
 #include "smoo_core.h"
 
@@ -101,6 +103,7 @@ CPLUS_NULLABLE SmooDoc *smoo_doc_new(void) {
     }
     d->nlines = 1;
     d->lines_valid = 1;
+    d->st_valid = 0;
     return d;
 }
 
@@ -112,6 +115,8 @@ void smoo_doc_free(CPLUS_NULLABLE SmooDoc *d) {
     free((void *)d->chunks);
     free((void *)d->line_starts);
     free((void *)d->name_hint);
+    free((void *)d->scache);
+    free((void *)d->scache_low);
     smoo_arena_free(&d->arena);
     free(d);
 }
@@ -255,6 +260,7 @@ static void smoo_snapshot_restore(SmooDoc *d, const SmooSnapshot *s) {
     d->add_len = s->add_len;
     d->total_len = s->total_len;
     d->lines_valid = 0;
+    d->st_valid = 0;
     d->version++;
 }
 
@@ -462,13 +468,95 @@ void smoo_stats_bytes(CPLUS_NULLABLE const char *text, size_t len, CPLUS_NULLABL
     if (chars != NULL) *chars = (int)len;
 }
 
-void smoo_doc_stats(SmooDoc *d, CPLUS_NULLABLE int *lines, CPLUS_NULLABLE int *words, CPLUS_NULLABLE int *chars) {
+static int smoo_is_space(unsigned char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
+}
+
+static void smoo_stats_recompute(SmooDoc *d) {
     uint32_t n = d->total_len;
     CPLUS_NULLABLE char *buf = (CPLUS_NULLABLE char *)malloc((size_t)n + 1);
     if (buf == NULL) return;
     smoo_to_string(d, buf, n + 1);
-    smoo_stats_bytes(buf, (size_t)n, lines, words, chars);
+    int l = 0, w = 0, c = 0;
+    smoo_stats_bytes(buf, (size_t)n, &l, &w, &c);
     free(buf);
+    d->st_lines = l;
+    d->st_words = w;
+    d->st_chars = c;
+    d->st_valid = 1;
+}
+
+void smoo_doc_stats(SmooDoc *d, CPLUS_NULLABLE int *lines, CPLUS_NULLABLE int *words, CPLUS_NULLABLE int *chars) {
+    if (!d->st_valid) smoo_stats_recompute(d);
+    if (lines != NULL) *lines = d->st_lines;
+    if (words != NULL) *words = d->st_words;
+    if (chars != NULL) *chars = d->st_chars;
+}
+
+/* Incremental stats: only the edited range and its immediate neighbours can
+ * change word-start counts, so every keystroke stays O(edited bytes). */
+static void smoo_stats_note_insert(SmooDoc *d, uint32_t pos, const char *text, uint32_t len) {
+    if (!d->st_valid || len == 0) return;
+    int nl = 0;
+    for (uint32_t i = 0; i < len; i++) if (text[i] == '\n') nl++;
+    int left_space = pos == 0 ? 1 : smoo_is_space((unsigned char)smoo_char_at(d, pos - 1));
+    int has_right = pos < d->total_len;
+    unsigned char right = has_right ? (unsigned char)smoo_char_at(d, pos) : 0;
+    int old_right_start = has_right && !smoo_is_space(right) && left_space;
+    int add = 0;
+    int prev_space = left_space;
+    for (uint32_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)text[i];
+        int sp = smoo_is_space(c);
+        if (!sp && prev_space) add++;
+        prev_space = sp;
+    }
+    int new_right_start = has_right && !smoo_is_space(right) && prev_space;
+    d->st_words += add + new_right_start - old_right_start;
+    uint32_t old_total = d->total_len;
+    int old_tail = old_total > 0 && smoo_char_at(d, old_total - 1) != '\n';
+    uint32_t new_total = old_total + len;
+    int new_tail = new_total > 0 && (unsigned char)text[len - 1] != '\n';
+    if (pos != old_total) new_tail = old_tail;
+    d->st_lines += nl + new_tail - old_tail;
+    d->st_chars += (int)len;
+}
+
+static void smoo_stats_note_delete(SmooDoc *d, uint32_t pos, uint32_t len) {
+    if (!d->st_valid || len == 0) return;
+    CPLUS_NULLABLE char *removed = (CPLUS_NULLABLE char *)malloc((size_t)len + 1);
+    if (removed == NULL) {
+        d->st_valid = 0;
+        return;
+    }
+    smoo_copy_range(d, pos, len, removed, len + 1);
+    int nl = 0;
+    for (uint32_t i = 0; i < len; i++) if (removed[i] == '\n') nl++;
+    int left_space = pos == 0 ? 1 : smoo_is_space((unsigned char)smoo_char_at(d, pos - 1));
+    int has_right = pos + len < d->total_len;
+    unsigned char right = has_right ? (unsigned char)smoo_char_at(d, pos + len) : 0;
+    int removed_starts = 0;
+    int prev_space = left_space;
+    for (uint32_t i = 0; i < len; i++) {
+        int sp = smoo_is_space((unsigned char)removed[i]);
+        if (!sp && prev_space) removed_starts++;
+        prev_space = sp;
+    }
+    int old_right_start = has_right && !smoo_is_space(right) && prev_space;
+    int new_right_start = has_right && !smoo_is_space(right) && left_space;
+    d->st_words += new_right_start - old_right_start - removed_starts;
+    uint32_t old_total = d->total_len;
+    int old_tail = old_total > 0 && smoo_char_at(d, old_total - 1) != '\n';
+    uint32_t new_total = old_total - len;
+    unsigned char new_last = 0;
+    if (new_total > 0) {
+        if (pos + len == old_total) new_last = pos > 0 ? (unsigned char)smoo_char_at(d, pos - 1) : 0;
+        else new_last = (unsigned char)smoo_char_at(d, old_total - 1);
+    }
+    int new_tail = new_total > 0 && new_last != '\n';
+    d->st_lines += (new_tail - old_tail) - nl;
+    d->st_chars -= (int)len;
+    free(removed);
 }
 
 /* ---------------------------------------------------------------- editing */
@@ -558,6 +646,7 @@ static int smoo_do_insert(SmooDoc *d, uint32_t pos, const char *text, uint32_t l
         d->add_len = add_start;
         return 0;
     }
+    smoo_stats_note_insert(d, pos, text, len);
     SmooPiece piece;
     piece.start = add_start;
     piece.len = len;
@@ -576,6 +665,7 @@ static int smoo_do_delete(SmooDoc *d, uint32_t pos, uint32_t len) {
     if (pos > d->total_len) return 0;
     if (len > d->total_len - pos) len = d->total_len - pos;
     if (len == 0) return 1;
+    smoo_stats_note_delete(d, pos, len);
     smoo_lines_deleted(d, pos, len);
     int i1 = smoo_split_at(d, pos);
     if (i1 < 0) return 0;
@@ -664,6 +754,7 @@ int smoo_doc_set_text(CPLUS_NULLABLE SmooDoc *d, CPLUS_NULLABLE const char *text
     d->npieces = 0;
     d->total_len = 0;
     d->lines_valid = 0;
+    d->st_valid = 0;
     if (text == NULL || len == 0) {
         d->nlines = 1;
         if (d->line_starts != NULL) d->line_starts[0] = 0;
@@ -691,8 +782,9 @@ int smoo_doc_set_text(CPLUS_NULLABLE SmooDoc *d, CPLUS_NULLABLE const char *text
     d->orig = orig;
     d->orig_len = w;
     SmooPiece p;
+    memset(&p, 0, sizeof p);
     p.start = 0;
-    p.len = w;
+    memcpy((char *)&p + offsetof(SmooPiece, len), &w, sizeof(uint32_t));
     p.src = SMOO_SRC_ORIG;
     d->pieces[0] = p;
     d->npieces = 1;
@@ -756,16 +848,115 @@ static int smoo_write_small_file(const char *path, const char *text) {
     return ok;
 }
 
-int smoo_doc_save_file(const SmooDoc *d, const char *path) {
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (fd < 0) return 0;
+int smoo_path_writable(const char *path) {
+    if (path == NULL || path[0] == '\0') return 0;
+    struct stat st;
+    if (stat(path, &st) != 0) return 1;
+    if (S_ISDIR(st.st_mode)) return 0;
+    return access(path, W_OK) == 0;
+}
+
+/* Copy an existing file to its backup ("<path>~"). Best effort. */
+static int smoo_copy_file_backup(const char *path) {
+    char bak[SMOO_PATH_MAX + 2];
+    if (strlen(path) + 2 > sizeof bak) return 0;
+    snprintf(bak, sizeof bak, "%s~", path);
+    int in = open(path, O_RDONLY);
+    if (in < 0) return 0;
+    struct stat st;
+    mode_t mode = 0644;
+    if (fstat(in, &st) == 0) mode = st.st_mode & 0777;
+    int out = open(bak, O_WRONLY | O_CREAT | O_TRUNC, mode);
+    if (out < 0) {
+        close(in);
+        return 0;
+    }
+    char buf[65536];
+    int ok = 1;
+    for (;;) {
+        ssize_t r = read(in, buf, sizeof buf);
+        if (r < 0) {
+            ok = 0;
+            break;
+        }
+        if (r == 0) break;
+        if (!smoo_fd_write_all(out, buf, (size_t)r)) {
+            ok = 0;
+            break;
+        }
+    }
+    if (close(out) != 0) ok = 0;
+    close(in);
+    return ok;
+}
+
+static const char *smoo_errno_msg(int e) {
+    if (e == EACCES || e == EPERM) return "permission denied";
+    if (e == ENOENT) return "no such file or directory";
+    if (e == ENOTDIR) return "not a directory";
+    if (e == EISDIR) return "is a directory";
+    if (e == ENOSPC) return "no space left on device";
+    if (e == EROFS) return "read-only file system";
+    if (e == ENAMETOOLONG) return "file name too long";
+    return "I/O error";
+}
+
+static void smoo_set_err(CPLUS_NULLABLE char *err, int errcap, const char *msg) {
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "%s", msg != NULL ? msg : "unknown error");
+}
+
+int smoo_doc_save_file_ex(const SmooDoc *d, const char *path, int backup, CPLUS_NULLABLE char *err, int errcap) {
+    if (d == NULL || path == NULL || path[0] == '\0') {
+        smoo_set_err(err, errcap, "invalid path");
+        return 0;
+    }
+    struct stat st;
+    int exists = stat(path, &st) == 0;
+    if (exists && S_ISDIR(st.st_mode)) {
+        smoo_set_err(err, errcap, "is a directory");
+        return 0;
+    }
+    if (exists && access(path, W_OK) != 0) {
+        smoo_set_err(err, errcap, smoo_errno_msg(errno));
+        return 0;
+    }
+    char parent[SMOO_PATH_MAX];
+    smoo_parent_dir(path, parent, (int)sizeof parent);
+    if (parent[0] != '\0') {
+        struct stat pst;
+        if (stat(parent, &pst) != 0) {
+            smoo_set_err(err, errcap, "no such directory");
+            return 0;
+        }
+        if (!S_ISDIR(pst.st_mode)) {
+            smoo_set_err(err, errcap, "not a directory");
+            return 0;
+        }
+    }
+    if (backup && exists) smoo_copy_file_backup(path);
+
+    mode_t mode = exists ? (st.st_mode & 0777) : 0644;
+    char tmp[SMOO_PATH_MAX + 64];
+    if (strlen(path) + 32 > sizeof tmp) {
+        smoo_set_err(err, errcap, "path too long");
+        return 0;
+    }
+    snprintf(tmp, sizeof tmp, "%s.smoo.tmp.%ld", path, (long)getpid());
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, mode);
+    if (fd < 0) {
+        smoo_set_err(err, errcap, smoo_errno_msg(errno));
+        return 0;
+    }
     int crlf = d->eol == SMOO_EOL_CRLF;
     CPLUS_NULLABLE char *buf = (CPLUS_NULLABLE char *)malloc(SMOO_ADD_CHUNK * 2 + 8);
     if (buf == NULL) {
         close(fd);
+        unlink(tmp);
+        smoo_set_err(err, errcap, "out of memory");
         return 0;
     }
     int ok = 1;
+    int saved_errno = 0;
     uint32_t pos = 0;
     while (ok && pos < d->total_len) {
         uint32_t n = d->total_len - pos;
@@ -785,15 +976,40 @@ int smoo_doc_save_file(const SmooDoc *d, const char *path) {
                     buf[--w] = ch;
                 }
             }
-            if (!smoo_fd_write_all(fd, buf, out)) ok = 0;
+            if (!smoo_fd_write_all(fd, buf, out)) { ok = 0; saved_errno = errno; }
         } else {
-            if (!smoo_fd_write_all(fd, buf, n)) ok = 0;
+            if (!smoo_fd_write_all(fd, buf, n)) { ok = 0; saved_errno = errno; }
         }
         pos += n;
     }
     free(buf);
-    if (close(fd) != 0) ok = 0;
-    return ok;
+    if (ok && fchmod(fd, mode) != 0) { ok = 0; saved_errno = errno; }
+    if (ok && fsync(fd) != 0) { ok = 0; saved_errno = errno; }
+    if (close(fd) != 0 && ok) { ok = 0; saved_errno = errno; }
+    if (!ok) {
+        unlink(tmp);
+        smoo_set_err(err, errcap, saved_errno != 0 ? smoo_errno_msg(saved_errno) : "write failed");
+        return 0;
+    }
+    if (rename(tmp, path) != 0) {
+        saved_errno = errno;
+        unlink(tmp);
+        smoo_set_err(err, errcap, smoo_errno_msg(saved_errno));
+        return 0;
+    }
+    char dir[SMOO_PATH_MAX];
+    if (parent[0] == '\0') snprintf(dir, sizeof dir, ".");
+    else snprintf(dir, sizeof dir, "%s", parent);
+    int dfd = open(dir, O_RDONLY);
+    if (dfd >= 0) {
+        (void)fsync(dfd);
+        close(dfd);
+    }
+    return 1;
+}
+
+int smoo_doc_save_file(const SmooDoc *d, const char *path) {
+    return smoo_doc_save_file_ex(d, path, 1, NULL, 0);
 }
 
 /* ----------------------------------------------------------- find/replace */
@@ -805,6 +1021,43 @@ static CPLUS_NULLABLE char *smoo_doc_buffer(const SmooDoc *d, CPLUS_NULLABLE uin
     smoo_to_string(d, buf, n + 1);
     if (out_len != NULL) *out_len = n;
     return buf;
+}
+
+static CPLUS_NULLABLE char *smoo_lower_dup(const char *s, uint32_t n);
+
+/* Cached flat copy of the document (invalidated by version). Repeated find
+ * queries on a large file avoid rebuilding the same buffer each keystroke. */
+static CPLUS_NULLABLE const char *smoo_cache_raw(const SmooDoc *d, CPLUS_NULLABLE uint32_t *out_len) {
+    SmooDoc *m = (SmooDoc *)d;
+    if (!m->scache_valid || m->scache_ver != m->version || m->scache == NULL) {
+        uint32_t n = m->total_len;
+        CPLUS_NULLABLE char *buf = (CPLUS_NULLABLE char *)malloc((size_t)n + 1);
+        if (buf == NULL) return NULL;
+        smoo_to_string(m, buf, n + 1);
+        free((void *)m->scache);
+        m->scache = buf;
+        m->scache_len = n;
+        m->scache_ver = m->version;
+        m->scache_valid = 1;
+        m->scache_low_valid = 0;
+    }
+    if (out_len != NULL) *out_len = m->scache_len;
+    return m->scache;
+}
+
+static CPLUS_NULLABLE const char *smoo_cache_lower(const SmooDoc *d, CPLUS_NULLABLE uint32_t *out_len) {
+    const char *raw = smoo_cache_raw(d, out_len);
+    if (raw == NULL) return NULL;
+    SmooDoc *m = (SmooDoc *)d;
+    if (!m->scache_low_valid || m->scache_low == NULL) {
+        CPLUS_NULLABLE char *low = smoo_lower_dup(raw, m->scache_len);
+        if (low == NULL) return raw;
+        free((void *)m->scache_low);
+        m->scache_low = low;
+        m->scache_low_ver = m->version;
+        m->scache_low_valid = 1;
+    }
+    return m->scache_low;
 }
 
 static CPLUS_NULLABLE char *smoo_lower_dup(const char *s, uint32_t n) {
@@ -839,12 +1092,9 @@ int smoo_find_from(const SmooDoc *d, const char *q, uint32_t from, int backward,
     size_t ql = strlen(q);
     if (ql == 0) return 0;
     uint32_t n = 0;
-    CPLUS_NULLABLE char *buf = smoo_doc_buffer(d, &n);
+    const char *buf = smoo_cache_raw(d, &n);
     if (buf == NULL) return 0;
-    if (ql > (size_t)n) {
-        free(buf);
-        return 0;
-    }
+    if (ql > (size_t)n) return 0;
     int total = 0;
     uint32_t first = 0;
     uint32_t last = 0;
@@ -852,16 +1102,16 @@ int smoo_find_from(const SmooDoc *d, const char *q, uint32_t from, int backward,
     int have_pick = 0;
     uint32_t pick = 0;
     int pick_index = 0;
-    CPLUS_NULLABLE char *hay = buf;
+    const char *hay = buf;
     CPLUS_NULLABLE char *qn = NULL;
     const char *needle = q;
     if (ignore_case) {
-        hay = smoo_lower_dup(buf, n);
+        hay = smoo_cache_lower(d, &n);
         qn = smoo_lower_query(q, ql);
         if (hay != NULL && qn != NULL) needle = qn;
         else {
-            free(hay);
             hay = buf;
+            needle = q;
         }
     }
     const char *p = hay;
@@ -891,9 +1141,7 @@ int smoo_find_from(const SmooDoc *d, const char *q, uint32_t from, int backward,
         }
         p = f + 1;
     }
-    if (hay != buf) free(hay);
     free(qn);
-    free(buf);
     if (total == 0) return 0;
     if (!have_pick) {
         if (!wrap) return 0;
@@ -920,18 +1168,17 @@ int smoo_count_matches(const SmooDoc *d, const char *q, int ignore_case) {
     size_t ql = strlen(q);
     if (ql == 0) return 0;
     uint32_t n = 0;
-    CPLUS_NULLABLE char *buf = smoo_doc_buffer(d, &n);
+    const char *buf = smoo_cache_raw(d, &n);
     if (buf == NULL) return 0;
     int total = 0;
-    CPLUS_NULLABLE char *hay = buf;
+    const char *hay = buf;
     CPLUS_NULLABLE char *qn = NULL;
     const char *needle = q;
     if (ignore_case) {
-        hay = smoo_lower_dup(buf, n);
+        hay = smoo_cache_lower(d, &n);
         qn = smoo_lower_query(q, ql);
         if (hay != NULL && qn != NULL) needle = qn;
         else {
-            free(hay);
             hay = buf;
             needle = q;
         }
@@ -944,9 +1191,7 @@ int smoo_count_matches(const SmooDoc *d, const char *q, int ignore_case) {
         total++;
         p = f + 1;
     }
-    if (hay != buf) free(hay);
     free(qn);
-    free(buf);
     return total;
 }
 
@@ -963,25 +1208,21 @@ int smoo_replace_all(SmooDoc *d, const char *q, const char *repl, int ignore_cas
     size_t rl = strlen(repl);
     if (ql == 0) return 0;
     uint32_t n = 0;
-    CPLUS_NULLABLE char *buf = smoo_doc_buffer(d, &n);
+    const char *buf = smoo_cache_raw(d, &n);
     if (buf == NULL) return 0;
     uint32_t cap = 64;
     uint32_t cnt = 0;
     CPLUS_NULLABLE uint32_t *hits = (CPLUS_NULLABLE uint32_t *)malloc((size_t)cap * sizeof(uint32_t));
-    if (hits == NULL) {
-        free(buf);
-        return 0;
-    }
+    if (hits == NULL) return 0;
     {
-        CPLUS_NULLABLE char *hay = buf;
+        const char *hay = buf;
         CPLUS_NULLABLE char *qn = NULL;
         const char *needle = q;
         if (ignore_case) {
-            hay = smoo_lower_dup(buf, n);
+            hay = smoo_cache_lower(d, &n);
             qn = smoo_lower_query(q, ql);
             if (hay != NULL && qn != NULL) needle = qn;
             else {
-                free(hay);
                 hay = buf;
                 needle = q;
             }
@@ -1000,10 +1241,8 @@ int smoo_replace_all(SmooDoc *d, const char *q, const char *repl, int ignore_cas
             hits[cnt++] = (uint32_t)(f - hay);
             p = f + ql;
         }
-        if (hay != buf) free(hay);
         free(qn);
     }
-    free(buf);
     if (cnt == 0) {
         free(hits);
         return 0;
@@ -1015,6 +1254,1334 @@ int smoo_replace_all(SmooDoc *d, const char *q, const char *repl, int ignore_cas
     smoo_undo_end(d);
     free(hits);
     return (int)cnt;
+}
+
+/* ------------------------------------------------------------ regex engine */
+/* A compact Thompson-style regex compiler and backtracking VM:
+ *    literals  .  ^  $  [classes] [^...]  \d \w \s \D \W \S  \n \t
+ *    * + ?  {m} {m,} {m,n} are not expanded (use * + ?)   (ab|cd) groups
+ * Capturing groups are available in replacements as $1..$9 (or \1..\9),
+ * $& / $0 is the whole match. */
+
+#define SMOO_RE_MAX_INST 2048
+#define SMOO_RE_MAX_NODES 512
+#define SMOO_RE_MAX_GROUPS 9
+#define SMOO_RE_MAX_STEPS 4000000
+
+enum {
+    RE_N_EMPTY = 0, RE_N_CHAR, RE_N_ANY, RE_N_CLASS, RE_N_BOL, RE_N_EOL,
+    RE_N_CAT, RE_N_ALT, RE_N_STAR, RE_N_PLUS, RE_N_OPT, RE_N_GROUP
+};
+
+typedef struct ReNode {
+    int type;
+    int left;
+    int right;
+    unsigned char ch;
+    unsigned char negate;
+    unsigned char cls[32];
+    int group;
+} ReNode;
+
+typedef struct {
+    ReNode nodes[SMOO_RE_MAX_NODES];
+    int nnodes;
+    int ngroups;
+    int err;
+    const char *p;
+    const char *end;
+} ReParser;
+
+enum {
+    REI_CHAR = 1, REI_ANY, REI_CLASS, REI_BOL, REI_EOL, REI_SPLIT, REI_JMP, REI_SAVE, REI_MATCH
+};
+
+typedef struct {
+    uint8_t op;
+    uint8_t icase;
+    uint16_t a;
+    uint16_t b;
+    uint32_t ch;
+    uint8_t cls[32];
+} ReInst;
+
+typedef struct {
+    ReInst code[SMOO_RE_MAX_INST];
+    int n;
+    int ngroups;
+    int err;
+    int icase;
+} ReProg;
+
+static int re_lower(int c) {
+    return (c >= 'A' && c <= 'Z') ? c + 32 : c;
+}
+
+static int re_node_new(ReParser *ps, int type) {
+    if (ps->nnodes >= SMOO_RE_MAX_NODES) {
+        ps->err = 1;
+        return -1;
+    }
+    int i = ps->nnodes++;
+    memset(&ps->nodes[i], 0, sizeof(ReNode));
+    ps->nodes[i].type = type;
+    ps->nodes[i].left = -1;
+    ps->nodes[i].right = -1;
+    return i;
+}
+
+static void re_class_add(ReNode *n, unsigned char c) {
+    n->cls[c >> 3] |= (unsigned char)(1u << (c & 7));
+}
+
+static void re_class_range(ReNode *n, int a, int b) {
+    for (int c = a; c <= b && c <= 255; c++) re_class_add(n, (unsigned char)c);
+}
+
+static void re_class_escape(ReNode *n, char e) {
+    switch (e) {
+        case 'd': re_class_range(n, '0', '9'); break;
+        case 'D':
+            for (int c = 0; c < 256; c++) if (!(c >= '0' && c <= '9')) re_class_add(n, (unsigned char)c);
+            break;
+        case 'w':
+            re_class_range(n, 'a', 'z');
+            re_class_range(n, 'A', 'Z');
+            re_class_range(n, '0', '9');
+            re_class_add(n, '_');
+            break;
+        case 'W':
+            for (int c = 0; c < 256; c++) {
+                int w = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+                if (!w) re_class_add(n, (unsigned char)c);
+            }
+            break;
+        case 's':
+            re_class_add(n, ' ');
+            re_class_add(n, '\t');
+            re_class_add(n, '\n');
+            re_class_add(n, '\r');
+            re_class_add(n, '\f');
+            re_class_add(n, '\v');
+            break;
+        case 'S':
+            for (int c = 0; c < 256; c++) {
+                int s = c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
+                if (!s) re_class_add(n, (unsigned char)c);
+            }
+            break;
+        default: break;
+    }
+}
+
+static int re_is_class_escape(char e) {
+    return e == 'd' || e == 'D' || e == 'w' || e == 'W' || e == 's' || e == 'S';
+}
+
+static int re_escape_char(char e) {
+    switch (e) {
+        case 'n': return '\n';
+        case 't': return '\t';
+        case 'r': return '\r';
+        case 'f': return '\f';
+        case 'v': return '\v';
+        case '0': return '\0';
+        default: return (int)(unsigned char)e;
+    }
+}
+
+static int re_parse_alt(ReParser *ps);
+
+static int re_parse_class(ReParser *ps) {
+    int idx = re_node_new(ps, RE_N_CLASS);
+    if (idx < 0) return -1;
+    ReNode *n = &ps->nodes[idx];
+    if (ps->p < ps->end && *ps->p == '^') {
+        n->negate = 1;
+        ps->p++;
+    }
+    int first = 1;
+    while (ps->p < ps->end) {
+        char c = *ps->p;
+        if (c == ']' && !first) {
+            ps->p++;
+            return idx;
+        }
+        first = 0;
+        ps->p++;
+        if (c == '\\' && ps->p < ps->end) {
+            char e = *ps->p++;
+            if (re_is_class_escape(e)) {
+                re_class_escape(n, e);
+                continue;
+            }
+            c = (char)re_escape_char(e);
+        }
+        if (ps->p + 1 < ps->end && *ps->p == '-' && ps->p[1] != ']') {
+            ps->p++;
+            char e2 = *ps->p++;
+            if (e2 == '\\' && ps->p < ps->end) e2 = (char)re_escape_char(*ps->p++);
+            int lo = (unsigned char)c;
+            int hi = (unsigned char)e2;
+            if (hi < lo) hi = lo;
+            re_class_range(n, lo, hi);
+        } else {
+            re_class_add(n, (unsigned char)c);
+        }
+    }
+    ps->err = 1;
+    return -1;
+}
+
+static int re_parse_atom(ReParser *ps) {
+    if (ps->p >= ps->end) return -2;
+    char c = *ps->p;
+    if (c == '(') {
+        ps->p++;
+        if (ps->p < ps->end && *ps->p == '?' && ps->p + 1 < ps->end && ps->p[1] == ':') {
+            ps->p += 2;
+            int inner = re_parse_alt(ps);
+            if (ps->err) return -1;
+            if (ps->p >= ps->end || *ps->p != ')') {
+                ps->err = 1;
+                return -1;
+            }
+            ps->p++;
+            return inner;
+        }
+        ps->ngroups++;
+        if (ps->ngroups > SMOO_RE_MAX_GROUPS) {
+            ps->err = 1;
+            return -1;
+        }
+        int gnum = ps->ngroups;
+        int inner = re_parse_alt(ps);
+        if (ps->err) return -1;
+        if (ps->p >= ps->end || *ps->p != ')') {
+            ps->err = 1;
+            return -1;
+        }
+        ps->p++;
+        int g = re_node_new(ps, RE_N_GROUP);
+        if (g < 0) return -1;
+        ps->nodes[g].left = inner;
+        ps->nodes[g].group = gnum;
+        return g;
+    }
+    if (c == '[') {
+        ps->p++;
+        return re_parse_class(ps);
+    }
+    if (c == '.') {
+        ps->p++;
+        return re_node_new(ps, RE_N_ANY);
+    }
+    if (c == '^') {
+        ps->p++;
+        return re_node_new(ps, RE_N_BOL);
+    }
+    if (c == '$') {
+        ps->p++;
+        return re_node_new(ps, RE_N_EOL);
+    }
+    if (c == '\\') {
+        ps->p++;
+        if (ps->p >= ps->end) {
+            ps->err = 1;
+            return -1;
+        }
+        char e = *ps->p++;
+        if (re_is_class_escape(e)) {
+            int cls = re_node_new(ps, RE_N_CLASS);
+            if (cls < 0) return -1;
+            re_class_escape(&ps->nodes[cls], e);
+            return cls;
+        }
+        int ch = re_node_new(ps, RE_N_CHAR);
+        if (ch < 0) return -1;
+        ps->nodes[ch].ch = (unsigned char)re_escape_char(e);
+        return ch;
+    }
+    if (c == '*' || c == '+' || c == '?' || c == ')') return -2;
+    ps->p++;
+    int n = re_node_new(ps, RE_N_CHAR);
+    if (n < 0) return -1;
+    ps->nodes[n].ch = (unsigned char)c;
+    return n;
+}
+
+static int re_parse_repeat(ReParser *ps) {
+    int atom = re_parse_atom(ps);
+    if (atom == -2) return -2;
+    if (atom < 0) return -1;
+    while (ps->p < ps->end) {
+        char c = *ps->p;
+        if (c != '*' && c != '+' && c != '?') break;
+        ps->p++;
+        if (ps->p < ps->end && *ps->p == '?') ps->p++; /* lazy modifier */
+        int type = c == '*' ? RE_N_STAR : (c == '+' ? RE_N_PLUS : RE_N_OPT);
+        int n = re_node_new(ps, type);
+        if (n < 0) return -1;
+        ps->nodes[n].left = atom;
+        atom = n;
+    }
+    return atom;
+}
+
+static int re_parse_concat(ReParser *ps) {
+    int cat = -1;
+    for (;;) {
+        if (ps->p >= ps->end) break;
+        if (*ps->p == '|' || *ps->p == ')') break;
+        int atom = re_parse_repeat(ps);
+        if (ps->err) return -1;
+        if (atom == -2) {
+            ps->err = 1;
+            return -1;
+        }
+        if (cat < 0) {
+            cat = atom;
+        } else {
+            int n = re_node_new(ps, RE_N_CAT);
+            if (n < 0) return -1;
+            ps->nodes[n].left = cat;
+            ps->nodes[n].right = atom;
+            cat = n;
+        }
+    }
+    if (cat < 0) cat = re_node_new(ps, RE_N_EMPTY);
+    return cat;
+}
+
+static int re_parse_alt(ReParser *ps) {
+    int left = re_parse_concat(ps);
+    if (ps->err || left < 0) return -1;
+    while (ps->p < ps->end && *ps->p == '|') {
+        ps->p++;
+        int right = re_parse_concat(ps);
+        if (ps->err || right < 0) return -1;
+        int n = re_node_new(ps, RE_N_ALT);
+        if (n < 0) return -1;
+        ps->nodes[n].left = left;
+        ps->nodes[n].right = right;
+        left = n;
+    }
+    return left;
+}
+
+static int re_emit(ReProg *pr, int op, int a, int b, uint32_t ch) {
+    if (pr->n >= SMOO_RE_MAX_INST) {
+        pr->err = 1;
+        return -1;
+    }
+    int i = pr->n++;
+    memset(&pr->code[i], 0, sizeof(ReInst));
+    pr->code[i].op = (uint8_t)op;
+    pr->code[i].a = (uint16_t)a;
+    pr->code[i].b = (uint16_t)b;
+    pr->code[i].ch = ch;
+    pr->code[i].icase = (uint8_t)pr->icase;
+    return i;
+}
+
+static ReNode *re_compiling_node(ReParser *ps, int idx) {
+    return &ps->nodes[idx];
+}
+
+static int re_compile_node(ReProg *pr, ReParser *ps, int idx);
+
+static int re_compile_a(ReProg *pr, ReParser *ps, int idx) {
+    if (ps->err) return 0;
+    if (idx < 0) {
+        ps->err = 1;
+        return 0;
+    }
+    return re_compile_node(pr, ps, idx);
+}
+
+static int re_compile_node(ReProg *pr, ReParser *ps, int idx) {
+    ReNode *n = re_compiling_node(ps, idx);
+    switch (n->type) {
+        case RE_N_EMPTY: return 0;
+        case RE_N_CHAR: re_emit(pr, REI_CHAR, 0, 0, n->ch); break;
+        case RE_N_ANY: re_emit(pr, REI_ANY, 0, 0, 0); break;
+        case RE_N_CLASS: {
+            int i = re_emit(pr, REI_CLASS, n->negate, 0, 0);
+            if (i >= 0) memcpy(pr->code[i].cls, n->cls, 32);
+            break;
+        }
+        case RE_N_BOL: re_emit(pr, REI_BOL, 0, 0, 0); break;
+        case RE_N_EOL: re_emit(pr, REI_EOL, 0, 0, 0); break;
+        case RE_N_CAT:
+            re_compile_a(pr, ps, n->left);
+            re_compile_a(pr, ps, n->right);
+            break;
+        case RE_N_ALT: {
+            int sp = re_emit(pr, REI_SPLIT, 0, 0, 0);
+            if (sp >= 0) pr->code[sp].a = (uint16_t)pr->n;
+            int l = n->left;
+            int r = n->right;
+            re_compile_a(pr, ps, l);
+            int jp = re_emit(pr, REI_JMP, 0, 0, 0);
+            if (sp >= 0) pr->code[sp].b = (uint16_t)pr->n;
+            re_compile_a(pr, ps, r);
+            if (jp >= 0) pr->code[jp].a = (uint16_t)pr->n;
+            break;
+        }
+        case RE_N_STAR: {
+            int sp = re_emit(pr, REI_SPLIT, 0, 0, 0);
+            if (sp >= 0) pr->code[sp].a = (uint16_t)pr->n;
+            int l = n->left;
+            re_compile_a(pr, ps, l);
+            int jp = re_emit(pr, REI_JMP, 0, 0, 0);
+            if (jp >= 0) pr->code[jp].a = (uint16_t)sp;
+            if (sp >= 0) pr->code[sp].b = (uint16_t)pr->n;
+            break;
+        }
+        case RE_N_PLUS: {
+            int l1 = pr->n;
+            int l = n->left;
+            re_compile_a(pr, ps, l);
+            int sp = re_emit(pr, REI_SPLIT, 0, 0, 0);
+            if (sp >= 0) {
+                pr->code[sp].a = (uint16_t)l1;
+                pr->code[sp].b = (uint16_t)pr->n;
+            }
+            break;
+        }
+        case RE_N_OPT: {
+            int sp = re_emit(pr, REI_SPLIT, 0, 0, 0);
+            int l = n->left;
+            if (sp >= 0) pr->code[sp].a = (uint16_t)pr->n;
+            re_compile_a(pr, ps, l);
+            if (sp >= 0) pr->code[sp].b = (uint16_t)pr->n;
+            break;
+        }
+        case RE_N_GROUP: {
+            int g = n->group;
+            int l = n->left;
+            re_emit(pr, REI_SAVE, 2 * g, 0, 0);
+            re_compile_a(pr, ps, l);
+            re_emit(pr, REI_SAVE, 2 * g + 1, 0, 0);
+            break;
+        }
+        default: break;
+    }
+    return 0;
+}
+
+static int re_compile(ReProg *pr, const char *pattern, int icase) {
+    memset(pr, 0, sizeof(ReProg));
+    pr->icase = icase;
+    ReParser ps;
+    memset(&ps, 0, sizeof ps);
+    ps.p = pattern;
+    ps.end = pattern + strlen(pattern);
+    int root = re_parse_alt(&ps);
+    if (ps.err || root < 0 || ps.p != ps.end) {
+        pr->err = 1;
+        return 0;
+    }
+    pr->ngroups = ps.ngroups;
+    re_emit(pr, REI_SAVE, 0, 0, 0);
+    re_compile_node(pr, &ps, root);
+    re_emit(pr, REI_SAVE, 1, 0, 0);
+    re_emit(pr, REI_MATCH, 0, 0, 0);
+    if (ps.err || pr->err) return 0;
+    return 1;
+}
+
+static int re_exec(const ReProg *pr, int pc, const char *text, int tlen, int pos, int *saves, int *steps) {
+    if (pc < 0 || pc >= pr->n) return 0;
+    if (++(*steps) > SMOO_RE_MAX_STEPS) return -1;
+    const ReInst *in = &pr->code[pc];
+    switch (in->op) {
+        case REI_CHAR: {
+            if (pos >= tlen) return 0;
+            int c = (unsigned char)text[pos];
+            int want = (int)(in->ch & 0xFF);
+            if (pr->icase) {
+                c = re_lower(c);
+                want = re_lower(want);
+            }
+            if (c != want) return 0;
+            return re_exec(pr, pc + 1, text, tlen, pos + 1, saves, steps);
+        }
+        case REI_ANY: {
+            if (pos >= tlen) return 0;
+            if (text[pos] == '\n') return 0;
+            return re_exec(pr, pc + 1, text, tlen, pos + 1, saves, steps);
+        }
+        case REI_CLASS: {
+            if (pos >= tlen) return 0;
+            int c = (unsigned char)text[pos];
+            int hit = (in->cls[c >> 3] >> (c & 7)) & 1;
+            if (!hit && pr->icase) {
+                int lc = re_lower(c);
+                int uc = (c >= 'a' && c <= 'z') ? c - 32 : c;
+                hit = ((in->cls[lc >> 3] >> (lc & 7)) & 1) || ((in->cls[uc >> 3] >> (uc & 7)) & 1);
+            }
+            if (in->a != 0) hit = !hit;
+            if (!hit) return 0;
+            return re_exec(pr, pc + 1, text, tlen, pos + 1, saves, steps);
+        }
+        case REI_BOL:
+            if (!(pos == 0 || text[pos - 1] == '\n')) return 0;
+            return re_exec(pr, pc + 1, text, tlen, pos, saves, steps);
+        case REI_EOL:
+            if (!(pos == tlen || text[pos] == '\n')) return 0;
+            return re_exec(pr, pc + 1, text, tlen, pos, saves, steps);
+        case REI_SPLIT: {
+            int r = re_exec(pr, in->a, text, tlen, pos, saves, steps);
+            if (r != 0) return r;
+            return re_exec(pr, in->b, text, tlen, pos, saves, steps);
+        }
+        case REI_JMP:
+            return re_exec(pr, in->a, text, tlen, pos, saves, steps);
+        case REI_SAVE: {
+            int slot = in->a;
+            if (slot > 19) return 0;
+            int old = saves[slot];
+            saves[slot] = pos;
+            int r = re_exec(pr, pc + 1, text, tlen, pos, saves, steps);
+            if (r != 0) return r;
+            saves[slot] = old;
+            return 0;
+        }
+        case REI_MATCH:
+            return 1;
+        default:
+            return 0;
+    }
+}
+
+static int re_match_at(const ReProg *pr, const char *text, int tlen, int start, int *saves) {
+    for (int i = 0; i < 20; i++) saves[i] = -1;
+    int steps = 0;
+    int r = re_exec(pr, 0, text, tlen, start, saves, &steps);
+    if (r != 1) return 0;
+    if (saves[0] < 0 || saves[1] < 0 || saves[1] < saves[0]) return 0;
+    return 1;
+}
+
+typedef struct {
+    uint32_t pos;
+    uint32_t len;
+} ReHit;
+
+/* Scan non-overlapping matches over the whole text. If `hits` is NULL only
+ * counts; returns number of matches. */
+static int re_scan_all(const ReProg *pr, const char *text, int tlen, CPLUS_NULLABLE ReHit *hits, int max_hits) {
+    int count = 0;
+    int s = 0;
+    int saves[20];
+    while (s <= tlen) {
+        if (!re_match_at(pr, text, tlen, s, saves)) {
+            s++;
+            continue;
+        }
+        int e = saves[1];
+        if (hits != NULL && count < max_hits) {
+            hits[count].pos = (uint32_t)saves[0];
+            hits[count].len = (uint32_t)(e - saves[0]);
+        }
+        count++;
+        if (count >= max_hits) break;
+        s = e > s ? e : s + 1;
+    }
+    return count;
+}
+
+int smoo_regex_valid(const char *pattern) {
+    if (pattern == NULL || pattern[0] == '\0') return 0;
+    ReProg pr;
+    return re_compile(&pr, pattern, 0);
+}
+
+int smoo_regex_count(const SmooDoc *d, const char *pattern, int icase) {
+    if (pattern == NULL || pattern[0] == '\0') return 0;
+    ReProg pr;
+    if (!re_compile(&pr, pattern, icase)) return 0;
+    uint32_t n = 0;
+    const char *buf = smoo_cache_raw(d, &n);
+    if (buf == NULL) return 0;
+    return re_scan_all(&pr, buf, (int)n, NULL, 2000000);
+}
+
+int smoo_regex_find_from(const SmooDoc *d, const char *pattern, uint32_t from, int backward, int wrap, int icase, CPLUS_NULLABLE SmooRegexMatch *out) {
+    if (pattern == NULL || pattern[0] == '\0') return 0;
+    ReProg pr;
+    if (!re_compile(&pr, pattern, icase)) return 0;
+    uint32_t n = 0;
+    const char *buf = smoo_cache_raw(d, &n);
+    if (buf == NULL) return 0;
+    int cap = 128;
+    int cnt = 0;
+    CPLUS_NULLABLE ReHit *hits = (CPLUS_NULLABLE ReHit *)malloc((size_t)cap * sizeof(ReHit));
+    if (hits == NULL) return 0;
+    /* collect all non-overlapping matches (bounded memory: grow as needed) */
+    int saves[20];
+    int s = 0;
+    int pick = -1;
+    while (s <= (int)n) {
+        if (!re_match_at(&pr, buf, (int)n, s, saves)) {
+            s++;
+            continue;
+        }
+        int e = saves[1];
+        if (cnt >= cap) {
+            int ncap = cap * 2;
+            CPLUS_NULLABLE ReHit *nh = (CPLUS_NULLABLE ReHit *)realloc((void *)hits, (size_t)ncap * sizeof(ReHit));
+            if (nh == NULL) break;
+            hits = nh;
+            cap = ncap;
+        }
+        hits[cnt].pos = (uint32_t)saves[0];
+        hits[cnt].len = (uint32_t)(e - saves[0]);
+        if (!backward) {
+            if (pick < 0 && (int)hits[cnt].pos >= (int)from) pick = cnt;
+        } else {
+            if ((int)hits[cnt].pos < (int)from) pick = cnt;
+        }
+        cnt++;
+        s = e > s ? e : s + 1;
+        if (cnt > 4000000) break;
+    }
+    int total = cnt;
+    if (total == 0) {
+        free(hits);
+        return 0;
+    }
+    if (pick < 0) {
+        if (!wrap) {
+            free(hits);
+            return 0;
+        }
+        pick = backward ? total - 1 : 0;
+    }
+    uint32_t ppos = hits[pick].pos;
+    uint32_t plen = hits[pick].len;
+    free(hits);
+    if (out != NULL) {
+        memset(out, 0, sizeof *out);
+        int okm = re_match_at(&pr, buf, (int)n, (int)ppos, saves);
+        if (!okm) return 0;
+        out->pos = ppos;
+        out->len = plen;
+        out->index = pick + 1;
+        out->total = total;
+        out->ngroups = pr.ngroups;
+        out->gpos[0] = ppos;
+        out->glen[0] = plen;
+        for (int g = 1; g <= pr.ngroups && g <= 9; g++) {
+            int a = saves[2 * g];
+            int b = saves[2 * g + 1];
+            if (a >= 0 && b >= a) {
+                out->gpos[g] = (uint32_t)a;
+                out->glen[g] = (uint32_t)(b - a);
+            } else {
+                out->gpos[g] = 0;
+                out->glen[g] = 0;
+            }
+        }
+    }
+    return 1;
+}
+
+typedef struct {
+    CPLUS_NULLABLE char *buf;
+    size_t len;
+    size_t cap;
+    int err;
+} ReBuf;
+
+static void rebuf_reserve(ReBuf *b, size_t add) {
+    if (b->err) return;
+    if (b->len + add + 1 <= b->cap) return;
+    size_t cap = b->cap == 0 ? 256 : b->cap;
+    while (cap < b->len + add + 1) cap *= 2;
+    CPLUS_NULLABLE char *nb = (CPLUS_NULLABLE char *)realloc((void *)b->buf, cap);
+    if (nb == NULL) {
+        b->err = 1;
+        return;
+    }
+    b->buf = nb;
+    b->cap = cap;
+}
+
+static void rebuf_add(ReBuf *b, const char *s, size_t n) {
+    rebuf_reserve(b, n);
+    if (b->err) return;
+    memcpy(b->buf + b->len, s, n);
+    b->len += n;
+    b->buf[b->len] = '\0';
+}
+
+static void rebuf_addc(ReBuf *b, char c) {
+    rebuf_reserve(b, 1);
+    if (b->err) return;
+    b->buf[b->len++] = c;
+    b->buf[b->len] = '\0';
+}
+
+static void re_expand_replacement(ReBuf *out, const char *repl, const int *saves, const char *text) {
+    for (size_t i = 0; repl[i] != '\0'; i++) {
+        char c = repl[i];
+        int group = -1;
+        if (c == '\\' && repl[i + 1] != '\0') {
+            char e = repl[++i];
+            if (e == 'n') { rebuf_addc(out, '\n'); continue; }
+            if (e == 't') { rebuf_addc(out, '\t'); continue; }
+            if (e == '\\') { rebuf_addc(out, '\\'); continue; }
+            if (e >= '0' && e <= '9') group = e - '0';
+            else { rebuf_addc(out, e); continue; }
+        } else if (c == '$' && repl[i + 1] != '\0') {
+            char e = repl[i + 1];
+            if (e == '$') { rebuf_addc(out, '$'); i++; continue; }
+            if (e == '&') { i++; group = 0; }
+            else if (e >= '0' && e <= '9') { i++; group = e - '0'; }
+            else { rebuf_addc(out, '$'); continue; }
+        } else {
+            rebuf_addc(out, c);
+            continue;
+        }
+        int a = saves[2 * group];
+        int b = saves[2 * group + 1];
+        if (group >= 0 && group <= 9 && a >= 0 && b >= a) rebuf_add(out, text + a, (size_t)(b - a));
+    }
+}
+
+static CPLUS_NULLABLE char *re_expand_alloc(const char *repl, const int *saves, const char *text, size_t *out_len) {
+    ReBuf b;
+    memset(&b, 0, sizeof b);
+    re_expand_replacement(&b, repl, saves, text);
+    if (b.err) {
+        free(b.buf);
+        return NULL;
+    }
+    if (b.buf == NULL) {
+        b.buf = (CPLUS_NULLABLE char *)malloc(1);
+        if (b.buf != NULL) b.buf[0] = '\0';
+    }
+    if (out_len != NULL) *out_len = b.len;
+    return b.buf;
+}
+
+int smoo_regex_replace_one(SmooDoc *d, uint32_t pos, const char *pattern, const char *repl, int icase) {
+    if (pattern == NULL || pattern[0] == '\0') return 0;
+    ReProg pr;
+    if (!re_compile(&pr, pattern, icase)) return 0;
+    uint32_t n = 0;
+    const char *buf = smoo_cache_raw(d, &n);
+    if (buf == NULL || pos > n) return 0;
+    int saves[20];
+    if (!re_match_at(&pr, buf, (int)n, (int)pos, saves)) return 0;
+    if ((uint32_t)saves[0] != pos) return 0;
+    size_t rlen = 0;
+    CPLUS_NULLABLE char *expanded = re_expand_alloc(repl, saves, buf, &rlen);
+    if (expanded == NULL) return 0;
+    uint32_t mlen = (uint32_t)(saves[1] - saves[0]);
+    int ok = smoo_replace_at(d, pos, mlen, expanded, (uint32_t)rlen);
+    free(expanded);
+    return ok;
+}
+
+int smoo_regex_replace_all(SmooDoc *d, const char *pattern, const char *repl, int icase) {
+    if (pattern == NULL || pattern[0] == '\0') return 0;
+    ReProg pr;
+    if (!re_compile(&pr, pattern, icase)) return 0;
+    uint32_t n = 0;
+    const char *buf = smoo_cache_raw(d, &n);
+    if (buf == NULL) return 0;
+    int cap = 64;
+    int cnt = 0;
+    CPLUS_NULLABLE ReHit *hits = (CPLUS_NULLABLE ReHit *)malloc((size_t)cap * sizeof(ReHit));
+    CPLUS_NULLABLE int *saves = (CPLUS_NULLABLE int *)malloc((size_t)cap * 20 * sizeof(int));
+    if (hits == NULL || saves == NULL) {
+        free(hits);
+        free(saves);
+        return 0;
+    }
+    int s = 0;
+    int cur_saves[20];
+    while (s <= (int)n) {
+        if (!re_match_at(&pr, buf, (int)n, s, cur_saves)) {
+            s++;
+            continue;
+        }
+        int e = cur_saves[1];
+        if (cnt >= cap) {
+            int ncap = cap * 2;
+            CPLUS_NULLABLE ReHit *nh = (CPLUS_NULLABLE ReHit *)realloc((void *)hits, (size_t)ncap * sizeof(ReHit));
+            CPLUS_NULLABLE int *ns = (CPLUS_NULLABLE int *)realloc((void *)saves, (size_t)ncap * 20 * sizeof(int));
+            if (nh == NULL || ns == NULL) {
+                if (nh != NULL) hits = nh;
+                if (ns != NULL) saves = ns;
+                break;
+            }
+            hits = nh;
+            saves = ns;
+            cap = ncap;
+        }
+        hits[cnt].pos = (uint32_t)cur_saves[0];
+        hits[cnt].len = (uint32_t)(e - cur_saves[0]);
+        memcpy(saves + (size_t)cnt * 20, cur_saves, 20 * sizeof(int));
+        cnt++;
+        s = e > s ? e : s + 1;
+        if (cnt > 4000000) break;
+    }
+    if (cnt == 0) {
+        free(hits);
+        free(saves);
+        return 0;
+    }
+    smoo_undo_begin(d);
+    for (int k = cnt - 1; k >= 0; k--) {
+        size_t rlen = 0;
+        CPLUS_NULLABLE char *expanded = re_expand_alloc(repl, saves + (size_t)k * 20, buf, &rlen);
+        if (expanded == NULL) continue;
+        smoo_replace_at(d, hits[k].pos, hits[k].len, expanded, (uint32_t)rlen);
+        free(expanded);
+    }
+    smoo_undo_end(d);
+    free(hits);
+    free(saves);
+    return cnt;
+}
+
+/* ----------------------------------------------------------- line operations */
+const char *smoo_comment_prefix(const char *path) {
+    SmooLang lang = smoo_lang_from_path(path != NULL ? path : "");
+    if (lang == SMOO_LANG_PYTHON || lang == SMOO_LANG_SHELL || lang == SMOO_LANG_MARKDOWN) return "#";
+    return "//";
+}
+
+static void line_op_line_range(SmooDoc *d, uint32_t lo, uint32_t hi, uint32_t *first, uint32_t *last) {
+    uint32_t a = lo;
+    if (hi > d->total_len) hi = d->total_len;
+    if (a > d->total_len) a = d->total_len;
+    uint32_t f = smoo_line_of(d, a);
+    uint32_t l = smoo_line_of(d, hi);
+    if (l > f && hi == smoo_line_start(d, l)) l--;
+    *first = f;
+    *last = l;
+}
+
+static uint32_t line_op_block_end(SmooDoc *d, uint32_t last) {
+    uint32_t e = smoo_line_end(d, last);
+    if (e < d->total_len) e++;
+    return e;
+}
+
+int smoo_line_op(SmooDoc *d, int op, uint32_t sel_lo, uint32_t sel_hi, const char *comment_prefix, int tab_width, CPLUS_NULLABLE uint32_t *out_lo, CPLUS_NULLABLE uint32_t *out_hi) {
+    if (d == NULL) return 0;
+    if (tab_width < 1) tab_width = 4;
+    if (tab_width > 16) tab_width = 16;
+    if (sel_hi < sel_lo) {
+        uint32_t tmp = sel_lo;
+        sel_lo = sel_hi;
+        sel_hi = tmp;
+    }
+    int had_sel = sel_hi != sel_lo;
+    if (out_lo != NULL) *out_lo = sel_lo;
+    if (out_hi != NULL) *out_hi = sel_hi;
+    if (op == SMOO_LINEOP_TRIM) {
+        uint32_t nl = smoo_line_count(d);
+        smoo_undo_begin(d);
+        int changed = 0;
+        for (uint32_t l = nl; l > 0; l--) {
+            uint32_t line = l - 1;
+            uint32_t ls = smoo_line_start(d, line);
+            uint32_t le = smoo_line_end(d, line);
+            uint32_t s = le;
+            while (s > ls) {
+                uint32_t c = smoo_char_at(d, s - 1);
+                if (c != ' ' && c != '\t') break;
+                s--;
+            }
+            if (s < le) {
+                smoo_delete(d, s, le - s);
+                changed = 1;
+            }
+        }
+        smoo_undo_end(d);
+        if (!changed) return 0;
+        if (out_lo != NULL) *out_lo = 0;
+        if (out_hi != NULL) *out_hi = d->total_len;
+        return 1;
+    }
+    uint32_t first = 0;
+    uint32_t last = 0;
+    line_op_line_range(d, sel_lo, sel_hi, &first, &last);
+    if (op == SMOO_LINEOP_DUPLICATE) {
+        uint32_t bs = smoo_line_start(d, first);
+        uint32_t be = line_op_block_end(d, last);
+        uint32_t blen = be - bs;
+        const char *prefix_nl = "";
+        if (be == d->total_len && (blen == 0 || smoo_char_at(d, be - 1) != '\n')) prefix_nl = "\n";
+        CPLUS_NULLABLE char *block = (CPLUS_NULLABLE char *)malloc((size_t)blen + 1);
+        if (block == NULL) return 0;
+        smoo_copy_range(d, bs, blen, block, blen + 1);
+        smoo_undo_begin(d);
+        uint32_t ins_len = blen + (uint32_t)strlen(prefix_nl);
+        CPLUS_NULLABLE char *ins = (CPLUS_NULLABLE char *)malloc((size_t)ins_len + 1);
+        if (ins == NULL) {
+            free(block);
+            smoo_undo_end(d);
+            return 0;
+        }
+        uint32_t w = 0;
+        for (size_t i = 0; prefix_nl[i] != '\0'; i++) ins[w++] = prefix_nl[i];
+        memcpy(ins + w, block, blen);
+        w += blen;
+        int ok = smoo_insert(d, be, ins, w);
+        smoo_undo_end(d);
+        free(ins);
+        free(block);
+        if (!ok) return 0;
+        uint32_t shift = w;
+        if (had_sel) {
+            if (out_lo != NULL) *out_lo = sel_lo + shift;
+            if (out_hi != NULL) *out_hi = sel_hi + shift;
+        } else {
+            if (out_lo != NULL) *out_lo = sel_lo + shift;
+            if (out_hi != NULL) *out_hi = sel_lo + shift;
+        }
+        return 1;
+    }
+    if (op == SMOO_LINEOP_MOVE_UP || op == SMOO_LINEOP_MOVE_DOWN) {
+        uint32_t nl = smoo_line_count(d);
+        if (op == SMOO_LINEOP_MOVE_UP) {
+            if (first == 0) return 0;
+            uint32_t as = smoo_line_start(d, first);
+            uint32_t ae = line_op_block_end(d, last);
+            uint32_t bs = smoo_line_start(d, first - 1);
+            uint32_t alen = ae - as;
+            uint32_t blen = as - bs;
+            CPLUS_NULLABLE char *a = (CPLUS_NULLABLE char *)malloc((size_t)alen + 1);
+            CPLUS_NULLABLE char *b = (CPLUS_NULLABLE char *)malloc((size_t)blen + 1);
+            if (a == NULL || b == NULL) {
+                free(a);
+                free(b);
+                return 0;
+            }
+            smoo_copy_range(d, as, alen, a, alen + 1);
+            smoo_copy_range(d, bs, blen, b, blen + 1);
+            uint32_t ac = alen;
+            uint32_t bc = blen;
+            if (ac > 0 && a[ac - 1] == '\n') ac--;
+            if (bc > 0 && b[bc - 1] == '\n') bc--;
+            int end_nl = (ae < d->total_len) || (alen > 0 && a[alen - 1] == '\n');
+            uint32_t out_len = ac + 1 + bc + (end_nl ? 1 : 0);
+            CPLUS_NULLABLE char *out = (CPLUS_NULLABLE char *)malloc((size_t)out_len + 1);
+            if (out == NULL) {
+                free(a);
+                free(b);
+                return 0;
+            }
+            uint32_t w = 0;
+            memcpy(out + w, a, ac);
+            w += ac;
+            out[w++] = '\n';
+            memcpy(out + w, b, bc);
+            w += bc;
+            if (end_nl) out[w++] = '\n';
+            smoo_undo_begin(d);
+            smoo_delete(d, bs, alen + blen);
+            int ok = smoo_insert(d, bs, out, w);
+            smoo_undo_end(d);
+            free(a);
+            free(b);
+            free(out);
+            if (!ok) return 0;
+            uint32_t shift = blen;
+            if (out_lo != NULL) *out_lo = sel_lo >= shift ? sel_lo - shift : 0;
+            if (out_hi != NULL) *out_hi = had_sel ? (sel_hi >= shift ? sel_hi - shift : 0) : (sel_lo >= shift ? sel_lo - shift : 0);
+            return 1;
+        }
+        if (last + 1 >= nl) return 0;
+        uint32_t as = smoo_line_start(d, first);
+        uint32_t ae = line_op_block_end(d, last);
+        uint32_t bs = ae;
+        uint32_t be = line_op_block_end(d, last + 1);
+        uint32_t alen = ae - as;
+        uint32_t blen = be - bs;
+        CPLUS_NULLABLE char *a = (CPLUS_NULLABLE char *)malloc((size_t)alen + 1);
+        CPLUS_NULLABLE char *b = (CPLUS_NULLABLE char *)malloc((size_t)blen + 1);
+        if (a == NULL || b == NULL) {
+            free(a);
+            free(b);
+            return 0;
+        }
+        smoo_copy_range(d, as, alen, a, alen + 1);
+        smoo_copy_range(d, bs, blen, b, blen + 1);
+        uint32_t ac = alen;
+        uint32_t bc = blen;
+        if (ac > 0 && a[ac - 1] == '\n') ac--;
+        if (bc > 0 && b[bc - 1] == '\n') bc--;
+        int end_nl = (be < d->total_len) || (blen > 0 && b[blen - 1] == '\n');
+        uint32_t out_len = bc + 1 + ac + (end_nl ? 1 : 0);
+        CPLUS_NULLABLE char *out = (CPLUS_NULLABLE char *)malloc((size_t)out_len + 1);
+        if (out == NULL) {
+            free(a);
+            free(b);
+            return 0;
+        }
+        uint32_t w = 0;
+        memcpy(out + w, b, bc);
+        w += bc;
+        out[w++] = '\n';
+        memcpy(out + w, a, ac);
+        w += ac;
+        if (end_nl) out[w++] = '\n';
+        smoo_undo_begin(d);
+        smoo_delete(d, as, alen + blen);
+        int ok = smoo_insert(d, as, out, w);
+        smoo_undo_end(d);
+        free(a);
+        free(b);
+        free(out);
+        if (!ok) return 0;
+        uint32_t shift = blen;
+        if (out_lo != NULL) *out_lo = sel_lo + shift;
+        if (out_hi != NULL) *out_hi = had_sel ? sel_hi + shift : sel_lo + shift;
+        return 1;
+    }
+    if (op == SMOO_LINEOP_DELETE) {
+        uint32_t bs = smoo_line_start(d, first);
+        uint32_t be = line_op_block_end(d, last);
+        smoo_undo_begin(d);
+        int ok = smoo_delete(d, bs, be - bs);
+        smoo_undo_end(d);
+        if (!ok) return 0;
+        uint32_t np = bs <= d->total_len ? bs : d->total_len;
+        uint32_t p = smoo_line_start(d, smoo_line_of(d, np));
+        if (out_lo != NULL) *out_lo = p;
+        if (out_hi != NULL) *out_hi = p;
+        return 1;
+    }
+    if (op == SMOO_LINEOP_COMMENT) {
+        const char *pf = comment_prefix != NULL && comment_prefix[0] != '\0' ? comment_prefix : "//";
+        size_t pflen = strlen(pf);
+        uint32_t nl = smoo_line_count(d);
+        CPLUS_NULLABLE int *is_comment = (CPLUS_NULLABLE int *)malloc((size_t)(last - first + 1) * sizeof(int));
+        CPLUS_NULLABLE int *min_indent = (CPLUS_NULLABLE int *)malloc((size_t)(last - first + 1) * sizeof(int));
+        CPLUS_NULLABLE int *has_text = (CPLUS_NULLABLE int *)malloc((size_t)(last - first + 1) * sizeof(int));
+        if (is_comment == NULL || min_indent == NULL || has_text == NULL) {
+            free(is_comment);
+            free(min_indent);
+            free(has_text);
+            return 0;
+        }
+        int all_commented = 1;
+        int common = 1 << 30;
+        char linebuf[4096];
+        for (uint32_t l = first; l <= last; l++) {
+            uint32_t ls = smoo_line_start(d, l);
+            uint32_t le = smoo_line_end(d, l);
+            uint32_t len = le - ls;
+            if (len > sizeof linebuf - 1) len = sizeof linebuf - 1;
+            uint32_t got = smoo_copy_range(d, ls, len, linebuf, sizeof linebuf);
+            uint32_t i = 0;
+            int indent = 0;
+            while (i < got && (linebuf[i] == ' ' || linebuf[i] == '\t')) {
+                indent += linebuf[i] == '\t' ? tab_width : 1;
+                i++;
+            }
+            uint32_t k = l - first;
+            has_text[k] = i < got;
+            min_indent[k] = indent;
+            int commented = 0;
+            if (i < got && got - i >= pflen) {
+                uint32_t j = 0;
+                while (j < pflen && linebuf[i + j] == pf[j]) j++;
+                commented = j == pflen;
+            }
+            is_comment[k] = commented;
+            if (has_text[k]) {
+                if (!commented) all_commented = 0;
+                if (indent < common) common = indent;
+            }
+        }
+        if (common == (1 << 30)) common = 0;
+        smoo_undo_begin(d);
+        /* apply from the bottom line up so earlier offsets stay valid */
+        uint32_t delta_total = 0;
+        for (uint32_t l = last + 1; l > first; l--) {
+            uint32_t idx = l - 1 - first;
+            uint32_t li = l - 1;
+            if (!has_text[idx]) continue;
+            uint32_t ls = smoo_line_start(d, li);
+            uint32_t le = smoo_line_end(d, li);
+            uint32_t len = le - ls;
+            if (len > sizeof linebuf - 1) len = sizeof linebuf - 1;
+            uint32_t got = smoo_copy_range(d, ls, len, linebuf, sizeof linebuf);
+            uint32_t i = 0;
+            while (i < got && (linebuf[i] == ' ' || linebuf[i] == '\t')) i++;
+            if (all_commented) {
+                /* remove the prefix and one following space if present */
+                uint32_t rem = (uint32_t)pflen;
+                if (i + rem < got && linebuf[i + rem] == ' ') rem++;
+                if (ls + i + rem <= d->total_len) {
+                    smoo_delete(d, ls + i, rem);
+                    delta_total += rem;
+                }
+            } else {
+                /* insert prefix at the common indentation column */
+                uint32_t ins_col = 0;
+                if (common > 0) {
+                    uint32_t c = 0;
+                    uint32_t p = 0;
+                    while (p < got && c < (uint32_t)common) {
+                        c += linebuf[p] == '\t' ? (uint32_t)tab_width : 1;
+                        p++;
+                    }
+                    ins_col = p;
+                }
+                char ins[16];
+                if (pflen + 1 >= sizeof ins) {
+                    delta_total += 0;
+                } else {
+                    memcpy(ins, pf, pflen);
+                    ins[pflen] = ' ';
+                    smoo_insert(d, ls + ins_col, ins, (uint32_t)pflen + 1);
+                    delta_total += (uint32_t)pflen + 1;
+                }
+            }
+        }
+        smoo_undo_end(d);
+        free(is_comment);
+        free(min_indent);
+        free(has_text);
+        (void)nl;
+        uint32_t new_s = smoo_line_start(d, first);
+        uint32_t new_e = smoo_line_end(d, last);
+        if (had_sel) {
+            if (out_lo != NULL) *out_lo = new_s;
+            if (out_hi != NULL) *out_hi = new_e;
+        } else {
+            uint32_t cur = sel_lo;
+            if (cur < new_s) cur = new_s;
+            if (cur > new_e) cur = new_e;
+            if (out_lo != NULL) *out_lo = cur;
+            if (out_hi != NULL) *out_hi = cur;
+        }
+        return 1;
+    }
+    if (op == SMOO_LINEOP_INDENT || op == SMOO_LINEOP_OUTDENT) {
+        smoo_undo_begin(d);
+        if (op == SMOO_LINEOP_INDENT) {
+            char pad[20];
+            int pw = tab_width > 16 ? 16 : tab_width;
+            for (int i = 0; i < pw; i++) pad[i] = ' ';
+            for (uint32_t l = last + 1; l > first; l--) {
+                uint32_t ls = smoo_line_start(d, l - 1);
+                smoo_insert(d, ls, pad, (uint32_t)pw);
+            }
+            smoo_undo_end(d);
+            uint32_t shift = (uint32_t)((last - first + 1) * (uint32_t)pw);
+            if (out_lo != NULL) *out_lo = had_sel ? sel_lo + (uint32_t)pw : sel_lo + (uint32_t)pw;
+            if (out_hi != NULL) *out_hi = had_sel ? sel_hi + shift : sel_lo + (uint32_t)pw;
+            return 1;
+        }
+        for (uint32_t l = last + 1; l > first; l--) {
+            uint32_t ls = smoo_line_start(d, l - 1);
+            uint32_t le = smoo_line_end(d, l - 1);
+            uint32_t len = le - ls;
+            if (len == 0) continue;
+            char c0 = (char)smoo_char_at(d, ls);
+            if (c0 == '\t') {
+                smoo_delete(d, ls, 1);
+            } else {
+                uint32_t rem = 0;
+                while (rem < len && rem < (uint32_t)tab_width && (char)smoo_char_at(d, ls + rem) == ' ') rem++;
+                if (rem > 0) smoo_delete(d, ls, rem);
+            }
+        }
+        smoo_undo_end(d);
+        uint32_t ns = smoo_line_start(d, first);
+        uint32_t ne = smoo_line_end(d, last);
+        if (out_lo != NULL) *out_lo = had_sel ? ns : sel_lo;
+        if (out_hi != NULL) *out_hi = had_sel ? ne : sel_hi;
+        return 1;
+    }
+    return 0;
+}
+
+/* --------------------------------------------------- settings persistence */
+
+static void smoo_config_dir(char *out, int cap);
+
+void smoo_settings_defaults(SmooSettings *s) {
+    memset(s, 0, sizeof *s);
+    s->theme = 0;
+    s->font_pt = 15;
+    s->wrap = 1;
+    s->sidebar = 1;
+    s->restore_session = 1;
+    s->tab_width = 4;
+    s->find_regex = 0;
+    s->active_tab = 0;
+}
+
+void smoo_settings_path(char *out, int cap) {
+    char dir[SMOO_PATH_MAX];
+    smoo_config_dir(dir, (int)sizeof dir);
+    snprintf(out, (size_t)cap, "%s/settings.conf", dir);
+}
+
+int smoo_theme_from_name(const char *name) {
+    if (name == NULL) return 0;
+    if (strcmp(name, "light") == 0 || strcmp(name, "1") == 0) return 1;
+    if (strcmp(name, "contrast") == 0 || strcmp(name, "high-contrast") == 0 || strcmp(name, "2") == 0) return 2;
+    return 0;
+}
+
+const char *smoo_theme_name(int theme) {
+    if (theme == 1) return "light";
+    if (theme == 2) return "contrast";
+    return "dark";
+}
+
+int smoo_settings_load(SmooSettings *s) {
+    smoo_settings_defaults(s);
+    char path[SMOO_PATH_MAX];
+    smoo_settings_path(path, (int)sizeof path);
+    FILE *f = fopen(path, "r");
+    if (f == NULL) return 0;
+    char line[SMOO_PATH_MAX + 64];
+    while (fgets(line, sizeof line, f) != NULL) {
+        size_t l = strlen(line);
+        while (l > 0 && (line[l - 1] == '\n' || line[l - 1] == '\r')) line[--l] = '\0';
+        if (l == 0 || line[0] == '#') continue;
+        char *eq = strchr(line, '=');
+        if (eq == NULL) continue;
+        *eq = '\0';
+        const char *key = line;
+        const char *val = eq + 1;
+        if (strcmp(key, "theme") == 0) s->theme = smoo_theme_from_name(val);
+        else if (strcmp(key, "font_pt") == 0) {
+            int v = atoi(val);
+            if (v >= 9 && v <= 30) s->font_pt = v;
+        } else if (strcmp(key, "wrap") == 0) s->wrap = atoi(val) != 0;
+        else if (strcmp(key, "sidebar") == 0) s->sidebar = atoi(val) != 0;
+        else if (strcmp(key, "restore_session") == 0) s->restore_session = atoi(val) != 0;
+        else if (strcmp(key, "tab_width") == 0) {
+            int v = atoi(val);
+            if (v == 2 || v == 4 || v == 8) s->tab_width = v;
+        } else if (strcmp(key, "find_regex") == 0) s->find_regex = atoi(val) != 0;
+        else if (strcmp(key, "active_tab") == 0) s->active_tab = atoi(val);
+        else if (strcmp(key, "workspace") == 0) snprintf(s->workspace, sizeof s->workspace, "%s", val);
+        else if (strcmp(key, "session") == 0) {
+            if (s->nsession < SMOO_MAX_SESSION_FILES) {
+                snprintf(s->session[s->nsession], SMOO_PATH_MAX, "%s", val);
+                s->nsession++;
+            }
+        }
+    }
+    fclose(f);
+    if (s->font_pt < 9) s->font_pt = 15;
+    return 1;
+}
+
+int smoo_settings_save(const SmooSettings *s) {
+    char dir[SMOO_PATH_MAX];
+    smoo_config_dir(dir, (int)sizeof dir);
+    smoo_mkdirs(dir);
+    char path[SMOO_PATH_MAX];
+    smoo_settings_path(path, (int)sizeof path);
+    char tmp[SMOO_PATH_MAX + 64];
+    snprintf(tmp, sizeof tmp, "%s.tmp.%ld", path, (long)getpid());
+    FILE *f = fopen(tmp, "w");
+    if (f == NULL) return 0;
+    fprintf(f, "theme=%s\n", smoo_theme_name(s->theme));
+    fprintf(f, "font_pt=%d\n", s->font_pt);
+    fprintf(f, "wrap=%d\n", s->wrap ? 1 : 0);
+    fprintf(f, "sidebar=%d\n", s->sidebar ? 1 : 0);
+    fprintf(f, "restore_session=%d\n", s->restore_session ? 1 : 0);
+    fprintf(f, "tab_width=%d\n", s->tab_width);
+    fprintf(f, "find_regex=%d\n", s->find_regex ? 1 : 0);
+    fprintf(f, "active_tab=%d\n", s->active_tab);
+    if (s->workspace[0] != '\0') fprintf(f, "workspace=%s\n", s->workspace);
+    for (int i = 0; i < s->nsession; i++) fprintf(f, "session=%s\n", s->session[i]);
+    int ok = fflush(f) == 0;
+    if (fclose(f) != 0) ok = 0;
+    if (!ok) {
+        remove(tmp);
+        return 0;
+    }
+    if (rename(tmp, path) != 0) {
+        remove(tmp);
+        return 0;
+    }
+    return 1;
+}
+
+/* ------------------------------------------------------------- PNG writer */
+
+static void png_be32(unsigned char *p, uint32_t v) {
+    p[0] = (unsigned char)((v >> 24) & 255);
+    p[1] = (unsigned char)((v >> 16) & 255);
+    p[2] = (unsigned char)((v >> 8) & 255);
+    p[3] = (unsigned char)(v & 255);
+}
+
+static int png_chunk(FILE *f, const char *type, CPLUS_NULLABLE const unsigned char *data, uint32_t len) {
+    unsigned char hdr[8];
+    png_be32(hdr, len);
+    memcpy(hdr + 4, type, 4);
+    if (fwrite(hdr, 1, 8, f) != 8) return 0;
+    if (len > 0 && fwrite(data, 1, len, f) != len) return 0;
+    uLong crc = crc32(0L, (const unsigned char *)type, 4);
+    if (len > 0) crc = crc32(crc, data, len);
+    unsigned char tail[4];
+    png_be32(tail, (uint32_t)crc);
+    return fwrite(tail, 1, 4, f) == 4;
+}
+
+int smoo_write_png(const char *path, int w, int h, const unsigned char *rgba) {
+    if (path == NULL || rgba == NULL || w <= 0 || h <= 0) return 0;
+    size_t stride = (size_t)w * 4 + 1;
+    size_t raw_len = stride * (size_t)h;
+    CPLUS_NULLABLE unsigned char *raw = (CPLUS_NULLABLE unsigned char *)malloc(raw_len);
+    if (raw == NULL) return 0;
+    for (int y = 0; y < h; y++) {
+        raw[(size_t)y * stride] = 0;
+        memcpy(raw + (size_t)y * stride + 1, rgba + (size_t)y * (size_t)w * 4, (size_t)w * 4);
+    }
+    uLongf comp_len = compressBound((uLong)raw_len);
+    CPLUS_NULLABLE unsigned char *comp = (CPLUS_NULLABLE unsigned char *)malloc((size_t)comp_len);
+    if (comp == NULL) {
+        free(raw);
+        return 0;
+    }
+    if (compress2(comp, &comp_len, raw, (uLong)raw_len, 6) != Z_OK) {
+        free(raw);
+        free(comp);
+        return 0;
+    }
+    free(raw);
+    FILE *f = fopen(path, "wb");
+    if (f == NULL) {
+        free(comp);
+        return 0;
+    }
+    static const unsigned char sig[8] = { 137, 80, 78, 71, 13, 10, 26, 10 };
+    int ok = fwrite(sig, 1, 8, f) == 8;
+    unsigned char ihdr[13];
+    png_be32(ihdr, (uint32_t)w);
+    png_be32(ihdr + 4, (uint32_t)h);
+    ihdr[8] = 8;
+    ihdr[9] = 6;
+    ihdr[10] = 0;
+    ihdr[11] = 0;
+    ihdr[12] = 0;
+    if (ok) ok = png_chunk(f, "IHDR", ihdr, 13);
+    if (ok) ok = png_chunk(f, "IDAT", comp, (uint32_t)comp_len);
+    if (ok) ok = png_chunk(f, "IEND", NULL, 0);
+    if (fclose(f) != 0) ok = 0;
+    free(comp);
+    return ok;
 }
 
 /* ----------------------------------------------------- syntax highlighting */
@@ -1946,6 +3513,166 @@ CPLUS_NULLABLE const char *smoo_selftest_run(void) {
     if (had_home) setenv("SMOO_HOME", old_home, 1);
     else unsetenv("SMOO_HOME");
 
+    /* --- regex engine --- */
+    const char *rtxt = "alpha 123 beta 456 alpha7\nline two\n";
+    smoo_doc_set_text(d, rtxt, (uint32_t)strlen(rtxt));
+    smoo_expect(smoo_regex_count(d, "[0-9]+", 0) == 3, "regex count class");
+    smoo_expect(smoo_regex_count(d, "ALPHA", 1) == 2, "regex icase count");
+    smoo_expect(smoo_regex_count(d, "ALPHA", 0) == 0, "regex cs count");
+    smoo_expect(smoo_regex_valid("a(b|c)*") && !smoo_regex_valid("[abc"), "regex validity");
+    SmooRegexMatch rm;
+    smoo_expect(smoo_regex_find_from(d, "alpha", 0, 0, 0, 0, &rm) && rm.pos == 0 && rm.len == 5 && rm.index == 1 && rm.total == 2, "regex find first");
+    smoo_expect(smoo_regex_find_from(d, "alpha", 1, 0, 0, 0, &rm) && rm.pos == 19 && rm.index == 2, "regex find next");
+    smoo_expect(smoo_regex_find_from(d, "alpha", 18, 0, 1, 0, &rm) && rm.pos == 19, "regex find from");
+    smoo_expect(smoo_regex_find_from(d, "alpha", 0, 1, 1, 0, &rm) && rm.pos == 19 && rm.index == 2, "regex wrap backward");
+    smoo_expect(smoo_regex_find_from(d, "beta(\\s+)(\\d+)", 0, 0, 0, 0, &rm) && rm.pos == 10 && rm.len == 8 && rm.ngroups == 2 && rm.glen[2] == 3, "regex groups");
+    smoo_expect(smoo_regex_find_from(d, "^line", 0, 0, 0, 0, &rm) && rm.pos == 26, "regex bol");
+    smoo_expect(smoo_regex_find_from(d, "two$", 0, 0, 0, 0, &rm) && rm.pos == 31 && rm.len == 3, "regex eol");
+    smoo_expect(smoo_regex_find_from(d, "123|456", 0, 0, 0, 0, &rm) && rm.pos == 6 && rm.len == 3, "regex alternation");
+    smoo_expect(smoo_regex_find_from(d, "a.*a", 0, 0, 0, 0, &rm) && rm.pos == 0 && rm.len == 24, "regex greedy dot");
+    smoo_expect(smoo_regex_count(d, "z+", 0) == 0, "regex no match");
+    smoo_expect(smoo_regex_count(d, "a{2}", 0) == 0, "regex unsupported brace is literal count 0");
+    smoo_doc_set_text(d, "foo:bar baz:qux", 15);
+    smoo_expect(smoo_regex_replace_all(d, "(\\w+):(\\w+)", "$2-$1", 0) == 2 && smoo_text_is(d, "bar-foo qux-baz"), "regex replace groups");
+    smoo_expect(smoo_undo(d) && smoo_text_is(d, "foo:bar baz:qux"), "regex replace all is one undo");
+    smoo_expect(smoo_regex_replace_one(d, 0, "foo", "FOO", 0) && smoo_text_is(d, "FOO:bar baz:qux"), "regex replace one");
+    smoo_expect(smoo_regex_replace_one(d, 1, "foo", "FOO", 0) == 0, "regex replace one misses");
+
+    /* --- line operations --- */
+    smoo_doc_set_text(d, "one\ntwo\nthree\n", 14);
+    uint32_t olo = 0, ohi = 0;
+    smoo_expect(smoo_line_op(d, SMOO_LINEOP_DUPLICATE, 4, 4, "//", 4, &olo, &ohi) && smoo_text_is(d, "one\ntwo\ntwo\nthree\n") && olo == 8, "duplicate line");
+    smoo_doc_set_text(d, "one\ntwo\nthree\n", 14);
+    smoo_expect(smoo_line_op(d, SMOO_LINEOP_MOVE_UP, 4, 4, "//", 4, &olo, &ohi) && smoo_text_is(d, "two\none\nthree\n") && olo == 0, "move line up");
+    smoo_doc_set_text(d, "one\ntwo\nthree\n", 14);
+    smoo_expect(smoo_line_op(d, SMOO_LINEOP_MOVE_DOWN, 4, 4, "//", 4, &olo, &ohi) && smoo_text_is(d, "one\nthree\ntwo\n") && olo == 10, "move line down");
+    smoo_doc_set_text(d, "one\ntwo\nthree\n", 14);
+    smoo_expect(smoo_line_op(d, SMOO_LINEOP_MOVE_UP, 0, 0, "//", 4, &olo, &ohi) == 0, "move first line up is no-op");
+    smoo_doc_set_text(d, "one\ntwo", 7);
+    smoo_expect(smoo_line_op(d, SMOO_LINEOP_MOVE_UP, 4, 4, "//", 4, &olo, &ohi) && smoo_text_is(d, "two\none"), "move unterminated last line up");
+    smoo_doc_set_text(d, "one\ntwo", 7);
+    smoo_expect(smoo_line_op(d, SMOO_LINEOP_MOVE_DOWN, 0, 0, "//", 4, &olo, &ohi) && smoo_text_is(d, "two\none"), "move line down at end without newline");
+    smoo_doc_set_text(d, "int a;\n  int b;\n", 16);
+    smoo_expect(smoo_line_op(d, SMOO_LINEOP_COMMENT, 0, 16, "//", 4, &olo, &ohi) && smoo_text_is(d, "// int a;\n//   int b;\n"), "comment toggle on");
+    smoo_expect(smoo_line_op(d, SMOO_LINEOP_COMMENT, 0, d->total_len, "//", 4, &olo, &ohi) && smoo_text_is(d, "int a;\n  int b;\n"), "comment toggle off");
+    smoo_doc_set_text(d, "x = 1\ny = 2\n", 12);
+    smoo_expect(smoo_line_op(d, SMOO_LINEOP_COMMENT, 0, 12, "#", 4, &olo, &ohi) && smoo_text_is(d, "# x = 1\n# y = 2\n"), "comment hash");
+    smoo_doc_set_text(d, "a\nb\n", 4);
+    smoo_expect(smoo_line_op(d, SMOO_LINEOP_INDENT, 0, 4, "//", 4, &olo, &ohi) && smoo_text_is(d, "    a\n    b\n"), "indent block");
+    smoo_expect(smoo_line_op(d, SMOO_LINEOP_OUTDENT, 0, d->total_len, "//", 4, &olo, &ohi) && smoo_text_is(d, "a\nb\n"), "outdent block");
+    smoo_doc_set_text(d, "a\nb\nc\n", 6);
+    smoo_expect(smoo_line_op(d, SMOO_LINEOP_DELETE, 2, 2, "//", 4, &olo, &ohi) && smoo_text_is(d, "a\nc\n") && olo == 2, "delete line");
+    smoo_doc_set_text(d, "a  \nb\t\nc ", 9);
+    smoo_expect(smoo_line_op(d, SMOO_LINEOP_TRIM, 0, 0, "//", 4, &olo, &ohi) && smoo_text_is(d, "a\nb\nc"), "trim trailing whitespace");
+
+    /* --- incremental stats --- */
+    smoo_doc_set_text(d, "hello world\nfoo bar\n", 20);
+    int sl = 0, sw = 0, sc = 0;
+    smoo_doc_stats(d, &sl, &sw, &sc);
+    smoo_expect(sl == 2 && sw == 4 && sc == 20, "stats initial");
+    smoo_insert(d, 11, " baz ", 5);
+    smoo_doc_stats(d, &sl, &sw, &sc);
+    smoo_expect(sl == 2 && sw == 5 && sc == 25, "stats after insert");
+    smoo_delete(d, 5, 6);
+    smoo_doc_stats(d, &sl, &sw, &sc);
+    {
+        char check[128];
+        int want_l = 0, want_w = 0, want_c = 0;
+        uint32_t cn = smoo_to_string(d, check, sizeof check);
+        smoo_stats_bytes(check, cn, &want_l, &want_w, &want_c);
+        smoo_expect(sl == want_l && sw == want_w && sc == want_c, "stats incremental matches full scan");
+    }
+    for (int k = 0; k < 40; k++) {
+        if (k % 3 == 0) smoo_insert(d, (uint32_t)(k % (d->total_len + 1)), " zz\n", 4);
+        else if (d->total_len > 2) smoo_delete(d, (uint32_t)(k % d->total_len), 2);
+    }
+    smoo_doc_stats(d, &sl, &sw, &sc);
+    {
+        char check[512];
+        int want_l = 0, want_w = 0, want_c = 0;
+        uint32_t cn = smoo_to_string(d, check, sizeof check);
+        smoo_stats_bytes(check, cn, &want_l, &want_w, &want_c);
+        smoo_expect(sl == want_l && sw == want_w && sc == want_c, "stats incremental survives random edits");
+    }
+
+    /* --- atomic save + backup + errors --- */
+    const char *sdir = "/tmp/smoo_selftest_save";
+    smoo_mkdirs(sdir);
+    const char *spath = "/tmp/smoo_selftest_save/file.txt";
+    const char *sbak = "/tmp/smoo_selftest_save/file.txt~";
+    const char *stmp = "/tmp/smoo_selftest_save/file.txt.smoo.tmp.x";
+    remove(spath);
+    remove(sbak);
+    smoo_doc_set_text(d, "first", 5);
+    char serr[256];
+    smoo_expect(smoo_doc_save_file_ex(d, spath, 1, serr, (int)sizeof serr), "atomic save first");
+    smoo_doc_set_text(d, "second", 6);
+    smoo_expect(smoo_doc_save_file_ex(d, spath, 1, serr, (int)sizeof serr), "atomic save second");
+    char saved[64];
+    ssize_t sn = smoo_read_raw(spath, saved, sizeof saved - 1);
+    if (sn < 0) sn = 0;
+    saved[sn] = '\0';
+    smoo_expect(strcmp(saved, "second") == 0, "atomic save content");
+    char bakbuf[64];
+    ssize_t bn = smoo_read_raw(sbak, bakbuf, sizeof bakbuf - 1);
+    if (bn < 0) bn = 0;
+    bakbuf[bn] = '\0';
+    smoo_expect(strcmp(bakbuf, "first") == 0, "backup holds previous content");
+    struct stat tst;
+    smoo_expect(stat(stmp, &tst) != 0, "no temp file left behind");
+    int tmp_left = 0;
+    {
+        char tmpguess[SMOO_PATH_MAX];
+        snprintf(tmpguess, sizeof tmpguess, "%s.smoo.tmp.%ld", spath, (long)getpid());
+        smoo_expect(stat(tmpguess, &tst) != 0, "no pid temp file left behind");
+    }
+    (void)tmp_left;
+    chmod(spath, 0444);
+    char err2[256];
+    err2[0] = '\0';
+    smoo_expect(!smoo_doc_save_file_ex(d, spath, 0, err2, (int)sizeof err2) && err2[0] != '\0', "read-only save reports an error");
+    chmod(spath, 0644);
+    err2[0] = '\0';
+    smoo_expect(!smoo_doc_save_file_ex(d, "/tmp/smoo_selftest_missing_dir/x.txt", 0, err2, (int)sizeof err2) && strstr(err2, "no such directory") != NULL, "missing directory error");
+    err2[0] = '\0';
+    smoo_expect(!smoo_doc_save_file_ex(d, sdir, 0, err2, (int)sizeof err2) && strstr(err2, "directory") != NULL, "save to directory error");
+    remove(spath);
+    remove(sbak);
+    rmdir(sdir);
+
+    /* --- settings persistence --- */
+    char old_home2[512];
+    int had_home2 = 0;
+    const char *env_home2 = getenv("SMOO_HOME");
+    if (env_home2 != NULL) {
+        snprintf(old_home2, sizeof old_home2, "%s", env_home2);
+        had_home2 = 1;
+    }
+    setenv("SMOO_HOME", "/tmp/smoo_selftest_cfg2", 1);
+    SmooSettings stg;
+    smoo_settings_defaults(&stg);
+    smoo_expect(stg.theme == 0 && stg.font_pt == 15 && stg.tab_width == 4 && stg.restore_session == 1, "settings defaults");
+    stg.theme = 2;
+    stg.font_pt = 19;
+    stg.wrap = 0;
+    stg.sidebar = 0;
+    stg.tab_width = 2;
+    stg.find_regex = 1;
+    snprintf(stg.workspace, sizeof stg.workspace, "%s", "/tmp/ws");
+    stg.nsession = 2;
+    snprintf(stg.session[0], SMOO_PATH_MAX, "%s", "/tmp/a.txt");
+    snprintf(stg.session[1], SMOO_PATH_MAX, "%s", "/tmp/b.txt");
+    smoo_expect(smoo_settings_save(&stg), "settings save");
+    SmooSettings stg2;
+    smoo_expect(smoo_settings_load(&stg2), "settings load");
+    smoo_expect(stg2.theme == 2 && stg2.font_pt == 19 && stg2.wrap == 0 && stg2.sidebar == 0 && stg2.tab_width == 2 && stg2.find_regex == 1, "settings roundtrip values");
+    smoo_expect(stg2.nsession == 2 && strcmp(stg2.session[1], "/tmp/b.txt") == 0 && strcmp(stg2.workspace, "/tmp/ws") == 0, "settings roundtrip session");
+    smoo_expect(strcmp(smoo_theme_name(2), "contrast") == 0 && smoo_theme_from_name("light") == 1, "theme names");
+    remove("/tmp/smoo_selftest_cfg2/settings.conf");
+    rmdir("/tmp/smoo_selftest_cfg2");
+    if (had_home2) setenv("SMOO_HOME", old_home2, 1);
+    else unsetenv("SMOO_HOME");
+
     printf("smoo selftest: pieces=%u total=%u arena_pages=%u arena_bytes=%llu\n",
            d->npieces, d->total_len, d->arena.pages, (unsigned long long)d->arena.bytes);
     smoo_doc_free(d);
@@ -2038,6 +3765,69 @@ int smoo_bench_run(const char *path, int iterations) {
     return 0;
 }
 
+/* Simulates the per-frame work the editor UI does on a large document:
+ * building the visible line rows, classifying them, moving the caret by
+ * line index, selection math and the status-bar stats query. */
+int smoo_bench_ui_run(const char *path, int frames) {
+    CPLUS_NULLABLE SmooDoc *d = smoo_doc_from_file(path);
+    if (d == NULL) {
+        fprintf(stderr, "smoo: cannot open %s\n", path);
+        return 1;
+    }
+    if (frames < 1) frames = 60;
+    uint32_t nl = smoo_line_count(d);
+    char line[2048];
+    uint8_t styles[2048];
+    int lines = 0, words = 0, chars = 0;
+    double t_stats0 = smoo_now_ms();
+    smoo_doc_stats(d, &lines, &words, &chars);
+    double t_stats = smoo_now_ms() - t_stats0;
+    double t_rows0 = smoo_now_ms();
+    int hl_state = 0;
+    for (int f = 0; f < frames; f++) {
+        uint32_t top = (uint32_t)(((uint64_t)f * 7919u) % (nl > 1 ? nl - 1 : 1));
+        for (int r = 0; r < 45; r++) {
+            uint32_t line_no = top + (uint32_t)r;
+            if (line_no >= nl) break;
+            uint32_t ls = smoo_line_start(d, line_no);
+            uint32_t le = smoo_line_end(d, line_no);
+            uint32_t len = le - ls;
+            if (len > sizeof line - 1) len = sizeof line - 1;
+            uint32_t n = smoo_copy_range(d, ls, len, line, (uint32_t)sizeof line);
+            if (r == 0) {
+                int out = 0;
+                smoo_hl_line(SMOO_LANG_C, line, (int)n, hl_state, styles, &out);
+            } else {
+                int out = 0;
+                smoo_hl_line(SMOO_LANG_C, line, (int)n, 0, styles, &out);
+            }
+        }
+    }
+    double t_rows = smoo_now_ms() - t_rows0;
+    double t_cur0 = smoo_now_ms();
+    for (int f = 0; f < frames * 10; f++) {
+        uint32_t pos = (uint32_t)(((uint64_t)f * 104729u) % (d->total_len + 1));
+        uint32_t ln = smoo_line_of(d, pos);
+        uint32_t ls = smoo_line_start(d, ln);
+        (void)smoo_char_at(d, pos);
+        (void)ls;
+    }
+    double t_cur = smoo_now_ms() - t_cur0;
+    double t_find0 = smoo_now_ms();
+    uint32_t hit = 0;
+    int find_count = 0;
+    for (int f = 0; f < frames; f++) {
+        if (smoo_find(d, "the piece", (uint32_t)(f * 97), 0, 1, 1, &hit)) find_count++;
+    }
+    double t_find = smoo_now_ms() - t_find0;
+    printf("{\"file\": \"%s\", \"bytes\": %u, \"lines\": %u, \"frames\": %d, ", path, d->total_len, nl, frames);
+    printf("\"rows_per_frame_ms\": %.3f, \"cursor_us\": %.2f, \"find_cached_us\": %.2f, \"stats_ms\": %.3f, ",
+           t_rows / frames, t_cur * 1000.0 / (frames * 10), t_find * 1000.0 / frames, t_stats);
+    printf("\"find_hits\": %d, \"stat_lines\": %d, \"stat_words\": %d, \"stat_chars\": %d}\n", find_count, lines, words, chars);
+    smoo_doc_free(d);
+    return 0;
+}
+
 /* ------------------------------------------------------------------ entry */
 
 #include "smoo_ui.cp"
@@ -2052,6 +3842,14 @@ static void smoo_usage(void) {
     printf("       smoo --classify <file>    print the highlight styles of the first lines\n");
     printf("       smoo --grep <dir> <word>  headless: search a folder\n");
     printf("       smoo --bench <file> [n]   headless: buffer latency benchmark (JSON)\n");
+    printf("       smoo --bench-ui <file> [n] headless: per-frame UI work benchmark (JSON)\n");
+    printf("       smoo --save <file>        read stdin and save atomically (backup: <file>~)\n");
+    printf("       smoo --regex <file> <pattern> [--icase]  print matches\n");
+    printf("       smoo --regex-replace <file> <pattern> <repl> [--icase]  print result\n");
+    printf("       smoo --lineop <file> <op> <line> [endline]  duplicate|up|down|comment|indent|outdent|delete|trim\n");
+    printf("       smoo --settings           print persisted settings\n");
+    printf("       smoo --set <key> <value>  change a persisted setting\n");
+    printf("       smoo --screenshot <out.png> <scene> [files...]  render a scene to PNG\n");
     printf("       smoo --version\n");
 }
 
@@ -2107,17 +3905,226 @@ static int smoo_classify_cli(const char *path) {
     return 0;
 }
 
+static int smoo_cli_save(const char *path) {
+    size_t cap = 65536;
+    size_t len = 0;
+    CPLUS_NULLABLE char *buf = (CPLUS_NULLABLE char *)malloc(cap);
+    if (buf == NULL) return 1;
+    for (;;) {
+        if (len + 4096 + 1 > cap) {
+            cap *= 2;
+            CPLUS_NULLABLE char *nb = (CPLUS_NULLABLE char *)realloc(buf, cap);
+            if (nb == NULL) {
+                free(buf);
+                return 1;
+            }
+            buf = nb;
+        }
+        size_t r = fread(buf + len, 1, 4096, stdin);
+        len += r;
+        if (r == 0) break;
+    }
+    buf[len] = '\0';
+    CPLUS_NULLABLE SmooDoc *d = smoo_doc_new();
+    if (d == NULL) {
+        free(buf);
+        return 1;
+    }
+    int ok = smoo_doc_set_text(d, buf, (uint32_t)len);
+    char err[256];
+    err[0] = '\0';
+    if (ok) ok = smoo_doc_save_file_ex(d, path, 1, err, (int)sizeof err);
+    if (!ok) fprintf(stderr, "smoo: save failed: %s\n", err[0] != '\0' ? err : "unknown error");
+    smoo_doc_free(d);
+    free(buf);
+    if (!ok) return 1;
+    printf("OK %s\n", path);
+    return 0;
+}
+
+static int smoo_cli_settings(void) {
+    SmooSettings s;
+    smoo_settings_load(&s);
+    printf("theme=%s\nfont_pt=%d\nwrap=%d\nsidebar=%d\nrestore_session=%d\ntab_width=%d\nfind_regex=%d\nactive_tab=%d\n",
+           smoo_theme_name(s.theme), s.font_pt, s.wrap ? 1 : 0, s.sidebar ? 1 : 0,
+           s.restore_session ? 1 : 0, s.tab_width, s.find_regex ? 1 : 0, s.active_tab);
+    printf("workspace=%s\n", s.workspace);
+    for (int i = 0; i < s.nsession; i++) printf("session=%s\n", s.session[i]);
+    return 0;
+}
+
+static int smoo_cli_set(const char *key, const char *val) {
+    SmooSettings s;
+    smoo_settings_load(&s);
+    if (strcmp(key, "theme") == 0) s.theme = smoo_theme_from_name(val);
+    else if (strcmp(key, "font_pt") == 0) {
+        int v = atoi(val);
+        if (v < 9) v = 9;
+        if (v > 30) v = 30;
+        s.font_pt = v;
+    } else if (strcmp(key, "wrap") == 0) s.wrap = atoi(val) != 0;
+    else if (strcmp(key, "sidebar") == 0) s.sidebar = atoi(val) != 0;
+    else if (strcmp(key, "restore_session") == 0) s.restore_session = atoi(val) != 0;
+    else if (strcmp(key, "find_regex") == 0) s.find_regex = atoi(val) != 0;
+    else if (strcmp(key, "active_tab") == 0) s.active_tab = atoi(val);
+    else if (strcmp(key, "tab_width") == 0) {
+        int v = atoi(val);
+        if (v != 2 && v != 4 && v != 8) {
+            fprintf(stderr, "smoo: tab_width must be 2, 4 or 8\n");
+            return 2;
+        }
+        s.tab_width = v;
+    } else if (strcmp(key, "workspace") == 0) snprintf(s.workspace, sizeof s.workspace, "%s", val);
+    else if (strcmp(key, "session") == 0) {
+        if (val[0] == '\0') {
+            s.nsession = 0;
+        } else {
+            int exists = 0;
+            for (int i = 0; i < s.nsession; i++) if (strcmp(s.session[i], val) == 0) exists = 1;
+            if (!exists && s.nsession < SMOO_MAX_SESSION_FILES) {
+                snprintf(s.session[s.nsession], SMOO_PATH_MAX, "%s", val);
+                s.nsession++;
+            }
+        }
+    } else {
+        fprintf(stderr, "smoo: unknown setting %s\n", key);
+        return 2;
+    }
+    if (!smoo_settings_save(&s)) {
+        fprintf(stderr, "smoo: could not write settings\n");
+        return 1;
+    }
+    printf("%s=%s\n", key, val);
+    return 0;
+}
+
+static int smoo_cli_regex(const char *path, const char *pattern, int icase, CPLUS_NULLABLE const char *repl) {
+    CPLUS_NULLABLE SmooDoc *d = smoo_doc_from_file(path);
+    if (d == NULL) {
+        fprintf(stderr, "smoo: cannot open %s\n", path);
+        return 1;
+    }
+    if (!smoo_regex_valid(pattern)) {
+        fprintf(stderr, "smoo: invalid regex: %s\n", pattern);
+        smoo_doc_free(d);
+        return 2;
+    }
+    if (repl != NULL) {
+        smoo_regex_replace_all(d, pattern, repl, icase);
+        uint32_t n = d->total_len;
+        CPLUS_NULLABLE char *out = (CPLUS_NULLABLE char *)malloc((size_t)n + 1);
+        if (out != NULL) {
+            uint32_t got = smoo_to_string(d, out, n + 1);
+            if (fwrite(out, 1, got, stdout) != got) { /* best effort on a closed pipe */ }
+            free(out);
+        }
+        smoo_doc_free(d);
+        return 0;
+    }
+    uint32_t from = 0;
+    int count = 0;
+    int failed = 0;
+    for (;;) {
+        SmooRegexMatch rm;
+        if (!smoo_regex_find_from(d, pattern, from, 0, 0, icase, &rm)) {
+            if (count == 0 && from == 0) failed = 1;
+            break;
+        }
+        uint32_t line = smoo_line_of(d, rm.pos);
+        char snippet[256];
+        uint32_t sl = rm.len;
+        if (sl > sizeof snippet - 1) sl = sizeof snippet - 1;
+        smoo_copy_range(d, rm.pos, sl, snippet, (uint32_t)sizeof snippet);
+        for (uint32_t k = 0; k < sl; k++) if (snippet[k] == '\n' || snippet[k] == '\r') snippet[k] = ' ';
+        printf("%u %u %u %s\n", rm.pos, rm.len, line + 1, snippet);
+        count++;
+        uint32_t next = rm.pos + (rm.len > 0 ? rm.len : 1);
+        if (next <= from) next = from + 1;
+        from = next;
+        if (from > d->total_len) break;
+    }
+    fprintf(stderr, "matches=%d\n", count);
+    smoo_doc_free(d);
+    return (failed || count == 0) ? 1 : 0;
+}
+
+static int smoo_cli_lineop(const char *path, const char *opname, int line1, int line2) {
+    CPLUS_NULLABLE SmooDoc *d = smoo_doc_from_file(path);
+    if (d == NULL) {
+        fprintf(stderr, "smoo: cannot open %s\n", path);
+        return 1;
+    }
+    int op = 0;
+    if (strcmp(opname, "duplicate") == 0) op = SMOO_LINEOP_DUPLICATE;
+    else if (strcmp(opname, "up") == 0) op = SMOO_LINEOP_MOVE_UP;
+    else if (strcmp(opname, "down") == 0) op = SMOO_LINEOP_MOVE_DOWN;
+    else if (strcmp(opname, "comment") == 0) op = SMOO_LINEOP_COMMENT;
+    else if (strcmp(opname, "indent") == 0) op = SMOO_LINEOP_INDENT;
+    else if (strcmp(opname, "outdent") == 0) op = SMOO_LINEOP_OUTDENT;
+    else if (strcmp(opname, "delete") == 0) op = SMOO_LINEOP_DELETE;
+    else if (strcmp(opname, "trim") == 0) op = SMOO_LINEOP_TRIM;
+    if (op == 0) {
+        fprintf(stderr, "smoo: unknown line op %s\n", opname);
+        smoo_doc_free(d);
+        return 2;
+    }
+    uint32_t nl = smoo_line_count(d);
+    if (line1 < 1) line1 = 1;
+    if (line2 < line1) line2 = line1;
+    if ((uint32_t)line1 > nl) line1 = (int)nl;
+    if ((uint32_t)line2 > nl) line2 = (int)nl;
+    uint32_t lo = smoo_line_start(d, (uint32_t)(line1 - 1));
+    uint32_t hi = smoo_line_end(d, (uint32_t)(line2 - 1));
+    uint32_t olo = 0, ohi = 0;
+    smoo_line_op(d, op, lo, hi, smoo_comment_prefix(path), 4, &olo, &ohi);
+    uint32_t n = d->total_len;
+    CPLUS_NULLABLE char *out = (CPLUS_NULLABLE char *)malloc((size_t)n + 1);
+    if (out != NULL) {
+        uint32_t got = smoo_to_string(d, out, n + 1);
+        if (fwrite(out, 1, got, stdout) != got) { /* best effort on a closed pipe */ }
+        free(out);
+    }
+    smoo_doc_free(d);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     CPLUS_NULLABLE const char *path = NULL;
     CPLUS_NULLABLE const char *folder = NULL;
+    CPLUS_NULLABLE const char *shot_out = NULL;
+    CPLUS_NULLABLE const char *shot_scene = NULL;
+    const char *positional[16];
+    int npositional = 0;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--selftest") == 0) {
             const char *r = smoo_selftest_run();
             printf("%s\n", r);
             return strstr(r, "PASS") != NULL ? 0 : 1;
         } else if (strcmp(argv[i], "--version") == 0) {
-            printf("smoo 3.0.0 (C+ native editor)\n");
+            printf("smoo 3.1.0 (C+ native editor)\n");
             return 0;
+        } else if (strcmp(argv[i], "--save") == 0 && i + 1 < argc) {
+            return smoo_cli_save(argv[i + 1]);
+        } else if (strcmp(argv[i], "--settings") == 0) {
+            return smoo_cli_settings();
+        } else if (strcmp(argv[i], "--set") == 0 && i + 2 < argc) {
+            return smoo_cli_set(argv[i + 1], argv[i + 2]);
+        } else if (strcmp(argv[i], "--regex") == 0 && i + 2 < argc) {
+            int icase = i + 3 < argc && strcmp(argv[i + 3], "--icase") == 0;
+            return smoo_cli_regex(argv[i + 1], argv[i + 2], icase, NULL);
+        } else if (strcmp(argv[i], "--regex-replace") == 0 && i + 3 < argc) {
+            int icase = i + 4 < argc && strcmp(argv[i + 4], "--icase") == 0;
+            return smoo_cli_regex(argv[i + 1], argv[i + 2], icase, argv[i + 3]);
+        } else if (strcmp(argv[i], "--lineop") == 0 && i + 3 < argc) {
+            int l2 = i + 4 < argc ? atoi(argv[i + 4]) : atoi(argv[i + 3]);
+            return smoo_cli_lineop(argv[i + 1], argv[i + 2], atoi(argv[i + 3]), l2);
+        } else if (strcmp(argv[i], "--screenshot") == 0 && i + 2 < argc) {
+            shot_out = argv[i + 1];
+            shot_scene = argv[i + 2];
+            i += 2;
+        } else if (strcmp(argv[i], "--bench-ui") == 0 && i + 1 < argc) {
+            int frames = i + 2 < argc && argv[i + 2][0] != '-' ? atoi(argv[i + 2]) : 60;
+            return smoo_bench_ui_run(argv[i + 1], frames);
         } else if (strcmp(argv[i], "--tree") == 0 && i + 1 < argc) {
             SmooTreeEntry tree[SMOO_TREE_MAX];
             int n = smoo_tree_build(argv[i + 1], tree, SMOO_TREE_MAX, 6);
@@ -2151,9 +4158,25 @@ int main(int argc, char **argv) {
             smoo_usage();
             return 0;
         } else if (argv[i][0] != '-') {
-            if (smoo_path_is_dir(argv[i])) folder = argv[i];
-            else path = argv[i];
+            if (npositional < 16) positional[npositional++] = argv[i];
         }
+    }
+    if (shot_out != NULL) {
+        smoo_gui_set_screenshot(shot_out, shot_scene);
+        for (int k = 0; k < npositional; k++) {
+            if (smoo_path_is_dir(positional[k])) {
+                if (folder == NULL) folder = positional[k];
+            } else {
+                if (path == NULL) path = positional[k];
+                else smoo_gui_add_file(positional[k]);
+            }
+        }
+        smoo_run_gui(path, folder);
+        return 0;
+    }
+    for (int k = 0; k < npositional; k++) {
+        if (smoo_path_is_dir(positional[k])) folder = positional[k];
+        else path = positional[k];
     }
     smoo_run_gui(path, folder);
     return 0;

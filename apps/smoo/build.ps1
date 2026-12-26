@@ -1,17 +1,19 @@
 # build.ps1 — smoo (Windows)
 #
-# Build smoo (C+ piece-table editor + SDL3 window/UI) on Windows.
-# The editor is a single C+ translation unit: src/smoo_core.cp includes
-# src/smoo_ui.cp (SDL3 window, tabs, sidebar, find bar, palette). The
-# CoreText glyph-atlas shim (src/smoo_font.m) is macOS-only; on Windows and
-# Linux smoo_ui.cp falls back to SDL's built-in debug font, so no extra
-# object file is needed.
+# smoo is a single C+ translation unit (src/smoo_core.cp includes smoo_ui.cp).
+# The macOS-only pieces (CoreText glyph atlas and native open/save panels in
+# src/smoo_font.m) are replaced by built-in fallbacks in smoo_ui.cp, so a
+# Windows build only needs SDL3 and zlib development libraries.
 #
-# Install the SDL3 development files (vcpkg: sdl3) and build with:
+# The C+ 0.3.3-alpha toolchain has no Windows build in this repository and
+# the Windows target is not validated in CI, so this script documents the
+# expected command and exits non-zero instead of pretending to succeed:
 #
-#   c+ build src/smoo_core.cp --release --sanitize=none -I<SDL3 include> -o bin\smoo.exe -- <SDL3 lib> -lSDL3
+#   c+ build src/smoo_core.cp --release --sanitize=none -I<SDL3 include> -I<zlib include> `
+#      -o bin\smoo.exe -- <SDL3 lib> -lSDL3 <zlib lib> -lz
 #
 # The binary supports the full windowed editor as well as `--selftest`,
-# `--tree`, `--stats`, `--classify` and `--bench`.
-Write-Host "Build smoo on Windows with SDL3: c+ build src/smoo_core.cp --release --sanitize=none -I<SDL3 include> -o bin\smoo.exe -- -lSDL3"
-exit 0
+# `--tree`, `--stats`, `--classify`, `--bench`, `--bench-ui`, `--save`,
+# `--regex`, `--regex-replace`, `--lineop`, `--settings` and `--screenshot`.
+Write-Error "smoo Windows build is documented but not supported by this repository's toolchain/CI yet. Use MSYS2 + SDL3 + zlib with the c+ command above."
+exit 1

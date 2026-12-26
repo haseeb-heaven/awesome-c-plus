@@ -9,7 +9,8 @@
 
 #if !defined(__APPLE__)
 /* Non-macOS builds link no CoreText shim: report no atlas and let the
- * renderer fall back to SDL's built-in debug font. */
+ * renderer fall back to SDL's built-in debug font. There are no native
+ * panels either, so the UI falls back to its in-app path prompt. */
 int smoo_font_build(int px, int bold, SmooFontMetrics *m, unsigned char *rgba, int cap) {
     (void)bold;
     (void)rgba;
@@ -22,6 +23,15 @@ int smoo_font_build(int px, int bold, SmooFontMetrics *m, unsigned char *rgba, i
     m->cell_w = (px * 3) / 5 + 2;
     return 0;
 }
+int smoo_native_supported(void) { return 0; }
+int smoo_native_pick_file(char *out, int cap, int dir_only, const char *start_dir) {
+    (void)out; (void)cap; (void)dir_only; (void)start_dir;
+    return 0;
+}
+int smoo_native_pick_save(char *out, int cap, const char *suggested_path, const char *start_dir) {
+    (void)out; (void)cap; (void)suggested_path; (void)start_dir;
+    return 0;
+}
 #endif
 
 #define SMOO_MAX_TABS 16
@@ -30,11 +40,14 @@ int smoo_font_build(int px, int bold, SmooFontMetrics *m, unsigned char *rgba, i
 #define SMOO_MAX_EXPANDED 96
 #define SMOO_LINE_CAP 16384
 #define SMOO_ROW_CAP 512
+#define SMOO_PALETTE_MAX 64
+#define SMOO_THEME_COUNT 3
 
 typedef struct {
     SmooDoc *CPLUS_NULLABLE doc;
     char path[SMOO_PATH_MAX];
     int is_new;
+    int read_only;
     uint32_t saved_version;
     uint32_t cursor;
     uint32_t anchor;
@@ -46,10 +59,6 @@ typedef struct {
     double last_type;
     CPLUS_NULLABLE int *hl_state;
     int hl_n;
-    uint32_t stats_version;
-    int stats_lines;
-    int stats_words;
-    int stats_chars;
 } SmooTab;
 
 typedef struct {
@@ -77,37 +86,54 @@ enum {
     DLG_SAVEAS,
     DLG_FOLDER,
     DLG_GOLINE,
-    DLG_CONFIRM
+    DLG_CONFIRM,
+    DLG_PREFS
 };
 
 enum {
     CMD_NONE = 0,
     CMD_NEW,
     CMD_OPEN,
+    CMD_OPEN_PATH,
     CMD_OPEN_FOLDER,
     CMD_SAVE,
     CMD_SAVE_AS,
+    CMD_SAVE_AS_PATH,
     CMD_CLOSE_TAB,
     CMD_NEXT_TAB,
     CMD_PREV_TAB,
+    CMD_MOVE_TAB_LEFT,
+    CMD_MOVE_TAB_RIGHT,
     CMD_TOGGLE_SIDEBAR,
     CMD_TOGGLE_WRAP,
     CMD_FIND,
     CMD_REPLACE,
     CMD_FIND_NEXT,
     CMD_FIND_PREV,
+    CMD_TOGGLE_REGEX,
     CMD_ZOOM_IN,
     CMD_ZOOM_OUT,
     CMD_ZOOM_RESET,
     CMD_GOTO_LINE,
     CMD_PALETTE,
+    CMD_PREFERENCES,
     CMD_QUIT,
     CMD_UNDO,
     CMD_REDO,
     CMD_SELECT_ALL,
     CMD_COPY,
     CMD_CUT,
-    CMD_PASTE
+    CMD_PASTE,
+    CMD_DUPLICATE_LINE,
+    CMD_MOVE_LINE_UP,
+    CMD_MOVE_LINE_DOWN,
+    CMD_TOGGLE_COMMENT,
+    CMD_INDENT,
+    CMD_OUTDENT,
+    CMD_DELETE_LINE,
+    CMD_TRIM_WS,
+    CMD_CYCLE_THEME,
+    CMD_CLEAR_RECENT
 };
 
 typedef struct {
@@ -119,28 +145,129 @@ typedef struct {
 static const PalEntry SMOO_PALETTE[] = {
     { "New File", "Cmd+N", CMD_NEW },
     { "Open File...", "Cmd+O", CMD_OPEN },
+    { "Open File Path...", "", CMD_OPEN_PATH },
     { "Open Folder...", "Cmd+Shift+O", CMD_OPEN_FOLDER },
     { "Save", "Cmd+S", CMD_SAVE },
     { "Save As...", "Cmd+Shift+S", CMD_SAVE_AS },
+    { "Save As Path...", "", CMD_SAVE_AS_PATH },
     { "Close Tab", "Cmd+W", CMD_CLOSE_TAB },
     { "Next Tab", "Cmd+Shift+]", CMD_NEXT_TAB },
     { "Previous Tab", "Cmd+Shift+[", CMD_PREV_TAB },
+    { "Move Tab Left", "Cmd+Shift+Alt+[", CMD_MOVE_TAB_LEFT },
+    { "Move Tab Right", "Cmd+Shift+Alt+]", CMD_MOVE_TAB_RIGHT },
     { "Toggle Sidebar", "Cmd+B", CMD_TOGGLE_SIDEBAR },
     { "Toggle Word Wrap", "Alt+Z", CMD_TOGGLE_WRAP },
     { "Find", "Cmd+F", CMD_FIND },
     { "Find and Replace", "Cmd+H", CMD_REPLACE },
     { "Find Next", "Cmd+G", CMD_FIND_NEXT },
     { "Find Previous", "Cmd+Shift+G", CMD_FIND_PREV },
+    { "Toggle Regex Search", "", CMD_TOGGLE_REGEX },
     { "Go to Line...", "Cmd+L", CMD_GOTO_LINE },
     { "Zoom In", "Cmd++", CMD_ZOOM_IN },
     { "Zoom Out", "Cmd+-", CMD_ZOOM_OUT },
     { "Reset Zoom", "Cmd+0", CMD_ZOOM_RESET },
+    { "Preferences...", "Cmd+,", CMD_PREFERENCES },
+    { "Cycle Theme", "", CMD_CYCLE_THEME },
     { "Select All", "Cmd+A", CMD_SELECT_ALL },
+    { "Copy", "Cmd+C", CMD_COPY },
+    { "Cut", "Cmd+X", CMD_CUT },
+    { "Paste", "Cmd+V", CMD_PASTE },
     { "Undo", "Cmd+Z", CMD_UNDO },
     { "Redo", "Cmd+Shift+Z", CMD_REDO },
+    { "Duplicate Line", "Cmd+Shift+D", CMD_DUPLICATE_LINE },
+    { "Move Line Up", "Alt+Up", CMD_MOVE_LINE_UP },
+    { "Move Line Down", "Alt+Down", CMD_MOVE_LINE_DOWN },
+    { "Toggle Line Comment", "Cmd+/", CMD_TOGGLE_COMMENT },
+    { "Indent Lines", "Cmd+]", CMD_INDENT },
+    { "Outdent Lines", "Cmd+[", CMD_OUTDENT },
+    { "Delete Line", "Cmd+Shift+K", CMD_DELETE_LINE },
+    { "Trim Trailing Whitespace", "", CMD_TRIM_WS },
+    { "Clear Recent Files", "", CMD_CLEAR_RECENT },
+    { "Command Palette", "Cmd+Shift+P", CMD_PALETTE },
     { "Quit", "Cmd+Q", CMD_QUIT },
 };
 #define SMOO_PALETTE_N ((int)(sizeof(SMOO_PALETTE) / sizeof(SMOO_PALETTE[0])))
+
+typedef struct {
+    const char *name;
+    int bg[3];
+    int editor_bg[3];
+    int panel[3];
+    int panel_alt[3];
+    int tabbar[3];
+    int tab_active[3];
+    int border[3];
+    int gutter[3];
+    int cur_line[3];
+    int sel[3];
+    int text[3];
+    int muted[3];
+    int dim[3];
+    int accent[3];
+    int input_bg[3];
+    int button[3];
+    int button_primary[3];
+    int button_danger[3];
+    int toast_bg[3];
+    int toast_border[3];
+    int toast_text[3];
+    int sidebar_sel[3];
+    int cursor[3];
+    int syn[8][3];
+} SmooTheme;
+
+static const SmooTheme SMOO_THEMES[SMOO_THEME_COUNT] = {
+    {
+        "dark",
+        { 30, 32, 40 }, { 30, 32, 40 }, { 24, 26, 33 }, { 36, 39, 50 }, { 22, 24, 30 }, { 33, 36, 45 },
+        { 40, 44, 58 }, { 25, 27, 34 }, { 38, 41, 52 }, { 58, 82, 130 }, { 214, 220, 232 }, { 150, 158, 176 },
+        { 110, 118, 138 }, { 97, 175, 239 }, { 22, 24, 30 }, { 46, 50, 66 }, { 52, 76, 116 }, { 120, 56, 56 },
+        { 38, 66, 58 }, { 62, 132, 102 }, { 180, 232, 196 }, { 44, 55, 79 }, { 226, 232, 245 },
+        {
+            { 214, 220, 232 }, { 198, 120, 221 }, { 152, 195, 121 }, { 112, 122, 140 },
+            { 209, 154, 102 }, { 97, 175, 239 }, { 229, 192, 123 }, { 240, 205, 130 }
+        }
+    },
+    {
+        "light",
+        { 245, 246, 249 }, { 255, 255, 255 }, { 236, 238, 244 }, { 242, 244, 249 }, { 232, 234, 240 }, { 255, 255, 255 },
+        { 210, 213, 222 }, { 244, 245, 248 }, { 236, 243, 255 }, { 196, 219, 255 }, { 28, 30, 38 }, { 90, 96, 112 },
+        { 130, 136, 152 }, { 37, 99, 235 }, { 255, 255, 255 }, { 224, 227, 235 }, { 37, 99, 235 }, { 198, 54, 54 },
+        { 220, 244, 230 }, { 88, 160, 120 }, { 24, 84, 48 }, { 214, 228, 255 }, { 28, 30, 38 },
+        {
+            { 28, 30, 38 }, { 150, 38, 162 }, { 30, 130, 60 }, { 130, 136, 150 },
+            { 190, 105, 0 }, { 28, 100, 200 }, { 150, 105, 0 }, { 160, 110, 10 }
+        }
+    },
+    {
+        "contrast",
+        { 0, 0, 0 }, { 0, 0, 0 }, { 10, 10, 12 }, { 16, 16, 20 }, { 8, 8, 10 }, { 20, 20, 26 },
+        { 70, 70, 80 }, { 8, 8, 10 }, { 24, 30, 42 }, { 0, 70, 120 }, { 255, 255, 255 }, { 200, 204, 214 },
+        { 150, 155, 165 }, { 0, 229, 255 }, { 0, 0, 0 }, { 40, 42, 52 }, { 0, 120, 160 }, { 200, 40, 40 },
+        { 0, 60, 50 }, { 0, 210, 170 }, { 200, 255, 240 }, { 0, 60, 90 }, { 255, 255, 255 },
+        {
+            { 255, 255, 255 }, { 255, 140, 255 }, { 120, 255, 140 }, { 170, 180, 190 },
+            { 255, 190, 90 }, { 120, 200, 255 }, { 255, 230, 100 }, { 255, 220, 120 }
+        }
+    }
+};
+
+static const SmooTheme *g_th = &SMOO_THEMES[0];
+static char g_shot_out[SMOO_PATH_MAX];
+static char g_shot_scene[32];
+static char g_shot_files[8][SMOO_PATH_MAX];
+static int g_shot_nfiles = 0;
+
+void smoo_gui_set_screenshot(const char *out, const char *scene) {
+    snprintf(g_shot_out, sizeof g_shot_out, "%s", out != NULL ? out : "");
+    snprintf(g_shot_scene, sizeof g_shot_scene, "%s", scene != NULL && scene[0] != '\0' ? scene : "editor");
+}
+
+void smoo_gui_add_file(const char *path) {
+    if (path == NULL || path[0] == '\0' || g_shot_nfiles >= 8) return;
+    snprintf(g_shot_files[g_shot_nfiles], SMOO_PATH_MAX, "%s", path);
+    g_shot_nfiles++;
+}
 
 typedef struct {
     SDL_Window *CPLUS_NULLABLE window;
@@ -155,6 +282,12 @@ typedef struct {
     int font_pt;
     int line_h;
     int cell_w;
+    int theme;
+    int tab_width;
+    int restore_session;
+    int find_regex;
+    int find_len;
+    int find_err;
     SmooTab tabs[SMOO_MAX_TABS];
     int ntab;
     int cur;
@@ -181,18 +314,27 @@ typedef struct {
     int pal_open;
     char pal_q[128];
     int pal_sel;
+    int pal_off;
     int pal_count;
-    int pal_cmd[24];
+    int pal_cmd[SMOO_PALETTE_MAX];
     int dlg_kind;
     char dlg_input[SMOO_PATH_MAX];
     char dlg_title[256];
     char dlg_msg[512];
     int dlg_tab;
     int dlg_next;
+    int pref_sel;
+    int pref_bx, pref_by, pref_bw, pref_rh, pref_x0, pref_xw;
     int drag;
+    int tab_drag;
+    int tab_drag_x;
+    int tab_drag_cur;
+    int tab_drag_moved;
     int hover_row;
     int swallow_text;
     int quit_after_save;
+    char shot_path[SMOO_PATH_MAX];
+    int shot_active;
     char status_msg[256];
     double status_until;
     /* layout cache (device pixels) */
@@ -207,6 +349,7 @@ typedef struct {
     int wrap_cols;
     /* find bar hit rectangles */
     int fb_case_x, fb_case_w;
+    int fb_re_x, fb_re_w;
     int fb_prev_x, fb_next_x, fb_btn_w;
     int fb_rep_x, fb_rep_w, fb_all_x, fb_all_w;
     int fb_close_x;
@@ -221,6 +364,57 @@ static int g_nrows = 0;
 static char g_line[SMOO_LINE_CAP];
 static int g_line_active = -1;
 static uint8_t g_styles[SMOO_LINE_CAP];
+
+/* -------------------------------------------------------------- helpers */
+
+static void ui_set_theme(int theme) {
+    theme = ((theme % SMOO_THEME_COUNT) + SMOO_THEME_COUNT) % SMOO_THEME_COUNT;
+    A.theme = theme;
+    g_th = &SMOO_THEMES[theme];
+}
+
+static void ui_collect_settings(SmooSettings *s) {
+    memset(s, 0, sizeof *s);
+    s->theme = A.theme;
+    s->font_pt = A.font_pt;
+    s->wrap = A.wrap_on;
+    s->sidebar = A.sidebar_on;
+    s->restore_session = A.restore_session;
+    s->tab_width = A.tab_width;
+    s->find_regex = A.find_regex;
+    s->active_tab = A.cur < 0 ? 0 : A.cur;
+    snprintf(s->workspace, sizeof s->workspace, "%s", A.workspace);
+    for (int i = 0; i < A.ntab && s->nsession < SMOO_MAX_SESSION_FILES; i++) {
+        if (A.tabs[i].path[0] != '\0') {
+            snprintf(s->session[s->nsession], SMOO_PATH_MAX, "%s", A.tabs[i].path);
+            s->nsession++;
+        }
+    }
+}
+
+static void ui_save_settings(void) {
+    SmooSettings s;
+    ui_collect_settings(&s);
+    smoo_settings_save(&s);
+}
+
+static void ui_load_settings(SmooSettings *s) {
+    smoo_settings_load(s);
+    ui_set_theme(s->theme);
+    A.font_pt = s->font_pt;
+    A.wrap_on = s->wrap;
+    A.sidebar_on = s->sidebar;
+    A.restore_session = s->restore_session;
+    A.tab_width = s->tab_width;
+    A.find_regex = s->find_regex;
+}
+
+static int ui_file_ro(const char *path) {
+    if (path == NULL || path[0] == '\0') return 0;
+    struct stat st;
+    if (stat(path, &st) != 0) return 0;
+    return smoo_path_writable(path) ? 0 : 1;
+}
 
 /* -------------------------------------------------------------- helpers */
 
@@ -303,6 +497,7 @@ static void ui_font_zoom(int delta) {
         char msg[64];
         snprintf(msg, sizeof msg, "font size %d pt", A.font_pt);
         ui_toast(msg);
+        ui_save_settings();
     }
 }
 
@@ -339,7 +534,7 @@ static int ui_text_font(SDL_Texture *tex, const SmooFontMetrics *fm, int x, int 
     for (int i = 0; i < n; i++) {
         unsigned char c = (unsigned char)s[i];
         if (c == '\t') {
-            pen += fm->cell_w * 4;
+            pen += fm->cell_w * A.tab_width;
             continue;
         }
         if (c < 32 || c > 126) c = '?';
@@ -392,10 +587,6 @@ static void ui_hl_reset(SmooTab *t) {
     if (t->hl_state != NULL) free((void *)t->hl_state);
     t->hl_state = NULL;
     t->hl_n = 0;
-    t->stats_version = 0xFFFFFFFFu;
-    t->stats_lines = 0;
-    t->stats_words = 0;
-    t->stats_chars = 0;
 }
 
 static void ui_hl_invalidate(SmooTab *t, uint32_t from_line) {
@@ -407,6 +598,8 @@ static void ui_hl_invalidate(SmooTab *t, uint32_t from_line) {
 }
 
 static int ui_hl_state_at(SmooTab *t, uint32_t line) {
+    /* plain text and JSON have no multi-line carry state */
+    if (t->lang == SMOO_LANG_TEXT || t->lang == SMOO_LANG_JSON) return 0;
     uint32_t nl = smoo_line_count(t->doc);
     if ((int)nl != t->hl_n || t->hl_state == NULL) {
         if (t->hl_state != NULL) free((void *)t->hl_state);
@@ -439,6 +632,8 @@ static int ui_hl_state_at(SmooTab *t, uint32_t line) {
 
 static int ui_open_path(const char *path, int new_tab_only);
 static void ui_tab_select(int idx);
+static void ui_recent_refresh(void);
+static const char *ui_open_error_text(const char *path);
 
 static void ui_tab_init(SmooTab *t, SmooDoc *doc, const char *path, int is_new) {
     t->doc = doc;
@@ -453,12 +648,9 @@ static void ui_tab_init(SmooTab *t, SmooDoc *doc, const char *path, int is_new) 
     t->lang = (int)smoo_lang_from_path(t->path);
     t->typing = 0;
     t->last_type = 0.0;
+    t->read_only = ui_file_ro(t->path);
     t->hl_state = NULL;
     t->hl_n = 0;
-    t->stats_version = 0xFFFFFFFFu;
-    t->stats_lines = 0;
-    t->stats_words = 0;
-    t->stats_chars = 0;
 }
 
 static int ui_tab_add(const char *path, int is_new) {
@@ -486,6 +678,19 @@ static void ui_tab_free(SmooTab *t) {
     ui_hl_reset(t);
 }
 
+static void ui_tab_move(int from, int to) {
+    if (from < 0 || to < 0 || from >= A.ntab || to >= A.ntab || from == to) return;
+    SmooTab tmp = A.tabs[from];
+    if (from < to) {
+        for (int i = from; i < to; i++) A.tabs[i] = A.tabs[i + 1];
+    } else {
+        for (int i = from; i > to; i--) A.tabs[i] = A.tabs[i - 1];
+    }
+    A.tabs[to] = tmp;
+    A.cur = to;
+    ui_save_settings();
+}
+
 static void ui_tab_close_now(int idx) {
     if (idx < 0 || idx >= A.ntab) return;
     ui_tab_free(&A.tabs[idx]);
@@ -505,8 +710,12 @@ static int ui_save_tab(int idx, const char *path) {
     SmooTab *t = &A.tabs[idx];
     const char *use = path != NULL && path[0] != '\0' ? path : (t->path[0] != '\0' ? t->path : NULL);
     if (use == NULL) return 0;
-    if (!smoo_doc_save_file(t->doc, use)) {
-        ui_toast("save failed");
+    char err[256];
+    err[0] = '\0';
+    if (!smoo_doc_save_file_ex(t->doc, use, 1, err, (int)sizeof err)) {
+        char msg[384];
+        snprintf(msg, sizeof msg, "save failed: %s", err[0] != '\0' ? err : "unknown error");
+        ui_toast(msg);
         return 0;
     }
     if (strcmp(t->path, use) != 0) {
@@ -514,8 +723,10 @@ static int ui_save_tab(int idx, const char *path) {
         t->lang = (int)smoo_lang_from_path(t->path);
         t->is_new = 0;
     }
+    t->read_only = ui_file_ro(t->path);
     t->saved_version = t->doc->version;
     smoo_recent_add(t->path);
+    ui_recent_refresh();
     ui_toast("saved");
     return 1;
 }
@@ -608,6 +819,16 @@ static void ui_recent_refresh(void) {
     A.tree_dirty = 1;
 }
 
+static const char *ui_open_error_text(const char *path) {
+    static char msg[320];
+    struct stat st;
+    if (stat(path, &st) != 0) snprintf(msg, sizeof msg, "cannot open: file not found");
+    else if (S_ISDIR(st.st_mode)) snprintf(msg, sizeof msg, "cannot open: is a directory");
+    else if (access(path, R_OK) != 0) snprintf(msg, sizeof msg, "cannot open: permission denied");
+    else snprintf(msg, sizeof msg, "cannot open: unsupported or unreadable file");
+    return msg;
+}
+
 static void ui_open_folder(const char *dir) {
     if (!smoo_path_is_dir(dir)) {
         ui_toast("not a folder");
@@ -644,7 +865,7 @@ static int ui_open_path(const char *path, int new_tab_only) {
         if (t != NULL && t->path[0] == '\0' && t->doc->total_len == 0 && !ui_tab_dirty(t)) {
             CPLUS_NULLABLE SmooDoc *doc = smoo_doc_from_file(full);
             if (doc == NULL) {
-                ui_toast("cannot open file");
+                ui_toast(ui_open_error_text(full));
                 return 0;
             }
             smoo_doc_free(t->doc);
@@ -661,7 +882,7 @@ static int ui_open_path(const char *path, int new_tab_only) {
     }
     int idx = ui_tab_add(full, 0);
     if (idx < 0) {
-        ui_toast("cannot open file");
+        ui_toast(ui_open_error_text(full));
         return 0;
     }
     if (A.workspace[0] == '\0') {
@@ -806,7 +1027,7 @@ static uint32_t ui_line_len(SmooTab *t, uint32_t line) {
 /* display column (tabs count as 4) of byte offset `bo` inside a line */
 static int ui_disp_col(const char *text, uint32_t len, uint32_t bo) {
     int col = 0;
-    for (uint32_t i = 0; i < bo && i < len; i++) col += (text[i] == '\t') ? 4 : 1;
+    for (uint32_t i = 0; i < bo && i < len; i++) col += (text[i] == '\t') ? A.tab_width : 1;
     return col;
 }
 
@@ -828,7 +1049,7 @@ static int ui_line_cols(SmooTab *t, uint32_t line, uint32_t *out_bytes, uint32_t
 static uint32_t ui_col_to_byte(const char *text, uint32_t len, int col) {
     int c = 0;
     for (uint32_t i = 0; i < len; i++) {
-        int w = text[i] == '\t' ? 4 : 1;
+        int w = text[i] == '\t' ? A.tab_width : 1;
         if (c + w > col) {
             if (text[i] == '\t' && c < col) return i + 1;
             return i;
@@ -847,7 +1068,7 @@ static int ui_rows_of_line(SmooTab *t, uint32_t line) {
     int rows = 1;
     int cols = 0;
     for (uint32_t i = 0; i < n; i++) {
-        int w = g_line[i] == '\t' ? 4 : 1;
+        int w = g_line[i] == '\t' ? A.tab_width : 1;
         if (cols + w > A.wrap_cols) {
             rows++;
             cols = 0;
@@ -906,7 +1127,7 @@ static void ui_move_vertical(SmooTab *t, int dir) {
             uint32_t ls = 0;
             (void)ui_line_cols(t, line, &len, &ls, NULL);
             int cols = 0;
-            for (uint32_t i = 0; i < len; i++) cols += g_line[i] == '\t' ? 4 : 1;
+            for (uint32_t i = 0; i < len; i++) cols += g_line[i] == '\t' ? A.tab_width : 1;
             if (target > cols) target = cols;
             t->cursor = ls + ui_col_to_byte(g_line, len, target);
         } else {
@@ -1018,7 +1239,7 @@ static void ui_rows_build(void) {
             uint32_t s0 = off;
             int cols = 0;
             while (off < n) {
-                int w = g_line[off] == '\t' ? 4 : 1;
+                int w = g_line[off] == '\t' ? A.tab_width : 1;
                 if (cols + w > A.wrap_cols) break;
                 cols += w;
                 off++;
@@ -1105,55 +1326,72 @@ static void ui_scroll_to_cursor(void) {
 
 /* ------------------------------------------------------------- find bar */
 
+static void ui_find_apply_match(SmooTab *t, uint32_t pos, uint32_t len, int index, int total) {
+    A.find_pos = pos;
+    A.find_len = (int)len;
+    A.find_index = index;
+    A.find_total = total;
+    A.find_have = 1;
+    A.find_err = 0;
+    t->anchor = pos;
+    t->cursor = pos + len;
+    if (t->cursor > t->doc->total_len) t->cursor = t->doc->total_len;
+    ui_scroll_to_cursor();
+}
+
 static void ui_find_refresh(int pick_next) {
     SmooTab *t = ui_tab();
     if (t == NULL) return;
     A.find_total = 0;
     A.find_have = 0;
     A.find_index = 0;
+    A.find_len = 0;
+    A.find_err = 0;
     if (A.find_q[0] == '\0') return;
+    if (A.find_regex) {
+        if (!smoo_regex_valid(A.find_q)) {
+            A.find_err = 1;
+            return;
+        }
+        A.find_total = smoo_regex_count(t->doc, A.find_q, A.find_ic);
+        if (A.find_total == 0) return;
+        uint32_t from = t->cursor;
+        if (pick_next && A.find_have) from = A.find_pos + (A.find_len > 0 ? (uint32_t)A.find_len : 1);
+        SmooRegexMatch rm;
+        if (smoo_regex_find_from(t->doc, A.find_q, from, 0, 1, A.find_ic, &rm)) {
+            ui_find_apply_match(t, rm.pos, rm.len, rm.index, A.find_total);
+        }
+        return;
+    }
     A.find_total = smoo_count_matches(t->doc, A.find_q, A.find_ic);
     if (A.find_total == 0) return;
+    SmooMatch m;
     uint32_t from = t->cursor;
-    if (A.find_have && pick_next) {
-        uint32_t hit = 0;
-        if (smoo_find(t->doc, A.find_q, A.find_pos + 1, 0, 1, A.find_ic, &hit)) {
-            A.find_pos = hit;
-            A.find_have = 1;
-        }
-    } else {
-        SmooMatch m;
-        if (smoo_find_from(t->doc, A.find_q, from, 0, 1, A.find_ic, &m)) {
-            A.find_pos = m.pos;
-            A.find_index = m.index;
-            A.find_have = 1;
-        }
-    }
-    if (A.find_have) {
-        SmooMatch m;
-        if (smoo_find_from(t->doc, A.find_q, A.find_pos, 0, 1, A.find_ic, &m) && m.pos == A.find_pos) {
-            A.find_index = m.index;
-            A.find_total = m.total;
-        }
-        t->anchor = A.find_pos;
-        t->cursor = A.find_pos + (uint32_t)strlen(A.find_q);
-        ui_scroll_to_cursor();
+    if (pick_next && A.find_have) from = A.find_pos + (A.find_len > 0 ? (uint32_t)A.find_len : 1);
+    if (smoo_find_from(t->doc, A.find_q, from, 0, 1, A.find_ic, &m)) {
+        ui_find_apply_match(t, m.pos, m.len, m.index, m.total);
+        A.find_total = m.total;
     }
 }
 
 static void ui_find_step(int dir) {
     SmooTab *t = ui_tab();
     if (t == NULL || A.find_q[0] == '\0') return;
-    uint32_t from = dir > 0 ? (A.find_have ? A.find_pos + 1 : t->cursor) : (A.find_have ? A.find_pos : t->cursor);
+    uint32_t from = dir > 0 ? (A.find_have ? A.find_pos + (A.find_len > 0 ? (uint32_t)A.find_len : 1) : t->cursor) : (A.find_have ? A.find_pos : t->cursor);
+    if (A.find_regex) {
+        if (!smoo_regex_valid(A.find_q)) {
+            A.find_err = 1;
+            return;
+        }
+        SmooRegexMatch rm;
+        if (smoo_regex_find_from(t->doc, A.find_q, from, dir < 0, 1, A.find_ic, &rm)) {
+            ui_find_apply_match(t, rm.pos, rm.len, rm.index, rm.total);
+        }
+        return;
+    }
     SmooMatch m;
     if (smoo_find_from(t->doc, A.find_q, from, dir < 0, 1, A.find_ic, &m)) {
-        A.find_pos = m.pos;
-        A.find_index = m.index;
-        A.find_total = m.total;
-        A.find_have = 1;
-        t->anchor = m.pos;
-        t->cursor = m.pos + m.len;
-        ui_scroll_to_cursor();
+        ui_find_apply_match(t, m.pos, m.len, m.index, m.total);
     }
 }
 
@@ -1161,34 +1399,55 @@ static void ui_find_close(void) {
     A.find_open = 0;
     A.find_replace = 0;
     A.find_focus = 0;
+    A.find_err = 0;
 }
 
 static void ui_find_do_replace(int all) {
     SmooTab *t = ui_tab();
     if (t == NULL || A.find_q[0] == '\0') return;
     ui_typing_end(t);
+    if (A.find_regex && !smoo_regex_valid(A.find_q)) {
+        A.find_err = 1;
+        return;
+    }
     if (all) {
         uint32_t line = smoo_line_of(t->doc, t->cursor);
-        int n = smoo_replace_all(t->doc, A.find_q, A.find_r, A.find_ic);
+        int n = A.find_regex ? smoo_regex_replace_all(t->doc, A.find_q, A.find_r, A.find_ic)
+                             : smoo_replace_all(t->doc, A.find_q, A.find_r, A.find_ic);
         ui_hl_invalidate(t, line);
         char msg[96];
         snprintf(msg, sizeof msg, "replaced %d", n);
         ui_toast(msg);
         if (t->cursor > t->doc->total_len) t->cursor = t->doc->total_len;
         t->anchor = t->cursor;
+        A.find_have = 0;
         ui_find_refresh(0);
         return;
     }
     if (A.find_have) {
-        uint32_t ql = (uint32_t)strlen(A.find_q);
         uint32_t line = smoo_line_of(t->doc, A.find_pos);
-        smoo_undo_begin(t->doc);
-        smoo_replace_at(t->doc, A.find_pos, ql, A.find_r, (uint32_t)strlen(A.find_r));
-        smoo_undo_end(t->doc);
-        ui_hl_invalidate(t, line);
-        t->cursor = A.find_pos + (uint32_t)strlen(A.find_r);
-        t->anchor = t->cursor;
-        ui_find_refresh(1);
+        if (A.find_regex) {
+            smoo_undo_begin(t->doc);
+            int ok = smoo_regex_replace_one(t->doc, A.find_pos, A.find_q, A.find_r, A.find_ic);
+            smoo_undo_end(t->doc);
+            if (!ok) return;
+            ui_hl_invalidate(t, line);
+            t->cursor = A.find_pos + (uint32_t)strlen(A.find_r);
+            if (t->cursor > t->doc->total_len) t->cursor = t->doc->total_len;
+            t->anchor = t->cursor;
+            A.find_have = 0;
+            ui_find_refresh(0);
+        } else {
+            uint32_t ql = A.find_len > 0 ? (uint32_t)A.find_len : (uint32_t)strlen(A.find_q);
+            smoo_undo_begin(t->doc);
+            smoo_replace_at(t->doc, A.find_pos, ql, A.find_r, (uint32_t)strlen(A.find_r));
+            smoo_undo_end(t->doc);
+            ui_hl_invalidate(t, line);
+            t->cursor = A.find_pos + (uint32_t)strlen(A.find_r);
+            t->anchor = t->cursor;
+            A.find_have = 0;
+            ui_find_refresh(0);
+        }
     }
 }
 
@@ -1203,7 +1462,28 @@ static void ui_dialog_open(int kind, const char *title, const char *initial, int
 }
 
 static void ui_quit_now(void) {
+    ui_save_settings();
     A.quit_after_save = 1;
+}
+
+static void ui_pref_change(int row, int delta) {
+    switch (row) {
+        case 0: ui_set_theme(A.theme + (delta >= 0 ? 1 : -1)); break;
+        case 1: ui_font_zoom(delta >= 0 ? 1 : -1); return;
+        case 2: {
+            int widths[3] = { 2, 4, 8 };
+            int idx = 0;
+            for (int i = 0; i < 3; i++) if (A.tab_width == widths[i]) idx = i;
+            idx = (idx + (delta >= 0 ? 1 : 2)) % 3;
+            A.tab_width = widths[idx];
+            break;
+        }
+        case 3: A.wrap_on = !A.wrap_on; break;
+        case 4: A.sidebar_on = !A.sidebar_on; break;
+        case 5: A.restore_session = !A.restore_session; break;
+        default: break;
+    }
+    ui_save_settings();
 }
 
 static void ui_request_quit(void) {
@@ -1234,7 +1514,7 @@ static int ui_request_close_tab(int idx) {
 static void ui_palette_refresh(void) {
     A.pal_count = 0;
     size_t ql = strlen(A.pal_q);
-    for (int i = 0; i < SMOO_PALETTE_N && A.pal_count < 20; i++) {
+    for (int i = 0; i < SMOO_PALETTE_N && A.pal_count < SMOO_PALETTE_MAX; i++) {
         if (ql == 0) {
             A.pal_cmd[A.pal_count++] = i;
             continue;
@@ -1252,13 +1532,65 @@ static void ui_palette_refresh(void) {
     }
     if (A.pal_sel >= A.pal_count) A.pal_sel = A.pal_count - 1;
     if (A.pal_sel < 0) A.pal_sel = 0;
+    int visible = 12;
+    if (A.pal_sel < A.pal_off) A.pal_off = A.pal_sel;
+    if (A.pal_sel >= A.pal_off + visible) A.pal_off = A.pal_sel - visible + 1;
+    if (A.pal_off < 0) A.pal_off = 0;
 }
 
 static void ui_palette_open(void) {
     A.pal_open = 1;
     A.pal_q[0] = '\0';
     A.pal_sel = 0;
+    A.pal_off = 0;
     ui_palette_refresh();
+}
+
+static void ui_line_action(int op) {
+    SmooTab *t = ui_tab();
+    if (t == NULL) return;
+    ui_typing_end(t);
+    uint32_t lo = ui_has_sel(t) ? ui_sel_lo(t) : t->cursor;
+    uint32_t hi = ui_has_sel(t) ? ui_sel_hi(t) : t->cursor;
+    uint32_t out_lo = lo;
+    uint32_t out_hi = hi;
+    if (smoo_line_op(t->doc, op, lo, hi, smoo_comment_prefix(t->path), A.tab_width, &out_lo, &out_hi)) {
+        if (out_lo > t->doc->total_len) out_lo = t->doc->total_len;
+        if (out_hi > t->doc->total_len) out_hi = t->doc->total_len;
+        t->anchor = out_lo;
+        t->cursor = out_hi;
+        ui_hl_invalidate(t, 0);
+        ui_scroll_to_cursor();
+    } else {
+        ui_toast("that line operation does not apply here");
+    }
+}
+
+static void ui_native_open_file(void) {
+    char picked[SMOO_PATH_MAX];
+    picked[0] = '\0';
+    if (smoo_native_pick_file(picked, (int)sizeof picked, 0, A.workspace[0] != '\0' ? A.workspace : NULL)) {
+        ui_open_path(picked, 0);
+    }
+}
+
+static void ui_native_open_folder(void) {
+    char picked[SMOO_PATH_MAX];
+    picked[0] = '\0';
+    if (smoo_native_pick_file(picked, (int)sizeof picked, 1, A.workspace[0] != '\0' ? A.workspace : NULL)) {
+        ui_open_folder(picked);
+    }
+}
+
+static void ui_native_save_as(void) {
+    SmooTab *t = ui_tab();
+    if (t == NULL) return;
+    char picked[SMOO_PATH_MAX];
+    picked[0] = '\0';
+    const char *suggest = t->path[0] != '\0' ? t->path : "untitled.txt";
+    if (smoo_native_pick_save(picked, (int)sizeof picked, suggest, A.workspace[0] != '\0' ? A.workspace : NULL)) {
+        ui_save_tab(A.cur, picked);
+    }
 }
 
 static void ui_command(int cmd) {
@@ -1267,16 +1599,30 @@ static void ui_command(int cmd) {
     if (t != NULL && cmd != CMD_UNDO && cmd != CMD_REDO) ui_typing_end(t);
     switch (cmd) {
         case CMD_NEW: ui_new_tab(); break;
-        case CMD_OPEN: ui_dialog_open(DLG_OPEN, "Open file path", "", -1, 0); break;
-        case CMD_OPEN_FOLDER: ui_dialog_open(DLG_FOLDER, "Open folder path", A.workspace, -1, 0); break;
+        case CMD_OPEN:
+            if (smoo_native_supported()) ui_native_open_file();
+            else ui_dialog_open(DLG_OPEN, "Open file path", "", -1, 0);
+            break;
+        case CMD_OPEN_PATH: ui_dialog_open(DLG_OPEN, "Open file path", "", -1, 0); break;
+        case CMD_OPEN_FOLDER:
+            if (smoo_native_supported()) ui_native_open_folder();
+            else ui_dialog_open(DLG_FOLDER, "Open folder path", A.workspace, -1, 0);
+            break;
         case CMD_SAVE:
             if (t == NULL) break;
-            if (t->path[0] == '\0') ui_dialog_open(DLG_SAVEAS, "Save as path", "", A.cur, 0);
-            else ui_save_tab(A.cur, NULL);
+            if (t->path[0] == '\0') {
+                if (smoo_native_supported()) ui_native_save_as();
+                else ui_dialog_open(DLG_SAVEAS, "Save as path", "", A.cur, 0);
+            } else ui_save_tab(A.cur, NULL);
             break;
         case CMD_SAVE_AS:
             if (t == NULL) break;
-            ui_dialog_open(DLG_SAVEAS, "Save as path", t->path, A.cur, 0);
+            if (smoo_native_supported()) ui_native_save_as();
+            else ui_dialog_open(DLG_SAVEAS, "Save as path", t->path[0] != '\0' ? t->path : "untitled.txt", A.cur, 0);
+            break;
+        case CMD_SAVE_AS_PATH:
+            if (t == NULL) break;
+            ui_dialog_open(DLG_SAVEAS, "Save as path", t->path[0] != '\0' ? t->path : "untitled.txt", A.cur, 0);
             break;
         case CMD_CLOSE_TAB:
             if (t != NULL) ui_request_close_tab(A.cur);
@@ -1287,10 +1633,17 @@ static void ui_command(int cmd) {
         case CMD_PREV_TAB:
             if (A.ntab > 1) ui_tab_select((A.cur + A.ntab - 1) % A.ntab);
             break;
-        case CMD_TOGGLE_SIDEBAR: A.sidebar_on = !A.sidebar_on; break;
+        case CMD_MOVE_TAB_LEFT:
+            if (A.cur > 0) ui_tab_move(A.cur, A.cur - 1);
+            break;
+        case CMD_MOVE_TAB_RIGHT:
+            if (A.cur + 1 < A.ntab) ui_tab_move(A.cur, A.cur + 1);
+            break;
+        case CMD_TOGGLE_SIDEBAR: A.sidebar_on = !A.sidebar_on; ui_save_settings(); break;
         case CMD_TOGGLE_WRAP:
             A.wrap_on = !A.wrap_on;
             ui_toast(A.wrap_on ? "word wrap on" : "word wrap off");
+            ui_save_settings();
             break;
         case CMD_FIND:
             A.find_open = 1;
@@ -1320,6 +1673,15 @@ static void ui_command(int cmd) {
             else ui_find_step(1);
             break;
         case CMD_FIND_PREV: ui_find_step(-1); break;
+        case CMD_TOGGLE_REGEX:
+            A.find_regex = !A.find_regex;
+            ui_toast(A.find_regex ? "regex search on" : "regex search off");
+            if (A.find_open) {
+                A.find_have = 0;
+                ui_find_refresh(0);
+            }
+            ui_save_settings();
+            break;
         case CMD_ZOOM_IN: ui_font_zoom(1); break;
         case CMD_ZOOM_OUT: ui_font_zoom(-1); break;
         case CMD_ZOOM_RESET: ui_font_zoom(15 - A.font_pt); break;
@@ -1327,9 +1689,34 @@ static void ui_command(int cmd) {
             if (t != NULL) ui_dialog_open(DLG_GOLINE, "Go to line number", "", A.cur, 0);
             break;
         case CMD_PALETTE: ui_palette_open(); break;
+        case CMD_PREFERENCES:
+            A.dlg_kind = DLG_PREFS;
+            A.pref_sel = 0;
+            break;
         case CMD_QUIT:
             ui_request_quit();
             if (A.dlg_kind != DLG_CONFIRM) A.quit_after_save = 1;
+            break;
+        case CMD_DUPLICATE_LINE: ui_line_action(SMOO_LINEOP_DUPLICATE); break;
+        case CMD_MOVE_LINE_UP: ui_line_action(SMOO_LINEOP_MOVE_UP); break;
+        case CMD_MOVE_LINE_DOWN: ui_line_action(SMOO_LINEOP_MOVE_DOWN); break;
+        case CMD_TOGGLE_COMMENT: ui_line_action(SMOO_LINEOP_COMMENT); break;
+        case CMD_INDENT: ui_line_action(SMOO_LINEOP_INDENT); break;
+        case CMD_OUTDENT: ui_line_action(SMOO_LINEOP_OUTDENT); break;
+        case CMD_DELETE_LINE: ui_line_action(SMOO_LINEOP_DELETE); break;
+        case CMD_TRIM_WS: ui_line_action(SMOO_LINEOP_TRIM); break;
+        case CMD_CYCLE_THEME: {
+            ui_set_theme(A.theme + 1);
+            char msg[64];
+            snprintf(msg, sizeof msg, "theme: %s", g_th->name);
+            ui_toast(msg);
+            ui_save_settings();
+            break;
+        }
+        case CMD_CLEAR_RECENT:
+            for (int i = 0; i < A.nrecent; i++) smoo_recent_remove(A.recent[i]);
+            ui_recent_refresh();
+            ui_toast("recent files cleared");
             break;
         case CMD_UNDO:
             if (t == NULL) break;
@@ -1420,10 +1807,18 @@ static void ui_dialog_confirm_answer(int which) {
         SmooTab *t = tab >= 0 && tab < A.ntab ? &A.tabs[tab] : NULL;
         if (t != NULL) {
             if (t->path[0] == '\0') {
-                ui_dialog_open(DLG_SAVEAS, "Save as path", "", tab, next);
+                if (smoo_native_supported()) {
+                    char picked[SMOO_PATH_MAX];
+                    picked[0] = '\0';
+                    if (!smoo_native_pick_save(picked, (int)sizeof picked, "untitled.txt", A.workspace[0] != '\0' ? A.workspace : NULL)) return;
+                    if (!ui_save_tab(tab, picked)) return;
+                } else {
+                    ui_dialog_open(DLG_SAVEAS, "Save as path", "", tab, next);
+                    return;
+                }
+            } else if (!ui_save_tab(tab, NULL)) {
                 return;
             }
-            if (!ui_save_tab(tab, NULL)) return;
         }
     }
     if (next == 1) {
@@ -1455,6 +1850,7 @@ static void ui_text_input(const char *raw) {
         A.swallow_text = 0;
         return;
     }
+    if (A.dlg_kind == DLG_PREFS) return;
     /* single-line fields and the editor handle Return/Tab on key-down */
     char clean[256];
     size_t cn = 0;
@@ -1574,6 +1970,24 @@ static void ui_click_editor(int mx, int my, int clicks) {
 
 static void ui_handle_mouse_down(int mx, int my, int clicks) {
     /* dialogs are modal */
+    if (A.dlg_kind == DLG_PREFS) {
+        int y0 = A.pref_by + 58 * A.S;
+        int rows = 6;
+        int idx = (my - y0) / A.pref_rh;
+        if (my >= y0 && idx >= 0 && idx < rows) {
+            A.pref_sel = idx;
+            int vx = A.pref_x0;
+            if (mx >= vx - 34 * A.S && mx <= vx - 12 * A.S) ui_pref_change(idx, -1);
+            else if (mx >= vx + A.pref_xw + 12 * A.S && mx <= vx + A.pref_xw + 34 * A.S) ui_pref_change(idx, 1);
+            else if (idx == 3 || idx == 4 || idx == 5) ui_pref_change(idx, 1);
+            return;
+        }
+        if (mx < A.pref_bx || mx > A.pref_bx + A.pref_bw || my < A.pref_by || my > A.pref_by + 300 * A.S) {
+            A.dlg_kind = DLG_NONE;
+            ui_save_settings();
+        }
+        return;
+    }
     if (A.dlg_kind == DLG_CONFIRM) {
         int bw = 130 * A.S, bh = 34 * A.S, gap = 12 * A.S;
         int total = bw * 3 + gap * 2;
@@ -1589,14 +2003,16 @@ static void ui_handle_mouse_down(int mx, int my, int clicks) {
     if (A.dlg_kind != DLG_NONE) return;
     if (A.pal_open) {
         int bw = 560 * A.S;
+        if (bw > A.W - 40 * A.S) bw = A.W - 40 * A.S;
         int bx = (A.W - bw) / 2;
         int by = 90 * A.S;
         int rh = 26 * A.S;
-        int list_y = by + 42 * A.S;
+        int list_y = by + 48 * A.S;
         int i = (my - list_y) / rh;
-        if (my >= list_y && i >= 0 && i < A.pal_count) {
-            A.pal_sel = i;
-            ui_command(SMOO_PALETTE[A.pal_cmd[i]].cmd);
+        int idx = A.pal_off + i;
+        if (my >= list_y && i >= 0 && idx >= 0 && idx < A.pal_count) {
+            A.pal_sel = idx;
+            ui_command(SMOO_PALETTE[A.pal_cmd[idx]].cmd);
         } else if (mx < bx || mx > bx + bw || my < by) {
             A.pal_open = 0;
         }
@@ -1610,6 +2026,12 @@ static void ui_handle_mouse_down(int mx, int my, int clicks) {
         if (my >= r1 && my < r1 + 28 * A.S) {
             if (mx >= A.fb_case_x && mx < A.fb_case_x + A.fb_case_w) {
                 A.find_ic = !A.find_ic;
+                ui_find_refresh(0);
+                return;
+            }
+            if (mx >= A.fb_re_x && mx < A.fb_re_x + A.fb_re_w) {
+                A.find_regex = !A.find_regex;
+                A.find_have = 0;
                 ui_find_refresh(0);
                 return;
             }
@@ -1655,6 +2077,10 @@ static void ui_handle_mouse_down(int mx, int my, int clicks) {
                     ui_request_close_tab(i);
                 } else {
                     ui_tab_select(i);
+                    A.tab_drag = i;
+                    A.tab_drag_x = mx;
+                    A.tab_drag_cur = mx;
+                    A.tab_drag_moved = 0;
                 }
                 return;
             }
@@ -1685,6 +2111,63 @@ static void ui_handle_mouse_down(int mx, int my, int clicks) {
     ui_click_editor(mx, my, clicks);
 }
 
+static void ui_delete_back_range(SmooTab *t, uint32_t from) {
+    if (from >= t->cursor) return;
+    uint32_t line = smoo_line_of(t->doc, from);
+    smoo_undo_begin(t->doc);
+    smoo_delete(t->doc, from, t->cursor - from);
+    smoo_undo_end(t->doc);
+    t->cursor = from;
+    t->anchor = from;
+    ui_after_edit(t, line);
+}
+
+static void ui_delete_word_back(SmooTab *t) {
+    ui_typing_end(t);
+    if (ui_has_sel(t)) {
+        smoo_undo_begin(t->doc);
+        ui_delete_selection(t);
+        smoo_undo_end(t->doc);
+        return;
+    }
+    if (t->cursor == 0) return;
+    ui_delete_back_range(t, ui_word_left(t->doc, t->cursor));
+}
+
+static void ui_delete_to_line_start(SmooTab *t) {
+    ui_typing_end(t);
+    if (ui_has_sel(t)) {
+        smoo_undo_begin(t->doc);
+        ui_delete_selection(t);
+        smoo_undo_end(t->doc);
+        return;
+    }
+    if (t->cursor == 0) return;
+    uint32_t line = smoo_line_of(t->doc, t->cursor);
+    uint32_t ls = smoo_line_start(t->doc, line);
+    uint32_t from = t->cursor > ls ? ls : t->cursor - 1;
+    ui_delete_back_range(t, from);
+}
+
+static void ui_delete_word_forward(SmooTab *t) {
+    ui_typing_end(t);
+    if (ui_has_sel(t)) {
+        smoo_undo_begin(t->doc);
+        ui_delete_selection(t);
+        smoo_undo_end(t->doc);
+        return;
+    }
+    if (t->cursor >= t->doc->total_len) return;
+    uint32_t to = ui_word_right(t->doc, t->cursor);
+    if (to <= t->cursor) to = t->cursor + 1;
+    uint32_t line = smoo_line_of(t->doc, t->cursor);
+    smoo_undo_begin(t->doc);
+    smoo_delete(t->doc, t->cursor, to - t->cursor);
+    smoo_undo_end(t->doc);
+    t->anchor = t->cursor;
+    ui_after_edit(t, line);
+}
+
 static void ui_handle_key(const SDL_KeyboardEvent *k) {
     SDL_Keycode key = k->key;
     if (getenv("SMOO_DEBUG_KEYS") != NULL) fprintf(stderr, "[key] %d mod=%d\n", (int)key, (int)k->mod);
@@ -1708,6 +2191,24 @@ static void ui_handle_key(const SDL_KeyboardEvent *k) {
             size_t l = strlen(A.pal_q);
             if (l > 0) A.pal_q[l - 1] = '\0';
             ui_palette_refresh();
+        }
+        return;
+    }
+
+    /* --- preferences screen --- */
+    if (A.dlg_kind == DLG_PREFS) {
+        A.swallow_text = 1;
+        if (key == SDLK_ESCAPE) {
+            A.dlg_kind = DLG_NONE;
+            ui_save_settings();
+        } else if (key == SDLK_UP) {
+            if (A.pref_sel > 0) A.pref_sel--;
+        } else if (key == SDLK_DOWN) {
+            if (A.pref_sel < 5) A.pref_sel++;
+        } else if (key == SDLK_LEFT) {
+            ui_pref_change(A.pref_sel, -1);
+        } else if (key == SDLK_RIGHT || key == SDLK_RETURN || key == SDLK_KP_ENTER || key == SDLK_SPACE) {
+            ui_pref_change(A.pref_sel, 1);
         }
         return;
     }
@@ -1756,14 +2257,32 @@ static void ui_handle_key(const SDL_KeyboardEvent *k) {
         if (key == SDLK_EQUALS || key == SDLK_PLUS || key == SDLK_KP_PLUS || key == SDLK_KP_EQUALS) { ui_command(CMD_ZOOM_IN); return; }
         if (key == SDLK_MINUS || key == SDLK_KP_MINUS) { ui_command(CMD_ZOOM_OUT); return; }
         if (key == SDLK_0 || key == SDLK_KP_0) { ui_command(CMD_ZOOM_RESET); return; }
-        if (key == SDLK_RIGHTBRACKET && shift) { ui_command(CMD_NEXT_TAB); return; }
-        if (key == SDLK_LEFTBRACKET && shift) { ui_command(CMD_PREV_TAB); return; }
+        if (key == SDLK_RIGHTBRACKET) {
+            if (shift && alt) ui_command(CMD_MOVE_TAB_RIGHT);
+            else if (shift) ui_command(CMD_NEXT_TAB);
+            else ui_command(CMD_INDENT);
+            return;
+        }
+        if (key == SDLK_LEFTBRACKET) {
+            if (shift && alt) ui_command(CMD_MOVE_TAB_LEFT);
+            else if (shift) ui_command(CMD_PREV_TAB);
+            else ui_command(CMD_OUTDENT);
+            return;
+        }
+        if (key == SDLK_COMMA) { ui_command(CMD_PREFERENCES); return; }
+        if (key == SDLK_SLASH) { ui_command(CMD_TOGGLE_COMMENT); return; }
+        if (key == SDLK_D && shift) { ui_command(CMD_DUPLICATE_LINE); return; }
+        if (key == SDLK_K && shift) { ui_command(CMD_DELETE_LINE); return; }
+        if (key == SDLK_F && alt) { ui_command(CMD_REPLACE); return; }
         if (key == SDLK_R && A.find_open) {
             ui_find_do_replace(shift ? 1 : 0);
             return;
         }
     }
     if (alt && key == SDLK_Z) { ui_command(CMD_TOGGLE_WRAP); return; }
+    if (alt && !cmd && shift && key == SDLK_DOWN) { ui_command(CMD_DUPLICATE_LINE); return; }
+    if (alt && !cmd && key == SDLK_UP) { ui_command(CMD_MOVE_LINE_UP); return; }
+    if (alt && !cmd && key == SDLK_DOWN) { ui_command(CMD_MOVE_LINE_DOWN); return; }
 
     /* --- find bar --- */
     if (A.find_open) {
@@ -1793,8 +2312,17 @@ static void ui_handle_key(const SDL_KeyboardEvent *k) {
     int extend = shift;
     uint32_t old_cursor = t->cursor;
     switch (key) {
-        case SDLK_BACKSPACE: ui_backspace(t); ui_scroll_to_cursor(); return;
-        case SDLK_DELETE: ui_delete_forward(t); ui_scroll_to_cursor(); return;
+        case SDLK_BACKSPACE:
+            if (cmd) ui_delete_to_line_start(t);
+            else if (alt) ui_delete_word_back(t);
+            else ui_backspace(t);
+            ui_scroll_to_cursor();
+            return;
+        case SDLK_DELETE:
+            if (alt) ui_delete_word_forward(t);
+            else ui_delete_forward(t);
+            ui_scroll_to_cursor();
+            return;
         case SDLK_RETURN:
         case SDLK_KP_ENTER:
             ui_typing_end(t);
@@ -1805,34 +2333,71 @@ static void ui_handle_key(const SDL_KeyboardEvent *k) {
             ui_scroll_to_cursor();
             return;
         case SDLK_TAB:
-            ui_typing_end(t);
-            smoo_undo_begin(t->doc);
-            ui_insert_text(t, "    ", 4);
-            smoo_undo_end(t->doc);
-            t->typing = 0;
-            ui_scroll_to_cursor();
+            if (shift) {
+                ui_line_action(SMOO_LINEOP_OUTDENT);
+                ui_scroll_to_cursor();
+                return;
+            }
+            if (ui_has_sel(t)) {
+                ui_line_action(SMOO_LINEOP_INDENT);
+                ui_scroll_to_cursor();
+                return;
+            }
+            {
+                ui_typing_end(t);
+                smoo_undo_begin(t->doc);
+                char pad[20];
+                int pw = A.tab_width > 16 ? 16 : A.tab_width;
+                if (pw < 1) pw = 4;
+                for (int i = 0; i < pw; i++) pad[i] = ' ';
+                ui_insert_text(t, pad, (uint32_t)pw);
+                smoo_undo_end(t->doc);
+                t->typing = 0;
+                ui_scroll_to_cursor();
+            }
             return;
         case SDLK_LEFT:
             ui_typing_end(t);
-            if (cmd || alt) ui_caret(t, ui_word_left(t->doc, ui_has_sel(t) && !extend ? ui_sel_lo(t) : t->cursor), extend);
-            else if (ui_has_sel(t) && !extend) ui_caret(t, ui_sel_lo(t), 0);
-            else ui_caret(t, t->cursor > 0 ? t->cursor - 1 : 0, extend);
+            if (cmd) {
+                uint32_t line = smoo_line_of(t->doc, ui_has_sel(t) && !extend ? ui_sel_lo(t) : t->cursor);
+                ui_caret(t, smoo_line_start(t->doc, line), extend);
+            } else if (alt) {
+                ui_caret(t, ui_word_left(t->doc, ui_has_sel(t) && !extend ? ui_sel_lo(t) : t->cursor), extend);
+            } else if (ui_has_sel(t) && !extend) {
+                ui_caret(t, ui_sel_lo(t), 0);
+            } else {
+                ui_caret(t, t->cursor > 0 ? t->cursor - 1 : 0, extend);
+            }
             break;
         case SDLK_RIGHT:
             ui_typing_end(t);
-            if (cmd || alt) ui_caret(t, ui_word_right(t->doc, ui_has_sel(t) && !extend ? ui_sel_hi(t) : t->cursor), extend);
-            else if (ui_has_sel(t) && !extend) ui_caret(t, ui_sel_hi(t), 0);
-            else ui_caret(t, t->cursor + 1, extend);
+            if (cmd) {
+                uint32_t line = smoo_line_of(t->doc, ui_has_sel(t) && !extend ? ui_sel_hi(t) : t->cursor);
+                ui_caret(t, smoo_line_end(t->doc, line), extend);
+            } else if (alt) {
+                ui_caret(t, ui_word_right(t->doc, ui_has_sel(t) && !extend ? ui_sel_hi(t) : t->cursor), extend);
+            } else if (ui_has_sel(t) && !extend) {
+                ui_caret(t, ui_sel_hi(t), 0);
+            } else {
+                ui_caret(t, t->cursor + 1, extend);
+            }
             break;
         case SDLK_UP:
             ui_typing_end(t);
             if (cmd) ui_caret(t, 0, extend);
-            else { ui_move_vertical(t, -1); if (!extend) t->anchor = t->cursor; else if (t->anchor == old_cursor) t->anchor = old_cursor; }
+            else {
+                ui_move_vertical(t, -1);
+                if (!extend) t->anchor = t->cursor;
+                else if (t->anchor == old_cursor) t->anchor = old_cursor;
+            }
             break;
         case SDLK_DOWN:
             ui_typing_end(t);
             if (cmd) ui_caret(t, t->doc->total_len, extend);
-            else { ui_move_vertical(t, 1); if (!extend) t->anchor = t->cursor; }
+            else {
+                ui_move_vertical(t, 1);
+                if (!extend) t->anchor = t->cursor;
+            }
             break;
         case SDLK_HOME:
             ui_typing_end(t);
@@ -1840,7 +2405,11 @@ static void ui_handle_key(const SDL_KeyboardEvent *k) {
             else {
                 uint32_t line = smoo_line_of(t->doc, t->cursor);
                 uint32_t ls = smoo_line_start(t->doc, line);
-                ui_caret(t, t->cursor == ls ? ls : ls, extend);
+                uint32_t le = smoo_line_end(t->doc, line);
+                uint32_t first_ns = ls;
+                while (first_ns < le && (smoo_char_at(t->doc, first_ns) == ' ' || smoo_char_at(t->doc, first_ns) == '\t')) first_ns++;
+                uint32_t target = t->cursor == first_ns ? ls : first_ns;
+                ui_caret(t, target, extend);
             }
             break;
         case SDLK_END:
@@ -1874,19 +2443,9 @@ static void ui_handle_key(const SDL_KeyboardEvent *k) {
 
 /* -------------------------------------------------------------- drawing */
 
-static const int SMOO_STCOL[8][3] = {
-    { 214, 220, 232 }, /* normal */
-    { 198, 120, 221 }, /* keyword */
-    { 152, 195, 121 }, /* string */
-    { 112, 122, 140 }, /* comment */
-    { 209, 154, 102 }, /* number */
-    { 97, 175, 239 },  /* type */
-    { 229, 192, 123 }, /* preproc */
-    { 240, 205, 130 }  /* heading */
-};
-
 static void ui_draw_tabbar(void) {
-    ui_rect(0, 0, A.W, A.tabbar_h, 22, 24, 30);
+    const SmooTheme *th = g_th;
+    ui_rect(0, 0, A.W, A.tabbar_h, th->tabbar[0], th->tabbar[1], th->tabbar[2]);
     int x = 8 * A.S;
     int y = 0;
     for (int i = 0; i < A.ntab; i++) {
@@ -1896,37 +2455,58 @@ static void ui_draw_tabbar(void) {
         A.tab_x[i] = x;
         A.tab_w[i] = tw;
         int active = i == A.cur;
-        ui_rect(x, y, tw, A.tabbar_h, active ? 33 : 22, active ? 36 : 24, active ? 45 : 30);
-        if (active) ui_rect(x, A.tabbar_h - 2 * A.S, tw, 2 * A.S, 97, 175, 239);
+        const int *tc = active ? th->tab_active : th->panel_alt;
+        if (active) {
+            ui_rect(x, y, tw, A.tabbar_h, th->tab_active[0], th->tab_active[1], th->tab_active[2]);
+            ui_rect(x, A.tabbar_h - 2 * A.S, tw, 2 * A.S, th->accent[0], th->accent[1], th->accent[2]);
+        } else {
+            ui_rect(x, y, tw, A.tabbar_h, th->panel_alt[0] - 4, th->panel_alt[1] - 4, th->panel_alt[2] - 4);
+        }
+        if (A.tab_drag == i && A.tab_drag_moved) {
+            ui_frame(x, y, tw, A.tabbar_h, th->accent[0], th->accent[1], th->accent[2]);
+            ui_frame(x + 1, y + 1, tw - 2, A.tabbar_h - 2, th->accent[0], th->accent[1], th->accent[2]);
+        }
         int ty = (A.tabbar_h - A.line_h) / 2;
         int maxc = (tw - 52 * A.S) / A.cell_w;
-        ui_text_clip(x + 10 * A.S, ty, name, maxc, -1, 0, 0, active ? 224 : 128, active ? 228 : 132, active ? 240 : 150);
+        const int *tx = active ? th->text : th->muted;
+        ui_text_clip(x + 10 * A.S, ty, name, maxc, -1, 0, 0, tx[0], tx[1], tx[2]);
         if (ui_tab_dirty(&A.tabs[i])) {
             int nx = x + 10 * A.S + (int)strlen(name) * A.cell_w;
             if (nx > x + tw - 44 * A.S) nx = x + tw - 44 * A.S;
             ui_rect(nx + 6 * A.S, ty + A.fm.ascent - A.fm.px / 4, A.fm.px / 3, A.fm.px / 3, 230, 166, 92);
         }
         /* close glyph */
-        ui_text(x + tw - 22 * A.S, ty, "x", 130, 138, 160);
+        ui_text(x + tw - 22 * A.S, ty, "x", th->dim[0], th->dim[1], th->dim[2]);
         x += tw + 2 * A.S;
+        (void)tc;
     }
     int px = x + 8 * A.S;
     int py = (A.tabbar_h - A.line_h) / 2;
-    ui_text(px, py, "+", 170, 178, 196);
+    ui_text(px, py, "+", th->muted[0], th->muted[1], th->muted[2]);
+    if (A.tab_drag >= 0 && A.tab_drag_moved) {
+        int to = 0;
+        for (int i = 0; i < A.ntab; i++) {
+            if (A.tab_drag_cur >= A.tab_x[i] + A.tab_w[i] / 2) to = i + 1;
+        }
+        if (to > A.ntab) to = A.ntab;
+        int mx = to < A.ntab ? A.tab_x[to] - A.S : A.tab_x[A.ntab - 1] + A.tab_w[A.ntab - 1] + A.S;
+        ui_rect(mx, 2 * A.S, 2 * A.S, A.tabbar_h - 4 * A.S, th->accent[0], th->accent[1], th->accent[2]);
+    }
 }
 
 static void ui_draw_sidebar(void) {
     if (!A.sidebar_on) return;
-    ui_rect(0, A.tabbar_h, A.sidebar_w, A.H - A.tabbar_h - A.status_h, 24, 26, 33);
-    ui_rect(A.sidebar_w - 1, A.tabbar_h, 1, A.H - A.tabbar_h - A.status_h, 14, 16, 21);
+    const SmooTheme *th = g_th;
+    ui_rect(0, A.tabbar_h, A.sidebar_w, A.H - A.tabbar_h - A.status_h, th->panel[0], th->panel[1], th->panel[2]);
+    ui_rect(A.sidebar_w - 1, A.tabbar_h, 1, A.H - A.tabbar_h - A.status_h, th->border[0], th->border[1], th->border[2]);
     int hy = A.tabbar_h + 4 * A.S;
     if (A.workspace[0] != '\0') {
-        ui_text(12 * A.S, hy, "EXPLORER", 110, 118, 138);
-        ui_text(12 * A.S, hy + 20 * A.S, smoo_basename_ptr(A.workspace), 190, 198, 214);
+        ui_text(12 * A.S, hy, "EXPLORER", th->dim[0], th->dim[1], th->dim[2]);
+        ui_text(12 * A.S, hy + 20 * A.S, smoo_basename_ptr(A.workspace), th->text[0], th->text[1], th->text[2]);
     } else {
-        ui_text(12 * A.S, hy, "NO FOLDER OPEN", 110, 118, 138);
-        ui_text(12 * A.S, hy + 20 * A.S, "Cmd+Shift+O opens a folder", 140, 148, 166);
-        if (A.nrecent > 0) ui_text(12 * A.S, hy + 48 * A.S, "RECENT", 110, 118, 138);
+        ui_text(12 * A.S, hy, "NO FOLDER OPEN", th->dim[0], th->dim[1], th->dim[2]);
+        ui_text(12 * A.S, hy + 20 * A.S, "Cmd+Shift+O opens a folder", th->muted[0], th->muted[1], th->muted[2]);
+        if (A.nrecent > 0) ui_text(12 * A.S, hy + 48 * A.S, "RECENT", th->dim[0], th->dim[1], th->dim[2]);
     }
     int row_h = 24 * A.S;
     int y0 = A.tabbar_h + 56 * A.S;
@@ -1938,21 +2518,23 @@ static void ui_draw_sidebar(void) {
         TreeRow *r = &A.tree[i];
         int indent = 10 * A.S + r->depth * 14 * A.S;
         int is_cur = t != NULL && t->path[0] != '\0' && strcmp(r->path, t->path) == 0;
-        if (is_cur) ui_rect(0, y, A.sidebar_w - 1, row_h, 44, 55, 79);
+        if (is_cur) ui_rect(0, y, A.sidebar_w - 1, row_h, th->sidebar_sel[0], th->sidebar_sel[1], th->sidebar_sel[2]);
         if (r->is_dir) {
-            ui_text(indent, y + (row_h - A.line_h) / 2, r->expanded ? "v" : ">", 120, 150, 200);
-            ui_text(indent + 14 * A.S, y + (row_h - A.line_h) / 2, r->name, 176, 190, 212);
+            ui_text(indent, y + (row_h - A.line_h) / 2, r->expanded ? "v" : ">", th->accent[0], th->accent[1], th->accent[2]);
+            ui_text(indent + 14 * A.S, y + (row_h - A.line_h) / 2, r->name, th->text[0], th->text[1], th->text[2]);
         } else {
-            ui_text(indent, y + (row_h - A.line_h) / 2, r->is_recent ? "*" : "-", 110, 130, 160);
-            ui_text(indent + 14 * A.S, y + (row_h - A.line_h) / 2, r->name, is_cur ? 232 : 188, is_cur ? 238 : 196, is_cur ? 250 : 212);
+            ui_text(indent, y + (row_h - A.line_h) / 2, r->is_recent ? "*" : "-", th->dim[0], th->dim[1], th->dim[2]);
+            const int *c = is_cur ? th->text : th->muted;
+            ui_text(indent + 14 * A.S, y + (row_h - A.line_h) / 2, r->name, c[0], c[1], c[2]);
         }
     }
 }
 
 static void ui_draw_status(void) {
+    const SmooTheme *th = g_th;
     int y = A.H - A.status_h;
-    ui_rect(0, y, A.W, A.status_h, 22, 24, 31);
-    ui_rect(0, y, A.W, 1, 40, 44, 58);
+    ui_rect(0, y, A.W, A.status_h, th->panel_alt[0], th->panel_alt[1], th->panel_alt[2]);
+    ui_rect(0, y, A.W, 1, th->border[0], th->border[1], th->border[2]);
     SmooTab *t = ui_tab();
     int ty = y + (A.status_h - A.line_h) / 2 + A.S;
     if (t == NULL) return;
@@ -1960,40 +2542,37 @@ static void ui_draw_status(void) {
     uint32_t line = smoo_line_of(t->doc, t->cursor);
     uint32_t ls = smoo_line_start(t->doc, line);
     uint32_t col = t->cursor >= ls ? t->cursor - ls : 0;
-    snprintf(left, sizeof left, "%s%s  Ln %u, Col %u", ui_tab_name(t), ui_tab_dirty(t) ? " *" : "", line + 1, col + 1);
-    ui_text(12 * A.S, ty, left, 206, 214, 230);
+    snprintf(left, sizeof left, "%s%s%s  Ln %u, Col %u", ui_tab_name(t), ui_tab_dirty(t) ? " *" : "",
+             t->read_only ? "  RO" : "", line + 1, col + 1);
+    ui_text(12 * A.S, ty, left, th->text[0], th->text[1], th->text[2]);
     char right[512];
-    if (t->stats_version != t->doc->version) {
-        smoo_doc_stats(t->doc, &t->stats_lines, &t->stats_words, &t->stats_chars);
-        t->stats_version = t->doc->version;
-    }
-    int lines = t->stats_lines;
-    int words = t->stats_words;
-    int chars = t->stats_chars;
-    snprintf(right, sizeof right, "%d lines  %d words  %d chars  UTF-8  %s  %s  Ln %u/%u  Wrap %s  %dpt",
+    int lines = 0, words = 0, chars = 0;
+    smoo_doc_stats(t->doc, &lines, &words, &chars);
+    snprintf(right, sizeof right, "%d lines  %d words  %d chars  UTF-8  %s  %s  Ln %u/%u  Wrap %s  %dpt  %s",
              lines, words, chars, t->doc->eol == SMOO_EOL_CRLF ? "CRLF" : "LF", smoo_lang_name((SmooLang)t->lang),
-             line + 1, smoo_line_count(t->doc), A.wrap_on ? "on" : "off", A.font_pt);
+             line + 1, smoo_line_count(t->doc), A.wrap_on ? "on" : "off", A.font_pt, g_th->name);
     int rw = ui_text_w(right);
-    ui_text(A.W - rw - 12 * A.S, ty, right, 150, 158, 176);
+    ui_text(A.W - rw - 12 * A.S, ty, right, th->muted[0], th->muted[1], th->muted[2]);
     if (A.status_msg[0] != '\0' && ui_now() < A.status_until) {
         int mw = ui_text_w(A.status_msg) + 24 * A.S;
         int mx = (A.W - mw) / 2;
-        ui_rect(mx, y + 2 * A.S, mw, A.status_h - 4 * A.S, 38, 66, 58);
-        ui_frame(mx, y + 2 * A.S, mw, A.status_h - 4 * A.S, 62, 132, 102);
-        ui_text(mx + 12 * A.S, ty, A.status_msg, 180, 232, 196);
+        ui_rect(mx, y + 2 * A.S, mw, A.status_h - 4 * A.S, th->toast_bg[0], th->toast_bg[1], th->toast_bg[2]);
+        ui_frame(mx, y + 2 * A.S, mw, A.status_h - 4 * A.S, th->toast_border[0], th->toast_border[1], th->toast_border[2]);
+        ui_text(mx + 12 * A.S, ty, A.status_msg, th->toast_text[0], th->toast_text[1], th->toast_text[2]);
     }
 }
 
 static void ui_draw_editor(void) {
     SmooTab *t = ui_tab();
+    const SmooTheme *th = g_th;
     int ex = A.sidebar_on ? A.sidebar_w : 0;
-    ui_rect(ex, A.tabbar_h, A.W - ex, A.H - A.tabbar_h - A.status_h, 30, 32, 40);
+    ui_rect(ex, A.tabbar_h, A.W - ex, A.H - A.tabbar_h - A.status_h, th->editor_bg[0], th->editor_bg[1], th->editor_bg[2]);
     if (t == NULL) {
-        ui_text(ex + 40 * A.S, A.tabbar_h + 60 * A.S, "No file open — Cmd+N new file, Cmd+O open, Cmd+Shift+P command palette", 130, 138, 156);
+        ui_text(ex + 40 * A.S, A.tabbar_h + 60 * A.S, "No file open — Cmd+N new file, Cmd+O open, Cmd+Shift+P command palette", th->muted[0], th->muted[1], th->muted[2]);
         return;
     }
     /* gutter background */
-    ui_rect(ex, A.tabbar_h + A.findbar_h, A.gutter_w, A.H - A.tabbar_h - A.findbar_h - A.status_h, 25, 27, 34);
+    ui_rect(ex, A.tabbar_h + A.findbar_h, A.gutter_w, A.H - A.tabbar_h - A.findbar_h - A.status_h, th->gutter[0], th->gutter[1], th->gutter[2]);
 
     uint32_t cur_line = smoo_line_of(t->doc, t->cursor);
     uint32_t cur_ls = smoo_line_start(t->doc, cur_line);
@@ -2011,16 +2590,17 @@ static void ui_draw_editor(void) {
         int y = A.ed_y + i * A.line_h;
         if (y + A.line_h > A.H - A.status_h) break;
         int is_cur_line = (r->line == cur_line);
-        if (is_cur_line) ui_rect(ex, y, A.W - ex, A.line_h, 38, 41, 52);
+        if (is_cur_line) ui_rect(ex, y, A.W - ex, A.line_h, th->cur_line[0], th->cur_line[1], th->cur_line[2]);
         /* line number on the first row of a line */
         if (r->off0 == 0) {
             char num[16];
             snprintf(num, sizeof num, "%u", r->line + 1);
             int nw = ui_text_w(num);
-            ui_text(ex + A.gutter_w - nw - 8 * A.S, y, num, is_cur_line ? 196 : 84, is_cur_line ? 204 : 92, is_cur_line ? 222 : 112);
+            const int *gc = is_cur_line ? th->text : th->dim;
+            ui_text(ex + A.gutter_w - nw - 8 * A.S, y, num, gc[0], gc[1], gc[2]);
         }
         /* current line indicator in the gutter */
-        if (is_cur_line) ui_rect(ex + A.gutter_w - 2 * A.S, y, 2 * A.S, A.line_h, 97, 175, 239);
+        if (is_cur_line) ui_rect(ex + A.gutter_w - 2 * A.S, y, 2 * A.S, A.line_h, th->accent[0], th->accent[1], th->accent[2]);
 
         /* highlight styles for this row */
         uint32_t lstart = r->ls + r->off0;
@@ -2044,7 +2624,7 @@ static void ui_draw_editor(void) {
                 selc1 = ui_disp_col(g_line, full_len, b2 - r->ls) - ui_disp_col(g_line, full_len, r->off0);
                 if (selc0 < 0) selc0 = 0;
                 if (selc1 > r->cols) selc1 = r->cols;
-                if (selc1 > selc0) ui_rect(A.ed_x + selc0 * A.cell_w, y, (selc1 - selc0) * A.cell_w, A.line_h, 58, 82, 130);
+                if (selc1 > selc0) ui_rect(A.ed_x + selc0 * A.cell_w, y, (selc1 - selc0) * A.cell_w, A.line_h, th->sel[0], th->sel[1], th->sel[2]);
             }
         }
         /* cursor position inside this row */
@@ -2057,13 +2637,13 @@ static void ui_draw_editor(void) {
             }
         }
 
-        /* text: draw char by char, grouping runs of the same style */
+        /* text: draw char by char, grouped by syntax style */
         int px = A.ed_x;
         int ty = y + (A.line_h - A.fm.line_h) / 2;
         int col = 0;
         if (A.atlas == NULL) {
             /* non-macOS fallback: SDL's built-in font, one colour per row */
-            SDL_SetRenderDrawColor(A.renderer, (Uint8)SMOO_STCOL[0][0], (Uint8)SMOO_STCOL[0][1], (Uint8)SMOO_STCOL[0][2], 255);
+            SDL_SetRenderDrawColor(A.renderer, (Uint8)th->syn[0][0], (Uint8)th->syn[0][1], (Uint8)th->syn[0][2], 255);
             SDL_RenderDebugText(A.renderer, (float)px, (float)ty, r->text);
         }
         const char *txt = r->text;
@@ -2072,7 +2652,7 @@ static void ui_draw_editor(void) {
             unsigned char ch = (unsigned char)txt[k];
             int stl = (int)(g_styles[r->off0 + k] & 7);
             if (ch == '\t') {
-                col += 4;
+                col += A.tab_width;
                 continue;
             }
             if (ch >= 32 && ch <= 126) {
@@ -2081,7 +2661,7 @@ static void ui_draw_editor(void) {
                     int bold = (stl == SMOO_ST_HEADING && A.atlas_b != NULL);
                     SDL_Texture *tex = bold ? A.atlas_b : A.atlas;
                     const SmooFontMetrics *fm = bold ? &A.fmb : &A.fm;
-                    SDL_SetTextureColorMod(tex, (Uint8)SMOO_STCOL[stl][0], (Uint8)SMOO_STCOL[stl][1], (Uint8)SMOO_STCOL[stl][2]);
+                    SDL_SetTextureColorMod(tex, (Uint8)th->syn[stl][0], (Uint8)th->syn[stl][1], (Uint8)th->syn[stl][2]);
                     SDL_FRect src;
                     src.x = (float)fm->gx[gi];
                     src.y = (float)fm->gy[gi];
@@ -2098,7 +2678,6 @@ static void ui_draw_editor(void) {
             col++;
             if (col > A.wrap_cols) break;
         }
-        (void)px;
     }
     /* caret (blinking) */
     if (cur_row >= 0) {
@@ -2109,18 +2688,19 @@ static void ui_draw_editor(void) {
         if (blink || idle < 400) {
             int cy = A.ed_y + cur_row * A.line_h;
             int cx = A.ed_x + cur_col * A.cell_w;
-            ui_rect(cx - A.S, cy + 1 * A.S, 2 * A.S, A.line_h - 2 * A.S, 226, 232, 245);
+            ui_rect(cx - A.S, cy + 1 * A.S, 2 * A.S, A.line_h - 2 * A.S, th->cursor[0], th->cursor[1], th->cursor[2]);
         }
     }
 }
 
 static void ui_draw_findbar(void) {
     if (!A.find_open) return;
+    const SmooTheme *th = g_th;
     int ex = A.sidebar_on ? A.sidebar_w : 0;
     int y = A.tabbar_h;
     int h = A.findbar_h;
-    ui_rect(ex, y, A.W - ex, h, 36, 39, 50);
-    ui_rect(ex, y + h - 1, A.W - ex, 1, 52, 56, 74);
+    ui_rect(ex, y, A.W - ex, h, th->panel_alt[0], th->panel_alt[1], th->panel_alt[2]);
+    ui_rect(ex, y + h - 1, A.W - ex, 1, th->border[0], th->border[1], th->border[2]);
     int ih = 28 * A.S;
     int r1 = y + 6 * A.S;
     int r2 = y + 44 * A.S;
@@ -2128,117 +2708,189 @@ static void ui_draw_findbar(void) {
     int fw = 260 * A.S;
     if (fw > (A.W - ex) / 3) fw = (A.W - ex) / 3;
 
-    /* row 1: query field, count, case toggle, prev/next */
+    /* row 1: query field, count, case toggle, regex toggle, prev/next */
     int focus = A.find_focus == 0;
-    ui_rect(fx, r1, fw, ih, 22, 24, 30);
-    ui_frame(fx, r1, fw, ih, focus ? 97 : 58, focus ? 175 : 64, focus ? 239 : 84);
-    ui_text(fx + 8 * A.S, r1 + (ih - A.line_h) / 2 + A.S, A.find_q, 226, 232, 246);
+    ui_rect(fx, r1, fw, ih, th->input_bg[0], th->input_bg[1], th->input_bg[2]);
+    ui_frame(fx, r1, fw, ih, focus ? th->accent[0] : th->border[0], focus ? th->accent[1] : th->border[1], focus ? th->accent[2] : th->border[2]);
+    ui_text(fx + 8 * A.S, r1 + (ih - A.line_h) / 2 + A.S, A.find_q, th->text[0], th->text[1], th->text[2]);
     if (focus) {
         int cx = fx + 8 * A.S + ui_text_w(A.find_q);
-        ui_rect(cx, r1 + 4 * A.S, 2 * A.S, ih - 8 * A.S, 226, 232, 245);
+        ui_rect(cx, r1 + 4 * A.S, 2 * A.S, ih - 8 * A.S, th->cursor[0], th->cursor[1], th->cursor[2]);
     }
     char cnt[64];
     if (A.find_q[0] == '\0') cnt[0] = '\0';
+    else if (A.find_err) snprintf(cnt, sizeof cnt, "bad regex");
     else if (A.find_total == 0) snprintf(cnt, sizeof cnt, "no results");
     else snprintf(cnt, sizeof cnt, "%d of %d", A.find_index, A.find_total);
     int cx0 = fx + fw + 10 * A.S;
-    ui_text(cx0, r1 + (ih - A.line_h) / 2 + A.S, cnt, A.find_total == 0 ? 226 : 150, A.find_total == 0 ? 130 : 158, A.find_total == 0 ? 120 : 176);
+    int bad = A.find_err || (A.find_total == 0 && A.find_q[0] != '\0');
+    const int *cntc = bad ? th->button_danger : th->muted;
+    if (bad) ui_text(cx0, r1 + (ih - A.line_h) / 2 + A.S, cnt, 226, 130, 120);
+    else ui_text(cx0, r1 + (ih - A.line_h) / 2 + A.S, cnt, cntc[0], cntc[1], cntc[2]);
     int cw = ui_text_w(cnt) + 10 * A.S;
     int bx = cx0 + cw;
     A.fb_case_x = bx;
     A.fb_case_w = 36 * A.S;
-    ui_rect(bx, r1, A.fb_case_w, ih, A.find_ic ? 58 : 46, A.find_ic ? 82 : 50, A.find_ic ? 130 : 68);
-    ui_text(bx + 7 * A.S, r1 + (ih - A.line_h) / 2 + A.S, "Aa", 226, 232, 245);
+    const int *on = th->button_primary;
+    const int *offc = th->button;
+    const int *cb = A.find_ic ? on : offc;
+    ui_rect(bx, r1, A.fb_case_w, ih, cb[0], cb[1], cb[2]);
+    ui_text(bx + 7 * A.S, r1 + (ih - A.line_h) / 2 + A.S, "Aa", th->text[0], th->text[1], th->text[2]);
+    A.fb_re_x = bx + A.fb_case_w + 4 * A.S;
+    A.fb_re_w = 36 * A.S;
+    const int *rb = A.find_regex ? on : offc;
+    ui_rect(A.fb_re_x, r1, A.fb_re_w, ih, rb[0], rb[1], rb[2]);
+    ui_text(A.fb_re_x + 6 * A.S, r1 + (ih - A.line_h) / 2 + A.S, ".*", th->text[0], th->text[1], th->text[2]);
     A.fb_btn_w = 30 * A.S;
-    A.fb_prev_x = bx + A.fb_case_w + 6 * A.S;
-    ui_rect(A.fb_prev_x, r1, A.fb_btn_w, ih, 46, 50, 66);
-    ui_text(A.fb_prev_x + 10 * A.S, r1 + (ih - A.line_h) / 2 + A.S, "<", 226, 232, 245);
+    A.fb_prev_x = A.fb_re_x + A.fb_re_w + 6 * A.S;
+    ui_rect(A.fb_prev_x, r1, A.fb_btn_w, ih, th->button[0], th->button[1], th->button[2]);
+    ui_text(A.fb_prev_x + 10 * A.S, r1 + (ih - A.line_h) / 2 + A.S, "<", th->text[0], th->text[1], th->text[2]);
     A.fb_next_x = A.fb_prev_x + A.fb_btn_w + 4 * A.S;
-    ui_rect(A.fb_next_x, r1, A.fb_btn_w, ih, 46, 50, 66);
-    ui_text(A.fb_next_x + 10 * A.S, r1 + (ih - A.line_h) / 2 + A.S, ">", 226, 232, 245);
+    ui_rect(A.fb_next_x, r1, A.fb_btn_w, ih, th->button[0], th->button[1], th->button[2]);
+    ui_text(A.fb_next_x + 10 * A.S, r1 + (ih - A.line_h) / 2 + A.S, ">", th->text[0], th->text[1], th->text[2]);
 
     /* close button on the right of row 1 */
     A.fb_close_x = A.W - 42 * A.S;
-    ui_rect(A.fb_close_x, r1, 28 * A.S, ih, 46, 50, 66);
-    ui_text(A.fb_close_x + 9 * A.S, r1 + (ih - A.line_h) / 2 + A.S, "x", 226, 232, 245);
+    ui_rect(A.fb_close_x, r1, 28 * A.S, ih, th->button[0], th->button[1], th->button[2]);
+    ui_text(A.fb_close_x + 9 * A.S, r1 + (ih - A.line_h) / 2 + A.S, "x", th->text[0], th->text[1], th->text[2]);
 
     /* row 2: replacement field + Replace / All */
     if (A.find_replace) {
-        ui_text(fx, r2 + (ih - A.line_h) / 2 + A.S, "Replace", 150, 158, 176);
+        ui_text(fx, r2 + (ih - A.line_h) / 2 + A.S, "Replace", th->muted[0], th->muted[1], th->muted[2]);
         int rfx = fx + ui_text_w("Replace") + 10 * A.S;
         int rfw = fw - (rfx - fx);
         if (rfw < 60 * A.S) rfw = 60 * A.S;
         focus = A.find_focus == 1;
-        ui_rect(rfx, r2, rfw, ih, 22, 24, 30);
-        ui_frame(rfx, r2, rfw, ih, focus ? 97 : 58, focus ? 175 : 64, focus ? 239 : 84);
-        ui_text(rfx + 8 * A.S, r2 + (ih - A.line_h) / 2 + A.S, A.find_r, 226, 232, 246);
+        ui_rect(rfx, r2, rfw, ih, th->input_bg[0], th->input_bg[1], th->input_bg[2]);
+        ui_frame(rfx, r2, rfw, ih, focus ? th->accent[0] : th->border[0], focus ? th->accent[1] : th->border[1], focus ? th->accent[2] : th->border[2]);
+        ui_text(rfx + 8 * A.S, r2 + (ih - A.line_h) / 2 + A.S, A.find_r, th->text[0], th->text[1], th->text[2]);
         if (focus) {
             int cx = rfx + 8 * A.S + ui_text_w(A.find_r);
-            ui_rect(cx, r2 + 4 * A.S, 2 * A.S, ih - 8 * A.S, 226, 232, 245);
+            ui_rect(cx, r2 + 4 * A.S, 2 * A.S, ih - 8 * A.S, th->cursor[0], th->cursor[1], th->cursor[2]);
         }
         int bx2 = rfx + rfw + 10 * A.S;
         A.fb_rep_x = bx2;
         A.fb_rep_w = ui_text_w("Replace") + 20 * A.S;
-        ui_rect(A.fb_rep_x, r2, A.fb_rep_w, ih, 52, 76, 116);
-        ui_text(A.fb_rep_x + 10 * A.S, r2 + (ih - A.line_h) / 2 + A.S, "Replace", 232, 236, 248);
+        ui_rect(A.fb_rep_x, r2, A.fb_rep_w, ih, th->button_primary[0], th->button_primary[1], th->button_primary[2]);
+        ui_text(A.fb_rep_x + 10 * A.S, r2 + (ih - A.line_h) / 2 + A.S, "Replace", th->text[0], th->text[1], th->text[2]);
         A.fb_all_x = A.fb_rep_x + A.fb_rep_w + 8 * A.S;
         A.fb_all_w = ui_text_w("All") + 20 * A.S;
-        ui_rect(A.fb_all_x, r2, A.fb_all_w, ih, 52, 76, 116);
-        ui_text(A.fb_all_x + 10 * A.S, r2 + (ih - A.line_h) / 2 + A.S, "All", 232, 236, 248);
+        ui_rect(A.fb_all_x, r2, A.fb_all_w, ih, th->button_primary[0], th->button_primary[1], th->button_primary[2]);
+        ui_text(A.fb_all_x + 10 * A.S, r2 + (ih - A.line_h) / 2 + A.S, "All", th->text[0], th->text[1], th->text[2]);
     }
 }
 
 static void ui_draw_palette(void) {
     if (!A.pal_open) return;
+    const SmooTheme *th = g_th;
     int bw = 600 * A.S;
     if (bw > A.W - 40 * A.S) bw = A.W - 40 * A.S;
     int bx = (A.W - bw) / 2;
     int by = 90 * A.S;
-    int rows = A.pal_count > 12 ? 12 : A.pal_count;
+    int visible = 12;
+    int rows = A.pal_count > visible ? visible : A.pal_count;
     int bh = (84 + rows * 26 + 12) * A.S;
-    ui_frame(bx - 1, by - 1, bw + 2, bh + 2, 52, 56, 74);
-    ui_rect(bx, by, bw, bh, 36, 39, 50);
-    ui_rect(bx + 12 * A.S, by + 10 * A.S, bw - 24 * A.S, 30 * A.S, 22, 24, 30);
-    ui_text(bx + 20 * A.S, by + 16 * A.S, A.pal_q[0] != '\0' ? A.pal_q : "Type a command...", A.pal_q[0] != '\0' ? 226 : 120, A.pal_q[0] != '\0' ? 232 : 128, A.pal_q[0] != '\0' ? 245 : 146);
+    ui_frame(bx - 1, by - 1, bw + 2, bh + 2, th->border[0], th->border[1], th->border[2]);
+    ui_rect(bx, by, bw, bh, th->panel_alt[0], th->panel_alt[1], th->panel_alt[2]);
+    ui_rect(bx + 12 * A.S, by + 10 * A.S, bw - 24 * A.S, 30 * A.S, th->input_bg[0], th->input_bg[1], th->input_bg[2]);
+    ui_frame(bx + 12 * A.S, by + 10 * A.S, bw - 24 * A.S, 30 * A.S, th->border[0], th->border[1], th->border[2]);
+    ui_text(bx + 20 * A.S, by + 16 * A.S, A.pal_q[0] != '\0' ? A.pal_q : "Type a command...",
+            A.pal_q[0] != '\0' ? th->text[0] : th->dim[0], A.pal_q[0] != '\0' ? th->text[1] : th->dim[1], A.pal_q[0] != '\0' ? th->text[2] : th->dim[2]);
     for (int i = 0; i < rows; i++) {
+        int idx = A.pal_off + i;
+        if (idx >= A.pal_count) break;
         int y = by + 48 * A.S + i * 26 * A.S;
-        if (i == A.pal_sel) ui_rect(bx + 8 * A.S, y, bw - 16 * A.S, 26 * A.S, 58, 82, 130);
-        const PalEntry *pe = &SMOO_PALETTE[A.pal_cmd[i]];
-        ui_text(bx + 20 * A.S, y + (26 * A.S - A.line_h) / 2, pe->label, 224, 230, 244);
-        int kw = ui_text_w(pe->keys);
-        ui_text(bx + bw - kw - 20 * A.S, y + (26 * A.S - A.line_h) / 2, pe->keys, 150, 158, 176);
+        if (idx == A.pal_sel) ui_rect(bx + 8 * A.S, y, bw - 16 * A.S, 26 * A.S, th->sel[0], th->sel[1], th->sel[2]);
+        const PalEntry *pe = &SMOO_PALETTE[A.pal_cmd[idx]];
+        ui_text(bx + 20 * A.S, y + (26 * A.S - A.line_h) / 2, pe->label, th->text[0], th->text[1], th->text[2]);
+        if (pe->keys[0] != '\0') {
+            int kw = ui_text_w(pe->keys);
+            ui_text(bx + bw - kw - 20 * A.S, y + (26 * A.S - A.line_h) / 2, pe->keys, th->muted[0], th->muted[1], th->muted[2]);
+        }
     }
+    if (A.pal_count == 0) ui_text(bx + 20 * A.S, by + 56 * A.S, "No matching commands", th->muted[0], th->muted[1], th->muted[2]);
+    if (A.pal_count > visible) {
+        char sc[32];
+        snprintf(sc, sizeof sc, "%d/%d", A.pal_sel + 1, A.pal_count);
+        int sw = ui_text_w(sc);
+        ui_text(bx + bw - sw - 16 * A.S, by + 16 * A.S, sc, th->dim[0], th->dim[1], th->dim[2]);
+    }
+}
+
+static void ui_draw_prefs(int bx, int by, int bw) {
+    const SmooTheme *th = g_th;
+    int bh = 300 * A.S;
+    A.pref_bx = bx;
+    A.pref_by = by;
+    A.pref_bw = bw;
+    A.pref_rh = 34 * A.S;
+    A.pref_x0 = bx + bw - 150 * A.S;
+    A.pref_xw = 90 * A.S;
+    ui_rect(0, 0, A.W, A.H, th->bg[0], th->bg[1], th->bg[2]);
+    ui_frame(bx - 1, by - 1, bw + 2, bh + 2, th->border[0], th->border[1], th->border[2]);
+    ui_rect(bx, by, bw, bh, th->panel_alt[0], th->panel_alt[1], th->panel_alt[2]);
+    ui_text_b(bx + 20 * A.S, by + 16 * A.S, "Preferences", th->text[0], th->text[1], th->text[2]);
+    static const char *labels[6] = { "Theme", "Font size", "Tab width", "Word wrap", "Sidebar", "Restore session" };
+    char vals[6][32];
+    snprintf(vals[0], sizeof vals[0], "%s", g_th->name);
+    snprintf(vals[1], sizeof vals[1], "%d pt", A.font_pt);
+    snprintf(vals[2], sizeof vals[2], "%d", A.tab_width);
+    snprintf(vals[3], sizeof vals[3], "%s", A.wrap_on ? "on" : "off");
+    snprintf(vals[4], sizeof vals[4], "%s", A.sidebar_on ? "on" : "off");
+    snprintf(vals[5], sizeof vals[5], "%s", A.restore_session ? "on" : "off");
+    int y0 = by + 58 * A.S;
+    for (int i = 0; i < 6; i++) {
+        int y = y0 + i * A.pref_rh;
+        if (i == A.pref_sel) {
+            ui_rect(bx + 10 * A.S, y, bw - 20 * A.S, A.pref_rh - 2 * A.S, th->sel[0], th->sel[1], th->sel[2]);
+        }
+        int ty = y + (A.pref_rh - A.line_h) / 2;
+        ui_text(bx + 24 * A.S, ty, labels[i], th->text[0], th->text[1], th->text[2]);
+        int vx = A.pref_x0;
+        ui_text(vx - 30 * A.S, ty, "<", th->muted[0], th->muted[1], th->muted[2]);
+        int vw = ui_text_w(vals[i]);
+        ui_text(vx + (A.pref_xw - vw) / 2, ty, vals[i], th->accent[0], th->accent[1], th->accent[2]);
+        ui_text(vx + A.pref_xw + 12 * A.S, ty, ">", th->muted[0], th->muted[1], th->muted[2]);
+    }
+    ui_text(bx + 24 * A.S, by + bh - 30 * A.S, "Up/Down select   Left/Right change   Esc close", th->muted[0], th->muted[1], th->muted[2]);
 }
 
 static void ui_draw_dialog(void) {
     if (A.dlg_kind == DLG_NONE) return;
+    const SmooTheme *th = g_th;
     int bw = 560 * A.S;
     if (bw > A.W - 40 * A.S) bw = A.W - 40 * A.S;
     int bx = (A.W - bw) / 2;
+    if (A.dlg_kind == DLG_PREFS) {
+        int bh = 300 * A.S;
+        int by = A.H / 2 - bh / 2;
+        ui_draw_prefs(bx, by, bw);
+        return;
+    }
     int bh = 180 * A.S;
     int by = A.H / 2 - bh / 2;
-    ui_rect(0, 0, A.W, A.H, 16, 17, 22);
-    ui_frame(bx - 1, by - 1, bw + 2, bh + 2, 60, 70, 96);
-    ui_rect(bx, by, bw, bh, 38, 41, 54);
-    ui_text_b(bx + 20 * A.S, by + 16 * A.S, A.dlg_title, 230, 234, 246);
+    ui_rect(0, 0, A.W, A.H, th->bg[0], th->bg[1], th->bg[2]);
+    ui_frame(bx - 1, by - 1, bw + 2, bh + 2, th->border[0], th->border[1], th->border[2]);
+    ui_rect(bx, by, bw, bh, th->panel_alt[0], th->panel_alt[1], th->panel_alt[2]);
+    ui_text_b(bx + 20 * A.S, by + 16 * A.S, A.dlg_title, th->text[0], th->text[1], th->text[2]);
     if (A.dlg_kind == DLG_CONFIRM) {
-        ui_text(bx + 20 * A.S, by + 52 * A.S, A.dlg_msg, 200, 208, 224);
+        ui_text(bx + 20 * A.S, by + 52 * A.S, A.dlg_msg, th->text[0], th->text[1], th->text[2]);
         int bwn = 130 * A.S, bhn = 34 * A.S, gap = 12 * A.S;
         int bx0 = (A.W - (bwn * 3 + gap * 2)) / 2;
         int by0 = by + bh - bhn - 20 * A.S;
-        ui_rect(bx0, by0, bwn, bhn, 56, 130, 200);
+        ui_rect(bx0, by0, bwn, bhn, th->button_primary[0], th->button_primary[1], th->button_primary[2]);
         ui_text(bx0 + 28 * A.S, by0 + (bhn - A.line_h) / 2, "Save", 240, 244, 252);
-        ui_rect(bx0 + bwn + gap, by0, bwn, bhn, 120, 56, 56);
+        ui_rect(bx0 + bwn + gap, by0, bwn, bhn, th->button_danger[0], th->button_danger[1], th->button_danger[2]);
         ui_text(bx0 + bwn + gap + 24 * A.S, by0 + (bhn - A.line_h) / 2, "Discard", 240, 244, 252);
-        ui_rect(bx0 + 2 * (bwn + gap), by0, bwn, bhn, 60, 64, 82);
-        ui_text(bx0 + 2 * (bwn + gap) + 24 * A.S, by0 + (bhn - A.line_h) / 2, "Cancel", 240, 244, 252);
-        ui_text(bx0, by0 - 20 * A.S, "Enter save   D discard   Esc cancel", 140, 148, 166);
+        ui_rect(bx0 + 2 * (bwn + gap), by0, bwn, bhn, th->button[0], th->button[1], th->button[2]);
+        ui_text(bx0 + 2 * (bwn + gap) + 24 * A.S, by0 + (bhn - A.line_h) / 2, "Cancel", th->text[0], th->text[1], th->text[2]);
+        ui_text(bx0, by0 - 20 * A.S, "Enter save   D discard   Esc cancel", th->muted[0], th->muted[1], th->muted[2]);
     } else {
-        ui_text(bx + 20 * A.S, by + 56 * A.S, A.dlg_input, 226, 232, 246);
+        ui_text(bx + 20 * A.S, by + 56 * A.S, A.dlg_input, th->text[0], th->text[1], th->text[2]);
         int cx = bx + 20 * A.S + ui_text_w(A.dlg_input);
-        ui_rect(cx, by + 54 * A.S, 2 * A.S, A.line_h, 226, 232, 245);
-        ui_rect(bx + 20 * A.S, by + 56 * A.S + A.line_h + 2 * A.S, bw - 40 * A.S, 1, 80, 88, 110);
-        ui_text(bx + 20 * A.S, by + bh - 32 * A.S, "Enter confirm   Esc cancel", 140, 148, 166);
+        ui_rect(cx, by + 54 * A.S, 2 * A.S, A.line_h, th->cursor[0], th->cursor[1], th->cursor[2]);
+        ui_rect(bx + 20 * A.S, by + 56 * A.S + A.line_h + 2 * A.S, bw - 40 * A.S, 1, th->border[0], th->border[1], th->border[2]);
+        ui_text(bx + 20 * A.S, by + bh - 32 * A.S, "Enter confirm   Esc cancel", th->muted[0], th->muted[1], th->muted[2]);
     }
 }
 
@@ -2249,12 +2901,12 @@ static void ui_draw(void) {
     ui_rows_build();
     if (A.tree_dirty) ui_tree_build();
 
-    ui_rect(0, 0, A.W, A.H, 30, 32, 40);
+    ui_rect(0, 0, A.W, A.H, g_th->bg[0], g_th->bg[1], g_th->bg[2]);
     ui_draw_sidebar();
     ui_draw_editor();
     ui_draw_tabbar();
     /* a thin separator under the tab bar */
-    ui_rect(0, A.tabbar_h - 1, A.W, 1, 40, 44, 58);
+    ui_rect(0, A.tabbar_h - 1, A.W, 1, g_th->border[0], g_th->border[1], g_th->border[2]);
     ui_draw_findbar();
     ui_draw_status();
     ui_draw_palette();
@@ -2278,6 +2930,9 @@ static void ui_apply_events(void) {
     while (SDL_PollEvent(&ev)) {
         switch (ev.type) {
             case SDL_EVENT_QUIT:
+                ui_request_quit();
+                break;
+            case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
                 ui_request_quit();
                 break;
             case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
@@ -2313,8 +2968,25 @@ static void ui_apply_events(void) {
                 break;
             case SDL_EVENT_MOUSE_BUTTON_UP:
                 A.drag = 0;
+                if (A.tab_drag >= 0) {
+                    if (A.tab_drag_moved) {
+                        int to = 0;
+                        for (int i = 0; i < A.ntab; i++) {
+                            if (A.tab_drag_cur >= A.tab_x[i] + A.tab_w[i] / 2) to = i;
+                        }
+                        if (to > A.ntab - 1) to = A.ntab - 1;
+                        ui_tab_move(A.tab_drag, to);
+                    }
+                    A.tab_drag = -1;
+                    A.tab_drag_moved = 0;
+                }
                 break;
             case SDL_EVENT_MOUSE_MOTION:
+                if (A.tab_drag >= 0) {
+                    int mx = (int)(ev.motion.x * (float)A.S);
+                    A.tab_drag_cur = mx;
+                    if (mx - A.tab_drag_x > 6 * A.S || A.tab_drag_x - mx > 6 * A.S) A.tab_drag_moved = 1;
+                }
                 if (A.drag && A.dlg_kind == DLG_NONE && !A.pal_open && !A.find_open) {
                     SmooTab *t = ui_tab();
                     if (t != NULL) {
@@ -2364,14 +3036,83 @@ static bool smoo_event_filter(void *userdata, SDL_Event *ev) {
     return true;
 }
 
+static int ui_capture_png(const char *path) {
+    SDL_Surface *surf = SDL_RenderReadPixels(A.renderer, NULL);
+    if (surf == NULL) return 0;
+    int w = surf->w;
+    int h = surf->h;
+    CPLUS_NULLABLE unsigned char *rgba = (CPLUS_NULLABLE unsigned char *)malloc((size_t)w * (size_t)h * 4);
+    if (rgba == NULL) {
+        SDL_DestroySurface(surf);
+        return 0;
+    }
+    int ok = SDL_ConvertPixels(w, h, surf->format, surf->pixels, surf->pitch, SDL_PIXELFORMAT_RGBA32, rgba, w * 4) ? 1 : 0;
+    if (ok) ok = smoo_write_png(path, w, h, rgba);
+    free(rgba);
+    SDL_DestroySurface(surf);
+    return ok;
+}
+
+static void ui_setup_scene(void) {
+    const char *sc = A.shot_active ? g_shot_scene : "";
+    if (sc[0] == '\0') return;
+    if (strcmp(sc, "light") == 0) ui_set_theme(1);
+    else if (strcmp(sc, "contrast") == 0) ui_set_theme(2);
+    if (strcmp(sc, "find") == 0 || strcmp(sc, "replace") == 0) {
+        A.find_open = 1;
+        A.find_replace = strcmp(sc, "replace") == 0;
+        A.find_focus = 0;
+        A.find_have = 0;
+        A.find_regex = 0;
+        snprintf(A.find_q, sizeof A.find_q, "%s", "piece");
+        if (A.find_replace) snprintf(A.find_r, sizeof A.find_r, "%s", "chunk");
+        ui_find_refresh(0);
+    } else if (strcmp(sc, "regex") == 0) {
+        A.find_open = 1;
+        A.find_replace = 1;
+        A.find_focus = 0;
+        A.find_have = 0;
+        A.find_regex = 1;
+        snprintf(A.find_q, sizeof A.find_q, "%s", "[0-9]+");
+        snprintf(A.find_r, sizeof A.find_r, "%s", "#");
+        ui_find_refresh(0);
+    } else if (strcmp(sc, "palette") == 0) {
+        A.pal_open = 1;
+        snprintf(A.pal_q, sizeof A.pal_q, "%s", "line");
+        A.pal_sel = 0;
+        A.pal_off = 0;
+        ui_palette_refresh();
+    } else if (strcmp(sc, "palette-all") == 0) {
+        A.pal_open = 1;
+        A.pal_q[0] = '\0';
+        A.pal_sel = 0;
+        A.pal_off = 0;
+        ui_palette_refresh();
+    } else if (strcmp(sc, "prefs") == 0) {
+        A.dlg_kind = DLG_PREFS;
+        A.pref_sel = 0;
+    } else if (strcmp(sc, "confirm") == 0) {
+        SmooTab *t = ui_tab();
+        if (t != NULL) {
+            smoo_insert(t->doc, t->doc->total_len, " ", 1);
+            ui_hl_invalidate(t, 0);
+            if (A.ntab > 1) ui_request_close_tab(A.cur);
+            else ui_request_quit();
+        }
+    }
+}
+
 void smoo_run_gui(CPLUS_NULLABLE const char *path, CPLUS_NULLABLE const char *folder) {
     memset(&A, 0, sizeof A);
     A.font_pt = 15;
     A.wrap_on = 1;
     A.sidebar_on = 1;
+    A.tab_width = 4;
+    A.restore_session = 1;
     A.find_ic = 1;
     A.cur = -1;
     A.hover_row = -1;
+    A.tab_drag = -1;
     A.tree_dirty = 1;
 
     if (!SDL_Init(SDL_INIT_VIDEO)) {
@@ -2384,6 +3125,7 @@ void smoo_run_gui(CPLUS_NULLABLE const char *path, CPLUS_NULLABLE const char *fo
         SDL_Quit();
         return;
     }
+    if (g_shot_out[0] != '\0') SDL_SetHint(SDL_HINT_RENDER_DRIVER, "software");
     A.renderer = SDL_CreateRenderer(A.window, NULL);
     if (A.renderer == NULL) {
         fprintf(stderr, "smoo: renderer failed: %s\n", SDL_GetError());
@@ -2399,21 +3141,44 @@ void smoo_run_gui(CPLUS_NULLABLE const char *path, CPLUS_NULLABLE const char *fo
         if (A.S < 1) A.S = 1;
     }
     SDL_SetEventFilter(smoo_event_filter, NULL);
+    SmooSettings saved;
+    ui_load_settings(&saved);
     ui_font_load(A.font_pt);
     SDL_StartTextInput(A.window);
     ui_recent_refresh();
 
-    if (folder != NULL && folder[0] != '\0') ui_set_workspace(folder);
+    int had_cli = 0;
+    if (folder != NULL && folder[0] != '\0') {
+        ui_set_workspace(folder);
+        had_cli = 1;
+    }
     if (path != NULL && path[0] != '\0') {
         if (smoo_path_is_dir(path)) ui_set_workspace(path);
         else ui_open_path(path, 0);
+        had_cli = 1;
+    }
+    for (int k = 0; k < g_shot_nfiles; k++) {
+        if (g_shot_files[k][0] != '\0' && !smoo_path_is_dir(g_shot_files[k])) ui_open_path(g_shot_files[k], 0);
+    }
+    if (g_shot_out[0] != '\0') {
+        snprintf(A.shot_path, sizeof A.shot_path, "%s", g_shot_out);
+        A.shot_active = 1;
+    }
+    if (!had_cli && g_shot_out[0] == '\0' && A.restore_session) {
+        if (saved.workspace[0] != '\0' && smoo_path_is_dir(saved.workspace)) ui_set_workspace(saved.workspace);
+        for (int i = 0; i < saved.nsession; i++) {
+            if (saved.session[i][0] != '\0' && access(saved.session[i], R_OK) == 0) ui_open_path(saved.session[i], 1);
+        }
+        if (A.ntab > 0 && saved.active_tab >= 0 && saved.active_tab < A.ntab) A.cur = saved.active_tab;
     }
     if (A.ntab == 0) ui_new_tab();
+    ui_setup_scene();
     ui_layout();
     ui_rows_build();
     ui_scroll_to_cursor();
 
     int running = 1;
+    int shot_wait = A.shot_active ? 3 : -1;
     while (running) {
         ui_apply_events();
         /* typing bursts end after an idle gap */
@@ -2422,9 +3187,19 @@ void smoo_run_gui(CPLUS_NULLABLE const char *path, CPLUS_NULLABLE const char *fo
         ui_draw();
         ui_update_title();
         SDL_RenderPresent(A.renderer);
+        if (shot_wait > 0) {
+            shot_wait--;
+        } else if (shot_wait == 0) {
+            if (ui_capture_png(A.shot_path)) printf("SCREENSHOT %s %dx%d\n", A.shot_path, A.W, A.H);
+            else fprintf(stderr, "smoo: screenshot failed: %s\n", SDL_GetError());
+            fflush(stdout);
+            A.quit_after_save = 1;
+            shot_wait = -1;
+        }
         if (A.quit_after_save) running = 0;
         SDL_Delay(8);
     }
+    if (!A.shot_active) ui_save_settings();
     for (int i = 0; i < A.ntab; i++) ui_tab_free(&A.tabs[i]);
     ui_font_free();
     SDL_StopTextInput(A.window);
