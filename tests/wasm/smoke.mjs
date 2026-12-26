@@ -137,6 +137,7 @@ async function testFormula3D() {
   for (let i = 0; i < 40; i++) e.cp_frame(1 / 60, 0, 0); // title screen paints the hero car
   e.cp_frame(1 / 60, 0, ENTER);
   check('formula title -> garage', mode() === 1, `mode=${mode()}`);
+  for (let i = 0; i < 20; i++) e.cp_frame(1 / 60, 0, 0); // the garage accepts Enter at clock > 0.3s
   e.cp_frame(1 / 60, 0, ENTER);
   check('formula garage starts session', mode() === 2, `mode=${mode()}`);
   let frames = 0;
