@@ -1,0 +1,690 @@
+/* ctreesitter regex engine: a small Thompson NFA used by grammar token rules
+ * and by query #match? predicates.
+ *
+ * Supported syntax: literals, '.', character classes "[...]" and "[^...]",
+ * ranges a-z, escapes \d \w \s \D \W \S \n \r \t \\ \/ \xHH, grouping,
+ * alternation '|', and the quantifiers * + ?. Matching is anchored at a
+ * position and returns the longest end offset (greedy). */
+#ifndef CT_REGEX_HP
+#define CT_REGEX_HP
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+
+#define CT_RX_CLASS 256
+#define CT_RX_EPS 257
+#define CT_RX_ACCEPT 258
+#define CT_RX_BOL 259
+#define CT_RX_EOL 260
+#define CT_RX_MAX_STATES 8192
+
+static void *ct_realloc_or_die(void *ptr, size_t size) {
+    void *next = realloc(ptr, size);
+    if (next == (void *)0) {
+        fprintf(stderr, "ctreesitter: out of memory\n");
+        exit(70);
+    }
+    return next;
+}
+
+typedef struct CtRxState {
+    int c;
+    int out1;
+    int out2;
+    unsigned char cls[32];
+} CtRxState;
+
+typedef struct CtRegex {
+    CtRxState *states;
+    int n;
+    int cap;
+    int start;
+    int accept;
+    int error;
+    int compiled;
+    char err[160];
+} CtRegex;
+
+typedef struct CtRxScratch {
+    int *bufa;
+    int *bufb;
+    int *raw;
+    int *stack;
+    unsigned char *seen;
+    int cap;
+    int stamp;
+} CtRxScratch;
+
+typedef struct CtRxPatch {
+    int *v;
+    int n;
+    int cap;
+} CtRxPatch;
+
+typedef struct CtRxFrag {
+    int start;
+    CtRxPatch outs;
+} CtRxFrag;
+
+typedef struct CtRxBuild {
+    CtRegex *rx;
+    const char *p;
+    size_t len;
+    size_t i;
+    int err;
+    char msg[120];
+} CtRxBuild;
+
+static void ct_rx_init(CtRegex *rx) {
+    memset(rx, 0, sizeof(*rx));
+    rx->start = -1;
+    rx->accept = -1;
+}
+
+static void ct_rx_free(CtRegex *rx) {
+    free(rx->states);
+    ct_rx_init(rx);
+}
+
+static void ct_rx_scratch_init(CtRxScratch *sc) {
+    memset(sc, 0, sizeof(*sc));
+}
+
+static void ct_rx_scratch_free(CtRxScratch *sc) {
+    free(sc->bufa);
+    free(sc->bufb);
+    free(sc->raw);
+    free(sc->stack);
+    free(sc->seen);
+    memset(sc, 0, sizeof(*sc));
+}
+
+static void ct_rx_scratch_ensure(CtRxScratch *sc, int need) {
+    if (need < 16)
+        need = 16;
+    if (need <= sc->cap)
+        return;
+    int ncap = sc->cap == 0 ? 64 : sc->cap;
+    while (ncap < need)
+        ncap *= 2;
+    sc->bufa = (int *)ct_realloc_or_die(sc->bufa, (size_t)ncap * sizeof(int));
+    sc->bufb = (int *)ct_realloc_or_die(sc->bufb, (size_t)ncap * sizeof(int));
+    sc->raw = (int *)ct_realloc_or_die(sc->raw, (size_t)ncap * sizeof(int));
+    sc->stack = (int *)ct_realloc_or_die(sc->stack, (size_t)ncap * sizeof(int));
+    sc->seen = (unsigned char *)ct_realloc_or_die(sc->seen, (size_t)ncap * sizeof(unsigned char));
+    if (sc->bufa == (int *)0 || sc->bufb == (int *)0 || sc->raw == (int *)0 ||
+        sc->stack == (int *)0 || sc->seen == (unsigned char *)0) {
+        fprintf(stderr, "ctreesitter: out of memory\n");
+        exit(70);
+    }
+    memset(sc->seen, 0, (size_t)ncap);
+    sc->cap = ncap;
+    sc->stamp = 0;
+}
+
+/* ---------- compile ---------- */
+
+static void rx_bset(CtRxBuild *b, char *msg) {
+    if (!b->err) {
+        b->err = 1;
+        snprintf(b->msg, sizeof(b->msg), "%s", msg);
+    }
+}
+
+static int rx_newstate(CtRxBuild *b, int c) {
+    CtRegex *rx = b->rx;
+    if (rx->n >= CT_RX_MAX_STATES) {
+        rx_bset(b, "regex too large");
+        return -1;
+    }
+    if (rx->n + 1 > rx->cap) {
+        int ncap = rx->cap == 0 ? 32 : rx->cap * 2;
+        CtRxState *ns = (CtRxState *)ct_realloc_or_die(rx->states, (size_t)ncap * sizeof(CtRxState));
+        if (ns == (CtRxState *)0) {
+            fprintf(stderr, "ctreesitter: out of memory\n");
+            exit(70);
+        }
+        rx->states = ns;
+        rx->cap = ncap;
+    }
+    CtRxState *s = &rx->states[rx->n];
+    memset(s, 0, sizeof(*s));
+    s->c = c;
+    s->out1 = -1;
+    s->out2 = -1;
+    return rx->n++;
+}
+
+static void rx_patch_add(CtRxPatch *pl, int st, int which) {
+    if (pl->n + 1 > pl->cap) {
+        int ncap = pl->cap == 0 ? 8 : pl->cap * 2;
+        pl->v = (int *)ct_realloc_or_die(pl->v, (size_t)ncap * sizeof(int));
+        if (pl->v == (int *)0) {
+            fprintf(stderr, "ctreesitter: out of memory\n");
+            exit(70);
+        }
+        pl->cap = ncap;
+    }
+    pl->v[pl->n++] = st * 2 + which;
+}
+
+static void rx_patch_join(CtRxPatch *dst, CtRxPatch *src) {
+    int i;
+    for (i = 0; i < src->n; i++)
+        rx_patch_add(dst, src->v[i] / 2, src->v[i] & 1);
+    src->n = 0;
+}
+
+static void rx_patch_apply(CtRegex *rx, CtRxPatch *pl, int target) {
+    int i;
+    for (i = 0; i < pl->n; i++) {
+        int st = pl->v[i] / 2;
+        if ((pl->v[i] & 1) == 0)
+            rx->states[st].out1 = target;
+        else
+            rx->states[st].out2 = target;
+    }
+    pl->n = 0;
+}
+
+static void rx_patch_clear(CtRxPatch *pl) {
+    free(pl->v);
+    pl->v = (int *)0;
+    pl->n = 0;
+    pl->cap = 0;
+}
+
+static CtRxFrag rx_empty(CtRxBuild *b) {
+    CtRxFrag f;
+    f.start = rx_newstate(b, CT_RX_EPS);
+    f.outs.v = (int *)0;
+    f.outs.n = 0;
+    f.outs.cap = 0;
+    rx_patch_add(&f.outs, f.start, 0);
+    return f;
+}
+
+static CtRxFrag rx_atom(CtRxBuild *b);
+static CtRxFrag rx_quant(CtRxBuild *b);
+static CtRxFrag rx_concat(CtRxBuild *b);
+
+static CtRxFrag rx_alt(CtRxBuild *b) {
+    CtRxFrag acc = rx_concat(b);
+    while (b->i < b->len && b->p[b->i] == '|' && !b->err) {
+        b->i++;
+        CtRxFrag rhs = rx_concat(b);
+        if (b->err) {
+            rx_patch_clear(&rhs.outs);
+            break;
+        }
+        int split = rx_newstate(b, CT_RX_EPS);
+        if (split < 0) {
+            rx_patch_clear(&acc.outs);
+            rx_patch_clear(&rhs.outs);
+            break;
+        }
+        b->rx->states[split].out1 = acc.start;
+        b->rx->states[split].out2 = rhs.start;
+        acc.start = split;
+        rx_patch_join(&acc.outs, &rhs.outs);
+        rx_patch_clear(&rhs.outs);
+    }
+    return acc;
+}
+
+static int rx_hexval(char c) {
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if (c >= 'a' && c <= 'f')
+        return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F')
+        return c - 'A' + 10;
+    return -1;
+}
+
+static void rx_class_add(unsigned char cls[32], int c) {
+    if (c < 0 || c > 255)
+        return;
+    cls[c >> 3] |= (unsigned char)(1u << (c & 7));
+}
+
+static void rx_class_range(unsigned char cls[32], int lo, int hi) {
+    int c;
+    for (c = lo; c <= hi; c++)
+        rx_class_add(cls, c);
+}
+
+static void rx_class_shorthand(unsigned char cls[32], char kind) {
+    if (kind == 'd') {
+        rx_class_range(cls, '0', '9');
+    } else if (kind == 'w') {
+        rx_class_range(cls, 'a', 'z');
+        rx_class_range(cls, 'A', 'Z');
+        rx_class_range(cls, '0', '9');
+        rx_class_add(cls, '_');
+    } else if (kind == 's') {
+        rx_class_add(cls, ' ');
+        rx_class_add(cls, '\t');
+        rx_class_add(cls, '\n');
+        rx_class_add(cls, '\r');
+        rx_class_add(cls, '\f');
+        rx_class_add(cls, '\v');
+    }
+}
+
+static int rx_escape_char(CtRxBuild *b, char c) {
+    if (c == 'n')
+        return '\n';
+    if (c == 'r')
+        return '\r';
+    if (c == 't')
+        return '\t';
+    if (c == 'f')
+        return '\f';
+    if (c == 'v')
+        return '\v';
+    if (c == '0')
+        return 0;
+    if (c == 'x') {
+        if (b->i + 1 < b->len) {
+            int h1 = rx_hexval(b->p[b->i]);
+            int h2 = rx_hexval(b->p[b->i + 1]);
+            if (h1 >= 0 && h2 >= 0) {
+                b->i += 2;
+                return h1 * 16 + h2;
+            }
+        }
+        rx_bset(b, "bad \\x escape");
+        return 0;
+    }
+    return (unsigned char)c;
+}
+
+static CtRxFrag rx_class(CtRxBuild *b) {
+    CtRxFrag f;
+    memset(&f, 0, sizeof(f));
+    f.start = -1;
+    int st = rx_newstate(b, CT_RX_CLASS);
+    if (st < 0)
+        return f;
+    unsigned char cls[32];
+    memset(cls, 0, sizeof(cls));
+    int negate = 0;
+    if (b->i < b->len && b->p[b->i] == '^') {
+        negate = 1;
+        b->i++;
+    }
+    int first = 1;
+    while (b->i < b->len && (b->p[b->i] != ']' || first)) {
+        first = 0;
+        int lo = -1;
+        int isclass = 0;
+        char c = b->p[b->i++];
+        if (c == '\\') {
+            if (b->i >= b->len) {
+                rx_bset(b, "trailing backslash in class");
+                break;
+            }
+            char e = b->p[b->i++];
+            if (e == 'd' || e == 'w' || e == 's') {
+                rx_class_shorthand(cls, e);
+                isclass = 1;
+            } else if (e == 'D' || e == 'W' || e == 'S') {
+                unsigned char tmp[32];
+                memset(tmp, 0, sizeof(tmp));
+                rx_class_shorthand(tmp, (char)(e - 'A' + 'a'));
+                int k;
+                for (k = 0; k < 256; k++) {
+                    if ((tmp[k >> 3] & (1u << (k & 7))) == 0)
+                        rx_class_add(cls, k);
+                }
+                isclass = 1;
+            } else {
+                lo = rx_escape_char(b, e);
+            }
+        } else {
+            lo = (unsigned char)c;
+        }
+        if (isclass)
+            continue;
+        if (b->i + 1 < b->len && b->p[b->i] == '-' && b->p[b->i + 1] != ']') {
+            b->i++;
+            int hi = -1;
+            char c2 = b->p[b->i++];
+            if (c2 == '\\') {
+                if (b->i >= b->len) {
+                    rx_bset(b, "trailing backslash in class");
+                    break;
+                }
+                hi = rx_escape_char(b, b->p[b->i++]);
+            } else {
+                hi = (unsigned char)c2;
+            }
+            if (hi < lo) {
+                rx_bset(b, "bad character range");
+                break;
+            }
+            rx_class_range(cls, lo, hi);
+        } else {
+            rx_class_add(cls, lo);
+        }
+    }
+    if (b->i < b->len && b->p[b->i] == ']')
+        b->i++;
+    else
+        rx_bset(b, "unterminated character class");
+    if (negate) {
+        int k;
+        for (k = 0; k < 256; k++) {
+            if (cls[k >> 3] & (1u << (k & 7)))
+                cls[k >> 3] &= (unsigned char)~(1u << (k & 7));
+            else
+                cls[k >> 3] |= (unsigned char)(1u << (k & 7));
+        }
+    }
+    memcpy(b->rx->states[st].cls, cls, 32);
+    f.start = st;
+    f.outs.v = (int *)0;
+    f.outs.n = 0;
+    f.outs.cap = 0;
+    rx_patch_add(&f.outs, st, 0);
+    return f;
+}
+
+static CtRxFrag rx_atom(CtRxBuild *b) {
+    CtRxFrag f;
+    memset(&f, 0, sizeof(f));
+    f.start = -1;
+    if (b->i >= b->len) {
+        rx_bset(b, "unexpected end of pattern");
+        return f;
+    }
+    char c = b->p[b->i];
+    if (c == '^' || c == '$') {
+        b->i++;
+        int st = rx_newstate(b, c == '^' ? CT_RX_BOL : CT_RX_EOL);
+        if (st >= 0) {
+            f.start = st;
+            rx_patch_add(&f.outs, st, 0);
+        }
+        return f;
+    }
+    if (c == '(') {
+        b->i++;
+        f = rx_alt(b);
+        if (b->i < b->len && b->p[b->i] == ')')
+            b->i++;
+        else if (!b->err)
+            rx_bset(b, "unbalanced parenthesis");
+    } else if (c == '[') {
+        b->i++;
+        f = rx_class(b);
+    } else if (c == '.') {
+        b->i++;
+        int st = rx_newstate(b, CT_RX_CLASS);
+        if (st >= 0) {
+            unsigned char cls[32];
+            memset(cls, 0, sizeof(cls));
+            rx_class_range(cls, 0, 255);
+            cls['\n' >> 3] &= (unsigned char)~(1u << ('\n' & 7));
+            memcpy(b->rx->states[st].cls, cls, 32);
+            f.start = st;
+            rx_patch_add(&f.outs, st, 0);
+        }
+    } else if (c == '\\') {
+        b->i++;
+        if (b->i >= b->len) {
+            rx_bset(b, "trailing backslash");
+            return f;
+        }
+        char e = b->p[b->i++];
+        if (e == 'd' || e == 'w' || e == 's' || e == 'D' || e == 'W' || e == 'S') {
+            int st = rx_newstate(b, CT_RX_CLASS);
+            if (st >= 0) {
+                unsigned char cls[32];
+                memset(cls, 0, sizeof(cls));
+                if (e == 'd' || e == 'w' || e == 's') {
+                    rx_class_shorthand(cls, e);
+                } else {
+                    unsigned char tmp[32];
+                    memset(tmp, 0, sizeof(tmp));
+                    rx_class_shorthand(tmp, (char)(e - 'A' + 'a'));
+                    int k;
+                    for (k = 0; k < 256; k++) {
+                        if ((tmp[k >> 3] & (1u << (k & 7))) == 0)
+                            rx_class_add(cls, k);
+                    }
+                }
+                memcpy(b->rx->states[st].cls, cls, 32);
+                f.start = st;
+                rx_patch_add(&f.outs, st, 0);
+            }
+            return f;
+        }
+        int ch = rx_escape_char(b, e);
+        if (b->err)
+            return f;
+        int st = rx_newstate(b, ch);
+        if (st >= 0) {
+            f.start = st;
+            rx_patch_add(&f.outs, st, 0);
+        }
+        return f;
+    } else {
+        b->i++;
+        int st = rx_newstate(b, (unsigned char)c);
+        if (st >= 0) {
+            f.start = st;
+            rx_patch_add(&f.outs, st, 0);
+        }
+        return f;
+    }
+    return f;
+}
+
+static CtRxFrag rx_quant(CtRxBuild *b) {
+    CtRxFrag f = rx_atom(b);
+    while (b->i < b->len && !b->err) {
+        char c = b->p[b->i];
+        if (c != '*' && c != '+' && c != '?')
+            break;
+        b->i++;
+        if (f.start < 0) {
+            rx_bset(b, "quantifier without operand");
+            break;
+        }
+        int split = rx_newstate(b, CT_RX_EPS);
+        if (split < 0) {
+            rx_patch_clear(&f.outs);
+            break;
+        }
+        if (c == '*') {
+            b->rx->states[split].out1 = f.start;
+            rx_patch_apply(b->rx, &f.outs, split);
+            f.outs.n = 0;
+            f.start = split;
+            rx_patch_add(&f.outs, split, 1);
+        } else if (c == '+') {
+            b->rx->states[split].out1 = f.start;
+            rx_patch_apply(b->rx, &f.outs, split);
+            f.outs.n = 0;
+            rx_patch_add(&f.outs, split, 1);
+        } else {
+            b->rx->states[split].out1 = f.start;
+            rx_patch_add(&f.outs, split, 1);
+            f.start = split;
+        }
+    }
+    return f;
+}
+
+/* quant applies to atoms; concat calls quant */
+static CtRxFrag rx_concat(CtRxBuild *b) {
+    CtRxFrag acc;
+    int have = 0;
+    memset(&acc, 0, sizeof(acc));
+    acc.start = -1;
+    while (b->i < b->len && !b->err) {
+        char c = b->p[b->i];
+        if (c == '|' || c == ')')
+            break;
+        CtRxFrag part = rx_quant(b);
+        if (b->err) {
+            rx_patch_clear(&part.outs);
+            break;
+        }
+        if (part.start < 0)
+            break;
+        if (!have) {
+            acc = part;
+            have = 1;
+        } else {
+            rx_patch_apply(b->rx, &acc.outs, part.start);
+            rx_patch_join(&acc.outs, &part.outs);
+            rx_patch_clear(&part.outs);
+        }
+    }
+    if (!have)
+        acc = rx_empty(b);
+    return acc;
+}
+
+static int ct_rx_compile(CtRegex *rx, const char *pat, size_t patlen) {
+    ct_rx_free(rx);
+    rx->compiled = 1;
+    CtRxBuild b;
+    memset(&b, 0, sizeof(b));
+    b.rx = rx;
+    b.p = pat;
+    b.len = patlen;
+    b.i = 0;
+    CtRxFrag f = rx_alt(&b);
+    if (b.err) {
+        rx_patch_clear(&f.outs);
+        rx->error = 1;
+        rx->start = -1;
+        rx->accept = -1;
+        snprintf(rx->err, sizeof(rx->err), "%s", b.msg);
+        return 0;
+    }
+    int accept = rx_newstate(&b, CT_RX_ACCEPT);
+    if (accept < 0) {
+        rx_patch_clear(&f.outs);
+        rx->error = 1;
+        snprintf(rx->err, sizeof(rx->err), "%s", b.msg);
+        return 0;
+    }
+    rx_patch_apply(rx, &f.outs, accept);
+    rx_patch_clear(&f.outs);
+    rx->start = f.start;
+    rx->accept = accept;
+    rx->error = 0;
+    return 1;
+}
+
+/* ---------- matching ---------- */
+
+static int rx_state_has_char(const CtRxState *s, unsigned char ch) {
+    if (s->c == CT_RX_CLASS)
+        return (s->cls[ch >> 3] & (1u << (ch & 7))) != 0;
+    return s->c == (int)ch;
+}
+
+/* Compute the epsilon closure of in[0..nin) into out; returns count. */
+static int rx_closure(CtRegex *rx, CtRxScratch *sc, int *in, int nin, int *out, size_t at, size_t slen) {
+    int sp = 0;
+    int outn = 0;
+    sc->stamp++;
+    int i;
+    for (i = 0; i < nin; i++) {
+        int st = in[i];
+        if (st >= 0 && sc->seen[st] != (unsigned char)sc->stamp) {
+            sc->seen[st] = (unsigned char)sc->stamp;
+            sc->stack[sp++] = st;
+        }
+    }
+    while (sp > 0) {
+        int st = sc->stack[--sp];
+        CtRxState *s = &rx->states[st];
+        int eps = 0;
+        if (s->c == CT_RX_EPS)
+            eps = 1;
+        else if (s->c == CT_RX_BOL && at == 0)
+            eps = 1;
+        else if (s->c == CT_RX_EOL && at == slen)
+            eps = 1;
+        if (eps) {
+            if (s->out1 >= 0 && sc->seen[s->out1] != (unsigned char)sc->stamp) {
+                sc->seen[s->out1] = (unsigned char)sc->stamp;
+                sc->stack[sp++] = s->out1;
+            }
+            if (s->out2 >= 0 && sc->seen[s->out2] != (unsigned char)sc->stamp) {
+                sc->seen[s->out2] = (unsigned char)sc->stamp;
+                sc->stack[sp++] = s->out2;
+            }
+        } else {
+            out[outn++] = st;
+        }
+    }
+    return outn;
+}
+
+static int rx_in_list(int *v, int n, int val) {
+    int i;
+    for (i = 0; i < n; i++)
+        if (v[i] == val)
+            return 1;
+    return 0;
+}
+
+/* Longest anchored match at pos; returns end offset or -1. */
+static int ct_rx_match_at(CtRegex *rx, CtRxScratch *sc, const char *s, size_t len, size_t pos) {
+    if (rx->error || !rx->compiled || rx->start < 0 || rx->accept < 0)
+        return -1;
+    ct_rx_scratch_ensure(sc, rx->n + 2);
+    int *cur = sc->bufa;
+    int *alt = sc->bufb;
+    int ncur = rx_closure(rx, sc, &rx->start, 1, cur, pos, len);
+    int best = -1;
+    if (rx_in_list(cur, ncur, rx->accept))
+        best = (int)pos;
+    size_t i = pos;
+    while (i < len && ncur > 0) {
+        int nraw = 0;
+        int k;
+        for (k = 0; k < ncur; k++) {
+            CtRxState *st = &rx->states[cur[k]];
+            if (st->c != CT_RX_EPS && st->c != CT_RX_ACCEPT && st->c != CT_RX_BOL && st->c != CT_RX_EOL &&
+                rx_state_has_char(st, (unsigned char)s[i])) {
+                if (st->out1 >= 0)
+                    sc->raw[nraw++] = st->out1;
+            }
+        }
+        if (nraw == 0)
+            break;
+        int nnext = rx_closure(rx, sc, sc->raw, nraw, alt, i + 1, len);
+        int *tmp = cur;
+        cur = alt;
+        alt = tmp;
+        ncur = nnext;
+        i++;
+        if (rx_in_list(cur, ncur, rx->accept))
+            best = (int)i;
+    }
+    return best;
+}
+
+/* First match anywhere at or after start; returns start offset or -1. */
+static int ct_rx_search(CtRegex *rx, CtRxScratch *sc, const char *s, size_t len, size_t start) {
+    size_t i;
+    for (i = start; i <= len; i++) {
+        int end = ct_rx_match_at(rx, sc, s, len, i);
+        if (end >= 0)
+            return (int)i;
+    }
+    return -1;
+}
+
+#endif
