@@ -85,6 +85,53 @@ def main():
         time.sleep(0.3)
 
     print(json.dumps(out, indent=2))
+    if "--write" in sys.argv:
+        write_results(out)
+
+
+def write_results(out):
+    import platform
+    g = lambda k: out.get(k)
+    total_ms = g("total_ms")
+    lines = [
+        "# sewing-pattern benchmarks",
+        "",
+        "Machine: Apple MacBook Pro (Apple Silicon, arm64), macOS %s, C+ 0.3.3-alpha." % platform.release(),
+        "Default pattern: 24x16 mesh - 384 particles, 1,418 constraints (728 structural + 690 shear), 8 solver iterations, fixed 1/60 s step.",
+        "Run with `python3 benchmarks/sewing-pattern/bench.py --write` (regenerates this file from one run).",
+        "",
+        "| Metric | Value |",
+        "| --- | --- |",
+        "| Release binary size (`bin/sewing-pattern`) | %s bytes |" % (f"{g('binary_bytes'):,}" if g("binary_bytes") else "n/a"),
+        "| 20,000-step `--bench` wall time | %s ms |" % (f"{total_ms:,.2f}" if total_ms else "n/a"),
+        "| Per-step time | %s us |" % (f"{g('us_per_step'):.2f}" if g("us_per_step") else "n/a"),
+        "| Throughput | %s steps/s |" % (f"{g('steps_per_sec'):,.0f}" if g("steps_per_sec") else "n/a"),
+        "| Settled max stretch ratio | %s |" % (g("max_stretch") if g("max_stretch") is not None else "n/a"),
+        "| Settled average stretch deviation | %s |" % (g("avg_stretch") if g("avg_stretch") is not None else "n/a"),
+        "| `--selftest` (10 checks, ~2,000 sim steps, 2 exports) | %s ms |" % (f"{g('selftest_ms'):.0f}" if g("selftest_ms") else "n/a"),
+        "| SVG export (120 steps) | %s bytes |" % (f"{g('svg_bytes'):,}" if g("svg_bytes") else "n/a"),
+        "| JSON export (120 steps) | %s bytes |" % (f"{g('json_bytes'):,}" if g("json_bytes") else "n/a"),
+        "| GUI cold start (launch -> window visible) | %s ms |" % (g("gui_startup_ms") if g("gui_startup_ms") is not None else "n/a (no window)"),
+        "| RSS while running 60 fps preview | %s KB |" % (f"{g('idle_rss_kb'):,}" if g("idle_rss_kb") else "n/a (no window)"),
+        "| CPU while running 60 fps preview | %s %% |" % (g("idle_cpu_percent") if g("idle_cpu_percent") is not None else "n/a (no window)"),
+        "",
+        "Raw output:",
+        "",
+        "```json",
+        json.dumps(out, indent=2),
+        "```",
+        "",
+        "Notes:",
+        "* The solver arena is fixed at 2 MiB; the default mesh uses 63,376 bytes after init and the watermark never grows during stepping (asserted in `--selftest`). There is no allocation in `sew_step`.",
+        "* The CPU figure is the interactive preview redrawing the mesh at 60 fps while the simulation runs, not idle cost.",
+        "* Physics is deterministic: two fresh runs of `--steps 90` produce the same checksum and stretch numbers.",
+        "* The table and the embedded JSON are emitted from the same run, so they cannot drift apart.",
+        "* Absolute times fluctuate with host load (this is a shared build machine); compare ratios from one run, not across runs.",
+        "",
+    ]
+    doc = "\n".join(lines)
+    (Path(__file__).resolve().parent / "results.md").write_text(doc)
+    print("wrote", Path(__file__).resolve().parent / "results.md")
 
 
 if __name__ == "__main__":

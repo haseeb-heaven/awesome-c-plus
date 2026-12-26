@@ -5,7 +5,9 @@ import time
 
 import pytest
 
-from cobs_util import BIN, ensure_built, run_json, wait_for
+from cobs_util import BIN, LOCKED_REASON, ensure_built, run_json, screen_locked, wait_for
+
+pytestmark = pytest.mark.skipif(screen_locked(), reason=LOCKED_REASON)
 
 
 def _find_gui_window():

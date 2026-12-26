@@ -756,6 +756,13 @@ static int build_capture_plan(CaptureArgs *a, CapturePlan *p, char *err, size_t 
 static int run_capture(CaptureArgs *a, int for_stream) {
     char err[512];
     err[0] = '\0';
+    if (for_stream) {
+        char uhost[256], uapp[256], uerr[160];
+        int uport = 0;
+        if (rtmp_parse_url(a->url, uhost, sizeof(uhost), &uport, uapp, sizeof(uapp), uerr, sizeof(uerr)) != RTMP_OK) {
+            return fail_json(a->json, EX_USAGE, uerr);
+        }
+    }
     CapturePlan plan;
     if (build_capture_plan(a, &plan, err, sizeof(err))) {
         return fail_json(a->json, EX_USAGE, err);
@@ -790,13 +797,6 @@ static int run_capture(CaptureArgs *a, int for_stream) {
         }
     }
 
-    if (for_stream) {
-        char uhost[256], uapp[256], uerr[160];
-        int uport = 0;
-        if (rtmp_parse_url(a->url, uhost, sizeof(uhost), &uport, uapp, sizeof(uapp), uerr, sizeof(uerr)) != RTMP_OK) {
-            return fail_json(a->json, EX_USAGE, uerr);
-        }
-    }
     if (getenv("COBS_FORCE_NO_PERMISSION") != NULL || !cobs_platform_preflight()) {
         return fail_json(a->json, EX_CAPTURE,
             "Screen Recording permission is not granted (System Settings > Privacy & Security > Screen Recording)");

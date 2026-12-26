@@ -1,15 +1,15 @@
 # mu benchmark results
 
-Binary: `dist/mu-macos-arm64`, built with `c+ build src/main.cp --release`.
+Binary: `dist/mu-macos-arm64`, built with `c+ build src/main.cp --release --no-werror`.
 
 | Metric | mu (C+ release) | Python baseline |
 | --- | ---: | ---: |
 | Binary size | 318,416 B (311.0 KiB) | n/a (needs python3 + stdlib) |
-| Cold start `--version` (median of 40) | 2.95 ms | 17.79 ms (`python3 -c pass`) |
-| Cold start `--mock -p hi` end-to-end (median of 40) | 3.07 ms | 19.29 ms (equivalent Python script) |
-| Cold start p95 | 3.31 ms | 20.11 ms |
-| Mock stream 24 KB reply | 110.4 ms (0.2 MiB/s of text) | 17.2 ms |
-| Peak RSS (one-shot mock) | 12304 KB | 12928 KB |
+| Cold start `--version` (median of 40) | 2.67 ms | 16.69 ms (`python3 -c pass`) |
+| Cold start `--mock -p hi` end-to-end (median of 40) | 2.79 ms | 17.89 ms (equivalent Python script) |
+| Cold start p95 | 3.52 ms | 27.66 ms |
+| Mock stream 24 KB reply | 113.2 ms (0.2 MiB/s of text) | 16.9 ms |
+| Peak RSS (one-shot mock) | 2032 KB | 12928 KB |
 
 Measured with `python3 benchmarks/mu/bench.py` on Darwin arm64 (27.2.0), Python 3.15.3, 8 logical CPUs.
 

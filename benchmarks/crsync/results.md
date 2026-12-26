@@ -35,7 +35,7 @@ Reading the table:
   131 KB because two blocks are resent while the remaining 1,023 blocks are
   copied from the destination. This is the headline result of the delta engine.
 - **Wall time**: crsync is **slower** than openrsync on every workload that
-  moves data: 4.1x slower for the mutation, 4.6x slower for the insertion,
+  moves data: 5.1x slower for the mutation, 4.6x slower for the insertion,
   2.4x slower for the first full sync. The time goes to the SHA-256 signature
   pass (64 MiB hashed by both sides), the rolling scan, whole-file verification
   and the C+ safe-mode checks. It is 4.6x **faster** on the no-op rescan, which

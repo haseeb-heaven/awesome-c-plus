@@ -516,9 +516,10 @@ def test_eink_protocol_validation(server):
 def test_no_photo_qualifies_keeps_current_picture(server):
     frame = add_frame(server)
     token = frame["token"]
+    today = datetime.now().strftime("%Y-%m-%d")
     status, body = server.action({
-        "op": "rule_save", "title": "Birthday", "kind": "annual", "start": "12-25",
-        "frame_ids": [frame["id"]], "names": ["Ana"], "themes": [],
+        "op": "rule_save", "title": "Birthday", "kind": "once", "start": today,
+        "end": today, "frame_ids": [frame["id"]], "names": ["Ana"], "themes": [],
     })
     assert status == 200
     status, state = server.json("GET", "/api/state")

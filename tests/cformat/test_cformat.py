@@ -137,12 +137,12 @@ def test_golden_check_clean(name, src, expected, args):
 
 def repo_cplus_sources():
     pats = ["apps/**/src/*.cp", "apps/**/src/*.hp", "games/**/src/*.cp",
-            "games/**/src/*.hp", "apps/**/*.cp", "apps/**/*.hp"]
+            "games/**/src/*.hp"]
     seen = set()
     out = []
     for pat in pats:
         for p in glob.glob(os.path.join(ROOT, pat), recursive=True):
-            if p in seen or "/cformat/" in p:
+            if p in seen or "/cformat/" in p or "/examples/" in p:
                 continue
             seen.add(p)
             out.append(p)

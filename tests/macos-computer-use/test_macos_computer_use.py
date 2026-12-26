@@ -17,6 +17,10 @@ import sys
 import tempfile
 import time
 import unittest
+import sys as _sys
+import os as _os
+_sys.path.insert(0, _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))
+from desktop_gate import skip_if_locked, require_desktop
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 CANDIDATES = [
@@ -168,6 +172,7 @@ class MacosComputerUseTests(unittest.TestCase):
 
     # -- windows ---------------------------------------------------------
     def test_windows_text_and_json(self):
+        skip_if_locked(self)
         self.require_perms()
         r = run(["windows", "--limit", "50"], check=True)
         self.assertIn("TextEdit", r.stdout)
@@ -181,12 +186,14 @@ class MacosComputerUseTests(unittest.TestCase):
         self.assertIn("Menubar", r.stdout)
 
     def test_windows_limit_option(self):
+        skip_if_locked(self)
         self.require_perms()
         wins = json.loads(run(["windows", "--json", "--limit", "1"], check=True).stdout)
         self.assertEqual(len(wins), 1)
 
     # -- screenshots -----------------------------------------------------
     def test_screenshot_full_display(self):
+        skip_if_locked(self)
         self.require_perms()
         out = pathlib.Path(self.tmp.name) / "full.png"
         r = run(["screenshot", str(out)], check=True)
@@ -196,6 +203,7 @@ class MacosComputerUseTests(unittest.TestCase):
         self.assertGreaterEqual(h, 600)
 
     def test_screenshot_window(self):
+        skip_if_locked(self)
         self.require_perms()
         win = self.textedit_window()
         out = pathlib.Path(self.tmp.name) / "window.png"
@@ -215,6 +223,7 @@ class MacosComputerUseTests(unittest.TestCase):
 
     # -- pointer + input -------------------------------------------------
     def test_move_and_scroll_commands(self):
+        skip_if_locked(self)
         self.require_perms()
         r = run(["move", "400", "400"], check=True)
         self.assertIn("moved to 400,400", r.stdout)
@@ -230,6 +239,7 @@ class MacosComputerUseTests(unittest.TestCase):
         self.assertIn("unknown key", r.stderr)
 
     def test_click_type_key_and_save_end_to_end(self):
+        skip_if_locked(self)
         self.require_perms()
         win = self.activate_scratch()
         cx = int(win["x"] + win["w"] / 2)
@@ -263,6 +273,7 @@ class MacosComputerUseTests(unittest.TestCase):
         self.assertIn("\u2713", text)
 
     def test_activate_known_app(self):
+        skip_if_locked(self)
         self.require_perms()
         win = self.textedit_window()
         r = run(["activate", str(win["pid"])], check=True)

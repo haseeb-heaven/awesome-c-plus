@@ -50,6 +50,9 @@ public:
     void render(Framebuffer *fb);
     int get_steps(void) { return this->steps; }
     int is_won(void) { return this->won; }
+    float get_x(void) { return this->player_x; }
+    float get_z(void) { return this->player_z; }
+    void dbg_warp(float x, float z) { this->player_x = x; this->player_z = z; }
 };
 
 static const char MAZE3D_MAP[MAZE3D_MAPH][MAZE3D_MAPW + 1] = {

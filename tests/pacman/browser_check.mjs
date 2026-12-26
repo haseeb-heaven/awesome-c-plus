@@ -110,14 +110,16 @@ async function main() {
     type, code, key: keyName, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk
   }, sessionId);
 
-  /* press Enter on the attract screen, then hold ArrowLeft to eat dots */
+  /* press Enter on the attract screen, then wait until the gameplay maze is
+     actually on screen (fade + prelude + READY) before holding ArrowLeft */
   await key('keyDown', 'Enter', 'Enter', 13);
   await key('keyUp', 'Enter', 'Enter', 13);
-  await sleep(5400); /* fade + 2s prelude + READY */
-  const mid = await pixelStats();
+  const inGameplay = (s) => s.wall > 4000 && s.red > 50 && s.pink > 50 && s.cyan > 50 && s.orange > 50 && s.peach > 50;
+  let mid = await pixelStats();
+  for (let i = 0; i < 30 && !inGameplay(mid); i++) { await sleep(500); mid = await pixelStats(); }
   await key('keyDown', 'ArrowLeft', 'ArrowLeft', 37);
-  await sleep(1500);
-  const end = await pixelStats();
+  let end = await pixelStats();
+  for (let i = 0; i < 12; i++) { await sleep(500); end = await pixelStats(); if (end.pacX[1] < mid.pacX[1] + 4 && (end.peach < mid.peach || end.yellow !== mid.yellow)) break; }
   await key('keyUp', 'ArrowLeft', 'ArrowLeft', 37);
   const frames = await evalJs('window.CPGame.current().frames');
   console.log('after Enter + ArrowLeft:', JSON.stringify(end), 'frames', frames);

@@ -8,6 +8,10 @@ import sys
 import time
 import unittest
 from pathlib import Path
+import sys as _sys
+import os as _os
+_sys.path.insert(0, _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))
+from desktop_gate import skip_if_locked, require_desktop
 
 ROOT = Path(__file__).resolve().parents[2]
 PROJECT = ROOT / "apps" / "sewing-pattern"
@@ -138,6 +142,7 @@ class SewingHeadlessTest(unittest.TestCase):
 @unittest.skipUnless(sys.platform == "darwin", "SDL3 GUI test runs on macOS only")
 class SewingGuiTest(unittest.TestCase):
     def test_window_runs_and_exports(self):
+        skip_if_locked(self)
         out_dir = Path.home() / "sewing-pattern-out"
         svg = out_dir / "sewing-pattern.svg"
         js = out_dir / "sewing-pattern.json"
@@ -221,6 +226,7 @@ class PatternFileTest(unittest.TestCase):
         self.assertIn("piece Sleeve closed=0", r.stdout)
 
     def test_pattern_svg_and_gui(self):
+        skip_if_locked(self)
         pat = PROJECT / "samples" / "bodice.json"
         out = Path(tempfile.mkdtemp()) / "pattern.svg"
         r = subprocess.run([str(BIN), "--pattern-svg", str(pat), str(out)], capture_output=True, text=True, timeout=30)

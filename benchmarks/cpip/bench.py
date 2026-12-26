@@ -5,7 +5,7 @@ Generates two deterministic wheels in a temp dir:
   - benchpkg : 304 files, ~3.7 MB uncompressed (240 small, 60 medium, 1 large)
   - manyfiles: 2000 tiny files (~50 KB uncompressed), dominated by per-file work
 
-For each wheel it times, as the median of N runs after a warm-up:
+For each wheel it times, as the best of N runs (minimum) after a warm-up:
   - cpip fresh install (empty target)
   - cpip cached reinstall (target already populated -> overwrite)
   - python baseline fresh install (baseline_install.py)
@@ -99,7 +99,7 @@ def time_cmd(cmd):
 def median_time(fn, runs):
     samples = [fn() for _ in range(runs)]
     # The host is shared with other builds; the minimum is the least-contended
-    # sample and is the headline number. The median is reported in results.md.
+    # sample and is the headline number reported in results.md.
     return min(samples), samples
 
 

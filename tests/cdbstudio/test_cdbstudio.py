@@ -15,6 +15,10 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+import sys as _sys
+import os as _os
+_sys.path.insert(0, _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))
+from desktop_gate import skip_if_locked, require_desktop
 
 ROOT = Path(__file__).resolve().parents[2]
 PROJECT = ROOT / "apps" / "cdbstudio"
@@ -659,6 +663,7 @@ class CdbLiveGuiTest(CdbTestCase):
         return False
 
     def test_live_window_title_matches_database(self):
+        skip_if_locked(self)
         db = self.make_shop()
         proc = self.launch(db)
         ok = self.wait_for_window(proc, str(db))
@@ -666,12 +671,14 @@ class CdbLiveGuiTest(CdbTestCase):
         self.assertIsNone(proc.poll(), "cdbstudio exited early")
 
     def test_live_window_title_for_csv(self):
+        skip_if_locked(self)
         dst = self.tmp / "products.csv"
         shutil.copyfile(SAMPLES / "products.csv", dst)
         proc = self.launch(dst)
         self.assertTrue(self.wait_for_window(proc, str(dst)))
 
     def test_live_window_screenshot_non_blank(self):
+        skip_if_locked(self)
         db = self.make_shop()
         proc = self.launch(db)
         self.assertTrue(self.wait_for_window(proc, str(db)))
@@ -688,6 +695,7 @@ class CdbLiveGuiTest(CdbTestCase):
                          "interactive cliclick test enabled with CDBSTUDIO_LIVE=1")
     def test_live_interaction_switches_table_and_edits_cell(self):
         """Clicks the orders table, switches tabs, edits a cell and reads it back."""
+        skip_if_locked(self)
         if shutil.which("cliclick") is None:
             self.skipTest("cliclick not installed")
         dst = self.tmp / "live.csv"

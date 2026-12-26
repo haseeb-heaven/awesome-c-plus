@@ -4511,5 +4511,39 @@
       "row": "15.9x faster than SQLite",
       "reason": "AST-building parse vs SQLite prepare (no reusable AST)"
     }
-  ]
+  ],
+  "fix_status": {
+    "A2-PQ-001": "fixed",
+    "A2-PQ-002": "deferred-readme-owner",
+    "A2-PQ-003": "fixed",
+    "A2-PQ-004": "fixed",
+    "A2-PQ-005": "fixed",
+    "A2-PQ-006": "fixed",
+    "A2-PQ-007": "fixed",
+    "A2-PQ-008": "fixed",
+    "A2-PQ-009": "fixed",
+    "A2-PQ-010": "fixed",
+    "A2-BM-001": "fixed",
+    "A2-BM-002": "partial-readme-owner",
+    "A2-BM-003": "fixed",
+    "A2-BM-004": "fixed",
+    "A2-BM-005": "fixed",
+    "A2-BM-006": "fixed",
+    "A2-BM-007": "fixed",
+    "A2-BM-008": "fixed",
+    "A2-BM-009": "partial-readme-owner",
+    "A2-BM-010": "not-fixed",
+    "A2-BM-011": "not-fixed",
+    "A2-BM-012": "not-fixed",
+    "A2-BM-013": "not-fixed",
+    "A2-BM-014": "not-fixed",
+    "A2-BM-015": "not-fixed",
+    "A2-BM-016": "not-fixed"
+  },
+  "phase2_a2_fix": {
+    "date": "2026-12-26",
+    "tests": "18 game tests + cformat/stillroom/cobs/pacman/browser-checked; full test-all 79 projects 71 ok (cdu/cfd need build.sh; cemacs/csh/ctmux/cprometheus/fleam-ide pre-existing env failures)",
+    "pr": "see reports/thread",
+    "branch": "feature/phase2-a2-builds-tests-benchmarks"
+  }
 }

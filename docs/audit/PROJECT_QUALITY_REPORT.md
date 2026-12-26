@@ -348,3 +348,18 @@ for f in games/*/bin/*; do otool -L $f | grep -v -e /usr/lib -e /System; done
 2. Bring maze-3d, retro-maze-3d, snake and cedit up to the project contract or reclassify them; correct the root README counts (A2-PQ-001/002/008).
 3. Rebuild the five sanitizer-linked release binaries with `--sanitize=none` (A2-PQ-003).
 4. Fix cobs argument-validation order and per-README dependency docs (A2-PQ-010/011).
+
+## Phase 2 A2 fix status (2026-12-26)
+
+| Finding | Status | Evidence |
+| --- | --- | --- |
+| A2-PQ-001 three games missing deliverables | Fixed | `games/{maze-3d,retro-maze-3d,snake}` gained headless `--selftest/--bench/--shot`, `build.ps1`, `dist/<game>-macos-arm64`, `tests/<game>/test_*.py` + README (6 tests each, 18 passed), `benchmarks/<game>/{bench.py,results.md}`, `docs/screenshots/<game>/` (start/title/gameplay) and READMEs. |
+| A2-PQ-002 root README count/claim | Not fixed here | Root README is outside this thread's file ownership; hand off to the README thread. |
+| A2-PQ-003 five builds keep UBSan | Fixed | Added `--sanitize=none` to `apps/cmemcached/build.sh`, `apps/tic-tac-toe/build.sh`, `games/{maze-3d,retro-maze-3d,snake}/build.sh`; rebuilt all five; `otool -L` shows no `libclang_rt.ubsan`; `scripts/check-release-binaries.sh` (18 checked) exits 0. |
+| A2-PQ-004 test-all not green | Fixed for the 3 real defects; GUI lock-aware | `tests/cformat` and `tests/stillroom-backend` pass; pacman browser check passes; shared `tests/desktop_gate.py` skips GUI tests when the session is locked (10 projects + cobs capture/stream/gui modules). Full local run: 79 projects, 71 ok; cdu/cfd pass after build.sh (binary missing in fresh checkout); remaining failures in cemacs/csh/ctmux/cprometheus/fleam-ide are pre-existing/environment (PTY/server binaries) and not touched by this workstream. |
+| A2-PQ-005 cformat broken.cp | Fixed | `repo_cplus_sources()` only globs `*/src/*.cp|hp` and excludes `/examples/`; `pytest tests/cformat` 105 passed with stillroom. |
+| A2-PQ-006 stillroom message mismatch | Fixed | Test rule uses a date-independent `once` rule for today (the old annual 12-25 rule only matched on Dec 25); preview reason now matches `no available photo matches the selected names`; `pytest tests/stillroom-backend` passes. |
+| A2-PQ-007 pacman browser gameplay test | Fixed | `tests/pacman/browser_check.mjs` now polls until the gameplay maze is visible and until Pac-Man moves, instead of fixed sleeps; `pytest tests/pacman/test_pacman.py::PacmanTests::test_browser_page_loads_and_plays` passed. |
+| A2-PQ-008 cedit benchmark | Fixed | Added `benchmarks/cedit/bench.py` + `results.md` (headless export vs pandoc: 6.78 ms vs 40.12 ms on demo.md; 6.27 ms vs 171.11 ms on a 40x document) and a benchmark section in `apps/cedit/README.md`. |
+| A2-PQ-009 GUI tests not lock-aware | Fixed | `tests/desktop_gate.py` checks `CGSSessionScreenIsLocked`; cblender, cbrowser, cdbstudio, cpostman, cstudio, macos-computer-use, macos-launcher, sewing-pattern, theos-reader GUI tests call `skip_if_locked`; cobs capture/gui/stream modules skip and cli display/window tests call `_need_desktop()`. |
+| A2-PQ-010 cobs URL validation order | Fixed | `run_capture` validates `rtmp://` URL before `build_capture_plan`; `pytest tests/cobs/test_cli.py` 42 passed. |

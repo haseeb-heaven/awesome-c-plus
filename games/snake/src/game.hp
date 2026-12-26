@@ -61,6 +61,12 @@ public:
     void render(Framebuffer *fb);
     int get_score(void) { return this->score; }
     int is_alive(void) { return this->alive; }
+    int get_len(void) { return this->snake_len; }
+    int get_head_x(void) { return this->snake_x[0]; }
+    int get_head_y(void) { return this->snake_y[0]; }
+    int get_food_x(void) { return this->food_x; }
+    int get_food_y(void) { return this->food_y; }
+    int is_paused(void) { return this->paused; }
 };
 
 uint32_t SnakeGame::next_random(void) {

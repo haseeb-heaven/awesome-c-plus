@@ -17,6 +17,10 @@ import threading
 import time
 import unittest
 from pathlib import Path
+import sys as _sys
+import os as _os
+_sys.path.insert(0, _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))
+from desktop_gate import skip_if_locked, require_desktop
 
 ROOT = Path(__file__).resolve().parents[2]
 PROJECT = ROOT / "apps" / "cbrowser"
@@ -408,6 +412,7 @@ class CBrowserCoreTest(unittest.TestCase):
 @unittest.skipUnless(sys.platform == "darwin", "AppKit GUI test runs on macOS only")
 class CBrowserGuiTest(unittest.TestCase):
     def test_launch_loads_local_page_and_idles(self):
+        skip_if_locked(self)
         # Window creation and WebKit rendering are asserted in-process by
         # --engine-autotest; this smoke test checks the real app process stays
         # up at idle after loading a local page.
@@ -435,6 +440,7 @@ class CBrowserGuiTest(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
     def test_private_window_launch(self):
+        skip_if_locked(self)
         tmp = tempfile.mkdtemp(prefix="cbrowser-priv-")
         proc = subprocess.Popen([str(BIN), "--state-dir", tmp, "--private", "--no-restore", HOME_HTML.as_uri()],
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

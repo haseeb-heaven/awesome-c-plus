@@ -16,6 +16,10 @@ import time
 import unittest
 import zlib
 from pathlib import Path
+import sys as _sys
+import os as _os
+_sys.path.insert(0, _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))
+from desktop_gate import skip_if_locked, require_desktop
 
 ROOT = Path(__file__).resolve().parents[2]
 PROJECT = ROOT / "apps" / "cblender"
@@ -634,6 +638,7 @@ class GuiTest(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr)
 
     def test_gui_exports_and_quit(self):
+        skip_if_locked(self)
         with tempfile.TemporaryDirectory() as tmp:
             scene = Path(tmp) / "studio.json"
             self.assertEqual(run("studio", scene).returncode, 0)

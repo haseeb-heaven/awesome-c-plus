@@ -4,8 +4,10 @@ import struct
 
 import pytest
 
-from cobs_util import count_frames_ffprobe, ffprobe, have_ffprobe, run_cobs, run_json
+from cobs_util import LOCKED_REASON, count_frames_ffprobe, ffprobe, have_ffprobe, run_cobs, run_json, screen_locked
 from rtmp_server import RtmpTestServer
+
+pytestmark = pytest.mark.skipif(screen_locked(), reason=LOCKED_REASON)
 
 
 def _flv_tags(path):
