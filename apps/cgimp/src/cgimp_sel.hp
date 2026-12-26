@@ -1,0 +1,151 @@
+/* cgimp selection masks: a per-pixel coverage byte (0 = unselected,
+ * 255 = selected).  Rectangles and freehand lasso polygons are both
+ * rasterised into the same mask, so every operation treats them alike.
+ */
+#ifndef CGIMP_SEL_HP
+#define CGIMP_SEL_HP
+
+#include "cgimp.h"
+
+typedef struct {
+    int w;
+    int h;
+    CPLUS_NULLABLE unsigned char *mask; /* NULL means "nothing selected" */
+} CgSel;
+
+static inline CgSel cg_sel_empty(void) {
+    CgSel s;
+    s.w = 0;
+    s.h = 0;
+    s.mask = nullptr;
+    return s;
+}
+
+static inline void cg_sel_free(CPLUS_NULLABLE CgSel *s) {
+    if (s == nullptr)
+        return;
+    if (s->mask != nullptr)
+        free(s->mask);
+    s->mask = nullptr;
+    s->w = 0;
+    s->h = 0;
+}
+
+static inline int cg_sel_active(CPLUS_NULLABLE const CgSel *s) {
+    return s != nullptr && s->mask != nullptr;
+}
+
+static inline CPLUS_NULLABLE unsigned char *cg_mask_calloc(int w, int h) {
+    if (w <= 0 || h <= 0)
+        return nullptr;
+    return (unsigned char *)calloc((size_t)w * (size_t)h, 1u);
+}
+
+static inline void cg_mask_fill_rect(CPLUS_NULLABLE unsigned char *m, int w, int h, int x, int y, int rw, int rh, unsigned char v) {
+    if (m == nullptr)
+        return;
+    int x0 = x < 0 ? 0 : x;
+    int y0 = y < 0 ? 0 : y;
+    int x1 = x + rw > w ? w : x + rw;
+    int y1 = y + rh > h ? h : y + rh;
+    for (int yy = y0; yy < y1; yy++)
+        for (int xx = x0; xx < x1; xx++)
+            m[(size_t)yy * (size_t)w + (size_t)xx] = v;
+}
+
+/* Even-odd polygon rasterisation at pixel centres. */
+static inline void cg_mask_fill_polygon(CPLUS_NULLABLE unsigned char *m, int w, int h, CPLUS_NULLABLE const double *xs, CPLUS_NULLABLE const double *ys, int n, unsigned char v) {
+    if (m == nullptr || xs == nullptr || ys == nullptr || n < 3)
+        return;
+    int ymin = h, ymax = -1;
+    for (int i = 0; i < n; i++) {
+        int pi = (int)floor(ys[i]);
+        if (pi < ymin) ymin = pi;
+        int pj = (int)ceil(ys[i]);
+        if (pj > ymax) ymax = pj;
+    }
+    if (ymin < 0) ymin = 0;
+    if (ymax > h - 1) ymax = h - 1;
+    if (ymax < ymin)
+        return;
+    double *cross = (double *)malloc((size_t)n * sizeof(double));
+    if (cross == nullptr)
+        return;
+    for (int y = ymin; y <= ymax; y++) {
+        double sy = (double)y + 0.5;
+        int cnt = 0;
+        for (int i = 0, j = n - 1; i < n; j = i++) {
+            double yi = ys[i], yj = ys[j];
+            double xi = xs[i], xj = xs[j];
+            if ((yi > sy) != (yj > sy)) {
+                double t = (sy - yi) / (yj - yi);
+                cross[cnt++] = xi + t * (xj - xi);
+            }
+        }
+        for (int a = 1; a < cnt; a++) {
+            double key = cross[a];
+            int b = a - 1;
+            while (b >= 0 && cross[b] > key) {
+                cross[b + 1] = cross[b];
+                b--;
+            }
+            cross[b + 1] = key;
+        }
+        for (int a = 0; a + 1 < cnt; a += 2) {
+            int x0 = (int)ceil(cross[a] - 0.5);
+            int x1 = (int)floor(cross[a + 1] - 0.5);
+            if (x0 < 0) x0 = 0;
+            if (x1 > w - 1) x1 = w - 1;
+            for (int x = x0; x <= x1; x++)
+                m[(size_t)y * (size_t)w + (size_t)x] = v;
+        }
+    }
+    free(cross);
+}
+
+static inline void cg_mask_invert(CPLUS_NULLABLE unsigned char *m, int w, int h) {
+    if (m == nullptr)
+        return;
+    size_t n = (size_t)w * (size_t)h;
+    for (size_t i = 0; i < n; i++)
+        m[i] = (unsigned char)(255 - m[i]);
+}
+
+static inline size_t cg_mask_count(CPLUS_NULLABLE const unsigned char *m, int w, int h) {
+    if (m == nullptr)
+        return 0;
+    size_t n = (size_t)w * (size_t)h;
+    size_t c = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (m[i] != 0)
+            c++;
+    }
+    return c;
+}
+
+/* Returns 1 when the mask holds at least one selected pixel, 0 otherwise and
+ * fills the inclusive bounding box. */
+static inline int cg_mask_bbox(CPLUS_NULLABLE const unsigned char *m, int w, int h, int *bx0, int *by0, int *bx1, int *by1) {
+    int x0 = w, y0 = h, x1 = -1, y1 = -1;
+    if (m == nullptr)
+        return 0;
+    for (int y = 0; y < h; y++) {
+        for (int x = 0; x < w; x++) {
+            if (m[(size_t)y * (size_t)w + (size_t)x] != 0) {
+                if (x < x0) x0 = x;
+                if (x > x1) x1 = x;
+                if (y < y0) y0 = y;
+                if (y > y1) y1 = y;
+            }
+        }
+    }
+    if (x1 < 0)
+        return 0;
+    *bx0 = x0;
+    *by0 = y0;
+    *bx1 = x1;
+    *by1 = y1;
+    return 1;
+}
+
+#endif

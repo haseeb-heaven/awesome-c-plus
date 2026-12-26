@@ -131,6 +131,7 @@ WASM smoke suite in `tests/wasm/`).
 | apps | **[macos-launcher](apps/macos-launcher/README.md)** | Fuzzy hotkey app launcher | Fuzzy match latency and time-to-launch | ✅ shipped |
 | apps | **[theos-reader](apps/theos-reader/README.md)** | Fast memory-mapped reading app for Theos Study Bible | Sustained 120 fps scroll, mmap startup time | ✅ shipped |
 | apps | **[sewing-pattern](apps/sewing-pattern/README.md)** | Cloth simulation and pattern layout tool | Simulation step rate and frame time | ✅ shipped |
+| apps | **[cgimp](apps/cgimp/README.md)** | Layered raster image editor: selection, brushes, transforms, filters, undo/redo, PNG/JPEG/BMP IO — SDL3 GUI + headless CLI | Filter/transform latency vs ImageMagick on 960×600 and 1920×1080 | ✅ shipped |
 | games | **[doom-cplus](games/doom-cplus/README.md)** | Real DOOM Episode 1 shareware in Modern C+ (ported from R44VC0RP/bloom), SDL3 desktop + browser WASM (Play at `web/index.html?app=doom`) | Engine tics per second, binary size, RSS | ✅ shipped |
 | games | **[last-drop](games/last-drop/README.md)** | Port of rohit's Last Drop: slingshot, heartbeat ring, blood flood, 3 bosses | Frame rate / frame time at target resolution | ✅ shipped |
 | apps | **[tic-tac-toe](apps/tic-tac-toe/README.md)** | Terminal tic-tac-toe against a deterministic opponent (native + WASM) | Move selection correctness | ✅ shipped |
@@ -247,6 +248,8 @@ One horizontal reel per group — each cell links to the project README. The row
 <td align="center" valign="top"><a href="apps/theos-reader/README.md"><img src="docs/screenshots/theos-reader/theos-reader-search.png" width="420" alt="search highlight for “fuzzy”"></a><br><b>theos-reader</b><br><sub>search highlight for “fuzzy”</sub></td>
 <td align="center" valign="top"><a href="apps/sewing-pattern/README.md"><img src="docs/screenshots/sewing-pattern/sewing-pattern.png" width="420" alt="sewing-pattern cloth simulation preview at rest"></a><br><b>sewing-pattern</b><br><sub>cloth constraint solver and pattern layout tool</sub></td>
 <td align="center" valign="top"><a href="apps/sewing-pattern/README.md"><img src="docs/screenshots/sewing-pattern/sewing-pattern-gust.png" width="420" alt="the cloth after a gust (G)"></a><br><b>sewing-pattern</b><br><sub>the cloth after a gust (G)</sub></td>
+<td align="center" valign="top"><a href="apps/cgimp/README.md"><img src="docs/screenshots/cgimp/cgimp-editor.png" width="420" alt="cgimp native macOS window editing the bundled landscape sample"></a><br><b>cgimp</b><br><sub>layered raster image editor with SDL3 GUI and CLI filters</sub></td>
+<td align="center" valign="top"><a href="apps/cgimp/README.md"><img src="docs/screenshots/cgimp/cgimp-editing.png" width="420" alt="cgimp editing session: two layers, brush strokes and a rectangular selection"></a><br><b>cgimp</b><br><sub>layers, brush strokes and a live selection</sub></td>
 </tr>
 </table>
 
@@ -289,6 +292,7 @@ baseline details.
 | **ctools** | `shim --all` into a fresh directory **5.13 ms**, 1,952 KiB peak RSS | Blood blood-tools 0.2.1 41.51 ms (**0.12x faster**); identical shim files; 281,912 B vs 369,648 B | [results](benchmarks/ctools/results.md) · [combined](benchmarks/cli-ports/results.md) |
 | **mu** | Cold start **2.95 ms**, full `--mock` run 3.07 ms, peak RSS 2,080,768 KB (measured) | Python baseline cold start 17.79 ms (**6.0x faster**), RSS 12,912 KB | [results](benchmarks/mu/results.md) |
 | **macos-computer-use** | Cold start **4.26 ms**; `windows --json` 64.29 ms; full-display screenshot **475 ms** (10.9 MB PNG); types 386 chars/s | `python3 -c pass` 30.59 ms; `screencapture -x` 428 ms | [results](benchmarks/macos-computer-use/results.md) |
+| **cgimp** | PNG decode+encode 960×600 **47.6 ms**; gaussian blur σ=2 **99.5 ms**; rotate 90° **58.8 ms**; blur σ=3 1920×1080 **275.8 ms**; `--selftest` (77 checks) 14.9 ms; GUI first frame 106.8 ms | ImageMagick (`magick`) 148.5 ms / 1,070.2 ms / 279.1 ms / 7,766.5 ms (**1.4×–28× faster**); JPEG encode 29.0 ms vs 20.6 ms (**1.4× slower**); binary 385,912 B | [results](benchmarks/cgimp/results.md) |
 | **cplus-anything** | 120 files / 2,520 lines scanned in **31 ms** (82,187 lines/s, 3,914 files/s); cold start 2.78 ms; binary 292.4 KiB | Python regex checker 269,880 lines/s (faster); `difftest` 16 cases in 78 ms (prebuilt) | [results](benchmarks/cplus-anything/results.md) |
 | **smoo** | `--selftest` (150 KB insert + byte-exact round-trip) **17.07 ms**; GUI cold start **769.6 ms**; idle RSS 93,664 KB | Binary 118,088 B; idle CPU 3.6 % | [results](benchmarks/smoo/results.md) |
 | **red-browser** | Native AppKit + WKWebView; `--selftest` **27.5 ms**; GUI cold start **794.1 ms**; idle CPU **0.0 %**; idle RSS 85,520 KB | Binary 151,832 B; WebKit renders in its own content process | [results](benchmarks/red-browser/results.md) |

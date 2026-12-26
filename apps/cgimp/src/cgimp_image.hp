@@ -1,0 +1,270 @@
+/* cgimp RGBA bitmap + stb_image / stb_image_write IO (via C ABI).
+ */
+#ifndef CGIMP_IMAGE_HP
+#define CGIMP_IMAGE_HP
+
+#include "cgimp.h"
+#include "stb_image.h"
+#include "stb_image_write.h"
+
+/* An owned RGBA8 bitmap: px holds w*h*4 bytes in R,G,B,A order. */
+typedef struct {
+    int w;
+    int h;
+    CPLUS_NULLABLE unsigned char *px;
+} CgImage;
+
+static inline int cg_img_valid(CPLUS_NULLABLE const CgImage *im) {
+    return im != nullptr && im->px != nullptr && im->w > 0 && im->h > 0;
+}
+
+static inline CgImage cg_img_empty(void) {
+    CgImage im;
+    im.w = 0;
+    im.h = 0;
+    im.px = nullptr;
+    return im;
+}
+
+static inline void cg_img_free(CPLUS_NULLABLE CgImage *im) {
+    if (im == nullptr)
+        return;
+    if (im->px != nullptr)
+        free(im->px);
+    im->px = nullptr;
+    im->w = 0;
+    im->h = 0;
+}
+
+/* Allocates an uninitialised (zeroed) bitmap; empty image on invalid size. */
+static inline CgImage cg_img_new(int w, int h) {
+    CgImage im = cg_img_empty();
+    if (w <= 0 || h <= 0 || w > 32768 || h > 32768)
+        return im;
+    size_t n = (size_t)w * (size_t)h * 4u;
+    unsigned char *p = (unsigned char *)calloc(n, 1u);
+    if (p == nullptr)
+        return im;
+    im.w = w;
+    im.h = h;
+    im.px = p;
+    return im;
+}
+
+static inline CgImage cg_img_new_fill(int w, int h, CgRgba c) {
+    CgImage im = cg_img_new(w, h);
+    if (!cg_img_valid(&im))
+        return im;
+    size_t n = (size_t)w * (size_t)h;
+    for (size_t i = 0; i < n; i++) {
+        im.px[i * 4u + 0u] = c.r;
+        im.px[i * 4u + 1u] = c.g;
+        im.px[i * 4u + 2u] = c.b;
+        im.px[i * 4u + 3u] = c.a;
+    }
+    return im;
+}
+
+static inline CgImage cg_img_copy(CPLUS_NULLABLE const CgImage *src) {
+    CgImage out = cg_img_empty();
+    if (src == nullptr || !cg_img_valid(src))
+        return out;
+    out = cg_img_new(src->w, src->h);
+    if (!cg_img_valid(&out))
+        return out;
+    memcpy(out.px, src->px, (size_t)src->w * (size_t)src->h * 4u);
+    return out;
+}
+
+static inline int cg_in_bounds(const CgImage *im, int x, int y) {
+    return x >= 0 && y >= 0 && x < im->w && y < im->h;
+}
+
+static inline CgRgba cg_get_px(const CgImage *im, int x, int y) {
+    if (!cg_in_bounds(im, x, y))
+        return cg_rgba(0, 0, 0, 0);
+    const unsigned char *p = im->px + ((size_t)y * (size_t)im->w + (size_t)x) * 4u;
+    return cg_rgba(p[0], p[1], p[2], p[3]);
+}
+
+static inline void cg_set_px(CgImage *im, int x, int y, CgRgba c) {
+    if (!cg_in_bounds(im, x, y))
+        return;
+    unsigned char *p = im->px + ((size_t)y * (size_t)im->w + (size_t)x) * 4u;
+    p[0] = c.r;
+    p[1] = c.g;
+    p[2] = c.b;
+    p[3] = c.a;
+}
+
+/* Straight-alpha source-over composite of `src` with coverage in [0,1] onto
+ * `dst`. Returns the resulting straight-alpha colour. */
+static inline CgRgba cg_over_rgba(CgRgba dst, CgRgba src, double coverage) {
+    if (coverage <= 0.0)
+        return dst;
+    if (coverage > 1.0)
+        coverage = 1.0;
+    double sa = ((double)src.a / 255.0) * coverage;
+    if (sa <= 0.0)
+        return dst;
+    double da = (double)dst.a / 255.0;
+    double oa = sa + da * (1.0 - sa);
+    if (oa <= 0.0)
+        return cg_rgba(0, 0, 0, 0);
+    double rr = ((double)src.r * sa + (double)dst.r * da * (1.0 - sa)) / oa;
+    double gg = ((double)src.g * sa + (double)dst.g * da * (1.0 - sa)) / oa;
+    double bb = ((double)src.b * sa + (double)dst.b * da * (1.0 - sa)) / oa;
+    return cg_rgba(cg_clamp_u8(rr), cg_clamp_u8(gg), cg_clamp_u8(bb), cg_clamp_u8(oa * 255.0));
+}
+
+static inline void cg_blend_px(CgImage *im, int x, int y, CgRgba c, double coverage) {
+    if (!cg_in_bounds(im, x, y) || coverage <= 0.0)
+        return;
+    CgRgba out = cg_over_rgba(cg_get_px(im, x, y), c, coverage);
+    cg_set_px(im, x, y, out);
+}
+
+/* Eraser: lowers the destination alpha by coverage, leaving colour intact. */
+static inline void cg_erase_px(CgImage *im, int x, int y, double coverage) {
+    if (!cg_in_bounds(im, x, y) || coverage <= 0.0)
+        return;
+    CgRgba d = cg_get_px(im, x, y);
+    double na = (double)d.a * (1.0 - cg_clamp_d(coverage, 0.0, 1.0));
+    d.a = cg_clamp_u8(na);
+    cg_set_px(im, x, y, d);
+}
+
+/* ---- stb_image / stb_image_write C ABI ---- */
+
+static inline int cg_load(CPLUS_NULLABLE const char *path, CgImage *out, char *err, size_t errcap) {
+    int w = 0, h = 0, n = 0;
+    *out = cg_img_empty();
+    if (path == nullptr || *path == 0) {
+        snprintf(err, errcap, "no input path given");
+        return -1;
+    }
+    unsigned char *px = stbi_load(path, &w, &h, &n, 4);
+    if (px == nullptr) {
+        const char *why = stbi_failure_reason();
+        snprintf(err, errcap, "cannot decode '%s': %s", path,
+                 why != nullptr ? why : "unknown stb_image error");
+        return -1;
+    }
+    if (w <= 0 || h <= 0 || w > 32768 || h > 32768) {
+        stbi_image_free(px);
+        snprintf(err, errcap, "cannot decode '%s': unsupported dimensions %dx%d", path, w, h);
+        return -1;
+    }
+    out->w = w;
+    out->h = h;
+    out->px = px;
+    return 0;
+}
+
+static inline int cg_save(CPLUS_NULLABLE const char *path, const CgImage *im, int quality, char *err, size_t errcap) {
+    if (!cg_img_valid(im)) {
+        snprintf(err, errcap, "refusing to save an empty image");
+        return -1;
+    }
+    if (path == nullptr || *path == 0) {
+        snprintf(err, errcap, "no output path given");
+        return -1;
+    }
+    int fmt = cg_format_from_path(path);
+    if (fmt == CG_FORMAT_UNKNOWN) {
+        snprintf(err, errcap, "unsupported output extension for '%s' (use .png, .jpg or .bmp)", path);
+        return -1;
+    }
+    size_t npix = (size_t)im->w * (size_t)im->h;
+    int ok = 0;
+    if (fmt == CG_FORMAT_PNG) {
+        ok = stbi_write_png(path, im->w, im->h, 4, im->px, im->w * 4);
+    } else {
+        /* JPEG and BMP carry no alpha: flatten over white. */
+        if (quality < 1 || quality > 100)
+            quality = 90;
+        unsigned char *rgb = (unsigned char *)malloc(npix * 3u);
+        if (rgb == nullptr) {
+            snprintf(err, errcap, "out of memory flattening alpha");
+            return -1;
+        }
+        for (size_t i = 0; i < npix; i++) {
+            unsigned char r = im->px[i * 4u + 0u];
+            unsigned char g = im->px[i * 4u + 1u];
+            unsigned char b = im->px[i * 4u + 2u];
+            unsigned char a = im->px[i * 4u + 3u];
+            double al = (double)a / 255.0;
+            rgb[i * 3u + 0u] = cg_clamp_u8((double)r * al + 255.0 * (1.0 - al));
+            rgb[i * 3u + 1u] = cg_clamp_u8((double)g * al + 255.0 * (1.0 - al));
+            rgb[i * 3u + 2u] = cg_clamp_u8((double)b * al + 255.0 * (1.0 - al));
+        }
+        if (fmt == CG_FORMAT_JPEG)
+            ok = stbi_write_jpg(path, im->w, im->h, 3, rgb, quality);
+        else
+            ok = stbi_write_bmp(path, im->w, im->h, 3, rgb);
+        free(rgb);
+    }
+    if (ok == 0) {
+        snprintf(err, errcap, "cannot write '%s' (%s encoder failed)", path, cg_format_name(fmt));
+        return -1;
+    }
+    return 0;
+}
+
+/* Optional sidecar used by the GUI to persist straight-alpha PNGs from a
+ * framebuffer readback; keeps stbi_write_png in one place. */
+static inline int cg_write_png_rgb(CPLUS_NULLABLE const char *path, int w, int h, CPLUS_NULLABLE const unsigned char *rgb) {
+    if (!path || w <= 0 || h <= 0 || !rgb)
+        return -1;
+    return stbi_write_png(path, w, h, 3, rgb, w * 3) ? 0 : -1;
+}
+
+typedef struct {
+    int w, h;
+    double mean_r, mean_g, mean_b, mean_a;
+    int min_r, max_r, min_g, max_g, min_b, max_b, min_a, max_a;
+    int opaque_px, transparent_px;
+    double mean_luma;
+} CgStats;
+
+static inline CgStats cg_image_stats(const CgImage *im) {
+    CgStats st;
+    memset(&st, 0, sizeof(st));
+    st.w = im->w;
+    st.h = im->h;
+    st.min_r = st.min_g = st.min_b = st.min_a = 255;
+    st.max_r = st.max_g = st.max_b = st.max_a = 0;
+    if (!cg_img_valid(im))
+        return st;
+    size_t n = (size_t)im->w * (size_t)im->h;
+    double sr = 0, sg = 0, sb = 0, sa = 0, sl = 0;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char r = im->px[i * 4u + 0u];
+        unsigned char g = im->px[i * 4u + 1u];
+        unsigned char b = im->px[i * 4u + 2u];
+        unsigned char a = im->px[i * 4u + 3u];
+        if (r < st.min_r) st.min_r = r;
+        if (r > st.max_r) st.max_r = r;
+        if (g < st.min_g) st.min_g = g;
+        if (g > st.max_g) st.max_g = g;
+        if (b < st.min_b) st.min_b = b;
+        if (b > st.max_b) st.max_b = b;
+        if (a < st.min_a) st.min_a = a;
+        if (a > st.max_a) st.max_a = a;
+        if (a == 255) st.opaque_px++;
+        if (a == 0) st.transparent_px++;
+        sr += r;
+        sg += g;
+        sb += b;
+        sa += a;
+        sl += 0.299 * r + 0.587 * g + 0.114 * b;
+    }
+    st.mean_r = sr / (double)n;
+    st.mean_g = sg / (double)n;
+    st.mean_b = sb / (double)n;
+    st.mean_a = sa / (double)n;
+    st.mean_luma = sl / (double)n;
+    return st;
+}
+
+#endif
