@@ -398,26 +398,65 @@ class GrowBuf {
     }
 };
 
+static size_t bgrep_fmt_ulong(char *out, unsigned long v) {
+    char tmp[24];
+    size_t n = 0;
+    size_t i;
+    if (v == 0ul) {
+        out[0] = '0';
+        return 1u;
+    }
+    while (v > 0ul) {
+        unsigned long d = v % 10ul;
+        tmp[n] = "0123456789"[d];
+        n++;
+        v /= 10ul;
+    }
+    for (i = 0; i < n; i++)
+        out[i] = tmp[n - 1u - i];
+    return n;
+}
+
 static void grep_buf_line_prefix(GrowBuf *b, const grep_scan_cfg *cfg,
                                  const char *filename, size_t lineno,
                                  size_t col) {
-    char tmp[64];
-    int n;
+    char tmp[32];
+    size_t n;
     if (cfg->show_filename) {
         (void)b->append(filename, strlen(filename));
         (void)b->append(":", 1);
     }
     if (cfg->show_line) {
-        n = snprintf(tmp, sizeof(tmp), "%lu", (unsigned long)lineno);
-        if (n > 0)
-            (void)b->append(tmp, (size_t)n);
+        n = bgrep_fmt_ulong(tmp, (unsigned long)lineno);
+        (void)b->append(tmp, n);
         (void)b->append(":", 1);
     }
     if (cfg->show_column) {
-        n = snprintf(tmp, sizeof(tmp), "%lu:", (unsigned long)col);
-        if (n > 0)
-            (void)b->append(tmp, (size_t)n);
+        n = bgrep_fmt_ulong(tmp, (unsigned long)col);
+        tmp[n] = ':';
+        (void)b->append(tmp, n + 1u);
     }
+}
+
+/* Count newlines in [p, p + n) eight bytes at a time. */
+static size_t bgrep_count_nl(const char *p, size_t n) {
+    size_t cnt = 0;
+    size_t i = 0;
+    while (i + 8u <= n) {
+        unsigned long long w = 0;
+        __builtin_memcpy(&w, p + i, 8u);
+        unsigned long long x = w ^ 0x0a0a0a0a0a0a0a0aULL;
+        unsigned long long m = (x - 0x0101010101010101ULL) &
+                               ~x & 0x8080808080808080ULL;
+        cnt += (size_t)__builtin_popcountll(m);
+        i += 8u;
+    }
+    while (i < n) {
+        if (p[i] == '\n')
+            cnt++;
+        i++;
+    }
+    return cnt;
 }
 
 /* Scan one whole buffer for a literal and append this file's output to outb.
@@ -452,16 +491,12 @@ static int grep_scan_literal(const grep_scan_cfg *cfg, const char *data, size_t 
         if (len > 0u && ls[len - 1u] == '\r')
             len--;
         {
-            const char *q = data + newline_scan;
-            while (q < ls) {
-                const char *nl = (const char *)memchr(q, '\n',
-                                                     (size_t)(ls - q));
-                if (nl == (const char *)0)
-                    break;
-                line_no++;
-                q = nl + 1;
+            size_t at = newline_scan;
+            size_t upto = (size_t)(ls - data);
+            if (upto > at) {
+                line_no += bgrep_count_nl(data + at, upto - at);
+                newline_scan = upto;
             }
-            newline_scan = (size_t)(q - data);
         }
         lineno = line_no + 1u;
         count++;
