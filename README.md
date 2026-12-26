@@ -112,6 +112,7 @@ WASM smoke suite in `tests/wasm/`).
 | --- | --- | --- | --- | --- |
 | apps | **[python-parser](apps/python-parser/README.md)** | Zero-copy C+ Python parser and AST | Parse throughput vs CPython `ast` | ✅ shipped |
 | apps | **[cplusdb](apps/cplusdb/README.md)** | Single-file Git-style branching database with branch / diff / merge / restore | Branch, diff, merge and restore latency (vs `git` CLI) | ✅ shipped |
+| apps | **[credis](apps/credis/README.md)** | Redis-compatible in-memory data server (RESP2/RESP3, strings, lists, hashes, sets, zsets, expiry, pub/sub, MULTI/EXEC, snapshot + AOF) | `redis-benchmark` throughput vs `redis-server` 8.12.2; differential conformance against real Redis | ✅ shipped |
 | apps | **[rivet-actors](apps/rivet-actors/README.md)** | Durable realtime actor runtime | Messages/sec and recovery time with durable actors | ✅ shipped |
 | apps | **[stillroom-backend](apps/stillroom-backend/README.md)** | Minimal HTTP server | Tiny binary size and flat RSS after a post-benchmark load | ✅ shipped |
 | apps | **[catatui](apps/catatui/README.md)** | Terminal UI toolkit with a double-buffered cell grid | Full-screen frame render rate (200×60 cell grid) | ✅ shipped |
@@ -276,6 +277,7 @@ baseline details.
 | --- | --- | --- | --- |
 | **python-parser** | In-process lex + parse + AST: **2.452 ms** on a 23 KB / 793-line file (**9.4 MB/s**); full JSON-AST subprocess 10.882 ms | CPython 3.15 `ast.parse` 3.532 ms in-process (**1.44x faster**; 2.54x faster than a CPython subprocess) | [results](benchmarks/python-parser/results.md) |
 | **cplusdb** | `set` **7.74 ms**, `commit` **17.42 ms**, 500-line `diff` **37.11 ms** (medians); 200 records staged in 1.66 s | `git add` one file 22.53 ms; 200 files with git 4.76 s (**2.9x slower** than cplusdb) | [results](benchmarks/cplusdb/results.md) |
+| **credis** | `redis-benchmark` 100k×8 workloads (50 clients, pipeline 16, medians): **116k ops/s SET**, **127k GET**, **125k ZADD**; PING median **22.3 µs** | `redis-server` 8.12.2: SET 206k, GET 152k, ZADD 139k (**0.54x–0.90x slower** on 7 of 8 workloads, LPOP 1.08x); all 9 differential conformance suites match Redis | [results](benchmarks/credis/results.md) |
 | **rivet-actors** | **24,729 msg/s** on one persistent connection, p50 29 µs / p99 157 µs; restart with 2,025-entry log → first reply **13.3 ms** | Python JSON-lines server 19,580 msg/s (**1.3x**) | [results](benchmarks/rivet-actors/results.md) |
 | **stillroom-backend** | **8,205 req/s** sequential and **20,703 req/s** on 8 connections; spawn → first 200 **14.1 ms**; idle RSS 11.75 MB | Python `ThreadingHTTPServer` 5,046 / 13,141 req/s, 87.6 ms, 21.0 MB (1.6x–6.2x) | [results](benchmarks/stillroom-backend/results.md) |
 | **catatui** | **1,263.8 fps** diff writer at 200×60 (621 B/frame); **6,137.2 fps** at 80×24 | Naive full redraw 982.2 fps at 200×60 (1.29x slower, 34x more bytes/frame) | [results](benchmarks/catatui/results.md) |
