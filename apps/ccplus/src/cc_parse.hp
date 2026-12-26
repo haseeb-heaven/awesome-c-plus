@@ -1,0 +1,1920 @@
+/* ccplus parser: recursive-descent C11 parser producing the typed AST.
+ *
+ * Declarations, declarators (including function pointers), initializers,
+ * every statement form and the full expression precedence ladder.
+ */
+#ifndef CCPLUS_PARSE_HP
+#define CCPLUS_PARSE_HP
+
+#include "cc_pp.hp"
+#include "cc_ast.hp"
+
+/* ------------------------------------------------------------------ */
+/* Parse-time scope: typedef names and enumeration constants           */
+/* ------------------------------------------------------------------ */
+
+typedef struct PEntry {
+    char *name;
+    int kind; /* 0 typedef, 1 enum constant, 2 ordinary identifier */
+    int type_id;
+    long long val;
+} PEntry;
+
+typedef struct PScope {
+    PEntry *entries;
+    int n;
+    int cap;
+    struct PScope *parent;
+} PScope;
+
+typedef struct Parser {
+    TokVec *toks;
+    int pos;
+    PScope *scope;
+    char *last_params[32];
+    int last_nparams;
+    int last_variadic;
+    int last_has_proto;
+    int anon_counter;
+    int depth;
+    int n_errors_seen;
+} Parser;
+
+static Parser g_p;
+
+static PScope *pscope_new(PScope *parent) {
+    PScope *s = (PScope *)cc_alloc(sizeof(PScope));
+    s->entries = (PEntry *)0;
+    s->n = 0;
+    s->cap = 0;
+    s->parent = parent;
+    return s;
+}
+
+static void pscope_add(PScope *s, const char *name, int kind, int type_id, long long val) {
+    PEntry *e;
+    if (s->n >= s->cap) {
+        int next = s->cap == 0 ? 16 : s->cap * 2;
+        PEntry *grown = (PEntry *)cc_alloc((size_t)next * sizeof(PEntry));
+        int i;
+        for (i = 0; i < s->n; i++)
+            grown[i] = s->entries[i];
+        s->entries = grown;
+        s->cap = next;
+    }
+    e = &s->entries[s->n];
+    e->name = cc_strdup(name);
+    e->kind = kind;
+    e->type_id = type_id;
+    e->val = val;
+    s->n++;
+}
+
+static PEntry *pscope_lookup(PScope *s, const char *name) {
+    int i;
+    while (s != (PScope *)0) {
+        for (i = s->n - 1; i >= 0; i--) {
+            if (cc_streq(s->entries[i].name, name))
+                return &s->entries[i];
+        }
+        s = s->parent;
+    }
+    return (PEntry *)0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Token helpers                                                       */
+/* ------------------------------------------------------------------ */
+
+static CcTok *tok_at(Parser *p, int index) {
+    if (index < 0)
+        index = 0;
+    if (index >= p->toks->n)
+        index = p->toks->n - 1;
+    return &p->toks->items[index];
+}
+
+static CcTok *pk_at(Parser *p, int ahead) {
+    int i = p->pos + ahead;
+    if (i >= p->toks->n)
+        i = p->toks->n - 1;
+    if (i < 0)
+        i = 0;
+    return &p->toks->items[i];
+}
+
+static CcTok *pk(Parser *p) {
+    return pk_at(p, 0);
+}
+
+static int at_eof(Parser *p) {
+    return pk(p)->kind == TK_EOF;
+}
+
+static int pk_is(Parser *p, const char *s) {
+    CcTok *t = pk(p);
+    if (t->kind == TK_PUNCT || t->kind == TK_IDENT)
+        return cc_streq(t->text, s);
+    return 0;
+}
+
+static int pk_is_at(Parser *p, int ahead, const char *s) {
+    CcTok *t = pk_at(p, ahead);
+    if (t->kind == TK_PUNCT || t->kind == TK_IDENT)
+        return cc_streq(t->text, s);
+    return 0;
+}
+
+static const char *p_tok_desc(CcTok *t) {
+    if (t->kind == TK_EOF)
+        return "end of file";
+    return cc_fmt("'%s'", t->text);
+}
+
+static int match(Parser *p, const char *s) {
+    if (pk_is(p, s)) {
+        if (pk(p)->kind != TK_EOF)
+            p->pos++;
+        return 1;
+    }
+    return 0;
+}
+
+static CcTok advance_tok(Parser *p) {
+    CcTok t = *pk(p);
+    if (pk(p)->kind != TK_EOF)
+        p->pos++;
+    return t;
+}
+
+static void p_error(Parser *p, const char *msg) {
+    CcTok *t = pk(p);
+    diag_error(t->file, t->line, t->col, msg);
+}
+
+static int expect(Parser *p, const char *s) {
+    if (match(p, s))
+        return 1;
+    {
+        CcTok *t = pk(p);
+        diag_error(t->file, t->line, t->col, cc_fmt("expected '%s' before %s", s, p_tok_desc(t)));
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Forward declarations                                                */
+/* ------------------------------------------------------------------ */
+
+static int parse_expr(Parser *p);
+static int parse_assign(Parser *p);
+static int parse_cond(Parser *p);
+static int parse_cast(Parser *p);
+static int parse_unary(Parser *p);
+static int parse_initializer(Parser *p);
+static int parse_statement(Parser *p);
+static int p_declarator(Parser *p, int ty, char **out_name);
+static int parse_type_name(Parser *p, char **out_name);
+static long long p_const_eval(Parser *p, int nid, int *ok);
+static void parse_declaration(Parser *p, Node *container, int top_level);
+static int parse_func_def(Parser *p, Node *container, int storage, int type_id, const CcTok *name_tok);
+static void p_record_enum_const(Parser *p, const char *name, long long val);
+
+/* ------------------------------------------------------------------ */
+/* Type specifier keywords                                             */
+/* ------------------------------------------------------------------ */
+
+static int is_type_keyword(const char *s) {
+    return cc_streq(s, "void") || cc_streq(s, "char") || cc_streq(s, "short") || cc_streq(s, "int") ||
+           cc_streq(s, "long") || cc_streq(s, "float") || cc_streq(s, "double") || cc_streq(s, "signed") ||
+           cc_streq(s, "unsigned") || cc_streq(s, "_Bool") || cc_streq(s, "struct") || cc_streq(s, "union") ||
+           cc_streq(s, "enum");
+}
+
+static int is_qualifier_keyword(const char *s) {
+    return cc_streq(s, "const") || cc_streq(s, "volatile") || cc_streq(s, "restrict") || cc_streq(s, "_Atomic");
+}
+
+static int is_storage_keyword(const char *s) {
+    return cc_streq(s, "typedef") || cc_streq(s, "extern") || cc_streq(s, "static") || cc_streq(s, "auto") ||
+           cc_streq(s, "register") || cc_streq(s, "inline") || cc_streq(s, "_Noreturn") ||
+           cc_streq(s, "_Thread_local");
+}
+
+static int is_typedef_name(Parser *p, CcTok *t) {
+    PEntry *e;
+    if (t->kind != TK_IDENT)
+        return 0;
+    e = pscope_lookup(p->scope, t->text);
+    if (e == (PEntry *)0)
+        return 0;
+    return e->kind == 0;
+}
+
+static int tok_is_decl_start(Parser *p, CcTok *t) {
+    if (t->kind == TK_IDENT) {
+        if (is_type_keyword(t->text) || is_qualifier_keyword(t->text) || is_storage_keyword(t->text))
+            return 1;
+        if (cc_streq(t->text, "_Alignas") || cc_streq(t->text, "_Static_assert"))
+            return 1;
+        return is_typedef_name(p, t);
+    }
+    return 0;
+}
+
+static int is_decl_start(Parser *p) {
+    return tok_is_decl_start(p, pk(p));
+}
+
+/* ------------------------------------------------------------------ */
+/* Struct / union / enum specifiers                                    */
+/* ------------------------------------------------------------------ */
+
+static int parse_struct_spec(Parser *p, int is_union, int *out_node);
+static int parse_enum_spec(Parser *p, int *out_node);
+
+static int p_declarator_abstract(Parser *p, int ty) {
+    char *name;
+    return p_declarator(p, ty, &name);
+}
+
+/* specifier-qualifier-list is a declspec without storage classes. */
+typedef struct DeclSpec {
+    int storage;
+    int type_id;
+    int is_const;
+    int is_volatile;
+    int is_restrict;
+    int record_node;
+    int has_type;
+} DeclSpec;
+
+static void parse_declspec(Parser *p, DeclSpec *ds) {
+    int n_void = 0, n_char = 0, n_short = 0, n_int = 0, n_long = 0, n_float = 0, n_double = 0;
+    int n_signed = 0, n_unsigned = 0, n_bool = 0, n_complex = 0;
+    int base_type = 0;
+    int got_typedef_name = 0;
+    ds->storage = 0;
+    ds->is_const = 0;
+    ds->is_volatile = 0;
+    ds->is_restrict = 0;
+    ds->record_node = -1;
+    ds->has_type = 0;
+
+    for (;;) {
+        CcTok *t = pk(p);
+        if (t->kind == TK_IDENT) {
+            if (cc_streq(t->text, "typedef")) {
+                ds->storage |= SC_TYPEDEF;
+                p->pos++;
+                continue;
+            }
+            if (cc_streq(t->text, "extern")) {
+                ds->storage |= SC_EXTERN;
+                p->pos++;
+                continue;
+            }
+            if (cc_streq(t->text, "static")) {
+                ds->storage |= SC_STATIC;
+                p->pos++;
+                continue;
+            }
+            if (cc_streq(t->text, "auto")) {
+                ds->storage |= SC_AUTO;
+                p->pos++;
+                continue;
+            }
+            if (cc_streq(t->text, "register")) {
+                ds->storage |= SC_REGISTER;
+                p->pos++;
+                continue;
+            }
+            if (cc_streq(t->text, "inline")) {
+                ds->storage |= SC_INLINE;
+                p->pos++;
+                continue;
+            }
+            if (cc_streq(t->text, "_Noreturn")) {
+                ds->storage |= SC_NORETURN;
+                p->pos++;
+                continue;
+            }
+            if (cc_streq(t->text, "_Thread_local")) {
+                p->pos++;
+                continue;
+            }
+            if (cc_streq(t->text, "const")) {
+                ds->is_const = 1;
+                p->pos++;
+                continue;
+            }
+            if (cc_streq(t->text, "volatile")) {
+                ds->is_volatile = 1;
+                p->pos++;
+                continue;
+            }
+            if (cc_streq(t->text, "restrict") || cc_streq(t->text, "_Atomic")) {
+                if (cc_streq(t->text, "restrict"))
+                    ds->is_restrict = 1;
+                p->pos++;
+                continue;
+            }
+            if (cc_streq(t->text, "void")) {
+                n_void++;
+                p->pos++;
+                continue;
+            }
+            if (cc_streq(t->text, "char")) {
+                n_char++;
+                p->pos++;
+                continue;
+            }
+            if (cc_streq(t->text, "short")) {
+                n_short++;
+                p->pos++;
+                continue;
+            }
+            if (cc_streq(t->text, "int")) {
+                n_int++;
+                p->pos++;
+                continue;
+            }
+            if (cc_streq(t->text, "long")) {
+                n_long++;
+                p->pos++;
+                continue;
+            }
+            if (cc_streq(t->text, "float")) {
+                n_float++;
+                p->pos++;
+                continue;
+            }
+            if (cc_streq(t->text, "double")) {
+                n_double++;
+                p->pos++;
+                continue;
+            }
+            if (cc_streq(t->text, "signed") || cc_streq(t->text, "__signed__")) {
+                n_signed++;
+                p->pos++;
+                continue;
+            }
+            if (cc_streq(t->text, "unsigned")) {
+                n_unsigned++;
+                p->pos++;
+                continue;
+            }
+            if (cc_streq(t->text, "_Bool")) {
+                n_bool++;
+                p->pos++;
+                continue;
+            }
+            if (cc_streq(t->text, "_Complex")) {
+                n_complex++;
+                p->pos++;
+                continue;
+            }
+            if (cc_streq(t->text, "struct") || cc_streq(t->text, "union")) {
+                int is_union = cc_streq(t->text, "union");
+                int rid;
+                int node_id = -1;
+                p->pos++;
+                rid = parse_struct_spec(p, is_union, &node_id);
+                if (rid >= 0) {
+                    base_type = is_union ? ty_union(rid) : ty_struct(rid);
+                    ds->has_type = 1;
+                }
+                if (node_id >= 0)
+                    ds->record_node = node_id;
+                continue;
+            }
+            if (cc_streq(t->text, "enum")) {
+                int node_id = -1;
+                p->pos++;
+                {
+                    int rid = parse_enum_spec(p, &node_id);
+                    if (rid >= 0) {
+                        base_type = ty_enum(rid);
+                        ds->has_type = 1;
+                    }
+                }
+                if (node_id >= 0)
+                    ds->record_node = node_id;
+                continue;
+            }
+        }
+        if (t->kind == TK_IDENT && base_type == 0 && !n_void && !n_char && !n_short && !n_int && !n_long &&
+            !n_float && !n_double && !n_signed && !n_unsigned && !n_bool && !got_typedef_name) {
+            PEntry *e = pscope_lookup(p->scope, t->text);
+            if (e != (PEntry *)0 && e->kind == 0) {
+                base_type = e->type_id;
+                got_typedef_name = 1;
+                ds->has_type = 1;
+                p->pos++;
+                continue;
+            }
+        }
+        if (t->kind == TK_IDENT && cc_streq(t->text, "_Alignas")) {
+            p->pos++;
+            if (match(p, "(")) {
+                if (is_decl_start(p)) {
+                    parse_type_name(p, (char **)0);
+                } else {
+                    parse_expr(p);
+                }
+                expect(p, ")");
+            }
+            continue;
+        }
+        break;
+    }
+
+    if (base_type == 0) {
+        if (n_void)
+            base_type = TY_VOID;
+        else if (n_bool)
+            base_type = TY_BOOL;
+        else if (n_float)
+            base_type = TY_FLOAT;
+        else if (n_double)
+            base_type = n_long > 0 ? TY_LDOUBLE : TY_DOUBLE;
+        else if (n_char)
+            base_type = n_unsigned > 0 ? TY_UCHAR : (n_signed > 0 ? TY_SCHAR : TY_CHAR);
+        else if (n_short)
+            base_type = n_unsigned > 0 ? TY_USHORT : TY_SHORT;
+        else if (n_long >= 2)
+            base_type = n_unsigned > 0 ? TY_ULLONG : TY_LLONG;
+        else if (n_long == 1)
+            base_type = n_unsigned > 0 ? TY_ULONG : TY_LONG;
+        else if (n_int || n_signed || n_unsigned)
+            base_type = n_unsigned > 0 ? TY_UINT : TY_INT;
+    }
+    if (n_complex > 0)
+        diag_error(pk(p)->file, pk(p)->line, pk(p)->col, "_Complex is not supported by ccplus");
+
+    if (base_type == 0) {
+        if (ds->storage == 0 && !ds->is_const && !ds->is_volatile && !ds->is_restrict) {
+            CcTok *t = pk(p);
+            diag_error(t->file, t->line, t->col, cc_fmt("expected a type specifier before %s", p_tok_desc(t)));
+        } else {
+            CcTok *t = pk(p);
+            diag_error(t->file, t->line, t->col, cc_fmt("missing type specifier before %s", p_tok_desc(t)));
+        }
+        base_type = TY_INT;
+    }
+    if (ds->is_const || ds->is_volatile || ds->is_restrict)
+        base_type = ty_with_qual(base_type, ds->is_const, ds->is_volatile, ds->is_restrict);
+    ds->type_id = base_type;
+    ds->has_type = 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* Declarators                                                         */
+/* ------------------------------------------------------------------ */
+
+static int p_type_suffix(Parser *p, int ty);
+
+static int p_pointer_part(Parser *p, int ty) {
+    while (pk_is(p, "*")) {
+        int is_const = 0, is_vol = 0, is_res = 0;
+        p->pos++;
+        while (pk_is(p, "const") || pk_is(p, "volatile") || pk_is(p, "restrict") || pk_is(p, "_Atomic")) {
+            if (pk_is(p, "const"))
+                is_const = 1;
+            else if (pk_is(p, "volatile"))
+                is_vol = 1;
+            else if (pk_is(p, "restrict"))
+                is_res = 1;
+            p->pos++;
+        }
+        ty = ty_ptr(ty);
+        if (is_const || is_vol || is_res)
+            ty = ty_with_qual(ty, is_const, is_vol, is_res);
+    }
+    return ty;
+}
+
+/* Parse a declarator; returns the resulting type id and sets *out_name. */
+static int p_declarator(Parser *p, int ty, char **out_name) {
+    ty = p_pointer_part(p, ty);
+    if (pk_is(p, "(")) {
+        int save;
+        int inner_ty;
+        int result;
+        save = p->pos;
+        p->pos++;
+        if (!is_decl_start(p) && !pk_is(p, "*") && !pk_is(p, "(") && !pk_is(p, ")")) {
+            /* parameter list of an abstract function declarator: not a nested declarator */
+            p->pos = save;
+        } else {
+            if (pk_is(p, ")")) {
+                /* "( )" abstract function declarator, e.g. int f(void) is handled below;
+                 * here "()" means a function type with no prototype */
+                p->pos = save;
+            } else {
+                char *dummy = (char *)0;
+                p_declarator(p, TY_INT, &dummy);
+                if (pk_is(p, ")")) {
+                    int after_suffix;
+                    p->pos++;
+                    ty = p_type_suffix(p, ty);
+                    after_suffix = p->pos;
+                    p->pos = save + 1;
+                    inner_ty = p_declarator(p, ty, out_name);
+                    if (pk_is(p, ")"))
+                        p->pos++;
+                    p->pos = after_suffix;
+                    result = inner_ty;
+                    return result;
+                }
+                /* Not a nested declarator (e.g. a parameter list): rewind. */
+                p->pos = save;
+            }
+        }
+    }
+    if (pk(p)->kind == TK_IDENT && !is_type_keyword(pk(p)->text)) {
+        *out_name = cc_strdup(pk(p)->text);
+        p->pos++;
+    } else {
+        *out_name = (char *)0;
+    }
+    ty = p_type_suffix(p, ty);
+    return ty;
+}
+
+static int p_type_suffix(Parser *p, int ty) {
+    if (pk_is(p, "[")) {
+        int len;
+        int save;
+        p->pos++;
+        while (pk_is(p, "static") || pk_is(p, "const") || pk_is(p, "volatile") || pk_is(p, "restrict"))
+            p->pos++;
+        if (pk_is(p, "]")) {
+            p->pos++;
+            return ty_array(p_type_suffix(p, ty), -1);
+        }
+        save = p->pos;
+        {
+            int e = parse_assign(p);
+            int ok;
+            long long v;
+            v = p_const_eval(p, e, &ok);
+            if (!ok) {
+                diag_error(tok_at(p, save)->file, tok_at(p, save)->line, tok_at(p, save)->col,
+                           "array size must be an integer constant expression");
+                v = -1;
+            } else if (v < 0) {
+                diag_error(tok_at(p, save)->file, tok_at(p, save)->line, tok_at(p, save)->col,
+                           "array size must be non-negative");
+                v = -1;
+            }
+            len = (int)v;
+        }
+        expect(p, "]");
+        return ty_array(p_type_suffix(p, ty), len);
+    }
+    if (pk_is(p, "(")) {
+        int params[64];
+        int nparams = 0;
+        int variadic = 0;
+        int has_proto = 1;
+        int i;
+        int ft;
+        char *names[64];
+        for (i = 0; i < 64; i++)
+            names[i] = (char *)0;
+        p->pos++;
+        if (pk_is(p, ")")) {
+            p->pos++;
+            for (i = 0; i < 32; i++)
+                p->last_params[i] = (char *)0;
+            p->last_nparams = 0;
+            p->last_variadic = 0;
+            p->last_has_proto = 0;
+            return ty_func(p_type_suffix(p, ty), params, 0, 0, 0);
+        }
+        if (pk_is(p, "void") && pk_is_at(p, 1, ")")) {
+            p->pos += 2;
+            for (i = 0; i < 32; i++)
+                p->last_params[i] = (char *)0;
+            p->last_nparams = 0;
+            p->last_variadic = 0;
+            p->last_has_proto = 1;
+            return ty_func(p_type_suffix(p, ty), params, 0, 0, 1);
+        }
+        for (;;) {
+            if (pk_is(p, "...")) {
+                variadic = 1;
+                p->pos++;
+                break;
+            }
+            {
+                DeclSpec pds;
+                char *pname = (char *)0;
+                int pty;
+                parse_declspec(p, &pds);
+                pty = p_declarator(p, pds.type_id, &pname);
+                /* arrays in parameters decay to pointers */
+                if (ty_is_array(pty))
+                    pty = ty_decay(pty);
+                if (ty_is_func(pty))
+                    pty = ty_decay(pty);
+                if (nparams < 64) {
+                    params[nparams] = pty;
+                    names[nparams] = pname;
+                    nparams++;
+                }
+            }
+            if (match(p, ","))
+                continue;
+            break;
+        }
+        expect(p, ")");
+        for (i = 0; i < 32; i++)
+            p->last_params[i] = i < nparams ? names[i] : (char *)0;
+        p->last_variadic = variadic;
+        p->last_nparams = nparams;
+        p->last_has_proto = has_proto;
+        ft = ty_func(p_type_suffix(p, ty), params, nparams, variadic, has_proto);
+        return ft;
+    }
+    return ty;
+}
+
+/* Parse a type-name (for casts, sizeof, compound literals). */
+static int parse_type_name(Parser *p, char **out_name) {
+    DeclSpec ds;
+    char *name = (char *)0;
+    int ty;
+    parse_declspec(p, &ds);
+    ty = p_declarator(p, ds.type_id, &name);
+    if (out_name != (char **)0)
+        *out_name = name;
+    return ty;
+}
+
+/* ------------------------------------------------------------------ */
+/* Constant expressions                                                */
+/* ------------------------------------------------------------------ */
+
+static long long p_const_eval(Parser *p, int nid, int *ok) {
+    Node *n = nd(nid);
+    *ok = 1;
+    if (n == (Node *)0) {
+        *ok = 0;
+        return 0;
+    }
+    switch (n->kind) {
+    case ND_INT:
+    case ND_CHAR:
+        return n->ival;
+    case ND_FLOAT:
+        *ok = 0;
+        return 0;
+    case ND_IDENT: {
+        PEntry *e = pscope_lookup(p->scope, n->name);
+        if (e != (PEntry *)0 && e->kind == 1)
+            return e->val;
+        *ok = 0;
+        return 0;
+    }
+    case ND_UNARY: {
+        int k = 1;
+        long long v = p_const_eval(p, n->a, &k);
+        if (!k) {
+            *ok = 0;
+            return 0;
+        }
+        if (cc_streq(n->name, "-"))
+            return -v;
+        if (cc_streq(n->name, "+"))
+            return v;
+        if (cc_streq(n->name, "~"))
+            return ~v;
+        if (cc_streq(n->name, "!"))
+            return !v;
+        *ok = 0;
+        return 0;
+    }
+    case ND_BINARY: {
+        int ka = 1, kb = 1;
+        long long a = p_const_eval(p, n->a, &ka);
+        long long b = p_const_eval(p, n->b, &kb);
+        const char *op = n->name;
+        if (!ka || !kb) {
+            *ok = 0;
+            return 0;
+        }
+        if (cc_streq(op, "+"))
+            return a + b;
+        if (cc_streq(op, "-"))
+            return a - b;
+        if (cc_streq(op, "*"))
+            return a * b;
+        if (cc_streq(op, "/")) {
+            if (b == 0) {
+                *ok = 0;
+                return 0;
+            }
+            return a / b;
+        }
+        if (cc_streq(op, "%")) {
+            if (b == 0) {
+                *ok = 0;
+                return 0;
+            }
+            return a % b;
+        }
+        if (cc_streq(op, "<<"))
+            return a << (b & 63);
+        if (cc_streq(op, ">>"))
+            return a >> (b & 63);
+        if (cc_streq(op, "<"))
+            return a < b;
+        if (cc_streq(op, ">"))
+            return a > b;
+        if (cc_streq(op, "<="))
+            return a <= b;
+        if (cc_streq(op, ">="))
+            return a >= b;
+        if (cc_streq(op, "=="))
+            return a == b;
+        if (cc_streq(op, "!="))
+            return a != b;
+        if (cc_streq(op, "&"))
+            return a & b;
+        if (cc_streq(op, "^"))
+            return a ^ b;
+        if (cc_streq(op, "|"))
+            return a | b;
+        if (cc_streq(op, "&&"))
+            return a && b;
+        if (cc_streq(op, "||"))
+            return a || b;
+        *ok = 0;
+        return 0;
+    }
+    case ND_COND: {
+        int k = 1;
+        long long c = p_const_eval(p, n->a, &k);
+        if (!k) {
+            *ok = 0;
+            return 0;
+        }
+        return c ? p_const_eval(p, n->b, ok) : p_const_eval(p, n->c, ok);
+    }
+    case ND_CAST: {
+        long long v = p_const_eval(p, n->a, ok);
+        if (!*ok)
+            return 0;
+        if (ty_is_integer(n->type_id))
+            return v;
+        if (ty_is_float(n->type_id))
+            return v;
+        *ok = 0;
+        return 0;
+    }
+    case ND_SIZEOF_TYPE:
+        return (long long)ty_size(n->type_id);
+    case ND_SIZEOF_EXPR: {
+        int t = nd(n->a) != (Node *)0 ? nd(n->a)->type_id : 0;
+        (void)t;
+        *ok = 0;
+        return 0;
+    }
+    case ND_ALIGNOF:
+        return 4;
+    default:
+        *ok = 0;
+        return 0;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Struct / union / enum                                               */
+/* ------------------------------------------------------------------ */
+
+static void p_record_enum_const(Parser *p, const char *name, long long val) {
+    pscope_add(p->scope, name, 1, TY_INT, val);
+}
+
+static int parse_struct_spec(Parser *p, int is_union, int *out_node) {
+    char *tag = (char *)0;
+    int rid = -1;
+    int node_id;
+    Node *sn;
+    int i;
+    if (out_node != (int *)0)
+        *out_node = -1;
+    if (pk(p)->kind == TK_IDENT && !is_type_keyword(pk(p)->text)) {
+        tag = cc_strdup(pk(p)->text);
+        p->pos++;
+        for (i = 0; i < g_record_count; i++) {
+            Record *r = rec_get(i);
+            if (r->kind == (is_union ? REC_UNION : REC_STRUCT) && r->tag != (char *)0 && cc_streq(r->tag, tag)) {
+                rid = i;
+                break;
+            }
+        }
+    }
+    if (!pk_is(p, "{")) {
+        if (rid < 0)
+            rid = rec_new(is_union ? REC_UNION : REC_STRUCT, tag, -1);
+        return rid;
+    }
+    if (rid < 0)
+        rid = rec_new(is_union ? REC_UNION : REC_STRUCT, tag, -1);
+    {
+        CcTok *t = pk(p);
+        sn = nd_new(ND_STRUCT, t);
+        node_id = nd_id(sn);
+        if (out_node != (int *)0)
+            *out_node = node_id;
+        sn->n1 = is_union ? 1 : 0;
+        if (tag != (char *)0)
+            nd_set_name(sn, tag);
+        p->pos++; /* '{' */
+        while (!pk_is(p, "}") && !at_eof(p)) {
+            if (match(p, ";")) {
+                if (rec_get(rid)->nfields > 0 || 1)
+                    diag_warn(pk(p)->file, pk(p)->line, pk(p)->col, "extra ';' inside struct");
+                continue;
+            }
+            if (pk_is(p, "_Static_assert")) {
+                /* evaluate and skip */
+                int save_err = g_error_count;
+                p->pos++;
+                expect(p, "(");
+                {
+                    int e = parse_assign(p);
+                    int ok;
+                    long long v = p_const_eval(p, e, &ok);
+                    if (ok && v == 0)
+                        diag_error(pk(p)->file, pk(p)->line, pk(p)->col, "static assertion failed");
+                }
+                while (!pk_is(p, ")") && !at_eof(p))
+                    p->pos++;
+                match(p, ")");
+                expect(p, ";");
+                (void)save_err;
+                continue;
+            }
+            {
+                DeclSpec fds;
+                int progress_guard = p->pos;
+                parse_declspec(p, &fds);
+                if (fds.record_node >= 0)
+                    nd_push(sn, fds.record_node);
+                if (pk_is(p, ";")) {
+                    /* anonymous struct/union member */
+                    p->pos++;
+                    rec_add_field(rid, (const char *)0, fds.type_id, -1, -1);
+                    continue;
+                }
+                for (;;) {
+                    char *fname = (char *)0;
+                    int fty;
+                    int bitw = -1;
+                    int fidx;
+                    fty = p_declarator(p, fds.type_id, &fname);
+                    if (match(p, ":")) {
+                        int e = parse_cond(p);
+                        int ok;
+                        long long v = p_const_eval(p, e, &ok);
+                        if (!ok) {
+                            diag_error(pk(p)->file, pk(p)->line, pk(p)->col, "bit-field width must be a constant");
+                        }
+                        bitw = ok ? (int)v : 0;
+                    }
+                    fidx = rec_get(rid)->nfields;
+                    rec_add_field(rid, fname, fty, bitw, -1);
+                    {
+                        CcTok *ft = pk(p);
+                        Node *fn = nd_new(ND_FIELD, ft);
+                        fn->type_id = fty;
+                        if (fname != (char *)0)
+                            nd_set_name(fn, fname);
+                        fn->n1 = bitw;
+                        nd_push(sn, nd_id(fn));
+                    }
+                    (void)fidx;
+                    if (match(p, ","))
+                        continue;
+                    break;
+                }
+                expect(p, ";");
+                if (p->pos == progress_guard) {
+                    p->pos++;
+                }
+            }
+        }
+        expect(p, "}");
+        rec_get(rid)->complete = 1;
+        rec_get(rid)->node = node_id;
+        /* compute layout (used for sizeof / diagnostics) */
+        {
+            Record *r = rec_get(rid);
+            int off = 0;
+            int max_align = 1;
+            for (i = 0; i < r->nfields; i++) {
+                int sz = ty_size(r->fields[i].type_id);
+                int al = sz > 8 ? 8 : (sz > 0 ? sz : 1);
+                if (al > max_align)
+                    max_align = al;
+                if (is_union) {
+                    if (sz > r->size)
+                        r->size = sz;
+                } else {
+                    if (al > 1 && off % al != 0)
+                        off += al - (off % al);
+                    off += sz;
+                }
+            }
+            if (!is_union) {
+                if (max_align > 1 && off % max_align != 0)
+                    off += max_align - (off % max_align);
+                r->size = off;
+            }
+            r->align = max_align;
+        }
+        sn->n2 = 1;
+        sn->type_id = is_union ? ty_union(rid) : ty_struct(rid);
+        sn->n3 = rid;
+        return rid;
+    }
+}
+
+static int parse_enum_spec(Parser *p, int *out_node) {
+    char *tag = (char *)0;
+    int rid = -1;
+    int i;
+    Node *en;
+    long long next_val = 0;
+    if (out_node != (int *)0)
+        *out_node = -1;
+    if (pk(p)->kind == TK_IDENT && !is_type_keyword(pk(p)->text)) {
+        tag = cc_strdup(pk(p)->text);
+        p->pos++;
+        for (i = 0; i < g_record_count; i++) {
+            Record *r = rec_get(i);
+            if (r->kind == REC_ENUM && r->tag != (char *)0 && cc_streq(r->tag, tag)) {
+                rid = i;
+                break;
+            }
+        }
+    }
+    if (!pk_is(p, "{")) {
+        if (rid < 0)
+            rid = rec_new(REC_ENUM, tag, -1);
+        return rid;
+    }
+    if (rid < 0)
+        rid = rec_new(REC_ENUM, tag, -1);
+    en = nd_new(ND_ENUM, pk(p));
+    if (out_node != (int *)0)
+        *out_node = nd_id(en);
+    if (tag != (char *)0)
+        nd_set_name(en, tag);
+    p->pos++; /* '{' */
+    while (!pk_is(p, "}") && !at_eof(p)) {
+        CcTok *nt;
+        char *name;
+        long long val;
+        Node *ev;
+        if (pk(p)->kind != TK_IDENT) {
+            p_error(p, cc_fmt("expected enumerator name before %s", p_tok_desc(pk(p))));
+            break;
+        }
+        nt = pk(p);
+        name = cc_strdup(nt->text);
+        p->pos++;
+        if (match(p, "=")) {
+            int e = parse_cond(p);
+            int ok;
+            val = p_const_eval(p, e, &ok);
+            if (!ok) {
+                diag_error(nt->file, nt->line, nt->col, cc_fmt("enumerator value for '%s' is not a constant", name));
+                val = next_val;
+            }
+        } else {
+            val = next_val;
+        }
+        next_val = val + 1;
+        p_record_enum_const(p, name, val);
+        ev = nd_new(ND_ENUMERATOR, nt);
+        nd_set_name(ev, name);
+        ev->ival = val;
+        ev->type_id = TY_INT;
+        nd_push(en, nd_id(ev));
+        if (!match(p, ","))
+            break;
+    }
+    expect(p, "}");
+    rec_get(rid)->complete = 1;
+    return rid;
+}
+
+/* ------------------------------------------------------------------ */
+/* Initializers                                                        */
+/* ------------------------------------------------------------------ */
+
+static int parse_initializer(Parser *p) {
+    if (pk_is(p, "{")) {
+        CcTok *t = pk(p);
+        Node *il = nd_new(ND_INIT_LIST, t);
+        p->pos++;
+        while (!pk_is(p, "}") && !at_eof(p)) {
+            Node *item;
+            int guard = p->pos;
+            item = nd_new(ND_INIT_ITEM, pk(p));
+            /* designators */
+            while (pk_is(p, ".") || pk_is(p, "[")) {
+                if (match(p, ".")) {
+                    CcTok *ft = pk(p);
+                    if (ft->kind == TK_IDENT) {
+                        Node *dg = nd_new(ND_DESIG, ft);
+                        dg->n1 = 0;
+                        nd_set_name(dg, ft->text);
+                        p->pos++;
+                        nd_push(item, nd_id(dg));
+                    } else {
+                        p_error(p, "expected field name in designator");
+                        break;
+                    }
+                } else {
+                    p->pos++;
+                    {
+                        int e = parse_cond(p);
+                        Node *dg = nd_new(ND_DESIG, pk(p));
+                        dg->n1 = 1;
+                        dg->a = e;
+                        nd_push(item, nd_id(dg));
+                    }
+                    expect(p, "]");
+                }
+            }
+            if (pk_is(p, ".") || pk_is(p, "[") || match(p, "=")) {
+                item->a = parse_initializer(p);
+            } else {
+                item->a = parse_initializer(p);
+            }
+            nd_push(il, nd_id(item));
+            if (!match(p, ","))
+                break;
+            if (p->pos == guard) {
+                p->pos++;
+            }
+        }
+        expect(p, "}");
+        return nd_id(il);
+    }
+    return parse_assign(p);
+}
+
+/* ------------------------------------------------------------------ */
+/* Expressions                                                         */
+/* ------------------------------------------------------------------ */
+
+static int new_binary(Parser *p, const char *op, int lhs, int rhs, const CcTok *t) {
+    Node *n = nd_new(ND_BINARY, t);
+    nd_set_name(n, op);
+    n->a = lhs;
+    n->b = rhs;
+    return nd_id(n);
+}
+
+static int parse_primary(Parser *p) {
+    CcTok *t = pk(p);
+    if (t->kind == TK_NUM) {
+        const char *s = t->text;
+        int is_float = 0;
+        int i;
+        for (i = 0; s[i] != '\0'; i++) {
+            if (s[i] == '.' || s[i] == 'e' || s[i] == 'E' || s[i] == 'p' || s[i] == 'P')
+                is_float = 1;
+        }
+        /* hex integer constants may contain 'e'/'E' as a digit */
+        if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+            int has_p = 0, has_dot = 0;
+            for (i = 0; s[i] != '\0'; i++) {
+                if (s[i] == 'p' || s[i] == 'P')
+                    has_p = 1;
+                if (s[i] == '.')
+                    has_dot = 1;
+            }
+            is_float = has_p || has_dot;
+        }
+        if (s[0] == '0' && (s[1] == 'b' || s[1] == 'B'))
+            is_float = 0;
+        p->pos++;
+        if (is_float) {
+            Node *n = nd_new(ND_FLOAT, t);
+            n->fval = strtod(s, (char **)0);
+            return nd_id(n);
+        }
+        {
+            long long v;
+            int uns, ok;
+            Node *n;
+            cc_parse_int_text(s, &v, &uns, &ok);
+            if (!ok) {
+                diag_error(t->file, t->line, t->col, cc_fmt("invalid integer constant '%s'", s));
+                v = 0;
+            }
+            n = nd_new(ND_INT, t);
+            n->ival = v;
+            n->n1 = uns;
+            n->type_id = uns ? TY_ULLONG : TY_LONG;
+            return nd_id(n);
+        }
+    }
+    if (t->kind == TK_CHAR) {
+        int val;
+        int i;
+        const char *s = t->text;
+        size_t len = strlen(s);
+        p->pos++;
+        val = 0;
+        i = 1;
+        while (i < (int)len - 1) {
+            int c;
+            if (s[i] == '\\' && i + 1 < (int)len - 1) {
+                char e = s[i + 1];
+                if (e == 'n')
+                    c = '\n';
+                else if (e == 't')
+                    c = '\t';
+                else if (e == 'r')
+                    c = '\r';
+                else if (e == '0')
+                    c = 0;
+                else if (e == '\\')
+                    c = '\\';
+                else if (e == '\'')
+                    c = '\'';
+                else if (e == '"')
+                    c = '"';
+                else if (e == 'a')
+                    c = '\a';
+                else if (e == 'b')
+                    c = '\b';
+                else if (e == 'f')
+                    c = '\f';
+                else if (e == 'v')
+                    c = '\v';
+                else if (e == '?')
+                    c = '?';
+                else if (e == 'x') {
+                    int v = 0, j = i + 2;
+                    while (j < (int)len - 1 && cc_is_xdigit(s[j])) {
+                        int c2 = s[j];
+                        int d = (c2 >= '0' && c2 <= '9') ? c2 - '0' : ((c2 >= 'a' && c2 <= 'f') ? c2 - 'a' + 10 : c2 - 'A' + 10);
+                        v = v * 16 + d;
+                        j++;
+                    }
+                    c = v;
+                    i = j - 2;
+                } else if (e >= '0' && e <= '7') {
+                    int v = 0, j = i + 1, k = 0;
+                    while (j < (int)len - 1 && s[j] >= '0' && s[j] <= '7' && k < 3) {
+                        v = v * 8 + (s[j] - '0');
+                        j++;
+                        k++;
+                    }
+                    c = v;
+                    i = j - 2;
+                } else {
+                    c = e;
+                }
+                i += 2;
+            } else {
+                c = (unsigned char)s[i];
+                i++;
+            }
+            val = (val << 8) | (c & 0xff);
+        }
+        {
+            Node *n = nd_new(ND_CHAR, t);
+            n->ival = val;
+            n->type_id = TY_INT;
+            return nd_id(n);
+        }
+    }
+    if (t->kind == TK_STR) {
+        StrBuf sb;
+        Node *n;
+        sb.init();
+        while (pk(p)->kind == TK_STR) {
+            const char *s = pk(p)->text;
+            size_t len = strlen(s);
+            sb.append_n(s + 1, (int)(len >= 2 ? len - 2 : 0));
+            p->pos++;
+        }
+        n = nd_new(ND_STRING, t);
+        n->name = cc_strdup(sb.cstr());
+        sb.free_all();
+        return nd_id(n);
+    }
+    if (t->kind == TK_IDENT && !is_type_keyword(t->text)) {
+        Node *n;
+        if (cc_streq(t->text, "sizeof"))
+            return parse_unary(p);
+        if (cc_streq(t->text, "_Alignof"))
+            return parse_unary(p);
+        p->pos++;
+        n = nd_new(ND_IDENT, t);
+        nd_set_name(n, t->text);
+        return nd_id(n);
+    }
+    if (pk_is(p, "(")) {
+        int e;
+        p->pos++;
+        e = parse_expr(p);
+        expect(p, ")");
+        return e;
+    }
+    p_error(p, cc_fmt("expected expression before %s", p_tok_desc(t)));
+    if (!at_eof(p))
+        p->pos++;
+    {
+        Node *n = nd_new(ND_NOP, t);
+        return nd_id(n);
+    }
+}
+
+static int parse_postfix(Parser *p) {
+    int e = parse_primary(p);
+    for (;;) {
+        CcTok *t = pk(p);
+        if (pk_is(p, "[")) {
+            Node *n;
+            int idx;
+            p->pos++;
+            idx = parse_expr(p);
+            expect(p, "]");
+            n = nd_new(ND_INDEX, t);
+            n->a = e;
+            n->b = idx;
+            e = nd_id(n);
+            continue;
+        }
+        if (pk_is(p, "(")) {
+            Node *n = nd_new(ND_CALL, t);
+            p->pos++;
+            n->a = e;
+            if (!pk_is(p, ")")) {
+                for (;;) {
+                    int a = parse_assign(p);
+                    nd_push(n, a);
+                    if (match(p, ","))
+                        continue;
+                    break;
+                }
+            }
+            expect(p, ")");
+            e = nd_id(n);
+            continue;
+        }
+        if (pk_is(p, ".") || pk_is(p, "->")) {
+            int arrow = pk_is(p, "->");
+            Node *n;
+            CcTok *ft;
+            p->pos++;
+            ft = pk(p);
+            n = nd_new(ND_MEMBER, t);
+            n->n1 = arrow;
+            n->a = e;
+            if (ft->kind == TK_IDENT) {
+                nd_set_name(n, ft->text);
+                p->pos++;
+            } else {
+                p_error(p, "expected member name");
+            }
+            e = nd_id(n);
+            continue;
+        }
+        if (pk_is(p, "++") || pk_is(p, "--")) {
+            Node *n = nd_new(ND_UNARY, t);
+            nd_set_name(n, cc_streq(t->text, "++") ? "post++" : "post--");
+            n->a = e;
+            p->pos++;
+            e = nd_id(n);
+            continue;
+        }
+        break;
+    }
+    return e;
+}
+
+static int parse_unary(Parser *p) {
+    CcTok *t = pk(p);
+    if (t->kind == TK_IDENT && cc_streq(t->text, "sizeof")) {
+        int save;
+        p->pos++;
+        if (pk_is(p, "(") && (tok_is_decl_start(p, pk_at(p, 1)) || pk_is_at(p, 1, ")"))) {
+            /* could be sizeof(type) or sizeof(expr): try type first */
+            save = p->pos;
+            p->pos++;
+            if (pk_is(p, ")")) {
+                p_error(p, "expected type name in sizeof");
+                p->pos++;
+                return nd_id(nd_new(ND_SIZEOF_TYPE, t));
+            }
+            {
+                int ty = parse_type_name(p, (char **)0);
+                if (pk_is(p, ")")) {
+                    Node *n;
+                    p->pos++;
+                    n = nd_new(ND_SIZEOF_TYPE, t);
+                    n->type_id = ty;
+                    return nd_id(n);
+                }
+                p->pos = save;
+            }
+        }
+        {
+            int e = parse_unary(p);
+            Node *n = nd_new(ND_SIZEOF_EXPR, t);
+            n->a = e;
+            return nd_id(n);
+        }
+    }
+    if (t->kind == TK_IDENT && cc_streq(t->text, "_Alignof")) {
+        p->pos++;
+        if (expect(p, "(")) {
+            int ty = parse_type_name(p, (char **)0);
+            Node *n;
+            expect(p, ")");
+            n = nd_new(ND_ALIGNOF, t);
+            n->type_id = ty;
+            return nd_id(n);
+        }
+        return nd_id(nd_new(ND_ALIGNOF, t));
+    }
+    if (pk_is(p, "++") || pk_is(p, "--")) {
+        Node *n = nd_new(ND_UNARY, t);
+        nd_set_name(n, cc_streq(t->text, "++") ? "pre++" : "pre--");
+        p->pos++;
+        n->a = parse_unary(p);
+        return nd_id(n);
+    }
+    if (pk_is(p, "&") || pk_is(p, "*") || pk_is(p, "+") || pk_is(p, "-") || pk_is(p, "~") || pk_is(p, "!")) {
+        Node *n = nd_new(ND_UNARY, t);
+        nd_set_name(n, t->text);
+        p->pos++;
+        n->a = parse_cast(p);
+        return nd_id(n);
+    }
+    return parse_postfix(p);
+}
+
+static int parse_cast(Parser *p) {
+    if (pk_is(p, "(")) {
+        int save = p->pos;
+        if (tok_is_decl_start(p, pk_at(p, 1))) {
+            p->pos++;
+            {
+                int ty = parse_type_name(p, (char **)0);
+                if (pk_is(p, ")") && !pk_is_at(p, 1, "{")) {
+                    CcTok *t = tok_at(p, save);
+                    int e;
+                    Node *n;
+                    p->pos++;
+                    e = parse_cast(p);
+                    n = nd_new(ND_CAST, t);
+                    n->type_id = ty;
+                    n->a = e;
+                    return nd_id(n);
+                }
+                if (pk_is(p, ")") && pk_is_at(p, 1, "{")) {
+                    /* compound literal: (type){ init } */
+                    CcTok *t = tok_at(p, save);
+                    Node *n;
+                    p->pos++;
+                    n = nd_new(ND_COMPOUND_LIT, t);
+                    n->type_id = ty;
+                    n->a = parse_initializer(p);
+                    return nd_id(n);
+                }
+            }
+            p->pos = save;
+        }
+    }
+    return parse_unary(p);
+}
+
+static int parse_mul(Parser *p) {
+    int e = parse_cast(p);
+    while (pk_is(p, "*") || pk_is(p, "/") || pk_is(p, "%")) {
+        CcTok *t = pk(p);
+        int r;
+        p->pos++;
+        r = parse_cast(p);
+        e = new_binary(p, t->text, e, r, t);
+    }
+    return e;
+}
+
+static int parse_add(Parser *p) {
+    int e = parse_mul(p);
+    while (pk_is(p, "+") || pk_is(p, "-")) {
+        CcTok *t = pk(p);
+        int r;
+        p->pos++;
+        r = parse_mul(p);
+        e = new_binary(p, t->text, e, r, t);
+    }
+    return e;
+}
+
+static int parse_shift(Parser *p) {
+    int e = parse_add(p);
+    while (pk_is(p, "<<") || pk_is(p, ">>")) {
+        CcTok *t = pk(p);
+        int r;
+        p->pos++;
+        r = parse_add(p);
+        e = new_binary(p, t->text, e, r, t);
+    }
+    return e;
+}
+
+static int parse_rel(Parser *p) {
+    int e = parse_shift(p);
+    while (pk_is(p, "<") || pk_is(p, ">") || pk_is(p, "<=") || pk_is(p, ">=")) {
+        CcTok *t = pk(p);
+        int r;
+        p->pos++;
+        r = parse_shift(p);
+        e = new_binary(p, t->text, e, r, t);
+    }
+    return e;
+}
+
+static int parse_eq(Parser *p) {
+    int e = parse_rel(p);
+    while (pk_is(p, "==") || pk_is(p, "!=")) {
+        CcTok *t = pk(p);
+        int r;
+        p->pos++;
+        r = parse_rel(p);
+        e = new_binary(p, t->text, e, r, t);
+    }
+    return e;
+}
+
+static int parse_bitand(Parser *p) {
+    int e = parse_eq(p);
+    while (pk_is(p, "&")) {
+        CcTok *t = pk(p);
+        int r;
+        p->pos++;
+        r = parse_eq(p);
+        e = new_binary(p, t->text, e, r, t);
+    }
+    return e;
+}
+
+static int parse_bitxor(Parser *p) {
+    int e = parse_bitand(p);
+    while (pk_is(p, "^")) {
+        CcTok *t = pk(p);
+        int r;
+        p->pos++;
+        r = parse_bitand(p);
+        e = new_binary(p, t->text, e, r, t);
+    }
+    return e;
+}
+
+static int parse_bitor(Parser *p) {
+    int e = parse_bitxor(p);
+    while (pk_is(p, "|")) {
+        CcTok *t = pk(p);
+        int r;
+        p->pos++;
+        r = parse_bitxor(p);
+        e = new_binary(p, t->text, e, r, t);
+    }
+    return e;
+}
+
+static int parse_logand(Parser *p) {
+    int e = parse_bitor(p);
+    while (pk_is(p, "&&")) {
+        CcTok *t = pk(p);
+        int r;
+        p->pos++;
+        r = parse_bitor(p);
+        e = new_binary(p, t->text, e, r, t);
+    }
+    return e;
+}
+
+static int parse_logor(Parser *p) {
+    int e = parse_logand(p);
+    while (pk_is(p, "||")) {
+        CcTok *t = pk(p);
+        int r;
+        p->pos++;
+        r = parse_logand(p);
+        e = new_binary(p, t->text, e, r, t);
+    }
+    return e;
+}
+
+static int parse_cond(Parser *p) {
+    int e = parse_logor(p);
+    if (pk_is(p, "?")) {
+        CcTok *t = pk(p);
+        Node *n;
+        p->pos++;
+        n = nd_new(ND_COND, t);
+        n->a = e;
+        n->b = parse_expr(p);
+        expect(p, ":");
+        n->c = parse_cond(p);
+        return nd_id(n);
+    }
+    return e;
+}
+
+static int parse_assign(Parser *p) {
+    int e = parse_cond(p);
+    if (pk_is(p, "=") || pk_is(p, "+=") || pk_is(p, "-=") || pk_is(p, "*=") || pk_is(p, "/=") || pk_is(p, "%=") ||
+        pk_is(p, "<<=") || pk_is(p, ">>=") || pk_is(p, "&=") || pk_is(p, "^=") || pk_is(p, "|=")) {
+        CcTok *t = pk(p);
+        Node *n;
+        p->pos++;
+        n = nd_new(ND_ASSIGN, t);
+        nd_set_name(n, t->text);
+        n->a = e;
+        n->b = parse_assign(p);
+        return nd_id(n);
+    }
+    return e;
+}
+
+static int parse_expr(Parser *p) {
+    int e = parse_assign(p);
+    while (pk_is(p, ",")) {
+        CcTok *t = pk(p);
+        Node *n;
+        int r;
+        p->pos++;
+        r = parse_assign(p);
+        n = nd_new(ND_COMMA, t);
+        n->a = e;
+        n->b = r;
+        e = nd_id(n);
+    }
+    return e;
+}
+
+/* ------------------------------------------------------------------ */
+/* Statements                                                          */
+/* ------------------------------------------------------------------ */
+
+static int parse_compound(Parser *p) {
+    CcTok *t = pk(p);
+    Node *n = nd_new(ND_COMPOUND, t);
+    PScope *saved = p->scope;
+    expect(p, "{");
+    p->scope = pscope_new(saved);
+    while (!pk_is(p, "}") && !at_eof(p)) {
+        int guard = p->pos;
+        if (is_decl_start(p)) {
+            parse_declaration(p, n, 0);
+        } else {
+            int st = parse_statement(p);
+            if (st >= 0)
+                nd_push(n, st);
+        }
+        if (p->pos == guard)
+            p->pos++;
+        if (diag_limit_hit())
+            break;
+    }
+    expect(p, "}");
+    p->scope = saved;
+    return nd_id(n);
+}
+
+static int parse_statement(Parser *p) {
+    CcTok *t = pk(p);
+    if (pk_is(p, "{"))
+        return parse_compound(p);
+    if (pk_is(p, ";")) {
+        p->pos++;
+        return nd_id(nd_new(ND_EMPTY, t));
+    }
+    if (pk_is(p, "if")) {
+        Node *n = nd_new(ND_IF, t);
+        p->pos++;
+        expect(p, "(");
+        n->a = parse_expr(p);
+        expect(p, ")");
+        n->b = parse_statement(p);
+        if (match(p, "else"))
+            n->c = parse_statement(p);
+        return nd_id(n);
+    }
+    if (pk_is(p, "while")) {
+        Node *n = nd_new(ND_WHILE, t);
+        p->pos++;
+        expect(p, "(");
+        n->a = parse_expr(p);
+        expect(p, ")");
+        n->b = parse_statement(p);
+        return nd_id(n);
+    }
+    if (pk_is(p, "do")) {
+        Node *n = nd_new(ND_DO, t);
+        p->pos++;
+        n->a = parse_statement(p);
+        expect(p, "while");
+        expect(p, "(");
+        n->b = parse_expr(p);
+        expect(p, ")");
+        expect(p, ";");
+        return nd_id(n);
+    }
+    if (pk_is(p, "for")) {
+        Node *n = nd_new(ND_FOR, t);
+        PScope *saved = p->scope;
+        p->pos++;
+        p->scope = pscope_new(saved);
+        expect(p, "(");
+        if (pk_is(p, ";")) {
+            p->pos++;
+        } else if (is_decl_start(p)) {
+            TokVec dummy;
+            Node *holder = nd_new(ND_COMPOUND, pk(p));
+            tokvec_init(&dummy);
+            parse_declaration(p, holder, 0);
+            n->a = nd_id(holder);
+        } else {
+            n->a = parse_expr(p);
+            expect(p, ";");
+        }
+        if (!pk_is(p, ";"))
+            n->b = parse_expr(p);
+        expect(p, ";");
+        if (!pk_is(p, ")"))
+            n->c = parse_expr(p);
+        expect(p, ")");
+        n->d = parse_statement(p);
+        p->scope = saved;
+        return nd_id(n);
+    }
+    if (pk_is(p, "switch")) {
+        Node *n = nd_new(ND_SWITCH, t);
+        p->pos++;
+        expect(p, "(");
+        n->a = parse_expr(p);
+        expect(p, ")");
+        n->b = parse_statement(p);
+        return nd_id(n);
+    }
+    if (pk_is(p, "case")) {
+        Node *n = nd_new(ND_CASE, t);
+        p->pos++;
+        n->a = parse_cond(p);
+        expect(p, ":");
+        if (!pk_is(p, "}") && !at_eof(p))
+            n->b = parse_statement(p);
+        return nd_id(n);
+    }
+    if (pk_is(p, "default")) {
+        Node *n = nd_new(ND_DEFAULT, t);
+        p->pos++;
+        expect(p, ":");
+        if (!pk_is(p, "}") && !at_eof(p))
+            n->a = parse_statement(p);
+        return nd_id(n);
+    }
+    if (pk_is(p, "return")) {
+        Node *n = nd_new(ND_RETURN, t);
+        p->pos++;
+        if (!pk_is(p, ";"))
+            n->a = parse_expr(p);
+        expect(p, ";");
+        return nd_id(n);
+    }
+    if (pk_is(p, "break")) {
+        p->pos++;
+        expect(p, ";");
+        return nd_id(nd_new(ND_BREAK, t));
+    }
+    if (pk_is(p, "continue")) {
+        p->pos++;
+        expect(p, ";");
+        return nd_id(nd_new(ND_CONTINUE, t));
+    }
+    if (pk_is(p, "goto")) {
+        Node *n = nd_new(ND_GOTO, t);
+        p->pos++;
+        if (pk(p)->kind == TK_IDENT) {
+            nd_set_name(n, pk(p)->text);
+            p->pos++;
+        } else {
+            p_error(p, "expected label name after 'goto'");
+        }
+        expect(p, ";");
+        return nd_id(n);
+    }
+    if (pk(p)->kind == TK_IDENT && pk_is_at(p, 1, ":")) {
+        Node *n = nd_new(ND_LABEL, t);
+        nd_set_name(n, t->text);
+        p->pos += 2;
+        if (!pk_is(p, "}") && !at_eof(p))
+            n->a = parse_statement(p);
+        return nd_id(n);
+    }
+    {
+        Node *n = nd_new(ND_EXPR_STMT, t);
+        n->a = parse_expr(p);
+        expect(p, ";");
+        return nd_id(n);
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Declarations                                                        */
+/* ------------------------------------------------------------------ */
+
+static int is_function_type(int ty) {
+    return ty_is_func(ty);
+}
+
+static int parse_func_def(Parser *p, Node *container, int storage, int type_id, const CcTok *name_tok) {
+    Node *fn = nd_new(ND_FUNC, name_tok);
+    CType *ft = ty_get(type_id);
+    int i;
+    nd_set_name(fn, name_tok->text);
+    fn->type_id = type_id;
+    fn->n1 = storage;
+    fn->n3 = 1; /* has body */
+    for (i = 0; i < p->last_nparams; i++) {
+        const char *pname = i < 32 ? p->last_params[i] : (const char *)0;
+        Node *pn = nd_new(ND_PARAM, name_tok);
+        if (pname != (const char *)0)
+            nd_set_name(pn, pname);
+        pn->type_id = (ft != (CType *)0 && i < ft->nparams) ? ft->params[i] : TY_INT;
+        if (pn->type_id == TY_VOID)
+            pn->type_id = TY_INT;
+        nd_push(fn, nd_id(pn));
+    }
+    fn->a = parse_compound(p);
+    nd_push(container, nd_id(fn));
+    return nd_id(fn);
+}
+
+static void parse_declaration(Parser *p, Node *container, int top_level) {
+    DeclSpec ds;
+    int is_function_definition = 0;
+    int first = 1;
+    parse_declspec(p, &ds);
+
+    if (ds.record_node >= 0) {
+        /* a struct/union/enum defined in this specifier */
+        int rn = ds.record_node;
+        nd_push(container, rn);
+        ds.record_node = -1;
+    }
+
+    if (pk_is(p, ";")) {
+        p->pos++;
+        return;
+    }
+
+    for (;;) {
+        char *name = (char *)0;
+        int ty;
+        CcTok *name_tok;
+        int save_pos = p->pos;
+        ty = p_declarator(p, ds.type_id, &name);
+        name_tok = pk_at(p, save_pos);
+        {
+            int i;
+            for (i = save_pos; i < p->pos; i++) {
+                CcTok *tt = &p->toks->items[i];
+                if (tt->kind == TK_IDENT && name != (char *)0 && cc_streq(tt->text, name)) {
+                    name_tok = tt;
+                    break;
+                }
+            }
+        }
+        if (name == (char *)0) {
+            p_error(p, cc_fmt("expected declarator name before %s", p_tok_desc(pk(p))));
+            /* skip to ';' to recover */
+            while (!pk_is(p, ";") && !pk_is(p, "}") && !at_eof(p))
+                p->pos++;
+            match(p, ";");
+            return;
+        }
+
+        if (first && top_level && pk_is(p, "{") && is_function_type(ty)) {
+            is_function_definition = 1;
+            parse_func_def(p, container, ds.storage, ty, name_tok);
+            return;
+        }
+
+        if (ds.storage & SC_TYPEDEF) {
+            Node *tn = nd_new(ND_TYPEDEF, name_tok);
+            nd_set_name(tn, name);
+            tn->type_id = ty;
+            pscope_add(p->scope, name, 0, ty, 0);
+            nd_push(container, nd_id(tn));
+        } else if (is_function_type(ty)) {
+            Node *fn = nd_new(ND_FUNC, name_tok);
+            nd_set_name(fn, name);
+            fn->type_id = ty;
+            fn->n1 = ds.storage;
+            fn->n3 = 0;
+            nd_push(container, nd_id(fn));
+        } else {
+            Node *vn = nd_new(ND_VAR, name_tok);
+            nd_set_name(vn, name);
+            vn->type_id = ty;
+            vn->n1 = ds.storage;
+            if (match(p, "=")) {
+                vn->a = parse_initializer(p);
+            }
+            pscope_add(p->scope, name, 2, ty, 0);
+            nd_push(container, nd_id(vn));
+        }
+        first = 0;
+        if (match(p, ","))
+            continue;
+        break;
+    }
+    expect(p, ";");
+    (void)is_function_definition;
+}
+
+/* ------------------------------------------------------------------ */
+/* Top level                                                           */
+/* ------------------------------------------------------------------ */
+
+static int parse_static_assert(Parser *p) {
+    CcTok *t = pk(p);
+    Node *n = nd_new(ND_STATIC_ASSERT, t);
+    p->pos++;
+    expect(p, "(");
+    n->a = parse_cond(p);
+    if (match(p, ",")) {
+        if (pk(p)->kind == TK_STR) {
+            nd_set_name(n, pk(p)->text);
+            p->pos++;
+        }
+    }
+    expect(p, ")");
+    expect(p, ";");
+    return nd_id(n);
+}
+
+static int parse_translation_unit(Parser *p) {
+    Node *unit = nd_new(ND_UNIT, pk(p));
+    p->scope = pscope_new((PScope *)0);
+    while (!at_eof(p)) {
+        int guard = p->pos;
+        if (pk_is(p, ";")) {
+            p->pos++;
+            continue;
+        }
+        if (pk_is(p, "_Static_assert")) {
+            nd_push(unit, parse_static_assert(p));
+            continue;
+        }
+        if (is_decl_start(p)) {
+            parse_declaration(p, unit, 1);
+        } else {
+            CcTok *t = pk(p);
+            diag_error(t->file, t->line, t->col,
+                       cc_fmt("expected a declaration before %s", p_tok_desc(t)));
+            while (!pk_is(p, ";") && !at_eof(p))
+                p->pos++;
+            match(p, ";");
+        }
+        if (p->pos == guard)
+            p->pos++;
+        if (diag_limit_hit())
+            break;
+    }
+    return nd_id(unit);
+}
+
+static int parse_tokens(TokVec *toks) {
+    ty_init();
+    if (toks->n == 0 || toks->items[toks->n - 1].kind != TK_EOF)
+        tokvec_push(toks, tok_make(TK_EOF, "", "<end of input>", 0, 0, 1));
+    g_p.toks = toks;
+    g_p.pos = 0;
+    g_p.scope = (PScope *)0;
+    g_p.anon_counter = 0;
+    g_p.depth = 0;
+    return parse_translation_unit(&g_p);
+}
+
+#endif

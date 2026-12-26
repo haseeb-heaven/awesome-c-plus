@@ -1,0 +1,8 @@
+char *buf = (char *)malloc(64);
+int *p    = (int *)0;
+if (p != 0 && *p > 0) {
+    *p = *p * -1;
+}
+unsigned long mask = (unsigned long)-1;
+int v              = foo((void *)0, &buf[0]);
+int q              = sizeof(int *);

@@ -1,0 +1,13 @@
+----- buffer *scratch* (5 bytes) -----
+hello
+----- end -----
+----- buffer *scratch* (11 bytes) -----
+hello world
+----- end -----
+----- buffer *scratch* (5 bytes) -----
+hello
+----- end -----
+----- buffer *scratch* (11 bytes) -----
+hello world
+----- end -----
+SCRIPT OK: editing.script (10 lines, 0 assertions, 18 keys)

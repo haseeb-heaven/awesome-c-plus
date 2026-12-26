@@ -1,0 +1,944 @@
+/* chaproxy configuration: data model, line parser, validation and address
+ * resolution.  The file format is line oriented (`directive value ...`),
+ * `#` starts a comment, double quotes group a value with spaces. */
+#ifndef CHAPROXY_CONFIG_HP
+#define CHAPROXY_CONFIG_HP
+
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+
+#include "util.hp"
+
+#define MAX_SERVERS 64
+#define MAX_POOLS 16
+#define MAX_ROUTES 64
+#define MAX_CONNS_LIMIT 4096
+#define UPSTREAM_IDLE_MAX 16
+
+#define MODE_HTTP 0
+#define MODE_TCP 1
+
+#define ALGO_ROUND_ROBIN 0
+#define ALGO_LEAST_CONNECTIONS 1
+
+#define HC_AUTO 0
+#define HC_TCP 1
+#define HC_HTTP 2
+
+typedef struct ServerStats {
+    unsigned long long requests;
+    unsigned long long failures;
+    unsigned long long retries;
+    unsigned long long bytes_in;
+    unsigned long long bytes_out;
+    unsigned long long latency_us_sum;
+    unsigned long long latency_count;
+    unsigned long long health_checks;
+    unsigned long long health_failures;
+    unsigned long long status_2xx;
+    unsigned long long status_3xx;
+    unsigned long long status_4xx;
+    unsigned long long status_5xx;
+    int active;
+} ServerStats;
+
+typedef struct Server {
+    char label[96]; /* host:port as written in the config */
+    int pool_idx;
+    int weight;
+    struct sockaddr_storage addr;
+    socklen_t addr_len;
+    int healthy; /* 1 healthy, 0 unhealthy (starts healthy) */
+    int consec_ok;
+    int consec_fail;
+    int current_weight; /* smooth weighted round-robin state */
+    int state_changes;
+    long long last_check_ms;
+    long long next_check_ms;
+    int idle_fds[UPSTREAM_IDLE_MAX];
+    long long idle_since[UPSTREAM_IDLE_MAX];
+    int idle_count;
+    ServerStats st;
+} Server;
+
+typedef struct Pool {
+    char name[64];
+    int algorithm; /* -1 inherits the global algorithm */
+    int server_start;
+    int server_count;
+    int rr_cursor;
+    int inflight;
+    unsigned long long requests;
+    unsigned long long succeeded;
+    unsigned long long failed;
+    unsigned long long retries;
+    unsigned long long bytes_in;
+    unsigned long long bytes_out;
+} Pool;
+
+typedef struct Route {
+    char prefix[256];
+    int prefix_len;
+    int pool_idx;
+} Route;
+
+typedef struct Config {
+    char listen_host[64];
+    int listen_port;
+    int listen_set;
+    struct sockaddr_in listen_addr;
+    char listen_label[96];
+
+    int mode;
+    int algorithm;
+    int retries;
+    int connect_timeout_ms;
+    int response_timeout_ms;
+    int idle_timeout_ms;
+    int max_connections;
+    long long max_body_bytes;
+    int keepalive;
+    int upstream_keepalive;
+    int preserve_host;
+    int retry_all_methods;
+
+    int health_interval_ms; /* 0 disables active checks */
+    int health_timeout_ms;
+    int health_protocol;
+    char health_path[128];
+    int health_expected_status; /* 0 = any 2xx */
+    char health_host[128];
+    int healthy_threshold;
+    int unhealthy_threshold;
+    int fail_open;
+
+    char stats_host[64];
+    int stats_port; /* 0 = disabled */
+    int stats_set;
+    struct sockaddr_in stats_addr;
+    char stats_label[96];
+    char stats_path[128]; /* in-band path, "" disables */
+    char stats_token[128]; /* optional bearer token */
+
+    int log_level;
+
+    Server servers[MAX_SERVERS];
+    int nservers;
+    Pool pools[MAX_POOLS];
+    int npools;
+    Route routes[MAX_ROUTES];
+    int nroutes;
+    int parsing_pool; /* index of the pool `server` lines append to, -1 none */
+} Config;
+
+static void cfg_set_err(char *err, size_t errsz, const char *fmt, ...) {
+    va_list ap;
+    if (!err || errsz == 0)
+        return;
+    va_start(ap, fmt);
+    vsnprintf(err, errsz, fmt, ap);
+    va_end(ap);
+}
+
+static const char *cfg_mode_name(int mode) {
+    return mode == MODE_TCP ? "tcp" : "http";
+}
+
+static const char *cfg_algo_name(int algo) {
+    return algo == ALGO_LEAST_CONNECTIONS ? "least_connections" : "round_robin";
+}
+
+static void cfg_defaults(Config *cfg) {
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->listen_host[0] = 0;
+    cfg->listen_port = 0;
+    cfg->mode = MODE_HTTP;
+    cfg->algorithm = ALGO_ROUND_ROBIN;
+    cfg->retries = 1;
+    cfg->connect_timeout_ms = 1000;
+    cfg->response_timeout_ms = 5000;
+    cfg->idle_timeout_ms = 30000;
+    cfg->max_connections = 512;
+    cfg->max_body_bytes = 8LL * 1024LL * 1024LL;
+    cfg->keepalive = 1;
+    cfg->upstream_keepalive = 1;
+    cfg->preserve_host = 1;
+    cfg->retry_all_methods = 0;
+    cfg->health_interval_ms = 2000;
+    cfg->health_timeout_ms = 500;
+    cfg->health_protocol = HC_AUTO;
+    cp_copy(cfg->health_path, sizeof(cfg->health_path), "/health");
+    cfg->health_expected_status = 200;
+    cfg->health_host[0] = 0;
+    cfg->healthy_threshold = 2;
+    cfg->unhealthy_threshold = 2;
+    cfg->fail_open = 1;
+    cfg->stats_port = 0;
+    cp_copy(cfg->stats_path, sizeof(cfg->stats_path), "/__chaproxy/stats");
+    cfg->log_level = 1;
+    cfg->parsing_pool = -1;
+}
+
+/* ------------------------------------------------------------------ */
+/* Line tokenizer                                                      */
+/* ------------------------------------------------------------------ */
+
+/* Split `line` in place into whitespace separated tokens; double quotes keep
+ * spaces and produce an empty token for "".  '#' outside quotes starts a
+ * comment.  Returns the number of tokens, or -1 on an unterminated quote. */
+static int cfg_tokenize(char *line, char **tokens, int max_tokens) {
+    int n = 0;
+    char *p = line;
+    while (*p) {
+        char *out;
+        if (*p == '#')
+            break;
+        if (isspace((unsigned char)*p)) {
+            p++;
+            continue;
+        }
+        if (n >= max_tokens)
+            break;
+        tokens[n] = p;
+        out = p;
+        if (*p == '"') {
+            p++;
+            while (*p && *p != '"')
+                *out++ = *p++;
+            if (*p != '"')
+                return -1;
+            p++;
+            *out = 0;
+        } else {
+            while (*p && !isspace((unsigned char)*p) && *p != '#')
+                *out++ = *p++;
+            if (*p == ' ' || *p == '\t')
+                p++;
+            *out = 0;
+        }
+        n++;
+    }
+    return n;
+}
+
+static int cfg_parse_range(const char *v, long long lo, long long hi, int *out) {
+    long long x = 0;
+    if (cp_parse_int(v, &x) != 0 || x < lo || x > hi)
+        return -1;
+    *out = (int)x;
+    return 0;
+}
+
+static int cfg_find_pool(const Config *cfg, const char *name) {
+    int i;
+    for (i = 0; i < cfg->npools; i++)
+        if (strcmp(cfg->pools[i].name, name) == 0)
+            return i;
+    return -1;
+}
+
+static int cfg_parse_listen(const char *v, char *host, size_t host_cap, int *port) {
+    char h[64];
+    if (cp_parse_hostport(v, h, sizeof(h), port) != 0)
+        return -1;
+    if (h[0] == 0)
+        cp_copy(host, host_cap, "0.0.0.0");
+    else
+        cp_copy(host, host_cap, h);
+    return 0;
+}
+
+typedef struct CfgLineState {
+    char direct[64];
+    char a1[256];
+    char a2[256];
+    char a3[256];
+    char a4[256];
+    int ntok;
+} CfgLineState;
+
+static int cfg_parse_directive(Config *cfg, CfgLineState *ls, int lineno, char *err,
+                               size_t errsz) {
+    const char *d = ls->direct;
+    int ival = 0;
+    long long lval = 0;
+
+    if (strcmp(d, "listen") == 0) {
+        if (ls->ntok != 2) {
+            cfg_set_err(err, errsz, "line %d: listen expects <host:port>", lineno);
+            return -1;
+        }
+        if (cfg->listen_set) {
+            cfg_set_err(err, errsz, "line %d: duplicate listen directive", lineno);
+            return -1;
+        }
+        if (cfg_parse_listen(ls->a1, cfg->listen_host, sizeof(cfg->listen_host),
+                             &cfg->listen_port) != 0) {
+            cfg_set_err(err, errsz, "line %d: invalid listen address '%s'", lineno, ls->a1);
+            return -1;
+        }
+        cfg->listen_set = 1;
+        cfg->parsing_pool = -1;
+        return 0;
+    }
+    if (strcmp(d, "mode") == 0) {
+        if (ls->ntok != 2) {
+            cfg_set_err(err, errsz, "line %d: mode expects http or tcp", lineno);
+            return -1;
+        }
+        if (cp_ieq(ls->a1, "http"))
+            cfg->mode = MODE_HTTP;
+        else if (cp_ieq(ls->a1, "tcp"))
+            cfg->mode = MODE_TCP;
+        else {
+            cfg_set_err(err, errsz, "line %d: unknown mode '%s' (expected http or tcp)",
+                        lineno, ls->a1);
+            return -1;
+        }
+        cfg->parsing_pool = -1;
+        return 0;
+    }
+    if (strcmp(d, "algorithm") == 0) {
+        if (ls->ntok != 2) {
+            cfg_set_err(err, errsz,
+                        "line %d: algorithm expects round_robin or least_connections",
+                        lineno);
+            return -1;
+        }
+        if (cp_ieq(ls->a1, "round_robin") || cp_ieq(ls->a1, "round-robin") ||
+            cp_ieq(ls->a1, "rr")) {
+            if (cfg->parsing_pool >= 0)
+                cfg->pools[cfg->parsing_pool].algorithm = ALGO_ROUND_ROBIN;
+            else
+                cfg->algorithm = ALGO_ROUND_ROBIN;
+        } else if (cp_ieq(ls->a1, "least_connections") || cp_ieq(ls->a1, "least-connections") ||
+                   cp_ieq(ls->a1, "least_conn")) {
+            if (cfg->parsing_pool >= 0)
+                cfg->pools[cfg->parsing_pool].algorithm = ALGO_LEAST_CONNECTIONS;
+            else
+                cfg->algorithm = ALGO_LEAST_CONNECTIONS;
+        } else {
+            cfg_set_err(err, errsz,
+                        "line %d: unknown algorithm '%s' (expected round_robin or "
+                        "least_connections)",
+                        lineno, ls->a1);
+            return -1;
+        }
+        if (cfg->parsing_pool < 0)
+            cfg->parsing_pool = -1;
+        return 0;
+    }
+    if (strcmp(d, "retries") == 0) {
+        if (ls->ntok != 2 || cfg_parse_range(ls->a1, 0, 10, &ival) != 0) {
+            cfg_set_err(err, errsz, "line %d: retries expects an integer in 0..10", lineno);
+            return -1;
+        }
+        cfg->retries = ival;
+        cfg->parsing_pool = -1;
+        return 0;
+    }
+    if (strcmp(d, "connect_timeout_ms") == 0) {
+        if (ls->ntok != 2 || cfg_parse_range(ls->a1, 1, 600000, &ival) != 0) {
+            cfg_set_err(err, errsz, "line %d: connect_timeout_ms expects 1..600000", lineno);
+            return -1;
+        }
+        cfg->connect_timeout_ms = ival;
+        cfg->parsing_pool = -1;
+        return 0;
+    }
+    if (strcmp(d, "response_timeout_ms") == 0) {
+        if (ls->ntok != 2 || cfg_parse_range(ls->a1, 1, 600000, &ival) != 0) {
+            cfg_set_err(err, errsz, "line %d: response_timeout_ms expects 1..600000", lineno);
+            return -1;
+        }
+        cfg->response_timeout_ms = ival;
+        cfg->parsing_pool = -1;
+        return 0;
+    }
+    if (strcmp(d, "idle_timeout_ms") == 0) {
+        if (ls->ntok != 2 || cfg_parse_range(ls->a1, 1, 3600000, &ival) != 0) {
+            cfg_set_err(err, errsz, "line %d: idle_timeout_ms expects 1..3600000", lineno);
+            return -1;
+        }
+        cfg->idle_timeout_ms = ival;
+        cfg->parsing_pool = -1;
+        return 0;
+    }
+    if (strcmp(d, "max_connections") == 0) {
+        if (ls->ntok != 2 || cfg_parse_range(ls->a1, 1, MAX_CONNS_LIMIT, &ival) != 0) {
+            cfg_set_err(err, errsz, "line %d: max_connections expects 1..%d", lineno,
+                        MAX_CONNS_LIMIT);
+            return -1;
+        }
+        cfg->max_connections = ival;
+        cfg->parsing_pool = -1;
+        return 0;
+    }
+    if (strcmp(d, "max_body_bytes") == 0) {
+        if (ls->ntok != 2 || cp_parse_int(ls->a1, &lval) != 0 || lval < 0 ||
+            lval > 256LL * 1024LL * 1024LL) {
+            cfg_set_err(err, errsz, "line %d: max_body_bytes expects 0..268435456", lineno);
+            return -1;
+        }
+        cfg->max_body_bytes = lval;
+        cfg->parsing_pool = -1;
+        return 0;
+    }
+    if (strcmp(d, "keepalive") == 0) {
+        if (ls->ntok != 2 || cp_parse_bool(ls->a1, &ival) != 0) {
+            cfg_set_err(err, errsz, "line %d: keepalive expects true or false", lineno);
+            return -1;
+        }
+        cfg->keepalive = ival;
+        cfg->parsing_pool = -1;
+        return 0;
+    }
+    if (strcmp(d, "upstream_keepalive") == 0) {
+        if (ls->ntok != 2 || cp_parse_bool(ls->a1, &ival) != 0) {
+            cfg_set_err(err, errsz, "line %d: upstream_keepalive expects true or false",
+                        lineno);
+            return -1;
+        }
+        cfg->upstream_keepalive = ival;
+        cfg->parsing_pool = -1;
+        return 0;
+    }
+    if (strcmp(d, "preserve_host") == 0) {
+        if (ls->ntok != 2 || cp_parse_bool(ls->a1, &ival) != 0) {
+            cfg_set_err(err, errsz, "line %d: preserve_host expects true or false", lineno);
+            return -1;
+        }
+        cfg->preserve_host = ival;
+        cfg->parsing_pool = -1;
+        return 0;
+    }
+    if (strcmp(d, "retry_all_methods") == 0) {
+        if (ls->ntok != 2 || cp_parse_bool(ls->a1, &ival) != 0) {
+            cfg_set_err(err, errsz, "line %d: retry_all_methods expects true or false", lineno);
+            return -1;
+        }
+        cfg->retry_all_methods = ival;
+        cfg->parsing_pool = -1;
+        return 0;
+    }
+    if (strcmp(d, "health_check_interval_ms") == 0) {
+        if (ls->ntok != 2 || cfg_parse_range(ls->a1, 0, 3600000, &ival) != 0) {
+            cfg_set_err(err, errsz, "line %d: health_check_interval_ms expects 0..3600000",
+                        lineno);
+            return -1;
+        }
+        cfg->health_interval_ms = ival;
+        cfg->parsing_pool = -1;
+        return 0;
+    }
+    if (strcmp(d, "health_check_timeout_ms") == 0) {
+        if (ls->ntok != 2 || cfg_parse_range(ls->a1, 1, 600000, &ival) != 0) {
+            cfg_set_err(err, errsz, "line %d: health_check_timeout_ms expects 1..600000",
+                        lineno);
+            return -1;
+        }
+        cfg->health_timeout_ms = ival;
+        cfg->parsing_pool = -1;
+        return 0;
+    }
+    if (strcmp(d, "health_check_protocol") == 0) {
+        if (ls->ntok != 2) {
+            cfg_set_err(err, errsz,
+                        "line %d: health_check_protocol expects http, tcp or auto", lineno);
+            return -1;
+        }
+        if (cp_ieq(ls->a1, "http"))
+            cfg->health_protocol = HC_HTTP;
+        else if (cp_ieq(ls->a1, "tcp"))
+            cfg->health_protocol = HC_TCP;
+        else if (cp_ieq(ls->a1, "auto"))
+            cfg->health_protocol = HC_AUTO;
+        else {
+            cfg_set_err(err, errsz, "line %d: unknown health_check_protocol '%s'", lineno,
+                        ls->a1);
+            return -1;
+        }
+        cfg->parsing_pool = -1;
+        return 0;
+    }
+    if (strcmp(d, "health_check_path") == 0) {
+        if (ls->ntok != 2 || ls->a1[0] != '/' || strlen(ls->a1) > 120) {
+            cfg_set_err(err, errsz,
+                        "line %d: health_check_path expects a path starting with '/'", lineno);
+            return -1;
+        }
+        cp_copy(cfg->health_path, sizeof(cfg->health_path), ls->a1);
+        cfg->parsing_pool = -1;
+        return 0;
+    }
+    if (strcmp(d, "health_check_host") == 0) {
+        if (ls->ntok != 2) {
+            cfg_set_err(err, errsz, "line %d: health_check_host expects a value", lineno);
+            return -1;
+        }
+        cp_copy(cfg->health_host, sizeof(cfg->health_host), ls->a1);
+        cfg->parsing_pool = -1;
+        return 0;
+    }
+    if (strcmp(d, "health_check_expected_status") == 0) {
+        if (ls->ntok != 2 || cfg_parse_range(ls->a1, 0, 599, &ival) != 0) {
+            cfg_set_err(err, errsz,
+                        "line %d: health_check_expected_status expects 0 (any 2xx) or "
+                        "100..599",
+                        lineno);
+            return -1;
+        }
+        cfg->health_expected_status = ival;
+        cfg->parsing_pool = -1;
+        return 0;
+    }
+    if (strcmp(d, "healthy_threshold") == 0) {
+        if (ls->ntok != 2 || cfg_parse_range(ls->a1, 1, 100, &ival) != 0) {
+            cfg_set_err(err, errsz, "line %d: healthy_threshold expects 1..100", lineno);
+            return -1;
+        }
+        cfg->healthy_threshold = ival;
+        cfg->parsing_pool = -1;
+        return 0;
+    }
+    if (strcmp(d, "unhealthy_threshold") == 0) {
+        if (ls->ntok != 2 || cfg_parse_range(ls->a1, 1, 100, &ival) != 0) {
+            cfg_set_err(err, errsz, "line %d: unhealthy_threshold expects 1..100", lineno);
+            return -1;
+        }
+        cfg->unhealthy_threshold = ival;
+        cfg->parsing_pool = -1;
+        return 0;
+    }
+    if (strcmp(d, "fail_open") == 0) {
+        if (ls->ntok != 2 || cp_parse_bool(ls->a1, &ival) != 0) {
+            cfg_set_err(err, errsz, "line %d: fail_open expects true or false", lineno);
+            return -1;
+        }
+        cfg->fail_open = ival;
+        cfg->parsing_pool = -1;
+        return 0;
+    }
+    if (strcmp(d, "stats_listen") == 0) {
+        if (ls->ntok != 2) {
+            cfg_set_err(err, errsz, "line %d: stats_listen expects <host:port> or off", lineno);
+            return -1;
+        }
+        if (cp_ieq(ls->a1, "off") || cp_ieq(ls->a1, "none")) {
+            cfg->stats_port = 0;
+            cfg->stats_set = 1;
+            cfg->parsing_pool = -1;
+            return 0;
+        }
+        if (cfg->stats_set) {
+            cfg_set_err(err, errsz, "line %d: duplicate stats_listen directive", lineno);
+            return -1;
+        }
+        if (cfg_parse_listen(ls->a1, cfg->stats_host, sizeof(cfg->stats_host),
+                             &cfg->stats_port) != 0) {
+            cfg_set_err(err, errsz, "line %d: invalid stats_listen address '%s'", lineno,
+                        ls->a1);
+            return -1;
+        }
+        cfg->stats_set = 1;
+        cfg->parsing_pool = -1;
+        return 0;
+    }
+    if (strcmp(d, "stats_path") == 0) {
+        if (ls->ntok != 2) {
+            cfg_set_err(err, errsz, "line %d: stats_path expects a path or \"\"", lineno);
+            return -1;
+        }
+        if (ls->a1[0] != 0 && ls->a1[0] != '/') {
+            cfg_set_err(err, errsz, "line %d: stats_path must start with '/' or be \"\"",
+                        lineno);
+            return -1;
+        }
+        cp_copy(cfg->stats_path, sizeof(cfg->stats_path), ls->a1);
+        cfg->parsing_pool = -1;
+        return 0;
+    }
+    if (strcmp(d, "stats_token") == 0) {
+        if (ls->ntok != 2) {
+            cfg_set_err(err, errsz, "line %d: stats_token expects a token", lineno);
+            return -1;
+        }
+        cp_copy(cfg->stats_token, sizeof(cfg->stats_token), ls->a1);
+        cfg->parsing_pool = -1;
+        return 0;
+    }
+    if (strcmp(d, "upstream") == 0) {
+        int idx;
+        cfg->parsing_pool = -1;
+        if (ls->ntok < 2 || ls->ntok > 3) {
+            cfg_set_err(err, errsz,
+                        "line %d: upstream expects <name> [algorithm=round_robin|"
+                        "least_connections]",
+                        lineno);
+            return -1;
+        }
+        if (cfg_find_pool(cfg, ls->a1) >= 0) {
+            cfg_set_err(err, errsz, "line %d: duplicate upstream '%s'", lineno, ls->a1);
+            return -1;
+        }
+        if (cfg->npools >= MAX_POOLS) {
+            cfg_set_err(err, errsz, "line %d: too many upstream pools (max %d)", lineno,
+                        MAX_POOLS);
+            return -1;
+        }
+        idx = cfg->npools++;
+        memset(&cfg->pools[idx], 0, sizeof(Pool));
+        cp_copy(cfg->pools[idx].name, sizeof(cfg->pools[idx].name), ls->a1);
+        cfg->pools[idx].algorithm = -1;
+        cfg->pools[idx].server_start = cfg->nservers;
+        cfg->pools[idx].server_count = 0;
+        if (ls->ntok == 3) {
+            if (strncmp(ls->a2, "algorithm=", 10) != 0) {
+                cfg_set_err(err, errsz, "line %d: unknown upstream option '%s'", lineno,
+                            ls->a2);
+                return -1;
+            }
+            if (cp_ieq(ls->a2 + 10, "round_robin") || cp_ieq(ls->a2 + 10, "round-robin") ||
+                cp_ieq(ls->a2 + 10, "rr"))
+                cfg->pools[idx].algorithm = ALGO_ROUND_ROBIN;
+            else if (cp_ieq(ls->a2 + 10, "least_connections") ||
+                     cp_ieq(ls->a2 + 10, "least-connections") ||
+                     cp_ieq(ls->a2 + 10, "least_conn"))
+                cfg->pools[idx].algorithm = ALGO_LEAST_CONNECTIONS;
+            else {
+                cfg_set_err(err, errsz, "line %d: unknown algorithm '%s'", lineno,
+                            ls->a2 + 10);
+                return -1;
+            }
+        }
+        cfg->parsing_pool = idx;
+        return 0;
+    }
+    if (strcmp(d, "server") == 0) {
+        int idx;
+        Server *s;
+        char host[64];
+        int port = 0;
+        if (cfg->parsing_pool < 0) {
+            cfg_set_err(err, errsz,
+                        "line %d: server must follow an upstream directive", lineno);
+            return -1;
+        }
+        if (ls->ntok < 2 || ls->ntok > 3) {
+            cfg_set_err(err, errsz, "line %d: server expects <host:port> [weight=N]",
+                        lineno);
+            return -1;
+        }
+        if (cp_parse_hostport(ls->a1, host, sizeof(host), &port) != 0 || host[0] == 0) {
+            cfg_set_err(err, errsz, "line %d: invalid server address '%s'", lineno, ls->a1);
+            return -1;
+        }
+        if (cfg->nservers >= MAX_SERVERS) {
+            cfg_set_err(err, errsz, "line %d: too many servers (max %d)", lineno,
+                        MAX_SERVERS);
+            return -1;
+        }
+        idx = cfg->nservers;
+        s = &cfg->servers[idx];
+        memset(s, 0, sizeof(*s));
+        snprintf(s->label, sizeof(s->label), "%s:%d", host, port);
+        s->pool_idx = cfg->parsing_pool;
+        s->weight = 1;
+        s->healthy = 1;
+        if (ls->ntok == 3) {
+            int w = 0;
+            if (strncmp(ls->a2, "weight=", 7) != 0 ||
+                cfg_parse_range(ls->a2 + 7, 1, 100, &w) != 0) {
+                cfg_set_err(err, errsz, "line %d: invalid server option '%s' (weight=1..100)",
+                            lineno, ls->a2);
+                return -1;
+            }
+            s->weight = w;
+        }
+        cfg->nservers++;
+        cfg->pools[cfg->parsing_pool].server_count++;
+        return 0;
+    }
+    if (strcmp(d, "route") == 0) {
+        int pool_idx;
+        Route *rt;
+        if (ls->ntok != 3) {
+            cfg_set_err(err, errsz, "line %d: route expects <prefix> <upstream>", lineno);
+            return -1;
+        }
+        cfg->parsing_pool = -1;
+        if (ls->a1[0] != '/') {
+            cfg_set_err(err, errsz, "line %d: route prefix must start with '/'", lineno);
+            return -1;
+        }
+        if (strlen(ls->a1) > 240) {
+            cfg_set_err(err, errsz, "line %d: route prefix is too long", lineno);
+            return -1;
+        }
+        pool_idx = cfg_find_pool(cfg, ls->a2);
+        if (pool_idx < 0) {
+            cfg_set_err(err, errsz, "line %d: route refers to unknown upstream '%s'", lineno,
+                        ls->a2);
+            return -1;
+        }
+        if (cfg->nroutes >= MAX_ROUTES) {
+            cfg_set_err(err, errsz, "line %d: too many routes (max %d)", lineno, MAX_ROUTES);
+            return -1;
+        }
+        rt = &cfg->routes[cfg->nroutes++];
+        memset(rt, 0, sizeof(*rt));
+        cp_copy(rt->prefix, sizeof(rt->prefix), ls->a1);
+        rt->prefix_len = (int)strlen(rt->prefix);
+        rt->pool_idx = pool_idx;
+        return 0;
+    }
+    cfg_set_err(err, errsz, "line %d: unknown directive '%s'", lineno, d);
+    return -1;
+}
+
+/* Parse a configuration text body.  Runs parse + finalize.  Returns 0 on
+ * success, -1 on failure with a message in `err`. */
+static int config_parse_text(Config *cfg, const char *text, char *err, size_t errsz);
+
+static int config_finalize(Config *cfg, char *err, size_t errsz) {
+    int i, j;
+    unsigned seen_listen = 0;
+    for (i = 0; i < cfg->npools; i++) {
+        if (cfg->pools[i].server_count == 0) {
+            cfg_set_err(err, errsz, "upstream '%s' has no servers", cfg->pools[i].name);
+            return -1;
+        }
+        for (j = 0; j < cfg->pools[i].server_count; j++) {
+            int s = cfg->pools[i].server_start + j;
+            char portbuf[16];
+            struct addrinfo hints;
+            struct addrinfo *res = nullptr;
+            int rc;
+            const char *colon = strrchr(cfg->servers[s].label, ':');
+            char host[80];
+            size_t hlen = (size_t)(colon - cfg->servers[s].label);
+            if (hlen >= sizeof(host))
+                hlen = sizeof(host) - 1;
+            memcpy(host, cfg->servers[s].label, hlen);
+            host[hlen] = 0;
+            snprintf(portbuf, sizeof(portbuf), "%d", atoi(colon + 1));
+            memset(&hints, 0, sizeof(hints));
+            hints.ai_family = AF_UNSPEC;
+            hints.ai_socktype = SOCK_STREAM;
+            rc = getaddrinfo(host, portbuf, &hints, &res);
+            if (rc != 0 || !res) {
+                cfg_set_err(err, errsz, "server '%s': cannot resolve host '%s' (%s)",
+                            cfg->servers[s].label, host, gai_strerror(rc));
+                if (res)
+                    freeaddrinfo(res);
+                return -1;
+            }
+            memcpy(&cfg->servers[s].addr, res->ai_addr, res->ai_addrlen);
+            cfg->servers[s].addr_len = (socklen_t)res->ai_addrlen;
+            freeaddrinfo(res);
+        }
+    }
+    if (cfg->npools == 0) {
+        cfg_set_err(err, errsz, "no upstream pools defined (add an 'upstream <name>' block)");
+        return -1;
+    }
+    if (!cfg->listen_set)
+        cfg->listen_set = 1; /* default below */
+    if (cfg->mode == MODE_TCP && cfg->nroutes > 0) {
+        cfg_set_err(err, errsz, "route directives are only valid in http mode");
+        return -1;
+    }
+    if (cfg->mode == MODE_HTTP && cfg->nroutes == 0) {
+        Route *rt = &cfg->routes[cfg->nroutes++];
+        memset(rt, 0, sizeof(*rt));
+        cp_copy(rt->prefix, sizeof(rt->prefix), "/");
+        rt->prefix_len = 1;
+        rt->pool_idx = 0;
+    }
+    if (cfg->health_protocol == HC_AUTO)
+        cfg->health_protocol = cfg->mode == MODE_TCP ? HC_TCP : HC_HTTP;
+    {
+        char h[64];
+        char portbuf[16];
+        struct addrinfo hints;
+        struct addrinfo *res = nullptr;
+        int rc;
+        if (cfg->listen_port == 0)
+            cfg->listen_port = 8080;
+        cp_copy(h, sizeof(h), cfg->listen_host);
+        if (h[0] == 0)
+            cp_copy(h, sizeof(h), "0.0.0.0");
+        snprintf(portbuf, sizeof(portbuf), "%d", cfg->listen_port);
+        memset(&hints, 0, sizeof(hints));
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_STREAM;
+        hints.ai_flags = AI_PASSIVE;
+        rc = getaddrinfo(h, portbuf, &hints, &res);
+        if (rc != 0 || !res) {
+            cfg_set_err(err, errsz, "listen '%s:%d': cannot resolve address (%s)", h,
+                        cfg->listen_port, gai_strerror(rc));
+            if (res)
+                freeaddrinfo(res);
+            return -1;
+        }
+        memcpy(&cfg->listen_addr, res->ai_addr, sizeof(struct sockaddr_in));
+        freeaddrinfo(res);
+        snprintf(cfg->listen_label, sizeof(cfg->listen_label), "%s:%d", h, cfg->listen_port);
+    }
+    if (cfg->stats_port > 0) {
+        char h[64];
+        char portbuf[16];
+        struct addrinfo hints;
+        struct addrinfo *res = nullptr;
+        int rc;
+        cp_copy(h, sizeof(h), cfg->stats_host);
+        if (h[0] == 0)
+            cp_copy(h, sizeof(h), "0.0.0.0");
+        if (cfg->stats_port == cfg->listen_port && strcmp(h, cfg->listen_host) == 0) {
+            cfg_set_err(err, errsz,
+                        "stats_listen must use a different port than listen (%d)",
+                        cfg->listen_port);
+            return -1;
+        }
+        snprintf(portbuf, sizeof(portbuf), "%d", cfg->stats_port);
+        memset(&hints, 0, sizeof(hints));
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_STREAM;
+        hints.ai_flags = AI_PASSIVE;
+        rc = getaddrinfo(h, portbuf, &hints, &res);
+        if (rc != 0 || !res) {
+            cfg_set_err(err, errsz, "stats_listen: cannot resolve address (%s)",
+                        gai_strerror(rc));
+            if (res)
+                freeaddrinfo(res);
+            return -1;
+        }
+        memcpy(&cfg->stats_addr, res->ai_addr, sizeof(struct sockaddr_in));
+        freeaddrinfo(res);
+        snprintf(cfg->stats_label, sizeof(cfg->stats_label), "%s:%d", h, cfg->stats_port);
+    }
+    (void)seen_listen;
+    return 0;
+}
+
+static int config_parse_text(Config *cfg, const char *text, char *err, size_t errsz) {
+    char *copy;
+    char *line;
+    char *next;
+    int lineno = 0;
+    int rc = 0;
+    size_t len = strlen(text);
+    copy = (char *)malloc(len + 1);
+    if (!copy) {
+        cfg_set_err(err, errsz, "out of memory");
+        return -1;
+    }
+    memcpy(copy, text, len + 1);
+    line = copy;
+    while (line && *line) {
+        char *nl = strchr(line, '\n');
+        CfgLineState ls;
+        int nt;
+        if (nl) {
+            *nl = 0;
+            next = nl + 1;
+        } else {
+            next = nullptr;
+        }
+        lineno++;
+        {
+            size_t ll = strlen(line);
+            if (ll > 0 && line[ll - 1] == '\r')
+                line[ll - 1] = 0;
+        }
+        {
+            char *toks[8];
+            nt = cfg_tokenize(line, toks, 8);
+            if (nt < 0) {
+                cfg_set_err(err, errsz, "line %d: unterminated quote", lineno);
+                rc = -1;
+                break;
+            }
+            if (nt == 0) {
+                line = next;
+                continue;
+            }
+            memset(&ls, 0, sizeof(ls));
+            cp_copy(ls.direct, sizeof(ls.direct), toks[0]);
+            if (nt > 1)
+                cp_copy(ls.a1, sizeof(ls.a1), toks[1]);
+            if (nt > 2)
+                cp_copy(ls.a2, sizeof(ls.a2), toks[2]);
+            if (nt > 3)
+                cp_copy(ls.a3, sizeof(ls.a3), toks[3]);
+            if (nt > 4)
+                cp_copy(ls.a4, sizeof(ls.a4), toks[4]);
+            ls.ntok = nt > 5 ? 5 : nt;
+            if (cfg_parse_directive(cfg, &ls, lineno, err, errsz) != 0) {
+                rc = -1;
+                break;
+            }
+        }
+        line = next;
+    }
+    free(copy);
+    if (rc != 0)
+        return -1;
+    return config_finalize(cfg, err, errsz);
+}
+
+static int config_load_file(Config *cfg, const char *path, char *err, size_t errsz) {
+    FILE *f;
+    char *data = nullptr;
+    size_t len = 0, cap = 0;
+    char chunk[4096];
+    size_t n;
+    int rc;
+    f = fopen(path, "rb");
+    if (!f) {
+        cfg_set_err(err, errsz, "cannot open config '%s': %s", path, strerror(errno));
+        return -1;
+    }
+    while ((n = fread(chunk, 1, sizeof(chunk), f)) > 0) {
+        if (len + n + 1 > cap) {
+            size_t next_cap = cap ? cap * 2 : 8192;
+            char *grown;
+            while (next_cap < len + n + 1)
+                next_cap *= 2;
+            if (next_cap > 4u * 1024u * 1024u) {
+                fclose(f);
+                free(data);
+                cfg_set_err(err, errsz, "config file '%s' is too large", path);
+                return -1;
+            }
+            grown = (char *)realloc(data, next_cap);
+            if (!grown) {
+                fclose(f);
+                free(data);
+                cfg_set_err(err, errsz, "out of memory reading config");
+                return -1;
+            }
+            data = grown;
+            cap = next_cap;
+        }
+        memcpy(data + len, chunk, n);
+        len += n;
+    }
+    fclose(f);
+    if (!data) {
+        data = (char *)malloc(1);
+        if (!data) {
+            cfg_set_err(err, errsz, "out of memory reading config");
+            return -1;
+        }
+        len = 0;
+    }
+    data[len] = 0;
+    rc = config_parse_text(cfg, data, err, errsz);
+    free(data);
+    return rc;
+}
+
+#endif /* CHAPROXY_CONFIG_HP */

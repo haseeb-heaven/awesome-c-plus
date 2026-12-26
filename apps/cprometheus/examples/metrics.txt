@@ -1,0 +1,7 @@
+# HELP req_total Total requests served.
+# TYPE req_total counter
+req_total{job="api",method="GET"} 42
+req_total{job="api",method="POST"} 3.5 1700000000000
+# HELP temp_c Lab temperature.
+# TYPE temp_c gauge
+temp_c{room="lab"} 21.5

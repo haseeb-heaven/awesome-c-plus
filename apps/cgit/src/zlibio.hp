@@ -1,0 +1,74 @@
+/* zlib stream helpers (RFC 1950) built on the system zlib C ABI. */
+#ifndef CGIT_ZLIBIO_HP
+#define CGIT_ZLIBIO_HP
+
+#include <zlib.h>
+
+/* Compresses `in` into `out` (appends) using a zlib stream. */
+static int cg_zdeflate(const unsigned char *in, size_t inlen, struct Buf *out) {
+    z_stream zs = {0};
+    int rc;
+    unsigned char tmp[65536];
+    if (deflateInit(&zs, Z_DEFAULT_COMPRESSION) != Z_OK)
+        return -1;
+    zs.next_in = (unsigned char *)in;
+    zs.avail_in = (uInt)inlen;
+    for (;;) {
+        zs.next_out = tmp;
+        zs.avail_out = (uInt)sizeof(tmp);
+        rc = deflate(&zs, Z_FINISH);
+        if (rc != Z_OK && rc != Z_STREAM_END) {
+            deflateEnd(&zs);
+            return -1;
+        }
+        if (buf_add(out, tmp, sizeof(tmp) - (size_t)zs.avail_out) != 0) {
+            deflateEnd(&zs);
+            return -1;
+        }
+        if (rc == Z_STREAM_END)
+            break;
+    }
+    deflateEnd(&zs);
+    return 0;
+}
+
+/* Inflates a zlib stream into `out` (appends). `consumed` (optional) receives
+ * how many input bytes the stream occupied. */
+static int cg_zinflate_ex(const unsigned char *in, size_t inlen, struct Buf *out, size_t *consumed) {
+    z_stream zs = {0};
+    int rc;
+    unsigned char tmp[65536];
+    if (inflateInit(&zs) != Z_OK)
+        return -1;
+    zs.next_in = (unsigned char *)in;
+    zs.avail_in = (uInt)inlen;
+    for (;;) {
+        zs.next_out = tmp;
+        zs.avail_out = (uInt)sizeof(tmp);
+        rc = inflate(&zs, Z_NO_FLUSH);
+        if (rc != Z_OK && rc != Z_STREAM_END) {
+            inflateEnd(&zs);
+            return -1;
+        }
+        if (buf_add(out, tmp, sizeof(tmp) - (size_t)zs.avail_out) != 0) {
+            inflateEnd(&zs);
+            return -1;
+        }
+        if (rc == Z_STREAM_END)
+            break;
+        if (zs.avail_in == 0u && zs.avail_out != 0u) {
+            inflateEnd(&zs);
+            return -1;
+        }
+    }
+    if (consumed != (size_t *)0)
+        *consumed = inlen - (size_t)zs.avail_in;
+    inflateEnd(&zs);
+    return 0;
+}
+
+static int cg_zinflate(const unsigned char *in, size_t inlen, struct Buf *out) {
+    return cg_zinflate_ex(in, inlen, out, (size_t *)0);
+}
+
+#endif

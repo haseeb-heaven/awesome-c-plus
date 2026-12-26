@@ -1,0 +1,12 @@
+# Golden session: mode detection by file extension and a rendered C+ buffer.
+keys C-x C-f sample.cp RET
+assert-mode: cplus
+dump-screen
+keys C-x C-f hello.py RET
+assert-mode: python
+keys C-x C-f data.json RET
+assert-mode: json
+keys C-x C-f doc.md RET
+assert-mode: markdown
+keys C-x C-f input.txt RET
+assert-mode: text

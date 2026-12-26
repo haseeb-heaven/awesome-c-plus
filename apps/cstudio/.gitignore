@@ -1,0 +1,5 @@
+bin/
+.cstudio/
+samples/*/.cstudio/
+samples/*/bin/
+.cstudio_lsp_*.cp

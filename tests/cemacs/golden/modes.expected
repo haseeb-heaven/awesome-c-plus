@@ -1,0 +1,15 @@
+  1  #include <stdio.h>
+  2
+  3  int main(void) {
+  4      // entry point
+  5      int count = 3;
+  6      print("cemacs", count);
+  7      return 0;
+  8  }
+  9
+   ~
+   ~
+   ~
+-  sample.cp                                 L1:C1  0%  (C+ LN)
+Opened sample.cp (9 lines, cplus mode)
+SCRIPT OK: modes.script (12 lines, 5 assertions, 56 keys)

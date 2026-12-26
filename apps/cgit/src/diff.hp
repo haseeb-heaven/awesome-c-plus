@@ -1,0 +1,378 @@
+/* Line-based Myers diff and unified diff formatting. */
+#ifndef CGIT_DIFF_HP
+#define CGIT_DIFF_HP
+
+struct LineView {
+    size_t *off;
+    size_t *len;
+    size_t count;
+};
+
+static void lines_split(const unsigned char *data, size_t len, struct LineView *lv) {
+    size_t count = 0u;
+    size_t i = 0u;
+    size_t start = 0u;
+    size_t cap = 0u;
+    lv->off = (size_t *)0;
+    lv->len = (size_t *)0;
+    lv->count = 0u;
+    if (len == 0u)
+        return;
+    for (i = 0u; i < len; i++) {
+        if (data[i] == '\n' || i + 1u == len) {
+            size_t end = data[i] == '\n' ? i + 1u : i + 1u;
+            if (count == cap) {
+                cap = cap == 0u ? 64u : cap * 2u;
+                lv->off = (size_t *)cg_realloc(lv->off, cap * sizeof(size_t));
+                lv->len = (size_t *)cg_realloc(lv->len, cap * sizeof(size_t));
+            }
+            lv->off[count] = start;
+            lv->len[count] = end - start;
+            count++;
+            start = end;
+        }
+    }
+    lv->count = count;
+}
+
+static void lines_free(struct LineView *lv) {
+    cg_free(lv->off);
+    cg_free(lv->len);
+    lv->off = (size_t *)0;
+    lv->len = (size_t *)0;
+    lv->count = 0u;
+}
+
+static int line_same(const unsigned char *ad, const struct LineView *a, size_t ai, const unsigned char *bd,
+                     const struct LineView *b, size_t bi) {
+    if (a->len[ai] != b->len[bi])
+        return 0;
+    return memcmp(ad + a->off[ai], bd + b->off[bi], a->len[ai]) == 0;
+}
+
+struct LineMatch {
+    size_t a;
+    size_t b;
+};
+
+/* Computes matching line pairs between two line views (Myers, common
+ * prefix/suffix trimmed, bounded work for pathological inputs). */
+static void diff_matches(const unsigned char *ad, const struct LineView *a, const unsigned char *bd,
+                         const struct LineView *b, struct LineMatch **out, size_t *nout) {
+    size_t prefix = 0u;
+    size_t suffix = 0u;
+    size_t N, M;
+    size_t cap = 0u;
+    struct LineMatch *matches = (struct LineMatch *)0;
+    size_t nmatch = 0u;
+    while (prefix < a->count && prefix < b->count && line_same(ad, a, prefix, bd, b, prefix))
+        prefix++;
+    while (suffix + prefix < a->count && suffix + prefix < b->count &&
+           line_same(ad, a, a->count - 1u - suffix, bd, b, b->count - 1u - suffix))
+        suffix++;
+    N = a->count - prefix - suffix;
+    M = b->count - prefix - suffix;
+    cap = prefix + suffix + 16u;
+    matches = (struct LineMatch *)cg_alloc(cap * sizeof(struct LineMatch));
+    for (size_t i = 0; i < prefix; i++) {
+        matches[nmatch].a = i;
+        matches[nmatch].b = i;
+        nmatch++;
+    }
+    if (N > 0u && M > 0u && N + M <= 4000u) {
+        int max = (int)(N + M);
+        int width = 2 * max + 1;
+        int offset = max;
+        int *V = (int *)cg_alloc((size_t)width * sizeof(int));
+        int *trace = (int *)cg_alloc(((size_t)max + 1u) * (size_t)width * sizeof(int));
+        int d, k;
+        int found = 0;
+        int D = 0;
+        for (int i = 0; i < width; i++)
+            V[i] = 0;
+        for (d = 0; d <= max && !found; d++) {
+            for (k = -d; k <= d; k += 2) {
+                int x;
+                int y;
+                if (k == -d || (k != d && V[offset + k - 1] < V[offset + k + 1]))
+                    x = V[offset + k + 1];
+                else
+                    x = V[offset + k - 1] + 1;
+                y = x - k;
+                while (x < (int)N && y < (int)M &&
+                       line_same(ad, a, prefix + (size_t)x, bd, b, prefix + (size_t)y)) {
+                    x++;
+                    y++;
+                }
+                V[offset + k] = x;
+                if (x >= (int)N && y >= (int)M) {
+                    found = 1;
+                    break;
+                }
+            }
+            memcpy(&trace[(size_t)d * (size_t)width], V, (size_t)width * sizeof(int));
+            D = d;
+            if (found)
+                break;
+        }
+        if (found) {
+            size_t *rev_a = (size_t *)cg_alloc(((size_t)max + 2u) * sizeof(size_t));
+            size_t *rev_b = (size_t *)cg_alloc(((size_t)max + 2u) * sizeof(size_t));
+            size_t nrev = 0u;
+            int x = (int)N;
+            int y = (int)M;
+            for (d = D; d > 0; d--) {
+                int *Vp = &trace[(size_t)(d - 1) * (size_t)width];
+                int kk = x - y;
+                int prev_k;
+                int prev_x;
+                int prev_y;
+                if (kk == -d || (kk != d && Vp[offset + kk - 1] < Vp[offset + kk + 1]))
+                    prev_k = kk + 1;
+                else
+                    prev_k = kk - 1;
+                prev_x = Vp[offset + prev_k];
+                prev_y = prev_x - prev_k;
+                while (x > prev_x && y > prev_y) {
+                    x--;
+                    y--;
+                    if (nrev < (size_t)max + 2u) {
+                        rev_a[nrev] = prefix + (size_t)x;
+                        rev_b[nrev] = prefix + (size_t)y;
+                        nrev++;
+                    }
+                }
+                x = prev_x;
+                y = prev_y;
+            }
+            while (x > 0 && y > 0) {
+                x--;
+                y--;
+                if (line_same(ad, a, prefix + (size_t)x, bd, b, prefix + (size_t)y)) {
+                    if (nrev < (size_t)max + 2u) {
+                        rev_a[nrev] = prefix + (size_t)x;
+                        rev_b[nrev] = prefix + (size_t)y;
+                        nrev++;
+                    }
+                } else {
+                    break;
+                }
+            }
+            if (nmatch + nrev + 16u > cap) {
+                cap = nmatch + nrev + 16u;
+                matches = (struct LineMatch *)cg_realloc(matches, cap * sizeof(struct LineMatch));
+            }
+            for (size_t i = nrev; i > 0u; i--) {
+                matches[nmatch].a = rev_a[i - 1u];
+                matches[nmatch].b = rev_b[i - 1u];
+                nmatch++;
+            }
+            cg_free(rev_a);
+            cg_free(rev_b);
+        }
+        cg_free(V);
+        cg_free(trace);
+    }
+    for (size_t i = 0; i < suffix; i++) {
+        matches[nmatch].a = a->count - suffix + i;
+        matches[nmatch].b = b->count - suffix + i;
+        nmatch++;
+    }
+    *out = matches;
+    *nout = nmatch;
+}
+
+#define CGIT_OP_EQ 0
+#define CGIT_OP_DEL 1
+#define CGIT_OP_INS 2
+
+struct DiffOp {
+    int kind;
+    size_t a;
+    size_t b;
+};
+
+static void diff_build_ops(const struct LineView *a, const struct LineView *b, const struct LineMatch *m,
+                           size_t nm, struct DiffOp **out, size_t *nout) {
+    size_t ops_cap = a->count + b->count + 4u;
+    struct DiffOp *ops = (struct DiffOp *)cg_alloc(ops_cap * sizeof(struct DiffOp));
+    size_t n = 0u;
+    size_t ai = 0u;
+    size_t bi = 0u;
+    size_t mi = 0u;
+    while (mi < nm || ai < a->count || bi < b->count) {
+        size_t ma = mi < nm ? m[mi].a : a->count;
+        size_t mb = mi < nm ? m[mi].b : b->count;
+        while (ai < ma) {
+            ops[n].kind = CGIT_OP_DEL;
+            ops[n].a = ai;
+            ops[n].b = bi;
+            n++;
+            ai++;
+        }
+        while (bi < mb) {
+            ops[n].kind = CGIT_OP_INS;
+            ops[n].a = ai;
+            ops[n].b = bi;
+            n++;
+            bi++;
+        }
+        if (mi < nm) {
+            ops[n].kind = CGIT_OP_EQ;
+            ops[n].a = ai;
+            ops[n].b = bi;
+            n++;
+            ai++;
+            bi++;
+            mi++;
+        }
+    }
+    *out = ops;
+    *nout = n;
+}
+
+/* Emits `line` with the given prefix to out, plus a no-newline notice. */
+static void diff_emit_line(struct Buf *out, char prefix, const unsigned char *data, size_t off, size_t len) {
+    buf_addc(out, prefix);
+    buf_add(out, data + off, len);
+    if (len == 0u || data[off + len - 1u] != '\n') {
+        buf_adds(out, "\n\\ No newline at end of file\n");
+    }
+}
+
+/* Unified diff hunks between two byte buffers. Returns 1 when they differ. */
+static int diff_unified(const unsigned char *ad, size_t alen, const unsigned char *bd, size_t blen,
+                        const char *old_label, const char *new_label, struct Buf *out) {
+    struct LineView a;
+    struct LineView b;
+    struct LineMatch *m = (struct LineMatch *)0;
+    size_t nm = 0u;
+    struct DiffOp *ops = (struct DiffOp *)0;
+    size_t nops = 0u;
+    size_t i;
+    size_t first_change = (size_t)-1;
+    size_t last_change = 0u;
+    size_t *old_before;
+    size_t *new_before;
+    size_t oi;
+    size_t ni;
+    int changed = 0;
+    lines_split(ad, alen, &a);
+    lines_split(bd, blen, &b);
+    diff_matches(ad, &a, bd, &b, &m, &nm);
+    diff_build_ops(&a, &b, m, nm, &ops, &nops);
+    old_before = (size_t *)cg_alloc((nops + 1u) * sizeof(size_t));
+    new_before = (size_t *)cg_alloc((nops + 1u) * sizeof(size_t));
+    oi = 0u;
+    ni = 0u;
+    for (i = 0; i < nops; i++) {
+        old_before[i] = oi;
+        new_before[i] = ni;
+        if (ops[i].kind == CGIT_OP_EQ || ops[i].kind == CGIT_OP_DEL)
+            oi++;
+        if (ops[i].kind == CGIT_OP_EQ || ops[i].kind == CGIT_OP_INS)
+            ni++;
+    }
+    old_before[nops] = oi;
+    new_before[nops] = ni;
+    for (i = 0; i < nops; i++) {
+        if (ops[i].kind != CGIT_OP_EQ) {
+            if (first_change == (size_t)-1)
+                first_change = i;
+            last_change = i;
+        }
+    }
+    if (first_change == (size_t)-1) {
+        cg_free(old_before);
+        cg_free(new_before);
+        cg_free(ops);
+        cg_free(m);
+        lines_free(&a);
+        lines_free(&b);
+        return 0;
+    }
+    changed = 1;
+    buf_addf(out, "--- %s\n", old_label);
+    buf_addf(out, "+++ %s\n", new_label);
+    {
+        size_t cursor = first_change;
+        while (cursor < nops) {
+            /* locate next change run at or after cursor */
+            size_t run_start;
+            size_t run_end;
+            size_t h_start;
+            size_t h_end;
+            size_t j;
+            while (cursor < nops && ops[cursor].kind == CGIT_OP_EQ)
+                cursor++;
+            if (cursor >= nops)
+                break;
+            run_start = cursor;
+            while (cursor < nops && ops[cursor].kind != CGIT_OP_EQ)
+                cursor++;
+            run_end = cursor;
+            /* extend with trailing context, merging nearby runs */
+            h_start = run_start > 3u ? run_start - 3u : 0u;
+            h_end = run_end + 3u < nops ? run_end + 3u : nops;
+            for (;;) {
+                size_t probe = h_end;
+                size_t next_start = 0u;
+                size_t next_end = 0u;
+                while (probe < nops && ops[probe].kind == CGIT_OP_EQ)
+                    probe++;
+                if (probe >= nops)
+                    break;
+                next_start = probe;
+                next_end = probe;
+                while (next_end < nops && ops[next_end].kind != CGIT_OP_EQ)
+                    next_end++;
+                if (next_start <= h_end + 3u) {
+                    h_end = next_end + 3u < nops ? next_end + 3u : nops;
+                } else {
+                    break;
+                }
+            }
+            /* hunk header */
+            {
+                size_t o_start = old_before[h_start];
+                size_t n_start = new_before[h_start];
+                size_t o_count = old_before[h_end] - old_before[h_start];
+                size_t n_count = new_before[h_end] - new_before[h_start];
+                buf_adds(out, "@@ -");
+                if (o_count == 0u)
+                    buf_addf(out, "%lu,0", (unsigned long)o_start);
+                else if (o_count == 1u)
+                    buf_addf(out, "%lu", (unsigned long)(o_start + 1u));
+                else
+                    buf_addf(out, "%lu,%lu", (unsigned long)(o_start + 1u), (unsigned long)o_count);
+                buf_adds(out, " +");
+                if (n_count == 0u)
+                    buf_addf(out, "%lu,0", (unsigned long)n_start);
+                else if (n_count == 1u)
+                    buf_addf(out, "%lu", (unsigned long)(n_start + 1u));
+                else
+                    buf_addf(out, "%lu,%lu", (unsigned long)(n_start + 1u), (unsigned long)n_count);
+                buf_adds(out, " @@\n");
+            }
+            for (j = h_start; j < h_end; j++) {
+                if (ops[j].kind == CGIT_OP_EQ)
+                    diff_emit_line(out, ' ', ad, a.off[ops[j].a], a.len[ops[j].a]);
+                else if (ops[j].kind == CGIT_OP_DEL)
+                    diff_emit_line(out, '-', ad, a.off[ops[j].a], a.len[ops[j].a]);
+                else
+                    diff_emit_line(out, '+', bd, b.off[ops[j].b], b.len[ops[j].b]);
+            }
+            if (h_end >= nops)
+                break;
+        }
+    }
+    cg_free(old_before);
+    cg_free(new_before);
+    cg_free(ops);
+    cg_free(m);
+    lines_free(&a);
+    lines_free(&b);
+    return changed;
+}
+
+#endif

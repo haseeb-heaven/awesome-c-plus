@@ -1,0 +1,407 @@
+/* cduck_base.hp — allocators, string buffers, Value, errors, hashing.
+ *
+ * cduck is a columnar analytical SQL engine written in Modern C+ (C syntax,
+ * default safe mode).  Every engine allocation is tracked by one of two
+ * pools: the query pool lives for one statement, the temp pool is reset after
+ * every batch so vector-at-a-time evaluation stays flat in memory.
+ */
+#ifndef CDUCK_BASE_HP
+#define CDUCK_BASE_HP
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+#include <stdarg.h>
+#include <ctype.h>
+#include <math.h>
+#include <errno.h>
+#include <time.h>
+#include <limits.h>
+
+#define CDUCK_VERSION "1.0.0"
+#define CDUCK_BATCH 1024
+
+/* ------------------------------------------------------------------ */
+/* tracked pools                                                       */
+/* ------------------------------------------------------------------ */
+
+typedef struct Qpool Qpool;
+typedef struct Qhdr {
+    struct Qhdr *prev;
+    struct Qhdr *next;
+    size_t sz;
+    Qpool *owner;
+} Qhdr;
+
+struct Qpool {
+    Qhdr *head;
+    const char *name;
+};
+
+static Qpool g_pq = { nullptr, "query" };
+static Qpool g_pt = { nullptr, "temp" };
+
+static void *pool_alloc(Qpool *pool, size_t n) {
+    Qhdr *h = (Qhdr *)malloc(sizeof(Qhdr) + (n ? n : 1) + 8);
+    if (h == nullptr) {
+        fprintf(stderr, "cduck: out of memory\n");
+        exit(1);
+    }
+    h->sz = n;
+    h->owner = pool;
+    h->prev = nullptr;
+    h->next = pool->head;
+    if (pool->head != nullptr) pool->head->prev = h;
+    pool->head = h;
+    void *p = (void *)(h + 1);
+    memset(p, 0, (n ? n : 1) + 1);
+    return p;
+}
+
+static void *pool_realloc(Qpool *pool, void *p, size_t n) {
+    if (p == nullptr) return pool_alloc(pool, n);
+    Qhdr *h = ((Qhdr *)p) - 1;
+    Qpool *own = h->owner;
+    if (h->prev != nullptr) h->prev->next = h->next;
+    else own->head = h->next;
+    if (h->next != nullptr) h->next->prev = h->prev;
+    Qhdr *nh = (Qhdr *)realloc((void *)h, sizeof(Qhdr) + (n ? n : 1) + 8);
+    if (nh == nullptr) {
+        fprintf(stderr, "cduck: out of memory\n");
+        exit(1);
+    }
+    nh->sz = n;
+    nh->owner = own;
+    nh->prev = nullptr;
+    nh->next = own->head;
+    if (own->head != nullptr) own->head->prev = nh;
+    own->head = nh;
+    void *np = (void *)(nh + 1);
+    return np;
+}
+
+static void pool_reset(Qpool *pool) {
+    Qhdr *h = pool->head;
+    while (h != nullptr) {
+        Qhdr *nx = h->next;
+        free((void *)h);
+        h = nx;
+    }
+    pool->head = nullptr;
+}
+
+static void *qm_alloc(size_t n) { return pool_alloc(&g_pq, n); }
+static void *qm_realloc(void *p, size_t n) { return pool_realloc(&g_pq, p, n); }
+static void *tmp_alloc(size_t n) { return pool_alloc(&g_pt, n); }
+static void *tmp_realloc(void *p, size_t n) { return pool_realloc(&g_pt, p, n); }
+static void tmp_reset(void) { pool_reset(&g_pt); }
+
+static char *qm_strndup(const char *s, int n) {
+    if (n < 0) n = 0;
+    char *p = (char *)qm_alloc((size_t)n + 1);
+    if (n > 0 && s != nullptr) memcpy(p, s, (size_t)n);
+    p[n] = 0;
+    return p;
+}
+
+static char *tmp_strndup(const char *s, int n) {
+    if (n < 0) n = 0;
+    char *p = (char *)tmp_alloc((size_t)n + 1);
+    if (n > 0 && s != nullptr) memcpy(p, s, (size_t)n);
+    p[n] = 0;
+    return p;
+}
+
+static char *qm_strdup(const char *s) {
+    if (s == nullptr) return nullptr;
+    return qm_strndup(s, (int)strlen(s));
+}
+
+/* ------------------------------------------------------------------ */
+/* error state                                                         */
+/* ------------------------------------------------------------------ */
+
+static char g_err[2048] = "";
+
+static void set_err(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(g_err, sizeof(g_err), fmt, ap);
+    va_end(ap);
+}
+
+static void clear_err(void) { g_err[0] = 0; }
+
+/* ------------------------------------------------------------------ */
+/* growable byte buffer                                                */
+/* ------------------------------------------------------------------ */
+
+typedef struct Sb {
+    char *p;
+    int n;
+    int cap;
+    int persistent;
+} Sb;
+
+static void sb_init(Sb *b) { b->p = nullptr; b->n = 0; b->cap = 0; b->persistent = 0; }
+static void sb_init_q(Sb *b) { b->p = nullptr; b->n = 0; b->cap = 0; b->persistent = 1; }
+
+static void sb_reserve(Sb *b, int extra) {
+    int need = b->n + extra + 1;
+    if (need <= b->cap) return;
+    int ncap = b->cap ? b->cap : 32;
+    while (ncap < need) ncap = ncap * 2;
+    if (b->persistent) {
+        b->p = (char *)qm_realloc((void *)b->p, (size_t)ncap);
+    } else {
+        b->p = (char *)tmp_realloc((void *)b->p, (size_t)ncap);
+    }
+    b->cap = ncap;
+}
+
+static void sb_putn(Sb *b, const char *s, int n) {
+    if (n <= 0) return;
+    sb_reserve(b, n);
+    memcpy(b->p + b->n, s, (size_t)n);
+    b->n += n;
+    b->p[b->n] = 0;
+}
+
+static void sb_puts(Sb *b, const char *s) {
+    if (s == nullptr) return;
+    sb_putn(b, s, (int)strlen(s));
+}
+
+static void sb_putc(Sb *b, char c) {
+    sb_reserve(b, 1);
+    b->p[b->n++] = c;
+    b->p[b->n] = 0;
+}
+
+static void sb_printf(Sb *b, const char *fmt, ...) {
+    char tmp[512];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
+    va_end(ap);
+    if (n < 0) return;
+    if (n < (int)sizeof(tmp)) {
+        sb_putn(b, tmp, n);
+        return;
+    }
+    sb_reserve(b, n);
+    va_start(ap, fmt);
+    vsnprintf(b->p + b->n, (size_t)n + 1, fmt, ap);
+    va_end(ap);
+    b->n += n;
+}
+
+/* ------------------------------------------------------------------ */
+/* values                                                              */
+/* ------------------------------------------------------------------ */
+
+typedef enum {
+    TY_NULL = 0,
+    TY_BOOL = 1,
+    TY_INT = 2,
+    TY_DOUBLE = 3,
+    TY_STR = 4
+} ValType;
+
+typedef struct Value {
+    ValType t;
+    int64_t i;
+    double d;
+    const char *s;
+    int slen;
+} Value;
+
+static Value val_null(void) { Value v; v.t = TY_NULL; v.i = 0; v.d = 0.0; v.s = nullptr; v.slen = 0; return v; }
+static Value val_bool(int b) { Value v; v.t = TY_BOOL; v.i = b ? 1 : 0; v.d = 0.0; v.s = nullptr; v.slen = 0; return v; }
+static Value val_int(int64_t i) { Value v; v.t = TY_INT; v.i = i; v.d = 0.0; v.s = nullptr; v.slen = 0; return v; }
+static Value val_double(double d) { Value v; v.t = TY_DOUBLE; v.i = 0; v.d = d; v.s = nullptr; v.slen = 0; return v; }
+static Value val_str(const char *s, int len) {
+    Value v;
+    v.t = TY_STR;
+    v.i = 0;
+    v.d = 0.0;
+    v.s = s;
+    v.slen = len;
+    return v;
+}
+
+static const char *ty_name(ValType t) {
+    switch (t) {
+        case TY_BOOL: return "bool";
+        case TY_INT: return "int";
+        case TY_DOUBLE: return "double";
+        case TY_STR: return "string";
+        default: return "null";
+    }
+}
+
+static int is_num(ValType t) { return t == TY_INT || t == TY_DOUBLE || t == TY_BOOL; }
+
+static double val_as_double(Value v) {
+    if (v.t == TY_DOUBLE) return v.d;
+    if (v.t == TY_INT) return (double)v.i;
+    if (v.t == TY_BOOL) return (double)v.i;
+    if (v.t == TY_STR) {
+        char *end = nullptr;
+        double d = strtod(v.s, &end);
+        return d;
+    }
+    return 0.0;
+}
+
+/* Compare two non-null values numerically or lexically.
+ * Returns 1 and sets *out to -1/0/1, or 0 (with g_err set) on mismatch. */
+static int val_cmp_nonnull(Value a, Value b, int *out) {
+    if ((a.t == TY_INT || a.t == TY_DOUBLE || a.t == TY_BOOL) &&
+        (b.t == TY_INT || b.t == TY_DOUBLE || b.t == TY_BOOL)) {
+        if (a.t == TY_INT && b.t == TY_INT) {
+            *out = a.i < b.i ? -1 : (a.i > b.i ? 1 : 0);
+            return 1;
+        }
+        if (a.t == TY_BOOL && b.t == TY_BOOL) {
+            *out = a.i < b.i ? -1 : (a.i > b.i ? 1 : 0);
+            return 1;
+        }
+        long double x = (a.t == TY_DOUBLE) ? (long double)a.d : (long double)a.i;
+        long double y = (b.t == TY_DOUBLE) ? (long double)b.d : (long double)b.i;
+        *out = x < y ? -1 : (x > y ? 1 : 0);
+        return 1;
+    }
+    if (a.t == TY_STR && b.t == TY_STR) {
+        int m = a.slen < b.slen ? a.slen : b.slen;
+        int c = m > 0 ? memcmp(a.s, b.s, (size_t)m) : 0;
+        if (c == 0) c = a.slen < b.slen ? -1 : (a.slen > b.slen ? 1 : 0);
+        *out = c < 0 ? -1 : (c > 0 ? 1 : 0);
+        return 1;
+    }
+    if (a.t == TY_NULL || b.t == TY_NULL) {
+        *out = a.t == TY_NULL && b.t == TY_NULL ? 0 : (a.t == TY_NULL ? -1 : 1);
+        return 1;
+    }
+    set_err("cannot compare %s with %s", ty_name(a.t), ty_name(b.t));
+    return 0;
+}
+
+/* equality for grouping / hashing: numerics compare across types, nullptr != nullptr here */
+static int val_same(Value a, Value b) {
+    if (a.t == TY_NULL || b.t == TY_NULL) return 0;
+    int c = 0;
+    if (!val_cmp_nonnull(a, b, &c)) { g_err[0] = 0; return 0; }
+    return c == 0;
+}
+
+static uint64_t mix64(uint64_t x) {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+
+static uint64_t hash_bytes(const char *p, int n) {
+    uint64_t h = 1469598103934665603ULL;
+    for (int i = 0; i < n; i++) {
+        h ^= (unsigned char)p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static uint64_t hash_val(Value v) {
+    switch (v.t) {
+        case TY_NULL: return 0x51ULL;
+        case TY_BOOL: return mix64((uint64_t)v.i + 0x100ULL);
+        case TY_INT: return mix64((uint64_t)v.i ^ 0x200ULL);
+        case TY_DOUBLE: {
+            double d = v.d;
+            if (d == 0.0) d = 0.0;
+            double ip = 0.0;
+            if (fabs(d) < 4.0e18 && modf(d, &ip) == 0.0) {
+                return mix64((uint64_t)(int64_t)d ^ 0x200ULL);
+            }
+            uint64_t bits = 0;
+            memcpy(&bits, &d, sizeof(bits));
+            return mix64(bits ^ 0x300ULL);
+        }
+        default: return mix64(hash_bytes(v.s ? v.s : "", v.slen) ^ 0x400ULL);
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* number parsing helpers                                              */
+/* ------------------------------------------------------------------ */
+
+/* Strict integer parse: optional sign then digits, fits in int64. */
+static int parse_int_strict(const char *s, int len, int64_t *out) {
+    if (len <= 0) return 0;
+    int i = 0;
+    int neg = 0;
+    if (s[0] == '-' || s[0] == '+') {
+        neg = s[0] == '-';
+        i = 1;
+        if (len == 1) return 0;
+    }
+    uint64_t acc = 0;
+    uint64_t limit = neg ? 9223372036854775808ULL : 9223372036854775807ULL;
+    for (; i < len; i++) {
+        if (s[i] < '0' || s[i] > '9') return 0;
+        unsigned d = (unsigned)(s[i] - '0');
+        if (acc > (limit - d) / 10ULL) return 0;
+        acc = acc * 10ULL + d;
+    }
+    if (neg) {
+        if (acc == 9223372036854775808ULL) *out = INT64_MIN;
+        else *out = -(int64_t)acc;
+    } else {
+        *out = (int64_t)acc;
+    }
+    return 1;
+}
+
+/* Strict double parse: full string, finite result, must contain a digit. */
+static int parse_double_strict(const char *s, int len, double *out) {
+    if (len <= 0 || len >= 500) return 0;
+    char buf[512];
+    memcpy(buf, s, (size_t)len);
+    buf[len] = 0;
+    /* reject leading/trailing whitespace and hex forms */
+    if (isspace((unsigned char)buf[0]) || isspace((unsigned char)buf[len - 1])) return 0;
+    if (strchr(buf, 'x') || strchr(buf, 'X')) return 0;
+    int has_digit = 0;
+    for (int i = 0; i < len; i++) {
+        if (buf[i] >= '0' && buf[i] <= '9') has_digit = 1;
+    }
+    if (!has_digit) return 0;
+    char *end = nullptr;
+    errno = 0;
+    double d = strtod(buf, &end);
+    if (end != buf + len) return 0;
+    if (errno == ERANGE && (d == 0.0 || isinf(d))) return 0;
+    if (isnan(d) || isinf(d)) return 0;
+    *out = d;
+    return 1;
+}
+
+/* Case-insensitive compare of a length-delimited token with a NUL string. */
+static int kw_eq(const char *s, int len, const char *kw) {
+    int n = (int)strlen(kw);
+    if (n != len) return 0;
+    for (int i = 0; i < n; i++) {
+        if (toupper((unsigned char)s[i]) != toupper((unsigned char)kw[i])) return 0;
+    }
+    return 1;
+}
+
+static int is_ident_start(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+}
+static int is_ident_char(char c) {
+    return is_ident_start(c) || (c >= '0' && c <= '9') || c == '$';
+}
+
+#endif
