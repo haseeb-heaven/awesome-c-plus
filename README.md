@@ -96,7 +96,8 @@ accept `--selftest` to run headless.
 - **Memory safety without a rewrite.** C+ adds deterministic RAII/`drop()`
   cleanup, nullability annotations and a static safety analyser on top of C, and
   still compiles through the host Clang/LLVM backend to native binaries.
-- **Built for real apps, not just demos.** These 37 projects exercise the
+- **Built for real apps, not just demos.** These 30 projects exercise the
+- **Built for real apps, not just demos.** These 38 projects exercise the
   language across parsers, databases, servers, TUIs, native macOS apps, games
   and WebAssembly — with numbers to prove they hold up.
 - **Optional zero-heap stdlib.** When you want C++-style containers
@@ -105,7 +106,7 @@ accept `--selftest` to run headless.
 
 ## Projects
 
-37 projects — 30 under `apps/` and 7 under `games/` — all ✅ shipped, each with a
+38 projects — 31 under `apps/` and 7 under `games/` — all ✅ shipped, each with a
 release build, tests and screenshots (the four newest games ship tests through the
 WASM smoke suite in `tests/wasm/`).
 
@@ -114,6 +115,7 @@ WASM smoke suite in `tests/wasm/`).
 | apps | **[cpython](apps/cpython/README.md)** | Zero-copy C+ Python parser and AST | Parse throughput vs CPython `ast` | ✅ shipped |
 | apps | **[ccplus](apps/ccplus/README.md)** | C11/C17 compiler frontend in Modern C+: preprocessor, lexer, parser, type checker, diagnostics, JSON/IR/C emitters | Frontend throughput vs `clang -fsyntax-only` | ✅ shipped |
 | apps | **[cplusdb](apps/cplusdb/README.md)** | Single-file Git-style branching database with branch / diff / merge / restore | Branch, diff, merge and restore latency (vs `git` CLI) | ✅ shipped |
+| apps | **[cpg](apps/cpg/README.md)** | PostgreSQL-inspired client-server database: v3 wire protocol, MVCC snapshot isolation, B-tree indexes, WAL, md5/SCRAM auth, psql-like CLI | Insert throughput and query latency vs SQLite 3 | ✅ shipped |
 | apps | **[credis](apps/credis/README.md)** | Redis-compatible in-memory data server (RESP2/RESP3, strings, lists, hashes, sets, zsets, expiry, pub/sub, MULTI/EXEC, snapshot + AOF) | `redis-benchmark` throughput vs `redis-server` 8.12.2; differential conformance against real Redis | ✅ shipped |
 | apps | **[rivet-actors](apps/rivet-actors/README.md)** | Durable realtime actor runtime | Messages/sec and recovery time with durable actors | ✅ shipped |
 | apps | **[stillroom-backend](apps/stillroom-backend/README.md)** | Minimal HTTP server | Tiny binary size and flat RSS after a post-benchmark load | ✅ shipped |
@@ -314,6 +316,7 @@ baseline details.
 | **cpython** | In-process lex + parse + AST: **2.452 ms** on a 23 KB / 793-line file (**9.4 MB/s**); full JSON-AST subprocess 10.882 ms | CPython 3.15 `ast.parse` 3.532 ms in-process (**1.44x faster**; 2.54x faster than a CPython subprocess) | [results](benchmarks/cpython/results.md) |
 | **ccplus** | C11/C17 frontend: **17,345 lines/s** and **132,061 tokens/s** over 9,341 lines; the generated 8,017-line file checks in 433.07 ms; 21-case `--selftest` passes | `clang -fsyntax-only` 390.4 ms on the 8,017-line file (**1.11x slower**); small-file total is dominated by clang's startup and SDK headers | [results](benchmarks/ccplus/results.md) |
 | **cplusdb** | `set` **7.74 ms**, `commit` **17.42 ms**, 500-line `diff` **37.11 ms** (medians); 200 records staged in 1.66 s | `git add` one file 22.53 ms; 200 files with git 4.76 s (**2.9x slower** than cplusdb) | [results](benchmarks/cplusdb/results.md) |
+| **cpg** | Durable WAL (fsync per commit): autocommit insert **10,724 rows/s**, bulk transactional insert **53,323 rows/s**, PK point select **102.6 µs**, 5,000-row aggregate **1.26 ms** (medians of 3) | SQLite 3 in-process: 18,521 / 1,042,515 rows/s, 2.30 µs, 0.214 ms (**1.7x–67.5x slower** — TCP client/server vs embedded library) | [results](benchmarks/cpg/results.md) |
 | **credis** | `redis-benchmark` 100k×8 workloads (50 clients, pipeline 16, medians): **116k ops/s SET**, **127k GET**, **125k ZADD**; PING median **22.3 µs** | `redis-server` 8.12.2: SET 206k, GET 152k, ZADD 139k (**0.54x–0.90x slower** on 7 of 8 workloads, LPOP 1.08x); all 9 differential conformance suites match Redis | [results](benchmarks/credis/results.md) |
 | **rivet-actors** | **24,729 msg/s** on one persistent connection, p50 29 µs / p99 157 µs; restart with 2,025-entry log → first reply **13.3 ms** | Python JSON-lines server 19,580 msg/s (**1.3x**) | [results](benchmarks/rivet-actors/results.md) |
 | **stillroom-backend** | **8,205 req/s** sequential and **20,703 req/s** on 8 connections; spawn → first 200 **14.1 ms**; idle RSS 11.75 MB | Python `ThreadingHTTPServer` 5,046 / 13,141 req/s, 87.6 ms, 21.0 MB (1.6x–6.2x) | [results](benchmarks/stillroom-backend/results.md) |
