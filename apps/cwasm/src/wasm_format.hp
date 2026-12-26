@@ -1,0 +1,340 @@
+/* WebAssembly binary format constants, metadata types and name helpers for cwasm.
+ *
+ * Pure data plus tiny lookup helpers shared by the decoder, validator,
+ * disassembler and re-encoder.  No I/O here.
+ */
+#ifndef CWASM_WASM_FORMAT_HP
+#define CWASM_WASM_FORMAT_HP
+
+#include <stdint.h>
+#include <stddef.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define CWASM_VERSION "1.0.0"
+
+/* ------------------------------------------------------------------ */
+/* Binary header                                                       */
+/* ------------------------------------------------------------------ */
+#define WASM_MAGIC0 0x00
+#define WASM_MAGIC1 0x61
+#define WASM_MAGIC2 0x73
+#define WASM_MAGIC3 0x6d
+#define WASM_VERSION_1 1u
+
+/* ------------------------------------------------------------------ */
+/* Section ids (canonical order: 1..9, 12, 10, 11)                     */
+/* ------------------------------------------------------------------ */
+#define SEC_CUSTOM 0
+#define SEC_TYPE 1
+#define SEC_IMPORT 2
+#define SEC_FUNCTION 3
+#define SEC_TABLE 4
+#define SEC_MEMORY 5
+#define SEC_GLOBAL 6
+#define SEC_EXPORT 7
+#define SEC_START 8
+#define SEC_ELEMENT 9
+#define SEC_CODE 10
+#define SEC_DATA 11
+#define SEC_DATACOUNT 12
+
+/* ------------------------------------------------------------------ */
+/* Value / reference types                                             */
+/* ------------------------------------------------------------------ */
+#define VT_I32 0x7f
+#define VT_I64 0x7e
+#define VT_F32 0x7d
+#define VT_F64 0x7c
+#define VT_V128 0x7b
+#define VT_FUNCREF 0x70
+#define VT_EXTERNREF 0x6f
+#define VT_EMPTY 0x40
+#define VT_UNKNOWN 0x00 /* polymorphic operand (validator internal) */
+
+/* Import / export kinds */
+#define EXT_FUNC 0
+#define EXT_TABLE 1
+#define EXT_MEMORY 2
+#define EXT_GLOBAL 3
+
+/* Limits flags */
+#define LIMIT_HAS_MAX 0x01
+#define LIMIT_SHARED 0x02
+
+/* ------------------------------------------------------------------ */
+/* Instruction immediates                                              */
+/* ------------------------------------------------------------------ */
+enum {
+    IMM_NONE = 0,
+    IMM_BLOCKTYPE,
+    IMM_LABEL,
+    IMM_FUNCIDX,
+    IMM_TYPEIDX,
+    IMM_TABLEIDX,
+    IMM_MEMIDX,
+    IMM_GLOBALIDX,
+    IMM_LOCALIDX,
+    IMM_BRTABLE,
+    IMM_CALL_INDIRECT,
+    IMM_MEMARG,
+    IMM_MEMARG_LANE,
+    IMM_I32,
+    IMM_I64,
+    IMM_F32,
+    IMM_F64,
+    IMM_V128,
+    IMM_SHUFFLE,
+    IMM_LANE,
+    IMM_SELECT_T,
+    IMM_HEAPTYPE,
+    IMM_MEM_INIT,
+    IMM_MEM_COPY,
+    IMM_TABLE_INIT,
+    IMM_TABLE_COPY,
+    IMM_DATAIDX,
+    IMM_ELEMIDX
+};
+
+/* ------------------------------------------------------------------ */
+/* Special validation handling                                         */
+/* ------------------------------------------------------------------ */
+enum {
+    SPEC_NONE = 0,
+    SPEC_ILLEGAL,
+    SPEC_UNREACHABLE,
+    SPEC_NOP,
+    SPEC_BLOCK,
+    SPEC_LOOP,
+    SPEC_IF,
+    SPEC_ELSE,
+    SPEC_END,
+    SPEC_BR,
+    SPEC_BR_IF,
+    SPEC_BR_TABLE,
+    SPEC_RETURN,
+    SPEC_CALL,
+    SPEC_CALL_INDIRECT,
+    SPEC_DROP,
+    SPEC_SELECT,
+    SPEC_SELECT_T,
+    SPEC_LOCAL_GET,
+    SPEC_LOCAL_SET,
+    SPEC_LOCAL_TEE,
+    SPEC_GLOBAL_GET,
+    SPEC_GLOBAL_SET,
+    SPEC_TABLE_GET,
+    SPEC_TABLE_SET,
+    SPEC_MEM_LOAD,
+    SPEC_MEM_STORE,
+    SPEC_MEMORY_SIZE,
+    SPEC_MEMORY_GROW,
+    SPEC_MEMORY_INIT,
+    SPEC_MEMORY_COPY,
+    SPEC_MEMORY_FILL,
+    SPEC_DATA_DROP,
+    SPEC_TABLE_INIT,
+    SPEC_TABLE_COPY,
+    SPEC_TABLE_GROW,
+    SPEC_TABLE_SIZE,
+    SPEC_TABLE_FILL,
+    SPEC_ELEM_DROP,
+    SPEC_REF_NULL,
+    SPEC_REF_IS_NULL,
+    SPEC_REF_FUNC,
+    SPEC_MEM_LOAD_LANE,
+    SPEC_MEM_STORE_LANE,
+    SPEC_UNSUPPORTED
+};
+
+typedef struct {
+    uint16_t op;
+    const char *name;
+    uint8_t imm;
+    uint8_t special;
+    uint8_t np;
+    uint8_t p[4];
+    uint8_t nr;
+    uint8_t r[2];
+} WasmOpMeta;
+
+/* ------------------------------------------------------------------ */
+/* Errors                                                              */
+/* ------------------------------------------------------------------ */
+#define WASM_ERR_MALFORMED 0
+#define WASM_ERR_INVALID 1
+
+typedef struct {
+    int has_error;
+    int kind;                 /* WASM_ERR_MALFORMED / WASM_ERR_INVALID */
+    const char *section;      /* static name, e.g. "code" */
+    uint32_t offset;          /* byte offset in the file */
+    uint32_t func_index;      /* function index or 0xffffffff */
+    char detail[240];         /* message without the "file:section:offset:" prefix */
+} WasmError;
+
+static void wasm_error_clear(WasmError *err) {
+    err->has_error = 0;
+    err->kind = WASM_ERR_MALFORMED;
+    err->section = "module";
+    err->offset = 0;
+    err->func_index = 0xffffffffu;
+    err->detail[0] = '\0';
+}
+
+/* Record the first error only; later ones are ignored so the first
+ * diagnostic always points at the root cause. */
+static void wasm_error_vset(WasmError *err, int kind, const char *section,
+                            uint32_t offset, const char *fmt, va_list ap) {
+    if (err->has_error)
+        return;
+    err->has_error = 1;
+    err->kind = kind;
+    err->section = section != (const char *)0 ? section : "module";
+    err->offset = offset;
+    vsnprintf(err->detail, sizeof(err->detail), fmt, ap);
+}
+
+static void wasm_error_set(WasmError *err, int kind, const char *section,
+                           uint32_t offset, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    wasm_error_vset(err, kind, section, offset, fmt, ap);
+    va_end(ap);
+}
+
+/* Format "file:section:offset: detail" into buf. */
+static void wasm_error_format(const WasmError *err, const char *file, char *buf, size_t cap) {
+    if (!err->has_error) {
+        snprintf(buf, cap, "%s: ok", file);
+        return;
+    }
+    snprintf(buf, cap, "%s:%s:%u: %s", file, err->section, err->offset, err->detail);
+}
+
+/* ------------------------------------------------------------------ */
+/* Name helpers                                                        */
+/* ------------------------------------------------------------------ */
+static const char *wasm_valtype_name(uint32_t vt) {
+    switch (vt) {
+        case VT_I32: return "i32";
+        case VT_I64: return "i64";
+        case VT_F32: return "f32";
+        case VT_F64: return "f64";
+        case VT_V128: return "v128";
+        case VT_FUNCREF: return "funcref";
+        case VT_EXTERNREF: return "externref";
+        case VT_EMPTY: return "empty";
+        case VT_UNKNOWN: return "any";
+        default: return "?type";
+    }
+}
+
+static const char *wasm_section_name(uint32_t id) {
+    switch (id) {
+        case SEC_CUSTOM: return "custom";
+        case SEC_TYPE: return "type";
+        case SEC_IMPORT: return "import";
+        case SEC_FUNCTION: return "function";
+        case SEC_TABLE: return "table";
+        case SEC_MEMORY: return "memory";
+        case SEC_GLOBAL: return "global";
+        case SEC_EXPORT: return "export";
+        case SEC_START: return "start";
+        case SEC_ELEMENT: return "element";
+        case SEC_CODE: return "code";
+        case SEC_DATA: return "data";
+        case SEC_DATACOUNT: return "datacount";
+        default: return "unknown";
+    }
+}
+
+static const char *wasm_external_kind_name(uint32_t k) {
+    switch (k) {
+        case EXT_FUNC: return "func";
+        case EXT_TABLE: return "table";
+        case EXT_MEMORY: return "memory";
+        case EXT_GLOBAL: return "global";
+        default: return "?ext";
+    }
+}
+
+/* Canonical emission rank for section ids: 1,2,...,9,12,10,11. */
+static int wasm_section_rank(uint32_t id) {
+    if (id == SEC_DATACOUNT) return 10;
+    if (id == SEC_CODE) return 11;
+    if (id == SEC_DATA) return 12;
+    if (id >= 1 && id <= 9) return (int)id;
+    return 0;
+}
+
+static int wasm_is_valtype(uint32_t vt) {
+    return vt == VT_I32 || vt == VT_I64 || vt == VT_F32 || vt == VT_F64 || vt == VT_V128 ||
+           vt == VT_FUNCREF || vt == VT_EXTERNREF;
+}
+
+static int wasm_is_num(uint32_t vt) {
+    return vt == VT_I32 || vt == VT_I64 || vt == VT_F32 || vt == VT_F64;
+}
+
+static int wasm_is_ref(uint32_t vt) {
+    return vt == VT_FUNCREF || vt == VT_EXTERNREF;
+}
+
+static int wasm_is_vec(uint32_t vt) {
+    return vt == VT_V128;
+}
+
+static int wasm_is_reftype_byte(uint32_t b) {
+    return b == VT_FUNCREF || b == VT_EXTERNREF;
+}
+
+/* ------------------------------------------------------------------ */
+/* Decoded instruction                                                 */
+/* ------------------------------------------------------------------ */
+#define WASM_MAX_TABLE_TARGETS 65536
+
+typedef struct {
+    uint8_t prefix;       /* 0x00 primary, 0xfc misc, 0xfd simd, 0xfe atomics */
+    uint32_t op;          /* primary opcode or sub-opcode */
+    uint32_t offset;      /* file offset of the first byte */
+    uint32_t len;         /* encoded byte length */
+    const WasmOpMeta *meta;
+    /* immediates */
+    uint8_t bt_kind;      /* 0 empty, 1 valtype, 2 typeidx */
+    uint8_t bt_val;
+    uint32_t typeidx;
+    uint32_t labelidx;
+    uint32_t funcidx;
+    uint32_t localidx;
+    uint32_t globalidx;
+    uint32_t tableidx;
+    uint32_t tableidx2;
+    uint32_t memidx;
+    uint32_t memidx2;
+    uint32_t dataidx;
+    uint32_t elemidx;
+    uint32_t align;
+    uint32_t offset_field; /* memory argument offset */
+    uint8_t lane;
+    uint8_t lanes[16];
+    uint64_t u64;          /* i64.const / raw float bits */
+    uint32_t u32;          /* i32.const / select type count */
+    int64_t s64;
+    uint8_t valtype;
+    uint32_t *targets;     /* br_table targets (heap) */
+    uint32_t ntargets;
+    uint32_t default_target;
+} WasmInstr;
+
+static void wasm_instr_free(WasmInstr *in) {
+    if (in->targets != (uint32_t *)0) {
+        free(in->targets);
+        in->targets = (uint32_t *)0;
+    }
+    in->ntargets = 0;
+}
+
+#endif

@@ -2,7 +2,7 @@
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 ![C+](https://img.shields.io/badge/C%2B-v0.3.3--alpha-6e40c9.svg)
-![Projects: 74](https://img.shields.io/badge/projects-74-brightgreen.svg)
+![Projects: 75](https://img.shields.io/badge/projects-75-brightgreen.svg)
 
 ![Release: v1.0.0](https://img.shields.io/badge/release-v1.0.0-blue.svg)
 ![Platform: macOS | Linux | Windows](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey.svg)
@@ -105,7 +105,7 @@ accept `--selftest` to run headless.
 
 ## Projects & screenshots
 
-74 projects — 67 under `apps/` and 7 under `games/` — all ✅ shipped, each with a
+75 projects — 68 under `apps/` and 7 under `games/` — all ✅ shipped, each with a
 release build, tests and screenshots. Every card links to the project README and
 shows its screenshot beside the one-line description and headline benchmark verdict
 (full numbers in [Benchmarks](#benchmarks)).
@@ -122,6 +122,7 @@ shows its screenshot beside the one-line description and headline benchmark verd
 | **[apps/csql-parser](apps/csql-parser/README.md)** — SQL lexer, parser, AST and pretty-printer (SQLite / DuckDB / PostgreSQL core)<br><sub>Parse 263 KiB SQL corpus · **C+ faster 16x**</sub> | <img src="docs/screenshots/csql-parser/session.png" width="360" alt="csql-parser screenshot"> |
 | **[apps/ctreesitter](apps/ctreesitter/README.md)** — Incremental syntax parsing framework: grammar DSL → parser, CST with byte ranges, query API for highlights/symbols; JSON and C subset grammars<br><sub>Full JSON parse, 872 KB · **C+ slower 4.2x**</sub> | <img src="docs/screenshots/ctreesitter/session.png" width="360" alt="ctreesitter screenshot"> |
 | **[apps/clsp](apps/clsp/README.md)** — Language Server Protocol framework in Modern C+: JSON-RPC 2.0 stdio transport, dispatcher, LSP server with JSON and C+ sample analyzers<br><sub>Check 2.10 MB JSON · **C+ slower 1.4x**</sub> | <img src="docs/screenshots/clsp/session.png" width="360" alt="clsp screenshot"> |
+| **[apps/cwasm](apps/cwasm/README.md)** — WebAssembly binary reader, validator and dissector in Modern C+: all sections, LEB128, core + SIMD instruction decoding, spec stack-typing validator, WAT-like disassembly, name section, canonical recode<br><sub>Validate 1 MB wasm corpus · **Original faster 3.0x**</sub> | <img src="docs/screenshots/cwasm/validate-corpus.png" width="360" alt="cwasm screenshot"> |
 
 ### Databases & storage
 
@@ -314,6 +315,7 @@ table, method and baseline details.
 | **[ctools](benchmarks/ctools/results.md)** | Install all shims | 0.042 | 0.00513 | C+ faster 8.1x |
 | **[ctreesitter](benchmarks/ctreesitter/results.md)** | Full JSON parse, 872 KB | 0.013 | 0.053 | C+ slower 4.2x |
 | **[cvi](benchmarks/cvi/results.md)** | Open 10,000-line file, quit | 0.023 | 0.00605 | C+ faster 3.8x |
+| **[cwasm](benchmarks/cwasm/results.md)** | Decode + validate 1 MB wasm corpus | 0.00320 | 0.00949 | Original faster 3.0x |
 | **[cwget](benchmarks/cwget/results.md)** | Resume 8 MiB download | 0.169 | 0.065 | C+ faster 2.6x |
 | **[cwireshark](benchmarks/cwireshark/results.md)** | Dissect + table, 200k packets | 0.043 | 0.698 | C+ slower 16x |
 | **[cwriter](benchmarks/cwriter/results.md)** | Markdown to HTML, 189 KB | 7.19 | 0.157 | C+ faster 46x |
