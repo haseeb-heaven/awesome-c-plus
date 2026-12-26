@@ -444,9 +444,10 @@ static int tb_set_key_copy(char **dst, int *dstlen, const char *key, int klen) {
     if (!copy) return -1;
     if (klen > 0) memcpy(copy, key, (size_t)klen);
     copy[klen] = 0;
-    free(*dst);
+    char *old = *dst;
     *dst = copy;
     *dstlen = klen;
+    free(old);
     return 0;
 }
 

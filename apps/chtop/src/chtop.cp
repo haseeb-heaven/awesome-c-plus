@@ -683,11 +683,11 @@ static void scan_procs(ChtopState *st, SysStats *scan) {
             int r = proc_pidpath(pid, path, sizeof(path));
             if (r > 0) {
                 const char *slash = strrchr(path, '/');
-                strncpy(p->comm, slash != (const char *)0 ? slash + 1 : path, sizeof(p->comm) - 1);
+                snprintf(p->comm, sizeof(p->comm), "%s", slash != (const char *)0 ? slash + 1 : path);
             } else if (bi.pbi_name[0] != '\0') {
-                strncpy(p->comm, bi.pbi_name, sizeof(p->comm) - 1);
+                snprintf(p->comm, sizeof(p->comm), "%s", bi.pbi_name);
             } else {
-                strncpy(p->comm, bi.pbi_comm, sizeof(p->comm) - 1);
+                snprintf(p->comm, sizeof(p->comm), "%s", bi.pbi_comm);
             }
         }
         uint64_t prev_ns = 0;
@@ -2543,7 +2543,7 @@ int main(int argc, char **argv) {
     if (have_send_signal) {
         int sig = signal_number_from_name(send_sig);
         if (sig < 0) {
-            fprintf(stderr, "chtop: unknown signal '%s'\n", send_sig);
+            fprintf(stderr, "chtop: unknown signal '%s'\n", send_sig ? send_sig : "");
             return 2;
         }
         if (send_pid <= 0) {

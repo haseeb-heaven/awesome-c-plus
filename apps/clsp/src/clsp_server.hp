@@ -215,8 +215,8 @@ static ClspServer *srv_new(void) {
 static void srv_free(ClspServer *s) {
     if (s == (ClspServer *)0) return;
     for (size_t i = 0; i < s->cache_count; i++) {
-        free(s->cache[i].uri);
-        da_free(s->cache[i].da);
+        if (s->cache[i].uri != (char *)0) free(s->cache[i].uri);
+        if (s->cache[i].da != (DocumentAnalysis *)0) da_free(s->cache[i].da);
     }
     free(s->cache);
     for (size_t i = 0; i < s->cancel_count; i++) free(s->cancel_ids[i]);
@@ -237,7 +237,7 @@ static void srv_logf(ClspServer *s, const char *fmt, ...) {
 
 static CacheEntry *srv_cache_find(ClspServer *s, const char *uri) {
     for (size_t i = 0; i < s->cache_count; i++) {
-        if (clsp_streq(s->cache[i].uri, uri)) return &s->cache[i];
+        if (s->cache[i].uri != (char *)0 && clsp_streq(s->cache[i].uri, uri)) return &s->cache[i];
     }
     return (CacheEntry *)0;
 }
@@ -245,16 +245,21 @@ static CacheEntry *srv_cache_find(ClspServer *s, const char *uri) {
 static DocumentAnalysis *srv_analysis(ClspServer *s, ClspDoc *doc) {
     CacheEntry *e = srv_cache_find(s, doc->uri);
     if (e == (CacheEntry *)0) {
-        if (s->cache_count == s->cache_cap) {
-            size_t ncap = s->cache_cap == 0 ? 8u : s->cache_cap * 2u;
-            CacheEntry *nc = (CacheEntry *)realloc(s->cache, ncap * sizeof(CacheEntry));
-            if (nc == (CacheEntry *)0) abort();
-            s->cache = nc;
-            s->cache_cap = ncap;
+        for (size_t i = 0; i < s->cache_count; i++) {
+            if (s->cache[i].uri == (char *)0) { e = &s->cache[i]; break; }
         }
-        e = &s->cache[s->cache_count++];
+        if (e == (CacheEntry *)0) {
+            if (s->cache_count == s->cache_cap) {
+                size_t ncap = s->cache_cap == 0 ? 8u : s->cache_cap * 2u;
+                CacheEntry *nc = (CacheEntry *)realloc(s->cache, ncap * sizeof(CacheEntry));
+                if (nc == (CacheEntry *)0) abort();
+                s->cache = nc;
+                s->cache_cap = ncap;
+            }
+            e = &s->cache[s->cache_count++];
+        }
         e->uri = strdup(doc->uri);
-        e->da = da_new();
+        if (e->da == (DocumentAnalysis *)0) e->da = da_new();
         e->da->lang = LANG_AUTO;
     }
     if (!e->da->ready || e->da->lang != doc->lang) {
@@ -264,12 +269,10 @@ static DocumentAnalysis *srv_analysis(ClspServer *s, ClspDoc *doc) {
 }
 
 static void srv_cache_drop(ClspServer *s, const char *uri) {
+    /* Mark the slot empty; the entry's buffers are reclaimed on reuse or in srv_free. */
     for (size_t i = 0; i < s->cache_count; i++) {
-        if (clsp_streq(s->cache[i].uri, uri)) {
-            free(s->cache[i].uri);
-            da_free(s->cache[i].da);
-            for (size_t j = i + 1u; j < s->cache_count; j++) s->cache[j - 1u] = s->cache[j];
-            s->cache_count--;
+        if (s->cache[i].uri != (char *)0 && clsp_streq(s->cache[i].uri, uri)) {
+            s->cache[i].uri = (char *)0;
             return;
         }
     }
@@ -952,19 +955,26 @@ static const ReqEntry REQ_TABLE[] = {
 
 /* ---- notification handlers --------------------------------------------- */
 
-static void n_did_open(ClspServer *s, Arena *a, JVal *params) {
+static ClspWorkspace *srv_ws_of(ClspServer *srv) { return srv->ws; }
+
+static ClspServer *srv_keep(ClspServer *srv) { return srv; }
+
+static void n_did_open(ClspServer *srv, Arena *a, JVal *params) {
     (void)a;
-    if (s->state != SRV_RUN) return;
+    if (srv->state != SRV_RUN) return;
     JVal *td = jobj_get(params, "textDocument");
     const char *uri = jobj_str(td, "uri", (const char *)0);
     const char *text = jobj_str(td, "text", (const char *)0);
     const char *lang_id = jobj_str(td, "languageId", (const char *)0);
     int version = jobj_int(td, "version", 0);
     if (uri == (const char *)0 || text == (const char *)0) return;
-    int lang = detect_lang(s->lang_override, lang_id, uri, text, strlen(text));
-    srv_cache_drop(s, uri);
-    ClspDoc *doc = ws_open(s->ws, uri, lang, text, strlen(text), version);
-    srv_publish_diagnostics(s, doc);
+    int lang = detect_lang(srv->lang_override, lang_id, uri, text, strlen(text));
+    srv_cache_drop(srv, uri);
+    ClspWorkspace *ws = srv_ws_of(srv);
+    ws_open(ws, uri, lang, text, strlen(text), version);
+    ClspDoc *doc = ws_find(ws, uri);
+    if (doc == (ClspDoc *)0) return;
+    srv_publish_diagnostics(srv, doc);
 }
 
 static void n_did_change(ClspServer *s, Arena *a, JVal *params) {
@@ -1021,21 +1031,22 @@ static void n_did_save(ClspServer *s, Arena *a, JVal *params) {
     srv_publish_diagnostics(s, doc);
 }
 
-static void n_did_close(ClspServer *s, Arena *a, JVal *params) {
+static void n_did_close(ClspServer *srv, Arena *a, JVal *params) {
     (void)a;
-    if (s->state != SRV_RUN) return;
+    if (srv->state != SRV_RUN) return;
     JVal *td = jobj_get(params, "textDocument");
     const char *uri = jobj_str(td, "uri", (const char *)0);
     if (uri == (const char *)0) return;
-    ws_close(s->ws, uri);
-    srv_cache_drop(s, uri);
-    if (s->publish) {
+    int publish = srv->publish;
+    ws_close(srv->ws, uri);
+    srv_cache_drop(srv, uri);
+    if (publish) {
         Arena aa = Arena();
         JVal *p = jv_obj(&aa);
         jobj_set(&aa, p, "uri", jv_str(&aa, uri));
         JVal *arr = jv_arr(&aa);
         jobj_set(&aa, p, "diagnostics", arr);
-        rpc_send_notification(s, &aa, "textDocument/publishDiagnostics", p);
+        rpc_send_notification(srv, &aa, "textDocument/publishDiagnostics", p);
         aa.drop();
     }
 }

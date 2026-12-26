@@ -843,7 +843,7 @@ static int topic_delete(const char *name) {
             remove_topic_files(name, g_topics[i].partitions);
             g_topics[i].used = 0;
             /* compact the topic table */
-            for (int j = i + 1; j < g_topic_count; j++) g_topics[j - 1] = g_topics[j];
+            for (int j = i; j + 1 < g_topic_count; j++) g_topics[j] = g_topics[j + 1];
             g_topic_count--;
             if (g_topic_count > 0) memset(&g_topics[g_topic_count], 0, sizeof(Topic));
             return E_NONE;
@@ -1971,10 +1971,10 @@ static int ck_fetch(int fd, const char *topic, int partition, long long offset, 
             rc->partition = partition;
             rc->has_key = k != nullptr ? 1 : 0;
             rc->klen = klen;
-            if (klen > 0) { memcpy(dec + dpos, k, (size_t)klen); rc->key = dec + dpos; dpos += (size_t)klen; }
+            if (klen > 0 && k != nullptr) { memcpy(dec + dpos, k, (size_t)klen); rc->key = dec + dpos; dpos += (size_t)klen; }
             else rc->key = nullptr;
             rc->vlen = vlen;
-            if (vlen > 0) { memcpy(dec + dpos, v, (size_t)vlen); rc->val = dec + dpos; dpos += (size_t)vlen; }
+            if (vlen > 0 && v != nullptr) { memcpy(dec + dpos, v, (size_t)vlen); rc->val = dec + dpos; dpos += (size_t)vlen; }
             else rc->val = nullptr;
             (*count)++;
         }
@@ -2292,7 +2292,7 @@ static int cmd_produce(int argc, char **argv) {
     int nmeta = 0;
     int rc = ck_metadata(fd, topic, &meta, 1, &nmeta);
     if (rc != E_NONE) {
-        fprintf(stderr, "ckafka: %s: %s\n", topic, ck_err_name(rc));
+        fprintf(stderr, "ckafka: %s: %s\n", topic ? topic : "", ck_err_name(rc));
         close(fd);
         return 1;
     }
@@ -2332,7 +2332,11 @@ static int cmd_produce(int argc, char **argv) {
                     memcpy(gval, prefix, cp);
                     fill = cp;
                 }
-                while (fill < need) { gval[fill] = (unsigned char)('a' + (int)(fill % 26)); fill++; }
+                while (fill < need) {
+                    int fch = 97 + (int)(fill % 26);
+                    gval[fill] = (unsigned char)fch;
+                    fill = fill + 1;
+                }
                 w_bytes(&w, (const unsigned char *)key, key ? (int)strlen(key) : 0);
                 w_bytes(&w, gval, (int)need);
                 if (w.err) { fprintf(stderr, "ckafka: request too large (reduce --batch or --value-size)\n"); failed = 1; break; }
@@ -2476,7 +2480,7 @@ static int cmd_consume(int argc, char **argv) {
     int nmeta = 0;
     int rc = ck_metadata(fd, topic, &meta, 1, &nmeta);
     if (rc != E_NONE) {
-        fprintf(stderr, "ckafka: %s: %s\n", topic, ck_err_name(rc));
+        fprintf(stderr, "ckafka: %s: %s\n", topic ? topic : "", ck_err_name(rc));
         close(fd);
         return 1;
     }
@@ -2777,7 +2781,7 @@ static int cmd_offsets(int argc, char **argv) {
         long long ls = 0, hw = 0, bytes = 0;
         int segs = 0;
         int rc = ck_list_offsets(fd, topic, partition, &ls, &hw, &bytes, &segs);
-        if (rc != E_NONE) { fprintf(stderr, "ckafka: %s: %s\n", topic, ck_err_name(rc)); close(fd); return 1; }
+        if (rc != E_NONE) { fprintf(stderr, "ckafka: %s: %s\n", topic ? topic : "", ck_err_name(rc)); close(fd); return 1; }
         if (strcmp(to, "earliest") == 0) target = ls;
         else if (strcmp(to, "latest") == 0) target = hw;
         else {

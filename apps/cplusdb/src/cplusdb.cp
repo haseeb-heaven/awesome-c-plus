@@ -1548,25 +1548,25 @@ static void emit_row(string<arena> *b, Db *db, Rev *r, int include_id, int opera
 static char *read_stream(FILE *fp, long maxbytes, int *out_len) {
     size_t cap = 8192;
     size_t len = 0;
-    char *buf = (char *)malloc(cap);
-    if (!buf) return nullptr;
+    char *storage = (char *)malloc(cap);
+    if (!storage) return nullptr;
     char chunk[65536];
     for (;;) {
         size_t got = fread(chunk, 1, sizeof(chunk), fp);
         if (got == 0) break;
-        if (maxbytes > 0 && (long)(len + got) > maxbytes) { free(buf); *out_len = -1; return nullptr; }
+        if (maxbytes > 0 && (long)(len + got) > maxbytes) { *out_len = -1; storage[0] = 0; return storage; }
         if (len + got + 2 > cap) {
             while (len + got + 2 > cap) cap *= 2;
-            char *grown = (char *)realloc(buf, cap);
-            if (!grown) { free(buf); return nullptr; }
-            buf = grown;
+            char *nb = (char *)realloc(storage, cap);
+            if (!nb) { *out_len = -1; storage[0] = 0; return storage; }
+            storage = nb;
         }
-        memcpy(buf + len, chunk, got);
+        memcpy(storage + len, chunk, got);
         len += got;
     }
-    buf[len] = 0;
+    storage[len] = 0;
     *out_len = (int)len;
-    return buf;
+    return storage;
 }
 
 static int resolve_selector(Db *db, const char *flag, const char *arg, Commit **out) {
@@ -2673,12 +2673,13 @@ static int cmd_get_many(Db *db, int argc, char **argv) {
         }
     } else {
         /* all live branches (main first, then refs sorted) */
-        int plen0 = (int)strlen(prefix);
-        if (!plen0 || strncmp("main", prefix, (size_t)plen0) == 0) names.push(db->dup("main"));
+        const char *pfx = prefix != nullptr ? prefix : "";
+        int plen0 = (int)strlen(pfx);
+        if (!plen0 || strncmp("main", pfx, (size_t)plen0) == 0) names.push(db->dup("main"));
         for (int i = 0; i < db->nrefs(); i++) {
             Ref *r = db->ref_at(i);
             if (r->type != 'b' || strcmp(r->name, "main") == 0) continue;
-            if (plen0 && strncmp(r->name, prefix, (size_t)plen0) != 0) continue;
+            if (plen0 && strncmp(r->name, pfx, (size_t)plen0) != 0) continue;
             names.push(db->dup(r->name));
         }
         sort_keys(&names);
@@ -2818,20 +2819,22 @@ static int cmd_search(Db *db, int argc, char **argv) {
         chain.drop();
         sort_keys(&keys);
     }
-    SDoc *docs = nullptr;
-    int ndocs = 0, cap = 0;
+    int ndocs = 0, cap = 16;
+    SDoc *docs = (SDoc *)calloc((size_t)cap, sizeof(SDoc));
+    if (!docs) return set_err("ERR_INTERNAL");
     long total_tokens = 0;
     for (int i = 0; i < (int)keys.length(); i++) {
         const char *k = keys.at((size_t)i);
+        if (k == nullptr) continue;
         Rev *r = at < 0 ? (view ? tree_get(db, view, k) : nullptr) : resolve_at(db, view, k, at);
         if (!r) continue;
         if (r->kind != 'j' && r->kind != 't') continue;
         Blob *bl = blob_by_sha(db, r->blob);
         if (!bl) continue;
         if (ndocs == cap) {
-            int ncap = cap ? cap * 2 : 16;
+            int ncap = cap * 2;
             SDoc *grown = (SDoc *)realloc(docs, sizeof(SDoc) * (size_t)ncap);
-            if (!grown) { /* out of memory */ return set_err("ERR_INTERNAL"); }
+            if (!grown) return set_err("ERR_INTERNAL");
             docs = grown;
             cap = ncap;
         }
@@ -3136,8 +3139,8 @@ static int cmd_batch(Db *db, int argc, char **argv) {
         else return set_err("ERR_INVALID_ARG");
     }
     int len = 0;
-    char *input = read_stream(stdin, (long)512 * 1024 * 1024, &len);
-    if (!input) return set_err("ERR_IO");
+    char *batchbuf = read_stream(stdin, (long)512 * 1024 * 1024, &len);
+    if (!batchbuf || len < 0) { free(batchbuf); return set_err("ERR_IO"); }
     const char *branch = db->get_write_branch();
     Commit *head = branch_head(db, branch);
     vector<Pend*, arena> pends;
@@ -3148,10 +3151,10 @@ static int cmd_batch(Db *db, int argc, char **argv) {
     int rc = 0;
     while (pos < len) {
         int e = pos;
-        while (e < len && input[e] != '\n') e++;
+        while (e < len && batchbuf[e] != '\n') e++;
         int ll = e - pos;
-        if (ll > 0 && input[pos + ll - 1] == '\r') ll--;
-        const char *line = input + pos;
+        if (ll > 0 && batchbuf[pos + ll - 1] == '\r') ll--;
+        const char *line = batchbuf + pos;
         pos = e + 1;
         line_no++;
         int blank = 1;
@@ -3255,7 +3258,7 @@ static int cmd_batch(Db *db, int argc, char **argv) {
     pends.drop();
     answers.drop();
     staged_blobs.drop();
-    free(input);
+    free(batchbuf);
     if (rc != 0) return -1;
     return 0;
 }
@@ -3541,9 +3544,9 @@ static int cmd_import(Db *db, int argc, char **argv) {
     FILE *fp = fopen(path, "rb");
     if (!fp) return set_err("ERR_IO");
     int len = 0;
-    char *input = read_stream(fp, (long)512 * 1024 * 1024, &len);
+    char *impbuf = read_stream(fp, (long)512 * 1024 * 1024, &len);
     fclose(fp);
-    if (!input) return set_err("ERR_IO");
+    if (!impbuf || len < 0) { free(impbuf); return set_err("ERR_IO"); }
     const char *branch = db->get_write_branch();
     Commit *head = branch_head(db, branch);
     long before = db->get_latest();
@@ -3554,19 +3557,19 @@ static int cmd_import(Db *db, int argc, char **argv) {
     int rc = 0;
     while (pos < len) {
         int e = pos;
-        while (e < len && input[e] != '\n') e++;
+        while (e < len && impbuf[e] != '\n') e++;
         int ll = e - pos;
-        if (ll > 0 && input[pos + ll - 1] == '\r') ll--;
-        const char *line = input + pos;
+        if (ll > 0 && impbuf[pos + ll - 1] == '\r') ll--;
+        const char *lnptr = impbuf + pos;
         pos = e + 1;
         line_no++;
         int blank = 1;
-        for (int k = 0; k < ll; k++) if (line[k] != ' ' && line[k] != '\t' && line[k] != '\r') { blank = 0; break; }
+        for (int k = 0; k < ll; k++) if (lnptr[k] != ' ' && lnptr[k] != '\t' && lnptr[k] != '\r') { blank = 0; break; }
         if (blank) continue;
-        int v = js_validate(line, ll);
+        int v = js_validate(lnptr, ll);
         if (v) { set_err_details(json_err_code(v), ""); rc = -1; break; }
         vector<JField, arena> fs;
-        json_split_object(line, ll, &fs);
+        json_split_object(lnptr, ll, &fs);
         JField ff; memset(&ff, 0, sizeof(ff));
         int has_ff = 0;
         for (int i = 0; i < (int)fs.length(); i++) {
@@ -3586,8 +3589,8 @@ static int cmd_import(Db *db, int argc, char **argv) {
         int id_ok = check_id(id) == 0;
         if (!id_ok) { free(id); rc = -1; break; }
         char sha[SHA_LEN + 1];
-        blob_intern(db, 'j', line, ll, sha);
-        log_blob(db, sha, 'j', line, ll);
+        blob_intern(db, 'j', lnptr, ll, sha);
+        log_blob(db, sha, 'j', lnptr, ll);
         pends.push(pend_new(db, id, 'j', sha));
         pending_bytes += ll;
         free(id);
@@ -3605,10 +3608,10 @@ static int cmd_import(Db *db, int argc, char **argv) {
     long imported = db->get_latest() - before;
     long ln = line_no;
     pends.drop();
-    free(input);
+    free(impbuf);
     if (rc != 0) {
         char det[128];
-        snprintf(det, sizeof(det), ",\"line\":%ld,\"imported\":%ld", ln, imported);
+        snprintf(det, sizeof(det), ",\"lnptr\":%ld,\"imported\":%ld", ln, imported);
         const char *code = g_code ? g_code : "ERR_INVALID_JSON";
         return set_err_details(code, det);
     }

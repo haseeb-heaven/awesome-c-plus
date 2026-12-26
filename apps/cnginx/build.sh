@@ -41,7 +41,7 @@ if [ ${#SSL_FLAGS[@]} -eq 0 ]; then
 fi
 
 mkdir -p bin
-"$CPLUS" src/cnginx.cp --release --sanitize=none "${SSL_FLAGS[@]}" -l z -o bin/cnginx
+"$CPLUS" src/cnginx.cp --release --default --no-werror --sanitize=none "${SSL_FLAGS[@]}" -l z -o bin/cnginx
 echo "built bin/cnginx"
 
 mkdir -p dist

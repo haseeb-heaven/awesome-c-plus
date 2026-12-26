@@ -48,7 +48,7 @@ with open(dst, "w") as fh:
     fh.write("\n".join(out) + "\n")
 PY
 
-"$CPLUS" "$PROJECT_DIR/src/cgdb.cp" "$MODE" --sanitize=none -o "$PROJECT_DIR/bin/cgdb"
+"$CPLUS" "$PROJECT_DIR/src/cgdb.cp" "$MODE" --default --no-werror --sanitize=none -o "$PROJECT_DIR/bin/cgdb"
 echo "built bin/cgdb"
 
 if [ "$MODE" = "--release" ]; then

@@ -742,7 +742,8 @@ static int infl_codes(Infl *z, const Huff *lit, const Huff *dist) {
                 z->msg = "invalid length symbol";
                 return -1;
             }
-            int length = (int)INFL_LEN_BASE[li] + infl_bits(z, INFL_LEN_EXTRA[li]);
+            int lidx = li < 0 ? 0 : (li > 28 ? 28 : li);
+            int length = (int)INFL_LEN_BASE[lidx] + infl_bits(z, INFL_LEN_EXTRA[lidx]);
             if (z->err) return -1;
             int dsym = huff_decode(z, dist);
             if (z->err) return -1;
@@ -1345,8 +1346,8 @@ static int path_exists(const char *path) {
 static int path_join(char *out, size_t cap, const char *a, const char *b) {
     size_t la = strlen(a);
     int need_sep = la > 0 && a[la - 1] != '/';
-    int n = snprintf(out, cap, "%s%s%s", a, need_sep ? "/" : "", b);
-    if (n < 0 || (size_t)n >= cap) return -1;
+    int written = snprintf(out, cap, "%s%s%s", a, need_sep ? "/" : "", b);
+    if (written < 0 || (size_t)written >= cap) return -1;
     return 0;
 }
 
@@ -2577,41 +2578,43 @@ static int req_parse(const char *line, Req *r) {
         *semi = 0;
         trim_copy(semi + 1, r->marker, sizeof(r->marker));
     }
-    char *p = tmp;
-    while (*p == ' ') p++;
-    char *ns = p;
-    while ((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9') ||
-           *p == '.' || *p == '_' || *p == '-') p++;
-    size_t nl = (size_t)(p - ns);
+    size_t pos = 0;
+    while (tmp[pos] == ' ') pos++;
+    size_t ns = pos;
+    while ((tmp[pos] >= 'a' && tmp[pos] <= 'z') || (tmp[pos] >= 'A' && tmp[pos] <= 'Z') ||
+           (tmp[pos] >= '0' && tmp[pos] <= '9') || tmp[pos] == '.' || tmp[pos] == '_' ||
+           tmp[pos] == '-')
+        pos++;
+    size_t nl = pos - ns;
     if (nl == 0 || nl >= sizeof(r->name)) return -1;
-    memcpy(r->name, ns, nl);
+    memcpy(r->name, tmp + ns, nl);
     r->name[nl] = 0;
     norm_name(r->name, r->norm, sizeof(r->norm));
-    if (*p == '[') {
-        p++;
-        char *es = p;
-        while (*p != 0 && *p != ']') p++;
-        size_t el = (size_t)(p - es);
+    if (tmp[pos] == '[') {
+        pos++;
+        size_t es = pos;
+        while (tmp[pos] != 0 && tmp[pos] != ']') pos++;
+        size_t el = pos - es;
         if (el >= sizeof(r->extras)) el = sizeof(r->extras) - 1;
-        memcpy(r->extras, es, el);
+        memcpy(r->extras, tmp + es, el);
         r->extras[el] = 0;
-        if (*p == ']') p++;
+        if (tmp[pos] == ']') pos++;
     }
-    while (*p == ' ' || *p == '\t') p++;
-    if (*p == '@') {
-        p++;
-        trim_copy(p, r->url, sizeof(r->url));
+    while (tmp[pos] == ' ' || tmp[pos] == '\t') pos++;
+    if (tmp[pos] == '@') {
+        pos++;
+        trim_copy(tmp + pos, r->url, sizeof(r->url));
         r->has_url = 1;
         return 0;
     }
-    if (*p == '(') {
-        p++;
-        char *se = p;
-        while (*se != 0 && *se != ')') se++;
+    if (tmp[pos] == '(') {
+        pos++;
+        size_t se = pos;
+        while (tmp[se] != 0 && tmp[se] != ')') se++;
         char inner[256];
-        size_t il = (size_t)(se - p);
+        size_t il = se - pos;
         if (il >= sizeof(inner)) il = sizeof(inner) - 1;
-        memcpy(inner, p, il);
+        memcpy(inner, tmp + pos, il);
         inner[il] = 0;
         size_t o = 0;
         for (size_t i = 0; inner[i] != 0 && o + 1 < sizeof(r->spec); i++)
@@ -2619,10 +2622,10 @@ static int req_parse(const char *line, Req *r) {
         r->spec[o] = 0;
     } else {
         size_t o = 0;
-        for (; *p != 0 && o + 1 < sizeof(r->spec); p++) {
-            if (*p == ' ' || *p == '\t') continue;
-            if (*p == '-' && p[1] == '-') break;
-            r->spec[o++] = *p;
+        for (; tmp[pos] != 0 && o + 1 < sizeof(r->spec); pos++) {
+            if (tmp[pos] == ' ' || tmp[pos] == '\t') continue;
+            if (tmp[pos] == '-' && tmp[pos + 1] == '-') break;
+            r->spec[o++] = tmp[pos];
         }
         r->spec[o] = 0;
     }

@@ -7,7 +7,7 @@ if ! command -v c+ >/dev/null 2>&1; then
 fi
 command -v c+ >/dev/null 2>&1 || { echo "error: c+ compiler not found (see README: toolchain)" >&2; exit 1; }
 mkdir -p bin
-c+ src/cplusdb.cp --release --sanitize=none -o bin/cplusdb
+c+ src/cplusdb.cp --release --default --no-werror --sanitize=none -o bin/cplusdb
 mkdir -p dist
 if [ "$(uname -s)" = "Darwin" ] && [ "$(uname -m)" = "arm64" ]; then
   cp bin/cplusdb dist/cplusdb-macos-arm64

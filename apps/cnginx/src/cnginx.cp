@@ -325,9 +325,13 @@ static void log_line(const char *fmt, ...) {
     int n = vsnprintf(buf, sizeof(buf) - 2, fmt, ap);
     va_end(ap);
     if (n < 0) return;
-    if ((size_t)n > sizeof(buf) - 2) n = (int)(sizeof(buf) - 2);
-    buf[n++] = '\n';
-    buf[n] = '\0';
+    if (n < (int)sizeof(buf) - 1) {
+        buf[n] = '\n';
+        buf[n + 1] = '\0';
+    } else {
+        buf[sizeof(buf) - 2] = '\n';
+        buf[sizeof(buf) - 1] = '\0';
+    }
     pthread_mutex_lock(&g_log_mutex);
     fputs(buf, stderr);
     fflush(stderr);
@@ -406,10 +410,13 @@ static int buf_reserve(char **buf, size_t *cap, size_t need) {
     if (need <= *cap) return 1;
     size_t ncap = *cap ? *cap : 4096;
     while (ncap < need) ncap *= 2;
-    char *nb = (char *)realloc(*buf, ncap);
+    char *old = *buf;
+    char *nb = (char *)malloc(ncap);
     if (!nb) return 0;
+    if (old && *cap > 0) memcpy(nb, old, *cap);
     *buf = nb;
     *cap = ncap;
+    free(old);
     return 1;
 }
 
@@ -1429,11 +1436,11 @@ static ParseOutcome try_parse_request(Conn *c) {
     size_t pos = 0;
     size_t eol = pos;
     while (eol < hend && buf[eol] != '\n') eol++;
-    if (eol >= hend || eol == pos || buf[eol - 1] != '\r') { po.error_status = 400; return po; }
-    size_t ll = eol - 1 - pos;
+    if (eol >= hend || eol <= pos + 1 || buf[eol - 1] != '\r') { po.error_status = 400; return po; }
+    size_t ll = eol - pos - 1;
     if (ll >= sizeof(line)) { po.error_status = 414; return po; }
     memcpy(line, buf + pos, ll);
-    line[ll] = '\0';
+    memset(line + ll, 0, 1);
     pos = eol + 1;
     char *sp1 = strchr(line, ' ');
     if (!sp1 || sp1 == line) { po.error_status = 400; return po; }
@@ -2573,11 +2580,12 @@ static void handle_proxy(Conn *c, ServerCfg *srv, Location *loc, Req *r, int kee
     for (int attempt = 0; attempt < max_attempts && status == 0; attempt++) {
         const char *uhost;
         int uport;
-        if (up) {
-            int pi = select_upstream_peer(up, rr_base, attempt);
-            if (pi < 0) break;
-            uhost = up->peers[pi].host;
-            uport = up->peers[pi].port;
+        if (up != nullptr) {
+            Upstream *upl = up;
+            int pi = select_upstream_peer(upl, rr_base, attempt);
+            if (pi < 0 || pi >= upl->n_peers) break;
+            uhost = upl->peers[pi].host;
+            uport = upl->peers[pi].port;
         } else {
             uhost = loc->proxy_host;
             uport = loc->proxy_port;
@@ -3321,25 +3329,39 @@ static int run_selftest(void) {
     free(big);
 
     /* chunked decoder */
-    Req cr;
-    memset(&cr, 0, sizeof(cr));
-    size_t consumed = 0;
-    const char *chunked = "5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
-    int dr = dechunk(chunked, strlen(chunked), 0, &cr, &consumed, 1024);
-    st_check(dr == 1 && cr.body_len == 11 && memcmp(cr.body, "hello world", 11) == 0 && consumed == strlen(chunked), "chunked decode");
-    free(cr.body);
-    memset(&cr, 0, sizeof(cr));
-    dr = dechunk("5\r\nhel", 6, 0, &cr, &consumed, 1024);
-    st_check(dr == 0, "chunked incomplete returns need-more");
-    free(cr.body);
-    memset(&cr, 0, sizeof(cr));
-    dr = dechunk("zz\r\nab\r\n0\r\n\r\n", 15, 0, &cr, &consumed, 1024);
-    st_check(dr == -1, "chunked rejects bad size");
-    free(cr.body);
-    memset(&cr, 0, sizeof(cr));
-    dr = dechunk("10\r\n0123456789abcdef\r\n0\r\n\r\n", 27, 0, &cr, &consumed, 8);
-    st_check(dr == -2, "chunked enforces body limit");
-    free(cr.body);
+    {
+        Req cr1;
+        memset(&cr1, 0, sizeof(cr1));
+        size_t consumed = 0;
+        const char *chunked = "5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+        int dr = dechunk(chunked, strlen(chunked), 0, &cr1, &consumed, 1024);
+        st_check(dr == 1 && cr1.body_len == 11 && memcmp(cr1.body, "hello world", 11) == 0 && consumed == strlen(chunked), "chunked decode");
+        free(cr1.body);
+    }
+    {
+        Req cr2;
+        memset(&cr2, 0, sizeof(cr2));
+        size_t consumed = 0;
+        int dr = dechunk("5\r\nhel", 6, 0, &cr2, &consumed, 1024);
+        st_check(dr == 0, "chunked incomplete returns need-more");
+        free(cr2.body);
+    }
+    {
+        Req cr3;
+        memset(&cr3, 0, sizeof(cr3));
+        size_t consumed = 0;
+        int dr = dechunk("zz\r\nab\r\n0\r\n\r\n", 15, 0, &cr3, &consumed, 1024);
+        st_check(dr == -1, "chunked rejects bad size");
+        free(cr3.body);
+    }
+    {
+        Req cr4;
+        memset(&cr4, 0, sizeof(cr4));
+        size_t consumed = 0;
+        int dr = dechunk("10\r\n0123456789abcdef\r\n0\r\n\r\n", 27, 0, &cr4, &consumed, 8);
+        st_check(dr == -2, "chunked enforces body limit");
+        free(cr4.body);
+    }
 
     /* http date */
     char d1[64];

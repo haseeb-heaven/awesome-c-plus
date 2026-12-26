@@ -354,7 +354,13 @@ static CPLUS_NULLABLE char *jp_string_raw(JParser *jp) {
     }
     if (out.p == (char *)0)
         return jstrdup_n("", 0);
-    return out.p;
+    {
+        char *src = out.p;
+        size_t n = strlen(src);
+        char *res = jstrdup_n(src, n);
+        sb_free(&out);
+        return res;
+    }
 }
 
 static CPLUS_NULLABLE JVal *jp_value(JParser *jp) {

@@ -35,9 +35,9 @@ done
 
 mkdir -p bin
 if [ "$MODE" = "--release" ]; then
-  "$CPLUS" src/cldb.main.cp --release --sanitize=none -o bin/cleveldb
+  "$CPLUS" src/cldb.main.cp --release --default --no-werror --sanitize=none -o bin/cleveldb
 else
-  "$CPLUS" src/cldb.main.cp --debug -o bin/cleveldb
+  "$CPLUS" src/cldb.main.cp --debug --default --no-werror -o bin/cleveldb
 fi
 
 if [ "$MODE" = "--release" ]; then

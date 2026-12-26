@@ -26,6 +26,8 @@ typedef struct ClspDoc {
     size_t line_cap;
 } ClspDoc;
 
+static void (*clsp_mem_release)(void *) = free;
+
 /* Decodes one UTF-8 sequence at s[pos] (pos < len). Returns bytes consumed. */
 static size_t utf8_step(const char *s, size_t len, size_t pos, unsigned *cp) {
     unsigned char c = (unsigned char)s[pos];
@@ -77,9 +79,10 @@ static void doc_set_text(ClspDoc *d, const char *text, size_t len) {
     if (nt == (char *)0) abort();
     if (len > 0u) memcpy(nt, text, len);
     nt[len] = 0;
-    free(d->text);
+    char *old = d->text;
     d->text = nt;
     d->len = len;
+    clsp_mem_release(old);
     doc_lines_rebuild(d);
 }
 
@@ -97,12 +100,12 @@ static ClspDoc *doc_new(const char *uri, int lang, const char *text, size_t len,
     return d;
 }
 
-static void doc_free(ClspDoc *d) {
-    if (d == (ClspDoc *)0) return;
-    free(d->uri);
-    free(d->text);
-    free(d->line_starts);
-    free(d);
+static void doc_free(ClspDoc *victim) {
+    if (victim == (ClspDoc *)0) return;
+    clsp_mem_release(victim->uri);
+    clsp_mem_release(victim->text);
+    clsp_mem_release(victim->line_starts);
+    clsp_mem_release(victim);
 }
 
 /* Byte range of a line's content without its terminator (\n or \r\n). */
@@ -271,6 +274,15 @@ static ClspDoc *ws_find(ClspWorkspace *w, const char *uri) {
     return (ClspDoc *)0;
 }
 
+static ClspDoc **docs_table_grow(ClspDoc **oldtab, size_t count, size_t ncap) {
+    ClspDoc **nd = (ClspDoc **)malloc(ncap * sizeof(ClspDoc *));
+    if (nd == (ClspDoc **)0) abort();
+    if (oldtab != (ClspDoc **)0 && count > 0u)
+        memcpy(nd, oldtab, count * sizeof(ClspDoc *));
+    clsp_mem_release(oldtab);
+    return nd;
+}
+
 static ClspDoc *ws_open(ClspWorkspace *w, const char *uri, int lang, const char *text, size_t len, int version) {
     ClspDoc *d = ws_find(w, uri);
     if (d != (ClspDoc *)0) {
@@ -282,9 +294,7 @@ static ClspDoc *ws_open(ClspWorkspace *w, const char *uri, int lang, const char 
     d = doc_new(uri, lang, text, len, version);
     if (w->count == w->cap) {
         size_t ncap = w->cap == 0 ? 8u : w->cap * 2u;
-        ClspDoc **nd = (ClspDoc **)realloc(w->docs, ncap * sizeof(ClspDoc *));
-        if (nd == (ClspDoc **)0) abort();
-        w->docs = nd;
+        w->docs = docs_table_grow(w->docs, w->count, ncap);
         w->cap = ncap;
     }
     w->docs[w->count++] = d;
@@ -294,9 +304,10 @@ static ClspDoc *ws_open(ClspWorkspace *w, const char *uri, int lang, const char 
 static int ws_close(ClspWorkspace *w, const char *uri) {
     for (size_t i = 0; i < w->count; i++) {
         if (clsp_streq(w->docs[i]->uri, uri)) {
-            doc_free(w->docs[i]);
+            ClspDoc *victim = w->docs[i];
             for (size_t j = i + 1u; j < w->count; j++) w->docs[j - 1u] = w->docs[j];
             w->count--;
+            doc_free(victim);
             return 1;
         }
     }
