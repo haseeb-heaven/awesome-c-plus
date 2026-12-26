@@ -68,7 +68,7 @@ xattr -d com.apple.quarantine uq-macos-arm64 2>/dev/null || true
 ```
 
 The CLI tools and demos are self-contained and link only the system library
-(`/usr/lib/libSystem.B.dylib`). The windowed desktop apps (`cwriter`, `smoo`, `cbrowser`,
+(`/usr/lib/libSystem.B.dylib`). The windowed desktop apps (`cwriter`, `cedit`, `smoo`, `cbrowser`,
 `macos-launcher`, `theos-reader`, `sewing-pattern`, `tic-tac-toe`) and games
 (`last-drop`, `formula-cplus`, `snake`, `maze-3d`, `retro-maze-3d`, `pacman`,
 `doom-cplus`) use the system SDL3 shared library, so install it once with
@@ -146,6 +146,7 @@ WASM smoke suite in `tests/wasm/`).
 | apps | **[theos-reader](apps/theos-reader/README.md)** | Fast memory-mapped reading app for Theos Study Bible | Sustained 120 fps scroll, mmap startup time | ✅ shipped |
 | apps | **[sewing-pattern](apps/sewing-pattern/README.md)** | Cloth simulation and pattern layout tool | Simulation step rate and frame time | ✅ shipped |
 | apps | **[cwriter](apps/cwriter/README.md)** | Rich-text document editor: headings, bold/italic/underline, lists, tables, images, find/replace, undo/redo, pagination, print preview, Markdown/HTML/RTF/`.cwd` import-export (SDL3) | Import/export, pagination and page-render timings | ✅ shipped |
+| apps | **[cedit](apps/cedit/README.md)** | FullBleed-style Markdown editor (SDL3): source/split/preview modes, live Markdown highlighting, find & replace with match case, heading outline, themes, slash commands, HTML export | Headless proof run: edit, find/replace, export and screenshot checks (83 core + 38 suite checks) | ✅ shipped |
 | apps | **[celf](apps/celf/README.md)** | ELF64 reader, writer and inspection utilities: header / sections / segments / symbols / relocations / dynamic / notes / strings / hex dump / check, minimal Linux executable and relocatable-object writer, byte and entry-point patching | Inspection latency and RSS vs system `objdump -h` | ✅ shipped |
 | apps | **[cssh](apps/cssh/README.md)** | SSH-2 client and transport in Modern C+ (curve25519, ed25519, AES-GCM, SFTP lite, ProxyJump) | Session setup + encrypted transfer vs OpenSSH `ssh`/`scp` | ✅ shipped |
 | apps | **[cgit](apps/cgit/README.md)** | Git-compatible version control in Modern C+: SHA-1 objects, packfiles, v2 index, diff, 3-way merge, clone/push/pull | Repo operations vs the real `git` CLI | ✅ shipped |
