@@ -14,7 +14,7 @@ It is a front end — semantic analysis and diagnostics only. It does not genera
 
 The whole compiler front end (preprocessor, lexer, parser, type checker, emitters, CLI) is
 about 9,000 lines of Modern C+ across one `.cp` driver and eight `.hp` modules, built by the
-C+ 0.3.3-alpha compiler in a single translation unit. C+ gives the tool what a compiler front
+C+ 0.4.0-alpha compiler in a single translation unit. C+ gives the tool what a compiler front
 end needs — pointers, structs, function pointers, `goto` — while its checked allocator
 (`stdlib_alloc`/`stdlib_realloc` from `stdlib/error.hp`) and class support keep the resource
 handling tidy. The release binary is ~270 KB and starts in a few milliseconds.
@@ -28,7 +28,7 @@ apps/ccplus/bin/ccplus file.c             # preprocess + parse + type-check
 apps/ccplus/bin/ccplus --stats file.c     # token / node / type / timing statistics
 ```
 
-Windows: `build.ps1` documents the build but the C+ 0.3.3-alpha toolchain has no native Windows
+Windows: `build.ps1` documents the build but the C+ 0.4.0-alpha toolchain has no native Windows
 release — run `wsl bash apps/ccplus/build.sh` inside WSL2 (the `.ps1` fails with that
 explanation instead of pretending to work).
 

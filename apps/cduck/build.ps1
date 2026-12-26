@@ -10,7 +10,7 @@ $ErrorActionPreference = "Stop"
 Set-Location -Path $PSScriptRoot
 
 if (-not (Get-Command c+ -ErrorAction SilentlyContinue)) {
-    $sdk = Join-Path $HOME ".capy\work\cplus-sdk\bin"
+    $sdk = Join-Path $HOME ".capy\work\cplus-sdk-0.4.0\bin"
     if (Test-Path $sdk) { $env:PATH = "$sdk;$env:PATH" }
 }
 if (-not (Get-Command c+ -ErrorAction SilentlyContinue)) {

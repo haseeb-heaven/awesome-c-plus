@@ -274,18 +274,18 @@ static void val_format(Sb *b, Value v) {
     }
 }
 
-static const char *val_to_cstr(Value v, char *num, int ncap) {
-    if (v.t == TY_NULL) return "";
-    if (v.t == TY_BOOL) return v.i ? "true" : "false";
-    if (v.t == TY_INT) {
-        snprintf(num, (size_t)ncap, "%lld", (long long)v.i);
+static const char *val_to_cstr(const Value *v, char *num, int ncap) {
+    if (v->t == TY_NULL) return "";
+    if (v->t == TY_BOOL) return v->i ? "true" : "false";
+    if (v->t == TY_INT) {
+        snprintf(num, (size_t)ncap, "%lld", (long long)v->i);
         return num;
     }
-    if (v.t == TY_DOUBLE) {
-        snprintf(num, (size_t)ncap, "%.15g", v.d);
+    if (v->t == TY_DOUBLE) {
+        snprintf(num, (size_t)ncap, "%.15g", v->d);
         return num;
     }
-    return v.s;
+    return v->s;
 }
 
 /* Hash a row projection (used by DISTINCT and GROUP BY). */

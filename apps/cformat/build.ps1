@@ -21,7 +21,7 @@ Set-Location $ProjectDir
 
 $Cplus = $env:CPLUS
 if (-not $Cplus) {
-    $sdk = Join-Path $env:USERPROFILE ".capy\work\cplus-sdk\bin\c+.exe"
+    $sdk = Join-Path $env:USERPROFILE ".capy\work\cplus-sdk-0.4.0\bin\c+.exe"
     if (Test-Path $sdk) {
         $Cplus = $sdk
     } else {

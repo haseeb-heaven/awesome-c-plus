@@ -10,7 +10,7 @@ param(
 )
 $ErrorActionPreference = "Stop"
 if (-not $CPlus) {
-    $candidate = Join-Path $env:USERPROFILE ".capy\work\cplus-sdk\bin\c+.exe"
+    $candidate = Join-Path $env:USERPROFILE ".capy\work\cplus-sdk-0.4.0\bin\c+.exe"
     if (Test-Path $candidate) { $CPlus = $candidate }
 }
 if (-not $CPlus) {

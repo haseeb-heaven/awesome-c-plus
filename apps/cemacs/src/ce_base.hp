@@ -213,7 +213,7 @@ static void path_normalize(const char *in, char *out, size_t outsz) {
         if (strcmp(tok, ".") == 0) {
             /* skip */
         } else if (strcmp(tok, "..") == 0) {
-            if (nparts > 0 && strcmp(parts[nparts - 1], "..") != 0) nparts--;
+            if (nparts > 0 && strcmp(*(parts + nparts - 1), "..") != 0) nparts--;
             else if (!abs) parts[nparts++] = tok;
         } else if (nparts < 256) {
             parts[nparts++] = tok;

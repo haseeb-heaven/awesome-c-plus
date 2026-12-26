@@ -468,7 +468,7 @@ static void gui_action(Gui *gui, int action) {
                 break;
             }
             {
-                size_t st, en;
+                size_t st = 0, en = 0;
                 gui_selection_range(gui, &st, &en);
                 if (dsp_peak(&s->a, st, en) <= 1e-12)
                     gui_set_msg(gui, "Selection is silent — nothing to normalize");
@@ -481,7 +481,7 @@ static void gui_action(Gui *gui, int action) {
             break;
         case ACT_FADEIN:
         case ACT_FADEOUT: {
-            size_t st, en;
+            size_t st = 0, en = 0;
             double def;
             gui_selection_range(gui, &st, &en);
             def = (double)(en - st) / (double)(s->a.rate > 0 ? s->a.rate : 44100) * 0.1;

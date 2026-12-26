@@ -567,7 +567,7 @@ static int cb_edit_once(CbShell *sh, const char *prompt, CbBuf *line,
                         int *cursor, int *hist_pos, CbBuf *saved_line,
                         int *ret_status) {
     cb_render_line(prompt, line, *cursor);
-    unsigned char c;
+    unsigned char c = 0;
     ssize_t r = read(0, &c, 1);
     if (r < 0) {
         if (errno == EINTR) {
@@ -692,16 +692,16 @@ static int cb_edit_once(CbShell *sh, const char *prompt, CbBuf *line,
         return 1;
     }
     if (c == 27) { /* escape sequence */
-        unsigned char b1;
+        unsigned char b1 = 0;
         if (read(0, &b1, 1) != 1)
             return 1;
         if (b1 != '[' && b1 != 'O')
             return 1;
-        unsigned char b2;
+        unsigned char b2 = 0;
         if (read(0, &b2, 1) != 1)
             return 1;
         if (b2 >= '0' && b2 <= '9') {
-            unsigned char b3;
+            unsigned char b3 = 0;
             if (read(0, &b3, 1) != 1)
                 return 1;
             if (b3 == '~') {

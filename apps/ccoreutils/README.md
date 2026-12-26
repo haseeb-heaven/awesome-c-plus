@@ -1,7 +1,7 @@
 # ccoreutils — 30 core Unix utilities in one Modern C+ multicall binary
 
 `ccoreutils` is a busybox-style multicall binary that implements the POSIX core file and text
-utilities in Modern C+ (`.cp` + `.hp`, default safe mode, C+ 0.3.3-alpha): `ls`, `cat`, `cp`,
+utilities in Modern C+ (`.cp` + `.hp`, default safe mode, C+ 0.4.0-alpha): `ls`, `cat`, `cp`,
 `mv`, `rm`, `mkdir`, `touch`, `head`, `tail`, `wc`, `sort`, `uniq`, `cut`, `tr`, `tee`, `stat`,
 `chmod`, `find`, `xargs`, `sha256sum`, `base64`, `date`, `sleep`, `env`, `printf`, `seq`, `ln`,
 `readlink`, `du`, `df`.
@@ -130,7 +130,7 @@ python3 -m pytest tests/ccoreutils -q
 ## Benchmark
 
 `python3 benchmarks/ccoreutils/bench.py` — median of 5 runs on this Apple Silicon MacBook Pro
-(arm64, macOS 27.2.1), C+ 0.3.3-alpha release build (`--release --default --sanitize=none`),
+(arm64, macOS 27.2.1), C+ 0.4.0-alpha release build (`--release --default --sanitize=none`),
 every output digest-checked before timing. Full method and numbers:
 [benchmarks/ccoreutils/results.md](../../benchmarks/ccoreutils/results.md).
 

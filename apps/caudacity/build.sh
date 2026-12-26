@@ -9,6 +9,7 @@
 set -euo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$DIR"
 MODE="--release"
 for arg in "$@"; do
   case "$arg" in
@@ -34,7 +35,7 @@ if [[ -z "$CPLUS" ]]; then
   fi
 fi
 
-SDK="${CPLUS_SDK_DIR:-$HOME/.capy/work/cplus-sdk}"
+SDK="${CPLUS_SDK_DIR:-$HOME/.capy/work/cplus-sdk-0.4.0}"
 if [[ ! -f "$SDK/stdlib/audio.hp" || ! -f "$SDK/third_party/miniaudio/miniaudio_impl.c" ]]; then
   # Fall back to the SDK next to the compiler binary.
   CAND="$(cd "$(dirname "$CPLUS")/.." && pwd)"

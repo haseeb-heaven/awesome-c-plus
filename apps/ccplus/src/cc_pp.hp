@@ -713,8 +713,8 @@ static long long pp_e_primary(PpExpr *e) {
         return v;
     }
     if (t.kind == TK_NUM) {
-        long long v;
-        int uns, ok;
+        long long v = 0;
+        int uns = 0, ok = 0;
         e->pos++;
         cc_parse_int_text(t.text, &v, &uns, &ok);
         if (!ok) {
@@ -1023,7 +1023,7 @@ static void pp_handle_include(PpCtx *ctx, CcTok *d, int n, TokVec *out) {
     char *name;
     int i, quoted, found, depth;
     char *resolved;
-    int len;
+    int len = 0;
     char *text;
     if (n < 2) {
         diag_error(ctx->path, d[0].line, d[0].col, "#include expects a file name");
@@ -1163,7 +1163,7 @@ static void pp_handle_directive(PpCtx *ctx, CcTok *d, int n, TokVec *out) {
         return;
     }
     if (cc_streq(kw, "if")) {
-        int ok, val;
+        int ok = 0, val = 0;
         TokVec pre, ex;
         int i;
         if (!pp_is_active(ctx)) {
@@ -1220,7 +1220,7 @@ static void pp_handle_directive(PpCtx *ctx, CcTok *d, int n, TokVec *out) {
             return;
         }
         {
-            int ok, val;
+            int ok = 0, val = 0;
             TokVec pre, ex;
             int i;
             tokvec_init(&pre);
@@ -1383,8 +1383,8 @@ static void pp_handle_directive(PpCtx *ctx, CcTok *d, int n, TokVec *out) {
         return;
     }
     if (cc_streq(kw, "line")) {
-        long long v;
-        int uns, ok;
+        long long v = 0;
+        int uns = 0, ok = 0;
         if (n >= 2) {
             cc_parse_int_text(d[1].text, &v, &uns, &ok);
             if (!ok) {

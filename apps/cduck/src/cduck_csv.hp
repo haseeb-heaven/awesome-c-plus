@@ -192,8 +192,8 @@ static int csv_next_record(CsvScan *s, CsvRec *r, int *line_no, Sb *buf) {
 }
 
 static int csv_guess_type(const char *s, int len) {
-    int64_t iv;
-    double dv;
+    int64_t iv = 0;
+    double dv = 0.0;
     if (len > 0 && parse_int_strict(s, len, &iv)) return TY_INT;
     if (parse_double_strict(s, len, &dv)) return TY_DOUBLE;
     if (kw_eq(s, len, "true") || kw_eq(s, len, "false")) return TY_BOOL;

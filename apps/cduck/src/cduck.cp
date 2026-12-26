@@ -523,6 +523,10 @@ int main(int argc, char **argv) {
     char *sql_buf = nullptr;
     int sql_len = 0;
     if (use_file) {
+        if (file_arg == nullptr) {
+            fprintf(stderr, "cduck: error: missing SQL file argument\n");
+            return 2;
+        }
         if (strcmp(file_arg, "-") == 0) {
             sql_buf = read_stream_all(stdin, &sql_len);
         } else {
