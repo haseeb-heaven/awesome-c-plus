@@ -133,7 +133,7 @@ def main():
 
         md = f"""# uq benchmark results
 
-Measured on this machine: {platform.machine()}, macOS {platform.mac_ver()[0]}, Python {platform.python_version()}, C+ 0.3.3-alpha release build.
+Measured on this machine: {platform.machine()}, macOS {platform.mac_ver()[0]}, Python {platform.python_version()}, C+ 0.4.0-alpha release build.
 
 ## Setup
 

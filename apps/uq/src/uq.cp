@@ -132,14 +132,13 @@ class Buf {
     }
 
     void printf(const char *fmt, ...) {
-        char tmp[1024];
+        char pbuf_fmt_out[1024];
         va_list ap;
         va_start(ap, fmt);
-        int n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
+        int n = vsnprintf(pbuf_fmt_out, sizeof(pbuf_fmt_out), fmt, ap);
         va_end(ap);
         if (n < 0) return;
-        size_t len = (size_t)n < sizeof(tmp) ? (size_t)n : sizeof(tmp) - 1u;
-        this->append_n(tmp, len);
+        this->append(pbuf_fmt_out);
     }
 
     const char *cstr(void) {
@@ -159,6 +158,10 @@ class Doc {
     int active;
 
     Doc() {
+        this->init();
+    }
+
+    void init(void) {
         error e = error();
         this->active = 0;
         if (stdlib_datastack_init_vm(&this->store, 512u * 1024u * 1024u, &e) == STDLIB_OK)
@@ -192,26 +195,34 @@ class Doc {
 };
 
 static Doc *g_doc = nullptr;
+static Doc g_doc_storage;
 
 static void *doc_alloc(size_t n) { return g_doc->alloc(n); }
 static char *doc_dup(const char *s, size_t n) { return g_doc->dup(s, n); }
 static char *doc_dup_str(const char *s) { return g_doc->dup_str(s); }
 
+static char byte_from_uint(unsigned int v) {
+    unsigned char u = (unsigned char)(v & 0xFFu);
+    char c = 0;
+    memcpy(&c, &u, 1);
+    return c;
+}
+
 static void utf8_append(Buf *b, uint32_t cp) {
     if (cp < 0x80u) {
-        b->append_ch((char)cp);
+        b->append_ch(byte_from_uint(cp));
     } else if (cp < 0x800u) {
-        b->append_ch((char)(0xC0u | (cp >> 6)));
-        b->append_ch((char)(0x80u | (cp & 0x3Fu)));
+        b->append_ch(byte_from_uint(0xC0u | (cp >> 6)));
+        b->append_ch(byte_from_uint(0x80u | (cp & 0x3Fu)));
     } else if (cp < 0x10000u) {
-        b->append_ch((char)(0xE0u | (cp >> 12)));
-        b->append_ch((char)(0x80u | ((cp >> 6) & 0x3Fu)));
-        b->append_ch((char)(0x80u | (cp & 0x3Fu)));
+        b->append_ch(byte_from_uint(0xE0u | (cp >> 12)));
+        b->append_ch(byte_from_uint(0x80u | ((cp >> 6) & 0x3Fu)));
+        b->append_ch(byte_from_uint(0x80u | (cp & 0x3Fu)));
     } else {
-        b->append_ch((char)(0xF0u | (cp >> 18)));
-        b->append_ch((char)(0x80u | ((cp >> 12) & 0x3Fu)));
-        b->append_ch((char)(0x80u | ((cp >> 6) & 0x3Fu)));
-        b->append_ch((char)(0x80u | (cp & 0x3Fu)));
+        b->append_ch(byte_from_uint(0xF0u | (cp >> 18)));
+        b->append_ch(byte_from_uint(0x80u | ((cp >> 12) & 0x3Fu)));
+        b->append_ch(byte_from_uint(0x80u | ((cp >> 6) & 0x3Fu)));
+        b->append_ch(byte_from_uint(0x80u | (cp & 0x3Fu)));
     }
 }
 
@@ -491,8 +502,11 @@ static int src_peek(Src *p) {
     return p->pos < p->len ? (unsigned char)p->s[p->pos] : -1;
 }
 
+static int src_at(Src *p, size_t i) {
+    return (unsigned char)p->s[i];
+}
+
 static int src_next(Src *p) {
-    if (p->pos >= p->len) return -1;
     int c = (unsigned char)p->s[p->pos++];
     if (c == '\n') {
         p->line++;
@@ -537,12 +551,15 @@ static CPLUS_NULLABLE char *jp_string(Src *p) {
     src_next(p);
     /* fast path: no escapes, single allocation */
     size_t start = p->pos;
-    size_t i = start;
-    while (i < p->len) {
-        char c = p->s[i];
+    const char *base = p->s;
+    const char *qc = base + start;
+    const char *endc = base + p->len;
+    while (qc < endc) {
+        char c = *qc;
         if (c == '"' || c == '\\' || c == '\n') break;
-        i++;
+        qc++;
     }
+    size_t i = (size_t)(qc - base);
     if (i < p->len && p->s[i] == '"') {
         size_t n = i - start;
         p->col += (int)(n + 1);
@@ -1559,11 +1576,11 @@ static NodeList yaml_parse_docs(const char *src, size_t len) {
                     if (list_n == cap) {
                         int ncap = cap == 0 ? 4 : cap * 2;
                         Node **ni = (Node **)doc_alloc((size_t)ncap * sizeof(Node *));
-                        for (int i = 0; i < list_n; i++) ni[i] = list[i];
+                        if (list != nullptr) { for (int i = 0; i < list_n; i++) ni[i] = list[i]; }
                         list = ni;
                         cap = ncap;
                     }
-                    list[list_n++] = r;
+                    if (list != nullptr) { list[list_n] = r; list_n++; }
                 }
             }
             doc_start = line_next;
@@ -1579,11 +1596,11 @@ static NodeList yaml_parse_docs(const char *src, size_t len) {
             if (list_n == cap) {
                 int ncap = cap == 0 ? 4 : cap * 2;
                 Node **ni = (Node **)doc_alloc((size_t)ncap * sizeof(Node *));
-                for (int i = 0; i < list_n; i++) ni[i] = list[i];
+                if (list != nullptr) { for (int i = 0; i < list_n; i++) ni[i] = list[i]; }
                 list = ni;
                 cap = ncap;
             }
-            list[list_n++] = r;
+            if (list != nullptr) { list[list_n] = r; list_n++; }
         }
     }
     out.items = list;
@@ -1598,7 +1615,10 @@ static CPLUS_NULLABLE Node *yaml_parse(const char *src, size_t len) {
         set_err("yaml: empty document");
         return (Node *)0;
     }
-    return docs.items[0];
+    Node **doc_items = docs.items;
+    if (doc_items == nullptr) return (Node *)0;
+    Node *first_doc = doc_items[0];
+    return first_doc;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1983,7 +2003,7 @@ static CPLUS_NULLABLE Node *toml_value_inner(TomlReader *r, int depth) {
     if (c == '"' || c == '\'') {
         int q = src_next(&r->p);
         Buf b = Buf();
-        if (q == '"' && src_peek(&r->p) == '"' && r->p.pos + 1 < r->p.len && r->p.s[r->p.pos + 1] == '"') {
+        if (q == '"' && src_peek(&r->p) == '"' && r->p.pos + 1 < r->p.len && src_at(&r->p, r->p.pos + 1) == '"') {
             /* multi-line basic string */
             src_next(&r->p);
             src_next(&r->p);
@@ -1994,7 +2014,7 @@ static CPLUS_NULLABLE Node *toml_value_inner(TomlReader *r, int depth) {
                     set_err("toml line %d: unterminated multi-line string", r->p.line);
                     return (Node *)0;
                 }
-                if (ch == '"' && src_peek(&r->p) == '"' && r->p.pos + 1 < r->p.len && r->p.s[r->p.pos + 1] == '"') {
+                if (ch == '"' && src_peek(&r->p) == '"' && r->p.pos + 1 < r->p.len && src_at(&r->p, r->p.pos + 1) == '"') {
                     src_next(&r->p);
                     src_next(&r->p);
                     break;
@@ -2057,7 +2077,7 @@ static CPLUS_NULLABLE Node *toml_value_inner(TomlReader *r, int depth) {
         }
         size_t k = 0;
         for (size_t i = 0; i < n; i++) {
-            char ch = r->p.s[s0 + i];
+            char ch = (char)src_at(&r->p, s0 + i);
             if (ch != '_') tmp[k++] = ch;
         }
         tmp[k] = 0;
@@ -2123,6 +2143,7 @@ static CPLUS_NULLABLE Node *toml_table_for(Node *root, char *dotted) {
             node_set(cur, p, next);
         } else if (next->type == N_ARR && next->count > 0) {
             /* navigate into the last element of an array of tables */
+            if (next->items == (Node **)0) return (Node *)0;
             next = next->items[next->count - 1];
         } else if (next->type != N_OBJ) {
             set_err("toml: '%s' is not a table", p);
@@ -3375,6 +3396,7 @@ static int ep_is_ident_char(int c) {
 }
 
 static void ep_ws(EParser *p) {
+    if (p->s == nullptr) return;
     while (p->pos < p->len) {
         char c = p->s[p->pos];
         if (c == ' ' || c == '\t' || c == '\n' || c == '\r') p->pos++;
@@ -3383,11 +3405,14 @@ static void ep_ws(EParser *p) {
 }
 
 static int ep_peek(EParser *p) {
+    if (p->s == nullptr) return -1;
     return p->pos < p->len ? (unsigned char)p->s[p->pos] : -1;
 }
 
 static int ep_word(EParser *p, const char *w) {
+    if (p->s == nullptr) return 0;
     ep_ws(p);
+    if (p->s == nullptr) return 0;
     size_t n = strlen(w);
     if (p->pos + n > p->len) return 0;
     if (strncmp(p->s + p->pos, w, n) != 0) return 0;
@@ -3396,12 +3421,14 @@ static int ep_word(EParser *p, const char *w) {
 }
 
 static int ep_take_word(EParser *p, const char *w) {
+    if (p->s == nullptr) return 0;
     if (!ep_word(p, w)) return 0;
     p->pos += strlen(w);
     return 1;
 }
 
 static int ep_str_startswith(EParser *p, const char *lit) {
+    if (p->s == nullptr) return 0;
     size_t n = strlen(lit);
     if (p->pos + n > p->len) return 0;
     return strncmp(p->s + p->pos, lit, n) == 0;
@@ -3420,6 +3447,7 @@ static Expr *ep_if_expr(EParser *p);
 
 /* Read a double/single quoted string, handling interpolation in "..." strings. */
 static CPLUS_NULLABLE Expr *ep_string(EParser *p) {
+    if (p->s == nullptr) return nullptr;
     char q = p->s[p->pos++];
     Buf cur = Buf();
     Expr **parts = nullptr;
@@ -3463,11 +3491,11 @@ static CPLUS_NULLABLE Expr *ep_string(EParser *p) {
                 if (nparts == cap) {
                     int ncap = cap == 0 ? 4 : cap * 2;
                     Expr **np = (Expr **)doc_alloc((size_t)ncap * sizeof(Expr *));
-                    for (int i = 0; i < nparts; i++) np[i] = parts[i];
+                    if (parts != nullptr) { for (int i = 0; i < nparts; i++) np[i] = parts[i]; }
                     parts = np;
                     cap = ncap;
                 }
-                parts[nparts++] = lit;
+                if (parts != nullptr) { parts[nparts++] = lit; }
                 size_t es = p->pos;
                 int depth = 1, in_s = 0, in_d = 0;
                 while (p->pos < p->len) {
@@ -3494,11 +3522,11 @@ static CPLUS_NULLABLE Expr *ep_string(EParser *p) {
                 if (nparts == cap) {
                     int ncap = cap == 0 ? 4 : cap * 2;
                     Expr **np = (Expr **)doc_alloc((size_t)ncap * sizeof(Expr *));
-                    for (int i = 0; i < nparts; i++) np[i] = parts[i];
+                    if (parts != nullptr) { for (int i = 0; i < nparts; i++) np[i] = parts[i]; }
                     parts = np;
                     cap = ncap;
                 }
-                parts[nparts++] = inner;
+                if (parts != nullptr) { parts[nparts++] = inner; }
             } else {
                 cur.append_ch('\\');
                 cur.append_ch(e);
@@ -3517,11 +3545,11 @@ static CPLUS_NULLABLE Expr *ep_string(EParser *p) {
     if (nparts == cap) {
         int ncap = cap == 0 ? 4 : cap * 2;
         Expr **np = (Expr **)doc_alloc((size_t)ncap * sizeof(Expr *));
-        for (int i = 0; i < nparts; i++) np[i] = parts[i];
+        if (parts != nullptr) { for (int i = 0; i < nparts; i++) np[i] = parts[i]; }
         parts = np;
         cap = ncap;
     }
-    parts[nparts++] = lit;
+    if (parts != nullptr) { parts[nparts++] = lit; }
     Expr *e = ex_new(E_STR_INTERP);
     e->args = parts;
     e->argc = nparts;
@@ -3529,6 +3557,7 @@ static CPLUS_NULLABLE Expr *ep_string(EParser *p) {
 }
 
 static Expr *ep_field_suffix(Expr *base, EParser *p) {
+    if (p->s == nullptr) return nullptr;
     Expr *f = ex_new(E_FIELD);
     f->a = base;
     if (ep_peek(p) == '"') {
@@ -3552,6 +3581,7 @@ static Expr *ep_field_suffix(Expr *base, EParser *p) {
 }
 
 static Expr *ep_index_suffix(Expr *base, EParser *p) {
+    if (p->s == nullptr) return nullptr;
     p->pos++; /* '[' */
     ep_ws(p);
     if (ep_peek(p) == ']') {
@@ -3589,6 +3619,7 @@ static Expr *ep_index_suffix(Expr *base, EParser *p) {
 }
 
 static Expr *ep_primary(EParser *p) {
+    if (p->s == nullptr) return nullptr;
     ep_ws(p);
     int c = ep_peek(p);
     if (c < 0) { ep_err("unexpected end of expression"); return nullptr; }
@@ -3673,10 +3704,10 @@ static Expr *ep_primary(EParser *p) {
                 Expr **nk = (Expr **)doc_alloc((size_t)ncap * sizeof(Expr *));
                 char **ns = (char **)doc_alloc((size_t)ncap * sizeof(char *));
                 Expr **nv = (Expr **)doc_alloc((size_t)ncap * sizeof(Expr *));
-                for (int i = 0; i < n; i++) { nk[i] = keys[i]; ns[i] = sk[i]; nv[i] = vals[i]; }
+                if (keys != nullptr && sk != nullptr && vals != nullptr) { for (int i = 0; i < n; i++) { nk[i] = keys[i]; ns[i] = sk[i]; nv[i] = vals[i]; } }
                 keys = nk; sk = ns; vals = nv; cap = ncap;
             }
-            keys[n] = kexpr; sk[n] = skey; vals[n] = val; n++;
+            if (keys != nullptr && sk != nullptr && vals != nullptr) { keys[n] = kexpr; sk[n] = skey; vals[n] = val; } n++;
             ep_ws(p);
             if (ep_peek(p) == ',') { p->pos++; continue; }
             if (ep_peek(p) == '}') { p->pos++; break; }
@@ -3758,11 +3789,11 @@ static Expr *ep_primary(EParser *p) {
                     if (argc == cap) {
                         int ncap = cap == 0 ? 4 : cap * 2;
                         Expr **na = (Expr **)doc_alloc((size_t)ncap * sizeof(Expr *));
-                        for (int i = 0; i < argc; i++) na[i] = args[i];
+                        if (args != nullptr) { for (int i = 0; i < argc; i++) na[i] = args[i]; }
                         args = na;
                         cap = ncap;
                     }
-                    args[argc++] = arg;
+                    if (args != nullptr) { args[argc] = arg; } argc++;
                     ep_ws(p);
                     if (ep_peek(p) == ';') { p->pos++; ep_ws(p); continue; }
                     if (ep_peek(p) == ',') { p->pos++; ep_ws(p); continue; }
@@ -3782,6 +3813,7 @@ static Expr *ep_primary(EParser *p) {
 }
 
 static Expr *ep_if_expr(EParser *p) {
+    if (p->s == nullptr) return nullptr;
     Expr *conds[32];
     Expr *thens[32];
     int n = 0;
@@ -3820,6 +3852,7 @@ static Expr *ep_if_expr(EParser *p) {
 }
 
 static Expr *ep_postfix(EParser *p) {
+    if (p->s == nullptr) return nullptr;
     Expr *e = ep_primary(p);
     if (e == nullptr) return nullptr;
     for (;;) {
@@ -3857,6 +3890,7 @@ static Expr *ep_postfix(EParser *p) {
 }
 
 static Expr *ep_unary(EParser *p) {
+    if (p->s == nullptr) return nullptr;
     ep_ws(p);
     if (ep_peek(p) == '-') {
         p->pos++;
@@ -3873,6 +3907,7 @@ static Expr *ep_unary(EParser *p) {
 }
 
 static Expr *ep_mul(EParser *p) {
+    if (p->s == nullptr) return nullptr;
     Expr *left = ep_unary(p);
     if (left == nullptr) return nullptr;
     for (;;) {
@@ -3923,6 +3958,7 @@ static Expr *ep_mul(EParser *p) {
 }
 
 static Expr *ep_add(EParser *p) {
+    if (p->s == nullptr) return nullptr;
     Expr *left = ep_mul(p);
     if (left == nullptr) return nullptr;
     for (;;) {
@@ -3943,6 +3979,7 @@ static Expr *ep_add(EParser *p) {
 }
 
 static Expr *ep_cmp(EParser *p) {
+    if (p->s == nullptr) return nullptr;
     Expr *left = ep_add(p);
     if (left == nullptr) return nullptr;
     for (;;) {
@@ -3965,6 +4002,7 @@ static Expr *ep_cmp(EParser *p) {
 }
 
 static Expr *ep_and(EParser *p) {
+    if (p->s == nullptr) return nullptr;
     Expr *left = ep_cmp(p);
     if (left == nullptr) return nullptr;
     for (;;) {
@@ -3979,6 +4017,7 @@ static Expr *ep_and(EParser *p) {
 }
 
 static Expr *ep_or(EParser *p) {
+    if (p->s == nullptr) return nullptr;
     Expr *left = ep_and(p);
     if (left == nullptr) return nullptr;
     for (;;) {
@@ -3993,6 +4032,7 @@ static Expr *ep_or(EParser *p) {
 }
 
 static Expr *ep_alt(EParser *p) {
+    if (p->s == nullptr) return nullptr;
     Expr *left = ep_or(p);
     if (left == nullptr) return nullptr;
     for (;;) {
@@ -4009,6 +4049,7 @@ static Expr *ep_alt(EParser *p) {
 }
 
 static Expr *ep_assign(EParser *p) {
+    if (p->s == nullptr) return nullptr;
     Expr *left = ep_alt(p);
     if (left == nullptr) return nullptr;
     ep_ws(p);
@@ -4030,6 +4071,7 @@ static Expr *ep_assign(EParser *p) {
 }
 
 static Expr *ep_comma(EParser *p) {
+    if (p->s == nullptr) return nullptr;
     Expr *left = ep_assign(p);
     if (left == nullptr) return nullptr;
     for (;;) {
@@ -4046,6 +4088,7 @@ static Expr *ep_comma(EParser *p) {
 
 /* pipe level, no top-level comma (for object values and call arguments) */
 static Expr *ep_pipe_nc(EParser *p) {
+    if (p->s == nullptr) return nullptr;
     Expr *left = ep_assign(p);
     if (left == nullptr) return nullptr;
     for (;;) {
@@ -4061,6 +4104,7 @@ static Expr *ep_pipe_nc(EParser *p) {
 }
 
 static Expr *ep_pipe(EParser *p) {
+    if (p->s == nullptr) return nullptr;
     Expr *left = ep_comma(p);
     if (left == nullptr) return nullptr;
     ep_ws(p);
@@ -4582,9 +4626,11 @@ static Node *res_to_array(Res *r) {
 
 static CPLUS_NULLABLE Node *ev_arg(Expr *arg, Env *env, RVal in, int *ok) {
     Res r = ev(arg, env, in);
-    if (r.count == 0) { *ok = 0; return node_null(); }
+    RVal *rv_items = r.items;
+    if (r.count == 0 || rv_items == nullptr) { *ok = 0; return node_null(); }
     *ok = 1;
-    return r.items[0].v;
+    Node *first_val = rv_items[0].v;
+    return first_val;
 }
 
 static CPLUS_NULLABLE char *ev_arg_str(Expr *arg, Env *env, RVal in, int *ok) {
@@ -6628,7 +6674,7 @@ static int uq_new_main(int argc, char **argv) {
                     name = namebuf;
                     val = eq + 1;
                 }
-                const char *need = nullptr;
+                const char *need = "";
                 if (strcmp(name, "help") == 0) { fputs(flags_help(), stdout); return 0; }
                 if (strcmp(name, "version") == 0) { printf("uq %s\n", UQ_VERSION); return 0; }
                 if (strcmp(name, "inplace") == 0) { o.inplace = 1; continue; }
@@ -6800,10 +6846,11 @@ static int uq_new_main(int argc, char **argv) {
             ndocs = 1;
         } else {
             g_err[0] = 0;
-            if (parse_docs(infmt, src, srclen, &docs, &ndocs) != 0) {
+                if (parse_docs(infmt, src, srclen, &docs, &ndocs) != 0) {
                 return uq_fail(1, "%s: %s", path, g_err);
             }
         }
+        if (docs == nullptr) return uq_fail(1, "%s: no documents", path);
         int exact_fmt = (infmt == FMT_YAML || infmt == FMT_JSON || infmt == FMT_JSONC || infmt == FMT_TOML || infmt == FMT_INI);
         if (o.inplace) {
             /* one document, one result -> exact edit when possible */
@@ -6886,8 +6933,8 @@ static int uq_new_main(int argc, char **argv) {
 }
 
 int main(int argc, char **argv) {
-    Doc doc = Doc();
-    g_doc = &doc;
+    g_doc_storage.init();
+    g_doc = &g_doc_storage;
     if (argc < 2) {
         fputs(UQ_USAGE, stderr);
         return 2;
@@ -6912,6 +6959,7 @@ int main(int argc, char **argv) {
         int indent = 2, compact = 0, raw = 0;
         for (int i = 2; i < argc; i++) {
             const char *a = argv[i];
+            if (a == nullptr) continue;
             if ((strcmp(a, "--from") == 0 || strcmp(a, "-p") == 0) && i + 1 < argc) {
                 from = fmt_from_name(argv[++i]);
                 if (from == FMT_NONE) {

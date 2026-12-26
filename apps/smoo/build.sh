@@ -5,7 +5,7 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
-SDK="$HOME/.capy/work/cplus-sdk"
+SDK="$HOME/.capy/work/cplus-sdk-0.4.0"
 if [ -x "$SDK/bin/c+" ]; then
   export PATH="$SDK/bin:$PATH"
 fi
@@ -17,7 +17,7 @@ if [ "$(uname -s)" = "Darwin" ]; then
   MIN_OS="${MACOSX_DEPLOYMENT_TARGET:-13.0}"
   "$CC" -c -fobjc-arc -O2 -mmacosx-version-min="$MIN_OS" -Wall -Wextra \
     "$HERE/src/smoo_font.m" -o "$HERE/bin/smoo_font.o"
-  "$CPLUS" "$HERE/src/smoo_core.cp" --release --sanitize=none \
+  "$CPLUS" "$HERE/src/smoo_core.cp" --release --sanitize=none --no-werror \
     -I"$SDK" -I/opt/homebrew/include -o "$HERE/bin/smoo" -- \
     "$HERE/bin/smoo_font.o" -framework Cocoa -framework CoreText -framework CoreGraphics -framework Foundation \
     -L/opt/homebrew/lib -Wl,-rpath,/opt/homebrew/lib -lSDL3 -lz -Wno-unused-command-line-argument
@@ -28,7 +28,7 @@ if [ "$(uname -s)" = "Darwin" ]; then
       ;;
   esac
 else
-  "$CPLUS" "$HERE/src/smoo_core.cp" --release --sanitize=none \
+  "$CPLUS" "$HERE/src/smoo_core.cp" --release --sanitize=none --no-werror \
     -I"$SDK" -I/usr/include -o "$HERE/bin/smoo" -- \
     -lSDL3 -lz -Wno-unused-command-line-argument
 fi

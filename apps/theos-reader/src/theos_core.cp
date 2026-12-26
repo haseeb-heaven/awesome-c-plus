@@ -259,7 +259,7 @@ void theos_settings_load(void) {
             *eq = '\0';
             const char *k = line;
             const char *v = eq + 1;
-            int iv;
+            int iv = 0;
             if (strcmp(k, "theme") == 0) {
                 if (strcmp(v, "light") == 0 || strcmp(v, "sepia") == 0 || strcmp(v, "dark") == 0 || strcmp(v, "night") == 0)
                     copy_str(g_settings.theme, sizeof(g_settings.theme), v);
@@ -328,7 +328,7 @@ CPLUS_NULLABLE const char *theos_setting_get(const char *key) {
 }
 
 int theos_setting_set(const char *key, const char *value, char *err, size_t errcap) {
-    int iv;
+    int iv = 0;
     if (key == NULL || value == NULL) {
         set_error(err, errcap, "missing key or value");
         return 0;
@@ -881,11 +881,12 @@ static CPLUS_NULLABLE unsigned char *read_whole_file(const char *path, size_t *o
             } else {
                 size_t rd = fread(buf, 1, (size_t)sz, f);
                 if (rd == 0) {
-                    free(buf);
+                    unsigned char *dead = buf;
                     buf = NULL;
+                    free(dead);
                     fail = 1;
                     msg = "file is empty";
-                } else {
+                } else if (buf != NULL) {
                     buf[rd] = 0;
                     *out_len = rd;
                 }
@@ -1259,7 +1260,15 @@ static CPLUS_NULLABLE char *html_to_text(const char *src, size_t len, char *titl
     while (b.len > 0 && (b.buf[b.len - 1] == '\n' || b.buf[b.len - 1] == ' ' || b.buf[b.len - 1] == '\r')) b.len--;
     if (b.buf != NULL) b.buf[b.len] = '\0';
     *out_len = b.len;
-    return b.buf != NULL ? b.buf : (char *)calloc(1, 1);
+    char *out_buf = (char *)malloc(b.len + 1);
+    if (out_buf == NULL) {
+        free(b.buf);
+        return NULL;
+    }
+    if (b.buf != NULL && b.len > 0) memcpy(out_buf, b.buf, b.len);
+    out_buf[b.len] = '\0';
+    free(b.buf);
+    return out_buf;
 }
 
 /* ---------- EPUB (ZIP container) ---------- */

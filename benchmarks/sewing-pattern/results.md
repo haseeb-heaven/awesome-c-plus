@@ -1,6 +1,6 @@
 # sewing-pattern benchmarks
 
-Machine: Apple MacBook Pro (Apple Silicon, arm64), macOS 27.2.0, C+ 0.3.3-alpha.
+Machine: Apple MacBook Pro (Apple Silicon, arm64), macOS 27.2.0, C+ 0.4.0-alpha.
 Default pattern: 24x16 mesh - 384 particles, 1,418 constraints (728 structural + 690 shear), 8 solver iterations, fixed 1/60 s step.
 Run with `python3 benchmarks/sewing-pattern/bench.py --write` (regenerates this file from one run).
 

@@ -18,7 +18,7 @@ else
   echo "error: SDL3 not found. Install SDL3 (macOS: brew install sdl3; Linux: apt-get install libsdl3-dev)." >&2
   exit 1
 fi
-MINIAUDIO="${MINIAUDIO_DIR:-$HOME/.capy/work/cplus-sdk/third_party/miniaudio}"
+MINIAUDIO="${MINIAUDIO_DIR:-$HOME/.capy/work/cplus-sdk-0.4.0/third_party/miniaudio}"
 if [ ! -f "$MINIAUDIO/miniaudio.h" ]; then
   echo "error: miniaudio not found at $MINIAUDIO (set MINIAUDIO_DIR)" >&2
   exit 1

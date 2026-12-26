@@ -2456,7 +2456,8 @@ static int cmd_mock(Runtime *rt, int argc, char **argv) {
         else if (!call) call = argv[i];
         else if (npos < MAX_ARGS) pos[npos++] = argv[i];
     }
-    if (!script || !call) { usage(); return 2; }
+    if (!script) { usage(); return 2; }
+    if (!call) { usage(); return 2; }
     /* split <type>[:<key>].<action> (also accepts <type>[<key>].<action>) */
     char spec[128], action[64];
     const char *dot = strrchr(call, '.');

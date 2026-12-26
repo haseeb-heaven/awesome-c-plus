@@ -210,7 +210,7 @@ static void civil_from_days(long z, int *y, int *m, int *d) {
 
 static int parse_ymd(const char *s, int *y, int *m, int *d) {
     if (!s) return 0;
-    int yy, mm, dd;
+    int yy = 0, mm = 0, dd = 0;
     if (sscanf(s, "%4d-%2d-%2d", &yy, &mm, &dd) != 3) return 0;
     if (mm < 1 || mm > 12 || dd < 1 || dd > 31) return 0;
     *y = yy; *m = mm; *d = dd;
@@ -219,7 +219,7 @@ static int parse_ymd(const char *s, int *y, int *m, int *d) {
 
 static int parse_stamp(const char *s, long *out) {
     if (!s) return 0;
-    int y, mo, d, H, M, S;
+    int y = 0, mo = 0, d = 0, H = 0, M = 0, S = 0;
     if (sscanf(s, "%4d-%2d-%2dT%2d:%2d:%2d", &y, &mo, &d, &H, &M, &S) != 6) return 0;
     long days = days_from_civil(y, mo, d);
     long t = days * 86400L + H * 3600L + M * 60L + S;
@@ -888,7 +888,7 @@ class Store {
     }
 
     void today_local(char *out, int cap) {
-        int y, mo, d, H, M;
+        int y = 0, mo = 0, d = 0, H = 0, M = 0;
         local_parts(this->timezone, now_epoch(), &y, &mo, &d, &H, &M);
         snprintf(out, (size_t)cap, "%04d-%02d-%02d", y, mo, d);
     }
@@ -1004,11 +1004,11 @@ class Store {
             long anchor = 0;
             int match = 0;
             if (strcmp(r->kind, "once") == 0) {
-                int sy, sm, sd;
+                int sy = 0, sm = 0, sd = 0;
                 if (parse_ymd(r->start, &sy, &sm, &sd)) {
                     long s = days_from_civil(sy, sm, sd);
                     long e = s;
-                    int ey, em, ed;
+                    int ey = 0, em = 0, ed = 0;
                     if (r->end[0] && parse_ymd(r->end, &ey, &em, &ed)) e = days_from_civil(ey, em, ed);
                     if (day_idx >= s && day_idx <= e) { match = 1; anchor = s; }
                 }
@@ -1050,17 +1050,17 @@ class Store {
 
     int next_wake_for(const char *frame_id, long after, char *out, int cap) {
         set_tz(this->timezone);
-        int y, mo, d, H, M;
+        int y = 0, mo = 0, d = 0, H = 0, M = 0;
         local_parts(this->timezone, after, &y, &mo, &d, &H, &M);
         long today_idx = days_from_civil(y, mo, d);
         long config_origin = today_idx;
-        int oy, om, od;
+        int oy = 0, om = 0, od = 0;
         if (this->origin_day[0] && parse_ymd(this->origin_day, &oy, &om, &od)) {
             config_origin = days_from_civil(oy, om, od);
         }
         for (int offset = 0; offset <= 730; offset++) {
             long day_idx = today_idx + offset;
-            int yy, mm, dd;
+            int yy = 0, mm = 0, dd = 0;
             civil_from_days(day_idx, &yy, &mm, &dd);
             long anchor = day_idx;
             int ridx = this->active_rule_index(frame_id, yy, mm, dd, &anchor);
@@ -1101,12 +1101,12 @@ class Store {
                 copy_sanitized(first, sizeof(first), tlist);
                 char *comma = strchr(first, ',');
                 if (comma) *comma = 0;
-                int sh, sm;
+                int sh = 0, sm = 0;
                 parse_hhmm(first, &sh, &sm);
                 for (int hour = 0; hour < 24; hour++) {
                     long elapsed = diff * 24 + (hour - sh);
                     if (elapsed < 0 || cad <= 0 || elapsed % cad != 0) continue;
-                    long slot;
+                    long slot = 0;
                     if (!local_epoch(this->timezone, yy, mm, dd, hour, sm, &slot)) continue;
                     if (slot > after) {
                         stamp_epoch(slot, out, cap);
@@ -1123,9 +1123,9 @@ class Store {
                 long best = 0;
                 int found = 0;
                 for (int k = 0; k < n; k++) {
-                    int th, tm;
+                    int th = 0, tm = 0;
                     parse_hhmm(items[k], &th, &tm);
-                    long slot;
+                    long slot = 0;
                     if (!local_epoch(this->timezone, yy, mm, dd, th, tm, &slot)) continue;
                     if (slot > after && (!found || slot < best)) { best = slot; found = 1; }
                 }
@@ -1146,7 +1146,7 @@ class Store {
     void choose_photo(int frame_idx, long at, Plan *out) {
         Frame *frame = &this->frames[frame_idx];
         set_tz(this->timezone);
-        int y, mo, d, H, M;
+        int y = 0, mo = 0, d = 0, H = 0, M = 0;
         local_parts(this->timezone, at, &y, &mo, &d, &H, &M);
         long day_idx = days_from_civil(y, mo, d);
         char day[16];
@@ -1156,7 +1156,7 @@ class Store {
         out->valid = 1;
         out->photo_id[0] = 0;
 
-        long anchor;
+        long anchor = 0;
         int ridx = this->active_rule_index(frame->id, y, mo, d, &anchor);
         Rule *rule = ridx >= 0 ? &this->rules[ridx] : nullptr;
         if (this->rule_has_filters(rule)) {
@@ -1365,7 +1365,7 @@ class Store {
             int i = order[k];
             Frame *f = &this->frames[i];
             long at = wakes[i];
-            int y, mo, d, H, M;
+            int y = 0, mo = 0, d = 0, H = 0, M = 0;
             local_parts(this->timezone, at, &y, &mo, &d, &H, &M);
             char day[16];
             snprintf(day, sizeof(day), "%04d-%02d-%02d", y, mo, d);
@@ -1937,9 +1937,9 @@ class Stillroom {
         j->raw(",\"rule_id\":");
         int rule_id = 0;
         if (pl->valid && pl->local_day[0]) {
-            int y, mo, d;
+            int y = 0, mo = 0, d = 0;
             if (parse_ymd(pl->local_day, &y, &mo, &d)) {
-                long anchor;
+                long anchor = 0;
                 int ridx = this->store.active_rule_index(f->id, y, mo, d, &anchor);
                 if (ridx >= 0) rule_id = this->store.rules[ridx].id;
             }
@@ -2204,7 +2204,7 @@ class Stillroom {
         int total = this->sorted_photos(idx);
         char today[16];
         this->store.today_local(today, sizeof(today));
-        int ty, tmo, td;
+        int ty = 0, tmo = 0, td = 0;
         parse_ymd(today, &ty, &tmo, &td);
         Json j = Json();
         j.raw("{\"photos\":[");
@@ -2254,7 +2254,7 @@ class Stillroom {
         j.raw(",\"calculated\":{\"easter\":[");
         for (int k = 0; k < 3; k++) {
             if (k) j.raw(",");
-            int yy, mm, dd;
+            int yy = 0, mm = 0, dd = 0;
             civil_from_days(easter_day(ty + k), &yy, &mm, &dd);
             char ds[16];
             snprintf(ds, sizeof(ds), "%04d-%02d-%02d", yy, mm, dd);
@@ -2263,7 +2263,7 @@ class Stillroom {
         j.raw("],\"carnival\":[");
         for (int k = 0; k < 3; k++) {
             if (k) j.raw(",");
-            int yy, mm, dd;
+            int yy = 0, mm = 0, dd = 0;
             civil_from_days(easter_day(ty + k) - 47, &yy, &mm, &dd);
             char ds[16];
             snprintf(ds, sizeof(ds), "%04d-%02d-%02d", yy, mm, dd);
@@ -2272,7 +2272,7 @@ class Stillroom {
         j.raw("],\"first_sunday_of_may\":[");
         for (int k = 0; k < 3; k++) {
             if (k) j.raw(",");
-            int yy, mm, dd;
+            int yy = 0, mm = 0, dd = 0;
             civil_from_days(first_sunday_of_may_day(ty + k), &yy, &mm, &dd);
             char ds[16];
             snprintf(ds, sizeof(ds), "%04d-%02d-%02d", yy, mm, dd);
@@ -2456,7 +2456,7 @@ class Stillroom {
             /* derive a capture date from a camera-style filename when present */
             const char *d = base;
             while (*d) {
-                int y, mo, dd;
+                int y = 0, mo = 0, dd = 0;
                 if (isdigit((unsigned char)d[0]) && isdigit((unsigned char)d[1]) &&
                     isdigit((unsigned char)d[2]) && isdigit((unsigned char)d[3])) {
                     if (d[4] == '-' && isdigit((unsigned char)d[5]) && isdigit((unsigned char)d[6]) &&
@@ -2734,14 +2734,14 @@ class Stillroom {
                     this->respond_error(c, 422, "Enter a start date", ka);
                     return;
                 }
-                int sy, sm, sd;
+                int sy = 0, sm = 0, sd = 0;
                 if (strcmp(kind, "once") == 0) {
                     if (!parse_ymd(start, &sy, &sm, &sd)) {
                         this->respond_error(c, 422, "Enter a valid start date (YYYY-MM-DD)", ka);
                         return;
                     }
                     if (has_end) {
-                        int ey, em, ed;
+                        int ey = 0, em = 0, ed = 0;
                         if (!parse_ymd(end, &ey, &em, &ed)) {
                             this->respond_error(c, 422, "Enter a valid end date (YYYY-MM-DD)", ka);
                             return;
@@ -2752,7 +2752,7 @@ class Stillroom {
                         }
                     }
                 } else {
-                    int y0 = 2000, m0, d0;
+                    int y0 = 2000, m0 = 0, d0 = 0;
                     if (strlen(start) == 5) {
                         char full[16];
                         snprintf(full, sizeof(full), "2000-%s", start);
@@ -2769,7 +2769,7 @@ class Stillroom {
                         return;
                     }
                     if (has_end) {
-                        int y1 = 2000, m1, d1;
+                        int y1 = 2000, m1 = 0, d1 = 0;
                         if (strlen(end) == 5) {
                             char full[16];
                             snprintf(full, sizeof(full), "2000-%s", end);
@@ -2945,7 +2945,7 @@ class Stillroom {
                     this->respond_error(c, 422, "Choose a photo date", ka);
                     return;
                 }
-                int y, mo, d;
+                int y = 0, mo = 0, d = 0;
                 if (!parse_ymd(date, &y, &mo, &d) || d > days_in_month(y, mo)) {
                     this->respond_error(c, 422, "Choose a photo date", ka);
                     return;
@@ -3074,7 +3074,7 @@ class Stillroom {
         if (rec >= 0) {
             copy_sanitized(slot, sizeof(slot), this->store.receipts[rec].slot);
         } else if (has_cron) {
-            long ct;
+            long ct = 0;
             if (!parse_stamp(cron_time, &ct)) {
                 this->respond_error(c, 400, "Invalid device request", ka);
                 return;

@@ -484,23 +484,27 @@ static int doc_save(Doc *d) {
     return ok;
 }
 
-static void doc_push_snap(Doc *d, DocSnap **arr, int *n, int *cap, DocSnap *out) {
-    if (*n == *cap) {
-        int ncap = *cap == 0 ? 32 : *cap * 2;
+static DocSnap *doc_push_snap(DocSnap *arr, int *n, int cap, DocSnap *out) {
+    DocSnap *cur = arr;
+    if (*n == cap) {
+        int ncap = cap == 0 ? 32 : cap * 2;
         if (ncap > FLEAM_UNDO) ncap = FLEAM_UNDO;
         if (*n == ncap) {
             /* drop the oldest snapshot */
-            if ((*arr)[0].text != (CPLUS_NULLABLE char *)0) free((*arr)[0].text);
-            for (int i = 1; i < *n; i++) (*arr)[i - 1] = (*arr)[i];
+            if (cur[0].text != (CPLUS_NULLABLE char *)0) free(cur[0].text);
+            for (int i = 0; i + 1 < *n; i++) cur[i] = cur[i + 1];
             (*n)--;
         }
-        DocSnap *na = (DocSnap *)realloc(*arr, sizeof(DocSnap) * (size_t)(*n + 1 < ncap ? *n + 1 : ncap));
-        if (na == (DocSnap *)0) return;
-        *arr = na;
-        *cap = ncap;
+        DocSnap *na = (DocSnap *)malloc(sizeof(DocSnap) * (size_t)ncap);
+        if (na == (DocSnap *)0) return cur;
+        for (int i = 0; i < *n; i++) na[i] = cur[i];
+        for (int i = *n; i < ncap; i++) { na[i].text = (CPLUS_NULLABLE char *)0; na[i].len = 0; na[i].pos = 0; na[i].anchor = 0; }
+        free(cur);
+        cur = na;
     }
-    *out = (*arr)[*n];
+    *out = cur[*n];
     (*n)++;
+    return cur;
 }
 
 /* Take a snapshot of the current text before an edit. */
@@ -515,7 +519,7 @@ static void doc_snapshot(Doc *d) {
         if (n >= ncap) {
             if (d->undo != (CPLUS_NULLABLE DocSnap *)0 && d->undo[0].text != (CPLUS_NULLABLE char *)0) free(d->undo[0].text);
             if (d->undo != (CPLUS_NULLABLE DocSnap *)0) {
-                for (int i = 1; i < n; i++) d->undo[i - 1] = d->undo[i];
+                for (int i = 0; i + 1 < n; i++) d->undo[i] = d->undo[i + 1];
             }
             n--;
         }
@@ -570,7 +574,7 @@ static int doc_undo(Doc *d) {
         if (ncap > FLEAM_UNDO) ncap = FLEAM_UNDO;
         if (n >= ncap) {
             if (d->redo[0].text != (CPLUS_NULLABLE char *)0) free(d->redo[0].text);
-            for (int i = 1; i < n; i++) d->redo[i - 1] = d->redo[i];
+            for (int i = 0; i + 1 < n; i++) d->redo[i] = d->redo[i + 1];
             n--;
         }
         DocSnap *nr = (DocSnap *)realloc(d->redo, sizeof(DocSnap) * (size_t)ncap);
@@ -605,7 +609,7 @@ static int doc_redo(Doc *d) {
         if (ncap > FLEAM_UNDO) ncap = FLEAM_UNDO;
         if (n >= ncap) {
             if (d->undo[0].text != (CPLUS_NULLABLE char *)0) free(d->undo[0].text);
-            for (int i = 1; i < n; i++) d->undo[i - 1] = d->undo[i];
+            for (int i = 0; i + 1 < n; i++) d->undo[i] = d->undo[i + 1];
             n--;
         }
         DocSnap *nu = (DocSnap *)realloc(d->undo, sizeof(DocSnap) * (size_t)ncap);
@@ -1388,7 +1392,7 @@ static int diag_parse_output(Doc *d, const char *out, const char *root) {
                     if (loc != (char *)0) { kind = "note"; msg = loc + 5; }
                 }
             }
-            if (kind != (char *)0) {
+            if (kind != (char *)0 && msg != (char *)0) {
                 while (*msg == ' ') msg++;
                 char full[FLEAM_PATH];
                 if (q[0] == '/') {
@@ -1981,7 +1985,7 @@ static void tree_expand(Tree *t, const char *path) {
 static void tree_collapse(Tree *t, const char *path) {
     for (int i = 0; i < t->nexp; i++) {
         if (strcmp(t->expanded[i], path) == 0) {
-            for (int j = i + 1; j < t->nexp; j++) cpyn(t->expanded[j - 1], FLEAM_PATH, t->expanded[j]);
+            for (int j = i; j + 1 < t->nexp; j++) cpyn(t->expanded[j], FLEAM_PATH, t->expanded[j + 1]);
             t->nexp--;
             return;
         }
