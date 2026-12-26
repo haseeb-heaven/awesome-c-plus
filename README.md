@@ -116,41 +116,41 @@ shows its screenshot beside the one-line description and headline benchmark verd
 | --- | --- |
 | **[apps/cpython](apps/cpython/README.md)** — Zero-copy C+ Python parser and AST<br><sub>Parse 793-line Python file · **C+ faster 1.5x**</sub> | <img src="docs/screenshots/cpython/ast-output.png" width="360" alt="cpython screenshot"> |
 | **[apps/ccplus](apps/ccplus/README.md)** — C11/C17 compiler frontend in Modern C+: preprocessor, lexer, parser, type checker, diagnostics, JSON/IR/C emitters<br><sub>Check 9,341-line C corpus · **C+ faster 5.1x**</sub> | <img src="docs/screenshots/ccplus/ast-output.png" width="360" alt="ccplus screenshot"> |
-| **[apps/cflex](apps/cflex/README.md)** — Lex/flex-style lexer generator: regex → NFA → DFA → minimized DFA → C+ lexer<br><sub>Generate lexer from 160-rule spec · **Original faster 6.4x**</sub> | <img src="docs/screenshots/cflex/session.png" width="360" alt="cflex screenshot"> |
+| **[apps/cflex](apps/cflex/README.md)** — Lex/flex-style lexer generator: regex → NFA → DFA → minimized DFA → C+ lexer<br><sub>Generate lexer from 160-rule spec · **C+ slower 6.4x**</sub> | <img src="docs/screenshots/cflex/session.png" width="360" alt="cflex screenshot"> |
 | **[apps/cbison](apps/cbison/README.md)** — Yacc/bison-style LALR(1) parser generator: grammar → LALR tables → C+ parser<br><sub>LALR(1) table build, 189 rules · **C+ faster 2.2x**</sub> | <img src="docs/screenshots/cbison/session.png" width="360" alt="cbison screenshot"> |
-| **[apps/cshell-parser](apps/cshell-parser/README.md)** — POSIX shell lexer, parser, AST and pretty-printer<br><sub>Parse 320 KiB shell corpus · **Original faster 2.1x**</sub> | <img src="docs/screenshots/cshell-parser/session.png" width="360" alt="cshell-parser screenshot"> |
+| **[apps/cshell-parser](apps/cshell-parser/README.md)** — POSIX shell lexer, parser, AST and pretty-printer<br><sub>Parse 320 KiB shell corpus · **C+ slower 2.1x**</sub> | <img src="docs/screenshots/cshell-parser/session.png" width="360" alt="cshell-parser screenshot"> |
 | **[apps/csql-parser](apps/csql-parser/README.md)** — SQL lexer, parser, AST and pretty-printer (SQLite / DuckDB / PostgreSQL core)<br><sub>Parse 263 KiB SQL corpus · **C+ faster 16x**</sub> | <img src="docs/screenshots/csql-parser/session.png" width="360" alt="csql-parser screenshot"> |
-| **[apps/ctreesitter](apps/ctreesitter/README.md)** — Incremental syntax parsing framework: grammar DSL → parser, CST with byte ranges, query API for highlights/symbols; JSON and C subset grammars<br><sub>Full JSON parse, 872 KB · **Original faster 4.2x**</sub> | <img src="docs/screenshots/ctreesitter/session.png" width="360" alt="ctreesitter screenshot"> |
-| **[apps/clsp](apps/clsp/README.md)** — Language Server Protocol framework in Modern C+: JSON-RPC 2.0 stdio transport, dispatcher, LSP server with JSON and C+ sample analyzers<br><sub>Check 2.10 MB JSON · **Original faster 1.4x**</sub> | <img src="docs/screenshots/clsp/session.png" width="360" alt="clsp screenshot"> |
+| **[apps/ctreesitter](apps/ctreesitter/README.md)** — Incremental syntax parsing framework: grammar DSL → parser, CST with byte ranges, query API for highlights/symbols; JSON and C subset grammars<br><sub>Full JSON parse, 872 KB · **C+ slower 4.2x**</sub> | <img src="docs/screenshots/ctreesitter/session.png" width="360" alt="ctreesitter screenshot"> |
+| **[apps/clsp](apps/clsp/README.md)** — Language Server Protocol framework in Modern C+: JSON-RPC 2.0 stdio transport, dispatcher, LSP server with JSON and C+ sample analyzers<br><sub>Check 2.10 MB JSON · **C+ slower 1.4x**</sub> | <img src="docs/screenshots/clsp/session.png" width="360" alt="clsp screenshot"> |
 
 ### Databases & storage
 
 | Project | Screenshot |
 | --- | --- |
-| **[apps/cplusdb](apps/cplusdb/README.md)** — Single-file Git-style branching database with branch / diff / merge / restore<br><sub>Stage 200 records · **Original faster 4.5x**</sub> | <img src="docs/screenshots/cplusdb/session.png" width="360" alt="cplusdb screenshot"> |
+| **[apps/cplusdb](apps/cplusdb/README.md)** — Single-file Git-style branching database with branch / diff / merge / restore<br><sub>Stage 200 records · **C+ slower 4.5x**</sub> | <img src="docs/screenshots/cplusdb/session.png" width="360" alt="cplusdb screenshot"> |
 | **[apps/csqlite](apps/csqlite/README.md)** — Embedded single-file relational SQL database: pager + rollback journal, B+tree, SQL DDL/DML, transactions, prepared-statement C API, CLI & REPL<br><sub>5,000 rowid point lookups · **C+ faster 3.1x**</sub> | <img src="docs/screenshots/csqlite/session.png" width="360" alt="csqlite screenshot"> |
-| **[apps/cleveldb](apps/cleveldb/README.md)** — Embedded LSM-tree ordered key-value database (WAL, skip-list memtable, Bloom-filtered SSTables, leveled compaction, snapshots, iterators)<br><sub>Bulk load 100,000 keys · **Original faster 2.0x**</sub> | <img src="docs/screenshots/cleveldb/session.png" width="360" alt="cleveldb screenshot"> |
+| **[apps/cleveldb](apps/cleveldb/README.md)** — Embedded LSM-tree ordered key-value database (WAL, skip-list memtable, Bloom-filtered SSTables, leveled compaction, snapshots, iterators)<br><sub>Bulk load 100,000 keys · **C+ slower 2.0x**</sub> | <img src="docs/screenshots/cleveldb/session.png" width="360" alt="cleveldb screenshot"> |
 | **[apps/cduck](apps/cduck/README.md)** — Columnar analytical SQL engine over CSV and Parquet (subset): vectorized execution, joins, GROUP BY/HAVING, window functions, EXPLAIN, CLI + embeddable C library<br><sub>Hash-join aggregation, 200k rows · **C+ faster 2.2x**</sub> | <img src="docs/screenshots/cduck/session.png" width="360" alt="cduck screenshot"> |
-| **[apps/cpg](apps/cpg/README.md)** — PostgreSQL-inspired client-server database: v3 wire protocol, MVCC snapshot isolation, B-tree indexes, WAL, md5/SCRAM auth, psql-like CLI<br><sub>5,000-row aggregate scan · **Original faster 5.9x**</sub> | <img src="docs/screenshots/cpg/session.png" width="360" alt="cpg screenshot"> |
-| **[apps/credis](apps/credis/README.md)** — Redis-compatible in-memory data server (RESP2/RESP3, strings, lists, hashes, sets, zsets, expiry, pub/sub, MULTI/EXEC, snapshot + AOF)<br><sub>SET, 100k ops via redis-benchmark · **Original faster 1.8x**</sub> | <img src="docs/screenshots/credis/benchmark.png" width="360" alt="credis screenshot"> |
+| **[apps/cpg](apps/cpg/README.md)** — PostgreSQL-inspired client-server database: v3 wire protocol, MVCC snapshot isolation, B-tree indexes, WAL, md5/SCRAM auth, psql-like CLI<br><sub>5,000-row aggregate scan · **C+ slower 5.9x**</sub> | <img src="docs/screenshots/cpg/session.png" width="360" alt="cpg screenshot"> |
+| **[apps/credis](apps/credis/README.md)** — Redis-compatible in-memory data server (RESP2/RESP3, strings, lists, hashes, sets, zsets, expiry, pub/sub, MULTI/EXEC, snapshot + AOF)<br><sub>SET, 100k ops via redis-benchmark · **C+ slower 1.8x**</sub> | <img src="docs/screenshots/credis/benchmark.png" width="360" alt="credis screenshot"> |
 | **[apps/cdbstudio](apps/cdbstudio/README.md)** — Desktop database studio for SQLite and CSV files: browse tables, run SQL, edit rows, schema/DDL, export CSV/JSON, query history (SDL3 GUI + CLI)<br><sub>Query + JSON output, 500 rows · **C+ faster 2.4x**</sub> | <img src="docs/screenshots/cdbstudio/cdbstudio-live-window.png" width="360" alt="cdbstudio screenshot"> |
 
 ### Servers, networking & sync
 
 | Project | Screenshot |
 | --- | --- |
-| **[apps/rivet-actors](apps/rivet-actors/README.md)** — Durable realtime actor runtime<br><sub>2,000 sends, one connection · **Original faster 1.5x**</sub> | <img src="docs/screenshots/rivet-actors/session.png" width="360" alt="rivet-actors screenshot"> |
+| **[apps/rivet-actors](apps/rivet-actors/README.md)** — Durable realtime actor runtime<br><sub>2,000 sends, one connection · **C+ slower 1.5x**</sub> | <img src="docs/screenshots/rivet-actors/session.png" width="360" alt="rivet-actors screenshot"> |
 | **[apps/stillroom-backend](apps/stillroom-backend/README.md)** — Minimal HTTP server<br><sub>5,000 sequential GETs · **C+ faster 1.7x**</sub> | <img src="docs/screenshots/stillroom-backend/routes.png" width="360" alt="stillroom-backend screenshot"> |
 | **[apps/cprometheus](apps/cprometheus/README.md)** — Prometheus-compatible collector: scrapes endpoints, in-memory TSDB, PromQL subset, HTTP API, web UI<br><sub>Parse exposition of 10,000 samples · **C+ faster 11x**</sub> | <img src="docs/screenshots/cprometheus/webui.png" width="360" alt="cprometheus screenshot"> |
 | **[apps/ccurl](apps/ccurl/README.md)** — HTTP/1.1 client library and curl-like CLI (TLS via OpenSSL, gzip/deflate, cookies, chunked, multipart, keep-alive)<br><sub>HTTPS GET /hello (median) · **C+ faster 2.3x**</sub> | <img src="docs/screenshots/ccurl/session.png" width="360" alt="ccurl screenshot"> |
 | **[apps/cmemcached](apps/cmemcached/README.md)** — memcached-compatible in-memory cache server (text protocol, expiry, slab-class LRU eviction)<br><sub>Pipelined SET, 20,000 ops · **C+ faster 1.5x**</sub> | <img src="docs/screenshots/cmemcached/cmemcached-session.png" width="360" alt="cmemcached screenshot"> |
-| **[apps/chaproxy](apps/chaproxy/README.md)** — HTTP + TCP load balancer: weighted round-robin / least-connections, active health checks, retries, timeouts, path routing, stats endpoint<br><sub>2,000 proxied requests · **Original faster 3.2x**</sub> | <img src="docs/screenshots/chaproxy/session.png" width="360" alt="chaproxy screenshot"> |
+| **[apps/chaproxy](apps/chaproxy/README.md)** — HTTP + TCP load balancer: weighted round-robin / least-connections, active health checks, retries, timeouts, path routing, stats endpoint<br><sub>2,000 proxied requests · **C+ slower 3.2x**</sub> | <img src="docs/screenshots/chaproxy/session.png" width="360" alt="chaproxy screenshot"> |
 | **[apps/cnginx](apps/cnginx/README.md)** — HTTP/1.1 server and reverse proxy (static, gzip, ranges, TLS, upstream pools)<br><sub>1,000 requests, 8 connections · **C+ faster 2.3x**</sub> | <img src="docs/screenshots/cnginx/terminal.png" width="360" alt="cnginx screenshot"> |
-| **[apps/ckafka](apps/ckafka/README.md)** — Single-binary event-streaming system (Kafka subset): partitioned topics, append-only log segments with offset indexes, consumer groups with offset commits, retention, framed binary TCP protocol, CLI producer/consumer/admin<br><sub>Produce 100k x 256 B (vs raw file append) · **Original faster 36x**</sub> | <img src="docs/screenshots/ckafka/session.png" width="360" alt="ckafka screenshot"> |
-| **[apps/cwireshark](apps/cwireshark/README.md)** — Network packet analyzer: pcap/pcapng, live BPF/AF_PACKET capture, Ethernet/IP/TCP/UDP/ICMP/ARP/DNS/HTTP/TLS dissection, Wireshark-style display filters, three-pane TUI, TCP stream follow, statistics<br><sub>Dissect + table, 200k packets · **Original faster 16x**</sub> | <img src="docs/screenshots/cwireshark/tui-main.png" width="360" alt="cwireshark screenshot"> |
-| **[apps/crsync](apps/crsync/README.md)** — rsync-style incremental file synchronizer: rolling weak checksum + SHA-256 block signatures, sender/receiver protocol over local or ssh (push + pull), perms/times, `--dry-run`, `--delete`, excludes<br><sub>64 MiB file, 64-byte edit · **Original faster 5.1x**</sub> | <img src="docs/screenshots/crsync/session.png" width="360" alt="crsync screenshot"> |
+| **[apps/ckafka](apps/ckafka/README.md)** — Single-binary event-streaming system (Kafka subset): partitioned topics, append-only log segments with offset indexes, consumer groups with offset commits, retention, framed binary TCP protocol, CLI producer/consumer/admin<br><sub>Produce 100k x 256 B (vs raw file append) · **C+ slower 36x**</sub> | <img src="docs/screenshots/ckafka/session.png" width="360" alt="ckafka screenshot"> |
+| **[apps/cwireshark](apps/cwireshark/README.md)** — Network packet analyzer: pcap/pcapng, live BPF/AF_PACKET capture, Ethernet/IP/TCP/UDP/ICMP/ARP/DNS/HTTP/TLS dissection, Wireshark-style display filters, three-pane TUI, TCP stream follow, statistics<br><sub>Dissect + table, 200k packets · **C+ slower 16x**</sub> | <img src="docs/screenshots/cwireshark/tui-main.png" width="360" alt="cwireshark screenshot"> |
+| **[apps/crsync](apps/crsync/README.md)** — rsync-style incremental file synchronizer: rolling weak checksum + SHA-256 block signatures, sender/receiver protocol over local or ssh (push + pull), perms/times, `--dry-run`, `--delete`, excludes<br><sub>64 MiB file, 64-byte edit · **C+ slower 5.1x**</sub> | <img src="docs/screenshots/crsync/session.png" width="360" alt="crsync screenshot"> |
 | **[apps/cwget](apps/cwget/README.md)** — Download manager in Modern C+: segmented parallel downloads, Range resume, retries, mirrors, progress bar, queue files, SHA-256 check<br><sub>Resume 8 MiB download · **C+ faster 2.6x**</sub> | <img src="docs/screenshots/cwget/session.png" width="360" alt="cwget screenshot"> |
-| **[apps/cpostman](apps/cpostman/README.md)** — API development studio: SDL3 HTTP client with collections, environments, auth helpers, history and curl export<br><sub>Send one request end-to-end · **Original faster 1.8x**</sub> | <img src="docs/screenshots/cpostman/studio.png" width="360" alt="cpostman screenshot"> |
+| **[apps/cpostman](apps/cpostman/README.md)** — API development studio: SDL3 HTTP client with collections, environments, auth helpers, history and curl export<br><sub>Send one request end-to-end · **C+ slower 1.8x**</sub> | <img src="docs/screenshots/cpostman/studio.png" width="360" alt="cpostman screenshot"> |
 | **[apps/cssh](apps/cssh/README.md)** — SSH-2 client and transport in Modern C+ (curve25519, ed25519, AES-GCM, SFTP lite, ProxyJump)<br><sub>Connect + auth + exec · **C+ faster 1.4x**</sub> | <img src="docs/screenshots/cssh/session.png" width="360" alt="cssh screenshot"> |
 
 ### Terminal tools & CLI utilities
@@ -162,11 +162,11 @@ shows its screenshot beside the one-line description and headline benchmark verd
 | **[apps/catatui](apps/catatui/README.md)** — Terminal UI toolkit with a double-buffered cell grid<br><sub>200x60 frame diff, 2,000 frames · **C+ faster 1.6x**</sub> | <img src="docs/screenshots/catatui/dashboard.png" width="360" alt="catatui screenshot"> |
 | **[apps/cpip](apps/cpip/README.md)** — Fast pip-like installer using a local wheel cache<br><sub>Install 3.74 MB wheel, warm cache · **C+ faster 1.4x**</sub> | <img src="docs/screenshots/cpip/session.png" width="360" alt="cpip screenshot"> |
 | **[apps/uq](apps/uq/README.md)** — Zero-dependency YAML / JSON / XML / TOML converter<br><sub>Convert 13 MB JSON to JSON · **C+ faster 1.4x**</sub> | <img src="docs/screenshots/uq/session.png" width="360" alt="uq screenshot"> |
-| **[apps/cgrep](apps/cgrep/README.md)** — rg-compatible recursive search in Modern C+ (port of Blood bgrep)<br><sub>Literal search 10 MiB tree · **Original faster 1.6x**</sub> | <img src="docs/screenshots/cgrep/session.png" width="360" alt="cgrep screenshot"> |
-| **[apps/cfd](apps/cfd/README.md)** — fd-compatible file finder in Modern C+ (port of Blood bfd)<br><sub>Walk + filter 2,000 files · **Original faster 1.4x**</sub> | <img src="docs/screenshots/cfd/session.png" width="360" alt="cfd screenshot"> |
-| **[apps/cdu](apps/cdu/README.md)** — Disk-usage analyzer in Modern C+ (port of Blood bdu)<br><sub>Disk usage on tree · **Original faster 1.2x**</sub> | <img src="docs/screenshots/cdu/session.png" width="360" alt="cdu screenshot"> |
-| **[apps/cjq](apps/cjq/README.md)** — JSON query/filter engine in Modern C+ (port of Blood bjq)<br><sub>Filter 60k JSON objects · **Original faster 1.6x**</sub> | <img src="docs/screenshots/cjq/session.png" width="360" alt="cjq screenshot"> |
-| **[apps/cawk](apps/cawk/README.md)** — AWK interpreter in Modern C+ (port of Blood bawk)<br><sub>Field sum over 400k TSV rows · **Original faster 1.7x**</sub> | <img src="docs/screenshots/cawk/session.png" width="360" alt="cawk screenshot"> |
+| **[apps/cgrep](apps/cgrep/README.md)** — rg-compatible recursive search in Modern C+ (port of Blood bgrep)<br><sub>Literal search 10 MiB tree · **C+ slower 1.6x**</sub> | <img src="docs/screenshots/cgrep/session.png" width="360" alt="cgrep screenshot"> |
+| **[apps/cfd](apps/cfd/README.md)** — fd-compatible file finder in Modern C+ (port of Blood bfd)<br><sub>Walk + filter 2,000 files · **C+ slower 1.4x**</sub> | <img src="docs/screenshots/cfd/session.png" width="360" alt="cfd screenshot"> |
+| **[apps/cdu](apps/cdu/README.md)** — Disk-usage analyzer in Modern C+ (port of Blood bdu)<br><sub>Disk usage on tree · **C+ slower 1.2x**</sub> | <img src="docs/screenshots/cdu/session.png" width="360" alt="cdu screenshot"> |
+| **[apps/cjq](apps/cjq/README.md)** — JSON query/filter engine in Modern C+ (port of Blood bjq)<br><sub>Filter 60k JSON objects · **C+ slower 1.6x**</sub> | <img src="docs/screenshots/cjq/session.png" width="360" alt="cjq screenshot"> |
+| **[apps/cawk](apps/cawk/README.md)** — AWK interpreter in Modern C+ (port of Blood bawk)<br><sub>Field sum over 400k TSV rows · **C+ slower 1.7x**</sub> | <img src="docs/screenshots/cawk/session.png" width="360" alt="cawk screenshot"> |
 | **[apps/ctools](apps/ctools/README.md)** — PATH shim/alias switcher for the Blood CLI suite in Modern C+ (port of blood-tools)<br><sub>Install all shims · **C+ faster 8.1x**</sub> | <img src="docs/screenshots/ctools/session.png" width="360" alt="ctools screenshot"> |
 | **[apps/cmc](apps/cmc/README.md)** — Midnight Commander-style dual-pane terminal file manager: viewer, editor, archive browsing, copy / move / mkdir / delete<br><sub>List 5,000 files · **C+ faster 2.0x**</sub> | <img src="docs/screenshots/cmc/panels.png" width="360" alt="cmc screenshot"> |
 | **[apps/cbash](apps/cbash/README.md)** — Bash-inspired shell in Modern C+ (parser, expansion, pipelines, traps, interactive line editor)<br><sub>20k arithmetic loop · **C+ faster 1.5x**</sub> | <img src="docs/screenshots/cbash/session.png" width="360" alt="cbash screenshot"> |
@@ -176,9 +176,9 @@ shows its screenshot beside the one-line description and headline benchmark verd
 | **[apps/ccoreutils](apps/ccoreutils/README.md)** — 30 core Unix file, text and process utilities in one Modern C+ multicall binary<br><sub>ls -1 on 1,000 files · **C+ faster 2.8x**</sub> | <img src="docs/screenshots/ccoreutils/session.png" width="360" alt="ccoreutils screenshot"> |
 | **[apps/celf](apps/celf/README.md)** — ELF64 reader, writer and inspection utilities: header / sections / segments / symbols / relocations / dynamic / notes / strings / hex dump / check, minimal Linux executable and relocatable-object writer, byte and entry-point patching<br><sub>sections on 796 KB ELF · **C+ faster 9.2x**</sub> | <img src="docs/screenshots/celf/session.png" width="360" alt="celf screenshot"> |
 | **[apps/cedit](apps/cedit/README.md)** — FullBleed-style Markdown editor (SDL3): source/split/preview modes, live Markdown highlighting, find & replace with match case, heading outline, themes, slash commands, HTML export<br><sub>headless render / feature self-test only (no benchmark table)</sub> | <img src="docs/screenshots/cedit/preview.png" width="360" alt="cedit screenshot"> |
-| **[apps/cplus-anything](apps/cplus-anything/README.md)** — LLM porting skill: scripts + `SKILL.md` for translating code to idiomatic C+<br><sub>Scan 120-file Python tree · **Original faster 3.4x**</sub> | <img src="docs/screenshots/cplus-anything/cplus-anything-terminal.png" width="360" alt="cplus-anything screenshot"> |
+| **[apps/cplus-anything](apps/cplus-anything/README.md)** — LLM porting skill: scripts + `SKILL.md` for translating code to idiomatic C+<br><sub>Scan 120-file Python tree · **C+ slower 3.4x**</sub> | <img src="docs/screenshots/cplus-anything/cplus-anything-terminal.png" width="360" alt="cplus-anything screenshot"> |
 | **[apps/mu](apps/mu/README.md)** — Thin LLM HTTP/SSE streaming CLI chat client<br><sub>Cold start --version · **C+ faster 6.0x**</sub> | <img src="docs/screenshots/mu/mu-terminal.png" width="360" alt="mu screenshot"> |
-| **[apps/macos-computer-use](apps/macos-computer-use/README.md)** — macOS Accessibility / CoreGraphics automation CLI<br><sub>Full-display screenshot · **Original faster 1.1x**</sub> | <img src="docs/screenshots/macos-computer-use/cli-terminal.png" width="360" alt="macos-computer-use screenshot"> |
+| **[apps/macos-computer-use](apps/macos-computer-use/README.md)** — macOS Accessibility / CoreGraphics automation CLI<br><sub>Full-display screenshot · **C+ slower 1.1x**</sub> | <img src="docs/screenshots/macos-computer-use/cli-terminal.png" width="360" alt="macos-computer-use screenshot"> |
 
 ### Editors, IDEs & desktop apps
 
@@ -187,7 +187,7 @@ shows its screenshot beside the one-line description and headline benchmark verd
 | **[apps/smoo](apps/smoo/README.md)** — Native text editor: tabs, workspace tree, find/replace, syntax highlighting, command palette, piece-table buffer<br><sub>Find matches in 5 MB file · `0.028 s`</sub> | <img src="docs/screenshots/smoo/smoo-editor.png" width="360" alt="smoo screenshot"> |
 | **[apps/fleam-ide](apps/fleam-ide/README.md)** — Full SDL3 desktop IDE for C+ / Blood in Modern C+ (port of anartz/Blood-Ide): tabs, explorer, find/replace, completion, hover, go-to-definition, LSP, diagnostics, lldb-dap debugger, run/test, themes, i18n<br><sub>Index 200-file project · `0.013 s`</sub> | <img src="docs/screenshots/fleam-ide/01-editor.png" width="360" alt="fleam-ide screenshot"> |
 | **[apps/cemacs](apps/cemacs/README.md)** — Emacs-style extensible terminal editor: buffers, windows, keymaps, major/minor modes, incremental search, dired, C+ mini-language init scripting<br><sub>Startup · **C+ faster 76x**</sub> | <img src="docs/screenshots/cemacs/cemacs-editing.png" width="360" alt="cemacs screenshot"> |
-| **[apps/cstudio](apps/cstudio/README.md)** — Native SDL3 development studio (IDE): explorer, tabbed highlighted editor, outline, find/replace, pty terminal, build/test runner, compiler diagnostics, LLDB debugger, LSP client/server, themes<br><sub>Project search over 206 kB · **Original faster 1.4x**</sub> | <img src="docs/screenshots/cstudio/editor.png" width="360" alt="cstudio screenshot"> |
+| **[apps/cstudio](apps/cstudio/README.md)** — Native SDL3 development studio (IDE): explorer, tabbed highlighted editor, outline, find/replace, pty terminal, build/test runner, compiler diagnostics, LLDB debugger, LSP client/server, themes<br><sub>Project search over 206 kB · **C+ slower 1.4x**</sub> | <img src="docs/screenshots/cstudio/editor.png" width="360" alt="cstudio screenshot"> |
 | **[apps/cvi](apps/cvi/README.md)** — Vim-inspired modal terminal editor (modes, motions, operators, text objects, registers, marks, undo, search/substitute, ex commands, buffers, splits, syntax highlighting)<br><sub>Open 10,000-line file, quit · **C+ faster 3.8x**</sub> | <img src="docs/screenshots/cvi/main.png" width="360" alt="cvi screenshot"> |
 | **[apps/cgdb](apps/cgdb/README.md)** — Terminal debugger frontend for LLDB: source view, breakpoints, stepping, locals/stack/registers/memory panes<br><sub>Start-up to breakpoint · **parity**</sub> | <img src="docs/screenshots/cgdb/tui-local.png" width="360" alt="cgdb screenshot"> |
 | **[apps/cbrowser](apps/cbrowser/README.md)** — Native AppKit + WebKit browser (CBrowser): tabs, bookmarks bar, find-in-page, per-site zoom<br><sub>--selftest (18 checks) · `0.107 s`</sub> | <img src="docs/screenshots/cbrowser/cbrowser-start.png" width="360" alt="cbrowser screenshot"> |
@@ -264,7 +264,7 @@ table, method and baseline details.
 | --- | --- | ---: | ---: | --- |
 | **[catatui](benchmarks/catatui/results.md)** | 200x60 frame diff, 2,000 frames | 14.2 | 8.81 | C+ faster 1.6x |
 | **[caudacity](benchmarks/caudacity/results.md)** | 30 s stereo +3 dB gain | 2.59 | 0.00113 | C+ faster 2288x |
-| **[cawk](benchmarks/cawk/results.md)** | Field sum over 400k TSV rows | 0.018 | 0.031 | Original faster 1.7x |
+| **[cawk](benchmarks/cawk/results.md)** | Field sum over 400k TSV rows | 0.018 | 0.031 | C+ slower 1.7x |
 | **[cbash](benchmarks/cbash/results.md)** | 20k arithmetic loop | 0.135 | 0.089 | C+ faster 1.5x |
 | **[cbison](benchmarks/cbison/results.md)** | LALR(1) table build, 189 rules | 0.025 | 0.011 | C+ faster 2.2x |
 | **[cblender](benchmarks/cblender/results.md)** | Ray trace 96x72 vs Python reference | 17.1 | 0.0074 | C+ faster 2310x |
@@ -273,59 +273,59 @@ table, method and baseline details.
 | **[ccplus](benchmarks/ccplus/results.md)** | Check 9,341-line C corpus | 2.76 | 0.539 | C+ faster 5.1x |
 | **[ccurl](benchmarks/ccurl/results.md)** | HTTPS GET /hello (median) | 0.056 | 0.024 | C+ faster 2.3x |
 | **[cdbstudio](benchmarks/cdbstudio/results.md)** | Query + JSON output, 500 rows | 0.052 | 0.021 | C+ faster 2.4x |
-| **[cdu](benchmarks/cdu/results.md)** | Disk usage on tree | 0.00646 | 0.00805 | Original faster 1.2x |
+| **[cdu](benchmarks/cdu/results.md)** | Disk usage on tree | 0.00646 | 0.00805 | C+ slower 1.2x |
 | **[cduck](benchmarks/cduck/results.md)** | Hash-join aggregation, 200k rows | 0.853 | 0.390 | C+ faster 2.2x |
 | **[celf](benchmarks/celf/results.md)** | sections on 796 KB ELF | 0.087 | 0.00943 | C+ faster 9.2x |
 | **[cemacs](benchmarks/cemacs/results.md)** | Startup | 0.043 | 0.00057 | C+ faster 76x |
-| **[cfd](benchmarks/cfd/results.md)** | Walk + filter 2,000 files | 0.00569 | 0.00771 | Original faster 1.4x |
-| **[cflex](benchmarks/cflex/results.md)** | Generate lexer from 160-rule spec | 0.030 | 0.192 | Original faster 6.4x |
+| **[cfd](benchmarks/cfd/results.md)** | Walk + filter 2,000 files | 0.00569 | 0.00771 | C+ slower 1.4x |
+| **[cflex](benchmarks/cflex/results.md)** | Generate lexer from 160-rule spec | 0.030 | 0.192 | C+ slower 6.4x |
 | **[cformat](benchmarks/cformat/results.md)** | Format 4,083-line C+ corpus | 0.856 | 0.038 | C+ faster 22x |
 | **[cgdb](benchmarks/cgdb/results.md)** | Start-up to breakpoint | 0.434 | 0.443 | parity |
 | **[cgimp](benchmarks/cgimp/results.md)** | Gaussian blur sigma=3, 1920x1080 | 7.77 | 0.276 | C+ faster 28x |
 | **[cgit](benchmarks/cgit/results.md)** | add 100 files | 0.433 | 0.047 | C+ faster 9.2x |
-| **[cgrep](benchmarks/cgrep/results.md)** | Literal search 10 MiB tree | 0.015 | 0.024 | Original faster 1.6x |
-| **[chaproxy](benchmarks/chaproxy/results.md)** | 2,000 proxied requests | 0.356 | 1.13 | Original faster 3.2x |
+| **[cgrep](benchmarks/cgrep/results.md)** | Literal search 10 MiB tree | 0.015 | 0.024 | C+ slower 1.6x |
+| **[chaproxy](benchmarks/chaproxy/results.md)** | 2,000 proxied requests | 0.356 | 1.13 | C+ slower 3.2x |
 | **[chtop](benchmarks/chtop/results.md)** | Snapshot 120x40 end to end | 0.060 | 0.012 | C+ faster 5.0x |
 | **[cinkscape](benchmarks/cinkscape/results.md)** | Rasterise logo.svg to 480x320 PNG | 0.076 | 0.024 | C+ faster 3.2x |
-| **[cjq](benchmarks/cjq/results.md)** | Filter 60k JSON objects | 0.031 | 0.050 | Original faster 1.6x |
-| **[ckafka](benchmarks/ckafka/results.md)** | Produce 100k x 256 B (vs raw file append) | 0.062 | 2.22 | Original faster 36x |
-| **[cleveldb](benchmarks/cleveldb/results.md)** | Bulk load 100,000 keys | 0.370 | 0.740 | Original faster 2.0x |
-| **[clsp](benchmarks/clsp/results.md)** | Check 2.10 MB JSON | 0.091 | 0.127 | Original faster 1.4x |
+| **[cjq](benchmarks/cjq/results.md)** | Filter 60k JSON objects | 0.031 | 0.050 | C+ slower 1.6x |
+| **[ckafka](benchmarks/ckafka/results.md)** | Produce 100k x 256 B (vs raw file append) | 0.062 | 2.22 | C+ slower 36x |
+| **[cleveldb](benchmarks/cleveldb/results.md)** | Bulk load 100,000 keys | 0.370 | 0.740 | C+ slower 2.0x |
+| **[clsp](benchmarks/clsp/results.md)** | Check 2.10 MB JSON | 0.091 | 0.127 | C+ slower 1.4x |
 | **[cmc](benchmarks/cmc/results.md)** | List 5,000 files | 0.069 | 0.034 | C+ faster 2.0x |
 | **[cmemcached](benchmarks/cmemcached/results.md)** | Pipelined SET, 20,000 ops | 0.126 | 0.084 | C+ faster 1.5x |
 | **[cnginx](benchmarks/cnginx/results.md)** | 1,000 requests, 8 connections | 0.508 | 0.222 | C+ faster 2.3x |
 | **[cobs](benchmarks/cobs/results.md)** | 4 s 1920x1200 screen capture | 5.36 | 4.57 | C+ faster 1.2x |
-| **[cpg](benchmarks/cpg/results.md)** | 5,000-row aggregate scan | 0.000214 | 0.00126 | Original faster 5.9x |
+| **[cpg](benchmarks/cpg/results.md)** | 5,000-row aggregate scan | 0.000214 | 0.00126 | C+ slower 5.9x |
 | **[cpip](benchmarks/cpip/results.md)** | Install 3.74 MB wheel, warm cache | 0.083 | 0.060 | C+ faster 1.4x |
-| **[cplus-anything](benchmarks/cplus-anything/results.md)** | Scan 120-file Python tree | 0.009 | 0.031 | Original faster 3.4x |
-| **[cplusdb](benchmarks/cplusdb/results.md)** | Stage 200 records | 5.06 | 23.0 | Original faster 4.5x |
-| **[cpostman](benchmarks/cpostman/results.md)** | Send one request end-to-end | 0.016 | 0.028 | Original faster 1.8x |
+| **[cplus-anything](benchmarks/cplus-anything/results.md)** | Scan 120-file Python tree | 0.009 | 0.031 | C+ slower 3.4x |
+| **[cplusdb](benchmarks/cplusdb/results.md)** | Stage 200 records | 5.06 | 23.0 | C+ slower 4.5x |
+| **[cpostman](benchmarks/cpostman/results.md)** | Send one request end-to-end | 0.016 | 0.028 | C+ slower 1.8x |
 | **[cprometheus](benchmarks/cprometheus/results.md)** | Parse exposition of 10,000 samples | 2.40 | 0.218 | C+ faster 11x |
 | **[cpython](benchmarks/cpython/results.md)** | Parse 793-line Python file | 0.00349 | 0.00226 | C+ faster 1.5x |
-| **[credis](benchmarks/credis/results.md)** | SET, 100k ops via redis-benchmark | 0.486 | 0.859 | Original faster 1.8x |
-| **[crsync](benchmarks/crsync/results.md)** | 64 MiB file, 64-byte edit | 0.885 | 4.50 | Original faster 5.1x |
+| **[credis](benchmarks/credis/results.md)** | SET, 100k ops via redis-benchmark | 0.486 | 0.859 | C+ slower 1.8x |
+| **[crsync](benchmarks/crsync/results.md)** | 64 MiB file, 64-byte edit | 0.885 | 4.50 | C+ slower 5.1x |
 | **[csh](benchmarks/csh/results.md)** | Parse 5,000-line script (-n) | 0.108 | 0.0069 | C+ faster 16x |
-| **[cshell-parser](benchmarks/cshell-parser/results.md)** | Parse 320 KiB shell corpus | 0.062 | 0.133 | Original faster 2.1x |
+| **[cshell-parser](benchmarks/cshell-parser/results.md)** | Parse 320 KiB shell corpus | 0.062 | 0.133 | C+ slower 2.1x |
 | **[csql-parser](benchmarks/csql-parser/results.md)** | Parse 263 KiB SQL corpus | 0.147 | 0.00924 | C+ faster 16x |
 | **[csqlite](benchmarks/csqlite/results.md)** | 5,000 rowid point lookups | 0.041 | 0.013 | C+ faster 3.1x |
 | **[cssh](benchmarks/cssh/results.md)** | Connect + auth + exec | 0.139 | 0.101 | C+ faster 1.4x |
-| **[cstudio](benchmarks/cstudio/results.md)** | Project search over 206 kB | 0.010 | 0.015 | Original faster 1.4x |
+| **[cstudio](benchmarks/cstudio/results.md)** | Project search over 206 kB | 0.010 | 0.015 | C+ slower 1.4x |
 | **[ctmux](benchmarks/ctmux/results.md)** | capture-screen round trip | 0.00985 | 0.00652 | C+ faster 1.5x |
 | **[ctools](benchmarks/ctools/results.md)** | Install all shims | 0.042 | 0.00513 | C+ faster 8.1x |
-| **[ctreesitter](benchmarks/ctreesitter/results.md)** | Full JSON parse, 872 KB | 0.013 | 0.053 | Original faster 4.2x |
+| **[ctreesitter](benchmarks/ctreesitter/results.md)** | Full JSON parse, 872 KB | 0.013 | 0.053 | C+ slower 4.2x |
 | **[cvi](benchmarks/cvi/results.md)** | Open 10,000-line file, quit | 0.023 | 0.00605 | C+ faster 3.8x |
 | **[cwget](benchmarks/cwget/results.md)** | Resume 8 MiB download | 0.169 | 0.065 | C+ faster 2.6x |
-| **[cwireshark](benchmarks/cwireshark/results.md)** | Dissect + table, 200k packets | 0.043 | 0.698 | Original faster 16x |
+| **[cwireshark](benchmarks/cwireshark/results.md)** | Dissect + table, 200k packets | 0.043 | 0.698 | C+ slower 16x |
 | **[cwriter](benchmarks/cwriter/results.md)** | Markdown to HTML, 189 KB | 7.19 | 0.157 | C+ faster 46x |
 | **[doom-cplus](benchmarks/doom-cplus/results.md)** | 1,000 E1M1 tics | — | 0.821 | — |
 | **[fleam-ide](benchmarks/fleam-ide/results.md)** | Index 200-file project | — | 0.013 | — |
 | **[formula-cplus](benchmarks/formula-cplus/results.md)** | 300 frames, Dominion circuit | — | 2.86 | — |
 | **[last-drop](benchmarks/last-drop/results.md)** | 600 frames at 960x600 | — | 7.32 | — |
-| **[macos-computer-use](benchmarks/macos-computer-use/results.md)** | Full-display screenshot | 0.428 | 0.475 | Original faster 1.1x |
+| **[macos-computer-use](benchmarks/macos-computer-use/results.md)** | Full-display screenshot | 0.428 | 0.475 | C+ slower 1.1x |
 | **[macos-launcher](benchmarks/macos-launcher/results.md)** | Cold CLI fuzzy query over 127 apps | — | 0.00702 | — |
 | **[mu](benchmarks/mu/results.md)** | Cold start --version | 0.018 | 0.00295 | C+ faster 6.0x |
 | **[pacman](benchmarks/pacman/results.md)** | 900 frames at 672x864 | — | 0.159 | — |
-| **[rivet-actors](benchmarks/rivet-actors/results.md)** | 2,000 sends, one connection | 0.094 | 0.142 | Original faster 1.5x |
+| **[rivet-actors](benchmarks/rivet-actors/results.md)** | 2,000 sends, one connection | 0.094 | 0.142 | C+ slower 1.5x |
 | **[sewing-pattern](benchmarks/sewing-pattern/results.md)** | 20,000-step cloth simulation | — | 7.21 | — |
 | **[smoo](benchmarks/smoo/results.md)** | Find matches in 5 MB file | — | 0.028 | — |
 | **[stillroom-backend](benchmarks/stillroom-backend/results.md)** | 5,000 sequential GETs | 1.20 | 0.714 | C+ faster 1.7x |
