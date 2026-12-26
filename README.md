@@ -2,7 +2,7 @@
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 ![C+](https://img.shields.io/badge/C%2B-v0.3.3--alpha-6e40c9.svg)
-![Projects: 23](https://img.shields.io/badge/projects-23-brightgreen.svg)
+![Projects: 30](https://img.shields.io/badge/projects-30-brightgreen.svg)
 ![Release: v1.0.0](https://img.shields.io/badge/release-v1.0.0-blue.svg)
 ![Platform: macOS | Linux | Windows](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey.svg)
 
@@ -104,7 +104,7 @@ accept `--selftest` to run headless.
 
 ## Projects
 
-29 projects — 22 under `apps/` and 7 under `games/` — all ✅ shipped, each with a
+30 projects — 23 under `apps/` and 7 under `games/` — all ✅ shipped, each with a
 release build, tests and screenshots (the four newest games ship tests through the
 WASM smoke suite in `tests/wasm/`).
 
@@ -131,6 +131,7 @@ WASM smoke suite in `tests/wasm/`).
 | apps | **[macos-launcher](apps/macos-launcher/README.md)** | Fuzzy hotkey app launcher | Fuzzy match latency and time-to-launch | ✅ shipped |
 | apps | **[theos-reader](apps/theos-reader/README.md)** | Fast memory-mapped reading app for Theos Study Bible | Sustained 120 fps scroll, mmap startup time | ✅ shipped |
 | apps | **[sewing-pattern](apps/sewing-pattern/README.md)** | Cloth simulation and pattern layout tool | Simulation step rate and frame time | ✅ shipped |
+| apps | **[cstudio](apps/cstudio/README.md)** | Native SDL3 development studio (IDE): explorer, tabbed highlighted editor, outline, find/replace, pty terminal, build/test runner, compiler diagnostics, LLDB debugger, LSP client/server, themes | Startup, outline, highlight and LSP round-trip latency; search vs ripgrep | ✅ shipped |
 | games | **[doom-cplus](games/doom-cplus/README.md)** | Real DOOM Episode 1 shareware in Modern C+ (ported from R44VC0RP/bloom), SDL3 desktop + browser WASM (Play at `web/index.html?app=doom`) | Engine tics per second, binary size, RSS | ✅ shipped |
 | games | **[last-drop](games/last-drop/README.md)** | Port of rohit's Last Drop: slingshot, heartbeat ring, blood flood, 3 bosses | Frame rate / frame time at target resolution | ✅ shipped |
 | apps | **[tic-tac-toe](apps/tic-tac-toe/README.md)** | Terminal tic-tac-toe against a deterministic opponent (native + WASM) | Move selection correctness | ✅ shipped |
@@ -247,6 +248,15 @@ One horizontal reel per group — each cell links to the project README. The row
 <td align="center" valign="top"><a href="apps/theos-reader/README.md"><img src="docs/screenshots/theos-reader/theos-reader-search.png" width="420" alt="search highlight for “fuzzy”"></a><br><b>theos-reader</b><br><sub>search highlight for “fuzzy”</sub></td>
 <td align="center" valign="top"><a href="apps/sewing-pattern/README.md"><img src="docs/screenshots/sewing-pattern/sewing-pattern.png" width="420" alt="sewing-pattern cloth simulation preview at rest"></a><br><b>sewing-pattern</b><br><sub>cloth constraint solver and pattern layout tool</sub></td>
 <td align="center" valign="top"><a href="apps/sewing-pattern/README.md"><img src="docs/screenshots/sewing-pattern/sewing-pattern-gust.png" width="420" alt="the cloth after a gust (G)"></a><br><b>sewing-pattern</b><br><sub>the cloth after a gust (G)</sub></td>
+</tr>
+</table>
+
+**apps (IDE)**
+
+<table>
+<tr>
+<td align="center" valign="top"><a href="apps/cstudio/README.md"><img src="docs/screenshots/cstudio/editor.png" width="420" alt="cstudio native C+ IDE editing the hello-cplus sample project with syntax highlighting, outline and problems panels"></a><br><b>cstudio</b><br><sub>full development studio (IDE) in C+ on SDL3</sub></td>
+<td align="center" valign="top"><a href="apps/cstudio/README.md"><img src="docs/screenshots/cstudio/debugger.png" width="420" alt="cstudio debug panel stopped at main.cp:13 in main with locals shown"></a><br><b>cstudio</b><br><sub>LLDB debugger + compiler diagnostics + build/test</sub></td>
 </tr>
 </table>
 
