@@ -1,0 +1,736 @@
+/* pager.hp — 4096-byte page cache, rollback journal, crash recovery and
+ * advisory file locking for csqlite.
+ *
+ * File layout: page 0 is the database header, pages 1.. are B-tree pages.
+ * Every page is 4096 bytes.  A transaction saves the pre-image of each page it
+ * modifies; commit writes those pre-images to `<db>-journal`, fsyncs, then
+ * writes the database pages and fsyncs again before deleting the journal.  A
+ * crash at any point leaves either the old or the new database: recovery at
+ * open time sees a complete journal (trailer present) and restores it, or an
+ * incomplete one (database untouched) and removes it.
+ */
+#ifndef CSQLITE_PAGER_HP
+#define CSQLITE_PAGER_HP
+
+#include "util.hp"
+
+#define PT_FREE 0
+#define PT_TABLE_LEAF 2
+#define PT_TABLE_INTERIOR 3
+#define PT_INDEX_LEAF 4
+#define PT_INDEX_INTERIOR 5
+
+#define HDR_MAGIC "CSQLITE1"
+#define HDR_MAGIC_LEN 8
+#define HDR_OFF_PAGE_SIZE 8
+#define HDR_OFF_PAGE_COUNT 12
+#define HDR_OFF_CATALOG_ROOT 16
+#define HDR_OFF_CHANGE_COUNTER 20
+#define HDR_OFF_FLAGS 24
+#define HDR_OFF_CHECKSUM 28
+
+#define JOURNAL_MAGIC "CSQLJRN1"
+#define JOURNAL_TRAILER "CSQLEND1"
+#define JOURNAL_HDR_LEN 32
+
+typedef struct Page {
+    uint8_t data[CSQL_PAGE_SIZE];
+    int dirty;
+    uint8_t *orig;
+} Page;
+
+typedef struct Pager {
+    int fd;
+    int readonly;
+    char *path;
+    char *journal_path;
+    Page **pages;
+    uint32_t max_pages;
+    uint32_t npages;
+    int in_txn;
+    int txn_write;
+    uint32_t txn_base_npages;
+    uint32_t *dirty_list;
+    int ndirty;
+    int dirty_cap;
+    uint32_t change_counter;
+    uint32_t catalog_root;
+    int sync_mode;
+    int busy_timeout_ms;
+    int lock_mode;
+    char errmsg[256];
+} Pager;
+
+static void pager_set_err(Pager *p, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(p->errmsg, sizeof(p->errmsg), fmt, ap);
+    va_end(ap);
+}
+
+static int fd_write_all(int fd, const void *buf, size_t n) {
+    const char *b = (const char *)buf;
+    size_t done = 0;
+    while (done < n) {
+        ssize_t w = write(fd, b + done, n - done);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (w == 0) return -1;
+        done += (size_t)w;
+    }
+    return 0;
+}
+
+static int fd_pwrite_all(int fd, const void *buf, size_t n, off_t off) {
+    const char *b = (const char *)buf;
+    size_t done = 0;
+    while (done < n) {
+        ssize_t w = pwrite(fd, b + done, n - done, off + (off_t)done);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (w == 0) return -1;
+        done += (size_t)w;
+    }
+    return 0;
+}
+
+static int fd_pread_all(int fd, void *buf, size_t n, off_t off) {
+    char *b = (char *)buf;
+    size_t done = 0;
+    while (done < n) {
+        ssize_t r = pread(fd, b + done, n - done, off + (off_t)done);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (r == 0) return -1;
+        done += (size_t)r;
+    }
+    return 0;
+}
+
+static uint32_t header_checksum(const uint8_t *hdr) {
+    uint32_t h = 2166136261u;
+    for (int i = 0; i < 28; i++) {
+        h ^= (uint32_t)hdr[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static void header_finalize(uint8_t *hdr, uint32_t page_count, uint32_t catalog_root, uint32_t change_counter) {
+    memcpy(hdr, HDR_MAGIC, HDR_MAGIC_LEN);
+    put_be32(hdr + HDR_OFF_PAGE_SIZE, CSQL_PAGE_SIZE);
+    put_be32(hdr + HDR_OFF_PAGE_COUNT, page_count);
+    put_be32(hdr + HDR_OFF_CATALOG_ROOT, catalog_root);
+    put_be32(hdr + HDR_OFF_CHANGE_COUNTER, change_counter);
+    put_be32(hdr + HDR_OFF_FLAGS, 0);
+    put_be32(hdr + HDR_OFF_CHECKSUM, header_checksum(hdr));
+}
+
+static int pager_validate_header(const uint8_t *hdr, char *err, int errlen) {
+    if (memcmp(hdr, HDR_MAGIC, HDR_MAGIC_LEN) != 0) {
+        snprintf(err, (size_t)errlen, "file is not a csqlite database (bad header magic)");
+        return -1;
+    }
+    uint32_t ps = get_be32(hdr + HDR_OFF_PAGE_SIZE);
+    if (ps != CSQL_PAGE_SIZE) {
+        snprintf(err, (size_t)errlen, "unsupported page size %u (expected %d)", ps, CSQL_PAGE_SIZE);
+        return -1;
+    }
+    uint32_t stored = get_be32(hdr + HDR_OFF_CHECKSUM);
+    uint32_t calc = header_checksum(hdr);
+    if (stored != calc) {
+        snprintf(err, (size_t)errlen, "database header checksum mismatch");
+        return -1;
+    }
+    return 0;
+}
+
+static void pager_cleanup_quiet(Pager *p) {
+    if (p->pages != (Page **)0) {
+        for (uint32_t i = 0; i < p->max_pages; i++) {
+            if (p->pages[i] != (Page *)0) {
+                if (p->pages[i]->orig != (uint8_t *)0) free(p->pages[i]->orig);
+                free(p->pages[i]);
+                p->pages[i] = (Page *)0;
+            }
+        }
+        free(p->pages);
+        p->pages = (Page **)0;
+    }
+    if (p->dirty_list != (uint32_t *)0) {
+        free(p->dirty_list);
+        p->dirty_list = (uint32_t *)0;
+    }
+    if (p->path != (char *)0) {
+        free(p->path);
+        p->path = (char *)0;
+    }
+    if (p->journal_path != (char *)0) {
+        free(p->journal_path);
+        p->journal_path = (char *)0;
+    }
+    if (p->fd >= 0) {
+        close(p->fd);
+        p->fd = -1;
+    }
+}
+
+static Page *pager_load_page(Pager *p, uint32_t no) {
+    if (no >= p->npages) {
+        pager_set_err(p, "page %u out of range (page_count %u)", no, p->npages);
+        return (Page *)0;
+    }
+    if (p->pages[no] != (Page *)0) return p->pages[no];
+    Page *pg = (Page *)calloc(1, sizeof(Page));
+    if (pg == (Page *)0) {
+        pager_set_err(p, "out of memory");
+        return (Page *)0;
+    }
+    if (fd_pread_all(p->fd, pg->data, CSQL_PAGE_SIZE, (off_t)no * (off_t)CSQL_PAGE_SIZE) != 0) {
+        free(pg);
+        {
+            const char *msg = errno_text(errno);
+            pager_set_err(p, "I/O error reading page %u: %s", no, msg);
+        }
+        return (Page *)0;
+    }
+    pg->dirty = 0;
+    pg->orig = (uint8_t *)0;
+    p->pages[no] = pg;
+    return pg;
+}
+
+static uint8_t *pager_get(Pager *p, uint32_t no) {
+    Page *pg = pager_load_page(p, no);
+    if (pg == (Page *)0) return (uint8_t *)0;
+    return pg->data;
+}
+
+static int pager_dirty_track(Pager *p, uint32_t no) {
+    if (p->ndirty == p->dirty_cap) {
+        int ncap = p->dirty_cap == 0 ? 64 : p->dirty_cap * 2;
+        uint32_t *nd = (uint32_t *)realloc(p->dirty_list, (size_t)ncap * sizeof(uint32_t));
+        if (nd != (uint32_t *)0) {
+            p->dirty_list = nd;
+            p->dirty_cap = ncap;
+        } else {
+            pager_set_err(p, "out of memory");
+            return -1;
+        }
+    }
+    p->dirty_list[p->ndirty] = no;
+    p->ndirty++;
+    return 0;
+}
+
+static uint8_t *pager_write(Pager *p, uint32_t no) {
+    if (p->readonly) {
+        pager_set_err(p, "attempt to write a readonly database");
+        return (uint8_t *)0;
+    }
+    if (!p->in_txn) {
+        pager_set_err(p, "internal error: write outside a transaction");
+        return (uint8_t *)0;
+    }
+    Page *pg = pager_load_page(p, no);
+    if (pg == (Page *)0) return (uint8_t *)0;
+    if (!pg->dirty) {
+        if (no < p->txn_base_npages) {
+            pg->orig = (uint8_t *)malloc(CSQL_PAGE_SIZE);
+            if (pg->orig == (uint8_t *)0) {
+                pager_set_err(p, "out of memory");
+                return (uint8_t *)0;
+            }
+            memcpy(pg->orig, pg->data, CSQL_PAGE_SIZE);
+        }
+        pg->dirty = 1;
+        if (pager_dirty_track(p, no) != 0) return (uint8_t *)0;
+    }
+    p->txn_write = 1;
+    return pg->data;
+}
+
+static uint32_t pager_alloc(Pager *p) {
+    if (p->readonly) {
+        pager_set_err(p, "attempt to write a readonly database");
+        return 0;
+    }
+    if (!p->in_txn) {
+        pager_set_err(p, "internal error: alloc outside a transaction");
+        return 0;
+    }
+    if (p->npages >= p->max_pages) {
+        pager_set_err(p, "database is full (%u pages)", p->max_pages);
+        return 0;
+    }
+    Page *pg = (Page *)calloc(1, sizeof(Page));
+    if (pg == (Page *)0) {
+        pager_set_err(p, "out of memory");
+        return 0;
+    }
+    pg->dirty = 1;
+    pg->orig = (uint8_t *)0;
+    uint32_t no = p->npages;
+    p->pages[no] = pg;
+    p->npages++;
+    if (pager_dirty_track(p, no) != 0) {
+        p->pages[no] = (Page *)0;
+        p->npages--;
+        free(pg);
+        return 0;
+    }
+    p->txn_write = 1;
+    return no + 1u; /* page numbers are stored 1-based in return value to allow 0 = error */
+}
+
+static uint32_t pager_alloc_page(Pager *p) {
+    uint32_t r = pager_alloc(p);
+    if (r == 0) return 0;
+    return r - 1u;
+}
+
+static void pager_set_catalog_root(Pager *p, uint32_t root) {
+    p->catalog_root = root;
+}
+
+static int pager_begin(Pager *p) {
+    if (p->in_txn) return 0;
+    p->in_txn = 1;
+    p->txn_write = 0;
+    p->txn_base_npages = p->npages;
+    p->ndirty = 0;
+    return 0;
+}
+
+static int pager_lock(Pager *p, int mode, int timeout_ms) {
+    /* mode 1 = shared, 2 = exclusive */
+    if (p->lock_mode == mode) return 0;
+    if (p->lock_mode == 1 && mode == 2) {
+        struct flock fl;
+        memset(&fl, 0, sizeof(fl));
+        fl.l_type = F_UNLCK;
+        fl.l_whence = SEEK_SET;
+        fl.l_start = 0;
+        fl.l_len = 0;
+        fcntl(p->fd, F_SETLK, &fl);
+        p->lock_mode = 0;
+    }
+    int waited = 0;
+    for (;;) {
+        struct flock fl;
+        memset(&fl, 0, sizeof(fl));
+        fl.l_type = mode == 2 ? F_WRLCK : F_RDLCK;
+        fl.l_whence = SEEK_SET;
+        fl.l_start = 0;
+        fl.l_len = 0;
+        if (fcntl(p->fd, F_SETLK, &fl) == 0) {
+            p->lock_mode = mode;
+            return 0;
+        }
+        if (errno != EACCES && errno != EAGAIN) {
+            {
+                const char *msg = errno_text(errno);
+                pager_set_err(p, "fcntl lock failed: %s", msg);
+            }
+            return -1;
+        }
+        if (waited >= timeout_ms) {
+            pager_set_err(p, "database is locked");
+            return -1;
+        }
+        usleep(2000);
+        waited += 2;
+    }
+}
+
+static void pager_unlock(Pager *p) {
+    if (p->lock_mode == 0) return;
+    struct flock fl;
+    memset(&fl, 0, sizeof(fl));
+    fl.l_type = F_UNLCK;
+    fl.l_whence = SEEK_SET;
+    fl.l_start = 0;
+    fl.l_len = 0;
+    fcntl(p->fd, F_SETLK, &fl);
+    p->lock_mode = 0;
+}
+
+static int pager_commit(Pager *p) {
+    if (!p->in_txn) return 0;
+    if (!p->txn_write) {
+        p->in_txn = 0;
+        p->ndirty = 0;
+        return 0;
+    }
+    uint8_t *hdr = pager_write(p, 0);
+    if (hdr == (uint8_t *)0) return -1;
+    uint32_t new_cc = p->change_counter + 1u;
+    header_finalize(hdr, p->npages, p->catalog_root, new_cc);
+
+    int jsave = 0;
+    for (int i = 0; i < p->ndirty; i++) {
+        Page *pg = p->pages[p->dirty_list[i]];
+        if (pg != (Page *)0 && pg->orig != (uint8_t *)0) jsave++;
+    }
+
+    int jfd = open(p->journal_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (jfd < 0) {
+        {
+            const char *msg = errno_text(errno);
+            pager_set_err(p, "cannot create journal file: %s", msg);
+        }
+        return -1;
+    }
+    uint8_t jh[JOURNAL_HDR_LEN];
+    memset(jh, 0, sizeof(jh));
+    memcpy(jh, JOURNAL_MAGIC, HDR_MAGIC_LEN);
+    put_be32(jh + 8, (uint32_t)jsave);
+    put_be32(jh + 12, CSQL_PAGE_SIZE);
+    put_be32(jh + 16, p->txn_base_npages);
+    put_be32(jh + 20, p->change_counter);
+    int ok = fd_write_all(jfd, jh, JOURNAL_HDR_LEN);
+    for (int i = 0; i < p->ndirty && ok == 0; i++) {
+        Page *pg = p->pages[p->dirty_list[i]];
+        if (pg == (Page *)0 || pg->orig == (uint8_t *)0) continue;
+        uint8_t no4[4];
+        put_be32(no4, p->dirty_list[i]);
+        if (fd_write_all(jfd, no4, 4) != 0) ok = -1;
+        if (ok == 0 && fd_write_all(jfd, pg->orig, CSQL_PAGE_SIZE) != 0) ok = -1;
+    }
+    if (ok == 0 && fd_write_all(jfd, JOURNAL_TRAILER, 8) != 0) ok = -1;
+    if (ok == 0 && p->sync_mode) {
+        if (fsync(jfd) != 0) ok = -1;
+    }
+    close(jfd);
+    if (ok != 0) {
+        {
+            const char *msg = errno_text(errno);
+            pager_set_err(p, "failed writing journal: %s", msg);
+        }
+        return -1;
+    }
+    /* Test seam for crash-safety suites: stop right after the journal is
+     * durable, before any database page is touched. */
+    CPLUS_NULLABLE const char *crash_j = getenv("CSQLITE_CRASH_AFTER_JOURNAL");
+    if (crash_j != (const char *)0 && crash_j[0] == '1') _exit(77);
+    for (int i = 0; i < p->ndirty && ok == 0; i++) {
+        Page *pg = p->pages[p->dirty_list[i]];
+        if (pg == (Page *)0) continue;
+        if (fd_pwrite_all(p->fd, pg->data, CSQL_PAGE_SIZE, (off_t)p->dirty_list[i] * (off_t)CSQL_PAGE_SIZE) != 0)
+            ok = -1;
+        /* Test seam: stop after the first database page was written. */
+        CPLUS_NULLABLE const char *crash_m = getenv("CSQLITE_CRASH_MID_WRITE");
+        if (crash_m != (const char *)0 && crash_m[0] == '1' && i == 0) _exit(78);
+    }
+    if (ok == 0 && ftruncate(p->fd, (off_t)p->npages * (off_t)CSQL_PAGE_SIZE) != 0) ok = -1;
+    if (ok == 0 && p->sync_mode) {
+        if (fsync(p->fd) != 0) ok = -1;
+    }
+    if (ok != 0) {
+        {
+            const char *msg = errno_text(errno);
+            pager_set_err(p, "failed writing database pages: %s", msg);
+        }
+        return -1;
+    }
+    unlink(p->journal_path);
+    for (int i = 0; i < p->ndirty; i++) {
+        Page *pg = p->pages[p->dirty_list[i]];
+        if (pg == (Page *)0) continue;
+        if (pg->orig != (uint8_t *)0) {
+            free(pg->orig);
+            pg->orig = (uint8_t *)0;
+        }
+        pg->dirty = 0;
+    }
+    p->ndirty = 0;
+    p->change_counter = new_cc;
+    p->txn_write = 0;
+    p->txn_base_npages = p->npages;
+    p->in_txn = 0;
+    return 0;
+}
+
+static int pager_rollback(Pager *p) {
+    if (!p->in_txn) return 0;
+    for (int i = 0; i < p->ndirty; i++) {
+        uint32_t no = p->dirty_list[i];
+        Page *pg = p->pages[no];
+        if (pg == (Page *)0) continue;
+        if (pg->orig != (uint8_t *)0) {
+            memcpy(pg->data, pg->orig, CSQL_PAGE_SIZE);
+            free(pg->orig);
+            pg->orig = (uint8_t *)0;
+            pg->dirty = 0;
+        } else {
+            free(pg);
+            p->pages[no] = (Page *)0;
+        }
+    }
+    for (uint32_t no = p->txn_base_npages; no < p->npages; no++) {
+        if (p->pages[no] != (Page *)0) {
+            if (p->pages[no]->orig != (uint8_t *)0) free(p->pages[no]->orig);
+            free(p->pages[no]);
+            p->pages[no] = (Page *)0;
+        }
+    }
+    p->npages = p->txn_base_npages;
+    p->ndirty = 0;
+    p->txn_write = 0;
+    p->in_txn = 0;
+    return 0;
+}
+
+/* Restore a complete rollback journal left by a crashed writer. */
+static int pager_recover_journal(Pager *p) {
+    if (access(p->journal_path, F_OK) != 0) return 0;
+    if (p->readonly) {
+        pager_set_err(p, "readonly open of a database with a hot journal");
+        return -1;
+    }
+    int jfd = open(p->journal_path, O_RDONLY);
+    if (jfd < 0) return 0;
+    struct stat st;
+    if (fstat(jfd, &st) != 0) {
+        close(jfd);
+        return 0;
+    }
+    uint8_t jh[JOURNAL_HDR_LEN];
+    if (st.st_size < JOURNAL_HDR_LEN || fd_pread_all(jfd, jh, JOURNAL_HDR_LEN, 0) != 0 ||
+        memcmp(jh, JOURNAL_MAGIC, HDR_MAGIC_LEN) != 0) {
+        close(jfd);
+        unlink(p->journal_path);
+        return 0;
+    }
+    uint32_t count = get_be32(jh + 8);
+    uint32_t page_size = get_be32(jh + 12);
+    uint32_t orig_npages = get_be32(jh + 16);
+    off_t expected = (off_t)JOURNAL_HDR_LEN + (off_t)count * (off_t)(4 + CSQL_PAGE_SIZE) + 8;
+    if (page_size != CSQL_PAGE_SIZE || expected != (off_t)st.st_size || count == 0 || count > CSQL_MAX_PAGES * 8u) {
+        close(jfd);
+        unlink(p->journal_path);
+        return 0;
+    }
+    char trailer[8];
+    if (fd_pread_all(jfd, trailer, 8, expected - 8) != 0 || memcmp(trailer, JOURNAL_TRAILER, 8) != 0) {
+        close(jfd);
+        unlink(p->journal_path);
+        return 0;
+    }
+    uint8_t *buf = (uint8_t *)malloc(CSQL_PAGE_SIZE);
+    if (buf == (uint8_t *)0) {
+        close(jfd);
+        pager_set_err(p, "out of memory");
+        return -1;
+    }
+    int ok = 0;
+    off_t off = JOURNAL_HDR_LEN;
+    for (uint32_t i = 0; i < count; i++) {
+        uint8_t no4[4];
+        if (fd_pread_all(jfd, no4, 4, off) != 0) {
+            ok = -1;
+            break;
+        }
+        uint32_t pgno = get_be32(no4);
+        off += 4;
+        if (fd_pread_all(jfd, buf, CSQL_PAGE_SIZE, off) != 0) {
+            ok = -1;
+            break;
+        }
+        off += CSQL_PAGE_SIZE;
+        if (fd_pwrite_all(p->fd, buf, CSQL_PAGE_SIZE, (off_t)pgno * (off_t)CSQL_PAGE_SIZE) != 0) {
+            ok = -1;
+            break;
+        }
+    }
+    free(buf);
+    close(jfd);
+    if (ok != 0) {
+        {
+            const char *msg = errno_text(errno);
+            pager_set_err(p, "journal recovery failed: %s", msg);
+        }
+        return -1;
+    }
+    if (ftruncate(p->fd, (off_t)orig_npages * (off_t)CSQL_PAGE_SIZE) != 0 && orig_npages > 0) {
+        {
+            const char *msg = errno_text(errno);
+            pager_set_err(p, "journal recovery truncate failed: %s", msg);
+        }
+        return -1;
+    }
+    if (p->sync_mode) fsync(p->fd);
+    unlink(p->journal_path);
+    return 0;
+}
+
+static int pager_init_new_file(Pager *p) {
+    Page *hdr = (Page *)calloc(1, sizeof(Page));
+    Page *cat = (Page *)calloc(1, sizeof(Page));
+    if (hdr == (Page *)0 || cat == (Page *)0) {
+        if (hdr != (Page *)0) free(hdr);
+        if (cat != (Page *)0) free(cat);
+        pager_set_err(p, "out of memory");
+        return -1;
+    }
+    header_finalize(hdr->data, 2, 1, 1);
+    /* empty table-leaf catalog page */
+    cat->data[0] = PT_TABLE_LEAF;
+    put_be16(cat->data + 2, 0);
+    put_be32(cat->data + 4, 0);
+    put_be16(cat->data + 8, CSQL_PAGE_SIZE);
+    if (fd_pwrite_all(p->fd, hdr->data, CSQL_PAGE_SIZE, 0) != 0 ||
+        fd_pwrite_all(p->fd, cat->data, CSQL_PAGE_SIZE, CSQL_PAGE_SIZE) != 0) {
+        free(hdr);
+        free(cat);
+        {
+            const char *msg = errno_text(errno);
+            pager_set_err(p, "failed writing new database header: %s", msg);
+        }
+        return -1;
+    }
+    if (p->sync_mode) fsync(p->fd);
+    p->pages[0] = hdr;
+    p->pages[1] = cat;
+    p->npages = 2;
+    p->change_counter = 1;
+    p->catalog_root = 1;
+    p->lock_mode = 2;
+    return 0;
+}
+
+static int pager_open(Pager *p, const char *path, int readonly, int sync_mode) {
+    memset(p, 0, sizeof(Pager));
+    p->fd = -1;
+    p->readonly = readonly ? 1 : 0;
+    p->sync_mode = sync_mode ? 1 : 0;
+    p->busy_timeout_ms = 5000;
+    p->max_pages = CSQL_MAX_PAGES;
+    p->path = xstrdup(path);
+    if (p->path == (char *)0) return -1;
+    size_t plen = strlen(path);
+    p->journal_path = (char *)malloc(plen + 16u);
+    if (p->journal_path == (char *)0) {
+        pager_cleanup_quiet(p);
+        return -1;
+    }
+    snprintf(p->journal_path, plen + 16u, "%s-journal", path);
+    p->pages = (Page **)calloc((size_t)p->max_pages, sizeof(Page *));
+    if (p->pages == (Page **)0) {
+        pager_cleanup_quiet(p);
+        return -1;
+    }
+    int flags = readonly ? O_RDONLY : (O_RDWR | O_CREAT);
+    p->fd = open(path, flags, 0644);
+    if (p->fd < 0) {
+        {
+            const char *msg = errno_text(errno);
+            pager_set_err(p, "cannot open database: %s", msg);
+        }
+        pager_cleanup_quiet(p);
+        return -1;
+    }
+    if (!readonly) {
+        if (pager_lock(p, 2, p->busy_timeout_ms) != 0) {
+            pager_cleanup_quiet(p);
+            return -1;
+        }
+        if (pager_recover_journal(p) != 0) {
+            pager_cleanup_quiet(p);
+            return -1;
+        }
+        pager_unlock(p);
+    } else if (access(p->journal_path, F_OK) == 0) {
+        pager_set_err(p, "database has a hot journal; open read-write to recover");
+        pager_cleanup_quiet(p);
+        return -1;
+    }
+    struct stat st;
+    if (fstat(p->fd, &st) != 0) {
+        {
+            const char *msg = errno_text(errno);
+            pager_set_err(p, "cannot stat database: %s", msg);
+        }
+        pager_cleanup_quiet(p);
+        return -1;
+    }
+    if (st.st_size == 0) {
+        if (readonly) {
+            pager_set_err(p, "database file is empty");
+            pager_cleanup_quiet(p);
+            return -1;
+        }
+        if (pager_lock(p, 2, p->busy_timeout_ms) != 0) {
+            pager_cleanup_quiet(p);
+            return -1;
+        }
+        if (pager_init_new_file(p) != 0) {
+            pager_cleanup_quiet(p);
+            return -1;
+        }
+        pager_unlock(p);
+        return 0;
+    }
+    if ((st.st_size % CSQL_PAGE_SIZE) != 0 || st.st_size < CSQL_PAGE_SIZE) {
+        pager_set_err(p, "database file size %lld is not a multiple of %d", (long long)st.st_size, CSQL_PAGE_SIZE);
+        pager_cleanup_quiet(p);
+        return -1;
+    }
+    p->npages = (uint32_t)(st.st_size / CSQL_PAGE_SIZE);
+    Page *hdr = pager_load_page(p, 0);
+    if (hdr == (Page *)0) {
+        pager_cleanup_quiet(p);
+        return -1;
+    }
+    if (pager_validate_header(hdr->data, p->errmsg, (int)sizeof(p->errmsg)) != 0) {
+        pager_cleanup_quiet(p);
+        return -1;
+    }
+    p->change_counter = get_be32(hdr->data + HDR_OFF_CHANGE_COUNTER);
+    p->catalog_root = get_be32(hdr->data + HDR_OFF_CATALOG_ROOT);
+    uint32_t hdr_pages = get_be32(hdr->data + HDR_OFF_PAGE_COUNT);
+    if (hdr_pages > p->npages) {
+        pager_set_err(p, "database file is truncated (%u pages, header says %u)", p->npages, hdr_pages);
+        pager_cleanup_quiet(p);
+        return -1;
+    }
+    return 0;
+}
+
+static void pager_close(Pager *p) {
+    if (p->in_txn) pager_rollback(p);
+    pager_cleanup_quiet(p);
+}
+
+/* Drop the cache when another process committed since our last look.  Returns
+ * 1 when the cache was refreshed, 0 when it was already current, -1 on error. */
+static int pager_refresh(Pager *p) {
+    if (p->in_txn && (p->txn_write || p->ndirty > 0)) return 0;
+    uint8_t hdr[64];
+    if (fd_pread_all(p->fd, hdr, 64, 0) != 0) return 0;
+    uint32_t disk_cc = get_be32(hdr + HDR_OFF_CHANGE_COUNTER);
+    struct stat st;
+    if (fstat(p->fd, &st) != 0) return 0;
+    uint32_t disk_pages = (uint32_t)(st.st_size / CSQL_PAGE_SIZE);
+    if (disk_cc == p->change_counter && disk_pages == p->npages) return 0;
+    for (uint32_t i = 0; i < p->npages; i++) {
+        if (p->pages[i] != (Page *)0) {
+            if (p->pages[i]->orig != (uint8_t *)0) free(p->pages[i]->orig);
+            free(p->pages[i]);
+            p->pages[i] = (Page *)0;
+        }
+    }
+    p->npages = disk_pages;
+    p->change_counter = disk_cc;
+    p->catalog_root = get_be32(hdr + HDR_OFF_CATALOG_ROOT);
+    if (pager_load_page(p, 0) == (Page *)0) return -1;
+    return 1;
+}
+
+#endif /* CSQLITE_PAGER_HP */

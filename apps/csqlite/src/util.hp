@@ -1,0 +1,660 @@
+/* util.hp — shared helpers for csqlite: byte buffers, an arena for parse
+ * trees (C+ stdlib datastack), varints, and the dynamic value type. */
+#ifndef CSQLITE_UTIL_HP
+#define CSQLITE_UTIL_HP
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+#include <stdarg.h>
+#include <ctype.h>
+#include <errno.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <strings.h>
+#include <time.h>
+#include "csqlite.h"
+#include "cplus/cplus.h"
+#include "stdlib/arena.hp"
+
+#define CSQL_PAGE_SIZE 4096
+#define CSQL_VERSION_STRING "0.1.0"
+#define CSQL_MAX_PAGES 131072u
+#define CSQL_MAX_CELL 1800
+#define CSQL_MAX_KEY 1024
+#define CSQL_MAX_COLS 64
+#define CSQL_MAX_TABLES 64
+#define CSQL_MAX_INDEXES 128
+#define CSQL_MAX_JOIN 8
+
+/* ------------------------------------------------------------------ */
+/* Growable byte buffer (class + drop, C+ RAII)                        */
+/* ------------------------------------------------------------------ */
+
+class Buf {
+    char *data;
+    size_t len;
+    size_t cap;
+
+    Buf() {
+        this->data = (char *)0;
+        this->len = 0;
+        this->cap = 0;
+    }
+
+    void drop(void) {
+        free(this->data);
+        this->data = (char *)0;
+        this->len = 0;
+        this->cap = 0;
+    }
+
+    void reset(void) {
+        this->len = 0;
+        if (this->data != (char *)0) this->data[0] = 0;
+    }
+
+    void reserve(size_t extra) {
+        if (this->len + extra + 1u > this->cap) {
+            size_t ncap = this->cap == 0u ? 256u : this->cap;
+            while (ncap < this->len + extra + 1u) ncap *= 2u;
+            char *nd = (char *)realloc(this->data, ncap);
+            if (nd != 0) {
+                this->data = nd;
+                this->cap = ncap;
+            } else {
+                abort();
+            }
+        }
+        if (this->data != (char *)0) this->data[this->len] = 0;
+    }
+
+    void append_n(const char *p, size_t n) {
+        this->reserve(n);
+        if (n > 0u) memcpy(this->data + this->len, p, n);
+        this->len += n;
+        this->data[this->len] = 0;
+    }
+
+    void append(const char *s) {
+        if (s != (const char *)0) this->append_n(s, strlen(s));
+    }
+
+    void append_ch(char c) {
+        this->append_n(&c, 1u);
+    }
+
+    void append_i64(int64_t v) {
+        char tmp[32];
+        snprintf(tmp, sizeof(tmp), "%lld", (long long)v);
+        this->append(tmp);
+    }
+
+    void append_u32(uint32_t v) {
+        uint8_t b[4];
+        b[0] = (uint8_t)(v & 0xFFu);
+        b[1] = (uint8_t)((v >> 8) & 0xFFu);
+        b[2] = (uint8_t)((v >> 16) & 0xFFu);
+        b[3] = (uint8_t)((v >> 24) & 0xFFu);
+        this->append_n((const char *)b, 4u);
+    }
+
+    void printf(const char *fmt, ...) {
+        char tmp[2048];
+        va_list ap;
+        va_start(ap, fmt);
+        int n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
+        va_end(ap);
+        if (n < 0) return;
+        size_t len = (size_t)n < sizeof(tmp) ? (size_t)n : sizeof(tmp) - 1u;
+        this->append_n(tmp, len);
+    }
+
+    const char *cstr(void) {
+        return this->data == (char *)0 ? "" : this->data;
+    }
+
+    char *take(void) {
+        char *p = this->data;
+        this->data = (char *)0;
+        this->len = 0;
+        this->cap = 0;
+        return p;
+    }
+
+    size_t size(void) {
+        return this->len;
+    }
+};
+
+/* ------------------------------------------------------------------ */
+/* AstArena: bump allocator over the C+ stdlib VM datastack            */
+/* ------------------------------------------------------------------ */
+
+typedef struct AstArenaBlock {
+    struct AstArenaBlock *next;
+    size_t used;
+    size_t cap;
+    unsigned char *data;
+} AstArenaBlock;
+
+typedef struct AstArena {
+    AstArenaBlock *head;
+    size_t block_size;
+} AstArena;
+
+static void ast_arena_init(AstArena *a) {
+    a->head = (AstArenaBlock *)0;
+    a->block_size = 65536u;
+}
+
+static void ast_arena_drop(AstArena *a) {
+    AstArenaBlock *b = a->head;
+    while (b != (AstArenaBlock *)0) {
+        AstArenaBlock *nx = b->next;
+        free(b->data);
+        free(b);
+        b = nx;
+    }
+    a->head = (AstArenaBlock *)0;
+}
+
+static void *ast_arena_alloc(AstArena *a, size_t n) {
+    if (n == 0u) n = 1u;
+    n = (n + 15u) & ~(size_t)15u;
+    if (a->head == (AstArenaBlock *)0 || a->head->used + n > a->head->cap) {
+        size_t cap = a->block_size;
+        if (n + 64u > cap) cap = n + 64u;
+        AstArenaBlock *b = (AstArenaBlock *)malloc(sizeof(AstArenaBlock));
+        if (b == (AstArenaBlock *)0) abort();
+        b->data = (unsigned char *)malloc(cap);
+        if (b->data == (unsigned char *)0) abort();
+        b->used = 0;
+        b->cap = cap;
+        b->next = a->head;
+        a->head = b;
+    }
+    void *p = a->head->data + a->head->used;
+    a->head->used += n;
+    return p;
+}
+
+static char *ast_arena_dup(AstArena *a, const char *s, size_t n) {
+    char *r = (char *)ast_arena_alloc(a, n + 1u);
+    if (r == (char *)0) return (char *)0;
+    if (s != (const char *)0 && n > 0u) memcpy(r, s, n);
+    r[n] = 0;
+    return r;
+}
+
+static char *ast_arena_dup_str(AstArena *a, const char *s) {
+    if (s == (const char *)0) return (char *)0;
+    return ast_arena_dup(a, s, strlen(s));
+}
+
+/* ------------------------------------------------------------------ */
+/* Big-endian / little-endian integer helpers                          */
+/* ------------------------------------------------------------------ */
+
+static void put_be16(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v >> 8);
+    p[1] = (uint8_t)(v & 0xFFu);
+}
+
+static uint16_t get_be16(const uint8_t *p) {
+    return (uint16_t)(((uint16_t)p[0] << 8) | (uint16_t)p[1]);
+}
+
+static void put_be32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v >> 24);
+    p[1] = (uint8_t)((v >> 16) & 0xFFu);
+    p[2] = (uint8_t)((v >> 8) & 0xFFu);
+    p[3] = (uint8_t)(v & 0xFFu);
+}
+
+static uint32_t get_be32(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static void put_be64(uint8_t *p, uint64_t v) {
+    p[0] = (uint8_t)(v >> 56);
+    p[1] = (uint8_t)((v >> 48) & 0xFFu);
+    p[2] = (uint8_t)((v >> 40) & 0xFFu);
+    p[3] = (uint8_t)((v >> 32) & 0xFFu);
+    p[4] = (uint8_t)((v >> 24) & 0xFFu);
+    p[5] = (uint8_t)((v >> 16) & 0xFFu);
+    p[6] = (uint8_t)((v >> 8) & 0xFFu);
+    p[7] = (uint8_t)(v & 0xFFu);
+}
+
+static uint64_t get_be64(const uint8_t *p) {
+    uint64_t v = 0;
+    for (int i = 0; i < 8; i++) v = (v << 8) | (uint64_t)p[i];
+    return v;
+}
+
+static int put_varint(uint8_t *buf, uint64_t v) {
+    uint8_t tmp[10];
+    int n = 0;
+    tmp[n] = (uint8_t)(v & 0x7Fu);
+    n++;
+    v >>= 7;
+    while (v > 0) {
+        tmp[n] = (uint8_t)(v & 0x7Fu);
+        n++;
+        v >>= 7;
+    }
+    for (int i = 0; i < n; i++) {
+        uint8_t b = tmp[n - 1 - i];
+        if (i < n - 1) b |= 0x80u;
+        buf[i] = b;
+    }
+    return n;
+}
+
+/* Returns bytes consumed, or -1 when the buffer ends inside a varint. */
+static int get_varint(const uint8_t *buf, int len, uint64_t *out) {
+    uint64_t v = 0;
+    for (int i = 0; i < 9; i++) {
+        if (i >= len) return -1;
+        uint8_t b = buf[i];
+        if (i == 8) {
+            v = (v << 8) | (uint64_t)b;
+            *out = v;
+            return 9;
+        }
+        v = (v << 7) | (uint64_t)(b & 0x7Fu);
+        if ((b & 0x80u) == 0u) {
+            *out = v;
+            return i + 1;
+        }
+    }
+    return -1;
+}
+
+static int varint_len(uint64_t v) {
+    uint8_t tmp[10];
+    return put_varint(tmp, v);
+}
+
+/* ------------------------------------------------------------------ */
+/* Values                                                              */
+/* ------------------------------------------------------------------ */
+
+#define VT_NULL 0
+#define VT_INT 1
+#define VT_REAL 2
+#define VT_TEXT 3
+#define VT_BLOB 4
+
+#define AFF_NONE 0
+#define AFF_INT 1
+#define AFF_REAL 2
+#define AFF_TEXT 3
+#define AFF_NUMERIC 4
+
+typedef struct Val {
+    uint8_t type;
+    int64_t i;
+    double r;
+    char *s;
+    int n;
+} Val;
+
+static void val_init(Val *v) {
+    v->type = VT_NULL;
+    v->i = 0;
+    v->r = 0.0;
+    v->s = (char *)0;
+    v->n = 0;
+}
+
+static void val_free(Val *v) {
+    if (v->s != (char *)0) {
+        free(v->s);
+        v->s = (char *)0;
+    }
+    v->type = VT_NULL;
+    v->i = 0;
+    v->r = 0.0;
+    v->n = 0;
+}
+
+static void val_set_null(Val *v) {
+    val_free(v);
+}
+
+static void val_set_int(Val *v, int64_t x) {
+    val_free(v);
+    v->type = VT_INT;
+    v->i = x;
+}
+
+static void val_set_real(Val *v, double x) {
+    val_free(v);
+    v->type = VT_REAL;
+    v->r = x;
+}
+
+/* Takes ownership of a malloc'd buffer of n bytes (NUL terminated). */
+static void val_take_text(Val *v, char *p, int n) {
+    val_free(v);
+    v->type = VT_TEXT;
+    v->s = p;
+    v->n = n;
+}
+
+static void val_set_text_n(Val *v, const char *s, int n) {
+    char *p = (char *)malloc((size_t)n + 1u);
+    if (p == (char *)0) abort();
+    if (n > 0 && s != (const char *)0) memcpy(p, s, (size_t)n);
+    p[n] = 0;
+    val_take_text(v, p, n);
+}
+
+static void val_set_text(Val *v, const char *s) {
+    if (s == (const char *)0) {
+        val_set_null(v);
+        return;
+    }
+    val_set_text_n(v, s, (int)strlen(s));
+}
+
+static void val_set_blob(Val *v, const void *src, int n) {
+    char *p = (char *)malloc((size_t)n + 1u);
+    if (p == (char *)0) abort();
+    if (n > 0 && src != (const void *)0) memcpy(p, src, (size_t)n);
+    p[n] = 0;
+    val_free(v);
+    v->type = VT_BLOB;
+    v->s = p;
+    v->n = n;
+}
+
+/* Shallow copy of a value that has no owned payload (literal from an arena). */
+static void val_shallow(Val *dst, const Val *src) {
+    dst->type = src->type;
+    dst->i = src->i;
+    dst->r = src->r;
+    dst->s = src->s;
+    dst->n = src->n;
+}
+
+/* Deep copy into dst (dst must not hold a live allocation). */
+static void val_copy_raw(Val *dst, const Val *src) {
+    dst->type = src->type;
+    dst->i = src->i;
+    dst->r = src->r;
+    dst->n = src->n;
+    dst->s = (char *)0;
+    if ((src->type == VT_TEXT || src->type == VT_BLOB) && src->s != (char *)0) {
+        char *p = (char *)malloc((size_t)src->n + 1u);
+        if (p == (char *)0) abort();
+        if (src->n > 0) memcpy(p, src->s, (size_t)src->n);
+        p[src->n] = 0;
+        dst->s = p;
+    }
+}
+
+/* Deep copy into an initialized dst, releasing its previous payload. */
+static void val_copy(Val *dst, const Val *src) {
+    val_free(dst);
+    val_copy_raw(dst, src);
+}
+
+/* Parse a complete NUL-terminated numeric string.  Returns 1 when the whole
+ * trimmed text is a number; *is_int is 1 for integer syntax. */
+static int text_to_number(const char *s, int n, int64_t *out_i, double *out_r, int *is_int) {
+    int a = 0;
+    int b = n;
+    while (a < b && isspace((unsigned char)s[a])) a++;
+    while (b > a && isspace((unsigned char)s[b - 1])) b--;
+    if (a >= b) return 0;
+    int p = a;
+    if (s[p] == '+' || s[p] == '-') p++;
+    int digits = 0;
+    int saw_dot = 0;
+    int saw_exp = 0;
+    while (p < b) {
+        char c = s[p];
+        if (c >= '0' && c <= '9') {
+            digits++;
+            p++;
+        } else if (c == '.' && !saw_dot && !saw_exp) {
+            saw_dot = 1;
+            p++;
+        } else if ((c == 'e' || c == 'E') && !saw_exp && digits > 0) {
+            saw_exp = 1;
+            p++;
+            if (p < b && (s[p] == '+' || s[p] == '-')) p++;
+            int expdigits = 0;
+            while (p < b && s[p] >= '0' && s[p] <= '9') {
+                expdigits++;
+                p++;
+            }
+            if (expdigits == 0) return 0;
+        } else {
+            return 0;
+        }
+    }
+    if (digits == 0) return 0;
+    char tmp[96];
+    int tl = b - a;
+    if (tl >= (int)sizeof(tmp)) return 0;
+    memcpy(tmp, s + a, (size_t)tl);
+    tmp[tl] = 0;
+    if (!saw_dot && !saw_exp) {
+        errno = 0;
+        char *end = (char *)0;
+        long long v = strtoll(tmp, &end, 10);
+        if (end != (char *)0 && *end == 0 && errno != ERANGE) {
+            if (out_i != (int64_t *)0) *out_i = (int64_t)v;
+            if (out_r != (double *)0) *out_r = (double)v;
+            if (is_int != (int *)0) *is_int = 1;
+            return 1;
+        }
+    }
+    errno = 0;
+    char *end2 = (char *)0;
+    double d = strtod(tmp, &end2);
+    if (end2 != (char *)0 && *end2 == 0) {
+        if (out_r != (double *)0) *out_r = d;
+        if (is_int != (int *)0) *is_int = 0;
+        if (out_i != (int64_t *)0) *out_i = (int64_t)d;
+        return 1;
+    }
+    return 0;
+}
+
+/* Lenient numeric prefix conversion (casts and arithmetic). */
+static double text_prefix_double(const char *s, int n) {
+    char tmp[128];
+    int tl = n < 127 ? n : 127;
+    if (s == (const char *)0) return 0.0;
+    memcpy(tmp, s, (size_t)tl);
+    tmp[tl] = 0;
+    return strtod(tmp, (char **)0);
+}
+
+static int64_t val_to_int(const Val *v) {
+    if (v->type == VT_INT) return v->i;
+    if (v->type == VT_REAL) return (int64_t)v->r;
+    if (v->type == VT_TEXT) {
+        int64_t iv = 0;
+        double rv = 0.0;
+        int isi = 0;
+        if (text_to_number(v->s, v->n, &iv, &rv, &isi)) return isi ? iv : (int64_t)rv;
+        return (int64_t)strtod(v->s, (char **)0);
+    }
+    if (v->type == VT_BLOB) return 0;
+    return 0;
+}
+
+static double val_to_double(const Val *v) {
+    if (v->type == VT_REAL) return v->r;
+    if (v->type == VT_INT) return (double)v->i;
+    if (v->type == VT_TEXT) {
+        int64_t iv = 0;
+        double rv = 0.0;
+        int isi = 0;
+        if (text_to_number(v->s, v->n, &iv, &rv, &isi)) return isi ? (double)iv : rv;
+        return strtod(v->s, (char **)0);
+    }
+    return 0.0;
+}
+
+static int val_is_number(const Val *v) {
+    return v->type == VT_INT || v->type == VT_REAL;
+}
+
+static int val_is_numeric_text(const Val *v) {
+    int64_t iv = 0;
+    double rv = 0.0;
+    int isi = 0;
+    if (v->type != VT_TEXT) return 0;
+    return text_to_number(v->s, v->n, &iv, &rv, &isi);
+}
+
+static int val_truthy(const Val *v) {
+    if (v->type == VT_NULL) return 0;
+    if (v->type == VT_INT) return v->i != 0;
+    if (v->type == VT_REAL) return v->r != 0.0;
+    if (v->type == VT_TEXT) {
+        int64_t iv = 0;
+        double rv = 0.0;
+        int isi = 0;
+        if (text_to_number(v->s, v->n, &iv, &rv, &isi)) return isi ? iv != 0 : rv != 0.0;
+        return 0;
+    }
+    return 0;
+}
+
+static int val_class(const Val *v) {
+    if (v->type == VT_NULL) return 0;
+    if (v->type == VT_INT || v->type == VT_REAL) return 1;
+    if (v->type == VT_TEXT) return 2;
+    return 3;
+}
+
+/* Total ordering used by B-trees, ORDER BY and GROUP BY:
+ * NULL < numbers < text < blob.  Text compares by unsigned byte order. */
+static int val_compare(const Val *a, const Val *b) {
+    int ca = val_class(a);
+    int cb = val_class(b);
+    if (ca != cb) return ca < cb ? -1 : 1;
+    if (ca == 0) return 0;
+    if (ca == 1) {
+        if (a->type == VT_INT && b->type == VT_INT) {
+            if (a->i < b->i) return -1;
+            if (a->i > b->i) return 1;
+            return 0;
+        }
+        double da = a->type == VT_INT ? (double)a->i : a->r;
+        double db = b->type == VT_INT ? (double)b->i : b->r;
+        if (da < db) return -1;
+        if (da > db) return 1;
+        return 0;
+    }
+    int na = a->n;
+    int nb = b->n;
+    int m = na < nb ? na : nb;
+    if (m > 0 && a->s != (char *)0 && b->s != (char *)0) {
+        int c = memcmp(a->s, b->s, (size_t)m);
+        if (c != 0) return c < 0 ? -1 : 1;
+    }
+    if (na < nb) return -1;
+    if (na > nb) return 1;
+    return 0;
+}
+
+/* Apply column affinity when storing or comparing a value. */
+static void val_apply_affinity(Val *v, int aff) {
+    if (v->type == VT_NULL) return;
+    if (aff == AFF_NONE || aff == AFF_NUMERIC) {
+        if (aff == AFF_NUMERIC && v->type == VT_TEXT) {
+            int64_t iv = 0;
+            double rv = 0.0;
+            int isi = 0;
+            if (text_to_number(v->s, v->n, &iv, &rv, &isi)) {
+                if (isi) val_set_int(v, iv);
+                else val_set_real(v, rv);
+            }
+        }
+        return;
+    }
+    if (aff == AFF_INT) {
+        if (v->type == VT_TEXT) {
+            int64_t iv = 0;
+            double rv = 0.0;
+            int isi = 0;
+            if (text_to_number(v->s, v->n, &iv, &rv, &isi)) {
+                if (isi) val_set_int(v, iv);
+            }
+        } else if (v->type == VT_REAL) {
+            double d = v->r;
+            if (d == (double)(int64_t)d) val_set_int(v, (int64_t)d);
+        }
+        return;
+    }
+    if (aff == AFF_REAL) {
+        if (v->type == VT_TEXT) {
+            int64_t iv = 0;
+            double rv = 0.0;
+            int isi = 0;
+            if (text_to_number(v->s, v->n, &iv, &rv, &isi)) val_set_real(v, isi ? (double)iv : rv);
+        } else if (v->type == VT_INT) {
+            val_set_real(v, (double)v->i);
+        }
+        return;
+    }
+    if (aff == AFF_TEXT) {
+        if (v->type == VT_INT) {
+            char tmp[32];
+            snprintf(tmp, sizeof(tmp), "%lld", (long long)v->i);
+            val_set_text(v, tmp);
+        } else if (v->type == VT_REAL) {
+            char tmp[64];
+            snprintf(tmp, sizeof(tmp), "%.15g", v->r);
+            val_set_text(v, tmp);
+        }
+    }
+}
+
+
+static const char *errno_text(int e) {
+    switch (e) {
+    case ENOENT: return "no such file or directory";
+    case EACCES: return "permission denied";
+    case EAGAIN: return "resource temporarily unavailable";
+    case EEXIST: return "file exists";
+    case ENOSPC: return "no space left on device";
+    case EIO: return "input/output error";
+    case EBADF: return "bad file descriptor";
+    case EINVAL: return "invalid argument";
+    case ENOMEM: return "out of memory";
+    default: return "system error";
+    }
+}
+
+static int str_ieq(const char *a, const char *b) {
+    if (a == (const char *)0 || b == (const char *)0) return 0;
+    return strcasecmp(a, b) == 0;
+}
+
+static int str_ieq_n(const char *a, const char *b, size_t n) {
+    return strncasecmp(a, b, n) == 0;
+}
+
+static char *xstrdup(const char *s) {
+    if (s == (const char *)0) return (char *)0;
+    size_t n = strlen(s);
+    char *p = (char *)malloc(n + 1u);
+    if (p == (char *)0) abort();
+    memcpy(p, s, n + 1u);
+    return p;
+}
+
+#endif /* CSQLITE_UTIL_HP */
