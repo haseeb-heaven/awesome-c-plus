@@ -58,6 +58,7 @@ struct BjQuery {
     BjQuery *a;
     BjQuery *b;
     BjQuery *next;
+    BjValue *lit;
 };
 
 typedef struct {

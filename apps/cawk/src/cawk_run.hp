@@ -28,18 +28,28 @@ class BwVars {
     size_t cap;
     size_t *slots;
     size_t slot_cap;
+    const char *cache_name[4];
+    size_t cache_len[4];
+    size_t cache_idx[4];
 
     BwVars(BwArena *a) {
+        int k;
         this->arena = a;
         this->items = (BwVar *)0;
         this->count = 0;
         this->cap = 0;
         this->slots = (size_t *)0;
         this->slot_cap = 0;
+        for (k = 0; k < 4; k++) {
+            this->cache_name[k] = (const char *)0;
+            this->cache_len[k] = 0u;
+            this->cache_idx[k] = 0u;
+        }
     }
 
     void drop(void) {
         size_t i;
+        int k;
         for (i = 0; i < this->count; i++)
             bw_release(&this->items[i].val);
         free(this->items);
@@ -49,6 +59,11 @@ class BwVars {
         this->count = 0;
         this->cap = 0;
         this->slot_cap = 0;
+        for (k = 0; k < 4; k++) {
+            this->cache_name[k] = (const char *)0;
+            this->cache_len[k] = 0u;
+            this->cache_idx[k] = 0u;
+        }
     }
 
     void rehash(size_t want) {
@@ -73,28 +88,57 @@ class BwVars {
         this->slot_cap = ncap;
     }
 
+    void cache_put(const char *name, size_t len, size_t idx) {
+        size_t j;
+        for (j = 3u; j > 0u; j--) {
+            this->cache_name[j] = this->cache_name[j - 1u];
+            this->cache_len[j] = this->cache_len[j - 1u];
+            this->cache_idx[j] = this->cache_idx[j - 1u];
+        }
+        this->cache_name[0] = name;
+        this->cache_len[0] = len;
+        this->cache_idx[0] = idx;
+    }
+
     BwVar *find(const char *name, size_t len) {
         size_t i;
+        size_t h = bw_vars_hash(name, len);
+        BwVar *found = (BwVar *)0;
+        for (i = 0; i < 4u; i++) {
+            if (this->cache_idx[i] != 0u && this->cache_len[i] == len &&
+                this->cache_name[i] == name) {
+                size_t idx = this->cache_idx[i];
+                if (i > 0u)
+                    this->cache_put(name, len, idx);
+                return &this->items[idx - 1u];
+            }
+        }
         if (this->slots != (size_t *)0 && this->slot_cap > 0u) {
             size_t mask = this->slot_cap - 1u;
-            size_t pos = bw_vars_hash(name, len) & mask;
+            size_t pos = h & mask;
             for (i = 0; i < this->slot_cap; i++) {
                 size_t v = this->slots[pos];
                 if (v == 0u)
-                    return (BwVar *)0;
+                    break;
                 if (this->items[v - 1u].name_len == len &&
-                    memcmp(this->items[v - 1u].name, name, len) == 0)
-                    return &this->items[v - 1u];
+                    memcmp(this->items[v - 1u].name, name, len) == 0) {
+                    found = &this->items[v - 1u];
+                    break;
+                }
                 pos = (pos + 1u) & mask;
             }
-            return (BwVar *)0;
+        } else {
+            for (i = 0; i < this->count; i++) {
+                if (this->items[i].name_len == len &&
+                    memcmp(this->items[i].name, name, len) == 0) {
+                    found = &this->items[i];
+                    break;
+                }
+            }
         }
-        for (i = 0; i < this->count; i++) {
-            if (this->items[i].name_len == len &&
-                memcmp(this->items[i].name, name, len) == 0)
-                return &this->items[i];
-        }
-        return (BwVar *)0;
+        if (found != (BwVar *)0)
+            this->cache_put(name, len, (size_t)(found - this->items) + 1u);
+        return found;
     }
 
     size_t slot_index(const char *name, size_t len) {
@@ -105,6 +149,16 @@ class BwVars {
             v = this->find(name, len);
         }
         return (size_t)(v - this->items);
+    }
+
+    BwVar *at(size_t idx) { return &this->items[idx]; }
+
+    size_t index_of(BwVar *v) { return (size_t)(v - this->items); }
+
+    void set_at(size_t idx, const BwValue *v) {
+        BwVar *e = &this->items[idx];
+        bw_release(&e->val);
+        e->val = bw_clone(v);
     }
 
     void bump_num_at(size_t idx) {
@@ -222,6 +276,33 @@ static int bw_get_var(BwRun *rt, const char *name, size_t len, BwValue *out) {
     return 0;
 }
 
+static int bw_node_var_idx(BwRun *rt, BwNode *n) {
+    if (n->var_idx > 0)
+        return n->var_idx;
+    BwVar *v = bw_vars_find(rt->vars, n->str, n->slen);
+    if (v == (BwVar *)0)
+        return 0;
+    n->var_idx = (int)rt->vars->index_of(v) + 1;
+    return n->var_idx;
+}
+
+static int bw_get_var_node(BwRun *rt, BwNode *n, BwValue *out) {
+    int idx;
+    if (n->slen == 2u && n->str[0] == 'N' && n->str[1] == 'F') {
+        *out = bw_num((double)rt->rec->field_count());
+        return 0;
+    }
+    idx = bw_node_var_idx(rt, n);
+    if (idx == 0) {
+        BwValue empty = bw_str_borrow("", 0u);
+        empty.strnum = 1;
+        *out = empty;
+        return 0;
+    }
+    *out = bw_clone(&rt->vars->at((size_t)idx - 1u)->val);
+    return 0;
+}
+
 static BwValue bw_eval(BwRun *rt, BwNode *n);
 
 #define BW_MAX_FIELDS 1048576L
@@ -283,7 +364,7 @@ static int bw_get_field(BwRun *rt, long k, BwValue *out) {
 
 static int bw_lvalue_get(BwRun *rt, BwNode *node, BwValue *out) {
     if (node->kind == BN_VAR)
-        return bw_get_var(rt, node->str, node->slen, out);
+        return bw_get_var_node(rt, node, out);
     BwValue idx = bw_eval(rt, node->a);
     if (rt->err != (const char *)0) {
         bw_release(&idx);
@@ -301,8 +382,19 @@ static int bw_lvalue_get(BwRun *rt, BwNode *node, BwValue *out) {
 }
 
 static int bw_lvalue_set(BwRun *rt, BwNode *node, const BwValue *val) {
-    if (node->kind == BN_VAR)
-        return bw_set_named(rt, node->str, node->slen, val);
+    if (node->kind == BN_VAR) {
+        int idx;
+        if (node->slen == 2u && node->str[0] == 'N' && node->str[1] == 'F')
+            return bw_set_named(rt, node->str, node->slen, val);
+        idx = bw_node_var_idx(rt, node);
+        if (idx > 0) {
+            rt->vars->set_at((size_t)idx - 1u, val);
+            return 0;
+        }
+        bw_vars_set(rt->vars, node->str, node->slen, val);
+        (void)bw_node_var_idx(rt, node);
+        return 0;
+    }
     BwValue idx = bw_eval(rt, node->a);
     if (rt->err != (const char *)0) {
         bw_release(&idx);
@@ -526,12 +618,28 @@ static int bw_cmp_op_value(int op, int cmp) {
     return cmp >= 0;
 }
 
+static int bw_fast_uint(const char *s, size_t len, double *out) {
+    size_t i = 0;
+    double v = 0.0;
+    if (len == 0u)
+        return 0;
+    while (i < len) {
+        char c = s[i];
+        if (c < '0' || c > '9')
+            return 0;
+        v = v * 10.0 + (double)(c - '0');
+        i++;
+    }
+    *out = v;
+    return 1;
+}
+
 /* Direct `$kNUM <op> NUM` evaluation: the shape every awk filter uses. */
 static int bw_eval_field_num_cmp(BwRun *rt, BwNode *n, BwValue *out) {
     BwNode *l = n->a;
     BwNode *r = n->b;
     long k = 0;
-    BwValue field;
+    BwRecord *rec;
     double fv = 0.0;
     double rv = r->num;
     int hit = 0;
@@ -544,18 +652,29 @@ static int bw_eval_field_num_cmp(BwRun *rt, BwNode *n, BwValue *out) {
         *out = bw_num(0.0);
         return 1;
     }
-    field = rt->rec->field_value(k);
-    if (field.len == 0u || bw_parse_number(field.str, field.len, &fv)) {
-        hit = bw_cmp_op_value(n->op, fv < rv ? -1 : (fv > rv ? 1 : 0));
-    } else {
-        char rbuf[64];
-        size_t rlen = 0;
-        const char *rtext = bw_text(r, rbuf, &rlen);
-        size_t min = field.len < rlen ? field.len : rlen;
-        int cmp = min > 0u ? memcmp(field.str, rtext, min) : 0;
-        if (cmp == 0)
-            cmp = field.len < rlen ? -1 : (field.len > rlen ? 1 : 0);
-        hit = bw_cmp_op_value(n->op, cmp);
+    rec = rt->rec;
+    if (k < 1 || (size_t)k > rec->nf) {
+        hit = bw_cmp_op_value(n->op, 0.0 < rv ? -1 : (0.0 > rv ? 1 : 0));
+        *out = bw_num(hit ? 1.0 : 0.0);
+        return 1;
+    }
+    {
+        const BwField *f = &rec->fields[(size_t)k - 1u];
+        const char *fp = f->p;
+        size_t flen = f->len;
+        if (flen == 0u || bw_fast_uint(fp, flen, &fv) ||
+            bw_parse_number(fp, flen, &fv)) {
+            hit = bw_cmp_op_value(n->op, fv < rv ? -1 : (fv > rv ? 1 : 0));
+        } else {
+            char rbuf[64];
+            size_t rlen = 0;
+            const char *rtext = bw_text(r, rbuf, &rlen);
+            size_t min = flen < rlen ? flen : rlen;
+            int cmp = min > 0u ? memcmp(fp, rtext, min) : 0;
+            if (cmp == 0)
+                cmp = flen < rlen ? -1 : (flen > rlen ? 1 : 0);
+            hit = bw_cmp_op_value(n->op, cmp);
+        }
     }
     *out = bw_num(hit ? 1.0 : 0.0);
     return 1;
@@ -584,10 +703,17 @@ static BwValue bw_eval(BwRun *rt, BwNode *n) {
     }
     if (n->kind == BN_VAR) {
         BwValue out = bw_num(0.0);
-        bw_get_var(rt, n->str, n->slen, &out);
+        bw_get_var_node(rt, n, &out);
         return out;
     }
     if (n->kind == BN_FIELD) {
+        if (n->a->kind == BN_NUM) {
+            long kc = 0;
+            BwValue outc = bw_num(0.0);
+            if (bw_field_index(rt, n->a->num, &kc) == 0)
+                bw_get_field(rt, kc, &outc);
+            return outc;
+        }
         BwValue idx = bw_eval(rt, n->a);
         BwValue out = bw_num(0.0);
         if (rt->err == (const char *)0) {

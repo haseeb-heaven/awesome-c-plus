@@ -51,6 +51,7 @@ struct BwNode {
     BwNode *c;
     BwNode *d;
     BwList list;
+    int var_idx;
 };
 
 enum { BR_BEGIN = 0, BR_END, BR_MAIN };
@@ -67,6 +68,9 @@ typedef struct BwProgram {
     BwRule *rules;
     size_t count;
     size_t cap;
+    int uses_nr;
+    int uses_fnr;
+    int assigns_fs;
 } BwProgram;
 
 typedef struct BwParser {
@@ -800,6 +804,41 @@ static void bw_program_add(BwParser *p, BwProgram *prog, BwRule rule) {
     prog->rules[prog->count++] = rule;
 }
 
+static void bw_scan_node_vars(BwNode *n, int *nr, int *fnr, int *afs) {
+    size_t i;
+    if (n == (BwNode *)0)
+        return;
+    if (n->kind == BN_VAR) {
+        if (n->slen == 2u && memcmp(n->str, "NR", 2u) == 0)
+            *nr = 1;
+        else if (n->slen == 3u && memcmp(n->str, "FNR", 3u) == 0)
+            *fnr = 1;
+    }
+    if ((n->kind == BN_ASSIGN || n->kind == BN_PREINC ||
+         n->kind == BN_POSTINC) && n->a != (BwNode *)0 &&
+        n->a->kind == BN_VAR && n->a->slen == 2u &&
+        memcmp(n->a->str, "FS", 2u) == 0)
+        *afs = 1;
+    bw_scan_node_vars(n->a, nr, fnr, afs);
+    bw_scan_node_vars(n->b, nr, fnr, afs);
+    bw_scan_node_vars(n->c, nr, fnr, afs);
+    bw_scan_node_vars(n->d, nr, fnr, afs);
+    for (i = 0; i < n->list.len; i++)
+        bw_scan_node_vars(n->list.items[i], nr, fnr, afs);
+}
+
+static void bw_scan_program_vars(BwProgram *prog) {
+    size_t i;
+    for (i = 0; i < prog->count; i++) {
+        bw_scan_node_vars(prog->rules[i].pattern, &prog->uses_nr,
+                          &prog->uses_fnr, &prog->assigns_fs);
+        bw_scan_node_vars(prog->rules[i].pattern2, &prog->uses_nr,
+                          &prog->uses_fnr, &prog->assigns_fs);
+        bw_scan_node_vars(prog->rules[i].action, &prog->uses_nr,
+                          &prog->uses_fnr, &prog->assigns_fs);
+    }
+}
+
 static int bw_parse_program(const char *src, size_t len, BwArena *arena,
                             BwRegexPool *pool, BwProgram *prog,
                             const char **err, int *err_line) {
@@ -858,6 +897,7 @@ static int bw_parse_program(const char *src, size_t len, BwArena *arena,
         *err_line = p.err_line;
         return -1;
     }
+    bw_scan_program_vars(prog);
     *err = (const char *)0;
     *err_line = 1;
     return 0;

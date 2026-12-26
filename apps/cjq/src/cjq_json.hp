@@ -14,7 +14,7 @@
 #include <string.h>
 #include "stdlib/string.hp"
 
-#define BJ_ARENA_CHUNK ((size_t)65536)
+#define BJ_ARENA_CHUNK ((size_t)1048576)
 #define BJ_MAX_DEPTH 512
 
 typedef struct BjChunk {
@@ -413,6 +413,26 @@ static BjValue *bj_jp_number(BjJsonParser *p) {
             p->pos++;
     }
     size_t n = p->pos - start;
+    {
+        size_t i0 = p->src[start] == '-' ? 1u : 0u;
+        int simple = n <= 16u;
+        size_t k;
+        for (k = i0; k < n && simple; k++) {
+            if (!bj_is_digit(p->src[start + k]))
+                simple = 0;
+        }
+        if (simple) {
+            double val = 0.0;
+            for (k = i0; k < n; k++)
+                val = val * 10.0 + (double)(p->src[start + k] - '0');
+            if (i0 == 1u)
+                val = -val;
+            BjValue *vi = bj_make_num(p->arena, val);
+            vi->str = p->src + start;
+            vi->len = n;
+            return vi;
+        }
+    }
     char small[64];
     char *tmp = small;
     if (n >= sizeof(small)) {
