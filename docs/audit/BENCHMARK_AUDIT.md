@@ -113,7 +113,7 @@ Legend: `min/best` means the headline statistic is the minimum/best of repeated 
 | pacman | 300-3600 frames / ms/frame | not stated | n/a | none (headless cost) | n/a | no external baseline |
 | rivet-actors | 2000 messages etc. / single run; median latency | not stated | n/a | minimal Python JSON-lines server | partial (bare loop vs actor runtime) | contradicts compare/cli.md verdict (1.5x slower vs 1.93x faster) |
 | sewing-pattern | 20,000 steps / single run | not stated | ps idle RSS | none | n/a | table and raw JSON disagree |
-| smoo | 3 runs, best kept / best of 3 | not stated | RSS reported | none (previous smoo referenced) | n/a | best-of not median; load average ~60 disclosed |
+| cody | 3 runs, best kept / best of 3 | not stated | RSS reported | none (previous cody referenced) | n/a | best-of not median; load average ~60 disclosed |
 | stillroom-backend | 5000 GETs sequential; 5000 across 8 conns / throughput per run | not stated | idle/after-run RSS | Python ThreadingHTTPServer | partial (same handler) | compare/cli.md ratio 1.23x vs 1.7x here |
 | theos-reader | 20000 frames; 5 CLI runs / avg/p50/p95 + median | not stated | idle RSS | none | n/a | no baseline |
 | tic-tac-toe | 10/50/200 games; 300 frames / CPU clock() inside binary | n/a | n/a | none | n/a | also links UBSan dylib in release |
@@ -306,16 +306,16 @@ read the listed benchmarks/<project>/results.md and compare README table rows; t
 
 ### A2-BM-011 [P2] Statistic selection varies across benchmarks: min/best-of or single runs used where others use medians
 
-**Affected files:** `benchmarks/cblender/bench.py`, `benchmarks/cpip/bench.py`, `benchmarks/cinkscape/bench.py`, `benchmarks/cvi/bench.py`, `benchmarks/smoo/bench.py`, `benchmarks/cgit/bench.py`, `benchmarks/cplusdb/bench.py`, `benchmarks/cpostman/bench.py`
+**Affected files:** `benchmarks/cblender/bench.py`, `benchmarks/cpip/bench.py`, `benchmarks/cinkscape/bench.py`, `benchmarks/cvi/bench.py`, `benchmarks/cody/bench.py`, `benchmarks/cgit/bench.py`, `benchmarks/cplusdb/bench.py`, `benchmarks/cpostman/bench.py`
 
 **Evidence:**
-- cblender: 'best (minimum) observation over repeated runs'; cpip: min in median_time(); cinkscape: minimum of 5 runs of 12 iterations; cvi: runs each case 3 times and keeps the fastest; smoo: best of three runs; cpostman: quietest of 3 attempts
+- cblender: 'best (minimum) observation over repeated runs'; cpip: min in median_time(); cinkscape: minimum of 5 runs of 12 iterations; cvi: runs each case 3 times and keeps the fastest; cody: best of three runs; cpostman: quietest of 3 attempts
 - cgit: init/status/log/rev-parse medians of 3-5, but add/commit/diff/merge/clone are single timed runs; cplusdb results show median 87.28 ms vs min 6.49 ms for put (high variance), batch is a single run
 - bench-all runs all benches on a shared laptop (load average observed 6-150); best-of-N systematically selects the least-contended sample and biases speedups upward
 
 **Reproduction:**
 ```sh
-rg -n 'best|minimum|min\(|single timed' benchmarks/cblender/results.md benchmarks/cpip/results.md benchmarks/cgit/results.md benchmarks/cinkscape/results.md benchmarks/cvi/results.md benchmarks/smoo/results.md
+rg -n 'best|minimum|min\(|single timed' benchmarks/cblender/results.md benchmarks/cpip/results.md benchmarks/cgit/results.md benchmarks/cinkscape/results.md benchmarks/cvi/results.md benchmarks/cody/results.md
 ```
 
 **Recommended fix:** Adopt one shared statistics contract for the showcase: N>=5 timed runs after >=1 warm-up, report median plus min/max or p95, keep best-of only as an extra column; require N>=3 for cgit add/commit/diff/merge/clone and cplusdb.

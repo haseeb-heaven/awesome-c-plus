@@ -145,7 +145,7 @@ Raw allocation calls in scope: **3,119** across the audited files. No project us
 | `mu` | 2-apps | **YES** | 2 | 1782 | 4 | 2 | 0 | 0 | 0 | 2 | S |
 | `rivet-actors` | 1C-networking | **YES** | 1 | 2695 | 3 | 28 | 0 | 0 | 0 | 0 | S |
 | `sewing-pattern` | 2-apps | **PARTIAL** | 1 | 954 | 0 | 0 | 0 | 3 | 0 | 2 | S |
-| `smoo` | 2-apps | **PARTIAL** | 2 | 4596 | 0 | 0 | 0 | 121 | 0 | 74 | M |
+| `cody` | 2-apps | **PARTIAL** | 5 | 7995 | 2 | 0 | 0 | 183 | 0 | 176 | M |
 | `stillroom-backend` | 1C-networking | **YES** | 1 | 3709 | 4 | 1 | 6 | 2 | 0 | 0 | S |
 | `theos-reader` | 2-apps | **PARTIAL** | 1 | 829 | 0 | 0 | 0 | 5 | 0 | 13 | S |
 | `tic-tac-toe` | 2-apps | **YES** | 5 | 1866 | 3 | 0 | 0 | 12 | 0 | 6 | S |
@@ -2248,36 +2248,32 @@ Evidence lines are in the current `develop` checkout. “Raw alloc” counts dir
 - cloth selftest output
 - ASan/leak run
 
-### `smoo` — **PARTIAL**
+### `cody` — **PARTIAL**
 
-- **Path:** `apps/smoo` · **Wave:** Wave 2 — Desktop / apps · **LOC:** 4596 · **Effort:** M (3–5 engineer-days)
-- **Files inspected (2):** `apps/smoo/src/smoo_core.cp`, `apps/smoo/src/smoo_ui.cp`
+- **Path:** `apps/cody` · **Wave:** Wave 2 — Desktop / apps · **LOC:** 7995 · **Effort:** M (3–5 engineer-days)
+- **Files inspected (5):** `apps/cody/src/cody_engine.hp`, `apps/cody/src/cody_core.hp`, `apps/cody/src/cody_ui.cp`, `apps/cody/src/cody_sdl.hp`, `apps/cody/src/cody_core.cp`
+- **Re-audited 2026-12-26 (Cody rename + modern C+ pass)** — the core moved to `cody_engine.hp` so the same source also compiles to wasm32 (`apps/cody/wasm/`).
 
 **Modern C+ features found:**
 
-- **Nullability annotations (CPLUS_NULLABLE)** (121 site(s))
-  - apps/smoo/src/smoo_core.cp:37 — `static CPLUS_NULLABLE void *smoo_arena_alloc(SmooArena *a, size_t n) {`
-  - apps/smoo/src/smoo_core.cp:44 — `CPLUS_NULLABLE SmooPage *p = (CPLUS_NULLABLE SmooPage *)malloc(sizeof(SmooPage));`
-  - apps/smoo/src/smoo_core.cp:44 — `CPLUS_NULLABLE SmooPage *p = (CPLUS_NULLABLE SmooPage *)malloc(sizeof(SmooPage));`
-  - apps/smoo/src/smoo_core.cp:46 — `p->data = (CPLUS_NULLABLE unsigned char *)malloc((size_t)cap);`
-  - apps/smoo/src/smoo_core.cp:60 — `CPLUS_NULLABLE unsigned char *ptr = a->tail->data + a->tail->used;`
+- **Classes + `drop()` RAII** (2) — `CodyDocRef` (`cody_core.hp:281`) owns a document handle per scope; `SdlSession` (`cody_sdl.hp:12`) owns the SDL window + renderer and tears them down in `drop()` on every return from `cody_run_gui`.
+  - apps/cody/src/cody_core.hp:281 — `class CodyDocRef {`
+  - apps/cody/src/cody_sdl.hp:12 — `class SdlSession {`
+- **Nullability annotations (CPLUS_NULLABLE)** (183 site(s)) across the engine, header, UI and SDL session.
 
-**Manual memory management findings:** 74 raw call-site(s) — calloc: 2, free: 47, malloc: 21, realloc: 4.
-- malloc — apps/smoo/src/smoo_core.cp:44 — `CPLUS_NULLABLE SmooPage *p = (CPLUS_NULLABLE SmooPage *)malloc(sizeof(SmooPage));`
-- calloc — apps/smoo/src/smoo_core.cp:94 — `CPLUS_NULLABLE SmooDoc *d = (CPLUS_NULLABLE SmooDoc *)calloc(1, sizeof(SmooDoc));`
-- realloc — apps/smoo/src/smoo_core.cp:86 — `CPLUS_NULLABLE SmooPiece *np = (CPLUS_NULLABLE SmooPiece *)realloc((void *)d->pieces, (size_t)cap * sizeof(SmooPiece));`
-- free — apps/smoo/src/smoo_core.cp:48 — `free(p);`
+**Manual memory management findings:** 176 raw call-site(s) — the document, its piece/line/undo arrays and the UI caches are still plain `malloc`/`realloc`/`free` behind the public C-ABI core API (the wasm build shares this code, so CTL container policies are not used in the engine).
 
-**Assessment:** Nullability annotations are present (121 sites) but manual C ownership dominates.
+**Assessment:** RAII classes with constructor + `drop()` are now used for the document guard and the SDL session, and nullability annotations are complete; allocation of the document's own arrays is still manual C ownership (kept because the same source compiles with the freestanding wasm libc).
 
 **Recommended migration:**
-- Wrap UI/document state in RAII classes; use CTL `vector`/`string<arena>` per render/document and replace the 74 malloc/free sites with the checked allocator.
-- Use `defer` for SDL teardown and extend the 121 nullability annotations.
+- Move the document arrays into a C+ class owning CTL `vector`/`string<arena>` once the wasm libc provides the arena policy (or keep a wasm-specific allocator shim).
+- Use `defer` for remaining raw handles (open file descriptors) in the file I/O helpers.
 
 **Estimated effort:** M — 3–5 engineer-days (focused migration + tests).
 
 **Regression tests required:**
-- tests/smoo/test_smoo.py
+- tests/cody/test_cody.py
+- tests/wasm/smoke.mjs + tests/wasm/cody_browser.mjs (browser build)
 - UI/render golden outputs
 - ASan/leak run
 

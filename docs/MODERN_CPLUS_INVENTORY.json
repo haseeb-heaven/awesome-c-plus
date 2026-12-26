@@ -5189,17 +5189,20 @@
       ]
     },
     {
-      "project": "smoo",
-      "path": "apps/smoo",
+      "project": "cody",
+      "path": "apps/cody",
       "category": "apps",
       "wave": "2-apps",
       "status": "PARTIAL",
       "effort": "M",
       "effort_days": "3\u20135 engineer-days",
-      "loc": 4596,
+      "loc": 7995,
       "files_inspected": [
-        "apps/smoo/src/smoo_core.cp",
-        "apps/smoo/src/smoo_ui.cp"
+        "apps/cody/src/cody_engine.hp",
+        "apps/cody/src/cody_core.hp",
+        "apps/cody/src/cody_ui.cp",
+        "apps/cody/src/cody_sdl.hp",
+        "apps/cody/src/cody_core.cp"
       ],
       "includes": [
         "SDL3/SDL.h",
@@ -5207,9 +5210,9 @@
         "ctype.h",
         "dirent.h",
         "fcntl.h",
-        "smoo_core.h",
-        "smoo_font.h",
-        "smoo_ui.cp",
+        "cody_core.h",
+        "cody_font.h",
+        "cody_ui.cp",
         "stdint.h",
         "stdio.h",
         "stdlib.h",
@@ -5223,45 +5226,47 @@
       ],
       "modern_features": [
         {
-          "feature": "Nullability annotations (CPLUS_NULLABLE)",
-          "count": 121,
+          "feature": "Classes + drop() RAII",
+          "count": 2,
           "evidence": [
-            "apps/smoo/src/smoo_core.cp:37 \u2014 `static CPLUS_NULLABLE void *smoo_arena_alloc(SmooArena *a, size_t n) {`",
-            "apps/smoo/src/smoo_core.cp:44 \u2014 `CPLUS_NULLABLE SmooPage *p = (CPLUS_NULLABLE SmooPage *)malloc(sizeof(SmooPage));`",
-            "apps/smoo/src/smoo_core.cp:44 \u2014 `CPLUS_NULLABLE SmooPage *p = (CPLUS_NULLABLE SmooPage *)malloc(sizeof(SmooPage));`",
-            "apps/smoo/src/smoo_core.cp:46 \u2014 `p->data = (CPLUS_NULLABLE unsigned char *)malloc((size_t)cap);`",
-            "apps/smoo/src/smoo_core.cp:60 \u2014 `CPLUS_NULLABLE unsigned char *ptr = a->tail->data + a->tail->used;`"
+            "apps/cody/src/cody_core.hp:281 \u2014 `class CodyDocRef {`",
+            "apps/cody/src/cody_sdl.hp:12 \u2014 `class SdlSession {`"
+          ]
+        },
+        {
+          "feature": "Nullability annotations (CPLUS_NULLABLE)",
+          "count": 183,
+          "evidence": [
+            "apps/cody/src/cody_engine.hp \u2014 CPLUS_NULLABLE on optional values and out-parameters"
           ]
         }
       ],
       "manual_memory": {
         "counts": {
-          "malloc": 21,
-          "calloc": 2,
-          "realloc": 4,
-          "free": 47
+          "total": 176
         },
-        "total": 74,
+        "total": 176,
         "representative_sites": [
-          "malloc \u2014 apps/smoo/src/smoo_core.cp:44 \u2014 `CPLUS_NULLABLE SmooPage *p = (CPLUS_NULLABLE SmooPage *)malloc(sizeof(SmooPage));`",
-          "calloc \u2014 apps/smoo/src/smoo_core.cp:94 \u2014 `CPLUS_NULLABLE SmooDoc *d = (CPLUS_NULLABLE SmooDoc *)calloc(1, sizeof(SmooDoc));`",
-          "realloc \u2014 apps/smoo/src/smoo_core.cp:86 \u2014 `CPLUS_NULLABLE SmooPiece *np = (CPLUS_NULLABLE SmooPiece *)realloc((void *)d->pieces, (size_t)cap * sizeof(SmooPiece));`",
-          "free \u2014 apps/smoo/src/smoo_core.cp:48 \u2014 `free(p);`"
+          "malloc \u2014 apps/cody/src/cody_core.cp:44 \u2014 `CPLUS_NULLABLE CodyPage *p = (CPLUS_NULLABLE CodyPage *)malloc(sizeof(CodyPage));`",
+          "calloc \u2014 apps/cody/src/cody_core.cp:94 \u2014 `CPLUS_NULLABLE CodyDoc *d = (CPLUS_NULLABLE CodyDoc *)calloc(1, sizeof(CodyDoc));`",
+          "realloc \u2014 apps/cody/src/cody_core.cp:86 \u2014 `CPLUS_NULLABLE CodyPiece *np = (CPLUS_NULLABLE CodyPiece *)realloc((void *)d->pieces, (size_t)cap * sizeof(CodyPiece));`",
+          "free \u2014 apps/cody/src/cody_core.cp:48 \u2014 `free(p);`"
         ]
       },
       "defer_sites": 0,
       "trycatch_sites": 0,
       "notes": [
-        "Nullability annotations are present (121 sites) but manual C ownership dominates."
+        "Re-audited 2026-12-26: RAII classes for the document guard (CodyDocRef) and the SDL window/renderer (SdlSession); engine split into cody_engine.hp and compiled to wasm32 (apps/cody/wasm). Document arrays remain manual C ownership because the wasm build shares the code with a freestanding libc."
       ],
       "recommended_migration": [
         "Wrap UI/document state in RAII classes; use CTL `vector`/`string<arena>` per render/document and replace the 74 malloc/free sites with the checked allocator.",
         "Use `defer` for SDL teardown and extend the 121 nullability annotations."
       ],
       "regression_tests": [
-        "tests/smoo/test_smoo.py",
-        "UI/render golden outputs",
-        "ASan/leak run"
+        "tests/cody/test_cody.py",
+        "tests/wasm/smoke.mjs",
+        "tests/wasm/cody_browser.mjs",
+        "UI/render golden outputs"
       ]
     },
     {

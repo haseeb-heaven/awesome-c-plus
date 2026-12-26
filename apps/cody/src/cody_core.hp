@@ -1,0 +1,309 @@
+/*
+ * cody_core.h — headless core of cody: piece-table text buffer, undo/redo
+ * history, find/replace, syntax classification, workspace tree and recent
+ * files. Compiled in C+'s default checked mode.
+ */
+#ifndef CODY_CORE_H
+#define CODY_CORE_H
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
+#include "cplus/cplus.h"
+
+#define CODY_PAGE_BYTES 65536
+#define CODY_UNDO_DEPTH 256
+#define CODY_ADD_CHUNK 65536
+#define CODY_SRC_ORIG 0
+#define CODY_SRC_ADD 1
+#define CODY_PATH_MAX 1024
+#define CODY_EOL_LF 0
+#define CODY_EOL_CRLF 1
+#define CODY_TREE_MAX 2048
+
+typedef struct CodyPage {
+    struct CodyPage *CPLUS_NULLABLE next;
+    uint32_t used;
+    uint32_t cap;
+    CPLUS_NULLABLE unsigned char *data;
+} CodyPage;
+
+typedef struct {
+    CPLUS_NULLABLE CodyPage *head;
+    CPLUS_NULLABLE CodyPage *tail;
+    uint32_t pages;
+    uint64_t bytes;
+} CodyArena;
+
+typedef struct {
+    uint32_t start;
+    uint32_t len;
+    uint8_t src;
+} CodyPiece;
+
+typedef struct {
+    uint32_t npieces;
+    uint32_t add_len;
+    uint32_t total_len;
+    CPLUS_NULLABLE CodyPiece *pieces;
+} CodySnapshot;
+
+typedef struct {
+    CPLUS_NULLABLE unsigned char *data;
+} CodyChunk;
+
+typedef struct CodyDoc {
+    CodyArena arena;
+    CPLUS_NULLABLE unsigned char *orig;
+    uint32_t orig_len;
+    CPLUS_NULLABLE CodyChunk *chunks;
+    uint32_t nchunks;
+    uint32_t chunks_cap;
+    uint32_t add_len;
+    CPLUS_NULLABLE CodyPiece *pieces;
+    uint32_t npieces;
+    uint32_t pieces_cap;
+    uint32_t total_len;
+    CPLUS_NULLABLE CodySnapshot *undo;
+    int undo_count;
+    int undo_cap;
+    CPLUS_NULLABLE CodySnapshot *redo;
+    int redo_count;
+    int redo_cap;
+    CPLUS_NULLABLE uint32_t *line_starts;
+    uint32_t nlines;
+    uint32_t line_cap;
+    int lines_valid;
+    int eol;
+    int group_open;
+    int group_pushed;
+    uint32_t version;
+    CPLUS_NULLABLE char *name_hint;
+    int st_lines;
+    int st_words;
+    int st_chars;
+    int st_valid;
+    CPLUS_NULLABLE char *scache;
+    uint32_t scache_len;
+    uint32_t scache_ver;
+    int scache_valid;
+    CPLUS_NULLABLE char *scache_low;
+    uint32_t scache_low_ver;
+    int scache_low_valid;
+} CodyDoc;
+
+/* ------------------------------------------------------------- documents */
+CPLUS_NULLABLE CodyDoc *cody_doc_new(void);
+void cody_doc_free(CPLUS_NULLABLE CodyDoc *d);
+CPLUS_NULLABLE CodyDoc *cody_doc_from_file(const char *path);
+int cody_doc_load_file(CodyDoc *d, const char *path);
+int cody_doc_save_file(const CodyDoc *d, const char *path);
+/* Crash-safe save: writes a temp file in the target directory, fsyncs it,
+ * renames it over the target and fsyncs the directory. When `backup` is set
+ * and the target exists, the previous contents are copied to "<path>~".
+ * Returns 1 on success; on failure returns 0 and writes a reason into `err`. */
+int cody_doc_save_file_ex(const CodyDoc *d, const char *path, int backup, CPLUS_NULLABLE char *err, int errcap);
+int cody_path_writable(const char *path);
+int cody_doc_set_text(CPLUS_NULLABLE CodyDoc *d, CPLUS_NULLABLE const char *text, uint32_t len);
+uint32_t cody_to_string(const CodyDoc *d, char *out, uint32_t cap);
+int cody_doc_set_eol(CodyDoc *d, int eol);
+int cody_doc_detect_eol(const char *buf, uint32_t len);
+
+/* --------------------------------------------------------------- editing */
+int cody_insert(CPLUS_NULLABLE CodyDoc *d, uint32_t pos, CPLUS_NULLABLE const char *text, uint32_t len);
+int cody_delete(CPLUS_NULLABLE CodyDoc *d, uint32_t pos, uint32_t len);
+int cody_replace_at(CodyDoc *d, uint32_t pos, uint32_t old_len, CPLUS_NULLABLE const char *text, uint32_t new_len);
+void cody_undo_begin(CodyDoc *d);
+void cody_undo_end(CodyDoc *d);
+int cody_undo(CPLUS_NULLABLE CodyDoc *d);
+int cody_redo(CPLUS_NULLABLE CodyDoc *d);
+int cody_can_undo(const CodyDoc *d);
+int cody_can_redo(const CodyDoc *d);
+uint32_t cody_copy_range(const CodyDoc *d, uint32_t pos, uint32_t len, CPLUS_NULLABLE char *out, uint32_t cap);
+uint32_t cody_char_at(const CodyDoc *d, uint32_t pos);
+
+/* ----------------------------------------------------------- line access */
+void cody_ensure_lines(CodyDoc *d);
+uint32_t cody_line_count(CodyDoc *d);
+uint32_t cody_line_of(CodyDoc *d, uint32_t pos);
+uint32_t cody_line_start(CodyDoc *d, uint32_t line);
+uint32_t cody_line_end(CodyDoc *d, uint32_t line);
+uint32_t cody_pos_of_line_col(CodyDoc *d, uint32_t line, uint32_t col);
+void cody_stats_bytes(CPLUS_NULLABLE const char *text, size_t len, CPLUS_NULLABLE int *lines, CPLUS_NULLABLE int *words, CPLUS_NULLABLE int *chars);
+void cody_doc_stats(CodyDoc *d, CPLUS_NULLABLE int *lines, CPLUS_NULLABLE int *words, CPLUS_NULLABLE int *chars);
+
+/* ----------------------------------------------------------- find/replace */
+typedef struct {
+    uint32_t pos;
+    uint32_t len;
+    int index;
+    int total;
+} CodyMatch;
+
+int cody_find(const CodyDoc *d, const char *q, uint32_t from, int backward, int wrap, int ignore_case, CPLUS_NULLABLE uint32_t *out_pos);
+int cody_find_from(const CodyDoc *d, const char *q, uint32_t from, int backward, int wrap, int ignore_case, CPLUS_NULLABLE CodyMatch *out);
+int cody_count_matches(const CodyDoc *d, const char *q, int ignore_case);
+int cody_replace_all(CodyDoc *d, const char *q, const char *repl, int ignore_case);
+int cody_replace_one(CodyDoc *d, uint32_t pos, const char *q, const char *repl);
+
+/* ------------------------------------------------------------ regex engine */
+typedef struct {
+    uint32_t pos;
+    uint32_t len;
+    uint32_t gpos[10];
+    uint32_t glen[10];
+    int ngroups;
+    int index;
+    int total;
+} CodyRegexMatch;
+
+int cody_regex_valid(const char *pattern);
+int cody_regex_find_from(const CodyDoc *d, const char *pattern, uint32_t from, int backward, int wrap, int icase, CPLUS_NULLABLE CodyRegexMatch *out);
+int cody_regex_count(const CodyDoc *d, const char *pattern, int icase);
+int cody_regex_replace_all(CodyDoc *d, const char *pattern, const char *repl, int icase);
+int cody_regex_replace_one(CodyDoc *d, uint32_t pos, const char *pattern, const char *repl, int icase);
+
+/* ----------------------------------------------------------- line operations */
+typedef enum {
+    CODY_LINEOP_DUPLICATE = 1,
+    CODY_LINEOP_MOVE_UP,
+    CODY_LINEOP_MOVE_DOWN,
+    CODY_LINEOP_COMMENT,
+    CODY_LINEOP_INDENT,
+    CODY_LINEOP_OUTDENT,
+    CODY_LINEOP_DELETE,
+    CODY_LINEOP_TRIM
+} CodyLineOp;
+
+const char *cody_comment_prefix(const char *path);
+int cody_line_op(CodyDoc *d, int op, uint32_t sel_lo, uint32_t sel_hi, const char *comment_prefix, int tab_width, CPLUS_NULLABLE uint32_t *out_lo, CPLUS_NULLABLE uint32_t *out_hi);
+
+/* --------------------------------------------------------------- settings */
+#define CODY_MAX_SESSION_FILES 16
+typedef struct {
+    int theme;
+    int font_pt;
+    int wrap;
+    int sidebar;
+    int restore_session;
+    int tab_width;
+    int find_regex;
+    int active_tab;
+    char workspace[CODY_PATH_MAX];
+    int nsession;
+    char session[CODY_MAX_SESSION_FILES][CODY_PATH_MAX];
+} CodySettings;
+
+void cody_settings_defaults(CodySettings *s);
+int cody_settings_load(CodySettings *s);
+int cody_settings_save(const CodySettings *s);
+void cody_settings_path(char *out, int cap);
+int cody_theme_from_name(const char *name);
+const char *cody_theme_name(int theme);
+
+/* ---------------------------------------------------------------- PNG output */
+int cody_write_png(const char *path, int w, int h, const unsigned char *rgba);
+
+/* ----------------------------------------------------- syntax highlighting */
+typedef enum {
+    CODY_LANG_TEXT = 0,
+    CODY_LANG_C,
+    CODY_LANG_PYTHON,
+    CODY_LANG_JS,
+    CODY_LANG_JSON,
+    CODY_LANG_MARKDOWN,
+    CODY_LANG_SHELL,
+    CODY_LANG_COUNT
+} CodyLang;
+
+typedef enum {
+    CODY_ST_NORMAL = 0,
+    CODY_ST_KEYWORD,
+    CODY_ST_STRING,
+    CODY_ST_COMMENT,
+    CODY_ST_NUMBER,
+    CODY_ST_TYPE,
+    CODY_ST_PREPROC,
+    CODY_ST_HEADING,
+    CODY_ST_COUNT
+} CodyStyle;
+
+CodyLang cody_lang_from_path(const char *path);
+/* Extension first, then a shebang / first-line sniff of the head bytes. */
+CodyLang cody_lang_detect(const char *path, CPLUS_NULLABLE const char *head, uint32_t len);
+const char *cody_lang_name(CodyLang lang);
+int cody_hl_line(CodyLang lang, CPLUS_NULLABLE const char *line, int len, int state_in, CPLUS_NULLABLE uint8_t *styles, CPLUS_NULLABLE int *state_out);
+
+/* ----------------------------------------------------- code-editor helpers */
+/* Indentation style of a buffer: tabs vs spaces and the space width (2/3/4/8).
+ * Returns 1 when at least one indented line was seen, 0 for the 4-space default. */
+int cody_detect_indent(const char *buf, uint32_t len, CPLUS_NULLABLE int *out_tabs, CPLUS_NULLABLE int *out_width);
+/* Same for a document (scans up to the first 64 KiB of text). */
+int cody_doc_indent(const CodyDoc *d, CPLUS_NULLABLE int *out_tabs, CPLUS_NULLABLE int *out_width);
+/* Bracket pair around the cursor: looks at the byte at `pos` and at `pos - 1`.
+ * Returns 1 and writes the offsets of the matching ( ) [ ] { } pair; 0 when the
+ * cursor is not next to a bracket or the pair is unbalanced. */
+int cody_match_bracket(const CodyDoc *d, uint32_t pos, CPLUS_NULLABLE uint32_t *out_open, CPLUS_NULLABLE uint32_t *out_close);
+
+/* ----------------------------------------------------------- workspace tree */
+typedef struct {
+    char name[256];
+    char path[CODY_PATH_MAX];
+    int is_dir;
+    int depth;
+} CodyTreeEntry;
+
+typedef struct {
+    char name[256];
+    char path[CODY_PATH_MAX];
+    int is_dir;
+} CodyDirEntry;
+
+int cody_dir_list(const char *dir, CPLUS_NULLABLE CodyDirEntry *out, int max);
+int cody_tree_build(const char *root, CPLUS_NULLABLE CodyTreeEntry *out, int max, int max_depth);
+int cody_path_is_dir(const char *path);
+const char *cody_basename_ptr(const char *path);
+void cody_parent_dir(const char *path, char *out, int cap);
+void cody_join_path(const char *a, const char *b, char *out, int cap);
+int cody_mkdirs(const char *dir);
+
+/* ------------------------------------------------------------ recent files */
+int cody_recent_load(CPLUS_NULLABLE char *out, int entry_cap, int max);
+void cody_recent_add(const char *path);
+void cody_recent_remove(const char *path);
+
+/* -------------------------------------------------------------- benchmarks */
+int cody_bench_run(const char *path, int iterations);
+int cody_bench_ui_run(const char *path, int frames);
+
+/* RAII guard for a document handle on a scope (CLI entry points, tools): the
+ * document is released when the local leaves scope, early returns included. */
+class CodyDocRef {
+    CPLUS_NULLABLE CodyDoc *doc;
+
+    CodyDocRef(void) { this->doc = NULL; }
+
+    int open(const char *path) {
+        this->doc = cody_doc_from_file(path);
+        return this->doc != NULL;
+    }
+
+    int adopt(CPLUS_NULLABLE CodyDoc *d) {
+        this->doc = d;
+        return this->doc != NULL;
+    }
+
+    CPLUS_NULLABLE CodyDoc *get(void) { return this->doc; }
+
+    void drop(void) {
+        if (this->doc != NULL) cody_doc_free(this->doc);
+        this->doc = NULL;
+    }
+};
+
+CPLUS_NULLABLE const char *cody_selftest_run(void);
+void cody_run_gui(CPLUS_NULLABLE const char *path, CPLUS_NULLABLE const char *folder);
+void cody_gui_set_screenshot(const char *out, const char *scene);
+void cody_gui_add_file(const char *path);
+
+#endif

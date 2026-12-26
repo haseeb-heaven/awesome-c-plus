@@ -124,9 +124,9 @@ test('every screenshot resolves to a real PNG file', () => {
 
 test('showcase apps marked browser have a real wasm module in the player catalog', () => {
   const demos = loadDemos().filter((demo) => demo.origin !== 'c-plus' && demo.mode === 'browser');
-  assert.equal(demos.length, 13, 'expected the 13 WebAssembly showcase projects');
+  assert.equal(demos.length, 14, 'expected the 14 WebAssembly showcase projects');
   const wasmIds = new Set(demos.map((demo) => demo.wasm));
-  for (const id of ['snake', 'maze-3d', 'retro-maze-3d', 'pacman', 'tic-tac-toe', 'doom', 'cgimp']) {
+  for (const id of ['snake', 'maze-3d', 'retro-maze-3d', 'pacman', 'tic-tac-toe', 'doom', 'cgimp', 'cody']) {
     assert.ok(wasmIds.has(id), 'missing browser-playable project: ' + id);
   }
   const catalogIds = playerCatalogIds();
@@ -166,7 +166,7 @@ test('every native-only project is honestly marked with a reason and run command
   const demos = loadDemos();
   for (const id of [
     'catatui', 'rivet-actors', 'stillroom-backend', 'macos-computer-use',
-    'cplus-anything', 'smoo', 'cbrowser', 'macos-launcher', 'theos-reader',
+    'cplus-anything', 'cbrowser', 'macos-launcher', 'theos-reader',
     'olive-sdl', 'olive-still', 'nuklear-gui', 'microui', 'sokol-cube'
   ]) {
     const demo = demos.find((item) => item.id === id);

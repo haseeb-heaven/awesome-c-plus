@@ -52,7 +52,7 @@ Source: [PROJECT_INVENTORY.json](PROJECT_INVENTORY.json), [PROJECT_QUALITY_REPOR
 | Modern C+ adoption | 30 YES / 32 PARTIAL / 12 NO (74 projects) |
 | Raw allocation sites | 3,119 across 55 projects (`malloc`/`calloc`/`realloc`/`free`/`strdup`) |
 
-Changes since the audit snapshot (`d192974`): `cwasm` shipped (#102, HAS-31); `cgimp` WASM (#107), `cbrowser` production (#109), `smoo` production (#110), `theos-reader` production (#111) merged; README now states 75 projects, matching the tree. Still open and re-verified: the release table claims, `continue-on-error`, "memory-safe" wording, the five missing `--sanitize=none` flags, the three games' missing tests/benchmarks/build.ps1 (they now have `wasm/` builds and a `.png` in their own folder), and `cedit`'s missing benchmark.
+Changes since the audit snapshot (`d192974`): `cwasm` shipped (#102, HAS-31); `cgimp` WASM (#107), `cbrowser` production (#109), `cody` production (#110), `theos-reader` production (#111) merged; README now states 75 projects, matching the tree. Still open and re-verified: the release table claims, `continue-on-error`, "memory-safe" wording, the five missing `--sanitize=none` flags, the three games' missing tests/benchmarks/build.ps1 (they now have `wasm/` builds and a `.png` in their own folder), and `cedit`'s missing benchmark.
 
 ## 3. Severity model
 
@@ -114,7 +114,7 @@ Format per finding: **Sources → Affected files → Evidence → Recommended fi
 ### MA-03 [P0] — Test suite is not green
 
 - **Sources:** A2-PQ-004, A2-PQ-005, A2-PQ-006, A2-PQ-007, A2-PQ-009. Evidence: [PROJECT_QUALITY_REPORT.md](PROJECT_QUALITY_REPORT.md).
-- **Affected files:** `tests/cformat/`, `tests/stillroom-backend/`, `tests/pacman/`, GUI test suites (`tests/cblender`, `cbrowser`, `cdbstudio`, `cobs`, `cpostman`, `cstudio`, `macos-computer-use`, `macos-launcher`, `sewing-pattern`, `smoo`, `theos-reader`), `scripts/test-all.sh`.
+- **Affected files:** `tests/cformat/`, `tests/stillroom-backend/`, `tests/pacman/`, GUI test suites (`tests/cblender`, `cbrowser`, `cdbstudio`, `cobs`, `cpostman`, `cstudio`, `macos-computer-use`, `macos-launcher`, `sewing-pattern`, `cody`, `theos-reader`), `scripts/test-all.sh`.
 - **Evidence:** 61/75 ok, 14 failed. `cformat` idempotency test parses intentionally invalid `apps/clsp/examples/broken.cp`; `stillroom-backend` expected message differs from server output; `pacman` WASM gameplay assertions fail after scripted input; 11 projects fail only GUI/window/ScreenCaptureKit tests while `CGSSessionScreenIsLocked=true`.
 - **Fix:** exclude the broken fixture from the positive corpus; align stillroom message with the documented API; repair pacman's scripted-input assertion; add a lock/display preflight that skips GUI tests with a reason while still running headless tests; emit `tests/results.json`.
 - **Acceptance:** `scripts/test-all.sh` exits 0 unlocked and locked (with explicit skips); no project silently omitted; summary JSON lists pass/fail/skip per project.
@@ -170,7 +170,7 @@ Format per finding: **Sources → Affected files → Evidence → Recommended fi
 
 - **Sources:** A2-BM-004, 005, 006, 007, 008, 010, 011, 012, 014, A2-PQ-009. Evidence: [BENCHMARK_AUDIT.md](BENCHMARK_AUDIT.md).
 - **Affected files:** `benchmarks/*`, `benchmarks/compare/cli.md`.
-- **Evidence:** statistic varies (best-of/single run where peers use medians) across `cgimp`, `chtop`, `ctmux`, `cgit`, `cvi`, `smoo`, `cmemcached`, `cnginx`, `ckafka`; host load and machine spec disclosed unevenly; flags/baseline versions not recorded; verdict contradictions for rivet-actors (1.5x slower vs 1.93x faster), cplusdb (4.5x vs 1.20x), stillroom-backend (1.7x vs 1.23x); cbison uses Bison 2.3.
+- **Evidence:** statistic varies (best-of/single run where peers use medians) across `cgimp`, `chtop`, `ctmux`, `cgit`, `cvi`, `cody`, `cmemcached`, `cnginx`, `ckafka`; host load and machine spec disclosed unevenly; flags/baseline versions not recorded; verdict contradictions for rivet-actors (1.5x slower vs 1.93x faster), cplusdb (4.5x vs 1.20x), stillroom-backend (1.7x vs 1.23x); cbison uses Bison 2.3.
 - **Fix:** standardise on median-of-N with stated warm-up; record machine/OS/compiler/baseline version/host load in every `results.md`; regenerate flagged single-run rows; reconcile `benchmarks/compare/cli.md` with per-project results or delete stale rows.
 - **Acceptance:** methodology doc exists; no results file relies on a single run without a stated reason; zero cross-document verdict conflicts.
 - **Workstream:** 2E.

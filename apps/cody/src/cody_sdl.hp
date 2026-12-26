@@ -1,0 +1,46 @@
+/*
+ * cody_sdl.hp — RAII owner for the SDL window + renderer of the Cody UI.
+ * Included by cody_ui.cp after <SDL3/SDL.h>.
+ */
+#ifndef CODY_SDL_HP
+#define CODY_SDL_HP
+#include <SDL3/SDL.h>
+
+/* Owns the SDL window and renderer of one editor session. drop() tears them
+ * down (and SDL itself) when the local leaves scope, so every exit from
+ * cody_run_gui releases them without repeating the teardown. */
+class SdlSession {
+    CPLUS_NULLABLE SDL_Window *win;
+    CPLUS_NULLABLE SDL_Renderer *ren;
+    int initialised;
+
+    SdlSession(void) {
+        this->win = NULL;
+        this->ren = NULL;
+        this->initialised = 0;
+    }
+
+    int open(int w, int h, int software) {
+        if (!SDL_Init(SDL_INIT_VIDEO)) return 0;
+        this->initialised = 1;
+        this->win = SDL_CreateWindow("Cody", w, h, SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+        if (this->win == NULL) return 0;
+        if (software) SDL_SetHint(SDL_HINT_RENDER_DRIVER, "software");
+        this->ren = SDL_CreateRenderer(this->win, NULL);
+        return this->ren != NULL;
+    }
+
+    CPLUS_NULLABLE SDL_Window *window(void) { return this->win; }
+    CPLUS_NULLABLE SDL_Renderer *renderer(void) { return this->ren; }
+
+    void drop(void) {
+        if (this->ren != NULL) SDL_DestroyRenderer(this->ren);
+        if (this->win != NULL) SDL_DestroyWindow(this->win);
+        if (this->initialised) SDL_Quit();
+        this->ren = NULL;
+        this->win = NULL;
+        this->initialised = 0;
+    }
+};
+
+#endif

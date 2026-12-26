@@ -63,7 +63,7 @@ generation tags on raw pointers, and C interop is trusted by default.
   `--no-werror` and links it; C+ AST/ownership analysis and `--strict` do not
   run on that path.
 - Six Objective-C shims (3,479 lines) wrap macOS AppKit/WebKit/CoreGraphics APIs
-  for `smoo`, `cbrowser`, `cobs`, `macos-computer-use`, `macos-launcher` and the
+  for `cody`, `cbrowser`, `cobs`, `macos-computer-use`, `macos-launcher` and the
   `termshot` tool. They compile with Clang outside the C+ analyser, and the
   unverifiable pointer extents at those boundaries are only warnings.
 

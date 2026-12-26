@@ -85,7 +85,7 @@ Homebrew library — install those before running the affected project:
 
 | Library | Projects (committed `dist/` binaries) | Install |
 | --- | --- | --- |
-| `libSDL3.0.dylib` | 20 windowed apps and games: `caudacity`, `cblender`, `cdbstudio`, `cedit`, `cgimp`, `cinkscape`, `cobs`, `cpostman`, `cstudio`, `cwriter`, `fleam-ide`, `macos-launcher`, `sewing-pattern`, `smoo`, `theos-reader`, `tic-tac-toe`, `doom-cplus`, `formula-cplus`, `pacman` | `brew install sdl3` |
+| `libSDL3.0.dylib` | 20 windowed apps and games: `caudacity`, `cblender`, `cdbstudio`, `cedit`, `cgimp`, `cinkscape`, `cobs`, `cpostman`, `cstudio`, `cwriter`, `fleam-ide`, `macos-launcher`, `sewing-pattern`, `cody`, `theos-reader`, `tic-tac-toe`, `doom-cplus`, `formula-cplus`, `pacman` | `brew install sdl3` |
 | `openssl@4` (`libssl`, `libcrypto`) | `ccurl`, `cnginx`, `cssh` | `brew install openssl@4` |
 | `libcurl` | `cpostman` | `brew install curl` |
 | `libclang_rt.ubsan_osx_dynamic.dylib` | `cmemcached`, `tic-tac-toe` (their build scripts omit `--sanitize=none`) | `brew install llvm` |
@@ -182,7 +182,7 @@ build and README only, and `cedit` has no benchmark table.
 | **[apps/csql-parser](apps/csql-parser/README.md)** — SQL lexer, parser, AST and pretty-printer (SQLite / DuckDB / PostgreSQL core)<br><sub>Parse 263 KiB SQL corpus · **C+ faster 16x**</sub> | <img src="docs/screenshots/csql-parser/session.png" width="360" alt="csql-parser screenshot"> |
 | **[apps/ctreesitter](apps/ctreesitter/README.md)** — Incremental syntax parsing framework: grammar DSL → parser, CST with byte ranges, query API for highlights/symbols; JSON and C subset grammars<br><sub>Full JSON parse, 872 KB · **C+ slower 4.2x**</sub> | <img src="docs/screenshots/ctreesitter/session.png" width="360" alt="ctreesitter screenshot"> |
 | **[apps/clsp](apps/clsp/README.md)** — Language Server Protocol framework in Modern C+: JSON-RPC 2.0 stdio transport, dispatcher, LSP server with JSON and C+ sample analyzers<br><sub>Check 2.10 MB JSON · **C+ slower 1.4x**</sub> | <img src="docs/screenshots/clsp/session.png" width="360" alt="clsp screenshot"> |
-| **[apps/cwasm](apps/cwasm/README.md)** — WebAssembly binary reader, validator and dissector in Modern C+: all sections, LEB128, core + SIMD instruction decoding, spec stack-typing validator, WAT-like disassembly, name section, canonical recode<br><sub>Validate 1 MB wasm corpus · **Original faster 3.0x**</sub> | <img src="docs/screenshots/cwasm/validate-corpus.png" width="360" alt="cwasm screenshot"> |
+| **[apps/cwasm](apps/cwasm/README.md)** — WebAssembly binary reader, validator and dissector in Modern C+: all sections, LEB128, core + SIMD instruction decoding, spec stack-typing validator, WAT-like disassembly, name section, canonical recode<br><sub>Validate 1 MB wasm corpus · **C+ slower 3.0x**</sub> | <img src="docs/screenshots/cwasm/validate-corpus.png" width="360" alt="cwasm screenshot"> |
 
 ### Databases & storage
 
@@ -245,7 +245,7 @@ build and README only, and `cedit` has no benchmark table.
 
 | Project | Screenshot |
 | --- | --- |
-| **[apps/smoo](apps/smoo/README.md)** — Native text editor: tabs (drag reorder), workspace tree, regex find/replace, line operations, syntax highlighting, command palette, themes, preferences screen, atomic save + backup, session restore, piece-table buffer<br><sub>Case-insensitive match count, 5 MB · **C+ slower 2.4x**</sub> | <img src="docs/screenshots/smoo/smoo-editor.png" width="360" alt="smoo screenshot"> |
+| **[apps/cody](apps/cody/README.md)** — Code editor in Modern C+: tabs (drag reorder), workspace tree, regex find/replace, line operations, syntax highlighting, indent detection, bracket matching, go-to-line, command palette, themes, preferences screen, atomic save + backup, session restore, piece-table buffer — SDL3 GUI + headless CLI + **browser WASM** (Play at `web/index.html?app=cody`)<br><sub>Case-insensitive match count, 5 MB · **C+ slower 1.3x**</sub> | <img src="docs/screenshots/cody/cody-editor.png" width="360" alt="cody screenshot"> |
 | **[apps/fleam-ide](apps/fleam-ide/README.md)** — Full SDL3 desktop IDE for C+ / Blood in Modern C+ (port of anartz/Blood-Ide): tabs, explorer, find/replace, completion, hover, go-to-definition, LSP, diagnostics, lldb-dap debugger, run/test, themes, i18n<br><sub>Index 200-file project · `0.013 s`</sub> | <img src="docs/screenshots/fleam-ide/01-editor.png" width="360" alt="fleam-ide screenshot"> |
 | **[apps/cemacs](apps/cemacs/README.md)** — Emacs-style extensible terminal editor: buffers, windows, keymaps, major/minor modes, incremental search, dired, C+ mini-language init scripting<br><sub>Startup · **C+ faster 76x**</sub> | <img src="docs/screenshots/cemacs/cemacs-editing.png" width="360" alt="cemacs screenshot"> |
 | **[apps/cstudio](apps/cstudio/README.md)** — Native SDL3 development studio (IDE): explorer, tabbed highlighted editor, outline, find/replace, pty terminal, build/test runner, compiler diagnostics, LLDB debugger, LSP client/server, themes<br><sub>Project search over 206 kB · **C+ slower 1.4x**</sub> | <img src="docs/screenshots/cstudio/editor.png" width="360" alt="cstudio screenshot"> |
@@ -280,9 +280,12 @@ build and README only, and `cedit` has no benchmark table.
 canvas (formula-cplus, snake, maze-3d, retro-maze-3d, pacman,
 **tic-tac-toe** — mouse hover/click plus keyboard and minimax AI — and
 **doom-cplus**, the real DOOM Episode 1 with FM-synth audio) with keyboard,
-swipe, on-screen D-pad and pointer input, **1 image editor** renders to a
-canvas (**cgimp** — brush/pencil/eraser/fill, rect and lasso selection, crop,
-filters, layers, undo/redo and PNG export), and **5 CLI tools** run behind a
+swipe, on-screen D-pad and pointer input, **1 code editor** renders to a
+canvas (**cody** — a piece-table document, find & replace with regex, syntax
+highlighting, line operations, indent detection and bracket matching),
+**1 image editor** renders to a canvas (**cgimp** — brush/pencil/eraser/fill,
+rect and lasso selection, crop, filters, layers, undo/redo and PNG export),
+and **5 CLI tools** run behind a
 small terminal (uq, cpython, cplusdb, mu --mock, cpip). Every
 `.wasm` under `web/wasm/` is compiled from the same Modern C+ sources as the
 native binaries — `c+ --emit-c`, then `clang --target=wasm32 -nostdlib` with
@@ -297,6 +300,8 @@ window/audio layer and driven by keyboard input in the browser (W/S
 throttle/brake, A/D steer, Shift boost, C camera, P pit, R reset, Esc pause).
 
 ▶ **[Play cgimp in the browser](https://haseeb-heaven.github.io/awesome-c-plus/index.html?app=cgimp)** — the raster image editor: the shared `cgimp_doc.hp` core (layers, selections, stroke engine, filters, geometry, undo/redo) compiled to wasm; load the bundled landscape sample, paint, select, filter, add layers and **Export PNG**.
+
+▶ **[Play cody in the browser](https://haseeb-heaven.github.io/awesome-c-plus/index.html?app=cody)** — the code editor: the shared `cody_engine.hp` core (piece-table buffer, undo/redo, find & replace with regex, highlighting, line operations, indent detection, bracket matching) compiled to wasm; type in the editor, search, toggle a line comment, switch tabs.
 
 ▶ **[Play doom-cplus in the browser](https://haseeb-heaven.github.io/awesome-c-plus/index.html?app=doom)** — or open the [showcase gallery](https://haseeb-heaven.github.io/awesome-c-plus/showcase/) and click **Run in browser**. DOOM's shareware `doom1.wad` is shipped as a static asset at
 `web/wasm/doom1.wad` and fetched by the page (so the wasm stays 66 KB); the
@@ -378,7 +383,7 @@ table, method and baseline details.
 | **[ctools](benchmarks/ctools/results.md)** | Install all shims | 0.042 | 0.00513 | C+ faster 8.1x |
 | **[ctreesitter](benchmarks/ctreesitter/results.md)** | Full JSON parse, 872 KB | 0.013 | 0.053 | C+ slower 4.2x |
 | **[cvi](benchmarks/cvi/results.md)** | Open 10,000-line file, quit | 0.023 | 0.00605 | C+ faster 3.8x |
-| **[cwasm](benchmarks/cwasm/results.md)** | Decode + validate 1 MB wasm corpus | 0.00320 | 0.00949 | Original faster 3.0x |
+| **[cwasm](benchmarks/cwasm/results.md)** | Decode + validate 1 MB wasm corpus | 0.00320 | 0.00949 | C+ slower 3.0x |
 | **[cwget](benchmarks/cwget/results.md)** | Resume 8 MiB download | 0.169 | 0.065 | C+ faster 2.6x |
 | **[cwireshark](benchmarks/cwireshark/results.md)** | Dissect + table, 200k packets | 0.043 | 0.698 | C+ slower 16x |
 | **[cwriter](benchmarks/cwriter/results.md)** | Markdown to HTML, 189 KB | 7.19 | 0.157 | C+ faster 46x |
@@ -391,7 +396,7 @@ table, method and baseline details.
 | **[pacman](benchmarks/pacman/results.md)** | 900 frames at 672x864 | — | 0.159 | — |
 | **[rivet-actors](benchmarks/rivet-actors/results.md)** | 2,000 sends, one connection | 0.094 | 0.142 | C+ slower 1.5x |
 | **[sewing-pattern](benchmarks/sewing-pattern/results.md)** | 20,000-step cloth simulation | — | 7.21 | — |
-| **[smoo](benchmarks/smoo/results.md)** | Case-insensitive match count, 5 MB | 0.00570 | 0.01382 | C+ slower 2.4x |
+| **[cody](benchmarks/cody/results.md)** | Case-insensitive match count, 5 MB | 0.00562 | 0.00717 | C+ slower 1.3x |
 | **[stillroom-backend](benchmarks/stillroom-backend/results.md)** | 5,000 sequential GETs | 1.20 | 0.714 | C+ faster 1.7x |
 | **[theos-reader](benchmarks/theos-reader/results.md)** | Open + index 2.2 MB book | 0.03159 | 0.01393 | C+ faster 2.3x |
 | **[tic-tac-toe](benchmarks/tic-tac-toe/results.md)** | 200 Impossible-AI games | — | 0.356 | — |

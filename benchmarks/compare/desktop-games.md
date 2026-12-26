@@ -17,7 +17,7 @@ release binaries built by each project's `build.sh`; baselines are Python 3.9.6 
 
 | Name | Binary Size | RAM Usage | Disk Usage | C+ Faster/Slower |
 | --- | --- | --- | --- | --- |
-| [smoo](../smoo/results.md) | 121 KB vs 198 KB python3 + Tk script (1.6x smaller) | 84.2 MB vs 65.2 MB (1.3x more) | 121 KB vs 23.7 MB (201x smaller) | 1.13x faster (GUI startup) |
+| [cody](../cody/results.md) | 121 KB vs 198 KB python3 + Tk script (1.6x smaller) | 84.2 MB vs 65.2 MB (1.3x more) | 121 KB vs 23.7 MB (201x smaller) | 1.13x faster (GUI startup) |
 | [cbrowser](../cbrowser/results.md) | 99 KB vs 60 KB Swift app binary (1.7x bigger) | 74.0 MB vs 110.2 MB (1.5x less) | 99 KB vs 4.4 MB (45x smaller) | 1.56x faster (GUI startup) |
 | [macos-launcher](../macos-launcher/results.md) | 119 KB vs 214 KB mdfind (1.8x smaller) | 17.5 MB vs 3.5 MB (5.0x more) | 119 KB vs 2.2 MB (19x smaller) | 11.91x faster (cold CLI query) |
 | [theos-reader](../theos-reader/results.md) | 121 KB vs 199 KB python3 + reader script (1.6x smaller) | 17.6 MB vs 16.6 MB (1.1x more) | 121 KB vs 23.7 MB (201x smaller) | 7.02x faster (frame layout) |
@@ -28,7 +28,7 @@ release binaries built by each project's `build.sh`; baselines are Python 3.9.6 
 
 ## Per-project results
 
-- **smoo** — Open a 150 KB text file; cold GUI start (launch -> window ready) and idle RSS after 2.5 s. C+ **160.95 ms** vs Python 3.9 + Tkinter text editor **181.51 ms** → **1.13x faster**. RAM 84.2 MB vs 65.2 MB; binary 121 KB vs baseline footprint 23.7 MB (201x smaller on disk).
+- **cody** — Open a 150 KB text file; cold GUI start (launch -> window ready) and idle RSS after 2.5 s. C+ **160.95 ms** vs Python 3.9 + Tkinter text editor **181.51 ms** → **1.13x faster**. RAM 84.2 MB vs 65.2 MB; binary 121 KB vs baseline footprint 23.7 MB (201x smaller on disk).
 - **cbrowser** — Open local home.html; cold GUI start (launch -> window ready), idle RSS after 5 s. C+ **169.98 ms** vs Swift 6.4 AppKit + WKWebView (WebKit) app **265.40 ms** → **1.56x faster**. RAM 74.0 MB vs 110.2 MB; binary 99 KB vs baseline footprint 4.4 MB (45x smaller on disk).
 - **macos-launcher** — Cold CLI query for 'chr' across installed applications (process start + scan + rank). C+ **14.47 ms** vs macOS Spotlight (mdfind CLI) **172.39 ms** → **11.91x faster**. RAM 17.5 MB vs 3.5 MB; binary 119 KB vs baseline footprint 2.2 MB (19x smaller on disk).
 - **theos-reader** — Layout 42 visible rows per frame over a 224 KB / 1,439-line text file (CPU ms per frame). C+ **2.93 µs** vs Python 3.9 line-index + 42-row layout baseline **20.53 µs** → **7.02x faster**. RAM 17.6 MB vs 16.6 MB; binary 121 KB vs baseline footprint 23.7 MB (201x smaller on disk).
@@ -59,7 +59,7 @@ comparing the WebContent PID set before/after the run). Linux/WASM/emulator demo
 of the named workload are not counted.
 
 **Footprints (`baseline_footprint_bytes` / Disk Usage).** Sums measured on this machine with `du`:
-- Python stacks (smoo, theos-reader, sewing-pattern): `python3` binary 200,560 B +
+- Python stacks (cody, theos-reader, sewing-pattern): `python3` binary 200,560 B +
   `Python3.framework` 21.2 MB (libpython + stdlib) + `Tcl.framework` 1.6 MB + `Tk.framework` 1.2 MB
   = ~24.8 MB (23.7 MiB).
 - Node stacks (all Node game baselines, crow-flock): `node` launcher 33,640 B +
@@ -71,7 +71,7 @@ of the named workload are not counted.
   windowed builds; SDL3 is not included).
 
 **Baselines (all in `benchmarks/compare/baselines/`).**
-- `smoo_tk.py` — Tkinter text editor loading the same 150 KB sample file. Tk cannot enter its
+- `cody_tk.py` — Tkinter text editor loading the same 150 KB sample file. Tk cannot enter its
   mainloop in this non-interactive shell session, so the baseline constructs and populates the
   window, prints `READY` (startup = spawn → READY) and idles; its edit workload (150 KB insert,
   delete, undo, save) is timed with CPU time. `--selftest` on the C+ side is the closest equivalent
@@ -101,7 +101,7 @@ of the named workload are not counted.
   (Node, same spatial-grid algorithm) and `baseline.py` (Python).
 
 **Entries where C+ is slower.** doom-cplus (0.94x vs the Node raycast kernel), and the GUI-idle
-RAM comparisons for smoo and the Python-based CLIs (C+ links SDL3 for its window and uses more
+RAM comparisons for cody and the Python-based CLIs (C+ links SDL3 for its window and uses more
 idle RSS than pure Tkinter/mdfind). formula-cplus was 0.51x against the Node kernel of its old
 top-down renderer; that row is now reported as not compared (see its per-project entry). These are
 reported as measured rather than smoothed over.

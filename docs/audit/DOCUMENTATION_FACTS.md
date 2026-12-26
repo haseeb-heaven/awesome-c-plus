@@ -76,8 +76,8 @@ Companion to the four required deliverables (`SAFETY_GUARANTEES.md`, `PLATFORM_S
 ### A3-DOC-07 — Windows/Linux statements in BUILDING disagree with scripts
 - **Severity:** MEDIUM · **Cross-ref:** `A3-PLAT-05`
 - **Affected files:** `docs/BUILDING.md:211-216`
-- **Reproduction:** `sed -n '16,35p' apps/smoo/build.sh`; `grep -n 'Linux' apps/cobs/README.md`
-- **Evidence:** BUILDING lists `smoo` among projects whose AppKit shim has no non-macOS stub; `smoo/build.sh` has an explicit non-Darwin SDL3 branch and `smoo` README documents Linux support. The list omits `cobs` (macOS-only) and fails to note `theos-reader`/`sewing-pattern` hard-coded `/opt/homebrew` paths.
+- **Reproduction:** `sed -n '16,35p' apps/cody/build.sh`; `grep -n 'Linux' apps/cobs/README.md`
+- **Evidence:** BUILDING lists `cody` among projects whose AppKit shim has no non-macOS stub; `cody/build.sh` has an explicit non-Darwin SDL3 branch and `cody` README documents Linux support. The list omits `cobs` (macOS-only) and fails to note `theos-reader`/`sewing-pattern` hard-coded `/opt/homebrew` paths.
 - **Recommended fix:** Derive the platform note from scripts/README platform sections (the matrix in `PLATFORM_SUPPORT_MATRIX.md` can be the source).
 - **Acceptance criteria:** BUILDING's Linux notes match the build scripts.
 - **Workstream:** docs
@@ -181,7 +181,7 @@ The following are **not** findings (checked and true), recorded so the audit is 
 | `web/index.html` has 8 game WASM entries + 5 CLI entries, 13 `.wasm` files exist | `ls web/wasm/*.wasm` (13) and `web/build-wasm.sh:164-165` | true |
 | DOOM wasm "66 KB" | `web/wasm/doom.wasm` = 68,318 B (66.7 KiB) | true |
 | Showcase gallery and WASM tests pass | `node tests/showcase/test_showcase.mjs` → 12 passed; `python3 -m unittest tests/wasm/test_wasm.py` → 7 tests OK | true |
-| Windowed binaries accept `--selftest` headless | ran all 14 available windowed dist binaries with `SDL_VIDEODRIVER=dummy --selftest` | all rc=0 (e.g. cwriter 70/70, smoo 95/95, cbrowser 18/18, tic-tac-toe 29/0) |
+| Windowed binaries accept `--selftest` headless | ran all 14 available windowed dist binaries with `SDL_VIDEODRIVER=dummy --selftest` | all rc=0 (e.g. cwriter 70/70, cody 95/95, cbrowser 18/18, tic-tac-toe 29/0) |
 | Screenshots exist per project in `docs/screenshots/<project>/` | directory scan | 71 of 74 (missing the three WASM-only games, `A3-PLAT-02`) |
 | 70 of 75 `build.sh` pass `--sanitize=none` | `grep -l` | true (exceptions listed in `A3-SAFE-04`) |
 | No `--legacy-c` is passed by any build script | `grep` (only 2 comments mention it) | true |
