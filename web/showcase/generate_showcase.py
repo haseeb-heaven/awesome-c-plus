@@ -180,6 +180,16 @@ PROJECTS = [
         "run": "cd apps/stillroom-backend && ./build.sh",
     },
     {
+        "id": "cmemcached",
+        "name": "cmemcached",
+        "category": "Compilers & infra",
+        "summary": "memcached-compatible in-memory cache server: text protocol (set/add/replace/append/prepend/cas, get/gets, delete, incr/decr, touch, stats), expiry, slab-like accounting and LRU eviction.",
+        "dir": "apps/cmemcached",
+        "screenshot": "docs/screenshots/cmemcached/cmemcached-session.png",
+        "reason": "Serves the memcached text protocol on a real TCP socket; the browser sandbox has no network server.",
+        "run": "cd apps/cmemcached && ./build.sh && ./bin/cmemcached -p 11211",
+    },
+    {
         "id": "mu",
         "name": "mu",
         "category": "AI agents",
