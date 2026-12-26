@@ -1796,6 +1796,8 @@ class GrepRunner {
             char child_rel[PATH_MAX];
             char child_path[PATH_MAX];
             struct stat st = {0};
+            int kind = 0;
+            int have_stat = 0;
             if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
                 continue;
             if (!this->opts->hidden && cli_is_hidden_name(name))
@@ -1813,17 +1815,30 @@ class GrepRunner {
             if (cli_join_path(root, child_rel, child_path,
                               sizeof(child_path)) != 0)
                 continue;
-            if (lstat(child_path, &st) != 0) {
-                cli_perror_path("bgrep", child_path);
-                this->had_error = 1;
-                continue;
+#if defined(DT_DIR) && defined(DT_REG)
+            if (ent->d_type == DT_DIR)
+                kind = 1;
+            else if (ent->d_type == DT_REG)
+                kind = 2;
+#endif
+            if (kind == 0) {
+                if (lstat(child_path, &st) != 0) {
+                    cli_perror_path("bgrep", child_path);
+                    this->had_error = 1;
+                    continue;
+                }
+                have_stat = 1;
+                if (S_ISDIR(st.st_mode))
+                    kind = 1;
+                else if (S_ISREG(st.st_mode))
+                    kind = 2;
             }
-            if (S_ISDIR(st.st_mode)) {
+            if (kind == 1) {
                 if (this->rules.matches(child_rel, name, 1))
                     continue;
                 this->walk_dir(root, child_rel);
-            } else if (S_ISREG(st.st_mode)) {
-                long long fsize = (long long)st.st_size;
+            } else if (kind == 2) {
+                long long fsize = have_stat ? (long long)st.st_size : -1;
                 if (!this->file_selected(name, child_rel, child_path))
                     continue;
                 if (this->opts->files_mode)
