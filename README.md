@@ -2,7 +2,9 @@
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 ![C+](https://img.shields.io/badge/C%2B-v0.3.3--alpha-6e40c9.svg)
-![Projects: 67](https://img.shields.io/badge/projects-67-brightgreen.svg)
+![Projects: 68](https://img.shields.io/badge/projects-68-brightgreen.svg)
+![Projects: 68](https://img.shields.io/badge/projects-68-brightgreen.svg)
+
 ![Release: v1.0.0](https://img.shields.io/badge/release-v1.0.0-blue.svg)
 ![Platform: macOS | Linux | Windows](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey.svg)
 
@@ -96,7 +98,7 @@ accept `--selftest` to run headless.
 - **Memory safety without a rewrite.** C+ adds deterministic RAII/`drop()`
   cleanup, nullability annotations and a static safety analyser on top of C, and
   still compiles through the host Clang/LLVM backend to native binaries.
-- **Built for real apps, not just demos.** These 67 projects exercise the
+- **Built for real apps, not just demos.** These 68 projects exercise the
   language across parsers, databases, servers, TUIs, native macOS apps, games
   and WebAssembly — with numbers to prove they hold up.
 - **Optional zero-heap stdlib.** When you want C++-style containers
@@ -105,7 +107,7 @@ accept `--selftest` to run headless.
 
 ## Projects
 
-67 projects — 60 under `apps/` and 7 under `games/` — all ✅ shipped, each with a
+68 projects — 61 under `apps/` and 7 under `games/` — all ✅ shipped, each with a
 release build, tests and screenshots (the four newest games ship tests through the
 WASM smoke suite in `tests/wasm/`).
 
@@ -169,6 +171,7 @@ WASM smoke suite in `tests/wasm/`).
 | apps | **[caudacity](apps/caudacity/README.md)** | Waveform audio editor + CLI converter (WAV/AIFF/MP3, DSP effects, SDL3 UI) | DSP throughput and codec speed vs Python/ffmpeg | ✅ shipped |
 | apps | **[cgimp](apps/cgimp/README.md)** | Layered raster image editor: selection, brushes, transforms, filters, undo/redo, PNG/JPEG/BMP IO — SDL3 GUI + headless CLI | Filter/transform latency vs ImageMagick on 960×600 and 1920×1080 | ✅ shipped |
 | apps | **[cblender](apps/cblender/README.md)** | 3D modelling and rendering studio: mesh primitives, extrude / bevel / chamfer editing, transforms, materials, lights, camera, OBJ import/export, undo/redo, software viewport (shaded / wireframe) and BVH ray tracer to PNG | Raster viewport frame rate, ray-trace time, mesh edit latency | ✅ shipped |
+| apps | **[cpostman](apps/cpostman/README.md)** | API development studio: SDL3 HTTP client with collections, environments, auth helpers, history and curl export | End-to-end request latency vs `curl`; request-layer throughput | ✅ shipped |
 | games | **[doom-cplus](games/doom-cplus/README.md)** | Real DOOM Episode 1 shareware in Modern C+ (ported from R44VC0RP/bloom), SDL3 desktop + browser WASM (Play at `web/index.html?app=doom`) | Engine tics per second, binary size, RSS | ✅ shipped |
 | games | **[last-drop](games/last-drop/README.md)** | Port of rohit's Last Drop: slingshot, heartbeat ring, blood flood, 3 bosses | Frame rate / frame time at target resolution | ✅ shipped |
 | apps | **[tic-tac-toe](apps/tic-tac-toe/README.md)** | SDL3 + WASM tic-tac-toe: drawn board, animated X/O strokes, mouse + keyboard, Easy / Medium / Impossible (perfect minimax) AI and scoreboard | Render frame rate and perfect-play AI correctness | ✅ shipped |
@@ -370,6 +373,7 @@ One horizontal reel per group — each cell links to the project README. The row
 <td align="center" valign="top"><a href="apps/cblender/README.md"><img src="docs/screenshots/cblender/cblender-editor.png" width="420" alt="cblender SDL3 editor: studio scene with the Cube selected in the sidebar and a shaded software viewport"></a><br><b>cblender</b><br><sub>3D modelling and rendering studio</sub></td>
 <td align="center" valign="top"><a href="apps/cblender/README.md"><img src="docs/screenshots/cblender/cblender-edit-mode.png" width="420" alt="cblender edit mode: a picked face extruded and bevelled with vertex and edge overlay"></a><br><b>cblender</b><br><sub>edit mode: pick a face, extrude and bevel</sub></td>
 <td align="center" valign="top"><a href="apps/cblender/README.md"><img src="docs/screenshots/cblender/cblender-render-preview.png" width="420" alt="cblender showing a 960x720 ray-traced render with shadows inside the editor"></a><br><b>cblender</b><br><sub>BVH ray-traced still with shadows</sub></td>
+<td align="center" valign="top"><a href="apps/cpostman/README.md"><img src="docs/screenshots/cpostman/studio.png" width="420" alt="cpostman studio window: collections and history sidebar, GET {{baseUrl}}/users request with a 200 OK badge and a pretty-printed JSON response"></a><br><b>cpostman</b><br><sub>API development studio: SDL3 HTTP client with collections, environments and curl export</sub></td>
 </tr>
 <tr>
 <td align="center" valign="top"><a href="apps/cwriter/README.md"><img src="docs/screenshots/cwriter/cwriter-window.png" width="420" alt="cwriter editing the C+ Writer Field Guide in its SDL3 window"></a><br><b>cwriter</b><br><sub>rich-text document editor</sub></td>
@@ -477,6 +481,7 @@ baseline details.
 | **cwget** | 8 MiB resume **64.9 ms**; 32-file queue **219 ms**; cold start **30.5 ms**; 16 MiB loopback 191–210 ms | curl 8.13.0 (same libcurl): resume 169 ms, queue 5.43 s, start 210.8 ms; 16 MiB sequential 177.7 ms (1.18x slower) — segmented scales 1.59x/2.59x/5.30x with a per-connection cap | [results](benchmarks/cwget/results.md) |
 | **tic-tac-toe** | Impossible minimax AI **1.69–1.78 ms per game** (~0.2 ms per move); 920×660 software renderer **86–88 fps** (≈11.5 ms/frame); exhaustive proof: 569 terminal games, **0 player wins** | — | [results](benchmarks/tic-tac-toe/results.md) |
 | **chaproxy** | HTTP reverse proxy **1,769 req/s** (p50 1.33 ms) vs direct **5,612 req/s** (3.17× slower); failover with a dead upstream answers every request (762 req/s); TCP relay **276 MiB/s** vs 296 MiB/s direct; binary 218,568 B, RSS 5.8–7.6 MB | Direct upstream over keep-alive (same Python upstream) | [results](benchmarks/chaproxy/results.md) |
+| **cpostman** | End-to-end `send --json` **28.14 ms** median (35.5 req/s); in-process URL parse **407 ns**, JSON parse + pretty **13.2 µs**, request resolve **4.7 µs** | `curl -s -o /dev/null` 15.53 ms (**1.81x slower**); binary 215.6 KiB | [results](benchmarks/cpostman/results.md) |
 | **blood-benchmarks** | C+ ports of 13 anomalyco/blood-benchmarks (42 workloads): 5 CLBG kernels, rapidhash V3, float parsing, JSON DOM, zlib/zstd/lz4/brotli on Silesia-12, markdown, yaml, regex: e.g. `nbody` 417 ms, `mandelbrot` 1092 ms, JSON twitter ×80 577 ms, markdown real-docs 58 ms (median of 3, Apple M2, Safe mode) | vs Blood/C/yyjson/PCRE2/etc. receipt numbers (EPYC) and local C references; C+ is **slower on every row** (Safe-mode checks), 1.1x–23x vs C on the same Mac; see README for per-suite tables | [results](benchmarks/blood-benchmarks/README.md) |
 
 ## Build, test, benchmark
