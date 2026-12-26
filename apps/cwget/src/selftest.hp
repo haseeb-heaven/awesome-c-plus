@@ -1,0 +1,254 @@
+/* cwget — built-in unit tests (--selftest), no network or external files. */
+#ifndef CWGET_SELFTEST_HP
+#define CWGET_SELFTEST_HP
+
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+#include "download.hp"
+#include "options.hp"
+#include "plan.hp"
+#include "sha256.hp"
+#include "state.hp"
+#include "url.hp"
+#include "util.hp"
+
+static int st_pass;
+static int st_fail;
+
+static void st_check(int cond, const char *name) {
+    if (cond) {
+        st_pass++;
+        printf("ok %d - %s\n", st_pass + st_fail, name);
+    } else {
+        st_fail++;
+        printf("not ok %d - %s\n", st_pass + st_fail, name);
+    }
+}
+
+static int selftest_core(void) {
+    char hex[65];
+    char out[256];
+    char out2[256];
+
+    /* SHA-256 FIPS 180-4 test vectors. */
+    sha256_hex((const unsigned char *)"", 0u, hex);
+    st_check(strcmp(hex, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855") == 0, "sha256 empty string");
+    sha256_hex((const unsigned char *)"abc", 3u, hex);
+    st_check(strcmp(hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") == 0, "sha256 abc");
+    sha256_hex((const unsigned char *)"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+               56u, hex);
+    st_check(strcmp(hex, "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1") == 0,
+             "sha256 56-byte boundary vector");
+    {
+        /* Streaming updates must match one-shot hashing. */
+        Sha256 ctx;
+        unsigned char big[1000];
+        char hex2[65];
+        for (int i = 0; i < 1000; i++)
+            big[i] = (unsigned char)(i % 251);
+        sha256_init(&ctx);
+        sha256_update(&ctx, big, 13u);
+        sha256_update(&ctx, big + 13, 500u);
+        sha256_update(&ctx, big + 513, 487u);
+        sha256_final_hex(&ctx, hex2);
+        sha256_hex(big, 1000u, hex);
+        st_check(strcmp(hex, hex2) == 0, "sha256 streaming equals one-shot");
+    }
+    st_check(sha256_valid_hex("ABCDEF0123456789abcdef0123456789ABCDEF0123456789abcdef0123456789", out) &&
+                 strcmp(out, "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789") == 0,
+             "checksum hex is lower-cased");
+    st_check(!sha256_valid_hex("abc", out), "checksum rejects short hex");
+    st_check(!sha256_valid_hex("zzcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789", out),
+             "checksum rejects non-hex");
+
+    /* URL helpers. */
+    st_check(url_is_http("http://example.com/a") && url_is_http("https://example.com/a"), "http and https accepted");
+    st_check(!url_is_http("ftp://example.com/a") && !url_is_http("file:///etc/passwd"), "non-http schemes rejected");
+    st_check(url_is_clean("http://example.com/a?b=c") && !url_is_clean("http://example.com/a b") &&
+                 !url_is_clean("http://example.com/a\nb") && !url_is_clean(""),
+             "URL cleanliness check");
+    st_check(url_filename("http://example.com/dir/file.txt?x=1#frag", out, sizeof(out)) && strcmp(out, "file.txt") == 0,
+             "filename from URL path");
+    st_check(url_filename("http://example.com/", out, sizeof(out)) && strcmp(out, "index.html") == 0,
+             "filename defaults to index.html for root");
+    st_check(url_filename("http://example.com", out, sizeof(out)) && strcmp(out, "index.html") == 0,
+             "filename defaults to index.html for bare host");
+    st_check(url_filename("https://x.test/my%20file.bin", out, sizeof(out)) && strcmp(out, "my file.bin") == 0,
+             "filename percent-decodes");
+    st_check(!url_filename("https://x.test/..%2Fetc", out, sizeof(out)), "filename refuses path traversal");
+    st_check(url_filename("https://x.test/%2e%2e", out, sizeof(out)) && strcmp(out, "index.html") == 0,
+             "filename maps .. to index.html");
+    st_check(url_percent_decode("a%2Db%20c", out, sizeof(out)) && strcmp(out, "a-b c") == 0, "percent decoding");
+    st_check(!url_percent_decode("a%00b", out, sizeof(out)), "percent decoding rejects NUL");
+
+    /* Content-Range parsing. */
+    {
+        unsigned long long a = 0, b = 0, t = 0;
+        st_check(parse_content_range("bytes 100-199/1000", &a, &b, &t) && a == 100 && b == 199 && t == 1000,
+                 "content-range parsed");
+        st_check(parse_content_range("bytes 0-0/*", &a, &b, &t) && a == 0 && b == 0 && t == 0,
+                 "content-range unknown total");
+        st_check(!parse_content_range("items 1-2/3", &a, &b, &t), "content-range rejects other units");
+        st_check(!parse_content_range("bytes 5/", &a, &b, &t), "content-range rejects malformed value");
+    }
+
+    /* Formatting and parsing. */
+    fmt_bytes(512u, out, sizeof(out));
+    st_check(strcmp(out, "512 B") == 0, "format 512 bytes");
+    fmt_bytes(2048u, out, sizeof(out));
+    st_check(strcmp(out, "2.00 KiB") == 0, "format 2048 bytes");
+    fmt_bytes(1572864u, out, sizeof(out));
+    st_check(strcmp(out, "1.50 MiB") == 0, "format 1.5 MiB");
+    fmt_eta(65.0, out, sizeof(out));
+    st_check(strcmp(out, "01:05") == 0, "format ETA minutes");
+    fmt_eta(3661.0, out, sizeof(out));
+    st_check(strcmp(out, "1:01:01") == 0, "format ETA hours");
+    fmt_eta(-1.0, out, sizeof(out));
+    st_check(strcmp(out, "--:--") == 0, "format ETA unknown");
+    {
+        unsigned long long u = 0;
+        long l = 0;
+        st_check(parse_ull("123456789", &u) && u == 123456789ULL, "parse unsigned");
+        st_check(!parse_ull("-1", &u) && !parse_ull("12x", &u) && !parse_ull("", &u), "parse unsigned rejects junk");
+        st_check(parse_long("-7", &l) && l == -7, "parse signed");
+    }
+    return 1;
+}
+
+static int selftest_plan(void) {
+    Segment segs[CW_MAX_SEGMENTS];
+    int n;
+    unsigned long long cursor;
+
+    n = plan_segments(1000ULL, 4, 100ULL, segs, CW_MAX_SEGMENTS);
+    st_check(n == 4 && segs[0].start == 0 && segs[0].end == 249 && segs[3].start == 750 && segs[3].end == 999,
+             "plan splits 1000 bytes into 4 even segments");
+    cursor = 0;
+    for (int i = 0; i < n; i++) {
+        if (segs[i].start != cursor)
+            cursor = 999999;
+        cursor = segs[i].end + 1;
+    }
+    st_check(cursor == 1000, "plan segments are contiguous and complete");
+    n = plan_segments(10ULL, 4, 2ULL, segs, CW_MAX_SEGMENTS);
+    st_check(n == 4 && segs[0].end == 1 && segs[3].end == 9 && segs[3].start == 6,
+             "plan puts the remainder in the last segment");
+    st_check(plan_segments(100ULL, 4, 100ULL, segs, CW_MAX_SEGMENTS) == 0, "plan refuses tiny files");
+    st_check(plan_segments(1000ULL, 1, 100ULL, segs, CW_MAX_SEGMENTS) == 0, "plan refuses single segment");
+    st_check(plan_segments(0ULL, 4, 1ULL, segs, CW_MAX_SEGMENTS) == 0, "plan refuses unknown size");
+    n = plan_segments(100000ULL, 64, 1000ULL, segs, CW_MAX_SEGMENTS);
+    st_check(n == CW_MAX_SEGMENTS, "plan clamps to the segment cap");
+    return 1;
+}
+
+static void st_helper_write(const char *path, const char *text) {
+    FILE *f = fopen(path, "w");
+    if (f == NULL)
+        return;
+    fputs(text, f);
+    fclose(f);
+}
+
+static int selftest_state(void) {
+    Segment segs[4];
+    Segment back[4];
+    char path[256];
+    char bad[256];
+    int n;
+
+    snprintf(path, sizeof(path), "/tmp/cwget-selftest-%ld.cwget", (long)getpid());
+    snprintf(bad, sizeof(bad), "/tmp/cwget-selftest-bad-%ld.cwget", (long)getpid());
+    (void)plan_segments(1000ULL, 4, 100ULL, segs, 4);
+    segs[0].done = 250;
+    segs[1].done = 100;
+    st_check(state_write(path, "http://h/f.bin", 1000ULL, segs, 4), "state written");
+    n = state_read(path, "http://h/f.bin", 1000ULL, back, 4);
+    st_check(n == 4 && back[0].done == 250 && back[1].done == 100 && back[2].start == 500 && back[3].end == 999,
+             "state round-trips");
+    st_check(state_read(path, "http://h/other.bin", 1000ULL, back, 4) == 0, "state rejects a different URL");
+    st_check(state_read(path, "http://h/f.bin", 999ULL, back, 4) == 0, "state rejects a different size");
+    st_helper_write(bad, "cwget-state 1\nurl http://h/f.bin\nsize 1000\ncount 2\n0 400 500\n401 999 0\n");
+    st_check(state_read(bad, "http://h/f.bin", 1000ULL, back, 4) == 0, "state rejects done beyond segment end");
+    remove(bad);
+    st_helper_write(bad, "cwget-state 1\nurl http://h/f.bin\nsize 1000\ncount 3\n0 400 0\n401 649 0\n");
+    st_check(state_read(bad, "http://h/f.bin", 1000ULL, back, 4) == 0, "state rejects truncated layout");
+    remove(bad);
+    remove(path);
+    return 1;
+}
+
+static int selftest_options(void) {
+    Options o;
+    const char *argv1[] = {"cwget", "--segments", "4", "--tries=5", "-O", "out.bin", "--mirror=http://m/x",
+                     "http://h/x"};
+    const char *argv2[] = {"cwget", "--segments=99", "http://h/x"};
+    const char *argv3[] = {"cwget", "--bogus", "http://h/x"};
+    const char *argv4[] = {"cwget", "ftp://h/x"};
+    const char *argv5[] = {"cwget", "-O", "a", "http://h/1", "http://h/2"};
+    const char *argv6[] = {"cwget", "--retry-delay=0.25", "--retry-backoff=3", "-c", "--progress=plain", "http://h/x"};
+
+    options_defaults(&o);
+    st_check(parse_options(8, argv1, &o) == 0 && o.segments == 4 && o.tries == 5 &&
+                 strcmp(o.out_document, "out.bin") == 0 && o.job_count == 1 && o.jobs[0].mirror_count == 1 &&
+                 strcmp(o.jobs[0].mirrors[0], "http://m/x") == 0,
+             "parse long and short options");
+    st_check(retry_backoff_seconds(&o, 0) == 0.0 && retry_backoff_seconds(&o, 1) == 1.0 &&
+                 retry_backoff_seconds(&o, 2) == 2.0 && retry_backoff_seconds(&o, 3) == 4.0 &&
+                 retry_backoff_seconds(&o, 20) == o.retry_max_delay,
+             "retry backoff grows and caps");
+    options_free(&o);
+
+    options_defaults(&o);
+    st_check(parse_options(3, argv2, &o) == -1 && strstr(o.error, "segments") != NULL, "reject --segments=99");
+    options_free(&o);
+
+    options_defaults(&o);
+    st_check(parse_options(3, argv3, &o) == -1 && strstr(o.error, "unknown option") != NULL, "reject unknown option");
+    options_free(&o);
+
+    options_defaults(&o);
+    st_check(parse_options(2, argv4, &o) == -1, "reject non-http URL");
+    options_free(&o);
+
+    options_defaults(&o);
+    st_check(parse_options(5, argv5, &o) == -1 && strstr(o.error, "multiple URLs") != NULL,
+             "reject -O with multiple URLs");
+    options_free(&o);
+
+    options_defaults(&o);
+    st_check(parse_options(6, argv6, &o) == 0 && o.retry_delay == 0.25 && o.retry_backoff == 3.0 &&
+                 o.continue_dl == 1 && o.progress_mode == CW_PROGRESS_PLAIN,
+             "parse fractional and boolean options");
+    options_free(&o);
+
+    /* Queue file lines. */
+    options_defaults(&o);
+    st_check(queue_parse_line(&o, "# comment line", 1) == 1, "queue skips comments");
+    st_check(queue_parse_line(&o, "   \n", 2) == 1, "queue skips blank lines");
+    st_check(queue_parse_line(&o, "http://h/f.bin out=renamed.bin segments=4 mirror=http://m1/f.bin mirror=http://m2/f.bin\n", 3) == 2 &&
+                 o.job_count == 1 && strcmp(o.jobs[0].output, "renamed.bin") == 0 && o.jobs[0].segments == 4 &&
+                 o.jobs[0].mirror_count == 2,
+             "queue parses out/segments/mirror");
+    st_check(queue_parse_line(&o, "ftp://h/f.bin", 4) == 0 && strstr(o.error, "line 4") != NULL,
+             "queue rejects non-http URL");
+    o.error[0] = '\0';
+    st_check(queue_parse_line(&o, "http://h/f.bin bogus=1", 5) == 0, "queue rejects unknown option");
+    o.error[0] = '\0';
+    st_check(queue_parse_line(&o, "http://h/f.bin \"unterminated", 6) == 0, "queue rejects unterminated quote");
+    options_free(&o);
+    return 1;
+}
+
+static int run_selftest(void) {
+    st_pass = 0;
+    st_fail = 0;
+    selftest_core();
+    selftest_plan();
+    selftest_state();
+    selftest_options();
+    printf("# selftest: %d passed, %d failed\n", st_pass, st_fail);
+    return st_fail == 0 ? 0 : 1;
+}
+
+#endif

@@ -1,0 +1,306 @@
+/* cssh - ~/.ssh/config subset and resolved client options. */
+#ifndef CSSH_CONFIG_HP
+#define CSSH_CONFIG_HP
+
+#include "cssh_known.hp"
+
+#define CS_SET_HOSTNAME 1u
+#define CS_SET_USER 2u
+#define CS_SET_PORT 4u
+#define CS_SET_STRICT 8u
+#define CS_SET_KNOWNFILE 16u
+#define CS_SET_HASH 32u
+#define CS_SET_TIMEOUT 64u
+#define CS_SET_BATCH 128u
+#define CS_SET_PREFAUTH 256u
+#define CS_SET_PUBKEY 512u
+#define CS_SET_PASSWORD 1024u
+#define CS_SET_KBDINT 2048u
+#define CS_SET_IDONLY 4096u
+
+struct CsOptions {
+    char host_arg[256];
+    char hostname[256];
+    char user[64];
+    int port;
+    char identities[6][512];
+    int n_identities;
+    char proxy_jump[512];
+    int has_proxy_jump;
+    char strict[24];
+    char known_hosts[512];
+    int hash_known_hosts;
+    int connect_timeout;
+    int batch_mode;
+    char preferred_auths[160];
+    int pubkey_auth;
+    int password_auth;
+    int kbdint_auth;
+    int identities_only;
+    int verbose;
+    int quiet;
+    int tty_mode; /* 0 auto, 1 force, 2 never */
+    char user_password[256];
+    int have_password;
+    char config_file[512];
+    int config_file_set;
+    unsigned int set;
+};
+
+static void opts_defaults(struct CsOptions *o) {
+    memset(o, 0, sizeof(*o));
+    const char *u = getenv("USER");
+    if (u == NULL || u[0] == 0)
+        u = "root";
+    cssh_strlcpy(o->user, u, sizeof(o->user));
+    o->port = 22;
+    cssh_strlcpy(o->strict, "accept-new", sizeof(o->strict));
+    char tmp[512];
+    snprintf(tmp, sizeof(tmp), "%s/.ssh/known_hosts", cssh_home());
+    cssh_strlcpy(o->known_hosts, tmp, sizeof(o->known_hosts));
+    o->hash_known_hosts = 0;
+    o->connect_timeout = 15;
+    o->batch_mode = 0;
+    cssh_strlcpy(o->preferred_auths, "publickey,keyboard-interactive,password", sizeof(o->preferred_auths));
+    o->pubkey_auth = 1;
+    o->password_auth = 1;
+    o->kbdint_auth = 1;
+    o->identities_only = 0;
+    o->verbose = 0;
+    o->quiet = 0;
+    o->tty_mode = 0;
+    o->has_proxy_jump = 0;
+    o->n_identities = 0;
+    o->config_file_set = 0;
+    o->set = 0;
+}
+
+static int opts_yesno(const char *v) {
+    if (cssh_streq_ci(v, "yes") || cssh_streq_ci(v, "true"))
+        return 1;
+    if (cssh_streq_ci(v, "no") || cssh_streq_ci(v, "false"))
+        return 0;
+    return -1;
+}
+
+static int opts_add_identity(struct CsOptions *o, const char *v) {
+    if (o->n_identities >= 6)
+        return 0;
+    char exp[512];
+    cssh_expand_tilde(v, exp, sizeof(exp));
+    for (int i = 0; i < o->n_identities; i++) {
+        if (strcmp(o->identities[i], exp) == 0)
+            return 0;
+    }
+    cssh_strlcpy(o->identities[o->n_identities], exp, 512);
+    o->n_identities++;
+    return 1;
+}
+
+/* Applies one option. force=1 overwrites (CLI / -o); force=0 keeps first value (config). */
+static void opts_apply(struct CsOptions *o, const char *key, const char *val, int force) {
+    if (cssh_streq_ci(key, "hostname")) {
+        if (force || !(o->set & CS_SET_HOSTNAME)) {
+            cssh_strlcpy(o->hostname, val, sizeof(o->hostname));
+            o->set |= CS_SET_HOSTNAME;
+        }
+    } else if (cssh_streq_ci(key, "user")) {
+        if (force || !(o->set & CS_SET_USER)) {
+            cssh_strlcpy(o->user, val, sizeof(o->user));
+            o->set |= CS_SET_USER;
+        }
+    } else if (cssh_streq_ci(key, "port")) {
+        int p = atoi(val);
+        if (p > 0 && p < 65536 && (force || !(o->set & CS_SET_PORT))) {
+            o->port = p;
+            o->set |= CS_SET_PORT;
+        }
+    } else if (cssh_streq_ci(key, "identityfile")) {
+        opts_add_identity(o, val);
+    } else if (cssh_streq_ci(key, "proxyjump")) {
+        if (force || !o->has_proxy_jump) {
+            if (cssh_streq_ci(val, "none")) {
+                o->has_proxy_jump = 0;
+            } else {
+                cssh_strlcpy(o->proxy_jump, val, sizeof(o->proxy_jump));
+                o->has_proxy_jump = 1;
+            }
+        }
+    } else if (cssh_streq_ci(key, "stricthostkeychecking")) {
+        if (force || !(o->set & CS_SET_STRICT)) {
+            if (cssh_streq_ci(val, "accept-new") || cssh_streq_ci(val, "yes") || cssh_streq_ci(val, "no") ||
+                cssh_streq_ci(val, "ask")) {
+                if (cssh_streq_ci(val, "ask"))
+                    cssh_strlcpy(o->strict, "accept-new", sizeof(o->strict));
+                else
+                    cssh_strlcpy(o->strict, val, sizeof(o->strict));
+                o->set |= CS_SET_STRICT;
+            }
+        }
+    } else if (cssh_streq_ci(key, "userknownhostsfile")) {
+        if (force || !(o->set & CS_SET_KNOWNFILE)) {
+            char exp[512];
+            cssh_expand_tilde(val, exp, sizeof(exp));
+            cssh_strlcpy(o->known_hosts, exp, sizeof(o->known_hosts));
+            o->set |= CS_SET_KNOWNFILE;
+        }
+    } else if (cssh_streq_ci(key, "hashknownhosts")) {
+        int b = opts_yesno(val);
+        if (b >= 0 && (force || !(o->set & CS_SET_HASH))) {
+            o->hash_known_hosts = b;
+            o->set |= CS_SET_HASH;
+        }
+    } else if (cssh_streq_ci(key, "connecttimeout")) {
+        int t = atoi(val);
+        if (t >= 0 && (force || !(o->set & CS_SET_TIMEOUT))) {
+            o->connect_timeout = t;
+            o->set |= CS_SET_TIMEOUT;
+        }
+    } else if (cssh_streq_ci(key, "batchmode")) {
+        int b = opts_yesno(val);
+        if (b >= 0 && (force || !(o->set & CS_SET_BATCH))) {
+            o->batch_mode = b;
+            o->set |= CS_SET_BATCH;
+        }
+    } else if (cssh_streq_ci(key, "preferredauthentications")) {
+        if (force || !(o->set & CS_SET_PREFAUTH)) {
+            cssh_strlcpy(o->preferred_auths, val, sizeof(o->preferred_auths));
+            o->set |= CS_SET_PREFAUTH;
+        }
+    } else if (cssh_streq_ci(key, "pubkeyauthentication")) {
+        int b = opts_yesno(val);
+        if (b >= 0 && (force || !(o->set & CS_SET_PUBKEY))) {
+            o->pubkey_auth = b;
+            o->set |= CS_SET_PUBKEY;
+        }
+    } else if (cssh_streq_ci(key, "passwordauthentication")) {
+        int b = opts_yesno(val);
+        if (b >= 0 && (force || !(o->set & CS_SET_PASSWORD))) {
+            o->password_auth = b;
+            o->set |= CS_SET_PASSWORD;
+        }
+    } else if (cssh_streq_ci(key, "kbdinteractiveauthentication") ||
+               cssh_streq_ci(key, "challengeresponseauthentication")) {
+        int b = opts_yesno(val);
+        if (b >= 0 && (force || !(o->set & CS_SET_KBDINT))) {
+            o->kbdint_auth = b;
+            o->set |= CS_SET_KBDINT;
+        }
+    } else if (cssh_streq_ci(key, "identitiesonly")) {
+        int b = opts_yesno(val);
+        if (b >= 0 && (force || !(o->set & CS_SET_IDONLY))) {
+            o->identities_only = b;
+            o->set |= CS_SET_IDONLY;
+        }
+    }
+    /* Other OpenSSH keywords (ForwardAgent, ServerAliveInterval, Compression,
+     * Include, ...) are accepted by the parser and ignored. */
+}
+
+/* Splits a config line into key + value in place. Returns 0 when there is none. */
+static int opts_split_line(char *line, char **key, char **val) {
+    char *s = cssh_trim(line);
+    if (s[0] == 0 || s[0] == '#')
+        return 0;
+    char *k = s;
+    while (*s && *s != ' ' && *s != '\t' && *s != '=')
+        s++;
+    if (s == k)
+        return 0;
+    if (*s) {
+        *s = 0;
+        s++;
+        while (*s == ' ' || *s == '\t' || *s == '=')
+            s++;
+    }
+    char *v = s;
+    char *hash = strchr(v, '#');
+    if (hash != NULL && hash > v && (hash[-1] == ' ' || hash[-1] == '\t'))
+        *hash = 0;
+    *key = cssh_trim(k);
+    *val = cssh_trim(v);
+    return 1;
+}
+
+/* Loads a config file (if it exists) applying first-match-wins options for host_arg. */
+static int config_load(struct CsOptions *o, const char *path, const char *host_arg) {
+    FILE *f = fopen(path, "rb");
+    if (f == NULL)
+        return -1;
+    char *line = (char *)cssh_xmalloc(8192);
+    int active = 1;
+    while (fgets(line, 8192, f) != NULL) {
+        char *key = NULL;
+        char *val = NULL;
+        char work[8192];
+        cssh_strlcpy(work, line, sizeof(work));
+        if (!opts_split_line(work, &key, &val))
+            continue;
+        if (cssh_streq_ci(key, "host")) {
+            active = 0;
+            char *p = val;
+            while (*p) {
+                while (*p == ' ' || *p == '\t')
+                    p++;
+                if (*p == 0)
+                    break;
+                char *st = p;
+                while (*p && *p != ' ' && *p != '\t')
+                    p++;
+                char saved = *p;
+                *p = 0;
+                int negate = 0;
+                char *pat = st;
+                if (pat[0] == '!') {
+                    negate = 1;
+                    pat++;
+                }
+                char hlow[256];
+                cssh_strlcpy(hlow, host_arg, sizeof(hlow));
+                char *q = hlow;
+                while (*q) {
+                    *q = (char)tolower((unsigned char)*q);
+                    q++;
+                }
+                char plow[256];
+                cssh_strlcpy(plow, pat, sizeof(plow));
+                q = plow;
+                while (*q) {
+                    *q = (char)tolower((unsigned char)*q);
+                    q++;
+                }
+                int m = cssh_glob_match(plow, hlow);
+                if (negate && m) {
+                    active = -1;
+                    break;
+                }
+                if (!negate && m && active == 0)
+                    active = 1;
+                *p = saved;
+            }
+            if (active < 0)
+                active = 0;
+            continue;
+        }
+        if (!active)
+            continue;
+        opts_apply(o, key, val, 0);
+    }
+    free(line);
+    fclose(f);
+    return 0;
+}
+
+/* Applies a single "Key=Value" / "Key Value" string (-o). Returns 0 when parsed. */
+static int opts_apply_o(struct CsOptions *o, const char *expr) {
+    char work[1024];
+    cssh_strlcpy(work, expr, sizeof(work));
+    char *key = NULL;
+    char *val = NULL;
+    if (!opts_split_line(work, &key, &val))
+        return -1;
+    opts_apply(o, key, val, 1);
+    return 0;
+}
+
+#endif

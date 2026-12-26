@@ -1,0 +1,185 @@
+/* In-process self tests: crypto, zlib, deltas, diff, merge, ignore, index. */
+#ifndef CGIT_SELFTEST_HP
+#define CGIT_SELFTEST_HP
+
+struct SelfTest {
+    int passed;
+    int failed;
+};
+
+static void st_check(struct SelfTest *st, int cond, const char *name) {
+    if (cond) {
+        st->passed++;
+        printf("ok %d - %s\n", st->passed + st->failed, name);
+    } else {
+        st->failed++;
+        printf("not ok %d - %s\n", st->passed + st->failed, name);
+    }
+}
+
+static int run_selftest(void) {
+    struct SelfTest st;
+    int rc;
+    st.passed = 0;
+    st.failed = 0;
+    /* SHA-1 vectors */
+    {
+        struct Sha1 c;
+        unsigned char d[20];
+        char hx[41];
+        sha1_init(&c);
+        sha1_update(&c, "abc", 3u);
+        sha1_final(&c, d);
+        sha1_hex(d, hx);
+        st_check(&st, cg_streq(hx, "a9993e364706816aba3e25717850c26c9cd0d89d"), "sha1('abc') matches FIPS 180 vector");
+        sha1_init(&c);
+        sha1_final(&c, d);
+        sha1_hex(d, hx);
+        st_check(&st, cg_streq(hx, "da39a3ee5e6b4b0d3255bfef95601890afd80709"), "sha1('') matches empty vector");
+        sha1_init(&c);
+        sha1_update(&c, "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq", 56u);
+        sha1_final(&c, d);
+        sha1_hex(d, hx);
+        st_check(&st, cg_streq(hx, "84983e441c3bd26ebaae4aa1f95129e5e54670f1"), "sha1() 56-byte two-block vector");
+    }
+    /* zlib round trip */
+    {
+        struct Buf raw;
+        struct Buf comp;
+        struct Buf back;
+        int i;
+        buf_init(&raw);
+        buf_init(&comp);
+        buf_init(&back);
+        for (i = 0; i < 5000; i++) {
+            char line[32];
+            snprintf(line, sizeof(line), "line %d of the test buffer\n", i);
+            buf_adds(&raw, line);
+        }
+        rc = cg_zdeflate(raw.data, raw.len, &comp);
+        st_check(&st, rc == 0 && comp.len < raw.len, "deflate compresses repetitive text");
+        rc = cg_zinflate(comp.data, comp.len, &back);
+        st_check(&st, rc == 0 && back.len == raw.len && memcmp(back.data, raw.data, raw.len) == 0,
+                 "inflate restores the original bytes");
+        buf_free(&raw);
+        buf_free(&comp);
+        buf_free(&back);
+    }
+    /* delta application */
+    {
+        unsigned char base[12] = "hello world\n";
+        unsigned char delta[16];
+        struct Buf out;
+        size_t n = 0u;
+        delta[n++] = 12u; /* source size */
+        delta[n++] = 18u; /* target size */
+        delta[n++] = 0x80u | 0x10u; /* copy with size byte */
+        delta[n++] = 5u;            /* 5 bytes from offset 0: "hello" */
+        delta[n++] = 6u;            /* insert 6 bytes */
+        memcpy(delta + n, ", cgit", 6);
+        n += 6u;
+        delta[n++] = 0x80u | 0x01u | 0x10u; /* copy 7 bytes from offset 5 */
+        delta[n++] = 5u;
+        delta[n++] = 7u;
+        buf_init(&out);
+        rc = delta_apply(base, 12u, delta, n, &out);
+        st_check(&st, rc == 0 && out.len == 18u && memcmp(out.data, "hello, cgit world\n", 18u) == 0,
+                 "git delta copy/insert application");
+        buf_free(&out);
+    }
+    /* line diff */
+    {
+        const char *a = "alpha\nbeta\ngamma\n";
+        const char *b = "alpha\nbeta changed\ngamma\ndelta\n";
+        struct Buf out;
+        buf_init(&out);
+        rc = diff_unified((const unsigned char *)a, strlen(a), (const unsigned char *)b, strlen(b), "a/f", "b/f", &out);
+        st_check(&st, rc == 1 && strstr((const char *)buf_cstr(&out), "-beta") != (char *)0 &&
+                          strstr((const char *)buf_cstr(&out), "+beta changed") != (char *)0 &&
+                          strstr((const char *)buf_cstr(&out), "+delta") != (char *)0,
+                 "myers diff emits expected +/- lines");
+        buf_clear(&out);
+        rc = diff_unified((const unsigned char *)a, strlen(a), (const unsigned char *)a, strlen(a), "a/f", "b/f", &out);
+        st_check(&st, rc == 0 && out.len == 0u, "identical inputs produce no diff");
+        buf_free(&out);
+    }
+    /* three-way merge */
+    {
+        const char *base = "one\ntwo\nthree\nfour\nfive\n";
+        const char *ours = "one\nTWO-ours\nthree\nfour\nfive\n";
+        const char *theirs = "one\ntwo\nthree\nfour\nFIVE-theirs\n";
+        struct Buf out;
+        int conflicts;
+        buf_init(&out);
+        conflicts = merge_text_3way((const unsigned char *)base, strlen(base), (const unsigned char *)ours,
+                                    strlen(ours), (const unsigned char *)theirs, strlen(theirs), "HEAD", "feature",
+                                    &out);
+        st_check(&st, conflicts == 0 && cg_streq(buf_cstr(&out), "one\nTWO-ours\nthree\nfour\nFIVE-theirs\n"),
+                 "clean 3-way merge combines non-overlapping edits");
+        buf_clear(&out);
+        conflicts = merge_text_3way((const unsigned char *)base, strlen(base), (const unsigned char *)ours,
+                                    strlen(ours), (const unsigned char *)"one\nTWO-theirs\nthree\nfour\nfive\n",
+                                    strlen("one\nTWO-theirs\nthree\nfour\nfive\n"), "HEAD", "feature", &out);
+        st_check(&st, conflicts == 1 && strstr((const char *)buf_cstr(&out), "<<<<<<< HEAD") != (char *)0 &&
+                          strstr((const char *)buf_cstr(&out), ">>>>>>> feature") != (char *)0,
+                 "conflicting edits produce conflict markers");
+        buf_free(&out);
+    }
+    /* ignore matching */
+    {
+        struct Ignores ig;
+        ignores_init(&ig);
+        ignores_add_rule(&ig, "", "*.o");
+        ignores_add_rule(&ig, "", "build/");
+        ignores_add_rule(&ig, "", "!keep.o");
+        st_check(&st, ignore_match(&ig, "src/main.o", 0) == 1, "ignore matches basename glob");
+        st_check(&st, ignore_match(&ig, "build/out.txt", 0) == 1, "ignore matches files under ignored dir");
+        st_check(&st, ignore_match(&ig, "keep.o", 0) == 0, "negated pattern re-includes a file");
+        st_check(&st, ignore_match(&ig, "src/main.cp", 0) == 0, "unmatched path is not ignored");
+        ignores_free(&ig);
+    }
+    /* mini repository round trip */
+    {
+        char tmpl[] = "/tmp/cgit-selftest-XXXXXX";
+        char *dir = mkdtemp(tmpl);
+        if (dir != (char *)0) {
+            struct Repo r;
+            struct Index ix;
+            struct Oid tree;
+            struct Oid commit;
+            struct Commit c;
+            struct Index rx;
+            st_check(&st, repo_create_at(dir, "main", 0) == 0, "repo_create_at creates a repository");
+            st_check(&st, repo_open_at(&r, dir, 1) == 0, "repo_open_at finds the repository");
+            {
+                char *fp = cg_fmt("%s/file.txt", dir);
+                cg_write_text(fp, "hello cgit\n");
+                cg_free(fp);
+            }
+            index_init(&ix);
+            st_check(&st, git_add_file(&r, &ix, "file.txt") == 0 && ix.count == 1u, "staging a file updates the index");
+            st_check(&st, index_write(&r, &ix) == 0, "index_write succeeds");
+            index_init(&rx);
+            st_check(&st, index_read(&r, &rx) == 0 && rx.count == 1u && cg_streq(rx.ents[0].path, "file.txt"),
+                     "index_read round-trips");
+            index_free(&rx);
+            st_check(&st, tree_from_index(&r, &ix, &tree) == 0, "tree_from_index writes a tree");
+            st_check(&st, commit_write(&r, &tree, (struct Oid *)0, 0u, "Test <t@example.com> 1700000000 +0000",
+                                       "Test <t@example.com> 1700000000 +0000", "initial\n", &commit) == 0,
+                     "commit_write writes a commit");
+            st_check(&st, ref_update(&r, "refs/heads/main", &commit, "test commit") == 0, "ref_update writes a branch");
+            st_check(&st, obj_read_commit(&r, &commit, &c) == 0 && cg_streq(c.message, "initial\n"),
+                     "commit object parses back");
+            commit_free(&c);
+            index_free(&ix);
+            repo_close(&r);
+            cg_rm_rf(dir);
+        } else {
+            st_check(&st, 0, "mkdtemp works");
+        }
+    }
+    printf("cgit selftest: %d passed, %d failed\n", st.passed, st.failed);
+    return st.failed == 0 ? 0 : 1;
+}
+
+#endif

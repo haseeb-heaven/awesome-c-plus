@@ -73,6 +73,18 @@ window.CPLUS_DEMOS = [
     "wasm": "uq"
   },
   {
+    "id": "cmemcached",
+    "name": "cmemcached",
+    "category": "Compilers & infra",
+    "summary": "memcached-compatible in-memory cache server: text protocol (set/add/replace/append/prepend/cas, get/gets, delete, incr/decr, touch, stats), expiry, slab-like accounting and LRU eviction.",
+    "source": "apps/cmemcached",
+    "sourceUrl": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/apps/cmemcached/README.md",
+    "run": "cd apps/cmemcached && ./build.sh && ./bin/cmemcached -p 11211",
+    "mode": "local",
+    "screenshot": "shots/cmemcached-session.png",
+    "reason": "Serves the memcached text protocol on a real TCP socket; the browser sandbox has no network server."
+  },
+  {
     "id": "cplusdb",
     "name": "cplusdb",
     "category": "Compilers & infra",
@@ -85,16 +97,16 @@ window.CPLUS_DEMOS = [
     "wasm": "cplusdb"
   },
   {
-    "id": "python-parser",
-    "name": "python-parser",
+    "id": "cpython",
+    "name": "cpython",
     "category": "Compilers & infra",
     "summary": "Zero-copy Python 3 lexer and parser producing JSON, S-expressions, tokens or stats.",
-    "source": "apps/python-parser",
-    "sourceUrl": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/apps/python-parser/README.md",
-    "run": "cd apps/python-parser && ./build.sh && ./bin/python-parser --stats demo.py",
+    "source": "apps/cpython",
+    "sourceUrl": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/apps/cpython/README.md",
+    "run": "cd apps/cpython && ./build.sh && ./bin/cpython --stats demo.py",
     "mode": "browser",
     "screenshot": "shots/ast-output.png",
-    "wasm": "python-parser"
+    "wasm": "cpython"
   },
   {
     "id": "rivet-actors",
@@ -169,15 +181,15 @@ window.CPLUS_DEMOS = [
     "reason": "Global hotkey and AppKit window; macOS-only desktop app."
   },
   {
-    "id": "red-browser",
-    "name": "red-browser",
+    "id": "cbrowser",
+    "name": "cbrowser",
     "category": "Desktop apps",
     "summary": "Native AppKit + WebKit browser with a tiny idle footprint.",
-    "source": "apps/red-browser",
-    "sourceUrl": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/apps/red-browser/README.md",
-    "run": "cd apps/red-browser && ./build.sh && ./bin/red-browser",
+    "source": "apps/cbrowser",
+    "sourceUrl": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/apps/cbrowser/README.md",
+    "run": "cd apps/cbrowser && ./build.sh && ./bin/cbrowser",
     "mode": "local",
-    "screenshot": "shots/red-browser-start.png",
+    "screenshot": "shots/cbrowser-start.png",
     "reason": "Native AppKit + WebKit window; macOS-only desktop app."
   },
   {
@@ -265,15 +277,28 @@ window.CPLUS_DEMOS = [
     "wasm": "snake"
   },
   {
-    "id": "tic-tac-toe-cli",
+    "id": "tic-tac-toe-gui",
     "name": "tic-tac-toe",
     "category": "Games",
-    "summary": "Terminal tic-tac-toe against a deterministic opponent, built as a WebAssembly terminal app.",
+    "summary": "Tic-tac-toe as a drawn board game in Modern C+: animated X and O strokes, mouse hover and click-to-play, arrow-key cursor, deterministic Easy / Medium / Impossible (perfect minimax) AI and a wins / draws / losses scoreboard \u2014 the same core drives the SDL3 window.",
     "source": "apps/tic-tac-toe",
     "sourceUrl": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/apps/tic-tac-toe/README.md",
-    "run": "cd apps/tic-tac-toe && ./build.sh && printf '5\\n2\\nq\\n' | ./bin/tic-tac-toe",
+    "run": "cd apps/tic-tac-toe && ./build.sh && ./bin/tic-tac-toe",
     "mode": "browser",
+    "screenshot": "shots/tic-tac-toe-gui.png",
     "wasm": "tic-tac-toe"
+  },
+  {
+    "id": "tic-tac-toe-cli",
+    "name": "Tic-Tac-Toe (CLI game)",
+    "category": "Games",
+    "summary": "Terminal tic-tac-toe against a deterministic opponent, in C+ classes.",
+    "source": "examples/apps/games/tic_tac_toe_cli.cp",
+    "playground": "tic-tac-toe-cli",
+    "run": "printf '5\\n1\\n9\\nq\\n' | ./build/c+ build examples/apps/games/tic_tac_toe_cli.cp --default -I. -o /tmp/ttt && /tmp/ttt",
+    "mode": "browser",
+    "sourceUrl": "https://github.com/haseeb-heaven/c-plus/blob/develop/examples/apps/games/tic_tac_toe_cli.cp",
+    "origin": "c-plus"
   },
   {
     "id": "olive-sdl",

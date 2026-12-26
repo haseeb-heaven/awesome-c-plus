@@ -1,0 +1,550 @@
+/* ce_ui.hp — the cell-grid screen, ANSI output and window rendering. */
+#ifndef CE_UI_HP
+#define CE_UI_HP
+
+#include "ce_editor.hp"
+#include "ce_lex.hp"
+
+enum {
+    CLR_DEFAULT = 0, CLR_BLACK, CLR_RED, CLR_GREEN, CLR_YELLOW, CLR_BLUE, CLR_MAGENTA, CLR_CYAN, CLR_WHITE,
+    CLR_BBLACK, CLR_BRED, CLR_BGREEN, CLR_BYELLOW, CLR_BBLUE, CLR_BMAGENTA, CLR_BCYAN, CLR_BWHITE
+};
+
+#define ATTR_BOLD 1
+#define ATTR_UNDERLINE 2
+#define ATTR_REVERSE 4
+#define ATTR_DIM 8
+
+typedef struct {
+    uint32_t cp;
+    uint8_t fg;
+    uint8_t bg;
+    uint8_t attr;
+} Cell;
+
+struct Screen {
+    int w;
+    int h;
+    Cell *cells;
+};
+
+static void screen_init(Screen *s, int w, int h) {
+    if (w < 1) w = 1;
+    if (h < 1) h = 1;
+    s->w = w;
+    s->h = h;
+    s->cells = (Cell *)xmalloc((size_t)w * (size_t)h * sizeof(Cell));
+    for (int i = 0; i < w * h; i++) {
+        s->cells[i].cp = ' ';
+        s->cells[i].fg = CLR_DEFAULT;
+        s->cells[i].bg = CLR_DEFAULT;
+        s->cells[i].attr = 0;
+    }
+}
+
+static void screen_free(Screen *s) {
+    free(s->cells);
+    s->cells = NULL;
+    s->w = 0;
+    s->h = 0;
+}
+
+static void screen_resize(Screen *s, int w, int h) {
+    if (s->w == w && s->h == h && s->cells) return;
+    free(s->cells);
+    screen_init(s, w, h);
+}
+
+static void screen_clear(Screen *s) {
+    if (!s->cells) return;
+    for (int i = 0; i < s->w * s->h; i++) {
+        s->cells[i].cp = ' ';
+        s->cells[i].fg = CLR_DEFAULT;
+        s->cells[i].bg = CLR_DEFAULT;
+        s->cells[i].attr = 0;
+    }
+}
+
+static Cell *screen_at(Screen *s, int x, int y) {
+    if (!s->cells || x < 0 || y < 0 || x >= s->w || y >= s->h) return NULL;
+    return &s->cells[y * s->w + x];
+}
+
+static void screen_put(Screen *s, int x, int y, uint32_t cp, uint8_t fg, uint8_t bg, uint8_t attr) {
+    Cell *c = screen_at(s, x, y);
+    if (!c) return;
+    c->cp = cp;
+    c->fg = fg;
+    c->bg = bg;
+    c->attr = attr;
+}
+
+/* Decode one UTF-8 sequence; returns bytes consumed (>=1). Invalid bytes yield '?'. */
+static int utf8_decode(const char *p, size_t n, uint32_t *out) {
+    unsigned char c = (unsigned char)p[0];
+    if (c < 0x80) {
+        *out = c;
+        return 1;
+    }
+    if ((c & 0xE0) == 0xC0 && n >= 2 && ((unsigned char)p[1] & 0xC0) == 0x80) {
+        *out = ((uint32_t)(c & 0x1F) << 6) | (uint32_t)((unsigned char)p[1] & 0x3F);
+        return 2;
+    }
+    if ((c & 0xF0) == 0xE0 && n >= 3 && ((unsigned char)p[1] & 0xC0) == 0x80 &&
+        ((unsigned char)p[2] & 0xC0) == 0x80) {
+        *out = ((uint32_t)(c & 0x0F) << 12) | ((uint32_t)((unsigned char)p[1] & 0x3F) << 6) |
+               (uint32_t)((unsigned char)p[2] & 0x3F);
+        return 3;
+    }
+    if ((c & 0xF8) == 0xF0 && n >= 4 && ((unsigned char)p[1] & 0xC0) == 0x80 &&
+        ((unsigned char)p[2] & 0xC0) == 0x80 && ((unsigned char)p[3] & 0xC0) == 0x80) {
+        *out = ((uint32_t)(c & 0x07) << 18) | ((uint32_t)((unsigned char)p[1] & 0x3F) << 12) |
+               ((uint32_t)((unsigned char)p[2] & 0x3F) << 6) | (uint32_t)((unsigned char)p[3] & 0x3F);
+        return 4;
+    }
+    *out = '?';
+    return 1;
+}
+
+static int utf8_encode(uint32_t cp, char *out) {
+    if (cp < 0x80) {
+        out[0] = (char)cp;
+        return 1;
+    }
+    if (cp < 0x800) {
+        out[0] = (char)(0xC0 | (cp >> 6));
+        out[1] = (char)(0x80 | (cp & 0x3F));
+        return 2;
+    }
+    if (cp < 0x10000) {
+        out[0] = (char)(0xE0 | (cp >> 12));
+        out[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        out[2] = (char)(0x80 | (cp & 0x3F));
+        return 3;
+    }
+    out[0] = (char)(0xF0 | (cp >> 18));
+    out[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+    out[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
+    out[3] = (char)(0x80 | (cp & 0x3F));
+    return 4;
+}
+
+static int cp_width(uint32_t cp) {
+    if (cp >= 0x1100 && (cp <= 0x115F || cp == 0x2329 || cp == 0x232A ||
+                         (cp >= 0x2E80 && cp <= 0xA4CF && cp != 0x303F) ||
+                         (cp >= 0xAC00 && cp <= 0xD7A3) || (cp >= 0xF900 && cp <= 0xFAFF) ||
+                         (cp >= 0xFE30 && cp <= 0xFE4F) || (cp >= 0xFF00 && cp <= 0xFF60) ||
+                         (cp >= 0xFFE0 && cp <= 0xFFE6))) {
+        return 2;
+    }
+    return 1;
+}
+
+/* Write a UTF-8 string onto the screen, clipped to maxw cells. Returns cells used. */
+static int screen_text(Screen *s, int x, int y, int maxw, const char *text, size_t len,
+                       uint8_t fg, uint8_t bg, uint8_t attr) {
+    int col = 0;
+    size_t i = 0;
+    while (i < len) {
+        uint32_t cp;
+        int n = utf8_decode(text + i, len - i, &cp);
+        i += (size_t)n;
+        if (cp == '\t') cp = ' ';
+        if (cp < 32) cp = '?';
+        int w = cp_width(cp);
+        if (col + w > maxw) break;
+        screen_put(s, x + col, y, cp, fg, bg, attr);
+        if (w == 2) screen_put(s, x + col + 1, y, ' ', fg, bg, attr);
+        col += w;
+    }
+    return col;
+}
+
+static int screen_text_cstr(Screen *s, int x, int y, int maxw, const char *text, uint8_t fg, uint8_t bg, uint8_t attr) {
+    return screen_text(s, x, y, maxw, text, strlen(text), fg, bg, attr);
+}
+
+/* ---- style mapping ------------------------------------------------------- */
+
+static void hl_style(int cls, uint8_t *fg, uint8_t *attr) {
+    switch (cls) {
+    case HL_KEYWORD: *fg = CLR_BMAGENTA; *attr = ATTR_BOLD; break;
+    case HL_TYPE: *fg = CLR_BCYAN; *attr = 0; break;
+    case HL_STRING: *fg = CLR_BGREEN; *attr = 0; break;
+    case HL_COMMENT: *fg = CLR_BBLACK; *attr = ATTR_BOLD; break;
+    case HL_NUMBER: *fg = CLR_BYELLOW; *attr = 0; break;
+    case HL_PREPROC: *fg = CLR_BMAGENTA; *attr = 0; break;
+    case HL_SPECIAL: *fg = CLR_BBLUE; *attr = 0; break;
+    case HL_HEADING: *fg = CLR_BBLUE; *attr = ATTR_BOLD; break;
+    case HL_LINK: *fg = CLR_BCYAN; *attr = ATTR_UNDERLINE; break;
+    default: *fg = CLR_DEFAULT; *attr = 0; break;
+    }
+}
+
+static bool mode_has_lexer(const char *mode) {
+    return strcmp(mode, "cplus") == 0 || strcmp(mode, "python") == 0 ||
+           strcmp(mode, "json") == 0 || strcmp(mode, "markdown") == 0;
+}
+
+/* ---- window rendering ---------------------------------------------------- */
+
+static int line_digits(const Buffer *b) {
+    int n = line_count_of(b);
+    int d = 1;
+    while (n >= 10) {
+        n /= 10;
+        d++;
+    }
+    if (d < 3) d = 3;
+    return d;
+}
+
+/* Display column of `pos` on its line (tabs expanded). */
+static int visual_col_of(const Buffer *b, int pos, int tab_width) {
+    int ls = line_start_of(b, pos);
+    int col = 0;
+    int i = ls;
+    while (i < pos && (size_t)i < b->len) {
+        uint32_t cp;
+        int n = utf8_decode(b->text + i, b->len - (size_t)i, &cp);
+        if (cp == '\t') col += tab_width - (col % tab_width);
+        else if (cp >= 32) col += cp_width(cp);
+        i += n;
+    }
+    return col;
+}
+
+/* Adjust the window's scroll so that point is visible within `text_h` lines and `width` columns. */
+static void win_ensure_visible(Editor *ed, WinNode *n) {
+    Window *w = n->win;
+    Buffer *b = w->buf;
+    if (!b) return;
+    int text_h = n->h - 1;
+    if (text_h < 1) text_h = 1;
+    int lineno = line_number_of(b, w->point);
+    if (lineno < w->top_line) w->top_line = lineno;
+    if (lineno >= w->top_line + text_h) w->top_line = lineno - text_h + 1;
+    if (w->top_line < 0) w->top_line = 0;
+    int gutter = 0;
+    if (ed->line_numbers && !b->is_dired) gutter = line_digits(b) + 2;
+    int width = n->w - gutter;
+    if (width < 1) width = 1;
+    int vcol = visual_col_of(b, w->point, ed->tab_width);
+    if (vcol < w->left_col) w->left_col = vcol;
+    if (vcol >= w->left_col + width) w->left_col = vcol - width + 1;
+    if (w->left_col < 0) w->left_col = 0;
+}
+
+static void draw_mode_line(Editor *ed, Screen *s, WinNode *n, bool active) {
+    Window *w = n->win;
+    Buffer *b = w->buf;
+    char left[256];
+    char right[160];
+    int lineno = line_number_of(b, w->point) + 1;
+    int col = w->point - line_start_of(b, w->point) + 1;
+    Str fl;
+    str_init(&fl);
+    if (b->readonly) str_add(&fl, " RO");
+    if (ed->line_numbers) str_add(&fl, " LN");
+    if (ed->whitespace_mode) str_add(&fl, " WS");
+    if (ed->auto_fill) str_add(&fl, " AF");
+    if (ed->overwrite_mode) str_add(&fl, " OW");
+    if (w->mark_active) str_add(&fl, " Mk");
+    snprintf(left, sizeof left, "%c  %s%s   %s", b->modified ? '*' : '-', b->name,
+             b->is_dired ? "" : "", "");
+    snprintf(right, sizeof right, "L%d:C%d  %d%%  (%s%s)", lineno, col,
+             b->len ? (int)((long)w->point * 100 / (long)b->len) : 100,
+             mode_display_name(b->mode), fl.data ? fl.data : "");
+    str_free(&fl);
+    uint8_t fg = active ? CLR_BLACK : CLR_DEFAULT;
+    uint8_t bg = active ? CLR_WHITE : CLR_BBLACK;
+    uint8_t at = active ? ATTR_BOLD : ATTR_DIM;
+    int y = n->y + n->h - 1;
+    int x = n->x;
+    for (int i = 0; i < n->w; i++) screen_put(s, x + i, y, ' ', fg, bg, at);
+    int lw = (int)strlen(left);
+    if (lw > n->w - 2) lw = n->w - 2;
+    screen_text(s, x, y, n->w, left, (size_t)lw, fg, bg, at);
+    int rw = (int)strlen(right);
+    if (rw < n->w - 1) screen_text(s, x + n->w - rw - 1, y, rw, right, (size_t)rw, fg, bg, at);
+}
+
+static void draw_window(Editor *ed, Screen *s, WinNode *n, bool active) {
+    if (!n || !n->leaf || n->w <= 0 || n->h <= 0) return;
+    Window *w = n->win;
+    Buffer *b = w->buf;
+    if (!b) return;
+    int text_h = n->h - 1;
+    if (text_h < 1) text_h = 1;
+    win_ensure_visible(ed, n);
+
+    bool use_nums = ed->line_numbers && !b->is_dired;
+    int gutter = use_nums ? line_digits(b) + 2 : 0;
+    int ndigits = use_nums ? line_digits(b) : 0;
+    int text_w = n->w - gutter;
+    if (text_w < 1) text_w = 1;
+
+    bool lex = ed->syntax_highlight && mode_has_lexer(b->mode);
+    int lex_state = 0;
+    if (lex) {
+        int top_pos = line_begin_pos(b, w->top_line);
+        if (top_pos <= 200000) {
+            int lce = line_count_of(b);
+            for (int ln = 0; ln < w->top_line && ln < lce; ln++) {
+                int ls = line_begin_pos(b, ln);
+                int le = line_end_of(b, ls);
+                size_t ll = (size_t)(le - ls);
+                unsigned char *tmp = (unsigned char *)xmalloc(ll + 1);
+                lex_line(b->mode, b->text + ls, ll, &lex_state, tmp);
+                free(tmp);
+            }
+        }
+    }
+
+    int total_lines = line_count_of(b);
+    unsigned char *cls = NULL;
+    size_t cls_cap = 0;
+
+    for (int row = 0; row < text_h; row++) {
+        int y = n->y + row;
+        int lineno = w->top_line + row;
+        if (lineno >= total_lines) {
+            if (gutter > 0) {
+                for (int i = 0; i < n->w; i++) screen_put(s, n->x + i, y, ' ', CLR_DEFAULT, CLR_DEFAULT, 0);
+                screen_put(s, n->x + ndigits, y, '~', CLR_BBLUE, CLR_DEFAULT, 0);
+            }
+            continue;
+        }
+        int ls = line_begin_pos(b, lineno);
+        int le = line_end_of(b, ls);
+        size_t ll = (size_t)(le - ls);
+        if (ll + 1 > cls_cap) {
+            cls_cap = ll + 64;
+            cls = (unsigned char *)xrealloc(cls, cls_cap);
+        }
+        if (lex) {
+            lex_line(b->mode, b->text + ls, ll, &lex_state, cls);
+        } else {
+            memset(cls, 0, ll + 1);
+        }
+
+        if (use_nums) {
+            char num[32];
+            snprintf(num, sizeof num, "%*d", ndigits, lineno + 1);
+            uint8_t nfg = (lineno == line_number_of(b, w->point)) ? CLR_BYELLOW : CLR_BBLACK;
+            screen_text(s, n->x, y, ndigits, num, strlen(num), nfg, CLR_DEFAULT,
+                        (lineno == line_number_of(b, w->point)) ? ATTR_BOLD : 0);
+            screen_put(s, n->x + ndigits, y, ' ', CLR_BBLACK, CLR_DEFAULT, 0);
+        }
+
+        int dired_color = -1;
+        if (b->is_dired) {
+            int eidx = dired_entry_on_line(b, lineno);
+            if (eidx >= 0 && eidx < b->nentries) {
+                DiredEntry *de = &b->entries[eidx];
+                if (de->marked) dired_color = CLR_BYELLOW;
+                else if (de->is_dir) dired_color = CLR_BCYAN;
+                else dired_color = CLR_DEFAULT;
+            }
+        }
+
+        int col = 0;
+        size_t i = 0;
+        int base_x = n->x + gutter;
+        while (i < ll) {
+            uint32_t cp;
+            int cn = utf8_decode(b->text + ls + i, ll - i, &cp);
+            int cw;
+            if (cp == '\t') {
+                cw = ed->tab_width - (col % ed->tab_width);
+                if (cw <= 0) cw = 1;
+                for (int k = 0; k < cw; k++) {
+                    int dc = col + k;
+                    if (dc >= w->left_col && dc - w->left_col < text_w) {
+                        uint8_t fg = CLR_DEFAULT, at = 0;
+                        uint8_t bg = CLR_DEFAULT;
+                        if (ed->whitespace_mode) bg = CLR_BLUE;
+                        screen_put(s, base_x + dc - w->left_col, y, ' ', fg, bg, at);
+                    }
+                }
+                col += cw;
+                i += (size_t)cn;
+                continue;
+            }
+            cw = cp < 32 && cp != '\t' ? 2 : cp_width(cp);
+            int dc = col;
+            if (dc >= w->left_col && dc - w->left_col + cw <= text_w) {
+                uint8_t fg = CLR_DEFAULT;
+                uint8_t at = 0;
+                uint8_t bg = CLR_DEFAULT;
+                if (dired_color >= 0) {
+                    fg = (uint8_t)dired_color;
+                } else {
+                    hl_style(cls[i], &fg, &at);
+                }
+                int in_hl = (ed->hl_len > 0 && (int)(ls + i) >= ed->hl_pos &&
+                             (int)(ls + i) < ed->hl_pos + ed->hl_len);
+                if (in_hl) {
+                    fg = CLR_BLACK;
+                    bg = CLR_BYELLOW;
+                    at = ATTR_BOLD;
+                }
+                if (ed->whitespace_mode && cp == ' ') {
+                    bool trailing = true;
+                    for (size_t q = i + 1; q < ll; q++) {
+                        if (b->text[ls + q] != ' ' && b->text[ls + q] != '\t') {
+                            trailing = false;
+                            break;
+                        }
+                    }
+                    if (trailing) bg = CLR_RED;
+                }
+                if (cp < 32) {
+                    screen_put(s, base_x + dc - w->left_col, y, '^', fg, bg, at);
+                    screen_put(s, base_x + dc + 1 - w->left_col, y, (uint32_t)(cp + 64), fg, bg, at);
+                } else {
+                    screen_put(s, base_x + dc - w->left_col, y, cp, fg, bg, at);
+                    if (cw == 2 && dc - w->left_col + 1 < text_w)
+                        screen_put(s, base_x + dc + 1 - w->left_col, y, ' ', fg, bg, at);
+                }
+            }
+            col += cw;
+            i += (size_t)cn;
+        }
+    }
+    free(cls);
+
+    if (active) {
+        int vl = line_number_of(b, w->point) - w->top_line;
+        if (vl < 0) vl = 0;
+        if (vl >= text_h) vl = text_h - 1;
+        int vcol = visual_col_of(b, w->point, ed->tab_width) - w->left_col;
+        if (vcol < 0) vcol = 0;
+        ed->cursor_row = n->y + vl;
+        ed->cursor_col = n->x + gutter + vcol;
+        ed->cursor_visible = true;
+    }
+    draw_mode_line(ed, s, n, active);
+}
+
+static void draw_leaves(Editor *ed, Screen *s, WinNode *n) {
+    if (!n) return;
+    if (n->leaf) {
+        draw_window(ed, s, n, n == ed->active);
+        return;
+    }
+    draw_leaves(ed, s, n->a);
+    draw_leaves(ed, s, n->b);
+}
+
+static void draw_echo_area(Editor *ed, Screen *s, int y, int w) {
+    for (int i = 0; i < w; i++) screen_put(s, i, y, ' ', CLR_DEFAULT, CLR_DEFAULT, 0);
+    MiniState *m = &ed->mini;
+    if (m->kind != MINI_NONE) {
+        int plen = (int)strlen(m->prompt);
+        if (plen > w - 2) plen = w - 2;
+        screen_text(s, 0, y, w, m->prompt, (size_t)plen, CLR_DEFAULT, CLR_DEFAULT, ATTR_BOLD);
+        int avail = w - plen - 1;
+        if (avail < 1) avail = 1;
+        /* show the tail of a long input so the cursor stays visible */
+        int start = 0;
+        if (m->icur > avail - 1) start = m->icur - (avail - 1);
+        screen_text(s, plen, y, avail, m->input + start, (size_t)(m->ilen - start),
+                    CLR_DEFAULT, CLR_DEFAULT, 0);
+        int cx = plen + (m->icur - start);
+        if (cx >= w) cx = w - 1;
+        ed->cursor_row = y;
+        ed->cursor_col = cx;
+        ed->cursor_visible = true;
+    } else if (ed->echo[0]) {
+        uint8_t fg = ed->echo_error ? CLR_WHITE : CLR_DEFAULT;
+        uint8_t bg = ed->echo_error ? CLR_RED : CLR_DEFAULT;
+        uint8_t at = ed->echo_error ? ATTR_BOLD : 0;
+        for (int i = 0; i < w; i++) screen_put(s, i, y, ' ', fg, bg, at);
+        screen_text(s, 0, y, w, ed->echo, strlen(ed->echo), fg, bg, at);
+    }
+}
+
+/* Render the full frame into ed->screen. */
+static void draw_frame(Editor *ed) {
+    Screen *s = ed->screen;
+    if (!s) return;
+    if (s->w != ed->screen_w || s->h != ed->screen_h) screen_resize(s, ed->screen_w, ed->screen_h);
+    screen_clear(s);
+    ed->cursor_visible = false;
+    int body_h = s->h - 1;
+    if (body_h < 1) body_h = 1;
+    win_layout(ed->root, 0, 0, s->w, body_h);
+    draw_leaves(ed, s, ed->root);
+    draw_echo_area(ed, s, s->h - 1, s->w);
+    ed->frames++;
+}
+
+/* ---- ANSI output --------------------------------------------------------- */
+
+static void sgr_append(Str *out, uint8_t fg, uint8_t bg, uint8_t attr) {
+    str_add(out, "\x1b[0");
+    if (fg >= 1 && fg <= 8) str_addf(out, ";%d", 29 + (int)fg);
+    else if (fg >= 9 && fg <= 16) str_addf(out, ";%d", 81 + (int)fg);
+    if (bg >= 1 && bg <= 8) str_addf(out, ";%d", 39 + (int)bg);
+    else if (bg >= 9 && bg <= 16) str_addf(out, ";%d", 91 + (int)bg);
+    if (attr & ATTR_BOLD) str_add(out, ";1");
+    if (attr & ATTR_DIM) str_add(out, ";2");
+    if (attr & ATTR_UNDERLINE) str_add(out, ";4");
+    if (attr & ATTR_REVERSE) str_add(out, ";7");
+    str_addc(out, 'm');
+}
+
+static void screen_flush(Editor *ed, Screen *s) {
+    Str out;
+    str_init(&out);
+    str_add(&out, "\x1b[?25l\x1b[H");
+    for (int y = 0; y < s->h; y++) {
+        if (y > 0) str_addf(&out, "\x1b[%d;1H", y + 1);
+        uint8_t cur_fg = 255, cur_bg = 255, cur_at = 255;
+        char enc[8];
+        for (int x = 0; x < s->w; x++) {
+            Cell *c = &s->cells[y * s->w + x];
+            if (c->fg != cur_fg || c->bg != cur_bg || c->attr != cur_at) {
+                sgr_append(&out, c->fg, c->bg, c->attr);
+                cur_fg = c->fg;
+                cur_bg = c->bg;
+                cur_at = c->attr;
+            }
+            int n = utf8_encode(c->cp ? c->cp : ' ', enc);
+            str_addn(&out, enc, (size_t)n);
+        }
+        str_add(&out, "\x1b[0m");
+    }
+    if (ed->cursor_visible) str_addf(&out, "\x1b[%d;%dH\x1b[?25h", ed->cursor_row + 1, ed->cursor_col + 1);
+    size_t wrote = fwrite(out.data, 1, out.len, stdout);
+    (void)wrote;
+    fflush(stdout);
+    str_free(&out);
+}
+
+/* Plain-text rendering of the screen for `--dump-screen` and tests. */
+static void dump_screen_plain(Editor *ed) {
+    draw_frame(ed);
+    Screen *s = ed->screen;
+    if (!s) return;
+    char enc[8];
+    for (int y = 0; y < s->h; y++) {
+        Str line;
+        str_init(&line);
+        for (int x = 0; x < s->w; x++) {
+            Cell *c = &s->cells[y * s->w + x];
+            int n = utf8_encode(c->cp ? c->cp : ' ', enc);
+            str_addn(&line, enc, (size_t)n);
+        }
+        while (line.len > 0 && line.data[line.len - 1] == ' ') {
+            line.len--;
+            line.data[line.len] = 0;
+        }
+        printf("%s\n", line.data ? line.data : "");
+        str_free(&line);
+    }
+    fflush(stdout);
+}
+
+#endif
