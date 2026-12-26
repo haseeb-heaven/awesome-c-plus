@@ -618,12 +618,28 @@ static int bw_cmp_op_value(int op, int cmp) {
     return cmp >= 0;
 }
 
+static int bw_fast_uint(const char *s, size_t len, double *out) {
+    size_t i = 0;
+    double v = 0.0;
+    if (len == 0u)
+        return 0;
+    while (i < len) {
+        char c = s[i];
+        if (c < '0' || c > '9')
+            return 0;
+        v = v * 10.0 + (double)(c - '0');
+        i++;
+    }
+    *out = v;
+    return 1;
+}
+
 /* Direct `$kNUM <op> NUM` evaluation: the shape every awk filter uses. */
 static int bw_eval_field_num_cmp(BwRun *rt, BwNode *n, BwValue *out) {
     BwNode *l = n->a;
     BwNode *r = n->b;
     long k = 0;
-    BwValue field;
+    BwRecord *rec;
     double fv = 0.0;
     double rv = r->num;
     int hit = 0;
@@ -636,18 +652,29 @@ static int bw_eval_field_num_cmp(BwRun *rt, BwNode *n, BwValue *out) {
         *out = bw_num(0.0);
         return 1;
     }
-    field = rt->rec->field_value(k);
-    if (field.len == 0u || bw_parse_number(field.str, field.len, &fv)) {
-        hit = bw_cmp_op_value(n->op, fv < rv ? -1 : (fv > rv ? 1 : 0));
-    } else {
-        char rbuf[64];
-        size_t rlen = 0;
-        const char *rtext = bw_text(r, rbuf, &rlen);
-        size_t min = field.len < rlen ? field.len : rlen;
-        int cmp = min > 0u ? memcmp(field.str, rtext, min) : 0;
-        if (cmp == 0)
-            cmp = field.len < rlen ? -1 : (field.len > rlen ? 1 : 0);
-        hit = bw_cmp_op_value(n->op, cmp);
+    rec = rt->rec;
+    if (k < 1 || (size_t)k > rec->nf) {
+        hit = bw_cmp_op_value(n->op, 0.0 < rv ? -1 : (0.0 > rv ? 1 : 0));
+        *out = bw_num(hit ? 1.0 : 0.0);
+        return 1;
+    }
+    {
+        const BwField *f = &rec->fields[(size_t)k - 1u];
+        const char *fp = f->p;
+        size_t flen = f->len;
+        if (flen == 0u || bw_fast_uint(fp, flen, &fv) ||
+            bw_parse_number(fp, flen, &fv)) {
+            hit = bw_cmp_op_value(n->op, fv < rv ? -1 : (fv > rv ? 1 : 0));
+        } else {
+            char rbuf[64];
+            size_t rlen = 0;
+            const char *rtext = bw_text(r, rbuf, &rlen);
+            size_t min = flen < rlen ? flen : rlen;
+            int cmp = min > 0u ? memcmp(fp, rtext, min) : 0;
+            if (cmp == 0)
+                cmp = flen < rlen ? -1 : (flen > rlen ? 1 : 0);
+            hit = bw_cmp_op_value(n->op, cmp);
+        }
     }
     *out = bw_num(hit ? 1.0 : 0.0);
     return 1;
@@ -676,10 +703,17 @@ static BwValue bw_eval(BwRun *rt, BwNode *n) {
     }
     if (n->kind == BN_VAR) {
         BwValue out = bw_num(0.0);
-        bw_get_var(rt, n->str, n->slen, &out);
+        bw_get_var_node(rt, n, &out);
         return out;
     }
     if (n->kind == BN_FIELD) {
+        if (n->a->kind == BN_NUM) {
+            long kc = 0;
+            BwValue outc = bw_num(0.0);
+            if (bw_field_index(rt, n->a->num, &kc) == 0)
+                bw_get_field(rt, kc, &outc);
+            return outc;
+        }
         BwValue idx = bw_eval(rt, n->a);
         BwValue out = bw_num(0.0);
         if (rt->err == (const char *)0) {
