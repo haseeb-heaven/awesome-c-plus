@@ -205,7 +205,7 @@ def main():
         result["ffmpeg_encode_120f"] = bench_ffmpeg_encode(tmpdir)
         result["ffmpeg_screen_capture"] = bench_ffmpeg_screen(tmpdir, 4)
     if as_json:
-        print(json.dumps(result, indent=2))
+        print(json.dumps(result))
     else:
         print(json.dumps(result, indent=2))
     return 0
