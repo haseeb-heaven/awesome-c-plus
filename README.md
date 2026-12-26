@@ -2,7 +2,7 @@
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 ![C+](https://img.shields.io/badge/C%2B-v0.3.3--alpha-6e40c9.svg)
-![Projects: 69](https://img.shields.io/badge/projects-69-brightgreen.svg)
+![Projects: 70](https://img.shields.io/badge/projects-70-brightgreen.svg)
 
 ![Release: v1.0.0](https://img.shields.io/badge/release-v1.0.0-blue.svg)
 ![Platform: macOS | Linux | Windows](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey.svg)
@@ -97,7 +97,7 @@ accept `--selftest` to run headless.
 - **Memory safety without a rewrite.** C+ adds deterministic RAII/`drop()`
   cleanup, nullability annotations and a static safety analyser on top of C, and
   still compiles through the host Clang/LLVM backend to native binaries.
-- **Built for real apps, not just demos.** These 69 projects exercise the
+- **Built for real apps, not just demos.** These 70 projects exercise the
   language across parsers, databases, servers, TUIs, native macOS apps, games
   and WebAssembly — with numbers to prove they hold up.
 - **Optional zero-heap stdlib.** When you want C++-style containers
@@ -106,7 +106,7 @@ accept `--selftest` to run headless.
 
 ## Projects
 
-69 projects — 62 under `apps/` and 7 under `games/` — all ✅ shipped, each with a
+70 projects — 63 under `apps/` and 7 under `games/` — all ✅ shipped, each with a
 release build, tests and screenshots (the four newest games ship tests through the
 WASM smoke suite in `tests/wasm/`).
 
@@ -157,6 +157,7 @@ WASM smoke suite in `tests/wasm/`).
 | apps | **[fleam-ide](apps/fleam-ide/README.md)** | Full SDL3 desktop IDE for C+ / Blood in Modern C+ (port of anartz/Blood-Ide): tabs, explorer, find/replace, completion, hover, go-to-definition, LSP, diagnostics, lldb-dap debugger, run/test, themes, i18n | Cold start, edit/find/index latency, GUI RSS | ✅ shipped |
 | apps | **[cemacs](apps/cemacs/README.md)** | Emacs-style extensible terminal editor: buffers, windows, keymaps, major/minor modes, incremental search, dired, C+ mini-language init scripting | Startup, open + edit + save, search and render (vs a Python reference) | ✅ shipped |
 | apps | **[cbrowser](apps/cbrowser/README.md)** | Native AppKit + WebKit browser (CBrowser): tabs, bookmarks bar, find-in-page, per-site zoom | Tiny idle RAM and CPU footprint | ✅ shipped |
+| apps | **[cinkscape](apps/cinkscape/README.md)** | Vector editor and SVG rasteriser: SVG parse/render (paths, fills, strokes, transforms, text), node editing, Bezier pen, shapes, selection/move/scale, snapping, layers, undo/redo, SVG + PNG export, SDL3 GUI + CLI | Rasterise + PNG encode time vs librsvg `rsvg-convert` | ✅ shipped |
 | apps | **[macos-launcher](apps/macos-launcher/README.md)** | Fuzzy hotkey app launcher | Fuzzy match latency and time-to-launch | ✅ shipped |
 | apps | **[theos-reader](apps/theos-reader/README.md)** | Fast memory-mapped reading app for Theos Study Bible | Sustained 120 fps scroll, mmap startup time | ✅ shipped |
 | apps | **[sewing-pattern](apps/sewing-pattern/README.md)** | Cloth simulation and pattern layout tool | Simulation step rate and frame time | ✅ shipped |
@@ -361,6 +362,8 @@ One horizontal reel per group — each cell links to the project README. The row
 <td align="center" valign="top"><a href="apps/cbrowser/README.md"><img src="docs/screenshots/cbrowser/cbrowser-local.png" width="420" alt="CBrowser toolbar, bookmarks bar, tabs and a local page rendered by WebKit"></a><br><b>cbrowser</b><br><sub>toolbar, bookmarks, tabs and a WebKit page</sub></td>
 <td align="center" valign="top"><a href="apps/cdbstudio/README.md"><img src="docs/screenshots/cdbstudio/cdbstudio-live-window.png" width="420" alt="cdbstudio desktop database studio window browsing the customers table"></a><br><b>cdbstudio</b><br><sub>SQLite + CSV database studio</sub></td>
 <td align="center" valign="top"><a href="apps/cdbstudio/README.md"><img src="docs/screenshots/cdbstudio/cdbstudio-sql.png" width="420" alt="cdbstudio SQL editor with a joined result grid"></a><br><b>cdbstudio</b><br><sub>SQL editor with result grid</sub></td>
+<td align="center" valign="top"><a href="apps/cinkscape/README.md"><img src="docs/screenshots/cinkscape/cinkscape-editor.png" width="420" alt="cinkscape SDL3 vector editor window editing the logo sample with toolbar, canvas and layer list"></a><br><b>cinkscape</b><br><sub>vector editor &amp; SVG rasteriser (SDL3 GUI + CLI)</sub></td>
+<td align="center" valign="top"><a href="apps/cinkscape/README.md"><img src="docs/screenshots/cinkscape/cinkscape-node-edit.png" width="420" alt="cinkscape node tool on a Bezier path with nodes and handles"></a><br><b>cinkscape</b><br><sub>node editing a Bezier path</sub></td>
 <td align="center" valign="top"><a href="apps/macos-launcher/README.md"><img src="docs/screenshots/macos-launcher/macos-launcher-query.png" width="420" alt="macos-launcher AppKit panel with the fuzzy query chr showing matching applications"></a><br><b>macos-launcher</b><br><sub>Spotlight-style fuzzy hotkey launcher</sub></td>
 <td align="center" valign="top"><a href="apps/theos-reader/README.md"><img src="docs/screenshots/theos-reader/theos-reader.png" width="420" alt="theos-reader reading the sample book"></a><br><b>theos-reader</b><br><sub>fast memory-mapped reader</sub></td>
 <td align="center" valign="top"><a href="apps/theos-reader/README.md"><img src="docs/screenshots/theos-reader/theos-reader-search.png" width="420" alt="search highlight for “fuzzy”"></a><br><b>theos-reader</b><br><sub>search highlight for “fuzzy”</sub></td>
@@ -466,6 +469,7 @@ baseline details.
 | **smoo** | 5 MB / 87k-line file: open **8.9 ms**, insert **0.31 µs** per keystroke, find (12,858 matches) **28.1 ms**, RSS **22.9 MB**; `--selftest` 95 checks **12.6 ms**; GUI launch (5 MB) 1.21 s | Binary 204 KiB; 500 KB file: open 0.6 ms, RSS 10.6 MB | [results](benchmarks/smoo/results.md) |
 | **fleam-ide** | Cold start **8.5 ms**; edit round trip **479 µs**; undo 56 µs; index 200 files **13.5 ms**; completion 0.06 ms; replace all (400 hits) 4.0 ms; GUI idle RSS 80.7 MB | `c+ check` diagnostic round trip 985 ms (compiler-bound); release binary 321 KB | [results](benchmarks/fleam-ide/results.md) |
 | **cbrowser** | Native AppKit + WKWebView with bookmarks/find/zoom; `--selftest` **106.8 ms** (18 checks); GUI cold start **2,998.1 ms**; idle CPU **0.0 %**; idle RSS 26,672 KB | Binary 196,328 B; WebKit renders in its own content process | [results](benchmarks/cbrowser/results.md) |
+| **cinkscape** | 640×400 SVG + 2×2 supersampled raster + PNG in **41.1 ms** (18.6 ms for 480×320, 70.3 ms for 180 shapes at 800×600); **0.086 ms/edit op**; 101 ops in 8.72 ms; binary 220 KB | librsvg `rsvg-convert` 71–148 ms (includes process start) — cinkscape **1.3×–3.2× faster**; mean abs pixel diff vs librsvg 1.8/255 | [results](benchmarks/cinkscape/results.md) |
 | **macos-launcher** | In-process fuzzy query **10.207 µs**; cold CLI query **7.02 ms** median over 127 apps; GUI cold start 242.2 ms; idle RSS 78,624 KB | CLI time is dominated by process start | [results](benchmarks/macos-launcher/results.md) |
 | **theos-reader** | 42-row frame layout **1.981 µs** (21.2M rows/s); `--stats` 9.57 ms; GUI cold start **239.9 ms**; idle RSS 86,080 KB | Binary 123,024 B; idle CPU 4.4 % | [results](benchmarks/theos-reader/results.md) |
 | **cdbstudio** | 50k rows: CSV import **71.59 ms**, GROUP BY **30.96 ms**, query + JSON output **21.36 ms**, JSON export **79.99 ms**; headless GUI frame 34.72 ms | `sqlite3` CLI GROUP BY 25.21 ms (**1.23× slower**), cold catalogue 20.03 ms vs 8.64 ms (**2.32× slower**); Python query + JSON 52.16 ms and JSON export 154.56 ms (cdbstudio 2.4× / 1.9× faster) | [results](benchmarks/cdbstudio/results.md) |

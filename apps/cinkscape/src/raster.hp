@@ -1,0 +1,394 @@
+/* cinkscape — raster.hp: software anti-aliased vector rasteriser (nonzero
+ * winding fills, round-cap/round-join strokes, 5x7 bitmap text), RGBA image
+ * helpers and a PNG writer (deflate through zlib). */
+#ifndef CINK_RASTER_HP
+#define CINK_RASTER_HP
+
+#include "geometry.hp"
+#include "font5x7.hp"
+
+typedef struct { int w, h; CPLUS_NULLABLE unsigned char *px; } Image;
+
+static inline int img_init(Image *im, int w, int h) {
+    im->w = w;
+    im->h = h;
+    im->px = (CPLUS_NULLABLE unsigned char *)calloc((size_t)w * (size_t)h * 4u, 1);
+    return im->px != NULL;
+}
+
+static inline void img_free(Image *im) {
+    free(im->px);
+    im->px = NULL;
+    im->w = 0;
+    im->h = 0;
+}
+
+static inline void img_fill(Image *im, double r, double g, double b, double a) {
+    unsigned char ur = (unsigned char)(clamp01(r / 255.0) * 255.0 + 0.5);
+    unsigned char ug = (unsigned char)(clamp01(g / 255.0) * 255.0 + 0.5);
+    unsigned char ub = (unsigned char)(clamp01(b / 255.0) * 255.0 + 0.5);
+    unsigned char ua = (unsigned char)(clamp01(a) * 255.0 + 0.5);
+    size_t total = (size_t)im->w * (size_t)im->h;
+    for (size_t i = 0; i < total; i++) {
+        im->px[i * 4] = ur;
+        im->px[i * 4 + 1] = ug;
+        im->px[i * 4 + 2] = ub;
+        im->px[i * 4 + 3] = ua;
+    }
+}
+
+static inline void img_blend(Image *im, int x, int y, double r, double g, double b, double a) {
+    if (x < 0 || y < 0 || x >= im->w || y >= im->h) return;
+    if (a <= 0.0) return;
+    if (a > 1.0) a = 1.0;
+    unsigned char *p = im->px + ((size_t)y * (size_t)im->w + (size_t)x) * 4u;
+    double da = (double)p[3] / 255.0;
+    double oa = a + da * (1.0 - a);
+    if (oa <= 1e-9) {
+        p[0] = 0; p[1] = 0; p[2] = 0; p[3] = 0;
+        return;
+    }
+    double dr = (double)p[0], dg = (double)p[1], db = (double)p[2];
+    double nr = (r * a + dr * da * (1.0 - a)) / oa;
+    double ng = (g * a + dg * da * (1.0 - a)) / oa;
+    double nb = (b * a + db * da * (1.0 - a)) / oa;
+    p[0] = (unsigned char)(clamp01(nr / 255.0) * 255.0 + 0.5);
+    p[1] = (unsigned char)(clamp01(ng / 255.0) * 255.0 + 0.5);
+    p[2] = (unsigned char)(clamp01(nb / 255.0) * 255.0 + 0.5);
+    p[3] = (unsigned char)(clamp01(oa) * 255.0 + 0.5);
+}
+
+typedef struct { double x0, y0, x1, y1; } Edge;
+typedef struct { CPLUS_NULLABLE Edge *e; int n, cap; } EdgeBuf;
+
+static inline void eb_init(EdgeBuf *b) {
+    b->e = NULL; b->n = 0; b->cap = 0;
+}
+
+static inline void eb_free(EdgeBuf *b) {
+    free(b->e);
+    b->e = NULL; b->n = 0; b->cap = 0;
+}
+
+static inline void eb_add(EdgeBuf *b, double x0, double y0, double x1, double y1) {
+    if (dabs(x0 - x1) < 1e-12 && dabs(y0 - y1) < 1e-12) return;
+    if (b->n >= b->cap) {
+        int cap = b->cap ? b->cap * 2 : 256;
+        CPLUS_NULLABLE Edge *ne = (CPLUS_NULLABLE Edge *)realloc(b->e, sizeof(Edge) * (size_t)cap);
+        if (ne == NULL) return;
+        b->e = ne;
+        b->cap = cap;
+    }
+    b->e[b->n].x0 = x0;
+    b->e[b->n].y0 = y0;
+    b->e[b->n].x1 = x1;
+    b->e[b->n].y1 = y1;
+    b->n++;
+}
+
+/* Add a polygon's edges, forced to positive orientation so that overlapping
+ * pieces of one stroke union cleanly under the nonzero rule. */
+static inline void eb_add_poly(EdgeBuf *b, const double *xs, const double *ys, int n) {
+    if (n < 2) return;
+    double area = 0.0;
+    for (int i = 0; i < n; i++) {
+        int j = (i + 1) % n;
+        area += xs[i] * ys[j] - xs[j] * ys[i];
+    }
+    int rev = area < 0.0;
+    for (int i = 0; i < n; i++) {
+        int j = (i + 1) % n;
+        if (rev) eb_add(b, xs[j], ys[j], xs[i], ys[i]);
+        else eb_add(b, xs[i], ys[i], xs[j], ys[j]);
+    }
+}
+
+static void eb_add_circle(EdgeBuf *b, double cx, double cy, double r, int sides) {
+    double xs[40], ys[40];
+    if (sides > 40) sides = 40;
+    if (sides < 6) sides = 6;
+    for (int i = 0; i < sides; i++) {
+        double a = 2.0 * M_PI * (double)i / (double)sides;
+        xs[i] = cx + r * cos(a);
+        ys[i] = cy + r * sin(a);
+    }
+    eb_add_poly(b, xs, ys, sides);
+}
+
+/* Nonzero-winding scanline fill of the edge list. */
+static void fill_nonzero(Image *im, const EdgeBuf *eb, double r, double g, double b, double a) {
+    if (eb->n == 0 || a <= 0.0) return;
+    double miny = 1e30, maxy = -1e30;
+    for (int i = 0; i < eb->n; i++) {
+        double y0 = eb->e[i].y0, y1 = eb->e[i].y1;
+        if (y0 < miny) miny = y0;
+        if (y1 < miny) miny = y1;
+        if (y0 > maxy) maxy = y0;
+        if (y1 > maxy) maxy = y1;
+    }
+    int y_start = (int)floor(miny);
+    int y_end = (int)ceil(maxy);
+    if (y_start < 0) y_start = 0;
+    if (y_end > im->h - 1) y_end = im->h - 1;
+    if (y_start > y_end) return;
+    CPLUS_NULLABLE double *cross = (CPLUS_NULLABLE double *)malloc(sizeof(double) * (size_t)eb->n);
+    CPLUS_NULLABLE int *dir = (CPLUS_NULLABLE int *)malloc(sizeof(int) * (size_t)eb->n);
+    if (cross == NULL || dir == NULL) {
+        free(cross);
+        free(dir);
+        return;
+    }
+    for (int y = y_start; y <= y_end; y++) {
+        double yc = (double)y + 0.5;
+        int nc = 0;
+        for (int i = 0; i < eb->n; i++) {
+            const Edge *e = &eb->e[i];
+            double y0 = e->y0, y1 = e->y1;
+            if ((y0 <= yc && y1 > yc) || (y1 <= yc && y0 > yc)) {
+                double t = (yc - y0) / (y1 - y0);
+                double x = e->x0 + (e->x1 - e->x0) * t;
+                /* insertion sort by x */
+                int j = nc;
+                while (j > 0 && cross[j - 1] > x) {
+                    cross[j] = cross[j - 1];
+                    dir[j] = dir[j - 1];
+                    j--;
+                }
+                cross[j] = x;
+                dir[j] = y1 > y0 ? 1 : -1;
+                nc++;
+            }
+        }
+        int winding = 0;
+        for (int i = 0; i + 1 < nc; i++) {
+            winding += dir[i];
+            if (winding != 0) {
+                int xa = (int)ceil(cross[i] - 0.5);
+                int xb = (int)floor(cross[i + 1] - 0.5);
+                if (xa < 0) xa = 0;
+                if (xb > im->w - 1) xb = im->w - 1;
+                for (int x = xa; x <= xb; x++) img_blend(im, x, y, r, g, b, a);
+            }
+        }
+    }
+    free(cross);
+    free(dir);
+}
+
+static inline double mat_scale_avg(const Mat *m) {
+    double det = dabs(m->a * m->d - m->b * m->c);
+    return sqrt(det);
+}
+
+static void raster_text(const Shape *s, const Mat *view, Image *im) {
+    if (!s->has_fill && !s->has_stroke) return;
+    double r = s->has_fill ? s->fr : s->sr;
+    double g = s->has_fill ? s->fg : s->sg;
+    double b = s->has_fill ? s->fb : s->sb;
+    double alpha = s->opacity * (s->has_fill ? s->fill_op : s->stroke_op);
+    if (alpha <= 0.0) return;
+    Mat m = shape_mat(s);
+    Mat full = mat_mul(*view, m);
+    double u = s->font_size / 7.0;
+    double w = text_width(s);
+    double x0 = s->x;
+    if (s->anchor == 1) x0 -= w / 2.0;
+    else if (s->anchor == 2) x0 -= w;
+    EdgeBuf eb;
+    eb_init(&eb);
+    size_t n = strlen(s->text);
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s->text[i];
+        if (c < 32 || c > 126) c = '?';
+        const uint8_t *rows = FONT5X7[c - 32];
+        double gx = x0 + (double)i * 6.0 * u;
+        for (int row = 0; row < 7; row++) {
+            uint8_t bits = rows[row];
+            if (bits == 0) continue;
+            for (int col = 0; col < 5; col++) {
+                if (!(bits & (1u << (4 - col)))) continue;
+                double ax = gx + (double)col * u;
+                double ay = s->y - 7.0 * u + (double)row * u;
+                double lx[4] = {ax, ax + u, ax + u, ax};
+                double ly[4] = {ay, ay, ay + u, ay + u};
+                double xs[4], ys[4];
+                for (int k = 0; k < 4; k++) mat_apply(&full, lx[k], ly[k], &xs[k], &ys[k]);
+                eb_add_poly(&eb, xs, ys, 4);
+            }
+        }
+    }
+    fill_nonzero(im, &eb, r, g, b, alpha);
+    eb_free(&eb);
+}
+
+static void raster_shape(const Shape *s, const Mat *view, double tol, Image *im) {
+    if (s->kind == SK_TEXT) {
+        raster_text(s, view, im);
+        return;
+    }
+    double fo = s->opacity * s->fill_op;
+    double so = s->opacity * s->stroke_op;
+    double sw = s->stroke_width * mat_scale_avg(view);
+    int need_fill = s->has_fill && fo > 0.0;
+    int need_stroke = s->has_stroke && so > 0.0 && sw > 0.0;
+    if (!need_fill && !need_stroke) return;
+    Mat full = mat_mul(*view, shape_mat(s));
+    FlatGeom g;
+    if (shape_flatten(s, &full, tol, &g) == 0) {
+        flat_free(&g);
+        return;
+    }
+    if (need_fill) {
+        EdgeBuf eb;
+        eb_init(&eb);
+        for (int k = 0; k < g.n; k++) {
+            const FlatSub *fs = &g.subs[k];
+            for (int i = 0; i + 1 < fs->n; i++) eb_add(&eb, fs->x[i], fs->y[i], fs->x[i + 1], fs->y[i + 1]);
+            if (fs->n >= 2) {
+                int last = fs->n - 1;
+                if (dabs(fs->x[last] - fs->x[0]) > 1e-9 || dabs(fs->y[last] - fs->y[0]) > 1e-9) {
+                    eb_add(&eb, fs->x[last], fs->y[last], fs->x[0], fs->y[0]);
+                }
+            }
+        }
+        fill_nonzero(im, &eb, s->fr, s->fg, s->fb, fo);
+        eb_free(&eb);
+    }
+    if (need_stroke) {
+        EdgeBuf eb;
+        eb_init(&eb);
+        double hw = sw / 2.0;
+        int sides = hw > 6.0 ? 16 : (hw > 2.0 ? 12 : 8);
+        for (int k = 0; k < g.n; k++) {
+            const FlatSub *fs = &g.subs[k];
+            if (fs->n == 1) {
+                eb_add_circle(&eb, fs->x[0], fs->y[0], hw, sides);
+                continue;
+            }
+            for (int i = 0; i + 1 < fs->n; i++) {
+                double ax = fs->x[i], ay = fs->y[i], bx = fs->x[i + 1], by = fs->y[i + 1];
+                double dx = bx - ax, dy = by - ay;
+                double len = sqrt(dx * dx + dy * dy);
+                if (len < 1e-9) continue;
+                double nx = -dy / len * hw, ny = dx / len * hw;
+                double xs[4] = {ax + nx, bx + nx, bx - nx, ax - nx};
+                double ys[4] = {ay + ny, by + ny, by - ny, ay - ny};
+                eb_add_poly(&eb, xs, ys, 4);
+            }
+            for (int i = 0; i < fs->n; i++) eb_add_circle(&eb, fs->x[i], fs->y[i], hw, sides);
+        }
+        fill_nonzero(im, &eb, s->sr, s->sg, s->sb, so);
+        eb_free(&eb);
+    }
+    flat_free(&g);
+}
+
+/* Render the document. `view` maps document coordinates to output pixels.
+ * Returns 1 on success. */
+static int render_doc(const Doc *d, int w, int h, const Mat *view, int ss,
+                      const unsigned char bg[4], Image *out) {
+    if (w <= 0 || h <= 0 || w > 8192 || h > 8192) return 0;
+    if (ss < 1) ss = 1;
+    if (ss > 4) ss = 4;
+    Image big;
+    if (!img_init(&big, w * ss, h * ss)) return 0;
+    img_fill(&big, (double)bg[0], (double)bg[1], (double)bg[2], (double)bg[3] / 255.0);
+    Mat view_ss = mat_mul(mat_scale((double)ss, (double)ss), *view);
+    double tol = 0.2;
+    for (int i = 0; i < d->n; i++) raster_shape(&d->shapes[i], &view_ss, tol, &big);
+    if (!img_init(out, w, h)) {
+        img_free(&big);
+        return 0;
+    }
+    double inv = 1.0 / (double)(ss * ss);
+    for (int y = 0; y < h; y++) {
+        for (int x = 0; x < w; x++) {
+            double ar = 0, ag = 0, ab = 0, aa = 0;
+            for (int sy = 0; sy < ss; sy++) {
+                for (int sx = 0; sx < ss; sx++) {
+                    const unsigned char *p = big.px + ((size_t)(y * ss + sy) * (size_t)big.w + (size_t)(x * ss + sx)) * 4u;
+                    double a = (double)p[3] / 255.0;
+                    ar += (double)p[0] * a;
+                    ag += (double)p[1] * a;
+                    ab += (double)p[2] * a;
+                    aa += a;
+                }
+            }
+            unsigned char *q = out->px + ((size_t)y * (size_t)w + (size_t)x) * 4u;
+            double oa = aa * inv;
+            if (aa > 1e-9) {
+                q[0] = (unsigned char)(clamp01(ar / aa / 255.0) * 255.0 + 0.5);
+                q[1] = (unsigned char)(clamp01(ag / aa / 255.0) * 255.0 + 0.5);
+                q[2] = (unsigned char)(clamp01(ab / aa / 255.0) * 255.0 + 0.5);
+            } else {
+                q[0] = 0; q[1] = 0; q[2] = 0;
+            }
+            q[3] = (unsigned char)(clamp01(oa) * 255.0 + 0.5);
+        }
+    }
+    img_free(&big);
+    return 1;
+}
+
+/* ---- PNG writer --------------------------------------------------------- */
+static void png_put_be32(unsigned char *p, unsigned long v) {
+    p[0] = (unsigned char)((v >> 24) & 0xff);
+    p[1] = (unsigned char)((v >> 16) & 0xff);
+    p[2] = (unsigned char)((v >> 8) & 0xff);
+    p[3] = (unsigned char)(v & 0xff);
+}
+
+static void png_add_chunk(Str *out, const char *type, CPLUS_NULLABLE const unsigned char *data, size_t len) {
+    unsigned char hdr[8];
+    png_put_be32(hdr, (unsigned long)len);
+    memcpy(hdr + 4, type, 4);
+    str_addn(out, (const char *)hdr, 8);
+    if (len > 0) str_addn(out, (const char *)data, len);
+    uLong c = crc32(0L, Z_NULL, 0);
+    c = crc32(c, (const Bytef *)type, 4);
+    if (len > 0) c = crc32(c, data, (uInt)len);
+    unsigned char cb[4];
+    png_put_be32(cb, (unsigned long)c);
+    str_addn(out, (const char *)cb, 4);
+}
+
+static int png_write(const char *path, const unsigned char *rgba, int w, int h) {
+    if (w <= 0 || h <= 0) return 0;
+    size_t stride = (size_t)w * 4u;
+    size_t raw_len = (size_t)h * (1u + stride);
+    CPLUS_NULLABLE unsigned char *raw = (CPLUS_NULLABLE unsigned char *)malloc(raw_len);
+    if (raw == NULL) return 0;
+    for (int y = 0; y < h; y++) {
+        raw[(size_t)y * (1u + stride)] = 0;
+        memcpy(raw + (size_t)y * (1u + stride) + 1u, rgba + (size_t)y * stride, stride);
+    }
+    uLongf clen = compressBound((uLong)raw_len);
+    CPLUS_NULLABLE unsigned char *comp = (CPLUS_NULLABLE unsigned char *)malloc((size_t)clen);
+    if (comp == NULL) {
+        free(raw);
+        return 0;
+    }
+    int zrc = compress2(comp, &clen, raw, (uLong)raw_len, 6);
+    free(raw);
+    if (zrc != Z_OK) {
+        free(comp);
+        return 0;
+    }
+    Str out;
+    str_init(&out);
+    static const unsigned char sig[8] = {137, 80, 78, 71, 13, 10, 26, 10};
+    str_addn(&out, (const char *)sig, 8);
+    unsigned char ihdr[13];
+    png_put_be32(ihdr, (unsigned long)w);
+    png_put_be32(ihdr + 4, (unsigned long)h);
+    ihdr[8] = 8; ihdr[9] = 6; ihdr[10] = 0; ihdr[11] = 0; ihdr[12] = 0;
+    png_add_chunk(&out, "IHDR", ihdr, 13);
+    png_add_chunk(&out, "IDAT", comp, (size_t)clen);
+    png_add_chunk(&out, "IEND", NULL, 0);
+    free(comp);
+    int ok = out.data != NULL && write_whole_file(path, out.data, out.len);
+    str_free(&out);
+    return ok;
+}
+
+#endif
