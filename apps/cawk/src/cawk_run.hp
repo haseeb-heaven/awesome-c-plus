@@ -653,13 +653,13 @@ static int bw_eval_field_num_cmp(BwRun *rt, BwNode *n, BwValue *out) {
         return 1;
     }
     rec = rt->rec;
-    if (k < 1 || (size_t)k > rec->nf) {
-        hit = bw_cmp_op_value(n->op, 0.0 < rv ? -1 : (0.0 > rv ? 1 : 0));
-        *out = bw_num(hit ? 1.0 : 0.0);
-        return 1;
-    }
     {
-        const BwField *f = &rec->fields[(size_t)k - 1u];
+        const BwField *f = rec->field_at(k);
+        if (f == (BwField *)0) {
+            hit = bw_cmp_op_value(n->op, 0.0 < rv ? -1 : (0.0 > rv ? 1 : 0));
+            *out = bw_num(hit ? 1.0 : 0.0);
+            return 1;
+        }
         const char *fp = f->p;
         size_t flen = f->len;
         if (flen == 0u || bw_fast_uint(fp, flen, &fv) ||
