@@ -2,138 +2,290 @@
 
 **Date:** 2026-12-26
 **Repository:** `haseeb-heaven/awesome-c-plus`
-**Snapshot:** `develop` @ `d192974` (audit evidence collected at `331799e`, reconciled against `d192974`)
+**Snapshot:** `develop` @ `d192974` (evidence collected at `331799e`, reconciled against `d192974`)
 **Machine:** Apple M2 MacBook Pro (macOS arm64, 8 GB), compiler `c+ 0.3.3-alpha`
-**Status:** Phase 1 synthesis — consolidates workstreams A1 (inventory/release), A2 (quality/benchmarks), A3 (docs/safety/platform/security/ecosystem) and A4 (Modern C+ adoption) into one register. Companion: [`docs/IMPLEMENTATION_ROADMAP.md`](../IMPLEMENTATION_ROADMAP.md).
+**Status:** Phase 1 synthesis — single consolidated audit across workstreams A1–A4.
+**Companion plan:** [`IMPLEMENTATION_ROADMAP.md`](IMPLEMENTATION_ROADMAP.md) (Phases 2–5, workstreams, acceptance gates).
 
-This document replaces the provisional A1-only master audit. The detailed evidence lives in the workstream documents linked below; every finding ID in the register maps to one or more of them.
+This document replaces the provisional A1-only master audit. Every finding below keeps its source ID (`A1-xx`, `A2-PQ-xxx`, `A2-BM-xxx`, `A3-SAFE/PLAT/DOC/SEC/ECO-xx`, A4) and links to the evidence document it came from.
 
-| Workstream | Detailed documents |
+| Workstream | Evidence documents |
 | --- | --- |
 | A1 — Inventory, release integrity, CI | [PROJECT_INVENTORY.json](PROJECT_INVENTORY.json), [RELEASE_VERIFICATION.md](RELEASE_VERIFICATION.md) |
 | A2 — Application quality, benchmark integrity | [PROJECT_QUALITY_REPORT.md](PROJECT_QUALITY_REPORT.md), [BENCHMARK_AUDIT.md](BENCHMARK_AUDIT.md), [quality_report.json](quality_report.json) |
 | A3 — Docs facts, safety, platform, security, ecosystem | [DOCUMENTATION_FACTS.md](DOCUMENTATION_FACTS.md), [SAFETY_GUARANTEES.md](SAFETY_GUARANTEES.md), [PLATFORM_SUPPORT_MATRIX.md](PLATFORM_SUPPORT_MATRIX.md), [SECURITY_AUDIT.md](SECURITY_AUDIT.md), [ECOSYSTEM_GAP_ANALYSIS.md](ECOSYSTEM_GAP_ANALYSIS.md) |
 | A4 — Modern C+ adoption | [MODERN_CPLUS_AUDIT.md](../MODERN_CPLUS_AUDIT.md), [MODERN_CPLUS_INVENTORY.json](../MODERN_CPLUS_INVENTORY.json), [MODERN_CPLUS_MIGRATION_PLAN.md](../MODERN_CPLUS_MIGRATION_PLAN.md) |
+| Forward plan (context for Phase 4) | [docs/plans/blood-browser-port.md](../plans/blood-browser-port.md) |
 
-## 1. Executive verdict
+## 1. Executive summary
 
-The showcase is a large, real, buildable body of work: **75 projects (68 apps + 7 games)**, ~336k LOC of C+ sources, 75/75 release builds that succeed on this Mac, and clean end-to-end runs for the majority of projects. It is **not release-ready** in its current public-facing state.
+The showcase is a large, real, buildable body of work: **75 projects (68 apps + 7 games)**, ~336k LOC of C+ sources, 75/75 release builds succeeding on this Mac, and passing end-to-end runs for the majority of projects. It is **not release-ready** in its current public-facing state.
 
-Four release blockers (P0) stand out:
+Four P0 release blockers:
 
-1. **The published release is not this project.** `v1.0.0` is a 21-project snapshot from the retired category layout, 78 commits behind `develop` at the audit snapshot. It covers 17/75 projects on macOS arm64 and 11/75 on Linux, five README download links 404, and the release binaries are not the binaries committed in `dist/`.
-2. **CI cannot fail on a broken build or test.** Both `Build all projects` and `Run all tests` are `continue-on-error: true`; the release workflow silently skips projects that fail to build. A red tree produces green checks.
-3. **The test suite is red on this Mac.** `scripts/test-all.sh` reports 61/75 ok, 14 failed: three genuine defects (`cformat`, `stillroom-backend`, `pacman`) and eleven failures caused by GUI tests that are not lock-aware on a locked macOS session.
-4. **C+ is oversold as "memory-safe".** The compiler's own documentation states C+ is an experimental alpha and not memory-safe in every situation; 50 of 74 audited build scripts pass `--no-werror`, none uses `--strict`, six Objective-C shims (3,479 LOC) sit outside C+ analysis, and two committed release binaries still link the UBSan runtime.
+1. **The published release is not this project.** `v1.0.0` is a 21-project snapshot from the retired category layout (78 commits behind `develop` at the audit snapshot), covering 17/75 projects on macOS arm64 and 11/75 on Linux; five README download links 404 and the release binaries are not the committed `dist/` binaries.
+2. **CI cannot fail on a broken build or test.** `Build all projects` and `Run all tests` are `continue-on-error: true`; the release workflow silently skips projects that fail to build.
+3. **The test suite is red on this Mac.** `scripts/test-all.sh` reports 61/75 ok, 14 failed: three genuine defects (`cformat`, `stillroom-backend`, `pacman`) and eleven failures because GUI tests are not lock-aware on a locked macOS session.
+4. **C+ is oversold as "memory-safe".** Compiler docs state C+ is an experimental alpha and not memory-safe in every situation; 50 of 74 audited build scripts pass `--no-werror`, none uses `--strict`, six Objective-C shims (3,479 LOC) sit outside C+ analysis, and two committed binaries still link the UBSan runtime.
 
-P1 risks cluster around the compiler pin (`0.3.3-alpha` vs upstream `0.4.0-alpha`, and every sampled project fails to compile under 0.4.0), benchmark headline integrity (one unit bug reports 2.0 MiB as "2,080,768 KB", several headlines mix measurement boundaries or workloads), missing deliverables for three games plus `cedit`'s benchmark, an unreproducible release pipeline, absent supply-chain controls (no SECURITY.md, no SBOM, incomplete licence inventory), and Windows/Linux claims that nothing verifies.
+P1 risks: compiler pin conflict (`0.3.3-alpha` vs upstream `0.4.0-alpha`, where 4/4 sampled projects fail to compile); benchmark headline integrity (unit bug reports 2.0 MiB as "2,080,768 KB", mixed measurement boundaries, non-equivalent baselines); missing deliverables for three games and `cedit`'s benchmark; an unreproducible release pipeline; absent supply-chain controls; Windows/Linux claims nothing verifies; and partial Modern C+ adoption (30 of 74 projects fully modern).
 
-### Headline facts
+## 2. Project inventory headline
 
-| Metric | Value | Source |
-| --- | ---: | --- |
-| Projects | 75 (68 apps, 7 games) incl. `cwasm` | develop @ `d192974` |
-| Code LOC (`src/`, snapshot of 74 + `cwasm`) | 335,574 (A1 snapshot) | A1 |
-| Test files / test functions | 110 / 3,368 | A1 |
-| Screenshots | 209 in `docs/screenshots/` (74 snapshot) | A1 |
-| Release build (`scripts/build-all.sh --release`) | 75/75 ok, 468 s | A2 |
-| Test suite (`scripts/test-all.sh`) | 61/75 ok, 14 failed, 1,070 s | A2 |
-| Benchmarks | 72 `results.md` / 73 `bench.py`; missing for `cedit`, `maze-3d`, `retro-maze-3d`, `snake` | A2 |
-| `build.ps1` | 40 functional, 28 explicit unsupported, 2 silent no-ops, 4 missing (snapshot) | A3 |
-| `--sanitize=none` in `build.sh` | 71 of 76 current scripts; missing in `cmemcached`, `tic-tac-toe`, `maze-3d`, `retro-maze-3d`, `snake` | rechecked @ `d192974` |
-| Release `v1.0.0` assets | 88 checksummed; 17 macOS + 11 Linux project binaries (incl. 16 demo binaries, 44 tarballs) | A1 |
-| Compiler pin | repo & SDK `0.3.3-alpha`; upstream latest `0.4.0-alpha` | A1/A3/A4 |
-| Modern C+ adoption | 30 YES / 32 PARTIAL / 12 NO (74 projects) | A4 |
-| Raw allocation call sites | 3,119 across 55 projects (`malloc`/`calloc`/`realloc`/`free`/`strdup`) | A4 |
+Source: [PROJECT_INVENTORY.json](PROJECT_INVENTORY.json), [PROJECT_QUALITY_REPORT.md](PROJECT_QUALITY_REPORT.md), rechecked on `develop` @ `d192974`.
 
-## 2. What changed since the audit snapshot
+| Metric | Value |
+| --- | ---: |
+| Projects | **75** (68 apps, 7 games) — includes `cwasm`, merged after the A1 snapshot |
+| Non-project dirs excluded | `apps/demos`, `apps/tools`, `games/common` |
+| Code LOC (`src/`, A1 snapshot of 74) | 335,574 (apps 320,363; games 15,211) |
+| Test files / test functions | 110 / 3,368 |
+| Screenshots | 209 in `docs/screenshots/` |
+| Release build (`scripts/build-all.sh --release`) | 75/75 ok, 468 s |
+| Test suite (`scripts/test-all.sh`) | 61/75 ok, 14 failed, 1,070 s |
+| Benchmarks | 72 `results.md` / 73 `bench.py`; missing: `cedit`, `maze-3d`, `retro-maze-3d`, `snake` |
+| Tracked `dist/` binaries | 71/74 at A1 snapshot |
+| `build.ps1` | 40 functional, 28 explicit unsupported, 2 silent no-ops, 4 missing (snapshot) |
+| `--sanitize=none` in `build.sh` | 71/76 current scripts; missing in 5 (`cmemcached`, `tic-tac-toe`, `maze-3d`, `retro-maze-3d`, `snake`) |
+| Release `v1.0.0` coverage | 17 macOS + 11 Linux project binaries (plus 16 demo binaries, 44 tarballs, 88 checksummed assets) |
+| Compiler pin | repo/SDK `0.3.3-alpha`; upstream latest `0.4.0-alpha` (2026-12-25) |
+| Modern C+ adoption | 30 YES / 32 PARTIAL / 12 NO (74 projects) |
+| Raw allocation sites | 3,119 across 55 projects (`malloc`/`calloc`/`realloc`/`free`/`strdup`) |
 
-Reconciled on `develop` @ `d192974` (2026-12-26):
-
-- **`cwasm` shipped** (PR #102, issue HAS-31) — the last mission item that was undelivered at audit time. README now says 75 projects / 68 apps / 7 games, matching the tree.
-- **Phase 2 production upgrades landed**: `cgimp` browser-playable WASM (#107), `cbrowser` production desktop browser (#109), `smoo` production editor (#110), `theos-reader` production reader (#111).
-- Still open and verified on current `develop`: `v1.0.0` release table in root README (18/12 claims, dead links), `continue-on-error` in `.github/workflows/ci.yml`, "memory-safe" wording in `README.md` and `docs/BUILDING.md`, the five release scripts without `--sanitize=none`, `maze-3d`/`retro-maze-3d`/`snake` still without `tests/`, `benchmarks/`, `docs/screenshots/<project>/` and `build.ps1`; `cedit` still without a benchmark. The three games now carry `wasm/` builds and a `.png` screenshot inside `games/<slug>/` (A1-17 still applies).
+Changes since the audit snapshot (`d192974`): `cwasm` shipped (#102, HAS-31); `cgimp` WASM (#107), `cbrowser` production (#109), `smoo` production (#110), `theos-reader` production (#111) merged; README now states 75 projects, matching the tree. Still open and re-verified: the release table claims, `continue-on-error`, "memory-safe" wording, the five missing `--sanitize=none` flags, the three games' missing tests/benchmarks/build.ps1 (they now have `wasm/` builds and a `.png` in their own folder), and `cedit`'s missing benchmark.
 
 ## 3. Severity model
 
 | Level | Definition | Gate |
 | --- | --- | --- |
-| **P0 — Release blocker** | Published or documented artifact contradicts the project's core promise; hidden red state; an unsafe claim a reader would rely on. | Must be fixed before any release or public showcase update. |
+| **P0 — Release blocker** | Published/documented artifact contradicts the project's core promise; hidden red state; an unsafe claim a reader would rely on. | Must be fixed before any release or public showcase update. |
 | **P1 — Must fix (Phase 2)** | False public claim, missing required deliverable, benchmark integrity defect, absent critical control. | Must close in Phase 2. |
-| **P2 — Should fix** | Stale or incorrect information, inconsistent methodology, missing hardening. | Schedule in Phase 2/3. |
+| **P2 — Should fix** | Stale/incorrect information, inconsistent methodology, missing hardening. | Phase 2/3. |
 | **P3 — Hygiene** | Polish, metadata, edge cases. | Best-effort. |
 
-A1 used Critical/High/Medium/Low, A2 used P1–P3, A3 used HIGH/MEDIUM/LOW, A4 used adoption verdicts. They are normalised here to P0–P3.
+Source mappings: A1 Critical→P0, High→P1, Medium→P2, Low→P3; A2 P1–P3 kept; A3 HIGH→P1, MEDIUM→P2, LOW→P3; A4 adoption verdicts form MA-14.
 
-## 4. Consolidated findings register
+## 4. Findings register (deduplicated, ranked)
 
-`Status` is the state of the finding on `develop` @ `d192974` where it was rechecked; otherwise it reflects the source report.
+| ID | Sev | Finding (one line) | Affected files | Workstream |
+| --- | --- | --- | --- | --- |
+| MA-01 | P0 | Release `v1.0.0` stale/partial; README links 404; dist ≠ release | `.github/workflows/release.yml`, `README.md`, `dist/*` | 2A |
+| MA-02 | P0 | CI hides build/test failures; no coverage/release assertions | `.github/workflows/ci.yml`, `release.yml` | 2A |
+| MA-03 | P0 | Test suite red: 3 defects + 11 lock-dependent GUI failures | `tests/cformat`, `tests/stillroom-backend`, `tests/pacman`, GUI tests | 2B |
+| MA-04 | P0 | "Memory-safe" overclaim; `--no-werror`; ObjC shims; UBSan-linked binaries | `README.md`, `docs/BUILDING.md`, 50 `build.sh`, 6 `.m` shims, `apps/cmemcached/dist`, `apps/tic-tac-toe/dist` | 2F / 2C |
+| MA-05 | P1 | Compiler pin 0.3.3-alpha vs upstream 0.4.0-alpha; sources fail under 0.4.0 | `.github/workflows/*`, `docs/BUILDING.md`, all `build.sh`, 75 projects | 3A–3B |
+| MA-06 | P1 | Missing deliverables: 3 games + `cedit` benchmark; README "all shipped" false | `games/{maze-3d,retro-maze-3d,snake}`, `apps/cedit`, `README.md`, `benchmarks/` | 2C |
+| MA-07 | P1 | Benchmark correctness defects (mu RSS, cshell-parser boundary, sewing-pattern, cblender, cpip, crsync, macos-launcher, mu streaming) | `benchmarks/mu`, `cshell-parser`, `sewing-pattern`, `cblender`, `cpip`, `crsync`, `macos-launcher`, `README.md` | 2D |
+| MA-08 | P1 | Headline comparability (non-equivalent work/boundary/platform) | `README.md`, `benchmarks/*/results.md`, `benchmarks/compare/cli.md` | 2E |
+| MA-09 | P1 | Method hygiene (statistic, warm-ups, host load, provenance, contradictions) | `benchmarks/*`, `benchmarks/compare/cli.md` | 2E |
+| MA-10 | P1 | Release pipeline not reproducible; no manifest/SBOM/provenance | `.github/workflows/release.yml` | 2A |
+| MA-11 | P1 | Supply-chain controls missing (SECURITY.md, SBOM, licences, checksum, SAST) | repo root, `scripts/bootstrap-toolchain.sh`, `.github/workflows/` | 2G |
+| MA-12 | P1 | Platform support overstated (Windows/Linux + runtime deps + script contract) | `README.md`, `docs/BUILDING.md`, project READMEs, `build.ps1`, `build.sh` | 2F |
+| MA-13 | P1 | Documentation drift (counts, ROADMAP, overviews, broken images) | `CONTRIBUTING.md`, `docs/ROADMAP.md`, `docs/overviews/*`, project READMEs | 2F |
+| MA-14 | P1 | Modern C+ adoption partial (30/32/12), 3,119 raw allocation sites | 55 project `src/` trees + `docs/MODERN_CPLUS_MIGRATION_PLAN.md` | 4B |
+| MA-15 | P2 | `cobs` validates display before RTMP URL | `apps/cobs/src` | 2F |
+| MA-16 | P2 | Game dependency docs incomplete; "self-contained" claim | `games/*/README.md`, `README.md` | 2F |
+| MA-17 | P2 | Ecosystem gaps: LSP, package manager, profiler, `c+ fmt`, shared-lib guide, plugin ABI, `c+ init`, doc generator | compiler repo + showcase reference apps | 4A |
+| MA-18 | P2 | Script/workflow hygiene (non-executable `build.sh`, stale comments, checksum granularity) | two `build.sh`, `release.yml` | 2F |
+| MA-19 | P2 | Toolchain bootstrap lacks checksum verification; unsigned release assets | `scripts/bootstrap-toolchain.sh`, release artifacts | 2G |
 
-### P0 — Release blockers
+## 5. Finding detail
 
-| Master ID | Finding | Sources | Status |
-| --- | --- | --- | --- |
-| **MA-01** | Release `v1.0.0` is a retired-layout snapshot covering 17/75 macOS and 11/75 Linux projects; 5 README download links 404; release binaries ≠ committed `dist/` binaries (17/17 hashes differ); 44 tarballs carry AppleDouble `._` members. | A1-01, A1-02, A1-03, A1-04, A1-09, A3-PLAT-01, A3-DOC-01, A3-DOC-05, A3-SEC-03, A2-PQ-002 | Open |
-| **MA-02** | CI hides failures: `continue-on-error: true` on build and test steps, release workflow skips failed projects and cannot reproduce the published asset set, no coverage/release-consistency assertions, no Windows job, unpinned actions. | A1-05, A1-07, A1-08, A1-14, A1-19, A3-DOC-13, A3-SEC-04 | Open |
-| **MA-03** | Test suite is not green: 61/75 ok, 14 failed — 3 real defects (`cformat` idempotency includes intentionally invalid example; `stillroom-backend` message mismatch; `pacman` browser gameplay assertions) and 11 GUI failures on a locked session because tests are not lock-aware. | A2-PQ-004, A2-PQ-005, A2-PQ-006, A2-PQ-007, A2-PQ-009 | Open |
-| **MA-04** | Safety overclaim: root README/BUILDING say "the memory-safe, C-compatible language" while the compiler docs say experimental alpha and not memory-safe in every situation; 50/74 build scripts use `--no-werror`, none `--strict`; 6 ObjC shims (3,479 LOC) outside C+ analysis; `cmemcached` and `tic-tac-toe` dist binaries link `libclang_rt.ubsan_osx_dynamic.dylib`; WASM pipeline is lower-only; safety limits unstated. | A3-SAFE-01…07, A2-PQ-003, A3-DOC-03 | Open |
+Format per finding: **Sources → Affected files → Evidence → Recommended fix → Acceptance criteria → Workstream.**
 
-### P1 — Must fix in Phase 2
+### MA-01 [P0] — Release `v1.0.0` does not match the repository
 
-| Master ID | Finding | Sources | Status |
-| --- | --- | --- | --- |
-| **MA-05** | Compiler pin conflict: repo/SDK pin `0.3.3-alpha`; upstream ships `0.4.0-alpha` (first with Windows compilers). 4/4 sampled projects fail under 0.4.0 (`uq` 36 errors, `catatui` 2, `csqlite` 27, `cpython` 2). Upgrading is a migration, not a version bump. | A1-06, A3-SAFE-06, A3-PLAT-07, A4 | Open — decision |
-| **MA-06** | Missing deliverables: `maze-3d`, `retro-maze-3d`, `snake` have no tests, benchmarks, `docs/screenshots/` directory, `dist` binary or `build.ps1`; `cedit` has no benchmark; root README claims every project ships tests/benchmarks/screenshots and benchmark table covers only 70/74; screenshots kept inside `games/<slug>/`. | A2-PQ-001, A2-PQ-008, A1-10, A1-12, A1-15, A1-17, A3-PLAT-02, A3-DOC-02, A2-BM-008 | Open |
-| **MA-07** | Benchmark correctness defects: `mu` RSS unit bug reports 2,032 KiB as "2,080,768 KB" and its results table is stale; `cshell-parser` README headline mixes in-process 133 ms with cold `dash` 62 ms (true cold ratio 4.5x slower vs dash, 8.1x vs bash); `sewing-pattern` table contradicts its own JSON; `cblender` 2,310x compares different algorithms; `cpip` reports best-of as median; `crsync` prose 4.1x vs table 5.1x; `macos-launcher` CPU 1.5% vs JSON 0.1%; `mu` README hides 6–8x streaming slowdown. | A2-BM-001…009 | Open |
-| **MA-08** | Headline comparability: several root-README ratios compare non-equivalent work, platforms or measurement boundaries (`caudacity`, `ccplus`, `ccurl` Rosetta, `cnginx` vs Python, `cpg` TCP vs in-process, `cduck` parse-per-query vs preloaded, `cleveldb` SQLite journal OFF, `cinkscape` in-process vs process, `cobs` resolution mismatch, `cformat` different output, `cwriter` pandoc under load, `cwireshark` tcpdump raw, `csqlite` fastest-only, `csql-parser`, `ctreesitter`, `cprometheus` mislabeled sample count, `cwget` queue row, `cbrowser` external figures). | A2-BM-010, A2-BM-013, A2-BM-015, A2-BM-016 | Open |
-| **MA-09** | Benchmark method hygiene: statistic varies (best-of/single run where peers use medians), warm-ups mostly unstated, machine/host-load disclosure uneven, flags and baseline provenance unrecorded; cross-document verdict contradictions (`rivet-actors` 1.5x slower vs 1.93x faster; `cplusdb` 4.5x vs 1.20x; `stillroom-backend` 1.7x vs 1.23x); legacy baseline (`bison 2.3`). | A2-BM-004, 005, 006, 007, 008, 010, 011, 012, 014, A2-PQ-009 | Open |
-| **MA-10** | Release pipeline/provenance: `release.yml` skips `apps/demos`, uploads archives though 44 raw binaries were attached, does not emit `._`-free tarballs, no reproducible-build metadata or toolchain provenance, no signing. | A1-05, A1-08, A1-09, A1-19, A3-SEC-03, A3-SEC-06 | Open |
-| **MA-11** | Supply-chain controls missing: no `SECURITY.md`, no SBOM, incomplete licence inventory (`doom-cplus` is GPL-2.0 vs "Everything MIT"), `bootstrap-toolchain.sh` does not verify the compiler tarball checksum, CI actions tag-pinned, no static analysis/fuzzing/sanitizer runs, no automated secret scanning (manual scan found none). | A3-SEC-01…08 | Open |
-| **MA-12** | Platform support overstated: badge claims Windows; no Windows compiler exists so all `build.ps1` scripts are unexecuted (2 are silent no-ops, 4 missing, 28 explicitly unsupported); Linux unverified in current tree and only 11/74 release assets; 25 project READMEs mention Windows where `build.ps1` declines; "only system library + SDL3" is false for 24 binaries; build-script contract drift (`--debug`, `CPLUS` vs `CPLUS_BIN`, output paths). | A1-13, A1-15, A3-PLAT-02…08, A3-DOC-06, A3-DOC-07, A3-DOC-12 | Open |
-| **MA-13** | Documentation drift: `CONTRIBUTING` says 17 projects / everything MIT; `docs/ROADMAP.md` is a stale Phase-0 snapshot; `docs/overviews/*` test counts stale (8 mismatches); broken images in `cduck`/`cgimp`; BUILDING claims every project commits a dist binary and the CI description is stale; project count drift across docs (README now 75 at `d192974`, but internal prose still needs one source of truth). | A3-DOC-04, 08, 09, 10, 11, 12, A1-11 | Open |
-| **MA-14** | Modern C+ adoption is partial: 30 YES / 32 PARTIAL / 12 NO; 55 projects still call raw allocation (3,119 sites); 0 projects use `defer`, `try`/`catch` or memory pools; no bounds annotations; `CPLUS_NULLABLE` is advisory and not lifetime safety. | A4 (audit + migration plan) | Open — plan approved? |
+- **Sources:** A1-01, A1-02, A1-03, A1-04, A1-09, A3-PLAT-01, A3-DOC-01, A3-DOC-05, A3-SEC-03, A2-PQ-002. Evidence: [RELEASE_VERIFICATION.md](RELEASE_VERIFICATION.md), [DOCUMENTATION_FACTS.md](DOCUMENTATION_FACTS.md).
+- **Affected files:** `README.md` (release download table), tag `v1.0.0` / GitHub release, `apps/*/dist/*`, `.github/workflows/release.yml`.
+- **Evidence:** tag `a06f2c2` predates the current layout and is 78 commits behind; 17 macOS / 11 Linux project archives vs README's claimed 18/12; 5 of 31 links 404 (`cpython-*`, `cbrowser-*`, `doom-cplus-*`, `batatui-macos-arm64`); 17/17 released macOS binaries hash-differ from tracked `dist/`; all 44 tarballs carry a macOS `._` member; 88/88 checksums verify over the stale set.
+- **Fix:** cut a fresh release from `develop` after Phase 2 gates; generate the README release table and counts from `gh release view --json assets`; ensure release binaries are rebuilt from the tagged commit; build tarballs with `COPYFILE_DISABLE=1`.
+- **Acceptance:** every README download link resolves (HTTP 200); the release contains all 75 macOS arm64 project binaries (plus documented Linux set); every asset hash equals a fresh clean-checkout `--release` build of the tag; no tarball contains a `._` member; `SHA256SUMS.txt` verifies 100%.
+- **Workstream:** 2A (build), 5 (cut).
 
-### P2 — Should fix
+### MA-02 [P0] — CI and the release workflow hide failures
 
-| Master ID | Finding | Sources | Status |
-| --- | --- | --- | --- |
-| **MA-15** | `cobs` reports "no display available for capture" before validating malformed RTMP URLs. | A2-PQ-010 | Open |
-| **MA-16** | Dependency documentation incomplete for game READMEs; root "self-contained" claim. | A2-PQ-011, A3-DOC-06 | Open |
-| **MA-17** | Ecosystem gaps (compiler + showcase): no official C+ LSP (HIGH), no package manager/manifest/lockfile (HIGH), no CPU/memory profiler integration, no `c+ fmt`, no shared-library authoring guide, no plugin ABI contract (LOW), no `c+ init` scaffolding (LOW), no doc generator (LOW). FFI, CMake/pkg-config, `c+ test/bench`, `cformat`, `clsp`, `cgdb`, grammars already exist. | A3-ECO-01…08 | Open |
-| **MA-18** | Build-script and workflow hygiene: two `build.sh` committed non-executable; stale release-workflow comments; `combined-checksums` all-or-nothing per platform; inputs/flags not uniformly documented. | A1-16, A1-18, A1-19, A3-PLAT-08 | Open |
-| **MA-19** | Toolchain bootstrap trust: `bootstrap-toolchain.sh` downloads without checksum verification; compiler release assets unsigned. | A3-SEC-03 | Open |
+- **Sources:** A1-05, A1-07, A1-08, A1-14, A1-19, A3-DOC-13, A3-SEC-04. Evidence: [RELEASE_VERIFICATION.md](RELEASE_VERIFICATION.md), [SECURITY_AUDIT.md](SECURITY_AUDIT.md).
+- **Affected files:** `.github/workflows/ci.yml` (lines 105, 109 `continue-on-error: true`), `.github/workflows/release.yml`.
+- **Evidence:** a red build or test still produces a green check; release job skips projects that fail to build; no job asserts every project has artifacts; no Windows job; `combined-checksums` is all-or-nothing per platform; actions tag-pinned.
+- **Fix:** drop `continue-on-error`; add a coverage/consistency job against `PROJECT_INVENTORY.json`; make `release.yml` fail if any expected project does not build; pin actions by SHA; split checksum upload per asset.
+- **Acceptance:** a deliberate compile error turns CI red; a deliberately missing `tests/` dir turns the coverage job red; a release dry-run fails when one project fails; actions pinned by SHA.
+- **Workstream:** 2A.
 
-### Verified pass (no action)
+### MA-03 [P0] — Test suite is not green
+
+- **Sources:** A2-PQ-004, A2-PQ-005, A2-PQ-006, A2-PQ-007, A2-PQ-009. Evidence: [PROJECT_QUALITY_REPORT.md](PROJECT_QUALITY_REPORT.md).
+- **Affected files:** `tests/cformat/`, `tests/stillroom-backend/`, `tests/pacman/`, GUI test suites (`tests/cblender`, `cbrowser`, `cdbstudio`, `cobs`, `cpostman`, `cstudio`, `macos-computer-use`, `macos-launcher`, `sewing-pattern`, `smoo`, `theos-reader`), `scripts/test-all.sh`.
+- **Evidence:** 61/75 ok, 14 failed. `cformat` idempotency test parses intentionally invalid `apps/clsp/examples/broken.cp`; `stillroom-backend` expected message differs from server output; `pacman` WASM gameplay assertions fail after scripted input; 11 projects fail only GUI/window/ScreenCaptureKit tests while `CGSSessionScreenIsLocked=true`.
+- **Fix:** exclude the broken fixture from the positive corpus; align stillroom message with the documented API; repair pacman's scripted-input assertion; add a lock/display preflight that skips GUI tests with a reason while still running headless tests; emit `tests/results.json`.
+- **Acceptance:** `scripts/test-all.sh` exits 0 unlocked and locked (with explicit skips); no project silently omitted; summary JSON lists pass/fail/skip per project.
+- **Workstream:** 2B.
+
+### MA-04 [P0] — Safety claims exceed what C+ 0.3.3-alpha guarantees
+
+- **Sources:** A3-SAFE-01…07, A2-PQ-003, A3-DOC-03. Evidence: [SAFETY_GUARANTEES.md](SAFETY_GUARANTEES.md), [PROJECT_QUALITY_REPORT.md](PROJECT_QUALITY_REPORT.md).
+- **Affected files:** `README.md` ("the memory-safe, C-compatible language"), `docs/BUILDING.md`, 50 project `build.sh` (`--no-werror`), 6 `.m` shims (3,479 LOC), `apps/cmemcached/dist`, `apps/tic-tac-toe/dist`, WASM pipeline.
+- **Evidence:** compiler docs call C+ experimental alpha and "not memory-safe in every situation"; runtime probe aborts on dynamic OOB, null constant rejected, static OOB rejected; 0 projects use `--strict`; `cmemcached` and `tic-tac-toe` dist binaries link `libclang_rt.ubsan_osx_dynamic.dylib`; browser WASM path is lowering-only and skips C+ static checks; safety limits are not stated anywhere.
+- **Fix:** add `docs/SAFETY.md` stating what is checked and what is not (incl. shims and WASM), reword README/BUILDING, rebuild `cmemcached`, `tic-tac-toe`, `maze-3d`, `retro-maze-3d`, `snake` with `--sanitize=none`, remove `--no-werror` where clean or record the reason.
+- **Acceptance:** grep for "memory-safe" returns only qualified statements; `otool -L` on all dist binaries shows zero UBSan runtime links; `docs/SAFETY.md` exists and is linked from README.
+- **Workstream:** 2F (docs), 2C (rebuild).
+
+### MA-05 [P1] — Compiler pin conflict (0.3.3-alpha vs 0.4.0-alpha)
+
+- **Sources:** A1-06, A3-SAFE-06, A3-PLAT-07, A4. Evidence: [RELEASE_VERIFICATION.md](RELEASE_VERIFICATION.md), [SAFETY_GUARANTEES.md](SAFETY_GUARANTEES.md), [MODERN_CPLUS_AUDIT.md](../MODERN_CPLUS_AUDIT.md).
+- **Affected files:** `.github/workflows/*`, `docs/BUILDING.md`, `scripts/bootstrap-toolchain.sh`, every `build.sh`.
+- **Evidence:** installed SDK and repo pin `0.3.3-alpha`; upstream `v0.4.0-alpha` released 2026-12-25 with the first Windows compilers; sampled builds under 0.4.0 fail (`uq` 36 errors, `catatui` 2, `csqlite` 27, `cpython` 2).
+- **Fix:** decide D1 — migrate to 0.4.0-alpha as its own workstream after Phase 2 is green (fix compile errors per project, rerun tests/benchmarks, rebuild dist), or hold 0.3.3 and correct docs/claims and the Windows badge.
+- **Acceptance:** either 75/75 build + green tests on 0.4.0-alpha with docs updated, or docs explicitly state the pin rationale and Windows is marked untested.
+- **Workstream:** 3A–3B.
+
+### MA-06 [P1] — Missing required deliverables
+
+- **Sources:** A2-PQ-001, A2-PQ-008, A1-10, A1-12, A1-15, A1-17, A3-PLAT-02, A3-DOC-02. Evidence: [PROJECT_QUALITY_REPORT.md](PROJECT_QUALITY_REPORT.md), [PLATFORM_SUPPORT_MATRIX.md](PLATFORM_SUPPORT_MATRIX.md).
+- **Affected files:** `games/maze-3d`, `games/retro-maze-3d`, `games/snake` (no `tests/`, `benchmarks/`, `docs/screenshots/<slug>/`, `dist/`, `build.ps1`; now have `wasm/` and local `*.png`), `apps/cedit` (no benchmark), `README.md` ("all ✅ shipped" and benchmark table covering 70/74).
+- **Evidence:** README claims every project ships release build, tests, benchmarks, screenshots; only 72 `results.md`/73 `bench.py` exist; the three games are 355–525 LOC and have no tests or bench.
+- **Fix:** add tests, benchmark + measured results, docs screenshots dir, dist release binary and `build.ps1` for the three games; add `benchmarks/cedit/bench.py` + `results.md`; regenerate README claims from inventory.
+- **Acceptance:** coverage job (MA-02) passes; every project has build.sh, tests/, benchmarks/results.md, docs/screenshots/<slug>/ and a release binary.
+- **Workstream:** 2C, 2H.
+
+### MA-07 [P1] — Benchmark correctness defects
+
+- **Sources:** A2-BM-001…009. Evidence: [BENCHMARK_AUDIT.md](BENCHMARK_AUDIT.md).
+- **Affected files:** `benchmarks/mu/bench.py` + `results.md`, `benchmarks/cshell-parser/results.md`, `README.md`, `benchmarks/sewing-pattern/results.md`, `benchmarks/cblender/results.md`, `benchmarks/cpip/results.md`, `benchmarks/crsync/results.md`, `benchmarks/macos-launcher/results.md`, `benchmarks/compare/cli.md`.
+- **Evidence:** `mu` `rss_kb()` divides only when `v > 10_000_000`, so 2,080,768 bytes prints as "2080768 KB" (true 2,032 KiB) and the committed table (12,304 KB) is stale; cshell-parser README compares in-process 133 ms to cold dash 62 ms (true cold 281 ms vs 62 ms = 4.5x slower, 8.1x vs bash); sewing-pattern table contradicts its raw JSON (7,213.80 vs 4,406.96 ms); cblender 2,310x vs brute-force unshaded Python; cpip reports min as median; crsync prose 4.1x vs table 5.1x; macos-launcher CPU 1.5% vs JSON 0.1%; mu README hides 6–8x streaming slowdown.
+- **Fix:** convert macOS `ru_maxrss` bytes by platform (no magnitude heuristic); use the cold median for cshell-parser headline; regenerate sewing-pattern from JSON; relabel cblender baseline and use medians; correct cpip/crsync/macos-launcher text from raw data; disclose mu streaming in README.
+- **Acceptance:** no results file reports a 7-digit KB value; every table exactly matches its JSON block; no project has conflicting verdicts across docs; README row for cshell-parser cites the cold figure.
+- **Workstream:** 2D.
+
+### MA-08 [P1] — Headline comparisons are not like-for-like
+
+- **Sources:** A2-BM-010, A2-BM-013, A2-BM-015, A2-BM-016. Evidence: [BENCHMARK_AUDIT.md](BENCHMARK_AUDIT.md) (methodology matrix).
+- **Affected files:** `README.md` benchmark table; `benchmarks/*/results.md`; `benchmarks/compare/cli.md`.
+- **Evidence:** caudacity 2,288x vs Python loop while ffmpeg row is 107–1,124x; ccplus vs clang with different headers; ccurl baseline runs under Rosetta; cnginx vs Python ThreadingHTTPServer (not nginx); cpg client/server TCP vs in-process SQLite; cduck parses CSV per query while baselines preload; cleveldb SQLite journal OFF; cinkscape in-process vs process; cobs resolution mismatch; cformat different output; cwriter pandoc under load; cwireshark tcpdump no-dissection lower bound; csqlite/cduck most-favourable sub-metric; cprometheus mislabeled 10k vs 200k samples; cbrowser compares external published figures.
+- **Fix:** introduce a `benchmarks/METHODOLOGY.md` (comparison classes, median-of-N, records); relabel or add comparable local baselines per flagged row; pick one consistent headline metric per project and flag mixed results.
+- **Acceptance:** every README row cites a `results.md` cell with the same metric, boundary and platform; every flagged mismatch is either replaced by a local baseline or labeled "reference only — differs in X".
+- **Workstream:** 2E.
+
+### MA-09 [P1] — Benchmark method hygiene and contradictions
+
+- **Sources:** A2-BM-004, 005, 006, 007, 008, 010, 011, 012, 014, A2-PQ-009. Evidence: [BENCHMARK_AUDIT.md](BENCHMARK_AUDIT.md).
+- **Affected files:** `benchmarks/*`, `benchmarks/compare/cli.md`.
+- **Evidence:** statistic varies (best-of/single run where peers use medians) across `cgimp`, `chtop`, `ctmux`, `cgit`, `cvi`, `smoo`, `cmemcached`, `cnginx`, `ckafka`; host load and machine spec disclosed unevenly; flags/baseline versions not recorded; verdict contradictions for rivet-actors (1.5x slower vs 1.93x faster), cplusdb (4.5x vs 1.20x), stillroom-backend (1.7x vs 1.23x); cbison uses Bison 2.3.
+- **Fix:** standardise on median-of-N with stated warm-up; record machine/OS/compiler/baseline version/host load in every `results.md`; regenerate flagged single-run rows; reconcile `benchmarks/compare/cli.md` with per-project results or delete stale rows.
+- **Acceptance:** methodology doc exists; no results file relies on a single run without a stated reason; zero cross-document verdict conflicts.
+- **Workstream:** 2E.
+
+### MA-10 [P1] — Release pipeline cannot reproduce the published assets
+
+- **Sources:** A1-05, A1-08, A1-09, A1-19, A3-SEC-03, A3-SEC-06. Evidence: [RELEASE_VERIFICATION.md](RELEASE_VERIFICATION.md), [SECURITY_AUDIT.md](SECURITY_AUDIT.md).
+- **Affected files:** `.github/workflows/release.yml`, release assets.
+- **Evidence:** workflow skips `apps/demos`, uploads only archives while the release carries 44 raw binaries, no `COPYFILE_DISABLE`, no build manifest, no SBOM, unsigned artifacts.
+- **Fix:** rewrite `release.yml` with explicit expected-project list, raw binary + clean tarball per project, `SHA256SUMS.txt`, `sbom.json`, `BUILD_MANIFEST.json` (commit, compiler version, flags, per-file hashes), and failure on any missing project.
+- **Acceptance:** a dry run from a clean clone reproduces every published asset byte-for-byte from the manifest; checksums verify; no `._` entries.
+- **Workstream:** 2A.
+
+### MA-11 [P1] — Supply-chain controls missing
+
+- **Sources:** A3-SEC-01…08. Evidence: [SECURITY_AUDIT.md](SECURITY_AUDIT.md).
+- **Affected files:** repo root (no `SECURITY.md`, no licence inventory), `scripts/bootstrap-toolchain.sh`, `.github/workflows/*`.
+- **Evidence:** no vulnerability disclosure policy; no SBOM; "Everything MIT" contradicts `doom-cplus` GPL-2.0; bootstrap downloads the compiler tarball without checksum verification; actions tag-pinned; no SAST/fuzzing/sanitizer runs; manual scan found no live secrets.
+- **Fix:** add `SECURITY.md`; add per-project licence inventory and correct the licence claim; attach CycloneDX SBOM to releases; verify compiler tarball SHA-256 in bootstrap; add secret scanning, SAST and a parser fuzz smoke run.
+- **Acceptance:** `SECURITY.md` and `sbom.json` present in the next release; bootstrap exits non-zero on a tampered checksum; licence inventory lists every project's licence.
+- **Workstream:** 2G, 2A.
+
+### MA-12 [P1] — Platform support claims exceed reality
+
+- **Sources:** A1-13, A1-15, A3-PLAT-02…08, A3-DOC-06, A3-DOC-07, A3-DOC-12. Evidence: [PLATFORM_SUPPORT_MATRIX.md](PLATFORM_SUPPORT_MATRIX.md), [DOCUMENTATION_FACTS.md](DOCUMENTATION_FACTS.md).
+- **Affected files:** `README.md` badges/claims, `docs/BUILDING.md`, ~25 project READMEs, `build.ps1` files, `build.sh` contract.
+- **Evidence:** badge claims Windows but no Windows compiler exists, so 70 `build.ps1` are unexecuted (2 silent no-ops, 4 missing, 28 explicitly unsupported); Linux only 11/74 release assets and unverified in the current tree; "only system library + SDL3" false for 24 binaries; script contract drift (`--debug`, `CPLUS` vs `CPLUS_BIN`, output paths).
+- **Fix:** correct the badge/matrix (macOS supported, Linux partial/CI-verified, Windows untested); align each README with its `build.ps1`; fix the two no-op scripts; list real runtime dependencies; normalise the build-script contract.
+- **Acceptance:** platform matrix generated from scripts; every project README matches its script; dependency table lists real libs/brew/apt packages.
+- **Workstream:** 2F.
+
+### MA-13 [P1] — Documentation drift
+
+- **Sources:** A3-DOC-04, 08, 09, 10, 11, 12, A1-11. Evidence: [DOCUMENTATION_FACTS.md](DOCUMENTATION_FACTS.md).
+- **Affected files:** `CONTRIBUTING.md` (17 projects, "everything MIT"), `docs/ROADMAP.md` (stale Phase-0), `docs/overviews/*.md` (8 stale test counts), `apps/cduck/README.md`, `apps/cgimp/README.md` (broken images), `README.md`.
+- **Evidence:** counts disagree across docs; overviews list outdated test counts; project count drift; broken images.
+- **Fix:** make `docs/audit/PROJECT_INVENTORY.json` the single source for counts; regenerate the affected doc sections; fix image paths; mark ROADMAP superseded or rewrite it from this roadmap.
+- **Acceptance:** generated counts equal inventory; zero broken relative image links in docs; CONTRIBUTING matches actual layout/licences.
+- **Workstream:** 2F.
+
+### MA-14 [P1] — Modern C+ adoption is partial
+
+- **Sources:** A4 ([MODERN_CPLUS_AUDIT.md](../MODERN_CPLUS_AUDIT.md), [MODERN_CPLUS_MIGRATION_PLAN.md](../MODERN_CPLUS_MIGRATION_PLAN.md)).
+- **Affected files:** 55 project `src/` trees using raw allocation; 12 NO and 32 PARTIAL projects in `MODERN_CPLUS_INVENTORY.json`.
+- **Evidence:** 30 YES / 32 PARTIAL / 12 NO; 3,119 raw alloc/free sites; 0 projects use `defer`, `try`/`catch` or memory pools; no bounds annotations; `CPLUS_NULLABLE` is advisory.
+- **Fix:** follow the migration plan (Wave 1A databases → 1B shells → 1C networking → 1D dev tools → 2 desktop → 3 games), value-driven, one ownership family per PR, C ABI/formats unchanged, benchmarks within 5%.
+- **Acceptance:** each migration PR keeps its suite green, is leak/ASan clean, preserves on-disk/wire formats and benchmark parity; no compiler upgrade inside a migration PR.
+- **Workstream:** 4B.
+
+### MA-15 [P2] — `cobs` argument validation order
+
+- **Sources:** A2-PQ-010. Evidence: [PROJECT_QUALITY_REPORT.md](PROJECT_QUALITY_REPORT.md).
+- **Affected files:** `apps/cobs/src`.
+- **Evidence:** reports "no display available for capture" before rejecting malformed RTMP URLs.
+- **Fix:** validate URL arguments before probing displays. **Acceptance:** malformed URL test reports the URL error on a displayless host. **Workstream:** 2F.
+
+### MA-16 [P2] — Dependency documentation for games
+
+- **Sources:** A2-PQ-011, A3-DOC-06. Evidence: [PROJECT_QUALITY_REPORT.md](PROJECT_QUALITY_REPORT.md), [DOCUMENTATION_FACTS.md](DOCUMENTATION_FACTS.md).
+- **Affected files:** `games/*/README.md`, `README.md`.
+- **Evidence:** game READMEs omit SDL3/build prerequisites; root "self-contained" claim is misleading.
+- **Fix:** add prerequisites to each game README; reword root claim. **Acceptance:** each game README lists its build deps and commands verifiable on a clean Mac. **Workstream:** 2F.
+
+### MA-17 [P2] — Ecosystem gaps
+
+- **Sources:** A3-ECO-01…08. Evidence: [ECOSYSTEM_GAP_ANALYSIS.md](ECOSYSTEM_GAP_ANALYSIS.md).
+- **Affected files:** compiler repo (primary), showcase reference apps.
+- **Evidence:** absent official C+ LSP (HIGH), package manager/manifest/lockfile (HIGH), CPU/memory profiler, `c+ fmt` integration, shared-library authoring guide, plugin ABI, `c+ init`, doc generator. FFI/CMake/pkg-config/`c+ test/bench`/`cformat`/`clsp`/`cgdb`/grammars already exist.
+- **Fix:** deliver in value order starting with LSP and manifest/lockfile; keep showcase to working apps.
+- **Acceptance:** per ECO item (live diagnostics/hover/definition via LSP; manifest + lockfile reproducible offline build; `c+ fmt --check` from a clean SDK; documented shared-library example loaded by a C consumer).
+- **Workstream:** 4A.
+
+### MA-18 [P2] — Script and workflow hygiene
+
+- **Sources:** A1-16, A1-18, A1-19, A3-PLAT-08. Evidence: [RELEASE_VERIFICATION.md](RELEASE_VERIFICATION.md), [PLATFORM_SUPPORT_MATRIX.md](PLATFORM_SUPPORT_MATRIX.md).
+- **Affected files:** two non-executable `build.sh`, `.github/workflows/release.yml` (stale comments, combined checksum upload).
+- **Fix:** `chmod +x`, remove stale comments, per-asset checksums. **Acceptance:** `git ls-files -s '*/build.sh'` all `100755`; release uploads checksums incrementally. **Workstream:** 2F, 2A.
+
+### MA-19 [P2] — Toolchain bootstrap trust
+
+- **Sources:** A3-SEC-03. Evidence: [SECURITY_AUDIT.md](SECURITY_AUDIT.md).
+- **Affected files:** `scripts/bootstrap-toolchain.sh`.
+- **Evidence:** downloads the compiler release without checksum verification; assets unsigned.
+- **Fix:** pin SHA-256 and fail closed. **Acceptance:** tampered tarball aborts download. **Workstream:** 2G.
+
+## 6. Verified pass (no action)
 
 | Check | Evidence |
 | --- | --- |
-| Release checksums | `shasum -a 256 -c SHA256SUMS.txt`: 88/88 OK |
-| Archive payloads | One real `0755` member per tarball, identical to raw asset (apart from the `._` member, MA-01) |
-| No live secrets | Manual scan in A3 |
+| Release checksums | `shasum -a 256 -c SHA256SUMS.txt`: 88/88 OK (over the stale set) |
+| Archive payloads | one `0755` member per tarball matching the raw asset (apart from `._`, MA-01) |
+| No live secrets | manual scan in A3 |
 | Showcase manifest tests | `node tests/showcase/test_showcase.mjs`: 12/12 |
 | WASM tests | `python3 -m unittest tests/wasm/test_wasm.py`: 7/7 |
 | Windowed dist `--selftest` | 14/14 rc=0 |
-| Release builds | `scripts/build-all.sh --release`: 75/75 at snapshot |
+| Release builds | `scripts/build-all.sh --release`: 75/75 (468 s) |
 
-## 5. Release readiness assessment
+## 7. Release readiness
 
 | Area | State | Verdict |
 | --- | --- | --- |
-| Source builds | 75/75 by `scripts/build-all.sh --release` | Pass |
-| Tests | 61/75, 3 real defects + 11 env-dependent | **Fail** (MA-03) |
-| Benchmarks | Present for 72/75; several integrity defects | **Conditional** (MA-06…09) |
-| Release artifacts | Stale, partial, unreproducible, unsigned | **Fail** (MA-01, MA-10) |
-| CI | Hides failures | **Fail** (MA-02) |
-| Docs accuracy | Multiple false/misleading claims | **Fail** (MA-04, MA-12, MA-13) |
-| Security posture | No SECURITY.md/SBOM/licence inventory | **Fail** (MA-11) |
-| Modern C+ | 30/74 full adoption | Tracked, not a release gate (MA-14) |
+| Source builds | 75/75 | Pass |
+| Tests | 61/75 (3 real + 11 env) | **Fail** (MA-03) |
+| Benchmarks | 72/75 present; integrity defects | **Conditional** (MA-06…09) |
+| Release artifacts | stale, partial, unreproducible | **Fail** (MA-01, MA-10) |
+| CI | hides failures | **Fail** (MA-02) |
+| Docs accuracy | multiple false claims | **Fail** (MA-04, MA-12, MA-13) |
+| Security posture | no SECURITY.md/SBOM/licence inventory | **Fail** (MA-11) |
+| Modern C+ | 30/74 full | tracked, not a release gate |
 
-**Bottom line:** do not publish a new release or point the public showcase site at new binaries until MA-01 through MA-04 are closed. [IMPLEMENTATION_ROADMAP.md](../IMPLEMENTATION_ROADMAP.md) sequences the work and states the exit gates.
+**Bottom line:** no new release and no public showcase repoint until MA-01…MA-04 are closed. See [IMPLEMENTATION_ROADMAP.md](IMPLEMENTATION_ROADMAP.md).
 
-## 6. Methodology and reproducibility
+## 8. Methodology
 
-- **A1** generated the inventory from the checkout plus `gh release view v1.0.0 --json assets`, verified checksums with `shasum -a 256 -c`, and sampled compiler 0.4.0 compatibility builds in `/tmp/compat/`. Script: `~/.capy/work/a1/inventory.py`.
-- **A2** ran `scripts/build-all.sh --release` (468 s) and `scripts/test-all.sh` (1,070 s) on the device, re-ran individual benchmarks (including `benchmarks/mu/bench.py`) and compared prose against raw JSON. Per-project matrices and 73 benchmark reviews are in `docs/audit/quality_report.json`.
-- **A3** probed the installed compiler for static/runtime bounds and null checks, checked every build script's flags, fetched C+ compiler sources at `9c15a75` (`v0.4.0-alpha` docs), and ran the showcase/WASM test suites.
-- **A4** scanned 355 distinct `.cp`/`.hp` files with comments and strings stripped (examples, WASM, vendored excluded) and recorded per-project `file:line` evidence in `docs/MODERN_CPLUS_INVENTORY.json`.
-- Re-run any check after a fix; the register's acceptance criteria live with each finding in the source reports and are restated as task acceptance criteria in the roadmap.
+- **A1** built the inventory from the checkout + `gh release view v1.0.0 --json assets`, verified checksums, and sampled 0.4.0 compatibility builds (`~/.capy/work/a1/inventory.py`).
+- **A2** ran `scripts/build-all.sh --release` (468 s) and `scripts/test-all.sh` (1,070 s) on the device, re-ran flagged benchmarks, and compared every prose claim against raw JSON (`docs/audit/quality_report.json`).
+- **A3** probed the installed compiler for static/runtime checks, audited build-script flags, inspected compiler sources at `9c15a75` (`v0.4.0-alpha`), and ran showcase/WASM suites.
+- **A4** scanned 355 distinct `.cp`/`.hp` files with comments/strings stripped (examples, WASM, vendored excluded), with `file:line` evidence in `docs/MODERN_CPLUS_INVENTORY.json`.
+- Re-run any acceptance command after a fix; the roadmap requires evidence from this machine.

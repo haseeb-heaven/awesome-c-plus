@@ -1,6 +1,6 @@
 # Phase 1 Audit — index
 
-**Synthesis of all four workstreams (A1–A4):** [`MASTER_AUDIT.md`](MASTER_AUDIT.md) (P0–P3 register) and [`docs/IMPLEMENTATION_ROADMAP.md`](../IMPLEMENTATION_ROADMAP.md) (phased tasks and release gates). The pages below are the per-workstream evidence.
+**Synthesis of all four workstreams (A1–A4):** [`MASTER_AUDIT.md`](MASTER_AUDIT.md) (P0–P3 register) and [`IMPLEMENTATION_ROADMAP.md`](IMPLEMENTATION_ROADMAP.md) (phased tasks and release gates). The pages below are the per-workstream evidence.
 
 # Phase 1 Audit A3 — documentation, safety, platform, security, ecosystem
 
