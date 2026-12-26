@@ -8,6 +8,8 @@
  */
 #include "engine.hp"
 
+static void cmdlist_release(const char **a) { if (a != (const char **)0) free(a); }
+
 #define CSQL_CLI_VERSION "csqlite 0.1.0"
 
 #define MODE_TABLE 0
@@ -964,8 +966,10 @@ int main(int argc, char **argv) {
                 if (nk == (const char **)0 || nt == (const char **)0) abort();
                 memcpy(nk, cmd_kind, sizeof(char *) * (size_t)ncmds);
                 memcpy(nt, cmd_text, sizeof(char *) * (size_t)ncmds);
-                free(cmd_kind);
-                free(cmd_text);
+                cmdlist_release(cmd_kind);
+                cmdlist_release(cmd_text);
+                cmd_kind = (const char **)0;
+                cmd_text = (const char **)0;
                 cmd_kind = nk;
                 cmd_text = nt;
                 cap = ncap;
@@ -983,8 +987,10 @@ int main(int argc, char **argv) {
                 if (nk == (const char **)0 || nt == (const char **)0) abort();
                 memcpy(nk, cmd_kind, sizeof(char *) * (size_t)ncmds);
                 memcpy(nt, cmd_text, sizeof(char *) * (size_t)ncmds);
-                free(cmd_kind);
-                free(cmd_text);
+                cmdlist_release(cmd_kind);
+                cmdlist_release(cmd_text);
+                cmd_kind = (const char **)0;
+                cmd_text = (const char **)0;
                 cmd_kind = nk;
                 cmd_text = nt;
                 cap = ncap;
@@ -1009,8 +1015,10 @@ int main(int argc, char **argv) {
                 if (nk == (const char **)0 || nt == (const char **)0) abort();
                 memcpy(nk, cmd_kind, sizeof(char *) * (size_t)ncmds);
                 memcpy(nt, cmd_text, sizeof(char *) * (size_t)ncmds);
-                free(cmd_kind);
-                free(cmd_text);
+                cmdlist_release(cmd_kind);
+                cmdlist_release(cmd_text);
+                cmd_kind = (const char **)0;
+                cmd_text = (const char **)0;
                 cmd_kind = nk;
                 cmd_text = nt;
                 cap = ncap;
@@ -1021,19 +1029,19 @@ int main(int argc, char **argv) {
         }
     }
     if (bad_opt) {
-        free(cmd_kind);
-        free(cmd_text);
+        cmdlist_release(cmd_kind);
+        cmdlist_release(cmd_text);
         return 2;
     }
     if (selftest) {
-        free(cmd_kind);
-        free(cmd_text);
+        cmdlist_release(cmd_kind);
+        cmdlist_release(cmd_text);
         return run_selftest();
     }
     if (dbpath == (const char *)0) {
         fprintf(stderr, "csqlite: no database file given (use --help)\n");
-        free(cmd_kind);
-        free(cmd_text);
+        cmdlist_release(cmd_kind);
+        cmdlist_release(cmd_text);
         return 2;
     }
     int flags = CSQLITE_OPEN_READWRITE | CSQLITE_OPEN_CREATE;
@@ -1041,8 +1049,8 @@ int main(int argc, char **argv) {
     csqlite *db = (csqlite *)0;
     if (csqlite_open_v2(dbpath, &db, flags) != CSQLITE_OK) {
         fprintf(stderr, "csqlite: %s\n", csqlite_last_open_error());
-        free(cmd_kind);
-        free(cmd_text);
+        cmdlist_release(cmd_kind);
+        cmdlist_release(cmd_text);
         return 1;
     }
     int header_was_default = opts.header < 0;
@@ -1108,7 +1116,7 @@ int main(int argc, char **argv) {
         pending.drop();
     }
     csqlite_close(db);
-    free(cmd_kind);
-    free(cmd_text);
+    cmdlist_release(cmd_kind);
+    cmdlist_release(cmd_text);
     return had_error ? 1 : 0;
 }

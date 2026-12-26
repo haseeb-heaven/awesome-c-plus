@@ -146,6 +146,14 @@ static int cssh_parse_openssh_key(const char *text, size_t textlen, struct CsEd2
         buf_free(&raw);
         return -1;
     }
+    if (pub == NULL) {
+        buf_free(&raw);
+        return -1;
+    }
+    if (priv == NULL) {
+        buf_free(&raw);
+        return -1;
+    }
     if (pr.err || pub_len != 32 || priv_len != 64) {
         buf_free(&raw);
         return -1;

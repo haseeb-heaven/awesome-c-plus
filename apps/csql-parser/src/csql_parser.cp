@@ -258,10 +258,12 @@ static int selftest(void) {
 }
 
 int main(int argc, char **argv) {
-    SqlArena ast = SqlArena(CSQL_AST_ARENA_BYTES);
+    SqlArena *astp = (SqlArena *)malloc(sizeof(SqlArena));
+    if (astp == nullptr) { fprintf(stderr, "%s: cannot allocate the arena\n", g_prog); return 2; }
+    *astp = SqlArena(CSQL_AST_ARENA_BYTES);
     SqlArena src_mem = SqlArena(CSQL_SRC_ARENA_BYTES);
-    if (!ast.is_ready() || !src_mem.is_ready()) { fprintf(stderr, "%s: cannot allocate the arena\n", g_prog); return 2; }
-    g_ast = &ast;
+    if (!astp->is_ready() || !src_mem.is_ready()) { fprintf(stderr, "%s: cannot allocate the arena\n", g_prog); return 2; }
+    g_ast = astp;
 
     const char *path = nullptr;
     const char *code = nullptr;
@@ -295,7 +297,7 @@ int main(int argc, char **argv) {
         g_file = "<string>";
     } else if (path) {
         FILE *fp = fopen(path, "rb");
-        if (!fp) { fprintf(stderr, "%s: cannot open '%s'\n", g_prog, path); return 2; }
+        if (!fp) { fprintf(stderr, "%s: cannot open '%s'\n", g_prog, path != nullptr ? path : "?"); return 2; }
         src = read_all(&src_mem, fp, &len);
         fclose(fp);
         g_file = path;

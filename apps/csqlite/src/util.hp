@@ -238,21 +238,21 @@ static uint64_t get_be64(const uint8_t *p) {
 
 static int put_varint(uint8_t *buf, uint64_t v) {
     uint8_t tmp[10];
-    int n = 0;
-    tmp[n] = (uint8_t)(v & 0x7Fu);
-    n++;
+    int nbytes = 0;
+    tmp[nbytes] = (uint8_t)(v & 0x7Fu);
+    nbytes++;
     v >>= 7;
     while (v > 0) {
-        tmp[n] = (uint8_t)(v & 0x7Fu);
-        n++;
+        tmp[nbytes] = (uint8_t)(v & 0x7Fu);
+        nbytes++;
         v >>= 7;
     }
-    for (int i = 0; i < n; i++) {
-        uint8_t b = tmp[n - 1 - i];
-        if (i < n - 1) b |= 0x80u;
+    for (int i = 0; i < nbytes; i++) {
+        uint8_t b = tmp[nbytes - 1 - i];
+        if (i < nbytes - 1) b |= 0x80u;
         buf[i] = b;
     }
-    return n;
+    return nbytes;
 }
 
 /* Returns bytes consumed, or -1 when the buffer ends inside a varint. */

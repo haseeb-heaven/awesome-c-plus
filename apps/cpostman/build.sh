@@ -2,7 +2,7 @@
 # Build cpostman (C+ API development studio: SDL3 GUI + libcurl transport).
 #
 # Usage: apps/cpostman/build.sh [--release|--debug]
-# Honors $CPLUS (default: c+ on PATH, then ~/.capy/work/cplus-sdk-0.4.0/bin/c+).
+# Honors $CPLUS (default: ~/.capy/work/cplus-sdk-0.4.0/bin/c+, then c+ on PATH).
 # Last line of stdout is the built binary path.
 set -euo pipefail
 
@@ -22,6 +22,8 @@ done
 if [ -z "${CPLUS:-}" ]; then
   if [ -x "$HOME/.capy/work/cplus-sdk-0.4.0/bin/c+" ]; then
     CPLUS="$HOME/.capy/work/cplus-sdk-0.4.0/bin/c+"
+  elif [ -x "$HOME/.capy/work/cplus-sdk/bin/c+" ]; then
+    CPLUS="$HOME/.capy/work/cplus-sdk/bin/c+"
   elif command -v c+ >/dev/null 2>&1; then
     CPLUS="c+"
   else
@@ -47,7 +49,7 @@ if [ -d /opt/homebrew/opt/curl/lib ] && [ -d /opt/homebrew/opt/curl/include ]; t
 fi
 
 mkdir -p "$PROJECT_DIR/bin"
-"$CPLUS" "$PROJECT_DIR/src/cpostman.cp" "$MODE" --sanitize=none \
+"$CPLUS" build "$PROJECT_DIR/src/cpostman.cp" "$MODE" --default --no-werror --sanitize=none \
   -I"$PROJECT_DIR/src" "${EXTRA_CFLAGS[@]}" \
   -o "$PROJECT_DIR/bin/cpostman" -- \
   "${EXTRA_LDFLAGS[@]}" -lSDL3 -lcurl -Wno-unused-command-line-argument

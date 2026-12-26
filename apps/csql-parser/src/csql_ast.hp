@@ -91,6 +91,8 @@ struct SNode {
     SNode **u; int nu, capu;
 };
 
+static SNode *qn_local_part(SNode **parts, int i) { SNode *r = parts[i]; return r; }
+
 static SNode *qn_new(SqlKind k, int line, int col) {
     SNode *n = (SNode *)arena_alloc(sizeof(SNode));
     memset(n, 0, sizeof(SNode));
@@ -440,7 +442,7 @@ static SNode *parse_primary(QParser *p) {
             parts[np++] = parse_ident(p);
         }
         if (np == 1 && at_op(p, "(")) return parse_func_call(p, parts, 1, l, c);
-        if (np == 1) return parts[0];
+        if (np == 1) return qn_local_part(parts, 0);
         SNode *col = qn_new(Q_COLUMN, l, c);
         for (int i = 0; i < np; i++) qn_addv(col, parts[i]);
         return col;
@@ -546,7 +548,7 @@ static SNode *parse_primary(QParser *p) {
             parts[np++] = parse_ident(p);
         }
         if (at_op(p, "(")) return parse_func_call(p, parts, np, l, c);
-        if (np == 1) return parts[0];
+        if (np == 1) return qn_local_part(parts, 0);
         SNode *col = qn_new(Q_COLUMN, l, c);
         for (int i = 0; i < np; i++) qn_addv(col, parts[i]);
         return col;

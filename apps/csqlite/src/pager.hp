@@ -39,6 +39,8 @@ typedef struct Page {
     uint8_t *orig;
 } Page;
 
+static void page_release(Page *pg) { page_release(pg); }
+
 typedef struct Pager {
     int fd;
     int readonly;
@@ -193,7 +195,7 @@ static Page *pager_load_page(Pager *p, uint32_t no) {
         return (Page *)0;
     }
     if (fd_pread_all(p->fd, pg->data, CSQL_PAGE_SIZE, (off_t)no * (off_t)CSQL_PAGE_SIZE) != 0) {
-        free(pg);
+        page_release(pg);
         {
             const char *msg = errno_text(errno);
             pager_set_err(p, "I/O error reading page %u: %s", no, msg);
@@ -207,9 +209,9 @@ static Page *pager_load_page(Pager *p, uint32_t no) {
 }
 
 static uint8_t *pager_get(Pager *p, uint32_t no) {
-    Page *pg = pager_load_page(p, no);
-    if (pg == (Page *)0) return (uint8_t *)0;
-    return pg->data;
+    Page *page = pager_load_page(p, no);
+    if (page == (Page *)0) return (uint8_t *)0;
+    return page->data;
 }
 
 static int pager_dirty_track(Pager *p, uint32_t no) {
@@ -238,22 +240,22 @@ static uint8_t *pager_write(Pager *p, uint32_t no) {
         pager_set_err(p, "internal error: write outside a transaction");
         return (uint8_t *)0;
     }
-    Page *pg = pager_load_page(p, no);
-    if (pg == (Page *)0) return (uint8_t *)0;
-    if (!pg->dirty) {
+    Page *page = pager_load_page(p, no);
+    if (page == (Page *)0) return (uint8_t *)0;
+    if (!page->dirty) {
         if (no < p->txn_base_npages) {
-            pg->orig = (uint8_t *)malloc(CSQL_PAGE_SIZE);
-            if (pg->orig == (uint8_t *)0) {
+            page->orig = (uint8_t *)malloc(CSQL_PAGE_SIZE);
+            if (page->orig == (uint8_t *)0) {
                 pager_set_err(p, "out of memory");
                 return (uint8_t *)0;
             }
-            memcpy(pg->orig, pg->data, CSQL_PAGE_SIZE);
+            memcpy(page->orig, page->data, CSQL_PAGE_SIZE);
         }
-        pg->dirty = 1;
+        page->dirty = 1;
         if (pager_dirty_track(p, no) != 0) return (uint8_t *)0;
     }
     p->txn_write = 1;
-    return pg->data;
+    return page->data;
 }
 
 static uint32_t pager_alloc(Pager *p) {
@@ -282,7 +284,7 @@ static uint32_t pager_alloc(Pager *p) {
     if (pager_dirty_track(p, no) != 0) {
         p->pages[no] = (Page *)0;
         p->npages--;
-        free(pg);
+        page_release(pg);
         return 0;
     }
     p->txn_write = 1;
@@ -469,7 +471,7 @@ static int pager_rollback(Pager *p) {
             pg->orig = (uint8_t *)0;
             pg->dirty = 0;
         } else {
-            free(pg);
+            page_release(pg);
             p->pages[no] = (Page *)0;
         }
     }
@@ -683,18 +685,18 @@ static int pager_open(Pager *p, const char *path, int readonly, int sync_mode) {
         return -1;
     }
     p->npages = (uint32_t)(st.st_size / CSQL_PAGE_SIZE);
-    Page *hdr = pager_load_page(p, 0);
-    if (hdr == (Page *)0) {
+    Page *hdrpage = pager_load_page(p, 0);
+    if (hdrpage == (Page *)0) {
         pager_cleanup_quiet(p);
         return -1;
     }
-    if (pager_validate_header(hdr->data, p->errmsg, (int)sizeof(p->errmsg)) != 0) {
+    if (pager_validate_header(hdrpage->data, p->errmsg, (int)sizeof(p->errmsg)) != 0) {
         pager_cleanup_quiet(p);
         return -1;
     }
-    p->change_counter = get_be32(hdr->data + HDR_OFF_CHANGE_COUNTER);
-    p->catalog_root = get_be32(hdr->data + HDR_OFF_CATALOG_ROOT);
-    uint32_t hdr_pages = get_be32(hdr->data + HDR_OFF_PAGE_COUNT);
+    p->change_counter = get_be32(hdrpage->data + HDR_OFF_CHANGE_COUNTER);
+    p->catalog_root = get_be32(hdrpage->data + HDR_OFF_CATALOG_ROOT);
+    uint32_t hdr_pages = get_be32(hdrpage->data + HDR_OFF_PAGE_COUNT);
     if (hdr_pages > p->npages) {
         pager_set_err(p, "database file is truncated (%u pages, header says %u)", p->npages, hdr_pages);
         pager_cleanup_quiet(p);

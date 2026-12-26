@@ -3,11 +3,14 @@
 set -euo pipefail
 
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-CPLUS="${CPLUS:-c+}"
-SDK="$HOME/.capy/work/cplus-sdk"
+SDK="$HOME/.capy/work/cplus-sdk-0.4.0"
+if [ ! -x "$SDK/bin/c+" ]; then
+  SDK="$HOME/.capy/work/cplus-sdk"
+fi
 if [ -x "$SDK/bin/c+" ]; then
   export PATH="$SDK/bin:$PATH"
 fi
+CPLUS="${CPLUS:-c+}"
 MODE="--release"
 for arg in "$@"; do
   case "$arg" in

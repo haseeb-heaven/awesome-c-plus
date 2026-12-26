@@ -8,6 +8,8 @@ CPLUS="${CPLUS:-}"
 if [ -z "$CPLUS" ]; then
   if [ -x "$HOME/.capy/work/cplus-sdk-0.4.0/bin/c+" ]; then
     CPLUS="$HOME/.capy/work/cplus-sdk-0.4.0/bin/c+"
+  elif [ -x "$HOME/.capy/work/cplus-sdk/bin/c+" ]; then
+    CPLUS="$HOME/.capy/work/cplus-sdk/bin/c+"
   elif command -v c+ >/dev/null 2>&1; then
     CPLUS="c+"
   else
@@ -25,7 +27,7 @@ for arg in "$@"; do
 done
 
 mkdir -p bin dist
-"$CPLUS" src/csql_parser.cp "$MODE" --default --no-werror --sanitize=none -I src -o bin/csql-parser
+"$CPLUS" build src/csql_parser.cp "$MODE" --default --no-werror --sanitize=none -I src -o bin/csql-parser
 cp bin/csql-parser dist/csql-parser-macos-arm64
 echo "csql-parser: built bin/csql-parser (${MODE}), dist/csql-parser-macos-arm64"
 echo "bin/csql-parser"

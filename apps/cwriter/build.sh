@@ -6,7 +6,11 @@ set -euo pipefail
 
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CPLUS="${CPLUS:-c+}"
-SDK="${CPLUS_SDK_DIR:-$HOME/.capy/work/cplus-sdk}"
+if [ -x "$HOME/.capy/work/cplus-sdk-0.4.0/bin/c+" ]; then
+  SDK="${CPLUS_SDK_DIR:-$HOME/.capy/work/cplus-sdk-0.4.0}"
+else
+  SDK="${CPLUS_SDK_DIR:-$HOME/.capy/work/cplus-sdk}"
+fi
 if [ -x "$SDK/bin/c+" ]; then
   export PATH="$SDK/bin:$PATH"
 fi

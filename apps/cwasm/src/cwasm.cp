@@ -245,6 +245,10 @@ static int cmd_recode(const char *path, const char *out_path, int check_only) {
         fprintf(stderr, "%s: cannot read file: %s\n", path, strerror(errno));
         return 1;
     }
+    if (bytes == (uint8_t *)0) {
+        fprintf(stderr, "%s: cannot read file: %s\n", path, strerror(errno));
+        return 1;
+    }
     memset((void *)&m, 0, sizeof(m));
     if (decode_only(bytes, len, &m, &err) != 0) {
         print_error_line(path, &err);
@@ -260,20 +264,30 @@ static int cmd_recode(const char *path, const char *out_path, int check_only) {
         fprintf(stderr, "%s: recode failed\n", path);
         rc = 1;
     } else if (check_only) {
-        if (out.len == len && memcmp(out.data, bytes, len) == 0) {
-            printf("%s: canonical (identical recode, %zu bytes)\n", path, len);
-        } else {
-            size_t k, lim = out.len < len ? out.len : len;
-            size_t first = lim;
-            for (k = 0; k < lim; k++) {
-                if (out.data[k] != bytes[k]) {
-                    first = k;
-                    break;
-                }
-            }
-            printf("%s: not canonical (input %zu bytes, canonical %zu bytes, first difference at offset %zu)\n",
-                   path, len, out.len, first);
+        uint8_t *odata = out.data;
+        if (odata == (uint8_t *)0) {
+            fprintf(stderr, "%s: recode failed\n", path);
             rc = 1;
+        } else {
+            int same = 0;
+            if (out.len == len) {
+                if (memcmp(odata, bytes, len) == 0) same = 1;
+            }
+            if (same) {
+                printf("%s: canonical (identical recode, %zu bytes)\n", path, len);
+            } else {
+                size_t k, lim = out.len < len ? out.len : len;
+                size_t first = lim;
+                for (k = 0; k < lim; k++) {
+                    if (odata[k] != bytes[k]) {
+                        first = k;
+                        break;
+                    }
+                }
+                printf("%s: not canonical (input %zu bytes, canonical %zu bytes, first difference at offset %zu)\n",
+                       path, len, out.len, first);
+                rc = 1;
+            }
         }
     } else if (out_path != (const char *)0) {
         FILE *f = fopen(out_path, "wb");
@@ -287,8 +301,18 @@ static int cmd_recode(const char *path, const char *out_path, int check_only) {
                 fprintf(stderr, "%s: short write to %s\n", path, out_path);
                 rc = 1;
             } else {
-                printf("wrote %s (%zu bytes%s)\n", out_path, out.len,
-                       (out.len == len && memcmp(out.data, bytes, len) == 0) ? ", identical to input" : "");
+                uint8_t *odata2 = out.data;
+                if (odata2 == (uint8_t *)0) {
+                    fprintf(stderr, "%s: recode failed\n", path);
+                    rc = 1;
+                } else {
+                    int same2 = 0;
+                    if (out.len == len) {
+                        if (memcmp(odata2, bytes, len) == 0) same2 = 1;
+                    }
+                    printf("wrote %s (%zu bytes%s)\n", out_path, out.len,
+                           same2 ? ", identical to input" : "");
+                }
             }
         }
     } else {

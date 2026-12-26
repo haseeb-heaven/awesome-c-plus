@@ -166,7 +166,7 @@ static int tcp_streams_build(const PacketList *pl, const int *vis, int nvis, Tcp
         const PacketRec *rec = &pl->items[vis[vi]];
         const Dissect *d = &rec->d;
         char src[64], dst[64];
-        uint16_t sport, dport;
+        uint16_t sport = 0, dport = 0;
         int dir;
         TcpStream *s = (TcpStream *)0;
         int i;
@@ -252,7 +252,7 @@ static void stream_label(const TcpStream *s, int is_a, char *out, size_t n) {
 /* Index of the stream holding this packet's TCP endpoints, or -1. */
 static int tcp_stream_index_for_packet(const TcpStream *streams, int count, const PacketRec *rec) {
     char src[64], dst[64];
-    uint16_t sport, dport;
+    uint16_t sport = 0, dport = 0;
     int i;
     const Dissect *d = &rec->d;
     if (!d->has_tcp || !d->has_ip)

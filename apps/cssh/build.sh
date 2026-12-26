@@ -12,6 +12,8 @@ CPLUS="${CPLUS:-}"
 if [ -z "$CPLUS" ]; then
   if [ -x "$HOME/.capy/work/cplus-sdk-0.4.0/bin/c+" ]; then
     CPLUS="$HOME/.capy/work/cplus-sdk-0.4.0/bin/c+"
+  elif [ -x "$HOME/.capy/work/cplus-sdk/bin/c+" ]; then
+    CPLUS="$HOME/.capy/work/cplus-sdk/bin/c+"
   elif command -v c+ >/dev/null 2>&1; then
     CPLUS="c+"
   else
@@ -35,7 +37,7 @@ if [ -z "$OPENSSL_PREFIX" ]; then
 fi
 
 mkdir -p bin dist
-"$CPLUS" src/cssh.cp --release --default --no-werror --sanitize=none \
+"$CPLUS" build src/cssh.cp --release --default --no-werror --sanitize=none \
   -I src -I "$OPENSSL_PREFIX/include" -L "$OPENSSL_PREFIX/lib" -l crypto -o bin/cssh
 echo "built bin/cssh"
 cp bin/cssh "dist/cssh-macos-arm64"

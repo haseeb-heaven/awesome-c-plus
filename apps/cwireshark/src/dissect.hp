@@ -276,7 +276,7 @@ static void dissect_dns(const uint8_t *pkt, size_t len, size_t off, size_t avail
     uint16_t flags;
     uint16_t qd, an;
     size_t pos;
-    size_t used;
+    size_t used = 0;
     int i;
     if (avail < 12)
         return;

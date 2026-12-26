@@ -314,9 +314,9 @@ static int selftest_run(void) {
         Parser p;
         memset(&p, 0, sizeof(p));
         lx_init(&p.lx, sh, src);
-        Node *n = parse_next_command(&p);
-        st_check(n != NULL && n->body != NULL && n->body->kind == NODE_AND_OR, "parse pipeline and and-or list");
-        free_node(n);
+        Node *n2 = parse_next_command(&p);
+        st_check(n2 != NULL && n2->body != NULL && n2->body->kind == NODE_AND_OR, "parse pipeline and and-or list");
+        free_node(n2);
         p_clear_ahead(&p);
         lx_free(&p.lx);
     }
@@ -325,9 +325,9 @@ static int selftest_run(void) {
         Parser p;
         memset(&p, 0, sizeof(p));
         lx_init(&p.lx, sh, src);
-        Node *n = parse_next_command(&p);
-        st_check(n == NULL && p.error && p.incomplete, "incomplete input detected");
-        free_node(n);
+        Node *n3 = parse_next_command(&p);
+        st_check(n3 == NULL && p.error && p.incomplete, "incomplete input detected");
+        free_node(n3);
         p_clear_ahead(&p);
         lx_free(&p.lx);
     }
@@ -336,9 +336,9 @@ static int selftest_run(void) {
         Parser p;
         memset(&p, 0, sizeof(p));
         lx_init(&p.lx, sh, src);
-        Node *n = parse_next_command(&p);
-        st_check(n == NULL && p.error && p.incomplete, "unterminated quote detected");
-        free_node(n);
+        Node *n4 = parse_next_command(&p);
+        st_check(n4 == NULL && p.error && p.incomplete, "unterminated quote detected");
+        free_node(n4);
         p_clear_ahead(&p);
         lx_free(&p.lx);
     }

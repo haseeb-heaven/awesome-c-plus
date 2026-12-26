@@ -6,6 +6,7 @@
  * renders packet lists, detail trees, hex dumps, JSON / field exports,
  * statistics, TCP stream follow and an interactive three-pane TUI.
  */
+#include <cplus/cplus.h>
 #include "common.hp"
 #include "pcap.hp"
 #include "dissect.hp"
@@ -121,12 +122,12 @@ static void print_fields(void) {
 }
 
 static int parse_positive(const char *s, long *out) {
-    char *end;
+    CPLUS_NULLABLE char *end = NULL;
     long v;
     if (s == (const char *)0 || *s == '\0')
         return 0;
     v = strtol(s, &end, 10);
-    if (end == s || *end != '\0' || v < 0)
+    if (end == (char *)0 || end == s || *end != '\0' || v < 0)
         return 0;
     *out = v;
     return 1;
@@ -548,7 +549,7 @@ int main(int argc, char **argv) {
     PacketList pl;
     Filter filter;
     int i;
-    int *vis;
+    CPLUS_NULLABLE int *vis = NULL;
     int nvis = 0;
     const char *source = "";
     int rc = 0;
@@ -599,7 +600,7 @@ int main(int argc, char **argv) {
             opt.have_duration = 1;
         }
         else if (strcmp(a, "-s") == 0 && i + 1 < argc) {
-            long v;
+            long v = 0;
             if (!parse_positive(argv[++i], &v)) { fprintf(stderr, CW_NAME ": invalid -s value\n"); return 2; }
             opt.snaplen = (uint32_t)v;
         }
@@ -619,7 +620,7 @@ int main(int argc, char **argv) {
         else if (strcmp(a, "--tui") == 0) {
             opt.tui = 1;
             if (i + 1 < argc && argv[i + 1][0] != '-') {
-                long v;
+                long v = 0;
                 if (parse_positive(argv[i + 1], &v)) {
                     opt.tui_frame = v;
                     i++;
@@ -726,6 +727,11 @@ int main(int argc, char **argv) {
             return crc;
         }
         source = opt.iface;
+    }
+    if (vis == NULL) {
+        fprintf(stderr, CW_NAME ": out of memory\n");
+        PacketList_drop(&pl);
+        return 1;
     }
 
     /* ---- write filtered pcap ---- */

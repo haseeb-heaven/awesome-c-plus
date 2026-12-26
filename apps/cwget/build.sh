@@ -13,6 +13,8 @@ CPLUS="${CPLUS:-}"
 if [ -z "$CPLUS" ]; then
   if [ -x "$HOME/.capy/work/cplus-sdk-0.4.0/bin/c+" ]; then
     CPLUS="$HOME/.capy/work/cplus-sdk-0.4.0/bin/c+"
+  elif [ -x "$HOME/.capy/work/cplus-sdk/bin/c+" ]; then
+    CPLUS="$HOME/.capy/work/cplus-sdk/bin/c+"
   elif command -v c+ >/dev/null 2>&1; then
     CPLUS="c+"
   else
@@ -47,7 +49,7 @@ fi
 
 mkdir -p "$PROJECT_DIR/bin" "$PROJECT_DIR/build"
 # shellcheck disable=SC2086
-"$CPLUS" "$PROJECT_DIR/src/cwget.cp" $MODE --default --no-werror $SANITIZE \
+"$CPLUS" build "$PROJECT_DIR/src/cwget.cp" $MODE --default --no-werror $SANITIZE \
   -I "$PROJECT_DIR/src" $CURL_CFLAGS -o "$PROJECT_DIR/bin/cwget" \
   -- $CURL_LIBS -lpthread -lm
 

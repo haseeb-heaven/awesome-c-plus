@@ -229,7 +229,7 @@ static int parse_ull(const char *s, unsigned long long *out) {
 }
 
 static int parse_long(const char *s, long *out) {
-    unsigned long long v;
+    unsigned long long v = 0;
     if (s == NULL || s[0] == '\0')
         return 0;
     if (s[0] == '-') {

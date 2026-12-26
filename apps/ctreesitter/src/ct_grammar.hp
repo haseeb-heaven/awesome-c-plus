@@ -157,7 +157,9 @@ static void ct_grammar_free_group(CtAlt *ga) {
         free(ga->seqs[a].items);
     }
     free(ga->seqs);
-    free(ga);
+    CtAlt *dying = ga;
+    ga = (CtAlt *)0;
+    free(dying);
 }
 
 static int ct_grammar_find(CtGrammar *g, const char *name) {

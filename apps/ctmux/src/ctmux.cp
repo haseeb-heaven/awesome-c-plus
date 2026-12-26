@@ -1404,7 +1404,7 @@ static void pane_kill(Pane *p) {
         p->master = -1;
     }
     if (p->pid > 0) {
-        int status;
+        int status = 0;
         int i;
         kill(p->pid, SIGHUP);
         kill(p->pid, SIGTERM);
@@ -3043,7 +3043,7 @@ static void server_read_pane(SessionState *s, int wslot, int pslot) {
 static int read_line_fd(int fd, char *line, int max) {
     int len = 0;
     while (len < max - 1) {
-        char c;
+        char c = 0;
         ssize_t n = read(fd, &c, 1);
         if (n <= 0)
             return -1;
@@ -3319,7 +3319,7 @@ static void server_run(SessionState *s) {
             }
         }
         /* reap exited children */
-        int status;
+        int status = 0;
         pid_t wp;
         while ((wp = waitpid(-1, &status, WNOHANG)) > 0) {
             for (i = 0; i < MAX_WINDOWS; i++) {
@@ -3469,7 +3469,7 @@ static int start_server(const char *name, int cols, int rows) {
             close(fd);
             return 0;
         }
-        int st;
+        int st = 0;
         pid_t wp = waitpid(pid, &st, WNOHANG);
         if (wp == pid)
             return -1;
@@ -3555,7 +3555,7 @@ static int client_attach(const char *name) {
     char line[256];
     int li = 0;
     while (li < 255) {
-        char c;
+        char c = 0;
         ssize_t n = read(fd, &c, 1);
         if (n <= 0)
             break;
@@ -4011,15 +4011,14 @@ static int cmd_ls(void) {
     struct dirent *de;
     int count = 0;
     while ((de = readdir(d)) != (struct dirent *)0) {
-        size_t len = strlen(de->d_name);
+        int len = (int)strlen(de->d_name);
         if (len < 6 || strcmp(de->d_name + len - 5, ".sock") != 0)
             continue;
         char name[64];
-        size_t nlen = len - 5;
-        if (nlen >= sizeof name)
+        int nlen = len - 5;
+        if (nlen >= (int)sizeof name)
             continue;
-        memcpy(name, de->d_name, nlen);
-        name[nlen] = '\0';
+        snprintf(name, sizeof name, "%.*s", nlen, de->d_name);
         OutBuf resp;
         ob_init(&resp);
         if (request_session(name, "INFO\n", 5, &resp) == 0 && resp.len > 0) {
@@ -4045,15 +4044,14 @@ static int cmd_kill_server(void) {
         return 0;
     struct dirent *de;
     while ((de = readdir(d)) != (struct dirent *)0) {
-        size_t len = strlen(de->d_name);
+        int len = (int)strlen(de->d_name);
         if (len < 6 || strcmp(de->d_name + len - 5, ".sock") != 0)
             continue;
         char name[64];
-        size_t nlen = len - 5;
-        if (nlen >= sizeof name)
+        int nlen = len - 5;
+        if (nlen >= (int)sizeof name)
             continue;
-        memcpy(name, de->d_name, nlen);
-        name[nlen] = '\0';
+        snprintf(name, sizeof name, "%.*s", nlen, de->d_name);
         OutBuf resp;
         ob_init(&resp);
         request_session(name, "KILL\n", 5, &resp);
@@ -4209,7 +4207,7 @@ int main(int argc, char **argv) {
 
     char cmd[64];
     cmd[0] = '\0';
-    char target[64];
+    static char target[64];
     strncpy(target, "main", sizeof target - 1);
     target[sizeof target - 1] = '\0';
     int detached = 0;

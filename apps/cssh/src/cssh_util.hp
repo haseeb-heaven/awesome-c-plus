@@ -262,6 +262,8 @@ static int rd_cstr(struct Rd *r, char *out, size_t cap) {
     size_t n = 0;
     if (!rd_str(r, &s, &n))
         return 0;
+    if (s == NULL)
+        return 0;
     if (cap > 0) {
         size_t c = n < cap - 1 ? n : cap - 1;
         if (c > 0)

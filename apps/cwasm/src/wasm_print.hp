@@ -30,8 +30,8 @@ static int wasm_scan_sections(const WasmModule *m, SecInfo *list, int max, int *
     while (pos < m->len) {
         WasmError local;
         WasmReader r;
-        uint8_t id;
-        uint32_t size;
+        uint8_t id = 0;
+        uint32_t size = 0;
         size_t start = pos;
         wasm_error_clear(&local);
         wasm_reader_init(&r, m->bytes, m->len, &local);
@@ -689,7 +689,7 @@ static void wasm_cmd_names(const WasmModule *m, int func_filter, FILE *out) {
 static void wasm_print_producers(const WasmModule *m, const WasmCustom *c, FILE *out) {
     WasmReader r;
     WasmError local;
-    uint32_t n, i;
+    uint32_t n = 0, i;
     wasm_error_clear(&local);
     wasm_reader_init(&r, m->bytes, m->len, &local);
     r.pos = c->payload_off;
@@ -701,8 +701,10 @@ static void wasm_print_producers(const WasmModule *m, const WasmCustom *c, FILE 
     fprintf(out, "producers:");
     for (i = 0; i < n; i++) {
         char *field = (char *)0;
-        uint32_t k, cnt;
+        uint32_t k, cnt = 0;
         if (wasm_rd_name(&r, &field) != 0)
+            return;
+        if (field == (char *)0)
             return;
         fprintf(out, "\n  %s:", field);
         free(field);
@@ -716,6 +718,8 @@ static void wasm_print_producers(const WasmModule *m, const WasmCustom *c, FILE 
                 free(pv);
                 return;
             }
+            if (pn == (char *)0) { free(pn); free(pv); return; }
+            if (pv == (char *)0) { free(pn); free(pv); return; }
             fprintf(out, " %s %s", pn, pv);
             free(pn);
             free(pv);
@@ -727,7 +731,7 @@ static void wasm_print_producers(const WasmModule *m, const WasmCustom *c, FILE 
 static void wasm_print_target_features(const WasmModule *m, const WasmCustom *c, FILE *out) {
     WasmReader r;
     WasmError local;
-    uint32_t n, i;
+    uint32_t n = 0, i;
     wasm_error_clear(&local);
     wasm_reader_init(&r, m->bytes, m->len, &local);
     r.pos = c->payload_off;
@@ -738,9 +742,11 @@ static void wasm_print_target_features(const WasmModule *m, const WasmCustom *c,
     }
     fprintf(out, "target_features:");
     for (i = 0; i < n; i++) {
-        uint8_t prefix;
+        uint8_t prefix = 0;
         char *name = (char *)0;
         if (wasm_rd_u8(&r, &prefix) != 0 || wasm_rd_name(&r, &name) != 0)
+            return;
+        if (name == (char *)0)
             return;
         fprintf(out, " %c%s", prefix == 0x2b ? '+' : (prefix == 0x2d ? '-' : '?'), name);
         free(name);
@@ -795,8 +801,12 @@ typedef struct {
 } OpStat;
 
 static void wasm_cmd_stats(const WasmModule *m, FILE *out) {
-    OpStat *ops = (OpStat *)0;
-    uint32_t nops = 0, capops = 0;
+    OpStat *ops = (OpStat *)malloc(sizeof(OpStat) * 64);
+    if (ops == (OpStat *)0) {
+        fprintf(out, "out of memory\n");
+        return;
+    }
+    uint32_t nops = 0, capops = 64;
     uint64_t total_instrs = 0, total_code_bytes = 0;
     uint32_t i, errors = 0;
 

@@ -7,6 +7,8 @@ CPLUS="${CPLUS:-}"
 if [ -z "$CPLUS" ]; then
   if [ -x "$HOME/.capy/work/cplus-sdk-0.4.0/bin/c+" ]; then
     CPLUS="$HOME/.capy/work/cplus-sdk-0.4.0/bin/c+"
+  elif [ -x "$HOME/.capy/work/cplus-sdk/bin/c+" ]; then
+    CPLUS="$HOME/.capy/work/cplus-sdk/bin/c+"
   elif command -v c+ >/dev/null 2>&1; then
     CPLUS="c+"
   else
@@ -16,7 +18,7 @@ if [ -z "$CPLUS" ]; then
 fi
 
 mkdir -p bin
-"$CPLUS" src/ctools.cp --release --default --no-werror --sanitize=none -I src -l m -o bin/ctools
+"$CPLUS" build src/ctools.cp --release --default --no-werror --sanitize=none -I src -l m -o bin/ctools
 echo "built bin/ctools"
 
 mkdir -p dist

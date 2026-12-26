@@ -247,6 +247,8 @@ static void file_complete_candidates(const char *word, NameList *l) {
         dir = csh_strdup("");
         prefix = word;
     }
+    if (dir == (char *)0)
+        return;
     const char *opendir_path = dir[0] ? dir : ".";
     DIR *d = opendir(opendir_path);
     if (d) {
@@ -370,7 +372,7 @@ static char *line_edit(Shell *sh, const char *prompt_raw, int *cancelled, int *e
     line_raw_on();
     line_render(prompt, buf.data, buf.len, pos);
     for (;;) {
-        unsigned char c;
+        unsigned char c = 0;
         ssize_t n = read(0, &c, 1);
         if (n < 0) {
             if (errno == EINTR) continue;
@@ -433,6 +435,7 @@ static char *line_edit(Shell *sh, const char *prompt_raw, int *cancelled, int *e
             /* escape sequence */
             unsigned char seq[8];
             int sl = 0;
+            unsigned char last_seq = 0;
             fd_set rfds;
             struct timeval tv;
             FD_ZERO(&rfds);
@@ -441,16 +444,17 @@ static char *line_edit(Shell *sh, const char *prompt_raw, int *cancelled, int *e
             tv.tv_usec = 80000;
             while (sl < 6 && select(1, &rfds, (fd_set *)0, (fd_set *)0, &tv) > 0) {
                 if (read(0, &seq[sl], 1) != 1) break;
+                last_seq = seq[sl];
                 sl++;
-                if (seq[sl - 1] >= 'A' && seq[sl - 1] <= 'Z' && sl >= 2) break;
-                if (seq[sl - 1] == '~') break;
+                if (last_seq >= 'A' && last_seq <= 'Z' && sl >= 2) break;
+                if (last_seq == '~') break;
                 FD_ZERO(&rfds);
                 FD_SET(0, &rfds);
                 tv.tv_sec = 0;
                 tv.tv_usec = 50000;
             }
             if (sl >= 2 && seq[0] == '[') {
-                char fin = (char)seq[sl - 1];
+                char fin = (char)last_seq;
                 if (fin == 'A') { /* up */
                     if (g_hist.count > 0 && hindex > 0) {
                         if (hindex == g_hist.count) {

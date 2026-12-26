@@ -165,7 +165,8 @@ static void lx_drop_empty_sources(Lexer *lx) {
             if (s->trailing_blank) lx->alias_next_ok = 1;
             for (int i = 0; i < lx->nalias_active; i++) {
                 if (lx->alias_active[i] == s->alias_name) {
-                    for (int k = i + 1; k < lx->nalias_active; k++) lx->alias_active[k - 1] = lx->alias_active[k];
+                    for (int k = i; k + 1 < lx->nalias_active; k++)
+                        lx->alias_active[k] = lx->alias_active[k + 1];
                     lx->nalias_active--;
                     break;
                 }
@@ -793,14 +794,16 @@ static void lx_next(Lexer *lx, Token *t) {
             for (Alias *a = lx->sh->aliases; a; a = a->next) {
                 if (strcmp(a->name, w.data) == 0) { al = a; break; }
             }
-            if (al && !lx_alias_is_active(lx, al->name)) {
-                char *val = csh_strdup(al->value);
-                lx_push_alias(lx, al->name, val);
-                lx->at_cmd_start = 1;
-                lx->alias_next_ok = 0;
-                free(val);
-                sb_free(&w);
-                continue;
+            if (al != (Alias *)0) {
+                if (!lx_alias_is_active(lx, al->name)) {
+                    char *val = csh_strdup(al->value);
+                    lx_push_alias(lx, al->name, val);
+                    lx->at_cmd_start = 1;
+                    lx->alias_next_ok = 0;
+                    free(val);
+                    sb_free(&w);
+                    continue;
+                }
             }
         }
         int keep_cmd = 0;

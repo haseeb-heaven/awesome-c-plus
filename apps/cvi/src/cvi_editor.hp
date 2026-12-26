@@ -3071,8 +3071,9 @@ static void normal_key(Editor *ed, int key) {
             pend_reset(ed);
             return;
         }
-        if (key >= 'a' && key <= 'z') {
-            Mark *mk = &b->marks[key - 'a'];
+        int mi = key - 'a';
+        if (mi >= 0 && mi < 26) {
+            Mark *mk = &b->marks[mi];
             if (mk->set) {
                 if (mk->y >= 0 && mk->y < b->nlines) {
                     ed->last_jump_y = w->cy;
@@ -3093,10 +3094,11 @@ static void normal_key(Editor *ed, int key) {
         return;
     }
     if (pn->state == PN_MARKSET) {
-        if (key >= 'a' && key <= 'z') {
-            b->marks[key - 'a'].y = w->cy;
-            b->marks[key - 'a'].x = w->cx;
-            b->marks[key - 'a'].set = 1;
+        int mi2 = key - 'a';
+        if (mi2 >= 0 && mi2 < 26) {
+            b->marks[mi2].y = w->cy;
+            b->marks[mi2].x = w->cx;
+            b->marks[mi2].set = 1;
         }
         pend_reset(ed);
         return;

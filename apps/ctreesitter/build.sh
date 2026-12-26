@@ -7,6 +7,8 @@ CPLUS="${CPLUS:-}"
 if [ -z "$CPLUS" ]; then
   if [ -x "$HOME/.capy/work/cplus-sdk-0.4.0/bin/c+" ]; then
     CPLUS="$HOME/.capy/work/cplus-sdk-0.4.0/bin/c+"
+  elif [ -x "$HOME/.capy/work/cplus-sdk/bin/c+" ]; then
+    CPLUS="$HOME/.capy/work/cplus-sdk/bin/c+"
   elif command -v c+ >/dev/null 2>&1; then
     CPLUS="c+"
   else
@@ -28,7 +30,7 @@ if command -v python3 >/dev/null 2>&1; then
 fi
 
 mkdir -p "$PROJECT_DIR/bin"
-"$CPLUS" "$PROJECT_DIR/src/ctreesitter.cp" "$MODE" --default --no-werror --sanitize=none \
+"$CPLUS" build "$PROJECT_DIR/src/ctreesitter.cp" "$MODE" --default --no-werror --sanitize=none \
   -I "$PROJECT_DIR/src" -o "$PROJECT_DIR/bin/ctreesitter"
 
 if [ "$MODE" = "--release" ]; then

@@ -307,6 +307,10 @@ static int sftp_read_chunk(struct CsSftp *s, const struct Buf *handle, uint64_t 
             buf_free(&resp);
             return tr_fail(s->tr, "malformed sftp DATA");
         }
+        if (d == NULL) {
+            buf_free(&resp);
+            return tr_fail(s->tr, "malformed sftp DATA");
+        }
         memcpy(buf, d, dl);
         buf_free(&resp);
         return (int)dl;

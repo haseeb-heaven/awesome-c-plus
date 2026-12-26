@@ -9,6 +9,8 @@ CPLUS="${CPLUS:-}"
 if [ -z "$CPLUS" ]; then
   if [ -x "$HOME/.capy/work/cplus-sdk-0.4.0/bin/c+" ]; then
     CPLUS="$HOME/.capy/work/cplus-sdk-0.4.0/bin/c+"
+  elif [ -x "$HOME/.capy/work/cplus-sdk/bin/c+" ]; then
+    CPLUS="$HOME/.capy/work/cplus-sdk/bin/c+"
   elif command -v c+ >/dev/null 2>&1; then
     CPLUS="c+"
   else
@@ -27,7 +29,7 @@ for arg in "$@"; do
 done
 
 mkdir -p bin
-"$CPLUS" src/csh_main.cp "$MODE" --default --no-werror --sanitize=none -I src -o bin/csh
+"$CPLUS" build src/csh_main.cp "$MODE" --default --no-werror --sanitize=none -I src -o bin/csh
 echo "built bin/csh"
 
 if [ "$MODE" = "--release" ]; then

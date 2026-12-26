@@ -70,6 +70,7 @@ class AstArena {
 };
 
 static AstArena *g_ast = nullptr;
+static AstArena g_ast_storage;
 
 static void *arena_alloc(size_t n) { return g_ast->alloc(n); }
 static void arena_reset(void) { g_ast->reset(); }
@@ -2710,10 +2711,10 @@ int main(int argc, char **argv) {
         else path = a;
     }
 
-    AstArena ast = AstArena(AST_ARENA_BYTES);
+    g_ast_storage = AstArena(AST_ARENA_BYTES);
     AstArena src_mem = AstArena(SRC_ARENA_BYTES);
-    if (!ast.is_ready() || !src_mem.is_ready()) { fprintf(stderr, "cpython: cannot allocate the arena\n"); return 2; }
-    g_ast = &ast;
+    if (!g_ast_storage.is_ready() || !src_mem.is_ready()) { fprintf(stderr, "cpython: cannot allocate the arena\n"); return 2; }
+    g_ast = &g_ast_storage;
 
     char *src = nullptr;
     int len = 0;
@@ -2724,7 +2725,7 @@ int main(int argc, char **argv) {
         g_file = "<string>";
     } else if (path) {
         FILE *fp = fopen(path, "rb");
-        if (!fp) { fprintf(stderr, "cpython: cannot open '%s'\n", path); return 2; }
+        if (!fp) { fprintf(stderr, "cpython: cannot open '%s'\n", path != nullptr ? path : "?"); return 2; }
         src = read_all(&src_mem, fp, &len);
         fclose(fp);
         g_file = path;
