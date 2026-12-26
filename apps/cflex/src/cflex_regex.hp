@@ -1,0 +1,549 @@
+/* cflex regex front-end: parses flex pattern syntax into a small AST.
+ *
+ * Supported syntax: literals, "quoted" strings, escapes (\\n \\t \\r \\f \\v
+ * \\a \\b \\xHH \\ooo and punctuation), character classes with ranges,
+ * negation and POSIX [:name:] classes, `.` (any byte except newline),
+ * alternation |, grouping (), and the postfix operators * + ? {m} {m,} {m,n}.
+ * Lookahead `/`, `(?i:...)`, back-references and anchors are not part of the
+ * regex AST: `^` and `$` are handled as rule-level anchors by the spec parser. */
+#ifndef CPLUS_CLI_CFLEX_REGEX_HP
+#define CPLUS_CLI_CFLEX_REGEX_HP
+
+#include "cflex_core.hp"
+
+enum CfNodeKind {
+    CF_N_CAT = 1,
+    CF_N_ALT,
+    CF_N_STAR,
+    CF_N_PLUS,
+    CF_N_OPT,
+    CF_N_SET,
+    CF_N_EMPTY,
+    CF_N_REP
+};
+
+#define CF_MAX_REPEAT 200
+
+typedef struct CfNode {
+    int kind;
+    int set;
+    int a;
+    int b;
+    int min;
+    int max;
+} CfNode;
+
+typedef struct CfRx {
+    CfNode *nodes;
+    int nn;
+    int ncap;
+    CfBits *sets;
+    int nsets;
+    int scap;
+    const char *src;
+    size_t pos;
+    size_t len;
+    char err[256];
+    int failed;
+} CfRx;
+
+static CfRx *cf_rx_new(void) {
+    CfRx *rx = (CfRx *)cf_xmalloc(sizeof(CfRx));
+    memset(rx, 0, sizeof(CfRx));
+    return rx;
+}
+
+static void cf_rx_free(CfRx *rx) {
+    if (rx == nullptr)
+        return;
+    free(rx->nodes);
+    free(rx->sets);
+    free(rx);
+}
+
+static void cf_rx_fail(CfRx *rx, const char *msg) {
+    if (rx->failed)
+        return;
+    rx->failed = 1;
+    snprintf(rx->err, sizeof(rx->err), "%s at offset %d", msg, (int)rx->pos);
+}
+
+static int cf_rx_add_set(CfRx *rx, const CfBits *b) {
+    if (rx->nsets == rx->scap) {
+        int nc = rx->scap == 0 ? 16 : rx->scap * 2;
+        CfBits *ns = (CfBits *)cf_xrealloc(rx->sets, (size_t)nc * sizeof(CfBits));
+        rx->sets = ns;
+        rx->scap = nc;
+    }
+    rx->sets[rx->nsets] = *b;
+    return rx->nsets++;
+}
+
+static int cf_rx_node(CfRx *rx, int kind, int a, int b, int set, int min, int max) {
+    if (rx->nn == rx->ncap) {
+        int nc = rx->ncap == 0 ? 32 : rx->ncap * 2;
+        CfNode *nv = (CfNode *)cf_xrealloc(rx->nodes, (size_t)nc * sizeof(CfNode));
+        rx->nodes = nv;
+        rx->ncap = nc;
+    }
+    int id = rx->nn++;
+    rx->nodes[id].kind = kind;
+    rx->nodes[id].a = a;
+    rx->nodes[id].b = b;
+    rx->nodes[id].set = set;
+    rx->nodes[id].min = min;
+    rx->nodes[id].max = max;
+    return id;
+}
+
+static int cf_rx_single_set(CfRx *rx, int c) {
+    CfBits b;
+    cf_bits_zero(&b);
+    cf_bits_set(&b, c);
+    int sid = cf_rx_add_set(rx, &b);
+    return cf_rx_node(rx, CF_N_SET, 0, 0, sid, 0, 0);
+}
+
+static int cf_rx_hexval(int c) {
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if (c >= 'a' && c <= 'f')
+        return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F')
+        return c - 'A' + 10;
+    return -1;
+}
+
+/* Reads one escape sequence after the backslash; returns the byte value or
+ * -1 on a malformed escape. */
+static int cf_rx_escape(CfRx *rx) {
+    if (rx->pos >= rx->len) {
+        cf_rx_fail(rx, "trailing backslash");
+        return -1;
+    }
+    char c = rx->src[rx->pos++];
+    switch (c) {
+        case 'n': return '\n';
+        case 't': return '\t';
+        case 'r': return '\r';
+        case 'f': return '\f';
+        case 'v': return '\v';
+        case 'a': return '\a';
+        case 'b': return '\b';
+        case 'x': {
+            int v = 0;
+            int digits = 0;
+            while (rx->pos < rx->len && digits < 2) {
+                int h = cf_rx_hexval((unsigned char)rx->src[rx->pos]);
+                if (h < 0)
+                    break;
+                v = v * 16 + h;
+                rx->pos++;
+                digits++;
+            }
+            if (digits == 0) {
+                cf_rx_fail(rx, "\\x needs at least one hex digit");
+                return -1;
+            }
+            return v;
+        }
+        default:
+            break;
+    }
+    if (c >= '0' && c <= '7') {
+        int v = c - '0';
+        int digits = 1;
+        while (rx->pos < rx->len && digits < 3) {
+            char d = rx->src[rx->pos];
+            if (d < '0' || d > '7')
+                break;
+            v = v * 8 + (d - '0');
+            rx->pos++;
+            digits++;
+        }
+        return v & 255;
+    }
+    return (unsigned char)c;
+}
+
+static void cf_rx_posix_class(CfRx *rx, const char *name, CfBits *b) {
+    if (strcmp(name, "alpha") == 0) {
+        cf_bits_set_range(b, 'A', 'Z');
+        cf_bits_set_range(b, 'a', 'z');
+    } else if (strcmp(name, "digit") == 0) {
+        cf_bits_set_range(b, '0', '9');
+    } else if (strcmp(name, "alnum") == 0) {
+        cf_bits_set_range(b, 'A', 'Z');
+        cf_bits_set_range(b, 'a', 'z');
+        cf_bits_set_range(b, '0', '9');
+    } else if (strcmp(name, "space") == 0) {
+        cf_bits_set(b, ' ');
+        cf_bits_set(b, '\t');
+        cf_bits_set(b, '\n');
+        cf_bits_set(b, '\r');
+        cf_bits_set(b, '\f');
+        cf_bits_set(b, '\v');
+    } else if (strcmp(name, "blank") == 0) {
+        cf_bits_set(b, ' ');
+        cf_bits_set(b, '\t');
+    } else if (strcmp(name, "upper") == 0) {
+        cf_bits_set_range(b, 'A', 'Z');
+    } else if (strcmp(name, "lower") == 0) {
+        cf_bits_set_range(b, 'a', 'z');
+    } else if (strcmp(name, "xdigit") == 0) {
+        cf_bits_set_range(b, '0', '9');
+        cf_bits_set_range(b, 'A', 'F');
+        cf_bits_set_range(b, 'a', 'f');
+    } else if (strcmp(name, "punct") == 0) {
+        cf_bits_set_range(b, 0x21, 0x2f);
+        cf_bits_set_range(b, 0x3a, 0x40);
+        cf_bits_set_range(b, 0x5b, 0x60);
+        cf_bits_set_range(b, 0x7b, 0x7e);
+    } else if (strcmp(name, "print") == 0) {
+        cf_bits_set_range(b, 0x20, 0x7e);
+    } else if (strcmp(name, "graph") == 0) {
+        cf_bits_set_range(b, 0x21, 0x7e);
+    } else if (strcmp(name, "cntrl") == 0) {
+        cf_bits_set_range(b, 0x00, 0x1f);
+        cf_bits_set(b, 0x7f);
+    } else {
+        cf_rx_fail(rx, "unknown POSIX character class");
+    }
+}
+
+/* Parses one character (literal or escape) inside a character class. */
+static int cf_rx_class_char(CfRx *rx) {
+    if (rx->pos >= rx->len)
+        return -1;
+    char c = rx->src[rx->pos++];
+    if (c != '\\')
+        return (unsigned char)c;
+    return cf_rx_escape(rx);
+}
+
+static int cf_rx_class(CfRx *rx) {
+    CfBits b;
+    cf_bits_zero(&b);
+    int negate = 0;
+    if (rx->pos < rx->len && rx->src[rx->pos] == '^') {
+        negate = 1;
+        rx->pos++;
+    }
+    int first = 1;
+    int closed = 0;
+    while (rx->pos < rx->len) {
+        char c = rx->src[rx->pos];
+        if (c == ']' && !first) {
+            rx->pos++;
+            closed = 1;
+            break;
+        }
+        first = 0;
+        if (c == '[' && rx->pos + 1u < rx->len && rx->src[rx->pos + 1u] == ':') {
+            size_t start = rx->pos + 2u;
+            size_t end = start;
+            while (end + 1u < rx->len && !(rx->src[end] == ':' && rx->src[end + 1u] == ']'))
+                end++;
+            if (end + 1u >= rx->len) {
+                cf_rx_fail(rx, "unterminated POSIX class");
+                return -1;
+            }
+            char *name = cf_xstrndup(rx->src + start, end - start);
+            cf_rx_posix_class(rx, name, &b);
+            free(name);
+            rx->pos = end + 2u;
+            if (rx->failed)
+                return -1;
+            continue;
+        }
+        int c1 = cf_rx_class_char(rx);
+        if (c1 < 0) {
+            cf_rx_fail(rx, "unterminated character class");
+            return -1;
+        }
+        if (rx->pos + 1u < rx->len && rx->src[rx->pos] == '-' && rx->src[rx->pos + 1u] != ']') {
+            rx->pos++;
+            int c2 = cf_rx_class_char(rx);
+            if (c2 < 0) {
+                cf_rx_fail(rx, "unterminated character class");
+                return -1;
+            }
+            if (c1 > c2) {
+                cf_rx_fail(rx, "invalid character range");
+                return -1;
+            }
+            cf_bits_set_range(&b, c1, c2);
+        } else {
+            cf_bits_set(&b, c1);
+        }
+    }
+    if (!closed) {
+        cf_rx_fail(rx, "unterminated character class");
+        return -1;
+    }
+    if (negate) {
+        CfBits nb;
+        cf_bits_not(&nb, &b);
+        b = nb;
+    }
+    if (cf_bits_count(&b) == 0) {
+        cf_rx_fail(rx, "character class matches nothing");
+        return -1;
+    }
+    int sid = cf_rx_add_set(rx, &b);
+    return cf_rx_node(rx, CF_N_SET, 0, 0, sid, 0, 0);
+}
+
+static int cf_rx_alt(CfRx *rx);
+
+static int cf_rx_atom(CfRx *rx) {
+    if (rx->pos >= rx->len) {
+        cf_rx_fail(rx, "unexpected end of pattern");
+        return -1;
+    }
+    char c = rx->src[rx->pos];
+    if (c == '(') {
+        rx->pos++;
+        int inner = cf_rx_alt(rx);
+        if (inner < 0)
+            return -1;
+        if (rx->pos >= rx->len || rx->src[rx->pos] != ')') {
+            cf_rx_fail(rx, "missing ')'");
+            return -1;
+        }
+        rx->pos++;
+        return inner;
+    }
+    if (c == '[') {
+        rx->pos++;
+        return cf_rx_class(rx);
+    }
+    if (c == '.') {
+        CfBits b;
+        cf_bits_fill(&b);
+        cf_bits_clear(&b, '\n');
+        rx->pos++;
+        int sid = cf_rx_add_set(rx, &b);
+        return cf_rx_node(rx, CF_N_SET, 0, 0, sid, 0, 0);
+    }
+    if (c == '"') {
+        rx->pos++;
+        int acc = -1;
+        int any = 0;
+        while (rx->pos < rx->len && rx->src[rx->pos] != '"') {
+            int ch;
+            if (rx->src[rx->pos] == '\\') {
+                rx->pos++;
+                ch = cf_rx_escape(rx);
+                if (ch < 0)
+                    return -1;
+            } else {
+                ch = (unsigned char)rx->src[rx->pos++];
+            }
+            int one = cf_rx_single_set(rx, ch);
+            acc = acc < 0 ? one : cf_rx_node(rx, CF_N_CAT, acc, one, 0, 0, 0);
+            any = 1;
+        }
+        if (rx->pos >= rx->len) {
+            cf_rx_fail(rx, "unterminated quoted string");
+            return -1;
+        }
+        rx->pos++;
+        if (!any)
+            return cf_rx_node(rx, CF_N_EMPTY, 0, 0, 0, 0, 0);
+        return acc;
+    }
+    if (c == '\\') {
+        rx->pos++;
+        int ch = cf_rx_escape(rx);
+        if (ch < 0)
+            return -1;
+        return cf_rx_single_set(rx, ch);
+    }
+    if (c == ')' || c == '|') {
+        cf_rx_fail(rx, "empty expression");
+        return -1;
+    }
+    if (c == '*' || c == '+' || c == '?') {
+        cf_rx_fail(rx, "repetition operator with nothing to repeat");
+        return -1;
+    }
+    if (c == '{' && rx->pos + 1u < rx->len && rx->src[rx->pos + 1u] >= '0' &&
+        rx->src[rx->pos + 1u] <= '9') {
+        cf_rx_fail(rx, "repetition operator with nothing to repeat");
+        return -1;
+    }
+    if (c == ']' || c == '}') {
+        cf_rx_fail(rx, "unbalanced bracket in pattern");
+        return -1;
+    }
+    rx->pos++;
+    return cf_rx_single_set(rx, (unsigned char)c);
+}
+
+static int cf_rx_int(CfRx *rx, int *out) {
+    int v = 0;
+    int digits = 0;
+    while (rx->pos < rx->len && rx->src[rx->pos] >= '0' && rx->src[rx->pos] <= '9') {
+        v = v * 10 + (rx->src[rx->pos] - '0');
+        if (v > CF_MAX_REPEAT) {
+            cf_rx_fail(rx, "repetition count too large");
+            return -1;
+        }
+        rx->pos++;
+        digits++;
+    }
+    if (digits == 0) {
+        cf_rx_fail(rx, "expected a number in repetition");
+        return -1;
+    }
+    *out = v;
+    return 0;
+}
+
+static int cf_rx_rep(CfRx *rx) {
+    int atom = cf_rx_atom(rx);
+    if (atom < 0)
+        return -1;
+    for (;;) {
+        if (rx->pos >= rx->len)
+            break;
+        char c = rx->src[rx->pos];
+        if (c == '*') {
+            rx->pos++;
+            atom = cf_rx_node(rx, CF_N_STAR, atom, 0, 0, 0, 0);
+        } else if (c == '+') {
+            rx->pos++;
+            atom = cf_rx_node(rx, CF_N_PLUS, atom, 0, 0, 0, 0);
+        } else if (c == '?') {
+            rx->pos++;
+            atom = cf_rx_node(rx, CF_N_OPT, atom, 0, 0, 0, 0);
+        } else if (c == '{' && rx->pos + 1u < rx->len && rx->src[rx->pos + 1u] >= '0' &&
+                   rx->src[rx->pos + 1u] <= '9') {
+            rx->pos++;
+            int m = 0;
+            int n = 0;
+            if (cf_rx_int(rx, &m) < 0)
+                return -1;
+            int unbounded = 0;
+            if (rx->pos < rx->len && rx->src[rx->pos] == ',') {
+                rx->pos++;
+                if (rx->pos < rx->len && rx->src[rx->pos] == '}') {
+                    unbounded = 1;
+                } else if (cf_rx_int(rx, &n) < 0) {
+                    return -1;
+                }
+            } else {
+                n = m;
+            }
+            if (rx->pos >= rx->len || rx->src[rx->pos] != '}') {
+                cf_rx_fail(rx, "missing '}' in repetition");
+                return -1;
+            }
+            rx->pos++;
+            if (unbounded) {
+                if (m == 0) {
+                    rx->pos -= 0u;
+                    atom = cf_rx_node(rx, CF_N_STAR, atom, 0, 0, 0, 0);
+                } else {
+                    atom = cf_rx_node(rx, CF_N_REP, atom, 0, 0, m, -1);
+                }
+            } else {
+                if (m > n) {
+                    cf_rx_fail(rx, "repetition bounds out of order (min > max)");
+                    return -1;
+                }
+                if (m == 0 && n == 0) {
+                    cf_rx_fail(rx, "repetition {0,0} matches only the empty string");
+                    return -1;
+                }
+                if (m == 0 && n == 1) {
+                    atom = cf_rx_node(rx, CF_N_OPT, atom, 0, 0, 0, 0);
+                } else if (m == 1 && n == 1) {
+                    /* leave atom as-is */
+                } else if (m == 0) {
+                    atom = cf_rx_node(rx, CF_N_REP, atom, 0, 0, 0, n);
+                } else {
+                    atom = cf_rx_node(rx, CF_N_REP, atom, 0, 0, m, n);
+                }
+            }
+        } else {
+            break;
+        }
+    }
+    return atom;
+}
+
+static int cf_rx_cat(CfRx *rx) {
+    int acc = -1;
+    for (;;) {
+        if (rx->pos >= rx->len)
+            break;
+        char c = rx->src[rx->pos];
+        if (c == '|' || c == ')')
+            break;
+        int one = cf_rx_rep(rx);
+        if (one < 0)
+            return -1;
+        acc = acc < 0 ? one : cf_rx_node(rx, CF_N_CAT, acc, one, 0, 0, 0);
+    }
+    if (acc < 0) {
+        cf_rx_fail(rx, "empty expression");
+        return -1;
+    }
+    return acc;
+}
+
+static int cf_rx_alt(CfRx *rx) {
+    int left = cf_rx_cat(rx);
+    if (left < 0)
+        return -1;
+    while (rx->pos < rx->len && rx->src[rx->pos] == '|') {
+        rx->pos++;
+        int right = cf_rx_cat(rx);
+        if (right < 0)
+            return -1;
+        left = cf_rx_node(rx, CF_N_ALT, left, right, 0, 0, 0);
+    }
+    return left;
+}
+
+/* Parses a whole pattern. Returns the root node index, or -1 with rx->err set. */
+static int cf_rx_parse(CfRx *rx, const char *pattern) {
+    rx->nn = 0;
+    rx->nsets = 0;
+    rx->src = pattern;
+    rx->len = strlen(pattern);
+    rx->pos = 0u;
+    rx->failed = 0;
+    rx->err[0] = '\0';
+    if (rx->len == 0u) {
+        cf_rx_fail(rx, "empty pattern");
+        return -1;
+    }
+    int root = cf_rx_alt(rx);
+    if (root < 0)
+        return -1;
+    if (rx->pos < rx->len) {
+        cf_rx_fail(rx, "unexpected ')' or trailing characters");
+        return -1;
+    }
+    return root;
+}
+
+static int cf_rx_nullable(const CfRx *rx, int idx) {
+    const CfNode *n = &rx->nodes[idx];
+    switch (n->kind) {
+        case CF_N_SET: return 0;
+        case CF_N_EMPTY: return 1;
+        case CF_N_CAT: return cf_rx_nullable(rx, n->a) && cf_rx_nullable(rx, n->b);
+        case CF_N_ALT: return cf_rx_nullable(rx, n->a) || cf_rx_nullable(rx, n->b);
+        case CF_N_STAR: return 1;
+        case CF_N_OPT: return 1;
+        case CF_N_PLUS: return cf_rx_nullable(rx, n->a);
+        case CF_N_REP: return n->min == 0 ? 1 : cf_rx_nullable(rx, n->a);
+        default: return 0;
+    }
+}
+
+#endif

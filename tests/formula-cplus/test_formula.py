@@ -132,6 +132,36 @@ class FormulaBloodTests(unittest.TestCase):
                 data2 = fh.read()
             self.assertTrue(data2.startswith(b"P6\n960 540\n255\n"))
 
+    def test_garage_showroom_and_title(self):
+        """Garage: a 3D showroom behind the original menu layout; each circuit draws its own card."""
+        hashes = set()
+        for cid in range(5):
+            g = jline(run(["--frames", "2", "--screen", "garage", "--circuit", str(cid)]))
+            self.assertEqual(g["screen"], "garage")
+            self.assertEqual(g["circuit"], TRACKS[cid][0])
+            self.assertGreater(g["colors"], 150, "showroom + menu must be a rich frame")
+            hashes.add(g["hash"])
+        self.assertEqual(len(hashes), 5, "every circuit card renders differently")
+        t = jline(run(["--frames", "2", "--screen", "title", "--circuit", "0"]))
+        self.assertEqual(t["screen"], "title")
+        self.assertGreater(t["colors"], 80)
+        self.assertNotIn(t["hash"], hashes)
+
+    def test_wasm_build_is_present(self):
+        """The browser build ships the same game: web/wasm/formula.wasm and the page bundle."""
+        wasm = os.path.join(ROOT, "web", "wasm", "formula.wasm")
+        self.assertTrue(os.path.exists(wasm))
+        self.assertGreater(os.path.getsize(wasm), 200000)
+        with open(os.path.join(ROOT, "web", "wasm", "bundle.js")) as fh:
+            bundle = fh.read()
+        self.assertIn('"formula"', bundle)
+        with open(os.path.join(PROJ, "src", "showroom.hp")) as fh:
+            show = fh.read()
+        self.assertIn("showroom_build", show)
+        with open(os.path.join(PROJ, "wasm", "formula_wasm.cp")) as fh:
+            wrap = fh.read()
+        self.assertIn("start_req", wrap)
+
     def test_bench(self):
         d = jline(run(["--bench", "60", "--circuit", "2"]))
         self.assertEqual(d["mode"], "bench")

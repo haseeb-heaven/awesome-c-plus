@@ -1,0 +1,14 @@
+{
+  "name": "clsp",
+  "version": "1.0.0",
+  "protocol": "3.17",
+  "capabilities": {
+    "completion": true,
+    "hover": true,
+    "definition": true,
+    "references": true,
+    "documentSymbol": true,
+    "workspaceSymbol": true
+  },
+  "languages": ["json", "cplus"]
+}

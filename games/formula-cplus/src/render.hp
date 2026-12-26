@@ -241,7 +241,7 @@ static void raster_tri(uint32_t *px, SV a, SV b, SV c, uint32_t col) {
         for (int x = minx; x <= maxx; x++) {
             if (alpha >= 0.0f && beta >= 0.0f && alpha + beta <= 1.0f) {
                 g_stat_px++;
-                float z = za + alpha * dz1 + beta * dz2;
+                float z = za + beta * dz1 + (1.0f - alpha - beta) * dz2;
                 if (z > zr[x]) {
                     zr[x] = z;
                     row[x] = col;

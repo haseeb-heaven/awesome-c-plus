@@ -1,0 +1,490 @@
+/* cbison LALR(1) engine: FIRST/nullable computation, LR(0) automaton with
+ * closures, lookahead propagation (LALR by fixed-point merging), the action
+ * and goto tables with precedence/associativity conflict resolution. */
+#ifndef CPLUS_CLI_CBISON_LALR_HP
+#define CPLUS_CLI_CBISON_LALR_HP
+
+#include "cbison_grammar.hp"
+
+#define CB_ACCEPT 2147483647
+
+typedef struct CbItem {
+    int rule;
+    int dot;
+} CbItem;
+
+typedef struct CbState {
+    CbItem *items;
+    int nitems;
+    int icap;
+    int *kern;
+    int nkern;
+    int kcap;
+    CbBitVec *la; /* one bitset over terminals per item */
+} CbState;
+
+typedef struct CbTables {
+    CbGrammar *g;
+    CbState *states;
+    int nstates;
+    int scap;
+    int *trans; /* nstates * nsyms, -1 none */
+    int *action; /* nstates * nterms: 0 error, >0 shift (state+1), <0 reduce rule, CB_ACCEPT */
+    int *goto_tbl; /* nstates * nnts, -1 none */
+    CbBitVec *first; /* FIRST sets per nonterminal */
+    int *nullable; /* per nonterminal */
+    int twords;
+    CbConflict *conflicts;
+    int nconf;
+    int ccap;
+    int unresolved_sr;
+    int unresolved_rr;
+    int resolved_sr;
+    int resolved_rr;
+} CbTables;
+
+static void cb_conflict_add(CbTables *t, int state, int term, int kind, int rule_a,
+                            int rule_b, int resolved, int resolution) {
+    if (t->nconf == t->ccap) {
+        t->ccap = t->ccap == 0 ? 16 : t->ccap * 2;
+        t->conflicts = (CbConflict *)cb_xrealloc(t->conflicts, (size_t)t->ccap * sizeof(CbConflict));
+    }
+    CbConflict *c = &t->conflicts[t->nconf++];
+    c->state = state;
+    c->term = term;
+    c->kind = kind;
+    c->rule_a = rule_a;
+    c->rule_b = rule_b;
+    c->resolved = resolved;
+    c->resolution = resolution;
+}
+
+static int cb_rule_prec(const CbGrammar *g, const CbRule *r) {
+    if (r->prec_sym >= 0)
+        return g->terms[r->prec_sym].prec;
+    for (int k = r->rlen - 1; k >= 0; k--)
+        if (r->rhs[k] < g->nterms)
+            return g->terms[r->rhs[k]].prec;
+    return 0;
+}
+
+/* FIRST sets and nullability over nonterminals. */
+static void cb_compute_first(CbTables *t) {
+    CbGrammar *g = t->g;
+    int nnt = g->nnts;
+    t->twords = (g->nterms + 63) / 64;
+    if (t->twords < 1)
+        t->twords = 1;
+    t->first = (CbBitVec *)cb_xmalloc((size_t)nnt * sizeof(CbBitVec));
+    for (int i = 0; i < nnt; i++)
+        cb_bv_init(&t->first[i], g->nterms);
+    t->nullable = (int *)cb_xmalloc((size_t)nnt * sizeof(int));
+    for (int i = 0; i < nnt; i++)
+        t->nullable[i] = 0;
+    int changed = 1;
+    while (changed) {
+        changed = 0;
+        for (int r = 0; r < g->nrules; r++) {
+            const CbRule *rule = &g->rules[r];
+            int A = rule->lhs;
+            int all_null = 1;
+            for (int k = 0; k < rule->rlen; k++) {
+                int sym = rule->rhs[k];
+                if (sym < g->nterms) {
+                    if (!cb_bv_test(&t->first[A], sym)) {
+                        cb_bv_set(&t->first[A], sym);
+                        changed = 1;
+                    }
+                    all_null = 0;
+                    break;
+                }
+                int B = sym - g->nterms;
+                if (cb_bv_or(&t->first[A], &t->first[B]))
+                    changed = 1;
+                if (!t->nullable[B]) {
+                    all_null = 0;
+                    break;
+                }
+            }
+            if (all_null && !t->nullable[A]) {
+                t->nullable[A] = 1;
+                changed = 1;
+            }
+            if (rule->rlen == 0 && !t->nullable[A]) {
+                t->nullable[A] = 1;
+                changed = 1;
+            }
+        }
+    }
+}
+
+/* FIRST(β) for the sequence rhs[from..rlen-1]; returns 1 when the whole
+ * sequence can derive the empty string. */
+static int cb_first_of_seq(const CbTables *t, const CbRule *rule, int from, CbBitVec *out) {
+    const CbGrammar *g = t->g;
+    cb_bv_zero(out);
+    for (int k = from; k < rule->rlen; k++) {
+        int sym = rule->rhs[k];
+        if (sym < g->nterms) {
+            cb_bv_set(out, sym);
+            return 0;
+        }
+        int B = sym - g->nterms;
+        cb_bv_or(out, &t->first[B]);
+        if (!t->nullable[B])
+            return 0;
+    }
+    return 1;
+}
+
+static void cb_state_push_item(CbState *s, int rule, int dot, CbHashSet *seen) {
+    uint64_t key = ((uint64_t)(unsigned)rule << 32) | (uint64_t)(unsigned)dot;
+    if (!seen->insert(key))
+        return;
+    if (s->nitems == s->icap) {
+        s->icap = s->icap == 0 ? 16 : s->icap * 2;
+        s->items = (CbItem *)cb_xrealloc(s->items, (size_t)s->icap * sizeof(CbItem));
+    }
+    s->items[s->nitems].rule = rule;
+    s->items[s->nitems].dot = dot;
+    s->nitems++;
+}
+
+/* Builds the LR(0) closure of a kernel into st; kernel items are first. */
+static void cb_state_closure(const CbGrammar *g, CbState *st, const CbItem *kern,
+                             int nkern) {
+    CbHashSet seen = CbHashSet();
+    st->nitems = 0;
+    st->nkern = 0;
+    for (int i = 0; i < nkern; i++) {
+        int at = st->nitems;
+        cb_state_push_item(st, kern[i].rule, kern[i].dot, &seen);
+        if (st->nitems != at) {
+            if (st->nkern == st->kcap) {
+                st->kcap = st->kcap == 0 ? 8 : st->kcap * 2;
+                st->kern = (int *)cb_xrealloc(st->kern, (size_t)st->kcap * sizeof(int));
+            }
+            st->kern[st->nkern++] = at;
+        }
+    }
+    int scan = 0;
+    while (scan < st->nitems) {
+        int rule = st->items[scan].rule;
+        int dot = st->items[scan].dot;
+        scan++;
+        if (dot >= g->rules[rule].rlen)
+            continue;
+        int sym = g->rules[rule].rhs[dot];
+        if (sym < g->nterms)
+            continue;
+        int B = sym - g->nterms;
+        for (int r = 0; r < g->nrules; r++) {
+            if (g->rules[r].lhs != B)
+                continue;
+            cb_state_push_item(st, r, 0, &seen);
+        }
+    }
+    seen.drop();
+}
+
+static int cb_same_kernel(const CbState *a, const CbItem *kern, int nkern) {
+    if (a->nkern != nkern)
+        return 0;
+    for (int i = 0; i < nkern; i++) {
+        const CbItem *it = &a->items[a->kern[i]];
+        if (it->rule != kern[i].rule || it->dot != kern[i].dot)
+            return 0;
+    }
+    return 1;
+}
+
+/* Finds (or creates) the state whose kernel equals kern[0..nkern). */
+static int cb_state_intern(CbTables *t, const CbItem *kern, int nkern) {
+    CbGrammar *g = t->g;
+    uint64_t *keys = (uint64_t *)cb_xmalloc((size_t)(nkern > 0 ? nkern : 1) * sizeof(uint64_t));
+    for (int i = 0; i < nkern; i++)
+        keys[i] = ((uint64_t)(unsigned)kern[i].rule << 32) | (uint64_t)(unsigned)kern[i].dot;
+    uint64_t h = cb_hash_bytes(keys, (size_t)nkern * sizeof(uint64_t));
+    free(keys);
+    /* linear bucket only by hash: states are few thousand at most; compare kernels */
+    (void)h;
+    for (int s = 0; s < t->nstates; s++) {
+        if (cb_same_kernel(&t->states[s], kern, nkern))
+            return s;
+    }
+    if (t->nstates == t->scap) {
+        t->scap = t->scap == 0 ? 32 : t->scap * 2;
+        t->states = (CbState *)cb_xrealloc(t->states, (size_t)t->scap * sizeof(CbState));
+    }
+    int id = t->nstates++;
+    memset(&t->states[id], 0, sizeof(CbState));
+    cb_state_closure(g, &t->states[id], kern, nkern);
+    return id;
+}
+
+static int cb_item_cmp(const void *a, const void *b) {
+    const CbItem *x = (const CbItem *)a;
+    const CbItem *y = (const CbItem *)b;
+    if (x->rule != y->rule)
+        return x->rule < y->rule ? -1 : 1;
+    if (x->dot != y->dot)
+        return x->dot < y->dot ? -1 : 1;
+    return 0;
+}
+
+/* Builds the LR(0) automaton, then LALR lookaheads, then the parse tables. */
+static void cb_build_tables(CbTables *t) {
+    CbGrammar *g = t->g;
+    int T = g->nterms;
+    int N = g->nnts;
+    int S = g->nsyms;
+
+    cb_compute_first(t);
+
+    /* ---- LR(0) states ---- */
+    CbItem *kern = (CbItem *)cb_xmalloc(4096u * sizeof(CbItem));
+    int kern_cap = 4096;
+    kern[0].rule = 0;
+    kern[0].dot = 0;
+    cb_state_intern(t, kern, 1);
+
+    t->trans = (int *)cb_xmalloc((size_t)16 * (size_t)S * sizeof(int));
+    int trans_cap = 16;
+    for (int i = 0; i < trans_cap * S; i++)
+        t->trans[i] = -1;
+
+    for (int sid = 0; sid < t->nstates; sid++) {
+        if (t->nstates > trans_cap) {
+            int ncap = trans_cap;
+            while (ncap < t->nstates)
+                ncap *= 2;
+            t->trans = (int *)cb_xrealloc(t->trans, (size_t)ncap * (size_t)S * sizeof(int));
+            for (int i = trans_cap * S; i < ncap * S; i++)
+                t->trans[i] = -1;
+            trans_cap = ncap;
+        }
+        CbState *st = &t->states[sid];
+        for (int sym = 0; sym < S; sym++) {
+            int nk = 0;
+            for (int i = 0; i < st->nitems; i++) {
+                int rule = st->items[i].rule;
+                int dot = st->items[i].dot;
+                if (dot >= g->rules[rule].rlen)
+                    continue;
+                if (g->rules[rule].rhs[dot] != sym)
+                    continue;
+                if (nk == kern_cap) {
+                    kern_cap *= 2;
+                    kern = (CbItem *)cb_xrealloc(kern, (size_t)kern_cap * sizeof(CbItem));
+                }
+                kern[nk].rule = rule;
+                kern[nk].dot = dot + 1;
+                nk++;
+            }
+            if (nk == 0)
+                continue;
+            qsort(kern, (size_t)nk, sizeof(CbItem), cb_item_cmp);
+            /* dedupe */
+            int uniq = 0;
+            for (int i = 0; i < nk; i++) {
+                if (uniq > 0 && kern[uniq - 1].rule == kern[i].rule && kern[uniq - 1].dot == kern[i].dot)
+                    continue;
+                kern[uniq++] = kern[i];
+            }
+            int nid = cb_state_intern(t, kern, uniq);
+            if (nid >= trans_cap) {
+                int ncap = trans_cap;
+                while (ncap <= nid)
+                    ncap *= 2;
+                t->trans = (int *)cb_xrealloc(t->trans, (size_t)ncap * (size_t)S * sizeof(int));
+                for (int i = trans_cap * S; i < ncap * S; i++)
+                    t->trans[i] = -1;
+                trans_cap = ncap;
+            }
+            t->trans[sid * S + sym] = nid;
+            st = &t->states[sid]; /* state array may have moved */
+        }
+    }
+    free(kern);
+
+    int ns = t->nstates;
+
+    /* ---- lookahead bitsets per item ---- */
+    for (int s = 0; s < ns; s++) {
+        t->states[s].la = (CbBitVec *)cb_xmalloc((size_t)(t->states[s].nitems > 0 ? t->states[s].nitems : 1) * sizeof(CbBitVec));
+        for (int i = 0; i < t->states[s].nitems; i++)
+            cb_bv_init(&t->states[s].la[i], T);
+    }
+    cb_bv_set(&t->states[0].la[0], 0); /* $end follows the start symbol */
+
+    /* ---- LALR lookahead propagation ---- */
+    CbBitVec f;
+    cb_bv_init(&f, T);
+    int changed = 1;
+    while (changed) {
+        changed = 0;
+        for (int s = 0; s < ns; s++) {
+            CbState *st = &t->states[s];
+            for (int i = 0; i < st->nitems; i++) {
+                int rule = st->items[i].rule;
+                int dot = st->items[i].dot;
+                const CbRule *r = &g->rules[rule];
+                if (dot >= r->rlen)
+                    continue;
+                int sym = r->rhs[dot];
+                int target = t->trans[s * S + sym];
+                if (target < 0)
+                    continue;
+                CbBitVec *la = &st->la[i];
+                CbState *ts = &t->states[target];
+                if (sym >= T) {
+                    int B = sym - T;
+                    int fnull = cb_first_of_seq(t, r, dot + 1, &f);
+                    for (int j = 0; j < st->nitems; j++) {
+                        if (st->items[j].dot != 0)
+                            continue;
+                        if (g->rules[st->items[j].rule].lhs != B)
+                            continue;
+                        if (cb_bv_or(&st->la[j], &f))
+                            changed = 1;
+                        if (fnull && cb_bv_or(&st->la[j], la))
+                            changed = 1;
+                    }
+                }
+                /* propagate the item's own lookaheads to the goto state's kernel item */
+                for (int j = 0; j < ts->nkern; j++) {
+                    int at = ts->kern[j];
+                    if (ts->items[at].rule == rule && ts->items[at].dot == dot + 1) {
+                        if (cb_bv_or(&ts->la[at], la))
+                            changed = 1;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    cb_bv_free(&f);
+
+    /* ---- tables with conflict resolution ---- */
+    t->action = (int *)cb_xmalloc((size_t)ns * (size_t)T * sizeof(int));
+    for (int i = 0; i < ns * T; i++)
+        t->action[i] = 0;
+    t->goto_tbl = (int *)cb_xmalloc((size_t)ns * (size_t)N * sizeof(int));
+    for (int i = 0; i < ns * N; i++)
+        t->goto_tbl[i] = -1;
+
+    int *reds = (int *)cb_xmalloc((size_t)(g->nrules + 1) * sizeof(int));
+    for (int s = 0; s < ns; s++) {
+        CbState *st = &t->states[s];
+        for (int n = 0; n < N; n++)
+            t->goto_tbl[s * N + n] = t->trans[s * S + (T + n)];
+        for (int term = 0; term < T; term++) {
+            int shift = -1;
+            for (int i = 0; i < st->nitems; i++) {
+                int rule = st->items[i].rule;
+                int dot = st->items[i].dot;
+                if (dot < g->rules[rule].rlen && g->rules[rule].rhs[dot] == term) {
+                    shift = t->trans[s * S + term];
+                    break;
+                }
+            }
+            int nreds = 0;
+            int accept = 0;
+            for (int i = 0; i < st->nitems; i++) {
+                int rule = st->items[i].rule;
+                int dot = st->items[i].dot;
+                if (dot != g->rules[rule].rlen)
+                    continue;
+                if (!cb_bv_test(&st->la[i], term))
+                    continue;
+                if (rule == 0) {
+                    accept = 1;
+                    continue;
+                }
+                reds[nreds++] = rule;
+            }
+            /* sort reduces ascending so the lowest rule wins */
+            for (int i = 1; i < nreds; i++) {
+                int v = reds[i];
+                int j = i - 1;
+                while (j >= 0 && reds[j] > v) {
+                    reds[j + 1] = reds[j];
+                    j--;
+                }
+                reds[j + 1] = v;
+            }
+            if (accept) {
+                t->action[s * T + term] = CB_ACCEPT;
+                continue;
+            }
+            if (nreds == 0) {
+                t->action[s * T + term] = shift >= 0 ? shift + 1 : 0;
+                continue;
+            }
+            int chosen = reds[0];
+            for (int k = 1; k < nreds; k++) {
+                cb_conflict_add(t, s, term, 1, chosen, reds[k], 0, 2);
+                t->unresolved_rr++;
+            }
+            if (shift >= 0) {
+                int rp = cb_rule_prec(g, &g->rules[chosen]);
+                int tp = g->terms[term].prec;
+                if (rp > 0 && tp > 0) {
+                    int resolution = 1;
+                    int action;
+                    if (rp > tp) {
+                        action = -chosen;
+                        resolution = 2;
+                    } else if (rp < tp) {
+                        action = shift + 1;
+                        resolution = 1;
+                    } else {
+                        int assoc = g->terms[term].assoc;
+                        if (assoc == CB_ASSOC_LEFT) {
+                            action = -chosen;
+                            resolution = 2;
+                        } else if (assoc == CB_ASSOC_RIGHT) {
+                            action = shift + 1;
+                            resolution = 1;
+                        } else {
+                            action = 0;
+                            resolution = 3;
+                        }
+                    }
+                    cb_conflict_add(t, s, term, 0, chosen, -1, 1, resolution);
+                    t->resolved_sr++;
+                    t->action[s * T + term] = action;
+                } else {
+                    cb_conflict_add(t, s, term, 0, chosen, -1, 0, 1);
+                    t->unresolved_sr++;
+                    t->action[s * T + term] = shift + 1; /* default: shift */
+                }
+            } else {
+                t->action[s * T + term] = -chosen;
+            }
+        }
+    }
+    free(reds);
+}
+
+static void cb_tables_free(CbTables *t) {
+    for (int s = 0; s < t->nstates; s++) {
+        CbState *st = &t->states[s];
+        for (int i = 0; i < st->nitems; i++)
+            cb_bv_free(&st->la[i]);
+        free(st->la);
+        free(st->items);
+        free(st->kern);
+    }
+    free(t->states);
+    for (int i = 0; i < t->g->nnts; i++)
+        cb_bv_free(&t->first[i]);
+    free(t->first);
+    free(t->nullable);
+    free(t->trans);
+    free(t->action);
+    free(t->goto_tbl);
+    free(t->conflicts);
+}
+
+#endif

@@ -1,0 +1,22 @@
+/* Token codes for the cflex examples/tokens.l demo lexer. */
+#ifndef CFL_EXAMPLE_TOKENS_HP
+#define CFL_EXAMPLE_TOKENS_HP
+
+enum Tok {
+    TOK_IF = 258,
+    TOK_ELSE,
+    TOK_WHILE,
+    TOK_INT,
+    TOK_ID,
+    TOK_EQ,
+    TOK_PLUS,
+    TOK_MINUS,
+    TOK_STAR,
+    TOK_LPAREN,
+    TOK_RPAREN,
+    TOK_SEMI,
+    TOK_LBRACE,
+    TOK_RBRACE
+};
+
+#endif

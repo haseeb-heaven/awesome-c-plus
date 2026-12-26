@@ -1,0 +1,16 @@
+// cformat golden: basic spacing and indentation
+#include <stdio.h>
+
+int add(int a, int b) {
+    return a + b;
+}
+
+int main(void) {
+    int x = add(1, 2);
+    if (x > 2) {
+        printf("big %d\n", x);
+    } else {
+        printf("small\n");
+    }
+    return 0;
+}

@@ -1,0 +1,774 @@
+/* cflex automata: Thompson NFA construction from the regex AST, subset
+ * construction to a DFA, Moore partition-refinement minimization and the
+ * character-class compressed table used by the code emitter. */
+#ifndef CPLUS_CLI_CFLEX_NFA_HP
+#define CPLUS_CLI_CFLEX_NFA_HP
+
+#include "cflex_regex.hp"
+
+enum CfNStateKind {
+    CF_NS_SET = 0,
+    CF_NS_SPLIT = 1,
+    CF_NS_EPS = 2,
+    CF_NS_ACCEPT = 3
+};
+
+typedef struct CfNState {
+    int kind;
+    int set;
+    int out1;
+    int out2;
+    int rule;
+} CfNState;
+
+typedef struct CfNfa {
+    CfNState *st;
+    int n;
+    int cap;
+} CfNfa;
+
+typedef struct CfFrag {
+    int start;
+    int end;
+} CfFrag;
+
+static CfNfa *cf_nfa_new(void) {
+    CfNfa *nfa = (CfNfa *)cf_xmalloc(sizeof(CfNfa));
+    nfa->st = nullptr;
+    nfa->n = 0;
+    nfa->cap = 0;
+    return nfa;
+}
+
+static void cf_nfa_free(CfNfa *nfa) {
+    if (nfa == nullptr)
+        return;
+    free(nfa->st);
+    free(nfa);
+}
+
+static int cf_nfa_add(CfNfa *nfa, int kind) {
+    if (nfa->n == nfa->cap) {
+        int nc = nfa->cap == 0 ? 64 : nfa->cap * 2;
+        CfNState *ns = (CfNState *)cf_xrealloc(nfa->st, (size_t)nc * sizeof(CfNState));
+        nfa->st = ns;
+        nfa->cap = nc;
+    }
+    int id = nfa->n++;
+    nfa->st[id].kind = kind;
+    nfa->st[id].set = -1;
+    nfa->st[id].out1 = -1;
+    nfa->st[id].out2 = -1;
+    nfa->st[id].rule = -1;
+    return id;
+}
+
+static void cf_nfa_patch(CfNfa *nfa, int endstate, int target) {
+    nfa->st[endstate].out1 = target;
+}
+
+static CfFrag cf_nfa_build(CfNfa *nfa, const CfRx *rx, int idx, int rule) {
+    const CfNode *nd = &rx->nodes[idx];
+    if (nd->kind == CF_N_SET) {
+        int s = cf_nfa_add(nfa, CF_NS_SET);
+        int e = cf_nfa_add(nfa, CF_NS_EPS);
+        nfa->st[s].set = nd->set;
+        nfa->st[s].out1 = e;
+        CfFrag f;
+        f.start = s;
+        f.end = e;
+        return f;
+    }
+    if (nd->kind == CF_N_EMPTY) {
+        int s = cf_nfa_add(nfa, CF_NS_EPS);
+        CfFrag f;
+        f.start = s;
+        f.end = s;
+        return f;
+    }
+    if (nd->kind == CF_N_CAT) {
+        CfFrag a = cf_nfa_build(nfa, rx, nd->a, rule);
+        CfFrag b = cf_nfa_build(nfa, rx, nd->b, rule);
+        cf_nfa_patch(nfa, a.end, b.start);
+        CfFrag f;
+        f.start = a.start;
+        f.end = b.end;
+        return f;
+    }
+    if (nd->kind == CF_N_ALT) {
+        CfFrag a = cf_nfa_build(nfa, rx, nd->a, rule);
+        CfFrag b = cf_nfa_build(nfa, rx, nd->b, rule);
+        int s = cf_nfa_add(nfa, CF_NS_SPLIT);
+        int e = cf_nfa_add(nfa, CF_NS_EPS);
+        nfa->st[s].out1 = a.start;
+        nfa->st[s].out2 = b.start;
+        cf_nfa_patch(nfa, a.end, e);
+        cf_nfa_patch(nfa, b.end, e);
+        CfFrag f;
+        f.start = s;
+        f.end = e;
+        return f;
+    }
+    if (nd->kind == CF_N_STAR) {
+        CfFrag a = cf_nfa_build(nfa, rx, nd->a, rule);
+        int s = cf_nfa_add(nfa, CF_NS_SPLIT);
+        int e = cf_nfa_add(nfa, CF_NS_EPS);
+        nfa->st[s].out1 = a.start;
+        nfa->st[s].out2 = e;
+        cf_nfa_patch(nfa, a.end, s);
+        CfFrag f;
+        f.start = s;
+        f.end = e;
+        return f;
+    }
+    if (nd->kind == CF_N_PLUS) {
+        CfFrag a = cf_nfa_build(nfa, rx, nd->a, rule);
+        int s = cf_nfa_add(nfa, CF_NS_SPLIT);
+        int e = cf_nfa_add(nfa, CF_NS_EPS);
+        nfa->st[s].out1 = a.start;
+        nfa->st[s].out2 = e;
+        cf_nfa_patch(nfa, a.end, s);
+        CfFrag f;
+        f.start = a.start;
+        f.end = e;
+        return f;
+    }
+    if (nd->kind == CF_N_OPT) {
+        CfFrag a = cf_nfa_build(nfa, rx, nd->a, rule);
+        int s = cf_nfa_add(nfa, CF_NS_SPLIT);
+        int e = cf_nfa_add(nfa, CF_NS_EPS);
+        nfa->st[s].out1 = a.start;
+        nfa->st[s].out2 = e;
+        cf_nfa_patch(nfa, a.end, e);
+        CfFrag f;
+        f.start = s;
+        f.end = e;
+        return f;
+    }
+    /* CF_N_REP */
+    CfFrag frag;
+    frag.start = cf_nfa_add(nfa, CF_NS_EPS);
+    frag.end = frag.start;
+    for (int i = 0; i < nd->min; i++) {
+        CfFrag one = cf_nfa_build(nfa, rx, nd->a, rule);
+        cf_nfa_patch(nfa, frag.end, one.start);
+        frag.end = one.end;
+    }
+    if (nd->max < 0) {
+        CfFrag one = cf_nfa_build(nfa, rx, nd->a, rule);
+        int s = cf_nfa_add(nfa, CF_NS_SPLIT);
+        int e = cf_nfa_add(nfa, CF_NS_EPS);
+        nfa->st[s].out1 = one.start;
+        nfa->st[s].out2 = e;
+        cf_nfa_patch(nfa, one.end, s);
+        cf_nfa_patch(nfa, frag.end, s);
+        frag.end = e;
+    } else {
+        for (int i = nd->min; i < nd->max; i++) {
+            CfFrag one = cf_nfa_build(nfa, rx, nd->a, rule);
+            int s = cf_nfa_add(nfa, CF_NS_SPLIT);
+            int e = cf_nfa_add(nfa, CF_NS_EPS);
+            nfa->st[s].out1 = one.start;
+            nfa->st[s].out2 = e;
+            cf_nfa_patch(nfa, one.end, e);
+            cf_nfa_patch(nfa, frag.end, s);
+            frag.end = e;
+        }
+    }
+    return frag;
+}
+
+/* ------------------------------------------------------------------ */
+/* DFA                                                                 */
+/* ------------------------------------------------------------------ */
+
+/* Each DFA state carries an accept-list id. A list is the ascending set of
+ * rules accepted by the state; keeping all of them lets the scanner skip a
+ * rule whose ^ / $ anchor does not hold at the current position. */
+typedef struct CfDfa {
+    int *trans; /* nstates * 256, -1 when no transition */
+    int *accid; /* accept-list id per state, -1 none */
+    int nstates;
+    int cap;
+    int nsc;
+    int start[CF_MAX_SC];
+    int *pool; /* concatenated rule lists */
+    int npool;
+    int poolcap;
+    int *off;
+    int *len;
+    int nlists;
+    int lcap;
+} CfDfa;
+
+static CfDfa *cf_dfa_new(void) {
+    CfDfa *d = (CfDfa *)cf_xmalloc(sizeof(CfDfa));
+    d->trans = nullptr;
+    d->accid = nullptr;
+    d->nstates = 0;
+    d->cap = 0;
+    d->nsc = 0;
+    d->pool = nullptr;
+    d->npool = 0;
+    d->poolcap = 0;
+    d->off = nullptr;
+    d->len = nullptr;
+    d->nlists = 0;
+    d->lcap = 0;
+    for (int i = 0; i < CF_MAX_SC; i++)
+        d->start[i] = 0;
+    return d;
+}
+
+static void cf_dfa_free(CfDfa *d) {
+    if (d == nullptr)
+        return;
+    free(d->trans);
+    free(d->accid);
+    free(d->pool);
+    free(d->off);
+    free(d->len);
+    free(d);
+}
+
+/* Interns a sorted rule list and returns its id. */
+static int cf_dfa_intern_list(CfDfa *d, const int *rules, int n) {
+    for (int k = 0; k < d->nlists; k++) {
+        if (d->len[k] != n)
+            continue;
+        int eq = 1;
+        for (int i = 0; i < n; i++) {
+            if (d->pool[d->off[k] + i] != rules[i]) {
+                eq = 0;
+                break;
+            }
+        }
+        if (eq)
+            return k;
+    }
+    if (d->nlists == d->lcap) {
+        int nc = d->lcap == 0 ? 32 : d->lcap * 2;
+        d->off = (int *)cf_xrealloc(d->off, (size_t)nc * sizeof(int));
+        d->len = (int *)cf_xrealloc(d->len, (size_t)nc * sizeof(int));
+        d->lcap = nc;
+    }
+    if (d->npool + n > d->poolcap) {
+        int nc = d->poolcap == 0 ? 64 : d->poolcap * 2;
+        while (nc < d->npool + n)
+            nc *= 2;
+        d->pool = (int *)cf_xrealloc(d->pool, (size_t)nc * sizeof(int));
+        d->poolcap = nc;
+    }
+    int id = d->nlists++;
+    d->off[id] = d->npool;
+    d->len[id] = n;
+    for (int i = 0; i < n; i++)
+        d->pool[d->npool++] = rules[i];
+    return id;
+}
+
+static int cf_dfa_add_state(CfDfa *d, int accid) {
+    if (d->nstates == d->cap) {
+        int nc = d->cap == 0 ? 32 : d->cap * 2;
+        int *nt = (int *)cf_xrealloc(d->trans, (size_t)nc * 256u * sizeof(int));
+        d->trans = nt;
+        int *na = (int *)cf_xrealloc(d->accid, (size_t)nc * sizeof(int));
+        d->accid = na;
+        d->cap = nc;
+    }
+    int id = d->nstates++;
+    d->accid[id] = accid;
+    for (int c = 0; c < 256; c++)
+        d->trans[id * 256 + c] = -1;
+    return id;
+}
+
+static int cf_bitset_has(const uint64_t *bits, int i) {
+    return (int)((bits[(unsigned)i >> 6] >> ((unsigned)i & 63u)) & 1u);
+}
+
+static void cf_bitset_put(uint64_t *bits, int i) {
+    bits[(unsigned)i >> 6] |= (uint64_t)1 << ((unsigned)i & 63u);
+}
+
+static void cf_bitset_clear(uint64_t *bits, int i) {
+    bits[(unsigned)i >> 6] &= ~((uint64_t)1 << ((unsigned)i & 63u));
+}
+
+/* Hash set of NFA state subsets; owns one bitset per member. */
+typedef struct CfSubsets {
+    uint64_t *bits;
+    int count;
+    int cap;
+    int words;
+    int *table;
+    int tcap;
+} CfSubsets;
+
+static void cf_subsets_init(CfSubsets *ss, int words) {
+    ss->bits = nullptr;
+    ss->count = 0;
+    ss->cap = 0;
+    ss->words = words;
+    ss->table = nullptr;
+    ss->tcap = 0;
+}
+
+static void cf_subsets_free(CfSubsets *ss) {
+    free(ss->bits);
+    free(ss->table);
+    ss->bits = nullptr;
+    ss->table = nullptr;
+    ss->count = 0;
+    ss->cap = 0;
+    ss->tcap = 0;
+}
+
+static uint64_t cf_subsets_hash(const uint64_t *bits, int words) {
+    return cf_hash_bytes(bits, (size_t)words * sizeof(uint64_t));
+}
+
+static void cf_subsets_rehash(CfSubsets *ss, int newcap) {
+    int *nt = (int *)cf_xmalloc((size_t)newcap * sizeof(int));
+    for (int i = 0; i < newcap; i++)
+        nt[i] = 0;
+    int mask = newcap - 1;
+    for (int i = 0; i < ss->count; i++) {
+        uint64_t h = cf_subsets_hash(ss->bits + (size_t)i * (size_t)ss->words, ss->words);
+        int slot = (int)(h & (uint64_t)mask);
+        while (nt[slot] != 0)
+            slot = (slot + 1) & mask;
+        nt[slot] = i + 1;
+    }
+    free(ss->table);
+    ss->table = nt;
+    ss->tcap = newcap;
+}
+
+/* Returns the existing id for the subset, or adds it and returns a new id. */
+static int cf_subsets_intern(CfSubsets *ss, const uint64_t *bits, int *is_new) {
+    if (ss->tcap == 0)
+        cf_subsets_rehash(ss, 64);
+    if (ss->count * 2 >= ss->tcap)
+        cf_subsets_rehash(ss, ss->tcap * 2);
+    uint64_t h = cf_subsets_hash(bits, ss->words);
+    int mask = ss->tcap - 1;
+    int slot = (int)(h & (uint64_t)mask);
+    while (ss->table[slot] != 0) {
+        int id = ss->table[slot] - 1;
+        const uint64_t *b = ss->bits + (size_t)id * (size_t)ss->words;
+        int eq = 1;
+        for (int w = 0; w < ss->words; w++) {
+            if (b[w] != bits[w]) {
+                eq = 0;
+                break;
+            }
+        }
+        if (eq) {
+            *is_new = 0;
+            return id;
+        }
+        slot = (slot + 1) & mask;
+    }
+    if (ss->count == ss->cap) {
+        int nc = ss->cap == 0 ? 32 : ss->cap * 2;
+        uint64_t *nb = (uint64_t *)cf_xrealloc(ss->bits,
+                                               (size_t)nc * (size_t)ss->words * sizeof(uint64_t));
+        ss->bits = nb;
+        ss->cap = nc;
+    }
+    int id = ss->count++;
+    memcpy(ss->bits + (size_t)id * (size_t)ss->words, bits,
+           (size_t)ss->words * sizeof(uint64_t));
+    ss->table[slot] = id + 1;
+    *is_new = 1;
+    return id;
+}
+
+static void cf_closure(const CfNfa *nfa, uint64_t *bits, int words) {
+    (void)words;
+    CfIntVec stack = CfIntVec();
+    for (int i = 0; i < nfa->n; i++) {
+        if (!cf_bitset_has(bits, i))
+            continue;
+        int k = nfa->st[i].kind;
+        if (k == CF_NS_SPLIT || k == CF_NS_EPS)
+            stack.push(i);
+    }
+    while (stack.size() > 0) {
+        int s = stack.pop();
+        if (s < 0)
+            continue;
+        int outs[2];
+        int nouts = 0;
+        if (nfa->st[s].kind == CF_NS_SPLIT) {
+            outs[0] = nfa->st[s].out1;
+            outs[1] = nfa->st[s].out2;
+            nouts = 2;
+        } else if (nfa->st[s].kind == CF_NS_EPS) {
+            outs[0] = nfa->st[s].out1;
+            nouts = 1;
+        }
+        for (int k = 0; k < nouts; k++) {
+            int t = outs[k];
+            if (t >= 0 && !cf_bitset_has(bits, t)) {
+                cf_bitset_put(bits, t);
+                int tk = nfa->st[t].kind;
+                if (tk == CF_NS_SPLIT || tk == CF_NS_EPS)
+                    stack.push(t);
+            }
+        }
+    }
+    stack.drop();
+}
+
+static int cf_closure_accepts(const CfNfa *nfa, const uint64_t *bits, int *out,
+                              int cap) {
+    int n = 0;
+    for (int i = 0; i < nfa->n; i++) {
+        if (nfa->st[i].kind != CF_NS_ACCEPT)
+            continue;
+        if (!cf_bitset_has(bits, i))
+            continue;
+        int r = nfa->st[i].rule;
+        if (r < 0)
+            continue;
+        int dup = 0;
+        for (int k = 0; k < n; k++)
+            if (out[k] == r)
+                dup = 1;
+        if (!dup && n < cap)
+            out[n++] = r;
+    }
+    /* insertion sort ascending: earlier rule wins on equal-length matches */
+    for (int i = 1; i < n; i++) {
+        int v = out[i];
+        int j = i - 1;
+        while (j >= 0 && out[j] > v) {
+            out[j + 1] = out[j];
+            j--;
+        }
+        out[j + 1] = v;
+    }
+    return n;
+}
+
+/* Subset construction over all start-condition roots. */
+static CfDfa *cf_dfa_build(const CfNfa *nfa, const CfBits *sets, const int *roots,
+                           int nsc) {
+    int words = (nfa->n + 63) / 64;
+    if (words < 1)
+        words = 1;
+    CfDfa *d = cf_dfa_new();
+    d->nsc = nsc;
+    CfSubsets ss;
+    cf_subsets_init(&ss, words);
+    uint64_t *seed = (uint64_t *)cf_xmalloc((size_t)words * sizeof(uint64_t));
+    uint64_t *cur = (uint64_t *)cf_xmalloc((size_t)words * sizeof(uint64_t));
+    uint64_t *members = (uint64_t *)cf_xmalloc((size_t)words * sizeof(uint64_t));
+    CfIntVec queue = CfIntVec();
+    CfIntVec setstates = CfIntVec();
+
+    for (int sc = 0; sc < nsc; sc++) {
+        for (int w = 0; w < words; w++)
+            seed[w] = 0u;
+        if (roots[sc] >= 0)
+            cf_bitset_put(seed, roots[sc]);
+        cf_closure(nfa, seed, words);
+        int is_new = 0;
+        int id = cf_subsets_intern(&ss, seed, &is_new);
+        if (is_new) {
+            int rr[64];
+            int rn = cf_closure_accepts(nfa, seed, rr, 64);
+            int accid = rn > 0 ? cf_dfa_intern_list(d, rr, rn) : -1;
+            int stid = cf_dfa_add_state(d, accid);
+            queue.push(stid);
+        }
+        d->start[sc] = id;
+    }
+
+    /* Process states in discovery order (BFS). */
+    int processed = 0;
+    while (processed < ss.count) {
+        int sid = processed++;
+        memcpy(members, ss.bits + (size_t)sid * (size_t)words, (size_t)words * sizeof(uint64_t));
+        setstates.clear();
+        for (int i = 0; i < nfa->n; i++) {
+            if (nfa->st[i].kind == CF_NS_SET && cf_bitset_has(members, i))
+                setstates.push(i);
+        }
+        for (int c = 0; c < 256; c++) {
+            int any = 0;
+            for (int w = 0; w < words; w++)
+                cur[w] = 0u;
+            for (int k = 0; k < setstates.size(); k++) {
+                int ns = setstates.at(k);
+                int setid = nfa->st[ns].set;
+                if (!cf_bits_test(&sets[setid], c))
+                    continue;
+                int t = nfa->st[ns].out1;
+                if (t >= 0 && !cf_bitset_has(cur, t)) {
+                    cf_bitset_put(cur, t);
+                    any = 1;
+                }
+            }
+            if (!any) {
+                d->trans[sid * 256 + c] = -1;
+                continue;
+            }
+            cf_closure(nfa, cur, words);
+            int is_new = 0;
+            int nid = cf_subsets_intern(&ss, cur, &is_new);
+            if (is_new) {
+                int rr[64];
+                int rn = cf_closure_accepts(nfa, cur, rr, 64);
+                int accid = rn > 0 ? cf_dfa_intern_list(d, rr, rn) : -1;
+                cf_dfa_add_state(d, accid);
+            }
+            d->trans[sid * 256 + c] = nid;
+        }
+    }
+    free(seed);
+    free(cur);
+    free(members);
+    cf_subsets_free(&ss);
+    queue.drop();
+    setstates.drop();
+    return d;
+}
+
+/* ------------------------------------------------------------------ */
+/* Minimization and compressed tables                                  */
+/* ------------------------------------------------------------------ */
+
+static int cf_char_classes(const CfDfa *d, int *cls, int *reps) {
+    int n = d->nstates;
+    int ncls = 0;
+    for (int c = 0; c < 256; c++) {
+        int found = -1;
+        for (int k = 0; k < ncls && found < 0; k++) {
+            int eq = 1;
+            for (int s = 0; s < n; s++) {
+                if (d->trans[s * 256 + c] != d->trans[s * 256 + reps[k]]) {
+                    eq = 0;
+                    break;
+                }
+            }
+            if (eq)
+                found = k;
+        }
+        if (found < 0) {
+            reps[ncls] = c;
+            found = ncls++;
+        }
+        cls[c] = found;
+    }
+    return ncls;
+}
+
+static void cf_dfa_minimize(CfDfa *d) {
+    int n = d->nstates;
+    if (n <= 1)
+        return;
+    int *cls = (int *)cf_xmalloc(256u * sizeof(int));
+    int reps[256];
+    int ncls = cf_char_classes(d, cls, reps);
+    int siglen = 1 + ncls;
+    int *part = (int *)cf_xmalloc((size_t)n * sizeof(int));
+    int *pacc = (int *)cf_xmalloc((size_t)n * sizeof(int));
+    int npart = 0;
+    for (int s = 0; s < n; s++) {
+        int found = -1;
+        for (int k = 0; k < npart && found < 0; k++)
+            if (pacc[k] == d->accid[s])
+                found = k;
+        if (found < 0) {
+            pacc[npart] = d->accid[s];
+            found = npart++;
+        }
+        part[s] = found;
+    }
+    int *sigs = (int *)cf_xmalloc((size_t)n * (size_t)siglen * sizeof(int));
+    int *repof = (int *)cf_xmalloc((size_t)n * sizeof(int));
+    int *newpart = (int *)cf_xmalloc((size_t)n * sizeof(int));
+    for (;;) {
+        for (int s = 0; s < n; s++) {
+            int *sg = sigs + (size_t)s * (size_t)siglen;
+            sg[0] = d->accid[s];
+            for (int k = 0; k < ncls; k++) {
+                int t = d->trans[s * 256 + reps[k]];
+                sg[1 + k] = t < 0 ? -1 : part[t];
+            }
+        }
+        int tcap = 16;
+        while (tcap < 2 * n)
+            tcap <<= 1;
+        int *ht = (int *)cf_xmalloc((size_t)tcap * sizeof(int));
+        for (int i = 0; i < tcap; i++)
+            ht[i] = -1;
+        int nnew = 0;
+        int mask = tcap - 1;
+        for (int s = 0; s < n; s++) {
+            const int *sg = sigs + (size_t)s * (size_t)siglen;
+            uint64_t h = cf_hash_bytes(sg, (size_t)siglen * sizeof(int));
+            int slot = (int)(h & (uint64_t)mask);
+            while (ht[slot] >= 0) {
+                int r = ht[slot];
+                const int *rg = sigs + (size_t)r * (size_t)siglen;
+                int eq = 1;
+                for (int k = 0; k < siglen; k++) {
+                    if (sg[k] != rg[k]) {
+                        eq = 0;
+                        break;
+                    }
+                }
+                if (eq) {
+                    newpart[s] = newpart[r];
+                    break;
+                }
+                slot = (slot + 1) & mask;
+            }
+            if (ht[slot] < 0) {
+                repof[nnew] = s;
+                newpart[s] = nnew;
+                ht[slot] = s;
+                nnew++;
+            }
+        }
+        free(ht);
+        int stable = (nnew == npart);
+        free(part);
+        part = (int *)cf_xmalloc((size_t)n * sizeof(int));
+        memcpy(part, newpart, (size_t)n * sizeof(int));
+        npart = nnew;
+        if (stable)
+            break;
+    }
+    if (npart < n) {
+        int *ntrans = (int *)cf_xmalloc((size_t)npart * 256u * sizeof(int));
+        int *nacc = (int *)cf_xmalloc((size_t)npart * sizeof(int));
+        for (int k = 0; k < npart; k++) {
+            int r = repof[k];
+            nacc[k] = d->accid[r];
+            for (int c = 0; c < 256; c++) {
+                int t = d->trans[r * 256 + c];
+                ntrans[k * 256 + c] = t < 0 ? -1 : part[t];
+            }
+        }
+        for (int sc = 0; sc < d->nsc; sc++)
+            d->start[sc] = part[d->start[sc]];
+        free(d->trans);
+        free(d->accid);
+        d->trans = ntrans;
+        d->accid = nacc;
+        d->nstates = npart;
+        d->cap = npart;
+    }
+    free(cls);
+    free(pacc);
+    free(sigs);
+    free(repof);
+    free(newpart);
+    free(part);
+}
+
+typedef struct CfDfaTable {
+    int nstates;
+    int nclasses;
+    int nsc;
+    int *trans; /* nstates * nclasses */
+    int *acc_off; /* nstates, offset into acc_rules */
+    int *acc_cnt; /* nstates, number of accepted rules */
+    int *acc_rules; /* concatenated ascending rule lists */
+    int acc_total;
+    int start[CF_MAX_SC];
+    unsigned char ec[256];
+    int reps[256];
+} CfDfaTable;
+
+static void cf_table_free(CfDfaTable *t) {
+    free(t->trans);
+    free(t->acc_off);
+    free(t->acc_cnt);
+    free(t->acc_rules);
+    t->trans = nullptr;
+    t->acc_off = nullptr;
+    t->acc_cnt = nullptr;
+    t->acc_rules = nullptr;
+    t->acc_total = 0;
+}
+
+static void cf_dfa_finalize(CfDfa *d, int minimize, CfDfaTable *t) {
+    if (minimize)
+        cf_dfa_minimize(d);
+    int *cls = (int *)cf_xmalloc(256u * sizeof(int));
+    int ncls = cf_char_classes(d, cls, t->reps);
+    int n = d->nstates;
+    t->nstates = n;
+    t->nclasses = ncls;
+    t->nsc = d->nsc;
+    t->trans = (int *)cf_xmalloc((size_t)n * (size_t)ncls * sizeof(int));
+    t->acc_off = (int *)cf_xmalloc((size_t)n * sizeof(int));
+    t->acc_cnt = (int *)cf_xmalloc((size_t)n * sizeof(int));
+    int total = 0;
+    for (int s = 0; s < n; s++) {
+        int id = d->accid[s];
+        int cnt = id >= 0 ? d->len[id] : 0;
+        t->acc_off[s] = total;
+        t->acc_cnt[s] = cnt;
+        total += cnt;
+    }
+    if (total == 0)
+        total = 1;
+    t->acc_rules = (int *)cf_xmalloc((size_t)total * sizeof(int));
+    t->acc_total = total;
+    for (int s = 0; s < n; s++) {
+        int id = d->accid[s];
+        if (id < 0)
+            continue;
+        for (int k = 0; k < d->len[id]; k++)
+            t->acc_rules[t->acc_off[s] + k] = d->pool[d->off[id] + k];
+    }
+    for (int s = 0; s < n; s++)
+        for (int k = 0; k < ncls; k++)
+            t->trans[s * ncls + k] = d->trans[s * 256 + t->reps[k]];
+    for (int c = 0; c < 256; c++)
+        t->ec[c] = (unsigned char)cls[c];
+    for (int sc = 0; sc < d->nsc; sc++)
+        t->start[sc] = d->start[sc];
+    free(cls);
+}
+
+/* Renders the characters of equivalence class k as "0-9 A-F _". */
+static void cf_class_ranges(const unsigned char *ec, int k, CfBuf *out) {
+    int i = 0;
+    int any = 0;
+    while (i < 256) {
+        if ((int)ec[i] != k) {
+            i++;
+            continue;
+        }
+        int j = i;
+        while (j + 1 < 256 && (int)ec[j + 1] == k)
+            j++;
+        if (any)
+            out->addc(' ');
+        any = 1;
+        if (i == j) {
+            if (i >= 33 && i < 127)
+                out->fmt("'%c'", (char)i);
+            else
+                out->fmt("\\x%02x", (unsigned)i);
+        } else {
+            if (i >= 33 && i < 127 && j >= 33 && j < 127)
+                out->fmt("'%c'-'%c'", (char)i, (char)j);
+            else
+                out->fmt("\\x%02x-\\x%02x", (unsigned)i, (unsigned)j);
+        }
+        i = j + 1;
+    }
+    if (!any)
+        out->add("(none)");
+}
+
+#endif

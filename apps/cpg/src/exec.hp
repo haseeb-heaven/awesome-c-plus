@@ -1,0 +1,2671 @@
+/*
+ * cpg — exec.hp: planner and executor for the SQL subset.
+ *
+ * The planner chooses an index scan when a single-table WHERE clause has a
+ * constant predicate on an indexed column, otherwise a sequential scan.
+ * Execution covers projection, filtering, aggregates + GROUP BY/HAVING,
+ * ORDER BY, LIMIT/OFFSET, DISTINCT and INNER/LEFT JOIN through the MVCC
+ * layer in engine.hp.
+ */
+#ifndef CPG_EXEC_HP
+#define CPG_EXEC_HP
+
+#define CPG_MAX_RESULT_COLS 64
+#define CPG_MAX_FROM 8
+#define CPG_MAX_SORT 8
+
+typedef struct {
+    int ncols;
+    char colnames[CPG_MAX_RESULT_COLS][64];
+    ColType coltypes[CPG_MAX_RESULT_COLS];
+    int nrows;
+    Value **rows;
+    int rowcap;
+    char tag[64];
+    int is_rows;
+    int nparams;
+    ColType param_types[32];
+} Result;
+
+static void result_init(Result *r) {
+    memset(r, 0, sizeof(Result));
+}
+
+static void result_free(Result *r) {
+    for (int i = 0; i < r->nrows; i++) {
+        if (!r->rows[i]) continue;
+        for (int c = 0; c < r->ncols; c++) val_clear(&r->rows[i][c]);
+        free(r->rows[i]);
+    }
+    if (r->rows) free(r->rows);
+    r->rows = nullptr;
+    r->nrows = 0;
+    r->rowcap = 0;
+}
+
+static void result_add_col(Result *r, const char *name, ColType t) {
+    if (r->ncols >= CPG_MAX_RESULT_COLS) return;
+    str_copy(r->colnames[r->ncols], 64, name);
+    r->coltypes[r->ncols] = t;
+    r->ncols++;
+}
+
+/* Adds a row by moving values (caller allocates array of ncols Values). */
+static int result_add_row(Result *r, Value *vals) {
+    if (r->nrows >= r->rowcap) {
+        r->rowcap = r->rowcap ? r->rowcap * 2 : 32;
+        r->rows = (Value **)xrealloc(r->rows, sizeof(Value *) * (size_t)r->rowcap);
+    }
+    r->rows[r->nrows++] = vals;
+    return 0;
+}
+
+/* ---------------- prepared statements / session ---------------- */
+
+typedef struct PreparedStmt {
+    char name[64];
+    char sql[8192];
+    Stmt *stmt;
+    int nparams;
+} PreparedStmt;
+
+typedef struct Session {
+    Engine *E;
+    Txn txn;
+    PreparedStmt *preps;
+    int npreps;
+    int pcap;
+    int ext_failed;
+    char user[64];
+    char database[64];
+    long long queries;
+    char err_code[8];
+    char err_msg[512];
+} Session;
+
+static void session_init(Session *S, Engine *E) {
+    memset(S, 0, sizeof(Session));
+    S->E = E;
+    txn_init(&S->txn);
+}
+
+static void session_free_preps(Session *S) {
+    for (int i = 0; i < S->npreps; i++) stmt_free(S->preps[i].stmt);
+    free(S->preps);
+    S->preps = nullptr;
+    S->npreps = 0;
+    S->pcap = 0;
+}
+
+static PreparedStmt *session_find_prep(Session *S, const char *name) {
+    for (int i = 0; i < S->npreps; i++) {
+        if (strcmp(S->preps[i].name, name) == 0) return &S->preps[i];
+    }
+    return nullptr;
+}
+
+static int session_prepare(Session *S, const char *name, const char *sql) {
+    Engine *E = S->E;
+    PreparedStmt *ex = session_find_prep(S, name);
+    if (ex) {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "prepared statement \"%s\" already exists", name);
+        eng_error(E, "42P05", msg);
+        return -1;
+    }
+    ParseResult pr = parse_sql(sql);
+    if (pr.error[0]) {
+        eng_error(E, pr.errcode, pr.error);
+        parse_result_free(&pr);
+        return -1;
+    }
+    if (pr.nstmts > 1) {
+        parse_result_free(&pr);
+        eng_error(E, "42601", "cannot insert multiple commands into a prepared statement");
+        return -1;
+    }
+    if (S->npreps >= S->pcap) {
+        S->pcap = S->pcap ? S->pcap * 2 : 8;
+        S->preps = (PreparedStmt *)xrealloc(S->preps, sizeof(PreparedStmt) * (size_t)S->pcap);
+    }
+    PreparedStmt *ps = &S->preps[S->npreps++];
+    memset(ps, 0, sizeof(PreparedStmt));
+    str_copy(ps->name, sizeof(ps->name), name);
+    str_copy(ps->sql, sizeof(ps->sql), sql);
+    ps->stmt = pr.nstmts == 1 ? pr.stmts[0] : nullptr;
+    ps->nparams = pr.nparams;
+    if (pr.stmts) free(pr.stmts);
+    return 0;
+}
+
+static int session_deallocate(Session *S, const char *name) {
+    if (strcmp(name, "all") == 0) {
+        session_free_preps(S);
+        return 0;
+    }
+    for (int i = 0; i < S->npreps; i++) {
+        if (strcmp(S->preps[i].name, name) == 0) {
+            stmt_free(S->preps[i].stmt);
+            for (int j = i; j + 1 < S->npreps; j++) S->preps[j] = S->preps[j + 1];
+            S->npreps--;
+            return 0;
+        }
+    }
+    char msg[128];
+    snprintf(msg, sizeof(msg), "prepared statement \"%s\" does not exist", name);
+    eng_error(S->E, "26000", msg);
+    return -1;
+}
+
+/* ---------------- query context and expression evaluation ---------------- */
+
+typedef struct {
+    Table *tbl;
+    Row *row;
+    Version *ver;
+    char alias[64];
+} Binding;
+
+typedef struct {
+    Binding b[CPG_MAX_FROM];
+    int nb;
+} RowCtx;
+
+typedef struct {
+    RowCtx *ctxs;
+    int n;
+    int cap;
+} TupList;
+
+static void tuplist_init(TupList *tl) {
+    tl->ctxs = nullptr;
+    tl->n = 0;
+    tl->cap = 0;
+}
+
+static void tuplist_free(TupList *tl) {
+    free(tl->ctxs);
+    tl->ctxs = nullptr;
+    tl->n = 0;
+    tl->cap = 0;
+}
+
+static void tuplist_add(TupList *tl, RowCtx *c) {
+    if (tl->n >= tl->cap) {
+        tl->cap = tl->cap ? tl->cap * 2 : 64;
+        tl->ctxs = (RowCtx *)xrealloc(tl->ctxs, sizeof(RowCtx) * (size_t)tl->cap);
+    }
+    tl->ctxs[tl->n++] = *c;
+}
+
+static int has_error(Engine *E) { return E->err_code[0] != '\0'; }
+static int coerce_to(Engine *E, Value *v, ColType ct, const char *colname);
+
+static int eval_expr(Engine *E, Expr *e, RowCtx *ctx, Value **params, int nparams, TupList *group, int rep, Value *out);
+
+static int value_to_bool(Value *v, int *out) {
+    if (v->type == VAL_NULL) return -1;
+    if (v->type == VAL_BOOL) {
+        *out = v->i ? 1 : 0;
+    } else if (v->type == VAL_INT) {
+        *out = v->i != 0;
+    } else if (v->type == VAL_FLOAT) {
+        *out = v->d != 0.0;
+    } else {
+        *out = v->slen > 0;
+    }
+    return 0;
+}
+
+static int like_match_rec(const char *s, int sl, const char *p, int pl, int ci) {
+    int si = 0, pi = 0;
+    int star_p = -1, star_s = 0;
+    while (si < sl) {
+        if (pi < pl && (p[pi] == '_' || (p[pi] == '\\' && pi + 1 < pl && p[pi + 1] == s[si]))) {
+            if (p[pi] == '\\') pi++;
+            si++;
+            pi++;
+        } else if (pi < pl && p[pi] == '%') {
+            star_p = pi++;
+            star_s = si;
+        } else if (pi < pl) {
+            int a = (unsigned char)s[si];
+            int b = (unsigned char)p[pi];
+            if (ci) {
+                a = tolower(a);
+                b = tolower(b);
+            }
+            if (a == b) {
+                si++;
+                pi++;
+            } else if (star_p >= 0) {
+                pi = star_p + 1;
+                si = ++star_s;
+            } else {
+                return 0;
+            }
+        } else if (star_p >= 0) {
+            pi = star_p + 1;
+            si = ++star_s;
+        } else {
+            return 0;
+        }
+    }
+    while (pi < pl && p[pi] == '%') pi++;
+    return pi == pl;
+}
+
+static int is_agg_name(const char *f) {
+    return strcmp(f, "count") == 0 || strcmp(f, "sum") == 0 || strcmp(f, "avg") == 0 ||
+           strcmp(f, "min") == 0 || strcmp(f, "max") == 0;
+}
+
+static int contains_agg(Expr *e) {
+    if (!e) return 0;
+    if (e->kind == EX_FUNC && is_agg_name(e->func)) return 1;
+    if (contains_agg(e->l) || contains_agg(e->r) || contains_agg(e->x)) return 1;
+    for (int i = 0; i < e->nargs; i++) {
+        if (contains_agg(e->args[i])) return 1;
+    }
+    for (int i = 0; i < e->nlist; i++) {
+        if (contains_agg(e->list[i])) return 1;
+    }
+    return 0;
+}
+
+static Value make_text_value(const char *s) { return val_text(s ? s : ""); }
+
+static Value eval_agg_func(Engine *E, Expr *e, RowCtx *ctx, Value **params, int nparams, TupList *group, int rep) {
+    int star = e->star_arg;
+    if (star && strcmp(e->func, "count") != 0) {
+        eng_error(E, "42809", "aggregate does not accept * argument");
+        return val_null();
+    }
+    int count = 0;
+    long long isum = 0;
+    double fsum = 0;
+    int any_float = 0;
+    int any = 0;
+    Value best = val_null();
+    int have_best = 0;
+    int top = group ? group->n : 1;
+    for (int i = 0; i < top; i++) {
+        RowCtx *c = group ? &group->ctxs[i] : ctx;
+        Value v;
+        if (star) {
+            v = val_int(1);
+        } else {
+            if (e->nargs < 1) {
+                eng_error(E, "42601", "aggregate requires an argument");
+                return val_null();
+            }
+            if (eval_expr(E, e->args[0], c, params, nparams, nullptr, 0, &v) != 0) return val_null();
+        }
+        if (v.type == VAL_NULL) {
+            val_clear(&v);
+            continue;
+        }
+        any = 1;
+        count++;
+        if (strcmp(e->func, "count") == 0) {
+            /* counted */
+        } else if (strcmp(e->func, "sum") == 0 || strcmp(e->func, "avg") == 0) {
+            if (v.type == VAL_INT && !any_float) {
+                isum += v.i;
+                fsum += (double)v.i;
+            } else if (v.type == VAL_FLOAT || v.type == VAL_INT) {
+                any_float = 1;
+                fsum += (v.type == VAL_FLOAT) ? v.d : (double)v.i;
+                isum += (v.type == VAL_FLOAT) ? (long long)v.d : v.i;
+            } else {
+                eng_error(E, "42883", "aggregate requires numeric input");
+                val_clear(&v);
+                return val_null();
+            }
+        } else if (strcmp(e->func, "min") == 0 || strcmp(e->func, "max") == 0) {
+            int better = 0;
+            if (!have_best) better = 1;
+            else {
+                int cmp = val_cmp_nonnull(&v, &best);
+                if (strcmp(e->func, "min") == 0) better = cmp < 0;
+                else better = cmp > 0;
+            }
+            if (better) {
+                val_clear(&best);
+                best = val_copy(&v);
+                have_best = 1;
+            }
+        }
+        val_clear(&v);
+    }
+    if (strcmp(e->func, "count") == 0) return val_int(star ? top : count);
+    if (!any) {
+        val_clear(&best);
+        return val_null();
+    }
+    if (strcmp(e->func, "sum") == 0) {
+        if (any_float) return val_float(fsum);
+        return val_int(isum);
+    }
+    if (strcmp(e->func, "avg") == 0) {
+        double total = any_float ? fsum : (double)isum;
+        return val_float(total / (double)count);
+    }
+    if (strcmp(e->func, "min") == 0 || strcmp(e->func, "max") == 0) return best;
+    eng_error(E, "42883", "unknown aggregate");
+    return val_null();
+}
+
+static int lookup_column(Engine *E, Expr *e, RowCtx *ctx, Value *out) {
+    int found = 0;
+    Value result = val_null();
+    for (int i = 0; i < ctx->nb; i++) {
+        Binding *b = &ctx->b[i];
+        if (b->tbl == nullptr) continue;
+        const char *effective = b->alias[0] ? b->alias : b->tbl->name;
+        if (e->tbl[0] && !str_ieq(e->tbl, effective) && !str_ieq(e->tbl, b->tbl->name)) continue;
+        int ci = table_col_index(b->tbl, e->col);
+        if (ci < 0) continue;
+        found++;
+        if (b->ver && ci < b->ver->nvals) {
+            val_clear(&result);
+            result = val_copy(&b->ver->vals[ci]);
+        }
+    }
+    if (found == 0) {
+        char msg[256];
+        if (e->tbl[0]) snprintf(msg, sizeof(msg), "column %s.%s does not exist", e->tbl, e->col);
+        else snprintf(msg, sizeof(msg), "column \"%s\" does not exist", e->col);
+        eng_error(E, "42703", msg);
+        return -1;
+    }
+    if (found > 1) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "column reference \"%s\" is ambiguous", e->col);
+        eng_error(E, "42702", msg);
+        return -1;
+    }
+    *out = result;
+    return 0;
+}
+
+static Value render_value(const Value *v) {
+    Buf b;
+    buf_init(&b);
+    val_render(v, &b);
+    Value out = val_text_len(b.data ? b.data : "", (int)b.len);
+    buf_free(&b);
+    return out;
+}
+
+static int eval_scalar_func(Engine *E, Expr *e, RowCtx *ctx, Value **params, int nparams, TupList *group, int rep, Value *out) {
+    const char *f = e->func;
+    int na = e->nargs;
+    Value a[4];
+    for (int i = 0; i < 4; i++) a[i] = val_null();
+    int want = na;
+    if (want > 4) want = 4;
+    for (int i = 0; i < want; i++) {
+        if (eval_expr(E, e->args[i], ctx, params, nparams, group, rep, &a[i]) != 0) {
+            for (int j = 0; j < i; j++) val_clear(&a[j]);
+            return -1;
+        }
+    }
+    int rc = 0;
+    if (strcmp(f, "coalesce") == 0) {
+        Value r = val_null();
+        for (int i = 0; i < na && i < 4; i++) {
+            if (a[i].type != VAL_NULL) {
+                r = val_copy(&a[i]);
+                break;
+            }
+        }
+        if (na == 0) {
+            eng_error(E, "42601", "coalesce requires at least one argument");
+            rc = -1;
+        }
+        *out = r;
+    } else if (strcmp(f, "version") == 0) {
+        char buf[128];
+        snprintf(buf, sizeof(buf), "PostgreSQL 16.0 (cpg %s, C+ 0.3.3-alpha)", CPG_VERSION);
+        *out = make_text_value(buf);
+    } else if (strcmp(f, "now") == 0 || strcmp(f, "current_timestamp") == 0) {
+        char buf[64];
+        now_iso(buf, sizeof(buf));
+        *out = make_text_value(buf);
+    } else if (strcmp(f, "lower") == 0 || strcmp(f, "upper") == 0) {
+        if (na != 1) {
+            eng_error(E, "42883", "function requires exactly one argument");
+            rc = -1;
+        } else if (a[0].type == VAL_NULL) {
+            *out = val_null();
+        } else {
+            Value t = a[0].type == VAL_TEXT ? val_copy(&a[0]) : render_value(&a[0]);
+            for (int i = 0; i < t.slen; i++) {
+                t.s[i] = (f[0] == 'l') ? (char)tolower((unsigned char)t.s[i]) : (char)toupper((unsigned char)t.s[i]);
+            }
+            *out = t;
+        }
+    } else if (strcmp(f, "length") == 0 || strcmp(f, "char_length") == 0 || strcmp(f, "octet_length") == 0) {
+        if (na != 1) {
+            eng_error(E, "42883", "function requires exactly one argument");
+            rc = -1;
+        } else if (a[0].type == VAL_NULL) {
+            *out = val_null();
+        } else {
+            Value t = a[0].type == VAL_TEXT ? val_copy(&a[0]) : render_value(&a[0]);
+            *out = val_int(t.slen);
+            val_clear(&t);
+        }
+    } else if (strcmp(f, "abs") == 0) {
+        if (na != 1) {
+            eng_error(E, "42883", "abs requires one argument");
+            rc = -1;
+        } else if (a[0].type == VAL_NULL) {
+            *out = val_null();
+        } else if (a[0].type == VAL_INT) {
+            *out = val_int(a[0].i < 0 ? -a[0].i : a[0].i);
+        } else if (a[0].type == VAL_FLOAT) {
+            *out = val_float(a[0].d < 0 ? -a[0].d : a[0].d);
+        } else {
+            eng_error(E, "42883", "abs requires numeric input");
+            rc = -1;
+        }
+    } else if (strcmp(f, "round") == 0) {
+        if (na < 1) {
+            eng_error(E, "42883", "round requires one argument");
+            rc = -1;
+        } else if (a[0].type == VAL_NULL) {
+            *out = val_null();
+        } else if (a[0].type == VAL_INT) {
+            *out = val_int(a[0].i);
+        } else if (a[0].type == VAL_FLOAT) {
+            double x = a[0].d;
+            int digits = na >= 2 && a[1].type == VAL_INT ? (int)a[1].i : 0;
+            double p = 1;
+            for (int i = 0; i < digits; i++) p *= 10;
+            double y = (double)((long long)(x * p + (x >= 0 ? 0.5 : -0.5))) / p;
+            if (digits == 0) *out = val_float((double)(long long)(x + (x >= 0 ? 0.5 : -0.5)));
+            else *out = val_float(y);
+        } else {
+            eng_error(E, "42883", "round requires numeric input");
+            rc = -1;
+        }
+    } else if (strcmp(f, "concat") == 0) {
+        Buf b;
+        buf_init(&b);
+        for (int i = 0; i < na && i < 4; i++) val_render(&a[i], &b);
+        *out = val_text_len(b.data ? b.data : "", (int)b.len);
+        buf_free(&b);
+    } else if (strcmp(f, "greatest") == 0 || strcmp(f, "least") == 0) {
+        Value best = val_null();
+        int have = 0;
+        for (int i = 0; i < na && i < 4; i++) {
+            if (a[i].type == VAL_NULL) continue;
+            if (!have) {
+                best = val_copy(&a[i]);
+                have = 1;
+                continue;
+            }
+            int cmp = val_cmp_nonnull(&a[i], &best);
+            if ((f[0] == 'g' && cmp > 0) || (f[0] == 'l' && cmp < 0)) {
+                val_clear(&best);
+                best = val_copy(&a[i]);
+            }
+        }
+        *out = best;
+    } else {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "function %s does not exist", f);
+        eng_error(E, "42883", msg);
+        rc = -1;
+    }
+    for (int i = 0; i < want; i++) val_clear(&a[i]);
+    return rc;
+}
+
+static int eval_expr(Engine *E, Expr *e, RowCtx *ctx, Value **params, int nparams, TupList *group, int rep, Value *out) {
+    if (has_error(E)) {
+        *out = val_null();
+        return -1;
+    }
+    if (!e) {
+        *out = val_null();
+        return 0;
+    }
+    switch (e->kind) {
+        case EX_LIT:
+            *out = val_copy(&e->lit);
+            return 0;
+        case EX_PARAM: {
+            if (e->param < 1 || e->param > nparams || !params) {
+                char msg[64];
+                snprintf(msg, sizeof(msg), "there is no parameter $%d", e->param);
+                eng_error(E, "42P02", msg);
+                *out = val_null();
+                return -1;
+            }
+            *out = val_copy(params[e->param - 1]);
+            return 0;
+        }
+        case EX_COL: {
+            RowCtx *use = ctx;
+            if (group && rep >= 0 && rep < group->n) use = &group->ctxs[rep];
+            return lookup_column(E, e, use, out);
+        }
+        case EX_STAR:
+            eng_error(E, "42601", "unexpected *");
+            *out = val_null();
+            return -1;
+        case EX_ISNULL: {
+            Value l;
+            if (eval_expr(E, e->l, ctx, params, nparams, group, rep, &l) != 0) return -1;
+            int isn = (l.type == VAL_NULL);
+            val_clear(&l);
+            *out = val_bool(e->negated ? !isn : isn);
+            return 0;
+        }
+        case EX_UNOP: {
+            Value l;
+            if (eval_expr(E, e->l, ctx, params, nparams, group, rep, &l) != 0) return -1;
+            if (strcmp(e->op, "NOT") == 0) {
+                int b;
+                if (value_to_bool(&l, &b) < 0) {
+                    *out = val_null();
+                } else {
+                    *out = val_bool(!b);
+                }
+                val_clear(&l);
+                return 0;
+            }
+            if (l.type == VAL_NULL) {
+                *out = val_null();
+            } else if (l.type == VAL_INT) {
+                *out = val_int(-l.i);
+            } else if (l.type == VAL_FLOAT) {
+                *out = val_float(-l.d);
+            } else {
+                eng_error(E, "42883", "operator does not exist: - " );
+                val_clear(&l);
+                return -1;
+            }
+            val_clear(&l);
+            return 0;
+        }
+        case EX_BINOP: {
+            if (strcmp(e->op, "AND") == 0 || strcmp(e->op, "OR") == 0) {
+                Value l, r;
+                if (eval_expr(E, e->l, ctx, params, nparams, group, rep, &l) != 0) return -1;
+                if (eval_expr(E, e->r, ctx, params, nparams, group, rep, &r) != 0) {
+                    val_clear(&l);
+                    return -1;
+                }
+                int lb, rb;
+                int ln = value_to_bool(&l, &lb);
+                int rn = value_to_bool(&r, &rb);
+                val_clear(&l);
+                val_clear(&r);
+                int res;
+                if (strcmp(e->op, "AND") == 0) {
+                    if ((ln == 0 && lb == 0) || (rn == 0 && rb == 0)) res = 0;
+                    else if (ln < 0 || rn < 0) res = -1;
+                    else res = 1;
+                } else {
+                    if ((ln == 0 && lb == 1) || (rn == 0 && rb == 1)) res = 1;
+                    else if (ln < 0 || rn < 0) res = -1;
+                    else res = 0;
+                }
+                *out = res < 0 ? val_null() : val_bool(res);
+                return 0;
+            }
+            Value l, r;
+            if (eval_expr(E, e->l, ctx, params, nparams, group, rep, &l) != 0) return -1;
+            if (eval_expr(E, e->r, ctx, params, nparams, group, rep, &r) != 0) {
+                val_clear(&l);
+                return -1;
+            }
+            int rc = 0;
+            if (strcmp(e->op, "LIKE") == 0 || strcmp(e->op, "NOT LIKE") == 0 ||
+                strcmp(e->op, "ILIKE") == 0 || strcmp(e->op, "NOT ILIKE") == 0) {
+                if (l.type == VAL_NULL || r.type == VAL_NULL) {
+                    *out = val_null();
+                } else {
+                    Value lt = l.type == VAL_TEXT ? val_copy(&l) : render_value(&l);
+                    Value rt = r.type == VAL_TEXT ? val_copy(&r) : render_value(&r);
+                    int ci = strstr(e->op, "ILIKE") != nullptr;
+                    int m = like_match_rec(lt.s ? lt.s : "", lt.slen, rt.s ? rt.s : "", rt.slen, ci);
+                    if (strstr(e->op, "NOT") != nullptr) m = !m;
+                    *out = val_bool(m);
+                    val_clear(&lt);
+                    val_clear(&rt);
+                }
+            } else if (strcmp(e->op, "||") == 0) {
+                if (l.type == VAL_NULL || r.type == VAL_NULL) {
+                    *out = val_null();
+                } else {
+                    Value lt = l.type == VAL_TEXT ? val_copy(&l) : render_value(&l);
+                    Value rt = r.type == VAL_TEXT ? val_copy(&r) : render_value(&r);
+                    Buf b;
+                    buf_init(&b);
+                    buf_add(&b, lt.s, (size_t)lt.slen);
+                    buf_add(&b, rt.s, (size_t)rt.slen);
+                    *out = val_text_len(b.data ? b.data : "", (int)b.len);
+                    buf_free(&b);
+                    val_clear(&lt);
+                    val_clear(&rt);
+                }
+            } else if (strcmp(e->op, "=") == 0 || strcmp(e->op, "<>") == 0 || strcmp(e->op, "<") == 0 ||
+                       strcmp(e->op, "<=") == 0 || strcmp(e->op, ">") == 0 || strcmp(e->op, ">=") == 0) {
+                if (l.type == VAL_NULL || r.type == VAL_NULL) {
+                    *out = val_null();
+                } else {
+                    if (l.type == VAL_TEXT && (r.type == VAL_INT || r.type == VAL_FLOAT || r.type == VAL_BOOL)) {
+                        ColType ct = r.type == VAL_INT ? CT_INT : (r.type == VAL_FLOAT ? CT_FLOAT : CT_BOOL);
+                        if (coerce_to(E, &l, ct, nullptr) != 0) {
+                            val_clear(&l);
+                            val_clear(&r);
+                            return -1;
+                        }
+                    } else if (r.type == VAL_TEXT && (l.type == VAL_INT || l.type == VAL_FLOAT || l.type == VAL_BOOL)) {
+                        ColType ct = l.type == VAL_INT ? CT_INT : (l.type == VAL_FLOAT ? CT_FLOAT : CT_BOOL);
+                        if (coerce_to(E, &r, ct, nullptr) != 0) {
+                            val_clear(&l);
+                            val_clear(&r);
+                            return -1;
+                        }
+                    }
+                    int c = val_cmp_nonnull(&l, &r);
+                    int res = 0;
+                    if (strcmp(e->op, "=") == 0) res = (c == 0);
+                    else if (strcmp(e->op, "<>") == 0) res = (c != 0);
+                    else if (strcmp(e->op, "<") == 0) res = (c < 0);
+                    else if (strcmp(e->op, "<=") == 0) res = (c <= 0);
+                    else if (strcmp(e->op, ">") == 0) res = (c > 0);
+                    else res = (c >= 0);
+                    *out = val_bool(res);
+                }
+            } else if (strcmp(e->op, "+") == 0 || strcmp(e->op, "-") == 0 || strcmp(e->op, "*") == 0 ||
+                       strcmp(e->op, "/") == 0 || strcmp(e->op, "%") == 0) {
+                if (l.type == VAL_NULL || r.type == VAL_NULL) {
+                    *out = val_null();
+                } else if ((l.type == VAL_INT || l.type == VAL_BOOL) && (r.type == VAL_INT || r.type == VAL_BOOL)) {
+                    long long a = l.type == VAL_BOOL ? l.i : l.i;
+                    long long b = r.type == VAL_BOOL ? r.i : r.i;
+                    if ((strcmp(e->op, "/") == 0 || strcmp(e->op, "%") == 0) && b == 0) {
+                        eng_error(E, "22012", "division by zero");
+                        rc = -1;
+                    } else if (strcmp(e->op, "+") == 0) *out = val_int(a + b);
+                    else if (strcmp(e->op, "-") == 0) *out = val_int(a - b);
+                    else if (strcmp(e->op, "*") == 0) *out = val_int(a * b);
+                    else if (strcmp(e->op, "/") == 0) *out = val_int(a / b);
+                    else *out = val_int(a % b);
+                } else {
+                    double a = l.type == VAL_FLOAT ? l.d : (l.type == VAL_INT ? (double)l.i : atof(l.s ? l.s : "0"));
+                    double b = r.type == VAL_FLOAT ? r.d : (r.type == VAL_INT ? (double)r.i : atof(r.s ? r.s : "0"));
+                    if ((strcmp(e->op, "/") == 0 || strcmp(e->op, "%") == 0) && b == 0.0) {
+                        eng_error(E, "22012", "division by zero");
+                        rc = -1;
+                    } else if (strcmp(e->op, "+") == 0) *out = val_float(a + b);
+                    else if (strcmp(e->op, "-") == 0) *out = val_float(a - b);
+                    else if (strcmp(e->op, "*") == 0) *out = val_float(a * b);
+                    else if (strcmp(e->op, "/") == 0) *out = val_float(a / b);
+                    else *out = val_float((double)((long long)a % (long long)b));
+                }
+            } else {
+                char msg[128];
+                snprintf(msg, sizeof(msg), "operator does not exist: %s", e->op);
+                eng_error(E, "42883", msg);
+                rc = -1;
+            }
+            val_clear(&l);
+            val_clear(&r);
+            return rc;
+        }
+        case EX_IN: {
+            Value l;
+            if (eval_expr(E, e->l, ctx, params, nparams, group, rep, &l) != 0) return -1;
+            if (l.type == VAL_NULL) {
+                val_clear(&l);
+                *out = val_null();
+                return 0;
+            }
+            int matched = 0;
+            int saw_null = 0;
+            for (int i = 0; i < e->nlist; i++) {
+                Value item;
+                if (eval_expr(E, e->list[i], ctx, params, nparams, group, rep, &item) != 0) {
+                    val_clear(&l);
+                    return -1;
+                }
+                if (item.type == VAL_NULL) {
+                    saw_null = 1;
+                } else if (val_cmp_nonnull(&l, &item) == 0) {
+                    matched = 1;
+                }
+                val_clear(&item);
+                if (matched) break;
+            }
+            val_clear(&l);
+            if (matched) *out = val_bool(e->negated ? 0 : 1);
+            else if (saw_null) *out = val_null();
+            else *out = val_bool(e->negated ? 1 : 0);
+            return 0;
+        }
+        case EX_BETWEEN: {
+            Value l, lo, hi;
+            if (eval_expr(E, e->l, ctx, params, nparams, group, rep, &l) != 0) return -1;
+            if (eval_expr(E, e->r, ctx, params, nparams, group, rep, &lo) != 0) {
+                val_clear(&l);
+                return -1;
+            }
+            if (eval_expr(E, e->x, ctx, params, nparams, group, rep, &hi) != 0) {
+                val_clear(&l);
+                val_clear(&lo);
+                return -1;
+            }
+            int res;
+            if (l.type == VAL_NULL || lo.type == VAL_NULL || hi.type == VAL_NULL) {
+                res = -1;
+            } else {
+                int inr = val_cmp_nonnull(&l, &lo) >= 0 && val_cmp_nonnull(&l, &hi) <= 0;
+                res = e->negated ? !inr : inr;
+            }
+            val_clear(&l);
+            val_clear(&lo);
+            val_clear(&hi);
+            *out = res < 0 ? val_null() : val_bool(res);
+            return 0;
+        }
+        case EX_FUNC: {
+            if (is_agg_name(e->func)) {
+                if (!group) {
+                    char msg[128];
+                    snprintf(msg, sizeof(msg), "aggregate function %s is not allowed here", e->func);
+                    eng_error(E, "42803", msg);
+                    *out = val_null();
+                    return -1;
+                }
+                *out = eval_agg_func(E, e, ctx, params, nparams, group, rep);
+                return 0;
+            }
+            return eval_scalar_func(E, e, ctx, params, nparams, group, rep, out);
+        }
+    }
+    *out = val_null();
+    return 0;
+}
+
+/* ---------------- type coercion ---------------- */
+
+static int coerce_to(Engine *E, Value *v, ColType ct, const char *colname) {
+    if (v->type == VAL_NULL) return 0;
+    if (ct == CT_INT) {
+        if (v->type == VAL_INT) return 0;
+        if (v->type == VAL_BOOL) {
+            v->type = VAL_INT;
+            v->d = (double)v->i;
+            return 0;
+        }
+        if (v->type == VAL_FLOAT) {
+            long long x = (long long)v->d;
+            val_clear(v);
+            *v = val_int(x);
+            return 0;
+        }
+        if (v->type == VAL_TEXT) {
+            const char *s = v->s ? v->s : "";
+            while (*s && isspace((unsigned char)*s)) s++;
+            char *endp = nullptr;
+            errno = 0;
+            long long x = strtoll(s, &endp, 10);
+            if (endp == s || errno == ERANGE) {
+                char msg[256];
+                snprintf(msg, sizeof(msg), "invalid input syntax for type integer: \"%s\"", v->s ? v->s : "");
+                eng_error(E, "22P02", msg);
+                return -1;
+            }
+            while (endp && *endp && isspace((unsigned char)*endp)) endp++;
+            if (endp && *endp) {
+                char msg[256];
+                snprintf(msg, sizeof(msg), "invalid input syntax for type integer: \"%s\"", v->s ? v->s : "");
+                eng_error(E, "22P02", msg);
+                return -1;
+            }
+            val_clear(v);
+            *v = val_int(x);
+            return 0;
+        }
+    } else if (ct == CT_FLOAT) {
+        if (v->type == VAL_FLOAT) return 0;
+        if (v->type == VAL_INT || v->type == VAL_BOOL) {
+            double d = (double)v->i;
+            val_clear(v);
+            *v = val_float(d);
+            return 0;
+        }
+        if (v->type == VAL_TEXT) {
+            const char *s = v->s ? v->s : "";
+            char *endp = nullptr;
+            errno = 0;
+            double d = strtod(s, &endp);
+            if (endp == s || errno == ERANGE) {
+                char msg[256];
+                snprintf(msg, sizeof(msg), "invalid input syntax for type double precision: \"%s\"", v->s ? v->s : "");
+                eng_error(E, "22P02", msg);
+                return -1;
+            }
+            while (endp && *endp && isspace((unsigned char)*endp)) endp++;
+            if (endp && *endp) {
+                char msg[256];
+                snprintf(msg, sizeof(msg), "invalid input syntax for type double precision: \"%s\"", v->s ? v->s : "");
+                eng_error(E, "22P02", msg);
+                return -1;
+            }
+            val_clear(v);
+            *v = val_float(d);
+            return 0;
+        }
+    } else if (ct == CT_TEXT) {
+        if (v->type == VAL_TEXT) return 0;
+        Value t = render_value(v);
+        val_clear(v);
+        *v = t;
+        return 0;
+    } else if (ct == CT_BOOL) {
+        if (v->type == VAL_BOOL) return 0;
+        if (v->type == VAL_INT) {
+            int b = v->i != 0;
+            val_clear(v);
+            *v = val_bool(b);
+            return 0;
+        }
+        if (v->type == VAL_TEXT) {
+            const char *s = v->s ? v->s : "";
+            int b;
+            if (str_ieq(s, "t") || str_ieq(s, "true") || str_ieq(s, "1") || str_ieq(s, "yes") || str_ieq(s, "on") || str_ieq(s, "y")) b = 1;
+            else if (str_ieq(s, "f") || str_ieq(s, "false") || str_ieq(s, "0") || str_ieq(s, "no") || str_ieq(s, "off") || str_ieq(s, "n")) b = 0;
+            else {
+                char msg[256];
+                snprintf(msg, sizeof(msg), "invalid input syntax for type boolean: \"%s\"", s);
+                eng_error(E, "22P02", msg);
+                return -1;
+            }
+            val_clear(v);
+            *v = val_bool(b);
+            return 0;
+        }
+    }
+    char msg[256];
+    snprintf(msg, sizeof(msg), "invalid input for column \"%s\"", colname ? colname : "?");
+    eng_error(E, "22P02", msg);
+    return -1;
+}
+
+static ColType expr_type(Engine *E, Expr *e, RowCtx *ctx) {
+    if (!e) return CT_TEXT;
+    switch (e->kind) {
+        case EX_LIT:
+            if (e->lit.type == VAL_INT) return CT_INT;
+            if (e->lit.type == VAL_FLOAT) return CT_FLOAT;
+            if (e->lit.type == VAL_BOOL) return CT_BOOL;
+            return CT_TEXT;
+        case EX_COL: {
+            for (int i = 0; i < ctx->nb; i++) {
+                Binding *b = &ctx->b[i];
+                if (!b->tbl) continue;
+                if (e->tbl[0]) {
+                    const char *eff = b->alias[0] ? b->alias : b->tbl->name;
+                    if (!str_ieq(e->tbl, eff) && !str_ieq(e->tbl, b->tbl->name)) continue;
+                }
+                int ci = table_col_index(b->tbl, e->col);
+                if (ci >= 0) return b->tbl->cols[ci].type;
+            }
+            return CT_TEXT;
+        }
+        case EX_BINOP: {
+            if (strcmp(e->op, "=") == 0 || strcmp(e->op, "<>") == 0 || strcmp(e->op, "<") == 0 ||
+                strcmp(e->op, "<=") == 0 || strcmp(e->op, ">") == 0 || strcmp(e->op, ">=") == 0 ||
+                strcmp(e->op, "AND") == 0 || strcmp(e->op, "OR") == 0 || strstr(e->op, "LIKE") != nullptr) {
+                return CT_BOOL;
+            }
+            if (strcmp(e->op, "||") == 0) return CT_TEXT;
+            ColType lt = expr_type(E, e->l, ctx);
+            ColType rt = expr_type(E, e->r, ctx);
+            if (lt == CT_FLOAT || rt == CT_FLOAT) return CT_FLOAT;
+            return CT_INT;
+        }
+        case EX_UNOP:
+            if (strcmp(e->op, "NOT") == 0) return CT_BOOL;
+            return expr_type(E, e->l, ctx);
+        case EX_ISNULL:
+        case EX_IN:
+        case EX_BETWEEN:
+            return CT_BOOL;
+        case EX_FUNC: {
+            if (strcmp(e->func, "count") == 0 || strcmp(e->func, "length") == 0 || strcmp(e->func, "char_length") == 0 || strcmp(e->func, "octet_length") == 0) return CT_INT;
+            if (strcmp(e->func, "avg") == 0) return CT_FLOAT;
+            if (strcmp(e->func, "sum") == 0) return e->nargs > 0 ? expr_type(E, e->args[0], ctx) : CT_INT;
+            if (strcmp(e->func, "min") == 0 || strcmp(e->func, "max") == 0) return e->nargs > 0 ? expr_type(E, e->args[0], ctx) : CT_TEXT;
+            if (strcmp(e->func, "lower") == 0 || strcmp(e->func, "upper") == 0 || strcmp(e->func, "version") == 0 || strcmp(e->func, "now") == 0 || strcmp(e->func, "concat") == 0) return CT_TEXT;
+            if (strcmp(e->func, "abs") == 0 || strcmp(e->func, "round") == 0) return e->nargs > 0 ? expr_type(E, e->args[0], ctx) : CT_FLOAT;
+            return CT_TEXT;
+        }
+        default:
+            return CT_TEXT;
+    }
+}
+
+static int is_known_scalar_func(const char *f) {
+    static const char *fns[] = {"lower", "upper", "length", "char_length", "octet_length", "abs", "round",
+                                "concat", "coalesce", "version", "now", "current_timestamp", "greatest", "least", nullptr};
+    for (int i = 0; fns[i]; i++) {
+        if (strcmp(f, fns[i]) == 0) return 1;
+    }
+    return 0;
+}
+
+/* Static validation of an expression against the FROM bindings: catches
+ * unknown columns, unknown functions and illegal aggregates even when the
+ * table is empty (matching PostgreSQL's plan-time checking). */
+static int validate_expr(Engine *E, Expr *e, RowCtx *sample, int allow_agg) {
+    if (!e) return 0;
+    if (has_error(E)) return -1;
+    switch (e->kind) {
+        case EX_LIT:
+        case EX_PARAM:
+        case EX_STAR:
+            return 0;
+        case EX_COL: {
+            Value v;
+            if (lookup_column(E, e, sample, &v) != 0) return -1;
+            val_clear(&v);
+            return 0;
+        }
+        case EX_FUNC: {
+            if (is_agg_name(e->func)) {
+                if (!allow_agg) {
+                    char msg[160];
+                    snprintf(msg, sizeof(msg), "aggregate functions are not allowed in this context");
+                    eng_error(E, "42803", msg);
+                    return -1;
+                }
+                for (int i = 0; i < e->nargs; i++) {
+                    if (validate_expr(E, e->args[i], sample, 0) != 0) return -1;
+                }
+                return 0;
+            }
+            if (!is_known_scalar_func(e->func)) {
+                char msg[128];
+                snprintf(msg, sizeof(msg), "function %s does not exist", e->func);
+                eng_error(E, "42883", msg);
+                return -1;
+            }
+            for (int i = 0; i < e->nargs; i++) {
+                if (validate_expr(E, e->args[i], sample, allow_agg) != 0) return -1;
+            }
+            return 0;
+        }
+        case EX_BINOP: {
+            if (validate_expr(E, e->l, sample, allow_agg) != 0) return -1;
+            if (validate_expr(E, e->r, sample, allow_agg) != 0) return -1;
+            int is_cmp = strcmp(e->op, "=") == 0 || strcmp(e->op, "<>") == 0 || strcmp(e->op, "<") == 0 ||
+                         strcmp(e->op, "<=") == 0 || strcmp(e->op, ">") == 0 || strcmp(e->op, ">=") == 0;
+            if (is_cmp) {
+                Expr *colx = nullptr;
+                Expr *vx = nullptr;
+                if (e->l->kind == EX_COL && e->r->kind == EX_LIT) {
+                    colx = e->l;
+                    vx = e->r;
+                } else if (e->r->kind == EX_COL && e->l->kind == EX_LIT) {
+                    colx = e->r;
+                    vx = e->l;
+                }
+                if (colx && vx && vx->lit.type == VAL_TEXT) {
+                    ColType ct = expr_type(E, colx, sample);
+                    if (ct == CT_INT || ct == CT_FLOAT || ct == CT_BOOL) {
+                        Value tmp = val_copy(&vx->lit);
+                        if (coerce_to(E, &tmp, ct, colx->col) != 0) {
+                            val_clear(&tmp);
+                            return -1;
+                        }
+                        val_clear(&tmp);
+                    }
+                }
+            }
+            return 0;
+        }
+        case EX_UNOP:
+        case EX_ISNULL:
+            return validate_expr(E, e->l, sample, allow_agg);
+        case EX_IN: {
+            if (validate_expr(E, e->l, sample, allow_agg) != 0) return -1;
+            for (int i = 0; i < e->nlist; i++) {
+                if (validate_expr(E, e->list[i], sample, allow_agg) != 0) return -1;
+            }
+            return 0;
+        }
+        case EX_BETWEEN:
+            if (validate_expr(E, e->l, sample, allow_agg) != 0) return -1;
+            if (validate_expr(E, e->r, sample, allow_agg) != 0) return -1;
+            return validate_expr(E, e->x, sample, allow_agg);
+    }
+    return 0;
+}
+
+static void expr_default_name(Expr *e, char *out, size_t cap) {
+    if (!e) {
+        str_copy(out, cap, "?column?");
+        return;
+    }
+    if (e->kind == EX_COL) {
+        str_copy(out, cap, e->col);
+    } else if (e->kind == EX_FUNC) {
+        str_copy(out, cap, e->func);
+    } else {
+        str_copy(out, cap, "?column?");
+    }
+}
+
+/* ---------------- JOIN / FROM materialization ---------------- */
+
+static int collect_from(Engine *E, Stmt *s, Txn *t, TupList *out) {
+    Table *tables[CPG_MAX_FROM];
+    for (int i = 0; i < s->nfrom; i++) {
+        tables[i] = table_find(E, s->from[i].table);
+        if (!tables[i]) {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "relation \"%s\" does not exist", s->from[i].table);
+            eng_error(E, "42P01", msg);
+            return -1;
+        }
+    }
+    RowCtx base;
+    memset(&base, 0, sizeof(base));
+    tuplist_add(out, &base);
+    for (int fi = 0; fi < s->nfrom; fi++) {
+        Table *tbl = tables[fi];
+        TableRef *tr = &s->from[fi];
+        TupList next;
+        tuplist_init(&next);
+        for (int li = 0; li < out->n; li++) {
+            RowCtx *left = &out->ctxs[li];
+            int matched = 0;
+            for (int ri = 0; ri < tbl->nrows; ri++) {
+                Row *row = tbl->rows[ri];
+                if (!row) continue;
+                Version *v = row_get_visible(row, &t->snap, t->xid);
+                if (!v) continue;
+                RowCtx cand = *left;
+                Binding *b = &cand.b[cand.nb];
+                b->tbl = tbl;
+                b->row = row;
+                b->ver = v;
+                str_copy(b->alias, sizeof(b->alias), tr->alias);
+                cand.nb++;
+                int ok = 1;
+                if (tr->on) {
+                    Value cond;
+                    if (eval_expr(E, tr->on, &cand, nullptr, 0, nullptr, 0, &cond) != 0) {
+                        tuplist_free(&next);
+                        return -1;
+                    }
+                    int bv = 0;
+                    if (value_to_bool(&cond, &bv) < 0) ok = 0;
+                    else ok = bv;
+                    val_clear(&cond);
+                }
+                if (ok) {
+                    matched = 1;
+                    tuplist_add(&next, &cand);
+                }
+            }
+            if (!matched && tr->join_type == 2) {
+                RowCtx cand = *left;
+                Binding *b = &cand.b[cand.nb];
+                b->tbl = tbl;
+                b->row = nullptr;
+                b->ver = nullptr;
+                str_copy(b->alias, sizeof(b->alias), tr->alias);
+                cand.nb++;
+                tuplist_add(&next, &cand);
+            }
+        }
+        tuplist_free(out);
+        *out = next;
+        if (has_error(E)) return -1;
+    }
+    return 0;
+}
+
+/* ---------------- index planning ---------------- */
+
+typedef struct {
+    int usable;
+    Index *ix;
+    Table *tbl;
+    int col;
+    int has_lo;
+    int has_hi;
+    Value lo;
+    Value hi;
+    int lo_incl;
+    int hi_incl;
+    char desc[128];
+} IndexPlan;
+
+static int expr_const_value(Engine *E, Expr *e, Value **params, int nparams, Value *out) {
+    if (!e) return 0;
+    if (e->kind == EX_LIT) {
+        *out = val_copy(&e->lit);
+        return 1;
+    }
+    if (e->kind == EX_PARAM && params && e->param >= 1 && e->param <= nparams) {
+        *out = val_copy(params[e->param - 1]);
+        return 1;
+    }
+    if (e->kind == EX_UNOP && strcmp(e->op, "-") == 0 && e->l && e->l->kind == EX_LIT &&
+        (e->l->lit.type == VAL_INT || e->l->lit.type == VAL_FLOAT)) {
+        if (e->l->lit.type == VAL_INT) *out = val_int(-e->l->lit.i);
+        else *out = val_float(-e->l->lit.d);
+        return 1;
+    }
+    (void)E;
+    return 0;
+}
+
+static int plan_index(Engine *E, Stmt *s, Value **params, int nparams, IndexPlan *plan) {
+    memset(plan, 0, sizeof(*plan));
+    if (s->nfrom != 1 || !s->where) return 0;
+    Table *tbl = table_find(E, s->from[0].table);
+    if (!tbl || tbl->nidx == 0) return 0;
+    /* flatten AND conjuncts */
+    Expr *stack[64];
+    int sp = 0;
+    Expr *conj[64];
+    int nc = 0;
+    stack[sp++] = s->where;
+    while (sp > 0 && nc < 64) {
+        Expr *e = stack[--sp];
+        if (e->kind == EX_BINOP && strcmp(e->op, "AND") == 0) {
+            if (sp + 2 <= 64) {
+                stack[sp++] = e->l;
+                stack[sp++] = e->r;
+            }
+        } else {
+            conj[nc++] = e;
+        }
+    }
+    for (int i = 0; i < nc; i++) {
+        Expr *e = conj[i];
+        if (e->kind != EX_BINOP) continue;
+        const char *op = e->op;
+        if (strcmp(op, "=") != 0 && strcmp(op, "<") != 0 && strcmp(op, "<=") != 0 &&
+            strcmp(op, ">") != 0 && strcmp(op, ">=") != 0) continue;
+        Expr *colside = nullptr;
+        Expr *valexpr = nullptr;
+        int flipped = 0;
+        if (e->l && e->l->kind == EX_COL && !e->l->tbl[0]) {
+            colside = e->l;
+            valexpr = e->r;
+        } else if (e->r && e->r->kind == EX_COL && !e->r->tbl[0]) {
+            colside = e->r;
+            valexpr = e->l;
+            flipped = 1;
+        } else {
+            continue;
+        }
+        Value v;
+        if (!expr_const_value(E, valexpr, params, nparams, &v)) continue;
+        int ci = table_col_index(tbl, colside->col);
+        if (ci < 0) {
+            val_clear(&v);
+            continue;
+        }
+        Index *ix = index_find_on(E, tbl->id, ci);
+        if (!ix) {
+            val_clear(&v);
+            continue;
+        }
+        char cop[4];
+        str_copy(cop, sizeof(cop), op);
+        if (flipped) {
+            if (strcmp(cop, "<") == 0) str_copy(cop, sizeof(cop), ">");
+            else if (strcmp(cop, ">") == 0) str_copy(cop, sizeof(cop), "<");
+            else if (strcmp(cop, "<=") == 0) str_copy(cop, sizeof(cop), ">=");
+            else if (strcmp(cop, ">=") == 0) str_copy(cop, sizeof(cop), "<=");
+        }
+        if (coerce_to(E, &v, tbl->cols[ci].type, tbl->cols[ci].name) != 0) {
+            val_clear(&v);
+            E->err_code[0] = '\0';
+            E->err_msg[0] = '\0';
+            continue;
+        }
+        if (v.type == VAL_NULL) {
+            val_clear(&v);
+            continue;
+        }
+        if (!plan->usable) {
+            plan->usable = 1;
+            plan->ix = ix;
+            plan->tbl = tbl;
+            plan->col = ci;
+        }
+        if (plan->ix != ix) {
+            val_clear(&v);
+            continue;
+        }
+        if (strcmp(cop, "=") == 0) {
+            if (!plan->has_lo || val_cmp_nonnull(&v, &plan->lo) > 0) {
+                if (plan->has_lo) val_clear(&plan->lo);
+                plan->lo = val_copy(&v);
+                plan->lo_incl = 1;
+                plan->has_lo = 1;
+            }
+            if (!plan->has_hi || val_cmp_nonnull(&v, &plan->hi) < 0) {
+                if (plan->has_hi) val_clear(&plan->hi);
+                plan->hi = val_copy(&v);
+                plan->hi_incl = 1;
+                plan->has_hi = 1;
+            }
+            snprintf(plan->desc, sizeof(plan->desc), "Index Cond: (%s = %s)", tbl->cols[ci].name, ix->name);
+        } else if (strcmp(cop, ">") == 0 || strcmp(cop, ">=") == 0) {
+            int incl = strcmp(cop, ">=") == 0;
+            if (!plan->has_lo || val_cmp_nonnull(&v, &plan->lo) > 0) {
+                if (plan->has_lo) val_clear(&plan->lo);
+                plan->lo = val_copy(&v);
+                plan->lo_incl = incl;
+                plan->has_lo = 1;
+            } else if (val_cmp_nonnull(&v, &plan->lo) == 0) {
+                plan->lo_incl = plan->lo_incl && incl;
+            }
+        } else {
+            int incl = strcmp(cop, "<=") == 0;
+            if (!plan->has_hi || val_cmp_nonnull(&v, &plan->hi) < 0) {
+                if (plan->has_hi) val_clear(&plan->hi);
+                plan->hi = val_copy(&v);
+                plan->hi_incl = incl;
+                plan->has_hi = 1;
+            } else if (val_cmp_nonnull(&v, &plan->hi) == 0) {
+                plan->hi_incl = plan->hi_incl && incl;
+            }
+        }
+        val_clear(&v);
+    }
+    if (plan->usable && plan->has_lo && plan->has_hi && val_cmp_nonnull(&plan->lo, &plan->hi) > 0) {
+        plan->usable = 2; /* provably empty range */
+    }
+    return plan->usable;
+}
+
+/* Fetch visible rows for the FROM clause, using an index when planned. */
+static int scan_single_table(Engine *E, Stmt *s, Txn *t, Value **params, int nparams, IndexPlan *plan, TupList *out) {
+    if (s->nfrom != 1) return collect_from(E, s, t, out);
+    Table *tbl = table_find(E, s->from[0].table);
+    if (!tbl) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "relation \"%s\" does not exist", s->from[0].table);
+        eng_error(E, "42P01", msg);
+        return -1;
+    }
+    RowCtx base;
+    memset(&base, 0, sizeof(base));
+    if (plan && plan->usable == 2) return 0;
+    if (plan && plan->usable == 1) {
+        int *rowids = nullptr;
+        int n = 0;
+        index_range(plan->ix, plan->has_lo ? &plan->lo : nullptr, plan->lo_incl,
+                    plan->has_hi ? &plan->hi : nullptr, plan->hi_incl, &rowids, &n);
+        int *seen = (int *)malloc(sizeof(int) * (size_t)(n > 0 ? n : 1));
+        int nseen = 0;
+        for (int i = 0; i < n; i++) {
+            int rid = rowids[i];
+            int dup = 0;
+            for (int k = 0; k < nseen; k++) {
+                if (seen[k] == rid) {
+                    dup = 1;
+                    break;
+                }
+            }
+            if (dup) continue;
+            seen[nseen++] = rid;
+            Row *row = table_get_row(tbl, rid);
+            if (!row) continue;
+            Version *v = row_get_visible(row, &t->snap, t->xid);
+            if (!v) continue;
+            if (plan->col >= v->nvals || v->vals[plan->col].type == VAL_NULL) continue;
+            if (plan->has_lo) {
+                int c = val_cmp_nonnull(&v->vals[plan->col], &plan->lo);
+                if (c < 0 || (c == 0 && !plan->lo_incl)) continue;
+            }
+            if (plan->has_hi) {
+                int c = val_cmp_nonnull(&v->vals[plan->col], &plan->hi);
+                if (c > 0 || (c == 0 && !plan->hi_incl)) continue;
+            }
+            RowCtx ctx = base;
+            Binding *b = &ctx.b[0];
+            b->tbl = tbl;
+            b->row = row;
+            b->ver = v;
+            str_copy(b->alias, sizeof(b->alias), s->from[0].alias);
+            ctx.nb = 1;
+            tuplist_add(out, &ctx);
+        }
+        free(seen);
+        free(rowids);
+        return 0;
+    }
+    for (int ri = 0; ri < tbl->nrows; ri++) {
+        Row *row = tbl->rows[ri];
+        if (!row) continue;
+        Version *v = row_get_visible(row, &t->snap, t->xid);
+        if (!v) continue;
+        RowCtx ctx = base;
+        Binding *b = &ctx.b[0];
+        b->tbl = tbl;
+        b->row = row;
+        b->ver = v;
+        str_copy(b->alias, sizeof(b->alias), s->from[0].alias);
+        ctx.nb = 1;
+        tuplist_add(out, &ctx);
+    }
+    return 0;
+}
+
+/* ---------------- result sorting / distinct ---------------- */
+
+static int g_sort_n = 0;
+static Value **g_sort_keys = nullptr; /* [row][n] */
+static int g_sort_desc[CPG_MAX_SORT];
+static int g_sort_nulls_first[CPG_MAX_SORT];
+
+static int sort_cmp(const void *pa, const void *pb) {
+    int a = *(const int *)pa;
+    int b = *(const int *)pb;
+    for (int i = 0; i < g_sort_n; i++) {
+        Value *va = &g_sort_keys[a][i];
+        Value *vb = &g_sort_keys[b][i];
+        int an = va->type == VAL_NULL;
+        int bn = vb->type == VAL_NULL;
+        if (an && bn) continue;
+        int c;
+        if (an) c = g_sort_nulls_first[i] ? -1 : 1;
+        else if (bn) c = g_sort_nulls_first[i] ? 1 : -1;
+        else {
+            c = val_cmp_nonnull(va, vb);
+            if (g_sort_desc[i]) c = -c;
+        }
+        if (c != 0) return c;
+    }
+    return a - b;
+}
+
+static void sort_result(Result *r, Value **keys, int nsort, int *desc, int *nulls_first) {
+    g_sort_n = nsort;
+    g_sort_keys = keys;
+    for (int i = 0; i < nsort; i++) {
+        g_sort_desc[i] = desc[i];
+        g_sort_nulls_first[i] = nulls_first[i];
+    }
+    int *idx = (int *)malloc(sizeof(int) * (size_t)(r->nrows > 0 ? r->nrows : 1));
+    for (int i = 0; i < r->nrows; i++) idx[i] = i;
+    qsort(idx, (size_t)r->nrows, sizeof(int), sort_cmp);
+    Value **newrows = (Value **)malloc(sizeof(Value *) * (size_t)(r->nrows > 0 ? r->nrows : 1));
+    for (int i = 0; i < r->nrows; i++) newrows[i] = r->rows[idx[i]];
+    memcpy(r->rows, newrows, sizeof(Value *) * (size_t)r->nrows);
+    free(newrows);
+    free(idx);
+    g_sort_keys = nullptr;
+}
+
+static int dedupe_result(Result *r) {
+    int kept = 0;
+    for (int i = 0; i < r->nrows; i++) {
+        Buf key;
+        buf_init(&key);
+        for (int c = 0; c < r->ncols; c++) enc_val(&key, &r->rows[i][c]);
+        int dup = 0;
+        for (int j = 0; j < kept; j++) {
+            Buf k2;
+            buf_init(&k2);
+            for (int c = 0; c < r->ncols; c++) enc_val(&k2, &r->rows[j][c]);
+            if (k2.len == key.len && memcmp(k2.data, key.data, key.len) == 0) dup = 1;
+            buf_free(&k2);
+            if (dup) break;
+        }
+        if (dup) {
+            for (int c = 0; c < r->ncols; c++) val_clear(&r->rows[i][c]);
+            free(r->rows[i]);
+            r->rows[i] = nullptr;
+        } else {
+            if (kept != i) r->rows[kept] = r->rows[i];
+            kept++;
+        }
+        buf_free(&key);
+    }
+    r->nrows = kept;
+    return 0;
+}
+
+/* ---------------- SELECT ---------------- */
+
+typedef struct {
+    char *key;
+    int keylen;
+    int *tuples;
+    int ntup;
+    int cap;
+    int next;
+} Group;
+
+static char *group_key_for(Engine *E, Stmt *s, RowCtx *ctx, Value **params, int nparams, int *outlen) {
+    Buf b;
+    buf_init(&b);
+    for (int i = 0; i < s->ngroup; i++) {
+        Value v;
+        if (eval_expr(E, s->group_by[i], ctx, params, nparams, nullptr, 0, &v) != 0) {
+            buf_free(&b);
+            return nullptr;
+        }
+        enc_val(&b, &v);
+        val_clear(&v);
+    }
+    *outlen = (int)b.len;
+    return b.data ? b.data : xstrdup("");
+}
+
+static int select_has_agg(Stmt *s) {
+    for (int i = 0; i < s->nitems; i++) {
+        if (!s->items[i].is_star && contains_agg(s->items[i].expr)) return 1;
+    }
+    if (contains_agg(s->having)) return 1;
+    for (int i = 0; i < s->norder; i++) {
+        if (contains_agg(s->order[i].expr)) return 1;
+    }
+    return 0;
+}
+
+static int expand_select_items(Engine *E, Stmt *s, RowCtx *ctx, SelectItem **out_items, int *out_n) {
+    SelectItem *items = nullptr;
+    int n = 0;
+    for (int i = 0; i < s->nitems; i++) {
+        if (!s->items[i].is_star) {
+            items = (SelectItem *)xrealloc(items, sizeof(SelectItem) * (size_t)(n + 1));
+            items[n] = s->items[i];
+            items[n].is_star = 0;
+            items[n].expr = expr_clone(s->items[i].expr);
+            n++;
+            continue;
+        }
+        int found = 0;
+        for (int bi = 0; bi < ctx->nb; bi++) {
+            Binding *b = &ctx->b[bi];
+            if (!b->tbl) continue;
+            const char *eff = b->alias[0] ? b->alias : b->tbl->name;
+            if (s->items[i].star_table_only && !str_ieq(s->items[i].alias, eff) && !str_ieq(s->items[i].alias, b->tbl->name)) continue;
+            found = 1;
+            for (int c = 0; c < b->tbl->ncols; c++) {
+                items = (SelectItem *)xrealloc(items, sizeof(SelectItem) * (size_t)(n + 1));
+                memset(&items[n], 0, sizeof(SelectItem));
+                items[n].expr = expr_new(EX_COL);
+                str_copy(items[n].expr->col, sizeof(items[n].expr->col), b->tbl->cols[c].name);
+                str_copy(items[n].expr->tbl, sizeof(items[n].expr->tbl), eff);
+                items[n].is_star = 0;
+                n++;
+            }
+        }
+        if (!found) {
+            char msg[256];
+            if (s->items[i].star_table_only) snprintf(msg, sizeof(msg), "missing FROM-clause entry for table \"%s\"", s->items[i].alias);
+            else snprintf(msg, sizeof(msg), "SELECT * with no tables specified is not valid");
+            eng_error(E, "42P01", msg);
+            for (int k = 0; k < n; k++) {
+                if (items[k].expr && items[k].expr->kind == EX_COL && k < n) {
+                    /* only free synthesized ones (safe to leave to stmt cleanup? free all) */
+                }
+            }
+            *out_items = nullptr;
+            *out_n = 0;
+            return -1;
+        }
+    }
+    *out_items = items;
+    *out_n = n;
+    return 0;
+}
+
+static void free_expanded_items(SelectItem *items, int n) {
+    for (int i = 0; i < n; i++) expr_free(items[i].expr);
+    free(items);
+}
+
+static int exec_select(Engine *E, Session *S, Stmt *s, Value **params, int nparams, Result *res) {
+    result_init(res);
+    res->is_rows = 1;
+    RowCtx vsample;
+    memset(&vsample, 0, sizeof(vsample));
+    for (int i = 0; i < s->nfrom && i < CPG_MAX_FROM; i++) {
+        Table *t = table_find(E, s->from[i].table);
+        if (!t) {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "relation \"%s\" does not exist", s->from[i].table);
+            eng_error(E, "42P01", msg);
+            return -1;
+        }
+        vsample.b[vsample.nb].tbl = t;
+        vsample.b[vsample.nb].row = nullptr;
+        vsample.b[vsample.nb].ver = nullptr;
+        str_copy(vsample.b[vsample.nb].alias, sizeof(vsample.b[vsample.nb].alias), s->from[i].alias);
+        vsample.nb++;
+    }
+    if (validate_expr(E, s->where, &vsample, 0) != 0) return -1;
+    for (int i = 0; i < s->ngroup; i++) {
+        if (validate_expr(E, s->group_by[i], &vsample, 0) != 0) return -1;
+    }
+    if (validate_expr(E, s->having, &vsample, 1) != 0) return -1;
+    for (int i = 0; i < s->norder; i++) {
+        if (validate_expr(E, s->order[i].expr, &vsample, 1) != 0) return -1;
+    }
+    IndexPlan plan;
+    plan_index(E, s, params, nparams, &plan);
+    TupList rows;
+    tuplist_init(&rows);
+    if (scan_single_table(E, s, &S->txn, params, nparams, &plan, &rows) != 0) {
+        tuplist_free(&rows);
+        return -1;
+    }
+    /* WHERE filter */
+    if (s->where) {
+        int w = 0;
+        for (int i = 0; i < rows.n; i++) {
+            Value cond;
+            if (eval_expr(E, s->where, &rows.ctxs[i], params, nparams, nullptr, 0, &cond) != 0) {
+                tuplist_free(&rows);
+                return -1;
+            }
+            int bv = 0;
+            if (value_to_bool(&cond, &bv) == 0 && bv) {
+                rows.ctxs[w++] = rows.ctxs[i];
+            }
+            val_clear(&cond);
+        }
+        rows.n = w;
+    }
+    /* expand * */
+    RowCtx sample = vsample;
+    if (rows.n > 0) sample = rows.ctxs[0];
+    SelectItem *items = nullptr;
+    int nitems = 0;
+    if (s->nfrom == 0) {
+        /* build dummy bindings for star validation */
+        sample.nb = 0;
+    }
+    if (expand_select_items(E, s, &sample, &items, &nitems) != 0) {
+        tuplist_free(&rows);
+        return -1;
+    }
+    for (int i = 0; i < nitems; i++) {
+        if (validate_expr(E, items[i].expr, &vsample, 1) != 0) {
+            free_expanded_items(items, nitems);
+            tuplist_free(&rows);
+            return -1;
+        }
+    }
+    /* columns */
+    for (int i = 0; i < nitems; i++) {
+        char nm[64];
+        if (items[i].alias[0]) str_copy(nm, sizeof(nm), items[i].alias);
+        else expr_default_name(items[i].expr, nm, sizeof(nm));
+        ColType ct = expr_type(E, items[i].expr, &sample);
+        result_add_col(res, nm, ct);
+    }
+    int is_agg = select_has_agg(s) || s->ngroup > 0;
+    /* ORDER BY alias/ordinal resolution helper */
+    int nsort = s->norder;
+    /* projection + aggregation */
+    TupList empty_group;
+    tuplist_init(&empty_group);
+    if (!is_agg) {
+        for (int r = 0; r < rows.n; r++) {
+            Value *outrow = (Value *)calloc((size_t)(nitems > 0 ? nitems : 1), sizeof(Value));
+            for (int i = 0; i < nitems; i++) {
+                if (eval_expr(E, items[i].expr, &rows.ctxs[r], params, nparams, nullptr, 0, &outrow[i]) != 0) {
+                    for (int c = 0; c < i; c++) val_clear(&outrow[c]);
+                    free(outrow);
+                    free_expanded_items(items, nitems);
+                    tuplist_free(&rows);
+                    return -1;
+                }
+            }
+            result_add_row(res, outrow);
+        }
+    } else {
+        /* grouping */
+        int ng = 0;
+        Group *groups = nullptr;
+        int gcap = 0;
+        if (s->ngroup == 0) {
+            Group g;
+            memset(&g, 0, sizeof(g));
+            g.key = xstrdup("");
+            g.ntup = rows.n;
+            g.cap = rows.n > 0 ? rows.n : 1;
+            g.tuples = (int *)malloc(sizeof(int) * (size_t)g.cap);
+            for (int i = 0; i < rows.n; i++) g.tuples[i] = i;
+            groups = (Group *)malloc(sizeof(Group));
+            groups[0] = g;
+            ng = 1;
+            gcap = 1;
+        } else {
+            int hcap = 64;
+            while (hcap < rows.n * 2) hcap *= 2;
+            int *buckets = (int *)malloc(sizeof(int) * (size_t)hcap);
+            for (int i = 0; i < hcap; i++) buckets[i] = -1;
+            for (int r = 0; r < rows.n; r++) {
+                int klen = 0;
+                char *key = group_key_for(E, s, &rows.ctxs[r], params, nparams, &klen);
+                if (!key) {
+                    for (int i = 0; i < ng; i++) {
+                        free(groups[i].key);
+                        free(groups[i].tuples);
+                    }
+                    free(groups);
+                    free(buckets);
+                    free_expanded_items(items, nitems);
+                    tuplist_free(&rows);
+                    return -1;
+                }
+                int hash = 2166136261u;
+                for (int k = 0; k < klen; k++) {
+                    hash ^= (unsigned char)key[k];
+                    hash *= 16777619u;
+                }
+                int b = hash & (hcap - 1);
+                int found = -1;
+                for (int gi = buckets[b]; gi != -1; gi = groups[gi].next) {
+                    if (groups[gi].keylen == klen && memcmp(groups[gi].key, key, (size_t)klen) == 0) {
+                        found = gi;
+                        break;
+                    }
+                }
+                if (found < 0) {
+                    if (ng >= gcap) {
+                        gcap = gcap ? gcap * 2 : 16;
+                        groups = (Group *)xrealloc(groups, sizeof(Group) * (size_t)gcap);
+                    }
+                    Group *g = &groups[ng];
+                    memset(g, 0, sizeof(Group));
+                    g->key = key;
+                    g->keylen = klen;
+                    g->next = buckets[b];
+                    buckets[b] = ng;
+                    found = ng++;
+                } else {
+                    free(key);
+                }
+                Group *g = &groups[found];
+                if (g->ntup >= g->cap) {
+                    g->cap = g->cap ? g->cap * 2 : 8;
+                    g->tuples = (int *)xrealloc(g->tuples, sizeof(int) * (size_t)g->cap);
+                }
+                g->tuples[g->ntup++] = r;
+            }
+            free(buckets);
+        }
+        for (int gi = 0; gi < ng; gi++) {
+            Group *g = &groups[gi];
+            TupList gl;
+            gl.ctxs = (RowCtx *)malloc(sizeof(RowCtx) * (size_t)(g->ntup > 0 ? g->ntup : 1));
+            gl.n = g->ntup;
+            gl.cap = g->ntup;
+            for (int k = 0; k < g->ntup; k++) gl.ctxs[k] = rows.ctxs[g->tuples[k]];
+            int rep = 0;
+            if (s->having) {
+                Value hv;
+                if (eval_expr(E, s->having, &rows.ctxs[0], params, nparams, &gl, rep, &hv) != 0) {
+                    free(gl.ctxs);
+                    for (int i = 0; i < ng; i++) {
+                        free(groups[i].key);
+                        free(groups[i].tuples);
+                    }
+                    free(groups);
+                    free_expanded_items(items, nitems);
+                    tuplist_free(&rows);
+                    return -1;
+                }
+                int hb = 0;
+                int ok = value_to_bool(&hv, &hb) == 0 && hb;
+                val_clear(&hv);
+                if (!ok) {
+                    free(gl.ctxs);
+                    continue;
+                }
+            }
+            Value *outrow = (Value *)calloc((size_t)(nitems > 0 ? nitems : 1), sizeof(Value));
+            for (int i = 0; i < nitems; i++) {
+                if (eval_expr(E, items[i].expr, &rows.ctxs[0], params, nparams, &gl, rep, &outrow[i]) != 0) {
+                    for (int c = 0; c < i; c++) val_clear(&outrow[c]);
+                    free(outrow);
+                    free(gl.ctxs);
+                    for (int k = 0; k < ng; k++) {
+                        free(groups[k].key);
+                        free(groups[k].tuples);
+                    }
+                    free(groups);
+                    free_expanded_items(items, nitems);
+                    tuplist_free(&rows);
+                    return -1;
+                }
+            }
+            result_add_row(res, outrow);
+            free(gl.ctxs);
+        }
+        for (int i = 0; i < ng; i++) {
+            free(groups[i].key);
+            free(groups[i].tuples);
+        }
+        free(groups);
+    }
+    tuplist_free(&empty_group);
+    /* ORDER BY */
+    if (nsort > 0 && res->nrows > 0) {
+        if (nsort > CPG_MAX_SORT) nsort = CPG_MAX_SORT;
+        Value **keys = (Value **)malloc(sizeof(Value *) * (size_t)res->nrows);
+        int *desc = (int *)malloc(sizeof(int) * (size_t)nsort);
+        int *nf = (int *)malloc(sizeof(int) * (size_t)nsort);
+        /* re-map rows to source tuples for expression evaluation when possible */
+        for (int i = 0; i < nsort; i++) {
+            desc[i] = s->order[i].desc;
+            nf[i] = s->order[i].has_nulls_order ? s->order[i].nulls_first : (s->order[i].desc ? 1 : 0);
+        }
+        int order_ordinal = 1;
+        for (int i = 0; i < nsort; i++) {
+            Expr *oe = s->order[i].expr;
+            if (oe->kind == EX_LIT && oe->lit.type == VAL_INT) {
+                order_ordinal = (int)oe->lit.i;
+                if (order_ordinal < 1 || order_ordinal > res->ncols) order_ordinal = 0;
+                continue;
+            }
+            order_ordinal = 0;
+        }
+        (void)order_ordinal;
+        for (int r = 0; r < res->nrows; r++) {
+            keys[r] = (Value *)calloc((size_t)nsort, sizeof(Value));
+        }
+        if (!is_agg && res->nrows == rows.n) {
+            /* results are in the same order as tuples */
+            for (int r = 0; r < res->nrows; r++) {
+                for (int i = 0; i < nsort; i++) {
+                    Expr *oe = s->order[i].expr;
+                    if (oe->kind == EX_LIT && oe->lit.type == VAL_INT && oe->lit.i >= 1 && oe->lit.i <= res->ncols) {
+                        keys[r][i] = val_copy(&res->rows[r][(int)oe->lit.i - 1]);
+                    } else if (oe->kind == EX_COL && !oe->tbl[0]) {
+                        int matched_col = -1;
+                        for (int c = 0; c < res->ncols; c++) {
+                            if (str_ieq(res->colnames[c], oe->col)) {
+                                matched_col = c;
+                                break;
+                            }
+                        }
+                        if (matched_col >= 0) {
+                            keys[r][i] = val_copy(&res->rows[r][matched_col]);
+                        } else if (eval_expr(E, oe, &rows.ctxs[r], params, nparams, nullptr, 0, &keys[r][i]) != 0) {
+                            /* error */
+                            break;
+                        }
+                    } else if (eval_expr(E, oe, &rows.ctxs[r], params, nparams, nullptr, 0, &keys[r][i]) != 0) {
+                        break;
+                    }
+                }
+            }
+        } else {
+            /* fallback: order by output columns/aliases only */
+            for (int r = 0; r < res->nrows; r++) {
+                for (int i = 0; i < nsort; i++) {
+                    Expr *oe = s->order[i].expr;
+                    int col = -1;
+                    if (oe->kind == EX_LIT && oe->lit.type == VAL_INT && oe->lit.i >= 1 && oe->lit.i <= res->ncols) {
+                        col = (int)oe->lit.i - 1;
+                    } else if (oe->kind == EX_COL) {
+                        for (int c = 0; c < res->ncols; c++) {
+                            if (str_ieq(res->colnames[c], oe->col)) {
+                                col = c;
+                                break;
+                            }
+                        }
+                    }
+                    if (col >= 0) keys[r][i] = val_copy(&res->rows[r][col]);
+                    else keys[r][i] = val_null();
+                }
+            }
+        }
+        if (has_error(E)) {
+            for (int r = 0; r < res->nrows; r++) {
+                for (int i = 0; i < nsort; i++) val_clear(&keys[r][i]);
+                free(keys[r]);
+            }
+            free(keys);
+            free(desc);
+            free(nf);
+            free_expanded_items(items, nitems);
+            tuplist_free(&rows);
+            return -1;
+        }
+        sort_result(res, keys, nsort, desc, nf);
+        for (int r = 0; r < res->nrows; r++) {
+            for (int i = 0; i < nsort; i++) val_clear(&keys[r][i]);
+            free(keys[r]);
+        }
+        free(keys);
+        free(desc);
+        free(nf);
+    }
+    /* DISTINCT */
+    if (s->distinct && res->nrows > 1) dedupe_result(res);
+    /* LIMIT / OFFSET */
+    long long lim = -1;
+    long long off = 0;
+    if (s->limit) {
+        Value v;
+        if (eval_expr(E, s->limit, &sample, params, nparams, nullptr, 0, &v) != 0) {
+            free_expanded_items(items, nitems);
+            tuplist_free(&rows);
+            return -1;
+        }
+        if (v.type != VAL_NULL) {
+            if (coerce_to(E, &v, CT_INT, "limit") != 0) {
+                val_clear(&v);
+                free_expanded_items(items, nitems);
+                tuplist_free(&rows);
+                return -1;
+            }
+            lim = v.i;
+        }
+        val_clear(&v);
+    }
+    if (s->offset) {
+        Value v;
+        if (eval_expr(E, s->offset, &sample, params, nparams, nullptr, 0, &v) != 0) {
+            free_expanded_items(items, nitems);
+            tuplist_free(&rows);
+            return -1;
+        }
+        if (v.type != VAL_NULL) {
+            if (coerce_to(E, &v, CT_INT, "offset") != 0) {
+                val_clear(&v);
+                free_expanded_items(items, nitems);
+                tuplist_free(&rows);
+                return -1;
+            }
+            off = v.i;
+        }
+        val_clear(&v);
+    }
+    if (off > 0 || lim >= 0) {
+        int start = (int)(off > res->nrows ? res->nrows : off);
+        int end = res->nrows;
+        if (lim >= 0 && start + lim < end) end = start + (int)lim;
+        int w = 0;
+        for (int i = start; i < end; i++) {
+            res->rows[w] = res->rows[i];
+            if (w != i) res->rows[i] = nullptr;
+            w++;
+        }
+        for (int i = w; i < res->nrows; i++) {
+            if (res->rows[i]) {
+                for (int c = 0; c < res->ncols; c++) val_clear(&res->rows[i][c]);
+                free(res->rows[i]);
+                res->rows[i] = nullptr;
+            }
+        }
+        res->nrows = w;
+    }
+    snprintf(res->tag, sizeof(res->tag), "SELECT %d", res->nrows);
+    free_expanded_items(items, nitems);
+    tuplist_free(&rows);
+    return 0;
+}
+
+/* ---------------- DML ---------------- */
+
+static int exec_insert(Engine *E, Session *S, Stmt *s, Value **params, int nparams, Result *res) {
+    result_init(res);
+    Table *tbl = table_find(E, s->table);
+    if (!tbl) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "relation \"%s\" does not exist", s->table);
+        eng_error(E, "42P01", msg);
+        return -1;
+    }
+    int colmap[CPG_MAX_COLS];
+    int ncolmap = 0;
+    if (s->nins_cols > 0) {
+        for (int i = 0; i < s->nins_cols; i++) {
+            int ci = table_col_index(tbl, s->ins_cols[i]);
+            if (ci < 0) {
+                char msg[256];
+                snprintf(msg, sizeof(msg), "column \"%s\" of relation \"%s\" does not exist", s->ins_cols[i], tbl->name);
+                eng_error(E, "42703", msg);
+                return -1;
+            }
+            for (int k = 0; k < ncolmap; k++) {
+                if (colmap[k] == ci) {
+                    char msg[256];
+                    snprintf(msg, sizeof(msg), "column \"%s\" specified more than once", s->ins_cols[i]);
+                    eng_error(E, "42701", msg);
+                    return -1;
+                }
+            }
+            colmap[ncolmap++] = ci;
+        }
+    } else {
+        for (int i = 0; i < tbl->ncols; i++) colmap[ncolmap++] = i;
+    }
+    RowCtx empty;
+    memset(&empty, 0, sizeof(empty));
+    int inserted = 0;
+    for (int r = 0; r < s->nins_rows; r++) {
+        if (s->ins_rowlens[r] != ncolmap) {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "INSERT has %d expressions but %d target columns", s->ins_rowlens[r], ncolmap);
+            eng_error(E, "42601", msg);
+            return -1;
+        }
+        Value *vals = (Value *)calloc((size_t)(tbl->ncols > 0 ? tbl->ncols : 1), sizeof(Value));
+        for (int c = 0; c < tbl->ncols; c++) {
+            vals[c] = val_null();
+            if (tbl->cols[c].has_default) vals[c] = val_copy(&tbl->cols[c].defval);
+        }
+        for (int i = 0; i < ncolmap; i++) {
+            int c = colmap[i];
+            Value v;
+            if (eval_expr(E, s->ins_rows[r][i], &empty, params, nparams, nullptr, 0, &v) != 0) {
+                free_vals(vals, tbl->ncols);
+                return -1;
+            }
+            if (coerce_to(E, &v, tbl->cols[c].type, tbl->cols[c].name) != 0) {
+                val_clear(&v);
+                free_vals(vals, tbl->ncols);
+                return -1;
+            }
+            val_clear(&vals[c]);
+            vals[c] = v;
+        }
+        if (mvcc_insert(E, &S->txn, tbl, vals, tbl->ncols, nullptr) != 0) {
+            return -1;
+        }
+        inserted++;
+    }
+    snprintf(res->tag, sizeof(res->tag), "INSERT 0 %d", inserted);
+    return 0;
+}
+
+static int exec_update(Engine *E, Session *S, Stmt *s, Value **params, int nparams, Result *res) {
+    result_init(res);
+    Table *tbl = table_find(E, s->table);
+    if (!tbl) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "relation \"%s\" does not exist", s->table);
+        eng_error(E, "42P01", msg);
+        return -1;
+    }
+    for (int i = 0; i < s->nsets; i++) {
+        if (table_col_index(tbl, s->sets[i].col) < 0) {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "column \"%s\" of relation \"%s\" does not exist", s->sets[i].col, tbl->name);
+            eng_error(E, "42703", msg);
+            return -1;
+        }
+    }
+    TupList rows;
+    tuplist_init(&rows);
+    RowCtx base;
+    memset(&base, 0, sizeof(base));
+    for (int ri = 0; ri < tbl->nrows; ri++) {
+        Row *row = tbl->rows[ri];
+        if (!row) continue;
+        Version *v = row_get_visible(row, &S->txn.snap, S->txn.xid);
+        if (!v) continue;
+        RowCtx ctx = base;
+        ctx.b[0].tbl = tbl;
+        ctx.b[0].row = row;
+        ctx.b[0].ver = v;
+        ctx.nb = 1;
+        if (s->where) {
+            Value cond;
+            if (eval_expr(E, s->where, &ctx, params, nparams, nullptr, 0, &cond) != 0) {
+                tuplist_free(&rows);
+                return -1;
+            }
+            int bv = 0;
+            int ok = value_to_bool(&cond, &bv) == 0 && bv;
+            val_clear(&cond);
+            if (!ok) continue;
+        }
+        tuplist_add(&rows, &ctx);
+    }
+    int updated = 0;
+    for (int i = 0; i < rows.n; i++) {
+        if (has_error(E)) break;
+        RowCtx *ctx = &rows.ctxs[i];
+        Value *newvals = (Value *)calloc((size_t)(tbl->ncols > 0 ? tbl->ncols : 1), sizeof(Value));
+        for (int c = 0; c < tbl->ncols; c++) {
+            newvals[c] = (ctx->b[0].ver && c < ctx->b[0].ver->nvals) ? val_copy(&ctx->b[0].ver->vals[c]) : val_null();
+        }
+        for (int k = 0; k < s->nsets; k++) {
+            int ci = table_col_index(tbl, s->sets[k].col);
+            Value v;
+            if (eval_expr(E, s->sets[k].expr, ctx, params, nparams, nullptr, 0, &v) != 0) {
+                free_vals(newvals, tbl->ncols);
+                tuplist_free(&rows);
+                return -1;
+            }
+            if (coerce_to(E, &v, tbl->cols[ci].type, tbl->cols[ci].name) != 0) {
+                val_clear(&v);
+                free_vals(newvals, tbl->ncols);
+                tuplist_free(&rows);
+                return -1;
+            }
+            val_clear(&newvals[ci]);
+            newvals[ci] = v;
+        }
+        if (mvcc_update(E, &S->txn, tbl, ctx->b[0].row->rowid, newvals, tbl->ncols) != 0) {
+            tuplist_free(&rows);
+            return -1;
+        }
+        updated++;
+    }
+    tuplist_free(&rows);
+    snprintf(res->tag, sizeof(res->tag), "UPDATE %d", updated);
+    return 0;
+}
+
+static int exec_delete(Engine *E, Session *S, Stmt *s, Value **params, int nparams, Result *res) {
+    result_init(res);
+    Table *tbl = table_find(E, s->table);
+    if (!tbl) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "relation \"%s\" does not exist", s->table);
+        eng_error(E, "42P01", msg);
+        return -1;
+    }
+    int *targets = nullptr;
+    int n = 0;
+    RowCtx base;
+    memset(&base, 0, sizeof(base));
+    for (int ri = 0; ri < tbl->nrows; ri++) {
+        Row *row = tbl->rows[ri];
+        if (!row) continue;
+        Version *v = row_get_visible(row, &S->txn.snap, S->txn.xid);
+        if (!v) continue;
+        RowCtx ctx = base;
+        ctx.b[0].tbl = tbl;
+        ctx.b[0].row = row;
+        ctx.b[0].ver = v;
+        ctx.nb = 1;
+        if (s->where) {
+            Value cond;
+            if (eval_expr(E, s->where, &ctx, params, nparams, nullptr, 0, &cond) != 0) {
+                free(targets);
+                return -1;
+            }
+            int bv = 0;
+            int ok = value_to_bool(&cond, &bv) == 0 && bv;
+            val_clear(&cond);
+            if (!ok) continue;
+        }
+        targets = (int *)xrealloc(targets, sizeof(int) * (size_t)(n + 1));
+        targets[n++] = row->rowid;
+    }
+    int deleted = 0;
+    for (int i = 0; i < n; i++) {
+        if (mvcc_delete(E, &S->txn, tbl, targets[i]) != 0) {
+            free(targets);
+            return -1;
+        }
+        deleted++;
+    }
+    free(targets);
+    snprintf(res->tag, sizeof(res->tag), "DELETE %d", deleted);
+    return 0;
+}
+
+/* ---------------- DDL ---------------- */
+
+static const char *coltype_name(ColType t) {
+    switch (t) {
+        case CT_INT: return "integer";
+        case CT_FLOAT: return "double precision";
+        case CT_TEXT: return "text";
+        case CT_BOOL: return "boolean";
+    }
+    return "text";
+}
+
+static int exec_create_table(Engine *E, Stmt *s, Result *res) {
+    result_init(res);
+    CreateTableStmt *ct = s->ct;
+    Column cols[CPG_MAX_COLS];
+    memset(cols, 0, sizeof(cols));
+    for (int i = 0; i < ct->ncols; i++) {
+        str_copy(cols[i].name, sizeof(cols[i].name), ct->cols[i].name);
+        cols[i].type = ct->cols[i].type;
+        cols[i].notnull = ct->cols[i].notnull;
+        cols[i].primary = ct->cols[i].primary;
+        cols[i].unique = ct->cols[i].unique;
+        if (ct->cols[i].defexpr) {
+            RowCtx empty;
+            memset(&empty, 0, sizeof(empty));
+            Value v;
+            if (eval_expr(E, ct->cols[i].defexpr, &empty, nullptr, 0, nullptr, 0, &v) != 0) return -1;
+            if (coerce_to(E, &v, cols[i].type, cols[i].name) != 0) {
+                val_clear(&v);
+                return -1;
+            }
+            cols[i].has_default = 1;
+            cols[i].defval = v;
+        }
+    }
+    for (int i = 0; i < ct->ncols; i++) {
+        for (int j = 0; j < ct->ncols; j++) {
+            if (strcmp(cols[i].name, cols[j].name) == 0 && i != j) {
+                char msg[256];
+                snprintf(msg, sizeof(msg), "column \"%s\" specified more than once", cols[i].name);
+                for (int k = 0; k < ct->ncols; k++) val_clear(&cols[k].defval);
+                eng_error(E, "42701", msg);
+                return -1;
+            }
+        }
+    }
+    for (int p = 0; p < ct->npk; p++) {
+        int found = -1;
+        for (int i = 0; i < ct->ncols; i++) {
+            if (strcmp(cols[i].name, ct->pk_cols[p]) == 0) found = i;
+        }
+        if (found < 0) {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "column \"%s\" named in key does not exist", ct->pk_cols[p]);
+            for (int k = 0; k < ct->ncols; k++) val_clear(&cols[k].defval);
+            eng_error(E, "42703", msg);
+            return -1;
+        }
+        if (ct->npk > 1) {
+            for (int k = 0; k < ct->ncols; k++) val_clear(&cols[k].defval);
+            eng_error(E, "0A000", "composite primary keys are not supported");
+            return -1;
+        }
+        cols[found].primary = 1;
+        cols[found].notnull = 1;
+        cols[found].unique = 1;
+    }
+    int rc = ddl_create_table(E, ct->name, cols, ct->ncols, ct->if_not_exists);
+    for (int k = 0; k < ct->ncols; k++) val_clear(&cols[k].defval);
+    if (rc < 0) return -1;
+    str_copy(res->tag, sizeof(res->tag), rc == 1 ? "CREATE TABLE" : "CREATE TABLE");
+    return 0;
+}
+
+/* ---------------- EXPLAIN ---------------- */
+
+static int explain_stmt(Engine *E, Session *S, Stmt *s, Value **params, int nparams, Result *res) {
+    result_init(res);
+    res->is_rows = 1;
+    result_add_col(res, "QUERY PLAN", CT_TEXT);
+    Stmt *sub = s->sub;
+    Buf lines[16];
+    int nl = 0;
+    for (int i = 0; i < 16; i++) buf_init(&lines[i]);
+    long long t0 = now_us();
+    int rows_out = 0;
+    if (sub && sub->kind == ST_SELECT) {
+        IndexPlan plan;
+        plan_index(E, sub, params, nparams, &plan);
+        const char *tname = sub->nfrom > 0 ? sub->from[0].table : "(no table)";
+        if (plan.usable) {
+            buf_addf(&lines[nl++], "Index Scan using %s on %s  (cost=0.00..1.00 rows=1 width=16)", plan.ix->name, tname);
+            if (plan.desc[0]) buf_adds(&lines[nl++], plan.desc);
+        } else {
+            buf_addf(&lines[nl++], "Seq Scan on %s  (cost=0.00..1.00 rows=1 width=16)", tname);
+        }
+        if (sub->nfrom > 1) buf_addf(&lines[nl++], "Join: %d tables (nested loop)", sub->nfrom);
+        if (sub->where) buf_adds(&lines[nl++], "Filter: (where clause)");
+        if (sub->ngroup > 0) buf_addf(&lines[nl++], "HashAggregate: group by %d key(s)", sub->ngroup);
+        if (sub->norder > 0) buf_addf(&lines[nl++], "Sort: %d key(s)", sub->norder);
+        if (sub->limit) buf_adds(&lines[nl++], "Limit");
+        if (s->explain_analyze) {
+            Result tmp;
+            if (exec_select(E, S, sub, params, nparams, &tmp) != 0) {
+                for (int i = 0; i < nl; i++) buf_free(&lines[i]);
+                return -1;
+            }
+            rows_out = tmp.nrows;
+            result_free(&tmp);
+            long long us = now_us() - t0;
+            buf_addf(&lines[nl++], "Planning Time: 0.010 ms");
+            buf_addf(&lines[nl++], "Execution Time: %.3f ms  (rows=%d)", (double)us / 1000.0, rows_out);
+        }
+    } else {
+        buf_adds(&lines[nl++], "Utility Statement");
+    }
+    for (int i = 0; i < nl; i++) {
+        Value *row = (Value *)calloc(1, sizeof(Value));
+        row[0] = val_text_len(lines[i].data ? lines[i].data : "", (int)lines[i].len);
+        result_add_row(res, row);
+        buf_free(&lines[i]);
+    }
+    str_copy(res->tag, sizeof(res->tag), "EXPLAIN");
+    return 0;
+}
+
+/* ---------------- statement dispatch ---------------- */
+
+static int exec_statement_inner(Engine *E, Session *S, Stmt *s, Value **params, int nparams, Result *res);
+
+static int exec_show(Engine *E, Stmt *s, Result *res) {
+    result_init(res);
+    res->is_rows = 1;
+    const char *var = s->show_var;
+    char val[512];
+    char name[128];
+    str_copy(name, sizeof(name), var);
+    if (strcmp(var, "server_version") == 0) {
+        snprintf(val, sizeof(val), "16.0 (cpg %s)", CPG_VERSION);
+    } else if (strcmp(var, "server_version_num") == 0) {
+        snprintf(val, sizeof(val), "160000");
+    } else if (strcmp(var, "server_encoding") == 0 || strcmp(var, "client_encoding") == 0) {
+        snprintf(val, sizeof(val), "UTF8");
+    } else if (strcmp(var, "transaction_isolation") == 0) {
+        snprintf(val, sizeof(val), "snapshot isolation");
+    } else if (strcmp(var, "data_directory") == 0) {
+        snprintf(val, sizeof(val), "%s", E->datadir);
+    } else if (strcmp(var, "max_connections") == 0) {
+        snprintf(val, sizeof(val), "%d", E->max_connections);
+    } else if (strcmp(var, "password_encryption") == 0) {
+        snprintf(val, sizeof(val), "%s", strcmp(E->auth_method, "md5") == 0 ? "md5" : "scram-sha-256");
+    } else if (strcmp(var, "auth_method") == 0) {
+        snprintf(val, sizeof(val), "%s", E->auth_method);
+    } else if (strcmp(var, "wal_sync") == 0) {
+        snprintf(val, sizeof(val), "%s", E->wal_sync ? "on" : "off");
+    } else if (strcmp(var, "cpg_version") == 0) {
+        snprintf(val, sizeof(val), "%s", CPG_VERSION);
+    } else if (strcmp(var, "all") == 0) {
+        snprintf(val, sizeof(val), "server_version=16.0 (cpg %s); server_encoding=UTF8; transaction_isolation=snapshot isolation", CPG_VERSION);
+    } else {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "unrecognized configuration parameter \"%s\"", var);
+        eng_error(E, "42704", msg);
+        return -1;
+    }
+    result_add_col(res, name, CT_TEXT);
+    Value *row = (Value *)calloc(1, sizeof(Value));
+    row[0] = val_text(val);
+    result_add_row(res, row);
+    str_copy(res->tag, sizeof(res->tag), "SHOW");
+    return 0;
+}
+
+static int exec_show_tables(Engine *E, Result *res) {
+    result_init(res);
+    res->is_rows = 1;
+    result_add_col(res, "table_name", CT_TEXT);
+    result_add_col(res, "rows", CT_INT);
+    result_add_col(res, "indexes", CT_INT);
+    for (int i = 0; i < E->ntables; i++) {
+        Table *t = E->tables[i];
+        int live = 0;
+        for (int ri = 0; ri < t->nrows; ri++) {
+            Row *row = t->rows[ri];
+            if (!row) continue;
+            if (row_current_committed(row)) live++;
+        }
+        Value *row = (Value *)calloc(3, sizeof(Value));
+        row[0] = val_text(t->name);
+        row[1] = val_int(live);
+        row[2] = val_int(t->nidx);
+        result_add_row(res, row);
+    }
+    str_copy(res->tag, sizeof(res->tag), "SHOW TABLES");
+    return 0;
+}
+
+static int exec_describe(Engine *E, const char *name, Result *res) {
+    result_init(res);
+    res->is_rows = 1;
+    Table *t = table_find(E, name);
+    if (!t) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "relation \"%s\" does not exist", name);
+        eng_error(E, "42P01", msg);
+        return -1;
+    }
+    result_add_col(res, "column", CT_TEXT);
+    result_add_col(res, "type", CT_TEXT);
+    result_add_col(res, "not_null", CT_BOOL);
+    result_add_col(res, "default", CT_TEXT);
+    result_add_col(res, "key", CT_TEXT);
+    for (int c = 0; c < t->ncols; c++) {
+        Value *row = (Value *)calloc(5, sizeof(Value));
+        row[0] = val_text(t->cols[c].name);
+        row[1] = val_text(coltype_name(t->cols[c].type));
+        row[2] = val_bool(t->cols[c].notnull);
+        if (t->cols[c].has_default) {
+            Buf b;
+            buf_init(&b);
+            val_render(&t->cols[c].defval, &b);
+            row[3] = val_text_len(b.data ? b.data : "", (int)b.len);
+            buf_free(&b);
+        } else {
+            row[3] = val_null();
+        }
+        row[4] = val_text(t->cols[c].primary ? "PRIMARY KEY" : (t->cols[c].unique ? "UNIQUE" : ""));
+        result_add_row(res, row);
+    }
+    str_copy(res->tag, sizeof(res->tag), "DESCRIBE");
+    return 0;
+}
+
+static int cron_exec_stmt(Engine *E, Session *S, Stmt *s, Value **params, int nparams, Result *res);
+
+static int exec_statement_inner(Engine *E, Session *S, Stmt *s, Value **params, int nparams, Result *res) {
+    switch (s->kind) {
+        case ST_SELECT:
+            return exec_select(E, S, s, params, nparams, res);
+        case ST_INSERT:
+            return exec_insert(E, S, s, params, nparams, res);
+        case ST_UPDATE:
+            return exec_update(E, S, s, params, nparams, res);
+        case ST_DELETE:
+            return exec_delete(E, S, s, params, nparams, res);
+        case ST_CREATE_TABLE:
+            return exec_create_table(E, s, res);
+        case ST_CREATE_INDEX: {
+            result_init(res);
+            int rc = ddl_create_index(E, s->name, s->table, s->idx_col, s->idx_unique);
+            if (rc != 0) return -1;
+            str_copy(res->tag, sizeof(res->tag), "CREATE INDEX");
+            return 0;
+        }
+        case ST_DROP_TABLE: {
+            result_init(res);
+            int rc = ddl_drop_table(E, s->name, s->if_exists);
+            if (rc < 0) return -1;
+            str_copy(res->tag, sizeof(res->tag), rc == 1 ? "DROP TABLE" : "DROP TABLE");
+            return 0;
+        }
+        case ST_DROP_INDEX: {
+            result_init(res);
+            int rc = ddl_drop_index(E, s->name, s->if_exists);
+            if (rc < 0) return -1;
+            str_copy(res->tag, sizeof(res->tag), "DROP INDEX");
+            return 0;
+        }
+        case ST_TRUNCATE: {
+            result_init(res);
+            if (ddl_truncate(E, s->name) != 0) return -1;
+            str_copy(res->tag, sizeof(res->tag), "TRUNCATE TABLE");
+            return 0;
+        }
+        case ST_SHOW:
+            return exec_show(E, s, res);
+        case ST_SHOW_TABLES:
+            return exec_show_tables(E, res);
+        case ST_DESCRIBE:
+            return exec_describe(E, s->name, res);
+        case ST_SET: {
+            result_init(res);
+            str_copy(res->tag, sizeof(res->tag), "SET");
+            return 0;
+        }
+        case ST_EXPLAIN:
+            return explain_stmt(E, S, s, params, nparams, res);
+        case ST_CHECKPOINT: {
+            result_init(res);
+            if (engine_checkpoint(E) != 0) return -1;
+            str_copy(res->tag, sizeof(res->tag), "CHECKPOINT");
+            return 0;
+        }
+        case ST_PREPARE: {
+            result_init(res);
+            if (session_prepare(S, s->prep_name, s->prep_sql) != 0) return -1;
+            str_copy(res->tag, sizeof(res->tag), "PREPARE");
+            return 0;
+        }
+        case ST_EXECUTE: {
+            PreparedStmt *ps = session_find_prep(S, s->prep_name);
+            if (!ps) {
+                char msg[128];
+                snprintf(msg, sizeof(msg), "prepared statement \"%s\" does not exist", s->prep_name);
+                eng_error(E, "26000", msg);
+                return -1;
+            }
+            Value args[32];
+            Value *argp[32];
+            int nargs = s->nargs > 32 ? 32 : s->nargs;
+            RowCtx empty;
+            memset(&empty, 0, sizeof(empty));
+            for (int i = 0; i < nargs; i++) args[i] = val_null();
+            for (int i = 0; i < nargs; i++) {
+                if (eval_expr(E, s->exec_args[i], &empty, params, nparams, nullptr, 0, &args[i]) != 0) {
+                    for (int j = 0; j < i; j++) val_clear(&args[j]);
+                    return -1;
+                }
+                argp[i] = &args[i];
+            }
+            int rc = exec_statement_inner(E, S, ps->stmt, argp, nargs, res);
+            for (int i = 0; i < nargs; i++) val_clear(&args[i]);
+            return rc;
+        }
+        case ST_DEALLOCATE: {
+            result_init(res);
+            if (session_deallocate(S, s->prep_name) != 0) return -1;
+            str_copy(res->tag, sizeof(res->tag), "DEALLOCATE");
+            return 0;
+        }
+        default:
+            result_init(res);
+            eng_error(E, "0A000", "statement not supported");
+            return -1;
+    }
+}
+
+static int is_ddl(StmtKind k) {
+    return k == ST_CREATE_TABLE || k == ST_DROP_TABLE || k == ST_CREATE_INDEX || k == ST_DROP_INDEX ||
+           k == ST_TRUNCATE || k == ST_CHECKPOINT;
+}
+
+/* Execute one statement: manages autocommit and explicit transactions.
+ * Caller must hold E->mu. */
+static int cron_exec_stmt(Engine *E, Session *S, Stmt *s, Value **params, int nparams, Result *res) {
+    eng_clear_error(E);
+    result_init(res);
+    S->queries++;
+    if (s->kind == ST_BEGIN) {
+        if (S->txn.in_txn) {
+            str_copy(res->tag, sizeof(res->tag), "BEGIN");
+            return 0;
+        }
+        tx_begin(E, &S->txn);
+        str_copy(res->tag, sizeof(res->tag), "BEGIN");
+        return 0;
+    }
+    if (s->kind == ST_COMMIT) {
+        if (!S->txn.in_txn) {
+            str_copy(res->tag, sizeof(res->tag), "COMMIT");
+            return 0;
+        }
+        if (S->txn.aborted) {
+            tx_rollback(E, &S->txn);
+            str_copy(res->tag, sizeof(res->tag), "ROLLBACK");
+            return 0;
+        }
+        if (tx_commit(E, &S->txn) != 0) return -1;
+        str_copy(res->tag, sizeof(res->tag), "COMMIT");
+        return 0;
+    }
+    if (s->kind == ST_ROLLBACK) {
+        if (S->txn.in_txn) tx_rollback(E, &S->txn);
+        str_copy(res->tag, sizeof(res->tag), "ROLLBACK");
+        return 0;
+    }
+    if (S->txn.in_txn && S->txn.aborted) {
+        eng_error(E, "25P02", "current transaction is aborted, commands ignored until end of transaction block");
+        return -1;
+    }
+    if (is_ddl(s->kind)) {
+        if (S->txn.in_txn) {
+            eng_error(E, "25001", "DDL statements cannot run inside a transaction block");
+            return -1;
+        }
+        if (exec_statement_inner(E, S, s, params, nparams, res) != 0) return -1;
+        return 0;
+    }
+    if (S->txn.in_txn) {
+        int rc = exec_statement_inner(E, S, s, params, nparams, res);
+        if (rc != 0) {
+            S->txn.aborted = 1;
+            return -1;
+        }
+        return 0;
+    }
+    /* autocommit */
+    int need_tx = s->kind == ST_SELECT || s->kind == ST_INSERT || s->kind == ST_UPDATE ||
+                  s->kind == ST_DELETE || ((s->kind == ST_PREPARE || s->kind == ST_EXECUTE || s->kind == ST_EXPLAIN) && 1);
+    if (!need_tx) {
+        return exec_statement_inner(E, S, s, params, nparams, res);
+    }
+    tx_begin(E, &S->txn);
+    int rc = exec_statement_inner(E, S, s, params, nparams, res);
+    if (rc != 0) {
+        tx_rollback(E, &S->txn);
+        return -1;
+    }
+    if (tx_commit(E, &S->txn) != 0) {
+        result_free(res);
+        return -1;
+    }
+    return 0;
+}
+
+/* Execute a SQL string (may contain several statements). Locks the engine for
+ * each statement. Returns 0 if all succeeded; on error, E holds the error and
+ * results[0..nres) are the results produced before the failure. */
+static int session_exec_sql(Session *S, const char *sql, Result *results, int max_results, int *nres, int *err_stmt_index) {
+    Engine *E = S->E;
+    *nres = 0;
+    if (err_stmt_index) *err_stmt_index = -1;
+    ParseResult pr = parse_sql(sql);
+    if (pr.error[0]) {
+        str_copy(S->err_code, sizeof(S->err_code), pr.errcode);
+        str_copy(S->err_msg, sizeof(S->err_msg), pr.error);
+        parse_result_free(&pr);
+        return -1;
+    }
+    int rc = 0;
+    for (int i = 0; i < pr.nstmts; i++) {
+        Result r;
+        result_init(&r);
+        int one = 0;
+        pthread_mutex_lock(&E->mu);
+        int er = cron_exec_stmt(E, S, pr.stmts[i], nullptr, 0, &r);
+        if (er != 0) {
+            str_copy(S->err_code, sizeof(S->err_code), E->err_code);
+            str_copy(S->err_msg, sizeof(S->err_msg), E->err_msg);
+            pthread_mutex_unlock(&E->mu);
+            if (err_stmt_index) *err_stmt_index = i;
+            rc = -1;
+            break;
+        }
+        pthread_mutex_unlock(&E->mu);
+        if (*nres < max_results) {
+            results[*nres] = r;
+            (*nres)++;
+        } else {
+            result_free(&r);
+        }
+        (void)one;
+    }
+    parse_result_free(&pr);
+    return rc;
+}
+
+/* Execute one pre-parsed statement with bound parameters (extended protocol).
+ * Caller must NOT hold E->mu. */
+static int session_exec_stmt(Session *S, Stmt *st, Value **params, int nparams, Result *res) {
+    Engine *E = S->E;
+    pthread_mutex_lock(&E->mu);
+    int rc = cron_exec_stmt(E, S, st, params, nparams, res);
+    if (rc != 0) {
+        str_copy(S->err_code, sizeof(S->err_code), E->err_code);
+        str_copy(S->err_msg, sizeof(S->err_msg), E->err_msg);
+        pthread_mutex_unlock(&E->mu);
+        return -1;
+    }
+    pthread_mutex_unlock(&E->mu);
+    return 0;
+}
+
+/* Describe the result columns of a pre-parsed statement without executing it. */
+static int session_describe_stmt(Session *S, Stmt *st, Result *cols, int *nparams_out) {
+    Engine *E = S->E;
+    result_init(cols);
+    pthread_mutex_lock(&E->mu);
+    int rc = 0;
+    *nparams_out = 0;
+    if (st->kind == ST_SELECT) {
+        RowCtx sample;
+        memset(&sample, 0, sizeof(sample));
+        for (int i = 0; i < st->nfrom && i < CPG_MAX_FROM; i++) {
+            Table *t = table_find(E, st->from[i].table);
+            if (!t) {
+                char msg[256];
+                snprintf(msg, sizeof(msg), "relation \"%s\" does not exist", st->from[i].table);
+                eng_error(E, "42P01", msg);
+                str_copy(S->err_code, sizeof(S->err_code), E->err_code);
+                str_copy(S->err_msg, sizeof(S->err_msg), E->err_msg);
+                rc = -1;
+                break;
+            }
+            sample.b[sample.nb].tbl = t;
+            sample.b[sample.nb].row = nullptr;
+            sample.b[sample.nb].ver = nullptr;
+            str_copy(sample.b[sample.nb].alias, sizeof(sample.b[sample.nb].alias), st->from[i].alias);
+            sample.nb++;
+        }
+        if (rc == 0) {
+            cols->is_rows = 1;
+            for (int i = 0; i < st->nitems; i++) {
+                if (st->items[i].is_star) {
+                    int expanded = 0;
+                    for (int bi = 0; bi < sample.nb; bi++) {
+                        Table *t = sample.b[bi].tbl;
+                        const char *eff = sample.b[bi].alias[0] ? sample.b[bi].alias : t->name;
+                        if (st->items[i].star_table_only && !str_ieq(st->items[i].alias, eff) && !str_ieq(st->items[i].alias, t->name)) continue;
+                        for (int c = 0; c < t->ncols; c++) {
+                            result_add_col(cols, t->cols[c].name, t->cols[c].type);
+                            expanded++;
+                        }
+                    }
+                    if (!expanded && st->nfrom > 0) {
+                        char msg[256];
+                        snprintf(msg, sizeof(msg), "missing FROM-clause entry for table \"%s\"", st->items[i].alias);
+                        eng_error(E, "42P01", msg);
+                        str_copy(S->err_code, sizeof(S->err_code), E->err_code);
+                        str_copy(S->err_msg, sizeof(S->err_msg), E->err_msg);
+                        rc = -1;
+                        break;
+                    }
+                } else {
+                    char nm[64];
+                    if (st->items[i].alias[0]) str_copy(nm, sizeof(nm), st->items[i].alias);
+                    else expr_default_name(st->items[i].expr, nm, sizeof(nm));
+                    result_add_col(cols, nm, expr_type(E, st->items[i].expr, &sample));
+                }
+            }
+        }
+    }
+    /* param count from AST (max EX_PARAM index): recompute by walking text is avoided;
+     * stored at prepare time instead by parse result. */
+    pthread_mutex_unlock(&E->mu);
+    return rc;
+}
+
+#endif /* CPG_EXEC_HP */

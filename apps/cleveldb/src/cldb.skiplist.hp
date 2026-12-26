@@ -1,0 +1,306 @@
+/*
+ * cleveldb — cldb.skiplist.hp
+ *
+ * In-memory memtable: a deterministic skip list ordered by internal key
+ * (user key ascending, sequence descending).  Every node owns one
+ * contiguous block holding the internal key followed by the value bytes.
+ */
+#ifndef CLDB_SKIPLIST_HP
+#define CLDB_SKIPLIST_HP
+
+#include "cldb.util.hp"
+
+#define CLDB_SKIP_MAX_HEIGHT 12
+
+typedef struct SkipNode SkipNode;
+struct SkipNode {
+    unsigned char *data; /* internal key bytes followed by value bytes */
+    int ilen;
+    int vlen;
+    int height;
+    CPLUS_NULLABLE SkipNode **forward;
+};
+
+typedef struct Skiplist {
+    CPLUS_NULLABLE SkipNode *head;
+    int height;
+    int count;
+    size_t bytes;
+    uint32_t rng;
+} Skiplist;
+
+static CPLUS_NULLABLE SkipNode *skip_node_alloc(int ilen, int vlen, int height) {
+    SkipNode *n = (SkipNode *)calloc(1, sizeof(SkipNode));
+    if (!n) return NULL;
+    SkipNode **fwd = (SkipNode **)calloc((size_t)height, sizeof(SkipNode *));
+    if (!fwd) return NULL;
+    size_t total = (size_t)ilen + (size_t)vlen;
+    unsigned char *data = (unsigned char *)malloc(total > 0 ? total : 1);
+    if (!data) return NULL;
+    n->data = data;
+    n->forward = fwd;
+    n->ilen = ilen;
+    n->vlen = vlen;
+    n->height = height;
+    return n;
+}
+
+static void skip_node_free(SkipNode *n) {
+    free(n->data);
+    free(n->forward);
+    free(n);
+}
+
+static int skip_init(Skiplist *s) {
+    s->head = NULL;
+    s->height = 1;
+    s->count = 0;
+    s->bytes = 0;
+    s->rng = 0x9e3779b9u;
+    s->head = skip_node_alloc(0, 0, CLDB_SKIP_MAX_HEIGHT);
+    if (!s->head) return -1;
+    for (int i = 0; i < CLDB_SKIP_MAX_HEIGHT; i++) s->head->forward[i] = NULL;
+    return 0;
+}
+
+static void skip_clear(Skiplist *s) {
+    CPLUS_NULLABLE SkipNode *n = s->head ? s->head->forward[0] : NULL;
+    while (n != NULL) {
+        CPLUS_NULLABLE SkipNode *next = n->forward[0];
+        skip_node_free(n);
+        n = next;
+    }
+    if (s->head) {
+        for (int i = 0; i < CLDB_SKIP_MAX_HEIGHT; i++) s->head->forward[i] = NULL;
+    }
+    s->height = 1;
+    s->count = 0;
+    s->bytes = 0;
+}
+
+static void skip_destroy(Skiplist *s) {
+    skip_clear(s);
+    if (s->head) {
+        skip_node_free(s->head);
+        s->head = NULL;
+    }
+}
+
+static int skip_random_height(Skiplist *s) {
+    uint32_t x = s->rng;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    s->rng = x;
+    int h = 1;
+    while (h < CLDB_SKIP_MAX_HEIGHT && (x & 3u) == 0) {
+        h++;
+        x >>= 2;
+    }
+    return h;
+}
+
+/* Returns 0 on success, -1 on allocation failure. */
+static int skip_insert(Skiplist *s, const char *ikey, int ilen, const char *val, int vlen) {
+    if (!s->head) return -1;
+    SkipNode *update[CLDB_SKIP_MAX_HEIGHT];
+    SkipNode *x = s->head;
+    for (int l = s->height - 1; l >= 0; l--) {
+        CPLUS_NULLABLE SkipNode *f = x->forward[l];
+        while (f != NULL && cldb_ikey_cmp((const char *)f->data, f->ilen, ikey, ilen) < 0) {
+            x = f;
+            f = x->forward[l];
+        }
+        update[l] = x;
+    }
+    int h = skip_random_height(s);
+    if (h > s->height) {
+        for (int l = s->height; l < h; l++) update[l] = s->head;
+        s->height = h;
+    }
+    SkipNode *node = skip_node_alloc(ilen, vlen, h);
+    if (!node) return -1;
+    if (ilen > 0) memcpy(node->data, ikey, (size_t)ilen);
+    if (vlen > 0 && val) memcpy(node->data + ilen, val, (size_t)vlen);
+    for (int l = 0; l < h; l++) {
+        node->forward[l] = update[l]->forward[l];
+        update[l]->forward[l] = node;
+    }
+    s->count++;
+    s->bytes += (size_t)ilen + (size_t)vlen + 32u;
+    return 0;
+}
+
+/* First node whose internal key is >= target, or NULL. */
+static CPLUS_NULLABLE SkipNode *skip_find_ge(Skiplist *s, const char *target, int tlen) {
+    if (!s->head) return NULL;
+    SkipNode *x = s->head;
+    for (int l = s->height - 1; l >= 0; l--) {
+        CPLUS_NULLABLE SkipNode *f = x->forward[l];
+        while (f != NULL && cldb_ikey_cmp((const char *)f->data, f->ilen, target, tlen) < 0) {
+            x = f;
+            f = x->forward[l];
+        }
+    }
+    return x->forward[0];
+}
+
+/* Largest node whose internal key is strictly < target, or NULL. */
+static CPLUS_NULLABLE SkipNode *skip_find_lt(Skiplist *s, const char *target, int tlen) {
+    if (!s->head) return NULL;
+    SkipNode *x = s->head;
+    for (int l = s->height - 1; l >= 0; l--) {
+        CPLUS_NULLABLE SkipNode *f = x->forward[l];
+        while (f != NULL && cldb_ikey_cmp((const char *)f->data, f->ilen, target, tlen) < 0) {
+            x = f;
+            f = x->forward[l];
+        }
+    }
+    return x == s->head ? NULL : x;
+}
+
+static CPLUS_NULLABLE SkipNode *skip_last(Skiplist *s) {
+    if (!s->head) return NULL;
+    SkipNode *x = s->head;
+    for (int l = s->height - 1; l >= 0; l--) {
+        CPLUS_NULLABLE SkipNode *f = x->forward[l];
+        while (f != NULL) {
+            x = f;
+            f = x->forward[l];
+        }
+    }
+    return x == s->head ? NULL : x;
+}
+
+/* ------------------------------------------------------------------ */
+/* memtable iterator                                                   */
+/* ------------------------------------------------------------------ */
+
+typedef struct MemIter {
+    CPLUS_NULLABLE Skiplist *list;
+    CPLUS_NULLABLE SkipNode *cur;
+    int valid;
+    IEntry ent;
+} MemIter;
+
+static void mem_iter_init(MemIter *it, Skiplist *list) {
+    it->list = list;
+    it->cur = NULL;
+    it->valid = 0;
+    memset(&it->ent, 0, sizeof(it->ent));
+}
+
+static void mem_iter_seek_to_first(MemIter *it) {
+    if (!it->list || !it->list->head) {
+        it->cur = NULL;
+        it->valid = 0;
+        return;
+    }
+    it->cur = it->list->head->forward[0];
+    it->valid = it->cur != NULL;
+}
+
+static void mem_iter_seek_to_last(MemIter *it) {
+    if (!it->list) {
+        it->cur = NULL;
+        it->valid = 0;
+        return;
+    }
+    it->cur = skip_last(it->list);
+    it->valid = it->cur != NULL;
+}
+
+static void mem_iter_seek(MemIter *it, const char *target, int tlen) {
+    if (!it->list) {
+        it->cur = NULL;
+        it->valid = 0;
+        return;
+    }
+    it->cur = skip_find_ge(it->list, target, tlen);
+    it->valid = it->cur != NULL;
+}
+
+static int mem_iter_valid(MemIter *it) {
+    return it->valid;
+}
+
+static const IEntry *mem_iter_entry(MemIter *it) {
+    if (!it->cur) {
+        it->valid = 0;
+        return &it->ent;
+    }
+    cldb_ientry_fill(&it->ent, (const char *)it->cur->data, it->cur->ilen,
+                     (const char *)(it->cur->data + it->cur->ilen), it->cur->vlen);
+    return &it->ent;
+}
+
+static void mem_iter_next(MemIter *it) {
+    if (!it->valid || !it->cur) {
+        it->valid = 0;
+        return;
+    }
+    it->cur = it->cur->forward[0];
+    it->valid = it->cur != NULL;
+}
+
+static void mem_iter_prev(MemIter *it) {
+    if (!it->valid || !it->cur || !it->list) {
+        it->valid = 0;
+        return;
+    }
+    it->cur = skip_find_lt(it->list, (const char *)it->cur->data, it->cur->ilen);
+    it->valid = it->cur != NULL;
+}
+
+/* Applies a decoded write-batch payload (seq, count, ops...) to the memtable. */
+static int cldb_batch_apply(const unsigned char *p, size_t n, Skiplist *mem,
+                            uint64_t *last_seq) {
+    if (n < 12) return CLDB_CORRUPT;
+    uint64_t seq0 = cldb_load64(p);
+    uint32_t count = cldb_load32(p + 8);
+    if (count > 100000000u) return CLDB_CORRUPT;
+    size_t pos = 12;
+    Buf ikey;
+    buf_init(&ikey);
+    for (uint32_t i = 0; i < count; i++) {
+        if (pos + 9 > n) {
+            buf_free(&ikey);
+            return CLDB_CORRUPT;
+        }
+        unsigned char hdr[9];
+        memcpy(hdr, p + pos, 9);
+        unsigned char kind = (unsigned char)hdr[0];
+        uint32_t klen = cldb_load32(hdr + 1);
+        uint32_t vlen = cldb_load32(hdr + 5);
+        pos += 9;
+        if (kind != CLDB_KIND_PUT && kind != CLDB_KIND_DELETE) {
+            buf_free(&ikey);
+            return CLDB_CORRUPT;
+        }
+        if (klen > (1u << 30) || vlen > (1u << 30) || pos + (size_t)klen + (size_t)vlen > n) {
+            buf_free(&ikey);
+            return CLDB_CORRUPT;
+        }
+        const char *k = (const char *)(p + pos);
+        const char *v = (const char *)(p + pos + klen);
+        pos += (size_t)klen + (size_t)vlen;
+        buf_clear(&ikey);
+        if (buf_reserve(&ikey, (size_t)klen + CLDB_TAG_SIZE) != 0) {
+            buf_free(&ikey);
+            return CLDB_OOM;
+        }
+        int ilen = cldb_ikey_put(ikey.data, k, (int)klen, seq0 + (uint64_t)i, kind);
+        if (skip_insert(mem, (const char *)ikey.data, ilen, v, (int)vlen) != 0) {
+            buf_free(&ikey);
+            return CLDB_OOM;
+        }
+    }
+    buf_free(&ikey);
+    if (pos != n) return CLDB_CORRUPT;
+    uint64_t last = seq0 + (uint64_t)count;
+    if (count > 0 && last > 0) last -= 1;
+    if (last > *last_seq) *last_seq = last;
+    return CLDB_OK;
+}
+
+#endif

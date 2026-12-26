@@ -12,8 +12,8 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, '..', '..');
 const wasmDir = process.argv[2] || path.join(root, 'web', 'wasm');
 
-const GAMES = ['last-drop', 'formula', 'snake', 'maze-3d', 'retro-maze-3d', 'pacman'];
-const APPS = ['uq', 'python-parser', 'cplusdb', 'mu', 'cpip', 'tic-tac-toe'];
+const GAMES = ['last-drop', 'formula', 'snake', 'maze-3d', 'retro-maze-3d', 'pacman', 'tic-tac-toe'];
+const APPS = ['uq', 'cpython', 'cplusdb', 'mu', 'cpip'];
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -127,7 +127,7 @@ async function testDoom() {
  * hold the throttle and steer and confirm the car is actually moving. */
 async function testFormula3D() {
   const e = await instantiate('formula');
-  for (const sym of ['cp_mode', 'cp_speed'])
+  for (const sym of ['cp_mode', 'cp_speed', 'cp_yaw', 'cp_lat', 'cp_turn'])
     if (typeof e[sym] !== 'function') { check(`formula exports ${sym}`, false); return; }
   const w = e.cp_w(), h = e.cp_h();
   const n = e.cp_init();
@@ -140,8 +140,22 @@ async function testFormula3D() {
   e.cp_frame(1 / 60, 0, ENTER);
   check('formula garage starts session', mode() === 2, `mode=${mode()}`);
   let frames = 0;
-  while (mode() !== 3 && frames < 60 * 20) { e.cp_frame(1 / 60, 0, 0); frames++; }
+  while (mode() !== 3 && frames < 60 * 20) { e.cp_frame(0.05, 0, 0); frames++; }
   check('formula lights out -> race', mode() === 3, `mode=${mode()} after ${frames} frames`);
+  // the player's car (chase view, bottom centre) must be a solid team-red body:
+  // a z-buffer that interpolates depth with the wrong barycentrics hides it
+  for (let i = 0; i < 150; i++) e.cp_frame(1 / 60, W_KEY, 0);
+  const carFb = new Uint8Array(e.memory.buffer, e.cp_fb(), w * h * 4);
+  let body = 0, box = 0;
+  for (let y = 320; y < 450; y++) {
+    for (let x = 400; x < 560; x++) {
+      const i = (y * w + x) * 4;
+      box++;
+      if (carFb[i] > 120 && carFb[i + 1] < 90 && carFb[i + 2] < 110) body++;
+    }
+  }
+  const fill = body / box;
+  check('formula player car renders fully', fill > 0.40, `body fill ${fill.toFixed(3)}`);
   const h0 = e.cp_hash() >>> 0;
   let top = 0;
   for (let i = 0; i < 240; i++) {
@@ -160,6 +174,24 @@ async function testFormula3D() {
   check('formula 3D race renders', colors.size >= 24 && alphaOk, `distinct=${colors.size}`);
   check('formula 3D car drives', top > 20 && e.cp_speed() > 0, `top=${top} km/h, now=${e.cp_speed()}`);
   check('formula 3D scene animates', h0 !== (e.cp_hash() >>> 0), `hash ${h0.toString(16)} -> ${(e.cp_hash() >>> 0).toString(16)}`);
+
+  // steering: ArrowLeft/A must turn left (positive turn, drifting to +lat),
+  // ArrowRight/D right. The browser build used to have the pedal signs swapped.
+  const LEFT = 1 << 2, A_KEY = 1 << 5, D_KEY = 1 << 7;
+  const hold = (n, keys) => { for (let i = 0; i < n; i++) e.cp_frame(1 / 60, keys, 0); };
+  hold(20, W_KEY);
+  const lat0 = e.cp_lat();
+  hold(45, W_KEY | LEFT);
+  const leftTurn = e.cp_turn(), leftLat = e.cp_lat();
+  hold(45, W_KEY | RIGHT);
+  const rightTurn = e.cp_turn(), rightLat = e.cp_lat();
+  check('formula ArrowLeft steers left', leftTurn > 0.5 && leftLat > lat0, `turn=${leftTurn.toFixed(2)} lat ${lat0.toFixed(2)}->${leftLat.toFixed(2)}`);
+  check('formula ArrowRight steers right', rightTurn < -0.5 && rightLat < leftLat, `turn=${rightTurn.toFixed(2)} lat ${leftLat.toFixed(2)}->${rightLat.toFixed(2)}`);
+  hold(20, W_KEY | A_KEY);
+  const aTurn = e.cp_turn();
+  hold(20, W_KEY | D_KEY);
+  const dTurn = e.cp_turn();
+  check('formula A steers left, D steers right', aTurn > 0.5 && dTurn < -0.5, `A=${aTurn.toFixed(2)} D=${dTurn.toFixed(2)}`);
 }
 
 async function run(name, argv, { stdin = '', files = {} } = {}) {
@@ -214,10 +246,10 @@ async function testApps() {
   r = await run('uq', ['uq', 'convert', '--from', 'yaml', '--to', 'toml', '/c.yaml'], { files: { '/c.yaml': YAML_DOC } });
   check('uq yaml -> toml', r.rc === 0 && r.out.includes('name = "c-plus"'), r.out.trim().split('\n')[0]);
 
-  r = await run('python-parser', ['python-parser', '--stats', '/a.py'], { files: { '/a.py': PY } });
-  check('python-parser stats', r.rc === 0 && r.out.includes('tokens:') && r.out.includes('nodes:'), r.out.trim().replace(/\n/g, ' '));
-  r = await run('python-parser', ['python-parser', '--json', '/a.py'], { files: { '/a.py': PY } });
-  check('python-parser json AST', r.rc === 0 && r.out.includes('"type":"Module"') && r.out.includes('"type":"FunctionDef"'));
+  r = await run('cpython', ['cpython', '--stats', '/a.py'], { files: { '/a.py': PY } });
+  check('cpython stats', r.rc === 0 && r.out.includes('tokens:') && r.out.includes('nodes:'), r.out.trim().replace(/\n/g, ' '));
+  r = await run('cpython', ['cpython', '--json', '/a.py'], { files: { '/a.py': PY } });
+  check('cpython json AST', r.rc === 0 && r.out.includes('"type":"Module"') && r.out.includes('"type":"FunctionDef"'));
 
   r = await run('cplusdb', ['cplusdb', '/db.cdb', 'init']);
   check('cplusdb init', r.rc === 0 && !!r.files['/db.cdb'] && r.out.includes('Initialized'));
@@ -231,13 +263,50 @@ async function testApps() {
   r = await run('cpip', ['cpip', 'verify', '--target', '/site']);
   check('cpip verify', r.rc === 0 && r.out.includes('Nothing installed'), r.out.trim());
 
-  r = await run('tic-tac-toe', ['tic-tac-toe'], { stdin: '5\n2\nq\n' });
-  check('tic-tac-toe turn', r.rc === 0 && r.out.includes('tic-tac-toe') && r.out.includes('| X |') && r.out.includes('bye'), r.out.trim().split('\n')[0]);
+}
 
+async function testTicTacToe() {
+  const e = await instantiate('tic-tac-toe');
+  for (const sym of ['cp_init', 'cp_reset', 'cp_frame', 'cp_fb', 'cp_w', 'cp_h', 'cp_hash', 'cp_pointer', 'cp_state', 'cp_difficulty'])
+    if (typeof e[sym] !== 'function') { check(`tic-tac-toe exports ${sym}`, false); return; }
+  const n = e.cp_init();
+  const w = e.cp_w(), h = e.cp_h();
+  check('tic-tac-toe init', n === w * h && w === 920 && h === 660, `${w}x${h}`);
+  const h0 = e.cp_hash() >>> 0;
+  // click the centre cell (cell 4): cx = 328 + 180 + 90 = 598, cy = 68 + 180 + 90 = 248
+  e.cp_pointer(598, 248, 1);
+  e.cp_frame(1 / 60, 0, 0);
+  const h1 = e.cp_hash() >>> 0;
+  check('tic-tac-toe click places X and animates', h0 !== h1 && e.cp_state() === 0, `hash ${h0.toString(16)} -> ${h1.toString(16)}`);
+  // Impossible difficulty button: x=142, y=292 + 2*46 + 19 = 403
+  e.cp_pointer(142, 403, 1);
+  check('tic-tac-toe difficulty selector', e.cp_difficulty() === 2, `difficulty=${e.cp_difficulty()}`);
+  e.cp_pointer(598, 248, 1);
+  for (let i = 0; i < 80; i++) e.cp_frame(1 / 60, 0, 0);
+  // keyboard cursor (starts at 4 after reset, now taken) + arrows: move left and place
+  e.cp_frame(1 / 60, 0, 1 << 2);
+  e.cp_frame(1 / 60, 0, 1 << 23);
+  for (let i = 0; i < 60; i++) e.cp_frame(1 / 60, 0, 0);
+  const h2 = e.cp_hash() >>> 0;
+  // new game via keyboard R
+  e.cp_frame(1 / 60, 0, 1 << 12);
+  check('tic-tac-toe R resets round', e.cp_state() === 0 && e.cp_difficulty() === 2, `state=${e.cp_state()} diff=${e.cp_difficulty()}`);
+  const fb = new Uint8Array(e.memory.buffer, e.cp_fb(), w * h * 4);
+  const colors = new Set();
+  let alphaOk = true;
+  for (let i = 0; i < fb.length; i += 4 * 101) {
+    colors.add((fb[i] << 16) | (fb[i + 1] << 8) | fb[i + 2]);
+    if (fb[i + 3] !== 255) alphaOk = false;
+  }
+  check('tic-tac-toe renders', colors.size >= 24 && alphaOk, `distinct=${colors.size}`);
+  let sounds = 0;
+  const h3 = e.cp_hash() >>> 0;
+  for (let i = 0; i < 40; i++) { e.cp_frame(1 / 60, 0, 0); if (e.cp_sound()) sounds++; }
+  check('tic-tac-toe animates', h2 !== h3, `hash ${h2.toString(16)} -> ${e.cp_hash() >>> 0}`);
 }
 
 console.log('games:');
-for (const g of GAMES) await testGame(g);
+for (const g of GAMES) await (g === 'tic-tac-toe' ? testTicTacToe() : testGame(g));
 console.log('doom:');
 await testDoom();
 console.log('formula 3D:');

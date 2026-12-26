@@ -1,0 +1,26 @@
+/* cduck_engine.hp — umbrella include for the cduck analytical SQL engine.
+ *
+ * Usage from C+ (single translation unit):
+ *     #include "cduck_engine.hp"
+ *     EngineConfig cfg; config_init(&cfg);
+ *     QueryResult *res = run_sql("SELECT ...", &cfg);
+ * The CLI (src/cduck.cp) and the embeddable library (src/cduck_embed.cp)
+ * both include this header.
+ */
+#ifndef CDUCK_ENGINE_HP
+#define CDUCK_ENGINE_HP
+
+#include "cduck_base.hp"
+#include "cduck_ast.hp"
+#include "cduck_lex.hp"
+#include "cduck_parse.hp"
+#include "cduck_col.hp"
+#include "cduck_csv.hp"
+#include "cduck_parquet.hp"
+#include "cduck_eval.hp"
+#include "cduck_plan.hp"
+#include "cduck_ops.hp"
+#include "cduck_query.hp"
+#include "cduck_out.hp"
+
+#endif

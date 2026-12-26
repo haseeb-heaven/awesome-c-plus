@@ -1,0 +1,215 @@
+/*
+ * cleveldb — cldb.wal.hp
+ *
+ * Write-ahead log: a sequence of checksummed records.  Each record holds one
+ * encoded write batch; records larger than CLDB_WAL_FRAGMENT are split into
+ * FIRST / MIDDLE / LAST fragments so a torn tail fragment is discarded as a
+ * unit during recovery.
+ *
+ * Record header (9 bytes): u32 crc32c(type + payload), u32 payload length,
+ * u8 fragment type.
+ */
+#ifndef CLDB_WAL_HP
+#define CLDB_WAL_HP
+
+#include "cldb.util.hp"
+
+#define CLDB_WAL_HEADER 9
+#define CLDB_WAL_FRAGMENT (32u * 1024u)
+#define CLDB_WAL_FIRST 1
+#define CLDB_WAL_MIDDLE 2
+#define CLDB_WAL_LAST 3
+#define CLDB_WAL_FULL 4
+
+typedef struct WalWriter {
+    int fd;
+    uint64_t number;
+    uint64_t offset;
+    uint64_t bytes;
+} WalWriter;
+
+static int wal_open(WalWriter *w, const char *path, uint64_t number, int append) {
+    int flags = O_WRONLY | O_CREAT | (append ? O_APPEND : O_TRUNC);
+    int fd = open(path, flags, 0644);
+    if (fd < 0) return -1;
+    off_t end = lseek(fd, 0, SEEK_END);
+    w->fd = fd;
+    w->number = number;
+    w->offset = end > 0 ? (uint64_t)end : 0;
+    w->bytes = 0;
+    return 0;
+}
+
+static void wal_close(WalWriter *w) {
+    if (w->fd >= 0) close(w->fd);
+    w->fd = -1;
+}
+
+static int wal_sync(WalWriter *w) {
+    if (!w) return -1;
+    if (w->fd < 0) return -1;
+    return fsync(w->fd) == 0 ? 0 : -1;
+}
+
+static int wal_append(WalWriter *w, const unsigned char *payload, size_t len, int sync) {
+    if (!w) return -1;
+    if (w->fd < 0) return -1;
+    size_t off = 0;
+    int first = 1;
+    for (;;) {
+        size_t chunk = len - off;
+        if (chunk > CLDB_WAL_FRAGMENT) chunk = CLDB_WAL_FRAGMENT;
+        int last = (off + chunk >= len);
+        unsigned char type;
+        if (first && last) {
+            type = CLDB_WAL_FULL;
+        } else if (first) {
+            type = CLDB_WAL_FIRST;
+        } else if (last) {
+            type = CLDB_WAL_LAST;
+        } else {
+            type = CLDB_WAL_MIDDLE;
+        }
+        unsigned char hdr[CLDB_WAL_HEADER];
+        unsigned char tb = type;
+        uint32_t crc = cldb_crc32c(&tb, 1, 0);
+        crc = cldb_crc32c(payload + off, chunk, crc);
+        cldb_store32(hdr, crc);
+        cldb_store32(hdr + 4, (uint32_t)chunk);
+        hdr[8] = type;
+        if (cldb_write_full(w->fd, hdr, CLDB_WAL_HEADER) != 0) return -1;
+        if (chunk > 0 && cldb_write_full(w->fd, payload + off, chunk) != 0) return -1;
+        w->offset += (uint64_t)CLDB_WAL_HEADER + (uint64_t)chunk;
+        w->bytes += (uint64_t)CLDB_WAL_HEADER + (uint64_t)chunk;
+        off += chunk;
+        first = 0;
+        if (last) break;
+    }
+    if (sync) return wal_sync(w);
+    return 0;
+}
+
+typedef struct WalReader {
+    unsigned char *data;
+    size_t len;
+    size_t pos;
+    uint64_t last_good_offset;
+    int corrupt;
+    uint64_t records;
+} WalReader;
+
+static int wal_reader_open(WalReader *r, const char *path) {
+    r->data = (unsigned char *)0;
+    r->len = 0;
+    r->pos = 0;
+    r->last_good_offset = 0;
+    r->corrupt = 0;
+    r->records = 0;
+    unsigned char *buf = (unsigned char *)0;
+    size_t n = 0;
+    if (cldb_read_file(path, &buf, &n) != 0) {
+        free(buf);
+        return -1;
+    }
+    r->data = buf;
+    r->len = n;
+    return 0;
+}
+
+static void wal_reader_close(WalReader *r) {
+    free(r->data);
+    r->data = (unsigned char *)0;
+    r->len = 0;
+}
+
+/*
+ * Reads the next complete logical record into rec (appended).
+ * Returns 1 for a record, 0 for a clean end of file, -1 when corruption or a
+ * torn tail was found (r->corrupt is set, r->last_good_offset marks the last
+ * complete record boundary).
+ */
+static int wal_reader_next(WalReader *r, Buf *rec) {
+    buf_clear(rec);
+    int building = 0;
+    for (;;) {
+        if (r->corrupt) return -1;
+        if (r->pos >= r->len) {
+            if (building) {
+                r->corrupt = 1;
+                return -1;
+            }
+            r->last_good_offset = (uint64_t)r->len;
+            return 0;
+        }
+        if (r->len - r->pos < CLDB_WAL_HEADER) {
+            r->corrupt = 1;
+            return -1;
+        }
+        const unsigned char *h = r->data + r->pos;
+        uint32_t crc = cldb_load32(h);
+        uint32_t len = cldb_load32(h + 4);
+        unsigned char type = h[8];
+        if (len > CLDB_WAL_FRAGMENT || type < CLDB_WAL_FIRST || type > CLDB_WAL_FULL) {
+            r->corrupt = 1;
+            return -1;
+        }
+        if (r->len - r->pos - CLDB_WAL_HEADER < (size_t)len) {
+            r->corrupt = 1;
+            return -1;
+        }
+        const unsigned char *payload = r->data + r->pos + CLDB_WAL_HEADER;
+        uint32_t got = cldb_crc32c(&type, 1, 0);
+        got = cldb_crc32c(payload, (size_t)len, got);
+        if (got != crc) {
+            r->corrupt = 1;
+            return -1;
+        }
+        r->pos += (size_t)CLDB_WAL_HEADER + (size_t)len;
+        if (type == CLDB_WAL_FULL) {
+            if (building) {
+                r->corrupt = 1;
+                return -1;
+            }
+            if (len > 0 && buf_append(rec, payload, (size_t)len) != 0) {
+                r->corrupt = 1;
+                return -1;
+            }
+        } else if (type == CLDB_WAL_FIRST) {
+            if (building) {
+                r->corrupt = 1;
+                return -1;
+            }
+            if (len > 0 && buf_append(rec, payload, (size_t)len) != 0) {
+                r->corrupt = 1;
+                return -1;
+            }
+            building = 1;
+            continue;
+        } else if (type == CLDB_WAL_MIDDLE) {
+            if (!building) {
+                r->corrupt = 1;
+                return -1;
+            }
+            if (len > 0 && buf_append(rec, payload, (size_t)len) != 0) {
+                r->corrupt = 1;
+                return -1;
+            }
+            continue;
+        } else { /* CLDB_WAL_LAST */
+            if (!building) {
+                r->corrupt = 1;
+                return -1;
+            }
+            if (len > 0 && buf_append(rec, payload, (size_t)len) != 0) {
+                r->corrupt = 1;
+                return -1;
+            }
+            building = 0;
+        }
+        r->last_good_offset = (uint64_t)r->pos;
+        r->records++;
+        return 1;
+    }
+}
+
+#endif

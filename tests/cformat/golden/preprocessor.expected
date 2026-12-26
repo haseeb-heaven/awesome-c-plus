@@ -1,0 +1,9 @@
+#include <stdio.h>
+#define MAX(a,b) ((a)>(b)?(a):(b))
+#define LONG_MACRO(x) \
+do { (x)++; } while (0)
+#if defined(FOO) && FOO > 1
+int big = 1;
+#else
+int big = 0;
+#endif

@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Quarterly Release Report</title>
+</head>
+<body>
+<h1>Quarterly Release Report</h1>
+<p>This report was imported from <b>HTML</b> to verify headings, <em>italic emphasis</em>, <u>underlined notes</u> and entity decoding (<code>&amp;</code>, <code>&lt;</code>, <code>&gt;</code>).</p>
+<h2>Highlights</h2>
+<ul>
+<li>Shipped the paginated layout engine with <strong>table wrapping</strong>.</li>
+<li>Added lossless <code>.cwd</code> round-trips for every block type.</li>
+<li>Cut headless page rendering to a few milliseconds.</li>
+</ul>
+<h2>Release steps</h2>
+<ol>
+<li>Freeze the document model and run the self-test.</li>
+<li>Render every sample page and compare golden checks.</li>
+<li>Export Markdown, HTML and RTF deliverables.</li>
+</ol>
+<h2>Measurements</h2>
+<table>
+<tr><th>Metric</th><th>Before</th><th>After</th></tr>
+<tr><td>Page layout (120 paragraphs)</td><td>2.4 ms</td><td>1.1 ms</td></tr>
+<tr><td>Markdown import (1 MB)</td><td>38 ms</td><td>19 ms</td></tr>
+<tr><td>PNG page render</td><td>41 ms</td><td>24 ms</td></tr>
+</table>
+<p align="center">Centered closing statement for the quarterly report.</p>
+<img src="diagram.png" width="440" alt="pipeline">
+</body>
+</html>

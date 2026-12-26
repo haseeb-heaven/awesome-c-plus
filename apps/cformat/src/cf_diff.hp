@@ -1,0 +1,312 @@
+/* cformat unified diff: Myers shortest-edit-script over lines, emitted as
+ * standard unified diff hunks with three lines of context. */
+#ifndef CPLUS_APPS_CFORMAT_DIFF_HP
+#define CPLUS_APPS_CFORMAT_DIFF_HP
+
+#include <stdlib.h>
+#include <string.h>
+#include "cf_util.hp"
+
+/* Split text into lines (newline characters removed, trailing CR stripped). */
+static void cf_split_lines(const char *s, size_t len, CfStrList *out) {
+    size_t p = 0;
+    while (p < len) {
+        size_t e = p;
+        while (e < len && s[e] != '\n')
+            e++;
+        size_t b = e;
+        if (b > p && s[b - 1u] == '\r')
+            b--;
+        cf_slist_push_n(out, s + p, b - p);
+        p = e < len ? e + 1u : len;
+    }
+}
+
+enum { CF_OP_EQUAL = 0, CF_OP_DELETE = 1, CF_OP_INSERT = 2 };
+
+typedef struct CfOp {
+    int kind;
+    long a;
+    long b;
+} CfOp;
+
+typedef struct CfOpVec {
+    CfOp *items;
+    size_t count;
+    size_t cap;
+} CfOpVec;
+
+static void cf_opvec_init(CfOpVec *v) {
+    v->items = (CfOp *)0;
+    v->count = 0;
+    v->cap = 0;
+}
+
+static void cf_opvec_free(CfOpVec *v) {
+    free(v->items);
+    v->items = (CfOp *)0;
+    v->count = 0;
+    v->cap = 0;
+}
+
+static int cf_opvec_push(CfOpVec *v, int kind, long a, long b) {
+    if (v->count == v->cap) {
+        size_t ncap = v->cap == 0u ? 64u : v->cap * 2u;
+        CfOp *next = (CfOp *)realloc(v->items, ncap * sizeof(CfOp));
+        if (next == (CfOp *)0)
+            return -1;
+        v->items = next;
+        v->cap = ncap;
+    }
+    v->items[v->count].kind = kind;
+    v->items[v->count].a = a;
+    v->items[v->count].b = b;
+    v->count++;
+    return 0;
+}
+
+static int cf_line_eq(const CfStrList *a, size_t i, const CfStrList *b,
+                      size_t j) {
+    return a->lens[i] == b->lens[j] &&
+           memcmp(a->items[i], b->items[j], a->lens[i]) == 0;
+}
+
+static void cf_diff_replace_all(const CfStrList *a, const CfStrList *b,
+                                CfOpVec *ops) {
+    size_t i;
+    for (i = 0; i < a->count; i++)
+        cf_opvec_push(ops, CF_OP_DELETE, (long)i, -1);
+    for (i = 0; i < b->count; i++)
+        cf_opvec_push(ops, CF_OP_INSERT, -1, (long)i);
+}
+
+static int cf_diff_ops(const CfStrList *a, const CfStrList *b, CfOpVec *ops) {
+    long n = (long)a->count;
+    long m = (long)b->count;
+    long max = n + m;
+    if (max == 0)
+        return 0;
+    if (max > 12000) {
+        cf_diff_replace_all(a, b, ops);
+        return 0;
+    }
+    int off = (int)max;
+    size_t vsize = (size_t)(2 * max + 1);
+    int *v = (int *)calloc(vsize, sizeof(int));
+    if (v == (int *)0)
+        return -1;
+    int **trace = (int **)calloc((size_t)max + 1u, sizeof(int *));
+    if (trace == (int *)0) {
+        free(v);
+        return -1;
+    }
+    long d;
+    long found_d = -1;
+    for (d = 0; d <= max && found_d < 0; d++) {
+        int *snap = (int *)malloc(vsize * sizeof(int));
+        if (snap == (int *)0) {
+            long q;
+            for (q = 0; q < d; q++)
+                free(trace[q]);
+            free(trace);
+            free(v);
+            return -1;
+        }
+        memcpy(snap, v, vsize * sizeof(int));
+        trace[d] = snap;
+        long k;
+        for (k = -d; k <= d; k += 2) {
+            long x;
+            if (k == -d ||
+                (k != d && v[(int)(k - 1 + off)] < v[(int)(k + 1 + off)]))
+                x = v[(int)(k + 1 + off)];
+            else
+                x = v[(int)(k - 1 + off)] + 1;
+            long y = x - k;
+            while (x < n && y < m && cf_line_eq(a, (size_t)x, b, (size_t)y)) {
+                x++;
+                y++;
+            }
+            v[(int)(k + off)] = (int)x;
+            if (x >= n && y >= m) {
+                found_d = d;
+                break;
+            }
+        }
+    }
+    if (found_d < 0) {
+        long q;
+        for (q = 0; q < max; q++)
+            free(trace[q]);
+        free(trace);
+        free(v);
+        cf_diff_replace_all(a, b, ops);
+        return 0;
+    }
+    CfOpVec rev;
+    cf_opvec_init(&rev);
+    long x = n;
+    long y = m;
+    long dd;
+    for (dd = found_d; dd >= 0; dd--) {
+        int *tv = trace[dd];
+        long k = x - y;
+        long prev_k;
+        if (k == -dd ||
+            (k != dd && tv[(int)(k - 1 + off)] < tv[(int)(k + 1 + off)]))
+            prev_k = k + 1;
+        else
+            prev_k = k - 1;
+        long prev_x = tv[(int)(prev_k + off)];
+        long prev_y = prev_x - prev_k;
+        while (x > prev_x && y > prev_y) {
+            cf_opvec_push(&rev, CF_OP_EQUAL, x - 1, y - 1);
+            x--;
+            y--;
+        }
+        if (dd > 0) {
+            if (x == prev_x) {
+                cf_opvec_push(&rev, CF_OP_INSERT, -1, y - 1);
+                y--;
+            } else {
+                cf_opvec_push(&rev, CF_OP_DELETE, x - 1, -1);
+                x--;
+            }
+        }
+    }
+    long q;
+    for (q = 0; q <= found_d; q++)
+        free(trace[q]);
+    free(trace);
+    free(v);
+    size_t i;
+    for (i = rev.count; i > 0u; i--) {
+        CfOp *op = &rev.items[i - 1u];
+        cf_opvec_push(ops, op->kind, op->a, op->b);
+    }
+    cf_opvec_free(&rev);
+    return 0;
+}
+
+static void cf_diff_render(const CfStrList *a, const CfStrList *b,
+                           const CfOpVec *ops, const char *old_label,
+                           const char *new_label, CfBuf *out, int context) {
+    cf_buf_puts(out, "--- ");
+    cf_buf_puts(out, old_label);
+    cf_buf_puts(out, "\n+++ ");
+    cf_buf_puts(out, new_label);
+    cf_buf_puts(out, "\n");
+    size_t nops = ops->count;
+    size_t i = 0;
+    while (i < nops) {
+        while (i < nops && ops->items[i].kind == CF_OP_EQUAL)
+            i++;
+        if (i >= nops)
+            break;
+        size_t hstart = i >= (size_t)context ? i - (size_t)context : 0u;
+        size_t hend = i;
+        size_t j = i;
+        for (;;) {
+            while (j < nops && ops->items[j].kind != CF_OP_EQUAL)
+                j++;
+            hend = j;
+            size_t k = j;
+            while (k < nops && ops->items[k].kind == CF_OP_EQUAL)
+                k++;
+            size_t eq = k - j;
+            if (k >= nops) {
+                size_t add = eq < (size_t)context ? eq : (size_t)context;
+                hend = j + add;
+                break;
+            }
+            if (eq <= (size_t)(2 * context)) {
+                j = k;
+                continue;
+            }
+            hend = j + (size_t)context;
+            break;
+        }
+        long a_before = 0, b_before = 0;
+        size_t q;
+        for (q = 0; q < hstart; q++) {
+            if (ops->items[q].kind == CF_OP_EQUAL) {
+                a_before++;
+                b_before++;
+            } else if (ops->items[q].kind == CF_OP_DELETE) {
+                a_before++;
+            } else {
+                b_before++;
+            }
+        }
+        long a_cnt = 0, b_cnt = 0;
+        for (q = hstart; q < hend; q++) {
+            if (ops->items[q].kind == CF_OP_EQUAL) {
+                a_cnt++;
+                b_cnt++;
+            } else if (ops->items[q].kind == CF_OP_DELETE) {
+                a_cnt++;
+            } else {
+                b_cnt++;
+            }
+        }
+        long a_line = a_before + 1;
+        long b_line = b_before + 1;
+        if (a_cnt == 0)
+            a_line = a_before;
+        if (b_cnt == 0)
+            b_line = b_before;
+        char hdr[96];
+        snprintf(hdr, sizeof(hdr), "@@ -%ld,%ld +%ld,%ld @@\n", a_line, a_cnt,
+                 b_line, b_cnt);
+        cf_buf_puts(out, hdr);
+        for (q = hstart; q < hend; q++) {
+            const CfOp *op = &ops->items[q];
+            if (op->kind == CF_OP_EQUAL) {
+                cf_buf_putc(out, ' ');
+                cf_buf_putn(out, a->items[op->a], a->lens[op->a]);
+            } else if (op->kind == CF_OP_DELETE) {
+                cf_buf_putc(out, '-');
+                cf_buf_putn(out, a->items[op->a], a->lens[op->a]);
+            } else {
+                cf_buf_putc(out, '+');
+                cf_buf_putn(out, b->items[op->b], b->lens[op->b]);
+            }
+            cf_buf_putc(out, '\n');
+        }
+        i = hend;
+    }
+}
+
+/* Builds a unified diff. Returns the number of changed lines, 0 when equal. */
+static long cf_unified_diff(const char *old_text, size_t old_len,
+                            const char *new_text, size_t new_len,
+                            const char *old_label, const char *new_label,
+                            CfBuf *out) {
+    CfStrList a, b;
+    cf_slist_init(&a);
+    cf_slist_init(&b);
+    cf_split_lines(old_text, old_len, &a);
+    cf_split_lines(new_text, new_len, &b);
+    CfOpVec ops;
+    cf_opvec_init(&ops);
+    if (cf_diff_ops(&a, &b, &ops) != 0) {
+        cf_slist_free(&a);
+        cf_slist_free(&b);
+        cf_opvec_free(&ops);
+        return 0;
+    }
+    long changed = 0;
+    size_t i;
+    for (i = 0; i < ops.count; i++) {
+        if (ops.items[i].kind != CF_OP_EQUAL)
+            changed++;
+    }
+    if (changed > 0)
+        cf_diff_render(&a, &b, &ops, old_label, new_label, out, 3);
+    cf_slist_free(&a);
+    cf_slist_free(&b);
+    cf_opvec_free(&ops);
+    return changed;
+}
+
+#endif

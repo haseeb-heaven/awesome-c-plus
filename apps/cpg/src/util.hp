@@ -1,0 +1,627 @@
+/*
+ * cpg — util.hp: buffers, strings, crypto primitives, page framing.
+ *
+ * Everything here is plain C-compatible Modern C+ (no legacy mode). The
+ * crypto primitives (MD5, SHA-256, HMAC, PBKDF2) are implemented from the
+ * RFC specifications so the server can speak PostgreSQL md5 and SCRAM-SHA-256
+ * authentication without external libraries.
+ */
+#ifndef CPG_UTIL_HP
+#define CPG_UTIL_HP
+
+#include <cplus/cplus.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <stdint.h>
+#include <stdarg.h>
+#include <ctype.h>
+#include <errno.h>
+#include <time.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <termios.h>
+#include <netdb.h>
+
+#define CPG_VERSION "1.0.0"
+#define CPG_PAGE_SIZE 4096
+#define CPG_MAX_COLS 32
+
+/* ---------------- growable byte buffer ---------------- */
+
+typedef struct {
+    char *data;
+    size_t len;
+    size_t cap;
+} Buf;
+
+static void buf_init(Buf *b) {
+    b->data = nullptr;
+    b->len = 0;
+    b->cap = 0;
+}
+
+static void buf_free(Buf *b) {
+    if (b->data) free(b->data);
+    b->data = nullptr;
+    b->len = 0;
+    b->cap = 0;
+}
+
+static void buf_reserve(Buf *b, size_t extra) {
+    size_t need = b->len + extra + 1;
+    if (need <= b->cap) return;
+    size_t nc = b->cap ? b->cap : 64;
+    while (nc < need) nc *= 2;
+    char *nd = (char *)realloc(b->data, nc);
+    if (!nd) {
+        fprintf(stderr, "cpg: out of memory\n");
+        exit(1);
+    }
+    b->data = nd;
+    b->cap = nc;
+}
+
+static void buf_add(Buf *b, const void *p, size_t n) {
+    buf_reserve(b, n);
+    if (n > 0) memcpy(b->data + b->len, p, n);
+    b->len += n;
+    b->data[b->len] = '\0';
+}
+
+static void buf_addc(Buf *b, char c) {
+    buf_reserve(b, 1);
+    b->data[b->len++] = c;
+    b->data[b->len] = '\0';
+}
+
+static void buf_adds(Buf *b, const char *s) {
+    if (!s) s = "";
+    buf_add(b, s, strlen(s));
+}
+
+static void buf_addf(Buf *b, const char *fmt, ...) {
+    char tmp[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
+    va_end(ap);
+    if (n < 0) return;
+    if (n < (int)sizeof(tmp)) {
+        buf_add(b, tmp, (size_t)n);
+        return;
+    }
+    char *big = (char *)malloc((size_t)n + 1);
+    if (!big) return;
+    va_start(ap, fmt);
+    vsnprintf(big, (size_t)n + 1, fmt, ap);
+    va_end(ap);
+    buf_add(b, big, (size_t)n);
+    free(big);
+}
+
+static void buf_add_u32(Buf *b, uint32_t v) {
+    unsigned char p[4];
+    p[0] = (unsigned char)((v >> 24) & 0xff);
+    p[1] = (unsigned char)((v >> 16) & 0xff);
+    p[2] = (unsigned char)((v >> 8) & 0xff);
+    p[3] = (unsigned char)(v & 0xff);
+    buf_add(b, p, 4);
+}
+
+static void buf_add_i32(Buf *b, int32_t v) { buf_add_u32(b, (uint32_t)v); }
+
+static uint32_t read_u32(const unsigned char *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static int32_t read_i32(const unsigned char *p) { return (int32_t)read_u32(p); }
+
+/* ---------------- string helpers ---------------- */
+
+static void *xrealloc(void *p, size_t n) {
+    void *q = realloc(p, n);
+    if (!q && n > 0) {
+        fprintf(stderr, "cpg: out of memory\n");
+        exit(1);
+    }
+    return q;
+}
+
+static char *xstrdup(const char *s) {
+    if (!s) return nullptr;
+    size_t n = strlen(s);
+    char *p = (char *)malloc(n + 1);
+    if (!p) {
+        fprintf(stderr, "cpg: out of memory\n");
+        exit(1);
+    }
+    memcpy(p, s, n + 1);
+    return p;
+}
+
+static char *xstrndup(const char *s, size_t n) {
+    char *p = (char *)malloc(n + 1);
+    if (!p) {
+        fprintf(stderr, "cpg: out of memory\n");
+        exit(1);
+    }
+    memcpy(p, s, n);
+    p[n] = '\0';
+    return p;
+}
+
+static void str_copy(char *dst, size_t cap, const char *src) {
+    if (!dst || cap == 0) return;
+    if (!src) {
+        dst[0] = '\0';
+        return;
+    }
+    size_t n = strlen(src);
+    if (n >= cap) n = cap - 1;
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
+static int str_ieq(const char *a, const char *b) {
+    if (!a || !b) return 0;
+    return strcasecmp(a, b) == 0;
+}
+
+static void str_lower_into(char *dst, size_t cap, const char *src) {
+    size_t i = 0;
+    if (src) {
+        for (; src[i] && i + 1 < cap; i++) dst[i] = (char)tolower((unsigned char)src[i]);
+    }
+    dst[i] = '\0';
+}
+
+static int str_istarts(const char *s, const char *pre) {
+    size_t n = strlen(pre);
+    return strncasecmp(s, pre, n) == 0;
+}
+
+/* ---------------- hex ---------------- */
+
+static void hex_encode(const unsigned char *in, size_t n, char *out) {
+    static const char *digits = "0123456789abcdef";
+    for (size_t i = 0; i < n; i++) {
+        out[i * 2] = digits[(in[i] >> 4) & 0xf];
+        out[i * 2 + 1] = digits[in[i] & 0xf];
+    }
+    out[n * 2] = '\0';
+}
+
+static int hex_val(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static int hex_decode(const char *s, unsigned char *out, size_t max) {
+    size_t n = strlen(s);
+    if (n % 2 != 0) return -1;
+    size_t m = n / 2;
+    if (m > max) return -1;
+    for (size_t i = 0; i < m; i++) {
+        int hi = hex_val(s[i * 2]);
+        int lo = hex_val(s[i * 2 + 1]);
+        if (hi < 0 || lo < 0) return -1;
+        out[i] = (unsigned char)((hi << 4) | lo);
+    }
+    return (int)m;
+}
+
+/* ---------------- base64 ---------------- */
+
+static const char B64_ALPHA[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+static void base64_encode(const unsigned char *in, size_t n, Buf *out) {
+    size_t i = 0;
+    while (i + 2 < n) {
+        unsigned int v = ((unsigned int)in[i] << 16) | ((unsigned int)in[i + 1] << 8) | in[i + 2];
+        buf_addc(out, B64_ALPHA[(v >> 18) & 63]);
+        buf_addc(out, B64_ALPHA[(v >> 12) & 63]);
+        buf_addc(out, B64_ALPHA[(v >> 6) & 63]);
+        buf_addc(out, B64_ALPHA[v & 63]);
+        i += 3;
+    }
+    if (i < n) {
+        unsigned int v = (unsigned int)in[i] << 16;
+        int rem = (int)(n - i);
+        if (rem == 2) v |= (unsigned int)in[i + 1] << 8;
+        buf_addc(out, B64_ALPHA[(v >> 18) & 63]);
+        buf_addc(out, B64_ALPHA[(v >> 12) & 63]);
+        buf_addc(out, rem == 2 ? B64_ALPHA[(v >> 6) & 63] : '=');
+        buf_addc(out, '=');
+    }
+}
+
+static int b64_index(char c) {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+}
+
+static int base64_decode(const char *in, unsigned char *out, size_t max) {
+    size_t n = strlen(in);
+    /* strip whitespace */
+    char clean[4096];
+    size_t cn = 0;
+    for (size_t i = 0; i < n && cn + 1 < sizeof(clean); i++) {
+        if (!isspace((unsigned char)in[i])) clean[cn++] = in[i];
+    }
+    clean[cn] = '\0';
+    if (cn % 4 != 0) return -1;
+    size_t o = 0;
+    for (size_t i = 0; i < cn; i += 4) {
+        int a = b64_index(clean[i]);
+        int b = b64_index(clean[i + 1]);
+        int c = clean[i + 2] == '=' ? -2 : b64_index(clean[i + 2]);
+        int d = clean[i + 3] == '=' ? -2 : b64_index(clean[i + 3]);
+        if (a < 0 || b < 0 || c == -1 || d == -1) return -1;
+        unsigned int v = ((unsigned int)a << 18) | ((unsigned int)b << 12);
+        if (c >= 0) v |= (unsigned int)c << 6;
+        if (d >= 0) v |= (unsigned int)d;
+        if (o >= max) return -1;
+        out[o++] = (unsigned char)((v >> 16) & 0xff);
+        if (c >= 0) {
+            if (o >= max) return -1;
+            out[o++] = (unsigned char)((v >> 8) & 0xff);
+        }
+        if (d >= 0) {
+            if (o >= max) return -1;
+            out[o++] = (unsigned char)(v & 0xff);
+        }
+    }
+    return (int)o;
+}
+
+/* ---------------- MD5 (RFC 1321) ---------------- */
+
+typedef struct {
+    uint32_t a, b, c, d;
+    uint64_t total;
+    unsigned char block[64];
+    size_t blen;
+} Md5Ctx;
+
+static uint32_t rol32(uint32_t x, int n) { return (x << n) | (x >> (32 - n)); }
+
+static void md5_block(Md5Ctx *ctx, const unsigned char *p) {
+    static const uint32_t K[64] = {
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+        0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+        0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+        0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+        0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+        0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+        0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391};
+    static const int S[64] = {7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+                              5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+                              4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+                              6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21};
+    uint32_t M[16];
+    for (int i = 0; i < 16; i++) {
+        M[i] = (uint32_t)p[i * 4] | ((uint32_t)p[i * 4 + 1] << 8) | ((uint32_t)p[i * 4 + 2] << 16) | ((uint32_t)p[i * 4 + 3] << 24);
+    }
+    uint32_t A = ctx->a, B = ctx->b, C = ctx->c, D = ctx->d;
+    for (int i = 0; i < 64; i++) {
+        uint32_t F, g;
+        if (i < 16) {
+            F = (B & C) | (~B & D);
+            g = (uint32_t)i;
+        } else if (i < 32) {
+            F = (D & B) | (~D & C);
+            g = (uint32_t)((5 * i + 1) % 16);
+        } else if (i < 48) {
+            F = B ^ C ^ D;
+            g = (uint32_t)((3 * i + 5) % 16);
+        } else {
+            F = C ^ (B | ~D);
+            g = (uint32_t)((7 * i) % 16);
+        }
+        uint32_t tmp = D;
+        D = C;
+        C = B;
+        B = B + rol32(A + F + K[i] + M[g], S[i]);
+        A = tmp;
+    }
+    ctx->a += A;
+    ctx->b += B;
+    ctx->c += C;
+    ctx->d += D;
+}
+
+static void md5_init(Md5Ctx *ctx) {
+    ctx->a = 0x67452301;
+    ctx->b = 0xefcdab89;
+    ctx->c = 0x98badcfe;
+    ctx->d = 0x10325476;
+    ctx->total = 0;
+    ctx->blen = 0;
+}
+
+static void md5_update(Md5Ctx *ctx, const void *data, size_t n) {
+    const unsigned char *p = (const unsigned char *)data;
+    ctx->total += n;
+    while (n > 0) {
+        size_t take = 64 - ctx->blen;
+        if (take > n) take = n;
+        memcpy(ctx->block + ctx->blen, p, take);
+        ctx->blen += take;
+        p += take;
+        n -= take;
+        if (ctx->blen == 64) {
+            md5_block(ctx, ctx->block);
+            ctx->blen = 0;
+        }
+    }
+}
+
+static void md5_final(Md5Ctx *ctx, unsigned char out[16]) {
+    uint64_t bits = ctx->total * 8;
+    unsigned char pad = 0x80;
+    md5_update(ctx, &pad, 1);
+    unsigned char zero = 0;
+    while (ctx->blen != 56) md5_update(ctx, &zero, 1);
+    unsigned char lenb[8];
+    for (int i = 0; i < 8; i++) lenb[i] = (unsigned char)((bits >> (8 * i)) & 0xff);
+    md5_update(ctx, lenb, 8);
+    uint32_t vals[4] = {ctx->a, ctx->b, ctx->c, ctx->d};
+    for (int i = 0; i < 4; i++) {
+        out[i * 4] = (unsigned char)(vals[i] & 0xff);
+        out[i * 4 + 1] = (unsigned char)((vals[i] >> 8) & 0xff);
+        out[i * 4 + 2] = (unsigned char)((vals[i] >> 16) & 0xff);
+        out[i * 4 + 3] = (unsigned char)((vals[i] >> 24) & 0xff);
+    }
+}
+
+static void md5_hex(const void *data, size_t n, char out[33]) {
+    Md5Ctx ctx;
+    unsigned char dig[16];
+    md5_init(&ctx);
+    md5_update(&ctx, data, n);
+    md5_final(&ctx, dig);
+    hex_encode(dig, 16, out);
+}
+
+/* ---------------- SHA-256 (FIPS 180-4) ---------------- */
+
+typedef struct {
+    uint32_t h[8];
+    uint64_t total;
+    unsigned char block[64];
+    size_t blen;
+} Sha256Ctx;
+
+static uint32_t ror32(uint32_t x, int n) { return (x >> n) | (x << (32 - n)); }
+
+static void sha256_block(Sha256Ctx *ctx, const unsigned char *p) {
+    static const uint32_t K[64] = {
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2};
+    uint32_t w[64];
+    for (int i = 0; i < 16; i++) {
+        w[i] = ((uint32_t)p[i * 4] << 24) | ((uint32_t)p[i * 4 + 1] << 16) | ((uint32_t)p[i * 4 + 2] << 8) | (uint32_t)p[i * 4 + 3];
+    }
+    for (int i = 16; i < 64; i++) {
+        uint32_t s0 = ror32(w[i - 15], 7) ^ ror32(w[i - 15], 18) ^ (w[i - 15] >> 3);
+        uint32_t s1 = ror32(w[i - 2], 17) ^ ror32(w[i - 2], 19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    uint32_t a = ctx->h[0], b = ctx->h[1], c = ctx->h[2], d = ctx->h[3];
+    uint32_t e = ctx->h[4], f = ctx->h[5], g = ctx->h[6], h = ctx->h[7];
+    for (int i = 0; i < 64; i++) {
+        uint32_t S1 = ror32(e, 6) ^ ror32(e, 11) ^ ror32(e, 25);
+        uint32_t ch = (e & f) ^ (~e & g);
+        uint32_t t1 = h + S1 + ch + K[i] + w[i];
+        uint32_t S0 = ror32(a, 2) ^ ror32(a, 13) ^ ror32(a, 22);
+        uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+        uint32_t t2 = S0 + maj;
+        h = g;
+        g = f;
+        f = e;
+        e = d + t1;
+        d = c;
+        c = b;
+        b = a;
+        a = t1 + t2;
+    }
+    ctx->h[0] += a;
+    ctx->h[1] += b;
+    ctx->h[2] += c;
+    ctx->h[3] += d;
+    ctx->h[4] += e;
+    ctx->h[5] += f;
+    ctx->h[6] += g;
+    ctx->h[7] += h;
+}
+
+static void sha256_init(Sha256Ctx *ctx) {
+    ctx->h[0] = 0x6a09e667;
+    ctx->h[1] = 0xbb67ae85;
+    ctx->h[2] = 0x3c6ef372;
+    ctx->h[3] = 0xa54ff53a;
+    ctx->h[4] = 0x510e527f;
+    ctx->h[5] = 0x9b05688c;
+    ctx->h[6] = 0x1f83d9ab;
+    ctx->h[7] = 0x5be0cd19;
+    ctx->total = 0;
+    ctx->blen = 0;
+}
+
+static void sha256_update(Sha256Ctx *ctx, const void *data, size_t n) {
+    const unsigned char *p = (const unsigned char *)data;
+    ctx->total += n;
+    while (n > 0) {
+        size_t take = 64 - ctx->blen;
+        if (take > n) take = n;
+        memcpy(ctx->block + ctx->blen, p, take);
+        ctx->blen += take;
+        p += take;
+        n -= take;
+        if (ctx->blen == 64) {
+            sha256_block(ctx, ctx->block);
+            ctx->blen = 0;
+        }
+    }
+}
+
+static void sha256_final(Sha256Ctx *ctx, unsigned char out[32]) {
+    uint64_t bits = ctx->total * 8;
+    unsigned char pad = 0x80;
+    sha256_update(ctx, &pad, 1);
+    unsigned char zero = 0;
+    while (ctx->blen != 56) sha256_update(ctx, &zero, 1);
+    unsigned char lenb[8];
+    for (int i = 0; i < 8; i++) lenb[i] = (unsigned char)((bits >> (8 * (7 - i))) & 0xff);
+    sha256_update(ctx, lenb, 8);
+    for (int i = 0; i < 8; i++) {
+        out[i * 4] = (unsigned char)((ctx->h[i] >> 24) & 0xff);
+        out[i * 4 + 1] = (unsigned char)((ctx->h[i] >> 16) & 0xff);
+        out[i * 4 + 2] = (unsigned char)((ctx->h[i] >> 8) & 0xff);
+        out[i * 4 + 3] = (unsigned char)(ctx->h[i] & 0xff);
+    }
+}
+
+static void sha256_buf(const void *data, size_t n, unsigned char out[32]) {
+    Sha256Ctx ctx;
+    sha256_init(&ctx);
+    sha256_update(&ctx, data, n);
+    sha256_final(&ctx, out);
+}
+
+/* HMAC-SHA256 (RFC 2104) */
+static void hmac_sha256(const unsigned char *key, size_t klen, const unsigned char *msg, size_t mlen, unsigned char out[32]) {
+    unsigned char k[64];
+    memset(k, 0, sizeof(k));
+    if (klen > 64) {
+        sha256_buf(key, klen, k);
+    } else {
+        memcpy(k, key, klen);
+    }
+    unsigned char ipad[64], opad[64];
+    for (int i = 0; i < 64; i++) {
+        ipad[i] = (unsigned char)(k[i] ^ 0x36);
+        opad[i] = (unsigned char)(k[i] ^ 0x5c);
+    }
+    Sha256Ctx ctx;
+    unsigned char inner[32];
+    sha256_init(&ctx);
+    sha256_update(&ctx, ipad, 64);
+    sha256_update(&ctx, msg, mlen);
+    sha256_final(&ctx, inner);
+    sha256_init(&ctx);
+    sha256_update(&ctx, opad, 64);
+    sha256_update(&ctx, inner, 32);
+    sha256_final(&ctx, out);
+}
+
+/* PBKDF2-HMAC-SHA256 (RFC 8018) */
+static void pbkdf2_sha256(const unsigned char *pw, size_t pwlen, const unsigned char *salt, size_t saltlen, int iterations, unsigned char out[32]) {
+    unsigned char msg[256];
+    if (saltlen + 4 > sizeof(msg)) saltlen = sizeof(msg) - 4;
+    memcpy(msg, salt, saltlen);
+    msg[saltlen] = 0;
+    msg[saltlen + 1] = 0;
+    msg[saltlen + 2] = 0;
+    msg[saltlen + 3] = 1;
+    unsigned char u[32], t[32];
+    hmac_sha256(pw, pwlen, msg, saltlen + 4, u);
+    memcpy(t, u, 32);
+    for (int i = 1; i < iterations; i++) {
+        hmac_sha256(pw, pwlen, u, 32, u);
+        for (int j = 0; j < 32; j++) t[j] ^= u[j];
+    }
+    memcpy(out, t, 32);
+}
+
+/* ---------------- random bytes ---------------- */
+
+static void random_bytes(unsigned char *out, size_t n) {
+    int fd = open("/dev/urandom", O_RDONLY);
+    size_t got = 0;
+    if (fd >= 0) {
+        while (got < n) {
+            ssize_t r = read(fd, out + got, n - got);
+            if (r <= 0) break;
+            got += (size_t)r;
+        }
+        close(fd);
+    }
+    if (got < n) {
+        struct timeval tv;
+        gettimeofday(&tv, nullptr);
+        unsigned int seed = (unsigned int)(tv.tv_sec * 1000003u + tv.tv_usec + (unsigned int)getpid());
+        for (size_t i = got; i < n; i++) {
+            seed = seed * 1103515245u + 12345u;
+            out[i] = (unsigned char)((seed >> 16) & 0xff);
+        }
+    }
+}
+
+/* ---------------- CRC32 (for WAL page checksums) ---------------- */
+
+static uint32_t crc32_calc(const unsigned char *data, size_t n) {
+    uint32_t crc = 0xffffffffu;
+    for (size_t i = 0; i < n; i++) {
+        crc ^= data[i];
+        for (int k = 0; k < 8; k++) {
+            if (crc & 1) crc = (crc >> 1) ^ 0xedb88320u;
+            else crc >>= 1;
+        }
+    }
+    return ~crc;
+}
+
+/* CRC over the page header bytes 4..12 and the payload at offset 16. */
+static uint32_t crc32_page(const unsigned char *hdr, const unsigned char *payload, unsigned int plen) {
+    uint32_t crc = 0xffffffffu;
+    for (int i = 0; i < 8; i++) {
+        crc ^= hdr[i];
+        for (int k = 0; k < 8; k++) crc = (crc & 1) ? ((crc >> 1) ^ 0xedb88320u) : (crc >> 1);
+    }
+    for (unsigned int i = 0; i < plen; i++) {
+        crc ^= payload[i];
+        for (int k = 0; k < 8; k++) crc = (crc & 1) ? ((crc >> 1) ^ 0xedb88320u) : (crc >> 1);
+    }
+    return ~crc;
+}
+
+/* ---------------- timestamps ---------------- */
+
+static void now_iso(char *out, size_t cap) {
+    time_t t = time(nullptr);
+    struct tm tmv;
+    localtime_r(&t, &tmv);
+    strftime(out, cap, "%Y-%m-%d %H:%M:%S", &tmv);
+}
+
+static long long now_ms(void) {
+    struct timeval tv;
+    gettimeofday(&tv, nullptr);
+    return (long long)tv.tv_sec * 1000LL + tv.tv_usec / 1000;
+}
+
+static long long now_us(void) {
+    struct timeval tv;
+    gettimeofday(&tv, nullptr);
+    return (long long)tv.tv_sec * 1000000LL + tv.tv_usec;
+}
+
+#endif /* CPG_UTIL_HP */
