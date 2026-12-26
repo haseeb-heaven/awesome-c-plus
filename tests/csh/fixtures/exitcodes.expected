@@ -1,0 +1,10 @@
+true=0
+false=1
+subshell=7
+external=42
+notfound=127
+testfail=1
+testok=0
+func=9
+cmdsub=1
+last

@@ -2,7 +2,7 @@
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 ![C+](https://img.shields.io/badge/C%2B-v0.3.3--alpha-6e40c9.svg)
-![Projects: 46](https://img.shields.io/badge/projects-46-brightgreen.svg)
+![Projects: 61](https://img.shields.io/badge/projects-61-brightgreen.svg)
 ![Release: v1.0.0](https://img.shields.io/badge/release-v1.0.0-blue.svg)
 ![Platform: macOS | Linux | Windows](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey.svg)
 
@@ -96,7 +96,7 @@ accept `--selftest` to run headless.
 - **Memory safety without a rewrite.** C+ adds deterministic RAII/`drop()`
   cleanup, nullability annotations and a static safety analyser on top of C, and
   still compiles through the host Clang/LLVM backend to native binaries.
-- **Built for real apps, not just demos.** These 58 projects exercise the
+- **Built for real apps, not just demos.** These 61 projects exercise the
   language across parsers, databases, servers, TUIs, native macOS apps, games
   and WebAssembly — with numbers to prove they hold up.
 - **Optional zero-heap stdlib.** When you want C++-style containers
@@ -105,7 +105,7 @@ accept `--selftest` to run headless.
 
 ## Projects
 
-58 projects — 51 under `apps/` and 7 under `games/` — all ✅ shipped, each with a
+61 projects — 54 under `apps/` and 7 under `games/` — all ✅ shipped, each with a
 release build, tests and screenshots (the four newest games ship tests through the
 WASM smoke suite in `tests/wasm/`).
 
@@ -140,6 +140,7 @@ WASM smoke suite in `tests/wasm/`).
 | apps | **[clsp](apps/clsp/README.md)** | Language Server Protocol framework in Modern C+: JSON-RPC 2.0 stdio transport, dispatcher, LSP server with JSON and C+ sample analyzers | LSP request round-trip throughput; JSON and C+ diagnostics throughput | ✅ shipped |
 | apps | **[cmc](apps/cmc/README.md)** | Midnight Commander-style dual-pane terminal file manager: viewer, editor, archive browsing, copy / move / mkdir / delete | Full-screen diff render rate; listing, copy and startup vs `ls`/`cp` | ✅ shipped |
 | apps | **[cawk](apps/cawk/README.md)** | AWK interpreter in Modern C+ (port of Blood bawk) | Digest-checked throughput vs Blood bawk 0.1.3 | ✅ shipped |
+| apps | **[csh](apps/csh/README.md)** | POSIX-compatible shell in Modern C+ — lexer/parser/AST, word expansion, globbing, pipelines, redirections and heredocs, functions, job control, interactive line editing | Shell-language throughput + startup vs `/bin/sh` (bash) | ✅ shipped |
 | apps | **[ctools](apps/ctools/README.md)** | PATH shim/alias switcher for the Blood CLI suite in Modern C+ (port of blood-tools) | Digest-checked shim install vs Blood blood-tools 0.2.1 | ✅ shipped |
 | apps | **[cbash](apps/cbash/README.md)** | Bash-inspired shell in Modern C+ (parser, expansion, pipelines, traps, interactive line editor) | Output-checked script throughput vs `/bin/bash` | ✅ shipped |
 | apps | **[ctreesitter](apps/ctreesitter/README.md)** | Incremental syntax parsing framework: grammar DSL → parser, CST with byte ranges, query API for highlights/symbols; JSON and C subset grammars | Parse throughput, incremental edit latency vs full reparse and CPython `json` | ✅ shipped |
@@ -311,6 +312,14 @@ One horizontal reel per group — each cell links to the project README. The row
 </tr>
 </table>
 
+**apps (shell)**
+
+<table>
+<tr>
+<td align="center" valign="top"><a href="apps/csh/README.md"><img src="docs/screenshots/csh/session.png" width="420" alt="csh interactive session: quoting, arithmetic, case, pipeline, function, heredoc and background jobs"></a><br><b>csh</b><br><sub>POSIX-compatible shell: parser, expansion, job control, line editing</sub></td>
+</tr>
+</table>
+
 **apps (AI agents)**
 
 <table>
@@ -414,6 +423,7 @@ baseline details.
 | **clsp** | LSP hover **6,318 req/s** over stdio (158 µs mean); `didChange`→diagnostics p50 **7.51 ms** on 61 KiB JSON; `check` 2.10 MB JSON **126.9 ms** CPU (84.3 MiB RSS); C+ 174 KiB **11.2 ms** (443k lines/s); binary 218,040 B | CPython `json.loads` 91.0 ms on the same file (**1.39x slower** for clsp check incl. diagnostics + outline) | [results](benchmarks/clsp/results.md) |
 | **cawk** | Field-sum with `END { printf }` over 400k TSV rows **31.45 ms**, 1,872 KiB peak RSS | Blood bawk 0.1.3 18.42 ms (**1.71x slower**); same SHA-256 digest; 316,504 B vs 1,332,672 B | [results](benchmarks/cawk/results.md) · [combined](benchmarks/cli-ports/results.md) |
 | **cmc** | Diff render **58,903 fps** at 80×24 / **25,046** at 120×40 / **8,512** at 200×60 (198–573 B/frame); 5,000 files listed in **33.8 ms** (147,998 entries/s); 32 MiB copy **186.1 MiB/s**; startup **7.45 ms**; binary 254,000 B | Full redraw 41,271 / 11,251 / 2,733 fps (3.0–5.2% of its bytes); `ls -la` 68.8 ms; `cp` 163.0 MiB/s on the same run (disk-cache bound, the order flips between runs); `ls -la` 41.46 ms | [results](benchmarks/cmc/results.md) |
+| **csh** | 20k `while` loop **44.0 ms**, 20k arithmetic steps **49.7 ms**, startup **2.9 ms**, parse-only 5k lines **6.9 ms** | `/bin/sh` (bash 3.2): 85.7 ms, 125.0 ms, 5.0 ms, 107.7 ms — csh faster; 200 pipelines 524 ms vs 557 ms (varies: one session 1021 ms vs 502 ms, slower) | [results](benchmarks/csh/results.md) |
 | **ctools** | `shim --all` into a fresh directory **5.13 ms**, 1,952 KiB peak RSS | Blood blood-tools 0.2.1 41.51 ms (**0.12x faster**); identical shim files; 281,912 B vs 369,648 B | [results](benchmarks/ctools/results.md) · [combined](benchmarks/cli-ports/results.md) |
 | **cgit** | `init` **18.3 ms**, `add` 100 files **47.1 ms**, `commit` **12.4 ms**, `diff` 1200 lines **23.8 ms**, 3-way `merge` **14.4 ms**, `clone` 20 commits/800 files **785.6 ms** | real `git 2.39.1` on the same machine: init 69.3 ms, add 432.6 ms, commit 99.8 ms, diff 36.2 ms, merge 199.6 ms, clone 705.9 ms; cgit `status` is slower (2.84x–6.06x; no stat cache) | [results](benchmarks/cgit/results.md) |
 | **cbash** | 20k `(( s += i * 2 ))` loop **88.83 ms**; 500 `$()` function calls + array appends **779.77 ms**; startup 9.77 ms; peak RSS 1.8–2.3 MiB; binary 305,368 B | macOS `/bin/bash` 3.2.57 134.98 ms (**0.66x**, 1.52x faster), 1,039.64 ms (**0.75x**), startup 9.57 ms (1.02x); output SHA-256 identical; pipeline startup 1.82x slower; bash binary 1,961,872 B | [results](benchmarks/cbash/results.md) |

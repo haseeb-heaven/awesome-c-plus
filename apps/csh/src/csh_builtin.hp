@@ -1,0 +1,1501 @@
+/* csh_builtin.hp: shell builtin commands. */
+#ifndef CSH_BUILTIN_HP
+#define CSH_BUILTIN_HP
+#include "csh_exec.hp"
+
+static const char *const csh_builtin_names[] = {
+    ":", ".", "alias", "bg", "break", "cd", "command", "continue", "echo", "eval",
+    "exec", "exit", "export", "false", "fg", "jobs", "kill", "local", "printf",
+    "pwd", "read", "readonly", "return", "set", "shift", "source", "test", "times",
+    "trap", "true", "type", "umask", "unalias", "unset", "wait", "[", (const char *)0
+};
+
+static const char *const csh_special_names[] = {
+    ":", ".", "break", "continue", "eval", "exec", "exit", "export", "readonly",
+    "return", "set", "shift", "times", "trap", "unset", (const char *)0
+};
+
+static int is_special_builtin_name(const char *name) {
+    for (int i = 0; csh_special_names[i]; i++) {
+        if (strcmp(csh_special_names[i], name) == 0) return 1;
+    }
+    return 0;
+}
+
+static int is_builtin_name(const char *name) {
+    for (int i = 0; csh_builtin_names[i]; i++) {
+        if (strcmp(csh_builtin_names[i], name) == 0) return 1;
+    }
+    return 0;
+}
+
+/* ---- small helpers ---- */
+static void out_str(const char *s) {
+    if (s) fputs(s, stdout);
+}
+
+static void out_char(char c) {
+    fputc(c, stdout);
+}
+
+static void out_write(const char *p, size_t n) {
+    if (n > 0u && fwrite(p, 1, n, stdout) != n) {
+        /* output error is reported by exit status at shell level */
+    }
+}
+
+static int bi_true(int argc, char **argv) { (void)argc; (void)argv; return 0; }
+static int bi_false(int argc, char **argv) { (void)argc; (void)argv; return 1; }
+
+static int decode_escape(const char **pp, StrBuf *out) {
+    const char *p = *pp;
+    /* p points after backslash */
+    char c = *p;
+    if (!c) { *pp = p; return 0; }
+    p++;
+    switch (c) {
+        case 'n': sb_fc(out, '\n'); break;
+        case 't': sb_fc(out, '\t'); break;
+        case 'r': sb_fc(out, '\r'); break;
+        case 'a': sb_fc(out, '\a'); break;
+        case 'b': sb_fc(out, '\b'); break;
+        case 'f': sb_fc(out, '\f'); break;
+        case 'v': sb_fc(out, '\v'); break;
+        case 'e': case 'E': sb_fc(out, 27); break;
+        case '\\': sb_fc(out, '\\'); break;
+        case '"': sb_fc(out, '"'); break;
+        case '\'': sb_fc(out, '\''); break;
+        case 'c': *pp = p; return 1; /* stop output */
+        case '0': {
+            int v = 0;
+            for (int k = 0; k < 3 && *p >= '0' && *p <= '7'; k++) {
+                v = v * 8 + (*p - '0');
+                p++;
+            }
+            sb_fc(out, (char)v);
+            break;
+        }
+        case 'x': {
+            int v = 0;
+            int k = 0;
+            while (k < 2 && isxdigit((unsigned char)*p)) {
+                char h = *p;
+                int d = isdigit((unsigned char)h) ? h - '0' : (tolower((unsigned char)h) - 'a' + 10);
+                v = v * 16 + d;
+                p++;
+                k++;
+            }
+            sb_fc(out, (char)v);
+            break;
+        }
+        default:
+            sb_fc(out, '\\');
+            sb_fc(out, c);
+            break;
+    }
+    *pp = p;
+    return 0;
+}
+
+static void echo_escape_decode(const char *s, StrBuf *out) {
+    const char *p = s;
+    while (*p) {
+        if (*p == '\\') {
+            p++;
+            if (decode_escape(&p, out)) return;
+        } else {
+            sb_fc(out, *p);
+            p++;
+        }
+    }
+}
+
+static int bi_echo(Shell *sh, int argc, char **argv) {
+    (void)sh;
+    int newline = 1;
+    int interpret = 0;
+    int i = 1;
+    /* options only at the start */
+    while (i < argc) {
+        const char *a = argv[i];
+        if (a[0] != '-' || a[1] == '\0') break;
+        int ok = 1;
+        for (const char *p = a + 1; *p; p++) {
+            if (*p != 'n' && *p != 'e' && *p != 'E') { ok = 0; break; }
+        }
+        if (!ok) break;
+        for (const char *p = a + 1; *p; p++) {
+            if (*p == 'n') newline = 0;
+            else if (*p == 'e') interpret = 1;
+            else if (*p == 'E') interpret = 0;
+        }
+        i++;
+    }
+    StrBuf out;
+    sb_init(&out);
+    for (int k = i; k < argc; k++) {
+        if (k > i) sb_fc(&out, ' ');
+        if (interpret) echo_escape_decode(argv[k], &out);
+        else sb_add(&out, argv[k]);
+    }
+    if (newline) sb_fc(&out, '\n');
+    if (out.data) out_write(out.data, out.len);
+    sb_free(&out);
+    fflush(stdout);
+    return 0;
+}
+
+/* ---- printf ---- */
+static int bi_printf(Shell *sh, int argc, char **argv) {
+    (void)sh;
+    if (argc < 2) {
+        csh_err_msg("printf: usage: printf FORMAT [ARG ...]");
+        return 2;
+    }
+    const char *fmt = argv[1];
+    int argi = 2;
+    int status = 0;
+    fflush(stdout);
+    for (;;) {
+        const char *p = fmt;
+        int used = 0;
+        while (*p) {
+            if (*p == '\\') {
+                p++;
+                StrBuf esc;
+                sb_init(&esc);
+                int stop = decode_escape(&p, &esc);
+                out_write(esc.data ? esc.data : "", esc.len);
+                sb_free(&esc);
+                if (stop) {
+                    fflush(stdout);
+                    return status;
+                }
+                continue;
+            }
+            if (*p != '%') {
+                fputc(*p, stdout);
+                p++;
+                continue;
+            }
+            if (p[1] == '%') {
+                fputc('%', stdout);
+                p += 2;
+                continue;
+            }
+            /* parse spec */
+            const char *spec_start = p;
+            p++;
+            char spec[64];
+            int si = 0;
+            spec[si++] = '%';
+            while (*p && strchr("-+ #0", *p) && si < 40) spec[si++] = *p++;
+            /* width */
+            if (*p == '*') {
+                int w = (argi < argc) ? atoi(argv[argi++]) : 0;
+                used = 1;
+                si += snprintf(spec + si, (size_t)(60 - si), "%d", w);
+                p++;
+            } else {
+                while (isdigit((unsigned char)*p) && si < 40) spec[si++] = *p++;
+            }
+            /* precision */
+            if (*p == '.') {
+                spec[si++] = *p++;
+                if (*p == '*') {
+                    int pr = (argi < argc) ? atoi(argv[argi++]) : 0;
+                    used = 1;
+                    si += snprintf(spec + si, (size_t)(60 - si), "%d", pr);
+                    p++;
+                } else {
+                    while (isdigit((unsigned char)*p) && si < 40) spec[si++] = *p++;
+                }
+            }
+            /* skip length modifiers */
+            while (*p == 'l' || *p == 'h' || *p == 'z' || *p == 'j' || *p == 't') p++;
+            char conv = *p ? *p++ : 's';
+            const char *arg = (argi < argc) ? argv[argi] : "";
+            if (argi < argc) { argi++; used = 1; }
+            if (conv == 's' || conv == 'b') {
+                spec[si++] = 's';
+                spec[si] = '\0';
+                char *val;
+                if (conv == 'b') {
+                    StrBuf b;
+                    sb_init(&b);
+                    echo_escape_decode(arg, &b);
+                    val = sb_detach(&b);
+                } else {
+                    val = csh_strdup(arg);
+                }
+                int need = snprintf((char *)0, 0, spec, val);
+                if (need > 0) {
+                    char *buf = (char *)csh_xmalloc((size_t)need + 1u);
+                    snprintf(buf, (size_t)need + 1u, spec, val);
+                    out_write(buf, (size_t)need);
+                    free(buf);
+                }
+                free(val);
+            } else if (conv == 'c') {
+                spec[si++] = 'c';
+                spec[si] = '\0';
+                int ch = arg[0] ? (unsigned char)arg[0] : 0;
+                int need = snprintf((char *)0, 0, spec, ch);
+                if (need > 0) {
+                    char *buf = (char *)csh_xmalloc((size_t)need + 1u);
+                    snprintf(buf, (size_t)need + 1u, spec, ch);
+                    out_write(buf, (size_t)need);
+                    free(buf);
+                }
+            } else if (conv == 'd' || conv == 'i') {
+                spec[si++] = 'l';
+                spec[si++] = 'l';
+                spec[si++] = 'd';
+                spec[si] = '\0';
+                long long v = arg[0] ? strtoll(arg, (char **)0, 0) : 0;
+                int need = snprintf((char *)0, 0, spec, v);
+                if (need > 0) {
+                    char *buf = (char *)csh_xmalloc((size_t)need + 1u);
+                    snprintf(buf, (size_t)need + 1u, spec, v);
+                    out_write(buf, (size_t)need);
+                    free(buf);
+                }
+            } else if (conv == 'u' || conv == 'o' || conv == 'x' || conv == 'X') {
+                spec[si++] = 'l';
+                spec[si++] = 'l';
+                spec[si++] = conv;
+                spec[si] = '\0';
+                unsigned long long v = arg[0] ? strtoull(arg, (char **)0, 0) : 0;
+                int need = snprintf((char *)0, 0, spec, v);
+                if (need > 0) {
+                    char *buf = (char *)csh_xmalloc((size_t)need + 1u);
+                    snprintf(buf, (size_t)need + 1u, spec, v);
+                    out_write(buf, (size_t)need);
+                    free(buf);
+                }
+            } else if (conv == 'f' || conv == 'e' || conv == 'g' || conv == 'F' || conv == 'E' || conv == 'G') {
+                spec[si++] = conv;
+                spec[si] = '\0';
+                double v = arg[0] ? strtod(arg, (char **)0) : 0.0;
+                int need = snprintf((char *)0, 0, spec, v);
+                if (need > 0) {
+                    char *buf = (char *)csh_xmalloc((size_t)need + 1u);
+                    snprintf(buf, (size_t)need + 1u, spec, v);
+                    out_write(buf, (size_t)need);
+                    free(buf);
+                }
+            } else {
+                /* unknown conversion: emit literally */
+                out_write(spec_start, (size_t)(p - spec_start));
+            }
+        }
+        if (argi >= argc) break;
+        if (!used) break;
+    }
+    fflush(stdout);
+    return status;
+}
+
+/* ---- cd / pwd ---- */
+static void set_pwd_vars(Shell *sh, const char *newpwd, const char *oldpwd) {
+    if (oldpwd) var_set(sh, "OLDPWD", oldpwd);
+    if (newpwd) {
+        var_force_set(sh, "PWD", newpwd);
+        var_export(sh, "PWD");
+    }
+}
+
+static int bi_cd(Shell *sh, int argc, char **argv) {
+    const char *target = (char *)0;
+    int print = 0;
+    int physical = 0;
+    int i = 1;
+    while (i < argc && argv[i][0] == '-' && argv[i][1] != '\0' && strcmp(argv[i], "--") != 0) {
+        if (strcmp(argv[i], "-P") == 0) physical = 1;
+        else if (strcmp(argv[i], "-L") == 0) physical = 0;
+        else if (strcmp(argv[i], "--") == 0) { i++; break; }
+        else break;
+        i++;
+    }
+    if (i < argc) target = argv[i];
+    if (!target) {
+        target = var_get(sh, "HOME");
+        if (!target || !target[0]) {
+            csh_err_msg("cd: HOME not set");
+            return 1;
+        }
+    } else if (strcmp(target, "-") == 0) {
+        target = var_get(sh, "OLDPWD");
+        if (!target || !target[0]) {
+            csh_err_msg("cd: OLDPWD not set");
+            return 1;
+        }
+        print = 1;
+    }
+    char oldcwd[4096];
+    const char *oldpwd = var_get(sh, "PWD");
+    char *oldcopy = oldpwd ? csh_strdup(oldpwd) : (getcwd(oldcwd, sizeof(oldcwd)) ? csh_strdup(oldcwd) : csh_strdup(""));
+    char joined[4096];
+    const char *dest = target;
+    if (target[0] != '/' && target[0] != '.') {
+        const char *cdpath = var_get(sh, "CDPATH");
+        if (cdpath && cdpath[0]) {
+            const char *p = cdpath;
+            while (1) {
+                const char *colon = strchr(p, ':');
+                size_t dl = colon ? (size_t)(colon - p) : strlen(p);
+                char cand[4096];
+                if (dl == 0) snprintf(cand, sizeof(cand), "%s", target);
+                else snprintf(cand, sizeof(cand), "%.*s/%s", (int)dl, p, target);
+                struct stat st;
+                if (stat(cand, &st) == 0 && S_ISDIR(st.st_mode)) {
+                    dest = cand;
+                    print = 1;
+                    break;
+                }
+                if (!colon) break;
+                p = colon + 1;
+            }
+        }
+    }
+    if (chdir(dest) != 0) {
+        csh_err_msg("cd: %s: %s", dest, strerror(errno));
+        free(oldcopy);
+        return 1;
+    }
+    char newcwd[4096];
+    if (!getcwd(newcwd, sizeof(newcwd))) snprintf(newcwd, sizeof(newcwd), "%s", dest);
+    (void)joined;
+    set_pwd_vars(sh, newcwd, oldcopy);
+    if (print) printf("%s\n", newcwd);
+    free(oldcopy);
+    return 0;
+}
+
+static int bi_pwd(Shell *sh, int argc, char **argv) {
+    int physical = 0;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "-P") == 0) physical = 1;
+    }
+    if (!physical) {
+        const char *pwd = var_get(sh, "PWD");
+        if (pwd && pwd[0]) {
+            printf("%s\n", pwd);
+            return 0;
+        }
+    }
+    char cwd[4096];
+    if (getcwd(cwd, sizeof(cwd))) {
+        printf("%s\n", cwd);
+        return 0;
+    }
+    csh_err_msg("pwd: %s", strerror(errno));
+    return 1;
+}
+
+/* ---- export / readonly / unset ---- */
+static int valid_identifier(const char *s) {
+    if (!s || !s[0]) return 0;
+    if (!(isalpha((unsigned char)s[0]) || s[0] == '_')) return 0;
+    for (const char *p = s + 1; *p; p++) {
+        if (!(isalnum((unsigned char)*p) || *p == '_')) return 0;
+    }
+    return 1;
+}
+
+static void print_var_quoted(const char *name, const char *value) {
+    printf("%s=", name);
+    int simple = 1;
+    for (const char *p = value; *p; p++) {
+        if (!(isalnum((unsigned char)*p) || strchr("_-./:@%+=,", *p))) { simple = 0; break; }
+    }
+    if (simple && value[0]) {
+        printf("%s\n", value);
+    } else {
+        printf("'");
+        for (const char *p = value; *p; p++) {
+            if (*p == '\'') printf("'\\''");
+            else putchar(*p);
+        }
+        printf("'\n");
+    }
+}
+
+static int bi_export(Shell *sh, int argc, char **argv) {
+    int print_mode = 0;
+    if (argc == 1) print_mode = 1;
+    int status = 0;
+    for (int i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        if (strcmp(a, "-p") == 0) { print_mode = 1; continue; }
+        if (strcmp(a, "--") == 0) continue;
+        if (strcmp(a, "-f") == 0) continue; /* functions are exported symbolically only */
+        const char *eq = strchr(a, '=');
+        if (eq) {
+            char *name = csh_strndup(a, (size_t)(eq - a));
+            if (!valid_identifier(name)) {
+                csh_err_msg("export: `%s': not a valid identifier", a);
+                free(name);
+                status = 1;
+                continue;
+            }
+            var_set(sh, name, eq + 1);
+            var_export(sh, name);
+            free(name);
+        } else {
+            if (!valid_identifier(a)) {
+                csh_err_msg("export: `%s': not a valid identifier", a);
+                status = 1;
+                continue;
+            }
+            if (!var_find(sh, a)) var_set(sh, a, "");
+            var_export(sh, a);
+        }
+    }
+    if (print_mode) {
+        for (Var *v = sh->vars; v; v = v->next) {
+            if (v->exported) {
+                printf("export ");
+                print_var_quoted(v->name, v->value);
+            }
+        }
+    }
+    return status;
+}
+
+static int bi_readonly(Shell *sh, int argc, char **argv) {
+    int status = 0;
+    for (int i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        const char *eq = strchr(a, '=');
+        if (eq) {
+            char *name = csh_strndup(a, (size_t)(eq - a));
+            if (!valid_identifier(name)) {
+                csh_err_msg("readonly: `%s': not a valid identifier", a);
+                free(name);
+                status = 1;
+                continue;
+            }
+            var_set(sh, name, eq + 1);
+            var_mark_readonly(sh, name);
+            free(name);
+        } else {
+            if (!valid_identifier(a)) {
+                csh_err_msg("readonly: `%s': not a valid identifier", a);
+                status = 1;
+                continue;
+            }
+            if (!var_find(sh, a)) var_set(sh, a, "");
+            var_mark_readonly(sh, a);
+        }
+    }
+    if (argc == 1) {
+        for (Var *v = sh->vars; v; v = v->next) {
+            if (v->readonly) {
+                printf("readonly ");
+                print_var_quoted(v->name, v->value);
+            }
+        }
+    }
+    return status;
+}
+
+static int bi_unset(Shell *sh, int argc, char **argv) {
+    int funcs = 0;
+    int vars = 0;
+    int i = 1;
+    for (; i < argc; i++) {
+        if (strcmp(argv[i], "-f") == 0) funcs = 1;
+        else if (strcmp(argv[i], "-v") == 0) vars = 1;
+        else if (strcmp(argv[i], "--") == 0) { i++; break; }
+        else break;
+    }
+    int status = 0;
+    for (; i < argc; i++) {
+        if (funcs && !vars) {
+            func_undefine(sh, argv[i]);
+        } else if (vars && !funcs) {
+            if (!valid_identifier(argv[i])) { csh_err_msg("unset: `%s': not a valid identifier", argv[i]); status = 1; continue; }
+            var_unset(sh, argv[i]);
+        } else {
+            if (valid_identifier(argv[i])) {
+                if (var_find(sh, argv[i])) var_unset(sh, argv[i]);
+                else func_undefine(sh, argv[i]);
+            } else if (func_find(sh, argv[i])) {
+                func_undefine(sh, argv[i]);
+            } else {
+                csh_err_msg("unset: `%s': not a valid identifier", argv[i]);
+                status = 1;
+            }
+        }
+    }
+    return status;
+}
+
+/* ---- set / shift ---- */
+static void print_all_vars(Shell *sh) {
+    for (Var *v = sh->vars; v; v = v->next) {
+        if (strcmp(v->name, "_") == 0) continue;
+        print_var_quoted(v->name, v->value);
+    }
+}
+
+static int bi_set(Shell *sh, int argc, char **argv) {
+    if (argc == 1) {
+        print_all_vars(sh);
+        return 0;
+    }
+    int status = 0;
+    int i = 1;
+    while (i < argc) {
+        const char *a = argv[i];
+        if (strcmp(a, "--") == 0) {
+            i++;
+            pos_set(sh, argv + i, argc - i);
+            return 0;
+        }
+        if (strcmp(a, "-") == 0) {
+            /* turn off -x and -v */
+            sh->opt_xtrace = 0;
+            sh->opt_verbose = 0;
+            i++;
+            continue;
+        }
+        if (a[0] == '-' && a[1] != '\0' && strcmp(a, "-o") != 0) {
+            for (const char *p = a + 1; *p; p++) {
+                const char *single = (char[2]){*p, '\0'};
+                if (strchr("euxvnfCa", *p)) opt_set_named(sh, single, 1);
+                else { csh_err_msg("set: invalid option: -%c", *p); status = 2; }
+            }
+            i++;
+            continue;
+        }
+        if (a[0] == '+' && a[1] != '\0') {
+            for (const char *p = a + 1; *p; p++) {
+                if (strchr("euxvnfCa", *p)) {
+                    const char *single = (char[2]){*p, '\0'};
+                    opt_set_named(sh, single, 0);
+                }
+            }
+            i++;
+            continue;
+        }
+        if (strcmp(a, "-o") == 0) {
+            if (i + 1 < argc) {
+                const char *name = argv[i + 1];
+                int on = 1;
+                const char *n = name;
+                if (n[0] == 'n' && strncmp(n, "no", 2) == 0) { on = 0; n += 2; }
+                if (strcmp(name, "errexit") == 0) sh->opt_errexit = on;
+                else if (strcmp(name, "nounset") == 0) sh->opt_nounset = on;
+                else if (strcmp(name, "xtrace") == 0) sh->opt_xtrace = on;
+                else if (strcmp(name, "verbose") == 0) sh->opt_verbose = on;
+                else if (strcmp(name, "noglob") == 0) sh->opt_noglob = on;
+                else if (strcmp(name, "noclobber") == 0) sh->opt_noclobber = on;
+                else if (strcmp(name, "noexec") == 0) sh->opt_noexec = on;
+                else if (strcmp(name, "allexport") == 0) sh->opt_allexport = on;
+                else { csh_err_msg("set: unknown option name: %s", name); status = 2; }
+                i += 2;
+            } else {
+                printf("allexport %s\n", sh->opt_allexport ? "on" : "off");
+                printf("errexit %s\n", sh->opt_errexit ? "on" : "off");
+                printf("noclobber %s\n", sh->opt_noclobber ? "on" : "off");
+                printf("noexec %s\n", sh->opt_noexec ? "on" : "off");
+                printf("noglob %s\n", sh->opt_noglob ? "on" : "off");
+                printf("nounset %s\n", sh->opt_nounset ? "on" : "off");
+                printf("verbose %s\n", sh->opt_verbose ? "on" : "off");
+                printf("xtrace %s\n", sh->opt_xtrace ? "on" : "off");
+                i++;
+            }
+            continue;
+        }
+        break;
+    }
+    if (i < argc) {
+        /* positional parameters */
+        pos_set(sh, argv + i, argc - i);
+    }
+    return status;
+}
+
+static int bi_shift(Shell *sh, int argc, char **argv) {
+    int n = 1;
+    if (argc > 1) {
+        char *endp = (char *)0;
+        long v = strtol(argv[1], &endp, 10);
+        if (!endp || *endp || v < 0) {
+            csh_err_msg("shift: numeric argument required");
+            return 2;
+        }
+        n = (int)v;
+    }
+    if (n > sh->npos) {
+        csh_err_msg("shift: shift count out of range");
+        return 1;
+    }
+    for (int i = 0; i < n; i++) free(sh->pos_args[i]);
+    for (int i = n; i < sh->npos; i++) sh->pos_args[i - n] = sh->pos_args[i];
+    sh->npos -= n;
+    return 0;
+}
+
+/* ---- read ---- */
+static int read_one_line_fd(int fd, StrBuf *line) {
+    for (;;) {
+        char c;
+        ssize_t n = read(fd, &c, 1);
+        if (n == 0) return line->len > 0 ? 1 : 0;
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return line->len > 0 ? 1 : 0;
+        }
+        if (c == '\n') return 1;
+        sb_fc(line, c);
+    }
+}
+
+static int bi_read(Shell *sh, int argc, char **argv) {
+    int raw = 0;
+    const char *prompt = (char *)0;
+    int i = 1;
+    while (i < argc && argv[i][0] == '-' && argv[i][1] != '\0') {
+        if (strcmp(argv[i], "-r") == 0) raw = 1;
+        else if (strcmp(argv[i], "-p") == 0 && i + 1 < argc) { prompt = argv[i + 1]; i++; }
+        else if (strcmp(argv[i], "--") == 0) { i++; break; }
+        else if (strcmp(argv[i], "-s") == 0) { /* accepted, no echo control */ }
+        else break;
+        i++;
+    }
+    if (prompt) {
+        fputs(prompt, stderr);
+        fflush(stderr);
+    }
+    StrBuf line;
+    sb_init(&line);
+    for (;;) {
+        char c;
+        ssize_t n = read(0, &c, 1);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        if (!raw && c == '\\') {
+            char c2;
+            ssize_t n2 = read(0, &c2, 1);
+            if (n2 <= 0) break;
+            if (c2 == '\n') continue; /* line continuation */
+            sb_fc(&line, '\\');
+            sb_fc(&line, c2);
+            continue;
+        }
+        if (c == '\n') break;
+        sb_fc(&line, c);
+    }
+    char *text = sb_detach(&line);
+    int got = text[0] != '\0';
+    if (!raw) {
+        /* remove backslashes that escaped characters */
+        StrBuf ub;
+        sb_init(&ub);
+        for (size_t k = 0; text[k]; k++) {
+            if (text[k] == '\\' && text[k + 1]) { sb_fc(&ub, text[k + 1]); k++; }
+            else sb_fc(&ub, text[k]);
+        }
+        free(text);
+        text = sb_detach(&ub);
+    }
+    if (i >= argc) {
+        /* default variable REPLY */
+        var_set(sh, "REPLY", text);
+    } else {
+        const char *ifs = ifs_value(sh);
+        int nnames = argc - i;
+        if (nnames == 1) {
+            const char *s = text;
+            while (*s && is_ifs_ws(ifs, *s)) s++;
+            size_t sl = strlen(s);
+            while (sl > 0 && is_ifs_ws(ifs, s[sl - 1])) sl--;
+            char *vv = csh_strndup(s, sl);
+            var_set(sh, argv[i], vv);
+            free(vv);
+        } else {
+            size_t starts[256];
+            size_t lens[256];
+            int nf = 0;
+            size_t p = 0, n = strlen(text);
+            while (p < n && nf < 256) {
+                while (p < n && is_ifs_ws(ifs, text[p])) p++;
+                if (p >= n) break;
+                size_t st = p;
+                while (p < n && !is_ifs_char(ifs, text[p])) p++;
+                starts[nf] = st;
+                lens[nf] = p - st;
+                nf++;
+                if (p < n && is_ifs_char(ifs, text[p])) {
+                    if (is_ifs_ws(ifs, text[p])) {
+                        while (p < n && is_ifs_ws(ifs, text[p])) p++;
+                        if (p < n && is_ifs_char(ifs, text[p]) && !is_ifs_ws(ifs, text[p])) {
+                            p++;
+                            while (p < n && is_ifs_ws(ifs, text[p])) p++;
+                        }
+                    } else {
+                        p++;
+                        while (p < n && is_ifs_ws(ifs, text[p])) p++;
+                    }
+                }
+            }
+            for (int k = 0; k < nnames; k++) {
+                if (k == nnames - 1) {
+                    if (k < nf) {
+                        size_t endpos = n;
+                        while (endpos > starts[k] && is_ifs_ws(ifs, text[endpos - 1])) endpos--;
+                        char *vv = csh_strndup(text + starts[k], endpos - starts[k]);
+                        var_set(sh, argv[i + k], vv);
+                        free(vv);
+                    } else {
+                        var_set(sh, argv[i + k], "");
+                    }
+                } else {
+                    size_t vl = k < nf ? lens[k] : 0;
+                    const char *src = k < nf ? text + starts[k] : "";
+                    char *vv = csh_strndup(src, vl);
+                    var_set(sh, argv[i + k], vv);
+                    free(vv);
+                }
+            }
+        }
+    }
+    free(text);
+    return got ? 0 : 1;
+}
+
+/* ---- test / [ ---- */
+typedef struct {
+    Shell *sh;
+    char **argv;
+    int argc;
+    int pos;
+    int err;
+} TestCtx;
+
+static int test_expr(TestCtx *t);
+
+static int test_file_op(const char *op, const char *path) {
+    struct stat st;
+    if (strcmp(op, "-e") == 0) return stat(path, &st) == 0;
+    if (strcmp(op, "-f") == 0) return stat(path, &st) == 0 && S_ISREG(st.st_mode);
+    if (strcmp(op, "-d") == 0) return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+    if (strcmp(op, "-L") == 0 || strcmp(op, "-h") == 0) { return lstat(path, &st) == 0 && S_ISLNK(st.st_mode); }
+    if (strcmp(op, "-s") == 0) return stat(path, &st) == 0 && st.st_size > 0;
+    if (strcmp(op, "-r") == 0) return access(path, R_OK) == 0;
+    if (strcmp(op, "-w") == 0) return access(path, W_OK) == 0;
+    if (strcmp(op, "-x") == 0) return access(path, X_OK) == 0;
+    if (strcmp(op, "-p") == 0) return stat(path, &st) == 0 && S_ISFIFO(st.st_mode);
+    if (strcmp(op, "-b") == 0) return stat(path, &st) == 0 && S_ISBLK(st.st_mode);
+    if (strcmp(op, "-c") == 0) return stat(path, &st) == 0 && S_ISCHR(st.st_mode);
+    if (strcmp(op, "-S") == 0) return stat(path, &st) == 0 && S_ISSOCK(st.st_mode);
+    return 0;
+}
+
+static int test_is_unary(const char *s) {
+    static const char *const ops[] = {
+        "-n", "-z", "-e", "-f", "-d", "-r", "-w", "-x", "-s", "-L", "-h",
+        "-p", "-b", "-c", "-S", "-t", (const char *)0
+    };
+    for (int i = 0; ops[i]; i++) if (strcmp(s, ops[i]) == 0) return 1;
+    return 0;
+}
+
+static int test_is_binary(const char *s) {
+    static const char *const ops[] = {
+        "=", "==", "!=", "-eq", "-ne", "-lt", "-le", "-gt", "-ge",
+        "-nt", "-ot", "-ef", (const char *)0
+    };
+    for (int i = 0; ops[i]; i++) if (strcmp(s, ops[i]) == 0) return 1;
+    return 0;
+}
+
+static long long parse_int(const char *s, int *ok) {
+    char *endp = (char *)0;
+    errno = 0;
+    long long v = strtoll(s, &endp, 10);
+    if (!endp || *endp != '\0' || endp == s) { *ok = 0; return 0; }
+    *ok = 1;
+    return v;
+}
+
+static int test_primary(TestCtx *t) {
+    if (t->pos >= t->argc) return 0;
+    const char *a = t->argv[t->pos];
+    if (strcmp(a, "!") == 0) {
+        t->pos++;
+        return !test_primary(t);
+    }
+    if (strcmp(a, "(") == 0) {
+        t->pos++;
+        int v = test_expr(t);
+        if (t->pos < t->argc && strcmp(t->argv[t->pos], ")") == 0) t->pos++;
+        else { csh_err_msg("test: missing `)'"); t->err = 1; }
+        return v;
+    }
+    /* binary op lookahead */
+    if (t->pos + 2 < t->argc && test_is_binary(t->argv[t->pos + 1])) {
+        const char *op = t->argv[t->pos + 1];
+        const char *x = a;
+        const char *y = t->argv[t->pos + 2];
+        t->pos += 3;
+        struct stat sx, sy;
+        if (strcmp(op, "=") == 0 || strcmp(op, "==") == 0) return strcmp(x, y) == 0;
+        if (strcmp(op, "!=") == 0) return strcmp(x, y) != 0;
+        if (strcmp(op, "-nt") == 0) return stat(x, &sx) == 0 && stat(y, &sy) == 0 && sx.st_mtime > sy.st_mtime;
+        if (strcmp(op, "-ot") == 0) return stat(x, &sx) == 0 && stat(y, &sy) == 0 && sx.st_mtime < sy.st_mtime;
+        if (strcmp(op, "-ef") == 0) return stat(x, &sx) == 0 && stat(y, &sy) == 0 && sx.st_dev == sy.st_dev && sx.st_ino == sy.st_ino;
+        int okx = 1, oky = 1;
+        long long lx = parse_int(x, &okx);
+        long long ly = parse_int(y, &oky);
+        if (!okx || !oky) {
+            csh_err_msg("test: integer expression expected");
+            t->err = 1;
+            return 0;
+        }
+        if (strcmp(op, "-eq") == 0) return lx == ly;
+        if (strcmp(op, "-ne") == 0) return lx != ly;
+        if (strcmp(op, "-lt") == 0) return lx < ly;
+        if (strcmp(op, "-le") == 0) return lx <= ly;
+        if (strcmp(op, "-gt") == 0) return lx > ly;
+        return lx >= ly;
+    }
+    if (test_is_unary(a) && t->pos + 1 < t->argc) {
+        const char *arg = t->argv[t->pos + 1];
+        t->pos += 2;
+        if (strcmp(a, "-n") == 0) return arg[0] != '\0';
+        if (strcmp(a, "-z") == 0) return arg[0] == '\0';
+        if (strcmp(a, "-t") == 0) return isatty(atoi(arg));
+        return test_file_op(a, arg);
+    }
+    t->pos++;
+    return a[0] != '\0';
+}
+
+static int test_term(TestCtx *t) {
+    int v = test_primary(t);
+    while (t->pos < t->argc && strcmp(t->argv[t->pos], "-a") == 0) {
+        t->pos++;
+        int r = test_primary(t);
+        v = v && r;
+    }
+    return v;
+}
+
+static int test_expr(TestCtx *t) {
+    int v = test_term(t);
+    while (t->pos < t->argc && strcmp(t->argv[t->pos], "-o") == 0) {
+        t->pos++;
+        int r = test_term(t);
+        v = v || r;
+    }
+    return v;
+}
+
+static int bi_test(Shell *sh, int argc, char **argv) {
+    int is_bracket = (strcmp(argv[0], "[") == 0);
+    int end = argc;
+    if (is_bracket) {
+        if (argc < 2 || strcmp(argv[argc - 1], "]") != 0) {
+            csh_err_msg("[: missing `]'");
+            return 2;
+        }
+        end = argc - 1;
+    }
+    if (end <= 1) return 1;
+    TestCtx t;
+    t.sh = sh;
+    t.argv = argv;
+    t.argc = end;
+    t.pos = 1;
+    t.err = 0;
+    int v = test_expr(&t);
+    if (t.err) return 2;
+    if (t.pos != t.argc) {
+        csh_err_msg("test: too many arguments");
+        return 2;
+    }
+    return v ? 0 : 1;
+}
+
+/* ---- exit / return / break / continue ---- */
+static int bi_exit(Shell *sh, int argc, char **argv) {
+    int code = sh->last_status;
+    if (argc > 1) {
+        char *endp = (char *)0;
+        long v = strtol(argv[1], &endp, 10);
+        if (!endp || *endp) {
+            csh_err_msg("exit: %s: numeric argument required", argv[1]);
+            code = 2;
+        } else {
+            code = (int)(v & 0xff);
+        }
+    }
+    sh->exit_requested = 1;
+    sh->exit_code = code;
+    flow_throw(sh, CSH_FLOW_EXIT, code);
+    return code;
+}
+
+static int bi_return(Shell *sh, int argc, char **argv) {
+    int code = sh->last_status;
+    if (argc > 1) {
+        char *endp = (char *)0;
+        long v = strtol(argv[1], &endp, 10);
+        if (!endp || *endp) {
+            csh_err_msg("return: %s: numeric argument required", argv[1]);
+            code = 2;
+        } else code = (int)(v & 0xff);
+    }
+    if (sh->func_depth == 0 && sh->source_depth == 0) {
+        csh_err_msg("return: can only `return' from a function or sourced script");
+        return 1;
+    }
+    flow_throw(sh, CSH_FLOW_RETURN, code);
+    return code;
+}
+
+static int bi_break(Shell *sh, int argc, char **argv) {
+    (void)argc; (void)argv;
+    if (sh->loop_depth == 0) {
+        csh_err_msg("break: only meaningful in a `for', `while', or `until' loop");
+        return 1;
+    }
+    flow_throw(sh, CSH_FLOW_BREAK, 0);
+    return 0;
+}
+
+static int bi_continue(Shell *sh, int argc, char **argv) {
+    (void)argc; (void)argv;
+    if (sh->loop_depth == 0) {
+        csh_err_msg("continue: only meaningful in a `for', `while', or `until' loop");
+        return 1;
+    }
+    flow_throw(sh, CSH_FLOW_CONTINUE, 0);
+    return 0;
+}
+
+/* ---- eval / source / exec ---- */
+static int bi_eval(Shell *sh, int argc, char **argv) {
+    if (argc <= 1) return 0;
+    StrBuf b;
+    sb_init(&b);
+    for (int i = 1; i < argc; i++) {
+        if (i > 1) sb_fc(&b, ' ');
+        sb_add(&b, argv[i]);
+    }
+    char *text = sb_detach(&b);
+    int st = csh_run_text(sh, text, 0);
+    free(text);
+    return sh->exit_requested ? sh->exit_code : st;
+}
+
+static int bi_source(Shell *sh, int argc, char **argv) {
+    if (argc < 2) {
+        csh_err_msg(".: usage: . file [arguments]");
+        return 2;
+    }
+    char *path = (char *)0;
+    const char *name = argv[1];
+    if (strchr(name, '/')) {
+        path = csh_strdup(name);
+    } else {
+        const char *p = var_get(sh, "PATH");
+        if (!p) p = ".:/usr/local/bin:/usr/bin:/bin";
+        const char *q = p;
+        while (1) {
+            const char *colon = strchr(q, ':');
+            size_t dl = colon ? (size_t)(colon - q) : strlen(q);
+            char *cand = dl == 0 ? csh_asprintf("./%s", name) : csh_asprintf("%.*s/%s", (int)dl, q, name);
+            struct stat st;
+            if (stat(cand, &st) == 0 && S_ISREG(st.st_mode)) { path = cand; break; }
+            free(cand);
+            if (!colon) break;
+            q = colon + 1;
+        }
+        if (!path) path = csh_strdup(name);
+    }
+    FILE *fp = fopen(path, "rb");
+    if (!fp) {
+        csh_err_msg("%s: %s", name, strerror(errno));
+        free(path);
+        return 1;
+    }
+    StrBuf content;
+    sb_init(&content);
+    char buf[4096];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), fp)) > 0) sb_addn(&content, buf, n);
+    fclose(fp);
+    free(path);
+    char **old_args = sh->pos_args;
+    int old_n = sh->npos;
+    if (argc > 2) {
+        sh->pos_args = (char **)csh_xmalloc((size_t)(argc - 2) * sizeof(char *));
+        for (int i = 2; i < argc; i++) sh->pos_args[i - 2] = csh_strdup(argv[i]);
+        sh->npos = argc - 2;
+    }
+    char *text = sb_detach(&content);
+    sh->source_depth++;
+    int status = 0;
+    FlowFrame f;
+    flow_push(&f, sh);
+    if (setjmp(f.jb) == 0) {
+        status = csh_run_text(sh, text, 0);
+    } else {
+        if (sh->flow_kind == CSH_FLOW_RETURN) status = sh->flow_status;
+        else {
+            flow_pop(&f, sh);
+            sh->source_depth--;
+            free(text);
+            flow_rethrow(sh);
+            return status;
+        }
+    }
+    flow_pop(&f, sh);
+    sh->source_depth--;
+    free(text);
+    if (argc > 2) {
+        csh_free_strv_array(sh->pos_args, sh->npos);
+        sh->pos_args = old_args;
+        sh->npos = old_n;
+    }
+    return status;
+}
+
+static int bi_exec(Shell *sh, int argc, char **argv) {
+    if (argc <= 1) return 0;
+    /* replace the shell process */
+    int noexec = 0;
+    char *path = (char *)0;
+    if (strchr(argv[1], '/')) path = csh_strdup(argv[1]);
+    else path = find_in_path(sh, argv[1], &noexec);
+    if (!path) {
+        csh_err_msg("exec: %s: %s", argv[1], noexec ? "permission denied" : "command not found");
+        if (!sh->interactive) {
+            sh->exit_requested = 1;
+            sh->exit_code = noexec ? 126 : 127;
+            flow_throw(sh, CSH_FLOW_EXIT, sh->exit_code);
+        }
+        return noexec ? 126 : 127;
+    }
+    execv(path, argv + 1);
+    csh_err_msg("exec: %s: %s", argv[1], strerror(errno));
+    int code = (errno == EACCES) ? 126 : 127;
+    free(path);
+    if (!sh->interactive) {
+        sh->exit_requested = 1;
+        sh->exit_code = code;
+        flow_throw(sh, CSH_FLOW_EXIT, code);
+    }
+    return code;
+}
+
+/* ---- type / command / alias ---- */
+static int bi_type(Shell *sh, int argc, char **argv) {
+    int status = 0;
+    for (int i = 1; i < argc; i++) {
+        const char *name = argv[i];
+        Alias *a = alias_find(sh, name);
+        Func *f = func_find(sh, name);
+        if (a) {
+            printf("%s is aliased to `%s'\n", name, a->value);
+        } else if (f) {
+            printf("%s is a shell function\n", name);
+        } else if (is_builtin_name(name)) {
+            printf("%s is a shell builtin\n", name);
+        } else {
+            int noexec = 0;
+            char *p = find_in_path(sh, name, &noexec);
+            if (p) {
+                printf("%s is %s\n", name, p);
+                free(p);
+            } else {
+                csh_err_msg("type: %s: not found", name);
+                status = 1;
+            }
+        }
+    }
+    return status;
+}
+
+static int bi_command(Shell *sh, int argc, char **argv) {
+    int mode = 0; /* 0 run, 1 -v, 2 -V */
+    int i = 1;
+    for (; i < argc; i++) {
+        if (strcmp(argv[i], "-v") == 0) mode = 1;
+        else if (strcmp(argv[i], "-V") == 0) mode = 2;
+        else if (strcmp(argv[i], "-p") == 0) { }
+        else if (strcmp(argv[i], "--") == 0) { i++; break; }
+        else break;
+    }
+    if (i >= argc) return 0;
+    if (mode) {
+        int status = 0;
+        for (; i < argc; i++) {
+            const char *name = argv[i];
+            Alias *a = alias_find(sh, name);
+            Func *f = func_find(sh, name);
+            if (a && mode == 1) printf("alias %s='%s'\n", name, a->value);
+            else if (f) printf("%s\n", name);
+            else if (is_builtin_name(name)) printf("%s\n", name);
+            else {
+                int noexec = 0;
+                char *p = find_in_path(sh, name, &noexec);
+                if (p) { printf("%s\n", p); free(p); }
+                else { status = 1; if (mode == 2) csh_err_msg("command: %s: not found", name); }
+            }
+        }
+        return status;
+    }
+    const char *name = argv[i];
+    if (is_builtin_name(name)) {
+        return run_builtin(sh, name, argc - i, argv + i);
+    }
+    int noexec = 0;
+    char *p = find_in_path(sh, name, &noexec);
+    if (!p) {
+        csh_err_msg("%s: %s", name, noexec ? "permission denied" : "command not found");
+        return noexec ? 126 : 127;
+    }
+    free(p);
+    return run_external(sh, argv + i, (Redir *)0, (TmpAssign *)0, 0, name);
+}
+
+static int bi_alias(Shell *sh, int argc, char **argv) {
+    if (argc == 1) {
+        for (Alias *a = sh->aliases; a; a = a->next) {
+            printf("%s='%s'\n", a->name, a->value);
+        }
+        return 0;
+    }
+    int status = 0;
+    for (int i = 1; i < argc; i++) {
+        const char *eq = strchr(argv[i], '=');
+        if (eq) {
+            char *name = csh_strndup(argv[i], (size_t)(eq - argv[i]));
+            if (!name[0]) { free(name); status = 1; continue; }
+            alias_define(sh, name, eq + 1);
+            free(name);
+        } else {
+            Alias *a = alias_find(sh, argv[i]);
+            if (a) printf("%s='%s'\n", a->name, a->value);
+            else { csh_err_msg("alias: %s: not found", argv[i]); status = 1; }
+        }
+    }
+    return status;
+}
+
+static int bi_unalias(Shell *sh, int argc, char **argv) {
+    if (argc < 2) {
+        csh_err_msg("unalias: usage: unalias [-a] name [name ...]");
+        return 2;
+    }
+    if (strcmp(argv[1], "-a") == 0) {
+        while (sh->aliases) alias_undefine(sh, sh->aliases->name);
+        return 0;
+    }
+    int status = 0;
+    for (int i = 1; i < argc; i++) {
+        if (!alias_find(sh, argv[i])) {
+            csh_err_msg("unalias: %s: not found", argv[i]);
+            status = 1;
+        } else alias_undefine(sh, argv[i]);
+    }
+    return status;
+}
+
+/* ---- jobs / fg / bg / wait / kill ---- */
+static const char *job_state_str(int state) {
+    if (state == JOB_RUNNING) return "Running";
+    if (state == JOB_STOPPED) return "Stopped";
+    return "Done";
+}
+
+static int bi_jobs(Shell *sh, int argc, char **argv) {
+    (void)argc; (void)argv;
+    job_reap(sh, 0);
+    for (Job *j = sh->jobs; j; j = j->next) {
+        char mark = ' ';
+        if (j->id == sh->cur_job_id) mark = '+';
+        else if (j->id == sh->prev_job_id) mark = '-';
+        printf("[%d] %c %-22s %s\n", j->id, mark, job_state_str(j->state), j->cmd);
+    }
+    job_cull_done(sh);
+    return 0;
+}
+
+static int job_foreground(Shell *sh, Job *j, int cont) {
+    if (!j) {
+        csh_err_msg("fg: no current job");
+        return 1;
+    }
+    if (cont) {
+        j->state = JOB_RUNNING;
+        if (sh->job_control) give_terminal_to(sh, j->pgid);
+        kill(-j->pgid, SIGCONT);
+        if (!sh->job_control) {
+            return 0; /* background job resumed */
+        }
+    }
+    if (sh->job_control) give_terminal_to(sh, j->pgid);
+    int st = 0;
+    for (;;) {
+        pid_t w = waitpid(-j->pgid, &st, WUNTRACED);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (WIFSTOPPED(st)) {
+            j->state = JOB_STOPPED;
+            j->status = 128 + WSTOPSIG(st);
+            fprintf(stderr, "\n[%d]+ Stopped                 %s\n", j->id, j->cmd);
+            if (sh->job_control) reclaim_terminal(sh);
+            return j->status;
+        }
+    }
+    j->state = JOB_DONE;
+    j->notified = 1;
+    j->status = status_from_wait(st);
+    if (sh->job_control) reclaim_terminal(sh);
+    int res = j->status;
+    job_remove(sh, j);
+    return res;
+}
+
+static int bi_fg(Shell *sh, int argc, char **argv) {
+    Job *j;
+    if (argc > 1) j = job_lookup_spec(sh, argv[1]);
+    else j = job_lookup_spec(sh, "");
+    if (!j) {
+        csh_err_msg("fg: no such job");
+        return 1;
+    }
+    printf("%s\n", j->cmd);
+    return job_foreground(sh, j, 1);
+}
+
+static int bi_bg(Shell *sh, int argc, char **argv) {
+    Job *j;
+    if (argc > 1) j = job_lookup_spec(sh, argv[1]);
+    else j = job_lookup_spec(sh, "");
+    if (!j) {
+        csh_err_msg("bg: no such job");
+        return 1;
+    }
+    if (j->state != JOB_STOPPED) {
+        csh_err_msg("bg: job %d already in background", j->id);
+        return 1;
+    }
+    j->state = JOB_RUNNING;
+    kill(-j->pgid, SIGCONT);
+    printf("[%d] %s &\n", j->id, j->cmd);
+    return 0;
+}
+
+static int bi_wait(Shell *sh, int argc, char **argv) {
+    if (argc <= 1) {
+        for (Job *j = sh->jobs; j; j = j->next) {
+            if (j->state == JOB_DONE) continue;
+            int st = 0;
+            while (waitpid(-j->pgid, &st, 0) < 0 && errno == EINTR) { }
+            j->state = JOB_DONE;
+            j->status = status_from_wait(st);
+        }
+        job_cull_done(sh);
+        return 0;
+    }
+    int status = 0;
+    for (int i = 1; i < argc; i++) {
+        const char *spec = argv[i];
+        Job *j = (spec[0] == '%') ? job_lookup_spec(sh, spec) : job_by_pid(sh, (pid_t)atoi(spec));
+        if (!j) {
+            /* maybe it's a raw pid of an already-finished child */
+            int st = 0;
+            pid_t p = waitpid((pid_t)atoi(spec), &st, 0);
+            if (p > 0) { status = status_from_wait(st); continue; }
+            status = 127;
+            continue;
+        }
+        int st = 0;
+        while (waitpid(-j->pgid, &st, 0) < 0 && errno == EINTR) { }
+        j->state = JOB_DONE;
+        j->status = status_from_wait(st);
+        status = j->status;
+        job_remove(sh, j);
+    }
+    return status;
+}
+
+static int parse_signal(const char *s) {
+    if (isdigit((unsigned char)s[0])) return atoi(s);
+    if (s[0] == 'S' && s[1] == 'I' && s[2] == 'G') s += 3;
+    if (strcmp(s, "HUP") == 0) return SIGHUP;
+    if (strcmp(s, "INT") == 0) return SIGINT;
+    if (strcmp(s, "QUIT") == 0) return SIGQUIT;
+    if (strcmp(s, "ILL") == 0) return SIGILL;
+    if (strcmp(s, "ABRT") == 0) return SIGABRT;
+    if (strcmp(s, "FPE") == 0) return SIGFPE;
+    if (strcmp(s, "KILL") == 0) return SIGKILL;
+    if (strcmp(s, "SEGV") == 0) return SIGSEGV;
+    if (strcmp(s, "PIPE") == 0) return SIGPIPE;
+    if (strcmp(s, "ALRM") == 0) return SIGALRM;
+    if (strcmp(s, "TERM") == 0) return SIGTERM;
+    if (strcmp(s, "USR1") == 0) return SIGUSR1;
+    if (strcmp(s, "USR2") == 0) return SIGUSR2;
+    if (strcmp(s, "CHLD") == 0) return SIGCHLD;
+    if (strcmp(s, "CONT") == 0) return SIGCONT;
+    if (strcmp(s, "STOP") == 0) return SIGSTOP;
+    if (strcmp(s, "TSTP") == 0) return SIGTSTP;
+    if (strcmp(s, "TTIN") == 0) return SIGTTIN;
+    if (strcmp(s, "TTOU") == 0) return SIGTTOU;
+    return -1;
+}
+
+static int bi_kill(Shell *sh, int argc, char **argv) {
+    (void)sh;
+    int sig = SIGTERM;
+    int i = 1;
+    if (argc > 1 && strcmp(argv[1], "-l") == 0) {
+        static const char *const names[] = {"","HUP","INT","QUIT","ILL","TRAP","ABRT","BUS","FPE","KILL","USR1","SEGV","USR2","PIPE","ALRM","TERM"};
+        for (int k = 1; k < 16; k++) printf("%d) %s%s", k, names[k], k == 15 ? "\n" : " ");
+        return 0;
+    }
+    if (argc > 1 && argv[1][0] == '-' && argv[1][1] != '\0') {
+        int s = parse_signal(argv[1] + 1);
+        if (s < 0) {
+            csh_err_msg("kill: illegal signal: %s", argv[1]);
+            return 2;
+        }
+        sig = s;
+        i = 2;
+    }
+    if (i >= argc) {
+        csh_err_msg("kill: usage: kill [-signal] pid ...");
+        return 2;
+    }
+    int status = 0;
+    for (; i < argc; i++) {
+        pid_t p = (pid_t)atoi(argv[i]);
+        if (p <= 0) { csh_err_msg("kill: %s: invalid pid", argv[i]); status = 1; continue; }
+        if (kill(p, sig) != 0) {
+            csh_err_msg("kill: %s: %s", argv[i], strerror(errno));
+            status = 1;
+        }
+    }
+    return status;
+}
+
+static int bi_umask(Shell *sh, int argc, char **argv) {
+    (void)sh;
+    if (argc == 1) {
+        mode_t m = umask(0);
+        umask(m);
+        printf("%04o\n", (unsigned)(m & 0777));
+        return 0;
+    }
+    char *endp = (char *)0;
+    long v = strtol(argv[1], &endp, 8);
+    if (!endp || *endp || v < 0 || v > 0777) {
+        csh_err_msg("umask: %s: octal number out of range", argv[1]);
+        return 1;
+    }
+    umask((mode_t)v);
+    return 0;
+}
+
+static int bi_local(Shell *sh, int argc, char **argv) {
+    if (sh->func_depth == 0) {
+        csh_err_msg("local: can only be used in a function");
+        return 1;
+    }
+    if (!sh->cur_locals) {
+        LocalSave *empty = (LocalSave *)0;
+        sh->cur_locals = &empty;
+    }
+    LocalSave **list = (LocalSave **)sh->cur_locals;
+    for (int i = 1; i < argc; i++) {
+        const char *eq = strchr(argv[i], '=');
+        char *name;
+        if (eq) name = csh_strndup(argv[i], (size_t)(eq - argv[i]));
+        else name = csh_strdup(argv[i]);
+        if (!valid_identifier(name)) {
+            csh_err_msg("local: `%s': not a valid identifier", name);
+            free(name);
+            continue;
+        }
+        local_push(sh, list, name);
+        if (eq) var_set(sh, name, eq + 1);
+        else if (!var_find(sh, name)) var_set(sh, name, "");
+        free(name);
+    }
+    return 0;
+}
+
+static int bi_times(Shell *sh, int argc, char **argv) {
+    (void)sh; (void)argc; (void)argv;
+    struct tms t;
+    if (times(&t) == (clock_t)-1) return 1;
+    long ticks = sysconf(_SC_CLK_TCK);
+    if (ticks <= 0) ticks = 100;
+    double u = (double)t.tms_utime / (double)ticks;
+    double s = (double)t.tms_stime / (double)ticks;
+    double cu = (double)t.tms_cutime / (double)ticks;
+    double cs = (double)t.tms_cstime / (double)ticks;
+    printf("%ldm%.3fs %ldm%.3fs\n", (long)(u / 60), u - (long)(u / 60) * 60, (long)(s / 60), s - (long)(s / 60) * 60);
+    printf("%ldm%.3fs %ldm%.3fs\n", (long)(cu / 60), cu - (long)(cu / 60) * 60, (long)(cs / 60), cs - (long)(cs / 60) * 60);
+    return 0;
+}
+
+static int bi_trap(Shell *sh, int argc, char **argv) {
+    (void)sh;
+    if (argc == 1) return 0;
+    csh_err_msg("trap: signal traps are not supported in this build");
+    return 1;
+}
+
+static int run_builtin(Shell *sh, const char *name, int argc, char **argv) {
+    if (strcmp(name, ":") == 0) return 0;
+    if (strcmp(name, "true") == 0) return bi_true(argc, argv);
+    if (strcmp(name, "false") == 0) return bi_false(argc, argv);
+    if (strcmp(name, "echo") == 0) return bi_echo(sh, argc, argv);
+    if (strcmp(name, "printf") == 0) return bi_printf(sh, argc, argv);
+    if (strcmp(name, "cd") == 0) return bi_cd(sh, argc, argv);
+    if (strcmp(name, "pwd") == 0) return bi_pwd(sh, argc, argv);
+    if (strcmp(name, "export") == 0) return bi_export(sh, argc, argv);
+    if (strcmp(name, "readonly") == 0) return bi_readonly(sh, argc, argv);
+    if (strcmp(name, "unset") == 0) return bi_unset(sh, argc, argv);
+    if (strcmp(name, "set") == 0) return bi_set(sh, argc, argv);
+    if (strcmp(name, "shift") == 0) return bi_shift(sh, argc, argv);
+    if (strcmp(name, "read") == 0) return bi_read(sh, argc, argv);
+    if (strcmp(name, "test") == 0 || strcmp(name, "[") == 0) return bi_test(sh, argc, argv);
+    if (strcmp(name, "exit") == 0) return bi_exit(sh, argc, argv);
+    if (strcmp(name, "return") == 0) return bi_return(sh, argc, argv);
+    if (strcmp(name, "break") == 0) return bi_break(sh, argc, argv);
+    if (strcmp(name, "continue") == 0) return bi_continue(sh, argc, argv);
+    if (strcmp(name, "eval") == 0) return bi_eval(sh, argc, argv);
+    if (strcmp(name, ".") == 0 || strcmp(name, "source") == 0) return bi_source(sh, argc, argv);
+    if (strcmp(name, "exec") == 0) return bi_exec(sh, argc, argv);
+    if (strcmp(name, "type") == 0) return bi_type(sh, argc, argv);
+    if (strcmp(name, "command") == 0) return bi_command(sh, argc, argv);
+    if (strcmp(name, "alias") == 0) return bi_alias(sh, argc, argv);
+    if (strcmp(name, "unalias") == 0) return bi_unalias(sh, argc, argv);
+    if (strcmp(name, "jobs") == 0) return bi_jobs(sh, argc, argv);
+    if (strcmp(name, "fg") == 0) return bi_fg(sh, argc, argv);
+    if (strcmp(name, "bg") == 0) return bi_bg(sh, argc, argv);
+    if (strcmp(name, "wait") == 0) return bi_wait(sh, argc, argv);
+    if (strcmp(name, "kill") == 0) return bi_kill(sh, argc, argv);
+    if (strcmp(name, "umask") == 0) return bi_umask(sh, argc, argv);
+    if (strcmp(name, "local") == 0) return bi_local(sh, argc, argv);
+    if (strcmp(name, "times") == 0) return bi_times(sh, argc, argv);
+    if (strcmp(name, "trap") == 0) return bi_trap(sh, argc, argv);
+    return 0;
+}
+
+#endif

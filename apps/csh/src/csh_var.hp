@@ -1,0 +1,304 @@
+/* csh_var.hp: variables, exports, locals, functions, aliases and options. */
+#ifndef CSH_VAR_HP
+#define CSH_VAR_HP
+#include "csh_parse.hp"
+
+typedef struct LocalSave {
+    char *name;
+    char *old_value;
+    int existed;
+    int old_exported;
+    int old_readonly;
+    struct LocalSave *next;
+} LocalSave;
+
+static Var *var_find(Shell *sh, const char *name) {
+    for (Var *v = sh->vars; v; v = v->next) {
+        if (strcmp(v->name, name) == 0) return v;
+    }
+    return (Var *)0;
+}
+
+static const char *var_get(Shell *sh, const char *name) {
+    Var *v = var_find(sh, name);
+    return v ? v->value : (const char *)0;
+}
+
+static char *var_get_dup(Shell *sh, const char *name) {
+    const char *v = var_get(sh, name);
+    return v ? csh_strdup(v) : (char *)0;
+}
+
+static void env_push(const char *name, const char *value) {
+    setenv(name, value ? value : "", 1);
+}
+
+static void var_export_value(Shell *sh, const char *name, const char *value) {
+    env_push(name, value);
+    (void)sh;
+}
+
+static Var *var_create(Shell *sh, const char *name) {
+    Var *v = (Var *)csh_xmalloc(sizeof(Var));
+    memset(v, 0, sizeof(*v));
+    v->name = csh_strdup(name);
+    v->value = csh_strdup("");
+    v->next = sh->vars;
+    sh->vars = v;
+    return v;
+}
+
+static void var_set(Shell *sh, const char *name, const char *value) {
+    Var *v = var_find(sh, name);
+    if (!v) v = var_create(sh, name);
+    else if (v->readonly) {
+        csh_err_msg("%s: readonly variable", name);
+        return;
+    }
+    free(v->value);
+    v->value = csh_strdup(value ? value : "");
+    if (v->exported) env_push(name, v->value);
+}
+
+static void var_force_set(Shell *sh, const char *name, const char *value) {
+    Var *v = var_find(sh, name);
+    if (!v) v = var_create(sh, name);
+    free(v->value);
+    v->value = csh_strdup(value ? value : "");
+    if (v->exported) env_push(name, v->value);
+}
+
+static void var_unset(Shell *sh, const char *name) {
+    Var **pp = &sh->vars;
+    while (*pp) {
+        Var *v = *pp;
+        if (strcmp(v->name, name) == 0) {
+            if (v->readonly) {
+                csh_err_msg("%s: readonly variable", name);
+                return;
+            }
+            if (v->exported) unsetenv(name);
+            *pp = v->next;
+            free(v->name);
+            free(v->value);
+            free(v);
+            return;
+        }
+        pp = &v->next;
+    }
+}
+
+static void var_export(Shell *sh, const char *name) {
+    Var *v = var_find(sh, name);
+    if (!v) return;
+    v->exported = 1;
+    env_push(name, v->value);
+}
+
+static void var_mark_readonly(Shell *sh, const char *name) {
+    Var *v = var_find(sh, name);
+    if (!v) return;
+    v->readonly = 1;
+}
+
+static void env_import(Shell *sh) {
+    extern char **environ;
+    for (char **e = environ; e && *e; e++) {
+        const char *eq = strchr(*e, '=');
+        if (!eq) continue;
+        size_t n = (size_t)(eq - *e);
+        if (n == 0) continue;
+        char *name = csh_strndup(*e, n);
+        Var *v = var_create(sh, name);
+        free(v->value);
+        v->value = csh_strdup(eq + 1);
+        v->exported = 1;
+        free(name);
+    }
+}
+
+/* ---- Local variable scope ---- */
+static LocalSave *local_has(LocalSave *list, const char *name) {
+    for (LocalSave *s = list; s; s = s->next) {
+        if (strcmp(s->name, name) == 0) return s;
+    }
+    return (LocalSave *)0;
+}
+
+static void local_push(Shell *sh, LocalSave **list, const char *name) {
+    if (local_has(*list, name)) return;
+    Var *v = var_find(sh, name);
+    LocalSave *s = (LocalSave *)csh_xmalloc(sizeof(LocalSave));
+    s->name = csh_strdup(name);
+    s->existed = v ? 1 : 0;
+    s->old_value = v ? csh_strdup(v->value) : (char *)0;
+    s->old_exported = v ? v->exported : 0;
+    s->old_readonly = v ? v->readonly : 0;
+    s->next = *list;
+    *list = s;
+}
+
+static void local_restore_all(Shell *sh, LocalSave **list) {
+    LocalSave *s = *list;
+    while (s) {
+        LocalSave *nx = s->next;
+        Var *v = var_find(sh, s->name);
+        if (s->existed) {
+            if (!v) v = var_create(sh, s->name);
+            v->readonly = 0;
+            free(v->value);
+            v->value = csh_strdup(s->old_value ? s->old_value : "");
+            v->exported = s->old_exported;
+            v->readonly = s->old_readonly;
+            if (v->exported) env_push(v->name, v->value);
+        } else {
+            if (v) {
+                v->readonly = 0;
+                var_unset(sh, s->name);
+            }
+        }
+        free(s->name);
+        free(s->old_value);
+        free(s);
+        s = nx;
+    }
+    *list = (LocalSave *)0;
+}
+
+/* ---- Functions ---- */
+static Func *func_find(Shell *sh, const char *name) {
+    for (Func *f = sh->funcs; f; f = f->next) {
+        if (strcmp(f->name, name) == 0) return f;
+    }
+    return (Func *)0;
+}
+
+static void func_define(Shell *sh, const char *name, Node *body) {
+    Func *f = func_find(sh, name);
+    if (!f) {
+        f = (Func *)csh_xmalloc(sizeof(Func));
+        memset(f, 0, sizeof(*f));
+        f->name = csh_strdup(name);
+        f->next = sh->funcs;
+        sh->funcs = f;
+    } else {
+        free_node(f->body);
+    }
+    f->body = body;
+    f->has_body = 1;
+}
+
+static void func_undefine(Shell *sh, const char *name) {
+    Func **pp = &sh->funcs;
+    while (*pp) {
+        Func *f = *pp;
+        if (strcmp(f->name, name) == 0) {
+            *pp = f->next;
+            free(f->name);
+            free_node(f->body);
+            free(f);
+            return;
+        }
+        pp = &f->next;
+    }
+}
+
+/* ---- Aliases ---- */
+static Alias *alias_find(Shell *sh, const char *name) {
+    for (Alias *a = sh->aliases; a; a = a->next) {
+        if (strcmp(a->name, name) == 0) return a;
+    }
+    return (Alias *)0;
+}
+
+static void alias_define(Shell *sh, const char *name, const char *value) {
+    Alias *a = alias_find(sh, name);
+    if (!a) {
+        a = (Alias *)csh_xmalloc(sizeof(Alias));
+        memset(a, 0, sizeof(*a));
+        a->name = csh_strdup(name);
+        a->next = sh->aliases;
+        sh->aliases = a;
+    } else {
+        free(a->value);
+    }
+    a->value = csh_strdup(value);
+}
+
+static void alias_undefine(Shell *sh, const char *name) {
+    Alias **pp = &sh->aliases;
+    while (*pp) {
+        Alias *a = *pp;
+        if (strcmp(a->name, name) == 0) {
+            *pp = a->next;
+            free(a->name);
+            free(a->value);
+            free(a);
+            return;
+        }
+        pp = &a->next;
+    }
+}
+
+/* ---- Positional parameters ---- */
+static void pos_set(Shell *sh, char **args, int n) {
+    char **copy = (char **)csh_xmalloc((size_t)(n > 0 ? n : 1) * sizeof(char *));
+    for (int i = 0; i < n; i++) copy[i] = csh_strdup(args[i]);
+    csh_free_strv_array(sh->pos_args, sh->npos);
+    sh->pos_args = copy;
+    sh->npos = n;
+}
+
+/* ---- Options ---- */
+static void opt_set_named(Shell *sh, const char *name, int on) {
+    if (strcmp(name, "e") == 0) sh->opt_errexit = on;
+    else if (strcmp(name, "u") == 0) sh->opt_nounset = on;
+    else if (strcmp(name, "x") == 0) sh->opt_xtrace = on;
+    else if (strcmp(name, "v") == 0) sh->opt_verbose = on;
+    else if (strcmp(name, "n") == 0) sh->opt_noexec = on;
+    else if (strcmp(name, "f") == 0) sh->opt_noglob = on;
+    else if (strcmp(name, "C") == 0) sh->opt_noclobber = on;
+    else if (strcmp(name, "a") == 0) sh->opt_allexport = on;
+}
+
+static char *opt_flags_string(Shell *sh) {
+    char buf[16];
+    int k = 0;
+    if (sh->opt_allexport) buf[k++] = 'a';
+    if (sh->opt_errexit) buf[k++] = 'e';
+    if (sh->opt_noglob) buf[k++] = 'f';
+    if (sh->interactive) buf[k++] = 'i';
+    if (sh->opt_noexec) buf[k++] = 'n';
+    if (sh->opt_nounset) buf[k++] = 'u';
+    if (sh->opt_verbose) buf[k++] = 'v';
+    if (sh->opt_xtrace) buf[k++] = 'x';
+    if (sh->opt_noclobber) buf[k++] = 'C';
+    buf[k] = '\0';
+    return csh_strdup(buf);
+}
+
+/* ---- Shell initialisation ---- */
+static void shell_init(Shell *sh, const char *argv0) {
+    memset(sh, 0, sizeof(*sh));
+    g_sh = sh;
+    sh->shell_pid = getpid();
+    sh->tty_fd = -1;
+    sh->argv0 = csh_strdup(argv0 ? argv0 : "csh");
+    sh->next_job_id = 1;
+    sh->cur_job_id = 0;
+    sh->prev_job_id = 0;
+    env_import(sh);
+    if (!var_find(sh, "IFS")) var_set(sh, "IFS", " \t\n");
+    if (!var_find(sh, "PATH")) var_set(sh, "PATH", "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin");
+    char cwd[4096];
+    if (getcwd(cwd, sizeof(cwd))) {
+        var_force_set(sh, "PWD", cwd);
+        var_export(sh, "PWD");
+    }
+    if (!var_find(sh, "PS1")) var_set(sh, "PS1", "csh$ ");
+    if (!var_find(sh, "PS2")) var_set(sh, "PS2", "> ");
+    if (!var_find(sh, "PS4")) var_set(sh, "PS4", "+ ");
+    if (!var_find(sh, "OPTIND")) var_set(sh, "OPTIND", "1");
+}
+
+#endif
