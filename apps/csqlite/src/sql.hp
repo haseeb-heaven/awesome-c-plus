@@ -1,0 +1,1759 @@
+/* sql.hp — hand-written SQL lexer, AST and recursive-descent parser.
+ *
+ * Grammar subset (SQLite-flavoured):
+ *   CREATE TABLE [IF NOT EXISTS] t (col TYPE [PRIMARY KEY [AUTOINCREMENT]]
+ *                                   [NOT NULL] [UNIQUE] [DEFAULT lit], ...)
+ *   DROP TABLE [IF EXISTS] t
+ *   CREATE [UNIQUE] INDEX [IF NOT EXISTS] i ON t (col [ASC|DESC], ...)
+ *   DROP INDEX [IF EXISTS] i
+ *   INSERT INTO t [(cols)] VALUES (...), (...)
+ *   SELECT [DISTINCT] items FROM t [alias] [JOIN ... ON ...] [WHERE ...]
+ *          [GROUP BY ...] [HAVING ...] [ORDER BY ...] [LIMIT n [OFFSET m]]
+ *   UPDATE t SET col = expr, ... [WHERE ...]
+ *   DELETE FROM t [WHERE ...]
+ *   BEGIN | COMMIT | ROLLBACK
+ *   EXPLAIN [QUERY PLAN] SELECT ...
+ *   PRAGMA name [= value]
+ *
+ * Every AST node and string lives in the statement's Arena, so a parsed
+ * statement is released by dropping the arena.
+ */
+#ifndef CSQLITE_SQL_HP
+#define CSQLITE_SQL_HP
+
+#include "util.hp"
+
+typedef enum {
+    TK_EOF = 0,
+    TK_IDENT,
+    TK_STRING,
+    TK_INT,
+    TK_REAL,
+    TK_LPAREN,
+    TK_RPAREN,
+    TK_COMMA,
+    TK_SEMI,
+    TK_DOT,
+    TK_STAR,
+    TK_PLUS,
+    TK_MINUS,
+    TK_SLASH,
+    TK_PERCENT,
+    TK_CONCAT,
+    TK_EQ,
+    TK_NE,
+    TK_LT,
+    TK_LE,
+    TK_GT,
+    TK_GE,
+    TK_PARAM,
+    TK_ERROR
+} TokKind;
+
+typedef struct Token {
+    TokKind kind;
+    const char *start;
+    int len;
+    int quoted;
+    char *sval;
+    int64_t ival;
+    double rval;
+    int pos;
+} Token;
+
+typedef struct Lexer {
+    const char *src;
+    int len;
+    int pos;
+    int line;
+    AstArena *arena;
+    int err;
+    char errmsg[256];
+} Lexer;
+
+static void lex_err(Lexer *lx, const char *msg) {
+    if (lx->err) return;
+    lx->err = 1;
+    snprintf(lx->errmsg, sizeof(lx->errmsg), "%s at line %d", msg, lx->line);
+}
+
+static void token_clear(Token *t) {
+    t->kind = TK_EOF;
+    t->start = (const char *)0;
+    t->len = 0;
+    t->quoted = 0;
+    t->sval = (char *)0;
+    t->ival = 0;
+    t->rval = 0.0;
+    t->pos = 0;
+}
+
+static void lex_next(Lexer *lx, Token *t) {
+    token_clear(t);
+    if (lx->err) return;
+    /* skip whitespace and comments */
+    for (;;) {
+        while (lx->pos < lx->len && isspace((unsigned char)lx->src[lx->pos])) {
+            if (lx->src[lx->pos] == '\n') lx->line++;
+            lx->pos++;
+        }
+        if (lx->pos + 1 < lx->len && lx->src[lx->pos] == '-' && lx->src[lx->pos + 1] == '-') {
+            while (lx->pos < lx->len && lx->src[lx->pos] != '\n') lx->pos++;
+            continue;
+        }
+        if (lx->pos + 1 < lx->len && lx->src[lx->pos] == '/' && lx->src[lx->pos + 1] == '*') {
+            lx->pos += 2;
+            int closed = 0;
+            while (lx->pos + 1 < lx->len) {
+                if (lx->src[lx->pos] == '*' && lx->src[lx->pos + 1] == '/') {
+                    lx->pos += 2;
+                    closed = 1;
+                    break;
+                }
+                if (lx->src[lx->pos] == '\n') lx->line++;
+                lx->pos++;
+            }
+            if (!closed) {
+                lex_err(lx, "unterminated block comment");
+                t->kind = TK_ERROR;
+                return;
+            }
+            continue;
+        }
+        break;
+    }
+    t->pos = lx->pos;
+    t->start = lx->src + lx->pos;
+    if (lx->pos >= lx->len) {
+        t->kind = TK_EOF;
+        return;
+    }
+    char c = lx->src[lx->pos];
+    /* string literal */
+    if (c == '\'') {
+        int i = lx->pos + 1;
+        Buf b = Buf();
+        while (i < lx->len) {
+            if (lx->src[i] == '\'') {
+                if (i + 1 < lx->len && lx->src[i + 1] == '\'') {
+                    b.append_ch('\'');
+                    i += 2;
+                    continue;
+                }
+                break;
+            }
+            if (lx->src[i] == '\n') lx->line++;
+            b.append_ch(lx->src[i]);
+            i++;
+        }
+        if (i >= lx->len) {
+            b.drop();
+            lex_err(lx, "unterminated string literal");
+            t->kind = TK_ERROR;
+            return;
+        }
+        lx->pos = i + 1;
+        t->len = lx->pos - t->pos;
+        t->kind = TK_STRING;
+        t->sval = ast_arena_dup(lx->arena, b.cstr(), b.size());
+        b.drop();
+        return;
+    }
+    /* quoted identifiers */
+    if (c == '"' || c == '`' || c == '[') {
+        char close = c == '[' ? ']' : c;
+        int i = lx->pos + 1;
+        Buf b = Buf();
+        while (i < lx->len) {
+            if (lx->src[i] == close) {
+                if (close != ']' && i + 1 < lx->len && lx->src[i + 1] == close) {
+                    b.append_ch(close);
+                    i += 2;
+                    continue;
+                }
+                break;
+            }
+            b.append_ch(lx->src[i]);
+            i++;
+        }
+        if (i >= lx->len) {
+            b.drop();
+            lex_err(lx, "unterminated quoted identifier");
+            t->kind = TK_ERROR;
+            return;
+        }
+        lx->pos = i + 1;
+        t->len = lx->pos - t->pos;
+        t->kind = TK_IDENT;
+        t->quoted = 1;
+        t->sval = ast_arena_dup(lx->arena, b.cstr(), b.size());
+        b.drop();
+        return;
+    }
+    /* identifiers and keywords */
+    if (isalpha((unsigned char)c) || c == '_') {
+        int i = lx->pos;
+        while (i < lx->len && (isalnum((unsigned char)lx->src[i]) || lx->src[i] == '_' || lx->src[i] == '$')) i++;
+        t->len = i - lx->pos;
+        lx->pos = i;
+        t->kind = TK_IDENT;
+        t->quoted = 0;
+        t->sval = ast_arena_dup(lx->arena, t->start, (size_t)t->len);
+        return;
+    }
+    /* numbers */
+    if (isdigit((unsigned char)c) || (c == '.' && lx->pos + 1 < lx->len && isdigit((unsigned char)lx->src[lx->pos + 1]))) {
+        int i = lx->pos;
+        int saw_dot = 0;
+        int saw_exp = 0;
+        while (i < lx->len) {
+            char d = lx->src[i];
+            if (isdigit((unsigned char)d)) {
+                i++;
+            } else if (d == '.' && !saw_dot && !saw_exp) {
+                saw_dot = 1;
+                i++;
+            } else if ((d == 'e' || d == 'E') && !saw_exp) {
+                saw_exp = 1;
+                i++;
+                if (i < lx->len && (lx->src[i] == '+' || lx->src[i] == '-')) i++;
+            } else {
+                break;
+            }
+        }
+        t->len = i - lx->pos;
+        char tmp[96];
+        int tl = t->len < 95 ? t->len : 95;
+        memcpy(tmp, t->start, (size_t)tl);
+        tmp[tl] = 0;
+        lx->pos = i;
+        if (!saw_dot && !saw_exp) {
+            t->kind = TK_INT;
+            t->ival = (int64_t)strtoll(tmp, (char **)0, 10);
+        } else {
+            t->kind = TK_REAL;
+            t->rval = strtod(tmp, (char **)0);
+        }
+        return;
+    }
+    lx->pos++;
+    t->len = 1;
+    switch (c) {
+    case '(': t->kind = TK_LPAREN; return;
+    case ')': t->kind = TK_RPAREN; return;
+    case ',': t->kind = TK_COMMA; return;
+    case ';': t->kind = TK_SEMI; return;
+    case '.': t->kind = TK_DOT; return;
+    case '*': t->kind = TK_STAR; return;
+    case '+': t->kind = TK_PLUS; return;
+    case '-': t->kind = TK_MINUS; return;
+    case '/': t->kind = TK_SLASH; return;
+    case '%': t->kind = TK_PERCENT; return;
+    case '?': {
+        t->kind = TK_PARAM;
+        while (lx->pos < lx->len && isdigit((unsigned char)lx->src[lx->pos])) lx->pos++;
+        t->len = lx->pos - t->pos;
+        return;
+    }
+    case '|':
+        if (lx->pos < lx->len && lx->src[lx->pos] == '|') {
+            lx->pos++;
+            t->len = 2;
+            t->kind = TK_CONCAT;
+            return;
+        }
+        lex_err(lx, "unexpected character '|'");
+        t->kind = TK_ERROR;
+        return;
+    case '=':
+        if (lx->pos < lx->len && lx->src[lx->pos] == '=') {
+            lx->pos++;
+            t->len = 2;
+        }
+        t->kind = TK_EQ;
+        return;
+    case '!':
+        if (lx->pos < lx->len && lx->src[lx->pos] == '=') {
+            lx->pos++;
+            t->len = 2;
+            t->kind = TK_NE;
+            return;
+        }
+        lex_err(lx, "unexpected character '!'");
+        t->kind = TK_ERROR;
+        return;
+    case '<':
+        if (lx->pos < lx->len && lx->src[lx->pos] == '=') {
+            lx->pos++;
+            t->len = 2;
+            t->kind = TK_LE;
+        } else if (lx->pos < lx->len && lx->src[lx->pos] == '>') {
+            lx->pos++;
+            t->len = 2;
+            t->kind = TK_NE;
+        } else {
+            t->kind = TK_LT;
+        }
+        return;
+    case '>':
+        if (lx->pos < lx->len && lx->src[lx->pos] == '=') {
+            lx->pos++;
+            t->len = 2;
+            t->kind = TK_GE;
+        } else {
+            t->kind = TK_GT;
+        }
+        return;
+    default: {
+        char msg[64];
+        snprintf(msg, sizeof(msg), "unexpected character '%c'", c);
+        lex_err(lx, msg);
+        t->kind = TK_ERROR;
+        return;
+    }
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* AST                                                                 */
+/* ------------------------------------------------------------------ */
+
+typedef enum {
+    EX_LIT = 1,
+    EX_COL,
+    EX_PARAM,
+    EX_UNARY,
+    EX_BINARY,
+    EX_FUNC,
+    EX_CASE
+} ExprKind;
+
+typedef enum {
+    OP_ADD = 1,
+    OP_SUB,
+    OP_MUL,
+    OP_DIV,
+    OP_MOD,
+    OP_CONCAT,
+    OP_EQ,
+    OP_NE,
+    OP_LT,
+    OP_LE,
+    OP_GT,
+    OP_GE,
+    OP_AND,
+    OP_OR,
+    OP_NOT,
+    OP_NEG,
+    OP_POS,
+    OP_ISNULL,
+    OP_NOTNULL,
+    OP_IS,
+    OP_ISNOT,
+    OP_LIKE,
+    OP_NOTLIKE,
+    OP_IN,
+    OP_NOTIN,
+    OP_BETWEEN,
+    OP_NOTBETWEEN,
+    OP_ESCAPE
+} OpKind;
+
+typedef struct Expr Expr;
+struct Expr {
+    ExprKind kind;
+    OpKind op;
+    Val lit;
+    char *name;
+    char *table;
+    Expr *a;
+    Expr *b;
+    Expr *c;
+    Expr **args;
+    int nargs;
+    int distinct;
+    int star_arg;
+    int param_idx;
+    int start;
+    int end;
+    /* resolution / aggregation metadata filled by the executor */
+    int tbl_idx;
+    int col_idx;
+    int is_agg;
+    int agg_slot;
+    int is_rowid;
+    int resolved;
+};
+
+typedef struct SelectItem {
+    Expr *expr;
+    char *alias;
+    int star;
+    char *star_table;
+} SelectItem;
+
+typedef struct TableRef {
+    char *name;
+    char *alias;
+    int join;
+    Expr *on;
+} TableRef;
+
+typedef struct OrderItem {
+    Expr *expr;
+    int desc;
+} OrderItem;
+
+typedef struct SelectStmt {
+    int distinct;
+    SelectItem *items;
+    int nitems;
+    TableRef *tables;
+    int ntables;
+    Expr *where;
+    int ngroup;
+    Expr **groups;
+    Expr *having;
+    int norder;
+    OrderItem *order;
+    Expr *limit;
+    Expr *offset;
+} SelectStmt;
+
+typedef struct ColSpec {
+    char *name;
+    char *type;
+    int primary_key;
+    int not_null;
+    int unique;
+    int autoincrement;
+    int has_default;
+    Val defval;
+} ColSpec;
+
+typedef enum {
+    ST_SELECT = 1,
+    ST_INSERT,
+    ST_UPDATE,
+    ST_DELETE,
+    ST_CREATE_TABLE,
+    ST_DROP_TABLE,
+    ST_CREATE_INDEX,
+    ST_DROP_INDEX,
+    ST_BEGIN,
+    ST_COMMIT,
+    ST_ROLLBACK,
+    ST_PRAGMA
+} StmtKind;
+
+typedef struct Statement {
+    StmtKind kind;
+    char *name;
+    char *table;
+    int if_not_exists;
+    int if_exists;
+    int unique;
+    ColSpec *cols;
+    int ncols;
+    char **icols;
+    int *idesc;
+    int nicols;
+    Expr ***rows;
+    int *row_counts;
+    int nrows;
+    char **set_cols;
+    Expr **set_exprs;
+    int nsets;
+    SelectStmt *sel;
+    Expr *where;
+    int explain;
+    char *pragma;
+    char *pragma_value;
+    int nparams;
+} Statement;
+
+typedef struct Parser {
+    Lexer lx;
+    Token cur;
+    Token ahead;
+    int has_ahead;
+    AstArena *arena;
+    int has_err;
+    int nparams;
+    char errmsg[256];
+} Parser;
+
+static void *ast_alloc(Parser *p, size_t n) {
+    void *r = ast_arena_alloc(p->arena, n);
+    if (r == (void *)0) abort();
+    memset(r, 0, n);
+    return r;
+}
+
+static void parser_error(Parser *p, const char *fmt, ...) {
+    if (p->has_err) return;
+    p->has_err = 1;
+    char tail[128];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(tail, sizeof(tail), fmt, ap);
+    va_end(ap);
+    char near[64];
+    if (p->cur.kind == TK_EOF) {
+        snprintf(near, sizeof(near), "end of input");
+    } else {
+        int n = p->cur.len < 40 ? p->cur.len : 40;
+        snprintf(near, sizeof(near), "%.*s", n, p->cur.start);
+    }
+    snprintf(p->errmsg, sizeof(p->errmsg), "near \"%s\": %s (line %d)", near, tail, p->lx.line);
+}
+
+static void parser_advance(Parser *p) {
+    if (p->lx.err) {
+        if (!p->has_err) {
+            p->has_err = 1;
+            snprintf(p->errmsg, sizeof(p->errmsg), "%s", p->lx.errmsg);
+        }
+        token_clear(&p->cur);
+        return;
+    }
+    if (p->has_ahead) {
+        p->cur = p->ahead;
+        token_clear(&p->ahead);
+        p->has_ahead = 0;
+        return;
+    }
+    lex_next(&p->lx, &p->cur);
+    if (p->lx.err && !p->has_err) {
+        p->has_err = 1;
+        snprintf(p->errmsg, sizeof(p->errmsg), "%s", p->lx.errmsg);
+    }
+}
+
+/* One-token lookahead after cur. */
+static Token *parser_peek2(Parser *p) {
+    if (!p->has_ahead) {
+        lex_next(&p->lx, &p->ahead);
+        p->has_ahead = 1;
+    }
+    return &p->ahead;
+}
+
+static int tok_is_kw(const Token *t, const char *kw) {
+    if (t->kind != TK_IDENT || t->quoted) return 0;
+    size_t n = strlen(kw);
+    if ((size_t)t->len != n) return 0;
+    return strncasecmp(t->start, kw, n) == 0;
+}
+
+static int p_kw(Parser *p, const char *kw) {
+    return tok_is_kw(&p->cur, kw);
+}
+
+static int p_eat_kw(Parser *p, const char *kw) {
+    if (p_kw(p, kw)) {
+        parser_advance(p);
+        return 1;
+    }
+    return 0;
+}
+
+static int p_expect_kw(Parser *p, const char *kw) {
+    if (!p_eat_kw(p, kw)) {
+        parser_error(p, "expected %s", kw);
+        return 0;
+    }
+    return 1;
+}
+
+static int p_expect(Parser *p, TokKind k, const char *what) {
+    if (p->cur.kind != k) {
+        parser_error(p, "expected %s", what);
+        return 0;
+    }
+    parser_advance(p);
+    return 1;
+}
+
+static char *p_ident(Parser *p) {
+    if (p->cur.kind != TK_IDENT) {
+        parser_error(p, "expected identifier");
+        return (char *)0;
+    }
+    char *s = ast_arena_dup(p->arena, p->cur.start, (size_t)p->cur.len);
+    parser_advance(p);
+    return s;
+}
+
+/* Keywords that end an optional alias. */
+static int p_is_clause_kw(Parser *p) {
+    static const char *kws[] = {"FROM", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET",
+                                "JOIN", "INNER", "LEFT", "RIGHT", "CROSS", "OUTER", "ON", "UNION",
+                                "SET", "VALUES", "INTO", "BY", "ASC", "DESC", "AND", "OR", "AS", 0};
+    if (p->cur.kind != TK_IDENT) return 0;
+    if (p->cur.quoted) return 0;
+    for (int i = 0; kws[i] != 0; i++) {
+        if (tok_is_kw(&p->cur, kws[i])) return 1;
+    }
+    return 0;
+}
+
+static Expr *mk_expr(Parser *p, ExprKind k) {
+    Expr *e = (Expr *)ast_alloc(p, sizeof(Expr));
+    e->kind = k;
+    e->tbl_idx = -1;
+    e->col_idx = -1;
+    e->agg_slot = -1;
+    return e;
+}
+
+static Expr *parse_expr(Parser *p);
+
+static Expr *mk_binary(Parser *p, OpKind op, Expr *l, Expr *r, int start) {
+    Expr *e = mk_expr(p, EX_BINARY);
+    e->op = op;
+    e->a = l;
+    e->b = r;
+    e->start = start;
+    e->end = p->cur.pos;
+    return e;
+}
+
+static Expr *parse_func(Parser *p, char *name, int start) {
+    Expr *e = mk_expr(p, EX_FUNC);
+    e->name = name;
+    e->start = start;
+    if (p->cur.kind == TK_STAR) {
+        parser_advance(p);
+        e->star_arg = 1;
+        if (!p_expect(p, TK_RPAREN, "')'")) return e;
+        e->end = p->cur.pos;
+        return e;
+    }
+    if (p_eat_kw(p, "DISTINCT")) e->distinct = 1;
+    if (p->cur.kind == TK_RPAREN) {
+        parser_advance(p);
+        e->end = p->cur.pos;
+        return e;
+    }
+    int cap = 4;
+    Expr **args = (Expr **)ast_alloc(p, (size_t)cap * sizeof(Expr *));
+    int n = 0;
+    for (;;) {
+        Expr *a = parse_expr(p);
+        if (p->has_err) return e;
+        if (n == cap) {
+            int ncap = cap * 2;
+            Expr **na = (Expr **)ast_alloc(p, (size_t)ncap * sizeof(Expr *));
+            memcpy(na, args, (size_t)n * sizeof(Expr *));
+            args = na;
+            cap = ncap;
+        }
+        args[n] = a;
+        n++;
+        if (p->cur.kind == TK_COMMA) {
+            parser_advance(p);
+            continue;
+        }
+        break;
+    }
+    e->args = args;
+    e->nargs = n;
+    if (!p_expect(p, TK_RPAREN, "')'")) return e;
+    e->end = p->cur.pos;
+    return e;
+}
+
+static Expr *parse_case(Parser *p, int start) {
+    Expr *e = mk_expr(p, EX_CASE);
+    e->start = start;
+    /* CASE [operand] WHEN cond THEN val ... [ELSE val] END */
+    if (!p_kw(p, "WHEN")) {
+        e->a = parse_expr(p);
+        if (p->has_err) return e;
+    }
+    int cap = 4;
+    Expr **args = (Expr **)ast_alloc(p, (size_t)cap * sizeof(Expr *));
+    int n = 0;
+    while (p_eat_kw(p, "WHEN")) {
+        Expr *cond = parse_expr(p);
+        if (p->has_err) return e;
+        if (!p_expect_kw(p, "THEN")) return e;
+        Expr *val = parse_expr(p);
+        if (p->has_err) return e;
+        if (n + 2 > cap) {
+            int ncap = cap * 2;
+            Expr **na = (Expr **)ast_alloc(p, (size_t)ncap * sizeof(Expr *));
+            memcpy(na, args, (size_t)n * sizeof(Expr *));
+            args = na;
+            cap = ncap;
+        }
+        args[n] = cond;
+        args[n + 1] = val;
+        n += 2;
+    }
+    if (p_eat_kw(p, "ELSE")) {
+        e->b = parse_expr(p);
+        if (p->has_err) return e;
+    }
+    if (!p_expect_kw(p, "END")) return e;
+    e->args = args;
+    e->nargs = n;
+    e->end = p->cur.pos;
+    return e;
+}
+
+static Expr *parse_primary(Parser *p) {
+    int start = p->cur.pos;
+    if (p->cur.kind == TK_INT) {
+        Expr *e = mk_expr(p, EX_LIT);
+        e->lit.type = VT_INT;
+        e->lit.i = p->cur.ival;
+        e->start = start;
+        parser_advance(p);
+        e->end = p->cur.pos;
+        return e;
+    }
+    if (p->cur.kind == TK_REAL) {
+        Expr *e = mk_expr(p, EX_LIT);
+        e->lit.type = VT_REAL;
+        e->lit.r = p->cur.rval;
+        e->start = start;
+        parser_advance(p);
+        e->end = p->cur.pos;
+        return e;
+    }
+    if (p->cur.kind == TK_STRING) {
+        Expr *e = mk_expr(p, EX_LIT);
+        e->lit.type = VT_TEXT;
+        e->lit.s = p->cur.sval;
+        e->lit.n = (int)strlen(p->cur.sval);
+        e->start = start;
+        parser_advance(p);
+        e->end = p->cur.pos;
+        return e;
+    }
+    if (p->cur.kind == TK_PARAM) {
+        Expr *e = mk_expr(p, EX_PARAM);
+        e->param_idx = p->nparams;
+        p->nparams++;
+        e->start = start;
+        parser_advance(p);
+        e->end = p->cur.pos;
+        return e;
+    }
+    if (p->cur.kind == TK_LPAREN) {
+        parser_advance(p);
+        Expr *e = parse_expr(p);
+        if (p->has_err) return e;
+        if (!p_expect(p, TK_RPAREN, "')'")) return e;
+        e->start = start;
+        e->end = p->cur.pos;
+        return e;
+    }
+    if (p->cur.kind == TK_IDENT) {
+        if (p_kw(p, "NULL")) {
+            Expr *e = mk_expr(p, EX_LIT);
+            e->lit.type = VT_NULL;
+            e->start = start;
+            parser_advance(p);
+            e->end = p->cur.pos;
+            return e;
+        }
+        if (p_kw(p, "TRUE") || p_kw(p, "FALSE")) {
+            Expr *e = mk_expr(p, EX_LIT);
+            e->lit.type = VT_INT;
+            e->lit.i = p_kw(p, "TRUE") ? 1 : 0;
+            e->start = start;
+            parser_advance(p);
+            e->end = p->cur.pos;
+            return e;
+        }
+        if (p_kw(p, "CASE")) {
+            parser_advance(p);
+            return parse_case(p, start);
+        }
+        if (p_kw(p, "CAST") && parser_peek2(p)->kind == TK_LPAREN) {
+            parser_advance(p);
+            parser_advance(p);
+            Expr *e = mk_expr(p, EX_FUNC);
+            e->name = ast_arena_dup_str(p->arena, "cast");
+            e->start = start;
+            Expr *arg = parse_expr(p);
+            if (p->has_err) return e;
+            if (!p_expect_kw(p, "AS")) return e;
+            if (p->cur.kind != TK_IDENT) {
+                parser_error(p, "expected type name");
+                return e;
+            }
+            char *tname = ast_arena_dup(p->arena, p->cur.start, (size_t)p->cur.len);
+            parser_advance(p);
+            /* optional (n) */
+            if (p->cur.kind == TK_LPAREN) {
+                parser_advance(p);
+                while (p->cur.kind != TK_RPAREN && p->cur.kind != TK_EOF) parser_advance(p);
+                if (!p_expect(p, TK_RPAREN, "')'")) return e;
+            }
+            Expr *tlit = mk_expr(p, EX_LIT);
+            tlit->lit.type = VT_TEXT;
+            tlit->lit.s = tname;
+            tlit->lit.n = (int)strlen(tname);
+            e->args = (Expr **)ast_alloc(p, 2 * sizeof(Expr *));
+            e->args[0] = arg;
+            e->args[1] = tlit;
+            e->nargs = 2;
+            if (!p_expect(p, TK_RPAREN, "')'")) return e;
+            e->end = p->cur.pos;
+            return e;
+        }
+        char *name = ast_arena_dup(p->arena, p->cur.start, (size_t)p->cur.len);
+        parser_advance(p);
+        if (p->cur.kind == TK_LPAREN) {
+            parser_advance(p);
+            return parse_func(p, name, start);
+        }
+        Expr *e = mk_expr(p, EX_COL);
+        e->name = name;
+        e->start = start;
+        if (p->cur.kind == TK_DOT) {
+            parser_advance(p);
+            if (p->cur.kind == TK_STAR) {
+                /* t.* only valid in a select list; treat as column named '*' */
+                char *col = ast_arena_dup_str(p->arena, "*");
+                parser_advance(p);
+                e->table = name;
+                e->name = col;
+                e->end = p->cur.pos;
+                return e;
+            }
+            if (p->cur.kind != TK_IDENT) {
+                parser_error(p, "expected column name after '.'");
+                return e;
+            }
+            e->table = name;
+            e->name = ast_arena_dup(p->arena, p->cur.start, (size_t)p->cur.len);
+            parser_advance(p);
+        }
+        e->end = p->cur.pos;
+        return e;
+    }
+    parser_error(p, "syntax error");
+    Expr *e = mk_expr(p, EX_LIT);
+    e->lit.type = VT_NULL;
+    e->start = start;
+    e->end = start;
+    return e;
+}
+
+static Expr *parse_concat(Parser *p) {
+    Expr *left = parse_primary(p);
+    while (!p->has_err && p->cur.kind == TK_CONCAT) {
+        int start = left->start;
+        parser_advance(p);
+        Expr *right = parse_primary(p);
+        left = mk_binary(p, OP_CONCAT, left, right, start);
+    }
+    return left;
+}
+
+static Expr *parse_unary(Parser *p) {
+    if (p->cur.kind == TK_MINUS) {
+        int start = p->cur.pos;
+        parser_advance(p);
+        Expr *operand = parse_unary(p);
+        Expr *e = mk_expr(p, EX_UNARY);
+        e->op = OP_NEG;
+        e->a = operand;
+        e->start = start;
+        e->end = p->cur.pos;
+        return e;
+    }
+    if (p->cur.kind == TK_PLUS) {
+        parser_advance(p);
+        return parse_unary(p);
+    }
+    return parse_concat(p);
+}
+
+static Expr *parse_mul(Parser *p) {
+    Expr *left = parse_unary(p);
+    while (!p->has_err && (p->cur.kind == TK_STAR || p->cur.kind == TK_SLASH || p->cur.kind == TK_PERCENT)) {
+        TokKind k = p->cur.kind;
+        int start = left->start;
+        parser_advance(p);
+        Expr *right = parse_unary(p);
+        OpKind op = k == TK_STAR ? OP_MUL : (k == TK_SLASH ? OP_DIV : OP_MOD);
+        left = mk_binary(p, op, left, right, start);
+    }
+    return left;
+}
+
+static Expr *parse_add(Parser *p) {
+    Expr *left = parse_mul(p);
+    while (!p->has_err && (p->cur.kind == TK_PLUS || p->cur.kind == TK_MINUS)) {
+        TokKind k = p->cur.kind;
+        int start = left->start;
+        parser_advance(p);
+        Expr *right = parse_mul(p);
+        left = mk_binary(p, k == TK_PLUS ? OP_ADD : OP_SUB, left, right, start);
+    }
+    return left;
+}
+
+static Expr *parse_comparison(Parser *p) {
+    Expr *left = parse_add(p);
+    for (;;) {
+        if (p->has_err) return left;
+        if (p->cur.kind == TK_EQ || p->cur.kind == TK_NE || p->cur.kind == TK_LT ||
+            p->cur.kind == TK_LE || p->cur.kind == TK_GT || p->cur.kind == TK_GE) {
+            TokKind k = p->cur.kind;
+            int start = left->start;
+            parser_advance(p);
+            Expr *right = parse_add(p);
+            OpKind op = OP_EQ;
+            if (k == TK_NE) op = OP_NE;
+            else if (k == TK_LT) op = OP_LT;
+            else if (k == TK_LE) op = OP_LE;
+            else if (k == TK_GT) op = OP_GT;
+            else if (k == TK_GE) op = OP_GE;
+            left = mk_binary(p, op, left, right, start);
+            continue;
+        }
+        if (p_kw(p, "IS")) {
+            int start = left->start;
+            parser_advance(p);
+            int neg = p_eat_kw(p, "NOT");
+            if (p_kw(p, "NULL")) {
+                parser_advance(p);
+                Expr *e = mk_expr(p, EX_UNARY);
+                e->op = neg ? OP_NOTNULL : OP_ISNULL;
+                e->a = left;
+                e->start = start;
+                e->end = p->cur.pos;
+                left = e;
+                continue;
+            }
+            Expr *right = parse_add(p);
+            left = mk_binary(p, neg ? OP_ISNOT : OP_IS, left, right, start);
+            continue;
+        }
+        int neg = 0;
+        if (p_kw(p, "NOT")) {
+            Token *nxt = parser_peek2(p);
+            if (tok_is_kw(nxt, "IN") || tok_is_kw(nxt, "BETWEEN") || tok_is_kw(nxt, "LIKE")) {
+                parser_advance(p);
+                neg = 1;
+            }
+        }
+        if (p_kw(p, "LIKE")) {
+            int start = left->start;
+            parser_advance(p);
+            Expr *pat = parse_add(p);
+            Expr *e = mk_binary(p, neg ? OP_NOTLIKE : OP_LIKE, left, pat, start);
+            if (p_eat_kw(p, "ESCAPE")) {
+                e->c = parse_add(p);
+            }
+            e->end = p->cur.pos;
+            left = e;
+            continue;
+        }
+        if (p_kw(p, "BETWEEN")) {
+            int start = left->start;
+            parser_advance(p);
+            Expr *lo = parse_add(p);
+            if (!p_expect_kw(p, "AND")) return left;
+            Expr *hi = parse_add(p);
+            Expr *e = mk_expr(p, EX_BINARY);
+            e->op = neg ? OP_NOTBETWEEN : OP_BETWEEN;
+            e->a = left;
+            e->b = lo;
+            e->c = hi;
+            e->start = start;
+            e->end = p->cur.pos;
+            left = e;
+            continue;
+        }
+        if (p_kw(p, "IN")) {
+            int start = left->start;
+            parser_advance(p);
+            if (!p_expect(p, TK_LPAREN, "'('")) return left;
+            int cap = 4;
+            Expr **args = (Expr **)ast_alloc(p, (size_t)cap * sizeof(Expr *));
+            int n = 0;
+            if (p->cur.kind != TK_RPAREN) {
+                for (;;) {
+                    Expr *a = parse_expr(p);
+                    if (p->has_err) return left;
+                    if (n == cap) {
+                        int ncap = cap * 2;
+                        Expr **na = (Expr **)ast_alloc(p, (size_t)ncap * sizeof(Expr *));
+                        memcpy(na, args, (size_t)n * sizeof(Expr *));
+                        args = na;
+                        cap = ncap;
+                    }
+                    args[n] = a;
+                    n++;
+                    if (p->cur.kind == TK_COMMA) {
+                        parser_advance(p);
+                        continue;
+                    }
+                    break;
+                }
+            }
+            if (!p_expect(p, TK_RPAREN, "')'")) return left;
+            Expr *e = mk_expr(p, EX_BINARY);
+            e->op = neg ? OP_NOTIN : OP_IN;
+            e->a = left;
+            e->args = args;
+            e->nargs = n;
+            e->start = start;
+            e->end = p->cur.pos;
+            left = e;
+            continue;
+        }
+        if (neg) {
+            parser_error(p, "expected IN, BETWEEN or LIKE after NOT");
+            return left;
+        }
+        return left;
+    }
+}
+
+static Expr *parse_not(Parser *p) {
+    if (p_kw(p, "NOT")) {
+        int start = p->cur.pos;
+        parser_advance(p);
+        Expr *operand = parse_not(p);
+        Expr *e = mk_expr(p, EX_UNARY);
+        e->op = OP_NOT;
+        e->a = operand;
+        e->start = start;
+        e->end = p->cur.pos;
+        return e;
+    }
+    return parse_comparison(p);
+}
+
+static Expr *parse_and(Parser *p) {
+    Expr *left = parse_not(p);
+    while (!p->has_err && p_kw(p, "AND")) {
+        int start = left->start;
+        parser_advance(p);
+        Expr *right = parse_not(p);
+        left = mk_binary(p, OP_AND, left, right, start);
+    }
+    return left;
+}
+
+static Expr *parse_expr(Parser *p) {
+    Expr *left = parse_and(p);
+    while (!p->has_err && p_kw(p, "OR")) {
+        int start = left->start;
+        parser_advance(p);
+        Expr *right = parse_and(p);
+        left = mk_binary(p, OP_OR, left, right, start);
+    }
+    return left;
+}
+
+/* ------------------------------------------------------------------ */
+/* Statements                                                          */
+/* ------------------------------------------------------------------ */
+
+static char *p_alias(Parser *p) {
+    if (p_eat_kw(p, "AS")) {
+        if (p->cur.kind != TK_IDENT) {
+            parser_error(p, "expected alias");
+            return (char *)0;
+        }
+        char *s = ast_arena_dup(p->arena, p->cur.start, (size_t)p->cur.len);
+        parser_advance(p);
+        return s;
+    }
+    if (p->cur.kind == TK_IDENT && !p_is_clause_kw(p)) {
+        char *s = ast_arena_dup(p->arena, p->cur.start, (size_t)p->cur.len);
+        parser_advance(p);
+        return s;
+    }
+    return (char *)0;
+}
+
+static SelectStmt *parse_select_body(Parser *p) {
+    SelectStmt *s = (SelectStmt *)ast_alloc(p, sizeof(SelectStmt));
+    if (p_eat_kw(p, "DISTINCT")) s->distinct = 1;
+    else p_eat_kw(p, "ALL");
+    /* select items */
+    int cap = 4;
+    SelectItem *items = (SelectItem *)ast_alloc(p, (size_t)cap * sizeof(SelectItem));
+    int n = 0;
+    for (;;) {
+        if (n == cap) {
+            int ncap = cap * 2;
+            SelectItem *ni = (SelectItem *)ast_alloc(p, (size_t)ncap * sizeof(SelectItem));
+            memcpy(ni, items, (size_t)n * sizeof(SelectItem));
+            items = ni;
+            cap = ncap;
+        }
+        SelectItem *it = &items[n];
+        if (p->cur.kind == TK_STAR) {
+            parser_advance(p);
+            it->star = 1;
+            n++;
+        } else if (p->cur.kind == TK_IDENT && parser_peek2(p)->kind == TK_DOT) {
+            /* could be t.* or t.col */
+            Token t1 = p->cur;
+            parser_advance(p); /* ident */
+            parser_advance(p); /* dot */
+            if (p->cur.kind == TK_STAR) {
+                parser_advance(p);
+                it->star = 2;
+                it->star_table = ast_arena_dup(p->arena, t1.start, (size_t)t1.len);
+                n++;
+            } else {
+                /* rewind is impossible: rebuild column ref from tokens */
+                if (p->cur.kind != TK_IDENT) {
+                    parser_error(p, "expected column name after '.'");
+                    return s;
+                }
+                Expr *e = mk_expr(p, EX_COL);
+                e->table = ast_arena_dup(p->arena, t1.start, (size_t)t1.len);
+                e->name = ast_arena_dup(p->arena, p->cur.start, (size_t)p->cur.len);
+                e->start = t1.pos;
+                parser_advance(p);
+                e->end = p->cur.pos;
+                it->expr = e;
+                it->alias = p_alias(p);
+                n++;
+            }
+        } else {
+            int start = p->cur.pos;
+            it->expr = parse_expr(p);
+            if (it->expr->kind == EX_COL && it->expr->table == (char *)0 && it->expr->start == start) {
+                /* column parsed with possible t.col inside parse_primary */
+            }
+            it->alias = p_alias(p);
+            n++;
+        }
+        if (p->has_err) break;
+        if (p->cur.kind == TK_COMMA) {
+            parser_advance(p);
+            continue;
+        }
+        break;
+    }
+    s->items = items;
+    s->nitems = n;
+    /* FROM */
+    if (p_eat_kw(p, "FROM")) {
+        int tcap = 4;
+        TableRef *tables = (TableRef *)ast_alloc(p, (size_t)tcap * sizeof(TableRef));
+        int nt = 0;
+        for (;;) {
+            if (nt == tcap) {
+                int ncap = tcap * 2;
+                TableRef *nts = (TableRef *)ast_alloc(p, (size_t)ncap * sizeof(TableRef));
+                memcpy(nts, tables, (size_t)nt * sizeof(TableRef));
+                tables = nts;
+                tcap = ncap;
+            }
+            TableRef *tr = &tables[nt];
+            if (nt > 0) {
+                if (p->cur.kind == TK_COMMA) {
+                    parser_advance(p);
+                    tr->join = 3;
+                } else if (p_kw(p, "JOIN")) {
+                    parser_advance(p);
+                    tr->join = 1;
+                } else if (p_kw(p, "INNER")) {
+                    parser_advance(p);
+                    if (!p_expect_kw(p, "JOIN")) return s;
+                    tr->join = 1;
+                } else if (p_kw(p, "LEFT")) {
+                    parser_advance(p);
+                    p_eat_kw(p, "OUTER");
+                    if (!p_expect_kw(p, "JOIN")) return s;
+                    tr->join = 2;
+                } else if (p_kw(p, "CROSS")) {
+                    parser_advance(p);
+                    if (!p_expect_kw(p, "JOIN")) return s;
+                    tr->join = 3;
+                } else {
+                    break;
+                }
+            }
+            tr->name = p_ident(p);
+            if (p->has_err) return s;
+            tr->alias = p_alias(p);
+            if (tr->join == 1 || tr->join == 2) {
+                if (p_eat_kw(p, "ON")) {
+                    tr->on = parse_expr(p);
+                    if (p->has_err) return s;
+                } else if (tr->join == 1) {
+                    tr->join = 3;
+                }
+            }
+            nt++;
+        }
+        s->tables = tables;
+        s->ntables = nt;
+    }
+    if (p_eat_kw(p, "WHERE")) {
+        s->where = parse_expr(p);
+        if (p->has_err) return s;
+    }
+    if (p_eat_kw(p, "GROUP")) {
+        if (!p_expect_kw(p, "BY")) return s;
+        s->groups = (Expr **)ast_alloc(p, 16 * sizeof(Expr *));
+        int n = 0;
+        for (;;) {
+            s->groups[n] = parse_expr(p);
+            n++;
+            if (p->has_err) return s;
+            if (p->cur.kind == TK_COMMA && n < 16) {
+                parser_advance(p);
+                continue;
+            }
+            break;
+        }
+        s->ngroup = n;
+    }
+    if (p_eat_kw(p, "HAVING")) {
+        s->having = parse_expr(p);
+        if (p->has_err) return s;
+    }
+    if (p_eat_kw(p, "ORDER")) {
+        if (!p_expect_kw(p, "BY")) return s;
+        int cap2 = 4;
+        OrderItem *ord = (OrderItem *)ast_alloc(p, (size_t)cap2 * sizeof(OrderItem));
+        int n = 0;
+        for (;;) {
+            if (n == cap2) {
+                int ncap = cap2 * 2;
+                OrderItem *no = (OrderItem *)ast_alloc(p, (size_t)ncap * sizeof(OrderItem));
+                memcpy(no, ord, (size_t)n * sizeof(OrderItem));
+                ord = no;
+                cap2 = ncap;
+            }
+            ord[n].expr = parse_expr(p);
+            if (p->has_err) return s;
+            if (p_eat_kw(p, "DESC")) ord[n].desc = 1;
+            else p_eat_kw(p, "ASC");
+            n++;
+            if (p->cur.kind == TK_COMMA) {
+                parser_advance(p);
+                continue;
+            }
+            break;
+        }
+        s->order = ord;
+        s->norder = n;
+    }
+    if (p_eat_kw(p, "LIMIT")) {
+        Expr *e1 = parse_expr(p);
+        if (p->has_err) return s;
+        if (p->cur.kind == TK_COMMA) {
+            parser_advance(p);
+            s->offset = e1;
+            s->limit = parse_expr(p);
+        } else {
+            s->limit = e1;
+            if (p_eat_kw(p, "OFFSET")) s->offset = parse_expr(p);
+        }
+        if (p->has_err) return s;
+    }
+    return s;
+}
+
+static Statement *mk_stmt(Parser *p, StmtKind kind) {
+    Statement *s = (Statement *)ast_alloc(p, sizeof(Statement));
+    s->kind = kind;
+    return s;
+}
+
+static Statement *parse_coldefs(Parser *p, Statement *st) {
+    if (!p_expect(p, TK_LPAREN, "'('")) return st;
+    int cap = 8;
+    ColSpec *cols = (ColSpec *)ast_alloc(p, (size_t)cap * sizeof(ColSpec));
+    int n = 0;
+    for (;;) {
+        if (n == cap) {
+            int ncap = cap * 2;
+            ColSpec *nc = (ColSpec *)ast_alloc(p, (size_t)ncap * sizeof(ColSpec));
+            memcpy(nc, cols, (size_t)n * sizeof(ColSpec));
+            cols = nc;
+            cap = ncap;
+        }
+        ColSpec *c = &cols[n];
+        val_init(&c->defval);
+        c->defval.type = VT_NULL;
+        c->name = p_ident(p);
+        if (p->has_err) return st;
+        /* optional type name */
+        if (p->cur.kind == TK_IDENT && !p_is_clause_kw(p) && !p_kw(p, "PRIMARY") && !p_kw(p, "NOT") &&
+            !p_kw(p, "NULL") && !p_kw(p, "UNIQUE") && !p_kw(p, "DEFAULT") && !p_kw(p, "CHECK") &&
+            !p_kw(p, "REFERENCES") && !p_kw(p, "COLLATE") && !p_kw(p, "CONSTRAINT") && !p_kw(p, "AUTOINCREMENT")) {
+            char *tname = ast_arena_dup(p->arena, p->cur.start, (size_t)p->cur.len);
+            parser_advance(p);
+            if (p->cur.kind == TK_LPAREN) {
+                parser_advance(p);
+                Buf tb = Buf();
+                tb.append(tname);
+                tb.append_ch('(');
+                int first = 1;
+                while (p->cur.kind != TK_RPAREN && p->cur.kind != TK_EOF) {
+                    if (!first) tb.append_ch(' ');
+                    first = 0;
+                    if (p->cur.kind == TK_INT) tb.append_i64(p->cur.ival);
+                    else tb.append_n(p->cur.start, (size_t)p->cur.len);
+                    parser_advance(p);
+                }
+                tb.append_ch(')');
+                if (!p_expect(p, TK_RPAREN, "')'")) {
+                    tb.drop();
+                    return st;
+                }
+                tname = ast_arena_dup(p->arena, tb.cstr(), tb.size());
+                tb.drop();
+            }
+            c->type = tname;
+        }
+        /* constraints */
+        for (;;) {
+            if (p_eat_kw(p, "PRIMARY")) {
+                if (!p_expect_kw(p, "KEY")) return st;
+                c->primary_key = 1;
+                if (p_eat_kw(p, "ASC")) { }
+                else p_eat_kw(p, "DESC");
+                if (p_eat_kw(p, "AUTOINCREMENT")) c->autoincrement = 1;
+            } else if (p_eat_kw(p, "NOT")) {
+                if (!p_expect_kw(p, "NULL")) return st;
+                c->not_null = 1;
+            } else if (p_eat_kw(p, "NULL")) {
+                /* explicitly nullable: no-op */
+            } else if (p_eat_kw(p, "UNIQUE")) {
+                c->unique = 1;
+            } else if (p_eat_kw(p, "AUTOINCREMENT")) {
+                c->autoincrement = 1;
+            } else if (p_eat_kw(p, "DEFAULT")) {
+                c->has_default = 1;
+                val_init(&c->defval);
+                int sign = 1;
+                if (p->cur.kind == TK_MINUS) {
+                    sign = -1;
+                    parser_advance(p);
+                }
+                if (p->cur.kind == TK_INT) {
+                    c->defval.type = VT_INT;
+                    c->defval.i = sign * p->cur.ival;
+                    parser_advance(p);
+                } else if (p->cur.kind == TK_REAL) {
+                    c->defval.type = VT_REAL;
+                    c->defval.r = (double)sign * p->cur.rval;
+                    parser_advance(p);
+                } else if (p->cur.kind == TK_STRING) {
+                    c->defval.type = VT_TEXT;
+                    c->defval.s = p->cur.sval;
+                    c->defval.n = (int)strlen(p->cur.sval);
+                    parser_advance(p);
+                } else if (p_kw(p, "NULL")) {
+                    c->defval.type = VT_NULL;
+                    parser_advance(p);
+                } else {
+                    parser_error(p, "unsupported DEFAULT expression");
+                    return st;
+                }
+            } else if (p_eat_kw(p, "COLLATE")) {
+                p_ident(p);
+            } else if (p_eat_kw(p, "CONSTRAINT")) {
+                p_ident(p);
+            } else {
+                break;
+            }
+        }
+        n++;
+        if (p->cur.kind == TK_COMMA) {
+            parser_advance(p);
+            continue;
+        }
+        break;
+    }
+    if (!p_expect(p, TK_RPAREN, "')'")) return st;
+    st->cols = cols;
+    st->ncols = n;
+    return st;
+}
+
+static Statement *parse_statement(Parser *p) {
+    if (p_kw(p, "SELECT")) {
+        parser_advance(p);
+        Statement *st = mk_stmt(p, ST_SELECT);
+        st->sel = parse_select_body(p);
+        return st;
+    }
+    if (p_kw(p, "EXPLAIN")) {
+        parser_advance(p);
+        if (p_eat_kw(p, "QUERY")) p_expect_kw(p, "PLAN");
+        if (!p_kw(p, "SELECT")) {
+            parser_error(p, "EXPLAIN supports SELECT statements");
+            return mk_stmt(p, ST_SELECT);
+        }
+        parser_advance(p);
+        Statement *st = mk_stmt(p, ST_SELECT);
+        st->sel = parse_select_body(p);
+        st->explain = 1;
+        return st;
+    }
+    if (p_kw(p, "INSERT")) {
+        parser_advance(p);
+        if (!p_expect_kw(p, "INTO")) return mk_stmt(p, ST_INSERT);
+        Statement *st = mk_stmt(p, ST_INSERT);
+        st->table = p_ident(p);
+        if (p->has_err) return st;
+        if (p->cur.kind == TK_LPAREN) {
+            parser_advance(p);
+            int cap = 8;
+            char **cols = (char **)ast_alloc(p, (size_t)cap * sizeof(char *));
+            int n = 0;
+            for (;;) {
+                if (n == cap) {
+                    int ncap = cap * 2;
+                    char **nc = (char **)ast_alloc(p, (size_t)ncap * sizeof(char *));
+                    memcpy(nc, cols, (size_t)n * sizeof(char *));
+                    cols = nc;
+                    cap = ncap;
+                }
+                cols[n] = p_ident(p);
+                if (p->has_err) return st;
+                n++;
+                if (p->cur.kind == TK_COMMA) {
+                    parser_advance(p);
+                    continue;
+                }
+                break;
+            }
+            if (!p_expect(p, TK_RPAREN, "')'")) return st;
+            st->icols = cols;
+            st->nicols = n;
+        }
+        if (!p_expect_kw(p, "VALUES")) return st;
+        int rcap = 4;
+        Expr ***rows = (Expr ***)ast_alloc(p, (size_t)rcap * sizeof(Expr **));
+        int *counts = (int *)ast_alloc(p, (size_t)rcap * sizeof(int));
+        int nrows = 0;
+        for (;;) {
+            if (nrows == rcap) {
+                int ncap = rcap * 2;
+                Expr ***nr = (Expr ***)ast_alloc(p, (size_t)ncap * sizeof(Expr **));
+                int *ncs = (int *)ast_alloc(p, (size_t)ncap * sizeof(int));
+                memcpy(nr, rows, (size_t)nrows * sizeof(Expr **));
+                memcpy(ncs, counts, (size_t)nrows * sizeof(int));
+                rows = nr;
+                counts = ncs;
+                rcap = ncap;
+            }
+            if (!p_expect(p, TK_LPAREN, "'('")) return st;
+            int vcap = 8;
+            Expr **vals = (Expr **)ast_alloc(p, (size_t)vcap * sizeof(Expr *));
+            int nv = 0;
+            if (p->cur.kind != TK_RPAREN) {
+                for (;;) {
+                    if (nv == vcap) {
+                        int ncap2 = vcap * 2;
+                        Expr **nvp = (Expr **)ast_alloc(p, (size_t)ncap2 * sizeof(Expr *));
+                        memcpy(nvp, vals, (size_t)nv * sizeof(Expr *));
+                        vals = nvp;
+                        vcap = ncap2;
+                    }
+                    vals[nv] = parse_expr(p);
+                    if (p->has_err) return st;
+                    nv++;
+                    if (p->cur.kind == TK_COMMA) {
+                        parser_advance(p);
+                        continue;
+                    }
+                    break;
+                }
+            }
+            if (!p_expect(p, TK_RPAREN, "')'")) return st;
+            rows[nrows] = vals;
+            counts[nrows] = nv;
+            nrows++;
+            if (p->cur.kind == TK_COMMA) {
+                parser_advance(p);
+                continue;
+            }
+            break;
+        }
+        st->rows = rows;
+        st->row_counts = counts;
+        st->nrows = nrows;
+        return st;
+    }
+    if (p_kw(p, "UPDATE")) {
+        parser_advance(p);
+        Statement *st = mk_stmt(p, ST_UPDATE);
+        st->table = p_ident(p);
+        if (p->has_err) return st;
+        if (p->cur.kind == TK_IDENT && !p_kw(p, "SET")) {
+            /* table alias is accepted and ignored */
+            p_ident(p);
+        }
+        if (!p_expect_kw(p, "SET")) return st;
+        int cap = 4;
+        char **sc = (char **)ast_alloc(p, (size_t)cap * sizeof(char *));
+        Expr **se = (Expr **)ast_alloc(p, (size_t)cap * sizeof(Expr *));
+        int n = 0;
+        for (;;) {
+            if (n == cap) {
+                int ncap = cap * 2;
+                char **nsc = (char **)ast_alloc(p, (size_t)ncap * sizeof(char *));
+                Expr **nse = (Expr **)ast_alloc(p, (size_t)ncap * sizeof(Expr *));
+                memcpy(nsc, sc, (size_t)n * sizeof(char *));
+                memcpy(nse, se, (size_t)n * sizeof(Expr *));
+                sc = nsc;
+                se = nse;
+                cap = ncap;
+            }
+            sc[n] = p_ident(p);
+            if (p->has_err) return st;
+            if (!p_expect(p, TK_EQ, "'='")) return st;
+            se[n] = parse_expr(p);
+            if (p->has_err) return st;
+            n++;
+            if (p->cur.kind == TK_COMMA) {
+                parser_advance(p);
+                continue;
+            }
+            break;
+        }
+        st->set_cols = sc;
+        st->set_exprs = se;
+        st->nsets = n;
+        if (p_eat_kw(p, "WHERE")) {
+            st->where = parse_expr(p);
+            if (p->has_err) return st;
+        }
+        return st;
+    }
+    if (p_kw(p, "DELETE")) {
+        parser_advance(p);
+        if (!p_expect_kw(p, "FROM")) return mk_stmt(p, ST_DELETE);
+        Statement *st = mk_stmt(p, ST_DELETE);
+        st->table = p_ident(p);
+        if (p->has_err) return st;
+        if (p_eat_kw(p, "WHERE")) {
+            st->where = parse_expr(p);
+            if (p->has_err) return st;
+        }
+        return st;
+    }
+    if (p_kw(p, "CREATE")) {
+        parser_advance(p);
+        if (p_eat_kw(p, "TABLE")) {
+            Statement *st = mk_stmt(p, ST_CREATE_TABLE);
+            if (p_eat_kw(p, "IF")) {
+                if (!p_expect_kw(p, "NOT")) return st;
+                if (!p_expect_kw(p, "EXISTS")) return st;
+                st->if_not_exists = 1;
+            }
+            st->name = p_ident(p);
+            if (p->has_err) return st;
+            if (p->cur.kind == TK_LPAREN) {
+                parse_coldefs(p, st);
+            } else {
+                parser_error(p, "expected '('");
+            }
+            return st;
+        }
+        int uniq = 0;
+        if (p_eat_kw(p, "UNIQUE")) uniq = 1;
+        if (p_eat_kw(p, "INDEX")) {
+            Statement *st = mk_stmt(p, ST_CREATE_INDEX);
+            st->unique = uniq;
+            if (p_eat_kw(p, "IF")) {
+                if (!p_expect_kw(p, "NOT")) return st;
+                if (!p_expect_kw(p, "EXISTS")) return st;
+                st->if_not_exists = 1;
+            }
+            st->name = p_ident(p);
+            if (p->has_err) return st;
+            if (!p_expect_kw(p, "ON")) return st;
+            st->table = p_ident(p);
+            if (p->has_err) return st;
+            if (!p_expect(p, TK_LPAREN, "'('")) return st;
+            int cap = 8;
+            char **cols = (char **)ast_alloc(p, (size_t)cap * sizeof(char *));
+            int *desc = (int *)ast_alloc(p, (size_t)cap * sizeof(int));
+            int n = 0;
+            for (;;) {
+                if (n == cap) {
+                    int ncap = cap * 2;
+                    char **nc = (char **)ast_alloc(p, (size_t)ncap * sizeof(char *));
+                    int *nd = (int *)ast_alloc(p, (size_t)ncap * sizeof(int));
+                    memcpy(nc, cols, (size_t)n * sizeof(char *));
+                    memcpy(nd, desc, (size_t)n * sizeof(int));
+                    cols = nc;
+                    desc = nd;
+                    cap = ncap;
+                }
+                cols[n] = p_ident(p);
+                if (p->has_err) return st;
+                desc[n] = 0;
+                if (p_eat_kw(p, "DESC")) desc[n] = 1;
+                else p_eat_kw(p, "ASC");
+                n++;
+                if (p->cur.kind == TK_COMMA) {
+                    parser_advance(p);
+                    continue;
+                }
+                break;
+            }
+            if (!p_expect(p, TK_RPAREN, "')'")) return st;
+            st->icols = cols;
+            st->idesc = desc;
+            st->nicols = n;
+            return st;
+        }
+        parser_error(p, "expected TABLE or INDEX after CREATE");
+        return mk_stmt(p, ST_SELECT);
+    }
+    if (p_kw(p, "DROP")) {
+        parser_advance(p);
+        if (p_eat_kw(p, "TABLE")) {
+            Statement *st = mk_stmt(p, ST_DROP_TABLE);
+            if (p_eat_kw(p, "IF")) {
+                if (!p_expect_kw(p, "EXISTS")) return st;
+                st->if_exists = 1;
+            }
+            st->name = p_ident(p);
+            return st;
+        }
+        if (p_eat_kw(p, "INDEX")) {
+            Statement *st = mk_stmt(p, ST_DROP_INDEX);
+            if (p_eat_kw(p, "IF")) {
+                if (!p_expect_kw(p, "EXISTS")) return st;
+                st->if_exists = 1;
+            }
+            st->name = p_ident(p);
+            return st;
+        }
+        parser_error(p, "expected TABLE or INDEX after DROP");
+        return mk_stmt(p, ST_SELECT);
+    }
+    if (p_kw(p, "BEGIN")) {
+        parser_advance(p);
+        p_eat_kw(p, "DEFERRED");
+        p_eat_kw(p, "IMMEDIATE");
+        p_eat_kw(p, "EXCLUSIVE");
+        p_eat_kw(p, "TRANSACTION");
+        return mk_stmt(p, ST_BEGIN);
+    }
+    if (p_kw(p, "COMMIT") || p_kw(p, "END")) {
+        parser_advance(p);
+        p_eat_kw(p, "TRANSACTION");
+        return mk_stmt(p, ST_COMMIT);
+    }
+    if (p_kw(p, "ROLLBACK")) {
+        parser_advance(p);
+        p_eat_kw(p, "TRANSACTION");
+        return mk_stmt(p, ST_ROLLBACK);
+    }
+    if (p_kw(p, "PRAGMA")) {
+        parser_advance(p);
+        Statement *st = mk_stmt(p, ST_PRAGMA);
+        st->pragma = p_ident(p);
+        if (p->has_err) return st;
+        if (p->cur.kind == TK_EQ) {
+            parser_advance(p);
+            if (p->cur.kind != TK_IDENT && p->cur.kind != TK_INT && p->cur.kind != TK_STRING) {
+                parser_error(p, "expected pragma value");
+                return st;
+            }
+            st->pragma_value = ast_arena_dup(p->arena, p->cur.start, (size_t)p->cur.len);
+            parser_advance(p);
+        } else if (p->cur.kind == TK_LPAREN) {
+            parser_advance(p);
+            if (p->cur.kind != TK_IDENT && p->cur.kind != TK_INT && p->cur.kind != TK_STRING) {
+                parser_error(p, "expected pragma value");
+                return st;
+            }
+            st->pragma_value = ast_arena_dup(p->arena, p->cur.start, (size_t)p->cur.len);
+            parser_advance(p);
+            if (!p_expect(p, TK_RPAREN, "')'")) return st;
+        }
+        return st;
+    }
+    parser_error(p, "syntax error");
+    return mk_stmt(p, ST_SELECT);
+}
+
+/* Parse one statement.  Returns 0 on success (*out is NULL when the input has
+ * no more statements), -1 on error.  *tail points at the text after the
+ * statement's terminator. */
+static int sql_parse_statement(AstArena *arena, const char *sql, Statement **out, const char **tail,
+                               char *errbuf, int errlen) {
+    *out = (Statement *)0;
+    Parser p;
+    memset(&p, 0, sizeof(p));
+    p.arena = arena;
+    p.lx.src = sql;
+    p.lx.len = (int)strlen(sql);
+    p.lx.pos = 0;
+    p.lx.line = 1;
+    p.lx.arena = arena;
+    parser_advance(&p);
+    while (p.cur.kind == TK_SEMI) parser_advance(&p);
+    if (p.cur.kind == TK_EOF && !p.has_err) {
+        *tail = sql + p.lx.len;
+        return 0;
+    }
+    Statement *st = parse_statement(&p);
+    if (p.has_err) {
+        if (errbuf != (char *)0) snprintf(errbuf, (size_t)errlen, "%s", p.errmsg);
+        return -1;
+    }
+    if (p.cur.kind == TK_SEMI) parser_advance(&p);
+    st->nparams = p.nparams;
+    *out = st;
+    *tail = sql + p.cur.pos;
+    return 0;
+}
+
+/* Return 1 when the text holds nothing but whitespace, comments and ';'. */
+static int sql_is_blank(const char *s) {
+    int i = 0;
+    int n = (int)strlen(s);
+    while (i < n) {
+        char c = s[i];
+        if (isspace((unsigned char)c)) {
+            i++;
+            continue;
+        }
+        if (c == ';') {
+            i++;
+            continue;
+        }
+        if (c == '-' && i + 1 < n && s[i + 1] == '-') {
+            while (i < n && s[i] != '\n') i++;
+            continue;
+        }
+        if (c == '/' && i + 1 < n && s[i + 1] == '*') {
+            i += 2;
+            int closed = 0;
+            while (i + 1 < n) {
+                if (s[i] == '*' && s[i + 1] == '/') {
+                    i += 2;
+                    closed = 1;
+                    break;
+                }
+                i++;
+            }
+            if (!closed) return 1;
+            continue;
+        }
+        return 0;
+    }
+    return 1;
+}
+
+#endif /* CSQLITE_SQL_HP */
