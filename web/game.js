@@ -353,37 +353,6 @@
       };
     }
 
-    /* slingshot games (last-drop): drag back from the drop and release */
-    if (e.cp_drag) {
-      var drag = { on: false, x0: 0, y0: 0 };
-      var toPull = function (ev) {
-        var dx = (drag.x0 - ev.clientX) / 240;
-        var dy = (drag.y0 - ev.clientY) / 240;
-        var m = Math.sqrt(dx * dx + dy * dy);
-        if (m > 1) { dx /= m; dy /= m; }
-        e.cp_drag(dx, dy, 1);
-      };
-      hnd.onPointerDown = function (ev) {
-        ev.preventDefault();
-        drag.on = true;
-        drag.x0 = ev.clientX;
-        drag.y0 = ev.clientY;
-        if (canvas.setPointerCapture) canvas.setPointerCapture(ev.pointerId);
-        e.cp_drag(0, 0, 1);
-      };
-      hnd.onPointerMove = function (ev) { if (drag.on) toPull(ev); };
-      hnd.onPointerUp = function (ev) {
-        if (!drag.on) return;
-        drag.on = false;
-        e.cp_drag(0, 0, 0);
-      };
-      canvas.style.touchAction = 'none';
-      canvas.addEventListener('pointerdown', hnd.onPointerDown);
-      canvas.addEventListener('pointermove', hnd.onPointerMove);
-      canvas.addEventListener('pointerup', hnd.onPointerUp);
-      canvas.addEventListener('pointercancel', hnd.onPointerUp);
-      hnd.canvas = canvas;
-    }
     var audioStream = typeof e.cp_audio_ptr === 'function' ? startAudioStream(e) : null;
     hnd.lastTic = audioStream && e.cp_tic ? e.cp_tic() : 0;
     if (!hnd.pointer) {

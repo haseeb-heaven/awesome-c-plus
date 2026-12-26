@@ -12,7 +12,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, '..', '..');
 const wasmDir = process.argv[2] || path.join(root, 'web', 'wasm');
 
-const GAMES = ['last-drop', 'formula', 'snake', 'maze-3d', 'retro-maze-3d', 'pacman', 'tic-tac-toe'];
+const GAMES = ['formula', 'snake', 'maze-3d', 'retro-maze-3d', 'pacman', 'tic-tac-toe'];
 const APPS = ['uq', 'cpython', 'cplusdb', 'mu', 'cpip'];
 
 const enc = new TextEncoder();
