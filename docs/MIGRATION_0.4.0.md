@@ -285,6 +285,8 @@ explicit cast at the narrowing site (batch D).
   fails as described in EC-9.
 - Compiler invocations inside `tests/*/test_*.py` were moved to the gcc-style
   command line so the formatter and demo harnesses run again.
+- Benchmark smoke (`scripts/bench-all.sh` on the 24 build-ok projects): **24 / 24 ok**
+  (154 s total, 0 failed).
 
 ## 5. What remains (per batch)
 
