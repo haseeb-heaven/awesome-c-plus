@@ -202,3 +202,11 @@ done
 # local probes
 c+ build /tmp/a3probe/dbounds.cp --release --sanitize=none -o /tmp/dbounds && /tmp/dbounds
 ```
+
+## Phase 2 fix status (CSH-110)
+
+- **A3-SAFE-01 / A3-DOC-03 — fixed.** Root `README.md` and `docs/BUILDING.md` no longer describe C+ as "memory-safe"; both carry the compiler's qualified wording and link the compiler's `LIMITATIONS.md`. A user-facing [docs/SAFETY_GUARANTEES.md](../SAFETY_GUARANTEES.md) summarises the guarantees and non-guarantees above.
+- **A3-SAFE-02 — documented, not changed.** No `build.sh` was edited (out of this workstream's file ownership). The current counts (75 projects: 51 `--no-werror`, 36 `--default`, 0 `--strict`, 70 `--sanitize=none`) are stated in `docs/SAFETY_GUARANTEES.md` and the generated `docs/PLATFORM_SUPPORT_MATRIX.md`; removing `--no-werror` / adding a `--strict` gate remains open.
+- **A3-SAFE-03 — documented.** The six Objective-C shims (3,479 lines) and the trusted C ABI boundary are stated in `docs/SAFETY_GUARANTEES.md` and the root README Safety section.
+- **A3-SAFE-04 — documented.** The two `dist/` binaries that still link `libclang_rt.ubsan_osx_dynamic.dylib` (`cmemcached`, `tic-tac-toe`) are listed in the README runtime-dependency table and the platform matrix; their build scripts remain unchanged.
+- **Compiler-version drift (A3-SAFE-05) — documented.** `docs/SAFETY_GUARANTEES.md` states the showcase is pinned to v0.3.3-alpha and has not migrated to v0.4.0-alpha.

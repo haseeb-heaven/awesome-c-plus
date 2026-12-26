@@ -53,6 +53,12 @@ Rules:
 
 ## `build.sh` contract (macOS / Linux)
 
+> The contract below is the target every new project should meet. Some older
+> scripts deviate (38 ignore `--debug`, 63 do not set the `CPLUS` default); the
+> generated [PLATFORM_SUPPORT_MATRIX.md](PLATFORM_SUPPORT_MATRIX.md) records
+> what each script currently does.
+
+
 Every project ships an executable `build.sh` that:
 
 1. Starts with `#!/usr/bin/env bash` and `set -euo pipefail`.

@@ -1,9 +1,10 @@
 # Contributing to the C+ Apps & Games Showcase
 
 Thanks for helping build real applications in C+! This repository is a
-showcase of 17 working projects built with the
+showcase of 75 working projects (68 apps and 7 games) built with the
 [C+ compiler](https://github.com/haseeb-heaven/c-plus). Everything here is
-MIT-licensed and contributions are welcome.
+MIT-licensed except `games/doom-cplus`, which is GPL-2.0 (see its `LICENSE`),
+and contributions are welcome.
 
 ## Ground rules
 
@@ -83,4 +84,5 @@ report them upstream at
 ## License
 
 By contributing you agree that your contributions are licensed under the
-repository's [MIT License](LICENSE).
+repository's [MIT License](LICENSE), except for changes inside
+`games/doom-cplus`, which stays under its GPL-2.0 licence.

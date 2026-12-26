@@ -5,40 +5,52 @@
 ![Projects: 75](https://img.shields.io/badge/projects-75-brightgreen.svg)
 
 ![Release: v1.0.0](https://img.shields.io/badge/release-v1.0.0-blue.svg)
-![Platform: macOS | Linux | Windows](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey.svg)
+![Platform: macOS arm64 release | Linux and Windows source](https://img.shields.io/badge/platform-macOS%20release%20%7C%20Linux%20%26%20Windows%20source-lightgrey.svg)
 
 Real-world CLI tools, desktop apps, AI utilities and games built in **C+** —
-the memory-safe, C-compatible language from
-[haseeb-heaven/c-plus](https://github.com/haseeb-heaven/c-plus).
+a C-compatible language with compiler- and runtime-assisted safety checks for
+supported patterns (experimental alpha; **not memory-safe in every situation**)
+from [haseeb-heaven/c-plus](https://github.com/haseeb-heaven/c-plus). See
+[Safety guarantees](#safety-guarantees) below.
 
-Every project here is a real, working implementation with a release build, an
-end-to-end test suite, measured benchmarks and screenshots. No stubs.
+Every project here is a real, working implementation, not a stub. 72 of 75
+projects ship a committed release build, an end-to-end test suite, a measured
+benchmark and screenshots; the three browser-only WASM games (`maze-3d`,
+`retro-maze-3d`, `snake`) ship the WASM build and README only, and `cedit` has
+no benchmark. See [Platform support](docs/PLATFORM_SUPPORT_MATRIX.md) for the
+generated per-project matrix.
 
 **⬇️ [Download v1.0.0](https://github.com/haseeb-heaven/awesome-c-plus/releases/tag/v1.0.0)**
-— prebuilt release binaries for every app and game (18 macOS arm64 binaries,
-12 Linux x86_64 binaries, each inside a `.tar.gz` that preserves the executable
-bit, plus `SHA256SUMS.txt`).
+— prebuilt release archives (`.tar.gz`, preserving the executable bit) plus
+`SHA256SUMS.txt`. The exact asset list is in [Download / Releases](#download--releases).
 
 **Jump to:** [Download](#download--releases) · [Projects & screenshots](#projects--screenshots) ·
 [Benchmarks](#benchmarks) · [Build, test, benchmark](#build-test-benchmark)
 
 ## Download / Releases
 
-**Prebuilt binaries are attached to [Release v1.0.0](https://github.com/haseeb-heaven/awesome-c-plus/releases/tag/v1.0.0)**
-— all 18 apps and games, compiled in **release** mode with C+ v0.3.3-alpha for
-**macOS arm64** (Apple Silicon). Each binary is standalone and needs no
-toolchain.
+**Prebuilt binaries are attached to [Release v1.0.0](https://github.com/haseeb-heaven/awesome-c-plus/releases/tag/v1.0.0)**,
+compiled in **release** mode with C+ v0.3.3-alpha. Release coverage is partial:
+the table below is generated from the release's actual asset list, so it lists
+what is attached today — not what the source tree supports. Build anything
+missing from source with `scripts/build-all.sh`; see
+[docs/PLATFORM_SUPPORT_MATRIX.md](docs/PLATFORM_SUPPORT_MATRIX.md) for how each
+project builds on macOS, Linux and Windows.
 
-Every binary ships inside a `.tar.gz` (for example `uq-macos-arm64.tar.gz`).
-GitHub release assets are plain downloads that always arrive as mode `0644`,
-so a raw binary fails with `permission denied` until it is made executable;
-a `.tar.gz` stores the Unix mode, so extracting it gives a ready-to-run file.
+Each binary ships inside a `.tar.gz` (for example `uq-macos-arm64.tar.gz`).
+GitHub release assets are plain downloads that always arrive as mode `0644`, so
+a raw binary fails with `permission denied` until it is made executable; a
+`.tar.gz` stores the Unix mode, so extracting it gives a ready-to-run file.
 
-| Attached to v1.0.0 | Assets |
+<!-- release-table:start -->
+| Attached to [v1.0.0](https://github.com/haseeb-heaven/awesome-c-plus/releases/tag/v1.0.0) | Assets |
 | --- | --- |
-| macOS arm64 binaries (18) | [cpython](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/cpython-macos-arm64.tar.gz) · [cplusdb](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/cplusdb-macos-arm64.tar.gz) · [rivet-actors](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/rivet-actors-macos-arm64.tar.gz) · [stillroom-backend](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/stillroom-backend-macos-arm64.tar.gz) · [catatui](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/catatui-macos-arm64.tar.gz) · [cpip](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/cpip-macos-arm64.tar.gz) · [uq](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/uq-macos-arm64.tar.gz) · [mu](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/mu-macos-arm64.tar.gz) · [macos-computer-use](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/macos-computer-use-macos-arm64.tar.gz) · [cplus-anything](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/cplus-anything-macos-arm64.tar.gz) · [smoo](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/smoo-macos-arm64.tar.gz) · [cbrowser](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/cbrowser-macos-arm64.tar.gz) · [macos-launcher](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/macos-launcher-macos-arm64.tar.gz) · [theos-reader](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/theos-reader-macos-arm64.tar.gz) · [sewing-pattern](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/sewing-pattern-macos-arm64.tar.gz) · [doom-cplus](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/doom-cplus-macos-arm64.tar.gz) · [last-drop](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/last-drop-macos-arm64.tar.gz) · [formula-cplus](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/formula-cplus-macos-arm64.tar.gz) |
-| Checksums | [SHA256SUMS.txt](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/SHA256SUMS.txt) — SHA-256 for every asset |
-| Linux x86_64 binaries (12) | [cpython](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/cpython-linux-x86_64.tar.gz) · [cplusdb](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/cplusdb-linux-x86_64.tar.gz) · [rivet-actors](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/rivet-actors-linux-x86_64.tar.gz) · [stillroom-backend](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/stillroom-backend-linux-x86_64.tar.gz) · [cpip](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/cpip-linux-x86_64.tar.gz) · [uq](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/uq-linux-x86_64.tar.gz) · [mu](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/mu-linux-x86_64.tar.gz) · [cplus-anything](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/cplus-anything-linux-x86_64.tar.gz) · [formula-cplus](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/formula-cplus-linux-x86_64.tar.gz) · [doom-cplus](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/doom-cplus-linux-x86_64.tar.gz) · [last-drop](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/last-drop-linux-x86_64.tar.gz) · [catatui](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/catatui-linux-x86_64.tar.gz) (the `catatui` asset is `batatui` renamed; its macOS arm64 binary is still attached as `batatui-macos-arm64`). Not yet on Linux: `macos-computer-use`, `macos-launcher`, `cbrowser`, `sewing-pattern`, `smoo`, `theos-reader` — the macOS-only ones; build their headless cores from source with `scripts/build-all.sh` |
+| macOS arm64 project binaries (17) | [catatui](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/catatui-macos-arm64.tar.gz) · [cpip](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/cpip-macos-arm64.tar.gz) · [cplus-anything](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/cplus-anything-macos-arm64.tar.gz) · [cplusdb](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/cplusdb-macos-arm64.tar.gz) · [formula-cplus](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/formula-cplus-macos-arm64.tar.gz) · [last-drop](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/last-drop-macos-arm64.tar.gz) · [macos-computer-use](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/macos-computer-use-macos-arm64.tar.gz) · [macos-launcher](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/macos-launcher-macos-arm64.tar.gz) · [mu](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/mu-macos-arm64.tar.gz) · [python-parser](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/python-parser-macos-arm64.tar.gz) · [red-browser](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/red-browser-macos-arm64.tar.gz) · [rivet-actors](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/rivet-actors-macos-arm64.tar.gz) · [sewing-pattern](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/sewing-pattern-macos-arm64.tar.gz) · [smoo](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/smoo-macos-arm64.tar.gz) · [stillroom-backend](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/stillroom-backend-macos-arm64.tar.gz) · [theos-reader](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/theos-reader-macos-arm64.tar.gz) · [uq](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/uq-macos-arm64.tar.gz) |
+| macOS arm64 demo binaries (16) | 16 language demos (`A_hello` … `P_std_library`) |
+| Linux x86_64 binaries (11) | [catatui](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/catatui-linux-x86_64.tar.gz) · [cpip](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/cpip-linux-x86_64.tar.gz) · [cplus-anything](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/cplus-anything-linux-x86_64.tar.gz) · [cplusdb](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/cplusdb-linux-x86_64.tar.gz) · [formula-cplus](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/formula-cplus-linux-x86_64.tar.gz) · [last-drop](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/last-drop-linux-x86_64.tar.gz) · [mu](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/mu-linux-x86_64.tar.gz) · [python-parser](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/python-parser-linux-x86_64.tar.gz) · [rivet-actors](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/rivet-actors-linux-x86_64.tar.gz) · [stillroom-backend](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/stillroom-backend-linux-x86_64.tar.gz) · [uq](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/uq-linux-x86_64.tar.gz) |
+| Checksums | [SHA256SUMS-linux-x86_64.txt](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/SHA256SUMS-linux-x86_64.txt) · [SHA256SUMS-macos-arm64.txt](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/SHA256SUMS-macos-arm64.txt) · [SHA256SUMS.txt](https://github.com/haseeb-heaven/awesome-c-plus/releases/download/v1.0.0/SHA256SUMS.txt) — SHA-256 for every asset |
+| Other files | A_hello-macos-arm64 · B_bounds-macos-arm64 · C_resource-macos-arm64 · D_class-macos-arm64 · E_networking-macos-arm64 · F_concurrency-macos-arm64 · G_borrow-macos-arm64 · H_allocation_borrow-macos-arm64 · I_raii_safe-macos-arm64 · J_modern_io-macos-arm64 · K_state_class-macos-arm64 · L_class_lifecycle-macos-arm64 · M_default_args-macos-arm64 · N_range_for-macos-arm64 · O_extensions-macos-arm64 · P_std_library-macos-arm64 · catatui-linux-x86_64 · catatui-macos-arm64 · cpip-linux-x86_64 · cpip-macos-arm64 · cplus-anything-linux-x86_64 · cplus-anything-macos-arm64 · cplusdb-linux-x86_64 · cplusdb-macos-arm64 · formula-cplus-linux-x86_64 · formula-cplus-macos-arm64 · last-drop-linux-x86_64 · last-drop-macos-arm64 · macos-computer-use-macos-arm64 · macos-launcher-macos-arm64 · mu-linux-x86_64 · mu-macos-arm64 · python-parser-linux-x86_64 · python-parser-macos-arm64 · red-browser-macos-arm64 · rivet-actors-linux-x86_64 · rivet-actors-macos-arm64 · sewing-pattern-macos-arm64 · smoo-macos-arm64 · stillroom-backend-linux-x86_64 · stillroom-backend-macos-arm64 · theos-reader-macos-arm64 · uq-linux-x86_64 · uq-macos-arm64 |
+<!-- release-table:end -->
 
 ### How to run a release binary
 
@@ -67,25 +79,54 @@ xattr -d com.apple.quarantine uq-macos-arm64 2>/dev/null || true
 ./uq-macos-arm64 --help
 ```
 
-The CLI tools and demos are self-contained and link only the system library
-(`/usr/lib/libSystem.B.dylib`). The windowed desktop apps (`cwriter`, `cedit`, `smoo`, `cbrowser`,
-`macos-launcher`, `theos-reader`, `sewing-pattern`, `tic-tac-toe`, `caudacity`, `cblender`) and games
-(`last-drop`, `formula-cplus`, `snake`, `maze-3d`, `retro-maze-3d`, `pacman`,
-`doom-cplus`) use the system SDL3 shared library, so install it once with
-Homebrew before running them:
+Most CLI tools and demos link only the system library
+(`/usr/lib/libSystem.B.dylib`). 24 of the 72 committed macOS binaries link a
+Homebrew library — install those before running the affected project:
 
-```sh
-brew install sdl3
-```
+| Library | Projects (committed `dist/` binaries) | Install |
+| --- | --- | --- |
+| `libSDL3.0.dylib` | 20 windowed apps and games: `caudacity`, `cblender`, `cdbstudio`, `cedit`, `cgimp`, `cinkscape`, `cobs`, `cpostman`, `cstudio`, `cwriter`, `fleam-ide`, `macos-launcher`, `sewing-pattern`, `smoo`, `theos-reader`, `tic-tac-toe`, `doom-cplus`, `formula-cplus`, `last-drop`, `pacman` | `brew install sdl3` |
+| `openssl@4` (`libssl`, `libcrypto`) | `ccurl`, `cnginx`, `cssh` | `brew install openssl@4` |
+| `libcurl` | `cpostman` | `brew install curl` |
+| `libclang_rt.ubsan_osx_dynamic.dylib` | `cmemcached`, `tic-tac-toe` (their build scripts omit `--sanitize=none`) | `brew install llvm` |
 
-Release binaries are built with `--release --sanitize=none`: the C+ compiler's
-own runtime safety checks stay enabled, while the dynamic UBSan dylib
-(`libclang_rt.ubsan_osx_dynamic.dylib`) is dropped so they run on machines
-without Homebrew LLVM. `macos-computer-use` links only macOS system frameworks.
-Every binary in `<group>/<project>/dist/` is the same build that ships in the
-release. The GUI apps and games open a native macOS window; the other projects
-are CLI tools — `--help` lists their commands, and the windowed binaries also
-accept `--selftest` to run headless.
+The exact per-project list is generated in
+[docs/PLATFORM_SUPPORT_MATRIX.md](docs/PLATFORM_SUPPORT_MATRIX.md). Because the
+dylib paths are absolute `/opt/homebrew/...` paths, binaries that link them are
+not portable to other machines without the same Homebrew prefix.
+
+Release binaries are built with `--release --sanitize=none`: the compiler's
+own runtime checks stay enabled, while the dynamic UBSan dylib is dropped so
+they run without Homebrew LLVM. The committed `dist/` binaries and the GitHub
+release assets are built separately (the release is regenerated from a tag/CI
+run), so do not assume they are byte-identical. The GUI apps and games open a
+native macOS window; the other projects are CLI tools — `--help` lists their
+commands, and the windowed binaries also accept `--selftest` to run headless.
+
+## Safety guarantees
+
+C+ v0.3.3-alpha is an **experimental alpha and not memory-safe in every
+situation** — the compiler's own [LIMITATIONS.md](https://github.com/haseeb-heaven/c-plus/blob/main/docs/LIMITATIONS.md)
+says so. It provides compiler- and runtime-assisted checks for supported
+patterns: nullability diagnostics, RAII/`drop()` cleanup, known-extent bounds
+checks, managed allocations and out-parameter escape analysis. It has no borrow
+checker or lifetimes, raw pointers carry no metadata, and C interop is trusted
+by default.
+
+In this showcase:
+
+- 51 of 75 `build.sh` scripts pass `--no-werror` (unverified-operation
+  diagnostics are warnings there), 36 pass `--default`, and **none** uses
+  `--strict`.
+- Six macOS applications include Objective-C shims (3,479 lines) compiled by
+  Clang outside the C+ analyser.
+- The browser WASM builds use a lowering-only pipeline that skips C+ static
+  analysis.
+
+Read [docs/SAFETY_GUARANTEES.md](docs/SAFETY_GUARANTEES.md) for the full list of
+what is and is not checked, and
+[docs/audit/SAFETY_GUARANTEES.md](docs/audit/SAFETY_GUARANTEES.md) for the
+probes behind it.
 
 ## Why C+
 
@@ -93,10 +134,12 @@ accept `--selftest` to run headless.
   unmodified; `sizeof`, struct layouts, unions, raw pointers and the C ABI are
   strictly preserved, so any C library (raylib, libc, OS frameworks) is a direct
   call away.
-- **Memory safety without a rewrite.** C+ adds deterministic RAII/`drop()`
-  cleanup, nullability annotations and a static safety analyser on top of C, and
-  still compiles through the host Clang/LLVM backend to native binaries.
-- **Built for real apps, not just demos.** These 73 projects exercise the
+- **Compile- and run-time checks for supported patterns.** C+ adds
+  deterministic RAII/`drop()` cleanup, nullability annotations, array bounds
+  checks and a static analyser on top of C, and still compiles through the host
+  Clang/LLVM backend to native binaries. It is a pragmatic step up from C, not
+  a borrow-checked language — see [Safety guarantees](#safety-guarantees).
+- **Built for real apps, not just demos.** These 75 projects exercise the
   language across parsers, databases, servers, TUIs, native macOS apps, games
   and WebAssembly — with numbers to prove they hold up.
 - **Optional zero-heap stdlib.** When you want C++-style containers
@@ -105,10 +148,12 @@ accept `--selftest` to run headless.
 
 ## Projects & screenshots
 
-75 projects — 68 under `apps/` and 7 under `games/` — all ✅ shipped, each with a
-release build, tests and screenshots. Every card links to the project README and
-shows its screenshot beside the one-line description and headline benchmark verdict
-(full numbers in [Benchmarks](#benchmarks)).
+75 projects — 68 under `apps/` and 7 under `games/`. Every card links to the
+project README and shows its screenshot beside the one-line description and
+headline benchmark verdict (full numbers in [Benchmarks](#benchmarks)). 72 of
+them ship a committed macOS release build, tests and screenshots; the three
+browser-only WASM games (`maze-3d`, `retro-maze-3d`, `snake`) ship the WASM
+build and README only, and `cedit` has no benchmark table.
 
 ### Languages, parsers & compilers
 
@@ -382,6 +427,14 @@ build-script contract are in [docs/CONVENTIONS.md](docs/CONVENTIONS.md).
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the branch model (`feature/<slug>`
 → `develop`), the project checklist, and the conventions every PR is held to.
 
+## Security
+
+Report vulnerabilities privately through GitHub's **Security → Report a
+vulnerability** flow — see [SECURITY.md](SECURITY.md) for scope and response
+times. The current supply-chain posture and open items are in
+[docs/audit/SECURITY_AUDIT.md](docs/audit/SECURITY_AUDIT.md).
+
 ## License
 
-[MIT](LICENSE) © Haseeb Mir
+[MIT](LICENSE) © Haseeb Mir, except `games/doom-cplus`, which is GPL-2.0 (see
+its [LICENSE](games/doom-cplus/LICENSE)).

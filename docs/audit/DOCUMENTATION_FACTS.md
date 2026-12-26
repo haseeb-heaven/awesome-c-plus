@@ -194,3 +194,21 @@ The following are **not** findings (checked and true), recorded so the audit is 
 1. Fix `A3-DOC-01`, `A3-DOC-02`, `A3-DOC-03` (high-severity false claims that a reader would act on).
 2. Regenerate counts/tables/links (`A3-DOC-04`–`A3-DOC-08`, `A3-DOC-09`).
 3. Update stale docs (`A3-DOC-10`–`A3-DOC-13`) and add a doc-link/count lint to CI.
+
+## Phase 2 fix status (CSH-110)
+
+| Finding | Status | Change |
+| --- | --- | --- |
+| A3-DOC-01 (dead release links, wrong counts) | fixed | README release table rebuilt from the live v1.0.0 asset list; 0 dead links; no `batatui` claim; scope stated honestly |
+| A3-DOC-02 ("every project has…") | fixed | README names the 3 WASM-only games (`maze-3d`, `retro-maze-3d`, `snake`) and `cedit` as the exceptions |
+| A3-DOC-03 ("memory-safe") | fixed | qualified wording in README/BUILDING + new `docs/SAFETY_GUARANTEES.md` |
+| A3-DOC-04 (73 vs 74) | fixed | 75 projects (68 apps + 7 games) consistently |
+| A3-DOC-05 (dist = release) | fixed | claim removed from README/BUILDING; docs say the two builds are separate |
+| A3-DOC-06 (runtime deps) | fixed | per-library dependency table in README, per-project in platform matrix |
+| A3-DOC-07 (Windows/Linux notes) | fixed | `docs/BUILDING.md` notes match the build scripts |
+| A3-DOC-08 (broken images) | deferred | `apps/cduck/README.md` and `apps/cgimp/README.md` are outside this workstream's file ownership — owner ticket needed |
+| A3-DOC-09 (overview test counts) | fixed | `docs/overviews/compilers-infra.md` (47/23/34/38) and `docs/overviews/ai-agents.md` (28/20/23) |
+| A3-DOC-10 (CONTRIBUTING) | fixed | 75 projects; MIT except `games/doom-cplus` (GPL-2.0) |
+| A3-DOC-11 (stale ROADMAP) | fixed | dated historical banner added |
+| A3-DOC-12 (build-script contract) | documented | `docs/BUILDING.md` and `docs/CONVENTIONS.md` state actual behaviour/deviations |
+| A3-DOC-13 (CI semantics) | documented | `docs/BUILDING.md` CI section states blocking vs `continue-on-error` steps (workflow itself untouched) |

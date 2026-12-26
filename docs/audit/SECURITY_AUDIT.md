@@ -162,3 +162,12 @@ done
 rg -l --hidden -g '!.git' 'BEGIN (RSA|OPENSSH|EC|DSA) PRIVATE KEY|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|sk-[A-Za-z0-9]{20,}' .
 # only apps/cssh/src/cssh_keys.hp and apps/cssh/src/cssh_selftest.hp (literal PEM headers)
 ```
+
+## Phase 2 fix status (CSH-110)
+
+- **A3-SEC-01 — fixed (policy).** New root [SECURITY.md](../../SECURITY.md) with a private GitHub advisory disclosure channel, scope, response targets, safe-harbour and references to this audit and to `docs/SAFETY_GUARANTEES.md`.
+- **A3-SEC-02 (SBOM) — open.** Not in this documentation workstream.
+- **A3-SEC-03 (unsigned release / stale assets / dist≠release) — documented / open.** README and `docs/BUILDING.md` now state that release binaries are not signed, that `dist/` and release assets are built separately, and that the README release table is derived from the live asset list. Signing and release regeneration remain a release workstream task.
+- **A3-SEC-04 (licence inventory) — partially fixed.** CONTRIBUTING and the README licence section state MIT except `games/doom-cplus` (GPL-2.0); a consolidated THIRD_PARTY_NOTICES file is still open.
+- **A3-SEC-05 (`bootstrap-toolchain.sh` checksum) — open.** Scripts are outside this workstream.
+- **A3-SEC-06 / A3-SEC-07 (workflow pinning, `continue-on-error`, no fuzzing/SAST) — documented / open.** `docs/BUILDING.md` CI section describes the actual failure semantics; the workflow itself is untouched.
