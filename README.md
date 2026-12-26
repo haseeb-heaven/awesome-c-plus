@@ -106,7 +106,7 @@ accept `--selftest` to run headless.
 
 ## Projects
 
-73 projects — 66 under `apps/` and 7 under `games/` — all ✅ shipped, each with a
+74 projects — 67 under `apps/` and 7 under `games/` — all ✅ shipped, each with a
 release build, tests and screenshots (the four newest games ship tests through the
 WASM smoke suite in `tests/wasm/`).
 
@@ -138,6 +138,7 @@ WASM smoke suite in `tests/wasm/`).
 | apps | **[cnginx](apps/cnginx/README.md)** | HTTP/1.1 server and reverse proxy (static, gzip, ranges, TLS, upstream pools) | Requests/sec vs Python `http.server` (nginx not installed on the bench host) | ✅ shipped |
 | apps | **[ckafka](apps/ckafka/README.md)** | Single-binary event-streaming system (Kafka subset): partitioned topics, append-only log segments with offset indexes, consumer groups with offset commits, retention, framed binary TCP protocol, CLI producer/consumer/admin | Produce and consume throughput, single-record latency | ✅ shipped |
 | apps | **[catatui](apps/catatui/README.md)** | Terminal UI toolkit with a double-buffered cell grid | Full-screen frame render rate (200×60 cell grid) | ✅ shipped |
+| apps | **[cgdb](apps/cgdb/README.md)** | Terminal debugger frontend for LLDB: source view, breakpoints, stepping, locals/stack/registers/memory panes | Per-command round-trip and stepping rate vs LLDB batch | ✅ shipped |
 | apps | **[cpip](apps/cpip/README.md)** | Fast pip-like installer using a local wheel cache | Cached-package install time vs `pip` | ✅ shipped |
 | apps | **[uq](apps/uq/README.md)** | Zero-dependency YAML / JSON / XML / TOML converter | Conversion throughput and startup time | ✅ shipped |
 | apps | **[cgrep](apps/cgrep/README.md)** | rg-compatible recursive search in Modern C+ (port of Blood bgrep) | Digest-checked throughput vs Blood bgrep 0.1.9 | ✅ shipped |
@@ -238,6 +239,7 @@ One horizontal reel per group — each cell links to the project README. The row
 <tr>
 <td align="center" valign="top"><a href="apps/cpython/README.md"><img src="docs/screenshots/cpython/ast-output.png" width="420" alt="cpython printing a JSON AST and a line:col error for a Python sample"></a><br><b>cpython</b><br><sub>zero-copy Python 3 parser and AST</sub></td>
 <td align="center" valign="top"><a href="apps/cpython/README.md"><img src="docs/screenshots/cpython/tokens-and-bench.png" width="420" alt="token stream, --bench timings and the CPython ast comparison"></a><br><b>cpython</b><br><sub>token stream, --bench timings and the CPython ast comparison</sub></td>
+<td align="center" valign="top"><a href="apps/cgdb/README.md"><img src="docs/screenshots/cgdb/tui-local.png" width="420" alt="cgdb debugging a C fixture: source window with breakpoint marker, locals pane and prompt"></a><br><b>cgdb</b><br><sub>terminal debugger frontend for LLDB</sub></td>
 <td align="center" valign="top"><a href="apps/cplusdb/README.md"><img src="docs/screenshots/cplusdb/session.png" width="420" alt="cplusdb terminal session: init, commit, branch and a three-way merge conflict"></a><br><b>cplusdb</b><br><sub>single-file Git-style database</sub></td>
 <td align="center" valign="top"><a href="apps/cplusdb/README.md"><img src="docs/screenshots/cplusdb/log-diff-bench.png" width="420" alt="log, diff, verify, compact and benchmark"></a><br><b>cplusdb</b><br><sub>log, diff, verify, compact and benchmark</sub></td>
 <td align="center" valign="top"><a href="apps/csqlite/README.md"><img src="docs/screenshots/csqlite/session.png" width="420" alt="csqlite terminal session: fixture load, indexed join query, EXPLAIN QUERY PLAN, rollback and schema"></a><br><b>csqlite</b><br><sub>single-file relational SQL database</sub></td>
@@ -463,6 +465,7 @@ baseline details.
 | **cnginx** | **2,293 req/s** on 1 keep-alive connection, **4,500** on 8, **7,514** on 64, **343.8 MB/s** streaming 100 KiB files; spawn → first 200 **68 ms**; idle RSS 23.2 MB; 188 KB binary | Python `ThreadingHTTPServer` 489 / 1,970 / 4,244 req/s, 257.5 MB/s (1.3x–4.7x); nginx was not installed on the bench host | [results](benchmarks/cnginx/results.md) |
 | **ckafka** | 100k × 256 B: **45,086 msg/s** batched produce (11.0 MiB/s), **83,827 msg/s** consume (20.5 MiB/s), 25,508 msg/s through a consumer group; single-record latency p50 **40 µs** produce / **83 µs** fetch; log 57.7 MB + index 3.2 MB | Raw local file append 1,611,661 msg/s (produce is **2.8 %** — 36× slower); Apache Kafka not installed locally, so no Kafka baseline is claimed | [results](benchmarks/ckafka/results.md) |
 | **catatui** | **1,263.8 fps** diff writer at 200×60 (621 B/frame); **6,137.2 fps** at 80×24 | Naive full redraw 982.2 fps at 200×60 (1.29x slower, 34x more bytes/frame) | [results](benchmarks/catatui/results.md) |
+| **cgdb** | Start-up to breakpoint **446 ms**; stepping **282 steps/s**; locals **0.13 ms/op**, memory **1.35 ms/op**, registers **3.42 ms/op**; frontend `list` **191,342 ops/s** | LLDB `-b -s` batch script: start-up 434 ms (parity), stepping 263 steps/s, locals 0.02 ms/op (**6.5x slower**), registers 0.01 ms/op (**342x slower** — 17 KB JSON dump per call) | [results](benchmarks/cgdb/results.md) |
 | **cpip** | 2,000 tiny files: **322.5 ms** fresh (**1.18x**) / 260.9 ms cached (1.05x) vs Python | 3.74 MB wheel: 171.0 ms vs 92.5 ms Python (**0.54x**, slower — own inflater + SHA-256) | [results](benchmarks/cpip/results.md) |
 | **uq** | 13 MB JSON→JSON convert **727.7 ms**; field lookup 368.5 ms | `python3 json` 970.8 ms (**1.33x faster**); lookup 311.5 ms (0.85x) | [results](benchmarks/uq/results.md) |
 | **cgrep** | Literal search of the 10 MiB tree **23.62 ms**, 4,576 KiB peak RSS | Blood bgrep 0.1.9 15.10 ms (**1.56x slower**); same SHA-256 digest; 137,960 B vs 4,004,480 B | [results](benchmarks/cgrep/results.md) · [combined](benchmarks/cli-ports/results.md) |
