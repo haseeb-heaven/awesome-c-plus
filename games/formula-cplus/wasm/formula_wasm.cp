@@ -55,7 +55,9 @@ static Pad wasm_pad(unsigned held, unsigned pressed) {
     if (pressed & CPK_C) p.view = 1;
     if (pressed & CPK_R) p.reset = 1;
     if (pressed & CPK_P) p.pit = 1;
-    if (pressed & CPK_F) p.assist = 1;
+    if (pressed & CPK_F) p.kind = 1;
+    if (pressed & CPK_Q) p.level = 1;
+    if (pressed & CPK_E) p.aid = 1;
     float steer = 0.0f;
     if (held & (CPK_D | CPK_RIGHT)) steer += 1.0f;
     if (held & (CPK_A | CPK_LEFT)) steer -= 1.0f;
@@ -98,11 +100,8 @@ __attribute__((export_name("cp_frame"))) void cp_wasm_frame(float dt, unsigned h
     if (dt > 0.05f) dt = 0.05f;
     Pad p = wasm_pad(held, pressed);
     /* Same loop order as the SDL3 window in src/main.cp. */
-    if (g_game.mode == FB_M_GARAGE && p.ok) {
-        game_start_session(&g_game, &g_world);
-    } else {
-        game_update(&g_game, p, dt, &g_world);
-    }
+    game_update(&g_game, p, dt, &g_world);
+    if (g_game.start_req) { g_game.start_req = 0; game_start_session(&g_game, &g_world); }
     if (g_game.mode == FB_M_GARAGE && g_game.built != g_game.circuit) game_load_circuit(&g_game, &g_world, g_game.circuit);
     if ((g_game.mode == FB_M_RACE || g_game.mode == FB_M_GRID) && g_game.built != g_game.circuit) game_load_circuit(&g_game, &g_world, g_game.circuit);
     game_render(&g_game, &g_world, &g_scratch, g_px, dt);

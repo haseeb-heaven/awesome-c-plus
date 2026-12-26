@@ -1,0 +1,314 @@
+/* ccplus lexer: C11 preprocessing tokens with precise file/line/column
+ * attribution.  Handles line splicing, comments, pp-numbers, string and
+ * character literals, and the full C11 punctuator set (longest match).
+ */
+#ifndef CCPLUS_LEX_HP
+#define CCPLUS_LEX_HP
+
+#include "cc_util.hp"
+
+static int cc_is_ident_start(int c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$';
+}
+
+static int cc_is_ident_char(int c) {
+    return cc_is_ident_start(c) || (c >= '0' && c <= '9');
+}
+
+static int cc_is_digit(int c) {
+    return c >= '0' && c <= '9';
+}
+
+static int cc_is_xdigit(int c) {
+    return cc_is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+
+/* Internal character reader that transparently splices backslash-newline. */
+typedef struct LexCur {
+    const char *src;
+    int len;
+    int pos;
+    int line;
+    int col;
+} LexCur;
+
+static int lex_peek(LexCur *c, int ahead) {
+    int p;
+    p = c->pos;
+    while (ahead > 0 && p < c->len) {
+        if (c->src[p] == '\\' && p + 1 < c->len && c->src[p + 1] == '\n') {
+            p += 2;
+            continue;
+        }
+        if (c->src[p] == '\\' && p + 2 < c->len && c->src[p + 1] == '\r' && c->src[p + 2] == '\n') {
+            p += 3;
+            continue;
+        }
+        p++;
+        ahead--;
+    }
+    while (p < c->len) {
+        if (c->src[p] == '\\' && p + 1 < c->len && c->src[p + 1] == '\n') {
+            p += 2;
+            continue;
+        }
+        if (c->src[p] == '\\' && p + 2 < c->len && c->src[p + 1] == '\r' && c->src[p + 2] == '\n') {
+            p += 3;
+            continue;
+        }
+        break;
+    }
+    if (p >= c->len)
+        return -1;
+    return (unsigned char)c->src[p];
+}
+
+/* Advance one logical character, updating line/col across spliced newlines. */
+static int lex_next(LexCur *c) {
+    int ch;
+    for (;;) {
+        if (c->pos >= c->len)
+            return -1;
+        ch = (unsigned char)c->src[c->pos];
+        if (ch == '\\' && c->pos + 1 < c->len && c->src[c->pos + 1] == '\n') {
+            c->pos += 2;
+            c->line++;
+            c->col = 0;
+            continue;
+        }
+        if (ch == '\\' && c->pos + 2 < c->len && c->src[c->pos + 1] == '\r' && c->src[c->pos + 2] == '\n') {
+            c->pos += 3;
+            c->line++;
+            c->col = 0;
+            continue;
+        }
+        c->pos++;
+        if (ch == '\n') {
+            c->line++;
+            c->col = 0;
+        } else {
+            c->col++;
+        }
+        return ch;
+    }
+}
+
+/* Punctuator table, longest first. */
+static const char *g_punct3[] = {"...", "<<=", ">>=", (const char *)0};
+static const char *g_punct2[] = {"->", "++", "--", "<<", ">>", "<=", ">=", "==", "!=", "&&", "||",
+                                 "*=", "/=", "%=", "+=", "-=", "&=", "^=", "|=", "##", (const char *)0};
+
+static int punc_match(const char *src, int pos, int len, const char *s) {
+    int n, i;
+    n = (int)strlen(s);
+    if (pos + n > len)
+        return 0;
+    for (i = 0; i < n; i++) {
+        if (src[pos + i] != s[i])
+            return 0;
+    }
+    return 1;
+}
+
+/* Lex one source buffer into preprocessing tokens.  Newlines are emitted as
+ * TK_NEWLINE so the preprocessor can recognise directives; `out` must be
+ * initialised by the caller. */
+static void lex_source(const char *path, const char *src, int len, TokVec *out) {
+    const char *file;
+    LexCur c;
+    StrBuf sb;
+    int ch, bol, kind, start_line, start_col;
+
+    file = cc_strdup(path);
+    c.src = src;
+    c.len = len;
+    c.pos = 0;
+    c.line = 1;
+    c.col = 0;
+    bol = 1;
+    sb.init();
+
+    while (c.pos < c.len) {
+        ch = lex_peek(&c, 0);
+        if (ch < 0)
+            break;
+        if (ch == ' ' || ch == '\t' || ch == '\v' || ch == '\f' || ch == '\r') {
+            lex_next(&c);
+            continue;
+        }
+        if (ch == '\n') {
+            start_line = c.line;
+            start_col = c.col + 1;
+            lex_next(&c);
+            tokvec_push(out, tok_make(TK_NEWLINE, "\n", file, start_line, start_col, bol));
+            bol = 1;
+            continue;
+        }
+        if (ch == '/' && lex_peek(&c, 1) == '/') {
+            while (c.pos < c.len && lex_peek(&c, 0) != '\n') {
+                if (lex_peek(&c, 0) < 0)
+                    break;
+                lex_next(&c);
+            }
+            continue;
+        }
+        if (ch == '/' && lex_peek(&c, 1) == '*') {
+            start_line = c.line;
+            start_col = c.col + 1;
+            lex_next(&c);
+            lex_next(&c);
+            kind = 0;
+            while (c.pos < c.len) {
+                int k;
+                k = lex_peek(&c, 0);
+                if (k == '*' && lex_peek(&c, 1) == '/') {
+                    lex_next(&c);
+                    lex_next(&c);
+                    kind = 1;
+                    break;
+                }
+                lex_next(&c);
+            }
+            if (!kind)
+                diag_error(file, start_line, start_col, "unterminated block comment");
+            continue;
+        }
+
+        start_line = c.line;
+        start_col = c.col + 1;
+        sb.clear();
+
+        if (cc_is_ident_start(ch)) {
+            while (c.pos < c.len) {
+                int k;
+                k = lex_peek(&c, 0);
+                if (!cc_is_ident_char(k))
+                    break;
+                sb.push((char)k);
+                lex_next(&c);
+            }
+            tokvec_push(out, tok_make(TK_IDENT, sb.cstr(), file, start_line, start_col, bol));
+            bol = 0;
+            continue;
+        }
+
+        if (cc_is_digit(ch) || (ch == '.' && cc_is_digit(lex_peek(&c, 1)))) {
+            int prev;
+            prev = 0;
+            while (c.pos < c.len) {
+                int k;
+                k = lex_peek(&c, 0);
+                if (cc_is_ident_char(k) || k == '.') {
+                    sb.push((char)k);
+                    prev = k;
+                    lex_next(&c);
+                    continue;
+                }
+                if ((k == '+' || k == '-') && (prev == 'e' || prev == 'E' || prev == 'p' || prev == 'P')) {
+                    sb.push((char)k);
+                    prev = k;
+                    lex_next(&c);
+                    continue;
+                }
+                break;
+            }
+            tokvec_push(out, tok_make(TK_NUM, sb.cstr(), file, start_line, start_col, bol));
+            bol = 0;
+            continue;
+        }
+
+        if (ch == '"' || ch == '\'') {
+            int quote;
+            int closed;
+            quote = ch;
+            sb.push((char)ch);
+            lex_next(&c);
+            closed = 0;
+            while (c.pos < c.len) {
+                int k;
+                k = lex_peek(&c, 0);
+                if (k == '\n')
+                    break;
+                if (k == '\\') {
+                    int esc;
+                    esc = lex_peek(&c, 1);
+                    if (esc == '\n') {
+                        lex_next(&c);
+                        lex_next(&c);
+                        continue;
+                    }
+                    if (esc < 0)
+                        break;
+                    sb.push('\\');
+                    sb.push((char)esc);
+                    lex_next(&c);
+                    lex_next(&c);
+                    continue;
+                }
+                sb.push((char)k);
+                lex_next(&c);
+                if (k == quote) {
+                    closed = 1;
+                    break;
+                }
+            }
+            if (!closed) {
+                if (quote == '"')
+                    diag_error(file, start_line, start_col, "unterminated string literal");
+                else
+                    diag_error(file, start_line, start_col, "unterminated character constant");
+            }
+            tokvec_push(out, tok_make(quote == '"' ? TK_STR : TK_CHAR, sb.cstr(), file, start_line, start_col, bol));
+            bol = 0;
+            continue;
+        }
+
+        /* Punctuators, longest match first. */
+        kind = 0;
+        if (c.pos + 3 <= c.len) {
+            int i;
+            for (i = 0; g_punct3[i] != (const char *)0; i++) {
+                if (punc_match(c.src, c.pos, c.len, g_punct3[i])) {
+                    sb.append(g_punct3[i]);
+                    lex_next(&c);
+                    lex_next(&c);
+                    lex_next(&c);
+                    kind = TK_PUNCT;
+                    break;
+                }
+            }
+        }
+        if (kind == 0 && c.pos + 2 <= c.len) {
+            int i;
+            for (i = 0; g_punct2[i] != (const char *)0; i++) {
+                if (punc_match(c.src, c.pos, c.len, g_punct2[i])) {
+                    sb.append(g_punct2[i]);
+                    lex_next(&c);
+                    lex_next(&c);
+                    kind = TK_PUNCT;
+                    break;
+                }
+            }
+        }
+        if (kind == 0) {
+            if (strchr("[](){}.&*+-~!/%<>^|?:;=,#", ch) != (char *)0) {
+                sb.push((char)ch);
+                lex_next(&c);
+                kind = TK_PUNCT;
+            }
+        }
+        if (kind == 0) {
+            sb.push((char)ch);
+            lex_next(&c);
+            diag_error(file, start_line, start_col, cc_fmt("stray '%c' in program", ch));
+            kind = TK_OTHER;
+        }
+        tokvec_push(out, tok_make(kind, sb.cstr(), file, start_line, start_col, bol));
+        bol = 0;
+    }
+
+    sb.free_all();
+    tokvec_push(out, tok_make(TK_EOF, "", file, c.line, c.col + 1, 1));
+}
+
+#endif

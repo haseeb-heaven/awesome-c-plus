@@ -1,0 +1,196 @@
+/* cssh - known_hosts parsing, host matching and TOFU bookkeeping. */
+#ifndef CSSH_KNOWN_HP
+#define CSSH_KNOWN_HP
+
+#include "cssh_keys.hp"
+
+#define KH_STATUS_MATCH 0
+#define KH_STATUS_NEW 1
+#define KH_STATUS_CHANGED 2
+#define KH_STATUS_ERROR 3
+
+/* "host" for port 22, "[host]:port" otherwise (the format known_hosts uses). */
+static void kh_host_key(const char *host, int port, char *out, size_t cap) {
+    if (port == 22)
+        cssh_strlcpy(out, host, cap);
+    else
+        snprintf(out, cap, "[%s]:%d", host, port);
+}
+
+/* Matches one comma-separated known_hosts host field against the lookup key. */
+static int kh_pattern_matches(const char *field, size_t fieldlen, const char *hostkey) {
+    size_t start = 0;
+    for (size_t i = 0; i <= fieldlen; i++) {
+        if (i == fieldlen || field[i] == ',') {
+            size_t n = i - start;
+            if (n > 0) {
+                const char *pat = field + start;
+                int negate = 0;
+                if (pat[0] == '!') {
+                    negate = 1;
+                    pat++;
+                    n--;
+                }
+                int matched = 0;
+                if (n > 6 && memcmp(pat, "|1|", 3) == 0) {
+                    const char *rest = pat + 3;
+                    size_t restlen = n - 3;
+                    size_t bar = 0;
+                    while (bar < restlen && rest[bar] != '|')
+                        bar++;
+                    if (bar < restlen) {
+                        struct Buf salt;
+                        struct Buf want;
+                        buf_init(&salt);
+                        buf_init(&want);
+                        if (cssh_b64_decode(rest, bar, &salt) == 0 &&
+                            cssh_b64_decode(rest + bar + 1, restlen - bar - 1, &want) == 0 &&
+                            salt.len <= 64) {
+                            unsigned char mac[20];
+                            if (cs_hmac_sha1(salt.data, salt.len, hostkey, strlen(hostkey), mac) && want.len == 20 &&
+                                cs_ct_equal(mac, want.data, 20))
+                                matched = 1;
+                        }
+                        buf_free(&salt);
+                        buf_free(&want);
+                    }
+                } else {
+                    char *p = cssh_strndup(pat, n);
+                    char *h = cssh_strdup(hostkey);
+                    char *q = h;
+                    while (*q) {
+                        *q = (char)tolower((unsigned char)*q);
+                        q++;
+                    }
+                    q = p;
+                    while (*q) {
+                        *q = (char)tolower((unsigned char)*q);
+                        q++;
+                    }
+                    matched = cssh_glob_match(p, h);
+                    free(p);
+                    free(h);
+                }
+                if (negate) {
+                    if (matched)
+                        return 0;
+                } else if (matched) {
+                    return 1;
+                }
+            }
+            start = i + 1;
+        }
+    }
+    return 0;
+}
+
+/* Builds a known_hosts host field, hashed with HMAC-SHA1 when requested. */
+static char *kh_build_field(const char *hostkey, int hash) {
+    if (!hash)
+        return cssh_strdup(hostkey);
+    unsigned char salt[20];
+    if (!cs_random(salt, sizeof(salt)))
+        return cssh_strdup(hostkey);
+    unsigned char mac[20];
+    if (!cs_hmac_sha1(salt, sizeof(salt), hostkey, strlen(hostkey), mac))
+        return cssh_strdup(hostkey);
+    char *s = cssh_b64_encode(salt, sizeof(salt));
+    char *m = cssh_b64_encode(mac, sizeof(mac));
+    size_t n = strlen(s) + strlen(m) + 8;
+    char *out = (char *)cssh_xmalloc(n);
+    snprintf(out, n, "|1|%s|%s", s, m);
+    free(s);
+    free(m);
+    return out;
+}
+
+/* Looks one host up in a known_hosts file.
+ * status: KH_STATUS_MATCH (key blob in found_blob), KH_STATUS_CHANGED (other key
+ * type stored), KH_STATUS_NEW, KH_STATUS_ERROR. */
+static int kh_check_file(const char *path, const char *host, int port, const char *keytype,
+                         char *found_type, size_t found_type_cap, struct Buf *found_blob,
+                         int *status) {
+    *status = KH_STATUS_NEW;
+    buf_reset(found_blob);
+    char hostkey[512];
+    kh_host_key(host, port, hostkey, sizeof(hostkey));
+    FILE *f = fopen(path, "rb");
+    if (f == NULL)
+        return 0;
+    char *line = (char *)cssh_xmalloc(16384);
+    int any_for_host = 0;
+    int matched = 0;
+    while (fgets(line, 16384, f) != NULL) {
+        char *s = cssh_trim(line);
+        if (s[0] == 0 || s[0] == '#')
+            continue;
+        size_t sl = strlen(s);
+        size_t i = 0;
+        while (i < sl && s[i] != ' ' && s[i] != '\t')
+            i++;
+        const char *field = s;
+        size_t fieldlen = i;
+        while (i < sl && (s[i] == ' ' || s[i] == '\t'))
+            i++;
+        if (strncmp(field, "@", 1) == 0) {
+            while (i < sl && s[i] != ' ' && s[i] != '\t')
+                i++;
+            while (i < sl && (s[i] == ' ' || s[i] == '\t'))
+                i++;
+        }
+        size_t ks = i;
+        while (i < sl && s[i] != ' ' && s[i] != '\t')
+            i++;
+        size_t klen = i - ks;
+        while (i < sl && (s[i] == ' ' || s[i] == '\t'))
+            i++;
+        size_t bs = i;
+        while (i < sl && s[i] != ' ' && s[i] != '\t')
+            i++;
+        size_t blen = i - bs;
+        if (klen == 0 || blen == 0)
+            continue;
+        if (!kh_pattern_matches(field, fieldlen, hostkey))
+            continue;
+        any_for_host = 1;
+        if (klen == strlen(keytype) && memcmp(s + ks, keytype, klen) == 0) {
+            if (found_type_cap > klen) {
+                memcpy(found_type, s + ks, klen);
+                found_type[klen] = 0;
+            }
+            if (cssh_b64_decode(s + bs, blen, found_blob) == 0)
+                matched = 1;
+            break;
+        }
+    }
+    free(line);
+    fclose(f);
+    if (matched)
+        *status = KH_STATUS_MATCH;
+    else if (any_for_host)
+        *status = KH_STATUS_CHANGED;
+    else
+        *status = KH_STATUS_NEW;
+    return 0;
+}
+
+static int kh_append(const char *path, const char *host, int port, const char *keytype,
+                     const unsigned char *blob, size_t bloblen, int hash) {
+    char hostkey[512];
+    kh_host_key(host, port, hostkey, sizeof(hostkey));
+    char *field = kh_build_field(hostkey, hash);
+    char *b64 = cssh_b64_encode(blob, bloblen);
+    FILE *f = fopen(path, "ab");
+    if (f == NULL) {
+        free(field);
+        free(b64);
+        return -1;
+    }
+    fprintf(f, "%s %s %s\n", field, keytype, b64);
+    fclose(f);
+    free(field);
+    free(b64);
+    return 0;
+}
+
+#endif

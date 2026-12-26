@@ -1,0 +1,492 @@
+/* cwget — job orchestration: output naming, segmented and sequential
+ * downloads, mirror failover, resume state, checksum verification. */
+#ifndef CWGET_DOWNLOAD_HP
+#define CWGET_DOWNLOAD_HP
+
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+#include "options.hp"
+#include "plan.hp"
+#include "progress.hp"
+#include "sha256.hp"
+#include "state.hp"
+#include "transfer.hp"
+#include "url.hp"
+#include "util.hp"
+
+typedef struct DownloadResult {
+    int ok;
+    int exit_code;
+    unsigned long long bytes;
+    double seconds;
+    int attempts;
+    int segments;
+    int resumed;
+    int skipped;
+    int already_complete;
+    char path[CW_PATH_MAX];
+    char error[512];
+} DownloadResult;
+
+static void cw_sleep_seconds(double seconds) {
+    struct timespec ts;
+    if (seconds <= 0.0)
+        return;
+    ts.tv_sec = (time_t)seconds;
+    ts.tv_nsec = (long)((seconds - (double)ts.tv_sec) * 1e9);
+    if (ts.tv_nsec < 0)
+        ts.tv_nsec = 0;
+    while (nanosleep(&ts, &ts) != 0 && errno == EINTR)
+        ;
+}
+
+/* Resolve the file the job saves to. */
+static int resolve_output_path(const Options *o, const Job *job, char *out, size_t cap) {
+    char name[CW_PATH_MAX];
+    char dir[CW_PATH_MAX];
+
+    if (o->out_document[0] != '\0') {
+        snprintf(name, sizeof(name), "%s", o->out_document);
+    } else if (job->output[0] != '\0') {
+        snprintf(name, sizeof(name), "%s", job->output);
+    } else {
+        if (!url_filename(job->url, name, sizeof(name)))
+            return 0;
+    }
+    if (o->directory_prefix[0] != '\0' && name[0] != '/') {
+        if (!cw_mkdir_p(o->directory_prefix))
+            return 0;
+        if (!cw_path_join(o->directory_prefix, name, out, cap))
+            return 0;
+    } else {
+        if (snprintf(out, cap, "%s", name) >= (int)cap)
+            return 0;
+    }
+    if (strlen(out) + 16u >= cap)
+        return 0;
+    cw_dirname(out, dir, sizeof(dir));
+    if (dir[0] != '\0' && strcmp(dir, ".") != 0 && strcmp(dir, "/") != 0) {
+        if (!cw_mkdir_p(dir))
+            return 0;
+    }
+    return 1;
+}
+
+typedef struct SegCtx {
+    const Options *o;
+    const char *urls[CW_MIRROR_MAX + 1];
+    int url_count;
+    int fd;
+    Segment *segs;
+    int index;
+    unsigned long long total;
+    Progress *prog;
+    int result_code;
+} SegCtx;
+
+static void *seg_worker(void *arg) {
+    SegCtx *c = (SegCtx *)arg;
+    Segment *seg = &c->segs[c->index];
+    int total_attempts = (int)c->o->tries * c->url_count;
+    unsigned long long want;
+    TransferOutcome out;
+
+    if (total_attempts < 1)
+        total_attempts = 1;
+    want = seg->end - seg->start + 1ULL;
+    for (int attempt = 0; attempt < total_attempts; attempt++) {
+        const char *url = c->urls[attempt % c->url_count];
+        unsigned long long have = progress_seg_done(c->prog, c->index);
+        unsigned long long from = seg->start + have;
+        XferSink sink;
+        if (have >= want) {
+            seg->done = want;
+            seg->status = 1;
+            return NULL;
+        }
+        memset(&sink, 0, sizeof(sink));
+        sink.mode = 2;
+        sink.fd = c->fd;
+        sink.offset = (long long)from;
+        sink.max_len = (long long)(seg->end - from + 1ULL);
+        sink.expect_from = from;
+        sink.expect_total = c->total;
+        sink.prog = c->prog;
+        sink.seg_index = c->index;
+        xfer_run(c->o, url, &sink, &out, (long long)from, (long long)seg->end, 1);
+        seg->attempts++;
+        seg->http_code = (int)out.http_code;
+        /* The write callback is the single place that counts received bytes
+         * (progress_add), so read the segment total back instead of adding
+         * out.written a second time. */
+        seg->done = progress_seg_done(c->prog, c->index);
+        if (seg->done > want)
+            seg->done = want;
+        if (out.ok && seg->done >= want) {
+            seg->status = 1;
+            return NULL;
+        }
+        if (out.ok) {
+            snprintf(seg->last_error, sizeof(seg->last_error), "incomplete range: got %llu of %llu bytes",
+                     seg->done, want);
+            out.fatal = 0;
+            c->result_code = 4;
+        } else {
+            snprintf(seg->last_error, sizeof(seg->last_error), "%s", out.error);
+            c->result_code = out.exit_code;
+        }
+        {
+            int has_next_mirror = ((attempt % c->url_count) + 1) < c->url_count;
+            if (out.fatal && !has_next_mirror)
+                break;
+            if (attempt + 1 < total_attempts && !out.fatal && !has_next_mirror) {
+                double delay = retry_backoff_seconds(c->o, attempt + 1);
+                if (delay > 0.0)
+                    cw_sleep_seconds(delay);
+            }
+        }
+    }
+    seg->status = 2;
+    return NULL;
+}
+
+/* Segmented parallel download of a range-capable resource. */
+static int download_segmented(const Options *o, const char *urls[], int url_count,
+                              const char *path, unsigned long long total, int want_segments,
+                              Progress *prog, DownloadResult *res) {
+    Segment segs[CW_MAX_SEGMENTS];
+    pthread_t tids[CW_MAX_SEGMENTS];
+    SegCtx ctxs[CW_MAX_SEGMENTS];
+    char state_path[CW_PATH_MAX + 64];
+    int count = 0;
+    int fd;
+    int failures = 0;
+    int exit_code = 0;
+    int resumed = 0;
+    unsigned long long done_before = 0;
+
+    if (!state_path_for(path, state_path, sizeof(state_path))) {
+        snprintf(res->error, sizeof(res->error), "output path too long for state file");
+        res->exit_code = 1;
+        return 0;
+    }
+    if (o->continue_dl && cw_file_exists(state_path)) {
+        count = state_read(state_path, urls[0], total, segs, CW_MAX_SEGMENTS);
+        if (count > 0)
+            resumed = 1;
+    }
+    if (count == 0)
+        count = plan_segments(total, want_segments, o->min_segment_size, segs, CW_MAX_SEGMENTS);
+    if (count < 2) {
+        snprintf(res->error, sizeof(res->error), "cannot split %llu bytes into %d segments", total, want_segments);
+        res->exit_code = 1;
+        return 0;
+    }
+    fd = open(path, O_RDWR | O_CREAT, 0644);
+    if (fd < 0) {
+        snprintf(res->error, sizeof(res->error), "cannot open '%s' for writing: %s", path, strerror(errno));
+        res->exit_code = 1;
+        return 0;
+    }
+    if (ftruncate(fd, (off_t)total) != 0) {
+        snprintf(res->error, sizeof(res->error), "cannot size '%s' to %llu bytes: %s", path, total, strerror(errno));
+        close(fd);
+        res->exit_code = 1;
+        return 0;
+    }
+    for (int i = 0; i < count; i++)
+        done_before += segs[i].done;
+
+    progress_set_total(prog, total);
+    progress_set_done(prog, done_before);
+    progress_attach_state(prog, state_path, urls[0], total, segs, count);
+    progress_start(prog);
+
+    for (int i = 0; i < count; i++) {
+        memset(&ctxs[i], 0, sizeof(ctxs[i]));
+        ctxs[i].o = o;
+        for (int k = 0; k < url_count; k++)
+            ctxs[i].urls[k] = urls[k];
+        ctxs[i].url_count = url_count;
+        ctxs[i].fd = fd;
+        ctxs[i].segs = segs;
+        ctxs[i].index = i;
+        ctxs[i].total = total;
+        ctxs[i].prog = prog;
+    }
+    for (int i = 0; i < count; i++) {
+        if (pthread_create(&tids[i], NULL, seg_worker, &ctxs[i]) != 0) {
+            /* Could not start a worker: run it inline so the job still completes. */
+            seg_worker(&ctxs[i]);
+            tids[i] = 0;
+        }
+    }
+    for (int i = 0; i < count; i++) {
+        if (tids[i] != 0)
+            pthread_join(tids[i], NULL);
+    }
+    progress_stop(prog);
+
+    /* A segment that finished between two timer ticks must be reflected in
+     * the saved state too (and completion is judged from the segment table). */
+    {
+        pthread_mutex_lock(&prog->mu);
+        for (int i = 0; i < count; i++)
+            segs[i].done = prog->seg_done[i];
+        pthread_mutex_unlock(&prog->mu);
+    }
+
+    for (int i = 0; i < count; i++) {
+        unsigned long long want = segs[i].end - segs[i].start + 1ULL;
+        if (segs[i].status != 1 || segs[i].done < want) {
+            failures++;
+            if (exit_code == 0)
+                exit_code = ctxs[i].result_code != 0 ? ctxs[i].result_code : 4;
+            if (res->error[0] == '\0' && segs[i].last_error[0] != '\0')
+                snprintf(res->error, sizeof(res->error), "%s", segs[i].last_error);
+        }
+    }
+    if (failures > 0) {
+        (void)state_write(state_path, urls[0], total, segs, count);
+        close(fd);
+        res->exit_code = exit_code != 0 ? exit_code : 4;
+        res->segments = count;
+        res->resumed = resumed;
+        res->bytes = done_before;
+        return 0;
+    }
+    close(fd);
+    (void)remove(state_path);
+    res->segments = count;
+    res->resumed = resumed;
+    res->bytes = total;
+    res->ok = 1;
+    return 1;
+}
+
+/* Single-stream download with in-run resume and mirror failover. */
+static int download_sequential(const Options *o, const char *urls[], int url_count,
+                               const char *path, unsigned long long known_total,
+                               Progress *prog, DownloadResult *res) {
+    int fdin;
+    unsigned long long cur = 0;
+    int total_attempts = (int)o->tries * url_count;
+    char last_error[512];
+    int last_code = 0;
+
+    if (total_attempts < 1)
+        total_attempts = 1;
+    last_error[0] = '\0';
+    fdin = open(path, O_WRONLY | O_CREAT, 0644);
+    if (fdin < 0) {
+        snprintf(res->error, sizeof(res->error), "cannot open '%s' for writing: %s", path, strerror(errno));
+        res->exit_code = 1;
+        return 0;
+    }
+    if (o->continue_dl) {
+        cur = cw_file_size(path);
+        if (known_total > 0 && cur > known_total)
+            cur = 0;
+        if (known_total > 0 && cur == known_total) {
+            close(fdin);
+            res->ok = 1;
+            res->already_complete = 1;
+            res->bytes = cur;
+            res->resumed = 1;
+            return 1;
+        }
+    }
+    if (cur == 0) {
+        /* Fresh download: clear any stale bytes. */
+        if (ftruncate(fdin, 0) != 0) {
+            /* A non-regular file (e.g. /dev/null) may refuse; keep going. */
+        }
+    }
+    res->resumed = cur > 0 ? 1 : 0;
+    progress_set_total(prog, known_total);
+    progress_set_done(prog, cur);
+    progress_start(prog);
+
+    for (int attempt = 0; attempt < total_attempts; attempt++) {
+        const char *url = urls[attempt % url_count];
+        unsigned long long prior = cur;
+        XferSink sink;
+        TransferOutcome out;
+        res->attempts++;
+
+        memset(&sink, 0, sizeof(sink));
+        sink.mode = 1;
+        sink.fd = fdin;
+        sink.offset = (long long)cur;
+        sink.max_len = -1;
+        sink.seq_resume = (int)(cur > 0 ? 1 : 0);
+        sink.prog = prog;
+        sink.seg_index = -1;
+        xfer_run(o, url, &sink, &out, (long long)cur, -1, 0);
+
+        if (out.http_code == 416 && out.total > 0 && out.total == cur) {
+            /* The Range starts exactly at EOF: the file is already complete. */
+            progress_stop(prog);
+            close(fdin);
+            res->ok = 1;
+            res->already_complete = 1;
+            res->resumed = 1;
+            res->bytes = cur;
+            return 1;
+        }
+        if (out.total > 0)
+            progress_set_total(prog, out.total);
+        if (out.rewound) {
+            cur = out.written;
+        } else {
+            cur = prior + out.written;
+        }
+        progress_set_done(prog, cur);
+
+        if (out.ok && out.total > 0 && cur == out.total) {
+            close(fdin);
+            res->ok = 1;
+            res->bytes = cur;
+            return 1;
+        }
+        if (out.ok) {
+            /* Transfer ended cleanly without a known length, or the server
+             * stopped early without an error: accept only when no length is
+             * known, otherwise treat as a partial transfer and continue. */
+            if (out.total == 0) {
+                close(fdin);
+                res->ok = 1;
+                res->bytes = cur;
+                return 1;
+            }
+            snprintf(last_error, sizeof(last_error), "incomplete transfer: %llu of %llu bytes", cur, out.total);
+            last_code = 4;
+            out.fatal = 0;
+            out.exit_code = 4;
+        } else {
+            snprintf(last_error, sizeof(last_error), "%s", out.error);
+            last_code = out.exit_code;
+        }
+        {
+            int has_next_mirror = ((attempt % url_count) + 1) < url_count;
+            if (out.fatal && !has_next_mirror)
+                break;
+            if (attempt + 1 < total_attempts && !out.fatal && !has_next_mirror) {
+                double delay = retry_backoff_seconds(o, attempt + 1);
+                if (delay > 0.0)
+                    cw_sleep_seconds(delay);
+            }
+        }
+    }
+    progress_stop(prog);
+    close(fdin);
+    snprintf(res->error, sizeof(res->error), "%s", last_error[0] != '\0' ? last_error : "download failed");
+    res->exit_code = last_code != 0 ? last_code : 4;
+    res->bytes = cur;
+    return 0;
+}
+
+/* Stop progress, record timing and verify the checksum when requested. */
+static int finish_download(const Options *o, const Job *job, DownloadResult *res,
+                           Progress *prog, double t0) {
+    char expected[65];
+    progress_destroy(prog);
+    res->seconds = cw_now() - t0;
+    if (!res->ok)
+        return 0;
+    if (res->skipped || res->already_complete)
+        res->bytes = cw_file_size(res->path);
+    expected[0] = '\0';
+    if (job->checksum[0] != '\0')
+        snprintf(expected, sizeof(expected), "%s", job->checksum);
+    else if (o->checksum_set)
+        snprintf(expected, sizeof(expected), "%s", o->checksum);
+    if (expected[0] != '\0') {
+        char actual[65];
+        if (!sha256_file_hex(res->path, actual)) {
+            snprintf(res->error, sizeof(res->error), "cannot read '%s' to verify checksum", res->path);
+            res->ok = 0;
+            res->exit_code = 1;
+            return 0;
+        }
+        if (strcmp(actual, expected) != 0) {
+            snprintf(res->error, sizeof(res->error), "checksum mismatch: expected sha256 %s, got %s", expected, actual);
+            res->ok = 0;
+            res->exit_code = 1;
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Download one job.  Returns 1 on success (res->ok == 1). */
+static int download_job(const Options *o, const Job *job, DownloadResult *res) {
+    const char *urls[CW_MIRROR_MAX + 1];
+    int url_count = 0;
+    int want_segments;
+    Progress prog;
+    char label[CW_PATH_MAX];
+    double t0;
+
+    memset(res, 0, sizeof(*res));
+    urls[url_count++] = job->url;
+    for (int i = 0; i < job->mirror_count && i < CW_MIRROR_MAX; i++)
+        urls[url_count++] = job->mirrors[i];
+
+    if (!url_is_http(job->url)) {
+        snprintf(res->error, sizeof(res->error), "'%s' is not an http:// or https:// URL", job->url);
+        res->exit_code = 2;
+        return 0;
+    }
+    if (!resolve_output_path(o, job, res->path, sizeof(res->path))) {
+        snprintf(res->error, sizeof(res->error), "cannot derive an output file name from '%s'", job->url);
+        res->exit_code = 1;
+        return 0;
+    }
+    if (o->no_clobber && cw_file_exists(res->path)) {
+        res->ok = 1;
+        res->skipped = 1;
+        res->bytes = cw_file_size(res->path);
+        return 1;
+    }
+    {
+        char *slash = strrchr(res->path, '/');
+        snprintf(label, sizeof(label), "%s", slash != NULL ? slash + 1 : res->path);
+    }
+    want_segments = job->segments > 0 ? job->segments : o->segments;
+    memset(&prog, 0, sizeof(prog));
+    progress_init(&prog, o->progress_mode, label);
+
+    t0 = cw_now();
+    if (want_segments > 1) {
+        int range_ok = 0;
+        unsigned long long total = 0;
+        int probed = 0;
+        unsigned long long min_total = o->min_segment_size * 2ULL;
+        TransferOutcome pout;
+
+        /* Probe every mirror until one gives a usable answer. */
+        for (int m = 0; m < url_count && !probed; m++) {
+            if (xfer_probe(o, urls[m], &pout, &range_ok, &total))
+                probed = 1;
+        }
+        if (probed && range_ok && total >= min_total && total > 0) {
+            /* A failed segmented run keeps its .cwget state so a later -c
+             * resumes from the saved offsets; it does not silently restart
+             * the file as a single stream. */
+            (void)download_segmented(o, urls, url_count, res->path, total, want_segments, &prog, res);
+            return finish_download(o, job, res, &prog, t0);
+        }
+    }
+    (void)download_sequential(o, urls, url_count, res->path, 0, &prog, res);
+    return finish_download(o, job, res, &prog, t0);
+}
+
+#endif

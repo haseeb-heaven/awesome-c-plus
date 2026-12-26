@@ -1,0 +1,1345 @@
+/* ce_lisp.hp — the C+ mini-language used by ~/.cemacsrc init files and M-:. */
+#ifndef CE_LISP_HP
+#define CE_LISP_HP
+
+#include "ce_editor.hp"
+
+typedef enum { SV_NIL, SV_NUM, SV_STR, SV_SYM, SV_LIST, SV_FUNC, SV_BUILTIN } SType;
+typedef struct SVal SVal;
+typedef struct Env Env;
+
+struct SVal {
+    SType t;
+    double num;
+    char *str;
+    SVal *car;
+    SVal *cdr;
+    SVal *params;
+    SVal *body;
+    Env *env;
+    int builtin;
+};
+
+struct Env {
+    char *name;
+    SVal *val;
+    Env *parent;
+};
+
+typedef struct LispChunk {
+    struct LispChunk *next;
+    size_t used;
+    size_t cap;
+    char *data;
+} LispChunk;
+
+static LispChunk *g_lisp_chunks = NULL;
+static Env *g_lisp_env = NULL;
+static Editor *g_lisp_ed = NULL;
+static SVal *g_hooks[CE_HOOK_NHOOKS];
+static char g_lisp_err[512];
+static bool g_lisp_err_flag = false;
+static SVal *g_user_fns[64];
+static int g_n_user_fns = 0;
+
+static void *lisp_alloc(size_t n) {
+    n = (n + 7u) & ~(size_t)7u;
+    if (n == 0) n = 8;
+    if (!g_lisp_chunks || g_lisp_chunks->used + n > g_lisp_chunks->cap) {
+        size_t cap = n > 65536 ? n : 65536;
+        LispChunk *c = (LispChunk *)xmalloc(sizeof(LispChunk));
+        c->next = g_lisp_chunks;
+        c->used = 0;
+        c->cap = cap;
+        c->data = (char *)xmalloc(cap);
+        g_lisp_chunks = c;
+    }
+    void *p = g_lisp_chunks->data + g_lisp_chunks->used;
+    g_lisp_chunks->used += n;
+    memset(p, 0, n);
+    return p;
+}
+
+static char *lisp_strdup_n(const char *s, size_t n) {
+    char *p = (char *)lisp_alloc(n + 1);
+    if (n) memcpy(p, s, n);
+    p[n] = 0;
+    return p;
+}
+
+static SVal *sv_nil(void) {
+    static SVal n;
+    static bool ready = false;
+    if (!ready) {
+        memset(&n, 0, sizeof n);
+        n.t = SV_NIL;
+        ready = true;
+    }
+    return &n;
+}
+
+static SVal *sv_sym_n(const char *s, size_t n) {
+    SVal *v = (SVal *)lisp_alloc(sizeof(SVal));
+    v->t = SV_SYM;
+    v->str = lisp_strdup_n(s, n);
+    return v;
+}
+
+static SVal *sv_sym(const char *s) {
+    return sv_sym_n(s, strlen(s));
+}
+
+static SVal *sv_num(double d) {
+    SVal *v = (SVal *)lisp_alloc(sizeof(SVal));
+    v->t = SV_NUM;
+    v->num = d;
+    return v;
+}
+
+static SVal *sv_str_n(const char *s, size_t n) {
+    SVal *v = (SVal *)lisp_alloc(sizeof(SVal));
+    v->t = SV_STR;
+    v->str = lisp_strdup_n(s, n);
+    return v;
+}
+
+static SVal *sv_str(const char *s) {
+    return sv_str_n(s, strlen(s));
+}
+
+static SVal *sv_cons(SVal *a, SVal *b) {
+    SVal *v = (SVal *)lisp_alloc(sizeof(SVal));
+    v->t = SV_LIST;
+    v->car = a;
+    v->cdr = b;
+    return v;
+}
+
+static SVal *sv_true(void) {
+    return sv_sym("t");
+}
+
+static SVal *sv_bool(bool b) {
+    return b ? sv_true() : sv_nil();
+}
+
+static bool sv_truthy(SVal *v) {
+    return v && v->t != SV_NIL;
+}
+
+static SVal *lisp_fail(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(g_lisp_err, sizeof g_lisp_err, fmt, ap);
+    va_end(ap);
+    g_lisp_err_flag = true;
+    return sv_nil();
+}
+
+/* ---- parser -------------------------------------------------------------- */
+
+typedef struct {
+    const char *src;
+    size_t pos;
+    size_t len;
+    bool err;
+    char errmsg[256];
+} LispParser;
+
+static void lp_skip(LispParser *p) {
+    for (;;) {
+        while (p->pos < p->len && isspace((unsigned char)p->src[p->pos])) p->pos++;
+        if (p->pos < p->len && p->src[p->pos] == ';') {
+            while (p->pos < p->len && p->src[p->pos] != '\n') p->pos++;
+            continue;
+        }
+        break;
+    }
+}
+
+static bool lp_delim(char c) {
+    return isspace((unsigned char)c) || c == '(' || c == ')' || c == ';' || c == '"' || c == '\'';
+}
+
+static SVal *lp_expr(LispParser *p);
+
+static SVal *lp_list(LispParser *p) {
+    p->pos++; /* '(' */
+    SVal *head = NULL;
+    SVal *tail = NULL;
+    for (;;) {
+        lp_skip(p);
+        if (p->pos >= p->len) {
+            p->err = true;
+            snprintf(p->errmsg, sizeof p->errmsg, "unterminated list");
+            return sv_nil();
+        }
+        if (p->src[p->pos] == ')') {
+            p->pos++;
+            break;
+        }
+        SVal *item = lp_expr(p);
+        if (p->err) return sv_nil();
+        SVal *cell = sv_cons(item, sv_nil());
+        if (!head) head = cell;
+        else tail->cdr = cell;
+        tail = cell;
+    }
+    return head ? head : sv_nil();
+}
+
+static SVal *lp_expr(LispParser *p) {
+    lp_skip(p);
+    if (p->pos >= p->len) {
+        p->err = true;
+        snprintf(p->errmsg, sizeof p->errmsg, "unexpected end of input");
+        return sv_nil();
+    }
+    char c = p->src[p->pos];
+    if (c == '(') return lp_list(p);
+    if (c == ')') {
+        p->err = true;
+        snprintf(p->errmsg, sizeof p->errmsg, "unexpected ')'");
+        return sv_nil();
+    }
+    if (c == '\'') {
+        p->pos++;
+        SVal *x = lp_expr(p);
+        if (p->err) return sv_nil();
+        return sv_cons(sv_sym("quote"), sv_cons(x, sv_nil()));
+    }
+    if (c == '"') {
+        p->pos++;
+        Str s;
+        str_init(&s);
+        bool closed = false;
+        while (p->pos < p->len) {
+            char ch = p->src[p->pos++];
+            if (ch == '"') {
+                closed = true;
+                break;
+            }
+            if (ch == '\\' && p->pos < p->len) {
+                char e = p->src[p->pos++];
+                if (e == 'n') ch = '\n';
+                else if (e == 't') ch = '\t';
+                else if (e == 'r') ch = '\r';
+                else if (e == 'e') ch = 27;
+                else if (e == '0') ch = 0;
+                else ch = e;
+            }
+            str_addc(&s, ch);
+        }
+        if (!closed) {
+            p->err = true;
+            snprintf(p->errmsg, sizeof p->errmsg, "unterminated string");
+            str_free(&s);
+            return sv_nil();
+        }
+        SVal *v = sv_str_n(s.data ? s.data : "", s.len);
+        str_free(&s);
+        return v;
+    }
+    size_t start = p->pos;
+    if (c == '-' || c == '+') p->pos++;
+    bool digits = false;
+    bool numeric = true;
+    while (p->pos < p->len && !lp_delim(p->src[p->pos])) {
+        char d = p->src[p->pos];
+        if (isdigit((unsigned char)d)) digits = true;
+        else if (d != '.' && d != 'e' && d != 'E' && d != '-' && d != '+') numeric = false;
+        p->pos++;
+    }
+    size_t n = p->pos - start;
+    if (n == 0) {
+        p->err = true;
+        snprintf(p->errmsg, sizeof p->errmsg, "unexpected character '%c'", c);
+        p->pos++;
+        return sv_nil();
+    }
+    if (digits && numeric) {
+        char buf[80];
+        if (n >= sizeof buf) n = sizeof buf - 1;
+        memcpy(buf, p->src + start, n);
+        buf[n] = 0;
+        return sv_num(atof(buf));
+    }
+    return sv_sym_n(p->src + start, n);
+}
+
+/* ---- environment --------------------------------------------------------- */
+
+static SVal *env_lookup(Env *env, const char *name) {
+    for (Env *e = env; e; e = e->parent) {
+        if (e->name && strcmp(e->name, name) == 0) return e->val;
+    }
+    return NULL;
+}
+
+static Env *g_lisp_tail = NULL;
+
+static void env_set(Env *env, const char *name, SVal *val) {
+    for (Env *e = env; e; e = e->parent) {
+        if (e->name && strcmp(e->name, name) == 0) {
+            e->val = val;
+            return;
+        }
+    }
+    Env *g = (Env *)lisp_alloc(sizeof(Env));
+    g->name = lisp_strdup_n(name, strlen(name));
+    g->val = val;
+    g->parent = NULL;
+    if (g_lisp_tail) {
+        g_lisp_tail->parent = g;
+        g_lisp_tail = g;
+    } else {
+        g_lisp_env = g;
+        g_lisp_tail = g;
+    }
+}
+
+static Env *env_push(Env *parent, const char *name, SVal *val) {
+    Env *e = (Env *)lisp_alloc(sizeof(Env));
+    e->name = lisp_strdup_n(name, strlen(name));
+    e->val = val;
+    e->parent = parent;
+    return e;
+}
+
+static bool lisp_get_editor_var(Editor *ed, const char *name, SVal **out) {
+    if (strcmp(name, "t") == 0) {
+        *out = sv_true();
+        return true;
+    }
+    if (strcmp(name, "nil") == 0) {
+        *out = sv_nil();
+        return true;
+    }
+    if (!ed) return false;
+    if (strcmp(name, "tab-width") == 0) { *out = sv_num((double)ed->tab_width); return true; }
+    if (strcmp(name, "indent-width") == 0) { *out = sv_num((double)ed->indent_width); return true; }
+    if (strcmp(name, "fill-column") == 0 || strcmp(name, "auto-fill-column") == 0) { *out = sv_num((double)ed->fill_column); return true; }
+    if (strcmp(name, "line-numbers") == 0) { *out = sv_bool(ed->line_numbers); return true; }
+    if (strcmp(name, "column-numbers") == 0) { *out = sv_bool(ed->column_numbers); return true; }
+    if (strcmp(name, "syntax-highlight") == 0 || strcmp(name, "highlight") == 0) { *out = sv_bool(ed->syntax_highlight); return true; }
+    if (strcmp(name, "auto-fill") == 0) { *out = sv_bool(ed->auto_fill); return true; }
+    if (strcmp(name, "backup-files") == 0) { *out = sv_bool(ed->backup_files); return true; }
+    if (strcmp(name, "whitespace-mode") == 0) { *out = sv_bool(ed->whitespace_mode); return true; }
+    if (strcmp(name, "overwrite-mode") == 0) { *out = sv_bool(ed->overwrite_mode); return true; }
+    return false;
+}
+
+static bool lisp_set_editor_var(Editor *ed, const char *name, SVal *v) {
+    if (!ed) return false;
+    if (strcmp(name, "tab-width") == 0) {
+        ed->tab_width = sv_truthy(v) ? (int)v->num : 8;
+        if (ed->tab_width < 1) ed->tab_width = 1;
+        if (ed->tab_width > 16) ed->tab_width = 16;
+        return true;
+    }
+    if (strcmp(name, "indent-width") == 0) {
+        ed->indent_width = (int)v->num;
+        if (ed->indent_width < 0) ed->indent_width = 0;
+        if (ed->indent_width > 16) ed->indent_width = 16;
+        return true;
+    }
+    if (strcmp(name, "fill-column") == 0 || strcmp(name, "auto-fill-column") == 0) {
+        ed->fill_column = (int)v->num;
+        if (ed->fill_column < 10) ed->fill_column = 10;
+        return true;
+    }
+    if (strcmp(name, "line-numbers") == 0) { ed->line_numbers = sv_truthy(v); return true; }
+    if (strcmp(name, "column-numbers") == 0) { ed->column_numbers = sv_truthy(v); return true; }
+    if (strcmp(name, "syntax-highlight") == 0 || strcmp(name, "highlight") == 0) { ed->syntax_highlight = sv_truthy(v); return true; }
+    if (strcmp(name, "auto-fill") == 0) { ed->auto_fill = sv_truthy(v); return true; }
+    if (strcmp(name, "backup-files") == 0) { ed->backup_files = sv_truthy(v); return true; }
+    if (strcmp(name, "whitespace-mode") == 0) { ed->whitespace_mode = sv_truthy(v); return true; }
+    if (strcmp(name, "overwrite-mode") == 0) { ed->overwrite_mode = sv_truthy(v); return true; }
+    return false;
+}
+
+/* ---- builtins ------------------------------------------------------------ */
+
+enum {
+    B_ADD = 0, B_SUB, B_MUL, B_DIV, B_MOD, B_NUMEQ, B_LT, B_GT, B_LE, B_GE, B_ABS, B_MAX, B_MIN,
+    B_CONCAT, B_LENGTH, B_SUBSTRING, B_STRING_EQ, B_NUM_TO_STR, B_STR_TO_NUM, B_FORMAT,
+    B_LIST, B_CAR, B_CDR, B_CONS, B_APPEND, B_NTH, B_REVERSE,
+    B_MAPC, B_MAP, B_APPLY, B_FUNCALL,
+    B_MESSAGE, B_PRINC, B_PRINT,
+    B_INSERT, B_GOTO_CHAR, B_POINT, B_BUFFER_STRING, B_BUFFER_NAME, B_LINE_COUNT,
+    B_CURRENT_LINE, B_BUFFER_MODIFIED, B_SET_MODIFIED, B_SAVE_BUFFER, B_OPEN_FILE,
+    B_SET_BUFFER_MODE, B_SEARCH_FORWARD, B_REPLACE_ALL, B_DELETE_REGION,
+    B_DEFINE_KEY, B_GLOBAL_SET_KEY, B_LOCAL_SET_KEY, B_ADD_HOOK, B_RUN_HOOK,
+    B_COMMAND, B_LOAD_FILE, B_EVAL, B_GETENV, B_ERROR, B_EXIT, B_BUFFER_NAMES,
+    B_CURRENT_DATE, B_LINE_START, B_LINE_END, B_UPCASE, B_DOWNCASE,
+    B_NBUILTINS
+};
+
+static const char *const LISP_BUILTIN_NAMES[B_NBUILTINS] = {
+    "+", "-", "*", "/", "mod", "=", "<", ">", "<=", ">=", "abs", "max", "min",
+    "concat", "length", "substring", "string=", "number-to-string", "string-to-number", "format",
+    "list", "car", "cdr", "cons", "append", "nth", "reverse",
+    "mapc", "map", "apply", "funcall",
+    "message", "princ", "print",
+    "insert", "goto-char", "point", "buffer-string", "buffer-name", "line-count",
+    "current-line", "buffer-modified-p", "set-buffer-modified", "save-buffer", "open-file",
+    "set-buffer-mode", "search-forward", "replace-all", "delete-region",
+    "define-key", "global-set-key", "local-set-key", "add-hook", "run-hook",
+    "command", "load-file", "eval", "getenv", "error", "exit", "buffer-names",
+    "current-date", "line-start", "line-end", "upcase", "downcase"
+};
+
+static SVal *sv_eval(SVal *x, Env *env);
+static SVal *sv_apply(SVal *fn, SVal *args, Env *caller);
+
+static bool sv_arg_str(SVal *v, const char **out) {
+    if (v && (v->t == SV_STR || v->t == SV_SYM)) {
+        *out = v->str;
+        return true;
+    }
+    return false;
+}
+
+static bool sv_arg_num(SVal *v, double *out) {
+    if (v && v->t == SV_NUM) {
+        *out = v->num;
+        return true;
+    }
+    return false;
+}
+
+static SVal *sv_nth(SVal *list, int idx) {
+    int i = 0;
+    for (SVal *a = list; a && a->t == SV_LIST; a = a->cdr, i++) {
+        if (i == idx) return a->car;
+    }
+    return NULL;
+}
+
+static int sv_len(SVal *list) {
+    int n = 0;
+    for (SVal *a = list; a && a->t == SV_LIST; a = a->cdr) n++;
+    return n;
+}
+
+static void sv_fmt(Str *out, const char *fmt, SVal *args) {
+    int ai = 0;
+    SVal *a = args;
+    for (size_t i = 0; fmt[i]; i++) {
+        if (fmt[i] == '%' && fmt[i + 1]) {
+            char spec = fmt[i + 1];
+            i++;
+            if (spec == '%') {
+                str_addc(out, '%');
+                continue;
+            }
+            SVal *v = a && a->t == SV_LIST ? a->car : sv_nil();
+            if (a && a->t == SV_LIST) {
+                a = a->cdr;
+                ai++;
+            } else {
+                a = NULL;
+            }
+            if (spec == 's') {
+                if (v->t == SV_STR || v->t == SV_SYM) str_add(out, v->str);
+                else if (v->t == SV_NUM) str_addf(out, "%g", v->num);
+                else if (v->t == SV_NIL) str_add(out, "nil");
+                else if (v->t == SV_FUNC) str_add(out, "#<lambda>");
+                else str_add(out, "(list)");
+            } else if (spec == 'd') {
+                str_addf(out, "%.0f", v->t == SV_NUM ? v->num : 0.0);
+            } else if (spec == 'f' || spec == 'g') {
+                str_addf(out, "%g", v->t == SV_NUM ? v->num : 0.0);
+            } else if (spec == 'c') {
+                if (v->t == SV_NUM) str_addc(out, (char)(int)v->num);
+            } else {
+                str_addc(out, '%');
+                str_addc(out, spec);
+            }
+        } else {
+            str_addc(out, fmt[i]);
+        }
+    }
+    (void)ai;
+}
+
+static SVal *lisp_call_builtin(int id, SVal *args) {
+    Editor *ed = g_lisp_ed;
+    Window *w = (ed && ed->active) ? ed->active->win : NULL;
+    Buffer *b = w ? w->buf : NULL;
+    switch (id) {
+    case B_ADD: case B_MUL: case B_MAX: case B_MIN: {
+        double acc = (id == B_ADD) ? 0.0 : (id == B_MUL ? 1.0 : 0.0);
+        bool first = true;
+        for (SVal *a = args; a && a->t == SV_LIST; a = a->cdr) {
+            double d;
+            if (!sv_arg_num(a->car, &d)) return lisp_fail("%s expects numbers", LISP_BUILTIN_NAMES[id]);
+            if (id == B_ADD) acc += d;
+            else if (id == B_MUL) acc *= d;
+            else if (id == B_MAX) { if (first || d > acc) acc = d; }
+            else { if (first || d < acc) acc = d; }
+            first = false;
+        }
+        if (id == B_MAX || id == B_MIN) {
+            if (first) return lisp_fail("%s expects at least one argument", LISP_BUILTIN_NAMES[id]);
+        }
+        return sv_num(acc);
+    }
+    case B_SUB: {
+        SVal *a = args;
+        double acc;
+        if (!a || a->t != SV_LIST || !sv_arg_num(a->car, &acc)) return lisp_fail("- expects numbers");
+        a = a->cdr;
+        if (!a || a->t != SV_LIST) return sv_num(-acc);
+        while (a && a->t == SV_LIST) {
+            double d;
+            if (!sv_arg_num(a->car, &d)) return lisp_fail("- expects numbers");
+            acc -= d;
+            a = a->cdr;
+        }
+        return sv_num(acc);
+    }
+    case B_DIV: {
+        double acc;
+        if (!args || args->t != SV_LIST || !sv_arg_num(args->car, &acc)) return lisp_fail("/ expects numbers");
+        SVal *a = args->cdr;
+        if (!a || a->t != SV_LIST) {
+            if (acc == 0) return lisp_fail("division by zero");
+            return sv_num(1.0 / acc);
+        }
+        while (a && a->t == SV_LIST) {
+            double d;
+            if (!sv_arg_num(a->car, &d)) return lisp_fail("/ expects numbers");
+            if (d == 0) return lisp_fail("division by zero");
+            acc /= d;
+            a = a->cdr;
+        }
+        return sv_num(acc);
+    }
+    case B_MOD: {
+        double x, y;
+        if (sv_len(args) != 2 || !sv_arg_num(sv_nth(args, 0), &x) || !sv_arg_num(sv_nth(args, 1), &y))
+            return lisp_fail("mod expects two numbers");
+        if (y == 0) return lisp_fail("division by zero");
+        return sv_num(fmod(x, y));
+    }
+    case B_NUMEQ: case B_LT: case B_GT: case B_LE: case B_GE: {
+        double prev;
+        if (sv_len(args) < 2 || !sv_arg_num(sv_nth(args, 0), &prev)) return lisp_fail("%s expects numbers", LISP_BUILTIN_NAMES[id]);
+        for (SVal *a = args->cdr; a && a->t == SV_LIST; a = a->cdr) {
+            double d;
+            if (!sv_arg_num(a->car, &d)) return lisp_fail("%s expects numbers", LISP_BUILTIN_NAMES[id]);
+            bool ok = false;
+            if (id == B_NUMEQ) ok = prev == d;
+            else if (id == B_LT) ok = prev < d;
+            else if (id == B_GT) ok = prev > d;
+            else if (id == B_LE) ok = prev <= d;
+            else ok = prev >= d;
+            if (!ok) return sv_nil();
+            prev = d;
+        }
+        return sv_true();
+    }
+    case B_ABS: {
+        double d;
+        if (sv_len(args) != 1 || !sv_arg_num(sv_nth(args, 0), &d)) return lisp_fail("abs expects one number");
+        return sv_num(d < 0 ? -d : d);
+    }
+    case B_CONCAT: {
+        Str s;
+        str_init(&s);
+        for (SVal *a = args; a && a->t == SV_LIST; a = a->cdr) {
+            SVal *v = a->car;
+            if (v->t == SV_STR || v->t == SV_SYM) str_addn(&s, v->str, strlen(v->str));
+            else if (v->t == SV_NUM) str_addf(&s, "%g", v->num);
+            else if (v->t != SV_NIL) {
+                str_free(&s);
+                return lisp_fail("concat expects strings");
+            }
+        }
+        SVal *r = sv_str_n(s.data ? s.data : "", s.len);
+        str_free(&s);
+        return r;
+    }
+    case B_LENGTH: {
+        SVal *v = sv_nth(args, 0);
+        if (!v) return sv_num(0);
+        if (v->t == SV_STR) return sv_num((double)strlen(v->str));
+        if (v->t == SV_LIST) return sv_num((double)sv_len(v));
+        if (v->t == SV_NIL) return sv_num(0);
+        return lisp_fail("length expects a string or list");
+    }
+    case B_SUBSTRING: {
+        const char *s;
+        double a0 = 0, a1 = -1;
+        if (!sv_arg_str(sv_nth(args, 0), &s)) return lisp_fail("substring expects a string");
+        if (sv_nth(args, 1)) sv_arg_num(sv_nth(args, 1), &a0);
+        if (sv_nth(args, 2)) sv_arg_num(sv_nth(args, 2), &a1);
+        int len = (int)strlen(s);
+        int i0 = (int)a0;
+        int i1 = (a1 < 0) ? len : (int)a1;
+        if (i0 < 0) i0 = 0;
+        if (i1 > len) i1 = len;
+        if (i1 < i0) i1 = i0;
+        return sv_str_n(s + i0, (size_t)(i1 - i0));
+    }
+    case B_STRING_EQ: {
+        const char *a, *c;
+        if (!sv_arg_str(sv_nth(args, 0), &a) || !sv_arg_str(sv_nth(args, 1), &c))
+            return lisp_fail("string= expects two strings");
+        return sv_bool(strcmp(a, c) == 0);
+    }
+    case B_NUM_TO_STR: {
+        double d;
+        if (!sv_arg_num(sv_nth(args, 0), &d)) return lisp_fail("number-to-string expects a number");
+        char buf[64];
+        if (d == (double)(long long)d) snprintf(buf, sizeof buf, "%lld", (long long)d);
+        else snprintf(buf, sizeof buf, "%g", d);
+        return sv_str(buf);
+    }
+    case B_STR_TO_NUM: {
+        const char *s;
+        if (!sv_arg_str(sv_nth(args, 0), &s)) return lisp_fail("string-to-number expects a string");
+        return sv_num(atof(s));
+    }
+    case B_FORMAT: {
+        const char *f;
+        if (!sv_arg_str(sv_nth(args, 0), &f)) return lisp_fail("format expects a format string");
+        Str out;
+        str_init(&out);
+        sv_fmt(&out, f, args && args->t == SV_LIST ? args->cdr : sv_nil());
+        SVal *r = sv_str_n(out.data ? out.data : "", out.len);
+        str_free(&out);
+        return r;
+    }
+    case B_LIST: {
+        SVal *head = NULL, *tail = NULL;
+        for (SVal *a = args; a && a->t == SV_LIST; a = a->cdr) {
+            SVal *cell = sv_cons(a->car, sv_nil());
+            if (!head) head = cell;
+            else tail->cdr = cell;
+            tail = cell;
+        }
+        return head ? head : sv_nil();
+    }
+    case B_CAR: {
+        SVal *v = sv_nth(args, 0);
+        if (!v || v->t != SV_LIST) return sv_nil();
+        return v->car;
+    }
+    case B_CDR: {
+        SVal *v = sv_nth(args, 0);
+        if (!v || v->t != SV_LIST) return sv_nil();
+        return v->cdr ? v->cdr : sv_nil();
+    }
+    case B_CONS: {
+        SVal *v = sv_cons(sv_nth(args, 0) ? sv_nth(args, 0) : sv_nil(),
+                          sv_nth(args, 1) ? sv_nth(args, 1) : sv_nil());
+        return v;
+    }
+    case B_APPEND: {
+        SVal *head = NULL, *tail = NULL;
+        for (SVal *a = args; a && a->t == SV_LIST; a = a->cdr) {
+            SVal *l = a->car;
+            for (SVal *e = l; e && e->t == SV_LIST; e = e->cdr) {
+                SVal *cell = sv_cons(e->car, sv_nil());
+                if (!head) head = cell;
+                else tail->cdr = cell;
+                tail = cell;
+            }
+        }
+        return head ? head : sv_nil();
+    }
+    case B_NTH: {
+        double d;
+        if (!sv_arg_num(sv_nth(args, 0), &d)) return lisp_fail("nth expects a number");
+        SVal *v = sv_nth(sv_nth(args, 1), (int)d);
+        return v ? v : sv_nil();
+    }
+    case B_REVERSE: {
+        SVal *head = NULL;
+        for (SVal *a = sv_nth(args, 0); a && a->t == SV_LIST; a = a->cdr) {
+            head = sv_cons(a->car, head ? head : sv_nil());
+        }
+        return head ? head : sv_nil();
+    }
+    case B_MAPC: case B_MAP: {
+        SVal *fn = sv_nth(args, 0);
+        SVal *list = sv_nth(args, 1);
+        SVal *head = NULL, *tail = NULL;
+        for (SVal *a = list; a && a->t == SV_LIST; a = a->cdr) {
+            SVal *call_args = sv_cons(a->car, sv_nil());
+            SVal *r = sv_apply(fn, call_args, g_lisp_env);
+            if (g_lisp_err_flag) return sv_nil();
+            if (id == B_MAP) {
+                SVal *cell = sv_cons(r, sv_nil());
+                if (!head) head = cell;
+                else tail->cdr = cell;
+                tail = cell;
+            }
+        }
+        if (id == B_MAPC) return list ? list : sv_nil();
+        return head ? head : sv_nil();
+    }
+    case B_APPLY: {
+        SVal *fn = sv_nth(args, 0);
+        SVal *list = sv_nth(args, 1);
+        return sv_apply(fn, list ? list : sv_nil(), g_lisp_env);
+    }
+    case B_FUNCALL: {
+        SVal *fn = sv_nth(args, 0);
+        SVal *rest = args && args->t == SV_LIST ? args->cdr : sv_nil();
+        return sv_apply(fn, rest, g_lisp_env);
+    }
+    case B_MESSAGE: case B_PRINC: case B_PRINT: {
+        Str out;
+        str_init(&out);
+        for (SVal *a = args; a && a->t == SV_LIST; a = a->cdr) {
+            SVal *v = a->car;
+            if (v->t == SV_STR || v->t == SV_SYM) str_add(&out, v->str);
+            else if (v->t == SV_NUM) str_addf(&out, "%g", v->num);
+            else if (v->t == SV_NIL) str_add(&out, "nil");
+            else str_add(&out, "(list)");
+        }
+        if (ed) {
+            snprintf(ed->echo, sizeof ed->echo, "%s", out.data ? out.data : "");
+            ed->echo_error = (id == B_ERROR);
+        }
+        if (id == B_PRINT) {
+            printf("%s\n", out.data ? out.data : "");
+            fflush(stdout);
+        }
+        SVal *r = sv_str_n(out.data ? out.data : "", out.len);
+        str_free(&out);
+        return r;
+    }
+    case B_INSERT: {
+        const char *s;
+        if (!ed || !b || !w) return lisp_fail("insert: no current buffer");
+        if (!sv_arg_str(sv_nth(args, 0), &s)) return lisp_fail("insert expects a string");
+        edit_insert(ed, b, w->point, s, strlen(s));
+        w->point += (int)strlen(s);
+        return sv_num((double)w->point);
+    }
+    case B_GOTO_CHAR: {
+        double d;
+        if (!w || !b) return lisp_fail("goto-char: no current buffer");
+        if (!sv_arg_num(sv_nth(args, 0), &d)) return lisp_fail("goto-char expects a number");
+        int p = (int)d;
+        if (p < 0) p = 0;
+        if ((size_t)p > b->len) p = (int)b->len;
+        w->point = p;
+        return sv_num((double)p);
+    }
+    case B_POINT:
+        return sv_num(w ? (double)w->point : 0.0);
+    case B_BUFFER_STRING:
+        if (!b) return sv_str("");
+        return sv_str_n(b->text ? b->text : "", b->len);
+    case B_BUFFER_NAME:
+        return sv_str(b ? b->name : "");
+    case B_LINE_COUNT:
+        return sv_num(b ? (double)line_count_of(b) : 0.0);
+    case B_CURRENT_LINE:
+        return sv_num((w && b) ? (double)(line_number_of(b, w->point) + 1) : 1.0);
+    case B_BUFFER_MODIFIED:
+        return sv_bool(b ? b->modified : false);
+    case B_SET_MODIFIED: {
+        if (!b) return sv_nil();
+        b->modified = sv_truthy(sv_nth(args, 0));
+        return sv_bool(b->modified);
+    }
+    case B_SAVE_BUFFER: {
+        if (!ed || !b) return lisp_fail("save-buffer: no current buffer");
+        char err[256];
+        err[0] = 0;
+        const char *p = NULL;
+        if (sv_nth(args, 0)) sv_arg_str(sv_nth(args, 0), &p);
+        if (!buf_save_to(ed, b, p, err, sizeof err)) return lisp_fail("%s", err);
+        return sv_true();
+    }
+    case B_OPEN_FILE: {
+        const char *p;
+        if (!ed) return lisp_fail("open-file: no editor");
+        if (!sv_arg_str(sv_nth(args, 0), &p)) return lisp_fail("open-file expects a path");
+        char err[256];
+        err[0] = 0;
+        Buffer *nb = buf_open_path(ed, p, err, sizeof err, NULL);
+        if (!nb) return lisp_fail("%s", err);
+        ed_show_buffer(ed, nb, nb->len);
+        return sv_true();
+    }
+    case B_SET_BUFFER_MODE: {
+        const char *m;
+        if (!b) return lisp_fail("set-buffer-mode: no current buffer");
+        if (!sv_arg_str(sv_nth(args, 0), &m)) return lisp_fail("set-buffer-mode expects a mode name");
+        buf_set_mode(b, m);
+        return sv_true();
+    }
+    case B_SEARCH_FORWARD: {
+        const char *s;
+        if (!b || !w) return lisp_fail("search-forward: no current buffer");
+        if (!sv_arg_str(sv_nth(args, 0), &s)) return lisp_fail("search-forward expects a string");
+        int pos = buf_find_from(b, s, strlen(s), w->point, true);
+        if (pos < 0) return sv_nil();
+        w->point = pos + (int)strlen(s);
+        return sv_num((double)w->point);
+    }
+    case B_REPLACE_ALL: {
+        const char *from, *to;
+        if (!ed || !b) return lisp_fail("replace-all: no current buffer");
+        if (!sv_arg_str(sv_nth(args, 0), &from) || !sv_arg_str(sv_nth(args, 1), &to))
+            return lisp_fail("replace-all expects two strings");
+        size_t fl = strlen(from), tl = strlen(to);
+        if (fl == 0) return sv_num(0);
+        int count = 0;
+        int pos = 0;
+        edit_begin(ed);
+        while (pos <= (int)b->len - (int)fl) {
+            int hit = buf_find_from(b, from, fl, pos, false);
+            if (hit < 0) break;
+            edit_delete(ed, b, hit, fl);
+            edit_insert(ed, b, hit, to, tl);
+            pos = hit + (int)tl;
+            count++;
+        }
+        edit_end(ed, b);
+        return sv_num((double)count);
+    }
+    case B_DELETE_REGION: {
+        double s0, s1;
+        if (!ed || !b) return lisp_fail("delete-region: no current buffer");
+        if (!sv_arg_num(sv_nth(args, 0), &s0) || !sv_arg_num(sv_nth(args, 1), &s1))
+            return lisp_fail("delete-region expects two numbers");
+        int a = (int)s0, c = (int)s1;
+        if (a > c) { int t = a; a = c; c = t; }
+        if (a < 0) a = 0;
+        if ((size_t)c > b->len) c = (int)b->len;
+        edit_delete(ed, b, a, (size_t)(c - a));
+        if (w) {
+            w->point = a;
+        }
+        return sv_num((double)(c - a));
+    }
+    case B_DEFINE_KEY: {
+        const char *map, *seq, *cmd;
+        if (!ed) return lisp_fail("define-key: no editor");
+        if (!sv_arg_str(sv_nth(args, 0), &map) || !sv_arg_str(sv_nth(args, 1), &seq) || !sv_arg_str(sv_nth(args, 2), &cmd))
+            return lisp_fail("define-key expects (define-key \"map\" \"keys\" \"command\")");
+        Keymap *k = NULL;
+        if (strcmp(map, "global") == 0) k = &ed->global;
+        else k = ed_mode_map(ed, map, true);
+        if (!k) return lisp_fail("define-key: unknown keymap %s", map);
+        keymap_add(k, seq, cmd);
+        return sv_true();
+    }
+    case B_GLOBAL_SET_KEY: {
+        const char *seq, *cmd;
+        if (!ed) return lisp_fail("global-set-key: no editor");
+        if (!sv_arg_str(sv_nth(args, 0), &seq) || !sv_arg_str(sv_nth(args, 1), &cmd))
+            return lisp_fail("global-set-key expects a key sequence and a command");
+        keymap_add(&ed->global, seq, cmd);
+        return sv_true();
+    }
+    case B_LOCAL_SET_KEY: {
+        const char *seq, *cmd;
+        if (!ed) return lisp_fail("local-set-key: no editor");
+        if (!sv_arg_str(sv_nth(args, 0), &seq) || !sv_arg_str(sv_nth(args, 1), &cmd))
+            return lisp_fail("local-set-key expects a key sequence and a command");
+        Keymap *k = ed_mode_map(ed, b ? b->mode : "fundamental", true);
+        if (!k) return lisp_fail("local-set-key: no mode keymap available");
+        keymap_add(k, seq, cmd);
+        return sv_true();
+    }
+    case B_ADD_HOOK: {
+        const char *hook;
+        if (!sv_arg_str(sv_nth(args, 0), &hook)) return lisp_fail("add-hook expects a hook name");
+        int which = -1;
+        if (strcmp(hook, "before-save") == 0) which = CE_HOOK_BEFORE_SAVE;
+        else if (strcmp(hook, "after-save") == 0) which = CE_HOOK_AFTER_SAVE;
+        else if (strcmp(hook, "on-open") == 0) which = CE_HOOK_ON_OPEN;
+        if (which < 0) return lisp_fail("add-hook: unknown hook %s", hook);
+        SVal *fn = sv_nth(args, 1);
+        if (!fn || fn->t != SV_FUNC) return lisp_fail("add-hook expects a lambda");
+        g_hooks[which] = sv_cons(fn, g_hooks[which] ? g_hooks[which] : sv_nil());
+        return sv_true();
+    }
+    case B_RUN_HOOK: {
+        const char *hook;
+        if (!sv_arg_str(sv_nth(args, 0), &hook)) return lisp_fail("run-hook expects a hook name");
+        int which = -1;
+        if (strcmp(hook, "before-save") == 0) which = CE_HOOK_BEFORE_SAVE;
+        else if (strcmp(hook, "after-save") == 0) which = CE_HOOK_AFTER_SAVE;
+        else if (strcmp(hook, "on-open") == 0) which = CE_HOOK_ON_OPEN;
+        if (which < 0) return lisp_fail("run-hook: unknown hook %s", hook);
+        ce_run_hook(ed, which);
+        return sv_true();
+    }
+    case B_COMMAND: {
+        const char *name, *doc;
+        if (!ed) return lisp_fail("command: no editor");
+        if (!sv_arg_str(sv_nth(args, 0), &name)) return lisp_fail("command expects a name");
+        if (!sv_arg_str(sv_nth(args, 1), &doc)) doc = "";
+        SVal *fn = sv_nth(args, 2);
+        if (!fn || fn->t != SV_FUNC) return lisp_fail("command expects (command \"name\" \"doc\" (lambda ...))");
+        if (g_n_user_fns >= 64) return lisp_fail("too many user commands (max 64)");
+        g_user_fns[g_n_user_fns] = fn;
+        int src_id = g_n_user_fns++;
+        /* registered by the command layer */
+        for (int i = 0; i < ed->ncmds; i++) {
+            if (strcmp(ed->cmds[i].name, name) == 0) {
+                snprintf(ed->cmds[i].doc, sizeof ed->cmds[i].doc, "%s", doc);
+                ed->cmds[i].user = true;
+                ed->cmds[i].src_id = src_id;
+                ed->cmds[i].fn_id = -1;
+                return sv_true();
+            }
+        }
+        if (ed->ncmds == ed->cmdcap) {
+            ed->cmdcap = ed->cmdcap ? ed->cmdcap * 2 : 128;
+            ed->cmds = (Cmd *)xrealloc(ed->cmds, (size_t)ed->cmdcap * sizeof(Cmd));
+        }
+        Cmd *c = &ed->cmds[ed->ncmds++];
+        snprintf(c->name, sizeof c->name, "%s", name);
+        snprintf(c->doc, sizeof c->doc, "%s", doc);
+        c->user = true;
+        c->src_id = src_id;
+        c->fn_id = -1;
+        return sv_true();
+    }
+    case B_LOAD_FILE: {
+        const char *p;
+        if (!sv_arg_str(sv_nth(args, 0), &p)) return lisp_fail("load-file expects a path");
+        char expanded[2048];
+        path_expand(p, expanded, sizeof expanded);
+        char *data = NULL;
+        size_t len = 0;
+        if (file_read_all(expanded, &data, &len, NULL) != 0) return lisp_fail("cannot read %s", expanded);
+        LispParser lp;
+        lp.src = data;
+        lp.pos = 0;
+        lp.len = len;
+        lp.err = false;
+        lp.errmsg[0] = 0;
+        SVal *last = sv_nil();
+        for (;;) {
+            lp_skip(&lp);
+            if (lp.pos >= lp.len) break;
+            SVal *ex = lp_expr(&lp);
+            if (lp.err) {
+                free(data);
+                return lisp_fail("%s", lp.errmsg);
+            }
+            last = sv_eval(ex, g_lisp_env);
+            if (g_lisp_err_flag) {
+                free(data);
+                return sv_nil();
+            }
+        }
+        free(data);
+        return last;
+    }
+    case B_EVAL: {
+        SVal *v = sv_nth(args, 0);
+        if (!v) return sv_nil();
+        if (v->t == SV_STR) {
+            LispParser lp;
+            lp.src = v->str;
+            lp.pos = 0;
+            lp.len = strlen(v->str);
+            lp.err = false;
+            lp.errmsg[0] = 0;
+            SVal *ex = lp_expr(&lp);
+            if (lp.err) return lisp_fail("%s", lp.errmsg);
+            return sv_eval(ex, g_lisp_env);
+        }
+        return sv_eval(v, g_lisp_env);
+    }
+    case B_GETENV: {
+        const char *name;
+        if (!sv_arg_str(sv_nth(args, 0), &name)) return lisp_fail("getenv expects a variable name");
+        const char *v = getenv(name);
+        return v ? sv_str(v) : sv_nil();
+    }
+    case B_ERROR: {
+        Str out;
+        str_init(&out);
+        for (SVal *a = args; a && a->t == SV_LIST; a = a->cdr) {
+            SVal *v = a->car;
+            if (v->t == SV_STR || v->t == SV_SYM) str_add(&out, v->str);
+            else if (v->t == SV_NUM) str_addf(&out, "%g", v->num);
+        }
+        SVal *r = lisp_fail("%s", out.data ? out.data : "error");
+        str_free(&out);
+        return r;
+    }
+    case B_EXIT:
+        if (ed) ed->quit = true;
+        return sv_nil();
+    case B_CURRENT_DATE: {
+        time_t t = time(NULL);
+        struct tm tmv;
+        localtime_r(&t, &tmv);
+        char buf[32];
+        strftime(buf, sizeof buf, "%Y-%m-%d", &tmv);
+        return sv_str(buf);
+    }
+    case B_LINE_START:
+        return sv_num((w && b) ? (double)line_start_of(b, w->point) : 0.0);
+    case B_LINE_END:
+        return sv_num((w && b) ? (double)line_end_of(b, w->point) : 0.0);
+    case B_UPCASE: case B_DOWNCASE: {
+        const char *s;
+        if (!sv_arg_str(sv_nth(args, 0), &s)) return lisp_fail("%s expects a string", LISP_BUILTIN_NAMES[id]);
+        char *tmp = xstrdup(s);
+        for (char *q = tmp; *q; q++) {
+            char ch = *q;
+            *q = (char)(id == B_UPCASE ? toupper((unsigned char)ch) : tolower((unsigned char)ch));
+        }
+        SVal *r = sv_str(tmp);
+        free(tmp);
+        return r;
+    }
+    case B_BUFFER_NAMES: {
+        SVal *head = NULL, *tail = NULL;
+        for (Buffer *bb = ed ? ed->bufs : NULL; bb; bb = bb->next) {
+            SVal *cell = sv_cons(sv_str(bb->name), sv_nil());
+            if (!head) head = cell;
+            else tail->cdr = cell;
+            tail = cell;
+        }
+        return head ? head : sv_nil();
+    }
+    default:
+        return lisp_fail("unknown builtin");
+    }
+}
+
+/* ---- evaluator ----------------------------------------------------------- */
+
+static SVal *sv_eval_body(SVal *body, Env *env) {
+    SVal *res = sv_nil();
+    for (SVal *b = body; b && b->t == SV_LIST; b = b->cdr) {
+        res = sv_eval(b->car, env);
+        if (g_lisp_err_flag) return sv_nil();
+    }
+    return res;
+}
+
+static SVal *sv_make_lambda(SVal *params, SVal *body, Env *env) {
+    SVal *fn = (SVal *)lisp_alloc(sizeof(SVal));
+    fn->t = SV_FUNC;
+    fn->params = params;
+    fn->body = body;
+    fn->env = env;
+    return fn;
+}
+
+static SVal *sv_apply(SVal *fn, SVal *args, Env *caller) {
+    (void)caller;
+    if (!fn || fn->t == SV_NIL) return lisp_fail("attempt to call nil");
+    if (fn->t == SV_BUILTIN) return lisp_call_builtin(fn->builtin, args);
+    if (fn->t == SV_FUNC) {
+        Env *frame = (Env *)lisp_alloc(sizeof(Env));
+        frame->parent = fn->env ? fn->env : g_lisp_env;
+        SVal *p = fn->params;
+        SVal *a = args;
+        Env *bindings = frame;
+        while (p && p->t == SV_LIST) {
+            SVal *val = (a && a->t == SV_LIST) ? a->car : sv_nil();
+            if (p->car && p->car->t == SV_SYM) bindings = env_push(bindings, p->car->str, val);
+            p = p->cdr;
+            if (a && a->t == SV_LIST) a = a->cdr;
+        }
+        return sv_eval_body(fn->body, bindings);
+    }
+    return lisp_fail("not a function: %s", fn->t == SV_SYM ? fn->str : "value");
+}
+
+static SVal *sv_eval(SVal *x, Env *env) {
+    if (!x) return sv_nil();
+    if (x->t == SV_SYM) {
+        SVal *v = env_lookup(env, x->str);
+        if (v) return v;
+        if (lisp_get_editor_var(g_lisp_ed, x->str, &v)) return v;
+        return lisp_fail("unbound variable: %s", x->str);
+    }
+    if (x->t != SV_LIST) return x;
+    SVal *head = x->car;
+    SVal *args = x->cdr;
+    if (head && head->t == SV_SYM) {
+        const char *f = head->str;
+        if (strcmp(f, "quote") == 0) {
+            return args && args->t == SV_LIST ? args->car : sv_nil();
+        }
+        if (strcmp(f, "setq") == 0) {
+            SVal *res = sv_nil();
+            SVal *a = args;
+            while (a && a->t == SV_LIST && a->cdr && a->cdr->t == SV_LIST) {
+                SVal *name = a->car;
+                SVal *val = sv_eval(a->cdr->car, env);
+                if (g_lisp_err_flag) return sv_nil();
+                if (name->t == SV_SYM) {
+                    env_set(env, name->str, val);
+                    lisp_set_editor_var(g_lisp_ed, name->str, val);
+                }
+                res = val;
+                a = a->cdr->cdr;
+            }
+            return res;
+        }
+        if (strcmp(f, "defvar") == 0) {
+            SVal *name = sv_nth(args, 0);
+            if (!name || name->t != SV_SYM) return lisp_fail("defvar expects a symbol");
+            if (env_lookup(env, name->str)) return sv_nil();
+            SVal *val = sv_nth(args, 1);
+            SVal *ev = val ? sv_eval(val, env) : sv_nil();
+            if (g_lisp_err_flag) return sv_nil();
+            env_set(env, name->str, ev);
+            return ev;
+        }
+        if (strcmp(f, "set") == 0) {
+            SVal *name = sv_eval(sv_nth(args, 0), env);
+            SVal *val = sv_eval(sv_nth(args, 1), env);
+            if (g_lisp_err_flag) return sv_nil();
+            if (name && name->t == SV_SYM) {
+                env_set(env, name->str, val);
+                lisp_set_editor_var(g_lisp_ed, name->str, val);
+            }
+            return val;
+        }
+        if (strcmp(f, "if") == 0) {
+            SVal *cond = sv_eval(sv_nth(args, 0), env);
+            if (g_lisp_err_flag) return sv_nil();
+            if (sv_truthy(cond)) return sv_eval(sv_nth(args, 1), env);
+            SVal *alt = sv_nth(args, 2);
+            return alt ? sv_eval(alt, env) : sv_nil();
+        }
+        if (strcmp(f, "when") == 0 || strcmp(f, "unless") == 0) {
+            SVal *cond = sv_eval(sv_nth(args, 0), env);
+            if (g_lisp_err_flag) return sv_nil();
+            bool want = strcmp(f, "when") == 0;
+            if (sv_truthy(cond) == want) return sv_eval_body(args && args->t == SV_LIST ? args->cdr : sv_nil(), env);
+            return sv_nil();
+        }
+        if (strcmp(f, "cond") == 0) {
+            for (SVal *cl = args; cl && cl->t == SV_LIST; cl = cl->cdr) {
+                SVal *clause = cl->car;
+                if (!clause || clause->t != SV_LIST) continue;
+                SVal *test = sv_eval(clause->car, env);
+                if (g_lisp_err_flag) return sv_nil();
+                if (sv_truthy(test)) {
+                    if (clause->cdr && clause->cdr->t == SV_LIST) return sv_eval_body(clause->cdr, env);
+                    return test;
+                }
+            }
+            return sv_nil();
+        }
+        if (strcmp(f, "and") == 0) {
+            SVal *res = sv_true();
+            for (SVal *a = args; a && a->t == SV_LIST; a = a->cdr) {
+                res = sv_eval(a->car, env);
+                if (g_lisp_err_flag) return sv_nil();
+                if (!sv_truthy(res)) return sv_nil();
+            }
+            return res;
+        }
+        if (strcmp(f, "or") == 0) {
+            for (SVal *a = args; a && a->t == SV_LIST; a = a->cdr) {
+                SVal *res = sv_eval(a->car, env);
+                if (g_lisp_err_flag) return sv_nil();
+                if (sv_truthy(res)) return res;
+            }
+            return sv_nil();
+        }
+        if (strcmp(f, "not") == 0 || strcmp(f, "null") == 0) {
+            SVal *v = sv_eval(sv_nth(args, 0), env);
+            if (g_lisp_err_flag) return sv_nil();
+            return sv_bool(!sv_truthy(v));
+        }
+        if (strcmp(f, "progn") == 0) return sv_eval_body(args, env);
+        if (strcmp(f, "while") == 0) {
+            SVal *cond = sv_nth(args, 0);
+            SVal *body = args && args->t == SV_LIST ? args->cdr : sv_nil();
+            long iters = 0;
+            for (;;) {
+                SVal *c = sv_eval(cond, env);
+                if (g_lisp_err_flag) return sv_nil();
+                if (!sv_truthy(c)) break;
+                sv_eval_body(body, env);
+                if (g_lisp_err_flag) return sv_nil();
+                if (++iters > 1000000) return lisp_fail("while loop exceeded 1000000 iterations");
+            }
+            return sv_nil();
+        }
+        if (strcmp(f, "let") == 0) {
+            SVal *bindings = sv_nth(args, 0);
+            Env *frame = env;
+            for (SVal *p = bindings; p && p->t == SV_LIST; p = p->cdr) {
+                SVal *pair = p->car;
+                if (!pair || pair->t != SV_LIST || !pair->car || pair->car->t != SV_SYM) continue;
+                SVal *val = pair->cdr && pair->cdr->t == SV_LIST ? sv_eval(pair->cdr->car, env) : sv_nil();
+                if (g_lisp_err_flag) return sv_nil();
+                frame = env_push(frame, pair->car->str, val);
+            }
+            return sv_eval_body(args && args->t == SV_LIST ? args->cdr : sv_nil(), frame);
+        }
+        if (strcmp(f, "lambda") == 0) {
+            SVal *params = sv_nth(args, 0);
+            SVal *body = args && args->t == SV_LIST ? args->cdr : sv_nil();
+            return sv_make_lambda(params ? params : sv_nil(), body, env);
+        }
+        if (strcmp(f, "function") == 0) {
+            SVal *v = sv_nth(args, 0);
+            if (v && v->t == SV_SYM) return sv_eval(v, env);
+            return v ? v : sv_nil();
+        }
+        if (strcmp(f, "defun") == 0) {
+            SVal *name = sv_nth(args, 0);
+            if (!name || name->t != SV_SYM) return lisp_fail("defun expects a name");
+            SVal *params = sv_nth(args, 1);
+            SVal *body = args && args->t == SV_LIST ? args->cdr && args->cdr->t == SV_LIST ? args->cdr->cdr : sv_nil() : sv_nil();
+            SVal *fn = sv_make_lambda(params ? params : sv_nil(), body, env);
+            env_set(env, name->str, fn);
+            return fn;
+        }
+    }
+    SVal *fn = sv_eval(head, env);
+    if (g_lisp_err_flag) return sv_nil();
+    SVal *eargs = sv_nil();
+    SVal *tail = NULL;
+    for (SVal *a = args; a && a->t == SV_LIST; a = a->cdr) {
+        SVal *v = sv_eval(a->car, env);
+        if (g_lisp_err_flag) return sv_nil();
+        SVal *cell = sv_cons(v, sv_nil());
+        if (!tail) {
+            eargs = cell;
+            tail = cell;
+        } else {
+            tail->cdr = cell;
+            tail = cell;
+        }
+    }
+    return sv_apply(fn, eargs, env);
+}
+
+/* ---- public entry points ------------------------------------------------- */
+
+static void lisp_print_val(Str *out, SVal *v) {
+    if (!v || v->t == SV_NIL) {
+        str_add(out, "nil");
+        return;
+    }
+    switch (v->t) {
+    case SV_NUM:
+        if (v->num == (double)(long long)v->num) str_addf(out, "%lld", (long long)v->num);
+        else str_addf(out, "%g", v->num);
+        break;
+    case SV_STR:
+        str_addc(out, '"');
+        for (const char *p = v->str; *p; p++) {
+            if (*p == '\n') str_add(out, "\\n");
+            else if (*p == '\t') str_add(out, "\\t");
+            else if (*p == '"') str_add(out, "\\\"");
+            else if (*p == '\\') str_add(out, "\\\\");
+            else str_addc(out, *p);
+        }
+        str_addc(out, '"');
+        break;
+    case SV_SYM:
+        str_add(out, v->str);
+        break;
+    case SV_LIST: {
+        str_addc(out, '(');
+        bool first = true;
+        for (SVal *a = v; a && a->t == SV_LIST; a = a->cdr) {
+            if (!first) str_addc(out, ' ');
+            first = false;
+            lisp_print_val(out, a->car);
+        }
+        str_addc(out, ')');
+        break;
+    }
+    case SV_FUNC:
+        str_add(out, "#<lambda>");
+        break;
+    case SV_BUILTIN:
+        str_add(out, "#<builtin>");
+        break;
+    default:
+        str_add(out, "nil");
+        break;
+    }
+}
+
+static void lisp_register_builtins(void) {
+    g_lisp_env = (Env *)lisp_alloc(sizeof(Env));
+    g_lisp_env->parent = NULL;
+    g_lisp_tail = g_lisp_env;
+    for (int i = 0; i < B_NBUILTINS; i++) {
+        SVal *v = (SVal *)lisp_alloc(sizeof(SVal));
+        v->t = SV_BUILTIN;
+        v->builtin = i;
+        g_lisp_env = env_push(g_lisp_env, LISP_BUILTIN_NAMES[i], v);
+    }
+}
+
+/* Evaluate every expression in `src`. Returns the last value (or nil) and sets
+ * *err (if non-NULL) to an error message when evaluation failed. */
+static SVal *lisp_eval_string(Editor *ed, const char *src, char *err, size_t errsz) {
+    g_lisp_ed = ed;
+    if (err && errsz) err[0] = 0;
+    g_lisp_err_flag = false;
+    g_lisp_err[0] = 0;
+    if (!g_lisp_env) lisp_register_builtins();
+    LispParser lp;
+    lp.src = src;
+    lp.pos = 0;
+    lp.len = strlen(src);
+    lp.err = false;
+    lp.errmsg[0] = 0;
+    SVal *last = sv_nil();
+    for (;;) {
+        lp_skip(&lp);
+        if (lp.pos >= lp.len) break;
+        SVal *ex = lp_expr(&lp);
+        if (lp.err) {
+            if (err && errsz) snprintf(err, errsz, "%s", lp.errmsg);
+            return sv_nil();
+        }
+        last = sv_eval(ex, g_lisp_env);
+        if (g_lisp_err_flag) {
+            if (err && errsz) snprintf(err, errsz, "%s", g_lisp_err);
+            return sv_nil();
+        }
+    }
+    return last;
+}
+
+static void ce_run_hook(Editor *ed, int which) {
+    if (which < 0 || which >= CE_HOOK_NHOOKS) return;
+    g_lisp_ed = ed;
+    SVal *h = g_hooks[which];
+    for (SVal *a = h; a && a->t == SV_LIST; a = a->cdr) {
+        g_lisp_err_flag = false;
+        sv_apply(a->car, sv_nil(), g_lisp_env);
+        if (g_lisp_err_flag) {
+            ed_error(ed, "hook error: %s", g_lisp_err);
+            g_lisp_err_flag = false;
+        }
+    }
+}
+
+static bool lisp_call_user_command(Editor *ed, int idx) {
+    if (idx < 0 || idx >= g_n_user_fns) return false;
+    g_lisp_ed = ed;
+    g_lisp_err_flag = false;
+    sv_apply(g_user_fns[idx], sv_nil(), g_lisp_env);
+    if (g_lisp_err_flag) {
+        ed_error(ed, "%s", g_lisp_err);
+        g_lisp_err_flag = false;
+    }
+    return true;
+}
+
+#endif

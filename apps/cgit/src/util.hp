@@ -1,0 +1,558 @@
+/* cgit — shared helpers: growable buffers, string vectors, filesystem.
+ *
+ * Plain C-style helpers (structs + functions) so the C+ safe-mode analyzers
+ * can follow ownership: every allocation goes through cg_alloc/cg_realloc
+ * and is released by the matching *_free function.
+ */
+#ifndef CGIT_UTIL_HP
+#define CGIT_UTIL_HP
+
+#include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <time.h>
+#include <unistd.h>
+
+#define CGIT_VERSION "0.1.0"
+
+static void *cg_alloc(size_t n) {
+    void *p = malloc(n == 0u ? 1u : n);
+    if (p == (void *)0) {
+        fprintf(stderr, "cgit: out of memory\n");
+        exit(128);
+    }
+    return p;
+}
+
+static void *cg_realloc(void *p, size_t n) {
+    void *q = realloc(p, n == 0u ? 1u : n);
+    if (q == (void *)0) {
+        fprintf(stderr, "cgit: out of memory\n");
+        exit(128);
+    }
+    return q;
+}
+
+static void cg_free(void *p) {
+    if (p != (void *)0)
+        free(p);
+}
+
+static char *cg_strdup(const char *s) {
+    size_t n;
+    char *out;
+    if (s == (const char *)0)
+        return (char *)0;
+    n = strlen(s);
+    out = (char *)cg_alloc(n + 1u);
+    memcpy(out, s, n + 1u);
+    return out;
+}
+
+static char *cg_strndup(const char *s, size_t n) {
+    char *out = (char *)cg_alloc(n + 1u);
+    if (n > 0u)
+        memcpy(out, s, n);
+    out[n] = '\0';
+    return out;
+}
+
+static char *cg_fmt(const char *fmt, ...) {
+    va_list ap;
+    va_list ap2;
+    int need;
+    char *out;
+    va_start(ap, fmt);
+    va_copy(ap2, ap);
+    need = vsnprintf((char *)0, 0, fmt, ap);
+    va_end(ap);
+    if (need < 0) {
+        va_end(ap2);
+        return cg_strdup("");
+    }
+    out = (char *)cg_alloc((size_t)need + 1u);
+    vsnprintf(out, (size_t)need + 1u, fmt, ap2);
+    va_end(ap2);
+    return out;
+}
+
+static int cg_streq(const char *a, const char *b) {
+    if (a == (const char *)0 || b == (const char *)0)
+        return 0;
+    return strcmp(a, b) == 0;
+}
+
+static int cg_startswith(const char *s, const char *prefix) {
+    size_t n = strlen(prefix);
+    return strncmp(s, prefix, n) == 0;
+}
+
+static int cg_endswith(const char *s, const char *suffix) {
+    size_t sn = strlen(s);
+    size_t xn = strlen(suffix);
+    if (xn > sn)
+        return 0;
+    return strcmp(s + sn - xn, suffix) == 0;
+}
+
+static int cg_hexval(int c) {
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if (c >= 'a' && c <= 'f')
+        return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F')
+        return c - 'A' + 10;
+    return -1;
+}
+
+/* ---------------------------------------------------------------- Buf ---- */
+
+struct Buf {
+    unsigned char *data;
+    size_t len;
+    size_t cap;
+};
+
+static void buf_init(struct Buf *b) {
+    b->data = (unsigned char *)0;
+    b->len = 0u;
+    b->cap = 0u;
+}
+
+static void buf_free(struct Buf *b) {
+    cg_free(b->data);
+    b->data = (unsigned char *)0;
+    b->len = 0u;
+    b->cap = 0u;
+}
+
+static void buf_clear(struct Buf *b) { b->len = 0u; }
+
+static int buf_reserve(struct Buf *b, size_t need) {
+    size_t next;
+    unsigned char *p;
+    if (need <= b->cap)
+        return 0;
+    next = b->cap == 0u ? 64u : b->cap;
+    while (next < need) {
+        if (next > ((size_t)-1) / 2u)
+            return -1;
+        next *= 2u;
+    }
+    p = (unsigned char *)cg_realloc(b->data, next);
+    b->data = p;
+    b->cap = next;
+    return 0;
+}
+
+static int buf_add(struct Buf *b, const void *src, size_t n) {
+    if (n == 0u)
+        return 0;
+    if (buf_reserve(b, b->len + n) != 0)
+        return -1;
+    memcpy(b->data + b->len, src, n);
+    b->len += n;
+    return 0;
+}
+
+static int buf_addc(struct Buf *b, int c) {
+    unsigned char ch = (unsigned char)c;
+    if (buf_reserve(b, b->len + 1u) != 0)
+        return -1;
+    b->data[b->len] = ch;
+    b->len += 1u;
+    return 0;
+}
+
+static int buf_adds(struct Buf *b, const char *s) {
+    return buf_add(b, s, strlen(s));
+}
+
+static int buf_addf(struct Buf *b, const char *fmt, ...) {
+    va_list ap;
+    va_list ap2;
+    int need;
+    if (buf_reserve(b, b->len + 128u) != 0)
+        return -1;
+    va_start(ap, fmt);
+    va_copy(ap2, ap);
+    need = vsnprintf((char *)b->data + b->len, b->cap - b->len, fmt, ap);
+    va_end(ap);
+    if (need < 0) {
+        va_end(ap2);
+        return -1;
+    }
+    if ((size_t)need + 1u > b->cap - b->len) {
+        if (buf_reserve(b, b->len + (size_t)need + 1u) != 0) {
+            va_end(ap2);
+            return -1;
+        }
+        vsnprintf((char *)b->data + b->len, b->cap - b->len, fmt, ap2);
+    }
+    va_end(ap2);
+    b->len += (size_t)need;
+    return 0;
+}
+
+static int buf_add_be32(struct Buf *b, uint32_t v) {
+    unsigned char t[4];
+    t[0] = (unsigned char)((v >> 24) & 0xffu);
+    t[1] = (unsigned char)((v >> 16) & 0xffu);
+    t[2] = (unsigned char)((v >> 8) & 0xffu);
+    t[3] = (unsigned char)(v & 0xffu);
+    return buf_add(b, t, 4u);
+}
+
+static uint32_t cg_be32(const unsigned char *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+/* NUL-terminates the buffer (without counting the terminator in len). */
+static const char *buf_cstr(struct Buf *b) {
+    if (buf_reserve(b, b->len + 1u) != 0)
+        return "";
+    b->data[b->len] = '\0';
+    return (const char *)b->data;
+}
+
+/* ------------------------------------------------------------- StrVec ---- */
+
+struct StrVec {
+    char **items;
+    size_t count;
+    size_t cap;
+};
+
+static void sv_init(struct StrVec *v) {
+    v->items = (char **)0;
+    v->count = 0u;
+    v->cap = 0u;
+}
+
+static void sv_free(struct StrVec *v) {
+    size_t i;
+    for (i = 0; i < v->count; i++)
+        cg_free(v->items[i]);
+    cg_free(v->items);
+    v->items = (char **)0;
+    v->count = 0u;
+    v->cap = 0u;
+}
+
+static void sv_clear(struct StrVec *v) {
+    size_t i;
+    for (i = 0; i < v->count; i++)
+        cg_free(v->items[i]);
+    v->count = 0u;
+}
+
+static int sv_reserve(struct StrVec *v, size_t want) {
+    size_t next;
+    char **grown;
+    if (want <= v->cap)
+        return 0;
+    next = v->cap == 0u ? 8u : v->cap;
+    while (next < want) {
+        if (next > ((size_t)-1) / 2u)
+            return -1;
+        next *= 2u;
+    }
+    grown = (char **)cg_realloc(v->items, next * sizeof(char *));
+    v->items = grown;
+    v->cap = next;
+    return 0;
+}
+
+static int sv_push(struct StrVec *v, const char *s) {
+    if (sv_reserve(v, v->count + 1u) != 0)
+        return -1;
+    v->items[v->count] = cg_strdup(s);
+    v->count += 1u;
+    return 0;
+}
+
+static int sv_push_take(struct StrVec *v, char *s) {
+    if (sv_reserve(v, v->count + 1u) != 0) {
+        cg_free(s);
+        return -1;
+    }
+    v->items[v->count] = s;
+    v->count += 1u;
+    return 0;
+}
+
+static int sv_find(struct StrVec *v, const char *s) {
+    size_t i;
+    for (i = 0; i < v->count; i++)
+        if (cg_streq(v->items[i], s))
+            return (int)i;
+    return -1;
+}
+
+static void sv_remove_at(struct StrVec *v, size_t index) {
+    if (index >= v->count)
+        return;
+    cg_free(v->items[index]);
+    memmove(&v->items[index], &v->items[index + 1u], (v->count - index - 1u) * sizeof(char *));
+    v->count -= 1u;
+}
+
+static int cg_cmp_strptr(const void *a, const void *b) {
+    const char *const *x = (const char *const *)a;
+    const char *const *y = (const char *const *)b;
+    return strcmp(*x, *y);
+}
+
+static void sv_sort(struct StrVec *v) {
+    if (v->count > 1u)
+        qsort(v->items, v->count, sizeof(char *), cg_cmp_strptr);
+}
+
+/* ---------------------------------------------------------- filesystem ---- */
+
+static int cg_is_dir(const char *path) {
+    struct stat st;
+    if (stat(path, &st) != 0)
+        return 0;
+    return S_ISDIR(st.st_mode) ? 1 : 0;
+}
+
+static int cg_is_file(const char *path) {
+    struct stat st;
+    if (stat(path, &st) != 0)
+        return 0;
+    return S_ISREG(st.st_mode) ? 1 : 0;
+}
+
+static int cg_is_symlink(const char *path) {
+    struct stat st;
+    if (lstat(path, &st) != 0)
+        return 0;
+    return S_ISLNK(st.st_mode) ? 1 : 0;
+}
+
+static int cg_exists(const char *path) {
+    struct stat st;
+    return lstat(path, &st) == 0 ? 1 : 0;
+}
+
+static int cg_mkdir_p(const char *path) {
+    char *copy;
+    size_t n;
+    size_t i;
+    if (path == (const char *)0 || path[0] == '\0')
+        return 0;
+    if (cg_is_dir(path))
+        return 0;
+    copy = cg_strdup(path);
+    n = strlen(copy);
+    for (i = 1u; i < n; i++) {
+        if (copy[i] == '/') {
+            copy[i] = '\0';
+            if (copy[0] != '\0' && !cg_is_dir(copy)) {
+                if (mkdir(copy, 0755) != 0 && errno != EEXIST) {
+                    cg_free(copy);
+                    return -1;
+                }
+            }
+            copy[i] = '/';
+        }
+    }
+    if (mkdir(copy, 0755) != 0 && errno != EEXIST) {
+        cg_free(copy);
+        return -1;
+    }
+    cg_free(copy);
+    return 0;
+}
+
+static char *cg_dirname(const char *path) {
+    const char *slash = strrchr(path, '/');
+    if (slash == (const char *)0)
+        return cg_strdup(".");
+    if (slash == path)
+        return cg_strdup("/");
+    return cg_strndup(path, (size_t)(slash - path));
+}
+
+static const char *cg_basename(const char *path) {
+    const char *slash = strrchr(path, '/');
+    if (slash == (const char *)0)
+        return path;
+    return slash + 1;
+}
+
+/* Ensures the parent directory of `path` exists. */
+static int cg_ensure_parent(const char *path) {
+    char *dir = cg_dirname(path);
+    int rc = cg_mkdir_p(dir);
+    cg_free(dir);
+    return rc;
+}
+
+static int cg_read_file(const char *path, struct Buf *out) {
+    FILE *f;
+    unsigned char chunk[65536];
+    size_t n;
+    buf_clear(out);
+    f = fopen(path, "rb");
+    if (f == (FILE *)0)
+        return -1;
+    while ((n = fread(chunk, 1u, sizeof(chunk), f)) > 0u) {
+        if (buf_add(out, chunk, n) != 0) {
+            fclose(f);
+            return -1;
+        }
+    }
+    fclose(f);
+    return 0;
+}
+
+static int cg_write_file(const char *path, const void *data, size_t len) {
+    FILE *f;
+    if (cg_ensure_parent(path) != 0)
+        return -1;
+    f = fopen(path, "wb");
+    if (f == (FILE *)0)
+        return -1;
+    if (len > 0u && fwrite(data, 1u, len, f) != len) {
+        fclose(f);
+        return -1;
+    }
+    if (fclose(f) != 0)
+        return -1;
+    return 0;
+}
+
+static int cg_write_text(const char *path, const char *text) {
+    return cg_write_file(path, text, strlen(text));
+}
+
+static int cg_chmod(const char *path, int exec) {
+    return chmod(path, exec ? 0755 : 0644);
+}
+
+static int cg_rm_rf(const char *path) {
+    struct stat st;
+    if (lstat(path, &st) != 0)
+        return 0;
+    if (S_ISDIR(st.st_mode)) {
+        DIR *d = opendir(path);
+        struct dirent *ent;
+        if (d != (DIR *)0) {
+            while ((ent = readdir(d)) != (struct dirent *)0) {
+                char *child;
+                if (cg_streq(ent->d_name, ".") || cg_streq(ent->d_name, ".."))
+                    continue;
+                child = cg_fmt("%s/%s", path, ent->d_name);
+                cg_rm_rf(child);
+                cg_free(child);
+            }
+            closedir(d);
+        }
+        rmdir(path);
+        return 0;
+    }
+    unlink(path);
+    return 0;
+}
+
+/* Removes `dir` if it is empty; walks upward until a non-empty dir or stop. */
+static void cg_prune_empty_dirs(const char *start, const char *stop) {
+    char *cur = cg_strdup(start);
+    size_t stoplen = strlen(stop);
+    while (strlen(cur) > stoplen) {
+        if (rmdir(cur) != 0)
+            break;
+        {
+            char *parent = cg_dirname(cur);
+            cg_free(cur);
+            cur = parent;
+        }
+    }
+    cg_free(cur);
+}
+
+static int cg_list_dir(const char *path, struct StrVec *out) {
+    DIR *d = opendir(path);
+    struct dirent *ent;
+    if (d == (DIR *)0)
+        return -1;
+    while ((ent = readdir(d)) != (struct dirent *)0) {
+        if (cg_streq(ent->d_name, ".") || cg_streq(ent->d_name, ".."))
+            continue;
+        sv_push(out, ent->d_name);
+    }
+    closedir(d);
+    sv_sort(out);
+    return 0;
+}
+
+static int cg_cmp_be(const unsigned char *a, const unsigned char *b, size_t n);
+
+/* Recursively collects relative file paths under root (sorted), skipping any
+ * directory named `.git`. */
+static void cg_walk_files_rec(const char *root, const char *rel, struct StrVec *out) {
+    char *full = rel[0] == '\0' ? cg_strdup(root) : cg_fmt("%s/%s", root, rel);
+    struct StrVec names;
+    size_t i;
+    sv_init(&names);
+    if (cg_list_dir(full, &names) == 0) {
+        for (i = 0; i < names.count; i++) {
+            const char *name = names.items[i];
+            char *child_rel;
+            char *child_full;
+            if (cg_streq(name, ".git"))
+                continue;
+            child_rel = rel[0] == '\0' ? cg_strdup(name) : cg_fmt("%s/%s", rel, name);
+            child_full = cg_fmt("%s/%s", root, child_rel);
+            if (cg_is_dir(child_full) && !cg_is_symlink(child_full))
+                cg_walk_files_rec(root, child_rel, out);
+            else
+                sv_push(out, child_rel);
+            cg_free(child_rel);
+            cg_free(child_full);
+        }
+    }
+    sv_free(&names);
+    cg_free(full);
+}
+
+static void cg_walk_files(const char *root, struct StrVec *out) {
+    cg_walk_files_rec(root, "", out);
+    sv_sort(out);
+}
+
+static char *cg_abs_path(const char *path) {
+    char cwd[4096];
+    if (path[0] == '/')
+        return cg_strdup(path);
+    if (getcwd(cwd, sizeof(cwd)) == (char *)0)
+        return cg_strdup(path);
+    if (cg_streq(path, ".") || path[0] == '\0')
+        return cg_strdup(cwd);
+    return cg_fmt("%s/%s", cwd, path);
+}
+
+/* 1 when `path` equals `root` or sits inside it (both absolute). */
+static int cg_is_within(const char *root, const char *path) {
+    size_t n = strlen(root);
+    while (n > 1u && root[n - 1u] == '/')
+        n -= 1u;
+    if (strncmp(root, path, n) != 0)
+        return 0;
+    return path[n] == '\0' || path[n] == '/';
+}
+
+static int cg_cmp_be(const unsigned char *a, const unsigned char *b, size_t n) {
+    return memcmp(a, b, n);
+}
+
+#endif

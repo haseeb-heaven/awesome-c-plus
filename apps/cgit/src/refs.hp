@@ -1,0 +1,775 @@
+/* References, reflogs, rev parsing and repository config. */
+#ifndef CGIT_REFS_HP
+#define CGIT_REFS_HP
+
+/* ------------------------------------------------------------ config ----- */
+
+static int cg_lower_eq(const char *a, const char *b) {
+    while (*a != '\0' && *b != '\0') {
+        int ca = tolower((unsigned char)*a);
+        int cb = tolower((unsigned char)*b);
+        if (ca != cb)
+            return 0;
+        a++;
+        b++;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+/* Reads the effective value for a dotted key: "user.name", "remote.origin.url". */
+static int conf_get(const struct Repo *r, const char *fullkey, char **out) {
+    char *path = repo_gitpath(r, "config");
+    char *text;
+    struct Buf fb;
+    char section[256];
+    char *line;
+    char *p;
+    int found = 0;
+    char lastkey[256];
+    char *value = (char *)0;
+    section[0] = '\0';
+    lastkey[0] = '\0';
+    buf_init(&fb);
+    if (cg_read_file(path, &fb) != 0) {
+        buf_free(&fb);
+        cg_free(path);
+        return -1;
+    }
+    cg_free(path);
+    text = cg_strdup(buf_cstr(&fb));
+    buf_free(&fb);
+    line = text;
+    while (line != (char *)0 && !found) {
+        char *nl = strchr(line, '\n');
+        char *next = (char *)0;
+        if (nl != (char *)0) {
+            *nl = '\0';
+            next = nl + 1;
+        }
+        p = line;
+        while (*p == ' ' || *p == '\t' || *p == '\r')
+            p++;
+        if (*p == '#' || *p == ';' || *p == '\0') {
+            line = next;
+            continue;
+        }
+        if (*p == '[') {
+            char *close = strchr(p, ']');
+            if (close != (char *)0) {
+                char *q = p + 1;
+                size_t sl = 0u;
+                *close = '\0';
+                while (q[sl] != '\0' && q[sl] != ' ' && q[sl] != '"' && sl + 1u < sizeof(section)) {
+                    section[sl] = (char)tolower((unsigned char)q[sl]);
+                    sl++;
+                }
+                section[sl] = '\0';
+                {
+                    char *quote = strchr(q, '"');
+                    if (quote != (char *)0) {
+                        char *endq = strchr(quote + 1, '"');
+                        if (endq != (char *)0 && sl + 1u + (size_t)(endq - quote - 1) + 1u < sizeof(section)) {
+                            section[sl] = '.';
+                            sl++;
+                            memcpy(section + sl, quote + 1, (size_t)(endq - quote - 1));
+                            sl += (size_t)(endq - quote - 1);
+                            section[sl] = '\0';
+                        }
+                    }
+                }
+            }
+            line = next;
+            continue;
+        }
+        {
+            char *eq = strchr(p, '=');
+            char keybuf[256];
+            char full[600];
+            if (eq == (char *)0) {
+                line = next;
+                continue;
+            }
+            *eq = '\0';
+            {
+                char *ke = eq;
+                size_t kl = 0u;
+                while (ke > p && (ke[-1] == ' ' || ke[-1] == '\t'))
+                    ke--;
+                while (p < ke && kl + 1u < sizeof(keybuf))
+                    keybuf[kl++] = (char)tolower((unsigned char)*p++);
+                keybuf[kl] = '\0';
+            }
+            snprintf(full, sizeof(full), "%s.%s", section, keybuf);
+            if (cg_lower_eq(full, fullkey)) {
+                char *vs = eq + 1;
+                char *ve;
+                while (*vs == ' ' || *vs == '\t')
+                    vs++;
+                ve = vs + strlen(vs);
+                while (ve > vs && (ve[-1] == ' ' || ve[-1] == '\t' || ve[-1] == '\r'))
+                    ve--;
+                if (ve - vs >= 2 && *vs == '"' && ve[-1] == '"') {
+                    vs++;
+                    ve--;
+                }
+                value = cg_strndup(vs, (size_t)(ve - vs));
+                found = 1;
+            }
+        }
+        line = next;
+    }
+    cg_free(text);
+    if (found) {
+        *out = value;
+        return 0;
+    }
+    return -1;
+}
+
+/* Appends (or replaces) a key in .git/config. */
+static int conf_set(const struct Repo *r, const char *section, const char *key, const char *value) {
+    char *path = repo_gitpath(r, "config");
+    struct Buf fb;
+    struct Buf out;
+    char *text;
+    char *line;
+    int replaced = 0;
+    int in_section = 0;
+    int section_seen = 0;
+    buf_init(&fb);
+    buf_init(&out);
+    if (cg_read_file(path, &fb) != 0)
+        buf_adds(&fb, "");
+    text = cg_strdup(buf_cstr(&fb));
+    buf_free(&fb);
+    line = text;
+    while (line != (char *)0) {
+        char *nl = strchr(line, '\n');
+        char *next = (char *)0;
+        if (nl != (char *)0) {
+            *nl = '\0';
+            next = nl + 1;
+        }
+        {
+            char *p = line;
+            while (*p == ' ' || *p == '\t' || *p == '\r')
+                p++;
+            if (*p == '[') {
+                char *close = strchr(p, ']');
+                if (close != (char *)0) {
+                    char saved = *close;
+                    char hdr[600];
+                    char want[600];
+                    *close = '\0';
+                    snprintf(hdr, sizeof(hdr), "%s", p + 1);
+                    snprintf(want, sizeof(want), "%s", section);
+                    in_section = cg_lower_eq(hdr, want) ? 1 : 0;
+                    if (in_section)
+                        section_seen = 1;
+                    *close = saved;
+                }
+            } else if (in_section) {
+                char *eq = strchr(p, '=');
+                if (eq != (char *)0) {
+                    char kbuf[256];
+                    size_t kl = 0u;
+                    char *q = p;
+                    while (q < eq && *q != ' ' && *q != '\t' && kl + 1u < sizeof(kbuf))
+                        kbuf[kl++] = (char)tolower((unsigned char)*q++);
+                    kbuf[kl] = '\0';
+                    if (cg_lower_eq(kbuf, key)) {
+                        buf_addf(&out, "\t%s = %s\n", key, value);
+                        replaced = 1;
+                        line = next;
+                        continue;
+                    }
+                }
+            }
+        }
+        if (line != (char *)0) {
+            buf_adds(&out, line);
+            buf_addc(&out, '\n');
+        }
+        line = next;
+    }
+    if (!replaced) {
+        if (!section_seen)
+            buf_addf(&out, "[%s]\n", section);
+        buf_addf(&out, "\t%s = %s\n", key, value);
+    }
+    {
+        int rc = cg_write_file(path, out.data, out.len);
+        buf_free(&out);
+        cg_free(text);
+        cg_free(path);
+        return rc;
+    }
+}
+
+/* --------------------------------------------------------------- refs ---- */
+
+static char *ref_trim(char *s) {
+    size_t n = strlen(s);
+    while (n > 0u && (s[n - 1u] == '\n' || s[n - 1u] == '\r' || s[n - 1u] == ' ' || s[n - 1u] == '\t'))
+        s[--n] = '\0';
+    return s;
+}
+
+/* Reads a loose ref file; returns 1 for a symbolic ref (out = target name),
+ * 2 for a direct oid (out = hex), 0 when missing. */
+static int ref_read_loose(const struct Repo *r, const char *refname, char **out) {
+    char *path = repo_gitpath(r, refname);
+    struct Buf fb;
+    int rc = 0;
+    buf_init(&fb);
+    if (cg_read_file(path, &fb) == 0) {
+        char *txt = ref_trim(cg_strdup(buf_cstr(&fb)));
+        if (cg_startswith(txt, "ref:")) {
+            char *p = txt + 4;
+            while (*p == ' ' || *p == '\t')
+                p++;
+            *out = cg_strdup(p);
+            rc = 1;
+        } else if (strlen(txt) >= 40) {
+            *out = cg_strndup(txt, 40);
+            rc = 2;
+        } else {
+            cg_free(txt);
+            rc = 0;
+        }
+        if (rc == 1)
+            cg_free(txt);
+    }
+    buf_free(&fb);
+    cg_free(path);
+    return rc;
+}
+
+static int packed_refs_lookup(const struct Repo *r, const char *refname, char **hex_out) {
+    char *path = repo_gitpath(r, "packed-refs");
+    struct Buf fb;
+    char *text;
+    char *line;
+    int found = 0;
+    buf_init(&fb);
+    if (cg_read_file(path, &fb) != 0) {
+        buf_free(&fb);
+        cg_free(path);
+        return 0;
+    }
+    cg_free(path);
+    text = cg_strdup(buf_cstr(&fb));
+    buf_free(&fb);
+    line = text;
+    while (line != (char *)0 && !found) {
+        char *nl = strchr(line, '\n');
+        char *next = (char *)0;
+        if (nl != (char *)0) {
+            *nl = '\0';
+            next = nl + 1;
+        }
+        if (line[0] != '#' && line[0] != '^' && strlen(line) > 41u && line[40] == ' ') {
+            if (cg_streq(line + 41u, refname)) {
+                *hex_out = cg_strndup(line, 40u);
+                found = 1;
+            }
+        }
+        line = next;
+    }
+    cg_free(text);
+    return found;
+}
+
+/* Resolves `refname` as a symbolic or direct ref. Returns 0 on success. */
+static int ref_resolve_exact(const struct Repo *r, const char *refname, struct Oid *out) {
+    char *val = (char *)0;
+    int kind = ref_read_loose(r, refname, &val);
+    if (kind == 1) {
+        char *target = cg_strdup(val);
+        char *v2 = (char *)0;
+        int k2;
+        cg_free(val);
+        if (cg_startswith(target, "refs/")) {
+            k2 = ref_read_loose(r, target, &v2);
+            if (k2 == 2) {
+                int ok = oid_from_hex(v2, out) == 0 ? 0 : -1;
+                cg_free(v2);
+                cg_free(target);
+                return ok;
+            }
+            if (v2 != (char *)0)
+                cg_free(v2);
+            if (packed_refs_lookup(r, target, &v2)) {
+                int ok = oid_from_hex(v2, out) == 0 ? 0 : -1;
+                cg_free(v2);
+                cg_free(target);
+                return ok;
+            }
+        }
+        cg_free(target);
+        return -1;
+    }
+    if (kind == 2) {
+        int ok = oid_from_hex(val, out) == 0 ? 0 : -1;
+        cg_free(val);
+        return ok;
+    }
+    if (packed_refs_lookup(r, refname, &val)) {
+        int ok = oid_from_hex(val, out) == 0 ? 0 : -1;
+        cg_free(val);
+        return ok;
+    }
+    return -1;
+}
+
+/* Finds an object by abbreviated hex prefix across loose and packed stores. */
+static int obj_resolve_prefix(const struct Repo *r, const char *hex, struct Oid *out) {
+    size_t plen = strlen(hex);
+    size_t i;
+    int matches = 0;
+    struct Oid found;
+    char *objdir;
+    if (plen == 40u)
+        return oid_from_hex(hex, out);
+    if (plen < 4u || plen > 40u)
+        return -2;
+    oid_clear(&found);
+    if (plen < 2u)
+        return -2;
+    {
+        char p2[3];
+        p2[0] = (char)tolower((unsigned char)hex[0]);
+        p2[1] = (char)tolower((unsigned char)hex[1]);
+        p2[2] = '\0';
+        objdir = cg_fmt("%s/objects/%s", r->gitdir, p2);
+        {
+            struct StrVec names;
+            sv_init(&names);
+            if (cg_list_dir(objdir, &names) == 0) {
+                char prefix[41];
+                for (i = 0; i <= plen && i < 40u; i++)
+                    prefix[i] = (char)tolower((unsigned char)hex[i]);
+                prefix[plen] = '\0';
+                for (i = 0; i < names.count; i++) {
+                    char full[64];
+                    struct Oid cand;
+                    snprintf(full, sizeof(full), "%s%s", p2, names.items[i]);
+                    if (strlen(full) == 40u && strncmp(full, prefix, plen) == 0 && oid_from_hex(full, &cand) == 0) {
+                        if (matches == 0)
+                            found = cand;
+                        matches++;
+                    }
+                }
+            }
+            sv_free(&names);
+        }
+        cg_free(objdir);
+    }
+    {
+        char *packdir = repo_gitpath(r, "objects/pack");
+        struct StrVec names;
+        sv_init(&names);
+        if (cg_list_dir(packdir, &names) == 0) {
+            for (i = 0; i < names.count; i++) {
+                if (!cg_endswith(names.items[i], ".idx"))
+                    continue;
+                {
+                    char *idxpath = cg_fmt("%s/%s", packdir, names.items[i]);
+                    struct Buf idx;
+                    buf_init(&idx);
+                    if (cg_read_file(idxpath, &idx) == 0 && idx.len > 8u + 256u * 4u) {
+                        uint32_t n = cg_be32(idx.data + 8u + 255u * 4u);
+                        uint32_t k;
+                        for (k = 0; k < n; k++) {
+                            char hx[41];
+                            const unsigned char *ent = idx.data + 8u + 256u * 4u + (size_t)k * 20u;
+                            size_t off = 8u + 256u * 4u + (size_t)n * 20u + (size_t)n * 4u + (size_t)k * 4u;
+                            if (off + 4u > idx.len)
+                                break;
+                            sha1_hex(ent, hx);
+                            if (strncmp(hx, hex, plen) == 0) {
+                                struct Oid cand;
+                                if (oid_from_hex(hx, &cand) == 0) {
+                                    if (matches == 0)
+                                        found = cand;
+                                    matches++;
+                                }
+                            }
+                        }
+                    }
+                    buf_free(&idx);
+                    cg_free(idxpath);
+                }
+            }
+        }
+        sv_free(&names);
+        cg_free(packdir);
+    }
+    if (matches == 1) {
+        *out = found;
+        return 0;
+    }
+    return matches == 0 ? -2 : -3;
+}
+
+/* Resolves a full ref-ish name ("HEAD", "main", "refs/heads/main", short sha). */
+static int ref_resolve(const struct Repo *r, const char *name, struct Oid *out) {
+    static const char *prefixes[] = {"", "refs/", "refs/heads/", "refs/tags/", "refs/remotes/", "refs/remotes/origin/"};
+    size_t i;
+    char *cand;
+    if (name[0] == '\0')
+        return -1;
+    for (i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {
+        cand = cg_fmt("%s%s", prefixes[i], name);
+        if (ref_resolve_exact(r, cand, out) == 0) {
+            cg_free(cand);
+            return 0;
+        }
+        cg_free(cand);
+    }
+    {
+        int rc = obj_resolve_prefix(r, name, out);
+        if (rc == 0)
+            return 0;
+        if (rc == -3) {
+            fprintf(stderr, "error: short object ID %s is ambiguous\n", name);
+            return -3;
+        }
+    }
+    return -1;
+}
+
+/* Resolves a revision expression: <base>, <base>^, <base>^N, <base>~N. */
+static int rev_resolve_commit(struct Repo *r, const char *spec, struct Oid *out) {
+    char *base;
+    const char *p;
+    struct Oid cur;
+    if (spec[0] == '\0')
+        return -1;
+    p = strpbrk(spec, "^~");
+    if (p == (const char *)0) {
+        if (ref_resolve(r, spec, &cur) != 0)
+            return -1;
+    } else {
+        base = cg_strndup(spec, (size_t)(p - spec));
+        if (ref_resolve(r, base, &cur) != 0) {
+            cg_free(base);
+            return -1;
+        }
+        cg_free(base);
+    }
+    if (obj_peel(r, &cur, (int *)0, &cur) != 0)
+        return -1;
+    if (p == (const char *)0) {
+        *out = cur;
+        return 0;
+    }
+    while (*p != '\0') {
+        if (*p == '^') {
+            int which = 1;
+            struct Commit c;
+            p++;
+            if (*p >= '0' && *p <= '9') {
+                which = 0;
+                while (*p >= '0' && *p <= '9') {
+                    which = which * 10 + (*p - '0');
+                    p++;
+                }
+            }
+            if (obj_read_commit(r, &cur, &c) != 0)
+                return -1;
+            if (which <= 0 || (size_t)which > c.nparents) {
+                commit_free(&c);
+                return -1;
+            }
+            cur = c.parents[which - 1];
+            commit_free(&c);
+        } else if (*p == '~') {
+            int n = 0;
+            p++;
+            while (*p >= '0' && *p <= '9') {
+                n = n * 10 + (*p - '0');
+                p++;
+            }
+            while (n > 0) {
+                struct Commit c;
+                if (obj_read_commit(r, &cur, &c) != 0)
+                    return -1;
+                if (c.nparents == 0u) {
+                    commit_free(&c);
+                    return -1;
+                }
+                cur = c.parents[0];
+                commit_free(&c);
+                n--;
+            }
+        } else {
+            return -1;
+        }
+    }
+    *out = cur;
+    return 0;
+}
+
+static void reflog_append(const struct Repo *r, const char *refname, const struct Oid *oldid,
+                          const struct Oid *newid, const char *ident, const char *msg) {
+    char *path = cg_fmt("%s/logs/%s", r->gitdir, refname);
+    char *oldhex = oid_hex_dup(oldid);
+    char *newhex = oid_hex_dup(newid);
+    char *line = cg_fmt("%s %s %s\t%s\n", oldhex, newhex, ident, msg == (const char *)0 ? "" : msg);
+    FILE *f;
+    cg_ensure_parent(path);
+    f = fopen(path, "a");
+    if (f != (FILE *)0) {
+        fputs(line, f);
+        fclose(f);
+    }
+    cg_free(path);
+    cg_free(oldhex);
+    cg_free(newhex);
+    cg_free(line);
+}
+
+/* Points refname at newid; returns 0 on success. */
+static int ref_update(const struct Repo *r, const char *refname, const struct Oid *newid, const char *msg) {
+    char *path = repo_gitpath(r, refname);
+    struct Oid oldid;
+    int had_old = ref_resolve_exact(r, refname, &oldid) == 0 ? 1 : 0;
+    char *hex = oid_hex_dup(newid);
+    char *content = cg_fmt("%s\n", hex);
+    int rc = cg_write_text(path, content);
+    cg_free(path);
+    cg_free(content);
+    cg_free(hex);
+    if (rc == 0 && (cg_startswith(refname, "refs/heads/") || cg_streq(refname, "HEAD"))) {
+        char ident[256];
+        char *nm = (char *)0;
+        char *em = (char *)0;
+        if (conf_get(r, "user.name", &nm) != 0)
+            nm = cg_strdup("cgit");
+        if (conf_get(r, "user.email", &em) != 0)
+            em = cg_strdup("cgit@localhost");
+        snprintf(ident, sizeof(ident), "%s <%s> %ld +0000", nm, em, (long)time((time_t *)0));
+        if (!had_old)
+            oid_clear(&oldid);
+        reflog_append(r, refname, &oldid, newid, ident, msg);
+        cg_free(nm);
+        cg_free(em);
+    }
+    return rc;
+}
+
+static int ref_delete(const struct Repo *r, const char *refname) {
+    char *path = repo_gitpath(r, refname);
+    int rc = unlink(path) == 0 ? 0 : -1;
+    cg_free(path);
+    return rc;
+}
+
+static void ref_list_walk(const struct Repo *r, const char *prefix, struct StrVec *out) {
+    char *dir = repo_gitpath(r, prefix);
+    struct StrVec names;
+    size_t i;
+    size_t plen = strlen(prefix);
+    int slash = plen > 0u && prefix[plen - 1u] == '/';
+    sv_init(&names);
+    if (cg_list_dir(dir, &names) == 0) {
+        for (i = 0; i < names.count; i++) {
+            char *child = slash ? cg_fmt("%s%s", prefix, names.items[i]) : cg_fmt("%s/%s", prefix, names.items[i]);
+            char *full = repo_gitpath(r, child);
+            if (cg_is_dir(full))
+                ref_list_walk(r, child, out);
+            else if (sv_find(out, child) < 0)
+                sv_push(out, child);
+            cg_free(child);
+            cg_free(full);
+        }
+    }
+    sv_free(&names);
+    cg_free(dir);
+}
+
+/* Lists refs under `prefix` (e.g. "refs/heads/"), including packed refs. */
+static void ref_list(const struct Repo *r, const char *prefix, struct StrVec *out) {
+    char *path = repo_gitpath(r, "packed-refs");
+    struct Buf fb;
+    ref_list_walk(r, prefix, out);
+    buf_init(&fb);
+    if (cg_read_file(path, &fb) == 0) {
+        char *text = cg_strdup(buf_cstr(&fb));
+        char *line = text;
+        while (line != (char *)0) {
+            char *nl = strchr(line, '\n');
+            char *next = (char *)0;
+            if (nl != (char *)0) {
+                *nl = '\0';
+                next = nl + 1;
+            }
+            if (line[0] != '#' && line[0] != '^' && strlen(line) > 41u && line[40] == ' ') {
+                const char *rn = line + 41u;
+                if (cg_startswith(rn, prefix) && sv_find(out, rn) < 0) {
+                    char *rp = repo_gitpath(r, rn);
+                    if (!cg_is_file(rp))
+                        sv_push(out, rn);
+                    cg_free(rp);
+                }
+            }
+            line = next;
+        }
+        cg_free(text);
+    }
+    buf_free(&fb);
+    cg_free(path);
+    sv_sort(out);
+}
+
+/* Returns the symbolic target of HEAD ("refs/heads/main") or NULL when detached. */
+static char *head_ref(const struct Repo *r) {
+    char *val = (char *)0;
+    if (ref_read_loose(r, "HEAD", &val) == 1)
+        return val;
+    return (char *)0;
+}
+
+static int head_oid(const struct Repo *r, struct Oid *out) {
+    return ref_resolve_exact(r, "HEAD", out);
+}
+
+/* Branch checked out in HEAD (short name) or NULL when detached. */
+static char *head_branch_short(const struct Repo *r) {
+    char *ref = head_ref(r);
+    char *out;
+    if (ref == (char *)0)
+        return (char *)0;
+    if (cg_startswith(ref, "refs/heads/"))
+        out = cg_strdup(ref + 11);
+    else
+        out = cg_strdup(ref);
+    cg_free(ref);
+    return out;
+}
+
+static int head_set_symbolic(const struct Repo *r, const char *refname) {
+    char *path = repo_gitpath(r, "HEAD");
+    char *content = cg_fmt("ref: %s\n", refname);
+    int rc = cg_write_text(path, content);
+    cg_free(path);
+    cg_free(content);
+    return rc;
+}
+
+static int head_set_detached(const struct Repo *r, const struct Oid *oid) {
+    char *path = repo_gitpath(r, "HEAD");
+    char *hex = oid_hex_dup(oid);
+    char *content = cg_fmt("%s\n", hex);
+    int rc = cg_write_text(path, content);
+    cg_free(path);
+    cg_free(hex);
+    cg_free(content);
+    return rc;
+}
+
+/* ----------------------------------------------------------- identity ---- */
+
+static void ident_now(const struct Repo *r, const char *kind, char *out, size_t outsz) {
+    char nbuf[128];
+    char ebuf[128];
+    char *v = (char *)0;
+    char *env;
+    long long ts;
+    struct tm tmv;
+    time_t now = time((time_t *)0);
+    long off;
+    char sign = '+';
+    long hh;
+    long mm;
+    env = getenv(kind == (const char *)0 ? "GIT_AUTHOR_NAME" : "GIT_AUTHOR_NAME");
+    if (cg_streq(kind, "committer")) {
+        env = getenv("GIT_COMMITTER_NAME");
+        if (env != (char *)0 && env[0] != '\0')
+            snprintf(nbuf, sizeof(nbuf), "%s", env);
+        else if (conf_get(r, "user.name", &v) == 0) {
+            snprintf(nbuf, sizeof(nbuf), "%s", v);
+            cg_free(v);
+        } else
+            snprintf(nbuf, sizeof(nbuf), "cgit");
+        env = getenv("GIT_COMMITTER_EMAIL");
+        if (env != (char *)0 && env[0] != '\0')
+            snprintf(ebuf, sizeof(ebuf), "%s", env);
+        else if (conf_get(r, "user.email", &v) == 0) {
+            snprintf(ebuf, sizeof(ebuf), "%s", v);
+            cg_free(v);
+        } else
+            snprintf(ebuf, sizeof(ebuf), "cgit@localhost");
+    } else {
+        env = getenv("GIT_AUTHOR_NAME");
+        if (env != (char *)0 && env[0] != '\0')
+            snprintf(nbuf, sizeof(nbuf), "%s", env);
+        else if (conf_get(r, "user.name", &v) == 0) {
+            snprintf(nbuf, sizeof(nbuf), "%s", v);
+            cg_free(v);
+        } else
+            snprintf(nbuf, sizeof(nbuf), "cgit");
+        env = getenv("GIT_AUTHOR_EMAIL");
+        if (env != (const char *)0 && env[0] != '\0')
+            snprintf(ebuf, sizeof(ebuf), "%s", env);
+        else if (conf_get(r, "user.email", &v) == 0) {
+            snprintf(ebuf, sizeof(ebuf), "%s", v);
+            cg_free(v);
+        } else
+            snprintf(ebuf, sizeof(ebuf), "cgit@localhost");
+    }
+    ts = (long long)now;
+    localtime_r(&now, &tmv);
+    off = tmv.tm_gmtoff;
+    if (off < 0) {
+        sign = '-';
+        off = -off;
+    }
+    hh = off / 3600;
+    mm = (off % 3600) / 60;
+    snprintf(out, outsz, "%s <%s> %lld %c%02ld%02ld", nbuf, ebuf, ts, sign, hh, mm);
+}
+
+static void ident_format(const char *name, const char *email, int force_now, char *out, size_t outsz) {
+    long long ts;
+    time_t now = time((time_t *)0);
+    struct tm tmv;
+    char sign = '+';
+    long off;
+    if (force_now) {
+        ts = (long long)now;
+    } else {
+        ts = (long long)now;
+    }
+    localtime_r(&now, &tmv);
+    off = tmv.tm_gmtoff;
+    if (off < 0) {
+        sign = '-';
+        off = -off;
+    }
+    snprintf(out, outsz, "%s <%s> %lld %c%02ld%02ld", name, email, ts, sign, off / 3600, (off % 3600) / 60);
+}
+
+/* Parses "--author Name <email>" style ident; returns 0 when valid. */
+static int ident_parse_user(const char *spec, char *out, size_t outsz) {
+    const char *lt = strchr(spec, '<');
+    const char *gt = strrchr(spec, '>');
+    char name[128];
+    char email[128];
+    size_t nl;
+    if (lt == (const char *)0 || gt == (const char *)0 || gt < lt)
+        return -1;
+    nl = (size_t)(lt - spec);
+    while (nl > 0u && spec[nl - 1u] == ' ')
+        nl--;
+    if (nl >= sizeof(name))
+        nl = sizeof(name) - 1u;
+    memcpy(name, spec, nl);
+    name[nl] = '\0';
+    snprintf(email, sizeof(email), "%.*s", (int)(gt - lt - 1), lt + 1);
+    ident_format(name, email, 1, out, outsz);
+    return 0;
+}
+
+#endif

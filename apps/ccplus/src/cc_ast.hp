@@ -1,0 +1,273 @@
+/* ccplus abstract syntax tree, typed symbol table and node constructors. */
+#ifndef CCPLUS_AST_HP
+#define CCPLUS_AST_HP
+
+#include "cc_type.hp"
+
+/* Declarations */
+#define ND_UNIT 1
+#define ND_FUNC 2
+#define ND_VAR 3
+#define ND_PARAM 4
+#define ND_TYPEDEF 5
+#define ND_STRUCT 6
+#define ND_ENUM 7
+#define ND_ENUMERATOR 8
+#define ND_FIELD 9
+#define ND_STATIC_ASSERT 10
+
+/* Statements */
+#define ND_COMPOUND 11
+#define ND_EXPR_STMT 12
+#define ND_IF 13
+#define ND_WHILE 14
+#define ND_DO 15
+#define ND_FOR 16
+#define ND_SWITCH 17
+#define ND_CASE 18
+#define ND_DEFAULT 19
+#define ND_RETURN 20
+#define ND_BREAK 21
+#define ND_CONTINUE 22
+#define ND_GOTO 23
+#define ND_LABEL 24
+#define ND_EMPTY 25
+
+/* Expressions */
+#define ND_IDENT 30
+#define ND_INT 31
+#define ND_FLOAT 32
+#define ND_CHAR 33
+#define ND_STRING 34
+#define ND_BINARY 35
+#define ND_UNARY 36
+#define ND_ASSIGN 37
+#define ND_COND 38
+#define ND_CALL 39
+#define ND_INDEX 40
+#define ND_MEMBER 41
+#define ND_CAST 42
+#define ND_SIZEOF_TYPE 43
+#define ND_SIZEOF_EXPR 44
+#define ND_ALIGNOF 45
+#define ND_INIT_LIST 46
+#define ND_INIT_ITEM 47
+#define ND_DESIG 48
+#define ND_COMMA 49
+#define ND_COMPOUND_LIT 50
+#define ND_NOP 51
+
+/* storage class bits (ND_VAR / ND_FUNC n1) */
+#define SC_TYPEDEF 1
+#define SC_EXTERN 2
+#define SC_STATIC 4
+#define SC_AUTO 8
+#define SC_REGISTER 16
+#define SC_INLINE 32
+#define SC_NORETURN 64
+
+typedef struct Node {
+    int kind;
+    const char *file;
+    int line;
+    int col;
+    int type_id;
+    int a;
+    int b;
+    int c;
+    int d;
+    int n1;
+    int n2;
+    int n3;
+    char *name;
+    long long ival;
+    double fval;
+    int *list;
+    int nlist;
+    int caplist;
+    int sym;
+} Node;
+
+static Node **g_nodes = (Node **)0;
+static int g_node_count = 0;
+static int g_node_cap = 0;
+
+static Node *nd_new(int kind, const CcTok *t) {
+    Node *n;
+    if (g_node_count >= g_node_cap) {
+        int next = g_node_cap == 0 ? 256 : g_node_cap * 2;
+        g_nodes = (Node **)cc_realloc(g_nodes, (size_t)next * sizeof(Node *));
+        g_node_cap = next;
+    }
+    n = (Node *)cc_alloc(sizeof(Node));
+    n->kind = kind;
+    n->file = t != (const CcTok *)0 ? t->file : "<builtin>";
+    n->line = t != (const CcTok *)0 ? t->line : 0;
+    n->col = t != (const CcTok *)0 ? t->col : 0;
+    n->type_id = 0;
+    n->a = -1;
+    n->b = -1;
+    n->c = -1;
+    n->d = -1;
+    n->n1 = 0;
+    n->n2 = 0;
+    n->n3 = 0;
+    n->name = (char *)0;
+    n->ival = 0;
+    n->fval = 0.0;
+    n->list = (int *)0;
+    n->nlist = 0;
+    n->caplist = 0;
+    n->sym = -1;
+    g_nodes[g_node_count] = n;
+    g_node_count++;
+    return n;
+}
+
+static Node *nd(int id) {
+    if (id < 0 || id >= g_node_count)
+        return (Node *)0;
+    return g_nodes[id];
+}
+
+static int nd_id(Node *n) {
+    int i;
+    for (i = g_node_count - 1; i >= 0; i--) {
+        if (g_nodes[i] == n)
+            return i;
+    }
+    return -1;
+}
+
+static int nd_push(Node *n, int child) {
+    int *grown;
+    if (n->nlist >= n->caplist) {
+        int next = n->caplist == 0 ? 4 : n->caplist * 2;
+        grown = (int *)cc_alloc((size_t)next * sizeof(int));
+        {
+            int i;
+            for (i = 0; i < n->nlist; i++)
+                grown[i] = n->list[i];
+        }
+        n->list = grown;
+        n->caplist = next;
+    }
+    n->list[n->nlist] = child;
+    n->nlist++;
+    return child;
+}
+
+static void nd_set_name(Node *n, const char *s) {
+    n->name = cc_strdup(s);
+}
+
+/* ------------------------------------------------------------------ */
+/* Symbol table                                                        */
+/* ------------------------------------------------------------------ */
+
+#define SYM_VAR 1
+#define SYM_FUNC 2
+#define SYM_TYPEDEF 3
+#define SYM_ENUM_CONST 4
+#define SYM_PARAM 5
+
+typedef struct Sym {
+    char *name;
+    int kind;
+    int type_id;
+    int node;
+    long long val;
+    int used;
+    int scope_depth;
+    const char *file;
+    int line;
+    int is_static;
+    int is_extern;
+} Sym;
+
+static Sym *g_syms = (Sym *)0;
+static int g_sym_count = 0;
+static int g_sym_cap = 0;
+static Sym *g_sym_log = (Sym *)0;
+static int g_sym_log_count = 0;
+static int g_sym_log_cap = 0;
+static int g_scope_start[128];
+static int g_scope_depth = 0;
+
+static void sym_table_reset(void) {
+    g_sym_count = 0;
+    g_scope_depth = 0;
+    g_scope_start[0] = 0;
+}
+
+static void sym_scope_enter(void) {
+    if (g_scope_depth + 1 < 128) {
+        g_scope_depth++;
+        g_scope_start[g_scope_depth] = g_sym_count;
+    }
+}
+
+static void sym_scope_leave(void) {
+    if (g_scope_depth > 0) {
+        g_sym_count = g_scope_start[g_scope_depth];
+        g_scope_depth--;
+    }
+}
+
+static int sym_add(const char *name, int kind, int type_id, int node, const CcTok *t) {
+    Sym *s;
+    if (g_sym_count >= g_sym_cap) {
+        int next = g_sym_cap == 0 ? 128 : g_sym_cap * 2;
+        Sym *grown = (Sym *)cc_alloc((size_t)next * sizeof(Sym));
+        int i;
+        for (i = 0; i < g_sym_count; i++)
+            grown[i] = g_syms[i];
+        g_syms = grown;
+        g_sym_cap = next;
+    }
+    s = &g_syms[g_sym_count];
+    s->name = cc_strdup(name);
+    s->kind = kind;
+    s->type_id = type_id;
+    s->node = node;
+    s->val = 0;
+    s->used = 0;
+    s->scope_depth = g_scope_depth;
+    s->file = t != (const CcTok *)0 ? t->file : "<builtin>";
+    s->line = t != (const CcTok *)0 ? t->line : 0;
+    s->is_static = 0;
+    s->is_extern = 0;
+    g_sym_count++;
+    if (g_sym_log_count >= g_sym_log_cap) {
+        int next = g_sym_log_cap == 0 ? 128 : g_sym_log_cap * 2;
+        Sym *grown = (Sym *)cc_alloc((size_t)next * sizeof(Sym));
+        int k;
+        for (k = 0; k < g_sym_log_count; k++)
+            grown[k] = g_sym_log[k];
+        g_sym_log = grown;
+        g_sym_log_cap = next;
+    }
+    g_sym_log[g_sym_log_count] = *s;
+    g_sym_log_count++;
+    return g_sym_count - 1;
+}
+
+static int sym_lookup_current(const char *name) {
+    int i;
+    for (i = g_sym_count - 1; i >= g_scope_start[g_scope_depth]; i--) {
+        if (cc_streq(g_syms[i].name, name))
+            return i;
+    }
+    return -1;
+}
+
+static int sym_lookup(const char *name) {
+    int i;
+    for (i = g_sym_count - 1; i >= 0; i--) {
+        if (cc_streq(g_syms[i].name, name))
+            return i;
+    }
+    return -1;
+}
+
+#endif

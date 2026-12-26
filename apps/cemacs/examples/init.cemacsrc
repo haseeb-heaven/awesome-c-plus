@@ -1,0 +1,53 @@
+; Example cemacs init file. Copy to ~/.cemacsrc (or pass with --init FILE).
+; It is evaluated by cemacs' built-in C+ mini-language evaluator.
+;
+; Load it with:   cemacs --init apps/cemacs/examples/init.cemacsrc FILE
+
+; --- settings --------------------------------------------------------------
+(setq tab-width 4)
+(setq indent-width 4)
+(setq auto-fill-column 72)
+(setq line-numbers t)
+(setq column-numbers t)
+(setq syntax-highlight t)
+(setq backup-files nil)
+
+; --- key bindings ----------------------------------------------------------
+(global-set-key "C-x C-r" "revert-buffer")
+(global-set-key "C-x u" "undo")
+(global-set-key "C-c c" "comment-dwim")
+(global-set-key "C-c d" "dired")
+(global-set-key "C-c h" "help-cheatsheet")
+(local-set-key "C-c t" "insert-timestamp")
+
+; --- user-defined commands -------------------------------------------------
+(command "insert-timestamp"
+         "Insert an ISO date stamp at point."
+         (lambda ()
+           (insert "-- " (current-date) " --")))
+
+(command "wrap-in-braces"
+         "Insert a brace block at point and leave the cursor inside it."
+         (lambda ()
+           (insert "{\n}\n")
+           (goto-char (- (point) 2))))
+
+(command "shout-line"
+         "Uppercase the letters on the current line."
+         (lambda ()
+           (let ((start (line-start))
+                 (end (line-end)))
+             (let ((text (upcase (substring (buffer-string) start end))))
+               (goto-char start)
+               (delete-region start end)
+               (insert text)))))
+
+; --- hooks -----------------------------------------------------------------
+(add-hook "before-save"
+          (lambda ()
+            (message "saving %s" (buffer-name))))
+(add-hook "after-save"
+          (lambda ()
+            (message "saved %s" (buffer-name))))
+
+(message "init.cemacsrc loaded: %d buffers" (length (buffer-names)))

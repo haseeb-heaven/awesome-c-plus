@@ -1,0 +1,11 @@
+eval => 15
+eval => "cemacs"
+eval => "cemacs v1"
+eval => 16
+eval => #<lambda>
+eval => 144
+eval => (1 4 9)
+eval => 4
+eval => 4
+echo: 
+SCRIPT OK: init_language.script (14 lines, 10 assertions, 4 keys)
