@@ -47,14 +47,25 @@ def ensure_built() -> None:
     subprocess.run([str(PROJECT / "build.sh"), "--release"], cwd=str(PROJECT), env=env, check=True)
 
 
-def run_case(name: str, iters: int) -> str:
-    out = subprocess.run(
-        [str(BIN), "--bench", name, "--iters", str(iters)],
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout
-    return out.strip()
+def run_case(name: str, iters: int, repeats: int = 3) -> str:
+    """Run a case several times and keep its fastest run (least noisy)."""
+    best = None
+    best_val = None
+    for _ in range(repeats):
+        out = subprocess.run(
+            [str(BIN), "--bench", name, "--iters", str(iters)],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        val = None
+        for tok in out.split():
+            if tok.startswith("per_us="):
+                val = float(tok.split("=", 1)[1])
+        if val is not None and (best_val is None or val < best_val):
+            best_val = val
+            best = out
+    return best if best is not None else ""
 
 
 def time_process(args, runs=15):

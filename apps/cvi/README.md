@@ -187,11 +187,11 @@ struct is managed by an explicit enter/leave pair.
 ## Tests
 
 ```sh
-python3 -m pytest tests/cvi -q          # 90 end-to-end tests
+python3 -m pytest tests/cvi -q          # 94 end-to-end tests
 scripts/test-all.sh cvi                 # same, through the repo runner
 ```
 
-- `tests/cvi/test_cvi.py` — 90 tests: golden key transcripts for every motion,
+- `tests/cvi/test_cvi.py` — 94 tests: golden key transcripts for every motion,
   operator and text object; registers/marks/undo/redo/macros; search and
   substitute; ex commands and file round-trips; buffers and splits; rendered
   screen and ANSI syntax-color assertions; negative tests (bad commands, bad
@@ -205,20 +205,20 @@ scripts/test-all.sh cvi                 # same, through the repo runner
 ## Benchmarks
 
 Measured on this Apple Silicon MacBook Pro (arm64, macOS 27.2.0), release
-binary 219,552 bytes — full table and raw run in
+binary 219,600 bytes — full table and raw run in
 [`benchmarks/cvi/results.md`](../../benchmarks/cvi/results.md).
 
 | Measurement | Result |
 | --- | --- |
-| `ed_init` + load a 10,000-line file | 0.717 ms per open |
-| Motion dispatch (200 `j`/`k` per iteration) | 7.67 µs per iteration (~26 M keys/s) |
-| Insert 40 characters + Esc | 16.19 µs (~2.47 M chars/s) |
-| Full 120×40 frame render with syntax highlight | 136.69 µs → **7,316 fps** |
-| `n` next-match on 10,000 lines (worst-case wrap) | 9.83 ms |
-| `:%s/line/LINE/g` on 2,000 lines (+undo/undo) | 3.27 ms |
-| Save 10,000 lines | 18.16 ms |
-| Spawn → open 10,000 lines → quit | **6.85 ms** median (Vim 9.2 `-u NONE -es`: 24.98 ms) |
-| Open → append line → `:wq` (10,000 lines) | **30.53 ms** (Vim 9.2 `-es`: 41.95 ms) |
+| `ed_init` + load a 10,000-line file | 1.418 ms per open |
+| Motion dispatch (200 `j`/`k` per iteration) | 3.47 µs per iteration (~58 M keys/s) |
+| Insert 40 characters + Esc | 17.45 µs (~2.29 M chars/s) |
+| Full 120×40 frame render with syntax highlight | 58.84 µs → **16,995 fps** |
+| `n` next-match on 10,000 lines (worst-case wrap) | 13.79 ms |
+| `:%s/line/LINE/g` on 2,000 lines (+undo/undo) | 2.03 ms |
+| Save 10,000 lines | 3.10 ms |
+| Spawn → open 10,000 lines → quit | **6.05 ms** median (Vim 9.2 `-u NONE -es`: 22.75 ms) |
+| Open → append line → `:wq` (10,000 lines) | **9.87 ms** (Vim 9.2 `-es`: 32.44 ms) |
 
 Reproduce: `cd benchmarks/cvi && python3 bench.py`.
 

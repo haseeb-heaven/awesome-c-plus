@@ -7,7 +7,7 @@
 - Search `/ ? n N`, substitute `:s/pat/repl/g`
 - Buffers and window splits
 
-> cvi is written in Modern C+ and ships with 90 end-to-end tests.
+> cvi is written in Modern C+ and ships with 94 end-to-end tests.
 
 ```sh
 ./build.sh && ./bin/cvi samples/tour.cp

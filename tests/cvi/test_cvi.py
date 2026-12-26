@@ -932,6 +932,33 @@ class TestLargeFile(unittest.TestCase):
             self.assertEqual(p.read_text(), "a" * 19999 + "\n")
 
 
+class TestUtf8(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        ensure_built()
+
+    def test_insert_and_save_multibyte(self):
+        with tempfile.TemporaryDirectory() as td:
+            rc, out, err, _ = scripted(Path(td), "abc\n", "iλ→ ok\\e")
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(out, "λ→ okabc\n")
+
+    def test_delete_multibyte_character(self):
+        with tempfile.TemporaryDirectory() as td:
+            rc, out, err, _ = scripted(Path(td), "αβγ\n", "llx")
+            self.assertEqual(out, "αβ\n")
+
+    def test_change_multibyte_word(self):
+        with tempfile.TemporaryDirectory() as td:
+            rc, out, err, _ = scripted(Path(td), "héllo wörld\n", "ciwX\\e")
+            self.assertEqual(out, "X wörld\n")
+
+    def test_cursor_column_counts_characters(self):
+        with tempfile.TemporaryDirectory() as td:
+            rc, out, err, _ = scripted(Path(td), "αβγ\n", "ll", dump="status")
+            self.assertIn("cursor=1:3", out)
+
+
 # --------------------------------------------------------------------------
 # 3. Interactive pseudo-terminal sessions
 # --------------------------------------------------------------------------

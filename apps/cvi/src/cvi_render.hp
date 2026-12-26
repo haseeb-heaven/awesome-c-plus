@@ -366,7 +366,10 @@ static void render_window(Editor *ed, int wi, int scr_w, BStr *out, int *cur_row
 
         /* right side: visual label, line:col, percentage */
         const char *kind = (ed->mode == MODE_VISUAL) ? "-- VISUAL --" : (ed->mode == MODE_VLINE) ? "-- VISUAL LINE --" : "";
-        int colno = w->cx + 1;
+        int colno = 1;
+        if (w->cy >= 0 && w->cy < b->nlines) {
+            colno = utf8_char_col(line_str(&b->lines[w->cy]), b->lines[w->cy].len, w->cx) + 1;
+        }
         int pct = b->nlines > 0 ? (w->cy + 1) * 100 / b->nlines : 0;
         char right[128];
         cvi_snprintf(right, sizeof(right), " %s %d:%d  %d%% ", kind, w->cy + 1, colno, pct);

@@ -775,7 +775,9 @@ int main(int argc, char **argv) {
                 else if (ed->mode == MODE_COMMAND) m = "command";
                 printf("mode=%s buf=%d/%d file=%s lines=%d modified=%d cursor=%d:%d windows=%d msg=%s\n",
                        m, cvi_clamp(w->buf, 0, ed->nbuf - 1) + 1, ed->nbuf, b->named ? b->path : "",
-                       b->nlines, b->modified, w->cy + 1, w->cx + 1, win_count(ed), ed->msg);
+                       b->nlines, b->modified, w->cy + 1,
+                       (w->cy >= 0 && w->cy < b->nlines) ? utf8_char_col(line_str(&b->lines[w->cy]), b->lines[w->cy].len, w->cx) + 1 : 1,
+                       win_count(ed), ed->msg);
             }
         }
         ed_free(ed);

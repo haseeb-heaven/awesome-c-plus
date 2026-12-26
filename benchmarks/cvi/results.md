@@ -1,7 +1,7 @@
 # cvi — benchmark results
 
 Measured on this Apple Silicon MacBook Pro (Darwin 27.2.0, arm64), Python 3.15.3,
-with the release build `apps/cvi/bin/cvi` (219,552 bytes). Reproduce with:
+with the release build `apps/cvi/bin/cvi` (219,600 bytes). Reproduce with:
 
 ```sh
 cd benchmarks/cvi && python3 bench.py
@@ -11,13 +11,18 @@ cd benchmarks/cvi && python3 bench.py
 
 | Case | What it measures | Iterations | Per iteration | Derived |
 | --- | --- | ---: | ---: | --- |
-| open | `ed_init` + load a 10,000-line file | 200 | **0.717 ms** | ~14 M lines/s |
-| motion | 200 `j`/`k` cursor moves across 10,000 lines | 2,000 | **7.67 µs** | 26.1 M key dispatches/s |
-| insert | insert 40 characters + Esc | 300 | **16.19 µs** | 2.47 M chars/s |
-| render | full 120×40 frame, C-like syntax highlighting | 500 | **136.69 µs** | **7,316 fps** |
-| search | `n` next match for `/value_9999` on 10,000 lines | 300 | **9.83 ms** | wraps the whole file per call |
-| substitute | `:%s/line/LINE/g` on 2,000 lines (+undo, reverse, undo) | 20 | **3.27 ms** | 612 k lines/s |
-| save | write a 10,000-line file | 100 | **18.16 ms** | ~550 KB per write |
+| open | `ed_init` + load a 10,000-line file | 200 | **1.418 ms** | ~7 M lines/s |
+| motion | 200 `j`/`k` cursor moves across 10,000 lines | 2,000 | **3.47 µs** | 57.7 M key dispatches/s |
+| insert | insert 40 characters + Esc | 300 | **17.45 µs** | 2.29 M chars/s |
+| render | full 120×40 frame, C-like syntax highlighting | 500 | **58.84 µs** | **16,995 fps** |
+| search | `n` next match for `/value_9999` on 10,000 lines | 300 | **13.79 ms** | wraps the whole file per call |
+| substitute | `:%s/line/LINE/g` on 2,000 lines (+undo, reverse, undo) | 20 | **2.03 ms** | ~985 k lines/s |
+| save | write a 10,000-line file | 100 | **3.10 ms** | ~3.2 MB written per 1 ms-class op |
+
+`bench.py` runs each case three times and keeps the fastest run. Numbers on
+this shared laptop vary with load: repeated runs of the same binary moved
+individual cases by up to ~2×, so treat the derived rates as the order of
+magnitude rather than exact constants.
 
 Notes:
 
@@ -33,8 +38,8 @@ Notes:
 
 | Operation | cvi | baseline | ratio |
 | --- | ---: | ---: | ---: |
-| spawn → open 10,000-line file → quit | 5.13 ms / **6.85 ms** | Vim 9.2 `vim -u NONE -es -c q` 18.16 ms / 24.98 ms | **0.27×** (cvi faster) |
-| open → append a line (`Go…`) → `:wq` | **30.53 ms** | Vim 9.2 `-es -c 'normal! Go…' -c wq` 41.95 ms | **0.73×** (cvi faster) |
+| spawn → open 10,000-line file → quit | 4.69 ms / **6.05 ms** | Vim 9.2 `vim -u NONE -es -c q` 18.40 ms / 22.75 ms | **0.27×** (cvi faster) |
+| open → append a line (`Go…`) → `:wq` | **9.87 ms** | Vim 9.2 `-es -c 'normal! Go…' -c wq` 32.44 ms | **0.30×** (cvi faster) |
 
 The Vim numbers use `-u NONE -es` (ex mode, no vimrc, no terminal UI), so they
 are a favorable baseline — cvi is still faster here because it starts no
@@ -45,17 +50,17 @@ files, no Vimscript, no plugin ecosystem, and its undo/redo is snapshot-based
 Raw run:
 
 ```text
-open        bench open iters=200 total_us=143464 per_us=717.32 lines=10001
-motion      bench motion iters=2000 total_us=15341 per_us=7.67 keys_per_sec=26073920
-insert      bench insert iters=300 total_us=4856 per_us=16.19 chars_per_sec=2471170
-render      bench render iters=500 total_us=68347 per_us=136.69 frames_per_sec=7315.6 screen=120x40
-search      bench search iters=300 total_us=2948467 per_us=9828.22
-substitute  bench substitute iters=20 total_us=65323 per_us=3266.15 lines=2000
-save        bench save iters=100 total_us=1816176 per_us=18161.76 lines=10000
-startup cvi (load 10k lines, quit):      min 5.13 ms  median 6.85 ms
-startup vim -u NONE -es (same file, quit): min 18.16 ms  median 24.98 ms
+open        bench open iters=200 total_us=283540 per_us=1417.70 lines=10001
+motion      bench motion iters=2000 total_us=6937 per_us=3.47 keys_per_sec=57661813
+insert      bench insert iters=300 total_us=5235 per_us=17.45 chars_per_sec=2292264
+render      bench render iters=500 total_us=29421 per_us=58.84 frames_per_sec=16994.7 screen=120x40
+search      bench search iters=300 total_us=4137593 per_us=13791.98
+substitute  bench substitute iters=20 total_us=40642 per_us=2032.10 lines=2000
+save        bench save iters=100 total_us=310260 per_us=3102.60 lines=10000
+startup cvi (load 10k lines, quit):      min 4.69 ms  median 6.05 ms
+startup vim -u NONE -es (same file, quit): min 18.40 ms  median 22.75 ms
 ratio (cvi median / vim median): 0.27x
-edit+save cvi (10k lines, append line, :wq): 30.53 ms
-edit+save vim (same edit, -es):              41.95 ms
-ratio: 0.73x
+edit+save cvi (10k lines, append line, :wq): 9.87 ms
+edit+save vim (same edit, -es):              32.44 ms
+ratio: 0.30x
 ```

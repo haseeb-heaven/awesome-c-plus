@@ -23,7 +23,7 @@ python3 -m unittest discover -s tests/cvi -t tests/cvi -p 'test_*.py'
 The build uses `$CPLUS` when set, otherwise `~/.capy/work/cplus-sdk/bin/c+`,
 otherwise `c+` on `PATH`.
 
-## Coverage (90 tests)
+## Coverage (94 tests)
 
 | Class | What it covers |
 | --- | --- |
@@ -36,5 +36,6 @@ otherwise `c+` on `PATH`.
 | `TestBuffersAndSplits` | `:sp :vsp :only`, `Ctrl-W w h`, split screen output (both panes rendered) |
 | `TestRenderingAndSyntax` | line numbers, relative numbers, `~` rows, status line, mode labels, ANSI syntax colors for C/Python/JSON/Markdown/Shell, search and visual highlights, horizontal scroll, tiny terminals |
 | `TestNegative` | unknown ex commands, invalid regex/search, empty-register paste, undo at oldest, `:bd` on modified buffer, unset marks, unknown `:set` option, random key fuzz |
+| `TestUtf8` | multibyte insert, character-wise delete, change a word containing UTF-8, character-based cursor columns |
 | `TestLargeFile` | 50,000-line file open → edit → save, 20,000-character line edit |
 | `TestInteractivePty` | insert/save/quit, Esc + cursor shapes, arrow keys, `ZZ`, `:q!`, search + change, visual delete, terminal restore on exit and on SIGTERM, resize redraw |

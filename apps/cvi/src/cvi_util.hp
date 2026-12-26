@@ -213,6 +213,18 @@ static int utf8_next_pub(const char *s, int len, int x) {
     return x;
 }
 
+static int utf8_char_col(const char *s, int len, int byte_pos) {
+    int col = 0;
+    int i = 0;
+    while (s != NULL && i < byte_pos && i < len) {
+        int cl = cvi_utf8_len((unsigned char)s[i]);
+        if (cl < 1) cl = 1;
+        i += cl;
+        col++;
+    }
+    return col;
+}
+
 static int utf8_encode_pub(int cp, char *out) {
     if (cp < 0x80) {
         out[0] = (char)cp;
@@ -377,6 +389,7 @@ static int keys_decode_next(const char *s, int len, int *pos, int *key_out) {
 /* A word for w/b/e: run of word chars or run of punctuation. */
 static int cvi_char_class(unsigned char c) {
     if (c == ' ' || c == '\t' || c == '\0') return 0;
+    if (c >= 0x80) return 1; /* non-ASCII UTF-8 bytes count as word characters */
     if (cvi_is_word_char(c)) return 1;
     return 2;
 }
