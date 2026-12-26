@@ -22,7 +22,7 @@ static inline CgImage cg_img_blur(const CgImage *src, double sigma) {
     if (radius > 150)
         radius = 150;
     int klen = radius * 2 + 1;
-    double *k = (double *)calloc((size_t)klen, sizeof(double));
+    double *k = (double *)calloc((size_t)klen + 2u, sizeof(double));
     if (k == nullptr)
         return out;
     double sum = 0.0;

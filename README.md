@@ -198,7 +198,7 @@ shows its screenshot beside the one-line description and headline benchmark verd
 | **[apps/cobs](apps/cobs/README.md)** — Screen recorder and RTMP broadcaster (ScreenCaptureKit capture, VideoToolbox H.264, own MP4 muxer + inspector, SDL3 GUI)<br><sub>4 s 1920x1200 screen capture · **C+ faster 1.2x**</sub> | <img src="docs/screenshots/cobs/gui-recording.png" width="360" alt="cobs screenshot"> |
 | **[apps/cwriter](apps/cwriter/README.md)** — Rich-text document editor: headings, bold/italic/underline, lists, tables, images, find/replace, undo/redo, pagination, print preview, Markdown/HTML/RTF/`.cwd` import-export (SDL3)<br><sub>Markdown to HTML, 189 KB · **C+ faster 46x**</sub> | <img src="docs/screenshots/cwriter/cwriter-window.png" width="360" alt="cwriter screenshot"> |
 | **[apps/caudacity](apps/caudacity/README.md)** — Waveform audio editor + CLI converter (WAV/AIFF/MP3, DSP effects, SDL3 UI)<br><sub>30 s stereo +3 dB gain · **C+ faster 2288x**</sub> | <img src="docs/screenshots/caudacity/gui-editor.png" width="360" alt="caudacity screenshot"> |
-| **[apps/cgimp](apps/cgimp/README.md)** — Layered raster image editor: selection, brushes, transforms, filters, undo/redo, PNG/JPEG/BMP IO — SDL3 GUI + headless CLI<br><sub>Gaussian blur sigma=3, 1920x1080 · **C+ faster 28x**</sub> | <img src="docs/screenshots/cgimp/cgimp-editor.png" width="360" alt="cgimp screenshot"> |
+| **[apps/cgimp](apps/cgimp/README.md)** — Layered raster image editor: selection, brushes, transforms, filters, undo/redo, PNG/JPEG/BMP IO — SDL3 GUI + headless CLI + **browser WASM** (Play at `web/index.html?app=cgimp`)<br><sub>Gaussian blur sigma=3, 1920x1080 · **C+ faster 28x**</sub> | <img src="docs/screenshots/cgimp/cgimp-browser.png" width="360" alt="cgimp browser editor screenshot"> |
 | **[apps/cblender](apps/cblender/README.md)** — 3D modelling and rendering studio: mesh primitives, extrude / bevel / chamfer editing, transforms, materials, lights, camera, OBJ import/export, undo/redo, software viewport (shaded / wireframe) and BVH ray tracer to PNG<br><sub>Ray trace 96x72 vs Python reference · **C+ faster 2310x**</sub> | <img src="docs/screenshots/cblender/cblender-editor.png" width="360" alt="cblender screenshot"> |
 | **[apps/cinkscape](apps/cinkscape/README.md)** — Vector editor and SVG rasteriser: SVG parse/render (paths, fills, strokes, transforms, text), node editing, Bezier pen, shapes, selection/move/scale, snapping, layers, undo/redo, SVG + PNG export, SDL3 GUI + CLI<br><sub>Rasterise logo.svg to 480x320 PNG · **C+ faster 3.2x**</sub> | <img src="docs/screenshots/cinkscape/cinkscape-editor.png" width="360" alt="cinkscape screenshot"> |
 
@@ -221,7 +221,9 @@ shows its screenshot beside the one-line description and headline benchmark verd
 canvas (last-drop, formula-cplus, snake, maze-3d, retro-maze-3d, pacman,
 **tic-tac-toe** — mouse hover/click plus keyboard and minimax AI — and
 **doom-cplus**, the real DOOM Episode 1 with FM-synth audio) with keyboard,
-swipe, on-screen D-pad and pointer input, and **5 CLI tools** run behind a
+swipe, on-screen D-pad and pointer input, **1 image editor** renders to a
+canvas (**cgimp** — brush/pencil/eraser/fill, rect and lasso selection, crop,
+filters, layers, undo/redo and PNG export), and **5 CLI tools** run behind a
 small terminal (uq, cpython, cplusdb, mu --mock, cpip). Every
 `.wasm` under `web/wasm/` is compiled from the same Modern C+ sources as the
 native binaries — `c+ --emit-c`, then `clang --target=wasm32 -nostdlib` with
@@ -234,6 +236,8 @@ The formula-cplus canvas entry is the full **3D Formula Blood** port
 `physics.hp` sources as the SDL3 desktop binary, lowered without the SDL3
 window/audio layer and driven by keyboard input in the browser (W/S
 throttle/brake, A/D steer, Shift boost, C camera, P pit, R reset, Esc pause).
+
+▶ **[Play cgimp in the browser](https://haseeb-heaven.github.io/awesome-c-plus/index.html?app=cgimp)** — the raster image editor: the shared `cgimp_doc.hp` core (layers, selections, stroke engine, filters, geometry, undo/redo) compiled to wasm; load the bundled landscape sample, paint, select, filter, add layers and **Export PNG**.
 
 ▶ **[Play doom-cplus in the browser](https://haseeb-heaven.github.io/awesome-c-plus/index.html?app=doom)** — or open the [showcase gallery](https://haseeb-heaven.github.io/awesome-c-plus/showcase/) and click **Run in browser**. DOOM's shareware `doom1.wad` is shipped as a static asset at
 `web/wasm/doom1.wad` and fetched by the page (so the wasm stays 66 KB); the

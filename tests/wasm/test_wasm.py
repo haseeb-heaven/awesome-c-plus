@@ -26,6 +26,15 @@ APP_SYMBOLS = [
     "shim_reset", "shim_scratch", "shim_vfs_put", "shim_set_argv", "shim_set_stdin",
     "shim_run", "shim_out_ptr", "shim_out_len", "shim_err_ptr", "shim_err_len",
 ]
+CGIMP_SYMBOLS = [
+    "cp_init", "cp_load_rgba", "cp_fb", "cp_w", "cp_h", "cp_hash",
+    "cp_set_paint", "cp_begin_stroke", "cp_stroke_to", "cp_end_stroke",
+    "cp_rect_select", "cp_select_none", "cp_lasso_begin", "cp_lasso_add", "cp_lasso_commit",
+    "cp_selection_active", "cp_selection_count", "cp_sel_ptr",
+    "cp_fill_at", "cp_fill_selection", "cp_apply_filter",
+    "cp_crop", "cp_add_layer", "cp_layer_count", "cp_layer_name",
+    "cp_undo", "cp_redo", "cp_can_undo", "cp_can_redo",
+]
 DOOM_SYMBOLS = GAME_SYMBOLS + [
     "cp_wad_ptr", "cp_load_wad", "cp_mode", "cp_level", "cp_tic",
     "cp_px", "cp_py", "cp_audio_ptr", "cp_audio_frames",
@@ -38,6 +47,7 @@ TARGETS = {
     "retro-maze-3d": GAME_SYMBOLS,
     "pacman": GAME_SYMBOLS,
     "tic-tac-toe": GAME_SYMBOLS,
+    "cgimp": CGIMP_SYMBOLS,
     "doom": DOOM_SYMBOLS,
     "uq": APP_SYMBOLS,
     "cpython": APP_SYMBOLS,
@@ -162,6 +172,22 @@ class WasmArtifacts(unittest.TestCase):
         for needle in ["--emit-c", "--target=wasm32", "wasm_libc.c", "src/main.cp"]:
             self.assertIn(needle, script, f"build-wasm.sh does not reference {needle}")
         self.assertNotIn("emcc", script.replace("emscripten", ""), "wasm build must not depend on emscripten")
+
+    def test_cgimp_browser_smoke(self):
+        chrome_candidates = [
+            os.environ.get("CHROME_PATH"),
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+            "/usr/bin/google-chrome",
+            "/usr/bin/chromium",
+            "/usr/bin/chromium-browser",
+        ]
+        if not any(c and os.path.exists(c) for c in chrome_candidates):
+            self.skipTest("Chrome/Chromium not installed")
+        script = os.path.join(ROOT, "tests", "wasm", "cgimp_browser.mjs")
+        proc = subprocess.run([shutil.which("node") or "node", script, ROOT], capture_output=True, text=True, timeout=120)
+        self.assertEqual(proc.returncode, 0, f"cgimp browser smoke failed:\n{proc.stdout}\n{proc.stderr}")
+        self.assertIn("all cgimp browser checks passed", proc.stdout)
 
     def test_node_smoke(self):
         node = shutil.which("node")

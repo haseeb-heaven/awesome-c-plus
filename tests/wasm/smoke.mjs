@@ -306,6 +306,121 @@ async function testTicTacToe() {
   check('tic-tac-toe animates', h2 !== h3, `hash ${h2.toString(16)} -> ${e.cp_hash() >>> 0}`);
 }
 
+
+async function testCgimp() {
+  const e = await instantiate('cgimp');
+  const required = ['cp_init', 'cp_load_rgba', 'cp_fb', 'cp_w', 'cp_h', 'cp_hash',
+    'cp_set_paint', 'cp_begin_stroke', 'cp_stroke_to', 'cp_end_stroke',
+    'cp_rect_select', 'cp_select_none', 'cp_lasso_begin', 'cp_lasso_add', 'cp_lasso_commit',
+    'cp_selection_active', 'cp_selection_count', 'cp_sel_ptr',
+    'cp_fill_at', 'cp_fill_selection', 'cp_apply_filter', 'cp_crop',
+    'cp_add_layer', 'cp_layer_count', 'cp_layer_name', 'cp_undo', 'cp_redo', 'cp_can_undo', 'cp_can_redo'];
+  for (const sym of required)
+    if (typeof e[sym] !== 'function') { check(`cgimp exports ${sym}`, false); return; }
+  const hash = () => e.cp_hash() >>> 0;
+  const pixels = () => {
+    const w = e.cp_w(), h = e.cp_h();
+    return new Uint8Array(e.memory.buffer, e.cp_fb(), w * h * 4);
+  };
+  check('cgimp init', e.cp_init() === 1 && e.cp_w() === 640 && e.cp_h() === 420, `${e.cp_w()}x${e.cp_h()}`);
+
+  // load an RGBA image buffer through cp_alloc / cp_load_rgba
+  const w0 = 64, h0 = 48;
+  const ptr = e.cp_alloc(w0 * h0 * 4);
+  const buf = new Uint8Array(e.memory.buffer, ptr, w0 * h0 * 4);
+  for (let y = 0; y < h0; y++) for (let x = 0; x < w0; x++) {
+    const i = (y * w0 + x) * 4;
+    buf[i] = 40 + x * 3; buf[i + 1] = 80 + y * 3; buf[i + 2] = 160; buf[i + 3] = 255;
+  }
+  check('cgimp load_rgba', e.cp_load_rgba(ptr, w0, h0) === 1 && e.cp_w() === w0 && e.cp_h() === h0, `${e.cp_w()}x${e.cp_h()}`);
+  e.cp_free(ptr);
+
+  // brush stroke changes pixels under the stroke
+  e.cp_set_paint(8, 1, 0, 255, 0, 0, 255);
+  const h1 = hash();
+  const before = pixels().slice((10 * w0 + 10) * 4, (10 * w0 + 10) * 4 + 4);
+  e.cp_begin_stroke(10, 10); e.cp_stroke_to(30, 18); e.cp_end_stroke();
+  const after = pixels().slice((10 * w0 + 10) * 4, (10 * w0 + 10) * 4 + 4);
+  check('cgimp brush stroke edits pixels', hash() !== h1 && after[0] === 255 && after[1] < 40 && before[0] < 255,
+    `px ${before[0]},${before[1]},${before[2]} -> ${after[0]},${after[1]},${after[2]}`);
+  check('cgimp undo available', e.cp_can_undo() === 1 && !e.cp_can_redo());
+
+  // pencil is hard-edged
+  e.cp_set_paint(1, 0, 0, 0, 255, 0, 255);
+  const h2 = hash();
+  e.cp_begin_stroke(5, 40); e.cp_stroke_to(40, 40); e.cp_end_stroke();
+  check('cgimp pencil edits pixels', hash() !== h2);
+
+  // rect selection, masked fill, clear
+  const sel = e.cp_rect_select(4, 4, 20, 20);
+  check('cgimp rect selection', sel === 17 * 17 && e.cp_selection_active() === 1 && e.cp_sel_ptr() > 0, `count=${sel}`);
+  const h3 = hash();
+  e.cp_set_color(0, 0, 255, 255);
+  const filled = e.cp_fill_selection();
+  check('cgimp fill selection', filled === 17 * 17 && hash() !== h3, `filled=${filled}`);
+
+  // lasso selection
+  const lasso = (function () {
+    e.cp_select_none();
+    e.cp_lasso_begin();
+    e.cp_lasso_add(30, 5); e.cp_lasso_add(55, 5); e.cp_lasso_add(55, 35);
+    const n = e.cp_lasso_commit();
+    check('cgimp lasso selection', n > 100 && e.cp_selection_count() === n, `count=${n}`);
+    return n;
+  })();
+  check('cgimp lasso committed pixels', lasso > 100);
+  e.cp_select_none();
+  check('cgimp deselect', e.cp_selection_active() === 0 && e.cp_selection_count() === 0);
+
+  // flood fill
+  e.cp_select_none();
+  e.cp_set_color(255, 255, 0, 255);
+  const h4 = hash();
+  const flood = e.cp_fill_at(2, 2);
+  check('cgimp flood fill', flood > 0 && hash() !== h4, `painted=${flood}`);
+
+  // filters: CG_FX_BLUR 0, SHARPEN 1, LEVELS 2, THRESHOLD 3, GRAYSCALE 4,
+  // INVERT 5, BRIGHTNESS 6, CONTRAST 7 (see cgimp_doc.hp).
+  const fxList = [
+    ['blur', 0, 2.5], ['sharpen', 1, 1.0], ['grayscale', 4, 0], ['invert', 5, 0],
+    ['brightness', 6, 0.1], ['contrast', 7, 0.2], ['threshold', 3, 128]
+  ];
+  for (const [name, which, arg] of fxList) {
+    const before = hash();
+    const ok = e.cp_apply_filter(which, arg, 0, 0);
+    check(`cgimp filter ${name}`, ok === 1 && hash() !== before);
+  }
+
+  // layers: add, paint on new layer, toggle composite, merge
+  const layersBefore = e.cp_layer_count();
+  const at = e.cp_add_layer();
+  check('cgimp add layer', at === layersBefore && e.cp_layer_count() === layersBefore + 1, `layers=${e.cp_layer_count()}`);
+  const lnamePtr = e.cp_layer_name(e.cp_active_layer());
+  let lnameEnd = lnamePtr;
+  while (new Uint8Array(e.memory.buffer)[lnameEnd]) lnameEnd++;
+  const lname = dec.decode(new Uint8Array(e.memory.buffer).slice(lnamePtr, lnameEnd));
+  check('cgimp layer name', lname.length > 0, lname);
+  e.cp_set_paint(6, 1, 0, 255, 0, 255, 255);
+  const h5 = hash();
+  e.cp_begin_stroke(15, 15); e.cp_stroke_to(45, 30); e.cp_end_stroke();
+  check('cgimp paints on new layer', hash() !== h5);
+
+  // undo / redo restores exact pixels
+  const hAfterStroke = hash();
+  check('cgimp undo stroke', e.cp_undo() === 1 && hash() === h5 && e.cp_can_redo() === 1);
+  check('cgimp redo stroke', e.cp_redo() === 1 && hash() === hAfterStroke);
+
+  // crop changes document dimensions and preserves a subset of pixels
+  check('cgimp crop', e.cp_crop(4, 4, 32, 24) === 1 && e.cp_w() === 32 && e.cp_h() === 24, `${e.cp_w()}x${e.cp_h()}`);
+  check('cgimp undo crop', e.cp_undo() === 1 && e.cp_w() === w0 && e.cp_h() === h0, `${e.cp_w()}x${e.cp_h()}`);
+
+  // export pixels: the composite framebuffer is fully opaque for this opaque doc
+  const fb = pixels();
+  let opaque = true;
+  for (let i = 3; i < fb.length; i += 4) if (fb[i] !== 255) opaque = false;
+  check('cgimp composite RGBA output', opaque && fb.length === w0 * h0 * 4);
+}
+
 console.log('games:');
 for (const g of GAMES) await (g === 'tic-tac-toe' ? testTicTacToe() : testGame(g));
 console.log('doom:');
@@ -314,5 +429,7 @@ console.log('formula 3D:');
 await testFormula3D();
 console.log('apps:');
 await testApps();
+console.log('cgimp editor:');
+await testCgimp();
 if (failures) { console.log(`\n${failures} check(s) failed`); process.exit(1); }
 console.log('\nall wasm smoke checks passed');

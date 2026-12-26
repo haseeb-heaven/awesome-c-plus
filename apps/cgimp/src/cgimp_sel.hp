@@ -54,6 +54,10 @@ static inline void cg_mask_fill_rect(CPLUS_NULLABLE unsigned char *m, int w, int
 }
 
 /* Even-odd polygon rasterisation at pixel centres. */
+static inline void cg_mask_put(unsigned char *m, int w, int x, int y, unsigned char v) {
+    m[(size_t)y * (size_t)w + (size_t)x] = v;
+}
+
 static inline void cg_mask_fill_polygon(CPLUS_NULLABLE unsigned char *m, int w, int h, CPLUS_NULLABLE const double *xs, CPLUS_NULLABLE const double *ys, int n, unsigned char v) {
     if (m == nullptr || xs == nullptr || ys == nullptr || n < 3)
         return;
@@ -97,7 +101,7 @@ static inline void cg_mask_fill_polygon(CPLUS_NULLABLE unsigned char *m, int w, 
             if (x0 < 0) x0 = 0;
             if (x1 > w - 1) x1 = w - 1;
             for (int x = x0; x <= x1; x++)
-                m[(size_t)y * (size_t)w + (size_t)x] = v;
+                cg_mask_put(m, w, x, y, v);
         }
     }
     free(cross);

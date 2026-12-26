@@ -16,11 +16,20 @@ Checks the browser/WASM targets of the showcase:
   tic-tac-toe (distinct pixels, advancing framebuffer hash, audio events;
   tic-tac-toe also exercises `cp_pointer`, the difficulty selector and the
   keyboard cursor) and runs real CLI commands (`uq convert`,
-  `cpython --json`, `cplusdb shell`, `mu --mock`, `cpip verify`).
+  `cpython --json`, `cplusdb shell`, `mu --mock`, `cpip verify`), and drives
+  the cgimp image-editor wasm module (load RGBA, brush/pencil strokes, rect +
+  lasso selection, masked fill, flood fill, all filters, layers, undo/redo,
+  crop, composite output).
+- when Chrome/Chromium is installed, `cgimp_browser.mjs` opens
+  `web/index.html?app=cgimp` through the Chrome DevTools Protocol (no npm
+  packages), dispatches real pointer events for a brush stroke, rect/lasso
+  selection, fill, grayscale, undo/redo, crop and PNG export, and checks that
+  each one changes pixels; the test is skipped when no Chrome is available.
 
 ```sh
 python3 -m unittest tests/wasm/test_wasm.py -v
 node tests/wasm/smoke.mjs            # the node half on its own
+node tests/wasm/cgimp_browser.mjs    # headless Chrome/CDP cgimp smoke
 ```
 
 Rebuild the modules first if the C+ sources changed:

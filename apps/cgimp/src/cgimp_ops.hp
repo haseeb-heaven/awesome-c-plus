@@ -222,6 +222,18 @@ static inline CgImage cg_rotate(const CgImage *src, double degrees, CgRgba bg) {
     return out;
 }
 
+/* One channel of the layer compositor: straight-alpha source-over with the
+ * layer opacity folded into `sa` and an optional multiply/screen blend. */
+static inline double cg_compose_channel(double sc, double dc, double sa, double da, double oa, int blend) {
+    double B = sc;
+    if (blend == CG_BLEND_MULTIPLY)
+        B = dc * sc;
+    else if (blend == CG_BLEND_SCREEN)
+        B = 1.0 - (1.0 - dc) * (1.0 - sc);
+    double prem = (1.0 - sa) * da * dc + sa * ((1.0 - da) * sc + da * B);
+    return prem / oa;
+}
+
 /* Composites `layer` (straight alpha) over `canvas` with an opacity factor
  * and optional blend mode; both images must share dimensions. */
 static inline void cg_compose_layer(CgImage *canvas, const CgImage *layer, double opacity, int blend) {
@@ -245,21 +257,11 @@ static inline void cg_compose_layer(CgImage *canvas, const CgImage *layer, doubl
             d[0] = d[1] = d[2] = d[3] = 0;
             continue;
         }
-        double sc[3] = {(double)s[0] / 255.0, (double)s[1] / 255.0, (double)s[2] / 255.0};
-        double dc[3] = {(double)d[0] / 255.0, (double)d[1] / 255.0, (double)d[2] / 255.0};
-        double out[3];
-        for (int c = 0; c < 3; c++) {
-            double B = sc[c];
-            if (blend == CG_BLEND_MULTIPLY)
-                B = dc[c] * sc[c];
-            else if (blend == CG_BLEND_SCREEN)
-                B = 1.0 - (1.0 - dc[c]) * (1.0 - sc[c]);
-            double prem = (1.0 - sa) * da * dc[c] + sa * ((1.0 - da) * sc[c] + da * B);
-            out[c] = prem / oa;
-        }
-        d[0] = cg_clamp_u8(out[0] * 255.0);
-        d[1] = cg_clamp_u8(out[1] * 255.0);
-        d[2] = cg_clamp_u8(out[2] * 255.0);
+        double sr = (double)s[0] / 255.0, sg = (double)s[1] / 255.0, sb = (double)s[2] / 255.0;
+        double dr = (double)d[0] / 255.0, dg = (double)d[1] / 255.0, db = (double)d[2] / 255.0;
+        d[0] = cg_clamp_u8(cg_compose_channel(sr, dr, sa, da, oa, blend) * 255.0);
+        d[1] = cg_clamp_u8(cg_compose_channel(sg, dg, sa, da, oa, blend) * 255.0);
+        d[2] = cg_clamp_u8(cg_compose_channel(sb, db, sa, da, oa, blend) * 255.0);
         d[3] = cg_clamp_u8(oa * 255.0);
     }
 }

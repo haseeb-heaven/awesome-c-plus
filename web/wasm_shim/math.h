@@ -6,6 +6,7 @@
 #define NAN (0.0 / 0.0)
 #define M_PI 3.14159265358979323846
 #define M_E 2.71828182845904523536
+#define isfinite(x) __builtin_isfinite(x)
 
 double fabs(double x);
 float fabsf(float x);

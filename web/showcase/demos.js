@@ -244,13 +244,13 @@ window.CPLUS_DEMOS = [
     "id": "cgimp",
     "name": "cgimp",
     "category": "Desktop apps",
-    "summary": "Layered raster image editor in Modern C+: brush/pencil/eraser/fill, rect and lasso selections, move/scale/crop/rotate/flip, gaussian blur, sharpen, levels, threshold and 32-step undo/redo over PNG/JPEG/BMP, with an SDL3 GUI and a headless filter CLI.",
+    "summary": "Layered raster image editor in Modern C+, running in the browser as WebAssembly: brush/pencil/eraser/fill, rect and lasso selections, crop/rotate/flip, gaussian blur, sharpen, grayscale, invert, contrast, brightness, threshold, layers, undo/redo and PNG export. The same editor core drives the native SDL3 window and the wasm canvas.",
     "source": "apps/cgimp",
     "sourceUrl": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/apps/cgimp/README.md",
     "run": "cd apps/cgimp && ./build.sh && ./bin/cgimp gui samples/landscape.png",
-    "mode": "local",
-    "screenshot": "shots/cgimp-editor.png",
-    "reason": "Native SDL3 window; macOS arm64 binary shipped, Linux builds from source."
+    "mode": "browser",
+    "screenshot": "shots/cgimp-browser.png",
+    "wasm": "cgimp"
   },
   {
     "id": "macos-launcher",
