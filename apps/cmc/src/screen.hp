@@ -1,0 +1,627 @@
+/* screen.hp: cell-grid screen buffer, ANSI diff renderer and terminal guard.
+ *
+ * cmc paints into a grid of styled Unicode cells and emits only the rows and
+ * spans that changed since the previous frame. The terminal guard is an RAII
+ * class that restores the termios state, shows the cursor and leaves the
+ * alternate screen on every exit path.
+ */
+#ifndef CMC_SCREEN_HP
+#define CMC_SCREEN_HP
+
+#include "cmc.hp"
+
+/* ------------------------------------------------------------------ */
+/* Output byte builder                                                 */
+/* ------------------------------------------------------------------ */
+
+class Out {
+    char *data;
+    size_t len;
+    size_t cap;
+
+    void init(void) {
+        this->data = (char *)0;
+        this->len = 0;
+        this->cap = 0;
+    }
+
+    void drop(void) {
+        if (this->data != (char *)0) stdlib_release(this->data);
+        this->data = (char *)0;
+        this->len = 0;
+        this->cap = 0;
+    }
+
+    int reserve(size_t want) {
+        size_t next;
+        void *grown;
+        if (want + 1u <= this->cap) return 0;
+        next = this->cap == 0u ? (size_t)512 : this->cap;
+        while (next < want + 1u) {
+            if (next > ((size_t)-1) / 2u) return -1;
+            next *= 2u;
+        }
+        grown = stdlib_realloc(this->data, next);
+        if (grown == (void *)0) return -1;
+        this->data = (char *)grown;
+        this->cap = next;
+        return 0;
+    }
+
+    size_t size(void) { return this->len; }
+    const char *cstr(void) { return this->data != (char *)0 ? this->data : ""; }
+
+    void reset(void) {
+        this->len = 0;
+        if (this->data != (char *)0) this->data[0] = 0;
+    }
+
+    void putc(char c) {
+        if (this->reserve(this->len + 1u) != 0) return;
+        this->data[this->len++] = c;
+        this->data[this->len] = 0;
+    }
+
+    void puts(const char *s) {
+        size_t n;
+        if (s == (const char *)0) return;
+        n = strlen(s);
+        if (n == 0u) return;
+        if (this->reserve(this->len + n) != 0) return;
+        memcpy(this->data + this->len, s, n);
+        this->len += n;
+        this->data[this->len] = 0;
+    }
+
+    void append(const char *s, size_t n) {
+        if (n == 0u) return;
+        if (this->reserve(this->len + n) != 0) return;
+        memcpy(this->data + this->len, s, n);
+        this->len += n;
+        this->data[this->len] = 0;
+    }
+
+    void fmt(const char *f, ...) {
+        char tmp[1024];
+        va_list ap;
+        int n;
+        va_start(ap, f);
+        n = vsnprintf(tmp, sizeof(tmp), f, ap);
+        va_end(ap);
+        if (n <= 0) return;
+        if ((size_t)n >= sizeof(tmp)) n = (int)sizeof(tmp) - 1;
+        this->append(tmp, (size_t)n);
+    }
+};
+
+/* ------------------------------------------------------------------ */
+/* UTF-8 helpers                                                       */
+/* ------------------------------------------------------------------ */
+
+/* Decode one UTF-8 code point; returns bytes consumed (always >= 1). */
+static int cmc_utf8_next(const char *s, uint32_t *cp_out) {
+    const unsigned char *u = (const unsigned char *)s;
+    unsigned char c = u[0];
+    if (c < 0x80u) {
+        *cp_out = c;
+        return 1;
+    }
+    if ((c & 0xE0u) == 0xC0u && (u[1] & 0xC0u) == 0x80u) {
+        *cp_out = ((uint32_t)(c & 0x1Fu) << 6) | (uint32_t)(u[1] & 0x3Fu);
+        return 2;
+    }
+    if ((c & 0xF0u) == 0xE0u && (u[1] & 0xC0u) == 0x80u && (u[2] & 0xC0u) == 0x80u) {
+        *cp_out = ((uint32_t)(c & 0x0Fu) << 12) | ((uint32_t)(u[1] & 0x3Fu) << 6) | (uint32_t)(u[2] & 0x3Fu);
+        return 3;
+    }
+    if ((c & 0xF8u) == 0xF0u && (u[1] & 0xC0u) == 0x80u && (u[2] & 0xC0u) == 0x80u && (u[3] & 0xC0u) == 0x80u) {
+        *cp_out = ((uint32_t)(c & 0x07u) << 18) | ((uint32_t)(u[1] & 0x3Fu) << 12) |
+                  ((uint32_t)(u[2] & 0x3Fu) << 6) | (uint32_t)(u[3] & 0x3Fu);
+        return 4;
+    }
+    *cp_out = '?';
+    return 1;
+}
+
+/* Terminal columns occupied by a code point (0 for combining, 2 for CJK). */
+static int cmc_cp_width(uint32_t cp) {
+    if (cp == 0) return 0;
+    if (cp < 0x20u || (cp >= 0x7Fu && cp < 0xA0u)) return 0;
+    if ((cp >= 0x0300u && cp <= 0x036Fu) || (cp >= 0x200Bu && cp <= 0x200Fu)) return 0;
+    if ((cp >= 0x1100u && cp <= 0x115Fu) || (cp >= 0x2E80u && cp <= 0xA4CFu) ||
+        (cp >= 0xAC00u && cp <= 0xD7A3u) || (cp >= 0xF900u && cp <= 0xFAFFu) ||
+        (cp >= 0xFE30u && cp <= 0xFE4Fu) || (cp >= 0xFF00u && cp <= 0xFF60u) ||
+        (cp >= 0xFFE0u && cp <= 0xFFE6u) || (cp >= 0x1F300u && cp <= 0x1FAFFu) ||
+        (cp >= 0x20000u && cp <= 0x3FFFD))
+        return 2;
+    return 1;
+}
+
+static int cmc_text_cols(const char *s, int maxbytes) {
+    int cols = 0;
+    int i = 0;
+    if (s == (const char *)0) return 0;
+    while (s[i] != 0 && (maxbytes < 0 || i < maxbytes)) {
+        uint32_t cp;
+        int n = cmc_utf8_next(s + i, &cp);
+        int w = cmc_cp_width(cp);
+        if (w == 0 && cp >= 0x20u) w = 1;
+        cols += w;
+        i += n;
+    }
+    return cols;
+}
+
+/* Glyphs used by the chrome (UTF-8 encoded). */
+#define G_H "\xE2\x94\x80"   /* ─ */
+#define G_V "\xE2\x94\x82"   /* │ */
+#define G_TL "\xE2\x94\x8C"  /* ┌ */
+#define G_TR "\xE2\x94\x90"  /* ┐ */
+#define G_BL "\xE2\x94\x94"  /* └ */
+#define G_BR "\xE2\x94\x98"  /* ┘ */
+#define G_LT "\xE2\x94\x9C"  /* ├ */
+#define G_RT "\xE2\x94\xA4"  /* ┤ */
+#define G_TT "\xE2\x94\xAC"  /* ┬ */
+#define G_BT "\xE2\x94\xB4"  /* ┴ */
+#define G_XX "\xE2\x94\xBC"  /* ┼ */
+#define G_FULL "\xE2\x96\x88" /* █ */
+#define G_DOT "\xC2\xB7"     /* · */
+#define G_BULLET "\xE2\x80\xA2" /* • */
+#define G_ARROW "\xE2\x86\x92"  /* → */
+#define G_UP "\xE2\x86\x91"     /* ↑ */
+#define G_DN "\xE2\x86\x93"     /* ↓ */
+#define G_LARROW "\xE2\x86\x90" /* ← */
+#define G_OK "\xE2\x9C\x93"     /* ✓ */
+#define G_CD "\xC2\xB7"         /* · */
+
+/* Encode a single box/text glyph into a small NUL-terminated buffer. */
+static const char *cmc_glyph(int which) {
+    switch (which) {
+        case 0: return G_H;
+        case 1: return G_V;
+        case 2: return G_TL;
+        case 3: return G_TR;
+        case 4: return G_BL;
+        case 5: return G_BR;
+        case 6: return G_LT;
+        case 7: return G_RT;
+        case 8: return G_TT;
+        case 9: return G_BT;
+        case 10: return G_XX;
+        case 11: return G_FULL;
+        default: return " ";
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Screen buffer                                                       */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    uint32_t cp;
+    uint8_t fg;
+    uint8_t bg;
+    uint8_t attrs;
+    uint8_t cont; /* 1 = right half of a wide character */
+} Cell;
+
+static int cell_same(Cell a, Cell b) {
+    if (a.cp != b.cp) return 0;
+    if (a.cp == ' ' && b.cp == ' ' && a.cont == b.cont) {
+        /* spaces still differ by style */
+    }
+    return a.fg == b.fg && a.bg == b.bg && a.attrs == b.attrs && a.cont == b.cont;
+}
+
+class Screen {
+    Cell *cells;
+    Cell *prev;
+    int w;
+    int h;
+
+    void init(int width, int height) {
+        int i;
+        int n;
+        this->w = width > 0 ? width : 1;
+        this->h = height > 0 ? height : 1;
+        n = this->w * this->h;
+        this->cells = (Cell *)stdlib_alloc((size_t)n * sizeof(Cell));
+        this->prev = (Cell *)stdlib_alloc((size_t)n * sizeof(Cell));
+        for (i = 0; i < n; i++) {
+            this->cells[i].cp = ' ';
+            this->cells[i].fg = CMC_COLOR_DEFAULT;
+            this->cells[i].bg = CMC_COLOR_DEFAULT;
+            this->cells[i].attrs = 0;
+            this->cells[i].cont = 0;
+            this->prev[i].cp = 0; /* invalid: forces first frame to be full */
+            this->prev[i].fg = 0;
+            this->prev[i].bg = 0;
+            this->prev[i].attrs = 0;
+            this->prev[i].cont = 0;
+        }
+    }
+
+    void drop(void) {
+        if (this->cells != (Cell *)0) stdlib_release(this->cells);
+        if (this->prev != (Cell *)0) stdlib_release(this->prev);
+        this->cells = (Cell *)0;
+        this->prev = (Cell *)0;
+        this->w = 0;
+        this->h = 0;
+    }
+
+    int width(void) { return this->w; }
+    int height(void) { return this->h; }
+    int index(int x, int y) { return y * this->w + x; }
+
+    void invalidate(void) {
+        int i;
+        for (i = 0; i < this->w * this->h; i++) this->prev[i].cp = 0;
+    }
+
+    void resize(int width, int height) {
+        int nw = width > 0 ? width : 1;
+        int nh = height > 0 ? height : 1;
+        int i;
+        int n = nw * nh;
+        Cell *nc;
+        Cell *np;
+        if (nw == this->w && nh == this->h) return;
+        nc = (Cell *)stdlib_alloc((size_t)n * sizeof(Cell));
+        np = (Cell *)stdlib_alloc((size_t)n * sizeof(Cell));
+        for (i = 0; i < n; i++) {
+            nc[i].cp = ' ';
+            nc[i].fg = CMC_COLOR_DEFAULT;
+            nc[i].bg = CMC_COLOR_DEFAULT;
+            nc[i].attrs = 0;
+            nc[i].cont = 0;
+            np[i].cp = 0;
+            np[i].fg = 0;
+            np[i].bg = 0;
+            np[i].attrs = 0;
+            np[i].cont = 0;
+        }
+        if (this->cells != (Cell *)0) stdlib_release(this->cells);
+        if (this->prev != (Cell *)0) stdlib_release(this->prev);
+        this->cells = nc;
+        this->prev = np;
+        this->w = nw;
+        this->h = nh;
+    }
+
+    void clear(void) {
+        int i;
+        int n = this->w * this->h;
+        for (i = 0; i < n; i++) {
+            this->cells[i].cp = ' ';
+            this->cells[i].fg = CMC_COLOR_DEFAULT;
+            this->cells[i].bg = CMC_COLOR_DEFAULT;
+            this->cells[i].attrs = 0;
+            this->cells[i].cont = 0;
+        }
+    }
+
+    void set(int x, int y, uint32_t cp, Style st) {
+        if (x < 0 || y < 0 || x >= this->w || y >= this->h) return;
+        if (cp == '\t' || cp < 0x20u) cp = ' ';
+        this->cells[y * this->w + x].cp = cp;
+        this->cells[y * this->w + x].fg = st.fg;
+        this->cells[y * this->w + x].bg = st.bg;
+        this->cells[y * this->w + x].attrs = st.attrs;
+        this->cells[y * this->w + x].cont = 0;
+    }
+
+    void fill(int x, int y, int ww, int hh, uint32_t cp, Style st) {
+        int yy;
+        int xx;
+        for (yy = 0; yy < hh; yy++) {
+            for (xx = 0; xx < ww; xx++) this->set(x + xx, y + yy, cp, st);
+        }
+    }
+
+    /* Draw a UTF-8 string, clip at maxw columns. Returns columns drawn. */
+    int text(int x, int y, int maxw, const char *s, Style st) {
+        int i = 0;
+        int col = 0;
+        if (s == (const char *)0) return 0;
+        while (s[i] != 0 && col < maxw) {
+            uint32_t cp;
+            int n = cmc_utf8_next(s + i, &cp);
+            int cw = cmc_cp_width(cp);
+            int cx = x + col;
+            if (cp < 0x20u) {
+                cp = ' ';
+                cw = 1;
+            }
+            if (cp == 0x7Fu) {
+                cp = '?';
+                cw = 1;
+            }
+            if (cw == 0) {
+                i += n;
+                continue;
+            }
+            if (col + cw > maxw) break;
+            if (cx >= 0 && cx < this->w && y >= 0 && y < this->h) {
+                this->set(cx, y, cp, st);
+                if (cw == 2 && cx + 1 < this->w) {
+                    this->cells[y * this->w + cx + 1].cp = 0;
+                    this->cells[y * this->w + cx + 1].fg = st.fg;
+                    this->cells[y * this->w + cx + 1].bg = st.bg;
+                    this->cells[y * this->w + cx + 1].attrs = st.attrs;
+                    this->cells[y * this->w + cx + 1].cont = 1;
+                }
+            }
+            col += cw;
+            i += n;
+        }
+        return col;
+    }
+
+    /* Draw text clipped/widened to exactly maxw columns. */
+    void text_pad(int x, int y, int maxw, const char *s, Style st) {
+        int used = this->text(x, y, maxw, s, st);
+        int i;
+        for (i = used; i < maxw; i++) this->set(x + i, y, ' ', st);
+    }
+
+    void text_right(int x, int y, int maxw, const char *s, Style st) {
+        int cols = cmc_text_cols(s, -1);
+        if (cols >= maxw) {
+            this->text_pad(x, y, maxw, s, st);
+            return;
+        }
+        this->text_pad(x, y, maxw - cols, "", st);
+        this->text(x + maxw - cols, y, cols, s, st);
+    }
+
+    void text_center(int x, int y, int maxw, const char *s, Style st) {
+        int cols = cmc_text_cols(s, -1);
+        int pad;
+        if (cols >= maxw) {
+            this->text_pad(x, y, maxw, s, st);
+            return;
+        }
+        pad = (maxw - cols) / 2;
+        this->text_pad(x, y, pad, "", st);
+        this->text(x + pad, y, cols, s, st);
+        this->text_pad(x + pad + cols, y, maxw - pad - cols, "", st);
+    }
+
+    /* Single-line frame around the given rect. */
+    void box(int x, int y, int ww, int hh, Style st) {
+        int i;
+        if (ww < 2 || hh < 2) return;
+        for (i = 1; i < ww - 1; i++) {
+            this->text(x + i, y, 1, G_H, st);
+            this->text(x + i, y + hh - 1, 1, G_H, st);
+        }
+        for (i = 1; i < hh - 1; i++) {
+            this->text(x, y + i, 1, G_V, st);
+            this->text(x + ww - 1, y + i, 1, G_V, st);
+        }
+        this->text(x, y, 1, G_TL, st);
+        this->text(x + ww - 1, y, 1, G_TR, st);
+        this->text(x, y + hh - 1, 1, G_BL, st);
+        this->text(x + ww - 1, y + hh - 1, 1, G_BR, st);
+    }
+
+    /* Emit the diff against the previous frame. Returns bytes written. */
+    int present(Out *out, int force) {
+        int y;
+        int x;
+        int last_fg = -1;
+        int last_bg = -1;
+        int last_attrs = -1;
+        int emitted = 0;
+        out->reset();
+        for (y = 0; y < this->h; y++) {
+            int first = -1;
+            int last = -1;
+            if (force) {
+                first = 0;
+                last = this->w - 1;
+            } else {
+                for (x = 0; x < this->w; x++) {
+                    Cell a = this->cells[y * this->w + x];
+                    Cell b = this->prev[y * this->w + x];
+                    if (!cell_same(a, b)) {
+                        if (first < 0) first = x;
+                        last = x;
+                    }
+                }
+            }
+            if (first < 0) continue;
+            out->fmt("\x1b[%d;%dH", y + 1, first + 1);
+            emitted = 1;
+            x = first;
+            while (x <= last) {
+                Cell c = this->cells[y * this->w + x];
+                if (c.cont) {
+                    x++;
+                    continue;
+                }
+                if ((int)c.fg != last_fg || (int)c.bg != last_bg || (int)c.attrs != last_attrs) {
+                    out->puts("\x1b[0");
+                    if (c.attrs & CM_BOLD) out->puts(";1");
+                    if (c.attrs & CM_DIM) out->puts(";2");
+                    if (c.attrs & CM_ITALIC) out->puts(";3");
+                    if (c.attrs & CM_UNDERLINE) out->puts(";4");
+                    if (c.attrs & CM_REVERSE) out->puts(";7");
+                    if (c.fg == CMC_COLOR_DEFAULT) out->puts(";39");
+                    else if (c.fg < 8u) out->fmt(";%d", 30 + (int)c.fg);
+                    else out->fmt(";%d", 90 + (int)(c.fg - 8u));
+                    if (c.bg == CMC_COLOR_DEFAULT) out->puts(";49");
+                    else if (c.bg < 8u) out->fmt(";%d", 40 + (int)c.bg);
+                    else out->fmt(";%d", 100 + (int)(c.bg - 8u));
+                    out->puts("m");
+                    last_fg = c.fg;
+                    last_bg = c.bg;
+                    last_attrs = c.attrs;
+                }
+                if (c.cp == 0) {
+                    x++;
+                    continue;
+                }
+                if (c.cp < 0x80u) {
+                    out->putc((char)c.cp);
+                } else {
+                    unsigned char tmp[4];
+                    int n = 0;
+                    uint32_t cp = c.cp;
+                    if (cp < 0x800u) {
+                        tmp[0] = (unsigned char)(0xC0u | (cp >> 6));
+                        tmp[1] = (unsigned char)(0x80u | (cp & 0x3Fu));
+                        n = 2;
+                    } else if (cp < 0x10000u) {
+                        tmp[0] = (unsigned char)(0xE0u | (cp >> 12));
+                        tmp[1] = (unsigned char)(0x80u | ((cp >> 6) & 0x3Fu));
+                        tmp[2] = (unsigned char)(0x80u | (cp & 0x3Fu));
+                        n = 3;
+                    } else {
+                        tmp[0] = (unsigned char)(0xF0u | (cp >> 18));
+                        tmp[1] = (unsigned char)(0x80u | ((cp >> 12) & 0x3Fu));
+                        tmp[2] = (unsigned char)(0x80u | ((cp >> 6) & 0x3Fu));
+                        tmp[3] = (unsigned char)(0x80u | (cp & 0x3Fu));
+                        n = 4;
+                    }
+                    out->append((const char *)tmp, (size_t)n);
+                }
+                x++;
+            }
+        }
+        if (emitted) out->puts("\x1b[0m");
+        this->commit();
+        return (int)out->size();
+    }
+
+    void commit(void) {
+        int n = this->w * this->h;
+        memcpy(this->prev, this->cells, (size_t)n * sizeof(Cell));
+    }
+
+    /* Plain-text dump (trailing spaces trimmed) — used by snapshots and tests. */
+    void dump(Out *out) {
+        int y;
+        int x;
+        out->reset();
+        for (y = 0; y < this->h; y++) {
+            int end = this->w;
+            while (end > 0) {
+                Cell c = this->cells[y * this->w + end - 1];
+                if (c.cp == ' ' && !c.cont) end--;
+                else break;
+            }
+            for (x = 0; x < end; x++) {
+                Cell c = this->cells[y * this->w + x];
+                if (c.cont) continue;
+                if (c.cp < 0x80u) out->putc((char)c.cp);
+                else {
+                    Buf tmp;
+                    buf_init(&tmp);
+                    buf_append_cp(&tmp, c.cp);
+                    buf_cstr(&tmp);
+                    out->append((const char *)buf_bytes(&tmp), buf_size(&tmp));
+                    buf_drop(&tmp);
+                }
+            }
+            if (y + 1 < this->h) out->putc('\n');
+        }
+        out->putc('\n');
+    }
+};
+
+/* ------------------------------------------------------------------ */
+/* Terminal guard                                                      */
+/* ------------------------------------------------------------------ */
+
+static volatile int g_cmc_signal = 0;
+
+static void cmc_on_signal(int sig) {
+    (void)sig;
+    g_cmc_signal = 1;
+}
+
+class TermGuard {
+    struct termios saved;
+    int active;
+    int tty_fd;
+
+    TermGuard() {
+        this->active = 0;
+        this->tty_fd = -1;
+    }
+
+    void drop(void) {
+        if (this->active) {
+            tcsetattr(this->tty_fd, TCSAFLUSH, &this->saved);
+            const char *bye = "\x1b[0m\x1b[?25h\x1b[?1049l";
+            ssize_t ignored = write(STDOUT_FILENO, bye, strlen(bye));
+            (void)ignored;
+            this->active = 0;
+        }
+    }
+
+    int enter(void) {
+        struct termios raw;
+        if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) return -1;
+        this->tty_fd = STDIN_FILENO;
+        if (tcgetattr(this->tty_fd, &this->saved) != 0) return -1;
+        raw = this->saved;
+        raw.c_iflag &= (tcflag_t)~(BRKINT | ICRNL | INPCK | ISTRIP | IXON);
+        raw.c_oflag &= (tcflag_t)~(OPOST);
+        raw.c_cflag |= (CS8);
+        raw.c_lflag &= (tcflag_t)~(ECHO | ICANON | IEXTEN | ISIG);
+        raw.c_cc[VMIN] = 0;
+        raw.c_cc[VTIME] = 0;
+        if (tcsetattr(this->tty_fd, TCSAFLUSH, &raw) != 0) return -1;
+        {
+            const char *hi = "\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H";
+            ssize_t ignored = write(STDOUT_FILENO, hi, strlen(hi));
+            (void)ignored;
+        }
+        this->active = 1;
+        return 0;
+    }
+
+    /* Leave the TUI temporarily (for an interactive shell command). */
+    void suspend(void) {
+        if (!this->active) return;
+        tcsetattr(this->tty_fd, TCSAFLUSH, &this->saved);
+        {
+            const char *bye = "\x1b[0m\x1b[?25h\x1b[?1049l";
+            ssize_t ignored = write(STDOUT_FILENO, bye, strlen(bye));
+            (void)ignored;
+        }
+    }
+
+    void resume(void) {
+        struct termios raw;
+        if (!this->active) return;
+        raw = this->saved;
+        raw.c_iflag &= (tcflag_t)~(BRKINT | ICRNL | INPCK | ISTRIP | IXON);
+        raw.c_oflag &= (tcflag_t)~(OPOST);
+        raw.c_cflag |= (CS8);
+        raw.c_lflag &= (tcflag_t)~(ECHO | ICANON | IEXTEN | ISIG);
+        raw.c_cc[VMIN] = 0;
+        raw.c_cc[VTIME] = 0;
+        tcsetattr(this->tty_fd, TCSAFLUSH, &raw);
+        {
+            const char *hi = "\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H";
+            ssize_t ignored = write(STDOUT_FILENO, hi, strlen(hi));
+            (void)ignored;
+        }
+    }
+};
+
+static void cmc_term_size(int *w, int *h) {
+    *w = 80;
+    *h = 24;
+    struct winsize ws;
+    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0 && ws.ws_row > 0) {
+        *w = (int)ws.ws_col;
+        *h = (int)ws.ws_row;
+    }
+}
+
+#endif

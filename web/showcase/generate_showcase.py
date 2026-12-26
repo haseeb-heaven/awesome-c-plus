@@ -150,6 +150,16 @@ PROJECTS = [
         "run": "cd apps/cpython && ./build.sh && ./bin/cpython --stats demo.py",
     },
     {
+        "id": "cmc",
+        "name": "cmc",
+        "category": "CLI & devtools",
+        "summary": "Midnight Commander-style dual-pane file manager: panels, viewer, editor, archive browsing, copy / move / mkdir / delete.",
+        "dir": "apps/cmc",
+        "screenshot": "docs/screenshots/cmc/panels.png",
+        "reason": "Interactive full-screen terminal TUI; uses the native terminal directly.",
+        "run": "cd apps/cmc && ./run.sh",
+    },
+    {
         "id": "cplusdb",
         "name": "cplusdb",
         "category": "Compilers & infra",

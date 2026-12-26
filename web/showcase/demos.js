@@ -49,6 +49,18 @@ window.CPLUS_DEMOS = [
     "reason": "Interactive full-screen terminal demo; uses the native terminal directly."
   },
   {
+    "id": "cmc",
+    "name": "cmc",
+    "category": "CLI & devtools",
+    "summary": "Midnight Commander-style dual-pane file manager: panels, viewer, editor, archive browsing, copy / move / mkdir / delete.",
+    "source": "apps/cmc",
+    "sourceUrl": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/apps/cmc/README.md",
+    "run": "cd apps/cmc && ./run.sh",
+    "mode": "local",
+    "screenshot": "shots/panels.png",
+    "reason": "Interactive full-screen terminal TUI; uses the native terminal directly."
+  },
+  {
     "id": "cpip",
     "name": "cpip",
     "category": "CLI & devtools",

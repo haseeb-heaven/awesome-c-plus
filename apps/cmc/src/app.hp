@@ -1,0 +1,2501 @@
+/* app.hp: cmc application state, rendering, key handling, file operations,
+ * dialogs, menus, hotlist, viewer/editor glue and the scripted test mode. */
+#ifndef CMC_APP_HP
+#define CMC_APP_HP
+
+#include "cmc.hp"
+#include "screen.hp"
+#include "keys.hp"
+#include "fs.hp"
+#include "archive.hp"
+#include "viewer.hp"
+#include "editor.hp"
+
+#define CMC_MAX_HOT 64
+#define CMC_MAX_MENUS 5
+#define CMC_MAX_MENU_ITEMS 18
+
+enum { MODE_FILES = 0, MODE_VIEW, MODE_EDIT, MODE_HOTLIST, MODE_HELP };
+enum { OV_NONE = 0, OV_MENU_BAR, OV_MENU_OPEN, OV_PROMPT, OV_CONFIRM };
+enum {
+    PW_NONE = 0, PW_MKDIR, PW_COPY, PW_MOVE, PW_EXTRACT, PW_FILTER, PW_MARK, PW_UNMARK,
+    PW_SEARCH, PW_CD, PW_QUICK_CD, PW_HOT_ADD, PW_VIEW_SEARCH, PW_EDIT_FIND, PW_EDIT_GOTO
+};
+enum { CF_NONE = 0, CF_DELETE, CF_OVERWRITE, CF_EDIT_QUIT, CF_QUIT_APP };
+enum { OP_NONE = 0, OP_COPY, OP_MOVE, OP_EXTRACT };
+enum {
+    ACT_NONE = 0, ACT_BRIEF, ACT_SORT, ACT_SORT_DESC, ACT_FILTER, ACT_HIDDEN, ACT_SELECT,
+    ACT_UNSELECT, ACT_INVERT, ACT_RESCAN, ACT_VIEW, ACT_EDIT, ACT_COPY, ACT_MOVE, ACT_MKDIR,
+    ACT_DELETE, ACT_EXTRACT, ACT_HOTLIST, ACT_HOT_ADD, ACT_SEARCH, ACT_QUICK_CD, ACT_SWAP,
+    ACT_HELP, ACT_QUIT, ACT_CMD
+};
+
+typedef struct {
+    const char *label;
+    int action;
+    int arg;  /* pane selector: 0 left, 1 right, -1 active */
+    int arg2; /* sort mode for ACT_SORT */
+} MenuItem;
+
+static const MenuItem MENU_LEFT[] = {
+    {"Listing mode", ACT_BRIEF, 0, 0},
+    {"", ACT_NONE, 0, 0},
+    {"Sort by Name", ACT_SORT, 0, SORT_NAME},
+    {"Sort by Extension", ACT_SORT, 0, SORT_EXT},
+    {"Sort by Size", ACT_SORT, 0, SORT_SIZE},
+    {"Sort by Modify time", ACT_SORT, 0, SORT_MTIME},
+    {"Reverse sort order", ACT_SORT_DESC, 0, 0},
+    {"", ACT_NONE, 0, 0},
+    {"Filter", ACT_FILTER, 0, 0},
+    {"Hidden files", ACT_HIDDEN, 0, 0},
+    {"", ACT_NONE, 0, 0},
+    {"Select by mask", ACT_SELECT, 0, 0},
+    {"Unselect by mask", ACT_UNSELECT, 0, 0},
+    {"Invert selection", ACT_INVERT, 0, 0},
+    {"", ACT_NONE, 0, 0},
+    {"Rescan", ACT_RESCAN, 0, 0}
+};
+static const MenuItem MENU_RIGHT[] = {
+    {"Listing mode", ACT_BRIEF, 1, 0},
+    {"", ACT_NONE, 0, 0},
+    {"Sort by Name", ACT_SORT, 1, SORT_NAME},
+    {"Sort by Extension", ACT_SORT, 1, SORT_EXT},
+    {"Sort by Size", ACT_SORT, 1, SORT_SIZE},
+    {"Sort by Modify time", ACT_SORT, 1, SORT_MTIME},
+    {"Reverse sort order", ACT_SORT_DESC, 1, 0},
+    {"", ACT_NONE, 0, 0},
+    {"Filter", ACT_FILTER, 1, 0},
+    {"Hidden files", ACT_HIDDEN, 1, 0},
+    {"", ACT_NONE, 0, 0},
+    {"Select by mask", ACT_SELECT, 1, 0},
+    {"Unselect by mask", ACT_UNSELECT, 1, 0},
+    {"Invert selection", ACT_INVERT, 1, 0},
+    {"", ACT_NONE, 0, 0},
+    {"Rescan", ACT_RESCAN, 1, 0}
+};
+static const MenuItem MENU_FILE[] = {
+    {"View (F3)", ACT_VIEW, -1, 0},
+    {"Edit (F4)", ACT_EDIT, -1, 0},
+    {"", ACT_NONE, 0, 0},
+    {"Copy (F5)", ACT_COPY, -1, 0},
+    {"Rename/Move (F6)", ACT_MOVE, -1, 0},
+    {"New directory (F7)", ACT_MKDIR, -1, 0},
+    {"Delete (F8)", ACT_DELETE, -1, 0},
+    {"Extract from archive", ACT_EXTRACT, -1, 0},
+    {"", ACT_NONE, 0, 0},
+    {"Quick cd", ACT_QUICK_CD, -1, 0},
+    {"Directory hotlist", ACT_HOTLIST, -1, 0},
+    {"Add current dir to hotlist", ACT_HOT_ADD, -1, 0},
+    {"", ACT_NONE, 0, 0},
+    {"Quit (F10)", ACT_QUIT, -1, 0}
+};
+static const MenuItem MENU_COMMAND[] = {
+    {"Quick cd", ACT_QUICK_CD, -1, 0},
+    {"Search", ACT_SEARCH, -1, 0},
+    {"Directory hotlist", ACT_HOTLIST, -1, 0},
+    {"Add current dir to hotlist", ACT_HOT_ADD, -1, 0},
+    {"", ACT_NONE, 0, 0},
+    {"Swap panels", ACT_SWAP, -1, 0},
+    {"Rescan panels", ACT_RESCAN, -1, 0},
+    {"", ACT_NONE, 0, 0},
+    {"Select by mask", ACT_SELECT, -1, 0},
+    {"Unselect by mask", ACT_UNSELECT, -1, 0},
+    {"Invert selection", ACT_INVERT, -1, 0},
+    {"", ACT_NONE, 0, 0},
+    {"Command line", ACT_CMD, -1, 0}
+};
+static const MenuItem MENU_OPTIONS[] = {
+    {"Hidden files", ACT_HIDDEN, -1, 0},
+    {"Sort by Name", ACT_SORT, -1, SORT_NAME},
+    {"Sort by Extension", ACT_SORT, -1, SORT_EXT},
+    {"Sort by Size", ACT_SORT, -1, SORT_SIZE},
+    {"Sort by Modify time", ACT_SORT, -1, SORT_MTIME},
+    {"Reverse sort order", ACT_SORT_DESC, -1, 0},
+    {"Filter", ACT_FILTER, -1, 0},
+    {"Brief listing", ACT_BRIEF, -1, 0},
+    {"", ACT_NONE, 0, 0},
+    {"Help (F1)", ACT_HELP, -1, 0},
+    {"", ACT_NONE, 0, 0},
+    {"Quit (F10)", ACT_QUIT, -1, 0}
+};
+
+static const char *const CMC_MENU_NAMES[CMC_MAX_MENUS] = {"Left", "File", "Command", "Options", "Right"};
+
+static int menu_count(int m) {
+    if (m == 0) return (int)(sizeof(MENU_LEFT) / sizeof(MENU_LEFT[0]));
+    if (m == 1) return (int)(sizeof(MENU_FILE) / sizeof(MENU_FILE[0]));
+    if (m == 2) return (int)(sizeof(MENU_COMMAND) / sizeof(MENU_COMMAND[0]));
+    if (m == 3) return (int)(sizeof(MENU_OPTIONS) / sizeof(MENU_OPTIONS[0]));
+    return (int)(sizeof(MENU_RIGHT) / sizeof(MENU_RIGHT[0]));
+}
+
+static MenuItem menu_at(int m, int i) {
+    MenuItem none;
+    none.label = "";
+    none.action = ACT_NONE;
+    none.arg = 0;
+    none.arg2 = 0;
+    if (i < 0 || i >= menu_count(m)) return none;
+    if (m == 0) return MENU_LEFT[i];
+    if (m == 1) return MENU_FILE[i];
+    if (m == 2) return MENU_COMMAND[i];
+    if (m == 3) return MENU_OPTIONS[i];
+    return MENU_RIGHT[i];
+}
+
+typedef struct {
+    char **items;
+    int count;
+    int cap;
+} NameList;
+
+static void nl_init(NameList *l) {
+    l->items = (char **)0;
+    l->count = 0;
+    l->cap = 0;
+}
+
+static void nl_drop(NameList *l) {
+    int i;
+    for (i = 0; i < l->count; i++) {
+        if (l->items[i] != (char *)0) stdlib_release(l->items[i]);
+        l->items[i] = (char *)0;
+    }
+    if (l->items != (char **)0) stdlib_release(l->items);
+    l->items = (char **)0;
+    l->count = 0;
+    l->cap = 0;
+}
+
+static int nl_size(NameList *l) { return l->count; }
+
+static const char *nl_at(NameList *l, int i) {
+    if (i < 0 || i >= l->count) return "";
+    return l->items[i];
+}
+
+static void nl_clear(NameList *l) {
+    int i;
+    for (i = 0; i < l->count; i++) {
+        if (l->items[i] != (char *)0) stdlib_release(l->items[i]);
+        l->items[i] = (char *)0;
+    }
+    l->count = 0;
+}
+
+static int nl_push(NameList *l, const char *s) {
+    char *copy;
+    size_t n;
+    if (l->count >= l->cap) {
+        int next = l->cap == 0 ? 16 : l->cap * 2;
+        void *grown = stdlib_realloc(l->items, (size_t)next * sizeof(char *));
+        if (grown == (void *)0) return -1;
+        l->items = (char **)grown;
+        l->cap = next;
+    }
+    n = strlen(s);
+    copy = (char *)stdlib_alloc(n + 1u);
+    if (copy == (char *)0) return -1;
+    memcpy(copy, s, n + 1u);
+    l->items[l->count++] = copy;
+    return 0;
+}
+
+typedef struct {
+    int kind;
+    int from_archive;
+    char src_dir[CMC_PATH_MAX];
+    char dst_dir[CMC_PATH_MAX];
+    char arc_file[CMC_PATH_MAX];
+    char arc_dir[CMC_ARC_MAX];
+    NameList names;
+    int index;
+    int done;
+    int overwrite_all;
+    int overwrite_next;
+} OpState;
+
+typedef struct {
+    Pane panes[2];
+    int active;
+    int w;
+    int h;
+    int quit;
+    int mode;
+    int overlay;
+    int menu_bar;
+    int menu_item;
+    int list_rows;
+    char prompt_title[128];
+    char prompt_buf[CMC_PATH_MAX];
+    int prompt_len;
+    int prompt_what;
+    char prompt_aux[CMC_PATH_MAX];
+    char confirm_text[512];
+    int confirm_sel;
+    int confirm_what;
+    int confirm_btns;
+    char msg[512];
+    int msg_is_err;
+    char cmd[CMC_PATH_MAX];
+    int cmd_len;
+    int cmd_focus;
+    char hot_name[CMC_MAX_HOT][128];
+    char hot_path[CMC_MAX_HOT][CMC_PATH_MAX];
+    int hot_count;
+    int hot_sel;
+    int hot_top;
+    int help_top;
+    OpState op;
+    Viewer viewer;
+    Editor editor;
+    int viewer_open;
+    int editor_open;
+    int headless;
+    unsigned long frames;
+    long long bytes_out;
+} App;
+
+/* Defined later in this header. */
+static void app_reload(App *a);
+static int pane_find_name(Pane *p, const char *needle, int from);
+
+/* ------------------------------------------------------------------ */
+/* Messages and hotlist                                                */
+/* ------------------------------------------------------------------ */
+
+static void app_message(App *a, const char *text) {
+    cmc_str_copy(a->msg, sizeof(a->msg), text);
+    a->msg_is_err = 0;
+}
+
+static void app_error(App *a, const char *text) {
+    cmc_str_copy(a->msg, sizeof(a->msg), text);
+    a->msg_is_err = 1;
+}
+
+static void app_hotlist_path(char *dst, size_t cap) {
+    const char *home = getenv("HOME");
+    if (home == (const char *)0) home = "/tmp";
+    snprintf(dst, cap, "%s/.cmc/hotlist", home);
+}
+
+static void app_hot_add_raw(App *a, const char *name, const char *path) {
+    int i;
+    if (a->hot_count >= CMC_MAX_HOT) return;
+    for (i = 0; i < a->hot_count; i++) {
+        if (strcmp(a->hot_path[i], path) == 0) {
+            cmc_str_copy(a->hot_name[i], sizeof(a->hot_name[i]), name);
+            return;
+        }
+    }
+    cmc_str_copy(a->hot_name[a->hot_count], sizeof(a->hot_name[0]), name);
+    cmc_str_copy(a->hot_path[a->hot_count], sizeof(a->hot_path[0]), path);
+    a->hot_count++;
+}
+
+static void app_hot_save(App *a) {
+    char path[CMC_PATH_MAX];
+    char dir[CMC_PATH_MAX];
+    char line[CMC_PATH_MAX + 160];
+    Buf out;
+    int i;
+    app_hotlist_path(path, sizeof(path));
+    cmc_dirname(path, dir, sizeof(dir));
+    fs_mkdir_p(dir, (char *)0, 0u);
+    buf_init(&out);
+    for (i = 0; i < a->hot_count; i++) {
+        snprintf(line, sizeof(line), "%s\t%s\n", a->hot_name[i], a->hot_path[i]);
+        buf_append_str(&out, line);
+    }
+    cmc_file_write(path, buf_bytes(&out), buf_size(&out), 0600u);
+    buf_drop(&out);
+}
+
+static void app_hot_load(App *a) {
+    char path[CMC_PATH_MAX];
+    char dir[CMC_PATH_MAX];
+    Buf data;
+    char *text;
+    char *line;
+    a->hot_count = 0;
+    a->hot_sel = 0;
+    a->hot_top = 0;
+    app_hotlist_path(path, sizeof(path));
+    buf_init(&data);
+    if (cmc_file_read(path, &data, 1024u * 1024u) == 0 && buf_size(&data) > 0u) {
+        text = buf_cstr(&data);
+        line = text;
+        while (line != (char *)0 && *line != 0 && a->hot_count < CMC_MAX_HOT) {
+            char *nl = strchr(line, '\n');
+            char *tab;
+            if (nl != (char *)0) *nl = 0;
+            tab = strchr(line, '\t');
+            if (tab != (char *)0) {
+                *tab = 0;
+                if (line[0] != 0 && tab[1] != 0) app_hot_add_raw(a, line, tab + 1);
+            }
+            if (nl == (char *)0) break;
+            line = nl + 1;
+        }
+    }
+    buf_drop(&data);
+    if (a->hot_count == 0) {
+        const char *home = getenv("HOME");
+        if (home == (const char *)0) home = "/";
+        app_hot_add_raw(a, "Home", home);
+        app_hot_add_raw(a, "Root", "/");
+        app_hot_add_raw(a, "Temp", "/tmp");
+    }
+    (void)dir;
+}
+
+/* ------------------------------------------------------------------ */
+/* Initialisation                                                      */
+/* ------------------------------------------------------------------ */
+
+static int app_init(App *a, const char *left, const char *right) {
+    char ldir[CMC_PATH_MAX];
+    char rdir[CMC_PATH_MAX];
+    const char *home = getenv("HOME");
+    if (home == (const char *)0) home = "/";
+    memset(a, 0, sizeof(App));
+    pane_init(&a->panes[0], ".");
+    pane_init(&a->panes[1], ".");
+    nl_init(&a->op.names);
+    a->viewer_open = 0;
+    a->editor_open = 0;
+    a->w = 80;
+    a->h = 24;
+    if (left == (const char *)0 || left[0] == 0) left = ".";
+    if (right == (const char *)0 || right[0] == 0) right = home;
+    cmc_expand_tilde(left, ldir, sizeof(ldir));
+    cmc_expand_tilde(right, rdir, sizeof(rdir));
+    {
+        char norm[CMC_PATH_MAX];
+        if (ldir[0] != '/') {
+            char cwd[CMC_PATH_MAX];
+            if (getcwd(cwd, sizeof(cwd)) != (char *)0) cmc_join(cwd, ldir, norm, sizeof(norm));
+            else cmc_str_copy(norm, sizeof(norm), ldir);
+        } else cmc_str_copy(norm, sizeof(norm), ldir);
+        cmc_norm(norm, a->panes[0].cwd, sizeof(a->panes[0].cwd));
+    }
+    {
+        char norm[CMC_PATH_MAX];
+        if (rdir[0] != '/') {
+            char cwd[CMC_PATH_MAX];
+            if (getcwd(cwd, sizeof(cwd)) != (char *)0) cmc_join(cwd, rdir, norm, sizeof(norm));
+            else cmc_str_copy(norm, sizeof(norm), rdir);
+        } else cmc_str_copy(norm, sizeof(norm), rdir);
+        cmc_norm(norm, a->panes[1].cwd, sizeof(a->panes[1].cwd));
+    }
+    app_hot_load(a);
+    if (pane_load(&a->panes[0]) != 0) {
+        snprintf(a->msg, sizeof(a->msg), "cannot open %s: %s", a->panes[0].cwd, strerror(errno));
+        return -1;
+    }
+    if (pane_load(&a->panes[1]) != 0) pane_set_dir(&a->panes[1], a->panes[0].cwd);
+    return 0;
+}
+
+static void app_free(App *a) {
+    pane_drop(&a->panes[0]);
+    pane_drop(&a->panes[1]);
+    nl_drop(&a->op.names);
+    if (a->viewer_open) viewer_free(&a->viewer);
+    if (a->editor_open) editor_free(&a->editor);
+}
+
+static void app_reload(App *a) {
+    if (pane_load(&a->panes[0]) != 0) {
+        snprintf(a->msg, sizeof(a->msg), "cannot read %s: %s", a->panes[0].cwd, strerror(errno));
+        a->msg_is_err = 1;
+    }
+    if (pane_load(&a->panes[1]) != 0) {
+        snprintf(a->msg, sizeof(a->msg), "cannot read %s: %s", a->panes[1].cwd, strerror(errno));
+        a->msg_is_err = 1;
+    }
+    pane_clamp(&a->panes[0], a->list_rows > 0 ? a->list_rows : 20);
+    pane_clamp(&a->panes[1], a->list_rows > 0 ? a->list_rows : 20);
+}
+
+static Pane *app_pane_for(App *a, int sel) {
+    if (sel == 0) return &a->panes[0];
+    if (sel == 1) return &a->panes[1];
+    return &a->panes[a->active];
+}
+
+/* ------------------------------------------------------------------ */
+/* Rendering                                                           */
+/* ------------------------------------------------------------------ */
+
+static int menu_x(int m) {
+    static const int xs[CMC_MAX_MENUS] = {1, 7, 13, 22, 31};
+    return xs[m];
+}
+
+static void menu_item_label(App *a, int m, int i, char *buf, size_t cap) {
+    MenuItem it = menu_at(m, i);
+    Pane *p;
+    if (it.action == ACT_NONE) {
+        buf[0] = 0;
+        return;
+    }
+    p = app_pane_for(a, it.arg);
+    if (it.action == ACT_BRIEF) {
+        snprintf(buf, cap, "Listing mode: %s", p->brief ? "Brief" : "Long");
+    } else if (it.action == ACT_SORT) {
+        snprintf(buf, cap, "%s%s", it.label, (p->sort_mode == it.arg2) ? " [*]" : "");
+    } else if (it.action == ACT_SORT_DESC) {
+        snprintf(buf, cap, "Reverse sort order%s", p->sort_desc ? " [*]" : "");
+    } else if (it.action == ACT_FILTER) {
+        if (p->filter[0] != 0) snprintf(buf, cap, "Filter [%s]", p->filter);
+        else snprintf(buf, cap, "Filter...");
+    } else if (it.action == ACT_HIDDEN) {
+        snprintf(buf, cap, "Hidden files%s", p->show_hidden ? " [*]" : "");
+    } else {
+        cmc_str_copy(buf, cap, it.label);
+    }
+}
+
+static Style pane_item_style(const Entry *e, int selected) {
+    if (selected) {
+        if (e != (Entry *)0 && entry_is_dir(e)) return st_bga(CC_WHITE, CC_CYAN, CM_BOLD);
+        return st_bga(CC_BLACK, CC_CYAN, CM_BOLD);
+    }
+    if (e == (Entry *)0) return st_fg(CC_BCYAN);
+    if (e->marked) return st_fga(CC_BYELLOW, CM_BOLD);
+    if (e->kind == EK_DIR || e->kind == EK_A_DIR) return st_fga(CC_BCYAN, CM_BOLD);
+    if (e->kind == EK_LINK) return st_fga(CC_BMAGENTA, 0);
+    if (e->kind == EK_ARCHIVE) return st_fga(CC_BYELLOW, 0);
+    if (e->is_exec) return st_fga(CC_BGREEN, 0);
+    return st_plain();
+}
+
+static void render_panel(App *a, Screen *s, int idx, int x, int y, int w, int h) {
+    Pane *p = &a->panes[idx];
+    int active = a->active == idx;
+    int inner_x = x + 1;
+    int inner_w = w - 2;
+    int list_rows = h - 3;
+    int inner_y = y + 1;
+    int r;
+    int show_cols = inner_w >= 40;
+    int size_w = 9;
+    int time_w = 12;
+    int name_w = show_cols ? inner_w - size_w - time_w - 4 : inner_w - 3;
+    Style border = active ? st_fga(CC_BCYAN, CM_BOLD) : st_fg(CC_GRAY);
+    Style hdr_st = active ? st_fga(CC_BYELLOW, CM_BOLD) : st_fg(CC_GRAY);
+    char title[CMC_PATH_MAX + 200];
+    char cells[64];
+    int title_cols;
+    s->box(x, y, w, h, border);
+    if (p->in_archive) {
+        char arc_name[CMC_PATH_MAX];
+        cmc_str_copy(arc_name, sizeof(arc_name), cmc_base(p->arc_file));
+        if (p->arc_dir[0] != 0) snprintf(title, sizeof(title), " [archive] %s/%s%s ", arc_name, p->arc_dir, (p->arc_dir[strlen(p->arc_dir) - 1] == '/') ? "" : "/");
+        else snprintf(title, sizeof(title), " [archive] %s ", arc_name);
+    } else {
+        snprintf(title, sizeof(title), " %s ", p->cwd);
+    }
+    if (p->filter[0] != 0) {
+        cmc_str_cat(title, sizeof(title), "[filter: ");
+        cmc_str_cat(title, sizeof(title), p->filter);
+        cmc_str_cat(title, sizeof(title), "]");
+        if (title[strlen(title) - 1] != ' ') cmc_str_cat(title, sizeof(title), " ");
+    }
+    title_cols = cmc_text_cols(title, -1);
+    if (title_cols > w - 4) {
+        /* keep the tail of a long path */
+        const char *t = title;
+        int skip = title_cols - (w - 5);
+        while (skip > 0 && *t != 0) {
+            uint32_t cp;
+            int n = cmc_utf8_next(t, &cp);
+            t += n;
+            skip--;
+        }
+        s->text(x + 2, y, w - 4, t, border);
+    } else {
+        s->text(x + 2, y, w - 4, title, border);
+    }
+
+    /* header row */
+    if (p->brief) {
+        s->text_pad(inner_x, inner_y, inner_w, " Name                 Name                 Name", hdr_st);
+    } else if (show_cols) {
+        int sx = inner_x + 2 + name_w;
+        char h1[64];
+        const char *arrow = p->sort_desc ? G_DN : G_UP;
+        s->text_pad(inner_x, inner_y, inner_w, "", hdr_st);
+        if (p->sort_mode == SORT_NAME) snprintf(h1, sizeof(h1), "%s %s", "Name", arrow);
+        else snprintf(h1, sizeof(h1), "Name");
+        s->text(inner_x + 2, inner_y, name_w, h1, hdr_st);
+        if (p->sort_mode == SORT_SIZE) snprintf(h1, sizeof(h1), "%s %s", "Size", arrow);
+        else snprintf(h1, sizeof(h1), "Size");
+        s->text_right(sx, inner_y, size_w, h1, hdr_st);
+        if (p->sort_mode == SORT_MTIME) snprintf(h1, sizeof(h1), "%s %s", "Modify", arrow);
+        else snprintf(h1, sizeof(h1), "Modify time");
+        s->text(sx + size_w + 1, inner_y, time_w, h1, hdr_st);
+    } else {
+        s->text_pad(inner_x, inner_y, inner_w, " Name", hdr_st);
+    }
+
+    /* list rows */
+    for (r = 0; r < list_rows; r++) {
+        int row = p->top + r;
+        int ry = inner_y + 1 + r;
+        int total = el_size(&p->list) + 1;
+        if (row >= total) break;
+        if (p->brief) {
+            /* not rendered row by row in brief mode */
+        }
+        {
+            Entry *e = row == 0 ? (Entry *)0 : el_at(&p->list, row - 1);
+            int selected = row == p->cursor;
+            Style st = pane_item_style(e, selected);
+            char namebuf[CMC_NAME_MAX + 8];
+            s->text_pad(inner_x, ry, inner_w, "", selected ? st : st_plain());
+            if (row == 0) {
+                if (p->in_archive && p->arc_dir[0] == 0) cmc_str_copy(namebuf, sizeof(namebuf), ".. (parent)");
+                else cmc_str_copy(namebuf, sizeof(namebuf), "..");
+                s->text(inner_x, ry, inner_w, namebuf, st);
+            } else if (e != (Entry *)0) {
+                int name_max = show_cols ? name_w : inner_w - 2;
+                const char *suffix = (e->kind == EK_DIR || e->kind == EK_A_DIR) ? "/" : ((e->kind == EK_LINK) ? "@" : "");
+                snprintf(namebuf, sizeof(namebuf), "%c %s%s", e->marked ? '*' : ' ', e->name, suffix);
+                s->text(inner_x, ry, name_max, namebuf, st);
+                if (show_cols && !p->brief) {
+                    int sx = inner_x + 2 + name_w;
+                    char sz[32];
+                    if (e->kind == EK_DIR || e->kind == EK_A_DIR) cmc_str_copy(sz, sizeof(sz), "UP--DIR");
+                    else cmc_human_size(e->size, sz, sizeof(sz));
+                    s->text_right(sx, ry, size_w, sz, selected ? st : st_fg(CC_BCYAN));
+                    if (e->mtime > 0) {
+                        time_t tt = (time_t)e->mtime;
+                        struct tm tm;
+                        if (localtime_r(&tt, &tm) != (struct tm *)0) {
+                            char ts[32];
+                            time_t now = time((time_t *)0);
+                            if (now - tt > 15552000LL || tt - now > 3600) strftime(ts, sizeof(ts), "%b %e  %Y", &tm);
+                            else strftime(ts, sizeof(ts), "%b %e %H:%M", &tm);
+                            s->text(sx + size_w + 1, ry, time_w, ts, selected ? st : st_fg(CC_WHITE));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (p->brief) {
+        int n = el_size(&p->list);
+        int cols = 3;
+        int colw;
+        int c;
+        int i;
+        if (inner_w < 30) cols = 2;
+        colw = inner_w / cols;
+        for (r = 0; r < list_rows; r++) {
+            for (c = 0; c < cols; c++) {
+                int row = p->top + r + c * list_rows;
+                int ry = inner_y + 1 + r;
+                int cx = inner_x + c * colw;
+                int selected;
+                Entry *e;
+                Style st;
+                char nb[CMC_NAME_MAX + 8];
+                s->text_pad(cx, ry, colw, "", st_plain());
+                if (row >= n + 1) continue;
+                selected = row == p->cursor;
+                e = row == 0 ? (Entry *)0 : el_at(&p->list, row - 1);
+                st = pane_item_style(e, selected);
+                if (selected) s->text_pad(cx, ry, colw, "", st);
+                if (row == 0) cmc_str_copy(nb, sizeof(nb), "..");
+                else snprintf(nb, sizeof(nb), "%c%s%s", e->marked ? '*' : ' ', e->name, (e->kind == EK_DIR || e->kind == EK_A_DIR) ? "/" : "");
+                s->text(cx, ry, colw, nb, st);
+            }
+        }
+        (void)i;
+    }
+
+    /* bottom border with item summary */
+    {
+        char info[256];
+        int marked = pane_marked_count(p);
+        if (marked > 0) {
+            char hb[32];
+            cmc_human_size(pane_marked_bytes(p), hb, sizeof(hb));
+            snprintf(info, sizeof(info), " %d marked, %s ", marked, hb);
+        } else {
+            Entry *e = pane_sel(p);
+            if (e != (Entry *)0) {
+                char hb[32];
+                cmc_human_size(e->size, hb, sizeof(hb));
+                snprintf(info, sizeof(info), " %s \"%s\" ", hb, e->name);
+            } else if (p->in_archive) {
+                snprintf(info, sizeof(info), " archive: %s ", cmc_base(p->arc_file));
+            } else {
+                snprintf(info, sizeof(info), " %d item%s ", el_size(&p->list), el_size(&p->list) == 1 ? "" : "s");
+            }
+        }
+        if (cmc_text_cols(info, -1) <= w - 6) {
+            s->text(x + 2, y + h - 1, w - 4, info, border);
+        }
+    }
+    (void)cells;
+}
+
+static void render_menubar(App *a, Screen *s) {
+    int i;
+    Style bar = st_bga(CC_BLACK, CC_WHITE, 0);
+    s->text_pad(0, 0, a->w, "", bar);
+    for (i = 0; i < CMC_MAX_MENUS; i++) {
+        Style st = bar;
+        if (a->overlay == OV_MENU_BAR && a->menu_bar == i) st = st_bga(CC_WHITE, CC_CYAN, CM_BOLD);
+        else if (a->overlay == OV_MENU_OPEN && a->menu_bar == i) st = st_bga(CC_BLACK, CC_CYAN, CM_BOLD);
+        s->text(menu_x(i), 0, 8, CMC_MENU_NAMES[i], st);
+    }
+    {
+        char right[64];
+        int cols;
+        snprintf(right, sizeof(right), "cmc %s", CMC_VERSION);
+        cols = cmc_text_cols(right, -1);
+        if (a->w - 1 - cols > 0) s->text(a->w - 1 - cols, 0, cols, right, st_fg(CC_GRAY));
+    }
+}
+
+static void render_menu_dropdown(App *a, Screen *s) {
+    int m = a->menu_bar;
+    int n = menu_count(m);
+    int i;
+    int mx = menu_x(m);
+    int box_w = 30;
+    int j;
+    for (i = 0; i < n; i++) {
+        MenuItem it = menu_at(m, i);
+        char lab[128];
+        int cols;
+        menu_item_label(a, m, i, lab, sizeof(lab));
+        cols = cmc_text_cols(lab, -1);
+        if (cols + 6 > box_w) box_w = cols + 6;
+    }
+    if (mx + box_w > a->w) mx = a->w - box_w;
+    if (mx < 0) mx = 0;
+    Style border = st_fga(CC_BCYAN, CM_BOLD);
+    Style st = st_plain();
+    s->fill(mx, 1, box_w, n + 2, ' ', st);
+    s->box(mx, 1, box_w, n + 2, border);
+    for (i = 0; i < n; i++) {
+        MenuItem it = menu_at(m, i);
+        int y = 2 + i;
+        if (it.action == ACT_NONE) {
+            for (j = 1; j < box_w - 1; j++) s->text(mx + j, y, 1, G_H, st_fg(CC_GRAY));
+            continue;
+        }
+        {
+            char lab[128];
+            menu_item_label(a, m, i, lab, sizeof(lab));
+            if (a->overlay == OV_MENU_OPEN && a->menu_item == i) s->text_pad(mx + 1, y, box_w - 2, "", st_bga(CC_BLACK, CC_CYAN, CM_BOLD));
+            s->text(mx + 2, y, box_w - 3, lab, (a->overlay == OV_MENU_OPEN && a->menu_item == i) ? st_bga(CC_BLACK, CC_CYAN, CM_BOLD) : st_plain());
+        }
+    }
+}
+
+static void render_prompt_row(App *a, Screen *s, int row) {
+    char line[CMC_PATH_MAX + 200];
+    int cols;
+    int x;
+    Style lbl = st_fga(CC_BYELLOW, CM_BOLD);
+    Style val = st_bga(CC_WHITE, CC_BLUE, 0);
+    s->text_pad(0, row, a->w, "", val);
+    snprintf(line, sizeof(line), " %s ", a->prompt_title);
+    x = s->text(0, row, a->w, line, lbl);
+    s->text(x, row, a->w - x, a->prompt_buf, val);
+    cols = x + cmc_text_cols(a->prompt_buf, -1);
+    if (cols >= a->w) {
+        /* keep the tail visible */
+        int skip = cols - a->w + 1;
+        s->text_pad(0, row, a->w - 1, "", val);
+        snprintf(line, sizeof(line), " %s %s", a->prompt_title, a->prompt_buf);
+        cols = cmc_text_cols(line, -1);
+        while (cols >= a->w && strlen(line) > 4) {
+            memmove(line, line + 1, strlen(line));
+            cols--;
+        }
+        s->text(0, row, a->w - 1, line, val);
+        cols = cmc_text_cols(line, -1);
+    }
+    if (cols < a->w) s->set(cols, row, 0x2588u, st_bga(CC_BLACK, CC_WHITE, CM_BOLD));
+}
+
+static const char *confirm_button_label(App *a, int i) {
+    if (a->confirm_btns == 2) return i == 0 ? " Yes " : " No ";
+    if (a->confirm_what == CF_EDIT_QUIT) {
+        if (i == 0) return " Save ";
+        if (i == 1) return " Discard ";
+        return " Cancel ";
+    }
+    if (i == 0) return " Yes ";
+    if (i == 1) return " No ";
+    return " All ";
+}
+
+static void render_confirm(App *a, Screen *s) {
+    int tw = cmc_text_cols(a->confirm_text, -1);
+    int bw = tw + 8;
+    int bh = 5;
+    int bx;
+    int by;
+    int i;
+    int n = a->confirm_btns;
+    Style border = st_fga(CC_BCYAN, CM_BOLD);
+    char buttons[160];
+    if (bw < 36) bw = 36;
+    if (bw > a->w - 2) bw = a->w - 2;
+    bx = (a->w - bw) / 2;
+    by = (a->h - bh) / 2;
+    if (bx < 0) bx = 0;
+    if (by < 0) by = 0;
+    s->fill(bx, by, bw, bh, ' ', st_bga(CC_WHITE, CC_BLUE, 0));
+    s->box(bx, by, bw, bh, border);
+    {
+        /* wrap the confirm text if needed */
+        const char *t = a->confirm_text;
+        s->text(bx + 2, by + 1, bw - 4, t, st_bga(CC_WHITE, CC_BLUE, 0));
+    }
+    buttons[0] = 0;
+    {
+        int total = 0;
+        int widths[3];
+        for (i = 0; i < n; i++) {
+            const char *lab = confirm_button_label(a, i);
+            widths[i] = cmc_text_cols(lab, -1) + 4;
+            total += widths[i] + 1;
+        }
+        {
+            int cx = bx + (bw - total + 1) / 2;
+            for (i = 0; i < n; i++) {
+                const char *lab = confirm_button_label(a, i);
+                Style bst = a->confirm_sel == i ? st_bga(CC_BLACK, CC_CYAN, CM_BOLD) : st_bga(CC_WHITE, CC_BLUE, 0);
+                if (a->confirm_sel == i) s->text_pad(cx, by + 3, widths[i], "", bst);
+                s->text(cx + 2, by + 3, widths[i] - 3, lab, bst);
+                cx += widths[i] + 1;
+            }
+        }
+    }
+}
+
+static const char *const HELP_LINES[] = {
+    "cmc — Midnight Commander-style dual-pane file manager",
+    "",
+    "Navigation",
+    "  Up/Down, PgUp/PgDn, Home/End   move the cursor",
+    "  Enter, Right                   enter a directory, open an archive, view a file",
+    "  Left, Backspace                go to the parent directory (or leave an archive)",
+    "  Tab                            switch the active panel",
+    "  Space / Insert                 mark the current file and move down",
+    "  Ctrl-R                         rescan panels    Ctrl-U  swap panels",
+    "  Ctrl-S                         search by name   Ctrl-F  filter (glob)",
+    "  Alt-H                          toggle hidden files",
+    "",
+    "Function keys",
+    "  F1 Help        F2/F9 Menu      F3 View        F4 Edit       F5 Copy / Extract",
+    "  F6 Rename/Move F7 Mkdir        F8 Delete      F10 Quit",
+    "",
+    "Selection: * Select by mask, - Unselect by mask, + Invert selection (File menu / Left/Right menus)",
+    "",
+    "Viewer (F3)",
+    "  Arrows/PgUp/PgDn scroll, Home/End, Left/Right horizontal scroll, / search, n next match,",
+    "  h toggle hex view, q or Esc quit",
+    "",
+    "Editor (F4)",
+    "  Arrows/Home/End/PgUp/PgDn move, Enter newline, Tab tab, Backspace/Delete delete,",
+    "  Ctrl-S or F2 save, Ctrl-Q or Esc quit, Ctrl-F find, Ctrl-G go to line,",
+    "  Ctrl-A/E line start/end, Ctrl-K cut to line end, Ctrl-D delete char",
+    "",
+    "Archives",
+    "  .zip, .tar and .tar.gz/.tgz archives open like directories: Enter enters an archive,",
+    "  F3 views an entry, F5 extracts the selected/marked entries to the other panel.",
+    "",
+    "Command line (bottom)",
+    "  Type a command and press Enter:  cd <dir>  mkdir <dir>  quit  or any shell command (runs in the real terminal)",
+    "",
+    "Directory hotlist (Ctrl-\\\\)",
+    "  Enter go to the highlighted directory, a add the current directory, d remove, Esc close",
+    "",
+    "Press Esc or q to close this help"
+};
+
+static void render_help(App *a, Screen *s) {
+    int n = (int)(sizeof(HELP_LINES) / sizeof(HELP_LINES[0]));
+    int body = a->h - 1;
+    int r;
+    Style hdr = st_bga(CC_BLACK, CC_CYAN, CM_BOLD);
+    s->clear();
+    s->text_pad(0, 0, a->w, " cmc — Help ", hdr);
+    if (a->help_top > n - body) a->help_top = n - body;
+    if (a->help_top < 0) a->help_top = 0;
+    for (r = 0; r < body; r++) {
+        int idx = a->help_top + r;
+        if (idx >= n) break;
+        s->text(1, 1 + r, a->w - 2, HELP_LINES[idx], (HELP_LINES[idx][0] != 0 && HELP_LINES[idx][strlen(HELP_LINES[idx]) - 1] != ' ' && HELP_LINES[idx][0] != ' ') ? st_fga(CC_BYELLOW, CM_BOLD) : st_plain());
+    }
+}
+
+static void render_hotlist(App *a, Screen *s) {
+    int bw = a->w - 8;
+    int bh = a->h - 4;
+    int bx = 4;
+    int by = 2;
+    int r;
+    int rows;
+    Style border = st_fga(CC_BCYAN, CM_BOLD);
+    if (bw < 30) bw = 30;
+    if (bh < 6) bh = 6;
+    s->fill(bx, by, bw, bh, ' ', st_bga(CC_WHITE, CC_BLUE, 0));
+    s->box(bx, by, bw, bh, border);
+    s->text(bx + 2, by, bw - 4, " Directory hotlist ", st_bga(CC_BLACK, CC_CYAN, CM_BOLD));
+    rows = bh - 4;
+    if (a->hot_sel < a->hot_top) a->hot_top = a->hot_sel;
+    if (a->hot_sel >= a->hot_top + rows) a->hot_top = a->hot_sel - rows + 1;
+    if (a->hot_top < 0) a->hot_top = 0;
+    for (r = 0; r < rows; r++) {
+        int i = a->hot_top + r;
+        char line[CMC_PATH_MAX + 160];
+        Style st;
+        if (i >= a->hot_count) break;
+        st = i == a->hot_sel ? st_bga(CC_BLACK, CC_CYAN, CM_BOLD) : st_bga(CC_WHITE, CC_BLUE, 0);
+        if (i == a->hot_sel) s->text_pad(bx + 1, by + 2 + r, bw - 2, "", st);
+        snprintf(line, sizeof(line), " %-20s %s", a->hot_name[i], a->hot_path[i]);
+        s->text(bx + 1, by + 2 + r, bw - 2, line, st);
+    }
+    s->text(bx + 2, by + bh - 1, bw - 4, " Enter: go  a: add current dir  d: delete  Esc: close ", border);
+}
+
+static void render_files(App *a, Screen *s) {
+    int h = s->height();
+    int w = s->width();
+    int ph = h - 4;
+    int pw = w / 2;
+    int list_rows = ph >= 3 ? ph - 3 : 1;
+    Style cmd_st = st_plain();
+    s->clear();
+    a->list_rows = list_rows;
+    render_menubar(a, s);
+    if (h < 12 || w < 48) {
+        s->text(1, 1, w - 2, "cmc: terminal too small (need at least 48x12)", st_fga(CC_BRED, CM_BOLD));
+        return;
+    }
+    render_panel(a, s, 0, 0, 1, pw, ph);
+    render_panel(a, s, 1, pw, 1, w - pw, ph);
+
+    /* command / prompt line */
+    if (a->overlay == OV_PROMPT) {
+        render_prompt_row(a, s, h - 3);
+    } else {
+        char line[CMC_PATH_MAX + 8];
+        Style pst = st_fga(CC_BGREEN, CM_BOLD);
+        int x;
+        s->text_pad(0, h - 3, w, "", cmd_st);
+        x = s->text(0, h - 3, 2, "$ ", pst);
+        snprintf(line, sizeof(line), "%s", a->cmd);
+        x += s->text(x, h - 3, w - x, line, cmd_st);
+        if (a->cmd_focus && x < w) s->set(x, h - 3, 0x2588u, st_bga(CC_BLACK, CC_WHITE, CM_BOLD));
+    }
+
+    /* status / message line */
+    {
+        char info[600];
+        Style st = st_plain();
+        if (a->msg[0] != 0) {
+            snprintf(info, sizeof(info), " %s", a->msg);
+            st = a->msg_is_err ? st_fga(CC_BRED, CM_BOLD) : st_fg(CC_WHITE);
+        } else if (a->cmd_len == 0) {
+            Pane *p = &a->panes[a->active];
+            Entry *e = pane_sel(p);
+            int marked = pane_marked_count(p);
+            if (marked > 0) {
+                char hb[32];
+                cmc_human_size(pane_marked_bytes(p), hb, sizeof(hb));
+                snprintf(info, sizeof(info), " %d file%s marked, %s", marked, marked == 1 ? "" : "s", hb);
+            } else if (e != (Entry *)0) {
+                char hb[32];
+                char ts[32];
+                char ms[16];
+                cmc_human_size(e->size, hb, sizeof(hb));
+                cmc_time_string(e->mtime, "%Y-%m-%d %H:%M", ts, sizeof(ts));
+                cmc_mode_string(e->mode, ms, sizeof(ms));
+                if (e->kind == EK_A_FILE || e->kind == EK_A_DIR)
+                    snprintf(info, sizeof(info), " \"%s\"  %s  %s/%s", e->name, hb, p->arc_file, p->arc_dir);
+                else
+                    snprintf(info, sizeof(info), " \"%s\"  %s  %s  %s", e->name, hb, ts, ms);
+            } else {
+                snprintf(info, sizeof(info), " %s  (%d entries)", p->cwd, el_size(&p->list));
+            }
+            st = st_fg(CC_WHITE);
+        } else {
+            info[0] = 0;
+        }
+        s->text_pad(0, h - 2, w, "", st_plain());
+        s->text(0, h - 2, w, info, st);
+    }
+
+    /* function key bar */
+    {
+        static const char *const LABELS[] = {"1Help", "2Menu", "3View", "4Edit", "5Copy", "6RenMov", "7Mkdir", "8Delete", "9PullDn", "10Quit"};
+        int i;
+        Style bar = st_bga(CC_BLACK, CC_WHITE, 0);
+        Style num = st_bga(CC_BLUE, CC_WHITE, CM_BOLD);
+        s->text_pad(0, h - 1, w, "", bar);
+        for (i = 0; i < 10; i++) {
+            int x0 = (w * i) / 10;
+            int wd = (w * (i + 1)) / 10 - x0;
+            const char *lab = LABELS[i];
+            int nlen = (i == 9) ? 2 : 1;
+            if (i == 4 && a->panes[a->active].in_archive) lab = "5Extrct";
+            s->text_pad(x0, h - 1, wd, "", bar);
+            s->text(x0, h - 1, wd, lab, bar);
+            s->text(x0, h - 1, nlen, lab, num);
+        }
+    }
+
+    if (a->overlay == OV_MENU_BAR || a->overlay == OV_MENU_OPEN) render_menu_dropdown(a, s);
+    if (a->overlay == OV_CONFIRM) render_confirm(a, s);
+}
+
+static void app_render(App *a, Screen *s) {
+    if (s->width() != a->w || s->height() != a->h) {
+        a->w = s->width();
+        a->h = s->height();
+    }
+    if (a->mode == MODE_VIEW) {
+        viewer_render(&a->viewer, s);
+        if (a->overlay == OV_PROMPT) render_prompt_row(a, s, a->h - 1);
+        else if (a->msg[0] != 0) {
+            char m[600];
+            snprintf(m, sizeof(m), " %s", a->msg);
+            s->text_pad(0, a->h - 1, a->w, m, a->msg_is_err ? st_fga(CC_BRED, CM_BOLD) : st_fg(CC_BYELLOW));
+        }
+        if (a->overlay == OV_CONFIRM) render_confirm(a, s);
+    } else if (a->mode == MODE_EDIT) {
+        editor_render(&a->editor, s);
+        if (a->overlay == OV_PROMPT) render_prompt_row(a, s, a->h - 1);
+        else if (a->msg[0] != 0) {
+            char m[600];
+            snprintf(m, sizeof(m), " %s", a->msg);
+            s->text_pad(0, a->h - 1, a->w, m, a->msg_is_err ? st_fga(CC_BRED, CM_BOLD) : st_fga(CC_BYELLOW, CM_BOLD));
+        }
+        if (a->overlay == OV_CONFIRM) render_confirm(a, s);
+    } else if (a->mode == MODE_HELP) {
+        render_help(a, s);
+    } else if (a->mode == MODE_HOTLIST) {
+        render_files(a, s);
+        render_hotlist(a, s);
+        if (a->overlay == OV_PROMPT) render_prompt_row(a, s, a->h - 1);
+    } else {
+        render_files(a, s);
+    }
+}
+
+
+/* ------------------------------------------------------------------ */
+/* Dialogs                                                             */
+/* ------------------------------------------------------------------ */
+
+static void app_prompt(App *a, const char *title, const char *initial, int what, const char *aux) {
+    cmc_str_copy(a->prompt_title, sizeof(a->prompt_title), title);
+    cmc_str_copy(a->prompt_buf, sizeof(a->prompt_buf), initial == (const char *)0 ? "" : initial);
+    a->prompt_len = (int)strlen(a->prompt_buf);
+    a->prompt_what = what;
+    cmc_str_copy(a->prompt_aux, sizeof(a->prompt_aux), aux == (const char *)0 ? "" : aux);
+    a->overlay = OV_PROMPT;
+}
+
+static void app_confirm(App *a, const char *text, int what, int btns) {
+    cmc_str_copy(a->confirm_text, sizeof(a->confirm_text), text);
+    a->confirm_what = what;
+    a->confirm_btns = btns;
+    a->confirm_sel = 0;
+    a->overlay = OV_CONFIRM;
+}
+
+static void app_select_name(Pane *p, const char *name) {
+    int i;
+    for (i = 0; i < el_size(&p->list); i++) {
+        Entry *e = el_at(&p->list, i);
+        if (e != (Entry *)0 && strcmp(e->name, name) == 0) {
+            p->cursor = i + 1;
+            return;
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* File operations                                                     */
+/* ------------------------------------------------------------------ */
+
+static int app_collect_selection(Pane *p, NameList *names) {
+    int i;
+    nl_clear(names);
+    if (pane_marked_count(p) > 0) {
+        for (i = 0; i < el_size(&p->list); i++) {
+            Entry *e = el_at(&p->list, i);
+            if (e != (Entry *)0 && e->marked) nl_push(names, e->name);
+        }
+    } else {
+        Entry *e = pane_sel(p);
+        if (e != (Entry *)0) nl_push(names, e->name);
+    }
+    return nl_size(names);
+}
+
+static void op_run(App *a);
+
+static void op_begin(App *a, int kind, const char *dst_dir) {
+    Pane *p = &a->panes[a->active];
+    OpState *op = &a->op;
+    nl_clear(&op->names);
+    op->kind = (p->in_archive && kind == OP_COPY) ? OP_EXTRACT : kind;
+    if (p->in_archive && kind == OP_MOVE) {
+        app_error(a, "Cannot move files out of an archive; use Extract (F5) instead");
+        return;
+    }
+    if (app_collect_selection(p, &op->names) == 0) {
+        app_error(a, "Nothing selected");
+        return;
+    }
+    cmc_str_copy(op->src_dir, sizeof(op->src_dir), p->cwd);
+    cmc_str_copy(op->dst_dir, sizeof(op->dst_dir), dst_dir);
+    cmc_str_copy(op->arc_file, sizeof(op->arc_file), p->arc_file);
+    cmc_str_copy(op->arc_dir, sizeof(op->arc_dir), p->arc_dir);
+    op->from_archive = p->in_archive ? 1 : 0;
+    op->index = 0;
+    op->done = 0;
+    op->overwrite_all = 0;
+    op->overwrite_next = 0;
+    op_run(a);
+}
+
+static void op_run(App *a) {
+    OpState *op = &a->op;
+    while (op->kind != OP_NONE && op->index < nl_size(&op->names)) {
+        const char *name = nl_at(&op->names, op->index);
+        char src[CMC_PATH_MAX];
+        char dst[CMC_PATH_MAX];
+        char err[512];
+        err[0] = 0;
+        if (op->kind == OP_EXTRACT) {
+            char entry[CMC_ARC_MAX];
+            int cnt = 0;
+            snprintf(entry, sizeof(entry), "%s%s", op->arc_dir, name);
+            if (arc_extract_path(op->arc_file, entry, op->dst_dir, &cnt, err, sizeof(err)) != 0) {
+                char m[640];
+                snprintf(m, sizeof(m), "Extract failed: %s", err);
+                op->kind = OP_NONE;
+                nl_clear(&op->names);
+                app_error(a, m);
+                app_reload(a);
+                return;
+            }
+            op->done++;
+            op->index++;
+            continue;
+        }
+        cmc_join(op->src_dir, name, src, sizeof(src));
+        cmc_join(op->dst_dir, name, dst, sizeof(dst));
+        if (strcmp(src, dst) == 0) {
+            op->kind = OP_NONE;
+            nl_clear(&op->names);
+            app_error(a, "Source and destination are the same file");
+            return;
+        }
+        {
+            size_t sl = strlen(src);
+            if (strncmp(dst, src, sl) == 0 && dst[sl] == '/') {
+                op->kind = OP_NONE;
+                nl_clear(&op->names);
+                app_error(a, "Cannot copy or move a directory into itself");
+                return;
+            }
+        }
+        if (cmc_exists(dst) && !op->overwrite_all && !op->overwrite_next) {
+            char t[600];
+            snprintf(t, sizeof(t), "\"%s\" already exists in the destination. Overwrite it?", name);
+            cmc_str_copy(a->confirm_text, sizeof(a->confirm_text), t);
+            a->confirm_what = CF_OVERWRITE;
+            a->confirm_btns = 3;
+            a->confirm_sel = 0;
+            a->overlay = OV_CONFIRM;
+            return;
+        }
+        if (op->kind == OP_COPY) {
+            if (fs_copy_entry(src, dst, err, sizeof(err)) != 0) {
+                char m[640];
+                snprintf(m, sizeof(m), "Copy failed: %s", err);
+                op->kind = OP_NONE;
+                nl_clear(&op->names);
+                app_error(a, m);
+                app_reload(a);
+                return;
+            }
+        } else {
+            if (fs_move_entry(src, dst, err, sizeof(err)) != 0) {
+                char m[640];
+                snprintf(m, sizeof(m), "Move failed: %s", err);
+                op->kind = OP_NONE;
+                nl_clear(&op->names);
+                app_error(a, m);
+                app_reload(a);
+                return;
+            }
+        }
+        op->overwrite_next = 0;
+        op->done++;
+        op->index++;
+    }
+    if (op->kind != OP_NONE) {
+        char m[640];
+        if (op->kind == OP_COPY) snprintf(m, sizeof(m), "Copied %d item%s to %s", op->done, op->done == 1 ? "" : "s", op->dst_dir);
+        else if (op->kind == OP_MOVE) snprintf(m, sizeof(m), "Moved %d item%s to %s", op->done, op->done == 1 ? "" : "s", op->dst_dir);
+        else snprintf(m, sizeof(m), "Extracted to %s", op->dst_dir);
+        op->kind = OP_NONE;
+        nl_clear(&op->names);
+        app_reload(a);
+        app_message(a, m);
+    }
+}
+
+static void confirm_accept(App *a) {
+    int what = a->confirm_what;
+    int sel = a->confirm_sel;
+    a->overlay = OV_NONE;
+    a->confirm_what = CF_NONE;
+    if (what == CF_DELETE) {
+        OpState *op = &a->op;
+        if (sel == 0) {
+            char err[512];
+            int n = 0;
+            int i;
+            int failed = 0;
+            err[0] = 0;
+            for (i = 0; i < nl_size(&op->names); i++) {
+                char src[CMC_PATH_MAX];
+                cmc_join(op->src_dir, nl_at(&op->names, i), src, sizeof(src));
+                if (fs_remove_tree(src, err, sizeof(err)) != 0) {
+                    char m[640];
+                    snprintf(m, sizeof(m), "Delete failed: %s", err);
+                    app_error(a, m);
+                    failed = 1;
+                    break;
+                }
+                n++;
+            }
+            if (!failed) {
+                char m[300];
+                snprintf(m, sizeof(m), "Deleted %d item%s", n, n == 1 ? "" : "s");
+                app_message(a, m);
+            }
+            nl_clear(&op->names);
+            app_reload(a);
+        } else {
+            nl_clear(&op->names);
+        }
+    } else if (what == CF_OVERWRITE) {
+        if (sel == 0) {
+            a->op.overwrite_next = 1;
+            op_run(a);
+        } else if (sel == 1) {
+            a->op.index++;
+            op_run(a);
+        } else {
+            a->op.overwrite_all = 1;
+            op_run(a);
+        }
+    } else if (what == CF_EDIT_QUIT) {
+        if (sel == 0) {
+            char err[512];
+            if (editor_save(&a->editor, err, sizeof(err)) != 0) {
+                app_error(a, err);
+                a->overlay = OV_NONE;
+                return;
+            }
+            viewer_free(&a->viewer);
+            a->viewer_open = 0;
+            editor_free(&a->editor);
+            a->editor_open = 0;
+            a->mode = MODE_FILES;
+            app_reload(a);
+            app_message(a, "Saved and closed the editor");
+        } else if (sel == 1) {
+            editor_free(&a->editor);
+            a->editor_open = 0;
+            a->mode = MODE_FILES;
+            app_message(a, "Editor closed without saving");
+        }
+    } else if (what == CF_QUIT_APP) {
+        if (sel == 0) a->quit = 1;
+    }
+}
+
+static void confirm_cancel(App *a) {
+    int what = a->confirm_what;
+    a->overlay = OV_NONE;
+    a->confirm_what = CF_NONE;
+    if (what == CF_OVERWRITE) {
+        a->op.index++;
+        op_run(a);
+    } else if (what == CF_DELETE) {
+        nl_clear(&a->op.names);
+        app_message(a, "Delete cancelled");
+    } else if (what == CF_EDIT_QUIT) {
+        app_message(a, "Edit cancelled");
+    }
+}
+
+static void confirm_key(App *a, Key k) {
+    int n = a->confirm_btns;
+    if (k.code == K_ESC) {
+        confirm_cancel(a);
+        return;
+    }
+    if (k.code == K_LEFT || (k.code == K_TAB && (k.mods & KM_SHIFT))) {
+        a->confirm_sel = (a->confirm_sel + n - 1) % n;
+        return;
+    }
+    if (k.code == K_RIGHT || k.code == K_TAB) {
+        a->confirm_sel = (a->confirm_sel + 1) % n;
+        return;
+    }
+    if (k.code == K_ENTER) {
+        confirm_accept(a);
+        return;
+    }
+    if (k.code == K_CHAR && k.mods == 0) {
+        if (k.ch == 'y' || k.ch == 'Y') {
+            a->confirm_sel = 0;
+            confirm_accept(a);
+        } else if (k.ch == 'n' || k.ch == 'N') {
+            a->confirm_sel = 1;
+            confirm_accept(a);
+        } else if ((k.ch == 'a' || k.ch == 'A') && a->confirm_btns == 3 && a->confirm_what != CF_EDIT_QUIT) {
+            a->confirm_sel = 2;
+            confirm_accept(a);
+        }
+    }
+}
+
+static void prompt_accept(App *a) {
+    char buf[CMC_PATH_MAX];
+    int what = a->prompt_what;
+    Pane *p = &a->panes[a->active];
+    cmc_str_copy(buf, sizeof(buf), a->prompt_buf);
+    a->overlay = OV_NONE;
+    a->prompt_what = PW_NONE;
+    if (what == PW_MKDIR) {
+        char abs[CMC_PATH_MAX];
+        char err[512];
+        if (buf[0] == 0) return;
+        fs_abs_path(p->cwd, buf, abs, sizeof(abs));
+        if (fs_mkdir_p(abs, err, sizeof(err)) != 0) {
+            char m[640];
+            snprintf(m, sizeof(m), "Mkdir failed: %s", err);
+            app_error(a, m);
+            return;
+        }
+        {
+            char m[640];
+            char base[CMC_NAME_MAX];
+            snprintf(m, sizeof(m), "Created directory %s", abs);
+            cmc_str_copy(base, sizeof(base), cmc_base(abs));
+            pane_load(p);
+            app_select_name(p, base);
+            app_message(a, m);
+        }
+    } else if (what == PW_COPY || what == PW_MOVE || what == PW_EXTRACT) {
+        char dst[CMC_PATH_MAX];
+        if (buf[0] == 0) return;
+        fs_abs_path(p->cwd, buf, dst, sizeof(dst));
+        if (!cmc_is_dir(dst)) {
+            app_error(a, "Destination is not a directory");
+            return;
+        }
+        if (what == PW_EXTRACT) op_begin(a, OP_EXTRACT, dst);
+        else op_begin(a, what == PW_COPY ? OP_COPY : OP_MOVE, dst);
+    } else if (what == PW_FILTER) {
+        cmc_str_copy(p->filter, sizeof(p->filter), buf);
+        p->cursor = 0;
+        p->top = 0;
+        pane_load(p);
+        {
+            char m[200];
+            if (buf[0] != 0) snprintf(m, sizeof(m), "Filter: %s", buf);
+            else cmc_str_copy(m, sizeof(m), "Filter cleared");
+            app_message(a, m);
+        }
+    } else if (what == PW_MARK || what == PW_UNMARK) {
+        const char *mask = buf[0] != 0 ? buf : "*";
+        int n = pane_mark_mask(p, mask, what == PW_MARK ? 1 : 0);
+        char m[200];
+        snprintf(m, sizeof(m), "%d item%s %s", n, n == 1 ? "" : "s", what == PW_MARK ? "marked" : "unmarked");
+        app_message(a, m);
+    } else if (what == PW_SEARCH) {
+        if (buf[0] == 0) return;
+        if (!pane_find_name(p, buf, p->cursor) && !pane_find_name(p, buf, 0)) {
+            char m[240];
+            snprintf(m, sizeof(m), "Search: \"%s\" not found", buf);
+            app_error(a, m);
+            return;
+        }
+        {
+            char m[200];
+            snprintf(m, sizeof(m), "Search: \"%s\"", buf);
+            app_message(a, m);
+        }
+    } else if (what == PW_CD || what == PW_QUICK_CD) {
+        char abs[CMC_PATH_MAX];
+        if (buf[0] == 0) {
+            const char *home = getenv("HOME");
+            cmc_str_copy(abs, sizeof(abs), home == (const char *)0 ? "/" : home);
+        } else {
+            fs_abs_path(p->cwd, buf, abs, sizeof(abs));
+        }
+        if (!cmc_is_dir(abs)) {
+            char m[320];
+            snprintf(m, sizeof(m), "Not a directory: %s", abs);
+            app_error(a, m);
+            return;
+        }
+        pane_set_dir(p, abs);
+        if (pane_load(p) != 0) {
+            char m[360];
+            snprintf(m, sizeof(m), "Cannot read %s: %s", abs, strerror(errno));
+            app_error(a, m);
+        } else {
+            app_message(a, abs);
+        }
+    } else if (what == PW_HOT_ADD) {
+        if (buf[0] == 0) cmc_str_copy(buf, sizeof(buf), cmc_base(p->cwd));
+        app_hot_add_raw(a, buf, p->cwd);
+        app_hot_save(a);
+        {
+            char m[320];
+            snprintf(m, sizeof(m), "Added \"%s\" to the hotlist", buf);
+            app_message(a, m);
+        }
+    } else if (what == PW_VIEW_SEARCH) {
+        int n = viewer_search(&a->viewer, buf);
+        if (n == 0) {
+            char m[240];
+            snprintf(m, sizeof(m), "Pattern not found: %s", buf);
+            app_error(a, m);
+        } else {
+            char m[240];
+            snprintf(m, sizeof(m), "\"%s\": %d match%s", buf, n, n == 1 ? "" : "es");
+            viewer_jump(&a->viewer, a->viewer.matches[0], a->viewer.rows);
+            app_message(a, m);
+        }
+    } else if (what == PW_EDIT_FIND) {
+        long long at = editor_find(&a->editor, buf, a->editor.pos);
+        if (at < 0) {
+            app_error(a, "Pattern not found");
+        } else {
+            a->editor.pos = at;
+            a->msg[0] = 0;
+        }
+    } else if (what == PW_EDIT_GOTO) {
+        int line = atoi(buf);
+        long long pos = 0;
+        int l = 1;
+        if (line < 1) line = 1;
+        while (pos < (long long)buf_size(&a->editor.data) && l < line) {
+            if (buf_bytes(&a->editor.data)[pos] == '\n') l++;
+            pos++;
+        }
+        if (pos > (long long)buf_size(&a->editor.data)) pos = (long long)buf_size(&a->editor.data);
+        a->editor.pos = pos;
+        a->msg[0] = 0;
+    }
+}
+
+static void prompt_key(App *a, Key k) {
+    if (k.code == K_ESC) {
+        a->overlay = OV_NONE;
+        a->prompt_what = PW_NONE;
+        return;
+    }
+    if (k.code == K_ENTER) {
+        prompt_accept(a);
+        return;
+    }
+    if (k.code == K_BS) {
+        if (a->prompt_len > 0) {
+            int p = a->prompt_len - 1;
+            while (p > 0 && ((unsigned char)a->prompt_buf[p] & 0xC0u) == 0x80u) p--;
+            a->prompt_buf[p] = 0;
+            a->prompt_len = p;
+        }
+        return;
+    }
+    if (k.code == K_CHAR && k.mods == KM_CTRL && (k.ch == 'u' || k.ch == 'k')) {
+        a->prompt_buf[0] = 0;
+        a->prompt_len = 0;
+        return;
+    }
+    if (k.code == K_CHAR && k.mods == 0 && k.ch >= 0x20u) {
+        char enc[8];
+        int n = 0;
+        uint32_t cp = k.ch;
+        if (cp < 0x80u) {
+            enc[0] = (char)cp;
+            n = 1;
+        } else if (cp < 0x800u) {
+            enc[0] = (char)(0xC0u | (cp >> 6));
+            enc[1] = (char)(0x80u | (cp & 0x3Fu));
+            n = 2;
+        } else if (cp < 0x10000u) {
+            enc[0] = (char)(0xE0u | (cp >> 12));
+            enc[1] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+            enc[2] = (char)(0x80u | (cp & 0x3Fu));
+            n = 3;
+        } else {
+            enc[0] = (char)(0xF0u | (cp >> 18));
+            enc[1] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
+            enc[2] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+            enc[3] = (char)(0x80u | (cp & 0x3Fu));
+            n = 4;
+        }
+        if (a->prompt_len + n < (int)sizeof(a->prompt_buf) - 1) {
+            memcpy(a->prompt_buf + a->prompt_len, enc, (size_t)n);
+            a->prompt_len += n;
+            a->prompt_buf[a->prompt_len] = 0;
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Opening viewer / editor / archive navigation                        */
+/* ------------------------------------------------------------------ */
+
+static void app_do_view(App *a) {
+    Pane *p = &a->panes[a->active];
+    Entry *e = pane_sel(p);
+    char err[512];
+    if (e == (Entry *)0) {
+        app_error(a, "View: nothing selected");
+        return;
+    }
+    if (e->kind == EK_DIR || e->kind == EK_A_DIR) {
+        app_error(a, "Cannot view a directory (press Enter to enter it)");
+        return;
+    }
+    if (a->viewer_open) {
+        viewer_free(&a->viewer);
+        a->viewer_open = 0;
+    }
+    if (p->in_archive) {
+        char entry[CMC_ARC_MAX];
+        char title[CMC_PATH_MAX + CMC_ARC_MAX];
+        Buf data;
+        buf_init(&data);
+        snprintf(entry, sizeof(entry), "%s%s", p->arc_dir, e->name);
+        if (arc_read_entry(p->arc_file, entry, &data, VIEW_MAX_BYTES, err, sizeof(err)) != 0) {
+            buf_drop(&data);
+            app_error(a, err);
+            return;
+        }
+        snprintf(title, sizeof(title), "%s/%s", cmc_base(p->arc_file), entry);
+        viewer_load_data(&a->viewer, title, title, &data, (buf_size(&data) >= VIEW_MAX_BYTES) ? 1 : 0);
+        buf_drop(&data);
+    } else {
+        char path[CMC_PATH_MAX];
+        cmc_join(p->cwd, e->name, path, sizeof(path));
+        if (viewer_load_file(&a->viewer, path, err, sizeof(err)) != 0) {
+            app_error(a, err);
+            return;
+        }
+    }
+    a->viewer_open = 1;
+    a->mode = MODE_VIEW;
+    a->msg[0] = 0;
+}
+
+static void app_do_edit(App *a) {
+    Pane *p = &a->panes[a->active];
+    Entry *e = pane_sel(p);
+    char err[512];
+    if (e == (Entry *)0) {
+        app_error(a, "Edit: nothing selected");
+        return;
+    }
+    if (e->kind == EK_DIR || e->kind == EK_A_DIR) {
+        app_error(a, "Cannot edit a directory");
+        return;
+    }
+    if (p->in_archive) {
+        app_error(a, "Cannot edit inside an archive; extract the file first");
+        return;
+    }
+    if (e->kind == EK_LINK) {
+        app_error(a, "Cannot edit a symbolic link");
+        return;
+    }
+    if (a->editor_open) {
+        editor_free(&a->editor);
+        a->editor_open = 0;
+    }
+    {
+        char path[CMC_PATH_MAX];
+        cmc_join(p->cwd, e->name, path, sizeof(path));
+        if (editor_open(&a->editor, path, err, sizeof(err)) != 0) {
+            app_error(a, err);
+            return;
+        }
+    }
+    a->editor_open = 1;
+    a->mode = MODE_EDIT;
+    a->msg[0] = 0;
+}
+
+static int pane_find_name(Pane *p, const char *needle, int from) {
+    int n = el_size(&p->list);
+    int k;
+    size_t nlen = strlen(needle);
+    if (n == 0 || nlen == 0u) return 0;
+    if (from < 0) from = 0;
+    for (k = 0; k < n; k++) {
+        int i = (from + k) % n;
+        Entry *e = el_at(&p->list, i);
+        size_t j;
+        if (e == (Entry *)0) continue;
+        if (strlen(e->name) < nlen) continue;
+        for (j = 0; j + nlen <= strlen(e->name); j++) {
+            if (strncasecmp(e->name + j, needle, nlen) == 0) {
+                p->cursor = i + 1;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static void pane_enter(App *a, int which) {
+    Pane *p = &a->panes[which];
+    Entry *e;
+    if (p->cursor == 0) {
+        if (p->in_archive) {
+            if (p->arc_dir[0] == 0) {
+                p->in_archive = 0;
+                p->arc_file[0] = 0;
+                p->cursor = 0;
+                p->top = 0;
+                if (pane_load(p) != 0) app_error(a, strerror(errno));
+                return;
+            }
+            {
+                size_t l = strlen(p->arc_dir);
+                while (l > 0u && p->arc_dir[l - 1u] == '/') l--;
+                while (l > 0u && p->arc_dir[l - 1u] != '/') l--;
+                p->arc_dir[l] = 0;
+                p->cursor = 0;
+                p->top = 0;
+                pane_load(p);
+                return;
+            }
+        }
+        {
+            char parent[CMC_PATH_MAX];
+            char prev[CMC_PATH_MAX];
+            char keep[CMC_NAME_MAX];
+            cmc_str_copy(prev, sizeof(prev), p->cwd);
+            cmc_str_copy(keep, sizeof(keep), cmc_base(p->cwd));
+            cmc_dirname(p->cwd, parent, sizeof(parent));
+            if (strcmp(parent, p->cwd) == 0) return;
+            pane_set_dir(p, parent);
+            if (pane_load(p) != 0) {
+                char m[360];
+                snprintf(m, sizeof(m), "Cannot read %s: %s", parent, strerror(errno));
+                pane_set_dir(p, prev);
+                pane_load(p);
+                app_error(a, m);
+                return;
+            }
+            app_select_name(p, keep);
+        }
+        return;
+    }
+    e = pane_sel(p);
+    if (e == (Entry *)0) return;
+    if (p->in_archive) {
+        if (e->kind == EK_A_DIR) {
+            cmc_str_cat(p->arc_dir, sizeof(p->arc_dir), e->name);
+            cmc_str_cat(p->arc_dir, sizeof(p->arc_dir), "/");
+            p->cursor = 0;
+            p->top = 0;
+            if (pane_load(p) != 0) app_error(a, g_arc_err[0] != 0 ? g_arc_err : "cannot read archive");
+        } else {
+            app_do_view(a);
+        }
+        return;
+    }
+    {
+        char full[CMC_PATH_MAX];
+        cmc_join(p->cwd, e->name, full, sizeof(full));
+        if (e->kind == EK_DIR) {
+            char prev[CMC_PATH_MAX];
+            cmc_str_copy(prev, sizeof(prev), p->cwd);
+            pane_set_dir(p, full);
+            if (pane_load(p) != 0) {
+                char m[360];
+                snprintf(m, sizeof(m), "Cannot read %s: %s", full, strerror(errno));
+                pane_set_dir(p, prev);
+                pane_load(p);
+                app_error(a, m);
+            }
+        } else if (e->kind == EK_ARCHIVE) {
+            p->in_archive = 1;
+            cmc_str_copy(p->arc_file, sizeof(p->arc_file), full);
+            p->arc_dir[0] = 0;
+            p->cursor = 0;
+            p->top = 0;
+            if (pane_load(p) != 0) {
+                char m[400];
+                snprintf(m, sizeof(m), "Cannot open archive %s: %s", full, g_arc_err[0] != 0 ? g_arc_err : "unknown error");
+                p->in_archive = 0;
+                p->arc_file[0] = 0;
+                pane_load(p);
+                app_error(a, m);
+            } else {
+                app_message(a, "Archive opened — Enter to browse, F3 to view, F5 to extract");
+            }
+        } else if (e->kind == EK_LINK) {
+            struct stat sb;
+            if (stat(full, &sb) == 0 && S_ISDIR(sb.st_mode)) {
+                char prev[CMC_PATH_MAX];
+                cmc_str_copy(prev, sizeof(prev), p->cwd);
+                pane_set_dir(p, full);
+                if (pane_load(p) != 0) {
+                    pane_set_dir(p, prev);
+                    pane_load(p);
+                    app_error(a, "Cannot follow link");
+                }
+            } else {
+                app_do_view(a);
+            }
+        } else {
+            app_do_view(a);
+        }
+    }
+}
+
+static void pane_go_up(App *a, int which) {
+    Pane *p = &a->panes[which];
+    if (p->in_archive) {
+        p->cursor = 0;
+        pane_enter(a, which);
+        return;
+    }
+    {
+        char parent[CMC_PATH_MAX];
+        char prev[CMC_PATH_MAX];
+        char keep[CMC_NAME_MAX];
+        cmc_str_copy(prev, sizeof(prev), p->cwd);
+        cmc_str_copy(keep, sizeof(keep), cmc_base(p->cwd));
+        cmc_dirname(p->cwd, parent, sizeof(parent));
+        if (strcmp(parent, p->cwd) == 0) return;
+        pane_set_dir(p, parent);
+        if (pane_load(p) != 0) {
+            pane_set_dir(p, prev);
+            pane_load(p);
+            app_error(a, "Cannot read the parent directory");
+            return;
+        }
+        app_select_name(p, keep);
+    }
+}
+
+static void app_start_copy(App *a, int move) {
+    Pane *p = &a->panes[a->active];
+    Pane *o = &a->panes[1 - a->active];
+    if (pane_marked_count(p) == 0 && pane_sel(p) == (Entry *)0) {
+        app_error(a, "Nothing selected");
+        return;
+    }
+    if (p->in_archive) {
+        if (move) {
+            app_error(a, "Cannot move out of an archive; F5 extracts instead");
+            return;
+        }
+        app_prompt(a, "Extract to:", o->cwd, PW_EXTRACT, "");
+        return;
+    }
+    app_prompt(a, move ? "Move to:" : "Copy to:", o->cwd, move ? PW_MOVE : PW_COPY, "");
+}
+
+static void app_start_delete(App *a) {
+    Pane *p = &a->panes[a->active];
+    if (p->in_archive) {
+        app_error(a, "Cannot delete inside an archive");
+        return;
+    }
+    nl_clear(&a->op.names);
+    if (app_collect_selection(p, &a->op.names) == 0) {
+        app_error(a, "Nothing selected");
+        return;
+    }
+    cmc_str_copy(a->op.src_dir, sizeof(a->op.src_dir), p->cwd);
+    a->op.kind = OP_NONE;
+    {
+        char t[512];
+        snprintf(t, sizeof(t), "Delete %d item%s?", nl_size(&a->op.names), nl_size(&a->op.names) == 1 ? "" : "s");
+        app_confirm(a, t, CF_DELETE, 2);
+    }
+}
+
+static void app_do_invert(App *a) {
+    Pane *p = &a->panes[a->active];
+    int i;
+    int changed = 0;
+    for (i = 0; i < el_size(&p->list); i++) {
+        Entry *e = el_at(&p->list, i);
+        if (e != (Entry *)0) {
+            e->marked = e->marked ? 0u : 1u;
+            changed++;
+        }
+    }
+    {
+        char m[200];
+        snprintf(m, sizeof(m), "Inverted selection of %d item%s", changed, changed == 1 ? "" : "s");
+        app_message(a, m);
+    }
+}
+
+static void app_swap_panels(App *a) {
+    Pane tmp = a->panes[0];
+    a->panes[0] = a->panes[1];
+    a->panes[1] = tmp;
+    app_message(a, "Panels swapped");
+}
+
+/* ------------------------------------------------------------------ */
+/* Command line                                                        */
+/* ------------------------------------------------------------------ */
+
+static TermGuard *g_term_guard = (TermGuard *)0;
+
+static void cmd_execute(App *a) {
+    char line[CMC_PATH_MAX];
+    char *t;
+    size_t n;
+    cmc_str_copy(line, sizeof(line), a->cmd);
+    a->cmd[0] = 0;
+    a->cmd_len = 0;
+    a->cmd_focus = 0;
+    t = line;
+    while (*t == ' ' || *t == '\t') t++;
+    n = strlen(t);
+    while (n > 0u && (t[n - 1u] == ' ' || t[n - 1u] == '\t')) t[--n] = 0;
+    if (n == 0u) return;
+    if (strcmp(t, "quit") == 0 || strcmp(t, "exit") == 0) {
+        a->quit = 1;
+        return;
+    }
+    if (strncmp(t, "cd", 2) == 0 && (t[2] == 0 || t[2] == ' ' || t[2] == '\t')) {
+        Pane *p = &a->panes[a->active];
+        char abs[CMC_PATH_MAX];
+        const char *arg = t + 2;
+        while (*arg == ' ' || *arg == '\t') arg++;
+        if (*arg == 0) {
+            const char *home = getenv("HOME");
+            cmc_str_copy(abs, sizeof(abs), home == (const char *)0 ? "/" : home);
+        } else {
+            fs_abs_path(p->cwd, arg, abs, sizeof(abs));
+        }
+        if (!cmc_is_dir(abs)) {
+            char m[360];
+            snprintf(m, sizeof(m), "cd: not a directory: %s", abs);
+            app_error(a, m);
+            return;
+        }
+        pane_set_dir(p, abs);
+        if (pane_load(p) != 0) {
+            char m[360];
+            snprintf(m, sizeof(m), "cd: cannot read %s: %s", abs, strerror(errno));
+            app_error(a, m);
+        } else {
+            app_message(a, abs);
+        }
+        return;
+    }
+    if (strncmp(t, "mkdir", 5) == 0 && (t[5] == ' ' || t[5] == '\t')) {
+        Pane *p = &a->panes[a->active];
+        char abs[CMC_PATH_MAX];
+        char err[512];
+        const char *arg = t + 5;
+        while (*arg == ' ' || *arg == '\t') arg++;
+        fs_abs_path(p->cwd, arg, abs, sizeof(abs));
+        if (fs_mkdir_p(abs, err, sizeof(err)) != 0) {
+            char m[640];
+            snprintf(m, sizeof(m), "mkdir: %s", err);
+            app_error(a, m);
+            return;
+        }
+        pane_load(p);
+        {
+            char m[640];
+            snprintf(m, sizeof(m), "Created directory %s", abs);
+            app_message(a, m);
+        }
+        return;
+    }
+    /* any other command runs in the real terminal */
+    if (g_term_guard == (TermGuard *)0) {
+        app_error(a, "Shell commands need an interactive terminal");
+        return;
+    }
+    g_term_guard->suspend();
+    fflush(stdout);
+    {
+        int rc = system(t);
+        char m[640];
+        snprintf(m, sizeof(m), "Command finished with status %d — press Enter to return", rc);
+        printf("\n%s\n", m);
+        fflush(stdout);
+        {
+            char ch;
+            for (;;) {
+                ssize_t r = read(STDIN_FILENO, &ch, 1);
+                if (r <= 0) break;
+                if (ch == '\n' || ch == '\r') break;
+            }
+        }
+    }
+    g_term_guard->resume();
+    app_reload(a);
+    app_message(a, "");
+}
+
+/* ------------------------------------------------------------------ */
+/* Hotlist and help keys                                               */
+/* ------------------------------------------------------------------ */
+
+static void hotlist_key(App *a, Key k) {
+    if (k.code == K_ESC) {
+        a->mode = MODE_FILES;
+        return;
+    }
+    if (k.code == K_UP) {
+        if (a->hot_sel > 0) a->hot_sel--;
+        return;
+    }
+    if (k.code == K_DOWN) {
+        if (a->hot_sel + 1 < a->hot_count) a->hot_sel++;
+        return;
+    }
+    if (k.code == K_ENTER) {
+        if (a->hot_sel >= 0 && a->hot_sel < a->hot_count) {
+            Pane *p = &a->panes[a->active];
+            char path[CMC_PATH_MAX];
+            cmc_str_copy(path, sizeof(path), a->hot_path[a->hot_sel]);
+            a->mode = MODE_FILES;
+            if (!cmc_is_dir(path)) {
+                char m[360];
+                snprintf(m, sizeof(m), "Hotlist: not a directory: %s", path);
+                app_error(a, m);
+                return;
+            }
+            pane_set_dir(p, path);
+            if (pane_load(p) != 0) {
+                char m[360];
+                snprintf(m, sizeof(m), "Cannot read %s: %s", path, strerror(errno));
+                app_error(a, m);
+            }
+        }
+        return;
+    }
+    if (k.code == K_CHAR && k.mods == 0) {
+        if (k.ch == 'd' || k.ch == 'D' || k.code == K_DEL) {
+            int i;
+            if (a->hot_sel < 0 || a->hot_sel >= a->hot_count) return;
+            for (i = a->hot_sel; i + 1 < a->hot_count; i++) {
+                cmc_str_copy(a->hot_name[i], sizeof(a->hot_name[i]), a->hot_name[i + 1]);
+                cmc_str_copy(a->hot_path[i], sizeof(a->hot_path[i]), a->hot_path[i + 1]);
+            }
+            a->hot_count--;
+            if (a->hot_sel >= a->hot_count && a->hot_sel > 0) a->hot_sel--;
+            app_hot_save(a);
+            app_message(a, "Hotlist entry removed");
+        } else if (k.ch == 'a' || k.ch == 'A') {
+            app_prompt(a, "Hotlist entry name:", cmc_base(a->panes[a->active].cwd), PW_HOT_ADD, "");
+        }
+    }
+}
+
+static void help_key(App *a, Key k) {
+    int n = (int)(sizeof(HELP_LINES) / sizeof(HELP_LINES[0]));
+    int page = a->h > 3 ? a->h - 2 : 1;
+    if (k.code == K_ESC) {
+        a->mode = MODE_FILES;
+        return;
+    }
+    if (k.code == K_CHAR && k.mods == 0 && (k.ch == 'q' || k.ch == 'Q')) {
+        a->mode = MODE_FILES;
+        return;
+    }
+    if (k.code == K_UP) a->help_top--;
+    else if (k.code == K_DOWN) a->help_top++;
+    else if (k.code == K_PGUP) a->help_top -= page;
+    else if (k.code == K_PGDN) a->help_top += page;
+    else if (k.code == K_HOME) a->help_top = 0;
+    else if (k.code == K_END) a->help_top = n;
+    if (a->help_top < 0) a->help_top = 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Menus                                                               */
+/* ------------------------------------------------------------------ */
+
+static void menu_execute(App *a, MenuItem it) {
+    Pane *p = app_pane_for(a, it.arg);
+    a->overlay = OV_NONE;
+    switch (it.action) {
+        case ACT_NONE:
+            break;
+        case ACT_BRIEF:
+            p->brief = p->brief ? 0 : 1;
+            break;
+        case ACT_SORT:
+            p->sort_mode = it.arg2;
+            pane_load(p);
+            {
+                char m[128];
+                snprintf(m, sizeof(m), "Sort: %s", cmc_sort_names[it.arg2]);
+                app_message(a, m);
+            }
+            break;
+        case ACT_SORT_DESC:
+            p->sort_desc = p->sort_desc ? 0 : 1;
+            pane_load(p);
+            break;
+        case ACT_FILTER:
+            app_prompt(a, "Filter (glob):", p->filter, PW_FILTER, "");
+            break;
+        case ACT_HIDDEN:
+            p->show_hidden = p->show_hidden ? 0 : 1;
+            pane_load(p);
+            break;
+        case ACT_SELECT:
+            app_prompt(a, "Select by mask:", "*", PW_MARK, "");
+            break;
+        case ACT_UNSELECT:
+            app_prompt(a, "Unselect by mask:", "*", PW_UNMARK, "");
+            break;
+        case ACT_INVERT:
+            app_do_invert(a);
+            break;
+        case ACT_RESCAN:
+            app_reload(a);
+            app_message(a, "Rescanned");
+            break;
+        case ACT_VIEW:
+            app_do_view(a);
+            break;
+        case ACT_EDIT:
+            app_do_edit(a);
+            break;
+        case ACT_COPY:
+            app_start_copy(a, 0);
+            break;
+        case ACT_MOVE:
+            app_start_copy(a, 1);
+            break;
+        case ACT_EXTRACT:
+            app_start_copy(a, 0);
+            break;
+        case ACT_MKDIR:
+            app_prompt(a, "Create directory:", "", PW_MKDIR, "");
+            break;
+        case ACT_DELETE:
+            app_start_delete(a);
+            break;
+        case ACT_HOTLIST:
+            a->mode = MODE_HOTLIST;
+            a->hot_sel = 0;
+            a->hot_top = 0;
+            break;
+        case ACT_HOT_ADD:
+            app_prompt(a, "Hotlist entry name:", cmc_base(a->panes[a->active].cwd), PW_HOT_ADD, "");
+            break;
+        case ACT_SEARCH:
+            app_prompt(a, "Search:", "", PW_SEARCH, "");
+            break;
+        case ACT_QUICK_CD:
+            app_prompt(a, "Quick cd:", "", PW_CD, "");
+            break;
+        case ACT_SWAP:
+            app_swap_panels(a);
+            break;
+        case ACT_HELP:
+            a->mode = MODE_HELP;
+            a->help_top = 0;
+            break;
+        case ACT_QUIT:
+            a->quit = 1;
+            break;
+        case ACT_CMD:
+            a->cmd_focus = 1;
+            break;
+    }
+}
+
+static void menu_key(App *a, Key k) {
+    int n;
+    if (a->overlay == OV_MENU_BAR) {
+        if (k.code == K_ESC) {
+            a->overlay = OV_NONE;
+            return;
+        }
+        if (k.code == K_LEFT) {
+            a->menu_bar = (a->menu_bar + CMC_MAX_MENUS - 1) % CMC_MAX_MENUS;
+            return;
+        }
+        if (k.code == K_RIGHT) {
+            a->menu_bar = (a->menu_bar + 1) % CMC_MAX_MENUS;
+            return;
+        }
+        if (k.code == K_DOWN || k.code == K_ENTER) {
+            n = menu_count(a->menu_bar);
+            a->overlay = OV_MENU_OPEN;
+            a->menu_item = 0;
+            while (a->menu_item < n && menu_at(a->menu_bar, a->menu_item).action == ACT_NONE) a->menu_item++;
+            return;
+        }
+        if (k.code == K_F1) {
+            a->overlay = OV_NONE;
+            a->mode = MODE_HELP;
+            a->help_top = 0;
+            return;
+        }
+        if (k.code == K_F10) {
+            a->overlay = OV_NONE;
+            a->quit = 1;
+            return;
+        }
+        return;
+    }
+    /* OV_MENU_OPEN */
+    n = menu_count(a->menu_bar);
+    if (k.code == K_ESC) {
+        a->overlay = OV_MENU_BAR;
+        return;
+    }
+    if (k.code == K_LEFT) {
+        a->menu_bar = (a->menu_bar + CMC_MAX_MENUS - 1) % CMC_MAX_MENUS;
+        a->overlay = OV_MENU_BAR;
+        return;
+    }
+    if (k.code == K_RIGHT) {
+        a->menu_bar = (a->menu_bar + 1) % CMC_MAX_MENUS;
+        a->overlay = OV_MENU_BAR;
+        return;
+    }
+    if (k.code == K_UP) {
+        int i;
+        for (i = 0; i < n; i++) {
+            a->menu_item = (a->menu_item + n - 1) % n;
+            if (menu_at(a->menu_bar, a->menu_item).action != ACT_NONE) break;
+        }
+        return;
+    }
+    if (k.code == K_DOWN) {
+        int i;
+        for (i = 0; i < n; i++) {
+            a->menu_item = (a->menu_item + 1) % n;
+            if (menu_at(a->menu_bar, a->menu_item).action != ACT_NONE) break;
+        }
+        return;
+    }
+    if (k.code == K_ENTER) {
+        MenuItem it = menu_at(a->menu_bar, a->menu_item);
+        if (it.action != ACT_NONE) menu_execute(a, it);
+        return;
+    }
+    if (k.code == K_F10) {
+        a->overlay = OV_NONE;
+        a->quit = 1;
+        return;
+    }
+    if (k.code == K_F1) {
+        a->overlay = OV_NONE;
+        a->mode = MODE_HELP;
+        a->help_top = 0;
+        return;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Files-mode keys                                                     */
+/* ------------------------------------------------------------------ */
+
+static void pane_move(App *a, int delta) {
+    Pane *p = &a->panes[a->active];
+    int total = el_size(&p->list) + 1;
+    int rows = a->list_rows > 0 ? a->list_rows : 10;
+    if (p->brief) rows *= 3;
+    p->cursor += delta;
+    if (p->cursor < 0) p->cursor = 0;
+    if (p->cursor >= total) p->cursor = total - 1;
+    pane_clamp(p, rows);
+}
+
+static void files_key(App *a, Key k) {
+    Pane *p = &a->panes[a->active];
+    int rows = a->list_rows > 0 ? a->list_rows : 10;
+    if (k.code == K_F1) {
+        a->mode = MODE_HELP;
+        a->help_top = 0;
+        return;
+    }
+    if (k.code == K_F2 || k.code == K_F9) {
+        a->overlay = OV_MENU_BAR;
+        a->menu_bar = 0;
+        return;
+    }
+    if (k.code == K_F3) { app_do_view(a); return; }
+    if (k.code == K_F4) { app_do_edit(a); return; }
+    if (k.code == K_F5) { app_start_copy(a, 0); return; }
+    if (k.code == K_F6) { app_start_copy(a, 1); return; }
+    if (k.code == K_F7) { app_prompt(a, "Create directory:", "", PW_MKDIR, ""); return; }
+    if (k.code == K_F8) { app_start_delete(a); return; }
+    if (k.code == K_F10) { a->quit = 1; return; }
+    if (k.code == K_TAB) {
+        a->active = 1 - a->active;
+        a->msg[0] = 0;
+        return;
+    }
+    if (k.code == K_UP) { pane_move(a, -1); a->msg[0] = 0; return; }
+    if (k.code == K_DOWN) { pane_move(a, 1); a->msg[0] = 0; return; }
+    if (k.code == K_HOME) { p->cursor = 0; pane_clamp(p, rows); a->msg[0] = 0; return; }
+    if (k.code == K_END) { p->cursor = el_size(&p->list); pane_clamp(p, rows); a->msg[0] = 0; return; }
+    if (k.code == K_PGUP) { p->cursor -= rows; if (p->cursor < 0) p->cursor = 0; pane_clamp(p, rows); a->msg[0] = 0; return; }
+    if (k.code == K_PGDN) { p->cursor += rows; if (p->cursor > el_size(&p->list)) p->cursor = el_size(&p->list); pane_clamp(p, rows); a->msg[0] = 0; return; }
+    if (k.code == K_LEFT || k.code == K_BS) {
+        if (a->cmd_len > 0 && k.code == K_BS) {
+            a->cmd[--a->cmd_len] = 0;
+            return;
+        }
+        pane_go_up(a, a->active);
+        a->msg[0] = 0;
+        return;
+    }
+    if (k.code == K_RIGHT || k.code == K_ENTER) {
+        if (k.code == K_ENTER && a->cmd_len > 0) {
+            cmd_execute(a);
+            return;
+        }
+        pane_enter(a, a->active);
+        return;
+    }
+    if (k.code == K_INS || (k.code == K_CHAR && k.mods == 0 && k.ch == ' ' && a->cmd_len == 0)) {
+        Entry *e = pane_sel(p);
+        if (e != (Entry *)0) {
+            e->marked = e->marked ? 0u : 1u;
+            pane_move(a, 1);
+        }
+        a->msg[0] = 0;
+        return;
+    }
+    if (k.code == K_ESC) {
+        if (a->cmd_len > 0) {
+            a->cmd[0] = 0;
+            a->cmd_len = 0;
+            a->cmd_focus = 0;
+        } else {
+            a->msg[0] = 0;
+        }
+        return;
+    }
+    if (k.code == K_CHAR && k.mods == KM_CTRL) {
+        if (k.ch == 's') {
+            app_prompt(a, "Search:", "", PW_SEARCH, "");
+        } else if (k.ch == 'f') {
+            app_prompt(a, "Filter (glob):", p->filter, PW_FILTER, "");
+        } else if (k.ch == 'r') {
+            app_reload(a);
+            app_message(a, "Rescanned");
+        } else if (k.ch == 'u') {
+            app_swap_panels(a);
+        } else if (k.ch == '\\') {
+            a->mode = MODE_HOTLIST;
+            a->hot_sel = 0;
+            a->hot_top = 0;
+        } else if (k.ch == 'l') {
+            /* redraw: handled by the caller invalidating its screen */
+            a->msg[0] = 0;
+        }
+        return;
+    }
+    if (k.code == K_CHAR && (k.mods & KM_ALT)) {
+        if (k.ch == 'h' || k.ch == '.') {
+            p->show_hidden = p->show_hidden ? 0 : 1;
+            pane_load(p);
+        } else if (k.ch == '!') {
+            app_prompt(a, "Filter (glob):", p->filter, PW_FILTER, "");
+        } else if (k.ch == 's') {
+            app_prompt(a, "Search:", "", PW_SEARCH, "");
+        }
+        return;
+    }
+    if (k.code == K_CHAR && k.mods == 0 && k.ch >= 0x20u) {
+        char enc[8];
+        int n = 0;
+        uint32_t cp = k.ch;
+        if (cp < 0x80u) {
+            enc[0] = (char)cp;
+            n = 1;
+        } else if (cp < 0x800u) {
+            enc[0] = (char)(0xC0u | (cp >> 6));
+            enc[1] = (char)(0x80u | (cp & 0x3Fu));
+            n = 2;
+        } else if (cp < 0x10000u) {
+            enc[0] = (char)(0xE0u | (cp >> 12));
+            enc[1] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+            enc[2] = (char)(0x80u | (cp & 0x3Fu));
+            n = 3;
+        } else {
+            enc[0] = (char)(0xF0u | (cp >> 18));
+            enc[1] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
+            enc[2] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+            enc[3] = (char)(0x80u | (cp & 0x3Fu));
+            n = 4;
+        }
+        if (a->cmd_len + n < (int)sizeof(a->cmd) - 1) {
+            memcpy(a->cmd + a->cmd_len, enc, (size_t)n);
+            a->cmd_len += n;
+            a->cmd[a->cmd_len] = 0;
+            a->cmd_focus = 1;
+        }
+        a->msg[0] = 0;
+        return;
+    }
+}
+
+static void view_key_app(App *a, Key k) {
+    if (a->overlay == OV_PROMPT) {
+        prompt_key(a, k);
+        return;
+    }
+    if (a->overlay == OV_CONFIRM) {
+        confirm_key(a, k);
+        return;
+    }
+    if (k.code == K_F1) {
+        a->mode = MODE_HELP;
+        a->help_top = 0;
+        return;
+    }
+    if (k.code == K_F3 || k.code == K_F10) {
+        viewer_free(&a->viewer);
+        a->viewer_open = 0;
+        a->mode = MODE_FILES;
+        a->msg[0] = 0;
+        return;
+    }
+    if (k.code == K_F4) {
+        a->viewer.hex = a->viewer.hex ? 0 : 1;
+        return;
+    }
+    if (k.code == K_F7) {
+        app_prompt(a, "Search:", "", PW_VIEW_SEARCH, "");
+        return;
+    }
+    if (k.code == K_F8 || (k.code == K_CHAR && k.mods == 0 && k.ch == 'n')) {
+        if (a->viewer.search_active && a->viewer.nmatch > 0) {
+            a->viewer.cur_match = (a->viewer.cur_match + 1) % a->viewer.nmatch;
+            viewer_jump(&a->viewer, a->viewer.matches[a->viewer.cur_match], a->viewer.rows);
+        } else {
+            app_message(a, "No previous search; press F7 or / to search");
+        }
+        return;
+    }
+    if (k.code == K_CHAR && k.mods == 0 && k.ch == '/') {
+        app_prompt(a, "Search:", "", PW_VIEW_SEARCH, "");
+        return;
+    }
+    if (viewer_key(&a->viewer, k)) {
+        viewer_free(&a->viewer);
+        a->viewer_open = 0;
+        a->mode = MODE_FILES;
+        a->msg[0] = 0;
+    }
+}
+
+static void edit_close(App *a) {
+    editor_free(&a->editor);
+    a->editor_open = 0;
+    a->mode = MODE_FILES;
+    app_reload(a);
+}
+
+static void edit_key_app(App *a, Key k) {
+    if (a->overlay == OV_PROMPT) {
+        prompt_key(a, k);
+        return;
+    }
+    if (a->overlay == OV_CONFIRM) {
+        confirm_key(a, k);
+        return;
+    }
+    if (k.code == K_F1) {
+        a->mode = MODE_HELP;
+        a->help_top = 0;
+        return;
+    }
+    if (k.code == K_F10) {
+        a->quit = 1;
+        return;
+    }
+    if (k.code == K_F2 || (k.code == K_CHAR && k.mods == KM_CTRL && k.ch == 's')) {
+        char err[512];
+        if (editor_save(&a->editor, err, sizeof(err)) != 0) app_error(a, err);
+        else {
+            char m[640];
+            snprintf(m, sizeof(m), "Saved %s (%lld bytes)", a->editor.path, (long long)buf_size(&a->editor.data));
+            app_message(a, m);
+        }
+        return;
+    }
+    if (k.code == K_F5 || (k.code == K_CHAR && k.mods == KM_CTRL && k.ch == 'f')) {
+        app_prompt(a, "Find:", "", PW_EDIT_FIND, "");
+        return;
+    }
+    if (k.code == K_F6 || (k.code == K_CHAR && k.mods == KM_CTRL && k.ch == 'g')) {
+        app_prompt(a, "Go to line:", "", PW_EDIT_GOTO, "");
+        return;
+    }
+    if (k.code == K_F3) {
+        if (a->editor.modified) app_confirm(a, "The file was modified. Save before closing?", CF_EDIT_QUIT, 3);
+        else edit_close(a);
+        return;
+    }
+    if (k.code == K_CHAR && k.mods == KM_CTRL && k.ch == 'q') {
+        if (a->editor.modified) app_confirm(a, "The file was modified. Save before closing?", CF_EDIT_QUIT, 3);
+        else edit_close(a);
+        return;
+    }
+    if (k.code == K_ESC) {
+        if (a->editor.modified) app_confirm(a, "The file was modified. Save before closing?", CF_EDIT_QUIT, 3);
+        else edit_close(a);
+        return;
+    }
+    if (k.code == K_CHAR && k.mods == KM_CTRL && k.ch == 's') return;
+    editor_key(&a->editor, k);
+    a->msg[0] = 0;
+    (void)k;
+}
+
+static void app_key(App *a, Key k) {
+    if (a->overlay == OV_PROMPT) {
+        prompt_key(a, k);
+        return;
+    }
+    if (a->overlay == OV_CONFIRM) {
+        confirm_key(a, k);
+        return;
+    }
+    if (a->overlay == OV_MENU_BAR || a->overlay == OV_MENU_OPEN) {
+        menu_key(a, k);
+        return;
+    }
+    if (a->mode == MODE_VIEW) {
+        view_key_app(a, k);
+        return;
+    }
+    if (a->mode == MODE_EDIT) {
+        edit_key_app(a, k);
+        return;
+    }
+    if (a->mode == MODE_HOTLIST) {
+        hotlist_key(a, k);
+        return;
+    }
+    if (a->mode == MODE_HELP) {
+        help_key(a, k);
+        return;
+    }
+    files_key(a, k);
+}
+
+/* ------------------------------------------------------------------ */
+/* Scripted mode (deterministic key scripts for tests)                 */
+/* ------------------------------------------------------------------ */
+
+static int app_script_run(App *a, const char *script, Screen *screen, Out *out, int echo) {
+    const char *p = script;
+    char tok[1024];
+    Out frame = Out();
+    frame.init();
+    while (*p != 0) {
+        int tl = 0;
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+        if (*p == 0) break;
+        while (*p != 0 && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') {
+            if (*p == '"') {
+                p++;
+                while (*p != 0 && *p != '"') {
+                    if (tl < 1023) tok[tl++] = *p;
+                    p++;
+                }
+                if (*p == '"') p++;
+            } else {
+                if (tl < 1023) tok[tl++] = *p;
+                p++;
+            }
+        }
+        tok[tl] = 0;
+        if (strncmp(tok, "type:", 5) == 0) {
+            const char *t = tok + 5;
+            while (*t != 0) {
+                uint32_t cp;
+                int n = cmc_utf8_next(t, &cp);
+                Key k = key_make(K_CHAR, cp, 0);
+                app_key(a, k);
+                t += n;
+            }
+        } else if (strncmp(tok, "keys:", 5) == 0) {
+            const char *t = tok + 5;
+            while (*t != 0) {
+                Key k = key_make(K_CHAR, (uint32_t)(unsigned char)*t, 0);
+                app_key(a, k);
+                t++;
+            }
+        } else if (strcmp(tok, "snapshot") == 0) {
+            app_render(a, screen);
+            screen->dump(&frame);
+            out->fmt("--- snapshot\n");
+            out->append(frame.cstr(), frame.size());
+        } else if (strcmp(tok, "wait") == 0) {
+            /* no-op: there are no timed updates */
+        } else {
+            Key k;
+            if (key_from_token(tok, &k) != 0) {
+                fprintf(stderr, "cmc: unknown script token '%s'\n", tok);
+                return -1;
+            }
+            app_key(a, k);
+        }
+        if (echo) {
+            app_render(a, screen);
+            screen->dump(&frame);
+            out->fmt("--- %s\n", tok);
+            out->append(frame.cstr(), frame.size());
+        }
+        if (a->quit) break;
+    }
+    if (!echo) {
+        app_render(a, screen);
+        screen->dump(out);
+    }
+    frame.drop();
+    return 0;
+}
+
+#endif
