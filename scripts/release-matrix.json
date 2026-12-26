@@ -1,0 +1,15 @@
+{
+  "linux-x86_64": {
+    "excluded": {
+      "cbrowser": "AppKit GUI; build.ps1/build.sh documents a headless core",
+      "macos-computer-use": "macOS-only (Computer Use APIs)",
+      "macos-launcher": "macOS-only (LaunchServices / AppKit)",
+      "sewing-pattern": "AppKit GUI; headless core only",
+      "smoo": "AppKit GUI; headless core only",
+      "theos-reader": "AppKit GUI; headless core only"
+    }
+  },
+  "macos-arm64": {
+    "excluded": {}
+  }
+}
