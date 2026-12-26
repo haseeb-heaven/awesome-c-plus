@@ -1,7 +1,7 @@
 # Build cwget on Windows with the C+ Windows SDK.
 #
 # Status: cwget is written against POSIX (pthreads, pwrite, ftruncate, isatty)
-# and libcurl.  C+ 0.3.3-alpha ships no Windows compiler binary, so this script
+# and libcurl.  C+ 0.4.0-alpha ships no Windows compiler binary, so this script
 # is a documented best-effort build: it compiles when a c+ executable and a
 # libcurl import library (vcpkg or the curl-for-win package) are available,
 # and otherwise exits with a clear message instead of producing a broken

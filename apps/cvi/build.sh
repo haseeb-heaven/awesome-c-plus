@@ -7,12 +7,12 @@ PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 CPLUS="${CPLUS:-}"
 if [ -z "$CPLUS" ]; then
-  if [ -x "$HOME/.capy/work/cplus-sdk/bin/c+" ]; then
-    CPLUS="$HOME/.capy/work/cplus-sdk/bin/c+"
+  if [ -x "$HOME/.capy/work/cplus-sdk-0.4.0/bin/c+" ]; then
+    CPLUS="$HOME/.capy/work/cplus-sdk-0.4.0/bin/c+"
   elif command -v c+ >/dev/null 2>&1; then
     CPLUS="c+"
   else
-    echo "error: C+ compiler not found. Install c+ 0.3.3-alpha or set CPLUS=/path/to/c+" >&2
+    echo "error: C+ compiler not found. Install c+ 0.4.0-alpha or set CPLUS=/path/to/c+" >&2
     exit 1
   fi
 fi
@@ -38,9 +38,9 @@ mkdir -p "$PROJECT_DIR/bin"
 if [ "$MODE" = "--release" ]; then
   # Release builds disable the default UBSan instrumentation so the binary is
   # self-contained; runtime safety checks (bounds, null, ownership) stay on.
-  "$CPLUS" build "$PROJECT_DIR/src/main.cp" --release --sanitize=none -o "$PROJECT_DIR/bin/cvi"
+  "$CPLUS" "$PROJECT_DIR/src/main.cp" --release --sanitize=none -o "$PROJECT_DIR/bin/cvi"
 else
-  "$CPLUS" build "$PROJECT_DIR/src/main.cp" --debug -o "$PROJECT_DIR/bin/cvi"
+  "$CPLUS" "$PROJECT_DIR/src/main.cp" --debug -o "$PROJECT_DIR/bin/cvi"
 fi
 
 if [ "$MODE" = "--release" ]; then

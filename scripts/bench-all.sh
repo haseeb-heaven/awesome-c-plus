@@ -29,12 +29,19 @@ done
 # Make sure the toolchain is reachable: explicit $CPLUS, then the bootstrap
 # install location, then `c+` on PATH (each candidate must actually run).
 if [ -z "${CPLUS:-}" ]; then
-  sdk="${CPLUS_SDK_DIR:-$HOME/.capy/work/cplus-sdk}/bin/c+"
-  if [ -x "$sdk" ] && "$sdk" --version >/dev/null 2>&1; then
-    CPLUS="$sdk"
-  else
+  pin="$(sed -n 's/^CPLUS_VERSION="${CPLUS_VERSION:-\([^"}]*\)}"/\1/p' "$ROOT/scripts/bootstrap-toolchain.sh" | head -1)"
+  want="${pin#v}"
+  for sdk_dir in "${CPLUS_SDK_DIR:-}" "$HOME/.capy/work/cplus-sdk-0.4.0" "$HOME/.capy/work/cplus-sdk"; do
+    [ -n "$sdk_dir" ] || continue
+    sdk="$sdk_dir/bin/c+"
+    if [ -x "$sdk" ] && "$sdk" --version 2>/dev/null | head -n 1 | grep -qF "${want:-C+}"; then
+      CPLUS="$sdk"
+      break
+    fi
+  done
+  if [ -z "${CPLUS:-}" ]; then
     onpath="$(command -v c+ 2>/dev/null || true)"
-    if [ -n "$onpath" ] && "$onpath" --version >/dev/null 2>&1; then
+    if [ -n "$onpath" ] && "$onpath" --version 2>/dev/null | head -n 1 | grep -qF "${want:-C+}"; then
       CPLUS="$onpath"
     fi
   fi

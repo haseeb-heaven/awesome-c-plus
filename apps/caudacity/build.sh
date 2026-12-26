@@ -24,12 +24,12 @@ done
 
 CPLUS="${CPLUS:-}"
 if [[ -z "$CPLUS" ]]; then
-  if [[ -x "$HOME/.capy/work/cplus-sdk/bin/c+" ]]; then
-    CPLUS="$HOME/.capy/work/cplus-sdk/bin/c+"
+  if [[ -x "$HOME/.capy/work/cplus-sdk-0.4.0/bin/c+" ]]; then
+    CPLUS="$HOME/.capy/work/cplus-sdk-0.4.0/bin/c+"
   elif command -v c+ >/dev/null 2>&1; then
     CPLUS="c+"
   else
-    echo "error: C+ compiler not found. Install c+ 0.3.3-alpha or set CPLUS=/path/to/c+" >&2
+    echo "error: C+ compiler not found. Install c+ 0.4.0-alpha or set CPLUS=/path/to/c+" >&2
     exit 1
   fi
 fi
@@ -91,7 +91,7 @@ else
   BUILD_FLAGS="--debug"
 fi
 # shellcheck disable=SC2086
-"$CPLUS" build "$DIR/src/main.cp" $BUILD_FLAGS --sanitize=none --no-werror \
+"$CPLUS" "$DIR/src/main.cp" $BUILD_FLAGS --sanitize=none --no-werror \
   -I"$DIR/src" -I"$SDK" -I"$SDK/third_party/miniaudio" $SDL_CFLAGS \
   -o "$DIR/bin/caudacity" -- "$DIR/bin/miniaudio_impl.o" $SDL_LIBS $MINI_LIBS -lm
 

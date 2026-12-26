@@ -4,7 +4,7 @@
 #
 # Why: cnginx is a POSIX server. It depends on POSIX sockets, poll(2),
 # pthreads, glob(3), POSIX regex (regcomp/regexec) and the OpenSSL C ABI, none
-# of which are provided by the Windows C runtime or by the C+ 0.3.3-alpha
+# of which are provided by the Windows C runtime or by the C+ 0.4.0-alpha
 # toolchain on Windows. Porting would need a WinSock/IOCP backend and a
 # different worker model, which is out of scope for this port.
 #

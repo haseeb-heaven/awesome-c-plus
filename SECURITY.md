@@ -1,7 +1,7 @@
 # Security policy
 
 This repository contains the **C+ Apps & Games Showcase** — sample applications
-and games written in C+ (v0.3.3-alpha), their tests, benchmarks and prebuilt
+and games written in C+ (v0.4.0-alpha), their tests, benchmarks and prebuilt
 binaries. It is a showcase, not a production service, and the C+ toolchain
 itself is an experimental alpha.
 

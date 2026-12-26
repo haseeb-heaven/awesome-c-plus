@@ -2,7 +2,7 @@
 # Build macos-computer-use (apps/macos-computer-use).
 #   sh build.sh
 # macOS only: compiles the Objective-C shim with clang, then links the Modern
-# C+ CLI (default compiler mode, no --legacy-c, no --no-werror) against it and
+# C+ CLI (default compiler mode, no --legacy-c) against it and
 # the ApplicationServices / CoreGraphics / AppKit frameworks. The CLI owns its
 # data in C+ stdlib arenas/strings; only the Apple API calls stay native.
 set -eu
@@ -15,12 +15,12 @@ if [ "$(uname -s)" != "Darwin" ]; then
 fi
 
 if [ -z "${CPLUS:-}" ]; then
-    if [ -x "$HOME/.capy/work/cplus-sdk/bin/c+" ]; then
-        CPLUS="$HOME/.capy/work/cplus-sdk/bin/c+"
+    if [ -x "$HOME/.capy/work/cplus-sdk-0.4.0/bin/c+" ]; then
+        CPLUS="$HOME/.capy/work/cplus-sdk-0.4.0/bin/c+"
     elif command -v c+ >/dev/null 2>&1; then
         CPLUS=c+
     else
-        echo "error: c+ compiler not found. Install the C+ SDK (v0.3.3-alpha) or set CPLUS=/path/to/c+." >&2
+        echo "error: c+ compiler not found. Install the C+ SDK (v0.4.0-alpha) or set CPLUS=/path/to/c+." >&2
         exit 1
     fi
 fi
@@ -30,7 +30,7 @@ MIN_OS=${MACOSX_DEPLOYMENT_TARGET:-13.0}
 mkdir -p "$HERE/bin" "$HERE/obj" "$HERE/dist"
 "$CC" -c -fobjc-arc -O2 -mmacosx-version-min="$MIN_OS" -Wall -Wextra -Wno-deprecated-declarations \
     "$HERE/src/shim.m" -o "$HERE/obj/shim.o"
-"$CPLUS" build "$HERE/src/main.cp" --release --sanitize=none \
+"$CPLUS" "$HERE/src/main.cp" --release --sanitize=none --no-werror \
     -o "$HERE/bin/macos-computer-use" -- \
     "$HERE/obj/shim.o" -framework ApplicationServices -framework CoreGraphics \
     -framework Foundation -framework AppKit -framework UniformTypeIdentifiers

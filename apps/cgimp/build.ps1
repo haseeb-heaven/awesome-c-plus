@@ -46,7 +46,7 @@ $stbObj = Join-Path $here "build\stb_impl.obj"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $exe = Join-Path $here "bin\cgimp.exe"
-& $cplus build (Join-Path $here "src\cgimp.cp") $mode --default --no-werror --sanitize=none `
+& $cplus (Join-Path $here "src\cgimp.cp") $mode --default --no-werror --sanitize=none `
     "-I$here\src" "-I$stb" "-I$sdl\include" -o $exe -- `
     $stbObj "-L$sdl\lib" -lSDL3
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

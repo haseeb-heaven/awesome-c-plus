@@ -30,7 +30,7 @@ def find_cplus():
     env = os.environ.get("CPLUS")
     if env and os.path.isfile(env):
         return env
-    sdk = Path.home() / ".capy" / "work" / "cplus-sdk" / "bin" / "c+"
+    sdk = Path.home() / ".capy" / "work" / "cplus-sdk-0.4.0" / "bin" / "c+"
     if sdk.is_file():
         return str(sdk)
     return shutil.which("c+")

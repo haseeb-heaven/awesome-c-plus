@@ -43,7 +43,7 @@ def binary():
     if "path" in _memo:
         return _memo["path"]
     env = dict(os.environ)
-    env["PATH"] = os.path.expanduser("~/.capy/work/cplus-sdk/bin") + os.pathsep + env.get("PATH", "")
+    env["PATH"] = os.path.expanduser("~/.capy/work/cplus-sdk-0.4.0/bin") + os.pathsep + env.get("PATH", "")
     newest = max(
         [p.stat().st_mtime for p in (PROJECT / "src").glob("*")]
         + [(PROJECT / "build.sh").stat().st_mtime]
@@ -733,11 +733,11 @@ def _build_embed(tmp_path, source):
     newest = max(p.stat().st_mtime for p in (PROJECT / "src").glob("*"))
     if not LIB.exists() or LIB.stat().st_mtime < newest:
         env = dict(os.environ)
-        env["PATH"] = os.path.expanduser("~/.capy/work/cplus-sdk/bin") + os.pathsep + env.get("PATH", "")
+        env["PATH"] = os.path.expanduser("~/.capy/work/cplus-sdk-0.4.0/bin") + os.pathsep + env.get("PATH", "")
         subprocess.run(["bash", str(PROJECT / "build.sh")], check=True, env=env, cwd=PROJECT)
     assert LIB.exists(), "dist/libcduck.a was not built"
     exe = tmp_path / source.replace(".c", "")
-    sdk = Path(os.path.expanduser("~/.capy/work/cplus-sdk/lib"))
+    sdk = Path(os.path.expanduser("~/.capy/work/cplus-sdk-0.4.0/lib"))
     cmd = ["cc", "-O2", "-I", str(PROJECT / "src"), str(EMBED / source), str(LIB)]
     if sdk.exists():
         cmd += ["-L", str(sdk), "-lcplus_runtime", "-lcplus_safecrt", "-lcplus_hardened"]

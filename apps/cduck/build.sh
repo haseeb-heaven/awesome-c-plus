@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
-# Build cduck (CLI + embeddable static library) with the C+ compiler (c+ v0.3.3-alpha).
+# Build cduck (CLI + embeddable static library) with the C+ compiler (c+ v0.4.0-alpha).
 set -euo pipefail
 cd "$(dirname "$0")"
 
 CPLUS="${CPLUS:-}"
 if [ -z "$CPLUS" ]; then
-  if [ -x "$HOME/.capy/work/cplus-sdk/bin/c+" ]; then
-    CPLUS="$HOME/.capy/work/cplus-sdk/bin/c+"
+  if [ -x "$HOME/.capy/work/cplus-sdk-0.4.0/bin/c+" ]; then
+    CPLUS="$HOME/.capy/work/cplus-sdk-0.4.0/bin/c+"
   elif command -v c+ >/dev/null 2>&1; then
     CPLUS="c+"
   else
-    echo "error: C+ compiler not found. Install c+ 0.3.3-alpha or set CPLUS=/path/to/c+" >&2
+    echo "error: C+ compiler not found. Install c+ 0.4.0-alpha or set CPLUS=/path/to/c+" >&2
     exit 1
   fi
 fi
@@ -24,10 +24,10 @@ esac
 
 mkdir -p bin dist
 
-"$CPLUS" build src/cduck.cp "$MODE" --default --no-werror --sanitize=none -I src -l m -o bin/cduck
+"$CPLUS" src/cduck.cp "$MODE" --default --no-werror --sanitize=none -I src -l m -o bin/cduck
 
 # embeddable static library (object + archive)
-if "$CPLUS" build src/cduck_embed.cp "$MODE" --default --no-werror --sanitize=none -I src -c -o bin/cduck_embed.o 2>build-embed.log; then
+if "$CPLUS" src/cduck_embed.cp "$MODE" --default --no-werror --sanitize=none -I src -c -o bin/cduck_embed.o 2>build-embed.log; then
   rm -f dist/libcduck.a
   ar rcs dist/libcduck.a bin/cduck_embed.o
   AR_OK=1

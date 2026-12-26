@@ -1,5 +1,5 @@
 # Build cplusdb with the C+ compiler on Windows (PowerShell 5+).
-# Requires the C+ SDK (c+ v0.3.3-alpha, Windows x86-64 build) on PATH or in
+# Requires the C+ SDK (c+ v0.4.0-alpha, Windows x86-64 build) on PATH or in
 # %USERPROFILE%\.capy\work\cplus-sdk\bin. The source is plain C over the
 # standard library, so it builds unchanged on the Windows host.
 $ErrorActionPreference = "Stop"

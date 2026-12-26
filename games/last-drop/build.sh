@@ -4,7 +4,7 @@
 #   Audio: C+ stdlib/audio.hp over miniaudio (third_party/miniaudio).
 set -euo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-CPLUS="${CPLUS_BIN:-$HOME/.capy/work/cplus-sdk/bin/c+}"
+CPLUS="${CPLUS_BIN:-$HOME/.capy/work/cplus-sdk-0.4.0/bin/c+}"
 if [ ! -x "$CPLUS" ]; then CPLUS="$(command -v c+ || true)"; fi
 if [ -z "$CPLUS" ]; then echo "error: C+ compiler not found (set CPLUS_BIN)" >&2; exit 1; fi
 mkdir -p "$DIR/bin" "$DIR/build"
@@ -32,5 +32,5 @@ case "$(uname -s)" in
   Linux) EXTRA_LIBS="-lpthread -ldl -lm" ;;
 esac
 # shellcheck disable=SC2086
-"$CPLUS" build "$DIR/src/main.cp" --release --sanitize=none --no-werror $SDL_CFLAGS -I"$MINIAUDIO" -o "$DIR/bin/last-drop" -- "$DIR/build/miniaudio.o" $SDL_LIBS $EXTRA_LIBS -lm
+"$CPLUS" "$DIR/src/main.cp" --release --sanitize=none --no-werror $SDL_CFLAGS -I"$MINIAUDIO" -o "$DIR/bin/last-drop" -- "$DIR/build/miniaudio.o" $SDL_LIBS $EXTRA_LIBS -lm
 echo "built $DIR/bin/last-drop"

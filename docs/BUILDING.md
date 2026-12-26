@@ -1,7 +1,7 @@
 # Building the showcase
 
 Everything here is built with the **C+** compiler (`c+`, release
-v0.3.3-alpha). C+ is a C-compatible language with compiler- and runtime-assisted
+v0.4.0-alpha). C+ is a C-compatible language with compiler- and runtime-assisted
 safety checks for supported patterns — an experimental alpha that is **not
 memory-safe in every situation** (see the compiler's
 [LIMITATIONS.md](https://github.com/haseeb-heaven/c-plus/blob/main/docs/LIMITATIONS.md)
@@ -14,50 +14,52 @@ and standard headers, and may use C+ safety features where they help.
 
 ```sh
 scripts/bootstrap-toolchain.sh
-export PATH="$HOME/.capy/work/cplus-sdk/bin:$PATH"
+export PATH="$HOME/.capy/work/cplus-sdk-0.4.0/bin:$PATH"
 ```
 
 The script detects the host OS and CPU architecture, downloads the matching
-`cplus-v0.3.3-alpha-<platform>-<arch>.tar.gz` asset from
+`cplus-v0.4.0-alpha-<platform>-<arch>.tar.gz` asset from
 [haseeb-heaven/c-plus](https://github.com/haseeb-heaven/c-plus/releases),
-extracts it into `~/.capy/work/cplus-sdk` (override with `CPLUS_SDK_DIR`),
+extracts it into `~/.capy/work/cplus-sdk-0.4.0` (override with `CPLUS_SDK_DIR`),
 and prints the `PATH` line. It is idempotent — re-running it when the version
 is already installed does nothing.
 
 | Host | Release asset |
 | --- | --- |
-| macOS arm64 | `cplus-v0.3.3-alpha-macos-arm64.tar.gz` |
-| Linux x86_64 | `cplus-v0.3.3-alpha-linux-x86_64.tar.gz` |
-| Linux arm64 | `cplus-v0.3.3-alpha-linux-arm64.tar.gz` |
-| macOS x86_64 | not published for v0.3.3-alpha — build from source (see below) |
+| macOS arm64 | `cplus-v0.4.0-alpha-macos-arm64.tar.gz` |
+| macOS x86_64 | `cplus-v0.4.0-alpha-macos-x86_64.tar.gz` |
+| Linux x86_64 | `cplus-v0.4.0-alpha-linux-x86_64.tar.gz` |
+| Linux arm64 | `cplus-v0.4.0-alpha-linux-arm64.tar.gz` |
+| Windows x86_64 / arm64 | `cplus-v0.4.0-alpha-windows-{x86_64,arm64}.zip` (published, untested here) |
+
 
 Manual install (same thing the script does):
 
 ```sh
-gh release download v0.3.3-alpha -R haseeb-heaven/c-plus \
-  -p 'cplus-v0.3.3-alpha-macos-arm64.tar.gz' -O /tmp/cplus.tar.gz
-mkdir -p ~/.capy/work/cplus-sdk
-tar xzf /tmp/cplus.tar.gz -C ~/.capy/work/cplus-sdk
-export PATH="$HOME/.capy/work/cplus-sdk/bin:$PATH"
-c+ --version   # C+ 0.3.3-alpha
+gh release download v0.4.0-alpha -R haseeb-heaven/c-plus \
+  -p 'cplus-v0.4.0-alpha-macos-arm64.tar.gz' -O /tmp/cplus.tar.gz
+mkdir -p ~/.capy/work/cplus-sdk-0.4.0
+tar xzf /tmp/cplus.tar.gz -C ~/.capy/work/cplus-sdk-0.4.0
+export PATH="$HOME/.capy/work/cplus-sdk-0.4.0/bin:$PATH"
+c+ --version   # C+ 0.4.0-alpha
 ```
 
-No release asset for your host (macOS Intel, Windows)? Build the compiler from
-source: <https://github.com/haseeb-heaven/c-plus> (the driver uses the host
+The driver is the 0.4.0 gcc-convention CLI: `c+ src/main.cp --release -o bin/app`.
+The old `c+ build ...` subcommand form was removed in 0.4.0 — see
+[MIGRATION_0.4.0.md](MIGRATION_0.4.0.md).
+
+No release asset for your host? Build the compiler from source:
+<https://github.com/haseeb-heaven/c-plus> (the driver uses the host
 Clang/LLVM), then point `CPLUS=/path/to/c+` at it.
 
 ### Windows
 
-The v0.3.3-alpha release publishes a macOS arm64 tarball, Linux tarballs and
-Linux packages, but no native Windows compiler binary yet. Options:
-
-- use WSL2 with the Linux toolchain and the Linux binaries (quickest), or
-- build the C+ compiler from source on Windows: the C+ repository's own
-  `.github/workflows/release.yml` builds `windows-x86_64` on `windows-2022`
-  with MSVC, CMake + Ninja and the official
-  `clang+llvm-20.1.8-x86_64-pc-windows-msvc` archive
-  (`cmake -G Ninja -DCPLUS_LLVM_PREFIX=...`, then `cmake --build`). That
-  produces `bin\c+.exe`; put it on `PATH` or set `$env:CPLUS` to its path.
+The v0.4.0-alpha release publishes `cplus-v0.4.0-alpha-windows-x86_64.zip` and
+`cplus-v0.4.0-alpha-windows-arm64.zip` (the 0.3.3-alpha release had no Windows
+compiler). The showcase's GitHub-hosted CI still runs only on macOS and Linux,
+so the Windows packages and the per-project `build.ps1` scripts are untested
+here. Extract the zip, add its `bin\` to `PATH` (or set `$env:CPLUS`), or use
+WSL2 with the Linux toolchain.
 
 Each project ships a `build.ps1` for the day `c+.exe` is available. As of the
 current tree: 39 are functional scripts that invoke the compiler (never executed
@@ -136,7 +138,7 @@ scripts/build-all.sh uq mu   # only named projects
 The script runs every `<group>/<project>/build.sh` under `apps/` and `games/`, continues past
 failures, writes per-project logs to `build/logs/<project>-build.log`, and
 prints an ok/failed summary table. It exits non-zero if any project failed.
-It finds `c+` on `PATH`, via `$CPLUS`, or at `~/.capy/work/cplus-sdk/bin/c+`.
+It finds `c+` on `PATH`, via `$CPLUS`, or at `~/.capy/work/cplus-sdk-0.4.0/bin/c+`.
 
 ## 4. Run the tests
 
@@ -227,7 +229,7 @@ On macOS also clear the quarantine flag if Gatekeeper blocks it:
   this Mac. The games build a no-op window stub (`src/mac_window_stub.c`) and
   are driven headlessly with `--selftest`, `--bench`, or CLI flags.
 - **Windows**: no `-windows-x86_64.exe` assets are published. See
-  [Windows](#windows) above — the C+ v0.3.3-alpha release has no Windows
+  [Windows](#windows) above — the C+ v0.4.0-alpha release has no Windows
   compiler binary, so the toolchain would first have to be built from source
   with MSVC/CMake (which the C+ repository's own CI does for
   `windows-x86_64`); several projects' GUIs are also AppKit-only, and some
@@ -298,12 +300,12 @@ README table between `<!-- release-table:start -->` and
 
 ## Troubleshooting
 
-- **`c+: command not found`** — add `~/.capy/work/cplus-sdk/bin` to `PATH`, or
+- **`c+: command not found`** — add `~/.capy/work/cplus-sdk-0.4.0/bin` to `PATH`, or
   export `CPLUS=/full/path/to/c+`.
 - **`xcrun: error: invalid active developer path`** (macOS) — install the
   Command Line Tools: `xcode-select --install`.
 - **Downloaded binary blocked by Gatekeeper** — remove the quarantine flag:
-  `xattr -d com.apple.quarantine ~/.capy/work/cplus-sdk/bin/c+`.
+  `xattr -d com.apple.quarantine ~/.capy/work/cplus-sdk-0.4.0/bin/c+`.
 - **`No module named pytest`** — `python3 -m pip install --user pytest`, or
   just let `scripts/test-all.sh` fall back to `unittest`.
 - **A build failed** — read `build/logs/<project>-build.log`; most failures

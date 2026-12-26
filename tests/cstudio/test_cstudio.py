@@ -23,7 +23,7 @@ PROJECT = ROOT / "apps" / "cstudio"
 BIN = PROJECT / "bin" / "cstudio"
 DIST = PROJECT / "dist" / "cstudio-macos-arm64"
 SAMPLE = PROJECT / "samples" / "hello-cplus"
-SDK_BIN = Path.home() / ".capy" / "work" / "cplus-sdk" / "bin"
+SDK_BIN = Path.home() / ".capy" / "work" / "cplus-sdk-0.4.0" / "bin"
 
 
 def env_with_toolchain():

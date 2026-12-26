@@ -43,7 +43,7 @@ def ensure_binary():
         return
     env = dict(os.environ)
     env.setdefault("PATH", "")
-    sdk = Path.home() / ".capy" / "work" / "cplus-sdk" / "bin"
+    sdk = Path.home() / ".capy" / "work" / "cplus-sdk-0.4.0" / "bin"
     if sdk.is_dir():
         env["PATH"] = f"{sdk}:{env['PATH']}"
     r = subprocess.run(["bash", str(PROJECT / "build.sh")], cwd=PROJECT, env=env,

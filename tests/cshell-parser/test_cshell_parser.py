@@ -27,7 +27,7 @@ def _cplus():
     env = os.environ.get("CPLUS")
     if env:
         return env
-    sdk = os.path.join(os.path.expanduser("~"), ".capy", "work", "cplus-sdk", "bin", "c+")
+    sdk = os.path.join(os.path.expanduser("~"), ".capy", "work", "cplus-sdk-0.4.0", "bin", "c+")
     if os.path.isfile(sdk) and os.access(sdk, os.X_OK):
         return sdk
     return shutil.which("c+")
@@ -539,7 +539,7 @@ class TestLibraryEmbed(ShellTestCase):
         cplus = _cplus()
         self.assertIsNotNone(cplus, "C+ compiler not found")
         os.makedirs(os.path.join(APP, "bin"), exist_ok=True)
-        subprocess.run([cplus, "build", os.path.join(APP, "examples", "embed.cp"),
+        subprocess.run([cplus, os.path.join(APP, "examples", "embed.cp"),
                         "--release", "--default", "--no-werror", "--sanitize=none",
                         "-I", os.path.join(APP, "src"), "-o", EMBED],
                        check=True, cwd=APP, capture_output=True, text=True)

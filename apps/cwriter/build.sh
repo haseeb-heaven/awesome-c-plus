@@ -66,7 +66,7 @@ for name in cwriter_core cwriter_io cwriter_layout cwriter_render cwriter_mem ma
   obj="$PROJECT_DIR/build/$name.o"
   OBJS="$OBJS $obj"
   if [ ! -f "$obj" ] || [ "$src" -nt "$obj" ] || [ "$PROJECT_DIR/src/cwriter.h" -nt "$obj" ] || [ "$CPLUS_REAL" -nt "$obj" ]; then
-    "$CPLUS" build "$src" "$MODE" --default --sanitize=none --no-werror \
+    "$CPLUS" "$src" "$MODE" --default --sanitize=none --no-werror \
       -I"$PROJECT_DIR/src" -I"$STB" $SDL_CFLAGS -c -o "$obj"
   fi
 done

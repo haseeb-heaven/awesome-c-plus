@@ -40,7 +40,7 @@ def ensure_built() -> None:
     if BIN.exists():
         return
     env = os.environ.copy()
-    sdk_bin = Path.home() / ".capy" / "work" / "cplus-sdk" / "bin"
+    sdk_bin = Path.home() / ".capy" / "work" / "cplus-sdk-0.4.0" / "bin"
     if sdk_bin.is_dir():
         env.setdefault("CPLUS", str(sdk_bin / "c+"))
         env["PATH"] = str(sdk_bin) + os.pathsep + env.get("PATH", "")

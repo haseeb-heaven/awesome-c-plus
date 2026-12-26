@@ -75,9 +75,9 @@ jobs:
         run: |
           set -eu
           scripts/bootstrap-toolchain.sh
-          echo "$HOME/.capy/work/cplus-sdk/bin" >> "$GITHUB_PATH"
-          echo "CPLUS=$HOME/.capy/work/cplus-sdk/bin/c+" >> "$GITHUB_ENV"
-          echo "CPLUS_BIN=$HOME/.capy/work/cplus-sdk/bin/c+" >> "$GITHUB_ENV"
+          echo "$HOME/.capy/work/cplus-sdk-0.4.0/bin" >> "$GITHUB_PATH"
+          echo "CPLUS=$HOME/.capy/work/cplus-sdk-0.4.0/bin/c+" >> "$GITHUB_ENV"
+          echo "CPLUS_BIN=$HOME/.capy/work/cplus-sdk-0.4.0/bin/c+" >> "$GITHUB_ENV"
 
       - name: Verify C+ compiler
         run: |
@@ -87,8 +87,8 @@ jobs:
       - name: Build every project (release) and stage Linux binaries
         run: |
           set -uo pipefail
-          export PATH="$HOME/.capy/work/cplus-sdk/bin:$PATH"
-          export CPLUS="$HOME/.capy/work/cplus-sdk/bin/c+"
+          export PATH="$HOME/.capy/work/cplus-sdk-0.4.0/bin:$PATH"
+          export CPLUS="$HOME/.capy/work/cplus-sdk-0.4.0/bin/c+"
           export CPLUS_BIN="$CPLUS"
           PLATFORM_TAG="linux-x86_64"
           mkdir -p build/logs build/release staging
@@ -189,15 +189,8 @@ jobs:
           echo "runner arch: $(uname -m)"
           [ "$(uname -m)" = "arm64" ] || { echo "error: expected an arm64 macOS runner" >&2; exit 1; }
 
-      # The C+ macOS release binary dynamically links Homebrew's LLVM, z3 and
-      # zstd; GitHub's macOS runners do not ship LLVM 23.x by default.
-      - name: Install C+ runtime dependencies (macOS)
-        run: |
-          set -eu
-          if [ ! -f /opt/homebrew/opt/llvm/lib/libLLVM.23.1.dylib ]; then
-            brew install llvm z3 zstd || brew install llvm@23 z3 zstd
-          fi
-          ls -l /opt/homebrew/opt/llvm/lib/libLLVM.23.1.dylib
+      # The 0.4.0 macOS SDK bundles libLLVM.dylib and libzstd.1.dylib next to
+      # bin/c+ (resolved through @executable_path/../lib).
 
       - name: Bootstrap C+ toolchain
         env:
@@ -205,9 +198,9 @@ jobs:
         run: |
           set -eu
           scripts/bootstrap-toolchain.sh
-          echo "$HOME/.capy/work/cplus-sdk/bin" >> "$GITHUB_PATH"
-          echo "CPLUS=$HOME/.capy/work/cplus-sdk/bin/c+" >> "$GITHUB_ENV"
-          echo "CPLUS_BIN=$HOME/.capy/work/cplus-sdk/bin/c+" >> "$GITHUB_ENV"
+          echo "$HOME/.capy/work/cplus-sdk-0.4.0/bin" >> "$GITHUB_PATH"
+          echo "CPLUS=$HOME/.capy/work/cplus-sdk-0.4.0/bin/c+" >> "$GITHUB_ENV"
+          echo "CPLUS_BIN=$HOME/.capy/work/cplus-sdk-0.4.0/bin/c+" >> "$GITHUB_ENV"
 
       - name: Verify C+ compiler
         run: |
@@ -217,8 +210,8 @@ jobs:
       - name: Build every project (release) and stage macOS binaries
         run: |
           set -uo pipefail
-          export PATH="$HOME/.capy/work/cplus-sdk/bin:$PATH"
-          export CPLUS="$HOME/.capy/work/cplus-sdk/bin/c+"
+          export PATH="$HOME/.capy/work/cplus-sdk-0.4.0/bin:$PATH"
+          export CPLUS="$HOME/.capy/work/cplus-sdk-0.4.0/bin/c+"
           export CPLUS_BIN="$CPLUS"
           PLATFORM_TAG="macos-arm64"
           mkdir -p build/logs build/release staging

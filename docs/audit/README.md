@@ -52,3 +52,13 @@ User-facing docs were rewritten to match reality; the audit files above remain a
 | A3-DOC-13 (CI semantics) | documented | `docs/BUILDING.md` CI section states blocking vs `continue-on-error` steps |
 | A3-PLAT-01..08 | documented | generated `docs/PLATFORM_SUPPORT_MATRIX.md` (75 projects, flags, deps, WASM) |
 | A3-SEC-01..08, A3-ECO-01..02 | open | security/supply-chain and ecosystem workstreams |
+
+## Decision D1 — migration to C+ 0.4.0-alpha (CSH-113)
+
+Haseeb approved migrating the showcase from 0.3.3-alpha to 0.4.0-alpha on
+2026-12-26. The shared pin, CI workflows, build/test scripts, docs and the
+first cut of per-project source fixes landed through the migration lead
+(CSH-113); the remaining per-app compiler errors are being fixed in the four
+batch threads (CSH-114 to CSH-117). The new failure matrix, error classes and
+remediation patterns live in [../MIGRATION_0.4.0.md](../MIGRATION_0.4.0.md).
+The audit files above stay as the Phase 1 0.3.3-alpha snapshot.

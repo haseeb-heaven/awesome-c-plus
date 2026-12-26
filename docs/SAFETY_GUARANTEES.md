@@ -8,7 +8,7 @@ passes; the full audit with reproduction commands is in
 
 ## C+ is not a memory-safe language in general
 
-The compiler is pinned to **C+ v0.3.3-alpha**, an experimental alpha. Its own
+The compiler is pinned to **C+ v0.4.0-alpha**, an experimental alpha. Its own
 [LIMITATIONS.md](https://github.com/haseeb-heaven/c-plus/blob/main/docs/LIMITATIONS.md)
 states:
 
@@ -23,7 +23,7 @@ static analyser on top of C, and still compiles through Clang/LLVM to native
 code. It is not a borrow-checked language: there are no lifetimes, no
 generation tags on raw pointers, and C interop is trusted by default.
 
-## What the compiler does check (0.3.3-alpha, DEFAULT mode)
+## What the compiler does check (0.4.0-alpha, DEFAULT mode)
 
 - **Nullability** — assigning or returning an exact null constant
   (`NULL`, `0`, `(T*)0`, `0U`) for a non-nullable pointer is rejected at compile
@@ -93,7 +93,7 @@ Consequences you should rely on rather than assume away:
 - **Language composition:** most projects are pure `.cp`/`.hp`; the six `.m`
   shims listed above are Objective-C, not C+. Project READMEs describe those
   macOS-specific bridges where relevant.
-- **Compiler version:** everything is built with C+ v0.3.3-alpha. The
+- **Compiler version:** everything is built with C+ v0.4.0-alpha. The
   compiler's own repository has since published v0.4.0-alpha with additional
   safety fixes; this showcase has not been migrated to it yet.
 

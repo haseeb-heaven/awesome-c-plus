@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build ccurl (HTTP/1.1 client library + CLI) with the C+ compiler.
 #
-# Requires: C+ 0.3.3-alpha (or newer) on PATH / in $CPLUS, OpenSSL headers +
+# Requires: C+ 0.4.0-alpha (or newer) on PATH / in $CPLUS, OpenSSL headers +
 # libraries, zlib headers + library. On macOS with Homebrew:
 #   brew install openssl@3 (or openssl) zlib
 set -euo pipefail
@@ -9,12 +9,12 @@ set -euo pipefail
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CPLUS="${CPLUS:-}"
 if [ -z "$CPLUS" ]; then
-  if [ -x "$HOME/.capy/work/cplus-sdk/bin/c+" ]; then
-    CPLUS="$HOME/.capy/work/cplus-sdk/bin/c+"
+  if [ -x "$HOME/.capy/work/cplus-sdk-0.4.0/bin/c+" ]; then
+    CPLUS="$HOME/.capy/work/cplus-sdk-0.4.0/bin/c+"
   elif command -v c+ >/dev/null 2>&1; then
     CPLUS="c+"
   else
-    echo "error: C+ compiler not found. Install c+ 0.3.3-alpha or set CPLUS=/path/to/c+" >&2
+    echo "error: C+ compiler not found. Install c+ 0.4.0-alpha or set CPLUS=/path/to/c+" >&2
     exit 1
   fi
 fi
@@ -51,12 +51,12 @@ SRC="$PROJECT_DIR/src"
 mkdir -p "$PROJECT_DIR/bin"
 
 # shellcheck disable=SC2086
-"$CPLUS" build "$SRC/ccurl.cp" "$SRC/ccurl_lib.cp" $MODE --no-werror --sanitize=none \
+"$CPLUS" "$SRC/ccurl.cp" "$SRC/ccurl_lib.cp" $MODE --no-werror --sanitize=none \
   -I "$SRC" $SSL_CFLAGS $SSL_LIBS -lz -o "$PROJECT_DIR/bin/ccurl"
 echo "built bin/ccurl"
 
 # shellcheck disable=SC2086
-"$CPLUS" build "$SRC/libclient.cp" "$SRC/ccurl_lib.cp" $MODE --no-werror --sanitize=none \
+"$CPLUS" "$SRC/libclient.cp" "$SRC/ccurl_lib.cp" $MODE --no-werror --sanitize=none \
   -I "$SRC" $SSL_CFLAGS $SSL_LIBS -lz -o "$PROJECT_DIR/bin/ccurl-libclient"
 echo "built bin/ccurl-libclient"
 

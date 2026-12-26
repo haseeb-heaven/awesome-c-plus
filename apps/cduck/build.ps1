@@ -1,6 +1,6 @@
 # Build cduck with the C+ compiler on Windows (PowerShell 5+).
 #
-# Requires the C+ SDK (c+ 0.3.3-alpha, Windows x86-64 or arm64 build) on PATH
+# Requires the C+ SDK (c+ 0.4.0-alpha, Windows x86-64 or arm64 build) on PATH
 # or in %USERPROFILE%\.capy\work\cplus-sdk\bin. The engine is plain C over the
 # C standard library and libm; this script mirrors build.sh (CLI + library).
 # STATUS: not validated on Windows from the macOS development host. The build

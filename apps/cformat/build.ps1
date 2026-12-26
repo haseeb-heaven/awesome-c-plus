@@ -30,14 +30,14 @@ if (-not $Cplus) {
     }
 }
 if (-not $Cplus) {
-    Write-Error "C+ compiler not found. Install c+ 0.3.3-alpha or set `$env:CPLUS."
+    Write-Error "C+ compiler not found. Install c+ 0.4.0-alpha or set `$env:CPLUS."
     exit 1
 }
 
 $Mode = if ($Release) { "--release" } else { "--debug" }
 New-Item -ItemType Directory -Force -Path bin | Out-Null
 
-& $Cplus build src/cformat.cp $Mode --default --no-werror --sanitize=none -I src -o bin/cformat.exe
+& $Cplus src/cformat.cp $Mode --default --no-werror --sanitize=none -I src -o bin/cformat.exe
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 if ($Release) {

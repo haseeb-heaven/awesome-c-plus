@@ -1,0 +1,75 @@
+{
+  "machine": "arm64",
+  "system": "Darwin",
+  "frames": 300,
+  "cars": 20,
+  "resolution": "960x540 (3D view rendered at 768x432 and upscaled; HUD at 960x540)",
+  "fps_min": 109.1,
+  "fps_max": 198.3,
+  "fps_mean": 148.0,
+  "ms_per_frame_mean": 7.08,
+  "binary_bytes": 469328,
+  "peak_rss_mb": 16.0,
+  "circuits": [
+    {
+      "mode": "bench",
+      "frames": 300,
+      "circuit": "BASTION",
+      "cars": 20,
+      "seconds": 2.7494,
+      "ms_per_frame": 9.165,
+      "render_ms": 9.148,
+      "physics_ms": 0.017,
+      "fps": 109.1,
+      "hash": "c9def30f"
+    },
+    {
+      "mode": "bench",
+      "frames": 300,
+      "circuit": "LIONHEART",
+      "cars": 20,
+      "seconds": 2.2154,
+      "ms_per_frame": 7.385,
+      "render_ms": 7.369,
+      "physics_ms": 0.016,
+      "fps": 135.4,
+      "hash": "a9bad12f"
+    },
+    {
+      "mode": "bench",
+      "frames": 300,
+      "circuit": "OBSIDIAN BAY",
+      "cars": 20,
+      "seconds": 2.3983,
+      "ms_per_frame": 7.994,
+      "render_ms": 7.977,
+      "physics_ms": 0.017,
+      "fps": 125.1,
+      "hash": "c20356ed"
+    },
+    {
+      "mode": "bench",
+      "frames": 300,
+      "circuit": "OLDWOOD",
+      "cars": 20,
+      "seconds": 1.7439,
+      "ms_per_frame": 5.813,
+      "render_ms": 5.798,
+      "physics_ms": 0.015,
+      "fps": 172.0,
+      "hash": "dea8c45f"
+    },
+    {
+      "mode": "bench",
+      "frames": 300,
+      "circuit": "DOMINION",
+      "cars": 20,
+      "seconds": 1.5128,
+      "ms_per_frame": 5.043,
+      "render_ms": 5.028,
+      "physics_ms": 0.015,
+      "fps": 198.3,
+      "hash": "bdec2092"
+    }
+  ]
+}

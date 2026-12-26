@@ -5,7 +5,7 @@ Digest-checked against the Blood original on the same generated corpus (`benchma
 | Binary | Bytes |
 | --- | ---: |
 | Blood blood-tools 0.2.1 (`blood-tools`) | 369,648 |
-| C+ `ctools` | 281,912 (0.76x) |
+| C+ `ctools` | 283,080 (0.77x) |
 
 Workload: `blood-tools shim --all --dir <scratch>`
 
@@ -13,8 +13,8 @@ Output SHA-256 (identical for Blood, C+ and `expected.json`): `3196f2b090498c279
 
 | Metric | Blood | C+ | C+ / Blood |
 | --- | ---: | ---: | ---: |
-| Median wall time | 41.51 ms | 5.13 ms | 0.12x faster |
+| Median wall time | 39.02 ms | 3.87 ms | 0.10x faster |
 | Peak RSS | 2,256 KiB | 1,952 KiB | 0.87x |
-| Binary size | 369,648 bytes | 281,912 bytes | 0.76x |
+| Binary size | 369,648 bytes | 283,080 bytes | 0.77x |
 
 Medians over 11 end-to-end process runs on this Apple Silicon MacBook Pro (macOS arm64); wall time is measured around the process, peak RSS is `ru_maxrss` from `/usr/bin/time -l`. Corpus and methodology: [benchmarks/cli-ports/README.md](../../benchmarks/cli-ports/README.md).

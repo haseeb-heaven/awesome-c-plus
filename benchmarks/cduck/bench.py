@@ -59,7 +59,7 @@ QUERIES = [
 
 def ensure_binary():
     env = dict(os.environ)
-    env["PATH"] = os.path.expanduser("~/.capy/work/cplus-sdk/bin") + os.pathsep + env.get("PATH", "")
+    env["PATH"] = os.path.expanduser("~/.capy/work/cplus-sdk-0.4.0/bin") + os.pathsep + env.get("PATH", "")
     newest = max([p.stat().st_mtime for p in (PROJECT / "src").glob("*")] + [(PROJECT / "build.sh").stat().st_mtime])
     if not BIN.exists() or BIN.stat().st_mtime < newest:
         subprocess.run(["bash", str(PROJECT / "build.sh")], check=True, env=env, cwd=PROJECT,

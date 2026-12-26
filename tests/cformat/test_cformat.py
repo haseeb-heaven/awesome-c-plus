@@ -49,7 +49,7 @@ def write(tmp_path, name, text, binary=False):
 
 
 def cplus_compiler():
-    cand = [os.environ.get("CPLUS"), os.path.expanduser("~/.capy/work/cplus-sdk/bin/c+"),
+    cand = [os.environ.get("CPLUS"), os.path.expanduser("~/.capy/work/cplus-sdk-0.4.0/bin/c+"),
             shutil.which("c+")]
     for c in cand:
         if c and os.path.isfile(c) and os.access(c, os.X_OK):
@@ -184,7 +184,7 @@ def test_repo_sources_survive_format_and_compile():
     main_path = os.path.join(work, os.path.basename(src))
     open(main_path, "wb").write(formatted.stdout)
     out_bin = os.path.join(work, "cgrep-formatted")
-    r = subprocess.run([cplus, "build", main_path, "--release", "--default",
+    r = subprocess.run([cplus, main_path, "--release", "--default",
                         "--no-werror", "--sanitize=none", "-I", work, "-o", out_bin],
                        capture_output=True)
     assert r.returncode == 0, (r.stdout + r.stderr).decode()[-2000:]
@@ -508,7 +508,7 @@ def test_formatted_program_compiles_and_runs(tmp_path):
     bins = []
     for name, path in [("orig", src_path), ("fmt", formatted_path)]:
         out_bin = os.path.join(str(tmp_path), "prog_" + name)
-        r = subprocess.run([cplus, "build", path, "--release", "--default",
+        r = subprocess.run([cplus, path, "--release", "--default",
                             "--no-werror", "--sanitize=none", "-o", out_bin],
                            capture_output=True)
         assert r.returncode == 0, (r.stdout + r.stderr).decode()[-2000:]

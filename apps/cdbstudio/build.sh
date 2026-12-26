@@ -34,7 +34,7 @@ fi
 SDL_LDFLAGS="-L$SDL_LIB_DIR -Wl,-rpath,$SDL_LIB_DIR -lSDL3"
 
 mkdir -p "$HERE/bin"
-"$CPLUS" build "$HERE/src/cdbstudio.cp" "$MODE" --sanitize=none \
+"$CPLUS" "$HERE/src/cdbstudio.cp" "$MODE" --sanitize=none \
   -I"$SDK" -I"$HERE/src" $SDL_INC -o "$HERE/bin/cdbstudio" -- \
   $SDL_LDFLAGS -lsqlite3 -Wno-unused-command-line-argument
 

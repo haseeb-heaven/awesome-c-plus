@@ -45,7 +45,7 @@ def resolve_cplus():
     env = os.environ.get("CPLUS")
     if env:
         return env
-    sdk = Path.home() / ".capy" / "work" / "cplus-sdk" / "bin" / "c+"
+    sdk = Path.home() / ".capy" / "work" / "cplus-sdk-0.4.0" / "bin" / "c+"
     if sdk.exists():
         return str(sdk)
     found = shutil.which("c+")

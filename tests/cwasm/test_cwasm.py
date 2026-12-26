@@ -271,7 +271,7 @@ def build_binary():
     if BIN.exists():
         return
     env = os.environ.copy()
-    env.setdefault("CPLUS", str(Path.home() / ".capy/work/cplus-sdk/bin/c+"))
+    env.setdefault("CPLUS", str(Path.home() / ".capy/work/cplus-sdk-0.4.0/bin/c+"))
     subprocess.run(["bash", str(PROJECT / "build.sh")], cwd=str(PROJECT), check=True, env=env)
 
 
@@ -1257,7 +1257,7 @@ class TestInvalid(unittest.TestCase):
 
 class TestEmbedExample(unittest.TestCase):
     def test_embed_example_builds_and_runs(self):
-        cplus = os.environ.get("CPLUS") or str(Path.home() / ".capy/work/cplus-sdk/bin/c+")
+        cplus = os.environ.get("CPLUS") or str(Path.home() / ".capy/work/cplus-sdk-0.4.0/bin/c+")
         if not Path(cplus).exists():
             self.skipTest("C+ compiler not available")
         if not (CORPUS / "snake.wasm").exists():
@@ -1265,7 +1265,7 @@ class TestEmbedExample(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "cwasm-embed"
             r = subprocess.run(
-                [cplus, "build", str(PROJECT / "examples" / "embed.cp"), "--release", "--default", "--no-werror",
+                [cplus, str(PROJECT / "examples" / "embed.cp"), "--release", "--default", "--no-werror",
                  "--sanitize=none", "-I", str(PROJECT / "src"), "-o", str(out)],
                 capture_output=True, text=True, cwd=str(PROJECT),
             )

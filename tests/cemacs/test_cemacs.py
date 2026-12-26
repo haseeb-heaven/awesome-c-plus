@@ -65,8 +65,8 @@ def ensure_built():
     if BIN.exists():
         return
     env = dict(os.environ)
-    if "CPLUS" not in env and not shutil.which("c+") and (Path.home() / ".capy/work/cplus-sdk/bin/c+").exists():
-        env["CPLUS"] = str(Path.home() / ".capy/work/cplus-sdk/bin/c+")
+    if "CPLUS" not in env and not shutil.which("c+") and (Path.home() / ".capy/work/cplus-sdk-0.4.0/bin/c+").exists():
+        env["CPLUS"] = str(Path.home() / ".capy/work/cplus-sdk-0.4.0/bin/c+")
     subprocess.run(["bash", str(PROJ / "build.sh")], cwd=str(PROJ), env=env, check=True,
                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
 

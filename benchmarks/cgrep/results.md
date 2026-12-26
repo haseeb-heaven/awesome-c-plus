@@ -5,7 +5,7 @@ Digest-checked against the Blood original on the same generated corpus (`benchma
 | Binary | Bytes |
 | --- | ---: |
 | Blood bgrep 0.1.9 (`bgrep`) | 4,004,480 |
-| C+ `cgrep` | 137,960 (0.03x) |
+| C+ `cgrep` | 155,688 (0.04x) |
 
 Workload: `bgrep --no-heading -n -F needle_7f3a tree`
 
@@ -13,8 +13,8 @@ Output SHA-256 (identical for Blood, C+ and `expected.json`): `f50f56b55cc2d65b9
 
 | Metric | Blood | C+ | C+ / Blood |
 | --- | ---: | ---: | ---: |
-| Median wall time | 15.10 ms | 23.62 ms | 1.56x slower |
-| Peak RSS | 5,584 KiB | 4,576 KiB | 0.82x |
-| Binary size | 4,004,480 bytes | 137,960 bytes | 0.03x |
+| Median wall time | 14.59 ms | 16.89 ms | 1.16x slower |
+| Peak RSS | 5,568 KiB | 3,104 KiB | 0.56x |
+| Binary size | 4,004,480 bytes | 155,688 bytes | 0.04x |
 
 Medians over 11 end-to-end process runs on this Apple Silicon MacBook Pro (macOS arm64); wall time is measured around the process, peak RSS is `ru_maxrss` from `/usr/bin/time -l`. Corpus and methodology: [benchmarks/cli-ports/README.md](../../benchmarks/cli-ports/README.md).

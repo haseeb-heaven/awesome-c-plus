@@ -8,7 +8,7 @@ rows after touching a `build.sh`, `build.ps1`, `web/wasm/` or a `dist/` binary
 - **Projects:** 75 (68 under `apps/`, 7 under `games/`).
 - **macOS arm64:** 72/75 have a committed `dist/<project>-macos-arm64` release build.
 - **Linux:** only `cbrowser`, `cobs`, `macos-computer-use` are blocked by a Darwin gate in `build.sh`; every other script is source-portable or needs the documented dev libraries. No Linux binary is built or tested by this repository's default CI, so Linux support is *source-level*, not verified release output — except for the assets listed on the current GitHub release.
-- **Windows:** no Windows C+ compiler exists for v0.3.3-alpha, so no Windows binary is shipped. `build.ps1`: 39 functional (untested), 4 print a build recipe and exit 0 without building, 28 documented unsupported, 4 missing.
+- **Windows:** v0.4.0-alpha publishes Windows compiler assets (`cplus-v0.4.0-alpha-windows-*.zip`), but this repository's CI does not run on Windows yet, so no Windows binary is shipped. `build.ps1`: 39 functional (untested), 4 print a build recipe and exit 0 without building, 28 documented unsupported, 4 missing.
 - **WASM:** 12 browser builds — `cgimp`, `cpip`, `cplusdb`, `cpython`, `mu`, `tic-tac-toe`, `uq`, `last-drop`, `maze-3d`, `pacman`, `retro-maze-3d`, `snake` (see `web/build-wasm.sh`). These go through the lowering-only pipeline: C+ static analysis and `--strict` do not run on the WASM path.
 - **Runtime linkage:** 48/72 committed macOS binaries link only system libraries; 24 link Homebrew libraries (table below).
 
