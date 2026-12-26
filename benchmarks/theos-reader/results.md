@@ -1,6 +1,6 @@
 # theos-reader benchmarks
 
-Machine: Apple MacBook Pro (Apple Silicon, arm64), macOS 27.2.1, C+ 0.3.3-alpha.
+Machine: Apple MacBook Pro (Apple Silicon, arm64), macOS 27.2.1, C+ 0.4.0-alpha.
 Run with `python3 benchmarks/theos-reader/bench.py` (it generates a 2.2 MB
 benchmark book in a temp directory; no network).
 

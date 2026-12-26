@@ -757,7 +757,7 @@ static int ui_expand_row(const char *path) {
     int i = 0;
     while (i < A.nexpanded) {
         if (strcmp(A.expanded[i], path) == 0) {
-            for (int k = i + 1; k < A.nexpanded; k++) snprintf(A.expanded[k - 1], SMOO_PATH_MAX, "%s", A.expanded[k]);
+            for (int k = i; k + 1 < A.nexpanded; k++) snprintf(A.expanded[k], SMOO_PATH_MAX, "%s", A.expanded[k + 1]);
             A.nexpanded--;
             return 0;
         }
@@ -1748,11 +1748,11 @@ static void ui_command(int cmd) {
             {
                 uint32_t lo = ui_sel_lo(t);
                 uint32_t n = ui_sel_hi(t) - lo;
-                char *buf = (char *)malloc((size_t)n + 1);
-                if (buf == NULL) break;
-                smoo_copy_range(t->doc, lo, n, buf, n + 1);
-                SDL_SetClipboardText(buf);
-                free(buf);
+                char *copybuf = (char *)malloc((size_t)n + 1);
+                if (copybuf == NULL) break;
+                smoo_copy_range(t->doc, lo, n, copybuf, n + 1);
+                SDL_SetClipboardText(copybuf);
+                free(copybuf);
                 ui_toast("copied");
             }
             break;
@@ -1761,11 +1761,11 @@ static void ui_command(int cmd) {
             {
                 uint32_t lo = ui_sel_lo(t);
                 uint32_t n = ui_sel_hi(t) - lo;
-                char *buf = (char *)malloc((size_t)n + 1);
-                if (buf == NULL) break;
-                smoo_copy_range(t->doc, lo, n, buf, n + 1);
-                SDL_SetClipboardText(buf);
-                free(buf);
+                char *cutbuf = (char *)malloc((size_t)n + 1);
+                if (cutbuf == NULL) break;
+                smoo_copy_range(t->doc, lo, n, cutbuf, n + 1);
+                SDL_SetClipboardText(cutbuf);
+                free(cutbuf);
                 uint32_t line = smoo_line_of(t->doc, lo);
                 smoo_undo_begin(t->doc);
                 smoo_delete(t->doc, lo, n);
@@ -2189,7 +2189,7 @@ static void ui_handle_key(const SDL_KeyboardEvent *k) {
             if (A.pal_count > 0) ui_command(SMOO_PALETTE[A.pal_cmd[A.pal_sel]].cmd);
         } else if (key == SDLK_BACKSPACE) {
             size_t l = strlen(A.pal_q);
-            if (l > 0) A.pal_q[l - 1] = '\0';
+            if (l > 0) { l--; A.pal_q[l] = '\0'; }
             ui_palette_refresh();
         }
         return;
@@ -2229,7 +2229,7 @@ static void ui_handle_key(const SDL_KeyboardEvent *k) {
             ui_dialog_submit();
         } else if (key == SDLK_BACKSPACE) {
             size_t l = strlen(A.dlg_input);
-            if (l > 0) A.dlg_input[l - 1] = '\0';
+            if (l > 0) { l--; A.dlg_input[l] = '\0'; }
         }
         return;
     }

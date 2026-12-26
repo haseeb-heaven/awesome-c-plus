@@ -780,7 +780,7 @@ static int app_file_delete(App *a, const char *path) {
             a->active = i;
             if (lsp_is_ready(&a->lsp)) lsp_did_close(&a->lsp, &a->docs[i]);
             doc_free(&a->docs[i]);
-            for (int j = i + 1; j < a->ndocs; j++) a->docs[j - 1] = a->docs[j];
+            for (int j = i; j + 1 < a->ndocs; j++) a->docs[j] = a->docs[j + 1];
             a->ndocs--;
             memset(&a->docs[a->ndocs], 0, sizeof(Doc));
             doc_init(&a->docs[a->ndocs]);
@@ -804,7 +804,7 @@ static void app_toggle_breakpoint(App *a, int line) {
     if (line <= 0) line = doc_cur_line(d) + 1;
     for (int i = 0; i < d->nbp; i++) {
         if (d->bps[i] == line) {
-            for (int j = i + 1; j < d->nbp; j++) d->bps[j - 1] = d->bps[j];
+            for (int j = i; j + 1 < d->nbp; j++) d->bps[j] = d->bps[j + 1];
             d->nbp--;
             if (a->dap.state >= 2) dap_set_breakpoints(&a->dap, d);
             return;

@@ -876,11 +876,11 @@ static void ttt_draw_board(TicTacToeGame *g, Framebuffer *fb) {
     /* winning cells halo (under the marks) */
     int st = g->get_state();
     float wl = g->anim_win;
-    if ((st == TTT_X_WINS || st == TTT_O_WINS) && g->get_win_line() >= 0) {
+    int win_line = g->get_win_line();
+    if ((st == TTT_X_WINS || st == TTT_O_WINS) && win_line >= 0 && win_line < 8) {
         uint32_t hc = TTT_C_GOLD;
-        int line = g->get_win_line();
         for (int k = 0; k < 3; k++) {
-            int cell = TTT_LINES[line][k];
+            int cell = TTT_LINES[win_line][k];
             int cx = TTT_BOARD_X + (cell % 3) * TTT_CELL;
             int cy = TTT_BOARD_Y + (cell / 3) * TTT_CELL;
             ttt_fill_round(fb, (float)(cx + 10), (float)(cy + 10), (float)(TTT_CELL - 20), (float)(TTT_CELL - 20), 20.0f, hc, 0.10f * wl);
@@ -916,16 +916,16 @@ static void ttt_draw_board(TicTacToeGame *g, Framebuffer *fb) {
     for (int i = 0; i < 9; i++) {
         int mark = g->cell(i);
         if (mark == TTT_EMPTY) continue;
-        int cx, cy;
+        int cx = 0, cy = 0;
         ttt_cell_center(i, &cx, &cy);
         ttt_draw_mark(fb, mark, cx, cy, g->get_anim(i), 1.0f, 1.0f);
     }
 
     /* winning line */
-    if ((st == TTT_X_WINS || st == TTT_O_WINS) && g->get_win_line() >= 0 && wl > 0.0f) {
-        int line = g->get_win_line();
-        int c0 = TTT_LINES[line][0], c2 = TTT_LINES[line][2];
-        int x0, y0, x1, y1;
+    int line2 = g->get_win_line();
+    if ((st == TTT_X_WINS || st == TTT_O_WINS) && line2 >= 0 && line2 < 8 && wl > 0.0f) {
+        int c0 = TTT_LINES[line2][0], c2 = TTT_LINES[line2][2];
+        int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
         ttt_cell_center(c0, &x0, &y0);
         ttt_cell_center(c2, &x1, &y1);
         float dx = (float)(x1 - x0), dy = (float)(y1 - y0);

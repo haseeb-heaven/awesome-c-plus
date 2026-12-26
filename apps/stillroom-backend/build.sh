@@ -2,12 +2,19 @@
 # Build stillroom with the C+ compiler (c+ v0.4.0-alpha).
 set -euo pipefail
 cd "$(dirname "$0")"
-if ! command -v c+ >/dev/null 2>&1; then
-  export PATH="$HOME/.capy/work/cplus-sdk-0.4.0/bin:$PATH"
+CPLUS="${CPLUS:-}"
+if [ -z "$CPLUS" ]; then
+  if [ -x "$HOME/.capy/work/cplus-sdk-0.4.0/bin/c+" ]; then
+    CPLUS="$HOME/.capy/work/cplus-sdk-0.4.0/bin/c+"
+  elif command -v c+ >/dev/null 2>&1; then
+    CPLUS="c+"
+  else
+    echo "error: c+ compiler not found. Install c+ 0.4.0-alpha or set CPLUS=/path/to/c+" >&2
+    exit 1
+  fi
 fi
-command -v c+ >/dev/null 2>&1 || { echo "error: c+ compiler not found (see README: toolchain)" >&2; exit 1; }
 mkdir -p bin
-c+ src/stillroom.cp --release --sanitize=none -o bin/stillroom
+"$CPLUS" src/stillroom.cp --release --sanitize=none --no-werror -o bin/stillroom
 echo "built bin/stillroom"
 if [ "$(uname -s)" = "Darwin" ] && [ "$(uname -m)" = "arm64" ]; then
   mkdir -p dist

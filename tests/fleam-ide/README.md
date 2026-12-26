@@ -14,11 +14,11 @@ python3 -m pytest -q
 or, from the repo root:
 
 ```sh
-export PATH="$HOME/.capy/work/cplus-sdk/bin:$PATH"
+export PATH="$HOME/.capy/work/cplus-sdk-0.4.0/bin:$PATH"
 scripts/test-all.sh fleam-ide      # builds the app, then runs the suite
 ```
 
-`fleam_harness.py` adds `~/.capy/work/cplus-sdk/bin` to `PATH` for every
+`fleam_harness.py` adds `~/.capy/work/cplus-sdk-0.4.0/bin` to `PATH` for every
 child process, so the tests find `c+` even when your shell does not.
 
 Build first if you have not: `apps/fleam-ide/build.sh`.

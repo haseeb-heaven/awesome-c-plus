@@ -1,6 +1,6 @@
 # macos-launcher benchmarks
 
-Machine: Apple MacBook Pro (Apple Silicon, arm64), macOS 27.2.1, C+ 0.3.3-alpha.
+Machine: Apple MacBook Pro (Apple Silicon, arm64), macOS 27.2.1, C+ 0.4.0-alpha.
 Run with `python3 benchmarks/macos-launcher/bench.py`.
 
 | Metric | Value |

@@ -96,7 +96,7 @@ typedef struct LspClient {
 } LspClient;
 
 static void lsp_init(LspClient *c) {
-    memset(c, 0, sizeof(*c));
+    memset((void *)c, 0, sizeof(LspClient));
     proc_init(&c->proc);
     sb_init(&c->inbuf);
     sb_init(&c->hover_text);
@@ -604,7 +604,7 @@ static void lsrv_handle(LspServer *s, CPLUS_NULLABLE JVal *msg) {
         for (int i = 0; i < s->ndocs; i++) {
             if (strcmp(s->docs[i].uri, uri) == 0) {
                 lsrv_free_doc(&s->docs[i]);
-                for (int j = i + 1; j < s->ndocs; j++) s->docs[j - 1] = s->docs[j];
+                for (int j = i; j + 1 < s->ndocs; j++) s->docs[j] = s->docs[j + 1];
                 s->ndocs--;
                 break;
             }

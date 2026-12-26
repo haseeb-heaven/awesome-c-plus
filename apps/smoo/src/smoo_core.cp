@@ -273,9 +273,10 @@ static int smoo_stack_push(SmooDoc *d, CPLUS_NULLABLE SmooSnapshot *CPLUS_NULLAB
         CPLUS_NULLABLE SmooSnapshot *ns = (CPLUS_NULLABLE SmooSnapshot *)malloc((size_t)ncap * sizeof(SmooSnapshot));
         if (ns == NULL) return 0;
         for (int k = 0; k < *count; k++) ns[k] = cur[k];
-        free((void *)cur);
+        CPLUS_NULLABLE SmooSnapshot *dead = cur;
         *stack = ns;
         *cap = ncap;
+        free((void *)dead);
     }
     (*stack)[*count] = snap;
     (*count)++;
@@ -1065,7 +1066,8 @@ static CPLUS_NULLABLE char *smoo_lower_dup(const char *s, uint32_t n) {
     if (out == NULL) return NULL;
     for (uint32_t i = 0; i < n; i++) {
         char c = s[i];
-        out[i] = (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
+        if (c >= 'A' && c <= 'Z') out[i] = (char)(c + 32);
+        else out[i] = c;
     }
     out[n] = '\0';
     return out;
@@ -1115,7 +1117,7 @@ int smoo_find_from(const SmooDoc *d, const char *q, uint32_t from, int backward,
         }
     }
     const char *p = hay;
-    const char *hend = hay + n;
+    const char *hend = (const char *)((uintptr_t)hay + (uintptr_t)n);
     while (p < hend) {
         const char *f = smoo_search_next(p, hend, needle, ql);
         if (f == NULL) break;
@@ -1184,7 +1186,7 @@ int smoo_count_matches(const SmooDoc *d, const char *q, int ignore_case) {
         }
     }
     const char *p = hay;
-    const char *hend = hay + n;
+    const char *hend = (const char *)((uintptr_t)hay + (uintptr_t)n);
     while (p < hend) {
         const char *f = smoo_search_next(p, hend, needle, ql);
         if (f == NULL) break;
@@ -1228,7 +1230,7 @@ int smoo_replace_all(SmooDoc *d, const char *q, const char *repl, int ignore_cas
             }
         }
         const char *p = hay;
-        const char *hend = hay + n;
+        const char *hend = (const char *)((uintptr_t)hay + (uintptr_t)n);
         while (p < hend) {
             const char *f = smoo_search_next(p, hend, needle, ql);
             if (f == NULL) break;
@@ -1964,7 +1966,16 @@ static CPLUS_NULLABLE char *re_expand_alloc(const char *repl, const int *saves, 
         if (b.buf != NULL) b.buf[0] = '\0';
     }
     if (out_len != NULL) *out_len = b.len;
-    return b.buf;
+    size_t blen = b.len;
+    CPLUS_NULLABLE char *out_buf = (CPLUS_NULLABLE char *)malloc(blen + 1);
+    if (out_buf == NULL) {
+        free(b.buf);
+        return NULL;
+    }
+    if (b.buf != NULL && blen > 0) memcpy(out_buf, b.buf, blen);
+    out_buf[blen] = '\0';
+    free(b.buf);
+    return out_buf;
 }
 
 int smoo_regex_replace_one(SmooDoc *d, uint32_t pos, const char *pattern, const char *repl, int icase) {
@@ -2413,7 +2424,7 @@ int smoo_line_op(SmooDoc *d, int op, uint32_t sel_lo, uint32_t sel_hi, const cha
 static void smoo_config_dir(char *out, int cap);
 
 void smoo_settings_defaults(SmooSettings *s) {
-    memset(s, 0, sizeof *s);
+    memset((void *)s, 0, sizeof(SmooSettings));
     s->theme = 0;
     s->font_pt = 15;
     s->wrap = 1;
@@ -2452,7 +2463,7 @@ int smoo_settings_load(SmooSettings *s) {
     char line[SMOO_PATH_MAX + 64];
     while (fgets(line, sizeof line, f) != NULL) {
         size_t l = strlen(line);
-        while (l > 0 && (line[l - 1] == '\n' || line[l - 1] == '\r')) line[--l] = '\0';
+        while (l > 0) { l--; char ch = line[l]; if (ch != '\n' && ch != '\r') { l++; break; } line[l] = '\0'; }
         if (l == 0 || line[0] == '#') continue;
         char *eq = strchr(line, '=');
         if (eq == NULL) continue;
@@ -3187,7 +3198,7 @@ int smoo_recent_load(CPLUS_NULLABLE char *out, int entry_cap, int max) {
     char line[SMOO_PATH_MAX];
     while (n < max && fgets(line, sizeof line, f) != NULL) {
         size_t l = strlen(line);
-        while (l > 0 && (line[l - 1] == '\n' || line[l - 1] == '\r')) line[--l] = '\0';
+        while (l > 0) { l--; char ch = line[l]; if (ch != '\n' && ch != '\r') { l++; break; } line[l] = '\0'; }
         if (l == 0) continue;
         snprintf(out + (size_t)n * (size_t)entry_cap, (size_t)entry_cap, "%s", line);
         n++;
