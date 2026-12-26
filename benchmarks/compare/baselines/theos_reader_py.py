@@ -9,7 +9,6 @@ Modes mirror theos-reader's own headless modes:
 import json
 import sys
 import time
-import tkinter as tk
 
 
 class Reader:
@@ -73,6 +72,7 @@ def main():
         return
     # GUI (Tk window cannot enter mainloop in this non-interactive session, so
     # the window is constructed, populated and the process then holds idle)
+    import tkinter as tk
     r = Reader(path)
     root = tk.Tk()
     root.title("theos-py-baseline - Tkinter reader")
