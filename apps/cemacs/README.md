@@ -38,7 +38,7 @@ editor's own C+ mini-language evaluator.
 ## Build and run
 
 ```bash
-# macOS / Linux (C+ 0.3.3-alpha in PATH or $CPLUS)
+# macOS / Linux (C+ 0.4.0-alpha in PATH or $CPLUS)
 bash apps/cemacs/build.sh            # release build -> bin/cemacs, dist/cemacs-<os>-<arch>
 ./apps/cemacs/dist/cemacs-macos-arm64 README.md
 
@@ -53,7 +53,7 @@ scripts/build-all.sh cemacs
   non-zero. The terminal layer (`termios` raw mode, `ioctl(TIOCGWINSZ)`,
   `SIGWINCH`, `select`, `popen`) is POSIX-only; a Win32 console backend is
   needed before a Windows build can be honest.
-- Toolchain: C+ v0.3.3-alpha (`scripts/bootstrap-toolchain.sh` installs it).
+- Toolchain: C+ v0.4.0-alpha (`scripts/bootstrap-toolchain.sh` installs it).
 
 ## Usage
 

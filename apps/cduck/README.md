@@ -28,11 +28,11 @@ file, `EXPLAIN ANALYZE`, and JSON output.*
 
 ## Build and run
 
-Requirements: the C+ toolchain (`c+` 0.3.3-alpha, macOS arm64 or Linux) and a
+Requirements: the C+ toolchain (`c+` 0.4.0-alpha, macOS arm64 or Linux) and a
 host C compiler. Clang/LLVM is the backend.
 
 ```sh
-export PATH="$HOME/.capy/work/cplus-sdk/bin:$PATH"   # or have c+ on PATH
+export PATH="$HOME/.capy/work/cplus-sdk-0.4.0/bin:$PATH"   # or have c+ on PATH
 apps/cduck/build.sh          # builds bin/cduck + dist/libcduck.a
 apps/cduck/bin/cduck --version
 apps/cduck/bin/cduck --selftest
@@ -183,7 +183,7 @@ Link on macOS with the C+ runtime archives:
 
 ```sh
 cc -I apps/cduck/src myprog.c apps/cduck/dist/libcduck.a \
-   -L "$HOME/.capy/work/cplus-sdk/lib" -lcplus_runtime -lcplus_safecrt -lcplus_hardened -lm
+   -L "$HOME/.capy/work/cplus-sdk-0.4.0/lib" -lcplus_runtime -lcplus_safecrt -lcplus_hardened -lm
 ```
 
 `tests/cduck/embed/embed_demo.c` and `embed_overflow.c` are compiled against the

@@ -21,12 +21,12 @@ is ~2,000 lines of Modern C+ in `src/`, has no third-party libraries, builds a
 
 ```sh
 bash apps/cformat/build.sh              # macOS / Linux -> bin/cformat + dist/cformat-macos-arm64
-apps/cformat/bin/cformat --version      # cformat 1.0.0 (C+ source formatter, built with C+ 0.3.3-alpha)
+apps/cformat/bin/cformat --version      # cformat 1.0.0 (C+ source formatter, built with C+ 0.4.0-alpha)
 apps/cformat/bin/cformat --help
 apps/cformat/bin/cformat --selftest     # 34 built-in self-tests
 ```
 
-`build.sh` honours `$CPLUS` (defaults to `~/.capy/work/cplus-sdk/bin/c+`, then
+`build.sh` honours `$CPLUS` (defaults to `~/.capy/work/cplus-sdk-0.4.0/bin/c+`, then
 `c+` on `PATH`) and takes `--release` (default) or `--debug`.
 
 Windows: `build.ps1` compiles `bin\cformat.exe` with the C+ Windows SDK and

@@ -56,13 +56,13 @@ bash apps/caudacity/build.sh --release          # -> apps/caudacity/dist/caudaci
 bash apps/caudacity/build.sh --release          # -> apps/caudacity/dist/caudacity-linux-x86_64
 ```
 
-The script resolves the C+ compiler (`$CPLUS`, `~/.capy/work/cplus-sdk/bin/c+`,
+The script resolves the C+ compiler (`$CPLUS`, `~/.capy/work/cplus-sdk-0.4.0/bin/c+`,
 or `c+` on PATH) and the C+ SDK (for `stdlib/gfx_sdl3.hp`,
 `stdlib/audio.hp` and `third_party/miniaudio`). The miniaudio implementation
 is compiled once as a separate object by the host C compiler, exactly as
 upstream documents.
 
-`build.ps1` targets Windows; as of c+ 0.3.3-alpha there is no Windows C+
+`build.ps1` targets Windows; as of c+ 0.4.0-alpha there is no Windows C+
 toolchain or Windows SDL3 package wired up here, so it exits with a clear
 message and the manual recipe in its header comment. The C+ sources use no
 macOS-only API (SDL3 + miniaudio cover Windows too).

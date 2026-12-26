@@ -659,12 +659,22 @@ static WinNode *win_make_node(Buffer *b) {
     return n;
 }
 
+static void win_free_node(WinNode *n);
+
+static void win_free_kid(WinNode *kid) {
+    if (kid) win_free_node(kid);
+}
+
 static void win_free_node(WinNode *n) {
     if (!n) return;
     if (n->leaf) free(n->win);
     else {
-        win_free_node(n->a);
-        win_free_node(n->b);
+        WinNode *a = n->a;
+        WinNode *b = n->b;
+        n->a = NULL;
+        n->b = NULL;
+        win_free_kid(a);
+        win_free_kid(b);
     }
     free(n);
 }
@@ -859,9 +869,10 @@ static bool buf_save_to(Editor *ed, Buffer *b, const char *path_in, char *err, s
 
 /* ---- keymaps ------------------------------------------------------------- */
 
-static void keymap_init(Keymap *k, const char *name) {
-    memset(k, 0, sizeof *k);
-    snprintf(k->name, sizeof k->name, "%s", name);
+static void keymap_init(Keymap *km, const char *name) {
+    unsigned char *raw = (unsigned char *)km;
+    for (size_t i = 0; i < sizeof(Keymap); i++) *(raw + i) = 0;
+    snprintf(km->name, sizeof km->name, "%s", name);
 }
 
 /* Collapse whitespace in a key sequence so "C-x   C-s" becomes "C-x C-s". */

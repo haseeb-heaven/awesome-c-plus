@@ -58,7 +58,7 @@ static int read_byte_timeout(int fd, int ms) {
     tv.tv_usec = (ms % 1000) * 1000;
     int r = select(fd + 1, &rfds, NULL, NULL, &tv);
     if (r <= 0) return -1;
-    unsigned char c;
+    unsigned char c = 0;
     ssize_t n = read(fd, &c, 1);
     if (n != 1) return -1;
     return (int)c;
@@ -66,7 +66,7 @@ static int read_byte_timeout(int fd, int ms) {
 
 static int read_byte_block(int fd) {
     for (;;) {
-        unsigned char c;
+        unsigned char c = 0;
         ssize_t n = read(fd, &c, 1);
         if (n == 1) return (int)c;
         if (n < 0 && errno == EINTR) continue;
@@ -271,7 +271,7 @@ static void feed_text(Editor *ed, const char *s) {
     size_t n = strlen(s);
     size_t i = 0;
     while (i < n && !ed->quit) {
-        uint32_t cp;
+        uint32_t cp = 0;
         int k = utf8_decode(s + i, n - i, &cp);
         Key key;
         memset(&key, 0, sizeof key);
@@ -720,10 +720,10 @@ static int run_selftest(void) {
         const char *line = "def f(x): return 'hi'  # c";
         size_t n = strlen(line);
         int state = 0;
-        unsigned char *cls = (unsigned char *)xmalloc(n + 1);
-        lex_line("python", line, n, &state, cls);
-        bool ok = cls[0] == HL_KEYWORD && cls[10] == HL_KEYWORD && cls[17] == HL_STRING && cls[23] == HL_COMMENT;
-        free(cls);
+        unsigned char *pycls = (unsigned char *)xmalloc(n + 1);
+        lex_line("python", line, n, &state, pycls);
+        bool ok = pycls[0] == HL_KEYWORD && pycls[10] == HL_KEYWORD && pycls[17] == HL_STRING && pycls[23] == HL_COMMENT;
+        free(pycls);
         st_report("lexer: python token classes", ok, NULL);
     }
     {

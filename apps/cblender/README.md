@@ -93,12 +93,12 @@ OBJ I/O, PNG writer, CLI, script runner, SDL3 GUI) is **Modern C+ only** — no
 
 ## Build
 
-Requires the C+ compiler (v0.3.3-alpha), SDL3 and zlib.
+Requires the C+ compiler (v0.4.0-alpha), SDL3 and zlib.
 
 ```sh
 # macOS (Homebrew)
 brew install sdl3
-export PATH="$HOME/.capy/work/cplus-sdk/bin:$PATH"
+export PATH="$HOME/.capy/work/cplus-sdk-0.4.0/bin:$PATH"
 cd apps/cblender
 ./build.sh                      # -> bin/cblender and dist/cblender-macos-arm64
 
@@ -110,7 +110,7 @@ sudo apt-get install libsdl3-dev zlib1g-dev
 `build.sh` uses `pkg-config sdl3` when available, otherwise `/opt/homebrew`
 SDL3, and honours `CPLUS_BIN=/path/to/c+`. Windows: `build.ps1` documents the
 requirements (SDL3 devel + zlib + a Windows C+ compiler, which is not published
-for v0.3.3-alpha yet); the headless commands are portable C+.
+for v0.4.0-alpha yet); the headless commands are portable C+.
 
 ## Usage — the editor
 
@@ -251,7 +251,7 @@ problem instead of producing a broken scene.
 | WebAssembly / browser build | ❌ | native SDL3 + zlib only |
 | Platform: macOS arm64 | ✅ | built and tested on macOS 15 arm64 |
 | Platform: Linux x86_64 | ⚠️ buildable | `build.sh` uses `pkg-config sdl3`; not run on this machine |
-| Platform: Windows | ⚠️ documented | `build.ps1` needs a Windows C+ compiler (not published for v0.3.3-alpha) + SDL3 + zlib |
+| Platform: Windows | ⚠️ documented | `build.ps1` needs a Windows C+ compiler (not published for v0.4.0-alpha) + SDL3 + zlib |
 
 ## Tests
 

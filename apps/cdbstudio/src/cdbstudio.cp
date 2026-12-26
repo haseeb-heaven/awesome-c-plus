@@ -480,7 +480,7 @@ int main(int argc, char **argv) {
 
     int tab = parse_tab(tab_arg);
     if (tab == -2) {
-        fprintf(stderr, "cdbstudio: unknown --tab %s (use data|sql|schema|history)\n", tab_arg);
+        fprintf(stderr, "cdbstudio: unknown --tab %s (use data|sql|schema|history)\n", tab_arg != NULL ? tab_arg : "");
         return 2;
     }
     if (format != NULL && strcasecmp(format, "table") != 0 && strcasecmp(format, "json") != 0 &&

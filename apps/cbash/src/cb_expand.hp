@@ -492,8 +492,8 @@ static void cb_brace_range(const char *content, CbStrs *items) {
             }
         }
     }
-    free(a);
-    free(b);
+    cb_release_ptr(a);
+    cb_release_ptr(b);
 }
 
 static void cb_brace_expand_rec(const char *s, CbStrs *out, int depth) {

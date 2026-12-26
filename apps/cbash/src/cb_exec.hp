@@ -31,10 +31,10 @@ static CbRedir *cb_redir_clone(CbRedir *r) {
         c->body_len = r->body_len;
         c->here_expand = r->here_expand;
         c->here_strip = r->here_strip;
-        if (head == (CbRedir *)0)
-            head = c;
-        else
+        if (tail != (CbRedir *)0)
             tail->next = c;
+        else
+            head = c;
         tail = c;
         r = r->next;
     }
@@ -240,6 +240,7 @@ static int cb_apply_one_redir(CbShell *sh, CbRedir *r, CbFdSave *saves,
         } else {
             expanded = cb_xstrdup(body);
         }
+        if (expanded == (char *)0) expanded = cb_xstrdup("");
         int fd = cb_data_fd(expanded, strlen(expanded));
         free(expanded);
         if (fd < 0) {
@@ -264,7 +265,7 @@ static int cb_apply_one_redir(CbShell *sh, CbRedir *r, CbFdSave *saves,
         CbBuf b = {0};
         CbBuf_apps(&b, target);
         CbBuf_appc(&b, '\n');
-        free(target);
+        cb_release_ptr(target);
         int fd = cb_data_fd(CbBuf_cstr(&b), b.len);
         if (fd < 0) {
             fprintf(stderr, "%s: cannot create here-string\n", sh->progname);
@@ -304,7 +305,7 @@ static int cb_apply_one_redir(CbShell *sh, CbRedir *r, CbFdSave *saves,
                 if (fd < 0) {
                     fprintf(stderr, "%s: %s: %s\n", sh->progname, target,
                             strerror(errno));
-                    free(target);
+                    cb_release_ptr(target);
                     return -1;
                 }
                 cb_save_fd(1, saves, nsaves, maxs);
@@ -312,7 +313,7 @@ static int cb_apply_one_redir(CbShell *sh, CbRedir *r, CbFdSave *saves,
                 dup2(fd, 1);
                 dup2(fd, 2);
                 close(fd);
-                free(target);
+                cb_release_ptr(target);
                 return 0;
             }
         }
@@ -324,10 +325,10 @@ static int cb_apply_one_redir(CbShell *sh, CbRedir *r, CbFdSave *saves,
             close(tgt);
         } else if (dup2(src_fd, tgt) < 0) {
             fprintf(stderr, "%s: %d: bad file descriptor\n", sh->progname, src_fd);
-            free(target);
+            cb_release_ptr(target);
             return -1;
         }
-        free(target);
+        cb_release_ptr(target);
         return 0;
     }
     if (r->kind == R_BOTH_OUT || r->kind == R_BOTH_APPEND) {
@@ -337,7 +338,7 @@ static int cb_apply_one_redir(CbShell *sh, CbRedir *r, CbFdSave *saves,
         if (fd < 0) {
             fprintf(stderr, "%s: %s: %s\n", sh->progname, target,
                     strerror(errno));
-            free(target);
+            cb_release_ptr(target);
             return -1;
         }
         cb_save_fd(1, saves, nsaves, maxs);
@@ -345,7 +346,7 @@ static int cb_apply_one_redir(CbShell *sh, CbRedir *r, CbFdSave *saves,
         dup2(fd, 1);
         dup2(fd, 2);
         close(fd);
-        free(target);
+        cb_release_ptr(target);
         return 0;
     }
     int flags = 0;
@@ -377,17 +378,17 @@ static int cb_apply_one_redir(CbShell *sh, CbRedir *r, CbFdSave *saves,
     }
     if (target[0] == 0) {
         fprintf(stderr, "%s: ambiguous redirect\n", sh->progname);
-        free(target);
+        cb_release_ptr(target);
         return -1;
     }
     int fd = open(target, flags, 0666);
     if (fd < 0) {
         fprintf(stderr, "%s: %s: %s\n", sh->progname, target,
                 strerror(errno));
-        free(target);
+        cb_release_ptr(target);
         return -1;
     }
-    free(target);
+    cb_release_ptr(target);
     cb_save_fd(tgt, saves, nsaves, maxs);
     if (dup2(fd, tgt) < 0) {
         close(fd);
@@ -1029,7 +1030,7 @@ static int cb_cond_primary(CbCond *c) {
         if (strcmp(t, "-z") == 0 || strcmp(t, "-n") == 0) {
             char *v = cb_cond_expand(c, t1, 0);
             int res = strcmp(t, "-z") == 0 ? (v[0] == 0) : (v[0] != 0);
-            free(v);
+            cb_release_ptr(v);
             return res;
         }
         if (strcmp(t, "-o") == 0) {
@@ -1044,12 +1045,12 @@ static int cb_cond_primary(CbCond *c) {
                 res = c->sh->opt_x;
             else if (strcmp(v, "pipefail") == 0)
                 res = c->sh->opt_pipefail;
-            free(v);
+            cb_release_ptr(v);
             return res;
         }
         char *v = cb_cond_expand(c, t1, 0);
         int res = cb_cond_file_test(c->sh, t, v);
-        free(v);
+        cb_release_ptr(v);
         return res;
     }
     /* binary test */
@@ -1172,7 +1173,7 @@ static int cb_cond_primary(CbCond *c) {
     /* bare word: non-empty test */
     char *v = cb_cond_expand(c, t, 0);
     int res = v[0] != 0;
-    free(v);
+    cb_release_ptr(v);
     c->pos++;
     return res;
 }

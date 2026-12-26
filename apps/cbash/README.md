@@ -24,7 +24,7 @@ Bash or a C shell library.
 
 ## Build and run
 
-Requires the C+ compiler (`c+` 0.3.3-alpha). Build from the repo root:
+Requires the C+ compiler (`c+` 0.4.0-alpha). Build from the repo root:
 
 ```sh
 bash apps/cbash/build.sh --debug     # fast build   -> apps/cbash/bin/cbash
@@ -32,7 +32,7 @@ bash apps/cbash/build.sh --release   # optimised    -> apps/cbash/bin/cbash
                                      #              + apps/cbash/dist/cbash-macos-arm64
 ```
 
-The build script looks for `c+` in `$CPLUS`, `~/.capy/work/cplus-sdk/bin/c+`
+The build script looks for `c+` in `$CPLUS`, `~/.capy/work/cplus-sdk-0.4.0/bin/c+`
 and on `PATH`. It uses `c+ build src/cbash.cp <mode> --default --no-werror
 --sanitize=none -I src -o bin/cbash` so the shell is always compiled in Modern
 C+ safe mode.

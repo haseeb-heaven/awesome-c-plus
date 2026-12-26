@@ -186,7 +186,7 @@ static int ck_const(int nid, long long *out) {
         return 0;
     }
     case ND_UNARY: {
-        long long v;
+        long long v = 0;
         if (!ck_const(n->a, &v))
             return 0;
         if (cc_streq(n->name, "-")) {
@@ -208,7 +208,7 @@ static int ck_const(int nid, long long *out) {
         return 0;
     }
     case ND_BINARY: {
-        long long a, b;
+        long long a = 0, b = 0;
         if (!ck_const(n->a, &a) || !ck_const(n->b, &b))
             return 0;
         if (cc_streq(n->name, "+")) {
@@ -290,7 +290,7 @@ static int ck_const(int nid, long long *out) {
         return 0;
     }
     case ND_COND: {
-        long long c, a, b;
+        long long c = 0, a = 0, b = 0;
         if (!ck_const(n->a, &c))
             return 0;
         if (c != 0)
@@ -298,7 +298,7 @@ static int ck_const(int nid, long long *out) {
         return ck_const(n->c, out);
     }
     case ND_CAST: {
-        long long v;
+        long long v = 0;
         if (!ck_const(n->a, &v))
             return 0;
         *out = v;

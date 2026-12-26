@@ -459,6 +459,7 @@ static QueryResult *run_statement(SelectStmt *stmt, EngineConfig *cfg) {
         cur.names = (char **)qm_alloc(sizeof(char *));
         cur.tables = (char **)qm_alloc(sizeof(char *));
     }
+    if (cur_op == nullptr) return nullptr;
 
     /* pre-compute display labels */
     for (int i = 0; i < stmt->nitems; i++) {
@@ -508,7 +509,7 @@ static QueryResult *run_statement(SelectStmt *stmt, EngineConfig *cfg) {
     if (need_agg) {
         for (int i = 0; i < stmt->ngroup; i++) {
             Expr *g = stmt->group[i];
-            Expr *resolved = nullptr;
+            Expr *resolved = g;
             if (g->kind == EX_LIT && (g->lit.t == TY_INT || g->lit.t == TY_BOOL)) {
                 int64_t k = g->lit.i;
                 if (k < 1 || k > stmt->nitems) {

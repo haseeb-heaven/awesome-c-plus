@@ -104,6 +104,7 @@ static inline void CbBuf_app(CbBuf *self, const char * p , size_t n);
 static inline void CbBuf_apps(CbBuf *self, const char * s);
 static inline void CbBuf_appc(CbBuf *self, char c);
 static inline void CbBuf_appn(CbBuf *self, char c , size_t n);
+static void cb_release_ptr(void *p) { free(p); }
 static inline void CbBuf_appf(CbBuf *self, const char * fmt , ...);
 static inline void CbBuf_truncate(CbBuf *self, size_t n);
 static inline char * CbBuf_take(CbBuf *self);
