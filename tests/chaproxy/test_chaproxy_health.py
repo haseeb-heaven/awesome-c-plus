@@ -9,6 +9,12 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import helpers as H  # noqa: E402
 
 
+def traffic_requests(upstream, health_path="/health"):
+    """Requests the proxy sent as real traffic (health probes hit /health and
+    are logged too, so they are excluded)."""
+    return [r for r in upstream.requests if r["path"].split("?")[0] != health_path]
+
+
 def wait_for(predicate, timeout=5.0, interval=0.05):
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -73,7 +79,7 @@ class HealthCheckTests(unittest.TestCase):
             self.assertEqual(status, 200)
             self.assertEqual(json.loads(body)["server"], "a")
             self.assertEqual(headers["x-chaproxy-upstream"], a.addr)
-        self.assertEqual(len(b.requests), 0)
+        self.assertEqual(len(traffic_requests(b)), 0)
 
         # metrics expose the ejected state
         _, _, metrics = H.http_request(stats_port, "GET", "/metrics")
@@ -92,7 +98,7 @@ class HealthCheckTests(unittest.TestCase):
         for _ in range(6):
             status, _, _ = H.http_request(port, "GET", "/recovered")
             self.assertEqual(status, 200)
-        self.assertGreater(len(b.requests), 0)
+        self.assertGreater(len(traffic_requests(b)), 0)
         state = self.server_state(stats_port, b.addr)
         self.assertGreaterEqual(state["state_changes"], 2)
         self.assertIn("is now unhealthy", proxy.stderr())
@@ -233,8 +239,8 @@ class HealthCheckTests(unittest.TestCase):
         self.assertEqual(status, 503)
         self.assertIn(b"Service Unavailable", body)
         self.assertIn(b"no healthy upstream servers", body)
-        self.assertEqual(len(a.requests), 0)
-        self.assertEqual(len(b.requests), 0)
+        self.assertEqual(len(traffic_requests(a)), 0)
+        self.assertEqual(len(traffic_requests(b)), 0)
         stats = json.loads(H.http_request(stats_port, "GET", "/stats.json")[2])
         self.assertEqual(stats["requests"]["failed"], 1)
         self.assertEqual(stats["requests"]["upstream_errors"], 1)
