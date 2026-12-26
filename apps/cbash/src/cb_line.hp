@@ -1,0 +1,917 @@
+/* cbash interactive line editor: raw-mode editing with history, tab
+ * completion (commands, files, variables, programmable -W word lists) and a
+ * programmable prompt (backslash escapes, variables, command substitution,
+ * PROMPT_COMMAND). */
+#ifndef CPLUS_APP_CBASH_LINE_HP
+#define CPLUS_APP_CBASH_LINE_HP
+
+#include "cb_core.hp"
+#include "cb_expand.hp"
+#include "cb_exec.hp"
+#include "cb_builtins.hp"
+
+static int cb_term_set_raw(struct termios *saved) {
+    if (tcgetattr(0, saved) != 0)
+        return 0;
+    struct termios raw = *saved;
+    raw.c_lflag &= ~(tcflag_t)(ICANON | ECHO | ISIG | IEXTEN);
+    raw.c_iflag &= ~(tcflag_t)(IXON | ICRNL | INLCR | BRKINT | ISTRIP);
+    raw.c_cc[VMIN] = 1;
+    raw.c_cc[VTIME] = 0;
+    if (tcsetattr(0, TCSANOW, &raw) != 0)
+        return 0;
+    return 1;
+}
+
+static void cb_term_restore(struct termios *saved) {
+    tcsetattr(0, TCSANOW, saved);
+}
+
+static int cb_term_width(void) {
+    struct winsize ws;
+    if (ioctl(0, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0)
+        return (int)ws.ws_col;
+    return 80;
+}
+
+/* Visible length of a prompt that may contain ANSI escapes. */
+static size_t cb_visible_len(const char *s) {
+    size_t n = 0;
+    for (size_t i = 0; s[i] != 0; i++) {
+        if (s[i] == '\x1b' && s[i + 1u] == '[') {
+            i += 2u;
+            while (s[i] != 0 && !(s[i] >= 'A' && s[i] <= 'Z') &&
+                   !(s[i] >= 'a' && s[i] <= 'z'))
+                i++;
+            continue;
+        }
+        if ((s[i] & 0xC0) != 0x80)
+            n++;
+    }
+    return n;
+}
+
+static void cb_prompt_backslash(CbShell *sh, CbBuf *out, const char *fmt) {
+    char cwd[PATH_MAX];
+    if (getcwd(cwd, sizeof(cwd)) == (char *)0)
+        snprintf(cwd, sizeof(cwd), "%s", "/");
+    for (size_t i = 0; fmt[i] != 0; i++) {
+        if (fmt[i] != '\\' || fmt[i + 1u] == 0) {
+            CbBuf_appc(out, fmt[i]);
+            continue;
+        }
+        i++;
+        char c = fmt[i];
+        switch (c) {
+            case 'u': {
+                const char *u = getenv("USER");
+                if (u == (const char *)0)
+                    u = "user";
+                CbBuf_apps(out, u);
+                break;
+            }
+            case 'h':
+            case 'H': {
+                char host[256];
+                if (gethostname(host, sizeof(host)) != 0)
+                    snprintf(host, sizeof(host), "localhost");
+                host[sizeof(host) - 1u] = 0;
+                if (c == 'h') {
+                    char *dot = strchr(host, '.');
+                    if (dot != (char *)0)
+                        *dot = 0;
+                }
+                CbBuf_apps(out, host);
+                break;
+            }
+            case 'w':
+            case 'W': {
+                const char *home = getenv("HOME");
+                CbBuf disp = {0};
+                if (home != (const char *)0 && strncmp(cwd, home, strlen(home)) == 0 &&
+                    (cwd[strlen(home)] == '/' || cwd[strlen(home)] == 0)) {
+                    CbBuf_appc(&disp, '~');
+                    CbBuf_apps(&disp, cwd + strlen(home));
+                } else {
+                    CbBuf_apps(&disp, cwd);
+                }
+                if (c == 'W') {
+                    const char *s = CbBuf_cstr(&disp);
+                    size_t l = strlen(s);
+                    if (l > 1u && s[l - 1u] == '/')
+                        l--;
+                    size_t start = l;
+                    while (start > 0u && s[start - 1u] != '/')
+                        start--;
+                    if (l == 1u && s[0] == '~')
+                        CbBuf_apps(out, "~");
+                    else
+                        CbBuf_app(out, s + start, l - start);
+                } else {
+                    CbBuf_apps(out, CbBuf_cstr(&disp));
+                }
+                { CbBuf_drop(&disp); break; }
+            CbBuf_drop(&disp); 
+}
+            case '$':
+                CbBuf_appc(out, (sh->nframes > 0 || geteuid() == 0) ? '#' : '$');
+                break;
+            case 'n': CbBuf_appc(out, '\n'); break;
+            case 'r': CbBuf_appc(out, '\r'); break;
+            case 't': {
+                time_t now = time((time_t *)0);
+                struct tm tmv;
+                localtime_r(&now, &tmv);
+                CbBuf_appf(out, "%02d:%02d:%02d", tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
+                break;
+            }
+            case 'd': {
+                time_t now = time((time_t *)0);
+                struct tm tmv;
+                localtime_r(&now, &tmv);
+                char buf[64];
+                strftime(buf, sizeof(buf), "%a %b %d", &tmv);
+                CbBuf_apps(out, buf);
+                break;
+            }
+            case 's':
+                CbBuf_apps(out, "cbash");
+                break;
+            case 'v': {
+                const char *ver = (const char *)0;
+                cb_lookup_var(sh, "CBASH_VERSION", &ver);
+                if (ver != (const char *)0)
+                    CbBuf_apps(out, strchr(ver, ' ') != (const char *)0 ? "1.0" : ver);
+                free((void *)ver);
+                break;
+            }
+            case 'j':
+                CbBuf_appf(out, "%d", (int)sh->njobs);
+                break;
+            case '!':
+                CbBuf_appf(out, "%d", sh->cmd_number + 1);
+                break;
+            case '#':
+                CbBuf_appf(out, "%d", sh->cmd_number + 1);
+                break;
+            case 'e':
+                CbBuf_appc(out, 27);
+                break;
+            case 'a':
+                CbBuf_appc(out, '\a');
+                break;
+            case '\\':
+                CbBuf_appc(out, '\\');
+                break;
+            case '[':
+            case ']':
+                break;
+            default:
+                CbBuf_appc(out, '\\');
+                CbBuf_appc(out, c);
+                break;
+        }
+    }
+}
+
+static char *cb_build_prompt(CbShell *sh, const char *var) {
+    char *raw = (char *)0;
+    if (!cb_lookup_var(sh, var, &raw) || raw == (char *)0) {
+        free(raw);
+        raw = cb_xstrdup(strcmp(var, "PS2") == 0 ? "> " : "cbash \\w \\$ ");
+    }
+    CbBuf decoded = {0};
+    cb_prompt_backslash(sh, &decoded, raw);
+    free(raw);
+    char *expanded = (char *)0;
+    if (cb_expand_plain_ctx(sh, CbBuf_cstr(&decoded), 0, 1, 0, &expanded) != 0 ||
+        expanded == (char *)0) {
+        free(expanded);
+        { __typeof__(cb_xstrdup ( CbBuf_cstr ( & decoded ) )) __cplus_ret = (cb_xstrdup ( CbBuf_cstr ( & decoded ) )); CbBuf_drop(&decoded);  return __cplus_ret;; }
+    }
+    { __typeof__(expanded) __cplus_ret = (expanded); CbBuf_drop(&decoded);  return __cplus_ret;; }
+CbBuf_drop(&decoded); 
+}
+
+/* ------------------------------------------------------------------ */
+/* History                                                             */
+/* ------------------------------------------------------------------ */
+
+static void cb_history_add(CbShell *sh, const char *line) {
+    if (line == (const char *)0)
+        return;
+    size_t l = strlen(line);
+    while (l > 0u && (line[l - 1u] == '\n' || line[l - 1u] == ' ' ||
+                      line[l - 1u] == '\t'))
+        l--;
+    if (l == 0u)
+        return;
+    char *copy = cb_xstrndup(line, l);
+    if (sh->hist.n > 0u && strcmp(CbStrs_get(&sh->hist, sh->hist.n - 1u), copy) == 0) {
+        free(copy);
+        return;
+    }
+    CbStrs_push_own(&sh->hist, copy);
+    if (sh->histsize > 0u && sh->hist.n > sh->histsize) {
+        while (sh->hist.n > sh->histsize)
+            CbStrs_remove(&sh->hist, 0);
+    }
+    sh->hist_count++;
+}
+
+static void cb_history_load(CbShell *sh) {
+    if (sh->histfile == (char *)0 || sh->histfile[0] == 0)
+        return;
+    FILE *f = fopen(sh->histfile, "r");
+    if (f == (FILE *)0)
+        return;
+    char buf[4096];
+    while (fgets(buf, (int)sizeof(buf), f) != (char *)0) {
+        size_t l = strlen(buf);
+        while (l > 0u && (buf[l - 1u] == '\n' || buf[l - 1u] == '\r'))
+            buf[--l] = 0;
+        if (l > 0u)
+            CbStrs_push(&sh->hist, buf);
+    }
+    fclose(f);
+    if (sh->histsize > 0u && sh->hist.n > sh->histsize) {
+        while (sh->hist.n > sh->histsize)
+            CbStrs_remove(&sh->hist, 0);
+    }
+}
+
+static void cb_history_save(CbShell *sh) {
+    if (sh->histfile == (char *)0 || sh->histfile[0] == 0)
+        return;
+    FILE *f = fopen(sh->histfile, "w");
+    if (f == (FILE *)0)
+        return;
+    size_t start = 0;
+    if (sh->histsize > 0u && sh->hist.n > sh->histsize)
+        start = sh->hist.n - sh->histsize;
+    for (size_t i = start; i < sh->hist.n; i++)
+        fprintf(f, "%s\n", CbStrs_get(&sh->hist, i));
+    fclose(f);
+}
+
+/* ------------------------------------------------------------------ */
+/* Completion                                                          */
+/* ------------------------------------------------------------------ */
+
+static int cb_comp_has_prefix(const char *s, const char *pre) {
+    return strncmp(s, pre, strlen(pre)) == 0;
+}
+
+static void cb_path_commands(CbShell *sh, const char *pre, CbStrs *out) {
+    static const char *builtins[] = {
+        ":", "true", "false", "exit", "return", "break", "continue", "echo",
+        "printf", "read", "test", "[", "cd", "pwd", "export", "readonly",
+        "unset", "local", "declare", "typeset", "set", "shift", "eval",
+        "source", ".", "exec", "trap", "jobs", "wait", "fg", "bg", "kill",
+        "pushd", "popd", "dirs", "let", "mapfile", "readarray", "getopts",
+        "complete", "compgen", "shopt", "history", "alias", "unalias", "type",
+        "command", "builtin", "help", "umask", "times", "hash", (const char *)0
+    };
+    for (int i = 0; builtins[i] != (const char *)0; i++) {
+        if (cb_comp_has_prefix(builtins[i], pre))
+            CbStrs_push(out, builtins[i]);
+    }
+    for (size_t i = 0; i < sh->nfuncs; i++) {
+        if (cb_comp_has_prefix(sh->funcs[i].name, pre))
+            CbStrs_push(out, sh->funcs[i].name);
+    }
+    for (size_t i = 0; i < sh->naliases; i++) {
+        if (cb_comp_has_prefix(sh->aliases[i].name, pre))
+            CbStrs_push(out, sh->aliases[i].name);
+    }
+    char *pp = (char *)0;
+    cb_lookup_var(sh, "PATH", &pp);
+    if (pp == (char *)0)
+        pp = cb_getenv_copy("PATH");
+    if (pp == (char *)0)
+        return;
+    const char *p = pp;
+    while (*p != 0) {
+        const char *e = strchr(p, ':');
+        size_t l = e != (const char *)0 ? (size_t)(e - p) : strlen(p);
+        char *dir = l > 0u ? cb_xstrndup(p, l) : cb_xstrdup(".");
+        DIR *d = opendir(dir);
+        if (d != (DIR *)0) {
+            struct dirent *ent;
+            while ((ent = readdir(d)) != (struct dirent *)0) {
+                if (ent->d_name[0] == '.')
+                    continue;
+                if (!cb_comp_has_prefix(ent->d_name, pre))
+                    continue;
+                int dup = 0;
+                for (size_t k = 0; k < out->n; k++) {
+                    if (strcmp(out->items[k], ent->d_name) == 0) {
+                        dup = 1;
+                        break;
+                    }
+                }
+                if (!dup)
+                    CbStrs_push(out, ent->d_name);
+            }
+            closedir(d);
+        }
+        free(dir);
+        if (e == (const char *)0)
+            break;
+        p = e + 1;
+    }
+    free(pp);
+    CbStrs_sort(out);
+}
+
+static void cb_var_names(CbShell *sh, const char *pre, CbStrs *out) {
+    for (size_t i = 0; i < sh->nvars; i++) {
+        if (sh->vars[i].is_set && cb_comp_has_prefix(sh->vars[i].name, pre))
+            CbStrs_push(out, sh->vars[i].name);
+    }
+    CbStrs_sort(out);
+}
+
+static void cb_escape_spaces(CbBuf *b, const char *s) {
+    for (size_t i = 0; s[i] != 0; i++) {
+        if (s[i] == ' ' || s[i] == '\t')
+            CbBuf_appc(b, '\\');
+        CbBuf_appc(b, s[i]);
+    }
+}
+
+static void cb_file_candidates(const char *token, CbStrs *out) {
+    /* split into dir part and basename */
+    const char *slash = strrchr(token, '/');
+    CbBuf dirpart = {0};
+    CbBuf bpre = {0};
+    const char *name_pre;
+    if (slash != (const char *)0) {
+        CbBuf_app(&dirpart, token, (size_t)(slash - token) + 1u);
+        name_pre = slash + 1;
+    } else {
+        name_pre = token;
+    }
+    CbBuf dp = {0};
+    if (token[0] == '~' && (token[1] == '/' || token[1] == 0)) {
+        const char *home = getenv("HOME");
+        if (home == (const char *)0)
+            home = "";
+        if (slash != (const char *)0) {
+            CbBuf_apps(&dp, home);
+            CbBuf_apps(&dp, token + 1u);
+        } else {
+            CbBuf_apps(&dp, home);
+            CbBuf_appc(&dp, '/');
+        }
+    } else if (dirpart.len > 0u) {
+        CbBuf_apps(&dp, CbBuf_cstr(&dirpart));
+    } else {
+        CbBuf_apps(&dp, ".");
+    }
+    CbBuf disp_dir = {0};
+    if (slash != (const char *)0)
+        CbBuf_app(&disp_dir, token, (size_t)(slash - token) + 1u);
+    DIR *d = opendir(CbBuf_cstr(&dp));
+    if (d == (DIR *)0)
+        { CbBuf_drop(&disp_dir); CbBuf_drop(&dp); CbBuf_drop(&bpre); CbBuf_drop(&dirpart); return; }
+    CbStrs names;
+    CbStrs_init(&names);
+    struct dirent *ent;
+    while ((ent = readdir(d)) != (struct dirent *)0) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0)
+            continue;
+        if (ent->d_name[0] == '.' && name_pre[0] != '.')
+            continue;
+        if (!cb_comp_has_prefix(ent->d_name, name_pre))
+            continue;
+        CbStrs_push(&names, ent->d_name);
+    }
+    closedir(d);
+    CbStrs_sort(&names);
+    for (size_t i = 0; i < names.n; i++) {
+        CbBuf full = {0};
+        CbBuf_apps(&full, CbBuf_cstr(&dp));
+        CbBuf_appc(&full, '/');
+        CbBuf_apps(&full, CbStrs_get(&names, i));
+        struct stat st;
+        int isdir = stat(CbBuf_cstr(&full), &st) == 0 && S_ISDIR(st.st_mode);
+        CbBuf cand = {0};
+        CbBuf_apps(&cand, CbBuf_cstr(&disp_dir));
+        cb_escape_spaces(&cand, CbStrs_get(&names, i));
+        if (isdir)
+            CbBuf_appc(&cand, '/');
+        CbStrs_push(out, CbBuf_cstr(&cand));
+    CbBuf_drop(&cand); CbBuf_drop(&full); 
+}
+    CbStrs_free_all(&names);
+    (void)bpre;
+CbBuf_drop(&disp_dir); CbBuf_drop(&dp); CbBuf_drop(&bpre); CbBuf_drop(&dirpart); 
+}
+
+/* Finds the command word preceding the token being completed (if any). */
+static char *cb_preceding_command(const char *before, size_t len) {
+    size_t e = len;
+    while (e > 0u && (before[e - 1u] == ' ' || before[e - 1u] == '\t'))
+        e--;
+    size_t s = e;
+    while (s > 0u && before[s - 1u] != ' ' && before[s - 1u] != '\t' &&
+           before[s - 1u] != ';' && before[s - 1u] != '|' &&
+           before[s - 1u] != '&' && before[s - 1u] != '(')
+        s--;
+    if (s == e)
+        return (char *)0;
+    return cb_xstrndup(before + s, e - s);
+}
+
+/* Replaces the current token with the completion; returns 1 when the list
+ * should be printed (multiple ambiguous matches). */
+static int cb_complete_token(CbShell *sh, CbBuf *line, int *cursor, CbStrs *print_list) {
+    int ts = *cursor;
+    while (ts > 0u && line->data[ts - 1u] != ' ' && line->data[ts - 1u] != '\t' &&
+           line->data[ts - 1u] != ';' && line->data[ts - 1u] != '|' &&
+           line->data[ts - 1u] != '&' && line->data[ts - 1u] != '(')
+        ts--;
+    char *token = cb_xstrndup(CbBuf_cstr(line) + ts, (size_t)(*cursor - ts));
+    int first_word = 1;
+    for (int i = 0; i < ts; i++) {
+        char c = line->data[i];
+        if (c != ' ' && c != '\t') {
+            first_word = 0;
+            break;
+        }
+    }
+    CbStrs cands;
+    CbStrs_init(&cands);
+    CbBuf repl = {0};
+    int append_space = 0;
+    if (token[0] == '$') {
+        cb_var_names(sh, token + 1, &cands);
+        for (size_t i = 0; i < cands.n; i++) {
+            CbBuf b = {0};
+            CbBuf_appc(&b, '$');
+            CbBuf_apps(&b, CbStrs_get(&cands, i));
+            CbStrs_set_own(&cands, i, cb_xstrdup(CbBuf_cstr(&b)));
+        CbBuf_drop(&b); 
+}
+        CbBuf_appc(&repl, '$');
+    } else if (first_word && strchr(token, '/') == (const char *)0) {
+        cb_path_commands(sh, token, &cands);
+    } else if (!first_word && strchr(token, '/') == (const char *)0 &&
+               token[0] != '.') {
+        /* programmable completion for the preceding command */
+        char *cmd = cb_preceding_command(CbBuf_cstr(line), (size_t)ts);
+        CbComp *cp = cmd != (char *)0 ? cb_find_comp(sh, cmd) : (CbComp *)0;
+        if (cp != (CbComp *)0 && cp->has_words) {
+            for (size_t i = 0; i < cp->words.n; i++) {
+                if (cb_comp_has_prefix(CbStrs_get(&cp->words, i), token))
+                    CbStrs_push(&cands, CbStrs_get(&cp->words, i));
+            }
+        }
+        free(cmd);
+        if (cands.n == 0u)
+            cb_file_candidates(token, &cands);
+    } else {
+        cb_file_candidates(token, &cands);
+    }
+    if (cands.n == 0u) {
+        free(token);
+        CbStrs_free_all(&cands);
+        { __typeof__(0) __cplus_ret = (0); CbBuf_drop(&repl);  return __cplus_ret;; }
+    }
+    if (cands.n == 1u) {
+        CbBuf ins = {0};
+        CbBuf_apps(&ins, CbStrs_get(&cands, 0));
+        const char *c0 = CbStrs_get(&cands, 0);
+        size_t cl = strlen(c0);
+        if (cl == 0u || c0[cl - 1u] != '/')
+            CbBuf_appc(&ins, ' ');
+        append_space = 1;
+        /* replace token in line */
+        CbBuf newline = {0};
+        CbBuf_app(&newline, line->data, (size_t)ts);
+        CbBuf_apps(&newline, CbBuf_cstr(&ins));
+        CbBuf_app(&newline, line->data + *cursor, line->len - (size_t)*cursor);
+        CbBuf_reset(line);
+        CbBuf_app(line, CbBuf_cstr(&newline), newline.len);
+        *cursor = ts + (int)ins.len;
+        free(token);
+        CbStrs_free_all(&cands);
+        { __typeof__(0) __cplus_ret = (0); CbBuf_drop(&newline); CbBuf_drop(&ins); CbBuf_drop(&repl);  return __cplus_ret;; }
+    CbBuf_drop(&newline); CbBuf_drop(&ins); 
+}
+    /* find longest common prefix */
+    size_t lcp = strlen(CbStrs_get(&cands, 0));
+    for (size_t i = 1; i < cands.n; i++) {
+        const char *s = CbStrs_get(&cands, i);
+        size_t k = 0;
+        while (k < lcp && s[k] != 0 && s[k] == CbStrs_get(&cands, 0)[k])
+            k++;
+        lcp = k;
+    }
+    size_t tl = strlen(token);
+    if (lcp > tl) {
+        CbBuf newline = {0};
+        CbBuf_app(&newline, line->data, (size_t)ts);
+        CbBuf_app(&newline, CbStrs_get(&cands, 0), lcp);
+        CbBuf_app(&newline, line->data + *cursor, line->len - (size_t)*cursor);
+        CbBuf_reset(line);
+        CbBuf_app(line, CbBuf_cstr(&newline), newline.len);
+        *cursor = ts + (int)lcp;
+    CbBuf_drop(&newline); 
+}
+    for (size_t i = 0; i < cands.n; i++)
+        CbStrs_push(print_list, CbStrs_get(&cands, i));
+    free(token);
+    CbStrs_free_all(&cands);
+    (void)repl;
+    (void)append_space;
+    { __typeof__(1) __cplus_ret = (1); CbBuf_drop(&repl);  return __cplus_ret;; }
+CbBuf_drop(&repl); 
+}
+
+/* ------------------------------------------------------------------ */
+/* Line editor                                                         */
+/* ------------------------------------------------------------------ */
+
+static void cb_render_line(const char *prompt, CbBuf *line, int cursor) {
+    CbBuf out = {0};
+    CbBuf_apps(&out, "\r");
+    CbBuf_apps(&out, prompt);
+    CbBuf_app(&out, CbBuf_cstr(line), line->len);
+    CbBuf_apps(&out, "\x1b[K");
+    if (cursor < (int)line->len) {
+        char mv[32];
+        snprintf(mv, sizeof(mv), "\x1b[%dD", (int)line->len - cursor);
+        CbBuf_apps(&out, mv);
+    }
+    cb_write_stdout(CbBuf_cstr(&out), out.len);
+CbBuf_drop(&out); 
+}
+
+static void cb_line_insert(CbBuf *line, int *cursor, char c) {
+    size_t pos = (size_t)*cursor;
+    CbBuf nb = {0};
+    CbBuf_app(&nb, line->data, pos);
+    CbBuf_appc(&nb, c);
+    CbBuf_app(&nb, line->data + pos, line->len - pos);
+    CbBuf_reset(line);
+    CbBuf_app(line, CbBuf_cstr(&nb), nb.len);
+    (*cursor)++;
+CbBuf_drop(&nb); 
+}
+
+/* Returns 1 when input has been processed; 0 when the caller should return
+ * a status code in *ret_status (EOF or interrupt). */
+static int cb_edit_once(CbShell *sh, const char *prompt, CbBuf *line,
+                        int *cursor, int *hist_pos, CbBuf *saved_line,
+                        int *ret_status) {
+    cb_render_line(prompt, line, *cursor);
+    unsigned char c;
+    ssize_t r = read(0, &c, 1);
+    if (r < 0) {
+        if (errno == EINTR) {
+            cb_run_pending_traps(sh);
+            return 1;
+        }
+        *ret_status = 1;
+        return 0;
+    }
+    if (r == 0) {
+        *ret_status = 1;
+        return 0;
+    }
+    if (c == '\r' || c == '\n') {
+        cb_write_stdout("\n", 1u);
+        return 0; /* signals handled by caller loop break */
+    }
+    if (c == 3) { /* Ctrl-C */
+        cb_write_stdout("^C\n", 3u);
+        CbBuf_reset(line);
+        *cursor = 0;
+        *hist_pos = -1;
+        *ret_status = 130;
+        return 2;
+    }
+    if (c == 4) { /* Ctrl-D */
+        if (line->len == 0u) {
+            *ret_status = 1;
+            return 0;
+        }
+        if (*cursor < (int)line->len) {
+            CbBuf nb = {0};
+            CbBuf_app(&nb, line->data, (size_t)*cursor);
+            CbBuf_app(&nb, line->data + *cursor + 1, line->len - (size_t)*cursor - 1u);
+            CbBuf_reset(line);
+            CbBuf_app(line, CbBuf_cstr(&nb), nb.len);
+        CbBuf_drop(&nb); 
+}
+        return 1;
+    }
+    if (c == 127 || c == 8) {
+        if (*cursor > 0) {
+            CbBuf nb = {0};
+            CbBuf_app(&nb, line->data, (size_t)(*cursor - 1));
+            CbBuf_app(&nb, line->data + *cursor, line->len - (size_t)*cursor);
+            CbBuf_reset(line);
+            CbBuf_app(line, CbBuf_cstr(&nb), nb.len);
+            (*cursor)--;
+        CbBuf_drop(&nb); 
+}
+        return 1;
+    }
+    if (c == 1) { /* Ctrl-A */
+        *cursor = 0;
+        return 1;
+    }
+    if (c == 5) { /* Ctrl-E */
+        *cursor = (int)line->len;
+        return 1;
+    }
+    if (c == 2) {
+        if (*cursor > 0)
+            (*cursor)--;
+        return 1;
+    }
+    if (c == 6) {
+        if (*cursor < (int)line->len)
+            (*cursor)++;
+        return 1;
+    }
+    if (c == 11) { /* Ctrl-K */
+        CbBuf_truncate(line, (size_t)*cursor);
+        return 1;
+    }
+    if (c == 21) { /* Ctrl-U */
+        CbBuf nb = {0};
+        CbBuf_app(&nb, line->data + *cursor, line->len - (size_t)*cursor);
+        CbBuf_reset(line);
+        CbBuf_app(line, CbBuf_cstr(&nb), nb.len);
+        *cursor = 0;
+        { __typeof__(1) __cplus_ret = (1); CbBuf_drop(&nb);  return __cplus_ret;; }
+    CbBuf_drop(&nb); 
+}
+    if (c == 23) { /* Ctrl-W */
+        int e = *cursor;
+        int s = e;
+        while (s > 0 && (line->data[s - 1] == ' ' || line->data[s - 1] == '\t'))
+            s--;
+        while (s > 0 && line->data[s - 1] != ' ' && line->data[s - 1] != '\t')
+            s--;
+        CbBuf nb = {0};
+        CbBuf_app(&nb, line->data, (size_t)s);
+        CbBuf_app(&nb, line->data + e, line->len - (size_t)e);
+        CbBuf_reset(line);
+        CbBuf_app(line, CbBuf_cstr(&nb), nb.len);
+        *cursor = s;
+        { __typeof__(1) __cplus_ret = (1); CbBuf_drop(&nb);  return __cplus_ret;; }
+    CbBuf_drop(&nb); 
+}
+    if (c == 12) { /* Ctrl-L */
+        cb_write_stdout("\x1b[H\x1b[2J", 7u);
+        return 1;
+    }
+    if (c == 16 || c == 14) { /* Ctrl-P / Ctrl-N */
+        goto hist_nav;
+    }
+    if (c == 9) { /* Tab */
+        CbStrs list;
+        CbStrs_init(&list);
+        if (cb_complete_token(sh, line, cursor, &list)) {
+            cb_write_stdout("\n", 1u);
+            for (size_t i = 0; i < list.n; i++) {
+                cb_put_stdout(CbStrs_get(&list, i));
+                cb_put_stdout(i + 1u == list.n ? "\n" : "  ");
+            }
+        } else if (list.n > 0u) {
+            cb_write_stdout("\n", 1u);
+            cb_put_stdout(CbStrs_get(&list, 0));
+            cb_put_stdout("\n");
+        }
+        CbStrs_free_all(&list);
+        return 1;
+    }
+    if (c == 27) { /* escape sequence */
+        unsigned char b1;
+        if (read(0, &b1, 1) != 1)
+            return 1;
+        if (b1 != '[' && b1 != 'O')
+            return 1;
+        unsigned char b2;
+        if (read(0, &b2, 1) != 1)
+            return 1;
+        if (b2 >= '0' && b2 <= '9') {
+            unsigned char b3;
+            if (read(0, &b3, 1) != 1)
+                return 1;
+            if (b3 == '~') {
+                if (b2 == '3') { /* Delete */
+                    if (*cursor < (int)line->len) {
+                        CbBuf nb = {0};
+                        CbBuf_app(&nb, line->data, (size_t)*cursor);
+                        CbBuf_app(&nb, line->data + *cursor + 1,
+                               line->len - (size_t)*cursor - 1u);
+                        CbBuf_reset(line);
+                        CbBuf_app(line, CbBuf_cstr(&nb), nb.len);
+                    CbBuf_drop(&nb); 
+}
+                } else if (b2 == '1' || b2 == '7') {
+                    *cursor = 0;
+                } else if (b2 == '4' || b2 == '8') {
+                    *cursor = (int)line->len;
+                }
+            }
+            return 1;
+        }
+        if (b2 == 'A') { /* Up */
+            goto hist_up;
+        }
+        if (b2 == 'B') { /* Down */
+            goto hist_down;
+        }
+        if (b2 == 'C') {
+            if (*cursor < (int)line->len)
+                (*cursor)++;
+            return 1;
+        }
+        if (b2 == 'D') {
+            if (*cursor > 0)
+                (*cursor)--;
+            return 1;
+        }
+        if (b2 == 'H') {
+            *cursor = 0;
+            return 1;
+        }
+        if (b2 == 'F') {
+            *cursor = (int)line->len;
+            return 1;
+        }
+        return 1;
+    }
+    if (c >= 32 && c != 127) {
+        cb_line_insert(line, cursor, (char)c);
+        return 1;
+    }
+    return 1;
+
+hist_nav:
+    if (c == 16)
+        goto hist_up;
+    goto hist_down;
+
+hist_up:
+    if (sh->hist.n == 0u)
+        return 1;
+    if (*hist_pos == -1) {
+        CbBuf_reset(saved_line);
+        CbBuf_app(saved_line, CbBuf_cstr(line), line->len);
+        *hist_pos = (int)sh->hist.n;
+    }
+    if (*hist_pos > 0) {
+        (*hist_pos)--;
+        CbBuf_reset(line);
+        CbBuf_apps(line, CbStrs_get(&sh->hist, (size_t)*hist_pos));
+        *cursor = (int)line->len;
+    }
+    return 1;
+
+hist_down:
+    if (*hist_pos == -1)
+        return 1;
+    if ((size_t)(*hist_pos + 1) < sh->hist.n) {
+        (*hist_pos)++;
+        CbBuf_reset(line);
+        CbBuf_apps(line, CbStrs_get(&sh->hist, (size_t)*hist_pos));
+    } else {
+        *hist_pos = -1;
+        CbBuf_reset(line);
+        CbBuf_app(line, CbBuf_cstr(saved_line), saved_line->len);
+    }
+    *cursor = (int)line->len;
+    return 1;
+}
+
+/* Reads a single line in raw mode. Returns 1 on line, 0 on EOF, -1 on
+ * Ctrl-C (status 130). */
+static int cb_readline_raw(CbShell *sh, const char *prompt, CbBuf *out) {
+    struct termios saved;
+    int raw = cb_term_set_raw(&saved);
+    CbBuf line = {0};
+    CbBuf saved_line = {0};
+    int cursor = 0;
+    int hist_pos = -1;
+    int ret_status = 0;
+    int done = 0;
+    int result = 1;
+    while (!done) {
+        int st = cb_edit_once(sh, prompt, &line, &cursor, &hist_pos, &saved_line,
+                              &ret_status);
+        if (st == 0) {
+            done = 1;
+            CbBuf_app(out, CbBuf_cstr(&line), line.len);
+            result = 1;
+        } else if (st == 2) {
+            done = 1;
+            CbBuf_reset(out);
+            result = -1;
+        } else if (ret_status == 1) {
+            done = 1;
+            result = 0;
+        }
+    }
+    if (raw)
+        cb_term_restore(&saved);
+    CbBuf_drop(&line);
+    CbBuf_drop(&saved_line);
+    return result;
+}
+
+/* Full interactive loop. */
+static int cb_interactive_loop(CbShell *sh) {
+    sh->interactive = 1;
+    cb_history_load(sh);
+    /* interactive ignores SIGINT unless trapped */
+    if (sh->trap_sig[SIGINT] == (char *)0)
+        cb_install_signal(SIGINT);
+    int status = 0;
+    while (1) {
+unsigned char __cplus_dropped_1 = 0;
+
+        /* PROMPT_COMMAND */
+        char *pc = (char *)0;
+        if (cb_lookup_var(sh, "PROMPT_COMMAND", &pc) && pc != (char *)0 &&
+            pc[0] != 0) {
+            char *copy = cb_xstrdup(pc);
+            int pe = 0;
+            cb_exec_string(sh, copy, &pe);
+            free(copy);
+            if (sh->flow == FLOW_EXIT)
+                break;
+        }
+        free(pc);
+        cb_run_pending_traps(sh);
+        if (sh->flow == FLOW_EXIT)
+            break;
+        char *prompt = cb_build_prompt(sh, "PS1");
+        CbBuf line = {0};
+        int r = cb_readline_raw(sh, prompt, &line);
+        free(prompt);
+        if (r == 0) {
+            cb_write_stdout("\n", 1u);
+            { CbBuf_drop ( & line ); (__cplus_dropped_1 = 1); }
+            { if (!__cplus_dropped_1) CbBuf_drop(&line); break; }
+        }
+        if (r < 0) {
+            sh->last_status = 130;
+            status = 130;
+            { if (!__cplus_dropped_1) { CbBuf_drop ( & line ); (__cplus_dropped_1 = 1); } }
+            { if (!__cplus_dropped_1) CbBuf_drop(&line); continue; }
+        }
+        /* continuation lines until the parse is complete */
+        while (1) {
+            int incomplete = 0;
+            CbNode *ast = (CbNode *)0;
+            char errbuf[256];
+            if (cb_parse(CbBuf_cstr(&line), sh, &ast, errbuf, sizeof(errbuf),
+                         &incomplete) == 0) {
+                cb_node_free(ast);
+                break;
+            }
+            if (!incomplete) {
+                break; /* syntax error reported at exec time */
+            }
+            char *ps2 = cb_build_prompt(sh, "PS2");
+            CbBuf cont = {0};
+            int rr = cb_readline_raw(sh, ps2, &cont);
+            free(ps2);
+            if (rr != 1) {
+                CbBuf_reset(&line);
+                { CbBuf_drop(&cont); break; }
+            }
+            CbBuf_appc(&line, '\n');
+            CbBuf_app(&line, CbBuf_cstr(&cont), cont.len);
+            CbBuf_drop(&cont);
+        }
+        if (line.len > 0u) {
+            cb_history_add(sh, CbBuf_cstr(&line));
+            sh->cmd_number++;
+            int pe = 0;
+            status = cb_exec_string(sh, CbBuf_cstr(&line), &pe);
+            if (sh->flow == FLOW_EXIT) {
+                { CbBuf_drop ( & line ); (__cplus_dropped_1 = 1); }
+                { if (!__cplus_dropped_1) CbBuf_drop(&line); break; }
+            }
+            if (sh->flow == FLOW_RETURN) {
+                sh->flow = FLOW_NONE;
+            }
+            sh->last_status = status;
+        }
+        { if (!__cplus_dropped_1) { CbBuf_drop ( & line ); (__cplus_dropped_1 = 1); } }
+    if (!__cplus_dropped_1) CbBuf_drop(&line); 
+}
+    cb_history_save(sh);
+    return status;
+}
+
+#endif

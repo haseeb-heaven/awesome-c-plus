@@ -1,0 +1,2448 @@
+/* cbash word expansion: brace expansion, tilde, parameter expansion
+ * (scalars, indexed/associative arrays, all common operators), command
+ * substitution, process substitution, arithmetic, field splitting and
+ * pathname globbing. */
+#ifndef CPLUS_APP_CBASH_EXPAND_HP
+#define CPLUS_APP_CBASH_EXPAND_HP
+
+#include "cb_core.hp"
+#include "cb_arith.hp"
+
+/* Provided by cb_exec.hp */
+static int cb_cmdsubst(CbShell *sh, const char *cmd, char **out);
+static int cb_procsubst(CbShell *sh, const char *cmd, int for_write, char **out);
+
+enum {
+    EXP_SPLIT = 1,
+    EXP_GLOB = 2,
+    EXP_PATTERN = 4,
+    EXP_NOSPLIT = 8,
+    EXP_ASSIGN = 16
+};
+
+/* ------------------------------------------------------------------ */
+/* Fields with a per-character quoted mask                             */
+/* ------------------------------------------------------------------ */
+
+typedef struct CbField {
+    char *text;
+    unsigned char *mask;
+    size_t len;
+    size_t cap;
+    int keep;
+    int had_quoted;
+} CbField;
+
+static void cb_fld_init(CbField *f) {
+    f->text = (char *)0;
+    f->mask = (unsigned char *)0;
+    f->len = 0;
+    f->cap = 0;
+    f->keep = 0;
+    f->had_quoted = 0;
+}
+
+static void cb_fld_free(CbField *f) {
+    free(f->text);
+    free(f->mask);
+    f->text = (char *)0;
+    f->mask = (unsigned char *)0;
+    f->len = 0;
+    f->cap = 0;
+}
+
+static void cb_fld_reserve(CbField *f, size_t extra) {
+    size_t need = f->len + extra + 1u;
+    if (need <= f->cap)
+        return;
+    size_t nc = f->cap == 0u ? 64u : f->cap * 2u;
+    while (nc < need)
+        nc *= 2u;
+    f->text = (char *)cb_xrealloc((void *)f->text, nc);
+    f->mask = (unsigned char *)cb_xrealloc((void *)f->mask, nc);
+    f->cap = nc;
+}
+
+static void cb_fld_app(CbField *f, const char *s, size_t n, int quoted) {
+    if (n == 0u)
+        return;
+    cb_fld_reserve(f, n);
+    memcpy(f->text + f->len, s, n);
+    for (size_t i = 0; i < n; i++)
+        f->mask[f->len + i] = quoted ? 1 : 0;
+    f->len += n;
+    f->text[f->len] = 0;
+    if (quoted)
+        f->had_quoted = 1;
+}
+
+static void cb_fld_appc(CbField *f, char c, int quoted) {
+    cb_fld_reserve(f, 1u);
+    f->text[f->len] = c;
+    f->mask[f->len] = quoted ? 1 : 0;
+    f->len++;
+    f->text[f->len] = 0;
+    if (quoted)
+        f->had_quoted = 1;
+}
+
+struct CbFields {
+CbField *items;
+size_t n;
+size_t cap;
+};
+typedef struct CbFields CbFields;
+static inline void CbFields_drop(CbFields *self);
+static inline CbFields CbFields_ctor(void);
+static inline CbField * CbFields_add(CbFields *self);
+static inline CbField * CbFields_last(CbFields *self);
+static inline CbFields CbFields_ctor(void) {
+CbFields _cplus_self = {0};
+{
+        _cplus_self.items = (CbField *)0;
+        _cplus_self.n = 0;
+        _cplus_self.cap = 0;
+    }
+return _cplus_self;
+}
+static inline void CbFields_drop(CbFields *self)
+{
+        for (size_t i = 0; i < self->n; i++)
+            cb_fld_free(&self->items[i]);
+        free(self->items);
+        self->items = (CbField *)0;
+        self->n = 0;
+        self->cap = 0;
+    }
+static inline CbField * CbFields_add(CbFields *self)
+{
+        if (self->n == self->cap) {
+            size_t nc = self->cap == 0u ? 4u : self->cap * 2u;
+            /* realloc is fine: CbField is POD */
+            self->items = (CbField *)cb_xrealloc((void *)self->items,
+                                                 nc * sizeof(CbField));
+            self->cap = nc;
+        }
+        CbField *f = &self->items[self->n++];
+        cb_fld_init(f);
+        return f;
+    }
+static inline CbField * CbFields_last(CbFields *self)
+{
+        if (self->n == 0u)
+            return CbFields_add(self);
+        return &self->items[self->n - 1u];
+    }
+
+
+typedef struct CbExp {
+    CbShell *sh;
+    CbFields *fields;
+    int quoted;
+    int pattern;
+    int nosplit;
+    int heredoc;
+    int assign_ctx;
+    int depth;
+    int err;
+    char errmsg[256];
+} CbExp;
+
+static void cb_experr(CbExp *e, const char *msg) {
+    if (!e->err) {
+        e->err = 1;
+        snprintf(e->errmsg, sizeof(e->errmsg), "%s", msg);
+    }
+}
+
+static void cb_exp_emit(CbExp *e, const char *s, size_t n, int q) {
+    int qq = (q || e->quoted) ? 1 : 0;
+    if (e->pattern) {
+        CbField *f = CbFields_last(e->fields);
+        for (size_t i = 0; i < n; i++) {
+            char c = s[i];
+            if (qq && (c == '*' || c == '?' || c == '[' || c == ']' ||
+                       c == '\\')) {
+                cb_fld_appc(f, '\\', 0);
+                cb_fld_appc(f, c, 0);
+            } else {
+                cb_fld_appc(f, c, 0);
+            }
+        }
+        return;
+    }
+    if (qq)
+        CbFields_last(e->fields)->keep = 1;
+    cb_fld_app(CbFields_last(e->fields), s, n, qq);
+}
+
+
+static void cb_exp_emitc(CbExp *e, char c, int q) {
+    char buf[2];
+    buf[0] = c;
+    buf[1] = 0;
+    cb_exp_emit(e, buf, 1u, q);
+}
+
+/* ------------------------------------------------------------------ */
+/* Variable lookup                                                     */
+/* ------------------------------------------------------------------ */
+
+/* Returns 1 when the variable exists (value may be ""). Handles the
+ * special parameters that are not stored in the table. */
+static int cb_special_value(CbShell *sh, const char *name, char **out) {
+    *out = (char *)0;
+    if (name[0] == 0)
+        return 0;
+    if (name[1] == 0) {
+        char c = name[0];
+        if (c == '?') {
+            *out = cb_xasprintf("%d", sh->last_status);
+            return 1;
+        }
+        if (c == '$') {
+            *out = cb_xasprintf("%ld", (long)getpid());
+            return 1;
+        }
+        if (c == '#') {
+            *out = cb_xasprintf("%zu", sh->pos.n);
+            return 1;
+        }
+        if (c == '!') {
+            *out = cb_xasprintf("%ld", (long)sh->last_bg);
+            return 1;
+        }
+        if (c == '-') {
+            CbBuf b = {0};
+            if (sh->interactive)
+                CbBuf_appc(&b, 'i');
+            if (sh->opt_e)
+                CbBuf_appc(&b, 'e');
+            if (sh->opt_u)
+                CbBuf_appc(&b, 'u');
+            if (sh->opt_x)
+                CbBuf_appc(&b, 'x');
+            if (sh->opt_n)
+                CbBuf_appc(&b, 'n');
+            if (sh->opt_pipefail)
+                CbBuf_appc(&b, 'P');
+            *out = CbBuf_take(&b);
+            { __typeof__(1) __cplus_ret = (1); CbBuf_drop(&b);  return __cplus_ret;; }
+        CbBuf_drop(&b); 
+}
+        if (c == '0') {
+            *out = cb_xstrdup(sh->arg0);
+            return 1;
+        }
+        if (c == '@' || c == '*')
+            return 0; /* handled by the expander */
+    }
+    if (isdigit((unsigned char)name[0])) {
+        long idx = atol(name);
+        if (idx == 0) {
+            *out = cb_xstrdup(sh->arg0);
+            return 1;
+        }
+        if (idx < 0 || (size_t)idx > sh->pos.n) {
+            if (sh->opt_u) {
+                CbBuf m = {0};
+                CbBuf_appf(&m, "%s: unbound variable", name);
+                /* caller reports */
+            CbBuf_drop(&m); 
+}
+            return 0;
+        }
+        *out = cb_xstrdup(CbStrs_get(&sh->pos, (size_t)idx - 1u));
+        return 1;
+    }
+    if (strcmp(name, "RANDOM") == 0) {
+        sh->rng = sh->rng * 6364136223846793005UL + 1442695040888963407UL;
+        unsigned long v = (sh->rng >> 16) & 0x7fff;
+        *out = cb_xasprintf("%lu", v);
+        return 1;
+    }
+    if (strcmp(name, "SECONDS") == 0) {
+        CbVar *sv = cb_find_var(sh, "SECONDS");
+        if (sv != (CbVar *)0 && sv->is_set) {
+            *out = cb_xstrdup(sv->value != (char *)0 ? sv->value : "0");
+            return 1;
+        }
+        *out = cb_xasprintf("%ld", (long)(time((time_t *)0) - sh->start_time));
+        return 1;
+    }
+    if (strcmp(name, "LINENO") == 0) {
+        *out = cb_xasprintf("%d", sh->lineno > 0 ? sh->lineno : 1);
+        return 1;
+    }
+    if (strcmp(name, "IFS") == 0) {
+        CbVar *iv = cb_find_var(sh, "IFS");
+        if (iv == (CbVar *)0 || !iv->is_set) {
+            *out = cb_xstrdup(" \t\n");
+            return 1;
+        }
+        *out = cb_xstrdup(iv->value != (char *)0 ? iv->value : "");
+        return 1;
+    }
+    return 0;
+}
+
+static int cb_lookup_var(CbShell *sh, const char *name, char **out) {
+    *out = (char *)0;
+    if (cb_special_value(sh, name, out))
+        return 1;
+    CbVar *v = cb_find_var(sh, name);
+    if (v == (CbVar *)0 || !v->is_set)
+        return 0;
+    if (v->kind == CB_VAR_INDEXED) {
+        *out = cb_xstrdup(v->elems.n > 0u ? CbStrs_get(&v->elems, 0) : "");
+        return 1;
+    }
+    if (v->kind == CB_VAR_ASSOC) {
+        *out = cb_xstrdup(v->value != (char *)0 ? v->value : "");
+        return 1;
+    }
+    *out = cb_xstrdup(v->value != (char *)0 ? v->value : "");
+    return 1;
+}
+
+static void cb_exp_unbound(CbExp *e, const char *name) {
+    if (e->sh->opt_u) {
+        CbBuf m = {0};
+        CbBuf_appf(&m, "%s: unbound variable", name);
+        cb_experr(e, CbBuf_cstr(&m));
+        if (!e->sh->interactive)
+            e->sh->flow = 4; /* FLOW_EXIT */
+        if (e->sh->exit_code == 0)
+            e->sh->exit_code = 1;
+    CbBuf_drop(&m); 
+}
+}
+
+/* ------------------------------------------------------------------ */
+/* Brace expansion                                                     */
+/* ------------------------------------------------------------------ */
+
+static int cb_brace_find(const char *s, size_t *bl, size_t *br) {
+    size_t n = strlen(s);
+    size_t i = 0;
+    while (i < n) {
+        char c = s[i];
+        if (c == '\\') {
+            i += 2u;
+            continue;
+        }
+        if (c == '\'') {
+            i++;
+            while (i < n && s[i] != '\'')
+                i++;
+            if (i < n)
+                i++;
+            continue;
+        }
+        if (c == '"') {
+            i++;
+            while (i < n && s[i] != '"') {
+                if (s[i] == '\\')
+                    i++;
+                i++;
+            }
+            if (i < n)
+                i++;
+            continue;
+        }
+        if (c == '$' && i + 1u < n && s[i + 1u] == '{') {
+            /* skip ${...} parameter expansions */
+            int depth = 0;
+            size_t j = i + 1u;
+            while (j < n) {
+                if (s[j] == '{')
+                    depth++;
+                else if (s[j] == '}') {
+                    depth--;
+                    if (depth == 0)
+                        break;
+                }
+                j++;
+            }
+            i = j + 1u;
+            continue;
+        }
+        if (c == '{') {
+            /* find matching close and check for comma / range at depth 1 */
+            int depth = 0;
+            size_t j = i;
+            int has_comma = 0;
+            int has_range = 0;
+            while (j < n) {
+                char d = s[j];
+                if (d == '\\') {
+                    j += 2u;
+                    continue;
+                }
+                if (d == '\'') {
+                    j++;
+                    while (j < n && s[j] != '\'')
+                        j++;
+                    if (j < n)
+                        j++;
+                    continue;
+                }
+                if (d == '"') {
+                    j++;
+                    while (j < n && s[j] != '"') {
+                        if (s[j] == '\\')
+                            j++;
+                        j++;
+                    }
+                    if (j < n)
+                        j++;
+                    continue;
+                }
+                if (d == '{') {
+                    depth++;
+                } else if (d == '}') {
+                    depth--;
+                    if (depth == 0)
+                        break;
+                } else if (depth == 1) {
+                    if (d == ',')
+                        has_comma = 1;
+                    if (d == '.' && j + 1u < n && s[j + 1u] == '.')
+                        has_range = 1;
+                }
+                j++;
+            }
+            if (j < n && (has_comma || has_range)) {
+                *bl = i;
+                *br = j;
+                return 1;
+            }
+            i++;
+            continue;
+        }
+        i++;
+    }
+    return 0;
+}
+
+static void cb_brace_range(const char *content, CbStrs *items) {
+    /* content contains ".." */
+    const char *dd = strstr(content, "..");
+    if (dd == (const char *)0)
+        return;
+    char *a = cb_xstrndup(content, (size_t)(dd - content));
+    const char *bstart = dd + 2;
+    const char *dd2 = strstr(bstart, "..");
+    char *b;
+    long long step = 0;
+    int has_step = 0;
+    if (dd2 != (const char *)0) {
+        b = cb_xstrndup(bstart, (size_t)(dd2 - bstart));
+        step = atoll(dd2 + 2);
+        has_step = 1;
+    } else {
+        b = cb_xstrdup(bstart);
+    }
+    long long lo = atoll(a);
+    long long hi = atoll(b);
+    int numeric = (a[0] != 0 || b[0] != 0);
+    for (int k = 0; (a[k] != 0 && isdigit((unsigned char)a[k])) || (k == 0 && a[0] == '-'); k++) {
+    }
+    /* determine numeric range: both parse fully as integers */
+    char *enda = (char *)0;
+    char *endb = (char *)0;
+    long long na = strtoll(a, &enda, 10);
+    long long nb = strtoll(b, &endb, 10);
+    numeric = (a[0] != 0 && *enda == 0 && b[0] != 0 && *endb == 0);
+    if (numeric) {
+        if (!has_step || step == 0)
+            step = (na <= nb) ? 1 : -1;
+        if (step > 0 && na <= nb) {
+            for (long long v = na; v <= nb; v += step) {
+                CbBuf t = {0};
+                CbBuf_appf(&t, "%lld", v);
+                CbStrs_push(items, CbBuf_cstr(&t));
+            CbBuf_drop(&t); 
+}
+        } else if (step < 0 && na >= nb) {
+            for (long long v = na; v >= nb; v += step) {
+                CbBuf t = {0};
+                CbBuf_appf(&t, "%lld", v);
+                CbStrs_push(items, CbBuf_cstr(&t));
+            CbBuf_drop(&t); 
+}
+        }
+    } else if (a[0] != 0 && a[1] == 0 && b[0] != 0 && b[1] == 0) {
+        int lo_c = (unsigned char)a[0];
+        int hi_c = (unsigned char)b[0];
+        long long st = has_step && step != 0 ? step : (lo_c <= hi_c ? 1 : -1);
+        if (st > 0) {
+            for (int v = lo_c; v <= hi_c; v += (int)st) {
+                char t[2];
+                t[0] = (char)v;
+                t[1] = 0;
+                CbStrs_push(items, t);
+            }
+        } else {
+            for (int v = lo_c; v >= hi_c; v += (int)st) {
+                char t[2];
+                t[0] = (char)v;
+                t[1] = 0;
+                CbStrs_push(items, t);
+            }
+        }
+    }
+    free(a);
+    free(b);
+}
+
+static void cb_brace_expand_rec(const char *s, CbStrs *out, int depth) {
+    size_t bl = 0;
+    size_t br = 0;
+    if (depth > 32 || !cb_brace_find(s, &bl, &br)) {
+        CbStrs_push(out, s);
+        return;
+    }
+    char *content = cb_xstrndup(s + bl + 1u, br - bl - 1u);
+    CbStrs items;
+    CbStrs_init(&items);
+    if (strstr(content, "..") != (const char *)0 &&
+        strchr(content, ',') == (const char *)0) {
+        cb_brace_range(content, &items);
+    } else {
+        /* split at top-level commas */
+        CbBuf cur = {0};
+        int depth_n = 0;
+        for (size_t i = 0; content[i] != 0; i++) {
+            char c = content[i];
+            if (c == '\\' && content[i + 1u] != 0) {
+                CbBuf_appc(&cur, c);
+                CbBuf_appc(&cur, content[i + 1u]);
+                i++;
+                continue;
+            }
+            if (c == '{')
+                depth_n++;
+            else if (c == '}')
+                depth_n--;
+            if (c == ',' && depth_n == 0) {
+                CbStrs_push(&items, CbBuf_cstr(&cur));
+                CbBuf_reset(&cur);
+                continue;
+            }
+            CbBuf_appc(&cur, c);
+        }
+        CbStrs_push(&items, CbBuf_cstr(&cur));
+    CbBuf_drop(&cur); 
+}
+    free(content);
+    if (items.n == 0u) {
+        CbStrs_push(&items, "");
+    }
+    char *pre = cb_xstrndup(s, bl);
+    const char *suf = s + br + 1u;
+    for (size_t i = 0; i < items.n; i++) {
+        CbBuf nb = {0};
+        CbBuf_apps(&nb, pre);
+        CbBuf_apps(&nb, CbStrs_get(&items, i));
+        CbBuf_apps(&nb, suf);
+        cb_brace_expand_rec(CbBuf_cstr(&nb), out, depth + 1);
+    CbBuf_drop(&nb); 
+}
+    free(pre);
+    CbStrs_free_all(&items);
+}
+
+static void cb_brace_expand(const char *s, CbStrs *out) {
+    cb_brace_expand_rec(s, out, 0);
+}
+
+/* ------------------------------------------------------------------ */
+/* Pattern helpers                                                     */
+/* ------------------------------------------------------------------ */
+
+static int cb_pat_has_meta(const char *pat) {
+    for (size_t i = 0; pat[i] != 0; i++) {
+        if (pat[i] == '\\' && pat[i + 1u] != 0) {
+            i++;
+            continue;
+        }
+        if (pat[i] == '*' || pat[i] == '?' || pat[i] == '[')
+            return 1;
+    }
+    return 0;
+}
+
+static char *cb_pat_unescape(const char *pat) {
+    CbBuf b = {0};
+    for (size_t i = 0; pat[i] != 0; i++) {
+        if (pat[i] == '\\' && pat[i + 1u] != 0 &&
+            (pat[i + 1u] == '*' || pat[i + 1u] == '?' || pat[i + 1u] == '[' ||
+             pat[i + 1u] == ']' || pat[i + 1u] == '\\')) {
+            i++;
+            CbBuf_appc(&b, pat[i]);
+        } else {
+            CbBuf_appc(&b, pat[i]);
+        }
+    }
+    { __typeof__(CbBuf_take ( & b )) __cplus_ret = (CbBuf_take ( & b )); CbBuf_drop(&b);  return __cplus_ret;; }
+CbBuf_drop(&b); 
+}
+
+/* Builds the glob pattern string from a field. */
+static char *cb_field_pattern(CbField *f) {
+    CbBuf p = {0};
+    for (size_t i = 0; i < f->len; i++) {
+        char c = f->text[i];
+        if (f->mask[i] && (c == '*' || c == '?' || c == '[' || c == ']' ||
+                           c == '\\')) {
+            CbBuf_appc(&p, '\\');
+            CbBuf_appc(&p, c);
+        } else {
+            CbBuf_appc(&p, c);
+        }
+    }
+    { __typeof__(CbBuf_take ( & p )) __cplus_ret = (CbBuf_take ( & p )); CbBuf_drop(&p);  return __cplus_ret;; }
+CbBuf_drop(&p); 
+}
+
+/* ------------------------------------------------------------------ */
+/* Parameter expansion                                                 */
+/* ------------------------------------------------------------------ */
+
+static void cb_exp_segment(CbExp *e, const char *s, size_t n);
+
+/* Expand the raw text of a word in no-split/no-glob mode to one string. */
+static int cb_expand_plain(CbShell *sh, const char *raw, int pattern, char **out);
+static int cb_expand_plain_ctx(CbShell *sh, const char *raw, int pattern, int quoted, int heredoc, char **out);
+
+static void cb_exp_tilde(CbExp *e, const char *s, size_t n, size_t *ip) {
+    /* s[*ip] == '~' */
+    size_t j = *ip + 1u;
+    while (j < n && s[j] != '/')
+        j++;
+    char *user = cb_xstrndup(s + *ip + 1u, j - *ip - 1u);
+    char *home = (char *)0;
+    if (user[0] == 0) {
+        home = cb_getenv_copy("HOME");
+        if (home == (char *)0)
+            home = cb_xstrdup("");
+    } else if (strcmp(user, "+") == 0) {
+        home = cb_getenv_copy("PWD");
+    } else if (strcmp(user, "-") == 0) {
+        home = cb_getenv_copy("OLDPWD");
+    } else {
+        struct passwd *pw = getpwnam(user);
+        if (pw != (struct passwd *)0)
+            home = cb_xstrdup(pw->pw_dir);
+    }
+    if (home == (char *)0) {
+        /* leave untouched */
+        cb_exp_emitc(e, '~', 1);
+        free(user);
+        *ip = *ip + 1u;
+        return;
+    }
+    cb_exp_emit(e, home, strlen(home), 1);
+    free(home);
+    free(user);
+    *ip = j;
+}
+
+static void cb_exp_value(CbExp *e, const char *val, int quoted) {
+    if (val == (const char *)0)
+        return;
+    if (e->pattern) {
+        cb_exp_emit(e, val, strlen(val), quoted);
+        return;
+    }
+    int q = quoted || e->quoted;
+    if (q)
+        CbFields_last(e->fields)->keep = 1;
+    cb_fld_app(CbFields_last(e->fields), val, strlen(val), q);
+}
+
+/* Handles $@ / $* for positional parameters. */
+static void cb_exp_at(CbExp *e, int star) {
+    CbShell *sh = e->sh;
+    if (e->quoted) {
+        char *ifs = (char *)0;
+        cb_lookup_var(sh, "IFS", &ifs);
+        char sep = (ifs != (char *)0 && ifs[0] != 0) ? ifs[0] : ' ';
+        free(ifs);
+        if (star) {
+            CbBuf b = {0};
+            for (size_t i = 0; i < sh->pos.n; i++) {
+                if (i > 0u)
+                    CbBuf_appc(&b, sep);
+                CbBuf_apps(&b, CbStrs_get(&sh->pos, i));
+            }
+            CbFields_last(e->fields)->keep = 1;
+            cb_fld_app(CbFields_last(e->fields), CbBuf_cstr(&b), b.len, 1);
+        CbBuf_drop(&b); 
+} else {
+            for (size_t i = 0; i < sh->pos.n; i++) {
+                if (i == 0u) {
+                    cb_fld_app(CbFields_last(e->fields), CbStrs_get(&sh->pos, i),
+                               strlen(CbStrs_get(&sh->pos, i)), 1);
+                } else {
+                    CbField *nf = CbFields_add(e->fields);
+                    cb_fld_app(nf, CbStrs_get(&sh->pos, i), strlen(CbStrs_get(&sh->pos, i)), 1);
+                }
+            }
+        }
+        return;
+    }
+    /* unquoted: join with spaces, then splitting handles separation */
+    for (size_t i = 0; i < sh->pos.n; i++) {
+        if (i > 0u)
+            cb_fld_appc(CbFields_last(e->fields), ' ', 0);
+        cb_fld_app(CbFields_last(e->fields), CbStrs_get(&sh->pos, i),
+                   strlen(CbStrs_get(&sh->pos, i)), 0);
+    }
+}
+
+typedef struct CbArrView {
+    int valid;
+    int is_all;       /* @ or * */
+    int is_keys;      /* ${!arr[@]} */
+    int is_assoc;
+    CbStrs values;    /* selected scalar value(s) */
+    CbStrs keys;
+} CbArrView;
+
+static void cb_arrview_free(CbArrView *v) {
+    CbStrs_free_all(&v->values);
+    CbStrs_free_all(&v->keys);
+}
+
+/* Resolves an array subscript against a variable. */
+static void cb_arr_lookup(CbShell *sh, const char *name, const char *sub,
+                          CbArrView *view, CbExp *e) {
+    view->valid = 0;
+    view->is_all = 0;
+    view->is_assoc = 0;
+    CbStrs_init(&view->values);
+    CbStrs_init(&view->keys);
+    CbVar *v = cb_find_var(sh, name);
+    char *sub_step = cb_xstrdup(sub);
+    /* trim spaces */
+    size_t sl = strlen(sub_step);
+    while (sl > 0u && (sub_step[sl - 1u] == ' ' || sub_step[sl - 1u] == '\t'))
+        sub_step[--sl] = 0;
+    size_t off = 0;
+    while (sub_step[off] == ' ' || sub_step[off] == '\t')
+        off++;
+    const char *subc = sub_step + off;
+    if (v == (CbVar *)0 || !v->is_set) {
+        view->valid = 1;
+        if (strcmp(subc, "@") == 0 || strcmp(subc, "*") == 0)
+            view->is_all = 1;
+        free(sub_step);
+        return;
+    }
+    view->is_assoc = (v->kind == CB_VAR_ASSOC);
+    if (strcmp(subc, "@") == 0 || strcmp(subc, "*") == 0) {
+        view->valid = 1;
+        view->is_all = 1;
+        if (v->kind == CB_VAR_ASSOC) {
+            for (size_t i = 0; i < v->keys.n; i++) {
+                CbStrs_push(&view->keys, CbStrs_get(&v->keys, i));
+                CbStrs_push(&view->values, CbStrs_get(&v->vals, i));
+            }
+        } else if (v->kind == CB_VAR_INDEXED) {
+            for (size_t i = 0; i < v->elems.n; i++) {
+                CbBuf kb = {0};
+                CbBuf_appf(&kb, "%zu", i);
+                CbStrs_push(&view->keys, CbBuf_cstr(&kb));
+                CbStrs_push(&view->values, CbStrs_get(&v->elems, i));
+            CbBuf_drop(&kb); 
+}
+        } else if (v->value != (char *)0) {
+            CbStrs_push(&view->keys, "0");
+            CbStrs_push(&view->values, v->value);
+        }
+        free(sub_step);
+        return;
+    }
+    if (v->kind == CB_VAR_ASSOC) {
+        /* key may be quoted or hold expansions */
+        CbBuf key = {0};
+        char *kexp = (char *)0;
+        cb_expand_plain(sh, subc, 0, &kexp);
+        const char *rawkey = kexp != (char *)0 ? kexp : subc;
+        size_t kl = strlen(rawkey);
+        if (kl >= 2u && (rawkey[0] == '"' || rawkey[0] == '\'') &&
+            rawkey[kl - 1u] == rawkey[0]) {
+            CbBuf_app(&key, rawkey + 1u, kl - 2u);
+        } else {
+            CbBuf_apps(&key, rawkey);
+        }
+        free(kexp);
+        view->valid = 1;
+        for (size_t k = 0; k < v->keys.n; k++) {
+            if (strcmp(CbStrs_get(&v->keys, k), CbBuf_cstr(&key)) == 0) {
+                CbStrs_push(&view->keys, CbStrs_get(&v->keys, k));
+                CbStrs_push(&view->values, CbStrs_get(&v->vals, k));
+            }
+        }
+        free(sub_step);
+        { CbBuf_drop(&key); return; }
+    CbBuf_drop(&key); 
+}
+    /* indexed: arithmetic subscript */
+    long long idx = 0;
+    char err[160];
+    char *expanded = (char *)0;
+    cb_expand_plain(sh, subc, 0, &expanded);
+    if (cb_arith_eval(sh, expanded != (char *)0 ? expanded : "0", &idx, err,
+                      sizeof(err)) != 0) {
+        cb_experr(e, err);
+        free(expanded);
+        free(sub_step);
+        view->valid = 0;
+        return;
+    }
+    free(expanded);
+    free(sub_step);
+    view->valid = 1;
+    if (v->kind == CB_VAR_INDEXED) {
+        if (idx < 0)
+            idx += (long long)v->elems.n;
+        if (idx >= 0 && (size_t)idx < v->elems.n) {
+            CbBuf kb = {0};
+            CbBuf_appf(&kb, "%lld", idx);
+            CbStrs_push(&view->keys, CbBuf_cstr(&kb));
+            CbStrs_push(&view->values, CbStrs_get(&v->elems, (size_t)idx));
+        CbBuf_drop(&kb); 
+}
+    } else {
+        if (idx == 0 && v->value != (char *)0) {
+            CbStrs_push(&view->keys, "0");
+            CbStrs_push(&view->values, v->value);
+        }
+    }
+}
+
+static void cb_exp_at_array(CbExp *e, CbArrView *view, int star, int quoted) {
+    if (e->quoted || quoted) {
+        if (star) {
+            char *ifs = (char *)0;
+            cb_lookup_var(e->sh, "IFS", &ifs);
+            char sep = (ifs != (char *)0 && ifs[0] != 0) ? ifs[0] : ' ';
+            free(ifs);
+            CbBuf b = {0};
+            for (size_t i = 0; i < view->values.n; i++) {
+                if (i > 0u)
+                    CbBuf_appc(&b, sep);
+                CbBuf_apps(&b, CbStrs_get(&view->values, i));
+            }
+            CbFields_last(e->fields)->keep = 1;
+            if (e->pattern)
+                cb_exp_emit(e, CbBuf_cstr(&b), b.len, 1);
+            else
+                cb_fld_app(CbFields_last(e->fields), CbBuf_cstr(&b), b.len, 1);
+        CbBuf_drop(&b); 
+} else {
+            for (size_t i = 0; i < view->values.n; i++) {
+                if (i == 0u) {
+                    if (e->pattern)
+                        cb_exp_emit(e, CbStrs_get(&view->values, i),
+                                    strlen(CbStrs_get(&view->values, i)), 1);
+                    else
+                        cb_fld_app(CbFields_last(e->fields), CbStrs_get(&view->values, i),
+                                   strlen(CbStrs_get(&view->values, i)), 1);
+                } else {
+                    CbField *nf = CbFields_add(e->fields);
+                    cb_fld_app(nf, CbStrs_get(&view->values, i),
+                               strlen(CbStrs_get(&view->values, i)), 1);
+                }
+            }
+        }
+        return;
+    }
+    for (size_t i = 0; i < view->values.n; i++) {
+        if (i > 0u)
+            cb_fld_appc(CbFields_last(e->fields), ' ', 0);
+        cb_fld_app(CbFields_last(e->fields), CbStrs_get(&view->values, i),
+                   strlen(CbStrs_get(&view->values, i)), 0);
+    }
+}
+
+/* Applies ${var/pat/rep}, ${var//pat/rep}, ${var/#pat/rep}, ${var/%pat/rep} */
+static char *cb_exp_replace(CbShell *sh, const char *val, const char *spec,
+                            int *ok) {
+    *ok = 1;
+    int mode = 0; /* 0 first, 1 all, 2 prefix, 3 suffix */
+    size_t i = 0;
+    if (spec[0] == '/' && spec[1] == '/') {
+        mode = 1;
+        i = 2u;
+    } else if (spec[0] == '/' && spec[1] == '#') {
+        mode = 2;
+        i = 2u;
+    } else if (spec[0] == '/' && spec[1] == '%') {
+        mode = 3;
+        i = 2u;
+    } else if (spec[0] == '/') {
+        mode = 0;
+        i = 1u;
+    } else if (spec[0] == '#') {
+        mode = 2;
+        i = 1u;
+    } else if (spec[0] == '%') {
+        mode = 3;
+        i = 1u;
+    }
+    /* find unescaped '/' separating pattern and replacement */
+    size_t plen = strlen(spec);
+    size_t sep = plen;
+    for (size_t k = i; k < plen; k++) {
+        if (spec[k] == '\\' && k + 1u < plen) {
+            k++;
+            continue;
+        }
+        if (spec[k] == '/') {
+            sep = k;
+            break;
+        }
+    }
+    char *rawpat = cb_xstrndup(spec + i, sep - i);
+    char *rawrep = cb_xstrdup(sep < plen ? spec + sep + 1u : "");
+    char *pat = (char *)0;
+    char *rep = (char *)0;
+    if (cb_expand_plain_ctx(sh, rawpat, 1, 0, 0, &pat) != 0) {
+        free(rawpat);
+        free(rawrep);
+        *ok = 0;
+        return (char *)0;
+    }
+    if (cb_expand_plain_ctx(sh, rawrep, 0, 1, 0, &rep) != 0) {
+        free(rawpat);
+        free(rawrep);
+        free(pat);
+        *ok = 0;
+        return (char *)0;
+    }
+    free(rawpat);
+    free(rawrep);
+    size_t vl = strlen(val);
+    CbBuf out = {0};
+    if (mode == 2) {
+        int m = cb_pat_prefix_len(pat, val);
+        CbBuf_apps(&out, rep);
+        CbBuf_apps(&out, val + m);
+        free(pat);
+        free(rep);
+        { __typeof__(CbBuf_take ( & out )) __cplus_ret = (CbBuf_take ( & out )); CbBuf_drop(&out);  return __cplus_ret;; }
+    }
+    if (mode == 3) {
+        int m = cb_pat_suffix_len(pat, val);
+        CbBuf_app(&out, val, vl - (size_t)m);
+        CbBuf_apps(&out, rep);
+        free(pat);
+        free(rep);
+        { __typeof__(CbBuf_take ( & out )) __cplus_ret = (CbBuf_take ( & out )); CbBuf_drop(&out);  return __cplus_ret;; }
+    }
+    size_t pos = 0;
+    int replaced = 0;
+    while (pos <= vl) {
+        if (replaced && mode == 0) {
+            CbBuf_apps(&out, val + pos);
+            break;
+        }
+        /* try longest match at pos */
+        int best = -1;
+        for (size_t end = vl + 1u; end > pos; end--) {
+            char *sub = cb_xstrndup(val + pos, end - pos);
+            int m = cb_pat_match(pat, sub);
+            free(sub);
+            if (m) {
+                best = (int)(end - pos);
+                break;
+            }
+        }
+        if (best > 0) {
+            CbBuf_apps(&out, rep);
+            pos += (size_t)best;
+            replaced = 1;
+            if (mode == 0) {
+                CbBuf_apps(&out, val + pos);
+                break;
+            }
+        } else {
+            if (pos < vl)
+                CbBuf_appc(&out, val[pos]);
+            pos++;
+        }
+    }
+    free(pat);
+    free(rep);
+    { __typeof__(CbBuf_take ( & out )) __cplus_ret = (CbBuf_take ( & out )); CbBuf_drop(&out);  return __cplus_ret;; }
+CbBuf_drop(&out); 
+}
+
+static void cb_exp_param(CbExp *e, const char *content) {
+    CbShell *sh = e->sh;
+    size_t clen = strlen(content);
+    if (clen == 0u)
+        return;
+    int length_mode = 0;
+    int indirect = 0;
+    size_t i = 0;
+    /* length: ${#var}; indirect: ${!var} */
+    if (content[0] == '#' && clen > 1u && content[1] != 0 &&
+        !(content[1] == '}' )) {
+        /* ${#} alone means $# : handled as special name below */
+        length_mode = 1;
+        i = 1u;
+    } else if (content[0] == '!') {
+        indirect = 1;
+        i = 1u;
+    }
+    /* parse the name */
+    char name[256];
+    size_t nl = 0;
+    if (i < clen && (content[i] == '@' || content[i] == '*' ||
+                     content[i] == '?' || content[i] == '$' ||
+                     content[i] == '#' || content[i] == '!' ||
+                     content[i] == '-')) {
+        name[nl++] = content[i++];
+    } else if (i < clen && isdigit((unsigned char)content[i])) {
+        while (i < clen && isdigit((unsigned char)content[i]) && nl < 250u)
+            name[nl++] = content[i++];
+    } else {
+        while (i < clen && (cb_is_name_char(content[i])) && nl < 250u)
+            name[nl++] = content[i++];
+    }
+    name[nl] = 0;
+    if (nl == 0u) {
+        /* ${#} : length of positional param count */
+        char *v = (char *)0;
+        if (cb_special_value(sh, content, &v)) {
+            cb_exp_value(e, v, 1);
+            free(v);
+        }
+        return;
+    }
+    char *sub = (char *)0;
+    if (i < clen && content[i] == '[') {
+        int depth = 1;
+        size_t j = i + 1u;
+        while (j < clen && depth > 0) {
+            if (content[j] == '[')
+                depth++;
+            else if (content[j] == ']') {
+                depth--;
+                if (depth == 0)
+                    break;
+            }
+            j++;
+        }
+        sub = cb_xstrndup(content + i + 1u, j - (i + 1u));
+        i = j + 1u;
+    }
+    const char *rest = content + i; /* operator part */
+
+    /* indirect ${!name}: look up value and use it as a variable name */
+    if (indirect) {
+        if (sub != (char *)0 &&
+            (strcmp(sub, "@") == 0 || strcmp(sub, "*") == 0) &&
+            rest[0] == 0) {
+            /* ${!arr[@]} -> keys of array */
+            CbArrView view;
+            cb_arr_lookup(sh, name, sub, &view, e);
+            if (e->quoted) {
+                for (size_t k = 0; k < view.keys.n; k++) {
+                    if (k == 0u)
+                        cb_fld_app(CbFields_last(e->fields), CbStrs_get(&view.keys, k),
+                                   strlen(CbStrs_get(&view.keys, k)), 1);
+                    else {
+                        CbField *nf = CbFields_add(e->fields);
+                        cb_fld_app(nf, CbStrs_get(&view.keys, k),
+                                   strlen(CbStrs_get(&view.keys, k)), 1);
+                    }
+                }
+            } else {
+                for (size_t k = 0; k < view.keys.n; k++) {
+                    if (k > 0u)
+                        cb_fld_appc(CbFields_last(e->fields), ' ', 0);
+                    cb_fld_app(CbFields_last(e->fields), CbStrs_get(&view.keys, k),
+                               strlen(CbStrs_get(&view.keys, k)), 0);
+                }
+            }
+            cb_arrview_free(&view);
+            free(sub);
+            return;
+        }
+        if (rest[0] == 0 || (rest[0] == '*' && rest[1] == 0) ||
+            (rest[0] == '@' && rest[1] == 0)) {
+            if (rest[0] == '*' || rest[0] == '@') {
+                /* ${!prefix*} / ${!prefix@}: variable names with prefix */
+                CbStrs matches;
+                CbStrs_init(&matches);
+                size_t pl = strlen(name);
+                for (size_t v = 0; v < sh->nvars; v++) {
+                    if (sh->vars[v].is_set &&
+                        strncmp(sh->vars[v].name, name, pl) == 0)
+                        CbStrs_push(&matches, sh->vars[v].name);
+                }
+                CbStrs_sort(&matches);
+                for (size_t k = 0; k < matches.n; k++) {
+                    if (e->quoted && rest[0] == '@') {
+                        if (k == 0u)
+                            cb_fld_app(CbFields_last(e->fields), CbStrs_get(&matches, k),
+                                       strlen(CbStrs_get(&matches, k)), 1);
+                        else {
+                            CbField *nf = CbFields_add(e->fields);
+                            cb_fld_app(nf, CbStrs_get(&matches, k),
+                                       strlen(CbStrs_get(&matches, k)), 1);
+                        }
+                    } else {
+                        if (k > 0u)
+                            cb_fld_appc(CbFields_last(e->fields), ' ', 0);
+                        cb_fld_app(CbFields_last(e->fields), CbStrs_get(&matches, k),
+                                   strlen(CbStrs_get(&matches, k)), 0);
+                    }
+                }
+                CbStrs_free_all(&matches);
+                free(sub);
+                return;
+            }
+            /* ${!name}: name holds the name of the target variable */
+            char *target = (char *)0;
+            if (cb_lookup_var(sh, name, &target)) {
+                cb_exp_param(e, target);
+                free(target);
+            } else if (sh->opt_u) {
+                CbBuf m = {0};
+                CbBuf_appf(&m, "%s: unbound variable", name);
+                cb_experr(e, CbBuf_cstr(&m));
+            CbBuf_drop(&m); 
+}
+            free(sub);
+            return;
+        }
+    }
+
+    /* collect the value(s) */
+    int is_at_all = 0;
+    int have = 0;
+    CbStrs vals;
+    CbStrs_init(&vals);
+    CbStrs keys;
+    CbStrs_init(&keys);
+    int is_array_ctx = 0;
+    if (strcmp(name, "@") == 0 || strcmp(name, "*") == 0) {
+        is_at_all = 1;
+        is_array_ctx = 1;
+        for (size_t k = 0; k < sh->pos.n; k++) {
+            CbStrs_push(&vals, CbStrs_get(&sh->pos, k));
+            CbBuf kb = {0};
+            CbBuf_appf(&kb, "%zu", k + 1u);
+            CbStrs_push(&keys, CbBuf_cstr(&kb));
+        CbBuf_drop(&kb); 
+}
+        have = (vals.n > 0u);
+    } else if (sub != (char *)0) {
+        is_array_ctx = 1;
+        CbArrView view;
+        cb_arr_lookup(sh, name, sub, &view, e);
+        if (e->err) {
+            cb_arrview_free(&view);
+            CbStrs_free_all(&vals);
+            CbStrs_free_all(&keys);
+            free(sub);
+            return;
+        }
+        if (view.is_all) {
+            for (size_t k = 0; k < view.values.n; k++) {
+                CbStrs_push(&vals, CbStrs_get(&view.values, k));
+                CbStrs_push(&keys, CbStrs_get(&view.keys, k));
+            }
+            is_at_all = 1;
+            have = 1;
+        } else {
+            for (size_t k = 0; k < view.values.n; k++) {
+                CbStrs_push(&vals, CbStrs_get(&view.values, k));
+                CbStrs_push(&keys, CbStrs_get(&view.keys, k));
+            }
+            have = vals.n > 0u;
+        }
+        cb_arrview_free(&view);
+    } else {
+        char *v = (char *)0;
+        if (cb_lookup_var(sh, name, &v)) {
+            CbStrs_push(&vals, v);
+            have = 1;
+            free(v);
+        } else if (sh->opt_u && name[0] != '@' && name[0] != '*') {
+            CbBuf m = {0};
+            CbBuf_appf(&m, "%s: unbound variable", name);
+            cb_experr(e, CbBuf_cstr(&m));
+        CbBuf_drop(&m); 
+}
+    }
+
+    if (length_mode) {
+        if (is_array_ctx && is_at_all) {
+            CbBuf b = {0};
+            CbBuf_appf(&b, "%zu", vals.n);
+            cb_exp_value(e, CbBuf_cstr(&b), 1);
+        CbBuf_drop(&b); 
+} else {
+            const char *v = have ? CbStrs_get(&vals, 0) : "";
+            CbBuf b = {0};
+            CbBuf_appf(&b, "%zu", strlen(v));
+            cb_exp_value(e, CbBuf_cstr(&b), 1);
+        CbBuf_drop(&b); 
+}
+        CbStrs_free_all(&vals);
+        CbStrs_free_all(&keys);
+        free(sub);
+        return;
+    }
+
+    int quoted_ctx = e->quoted;
+    if (rest[0] == 0) {
+        /* plain value */
+        if (is_at_all) {
+            int star = (strcmp(name, "*") == 0);
+            if (is_array_ctx && sub != (char *)0) {
+                CbArrView view;
+                cb_arr_lookup(sh, name, sub, &view, e);
+                cb_exp_at_array(e, &view, star, quoted_ctx);
+                cb_arrview_free(&view);
+            } else {
+                cb_exp_at(e, star);
+            }
+        } else if (have) {
+            cb_exp_value(e, CbStrs_get(&vals, 0), e->quoted);
+        } else if (quoted_ctx) {
+            CbFields_last(e->fields)->keep = 1;
+        } else if (e->pattern) {
+            /* nothing */
+        }
+        CbStrs_free_all(&vals);
+        CbStrs_free_all(&keys);
+        free(sub);
+        return;
+    }
+
+    /* operator part */
+    /* default/alternate operators */
+    int colon = 0;
+    const char *op = rest;
+    if (op[0] == ':') {
+        colon = 1;
+        op++;
+    }
+    char oc = op[0];
+    if (oc == '-' || oc == '=' || oc == '+' || oc == '?') {
+        const char *word = op + 1;
+        int is_set;
+        if (is_array_ctx) {
+            is_set = have;
+            if (colon && (vals.n == 0u ||
+                          (vals.n == 1u && CbStrs_get(&vals, 0)[0] == 0)))
+                is_set = 0;
+        } else {
+            is_set = have && (!colon || CbStrs_get(&vals, 0)[0] != 0);
+        }
+        if (oc == '-') {
+            if (is_set) {
+                if (is_at_all) {
+                    int star = (strcmp(name, "*") == 0);
+                    if (sub != (char *)0) {
+                        CbArrView view;
+                        cb_arr_lookup(sh, name, sub, &view, e);
+                        cb_exp_at_array(e, &view, star, quoted_ctx);
+                        cb_arrview_free(&view);
+                    } else {
+                        cb_exp_at(e, star);
+                    }
+                } else {
+                    cb_exp_value(e, CbStrs_get(&vals, 0), quoted_ctx);
+                }
+            } else {
+                cb_exp_segment(e, word, strlen(word));
+            }
+        } else if (oc == '+') {
+            if (is_set) {
+                cb_exp_segment(e, word, strlen(word));
+            } else if (quoted_ctx) {
+                CbFields_last(e->fields)->keep = 1;
+            }
+        } else if (oc == '=') {
+            if (is_set) {
+                cb_exp_value(e, CbStrs_get(&vals, 0), quoted_ctx);
+            } else {
+                char *expanded = (char *)0;
+                if (cb_expand_plain(sh, word, 0, &expanded) != 0) {
+                    cb_experr(e, "bad substitution");
+                } else {
+                    CbVar *dv = cb_find_var(sh, name);
+                    if (dv == (CbVar *)0)
+                        dv = cb_get_var(sh, name);
+                    if (dv->flags & CB_V_READONLY) {
+                        CbBuf m = {0};
+                        CbBuf_appf(&m, "%s: readonly variable", name);
+                        cb_experr(e, CbBuf_cstr(&m));
+                    CbBuf_drop(&m); 
+} else {
+                        if (sub != (char *)0 && dv->kind == CB_VAR_ASSOC) {
+                            ar_store_elem(sh, name, 0, sub, 0);
+                            /* store string value into assoc */
+                            for (size_t k = 0; k < dv->keys.n; k++) {
+                                if (strcmp(CbStrs_get(&dv->keys, k), sub) == 0) {
+                                    CbStrs_set_own(&dv->vals, k, cb_xstrdup(expanded));
+                                    dv->is_set = 1;
+                                }
+                            }
+                        } else if (sub != (char *)0) {
+                            long long idx = 0;
+                            char er[64];
+                            if (cb_arith_eval(sh, sub, &idx, er, sizeof(er)) == 0) {
+                                if (dv->kind == CB_VAR_SCALAR && dv->is_set) {
+                                    char *old = dv->value;
+                                    dv->value = (char *)0;
+                                    dv->kind = CB_VAR_INDEXED;
+                                    CbStrs_init(&dv->elems);
+                                    CbStrs_push_own(&dv->elems, old);
+                                }
+                                dv->kind = CB_VAR_INDEXED;
+                                CbStrs_set_own(&dv->elems, idx < 0 ? 0 : (size_t)idx,
+                                                 cb_xstrdup(expanded));
+                                dv->is_set = 1;
+                            }
+                        } else {
+                            free(dv->value);
+                            dv->value = cb_xstrdup(expanded);
+                            dv->is_set = 1;
+                        }
+                        cb_exp_value(e, expanded, quoted_ctx);
+                    }
+                    free(expanded);
+                }
+            }
+        } else if (oc == '?') {
+            if (is_set) {
+                if (is_at_all) {
+                    int star = (strcmp(name, "*") == 0);
+                    if (sub != (char *)0) {
+                        CbArrView view;
+                        cb_arr_lookup(sh, name, sub, &view, e);
+                        cb_exp_at_array(e, &view, star, quoted_ctx);
+                        cb_arrview_free(&view);
+                    } else {
+                        cb_exp_at(e, star);
+                    }
+                } else {
+                    cb_exp_value(e, CbStrs_get(&vals, 0), quoted_ctx);
+                }
+            } else {
+                CbBuf m = {0};
+                CbBuf_appf(&m, "%s: ", name);
+                CbBuf_apps(&m, word[0] != 0 ? word : "parameter null or not set");
+                cb_experr(e, CbBuf_cstr(&m));
+            CbBuf_drop(&m); 
+}
+        }
+        CbStrs_free_all(&vals);
+        CbStrs_free_all(&keys);
+        free(sub);
+        return;
+    }
+
+    /* substring: :offset[:len] */
+    if (colon) {
+        /* op points at the first char after ':' */
+        const char *p = rest + 1;
+        const char *pc = strchr(p, ':');
+        char *off_raw;
+        char *len_raw = (char *)0;
+        if (pc != (const char *)0) {
+            off_raw = cb_xstrndup(p, (size_t)(pc - p));
+            len_raw = cb_xstrdup(pc + 1);
+        } else {
+            off_raw = cb_xstrdup(p);
+        }
+        char *off_exp = (char *)0;
+        char *len_exp = (char *)0;
+        cb_expand_plain(sh, off_raw, 0, &off_exp);
+        if (len_raw != (char *)0)
+            cb_expand_plain(sh, len_raw, 0, &len_exp);
+        long long offset = 0;
+        long long length = -1;
+        char arerr[128];
+        if (cb_arith_eval(sh, off_exp != (char *)0 ? off_exp : "0", &offset,
+                          arerr, sizeof(arerr)) != 0) {
+            CbBuf m = {0};
+            CbBuf_appf(&m, "%s: %s", name, arerr);
+            cb_experr(e, CbBuf_cstr(&m));
+            free(off_raw);
+            free(len_raw);
+            free(off_exp);
+            free(len_exp);
+            CbStrs_free_all(&vals);
+            CbStrs_free_all(&keys);
+            free(sub);
+            { CbBuf_drop(&m); return; }
+        CbBuf_drop(&m); 
+}
+        if (len_exp != (char *)0 && len_exp[0] != 0) {
+            if (cb_arith_eval(sh, len_exp, &length, arerr, sizeof(arerr)) != 0) {
+                CbBuf m = {0};
+                CbBuf_appf(&m, "%s: %s", name, arerr);
+                cb_experr(e, CbBuf_cstr(&m));
+                free(off_raw);
+                free(len_raw);
+                free(off_exp);
+                free(len_exp);
+                CbStrs_free_all(&vals);
+                CbStrs_free_all(&keys);
+                free(sub);
+                { CbBuf_drop(&m); return; }
+            CbBuf_drop(&m); 
+}
+        }
+        free(off_raw);
+        free(len_raw);
+        free(off_exp);
+        free(len_exp);
+        if (is_at_all) {
+            long long total = (long long)vals.n;
+            if (offset < 0)
+                offset += total;
+            if (offset < 0)
+                offset = 0;
+            long long end = total;
+            if (length >= 0 && offset + length < end)
+                end = offset + length;
+            CbStrs slice;
+            CbStrs_init(&slice);
+            for (long long k = offset; k < end && k < total; k++)
+                CbStrs_push(&slice, CbStrs_get(&vals, (size_t)k));
+            if (e->quoted) {
+                for (size_t k = 0; k < slice.n; k++) {
+                    if (k == 0u)
+                        cb_fld_app(CbFields_last(e->fields), CbStrs_get(&slice, k),
+                                   strlen(CbStrs_get(&slice, k)), 1);
+                    else {
+                        CbField *nf = CbFields_add(e->fields);
+                        cb_fld_app(nf, CbStrs_get(&slice, k),
+                                   strlen(CbStrs_get(&slice, k)), 1);
+                    }
+                }
+            } else {
+                for (size_t k = 0; k < slice.n; k++) {
+                    if (k > 0u)
+                        cb_fld_appc(CbFields_last(e->fields), ' ', 0);
+                    cb_fld_app(CbFields_last(e->fields), CbStrs_get(&slice, k),
+                               strlen(CbStrs_get(&slice, k)), 0);
+                }
+            }
+            CbStrs_free_all(&slice);
+        } else {
+            const char *v = have ? CbStrs_get(&vals, 0) : "";
+            long long vl = (long long)strlen(v);
+            if (offset < 0)
+                offset += vl;
+            if (offset < 0)
+                offset = 0;
+            if (offset > vl)
+                offset = vl;
+            long long end = vl;
+            if (length >= 0 && offset + length < end)
+                end = offset + length;
+            if (end < offset)
+                end = offset;
+            char *piece = cb_xstrndup(v + offset, (size_t)(end - offset));
+            cb_exp_value(e, piece, e->quoted);
+            free(piece);
+        }
+        CbStrs_free_all(&vals);
+        CbStrs_free_all(&keys);
+        free(sub);
+        return;
+    }
+
+    /* pattern removal: # ## % %% */
+    if ((oc == '#' && op[1] != '/') || oc == '%') {
+        int longest = (op[1] == oc);
+        const char *pat_raw = op + (longest ? 2 : 1);
+        char *pat = (char *)0;
+        if (cb_expand_plain_ctx(sh, pat_raw, 1, 0, 0, &pat) != 0) {
+            cb_experr(e, "bad substitution");
+            CbStrs_free_all(&vals);
+            CbStrs_free_all(&keys);
+            free(sub);
+            return;
+        }
+        const char *v = have ? CbStrs_get(&vals, 0) : "";
+        size_t vl = strlen(v);
+        size_t cut = 0;
+        if (oc == '#') {
+            int ln = longest ? cb_pat_prefix_len(pat, v)
+                             : cb_pat_prefix_len_short(pat, v);
+            cut = (size_t)ln;
+            char *piece = cb_xstrdup(v + cut);
+            cb_exp_value(e, piece, quoted_ctx);
+            free(piece);
+        } else {
+            int ln = longest ? cb_pat_suffix_len(pat, v)
+                             : cb_pat_suffix_len_short(pat, v);
+            char *piece = cb_xstrndup(v, vl - (size_t)ln);
+            cb_exp_value(e, piece, quoted_ctx);
+            free(piece);
+        }
+        free(pat);
+        CbStrs_free_all(&vals);
+        CbStrs_free_all(&keys);
+        free(sub);
+        return;
+    }
+
+    /* replacement: since rest starts with '/', op skipped it? rest[0] was not ':' so op==rest */
+    if (rest[0] == '/' || (rest[0] == '^' || rest[0] == ',')) {
+        const char *v = have ? CbStrs_get(&vals, 0) : "";
+        if (rest[0] == '/') {
+            int ok = 1;
+            char *nv = cb_exp_replace(sh, v, rest, &ok);
+            if (!ok) {
+                cb_experr(e, "bad substitution");
+            } else {
+                cb_exp_value(e, nv, quoted_ctx);
+            }
+            free(nv);
+        } else {
+            /* case conversion */
+            int all = (rest[1] == rest[0]);
+            int upper = (rest[0] == '^');
+            size_t vl = strlen(v);
+            char *piece = cb_xstrdup(v);
+            if (all) {
+                for (size_t k = 0; k < vl; k++)
+                    piece[k] = upper ? (char)toupper((unsigned char)piece[k])
+                                     : (char)tolower((unsigned char)piece[k]);
+            } else if (vl > 0u) {
+                piece[0] = upper ? (char)toupper((unsigned char)piece[0])
+                                 : (char)tolower((unsigned char)piece[0]);
+            }
+            cb_exp_value(e, piece, quoted_ctx);
+            free(piece);
+        }
+        CbStrs_free_all(&vals);
+        CbStrs_free_all(&keys);
+        free(sub);
+        return;
+    }
+
+    /* fallback: unrecognized operator */
+    cb_experr(e, "bad substitution");
+    CbStrs_free_all(&vals);
+    CbStrs_free_all(&keys);
+    free(sub);
+}
+
+/* ------------------------------------------------------------------ */
+/* Dollar expansion                                                    */
+/* ------------------------------------------------------------------ */
+
+static void cb_exp_dollar(CbExp *e, const char *s, size_t n, size_t *ip) {
+    size_t j = *ip;
+    if (j >= n) {
+        cb_exp_emitc(e, '$', 1);
+        return;
+    }
+    char c = s[j];
+    if (c == '(' && j + 1u < n && s[j + 1u] == '(') {
+        size_t end = cb_scan_parens(s, n, j);
+        if (end <= j + 3u || s[end - 1u] != ')') {
+            cb_experr(e, "syntax error: unterminated arithmetic expansion");
+            *ip = n;
+            return;
+        }
+        size_t ilen = (end - 2u) - (j + 2u);
+        char *inner = cb_xstrndup(s + j + 2u, ilen);
+        /* expand embedded $... inside the arithmetic text first */
+        char *expanded = (char *)0;
+        cb_expand_plain_ctx(e->sh, inner, 0, 1, 0, &expanded);
+        free(inner);
+        long long v = 0;
+        char err[160];
+        if (cb_arith_eval(e->sh, expanded != (char *)0 ? expanded : "", &v,
+                          err, sizeof(err)) != 0) {
+            CbBuf m = {0};
+            CbBuf_apps(&m, err);
+            cb_experr(e, CbBuf_cstr(&m));
+        CbBuf_drop(&m); 
+} else {
+            char buf[32];
+            snprintf(buf, sizeof(buf), "%lld", v);
+            cb_exp_emit(e, buf, strlen(buf), 1);
+        }
+        free(expanded);
+        *ip = end;
+        return;
+    }
+    if (c == '(') {
+        size_t end = cb_scan_parens(s, n, j);
+        if (end <= j + 1u || s[end - 1u] != ')') {
+            cb_experr(e, "syntax error: unterminated command substitution");
+            *ip = n;
+            return;
+        }
+        char *inner = cb_xstrndup(s + j + 1u, (end - 1u) - (j + 1u));
+        char *out = (char *)0;
+        int st = cb_cmdsubst(e->sh, inner, &out);
+        free(inner);
+        if (out == (char *)0)
+            out = cb_xstrdup("");
+        if (!e->quoted) {
+            /* strip trailing newlines */
+            size_t ol = strlen(out);
+            while (ol > 0u && out[ol - 1u] == '\n')
+                out[--ol] = 0;
+        } else {
+            size_t ol = strlen(out);
+            while (ol > 0u && out[ol - 1u] == '\n')
+                out[--ol] = 0;
+        }
+        e->sh->last_status = st;
+        e->sh->subst_status = st;
+        cb_exp_emit(e, out, strlen(out), 0);
+        free(out);
+        *ip = end;
+        return;
+    }
+    if (c == '{') {
+        size_t end = cb_scan_brace_group(s, n, j);
+        if (end <= j + 1u || s[end - 1u] != '}') {
+            cb_experr(e, "syntax error: unterminated parameter expansion");
+            *ip = n;
+            return;
+        }
+        char *inner = cb_xstrndup(s + j + 1u, (end - 1u) - (j + 1u));
+        cb_exp_param(e, inner);
+        free(inner);
+        *ip = end;
+        return;
+    }
+    if (c == '\'' && !e->quoted) {
+        /* ANSI-C quoting $'...' */
+        size_t k = j + 1u;
+        while (k < n && s[k] != '\'') {
+            if (s[k] == '\\' && k + 1u < n)
+                k += 2u;
+            else
+                k++;
+        }
+        if (k >= n) {
+            cb_experr(e, "syntax error: unterminated $'...' string");
+            *ip = n;
+            return;
+        }
+        CbBuf out = {0};
+        size_t p = j + 1u;
+        while (p < k) {
+            if (s[p] != '\\') {
+                CbBuf_appc(&out, s[p++]);
+                continue;
+            }
+            p++;
+            if (p >= k)
+                break;
+            char es = s[p++];
+            switch (es) {
+                case 'n': CbBuf_appc(&out, '\n'); break;
+                case 't': CbBuf_appc(&out, '\t'); break;
+                case 'r': CbBuf_appc(&out, '\r'); break;
+                case 'a': CbBuf_appc(&out, '\a'); break;
+                case 'b': CbBuf_appc(&out, '\b'); break;
+                case 'f': CbBuf_appc(&out, '\f'); break;
+                case 'v': CbBuf_appc(&out, '\v'); break;
+                case '\\': CbBuf_appc(&out, '\\'); break;
+                case '\'': CbBuf_appc(&out, '\''); break;
+                case '"': CbBuf_appc(&out, '"'); break;
+                case 'e':
+                case 'E': CbBuf_appc(&out, 27); break;
+                case 'x': {
+                    int v = 0;
+                    int digits = 0;
+                    while (p < k && digits < 2 &&
+                           isxdigit((unsigned char)s[p])) {
+                        char h = s[p++];
+                        int d = isdigit((unsigned char)h)
+                                    ? h - '0'
+                                    : (tolower((unsigned char)h) - 'a' + 10);
+                        v = v * 16 + d;
+                        digits++;
+                    }
+                    CbBuf_appc(&out, (char)v);
+                    break;
+                }
+                default:
+                    if (es >= '0' && es <= '7') {
+                        int v = es - '0';
+                        int digits = 1;
+                        while (p < k && digits < 3 && s[p] >= '0' &&
+                               s[p] <= '7') {
+                            v = v * 8 + (s[p++] - '0');
+                            digits++;
+                        }
+                        CbBuf_appc(&out, (char)v);
+                    } else {
+                        CbBuf_appc(&out, '\\');
+                        CbBuf_appc(&out, es);
+                    }
+                    break;
+            }
+        }
+        CbFields_last(e->fields)->keep = 1;
+        if (e->pattern) {
+            cb_exp_emit(e, CbBuf_cstr(&out), out.len, 1);
+        } else {
+            cb_fld_app(CbFields_last(e->fields), CbBuf_cstr(&out), out.len, 1);
+        }
+        *ip = k + 1u;
+        { CbBuf_drop(&out); return; }
+    CbBuf_drop(&out); 
+}
+    if (c == '"' && !e->quoted) {
+        /* $"..." locale string: treat like a double-quoted section */
+        size_t end = cb_scan_dquote(s, n, j + 1u);
+        if (end <= j + 2u) {
+            *ip = end;
+            return;
+        }
+        char *inner = cb_xstrndup(s + j + 2u, (end - 2u) - (j + 2u));
+        int saved = e->quoted;
+        e->quoted = 1;
+        cb_exp_segment(e, inner, strlen(inner));
+        e->quoted = saved;
+        free(inner);
+        *ip = end;
+        return;
+    }
+    if (cb_is_name_start(c)) {
+        size_t k = j;
+        while (k < n && cb_is_name_char(s[k]))
+            k++;
+        char *name = cb_xstrndup(s + j, k - j);
+        if (strcmp(name, "@") != 0 && strcmp(name, "*") != 0) {
+            char *v = (char *)0;
+            if (cb_lookup_var(e->sh, name, &v)) {
+                cb_exp_value(e, v, e->quoted);
+                free(v);
+            } else {
+                cb_exp_unbound(e, name);
+                if (e->quoted)
+                    CbFields_last(e->fields)->keep = 2;
+            }
+        } else {
+            free(name);
+            name = cb_xstrdup(s + j);
+            name[1] = 0;
+            cb_exp_at(e, strcmp(name, "*") == 0);
+        }
+        free(name);
+        *ip = k;
+        return;
+    }
+    if (isdigit((unsigned char)c)) {
+        char nm[2];
+        nm[0] = c;
+        nm[1] = 0;
+        char *v = (char *)0;
+        if (cb_lookup_var(e->sh, nm, &v)) {
+            cb_exp_value(e, v, e->quoted);
+            free(v);
+        } else {
+            cb_exp_unbound(e, nm);
+            if (e->quoted)
+                CbFields_last(e->fields)->keep = 1;
+        }
+        *ip = j + 1u;
+        return;
+    }
+    if (c == '@' || c == '*' || c == '?' || c == '$' || c == '#' ||
+        c == '!' || c == '-') {
+        if (c == '@' || c == '*') {
+            cb_exp_at(e, c == '*');
+            *ip = j + 1u;
+            return;
+        }
+        char nm[2];
+        nm[0] = c;
+        nm[1] = 0;
+        char *v = (char *)0;
+        cb_special_value(e->sh, nm, &v);
+        if (v != (char *)0) {
+            cb_exp_value(e, v, e->quoted);
+            free(v);
+        }
+        *ip = j + 1u;
+        return;
+    }
+    cb_exp_emitc(e, '$', 1);
+    *ip = j + 1u;
+}
+
+static void cb_exp_backtick(CbExp *e, const char *s, size_t n, size_t *ip) {
+    /* s[*ip] == '`' */
+    size_t end = cb_scan_backtick(s, n, *ip + 1u);
+    if (end <= *ip + 1u || s[end - 1u] != '`') {
+        cb_experr(e, "syntax error: unterminated backquote");
+        *ip = n;
+        return;
+    }
+    CbBuf inner = {0};
+    for (size_t k = *ip + 1u; k + 1u < end; k++) {
+        if (s[k] == '\\' && k + 2u < end &&
+            (s[k + 1u] == '$' || s[k + 1u] == '`' || s[k + 1u] == '\\')) {
+            CbBuf_appc(&inner, s[k + 1u]);
+            k++;
+            continue;
+        }
+        CbBuf_appc(&inner, s[k]);
+    }
+    char *out = (char *)0;
+    int st = cb_cmdsubst(e->sh, CbBuf_cstr(&inner), &out);
+    free(CbBuf_take(&inner));
+    if (out == (char *)0)
+        out = cb_xstrdup("");
+    size_t ol = strlen(out);
+    while (ol > 0u && out[ol - 1u] == '\n')
+        out[--ol] = 0;
+    e->sh->last_status = st;
+    e->sh->subst_status = st;
+    cb_exp_emit(e, out, strlen(out), 0);
+    free(out);
+    *ip = end;
+CbBuf_drop(&inner); 
+}
+
+static int cb_raw_only_at(const char *s, size_t n) {
+    /* true when the quoted content is exactly "$@" or "${arr[@]}" */
+    if (n == 2u && s[0] == '$' && s[1] == '@')
+        return 1;
+    if (n > 6u && s[0] == '$' && s[1] == '{' && s[n - 1u] == '}') {
+        const char *inner = s + 2u;
+        size_t il = n - 3u;
+        if (il > 3u && strcmp(inner + il - 3u, "[@]") == 0)
+            return 1;
+    }
+    return 0;
+}
+
+static void cb_exp_segment(CbExp *e, const char *s, size_t n) {
+    size_t i = 0;
+    while (i < n) {
+        char c = s[i];
+        if (e->heredoc) {
+            if (c == '\\' && i + 1u < n &&
+                (s[i + 1u] == '$' || s[i + 1u] == '`' ||
+                 s[i + 1u] == '\\' || s[i + 1u] == '\n')) {
+                if (s[i + 1u] != '\n')
+                    cb_exp_emitc(e, s[i + 1u], 1);
+                i += 2u;
+                continue;
+            }
+            if (c == '$') {
+                i++;
+                cb_exp_dollar(e, s, n, &i);
+                continue;
+            }
+            if (c == '`') {
+                cb_exp_backtick(e, s, n, &i);
+                continue;
+            }
+            cb_exp_emitc(e, c, 1);
+            i++;
+            continue;
+        }
+        if (c == '\\') {
+            if (!e->quoted) {
+                if (i + 1u < n) {
+                    if (s[i + 1u] != '\n')
+                        cb_exp_emitc(e, s[i + 1u], 1);
+                    i += 2u;
+                } else {
+                    cb_exp_emitc(e, '\\', 1);
+                    i++;
+                }
+                continue;
+            }
+            if (i + 1u < n && (s[i + 1u] == '$' || s[i + 1u] == '`' ||
+                               s[i + 1u] == '"' || s[i + 1u] == '\\')) {
+                cb_exp_emitc(e, s[i + 1u], 0);
+                i += 2u;
+                continue;
+            }
+            if (i + 1u < n && s[i + 1u] == '\n') {
+                i += 2u;
+                continue;
+            }
+            cb_exp_emitc(e, '\\', 0);
+            i++;
+            continue;
+        }
+        if (c == '\'' && !e->quoted) {
+            size_t k = i + 1u;
+            while (k < n && s[k] != '\'')
+                k++;
+            if (k >= n) {
+                cb_experr(e, "syntax error: unterminated single quote");
+                return;
+            }
+            CbFields_last(e->fields)->keep = 1;
+            if (e->pattern) {
+                for (size_t p = i + 1u; p < k; p++) {
+                    char ch = s[p];
+                    if (ch == '*' || ch == '?' || ch == '[' || ch == ']' ||
+                        ch == '\\') {
+                        cb_fld_appc(CbFields_last(e->fields), '\\', 0);
+                    }
+                    cb_fld_appc(CbFields_last(e->fields), ch, 0);
+                }
+            } else {
+                cb_fld_app(CbFields_last(e->fields), s + i + 1u, k - (i + 1u), 1);
+            }
+            i = k + 1u;
+            continue;
+        }
+        if (c == '"' && !e->quoted) {
+            size_t end = cb_scan_dquote(s, n, i + 1u);
+            if (end < i + 2u || s[end - 1u] != '"') {
+                cb_experr(e, "syntax error: unterminated double quote");
+                return;
+            }
+            size_t ilen = (end - 1u) - (i + 1u);
+            int only_at = cb_raw_only_at(s + i + 1u, ilen);
+            int saved = e->quoted;
+            e->quoted = 1;
+            if (!only_at)
+                CbFields_last(e->fields)->keep = 1;
+            size_t before = CbFields_last(e->fields)->len;
+            cb_exp_segment(e, s + i + 1u, ilen);
+            if (!only_at && CbFields_last(e->fields)->len == before &&
+                !e->heredoc) {
+                /* e.g. "$empty": keep the empty field */
+                CbFields_last(e->fields)->keep = 1;
+            }
+            e->quoted = saved;
+            i = end;
+            continue;
+        }
+        if ((c == '<' || c == '>') && !e->quoted && i + 1u < n &&
+            s[i + 1u] == '(') {
+            size_t pend = cb_scan_parens(s, n, i + 1u);
+            if (pend > i + 2u && s[pend - 1u] == ')') {
+                char *inner = cb_xstrndup(s + i + 2u, (pend - 1u) - (i + 2u));
+                char *path = (char *)0;
+                if (cb_procsubst(e->sh, inner, c == '>', &path) == 0 &&
+                    path != (char *)0) {
+                    cb_exp_emit(e, path, strlen(path), 1);
+                    free(path);
+                }
+                free(inner);
+                i = pend;
+                continue;
+            }
+        }
+        if (c == '$') {
+            i++;
+            cb_exp_dollar(e, s, n, &i);
+            continue;
+        }
+        if (c == '`') {
+            cb_exp_backtick(e, s, n, &i);
+            continue;
+        }
+        if (c == '~' && !e->quoted &&
+            (i == 0u || (e->assign_ctx && s[i - 1u] == '=') ||
+             (e->assign_ctx && s[i - 1u] == ':'))) {
+            cb_exp_tilde(e, s, n, &i);
+            continue;
+        }
+        if (e->pattern) {
+            if (c == '*' || c == '?' || c == '[' || c == ']') {
+                cb_fld_appc(CbFields_last(e->fields), c, 0);
+            } else {
+                cb_fld_appc(CbFields_last(e->fields), c, 0);
+            }
+            i++;
+            continue;
+        }
+        cb_exp_emitc(e, c, 0);
+        i++;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Pathname globbing                                                   */
+/* ------------------------------------------------------------------ */
+
+static void cb_glob_dir(CbShell *sh, const char *dirpath, const char *pat,
+                        CbStrs *out) {
+    DIR *d = opendir(dirpath);
+    if (d == (DIR *)0)
+        return;
+    CbStrs names;
+    CbStrs_init(&names);
+    struct dirent *ent;
+    while ((ent = readdir(d)) != (struct dirent *)0) {
+        const char *nm = ent->d_name;
+        if (strcmp(nm, ".") == 0 || strcmp(nm, "..") == 0)
+            continue;
+        if (nm[0] == '.' && !sh->shopt_dotglob) {
+            /* leading dot only matches when the pattern starts with a
+             * literal dot */
+            if (pat[0] != '.')
+                continue;
+        }
+        if (cb_pat_match(pat, nm))
+            CbStrs_push(&names, nm);
+    }
+    closedir(d);
+    CbStrs_sort(&names);
+    for (size_t i = 0; i < names.n; i++)
+        CbStrs_push(out, CbStrs_get(&names, i));
+    CbStrs_free_all(&names);
+}
+
+static void cb_glob_rec(CbShell *sh, const char *prefix, const char *rest,
+                        CbStrs *out, int depth) {
+    if (depth > 64)
+        return;
+    if (rest[0] == 0) {
+        CbStrs_push(out, prefix);
+        return;
+    }
+    /* find next unescaped '/' */
+    size_t i = 0;
+    int slashes = 0;
+    size_t seplen = 0;
+    int has_meta = 0;
+    CbBuf pat = {0};
+    while (rest[i] != 0) {
+        if (rest[i] == '\\' && rest[i + 1u] != 0) {
+            CbBuf_appc(&pat, rest[i]);
+            CbBuf_appc(&pat, rest[i + 1u]);
+            i += 2u;
+            continue;
+        }
+        if (rest[i] == '/') {
+            slashes = 1;
+            break;
+        }
+        if (rest[i] == '*' || rest[i] == '?' || rest[i] == '[')
+            has_meta = 1;
+        CbBuf_appc(&pat, rest[i]);
+        i++;
+    }
+    if (slashes) {
+        while (rest[i] == '/') {
+            i++;
+            seplen++;
+        }
+    }
+    const char *tail = rest + i;
+    if (pat.len == 0u) {
+        /* leading slashes or repeated slashes: append them literally */
+        if (prefix[0] == 0) {
+            CbBuf np = {0};
+            CbBuf_appn(&np, '/', seplen);
+            /* collapse repeated leading slashes to one */
+            CbBuf_reset(&np);
+            CbBuf_appc(&np, '/');
+            if (tail[0] == 0)
+                CbStrs_push(out, "/");
+            else
+                cb_glob_rec(sh, "/", tail, out, depth + 1);
+        CbBuf_drop(&np); 
+} else {
+            CbBuf np = {0};
+            CbBuf_apps(&np, prefix);
+            CbBuf_appn(&np, '/', seplen);
+            if (tail[0] == 0)
+                CbStrs_push(out, CbBuf_cstr(&np));
+            else
+                cb_glob_rec(sh, CbBuf_cstr(&np), tail, out, depth + 1);
+        CbBuf_drop(&np); 
+}
+        { CbBuf_drop(&pat); return; }
+    }
+    int literal = !has_meta;
+    if (literal) {
+        char *lit = cb_pat_unescape(CbBuf_cstr(&pat));
+        CbBuf np = {0};
+        if (prefix[0] == 0)
+            CbBuf_apps(&np, lit);
+        else if (strcmp(prefix, "/") == 0)
+            CbBuf_appf(&np, "/%s", lit);
+        else
+            CbBuf_appf(&np, "%s/%s", prefix, lit);
+        struct stat st;
+        int ok = 0;
+        if (strchr(lit, '*') == (char *)0) {
+            if (slashes) {
+                ok = (stat(CbBuf_cstr(&np), &st) == 0 && S_ISDIR(st.st_mode));
+            } else {
+                ok = (lstat(CbBuf_cstr(&np), &st) == 0);
+            }
+        }
+        if (ok) {
+            if (tail[0] == 0)
+                CbStrs_push(out, CbBuf_cstr(&np));
+            else
+                cb_glob_rec(sh, CbBuf_cstr(&np), tail, out, depth + 1);
+        }
+        free(lit);
+        { CbBuf_drop(&np); CbBuf_drop(&pat); return; }
+    CbBuf_drop(&np); 
+}
+    CbStrs matches;
+    CbStrs_init(&matches);
+    const char *dir = prefix[0] == 0 ? "." : prefix;
+    if (dir[0] == 0)
+        dir = ".";
+    CbStrs names;
+    CbStrs_init(&names);
+    cb_glob_dir(sh, dir, CbBuf_cstr(&pat), &names);
+    for (size_t k = 0; k < names.n; k++) {
+        CbBuf np = {0};
+        if (prefix[0] == 0)
+            CbBuf_apps(&np, CbStrs_get(&names, k));
+        else if (strcmp(prefix, "/") == 0)
+            CbBuf_appf(&np, "/%s", CbStrs_get(&names, k));
+        else
+            CbBuf_appf(&np, "%s/%s", prefix, CbStrs_get(&names, k));
+        const char *full = CbBuf_cstr(&np);
+        if (tail[0] == 0) {
+            struct stat st;
+            if (lstat(full, &st) == 0)
+                CbStrs_push(&matches, full);
+        } else {
+            struct stat st;
+            if (stat(full, &st) == 0 && S_ISDIR(st.st_mode))
+                cb_glob_rec(sh, full, tail, &matches, depth + 1);
+        }
+    CbBuf_drop(&np); 
+}
+    CbStrs_free_all(&names);
+    CbStrs_sort(&matches);
+    for (size_t k = 0; k < matches.n; k++)
+        CbStrs_push(out, CbStrs_get(&matches, k));
+    CbStrs_free_all(&matches);
+CbBuf_drop(&pat); 
+}
+
+/* Expands a glob pattern; returns 1 when at least one path matched. */
+static int cb_glob_expand(CbShell *sh, const char *pat, CbStrs *out) {
+    if (!cb_pat_has_meta(pat))
+        return 0;
+    CbStrs tmp;
+    CbStrs_init(&tmp);
+    cb_glob_rec(sh, "", pat, &tmp, 0);
+    if (tmp.n == 0u) {
+        CbStrs_free_all(&tmp);
+        return 0;
+    }
+    for (size_t i = 0; i < tmp.n; i++)
+        CbStrs_push(out, CbStrs_get(&tmp, i));
+    CbStrs_free_all(&tmp);
+    return 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* Split + glob driver                                                 */
+/* ------------------------------------------------------------------ */
+
+static char *cb_ifs_value(CbShell *sh) {
+    char *ifs = (char *)0;
+    cb_lookup_var(sh, "IFS", &ifs);
+    if (ifs == (char *)0)
+        ifs = cb_xstrdup(" \t\n");
+    return ifs;
+}
+
+static void cb_split_one_field(CbShell *sh, CbField *f, const char *ifs,
+                               int do_split, int do_glob, CbStrs *out) {
+    if (!do_split) {
+        char *pat = cb_field_pattern(f);
+        if (do_glob && cb_pat_has_meta(pat)) {
+            if (cb_glob_expand(sh, pat, out)) {
+                free(pat);
+                return;
+            }
+            if (sh->shopt_nullglob) {
+                free(pat);
+                return;
+            }
+        }
+        char *plain = cb_pat_unescape(pat);
+        free(pat);
+        if (plain[0] != 0 || f->keep || f->had_quoted)
+            CbStrs_push_own(out, plain);
+        else
+            free(plain);
+        return;
+    }
+    /* field splitting */
+    CbBuf piece = {0};
+    CbBuf pmask = {0};
+    int piece_quoted = 0;
+    size_t piece_idx = 0;
+    for (size_t i = 0; i <= f->len; i++) {
+        int at_end = (i == f->len);
+        char c = at_end ? 0 : f->text[i];
+        int delim = 0;
+        if (!at_end && f->mask[i] == 0 && strchr(ifs, c) != (const char *)0)
+            delim = 1;
+        if (at_end || delim) {
+            int keep_piece = (piece.len > 0u) || piece_quoted ||
+                             (piece_idx == 0u && f->keep);
+            int nonws_delim = delim && !(strchr(" \t\n", c) != (const char *)0 &&
+                                         strchr(ifs, c) != (const char *)0);
+            if (keep_piece || nonws_delim) {
+                /* build the glob pattern string from the quoted mask */
+                CbBuf pat = {0};
+                for (size_t k = 0; k < piece.len; k++) {
+                    char ch = piece.data[k];
+                    if (pmask.data[k] == '1' &&
+                        (ch == '*' || ch == '?' || ch == '[' || ch == ']' ||
+                         ch == '\\')) {
+                        CbBuf_appc(&pat, '\\');
+                    }
+                    CbBuf_appc(&pat, ch);
+                }
+                int gmeta = (do_glob && cb_pat_has_meta(CbBuf_cstr(&pat)));
+                int gmatched = 0;
+                if (gmeta && cb_glob_expand(sh, CbBuf_cstr(&pat), out))
+                    gmatched = 1;
+                if (gmeta && !gmatched && sh->shopt_nullglob) {
+                    CbBuf_reset(&piece);
+                    CbBuf_reset(&pmask);
+                    piece_quoted = 0;
+                    piece_idx++;
+                } else if (gmatched) {
+                    CbBuf_reset(&piece);
+                    CbBuf_reset(&pmask);
+                    piece_quoted = 0;
+                    piece_idx++;
+                } else {
+                    char *plain = cb_pat_unescape(CbBuf_cstr(&pat));
+                    if (plain[0] != 0 || piece_quoted ||
+                        (piece_idx == 0u && f->keep))
+                        CbStrs_push_own(out, plain);
+                    else
+                        free(plain);
+                    CbBuf_reset(&piece);
+                    CbBuf_reset(&pmask);
+                    piece_quoted = 0;
+                    piece_idx++;
+                }
+            CbBuf_drop(&pat); 
+}
+            if (delim) {
+                /* skip following whitespace IFS chars (unquoted) */
+                if (strchr(" \t\n", c) != (const char *)0 &&
+                    strchr(ifs, c) != (const char *)0) {
+                    while (i + 1u < f->len &&
+                           f->mask[i + 1u] == 0 &&
+                           strchr(" \t\n", f->text[i + 1u]) != (const char *)0 &&
+                           strchr(ifs, f->text[i + 1u]) != (const char *)0)
+                        i++;
+                }
+            }
+            continue;
+        }
+        if (f->mask[i]) {
+            piece_quoted = 1;
+            CbBuf_appc(&piece, c);
+            CbBuf_appc(&pmask, '1');
+        } else {
+            CbBuf_appc(&piece, c);
+            CbBuf_appc(&pmask, '0');
+        }
+    }
+CbBuf_drop(&pmask); CbBuf_drop(&piece); 
+}
+
+static void cb_fields_finish(CbShell *sh, CbFields *fields, const char *ifs,
+                             int do_split, int do_glob, CbStrs *out) {
+    for (size_t i = 0; i < fields->n; i++)
+        cb_split_one_field(sh, &fields->items[i], ifs, do_split, do_glob, out);
+}
+
+/* ------------------------------------------------------------------ */
+/* Public entry points                                                 */
+/* ------------------------------------------------------------------ */
+
+static int cb_expand_plain_ctx(CbShell *sh, const char *raw, int pattern,
+                               int quoted, int heredoc, char **out) {
+unsigned char __cplus_dropped_1 = 0;
+
+    *out = (char *)0;
+    CbFields fields = {0};
+    CbExp e;
+    memset(&e, 0, sizeof(e));
+    e.sh = sh;
+    e.fields = &fields;
+    e.pattern = pattern;
+    e.quoted = quoted;
+    e.heredoc = heredoc;
+    CbField *f = CbFields_add(&fields);
+    (void)f;
+    if (heredoc) {
+        cb_exp_segment(&e, raw, strlen(raw));
+    } else {
+        CbStrs variants;
+        CbStrs_init(&variants);
+        cb_brace_expand(raw, &variants);
+        for (size_t v = 0; v < variants.n; v++) {
+            if (v > 0u)
+                cb_exp_emitc(&e, ' ', 1);
+            cb_exp_segment(&e, CbStrs_get(&variants, v), strlen(CbStrs_get(&variants, v)));
+        }
+        CbStrs_free_all(&variants);
+    }
+    if (e.err) {
+        { CbFields_drop ( & fields ); (__cplus_dropped_1 = 1); }
+        { __typeof__(- 1) __cplus_ret = (- 1); if (!__cplus_dropped_1) CbFields_drop(&fields);  return __cplus_ret;; }
+    }
+    CbField *lf = CbFields_last(&fields);
+    char *res = (char *)0;
+    if (pattern) {
+        res = cb_xstrdup(lf->text != (char *)0 ? lf->text : "");
+    } else {
+        char *pat = cb_field_pattern(lf);
+        res = cb_pat_unescape(pat);
+        free(pat);
+    }
+    CbFields_drop(&fields);
+    *out = res;
+    return 0;
+}
+
+static int cb_expand_plain(CbShell *sh, const char *raw, int pattern,
+                           char **out) {
+    return cb_expand_plain_ctx(sh, raw, pattern, 0, 0, out);
+}
+
+/* Expand a raw word into fields with splitting and globbing. */
+static int cb_expand_word(CbShell *sh, const char *raw, int flags, CbStrs *out,
+                          char *err, size_t errcap) {
+    CbStrs variants;
+    CbStrs_init(&variants);
+    cb_brace_expand(raw, &variants);
+    char *ifs = cb_ifs_value(sh);
+    int do_split = (flags & EXP_SPLIT) ? 1 : 0;
+    int do_glob = (flags & EXP_GLOB) ? 1 : 0;
+    if (flags & EXP_PATTERN) {
+        do_split = 0;
+        do_glob = 0;
+    }
+    if (flags & (EXP_NOSPLIT | EXP_ASSIGN)) {
+        do_split = 0;
+        do_glob = 0;
+    }
+    int rc = 0;
+    for (size_t v = 0; v < variants.n; v++) {
+unsigned char __cplus_dropped_2 = 0;
+
+        CbFields fields = {0};
+        CbExp e;
+        memset(&e, 0, sizeof(e));
+        e.sh = sh;
+        e.fields = &fields;
+        e.pattern = (flags & EXP_PATTERN) ? 1 : 0;
+        e.assign_ctx = (flags & EXP_ASSIGN) ? 1 : 0;
+        CbFields_add(&fields);
+        cb_exp_segment(&e, CbStrs_get(&variants, v), strlen(CbStrs_get(&variants, v)));
+        if (e.err) {
+            if (err != (char *)0)
+                snprintf(err, errcap, "%s", e.errmsg);
+            { CbFields_drop ( & fields ); (__cplus_dropped_2 = 1); }
+            rc = -1;
+            { if (!__cplus_dropped_2) CbFields_drop(&fields); break; }
+        }
+        if (do_split || do_glob) {
+            cb_fields_finish(sh, &fields, ifs, do_split, do_glob, out);
+        } else if (flags & EXP_PATTERN) {
+            CbField *lf = CbFields_last(&fields);
+            CbStrs_push(out, lf->text != (char *)0 ? lf->text : "");
+        } else {
+            CbField *lf = CbFields_last(&fields);
+            char *pat = cb_field_pattern(lf);
+            char *plain = cb_pat_unescape(pat);
+            free(pat);
+            CbStrs_push_own(out, plain);
+        }
+        CbFields_drop(&fields);
+        if (rc != 0)
+            break;
+    }
+    free(ifs);
+    CbStrs_free_all(&variants);
+    return rc;
+}
+
+/* Expand a heredoc body (no splitting, no globbing, quotes literal). */
+static int cb_expand_heredoc(CbShell *sh, const char *body, char **out,
+                             char *err, size_t errcap) {
+    return cb_expand_plain_ctx(sh, body, 0, 1, 1, out);
+}
+
+/* Expand a word to a glob pattern string (quotes escaped). */
+static int cb_expand_pattern(CbShell *sh, const char *raw, char **out,
+                             char *err, size_t errcap) {
+    CbStrs res;
+    CbStrs_init(&res);
+    int rc = cb_expand_word(sh, raw, EXP_PATTERN, &res, err, errcap);
+    if (rc != 0) {
+        CbStrs_free_all(&res);
+        return rc;
+    }
+    if (res.n == 0u) {
+        *out = cb_xstrdup("");
+    } else {
+        *out = cb_xstrdup(CbStrs_get(&res, 0));
+    }
+    CbStrs_free_all(&res);
+    return 0;
+}
+
+/* Expand a word to exactly one string (assignment / redirection target). */
+static int cb_expand_one(CbShell *sh, const char *raw, int flags, char **out,
+                         char *err, size_t errcap) {
+    CbStrs res;
+    CbStrs_init(&res);
+    int f = flags | EXP_NOSPLIT;
+    int rc = cb_expand_word(sh, raw, f, &res, err, errcap);
+    if (rc != 0) {
+        CbStrs_free_all(&res);
+        return rc;
+    }
+    if (res.n == 0u) {
+        *out = cb_xstrdup("");
+    } else if (res.n == 1u) {
+        *out = cb_xstrdup(CbStrs_get(&res, 0));
+    } else {
+        /* multiple fields: join with a space (bash warns "ambiguous") */
+        CbBuf b = {0};
+        for (size_t i = 0; i < res.n; i++) {
+            if (i > 0u)
+                CbBuf_appc(&b, ' ');
+            CbBuf_apps(&b, CbStrs_get(&res, i));
+        }
+        *out = CbBuf_take(&b);
+    CbBuf_drop(&b); 
+}
+    CbStrs_free_all(&res);
+    return 0;
+}
+
+#endif
