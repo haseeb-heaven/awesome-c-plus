@@ -1,0 +1,1952 @@
+/*
+ * cleveldb — cldb.db.hp
+ *
+ * The LSM engine: MANIFEST/CURRENT version set, leveled compaction, write
+ * batches through the WAL + memtable, point lookups, merge iterators
+ * (forward and reverse) with snapshot visibility, and persisted metrics.
+ *
+ * On-disk database directory:
+ *   CURRENT              name of the active manifest
+ *   MANIFEST-NNNNNN      live SSTables per level, log number, sequence, stats
+ *   NNNNNN.log           write-ahead log (append-only checksummed records)
+ *   NNNNNN.sst           sorted string tables
+ */
+#ifndef CLDB_DB_HP
+#define CLDB_DB_HP
+
+#include "cldb.skiplist.hp"
+#include "cldb.wal.hp"
+#include "cldb.sst.hp"
+
+#define CLDB_MAX_LEVELS 7
+
+typedef struct Options {
+    size_t write_buffer_size;
+    int block_size;
+    uint64_t target_file_size;
+    uint64_t base_level_size;
+    int bloom_bits;
+    int sync_writes;
+    int max_l0_files;
+} Options;
+
+static Options cldb_default_options(void) {
+    Options o;
+    o.write_buffer_size = (size_t)1u << 20;
+    o.block_size = 4096;
+    o.target_file_size = (uint64_t)2u << 20;
+    o.base_level_size = (uint64_t)2u << 20;
+    o.bloom_bits = 10;
+    o.sync_writes = 1;
+    o.max_l0_files = 4;
+    return o;
+}
+
+typedef struct FileMeta {
+    uint64_t number;
+    uint64_t size;
+    uint64_t entries;
+    char *smallest;
+    int smallest_len;
+    char *largest;
+    int largest_len;
+} FileMeta;
+
+typedef struct Version {
+    FileMeta *levels[CLDB_MAX_LEVELS];
+    int counts[CLDB_MAX_LEVELS];
+    int caps[CLDB_MAX_LEVELS];
+} Version;
+
+typedef struct Metrics {
+    uint64_t puts;
+    uint64_t deletes;
+    uint64_t gets;
+    uint64_t get_hits;
+    uint64_t get_misses;
+    uint64_t wal_bytes_written;
+    uint64_t wal_records;
+    uint64_t bytes_written_sst;
+    uint64_t bytes_read_sst;
+    uint64_t blocks_read;
+    uint64_t bloom_checks;
+    uint64_t bloom_hits;
+    uint64_t bloom_misses;
+    uint64_t memtable_hits;
+    uint64_t sst_lookups;
+    uint64_t flushes;
+    uint64_t compactions;
+    uint64_t compact_bytes_read;
+    uint64_t compact_bytes_written;
+    uint64_t snapshot_reads;
+    uint64_t corruptions_recovered;
+    uint64_t recover_truncated_bytes;
+    uint64_t scans;
+    uint64_t scan_entries;
+} Metrics;
+
+typedef struct PersistStats {
+    uint64_t flushes;
+    uint64_t compactions;
+    uint64_t comp_bytes_read;
+    uint64_t comp_bytes_written;
+    uint64_t wal_bytes;
+    uint64_t sst_bytes;
+} PersistStats;
+
+typedef struct TableHandle {
+    uint64_t number;
+    char *path;
+    SstTable table;
+} TableHandle;
+
+typedef struct DB {
+    char *dir;
+    Options opt;
+    Version *ver;
+    uint64_t next_file_number;
+    uint64_t last_sequence;
+    uint64_t log_number;
+    uint64_t manifest_number;
+    Skiplist mem;
+    WalWriter wal;
+    int writable;
+    Metrics m;
+    PersistStats ps;
+    TableHandle **tables;
+    int ntables;
+    int cap_tables;
+    uint64_t compact_rr[CLDB_MAX_LEVELS];
+    uint64_t snapshots[64];
+    int nsnapshots;
+    double open_ms;
+} DB;
+
+/* ------------------------------------------------------------------ */
+/* paths                                                               */
+/* ------------------------------------------------------------------ */
+
+static void cldb_file_path(char *out, size_t cap, const char *dir, const char *name) {
+    snprintf(out, cap, "%s/%s", dir, name);
+}
+
+static void cldb_num_name(char *out, size_t cap, uint64_t number, const char *ext) {
+    snprintf(out, cap, "%06llu.%s", (unsigned long long)number, ext);
+}
+
+static void cldb_manifest_name(char *out, size_t cap, uint64_t number) {
+    snprintf(out, cap, "MANIFEST-%06llu", (unsigned long long)number);
+}
+
+static int cldb_parse_number(const char *s, int len, uint64_t *out) {
+    if (len <= 0 || len > 18) return 0;
+    uint64_t v = 0;
+    for (int i = 0; i < len; i++) {
+        if (s[i] < '0' || s[i] > '9') return 0;
+        v = v * 10u + (uint64_t)(s[i] - '0');
+    }
+    *out = v;
+    return 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* version helpers                                                     */
+/* ------------------------------------------------------------------ */
+
+static void filemeta_free(FileMeta *f) {
+    free(f->smallest);
+    free(f->largest);
+    f->smallest = (char *)0;
+    f->largest = (char *)0;
+    f->smallest_len = 0;
+    f->largest_len = 0;
+}
+
+static int filemeta_copy(FileMeta *dst, const FileMeta *src) {
+    memset(dst, 0, sizeof(*dst));
+    dst->number = src->number;
+    dst->size = src->size;
+    dst->entries = src->entries;
+    dst->smallest = (char *)malloc((size_t)src->smallest_len + 1);
+    dst->largest = (char *)malloc((size_t)src->largest_len + 1);
+    if (!dst->smallest || !dst->largest) {
+        filemeta_free(dst);
+        return -1;
+    }
+    if (src->smallest_len > 0) memcpy(dst->smallest, src->smallest, (size_t)src->smallest_len);
+    dst->smallest[src->smallest_len] = 0;
+    if (src->largest_len > 0) memcpy(dst->largest, src->largest, (size_t)src->largest_len);
+    dst->largest[src->largest_len] = 0;
+    dst->smallest_len = src->smallest_len;
+    dst->largest_len = src->largest_len;
+    return 0;
+}
+
+static Version *version_new(void) {
+    Version *v = (Version *)calloc(1, sizeof(Version));
+    return v;
+}
+
+static void version_free(Version *v) {
+    if (!v) return;
+    for (int l = 0; l < CLDB_MAX_LEVELS; l++) {
+        for (int i = 0; i < v->counts[l]; i++) filemeta_free(&v->levels[l][i]);
+        free(v->levels[l]);
+    }
+    free(v);
+}
+
+static int version_reserve(Version *v, int level, int need) {
+    if (need <= v->caps[level]) return 0;
+    int ncap = v->caps[level] > 0 ? v->caps[level] * 2 : 8;
+    while (ncap < need) ncap *= 2;
+    FileMeta *old = v->levels[level];
+    FileMeta *grown = (FileMeta *)realloc(old, sizeof(FileMeta) * (size_t)ncap);
+    if (!grown) return -1;
+    v->levels[level] = grown;
+    v->caps[level] = ncap;
+    return 0;
+}
+
+static Version *version_clone(const Version *src) {
+    Version *v = version_new();
+    if (!v) return (Version *)0;
+    for (int l = 0; l < CLDB_MAX_LEVELS; l++) {
+        if (version_reserve(v, l, src->counts[l] > 0 ? src->counts[l] : 1) != 0) {
+            version_free(v);
+            return (Version *)0;
+        }
+        for (int i = 0; i < src->counts[l]; i++) {
+            if (filemeta_copy(&v->levels[l][i], &src->levels[l][i]) != 0) {
+                version_free(v);
+                return (Version *)0;
+            }
+            v->counts[l]++;
+        }
+    }
+    return v;
+}
+
+static int version_add_file(Version *v, int level, const FileMeta *fm) {
+    if (version_reserve(v, level, v->counts[level] + 1) != 0) return -1;
+    int pos = v->counts[level];
+    if (level > 0) {
+        for (int i = 0; i < v->counts[level]; i++) {
+            if (cldb_ikey_cmp(fm->smallest, fm->smallest_len, v->levels[level][i].smallest,
+                              v->levels[level][i].smallest_len) < 0) {
+                pos = i;
+                break;
+            }
+        }
+    }
+    for (int i = v->counts[level]; i > pos; i--) {
+        v->levels[level][i] = v->levels[level][i - 1];
+    }
+    if (filemeta_copy(&v->levels[level][pos], fm) != 0) return -1;
+    v->counts[level]++;
+    return 0;
+}
+
+static int version_remove_number(Version *v, int level, uint64_t number) {
+    for (int i = 0; i < v->counts[level]; i++) {
+        if (v->levels[level][i].number == number) {
+            filemeta_free(&v->levels[level][i]);
+            for (int j = i; j + 1 < v->counts[level]; j++) {
+                v->levels[level][j] = v->levels[level][j + 1];
+            }
+            v->counts[level]--;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int version_has_number(const Version *v, uint64_t number) {
+    for (int l = 0; l < CLDB_MAX_LEVELS; l++) {
+        for (int i = 0; i < v->counts[l]; i++) {
+            if (v->levels[l][i].number == number) return 1;
+        }
+    }
+    return 0;
+}
+
+static uint64_t version_level_bytes(const Version *v, int level) {
+    uint64_t total = 0;
+    for (int i = 0; i < v->counts[level]; i++) total += v->levels[level][i].size;
+    return total;
+}
+
+/* ------------------------------------------------------------------ */
+/* manifest (de)serialization                                          */
+/* ------------------------------------------------------------------ */
+
+typedef struct MReader {
+    const unsigned char *p;
+    size_t n;
+    size_t pos;
+    int bad;
+} MReader;
+
+static uint32_t mr_u32(MReader *r) {
+    if (r->pos + 4 > r->n) {
+        r->bad = 1;
+        return 0;
+    }
+    uint32_t v = cldb_load32(r->p + r->pos);
+    r->pos += 4;
+    return v;
+}
+
+static uint64_t mr_u64(MReader *r) {
+    if (r->pos + 8 > r->n) {
+        r->bad = 1;
+        return 0;
+    }
+    uint64_t v = cldb_load64(r->p + r->pos);
+    r->pos += 8;
+    return v;
+}
+
+static const unsigned char *mr_bytes(MReader *r, size_t len) {
+    if (r->pos + len > r->n) {
+        r->bad = 1;
+        return (const unsigned char *)0;
+    }
+    const unsigned char *p = r->p + r->pos;
+    r->pos += len;
+    return p;
+}
+
+static int manifest_encode(const DB *db, const Version *v, Buf *out) {
+    buf_clear(out);
+    int ok = 1;
+    if (buf_append_u64(out, db->next_file_number) != 0) ok = 0;
+    if (ok && buf_append_u64(out, db->last_sequence) != 0) ok = 0;
+    if (ok && buf_append_u64(out, db->log_number) != 0) ok = 0;
+    if (ok && buf_append_u64(out, db->ps.flushes) != 0) ok = 0;
+    if (ok && buf_append_u64(out, db->ps.compactions) != 0) ok = 0;
+    if (ok && buf_append_u64(out, db->ps.comp_bytes_read) != 0) ok = 0;
+    if (ok && buf_append_u64(out, db->ps.comp_bytes_written) != 0) ok = 0;
+    if (ok && buf_append_u64(out, db->ps.wal_bytes) != 0) ok = 0;
+    if (ok && buf_append_u64(out, db->ps.sst_bytes) != 0) ok = 0;
+    if (ok && buf_append_u32(out, (uint32_t)CLDB_MAX_LEVELS) != 0) ok = 0;
+    for (int l = 0; l < CLDB_MAX_LEVELS && ok; l++) {
+        if (buf_append_u32(out, (uint32_t)v->counts[l]) != 0) ok = 0;
+        for (int i = 0; i < v->counts[l] && ok; i++) {
+            const FileMeta *f = &v->levels[l][i];
+            if (buf_append_u64(out, f->number) != 0) ok = 0;
+            if (ok && buf_append_u64(out, f->size) != 0) ok = 0;
+            if (ok && buf_append_u64(out, f->entries) != 0) ok = 0;
+            if (ok && buf_append_u32(out, (uint32_t)f->smallest_len) != 0) ok = 0;
+            if (ok && f->smallest_len > 0 &&
+                buf_append(out, f->smallest, (size_t)f->smallest_len) != 0)
+                ok = 0;
+            if (ok && buf_append_u32(out, (uint32_t)f->largest_len) != 0) ok = 0;
+            if (ok && f->largest_len > 0 &&
+                buf_append(out, f->largest, (size_t)f->largest_len) != 0)
+                ok = 0;
+        }
+    }
+    return ok ? 0 : -1;
+}
+
+static int manifest_parse_payload(const unsigned char *p, size_t n, Version *v, uint64_t *next_file,
+                                  uint64_t *last_seq, uint64_t *log_number, PersistStats *ps) {
+    MReader r;
+    r.p = p;
+    r.n = n;
+    r.pos = 0;
+    r.bad = 0;
+    *next_file = mr_u64(&r);
+    *last_seq = mr_u64(&r);
+    *log_number = mr_u64(&r);
+    ps->flushes = mr_u64(&r);
+    ps->compactions = mr_u64(&r);
+    ps->comp_bytes_read = mr_u64(&r);
+    ps->comp_bytes_written = mr_u64(&r);
+    ps->wal_bytes = mr_u64(&r);
+    ps->sst_bytes = mr_u64(&r);
+    uint32_t levels = mr_u32(&r);
+    if (r.bad || levels != (uint32_t)CLDB_MAX_LEVELS) return -1;
+    for (int l = 0; l < CLDB_MAX_LEVELS; l++) {
+        uint32_t count = mr_u32(&r);
+        if (r.bad || count > 1000000u) return -1;
+        for (uint32_t i = 0; i < count; i++) {
+            FileMeta fm;
+            memset(&fm, 0, sizeof(fm));
+            fm.number = mr_u64(&r);
+            fm.size = mr_u64(&r);
+            fm.entries = mr_u64(&r);
+            uint32_t slen = mr_u32(&r);
+            if (r.bad || slen > (1u << 20)) return -1;
+            const unsigned char *sp = mr_bytes(&r, slen);
+            if (r.bad || !sp) return -1;
+            uint32_t llen = mr_u32(&r);
+            if (r.bad || llen > (1u << 20)) return -1;
+            const unsigned char *lp = mr_bytes(&r, llen);
+            if (r.bad || !lp) return -1;
+            fm.smallest_len = (int)slen;
+            fm.largest_len = (int)llen;
+            fm.smallest = (char *)malloc((size_t)slen + 1);
+            fm.largest = (char *)malloc((size_t)llen + 1);
+            if (!fm.smallest || !fm.largest) {
+                filemeta_free(&fm);
+                return -1;
+            }
+            if (slen > 0) memcpy(fm.smallest, sp, slen);
+            fm.smallest[slen] = 0;
+            if (llen > 0) memcpy(fm.largest, lp, llen);
+            fm.largest[llen] = 0;
+            if (version_add_file(v, l, &fm) != 0) {
+                filemeta_free(&fm);
+                return -1;
+            }
+            filemeta_free(&fm);
+        }
+    }
+    if (r.bad || r.pos != r.n) return -1;
+    return 0;
+}
+
+static int manifest_write(DB *db, const Version *v) {
+    Buf payload;
+    buf_init(&payload);
+    if (manifest_encode(db, v, &payload) != 0) {
+        buf_free(&payload);
+        return CLDB_OOM;
+    }
+    Buf out;
+    buf_init(&out);
+    int ok = 1;
+    if (buf_append(&out, "CLDBMAN1", 8) != 0) ok = 0;
+    if (ok && buf_append_u32(&out, (uint32_t)payload.len) != 0) ok = 0;
+    if (ok && buf_append_u32(&out, cldb_crc32c(payload.data, payload.len, 0)) != 0) ok = 0;
+    if (ok && buf_append(&out, payload.data, payload.len) != 0) ok = 0;
+    if (!ok) {
+        buf_free(&payload);
+        buf_free(&out);
+        return CLDB_OOM;
+    }
+    uint64_t mnum = db->next_file_number++;
+    char name[64];
+    char path[1024];
+    char tmp[1060];
+    cldb_manifest_name(name, sizeof(name), mnum);
+    cldb_file_path(path, sizeof(path), db->dir, name);
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    if (cldb_write_file_sync(tmp, out.data, out.len) != 0) {
+        unlink(tmp);
+        buf_free(&payload);
+        buf_free(&out);
+        return CLDB_IO;
+    }
+    if (rename(tmp, path) != 0) {
+        unlink(tmp);
+        buf_free(&payload);
+        buf_free(&out);
+        return CLDB_IO;
+    }
+    char cur[1024];
+    char curtmp[1060];
+    cldb_file_path(cur, sizeof(cur), db->dir, "CURRENT");
+    snprintf(curtmp, sizeof(curtmp), "%s.tmp", cur);
+    char content[96];
+    int clen = snprintf(content, sizeof(content), "%s\n", name);
+    if (clen < 0 || cldb_write_file_sync(curtmp, (const unsigned char *)content, (size_t)clen) !=
+                       0) {
+        unlink(curtmp);
+        buf_free(&payload);
+        buf_free(&out);
+        return CLDB_IO;
+    }
+    if (rename(curtmp, cur) != 0) {
+        unlink(curtmp);
+        buf_free(&payload);
+        buf_free(&out);
+        return CLDB_IO;
+    }
+    cldb_fsync_dir(db->dir);
+    if (db->manifest_number > 0 && db->manifest_number != mnum) {
+        char oname[64];
+        char opath[1024];
+        cldb_manifest_name(oname, sizeof(oname), db->manifest_number);
+        cldb_file_path(opath, sizeof(opath), db->dir, oname);
+        unlink(opath);
+    }
+    db->manifest_number = mnum;
+    buf_free(&payload);
+    buf_free(&out);
+    return CLDB_OK;
+}
+
+/* ------------------------------------------------------------------ */
+/* open table handles (lazily, cached for the lifetime of the DB)      */
+/* ------------------------------------------------------------------ */
+
+static CPLUS_NULLABLE SstTable *db_get_table(DB *db, uint64_t number, int *err) {
+    *err = CLDB_OK;
+    for (int i = 0; i < db->ntables; i++) {
+        if (db->tables[i]->number == number) return &db->tables[i]->table;
+    }
+    char name[64];
+    char path[1024];
+    cldb_num_name(name, sizeof(name), number, "sst");
+    cldb_file_path(path, sizeof(path), db->dir, name);
+    TableHandle *h = (TableHandle *)calloc(1, sizeof(TableHandle));
+    if (!h) {
+        *err = CLDB_OOM;
+        return NULL;
+    }
+    h->number = number;
+    h->path = strdup(path);
+    int rc = table_open(&h->table, path, number);
+    if (rc != CLDB_OK) {
+        free(h->path);
+        free(h);
+        *err = rc;
+        return NULL;
+    }
+    if (db->ntables == db->cap_tables) {
+        int ncap = db->cap_tables > 0 ? db->cap_tables * 2 : 16;
+        TableHandle **grown =
+            (TableHandle **)realloc(db->tables, sizeof(TableHandle *) * (size_t)ncap);
+        if (!grown) {
+            table_close(&h->table);
+            free(h->path);
+            free(h);
+            *err = CLDB_OOM;
+            return NULL;
+        }
+        db->tables = grown;
+        db->cap_tables = ncap;
+    }
+    db->tables[db->ntables++] = h;
+    return &h->table;
+}
+
+/* ------------------------------------------------------------------ */
+/* merge iterators over the memtable and/or table iterators            */
+/* ------------------------------------------------------------------ */
+
+typedef struct ChildIter {
+    int is_mem;
+    MemIter mi;
+    TableIter ti;
+    int valid;
+} ChildIter;
+
+typedef struct InternalIter {
+    ChildIter *children;
+    int nchildren;
+    int cur;
+    IEntry cur_ent;
+    int dir;
+    uint64_t snapshot;
+    int error;
+} InternalIter;
+
+static const IEntry *ii_current(const InternalIter *ii) {
+    if (ii->cur < 0) return (const IEntry *)0;
+    return &ii->cur_ent;
+}
+
+static const IEntry *child_entry(ChildIter *c) {
+    if (c->is_mem) return mem_iter_entry(&c->mi);
+    return &c->ti.ent;
+}
+
+static int child_advance(ChildIter *c, int dir) {
+    if (c->is_mem) {
+        if (dir > 0)
+            mem_iter_next(&c->mi);
+        else
+            mem_iter_prev(&c->mi);
+        c->valid = mem_iter_valid(&c->mi);
+        return c->valid;
+    }
+    int ok = dir > 0 ? ti_next(&c->ti) : ti_prev(&c->ti);
+    c->valid = ok;
+    return ok;
+}
+
+static void ii_init(InternalIter *ii, CPLUS_NULLABLE Skiplist *mem, SstTable **tables,
+                    int ntables, uint64_t snapshot) {
+    memset(ii, 0, sizeof(*ii));
+    ii->snapshot = snapshot;
+    ii->cur = -1;
+    int total = (mem ? 1 : 0) + ntables;
+    if (total <= 0) total = 1;
+    ii->children = (ChildIter *)calloc((size_t)total, sizeof(ChildIter));
+    ii->nchildren = 0;
+    if (!ii->children) return;
+    int c = 0;
+    if (mem) {
+        ii->children[c].is_mem = 1;
+        mem_iter_init(&ii->children[c].mi, mem);
+        ii->nchildren++;
+        c++;
+    }
+    for (int i = 0; i < ntables; i++) {
+        ii->children[c].is_mem = 0;
+        ti_init(&ii->children[c].ti, tables[i]);
+        ii->nchildren++;
+        c++;
+    }
+}
+
+static void ii_destroy(InternalIter *ii) {
+    for (int i = 0; i < ii->nchildren; i++) {
+        if (!ii->children[i].is_mem) ti_clear(&ii->children[i].ti);
+    }
+    free(ii->children);
+    ii->children = (ChildIter *)0;
+    ii->nchildren = 0;
+    ii->cur = -1;
+}
+
+static void ii_filter(InternalIter *ii) {
+    for (int i = 0; i < ii->nchildren; i++) {
+        ChildIter *c = &ii->children[i];
+        while (c->valid) {
+            const IEntry *e = child_entry(c);
+            if (e->seq <= ii->snapshot) break;
+            child_advance(c, ii->dir);
+            if (!c->is_mem && c->ti.err != 0) {
+                if (ii->error == 0) ii->error = c->ti.err;
+                c->valid = 0;
+                break;
+            }
+        }
+    }
+}
+
+static void ii_select(InternalIter *ii) {
+    int best = -1;
+    for (int i = 0; i < ii->nchildren; i++) {
+        ChildIter *c = &ii->children[i];
+        if (!c->valid) continue;
+        if (best < 0) {
+            best = i;
+            continue;
+        }
+        const IEntry *e = child_entry(c);
+        const IEntry *b = child_entry(&ii->children[best]);
+        int cmp = cldb_ikey_cmp(e->ikey, e->ilen, b->ikey, b->ilen);
+        if ((ii->dir > 0 && cmp < 0) || (ii->dir < 0 && cmp > 0)) best = i;
+    }
+    ii->cur = best;
+    if (best >= 0) {
+        const IEntry *b = child_entry(&ii->children[best]);
+        ii->cur_ent = *b;
+    }
+}
+
+static int ii_seek_to_first(InternalIter *ii) {
+    ii->dir = 1;
+    ii->error = 0;
+    ii->cur = -1;
+    for (int i = 0; i < ii->nchildren; i++) {
+        ChildIter *c = &ii->children[i];
+        if (c->is_mem) {
+            mem_iter_seek_to_first(&c->mi);
+            c->valid = mem_iter_valid(&c->mi);
+        } else {
+            c->valid = ti_seek_to_first(&c->ti);
+            if (!c->valid && c->ti.err != 0 && ii->error == 0) ii->error = c->ti.err;
+        }
+    }
+    ii_filter(ii);
+    ii_select(ii);
+    return ii->cur >= 0;
+}
+
+static int ii_seek_to_last(InternalIter *ii) {
+    ii->dir = -1;
+    ii->error = 0;
+    ii->cur = -1;
+    for (int i = 0; i < ii->nchildren; i++) {
+        ChildIter *c = &ii->children[i];
+        if (c->is_mem) {
+            mem_iter_seek_to_last(&c->mi);
+            c->valid = mem_iter_valid(&c->mi);
+        } else {
+            c->valid = ti_seek_to_last(&c->ti);
+            if (!c->valid && c->ti.err != 0 && ii->error == 0) ii->error = c->ti.err;
+        }
+    }
+    ii_filter(ii);
+    ii_select(ii);
+    return ii->cur >= 0;
+}
+
+static int ii_seek(InternalIter *ii, const char *target, int tlen) {
+    ii->dir = 1;
+    ii->error = 0;
+    ii->cur = -1;
+    for (int i = 0; i < ii->nchildren; i++) {
+        ChildIter *c = &ii->children[i];
+        if (c->is_mem) {
+            mem_iter_seek(&c->mi, target, tlen);
+            c->valid = mem_iter_valid(&c->mi);
+        } else {
+            c->valid = ti_seek(&c->ti, target, tlen);
+            if (!c->valid && c->ti.err != 0 && ii->error == 0) ii->error = c->ti.err;
+        }
+    }
+    ii_filter(ii);
+    ii_select(ii);
+    return ii->cur >= 0;
+}
+
+static int ii_step(InternalIter *ii, int dir) {
+    if (ii->cur < 0) return 0;
+    IEntry old = ii->cur_ent;
+    for (int i = 0; i < ii->nchildren; i++) {
+        ChildIter *c = &ii->children[i];
+        if (!c->valid) continue;
+        const IEntry *e = child_entry(c);
+        if (cldb_ikey_cmp(e->ikey, e->ilen, old.ikey, old.ilen) == 0) {
+            child_advance(c, dir);
+            if (!c->is_mem && c->ti.err != 0) {
+                if (ii->error == 0) ii->error = c->ti.err;
+                c->valid = 0;
+            }
+        }
+    }
+    ii->cur = -1;
+    ii_filter(ii);
+    ii_select(ii);
+    return ii->cur >= 0;
+}
+
+static int ii_next(InternalIter *ii) {
+    return ii_step(ii, 1);
+}
+
+static int ii_prev(InternalIter *ii) {
+    return ii_step(ii, -1);
+}
+
+/* ------------------------------------------------------------------ */
+/* user iterator: deduplicated, snapshot-visible, forward/reverse      */
+/* ------------------------------------------------------------------ */
+
+typedef struct UserIter {
+    InternalIter ii;
+    uint64_t snapshot;
+    int dir;
+    int pulled;
+    int valid;
+    int error;
+    IEntry out;
+    char *out_ikey;
+    char *out_val;
+    int have_last;
+    char *last_key;
+    int last_key_len;
+    int last_key_cap;
+    int have_cand;
+    IEntry cand;
+    char *cand_ikey;
+    char *cand_val;
+} UserIter;
+
+static void ui_init(UserIter *u) {
+    memset(u, 0, sizeof(*u));
+}
+
+static void ui_set_entry(IEntry *e, char **kbuf, char **vbuf, const IEntry *src) {
+    char *k = (char *)malloc((size_t)src->ilen + 1);
+    char *v = (char *)malloc((size_t)src->vlen + 1);
+    if (!k || !v) {
+        free(k);
+        free(v);
+        return;
+    }
+    if (src->ilen > 0) memcpy(k, src->ikey, (size_t)src->ilen);
+    k[src->ilen] = 0;
+    if (src->vlen > 0) memcpy(v, src->val, (size_t)src->vlen);
+    v[src->vlen] = 0;
+    free(*kbuf);
+    free(*vbuf);
+    *kbuf = k;
+    *vbuf = v;
+    e->ikey = k;
+    e->ilen = src->ilen;
+    e->ukey = k;
+    e->uklen = src->uklen;
+    e->seq = src->seq;
+    e->kind = src->kind;
+    e->val = v;
+    e->vlen = src->vlen;
+}
+
+static void ui_destroy(UserIter *u) {
+    ii_destroy(&u->ii);
+    free(u->out_ikey);
+    free(u->out_val);
+    free(u->last_key);
+    free(u->cand_ikey);
+    free(u->cand_val);
+    u->out_ikey = (char *)0;
+    u->out_val = (char *)0;
+    u->last_key = (char *)0;
+    u->cand_ikey = (char *)0;
+    u->cand_val = (char *)0;
+    u->valid = 0;
+}
+
+static int ui_remember_last(UserIter *u, const IEntry *e) {
+    if (e->uklen > u->last_key_cap) {
+        int ncap = e->uklen + 16;
+        char *grown = (char *)realloc(u->last_key, (size_t)ncap);
+        if (!grown) return -1;
+        u->last_key = grown;
+        u->last_key_cap = ncap;
+    }
+    if (e->uklen > 0) memcpy(u->last_key, e->ukey, (size_t)e->uklen);
+    u->last_key_len = e->uklen;
+    u->have_last = 1;
+    return 0;
+}
+
+static int ui_forward_next(UserIter *u) {
+    u->valid = 0;
+    for (;;) {
+        const IEntry *cur;
+        if (!u->pulled) {
+            cur = ii_current(&u->ii);
+            u->pulled = 1;
+        } else {
+            cur = ii_next(&u->ii) ? ii_current(&u->ii) : (const IEntry *)0;
+        }
+        if (!cur) {
+            if (u->ii.error != 0) u->error = u->ii.error;
+            return 0;
+        }
+        if (u->have_last && cldb_cmp_bytes(cur->ukey, cur->uklen, u->last_key, u->last_key_len) == 0) {
+            continue;
+        }
+        if (ui_remember_last(u, cur) != 0) {
+            u->error = CLDB_OOM;
+            return 0;
+        }
+        if (cur->kind == CLDB_KIND_PUT) {
+            ui_set_entry(&u->out, &u->out_ikey, &u->out_val, cur);
+            if (!u->out_ikey || !u->out_val) {
+                u->error = CLDB_OOM;
+                return 0;
+            }
+            u->valid = 1;
+            return 1;
+        }
+    }
+}
+
+static int ui_reverse_next(UserIter *u) {
+    u->valid = 0;
+    for (;;) {
+        const IEntry *cur;
+        if (!u->pulled) {
+            cur = ii_current(&u->ii);
+            u->pulled = 1;
+        } else {
+            cur = ii_prev(&u->ii) ? ii_current(&u->ii) : (const IEntry *)0;
+        }
+        if (!cur) {
+            if (u->ii.error != 0) u->error = u->ii.error;
+            if (u->have_cand) {
+                if (u->cand.kind == CLDB_KIND_PUT) {
+                    ui_set_entry(&u->out, &u->out_ikey, &u->out_val, &u->cand);
+                    u->have_cand = 0;
+                    if (!u->out_ikey || !u->out_val) {
+                        u->error = CLDB_OOM;
+                        return 0;
+                    }
+                    u->valid = 1;
+                    return 1;
+                }
+                u->have_cand = 0;
+            }
+            return 0;
+        }
+        if (u->have_cand && cldb_cmp_bytes(cur->ukey, cur->uklen, u->cand.ukey, u->cand.uklen) == 0) {
+            ui_set_entry(&u->cand, &u->cand_ikey, &u->cand_val, cur);
+            if (!u->cand_ikey || !u->cand_val) {
+                u->error = CLDB_OOM;
+                return 0;
+            }
+            continue;
+        }
+        if (u->have_cand) {
+            if (u->cand.kind == CLDB_KIND_PUT) {
+                ui_set_entry(&u->out, &u->out_ikey, &u->out_val, &u->cand);
+                u->have_cand = 0;
+                u->pulled = 0;
+                if (!u->out_ikey || !u->out_val) {
+                    u->error = CLDB_OOM;
+                    return 0;
+                }
+                u->valid = 1;
+                return 1;
+            }
+            ui_set_entry(&u->cand, &u->cand_ikey, &u->cand_val, cur);
+            if (!u->cand_ikey || !u->cand_val) {
+                u->error = CLDB_OOM;
+                return 0;
+            }
+            continue;
+        }
+        ui_set_entry(&u->cand, &u->cand_ikey, &u->cand_val, cur);
+        if (!u->cand_ikey || !u->cand_val) {
+            u->error = CLDB_OOM;
+            return 0;
+        }
+        u->have_cand = 1;
+    }
+}
+
+static int ui_next(UserIter *u) {
+    u->error = 0;
+    if (u->dir < 0) return ui_reverse_next(u);
+    return ui_forward_next(u);
+}
+
+static const IEntry *ui_entry(const UserIter *u) {
+    if (!u->valid) return (const IEntry *)0;
+    return &u->out;
+}
+
+/* ------------------------------------------------------------------ */
+/* iterators from a DB                                                 */
+/* ------------------------------------------------------------------ */
+
+static int db_iter_init(DB *db, UserIter *u, uint64_t snapshot) {
+    ui_init(u);
+    uint64_t snap = snapshot == 0 ? UINT64_MAX : snapshot;
+    if (snapshot != 0) db->m.snapshot_reads++;
+    int total = db->ver->counts[0];
+    for (int l = 1; l < CLDB_MAX_LEVELS; l++) total += db->ver->counts[l];
+    SstTable **tabs = (SstTable **)malloc(sizeof(SstTable *) * (size_t)(total > 0 ? total : 1));
+    if (!tabs) return CLDB_OOM;
+    int n = 0;
+    int err = CLDB_OK;
+    for (int i = db->ver->counts[0] - 1; i >= 0; i--) {
+        SstTable *t = db_get_table(db, db->ver->levels[0][i].number, &err);
+        if (!t) {
+            free(tabs);
+            return err;
+        }
+        tabs[n++] = t;
+    }
+    for (int l = 1; l < CLDB_MAX_LEVELS; l++) {
+        for (int i = 0; i < db->ver->counts[l]; i++) {
+            SstTable *t = db_get_table(db, db->ver->levels[l][i].number, &err);
+            if (!t) {
+                free(tabs);
+                return err;
+            }
+            tabs[n++] = t;
+        }
+    }
+    ii_init(&u->ii, &db->mem, tabs, n, snap);
+    free(tabs);
+    if (!u->ii.children) return CLDB_OOM;
+    u->snapshot = snap;
+    return CLDB_OK;
+}
+
+/* Positions the iterator before the first entry; call ui_next() to read it. */
+static void ui_seek_to_first(UserIter *u) {
+    u->dir = 1;
+    u->pulled = 0;
+    u->have_last = 0;
+    u->have_cand = 0;
+    u->valid = 0;
+    ii_seek_to_first(&u->ii);
+}
+
+static void ui_seek_to_last(UserIter *u) {
+    u->dir = -1;
+    u->pulled = 0;
+    u->have_last = 0;
+    u->have_cand = 0;
+    u->valid = 0;
+    ii_seek_to_last(&u->ii);
+}
+
+static void ui_seek(UserIter *u, const char *target, int tlen) {
+    u->dir = 1;
+    u->pulled = 0;
+    u->have_last = 0;
+    u->have_cand = 0;
+    u->valid = 0;
+    ii_seek(&u->ii, target, tlen);
+}
+
+/* ------------------------------------------------------------------ */
+/* WAL recovery                                                        */
+/* ------------------------------------------------------------------ */
+
+typedef struct LogList {
+    uint64_t *items;
+    int len;
+    int cap;
+} LogList;
+
+static int loglist_push(LogList *l, uint64_t v) {
+    if (l->len == l->cap) {
+        int ncap = l->cap > 0 ? l->cap * 2 : 16;
+        uint64_t *grown = (uint64_t *)realloc(l->items, sizeof(uint64_t) * (size_t)ncap);
+        if (!grown) return -1;
+        l->items = grown;
+        l->cap = ncap;
+    }
+    l->items[l->len++] = v;
+    return 0;
+}
+
+static int db_replay_wal(DB *db, uint64_t *corrupt_records) {
+    LogList logs;
+    logs.items = (uint64_t *)0;
+    logs.len = 0;
+    logs.cap = 0;
+    DIR *d = opendir(db->dir);
+    if (!d) return CLDB_IO;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        const char *name = de->d_name;
+        int len = (int)strlen(name);
+        if (len > 4 && strcmp(name + len - 4, ".log") == 0) {
+            uint64_t num = 0;
+            if (cldb_parse_number(name, len - 4, &num) && num >= db->log_number) {
+                if (loglist_push(&logs, num) != 0) {
+                    closedir(d);
+                    free(logs.items);
+                    return CLDB_OOM;
+                }
+            }
+        }
+    }
+    closedir(d);
+    for (int i = 1; i < logs.len; i++) {
+        uint64_t key = logs.items[i];
+        int j = i - 1;
+        while (j >= 0 && logs.items[j] > key) {
+            logs.items[j + 1] = logs.items[j];
+            j--;
+        }
+        logs.items[j + 1] = key;
+    }
+    Buf rec;
+    buf_init(&rec);
+    int rc = CLDB_OK;
+    for (int i = 0; i < logs.len; i++) {
+        char wname[64];
+        char wpath[1024];
+        cldb_num_name(wname, sizeof(wname), logs.items[i], "log");
+        cldb_file_path(wpath, sizeof(wpath), db->dir, wname);
+        WalReader r;
+        if (wal_reader_open(&r, wpath) != 0) {
+            rc = CLDB_IO;
+            break;
+        }
+        int rr;
+        while ((rr = wal_reader_next(&r, &rec)) == 1) {
+            int arc = cldb_batch_apply(rec.data, rec.len, &db->mem, &db->last_sequence);
+            if (arc != CLDB_OK) {
+                (*corrupt_records)++;
+                db->m.corruptions_recovered++;
+                r.corrupt = 1;
+                break;
+            }
+        }
+        if (rr < 0 || r.corrupt) {
+            (*corrupt_records)++;
+            db->m.corruptions_recovered++;
+            if (db->writable && r.last_good_offset < (uint64_t)r.len) {
+                uint64_t cut = (uint64_t)r.len - r.last_good_offset;
+                db->m.recover_truncated_bytes += cut;
+                if (truncate(wpath, (off_t)r.last_good_offset) == 0) {
+                    /* torn tail removed */
+                }
+            }
+        }
+        wal_reader_close(&r);
+    }
+    buf_free(&rec);
+    free(logs.items);
+    return rc;
+}
+
+static void db_cleanup_obsolete(DB *db) {
+    DIR *d = opendir(db->dir);
+    if (!d) return;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        const char *name = de->d_name;
+        int len = (int)strlen(name);
+        char path[1024];
+        cldb_file_path(path, sizeof(path), db->dir, name);
+        if (len > 4 && strcmp(name + len - 4, ".sst") == 0) {
+            uint64_t num = 0;
+            if (cldb_parse_number(name, len - 4, &num) && !version_has_number(db->ver, num)) {
+                unlink(path);
+            }
+        } else if (len > 4 && strcmp(name + len - 4, ".log") == 0) {
+            uint64_t num = 0;
+            if (cldb_parse_number(name, len - 4, &num) && num < db->log_number) unlink(path);
+        } else if (len > 9 && strncmp(name, "MANIFEST-", 9) == 0) {
+            uint64_t num = 0;
+            if (cldb_parse_number(name + 9, len - 9, &num) && num != db->manifest_number) {
+                unlink(path);
+            }
+        } else if (len > 4 && strcmp(name + len - 4, ".tmp") == 0) {
+            unlink(path);
+        }
+    }
+    closedir(d);
+}
+
+/* ------------------------------------------------------------------ */
+/* flush                                                               */
+/* ------------------------------------------------------------------ */
+
+static int db_flush_mem(DB *db) {
+    if (db->mem.count == 0) return CLDB_OK;
+    uint64_t number = db->next_file_number++;
+    char name[64];
+    char path[1024];
+    char tmp[1060];
+    cldb_num_name(name, sizeof(name), number, "sst");
+    cldb_file_path(path, sizeof(path), db->dir, name);
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    TableBuilder tb;
+    int rc = tb_init(&tb, tmp, db->opt.block_size, db->opt.bloom_bits);
+    if (rc != CLDB_OK) return rc;
+    MemIter it;
+    mem_iter_init(&it, &db->mem);
+    mem_iter_seek_to_first(&it);
+    while (mem_iter_valid(&it)) {
+        const IEntry *e = mem_iter_entry(&it);
+        rc = tb_add(&tb, e->ikey, e->ilen, e->val, e->vlen);
+        if (rc != CLDB_OK) {
+            tb_abort(&tb, tmp);
+            return rc;
+        }
+        mem_iter_next(&it);
+    }
+    uint64_t file_size = 0;
+    rc = tb_finish(&tb, &file_size);
+    if (rc != CLDB_OK) {
+        tb_abort(&tb, tmp);
+        return rc;
+    }
+    FileMeta fm;
+    memset(&fm, 0, sizeof(fm));
+    fm.number = number;
+    fm.size = file_size;
+    fm.entries = tb.entries;
+    fm.smallest = tb.smallest;
+    fm.smallest_len = tb.smallest_len;
+    fm.largest = tb.largest;
+    fm.largest_len = tb.largest_len;
+    tb.smallest = (char *)0;
+    tb.largest = (char *)0;
+    tb_release(&tb);
+    if (rename(tmp, path) != 0) {
+        filemeta_free(&fm);
+        return CLDB_IO;
+    }
+    Version *nv = version_clone(db->ver);
+    if (!nv) {
+        filemeta_free(&fm);
+        return CLDB_OOM;
+    }
+    if (version_add_file(nv, 0, &fm) != 0) {
+        filemeta_free(&fm);
+        version_free(nv);
+        return CLDB_OOM;
+    }
+    uint64_t old_log = db->log_number;
+    uint64_t new_log = db->next_file_number++;
+    db->log_number = new_log;
+    db->ps.flushes++;
+    db->ps.sst_bytes += file_size;
+    rc = manifest_write(db, nv);
+    if (rc != CLDB_OK) {
+        db->ps.flushes--;
+        db->ps.sst_bytes -= file_size;
+        db->log_number = old_log;
+        version_free(nv);
+        filemeta_free(&fm);
+        return rc;
+    }
+    version_free(db->ver);
+    db->ver = nv;
+    wal_close(&db->wal);
+    char wname[64];
+    char wpath[1024];
+    cldb_num_name(wname, sizeof(wname), new_log, "log");
+    cldb_file_path(wpath, sizeof(wpath), db->dir, wname);
+    if (wal_open(&db->wal, wpath, new_log, 0) != 0) {
+        db->writable = 0;
+        filemeta_free(&fm);
+        return CLDB_IO;
+    }
+    char oname[64];
+    char opath[1024];
+    cldb_num_name(oname, sizeof(oname), old_log, "log");
+    cldb_file_path(opath, sizeof(opath), db->dir, oname);
+    unlink(opath);
+    skip_clear(&db->mem);
+    db->m.flushes++;
+    db->m.bytes_written_sst += file_size;
+    filemeta_free(&fm);
+    return CLDB_OK;
+}
+
+/* ------------------------------------------------------------------ */
+/* compaction                                                          */
+/* ------------------------------------------------------------------ */
+
+typedef struct MetaList {
+    FileMeta *items;
+    int len;
+    int cap;
+} MetaList;
+
+static void metalist_init(MetaList *l) {
+    l->items = (FileMeta *)0;
+    l->len = 0;
+    l->cap = 0;
+}
+
+static void metalist_free(MetaList *l) {
+    for (int i = 0; i < l->len; i++) filemeta_free(&l->items[i]);
+    free(l->items);
+    l->items = (FileMeta *)0;
+    l->len = 0;
+    l->cap = 0;
+}
+
+static int metalist_push_move(MetaList *l, FileMeta *fm) {
+    if (l->len == l->cap) {
+        int ncap = l->cap > 0 ? l->cap * 2 : 8;
+        FileMeta *grown = (FileMeta *)realloc(l->items, sizeof(FileMeta) * (size_t)ncap);
+        if (!grown) return -1;
+        l->items = grown;
+        l->cap = ncap;
+    }
+    l->items[l->len++] = *fm;
+    memset(fm, 0, sizeof(*fm));
+    return 0;
+}
+
+static int compact_finish_output(DB *db, TableBuilder *tb, uint64_t number, MetaList *outs,
+                                 uint64_t *bytes_written) {
+    char name[64];
+    char path[1024];
+    char tmp[1060];
+    cldb_num_name(name, sizeof(name), number, "sst");
+    cldb_file_path(path, sizeof(path), db->dir, name);
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    uint64_t size = 0;
+    int rc = tb_finish(tb, &size);
+    if (rc != CLDB_OK) {
+        tb_abort(tb, tmp);
+        return rc;
+    }
+    if (rename(tmp, path) != 0) {
+        unlink(tmp);
+        tb_release(tb);
+        return CLDB_IO;
+    }
+    FileMeta fm;
+    memset(&fm, 0, sizeof(fm));
+    fm.number = number;
+    fm.size = size;
+    fm.entries = tb->entries;
+    fm.smallest = tb->smallest;
+    fm.smallest_len = tb->smallest_len;
+    fm.largest = tb->largest;
+    fm.largest_len = tb->largest_len;
+    tb->smallest = (char *)0;
+    tb->largest = (char *)0;
+    tb_release(tb);
+    if (metalist_push_move(outs, &fm) != 0) {
+        filemeta_free(&fm);
+        return CLDB_OOM;
+    }
+    *bytes_written += size;
+    return CLDB_OK;
+}
+
+/*
+ * Merges the given input tables into fresh SSTs at out_level.
+ * merge_all marks the compaction as covering every level (manual compact),
+ * so tombstones can be dropped at the output.
+ */
+static int db_compact_inputs(DB *db, FileMeta **inputs, int ninputs, int out_level, int merge_all) {
+    if (ninputs <= 0) return CLDB_OK;
+    int err = CLDB_OK;
+    SstTable **tabs = (SstTable **)malloc(sizeof(SstTable *) * (size_t)ninputs);
+    if (!tabs) return CLDB_OOM;
+    for (int i = 0; i < ninputs; i++) {
+        SstTable *t = db_get_table(db, inputs[i]->number, &err);
+        if (!t) {
+            free(tabs);
+            return err;
+        }
+        tabs[i] = t;
+    }
+    int bottommost = 1;
+    if (!merge_all) {
+        for (int l = out_level + 1; l < CLDB_MAX_LEVELS; l++) {
+            if (db->ver->counts[l] > 0) {
+                bottommost = 0;
+                break;
+            }
+        }
+    }
+    uint64_t smallest_snap = db->last_sequence;
+    if (db->nsnapshots > 0) {
+        smallest_snap = db->snapshots[0];
+        for (int i = 1; i < db->nsnapshots; i++) {
+            if (db->snapshots[i] < smallest_snap) smallest_snap = db->snapshots[i];
+        }
+    }
+    InternalIter ii;
+    ii_init(&ii, NULL, tabs, ninputs, UINT64_MAX);
+    free(tabs);
+    if (!ii.children) {
+        ii_destroy(&ii);
+        return CLDB_OOM;
+    }
+    MetaList outs;
+    metalist_init(&outs);
+    uint64_t bytes_read = 0;
+    for (int i = 0; i < ninputs; i++) bytes_read += inputs[i]->size;
+    uint64_t bytes_written = 0;
+    TableBuilder tb;
+    memset(&tb, 0, sizeof(tb));
+    int have_tb = 0;
+    uint64_t cur_number = 0;
+    Buf last_ukey;
+    buf_init(&last_ukey);
+    int have_last = 0;
+    uint64_t last_seq_for_key = UINT64_MAX;
+    int rc = CLDB_OK;
+    int valid = ii_seek_to_first(&ii);
+    if (!valid && ii.error != 0) rc = ii.error;
+    while (valid) {
+        const IEntry *e = ii_current(&ii);
+        int drop = 0;
+        if (have_last &&
+            cldb_cmp_bytes(e->ukey, e->uklen, (const char *)last_ukey.data,
+                           (int)last_ukey.len) == 0) {
+            if (last_seq_for_key <= smallest_snap) drop = 1;
+            else if (e->kind == CLDB_KIND_DELETE && e->seq <= smallest_snap && bottommost) drop = 1;
+        } else {
+            have_last = 1;
+            buf_clear(&last_ukey);
+            if (buf_append(&last_ukey, e->ukey, (size_t)e->uklen) != 0) {
+                rc = CLDB_OOM;
+                break;
+            }
+            if (e->kind == CLDB_KIND_DELETE && e->seq <= smallest_snap && bottommost) drop = 1;
+        }
+        if (!drop) {
+            if (!have_tb) {
+                cur_number = db->next_file_number++;
+                char name[64];
+                char path[1024];
+                char tmp[1060];
+                cldb_num_name(name, sizeof(name), cur_number, "sst");
+                cldb_file_path(path, sizeof(path), db->dir, name);
+                snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+                rc = tb_init(&tb, tmp, db->opt.block_size, db->opt.bloom_bits);
+                if (rc != CLDB_OK) break;
+                have_tb = 1;
+            }
+            rc = tb_add(&tb, e->ikey, e->ilen, e->val, e->vlen);
+            if (rc != CLDB_OK) break;
+            if (tb.offset >= db->opt.target_file_size) {
+                rc = compact_finish_output(db, &tb, cur_number, &outs, &bytes_written);
+                have_tb = 0;
+                if (rc != CLDB_OK) break;
+            }
+        }
+        last_seq_for_key = e->seq;
+        if (!ii_next(&ii)) {
+            if (ii.error != 0) rc = ii.error;
+            break;
+        }
+    }
+    if (rc == CLDB_OK && have_tb) {
+        rc = compact_finish_output(db, &tb, cur_number, &outs, &bytes_written);
+        have_tb = 0;
+    }
+    if (have_tb) {
+        char name[64];
+        char path[1024];
+        char tmp[1060];
+        cldb_num_name(name, sizeof(name), cur_number, "sst");
+        cldb_file_path(path, sizeof(path), db->dir, name);
+        snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+        tb_abort(&tb, tmp);
+    }
+    ii_destroy(&ii);
+    buf_free(&last_ukey);
+    if (rc != CLDB_OK) {
+        for (int i = 0; i < outs.len; i++) {
+            char name[64];
+            char path[1024];
+            cldb_num_name(name, sizeof(name), outs.items[i].number, "sst");
+            cldb_file_path(path, sizeof(path), db->dir, name);
+            unlink(path);
+        }
+        metalist_free(&outs);
+        return rc;
+    }
+    Version *nv = version_clone(db->ver);
+    if (!nv) {
+        for (int i = 0; i < outs.len; i++) {
+            char name[64];
+            char path[1024];
+            cldb_num_name(name, sizeof(name), outs.items[i].number, "sst");
+            cldb_file_path(path, sizeof(path), db->dir, name);
+            unlink(path);
+        }
+        metalist_free(&outs);
+        return CLDB_OOM;
+    }
+    for (int i = 0; i < ninputs; i++) {
+        for (int l = 0; l < CLDB_MAX_LEVELS; l++) version_remove_number(nv, l, inputs[i]->number);
+    }
+    for (int i = 0; i < outs.len; i++) {
+        if (version_add_file(nv, out_level, &outs.items[i]) != 0) {
+            version_free(nv);
+            metalist_free(&outs);
+            return CLDB_OOM;
+        }
+    }
+    db->ps.compactions++;
+    db->ps.comp_bytes_read += bytes_read;
+    db->ps.comp_bytes_written += bytes_written;
+    db->ps.sst_bytes += bytes_written;
+    rc = manifest_write(db, nv);
+    if (rc != CLDB_OK) {
+        db->ps.compactions--;
+        db->ps.comp_bytes_read -= bytes_read;
+        db->ps.comp_bytes_written -= bytes_written;
+        db->ps.sst_bytes -= bytes_written;
+        version_free(nv);
+        metalist_free(&outs);
+        return rc;
+    }
+    version_free(db->ver);
+    db->ver = nv;
+    for (int i = 0; i < ninputs; i++) {
+        char name[64];
+        char path[1024];
+        cldb_num_name(name, sizeof(name), inputs[i]->number, "sst");
+        cldb_file_path(path, sizeof(path), db->dir, name);
+        unlink(path);
+    }
+    db->m.compactions++;
+    db->m.compact_bytes_read += bytes_read;
+    db->m.compact_bytes_written += bytes_written;
+    db->m.bytes_written_sst += bytes_written;
+    metalist_free(&outs);
+    return CLDB_OK;
+}
+
+static double db_level_score(DB *db, int level) {
+    if (level == 0) {
+        if (db->opt.max_l0_files <= 0) return 0.0;
+        return (double)db->ver->counts[0] / (double)db->opt.max_l0_files;
+    }
+    uint64_t target = db->opt.base_level_size;
+    for (int i = 1; i < level; i++) {
+        if (target > ((uint64_t)1 << 55)) break;
+        target *= 10u;
+    }
+    if (target == 0) return 0.0;
+    return (double)version_level_bytes(db->ver, level) / (double)target;
+}
+
+/* Runs one automatic compaction round. CLDB_NOT_FOUND = nothing to do. */
+static int db_compact_auto(DB *db) {
+    int best = -1;
+    double best_score = 1.0;
+    for (int l = 0; l < CLDB_MAX_LEVELS - 1; l++) {
+        double sc = db_level_score(db, l);
+        if (sc > best_score) {
+            best_score = sc;
+            best = l;
+        }
+    }
+    if (best < 0 || db->ver->counts[best] == 0) return CLDB_NOT_FOUND;
+    FileMeta **inputs = (FileMeta **)malloc(sizeof(FileMeta *) * 1024);
+    if (!inputs) return CLDB_OOM;
+    int ninputs = 0;
+    int max_inputs = 1024;
+    const char *rmin = "";
+    const char *rmax = "";
+    int rmin_len = 0;
+    int rmax_len = 0;
+    int have_range = 0;
+    if (best == 0) {
+        for (int i = 0; i < db->ver->counts[0]; i++) {
+            if (ninputs >= max_inputs) break;
+            FileMeta *f = &db->ver->levels[0][i];
+            inputs[ninputs++] = f;
+            if (!have_range) {
+                rmin = f->smallest;
+                rmin_len = f->smallest_len;
+                rmax = f->largest;
+                rmax_len = f->largest_len;
+                have_range = 1;
+            } else {
+                if (cldb_ikey_cmp(f->smallest, f->smallest_len, rmin, rmin_len) < 0) {
+                    rmin = f->smallest;
+                    rmin_len = f->smallest_len;
+                }
+                if (cldb_ikey_cmp(f->largest, f->largest_len, rmax, rmax_len) > 0) {
+                    rmax = f->largest;
+                    rmax_len = f->largest_len;
+                }
+            }
+        }
+    } else {
+        int count = db->ver->counts[best];
+        if (count <= 0) {
+            free(inputs);
+            return CLDB_NOT_FOUND;
+        }
+        int idx = (int)db->compact_rr[best];
+        if (idx >= count || idx < 0) idx = 0;
+        db->compact_rr[best] = (uint64_t)(idx + 1);
+        FileMeta *f = &db->ver->levels[best][idx];
+        inputs[ninputs++] = f;
+        rmin = f->smallest;
+        rmin_len = f->smallest_len;
+        rmax = f->largest;
+        rmax_len = f->largest_len;
+        have_range = 1;
+    }
+    int next_level = best + 1;
+    for (int i = 0; i < db->ver->counts[next_level]; i++) {
+        FileMeta *f = &db->ver->levels[next_level][i];
+        int overlap = cldb_ikey_cmp(f->largest, f->largest_len, rmin, rmin_len) >= 0 &&
+                      cldb_ikey_cmp(f->smallest, f->smallest_len, rmax, rmax_len) <= 0;
+        if (overlap && ninputs < max_inputs) inputs[ninputs++] = f;
+    }
+    int rc = db_compact_inputs(db, inputs, ninputs, next_level, 0);
+    free(inputs);
+    return rc;
+}
+
+/* Manual compaction: merges every level into fresh L1 files. */
+static int db_compact_all(DB *db) {
+    int total = 0;
+    for (int l = 0; l < CLDB_MAX_LEVELS; l++) total += db->ver->counts[l];
+    if (total == 0) return CLDB_OK;
+    FileMeta **inputs = (FileMeta **)malloc(sizeof(FileMeta *) * (size_t)total);
+    if (!inputs) return CLDB_OOM;
+    int n = 0;
+    for (int l = 0; l < CLDB_MAX_LEVELS; l++) {
+        for (int i = 0; i < db->ver->counts[l]; i++) inputs[n++] = &db->ver->levels[l][i];
+    }
+    int rc = db_compact_inputs(db, inputs, n, 1, 1);
+    free(inputs);
+    return rc;
+}
+
+/* ------------------------------------------------------------------ */
+/* writes, reads                                                       */
+/* ------------------------------------------------------------------ */
+
+static int db_write_batch(DB *db, const OpList *ops, int sync) {
+    if (!db->writable) return CLDB_INVALID;
+    if (ops->len == 0) return CLDB_OK;
+    uint64_t seq0 = db->last_sequence + 1;
+    Buf payload;
+    buf_init(&payload);
+    if (batch_encode(ops, seq0, &payload) != 0) {
+        buf_free(&payload);
+        return CLDB_OOM;
+    }
+    uint64_t before = db->wal.bytes;
+    int dosync = sync || db->opt.sync_writes;
+    if (wal_append(&db->wal, payload.data, payload.len, dosync) != 0) {
+        buf_free(&payload);
+        return CLDB_IO;
+    }
+    uint64_t added = db->wal.bytes - before;
+    db->m.wal_bytes_written += added;
+    db->ps.wal_bytes += added;
+    db->m.wal_records++;
+    int rc = cldb_batch_apply(payload.data, payload.len, &db->mem, &db->last_sequence);
+    buf_free(&payload);
+    if (rc != CLDB_OK) return rc;
+    for (int i = 0; i < ops->len; i++) {
+        if (ops->items[i].kind == CLDB_KIND_PUT)
+            db->m.puts++;
+        else
+            db->m.deletes++;
+    }
+    if (db->mem.bytes >= db->opt.write_buffer_size) {
+        rc = db_flush_mem(db);
+        if (rc != CLDB_OK) return rc;
+    }
+    int rounds = 0;
+    while (rounds < 6) {
+        rc = db_compact_auto(db);
+        if (rc == CLDB_NOT_FOUND) {
+            rc = CLDB_OK;
+            break;
+        }
+        if (rc != CLDB_OK) break;
+        rounds++;
+    }
+    return rc;
+}
+
+static int db_put(DB *db, const char *key, int klen, const char *val, int vlen, int sync) {
+    OpList ops;
+    oplist_init(&ops);
+    if (oplist_add(&ops, CLDB_KIND_PUT, key, klen, val, vlen) != 0) {
+        oplist_free(&ops);
+        return CLDB_OOM;
+    }
+    int rc = db_write_batch(db, &ops, sync);
+    oplist_free(&ops);
+    return rc;
+}
+
+static int db_delete(DB *db, const char *key, int klen, int sync) {
+    OpList ops;
+    oplist_init(&ops);
+    if (oplist_add(&ops, CLDB_KIND_DELETE, key, klen, "", 0) != 0) {
+        oplist_free(&ops);
+        return CLDB_OOM;
+    }
+    int rc = db_write_batch(db, &ops, sync);
+    oplist_free(&ops);
+    return rc;
+}
+
+static int db_lookup_file(DB *db, FileMeta *fm, const char *key, int klen, uint64_t snap,
+                          char **val_out, int *vlen_out, int *decided) {
+    *decided = 0;
+    if (cldb_cmp_bytes(fm->smallest, fm->smallest_len - CLDB_TAG_SIZE, key, klen) > 0)
+        return CLDB_OK;
+    if (cldb_cmp_bytes(fm->largest, fm->largest_len - CLDB_TAG_SIZE, key, klen) < 0)
+        return CLDB_OK;
+    int err = CLDB_OK;
+    SstTable *t = db_get_table(db, fm->number, &err);
+    if (!t) return err;
+    db->m.sst_lookups++;
+    db->m.bloom_checks++;
+    if (!table_may_contain(t, key, klen)) {
+        db->m.bloom_misses++;
+        return CLDB_OK;
+    }
+    db->m.bloom_hits++;
+    int rc = table_get(t, key, klen, snap, val_out, vlen_out);
+    if (rc == CLDB_OK) {
+        *decided = 1;
+        db->m.get_hits++;
+        return CLDB_OK;
+    }
+    if (rc == CLDB_DELETED) {
+        *decided = 1;
+        db->m.get_misses++;
+        return CLDB_NOT_FOUND;
+    }
+    if (rc == CLDB_NOT_FOUND) return CLDB_OK; /* no visible version here; keep looking */
+    return rc;
+}
+
+static int db_get(DB *db, const char *key, int klen, uint64_t snapshot, char **val_out,
+                  int *vlen_out) {
+    *val_out = (char *)0;
+    *vlen_out = 0;
+    uint64_t snap = snapshot == 0 ? UINT64_MAX : snapshot;
+    if (snapshot != 0) db->m.snapshot_reads++;
+    db->m.gets++;
+    unsigned char *target = (unsigned char *)malloc((size_t)klen + CLDB_TAG_SIZE);
+    if (!target) return CLDB_OOM;
+    int tlen = cldb_ikey_put(target, key, klen, UINT64_MAX >> 8, 0xFF);
+    SkipNode *n = skip_find_ge(&db->mem, (const char *)target, tlen);
+    while (n != NULL) {
+        IEntry e;
+        cldb_ientry_fill(&e, (const char *)n->data, n->ilen, (const char *)(n->data + n->ilen),
+                         n->vlen);
+        if (cldb_cmp_bytes(e.ukey, e.uklen, key, klen) != 0) break;
+        if (e.seq <= snap) {
+            db->m.memtable_hits++;
+            if (e.kind == CLDB_KIND_PUT) {
+                char *copy = (char *)malloc(e.vlen > 0 ? (size_t)e.vlen : 1);
+                if (!copy) {
+                    free(target);
+                    return CLDB_OOM;
+                }
+                if (e.vlen > 0) memcpy(copy, e.val, (size_t)e.vlen);
+                *val_out = copy;
+                *vlen_out = e.vlen;
+                db->m.get_hits++;
+                free(target);
+                return CLDB_OK;
+            }
+            db->m.get_misses++;
+            free(target);
+            return CLDB_NOT_FOUND;
+        }
+        n = n->forward[0];
+    }
+    free(target);
+    for (int i = db->ver->counts[0] - 1; i >= 0; i--) {
+        int decided = 0;
+        int rc = db_lookup_file(db, &db->ver->levels[0][i], key, klen, snap, val_out, vlen_out,
+                                &decided);
+        if (rc != CLDB_OK || decided) return rc;
+    }
+    for (int l = 1; l < CLDB_MAX_LEVELS; l++) {
+        int n2 = db->ver->counts[l];
+        if (n2 == 0) continue;
+        int lo = 0;
+        int hi = n2 - 1;
+        int pos = -1;
+        while (lo <= hi) {
+            int mid = (lo + hi) / 2;
+            const FileMeta *fm = &db->ver->levels[l][mid];
+            if (cldb_cmp_bytes(fm->smallest, fm->smallest_len - CLDB_TAG_SIZE, key, klen) <= 0) {
+                pos = mid;
+                lo = mid + 1;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        if (pos >= 0) {
+            int decided = 0;
+            int rc = db_lookup_file(db, &db->ver->levels[l][pos], key, klen, snap, val_out,
+                                    vlen_out, &decided);
+            if (rc != CLDB_OK || decided) return rc;
+        }
+    }
+    db->m.get_misses++;
+    return CLDB_NOT_FOUND;
+}
+
+/* ------------------------------------------------------------------ */
+/* snapshots                                                           */
+/* ------------------------------------------------------------------ */
+
+static int db_snapshot_add(DB *db, uint64_t *seq_out) {
+    if (db->nsnapshots >= 64) return CLDB_INVALID;
+    uint64_t s = db->last_sequence;
+    db->snapshots[db->nsnapshots++] = s;
+    *seq_out = s;
+    return CLDB_OK;
+}
+
+static int db_snapshot_release(DB *db, uint64_t seq) {
+    for (int i = 0; i < db->nsnapshots; i++) {
+        if (db->snapshots[i] == seq) {
+            for (int j = i; j + 1 < db->nsnapshots; j++) db->snapshots[j] = db->snapshots[j + 1];
+            db->nsnapshots--;
+            return CLDB_OK;
+        }
+    }
+    return CLDB_NOT_FOUND;
+}
+
+/* ------------------------------------------------------------------ */
+/* open / close                                                        */
+/* ------------------------------------------------------------------ */
+
+static int db_manifest_load(DB *db, const char *mname) {
+    char mpath[1024];
+    cldb_file_path(mpath, sizeof(mpath), db->dir, mname);
+    unsigned char *data = (unsigned char *)0;
+    size_t n = 0;
+    if (cldb_read_file(mpath, &data, &n) != 0) {
+        free(data);
+        return CLDB_IO;
+    }
+    if (!data) return CLDB_IO;
+    if (n < 16 || memcmp(data, "CLDBMAN1", 8) != 0) {
+        free(data);
+        return CLDB_CORRUPT;
+    }
+    uint32_t plen = cldb_load32(data + 8);
+    uint32_t crc = cldb_load32(data + 12);
+    if ((size_t)plen + 16 != n) {
+        free(data);
+        return CLDB_CORRUPT;
+    }
+    if (cldb_crc32c(data + 16, (size_t)plen, 0) != crc) {
+        free(data);
+        return CLDB_CORRUPT;
+    }
+    int rc = manifest_parse_payload(data + 16, (size_t)plen, db->ver, &db->next_file_number,
+                                    &db->last_sequence, &db->log_number, &db->ps);
+    free(data);
+    if (rc != 0) return CLDB_CORRUPT;
+    if (db->next_file_number == 0) db->next_file_number = 1;
+    return CLDB_OK;
+}
+
+static void db_free_shell(DB *db) {
+    wal_close(&db->wal);
+    skip_destroy(&db->mem);
+    if (db->ver) version_free(db->ver);
+    free(db->tables);
+    free(db->dir);
+    free(db);
+}
+
+static int db_open(const char *dir, const Options *opt_in, int create, int readonly, DB **out,
+                   CPLUS_NULLABLE uint64_t *corrupt_records) {
+    *out = (DB *)0;
+    if (corrupt_records) *corrupt_records = 0;
+    Options opt = opt_in ? *opt_in : cldb_default_options();
+    struct stat st;
+    if (stat(dir, &st) != 0) {
+        if (!create) return CLDB_NOT_FOUND;
+        if (mkdir(dir, 0755) != 0) return CLDB_IO;
+    } else if (!S_ISDIR(st.st_mode)) {
+        return CLDB_INVALID;
+    }
+    double t0 = cldb_now_ms();
+    DB *db = (DB *)calloc(1, sizeof(DB));
+    if (!db) return CLDB_OOM;
+    db->dir = strdup(dir);
+    db->opt = opt;
+    db->writable = !readonly;
+    db->wal.fd = -1;
+    db->next_file_number = 1;
+    db->ver = version_new();
+    if (!db->dir || !db->ver || skip_init(&db->mem) != 0) {
+        db_free_shell(db);
+        return CLDB_OOM;
+    }
+    char cur_path[1024];
+    cldb_file_path(cur_path, sizeof(cur_path), dir, "CURRENT");
+    int fresh = 0;
+    if (stat(cur_path, &st) != 0) {
+        if (!create) {
+            db_free_shell(db);
+            return CLDB_NOT_FOUND;
+        }
+        fresh = 1;
+    }
+    if (fresh) {
+        db->log_number = db->next_file_number++;
+        int rc = manifest_write(db, db->ver);
+        if (rc != CLDB_OK) {
+            db_free_shell(db);
+            return rc;
+        }
+    } else {
+        unsigned char *cbuf = (unsigned char *)0;
+        size_t clen = 0;
+        if (cldb_read_file(cur_path, &cbuf, &clen) != 0) {
+            free(cbuf);
+            db_free_shell(db);
+            return CLDB_IO;
+        }
+        if (!cbuf) {
+            db_free_shell(db);
+            return CLDB_IO;
+        }
+        while (clen > 0 && (cbuf[clen - 1] == '\n' || cbuf[clen - 1] == '\r' ||
+                            cbuf[clen - 1] == ' '))
+            clen--;
+        if (clen < 10 || clen > 64 || strncmp((const char *)cbuf, "MANIFEST-", 9) != 0) {
+            free(cbuf);
+            db_free_shell(db);
+            return CLDB_CORRUPT;
+        }
+        char mname[80];
+        memset(mname, 0, sizeof(mname));
+        memcpy(mname, cbuf, clen);
+        free(cbuf);
+        uint64_t mnum = 0;
+        if (!cldb_parse_number(mname + 9, (int)strlen(mname) - 9, &mnum)) {
+            db_free_shell(db);
+            return CLDB_CORRUPT;
+        }
+        db->manifest_number = mnum;
+        int rc = db_manifest_load(db, mname);
+        if (rc != CLDB_OK) {
+            db_free_shell(db);
+            return rc;
+        }
+    }
+    db_cleanup_obsolete(db);
+    uint64_t corrupt = 0;
+    int rc = db_replay_wal(db, &corrupt);
+    if (corrupt_records) *corrupt_records = corrupt;
+    if (rc != CLDB_OK) {
+        db_free_shell(db);
+        return rc;
+    }
+    if (db->writable) {
+        char wname[64];
+        char wpath[1024];
+        cldb_num_name(wname, sizeof(wname), db->log_number, "log");
+        cldb_file_path(wpath, sizeof(wpath), db->dir, wname);
+        if (wal_open(&db->wal, wpath, db->log_number, 1) != 0) {
+            db_free_shell(db);
+            return CLDB_IO;
+        }
+        if (db->mem.bytes >= db->opt.write_buffer_size) {
+            rc = db_flush_mem(db);
+            if (rc != CLDB_OK) {
+                db_free_shell(db);
+                return rc;
+            }
+        }
+        int rounds = 0;
+        while (rounds < 8) {
+            rc = db_compact_auto(db);
+            if (rc == CLDB_NOT_FOUND) break;
+            if (rc != CLDB_OK) {
+                db_free_shell(db);
+                return rc;
+            }
+            rounds++;
+        }
+    }
+    db->open_ms = cldb_now_ms() - t0;
+    *out = db;
+    return CLDB_OK;
+}
+
+static int db_close(DB *db, int clean) {
+    if (!db) return CLDB_OK;
+    int rc = CLDB_OK;
+    if (db->writable && clean) {
+        if (db->mem.count > 0) rc = db_flush_mem(db);
+        wal_sync(&db->wal);
+    }
+    wal_close(&db->wal);
+    skip_destroy(&db->mem);
+    version_free(db->ver);
+    db->ver = (Version *)0;
+    for (int i = 0; i < db->ntables; i++) {
+        table_close(&db->tables[i]->table);
+        free(db->tables[i]->path);
+        free(db->tables[i]);
+    }
+    free(db->tables);
+    free(db->dir);
+    free(db);
+    return rc;
+}
+
+#endif
