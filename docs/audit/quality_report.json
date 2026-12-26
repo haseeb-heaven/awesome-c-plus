@@ -1,0 +1,4515 @@
+{
+  "audit": "Phase 1 Workstream A2 \u2014 application quality and benchmark integrity",
+  "repository": "haseeb-heaven/awesome-c-plus",
+  "branch": "feature/audit-a2",
+  "base_branch": "develop",
+  "base_commit": "331799eb86ae1f81e3d7bd93d1accd1891094fad",
+  "generated_at": "2026-12-26T07:14:09Z",
+  "environment": {
+    "host": "Haseebs-MacBook-Pro.local",
+    "machine": "Apple M2, 8 GB RAM, macOS 27.2.1 (26B131), arm64",
+    "compiler": "C+ 0.3.3-alpha",
+    "python": "3.15.3",
+    "screen_locked": true,
+    "cplus_build_flags_audited": "--release (Safe mode keeps runtime checks); 70/75 build.sh add --sanitize=none"
+  },
+  "summary": {
+    "projects_total": 75,
+    "apps": 68,
+    "games": 7,
+    "build": {
+      "total": 75,
+      "ok": 75,
+      "failed": 0,
+      "seconds": 468
+    },
+    "tests": {
+      "total": 75,
+      "ok": 61,
+      "failed": 14,
+      "seconds": 1070,
+      "environment_locked_screen": 11,
+      "product_test_defect": 3
+    },
+    "benchmarks": {
+      "results_md": 72,
+      "bench_py": 73,
+      "projects_without_benchmark": [
+        "cedit",
+        "maze-3d",
+        "retro-maze-3d",
+        "snake"
+      ]
+    },
+    "findings": {
+      "P0": 0,
+      "P1": 7,
+      "P2": 14,
+      "P3": 6
+    },
+    "mu_rss": {
+      "suspicious_value_reported": "2,080,768 KB",
+      "reproduced": true,
+      "raw_time_l_bytes": 2080768,
+      "correct_kib": 2032,
+      "cause": "benchmarks/mu/bench.py rss_kb() divides by 1024 only when value > 10,000,000; macOS /usr/bin/time -l prints bytes, so a ~2 MB RSS is left unscaled and mislabeled KB",
+      "committed_results_md_kb": 12304,
+      "fresh_python_baseline_raw_bytes": 13025280,
+      "fresh_python_baseline_kib": 12720,
+      "recommended_fix": "Always divide by 1024 on Darwin; remove heuristic; regenerate results.md"
+    }
+  },
+  "builds": [
+    {
+      "project": "apps/catatui",
+      "name": "catatui",
+      "status": "ok",
+      "time": "18s",
+      "output": "copied dist/catatui-macos-arm64"
+    },
+    {
+      "project": "apps/caudacity",
+      "name": "caudacity",
+      "status": "ok",
+      "time": "15s",
+      "output": "built /Users/haseeb-mir/.capy/worktrees/jam_01MARBQXKNJ0VH3AX9AZWSABZK/apps/caudacity/dist/caudacity-macos-arm64"
+    },
+    {
+      "project": "apps/cawk",
+      "name": "cawk",
+      "status": "ok",
+      "time": "5s",
+      "output": "copied dist/cawk-macos-arm64"
+    },
+    {
+      "project": "apps/cbash",
+      "name": "cbash",
+      "status": "ok",
+      "time": "13s",
+      "output": "bin/cbash"
+    },
+    {
+      "project": "apps/cbison",
+      "name": "cbison",
+      "status": "ok",
+      "time": "3s",
+      "output": "bin/cbison"
+    },
+    {
+      "project": "apps/cblender",
+      "name": "cblender",
+      "status": "ok",
+      "time": "6s",
+      "output": "built /Users/haseeb-mir/.capy/worktrees/jam_01MARBQXKNJ0VH3AX9AZWSABZK/apps/cblender/bin/cblender"
+    },
+    {
+      "project": "apps/cbrowser",
+      "name": "cbrowser",
+      "status": "ok",
+      "time": "4s",
+      "output": "built /Users/haseeb-mir/.capy/worktrees/jam_01MARBQXKNJ0VH3AX9AZWSABZK/apps/cbrowser/bin/cbrowser (196328 bytes)"
+    },
+    {
+      "project": "apps/ccoreutils",
+      "name": "ccoreutils",
+      "status": "ok",
+      "time": "8s",
+      "output": "copied dist/ccoreutils-macos-arm64"
+    },
+    {
+      "project": "apps/ccplus",
+      "name": "ccplus",
+      "status": "ok",
+      "time": "11s",
+      "output": "copied dist/ccplus-macos-arm64"
+    },
+    {
+      "project": "apps/ccurl",
+      "name": "ccurl",
+      "status": "ok",
+      "time": "12s",
+      "output": "bin/ccurl"
+    },
+    {
+      "project": "apps/cdbstudio",
+      "name": "cdbstudio",
+      "status": "ok",
+      "time": "6s",
+      "output": "bin/cdbstudio"
+    },
+    {
+      "project": "apps/cdu",
+      "name": "cdu",
+      "status": "ok",
+      "time": "3s",
+      "output": "copied dist/cdu-macos-arm64"
+    },
+    {
+      "project": "apps/cduck",
+      "name": "cduck",
+      "status": "ok",
+      "time": "14s",
+      "output": "bin/cduck"
+    },
+    {
+      "project": "apps/cedit",
+      "name": "cedit",
+      "status": "ok",
+      "time": "8s",
+      "output": "bin/cedit"
+    },
+    {
+      "project": "apps/celf",
+      "name": "celf",
+      "status": "ok",
+      "time": "10s",
+      "output": "bin/celf"
+    },
+    {
+      "project": "apps/cemacs",
+      "name": "cemacs",
+      "status": "ok",
+      "time": "5s",
+      "output": "bin/cemacs"
+    },
+    {
+      "project": "apps/cfd",
+      "name": "cfd",
+      "status": "ok",
+      "time": "3s",
+      "output": "copied dist/cfd-macos-arm64"
+    },
+    {
+      "project": "apps/cflex",
+      "name": "cflex",
+      "status": "ok",
+      "time": "3s",
+      "output": "bin/cflex"
+    },
+    {
+      "project": "apps/cformat",
+      "name": "cformat",
+      "status": "ok",
+      "time": "4s",
+      "output": "bin/cformat"
+    },
+    {
+      "project": "apps/cgdb",
+      "name": "cgdb",
+      "status": "ok",
+      "time": "4s",
+      "output": "bin/cgdb"
+    },
+    {
+      "project": "apps/cgimp",
+      "name": "cgimp",
+      "status": "ok",
+      "time": "11s",
+      "output": "/Users/haseeb-mir/.capy/worktrees/jam_01MARBQXKNJ0VH3AX9AZWSABZK/apps/cgimp/bin/cgimp"
+    },
+    {
+      "project": "apps/cgit",
+      "name": "cgit",
+      "status": "ok",
+      "time": "5s",
+      "output": "bin/cgit"
+    },
+    {
+      "project": "apps/cgrep",
+      "name": "cgrep",
+      "status": "ok",
+      "time": "3s",
+      "output": "copied dist/cgrep-macos-arm64"
+    },
+    {
+      "project": "apps/chaproxy",
+      "name": "chaproxy",
+      "status": "ok",
+      "time": "2s",
+      "output": "copied dist/chaproxy-macos-arm64"
+    },
+    {
+      "project": "apps/chtop",
+      "name": "chtop",
+      "status": "ok",
+      "time": "3s",
+      "output": "bin/chtop"
+    },
+    {
+      "project": "apps/cinkscape",
+      "name": "cinkscape",
+      "status": "ok",
+      "time": "5s",
+      "output": "built /Users/haseeb-mir/.capy/worktrees/jam_01MARBQXKNJ0VH3AX9AZWSABZK/apps/cinkscape/bin/cinkscape"
+    },
+    {
+      "project": "apps/cjq",
+      "name": "cjq",
+      "status": "ok",
+      "time": "3s",
+      "output": "copied dist/cjq-macos-arm64"
+    },
+    {
+      "project": "apps/ckafka",
+      "name": "ckafka",
+      "status": "ok",
+      "time": "4s",
+      "output": "bin/ckafka"
+    },
+    {
+      "project": "apps/cleveldb",
+      "name": "cleveldb",
+      "status": "ok",
+      "time": "6s",
+      "output": "bin/cleveldb"
+    },
+    {
+      "project": "apps/clsp",
+      "name": "clsp",
+      "status": "ok",
+      "time": "5s",
+      "output": "bin/clsp"
+    },
+    {
+      "project": "apps/cmc",
+      "name": "cmc",
+      "status": "ok",
+      "time": "4s",
+      "output": "copied dist/cmc-macos-arm64"
+    },
+    {
+      "project": "apps/cmemcached",
+      "name": "cmemcached",
+      "status": "ok",
+      "time": "3s",
+      "output": "bin/cmemcached"
+    },
+    {
+      "project": "apps/cnginx",
+      "name": "cnginx",
+      "status": "ok",
+      "time": "4s",
+      "output": "built dist/cnginx-macos-arm64"
+    },
+    {
+      "project": "apps/cobs",
+      "name": "cobs",
+      "status": "ok",
+      "time": "7s",
+      "output": "bin/cobs"
+    },
+    {
+      "project": "apps/cpg",
+      "name": "cpg",
+      "status": "ok",
+      "time": "5s",
+      "output": "copied dist/cpg-macos-arm64"
+    },
+    {
+      "project": "apps/cpip",
+      "name": "cpip",
+      "status": "ok",
+      "time": "8s",
+      "output": "copied dist/cpip-macos-arm64"
+    },
+    {
+      "project": "apps/cplus-anything",
+      "name": "cplus-anything",
+      "status": "ok",
+      "time": "4s",
+      "output": "built /Users/haseeb-mir/.capy/worktrees/jam_01MARBQXKNJ0VH3AX9AZWSABZK/apps/cplus-anything/bin/cplus-anything (299376 bytes) and /Users/haseeb-mir/.capy/worktrees/jam_01MARBQXKNJ0VH3AX9AZWSABZK/apps/cplus-anything/bin/slugify-port"
+    },
+    {
+      "project": "apps/cplusdb",
+      "name": "cplusdb",
+      "status": "ok",
+      "time": "13s",
+      "output": "built bin/cplusdb"
+    },
+    {
+      "project": "apps/cpostman",
+      "name": "cpostman",
+      "status": "ok",
+      "time": "5s",
+      "output": "bin/cpostman"
+    },
+    {
+      "project": "apps/cprometheus",
+      "name": "cprometheus",
+      "status": "ok",
+      "time": "4s",
+      "output": "copied dist/cprometheus-macos-arm64"
+    },
+    {
+      "project": "apps/cpython",
+      "name": "cpython",
+      "status": "ok",
+      "time": "5s",
+      "output": "built bin/cpython"
+    },
+    {
+      "project": "apps/credis",
+      "name": "credis",
+      "status": "ok",
+      "time": "18s",
+      "output": "bin/credis"
+    },
+    {
+      "project": "apps/crsync",
+      "name": "crsync",
+      "status": "ok",
+      "time": "5s",
+      "output": "bin/crsync"
+    },
+    {
+      "project": "apps/csh",
+      "name": "csh",
+      "status": "ok",
+      "time": "5s",
+      "output": "bin/csh"
+    },
+    {
+      "project": "apps/cshell-parser",
+      "name": "cshell-parser",
+      "status": "ok",
+      "time": "4s",
+      "output": "bin/cshell-parser"
+    },
+    {
+      "project": "apps/csql-parser",
+      "name": "csql-parser",
+      "status": "ok",
+      "time": "5s",
+      "output": "bin/csql-parser"
+    },
+    {
+      "project": "apps/csqlite",
+      "name": "csqlite",
+      "status": "ok",
+      "time": "14s",
+      "output": "bin/csqlite"
+    },
+    {
+      "project": "apps/cssh",
+      "name": "cssh",
+      "status": "ok",
+      "time": "4s",
+      "output": "copied dist/cssh-macos-arm64 (host build: Darwin-arm64)"
+    },
+    {
+      "project": "apps/cstudio",
+      "name": "cstudio",
+      "status": "ok",
+      "time": "3s",
+      "output": "bin/cstudio"
+    },
+    {
+      "project": "apps/ctmux",
+      "name": "ctmux",
+      "status": "ok",
+      "time": "7s",
+      "output": "bin/ctmux"
+    },
+    {
+      "project": "apps/ctools",
+      "name": "ctools",
+      "status": "ok",
+      "time": "4s",
+      "output": "copied dist/ctools-macos-arm64"
+    },
+    {
+      "project": "apps/ctreesitter",
+      "name": "ctreesitter",
+      "status": "ok",
+      "time": "5s",
+      "output": "bin/ctreesitter"
+    },
+    {
+      "project": "apps/cvi",
+      "name": "cvi",
+      "status": "ok",
+      "time": "7s",
+      "output": "bin/cvi"
+    },
+    {
+      "project": "apps/cwget",
+      "name": "cwget",
+      "status": "ok",
+      "time": "2s",
+      "output": "/Users/haseeb-mir/.capy/worktrees/jam_01MARBQXKNJ0VH3AX9AZWSABZK/apps/cwget/bin/cwget"
+    },
+    {
+      "project": "apps/cwireshark",
+      "name": "cwireshark",
+      "status": "ok",
+      "time": "6s",
+      "output": "bin/cwireshark"
+    },
+    {
+      "project": "apps/cwriter",
+      "name": "cwriter",
+      "status": "ok",
+      "time": "13s",
+      "output": "bin/cwriter"
+    },
+    {
+      "project": "apps/demos",
+      "name": "demos",
+      "status": "ok",
+      "time": "7s",
+      "output": "bin/P_std_library"
+    },
+    {
+      "project": "apps/fleam-ide",
+      "name": "fleam-ide",
+      "status": "ok",
+      "time": "7s",
+      "output": "built /Users/haseeb-mir/.capy/worktrees/jam_01MARBQXKNJ0VH3AX9AZWSABZK/apps/fleam-ide/bin/fleam-ide"
+    },
+    {
+      "project": "apps/macos-computer-use",
+      "name": "macos-computer-use",
+      "status": "ok",
+      "time": "4s",
+      "output": "built /Users/haseeb-mir/.capy/worktrees/jam_01MARBQXKNJ0VH3AX9AZWSABZK/apps/macos-computer-use/bin/macos-computer-use (366528 bytes)"
+    },
+    {
+      "project": "apps/macos-launcher",
+      "name": "macos-launcher",
+      "status": "ok",
+      "time": "2s",
+      "output": "built /Users/haseeb-mir/.capy/worktrees/jam_01MARBQXKNJ0VH3AX9AZWSABZK/apps/macos-launcher/bin/macos-launcher"
+    },
+    {
+      "project": "apps/mu",
+      "name": "mu",
+      "status": "ok",
+      "time": "2s",
+      "output": "built /Users/haseeb-mir/.capy/worktrees/jam_01MARBQXKNJ0VH3AX9AZWSABZK/apps/mu/bin/mu (318416 bytes)"
+    },
+    {
+      "project": "apps/rivet-actors",
+      "name": "rivet-actors",
+      "status": "ok",
+      "time": "5s",
+      "output": "built bin/rivet-actors"
+    },
+    {
+      "project": "apps/sewing-pattern",
+      "name": "sewing-pattern",
+      "status": "ok",
+      "time": "1s",
+      "output": "built /Users/haseeb-mir/.capy/worktrees/jam_01MARBQXKNJ0VH3AX9AZWSABZK/apps/sewing-pattern/bin/sewing-pattern"
+    },
+    {
+      "project": "apps/smoo",
+      "name": "smoo",
+      "status": "ok",
+      "time": "3s",
+      "output": "built /Users/haseeb-mir/.capy/worktrees/jam_01MARBQXKNJ0VH3AX9AZWSABZK/apps/smoo/bin/smoo"
+    },
+    {
+      "project": "apps/stillroom-backend",
+      "name": "stillroom-backend",
+      "status": "ok",
+      "time": "10s",
+      "output": "built dist/stillroom-backend-macos-arm64"
+    },
+    {
+      "project": "apps/theos-reader",
+      "name": "theos-reader",
+      "status": "ok",
+      "time": "1s",
+      "output": "built /Users/haseeb-mir/.capy/worktrees/jam_01MARBQXKNJ0VH3AX9AZWSABZK/apps/theos-reader/bin/theos-reader"
+    },
+    {
+      "project": "apps/tic-tac-toe",
+      "name": "tic-tac-toe",
+      "status": "ok",
+      "time": "2s",
+      "output": "built /Users/haseeb-mir/.capy/worktrees/jam_01MARBQXKNJ0VH3AX9AZWSABZK/apps/tic-tac-toe/bin/tic-tac-toe"
+    },
+    {
+      "project": "apps/uq",
+      "name": "uq",
+      "status": "ok",
+      "time": "17s",
+      "output": "copied dist/uq-macos-arm64"
+    },
+    {
+      "project": "games/doom-cplus",
+      "name": "doom-cplus",
+      "status": "ok",
+      "time": "5s",
+      "output": "copied /Users/haseeb-mir/.capy/worktrees/jam_01MARBQXKNJ0VH3AX9AZWSABZK/games/doom-cplus/dist/doom-cplus-macos-arm64"
+    },
+    {
+      "project": "games/formula-cplus",
+      "name": "formula-cplus",
+      "status": "ok",
+      "time": "12s",
+      "output": "built /Users/haseeb-mir/.capy/worktrees/jam_01MARBQXKNJ0VH3AX9AZWSABZK/games/formula-cplus/bin/formula-cplus"
+    },
+    {
+      "project": "games/last-drop",
+      "name": "last-drop",
+      "status": "ok",
+      "time": "10s",
+      "output": "built /Users/haseeb-mir/.capy/worktrees/jam_01MARBQXKNJ0VH3AX9AZWSABZK/games/last-drop/bin/last-drop"
+    },
+    {
+      "project": "games/maze-3d",
+      "name": "maze-3d",
+      "status": "ok",
+      "time": "1s",
+      "output": "built /Users/haseeb-mir/.capy/worktrees/jam_01MARBQXKNJ0VH3AX9AZWSABZK/games/maze-3d/bin/maze-3d"
+    },
+    {
+      "project": "games/pacman",
+      "name": "pacman",
+      "status": "ok",
+      "time": "11s",
+      "output": "built /Users/haseeb-mir/.capy/worktrees/jam_01MARBQXKNJ0VH3AX9AZWSABZK/games/pacman/bin/pacman"
+    },
+    {
+      "project": "games/retro-maze-3d",
+      "name": "retro-maze-3d",
+      "status": "ok",
+      "time": "1s",
+      "output": "built /Users/haseeb-mir/.capy/worktrees/jam_01MARBQXKNJ0VH3AX9AZWSABZK/games/retro-maze-3d/bin/retro-maze-3d"
+    },
+    {
+      "project": "games/snake",
+      "name": "snake",
+      "status": "ok",
+      "time": "1s",
+      "output": "built /Users/haseeb-mir/.capy/worktrees/jam_01MARBQXKNJ0VH3AX9AZWSABZK/games/snake/bin/snake"
+    }
+  ],
+  "tests": [
+    {
+      "name": "catatui",
+      "status": "ok",
+      "time": "7s"
+    },
+    {
+      "name": "caudacity",
+      "status": "ok",
+      "time": "4s"
+    },
+    {
+      "name": "cawk",
+      "status": "ok",
+      "time": "2s"
+    },
+    {
+      "name": "cbash",
+      "status": "ok",
+      "time": "6s"
+    },
+    {
+      "name": "cbison",
+      "status": "ok",
+      "time": "8s"
+    },
+    {
+      "name": "cblender",
+      "status": "FAILED",
+      "time": "35s",
+      "failed_tests": 1,
+      "passed_tests": 26,
+      "skipped_tests": 0,
+      "classification": "environment_locked_screen",
+      "reason": "GuiTest window never appeared (CGSSessionScreenIsLocked=true)"
+    },
+    {
+      "name": "cbrowser",
+      "status": "FAILED",
+      "time": "39s",
+      "failed_tests": 2,
+      "passed_tests": 8,
+      "skipped_tests": 0,
+      "classification": "environment_locked_screen",
+      "reason": "2 tests: window never appeared / CLI tab window not detected while screen locked"
+    },
+    {
+      "name": "ccoreutils",
+      "status": "ok",
+      "time": "3s"
+    },
+    {
+      "name": "ccplus",
+      "status": "ok",
+      "time": "1s"
+    },
+    {
+      "name": "ccurl",
+      "status": "ok",
+      "time": "3s"
+    },
+    {
+      "name": "cdbstudio",
+      "status": "FAILED",
+      "time": "63s",
+      "failed_tests": 3,
+      "passed_tests": 49,
+      "skipped_tests": 1,
+      "classification": "environment_locked_screen",
+      "reason": "3 live GUI window tests; window/title not visible while screen locked"
+    },
+    {
+      "name": "cdu",
+      "status": "ok",
+      "time": "3s"
+    },
+    {
+      "name": "cduck",
+      "status": "ok",
+      "time": "3s"
+    },
+    {
+      "name": "cedit",
+      "status": "ok",
+      "time": "7s"
+    },
+    {
+      "name": "celf",
+      "status": "ok",
+      "time": "1s"
+    },
+    {
+      "name": "cemacs",
+      "status": "ok",
+      "time": "6s"
+    },
+    {
+      "name": "cfd",
+      "status": "ok",
+      "time": "1s"
+    },
+    {
+      "name": "cflex",
+      "status": "ok",
+      "time": "6s"
+    },
+    {
+      "name": "cformat",
+      "status": "FAILED",
+      "time": "7s",
+      "failed_tests": 1,
+      "passed_tests": 66,
+      "skipped_tests": 0,
+      "classification": "product_test_defect",
+      "reason": "test_idempotent_on_repo_sources globs apps/**/*.cp and includes the intentionally invalid apps/clsp/examples/broken.cp"
+    },
+    {
+      "name": "cgdb",
+      "status": "ok",
+      "time": "19s"
+    },
+    {
+      "name": "cgimp",
+      "status": "ok",
+      "time": "43s"
+    },
+    {
+      "name": "cgit",
+      "status": "ok",
+      "time": "24s"
+    },
+    {
+      "name": "cgrep",
+      "status": "ok",
+      "time": "1s"
+    },
+    {
+      "name": "chaproxy",
+      "status": "ok",
+      "time": "22s"
+    },
+    {
+      "name": "chtop",
+      "status": "ok",
+      "time": "7s"
+    },
+    {
+      "name": "cinkscape",
+      "status": "ok",
+      "time": "11s"
+    },
+    {
+      "name": "cjq",
+      "status": "ok",
+      "time": "3s"
+    },
+    {
+      "name": "ckafka",
+      "status": "ok",
+      "time": "5s"
+    },
+    {
+      "name": "cleveldb",
+      "status": "ok",
+      "time": "2s"
+    },
+    {
+      "name": "cli-ports",
+      "status": "ok",
+      "time": "3s"
+    },
+    {
+      "name": "clsp",
+      "status": "ok",
+      "time": "1s"
+    },
+    {
+      "name": "cmc",
+      "status": "ok",
+      "time": "19s"
+    },
+    {
+      "name": "cmemcached",
+      "status": "ok",
+      "time": "13s"
+    },
+    {
+      "name": "cnginx",
+      "status": "ok",
+      "time": "18s"
+    },
+    {
+      "name": "cobs",
+      "status": "FAILED",
+      "time": "104s",
+      "failed_tests": 33,
+      "passed_tests": 38,
+      "skipped_tests": 1,
+      "classification": "environment_locked_screen",
+      "reason": "33 tests: ScreenCaptureKit reports 0 displays / no display available; 3 CLI validation tests got the display error before option validation"
+    },
+    {
+      "name": "cpg",
+      "status": "ok",
+      "time": "15s"
+    },
+    {
+      "name": "cpip",
+      "status": "ok",
+      "time": "1s"
+    },
+    {
+      "name": "cplus-anything",
+      "status": "ok",
+      "time": "3s"
+    },
+    {
+      "name": "cplusdb",
+      "status": "ok",
+      "time": "3s"
+    },
+    {
+      "name": "cpostman",
+      "status": "FAILED",
+      "time": "33s",
+      "failed_tests": 1,
+      "passed_tests": 40,
+      "skipped_tests": 0,
+      "classification": "environment_locked_screen",
+      "reason": "GuiTest window did not appear while screen locked"
+    },
+    {
+      "name": "cprometheus",
+      "status": "ok",
+      "time": "12s"
+    },
+    {
+      "name": "cpython",
+      "status": "ok",
+      "time": "4s"
+    },
+    {
+      "name": "credis",
+      "status": "ok",
+      "time": "4s"
+    },
+    {
+      "name": "crsync",
+      "status": "ok",
+      "time": "3s"
+    },
+    {
+      "name": "csh",
+      "status": "ok",
+      "time": "16s"
+    },
+    {
+      "name": "cshell-parser",
+      "status": "ok",
+      "time": "16s"
+    },
+    {
+      "name": "csql-parser",
+      "status": "ok",
+      "time": "32s"
+    },
+    {
+      "name": "csqlite",
+      "status": "ok",
+      "time": "2s"
+    },
+    {
+      "name": "cssh",
+      "status": "ok",
+      "time": "6s"
+    },
+    {
+      "name": "cstudio",
+      "status": "FAILED",
+      "time": "38s",
+      "failed_tests": 1,
+      "passed_tests": 39,
+      "skipped_tests": 0,
+      "classification": "environment_locked_screen",
+      "reason": "GUI window title empty while screen locked"
+    },
+    {
+      "name": "ctmux",
+      "status": "ok",
+      "time": "34s"
+    },
+    {
+      "name": "ctools",
+      "status": "ok",
+      "time": "4s"
+    },
+    {
+      "name": "ctreesitter",
+      "status": "ok",
+      "time": "1s"
+    },
+    {
+      "name": "cvi",
+      "status": "ok",
+      "time": "7s"
+    },
+    {
+      "name": "cwget",
+      "status": "ok",
+      "time": "10s"
+    },
+    {
+      "name": "cwireshark",
+      "status": "ok",
+      "time": "20s"
+    },
+    {
+      "name": "cwriter",
+      "status": "ok",
+      "time": "5s"
+    },
+    {
+      "name": "demos",
+      "status": "ok",
+      "time": "25s"
+    },
+    {
+      "name": "doom-cplus",
+      "status": "ok",
+      "time": "5s"
+    },
+    {
+      "name": "fleam-ide",
+      "status": "ok",
+      "time": "51s"
+    },
+    {
+      "name": "formula-cplus",
+      "status": "ok",
+      "time": "14s"
+    },
+    {
+      "name": "last-drop",
+      "status": "ok",
+      "time": "34s"
+    },
+    {
+      "name": "macos-computer-use",
+      "status": "FAILED",
+      "time": "47s",
+      "failed_tests": 4,
+      "passed_tests": 15,
+      "skipped_tests": 1,
+      "classification": "environment_locked_screen",
+      "reason": "4 tests expecting TextEdit/application windows; loginwindow shield present while screen locked"
+    },
+    {
+      "name": "macos-launcher",
+      "status": "FAILED",
+      "time": "18s",
+      "failed_tests": 1,
+      "passed_tests": 8,
+      "skipped_tests": 0,
+      "classification": "environment_locked_screen",
+      "reason": "GUI panel never appeared while screen locked"
+    },
+    {
+      "name": "mu",
+      "status": "ok",
+      "time": "2s"
+    },
+    {
+      "name": "pacman",
+      "status": "FAILED",
+      "time": "15s",
+      "failed_tests": 1,
+      "passed_tests": 11,
+      "skipped_tests": 0,
+      "classification": "product_test_defect",
+      "reason": "browser_check.mjs gameplay screen/pellet movement assertions failed after Enter+ArrowLeft"
+    },
+    {
+      "name": "release",
+      "status": "ok",
+      "time": "0s"
+    },
+    {
+      "name": "rivet-actors",
+      "status": "ok",
+      "time": "5s"
+    },
+    {
+      "name": "sewing-pattern",
+      "status": "FAILED",
+      "time": "21s",
+      "failed_tests": 1,
+      "passed_tests": 11,
+      "skipped_tests": 0,
+      "classification": "environment_locked_screen",
+      "reason": "GUI window never appeared while screen locked"
+    },
+    {
+      "name": "smoo",
+      "status": "FAILED",
+      "time": "24s",
+      "failed_tests": 1,
+      "passed_tests": 12,
+      "skipped_tests": 0,
+      "classification": "environment_locked_screen",
+      "reason": "GUI window title empty while screen locked"
+    },
+    {
+      "name": "stillroom-backend",
+      "status": "FAILED",
+      "time": "2s",
+      "failed_tests": 1,
+      "passed_tests": 37,
+      "skipped_tests": 0,
+      "classification": "product_test_defect",
+      "reason": "test expects 'no available photo matches the selected names', binary emits 'No available photos. Keep the current picture.'"
+    },
+    {
+      "name": "theos-reader",
+      "status": "FAILED",
+      "time": "17s",
+      "failed_tests": 1,
+      "passed_tests": 8,
+      "skipped_tests": 0,
+      "classification": "environment_locked_screen",
+      "reason": "GUI window never appeared while screen locked"
+    },
+    {
+      "name": "tic-tac-toe",
+      "status": "ok",
+      "time": "7s"
+    },
+    {
+      "name": "uq",
+      "status": "ok",
+      "time": "1s"
+    },
+    {
+      "name": "wasm",
+      "status": "ok",
+      "time": "11s"
+    }
+  ],
+  "projects": [
+    {
+      "name": "catatui",
+      "group": "apps",
+      "path": "apps/catatui",
+      "source_files": 1,
+      "source_loc": 5821,
+      "build_sh": true,
+      "build_ps1": true,
+      "run_sh": true,
+      "tests_present": true,
+      "test_files": [
+        "test_catatui.py"
+      ],
+      "bench_py": true,
+      "bench_results_md": true,
+      "screenshots_in_docs": 14,
+      "screenshots_referenced_in_readme": 14,
+      "dist_binary": true,
+      "readme_bytes": 19219,
+      "readme_has_screenshot": true
+    },
+    {
+      "name": "caudacity",
+      "group": "apps",
+      "path": "apps/caudacity",
+      "source_files": 7,
+      "source_loc": 5076,
+      "build_sh": true,
+      "build_ps1": true,
+      "run_sh": false,
+      "tests_present": true,
+      "test_files": [
+        "test_caudacity.py"
+      ],
+      "bench_py": true,
+      "bench_results_md": true,
+      "screenshots_in_docs": 2,
+      "screenshots_referenced_in_readme": 2,
+      "dist_binary": true,
+      "readme_bytes": 12739,
+      "readme_has_screenshot": true
+    },
+    {
+      "name": "cawk",
+      "group": "apps",
+      "path": "apps/cawk",
+      "source_files": 6,
+      "source_loc": 3873,
+      "build_sh": true,
+      "build_ps1": true,
+      "run_sh": false,
+      "tests_present": true,
+      "test_files": [
+        "test_cawk.py"
+      ],
+      "bench_py": true,
+      "bench_results_md": true,
+      "screenshots_in_docs": 1,
+      "screenshots_referenced_in_readme": 1,
+      "dist_binary": true,
+      "readme_bytes": 5908,
+      "readme_has_screenshot": true
+    },
+    {
+      "name": "cbash",
+      "group": "apps",
+      "path": "apps/cbash",
+      "source_files": 8,
+      "source_loc": 12290,
+      "build_sh": true,
+      "build_ps1": true,
+      "run_sh": false,
+      "tests_present": true,
+      "test_files": [
+        "test_cbash.py"
+      ],
+      "bench_py": true,
+      "bench_results_md": true,
+      "screenshots_in_docs": 1,
+      "screenshots_referenced_in_readme": 1,
+      "dist_binary": true,
+      "readme_bytes": 11139,
+      "readme_has_screenshot": true
+    },
+    {
+      "name": "cbison",
+      "group": "apps",
+      "path": "apps/cbison",
+      "source_files": 5,
+      "source_loc": 2971,
+      "build_sh": true,
+      "build_ps1": true,
+      "run_sh": false,
+      "tests_present": true,
+      "test_files": [
+        "test_cbison.py"
+      ],
+      "bench_py": true,
+      "bench_results_md": true,
+      "screenshots_in_docs": 3,
+      "screenshots_referenced_in_readme": 3,
+      "dist_binary": true,
+      "readme_bytes": 9505,
+      "readme_has_screenshot": true
+    },
+    {
+      "name": "cblender",
+      "group": "apps",
+      "path": "apps/cblender",
+      "source_files": 9,
+      "source_loc": 6267,
+      "build_sh": true,
+      "build_ps1": true,
+      "run_sh": false,
+      "tests_present": true,
+      "test_files": [
+        "test_cblender.py"
+      ],
+      "bench_py": true,
+      "bench_results_md": true,
+      "screenshots_in_docs": 7,
+      "screenshots_referenced_in_readme": 7,
+      "dist_binary": true,
+      "readme_bytes": 17880,
+      "readme_has_screenshot": true
+    },
+    {
+      "name": "cbrowser",
+      "group": "apps",
+      "path": "apps/cbrowser",
+      "source_files": 4,
+      "source_loc": 2039,
+      "build_sh": true,
+      "build_ps1": true,
+      "run_sh": false,
+      "tests_present": true,
+      "test_files": [
+        "test_cbrowser.py"
+      ],
+      "bench_py": true,
+      "bench_results_md": true,
+      "screenshots_in_docs": 5,
+      "screenshots_referenced_in_readme": 5,
+      "dist_binary": true,
+      "readme_bytes": 8010,
+      "readme_has_screenshot": true
+    },
+    {
+      "name": "ccoreutils",
+      "group": "apps",
+      "path": "apps/ccoreutils",
+      "source_files": 9,
+      "source_loc": 7717,
+      "build_sh": true,
+      "build_ps1": true,
+      "run_sh": false,
+      "tests_present": true,
+      "test_files": [
+        "test_ccoreutils.py"
+      ],
+      "bench_py": true,
+      "bench_results_md": true,
+      "screenshots_in_docs": 1,
+      "screenshots_referenced_in_readme": 1,
+      "dist_binary": true,
+      "readme_bytes": 12157,
+      "readme_has_screenshot": true
+    },
+    {
+      "name": "ccplus",
+      "group": "apps",
+      "path": "apps/ccplus",
+      "source_files": 10,
+      "source_loc": 8999,
+      "build_sh": true,
+      "build_ps1": true,
+      "run_sh": true,
+      "tests_present": true,
+      "test_files": [
+        "test_ccplus.py"
+      ],
+      "bench_py": true,
+      "bench_results_md": true,
+      "screenshots_in_docs": 3,
+      "screenshots_referenced_in_readme": 3,
+      "dist_binary": true,
+      "readme_bytes": 14590,
+      "readme_has_screenshot": true
+    },
+    {
+      "name": "ccurl",
+      "group": "apps",
+      "path": "apps/ccurl",
+      "source_files": 4,
+      "source_loc": 3897,
+      "build_sh": true,
+      "build_ps1": true,
+      "run_sh": true,
+      "tests_present": true,
+      "test_files": [
+        "test_ccurl.py"
+      ],
+      "bench_py": true,
+      "bench_results_md": true,
+      "screenshots_in_docs": 1,
+      "screenshots_referenced_in_readme": 1,
+      "dist_binary": true,
+      "readme_bytes": 19088,
+      "readme_has_screenshot": true
+    },
+    {
+      "name": "cdbstudio",
+      "group": "apps",
+      "path": "apps/cdbstudio",
+      "source_files": 4,
+      "source_loc": 3888,
+      "build_sh": true,
+      "build_ps1": true,
+      "run_sh": true,
+      "tests_present": true,
+      "test_files": [
+        "test_cdbstudio.py"
+      ],
+      "bench_py": true,
+      "bench_results_md": true,
+      "screenshots_in_docs": 6,
+      "screenshots_referenced_in_readme": 6,
+      "dist_binary": true,
+      "readme_bytes": 18444,
+      "readme_has_screenshot": true
+    },
+    {
+      "name": "cdu",
+      "group": "apps",
+      "path": "apps/cdu",
+      "source_files": 2,
+      "source_loc": 2059,
+      "build_sh": true,
+      "build_ps1": true,
+      "run_sh": false,
+      "tests_present": true,
+      "test_files": [
+        "test_cdu.py"
+      ],
+      "bench_py": true,
+      "bench_results_md": true,
+      "screenshots_in_docs": 1,
+      "screenshots_referenced_in_readme": 1,
+      "dist_binary": true,
+      "readme_bytes": 3881,
+      "readme_has_screenshot": true
+    },
+    {
+      "name": "cduck",
+      "group": "apps",
+      "path": "apps/cduck",
+      "source_files": 16,
+      "source_loc": 8931,
+      "build_sh": true,
+      "build_ps1": true,
+      "run_sh": true,
+      "tests_present": true,
+      "test_files": [
+        "test_cduck.py"
+      ],
+      "bench_py": true,
+      "bench_results_md": true,
+      "screenshots_in_docs": 1,
+      "screenshots_referenced_in_readme": 1,
+      "dist_binary": true,
+      "readme_bytes": 15189,
+      "readme_has_screenshot": true
+    },
+    {
+      "name": "cedit",
+      "group": "apps",
+      "path": "apps/cedit",
+      "source_files": 4,
+      "source_loc": 5291,
+      "build_sh": true,
+      "build_ps1": true,
+      "run_sh": true,
+      "tests_present": true,
+      "test_files": [
+        "test_cedit.py"
+      ],
+      "bench_py": false,
+      "bench_results_md": false,
+      "screenshots_in_docs": 5,
+      "screenshots_referenced_in_readme": 5,
+      "dist_binary": true,
+      "readme_bytes": 11269,
+      "readme_has_screenshot": true
+    },
+    {
+      "name": "celf",
+      "group": "apps",
+      "path": "apps/celf",
+      "source_files": 4,
+      "source_loc": 3529,
+      "build_sh": true,
+      "build_ps1": true,
+      "run_sh": false,
+      "tests_present": true,
+      "test_files": [
+        "test_celf.py"
+      ],
+      "bench_py": true,
+      "bench_results_md": true,
+      "screenshots_in_docs": 2,
+      "screenshots_referenced_in_readme": 2,
+      "dist_binary": true,
+      "readme_bytes": 13500,
+      "readme_has_screenshot": true
+    },
+    {
+      "name": "cemacs",
+      "group": "apps",
+      "path": "apps/cemacs",
+      "source_files": 8,
+      "source_loc": 7138,
+      "build_sh": true,
+      "build_ps1": true,
+      "run_sh": true,
+      "tests_present": true,
+      "test_files": [
+        "test_cemacs.py"
+      ],
+      "bench_py": true,
+      "bench_results_md": true,
+      "screenshots_in_docs": 3,
+      "screenshots_referenced_in_readme": 3,
+      "dist_binary": true,
+      "readme_bytes": 15374,
+      "readme_has_screenshot": true
+    },
+    {
+      "name": "cfd",
+      "group": "apps",
+      "path": "apps/cfd",
+      "source_files": 2,
+      "source_loc": 1633,
+      "build_sh": true,
+      "build_ps1": true,
+      "run_sh": false,
+      "tests_present": true,
+      "test_files": [
+        "test_cfd.py"
+      ],
+      "bench_py": true,
+      "bench_results_md": true,
+      "screenshots_in_docs": 1,
+      "screenshots_referenced_in_readme": 1,
+      "dist_binary": true,
+      "readme_bytes": 4360,
+      "readme_has_screenshot": true
+    },
+    {
+      "name": "cflex",
+      "group": "apps",
+      "path": "apps/cflex",
+      "source_files": 5,
+      "source_loc": 3666,
+      "build_sh": true,
+      "build_ps1": true,
+      "run_sh": false,
+      "tests_present": true,
+      "test_files": [
+        "test_cflex.py"
+      ],
+      "bench_py": true,
+      "bench_results_md": true,
+      "screenshots_in_docs": 2,
+      "screenshots_referenced_in_readme": 2,
+      "dist_binary": true,
+      "readme_bytes": 8144,
+      "readme_has_screenshot": true
+    },
+    {
+      "name": "cformat",
+      "group": "apps",
+      "path": "apps/cformat",
+      "source_files": 6,
+      "source_loc": 3600,
+      "build_sh": true,
+      "build_ps1": true,
+      "run_sh": true,
+      "tests_present": true,
+      "test_files": [
+        "test_cformat.py"
+      ],
+      "bench_py": true,
+      "bench_results_md": true,
+      "screenshots_in_docs": 1,
+      "screenshots_referenced_in_readme": 1,
+      "dist_binary": true,
+      "readme_bytes": 11292,
+      "readme_has_screenshot": true
+    },
+    {
+      "name": "cgdb",
+      "group": "apps",
+      "path": "apps/cgdb",
+      "source_files": 4,
+      "source_loc": 4422,
+      "build_sh": true,
+      "build_ps1": true,
+      "run_sh": true,
+      "tests_present": true,
+      "test_files": [
+        "test_cgdb.py"
+      ],
+      "bench_py": true,
+      "bench_results_md": true,
+      "screenshots_in_docs": 6,
+      "screenshots_referenced_in_readme": 6,
+      "dist_binary": true,
+      "readme_bytes": 16211,
+      "readme_has_screenshot": true
+    },
+    {
+      "name": "cgimp",
+      "group": "apps",
+      "path": "apps/cgimp",
+      "source_files": 8,
+      "source_loc": 5815,
+      "build_sh": true,
+      "build_ps1": true,
+      "run_sh": true,
+      "tests_present": true,
+      "test_files": [
+        "test_cgimp.py"
+      ],
+      "bench_py": true,
+      "bench_results_md": true,
+      "screenshots_in_docs": 2,
+      "screenshots_referenced_in_readme": 2,
+      "dist_binary": true,
+      "readme_bytes": 15188,
+      "readme_has_screenshot": true
+    },
+    {
+      "name": "cgit",
+      "group": "apps",
+      "path": "apps/cgit",
+      "source_files": 16,
+      "source_loc": 9408,
+      "build_sh": true,
+      "build_ps1": true,
+      "run_sh": false,
+      "tests_present": true,
+      "test_files": [
+        "test_core.py",
+        "test_cli_basics.py",
+        "test_transport.py",
+        "test_interop.py",
+        "test_history.py"
+      ],
+      "bench_py": true,
+      "bench_results_md": true,
+      "screenshots_in_docs": 1,
+      "screenshots_referenced_in_readme": 1,
+      "dist_binary": true,
+      "readme_bytes": 10853,
+      "readme_has_screenshot": true
+    },
+    {
+      "name": "cgrep",
+      "group": "apps",
+      "path": "apps/cgrep",
+      "source_files": 2,
+      "source_loc": 2722,
+      "build_sh": true,
+      "build_ps1": true,
+      "run_sh": false,
+      "tests_present": true,
+      "test_files": [
+        "test_cgrep.py"
+      ],
+      "bench_py": true,
+      "bench_results_md": true,
+      "screenshots_in_docs": 1,
+      "screenshots_referenced_in_readme": 1,
+      "dist_binary": true,
+      "readme_bytes": 4436,
+      "readme_has_screenshot": true
+    },
+    {
+      "name": "chaproxy",
+      "group": "apps",
+      "path": "apps/chaproxy",
+      "source_files": 6,
+      "source_loc": 5326,
+      "build_sh": true,
+      "build_ps1": true,
+      "run_sh": false,
+      "tests_present": true,
+      "test_files": [
+        "test_chaproxy_tcp.py",
+        "test_chaproxy_cli.py",
+        "test_chaproxy_health.py",
+        "test_chaproxy_failover.py",
+        "test_chaproxy_http.py"
+      ],
+      "bench_py": true,
+      "bench_results_md": true,
+      "screenshots_in_docs": 1,
+      "screenshots_referenced_in_readme": 1,
+      "dist_binary": true,
+      "readme_bytes": 21050,
+      "readme_has_screenshot": true
+    },
+    {
+      "name": "chtop",
+      "group": "apps",
+      "path": "apps/chtop",
+      "source_files": 1,
+      "source_loc": 2648,
+      "build_sh": true,
+      "build_ps1": true,
+      "run_sh": true,
+      "tests_present": true,
+      "test_files": [
+        "test_chtop.py"
+      ],
+      "bench_py": true,
+      "bench_results_md": true,
+      "screenshots_in_docs": 3,
+      "screenshots_referenced_in_readme": 3,
+      "dist_binary": true,
+      "readme_bytes": 7830,
+      "readme_has_screenshot": true
+    },
+    {
+      "name": "cinkscape",
+      "group": "apps",
+      "path": "apps/cinkscape",
+      "source_files": 9,
+      "source_loc": 5508,
+      "build_sh": true,
+      "build_ps1": true,
+      "run_sh": false,
+      "tests_present": true,
+      "test_files": [
+        "test_cinkscape.py"
+      ],
+      "bench_py": true,
+      "bench_results_md": true,
+      "screenshots_in_docs": 3,
+      "screenshots_referenced_in_readme": 3,
+      "dist_binary": true,
+      "readme_bytes": 13265,
+      "readme_has_screenshot": true
+    },
+    {
+      "name": "cjq",
+      "group": "apps",
+      "path": "apps/cjq",
+      "source_files": 4,
+      "source_loc": 2841,
+      "build_sh": true,
+      "build_ps1": true,
+      "run_sh": false,
+      "tests_present": true,
+      "test_files": [
+        "test_cjq.py"
+      ],
+      "bench_py": true,
+      "bench_results_md": true,
+      "screenshots_in_docs": 1,
+      "screenshots_referenced_in_readme": 1,
+      "dist_binary": true,
+      "readme_bytes": 5953,
+      "readme_has_screenshot": true
+    },
+    {
+      "name": "ckafka",
+      "group": "apps",
+      "path": "apps/ckafka",
+      "source_files": 1,
+      "source_loc": 3219,
+      "build_sh": true,
+      "build_ps1": true,
+      "run_sh": true,
+      "tests_present": true,
+      "test_files": [
+        "test_ckafka.py"
+      ],
+      "bench_py": true,
+      "bench_results_md": true,
+      "screenshots_in_docs": 1,
+      "screenshots_referenced_in_readme": 1,
+      "dist_binary": true,
+      "readme_bytes": 13693,
+      "readme_has_screenshot": true
+    },
+    {
+      "name": "cleveldb",
+      "group": "apps",
+      "path": "apps/cleveldb",
+      "source_files": 6,
+      "source_loc": 6399,
+      "build_sh": true,
+      "build_ps1": true,
+      "run_sh": true,
+      "tests_present": true,
+      "test_files": [
+        "test_cleveldb.py"
+      ],
+      "bench_py": true,
+      "bench_results_md": true,
+      "screenshots_in_docs": 2,
+      "screenshots_referenced_in_readme": 2,
+      "dist_binary": true,
+      "readme_bytes": 14486,
+      "readme_has_screenshot": true
+    },
+    {
+      "name": "clsp",
+      "group": "apps",
+      "path": "apps/clsp",
+      "source_files": 7,
+      "source_loc": 4966,
+      "build_sh": true,
+      "build_ps1": true,
+      "run_sh": true,
+      "tests_present": true,
+      "test_files": [
+        "test_clsp.py"
+      ],
+      "bench_py": true,
+      "bench_results_md": true,
+      "screenshots_in_docs": 1,
+      "screenshots_referenced_in_readme": 1,
+      "dist_binary": true,
+      "readme_bytes": 12861,
+      "readme_has_screenshot": true
+    },
+    {
+      "name": "cmc",
+      "group": "apps",
+      "path": "apps/cmc",
+      "source_files": 9,
+      "source_loc": 7552,
+      "build_sh": true,
+      "build_ps1": true,
+      "run_sh": true,
+      "tests_present": true,
+      "test_files": [
+        "test_cmc.py"
+      ],
+      "bench_py": true,
+      "bench_results_md": true,
+      "screenshots_in_docs": 7,
+      "screenshots_referenced_in_readme": 7,
+      "dist_binary": true,
+      "readme_bytes": 11169,
+      "readme_has_screenshot": true
+    },
+    {
+      "name": "cmemcached",
+      "group": "apps",
+      "path": "apps/cmemcached",
+      "source_files": 1,
+      "source_loc": 2136,
+      "build_sh": true,
+      "build_ps1": true,
+      "run_sh": false,
+      "tests_present": true,
+      "test_files": [
+        "test_cmemcached.py"
+      ],
+      "bench_py": true,
+      "bench_results_md": true,
+      "screenshots_in_docs": 2,
+      "screenshots_referenced_in_readme": 2,
+      "dist_binary": true,
+      "readme_bytes": 13187,
+      "readme_has_screenshot": true
+    },
+    {
+      "name": "cnginx",
+      "group": "apps",
+      "path": "apps/cnginx",
+      "source_files": 1,
+      "source_loc": 3659,
+      "build_sh": true,
+      "build_ps1": true,
+      "run_sh": true,
+      "tests_present": true,
+      "test_files": [
+        "test_cnginx.py"
+      ],
+      "bench_py": true,
+      "bench_results_md": true,
+      "screenshots_in_docs": 3,
+      "screenshots_referenced_in_readme": 3,
+      "dist_binary": true,
+      "readme_bytes": 15545,
+      "readme_has_screenshot": true
+    },
+    {
+      "name": "cobs",
+      "group": "apps",
+      "path": "apps/cobs",
+      "source_files": 10,
+      "source_loc": 5882,
+      "build_sh": true,
+      "build_ps1": true,
+      "run_sh": false,
+      "tests_present": true,
+      "test_files": [
+        "test_muxer.py",
+        "test_record.py",
+        "test_gui.py",
+        "test_cli.py",
+        "test_stream.py"
+      ],
+      "bench_py": true,
+      "bench_results_md": true,
+      "screenshots_in_docs": 5,
+      "screenshots_referenced_in_readme": 3,
+      "dist_binary": true,
+      "readme_bytes": 10950,
+      "readme_has_screenshot": true
+    },
+    {
+      "name": "cpg",
+      "group": "apps",
+      "path": "apps/cpg",
+      "source_files": 7,
+      "source_loc": 9363,
+      "build_sh": true,
+      "build_ps1": true,
+      "run_sh": false,
+      "tests_present": true,
+      "test_files": [
+        "test_concurrency.py",
+        "test_protocol.py",
+        "test_auth.py",
+        "test_persistence.py",
+        "test_psql_compat.py",
+        "test_sql.py",
+        "test_transactions.py",
+        "test_unit.py",
+        "test_cli.py"
+      ],
+      "bench_py": true,
+      "bench_results_md": true,
+      "screenshots_in_docs": 1,
+      "screenshots_referenced_in_readme": 1,
+      "dist_binary": true,
+      "readme_bytes": 14532,
+      "readme_has_screenshot": true
+    },
+    {
+      "name": "cpip",
+      "group": "apps",
+      "path": "apps/cpip",
+      "source_files": 1,
+      "source_loc": 4648,
+      "build_sh": true,
+      "build_ps1": true,
+      "run_sh": false,
+      "tests_present": true,
+      "test_files": [
+        "test_cpip.py"
+      ],
+      "bench_py": true,
+      "bench_results_md": true,
+      "screenshots_in_docs": 1,
+      "screenshots_referenced_in_readme": 1,
+      "dist_binary": true,
+      "readme_bytes": 16647,
+      "readme_has_screenshot": true
+    },
+    {
+      "name": "cplus-anything",
+      "group": "apps",
+      "path": "apps/cplus-anything",
+      "source_files": 2,
+      "source_loc": 1214,
+      "build_sh": true,
+      "build_ps1": true,
+      "run_sh": true,
+      "tests_present": true,
+      "test_files": [
+        "test_cplus_anything.py"
+      ],
+      "bench_py": true,
+      "bench_results_md": true,
+      "screenshots_in_docs": 1,
+      "screenshots_referenced_in_readme": 1,
+      "dist_binary": true,
+      "readme_bytes": 8003,
+      "readme_has_screenshot": true
+    },
+    {
+      "name": "cplusdb",
+      "group": "apps",
+      "path": "apps/cplusdb",
+      "source_files": 1,
+      "source_loc": 3841,
+      "build_sh": true,
+      "build_ps1": true,
+      "run_sh": true,
+      "tests_present": true,
+      "test_files": [
+        "test_cplusdb.py"
+      ],
+      "bench_py": true,
+      "bench_results_md": true,
+      "screenshots_in_docs": 2,
+      "screenshots_referenced_in_readme": 2,
+      "dist_binary": true,
+      "readme_bytes": 13997,
+      "readme_has_screenshot": true
+    },
+    {
+      "name": "cpostman",
+      "group": "apps",
+      "path": "apps/cpostman",
+      "source_files": 1,
+      "source_loc": 4156,
+      "build_sh": true,
+      "build_ps1": true,
+      "run_sh": false,
+      "tests_present": true,
+      "test_files": [
+        "test_cpostman.py"
+      ],
+      "bench_py": true,
+      "bench_results_md": true,
+      "screenshots_in_docs": 1,
+      "screenshots_referenced_in_readme": 1,
+      "dist_binary": true,
+      "readme_bytes": 14088,
+      "readme_has_screenshot": true
+    },
+    {
+      "name": "cprometheus",
+      "group": "apps",
+      "path": "apps/cprometheus",
+      "source_files": 1,
+      "source_loc": 4254,
+      "build_sh": true,
+      "build_ps1": true,
+      "run_sh": true,
+      "tests_present": true,
+      "test_files": [
+        "test_cprometheus.py"
+      ],
+      "bench_py": true,
+      "bench_results_md": true,
+      "screenshots_in_docs": 2,
+      "screenshots_referenced_in_readme": 2,
+      "dist_binary": true,
+      "readme_bytes": 13504,
+      "readme_has_screenshot": true
+    },
+    {
+      "name": "cpython",
+      "group": "apps",
+      "path": "apps/cpython",
+      "source_files": 1,
+      "source_loc": 2807,
+      "build_sh": true,
+      "build_ps1": true,
+      "run_sh": true,
+      "tests_present": true,
+      "test_files": [
+        "test_cpython.py"
+      ],
+      "bench_py": true,
+      "bench_results_md": true,
+      "screenshots_in_docs": 2,
+      "screenshots_referenced_in_readme": 2,
+      "dist_binary": true,
+      "readme_bytes": 9750,
+      "readme_has_screenshot": true
+    },
+    {
+      "name": "credis",
+      "group": "apps",
+      "path": "apps/credis",
+      "source_files": 1,
+      "source_loc": 7436,
+      "build_sh": true,
+      "build_ps1": true,
+      "run_sh": true,
+      "tests_present": true,
+      "test_files": [
+        "test_expiry.py",
+        "test_protocol.py",
+        "test_pubsub_multi.py",
+        "test_strings_keys.py",
+        "test_persistence.py",
+        "test_server.py",
+        "test_redis_cli.py",
+        "test_collections.py",
+        "test_cli.py"
+      ],
+      "bench_py": true,
+      "bench_results_md": true,
+      "screenshots_in_docs": 2,
+      "screenshots_referenced_in_readme": 2,
+      "dist_binary": true,
+      "readme_bytes": 13724,
+      "readme_has_screenshot": true
+    },
+    {
+      "name": "crsync",
+      "group": "apps",
+      "path": "apps/crsync",
+      "source_files": 6,
+      "source_loc": 3751,
+      "build_sh": true,
+      "build_ps1": true,
+      "run_sh": false,
+      "tests_present": true,
+      "test_files": [
+        "test_crsync.py"
+      ],
+      "bench_py": true,
+      "bench_results_md": true,
+      "screenshots_in_docs": 1,
+      "screenshots_referenced_in_readme": 1,
+      "dist_binary": true,
+      "readme_bytes": 13061,
+      "readme_has_screenshot": true
+    },
+    {
+      "name": "csh",
+      "group": "apps",
+      "path": "apps/csh",
+      "source_files": 9,
+      "source_loc": 7861,
+      "build_sh": true,
+      "build_ps1": true,
+      "run_sh": false,
+      "tests_present": true,
+      "test_files": [
+        "test_csh.py"
+      ],
+      "bench_py": true,
+      "bench_results_md": true,
+      "screenshots_in_docs": 1,
+      "screenshots_referenced_in_readme": 1,
+      "dist_binary": true,
+      "readme_bytes": 10602,
+      "readme_has_screenshot": true
+    },
+    {
+      "name": "cshell-parser",
+      "group": "apps",
+      "path": "apps/cshell-parser",
+      "source_files": 6,
+      "source_loc": 3458,
+      "build_sh": true,
+      "build_ps1": true,
+      "run_sh": true,
+      "tests_present": true,
+      "test_files": [
+        "test_cshell_parser.py"
+      ],
+      "bench_py": true,
+      "bench_results_md": true,
+      "screenshots_in_docs": 1,
+      "screenshots_referenced_in_readme": 1,
+      "dist_binary": true,
+      "readme_bytes": 10992,
+      "readme_has_screenshot": true
+    },
+    {
+      "name": "csql-parser",
+      "group": "apps",
+      "path": "apps/csql-parser",
+      "source_files": 6,
+      "source_loc": 4881,
+      "build_sh": true,
+      "build_ps1": true,
+      "run_sh": true,
+      "tests_present": true,
+      "test_files": [
+        "test_csql_parser.py"
+      ],
+      "bench_py": true,
+      "bench_results_md": true,
+      "screenshots_in_docs": 1,
+      "screenshots_referenced_in_readme": 1,
+      "dist_binary": true,
+      "readme_bytes": 13495,
+      "readme_has_screenshot": true
+    },
+    {
+      "name": "csqlite",
+      "group": "apps",
+      "path": "apps/csqlite",
+      "source_files": 8,
+      "source_loc": 9701,
+      "build_sh": true,
+      "build_ps1": true,
+      "run_sh": true,
+      "tests_present": true,
+      "test_files": [
+        "test_concurrency.py",
+        "test_c_api.py",
+        "test_sql.py",
+        "test_constraints.py",
+        "test_transactions.py",
+        "test_cli.py"
+      ],
+      "bench_py": true,
+      "bench_results_md": true,
+      "screenshots_in_docs": 2,
+      "screenshots_referenced_in_readme": 2,
+      "dist_binary": true,
+      "readme_bytes": 10851,
+      "readme_has_screenshot": true
+    },
+    {
+      "name": "cssh",
+      "group": "apps",
+      "path": "apps/cssh",
+      "source_files": 10,
+      "source_loc": 5306,
+      "build_sh": true,
+      "build_ps1": true,
+      "run_sh": true,
+      "tests_present": true,
+      "test_files": [
+        "test_cssh.py"
+      ],
+      "bench_py": true,
+      "bench_results_md": true,
+      "screenshots_in_docs": 2,
+      "screenshots_referenced_in_readme": 2,
+      "dist_binary": true,
+      "readme_bytes": 12266,
+      "readme_has_screenshot": true
+    },
+    {
+      "name": "cstudio",
+      "group": "apps",
+      "path": "apps/cstudio",
+      "source_files": 5,
+      "source_loc": 5145,
+      "build_sh": true,
+      "build_ps1": true,
+      "run_sh": false,
+      "tests_present": true,
+      "test_files": [
+        "test_cstudio.py"
+      ],
+      "bench_py": true,
+      "bench_results_md": true,
+      "screenshots_in_docs": 9,
+      "screenshots_referenced_in_readme": 9,
+      "dist_binary": true,
+      "readme_bytes": 19418,
+      "readme_has_screenshot": true
+    },
+    {
+      "name": "ctmux",
+      "group": "apps",
+      "path": "apps/ctmux",
+      "source_files": 1,
+      "source_loc": 4417,
+      "build_sh": true,
+      "build_ps1": true,
+      "run_sh": true,
+      "tests_present": true,
+      "test_files": [
+        "test_ctmux.py"
+      ],
+      "bench_py": true,
+      "bench_results_md": true,
+      "screenshots_in_docs": 2,
+      "screenshots_referenced_in_readme": 2,
+      "dist_binary": true,
+      "readme_bytes": 9609,
+      "readme_has_screenshot": true
+    },
+    {
+      "name": "ctools",
+      "group": "apps",
+      "path": "apps/ctools",
+      "source_files": 2,
+      "source_loc": 945,
+      "build_sh": true,
+      "build_ps1": true,
+      "run_sh": false,
+      "tests_present": true,
+      "test_files": [
+        "test_ctools.py"
+      ],
+      "bench_py": true,
+      "bench_results_md": true,
+      "screenshots_in_docs": 1,
+      "screenshots_referenced_in_readme": 1,
+      "dist_binary": true,
+      "readme_bytes": 5082,
+      "readme_has_screenshot": true
+    },
+    {
+      "name": "ctreesitter",
+      "group": "apps",
+      "path": "apps/ctreesitter",
+      "source_files": 8,
+      "source_loc": 5720,
+      "build_sh": true,
+      "build_ps1": true,
+      "run_sh": false,
+      "tests_present": true,
+      "test_files": [
+        "test_queries.py",
+        "test_incremental.py",
+        "test_cli.py"
+      ],
+      "bench_py": true,
+      "bench_results_md": true,
+      "screenshots_in_docs": 3,
+      "screenshots_referenced_in_readme": 2,
+      "dist_binary": true,
+      "readme_bytes": 17220,
+      "readme_has_screenshot": true
+    },
+    {
+      "name": "cvi",
+      "group": "apps",
+      "path": "apps/cvi",
+      "source_files": 8,
+      "source_loc": 7447,
+      "build_sh": true,
+      "build_ps1": true,
+      "run_sh": true,
+      "tests_present": true,
+      "test_files": [
+        "test_cvi.py"
+      ],
+      "bench_py": true,
+      "bench_results_md": true,
+      "screenshots_in_docs": 5,
+      "screenshots_referenced_in_readme": 5,
+      "dist_binary": true,
+      "readme_bytes": 13896,
+      "readme_has_screenshot": true
+    },
+    {
+      "name": "cwget",
+      "group": "apps",
+      "path": "apps/cwget",
+      "source_files": 11,
+      "source_loc": 3239,
+      "build_sh": true,
+      "build_ps1": true,
+      "run_sh": false,
+      "tests_present": true,
+      "test_files": [
+        "test_cwget.py"
+      ],
+      "bench_py": true,
+      "bench_results_md": true,
+      "screenshots_in_docs": 1,
+      "screenshots_referenced_in_readme": 1,
+      "dist_binary": true,
+      "readme_bytes": 11046,
+      "readme_has_screenshot": true
+    },
+    {
+      "name": "cwireshark",
+      "group": "apps",
+      "path": "apps/cwireshark",
+      "source_files": 11,
+      "source_loc": 7500,
+      "build_sh": true,
+      "build_ps1": true,
+      "run_sh": true,
+      "tests_present": true,
+      "test_files": [
+        "test_cwireshark.py"
+      ],
+      "bench_py": true,
+      "bench_results_md": true,
+      "screenshots_in_docs": 7,
+      "screenshots_referenced_in_readme": 7,
+      "dist_binary": true,
+      "readme_bytes": 14889,
+      "readme_has_screenshot": true
+    },
+    {
+      "name": "cwriter",
+      "group": "apps",
+      "path": "apps/cwriter",
+      "source_files": 7,
+      "source_loc": 6824,
+      "build_sh": true,
+      "build_ps1": true,
+      "run_sh": false,
+      "tests_present": true,
+      "test_files": [
+        "test_cwriter.py"
+      ],
+      "bench_py": true,
+      "bench_results_md": true,
+      "screenshots_in_docs": 4,
+      "screenshots_referenced_in_readme": 4,
+      "dist_binary": true,
+      "readme_bytes": 11225,
+      "readme_has_screenshot": true
+    },
+    {
+      "name": "demos",
+      "group": "apps",
+      "path": "apps/demos",
+      "source_files": 0,
+      "source_loc": 0,
+      "build_sh": true,
+      "build_ps1": true,
+      "run_sh": false,
+      "tests_present": true,
+      "test_files": [
+        "test_demos.py"
+      ],
+      "bench_py": true,
+      "bench_results_md": true,
+      "screenshots_in_docs": 2,
+      "screenshots_referenced_in_readme": 2,
+      "dist_binary": false,
+      "readme_bytes": 8372,
+      "readme_has_screenshot": true
+    },
+    {
+      "name": "fleam-ide",
+      "group": "apps",
+      "path": "apps/fleam-ide",
+      "source_files": 11,
+      "source_loc": 8165,
+      "build_sh": true,
+      "build_ps1": true,
+      "run_sh": true,
+      "tests_present": true,
+      "test_files": [
+        "test_fleam_core.py",
+        "test_fleam_debug.py",
+        "test_fleam_lsp.py",
+        "test_fleam_ui.py"
+      ],
+      "bench_py": true,
+      "bench_results_md": true,
+      "screenshots_in_docs": 9,
+      "screenshots_referenced_in_readme": 9,
+      "dist_binary": true,
+      "readme_bytes": 11794,
+      "readme_has_screenshot": true
+    },
+    {
+      "name": "macos-computer-use",
+      "group": "apps",
+      "path": "apps/macos-computer-use",
+      "source_files": 3,
+      "source_loc": 2565,
+      "build_sh": true,
+      "build_ps1": true,
+      "run_sh": true,
+      "tests_present": true,
+      "test_files": [
+        "test_macos_computer_use.py"
+      ],
+      "bench_py": true,
+      "bench_results_md": true,
+      "screenshots_in_docs": 2,
+      "screenshots_referenced_in_readme": 2,
+      "dist_binary": true,
+      "readme_bytes": 8718,
+      "readme_has_screenshot": true
+    },
+    {
+      "name": "macos-launcher",
+      "group": "apps",
+      "path": "apps/macos-launcher",
+      "source_files": 4,
+      "source_loc": 972,
+      "build_sh": true,
+      "build_ps1": true,
+      "run_sh": false,
+      "tests_present": true,
+      "test_files": [
+        "test_macos_launcher.py"
+      ],
+      "bench_py": true,
+      "bench_results_md": true,
+      "screenshots_in_docs": 2,
+      "screenshots_referenced_in_readme": 1,
+      "dist_binary": true,
+      "readme_bytes": 4107,
+      "readme_has_screenshot": true
+    },
+    {
+      "name": "mu",
+      "group": "apps",
+      "path": "apps/mu",
+      "source_files": 2,
+      "source_loc": 1780,
+      "build_sh": true,
+      "build_ps1": true,
+      "run_sh": true,
+      "tests_present": true,
+      "test_files": [
+        "test_mu.py"
+      ],
+      "bench_py": true,
+      "bench_results_md": true,
+      "screenshots_in_docs": 1,
+      "screenshots_referenced_in_readme": 1,
+      "dist_binary": true,
+      "readme_bytes": 8912,
+      "readme_has_screenshot": true
+    },
+    {
+      "name": "rivet-actors",
+      "group": "apps",
+      "path": "apps/rivet-actors",
+      "source_files": 1,
+      "source_loc": 2694,
+      "build_sh": true,
+      "build_ps1": true,
+      "run_sh": true,
+      "tests_present": true,
+      "test_files": [
+        "test_rivet_actors.py"
+      ],
+      "bench_py": true,
+      "bench_results_md": true,
+      "screenshots_in_docs": 2,
+      "screenshots_referenced_in_readme": 2,
+      "dist_binary": true,
+      "readme_bytes": 19447,
+      "readme_has_screenshot": true
+    },
+    {
+      "name": "sewing-pattern",
+      "group": "apps",
+      "path": "apps/sewing-pattern",
+      "source_files": 2,
+      "source_loc": 1044,
+      "build_sh": true,
+      "build_ps1": true,
+      "run_sh": false,
+      "tests_present": true,
+      "test_files": [
+        "test_sewing_pattern.py"
+      ],
+      "bench_py": true,
+      "bench_results_md": true,
+      "screenshots_in_docs": 3,
+      "screenshots_referenced_in_readme": 2,
+      "dist_binary": true,
+      "readme_bytes": 5497,
+      "readme_has_screenshot": true
+    },
+    {
+      "name": "smoo",
+      "group": "apps",
+      "path": "apps/smoo",
+      "source_files": 5,
+      "source_loc": 4958,
+      "build_sh": true,
+      "build_ps1": true,
+      "run_sh": false,
+      "tests_present": true,
+      "test_files": [
+        "test_smoo.py"
+      ],
+      "bench_py": true,
+      "bench_results_md": true,
+      "screenshots_in_docs": 6,
+      "screenshots_referenced_in_readme": 6,
+      "dist_binary": true,
+      "readme_bytes": 9562,
+      "readme_has_screenshot": true
+    },
+    {
+      "name": "stillroom-backend",
+      "group": "apps",
+      "path": "apps/stillroom-backend",
+      "source_files": 1,
+      "source_loc": 3708,
+      "build_sh": true,
+      "build_ps1": true,
+      "run_sh": true,
+      "tests_present": true,
+      "test_files": [
+        "test_stillroom.py"
+      ],
+      "bench_py": true,
+      "bench_results_md": true,
+      "screenshots_in_docs": 2,
+      "screenshots_referenced_in_readme": 2,
+      "dist_binary": true,
+      "readme_bytes": 14262,
+      "readme_has_screenshot": true
+    },
+    {
+      "name": "theos-reader",
+      "group": "apps",
+      "path": "apps/theos-reader",
+      "source_files": 2,
+      "source_loc": 922,
+      "build_sh": true,
+      "build_ps1": true,
+      "run_sh": false,
+      "tests_present": true,
+      "test_files": [
+        "test_theos_reader.py"
+      ],
+      "bench_py": true,
+      "bench_results_md": true,
+      "screenshots_in_docs": 2,
+      "screenshots_referenced_in_readme": 2,
+      "dist_binary": true,
+      "readme_bytes": 4172,
+      "readme_has_screenshot": true
+    },
+    {
+      "name": "tic-tac-toe",
+      "group": "apps",
+      "path": "apps/tic-tac-toe",
+      "source_files": 3,
+      "source_loc": 1464,
+      "build_sh": true,
+      "build_ps1": true,
+      "run_sh": false,
+      "tests_present": true,
+      "test_files": [
+        "test_tic_tac_toe.py"
+      ],
+      "bench_py": true,
+      "bench_results_md": true,
+      "screenshots_in_docs": 3,
+      "screenshots_referenced_in_readme": 3,
+      "dist_binary": true,
+      "readme_bytes": 5685,
+      "readme_has_screenshot": true
+    },
+    {
+      "name": "uq",
+      "group": "apps",
+      "path": "apps/uq",
+      "source_files": 1,
+      "source_loc": 7005,
+      "build_sh": true,
+      "build_ps1": true,
+      "run_sh": false,
+      "tests_present": true,
+      "test_files": [
+        "test_uq.py",
+        "test_fidelity.py"
+      ],
+      "bench_py": true,
+      "bench_results_md": true,
+      "screenshots_in_docs": 1,
+      "screenshots_referenced_in_readme": 1,
+      "dist_binary": true,
+      "readme_bytes": 13507,
+      "readme_has_screenshot": true
+    },
+    {
+      "name": "doom-cplus",
+      "group": "games",
+      "path": "games/doom-cplus",
+      "source_files": 3,
+      "source_loc": 2914,
+      "build_sh": true,
+      "build_ps1": true,
+      "run_sh": false,
+      "tests_present": true,
+      "test_files": [
+        "test_doom_cplus.py"
+      ],
+      "bench_py": true,
+      "bench_results_md": true,
+      "screenshots_in_docs": 7,
+      "screenshots_referenced_in_readme": 5,
+      "dist_binary": true,
+      "readme_bytes": 9672,
+      "readme_has_screenshot": true
+    },
+    {
+      "name": "formula-cplus",
+      "group": "games",
+      "path": "games/formula-cplus",
+      "source_files": 13,
+      "source_loc": 5370,
+      "build_sh": true,
+      "build_ps1": true,
+      "run_sh": false,
+      "tests_present": true,
+      "test_files": [
+        "test_formula.py"
+      ],
+      "bench_py": true,
+      "bench_results_md": true,
+      "screenshots_in_docs": 8,
+      "screenshots_referenced_in_readme": 7,
+      "dist_binary": true,
+      "readme_bytes": 18224,
+      "readme_has_screenshot": true
+    },
+    {
+      "name": "last-drop",
+      "group": "games",
+      "path": "games/last-drop",
+      "source_files": 3,
+      "source_loc": 3223,
+      "build_sh": true,
+      "build_ps1": true,
+      "run_sh": false,
+      "tests_present": true,
+      "test_files": [
+        "test_last_drop.py"
+      ],
+      "bench_py": true,
+      "bench_results_md": true,
+      "screenshots_in_docs": 5,
+      "screenshots_referenced_in_readme": 5,
+      "dist_binary": true,
+      "readme_bytes": 11826,
+      "readme_has_screenshot": true
+    },
+    {
+      "name": "maze-3d",
+      "group": "games",
+      "path": "games/maze-3d",
+      "source_files": 3,
+      "source_loc": 390,
+      "build_sh": true,
+      "build_ps1": false,
+      "run_sh": false,
+      "tests_present": false,
+      "test_files": [],
+      "bench_py": false,
+      "bench_results_md": false,
+      "screenshots_in_docs": 0,
+      "screenshots_referenced_in_readme": 0,
+      "dist_binary": false,
+      "readme_bytes": 650,
+      "readme_has_screenshot": false
+    },
+    {
+      "name": "pacman",
+      "group": "games",
+      "path": "games/pacman",
+      "source_files": 3,
+      "source_loc": 2434,
+      "build_sh": true,
+      "build_ps1": false,
+      "run_sh": false,
+      "tests_present": true,
+      "test_files": [
+        "test_pacman.py"
+      ],
+      "bench_py": true,
+      "bench_results_md": true,
+      "screenshots_in_docs": 8,
+      "screenshots_referenced_in_readme": 8,
+      "dist_binary": true,
+      "readme_bytes": 8683,
+      "readme_has_screenshot": true
+    },
+    {
+      "name": "retro-maze-3d",
+      "group": "games",
+      "path": "games/retro-maze-3d",
+      "source_files": 3,
+      "source_loc": 525,
+      "build_sh": true,
+      "build_ps1": false,
+      "run_sh": false,
+      "tests_present": false,
+      "test_files": [],
+      "bench_py": false,
+      "bench_results_md": false,
+      "screenshots_in_docs": 0,
+      "screenshots_referenced_in_readme": 0,
+      "dist_binary": false,
+      "readme_bytes": 879,
+      "readme_has_screenshot": false
+    },
+    {
+      "name": "snake",
+      "group": "games",
+      "path": "games/snake",
+      "source_files": 3,
+      "source_loc": 355,
+      "build_sh": true,
+      "build_ps1": false,
+      "run_sh": false,
+      "tests_present": false,
+      "test_files": [],
+      "bench_py": false,
+      "bench_results_md": false,
+      "screenshots_in_docs": 0,
+      "screenshots_referenced_in_readme": 0,
+      "dist_binary": false,
+      "readme_bytes": 628,
+      "readme_has_screenshot": false
+    }
+  ],
+  "benchmark_reviews": [
+    {
+      "project": "catatui",
+      "runs": "2000 frames per size",
+      "statistic": "computed fps (one run)",
+      "warmup": "not stated",
+      "p95": false,
+      "build_flags": "release (unstated sanitize)",
+      "baseline": "internal naive full redraw",
+      "dataset_equivalent": "internal only",
+      "machine_spec": "yes (arm, macOS 27.2.1, C+ 0.3.3-alpha)",
+      "rss": "n/a",
+      "reproducible": "python3 benchmarks/catatui/bench.py --write",
+      "issues": [
+        "internal baseline, not an external toolkit",
+        "no repetition/median"
+      ],
+      "unverifiable_rows": []
+    },
+    {
+      "project": "caudacity",
+      "runs": "one 30 s benchmark; baseline same run",
+      "statistic": "per-op ms, xRT",
+      "warmup": "not stated",
+      "p95": false,
+      "build_flags": "release (unstated sanitize)",
+      "baseline": "Python wave/loop; ffmpeg process",
+      "dataset_equivalent": "partial (Python loop vs C+ gain; ffmpeg full encode)",
+      "machine_spec": "yes (macOS arm64)",
+      "rss": "n/a",
+      "reproducible": "caudacity --bench --seconds 30",
+      "issues": [
+        "headline 2,288x compares against a pure-Python loop; ffmpeg comparison is 107x-1,124x"
+      ],
+      "unverifiable_rows": []
+    },
+    {
+      "project": "cawk",
+      "runs": "11 process runs, digest-checked",
+      "statistic": "median",
+      "warmup": "not stated",
+      "p95": false,
+      "build_flags": "release + sanitize=none (build.sh)",
+      "baseline": "Blood bawk 0.1.3 release binary",
+      "dataset_equivalent": "yes (identical SHA-256 output)",
+      "machine_spec": "yes",
+      "rss": "/usr/bin/time -l ru_maxrss",
+      "reproducible": "python3 benchmarks/cawk/bench.py --repeats 11",
+      "issues": [],
+      "unverifiable_rows": []
+    },
+    {
+      "project": "cbash",
+      "runs": "median of 7 process runs",
+      "statistic": "median",
+      "warmup": "not stated",
+      "p95": false,
+      "build_flags": "release (unstated sanitize)",
+      "baseline": "/bin/bash 3.2.57",
+      "dataset_equivalent": "yes (identical stdout SHA-256)",
+      "machine_spec": "yes (M2, 8GB, macOS 27.2.1)",
+      "rss": "/usr/bin/time -l",
+      "reproducible": "python3 benchmarks/cbash/bench.py",
+      "issues": [],
+      "unverifiable_rows": []
+    },
+    {
+      "project": "cbison",
+      "runs": "5 runs",
+      "statistic": "median + min",
+      "warmup": "not stated",
+      "p95": false,
+      "build_flags": "release + sanitize=none",
+      "baseline": "GNU Bison 2.3 (system, 2006) and CPython 3.15 json",
+      "dataset_equivalent": "partial (old Bison; generated parser vs JSON loads)",
+      "machine_spec": "yes",
+      "rss": "n/a",
+      "reproducible": "python3 benchmarks/cbison/bench.py --runs 5",
+      "issues": [
+        "Bison 2.3 is a legacy baseline; modern 3.x not measured"
+      ],
+      "unverifiable_rows": [
+        "Modern Bison 3.x comparison"
+      ]
+    },
+    {
+      "project": "cblender",
+      "runs": "best of repeated runs",
+      "statistic": "min/best",
+      "warmup": "not stated",
+      "p95": false,
+      "build_flags": "release --sanitize=none",
+      "baseline": "pure-Python brute-force no-BVH no-shading reference",
+      "dataset_equivalent": "no (algorithm and shading differ)",
+      "machine_spec": "yes",
+      "rss": "n/a",
+      "reproducible": "python3 benchmarks/cblender/bench.py --write",
+      "issues": [
+        "2,310x conflates language and algorithm",
+        "best-of not median"
+      ],
+      "unverifiable_rows": [
+        "Python reference timing not re-run"
+      ]
+    },
+    {
+      "project": "cbrowser",
+      "runs": "selftest 1 run; GUI single measure",
+      "statistic": "single run",
+      "warmup": "no",
+      "p95": false,
+      "build_flags": "release (unstated sanitize)",
+      "baseline": "Red published figures (external)",
+      "dataset_equivalent": "no (different product/machine)",
+      "machine_spec": "yes",
+      "rss": "ps -o rss",
+      "reproducible": "python3 benchmarks/cbrowser/bench.py",
+      "issues": [
+        "external published numbers not locally measured"
+      ],
+      "unverifiable_rows": [
+        "Red ~30 MB idle memory / 2.97 MB download claims"
+      ]
+    },
+    {
+      "project": "ccoreutils",
+      "runs": "median of 5",
+      "statistic": "median",
+      "warmup": "not stated",
+      "p95": false,
+      "build_flags": "release --default --sanitize=none",
+      "baseline": "macOS /bin tools",
+      "dataset_equivalent": "yes (digest/field-normalised)",
+      "machine_spec": "yes",
+      "rss": "n/a",
+      "reproducible": "python3 benchmarks/ccoreutils/bench.py --runs 5",
+      "issues": [],
+      "unverifiable_rows": []
+    },
+    {
+      "project": "ccplus",
+      "runs": "5 per measurement, 1 warm-up",
+      "statistic": "median",
+      "warmup": "yes",
+      "p95": false,
+      "build_flags": "release + sanitize=none",
+      "baseline": "Homebrew clang 23.1.8 -fsyntax-only",
+      "dataset_equivalent": "partial (built-in libc headers vs host SDK headers)",
+      "machine_spec": "yes",
+      "rss": "n/a",
+      "reproducible": "python3 benchmarks/ccplus/bench.py --write",
+      "issues": [
+        "different header/parse scope"
+      ],
+      "unverifiable_rows": []
+    },
+    {
+      "project": "ccurl",
+      "runs": "11 runs after 3 warm-ups",
+      "statistic": "median",
+      "warmup": "yes",
+      "p95": false,
+      "build_flags": "release + sanitize=none",
+      "baseline": "/usr/bin/curl 8.7.1 x86_64 (Rosetta)",
+      "dataset_equivalent": "yes (same local test server)",
+      "machine_spec": "yes",
+      "rss": "n/a",
+      "reproducible": "python3 benchmarks/ccurl/bench.py --runs 11",
+      "issues": [
+        "baseline runs under Rosetta (x86_64 vs native arm64)"
+      ],
+      "unverifiable_rows": [
+        "native arm64 curl comparison"
+      ]
+    },
+    {
+      "project": "cdbstudio",
+      "runs": "median of 5",
+      "statistic": "median",
+      "warmup": "not stated",
+      "p95": false,
+      "build_flags": "release --sanitize=none",
+      "baseline": "macOS sqlite3 CLI / CPython sqlite3",
+      "dataset_equivalent": "yes (asserts equivalent data)",
+      "machine_spec": "yes",
+      "rss": "n/a",
+      "reproducible": "python3 benchmarks/cdbstudio/bench.py --rows 50000 --repeat 5",
+      "issues": [],
+      "unverifiable_rows": []
+    },
+    {
+      "project": "cdu",
+      "runs": "11 process runs, digest-checked",
+      "statistic": "median",
+      "warmup": "not stated",
+      "p95": false,
+      "build_flags": "release + sanitize=none",
+      "baseline": "Blood bdu 0.1.3",
+      "dataset_equivalent": "yes",
+      "machine_spec": "yes",
+      "rss": "/usr/bin/time -l ru_maxrss",
+      "reproducible": "python3 benchmarks/cdu/bench.py",
+      "issues": [],
+      "unverifiable_rows": []
+    },
+    {
+      "project": "cduck",
+      "runs": "median of 3",
+      "statistic": "median",
+      "warmup": "not stated",
+      "p95": false,
+      "build_flags": "release + sanitize=none",
+      "baseline": "SQLite 3.54 in-memory; DuckDB module",
+      "dataset_equivalent": "partial (cduck parses CSV per query; baselines preloaded)",
+      "machine_spec": "yes",
+      "rss": "n/a",
+      "reproducible": "python3 benchmarks/cduck/bench.py --write",
+      "issues": [
+        "DuckDB not installed in this environment (pip optional); workload includes CSV parse every query"
+      ],
+      "unverifiable_rows": [
+        "DuckDB rows if module absent"
+      ]
+    },
+    {
+      "project": "cedit",
+      "runs": "none",
+      "statistic": "n/a",
+      "warmup": "n/a",
+      "p95": false,
+      "build_flags": "n/a",
+      "baseline": "none",
+      "dataset_equivalent": "n/a",
+      "machine_spec": "n/a",
+      "rss": "n/a",
+      "reproducible": "n/a",
+      "issues": [
+        "no benchmark"
+      ],
+      "unverifiable_rows": [
+        "entire project benchmark"
+      ]
+    },
+    {
+      "project": "celf",
+      "runs": "21 (11 writer/selftest)",
+      "statistic": "median + min-max",
+      "warmup": "not stated",
+      "p95": false,
+      "build_flags": "release + sanitize=none",
+      "baseline": "Apple LLVM objdump 21.0.0 and file(1)",
+      "dataset_equivalent": "yes (same ELF fixture)",
+      "machine_spec": "yes",
+      "rss": "wait4 rusage KiB",
+      "reproducible": "python3 benchmarks/celf/bench.py",
+      "issues": [],
+      "unverifiable_rows": []
+    },
+    {
+      "project": "cemacs",
+      "runs": "1 run (shared host, +-30%)",
+      "statistic": "single run / mean for startup",
+      "warmup": "not stated",
+      "p95": false,
+      "build_flags": "release (unstated sanitize)",
+      "baseline": "small Python reference",
+      "dataset_equivalent": "partial",
+      "machine_spec": "yes (M2, macOS 27.2.0)",
+      "rss": "n/a",
+      "reproducible": "python3 benchmarks/cemacs/bench.py",
+      "issues": [
+        "single run",
+        "metric boundaries differ per row"
+      ],
+      "unverifiable_rows": []
+    },
+    {
+      "project": "cfd",
+      "runs": "11 process runs, digest-checked",
+      "statistic": "median",
+      "warmup": "not stated",
+      "p95": false,
+      "build_flags": "release + sanitize=none",
+      "baseline": "Blood bfd 0.1.5",
+      "dataset_equivalent": "yes",
+      "machine_spec": "yes",
+      "rss": "/usr/bin/time -l ru_maxrss",
+      "reproducible": "python3 benchmarks/cfd/bench.py",
+      "issues": [],
+      "unverifiable_rows": []
+    },
+    {
+      "project": "cflex",
+      "runs": "7 runs",
+      "statistic": "median + min",
+      "warmup": "not stated",
+      "p95": false,
+      "build_flags": "release + sanitize=none",
+      "baseline": "system flex 2.6.4 + clang -O2",
+      "dataset_equivalent": "yes (identical token counts)",
+      "machine_spec": "yes",
+      "rss": "n/a",
+      "reproducible": "python3 benchmarks/cflex/bench.py --runs 7",
+      "issues": [],
+      "unverifiable_rows": []
+    },
+    {
+      "project": "cformat",
+      "runs": "15 end-to-end runs",
+      "statistic": "median",
+      "warmup": "not stated",
+      "p95": false,
+      "build_flags": "release + sanitize=none",
+      "baseline": "clang-format 17.0.4 (arm64)",
+      "dataset_equivalent": "partial (different layouts, output digest not compared)",
+      "machine_spec": "yes (M2, 8GB)",
+      "rss": "/usr/bin/time -l",
+      "reproducible": "python3 benchmarks/cformat/bench.py --repeats 15",
+      "issues": [
+        "different formatting algorithms/output not equivalent"
+      ],
+      "unverifiable_rows": []
+    },
+    {
+      "project": "cgdb",
+      "runs": "start-up median of 3; per-op derived",
+      "statistic": "median (startup)",
+      "warmup": "not stated",
+      "p95": false,
+      "build_flags": "release + sanitize=none",
+      "baseline": "LLDB batch mode",
+      "dataset_equivalent": "partial (frontend+protocol vs batch)",
+      "machine_spec": "yes",
+      "rss": "n/a",
+      "reproducible": "python3 benchmarks/cgdb/bench.py --write",
+      "issues": [
+        "per-operation figures derived by subtracting startup"
+      ],
+      "unverifiable_rows": [
+        "frontend-only list row"
+      ]
+    },
+    {
+      "project": "cgimp",
+      "runs": "5 runs",
+      "statistic": "median",
+      "warmup": "not stated",
+      "p95": false,
+      "build_flags": "release --default + sanitize=none",
+      "baseline": "ImageMagick 7.1.2-34",
+      "dataset_equivalent": "yes (same input/output format)",
+      "machine_spec": "yes",
+      "rss": "/usr/bin/time -l",
+      "reproducible": "python3 benchmarks/cgimp/bench.py --runs 5",
+      "issues": [],
+      "unverifiable_rows": []
+    },
+    {
+      "project": "cgit",
+      "runs": "3-5 for init/status/log/rev-parse; single run for add/commit/diff/merge/clone",
+      "statistic": "median (partial)",
+      "warmup": "not stated",
+      "p95": false,
+      "build_flags": "release --sanitize=none",
+      "baseline": "git 2.39.1",
+      "dataset_equivalent": "yes (fresh temp repos)",
+      "machine_spec": "yes",
+      "rss": "n/a",
+      "reproducible": "python3 benchmarks/cgit/bench.py",
+      "issues": [
+        "5 of 11 rows are single timed runs"
+      ],
+      "unverifiable_rows": []
+    },
+    {
+      "project": "cgrep",
+      "runs": "11 process runs, digest-checked",
+      "statistic": "median",
+      "warmup": "not stated",
+      "p95": false,
+      "build_flags": "release + sanitize=none",
+      "baseline": "Blood bgrep 0.1.9",
+      "dataset_equivalent": "yes",
+      "machine_spec": "yes",
+      "rss": "/usr/bin/time -l ru_maxrss",
+      "reproducible": "python3 benchmarks/cgrep/bench.py",
+      "issues": [],
+      "unverifiable_rows": []
+    },
+    {
+      "project": "chaproxy",
+      "runs": "3 repeats",
+      "statistic": "median",
+      "warmup": "not stated",
+      "p95": true,
+      "build_flags": "release --default --no-werror --sanitize=none",
+      "baseline": "direct upstream (no proxy)",
+      "dataset_equivalent": "partial (direct vs proxied adds hop)",
+      "machine_spec": "yes (M2)",
+      "rss": "ps after run",
+      "reproducible": "python3 benchmarks/chaproxy/bench.py",
+      "issues": [],
+      "unverifiable_rows": []
+    },
+    {
+      "project": "chtop",
+      "runs": "single measurement",
+      "statistic": "single run",
+      "warmup": "not stated",
+      "p95": false,
+      "build_flags": "release + sanitize=none",
+      "baseline": "ps -axo and top -l 1",
+      "dataset_equivalent": "partial (snapshot vs ps/top)",
+      "machine_spec": "yes",
+      "rss": "n/a",
+      "reproducible": "python3 benchmarks/chtop/bench.py --write",
+      "issues": [
+        "single-run measurements"
+      ],
+      "unverifiable_rows": []
+    },
+    {
+      "project": "cinkscape",
+      "runs": "5 runs x 12 iterations",
+      "statistic": "minimum",
+      "warmup": "not stated",
+      "p95": false,
+      "build_flags": "release (unstated sanitize)",
+      "baseline": "rsvg-convert 2.63.4 process wall time",
+      "dataset_equivalent": "partial (C+ in-process vs process wall; 2x2 SS)",
+      "machine_spec": "yes",
+      "rss": "n/a",
+      "reproducible": "python3 benchmarks/cinkscape/bench.py --iters 12",
+      "issues": [
+        "measurement boundary mismatch",
+        "min-of not median"
+      ],
+      "unverifiable_rows": []
+    },
+    {
+      "project": "cjq",
+      "runs": "11 process runs, digest-checked",
+      "statistic": "median",
+      "warmup": "not stated",
+      "p95": false,
+      "build_flags": "release + sanitize=none",
+      "baseline": "Blood bjq 0.1.2",
+      "dataset_equivalent": "yes",
+      "machine_spec": "yes",
+      "rss": "/usr/bin/time -l ru_maxrss",
+      "reproducible": "python3 benchmarks/cjq/bench.py",
+      "issues": [
+        "RSS 87,792 KiB vs 9,216 KiB (9.5x)"
+      ],
+      "unverifiable_rows": []
+    },
+    {
+      "project": "ckafka",
+      "runs": "4 runs; 100k x 256B",
+      "statistic": "throughput per run",
+      "warmup": "n/a",
+      "p95": true,
+      "build_flags": "release (safe mode)",
+      "baseline": "raw local file append (no Kafka installed)",
+      "dataset_equivalent": "partial (raw write only)",
+      "machine_spec": "yes (M2, 8 cores, 8GB)",
+      "rss": "n/a",
+      "reproducible": "python3 benchmarks/ckafka/bench.py",
+      "issues": [
+        "host load 117-152 during run",
+        "no Kafka comparison"
+      ],
+      "unverifiable_rows": [
+        "Apache Kafka baseline"
+      ]
+    },
+    {
+      "project": "cleveldb",
+      "runs": "one run per section",
+      "statistic": "per-section throughput",
+      "warmup": "n/a",
+      "p95": false,
+      "build_flags": "release (unstated sanitize)",
+      "baseline": "SQLite 3 (journal_mode=OFF for bulk)",
+      "dataset_equivalent": "partial (SQLite not LevelDB; durability settings differ)",
+      "machine_spec": "partial (arm64, versions)",
+      "rss": "n/a",
+      "reproducible": "python3 benchmarks/cleveldb/bench.py --entries 100000 --value-size 100 --gets 50000 --write",
+      "issues": [
+        "LevelDB absent",
+        "SQLite durability differs"
+      ],
+      "unverifiable_rows": [
+        "LevelDB comparison"
+      ]
+    },
+    {
+      "project": "clsp",
+      "runs": "medians of 7 for CPython baseline; recorded run for protocol",
+      "statistic": "median/CPU median",
+      "warmup": "warmup for baseline",
+      "p95": true,
+      "build_flags": "release --sanitize=none --default",
+      "baseline": "CPython 3.15 json.loads (reference parser)",
+      "dataset_equivalent": "partial (reference parser only)",
+      "machine_spec": "yes (M2, 8GB)",
+      "rss": "peak RSS 84.3 MiB",
+      "reproducible": "python3 benchmarks/clsp/bench.py",
+      "issues": [],
+      "unverifiable_rows": []
+    },
+    {
+      "project": "cmc",
+      "runs": "median 9 (ls) / 3 (cp); 1000 frame bench",
+      "statistic": "median",
+      "warmup": "not stated",
+      "p95": false,
+      "build_flags": "release --default --sanitize=none",
+      "baseline": "system ls/cp references; internal full redraw",
+      "dataset_equivalent": "yes for ls/cp",
+      "machine_spec": "yes",
+      "rss": "n/a",
+      "reproducible": "python3 benchmarks/cmc/bench.py --write",
+      "issues": [],
+      "unverifiable_rows": []
+    },
+    {
+      "project": "cmemcached",
+      "runs": "median of 3 trials",
+      "statistic": "median (throughput)",
+      "warmup": "not stated",
+      "p95": true,
+      "build_flags": "release without --sanitize=none (links UBSan)",
+      "baseline": "minimal Python socketserver",
+      "dataset_equivalent": "partial (memcached server absent)",
+      "machine_spec": "yes",
+      "rss": "server RSS reported",
+      "reproducible": "python3 benchmarks/cmemcached/bench.py --write",
+      "issues": [
+        "memcached baseline absent",
+        "release links UBSan dylib"
+      ],
+      "unverifiable_rows": [
+        "real memcached comparison"
+      ]
+    },
+    {
+      "project": "cnginx",
+      "runs": "one 2 s run per workload",
+      "statistic": "req/s single run",
+      "warmup": "not stated",
+      "p95": false,
+      "build_flags": "release + sanitize=none",
+      "baseline": "Python 3.15 ThreadingHTTPServer",
+      "dataset_equivalent": "partial (not nginx)",
+      "machine_spec": "yes (M2)",
+      "rss": "master+workers RSS",
+      "reproducible": "python3 benchmarks/cnginx/bench.py --seconds 2.0",
+      "issues": [
+        "nginx baseline absent",
+        "single 2 s run"
+      ],
+      "unverifiable_rows": [
+        "nginx comparison"
+      ]
+    },
+    {
+      "project": "cobs",
+      "runs": "single 4 s capture each; selftest median",
+      "statistic": "single run + median for inspect",
+      "warmup": "n/a",
+      "p95": false,
+      "build_flags": "release + sanitize=none",
+      "baseline": "ffmpeg 9.1 capture + encode",
+      "dataset_equivalent": "no (resolution differs: 1920x1200 vs 3360x2100; encode 640x360 vs 1920x1200)",
+      "machine_spec": "yes",
+      "rss": "n/a",
+      "reproducible": "python3 benchmarks/cobs/bench.py",
+      "issues": [
+        "resolution/workload mismatch in baseline rows"
+      ],
+      "unverifiable_rows": []
+    },
+    {
+      "project": "cpg",
+      "runs": "median of 3",
+      "statistic": "median",
+      "warmup": "not stated",
+      "p95": false,
+      "build_flags": "release + sanitize=none",
+      "baseline": "SQLite 3 in-process via Python sqlite3",
+      "dataset_equivalent": "no (client/server TCP vs in-process library)",
+      "machine_spec": "yes",
+      "rss": "n/a",
+      "reproducible": "python3 benchmarks/cpg/bench.py --rows 5000",
+      "issues": [
+        "workload asymmetry dominates 19x-45x gaps"
+      ],
+      "unverifiable_rows": []
+    },
+    {
+      "project": "cpip",
+      "runs": "7 runs after warm-up",
+      "statistic": "min/best presented as median",
+      "warmup": "yes",
+      "p95": false,
+      "build_flags": "release + sanitize=none",
+      "baseline": "Python zipfile+zlib+hashlib",
+      "dataset_equivalent": "partial (cache path differs; Python has no unpacked cache)",
+      "machine_spec": "yes",
+      "rss": "n/a",
+      "reproducible": "python3 benchmarks/cpip/bench.py --write",
+      "issues": [
+        "method text says median, code reports min"
+      ],
+      "unverifiable_rows": []
+    },
+    {
+      "project": "cplus-anything",
+      "runs": "median of 10 / 5 / 3",
+      "statistic": "median",
+      "warmup": "not stated",
+      "p95": false,
+      "build_flags": "release (unstated sanitize)",
+      "baseline": "Python regex scanner",
+      "dataset_equivalent": "partial (different implementation shape)",
+      "machine_spec": "yes (Darwin arm64, Python 3.15)",
+      "rss": "n/a",
+      "reproducible": "python3 benchmarks/cplus-anything/bench.py",
+      "issues": [],
+      "unverifiable_rows": []
+    },
+    {
+      "project": "cplusdb",
+      "runs": "15 runs for most ops; batch single run",
+      "statistic": "median + mean + min",
+      "warmup": "not stated",
+      "p95": false,
+      "build_flags": "release + sanitize=none",
+      "baseline": "git 2.39.1",
+      "dataset_equivalent": "partial (database semantics vs git add)",
+      "machine_spec": "yes",
+      "rss": "n/a",
+      "reproducible": "python3 benchmarks/cplusdb/bench.py --write",
+      "issues": [
+        "compare/cli.md reports 1.20x vs 4.5x here on the same nominal workload",
+        "high variance (median 87 ms, min 6.5 ms)"
+      ],
+      "unverifiable_rows": [
+        "canonical cplusdb batch ratio"
+      ]
+    },
+    {
+      "project": "cpostman",
+      "runs": "11 runs x 3 attempts, quietest attempt",
+      "statistic": "median of 11 (best attempt)",
+      "warmup": "not stated",
+      "p95": false,
+      "build_flags": "release + sanitize=none",
+      "baseline": "curl 8.13.0",
+      "dataset_equivalent": "yes (same local server)",
+      "machine_spec": "yes",
+      "rss": "n/a",
+      "reproducible": "python3 benchmarks/cpostman/bench.py --write",
+      "issues": [
+        "best-of-3-attempts selection"
+      ],
+      "unverifiable_rows": []
+    },
+    {
+      "project": "cprometheus",
+      "runs": "median of 3",
+      "statistic": "median",
+      "warmup": "not stated",
+      "p95": false,
+      "build_flags": "release --sanitize=none",
+      "baseline": "Python reference parser",
+      "dataset_equivalent": "partial (not Prometheus parser)",
+      "machine_spec": "yes (Darwin 27.2.0 arm64)",
+      "rss": "server RSS 6.0 MB",
+      "reproducible": "python3 benchmarks/cprometheus/bench.py --write",
+      "issues": [
+        "root README label says 10,000 samples but 10.97x ratio comes from the 200,000-sample parser row",
+        "no Prometheus server baseline"
+      ],
+      "unverifiable_rows": [
+        "Prometheus comparison"
+      ]
+    },
+    {
+      "project": "cpython",
+      "runs": "15 runs each",
+      "statistic": "median + min/mean/stdev",
+      "warmup": "not stated",
+      "p95": false,
+      "build_flags": "release + sanitize=none",
+      "baseline": "CPython 3.15 ast.parse (in-process and subprocess)",
+      "dataset_equivalent": "yes (same file)",
+      "machine_spec": "yes",
+      "rss": "n/a",
+      "reproducible": "python3 benchmarks/cpython/bench.py --write",
+      "issues": [],
+      "unverifiable_rows": []
+    },
+    {
+      "project": "credis",
+      "runs": "median of 3 full redis-benchmark runs",
+      "statistic": "median",
+      "warmup": "not stated",
+      "p95": true,
+      "build_flags": "release (unstated sanitize)",
+      "baseline": "redis-server 8.12.2 + redis-benchmark",
+      "dataset_equivalent": "yes (compare.py differential suite)",
+      "machine_spec": "yes",
+      "rss": "n/a",
+      "reproducible": "python3 benchmarks/credis/bench.py",
+      "issues": [
+        "measured under load 40-60 (disclosed)"
+      ],
+      "unverifiable_rows": []
+    },
+    {
+      "project": "crsync",
+      "runs": "3 runs",
+      "statistic": "median",
+      "warmup": "files prepared outside timer",
+      "p95": false,
+      "build_flags": "release (safe mode)",
+      "baseline": "system openrsync protocol 29",
+      "dataset_equivalent": "partial (openrsync sent full file, no delta)",
+      "machine_spec": "yes (M2, 8 cores, 8GB)",
+      "rss": "n/a",
+      "reproducible": "python3 benchmarks/crsync/bench.py --runs 3",
+      "issues": [
+        "prose says 4.1x slower vs table 5.08x"
+      ],
+      "unverifiable_rows": []
+    },
+    {
+      "project": "csh",
+      "runs": "median of 3 (startup 30)",
+      "statistic": "median",
+      "warmup": "not stated",
+      "p95": false,
+      "build_flags": "release (unstated sanitize)",
+      "baseline": "/bin/sh (bash 3.2 POSIX) and Homebrew bash",
+      "dataset_equivalent": "yes (same scripts)",
+      "machine_spec": "yes",
+      "rss": "n/a",
+      "reproducible": "python3 benchmarks/csh/bench.py",
+      "issues": [],
+      "unverifiable_rows": []
+    },
+    {
+      "project": "cshell-parser",
+      "runs": "11 cold runs; in-process best of 3",
+      "statistic": "median (cold), best (in-process)",
+      "warmup": "not stated",
+      "p95": false,
+      "build_flags": "release (unstated sanitize)",
+      "baseline": "dash -n / bash -n",
+      "dataset_equivalent": "partial (syntax check only vs AST build)",
+      "machine_spec": "yes",
+      "rss": "n/a",
+      "reproducible": "python3 benchmarks/cshell-parser/bench.py --write",
+      "issues": [
+        "root README mixes in-process C+ 133 ms against cold dash 62 ms",
+        "cold variance huge (281 ms median, 92.66 ms min)"
+      ],
+      "unverifiable_rows": []
+    },
+    {
+      "project": "csql-parser",
+      "runs": "9 cold runs; in-process best of 3",
+      "statistic": "median (cold), best (in-process)",
+      "warmup": "not stated",
+      "p95": false,
+      "build_flags": "release (unstated sanitize)",
+      "baseline": "SQLite 3.55 prepare/EXPLAIN",
+      "dataset_equivalent": "partial (AST build vs statement prepare)",
+      "machine_spec": "yes",
+      "rss": "n/a",
+      "reproducible": "python3 benchmarks/csql-parser/bench.py --write",
+      "issues": [
+        "non-equivalent comparison; 320 MiB VM arena reservation noted"
+      ],
+      "unverifiable_rows": []
+    },
+    {
+      "project": "csqlite",
+      "runs": "median of 3",
+      "statistic": "median",
+      "warmup": "not stated",
+      "p95": false,
+      "build_flags": "release + sanitize=none",
+      "baseline": "CPython sqlite3 module (sqlite3 3.55.0)",
+      "dataset_equivalent": "yes (same SQL, 5000 rows)",
+      "machine_spec": "yes",
+      "rss": "n/a",
+      "reproducible": "python3 benchmarks/csqlite/bench.py --write",
+      "issues": [
+        "root README reports only fastest test; geometric mean 1.25x slower"
+      ],
+      "unverifiable_rows": []
+    },
+    {
+      "project": "cssh",
+      "runs": "15 session iterations, 5 transfer iterations",
+      "statistic": "median + mean/p95/min",
+      "warmup": "not stated",
+      "p95": true,
+      "build_flags": "release + sanitize=none",
+      "baseline": "system OpenSSH ssh/scp",
+      "dataset_equivalent": "yes (same sshd)",
+      "machine_spec": "yes",
+      "rss": "n/a",
+      "reproducible": "python3 benchmarks/cssh/bench.py --iterations 15",
+      "issues": [],
+      "unverifiable_rows": []
+    },
+    {
+      "project": "cstudio",
+      "runs": "medians of 3-10",
+      "statistic": "median",
+      "warmup": "not stated",
+      "p95": false,
+      "build_flags": "release (unstated sanitize)",
+      "baseline": "rg for search; c+ check for diagnostics",
+      "dataset_equivalent": "partial (small tree; search baseline)",
+      "machine_spec": "yes",
+      "rss": "n/a",
+      "reproducible": "python3 benchmarks/cstudio/bench.py",
+      "issues": [],
+      "unverifiable_rows": []
+    },
+    {
+      "project": "ctmux",
+      "runs": "not stated",
+      "statistic": "not stated (single values)",
+      "warmup": "not stated",
+      "p95": false,
+      "build_flags": "release (unstated sanitize)",
+      "baseline": "tmux capture-pane/new-session",
+      "dataset_equivalent": "yes (same CLI op)",
+      "machine_spec": "yes",
+      "rss": "n/a",
+      "reproducible": "python3 benchmarks/ctmux/bench.py --write",
+      "issues": [
+        "run count/statistic not documented"
+      ],
+      "unverifiable_rows": []
+    },
+    {
+      "project": "ctools",
+      "runs": "11 process runs, digest-checked",
+      "statistic": "median",
+      "warmup": "not stated",
+      "p95": false,
+      "build_flags": "release + sanitize=none",
+      "baseline": "Blood blood-tools 0.2.1",
+      "dataset_equivalent": "yes",
+      "machine_spec": "yes",
+      "rss": "/usr/bin/time -l ru_maxrss",
+      "reproducible": "python3 benchmarks/ctools/bench.py",
+      "issues": [],
+      "unverifiable_rows": []
+    },
+    {
+      "project": "ctreesitter",
+      "runs": "40 parses, 400 edits, CPython 20 loads + warmup",
+      "statistic": "mean over parses",
+      "warmup": "yes for CPython; not stated for C+",
+      "p95": false,
+      "build_flags": "release (unstated sanitize)",
+      "baseline": "CPython json.loads",
+      "dataset_equivalent": "no (CPython builds Python objects, no CST)",
+      "machine_spec": "yes",
+      "rss": "n/a",
+      "reproducible": "python3 benchmarks/ctreesitter/bench.py",
+      "issues": [
+        "not apples-to-apples (disclosed)"
+      ],
+      "unverifiable_rows": []
+    },
+    {
+      "project": "cvi",
+      "runs": "3 runs per micro-bench, fastest kept; 15 for process timing",
+      "statistic": "fastest of 3; median for process",
+      "warmup": "not stated",
+      "p95": false,
+      "build_flags": "release (unstated sanitize)",
+      "baseline": "Vim 9.2 -u NONE -es",
+      "dataset_equivalent": "yes (same file/operations)",
+      "machine_spec": "yes",
+      "rss": "n/a",
+      "reproducible": "python3 benchmarks/cvi/bench.py",
+      "issues": [
+        "fastest-of-3 micro-bench statistics"
+      ],
+      "unverifiable_rows": []
+    },
+    {
+      "project": "cwget",
+      "runs": "median of 5 (21 for startup)",
+      "statistic": "median",
+      "warmup": "not stated",
+      "p95": false,
+      "build_flags": "release (unstated sanitize)",
+      "baseline": "curl 8.13.0 (same libcurl)",
+      "dataset_equivalent": "partial (queue row spawns 32 curl processes vs one cwget)",
+      "machine_spec": "yes",
+      "rss": "peak RSS reported",
+      "reproducible": "python3 benchmarks/cwget/bench.py",
+      "issues": [
+        "queue row confounds process startup"
+      ],
+      "unverifiable_rows": []
+    },
+    {
+      "project": "cwireshark",
+      "runs": "median of 3",
+      "statistic": "median + best",
+      "warmup": "not stated",
+      "p95": false,
+      "build_flags": "release --default --sanitize=none",
+      "baseline": "tcpdump raw read (no dissection)",
+      "dataset_equivalent": "no (tcpdump lower bound)",
+      "machine_spec": "yes (M2, 8GB)",
+      "rss": "n/a",
+      "reproducible": "python3 benchmarks/cwireshark/bench.py --packets N",
+      "issues": [
+        "baseline performs no dissection (disclosed)"
+      ],
+      "unverifiable_rows": [
+        "tshark comparison (not installed)"
+      ]
+    },
+    {
+      "project": "cwriter",
+      "runs": "median of 5 (3 for pandoc)",
+      "statistic": "median",
+      "warmup": "not stated",
+      "p95": false,
+      "build_flags": "release (unstated sanitize)",
+      "baseline": "pandoc 3.1.12.3 md->html",
+      "dataset_equivalent": "partial (different output/layout; loaded host)",
+      "machine_spec": "partial (shared MacBook Pro arm64)",
+      "rss": "n/a",
+      "reproducible": "python3 benchmarks/cwriter/bench.py",
+      "issues": [
+        "pandoc 7.2-11 s timing implausible under load",
+        "different parser/output"
+      ],
+      "unverifiable_rows": [
+        "pandoc ratio under quiet machine"
+      ]
+    },
+    {
+      "project": "demos",
+      "runs": "median of 5 (15 process runs)",
+      "statistic": "median",
+      "warmup": "not stated",
+      "p95": false,
+      "build_flags": "release (safety checks on)",
+      "baseline": "plain C cc -O2 generated equivalents",
+      "dataset_equivalent": "yes (same output values)",
+      "machine_spec": "yes",
+      "rss": "n/a",
+      "reproducible": "python3 benchmarks/demos/bench.py",
+      "issues": [],
+      "unverifiable_rows": []
+    },
+    {
+      "project": "doom-cplus",
+      "runs": "300/1000 tics per row",
+      "statistic": "direct measurement",
+      "warmup": "n/a",
+      "p95": false,
+      "build_flags": "release --default --no-werror --sanitize=none",
+      "baseline": "none (engine throughput)",
+      "dataset_equivalent": "n/a",
+      "machine_spec": "yes",
+      "rss": "/usr/bin/time -l",
+      "reproducible": "python3 benchmarks/doom-cplus/bench.py",
+      "issues": [],
+      "unverifiable_rows": []
+    },
+    {
+      "project": "fleam-ide",
+      "runs": "median of 5 for CLI/selftest; single runs for others",
+      "statistic": "mixed",
+      "warmup": "not stated",
+      "p95": false,
+      "build_flags": "release (unstated sanitize)",
+      "baseline": "none (original Blood IDE cannot build)",
+      "dataset_equivalent": "n/a",
+      "machine_spec": "yes (macOS 26)",
+      "rss": "GUI idle RSS",
+      "reproducible": "python3 benchmarks/fleam-ide/bench.py --json out.json",
+      "issues": [
+        "no external baseline (disclosed)"
+      ],
+      "unverifiable_rows": [
+        "Blood-Ide comparison"
+      ]
+    },
+    {
+      "project": "formula-cplus",
+      "runs": "300 frames per circuit",
+      "statistic": "wall average per frame",
+      "warmup": "not stated",
+      "p95": false,
+      "build_flags": "release (unstated sanitize)",
+      "baseline": "none (previous top-down version referenced)",
+      "dataset_equivalent": "n/a",
+      "machine_spec": "partial (arm64 macOS)",
+      "rss": "/usr/bin/time -l",
+      "reproducible": "python3 benchmarks/formula-cplus/bench.py 300",
+      "issues": [
+        "no external original baseline"
+      ],
+      "unverifiable_rows": []
+    },
+    {
+      "project": "last-drop",
+      "runs": "300/600/1200 frames",
+      "statistic": "ms/frame",
+      "warmup": "not stated",
+      "p95": false,
+      "build_flags": "release (unstated sanitize)",
+      "baseline": "none (original WebGL2 page)",
+      "dataset_equivalent": "n/a",
+      "machine_spec": "yes",
+      "rss": "n/a",
+      "reproducible": "python3 benchmarks/last-drop/bench.py",
+      "issues": [
+        "original is a different interactive web build, no headless baseline"
+      ],
+      "unverifiable_rows": [
+        "web original comparison"
+      ]
+    },
+    {
+      "project": "macos-computer-use",
+      "runs": "median of 5-30",
+      "statistic": "median",
+      "warmup": "not stated",
+      "p95": false,
+      "build_flags": "release (unstated sanitize)",
+      "baseline": "pbpaste / screencapture -x",
+      "dataset_equivalent": "yes (same OS operation)",
+      "machine_spec": "yes",
+      "rss": "n/a",
+      "reproducible": "python3 benchmarks/macos-computer-use/bench.py",
+      "issues": [],
+      "unverifiable_rows": []
+    },
+    {
+      "project": "macos-launcher",
+      "runs": "median of 5 CLI queries; GUI single",
+      "statistic": "median",
+      "warmup": "not stated",
+      "p95": false,
+      "build_flags": "release (unstated sanitize)",
+      "baseline": "none",
+      "dataset_equivalent": "n/a",
+      "machine_spec": "yes",
+      "rss": "idle RSS 78,624 KB",
+      "reproducible": "python3 benchmarks/macos-launcher/bench.py",
+      "issues": [
+        "table idle CPU 1.5% vs JSON 0.1%"
+      ],
+      "unverifiable_rows": []
+    },
+    {
+      "project": "mu",
+      "runs": "median of 40",
+      "statistic": "median + p95",
+      "warmup": "warm caches (stated)",
+      "p95": true,
+      "build_flags": "release (unstated sanitize)",
+      "baseline": "Python 3.15 subprocess / equivalent script",
+      "dataset_equivalent": "partial (baseline streams 4-byte writes, no SSE parsing)",
+      "machine_spec": "yes",
+      "rss": "broken rss_kb (bytes read as KB)",
+      "reproducible": "python3 benchmarks/mu/bench.py",
+      "issues": [
+        "RSS units bug 2,080,768 KB",
+        "stale results.md 12,304 KB",
+        "24 KB mock stream 6-8x slower than Python"
+      ],
+      "unverifiable_rows": [
+        "committed RSS value 12,304 KB"
+      ]
+    },
+    {
+      "project": "pacman",
+      "runs": "300-3600 frames",
+      "statistic": "ms/frame",
+      "warmup": "not stated",
+      "p95": false,
+      "build_flags": "release (unstated sanitize)",
+      "baseline": "none (headless cost)",
+      "dataset_equivalent": "n/a",
+      "machine_spec": "yes",
+      "rss": "n/a",
+      "reproducible": "python3 benchmarks/pacman/bench.py",
+      "issues": [
+        "no external baseline"
+      ],
+      "unverifiable_rows": []
+    },
+    {
+      "project": "rivet-actors",
+      "runs": "2000 messages etc.",
+      "statistic": "single run; median latency",
+      "warmup": "not stated",
+      "p95": true,
+      "build_flags": "release + sanitize=none",
+      "baseline": "minimal Python JSON-lines server",
+      "dataset_equivalent": "partial (bare loop vs actor runtime)",
+      "machine_spec": "yes",
+      "rss": "n/a",
+      "reproducible": "python3 benchmarks/rivet-actors/bench.py --write",
+      "issues": [
+        "contradicts compare/cli.md verdict (1.5x slower vs 1.93x faster)"
+      ],
+      "unverifiable_rows": [
+        "compare/cli.md rivet-actors row baseline"
+      ]
+    },
+    {
+      "project": "sewing-pattern",
+      "runs": "20,000 steps",
+      "statistic": "single run",
+      "warmup": "not stated",
+      "p95": false,
+      "build_flags": "release (unstated sanitize)",
+      "baseline": "none",
+      "dataset_equivalent": "n/a",
+      "machine_spec": "yes",
+      "rss": "ps idle RSS",
+      "reproducible": "python3 benchmarks/sewing-pattern/bench.py",
+      "issues": [
+        "table and raw JSON disagree"
+      ],
+      "unverifiable_rows": [
+        "stale table rows (7213.80 ms etc.)"
+      ]
+    },
+    {
+      "project": "smoo",
+      "runs": "3 runs, best kept",
+      "statistic": "best of 3",
+      "warmup": "not stated",
+      "p95": false,
+      "build_flags": "release (unstated sanitize)",
+      "baseline": "none (previous smoo referenced)",
+      "dataset_equivalent": "n/a",
+      "machine_spec": "yes (M2, macOS 27)",
+      "rss": "RSS reported",
+      "reproducible": "python3 benchmarks/smoo/bench.py",
+      "issues": [
+        "best-of not median; load average ~60 disclosed"
+      ],
+      "unverifiable_rows": []
+    },
+    {
+      "project": "stillroom-backend",
+      "runs": "5000 GETs sequential; 5000 across 8 conns",
+      "statistic": "throughput per run",
+      "warmup": "not stated",
+      "p95": true,
+      "build_flags": "release + sanitize=none",
+      "baseline": "Python ThreadingHTTPServer",
+      "dataset_equivalent": "partial (same handler)",
+      "machine_spec": "yes",
+      "rss": "idle/after-run RSS",
+      "reproducible": "python3 benchmarks/stillroom-backend/bench.py --write",
+      "issues": [
+        "compare/cli.md ratio 1.23x vs 1.7x here"
+      ],
+      "unverifiable_rows": [
+        "canonical stillroom ratio"
+      ]
+    },
+    {
+      "project": "theos-reader",
+      "runs": "20000 frames; 5 CLI runs",
+      "statistic": "avg/p50/p95 + median",
+      "warmup": "not stated",
+      "p95": true,
+      "build_flags": "release (unstated sanitize)",
+      "baseline": "none",
+      "dataset_equivalent": "n/a",
+      "machine_spec": "yes",
+      "rss": "idle RSS",
+      "reproducible": "python3 benchmarks/theos-reader/bench.py",
+      "issues": [
+        "no baseline"
+      ],
+      "unverifiable_rows": []
+    },
+    {
+      "project": "tic-tac-toe",
+      "runs": "10/50/200 games; 300 frames",
+      "statistic": "CPU clock() inside binary",
+      "warmup": "n/a",
+      "p95": false,
+      "build_flags": "release --no-werror (no --sanitize=none; links UBSan)",
+      "baseline": "none",
+      "dataset_equivalent": "n/a",
+      "machine_spec": "yes",
+      "rss": "n/a",
+      "reproducible": "python3 benchmarks/tic-tac-toe/bench.py",
+      "issues": [
+        "also links UBSan dylib in release"
+      ],
+      "unverifiable_rows": []
+    },
+    {
+      "project": "uq",
+      "runs": "5 runs after warm-up",
+      "statistic": "best + median in parentheses",
+      "warmup": "yes",
+      "p95": false,
+      "build_flags": "release + sanitize=none",
+      "baseline": "python3 json stdlib",
+      "dataset_equivalent": "yes (asserts equal JSON)",
+      "machine_spec": "yes",
+      "rss": "n/a",
+      "reproducible": "python3 benchmarks/uq/bench.py --write",
+      "issues": [],
+      "unverifiable_rows": []
+    },
+    {
+      "project": "blood-benchmarks",
+      "runs": "n/a (cross-language suite)",
+      "statistic": "not reviewed as project benchmark",
+      "warmup": "n/a",
+      "p95": false,
+      "build_flags": "separate suite",
+      "baseline": "blood originals",
+      "dataset_equivalent": "n/a",
+      "machine_spec": "partial",
+      "rss": "n/a",
+      "reproducible": "benchmarks/blood-benchmarks/run.sh",
+      "issues": [
+        "separate suite; not audited row-by-row in this pass"
+      ],
+      "unverifiable_rows": [
+        "blood-benchmarks per-suite rows"
+      ]
+    }
+  ],
+  "findings": [
+    {
+      "id": "A2-PQ-001",
+      "severity": "P1",
+      "workstream": "application quality",
+      "title": "Three games ship without tests, benchmarks, screenshots in docs/screenshots, release dist binary or Windows build script",
+      "affected_files": [
+        "games/maze-3d/",
+        "games/retro-maze-3d/",
+        "games/snake/",
+        "games/maze-3d/README.md",
+        "games/retro-maze-3d/README.md",
+        "games/snake/README.md"
+      ],
+      "evidence": [
+        "inventory: games/maze-3d, games/retro-maze-3d, games/snake have 0 tests, no benchmarks/<name>/, no docs/screenshots/<name>/, no <group>/<project>/dist/<project>-macos-arm64, no build.ps1",
+        "README.md of each lists only build/run/browser, no tests, benchmark or screenshot image",
+        "each has a project-local .png (e.g. games/snake/snake-wasm.png) referenced only from the root README gallery"
+      ],
+      "reproduction": "python3 - <<'EOF'\nimport glob,os\nfor n in ['maze-3d','retro-maze-3d','snake']:\n    print(n, os.path.exists(f'benchmarks/{n}/bench.py'), len(glob.glob(f'tests/{n}/test_*.py')), os.path.isdir(f'docs/screenshots/{n}'), os.path.exists(f'games/{n}/dist/{n}-macos-arm64'), os.path.exists(f'games/{n}/build.ps1'))\nEOF",
+      "recommended_fix": "Either bring the three games up to the CREW.md contract (tests/<project>/test_*.py e2e, benchmarks/<project>/bench.py+results.md, docs/screenshots/<project>/<name>.png referenced from README, dist binary, build.ps1) or explicitly mark them as demos and exclude them from the 74/75-project 'shipped' count and release claims.",
+      "acceptance_criteria": "Every project counted in the root README has tests, benchmark, screenshot under docs/screenshots/<project>/, release dist binary and build.ps1 (or is listed in a separate Demos section with its missing deliverables named)."
+    },
+    {
+      "id": "A2-PQ-002",
+      "severity": "P1",
+      "workstream": "application quality",
+      "title": "Root README project count and 'all shipped' claim contradict the repository",
+      "affected_files": [
+        "README.md"
+      ],
+      "evidence": [
+        "README.md badge says Projects: 74; Projects & screenshots says '74 projects \u2014 67 under apps/ and 7 under games/ \u2014 all \u2705 shipped, each with a release build, tests and screenshots'; Why C+ says 'These 73 projects'",
+        "actual inventory: 75 projects with build.sh = 68 apps + 7 games; apps/tools and games/common are shared non-project folders",
+        "only 70 projects have benchmarks/<name>/bench.py and 72 have tests; 3 games lack tests and 4 lack benchmarks"
+      ],
+      "reproduction": "for g in apps games; do for p in $g/*/build.sh; do echo $(dirname $p); done; done | wc -l; ls benchmarks/*/bench.py | wc -l; ls tests/*/test_*.py | wc -l",
+      "recommended_fix": "Regenerate the project count and the shipped-status sentence from the actual project tree; do not describe every entry as having tests/benchmarks/screenshots until A2-PQ-001 and A2-PQ-008 are fixed.",
+      "acceptance_criteria": "Root README counts equal the repository inventory and its 'shipped' list contains no project missing a required deliverable."
+    },
+    {
+      "id": "A2-PQ-003",
+      "severity": "P1",
+      "workstream": "application quality",
+      "title": "Five release builds keep the UBSan runtime (missing --sanitize=none), contradicting the documented release contract",
+      "affected_files": [
+        "apps/cmemcached/build.sh",
+        "apps/tic-tac-toe/build.sh",
+        "games/maze-3d/build.sh",
+        "games/retro-maze-3d/build.sh",
+        "games/snake/build.sh",
+        "README.md"
+      ],
+      "evidence": [
+        "70/75 build.sh scripts pass --sanitize=none (or --no-sanitize); the 5 listed do not",
+        "otool -L apps/cmemcached/bin/cmemcached -> @rpath/libclang_rt.ubsan_osx_dynamic.dylib (same for tic-tac-toe, maze-3d, retro-maze-3d, snake)",
+        "root README says release binaries are built with --release --sanitize=none so the UBSan dylib is dropped and they run without Homebrew LLVM"
+      ],
+      "reproduction": "for f in apps/cmemcached/bin/cmemcached apps/tic-tac-toe/bin/tic-tac-toe games/maze-3d/bin/maze-3d games/retro-maze-3d/bin/retro-maze-3d games/snake/bin/snake; do echo == $f; otool -L $f | grep -i ubsan; done",
+      "recommended_fix": "Add --sanitize=none to those five build.sh release invocations (also update build.ps1 where present) and rebuild dist binaries; add a CI check that no tracked release binary links libclang_rt.ubsan_osx_dynamic.dylib.",
+      "acceptance_criteria": "All release binaries link no @rpath/libclang_rt.ubsan_osx_dynamic.dylib and every build.sh release path passes --sanitize=none; grep check in CI fails on regression."
+    },
+    {
+      "id": "A2-PQ-004",
+      "severity": "P1",
+      "workstream": "application quality",
+      "title": "scripts/test-all.sh is not green on this Mac: 61/75 ok, 14 failed (11 environment-locked GUI, 3 real defects/tests)",
+      "affected_files": [
+        "tests/cformat/test_cformat.py",
+        "tests/stillroom-backend/test_stillroom.py",
+        "tests/pacman/test_pacman.py",
+        "tests/* GUI tests"
+      ],
+      "evidence": [
+        "run: scripts/test-all.sh -> 'Total: 75 project(s), 61 ok, 14 failed, 1070s' (build-all was 75/75 ok, 468s)",
+        "failing: cblender, cbrowser, cdbstudio, cformat, cobs, cpostman, cstudio, macos-computer-use, macos-launcher, pacman, sewing-pattern, smoo, stillroom-backend, theos-reader",
+        "ioreg -n Root -d1 -a shows <key>CGSSessionScreenIsLocked</key><true/> -> GUI window tests cannot see windows while the screen is locked",
+        "cformat failure: test_idempotent_on_repo_sources includes apps/clsp/examples/broken.cp (intentionally invalid); output: 'cformat: <stdin>:13:29: unterminated string literal'",
+        "stillroom-backend failure: assert 'no available photo matches the selected names' in 'No available photos. Keep the current picture.'",
+        "pacman failure: browser_check.mjs FAIL gameplay screen / FAIL holding ArrowLeft moves Pac-Man left and eats pellets (wasm canvas frames advancing)"
+      ],
+      "reproduction": "export PATH=\"$HOME/.capy/work/cplus-sdk/bin:$PATH\"; scripts/test-all.sh; tail -100 build/logs/test-all.log; cat build/logs/test-cformat.log; cat build/logs/test-stillroom-backend.log; cat build/logs/test-pacman.log",
+      "recommended_fix": "Fix cformat's source glob to exclude intentionally broken examples; reconcile stillroom's expected message with the implementation (or fix the message); investigate pacman's browser gameplay assertion; make GUI tests detect CGSSessionScreenIsLocked (or use headless/dummy drivers) and mark them skipped so the suite is deterministic on a locked desktop.",
+      "acceptance_criteria": "scripts/test-all.sh exits 0 on the ordinary macOS desktop (locked or unlocked); the 3 real failures are fixed and GUI tests either run headlessly or skip with a clear 'screen locked' reason."
+    },
+    {
+      "id": "A2-PQ-005",
+      "severity": "P2",
+      "workstream": "application quality",
+      "title": "cformat test suite unconditionally fails on an intentionally invalid example file",
+      "affected_files": [
+        "tests/cformat/test_cformat.py",
+        "apps/clsp/examples/broken.cp"
+      ],
+      "evidence": [
+        "repo_cplus_sources() globs apps/**/*.cp and apps/**/*.hp with no exclusion for examples/",
+        "apps/clsp/examples/broken.cp contains '\"item;' (missing closing quote) and is meant to fail parsing",
+        "test output: AssertionError: apps/clsp/examples/broken.cp: cformat: <stdin>:13:29: unterminated string literal"
+      ],
+      "reproduction": "cd <repo> && python3 -m pytest -q tests/cformat",
+      "recommended_fix": "Restrict the idempotency test to files under src/ (or explicitly exclude examples/broken*.cp).",
+      "acceptance_criteria": "pytest tests/cformat passes on a clean checkout without weakening the formatter test."
+    },
+    {
+      "id": "A2-PQ-006",
+      "severity": "P2",
+      "workstream": "application quality",
+      "title": "stillroom-backend test expectation and server message disagree",
+      "affected_files": [
+        "tests/stillroom-backend/test_stillroom.py",
+        "apps/stillroom-backend/src/stillroom.cp"
+      ],
+      "evidence": [
+        "pytest failure: AssertionError: assert 'no available photo matches the selected names' in 'No available photos. Keep the current picture.' (tests/stillroom-backend/test_stillroom.py:527)"
+      ],
+      "reproduction": "python3 -m pytest -q tests/stillroom-backend",
+      "recommended_fix": "Align the message in the server or the assertion in the test to one documented string.",
+      "acceptance_criteria": "pytest tests/stillroom-backend passes and README/docs mention the final user-facing message if it is part of the behaviour."
+    },
+    {
+      "id": "A2-PQ-007",
+      "severity": "P2",
+      "workstream": "application quality",
+      "title": "pacman browser gameplay test fails after scripted input",
+      "affected_files": [
+        "tests/pacman/test_pacman.py",
+        "web/wasm/pacman.wasm"
+      ],
+      "evidence": [
+        "pytest tests/pacman/test_pacman.py::PacmanTests::test_browser_page_loads_and_plays: browser_check.mjs reports 'FAIL browser: gameplay screen (maze walls + 4 ghost colours + pellets visible)' and 'FAIL browser: holding ArrowLeft moves Pac-Man left and eats pellets' while frames advance (147 -> 567)"
+      ],
+      "reproduction": "python3 -m pytest -q tests/pacman",
+      "recommended_fix": "Reproduce in a visible browser; determine whether the WASM build lost pellet/ghost draw state or the test's pixel-count heuristic is too strict after the last change; fix the cause and keep the browser test active.",
+      "acceptance_criteria": "pytest tests/pacman passes and the scripted browser run shows maze, ghosts, pellets and leftward movement."
+    },
+    {
+      "id": "A2-PQ-008",
+      "severity": "P2",
+      "workstream": "application quality",
+      "title": "cedit is the only project without a benchmark or measured results table",
+      "affected_files": [
+        "apps/cedit/",
+        "benchmarks/cedit/",
+        "README.md"
+      ],
+      "evidence": [
+        "no benchmarks/cedit/ directory; root README acknowledges 'headless render / feature self-test only (no benchmark table)'",
+        "apps/cedit has 1 pytest wrapper (CTest runner) and 5 screenshots but no comparative timing"
+      ],
+      "reproduction": "ls benchmarks/cedit 2>/dev/null || echo missing",
+      "recommended_fix": "Add benchmarks/cedit/bench.py measuring headless render/export/find/replace/HTML export (and a documented baseline where one exists) plus results.md, or explicitly list cedit as benchmark-exempt in README and CREW docs.",
+      "acceptance_criteria": "Either benchmarks/cedit results.md exists with reproducible measured numbers, or every project status table marks cedit as an accepted exception."
+    },
+    {
+      "id": "A2-PQ-009",
+      "severity": "P2",
+      "workstream": "application quality",
+      "title": "GUI-aware tests are not lock-aware and fail the whole suite when the macOS session is locked",
+      "affected_files": [
+        "tests/cblender/test_cblender.py",
+        "tests/cbrowser/test_cbrowser.py",
+        "tests/cdbstudio/test_cdbstudio.py",
+        "tests/cobs/test_cobs.py",
+        "tests/cpostman/test_cpostman.py",
+        "tests/cstudio/test_cstudio.py",
+        "tests/macos-computer-use/test_macos_computer_use.py",
+        "tests/macos-launcher/test_macos_launcher.py",
+        "tests/sewing-pattern/test_sewing_pattern.py",
+        "tests/smoo/test_smoo.py",
+        "tests/theos-reader/test_theos_reader.py"
+      ],
+      "evidence": [
+        "11 projects failed only their GUI/window/capture tests while the desktop session reported CGSSessionScreenIsLocked=true",
+        "examples: 'cbrowser window never appeared', 'cblender window never appeared', 'cdbstudio window with the database title did not appear', 'cobs: error: no display available for capture'",
+        "the same binary also links the desktop stack and passes non-GUI tests (e.g. cdbstudio 49 passed, cbrowser 8 passed, cblender 26 passed)"
+      ],
+      "reproduction": "ioreg -n Root -d1 -a | grep -A1 CGSSessionScreenIsLocked; scripts/test-all.sh",
+      "recommended_fix": "Add a shared helper that checks CGSSessionScreenIsLocked / ScreenCaptureKit display count and skips GUI-only tests with a clear reason, and prefer SDL dummy/headless modes for deterministic CI coverage; keep a dedicated optional visible-desktop test job.",
+      "acceptance_criteria": "Running test-all.sh on a locked Mac reports environment skips instead of failures; an unlocked run still exercises the GUI tests."
+    },
+    {
+      "id": "A2-PQ-010",
+      "severity": "P3",
+      "workstream": "application quality",
+      "title": "cobs reports 'no display available for capture' before validating malformed RTMP URLs",
+      "affected_files": [
+        "tests/cobs/test_cli.py",
+        "apps/cobs/src/"
+      ],
+      "evidence": [
+        "for 'cobs stream --url http://example.com/live' the test expects an rtmp:// validation error, but receives 'cobs: error: no display available for capture' \u2014 URL validation runs after capture/display initialisation",
+        "same for rtmp://example.com:notaport/live and rtmp:///live (tests/cobs/test_cli.py::test_bad_arguments_are_rejected[args16..18])"
+      ],
+      "reproduction": "apps/cobs/bin/cobs stream --url http://example.com/live; echo rc=$?",
+      "recommended_fix": "Validate all command arguments (URL scheme/port/host) before opening ScreenCaptureKit/display resources.",
+      "acceptance_criteria": "Malformed stream URLs return the specific option error regardless of display/screen state; the three parametrised tests pass on a locked screen."
+    },
+    {
+      "id": "A2-PQ-011",
+      "severity": "P3",
+      "workstream": "application quality",
+      "title": "Dependency documentation is incomplete for game READMEs and the root 'self-contained' claim",
+      "affected_files": [
+        "games/doom-cplus/README.md",
+        "games/formula-cplus/README.md",
+        "games/last-drop/README.md",
+        "games/pacman/README.md",
+        "games/maze-3d/README.md",
+        "games/retro-maze-3d/README.md",
+        "games/snake/README.md",
+        "README.md"
+      ],
+      "evidence": [
+        "otool -L shows games link /opt/homebrew/opt/sdl3/lib/libSDL3.0.dylib but their READMEs do not mention SDL3 or brew install sdl3",
+        "otool -L shows ccurl/cnginx/cssh link OpenSSL and cpostman links libcurl+SDL3; root README says 'The CLI tools and demos are self-contained and link only the system library'"
+      ],
+      "reproduction": "for f in games/*/bin/*; do otool -L $f | grep -v -e /usr/lib -e /System; done",
+      "recommended_fix": "Add a Dependencies section to each project README naming SDL3/OpenSSL/libcurl/LLVM UBSan where relevant; scope the root sentence to binaries that only link system libraries and list the exceptions.",
+      "acceptance_criteria": "Every externally linked dylib appears in its project README and the root README dependency statement matches otool output."
+    },
+    {
+      "id": "A2-BM-001",
+      "severity": "P1",
+      "workstream": "benchmark integrity",
+      "title": "mu peak RSS shows 2,080,768 KB because rss_kb() misreads macOS byte counts below 10 MB",
+      "affected_files": [
+        "benchmarks/mu/bench.py",
+        "benchmarks/mu/results.md"
+      ],
+      "evidence": [
+        "benchmarks/mu/bench.py:59 returns v // 1024 if v > 10_000_000 else v",
+        "/usr/bin/time -l apps/mu/bin/mu --mock -p hi --quiet --no-history prints '2080768  maximum resident set size' (macOS prints bytes)",
+        "2080768 bytes = 2032 KiB = 2.0 MiB; because 2,080,768 < 10,000,000 the script reports it unscaled as '2080768 KB' (~2 GB)",
+        "python3 benchmarks/mu/bench.py reproduced: '| Peak RSS (one-shot mock) | 2080768 KB | 12736 KB |'",
+        "committed results.md still says 12304 KB, which does not match either the raw bytes (2.0 MiB) or any fresh measurement; the table is stale"
+      ],
+      "reproduction": "export PATH=\"$HOME/.capy/work/cplus-sdk/bin:$PATH\"; apps/mu/build.sh --release; /usr/bin/time -l apps/mu/bin/mu --mock -p hi --quiet --no-history 2>&1 | grep 'maximum resident'; python3 benchmarks/mu/bench.py",
+      "recommended_fix": "Convert /usr/bin/time -l output according to the OS: on Darwin always divide by 1024 (value is bytes); on Linux the value is already KiB. Drop the 10,000,000 heuristic, regenerate benchmarks/mu/results.md (and benchmarks/compare rows), and report both units explicitly. Re-measure the Python baseline the same way.",
+      "acceptance_criteria": "benchmarks/mu/results.md reports peak RSS in KiB consistent with /usr/bin/time -l raw bytes (about 2,000 KiB for mu and ~12,700 KiB for Python), no 7-digit KB value remains, and rerunning bench.py reproduces the table."
+    },
+    {
+      "id": "A2-BM-002",
+      "severity": "P1",
+      "workstream": "benchmark integrity",
+      "title": "Root README cshell-parser headline compares in-process C+ time with a cold dash process, producing an invalid 2.1x verdict",
+      "affected_files": [
+        "README.md",
+        "benchmarks/cshell-parser/results.md"
+      ],
+      "evidence": [
+        "README table: cshell-parser | Parse 320 KiB shell corpus | Original 0.062 s | C+ 0.133 s | C+ slower 2.1x",
+        "0.133237 s is the in-process '--bench 25' lex+parse measurement; 0.06207 s is cold-process 'dash -n' wall time from benchmarks/cshell-parser/results.md",
+        "the like-for-like cold-process table in results.md gives cshell-parser --check 281.19 ms vs dash 62.07 ms (4.53x slower) and vs bash -n 34.55 ms (8.14x slower)"
+      ],
+      "reproduction": "rg -n '0.133|0.062|2.1x|281.19|4.53' README.md benchmarks/cshell-parser/results.md",
+      "recommended_fix": "Use the cold-process --check median (0.281 s) as the headline or label an in-process comparison against an in-process baseline; state C+ slower 4.5x vs dash (or 8.1x vs bash) with the matching measurement boundary.",
+      "acceptance_criteria": "README headline row for cshell-parser uses consistent measurement boundaries and matches a value present in benchmarks/cshell-parser/results.md; benchmark table states the boundary."
+    },
+    {
+      "id": "A2-BM-003",
+      "severity": "P1",
+      "workstream": "benchmark integrity",
+      "title": "sewing-pattern results.md table disagrees with its own raw JSON block (stale table)",
+      "affected_files": [
+        "benchmarks/sewing-pattern/results.md",
+        "benchmarks/sewing-pattern/bench.py"
+      ],
+      "evidence": [
+        "table: 20,000-step wall time 7,213.80 ms, per-step 360.69 us, throughput 2,772 steps/s, binary 103,608 bytes, GUI cold start 316.7 ms, RSS 90,896 KB, CPU 5.6%",
+        "same file raw JSON: total_ms 4406.957, us_per_step 220.35, steps_per_sec 4538.0, binary_bytes 96896, gui_startup_ms 370.8, idle_rss_kb 124352, idle_cpu_percent 21.9",
+        "the note below the table still says '22 % CPU figure', matching the JSON but not the 5.6% table cell"
+      ],
+      "reproduction": "cat benchmarks/sewing-pattern/results.md",
+      "recommended_fix": "Regenerate the Markdown from a single fresh run of benchmarks/sewing-pattern/bench.py (do not hand-edit) and verify every JSON value is reflected in the table; document the machine load at the time of the run.",
+      "acceptance_criteria": "Table numbers and embedded raw JSON are identical for one run; rerunning bench.py --write reproduces the file within stated run-to-run variation."
+    },
+    {
+      "id": "A2-BM-004",
+      "severity": "P2",
+      "workstream": "benchmark integrity",
+      "title": "cblender 2,310x headline compares a BVH+shadow+Phong C+ renderer against a brute-force Python reference with no shading, using minimum-of runs",
+      "affected_files": [
+        "benchmarks/cblender/bench.py",
+        "benchmarks/cblender/results.md",
+        "README.md"
+      ],
+      "evidence": [
+        "results.md baseline table: C+ BVH 96x72 7.4 ms (934,054 rays/s) vs Python reference first-hit only 17,095.3 ms (404 rays/s); README headline 'C+ faster 2310x'",
+        "text admits the Python reference has 'no BVH, no shading, no shadows' while the C+ measurement includes shadows and Phong shading",
+        "method: timings are the best (minimum) observation over repeated runs, not a median; no warm-up documented"
+      ],
+      "reproduction": "cat benchmarks/cblender/results.md; sed -n '85,170p' benchmarks/cblender/bench.py",
+      "recommended_fix": "Report the algorithm-only speedup separately from the language speedup (e.g., compare C+ brute-force vs Python brute-force, or BVH vs BVH) and use median-of-N with a warm-up; label the ratio as language+algorithm if kept.",
+      "acceptance_criteria": "Headline ratio compares equivalent algorithms or is explicitly labelled as combined language+algorithm, uses median of N>=5 after warm-up, and is reproducible via bench.py."
+    },
+    {
+      "id": "A2-BM-005",
+      "severity": "P2",
+      "workstream": "benchmark integrity",
+      "title": "Two benchmark reports give contradictory verdicts for the same projects",
+      "affected_files": [
+        "benchmarks/rivet-actors/results.md",
+        "benchmarks/compare/cli.md",
+        "benchmarks/cplusdb/results.md",
+        "benchmarks/stillroom-backend/results.md",
+        "benchmarks/compare/rows-cli.json"
+      ],
+      "evidence": [
+        "rivet-actors: results.md says 14,100 msg/s C+ vs 21,271 msg/s Python baseline = C+ slower 1.5x (root README uses this), while compare/cli.md says C+ 1.93x faster vs an asyncio Python server (151.449 ms vs 292.259 ms)",
+        "cplusdb: results.md/root README show 23.00 s vs git 5.06 s = slower 4.5x, while compare/cli.md shows 2,712.39 ms vs 2,257.95 ms = slower 1.20x for the same 'stage 200 records' workload",
+        "stillroom-backend: results.md sequential 7,002 vs 4,171 req/s (1.7x) matches root README, compare/cli.md says 1.23x faster against a different Python handler"
+      ],
+      "reproduction": "rg -n 'rivet-actors|cplusdb|stillroom' benchmarks/compare/cli.md; head -30 benchmarks/rivet-actors/results.md; head -30 benchmarks/stillroom-backend/results.md",
+      "recommended_fix": "Make compare/ reuse the per-project bench.py workload and baseline definitions, or remove the duplicated cross-project numbers; update the root README from one canonical results source per project and regenerate both docs from measured runs.",
+      "acceptance_criteria": "For every project, README, benchmarks/<project>/results.md and benchmarks/compare/cli.md agree on workload, baseline, time and verdict (within stated noise), verified by a consistency script."
+    },
+    {
+      "id": "A2-BM-006",
+      "severity": "P2",
+      "workstream": "benchmark integrity",
+      "title": "cpip results are best-of-N but described as medians",
+      "affected_files": [
+        "benchmarks/cpip/bench.py",
+        "benchmarks/cpip/results.md"
+      ],
+      "evidence": [
+        "bench.py median_time() returns min(samples), samples; results.md section 'Setup' says 'Each cell is the median of 7 runs after one warm-up'",
+        "the same results.md table header says 'cpip (C+) best of N' and the raw numbers (e.g. benchpkg fresh 183.8 ms) are best/min values; median is not shown"
+      ],
+      "reproduction": "sed -n '95,110p' benchmarks/cpip/bench.py; rg -n 'median|best of' benchmarks/cpip/results.md",
+      "recommended_fix": "Either report the median from the seven-run samples (and optionally min/max) or rename the method text to best-of-7 consistently; include both numbers to make the spread visible.",
+      "acceptance_criteria": "Method text, table header and code agree; results.md displays the chosen statistic and N for every cell."
+    },
+    {
+      "id": "A2-BM-007",
+      "severity": "P2",
+      "workstream": "benchmark integrity",
+      "title": "crsync results text understates the measured slowdown (4.1x in prose vs 5.1x in the table)",
+      "affected_files": [
+        "benchmarks/crsync/results.md",
+        "README.md"
+      ],
+      "evidence": [
+        "table: 64 MiB 64-byte mutation crsync 4501.7 ms vs rsync 885.5 ms = 5.08x slower; root README says 5.1x",
+        "prose line 38 says '4.1x slower for the mutation'"
+      ],
+      "reproduction": "python3 -c 'print(4501.7/885.5)'; rg -n '4.1x|5.1x' benchmarks/crsync/results.md README.md",
+      "recommended_fix": "Correct the prose to 5.1x (or regenerate the paragraph from the table).",
+      "acceptance_criteria": "Prose and table ratio match for every row."
+    },
+    {
+      "id": "A2-BM-008",
+      "severity": "P2",
+      "workstream": "benchmark integrity",
+      "title": "macos-launcher results table reports 1.5% idle CPU while its raw JSON says 0.1%",
+      "affected_files": [
+        "benchmarks/macos-launcher/results.md"
+      ],
+      "evidence": [
+        "table row: '| Idle CPU | 1.5 % (sampled 1.5 s after launch) |'",
+        "raw output JSON in the same file: \"idle_cpu_percent\": 0.1"
+      ],
+      "reproduction": "rg -n 'Idle CPU|idle_cpu_percent' benchmarks/macos-launcher/results.md",
+      "recommended_fix": "Regenerate the table from the JSON or state the run/sampling difference if the two were different runs; keep one run's raw output alongside its table.",
+      "acceptance_criteria": "Table and raw output agree, or both runs are clearly labelled with their differing values."
+    },
+    {
+      "id": "A2-BM-009",
+      "severity": "P2",
+      "workstream": "benchmark integrity",
+      "title": "mu README headline hides a 6-8x streaming slowdown and the mock streaming number is unexplained",
+      "affected_files": [
+        "README.md",
+        "benchmarks/mu/results.md",
+        "benchmarks/mu/bench.py",
+        "apps/mu/src/mu.hp"
+      ],
+      "evidence": [
+        "results.md: 'Mock stream 24 KB reply: 110.4 ms (0.2 MiB/s) C+ vs 17.2 ms Python' (re-run gave 148.7 ms vs 17.6 ms)",
+        "README picks only 'Cold start --version ... C+ faster 6.0x'",
+        "the mock path exercises the SSE parser and token writer, so 0.2 MiB/s on 24 KB suggests per-chunk quadratic string growth (sb_addc/sb_addn push_back); worth profiling before any performance claim"
+      ],
+      "reproduction": "python3 benchmarks/mu/bench.py; rg -n 'sb_addc|push_back' apps/mu/src/mu.hp | head",
+      "recommended_fix": "Report both the cold-start and streaming rows in the README (or link the full table), investigate and fix the streaming slowness (reserve or bulk-append), and re-measure.",
+      "acceptance_criteria": "mu results.md and README quote both speed and throughput honestly; if streaming is fixed, the 24 KB mock time is comparable to the Python baseline."
+    },
+    {
+      "id": "A2-BM-010",
+      "severity": "P2",
+      "workstream": "benchmark integrity",
+      "title": "Several headline speedups compare non-equivalent work, platforms or measurement boundaries",
+      "affected_files": [
+        "README.md",
+        "benchmarks/ccurl/results.md",
+        "benchmarks/cnginx/results.md",
+        "benchmarks/cpg/results.md",
+        "benchmarks/cduck/results.md",
+        "benchmarks/cleveldb/results.md",
+        "benchmarks/cinkscape/results.md",
+        "benchmarks/cobs/results.md",
+        "benchmarks/ccplus/results.md",
+        "benchmarks/csql-parser/results.md",
+        "benchmarks/cwriter/results.md",
+        "benchmarks/caudacity/results.md"
+      ],
+      "evidence": [
+        "ccurl: /usr/bin/curl is x86_64 under Rosetta vs native arm64 ccurl (results.md discloses; root README verdict does not)",
+        "cnginx: baseline is Python stdlib http.server (nginx not installed), yet root table column is named 'Original'",
+        "cpg: TCP client/server database vs in-process SQLite (network round trip dominates 19-45x gaps); cduck: per-query CSV parse vs preloaded in-memory SQLite/DuckDB; cleveldb: SQLite used with journal_mode=OFF/synchronous=OFF for bulk load and LevelDB not installed",
+        "cinkscape: C+ in-process parse+raster+encode time vs rsvg-convert wall time including its process start",
+        "cobs: cobs captures 1920x1200 while ffmpeg captures native 3360x2100; encode rows use 640x360 vs 1920x1200",
+        "ccplus: built-in libc headers vs clang parsing host SDK headers; csql-parser: AST-building parse vs SQLite prepare (no AST)",
+        "cwriter: pandoc 7.2-11 s for 189 KB on a loaded machine, output layout differs; caudacity: 2,288x is against a pure-Python sample loop (ffmpeg path is 107x)"
+      ],
+      "reproduction": "read the listed benchmarks/<project>/results.md and compare README table rows; tool availability: ls /usr/bin/curl; command -v nginx memcached leveldb duckdb",
+      "recommended_fix": "Keep the ratios, but label each headline as 'language', 'algorithm', 'process startup', or 'platform'; in the root table name the actual baseline (e.g. Python stdlib http.server, SQLite in-process) rather than 'Original'; add an 'apples-to-apples?' column or footnote; re-run ccurl against a native arm64 curl if possible.",
+      "acceptance_criteria": "Every root README row names the actual baseline and whether measurement boundaries/workloads match; no row implies a like-for-like claim when the benchmarks file says otherwise."
+    },
+    {
+      "id": "A2-BM-011",
+      "severity": "P2",
+      "workstream": "benchmark integrity",
+      "title": "Statistic selection varies across benchmarks: min/best-of or single runs used where others use medians",
+      "affected_files": [
+        "benchmarks/cblender/bench.py",
+        "benchmarks/cpip/bench.py",
+        "benchmarks/cinkscape/bench.py",
+        "benchmarks/cvi/bench.py",
+        "benchmarks/smoo/bench.py",
+        "benchmarks/cgit/bench.py",
+        "benchmarks/cplusdb/bench.py",
+        "benchmarks/cpostman/bench.py"
+      ],
+      "evidence": [
+        "cblender: 'best (minimum) observation over repeated runs'; cpip: min in median_time(); cinkscape: minimum of 5 runs of 12 iterations; cvi: runs each case 3 times and keeps the fastest; smoo: best of three runs; cpostman: quietest of 3 attempts",
+        "cgit: init/status/log/rev-parse medians of 3-5, but add/commit/diff/merge/clone are single timed runs; cplusdb results show median 87.28 ms vs min 6.49 ms for put (high variance), batch is a single run",
+        "bench-all runs all benches on a shared laptop (load average observed 6-150); best-of-N systematically selects the least-contended sample and biases speedups upward"
+      ],
+      "reproduction": "rg -n 'best|minimum|min\\(|single timed' benchmarks/cblender/results.md benchmarks/cpip/results.md benchmarks/cgit/results.md benchmarks/cinkscape/results.md benchmarks/cvi/results.md benchmarks/smoo/results.md",
+      "recommended_fix": "Adopt one shared statistics contract for the showcase: N>=5 timed runs after >=1 warm-up, report median plus min/max or p95, keep best-of only as an extra column; require N>=3 for cgit add/commit/diff/merge/clone and cplusdb.",
+      "acceptance_criteria": "Each results.md states N, warm-up count and the reported statistic; no headline verdict is derived from a single run or min-only sample."
+    },
+    {
+      "id": "A2-BM-012",
+      "severity": "P2",
+      "workstream": "benchmark integrity",
+      "title": "Compiler/build flags and baseline tool provenance are not recorded consistently in benchmark docs",
+      "affected_files": [
+        "README.md",
+        "benchmarks/*/results.md",
+        "benchmarks/cli-ports/README.md"
+      ],
+      "evidence": [
+        "70/75 builds use --sanitize=none; benchmark docs usually say 'C+ release build' without the sanitizer flag (e.g. mu says only 'built with c+ build src/main.cp --release'; tic-tac-toe notes --release --no-werror and actually links UBSan)",
+        "cli-ports uses published prebuilt Blood macOS-arm64 binaries under ~/.capy/work/blood-bin (not fetched by scripts), and tests skip differential suites when those binaries are absent",
+        "several baselines are installed via Homebrew and version-specific (ffmpeg 9.1, pandoc 3.1.12.3, ImageMagick 7.1.2-34, clang-format 17.0.4, bison 2.3, rsync openrsync 29, SQLite CLI 3.54.0 vs Python sqlite3 3.55.0)"
+      ],
+      "reproduction": "rg -n 'release' benchmarks/mu/results.md benchmarks/tic-tac-toe/results.md; ls ~/.capy/work/blood-bin; command -v nginx memcached duckdb leveldb",
+      "recommended_fix": "Add a standard Method header template to every results.md: exact build command/flags (version, --release, --sanitize=none), N, warm-up, statistic, machine/OS/Python/compiler, baseline binary path+version, and how to obtain it. Record the Blood binary provenance/sha in the README or fetch script.",
+      "acceptance_criteria": "A script can parse every results.md for build flags, N, statistic, machine and baseline provenance; missing entries fail the audit check."
+    },
+    {
+      "id": "A2-BM-013",
+      "severity": "P3",
+      "workstream": "benchmark integrity",
+      "title": "Some comparisons use absent or toy baselines and are easily confused with original-product performance",
+      "affected_files": [
+        "benchmarks/cmemcached/results.md",
+        "benchmarks/cnginx/results.md",
+        "benchmarks/cprometheus/results.md",
+        "benchmarks/ckafka/results.md",
+        "benchmarks/cleveldb/results.md",
+        "benchmarks/cduck/results.md"
+      ],
+      "evidence": [
+        "memcached, nginx, LevelDB, DuckDB, Apache Kafka and Prometheus server are not installed on this machine; results use minimal Python servers/reference parsers or SQLite instead",
+        "each results.md discloses this in notes, but root README verdicts still name the product category (e.g. cnginx '1,000 requests, 8 connections \u00b7 C+ faster 2.3x' against Python http.server)"
+      ],
+      "reproduction": "command -v memcached nginx leveldb duckdb; python3 -c 'import duckdb' 2>&1 | tail -1",
+      "recommended_fix": "Either install the real originals in the benchmark environment or rename verdicts to name the substitute baseline explicitly; mark these rows 'no original baseline measured'.",
+      "acceptance_criteria": "No row claims comparison with an absent tool; substitute baselines are named in the root table."
+    },
+    {
+      "id": "A2-BM-014",
+      "severity": "P3",
+      "workstream": "benchmark integrity",
+      "title": "Machine spec and host-load disclosure is uneven",
+      "affected_files": [
+        "benchmarks/ckafka/results.md",
+        "benchmarks/credis/results.md",
+        "benchmarks/chaproxy/results.md",
+        "benchmarks/csh/results.md",
+        "benchmarks/mu/results.md",
+        "benchmarks/blood-benchmarks/README.md"
+      ],
+      "evidence": [
+        "ckafka ran at load average 117-152 on 8 cores; credis 40-60 on 10 cores; chaproxy notes 1.7-2.4k req/s range; csh varies 524-1021 ms for pipelines; mu fresh run drift 2.95->3.31 ms and 12304->12736 KB baseline",
+        "many results state only 'Apple Silicon MacBook Pro arm64' without RAM/core count; some (catatui, cbison, ccmc) omit CPU model; blood-benchmarks/results.json needs review"
+      ],
+      "reproduction": "head -15 benchmarks/ckafka/results.md benchmarks/credis/results.md benchmarks/mu/results.md",
+      "recommended_fix": "Record machine (Apple M2, 8 cores, 8 GB), macOS build, load average at start, and the exact command line in every results.md; re-run high-load benchmarks on a quiet machine for final numbers.",
+      "acceptance_criteria": "All results.md include machine+OS+load; ratios remain in the same band across a re-run."
+    },
+    {
+      "id": "A2-BM-015",
+      "severity": "P3",
+      "workstream": "benchmark integrity",
+      "title": "Root README picks the most favourable sub-metric for csqlite and cduck while their own tables show mixed/slower results",
+      "affected_files": [
+        "README.md",
+        "benchmarks/csqlite/results.md",
+        "benchmarks/cduck/results.md"
+      ],
+      "evidence": [
+        "csqlite root row: '5,000 rowid point lookups \u00b7 C+ faster 3.1x'; results.md geometric mean across 7 tests is 1.25x slower (4 slower, 3 faster; range 0.32x-8.67x)",
+        "cduck root row: 'Hash-join aggregation, 200k rows \u00b7 C+ faster 2.2x' vs SQLite; the same table shows 19.03x slower vs DuckDB and 21x/310x slower on filter_count"
+      ],
+      "reproduction": "sed -n '1,60p' benchmarks/csqlite/results.md; sed -n '1,60p' benchmarks/cduck/results.md",
+      "recommended_fix": "Either show the overall geometric mean plus the best/worst range in the root row, or add a footnote that it is the best sub-test; keep the headline claim honest.",
+      "acceptance_criteria": "Root README row reflects the documented overall result, not only the best sub-test."
+    },
+    {
+      "id": "A2-BM-016",
+      "severity": "P3",
+      "workstream": "benchmark integrity",
+      "title": "cbrowser benchmark compares against published figures from another machine/implementation rather than a local baseline",
+      "affected_files": [
+        "benchmarks/cbrowser/results.md"
+      ],
+      "evidence": [
+        "text: 'Compared with Red's published figures (2.97 MB download, ~30 MB idle memory, 0.0% idle CPU)' \u2014 those numbers are not measured on this machine, unlike the C+ figures"
+      ],
+      "reproduction": "cat benchmarks/cbrowser/results.md",
+      "recommended_fix": "Mark the Red figures as published/unverified and measure a local baseline if the claim is needed; otherwise list cbrowser's own metrics only.",
+      "acceptance_criteria": "Every comparison number in cbrowser results is either measured locally or labeled as external and unverified."
+    }
+  ],
+  "unverifiable_rows": [
+    {
+      "project": "cbrowser",
+      "row": "Red published figures (2.97 MB download, ~30 MB idle memory, 0.0% idle CPU)",
+      "reason": "external published numbers, not measured on this machine"
+    },
+    {
+      "project": "sewing-pattern",
+      "row": "table rows 7,213.80 ms / 360.69 us / 2,772 steps/s / 103,608 B / 90,896 KB / 5.6% CPU",
+      "reason": "table disagrees with the raw JSON in the same file (4,406.957 ms / 220.35 us / 4,538 steps/s / 96,896 B / 124,352 KB / 21.9%)"
+    },
+    {
+      "project": "macos-launcher",
+      "row": "Idle CPU 1.5%",
+      "reason": "raw JSON says 0.1%"
+    },
+    {
+      "project": "cplusdb",
+      "row": "4.5x slower for staging 200 records",
+      "reason": "compare/cli.md reports 1.20x slower for the same nominal workload"
+    },
+    {
+      "project": "rivet-actors",
+      "row": "C+ slower 1.5x (results.md/README) vs C+ faster 1.93x (compare/cli.md)",
+      "reason": "different Python baselines make both claims mutually unverifiable without a canonical run"
+    },
+    {
+      "project": "cpip",
+      "row": "cell values labelled median in prose, best-of-N in table/code",
+      "reason": "statistic definition mismatch"
+    },
+    {
+      "project": "crsync",
+      "row": "prose '4.1x slower' for the 64-byte mutation",
+      "reason": "table gives 4,501.7/885.5 = 5.08x; root README uses 5.1x"
+    },
+    {
+      "project": "cshell-parser",
+      "row": "root README 0.133 s vs 0.062 s -> 2.1x slower",
+      "reason": "0.133 s is in-process lex+parse, 0.062 s is cold dash -n process wall time"
+    },
+    {
+      "project": "mu",
+      "row": "peak RSS 12,304 KB in committed results.md",
+      "reason": "fresh /usr/bin/time -l gives 2,080,768 bytes (~2,032 KiB); rss_kb() misreads units below 10 MB"
+    },
+    {
+      "project": "ckafka",
+      "row": "throughput under shared load",
+      "reason": "measured at load average 117-152 on 8 cores; quiet-machine rerun differs"
+    },
+    {
+      "project": "cctx-absent-baselines",
+      "row": "memcached, nginx, LevelDB, DuckDB, Kafka, Prometheus, tshark comparisons",
+      "reason": "tools are not installed on this machine; substitute baselines/reference parsers are used"
+    },
+    {
+      "project": "ccurl",
+      "row": "curl 8.7.1 HTTPS numbers",
+      "reason": "/usr/bin/curl is x86_64 under Rosetta vs native arm64 ccurl"
+    },
+    {
+      "project": "cwriter",
+      "row": "pandoc 7.2-11 s for 189 KB",
+      "reason": "implausibly slow under described host load; needs quiet-machine re-run"
+    },
+    {
+      "project": "ccplus",
+      "row": "5.1x faster than clang",
+      "reason": "different header/parse scope (built-in libc headers vs host SDK headers)"
+    },
+    {
+      "project": "csql-parser",
+      "row": "15.9x faster than SQLite",
+      "reason": "AST-building parse vs SQLite prepare (no reusable AST)"
+    }
+  ]
+}
