@@ -396,7 +396,7 @@ table, method and baseline details.
 | **[pacman](benchmarks/pacman/results.md)** | 900 frames at 672x864 | — | 0.159 | — |
 | **[rivet-actors](benchmarks/rivet-actors/results.md)** | 2,000 sends, one connection | 0.094 | 0.142 | C+ slower 1.5x |
 | **[sewing-pattern](benchmarks/sewing-pattern/results.md)** | 20,000-step cloth simulation | — | 7.21 | — |
-| **[cody](benchmarks/cody/results.md)** | Case-insensitive match count, 5 MB | 0.00562 | 0.00717 | C+ slower 1.3x |
+| **[cody](benchmarks/cody/results.md)** | Case-insensitive match count, 5 MB | 0.00558 | 0.00723 | C+ slower 1.3x |
 | **[stillroom-backend](benchmarks/stillroom-backend/results.md)** | 5,000 sequential GETs | 1.20 | 0.714 | C+ faster 1.7x |
 | **[theos-reader](benchmarks/theos-reader/results.md)** | Open + index 2.2 MB book | 0.03159 | 0.01393 | C+ faster 2.3x |
 | **[tic-tac-toe](benchmarks/tic-tac-toe/results.md)** | 200 Impossible-AI games | — | 0.356 | — |

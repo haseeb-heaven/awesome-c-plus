@@ -280,10 +280,9 @@ static int cody_stack_push(CodyDoc *d, CPLUS_NULLABLE CodySnapshot *CPLUS_NULLAB
         CPLUS_NULLABLE CodySnapshot *ns = (CPLUS_NULLABLE CodySnapshot *)malloc((size_t)ncap * sizeof(CodySnapshot));
         if (ns == NULL) return 0;
         for (int k = 0; k < *count; k++) ns[k] = cur[k];
-        CPLUS_NULLABLE SmooSnapshot *dead = cur;
         *stack = ns;
         *cap = ncap;
-        free((void *)dead);
+        free((void *)cur);
     }
     (*stack)[*count] = snap;
     (*count)++;
@@ -4179,6 +4178,7 @@ static int cody_classify_cli(const char *path) {
 static int cody_cli_save(const char *path) {
     size_t cap = 65536;
     size_t len = 0;
+    int rc = 0;
     CPLUS_NULLABLE char *buf = (CPLUS_NULLABLE char *)malloc(cap);
     if (buf == NULL) return 1;
     for (;;) {
@@ -4186,8 +4186,8 @@ static int cody_cli_save(const char *path) {
             cap *= 2;
             CPLUS_NULLABLE char *nb = (CPLUS_NULLABLE char *)realloc(buf, cap);
             if (nb == NULL) {
-                free(buf);
-                return 1;
+                rc = 1;
+                break;
             }
             buf = nb;
         }
@@ -4195,22 +4195,24 @@ static int cody_cli_save(const char *path) {
         len += r;
         if (r == 0) break;
     }
-    buf[len] = '\0';
-    CPLUS_NULLABLE CodyDoc *d = cody_doc_new();
-    if (d == NULL) {
-        free(buf);
-        return 1;
+    if (rc == 0) {
+        buf[len] = '\0';
+        CPLUS_NULLABLE CodyDoc *d = cody_doc_new();
+        if (d == NULL) {
+            rc = 1;
+        } else {
+            int ok = cody_doc_set_text(d, buf, (uint32_t)len);
+            char err[256];
+            err[0] = '\0';
+            if (ok) ok = cody_doc_save_file_ex(d, path, 1, err, (int)sizeof err);
+            if (!ok) fprintf(stderr, "cody: save failed: %s\n", err[0] != '\0' ? err : "unknown error");
+            cody_doc_free(d);
+            if (ok) printf("OK %s\n", path);
+            else rc = 1;
+        }
     }
-    int ok = cody_doc_set_text(d, buf, (uint32_t)len);
-    char err[256];
-    err[0] = '\0';
-    if (ok) ok = cody_doc_save_file_ex(d, path, 1, err, (int)sizeof err);
-    if (!ok) fprintf(stderr, "cody: save failed: %s\n", err[0] != '\0' ? err : "unknown error");
-    cody_doc_free(d);
     free(buf);
-    if (!ok) return 1;
-    printf("OK %s\n", path);
-    return 0;
+    return rc;
 }
 
 static int cody_cli_settings(void) {

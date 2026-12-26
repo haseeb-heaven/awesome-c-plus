@@ -460,35 +460,31 @@ static void ui_font_free(void) {
 static int ui_font_load(int pt) {
     int px = pt * A.S;
     int cap = 8 * 1024 * 1024;
-    CPLUS_NULLABLE unsigned char *buf = (CPLUS_NULLABLE unsigned char *)malloc((size_t)cap);
-    if (buf == NULL) return 0;
-    int n = cody_font_build(px, 0, &A.fm, buf, cap);
+    CPLUS_NULLABLE unsigned char *atlas_px = (CPLUS_NULLABLE unsigned char *)malloc((size_t)cap);
+    if (atlas_px == NULL) return 0;
+    int n = cody_font_build(px, 0, &A.fm, atlas_px, cap);
     if (n == 0) {
         /* no glyph atlas (non-macOS): keep the metrics, draw with SDL's font */
         ui_font_free();
-        A.font_pt = pt;
-        A.line_h = A.fm.line_h + 3 * A.S;
-        A.cell_w = A.fm.cell_w;
-        free(buf);
-        return 1;
-    }
-    ui_font_free();
-    A.atlas = SDL_CreateTexture(A.renderer, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC, A.fm.atlas_w, A.fm.atlas_h);
-    if (A.atlas != NULL) {
-        SDL_UpdateTexture(A.atlas, NULL, buf, A.fm.atlas_w * 4);
-        SDL_SetTextureBlendMode(A.atlas, SDL_BLENDMODE_BLEND);
-        SDL_SetTextureScaleMode(A.atlas, SDL_SCALEMODE_NEAREST);
-    }
-    int nb = cody_font_build(px, 1, &A.fmb, buf, cap);
-    if (nb > 0) {
-        A.atlas_b = SDL_CreateTexture(A.renderer, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC, A.fmb.atlas_w, A.fmb.atlas_h);
-        if (A.atlas_b != NULL) {
-            SDL_UpdateTexture(A.atlas_b, NULL, buf, A.fmb.atlas_w * 4);
-            SDL_SetTextureBlendMode(A.atlas_b, SDL_BLENDMODE_BLEND);
-            SDL_SetTextureScaleMode(A.atlas_b, SDL_SCALEMODE_NEAREST);
+    } else {
+        ui_font_free();
+        A.atlas = SDL_CreateTexture(A.renderer, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC, A.fm.atlas_w, A.fm.atlas_h);
+        if (A.atlas != NULL) {
+            SDL_UpdateTexture(A.atlas, NULL, atlas_px, A.fm.atlas_w * 4);
+            SDL_SetTextureBlendMode(A.atlas, SDL_BLENDMODE_BLEND);
+            SDL_SetTextureScaleMode(A.atlas, SDL_SCALEMODE_NEAREST);
+        }
+        int nb = cody_font_build(px, 1, &A.fmb, atlas_px, cap);
+        if (nb > 0) {
+            A.atlas_b = SDL_CreateTexture(A.renderer, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC, A.fmb.atlas_w, A.fmb.atlas_h);
+            if (A.atlas_b != NULL) {
+                SDL_UpdateTexture(A.atlas_b, NULL, atlas_px, A.fmb.atlas_w * 4);
+                SDL_SetTextureBlendMode(A.atlas_b, SDL_BLENDMODE_BLEND);
+                SDL_SetTextureScaleMode(A.atlas_b, SDL_SCALEMODE_NEAREST);
+            }
         }
     }
-    free(buf);
+    free(atlas_px);
     A.font_pt = pt;
     A.line_h = A.fm.line_h + 3 * A.S;
     A.cell_w = A.fm.cell_w;
@@ -778,7 +774,7 @@ static int ui_expand_row(const char *path) {
     int i = 0;
     while (i < A.nexpanded) {
         if (strcmp(A.expanded[i], path) == 0) {
-            for (int k = i + 1; k < A.nexpanded; k++) snprintf(A.expanded[k - 1], CODY_PATH_MAX, "%s", A.expanded[k]);
+            for (int k = i; k + 1 < A.nexpanded; k++) snprintf(A.expanded[k], CODY_PATH_MAX, "%s", A.expanded[k + 1]);
             A.nexpanded--;
             return 0;
         }
@@ -936,8 +932,26 @@ static uint32_t ui_sel_hi(const CodyTab *t) {
     return t->anchor > t->cursor ? t->anchor : t->cursor;
 }
 
+static void ui_trim_last(char *str) {
+    size_t l = strlen(str);
+    if (l == 0) return;
+    l--;
+    str[l] = '\0';
+}
+
 static int ui_has_sel(const CodyTab *t) {
     return t->anchor != t->cursor;
+}
+
+static int ui_copy_sel(const CodyTab *t) {
+    uint32_t lo = ui_sel_lo(t);
+    uint32_t n = ui_sel_hi(t) - lo;
+    CPLUS_NULLABLE char *sel_text = (CPLUS_NULLABLE char *)malloc((size_t)n + 1);
+    if (sel_text == NULL) return 0;
+    cody_copy_range(t->doc, lo, n, sel_text, n + 1);
+    SDL_SetClipboardText(sel_text);
+    free(sel_text);
+    return 1;
 }
 
 static void ui_clear_sel(CodyTab *t) {
@@ -1766,27 +1780,14 @@ static void ui_command(int cmd) {
             break;
         case CMD_COPY:
             if (t == NULL || !ui_has_sel(t)) break;
-            {
-                uint32_t lo = ui_sel_lo(t);
-                uint32_t n = ui_sel_hi(t) - lo;
-                char *buf = (char *)malloc((size_t)n + 1);
-                if (buf == NULL) break;
-                cody_copy_range(t->doc, lo, n, buf, n + 1);
-                SDL_SetClipboardText(buf);
-                free(buf);
-                ui_toast("copied");
-            }
+            if (ui_copy_sel(t)) ui_toast("copied");
             break;
         case CMD_CUT:
             if (t == NULL || !ui_has_sel(t)) break;
+            if (!ui_copy_sel(t)) break;
             {
                 uint32_t lo = ui_sel_lo(t);
                 uint32_t n = ui_sel_hi(t) - lo;
-                char *buf = (char *)malloc((size_t)n + 1);
-                if (buf == NULL) break;
-                cody_copy_range(t->doc, lo, n, buf, n + 1);
-                SDL_SetClipboardText(buf);
-                free(buf);
                 uint32_t line = cody_line_of(t->doc, lo);
                 cody_undo_begin(t->doc);
                 cody_delete(t->doc, lo, n);
@@ -2209,8 +2210,7 @@ static void ui_handle_key(const SDL_KeyboardEvent *k) {
         } else if (key == SDLK_RETURN || key == SDLK_KP_ENTER) {
             if (A.pal_count > 0) ui_command(CODY_PALETTE[A.pal_cmd[A.pal_sel]].cmd);
         } else if (key == SDLK_BACKSPACE) {
-            size_t l = strlen(A.pal_q);
-            if (l > 0) { l--; A.pal_q[l] = '\0'; }
+            ui_trim_last(A.pal_q);
             ui_palette_refresh();
         }
         return;
@@ -2249,8 +2249,7 @@ static void ui_handle_key(const SDL_KeyboardEvent *k) {
         } else if (key == SDLK_RETURN || key == SDLK_KP_ENTER) {
             ui_dialog_submit();
         } else if (key == SDLK_BACKSPACE) {
-            size_t l = strlen(A.dlg_input);
-            if (l > 0) { l--; A.dlg_input[l] = '\0'; }
+            ui_trim_last(A.dlg_input);
         }
         return;
     }

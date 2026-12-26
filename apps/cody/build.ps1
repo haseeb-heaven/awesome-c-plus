@@ -9,7 +9,7 @@
 # the Windows target is not validated in CI, so this script documents the
 # expected command and exits non-zero instead of pretending to succeed:
 #
-#   c+ build src/cody_core.cp --release --sanitize=none -I<SDL3 include> -I<zlib include> `
+#   c+ src/cody_core.cp --release --default --no-werror --sanitize=none -I<SDL3 include> -I<zlib include> `
 #      -o bin\cody.exe -- <SDL3 lib> -lSDL3 <zlib lib> -lz
 #
 # The binary supports the full windowed editor as well as `--selftest`,

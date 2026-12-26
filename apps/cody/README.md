@@ -100,8 +100,8 @@ All screenshots are rendered by the real UI through `cody --screenshot <out.png>
 ## Build
 
 ```sh
-# macOS (SDL3 + c+ in PATH; links the system zlib for PNG screenshots).
-export PATH="$HOME/.capy/work/cplus-sdk/bin:$PATH"
+# macOS (SDL3 + c+ 0.4.0-alpha; build.sh finds ~/.capy/work/cplus-sdk-0.4.0
+# or any c+ on PATH; links the system zlib for PNG screenshots).
 cd apps/cody
 ./build.sh        # -> bin/cody and dist/cody-macos-arm64
 ```
@@ -206,20 +206,20 @@ method in [benchmarks/cody/results.md](../../benchmarks/cody/results.md)):
 
 | Metric | 500 KB | 5 MB |
 | --- | ---: | ---: |
-| Open (load + piece table) | 0.57 ms | 5.48 ms |
+| Open (load + piece table) | 0.57 ms | 5.50 ms |
 | Insert per keystroke | 0.03 µs | 0.05 µs |
-| Delete per keystroke | 0.10 µs | 0.06 µs |
-| Find (count all + first hit) | 731 µs | 7.01 ms |
-| Count matches (cached buffer) | 0.72 ms | 7.16 ms |
-| Undo 256 edits | 0.01 ms | 0.02 ms |
+| Delete per keystroke | 0.09 µs | 0.06 µs |
+| Find (count all + first hit) | 672 µs | 7.09 ms |
+| Count matches (cached buffer) | 0.72 ms | 7.20 ms |
+| Undo 256 edits | 0.02 ms | 0.02 ms |
 | Visible rows + highlight per frame (UI simulation) | 0.13 ms | 0.13 ms |
 | Caret move through line index (UI simulation) | < 0.01 µs | < 0.01 µs |
 | Resident memory (RSS) | 10.2 MB | 27.7 MB |
 
-Release binary 227 KiB; headless selftest 10.2 ms (162 checks); a 5 MB file
-opened, rendered and written to PNG in 355.9 ms. Baseline comparison: Python
-counts case-insensitive matches in the same 5 MB file in 0.00562 s vs Cody
-0.00717 s, so **C+ slower 1.3x** on that scan (honest; CPython's lowercase +
+Release binary 227 KiB; headless selftest 9.0 ms (162 checks); a 5 MB file
+opened, rendered and written to PNG in 385.6 ms. Baseline comparison: Python
+counts case-insensitive matches in the same 5 MB file in 0.00558 s vs Cody
+0.00723 s, so **C+ slower 1.3x** on that scan (honest; CPython's lowercase +
 `find` loops are vectorised C).
 
 ## How it works
@@ -306,9 +306,11 @@ apps/cody/wasm/
 
 ## Modern C+ in Cody
 
-* **Safe mode by default** — the app builds with `c+ build ... --release
-  --sanitize=none` (C+'s default checked mode, no `--legacy-c`), so the
-  compiler's borrow/bounds/lifetime checks run on the whole engine.
+* **Safe mode by default** — the app builds with `c+ ... --release --default
+  --no-werror --sanitize=none` (C+'s default checked mode, no `--legacy-c`), so
+  the compiler's borrow/bounds/lifetime checks run on the whole engine. The
+  0.4.0-alpha build is clean of `error:`-grade diagnostics (the remaining output
+  is `CPLUS-FFI`/`CPLUS-ALIAS`/`CPLUS-PROVENANCE` notes for SDL3/libc FFI).
 * **Nullability** — the core API annotates optional values and out-parameters
   with `CPLUS_NULLABLE` throughout (documents, matches, out-buffers, paths).
 * **Classes + `drop()` RAII** — `CodyDocRef` (`cody_core.hp`) owns a document
@@ -319,9 +321,13 @@ apps/cody/wasm/
 * **Deterministic arena** — the piece/undo arena is a bump allocator released
   exactly once by `cody_doc_free`; the pinned pointer table stays C-compatible
   so the same code compiles for wasm32.
-* **Compiler notes (0.3.3-alpha)** — class methods are lowered for local class
+* **Compiler notes (0.4.0-alpha)** — class methods are lowered for local class
   values and `.hp` headers included by the translation unit's main file; they
   are not lowered through pointer members, so the document itself stays a
   plain struct with free functions, and containers (`vector<...>`) are not
   used inside the shared engine (they would need the arena policy, which is
-  not available in the wasm build).
+  not available in the wasm build). The 0.4.0 analyser also flags
+  `CPLUS-OWNER` "double free" when two functions in the same file free a local
+  of the same name, so the clipboard and atlas buffers use distinct names, and
+  the backspace trim goes through `ui_trim_last()` instead of a literal
+  `[len - 1]` index.
