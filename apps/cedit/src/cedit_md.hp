@@ -1,0 +1,1484 @@
+/* cedit Markdown engine: block parser, inline span parser, HTML export and
+ * outline extraction.  Pure data code shared by the SDL preview and the
+ * headless proof mode.
+ *
+ * Supported blocks: ATX headings (1-6), paragraphs, fenced code blocks with
+ * an info string, unordered/ordered lists (including task items), block
+ * quotes and GitHub-style alerts ([!NOTE] ...), GFM tables and horizontal
+ * rules.  Inline: **bold**, *italic*, `code`, ~~strike~~ and [links](url).
+ *
+ * Not implemented: setext headings, reference links, footnotes, HTML blocks,
+ * math and mermaid diagrams. */
+#ifndef CPLUS_APP_CEDIT_MD_HP
+#define CPLUS_APP_CEDIT_MD_HP
+
+#include "cedit_text.hp"
+
+#define MD_MAX_LIST_DEPTH 10
+
+enum {
+    MD_PARA = 0,
+    MD_HEAD,
+    MD_CODE,
+    MD_ITEM,
+    MD_QUOTE,
+    MD_HR,
+    MD_TABLE
+};
+
+enum {
+    MD_ALERT_NONE = 0,
+    MD_ALERT_NOTE,
+    MD_ALERT_TIP,
+    MD_ALERT_IMPORTANT,
+    MD_ALERT_WARNING,
+    MD_ALERT_CAUTION
+};
+
+enum {
+    MD_ST_BOLD = 1,
+    MD_ST_ITALIC = 2,
+    MD_ST_CODE = 4,
+    MD_ST_STRIKE = 8,
+    MD_ST_LINK = 16
+};
+
+enum {
+    MD_ALIGN_NONE = 0,
+    MD_ALIGN_LEFT,
+    MD_ALIGN_CENTER,
+    MD_ALIGN_RIGHT
+};
+
+typedef struct MdBlock {
+    int type;
+    int level;
+    int ordered;
+    int number;
+    int checked; /* -1 not a task, 0 open, 1 done */
+    int depth;
+    int alert;
+    size_t text_off;
+    size_t text_len;
+    size_t lang_off;
+    size_t lang_len;
+    size_t src_off;
+    size_t src_len;
+    int table_index;
+    int group_start;
+} MdBlock;
+
+typedef struct MdCell {
+    size_t off;
+    size_t len;
+    int align;
+} MdCell;
+
+typedef struct MdTable {
+    MdCell *cells;
+    int rows;
+    int cols;
+    int cap_rows;
+} MdTable;
+
+typedef struct MdSpan {
+    int style;
+    size_t off;
+    size_t len;
+    size_t href_off;
+    size_t href_len;
+} MdSpan;
+
+typedef struct MdSpanVec {
+    MdSpan *items;
+    int count;
+    int cap;
+} MdSpanVec;
+
+typedef struct MdDoc {
+    CeditBuf text;
+    CeditBuf links;
+    MdBlock *blocks;
+    size_t nblocks;
+    size_t cap_blocks;
+    MdTable *tables;
+    size_t ntables;
+    size_t cap_tables;
+} MdDoc;
+
+typedef struct MdOutlineEntry {
+    int level;
+    size_t src_off;
+    size_t text_off;
+    size_t text_len;
+} MdOutlineEntry;
+
+static void md_init(MdDoc *doc) {
+    cb_init(&doc->text);
+    cb_init(&doc->links);
+    doc->blocks = (MdBlock *)0;
+    doc->nblocks = 0;
+    doc->cap_blocks = 0;
+    doc->tables = (MdTable *)0;
+    doc->ntables = 0;
+    doc->cap_tables = 0;
+}
+
+static void md_drop(MdDoc *doc) {
+    size_t i;
+    cb_free(&doc->text);
+    cb_free(&doc->links);
+    if (doc->blocks != (MdBlock *)0)
+        free(doc->blocks);
+    for (i = 0; i < doc->ntables; i++) {
+        if (doc->tables[i].cells != (MdCell *)0)
+            free(doc->tables[i].cells);
+    }
+    if (doc->tables != (MdTable *)0)
+        free(doc->tables);
+    doc->blocks = (MdBlock *)0;
+    doc->nblocks = 0;
+    doc->cap_blocks = 0;
+    doc->tables = (MdTable *)0;
+    doc->ntables = 0;
+    doc->cap_tables = 0;
+}
+
+static void md_spans_init(MdSpanVec *v) {
+    v->items = (MdSpan *)0;
+    v->count = 0;
+    v->cap = 0;
+}
+
+static void md_spans_free(MdSpanVec *v) {
+    if (v->items != (MdSpan *)0)
+        free(v->items);
+    v->items = (MdSpan *)0;
+    v->count = 0;
+    v->cap = 0;
+}
+
+static int md_spans_push(MdSpanVec *v, int style, size_t off, size_t len,
+                         size_t href_off, size_t href_len) {
+    MdSpan *sp;
+    if (v->count == v->cap) {
+        int ncap = v->cap == 0 ? 16 : v->cap * 2;
+        MdSpan *next = (MdSpan *)realloc(v->items,
+                                         (size_t)ncap * sizeof(MdSpan));
+        if (next == (MdSpan *)0)
+            return 0;
+        v->items = next;
+        v->cap = ncap;
+    }
+    sp = &v->items[v->count];
+    sp->style = style;
+    sp->off = off;
+    sp->len = len;
+    sp->href_off = href_off;
+    sp->href_len = href_len;
+    v->count++;
+    return 1;
+}
+
+static size_t md_text_add(MdDoc *doc, const char *p, size_t n) {
+    size_t off = doc->text.len;
+    if (!cb_append_n(&doc->text, p, n))
+        return off;
+    return off;
+}
+
+static size_t md_links_add(MdDoc *doc, const char *p, size_t n) {
+    size_t off = doc->links.len;
+    if (!cb_append_n(&doc->links, p, n))
+        return off;
+    return off;
+}
+
+static MdBlock *md_add_block(MdDoc *doc) {
+    MdBlock *b;
+    if (doc->nblocks == doc->cap_blocks) {
+        size_t ncap = doc->cap_blocks == 0u ? 16u : doc->cap_blocks * 2u;
+        MdBlock *next = (MdBlock *)realloc(doc->blocks,
+                                           ncap * sizeof(MdBlock));
+        if (next == (MdBlock *)0)
+            return (MdBlock *)0;
+        doc->blocks = next;
+        doc->cap_blocks = ncap;
+    }
+    b = &doc->blocks[doc->nblocks];
+    memset(b, 0, sizeof(*b));
+    b->checked = -1;
+    b->table_index = -1;
+    doc->nblocks++;
+    return b;
+}
+
+/* ---- line classification helpers ---------------------------------------- */
+
+static size_t md_trim_left(const char *s, size_t ls, size_t le) {
+    while (ls < le && (s[ls] == ' ' || s[ls] == '\t'))
+        ls++;
+    return ls;
+}
+
+static size_t md_trim_right(const char *s, size_t ls, size_t le) {
+    while (le > ls && (s[le - 1u] == ' ' || s[le - 1u] == '\t' ||
+                       s[le - 1u] == '\r'))
+        le--;
+    return le;
+}
+
+static size_t md_line_end_of(const char *s, size_t len, size_t ls) {
+    size_t le = ls;
+    while (le < len && s[le] != '\n')
+        le++;
+    return le;
+}
+
+static int md_is_blank(const char *s, size_t ls, size_t le) {
+    ls = md_trim_left(s, ls, le);
+    le = md_trim_right(s, ls, le);
+    return ls == le;
+}
+
+/* Leading indentation in columns (tabs count as 4). */
+static int md_indent_of(const char *s, size_t ls, size_t le, size_t *first) {
+    int cols = 0;
+    size_t i = ls;
+    while (i < le) {
+        if (s[i] == ' ')
+            cols++;
+        else if (s[i] == '\t')
+            cols += 4;
+        else
+            break;
+        i++;
+    }
+    if (first != (size_t *)0)
+        *first = i;
+    return cols;
+}
+
+static int md_fence_of(const char *s, size_t ls, size_t le, char *ch,
+                       size_t *run, size_t *info_start) {
+    size_t i = ls;
+    int cols = md_indent_of(s, ls, le, &i);
+    char c;
+    size_t n = 0;
+    if (cols > 3 || i >= le)
+        return 0;
+    c = s[i];
+    if (c != '`' && c != '~')
+        return 0;
+    while (i + n < le && s[i + n] == c)
+        n++;
+    if (n < 3u)
+        return 0;
+    if (ch != (char *)0)
+        *ch = c;
+    if (run != (size_t *)0)
+        *run = n;
+    if (info_start != (size_t *)0)
+        *info_start = md_trim_left(s, i + n, le);
+    return 1;
+}
+
+static int md_heading_of(const char *s, size_t ls, size_t le, int *level,
+                         size_t *text_start, size_t *text_end) {
+    size_t i = ls;
+    size_t hashes = 0;
+    int cols = md_indent_of(s, ls, le, &i);
+    if (cols > 3)
+        return 0;
+    while (i + hashes < le && s[i + hashes] == '#')
+        hashes++;
+    if (hashes < 1u || hashes > 6u)
+        return 0;
+    if (i + hashes < le && s[i + hashes] != ' ' && s[i + hashes] != '\t')
+        return 0;
+    {
+        size_t ts = md_trim_left(s, i + hashes, le);
+        size_t te = md_trim_right(s, ts, le);
+        size_t end = te;
+        while (end > ts && s[end - 1u] == '#')
+            end--;
+        if (end < te && (end == ts || s[end - 1u] == ' ')) {
+            te = md_trim_right(s, ts, end);
+        }
+        *level = (int)hashes;
+        *text_start = ts;
+        *text_end = te;
+    }
+    return 1;
+}
+
+static int md_hr_of(const char *s, size_t ls, size_t le) {
+    size_t i = ls;
+    int cols = md_indent_of(s, ls, le, &i);
+    char marker;
+    int count = 0;
+    if (cols > 3 || i >= le)
+        return 0;
+    marker = s[i];
+    if (marker != '-' && marker != '*' && marker != '_')
+        return 0;
+    for (; i < le; i++) {
+        if (s[i] == marker)
+            count++;
+        else if (s[i] != ' ' && s[i] != '\t' && s[i] != '\r')
+            return 0;
+    }
+    return count >= 3;
+}
+
+static int md_quote_of(const char *s, size_t ls, size_t le, size_t *content) {
+    size_t i = ls;
+    int cols = md_indent_of(s, ls, le, &i);
+    if (cols > 3 || i >= le || s[i] != '>')
+        return 0;
+    i++;
+    if (i < le && s[i] == ' ')
+        i++;
+    *content = i;
+    return 1;
+}
+
+static int md_list_of(const char *s, size_t ls, size_t le, int *indent,
+                      int *ordered, int *number, size_t *content) {
+    size_t i = ls;
+    int cols = md_indent_of(s, ls, le, &i);
+    if (i >= le)
+        return 0;
+    if (s[i] == '-' || s[i] == '+' || s[i] == '*') {
+        if (i + 1u >= le || s[i + 1u] != ' ')
+            return 0;
+        *indent = cols;
+        *ordered = 0;
+        *number = 0;
+        *content = md_trim_left(s, i + 1u, le);
+        return 1;
+    }
+    if (s[i] >= '0' && s[i] <= '9') {
+        int value = 0;
+        size_t digits = 0;
+        while (i + digits < le && s[i + digits] >= '0' &&
+               s[i + digits] <= '9' && digits < 9u) {
+            value = value * 10 + (int)(s[i + digits] - '0');
+            digits++;
+        }
+        if (digits == 0u || i + digits >= le)
+            return 0;
+        if (s[i + digits] != '.' && s[i + digits] != ')')
+            return 0;
+        if (i + digits + 1u >= le || s[i + digits + 1u] != ' ')
+            return 0;
+        *indent = cols;
+        *ordered = 1;
+        *number = value;
+        *content = md_trim_left(s, i + digits + 1u, le);
+        return 1;
+    }
+    return 0;
+}
+
+static int md_alert_of(const char *s, size_t start, size_t end, int *kind,
+                       size_t *after) {
+    size_t i;
+    size_t klen = 0;
+    char word[16];
+    if (end - start < 5u)
+        return 0;
+    if (s[start] != '[' || s[start + 1u] != '!')
+        return 0;
+    i = start + 2u;
+    while (i < end && s[i] != ']') {
+        if (klen + 1u >= sizeof(word))
+            return 0;
+        word[klen++] = (char)tolower((unsigned char)s[i]);
+        i++;
+    }
+    if (i >= end || s[i] != ']' || klen == 0u)
+        return 0;
+    word[klen] = '\0';
+    if (strcmp(word, "note") == 0)
+        *kind = MD_ALERT_NOTE;
+    else if (strcmp(word, "tip") == 0)
+        *kind = MD_ALERT_TIP;
+    else if (strcmp(word, "important") == 0)
+        *kind = MD_ALERT_IMPORTANT;
+    else if (strcmp(word, "warning") == 0)
+        *kind = MD_ALERT_WARNING;
+    else if (strcmp(word, "caution") == 0)
+        *kind = MD_ALERT_CAUTION;
+    else
+        return 0;
+    *after = i + 1u;
+    return 1;
+}
+
+static const char *md_alert_name(int kind) {
+    switch (kind) {
+        case MD_ALERT_NOTE: return "Note";
+        case MD_ALERT_TIP: return "Tip";
+        case MD_ALERT_IMPORTANT: return "Important";
+        case MD_ALERT_WARNING: return "Warning";
+        case MD_ALERT_CAUTION: return "Caution";
+        default: return "";
+    }
+}
+
+static const char *md_alert_class(int kind) {
+    switch (kind) {
+        case MD_ALERT_NOTE: return "note";
+        case MD_ALERT_TIP: return "tip";
+        case MD_ALERT_IMPORTANT: return "important";
+        case MD_ALERT_WARNING: return "warning";
+        case MD_ALERT_CAUTION: return "caution";
+        default: return "note";
+    }
+}
+
+/* ---- table helpers ------------------------------------------------------- */
+
+/* True when the line is a GFM table separator row (| --- | :--: |). */
+static int md_table_sep_of(const char *s, size_t ls, size_t le) {
+    size_t i = ls;
+    size_t end = md_trim_right(s, ls, le);
+    int cells = 0;
+    int seen_pipe = 0;
+    if (i < end && s[i] == '|') {
+        i++;
+        seen_pipe = 1;
+    }
+    while (i < end) {
+        int dashes = 0;
+        int colons = 0;
+        int peek;
+        while (i < end && s[i] == ' ')
+            i++;
+        if (i < end && s[i] == ':') {
+            colons++;
+            i++;
+        }
+        while (i < end && s[i] == '-') {
+            dashes++;
+            i++;
+        }
+        if (i < end && s[i] == ':') {
+            colons++;
+            i++;
+        }
+        if (dashes == 0 || colons > 2)
+            return 0;
+        cells++;
+        while (i < end && s[i] == ' ')
+            i++;
+        if (i < end && s[i] == '|') {
+            i++;
+            seen_pipe = 1;
+        } else if (i < end) {
+            return 0;
+        }
+    }
+    if (!seen_pipe)
+        return 0;
+    return cells > 0 ? cells : 0;
+}
+
+static int md_alignment_of(const char *s, size_t start, size_t end) {
+    int left = 0;
+    int right = 0;
+    start = md_trim_left(s, start, end);
+    end = md_trim_right(s, start, end);
+    if (start < end && s[start] == ':') {
+        left = 1;
+        start++;
+    }
+    if (end > start && s[end - 1u] == ':') {
+        right = 1;
+        end--;
+    }
+    if (left && right)
+        return MD_ALIGN_CENTER;
+    if (left)
+        return MD_ALIGN_LEFT;
+    if (right)
+        return MD_ALIGN_RIGHT;
+    return MD_ALIGN_NONE;
+}
+
+static MdTable *md_add_table(MdDoc *doc, int cols) {
+    MdTable *t;
+    if (doc->ntables == doc->cap_tables) {
+        size_t ncap = doc->cap_tables == 0u ? 4u : doc->cap_tables * 2u;
+        MdTable *next = (MdTable *)realloc(doc->tables,
+                                           ncap * sizeof(MdTable));
+        if (next == (MdTable *)0)
+            return (MdTable *)0;
+        doc->tables = next;
+        doc->cap_tables = ncap;
+    }
+    t = &doc->tables[doc->ntables];
+    memset(t, 0, sizeof(*t));
+    t->cols = cols;
+    doc->ntables++;
+    return t;
+}
+
+static int md_table_add_row(MdDoc *doc, MdTable *t) {
+    MdCell *next;
+    int i;
+    if (t->rows == t->cap_rows) {
+        int ncap = t->cap_rows == 0 ? 4 : t->cap_rows * 2;
+        next = (MdCell *)realloc(t->cells,
+                                 (size_t)ncap * (size_t)t->cols * sizeof(MdCell));
+        if (next == (MdCell *)0)
+            return 0;
+        t->cells = next;
+        t->cap_rows = ncap;
+    }
+    for (i = 0; i < t->cols; i++) {
+        MdCell *c = &t->cells[(size_t)t->rows * (size_t)t->cols + (size_t)i];
+        c->off = doc->text.len;
+        c->len = 0;
+        c->align = MD_ALIGN_NONE;
+    }
+    t->rows++;
+    return 1;
+}
+
+/* Split a pipe row into cells and append their trimmed text to doc->text.
+ * Returns the number of cells found; extra cells past t->cols are ignored. */
+static int md_table_fill_row(MdDoc *doc, MdTable *t, const char *s, size_t ls,
+                             size_t le, int row, int align_source_row) {
+    size_t i = ls;
+    size_t end = md_trim_right(s, ls, le);
+    int col = 0;
+    if (i < end && s[i] == '|')
+        i++;
+    while (i <= end) {
+        size_t cs = i;
+        size_t ce;
+        while (i < end && s[i] != '|') {
+            if (s[i] == '\\' && i + 1u < end)
+                i++;
+            i++;
+        }
+        ce = md_trim_right(s, cs, i);
+        cs = md_trim_left(s, cs, ce);
+        if (col < t->cols) {
+            MdCell *c = &t->cells[(size_t)row * (size_t)t->cols + (size_t)col];
+            c->off = md_text_add(doc, s + cs, ce - cs);
+            c->len = ce - cs;
+            c->align = align_source_row >= 0
+                           ? md_alignment_of(s, cs, ce)
+                           : t->cells[col].align;
+        }
+        col++;
+        if (i >= end)
+            break;
+        i++;
+        if (i == end)
+            break;
+    }
+    return col;
+}
+
+/* ---- inline parser ------------------------------------------------------- */
+
+static int md_is_escaped(const char *t, size_t pos, size_t start) {
+    size_t back = 0;
+    while (pos > start && t[pos - 1u] == '\\') {
+        back++;
+        pos--;
+    }
+    return (back % 2u) == 1u;
+}
+
+static size_t md_inline_find(const char *t, size_t from, size_t end,
+                             const char *marker, size_t mlen) {
+    size_t i;
+    if (mlen == 0u || end < from || end - from < mlen)
+        return (size_t)-1;
+    for (i = from; i + mlen <= end; i++) {
+        if (memcmp(t + i, marker, mlen) == 0 && !md_is_escaped(t, i, from))
+            return i;
+    }
+    return (size_t)-1;
+}
+
+static void md_inline_scan(MdDoc *doc, const char *t, size_t start, size_t end,
+                           size_t text_off, int style, MdSpanVec *out,
+                           int depth);
+
+static void md_emit_plain(MdDoc *doc, const char *t, size_t text_off,
+                          size_t from, size_t to, int style, MdSpanVec *out) {
+    (void)doc;
+    if (to <= from)
+        return;
+    md_spans_push(out, style, text_off + from, to - from, 0u, 0u);
+}
+
+/* Parse the inline content t[start..end); text_off is the absolute offset of
+ * t[0] inside doc->text so spans can point straight at the shared buffer. */
+static void md_inline_scan(MdDoc *doc, const char *t, size_t start, size_t end,
+                           size_t text_off, int style, MdSpanVec *out,
+                           int depth) {
+    size_t pos = start;
+    size_t plain = start;
+    if (depth > 8)
+        return;
+    while (pos < end) {
+        char c = t[pos];
+        if (c == '\\' && pos + 1u < end) {
+            md_emit_plain(doc, t, text_off, plain, pos, style, out);
+            md_emit_plain(doc, t, text_off, pos + 1u, pos + 2u, style, out);
+            pos += 2u;
+            plain = pos;
+            continue;
+        }
+        if ((c == '*' && pos + 1u < end && t[pos + 1u] == '*') ||
+            (c == '_' && pos + 1u < end && t[pos + 1u] == '_')) {
+            const char *marker = c == '*' ? "**" : "__";
+            size_t close = md_inline_find(t, pos + 2u, end, marker, 2u);
+            if (close != (size_t)-1 && close > pos + 2u) {
+                md_emit_plain(doc, t, text_off, plain, pos, style, out);
+                md_inline_scan(doc, t, pos + 2u, close, text_off,
+                               style | MD_ST_BOLD, out, depth + 1);
+                pos = close + 2u;
+                plain = pos;
+                continue;
+            }
+        }
+        if ((c == '*' || c == '_') && end - pos >= 3u && t[pos + 1u] != c) {
+            char marker[2];
+            size_t close;
+            marker[0] = c;
+            marker[1] = '\0';
+            close = md_inline_find(t, pos + 1u, end, marker, 1u);
+            if (close != (size_t)-1 && close > pos + 1u) {
+                md_emit_plain(doc, t, text_off, plain, pos, style, out);
+                md_inline_scan(doc, t, pos + 1u, close, text_off,
+                               style | MD_ST_ITALIC, out, depth + 1);
+                pos = close + 1u;
+                plain = pos;
+                continue;
+            }
+        }
+        if (c == '~' && pos + 1u < end && t[pos + 1u] == '~') {
+            size_t close = md_inline_find(t, pos + 2u, end, "~~", 2u);
+            if (close != (size_t)-1 && close > pos + 2u) {
+                md_emit_plain(doc, t, text_off, plain, pos, style, out);
+                md_inline_scan(doc, t, pos + 2u, close, text_off,
+                               style | MD_ST_STRIKE, out, depth + 1);
+                pos = close + 2u;
+                plain = pos;
+                continue;
+            }
+        }
+        if (c == '`') {
+            size_t ticks = 0;
+            size_t close;
+            while (pos + ticks < end && t[pos + ticks] == '`')
+                ticks++;
+            {
+                size_t search = pos + ticks;
+                size_t found = (size_t)-1;
+                while (search + ticks <= end) {
+                    size_t m = md_inline_find(t, search, end, "`", 1u);
+                    size_t run = 0;
+                    if (m == (size_t)-1)
+                        break;
+                    while (m + run < end && t[m + run] == '`')
+                        run++;
+                    if (run == ticks) {
+                        found = m;
+                        break;
+                    }
+                    search = m + run;
+                }
+                close = found;
+            }
+            if (close != (size_t)-1) {
+                md_emit_plain(doc, t, text_off, plain, pos, style, out);
+                md_spans_push(out, style | MD_ST_CODE, text_off + pos + ticks,
+                              close - pos - ticks, 0u, 0u);
+                pos = close + ticks;
+                plain = pos;
+                continue;
+            }
+        }
+        if (c == '[') {
+            size_t close_b = md_inline_find(t, pos + 1u, end, "]", 1u);
+            if (close_b != (size_t)-1 && close_b + 1u < end &&
+                t[close_b + 1u] == '(') {
+                size_t close_p = md_inline_find(t, close_b + 2u, end, ")", 1u);
+                if (close_p != (size_t)-1) {
+                    size_t hs = md_trim_left(t, close_b + 2u, close_p);
+                    size_t he = md_trim_right(t, hs, close_p);
+                    size_t href_off = md_links_add(doc, t + hs, he - hs);
+                    int before = out->count;
+                    int k;
+                    md_emit_plain(doc, t, text_off, plain, pos, style, out);
+                    md_inline_scan(doc, t, pos + 1u, close_b, text_off,
+                                   style | MD_ST_LINK, out, depth + 1);
+                    for (k = before; k < out->count; k++) {
+                        out->items[k].href_off = href_off;
+                        out->items[k].href_len = he - hs;
+                    }
+                    pos = close_p + 1u;
+                    plain = pos;
+                    continue;
+                }
+            }
+        }
+        pos++;
+    }
+    md_emit_plain(doc, t, text_off, plain, end, style, out);
+}
+
+static void md_inline(MdDoc *doc, size_t text_off, size_t text_len,
+                      MdSpanVec *out) {
+    md_spans_init(out);
+    md_inline_scan(doc, doc->text.data + text_off, 0u, text_len, text_off, 0,
+                   out, 0);
+}
+
+/* ---- block parser -------------------------------------------------------- */
+
+static int md_looks_like_block_start(const char *s, size_t ls, size_t le) {
+    char ch = 0;
+    size_t run = 0;
+    size_t info = 0;
+    int level = 0;
+    size_t ts = 0;
+    size_t te = 0;
+    size_t content = 0;
+    int indent = 0;
+    int ordered = 0;
+    int number = 0;
+    if (md_indent_of(s, ls, le, (size_t *)0) > 3)
+        return 0;
+    if (md_fence_of(s, ls, le, &ch, &run, &info))
+        return 1;
+    if (md_heading_of(s, ls, le, &level, &ts, &te))
+        return 1;
+    if (md_hr_of(s, ls, le))
+        return 1;
+    if (md_quote_of(s, ls, le, &content))
+        return 1;
+    if (md_list_of(s, ls, le, &indent, &ordered, &number, &content))
+        return 1;
+    return 0;
+}
+
+static int md_parse(MdDoc *doc, const char *src, size_t len) {
+    size_t i = 0;
+    size_t k;
+    for (k = 0; k < doc->ntables; k++) {
+        if (doc->tables[k].cells != (MdCell *)0) {
+            free(doc->tables[k].cells);
+            doc->tables[k].cells = (MdCell *)0;
+        }
+    }
+    doc->text.len = 0;
+    doc->links.len = 0;
+    doc->nblocks = 0;
+    doc->ntables = 0;
+    while (i < len) {
+        size_t ls = i;
+        size_t le = md_line_end_of(src, len, ls);
+        size_t ts;
+        size_t te;
+        size_t next_i = le < len ? le + 1u : le;
+        char fence_ch = 0;
+        size_t fence_run = 0;
+        size_t info_start = 0;
+        if (md_is_blank(src, ls, le)) {
+            i = next_i;
+            continue;
+        }
+        if (md_fence_of(src, ls, le, &fence_ch, &fence_run, &info_start)) {
+            size_t info_end = md_trim_right(src, info_start, le);
+            size_t lang_off = md_text_add(doc, src + info_start,
+                                          info_end - info_start);
+            size_t lang_len = info_end - info_start;
+            size_t body_start = doc->text.len;
+            size_t block_src = ls;
+            int closed = 0;
+            size_t j = next_i;
+            while (j < len) {
+                size_t js = j;
+                size_t je = md_line_end_of(src, len, js);
+                size_t after = je < len ? je + 1u : je;
+                char c2 = 0;
+                size_t r2 = 0;
+                size_t inf2 = 0;
+                if (md_fence_of(src, js, je, &c2, &r2, &inf2) && c2 == fence_ch &&
+                    r2 >= fence_run) {
+                    closed = 1;
+                    j = after;
+                    break;
+                }
+                if (doc->text.len > body_start)
+                    md_text_add(doc, "\n", 1u);
+                md_text_add(doc, src + js, md_trim_right(src, js, je) - js);
+                j = after;
+            }
+            (void)closed;
+            {
+                MdBlock *b = md_add_block(doc);
+                if (b != (MdBlock *)0) {
+                    b->type = MD_CODE;
+                    b->text_off = body_start;
+                    b->text_len = doc->text.len - body_start;
+                    b->lang_off = lang_off;
+                    b->lang_len = lang_len;
+                    b->src_off = block_src;
+                    b->src_len = j - block_src;
+                }
+            }
+            i = j;
+            continue;
+        }
+        {
+            int level = 0;
+            size_t hstart = 0;
+            size_t hend = 0;
+            if (md_heading_of(src, ls, le, &level, &hstart, &hend)) {
+                MdBlock *b = md_add_block(doc);
+                if (b != (MdBlock *)0) {
+                    b->type = MD_HEAD;
+                    b->level = level;
+                    b->text_off = md_text_add(doc, src + hstart, hend - hstart);
+                    b->text_len = hend - hstart;
+                    b->src_off = ls;
+                    b->src_len = le - ls;
+                }
+                i = next_i;
+                continue;
+            }
+        }
+        if (md_hr_of(src, ls, le)) {
+            MdBlock *b = md_add_block(doc);
+            if (b != (MdBlock *)0) {
+                b->type = MD_HR;
+                b->src_off = ls;
+                b->src_len = le - ls;
+            }
+            i = next_i;
+            continue;
+        }
+        {
+            size_t content = 0;
+            if (md_quote_of(src, ls, le, &content)) {
+                int first = 1;
+                while (i < len) {
+                    size_t qs = i;
+                    size_t qe = md_line_end_of(src, len, qs);
+                    size_t qnext = qe < len ? qe + 1u : qe;
+                    size_t qc = 0;
+                    int alert_kind = MD_ALERT_NONE;
+                    if (!md_quote_of(src, qs, qe, &qc))
+                        break;
+                    {
+                        size_t cs = md_trim_left(src, qc, qe);
+                        size_t ce = md_trim_right(src, cs, qe);
+                        if (first) {
+                            size_t after = 0;
+                            if (md_alert_of(src, cs, ce, &alert_kind, &after)) {
+                                cs = md_trim_left(src, after, qe);
+                                ce = md_trim_right(src, cs, qe);
+                            }
+                        }
+                        {
+                            MdBlock *b = md_add_block(doc);
+                            if (b != (MdBlock *)0) {
+                                b->type = MD_QUOTE;
+                                b->alert = alert_kind;
+                                b->group_start = first;
+                                b->text_off = md_text_add(doc, src + cs,
+                                                          ce - cs);
+                                b->text_len = ce - cs;
+                                b->src_off = qs;
+                                b->src_len = qe - qs;
+                            }
+                        }
+                    }
+                    first = 0;
+                    i = qnext;
+                }
+                continue;
+            }
+        }
+        {
+            /* Table: header row with a pipe followed by a separator row. */
+            size_t le2;
+            size_t ls2;
+            if (le < len && memchr(src + ls, '|', le - ls) != (void *)0) {
+                ls2 = le + 1u;
+                le2 = md_line_end_of(src, len, ls2);
+                {
+                    int cols2 = md_table_sep_of(src, ls2, le2);
+                    if (cols2 > 0) {
+                        /* Count header cells and cap the table at that. */
+                        size_t i2 = md_trim_left(src, ls, le);
+                        size_t end2 = md_trim_right(src, i2, le);
+                        int hcols = 0;
+                        size_t p = i2;
+                        if (p < end2 && src[p] == '|')
+                            p++;
+                        while (p <= end2) {
+                            size_t q = p;
+                            while (q < end2 && src[q] != '|') {
+                                if (src[q] == '\\' && q + 1u < end2)
+                                    q++;
+                                q++;
+                            }
+                            hcols++;
+                            if (q >= end2)
+                                break;
+                            p = q + 1u;
+                            if (p == end2)
+                                break;
+                        }
+                        {
+                            int cols = hcols < cols2 ? hcols : cols2;
+                            MdTable *t;
+                            int row;
+                            if (cols < 1)
+                                cols = 1;
+                            t = md_add_table(doc, cols);
+                            if (t != (MdTable *)0) {
+                                int tindex = (int)(doc->ntables - 1u);
+                                size_t src_table = ls;
+                                size_t j;
+                                /* Header row (row 0). */
+                                md_table_add_row(doc, t);
+                                md_table_fill_row(doc, t, src, ls, le, 0, -1);
+                                /* Alignment cells come from the separator. */
+                                {
+                                    size_t si = md_trim_left(src, ls2, le2);
+                                    size_t se = md_trim_right(src, si, le2);
+                                    int colidx = 0;
+                                    size_t sp = si;
+                                    if (sp < se && src[sp] == '|')
+                                        sp++;
+                                    while (sp <= se && colidx < t->cols) {
+                                        size_t cq = sp;
+                                        while (cq < se && src[cq] != '|')
+                                            cq++;
+                                        t->cells[colidx].align =
+                                            md_alignment_of(src, sp, cq);
+                                        colidx++;
+                                        if (cq >= se)
+                                            break;
+                                        sp = cq + 1u;
+                                        if (sp == se)
+                                            break;
+                                    }
+                                }
+                                /* Body rows. */
+                                j = le2 < len ? le2 + 1u : le2;
+                                while (j < len) {
+                                    size_t bs = j;
+                                    size_t be = md_line_end_of(src, len, bs);
+                                    size_t bnext = be < len ? be + 1u : be;
+                                    size_t btrim = md_trim_left(src, bs, be);
+                                    if (btrim >= be ||
+                                        memchr(src + bs, '|', be - bs) ==
+                                            (void *)0)
+                                        break;
+                                    md_table_add_row(doc, t);
+                                    row = t->rows - 1;
+                                    md_table_fill_row(doc, t, src, bs, be, row,
+                                                      -1);
+                                    j = bnext;
+                                }
+                                {
+                                    MdBlock *b = md_add_block(doc);
+                                    if (b != (MdBlock *)0) {
+                                        b->type = MD_TABLE;
+                                        b->table_index = tindex;
+                                        b->src_off = src_table;
+                                        b->src_len = j - src_table;
+                                    }
+                                }
+                                i = j;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        {
+            int indent = 0;
+            int ordered = 0;
+            int number = 0;
+            size_t content = 0;
+            if (md_list_of(src, ls, le, &indent, &ordered, &number, &content)) {
+                size_t cs = content;
+                size_t ce = md_trim_right(src, cs, le);
+                int checked = -1;
+                if (ce >= cs + 3u && src[cs] == '[' && src[cs + 2u] == ']' &&
+                    (src[cs + 1u] == ' ' || src[cs + 1u] == 'x' ||
+                     src[cs + 1u] == 'X')) {
+                    checked = src[cs + 1u] == ' ' ? 0 : 1;
+                    cs += 3u;
+                    if (cs < ce && src[cs] == ' ')
+                        cs++;
+                    cs = md_trim_left(src, cs, ce);
+                }
+                {
+                    MdBlock *b = md_add_block(doc);
+                    if (b != (MdBlock *)0) {
+                        int depth = indent / 2;
+                        if (depth > 8)
+                            depth = 8;
+                        b->type = MD_ITEM;
+                        b->ordered = ordered;
+                        b->number = number;
+                        b->checked = checked;
+                        b->depth = depth;
+                        b->text_off = md_text_add(doc, src + cs, ce - cs);
+                        b->text_len = ce - cs;
+                        b->src_off = ls;
+                        b->src_len = le - ls;
+                    }
+                }
+                i = next_i;
+                continue;
+            }
+        }
+        /* Paragraph: join continuation lines with newlines until a blank
+         * line or a line that starts another block. */
+        {
+            size_t ps = md_trim_left(src, ls, le);
+            size_t pe = md_trim_right(src, ps, le);
+            size_t off = md_text_add(doc, src + ps, pe - ps);
+            size_t tlen = pe - ps;
+            size_t j = next_i;
+            while (j < len) {
+                size_t nl_s = j;
+                size_t nl_e = md_line_end_of(src, len, nl_s);
+                size_t nl_next = nl_e < len ? nl_e + 1u : nl_e;
+                if (md_is_blank(src, nl_s, nl_e))
+                    break;
+                if (md_looks_like_block_start(src, nl_s, nl_e))
+                    break;
+                if (nl_e < len && md_table_sep_of(src, nl_s, nl_e) > 0)
+                    break;
+                md_text_add(doc, "\n", 1u);
+                md_text_add(doc, src + nl_s,
+                            md_trim_right(src, nl_s, nl_e) - nl_s);
+                tlen += 1u + (md_trim_right(src, nl_s, nl_e) - nl_s);
+                j = nl_next;
+            }
+            {
+                MdBlock *b = md_add_block(doc);
+                if (b != (MdBlock *)0) {
+                    b->type = MD_PARA;
+                    b->text_off = off;
+                    b->text_len = tlen;
+                    b->src_off = ls;
+                    b->src_len = j - ls;
+                }
+            }
+            i = j;
+        }
+    }
+    return 0;
+}
+
+/* ---- HTML output --------------------------------------------------------- */
+
+static void md_html_escape(CeditBuf *out, const char *p, size_t n, int attr) {
+    size_t i;
+    for (i = 0; i < n; i++) {
+        char c = p[i];
+        if (c == '&')
+            cb_append_str(out, "&amp;");
+        else if (c == '<')
+            cb_append_str(out, "&lt;");
+        else if (c == '>')
+            cb_append_str(out, "&gt;");
+        else if (c == '"')
+            cb_append_str(out, "&quot;");
+        else if (attr && c == '\'')
+            cb_append_str(out, "&#39;");
+        else
+            cb_append_n(out, &c, 1u);
+    }
+}
+
+static const char *md_align_css(int align) {
+    switch (align) {
+        case MD_ALIGN_LEFT: return "text-align:left";
+        case MD_ALIGN_CENTER: return "text-align:center";
+        case MD_ALIGN_RIGHT: return "text-align:right";
+        default: return "";
+    }
+}
+
+static void md_html_inline(MdDoc *doc, size_t text_off, size_t text_len,
+                           CeditBuf *out) {
+    MdSpanVec v;
+    int cur = 0;
+    size_t cur_href_off = 0;
+    size_t cur_href_len = 0;
+    int i;
+    md_inline(doc, text_off, text_len, &v);
+    for (i = 0; i < v.count; i++) {
+        MdSpan *s = &v.items[i];
+        int want = s->style;
+        int has_link = (want & MD_ST_LINK) != 0;
+        int cur_link = (cur & MD_ST_LINK) != 0;
+        if (cur_link && has_link &&
+            (cur_href_off != s->href_off || cur_href_len != s->href_len)) {
+            cb_append_str(out, "</a>");
+            cur &= ~MD_ST_LINK;
+        }
+        if ((cur & MD_ST_LINK) && !has_link) {
+            cb_append_str(out, "</a>");
+            cur &= ~MD_ST_LINK;
+        }
+        if ((cur & MD_ST_CODE) && !(want & MD_ST_CODE))
+            cb_append_str(out, "</code>");
+        if ((cur & MD_ST_STRIKE) && !(want & MD_ST_STRIKE))
+            cb_append_str(out, "</del>");
+        if ((cur & MD_ST_ITALIC) && !(want & MD_ST_ITALIC))
+            cb_append_str(out, "</em>");
+        if ((cur & MD_ST_BOLD) && !(want & MD_ST_BOLD))
+            cb_append_str(out, "</strong>");
+        cur = 0;
+        if (want & MD_ST_BOLD) {
+            cb_append_str(out, "<strong>");
+            cur |= MD_ST_BOLD;
+        }
+        if (want & MD_ST_ITALIC) {
+            cb_append_str(out, "<em>");
+            cur |= MD_ST_ITALIC;
+        }
+        if (want & MD_ST_STRIKE) {
+            cb_append_str(out, "<del>");
+            cur |= MD_ST_STRIKE;
+        }
+        if (want & MD_ST_CODE) {
+            cb_append_str(out, "<code>");
+            cur |= MD_ST_CODE;
+        }
+        if (has_link) {
+            cb_append_str(out, "<a href=\"");
+            if (s->href_len > 0u)
+                md_html_escape(out, doc->links.data + s->href_off,
+                               s->href_len, 1);
+            cb_append_str(out, "\">");
+            cur |= MD_ST_LINK;
+            cur_href_off = s->href_off;
+            cur_href_len = s->href_len;
+        }
+        md_html_escape(out, doc->text.data + s->off, s->len, 0);
+    }
+    if (cur & MD_ST_LINK)
+        cb_append_str(out, "</a>");
+    if (cur & MD_ST_CODE)
+        cb_append_str(out, "</code>");
+    if (cur & MD_ST_STRIKE)
+        cb_append_str(out, "</del>");
+    if (cur & MD_ST_ITALIC)
+        cb_append_str(out, "</em>");
+    if (cur & MD_ST_BOLD)
+        cb_append_str(out, "</strong>");
+    md_spans_free(&v);
+}
+
+static const char *MD_HTML_CSS =
+    "*{box-sizing:border-box}\n"
+    "html{background:#10141c;color-scheme:light dark}\n"
+    "body{margin:0;font:16px/1.65 -apple-system,BlinkMacSystemFont,'Segoe UI',"
+    "Roboto,Helvetica,Arial,sans-serif;background:#10141c;color:#dbe4ee}\n"
+    "article{max-width:760px;margin:0 auto;padding:48px 28px 80px}\n"
+    "h1,h2,h3,h4,h5,h6{line-height:1.25;margin:1.6em 0 .6em;color:#f2f7fd;"
+    "font-weight:700}\n"
+    "h1{font-size:2em;border-bottom:1px solid #263043;padding-bottom:.3em}\n"
+    "h2{font-size:1.5em;border-bottom:1px solid #1e2736;padding-bottom:.25em}\n"
+    "h3{font-size:1.25em}h4{font-size:1.05em}\n"
+    "p{margin:.8em 0}a{color:#63b3ff;text-decoration:none}\n"
+    "a:hover{text-decoration:underline}\n"
+    "code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;"
+    "font-size:.9em;background:#1a2230;border:1px solid #263043;"
+    "border-radius:4px;padding:.12em .35em;color:#f0c987}\n"
+    "pre{background:#151c28;border:1px solid #263043;border-left:3px solid "
+    "#3f8cff;border-radius:8px;padding:14px 16px;overflow:auto}\n"
+    "pre code{background:none;border:0;padding:0;color:#d7e2f0}\n"
+    "blockquote{margin:1em 0;padding:.2em 1em;border-left:3px solid #3f8cff;"
+    "background:#141b26;color:#a9b6c8}\n"
+    ".alert{margin:1em 0;padding:.6em 1em;border-left:4px solid;"
+    "border-radius:6px;background:#141b26}\n"
+    ".alert-title{font-weight:700;margin:0 0 .2em;text-transform:uppercase;"
+    "font-size:.78em;letter-spacing:.08em}\n"
+    ".alert.note{border-color:#5aa9ff}.alert.note .alert-title{color:#5aa9ff}\n"
+    ".alert.tip{border-color:#4ec9a0}.alert.tip .alert-title{color:#4ec9a0}\n"
+    ".alert.important{border-color:#c792ea}.alert.important "
+    ".alert-title{color:#c792ea}\n"
+    ".alert.warning{border-color:#e6b450}.alert.warning "
+    ".alert-title{color:#e6b450}\n"
+    ".alert.caution{border-color:#f07178}.alert.caution "
+    ".alert-title{color:#f07178}\n"
+    "table{border-collapse:collapse;margin:1em 0;width:100%}\n"
+    "th,td{border:1px solid #2a3446;padding:7px 11px;text-align:left}\n"
+    "th{background:#182130;color:#eaf1f9}\n"
+    "tr:nth-child(even) td{background:#131a25}\n"
+    "li{margin:.25em 0}ul,ol{padding-left:1.6em}\n"
+    "li.task{list-style:none;margin-left:-1.3em}\n"
+    "li.task input{margin-right:.45em;vertical-align:middle}\n"
+    "hr{border:0;border-top:1px solid #2a3446;margin:2em 0}\n"
+    "del{color:#8796aa}\n"
+    "body.light{background:#fbfaf7;color:#23282f}\n"
+    "body.light h1,body.light h2,body.light h3,body.light h4{color:#151a20}\n"
+    "body.light h1,body.light h2{border-color:#e6e0d6}\n"
+    "body.light a{color:#0969da}\n"
+    "body.light code{background:#f1ede5;border-color:#e2dbcf;color:#a2571a}\n"
+    "body.light pre{background:#f5f1ea;border-color:#e2dbcf;"
+    "border-left-color:#0969da}\n"
+    "body.light pre code{color:#23282f}\n"
+    "body.light blockquote,body.light .alert{background:#f5f1ea;"
+    "color:#4c5561}\n"
+    "body.light th{background:#efeae1;color:#1c2229}\n"
+    "body.light th,body.light td{border-color:#ded7cb}\n"
+    "body.light tr:nth-child(even) td{background:#f6f2eb}\n";
+
+static void md_html_block_body(MdDoc *doc, MdBlock *b, CeditBuf *out) {
+    int i;
+    if (b->type == MD_HEAD) {
+        int level = b->level < 1 ? 1 : (b->level > 6 ? 6 : b->level);
+        char tag[8];
+        snprintf(tag, sizeof(tag), "<h%d>", level);
+        cb_append_str(out, tag);
+        md_html_inline(doc, b->text_off, b->text_len, out);
+        cb_append_str(out, "</h");
+        snprintf(tag, sizeof(tag), "%d>", level);
+        cb_append_str(out, tag);
+        cb_append_str(out, "\n");
+    } else if (b->type == MD_PARA) {
+        cb_append_str(out, "<p>");
+        md_html_inline(doc, b->text_off, b->text_len, out);
+        cb_append_str(out, "</p>\n");
+    } else if (b->type == MD_HR) {
+        cb_append_str(out, "<hr>\n");
+    } else if (b->type == MD_CODE) {
+        if (b->lang_len > 0u) {
+            cb_append_str(out, "<pre><code class=\"language-");
+            for (i = 0; i < (int)b->lang_len; i++) {
+                char c = doc->text.data[b->lang_off + (size_t)i];
+                if (isalnum((unsigned char)c) || c == '-' || c == '_' ||
+                    c == '+')
+                    cb_append_ch(out, c);
+            }
+            cb_append_str(out, "\">");
+        } else {
+            cb_append_str(out, "<pre><code>");
+        }
+        md_html_escape(out, doc->text.data + b->text_off, b->text_len, 0);
+        cb_append_str(out, "</code></pre>\n");
+    } else if (b->type == MD_ITEM) {
+        /* Lists are grouped by md_to_html; this emits the li body only. */
+        if (b->checked >= 0) {
+            cb_append_str(out, b->checked ? "<input type=\"checkbox\" "
+                                            "checked disabled> "
+                                          : "<input type=\"checkbox\" "
+                                            "disabled> ");
+        }
+        md_html_inline(doc, b->text_off, b->text_len, out);
+    } else if (b->type == MD_QUOTE) {
+        cb_append_str(out, "<p>");
+        md_html_inline(doc, b->text_off, b->text_len, out);
+        cb_append_str(out, "</p>\n");
+    } else if (b->type == MD_TABLE) {
+        MdTable *t = &doc->tables[b->table_index];
+        int r;
+        int c;
+        if (t->rows < 1 || t->cols < 1)
+            return;
+        cb_append_str(out, "<table>\n<thead>\n<tr>\n");
+        for (c = 0; c < t->cols; c++) {
+            MdCell *cell = &t->cells[(size_t)c];
+            cb_append_str(out, "<th");
+            if (cell->align != MD_ALIGN_NONE) {
+                cb_append_str(out, " style=\"");
+                cb_append_str(out, md_align_css(cell->align));
+                cb_append_str(out, "\"");
+            }
+            cb_append_str(out, ">");
+            md_html_inline(doc, cell->off, cell->len, out);
+            cb_append_str(out, "</th>\n");
+        }
+        cb_append_str(out, "</tr>\n</thead>\n<tbody>\n");
+        for (r = 1; r < t->rows; r++) {
+            cb_append_str(out, "<tr>\n");
+            for (c = 0; c < t->cols; c++) {
+                MdCell *cell =
+                    &t->cells[(size_t)r * (size_t)t->cols + (size_t)c];
+                cb_append_str(out, "<td");
+                if (cell->align != MD_ALIGN_NONE) {
+                    cb_append_str(out, " style=\"");
+                    cb_append_str(out, md_align_css(cell->align));
+                    cb_append_str(out, "\"");
+                }
+                cb_append_str(out, ">");
+                md_html_inline(doc, cell->off, cell->len, out);
+                cb_append_str(out, "</td>\n");
+            }
+            cb_append_str(out, "</tr>\n");
+        }
+        cb_append_str(out, "</tbody>\n</table>\n");
+    }
+}
+
+static void md_html_emit(MdDoc *doc, CeditBuf *out) {
+    size_t i = 0;
+    while (i < doc->nblocks) {
+        MdBlock *b = &doc->blocks[i];
+        if (b->type == MD_ITEM) {
+            int kind_stack[MD_MAX_LIST_DEPTH];
+            int cur_depth = 0;
+            int li_open = 0;
+            int start_kind = b->ordered ? 2 : 1;
+            int k;
+            for (k = 0; k < MD_MAX_LIST_DEPTH; k++)
+                kind_stack[k] = 0;
+            cb_append_str(out, start_kind == 2 ? "<ol>\n" : "<ul>\n");
+            kind_stack[0] = start_kind;
+            while (i < doc->nblocks && doc->blocks[i].type == MD_ITEM) {
+                MdBlock *it = &doc->blocks[i];
+                int want = it->depth;
+                int want_kind = it->ordered ? 2 : 1;
+                if (want > MD_MAX_LIST_DEPTH - 1)
+                    want = MD_MAX_LIST_DEPTH - 1;
+                if (want > cur_depth) {
+                    while (cur_depth < want) {
+                        cur_depth++;
+                        kind_stack[cur_depth] = want_kind;
+                        cb_append_str(out, want_kind == 2 ? "<ol>\n" : "<ul>\n");
+                        li_open = 0;
+                    }
+                } else if (want < cur_depth) {
+                    while (cur_depth > want) {
+                        if (li_open) {
+                            cb_append_str(out, "</li>\n");
+                            li_open = 0;
+                        }
+                        cb_append_str(out, kind_stack[cur_depth] == 2 ? "</ol>\n"
+                                                                      : "</ul>\n");
+                        cur_depth--;
+                        li_open = 1;
+                    }
+                } else if (kind_stack[cur_depth] != want_kind) {
+                    if (li_open) {
+                        cb_append_str(out, "</li>\n");
+                        li_open = 0;
+                    }
+                    cb_append_str(out, kind_stack[cur_depth] == 2 ? "</ol>\n"
+                                                                  : "</ul>\n");
+                    kind_stack[cur_depth] = want_kind;
+                    cb_append_str(out, want_kind == 2 ? "<ol>\n" : "<ul>\n");
+                } else if (li_open) {
+                    cb_append_str(out, "</li>\n");
+                    li_open = 0;
+                }
+                cb_append_str(out, it->checked >= 0 ? "<li class=\"task\">"
+                                                    : "<li>");
+                md_html_block_body(doc, it, out);
+                li_open = 1;
+                i++;
+            }
+            for (;;) {
+                if (li_open) {
+                    cb_append_str(out, "</li>\n");
+                    li_open = 0;
+                }
+                cb_append_str(out, kind_stack[cur_depth] == 2 ? "</ol>\n"
+                                                              : "</ul>\n");
+                if (cur_depth == 0)
+                    break;
+                cur_depth--;
+                li_open = 1;
+            }
+            continue;
+        }
+        if (b->type == MD_QUOTE) {
+            int alert = MD_ALERT_NONE;
+            size_t j = i + 1u;
+            if (b->alert != MD_ALERT_NONE)
+                alert = b->alert;
+            while (j < doc->nblocks && doc->blocks[j].type == MD_QUOTE &&
+                   doc->blocks[j].group_start == 0) {
+                if (doc->blocks[j].alert != MD_ALERT_NONE)
+                    alert = doc->blocks[j].alert;
+                j++;
+            }
+            if (alert != MD_ALERT_NONE) {
+                cb_append_str(out, "<div class=\"alert alert-");
+                cb_append_str(out, md_alert_class(alert));
+                cb_append_str(out, "\">\n<div class=\"alert-title\">");
+                cb_append_str(out, md_alert_name(alert));
+                cb_append_str(out, "</div>\n");
+            } else {
+                cb_append_str(out, "<blockquote>\n");
+            }
+            while (i < j) {
+                MdBlock *q = &doc->blocks[i];
+                if (q->alert == MD_ALERT_NONE || q->text_len > 0u)
+                    md_html_block_body(doc, q, out);
+                i++;
+            }
+            if (alert != MD_ALERT_NONE)
+                cb_append_str(out, "</div>\n");
+            else
+                cb_append_str(out, "</blockquote>\n");
+            continue;
+        }
+        md_html_block_body(doc, b, out);
+        i++;
+    }
+}
+
+static void md_write_html_document(MdDoc *doc, const char *title, int dark,
+                                   CeditBuf *out) {
+    cb_clear(out);
+    cb_append_str(out, "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n");
+    cb_append_str(out, "<meta charset=\"utf-8\">\n");
+    cb_append_str(out, "<meta name=\"viewport\" content=\"width=device-width,"
+                       "initial-scale=1\">\n<title>");
+    if (title != (const char *)0)
+        md_html_escape(out, title, strlen(title), 0);
+    else
+        cb_append_str(out, "Document");
+    cb_append_str(out, "</title>\n<style>\n");
+    cb_append_str(out, MD_HTML_CSS);
+    cb_append_str(out, "</style>\n</head>\n<body");
+    if (!dark)
+        cb_append_str(out, " class=\"light\"");
+    cb_append_str(out, ">\n<article class=\"markdown-body\">\n");
+    md_html_emit(doc, out);
+    cb_append_str(out, "</article>\n</body>\n</html>\n");
+}
+
+static int md_outline(MdDoc *doc, MdOutlineEntry *entries, int max) {
+    size_t i;
+    int count = 0;
+    for (i = 0; i < doc->nblocks && count < max; i++) {
+        MdBlock *b = &doc->blocks[i];
+        if (b->type != MD_HEAD)
+            continue;
+        entries[count].level = b->level;
+        entries[count].src_off = b->src_off;
+        entries[count].text_off = b->text_off;
+        entries[count].text_len = b->text_len;
+        count++;
+    }
+    return count;
+}
+
+#endif
