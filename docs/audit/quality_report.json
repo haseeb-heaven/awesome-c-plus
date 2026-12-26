@@ -502,11 +502,11 @@
       "output": "built /Users/haseeb-mir/.capy/worktrees/jam_01MARBQXKNJ0VH3AX9AZWSABZK/apps/sewing-pattern/bin/sewing-pattern"
     },
     {
-      "project": "apps/smoo",
-      "name": "smoo",
+      "project": "apps/cody",
+      "name": "cody",
       "status": "ok",
       "time": "3s",
-      "output": "built /Users/haseeb-mir/.capy/worktrees/jam_01MARBQXKNJ0VH3AX9AZWSABZK/apps/smoo/bin/smoo"
+      "output": "built /Users/haseeb-mir/.capy/worktrees/jam_01MARBQXKNJ0VH3AX9AZWSABZK/apps/cody/bin/cody"
     },
     {
       "project": "apps/stillroom-backend",
@@ -988,7 +988,7 @@
       "reason": "GUI window never appeared while screen locked"
     },
     {
-      "name": "smoo",
+      "name": "cody",
       "status": "FAILED",
       "time": "24s",
       "failed_tests": 1,
@@ -2396,9 +2396,9 @@
       "readme_has_screenshot": true
     },
     {
-      "name": "smoo",
+      "name": "cody",
       "group": "apps",
-      "path": "apps/smoo",
+      "path": "apps/cody",
       "source_files": 5,
       "source_loc": 4958,
       "build_sh": true,
@@ -2406,7 +2406,7 @@
       "run_sh": false,
       "tests_present": true,
       "test_files": [
-        "test_smoo.py"
+        "test_cody.py"
       ],
       "bench_py": true,
       "bench_results_md": true,
@@ -3794,17 +3794,17 @@
       ]
     },
     {
-      "project": "smoo",
+      "project": "cody",
       "runs": "3 runs, best kept",
       "statistic": "best of 3",
       "warmup": "not stated",
       "p95": false,
       "build_flags": "release (unstated sanitize)",
-      "baseline": "none (previous smoo referenced)",
+      "baseline": "none (previous cody referenced)",
       "dataset_equivalent": "n/a",
       "machine_spec": "yes (M2, macOS 27)",
       "rss": "RSS reported",
-      "reproducible": "python3 benchmarks/smoo/bench.py",
+      "reproducible": "python3 benchmarks/cody/bench.py",
       "issues": [
         "best-of not median; load average ~60 disclosed"
       ],
@@ -3973,7 +3973,7 @@
       ],
       "evidence": [
         "run: scripts/test-all.sh -> 'Total: 75 project(s), 61 ok, 14 failed, 1070s' (build-all was 75/75 ok, 468s)",
-        "failing: cblender, cbrowser, cdbstudio, cformat, cobs, cpostman, cstudio, macos-computer-use, macos-launcher, pacman, sewing-pattern, smoo, stillroom-backend, theos-reader",
+        "failing: cblender, cbrowser, cdbstudio, cformat, cobs, cpostman, cstudio, macos-computer-use, macos-launcher, pacman, sewing-pattern, cody, stillroom-backend, theos-reader",
         "ioreg -n Root -d1 -a shows <key>CGSSessionScreenIsLocked</key><true/> -> GUI window tests cannot see windows while the screen is locked",
         "cformat failure: test_idempotent_on_repo_sources includes apps/clsp/examples/broken.cp (intentionally invalid); output: 'cformat: <stdin>:13:29: unterminated string literal'",
         "stillroom-backend failure: assert 'no available photo matches the selected names' in 'No available photos. Keep the current picture.'",
@@ -4066,7 +4066,7 @@
         "tests/macos-computer-use/test_macos_computer_use.py",
         "tests/macos-launcher/test_macos_launcher.py",
         "tests/sewing-pattern/test_sewing_pattern.py",
-        "tests/smoo/test_smoo.py",
+        "tests/cody/test_cody.py",
         "tests/theos-reader/test_theos_reader.py"
       ],
       "evidence": [
@@ -4326,17 +4326,17 @@
         "benchmarks/cpip/bench.py",
         "benchmarks/cinkscape/bench.py",
         "benchmarks/cvi/bench.py",
-        "benchmarks/smoo/bench.py",
+        "benchmarks/cody/bench.py",
         "benchmarks/cgit/bench.py",
         "benchmarks/cplusdb/bench.py",
         "benchmarks/cpostman/bench.py"
       ],
       "evidence": [
-        "cblender: 'best (minimum) observation over repeated runs'; cpip: min in median_time(); cinkscape: minimum of 5 runs of 12 iterations; cvi: runs each case 3 times and keeps the fastest; smoo: best of three runs; cpostman: quietest of 3 attempts",
+        "cblender: 'best (minimum) observation over repeated runs'; cpip: min in median_time(); cinkscape: minimum of 5 runs of 12 iterations; cvi: runs each case 3 times and keeps the fastest; cody: best of three runs; cpostman: quietest of 3 attempts",
         "cgit: init/status/log/rev-parse medians of 3-5, but add/commit/diff/merge/clone are single timed runs; cplusdb results show median 87.28 ms vs min 6.49 ms for put (high variance), batch is a single run",
         "bench-all runs all benches on a shared laptop (load average observed 6-150); best-of-N systematically selects the least-contended sample and biases speedups upward"
       ],
-      "reproduction": "rg -n 'best|minimum|min\\(|single timed' benchmarks/cblender/results.md benchmarks/cpip/results.md benchmarks/cgit/results.md benchmarks/cinkscape/results.md benchmarks/cvi/results.md benchmarks/smoo/results.md",
+      "reproduction": "rg -n 'best|minimum|min\\(|single timed' benchmarks/cblender/results.md benchmarks/cpip/results.md benchmarks/cgit/results.md benchmarks/cinkscape/results.md benchmarks/cvi/results.md benchmarks/cody/results.md",
       "recommended_fix": "Adopt one shared statistics contract for the showcase: N>=5 timed runs after >=1 warm-up, report median plus min/max or p95, keep best-of only as an extra column; require N>=3 for cgit add/commit/diff/merge/clone and cplusdb.",
       "acceptance_criteria": "Each results.md states N, warm-up count and the reported statistic; no headline verdict is derived from a single run or min-only sample."
     },

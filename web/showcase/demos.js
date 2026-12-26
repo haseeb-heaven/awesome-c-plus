@@ -253,6 +253,18 @@ window.CPLUS_DEMOS = [
     "wasm": "cgimp"
   },
   {
+    "id": "cody",
+    "name": "cody",
+    "category": "Desktop apps",
+    "summary": "Cody, a code editor in Modern C+, running in the browser as WebAssembly: the same editor core as the native SDL3 build \u2014 a piece-table document, grouped undo/redo, literal and regex find & replace, syntax highlighting for six languages, line operations (comment, indent, duplicate, move, delete, trim), indent detection and bracket matching.",
+    "source": "apps/cody",
+    "sourceUrl": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/apps/cody/README.md",
+    "run": "cd apps/cody && ./build.sh && ./bin/cody",
+    "mode": "browser",
+    "screenshot": "shots/cody-browser.png",
+    "wasm": "cody"
+  },
+  {
     "id": "macos-launcher",
     "name": "macos-launcher",
     "category": "Desktop apps",
@@ -263,18 +275,6 @@ window.CPLUS_DEMOS = [
     "mode": "local",
     "screenshot": "shots/macos-launcher-query.png",
     "reason": "Global hotkey and AppKit window; macOS-only desktop app."
-  },
-  {
-    "id": "smoo",
-    "name": "smoo",
-    "category": "Desktop apps",
-    "summary": "Minimal native text editor with a piece-table buffer.",
-    "source": "apps/smoo",
-    "sourceUrl": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/apps/smoo/README.md",
-    "run": "cd apps/smoo && ./build.sh && ./bin/smoo",
-    "mode": "local",
-    "screenshot": "shots/smoo-editor.png",
-    "reason": "Native AppKit/SDL3 desktop window; no browser build."
   },
   {
     "id": "theos-reader",

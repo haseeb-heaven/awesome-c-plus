@@ -22,7 +22,7 @@
 | 4 | Ecosystem gaps, Modern C+ migration, new ports | Planned |
 | 5 | Clean release cut and public showcase verification | Planned |
 
-Landed ahead of this roadmap (verified in `develop` @ `d192974`): `cwasm` (#102, HAS-31), `cgimp` browser-playable WASM (#107), `cbrowser` production (#109), `smoo` production (#110), `theos-reader` production (#111).
+Landed ahead of this roadmap (verified in `develop` @ `d192974`): `cwasm` (#102, HAS-31), `cgimp` browser-playable WASM (#107), `cbrowser` production (#109), `cody` production (#110), `theos-reader` production (#111).
 
 ---
 

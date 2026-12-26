@@ -388,7 +388,7 @@ jobs:
   #   * Even with c+.exe, several projects are macOS-only by design
   #     (macos-computer-use) or ship a build.ps1 that reports the GUI as
   #     unsupported and documents a headless core (cbrowser, theos-reader,
-  #     smoo, sewing-pattern); cplus-anything's checker is POSIX-only.
+  #     cody, sewing-pattern); cplus-anything's checker is POSIX-only.
   #
   # To enable later:
   #   1. Get c+.exe onto the runner — either publish a Windows SDK asset from

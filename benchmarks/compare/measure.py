@@ -16,7 +16,7 @@ Timing method:
 
 Usage:
   python3 benchmarks/compare/measure.py              # measure everything
-  python3 benchmarks/compare/measure.py smoo doom    # only matching project keys
+  python3 benchmarks/compare/measure.py cody doom    # only matching project keys
 """
 import json
 import os
@@ -318,22 +318,22 @@ def make_row(project, workload, cplus_time_ms, baseline_name, baseline_time_ms,
 
 
 # ---- apps ---------------------------------------------------------
-def measure_smoo():
-    proj = "smoo"
-    binp = ROOT / "apps" / "smoo" / "bin" / "smoo"
-    sample = ROOT / "apps" / "smoo" / "samples" / "welcome.txt"
-    big = Path("/tmp/smoo_compare_150k.txt")
+def measure_cody():
+    proj = "cody"
+    binp = ROOT / "apps" / "cody" / "bin" / "cody"
+    sample = ROOT / "apps" / "cody" / "samples" / "welcome.txt"
+    big = Path("/tmp/cody_compare_150k.txt")
     text = sample.read_text()
     big.write_text((text * (150 * 1024 // max(1, len(text)) + 1))[:150 * 1024])
 
-    log("[smoo] C+ GUI startup / idle RSS ...")
+    log("[cody] C+ GUI startup / idle RSS ...")
     gui = gui_startup([str(binp), str(big)], settle=2.5, runs=5)
     st = measure_runs([str(binp), "--selftest"], runs=5)
     cplus_selftest_ms = st["cpu_ms"]
 
-    log("[smoo] Tkinter baseline ...")
-    tk_gui = ready_startup([SYS_PY, str(BASELINES / "smoo_tk.py"), str(big)], settle=2.5, runs=5)
-    tke = measure_runs([SYS_PY, str(BASELINES / "smoo_tk.py"), "--edit-bench", str(big)], runs=3)
+    log("[cody] Tkinter baseline ...")
+    tk_gui = ready_startup([SYS_PY, str(BASELINES / "cody_tk.py"), str(big)], settle=2.5, runs=5)
+    tke = measure_runs([SYS_PY, str(BASELINES / "cody_tk.py"), "--edit-bench", str(big)], runs=3)
 
     py_fp, py_parts = python_footprint()
     note = (
@@ -612,7 +612,7 @@ def measure_formula():
 
 
 MEASURERS = {
-    "smoo": measure_smoo,
+    "cody": measure_cody,
     "cbrowser": measure_cbrowser,
     "macos-launcher": measure_macos_launcher,
     "theos-reader": measure_theos_reader,

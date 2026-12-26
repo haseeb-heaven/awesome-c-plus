@@ -90,7 +90,7 @@ See [SAFETY_GUARANTEES.md](SAFETY_GUARANTEES.md) for what these flags do and do 
 | `mu` | apps | yes | source-portable | functional script (untested) | mu.wasm | — |
 | `rivet-actors` | apps | yes | source-portable | documented unsupported | — | — |
 | `sewing-pattern` | apps | yes | source; Homebrew paths hard-coded (+SDL3) | recipe only (exit 0, untested) | — | `libSDL3.0.dylib` |
-| `smoo` | apps | yes | source; Homebrew paths hard-coded (+SDL3) | documented unsupported | — | `libSDL3.0.dylib` |
+| `cody` | apps | yes | source; Homebrew paths hard-coded (+SDL3) | documented unsupported | — | `libSDL3.0.dylib` |
 | `stillroom-backend` | apps | yes | source-portable | documented unsupported | — | — |
 | `theos-reader` | apps | yes | source; Homebrew paths hard-coded (+SDL3, system dev libs) | recipe only (exit 0, untested) | — | `libSDL3.0.dylib` |
 | `tic-tac-toe` | apps | yes | source; Homebrew paths hard-coded (+SDL3, system dev libs) | functional script (untested) | tic-tac-toe.wasm | `libSDL3.0.dylib`, `libclang_rt.ubsan_osx_dynamic.dylib` |

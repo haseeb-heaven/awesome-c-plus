@@ -5,7 +5,7 @@
       "macos-computer-use": "macOS-only (Computer Use APIs)",
       "macos-launcher": "macOS-only (LaunchServices / AppKit)",
       "sewing-pattern": "AppKit GUI; headless core only",
-      "smoo": "AppKit GUI; headless core only",
+      "cody": "AppKit GUI; headless core only",
       "theos-reader": "AppKit GUI; headless core only"
     }
   },

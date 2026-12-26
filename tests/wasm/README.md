@@ -25,11 +25,20 @@ Checks the browser/WASM targets of the showcase:
   packages), dispatches real pointer events for a brush stroke, rect/lasso
   selection, fill, grayscale, undo/redo, crop and PNG export, and checks that
   each one changes pixels; the test is skipped when no Chrome is available.
+- `smoke.mjs` also drives the cody code-editor module (open a document, insert,
+  text round-trip, undo/redo, delete, `cp_render` rows + highlight styles, find
+  / count / regex, line comment, indent detection, bracket matching, second
+  document, close), and `cody_browser.mjs` opens `web/index.html?app=cody` in
+  headless Chrome: it types into the editor with real key events (buffer +
+  canvas change), uses the find bar (count, selection, next, regex), toggles a
+  line comment and undoes it with Cmd+Z, switches tabs and checks the indent
+  and bracket exports of the shared core.
 
 ```sh
 python3 -m unittest tests/wasm/test_wasm.py -v
 node tests/wasm/smoke.mjs            # the node half on its own
 node tests/wasm/cgimp_browser.mjs    # headless Chrome/CDP cgimp smoke
+node tests/wasm/cody_browser.mjs    # headless Chrome/CDP cody smoke (2nd arg: screenshot path)
 ```
 
 Rebuild the modules first if the C+ sources changed:

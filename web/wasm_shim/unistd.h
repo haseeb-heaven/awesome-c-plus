@@ -17,6 +17,7 @@ int access(const char *path, int mode);
 int unlink(const char *path);
 int rmdir(const char *path);
 int close(int fd);
+int fsync(int fd);
 ssize_t read(int fd, void *buf, size_t n);
 ssize_t write(int fd, const void *buf, size_t n);
 int isatty(int fd);

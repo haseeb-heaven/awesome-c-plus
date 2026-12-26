@@ -1,0 +1,12 @@
+{
+  "name": "cody",
+  "version": "3.0.0",
+  "editor": {
+    "theme": "midnight",
+    "font_pt": 15,
+    "word_wrap": true,
+    "line_numbers": true
+  },
+  "languages": ["c", "python", "javascript", "json", "markdown", "shell"],
+  "max_tabs": 16
+}

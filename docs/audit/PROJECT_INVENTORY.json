@@ -7364,8 +7364,8 @@
       }
     },
     {
-      "slug": "smoo",
-      "folder": "apps/smoo",
+      "slug": "cody",
+      "folder": "apps/cody",
       "kind": "app",
       "loc": 4958,
       "loc_by_ext": {
@@ -7375,46 +7375,46 @@
       },
       "primary_sources": [
         {
-          "path": "apps/smoo/src/smoo_core.cp",
+          "path": "apps/cody/src/cody_core.cp",
           "loc": 2160,
           "bytes": 80222
         },
         {
-          "path": "apps/smoo/src/smoo_core.h",
+          "path": "apps/cody/src/cody_core.h",
           "loc": 191,
           "bytes": 6542
         },
         {
-          "path": "apps/smoo/src/smoo_font.h",
+          "path": "apps/cody/src/cody_font.h",
           "loc": 36,
           "bytes": 1271
         },
         {
-          "path": "apps/smoo/src/smoo_font.m",
+          "path": "apps/cody/src/cody_font.m",
           "loc": 137,
           "bytes": 5239
         },
         {
-          "path": "apps/smoo/src/smoo_ui.cp",
+          "path": "apps/cody/src/cody_ui.cp",
           "loc": 2434,
           "bytes": 85848
         }
       ],
       "shared_includes": [],
       "build": {
-        "build_sh": "apps/smoo/build.sh",
+        "build_sh": "apps/cody/build.sh",
         "build_sh_executable": true,
-        "build_ps1": "apps/smoo/build.ps1",
+        "build_ps1": "apps/cody/build.ps1",
         "build_ps1_status": "functional",
         "linux": "unmentioned",
         "build_sh_mentions_darwin": true,
         "build_sh_links_macos_framework": true
       },
       "tests": {
-        "dir": "tests/smoo",
+        "dir": "tests/cody",
         "exists": true,
         "test_files": [
-          "tests/smoo/test_smoo.py"
+          "tests/cody/test_cody.py"
         ],
         "test_file_count": 1,
         "test_function_count": 13,
@@ -7422,33 +7422,33 @@
         "loc": 180
       },
       "benchmark": {
-        "bench_py": "benchmarks/smoo/bench.py",
-        "results_md": "benchmarks/smoo/results.md"
+        "bench_py": "benchmarks/cody/bench.py",
+        "results_md": "benchmarks/cody/results.md"
       },
       "screenshots": {
-        "dir": "docs/screenshots/smoo",
+        "dir": "docs/screenshots/cody",
         "count": 6,
         "files": [
-          "docs/screenshots/smoo/smoo-editor.png",
-          "docs/screenshots/smoo/smoo-find.png",
-          "docs/screenshots/smoo/smoo-large-file.png",
-          "docs/screenshots/smoo/smoo-palette.png",
-          "docs/screenshots/smoo/smoo-replace.png",
-          "docs/screenshots/smoo/smoo-unsaved-dialog.png"
+          "docs/screenshots/cody/cody-editor.png",
+          "docs/screenshots/cody/cody-find.png",
+          "docs/screenshots/cody/cody-large-file.png",
+          "docs/screenshots/cody/cody-palette.png",
+          "docs/screenshots/cody/cody-replace.png",
+          "docs/screenshots/cody/cody-unsaved-dialog.png"
         ],
         "readme_referenced": [
-          "docs/screenshots/smoo/smoo-editor.png",
-          "docs/screenshots/smoo/smoo-find.png",
-          "docs/screenshots/smoo/smoo-large-file.png",
-          "docs/screenshots/smoo/smoo-palette.png",
-          "docs/screenshots/smoo/smoo-replace.png",
-          "docs/screenshots/smoo/smoo-unsaved-dialog.png"
+          "docs/screenshots/cody/cody-editor.png",
+          "docs/screenshots/cody/cody-find.png",
+          "docs/screenshots/cody/cody-large-file.png",
+          "docs/screenshots/cody/cody-palette.png",
+          "docs/screenshots/cody/cody-replace.png",
+          "docs/screenshots/cody/cody-unsaved-dialog.png"
         ]
       },
       "dist": {
         "artifacts": [
           {
-            "file": "apps/smoo/dist/smoo-macos-arm64",
+            "file": "apps/cody/dist/cody-macos-arm64",
             "bytes": 208872,
             "executable": true
           }
@@ -7457,11 +7457,11 @@
       },
       "release_v1_0_0": {
         "tag": "v1.0.0",
-        "macos_arm64_asset": "smoo-macos-arm64",
+        "macos_arm64_asset": "cody-macos-arm64",
         "linux_x86_64_asset": null
       },
       "readme": {
-        "path": "apps/smoo/README.md",
+        "path": "apps/cody/README.md",
         "bytes": 9588,
         "claims": {
           "mentions_macos": true,

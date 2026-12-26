@@ -1,6 +1,6 @@
 [
   {
-    "project": "smoo",
+    "project": "cody",
     "workload": "Open a 150 KB text file; cold GUI start (launch -> window ready) and idle RSS after 2.5 s",
     "cplus_time_ms": 160.94733,
     "baseline_name": "Python 3.9 + Tkinter text editor",
