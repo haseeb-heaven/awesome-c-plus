@@ -11,12 +11,14 @@ cd "$PROJECT_DIR"
 
 CPLUS="${CPLUS:-}"
 if [ -z "$CPLUS" ]; then
-  if [ -x "$HOME/.capy/work/cplus-sdk/bin/c+" ]; then
+  if [ -x "$HOME/.capy/work/cplus-sdk-0.4.0/bin/c+" ]; then
+    CPLUS="$HOME/.capy/work/cplus-sdk-0.4.0/bin/c+"
+  elif [ -x "$HOME/.capy/work/cplus-sdk/bin/c+" ]; then
     CPLUS="$HOME/.capy/work/cplus-sdk/bin/c+"
   elif command -v c+ >/dev/null 2>&1; then
     CPLUS="c+"
   else
-    echo "error: C+ compiler not found. Install c+ 0.3.3-alpha or set CPLUS=/path/to/c+" >&2
+    echo "error: C+ compiler not found. Install c+ 0.4.0-alpha or set CPLUS=/path/to/c+" >&2
     exit 1
   fi
 fi
@@ -35,9 +37,9 @@ done
 
 mkdir -p bin
 if [ "$MODE" = "--release" ]; then
-  "$CPLUS" build src/cldb.main.cp --release --sanitize=none -o bin/cleveldb
+  "$CPLUS" src/cldb.main.cp --release --default --no-werror --sanitize=none -o bin/cleveldb
 else
-  "$CPLUS" build src/cldb.main.cp --debug -o bin/cleveldb
+  "$CPLUS" src/cldb.main.cp --debug --default --no-werror -o bin/cleveldb
 fi
 
 if [ "$MODE" = "--release" ]; then

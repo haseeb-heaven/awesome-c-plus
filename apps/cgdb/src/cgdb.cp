@@ -313,6 +313,7 @@ static int app_load_source(App *a, const char *path) {
         close(fd);
         return -1;
     }
+    int grow_failed = 0;
     for (;;) {
         ssize_t n;
         if (len >= cap) {
@@ -322,9 +323,8 @@ static int app_load_source(App *a, const char *path) {
             cap *= 2u;
             grown = (char *)stdlib_realloc(data, cap + 1u);
             if (grown == (char *)0) {
-                stdlib_release(data);
-                close(fd);
-                return -1;
+                grow_failed = 1;
+                break;
             }
             data = grown;
         }
@@ -339,6 +339,10 @@ static int app_load_source(App *a, const char *path) {
         len += (size_t)n;
     }
     close(fd);
+    if (grow_failed) {
+        stdlib_release(data);
+        return -1;
+    }
     data[len] = '\0';
     app_free_source(a);
     snprintf(a->src_path, sizeof(a->src_path), "%s", path);
@@ -909,12 +913,13 @@ static void cmd_run(App *a, const char *rest, CmdResult *r) {
         nargs = argv_split(rest, &args);
     sb_init(&req);
     backend_request(&a->be, &req, "run");
-    if (nargs > 0) {
+    if (nargs > 0 && args != (char **)0) {
         sb_puts(&req, ",\"args\":[");
         for (i = 0; i < nargs; i++) {
+            char *arg = args[i];
             if (i > 0)
                 sb_putc(&req, ',');
-            sb_json_str(&req, args[i]);
+            sb_json_str(&req, arg != (char *)0 ? arg : "");
         }
         sb_putc(&req, ']');
     }
@@ -1330,7 +1335,7 @@ static void cmd_status(App *a, CmdResult *r) {
 
 static int app_command(App *a, const char *line, CmdResult *r) {
     char name[64];
-    const char *rest;
+    const char *rest = "";
     res_init(r);
     split_command(line, name, sizeof(name), &rest);
     if (name[0] == '\0' || name[0] == '#')
@@ -1366,7 +1371,7 @@ static int app_command(App *a, const char *line, CmdResult *r) {
     } else if (strcmp(name, "info") == 0) {
         char sub[64];
         char sub_name[64];
-        const char *sub_rest;
+        const char *sub_rest = "";
         split_command(rest, sub_name, sizeof(sub_name), &sub_rest);
         snprintf(sub, sizeof(sub), "%s", sub_name);
         if (strcmp(sub, "locals") == 0) cmd_vars(a, "locals", 0, r);
@@ -2881,7 +2886,7 @@ static int selftest_unit(void) {
     st_check(jparse("\"unterminated", err, sizeof(err)) == (JVal *)0, "JSON rejects unterminated string");
     {
         char name[64];
-        const char *rest;
+        const char *rest = "";
         split_command("  Break   add", name, sizeof(name), &rest);
         st_check(strcmp(name, "break") == 0 && strcmp(rest, "add") == 0, "split_command lowercases name and keeps rest");
     }

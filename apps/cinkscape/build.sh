@@ -5,7 +5,7 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
-SDK="${CPLUS_SDK_DIR:-$HOME/.capy/work/cplus-sdk}"
+SDK="${CPLUS_SDK_DIR:-$( [ -d "$HOME/.capy/work/cplus-sdk-0.4.0" ] && echo "$HOME/.capy/work/cplus-sdk-0.4.0" || echo "$HOME/.capy/work/cplus-sdk" )}"
 if [ -x "$SDK/bin/c+" ]; then
   export PATH="$SDK/bin:$PATH"
 fi
@@ -32,7 +32,7 @@ fi
 mkdir -p "$HERE/bin"
 
 # shellcheck disable=SC2086
-"$CPLUS" build "$HERE/src/main.cp" --release --sanitize=none --no-werror \
+"$CPLUS" "$HERE/src/main.cp" --release --sanitize=none --no-werror \
   -I"$SDK" $SDL_CFLAGS -o "$HERE/bin/cinkscape" -- $SDL_LIBS -lz -lm
 
 case "$(uname -s)-$(uname -m)" in

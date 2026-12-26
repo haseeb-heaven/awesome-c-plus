@@ -541,7 +541,7 @@ static int obj_read_packed(const struct Repo *r, const struct Oid *oid, int *typ
             const char *name = names.items[i];
             char *idxpath;
             struct Buf idx;
-            uint64_t off;
+            uint64_t off = 0;
             if (!cg_endswith(name, ".idx"))
                 continue;
             idxpath = cg_fmt("%s/%s", packdir, name);
@@ -1212,6 +1212,8 @@ static int pack_unpack(struct Repo *r, const unsigned char *pack, size_t len, in
     }
     cg_free(offsets);
     cg_free(oids);
+    offsets = (uint64_t *)0;
+    oids = (struct Oid *)0;
     if (count_out != (int *)0)
         *count_out = (int)count;
     return 0;
@@ -1237,7 +1239,7 @@ static int pack_build(struct Repo *r, const struct Oid *ids, size_t count, struc
         struct Buf data;
         struct Buf comp;
         unsigned char hdr[16];
-        size_t hn = 0u;
+        size_t hpos = 0u;
         uint64_t size;
         buf_init(&data);
         buf_init(&comp);
@@ -1248,16 +1250,18 @@ static int pack_build(struct Repo *r, const struct Oid *ids, size_t count, struc
             return -1;
         }
         size = (uint64_t)data.len;
-        hdr[hn] = (unsigned char)(((type & 7) << 4) | (int)(size & 0x0fu));
-        hn++;
+        hdr[0] = (unsigned char)(((type & 7) << 4) | (int)(size & 0x0fu));
+        hpos = 1u;
         size >>= 4;
+        size_t hprev = 0u;
         while (size > 0u) {
-            hdr[hn - 1u] = (unsigned char)(hdr[hn - 1u] | 0x80u);
-            hdr[hn] = (unsigned char)(size & 0x7fu);
-            hn++;
+            hdr[hprev] = (unsigned char)(hdr[hprev] | 0x80u);
+            hdr[hpos] = (unsigned char)(size & 0x7fu);
+            hprev = hpos;
+            hpos++;
             size >>= 7;
         }
-        buf_add(&body, hdr, hn);
+        buf_add(&body, hdr, hpos);
         if (cg_zdeflate(data.data, data.len, &comp) != 0) {
             buf_free(&data);
             buf_free(&comp);
