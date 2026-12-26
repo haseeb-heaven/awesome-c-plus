@@ -51,6 +51,7 @@ struct BwNode {
     BwNode *c;
     BwNode *d;
     BwList list;
+    int var_idx;
 };
 
 enum { BR_BEGIN = 0, BR_END, BR_MAIN };
