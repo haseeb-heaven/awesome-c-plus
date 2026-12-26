@@ -1,0 +1,120 @@
+{
+  "date": "2026-12-26",
+  "runs": 3,
+  "crsync": "crsync 1.0.0",
+  "rsync": "openrsync: protocol version 29",
+  "results": [
+    {
+      "workload": "64 MiB, 64-byte in-place mutation",
+      "tool": "crsync",
+      "median_ms": 4501.7,
+      "sent_bytes": 65652,
+      "literal_bytes": 65536,
+      "matched_bytes": 67043328
+    },
+    {
+      "workload": "64 MiB, 64-byte in-place mutation",
+      "tool": "rsync",
+      "median_ms": 885.5,
+      "sent_bytes": 67117211,
+      "literal_bytes": 67108864,
+      "matched_bytes": 0
+    },
+    {
+      "workload": "64 MiB, 64 KiB inserted at front",
+      "tool": "crsync",
+      "median_ms": 8000.1,
+      "sent_bytes": 131175,
+      "literal_bytes": 131072,
+      "matched_bytes": 67043328
+    },
+    {
+      "workload": "64 MiB, 64 KiB inserted at front",
+      "tool": "rsync",
+      "median_ms": 1722.3,
+      "sent_bytes": 67182755,
+      "literal_bytes": 67174400,
+      "matched_bytes": 0
+    },
+    {
+      "workload": "64 MiB, unchanged (no-op rescan)",
+      "tool": "crsync",
+      "median_ms": 8.8,
+      "sent_bytes": 40,
+      "literal_bytes": 0,
+      "matched_bytes": 0
+    },
+    {
+      "workload": "64 MiB, unchanged (no-op rescan)",
+      "tool": "rsync",
+      "median_ms": 40.8,
+      "sent_bytes": 113,
+      "literal_bytes": 0,
+      "matched_bytes": 0
+    },
+    {
+      "workload": "64 MiB, first full sync",
+      "tool": "crsync",
+      "median_ms": 6462.5,
+      "sent_bytes": 67110229,
+      "literal_bytes": 67108864,
+      "matched_bytes": 0
+    },
+    {
+      "workload": "64 MiB, first full sync",
+      "tool": "rsync",
+      "median_ms": 2746.9,
+      "sent_bytes": 67117217,
+      "literal_bytes": 67108864,
+      "matched_bytes": 0
+    },
+    {
+      "workload": "300 small files (1149050 B), fresh sync",
+      "tool": "crsync",
+      "median_ms": 552.0,
+      "sent_bytes": null,
+      "literal_bytes": null,
+      "matched_bytes": null
+    },
+    {
+      "workload": "300 small files (1149050 B), no-op rescan",
+      "tool": "crsync",
+      "median_ms": 114.0,
+      "sent_bytes": null,
+      "literal_bytes": null,
+      "matched_bytes": null
+    },
+    {
+      "workload": "300 small files (1149050 B), 1 file changed",
+      "tool": "crsync",
+      "median_ms": 313.4,
+      "sent_bytes": null,
+      "literal_bytes": null,
+      "matched_bytes": null
+    },
+    {
+      "workload": "300 small files (1149050 B), fresh sync",
+      "tool": "rsync",
+      "median_ms": 625.4,
+      "sent_bytes": null,
+      "literal_bytes": null,
+      "matched_bytes": null
+    },
+    {
+      "workload": "300 small files (1149050 B), no-op rescan",
+      "tool": "rsync",
+      "median_ms": 160.2,
+      "sent_bytes": null,
+      "literal_bytes": null,
+      "matched_bytes": null
+    },
+    {
+      "workload": "300 small files (1149050 B), 1 file changed",
+      "tool": "rsync",
+      "median_ms": 51.7,
+      "sent_bytes": null,
+      "literal_bytes": null,
+      "matched_bytes": null
+    }
+  ]
+}
