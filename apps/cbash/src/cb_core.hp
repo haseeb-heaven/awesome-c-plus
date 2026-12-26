@@ -1,0 +1,810 @@
+/* cbash core: growable buffers, string vectors, shell state, variable store,
+ * pattern matching and small string helpers.
+ *
+ * Only C-style POD containers are allocated inside dynamic arrays; stack
+ * classes with drop() are used for transient per-call buffers. */
+#ifndef CPLUS_APP_CBASH_CORE_HP
+#define CPLUS_APP_CBASH_CORE_HP
+
+#include "cplus/cplus.h"
+#include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <fnmatch.h>
+#include <limits.h>
+#include <math.h>
+#include <pwd.h>
+#include <regex.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/ioctl.h>
+#include <sys/times.h>
+#include <sys/types.h>
+#include <sys/utsname.h>
+#include <sys/wait.h>
+#include <termios.h>
+#include <time.h>
+#include <unistd.h>
+
+#define CB_MAX_FRAMES 128
+#define CB_MAX_TRAPS 32
+#define CB_MAX_PS_FDS 64
+
+extern char **environ;
+
+typedef struct CbNode CbNode;
+
+static void *cb_xmalloc(size_t n) {
+    void *p = malloc(n == 0u ? 1u : n);
+    if (p == (void *)0)
+        abort();
+    return p;
+}
+
+static void *cb_xrealloc(void *p, size_t n) {
+    void *np = realloc(p, n == 0u ? 1u : n);
+    if (np == (void *)0)
+        abort();
+    return np;
+}
+
+static char *cb_xstrdup(const char *s) {
+    if (s == (const char *)0)
+        s = "";
+    size_t n = strlen(s);
+    char *p = (char *)cb_xmalloc(n + 1u);
+    memcpy(p, s, n + 1u);
+    return p;
+}
+
+static char *cb_xstrndup(const char *s, size_t n) {
+    char *p = (char *)cb_xmalloc(n + 1u);
+    if (n > 0u)
+        memcpy(p, s, n);
+    p[n] = 0;
+    return p;
+}
+
+static char *cb_xasprintf(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    va_list ap2;
+    va_copy(ap2, ap);
+    int n = vsnprintf((char *)0, 0, fmt, ap);
+    va_end(ap);
+    if (n < 0)
+        n = 0;
+    char *buf = (char *)cb_xmalloc((size_t)n + 1u);
+    vsnprintf(buf, (size_t)n + 1u, fmt, ap2);
+    va_end(ap2);
+    return buf;
+}
+
+/* ------------------------------------------------------------------ */
+/* Stack buffer                                                        */
+/* ------------------------------------------------------------------ */
+
+struct CbBuf {
+char *data;
+size_t len;
+size_t cap;
+};
+typedef struct CbBuf CbBuf;
+static inline void CbBuf_drop(CbBuf *self);
+static inline CbBuf CbBuf_ctor(void);
+static inline void CbBuf_reset(CbBuf *self);
+static inline void CbBuf_reserve(CbBuf *self, size_t extra);
+static inline void CbBuf_app(CbBuf *self, const char * p , size_t n);
+static inline void CbBuf_apps(CbBuf *self, const char * s);
+static inline void CbBuf_appc(CbBuf *self, char c);
+static inline void CbBuf_appn(CbBuf *self, char c , size_t n);
+static inline void CbBuf_appf(CbBuf *self, const char * fmt , ...);
+static inline void CbBuf_truncate(CbBuf *self, size_t n);
+static inline char * CbBuf_take(CbBuf *self);
+static inline const char * CbBuf_cstr(CbBuf *self);
+static inline CbBuf CbBuf_ctor(void) {
+CbBuf _cplus_self = {0};
+{
+        _cplus_self.data = (char *)0;
+        _cplus_self.len = 0;
+        _cplus_self.cap = 0;
+    }
+return _cplus_self;
+}
+static inline void CbBuf_drop(CbBuf *self)
+{
+        free(self->data);
+        self->data = (char *)0;
+        self->len = 0;
+        self->cap = 0;
+    }
+static inline void CbBuf_reset(CbBuf *self)
+{
+        self->len = 0;
+        if (self->data != (char *)0)
+            self->data[0] = 0;
+    }
+static inline void CbBuf_reserve(CbBuf *self, size_t extra)
+{
+        size_t need = self->len + extra + 1u;
+        if (need <= self->cap)
+            return;
+        size_t nc = self->cap == 0u ? 64u : self->cap * 2u;
+        while (nc < need)
+            nc *= 2u;
+        self->data = (char *)cb_xrealloc(self->data, nc);
+        self->cap = nc;
+        if (self->len == 0u)
+            self->data[0] = 0;
+    }
+static inline void CbBuf_app(CbBuf *self, const char * p , size_t n)
+{
+        if (n == 0u)
+            return;
+        CbBuf_reserve(self, n);
+        memcpy(self->data + self->len, p, n);
+        self->len += n;
+        self->data[self->len] = 0;
+    }
+static inline void CbBuf_apps(CbBuf *self, const char * s)
+{
+        if (s == (const char *)0)
+            return;
+        CbBuf_app(self, s, strlen(s));
+    }
+static inline void CbBuf_appc(CbBuf *self, char c)
+{
+        CbBuf_reserve(self, 1u);
+        self->data[self->len++] = c;
+        self->data[self->len] = 0;
+    }
+static inline void CbBuf_appn(CbBuf *self, char c , size_t n)
+{
+        CbBuf_reserve(self, n);
+        for (size_t i = 0; i < n; i++)
+            self->data[self->len + i] = c;
+        self->len += n;
+        self->data[self->len] = 0;
+    }
+static inline void CbBuf_appf(CbBuf *self, const char * fmt , ...)
+{
+        va_list ap;
+        va_start(ap, fmt);
+        va_list ap2;
+        va_copy(ap2, ap);
+        int n = vsnprintf((char *)0, 0, fmt, ap);
+        va_end(ap);
+        if (n <= 0) {
+            va_end(ap2);
+            return;
+        }
+        CbBuf_reserve(self, (size_t)n);
+        vsnprintf(self->data + self->len, (size_t)n + 1u, fmt, ap2);
+        self->len += (size_t)n;
+        va_end(ap2);
+    }
+static inline void CbBuf_truncate(CbBuf *self, size_t n)
+{
+        if (n < self->len) {
+            self->len = n;
+            if (self->data != (char *)0)
+                self->data[n] = 0;
+        }
+    }
+static inline char * CbBuf_take(CbBuf *self)
+{
+        if (self->data == (char *)0) {
+            char *e = (char *)cb_xmalloc(1u);
+            e[0] = 0;
+            return e;
+        }
+        char *d = self->data;
+        self->data = (char *)0;
+        self->len = 0;
+        self->cap = 0;
+        return d;
+    }
+static inline const char * CbBuf_cstr(CbBuf *self)
+{
+        if (self->data == (char *)0)
+            return "";
+        return self->data;
+    }
+
+
+/* ------------------------------------------------------------------ */
+/* Owning string vector (POD; call init/free explicitly)               */
+/* ------------------------------------------------------------------ */
+
+struct CbStrs {
+char **items;
+size_t n;
+size_t cap;
+};
+typedef struct CbStrs CbStrs;
+static inline void CbStrs_init(CbStrs *self);
+static inline void CbStrs_free_all(CbStrs *self);
+static inline void CbStrs_clear_keep(CbStrs *self);
+static inline void CbStrs_push_own(CbStrs *self, char * s);
+static inline void CbStrs_push(CbStrs *self, const char * s);
+static inline void CbStrs_set_own(CbStrs *self, size_t i , char * s);
+static inline void CbStrs_reserve_to(CbStrs *self, size_t want);
+static inline const char * CbStrs_get(CbStrs *self, size_t i);
+static inline void CbStrs_remove(CbStrs *self, size_t i);
+static inline void CbStrs_sort(CbStrs *self);
+static inline void CbStrs_init(CbStrs *self)
+{
+        self->items = (char **)0;
+        self->n = 0;
+        self->cap = 0;
+    }
+static inline void CbStrs_free_all(CbStrs *self)
+{
+        for (size_t i = 0; i < self->n; i++)
+            free(self->items[i]);
+        free(self->items);
+        self->items = (char **)0;
+        self->n = 0;
+        self->cap = 0;
+    }
+static inline void CbStrs_clear_keep(CbStrs *self)
+{
+        for (size_t i = 0; i < self->n; i++)
+            free(self->items[i]);
+        self->n = 0;
+    }
+static inline void CbStrs_push_own(CbStrs *self, char * s)
+{
+        if (self->n == self->cap) {
+            size_t nc = self->cap == 0u ? 4u : self->cap * 2u;
+            self->items = (char **)cb_xrealloc((void *)self->items,
+                                               nc * sizeof(char *));
+            self->cap = nc;
+        }
+        self->items[self->n++] = s;
+    }
+static inline void CbStrs_push(CbStrs *self, const char * s)
+{
+        CbStrs_push_own(self, cb_xstrdup(s));
+    }
+static inline void CbStrs_set_own(CbStrs *self, size_t i , char * s)
+{
+        if (i < self->n) {
+            free(self->items[i]);
+            self->items[i] = s;
+        } else {
+            while (self->n < i) {
+                CbStrs_reserve_to(self, self->n + 1u);
+                self->items[self->n] = cb_xstrdup("");
+                self->n++;
+            }
+            CbStrs_push_own(self, s);
+        }
+    }
+static inline void CbStrs_reserve_to(CbStrs *self, size_t want)
+{
+        if (want <= self->cap)
+            return;
+        size_t nc = self->cap == 0u ? 4u : self->cap * 2u;
+        while (nc < want)
+            nc *= 2u;
+        self->items = (char **)cb_xrealloc((void *)self->items,
+                                           nc * sizeof(char *));
+        self->cap = nc;
+    }
+static inline const char * CbStrs_get(CbStrs *self, size_t i)
+{
+        if (i >= self->n)
+            return "";
+        return self->items[i];
+    }
+static inline void CbStrs_remove(CbStrs *self, size_t i)
+{
+        if (i >= self->n)
+            return;
+        free(self->items[i]);
+        for (size_t k = i; k + 1u < self->n; k++)
+            self->items[k] = self->items[k + 1u];
+        self->n--;
+        self->items[self->n] = (char *)0;
+    }
+static inline void CbStrs_sort(CbStrs *self)
+{
+        if (self->n < 2u)
+            return;
+        /* insertion sort: deterministic and adequate for shell arg lists */
+        for (size_t i = 1u; i < self->n; i++) {
+            char *key = self->items[i];
+            size_t j = i;
+            while (j > 0u && strcmp(self->items[j - 1u], key) > 0) {
+                self->items[j] = self->items[j - 1u];
+                j--;
+            }
+            self->items[j] = key;
+        }
+    }
+
+
+/* ------------------------------------------------------------------ */
+/* Variables and shell state                                           */
+/* ------------------------------------------------------------------ */
+
+enum {
+    CB_V_EXPORT = 1,
+    CB_V_READONLY = 2
+};
+
+enum {
+    CB_VAR_SCALAR = 0,
+    CB_VAR_INDEXED = 1,
+    CB_VAR_ASSOC = 2
+};
+
+typedef struct CbVar {
+    char *name;
+    int flags;
+    int kind;
+    int is_set;
+    int local_frame;
+    char *value;      /* scalar value (for indexed arrays: element at [0]) */
+    CbStrs elems;     /* indexed array elements */
+    CbStrs keys;      /* associative array keys */
+    CbStrs vals;      /* associative array values */
+} CbVar;
+
+typedef struct CbFunc {
+    char *name;
+    CbNode *body;
+} CbFunc;
+
+typedef struct CbAlias {
+    char *name;
+    char *value;
+} CbAlias;
+
+typedef struct CbComp {
+    char *cmd;
+    CbStrs words;
+    int has_words;
+} CbComp;
+
+typedef struct CbJob {
+    pid_t pid;
+    int status;
+    int running;
+    char *cmd;
+} CbJob;
+
+typedef struct CbUndo {
+    char *name;
+    int created;
+    CbVar old;
+} CbUndo;
+
+typedef struct CbShell {
+    CbVar *vars;
+    size_t nvars;
+    size_t capvars;
+
+    CbFunc *funcs;
+    size_t nfuncs;
+    size_t capfuncs;
+
+    CbAlias *aliases;
+    size_t naliases;
+    size_t capaliases;
+
+    CbComp *comps;
+    size_t ncomps;
+    size_t capcomps;
+
+    CbStrs pos;          /* positional parameters */
+    char *arg0;
+    char *progname;
+
+    int last_status;
+    int subst_status;    /* status of the last command substitution expanded */
+    int flow;            /* 0 none, 1 break, 2 continue, 3 return, 4 exit */
+    int flow_count;
+    int return_value;
+    int exit_code;
+
+    int interactive;
+    int opt_e;
+    int opt_u;
+    int opt_x;
+    int opt_pipefail;
+    int opt_n;
+    int opt_verbose;
+    int opt_xtrace_fd;
+
+    int shopt_nullglob;
+    int shopt_dotglob;
+    int shopt_expand_aliases;
+    int shopt_nocasematch;
+    int shopt_globstar;
+
+    int lineno;
+    int in_cond;
+    int cmd_number;
+    int subshell;
+    int errexit_armed;
+
+    char *trap_exit;
+    char *trap_err;
+    char *trap_debug;
+    char *trap_sig[CB_MAX_TRAPS];
+    int trap_pending[CB_MAX_TRAPS];
+    volatile sig_atomic_t *sig_flags;
+
+    CbJob *jobs;
+    size_t njobs;
+    size_t capjobs;
+    pid_t last_bg;
+
+    CbUndo *undos;
+    size_t nundos;
+    size_t capundos;
+    size_t frame_marks[CB_MAX_FRAMES];
+    int nframes;
+
+    int ps_fds[CB_MAX_PS_FDS];
+    int nps_fds;
+
+    CbStrs hist;
+    char *histfile;
+    size_t histsize;
+    int hist_count;
+
+    CbStrs dirstack;
+
+    unsigned long rng;
+    time_t start_time;
+    int seconds_base;
+    int seconds_set;
+
+    int last_pipe_status;
+} CbShell;
+
+static void cb_strs_init(CbStrs *s) {
+    CbStrs_init(s);
+}
+
+static void cb_var_init(CbVar *v, const char *name) {
+    v->name = cb_xstrdup(name);
+    v->flags = 0;
+    v->kind = CB_VAR_SCALAR;
+    v->is_set = 0;
+    v->local_frame = -1;
+    v->value = (char *)0;
+    CbStrs_init(&v->elems);
+    CbStrs_init(&v->keys);
+    CbStrs_init(&v->vals);
+}
+
+static void cb_var_free(CbVar *v) {
+    free(v->name);
+    free(v->value);
+    CbStrs_free_all(&v->elems);
+    CbStrs_free_all(&v->keys);
+    CbStrs_free_all(&v->vals);
+    v->name = (char *)0;
+    v->value = (char *)0;
+}
+
+static void cb_var_copy(CbVar *dst, const CbVar *src) {
+    dst->name = cb_xstrdup(src->name);
+    dst->flags = src->flags;
+    dst->kind = src->kind;
+    dst->is_set = src->is_set;
+    dst->local_frame = src->local_frame;
+    dst->value = src->value != (char *)0 ? cb_xstrdup(src->value) : (char *)0;
+    CbStrs_init(&dst->elems);
+    for (size_t i = 0; i < src->elems.n; i++)
+        CbStrs_push(&dst->elems, src->elems.items[i]);
+    CbStrs_init(&dst->keys);
+    for (size_t i = 0; i < src->keys.n; i++)
+        CbStrs_push(&dst->keys, src->keys.items[i]);
+    CbStrs_init(&dst->vals);
+    for (size_t i = 0; i < src->vals.n; i++)
+        CbStrs_push(&dst->vals, src->vals.items[i]);
+}
+
+static CbShell *cb_shell_new(void) {
+    CbShell *sh = (CbShell *)cb_xmalloc(sizeof(CbShell));
+    memset(sh, 0, sizeof(CbShell));
+    sh->progname = cb_xstrdup("cbash");
+    sh->arg0 = cb_xstrdup("cbash");
+    CbStrs_init(&sh->pos);
+    sh->ps_fds[0] = -1;
+    CbStrs_init(&sh->hist);
+    CbStrs_init(&sh->dirstack);
+    sh->rng = (unsigned long)time((time_t *)0) ^ 0x9e3779b97f4a7c15UL;
+    if (sh->rng == 0u)
+        sh->rng = 12345u;
+    sh->start_time = time((time_t *)0);
+    sh->errexit_armed = 1;
+    return sh;
+}
+
+static CbVar *cb_find_var(CbShell *sh, const char *name) {
+    for (size_t i = 0; i < sh->nvars; i++) {
+        if (strcmp(sh->vars[i].name, name) == 0)
+            return &sh->vars[i];
+    }
+    return (CbVar *)0;
+}
+
+static CbVar *cb_get_var(CbShell *sh, const char *name) {
+    CbVar *v = cb_find_var(sh, name);
+    if (v != (CbVar *)0)
+        return v;
+    if (sh->nvars == sh->capvars) {
+        size_t nc = sh->capvars == 0u ? 16u : sh->capvars * 2u;
+        sh->vars = (CbVar *)cb_xrealloc((void *)sh->vars,
+                                        nc * sizeof(CbVar));
+        sh->capvars = nc;
+    }
+    CbVar *nv = &sh->vars[sh->nvars++];
+    cb_var_init(nv, name);
+    return nv;
+}
+
+static void cb_var_clear_value(CbVar *v) {
+    free(v->value);
+    v->value = (char *)0;
+    CbStrs_free_all(&v->elems);
+    CbStrs_init(&v->elems);
+    CbStrs_free_all(&v->keys);
+    CbStrs_init(&v->keys);
+    CbStrs_free_all(&v->vals);
+    CbStrs_init(&v->vals);
+    v->is_set = 0;
+}
+
+static void cb_remove_var_at(CbShell *sh, size_t idx) {
+    cb_var_free(&sh->vars[idx]);
+    for (size_t k = idx; k + 1u < sh->nvars; k++)
+        sh->vars[k] = sh->vars[k + 1u];
+    sh->nvars--;
+}
+
+static void cb_unset_var(CbShell *sh, const char *name) {
+    for (size_t i = 0; i < sh->nvars; i++) {
+        if (strcmp(sh->vars[i].name, name) == 0) {
+            cb_remove_var_at(sh, i);
+            return;
+        }
+    }
+}
+
+/* Does the variable name look like a scalar shell identifier? */
+static int cb_valid_ident(const char *s) {
+    if (s == (const char *)0 || s[0] == 0)
+        return 0;
+    if (!(isalpha((unsigned char)s[0]) || s[0] == '_'))
+        return 0;
+    for (size_t i = 1; s[i] != 0; i++) {
+        if (!(isalnum((unsigned char)s[i]) || s[i] == '_'))
+            return 0;
+    }
+    return 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* Pattern matching (glob: * ? [..] and backslash escapes)             */
+/* ------------------------------------------------------------------ */
+
+/* Returns 1 when c matches the bracket expression starting at pat[0]=='['.
+ * *next is set to the index just past the closing ']'. Returns -1 when the
+ * bracket expression is unterminated. */
+static int cb_class_match(const char *pat, size_t *next, char c) {
+    size_t i = 1u;
+    int negate = 0;
+    if (pat[i] == '!' || pat[i] == '^') {
+        negate = 1;
+        i++;
+    }
+    int matched = 0;
+    int first = 1;
+    while (pat[i] != 0) {
+        if (pat[i] == ']' && !first) {
+            *next = i + 1u;
+            if (negate)
+                return !matched;
+            return matched;
+        }
+        first = 0;
+        char lo;
+        if (pat[i] == '\\' && pat[i + 1u] != 0) {
+            i++;
+            lo = pat[i];
+        } else {
+            lo = pat[i];
+        }
+        if (pat[i + 1u] == '-' && pat[i + 2u] != 0 && pat[i + 2u] != ']') {
+            char hi;
+            i += 2u;
+            if (pat[i] == '\\' && pat[i + 1u] != 0) {
+                i++;
+                hi = pat[i];
+            } else {
+                hi = pat[i];
+            }
+            if ((unsigned char)c >= (unsigned char)lo &&
+                (unsigned char)c <= (unsigned char)hi)
+                matched = 1;
+            i++;
+        } else {
+            if (c == lo)
+                matched = 1;
+            i++;
+        }
+    }
+    return -1;
+}
+
+/* Full-string glob match. */
+static int cb_pat_match(const char *pat, const char *str) {
+    size_t i = 0; /* index in str */
+    size_t j = 0; /* index in pat */
+    size_t star = (size_t)-1;
+    size_t mark = 0;
+    while (str[i] != 0) {
+        if (pat[j] == '*') {
+            star = j;
+            mark = i;
+            j++;
+            continue;
+        }
+        int ok = 0;
+        size_t adv = 1;
+        if (pat[j] == 0) {
+            ok = 0;
+        } else if (pat[j] == '?') {
+            ok = 1;
+        } else if (pat[j] == '[') {
+            size_t nx = 0;
+            int m = cb_class_match(pat + j, &nx, str[i]);
+            if (m == 1) {
+                ok = 1;
+                adv = nx;
+            } else if (m == -1) {
+                ok = (str[i] == '[');
+                adv = 1;
+            }
+        } else if (pat[j] == '\\' && pat[j + 1u] != 0) {
+            ok = (pat[j + 1u] == str[i]);
+            adv = 2;
+        } else {
+            ok = (pat[j] == str[i]);
+        }
+        if (ok) {
+            i++;
+            j += adv;
+        } else if (star != (size_t)-1) {
+            mark++;
+            i = mark;
+            j = star + 1u;
+        } else {
+            return 0;
+        }
+    }
+    while (pat[j] == '*')
+        j++;
+    return pat[j] == 0 ? 1 : 0;
+}
+
+/* Length of the longest prefix of str matching pat (0..n), or -1. */
+static int cb_pat_prefix_len(const char *pat, const char *str) {
+    size_t n = strlen(str);
+    for (size_t len = n + 1u; len > 0u; len--) {
+        char *sub = cb_xstrndup(str, len - 1u);
+        int m = cb_pat_match(pat, sub);
+        free(sub);
+        if (m)
+            return (int)(len - 1u);
+    }
+    return 0;
+}
+
+/* Length of the shortest non-empty prefix of str matching pat, or 0. */
+static int cb_pat_prefix_len_short(const char *pat, const char *str) {
+    size_t n = strlen(str);
+    for (size_t len = 1u; len <= n; len++) {
+        char *sub = cb_xstrndup(str, len);
+        int m = cb_pat_match(pat, sub);
+        free(sub);
+        if (m)
+            return (int)len;
+    }
+    return 0;
+}
+
+/* Longest suffix match length (returns 0 if none). */
+static int cb_pat_suffix_len(const char *pat, const char *str) {
+    size_t n = strlen(str);
+    for (size_t len = n + 1u; len > 0u; len--) {
+        size_t off = len - 1u;
+        int m = cb_pat_match(pat, str + off);
+        if (m)
+            return (int)(n - off);
+    }
+    return 0;
+}
+
+static int cb_pat_suffix_len_short(const char *pat, const char *str) {
+    size_t n = strlen(str);
+    for (size_t len = 1u; len <= n; len++) {
+        int m = cb_pat_match(pat, str + (n - len));
+        if (m)
+            return (int)len;
+    }
+    return 0;
+}
+
+static int cb_str_startswith(const char *s, const char *pre) {
+    size_t n = strlen(pre);
+    return strncmp(s, pre, n) == 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Misc helpers                                                        */
+/* ------------------------------------------------------------------ */
+
+static int cb_is_name_start(char c) {
+    return isalpha((unsigned char)c) || c == '_';
+}
+
+static int cb_is_name_char(char c) {
+    return isalnum((unsigned char)c) || c == '_';
+}
+
+/* Single-quote a string for safe re-entry into the shell. */
+static void cb_shell_quote(CbBuf *out, const char *s) {
+    if (s[0] == 0) {
+        CbBuf_apps(out, "''");
+        return;
+    }
+    int simple = 1;
+    for (size_t i = 0; s[i] != 0; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (!(isalnum(c) || c == '_' || c == '-' || c == '.' || c == '/' ||
+              c == ':' || c == '+' || c == '=' || c == '%' || c == '@' ||
+              c == ','))
+            simple = 0;
+    }
+    if (simple) {
+        CbBuf_apps(out, s);
+        return;
+    }
+    CbBuf_appc(out, '\'');
+    for (size_t i = 0; s[i] != 0; i++) {
+        if (s[i] == '\'')
+            CbBuf_apps(out, "'\\''");
+        else
+            CbBuf_appc(out, s[i]);
+    }
+    CbBuf_appc(out, '\'');
+}
+
+static int cb_is_ifs_white(char c, const char *ifs) {
+    if (c == ' ' || c == '\t' || c == '\n')
+        return strchr(ifs, c) != (const char *)0 || ifs[0] == 0;
+    return 0;
+}
+
+static char *cb_getenv_copy(const char *name) {
+    const char *v = getenv(name);
+    if (v == (const char *)0)
+        return (char *)0;
+    return cb_xstrdup(v);
+}
+
+#endif
