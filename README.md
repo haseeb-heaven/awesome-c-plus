@@ -2,7 +2,8 @@
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 ![C+](https://img.shields.io/badge/C%2B-v0.3.3--alpha-6e40c9.svg)
-![Projects: 46](https://img.shields.io/badge/projects-46-brightgreen.svg)
+![Projects: 73](https://img.shields.io/badge/projects-73-brightgreen.svg)
+
 ![Release: v1.0.0](https://img.shields.io/badge/release-v1.0.0-blue.svg)
 ![Platform: macOS | Linux | Windows](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey.svg)
 
@@ -69,7 +70,7 @@ xattr -d com.apple.quarantine uq-macos-arm64 2>/dev/null || true
 
 The CLI tools and demos are self-contained and link only the system library
 (`/usr/lib/libSystem.B.dylib`). The windowed desktop apps (`cwriter`, `cedit`, `smoo`, `cbrowser`,
-`macos-launcher`, `theos-reader`, `sewing-pattern`, `tic-tac-toe`, `caudacity`) and games
+`macos-launcher`, `theos-reader`, `sewing-pattern`, `tic-tac-toe`, `caudacity`, `cblender`) and games
 (`last-drop`, `formula-cplus`, `snake`, `maze-3d`, `retro-maze-3d`, `pacman`,
 `doom-cplus`) use the system SDL3 shared library, so install it once with
 Homebrew before running them:
@@ -96,7 +97,7 @@ accept `--selftest` to run headless.
 - **Memory safety without a rewrite.** C+ adds deterministic RAII/`drop()`
   cleanup, nullability annotations and a static safety analyser on top of C, and
   still compiles through the host Clang/LLVM backend to native binaries.
-- **Built for real apps, not just demos.** These 58 projects exercise the
+- **Built for real apps, not just demos.** These 73 projects exercise the
   language across parsers, databases, servers, TUIs, native macOS apps, games
   and WebAssembly — with numbers to prove they hold up.
 - **Optional zero-heap stdlib.** When you want C++-style containers
@@ -105,7 +106,7 @@ accept `--selftest` to run headless.
 
 ## Projects
 
-58 projects — 51 under `apps/` and 7 under `games/` — all ✅ shipped, each with a
+73 projects — 66 under `apps/` and 7 under `games/` — all ✅ shipped, each with a
 release build, tests and screenshots (the four newest games ship tests through the
 WASM smoke suite in `tests/wasm/`).
 
@@ -123,6 +124,7 @@ WASM smoke suite in `tests/wasm/`).
 | apps | **[cduck](apps/cduck/README.md)** | Columnar analytical SQL engine over CSV and Parquet (subset): vectorized execution, joins, GROUP BY/HAVING, window functions, EXPLAIN, CLI + embeddable C library | Query time vs SQLite/DuckDB on the same CSV | ✅ shipped |
 | apps | **[cpg](apps/cpg/README.md)** | PostgreSQL-inspired client-server database: v3 wire protocol, MVCC snapshot isolation, B-tree indexes, WAL, md5/SCRAM auth, psql-like CLI | Insert throughput and query latency vs SQLite 3 | ✅ shipped |
 | apps | **[credis](apps/credis/README.md)** | Redis-compatible in-memory data server (RESP2/RESP3, strings, lists, hashes, sets, zsets, expiry, pub/sub, MULTI/EXEC, snapshot + AOF) | `redis-benchmark` throughput vs `redis-server` 8.12.2; differential conformance against real Redis | ✅ shipped |
+| apps | **[cdbstudio](apps/cdbstudio/README.md)** | Desktop database studio for SQLite and CSV files: browse tables, run SQL, edit rows, schema/DDL, export CSV/JSON, query history (SDL3 GUI + CLI) | Query/export latency and CSV import vs `sqlite3` CLI and Python | ✅ shipped |
 | apps | **[rivet-actors](apps/rivet-actors/README.md)** | Durable realtime actor runtime | Messages/sec and recovery time with durable actors | ✅ shipped |
 | apps | **[stillroom-backend](apps/stillroom-backend/README.md)** | Minimal HTTP server | Tiny binary size and flat RSS after a post-benchmark load | ✅ shipped |
 | apps | **[cprometheus](apps/cprometheus/README.md)** | Prometheus-compatible collector: scrapes endpoints, in-memory TSDB, PromQL subset, HTTP API, web UI | Exposition parse throughput and query latency vs a Python reference parser | ✅ shipped |
@@ -130,6 +132,11 @@ WASM smoke suite in `tests/wasm/`).
 | apps | **[ccurl](apps/ccurl/README.md)** | HTTP/1.1 client library and curl-like CLI (TLS via OpenSSL, gzip/deflate, cookies, chunked, multipart, keep-alive) | Request latency and keep-alive throughput, 16 MiB download, gzip decode and HTTPS vs system curl | ✅ shipped |
 | apps | **[cmemcached](apps/cmemcached/README.md)** | memcached-compatible in-memory cache server (text protocol, expiry, slab-class LRU eviction) | Pipelined SET/GET throughput and latency vs a Python socket baseline | ✅ shipped |
 | apps | **[chaproxy](apps/chaproxy/README.md)** | HTTP + TCP load balancer: weighted round-robin / least-connections, active health checks, retries, timeouts, path routing, stats endpoint | Reverse-proxy throughput vs direct upstream, failover cost, TCP relay throughput | ✅ shipped |
+| apps | **[cvi](apps/cvi/README.md)** | Vim-inspired modal terminal editor (modes, motions, operators, text objects, registers, marks, undo, search/substitute, ex commands, buffers, splits, syntax highlighting) | Frame render rate and open/edit latency vs Vim | ✅ shipped |
+| apps | **[ctmux](apps/ctmux/README.md)** | Terminal multiplexer in Modern C+: sessions, windows, split panes, PTY per pane, scrollback + copy mode, detach/attach | VT emulator throughput, frame render rate, CLI round trip vs tmux | ✅ shipped |
+| apps | **[chtop](apps/chtop/README.md)** | Interactive process monitor in Modern C+: live table, sort, tree, filter, threads, signal menu; libproc + /proc backends | Process scan latency and snapshot latency vs `ps`/`top` | ✅ shipped |
+| apps | **[cnginx](apps/cnginx/README.md)** | HTTP/1.1 server and reverse proxy (static, gzip, ranges, TLS, upstream pools) | Requests/sec vs Python `http.server` (nginx not installed on the bench host) | ✅ shipped |
+| apps | **[ckafka](apps/ckafka/README.md)** | Single-binary event-streaming system (Kafka subset): partitioned topics, append-only log segments with offset indexes, consumer groups with offset commits, retention, framed binary TCP protocol, CLI producer/consumer/admin | Produce and consume throughput, single-record latency | ✅ shipped |
 | apps | **[catatui](apps/catatui/README.md)** | Terminal UI toolkit with a double-buffered cell grid | Full-screen frame render rate (200×60 cell grid) | ✅ shipped |
 | apps | **[cpip](apps/cpip/README.md)** | Fast pip-like installer using a local wheel cache | Cached-package install time vs `pip` | ✅ shipped |
 | apps | **[uq](apps/uq/README.md)** | Zero-dependency YAML / JSON / XML / TOML converter | Conversion throughput and startup time | ✅ shipped |
@@ -140,9 +147,12 @@ WASM smoke suite in `tests/wasm/`).
 | apps | **[clsp](apps/clsp/README.md)** | Language Server Protocol framework in Modern C+: JSON-RPC 2.0 stdio transport, dispatcher, LSP server with JSON and C+ sample analyzers | LSP request round-trip throughput; JSON and C+ diagnostics throughput | ✅ shipped |
 | apps | **[cmc](apps/cmc/README.md)** | Midnight Commander-style dual-pane terminal file manager: viewer, editor, archive browsing, copy / move / mkdir / delete | Full-screen diff render rate; listing, copy and startup vs `ls`/`cp` | ✅ shipped |
 | apps | **[cawk](apps/cawk/README.md)** | AWK interpreter in Modern C+ (port of Blood bawk) | Digest-checked throughput vs Blood bawk 0.1.3 | ✅ shipped |
+| apps | **[csh](apps/csh/README.md)** | POSIX-compatible shell in Modern C+ — lexer/parser/AST, word expansion, globbing, pipelines, redirections and heredocs, functions, job control, interactive line editing | Shell-language throughput + startup vs `/bin/sh` (bash) | ✅ shipped |
 | apps | **[ctools](apps/ctools/README.md)** | PATH shim/alias switcher for the Blood CLI suite in Modern C+ (port of blood-tools) | Digest-checked shim install vs Blood blood-tools 0.2.1 | ✅ shipped |
 | apps | **[cbash](apps/cbash/README.md)** | Bash-inspired shell in Modern C+ (parser, expansion, pipelines, traps, interactive line editor) | Output-checked script throughput vs `/bin/bash` | ✅ shipped |
 | apps | **[ctreesitter](apps/ctreesitter/README.md)** | Incremental syntax parsing framework: grammar DSL → parser, CST with byte ranges, query API for highlights/symbols; JSON and C subset grammars | Parse throughput, incremental edit latency vs full reparse and CPython `json` | ✅ shipped |
+| apps | **[crsync](apps/crsync/README.md)** | rsync-style incremental file synchronizer: rolling weak checksum + SHA-256 block signatures, sender/receiver protocol over local or ssh (push + pull), perms/times, `--dry-run`, `--delete`, excludes | Delta bytes vs openrsync on a 64 MiB file | ✅ shipped |
+| apps | **[ccoreutils](apps/ccoreutils/README.md)** | 30 core Unix file, text and process utilities in one Modern C+ multicall binary | Digest-checked median throughput vs macOS system utilities | ✅ shipped |
 | apps | **[mu](apps/mu/README.md)** | Thin LLM HTTP/SSE streaming CLI chat client | Time-to-first-token and RSS while streaming | ✅ shipped |
 | apps | **[macos-computer-use](apps/macos-computer-use/README.md)** | macOS Accessibility / CoreGraphics automation CLI | Per-action latency for AX queries, clicks and screenshots | ✅ shipped |
 | apps | **[cplus-anything](apps/cplus-anything/README.md)** | LLM porting skill: scripts + `SKILL.md` for translating code to idiomatic C+ | Port time and validation pass-rate on sample programs | ✅ shipped |
@@ -150,6 +160,7 @@ WASM smoke suite in `tests/wasm/`).
 | apps | **[fleam-ide](apps/fleam-ide/README.md)** | Full SDL3 desktop IDE for C+ / Blood in Modern C+ (port of anartz/Blood-Ide): tabs, explorer, find/replace, completion, hover, go-to-definition, LSP, diagnostics, lldb-dap debugger, run/test, themes, i18n | Cold start, edit/find/index latency, GUI RSS | ✅ shipped |
 | apps | **[cemacs](apps/cemacs/README.md)** | Emacs-style extensible terminal editor: buffers, windows, keymaps, major/minor modes, incremental search, dired, C+ mini-language init scripting | Startup, open + edit + save, search and render (vs a Python reference) | ✅ shipped |
 | apps | **[cbrowser](apps/cbrowser/README.md)** | Native AppKit + WebKit browser (CBrowser): tabs, bookmarks bar, find-in-page, per-site zoom | Tiny idle RAM and CPU footprint | ✅ shipped |
+| apps | **[cinkscape](apps/cinkscape/README.md)** | Vector editor and SVG rasteriser: SVG parse/render (paths, fills, strokes, transforms, text), node editing, Bezier pen, shapes, selection/move/scale, snapping, layers, undo/redo, SVG + PNG export, SDL3 GUI + CLI | Rasterise + PNG encode time vs librsvg `rsvg-convert` | ✅ shipped |
 | apps | **[macos-launcher](apps/macos-launcher/README.md)** | Fuzzy hotkey app launcher | Fuzzy match latency and time-to-launch | ✅ shipped |
 | apps | **[theos-reader](apps/theos-reader/README.md)** | Fast memory-mapped reading app for Theos Study Bible | Sustained 120 fps scroll, mmap startup time | ✅ shipped |
 | apps | **[sewing-pattern](apps/sewing-pattern/README.md)** | Cloth simulation and pattern layout tool | Simulation step rate and frame time | ✅ shipped |
@@ -162,6 +173,9 @@ WASM smoke suite in `tests/wasm/`).
 | apps | **[cstudio](apps/cstudio/README.md)** | Native SDL3 development studio (IDE): explorer, tabbed highlighted editor, outline, find/replace, pty terminal, build/test runner, compiler diagnostics, LLDB debugger, LSP client/server, themes | Startup, outline, highlight and LSP round-trip latency; search vs ripgrep | ✅ shipped |
 | apps | **[caudacity](apps/caudacity/README.md)** | Waveform audio editor + CLI converter (WAV/AIFF/MP3, DSP effects, SDL3 UI) | DSP throughput and codec speed vs Python/ffmpeg | ✅ shipped |
 | apps | **[cgimp](apps/cgimp/README.md)** | Layered raster image editor: selection, brushes, transforms, filters, undo/redo, PNG/JPEG/BMP IO — SDL3 GUI + headless CLI | Filter/transform latency vs ImageMagick on 960×600 and 1920×1080 | ✅ shipped |
+| apps | **[cblender](apps/cblender/README.md)** | 3D modelling and rendering studio: mesh primitives, extrude / bevel / chamfer editing, transforms, materials, lights, camera, OBJ import/export, undo/redo, software viewport (shaded / wireframe) and BVH ray tracer to PNG | Raster viewport frame rate, ray-trace time, mesh edit latency | ✅ shipped |
+| apps | **[cpostman](apps/cpostman/README.md)** | API development studio: SDL3 HTTP client with collections, environments, auth helpers, history and curl export | End-to-end request latency vs `curl`; request-layer throughput | ✅ shipped |
+| apps | **[cwireshark](apps/cwireshark/README.md)** | Network packet analyzer: pcap/pcapng, live BPF/AF_PACKET capture, Ethernet/IP/TCP/UDP/ICMP/ARP/DNS/HTTP/TLS dissection, Wireshark-style display filters, three-pane TUI, TCP stream follow, statistics | Dissection + filter throughput (vs tcpdump raw read) | ✅ shipped |
 | games | **[doom-cplus](games/doom-cplus/README.md)** | Real DOOM Episode 1 shareware in Modern C+ (ported from R44VC0RP/bloom), SDL3 desktop + browser WASM (Play at `web/index.html?app=doom`) | Engine tics per second, binary size, RSS | ✅ shipped |
 | games | **[last-drop](games/last-drop/README.md)** | Port of rohit's Last Drop: slingshot, heartbeat ring, blood flood, 3 bosses | Frame rate / frame time at target resolution | ✅ shipped |
 | apps | **[tic-tac-toe](apps/tic-tac-toe/README.md)** | SDL3 + WASM tic-tac-toe: drawn board, animated X/O strokes, mouse + keyboard, Easy / Medium / Impossible (perfect minimax) AI and scoreboard | Render frame rate and perfect-play AI correctness | ✅ shipped |
@@ -240,6 +254,9 @@ One horizontal reel per group — each cell links to the project README. The row
 <td align="center" valign="top"><a href="apps/cformat/README.md"><img src="docs/screenshots/cformat/session.png" width="420" alt="cformat terminal session: version, unified diff, in-place format, --check, selftest and benchmark"></a><br><b>cformat</b><br><sub>token-based C+ source formatter</sub></td>
 <td align="center" valign="top"><a href="apps/cmemcached/README.md"><img src="docs/screenshots/cmemcached/cmemcached-session.png" width="420" alt="cmemcached answering a memcached text protocol session: set, add, append, incr, gets cas, TTL expiry and stats"></a><br><b>cmemcached</b><br><sub>memcached text protocol session</sub></td>
 <td align="center" valign="top"><a href="apps/cmemcached/README.md"><img src="docs/screenshots/cmemcached/cmemcached-benchmark.png" width="420" alt="cmemcached pipelined throughput, latency and memory vs a Python socket baseline"></a><br><b>cmemcached</b><br><sub>throughput, latency and memory vs a Python baseline</sub></td>
+<td align="center" valign="top"><a href="apps/cnginx/README.md"><img src="docs/screenshots/cnginx/terminal.png" width="420" alt="cnginx terminal session: static file, gzip, range, stub status and access log"></a><br><b>cnginx</b><br><sub>HTTP/1.1 server: static, gzip, ranges, status, logs</sub></td>
+<td align="center" valign="top"><a href="apps/cnginx/README.md"><img src="docs/screenshots/cnginx/proxy-tls.png" width="420" alt="cnginx reverse proxy, autoindex and TLS 1.3 handshake"></a><br><b>cnginx</b><br><sub>reverse proxy, autoindex, TLS 1.3</sub></td>
+<td align="center" valign="top"><a href="apps/ckafka/README.md"><img src="docs/screenshots/ckafka/session.png" width="420" alt="ckafka terminal session: broker, topics, produce, consumer group, offsets and selftest"></a><br><b>ckafka</b><br><sub>event-streaming broker, producer and consumer CLI</sub></td>
 </tr>
 <td align="center" valign="top"><a href="apps/cflex/README.md"><img src="docs/screenshots/cflex/session.png" width="420" alt="cflex selftest, stats and the minimized DFA for the tokens.l example"></a><br><b>cflex</b><br><sub>lex/flex-style lexer generator</sub></td>
 <td align="center" valign="top"><a href="apps/cflex/README.md"><img src="docs/screenshots/cflex/generated-lexer.png" width="420" alt="a generated C+ lexer tokenizing input, plus the 160-rule benchmark spec stats"></a><br><b>cflex</b><br><sub>generated lexer and benchmark spec stats</sub></td>
@@ -251,8 +268,10 @@ One horizontal reel per group — each cell links to the project README. The row
 
 <table>
 <tr>
-<td align="center" valign="top"><a href="apps/catatui/README.md"><img src="docs/screenshots/catatui/dashboard.png" width="420" alt="catatui live dashboard rendered as a 96x28 terminal frame"></a><br><b>catatui</b><br><sub>Ratatui-style terminal UI toolkit</sub></td>
+<td align="center" valign="top"><a href="apps/catatui/README.md"><img src="docs/screenshots/catatui/dashboard.png" width="420" alt="catatui live dashboard demo rendered as a 100x30 terminal frame"></a><br><b>catatui</b><br><sub>Ratatui-equivalent terminal UI toolkit in Modern C+</sub></td>
 <td align="center" valign="top"><a href="apps/catatui/README.md"><img src="docs/screenshots/catatui/gallery.png" width="420" alt="the widget gallery screen"></a><br><b>catatui</b><br><sub>the widget gallery screen</sub></td>
+<td align="center" valign="top"><a href="apps/cvi/README.md"><img src="docs/screenshots/cvi/main.png" width="420" alt="cvi modal editor editing a C+ source file with relative line numbers and syntax highlighting"></a><br><b>cvi</b><br><sub>Vim-inspired modal editor</sub></td>
+<td align="center" valign="top"><a href="apps/cvi/README.md"><img src="docs/screenshots/cvi/split.png" width="420" alt="cvi vertical split: C+ source on the left, Markdown notes on the right"></a><br><b>cvi</b><br><sub>vertical split with two buffers</sub></td>
 <td align="center" valign="top"><a href="apps/cpip/README.md"><img src="docs/screenshots/cpip/session.png" width="420" alt="cpip terminal session: install from a local wheelhouse, list, verify and uninstall"></a><br><b>cpip</b><br><sub>offline pip-like wheel installer</sub></td>
 <td align="center" valign="top"><a href="apps/uq/README.md"><img src="docs/screenshots/uq/session.png" width="420" alt="uq terminal session converting JSON to YAML and TOML, running two get queries, TOML and XML to JSON, and showing a parse error"></a><br><b>uq</b><br><sub>zero-dependency multi-format converter and query tool</sub></td>
 <td align="center" valign="top"><a href="apps/celf/README.md"><img src="docs/screenshots/celf/session.png" width="420" alt="celf inspecting a real Linux CI-built ELF64 binary: info, header, sections, symbols, notes, lookup and check"></a><br><b>celf</b><br><sub>ELF64 reader, writer and inspection utilities</sub></td>
@@ -261,14 +280,29 @@ One horizontal reel per group — each cell links to the project README. The row
 <td align="center" valign="top"><a href="apps/cmc/README.md"><img src="docs/screenshots/cmc/panels.png" width="420" alt="cmc dual-pane file manager: two directory panels, menu bar, command line and F-key bar"></a><br><b>cmc</b><br><sub>Midnight Commander-style dual-pane file manager</sub></td>
 <td align="center" valign="top"><a href="apps/cmc/README.md"><img src="docs/screenshots/cmc/archive.png" width="420" alt="cmc browsing the contents of a zip archive inside the left panel"></a><br><b>cmc</b><br><sub>a zip archive opened inside a panel</sub></td>
 </tr>
+<tr>
+<td align="center" valign="top"><a href="apps/crsync/README.md"><img src="docs/screenshots/crsync/session.png" width="420" alt="crsync session: first sync, delta after a 64-byte edit reusing 99.6% of blocks, dry-run deletion and selftest"></a><br><b>crsync</b><br><sub>incremental file synchronizer</sub></td>
+</tr>
+<tr>
+<td align="center" valign="top"><a href="apps/catatui/README.md"><img src="docs/screenshots/catatui/colours.png" width="420" alt="catatui colours & styles: ANSI 16, 256-colour cube, 24-bit RGB, modifiers"></a><br><b>catatui</b><br><sub>colours & styles: ANSI 16, 256-colour cube, 24-bit RGB, modifiers</sub></td>
+<td align="center" valign="top"><a href="apps/catatui/README.md"><img src="docs/screenshots/catatui/chart.png" width="420" alt="catatui braille chart: line + scatter with axes and legend"></a><br><b>catatui</b><br><sub>braille chart: line + scatter with axes and legend</sub></td>
+<td align="center" valign="top"><a href="apps/catatui/README.md"><img src="docs/screenshots/catatui/calendar.png" width="420" alt="catatui calendar widget with selected day and events"></a><br><b>catatui</b><br><sub>calendar widget with selected day and events</sub></td>
+<td align="center" valign="top"><a href="apps/catatui/README.md"><img src="docs/screenshots/catatui/layout.png" width="420" alt="catatui layout constraint solver: Length / Min / Max / Ratio / Fill and flex modes"></a><br><b>catatui</b><br><sub>layout constraint solver: Length / Min / Max / Ratio / Fill and flex modes</sub></td>
+</tr>
 </table>
 
-**apps (shell and SQL parsers)**
+**apps (shell and SQL parsers, terminal tools)**
 
 <table>
 <tr>
 <td align="center" valign="top"><a href="apps/cshell-parser/README.md"><img src="docs/screenshots/cshell-parser/session.png" width="420" alt="cshell-parser pretty-printing a loop, printing tokens, stats and a line:col syntax error"></a><br><b>cshell-parser</b><br><sub>POSIX shell lexer, parser, AST and pretty-printer</sub></td>
 <td align="center" valign="top"><a href="apps/csql-parser/README.md"><img src="docs/screenshots/csql-parser/session.png" width="420" alt="csql-parser pretty-printing a joined grouped query, tokenizing SQL, printing stats and a syntax error"></a><br><b>csql-parser</b><br><sub>SQL lexer, parser, AST and pretty-printer</sub></td>
+</tr>
+<tr>
+<td align="center" valign="top"><a href="apps/ctmux/README.md"><img src="docs/screenshots/ctmux/two-panes.png" width="420" alt="ctmux session with two panes split vertically, shell output in each pane and the status bar"></a><br><b>ctmux</b><br><sub>terminal multiplexer — two panes and the status bar</sub></td>
+<td align="center" valign="top"><a href="apps/ctmux/README.md"><img src="docs/screenshots/ctmux/copy-mode.png" width="420" alt="ctmux copy mode searching the scrollback for a line"></a><br><b>ctmux</b><br><sub>copy mode: scrollback search and yank</sub></td>
+<td align="center" valign="top"><a href="apps/chtop/README.md"><img src="docs/screenshots/chtop/chtop-main.png" width="420" alt="chtop live process table with header summary, sorted by CPU percent"></a><br><b>chtop</b><br><sub>process monitor — live table, header summary, sortable columns</sub></td>
+<td align="center" valign="top"><a href="apps/chtop/README.md"><img src="docs/screenshots/chtop/chtop-tree.png" width="420" alt="chtop process tree view"></a><br><b>chtop</b><br><sub>process tree view (--tree)</sub></td>
 </tr>
 </table>
 
@@ -282,6 +316,7 @@ One horizontal reel per group — each cell links to the project README. The row
 <td align="center" valign="top"><a href="apps/cjq/README.md"><img src="docs/screenshots/cjq/session.png" width="420" alt="cjq running select, raw output and add filters over JSON"></a><br><b>cjq</b><br><sub>JSON query and filter engine</sub></td>
 <td align="center" valign="top"><a href="apps/cawk/README.md"><img src="docs/screenshots/cawk/session.png" width="420" alt="cawk summing fields and printing with printf and BEGIN blocks"></a><br><b>cawk</b><br><sub>AWK interpreter</sub></td>
 <td align="center" valign="top"><a href="apps/ctools/README.md"><img src="docs/screenshots/ctools/session.png" width="420" alt="ctools printing an init snippet, installing five shims and showing status"></a><br><b>ctools</b><br><sub>PATH shim switcher for the Blood CLI suite</sub></td>
+<td align="center" valign="top"><a href="apps/ccoreutils/README.md"><img src="docs/screenshots/ccoreutils/session.png" width="420" alt="ccoreutils multicall session: version, ls, sort, sha256sum, find, du and selftest"></a><br><b>ccoreutils</b><br><sub>30 core Unix utilities in one multicall binary</sub></td>
 <td align="center" valign="top"><a href="apps/clsp/README.md"><img src="docs/screenshots/clsp/session.png" width="420" alt="clsp selftest, check diagnostics and a real stdio LSP round-trip"></a><br><b>clsp</b><br><sub>Language Server Protocol framework</sub></td>
 </tr>
 </table>
@@ -311,6 +346,14 @@ One horizontal reel per group — each cell links to the project README. The row
 </tr>
 </table>
 
+**apps (shell)**
+
+<table>
+<tr>
+<td align="center" valign="top"><a href="apps/csh/README.md"><img src="docs/screenshots/csh/session.png" width="420" alt="csh interactive session: quoting, arithmetic, case, pipeline, function, heredoc and background jobs"></a><br><b>csh</b><br><sub>POSIX-compatible shell: parser, expansion, job control, line editing</sub></td>
+</tr>
+</table>
+
 **apps (AI agents)**
 
 <table>
@@ -330,6 +373,10 @@ One horizontal reel per group — each cell links to the project README. The row
 <td align="center" valign="top"><a href="apps/cemacs/README.md"><img src="docs/screenshots/cemacs/cemacs-editing.png" width="420" alt="cemacs Emacs-style terminal editor with split windows editing a C+ file and a Markdown note"></a><br><b>cemacs</b><br><sub>Emacs-style extensible terminal editor</sub></td>
 <td align="center" valign="top"><a href="apps/cbrowser/README.md"><img src="docs/screenshots/cbrowser/cbrowser-start.png" width="420" alt="CBrowser native AppKit browser showing its start page"></a><br><b>cbrowser</b><br><sub>native browser (CBrowser) start page</sub></td>
 <td align="center" valign="top"><a href="apps/cbrowser/README.md"><img src="docs/screenshots/cbrowser/cbrowser-local.png" width="420" alt="CBrowser toolbar, bookmarks bar, tabs and a local page rendered by WebKit"></a><br><b>cbrowser</b><br><sub>toolbar, bookmarks, tabs and a WebKit page</sub></td>
+<td align="center" valign="top"><a href="apps/cdbstudio/README.md"><img src="docs/screenshots/cdbstudio/cdbstudio-live-window.png" width="420" alt="cdbstudio desktop database studio window browsing the customers table"></a><br><b>cdbstudio</b><br><sub>SQLite + CSV database studio</sub></td>
+<td align="center" valign="top"><a href="apps/cdbstudio/README.md"><img src="docs/screenshots/cdbstudio/cdbstudio-sql.png" width="420" alt="cdbstudio SQL editor with a joined result grid"></a><br><b>cdbstudio</b><br><sub>SQL editor with result grid</sub></td>
+<td align="center" valign="top"><a href="apps/cinkscape/README.md"><img src="docs/screenshots/cinkscape/cinkscape-editor.png" width="420" alt="cinkscape SDL3 vector editor window editing the logo sample with toolbar, canvas and layer list"></a><br><b>cinkscape</b><br><sub>vector editor &amp; SVG rasteriser (SDL3 GUI + CLI)</sub></td>
+<td align="center" valign="top"><a href="apps/cinkscape/README.md"><img src="docs/screenshots/cinkscape/cinkscape-node-edit.png" width="420" alt="cinkscape node tool on a Bezier path with nodes and handles"></a><br><b>cinkscape</b><br><sub>node editing a Bezier path</sub></td>
 <td align="center" valign="top"><a href="apps/macos-launcher/README.md"><img src="docs/screenshots/macos-launcher/macos-launcher-query.png" width="420" alt="macos-launcher AppKit panel with the fuzzy query chr showing matching applications"></a><br><b>macos-launcher</b><br><sub>Spotlight-style fuzzy hotkey launcher</sub></td>
 <td align="center" valign="top"><a href="apps/theos-reader/README.md"><img src="docs/screenshots/theos-reader/theos-reader.png" width="420" alt="theos-reader reading the sample book"></a><br><b>theos-reader</b><br><sub>fast memory-mapped reader</sub></td>
 <td align="center" valign="top"><a href="apps/theos-reader/README.md"><img src="docs/screenshots/theos-reader/theos-reader-search.png" width="420" alt="search highlight for “fuzzy”"></a><br><b>theos-reader</b><br><sub>search highlight for “fuzzy”</sub></td>
@@ -339,6 +386,12 @@ One horizontal reel per group — each cell links to the project README. The row
 <td align="center" valign="top"><a href="apps/cssh/README.md"><img src="docs/screenshots/cssh/session.png" width="420" alt="cssh running selftest, verbose exec and sftp transfers"></a><br><b>cssh</b><br><sub>SSH-2 client and transport</sub></td>
 <td align="center" valign="top"><a href="apps/caudacity/README.md"><img src="docs/screenshots/caudacity/gui-editor.png" width="420" alt="caudacity waveform editor: a stereo waveform with a normalized selection band, transport and effect buttons"></a><br><b>caudacity</b><br><sub>waveform audio editor with a normalized selection</sub></td>
 <td align="center" valign="top"><a href="apps/caudacity/README.md"><img src="docs/screenshots/caudacity/cli-selftest.png" width="420" alt="caudacity CLI: info output, edit chain, 53/53 selftest and benchmark table"></a><br><b>caudacity</b><br><sub>CLI: info, edit chain, selftest, benchmark</sub></td>
+<td align="center" valign="top"><a href="apps/cblender/README.md"><img src="docs/screenshots/cblender/cblender-editor.png" width="420" alt="cblender SDL3 editor: studio scene with the Cube selected in the sidebar and a shaded software viewport"></a><br><b>cblender</b><br><sub>3D modelling and rendering studio</sub></td>
+<td align="center" valign="top"><a href="apps/cblender/README.md"><img src="docs/screenshots/cblender/cblender-edit-mode.png" width="420" alt="cblender edit mode: a picked face extruded and bevelled with vertex and edge overlay"></a><br><b>cblender</b><br><sub>edit mode: pick a face, extrude and bevel</sub></td>
+<td align="center" valign="top"><a href="apps/cblender/README.md"><img src="docs/screenshots/cblender/cblender-render-preview.png" width="420" alt="cblender showing a 960x720 ray-traced render with shadows inside the editor"></a><br><b>cblender</b><br><sub>BVH ray-traced still with shadows</sub></td>
+<td align="center" valign="top"><a href="apps/cpostman/README.md"><img src="docs/screenshots/cpostman/studio.png" width="420" alt="cpostman studio window: collections and history sidebar, GET {{baseUrl}}/users request with a 200 OK badge and a pretty-printed JSON response"></a><br><b>cpostman</b><br><sub>API development studio: SDL3 HTTP client with collections, environments and curl export</sub></td>
+<td align="center" valign="top"><a href="apps/cwireshark/README.md"><img src="docs/screenshots/cwireshark/tui-main.png" width="420" alt="cwireshark TUI with packet list, protocol detail tree and hex bytes"></a><br><b>cwireshark</b><br><sub>three-pane packet analyzer TUI</sub></td>
+<td align="center" valign="top"><a href="apps/cwireshark/README.md"><img src="docs/screenshots/cwireshark/tui-follow.png" width="420" alt="cwireshark following a reassembled HTTP TCP stream"></a><br><b>cwireshark</b><br><sub>follow TCP stream (reassembled HTTP)</sub></td>
 </tr>
 <tr>
 <td align="center" valign="top"><a href="apps/cwriter/README.md"><img src="docs/screenshots/cwriter/cwriter-window.png" width="420" alt="cwriter editing the C+ Writer Field Guide in its SDL3 window"></a><br><b>cwriter</b><br><sub>rich-text document editor</sub></td>
@@ -404,6 +457,11 @@ baseline details.
 | **cformat** | 4,083-line / 121 KB C+ corpus formatted in **38.11 ms** wall (13.52 ms CPU, **3.03 MB/s**); 1-line startup 18.87 ms | clang-format 17.0.4 856.09 ms wall (95.91 ms CPU) (**22.5x faster** wall, 7.1x CPU); 4.0 vs 32.1 MiB RSS; 150,328 vs 3,099,968 B | [results](benchmarks/cformat/results.md) |
 | **ccurl** | Single request **15.5 ms**, keep-alive batch **0.37 ms/req** (100 requests in 36.8 ms), 16 MiB download **534 MB/s**, HTTPS **23.8 ms** | System curl 8.7.1 (x86_64 under Rosetta): 17.4 ms, 0.51 ms/req, 567 MB/s, 55.6 ms; gzip decode 44 vs 71 MB/s (**1.62x slower**) | [results](benchmarks/ccurl/results.md) |
 | **cmemcached** | Pipelined SET **239,507 ops/s**, pipelined GET **171,526 ops/s** (1.5 µs / 1.0 µs server CPU per op); sequential round-trip median **51.4 µs**; idle RSS 11.73 MB; 200k items at 45.4 MB | Python socket baseline 158,666 / 44,172 ops/s, 55.3 µs median | [results](benchmarks/cmemcached/results.md) |
+| **cvi** | Full 120×40 frame render **58.84 µs** (**16,995 fps**); load 10k lines **1.418 ms**; spawn → open 10k lines → quit **6.05 ms** median; insert 40 chars **17.45 µs**; `:%s/` on 2,000 lines **2.03 ms** | Vim 9.2 `-u NONE -es` open+quit 22.75 ms (cvi **0.27×**, faster); edit+save 9.87 ms vs Vim 32.44 ms (**0.30×**) | [results](benchmarks/cvi/results.md) |
+| **ctmux** | VT emulator **3.3 MB/s** plain / **3.1 MB/s** ANSI; frame render **1,351 fps** at 80×24, **244 fps** at 160×48; `capture-screen` CLI **6.52 ms**; `new-session -d` **7.53 ms** | tmux `capture-pane` 9.85 ms and `new-session` 11.65 ms (ctmux faster on both); scrollback search 42 µs/query | [results](benchmarks/ctmux/results.md) |
+| **chtop** | Full scan of 97 processes/190 threads **0.79 ms**; frame render **1,178 fps** at 120×40; `--snapshot` **11.96 ms** end to end | `ps -axo` 60.14 ms and `top -l 1` 568.49 ms (full CLI invocations, slower than chtop's snapshot) | [results](benchmarks/chtop/results.md) |
+| **cnginx** | **2,293 req/s** on 1 keep-alive connection, **4,500** on 8, **7,514** on 64, **343.8 MB/s** streaming 100 KiB files; spawn → first 200 **68 ms**; idle RSS 23.2 MB; 188 KB binary | Python `ThreadingHTTPServer` 489 / 1,970 / 4,244 req/s, 257.5 MB/s (1.3x–4.7x); nginx was not installed on the bench host | [results](benchmarks/cnginx/results.md) |
+| **ckafka** | 100k × 256 B: **45,086 msg/s** batched produce (11.0 MiB/s), **83,827 msg/s** consume (20.5 MiB/s), 25,508 msg/s through a consumer group; single-record latency p50 **40 µs** produce / **83 µs** fetch; log 57.7 MB + index 3.2 MB | Raw local file append 1,611,661 msg/s (produce is **2.8 %** — 36× slower); Apache Kafka not installed locally, so no Kafka baseline is claimed | [results](benchmarks/ckafka/results.md) |
 | **catatui** | **1,263.8 fps** diff writer at 200×60 (621 B/frame); **6,137.2 fps** at 80×24 | Naive full redraw 982.2 fps at 200×60 (1.29x slower, 34x more bytes/frame) | [results](benchmarks/catatui/results.md) |
 | **cpip** | 2,000 tiny files: **322.5 ms** fresh (**1.18x**) / 260.9 ms cached (1.05x) vs Python | 3.74 MB wheel: 171.0 ms vs 92.5 ms Python (**0.54x**, slower — own inflater + SHA-256) | [results](benchmarks/cpip/results.md) |
 | **uq** | 13 MB JSON→JSON convert **727.7 ms**; field lookup 368.5 ms | `python3 json` 970.8 ms (**1.33x faster**); lookup 311.5 ms (0.85x) | [results](benchmarks/uq/results.md) |
@@ -414,18 +472,23 @@ baseline details.
 | **clsp** | LSP hover **6,318 req/s** over stdio (158 µs mean); `didChange`→diagnostics p50 **7.51 ms** on 61 KiB JSON; `check` 2.10 MB JSON **126.9 ms** CPU (84.3 MiB RSS); C+ 174 KiB **11.2 ms** (443k lines/s); binary 218,040 B | CPython `json.loads` 91.0 ms on the same file (**1.39x slower** for clsp check incl. diagnostics + outline) | [results](benchmarks/clsp/results.md) |
 | **cawk** | Field-sum with `END { printf }` over 400k TSV rows **31.45 ms**, 1,872 KiB peak RSS | Blood bawk 0.1.3 18.42 ms (**1.71x slower**); same SHA-256 digest; 316,504 B vs 1,332,672 B | [results](benchmarks/cawk/results.md) · [combined](benchmarks/cli-ports/results.md) |
 | **cmc** | Diff render **58,903 fps** at 80×24 / **25,046** at 120×40 / **8,512** at 200×60 (198–573 B/frame); 5,000 files listed in **33.8 ms** (147,998 entries/s); 32 MiB copy **186.1 MiB/s**; startup **7.45 ms**; binary 254,000 B | Full redraw 41,271 / 11,251 / 2,733 fps (3.0–5.2% of its bytes); `ls -la` 68.8 ms; `cp` 163.0 MiB/s on the same run (disk-cache bound, the order flips between runs); `ls -la` 41.46 ms | [results](benchmarks/cmc/results.md) |
+| **csh** | 20k `while` loop **44.0 ms**, 20k arithmetic steps **49.7 ms**, startup **2.9 ms**, parse-only 5k lines **6.9 ms** | `/bin/sh` (bash 3.2): 85.7 ms, 125.0 ms, 5.0 ms, 107.7 ms — csh faster; 200 pipelines 524 ms vs 557 ms (varies: one session 1021 ms vs 502 ms, slower) | [results](benchmarks/csh/results.md) |
 | **ctools** | `shim --all` into a fresh directory **5.13 ms**, 1,952 KiB peak RSS | Blood blood-tools 0.2.1 41.51 ms (**0.12x faster**); identical shim files; 281,912 B vs 369,648 B | [results](benchmarks/ctools/results.md) · [combined](benchmarks/cli-ports/results.md) |
 | **cgit** | `init` **18.3 ms**, `add` 100 files **47.1 ms**, `commit` **12.4 ms**, `diff` 1200 lines **23.8 ms**, 3-way `merge` **14.4 ms**, `clone` 20 commits/800 files **785.6 ms** | real `git 2.39.1` on the same machine: init 69.3 ms, add 432.6 ms, commit 99.8 ms, diff 36.2 ms, merge 199.6 ms, clone 705.9 ms; cgit `status` is slower (2.84x–6.06x; no stat cache) | [results](benchmarks/cgit/results.md) |
 | **cbash** | 20k `(( s += i * 2 ))` loop **88.83 ms**; 500 `$()` function calls + array appends **779.77 ms**; startup 9.77 ms; peak RSS 1.8–2.3 MiB; binary 305,368 B | macOS `/bin/bash` 3.2.57 134.98 ms (**0.66x**, 1.52x faster), 1,039.64 ms (**0.75x**), startup 9.57 ms (1.02x); output SHA-256 identical; pipeline startup 1.82x slower; bash binary 1,961,872 B | [results](benchmarks/cbash/results.md) |
 | **ctreesitter** | JSON 872 KB / 438k nodes full parse **53.5 ms** (15.6 MB/s); C 205 KB / 404k nodes **77.8 ms**; local edit **1.40 ms** JSON / **0.59 ms** C (**38x** / **131x** faster than full parse, 100% node reuse) | CPython `json.loads` 12.8 ms (ctreesitter full parse + CST **4.18x slower**) | [results](benchmarks/ctreesitter/results.md) |
+| **crsync** | 64 MiB file, 64-byte in-place mutation: **65,652 B** sent in 4501.7 ms median; no-op rescan **8.8 ms**; 300 small files fresh sync **552.0 ms** | openrsync: 67,117,211 B sent (full resend) in 885.5 ms; no-op 40.8 ms; fresh 625.4 ms; first full sync 6462.5 vs 2746.9 ms (2.4x slower) | [results](benchmarks/crsync/results.md) |
+| **ccoreutils** | `cat` 8 MiB **8.13 ms**; `ls -1` 1,000 files **11.50 ms** (0.35x of `/bin/ls`); `cp -R` 2,000 files **364 ms** (0.34x of `/bin/cp`); `sort -n` 100k lines **1,228 ms** | macOS system utilities on the same digest-checked fixtures; `sort` 5.76x slower, `wc`/`sha256sum`/`base64`/`find`/`du` 1.4x–1.9x slower | [results](benchmarks/ccoreutils/results.md) |
 | **mu** | Cold start **2.95 ms**, full `--mock` run 3.07 ms, peak RSS 2,080,768 KB (measured) | Python baseline cold start 17.79 ms (**6.0x faster**), RSS 12,912 KB | [results](benchmarks/mu/results.md) |
 | **macos-computer-use** | Cold start **4.26 ms**; `windows --json` 64.29 ms; full-display screenshot **475 ms** (10.9 MB PNG); types 386 chars/s | `python3 -c pass` 30.59 ms; `screencapture -x` 428 ms | [results](benchmarks/macos-computer-use/results.md) |
 | **cplus-anything** | 120 files / 2,520 lines scanned in **31 ms** (82,187 lines/s, 3,914 files/s); cold start 2.78 ms; binary 292.4 KiB | Python regex checker 269,880 lines/s (faster); `difftest` 16 cases in 78 ms (prebuilt) | [results](benchmarks/cplus-anything/results.md) |
 | **smoo** | 5 MB / 87k-line file: open **8.9 ms**, insert **0.31 µs** per keystroke, find (12,858 matches) **28.1 ms**, RSS **22.9 MB**; `--selftest` 95 checks **12.6 ms**; GUI launch (5 MB) 1.21 s | Binary 204 KiB; 500 KB file: open 0.6 ms, RSS 10.6 MB | [results](benchmarks/smoo/results.md) |
 | **fleam-ide** | Cold start **8.5 ms**; edit round trip **479 µs**; undo 56 µs; index 200 files **13.5 ms**; completion 0.06 ms; replace all (400 hits) 4.0 ms; GUI idle RSS 80.7 MB | `c+ check` diagnostic round trip 985 ms (compiler-bound); release binary 321 KB | [results](benchmarks/fleam-ide/results.md) |
 | **cbrowser** | Native AppKit + WKWebView with bookmarks/find/zoom; `--selftest` **106.8 ms** (18 checks); GUI cold start **2,998.1 ms**; idle CPU **0.0 %**; idle RSS 26,672 KB | Binary 196,328 B; WebKit renders in its own content process | [results](benchmarks/cbrowser/results.md) |
+| **cinkscape** | 640×400 SVG + 2×2 supersampled raster + PNG in **41.1 ms** (18.6 ms for 480×320, 70.3 ms for 180 shapes at 800×600); **0.086 ms/edit op**; 101 ops in 8.72 ms; binary 220 KB | librsvg `rsvg-convert` 71–148 ms (includes process start) — cinkscape **1.3×–3.2× faster**; mean abs pixel diff vs librsvg 1.8/255 | [results](benchmarks/cinkscape/results.md) |
 | **macos-launcher** | In-process fuzzy query **10.207 µs**; cold CLI query **7.02 ms** median over 127 apps; GUI cold start 242.2 ms; idle RSS 78,624 KB | CLI time is dominated by process start | [results](benchmarks/macos-launcher/results.md) |
 | **theos-reader** | 42-row frame layout **1.981 µs** (21.2M rows/s); `--stats` 9.57 ms; GUI cold start **239.9 ms**; idle RSS 86,080 KB | Binary 123,024 B; idle CPU 4.4 % | [results](benchmarks/theos-reader/results.md) |
+| **cdbstudio** | 50k rows: CSV import **71.59 ms**, GROUP BY **30.96 ms**, query + JSON output **21.36 ms**, JSON export **79.99 ms**; headless GUI frame 34.72 ms | `sqlite3` CLI GROUP BY 25.21 ms (**1.23× slower**), cold catalogue 20.03 ms vs 8.64 ms (**2.32× slower**); Python query + JSON 52.16 ms and JSON export 154.56 ms (cdbstudio 2.4× / 1.9× faster) | [results](benchmarks/cdbstudio/results.md) |
 | **sewing-pattern** | **360.69 µs/step** — 2,772 steps/s (**~46x realtime** at 60 Hz) for 384 particles / 1,418 constraints; max stretch 1.1201; GUI cold start 316.7 ms | 20,000 steps in 7.21 s | [results](benchmarks/sewing-pattern/results.md) |
 | **cobs** | 4 s @1920x1200, 30 fps target: **118 frames**, 29.5 fps delivered, **0 dropped**, 4.57 s wall; RTMP 90 frames in 3.77 s; release binary 253,864 B | ffmpeg 9.1 avfoundation: 116 frames @3360x2100, 29.0 fps, 5.36 s wall | [results](benchmarks/cobs/results.md) |
 | **cwriter** | Markdown → HTML **157.04 ms** (189 KB, 115 pages), Markdown → `.cwd` **45.44 ms**, layout **961 ms**, render page PNG **1,625 ms**; cold start **15.0 ms** | pandoc md → HTML 7,190 ms in the same session (**faster**); binary 453,224 B | [results](benchmarks/cwriter/results.md) |
@@ -433,12 +496,15 @@ baseline details.
 | **cssh** | connect+auth+exec **100.92 ms** median; 8 MiB SFTP get **237.56 ms** (33.7 MiB/s); binary 194,232 B | OpenSSH `ssh` 139.08 ms (1.38x faster); `scp` 940.56 ms (3.96x faster); `ssh cat` 990.92 ms (3.90x faster) | [results](benchmarks/cssh/results.md) |
 | **caudacity** | 30 s stereo 44.1 kHz: **gain 1.13 ms** (26,643 xRT), normalize 5.62 ms, reverse 2.36 ms, WAV16 encode/decode 21.2/5.5 ms, peaking EQ 78.6 ms | Python loop +3 dB 2,586 ms (**2,288x slower**); ffmpeg end-to-end WAV→WAV +3 dB 282 ms (107 xRT) vs caudacity in-process 26.7 ms (1,124 xRT) | [results](benchmarks/caudacity/results.md) |
 | **cgimp** | PNG decode+encode 960×600 **47.6 ms**; gaussian blur σ=2 **99.5 ms**; rotate 90° **58.8 ms**; blur σ=3 1920×1080 **275.8 ms**; `--selftest` (77 checks) 14.9 ms; GUI first frame 106.8 ms | ImageMagick (`magick`) 148.5 ms / 1,070.2 ms / 279.1 ms / 7,766.5 ms (**1.4×–28× faster**); JPEG encode 29.0 ms vs 20.6 ms (**1.4× slower**); binary 385,912 B | [results](benchmarks/cgimp/results.md) |
+| **cblender** | Software viewport **35 ms/frame (28 fps) at 960×640** (Phong per pixel, 1,070-triangle studio scene); BVH ray tracer **64× faster** than brute force (480×320 in 72 ms); extrude / bevel / chamfer **0.2–0.4 µs** | Pure-Python ray-triangle reference on the same scene is ≈ 2,300× slower than the C+ BVH tracer | [results](benchmarks/cblender/results.md) |
+| **cwireshark** | 200k packets (25.9 MB): dissect + table **0.698 s** (286,477 pkt/s, 37.1 MB/s); dissect + filter 0.775 s (258,170 pkt/s); fields export 1.437 s; JSON 50k 0.411 s | `tcpdump -r -nn -w /dev/null` raw read 0.043 s (4.67 M pkt/s) — cwireshark is slower, as it dissects every packet; tshark not installed | [results](benchmarks/cwireshark/results.md) |
 | **doom-cplus** | **1219 tics/s** on E1M1 (0.82 ms/tic, 35× realtime at 35 Hz); 991–1957 tics/s across maps; binary 164.9 KiB | Peak RSS 23.2 MiB (proof run) / 32.8 MiB (SDL3 host) | [results](benchmarks/doom-cplus/results.md) |
 | **last-drop** | **89 fps** (11.18 ms) at 300 frames → 82 fps at 600 → **92 fps** (10.93 ms) at 1200, 960×600 software 3D renderer + blood flood mesh | — | [results](benchmarks/last-drop/results.md) |
 | **formula-cplus** | **80–134 fps** (12.5–7.5 ms/frame) for 20 cars + software 3D renderer across all 5 circuits; physics **0.03 ms/frame**; binary 441 KB, RSS 15.9 MB | — | [results](benchmarks/formula-cplus/results.md) |
 | **cwget** | 8 MiB resume **64.9 ms**; 32-file queue **219 ms**; cold start **30.5 ms**; 16 MiB loopback 191–210 ms | curl 8.13.0 (same libcurl): resume 169 ms, queue 5.43 s, start 210.8 ms; 16 MiB sequential 177.7 ms (1.18x slower) — segmented scales 1.59x/2.59x/5.30x with a per-connection cap | [results](benchmarks/cwget/results.md) |
 | **tic-tac-toe** | Impossible minimax AI **1.69–1.78 ms per game** (~0.2 ms per move); 920×660 software renderer **86–88 fps** (≈11.5 ms/frame); exhaustive proof: 569 terminal games, **0 player wins** | — | [results](benchmarks/tic-tac-toe/results.md) |
 | **chaproxy** | HTTP reverse proxy **1,769 req/s** (p50 1.33 ms) vs direct **5,612 req/s** (3.17× slower); failover with a dead upstream answers every request (762 req/s); TCP relay **276 MiB/s** vs 296 MiB/s direct; binary 218,568 B, RSS 5.8–7.6 MB | Direct upstream over keep-alive (same Python upstream) | [results](benchmarks/chaproxy/results.md) |
+| **cpostman** | End-to-end `send --json` **28.14 ms** median (35.5 req/s); in-process URL parse **407 ns**, JSON parse + pretty **13.2 µs**, request resolve **4.7 µs** | `curl -s -o /dev/null` 15.53 ms (**1.81x slower**); binary 215.6 KiB | [results](benchmarks/cpostman/results.md) |
 | **blood-benchmarks** | C+ ports of 13 anomalyco/blood-benchmarks (42 workloads): 5 CLBG kernels, rapidhash V3, float parsing, JSON DOM, zlib/zstd/lz4/brotli on Silesia-12, markdown, yaml, regex: e.g. `nbody` 417 ms, `mandelbrot` 1092 ms, JSON twitter ×80 577 ms, markdown real-docs 58 ms (median of 3, Apple M2, Safe mode) | vs Blood/C/yyjson/PCRE2/etc. receipt numbers (EPYC) and local C references; C+ is **slower on every row** (Safe-mode checks), 1.1x–23x vs C on the same Mac; see README for per-suite tables | [results](benchmarks/blood-benchmarks/README.md) |
 
 ## Build, test, benchmark

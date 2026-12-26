@@ -1,0 +1,1064 @@
+/* cwireshark — interactive terminal UI.
+ *
+ * Three Wireshark-style panes: packet list, dissection tree and hex bytes.
+ * Keys: q quit, j/k or arrows move, Tab cycles panes, f or / sets a display
+ * filter, c clears it, s opens statistics, F follows the selected TCP stream,
+ * g jumps to a frame, ? shows help.
+ */
+#ifndef CW_TUI_HP
+#define CW_TUI_HP
+
+#include "store.hp"
+#include "follow.hp"
+#include "analyze.hp"
+#include "capture.hp"
+
+#include <errno.h>
+#include <signal.h>
+#include <sys/ioctl.h>
+#include <termios.h>
+#include <unistd.h>
+
+enum {
+    K_UP = 0x100,
+    K_DOWN,
+    K_LEFT,
+    K_RIGHT,
+    K_PGUP,
+    K_PGDN,
+    K_HOME,
+    K_END,
+    K_ESC,
+    K_ENTER,
+    K_TAB,
+    K_STAB,
+    K_BACKSPACE
+};
+
+enum { OV_NONE = 0, OV_STATS, OV_FOLLOW, OV_HELP, OV_STREAMS };
+enum { STATS_SUMMARY = 0, STATS_HIERARCHY, STATS_CONV, STATS_ENDPOINTS, STATS_IO };
+
+static const char *const TUI_STATS_NAMES[] = {"summary", "hierarchy", "conv", "endpoints", "io"};
+
+typedef struct LineBuf {
+    CWStr s;
+    int width;
+    int used;
+} LineBuf;
+
+static void lb_init(LineBuf *l, int width) {
+    cwstr_init(&l->s);
+    l->width = width;
+    l->used = 0;
+}
+
+static void lb_sgr(LineBuf *l, const char *sgr) {
+    cwstr_puts(&l->s, sgr);
+}
+
+static void lb_text(LineBuf *l, const char *t) {
+    if (t == (const char *)0)
+        return;
+    while (*t != '\0') {
+        if (l->used < l->width)
+            cwstr_putc(&l->s, *t);
+        l->used++;
+        t++;
+    }
+}
+
+static void lb_char(LineBuf *l, char c) {
+    if (l->used < l->width)
+        cwstr_putc(&l->s, c);
+    l->used++;
+}
+
+static void lb_fmt(LineBuf *l, const char *fmt, ...) {
+    char buf[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    lb_text(l, buf);
+}
+
+static void lb_pad(LineBuf *l) {
+    while (l->used < l->width) {
+        cwstr_putc(&l->s, ' ');
+        l->used++;
+    }
+}
+
+static void tui_put_line(CWStr *out, int row, LineBuf *l) {
+    lb_pad(l);
+    cwstr_puts(&l->s, CW_RESET);
+    cwstr_printf(out, "\x1b[%d;1H\x1b[2K", row);
+    cwstr_putn(out, l->s.data, l->s.len);
+    cwstr_free(&l->s);
+}
+
+typedef struct TuiState {
+    PacketList *pl;
+    char source[256];
+    Filter filter;
+    int *vis;
+    int nvis;
+    int sel;
+    int top;
+    int focus;
+    int detail_sel;
+    int detail_top;
+    int bytes_top;
+    int prompt_mode; /* 1 = filter, 2 = goto */
+    char prompt[512];
+    int prompt_len;
+    int overlay;
+    int stats_kind;
+    int overlay_top;
+    int follow_hex;
+    int follow_idx;
+    CWStr overlay_text;
+    char message[320];
+    int rows;
+    int cols;
+    int color;
+    int quit;
+    Capture *cap;
+    uint32_t max_packets;
+    int cap_done;
+    int cap_new;
+    PacketTree tree;
+    int tree_packet;
+    int list_items;
+    int detail_rows;
+    int bytes_rows;
+} TuiState;
+
+static const char *tui_color_code(int cls) {
+    switch (cls) {
+    case CW_COL_TCP: return "\x1b[35m";
+    case CW_COL_UDP: return "\x1b[34m";
+    case CW_COL_DNS: return "\x1b[94m";
+    case CW_COL_HTTP: return "\x1b[32m";
+    case CW_COL_TLS: return "\x1b[36m";
+    case CW_COL_TLS_HS: return "\x1b[33m";
+    case CW_COL_ICMP: return "\x1b[96m";
+    case CW_COL_ARP: return "\x1b[93m";
+    case CW_COL_BAD: return "\x1b[91m";
+    default: return "";
+    }
+}
+
+static void tui_get_size(TuiState *st) {
+    struct winsize ws;
+    int fd = STDOUT_FILENO;
+    st->rows = 30;
+    st->cols = 100;
+    if (ioctl(fd, TIOCGWINSZ, &ws) == 0 && ws.ws_row > 0 && ws.ws_col > 0) {
+        st->rows = ws.ws_row;
+        st->cols = ws.ws_col;
+    }
+    if (st->rows < 10)
+        st->rows = 10;
+    if (st->cols < 40)
+        st->cols = 40;
+}
+
+static void tui_layout(TuiState *st) {
+    int list_h = st->rows * 40 / 100;
+    int detail_h = st->rows * 30 / 100;
+    int bytes_h;
+    if (list_h < 5)
+        list_h = 5;
+    if (detail_h < 4)
+        detail_h = 4;
+    if (list_h + detail_h + 5 > st->rows) {
+        detail_h = 4;
+        list_h = st->rows - 9;
+        if (list_h < 3)
+            list_h = 3;
+    }
+    st->list_items = list_h - 1;
+    st->detail_rows = detail_h - 1;
+    st->bytes_rows = st->rows - (1 + list_h + 1 + detail_h + 1 + 1);
+    if (st->bytes_rows < 1)
+        st->bytes_rows = 1;
+}
+
+static void tui_refresh_visible(TuiState *st) {
+    int i;
+    if (st->vis != (int *)0)
+        free(st->vis);
+    st->vis = pl_visible(st->pl, &st->filter, &st->nvis);
+    if (st->sel >= st->nvis)
+        st->sel = st->nvis - 1;
+    if (st->sel < 0)
+        st->sel = 0;
+    if (st->top > st->sel)
+        st->top = st->sel;
+    for (i = 0; i < st->nvis; i++) {
+        if (st->vis[i] == st->tree_packet)
+            return;
+    }
+    st->tree_packet = -1;
+}
+
+static PacketRec *tui_selected(TuiState *st) {
+    if (st->nvis <= 0 || st->sel < 0 || st->sel >= st->nvis)
+        return (PacketRec *)0;
+    return &st->pl->items[st->vis[st->sel]];
+}
+
+static void tui_tree_for(TuiState *st, const PacketRec *rec) {
+    int i;
+    if (st->tree_packet == (int)st->vis[st->sel])
+        return;
+    tree_build(&rec->fm, &rec->d, &st->tree);
+    st->tree_packet = st->vis[st->sel];
+    if (st->detail_sel >= st->tree.count)
+        st->detail_sel = st->tree.count > 0 ? st->tree.count - 1 : 0;
+    if (st->detail_sel < 0)
+        st->detail_sel = 0;
+    for (i = 0; i < st->tree.count; i++) {
+        /* nothing else to update */
+    }
+}
+
+static void tui_pkt_endpoint(const PacketRec *rec, int src, char *out, size_t n) {
+    const Dissect *d = &rec->d;
+    out[0] = '\0';
+    if (d->has_arp) {
+        if (src)
+            cw_fmt_ip4(out, n, d->arp_spa);
+        else
+            cw_fmt_ip4(out, n, d->arp_tpa);
+        return;
+    }
+    if (d->has_ip) {
+        if (d->ip_is_v6) {
+            cw_fmt_ip6(out, n, src ? d->ip_src : d->ip_dst);
+            if (strlen(out) + 2 < n && (d->has_tcp || d->has_udp))
+                strncat(out, src ? ":*" : ":*", n - strlen(out) - 1);
+        } else {
+            cw_fmt_ip4(out, n, src ? d->ip_src : d->ip_dst);
+        }
+        return;
+    }
+    if (d->has_eth) {
+        cw_fmt_mac(out, n, src ? d->eth_src : d->eth_dst);
+        return;
+    }
+    snprintf(out, n, "-");
+}
+
+static void tui_build_stats(TuiState *st, int kind) {
+    st->stats_kind = kind;
+    cwstr_clear(&st->overlay_text);
+    stats_render(st->pl, st->vis, st->nvis, TUI_STATS_NAMES[kind], st->source, &st->overlay_text);
+}
+
+static void tui_open_follow(TuiState *st) {
+    TcpStream *streams = (TcpStream *)0;
+    int n;
+    int idx;
+    PacketRec *rec = tui_selected(st);
+    if (rec == (PacketRec *)0) {
+        snprintf(st->message, sizeof(st->message), "No packet selected");
+        return;
+    }
+    n = tcp_streams_build(st->pl, st->vis, st->nvis, &streams);
+    idx = tcp_stream_index_for_packet(streams, n, rec);
+    if (idx < 0) {
+        snprintf(st->message, sizeof(st->message), "No TCP stream for frame %u", rec->fm.number);
+        tcp_streams_free(streams, n);
+        return;
+    }
+    st->follow_idx = idx;
+    st->follow_hex = 0;
+    cwstr_clear(&st->overlay_text);
+    follow_render(&streams[idx], idx, st->follow_hex, &st->overlay_text);
+    tcp_streams_free(streams, n);
+    st->overlay = OV_FOLLOW;
+    st->overlay_top = 0;
+    st->message[0] = '\0';
+}
+
+static void tui_overlay_refresh(TuiState *st) {
+    if (st->overlay == OV_FOLLOW) {
+        TcpStream *streams = (TcpStream *)0;
+        int n = tcp_streams_build(st->pl, st->vis, st->nvis, &streams);
+        cwstr_clear(&st->overlay_text);
+        if (st->follow_idx >= 0 && st->follow_idx < n)
+            follow_render(&streams[st->follow_idx], st->follow_idx, st->follow_hex, &st->overlay_text);
+        tcp_streams_free(streams, n);
+    } else if (st->overlay == OV_STATS) {
+        tui_build_stats(st, st->stats_kind);
+    } else if (st->overlay == OV_STREAMS) {
+        TcpStream *streams = (TcpStream *)0;
+        int n = tcp_streams_build(st->pl, st->vis, st->nvis, &streams);
+        cwstr_clear(&st->overlay_text);
+        streams_render(streams, n, &st->overlay_text);
+        tcp_streams_free(streams, n);
+    }
+}
+
+static void tui_help_text(CWStr *out) {
+    cwstr_puts(out,
+               "cwireshark TUI — key reference\n"
+               "\n"
+               "Navigation\n"
+               "  j / Down        select next packet (list) or next line (detail, bytes)\n"
+               "  k / Up          select previous packet / line\n"
+               "  PgDn / PgUp     move one page\n"
+               "  Home / End      first / last packet\n"
+               "  Tab / 1 2 3     cycle pane: packet list, detail tree, bytes\n"
+               "  g               go to frame number\n"
+               "\n"
+               "Filtering\n"
+               "  f or /          enter a display filter (Wireshark syntax subset)\n"
+               "  c               clear the display filter\n"
+               "  examples        tcp.port == 80     http or dns     host 10.0.0.1\n"
+               "                  !arp && frame.len > 100     tcp.flags.syn == 1\n"
+               "\n"
+               "Analysis\n"
+               "  s               statistics (1 summary, 2 hierarchy, 3 conversations,\n"
+               "                  4 endpoints, 5 IO; n/p switch module)\n"
+               "  F               follow the selected packet's TCP stream (t: hex)\n"
+               "  L               list TCP streams\n"
+               "\n"
+               "Other\n"
+               "  q               quit\n"
+               "  ?               this help\n");
+}
+
+static void tui_draw(TuiState *st) {
+    CWStr out;
+    int row;
+    int r;
+    tui_get_size(st);
+    tui_layout(st);
+    cwstr_init(&out);
+    cwstr_puts(&out, "\x1b[?25l");
+    /* ---- header ---- */
+    {
+        LineBuf l;
+        lb_init(&l, st->cols);
+        lb_sgr(&l, "\x1b[7m");
+        lb_fmt(&l, " cwireshark %s  packets %d/%zu", CW_VERSION, st->nvis, st->pl->count);
+        if (st->overlay != OV_NONE) {
+            if (st->overlay == OV_STATS)
+                lb_fmt(&l, "  [stats: %s]", TUI_STATS_NAMES[st->stats_kind]);
+            else if (st->overlay == OV_FOLLOW)
+                lb_fmt(&l, "  [follow stream %d]", st->follow_idx);
+            else if (st->overlay == OV_STREAMS)
+                lb_fmt(&l, "  [streams]");
+            else
+                lb_fmt(&l, "  [help]");
+        } else if (st->nvis > 0) {
+            lb_fmt(&l, "  [%d/%d]", st->sel + 1, st->nvis);
+        }
+        if (st->cap != (Capture *)0) {
+            if (st->cap_done)
+                lb_text(&l, "  (capture stopped)");
+            else
+                lb_text(&l, "  (capturing)");
+        }
+        lb_fmt(&l, "  %s", st->source);
+        lb_sgr(&l, CW_RESET);
+        tui_put_line(&out, 1, &l);
+    }
+    if (st->overlay != OV_NONE) {
+        int usable = st->rows - 2;
+        int total = 1;
+        int max_top;
+        const char *p;
+        for (p = st->overlay_text.data; p != (const char *)0 && *p != '\0'; p++) {
+            if (*p == '\n')
+                total++;
+        }
+        max_top = total > usable ? total - usable : 0;
+        if (st->overlay_top > max_top)
+            st->overlay_top = max_top;
+        if (st->overlay_top < 0)
+            st->overlay_top = 0;
+        p = st->overlay_text.data;
+        for (r = 0; r < usable; r++) {
+            int line_idx = st->overlay_top + r;
+            const char *line_start = p;
+            const char *line_end;
+            char buf[1024];
+            size_t n;
+            int cur = 0;
+            LineBuf l;
+            if (line_idx > 0) {
+                /* walk from start to the requested line (overlays are short) */
+                int k = 0;
+                const char *q = p;
+                line_start = p;
+                while (k < line_idx && *q != '\0') {
+                    if (*q == '\n') {
+                        k++;
+                        line_start = q + 1;
+                    }
+                    q++;
+                }
+                if (k < line_idx)
+                    line_start = (const char *)0;
+            }
+            lb_init(&l, st->cols);
+            if (line_start != (const char *)0) {
+                line_end = line_start;
+                while (*line_end != '\0' && *line_end != '\n')
+                    line_end++;
+                n = (size_t)(line_end - line_start);
+                if (n >= sizeof(buf))
+                    n = sizeof(buf) - 1;
+                memcpy(buf, line_start, n);
+                buf[n] = '\0';
+                if (st->overlay == OV_FOLLOW && buf[0] == '[') {
+                    if (strstr(buf, "client ->") != (char *)0)
+                        lb_sgr(&l, "\x1b[31m");
+                    else if (strstr(buf, "server ->") != (char *)0)
+                        lb_sgr(&l, "\x1b[34m");
+                }
+                cur = 1;
+                lb_text(&l, buf);
+                lb_sgr(&l, CW_RESET);
+            }
+            (void)cur;
+            tui_put_line(&out, 2 + r, &l);
+        }
+        /* bottom hint */
+        {
+            LineBuf l;
+            lb_init(&l, st->cols);
+            lb_sgr(&l, "\x1b[2m");
+            if (st->overlay == OV_FOLLOW)
+                lb_text(&l, " j/k scroll   t toggle ascii/hex   q or Esc close");
+            else if (st->overlay == OV_STATS)
+                lb_text(&l, " j/k scroll   1-5 choose module   n/p next/prev   q or Esc close");
+            else
+                lb_text(&l, " j/k scroll   q or Esc close");
+            lb_sgr(&l, CW_RESET);
+            tui_put_line(&out, st->rows, &l);
+        }
+        write(STDOUT_FILENO, out.data, out.len);
+        cwstr_free(&out);
+        return;
+    }
+
+    /* ---- packet list ---- */
+    {
+        int show_addr = st->cols >= 84;
+        int no_w = 5, time_w = 10, proto_w = 6, len_w = 6, addr_w = 16;
+        int info_w = st->cols - no_w - time_w - proto_w - len_w - 2;
+        LineBuf l;
+        if (show_addr)
+            info_w -= addr_w * 2;
+        if (info_w < 10)
+            info_w = 10;
+        lb_init(&l, st->cols);
+        lb_sgr(&l, "\x1b[1m");
+        lb_fmt(&l, "%*s %-*s ", no_w, "No.", time_w, "Time");
+        if (show_addr)
+            lb_fmt(&l, "%-*s %-*s ", addr_w, "Source", addr_w, "Destination");
+        lb_fmt(&l, "%-*s %*s %-*s", proto_w, "Protocol", len_w, "Length", info_w, "Info");
+        lb_sgr(&l, CW_RESET);
+        tui_put_line(&out, 2, &l);
+    }
+    if (st->nvis == 0) {
+        LineBuf l;
+        lb_init(&l, st->cols);
+        lb_sgr(&l, "\x1b[2m");
+        lb_text(&l, "   (no packets match the current filter)");
+        lb_sgr(&l, CW_RESET);
+        tui_put_line(&out, 3, &l);
+    }
+    if (st->sel < st->top)
+        st->top = st->sel;
+    if (st->sel >= st->top + st->list_items)
+        st->top = st->sel - st->list_items + 1;
+    if (st->top < 0)
+        st->top = 0;
+    for (r = 0; r < st->list_items; r++) {
+        int vi = st->top + r;
+        LineBuf l;
+        lb_init(&l, st->cols);
+        if (vi < st->nvis) {
+            const PacketRec *rec = &st->pl->items[st->vis[vi]];
+            const Dissect *d = &rec->d;
+            char tbuf[32], src[64], dst[64];
+            double rel = 0.0;
+            {
+                uint64_t first_ns = st->pl->items[0].fm.ts_sec * 1000000000ull + (uint64_t)st->pl->items[0].fm.ts_nsec;
+                uint64_t ns = rec->fm.ts_sec * 1000000000ull + (uint64_t)rec->fm.ts_nsec;
+                rel = ns >= first_ns ? (double)(ns - first_ns) / 1e6 : 0.0;
+            }
+            snprintf(tbuf, sizeof(tbuf), "%.6f", rel);
+            tui_pkt_endpoint(rec, 1, src, sizeof(src));
+            tui_pkt_endpoint(rec, 0, dst, sizeof(dst));
+            if (vi == st->sel) {
+                lb_sgr(&l, "\x1b[7m");
+            } else if (st->color) {
+                lb_sgr(&l, tui_color_code(d->color_class));
+            }
+            lb_fmt(&l, "%*u %-10s ", 5, rec->fm.number, tbuf);
+            if (st->cols >= 84)
+                lb_fmt(&l, "%-*s %-*s ", 16, src, 16, dst);
+            lb_fmt(&l, "%-6s %*u %s", d->protocol_col, 6, (unsigned)rec->fm.wirelen, d->info);
+            lb_sgr(&l, CW_RESET);
+        }
+        tui_put_line(&out, 3 + r, &l);
+    }
+    /* ---- separators + detail + bytes ---- */
+    {
+        int sep1 = 2 + st->list_items;
+        int detail_head = sep1 + 1;
+        int detail_top = detail_head + 1;
+        int sep2 = detail_head + 1 + st->detail_rows;
+        int bytes_head = sep2 + 1;
+        int bytes_top_row = bytes_head + 1;
+        LineBuf l;
+        int i;
+        lb_init(&l, st->cols);
+        lb_sgr(&l, "\x1b[2m");
+        for (i = 0; i < st->cols; i++)
+            lb_char(&l, '-');
+        lb_sgr(&l, CW_RESET);
+        tui_put_line(&out, sep1, &l);
+        lb_init(&l, st->cols);
+        lb_sgr(&l, "\x1b[1m");
+        if (st->focus == 1)
+            lb_sgr(&l, "\x1b[7m");
+        if (st->nvis > 0 && st->sel < st->nvis) {
+            const PacketRec *rec = tui_selected(st);
+            tui_tree_for(st, rec);
+            lb_fmt(&l, " Packet %u details — %s", rec->fm.number, rec->d.info);
+        } else {
+            lb_text(&l, " Packet details");
+        }
+        lb_sgr(&l, CW_RESET);
+        tui_put_line(&out, detail_head, &l);
+        if (st->nvis > 0 && st->sel < st->nvis) {
+            const PacketRec *rec = tui_selected(st);
+            if (st->detail_sel >= st->tree.count)
+                st->detail_sel = st->tree.count > 0 ? st->tree.count - 1 : 0;
+            if (st->detail_sel < st->detail_top)
+                st->detail_top = st->detail_sel;
+            if (st->detail_sel >= st->detail_top + st->detail_rows)
+                st->detail_top = st->detail_sel - st->detail_rows + 1;
+            if (st->detail_top < 0)
+                st->detail_top = 0;
+            for (i = 0; i < st->detail_rows; i++) {
+                int ti = st->detail_top + i;
+                LineBuf dl;
+                lb_init(&dl, st->cols);
+                if (ti < st->tree.count) {
+                    const TreeLine *tl = &st->tree.lines[ti];
+                    int k;
+                    if (ti == st->detail_sel && st->focus == 1)
+                        lb_sgr(&dl, "\x1b[7m");
+                    else if (tl->depth == 0 && st->color) {
+                        const char *lc = "";
+                        if (strcmp(tl->layer, "http") == 0) lc = "\x1b[32m";
+                        else if (strcmp(tl->layer, "dns") == 0) lc = "\x1b[94m";
+                        else if (strcmp(tl->layer, "tls") == 0) lc = "\x1b[36m";
+                        else if (strcmp(tl->layer, "tcp") == 0) lc = "\x1b[35m";
+                        else if (strcmp(tl->layer, "udp") == 0) lc = "\x1b[34m";
+                        else if (strcmp(tl->layer, "icmp") == 0 || strcmp(tl->layer, "icmpv6") == 0) lc = "\x1b[96m";
+                        else if (strcmp(tl->layer, "arp") == 0) lc = "\x1b[93m";
+                        lb_sgr(&dl, lc);
+                    }
+                    for (k = 0; k < tl->depth * 2; k++)
+                        lb_char(&dl, ' ');
+                    lb_text(&dl, tl->text);
+                    lb_sgr(&dl, CW_RESET);
+                }
+                tui_put_line(&out, detail_top + i, &dl);
+            }
+            (void)rec;
+        }
+        lb_init(&l, st->cols);
+        lb_sgr(&l, "\x1b[2m");
+        for (i = 0; i < st->cols; i++)
+            lb_char(&l, '-');
+        lb_sgr(&l, CW_RESET);
+        tui_put_line(&out, sep2, &l);
+        /* bytes pane */
+        lb_init(&l, st->cols);
+        lb_sgr(&l, "\x1b[1m");
+        if (st->focus == 2)
+            lb_sgr(&l, "\x1b[7m");
+        if (st->nvis > 0 && st->sel < st->nvis) {
+            const PacketRec *rec = tui_selected(st);
+            lb_fmt(&l, " Packet bytes — %u of %u bytes captured", rec->fm.caplen, rec->fm.wirelen);
+        } else {
+            lb_text(&l, " Packet bytes");
+        }
+        lb_sgr(&l, CW_RESET);
+        tui_put_line(&out, bytes_head, &l);
+        if (st->nvis > 0 && st->sel < st->nvis) {
+            const PacketRec *rec = tui_selected(st);
+            int bpl = st->cols >= 84 ? 16 : 8;
+            int total = (int)((rec->fm.caplen + (unsigned)bpl - 1) / (unsigned)bpl);
+            int max_top = total > st->bytes_rows ? total - st->bytes_rows : 0;
+            if (st->bytes_top > max_top)
+                st->bytes_top = max_top;
+            if (st->bytes_top < 0)
+                st->bytes_top = 0;
+            for (i = 0; i < st->bytes_rows; i++) {
+                int li = st->bytes_top + i;
+                LineBuf bl;
+                lb_init(&bl, st->cols);
+                if (li < total) {
+                    size_t off = (size_t)li * (size_t)bpl;
+                    int k;
+                    lb_fmt(&bl, " %04zx  ", off);
+                    for (k = 0; k < bpl; k++) {
+                        if (off + (size_t)k < rec->fm.caplen)
+                            lb_fmt(&bl, "%02x ", (unsigned)rec->data[off + (size_t)k]);
+                        else
+                            lb_text(&bl, "   ");
+                        if (k == bpl / 2 - 1)
+                            lb_char(&bl, ' ');
+                    }
+                    lb_char(&bl, ' ');
+                    for (k = 0; k < bpl && off + (size_t)k < rec->fm.caplen; k++) {
+                        unsigned char c = rec->data[off + (size_t)k];
+                        lb_char(&bl, (c >= 32 && c < 127) ? (char)c : '.');
+                    }
+                }
+                tui_put_line(&out, bytes_top_row + i, &bl);
+            }
+        }
+    }
+
+    /* ---- bottom line ---- */
+    {
+        LineBuf l;
+        lb_init(&l, st->cols);
+        if (st->prompt_mode != 0) {
+            lb_sgr(&l, "\x1b[1m");
+            lb_text(&l, st->prompt_mode == 1 ? "Filter: " : "Go to frame: ");
+            lb_sgr(&l, CW_RESET);
+            lb_text(&l, st->prompt);
+            lb_text(&l, "\x1b[7m \x1b[0m   (Enter to apply, Esc to cancel)");
+        } else if (st->message[0] != '\0') {
+            lb_sgr(&l, "\x1b[33m");
+            lb_text(&l, st->message);
+            lb_sgr(&l, CW_RESET);
+        } else {
+            lb_sgr(&l, "\x1b[2m");
+            lb_text(&l, " q quit  ↑/↓ select  Tab pane  f filter  c clear  s stats  F follow  L streams  g goto  ? help");
+            lb_sgr(&l, CW_RESET);
+        }
+        tui_put_line(&out, st->rows, &l);
+    }
+    write(STDOUT_FILENO, out.data, out.len);
+    cwstr_free(&out);
+}
+
+static int tui_read_key(int timeout_ms) {
+    fd_set rfds;
+    struct timeval tv;
+    unsigned char ch;
+    FD_ZERO(&rfds);
+    FD_SET(STDIN_FILENO, &rfds);
+    tv.tv_sec = timeout_ms / 1000;
+    tv.tv_usec = (timeout_ms % 1000) * 1000;
+    if (select(STDIN_FILENO + 1, &rfds, (fd_set *)0, (fd_set *)0, &tv) <= 0)
+        return -1;
+    if (read(STDIN_FILENO, &ch, 1) != 1)
+        return -1;
+    if (ch == 27) {
+        unsigned char seq[8];
+        int n = 0;
+        for (;;) {
+            fd_set r2;
+            struct timeval t2;
+            FD_ZERO(&r2);
+            FD_SET(STDIN_FILENO, &r2);
+            t2.tv_sec = 0;
+            t2.tv_usec = 30000;
+            if (select(STDIN_FILENO + 1, &r2, (fd_set *)0, (fd_set *)0, &t2) <= 0)
+                break;
+            if (read(STDIN_FILENO, &seq[n], 1) != 1)
+                break;
+            n++;
+            if (n >= 8)
+                break;
+            if (n >= 2 && (seq[n - 1] == '~' || (seq[n - 1] >= '@' && seq[n - 1] <= 'Z')))
+                break;
+        }
+        if (n == 0)
+            return K_ESC;
+        if (seq[0] == '[' || seq[0] == 'O') {
+            if (n >= 2) {
+                if (seq[1] == 'A') return K_UP;
+                if (seq[1] == 'B') return K_DOWN;
+                if (seq[1] == 'C') return K_RIGHT;
+                if (seq[1] == 'D') return K_LEFT;
+                if (seq[1] == 'H') return K_HOME;
+                if (seq[1] == 'F') return K_END;
+                if (seq[1] >= '1' && seq[1] <= '9') {
+                    int num = seq[1] - '0';
+                    if (n >= 3 && seq[2] >= '0' && seq[2] <= '9')
+                        num = num * 10 + (seq[2] - '0');
+                    if (num == 5) return K_PGUP;
+                    if (num == 6) return K_PGDN;
+                    if (num == 1 || num == 7) return K_HOME;
+                    if (num == 4 || num == 8) return K_END;
+                    if (num == 15) return K_STAB;
+                    if (num == 3) return K_ESC;
+                }
+            }
+            return K_ESC;
+        }
+        return K_ESC;
+    }
+    if (ch == '\r' || ch == '\n')
+        return K_ENTER;
+    if (ch == '\t')
+        return K_TAB;
+    if (ch == 127 || ch == 8)
+        return K_BACKSPACE;
+    return (int)ch;
+}
+
+static void tui_scroll(TuiState *st, int delta) {
+    int total_lines;
+    int usable;
+    if (st->overlay != OV_NONE) {
+        total_lines = 1;
+        if (st->overlay_text.data != (char *)0) {
+            const char *p;
+            for (p = st->overlay_text.data; *p != '\0'; p++) {
+                if (*p == '\n')
+                    total_lines++;
+            }
+        }
+        usable = st->rows - 2;
+        st->overlay_top += delta;
+        if (st->overlay_top > total_lines - usable)
+            st->overlay_top = total_lines - usable;
+        if (st->overlay_top < 0)
+            st->overlay_top = 0;
+        return;
+    }
+    if (st->focus == 0) {
+        st->sel += delta;
+        if (st->sel < 0)
+            st->sel = 0;
+        if (st->sel >= st->nvis)
+            st->sel = st->nvis > 0 ? st->nvis - 1 : 0;
+        st->detail_sel = 0;
+        st->detail_top = 0;
+        st->bytes_top = 0;
+        st->tree_packet = -1;
+    } else if (st->focus == 1) {
+        st->detail_sel += delta;
+        if (st->detail_sel < 0)
+            st->detail_sel = 0;
+        if (st->detail_sel >= st->tree.count)
+            st->detail_sel = st->tree.count > 0 ? st->tree.count - 1 : 0;
+    } else {
+        st->bytes_top += delta;
+        if (st->bytes_top < 0)
+            st->bytes_top = 0;
+    }
+}
+
+static void tui_handle_key(TuiState *st, int key) {
+    int items = st->list_items > 0 ? st->list_items : 1;
+    if (st->prompt_mode != 0) {
+        if (key == K_ESC) {
+            st->prompt_mode = 0;
+            st->message[0] = '\0';
+            return;
+        }
+        if (key == K_BACKSPACE) {
+            if (st->prompt_len > 0) {
+                st->prompt_len--;
+                st->prompt[st->prompt_len] = '\0';
+            }
+            return;
+        }
+        if (key == K_ENTER) {
+            if (st->prompt_mode == 1) {
+                Filter probe;
+                if (!probe.compile(st->prompt)) {
+                    snprintf(st->message, sizeof(st->message), "Invalid filter: %s", probe.error());
+                } else if (!st->filter.compile(st->prompt)) {
+                    snprintf(st->message, sizeof(st->message), "Invalid filter: %s", st->filter.error());
+                } else {
+                    st->sel = 0;
+                    st->top = 0;
+                    st->tree_packet = -1;
+                    tui_refresh_visible(st);
+                    snprintf(st->message, sizeof(st->message), "Filter applied: %d of %zu packets match", st->nvis, st->pl->count);
+                }
+            } else if (st->prompt_mode == 2) {
+                long want = strtol(st->prompt, (char **)0, 10);
+                int i;
+                int found = 0;
+                for (i = 0; i < st->nvis; i++) {
+                    if ((long)st->pl->items[st->vis[i]].fm.number == want) {
+                        st->sel = i;
+                        st->detail_sel = 0;
+                        st->detail_top = 0;
+                        st->bytes_top = 0;
+                        st->tree_packet = -1;
+                        found = 1;
+                        break;
+                    }
+                }
+                if (!found)
+                    snprintf(st->message, sizeof(st->message), "Frame %ld is not in the current view", want);
+            }
+            st->prompt_mode = 0;
+            return;
+        }
+        if (key >= 32 && key < 127) {
+            if (st->prompt_len + 1 < (int)sizeof(st->prompt)) {
+                st->prompt[st->prompt_len++] = (char)key;
+                st->prompt[st->prompt_len] = '\0';
+            }
+        }
+        return;
+    }
+    if (st->overlay != OV_NONE) {
+        if (st->overlay == OV_STATS) {
+            if (key == '1') { st->overlay_top = 0; tui_build_stats(st, STATS_SUMMARY); return; }
+            if (key == '2') { st->overlay_top = 0; tui_build_stats(st, STATS_HIERARCHY); return; }
+            if (key == '3') { st->overlay_top = 0; tui_build_stats(st, STATS_CONV); return; }
+            if (key == '4') { st->overlay_top = 0; tui_build_stats(st, STATS_ENDPOINTS); return; }
+            if (key == '5') { st->overlay_top = 0; tui_build_stats(st, STATS_IO); return; }
+            if (key == 'n') { st->overlay_top = 0; tui_build_stats(st, (st->stats_kind + 1) % 5); return; }
+            if (key == 'p') { st->overlay_top = 0; tui_build_stats(st, (st->stats_kind + 4) % 5); return; }
+        }
+        if (st->overlay == OV_FOLLOW && (key == 't' || key == 'T')) {
+            st->follow_hex = !st->follow_hex;
+            tui_overlay_refresh(st);
+            return;
+        }
+        if (key == 'j' || key == K_DOWN) { tui_scroll(st, 1); return; }
+        if (key == 'k' || key == K_UP) { tui_scroll(st, -1); return; }
+        if (key == ' ' || key == K_PGDN) { tui_scroll(st, st->rows - 6); return; }
+        if (key == 'b' || key == K_PGUP) { tui_scroll(st, -(st->rows - 6)); return; }
+        if (key == 3) { st->quit = 1; return; }
+        st->overlay = OV_NONE;
+        st->overlay_top = 0;
+        return;
+    }
+    switch (key) {
+    case 'q':
+    case 3:
+        st->quit = 1;
+        return;
+    case 'j':
+    case K_DOWN:
+        tui_scroll(st, 1);
+        return;
+    case 'k':
+    case K_UP:
+        tui_scroll(st, -1);
+        return;
+    case ' ':
+    case K_PGDN:
+        tui_scroll(st, items);
+        return;
+    case 'b':
+    case K_PGUP:
+        tui_scroll(st, -items);
+        return;
+    case K_HOME:
+        if (st->focus == 0) {
+            st->sel = 0;
+            st->detail_sel = 0;
+            st->bytes_top = 0;
+            st->tree_packet = -1;
+        } else if (st->focus == 1) {
+            st->detail_sel = 0;
+        } else {
+            st->bytes_top = 0;
+        }
+        return;
+    case K_END:
+        if (st->focus == 0) {
+            st->sel = st->nvis > 0 ? st->nvis - 1 : 0;
+            st->detail_sel = 0;
+            st->bytes_top = 0;
+            st->tree_packet = -1;
+        } else if (st->focus == 1) {
+            st->detail_sel = st->tree.count > 0 ? st->tree.count - 1 : 0;
+        }
+        return;
+    case K_TAB:
+        st->focus = (st->focus + 1) % 3;
+        return;
+    case K_STAB:
+        st->focus = (st->focus + 2) % 3;
+        return;
+    case '1':
+        st->focus = 0;
+        return;
+    case '2':
+        st->focus = 1;
+        return;
+    case '3':
+        st->focus = 2;
+        return;
+    case 'f':
+    case '/':
+        st->prompt_mode = 1;
+        st->prompt[0] = '\0';
+        st->prompt_len = 0;
+        st->message[0] = '\0';
+        return;
+    case 'c':
+        st->filter.compile("");
+        st->sel = 0;
+        st->top = 0;
+        st->tree_packet = -1;
+        tui_refresh_visible(st);
+        snprintf(st->message, sizeof(st->message), "Filter cleared: %d packets", st->nvis);
+        return;
+    case 'g':
+        st->prompt_mode = 2;
+        st->prompt[0] = '\0';
+        st->prompt_len = 0;
+        st->message[0] = '\0';
+        return;
+    case 's':
+        tui_build_stats(st, st->stats_kind);
+        st->overlay = OV_STATS;
+        st->overlay_top = 0;
+        st->message[0] = '\0';
+        return;
+    case 'F':
+        tui_open_follow(st);
+        return;
+    case 'L': {
+        TcpStream *streams = (TcpStream *)0;
+        int n = tcp_streams_build(st->pl, st->vis, st->nvis, &streams);
+        cwstr_clear(&st->overlay_text);
+        streams_render(streams, n, &st->overlay_text);
+        tcp_streams_free(streams, n);
+        st->overlay = OV_STREAMS;
+        st->overlay_top = 0;
+        return;
+    }
+    case '?':
+    case 'h':
+        cwstr_clear(&st->overlay_text);
+        tui_help_text(&st->overlay_text);
+        st->overlay = OV_HELP;
+        st->overlay_top = 0;
+        return;
+    default:
+        return;
+    }
+}
+
+static void tui_pump_capture(TuiState *st) {
+    int guard = 0;
+    if (st->cap == (Capture *)0 || st->cap_done)
+        return;
+    while (guard < 256) {
+        PcapPacket pkt;
+        int r;
+        memset(&pkt, 0, sizeof(pkt));
+        if (st->max_packets > 0 && st->pl->count >= st->max_packets) {
+            st->cap_done = 1;
+            return;
+        }
+        r = capture_next(st->cap, &pkt, 0);
+        if (r <= 0) {
+            if (r < 0) {
+                st->cap_done = 1;
+                snprintf(st->message, sizeof(st->message), "Capture stopped: %s", st->cap->error);
+            }
+            return;
+        }
+        pl_push_owned(st->pl, &pkt, st->cap->linktype);
+        st->cap_new = 1;
+        guard++;
+    }
+}
+
+static int tui_run(PacketList *pl, const char *source, const char *initial_filter, Capture *cap, uint32_t max_packets, int start_frame) {
+    struct termios orig;
+    struct termios raw;
+    TuiState st;
+    int ok = 0;
+    int guard = 0;
+    memset(&st, 0, sizeof(st));
+    st.pl = pl;
+    snprintf(st.source, sizeof(st.source), "%s", source);
+    st.color = 1;
+    cwstr_init(&st.overlay_text);
+    st.tree_packet = -1;
+    st.follow_idx = -1;
+    st.stats_kind = STATS_HIERARCHY;
+    st.cap = cap;
+    st.max_packets = max_packets;
+    if (!st.filter.compile(initial_filter == (const char *)0 ? "" : initial_filter)) {
+        fprintf(stderr, CW_NAME ": invalid filter: %s\n", st.filter.error());
+        cwstr_free(&st.overlay_text);
+        return 2;
+    }
+    tui_get_size(&st);
+    tui_layout(&st);
+    tui_refresh_visible(&st);
+    if (start_frame > 0) {
+        int i;
+        for (i = 0; i < st.nvis; i++) {
+            if ((int)pl->items[st.vis[i]].fm.number == start_frame) {
+                st.sel = i;
+                break;
+            }
+        }
+    }
+    if (tcgetattr(STDIN_FILENO, &orig) != 0) {
+        fprintf(stderr, CW_NAME ": TUI needs a terminal on stdin\n");
+        cwstr_free(&st.overlay_text);
+        return 1;
+    }
+    raw = orig;
+    raw.c_lflag &= (tcflag_t)~(ICANON | ECHO | ISIG);
+    raw.c_iflag &= (tcflag_t)~(IXON | ICRNL);
+    raw.c_cc[VMIN] = 0;
+    raw.c_cc[VTIME] = 0;
+    tcsetattr(STDIN_FILENO, TCSANOW, &raw);
+    write(STDOUT_FILENO, "\x1b[?1049h\x1b[?25l\x1b[2J", 18);
+    for (;;) {
+        if (st.cap != (Capture *)0 && !st.cap_done) {
+            tui_pump_capture(&st);
+            if (st.cap_new) {
+                st.cap_new = 0;
+                tui_refresh_visible(&st);
+            }
+        }
+        tui_draw(&st);
+        {
+            int key = tui_read_key(st.cap != (Capture *)0 && !st.cap_done ? 100 : 1000 * 60 * 5);
+            if (key >= 0) {
+                if (st.message[0] != '\0' && st.prompt_mode == 0 && st.overlay == OV_NONE)
+                    st.message[0] = '\0';
+                tui_handle_key(&st, key);
+            }
+        }
+        if (st.quit)
+            break;
+        guard++;
+    }
+    write(STDOUT_FILENO, "\x1b[0m\x1b[?25h\x1b[?1049l", 18);
+    tcsetattr(STDIN_FILENO, TCSANOW, &orig);
+    if (st.vis != (int *)0)
+        free(st.vis);
+    cwstr_free(&st.overlay_text);
+    ok = 0;
+    return ok;
+}
+
+#endif

@@ -1,0 +1,9 @@
+single $HOME `x` "q"
+double 'q' $literal "quoted" \
+[a b]
+[a b]
+a b
+<a b>
+<a>
+<b>
+end

@@ -1,0 +1,359 @@
+/* cwireshark — live capture.
+ *
+ * macOS captures through the /dev/bpf* character devices (no libpcap needed;
+ * the device nodes need root or membership in the access_bpf group).
+ * Linux captures through an AF_PACKET raw socket.  Other platforms return a
+ * clear "not supported" error.
+ */
+#ifndef CW_CAPTURE_HP
+#define CW_CAPTURE_HP
+
+#include "common.hp"
+#include "pcap.hp"
+
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <sys/ioctl.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#ifdef __APPLE__
+#include <net/bpf.h>
+#endif
+
+#ifdef __linux__
+#include <linux/if_ether.h>
+#include <linux/if_packet.h>
+#include <net/ethernet.h>
+#endif
+
+resource struct Capture {
+    int fd;
+    int platform; /* 1 = BPF (macOS), 2 = AF_PACKET (Linux) */
+    char iface[64];
+    uint32_t linktype;
+    uint32_t snaplen;
+    int promisc;
+    uint64_t received;
+    uint8_t *raw;
+    size_t raw_cap;
+    size_t raw_len;
+    size_t raw_off;
+    char error[256];
+};
+
+void Capture_drop(Capture *self) {
+    if (self->fd >= 0) {
+        close(self->fd);
+        self->fd = -1;
+    }
+    if (self->raw != (uint8_t *)0) {
+        free(self->raw);
+        self->raw = (uint8_t *)0;
+    }
+}
+
+static Capture capture_unsupported(const char *msg) {
+    Capture c;
+    memset(&c, 0, sizeof(c));
+    c.fd = -1;
+    snprintf(c.error, sizeof(c.error), "%s", msg);
+    return c;
+}
+
+#ifdef __APPLE__
+
+static int capture_open_bpf(Capture *c) {
+    int i;
+    int last_errno = 0;
+    for (i = 0; i < 256; i++) {
+        char path[32];
+        int fd;
+        uint32_t blen = 1u << 20;
+        uint32_t blen_out = 0;
+        socklen_t blen_len = sizeof(blen_out);
+        struct ifreq ifr;
+        uint32_t dlt = 0;
+        socklen_t dlt_len = sizeof(dlt);
+        int on = 1;
+        snprintf(path, sizeof(path), "/dev/bpf%d", i);
+        fd = open(path, O_RDWR);
+        if (fd < 0) {
+            last_errno = errno;
+            if (errno == ENOENT)
+                break;
+            continue;
+        }
+        (void)ioctl(fd, BIOCSBLEN, &blen);
+        memset(&ifr, 0, sizeof(ifr));
+        snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", c->iface);
+        if (ioctl(fd, BIOCSETIF, &ifr) < 0) {
+            last_errno = errno;
+            close(fd);
+            if (errno == ENODEV || errno == ENXIO)
+                break;
+            continue;
+        }
+        (void)ioctl(fd, BIOCIMMEDIATE, &on);
+        (void)ioctl(fd, BIOCSHDRCMPLT, &on);
+        if (c->promisc)
+            (void)ioctl(fd, BIOCPROMISC, &on);
+        if (ioctl(fd, BIOCGDLT, &dlt) < 0) {
+            last_errno = errno;
+            close(fd);
+            continue;
+        }
+        if (ioctl(fd, BIOCGBLEN, &blen_out) < 0 || blen_out == 0)
+            blen_out = blen;
+        c->fd = fd;
+        c->platform = 1;
+        c->linktype = dlt;
+        c->raw_cap = blen_out < 65536 ? 65536 : (size_t)blen_out;
+        c->raw = (uint8_t *)cw_xmalloc(c->raw_cap);
+        c->raw_len = 0;
+        c->raw_off = 0;
+        return 0;
+    }
+    if (last_errno == EACCES || last_errno == EPERM)
+        snprintf(c->error, sizeof(c->error), "permission denied opening /dev/bpf (run as root or join the access_bpf group)");
+    else if (last_errno != 0)
+        snprintf(c->error, sizeof(c->error), "cannot capture on '%s': %s", c->iface, strerror(last_errno));
+    else
+        snprintf(c->error, sizeof(c->error), "no BPF devices available for '%s'", c->iface);
+    return -1;
+}
+
+#endif
+
+#ifdef __linux__
+
+static int capture_open_afpacket(Capture *c) {
+    int fd;
+    int ifindex;
+    struct sockaddr_ll sll;
+    ifindex = (int)if_nametoindex(c->iface);
+    if (ifindex == 0) {
+        snprintf(c->error, sizeof(c->error), "cannot capture on '%s': no such interface", c->iface);
+        return -1;
+    }
+    fd = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL));
+    if (fd < 0) {
+        snprintf(c->error, sizeof(c->error), "cannot open AF_PACKET socket: %s%s", strerror(errno),
+                 errno == EPERM ? " (CAP_NET_RAW is required)" : "");
+        return -1;
+    }
+    memset(&sll, 0, sizeof(sll));
+    sll.sll_family = AF_PACKET;
+    sll.sll_protocol = htons(ETH_P_ALL);
+    sll.sll_ifindex = ifindex;
+    if (bind(fd, (const struct sockaddr *)&sll, sizeof(sll)) < 0) {
+        snprintf(c->error, sizeof(c->error), "cannot bind to '%s': %s", c->iface, strerror(errno));
+        close(fd);
+        return -1;
+    }
+    if (c->promisc) {
+        struct packet_mreq mreq;
+        memset(&mreq, 0, sizeof(mreq));
+        mreq.mr_ifindex = ifindex;
+        mreq.mr_type = PACKET_MR_PROMISC;
+        (void)setsockopt(fd, SOL_PACKET, PACKET_ADD_MEMBERSHIP, &mreq, sizeof(mreq));
+    }
+    c->fd = fd;
+    c->platform = 2;
+    c->linktype = 1;
+    c->raw_cap = 262144;
+    c->raw = (uint8_t *)cw_xmalloc(c->raw_cap);
+    c->raw_len = 0;
+    c->raw_off = 0;
+    return 0;
+}
+
+#endif
+
+static Capture capture_open(const char *iface, int promisc, uint32_t snaplen) {
+    Capture c;
+    memset(&c, 0, sizeof(c));
+    c.fd = -1;
+    snprintf(c.iface, sizeof(c.iface), "%s", iface);
+    c.promisc = promisc;
+    c.snaplen = snaplen;
+#ifdef __APPLE__
+    if (capture_open_bpf(&c) == 0)
+        return c;
+    return c;
+#endif
+#ifdef __linux__
+    if (capture_open_afpacket(&c) == 0)
+        return c;
+    return c;
+#endif
+#ifndef __APPLE__
+#ifndef __linux__
+    return capture_unsupported("live capture is only supported on macOS (BPF) and Linux (AF_PACKET) in this build");
+#endif
+#endif
+}
+
+/* Returns 1 for a packet, 0 on timeout, -1 on error/closed device. */
+static int capture_next(Capture *c, PcapPacket *out, int timeout_ms) {
+    if (c->fd < 0)
+        return -1;
+#ifdef __APPLE__
+    if (c->platform == 1) {
+        for (;;) {
+            if (c->raw_off + sizeof(struct bpf_hdr) <= c->raw_len) {
+                struct bpf_hdr hdr;
+                const uint8_t *bp = c->raw + c->raw_off;
+                memcpy(&hdr, bp, sizeof(hdr));
+                if (hdr.bh_hdrlen >= sizeof(hdr) && hdr.bh_caplen <= c->raw_len - c->raw_off - hdr.bh_hdrlen) {
+                    size_t adv = BPF_WORDALIGN((size_t)hdr.bh_hdrlen + (size_t)hdr.bh_caplen);
+                    out->ts_sec = (uint64_t)hdr.bh_tstamp.tv_sec;
+                    out->ts_nsec = (uint32_t)hdr.bh_tstamp.tv_usec * 1000u;
+                    out->caplen = hdr.bh_caplen;
+                    out->origlen = hdr.bh_datalen;
+                    if (out->caplen > c->snaplen && c->snaplen > 0) {
+                        /* keep as captured */
+                    }
+                    out->data = (uint8_t *)cw_xmalloc(out->caplen == 0 ? 1 : out->caplen);
+                    if (out->caplen > 0)
+                        memcpy(out->data, bp + hdr.bh_hdrlen, out->caplen);
+                    c->raw_off += adv;
+                    if (c->raw_off > c->raw_len)
+                        c->raw_off = c->raw_len;
+                    c->received++;
+                    return 1;
+                }
+                c->raw_off = c->raw_len;
+            }
+            {
+                fd_set rfds;
+                struct timeval tv;
+                int rv;
+                ssize_t n;
+                FD_ZERO(&rfds);
+                FD_SET(c->fd, &rfds);
+                tv.tv_sec = timeout_ms / 1000;
+                tv.tv_usec = (timeout_ms % 1000) * 1000;
+                rv = select(c->fd + 1, &rfds, (fd_set *)0, (fd_set *)0, timeout_ms < 0 ? (struct timeval *)0 : &tv);
+                if (rv == 0)
+                    return 0;
+                if (rv < 0) {
+                    if (errno == EINTR)
+                        return 0;
+                    snprintf(c->error, sizeof(c->error), "select failed: %s", strerror(errno));
+                    return -1;
+                }
+                n = read(c->fd, c->raw, c->raw_cap);
+                if (n <= 0) {
+                    if (errno == EINTR)
+                        continue;
+                    snprintf(c->error, sizeof(c->error), "read failed: %s", strerror(errno));
+                    return -1;
+                }
+                c->raw_len = (size_t)n;
+                c->raw_off = 0;
+            }
+        }
+    }
+#endif
+#ifdef __linux__
+    if (c->platform == 2) {
+        fd_set rfds;
+        struct timeval tv;
+        int rv;
+        ssize_t n;
+        struct timespec ts;
+        FD_ZERO(&rfds);
+        FD_SET(c->fd, &rfds);
+        tv.tv_sec = timeout_ms / 1000;
+        tv.tv_usec = (timeout_ms % 1000) * 1000;
+        rv = select(c->fd + 1, &rfds, (fd_set *)0, (fd_set *)0, timeout_ms < 0 ? (struct timeval *)0 : &tv);
+        if (rv == 0)
+            return 0;
+        if (rv < 0)
+            return errno == EINTR ? 0 : -1;
+        n = recv(c->fd, c->raw, c->raw_cap, 0);
+        if (n <= 0)
+            return errno == EINTR ? 0 : -1;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        out->ts_sec = (uint64_t)ts.tv_sec;
+        out->ts_nsec = (uint32_t)ts.tv_nsec;
+        out->caplen = (uint32_t)n;
+        out->origlen = (uint32_t)n;
+        out->data = (uint8_t *)cw_xmalloc(out->caplen == 0 ? 1 : out->caplen);
+        if (out->caplen > 0)
+            memcpy(out->data, c->raw, out->caplen);
+        c->received++;
+        return 1;
+    }
+#endif
+    (void)timeout_ms;
+    (void)out;
+    return -1;
+}
+
+typedef struct IfaceRow {
+    char name[IFNAMSIZ + 1];
+    char addr[64];
+    unsigned int flags;
+} IfaceRow;
+
+static void capture_list_interfaces(CWStr *out) {
+    struct ifaddrs *list = (struct ifaddrs *)0;
+    struct ifaddrs *it;
+    IfaceRow rows[64];
+    int n = 0;
+    int i;
+    if (getifaddrs(&list) != 0) {
+        cwstr_printf(out, "cannot enumerate interfaces: %s\n", strerror(errno));
+        return;
+    }
+    for (it = list; it != (struct ifaddrs *)0 && n < 64; it = it->ifa_next) {
+        int found = -1;
+        char addr[64];
+        addr[0] = '\0';
+        if (it->ifa_addr == (struct sockaddr *)0)
+            continue;
+        for (i = 0; i < n; i++) {
+            if (strcmp(rows[i].name, it->ifa_name) == 0) {
+                found = i;
+                break;
+            }
+        }
+        if (found < 0) {
+            found = n++;
+            memset(&rows[found], 0, sizeof(rows[found]));
+            snprintf(rows[found].name, sizeof(rows[found].name), "%s", it->ifa_name);
+            rows[found].flags = it->ifa_flags;
+        }
+        if (it->ifa_addr->sa_family == AF_INET && rows[found].addr[0] == '\0') {
+            struct sockaddr_in *sin = (struct sockaddr_in *)it->ifa_addr;
+            if (inet_ntop(AF_INET, &sin->sin_addr, addr, sizeof(addr)) != (const char *)0)
+                snprintf(rows[found].addr, sizeof(rows[found].addr), "%s", addr);
+        }
+    }
+    freeifaddrs(list);
+    cwstr_puts(out, "Interfaces:\n");
+    cwstr_printf(out, "  %-10s %-16s %-24s %8s\n", "Name", "IPv4 address", "Flags", "MTU");
+    for (i = 0; i < n; i++) {
+        char flags[64];
+        size_t used = 0;
+        flags[0] = '\0';
+        if ((rows[i].flags & IFF_UP) != 0)
+            used += (size_t)snprintf(flags + used, sizeof(flags) - used, "up");
+        if ((rows[i].flags & IFF_LOOPBACK) != 0)
+            used += (size_t)snprintf(flags + used, sizeof(flags) - used, "%sloopback", used > 0 ? "," : "");
+        if ((rows[i].flags & IFF_RUNNING) != 0)
+            used += (size_t)snprintf(flags + used, sizeof(flags) - used, "%srunning", used > 0 ? "," : "");
+        if ((rows[i].flags & IFF_PROMISC) != 0)
+            (void)snprintf(flags + used, sizeof(flags) - used, "%spromisc", used > 0 ? "," : "");
+        cwstr_printf(out, "  %-10s %-16s %-24s %8u\n", rows[i].name, rows[i].addr[0] == '\0' ? "-" : rows[i].addr, flags,
+                     (unsigned)if_nametoindex(rows[i].name) == 0 ? 0u : 0u);
+    }
+}
+
+#endif

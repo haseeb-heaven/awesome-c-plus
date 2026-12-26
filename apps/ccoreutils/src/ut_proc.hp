@@ -1,0 +1,981 @@
+/* Process-spawning utilities: find, xargs. */
+#ifndef CCOREUTILS_UT_PROC_HP
+#define CCOREUTILS_UT_PROC_HP
+
+#include "ut_text2.hp"
+
+/* ============================== find ================================== */
+
+enum FindKind {
+    FK_NAME = 1, FK_INAME, FK_PATH, FK_TYPE, FK_MAXDEPTH, FK_MINDEPTH,
+    FK_SIZE, FK_EMPTY, FK_PRINT, FK_PRINT0, FK_DELETE, FK_EXEC,
+    FK_AND, FK_OR, FK_NOT, FK_TRUE, FK_FALSE, FK_PERM
+};
+
+typedef struct FindNode {
+    int kind;
+    int left;
+    int right;
+    char *arg;
+    long long num;
+    char unit;
+    int exec_word_start;
+    int exec_word_count;
+    int exec_batch;
+} FindNode;
+
+class FindNodes {
+    FindNode *items;
+    size_t count;
+    size_t cap;
+
+    void init(void) { this->items = (FindNode *)0; this->count = 0; this->cap = 0; }
+    size_t size(void) { return this->count; }
+    FindNode *at(size_t i) {
+        if (i >= this->count) return (FindNode *)0;
+        return &this->items[i];
+    }
+    int push(const FindNode *n) {
+        if (this->count >= this->cap) {
+            size_t next = this->cap == 0 ? (size_t)32 : this->cap * 2u;
+            void *g = stdlib_realloc(this->items, next * sizeof(FindNode));
+            if (g == (void *)0) return -1;
+            this->items = (FindNode *)g;
+            this->cap = next;
+        }
+        this->items[this->count] = *n;
+        this->count += 1u;
+        return (int)this->count - 1;
+    }
+    void drop(void) {
+        size_t i;
+        for (i = 0; i < this->count; i++) {
+            if (this->items[i].arg != (char *)0)
+                stdlib_release(this->items[i].arg);
+        }
+        if (this->items != (FindNode *)0) stdlib_release(this->items);
+        this->items = (FindNode *)0;
+        this->count = 0;
+        this->cap = 0;
+    }
+};
+
+typedef struct FindState {
+    FindNodes *nodes;
+    StrVec *exec_words;
+    int maxdepth;
+    int mindepth;
+    int has_delete;
+    int has_action;
+    int rc;
+    int depth_first;
+    char *start_path;
+} FindState;
+
+class FindParser {
+    char **argv;
+    int argc;
+    int pos;
+    FindNodes nodes;
+    StrVec exec_words;
+    int failed;
+
+    void init(char **a, int n, int start) {
+        this->argv = a;
+        this->argc = n;
+        this->pos = start;
+        this->failed = 0;
+        this->nodes.init();
+        this->exec_words.init();
+    }
+
+    const char *peek(void) {
+        if (this->pos >= this->argc)
+            return (const char *)0;
+        return cc_argv_get(this->argv, this->pos);
+    }
+
+    int add_node(const FindNode *n) {
+        int id = this->nodes.push(n);
+        if (id < 0)
+            this->failed = 1;
+        return id;
+    }
+
+    int parse_primary(void) {
+        const char *tok = this->peek();
+        FindNode n;
+        memset(&n, 0, sizeof(n));
+        n.left = -1;
+        n.right = -1;
+        if (tok == (const char *)0) {
+            this->failed = 1;
+            return -1;
+        }
+        if (strcmp(tok, "(") == 0) {
+            int sub;
+            this->pos += 1;
+            sub = this->parse_or();
+            tok = this->peek();
+            if (tok == (const char *)0 || strcmp(tok, ")") != 0) {
+                this->failed = 1;
+                return -1;
+            }
+            this->pos += 1;
+            return sub;
+        }
+        if (strcmp(tok, "-name") == 0 || strcmp(tok, "-iname") == 0 ||
+            strcmp(tok, "-path") == 0 || strcmp(tok, "-type") == 0 ||
+            strcmp(tok, "-size") == 0 || strcmp(tok, "-perm") == 0) {
+            const char *val;
+            const char *opt = tok;
+            this->pos += 1;
+            val = this->peek();
+            if (val == (const char *)0) {
+                this->failed = 1;
+                return -1;
+            }
+            this->pos += 1;
+            if (strcmp(opt, "-name") == 0) n.kind = FK_NAME;
+            else if (strcmp(opt, "-iname") == 0) n.kind = FK_INAME;
+            else if (strcmp(opt, "-path") == 0) n.kind = FK_PATH;
+            else if (strcmp(opt, "-type") == 0) n.kind = FK_TYPE;
+            else if (strcmp(opt, "-perm") == 0) n.kind = FK_PERM;
+            else {
+                const char *p = val;
+                int sign = 0;
+                n.kind = FK_SIZE;
+                if (*p == '+') { sign = 1; p += 1; }
+                else if (*p == '-') { sign = -1; p += 1; }
+                n.num = strtoll(p, (char **)0, 10);
+                n.unit = 'b';
+                while (*p != '\0' && (*p < '0' || *p > '9'))
+                    p += 1;
+                if (*p != '\0')
+                    n.unit = *p;
+                n.exec_batch = sign;
+            }
+            n.arg = cc_strdup(val);
+            return this->add_node(&n);
+        }
+        if (strcmp(tok, "-maxdepth") == 0 || strcmp(tok, "-mindepth") == 0) {
+            const char *val;
+            long long v = 0;
+            int kind = strcmp(tok, "-maxdepth") == 0 ? FK_MAXDEPTH : FK_MINDEPTH;
+            this->pos += 1;
+            val = this->peek();
+            if (val == (const char *)0 || cc_parse_long(val, &v) != 0 || v < 0) {
+                this->failed = 1;
+                return -1;
+            }
+            this->pos += 1;
+            n.kind = kind;
+            n.num = v;
+            return this->add_node(&n);
+        }
+        if (strcmp(tok, "-exec") == 0) {
+            int start_word = (int)this->exec_words.size();
+            int count = 0;
+            int batch = 0;
+            this->pos += 1;
+            while (this->pos < this->argc) {
+                const char *w = cc_argv_get(this->argv, this->pos);
+                this->pos += 1;
+                if (strcmp(w, ";") == 0) {
+                    break;
+                }
+                if (strcmp(w, "+") == 0) {
+                    batch = 1;
+                    break;
+                }
+                this->exec_words.push(w);
+                count += 1;
+            }
+            if (count == 0) {
+                this->failed = 1;
+                return -1;
+            }
+            n.kind = FK_EXEC;
+            n.exec_word_start = start_word;
+            n.exec_word_count = count;
+            n.exec_batch = batch;
+            return this->add_node(&n);
+        }
+        if (strcmp(tok, "-print") == 0) {
+            this->pos += 1;
+            n.kind = FK_PRINT;
+            return this->add_node(&n);
+        }
+        if (strcmp(tok, "-print0") == 0) {
+            this->pos += 1;
+            n.kind = FK_PRINT0;
+            return this->add_node(&n);
+        }
+        if (strcmp(tok, "-delete") == 0) {
+            this->pos += 1;
+            n.kind = FK_DELETE;
+            return this->add_node(&n);
+        }
+        if (strcmp(tok, "-empty") == 0) {
+            this->pos += 1;
+            n.kind = FK_EMPTY;
+            return this->add_node(&n);
+        }
+        if (strcmp(tok, "-true") == 0) {
+            this->pos += 1;
+            n.kind = FK_TRUE;
+            return this->add_node(&n);
+        }
+        if (strcmp(tok, "-false") == 0) {
+            this->pos += 1;
+            n.kind = FK_FALSE;
+            return this->add_node(&n);
+        }
+        this->failed = 1;
+        return -1;
+    }
+
+    int parse_not(void) {
+        const char *tok = this->peek();
+        if (tok != (const char *)0 && (strcmp(tok, "!") == 0 || strcmp(tok, "-not") == 0)) {
+            FindNode n;
+            int child;
+            this->pos += 1;
+            child = this->parse_not();
+            if (child < 0)
+                return -1;
+            memset(&n, 0, sizeof(n));
+            n.kind = FK_NOT;
+            n.left = child;
+            n.right = -1;
+            return this->add_node(&n);
+        }
+        return this->parse_primary();
+    }
+
+    int parse_and(void) {
+        int left = this->parse_not();
+        if (left < 0)
+            return -1;
+        while (1) {
+            const char *tok = this->peek();
+            FindNode n;
+            int right;
+            if (tok == (const char *)0 || strcmp(tok, ")") == 0 || strcmp(tok, "-o") == 0 || strcmp(tok, "-or") == 0)
+                break;
+            if (strcmp(tok, "-a") == 0 || strcmp(tok, "-and") == 0)
+                this->pos += 1;
+            right = this->parse_not();
+            if (right < 0)
+                return -1;
+            memset(&n, 0, sizeof(n));
+            n.kind = FK_AND;
+            n.left = left;
+            n.right = right;
+            left = this->add_node(&n);
+            if (left < 0)
+                return -1;
+        }
+        return left;
+    }
+
+    int parse_or(void) {
+        int left = this->parse_and();
+        if (left < 0)
+            return -1;
+        while (1) {
+            const char *tok = this->peek();
+            FindNode n;
+            int right;
+            if (tok == (const char *)0 || (strcmp(tok, "-o") != 0 && strcmp(tok, "-or") != 0))
+                break;
+            this->pos += 1;
+            right = this->parse_and();
+            if (right < 0)
+                return -1;
+            memset(&n, 0, sizeof(n));
+            n.kind = FK_OR;
+            n.left = left;
+            n.right = right;
+            left = this->add_node(&n);
+            if (left < 0)
+                return -1;
+        }
+        return left;
+    }
+};
+
+static int find_exec(const FindState *state, const FindNode *node, const char *path) {
+    StrVec words = StrVec();
+    int i;
+    int rc = 0;
+    words.init();
+    for (i = 0; i < node->exec_word_count; i++) {
+        const char *w = state->exec_words->at((size_t)(node->exec_word_start + i));
+        if (strstr(w, "{}") != (const char *)0) {
+            Buf b = Buf();
+            const char *p = w;
+            b.init();
+            while (*p != '\0') {
+                if (p[0] == '{' && p[1] == '}') {
+                    b.append_str(path);
+                    p += 2;
+                } else {
+                    b.append_c(*p);
+                    p += 1;
+                }
+            }
+            words.push(b.data() != (const char *)0 ? b.data() : "");
+            b.drop();
+        } else {
+            words.push(w);
+        }
+    }
+    {
+        size_t n = words.size();
+        char **cargv = (char **)stdlib_alloc((n + 1u) * sizeof(char *));
+        if (cargv == (char **)0) {
+            words.drop();
+            return 0;
+        }
+        for (i = 0; i < (int)n; i++)
+            cargv[i] = (char *)words.at((size_t)i);
+        cargv[n] = (char *)0;
+        {
+            pid_t pid = fork();
+            if (pid == 0) {
+                execvp(cargv[0], cargv);
+                fprintf(stderr, "%s: %s: %s\n", cc_prog, cargv[0], strerror(errno));
+                _exit(127);
+            }
+            if (pid < 0) {
+                cc_errno("fork");
+            } else {
+                int st = 0;
+                if (waitpid(pid, &st, 0) < 0) {
+                    cc_errno("waitpid");
+                } else if (WIFEXITED(st)) {
+                    rc = WEXITSTATUS(st) == 0 ? 1 : 0;
+                }
+            }
+        }
+        stdlib_release(cargv);
+    }
+    words.drop();
+    return rc;
+}
+
+static int find_eval(const FindState *state, int node_id, const char *path,
+                     const char *base, const struct stat *st, const char *stype,
+                     int depth) {
+    const FindNode *n;
+    if (node_id < 0)
+        return 0;
+    n = state->nodes->at((size_t)node_id);
+    if (n == (const FindNode *)0)
+        return 0;
+    switch (n->kind) {
+        case FK_AND:
+            return find_eval(state, n->left, path, base, st, stype, depth) &&
+                   find_eval(state, n->right, path, base, st, stype, depth);
+        case FK_OR:
+            return find_eval(state, n->left, path, base, st, stype, depth) ||
+                   find_eval(state, n->right, path, base, st, stype, depth);
+        case FK_NOT:
+            return !find_eval(state, n->left, path, base, st, stype, depth);
+        case FK_TRUE:
+            return 1;
+        case FK_FALSE:
+            return 0;
+        case FK_NAME:
+            return fnmatch(n->arg, base, 0) == 0;
+        case FK_INAME:
+#ifdef FNM_CASEFOLD
+            return fnmatch(n->arg, base, FNM_CASEFOLD) == 0;
+#else
+            return fnmatch(n->arg, base, 0) == 0;
+#endif
+        case FK_PATH:
+            return fnmatch(n->arg, path, 0) == 0;
+        case FK_TYPE:
+            if (n->arg == (const char *)0 || n->arg[1] != '\0')
+                return 0;
+            return n->arg[0] == stype[0];
+        case FK_MAXDEPTH:
+            return depth <= (int)n->num;
+        case FK_MINDEPTH:
+            return depth >= (int)n->num;
+        case FK_EMPTY: {
+            if (S_ISDIR(st->st_mode)) {
+                DIR *dp = opendir(path);
+                struct dirent *de;
+                int empty = 1;
+                if (dp == (DIR *)0)
+                    return 0;
+                while ((de = readdir(dp)) != (struct dirent *)0) {
+                    if (strcmp(de->d_name, ".") != 0 && strcmp(de->d_name, "..") != 0) {
+                        empty = 0;
+                        break;
+                    }
+                }
+                closedir(dp);
+                return empty;
+            }
+            return st->st_size == 0;
+        }
+        case FK_SIZE: {
+            unsigned long long bytes;
+            unsigned long long target;
+            if (n->unit == 'c') bytes = (unsigned long long)st->st_size;
+            else if (n->unit == 'w') bytes = (unsigned long long)st->st_size;
+            else if (n->unit == 'k') bytes = (unsigned long long)st->st_size / 1024u;
+            else if (n->unit == 'M') bytes = (unsigned long long)st->st_size / (1024u * 1024u);
+            else if (n->unit == 'G') bytes = (unsigned long long)st->st_size / (1024u * 1024u * 1024u);
+            else bytes = (unsigned long long)st->st_blocks; /* 512-byte blocks */
+            target = (unsigned long long)n->num;
+            if (n->unit == 'w')
+                target = target * 2u;
+            if (n->exec_batch > 0)
+                return bytes > target;
+            if (n->exec_batch < 0)
+                return bytes < target;
+            return bytes == target;
+        }
+        case FK_PERM: {
+            /* accepts exact octal mode like 0644 or -0644 / +0644 */
+            const char *p = n->arg;
+            int sign = 0;
+            unsigned long wanted;
+            char *end = (char *)0;
+            if (*p == '-') { sign = -1; p += 1; }
+            else if (*p == '+') { sign = 1; p += 1; }
+            wanted = strtoul(p, &end, 8);
+            if (sign == 0)
+                return (unsigned long)(st->st_mode & 07777) == wanted;
+            if (sign > 0)
+                return ((unsigned long)(st->st_mode & 07777) & wanted) == wanted;
+            return ((unsigned long)(st->st_mode & 07777) & wanted) == wanted;
+        }
+        case FK_PRINT:
+            printf("%s\n", path);
+            fflush(stdout);
+            return 1;
+        case FK_PRINT0:
+            fwrite(path, 1, strlen(path), stdout);
+            fputc('\0', stdout);
+            return 1;
+        case FK_DELETE: {
+            int ok;
+            if (S_ISDIR(st->st_mode))
+                ok = rmdir(path) == 0;
+            else
+                ok = unlink(path) == 0;
+            if (!ok) {
+                cc_errno(path);
+                return 0;
+            }
+            return 1;
+        }
+        case FK_EXEC:
+            return find_exec(state, n, path);
+        default:
+            return 0;
+    }
+}
+
+static void find_walk(FindState *state, int root_id, const char *path, int depth) {
+    struct stat st;
+    char stype[2];
+    char base[PATH_MAX];
+    if (lstat(path, &st) != 0) {
+        if (depth == 0 || 1) {
+            cc_errno(path);
+            state->rc = 1;
+        }
+        return;
+    }
+    stype[0] = S_ISREG(st.st_mode) ? 'f' : S_ISDIR(st.st_mode) ? 'd' :
+               S_ISLNK(st.st_mode) ? 'l' : S_ISCHR(st.st_mode) ? 'c' :
+               S_ISBLK(st.st_mode) ? 'b' : S_ISFIFO(st.st_mode) ? 'p' :
+               S_ISSOCK(st.st_mode) ? 's' : '?';
+    stype[1] = '\0';
+    cc_basename(path, base, sizeof(base));
+    if (!state->depth_first) {
+        if (depth >= state->mindepth)
+            find_eval(state, root_id, path, base, &st, stype, depth);
+    }
+    if (S_ISDIR(st.st_mode) && !(state->maxdepth >= 0 && depth >= state->maxdepth)) {
+        DIR *dp = opendir(path);
+        struct dirent *de;
+        if (dp == (DIR *)0) {
+            cc_errno(path);
+            state->rc = 1;
+        } else {
+            while ((de = readdir(dp)) != (struct dirent *)0) {
+                char *child;
+                if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
+                    continue;
+                child = cc_join_path(path, de->d_name);
+                if (child == (char *)0) {
+                    state->rc = 1;
+                    continue;
+                }
+                find_walk(state, root_id, child, depth + 1);
+                stdlib_release(child);
+            }
+            closedir(dp);
+        }
+    }
+    if (state->depth_first) {
+        if (depth >= state->mindepth)
+            find_eval(state, root_id, path, base, &st, stype, depth);
+    }
+}
+
+static int find_has_delete(const FindNodes *nodes) {
+    size_t i;
+    for (i = 0; i < nodes->size(); i++) {
+        FindNode *n = nodes->at(i);
+        if (n->kind == FK_DELETE)
+            return 1;
+    }
+    return 0;
+}
+
+static int find_has_action(const FindNodes *nodes) {
+    size_t i;
+    for (i = 0; i < nodes->size(); i++) {
+        FindNode *n = nodes->at(i);
+        if (n->kind == FK_PRINT || n->kind == FK_PRINT0 || n->kind == FK_DELETE || n->kind == FK_EXEC)
+            return 1;
+    }
+    return 0;
+}
+
+static int cc_find(int argc, char **argv) {
+    StrVec paths = StrVec();
+    FindParser parser;
+    int i;
+    int expr_start = argc;
+    int end_opts = 0;
+    int root_id = -1;
+    FindState state;
+    paths.init();
+    parser.init(argv, argc, 1);
+    for (i = 1; i < argc; i++) {
+        const char *arg = cc_argv_get(argv, i);
+        if (!end_opts && strcmp(arg, "--") == 0) {
+            end_opts = 1;
+            continue;
+        }
+        if (!end_opts && (strcmp(arg, "--help") == 0)) {
+            printf("Usage: find [path ...] [expression]\n");
+            printf("  tests: -name -iname -path -type f|d|l -size [+-]N[cwbkMG] -empty -perm MODE\n");
+            printf("         -maxdepth N -mindepth N\n");
+            printf("  ops:   -a (implicit) -o ! -not ( )\n");
+            printf("  acts:  -print -print0 -delete -exec cmd ... ;   (also -exec cmd {} +)\n");
+            paths.drop();
+            return 0;
+        }
+        if (!end_opts && (arg[0] == '-' || strcmp(arg, "!") == 0 || strcmp(arg, "(") == 0 ||
+                          strcmp(arg, "-name") == 0)) {
+            if (arg[0] == '-' && arg[1] == '\0') {
+                paths.push(arg);
+                continue;
+            }
+            expr_start = i;
+            break;
+        }
+        paths.push(arg);
+    }
+    if (paths.size() == 0u)
+        paths.push(".");
+    parser.pos = expr_start;
+    if (expr_start < argc)
+        root_id = parser.parse_or();
+    if (parser.failed || (expr_start < argc && parser.pos < argc)) {
+        cc_error1("invalid expression near '%s'", cc_argv_get(argv, parser.pos < argc ? parser.pos : argc - 1));
+        parser.nodes.drop();
+        parser.exec_words.drop();
+        paths.drop();
+        return 2;
+    }
+    if (root_id < 0) {
+        FindNode n;
+        memset(&n, 0, sizeof(n));
+        n.kind = FK_PRINT;
+        n.left = -1;
+        n.right = -1;
+        root_id = parser.nodes.push(&n);
+    } else if (!find_has_action(&parser.nodes)) {
+        FindNode n;
+        memset(&n, 0, sizeof(n));
+        n.kind = FK_PRINT;
+        n.left = -1;
+        n.right = -1;
+        {
+            int pid = parser.nodes.push(&n);
+            FindNode andn;
+            memset(&andn, 0, sizeof(andn));
+            andn.kind = FK_AND;
+            andn.left = root_id;
+            andn.right = pid;
+            root_id = parser.nodes.push(&andn);
+        }
+    }
+    memset(&state, 0, sizeof(state));
+    state.nodes = &parser.nodes;
+    state.exec_words = &parser.exec_words;
+    state.maxdepth = -1;
+    state.mindepth = 0;
+    state.depth_first = find_has_delete(&parser.nodes);
+    /* pick up depth limits from the AST as well for traversal pruning */
+    for (i = 0; i < (int)parser.nodes.size(); i++) {
+        FindNode *n = parser.nodes.at((size_t)i);
+        if (n->kind == FK_MAXDEPTH && (state.maxdepth < 0 || (int)n->num < state.maxdepth))
+            state.maxdepth = (int)n->num;
+        if (n->kind == FK_MINDEPTH && (int)n->num > state.mindepth)
+            state.mindepth = (int)n->num;
+    }
+    for (i = 0; i < (int)paths.size(); i++)
+        find_walk(&state, root_id, paths.at((size_t)i), 0);
+    parser.nodes.drop();
+    parser.exec_words.drop();
+    paths.drop();
+    return state.rc;
+}
+
+/* ============================== xargs ================================= */
+
+typedef struct XargsOpts {
+    int null_sep;
+    int max_args;
+    int max_lines;
+    int no_run_empty;
+    int trace;
+    char delim;
+    int delim_set;
+    const char *replace;
+} XargsOpts;
+
+static int xargs_unescape_char(const char *s, size_t *used) {
+    *used = 1;
+    if (s[0] != '\\' || s[1] == '\0')
+        return (unsigned char)s[0];
+    *used = 2;
+    switch (s[1]) {
+        case 'n': return '\n';
+        case 't': return '\t';
+        case 'r': return '\r';
+        case 'a': return '\a';
+        case 'b': return '\b';
+        case 'f': return '\f';
+        case 'v': return '\v';
+        case '\\': return '\\';
+        case '0': return '\0';
+        case 'x': {
+            int v = 0, digits = 0;
+            const char *p = s + 2;
+            while (digits < 2 && isxdigit((unsigned char)*p)) {
+                v = v * 16 + (isdigit((unsigned char)*p) ? *p - '0' : tolower((unsigned char)*p) - 'a' + 10);
+                p += 1;
+                digits += 1;
+            }
+            *used = 2u + (size_t)digits;
+            return v;
+        }
+        default: return (unsigned char)s[1];
+    }
+}
+
+static int xargs_split_ws(const char *data, size_t len, StrVec *items) {
+    char *cur = (char *)stdlib_alloc(len + 1u);
+    size_t clen = 0;
+    size_t i = 0;
+    if (cur == (char *)0)
+        return -1;
+    while (i < len) {
+        char c = data[i];
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+            if (clen > 0u) {
+                cur[clen] = '\0';
+                items->push(cur);
+                clen = 0;
+            }
+            i += 1u;
+            continue;
+        }
+        if (c == '\'' || c == '"') {
+            char quote = c;
+            i += 1u;
+            while (i < len && data[i] != quote) {
+                if (quote == '"' && data[i] == '\\' && i + 1u < len) {
+                    i += 1u;
+                }
+                cur[clen++] = data[i];
+                i += 1u;
+            }
+            if (i < len)
+                i += 1u;
+            continue;
+        }
+        if (c == '\\' && i + 1u < len) {
+            i += 1u;
+            cur[clen++] = data[i];
+            i += 1u;
+            continue;
+        }
+        cur[clen++] = c;
+        i += 1u;
+    }
+    if (clen > 0u) {
+        cur[clen] = '\0';
+        items->push(cur);
+    }
+    stdlib_release(cur);
+    return 0;
+}
+
+static int xargs_split_delim(const char *data, size_t len, char delim, StrVec *items) {
+    size_t start = 0;
+    size_t i;
+    for (i = 0; i <= len; i++) {
+        if (i == len || data[i] == delim) {
+            if (i == len && start == len)
+                break;
+            items->push_n(data + start, i - start);
+            start = i + 1u;
+        }
+    }
+    return 0;
+}
+
+static int xargs_split_lines(const char *data, size_t len, StrVec *items) {
+    size_t start = 0;
+    size_t i;
+    for (i = 0; i <= len; i++) {
+        if (i == len || data[i] == '\n') {
+            if (i == len && start == len)
+                break;
+            {
+                size_t s = start;
+                while (s < i && (data[s] == ' ' || data[s] == '\t'))
+                    s += 1u;
+                items->push_n(data + s, i - s);
+            }
+            start = i + 1u;
+        }
+    }
+    return 0;
+}
+
+static int xargs_run_one(const char *cmd, StrVec *args, int trace) {
+    size_t n = args->size();
+    char **cargv = (char **)stdlib_alloc((n + 2u) * sizeof(char *));
+    int i;
+    pid_t pid;
+    int st = 0;
+    if (cargv == (char **)0)
+        return 1;
+    cargv[0] = (char *)cmd;
+    for (i = 0; i < (int)n; i++)
+        cargv[i + 1] = (char *)args->at((size_t)i);
+    cargv[n + 1u] = (char *)0;
+    if (trace) {
+        fprintf(stderr, "%s", cmd);
+        for (i = 0; i < (int)n; i++)
+            fprintf(stderr, " %s", args->at((size_t)i));
+        fputc('\n', stderr);
+    }
+    pid = fork();
+    if (pid == 0) {
+        execvp(cmd, cargv);
+        fprintf(stderr, "%s: %s: %s\n", cc_prog, cmd, strerror(errno));
+        _exit(127);
+    }
+    if (pid < 0) {
+        cc_errno("fork");
+        stdlib_release(cargv);
+        return 1;
+    }
+    if (waitpid(pid, &st, 0) < 0) {
+        cc_errno("waitpid");
+        stdlib_release(cargv);
+        return 1;
+    }
+    stdlib_release(cargv);
+    if (WIFEXITED(st)) {
+        int code = WEXITSTATUS(st);
+        if (code == 127)
+            return 127;
+        if (code == 255)
+            return 124;
+        if (code != 0)
+            return 123;
+    } else if (WIFSIGNALED(st)) {
+        return 125;
+    }
+    return 0;
+}
+
+static void xargs_append_replaced(StrVec *args, const char *word, const char *repl, const char *token) {
+    Buf b = Buf();
+    size_t rl = strlen(repl);
+    const char *p = word;
+    b.init();
+    while (*p != '\0') {
+        if (strncmp(p, repl, rl) == 0) {
+            b.append_str(token);
+            p += rl;
+        } else {
+            b.append_c(*p);
+            p += 1;
+        }
+    }
+    args->push(b.data() != (const char *)0 ? b.data() : "");
+    b.drop();
+}
+
+static int cc_xargs(int argc, char **argv) {
+    XargsOpts opts;
+    StrVec cmd = StrVec();
+    StrVec items = StrVec();
+    Buf input = Buf();
+    int i;
+    int rc = 0;
+    int end_opts = 0;
+    int cmd_started = 0;
+    memset(&opts, 0, sizeof(opts));
+    opts.max_args = 0;
+    opts.max_lines = 0;
+    opts.delim = '\n';
+    cmd.init();
+    items.init();
+    input.init();
+    for (i = 1; i < argc; i++) {
+        const char *arg = cc_argv_get(argv, i);
+        if (!end_opts && strcmp(arg, "--") == 0) { end_opts = 1; continue; }
+        if (!end_opts && strcmp(arg, "--help") == 0) {
+            printf("Usage: xargs [-0rt] [-n max-args] [-L max-lines] [-I repl] [-d delim] [command [args]]\n");
+            cmd.drop(); items.drop(); input.drop();
+            return 0;
+        }
+        if (!end_opts && !cmd_started) {
+            if (strcmp(arg, "-0") == 0 || strcmp(arg, "--null") == 0) { opts.null_sep = 1; continue; }
+            if (strcmp(arg, "-r") == 0 || strcmp(arg, "--no-run-if-empty") == 0) { opts.no_run_empty = 1; continue; }
+            if (strcmp(arg, "-t") == 0) { opts.trace = 1; continue; }
+            if (strcmp(arg, "-n") == 0 && i + 1 < argc) {
+                long long v = 0;
+                if (cc_parse_long(cc_argv_get(argv, ++i), &v) != 0 || v <= 0) {
+                    cc_error1("invalid max-args: %s", cc_argv_get(argv, i));
+                    cmd.drop(); items.drop(); input.drop();
+                    return 1;
+                }
+                opts.max_args = (int)v;
+                continue;
+            }
+            if (strcmp(arg, "-L") == 0 && i + 1 < argc) {
+                long long v = 0;
+                if (cc_parse_long(cc_argv_get(argv, ++i), &v) != 0 || v <= 0) {
+                    cc_error1("invalid max-lines: %s", cc_argv_get(argv, i));
+                    cmd.drop(); items.drop(); input.drop();
+                    return 1;
+                }
+                opts.max_lines = (int)v;
+                continue;
+            }
+            if (strcmp(arg, "-I") == 0 && i + 1 < argc) {
+                opts.replace = cc_argv_get(argv, ++i);
+                continue;
+            }
+            if (strcmp(arg, "-d") == 0 && i + 1 < argc) {
+                const char *d = cc_argv_get(argv, ++i);
+                size_t used = 0;
+                opts.delim = (char)xargs_unescape_char(d, &used);
+                opts.delim_set = 1;
+                continue;
+            }
+            if (arg[0] == '-' && arg[1] != '\0') {
+                cc_error1("illegal option -- %s", arg);
+                cmd.drop(); items.drop(); input.drop();
+                return 2;
+            }
+        }
+        cmd.push(arg);
+        cmd_started = 1;
+    }
+    if (cmd.size() == 0u)
+        cmd.push("echo");
+    if (input.read_stream(stdin) != 0) {
+        cmd.drop(); items.drop(); input.drop();
+        return 1;
+    }
+    {
+        const char *data = input.data() != (const char *)0 ? input.data() : "";
+        if (opts.null_sep)
+            xargs_split_delim(data, input.size(), '\0', &items);
+        else if (opts.delim_set)
+            xargs_split_delim(data, input.size(), opts.delim, &items);
+        else if (opts.replace != (const char *)0)
+            xargs_split_lines(data, input.size(), &items);
+        else
+            xargs_split_ws(data, input.size(), &items);
+    }
+    if (items.size() == 0u) {
+        /* GNU xargs does not run the command on empty input */
+        cmd.drop(); items.drop(); input.drop();
+        return 0;
+    }
+    {
+        const char *command = cmd.at(0);
+        StrVec base = StrVec();
+        base.init();
+        for (i = 1; i < (int)cmd.size(); i++)
+            base.push(cmd.at((size_t)i));
+        if (opts.replace != (const char *)0) {
+            size_t k;
+            for (k = 0; k < items.size(); k++) {
+                StrVec run = StrVec();
+                run.init();
+                for (i = 0; i < (int)base.size(); i++)
+                    xargs_append_replaced(&run, base.at((size_t)i), opts.replace, items.at(k));
+                if (run.size() == 0u)
+                    run.push(items.at(k));
+                {
+                    int r = xargs_run_one(command, &run, opts.trace);
+                    if (r == 127) { rc = 127; run.drop(); break; }
+                    if (r != 0) rc = r;
+                }
+                run.drop();
+            }
+        } else {
+            size_t k = 0;
+            int batch = opts.max_args > 0 ? opts.max_args : opts.max_lines > 0 ? opts.max_lines : 0;
+            while (k < items.size()) {
+                StrVec run = StrVec();
+                size_t take;
+                int r;
+                run.init();
+                for (i = 0; i < (int)base.size(); i++)
+                    run.push(base.at((size_t)i));
+                take = batch > 0 ? (size_t)batch : items.size() - k;
+                if (take > items.size() - k)
+                    take = items.size() - k;
+                for (i = 0; i < (int)take; i++)
+                    run.push(items.at(k + (size_t)i));
+                r = xargs_run_one(command, &run, opts.trace);
+                run.drop();
+                if (r == 127) { rc = 127; break; }
+                if (r != 0) rc = r;
+                k += take;
+            }
+        }
+        base.drop();
+    }
+    cmd.drop();
+    items.drop();
+    input.drop();
+    return rc;
+}
+
+#endif

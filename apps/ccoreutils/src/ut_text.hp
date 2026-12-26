@@ -1,0 +1,1422 @@
+/* Text utilities (part 1): head, tail, wc, cut, uniq, tr, tee, base64. */
+#ifndef CCOREUTILS_UT_TEXT_HP
+#define CCOREUTILS_UT_TEXT_HP
+
+#include "core.hp"
+
+/* ============================== head ================================== */
+
+typedef struct HeadOpts {
+    long long count;
+    int bytes;
+    int quiet;
+    int verbose;
+} HeadOpts;
+
+static void head_stream_file(FILE *fp, const HeadOpts *opts) {
+    if (opts->count <= 0)
+        return;
+    if (opts->bytes) {
+        char chunk[65536];
+        long long left = opts->count;
+        size_t got;
+        while (left > 0 && (got = fread(chunk, 1, sizeof(chunk), fp)) > 0u) {
+            size_t want = got;
+            if ((long long)want > left)
+                want = (size_t)left;
+            if (cc_stdout(chunk, want) != 0) break;
+            left -= (long long)want;
+        }
+    } else {
+        long long lines = 0;
+        int c;
+        while (lines < opts->count && (c = fgetc(fp)) != EOF) {
+            putchar(c);
+            if (c == '\n')
+                lines += 1;
+        }
+    }
+}
+
+static int cc_head(int argc, char **argv) {
+    HeadOpts opts;
+    StrVec files = StrVec();
+    int i;
+    int rc = 0;
+    int end_opts = 0;
+    int show_header;
+    memset(&opts, 0, sizeof(opts));
+    opts.count = 10;
+    files.init();
+    for (i = 1; i < argc; i++) {
+        const char *arg = cc_argv_get(argv, i);
+        if (!end_opts && strcmp(arg, "--") == 0) { end_opts = 1; continue; }
+        if (!end_opts && strcmp(arg, "--help") == 0) {
+            printf("Usage: head [-qv] [-n lines | -c bytes] [file ...]\n");
+            files.drop();
+            return 0;
+        }
+        if (!end_opts && strcmp(arg, "-q") == 0) opts.quiet = 1;
+        else if (!end_opts && strcmp(arg, "-v") == 0) opts.verbose = 1;
+        else if (!end_opts && strcmp(arg, "-n") == 0 && i + 1 < argc) {
+            long long v = 0;
+            i += 1;
+            if (cc_parse_long(cc_argv_get(argv, i), &v) != 0) {
+                cc_error1("invalid line count: %s", cc_argv_get(argv, i));
+                files.drop();
+                return 1;
+            }
+            opts.count = v;
+            opts.bytes = 0;
+        } else if (!end_opts && strcmp(arg, "-c") == 0 && i + 1 < argc) {
+            long long v = 0;
+            i += 1;
+            if (cc_parse_long(cc_argv_get(argv, i), &v) != 0) {
+                cc_error1("invalid byte count: %s", cc_argv_get(argv, i));
+                files.drop();
+                return 1;
+            }
+            opts.count = v;
+            opts.bytes = 1;
+        } else if (!end_opts && arg[0] == '-' && arg[1] != '\0' && arg[1] != '-' &&
+                   isdigit((unsigned char)arg[1])) {
+            long long v = 0;
+            if (cc_parse_long(arg + 1, &v) != 0) {
+                cc_error1("invalid line count: %s", arg);
+                files.drop();
+                return 1;
+            }
+            opts.count = v;
+            opts.bytes = 0;
+        } else if (!end_opts && arg[0] == '-' && arg[1] != '\0' && arg[1] != '-') {
+            cc_error1("illegal option -- %s", arg);
+            files.drop();
+            return 2;
+        } else {
+            files.push(arg);
+        }
+    }
+    if (files.size() == 0u)
+        files.push("-");
+    show_header = (files.size() > 1u || opts.verbose) && !opts.quiet;
+    for (i = 0; i < (int)files.size(); i++) {
+        const char *path = files.at((size_t)i);
+        FILE *fp;
+        if (strcmp(path, "-") == 0)
+            fp = stdin;
+        else
+            fp = fopen(path, "rb");
+        if (fp == (FILE *)0) {
+            cc_errno(path);
+            rc = 1;
+            continue;
+        }
+        if (show_header) {
+            if (i > 0)
+                putchar('\n');
+            printf("==> %s <==\n", strcmp(path, "-") == 0 ? "standard input" : path);
+        }
+        head_stream_file(fp, &opts);
+        if (fp != stdin)
+            fclose(fp);
+    }
+    files.drop();
+    return rc;
+}
+
+/* ============================== tail ================================== */
+
+typedef struct TailOpts {
+    long long count;
+    int bytes;
+    int from_start;
+    int quiet;
+    int verbose;
+} TailOpts;
+
+static void tail_emit(const Buf *b, const TailOpts *opts) {
+    const char *data = b->data();
+    size_t len = b->size();
+    size_t start = 0;
+    if (data == (const char *)0 || len == 0u)
+        return;
+    if (opts->count <= 0) {
+        if (opts->from_start && opts->count == 0)
+            start = 0;
+        else
+            start = len;
+    } else if (opts->bytes) {
+        if (opts->from_start) {
+            size_t skip = (size_t)(opts->count - 1);
+            start = skip > len ? len : skip;
+        } else {
+            start = (size_t)opts->count >= len ? 0u : len - (size_t)opts->count;
+        }
+    } else if (opts->from_start) {
+        long long skip_lines = opts->count - 1;
+        size_t pos = 0;
+        while (skip_lines > 0 && pos < len) {
+            if (data[pos] == '\n')
+                skip_lines -= 1;
+            pos += 1u;
+        }
+        start = pos;
+    } else {
+        size_t i = len;
+        long long count = 0;
+        if (i > 0u && data[i - 1u] == '\n')
+            i -= 1u;
+        while (i > 0u) {
+            i -= 1u;
+            if (data[i] == '\n') {
+                count += 1;
+                if (count == opts->count) {
+                    i += 1u;
+                    break;
+                }
+            }
+        }
+        if (count < opts->count)
+            i = 0;
+        start = i;
+    }
+    if (start < len)
+        cc_stdout(data + start, len - start);
+}
+
+static int cc_tail(int argc, char **argv) {
+    TailOpts opts;
+    StrVec files = StrVec();
+    int i;
+    int rc = 0;
+    int end_opts = 0;
+    int show_header;
+    memset(&opts, 0, sizeof(opts));
+    opts.count = 10;
+    files.init();
+    for (i = 1; i < argc; i++) {
+        const char *arg = cc_argv_get(argv, i);
+        if (!end_opts && strcmp(arg, "--") == 0) { end_opts = 1; continue; }
+        if (!end_opts && strcmp(arg, "--help") == 0) {
+            printf("Usage: tail [-qv] [-n lines | -c bytes] [file ...]\n");
+            printf("  -n +N / -c +N start at line/byte N instead of the end\n");
+            files.drop();
+            return 0;
+        }
+        if (!end_opts && strcmp(arg, "-q") == 0) opts.quiet = 1;
+        else if (!end_opts && strcmp(arg, "-v") == 0) opts.verbose = 1;
+        else if (!end_opts && strcmp(arg, "-n") == 0 && i + 1 < argc) {
+            const char *v = cc_argv_get(argv, ++i);
+            long long n = 0;
+            int plus = 0;
+            if (*v == '+') { plus = 1; v += 1; }
+            if (cc_parse_long(v, &n) != 0) {
+                cc_error1("invalid line count: %s", cc_argv_get(argv, i));
+                files.drop();
+                return 1;
+            }
+            opts.count = n;
+            opts.bytes = 0;
+            opts.from_start = plus;
+        } else if (!end_opts && strcmp(arg, "-c") == 0 && i + 1 < argc) {
+            const char *v = cc_argv_get(argv, ++i);
+            long long n = 0;
+            int plus = 0;
+            if (*v == '+') { plus = 1; v += 1; }
+            if (cc_parse_long(v, &n) != 0) {
+                cc_error1("invalid byte count: %s", cc_argv_get(argv, i));
+                files.drop();
+                return 1;
+            }
+            opts.count = n;
+            opts.bytes = 1;
+            opts.from_start = plus;
+        } else if (!end_opts && arg[0] == '-' && arg[1] != '\0' && arg[1] != '-') {
+            cc_error1("illegal option -- %s", arg);
+            files.drop();
+            return 2;
+        } else {
+            files.push(arg);
+        }
+    }
+    if (files.size() == 0u)
+        files.push("-");
+    show_header = (files.size() > 1u || opts.verbose) && !opts.quiet;
+    for (i = 0; i < (int)files.size(); i++) {
+        const char *path = files.at((size_t)i);
+        Buf b = Buf();
+        b.init();
+        if (cc_read_input(path, &b) != 0) {
+            cc_errno(path);
+            rc = 1;
+            b.drop();
+            continue;
+        }
+        if (show_header) {
+            if (i > 0)
+                putchar('\n');
+            printf("==> %s <==\n", strcmp(path, "-") == 0 ? "standard input" : path);
+        }
+        tail_emit(&b, &opts);
+        b.drop();
+    }
+    files.drop();
+    return rc;
+}
+
+/* ============================== wc ==================================== */
+
+typedef struct WcOpts {
+    int lines;
+    int words;
+    int chars;
+    int bytes;
+    int maxlen;
+    int any;
+} WcOpts;
+
+typedef struct WcRow {
+    char *name;
+    unsigned long long lines;
+    unsigned long long words;
+    unsigned long long chars;
+    unsigned long long bytes;
+    unsigned long long maxlen;
+    int is_total;
+} WcRow;
+
+class WcList {
+    WcRow *items;
+    size_t count;
+    size_t cap;
+
+    void init(void) { this->items = (WcRow *)0; this->count = 0; this->cap = 0; }
+    size_t size(void) { return this->count; }
+    WcRow *at(size_t i) {
+        if (i >= this->count) return (WcRow *)0;
+        return &this->items[i];
+    }
+    int push(const char *name, const WcRow *row, int is_total) {
+        if (this->count >= this->cap) {
+            size_t next = this->cap == 0 ? (size_t)8 : this->cap * 2u;
+            void *g = stdlib_realloc(this->items, next * sizeof(WcRow));
+            if (g == (void *)0) return -1;
+            this->items = (WcRow *)g;
+            this->cap = next;
+        }
+        this->items[this->count] = *row;
+        this->items[this->count].name = is_total ? (char *)0 : cc_strdup(name);
+        this->items[this->count].is_total = is_total;
+        this->count += 1u;
+        return 0;
+    }
+    void drop(void) {
+        size_t i;
+        for (i = 0; i < this->count; i++) {
+            if (this->items[i].name != (char *)0)
+                stdlib_release(this->items[i].name);
+        }
+        if (this->items != (WcRow *)0) stdlib_release(this->items);
+        this->items = (WcRow *)0;
+        this->count = 0;
+        this->cap = 0;
+    }
+};
+
+static int wc_count_stream(FILE *fp, WcRow *row) {
+    int in_word = 0;
+    unsigned long long cur_len = 0;
+    char inbuf[65536];
+    size_t got;
+    memset(row, 0, sizeof(*row));
+    while ((got = fread(inbuf, 1, sizeof(inbuf), fp)) > 0u) {
+        size_t k;
+        for (k = 0; k < got; k++) {
+            unsigned char uc = (unsigned char)inbuf[k];
+            row->bytes += 1u;
+            if (uc == '\n') {
+                row->lines += 1u;
+                if (cur_len > row->maxlen)
+                    row->maxlen = cur_len;
+                cur_len = 0;
+                in_word = 0;
+            } else {
+                if (uc == '\t') {
+                    cur_len += 8u - (cur_len % 8u);
+                } else {
+                    cur_len += 1u;
+                }
+                if (isspace(uc))
+                    in_word = 0;
+                else if (!in_word) {
+                    in_word = 1;
+                    row->words += 1u;
+                }
+            }
+            if ((uc & 0xC0u) != 0x80u)
+                row->chars += 1u;
+        }
+    }
+    if (cur_len > row->maxlen)
+        row->maxlen = cur_len;
+    if (ferror(fp) != 0)
+        return -1;
+    return 0;
+}
+
+static int cc_wc(int argc, char **argv) {
+    WcOpts opts;
+    StrVec files = StrVec();
+    WcList rows = WcList();
+    int i;
+    int rc = 0;
+    int end_opts = 0;
+    int ncols = 0;
+    int w_lines = 0, w_words = 0, w_chars = 0, w_bytes = 0, w_maxlen = 0;
+    memset(&opts, 0, sizeof(opts));
+    files.init();
+    rows.init();
+    for (i = 1; i < argc; i++) {
+        const char *arg = cc_argv_get(argv, i);
+        if (!end_opts && strcmp(arg, "--") == 0) { end_opts = 1; continue; }
+        if (!end_opts && strcmp(arg, "--help") == 0) {
+            printf("Usage: wc [-clmwL] [file ...]\n");
+            files.drop(); rows.drop();
+            return 0;
+        }
+        if (!end_opts && arg[0] == '-' && arg[1] != '\0' && arg[1] != '-') {
+            if (!cc_bundle_allowed(arg, "lwcmL")) {
+                cc_error1("illegal option -- %s", arg);
+                files.drop(); rows.drop();
+                return 2;
+            }
+            for (const char *p = arg + 1; *p != '\0'; p++) {
+                opts.any = 1;
+                if (*p == 'l') opts.lines = 1;
+                else if (*p == 'w') opts.words = 1;
+                else if (*p == 'c') opts.bytes = 1;
+                else if (*p == 'm') opts.chars = 1;
+                else if (*p == 'L') opts.maxlen = 1;
+            }
+        } else {
+            files.push(arg);
+        }
+    }
+    if (!opts.any)
+        opts.lines = opts.words = opts.bytes = 1;
+    if (files.size() == 0u)
+        files.push("-");
+    for (i = 0; i < (int)files.size(); i++) {
+        const char *path = files.at((size_t)i);
+        WcRow row;
+        FILE *fp;
+        memset(&row, 0, sizeof(row));
+        if (strcmp(path, "-") == 0)
+            fp = stdin;
+        else
+            fp = fopen(path, "rb");
+        if (fp == (FILE *)0) {
+            cc_errno(path);
+            rc = 1;
+            continue;
+        }
+        if (wc_count_stream(fp, &row) != 0) {
+            cc_errno(path);
+            rc = 1;
+        }
+        if (fp != stdin)
+            fclose(fp);
+        if (rows.push(path, &row, 0) != 0) rc = 1;
+    }
+    if (files.size() > 1u) {
+        WcRow total;
+        memset(&total, 0, sizeof(total));
+        for (i = 0; i < (int)rows.size(); i++) {
+            WcRow *r = rows.at((size_t)i);
+            total.lines += r->lines;
+            total.words += r->words;
+            total.chars += r->chars;
+            total.bytes += r->bytes;
+            if (r->maxlen > total.maxlen) total.maxlen = r->maxlen;
+        }
+        rows.push((const char *)0, &total, 1);
+    }
+    if (opts.lines) ncols += 1;
+    if (opts.words) ncols += 1;
+    if (opts.chars) ncols += 1;
+    if (opts.bytes) ncols += 1;
+    if (opts.maxlen) ncols += 1;
+    (void)ncols;
+    for (i = 0; i < (int)rows.size(); i++) {
+        WcRow *r = rows.at((size_t)i);
+        char b[32];
+        int first = 1;
+        if (opts.lines) {
+            snprintf(b, sizeof(b), "%llu", r->lines);
+            if ((int)strlen(b) > w_lines) w_lines = (int)strlen(b);
+        }
+        if (opts.words) {
+            snprintf(b, sizeof(b), "%llu", r->words);
+            if ((int)strlen(b) > w_words) w_words = (int)strlen(b);
+        }
+        if (opts.chars) {
+            snprintf(b, sizeof(b), "%llu", r->chars);
+            if ((int)strlen(b) > w_chars) w_chars = (int)strlen(b);
+        }
+        if (opts.bytes) {
+            snprintf(b, sizeof(b), "%llu", r->bytes);
+            if ((int)strlen(b) > w_bytes) w_bytes = (int)strlen(b);
+        }
+        if (opts.maxlen) {
+            snprintf(b, sizeof(b), "%llu", r->maxlen);
+            if ((int)strlen(b) > w_maxlen) w_maxlen = (int)strlen(b);
+        }
+    }
+    for (i = 0; i < (int)rows.size(); i++) {
+        WcRow *r = rows.at((size_t)i);
+        const char *name = r->is_total ? "total" : r->name;
+        int first = 1;
+        if (opts.lines) {
+            printf("%s%*llu", first ? "" : " ", w_lines < 7 ? 7 : w_lines, r->lines);
+            first = 0;
+        }
+        if (opts.words) {
+            printf("%s%*llu", first ? "" : " ", w_words < 7 ? 7 : w_words, r->words);
+            first = 0;
+        }
+        if (opts.chars) {
+            printf("%s%*llu", first ? "" : " ", w_chars < 7 ? 7 : w_chars, r->chars);
+            first = 0;
+        }
+        if (opts.bytes) {
+            printf("%s%*llu", first ? "" : " ", w_bytes < 7 ? 7 : w_bytes, r->bytes);
+            first = 0;
+        }
+        if (opts.maxlen) {
+            printf("%s%*llu", first ? "" : " ", w_maxlen < 7 ? 7 : w_maxlen, r->maxlen);
+            first = 0;
+        }
+        if (name != (const char *)0 && !(files.size() == 1u && strcmp(files.at(0), "-") == 0))
+            printf(" %s", name);
+        putchar('\n');
+    }
+    files.drop();
+    rows.drop();
+    return rc;
+}
+
+/* ============================== cut =================================== */
+
+typedef struct CutOpts {
+    int mode; /* 0 bytes, 1 chars, 2 fields */
+    int complement;
+    char delim;
+    int suppress;
+} CutOpts;
+
+static int cut_parse_list(const char *spec, SizeVec *los, SizeVec *his) {
+    const char *p = spec;
+    if (*p == '\0')
+        return -1;
+    while (*p != '\0') {
+        long long lo = 0, hi = 0;
+        int have_lo = 0, have_hi = 0;
+        while (*p >= '0' && *p <= '9') {
+            lo = lo * 10 + (*p - '0');
+            have_lo = 1;
+            p += 1;
+        }
+        if (*p == '-') {
+            p += 1;
+            while (*p >= '0' && *p <= '9') {
+                hi = hi * 10 + (*p - '0');
+                have_hi = 1;
+                p += 1;
+            }
+            if (!have_lo) {
+                if (!have_hi) return -1;
+                lo = 1;
+            }
+            if (!have_hi) {
+                his->push(0u);
+            } else {
+                if (hi < lo || hi == 0) return -1;
+                his->push((size_t)hi);
+            }
+        } else {
+            if (!have_lo || lo == 0) return -1;
+            hi = lo;
+            his->push((size_t)hi);
+        }
+        if (lo <= 0)
+            return -1;
+        los->push((size_t)lo);
+        if (*p == ',') {
+            p += 1;
+            if (*p == '\0') return -1;
+        } else if (*p != '\0') {
+            return -1;
+        }
+    }
+    return los->size() > 0u ? 0 : -1;
+}
+
+static int cut_in_ranges(size_t pos, const SizeVec *los, const SizeVec *his) {
+    size_t i;
+    for (i = 0; i < los->size(); i++) {
+        size_t lo = los->at(i);
+        size_t hi = his->at(i);
+        if (pos >= lo && (hi == 0u || pos <= hi))
+            return 1;
+    }
+    return 0;
+}
+
+static int cc_cut(int argc, char **argv) {
+    CutOpts opts;
+    StrVec files = StrVec();
+    SizeVec los = SizeVec();
+    SizeVec his = SizeVec();
+    const char *list = (const char *)0;
+    int i;
+    int rc = 0;
+    int end_opts = 0;
+    memset(&opts, 0, sizeof(opts));
+    opts.mode = -1;
+    opts.delim = '\t';
+    files.init();
+    los.init();
+    his.init();
+    for (i = 1; i < argc; i++) {
+        const char *arg = cc_argv_get(argv, i);
+        if (!end_opts && strcmp(arg, "--") == 0) { end_opts = 1; continue; }
+        if (!end_opts && strcmp(arg, "--help") == 0) {
+            printf("Usage: cut -b|-c|-f LIST [-d delim] [-s] [--complement] [file ...]\n");
+            files.drop(); los.drop(); his.drop();
+            return 0;
+        }
+        if (!end_opts && strcmp(arg, "--complement") == 0) { opts.complement = 1; continue; }
+        if (!end_opts && strcmp(arg, "-s") == 0) { opts.suppress = 1; continue; }
+        if (!end_opts && strcmp(arg, "-n") == 0) continue;
+        if (!end_opts && strcmp(arg, "-d") == 0 && i + 1 < argc) {
+            const char *d = cc_argv_get(argv, ++i);
+            if (strlen(d) != 1u) {
+                cc_error1("delimiter must be a single character: %s", d);
+                files.drop(); los.drop(); his.drop();
+                return 1;
+            }
+            opts.delim = d[0];
+        } else if (!end_opts && (strcmp(arg, "-b") == 0 || strcmp(arg, "-c") == 0 || strcmp(arg, "-f") == 0) && i + 1 < argc) {
+            if (arg[1] == 'b') opts.mode = 0;
+            else if (arg[1] == 'c') opts.mode = 1;
+            else opts.mode = 2;
+            list = cc_argv_get(argv, ++i);
+        } else if (!end_opts && arg[0] == '-' && arg[1] != '\0' && arg[1] != '-') {
+            cc_error1("illegal option -- %s", arg);
+            files.drop(); los.drop(); his.drop();
+            return 2;
+        } else {
+            files.push(arg);
+        }
+    }
+    if (opts.mode < 0 || list == (const char *)0) {
+        fprintf(stderr, "usage: cut -b|-c|-f LIST [-d delim] [-s] [--complement] [file ...]\n");
+        files.drop(); los.drop(); his.drop();
+        return 2;
+    }
+    if (cut_parse_list(list, &los, &his) != 0) {
+        cc_error1("invalid list: %s", list);
+        files.drop(); los.drop(); his.drop();
+        return 1;
+    }
+    if (files.size() == 0u)
+        files.push("-");
+    for (i = 0; i < (int)files.size(); i++) {
+        const char *path = files.at((size_t)i);
+        FILE *fp;
+        Buf line = Buf();
+        line.init();
+        if (strcmp(path, "-") == 0)
+            fp = stdin;
+        else
+            fp = fopen(path, "rb");
+        if (fp == (FILE *)0) {
+            cc_errno(path);
+            rc = 1;
+            line.drop();
+            continue;
+        }
+        while (cc_read_line(fp, &line)) {
+            const char *s = line.data() != (const char *)0 ? line.data() : "";
+            size_t len = line.size();
+            if (opts.mode == 2) {
+                SizeVec starts = SizeVec();
+                SizeVec lens = SizeVec();
+                size_t nfields = 0;
+                size_t pos = 0;
+                int found_delim = 0;
+                starts.init();
+                lens.init();
+                while (1) {
+                    size_t start = pos;
+                    while (pos < len && s[pos] != opts.delim)
+                        pos += 1u;
+                    if (pos < len)
+                        found_delim = 1;
+                    starts.push(start);
+                    lens.push(pos - start);
+                    nfields += 1u;
+                    if (pos >= len)
+                        break;
+                    pos += 1u;
+                }
+                if (!found_delim && !opts.suppress) {
+                    fprintf(stdout, "%s\n", s);
+                } else if (opts.suppress && !found_delim) {
+                    /* skip line without delimiter */
+                } else {
+                    int first = 1;
+                    size_t f;
+                    for (f = 1; f <= nfields; f++) {
+                        int selected = cut_in_ranges(f, &los, &his);
+                        if (opts.complement)
+                            selected = !selected;
+                        if (selected) {
+                            if (!first)
+                                putchar(opts.delim);
+                            cc_stdout(s + starts.at(f - 1u), lens.at(f - 1u));
+                            first = 0;
+                        }
+                    }
+                    putchar('\n');
+                }
+                starts.drop();
+                lens.drop();
+            } else {
+                size_t p;
+                int first = 1;
+                for (p = 1; p <= len; p++) {
+                    int selected = cut_in_ranges(p, &los, &his);
+                    if (opts.complement)
+                        selected = !selected;
+                    if (selected) {
+                        putchar((unsigned char)s[p - 1u]);
+                        first = 0;
+                    }
+                }
+                putchar('\n');
+                (void)first;
+            }
+        }
+        if (fp != stdin)
+            fclose(fp);
+        line.drop();
+    }
+    files.drop();
+    los.drop();
+    his.drop();
+    return rc;
+}
+
+/* ============================== uniq ================================== */
+
+typedef struct UniqOpts {
+    int count;
+    int duplicates;
+    int unique;
+    int ignore_case;
+    int skip_fields;
+    int skip_chars;
+} UniqOpts;
+
+static const char *uniq_key(const char *line, const UniqOpts *opts) {
+    const char *p = line;
+    int f = opts->skip_fields;
+    while (f > 0) {
+        while (*p == ' ' || *p == '\t')
+            p += 1;
+        if (*p == '\0')
+            break;
+        while (*p != '\0' && *p != ' ' && *p != '\t')
+            p += 1;
+        f -= 1;
+    }
+    if (opts->skip_fields > 0) {
+        while (*p == ' ' || *p == '\t')
+            p += 1;
+    }
+    {
+        int c = opts->skip_chars;
+        while (c > 0 && *p != '\0') {
+            p += 1;
+            c -= 1;
+        }
+    }
+    return p;
+}
+
+static int uniq_equal(const char *a, const char *b, const UniqOpts *opts) {
+    const char *ka = uniq_key(a, opts);
+    const char *kb = uniq_key(b, opts);
+    if (opts->ignore_case) {
+        while (*ka != '\0' && *kb != '\0') {
+            if (tolower((unsigned char)*ka) != tolower((unsigned char)*kb))
+                return 0;
+            ka += 1;
+            kb += 1;
+        }
+        return *ka == *kb;
+    }
+    return strcmp(ka, kb) == 0;
+}
+
+static int cc_uniq(int argc, char **argv) {
+    UniqOpts opts;
+    StrVec args = StrVec();
+    int i;
+    int rc = 0;
+    int end_opts = 0;
+    const char *in_path = "-";
+    const char *out_path = (const char *)0;
+    FILE *in = stdin;
+    FILE *out = stdout;
+    Buf prev = Buf();
+    Buf cur = Buf();
+    long count = 0;
+    int have_prev = 0;
+    memset(&opts, 0, sizeof(opts));
+    args.init();
+    prev.init();
+    cur.init();
+    for (i = 1; i < argc; i++) {
+        const char *arg = cc_argv_get(argv, i);
+        if (!end_opts && strcmp(arg, "--") == 0) { end_opts = 1; continue; }
+        if (!end_opts && strcmp(arg, "--help") == 0) {
+            printf("Usage: uniq [-cdui] [-f fields] [-s chars] [input [output]]\n");
+            args.drop(); prev.drop(); cur.drop();
+            return 0;
+        }
+        if (!end_opts && strcmp(arg, "-c") == 0) opts.count = 1;
+        else if (!end_opts && strcmp(arg, "-d") == 0) opts.duplicates = 1;
+        else if (!end_opts && strcmp(arg, "-u") == 0) opts.unique = 1;
+        else if (!end_opts && strcmp(arg, "-i") == 0) opts.ignore_case = 1;
+        else if (!end_opts && strcmp(arg, "-f") == 0 && i + 1 < argc) {
+            long long v = 0;
+            if (cc_parse_long(cc_argv_get(argv, ++i), &v) != 0 || v < 0) {
+                cc_error1("invalid field skip: %s", cc_argv_get(argv, i));
+                args.drop(); prev.drop(); cur.drop();
+                return 1;
+            }
+            opts.skip_fields = (int)v;
+        } else if (!end_opts && strcmp(arg, "-s") == 0 && i + 1 < argc) {
+            long long v = 0;
+            if (cc_parse_long(cc_argv_get(argv, ++i), &v) != 0 || v < 0) {
+                cc_error1("invalid char skip: %s", cc_argv_get(argv, i));
+                args.drop(); prev.drop(); cur.drop();
+                return 1;
+            }
+            opts.skip_chars = (int)v;
+        } else if (!end_opts && arg[0] == '-' && arg[1] != '\0' && arg[1] != '-') {
+            if (!cc_bundle_allowed(arg, "cdui")) {
+                cc_error1("illegal option -- %s", arg);
+                args.drop(); prev.drop(); cur.drop();
+                return 2;
+            }
+            for (const char *p = arg + 1; *p != '\0'; p++) {
+                if (*p == 'c') opts.count = 1;
+                else if (*p == 'd') opts.duplicates = 1;
+                else if (*p == 'u') opts.unique = 1;
+                else if (*p == 'i') opts.ignore_case = 1;
+            }
+        } else {
+            args.push(arg);
+        }
+    }
+    if (args.size() >= 1u) in_path = args.at(0);
+    if (args.size() >= 2u) out_path = args.at(1);
+    if (strcmp(in_path, "-") != 0) {
+        in = fopen(in_path, "rb");
+        if (in == (FILE *)0) {
+            cc_errno(in_path);
+            args.drop(); prev.drop(); cur.drop();
+            return 1;
+        }
+    }
+    if (out_path != (const char *)0) {
+        out = fopen(out_path, "wb");
+        if (out == (FILE *)0) {
+            cc_errno(out_path);
+            if (in != stdin) fclose(in);
+            args.drop(); prev.drop(); cur.drop();
+            return 1;
+        }
+    }
+    while (cc_read_line(in, &cur)) {
+        const char *s = cur.data() != (const char *)0 ? cur.data() : "";
+        if (have_prev && uniq_equal(prev.data(), s, &opts)) {
+            count += 1;
+        } else {
+            if (have_prev) {
+                int emit = 1;
+                if (opts.duplicates && !opts.unique && count < 2) emit = 0;
+                if (opts.unique && !opts.duplicates && count >= 2) emit = 0;
+                if (opts.duplicates && opts.unique && count < 2 && count > 0) emit = 0;
+                if (emit) {
+                    if (opts.count)
+                        fprintf(out, "%7ld ", count);
+                    fprintf(out, "%s\n", prev.data());
+                }
+            }
+            prev.clear();
+            prev.append_str(s);
+            count = 1;
+            have_prev = 1;
+        }
+    }
+    if (have_prev) {
+        int emit = 1;
+        if (opts.duplicates && !opts.unique && count < 2) emit = 0;
+        if (opts.unique && !opts.duplicates && count >= 2) emit = 0;
+        if (emit) {
+            if (opts.count)
+                fprintf(out, "%7ld ", count);
+            fprintf(out, "%s\n", prev.data());
+        }
+    }
+    if (in != stdin) fclose(in);
+    if (out != stdout) fclose(out);
+    args.drop();
+    prev.drop();
+    cur.drop();
+    return rc;
+}
+
+/* ============================== tr ==================================== */
+
+static int tr_escape(const char *s, size_t *used, unsigned char *out) {
+    const char *p = s;
+    *used = 1;
+    if (*p != '\\') {
+        *out = (unsigned char)*p;
+        return 0;
+    }
+    p += 1;
+    *used = 2;
+    switch (*p) {
+        case 'n': *out = '\n'; break;
+        case 't': *out = '\t'; break;
+        case 'r': *out = '\r'; break;
+        case 'a': *out = '\a'; break;
+        case 'b': *out = '\b'; break;
+        case 'f': *out = '\f'; break;
+        case 'v': *out = '\v'; break;
+        case '\\': *out = '\\'; break;
+        case '\'': *out = '\''; break;
+        case '"': *out = '"'; break;
+        case 'x': {
+            int v = 0, digits = 0;
+            p += 1;
+            while (digits < 2 && isxdigit((unsigned char)*p)) {
+                v = v * 16 + (isdigit((unsigned char)*p) ? *p - '0' : tolower((unsigned char)*p) - 'a' + 10);
+                p += 1;
+                digits += 1;
+                *used += 1;
+            }
+            if (digits == 0) *out = 'x';
+            else *out = (unsigned char)v;
+            break;
+        }
+        default: {
+            if (*p >= '0' && *p <= '7') {
+                int v = 0, digits = 0;
+                while (digits < 3 && *p >= '0' && *p <= '7') {
+                    v = v * 8 + (*p - '0');
+                    p += 1;
+                    digits += 1;
+                    *used += 1;
+                }
+                *out = (unsigned char)(v & 0xff);
+            } else {
+                *out = (unsigned char)*p;
+            }
+            break;
+        }
+    }
+    return 0;
+}
+
+static int tr_class_add(const char *spec, unsigned char *out, int len, int max) {
+    /* spec points at "[:" ... ":]" */
+    const char *close = strstr(spec, ":]");
+    int i;
+    size_t clen;
+    if (close == (const char *)0)
+        return -1;
+    clen = (size_t)(close - (spec + 2));
+    for (i = 0; i < 256; i++) {
+        int match = 0;
+        char name[32];
+        unsigned char uc = (unsigned char)i;
+        if (clen >= sizeof(name))
+            continue;
+        memcpy(name, spec + 2, clen);
+        name[clen] = '\0';
+        if (strcmp(name, "lower") == 0) match = islower(uc);
+        else if (strcmp(name, "upper") == 0) match = isupper(uc);
+        else if (strcmp(name, "digit") == 0) match = isdigit(uc);
+        else if (strcmp(name, "alpha") == 0) match = isalpha(uc);
+        else if (strcmp(name, "alnum") == 0) match = isalnum(uc);
+        else if (strcmp(name, "space") == 0) match = isspace(uc);
+        else if (strcmp(name, "blank") == 0) match = (uc == ' ' || uc == '\t');
+        else if (strcmp(name, "punct") == 0) match = ispunct(uc);
+        else if (strcmp(name, "xdigit") == 0) match = isxdigit(uc);
+        else if (strcmp(name, "print") == 0) match = isprint(uc);
+        else if (strcmp(name, "graph") == 0) match = isgraph(uc);
+        else if (strcmp(name, "cntrl") == 0) match = iscntrl(uc);
+        else return -1;
+        if (match) {
+            int j;
+            int exists = 0;
+            for (j = 0; j < len; j++) {
+                if (out[j] == uc) { exists = 1; break; }
+            }
+            if (!exists && len < max)
+                out[len++] = uc;
+        }
+    }
+    return len;
+}
+
+static int tr_expand(const char *spec, unsigned char *out, int *out_len, int max, int *saw_range) {
+    int len = 0;
+    const char *p = spec;
+    *saw_range = 0;
+    while (*p != '\0' && len < max) {
+        if (p[0] == '[' && p[1] == ':') {
+            int n = tr_class_add(p, out, len, max);
+            if (n < 0)
+                return -1;
+            len = n;
+            p = strstr(p, ":]") + 2;
+            continue;
+        }
+        {
+            size_t used = 0;
+            unsigned char c1 = 0;
+            tr_escape(p, &used, &c1);
+            p += used;
+            if (p[0] == '-' && p[1] != '\0') {
+                size_t used2 = 0;
+                unsigned char c2 = 0;
+                const char *q = p + 1;
+                if (q[0] == '[' && q[1] == ':') {
+                    if (len < max) out[len++] = c1;
+                    continue;
+                }
+                tr_escape(q, &used2, &c2);
+                if (c2 < c1)
+                    return -1;
+                for (int v = (int)c1; v <= (int)c2 && len < max; v++)
+                    out[len++] = (unsigned char)v;
+                *saw_range = 1;
+                p = q + used2;
+                continue;
+            }
+            if (len < max)
+                out[len++] = c1;
+        }
+    }
+    *out_len = len;
+    return 0;
+}
+
+static int cc_tr(int argc, char **argv) {
+    int del = 0, squeeze = 0, complement = 0;
+    StrVec sets = StrVec();
+    int i;
+    int rc = 0;
+    int end_opts = 0;
+    unsigned char *s1 = (unsigned char *)0;
+    unsigned char *s2 = (unsigned char *)0;
+    int n1 = 0, n2 = 0;
+    int saw_range = 0;
+    int del_set[256];
+    int sq_set[256];
+    int map[256];
+    sets.init();
+    for (i = 1; i < argc; i++) {
+        const char *arg = cc_argv_get(argv, i);
+        if (!end_opts && strcmp(arg, "--") == 0) { end_opts = 1; continue; }
+        if (!end_opts && strcmp(arg, "--help") == 0) {
+            printf("Usage: tr [-cds] set1 [set2]\n");
+            sets.drop();
+            return 0;
+        }
+        if (!end_opts && arg[0] == '-' && arg[1] != '\0' && arg[1] != '-' && sets.size() == 0u) {
+            if (!cc_bundle_allowed(arg, "cds")) {
+                cc_error1("illegal option -- %s", arg);
+                sets.drop();
+                return 2;
+            }
+            for (const char *p = arg + 1; *p != '\0'; p++) {
+                if (*p == 'd') del = 1;
+                else if (*p == 's') squeeze = 1;
+                else if (*p == 'c') complement = 1;
+            }
+        } else {
+            sets.push(arg);
+        }
+    }
+    if (sets.size() == 0u || (!del && !squeeze && sets.size() < 2u) || (del && squeeze && sets.size() < 2u)) {
+        fprintf(stderr, "usage: tr [-cds] set1 [set2]\n");
+        sets.drop();
+        return 2;
+    }
+    s1 = (unsigned char *)stdlib_alloc(512);
+    s2 = (unsigned char *)stdlib_alloc(512);
+    if (s1 == (unsigned char *)0 || s2 == (unsigned char *)0) {
+        sets.drop();
+        return 1;
+    }
+    if (tr_expand(sets.at(0), s1, &n1, 256, &saw_range) != 0) {
+        cc_error1("invalid set: %s", sets.at(0));
+        sets.drop();
+        return 1;
+    }
+    if (sets.size() >= 2u) {
+        if (tr_expand(sets.at(1), s2, &n2, 256, &saw_range) != 0) {
+            cc_error1("invalid set: %s", sets.at(1));
+            sets.drop();
+            return 1;
+        }
+    }
+    if (complement) {
+        int in1[256];
+        int k, w = 0;
+        memset(in1, 0, sizeof(in1));
+        for (k = 0; k < n1; k++) in1[s1[k]] = 1;
+        for (k = 0; k < 256; k++) {
+            if (!in1[k]) s1[w++] = (unsigned char)k;
+        }
+        n1 = w;
+    }
+    memset(del_set, 0, sizeof(del_set));
+    memset(sq_set, 0, sizeof(sq_set));
+    memset(map, 0, sizeof(map));
+    {
+        int k;
+        for (k = 0; k < n1; k++) del_set[s1[k]] = 1;
+        for (k = 0; k < n2; k++) sq_set[s2[k]] = 1;
+        if (squeeze && n2 == 0) {
+            for (k = 0; k < n1; k++) sq_set[s1[k]] = 1;
+        }
+        for (k = 0; k < 256; k++) map[k] = k;
+        if (!del && n2 > 0) {
+            for (k = 0; k < n1; k++) {
+                if (k < n2) map[s1[k]] = s2[k];
+                else map[s1[k]] = s2[n2 - 1];
+            }
+        }
+    }
+    (void)saw_range;
+    {
+        int c;
+        int prev = -1;
+        for (;;) {
+            c = fgetc(stdin);
+            if (c == EOF)
+                break;
+            {
+                unsigned char uc = (unsigned char)c;
+                unsigned char oc;
+                if (del && del_set[uc])
+                    continue;
+                if (!del && n2 > 0)
+                    uc = (unsigned char)map[uc];
+                oc = uc;
+                if (squeeze) {
+                    int sq = 0;
+                    if (del) {
+                        sq = (n2 > 0) ? sq_set[oc] : 0;
+                    } else {
+                        sq = sq_set[uc];
+                    }
+                    if (sq && prev == (int)oc)
+                        continue;
+                }
+                prev = (int)oc;
+                putchar((int)oc);
+            }
+        }
+    }
+    if (ferror(stdin) != 0)
+        rc = 1;
+    stdlib_release(s1);
+    stdlib_release(s2);
+    sets.drop();
+    return rc;
+}
+
+/* ============================== tee =================================== */
+
+static int cc_tee(int argc, char **argv) {
+    int append = 0;
+    StrVec files = StrVec();
+    int i;
+    int rc = 0;
+    int end_opts = 0;
+    FILE *outs[64];
+    int nouts = 0;
+    int nout_files = 0;
+    files.init();
+    for (i = 1; i < argc; i++) {
+        const char *arg = cc_argv_get(argv, i);
+        if (!end_opts && strcmp(arg, "--") == 0) { end_opts = 1; continue; }
+        if (!end_opts && strcmp(arg, "--help") == 0) {
+            printf("Usage: tee [-ai] [file ...]\n");
+            files.drop();
+            return 0;
+        }
+        if (!end_opts && strcmp(arg, "-a") == 0) append = 1;
+        else if (!end_opts && strcmp(arg, "-i") == 0) continue;
+        else if (!end_opts && arg[0] == '-' && arg[1] != '\0' && arg[1] != '-') {
+            if (!cc_bundle_allowed(arg, "ai")) {
+                cc_error1("illegal option -- %s", arg);
+                files.drop();
+                return 2;
+            }
+            for (const char *p = arg + 1; *p != '\0'; p++) {
+                if (*p == 'a') append = 1;
+            }
+        } else {
+            files.push(arg);
+        }
+    }
+    for (i = 0; i < (int)files.size() && nout_files < 63; i++) {
+        const char *path = files.at((size_t)i);
+        FILE *fp = fopen(path, append ? "ab" : "wb");
+        if (fp == (FILE *)0) {
+            cc_errno(path);
+            rc = 1;
+            continue;
+        }
+        outs[nout_files] = fp;
+        nout_files += 1;
+    }
+    (void)nouts;
+    {
+        int c;
+        while ((c = fgetc(stdin)) != EOF) {
+            int k;
+            if (putchar(c) == EOF)
+                rc = 1;
+            for (k = 0; k < nout_files; k++) {
+                if (fputc(c, outs[k]) == EOF)
+                    rc = 1;
+            }
+        }
+        if (ferror(stdin) != 0)
+            rc = 1;
+    }
+    for (i = 0; i < nout_files; i++) {
+        if (fclose(outs[i]) != 0)
+            rc = 1;
+    }
+    files.drop();
+    return rc;
+}
+
+/* ============================== base64 ================================ */
+
+static const char b64_table[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+static int b64_value(int c) {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+}
+
+static int b64_encode_buf(const char *data, size_t len, int wrap) {
+    size_t i = 0;
+    int col = 0;
+    Buf outb;
+    outb.init();
+    while (i < len) {
+        unsigned long v = 0;
+        size_t rem = len - i;
+        size_t take = rem >= 3u ? 3u : rem;
+        size_t k;
+        char out[4];
+        int outlen;
+        for (k = 0; k < take; k++)
+            v = (v << 8) | (unsigned char)data[i + k];
+        for (k = take; k < 3u; k++)
+            v <<= 8;
+        out[0] = b64_table[(v >> 18) & 63u];
+        out[1] = b64_table[(v >> 12) & 63u];
+        out[2] = take >= 2u ? b64_table[(v >> 6) & 63u] : '=';
+        out[3] = take >= 3u ? b64_table[v & 63u] : '=';
+        outlen = 4;
+        if (wrap > 0 && col + outlen > wrap) {
+            outb.append_c('\n');
+            col = 0;
+        }
+        outb.append(out, (size_t)outlen);
+        col += outlen;
+        if (wrap > 0 && col == wrap) {
+            outb.append_c('\n');
+            col = 0;
+        }
+        i += take;
+        if (outb.size() >= 60000u) {
+            if (cc_stdout(outb.data(), outb.size()) != 0) {
+                outb.drop();
+                return -1;
+            }
+            outb.clear();
+        }
+    }
+    if (wrap == 0 || col != 0)
+        outb.append_c('\n');
+    if (outb.size() > 0u && cc_stdout(outb.data(), outb.size()) != 0) {
+        outb.drop();
+        return -1;
+    }
+    outb.drop();
+    return 0;
+}
+
+static int b64_decode_buf(const char *data, size_t len, int ignore_garbage) {
+    int vals[4];
+    int nvals = 0;
+    int pad = 0;
+    int done = 0;
+    size_t i;
+    int bad = 0;
+    Buf outb;
+    outb.init();
+    for (i = 0; i < len && !done; i++) {
+        int c = (unsigned char)data[i];
+        int v;
+        if (c == '\n' || c == '\r' || c == ' ' || c == '\t')
+            continue;
+        if (c == '=') {
+            vals[nvals] = 0;
+            nvals += 1;
+            pad += 1;
+        } else {
+            v = b64_value(c);
+            if (v < 0) {
+                if (ignore_garbage)
+                    continue;
+                bad = 1;
+                break;
+            }
+            if (pad > 0) {
+                bad = 1;
+                break;
+            }
+            vals[nvals] = v;
+            nvals += 1;
+        }
+        if (nvals == 4) {
+            unsigned long x = ((unsigned long)vals[0] << 18) | ((unsigned long)vals[1] << 12) |
+                              ((unsigned long)vals[2] << 6) | (unsigned long)vals[3];
+            outb.append_c((char)((x >> 16) & 0xff));
+            if (pad < 2) outb.append_c((char)((x >> 8) & 0xff));
+            if (pad < 1) outb.append_c((char)(x & 0xff));
+            if (pad > 0)
+                done = 1;
+            nvals = 0;
+            if (outb.size() >= 60000u) {
+                if (cc_stdout(outb.data(), outb.size()) != 0) {
+                    outb.drop();
+                    return 1;
+                }
+                outb.clear();
+            }
+        }
+    }
+    if (outb.size() > 0u) {
+        if (cc_stdout(outb.data(), outb.size()) != 0)
+            bad = 1;
+    }
+    outb.drop();
+    if (bad || nvals != 0) {
+        fprintf(stderr, "%s: invalid input\n", cc_prog);
+        return 1;
+    }
+    return 0;
+}
+
+static int cc_base64(int argc, char **argv) {
+    int decode = 0;
+    int ignore_garbage = 0;
+    int wrap = 76;
+    StrVec files = StrVec();
+    int i;
+    int rc = 0;
+    int end_opts = 0;
+    files.init();
+    for (i = 1; i < argc; i++) {
+        const char *arg = cc_argv_get(argv, i);
+        if (!end_opts && strcmp(arg, "--") == 0) { end_opts = 1; continue; }
+        if (!end_opts && strcmp(arg, "--help") == 0) {
+            printf("Usage: base64 [-d] [-i] [-w cols] [file ...]\n");
+            files.drop();
+            return 0;
+        }
+        if (!end_opts && strcmp(arg, "-d") == 0) decode = 1;
+        else if (!end_opts && strcmp(arg, "-e") == 0) decode = 0;
+        else if (!end_opts && strcmp(arg, "-i") == 0) ignore_garbage = 1;
+        else if (!end_opts && strcmp(arg, "-w") == 0 && i + 1 < argc) {
+            long long v = 0;
+            if (cc_parse_long(cc_argv_get(argv, ++i), &v) != 0 || v < 0) {
+                cc_error1("invalid wrap count: %s", cc_argv_get(argv, i));
+                files.drop();
+                return 1;
+            }
+            wrap = (int)v;
+        } else if (!end_opts && arg[0] == '-' && arg[1] != '\0' && arg[1] != '-') {
+            if (!cc_bundle_allowed(arg, "dei")) {
+                cc_error1("illegal option -- %s", arg);
+                files.drop();
+                return 2;
+            }
+            for (const char *p = arg + 1; *p != '\0'; p++) {
+                if (*p == 'd') decode = 1;
+                else if (*p == 'e') decode = 0;
+                else if (*p == 'i') ignore_garbage = 1;
+            }
+        } else {
+            files.push(arg);
+        }
+    }
+    if (files.size() == 0u)
+        files.push("-");
+    for (i = 0; i < (int)files.size(); i++) {
+        const char *path = files.at((size_t)i);
+        Buf b = Buf();
+        b.init();
+        if (cc_read_input(path, &b) != 0) {
+            cc_errno(path);
+            rc = 1;
+            b.drop();
+            continue;
+        }
+        if (decode) {
+            if (b64_decode_buf(b.data() != (const char *)0 ? b.data() : "", b.size(), ignore_garbage) != 0)
+                rc = 1;
+        } else {
+            b64_encode_buf(b.data() != (const char *)0 ? b.data() : "", b.size(), wrap);
+        }
+        b.drop();
+    }
+    files.drop();
+    return rc;
+}
+
+#endif

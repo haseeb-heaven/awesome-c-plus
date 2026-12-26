@@ -1,0 +1,886 @@
+/* csh_parse.hp: AST and recursive-descent parser for the shell grammar. */
+#ifndef CSH_PARSE_HP
+#define CSH_PARSE_HP
+#include "csh_lex.hp"
+
+typedef enum {
+    NODE_LIST = 0,   /* chain of commands separated by ; or & (background flag) */
+    NODE_AND_OR,     /* left && right  or  left || right */
+    NODE_PIPELINE,   /* head chain via ->right, optional ! */
+    NODE_SIMPLE,     /* words + assignments + redirections */
+    NODE_BRACE,      /* { list; } */
+    NODE_SUBSHELL,   /* ( list ) */
+    NODE_IF,
+    NODE_FOR,
+    NODE_WHILE,
+    NODE_CASE,
+    NODE_FUNC
+} NodeKind;
+
+#define R_IN 1
+#define R_OUT 2
+#define R_APPEND 3
+#define R_RDWR 4
+#define R_CLOBBER 5
+#define R_DUP_OUT 6
+#define R_DUP_IN 7
+#define R_BOTH 8
+#define R_BOTH_APPEND 9
+#define R_HEREDOC 10
+
+typedef struct Redir {
+    int fd;
+    int type;
+    char *target_raw;   /* raw word for file/dup targets */
+    int heredoc_id;
+    char *heredoc_body;
+    int heredoc_quoted;
+    struct Redir *next;
+} Redir;
+
+typedef struct Assign {
+    char *name;
+    char *raw_value;
+    int append;
+    struct Assign *next;
+} Assign;
+
+typedef struct IfBranch {
+    Node *cond;
+    Node *body;
+    struct IfBranch *next;
+} IfBranch;
+
+typedef struct CaseItem {
+    StrVec patterns;
+    Node *body;
+    struct CaseItem *next;
+} CaseItem;
+
+struct Node {
+    NodeKind kind;
+    Node *next;         /* next element in a list or pipeline */
+    Redir *redirs;
+    int background;     /* used for list elements */
+    int line;
+
+    /* NODE_AND_OR */ int is_or;
+    /* NODE_PIPELINE */ int negate;
+
+    /* NODE_SIMPLE */
+    StrVec words;
+    Assign *assigns;
+
+    /* child / body pointer for most kinds */
+    Node *body;
+    Node *body2;        /* else body for NODE_IF; cond for while */
+    /* NODE_IF */ IfBranch *branches;
+    /* NODE_FOR */ char *for_name; char **for_words; int nfor_words; int for_has_words;
+    /* NODE_WHILE */ int is_until;
+    /* NODE_CASE */ char *case_word; CaseItem *case_items;
+    /* NODE_FUNC */ char *func_name;
+};
+
+typedef struct {
+    Lexer lx;
+    Token ahead[6];
+    int nahead;
+    int error;
+    char errmsg[256];
+    int incomplete;
+} Parser;
+
+static Node *node_new(NodeKind kind) {
+    Node *n = (Node *)csh_xmalloc(sizeof(Node));
+    memset(n, 0, sizeof(*n));
+    n->kind = kind;
+    n->negate = 0;
+    n->background = 0;
+    sv_init(&n->words);
+    return n;
+}
+
+static void free_redirs(Redir *r) {
+    while (r) {
+        Redir *nx = r->next;
+        free(r->target_raw);
+        free(r->heredoc_body);
+        free(r);
+        r = nx;
+    }
+}
+
+static void free_assigns(Assign *a) {
+    while (a) {
+        Assign *nx = a->next;
+        free(a->name);
+        free(a->raw_value);
+        free(a);
+        a = nx;
+    }
+}
+
+static void free_node(Node *n) {
+    if (!n) return;
+    Node *nx = n->next;
+    free_node(nx);
+    free_redirs(n->redirs);
+    free_assigns(n->assigns);
+    sv_free(&n->words);
+    if (n->kind == NODE_IF) {
+        IfBranch *b = n->branches;
+        while (b) {
+            IfBranch *bn = b->next;
+            free_node(b->cond);
+            free_node(b->body);
+            free(b);
+            b = bn;
+        }
+        free_node(n->body2);
+    } else if (n->kind == NODE_FOR) {
+        free(n->for_name);
+        for (int i = 0; i < n->nfor_words; i++) free(n->for_words[i]);
+        free(n->for_words);
+        free_node(n->body);
+    } else if (n->kind == NODE_CASE) {
+        free(n->case_word);
+        CaseItem *it = n->case_items;
+        while (it) {
+            CaseItem *in = it->next;
+            sv_free(&it->patterns);
+            free_node(it->body);
+            free(it);
+            it = in;
+        }
+    } else if (n->kind == NODE_FUNC) {
+        free(n->func_name);
+        free_node(n->body);
+    } else {
+        free_node(n->body);
+        free_node(n->body2);
+    }
+    free(n);
+}
+
+/* ---- Parser token helpers ---- */
+static void p_clear_ahead(Parser *p) {
+    for (int i = 0; i < p->nahead; i++) tok_clear(&p->ahead[i]);
+    p->nahead = 0;
+}
+
+static void p_fill(Parser *p, int n) {
+    while (p->nahead <= n && !p->error) {
+        Token t;
+        lx_next(&p->lx, &t);
+        if (p->lx.error) {
+            p->error = 1;
+            p->incomplete = p->lx.incomplete;
+            snprintf(p->errmsg, sizeof(p->errmsg), "%s", p->lx.errmsg);
+            tok_clear(&t);
+            /* push EOF sentinel */
+            Token e;
+            memset(&e, 0, sizeof(e));
+            e.type = TK_EOF;
+            e.io_fd = -1;
+            e.heredoc_id = -1;
+            p->ahead[p->nahead++] = e;
+            return;
+        }
+        p->ahead[p->nahead++] = t;
+    }
+}
+
+static Token *p_tok(Parser *p, int n) {
+    p_fill(p, n);
+    if (n >= p->nahead) return &p->ahead[p->nahead - 1];
+    return &p->ahead[n];
+}
+
+static Token *p_peek(Parser *p) {
+    return p_tok(p, 0);
+}
+
+static void p_shift(Parser *p) {
+    p_fill(p, 0);
+    if (p->nahead <= 0) return;
+    tok_clear(&p->ahead[0]);
+    for (int i = 1; i < p->nahead; i++) p->ahead[i - 1] = p->ahead[i];
+    p->nahead--;
+}
+
+static void p_error(Parser *p, const char *fmt, ...) {
+    if (p->error) return;
+    p->error = 1;
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(p->errmsg, sizeof(p->errmsg), fmt, ap);
+    va_end(ap);
+    if (strstr(p->errmsg, "end of file")) p->incomplete = 1;
+}
+
+static void p_error_tok(Parser *p, const char *near) {
+    p_error(p, "syntax error near unexpected token `%s'", near ? near : "newline");
+}
+
+static int word_is_plain(const char *s) {
+    if (!s || !s[0]) return 0;
+    for (const char *p = s; *p; p++) {
+        if (*p == '\'' || *p == '"' || *p == '\\' || *p == '$' || *p == '`') return 0;
+    }
+    return 1;
+}
+
+static int tok_is_word(const Token *t, const char *w) {
+    if (t->type != TK_WORD || !t->text) return 0;
+    return strcmp(t->text, w) == 0 && word_is_plain(t->text);
+}
+
+static int is_valid_name(const char *s, size_t n) {
+    if (n == 0) return 0;
+    if (!(isalpha((unsigned char)s[0]) || s[0] == '_')) return 0;
+    for (size_t i = 1; i < n; i++) {
+        if (!(isalnum((unsigned char)s[i]) || s[i] == '_')) return 0;
+    }
+    return 1;
+}
+
+/* Reserved words that end a compound list. */
+static int is_stop_word(const Token *t, const char *const *stops, int nstops) {
+    if (t->type != TK_WORD || !word_is_plain(t->text)) return 0;
+    for (int i = 0; i < nstops; i++) {
+        if (strcmp(t->text, stops[i]) == 0) return 1;
+    }
+    return 0;
+}
+
+static int p_is_terminator(Parser *p, const char *const *stops, int nstops) {
+    Token *t = p_peek(p);
+    if (t->type == TK_EOF || t->type == TK_NEWLINE) return 1;
+    if (t->type == TK_RPAREN || t->type == TK_DSEMI) return 1;
+    if (t->type == TK_SEMI) return 0; /* caller decides */
+    return is_stop_word(t, stops, nstops);
+}
+
+/* Parse an assignment word ("NAME=value" / "NAME+=value") if it is one. */
+static int parse_assignment_word(const char *raw, Assign **out) {
+    if (!raw) return 0;
+    size_t i = 0;
+    if (!(isalpha((unsigned char)raw[0]) || raw[0] == '_')) return 0;
+    while (raw[i] && (isalnum((unsigned char)raw[i]) || raw[i] == '_')) i++;
+    int append = 0;
+    if (raw[i] == '+' && raw[i + 1] == '=') {
+        append = 1;
+        i++;
+    } else if (raw[i] != '=') {
+        return 0;
+    }
+    /* '=' found at i */
+    Assign *a = (Assign *)csh_xmalloc(sizeof(Assign));
+    a->name = csh_strndup(raw, i - (append ? 1 : 0));
+    a->raw_value = csh_strdup(raw + i + 1);
+    a->append = append;
+    a->next = (Assign *)0;
+    *out = a;
+    return 1;
+}
+
+static void skip_newlines(Parser *p) {
+    while (p_peek(p)->type == TK_NEWLINE) p_shift(p);
+}
+
+static Node *parse_list(Parser *p, const char *const *stops, int nstops, int consume_newlines);
+
+static Redir *parse_redir(Parser *p) {
+    Token *t = p_peek(p);
+    int type = 0;
+    int def_fd = 1;
+    if (t->type == TK_LESS) { type = R_IN; def_fd = 0; }
+    else if (t->type == TK_GREAT) { type = R_OUT; }
+    else if (t->type == TK_DGREAT) { type = R_APPEND; }
+    else if (t->type == TK_LESSGREAT) { type = R_RDWR; def_fd = 0; }
+    else if (t->type == TK_CLOBBER) { type = R_CLOBBER; }
+    else if (t->type == TK_LESSAND) { type = R_DUP_IN; def_fd = 0; }
+    else if (t->type == TK_GREATAND) { type = R_DUP_OUT; }
+    else if (t->type == TK_ANDGREAT) { type = R_BOTH; }
+    else if (t->type == TK_AND_DGREAT) { type = R_BOTH_APPEND; }
+    else if (t->type == TK_DLESS) { type = R_HEREDOC; def_fd = 0; }
+    else if (t->type == TK_DLESSDASH) { type = R_HEREDOC; def_fd = 0; }
+    else { p_error(p, "syntax error: expected redirection"); return (Redir *)0; }
+
+    int fd = t->io_fd >= 0 ? t->io_fd : def_fd;
+    int hd_id = t->heredoc_id;
+    TokType tt = t->type;
+    p_shift(p);
+
+    Redir *r = (Redir *)csh_xmalloc(sizeof(Redir));
+    memset(r, 0, sizeof(*r));
+    r->fd = fd;
+    r->type = type;
+    r->heredoc_id = hd_id;
+    if (type == R_HEREDOC) {
+        if (hd_id < 0) {
+            free(r);
+            p_error(p, "syntax error: missing here-document delimiter");
+            return (Redir *)0;
+        }
+        /* body is filled in by heredoc fixup after parse */
+    } else {
+        Token *tg = p_peek(p);
+        if (tg->type != TK_WORD) {
+            free(r);
+            if (tg->type == TK_NEWLINE || tg->type == TK_EOF) {
+                p_error(p, "syntax error near unexpected token `%s'", "newline");
+            } else {
+                p_error_tok(p, tg->text ? tg->text : "operator");
+            }
+            return (Redir *)0;
+        }
+        r->target_raw = csh_strdup(tg->text);
+        p_shift(p);
+    }
+    (void)tt;
+    return r;
+}
+
+static void append_redir(Redir **head, Redir *r) {
+    if (!r) return;
+    if (!*head) { *head = r; return; }
+    Redir *c = *head;
+    while (c->next) c = c->next;
+    c->next = r;
+}
+
+static void parse_trailing_redirs(Parser *p, Node *n) {
+    for (;;) {
+        TokType tt = p_peek(p)->type;
+        if (tt == TK_LESS || tt == TK_GREAT || tt == TK_DGREAT || tt == TK_LESSGREAT ||
+            tt == TK_CLOBBER || tt == TK_LESSAND || tt == TK_GREATAND ||
+            tt == TK_ANDGREAT || tt == TK_AND_DGREAT || tt == TK_DLESS || tt == TK_DLESSDASH) {
+            Redir *r = parse_redir(p);
+            if (!r) return;
+            append_redir(&n->redirs, r);
+        } else {
+            break;
+        }
+    }
+}
+
+static Node *parse_simple(Parser *p) {
+    Node *n = node_new(NODE_SIMPLE);
+    n->line = p_peek(p)->line;
+    Assign *ahead_assign = (Assign *)0;
+    for (;;) {
+        Token *t = p_peek(p);
+        if (t->type == TK_WORD) {
+            if (n->words.count == 0) {
+                Assign *a = (Assign *)0;
+                if (parse_assignment_word(t->text, &a)) {
+                    a->next = (Assign *)0;
+                    if (!n->assigns) n->assigns = a;
+                    else {
+                        Assign *c = n->assigns;
+                        while (c->next) c = c->next;
+                        c->next = a;
+                    }
+                    p_shift(p);
+                    continue;
+                }
+            }
+            sv_push_dup(&n->words, t->text);
+            p_shift(p);
+            continue;
+        }
+        TokType tt = t->type;
+        if (tt == TK_LESS || tt == TK_GREAT || tt == TK_DGREAT || tt == TK_LESSGREAT ||
+            tt == TK_CLOBBER || tt == TK_LESSAND || tt == TK_GREATAND ||
+            tt == TK_ANDGREAT || tt == TK_AND_DGREAT || tt == TK_DLESS || tt == TK_DLESSDASH) {
+            Redir *r = parse_redir(p);
+            if (!r) break;
+            append_redir(&n->redirs, r);
+            continue;
+        }
+        break;
+    }
+    (void)ahead_assign;
+    if (n->words.count == 0 && !n->assigns && !n->redirs) {
+        free_node(n);
+        Token *t = p_peek(p);
+        if (t->type == TK_EOF) {
+            p_error(p, "syntax error: unexpected end of file");
+        } else if (t->type == TK_NEWLINE) {
+            p_error(p, "syntax error near unexpected token `newline'");
+        } else {
+            p_error_tok(p, t->text ? t->text : "operator");
+        }
+        return (Node *)0;
+    }
+    return n;
+}
+
+static Node *parse_command(Parser *p, const char *const *stops, int nstops);
+
+static Node *parse_brace(Parser *p) {
+    p_shift(p); /* { */
+    static const char *const stops[] = {"}"};
+    Node *body = parse_list(p, stops, 1, 1);
+    if (!p->error) {
+        Token *t = p_peek(p);
+        if (!tok_is_word(t, "}")) {
+            if (t->type == TK_EOF) p_error(p, "syntax error: unexpected end of file (expected `}')");
+            else p_error_tok(p, t->text ? t->text : "newline");
+        } else {
+            p_shift(p);
+        }
+    }
+    Node *n = node_new(NODE_BRACE);
+    n->body = body;
+    return n;
+}
+
+static Node *parse_subshell(Parser *p) {
+    p_shift(p); /* ( */
+    Node *body = parse_list(p, (const char *const *)0, 0, 1);
+    if (!p->error) {
+        Token *t = p_peek(p);
+        if (t->type == TK_RPAREN) p_shift(p);
+        else if (t->type == TK_EOF) p_error(p, "syntax error: unexpected end of file (expected `)')");
+        else p_error_tok(p, t->text ? t->text : "newline");
+    }
+    Node *n = node_new(NODE_SUBSHELL);
+    n->body = body;
+    return n;
+}
+
+static Node *parse_if(Parser *p) {
+    p_shift(p); /* if */
+    Node *n = node_new(NODE_IF);
+    IfBranch *first = (IfBranch *)0;
+    IfBranch *last = (IfBranch *)0;
+    static const char *const then_stops[] = {"then"};
+    static const char *const elif_stops[] = {"elif", "else", "fi"};
+    static const char *const else_stops[] = {"fi"};
+
+    Node *cond = parse_list(p, then_stops, 1, 1);
+    if (p->error) { free_node(n); return (Node *)0; }
+    if (!tok_is_word(p_peek(p), "then")) {
+        if (p_peek(p)->type == TK_EOF) p_error(p, "syntax error: unexpected end of file (expected `then')");
+        else p_error_tok(p, p_peek(p)->text ? p_peek(p)->text : "newline");
+        free_node(n); free_node(cond);
+        return (Node *)0;
+    }
+    p_shift(p);
+    Node *body = parse_list(p, elif_stops, 3, 1);
+    IfBranch *b0 = (IfBranch *)csh_xmalloc(sizeof(IfBranch));
+    b0->cond = cond;
+    b0->body = body;
+    b0->next = (IfBranch *)0;
+    first = last = b0;
+
+    while (!p->error && tok_is_word(p_peek(p), "elif")) {
+        p_shift(p);
+        Node *c2 = parse_list(p, then_stops, 1, 1);
+        if (p->error) break;
+        if (!tok_is_word(p_peek(p), "then")) {
+            p_error(p, "syntax error: expected `then'");
+            free_node(c2);
+            break;
+        }
+        p_shift(p);
+        Node *b2 = parse_list(p, elif_stops, 3, 1);
+        IfBranch *br = (IfBranch *)csh_xmalloc(sizeof(IfBranch));
+        br->cond = c2;
+        br->body = b2;
+        br->next = (IfBranch *)0;
+        last->next = br;
+        last = br;
+    }
+    if (!p->error && tok_is_word(p_peek(p), "else")) {
+        p_shift(p);
+        n->body2 = parse_list(p, else_stops, 1, 1);
+    }
+    if (!p->error) {
+        if (tok_is_word(p_peek(p), "fi")) p_shift(p);
+        else if (p_peek(p)->type == TK_EOF) p_error(p, "syntax error: unexpected end of file (expected `fi')");
+        else p_error_tok(p, p_peek(p)->text ? p_peek(p)->text : "newline");
+    }
+    n->branches = first;
+    if (p->error) { free_node(n); return (Node *)0; }
+    return n;
+}
+
+static Node *parse_while(Parser *p, int is_until) {
+    p_shift(p);
+    static const char *const do_stops[] = {"do"};
+    static const char *const done_stops[] = {"done"};
+    Node *cond = parse_list(p, do_stops, 1, 1);
+    Node *n = node_new(NODE_WHILE);
+    n->is_until = is_until;
+    n->body2 = cond;
+    if (p->error) { free_node(n); return (Node *)0; }
+    if (!tok_is_word(p_peek(p), "do")) {
+        if (p_peek(p)->type == TK_EOF) p_error(p, "syntax error: unexpected end of file (expected `do')");
+        else p_error_tok(p, p_peek(p)->text ? p_peek(p)->text : "newline");
+        free_node(n);
+        return (Node *)0;
+    }
+    p_shift(p);
+    n->body = parse_list(p, done_stops, 1, 1);
+    if (!p->error) {
+        if (tok_is_word(p_peek(p), "done")) p_shift(p);
+        else if (p_peek(p)->type == TK_EOF) p_error(p, "syntax error: unexpected end of file (expected `done')");
+        else p_error_tok(p, p_peek(p)->text ? p_peek(p)->text : "newline");
+    }
+    if (p->error) { free_node(n); return (Node *)0; }
+    return n;
+}
+
+static Node *parse_for(Parser *p) {
+    p_shift(p); /* for */
+    Token *nt = p_peek(p);
+    if (nt->type != TK_WORD || !word_is_plain(nt->text) ||
+        !is_valid_name(nt->text, strlen(nt->text))) {
+        p_error(p, "syntax error: bad for loop variable");
+        return (Node *)0;
+    }
+    Node *n = node_new(NODE_FOR);
+    n->for_name = csh_strdup(nt->text);
+    p_shift(p);
+    /* optional separators before 'in'/'do' */
+    int saw_sep = 0;
+    while (p_peek(p)->type == TK_NEWLINE) { p_shift(p); saw_sep = 1; }
+    if (tok_is_word(p_peek(p), "in")) {
+        p_shift(p);
+        n->for_has_words = 1;
+        StrVec ws;
+        sv_init(&ws);
+        for (;;) {
+            Token *t = p_peek(p);
+            if (t->type == TK_WORD) {
+                sv_push_dup(&ws, t->text);
+                p_shift(p);
+            } else break;
+        }
+        n->for_words = ws.items;
+        n->nfor_words = ws.count;
+        if (p_peek(p)->type == TK_SEMI || p_peek(p)->type == TK_NEWLINE) {
+            if (p_peek(p)->type == TK_SEMI) p_shift(p);
+            while (p_peek(p)->type == TK_NEWLINE) p_shift(p);
+        }
+    } else {
+        if (p_peek(p)->type == TK_SEMI) p_shift(p);
+        while (p_peek(p)->type == TK_NEWLINE) p_shift(p);
+    }
+    (void)saw_sep;
+    if (!tok_is_word(p_peek(p), "do")) {
+        if (p_peek(p)->type == TK_EOF) p_error(p, "syntax error: unexpected end of file (expected `do')");
+        else p_error_tok(p, p_peek(p)->text ? p_peek(p)->text : "newline");
+        free_node(n);
+        return (Node *)0;
+    }
+    p_shift(p);
+    static const char *const done_stops[] = {"done"};
+    n->body = parse_list(p, done_stops, 1, 1);
+    if (!p->error) {
+        if (tok_is_word(p_peek(p), "done")) p_shift(p);
+        else if (p_peek(p)->type == TK_EOF) p_error(p, "syntax error: unexpected end of file (expected `done')");
+        else p_error_tok(p, p_peek(p)->text ? p_peek(p)->text : "newline");
+    }
+    if (p->error) { free_node(n); return (Node *)0; }
+    return n;
+}
+
+static Node *parse_case(Parser *p) {
+    p_shift(p); /* case */
+    Token *wt = p_peek(p);
+    if (wt->type != TK_WORD) {
+        p_error_tok(p, wt->text ? wt->text : "newline");
+        return (Node *)0;
+    }
+    Node *n = node_new(NODE_CASE);
+    n->case_word = csh_strdup(wt->text);
+    p_shift(p);
+    skip_newlines(p);
+    if (!tok_is_word(p_peek(p), "in")) {
+        p_error(p, "syntax error: expected `in' in case statement");
+        free_node(n);
+        return (Node *)0;
+    }
+    p_shift(p);
+    CaseItem *first = (CaseItem *)0;
+    CaseItem *last = (CaseItem *)0;
+    for (;;) {
+        skip_newlines(p);
+        if (tok_is_word(p_peek(p), "esac")) { p_shift(p); break; }
+        if (p_peek(p)->type == TK_EOF) {
+            p_error(p, "syntax error: unexpected end of file (expected `esac')");
+            break;
+        }
+        if (p_peek(p)->type == TK_LPAREN) p_shift(p);
+        CaseItem *it = (CaseItem *)csh_xmalloc(sizeof(CaseItem));
+        memset(it, 0, sizeof(*it));
+        sv_init(&it->patterns);
+        for (;;) {
+            Token *pt = p_peek(p);
+            if (pt->type != TK_WORD) {
+                p_error_tok(p, pt->text ? pt->text : "newline");
+                sv_free(&it->patterns);
+                free(it);
+                break;
+            }
+            sv_push_dup(&it->patterns, pt->text);
+            p_shift(p);
+            if (p_peek(p)->type == TK_PIPE) { p_shift(p); continue; }
+            break;
+        }
+        if (p->error) break;
+        if (p_peek(p)->type != TK_RPAREN) {
+            p_error(p, "syntax error: expected `)' in case pattern");
+            sv_free(&it->patterns);
+            free(it);
+            break;
+        }
+        p_shift(p);
+        static const char *const esac_stops[] = {"esac"};
+        it->body = parse_list(p, esac_stops, 1, 1);
+        if (p->error) { sv_free(&it->patterns); free(it); break; }
+        if (p_peek(p)->type == TK_DSEMI) {
+            p_shift(p);
+        }
+        it->next = (CaseItem *)0;
+        if (!first) first = last = it;
+        else { last->next = it; last = it; }
+    }
+    n->case_items = first;
+    if (p->error) { free_node(n); return (Node *)0; }
+    return n;
+}
+
+static Node *parse_pipeline(Parser *p, const char *const *stops, int nstops);
+
+static Node *parse_command(Parser *p, const char *const *stops, int nstops) {
+    (void)stops;
+    (void)nstops;
+    Token *t = p_peek(p);
+    if (t->type == TK_LPAREN) {
+        Node *n = parse_subshell(p);
+        if (n) parse_trailing_redirs(p, n);
+        return n;
+    }
+    if (t->type == TK_WORD && word_is_plain(t->text)) {
+        if (strcmp(t->text, "{") == 0) {
+            Node *n = parse_brace(p);
+            if (n) parse_trailing_redirs(p, n);
+            return n;
+        }
+        if (strcmp(t->text, "if") == 0) {
+            Node *n = parse_if(p);
+            if (n) parse_trailing_redirs(p, n);
+            return n;
+        }
+        if (strcmp(t->text, "while") == 0) {
+            Node *n = parse_while(p, 0);
+            if (n) parse_trailing_redirs(p, n);
+            return n;
+        }
+        if (strcmp(t->text, "until") == 0) {
+            Node *n = parse_while(p, 1);
+            if (n) parse_trailing_redirs(p, n);
+            return n;
+        }
+        if (strcmp(t->text, "for") == 0) {
+            Node *n = parse_for(p);
+            if (n) parse_trailing_redirs(p, n);
+            return n;
+        }
+        if (strcmp(t->text, "case") == 0) {
+            Node *n = parse_case(p);
+            if (n) parse_trailing_redirs(p, n);
+            return n;
+        }
+        /* function definition: name ( ) compound */
+        if (is_valid_name(t->text, strlen(t->text)) && p_tok(p, 1)->type == TK_LPAREN &&
+            p_tok(p, 2)->type == TK_RPAREN) {
+            char *name = csh_strdup(t->text);
+            p_shift(p);
+            p_shift(p);
+            p_shift(p);
+            skip_newlines(p);
+            Node *body = parse_command(p, (const char *const *)0, 0);
+            if (!body) {
+                free(name);
+                return (Node *)0;
+            }
+            Node *n = node_new(NODE_FUNC);
+            n->func_name = name;
+            n->body = body;
+            parse_trailing_redirs(p, n);
+            return n;
+        }
+    }
+    return parse_simple(p);
+}
+
+static Node *parse_pipeline(Parser *p, const char *const *stops, int nstops) {
+    int negate = 0;
+    while (tok_is_word(p_peek(p), "!")) {
+        negate = !negate;
+        p_shift(p);
+    }
+    Node *first = parse_command(p, stops, nstops);
+    if (!first) return (Node *)0;
+    if (p_peek(p)->type != TK_PIPE) {
+        first->negate = negate;
+        if (first->kind != NODE_SIMPLE && first->kind != NODE_AND_OR) { /* flag on any node */ }
+        if (negate) first->negate = 1;
+        return first;
+    }
+    Node *pipe = node_new(NODE_PIPELINE);
+    pipe->negate = negate;
+    pipe->body = first;
+    Node *tail = first;
+    while (p_peek(p)->type == TK_PIPE) {
+        p_shift(p);
+        while (p_peek(p)->type == TK_NEWLINE) p_shift(p);
+        Node *cmd = parse_command(p, stops, nstops);
+        if (!cmd) { free_node(pipe); return (Node *)0; }
+        tail->next = cmd;
+        tail = cmd;
+        tail->negate = 0;
+    }
+    tail->next = (Node *)0;
+    return pipe;
+}
+
+static Node *parse_and_or(Parser *p, const char *const *stops, int nstops) {
+    Node *left = parse_pipeline(p, stops, nstops);
+    if (!left) return (Node *)0;
+    for (;;) {
+        int is_or = 0;
+        if (p_peek(p)->type == TK_AND_IF) is_or = 0;
+        else if (p_peek(p)->type == TK_OR_IF) is_or = 1;
+        else break;
+        p_shift(p);
+        while (p_peek(p)->type == TK_NEWLINE) p_shift(p);
+        Node *right = parse_pipeline(p, stops, nstops);
+        if (!right) { free_node(left); return (Node *)0; }
+        Node *ao = node_new(NODE_AND_OR);
+        ao->is_or = is_or;
+        ao->body = left;
+        ao->body2 = right;
+        left = ao;
+    }
+    return left;
+}
+
+/* Parse a sequence of and-or lists. If consume_newlines is set, newlines
+ * between elements continue the list (used inside compound commands). */
+static Node *parse_list(Parser *p, const char *const *stops, int nstops, int consume_newlines) {
+    Node *list = node_new(NODE_LIST);
+    Node *tail = (Node *)0;
+    for (;;) {
+        if (consume_newlines) {
+            while (p_peek(p)->type == TK_NEWLINE) p_shift(p);
+        }
+        Token *t = p_peek(p);
+        if (p->error) break;
+        if (t->type == TK_EOF) break;
+        if (is_stop_word(t, stops, nstops)) break;
+        if (t->type == TK_RPAREN || t->type == TK_DSEMI) break;
+        if (t->type == TK_NEWLINE) break; /* only reached when !consume_newlines */
+
+        Node *ao = parse_and_or(p, stops, nstops);
+        if (!ao) break;
+        if (!tail) { list->body = ao; tail = ao; }
+        else { tail->next = ao; tail = ao; }
+        /* separator? */
+        TokType st = p_peek(p)->type;
+        if (st == TK_AMP) {
+            ao->background = 1;
+            p_shift(p);
+            if (consume_newlines) {
+                while (p_peek(p)->type == TK_NEWLINE) p_shift(p);
+            }
+            continue;
+        }
+        if (st == TK_SEMI) {
+            p_shift(p);
+            if (consume_newlines) {
+                while (p_peek(p)->type == TK_NEWLINE) p_shift(p);
+            }
+            continue;
+        }
+        if (st == TK_NEWLINE) {
+            if (consume_newlines) {
+                while (p_peek(p)->type == TK_NEWLINE) p_shift(p);
+                /* after a newline inside a compound command, keep going */
+                continue;
+            }
+            break;
+        }
+        /* no separator: stop */
+        break;
+    }
+    return list;
+}
+
+/* Parse one complete command from the parser's source stream.
+ * Returns a NODE_LIST (possibly empty at EOF) or NULL on error. */
+static Node *parse_next_command(Parser *p) {
+    p->error = 0;
+    p->incomplete = 0;
+    p->errmsg[0] = '\0';
+    /* skip leading newlines */
+    for (;;) {
+        Token *t = p_peek(p);
+        if (t->type == TK_NEWLINE) { p_shift(p); continue; }
+        break;
+    }
+    if (p->error) return (Node *)0;
+    if (p_peek(p)->type == TK_EOF) {
+        Node *empty = node_new(NODE_LIST);
+        return empty;
+    }
+    Node *list = parse_list(p, (const char *const *)0, 0, 0);
+    if (p->error) {
+        free_node(list);
+        return (Node *)0;
+    }
+    if (p_peek(p)->type == TK_SEMI || p_peek(p)->type == TK_NEWLINE) {
+        p_shift(p);
+    }
+    return list;
+}
+
+/* Fill in here-document bodies from the lexer table. */
+static void fixup_heredocs(Node *n, Lexer *lx) {
+    if (!n) return;
+    fixup_heredocs(n->next, lx);
+    for (Redir *r = n->redirs; r; r = r->next) {
+        if (r->type == R_HEREDOC && r->heredoc_id >= 0 && r->heredoc_id < lx->nheredocs) {
+            Heredoc *h = &lx->heredocs[r->heredoc_id];
+            r->heredoc_body = csh_strdup(h->body ? h->body : "");
+            r->heredoc_quoted = h->quoted;
+            r->target_raw = csh_strdup(h->delim ? h->delim : "");
+        }
+    }
+    if (n->kind == NODE_IF) {
+        IfBranch *b = n->branches;
+        while (b) {
+            fixup_heredocs(b->cond, lx);
+            fixup_heredocs(b->body, lx);
+            b = b->next;
+        }
+        fixup_heredocs(n->body2, lx);
+    } else if (n->kind == NODE_CASE) {
+        CaseItem *it = n->case_items;
+        while (it) {
+            fixup_heredocs(it->body, lx);
+            it = it->next;
+        }
+    } else {
+        fixup_heredocs(n->body, lx);
+        fixup_heredocs(n->body2, lx);
+    }
+}
+
+#endif

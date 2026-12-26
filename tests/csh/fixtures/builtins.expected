@@ -1,0 +1,27 @@
+str|42|00007|ff|FF|10|o|%
+left  | right|he
+pwd-matches
+pwd-sub-ok
+type-builtin
+command-v-ok
+command-v-path
+eval-42
+3:a:b:c
+2:b
+unset:gone
+unset:gone
+hi-alias there
+unalias-ok
+exported=yes
+child=yes
+readonly=const
+0022
+sourced=42
+test-eq
+bracket-nonempty
+bracket-not-empty
+bracket-and
+bracket-or
+file-test
+read:one:two three
+got:r1

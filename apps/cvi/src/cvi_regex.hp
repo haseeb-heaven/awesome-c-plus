@@ -1,0 +1,299 @@
+/*
+ * cvi_regex.hp — a small backtracking regular-expression engine used for
+ * search (/ ? n N), highlighting and :substitute.
+ *
+ * Syntax supported: literals, '.', character classes '[...]' / '[^...]' with
+ * ranges, anchors '^' and '$', quantifiers '*' '+' '?', and the escapes
+ * \w \W \d \D \s \S \t \n \\ plus escaped metacharacters.  Alternation and
+ * capture groups are intentionally not implemented (documented gap).
+ */
+#ifndef CVI_REGEX_HP
+#define CVI_REGEX_HP
+
+#include "cvi_util.hp"
+
+#define RE_MAX_TOK 160
+
+enum {
+    RE_LIT = 0,
+    RE_ANY = 1,
+    RE_CLASS = 2,
+    RE_BOL = 3,
+    RE_EOL = 4
+};
+
+typedef struct {
+    int type;
+    int ch;
+    int quant; /* 0 none, 1 '*', 2 '+', 3 '?' */
+    unsigned char bits[32];
+} ReTok;
+
+typedef struct {
+    ReTok tok[RE_MAX_TOK];
+    int nt;
+    int icase;
+    int valid;
+} ReProg;
+
+static void re_bits_set(unsigned char *bits, int ch) {
+    bits[(ch & 0xff) >> 3] = (unsigned char)(bits[(ch & 0xff) >> 3] | (1u << (ch & 7)));
+}
+
+static int re_bits_test(const unsigned char *bits, int ch) {
+    return (bits[(ch & 0xff) >> 3] >> (ch & 7)) & 1;
+}
+
+static void re_add_class_shorthand(unsigned char *bits, int negate, char c) {
+    for (int ch = 0; ch < 256; ch++) {
+        int hit = 0;
+        unsigned char u = (unsigned char)ch;
+        if (c == 'w' || c == 'W') hit = isalnum(ch) || ch == '_';
+        else if (c == 'd' || c == 'D') hit = isdigit(ch) != 0;
+        else if (c == 's' || c == 'S') hit = (u == ' ' || u == '\t');
+        if (c == 'W' || c == 'D' || c == 'S') hit = !hit;
+        if (hit != negate) re_bits_set(bits, ch);
+    }
+}
+
+/* Compile a pattern. Returns 1 on success, 0 on error (prog->valid = 0). */
+static int re_compile(ReProg *prog, const char *pat, int icase) {
+    prog->nt = 0;
+    prog->icase = icase;
+    prog->valid = 0;
+    if (pat == NULL) return 0;
+    int n = (int)strlen(pat);
+    int i = 0;
+    int group_depth = 0;
+    (void)group_depth;
+    while (i < n) {
+        if (prog->nt >= RE_MAX_TOK) return 0;
+        unsigned char c = (unsigned char)pat[i];
+        ReTok t;
+        memset(&t, 0, sizeof(t));
+        t.quant = 0;
+        if (c == '*' || c == '+' || c == '?' || c == '=') {
+            /* Quantifier with no preceding atom: treated as a literal. */
+            t.type = RE_LIT;
+            t.ch = pat[i];
+            i++;
+        } else if (c == '.' && prog->nt > 0 && prog->icase == 0) {
+            /* fallthrough handled below; '.' is always a wildcard */
+            t.type = RE_ANY;
+            i++;
+        } else if (c == '.') {
+            t.type = RE_ANY;
+            i++;
+        } else if (c == '^' && prog->nt == 0) {
+            t.type = RE_BOL;
+            i++;
+        } else if (c == '$' && i == n - 1) {
+            t.type = RE_EOL;
+            i++;
+        } else if (c == '[') {
+            t.type = RE_CLASS;
+            int j = i + 1;
+            int neg = 0;
+            if (j < n && pat[j] == '^') {
+                neg = 1;
+                j++;
+            }
+            unsigned char bits[32];
+            memset(bits, 0, sizeof(bits));
+            int first = 1;
+            int closed = 0;
+            while (j < n) {
+                unsigned char cc = (unsigned char)pat[j];
+                if (cc == ']' && !first) {
+                    closed = 1;
+                    j++;
+                    break;
+                }
+                first = 0;
+                if (cc == '\\' && j + 1 < n) {
+                    char e = pat[j + 1];
+                    if (e == 'w' || e == 'W' || e == 'd' || e == 'D' || e == 's' || e == 'S') {
+                        re_add_class_shorthand(bits, 0, e);
+                        j += 2;
+                        continue;
+                    }
+                    unsigned char litc = (unsigned char)(e == 't' ? '\t' : e == 'n' ? '\n' : e);
+                    re_bits_set(bits, litc);
+                    if (icase) {
+                        re_bits_set(bits, tolower((int)litc));
+                        re_bits_set(bits, toupper((int)litc));
+                    }
+                    j += 2;
+                    continue;
+                }
+                /* range a-z ? */
+                if (j + 2 < n && pat[j + 1] == '-' && pat[j + 2] != ']') {
+                    unsigned char hi = (unsigned char)pat[j + 2];
+                    for (int ch = (int)cc; ch <= (int)hi && ch < 256; ch++) re_bits_set(bits, ch);
+                    j += 3;
+                    continue;
+                }
+                re_bits_set(bits, cc);
+                if (icase) {
+                    re_bits_set(bits, tolower((int)cc));
+                    re_bits_set(bits, toupper((int)cc));
+                }
+                j++;
+            }
+            if (!closed) {
+                /* Unterminated class: treat '[' literally. */
+                t.type = RE_LIT;
+                t.ch = '[';
+                i++;
+            } else {
+                memcpy(t.bits, bits, 32);
+                if (neg) {
+                    for (int k = 0; k < 32; k++) t.bits[k] = (unsigned char)(~t.bits[k]);
+                }
+                i = j;
+            }
+        } else if (c == '\\') {
+            if (i + 1 >= n) {
+                t.type = RE_LIT;
+                t.ch = '\\';
+                i++;
+            } else {
+                char e = pat[i + 1];
+                if (e == 'w' || e == 'W' || e == 'd' || e == 'D' || e == 's' || e == 'S') {
+                    t.type = RE_CLASS;
+                    unsigned char bits[32];
+                    memset(bits, 0, sizeof(bits));
+                    re_add_class_shorthand(bits, 0, e);
+                    memcpy(t.bits, bits, 32);
+                } else {
+                    t.type = RE_LIT;
+                    t.ch = e == 't' ? '\t' : e == 'n' ? '\n' : e;
+                }
+                i += 2;
+            }
+        } else if (c == '$' && i < n - 1) {
+            /* '$' not at the very end is a literal. */
+            t.type = RE_LIT;
+            t.ch = '$';
+            i++;
+        } else {
+            t.type = RE_LIT;
+            t.ch = (int)c;
+            i++;
+        }
+
+        /* Postfix quantifier applies to the atom just produced (not anchors). */
+        if (i < n && (t.type == RE_LIT || t.type == RE_ANY || t.type == RE_CLASS || t.type == RE_BOL || t.type == RE_EOL)) {
+            char q = pat[i];
+            if (q == '*' || q == '+' || q == '?') {
+                if (t.type == RE_BOL || t.type == RE_EOL) {
+                    /* anchors cannot be quantified; keep as is and let next loop
+                     * treat the quantifier as a literal */
+                } else {
+                    t.quant = q == '*' ? 1 : (q == '+' ? 2 : 3);
+                    i++;
+                }
+            }
+        }
+        prog->tok[prog->nt] = t;
+        prog->nt++;
+    }
+    prog->valid = 1;
+    return 1;
+}
+
+static int re_atom_ok(const ReProg *prog, const ReTok *t, unsigned char c) {
+    if (t->type == RE_ANY) return 1;
+    if (t->type == RE_LIT) {
+        if (c == (unsigned char)t->ch) return 1;
+        if (prog->icase) {
+            int a = tolower((int)c);
+            int b = tolower(t->ch & 0xff);
+            return a == b;
+        }
+        return 0;
+    }
+    if (t->type == RE_CLASS) {
+        if (re_bits_test(t->bits, (int)c)) return 1;
+        if (prog->icase) {
+            if (re_bits_test(t->bits, tolower((int)c))) return 1;
+            if (re_bits_test(t->bits, toupper((int)c))) return 1;
+        }
+        return 0;
+    }
+    return 0;
+}
+
+static int re_m(const ReProg *prog, const char *s, int slen, int ti, int si, int *end) {
+    if (ti >= prog->nt) {
+        *end = si;
+        return 1;
+    }
+    const ReTok *t = &prog->tok[ti];
+    if (t->type == RE_BOL) {
+        if (si != 0) return 0;
+        return re_m(prog, s, slen, ti + 1, si, end);
+    }
+    if (t->type == RE_EOL) {
+        if (si != slen) return 0;
+        return re_m(prog, s, slen, ti + 1, si, end);
+    }
+    if (t->quant == 0) {
+        if (si >= slen) return 0;
+        if (!re_atom_ok(prog, t, (unsigned char)s[si])) return 0;
+        return re_m(prog, s, slen, ti + 1, si + 1, end);
+    }
+    int run = 0;
+    while (si + run < slen && re_atom_ok(prog, t, (unsigned char)s[si + run])) run++;
+    int lo = 0;
+    int hi = run;
+    if (t->quant == 2) lo = 1;
+    if (t->quant == 3) hi = run > 0 ? 1 : 0;
+    if (hi < lo) return 0;
+    for (int k = hi; k >= lo; k--) {
+        if (re_m(prog, s, slen, ti + 1, si + k, end)) return 1;
+    }
+    return 0;
+}
+
+/* Try to match the program anchored at `start`. Returns 1 and sets *end. */
+static int re_match_at(const ReProg *prog, const char *s, int slen, int start, int *end) {
+    if (!prog->valid) return 0;
+    if (start < 0 || start > slen) return 0;
+    return re_m(prog, s, slen, 0, start, end);
+}
+
+/* Find the first match at or after `from`. Returns 1 and sets [*ms, *me). */
+static int re_search_line(const ReProg *prog, const char *s, int slen, int from, int *ms, int *me) {
+    if (!prog->valid) return 0;
+    if (from < 0) from = 0;
+    for (int pos = from; pos <= slen; pos++) {
+        int end = 0;
+        if (re_match_at(prog, s, slen, pos, &end)) {
+            *ms = pos;
+            *me = end;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Collect up to `max` non-overlapping non-empty matches on a line. */
+static int re_find_all(const ReProg *prog, const char *s, int slen, int *starts, int *ends, int max) {
+    int count = 0;
+    int pos = 0;
+    while (count < max && pos <= slen) {
+        int ms = 0;
+        int me = 0;
+        if (!re_search_line(prog, s, slen, pos, &ms, &me)) break;
+        if (me > ms) {
+            starts[count] = ms;
+            ends[count] = me;
+            count++;
+        }
+        pos = me > ms ? me : ms + 1;
+    }
+    return count;
+}
+
+#endif

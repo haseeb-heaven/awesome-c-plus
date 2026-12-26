@@ -1,0 +1,35 @@
+/* Allocator shims for crsync's .hp helpers.
+ *
+ * The C+ compiler instruments malloc/free calls written directly in the .cp
+ * translation unit, but helpers defined in .hp headers are precompiled and
+ * keep raw libc calls.  Mixing tracked and untracked releases of the same
+ * pointer makes the runtime's double-free ledger report false positives when
+ * an address is recycled, so every header allocation goes through the
+ * runtime's own registration API instead. */
+#ifndef CRSYNC_MEM_HP
+#define CRSYNC_MEM_HP
+
+#include <stdlib.h>
+#include <string.h>
+#include "cplus/cplus.h"
+
+static void *crsync_raw_alloc(size_t n) {
+    void *p = malloc(n > 0 ? n : 1u);
+    if (p == (void *)0)
+        return p;
+    return cplus_register_allocation(p, n, "crsync.hp", 0);
+}
+
+static void crsync_raw_free(void *p) {
+    if (p != (void *)0)
+        cplus_free_registered(p, "crsync.hp", 0);
+}
+
+static void *crsync_raw_realloc(void *oldp, size_t n) {
+    void *np = realloc(oldp, n > 0 ? n : 1u);
+    if (np == (void *)0)
+        return np;
+    return cplus_realloc_registered(oldp, np, n, "crsync.hp", 0);
+}
+
+#endif

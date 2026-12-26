@@ -491,5 +491,281 @@ class CatatuiTests(unittest.TestCase):
         self.assertIn(b"\x1b[?1049l", buf)
 
 
+    # ------------------------------------------------------------------
+    # Demos (render-frame / snapshot parity gallery)
+    # ------------------------------------------------------------------
+
+    DEMOS = ["dashboard", "gallery", "colours", "layout", "barchart", "sparkline",
+             "table", "list", "tabs", "gauge", "calendar", "canvas", "chart", "inline"]
+
+    def frame(self, demo, w=90, h=26, frame=3):
+        p = self.run_bin("render-frame", "--demo", demo, "--frame", str(frame),
+                         "--width", str(w), "--height", str(h))
+        return p.stdout.rstrip("\n").split("\n")
+
+    def frame_text(self, demo, w=90, h=26, frame=3):
+        return "\n".join(self.frame(demo, w, h, frame))
+
+    def test_demos_command_and_render_frame_all(self):
+        names = self.run_bin("demos").stdout.split()
+        self.assertEqual(names, self.DEMOS)
+        for name in names:
+            lines = self.frame(name, 90, 26, 3)
+            self.assertEqual(len(lines), 26, f"{name}: wrong height")
+            for ln in lines:
+                self.assertLessEqual(len(ln), 90, f"{name}: line too wide: {ln!r}")
+
+    def test_snapshot_accepts_every_demo_name(self):
+        for name in ["colours", "layout", "calendar", "chart", "inline"]:
+            out = self.run_bin("snapshot", "--screen", name, "--width", "80", "--height", "24").stdout
+            self.assertEqual(len(out.rstrip("\n").split("\n")), 24, name)
+        p = self.run_bin("snapshot", "--screen", "nope", check=False)
+        self.assertNotEqual(p.returncode, 0)
+
+    def test_colours_demo(self):
+        text = self.frame_text("colours", 96, 28)
+        for needle in ["colours & styles showcase", "ANSI 16 colours", "256-colour cube",
+                       "24-bit RGB gradients", "Modifiers", "Rich text (Span / Line / Text)",
+                       "bold", "italic", "underlined", "reversed", "crossed_out",
+                       "slow_blink", "rapid_blink", "hidden", "centered line with"]:
+            self.assertIn(needle, text, f"missing {needle!r}")
+
+    def test_colours_demo_ansi_emits_256_and_rgb(self):
+        out = self.run_bin("render-frame", "--demo", "colours", "--width", "90", "--height", "26",
+                           "--frame", "2", "--ansi").stdout
+        self.assertRegex(out, r"\x1b\[0;48;5;\d+m")
+        self.assertRegex(out, r"\x1b\[0;48;2;\d+;\d+;\d+m")
+        # modifiers are emitted as SGR attributes
+        for code in [";1", ";2", ";3", ";4", ";5", ";6", ";7", ";8", ";9"]:
+            self.assertIn(code, out, f"missing SGR attribute {code}")
+
+    def test_layout_demo(self):
+        text = self.frame_text("layout", 100, 30)
+        for needle in ["layout constraints showcase", "Length(2)", "Min(3)", "Ratio(1,4)",
+                       "Max(4)", "Fill(1)", "Fill(2)", "Min(6)", "flex=start",
+                       "flex=center", "flex=end", "flex=space-between", "spacing=1"]:
+            self.assertIn(needle, text, f"missing {needle!r}")
+
+    def test_barchart_demo(self):
+        text = self.frame_text("barchart")
+        for needle in ["bar chart demo", "Vertical groups", "Horizontal bars", "Week 1",
+                       "Week 2", "Mon", "Sat", "cpsh", "cdu"]:
+            self.assertIn(needle, text, f"missing {needle!r}")
+        self.assertTrue(any(ch in text for ch in "▁▂▃▄▅▆▇█"))
+
+    def test_sparkline_demo(self):
+        text = self.frame_text("sparkline")
+        for needle in ["sparkline demo", "CPU", "Network MB/s", "Requests/s", "rtl"]:
+            self.assertIn(needle, text, f"missing {needle!r}")
+        self.assertTrue(any(ch in text for ch in "▁▂▃▄▅▆▇█"))
+        a = self.frame_text("sparkline", frame=1)
+        b = self.frame_text("sparkline", frame=9)
+        self.assertNotEqual(a, b)
+
+    def test_table_demo(self):
+        text = self.frame_text("table", 100, 30)
+        for needle in ["table demo", "ID", "SERVICE", "REGION", "STATUS", "LATENCY",
+                       "MEMORY", "catatui", "python-parser", "us-east"]:
+            self.assertIn(needle, text, f"missing {needle!r}")
+        # 16 rows, viewport shows a subset; selected row prefix is shown
+        self.assertIn("▸ 101", text)
+
+    def test_list_demo(self):
+        text = self.frame_text("list", 96, 24)
+        for needle in ["list demo", "List (selectable, indexed)", "▸  1 dashboard",
+                       "dashboard", "Details", "selected:", "filter (type to edit):",
+                       "catatui"]:
+            self.assertIn(needle, text, f"missing {needle!r}")
+
+    def test_tabs_demo(self):
+        text = self.frame_text("tabs")
+        for needle in ["tabs demo", "Overview", "Metrics", "Logs", "Config", "About",
+                       "stateless widget"]:
+            self.assertIn(needle, text, f"missing {needle!r}")
+        # switching tabs in the live demo re-renders the body with the Metrics pane
+        pt = self.run_pty(["demo", "--demo", "tabs", "--fps", "20"], [(0.3, b"l"), (0.8, b"q")], total=1.4)
+        self.assertIn(b"Metrics", pt)
+        self.assertIn(b"load", pt)
+
+    def test_gauge_demo(self):
+        text = self.frame_text("gauge")
+        for needle in ["gauge demo", "Gauge (block)", "Gauge (unicode, 1/8 blocks)",
+                       "LineGauge + Throbber", "working...", "memory 62%"]:
+            self.assertIn(needle, text, f"missing {needle!r}")
+        self.assertTrue(any(ch in text for ch in "▁▂▃▄▅▆▇█⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"))
+        self.assertNotEqual(self.frame_text("gauge", frame=0), self.frame_text("gauge", frame=4))
+
+    def test_calendar_demo(self):
+        text = self.frame_text("calendar")
+        for needle in ["calendar demo", "December 2026", "Mo Tu We Th Fr Sa Su",
+                       "Events on selected day", "09:30  standup", "26"]:
+            self.assertIn(needle, text, f"missing {needle!r}")
+
+    def test_canvas_demo_has_braille(self):
+        text = self.frame_text("canvas")
+        for needle in ["canvas / braille demo", "Canvas: circle, lines, rect, points",
+                       "Braille cell = 2x4 dots", "Unicode U+2800", "⠁ ⠃ ⠇"]:
+            self.assertIn(needle, text, f"missing {needle!r}")
+        braille = [ch for ch in text if 0x2800 <= ord(ch) <= 0x28FF]
+        self.assertGreater(len(braille), 200)
+        self.assertNotEqual(self.frame_text("canvas", frame=0), self.frame_text("canvas", frame=6))
+
+    def test_chart_demo(self):
+        text = self.frame_text("chart", 96, 26)
+        for needle in ["chart demo", "Chart (Line + Scatter, braille)", "■ load",
+                       "■ target", "100", "75", "50", "25", "frame"]:
+            self.assertIn(needle, text, f"missing {needle!r}")
+        braille = [ch for ch in text if 0x2800 <= ord(ch) <= 0x28FF]
+        self.assertGreater(len(braille), 100)
+
+    def test_inline_demo(self):
+        text = self.frame_text("inline", 90, 26)
+        for needle in ["$ catatui demo --inline", "inline viewport: renders inside",
+                       "inline viewport (10 rows)", "packaging catatui-macos-arm64",
+                       "inline viewport sits at rows"]:
+            self.assertIn(needle, text, f"missing {needle!r}")
+
+    # ------------------------------------------------------------------
+    # New widgets
+    # ------------------------------------------------------------------
+
+    def test_text_widget_spans_and_alignment(self):
+        lines = self.widget("text", 40, 5)
+        self.assertIn("Styled spans in one wrapped line,", lines[0])
+        self.assertIn("centred and right-aligned lines below.", lines[1])
+        self.assertIn("centre aligned", lines[2])
+        self.assertTrue(lines[2].startswith("             "), lines[2])
+        self.assertTrue(lines[3].endswith("right aligned"), lines[3])
+
+    def test_colors_widget_ansi(self):
+        out = self.run_bin("widget", "colors", "--width", "30", "--height", "10", "--ansi").stdout
+        self.assertRegex(out, r"\x1b\[0;[^m]*48;5;\d+m")
+        self.assertRegex(out, r"\x1b\[0;[^m]*48;2;\d+;\d+;\d+m")
+        for attrs in [";1", ";2", ";3", ";4", ";7", ";9"]:
+            self.assertIn(attrs, out)
+
+    def test_canvas_widget(self):
+        lines = self.widget("canvas", 40, 10)
+        braille = "".join(ch for ch in "".join(lines) if 0x2800 <= ord(ch) <= 0x28FF)
+        self.assertGreater(len(braille), 60)
+
+    def test_chart_widget(self):
+        text = "\n".join(self.widget("chart", 40, 10, 1))
+        for needle in ["■ line", "■ scatter", "0", "50", "100"]:
+            self.assertIn(needle, text, f"missing {needle!r}")
+        self.assertTrue(any(0x2800 <= ord(ch) <= 0x28FF for ch in text))
+
+    def test_calendar_widget(self):
+        text = "\n".join(self.widget("calendar", 24, 9))
+        for needle in ["December 2026", "Mo Tu We Th Fr Sa Su", "26", "31"]:
+            self.assertIn(needle, text, f"missing {needle!r}")
+        # selected day carries the highlight (white on blue, bold)
+        ansi = self.run_bin("widget", "calendar", "--width", "24", "--height", "9", "--ansi").stdout
+        self.assertIn(";1;97;44m", ansi)
+
+    def test_throbber_widget_cycles_frames(self):
+        self.assertTrue(self.widget("throbber", 20, 1, 0)[0].startswith("⠋ working..."))
+        self.assertTrue(self.widget("throbber", 20, 1, 1)[0].startswith("⠙ working..."))
+        self.assertTrue(self.widget("throbber", 20, 1, 9)[0].startswith("⠏ working..."))
+        self.assertTrue(self.widget("throbber", 20, 1, 10)[0].startswith("⠋ working..."))
+
+    def test_linegauge_widget(self):
+        a = self.widget("linegauge", 20, 1, 0)[0]
+        self.assertTrue(a.startswith("├") and a.endswith("┤"), a)
+        self.assertIn("progress", a)
+        self.assertIn("━", a)
+        self.assertIn("─", a)
+        full = self.widget("linegauge", 20, 1, 10)[0]
+        self.assertGreater(full.count("━"), a.count("━"))
+
+    def test_tree_widget_expand_and_highlight(self):
+        lines = self.widget("tree", 30, 6, 0)
+        text = "\n".join(lines)
+        self.assertIn("catatui", text)
+        self.assertIn("├─ widgets", text)
+        self.assertIn("block.rs", text)
+        self.assertIn("chart.rs", text)
+        self.assertIn("└─ docs", text)
+        self.assertNotIn("hidden-child", text, "collapsed subtree must be hidden")
+        self.assertTrue(any(ln.startswith("▸") for ln in lines), "selected row has the highlight symbol")
+
+    def test_input_widget(self):
+        self.assertEqual(self.widget("input", 24, 1, 0)[0].rstrip(), "catatui input")
+        ansi = self.run_bin("widget", "input", "--width", "24", "--height", "1",
+                            "--frame", "0", "--ansi").stdout
+        self.assertIn(";7", ansi)  # reversed cursor cell
+
+    def test_interactive_list_demo_types_into_input(self):
+        buf = self.run_pty(["demo", "--demo", "list", "--fps", "20"],
+                           [(0.4, b"xyz"), (0.9, b"\x03")], total=1.6)
+        self.assertIn(b"catatui", buf)
+        self.assertIn(b"xyz", buf)
+        self.assertIn(b"\x1b[?1049h", buf)
+        self.assertIn(b"\x1b[?25h", buf)
+
+    def test_interactive_inline_viewport(self):
+        buf = self.run_pty(["demo", "--inline", "--fps", "20"], [(0.5, b"q")], total=1.4)
+        self.assertIn(b"inline viewport", buf)
+        self.assertIn(b"packaging", buf)
+        self.assertNotIn(b"\x1b[?1049h", buf, "inline mode must not use the alternate screen")
+        self.assertIn(b"\x1b[?25h", buf, "cursor restored on exit")
+
+    def test_interactive_tab_cycles_demos(self):
+        buf = self.run_pty(["demo", "--demo", "calendar", "--fps", "20"],
+                           [(0.3, b"\t"), (0.8, b"q")], total=1.4)
+        self.assertIn(b"December 2026", buf)
+        self.assertIn(b"canvas / braille demo", buf)
+
+    def run_pty(self, args, sends, total=1.6):
+        pid, fd = pty.fork()
+        if pid == 0:
+            os.environ["TERM"] = "xterm-256color"
+            os.execv(BIN, [BIN] + args)
+        try:
+            fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
+            buf = b""
+            t0 = time.time()
+            i = 0
+            while time.time() - t0 < total:
+                r, _, _ = select.select([fd], [], [], 0.05)
+                if r:
+                    try:
+                        d = os.read(fd, 65536)
+                    except OSError:
+                        break
+                    if not d:
+                        break
+                    buf += d
+                el = time.time() - t0
+                while i < len(sends) and el >= sends[i][0]:
+                    os.write(fd, sends[i][1])
+                    i += 1
+            return buf
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            try:
+                os.waitpid(pid, 0)
+            except ChildProcessError:
+                pass
+
+    # ------------------------------------------------------------------
+    # Additional event decoding
+    # ------------------------------------------------------------------
+
+    def test_events_decode_function_keys_and_mouse_buttons(self):
+        data = "\x1b[15~\x1b[24~\x1b[1;2A\x1b[<2;5;6m\x1b[<32;3;4M\x1b[<4;2;2M"
+        self.assertEqual(self.decode_events(data), [
+            "Key:F5 mods=none",
+            "Key:F12 mods=none",
+            "Key:Up mods=shift",
+            "Mouse:Up button=2 x=4 y=5 mods=none",
+            "Mouse:Drag button=0 x=2 y=3 mods=none",
+            "Mouse:Down button=0 x=1 y=1 mods=shift",
+        ])
+
+
 if __name__ == "__main__":
     unittest.main()

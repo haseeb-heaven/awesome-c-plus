@@ -1,0 +1,17 @@
+hello
+hello
+world
+ALPHA BETA
+got:line1
+stderr-hidden
+out
+err
+both
+plain 3
+line two
+literal $((1+2))
+tab stripped
+more
+picked:2
+picked:4
+grep-q-ok

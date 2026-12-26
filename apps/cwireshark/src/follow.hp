@@ -1,0 +1,329 @@
+/* cwireshark — TCP stream tracking and follow-stream reassembly.
+ *
+ * Streams are keyed by their canonical endpoint pair (address, port). Each
+ * direction keeps a reassembly buffer: segments are appended in sequence
+ * order, retransmissions and overlaps are trimmed, and out-of-order segments
+ * are held in a small pending list until the gap is filled.
+ */
+#ifndef CW_FOLLOW_HP
+#define CW_FOLLOW_HP
+
+#include "store.hp"
+
+#define CW_PENDING_MAX 16
+
+typedef struct TcpSeg {
+    uint32_t seq;
+    uint8_t *data;
+    size_t len;
+} TcpSeg;
+
+typedef struct TcpStream {
+    char a_addr[64];
+    uint16_t a_port;
+    char b_addr[64];
+    uint16_t b_port;
+    int client_is_a;
+    int client_known;
+    size_t packets;
+    uint64_t bytes_ab;
+    uint64_t bytes_ba;
+    uint64_t first_ns;
+    uint64_t last_ns;
+    uint32_t first_no;
+    uint32_t next_a;
+    uint32_t next_b;
+    int init_a;
+    int init_b;
+    CWStr buf_a;
+    CWStr buf_b;
+    TcpSeg pending_a[CW_PENDING_MAX];
+    TcpSeg pending_b[CW_PENDING_MAX];
+    int npending_a;
+    int npending_b;
+    int gaps;
+} TcpStream;
+
+static void tcp_seg_clear(TcpSeg *s) {
+    if (s->data != (uint8_t *)0)
+        free(s->data);
+    s->data = (uint8_t *)0;
+    s->len = 0;
+}
+
+static void tcp_stream_free(TcpStream *s) {
+    int i;
+    cwstr_free(&s->buf_a);
+    cwstr_free(&s->buf_b);
+    for (i = 0; i < s->npending_a; i++)
+        tcp_seg_clear(&s->pending_a[i]);
+    for (i = 0; i < s->npending_b; i++)
+        tcp_seg_clear(&s->pending_b[i]);
+}
+
+static void tcp_streams_free(TcpStream *streams, int count) {
+    int i;
+    if (streams == (TcpStream *)0)
+        return;
+    for (i = 0; i < count; i++)
+        tcp_stream_free(&streams[i]);
+    free(streams);
+}
+
+static void stream_append(TcpStream *s, int dir, uint32_t seq, const uint8_t *data, size_t len) {
+    CWStr *buf = dir == 0 ? &s->buf_a : &s->buf_b;
+    uint32_t *next = dir == 0 ? &s->next_a : &s->next_b;
+    int *init = dir == 0 ? &s->init_a : &s->init_b;
+    TcpSeg *pend = dir == 0 ? s->pending_a : s->pending_b;
+    int *np = dir == 0 ? &s->npending_a : &s->npending_b;
+    if (len == 0)
+        return;
+    if (!*init) {
+        *init = 1;
+        *next = seq;
+    }
+    if (seq > *next) {
+        if (*np < CW_PENDING_MAX) {
+            TcpSeg *slot = &pend[*np];
+            slot->seq = seq;
+            slot->len = len;
+            slot->data = (uint8_t *)cw_xmalloc(len);
+            memcpy(slot->data, data, len);
+            (*np)++;
+            return;
+        }
+        s->gaps++;
+        cwstr_putn(buf, (const char *)data, len);
+        *next = seq + (uint32_t)len;
+        return;
+    }
+    if (seq + (uint32_t)len <= *next)
+        return;
+    if (seq < *next) {
+        size_t skip = (size_t)(*next - seq);
+        data += skip;
+        len -= skip;
+    }
+    cwstr_putn(buf, (const char *)data, len);
+    *next = seq + (uint32_t)len;
+    /* flush any pending segment that now starts at or before *next */
+    for (;;) {
+        int i;
+        int progressed = 0;
+        for (i = 0; i < *np; i++) {
+            TcpSeg *sg = &pend[i];
+            if (sg->seq <= *next) {
+                const uint8_t *p = sg->data;
+                size_t n = sg->len;
+                if (sg->seq + (uint32_t)n <= *next) {
+                    tcp_seg_clear(sg);
+                } else {
+                    size_t skip = (size_t)(*next - sg->seq);
+                    p += skip;
+                    n -= skip;
+                    cwstr_putn(buf, (const char *)p, n);
+                    *next = sg->seq + (uint32_t)sg->len;
+                    tcp_seg_clear(sg);
+                    progressed = 1;
+                }
+                *np -= 1;
+                if (i != *np)
+                    pend[i] = pend[*np];
+                i--;
+            }
+        }
+        if (!progressed)
+            break;
+    }
+}
+
+static void rec_endpoints(const PacketRec *rec, char *src, size_t srcn, uint16_t *sport, char *dst, size_t dstn, uint16_t *dport) {
+    const Dissect *d = &rec->d;
+    if (d->ip_is_v6) {
+        cw_fmt_ip6(src, srcn, d->ip_src);
+        cw_fmt_ip6(dst, dstn, d->ip_dst);
+    } else {
+        cw_fmt_ip4(src, srcn, d->ip_src);
+        cw_fmt_ip4(dst, dstn, d->ip_dst);
+    }
+    *sport = d->tcp_sport;
+    *dport = d->tcp_dport;
+}
+
+static uint64_t rec_ns(const PacketRec *rec) {
+    return rec->fm.ts_sec * 1000000000ull + (uint64_t)rec->fm.ts_nsec;
+}
+
+/* Build TCP streams over the listed visible packets. Caller frees with
+ * tcp_streams_free(). */
+static int tcp_streams_build(const PacketList *pl, const int *vis, int nvis, TcpStream **out) {
+    int cap = 8;
+    int count = 0;
+    TcpStream *streams = (TcpStream *)cw_xcalloc((size_t)cap, sizeof(TcpStream));
+    int vi;
+    *out = (TcpStream *)0;
+    for (vi = 0; vi < nvis; vi++) {
+        const PacketRec *rec = &pl->items[vis[vi]];
+        const Dissect *d = &rec->d;
+        char src[64], dst[64];
+        uint16_t sport, dport;
+        int dir;
+        TcpStream *s = (TcpStream *)0;
+        int i;
+        uint64_t ns;
+        if (!d->has_tcp || !d->has_ip)
+            continue;
+        rec_endpoints(rec, src, sizeof(src), &sport, dst, sizeof(dst), &dport);
+        dir = 0;
+        if (strcmp(src, dst) > 0 || (strcmp(src, dst) == 0 && sport > dport))
+            dir = 1;
+        for (i = 0; i < count; i++) {
+            if (strcmp(streams[i].a_addr, dir == 0 ? src : dst) == 0 && streams[i].a_port == (dir == 0 ? sport : dport) &&
+                strcmp(streams[i].b_addr, dir == 0 ? dst : src) == 0 && streams[i].b_port == (dir == 0 ? dport : sport)) {
+                s = &streams[i];
+                break;
+            }
+        }
+        if (s == (TcpStream *)0) {
+            if (count == cap) {
+                cap *= 2;
+                streams = (TcpStream *)cw_xrealloc(streams, (size_t)cap * sizeof(TcpStream));
+                memset(streams + count, 0, (size_t)(cap - count) * sizeof(TcpStream));
+            }
+            s = &streams[count++];
+            snprintf(s->a_addr, sizeof(s->a_addr), "%s", dir == 0 ? src : dst);
+            s->a_port = dir == 0 ? sport : dport;
+            snprintf(s->b_addr, sizeof(s->b_addr), "%s", dir == 0 ? dst : src);
+            s->b_port = dir == 0 ? dport : sport;
+            cwstr_init(&s->buf_a);
+            cwstr_init(&s->buf_b);
+            s->first_ns = rec_ns(rec);
+            s->last_ns = s->first_ns;
+            s->first_no = rec->fm.number;
+            s->client_is_a = dir == 0 ? 1 : 0;
+        }
+        ns = rec_ns(rec);
+        if (ns < s->first_ns)
+            s->first_ns = ns;
+        if (ns > s->last_ns)
+            s->last_ns = ns;
+        s->packets++;
+        if ((d->tcp_flags & 0x002u) != 0 && (d->tcp_flags & 0x010u) == 0 && !s->client_known) {
+            s->client_is_a = dir == 0 ? 1 : 0;
+            s->client_known = 1;
+        }
+        if (d->l4_payload_len > 0) {
+            if (dir == 0)
+                s->bytes_ab += d->l4_payload_len;
+            else
+                s->bytes_ba += d->l4_payload_len;
+        }
+        /* sequence tracking: SYN consumes one sequence number */
+        if ((d->tcp_flags & 0x002u) != 0) {
+            if (dir == 0 && !s->init_a) {
+                s->init_a = 1;
+                s->next_a = d->tcp_seq + 1;
+            } else if (dir == 1 && !s->init_b) {
+                s->init_b = 1;
+                s->next_b = d->tcp_seq + 1;
+            }
+        }
+        if (d->l4_payload_len > 0) {
+            const uint8_t *payload = rec->data + d->l4_payload_off;
+            uint32_t seq = d->tcp_seq;
+            if ((d->tcp_flags & 0x002u) != 0)
+                seq += 1; /* SYN + data */
+            stream_append(s, dir, seq, payload, d->l4_payload_len);
+        }
+    }
+    *out = streams;
+    return count;
+}
+
+static void stream_label(const TcpStream *s, int is_a, char *out, size_t n) {
+    const char *addr = is_a ? s->a_addr : s->b_addr;
+    uint16_t port = is_a ? s->a_port : s->b_port;
+    if (strchr(addr, ':') != (char *)0)
+        snprintf(out, n, "[%s]:%u", addr, (unsigned)port);
+    else
+        snprintf(out, n, "%s:%u", addr, (unsigned)port);
+}
+
+/* Index of the stream holding this packet's TCP endpoints, or -1. */
+static int tcp_stream_index_for_packet(const TcpStream *streams, int count, const PacketRec *rec) {
+    char src[64], dst[64];
+    uint16_t sport, dport;
+    int i;
+    const Dissect *d = &rec->d;
+    if (!d->has_tcp || !d->has_ip)
+        return -1;
+    rec_endpoints(rec, src, sizeof(src), &sport, dst, sizeof(dst), &dport);
+    for (i = 0; i < count; i++) {
+        if ((strcmp(streams[i].a_addr, src) == 0 && streams[i].a_port == sport &&
+             strcmp(streams[i].b_addr, dst) == 0 && streams[i].b_port == dport) ||
+            (strcmp(streams[i].a_addr, dst) == 0 && streams[i].a_port == dport &&
+             strcmp(streams[i].b_addr, src) == 0 && streams[i].b_port == sport))
+            return i;
+    }
+    return -1;
+}
+
+static void follow_render(const TcpStream *s, int idx, int hex_mode, CWStr *out) {
+    char a[128], b[128];
+    stream_label(s, 1, a, sizeof(a));
+    stream_label(s, 0, b, sizeof(b));
+    cwstr_puts(out, "===================================================================\n");
+    cwstr_printf(out, "Follow: TCP stream %d  (first seen in frame %u)\n", idx, s->first_no);
+    cwstr_printf(out, "  endpoint A: %s (%s)\n", a, s->client_is_a ? "client" : "server");
+    cwstr_printf(out, "  endpoint B: %s (%s)\n", b, s->client_is_a ? "server" : "client");
+    cwstr_puts(out, "===================================================================\n");
+    {
+        int pass;
+        for (pass = 0; pass < 2; pass++) {
+            int from_a = pass == 0 ? s->client_is_a : !s->client_is_a;
+            const CWStr *buf = from_a ? &s->buf_a : &s->buf_b;
+            int is_client_to_server = (pass == 0);
+            if (buf->len == 0)
+                continue;
+            cwstr_printf(out, "\n[%s -> %s] %zu bytes\n", is_client_to_server ? "client" : "server",
+                         is_client_to_server ? "server" : "client", buf->len);
+            if (hex_mode) {
+                cw_hexdump(out, (const uint8_t *)buf->data, buf->len, buf->len);
+            } else {
+                size_t i;
+                for (i = 0; i < buf->len; i++) {
+                    unsigned char c = (unsigned char)buf->data[i];
+                    if (c == '\r')
+                        continue;
+                    if (c == '\n' || c == '\t')
+                        cwstr_putc(out, (char)c);
+                    else if (c >= 32 && c < 127)
+                        cwstr_putc(out, (char)c);
+                    else
+                        cwstr_putc(out, '.');
+                }
+                if (buf->len > 0 && buf->data[buf->len - 1] != '\n')
+                    cwstr_putc(out, '\n');
+            }
+        }
+    }
+}
+
+static void streams_render(const TcpStream *streams, int count, CWStr *out) {
+    int i;
+    cwstr_printf(out, "TCP streams: %d\n", count);
+    cwstr_printf(out, "%-7s %-26s %-26s %8s %14s %14s\n", "Stream", "Client", "Server", "Packets", "Client->Server", "Server->Client");
+    for (i = 0; i < count; i++) {
+        const TcpStream *s = &streams[i];
+        char c[128], srv[128];
+        uint64_t cs, sc;
+        stream_label(s, s->client_is_a ? 1 : 0, c, sizeof(c));
+        stream_label(s, s->client_is_a ? 0 : 1, srv, sizeof(srv));
+        cs = s->client_is_a ? s->bytes_ab : s->bytes_ba;
+        sc = s->client_is_a ? s->bytes_ba : s->bytes_ab;
+        cwstr_printf(out, "%-7d %-26s %-26s %8zu %14llu %14llu\n", i, c, srv, s->packets,
+                     (unsigned long long)cs, (unsigned long long)sc);
+    }
+}
+
+#endif

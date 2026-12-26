@@ -49,6 +49,18 @@ window.CPLUS_DEMOS = [
     "reason": "Interactive full-screen terminal demo; uses the native terminal directly."
   },
   {
+    "id": "chtop",
+    "name": "chtop",
+    "category": "CLI & devtools",
+    "summary": "Interactive process monitor: live CPU/RSS/threads table, sort, tree view, filter, thread view and signal menu (libproc on macOS, /proc on Linux).",
+    "source": "apps/chtop",
+    "sourceUrl": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/apps/chtop/README.md",
+    "run": "cd apps/chtop && ./run.sh",
+    "mode": "local",
+    "screenshot": "shots/chtop-main.png",
+    "reason": "Interactive full-screen terminal monitor; the snapshot/JSON modes are CLI-scriptable."
+  },
+  {
     "id": "cmc",
     "name": "cmc",
     "category": "CLI & devtools",
@@ -71,6 +83,30 @@ window.CPLUS_DEMOS = [
     "mode": "browser",
     "screenshot": "shots/session.png",
     "wasm": "cpip"
+  },
+  {
+    "id": "ctmux",
+    "name": "ctmux",
+    "category": "CLI & devtools",
+    "summary": "Terminal multiplexer: sessions, windows, split panes, a PTY per pane, scrollback with copy mode and search, detach/attach.",
+    "source": "apps/ctmux",
+    "sourceUrl": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/apps/ctmux/README.md",
+    "run": "cd apps/ctmux && ./run.sh",
+    "mode": "local",
+    "screenshot": "shots/two-panes.png",
+    "reason": "Interactive full-screen terminal multiplexer driven by a real keyboard and PTY."
+  },
+  {
+    "id": "cvi",
+    "name": "cvi",
+    "category": "CLI & devtools",
+    "summary": "Vim-inspired modal terminal editor: normal/insert/visual/command modes, motions, operators + text objects, registers, marks, undo/redo, search/substitute, macros, buffers, splits and syntax highlighting.",
+    "source": "apps/cvi",
+    "sourceUrl": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/apps/cvi/README.md",
+    "run": "cd apps/cvi && ./build.sh && ./bin/cvi apps/cvi/samples/tour.cp",
+    "mode": "local",
+    "screenshot": "shots/main.png",
+    "reason": "Interactive terminal editor; runs natively on ANSI terminals."
   },
   {
     "id": "uq",
@@ -203,6 +239,18 @@ window.CPLUS_DEMOS = [
     "mode": "local",
     "screenshot": "shots/cbrowser-start.png",
     "reason": "Native AppKit + WebKit window; macOS-only desktop app."
+  },
+  {
+    "id": "cdbstudio",
+    "name": "cdbstudio",
+    "category": "Desktop apps",
+    "summary": "Desktop database studio for SQLite and CSV: browse tables, run SQL, edit rows, schema/DDL, export CSV/JSON, query history.",
+    "source": "apps/cdbstudio",
+    "sourceUrl": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/apps/cdbstudio/README.md",
+    "run": "cd apps/cdbstudio && ./build.sh && ./bin/cdbstudio --db data.db",
+    "mode": "local",
+    "screenshot": "shots/cdbstudio-live-window.png",
+    "reason": "Native SDL3 desktop window; no browser build."
   },
   {
     "id": "cgimp",

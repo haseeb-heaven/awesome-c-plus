@@ -1,0 +1,283 @@
+/*
+ * cvi_term.hp — raw terminal handling for interactive mode: termios raw
+ * mode + alternate screen, resize signals, and the byte-stream key decoder.
+ */
+#ifndef CVI_TERM_HP
+#define CVI_TERM_HP
+
+#include "cvi_render.hp"
+
+#include <unistd.h>
+#include <signal.h>
+#include <termios.h>
+#include <sys/select.h>
+#include <sys/ioctl.h>
+
+static volatile sig_atomic_t g_term_signal = 0;
+static volatile sig_atomic_t g_term_resize = 0;
+
+static void term_on_signal(int sig) {
+    (void)sig;
+    g_term_signal = 1;
+}
+
+static void term_on_winch(int sig) {
+    (void)sig;
+    g_term_resize = 1;
+}
+
+typedef struct {
+    int active;
+    int fd;
+    struct termios saved;
+} TermRaw;
+
+static void term_write_all(int fd, const char *data, int len) {
+    int off = 0;
+    while (off < len) {
+        ssize_t n = write(fd, data + off, (size_t)(len - off));
+        if (n <= 0) break;
+        off += (int)n;
+    }
+}
+
+static int term_raw_enter(TermRaw *t) {
+    t->active = 0;
+    t->fd = STDIN_FILENO;
+    if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) return -1;
+    if (tcgetattr(t->fd, &t->saved) != 0) return -1;
+    struct termios raw = t->saved;
+    raw.c_iflag &= (tcflag_t) ~(BRKINT | ICRNL | INPCK | ISTRIP | IXON);
+    raw.c_oflag &= (tcflag_t) ~(OPOST);
+    raw.c_cflag |= (CS8);
+    raw.c_lflag &= (tcflag_t) ~(ECHO | ICANON | IEXTEN | ISIG);
+    raw.c_cc[VMIN] = 0;
+    raw.c_cc[VTIME] = 0;
+    if (tcsetattr(t->fd, TCSAFLUSH, &raw) != 0) return -1;
+    const char *hi = "\x1b[?1049h\x1b[?25h\x1b[2J\x1b[H";
+    term_write_all(STDOUT_FILENO, hi, (int)strlen(hi));
+    t->active = 1;
+    return 0;
+}
+
+static void term_raw_leave(TermRaw *t) {
+    if (!t->active) return;
+    const char *bye = "\x1b[0m\x1b[?25h\x1b[?1049l\x1b[2 q";
+    term_write_all(STDOUT_FILENO, bye, (int)strlen(bye));
+    tcsetattr(t->fd, TCSAFLUSH, &t->saved);
+    t->active = 0;
+}
+
+static void term_size(int *w, int *h) {
+    *w = 80;
+    *h = 24;
+    struct winsize ws;
+    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0 && ws.ws_row > 0) {
+        *w = ws.ws_col;
+        *h = ws.ws_row;
+    }
+}
+
+/*
+ * Decode one key from buf[0..len). Returns:
+ *   >= 0  key code (see K_* constants; UTF-8 characters as code points)
+ *   -1    ignored sequence (consumed > 0)
+ *   -2    incomplete UTF-8 sequence (need more bytes)
+ */
+static int term_decode_key(const unsigned char *buf, int len, int *consumed) {
+    *consumed = 0;
+    if (len <= 0) return -2;
+    unsigned char c = buf[0];
+    if (c == 0x1b) {
+        if (len == 1) {
+            *consumed = 1;
+            return K_ESC;
+        }
+        if (buf[1] == '[') {
+            int i = 2;
+            int p1 = -1;
+            int p2 = -1;
+            int have_p1 = 0;
+            while (i < len) {
+                unsigned char b = buf[i];
+                if (b >= '0' && b <= '9') {
+                    if (!have_p1) {
+                        if (p1 < 0) p1 = 0;
+                        p1 = p1 * 10 + (b - '0');
+                    } else {
+                        if (p2 < 0) p2 = 0;
+                        p2 = p2 * 10 + (b - '0');
+                    }
+                    i++;
+                    continue;
+                }
+                if (b == ';') {
+                    have_p1 = 1;
+                    i++;
+                    continue;
+                }
+                if (b >= 0x40 && b <= 0x7e) {
+                    *consumed = i + 1;
+                    if (b == 'A') return K_UP;
+                    if (b == 'B') return K_DOWN;
+                    if (b == 'C') return K_RIGHT;
+                    if (b == 'D') return K_LEFT;
+                    if (b == 'H') return K_HOME;
+                    if (b == 'F') return K_END;
+                    if (b == 'Z') return K_TAB; /* shift-tab: keep simple */
+                    if (b == '~') {
+                        if (p1 == 1 || p1 == 7) return K_HOME;
+                        if (p1 == 4 || p1 == 8) return K_END;
+                        if (p1 == 3) return K_DEL;
+                        if (p1 == 5) return K_PGUP;
+                        if (p1 == 6) return K_PGDN;
+                        return -1;
+                    }
+                    return -1;
+                }
+                i++;
+            }
+            /* incomplete CSI: wait for more bytes unless it is clearly overlong */
+            if (i - 2 > 8) {
+                *consumed = i;
+                return -1;
+            }
+            return -2;
+        }
+        if (buf[1] == 'O' && len >= 3) {
+            *consumed = 3;
+            if (buf[2] == 'A') return K_UP;
+            if (buf[2] == 'B') return K_DOWN;
+            if (buf[2] == 'C') return K_RIGHT;
+            if (buf[2] == 'D') return K_LEFT;
+            if (buf[2] == 'H') return K_HOME;
+            if (buf[2] == 'F') return K_END;
+            return -1;
+        }
+        *consumed = 1;
+        return K_ESC;
+    }
+    if (c == 0x7f || c == 0x08) {
+        *consumed = 1;
+        return K_BACKSPACE;
+    }
+    if (c == 0x0d || c == 0x0a) {
+        *consumed = 1;
+        return K_ENTER;
+    }
+    if (c == 0x09) {
+        *consumed = 1;
+        return K_TAB;
+    }
+    if (c == 0x00) {
+        *consumed = 1;
+        return -1;
+    }
+    if (c < 0x20) {
+        *consumed = 1;
+        return K_CTRL(c);
+    }
+    if (c < 0x80) {
+        *consumed = 1;
+        return (int)c;
+    }
+    int need = cvi_utf8_len(c);
+    if (need < 2) need = 1;
+    if (len < need) return -2;
+    int cp = 0;
+    if (need == 2) cp = ((c & 0x1F) << 6) | (buf[1] & 0x3F);
+    else if (need == 3) cp = ((c & 0x0F) << 12) | ((buf[1] & 0x3F) << 6) | (buf[2] & 0x3F);
+    else if (need == 4) cp = ((c & 0x07) << 18) | ((buf[1] & 0x3F) << 12) | ((buf[2] & 0x3F) << 6) | (buf[3] & 0x3F);
+    else cp = c;
+    *consumed = need;
+    return cp;
+}
+
+static int run_interactive(Editor *ed) {
+    TermRaw t;
+    if (term_raw_enter(&t) != 0) {
+        fprintf(stderr, "cvi: interactive mode requires a terminal (use --keys for scripted mode)\n");
+        return 2;
+    }
+    g_term_signal = 0;
+    g_term_resize = 0;
+    signal(SIGINT, term_on_signal);
+    signal(SIGTERM, term_on_signal);
+    signal(SIGHUP, term_on_signal);
+    signal(SIGWINCH, term_on_winch);
+    term_size(&ed->scr_w, &ed->scr_h);
+    BStr out;
+    bstr_init(&out);
+    int dirty = 1;
+    unsigned char buf[1024];
+    int rc = 0;
+    while (!ed->quit && !g_term_signal) {
+        if (g_term_resize) {
+            g_term_resize = 0;
+            term_size(&ed->scr_w, &ed->scr_h);
+            dirty = 1;
+        }
+        if (dirty) {
+            render_screen(ed, &out);
+            term_write_all(STDOUT_FILENO, bstr_c(&out), out.len);
+            dirty = 0;
+        }
+        struct timeval tv;
+        tv.tv_sec = 0;
+        tv.tv_usec = 120000;
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(STDIN_FILENO, &rfds);
+        int sel = select(STDIN_FILENO + 1, &rfds, (fd_set *)0, (fd_set *)0, &tv);
+        if (sel <= 0) continue;
+        ssize_t nr = read(STDIN_FILENO, buf, sizeof(buf));
+        if (nr <= 0) {
+            if (nr == 0) break;
+            continue;
+        }
+        int n = (int)nr;
+        /* If an escape sequence or UTF-8 char is truncated, wait briefly for the rest. */
+        for (int extra = 0; extra < 3; extra++) {
+            if (n <= 0 || n >= (int)sizeof(buf) - 4) break;
+            int consumed = 0;
+            int last = term_decode_key(buf, n, &consumed);
+            int need_more = 0;
+            if (last == -2) need_more = 1;
+            else if (n == 1 && buf[0] == 0x1b) need_more = 1;
+            if (consumed > 0 && consumed < n) {
+                int c2 = 0;
+                int tail = term_decode_key(buf + consumed, n - consumed, &c2);
+                if (tail == -2) need_more = 1;
+            }
+            if (!need_more) break;
+            fd_set rfds2;
+            FD_ZERO(&rfds2);
+            FD_SET(STDIN_FILENO, &rfds2);
+            struct timeval tv2;
+            tv2.tv_sec = 0;
+            tv2.tv_usec = 25000;
+            if (select(STDIN_FILENO + 1, &rfds2, (fd_set *)0, (fd_set *)0, &tv2) <= 0) break;
+            ssize_t n2 = read(STDIN_FILENO, buf + n, sizeof(buf) - (size_t)n);
+            if (n2 <= 0) break;
+            n += (int)n2;
+        }
+        int pos = 0;
+        while (pos < n && !ed->quit) {
+            int consumed = 0;
+            int key = term_decode_key(buf + pos, n - pos, &consumed);
+            if (key == -2) break;
+            if (consumed <= 0) break;
+            pos += consumed;
+            if (key >= 0) {
+                ed_feed_key(ed, key);
+                dirty = 1;
+            }
+        }
+    }
+    rc = ed->exit_code;
+    bstr_free(&out);
+    term_raw_leave(&t);
+    return rc;
+}
+
+#endif

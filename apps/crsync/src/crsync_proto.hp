@@ -1,0 +1,397 @@
+/* crsync wire protocol: length-prefixed messages over a pair of pipe fds.
+ *
+ * Frame: [u8 type][u32 payload_len big-endian][payload]
+ * All multi-byte integers are big-endian.  Payload strings are u16-prefixed
+ * UTF-8 bytes; the receiver validates every path before touching the disk. */
+#ifndef CRSYNC_PROTO_HP
+#define CRSYNC_PROTO_HP
+
+#include <errno.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include "crsync_mem.hp"
+
+#define CRSYNC_PROTO_VERSION "CRSYNC1\n"
+#define CRSYNC_PROTO_MAGIC_LEN 8u
+#define CRSYNC_MAX_MSG_PAYLOAD (16u * 1024u * 1024u)
+
+enum crsync_msg_type {
+    CRSYNC_MSG_S_DIR = 1,
+    CRSYNC_MSG_S_FILE = 2,
+    CRSYNC_MSG_S_LINK = 3,
+    CRSYNC_MSG_S_LITERAL = 4,
+    CRSYNC_MSG_S_COPY = 5,
+    CRSYNC_MSG_S_END_FILE = 6,
+    CRSYNC_MSG_S_BYE = 7,
+    CRSYNC_MSG_S_ERROR = 8,
+    CRSYNC_MSG_R_SKIP = 9,
+    CRSYNC_MSG_R_SIG = 10,
+    CRSYNC_MSG_R_ACK = 11,
+    CRSYNC_MSG_R_ABORT = 12,
+    CRSYNC_MSG_R_STATUS = 13
+};
+
+typedef struct crsync_buf {
+    uint8_t *data;
+    size_t len;
+    size_t cap;
+} crsync_buf;
+
+static void crsync_buf_init(crsync_buf *b) {
+    b->data = (uint8_t *)0;
+    b->len = 0;
+    b->cap = 0;
+}
+
+static void crsync_buf_free(crsync_buf *b) {
+    crsync_raw_free(b->data);
+    b->data = (uint8_t *)0;
+    b->len = 0;
+    b->cap = 0;
+}
+
+static void crsync_buf_reset(crsync_buf *b) {
+    b->len = 0;
+}
+
+static int crsync_buf_reserve(crsync_buf *b, size_t add) {
+    if (b->len + add <= b->cap)
+        return 0;
+    {
+        size_t next = b->cap == 0 ? 256u : b->cap;
+        uint8_t *grown;
+        while (next < b->len + add) {
+            if (next > (size_t)-1 / 2u)
+                return -1;
+            next *= 2u;
+        }
+        grown = (uint8_t *)crsync_raw_realloc(b->data, next);
+        if (grown == (uint8_t *)0)
+            return -1;
+        b->data = grown;
+        b->cap = next;
+    }
+    return 0;
+}
+
+static int crsync_buf_put_bytes(crsync_buf *b, const void *data, size_t len) {
+    if (crsync_buf_reserve(b, len) != 0)
+        return -1;
+    if (len > 0)
+        memcpy(b->data + b->len, data, len);
+    b->len += len;
+    return 0;
+}
+
+static int crsync_buf_put_u8(crsync_buf *b, uint8_t v) {
+    return crsync_buf_put_bytes(b, &v, 1u);
+}
+
+static int crsync_buf_put_u16(crsync_buf *b, uint16_t v) {
+    uint8_t t[2];
+    t[0] = (uint8_t)(v >> 8);
+    t[1] = (uint8_t)v;
+    return crsync_buf_put_bytes(b, t, 2u);
+}
+
+static int crsync_buf_put_u32(crsync_buf *b, uint32_t v) {
+    uint8_t t[4];
+    t[0] = (uint8_t)(v >> 24);
+    t[1] = (uint8_t)(v >> 16);
+    t[2] = (uint8_t)(v >> 8);
+    t[3] = (uint8_t)v;
+    return crsync_buf_put_bytes(b, t, 4u);
+}
+
+static int crsync_buf_put_u64(crsync_buf *b, uint64_t v) {
+    uint8_t t[8];
+    int i;
+    for (i = 0; i < 8; i++)
+        t[i] = (uint8_t)(v >> (56 - 8 * i));
+    return crsync_buf_put_bytes(b, t, 8u);
+}
+
+static int crsync_buf_put_str(crsync_buf *b, const char *s) {
+    size_t n = strlen(s);
+    if (n > 65535u)
+        return -1;
+    if (crsync_buf_put_u16(b, (uint16_t)n) != 0)
+        return -1;
+    return crsync_buf_put_bytes(b, s, n);
+}
+
+typedef struct crsync_cur {
+    const uint8_t *data;
+    size_t len;
+    size_t pos;
+} crsync_cur;
+
+static void crsync_cur_init(crsync_cur *c, const uint8_t *data, size_t len) {
+    c->data = data;
+    c->len = len;
+    c->pos = 0;
+}
+
+static int crsync_cur_get_u8(crsync_cur *c, uint8_t *out) {
+    *out = 0;
+    if (c->pos + 1u > c->len)
+        return -1;
+    *out = c->data[c->pos++];
+    return 0;
+}
+
+static int crsync_cur_get_u16(crsync_cur *c, uint16_t *out) {
+    *out = 0;
+    if (c->pos + 2u > c->len)
+        return -1;
+    *out = (uint16_t)(((uint16_t)c->data[c->pos] << 8) | (uint16_t)c->data[c->pos + 1u]);
+    c->pos += 2u;
+    return 0;
+}
+
+static int crsync_cur_get_u32(crsync_cur *c, uint32_t *out) {
+    *out = 0;
+    if (c->pos + 4u > c->len)
+        return -1;
+    *out = ((uint32_t)c->data[c->pos] << 24) | ((uint32_t)c->data[c->pos + 1u] << 16) |
+           ((uint32_t)c->data[c->pos + 2u] << 8) | (uint32_t)c->data[c->pos + 3u];
+    c->pos += 4u;
+    return 0;
+}
+
+static int crsync_cur_get_u64(crsync_cur *c, uint64_t *out) {
+    uint64_t v = 0;
+    int i;
+    if (c->pos + 8u > c->len)
+        return -1;
+    for (i = 0; i < 8; i++)
+        v = (v << 8) | (uint64_t)c->data[c->pos + (size_t)i];
+    c->pos += 8u;
+    *out = v;
+    return 0;
+}
+
+static int crsync_cur_get_bytes(crsync_cur *c, void *out, size_t n) {
+    if (c->pos + n > c->len)
+        return -1;
+    if (n > 0)
+        memcpy(out, c->data + c->pos, n);
+    c->pos += n;
+    return 0;
+}
+
+/* Reads a u16-prefixed string into a freshly malloc'd NUL-terminated buffer. */
+static int crsync_cur_get_str(crsync_cur *c, char **out) {
+    uint16_t n = 0;
+    char *s;
+    if (crsync_cur_get_u16(c, &n) != 0)
+        return -1;
+    if (c->pos + (size_t)n > c->len)
+        return -1;
+    s = (char *)crsync_raw_alloc((size_t)n + 1u);
+    if (s == (char *)0)
+        return -1;
+    memcpy(s, c->data + c->pos, n);
+    s[n] = '\0';
+    c->pos += n;
+    *out = s;
+    return 0;
+}
+
+typedef struct crsync_writer {
+    int fd;
+    uint8_t *buf;
+    size_t len;
+    size_t cap;
+    uint64_t total;
+    int err;
+} crsync_writer;
+
+static void crsync_writer_init(crsync_writer *w, int fd) {
+    w->fd = fd;
+    w->buf = (uint8_t *)crsync_raw_alloc(65536u);
+    w->len = 0;
+    w->cap = w->buf != (uint8_t *)0 ? 65536u : 0u;
+    w->total = 0;
+    w->err = w->buf == (uint8_t *)0 ? 1 : 0;
+}
+
+static void crsync_writer_free(crsync_writer *w) {
+    crsync_raw_free(w->buf);
+    w->buf = (uint8_t *)0;
+    w->len = 0;
+    w->cap = 0;
+}
+
+static int crsync_write_all(int fd, const uint8_t *p, size_t n) {
+    size_t done = 0;
+    while (done < n) {
+        ssize_t k = write(fd, p + done, n - done);
+        if (k < 0) {
+            if (errno == EINTR)
+                continue;
+            return -1;
+        }
+        if (k == 0)
+            return -1;
+        done += (size_t)k;
+    }
+    return 0;
+}
+
+static int crsync_writer_flush(crsync_writer *w) {
+    if (w->err)
+        return -1;
+    if (w->len > 0) {
+        if (crsync_write_all(w->fd, w->buf, w->len) != 0) {
+            w->err = 1;
+            return -1;
+        }
+        w->total += w->len;
+        w->len = 0;
+    }
+    return 0;
+}
+
+static int crsync_writer_put(crsync_writer *w, const uint8_t *p, size_t n) {
+    if (w->err)
+        return -1;
+    if (n >= w->cap) {
+        if (crsync_writer_flush(w) != 0)
+            return -1;
+        if (crsync_write_all(w->fd, p, n) != 0) {
+            w->err = 1;
+            return -1;
+        }
+        w->total += n;
+        return 0;
+    }
+    if (w->len + n > w->cap) {
+        if (crsync_writer_flush(w) != 0)
+            return -1;
+    }
+    memcpy(w->buf + w->len, p, n);
+    w->len += n;
+    return 0;
+}
+
+/* Send one framed message. */
+static int crsync_send_msg(crsync_writer *w, uint8_t type, const crsync_buf *payload) {
+    uint8_t hdr[5];
+    size_t plen = payload != (const crsync_buf *)0 ? payload->len : 0u;
+    if (plen > CRSYNC_MAX_MSG_PAYLOAD) {
+        w->err = 1;
+        return -1;
+    }
+    hdr[0] = type;
+    hdr[1] = (uint8_t)((plen >> 24) & 0xFFu);
+    hdr[2] = (uint8_t)((plen >> 16) & 0xFFu);
+    hdr[3] = (uint8_t)((plen >> 8) & 0xFFu);
+    hdr[4] = (uint8_t)(plen & 0xFFu);
+    if (crsync_writer_put(w, hdr, 5u) != 0)
+        return -1;
+    if (plen > 0 && crsync_writer_put(w, payload->data, plen) != 0)
+        return -1;
+    return crsync_writer_flush(w);
+}
+
+#define CRSYNC_READER_BUF 65536u
+
+typedef struct crsync_reader {
+    int fd;
+    uint8_t *buf;
+    size_t cap;
+    size_t pos;
+    size_t len;
+    uint64_t total;
+    int eof;
+} crsync_reader;
+
+static void crsync_reader_init(crsync_reader *r, int fd) {
+    r->fd = fd;
+    r->buf = (uint8_t *)crsync_raw_alloc(CRSYNC_READER_BUF);
+    r->cap = r->buf != (uint8_t *)0 ? CRSYNC_READER_BUF : 0u;
+    r->pos = 0;
+    r->len = 0;
+    r->total = 0;
+    r->eof = r->buf == (uint8_t *)0 ? 1 : 0;
+}
+
+static void crsync_reader_free(crsync_reader *r) {
+    crsync_raw_free(r->buf);
+    r->buf = (uint8_t *)0;
+    r->cap = 0;
+    r->len = 0;
+    r->pos = 0;
+}
+
+static int crsync_reader_fill(crsync_reader *r, size_t need) {
+    if (r->len - r->pos >= need)
+        return 0;
+    if (r->buf == (uint8_t *)0)
+        return -1;
+    if (r->pos > 0) {
+        memmove(r->buf, r->buf + r->pos, r->len - r->pos);
+        r->len -= r->pos;
+        r->pos = 0;
+    }
+    while (r->len < need) {
+        ssize_t k = read(r->fd, r->buf + r->len, r->cap - r->len);
+        if (k < 0) {
+            if (errno == EINTR)
+                continue;
+            return -1;
+        }
+        if (k == 0) {
+            r->eof = 1;
+            return -1;
+        }
+        r->total += (uint64_t)k;
+        r->len += (size_t)k;
+    }
+    return 0;
+}
+
+static int crsync_reader_exact(crsync_reader *r, uint8_t *out, size_t n) {
+    size_t done = 0;
+    while (done < n) {
+        size_t avail;
+        if (crsync_reader_fill(r, 1u) != 0)
+            return -1;
+        avail = r->len - r->pos;
+        if (avail > n - done)
+            avail = n - done;
+        memcpy(out + done, r->buf + r->pos, avail);
+        r->pos += avail;
+        done += avail;
+    }
+    return 0;
+}
+
+/* Read one framed message into `payload` (reset first).  Returns 0 on
+ * success, -1 on EOF/IO error, -2 on a malformed frame. */
+static int crsync_read_msg(crsync_reader *r, uint8_t *type, crsync_buf *payload) {
+    uint8_t hdr[5];
+    uint32_t plen;
+    crsync_buf_reset(payload);
+    if (crsync_reader_exact(r, hdr, 5u) != 0)
+        return -1;
+    *type = hdr[0];
+    plen = ((uint32_t)hdr[1] << 24) | ((uint32_t)hdr[2] << 16) | ((uint32_t)hdr[3] << 8) |
+           (uint32_t)hdr[4];
+    if (plen > CRSYNC_MAX_MSG_PAYLOAD) {
+        r->eof = 1;
+        return -2;
+    }
+    if (crsync_buf_reserve(payload, plen) != 0)
+        return -1;
+    if (plen > 0 && crsync_reader_exact(r, payload->data, plen) != 0)
+        return -1;
+    payload->len = plen;
+    return 0;
+}
+
+#endif

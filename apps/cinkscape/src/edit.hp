@@ -1,0 +1,508 @@
+/* cinkscape — edit.hp: document editing operations shared by the CLI
+ * (`cinkscape edit --op ...`) and the SDL3 GUI: transforms, node editing,
+ * hit-testing, snapping and undo/redo snapshots. */
+#ifndef CINK_EDIT_HP
+#define CINK_EDIT_HP
+
+#include "geometry.hp"
+
+#define CINK_HIST_DEPTH 48
+
+typedef struct Editor {
+    Doc *doc;
+    int sel;
+    int node_sel;
+    int snap;
+    double grid;
+    int snap_guides;
+    CPLUS_NULLABLE char **undo;
+    int undo_n, undo_cap;
+    CPLUS_NULLABLE char **redo;
+    int redo_n, redo_cap;
+    char msg[160];
+} Editor;
+
+static inline void editor_set_msg(Editor *e, const char *m) {
+    snprintf(e->msg, sizeof e->msg, "%s", m);
+}
+
+static inline void editor_init(Editor *e, Doc *d) {
+    memset(e, 0, sizeof(*e));
+    e->doc = d;
+    e->sel = -1;
+    e->node_sel = -1;
+    e->snap = 1;
+    e->grid = 8.0;
+    e->snap_guides = 1;
+    e->msg[0] = '\0';
+}
+
+static inline void hist_stack_free(char **stack, int *n) {
+    for (int i = 0; i < *n; i++) free(stack[i]);
+    *n = 0;
+}
+
+static inline void editor_free(Editor *e) {
+    hist_stack_free(e->undo, &e->undo_n);
+    hist_stack_free(e->redo, &e->redo_n);
+    free(e->undo);
+    free(e->redo);
+    e->undo = NULL;
+    e->redo = NULL;
+    e->undo_cap = 0;
+    e->redo_cap = 0;
+}
+
+static inline int hist_push(CPLUS_NULLABLE char ***stack, int *n, int *cap, const char *data) {
+    if (*n >= CINK_HIST_DEPTH) {
+        free((*stack)[0]);
+        for (int i = 1; i < *n; i++) (*stack)[i - 1] = (*stack)[i];
+        (*n)--;
+    }
+    if (*n >= *cap) {
+        int ncap = *cap ? *cap * 2 : 16;
+        if (ncap > CINK_HIST_DEPTH) ncap = CINK_HIST_DEPTH;
+        CPLUS_NULLABLE char **ns = (CPLUS_NULLABLE char **)realloc(*stack, sizeof(char *) * (size_t)ncap);
+        if (ns == NULL) return 0;
+        *stack = ns;
+        *cap = ncap;
+    }
+    CPLUS_NULLABLE char *copy = (CPLUS_NULLABLE char *)malloc(strlen(data) + 1);
+    if (copy == NULL) return 0;
+    strcpy(copy, data);
+    (*stack)[(*n)++] = copy;
+    return 1;
+}
+
+/* Record the current document so the next mutation can be undone. */
+static int hist_snapshot(Editor *e) {
+    CPLUS_NULLABLE char *cur = svg_serialize(e->doc, NULL);
+    if (cur == NULL) return 0;
+    int ok = hist_push(&e->undo, &e->undo_n, &e->undo_cap, cur);
+    free(cur);
+    if (ok) {
+        hist_stack_free(e->redo, &e->redo_n);
+    }
+    return ok;
+}
+
+static int editor_undo(Editor *e) {
+    if (e->undo_n == 0) {
+        editor_set_msg(e, "nothing to undo");
+        return 0;
+    }
+    CPLUS_NULLABLE char *cur = svg_serialize(e->doc, NULL);
+    if (cur == NULL) return 0;
+    hist_push(&e->redo, &e->redo_n, &e->redo_cap, cur);
+    free(cur);
+    char *snap = e->undo[--e->undo_n];
+    char err[128];
+    CPLUS_NULLABLE Doc *tmp = doc_new();
+    if (tmp == NULL) return 0;
+    int ok = svg_parse(snap, strlen(snap), tmp, err, sizeof err);
+    if (ok) {
+        memcpy(e->doc, tmp, sizeof(Doc));
+    }
+    free(tmp);
+    free(snap);
+    if (e->sel >= e->doc->n) e->sel = e->doc->n - 1;
+    if (e->node_sel >= 0 && e->sel >= 0 && e->node_sel >= e->doc->shapes[e->sel].n_nodes) e->node_sel = -1;
+    editor_set_msg(e, ok ? "undo" : "undo failed");
+    return ok;
+}
+
+static int editor_redo(Editor *e) {
+    if (e->redo_n == 0) {
+        editor_set_msg(e, "nothing to redo");
+        return 0;
+    }
+    CPLUS_NULLABLE char *cur = svg_serialize(e->doc, NULL);
+    if (cur == NULL) return 0;
+    hist_push(&e->undo, &e->undo_n, &e->undo_cap, cur);
+    free(cur);
+    char *snap = e->redo[--e->redo_n];
+    char err[128];
+    CPLUS_NULLABLE Doc *tmp = doc_new();
+    if (tmp == NULL) return 0;
+    int ok = svg_parse(snap, strlen(snap), tmp, err, sizeof err);
+    if (ok) memcpy(e->doc, tmp, sizeof(Doc));
+    free(tmp);
+    free(snap);
+    if (e->sel >= e->doc->n) e->sel = e->doc->n - 1;
+    if (e->node_sel >= 0 && e->sel >= 0 && e->node_sel >= e->doc->shapes[e->sel].n_nodes) e->node_sel = -1;
+    editor_set_msg(e, ok ? "redo" : "redo failed");
+    return ok;
+}
+
+/* ---- shape transforms -------------------------------------------------- */
+static void shape_bake(Shape *s) {
+    Mat m = shape_mat(s);
+    if (mat_is_identity(&m)) return;
+    if (s->kind == SK_TEXT) return;
+    if (!mat_is_axis_aligned(&m)) {
+        shape_to_path(s);
+        for (int i = 0; i < s->n_nodes; i++) {
+            double x, y;
+            mat_apply(&m, s->nx[i], s->ny[i], &x, &y);
+            s->nx[i] = x; s->ny[i] = y;
+            mat_apply(&m, s->ix[i], s->iy[i], &x, &y);
+            s->ix[i] = x; s->iy[i] = y;
+            mat_apply(&m, s->ox[i], s->oy[i], &x, &y);
+            s->ox[i] = x; s->oy[i] = y;
+        }
+        shape_set_mat(s, mat_identity());
+        return;
+    }
+    if (s->kind == SK_RECT) {
+        double nx = m.a * s->x + m.e, ny = m.d * s->y + m.f;
+        double nw = m.a * s->w, nh = m.d * s->h;
+        if (nw < 0) { nx += nw; nw = -nw; }
+        if (nh < 0) { ny += nh; nh = -nh; }
+        s->x = nx; s->y = ny; s->w = nw; s->h = nh;
+        s->rx *= dabs(m.a); s->ry *= dabs(m.d);
+    } else if (s->kind == SK_CIRCLE || s->kind == SK_ELLIPSE) {
+        double rx = s->kind == SK_CIRCLE ? s->r : s->erx;
+        double ry = s->kind == SK_CIRCLE ? s->r : s->ery;
+        s->cx = m.a * s->cx + m.e;
+        s->cy = m.d * s->cy + m.f;
+        rx *= dabs(m.a);
+        ry *= dabs(m.d);
+        if (dabs(rx - ry) < 1e-9) { s->kind = SK_CIRCLE; s->r = rx; }
+        else { s->kind = SK_ELLIPSE; s->erx = rx; s->ery = ry; }
+    } else if (s->kind == SK_LINE) {
+        double x1, y1, x2, y2;
+        mat_apply(&m, s->x1, s->y1, &x1, &y1);
+        mat_apply(&m, s->x2, s->y2, &x2, &y2);
+        s->x1 = x1; s->y1 = y1; s->x2 = x2; s->y2 = y2;
+    } else if (s->kind == SK_PATH) {
+        for (int i = 0; i < s->n_nodes; i++) {
+            double x, y;
+            mat_apply(&m, s->nx[i], s->ny[i], &x, &y);
+            s->nx[i] = x; s->ny[i] = y;
+            mat_apply(&m, s->ix[i], s->iy[i], &x, &y);
+            s->ix[i] = x; s->iy[i] = y;
+            mat_apply(&m, s->ox[i], s->oy[i], &x, &y);
+            s->ox[i] = x; s->oy[i] = y;
+        }
+    }
+    shape_set_mat(s, mat_identity());
+}
+
+static void shape_translate(Shape *s, double dx, double dy) {
+    if (s->kind == SK_TEXT) {
+        Mat inv = mat_invert(shape_mat(s));
+        double lx, ly;
+        mat_apply(&inv, dx, dy, &lx, &ly);
+        s->x += lx;
+        s->y += ly;
+        return;
+    }
+    shape_bake(s);
+    if (s->kind == SK_RECT) { s->x += dx; s->y += dy; }
+    else if (s->kind == SK_CIRCLE || s->kind == SK_ELLIPSE) { s->cx += dx; s->cy += dy; }
+    else if (s->kind == SK_LINE) { s->x1 += dx; s->y1 += dy; s->x2 += dx; s->y2 += dy; }
+    else if (s->kind == SK_PATH) {
+        for (int i = 0; i < s->n_nodes; i++) {
+            s->nx[i] += dx; s->ny[i] += dy;
+            s->ix[i] += dx; s->iy[i] += dy;
+            s->ox[i] += dx; s->oy[i] += dy;
+        }
+    }
+}
+
+static void shape_scale_about(Shape *s, double sx, double sy, double cx0, double cy0) {
+    if (s->kind == SK_TEXT) {
+        s->x = cx0 + (s->x - cx0) * sx;
+        s->y = cy0 + (s->y - cy0) * sy;
+        double f = (dabs(sx) + dabs(sy)) / 2.0;
+        if (f > 1e-6) s->font_size *= f;
+        return;
+    }
+    shape_bake(s);
+    if (s->kind == SK_RECT) {
+        double x0 = cx0 + (s->x - cx0) * sx;
+        double y0 = cy0 + (s->y - cy0) * sy;
+        double w = s->w * sx, h = s->h * sy;
+        if (w < 0) { x0 += w; w = -w; }
+        if (h < 0) { y0 += h; h = -h; }
+        s->x = x0; s->y = y0; s->w = w; s->h = h;
+        s->rx *= dabs(sx); s->ry *= dabs(sy);
+    } else if (s->kind == SK_CIRCLE || s->kind == SK_ELLIPSE) {
+        double rx = s->kind == SK_CIRCLE ? s->r : s->erx;
+        double ry = s->kind == SK_CIRCLE ? s->r : s->ery;
+        s->cx = cx0 + (s->cx - cx0) * sx;
+        s->cy = cy0 + (s->cy - cy0) * sy;
+        rx *= dabs(sx); ry *= dabs(sy);
+        if (dabs(rx - ry) < 1e-9) { s->kind = SK_CIRCLE; s->r = rx; }
+        else { s->kind = SK_ELLIPSE; s->erx = rx; s->ery = ry; }
+    } else if (s->kind == SK_LINE) {
+        s->x1 = cx0 + (s->x1 - cx0) * sx; s->y1 = cy0 + (s->y1 - cy0) * sy;
+        s->x2 = cx0 + (s->x2 - cx0) * sx; s->y2 = cy0 + (s->y2 - cy0) * sy;
+    } else if (s->kind == SK_PATH) {
+        for (int i = 0; i < s->n_nodes; i++) {
+            s->nx[i] = cx0 + (s->nx[i] - cx0) * sx; s->ny[i] = cy0 + (s->ny[i] - cy0) * sy;
+            s->ix[i] = cx0 + (s->ix[i] - cx0) * sx; s->iy[i] = cy0 + (s->iy[i] - cy0) * sy;
+            s->ox[i] = cx0 + (s->ox[i] - cx0) * sx; s->oy[i] = cy0 + (s->oy[i] - cy0) * sy;
+        }
+    }
+}
+
+/* ---- z-order / deletion ------------------------------------------------ */
+static void doc_delete_shape(Doc *d, int idx) {
+    if (idx < 0 || idx >= d->n) return;
+    for (int i = idx; i + 1 < d->n; i++) d->shapes[i] = d->shapes[i + 1];
+    d->n--;
+}
+
+static int doc_raise_shape(Doc *d, int idx) {
+    if (idx < 0 || idx + 1 >= d->n) return 0;
+    Shape tmp = d->shapes[idx];
+    d->shapes[idx] = d->shapes[idx + 1];
+    d->shapes[idx + 1] = tmp;
+    return 1;
+}
+
+static int doc_lower_shape(Doc *d, int idx) {
+    if (idx <= 0 || idx >= d->n) return 0;
+    Shape tmp = d->shapes[idx];
+    d->shapes[idx] = d->shapes[idx - 1];
+    d->shapes[idx - 1] = tmp;
+    return 1;
+}
+
+static int doc_hit_top(const Doc *d, double wx, double wy, double tol) {
+    for (int i = d->n - 1; i >= 0; i--) {
+        if (shape_hit(&d->shapes[i], wx, wy, tol)) return i;
+    }
+    return -1;
+}
+
+/* ---- node editing ------------------------------------------------------ */
+static int shape_insert_node_at(Shape *s, int pos, double x, double y,
+                                double ix, double iy, double ox, double oy) {
+    if (s->kind != SK_PATH) return -1;
+    if (s->n_nodes >= CINK_MAX_NODES || pos < 0 || pos > s->n_nodes) return -1;
+    for (int i = s->n_nodes; i > pos; i--) {
+        s->nx[i] = s->nx[i - 1]; s->ny[i] = s->ny[i - 1];
+        s->ix[i] = s->ix[i - 1]; s->iy[i] = s->iy[i - 1];
+        s->ox[i] = s->ox[i - 1]; s->oy[i] = s->oy[i - 1];
+    }
+    s->nx[pos] = x; s->ny[pos] = y;
+    s->ix[pos] = ix; s->iy[pos] = iy;
+    s->ox[pos] = ox; s->oy[pos] = oy;
+    s->n_nodes++;
+    for (int k = 0; k < s->n_sub; k++) {
+        if (s->sub_first[k] >= pos) {
+            s->sub_first[k]++;
+            s->sub_end[k]++;
+        } else if (s->sub_end[k] >= pos) {
+            s->sub_end[k]++;
+        }
+    }
+    return pos;
+}
+
+static int shape_delete_node(Shape *s, int idx) {
+    if (s->kind != SK_PATH || idx < 0 || idx >= s->n_nodes) return 0;
+    int sub = -1;
+    for (int k = 0; k < s->n_sub; k++) {
+        if (idx >= s->sub_first[k] && idx < s->sub_end[k]) { sub = k; break; }
+    }
+    for (int i = idx; i + 1 < s->n_nodes; i++) {
+        s->nx[i] = s->nx[i + 1]; s->ny[i] = s->ny[i + 1];
+        s->ix[i] = s->ix[i + 1]; s->iy[i] = s->iy[i + 1];
+        s->ox[i] = s->ox[i + 1]; s->oy[i] = s->oy[i + 1];
+    }
+    s->n_nodes--;
+    for (int k = 0; k < s->n_sub; k++) {
+        if (s->sub_first[k] > idx) s->sub_first[k]--;
+        if (s->sub_end[k] > idx) s->sub_end[k]--;
+    }
+    if (sub >= 0 && s->sub_end[sub] <= s->sub_first[sub]) {
+        for (int k = sub; k + 1 < s->n_sub; k++) {
+            s->sub_first[k] = s->sub_first[k + 1];
+            s->sub_end[k] = s->sub_end[k + 1];
+            s->sub_closed[k] = s->sub_closed[k + 1];
+        }
+        s->n_sub--;
+    }
+    return 1;
+}
+
+/* Split the segment that starts at node `a` at parameter t, inserting a
+ * curve-preserving node. The wrap segment of a closed subpath has
+ * a == last node of the subpath. */
+static int shape_split_segment(Shape *s, int a, double t) {
+    if (s->kind != SK_PATH || a < 0 || a >= s->n_nodes) return -1;
+    int sub = -1;
+    for (int k = 0; k < s->n_sub; k++) {
+        if (a >= s->sub_first[k] && a < s->sub_end[k]) { sub = k; break; }
+    }
+    if (sub < 0) return -1;
+    int b;
+    int wrap = 0;
+    if (a + 1 < s->sub_end[sub]) {
+        b = a + 1;
+    } else if (s->sub_closed[sub] && s->sub_end[sub] - s->sub_first[sub] > 1) {
+        b = s->sub_first[sub];
+        wrap = 1;
+    } else {
+        return -1;
+    }
+    if (t < 0.001) t = 0.001;
+    if (t > 0.999) t = 0.999;
+    double p0x = s->nx[a], p0y = s->ny[a];
+    double p3x = s->nx[b], p3y = s->ny[b];
+    double p1x, p1y, p2x, p2y;
+    int linear = seg_is_line(s, a, b);
+    if (linear) {
+        p1x = p0x + (p3x - p0x) / 3.0; p1y = p0y + (p3y - p0y) / 3.0;
+        p2x = p0x + 2.0 * (p3x - p0x) / 3.0; p2y = p0y + 2.0 * (p3y - p0y) / 3.0;
+    } else {
+        p1x = s->ox[a]; p1y = s->oy[a];
+        p2x = s->ix[b]; p2y = s->iy[b];
+    }
+    double q0x = p0x + (p1x - p0x) * t, q0y = p0y + (p1y - p0y) * t;
+    double q1x = p1x + (p2x - p1x) * t, q1y = p1y + (p2y - p1y) * t;
+    double q2x = p2x + (p3x - p2x) * t, q2y = p2y + (p3y - p2y) * t;
+    double r0x = q0x + (q1x - q0x) * t, r0y = q0y + (q1y - q0y) * t;
+    double r1x = q1x + (q2x - q1x) * t, r1y = q1y + (q2y - q1y) * t;
+    double mx = r0x + (r1x - r0x) * t, my = r0y + (r1y - r0y) * t;
+    if (linear) {
+        s->ix[b] = p3x; s->iy[b] = p3y;
+        double ex = p0x + (p3x - p0x) * t, ey = p0y + (p3y - p0y) * t;
+        int pos = wrap ? a + 1 : a + 1;
+        return shape_insert_node_at(s, pos, ex, ey, ex, ey, ex, ey);
+    }
+    s->ox[a] = q0x; s->oy[a] = q0y;
+    s->ix[b] = q2x; s->iy[b] = q2y;
+    int pos = a + 1;
+    return shape_insert_node_at(s, pos, mx, my, r0x, r0y, r1x, r1y);
+}
+
+/* ---- snapping ---------------------------------------------------------- */
+static double snap_axis(const Editor *e, int exclude, double v, int is_y, CPLUS_NULLABLE int *snapped) {
+    if (snapped != NULL) *snapped = 0;
+    if (!e->snap) return v;
+    double tol = e->grid > 0 ? e->grid : 4.0;
+    double best = v, bestd = tol;
+    int got = 0;
+    if (e->snap_guides) {
+        for (int i = 0; i < e->doc->n; i++) {
+            if (i == exclude) continue;
+            const Shape *s = &e->doc->shapes[i];
+            Box b;
+            if (!shape_bbox(s, &b)) continue;
+            double cand[3];
+            if (is_y == 0) {
+                cand[0] = b.x0; cand[1] = (b.x0 + b.x1) / 2.0; cand[2] = b.x1;
+            } else {
+                cand[0] = b.y0; cand[1] = (b.y0 + b.y1) / 2.0; cand[2] = b.y1;
+            }
+            for (int k = 0; k < 3; k++) {
+                double d = dabs(cand[k] - v);
+                if (d < bestd) { bestd = d; best = cand[k]; got = 1; }
+            }
+        }
+    }
+    if (!got && e->grid > 0) {
+        double g = floor(v / e->grid + 0.5) * e->grid;
+        best = g;
+        got = 1;
+    }
+    if (snapped != NULL) *snapped = got;
+    return best;
+}
+
+/* Move the selected shape with snapping applied to its bounding-box origin. */
+static void editor_move_selected(Editor *e, double dx, double dy) {
+    if (e->sel < 0 || e->sel >= e->doc->n) return;
+    Shape *s = &e->doc->shapes[e->sel];
+    Box b;
+    if (e->snap && shape_bbox(s, &b)) {
+        double tx = b.x0 + dx, ty = b.y0 + dy;
+        double sx = snap_axis(e, e->sel, tx, 0, NULL);
+        double sy = snap_axis(e, e->sel, ty, 1, NULL);
+        dx += sx - tx;
+        dy += sy - ty;
+    }
+    shape_translate(s, dx, dy);
+}
+
+/* ---- shape construction ------------------------------------------------ */
+static void style_fill_default(Shape *s) {
+    s->has_fill = 1;
+    s->fr = 0.40 * 255; s->fg = 0.50 * 255; s->fb = 0.95 * 255;
+}
+
+static int doc_add_rect(Doc *d, double x, double y, double w, double h) {
+    if (d->n >= CINK_MAX_SHAPES) return -1;
+    Shape *s = doc_add(d);
+    s->kind = SK_RECT;
+    s->x = x; s->y = y; s->w = w; s->h = h;
+    style_fill_default(s);
+    return d->n - 1;
+}
+
+static int doc_add_ellipse(Doc *d, double cx, double cy, double rx, double ry) {
+    if (d->n >= CINK_MAX_SHAPES) return -1;
+    Shape *s = doc_add(d);
+    if (dabs(rx - ry) < 1e-9) { s->kind = SK_CIRCLE; s->r = rx; }
+    else { s->kind = SK_ELLIPSE; s->erx = rx; s->ery = ry; }
+    s->cx = cx; s->cy = cy;
+    style_fill_default(s);
+    return d->n - 1;
+}
+
+static int doc_add_line(Doc *d, double x1, double y1, double x2, double y2) {
+    if (d->n >= CINK_MAX_SHAPES) return -1;
+    Shape *s = doc_add(d);
+    s->kind = SK_LINE;
+    s->x1 = x1; s->y1 = y1; s->x2 = x2; s->y2 = y2;
+    s->has_fill = 0;
+    s->has_stroke = 1;
+    s->sr = 40; s->sg = 40; s->sb = 40;
+    s->stroke_width = 2.0;
+    return d->n - 1;
+}
+
+static int doc_add_text(Doc *d, double x, double y, const char *text, double size) {
+    if (d->n >= CINK_MAX_SHAPES) return -1;
+    Shape *s = doc_add(d);
+    s->kind = SK_TEXT;
+    s->x = x; s->y = y;
+    s->font_size = size > 0 ? size : 16.0;
+    snprintf(s->text, sizeof s->text, "%s", text);
+    s->has_fill = 1;
+    s->fr = 20; s->fg = 20; s->fb = 25;
+    return d->n - 1;
+}
+
+static int doc_add_path(Doc *d) {
+    if (d->n >= CINK_MAX_SHAPES) return -1;
+    Shape *s = doc_add(d);
+    s->kind = SK_PATH;
+    s->has_fill = 0;
+    s->has_stroke = 1;
+    s->sr = 20; s->sg = 20; s->sb = 25;
+    s->stroke_width = 2.0;
+    return d->n - 1;
+}
+
+static void shape_add_line_node(Shape *s, double x, double y) {
+    int new_sub = s->n_nodes == 0 ? 1 : 0;
+    shape_add_node(s, x, y, new_sub);
+}
+
+/* Append a node with explicit handles (bezier pen drag). */
+static void shape_add_curve_node(Shape *s, double x, double y, double ix, double iy, double ox, double oy) {
+    int new_sub = s->n_nodes == 0 ? 1 : 0;
+    int i = shape_add_node(s, x, y, new_sub);
+    if (i >= 0) {
+        s->ix[i] = ix; s->iy[i] = iy;
+        s->ox[i] = ox; s->oy[i] = oy;
+    }
+}
+
+
+#endif

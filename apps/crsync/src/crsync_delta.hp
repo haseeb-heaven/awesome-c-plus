@@ -1,0 +1,250 @@
+/* rsync-style delta engine: weak rolling checksum (Adler-32 over bytes) plus
+ * SHA-256 block signatures and greedy block matching. */
+#ifndef CRSYNC_DELTA_HP
+#define CRSYNC_DELTA_HP
+
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include "crsync_mem.hp"
+#include "crsync_sha256.hp"
+
+#define CRSYNC_MAX_BLOCK_SIZE (1u << 20)
+#define CRSYNC_MIN_BLOCK_SIZE 512u
+
+typedef struct crsync_block_sig {
+    uint32_t weak;
+    uint32_t len;
+    uint8_t strong[CRSYNC_DIGEST_LEN];
+} crsync_block_sig;
+
+typedef struct crsync_signature {
+    uint32_t block_size;
+    uint32_t count;
+    crsync_block_sig *blocks;
+} crsync_signature;
+
+#define CRSYNC_TOKEN_LITERAL 0
+#define CRSYNC_TOKEN_COPY 1
+
+typedef struct crsync_token {
+    int kind;
+    uint32_t block;
+    uint32_t count;
+    uint64_t offset;
+    uint32_t len;
+} crsync_token;
+
+typedef struct crsync_token_vec {
+    crsync_token *items;
+    size_t count;
+    size_t cap;
+} crsync_token_vec;
+
+static uint32_t crsync_roll_sum(const uint8_t *p, uint32_t n) {
+    uint32_t a = 0;
+    uint32_t b = 0;
+    uint32_t i;
+    for (i = 0; i < n; i++) {
+        a = (a + p[i]) & 0xFFFFu;
+        b = (b + (n - i) * (uint32_t)p[i]) & 0xFFFFu;
+    }
+    return (a & 0xFFFFu) | (b << 16);
+}
+
+static uint32_t crsync_roll_step(uint32_t weak, uint32_t n, uint8_t out, uint8_t in) {
+    uint32_t a = weak & 0xFFFFu;
+    uint32_t b = (weak >> 16) & 0xFFFFu;
+    a = (a + 0x10000u - (uint32_t)out + (uint32_t)in) & 0xFFFFu;
+    b = (b + 0x20000u - (n * (uint32_t)out) + a) & 0xFFFFu;
+    return (a & 0xFFFFu) | (b << 16);
+}
+
+static uint32_t crsync_choose_block_size(uint64_t len) {
+    if (len < (uint64_t)128 * 1024u)
+        return 4096u;
+    if (len < (uint64_t)8 * 1024u * 1024u)
+        return 16384u;
+    return 65536u;
+}
+
+static void crsync_sig_free(crsync_signature *sig) {
+    crsync_raw_free(sig->blocks);
+    sig->blocks = (crsync_block_sig *)0;
+    sig->count = 0;
+    sig->block_size = 0;
+}
+
+/* Build a signature for `buf` with blocks of `block_size` bytes (the final
+ * block holds the remainder).  Returns 0 on success, -1 on allocation failure. */
+static int crsync_sig_build(const uint8_t *buf, uint64_t len, uint32_t block_size,
+                            crsync_signature *sig) {
+    uint32_t count;
+    uint32_t i;
+    crsync_block_sig *blocks;
+    sig->block_size = block_size;
+    sig->count = 0;
+    sig->blocks = (crsync_block_sig *)0;
+    if (block_size == 0 || len == 0)
+        return 0;
+    if (block_size > CRSYNC_MAX_BLOCK_SIZE)
+        return -1;
+    count = (uint32_t)((len + block_size - 1u) / block_size);
+    blocks = (crsync_block_sig *)crsync_raw_alloc((size_t)count * sizeof(crsync_block_sig));
+    if (blocks == (crsync_block_sig *)0)
+        return -1;
+    for (i = 0; i < count; i++) {
+        uint64_t off = (uint64_t)i * block_size;
+        uint32_t blen = (uint32_t)((len - off) < block_size ? (len - off) : block_size);
+        blocks[i].weak = crsync_roll_sum(buf + off, blen);
+        blocks[i].len = blen;
+        crsync_sha256_once(buf + off, blen, blocks[i].strong);
+    }
+    sig->blocks = blocks;
+    sig->count = count;
+    return 0;
+}
+
+static void crsync_tokens_free(crsync_token_vec *v) {
+    crsync_raw_free(v->items);
+    v->items = (crsync_token *)0;
+    v->count = 0;
+    v->cap = 0;
+}
+
+static int crsync_tokens_push(crsync_token_vec *v, const crsync_token *t) {
+    if (v->count == v->cap) {
+        size_t next = v->cap == 0 ? 32u : v->cap * 2u;
+        crsync_token *grown = (crsync_token *)crsync_raw_realloc(v->items, next * sizeof(crsync_token));
+        if (grown == (crsync_token *)0)
+            return -1;
+        v->items = grown;
+        v->cap = next;
+    }
+    v->items[v->count++] = *t;
+    return 0;
+}
+
+static void crsync_emit_literal(crsync_token_vec *v, uint64_t off, uint64_t len) {
+    crsync_token t;
+    if (len == 0)
+        return;
+    t.kind = CRSYNC_TOKEN_LITERAL;
+    t.block = 0;
+    t.count = 0;
+    t.offset = off;
+    t.len = (uint32_t)len;
+    crsync_tokens_push(v, &t);
+}
+
+static void crsync_emit_copy(crsync_token_vec *v, uint32_t block) {
+    if (v->count > 0) {
+        crsync_token *last = &v->items[v->count - 1];
+        if (last->kind == CRSYNC_TOKEN_COPY && last->block + last->count == block) {
+            last->count += 1u;
+            return;
+        }
+    }
+    {
+        crsync_token t;
+        t.kind = CRSYNC_TOKEN_COPY;
+        t.block = block;
+        t.count = 1;
+        t.offset = 0;
+        t.len = 0;
+        crsync_tokens_push(v, &t);
+    }
+}
+
+/* Greedy block matching of `src` against the receiver's block signature.
+ * Produces a token plan that reconstructs `src` exactly from literals and
+ * block copies.  Returns 0 on success, -1 on allocation failure. */
+static int crsync_delta_plan(const uint8_t *src, uint64_t src_len,
+                             const crsync_signature *sig, crsync_token_vec *out) {
+    uint32_t bs = sig->block_size;
+    uint32_t count = sig->count;
+    int32_t *next;
+    int32_t *bucket_blocks;
+    uint32_t table_size = 16u;
+    uint32_t i;
+    uint64_t pos = 0;
+    uint64_t lit_start = 0;
+    uint32_t weak = 0;
+    int have_weak = 0;
+
+    out->items = (crsync_token *)0;
+    out->count = 0;
+    out->cap = 0;
+    if (src_len == 0)
+        return 0;
+    if (count == 0 || bs == 0 || src_len < (uint64_t)bs) {
+        crsync_emit_literal(out, 0, src_len);
+        return 0;
+    }
+    while (table_size < count * 2u)
+        table_size <<= 1;
+    next = (int32_t *)crsync_raw_alloc((size_t)count * sizeof(int32_t));
+    bucket_blocks = (int32_t *)crsync_raw_alloc((size_t)table_size * sizeof(int32_t));
+    if (next == (int32_t *)0 || bucket_blocks == (int32_t *)0) {
+        crsync_raw_free(next);
+        crsync_raw_free(bucket_blocks);
+        return -1;
+    }
+    for (i = 0; i < table_size; i++)
+        bucket_blocks[i] = -1;
+    for (i = 0; i < count; i++) {
+        uint32_t h = (sig->blocks[i].weak * 2654435761u) & (table_size - 1u);
+        next[i] = bucket_blocks[h];
+        bucket_blocks[h] = (int32_t)i;
+    }
+
+    while (pos + (uint64_t)bs <= src_len) {
+        const uint8_t *win = src + pos;
+        uint8_t digest[CRSYNC_DIGEST_LEN];
+        int matched = 0;
+        if (!have_weak) {
+            weak = crsync_roll_sum(win, bs);
+            have_weak = 1;
+        }
+        {
+            uint32_t h = (weak * 2654435761u) & (table_size - 1u);
+            int32_t cand = bucket_blocks[h];
+            if (cand >= 0) {
+                int need_digest = 1;
+                while (cand >= 0) {
+                    if (sig->blocks[cand].len == bs && sig->blocks[cand].weak == weak) {
+                        if (need_digest) {
+                            crsync_sha256_once(win, bs, digest);
+                            need_digest = 0;
+                        }
+                        if (memcmp(digest, sig->blocks[cand].strong, CRSYNC_DIGEST_LEN) == 0) {
+                            crsync_emit_literal(out, lit_start, pos - lit_start);
+                            crsync_emit_copy(out, (uint32_t)cand);
+                            pos += bs;
+                            lit_start = pos;
+                            have_weak = 0;
+                            matched = 1;
+                            break;
+                        }
+                    }
+                    cand = next[cand];
+                }
+            }
+        }
+        if (matched)
+            continue;
+        if (pos + (uint64_t)bs < src_len) {
+            weak = crsync_roll_step(weak, bs, src[pos], src[pos + bs]);
+            pos += 1u;
+        } else {
+            break;
+        }
+    }
+    if (lit_start < src_len)
+        crsync_emit_literal(out, lit_start, src_len - lit_start);
+    crsync_raw_free(next);
+    crsync_raw_free(bucket_blocks);
+    return 0;
+}
+
+#endif

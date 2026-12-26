@@ -1,0 +1,244 @@
+/* cinkscape — selftest.hp: built-in checks run by `cinkscape --selftest`. */
+#ifndef CINK_SELFTEST_HP
+#define CINK_SELFTEST_HP
+
+#include "raster.hp"
+#include "edit.hp"
+
+typedef struct { int total; int passed; } CinkTest;
+
+static void cink_check(CinkTest *t, const char *name, int cond) {
+    t->total++;
+    if (cond) {
+        t->passed++;
+        printf("  [ok]   %s\n", name);
+    } else {
+        printf("  [FAIL] %s\n", name);
+    }
+}
+
+static int cink_selftest(void) {
+    CinkTest t;
+    t.total = 0;
+    t.passed = 0;
+    printf("cinkscape selftest\n");
+
+    /* 1. colour parsing */
+    {
+        double r = 0, g = 0, b = 0;
+        int ok = color_parse("#ff8000", &r, &g, &b) && r == 255 && g == 128 && b == 0;
+        ok = ok && color_parse("#abc", &r, &g, &b) && r == 170 && g == 187 && b == 204;
+        ok = ok && color_parse("teal", &r, &g, &b) && r == 0 && g == 128 && b == 128;
+        ok = ok && color_parse("rgb(1,2,3)", &r, &g, &b) && r == 1 && g == 2 && b == 3;
+        ok = ok && !color_parse("#12", &r, &g, &b);
+        cink_check(&t, "colour parsing (#rgb, #rrggbb, rgb(), named, rejection)", ok);
+    }
+
+    /* 2. matrix composition and invert */
+    {
+        Mat m = mat_mul(mat_translate(10, 0), mat_rotate_deg(90));
+        double x, y;
+        mat_apply(&m, 0, 0, &x, &y);
+        int ok = dabs(x - 10) < 1e-9 && dabs(y) < 1e-9;
+        mat_apply(&m, 1, 0, &x, &y);
+        ok = ok && dabs(x - 10) < 1e-9 && dabs(y - 1) < 1e-9;
+        Mat inv = mat_invert(m);
+        double u, v;
+        mat_apply(&inv, 10, 1, &u, &v);
+        ok = ok && dabs(u - 1) < 1e-9 && dabs(v) < 1e-9;
+        cink_check(&t, "affine matrix rotate/translate/invert", ok);
+    }
+
+    /* 3. arc conversion: endpoints and cubic midpoint radius */
+    {
+        double out[8][6];
+        int n = 0;
+        arc_to_cubics(10, 0, 10, 10, 0, 0, 1, -10, 0, out, &n);
+        int ok = n >= 1 && dabs(out[n - 1][4] + 10) < 1e-6 && dabs(out[n - 1][5]) < 1e-6;
+        double px = 0.125 * 10 + 0.375 * out[0][0] + 0.375 * out[0][2] + 0.125 * out[0][4];
+        double py = 0.125 * 0 + 0.375 * out[0][1] + 0.375 * out[0][3] + 0.125 * out[0][5];
+        ok = ok && dabs(sqrt(px * px + py * py) - 10.0) < 0.05;
+        cink_check(&t, "arc endpoint->cubic conversion (semicircle on radius 10)", ok);
+    }
+
+    /* 4. path data + serializer round trip */
+    {
+        const char *svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"200\" height=\"100\" viewBox=\"0 0 200 100\">"
+                          "<rect id=\"r1\" x=\"10\" y=\"10\" width=\"50\" height=\"30\" rx=\"5\" fill=\"#ff0000\"/>"
+                          "<circle id=\"c1\" cx=\"100\" cy=\"50\" r=\"20\" fill=\"#00ff00\" stroke=\"#000\"/>"
+                          "<ellipse id=\"e1\" cx=\"140\" cy=\"50\" rx=\"30\" ry=\"10\" fill=\"blue\"/>"
+                          "<line id=\"l1\" x1=\"0\" y1=\"0\" x2=\"200\" y2=\"100\" stroke=\"#123456\" stroke-width=\"3\"/>"
+                          "<path id=\"p1\" d=\"M 20 80 L 40 80 Q 60 60 80 80 C 90 90 100 90 110 80 Z\" fill=\"#abcdef\"/>"
+                          "<text id=\"t1\" x=\"20\" y=\"95\" font-size=\"14\" fill=\"#000\">Hi &amp; bye</text>"
+                          "</svg>";
+        CPLUS_NULLABLE Doc *d = doc_new();
+        char err[128];
+        int ok = d != NULL && svg_parse(svg, strlen(svg), d, err, sizeof err);
+        if (ok) ok = d->n == 6 && d->shapes[4].kind == SK_PATH && d->shapes[4].n_nodes == 4 && d->shapes[4].sub_closed[0] == 1;
+        if (ok) ok = strcmp(d->shapes[5].text, "Hi & bye") == 0;
+        CPLUS_NULLABLE char *out1 = ok ? svg_serialize(d, NULL) : NULL;
+        CPLUS_NULLABLE Doc *d2 = doc_new();
+        if (ok) ok = d2 != NULL && svg_parse(out1, strlen(out1), d2, err, sizeof err);
+        CPLUS_NULLABLE char *out2 = ok ? svg_serialize(d2, NULL) : NULL;
+        if (ok) ok = d2->n == d->n && strcmp(out1, out2) == 0;
+        if (ok) {
+            Box b0, b1;
+            shape_bbox(&d->shapes[0], &b0);
+            shape_bbox(&d2->shapes[0], &b1);
+            ok = dabs(b0.x0 - b1.x0) < 1e-3 && dabs(b0.x1 - b1.x1) < 1e-3;
+        }
+        free(out1);
+        free(out2);
+        free(d);
+        free(d2);
+        cink_check(&t, "SVG parse (rect/circle/ellipse/line/path/text) + serialise round trip", ok);
+    }
+
+    /* 5. transforms + styles on groups */
+    {
+        const char *svg = "<svg viewBox=\"0 0 100 100\">"
+                          "<g transform=\"translate(10 20)\" fill=\"#ff0000\">"
+                          "<rect x=\"0\" y=\"0\" width=\"20\" height=\"10\"/>"
+                          "<g transform=\"scale(2)\"><rect x=\"5\" y=\"5\" width=\"10\" height=\"10\" fill=\"#00ff00\"/></g>"
+                          "</g></svg>";
+        Doc *d = doc_new();
+        char err[128];
+        int ok = d != NULL && svg_parse(svg, strlen(svg), d, err, sizeof err) && d->n == 2;
+        Box b0, b1;
+        if (ok) ok = shape_bbox(&d->shapes[0], &b0) && dabs(b0.x0 - 10) < 1e-6 && dabs(b0.y0 - 20) < 1e-6 && dabs(b0.x1 - 30) < 1e-6;
+        if (ok) ok = shape_bbox(&d->shapes[1], &b1) && dabs(b1.x0 - 20) < 1e-6 && dabs(b1.y0 - 30) < 1e-6 && dabs(b1.x1 - 40) < 1e-6;
+        if (ok) ok = d->shapes[0].has_fill && dabs(d->shapes[0].fr - 255) < 1e-9 && dabs(d->shapes[1].fr - 0) < 1e-9 && dabs(d->shapes[1].fg - 255) < 1e-9;
+        free(d);
+        cink_check(&t, "group transform composition + inherited fill", ok);
+    }
+
+    /* 6. rasteriser pixel checks */
+    {
+        const char *svg = "<svg viewBox=\"0 0 100 100\">"
+                          "<rect x=\"20\" y=\"20\" width=\"60\" height=\"40\" fill=\"#ff0000\"/>"
+                          "<circle cx=\"50\" cy=\"50\" r=\"10\" fill=\"#0000ff\"/>"
+                          "</svg>";
+        Doc *d = doc_new();
+        char err[128];
+        int ok = d != NULL && svg_parse(svg, strlen(svg), d, err, sizeof err);
+        Mat view = mat_identity();
+        unsigned char bg[4] = {0, 0, 0, 0};
+        Image im;
+        if (ok) ok = render_doc(d, 100, 100, &view, 2, bg, &im);
+        if (ok) {
+            const unsigned char *p = im.px + (25 * 100 + 25) * 4;
+            ok = p[0] > 240 && p[1] < 10 && p[2] < 10 && p[3] == 255;
+            const unsigned char *q = im.px + (50 * 100 + 50) * 4;
+            ok = ok && q[2] > 240 && q[0] < 10 && q[1] < 10 && q[3] == 255;
+            const unsigned char *r = im.px + (5 * 100 + 5) * 4;
+            ok = ok && r[3] == 0;
+            const unsigned char *e = im.px + (20 * 100 + 19) * 4;
+            ok = ok && e[3] == 0; /* just outside the rect */
+            img_free(&im);
+        }
+        free(d);
+        cink_check(&t, "rasteriser fill order, colour and background alpha", ok);
+    }
+
+    /* 7. stroke width is honoured */
+    {
+        const char *svg = "<svg viewBox=\"0 0 100 100\"><line x1=\"10\" y1=\"50\" x2=\"90\" y2=\"50\" stroke=\"#000000\" stroke-width=\"10\"/></svg>";
+        Doc *d = doc_new();
+        char err[128];
+        int ok = d != NULL && svg_parse(svg, strlen(svg), d, err, sizeof err);
+        Mat view = mat_identity();
+        unsigned char bg[4] = {255, 255, 255, 255};
+        Image im;
+        if (ok) ok = render_doc(d, 100, 100, &view, 2, bg, &im);
+        if (ok) {
+            const unsigned char *p = im.px + (50 * 100 + 50) * 4;
+            const unsigned char *q = im.px + (57 * 100 + 50) * 4; /* 7px below: outside the 5px half-width */
+            ok = p[0] < 10 && q[0] > 240;
+            img_free(&im);
+        }
+        free(d);
+        cink_check(&t, "stroke width and round cap coverage", ok);
+    }
+
+    /* 8. text draws pixels */
+    {
+        Doc *d = doc_new();
+        int ok = d != NULL && doc_add_text(d, 10, 40, "Hi", 28) >= 0;
+        Mat view = mat_identity();
+        unsigned char bg[4] = {255, 255, 255, 255};
+        Image im;
+        if (ok) ok = render_doc(d, 100, 60, &view, 2, bg, &im);
+        if (ok) {
+            int dark = 0;
+            for (int i = 0; i < 100 * 60; i++) if (im.px[i * 4] < 100) dark++;
+            ok = dark > 30;
+            img_free(&im);
+        }
+        free(d);
+        cink_check(&t, "bitmap text rendering produces ink", ok);
+    }
+
+    /* 9. editor: add, move with snapping, undo, redo */
+    {
+        Doc *d = doc_new();
+        Editor e;
+        editor_init(&e, d);
+        int ok = d != NULL && apply_op(&e, "add-rect 1 1 20 10") && d->n == 1 && e.sel == 0;
+        if (ok) ok = apply_op(&e, "move 4 5"); /* snap grid=8: target (5,6) -> (8,8) shift (3,2) */
+        if (ok) ok = dabs(d->shapes[0].x - 8) < 1e-6 && dabs(d->shapes[0].y - 8) < 1e-6;
+        if (ok) ok = apply_op(&e, "undo") && dabs(d->shapes[0].x - 1) < 1e-6 && dabs(d->shapes[0].y - 1) < 1e-6;
+        if (ok) ok = apply_op(&e, "redo") && dabs(d->shapes[0].x - 8) < 1e-6;
+        editor_free(&e);
+        free(d);
+        cink_check(&t, "editor add/move/snap/undo/redo", ok);
+    }
+
+    /* 10. node editing: insert, split and delete */
+    {
+        Doc *d = doc_new();
+        Editor e;
+        editor_init(&e, d);
+        int ok = d != NULL && apply_op(&e, "add-path \"M 10 10 L 90 10\" stroke=#000000") && d->shapes[0].n_nodes == 2;
+        if (ok) ok = apply_op(&e, "node-add 1 50 10") && d->shapes[0].n_nodes == 3 && dabs(d->shapes[0].nx[1] - 50) < 1e-9;
+        if (ok) ok = apply_op(&e, "node-delete 1") && d->shapes[0].n_nodes == 2;
+        if (ok) ok = apply_op(&e, "add-path \"M 10 50 C 30 10 70 10 90 50\" fill=none stroke=#000000") && d->shapes[1].n_nodes == 2;
+        if (ok) ok = apply_op(&e, "node-split 0 0.5") && d->shapes[1].n_nodes == 3 && dabs(d->shapes[1].nx[1] - 50) < 1e-6 && dabs(d->shapes[1].ny[1] - 20) < 1e-6;
+        if (ok) ok = apply_op(&e, "node-move 1 0 5") && dabs(d->shapes[1].ny[1] - 25) < 1e-9;
+        if (ok) ok = dabs(d->shapes[1].oy[0] - 0) < 60;
+        editor_free(&e);
+        free(d);
+        cink_check(&t, "bezier node split (de Casteljau), move and delete", ok);
+    }
+
+    /* 11. hit testing and nearest point */
+    {
+        Doc *d = doc_new();
+        int ok = d != NULL && doc_add_rect(d, 10, 10, 40, 20) >= 0;
+        ok = ok && doc_hit_top(d, 20, 20, 0) == 0 && doc_hit_top(d, 100, 100, 0) == -1;
+        double nd = 0, nx = 0, ny = 0;
+        if (ok) ok = shape_nearest(&d->shapes[0], 50, 40, &nx, &ny, &nd, NULL) && dabs(nd - 10) < 1e-6;
+        free(d);
+        cink_check(&t, "hit testing and nearest outline point", ok);
+    }
+
+    /* 12. PNG signature + well-formed chunks */
+    {
+        unsigned char pixbuf[64];
+        for (int i = 0; i < 16; i++) {
+            pixbuf[i * 4] = 255; pixbuf[i * 4 + 1] = 0; pixbuf[i * 4 + 2] = 0; pixbuf[i * 4 + 3] = 255;
+        }
+        int ok = png_write("/tmp/cinkscape-selftest.png", pixbuf, 4, 4);
+        size_t len = 0;
+        CPLUS_NULLABLE char *data = ok ? read_whole_file("/tmp/cinkscape-selftest.png", &len) : NULL;
+        ok = data != NULL && len > 40 && (unsigned char)data[0] == 137 && data[1] == 'P' && data[2] == 'N' && data[3] == 'G';
+        ok = ok && memcmp(data + 12, "IHDR", 4) == 0 && memcmp(data + len - 8, "IEND", 4) == 0;
+        free(data);
+        remove("/tmp/cinkscape-selftest.png");
+        cink_check(&t, "PNG encode (signature, IHDR..IEND)", ok);
+    }
+
+    printf("SELFTEST %s %d/%d\n", t.passed == t.total ? "PASS" : "FAIL", t.passed, t.total);
+    return t.passed == t.total ? 0 : 1;
+}
+
+#endif

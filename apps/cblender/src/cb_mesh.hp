@@ -1,0 +1,1034 @@
+/* cb_mesh.hp — polygon mesh model, primitives, geometry edits, OBJ I/O.
+ *
+ * A mesh is a dynamic array of Vec3 positions plus an array of n-gon faces
+ * (up to CB_MAX_FACE_SIDES corners) stored with counter-clockwise winding so
+ * every face normal points outward. All edit operations return 1 on success
+ * and leave the mesh untouched on failure.
+ */
+#ifndef CB_MESH_HP
+#define CB_MESH_HP
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "cb_math.hp"
+
+#define CB_MAX_FACE_SIDES 16
+
+typedef struct Face {
+    int n;
+    int v[CB_MAX_FACE_SIDES];
+} Face;
+
+typedef struct Mesh {
+    int nv;
+    int cv;
+    Vec3 *pos;
+    int nf;
+    int cf;
+    Face *faces;
+    int smooth;
+} Mesh;
+
+static inline void mesh_init(Mesh *m) {
+    m->nv = 0;
+    m->cv = 0;
+    m->pos = NULL;
+    m->nf = 0;
+    m->cf = 0;
+    m->faces = NULL;
+    m->smooth = 0;
+}
+
+static inline void mesh_free(Mesh *m) {
+    if (m->pos != NULL) free(m->pos);
+    if (m->faces != NULL) free(m->faces);
+    mesh_init(m);
+}
+
+static inline int mesh_reserve_verts(Mesh *m, int need) {
+    if (need <= m->cv) return 1;
+    int cap = m->cv < 8 ? 8 : m->cv;
+    while (cap < need) cap *= 2;
+    Vec3 *np = (Vec3 *)realloc(m->pos, (size_t)cap * sizeof(Vec3));
+    if (np == NULL) return 0;
+    m->pos = np;
+    m->cv = cap;
+    return 1;
+}
+
+static inline int mesh_reserve_faces(Mesh *m, int need) {
+    if (need <= m->cf) return 1;
+    int cap = m->cf < 8 ? 8 : m->cf;
+    while (cap < need) cap *= 2;
+    Face *nf = (Face *)realloc(m->faces, (size_t)cap * sizeof(Face));
+    if (nf == NULL) return 0;
+    m->faces = nf;
+    m->cf = cap;
+    return 1;
+}
+
+static inline int mesh_add_vertex(Mesh *m, Vec3 p) {
+    if (!mesh_reserve_verts(m, m->nv + 1)) return -1;
+    int i = m->nv;
+    m->pos[i] = p;
+    m->nv = i + 1;
+    return i;
+}
+
+static inline int mesh_add_face(Mesh *m, const int *idx, int n) {
+    if (n < 3 || n > CB_MAX_FACE_SIDES) return -1;
+    for (int i = 0; i < n; i++) {
+        if (idx[i] < 0 || idx[i] >= m->nv) return -1;
+    }
+    if (!mesh_reserve_faces(m, m->nf + 1)) return -1;
+    int fi = m->nf;
+    Face *f = &m->faces[fi];
+    f->n = n;
+    for (int i = 0; i < n; i++) f->v[i] = idx[i];
+    m->nf = fi + 1;
+    return fi;
+}
+
+static inline int mesh_clone(Mesh *dst, const Mesh *src) {
+    mesh_init(dst);
+    dst->smooth = src->smooth;
+    if (src->nv > 0 && !mesh_reserve_verts(dst, src->nv)) return 0;
+    if (src->nv > 0) memcpy(dst->pos, src->pos, (size_t)src->nv * sizeof(Vec3));
+    dst->nv = src->nv;
+    if (src->nf > 0 && !mesh_reserve_faces(dst, src->nf)) {
+        mesh_free(dst);
+        return 0;
+    }
+    if (src->nf > 0) memcpy(dst->faces, src->faces, (size_t)src->nf * sizeof(Face));
+    dst->nf = src->nf;
+    return 1;
+}
+
+/* Newell's method: robust normal for any planar-ish polygon. */
+static inline int mesh_face_sides(const Mesh *m, int fi) {
+    if (fi < 0 || fi >= m->nf) return 0;
+    return m->faces[fi].n;
+}
+
+static inline int mesh_face_index(const Mesh *m, int fi, int k) {
+    if (fi < 0 || fi >= m->nf) return -1;
+    if (k < 0 || k >= m->faces[fi].n) return -1;
+    return m->faces[fi].v[k];
+}
+
+static inline Vec3 mesh_face_normal(const Mesh *m, int fi) {
+    Vec3 n = v3(0.0f, 0.0f, 0.0f);
+    if (fi < 0 || fi >= m->nf) return n;
+    Face f = m->faces[fi];
+    for (int i = 0; i < f.n; i++) {
+        Vec3 a = m->pos[f.v[i]];
+        Vec3 b = m->pos[f.v[(i + 1) % f.n]];
+        n.x += (a.y - b.y) * (a.z + b.z);
+        n.y += (a.z - b.z) * (a.x + b.x);
+        n.z += (a.x - b.x) * (a.y + b.y);
+    }
+    return v3_norm(n);
+}
+
+static inline Vec3 mesh_face_centroid(const Mesh *m, int fi) {
+    Vec3 c = v3(0.0f, 0.0f, 0.0f);
+    if (fi < 0 || fi >= m->nf) return c;
+    Face f = m->faces[fi];
+    for (int i = 0; i < f.n; i++) c = v3_add(c, m->pos[f.v[i]]);
+    return v3_scale(c, 1.0f / (float)f.n);
+}
+
+static inline void mesh_face_vertices(const Mesh *m, int fi, Vec3 *out) {
+    Face f = m->faces[fi];
+    for (int i = 0; i < f.n; i++) out[i] = m->pos[f.v[i]];
+}
+
+/* Area-weighted vertex normals; out must hold at least m->nv entries. */
+static inline void mesh_vertex_normals(const Mesh *m, Vec3 *out) {
+    for (int i = 0; i < m->nv; i++) out[i] = v3(0.0f, 0.0f, 0.0f);
+    for (int fi = 0; fi < m->nf; fi++) {
+        Face f = m->faces[fi];
+        Vec3 n = v3(0.0f, 0.0f, 0.0f);
+        for (int i = 0; i < f.n; i++) {
+            Vec3 a = m->pos[f.v[i]];
+            Vec3 b = m->pos[f.v[(i + 1) % f.n]];
+            n.x += (a.y - b.y) * (a.z + b.z);
+            n.y += (a.z - b.z) * (a.x + b.x);
+            n.z += (a.x - b.x) * (a.y + b.y);
+        }
+        for (int i = 0; i < f.n; i++) {
+            int vi = f.v[i];
+            out[vi] = v3_add(out[vi], n);
+        }
+    }
+    for (int i = 0; i < m->nv; i++) out[i] = v3_norm(out[i]);
+}
+
+static inline void mesh_bounds(const Mesh *m, Vec3 *mn, Vec3 *mx) {
+    if (m->nv <= 0) {
+        *mn = v3(0.0f, 0.0f, 0.0f);
+        *mx = v3(0.0f, 0.0f, 0.0f);
+        return;
+    }
+    Vec3 a = m->pos[0];
+    Vec3 b = m->pos[0];
+    for (int i = 1; i < m->nv; i++) {
+        a = v3_min(a, m->pos[i]);
+        b = v3_max(b, m->pos[i]);
+    }
+    *mn = a;
+    *mx = b;
+}
+
+static inline float mesh_area(const Mesh *m) {
+    float total = 0.0f;
+    for (int fi = 0; fi < m->nf; fi++) {
+        Face f = m->faces[fi];
+        Vec3 n = v3(0.0f, 0.0f, 0.0f);
+        for (int i = 0; i < f.n; i++) {
+            Vec3 a = m->pos[f.v[i]];
+            Vec3 b = m->pos[f.v[(i + 1) % f.n]];
+            n.x += (a.y - b.y) * (a.z + b.z);
+            n.y += (a.z - b.z) * (a.x + b.x);
+            n.z += (a.x - b.x) * (a.y + b.y);
+        }
+        total += 0.5f * v3_len(n);
+    }
+    return total;
+}
+
+/* Signed volume via the divergence theorem (fan triangulation per face). */
+static inline float mesh_volume(const Mesh *m) {
+    double vol = 0.0;
+    for (int fi = 0; fi < m->nf; fi++) {
+        Face f = m->faces[fi];
+        Vec3 p0 = m->pos[f.v[0]];
+        for (int i = 1; i + 1 < f.n; i++) {
+            Vec3 p1 = m->pos[f.v[i]];
+            Vec3 p2 = m->pos[f.v[i + 1]];
+            vol += (double)v3_dot(p0, v3_cross(p1, p2));
+        }
+    }
+    return (float)(vol / 6.0);
+}
+
+static inline int mesh_count_undirected_edges(const Mesh *m, int *boundary_edges,
+                                              int *nonmanifold_edges) {
+    int boundary = 0;
+    int nonmanifold = 0;
+    for (int fi = 0; fi < m->nf; fi++) {
+        Face f = m->faces[fi];
+        for (int i = 0; i < f.n; i++) {
+            int a = f.v[i];
+            int b = f.v[(i + 1) % f.n];
+            int count = 0;
+            for (int fj = 0; fj < m->nf; fj++) {
+                Face g = m->faces[fj];
+                for (int j = 0; j < g.n; j++) {
+                    int c = g.v[j];
+                    int d = g.v[(j + 1) % g.n];
+                    if ((c == a && d == b) || (c == b && d == a)) count++;
+                }
+            }
+            if (fi < m->nf) {
+                /* count each undirected edge once: only on the first face that uses it */
+                int first = 1;
+                for (int fj = 0; fj < fi && first; fj++) {
+                    Face g = m->faces[fj];
+                    for (int j = 0; j < g.n; j++) {
+                        int c = g.v[j];
+                        int d = g.v[(j + 1) % g.n];
+                        if ((c == a && d == b) || (c == b && d == a)) {
+                            first = 0;
+                            break;
+                        }
+                    }
+                }
+                if (first) {
+                    if (count == 1) boundary++;
+                    else if (count > 2) nonmanifold++;
+                }
+            }
+        }
+    }
+    if (boundary_edges != NULL) *boundary_edges = boundary;
+    if (nonmanifold_edges != NULL) *nonmanifold_edges = nonmanifold;
+    return boundary == 0 && nonmanifold == 0;
+}
+
+/* Closed + watertight: every undirected edge is shared by exactly two faces. */
+static inline int mesh_is_manifold(const Mesh *m) {
+    int b = 0;
+    int nm = 0;
+    mesh_count_undirected_edges(m, &b, &nm);
+    return b == 0 && nm == 0;
+}
+
+/* True when every directed edge has exactly one opposite directed edge. */
+static inline int mesh_is_oriented(const Mesh *m) {
+    for (int fi = 0; fi < m->nf; fi++) {
+        Face f = m->faces[fi];
+        for (int i = 0; i < f.n; i++) {
+            int a = f.v[i];
+            int b = f.v[(i + 1) % f.n];
+            int same = 0;
+            int opposite = 0;
+            for (int fj = 0; fj < m->nf; fj++) {
+                Face g = m->faces[fj];
+                for (int j = 0; j < g.n; j++) {
+                    int c = g.v[j];
+                    int d = g.v[(j + 1) % g.n];
+                    if (c == a && d == b) same++;
+                    if (c == b && d == a) opposite++;
+                }
+            }
+            if (same != 1 || opposite != 1) return 0;
+        }
+    }
+    return 1;
+}
+
+/* Remove vertices that no face references; returns how many were dropped. */
+static inline int mesh_compact(Mesh *m) {
+    size_t n = (size_t)(m->nv > 0 ? m->nv : 1);
+    int *used = (int *)calloc(n, sizeof(int));
+    if (used == NULL) return 0;
+    int *remap = (int *)calloc(n, sizeof(int));
+    if (remap == NULL) {
+        free(used);
+        return 0;
+    }
+    for (int fi = 0; fi < m->nf; fi++) {
+        Face f = m->faces[fi];
+        for (int i = 0; i < f.n; i++) used[f.v[i]] = 1;
+    }
+    int w = 0;
+    for (int i = 0; i < m->nv; i++) {
+        if (used[i]) {
+            m->pos[w] = m->pos[i];
+            remap[i] = w;
+            w++;
+        } else {
+            remap[i] = -1;
+        }
+    }
+    int removed = m->nv - w;
+    for (int fi = 0; fi < m->nf; fi++) {
+        for (int i = 0; i < m->faces[fi].n; i++) {
+            m->faces[fi].v[i] = remap[m->faces[fi].v[i]];
+        }
+    }
+    m->nv = w;
+    free(used);
+    free(remap);
+    return removed;
+}
+
+static inline void mesh_apply_matrix(Mesh *m, Mat4 a) {
+    for (int i = 0; i < m->nv; i++) m->pos[i] = m4_point(a, m->pos[i]);
+}
+
+/* Merge vertices closer than eps and drop faces that collapse as a result.
+ * Returns the number of vertices merged (also compacts the vertex array). */
+static inline int mesh_weld(Mesh *m, float eps) {
+    if (m->nv <= 1) return 0;
+    int *remap = (int *)malloc((size_t)m->nv * sizeof(int));
+    if (remap == NULL) return 0;
+    float e2 = eps * eps;
+    for (int i = 0; i < m->nv; i++) remap[i] = i;
+    int merged = 0;
+    for (int i = 1; i < m->nv; i++) {
+        for (int j = 0; j < i; j++) {
+            if (remap[j] != j) continue;
+            if (v3_len2(v3_sub(m->pos[i], m->pos[j])) <= e2) {
+                remap[i] = j;
+                merged++;
+                break;
+            }
+        }
+    }
+    if (merged > 0) {
+        int w = 0;
+        for (int fi = 0; fi < m->nf; fi++) {
+            Face f = m->faces[fi];
+            int nv[CB_MAX_FACE_SIDES];
+            int n = 0;
+            for (int i = 0; i < f.n; i++) {
+                int a = remap[f.v[i]];
+                if (n == 0 || nv[n - 1] != a) {
+                    if (n < CB_MAX_FACE_SIDES) nv[n++] = a;
+                }
+            }
+            if (n > 1 && nv[n - 1] == nv[0]) n--;
+            if (n >= 3) {
+                m->faces[w].n = n;
+                for (int i = 0; i < n; i++) m->faces[w].v[i] = nv[i];
+                w++;
+            }
+        }
+        m->nf = w;
+        mesh_compact(m);
+    }
+    free(remap);
+    return merged;
+}
+
+/* ---------------------------------------------------------------- primitives */
+
+static inline int mesh_cube(Mesh *m, float size) {
+    mesh_init(m);
+    float h = size * 0.5f;
+    mesh_add_vertex(m, v3(-h, -h, -h));
+    mesh_add_vertex(m, v3(h, -h, -h));
+    mesh_add_vertex(m, v3(h, h, -h));
+    mesh_add_vertex(m, v3(-h, h, -h));
+    mesh_add_vertex(m, v3(-h, -h, h));
+    mesh_add_vertex(m, v3(h, -h, h));
+    mesh_add_vertex(m, v3(h, h, h));
+    mesh_add_vertex(m, v3(-h, h, h));
+    int f0[4] = {4, 5, 6, 7};
+    int f1[4] = {1, 0, 3, 2};
+    int f2[4] = {1, 2, 6, 5};
+    int f3[4] = {0, 4, 7, 3};
+    int f4[4] = {3, 7, 6, 2};
+    int f5[4] = {0, 1, 5, 4};
+    mesh_add_face(m, f0, 4);
+    mesh_add_face(m, f1, 4);
+    mesh_add_face(m, f2, 4);
+    mesh_add_face(m, f3, 4);
+    mesh_add_face(m, f4, 4);
+    mesh_add_face(m, f5, 4);
+    return m->nv == 8 && m->nf == 6;
+}
+
+static inline int mesh_plane(Mesh *m, float size, float depth, int segs) {
+    mesh_init(m);
+    if (segs < 1) segs = 1;
+    if (segs > 64) segs = 64;
+    float hx = size * 0.5f;
+    float hz = depth * 0.5f;
+    for (int j = 0; j <= segs; j++) {
+        for (int i = 0; i <= segs; i++) {
+            float x = -hx + 2.0f * hx * (float)i / (float)segs;
+            float z = -hz + 2.0f * hz * (float)j / (float)segs;
+            mesh_add_vertex(m, v3(x, 0.0f, z));
+        }
+    }
+    int row = segs + 1;
+    for (int j = 0; j < segs; j++) {
+        for (int i = 0; i < segs; i++) {
+            int a = j * row + i;
+            int b = j * row + i + 1;
+            int c = (j + 1) * row + i + 1;
+            int d = (j + 1) * row + i;
+            /* (x0,z0) -> (x0,z1) -> (x1,z1) -> (x1,z0) faces +Y */
+            int quad[4] = {a, d, c, b};
+            mesh_add_face(m, quad, 4);
+        }
+    }
+    return m->nf == segs * segs;
+}
+
+static inline int mesh_sphere(Mesh *m, float radius, int segments, int rings) {
+    mesh_init(m);
+    if (segments < 3) segments = 3;
+    if (rings < 2) rings = 2;
+    if (segments > 128) segments = 128;
+    if (rings > 64) rings = 64;
+    int top = mesh_add_vertex(m, v3(0.0f, radius, 0.0f));
+    for (int j = 1; j < rings; j++) {
+        float phi = 3.14159265358979323846f * (float)j / (float)rings;
+        float y = radius * cosf(phi);
+        float rr = radius * sinf(phi);
+        for (int i = 0; i < segments; i++) {
+            float theta = 6.28318530717958647692f * (float)i / (float)segments;
+            mesh_add_vertex(m, v3(rr * sinf(theta), y, rr * cosf(theta)));
+        }
+    }
+    int bottom = mesh_add_vertex(m, v3(0.0f, -radius, 0.0f));
+    int first_ring = 1;
+    for (int i = 0; i < segments; i++) {
+        int tri[3];
+        tri[0] = top;
+        tri[1] = first_ring + i;
+        tri[2] = first_ring + (i + 1) % segments;
+        mesh_add_face(m, tri, 3);
+    }
+    for (int j = 0; j < rings - 2; j++) {
+        int r0 = 1 + j * segments;
+        int r1 = 1 + (j + 1) * segments;
+        for (int i = 0; i < segments; i++) {
+            int i1 = (i + 1) % segments;
+            int q[4] = {r0 + i, r1 + i, r1 + i1, r0 + i1};
+            mesh_add_face(m, q, 4);
+        }
+    }
+    int last_ring = 1 + (rings - 2) * segments;
+    for (int i = 0; i < segments; i++) {
+        int tri[3];
+        tri[0] = bottom;
+        tri[1] = last_ring + (i + 1) % segments;
+        tri[2] = last_ring + i;
+        mesh_add_face(m, tri, 3);
+    }
+    m->smooth = 1;
+    return m->nv == 2 + (rings - 1) * segments;
+}
+
+static inline int mesh_cylinder(Mesh *m, float radius, float height, int segments) {
+    mesh_init(m);
+    if (segments < 3) segments = 3;
+    if (segments > 128) segments = 128;
+    float hy = height * 0.5f;
+    for (int i = 0; i < segments; i++) {
+        float theta = 6.28318530717958647692f * (float)i / (float)segments;
+        mesh_add_vertex(m, v3(radius * sinf(theta), hy, radius * cosf(theta)));
+    }
+    for (int i = 0; i < segments; i++) {
+        float theta = 6.28318530717958647692f * (float)i / (float)segments;
+        mesh_add_vertex(m, v3(radius * sinf(theta), -hy, radius * cosf(theta)));
+    }
+    for (int i = 0; i < segments; i++) {
+        int i1 = (i + 1) % segments;
+        int q[4] = {i, segments + i, segments + i1, i1};
+        mesh_add_face(m, q, 4);
+    }
+    int ctop = mesh_add_vertex(m, v3(0.0f, hy, 0.0f));
+    int cbot = mesh_add_vertex(m, v3(0.0f, -hy, 0.0f));
+    for (int i = 0; i < segments; i++) {
+        int i1 = (i + 1) % segments;
+        int tt[3] = {ctop, i, i1};
+        int tb[3] = {cbot, segments + i1, segments + i};
+        mesh_add_face(m, tt, 3);
+        mesh_add_face(m, tb, 3);
+    }
+    return m->nv == segments * 2 + 2;
+}
+
+static inline int mesh_cone(Mesh *m, float radius, float height, int segments) {
+    mesh_init(m);
+    if (segments < 3) segments = 3;
+    if (segments > 128) segments = 128;
+    float hy = height * 0.5f;
+    int apex = mesh_add_vertex(m, v3(0.0f, hy, 0.0f));
+    for (int i = 0; i < segments; i++) {
+        float theta = 6.28318530717958647692f * (float)i / (float)segments;
+        mesh_add_vertex(m, v3(radius * sinf(theta), -hy, radius * cosf(theta)));
+    }
+    for (int i = 0; i < segments; i++) {
+        int i1 = (i + 1) % segments;
+        int tri[3] = {apex, 1 + i, 1 + i1};
+        mesh_add_face(m, tri, 3);
+    }
+    int cbot = mesh_add_vertex(m, v3(0.0f, -hy, 0.0f));
+    for (int i = 0; i < segments; i++) {
+        int i1 = (i + 1) % segments;
+        int tb[3] = {cbot, 1 + i1, 1 + i};
+        mesh_add_face(m, tb, 3);
+    }
+    return m->nv == segments + 2;
+}
+
+static inline int mesh_torus(Mesh *m, float major_r, float minor_r, int seg_major, int seg_minor) {
+    mesh_init(m);
+    if (seg_major < 3) seg_major = 3;
+    if (seg_minor < 3) seg_minor = 3;
+    if (seg_major > 128) seg_major = 128;
+    if (seg_minor > 64) seg_minor = 64;
+    for (int i = 0; i < seg_major; i++) {
+        float u = 6.28318530717958647692f * (float)i / (float)seg_major;
+        for (int j = 0; j < seg_minor; j++) {
+            float v = 6.28318530717958647692f * (float)j / (float)seg_minor;
+            float ring = major_r + minor_r * cosf(v);
+            mesh_add_vertex(m, v3(ring * sinf(u), minor_r * sinf(v), ring * cosf(u)));
+        }
+    }
+    for (int i = 0; i < seg_major; i++) {
+        int i1 = (i + 1) % seg_major;
+        for (int j = 0; j < seg_minor; j++) {
+            int j1 = (j + 1) % seg_minor;
+            int q[4] = {i * seg_minor + j, i1 * seg_minor + j, i1 * seg_minor + j1, i * seg_minor + j1};
+            mesh_add_face(m, q, 4);
+        }
+    }
+    m->smooth = 1;
+    return m->nv == seg_major * seg_minor;
+}
+
+/* ------------------------------------------------------------ selection edits */
+
+static inline int cb_in_list(const int *list, int n, int value) {
+    for (int i = 0; i < n; i++) {
+        if (list[i] == value) return 1;
+    }
+    return 0;
+}
+
+static inline int mesh_selection_verts(const Mesh *m, const int *faces, int nf, int *out, int cap) {
+    int n = 0;
+    for (int k = 0; k < nf; k++) {
+        int fi = faces[k];
+        if (fi < 0 || fi >= m->nf) return -1;
+        Face f = m->faces[fi];
+        for (int i = 0; i < f.n; i++) {
+            int v = f.v[i];
+            if (!cb_in_list(out, n, v)) {
+                if (n >= cap) return -1;
+                out[n] = v;
+                n++;
+            }
+        }
+    }
+    return n;
+}
+
+static inline int mesh_move_verts(Mesh *m, const int *verts, int nv, Vec3 delta) {
+    for (int i = 0; i < nv; i++) {
+        if (verts[i] < 0 || verts[i] >= m->nv) return 0;
+    }
+    for (int i = 0; i < nv; i++) m->pos[verts[i]] = v3_add(m->pos[verts[i]], delta);
+    return 1;
+}
+
+static inline int mesh_scale_verts(Mesh *m, const int *verts, int nv, Vec3 pivot, Vec3 factor) {
+    for (int i = 0; i < nv; i++) {
+        if (verts[i] < 0 || verts[i] >= m->nv) return 0;
+    }
+    for (int i = 0; i < nv; i++) {
+        Vec3 p = v3_sub(m->pos[verts[i]], pivot);
+        m->pos[verts[i]] = v3_add(pivot, v3(p.x * factor.x, p.y * factor.y, p.z * factor.z));
+    }
+    return 1;
+}
+
+static inline int mesh_rotate_verts(Mesh *m, const int *verts, int nv, Vec3 pivot, Mat4 rot) {
+    for (int i = 0; i < nv; i++) {
+        if (verts[i] < 0 || verts[i] >= m->nv) return 0;
+    }
+    for (int i = 0; i < nv; i++) {
+        Vec3 p = v3_sub(m->pos[verts[i]], pivot);
+        m->pos[verts[i]] = v3_add(pivot, m4_dir(rot, p));
+    }
+    return 1;
+}
+
+/* Extrude a region of faces along each face normal by `dist`.
+ * Selected faces are rewritten to the duplicated vertices; every boundary
+ * edge of the region gets a side quad. out_faces (optional) receives the new
+ * side face indices in creation order. Returns 1 on success. */
+static inline int mesh_extrude_faces(Mesh *m, const int *faces, int nf, float dist,
+                                     int *out_faces, int *out_nf, int cap) {
+    if (nf <= 0 || m->nv <= 0) return 0;
+    for (int k = 0; k < nf; k++) {
+        if (faces[k] < 0 || faces[k] >= m->nf) return 0;
+    }
+    size_t nvert = (size_t)m->nv;
+    int *remap = (int *)malloc(nvert * sizeof(int));
+    if (remap == NULL) return 0;
+    Face *orig = (Face *)malloc((size_t)nf * sizeof(Face));
+    if (orig == NULL) {
+        free(remap);
+        return 0;
+    }
+    for (size_t i = 0; i < nvert; i++) remap[i] = -1;
+    int ok = 1;
+    /* duplicate every vertex used by the selection */
+    for (int k = 0; k < nf && ok; k++) {
+        int sides = mesh_face_sides(m, faces[k]);
+        Vec3 n = mesh_face_normal(m, faces[k]);
+        for (int i = 0; i < sides; i++) {
+            int v = mesh_face_index(m, faces[k], i);
+            if (remap[v] < 0) {
+                int ni = mesh_add_vertex(m, v3_add(m->pos[v], v3_scale(n, dist)));
+                if (ni < 0) {
+                    ok = 0;
+                    break;
+                }
+                remap[v] = ni;
+            }
+        }
+    }
+    if (ok) {
+        for (int k = 0; k < nf; k++) orig[k] = m->faces[faces[k]];
+        for (int k = 0; k < nf; k++) {
+            int sides = m->faces[faces[k]].n;
+            for (int i = 0; i < sides; i++) {
+                m->faces[faces[k]].v[i] = remap[m->faces[faces[k]].v[i]];
+            }
+        }
+    }
+    int added = 0;
+    for (int k = 0; k < nf && ok; k++) {
+        Face f = orig[k];
+        for (int i = 0; i < f.n; i++) {
+            int a = f.v[i];
+            int b = f.v[(i + 1) % f.n];
+            int shared = 0;
+            for (int k2 = 0; k2 < nf && !shared; k2++) {
+                if (k2 == k) continue;
+                Face g = orig[k2];
+                for (int j = 0; j < g.n; j++) {
+                    int c = g.v[j];
+                    int d = g.v[(j + 1) % g.n];
+                    if (c == a && d == b) {
+                        shared = 1;
+                        break;
+                    }
+                }
+            }
+            if (shared) continue;
+            int quad[4] = {a, b, remap[b], remap[a]};
+            int sfi = mesh_add_face(m, quad, 4);
+            if (sfi < 0) {
+                ok = 0;
+                break;
+            }
+            if (out_faces != NULL && added < cap) out_faces[added] = sfi;
+            added++;
+        }
+    }
+    free(remap);
+    free(orig);
+    if (!ok) return 0;
+    if (out_nf != NULL) *out_nf = added;
+    return 1;
+}
+
+/* Bevel a face: inset its ring by `thickness` toward the centroid and lift the
+ * inner face by `depth` along its normal, bridging the two rings with quads.
+ * The selected face becomes the inner face. */
+static inline int mesh_bevel_faces(Mesh *m, const int *faces, int nf, float thickness,
+                                   float depth, int *out_faces, int *out_nf, int cap) {
+    if (nf <= 0) return 0;
+    for (int k = 0; k < nf; k++) {
+        if (faces[k] < 0 || faces[k] >= m->nf) return 0;
+    }
+    int added = 0;
+    for (int k = 0; k < nf; k++) {
+        int fi = faces[k];
+        Face ring = m->faces[fi];
+        Vec3 c = mesh_face_centroid(m, fi);
+        Vec3 n = mesh_face_normal(m, fi);
+        int inner[CB_MAX_FACE_SIDES];
+        for (int i = 0; i < ring.n; i++) {
+            Vec3 p = m->pos[ring.v[i]];
+            Vec3 q = v3_add(v3_lerp(p, c, thickness), v3_scale(n, depth));
+            int ni = mesh_add_vertex(m, q);
+            if (ni < 0) return 0;
+            inner[i] = ni;
+        }
+        for (int i = 0; i < ring.n; i++) {
+            int i1 = (i + 1) % ring.n;
+            int rim[4] = {ring.v[i], ring.v[i1], inner[i1], inner[i]};
+            int rfi = mesh_add_face(m, rim, 4);
+            if (rfi < 0) return 0;
+            if (out_faces != NULL && added < cap) out_faces[added] = rfi;
+            added++;
+        }
+        for (int i = 0; i < ring.n; i++) m->faces[fi].v[i] = inner[i];
+    }
+    if (out_nf != NULL) *out_nf = added;
+    return 1;
+}
+
+static inline int mesh_face_has_vertex(const Face *f, int v) {
+    for (int i = 0; i < f->n; i++) {
+        if (f->v[i] == v) return 1;
+    }
+    return 0;
+}
+
+/* Vertex bevel (chamfer): cut corner `v` off at fraction `t` (0..1) along each
+ * incident edge and close the hole with a new face. Returns the new face
+ * index, or -1 on failure. The vertex is left unreferenced. */
+#define CB_MAX_CHAMFER_NEIGH 64
+
+static inline int mesh_chamfer_vertex(Mesh *m, int v, float t) {
+    if (v < 0 || v >= m->nv) return -1;
+    if (t <= 0.0f || t >= 1.0f) return -1;
+    int neigh[CB_MAX_CHAMFER_NEIGH];
+    int nidx[CB_MAX_CHAMFER_NEIGH];
+    int incident = 0;
+    Vec3 avg_n = v3(0.0f, 0.0f, 0.0f);
+    for (int fi = 0; fi < m->nf; fi++) {
+        Face f = m->faces[fi];
+        for (int i = 0; i < f.n; i++) {
+            if (f.v[i] == v) {
+                avg_n = v3_add(avg_n, mesh_face_normal(m, fi));
+                int prev = f.v[(i + f.n - 1) % f.n];
+                int next = f.v[(i + 1) % f.n];
+                if (!cb_in_list(neigh, incident, prev)) {
+                    if (incident >= CB_MAX_CHAMFER_NEIGH) return -1;
+                    neigh[incident] = prev;
+                    incident++;
+                }
+                if (!cb_in_list(neigh, incident, next)) {
+                    if (incident >= CB_MAX_CHAMFER_NEIGH) return -1;
+                    neigh[incident] = next;
+                    incident++;
+                }
+            }
+        }
+    }
+    if (incident < 3 || incident > CB_MAX_FACE_SIDES) return -1;
+    Vec3 nrm = v3_norm(avg_n);
+    if (v3_len2(nrm) < 0.5f) return -1;
+    Vec3 origin = m->pos[v];
+    for (int i = 0; i < incident; i++) {
+        Vec3 q = v3_lerp(origin, m->pos[neigh[i]], t);
+        int ni = mesh_add_vertex(m, q);
+        if (ni < 0) return -1;
+        nidx[i] = ni;
+    }
+    /* rewire incident faces: replace v by the pair of cut points on the two
+     * edges of the corner, keeping the vertex order of the original face */
+    int new_v[CB_MAX_FACE_SIDES + 2];
+    for (int fi = 0; fi < m->nf; fi++) {
+        Face f = m->faces[fi];
+        for (int i = 0; i < f.n; i++) {
+            if (f.v[i] != v) continue;
+            int prev = f.v[(i + f.n - 1) % f.n];
+            int next = f.v[(i + 1) % f.n];
+            int ip = -1;
+            int in = -1;
+            for (int k = 0; k < incident; k++) {
+                if (neigh[k] == prev) ip = nidx[k];
+                if (neigh[k] == next) in = nidx[k];
+            }
+            if (ip < 0 || in < 0 || f.n + 1 > CB_MAX_FACE_SIDES) return -1;
+            int w = 0;
+            for (int j = 0; j < i; j++) new_v[w++] = f.v[j];
+            new_v[w++] = ip;
+            new_v[w++] = in;
+            for (int j = i + 1; j < f.n; j++) new_v[w++] = f.v[j];
+            m->faces[fi].n = w;
+            for (int j = 0; j < w; j++) m->faces[fi].v[j] = new_v[j];
+            break;
+        }
+    }
+    /* order the cut points around the vertex and add the cap face */
+    Vec3 u = v3(0.0f, 0.0f, 0.0f);
+    if (fabsf(nrm.y) < 0.9f) u = v3_norm(v3_cross(v3(0.0f, 1.0f, 0.0f), nrm));
+    else u = v3_norm(v3_cross(v3(1.0f, 0.0f, 0.0f), nrm));
+    Vec3 w2 = v3_cross(nrm, u);
+    float ang[CB_MAX_CHAMFER_NEIGH];
+    int order[CB_MAX_CHAMFER_NEIGH];
+    int capn = incident;
+    for (int i = 0; i < incident; i++) {
+        Vec3 d = v3_sub(m->pos[nidx[i]], origin);
+        ang[i] = atan2f(v3_dot(d, w2), v3_dot(d, u));
+        order[i] = i;
+    }
+    for (int i = 0; i < incident; i++) {
+        for (int j = i + 1; j < incident; j++) {
+            if (ang[order[j]] < ang[order[i]]) {
+                int tmp = order[i];
+                order[i] = order[j];
+                order[j] = tmp;
+            }
+        }
+    }
+    int capv[CB_MAX_FACE_SIDES];
+    for (int i = 0; i < capn; i++) capv[i] = nidx[order[i]];
+    int new_face = mesh_add_face(m, capv, capn);
+    if (new_face >= 0) {
+        Vec3 cn = mesh_face_normal(m, new_face);
+        if (v3_dot(cn, nrm) < 0.0f) {
+            int cn2 = m->faces[new_face].n;
+            for (int i = 0; i < cn2 / 2; i++) {
+                int tmp = m->faces[new_face].v[i];
+                m->faces[new_face].v[i] = m->faces[new_face].v[cn2 - 1 - i];
+                m->faces[new_face].v[cn2 - 1 - i] = tmp;
+            }
+        }
+    }
+    return new_face;
+}
+
+static inline int mesh_delete_faces(Mesh *m, const int *faces, int nf, int compact) {
+    if (nf <= 0) return 0;
+    char *del = (char *)calloc((size_t)(m->nf > 0 ? m->nf : 1), 1);
+    if (del == NULL) return 0;
+    for (int k = 0; k < nf; k++) {
+        if (faces[k] < 0 || faces[k] >= m->nf) {
+            free(del);
+            return 0;
+        }
+        del[faces[k]] = 1;
+    }
+    int w = 0;
+    for (int fi = 0; fi < m->nf; fi++) {
+        if (!del[fi]) {
+            if (w != fi) m->faces[w] = m->faces[fi];
+            w++;
+        }
+    }
+    m->nf = w;
+    free(del);
+    if (compact) mesh_compact(m);
+    return 1;
+}
+
+/* ---------------------------------------------------------------- OBJ import */
+
+typedef struct ObjResult {
+    int verts;
+    int faces;
+    int triangles_triangulated;
+    int ignored_lines;
+    char name[48];
+    char error[128];
+} ObjResult;
+
+/* Parse Wavefront OBJ text: v / vn / vt / f (n-gons, 1-based and negative
+ * indices, v/vt/vn forms). Returns 1 on success, 0 with res->error set. */
+static inline int mesh_import_obj(Mesh *m, const char *text, ObjResult *res) {
+    mesh_init(m);
+    Vec3 *vn = NULL;
+    int nvn = 0;
+    int cvn = 0;
+    int ok = 0;
+    int line_no = 0;
+    const char *p = text;
+    do {
+        if (p == NULL) {
+            snprintf(res->error, sizeof(res->error), "empty OBJ input");
+            break;
+        }
+        /* strip a UTF-8 BOM */
+        if ((unsigned char)p[0] == 0xEF && (unsigned char)p[1] == 0xBB && (unsigned char)p[2] == 0xBF) p += 3;
+        while (*p != '\0') {
+            const char *eol = p;
+            while (*eol != '\0' && *eol != '\n' && *eol != '\r') eol++;
+            char line[1024];
+            size_t len = (size_t)(eol - p);
+            line_no++;
+            if (len >= sizeof(line)) {
+                snprintf(res->error, sizeof(res->error), "line %d is too long", line_no);
+                break;
+            }
+            memcpy(line, p, len);
+            line[len] = '\0';
+            p = eol;
+            while (*p == '\n' || *p == '\r') p++;
+            char *s = line;
+            while (*s == ' ' || *s == '\t') s++;
+            if (*s == '\0' || *s == '#') continue;
+            if (s[0] == 'v' && (s[1] == ' ' || s[1] == '\t')) {
+                float x = 0.0f;
+                float y = 0.0f;
+                float z = 0.0f;
+                if (sscanf(s + 1, "%f %f %f", &x, &y, &z) != 3) {
+                    snprintf(res->error, sizeof(res->error), "line %d: bad vertex", line_no);
+                    break;
+                }
+                if (mesh_add_vertex(m, v3(x, y, z)) < 0) {
+                    snprintf(res->error, sizeof(res->error), "out of memory");
+                    break;
+                }
+            } else if (s[0] == 'v' && s[1] == 'n' && (s[2] == ' ' || s[2] == '\t')) {
+                float x = 0.0f;
+                float y = 0.0f;
+                float z = 0.0f;
+                if (sscanf(s + 2, "%f %f %f", &x, &y, &z) == 3) {
+                    if (nvn >= cvn) {
+                        int nc = cvn < 8 ? 8 : cvn * 2;
+                        Vec3 *np = (Vec3 *)realloc(vn, (size_t)nc * sizeof(Vec3));
+                        if (np == NULL) {
+                            snprintf(res->error, sizeof(res->error), "out of memory");
+                            break;
+                        }
+                        np[nvn] = v3(x, y, z);
+                        vn = np;
+                        cvn = nc;
+                    } else {
+                        vn[nvn] = v3(x, y, z);
+                    }
+                    nvn++;
+                }
+            } else if (s[0] == 'o' && (s[1] == ' ' || s[1] == '\t')) {
+                char *nm = s + 1;
+                while (*nm == ' ' || *nm == '\t') nm++;
+                snprintf(res->name, sizeof(res->name), "%s", nm);
+            } else if (s[0] == 'f' && (s[1] == ' ' || s[1] == '\t')) {
+                int idx[CB_MAX_FACE_SIDES];
+                int n = 0;
+                char *tok = s + 1;
+                int bad = 0;
+                while (*tok != '\0') {
+                    while (*tok == ' ' || *tok == '\t') tok++;
+                    if (*tok == '\0') break;
+                    int vi = atoi(tok);
+                    if (vi > 0) vi = vi - 1;
+                    else if (vi < 0) vi = m->nv + vi;
+                    else {
+                        bad = 1;
+                        break;
+                    }
+                    if (vi < 0 || vi >= m->nv) {
+                        bad = 1;
+                        break;
+                    }
+                    /* skip to next whitespace, across v/vt/vn or v//vn */
+                    while (*tok != '\0' && *tok != ' ' && *tok != '\t') tok++;
+                    if (n < CB_MAX_FACE_SIDES) {
+                        idx[n] = vi;
+                    }
+                    n++;
+                }
+                if (bad || n < 3) {
+                    snprintf(res->error, sizeof(res->error), "line %d: bad face", line_no);
+                    break;
+                }
+                if (n <= CB_MAX_FACE_SIDES) {
+                    if (mesh_add_face(m, idx, n) < 0) {
+                        snprintf(res->error, sizeof(res->error), "line %d: face rejected", line_no);
+                        break;
+                    }
+                } else {
+                    /* fan-triangulate polygons larger than CB_MAX_FACE_SIDES */
+                    for (int i = 1; i + 1 < n; i++) {
+                        int tri[3] = {idx[0], idx[i], idx[i + 1]};
+                        if (mesh_add_face(m, tri, 3) < 0) {
+                            snprintf(res->error, sizeof(res->error), "line %d: face rejected", line_no);
+                            bad = 1;
+                            break;
+                        }
+                        res->triangles_triangulated++;
+                    }
+                    if (bad) break;
+                }
+            } else if (s[0] == 'v' && s[1] == 't') {
+                /* texture coordinates are accepted and ignored */
+            } else if (s[0] == 'g' || s[0] == 's' || s[0] == 'u' || s[0] == 'm' || s[0] == 'o') {
+                /* accepted, no geometry */
+            } else {
+                res->ignored_lines++;
+            }
+        }
+        if (*p == '\0' && res->error[0] == '\0' && m->nv > 0 && m->nf > 0) ok = 1;
+        if (res->error[0] == '\0' && (m->nv == 0 || m->nf == 0)) {
+            snprintf(res->error, sizeof(res->error), "no %s found", m->nv == 0 ? "vertices" : "faces");
+        }
+    } while (0);
+    if (vn != NULL) free(vn);
+    res->verts = m->nv;
+    res->faces = m->nf;
+    if (!ok) {
+        mesh_free(m);
+    }
+    return ok;
+}
+
+/* Export the whole scene as Wavefront OBJ in world space. Faces reference
+ * per-vertex normals (f v//vn ...). Returns 1 on success. */
+typedef struct Scene Scene;
+
+static inline int cb_write_obj_header(FILE *fp, const Scene *s) {
+    fprintf(fp, "# exported by cblender\n");
+    (void)s;
+    return 1;
+}
+
+#endif

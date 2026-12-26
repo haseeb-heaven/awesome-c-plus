@@ -1,0 +1,357 @@
+/* cb_scene.hp — scene graph: objects owning meshes, materials, lights, camera.
+ *
+ * The scene is a fixed-capacity value type (CB_MAX_OBJECTS objects, each with
+ * its mesh owned by value). Cloning a scene deep-copies every mesh, which is
+ * what the undo stack and the script runner rely on.
+ */
+#ifndef CB_SCENE_HP
+#define CB_SCENE_HP
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "cb_mesh.hp"
+
+#define CB_MAX_OBJECTS 32
+#define CB_MAX_MATERIALS 32
+#define CB_MAX_LIGHTS 16
+#define CB_NAME_LEN 48
+
+typedef struct Material {
+    char name[CB_NAME_LEN];
+    float r;
+    float g;
+    float b;
+    float spec;
+    float shin;
+    float emis;
+} Material;
+
+typedef struct Light {
+    int type; /* 0 = directional, 1 = point */
+    Vec3 pos; /* point position */
+    Vec3 dir; /* directional light travel direction */
+    float r;
+    float g;
+    float b;
+    float intensity;
+} Light;
+
+typedef struct Camera {
+    Vec3 pos;
+    Vec3 target;
+    Vec3 up;
+    float fov_deg;
+} Camera;
+
+typedef struct Obj {
+    char name[CB_NAME_LEN];
+    int has_mesh;
+    Mesh mesh;
+    Vec3 pos;
+    Vec3 rot;
+    Vec3 scale;
+    int mat;
+    int visible;
+} Obj;
+
+typedef struct Scene {
+    char name[64];
+    Camera cam;
+    Material mats[CB_MAX_MATERIALS];
+    int nmats;
+    Light lights[CB_MAX_LIGHTS];
+    int nlights;
+    Obj objs[CB_MAX_OBJECTS];
+    int nobjs;
+    float ambient;
+    uint32_t bg_top;
+    uint32_t bg_bottom;
+} Scene;
+
+static inline int scene_add_material(Scene *s, const char *name, float r, float g, float b,
+                                     float spec, float shin, float emis);
+
+static inline void scene_init(Scene *s) {
+    memset(s, 0, sizeof(*s));
+    snprintf(s->name, sizeof(s->name), "untitled");
+    s->cam.pos = v3(4.8f, 3.4f, 6.4f);
+    s->cam.target = v3(0.1f, 0.75f, 0.15f);
+    s->cam.up = v3(0.0f, 1.0f, 0.0f);
+    s->cam.fov_deg = 38.0f;
+    s->ambient = 0.09f;
+    s->bg_top = cb_pack_rgb(46, 56, 84);
+    s->bg_bottom = cb_pack_rgb(14, 16, 24);
+    scene_add_material(s, "default", 0.75f, 0.75f, 0.78f, 0.35f, 48.0f, 0.0f);
+}
+
+static inline void scene_destroy(Scene *s) {
+    for (int i = 0; i < s->nobjs; i++) {
+        if (s->objs[i].has_mesh) mesh_free(&s->objs[i].mesh);
+        s->objs[i].has_mesh = 0;
+    }
+    s->nobjs = 0;
+}
+
+static inline int scene_clone(Scene *dst, const Scene *src) {
+    *dst = *src;
+    for (int i = 0; i < src->nobjs; i++) {
+        dst->objs[i].has_mesh = 0;
+        mesh_init(&dst->objs[i].mesh);
+        if (src->objs[i].has_mesh) {
+            if (!mesh_clone(&dst->objs[i].mesh, &src->objs[i].mesh)) {
+                scene_destroy(dst);
+                return 0;
+            }
+            dst->objs[i].has_mesh = 1;
+        }
+    }
+    return 1;
+}
+
+static inline int scene_add_material(Scene *s, const char *name, float r, float g, float b,
+                                     float spec, float shin, float emis) {
+    if (s->nmats >= CB_MAX_MATERIALS) return -1;
+    int i = s->nmats;
+    Material *m = &s->mats[i];
+    snprintf(m->name, sizeof(m->name), "%s", name);
+    m->r = r;
+    m->g = g;
+    m->b = b;
+    m->spec = spec;
+    m->shin = shin;
+    m->emis = emis;
+    s->nmats = i + 1;
+    return i;
+}
+
+static inline int scene_find_material(const Scene *s, const char *name) {
+    for (int i = 0; i < s->nmats; i++) {
+        if (strcmp(s->mats[i].name, name) == 0) return i;
+    }
+    return -1;
+}
+
+static inline int scene_add_light_dir(Scene *s, Vec3 dir, float r, float g, float b, float intensity) {
+    if (s->nlights >= CB_MAX_LIGHTS) return -1;
+    int i = s->nlights;
+    Light *l = &s->lights[i];
+    l->type = 0;
+    l->pos = v3(0.0f, 0.0f, 0.0f);
+    l->dir = v3_norm(dir);
+    l->r = r;
+    l->g = g;
+    l->b = b;
+    l->intensity = intensity;
+    s->nlights = i + 1;
+    return i;
+}
+
+static inline int scene_add_light_point(Scene *s, Vec3 pos, float r, float g, float b, float intensity) {
+    if (s->nlights >= CB_MAX_LIGHTS) return -1;
+    int i = s->nlights;
+    Light *l = &s->lights[i];
+    l->type = 1;
+    l->pos = pos;
+    l->dir = v3(0.0f, -1.0f, 0.0f);
+    l->r = r;
+    l->g = g;
+    l->b = b;
+    l->intensity = intensity;
+    s->nlights = i + 1;
+    return i;
+}
+
+static inline int scene_find_object(const Scene *s, const char *name) {
+    for (int i = 0; i < s->nobjs; i++) {
+        if (strcmp(s->objs[i].name, name) == 0) return i;
+    }
+    return -1;
+}
+
+/* Adds an object that takes ownership of `m` (m is emptied). If `name` is
+ * already used, a numeric suffix keeps names unique. Returns index or -1. */
+static inline int scene_add_object(Scene *s, const char *name, Mesh *m) {
+    if (s->nobjs >= CB_MAX_OBJECTS) return -1;
+    int i = s->nobjs;
+    Obj *o = &s->objs[i];
+    snprintf(o->name, sizeof(o->name), "%s", (name == NULL || name[0] == '\0') ? "Object" : name);
+    if (scene_find_object(s, o->name) >= 0) {
+        int suffix = 1;
+        for (int tries = 0; tries < 999; tries++) {
+            snprintf(o->name, sizeof(o->name), "%s.%03d", (name == NULL || name[0] == '\0') ? "Object" : name, suffix);
+            if (scene_find_object(s, o->name) < 0) break;
+            suffix++;
+        }
+    }
+    o->has_mesh = 1;
+    o->mesh = *m;
+    mesh_init(m);
+    o->pos = v3(0.0f, 0.0f, 0.0f);
+    o->rot = v3(0.0f, 0.0f, 0.0f);
+    o->scale = v3(1.0f, 1.0f, 1.0f);
+    o->mat = 0;
+    o->visible = 1;
+    s->nobjs = i + 1;
+    return i;
+}
+
+static inline Mat4 scene_obj_matrix(const Scene *s, int i) {
+    return m4_trs(s->objs[i].pos, s->objs[i].rot, s->objs[i].scale);
+}
+
+static inline void scene_bounds(const Scene *s, Vec3 *mn_out, Vec3 *mx_out) {
+    int any = 0;
+    Vec3 mn = v3(0.0f, 0.0f, 0.0f);
+    Vec3 mx = v3(0.0f, 0.0f, 0.0f);
+    for (int i = 0; i < s->nobjs; i++) {
+        const Obj *o = &s->objs[i];
+        if (!o->has_mesh || !o->visible) continue;
+        Mat4 w = scene_obj_matrix(s, i);
+        for (int v = 0; v < o->mesh.nv; v++) {
+            Vec3 p = m4_point(w, o->mesh.pos[v]);
+            if (!any) {
+                mn = p;
+                mx = p;
+                any = 1;
+            } else {
+                mn = v3_min(mn, p);
+                mx = v3_max(mx, p);
+            }
+        }
+    }
+    *mn_out = mn;
+    *mx_out = mx;
+}
+
+/* Ray cast against every visible object in world space. On a hit returns 1
+ * with the nearest t and the object / face indices. */
+static inline int scene_pick(const Scene *s, Ray ray, float *t_out, int *obj_out, int *face_out) {
+    float best = 1e30f;
+    int bo = -1;
+    int bf = -1;
+    for (int i = 0; i < s->nobjs; i++) {
+        const Obj *o = &s->objs[i];
+        if (!o->has_mesh || !o->visible) continue;
+        Mat4 w = scene_obj_matrix(s, i);
+        for (int fi = 0; fi < o->mesh.nf; fi++) {
+            Face f = o->mesh.faces[fi];
+            Vec3 p0 = m4_point(w, o->mesh.pos[f.v[0]]);
+            for (int k = 1; k + 1 < f.n; k++) {
+                Vec3 p1 = m4_point(w, o->mesh.pos[f.v[k]]);
+                Vec3 p2 = m4_point(w, o->mesh.pos[f.v[k + 1]]);
+                float t = 0.0f;
+                float u = 0.0f;
+                float v = 0.0f;
+                if (ray_triangle(ray, p0, p1, p2, &t, &u, &v)) {
+                    if (t < best) {
+                        best = t;
+                        bo = i;
+                        bf = fi;
+                    }
+                }
+            }
+        }
+    }
+    if (bo < 0) return 0;
+    if (t_out != NULL) *t_out = best;
+    if (obj_out != NULL) *obj_out = bo;
+    if (face_out != NULL) *face_out = bf;
+    return 1;
+}
+
+/* Export objects as Wavefront OBJ in world space with per-vertex normals.
+ * obj_index < 0 exports every visible object. Returns the number of faces
+ * written, or -1 on a write error. */
+static inline int scene_export_obj(const Scene *s, FILE *fp, int obj_index) {
+    if (fp == NULL) return -1;
+    fprintf(fp, "# cblender OBJ export\n");
+    int vertex_base = 1;
+    int normal_base = 1;
+    int faces_written = 0;
+    for (int i = 0; i < s->nobjs; i++) {
+        const Obj *o = &s->objs[i];
+        if (!o->has_mesh) continue;
+        if (obj_index >= 0 && i != obj_index) continue;
+        if (!o->visible && obj_index < 0) continue;
+        Mat4 w = scene_obj_matrix(s, i);
+        fprintf(fp, "o %s\n", o->name);
+        Vec3 *vn = (Vec3 *)malloc((size_t)(o->mesh.nv > 0 ? o->mesh.nv : 1) * sizeof(Vec3));
+        if (vn == NULL) return -1;
+        mesh_vertex_normals(&o->mesh, vn);
+        for (int v = 0; v < o->mesh.nv; v++) {
+            Vec3 p = m4_point(w, o->mesh.pos[v]);
+            fprintf(fp, "v %.6g %.6g %.6g\n", (double)p.x, (double)p.y, (double)p.z);
+        }
+        for (int v = 0; v < o->mesh.nv; v++) {
+            Vec3 n = m4_normal(w, vn[v]);
+            fprintf(fp, "vn %.6g %.6g %.6g\n", (double)n.x, (double)n.y, (double)n.z);
+        }
+        for (int fi = 0; fi < o->mesh.nf; fi++) {
+            fputs("f", fp);
+            for (int k = 0; k < mesh_face_sides(&o->mesh, fi); k++) {
+                int vi = vertex_base + mesh_face_index(&o->mesh, fi, k);
+                int ni = normal_base + mesh_face_index(&o->mesh, fi, k);
+                fprintf(fp, " %d//%d", vi, ni);
+            }
+            fputs("\n", fp);
+            faces_written++;
+        }
+        free(vn);
+        vertex_base += o->mesh.nv;
+        normal_base += o->mesh.nv;
+    }
+    return faces_written;
+}
+
+/* The startup studio: a floor, a bevelled cube, a sphere and a cylinder lit
+ * by a key directional light plus two point fills. */
+static inline void scene_studio(Scene *s) {
+    scene_init(s);
+    snprintf(s->name, sizeof(s->name), "studio");
+    s->ambient = 0.09f;
+    s->bg_top = cb_pack_rgb(44, 54, 82);
+    s->bg_bottom = cb_pack_rgb(13, 15, 22);
+    int m_red = scene_add_material(s, "ember", 0.86f, 0.27f, 0.18f, 0.45f, 64.0f, 0.0f);
+    int m_teal = scene_add_material(s, "teal", 0.14f, 0.62f, 0.70f, 0.6f, 96.0f, 0.0f);
+    int m_sand = scene_add_material(s, "sand", 0.82f, 0.72f, 0.52f, 0.15f, 24.0f, 0.0f);
+    int m_floor = scene_add_material(s, "slate", 0.28f, 0.30f, 0.34f, 0.05f, 8.0f, 0.0f);
+    (void)m_teal;
+    (void)m_sand;
+
+    Mesh floor;
+    mesh_plane(&floor, 14.0f, 14.0f, 1);
+    int floor_i = scene_add_object(s, "Floor", &floor);
+    if (floor_i >= 0) s->objs[floor_i].mat = m_floor;
+
+    Mesh cube;
+    mesh_cube(&cube, 1.8f);
+    int cube_i = scene_add_object(s, "Cube", &cube);
+    if (cube_i >= 0) {
+        s->objs[cube_i].pos = v3(-1.55f, 0.9f, 0.2f);
+        s->objs[cube_i].rot = v3(0.0f, 28.0f, 0.0f);
+        s->objs[cube_i].mat = m_red;
+    }
+
+    Mesh sphere;
+    mesh_sphere(&sphere, 0.95f, 32, 16);
+    int sphere_i = scene_add_object(s, "Sphere", &sphere);
+    if (sphere_i >= 0) {
+        s->objs[sphere_i].pos = v3(0.25f, 0.95f, 1.35f);
+        s->objs[sphere_i].mat = m_teal;
+    }
+
+    Mesh cyl;
+    mesh_cylinder(&cyl, 0.65f, 1.5f, 24);
+    int cyl_i = scene_add_object(s, "Column", &cyl);
+    if (cyl_i >= 0) {
+        s->objs[cyl_i].pos = v3(1.85f, 0.75f, -0.55f);
+        s->objs[cyl_i].mat = m_sand;
+    }
+
+    scene_add_light_dir(s, v3(-0.45f, -1.0f, -0.35f), 1.0f, 0.95f, 0.88f, 0.72f);
+    scene_add_light_point(s, v3(4.0f, 3.0f, 4.5f), 0.45f, 0.6f, 1.0f, 1.35f);
+    scene_add_light_point(s, v3(-4.5f, 2.0f, -2.0f), 1.0f, 0.5f, 0.3f, 0.95f);
+}
+
+#endif
