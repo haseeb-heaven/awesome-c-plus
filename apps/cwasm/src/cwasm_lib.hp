@@ -1,0 +1,27 @@
+/* cwasm_lib.hp — umbrella header for embedding the cwasm WebAssembly library.
+ *
+ * The library is header-only: include this file and compile with
+ * `-I apps/cwasm/src`.  Typical flow:
+ *
+ *     WasmModule m;
+ *     WasmError err;
+ *     wasm_error_clear(&err);
+ *     if (wasm_decode_module(&m, bytes, len, &err) != 0) { ...malformed... }
+ *     if (wasm_validate_module(&m, &err) != 0) { ...invalid... }
+ *     wasm_cmd_inspect(&m, stdout);
+ *     wasm_module_free(&m);
+ *
+ * Free functions: wasm_module_free, wasm_instr_free, wasm_validator_free,
+ * wb_free.  All other functions are pure readers over the decoded module.
+ */
+#ifndef CWASM_LIB_HP
+#define CWASM_LIB_HP
+
+#include "wasm_format.hp"
+#include "wasm_module.hp"
+#include "wasm_decode.hp"
+#include "wasm_validate.hp"
+#include "wasm_encode.hp"
+#include "wasm_print.hp"
+
+#endif

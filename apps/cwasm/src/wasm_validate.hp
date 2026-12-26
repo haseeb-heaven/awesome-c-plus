@@ -1,0 +1,1239 @@
+/* WebAssembly validator for cwasm — structural checks plus the spec's stack
+ * typing algorithm (operand stack, control frames, block/branch types,
+ * function bodies, limits, and cross-section consistency).
+ */
+#ifndef CWASM_WASM_VALIDATE_HP
+#define CWASM_WASM_VALIDATE_HP
+
+#include <stdint.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "wasm_format.hp"
+#include "wasm_module.hp"
+#include "wasm_decode.hp"
+
+#define FRAME_FUNC 0xffu
+
+typedef struct {
+    uint8_t opcode;     /* 0x02 block, 0x03 loop, 0x04 if, 0x05 else, 0xff function */
+    uint8_t bt_kind;    /* 0 empty, 1 valtype, 2 typeidx */
+    uint8_t bt_val;
+    uint32_t typeidx;
+    uint32_t height;
+    int polymorphic;
+    uint32_t offset;
+} CtrlFrame;
+
+typedef struct {
+    const WasmModule *m;
+    WasmError *err;
+    const char *section;
+    uint8_t *vals;
+    uint32_t nvals;
+    uint32_t cap_vals;
+    CtrlFrame *ctrls;
+    uint32_t nctrls;
+    uint32_t cap_ctrls;
+    uint8_t *locals;
+    uint32_t nlocals;
+    const WasmFuncType *ftype;
+    uint32_t funcidx;
+    const uint8_t *declared;
+} WasmValidator;
+
+static void wasm_validator_init(WasmValidator *v, const WasmModule *m, WasmError *err) {
+    memset((void *)v, 0, sizeof(WasmValidator));
+    v->m = m;
+    v->err = err;
+    v->section = "module";
+    v->funcidx = 0xffffffffu;
+}
+
+static void wasm_validator_free(WasmValidator *v) {
+    free(v->vals);
+    free(v->ctrls);
+    free(v->locals);
+    v->vals = (uint8_t *)0;
+    v->ctrls = (CtrlFrame *)0;
+    v->locals = (uint8_t *)0;
+}
+
+static int wasm_val_fail(WasmValidator *v, uint32_t offset, const char *fmt, ...) {
+    va_list ap;
+    char msg[200];
+    if (v->err->has_error)
+        return -1;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+    if (v->funcidx != 0xffffffffu)
+        wasm_error_set(v->err, WASM_ERR_INVALID, v->section, offset, "function %u: %s", v->funcidx, msg);
+    else
+        wasm_error_set(v->err, WASM_ERR_INVALID, v->section, offset, "%s", msg);
+    v->err->func_index = v->funcidx;
+    return -1;
+}
+
+/* ------------------------------------------------------------------ */
+/* Block types                                                         */
+/* ------------------------------------------------------------------ */
+static const uint8_t *wasm_param_ptr(const WasmModule *m, uint8_t bt_kind, uint32_t typeidx, uint32_t *count) {
+    if (bt_kind == 2 && typeidx < m->ntypes) {
+        *count = m->types[typeidx].nparams;
+        return m->types[typeidx].params;
+    }
+    *count = 0;
+    return (const uint8_t *)0;
+}
+
+/* Results of a control frame (function frames use the function signature). */
+static const uint8_t *wasm_result_ptr(const WasmModule *m, const WasmValidator *v, const CtrlFrame *fr,
+                                      uint8_t *ibuf, uint32_t *count) {
+    if (fr->opcode == FRAME_FUNC) {
+        *count = v->ftype->nresults;
+        return v->ftype->results;
+    }
+    if (fr->bt_kind == 1) {
+        ibuf[0] = fr->bt_val;
+        *count = 1;
+        return ibuf;
+    }
+    if (fr->bt_kind == 2 && fr->typeidx < m->ntypes) {
+        *count = m->types[fr->typeidx].nresults;
+        return m->types[fr->typeidx].results;
+    }
+    *count = 0;
+    return (const uint8_t *)0;
+}
+
+/* Branch target types: loops take the block parameters, everything else results. */
+static const uint8_t *wasm_label_ptr(const WasmModule *m, const WasmValidator *v, const CtrlFrame *fr,
+                                     uint8_t *ibuf, uint32_t *count) {
+    if (fr->opcode == FRAME_FUNC) {
+        *count = v->ftype->nresults;
+        return v->ftype->results;
+    }
+    if (fr->opcode == 0x03) {
+        if (fr->bt_kind == 2 && fr->typeidx < m->ntypes) {
+            *count = m->types[fr->typeidx].nparams;
+            return m->types[fr->typeidx].params;
+        }
+        *count = 0;
+        return (const uint8_t *)0;
+    }
+    return wasm_result_ptr(m, v, fr, ibuf, count);
+}
+
+/* ------------------------------------------------------------------ */
+/* Operand stack                                                       */
+/* ------------------------------------------------------------------ */
+static int val_push(WasmValidator *v, uint8_t t) {
+    if (v->nvals == v->cap_vals) {
+        uint32_t nc = v->cap_vals != 0 ? v->cap_vals * 2 : 32;
+        uint8_t *p = (uint8_t *)realloc(v->vals, nc);
+        if (p == (uint8_t *)0)
+            return -1;
+        v->vals = p;
+        v->cap_vals = nc;
+    }
+    v->vals[v->nvals++] = t;
+    return 0;
+}
+
+/* Pop one operand, returning VT_UNKNOWN for polymorphic underflow.
+ * Returns -1 (and records an error) on stack underflow or empty stack. */
+static int val_pop(WasmValidator *v, uint32_t off, uint8_t *out) {
+    CtrlFrame *fr = &v->ctrls[v->nctrls - 1];
+    if (v->nvals == fr->height) {
+        if (fr->polymorphic) {
+            *out = VT_UNKNOWN;
+            return 0;
+        }
+        wasm_val_fail(v, off, "type mismatch: stack underflow (expected a value)");
+        return -1;
+    }
+    *out = v->vals[--v->nvals];
+    return 0;
+}
+
+static int val_pop_expect(WasmValidator *v, uint8_t expect, uint32_t off, const char *what) {
+    uint8_t actual;
+    if (val_pop(v, off, &actual) != 0)
+        return -1;
+    if (actual != expect && actual != VT_UNKNOWN && expect != VT_UNKNOWN) {
+        return wasm_val_fail(v, off, "type mismatch: %s expected %s, got %s", what,
+                             wasm_valtype_name(expect), wasm_valtype_name(actual));
+    }
+    return 0;
+}
+
+static int val_pop_list(WasmValidator *v, const uint8_t *ts, uint32_t n, uint32_t off, const char *what) {
+    uint32_t i;
+    for (i = n; i > 0; i--) {
+        if (val_pop_expect(v, ts[i - 1], off, what) != 0)
+            return -1;
+    }
+    return 0;
+}
+
+static int val_push_list(WasmValidator *v, const uint8_t *ts, uint32_t n) {
+    uint32_t i;
+    for (i = 0; i < n; i++) {
+        if (val_push(v, ts[i]) != 0)
+            return -1;
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Control stack                                                       */
+/* ------------------------------------------------------------------ */
+static int val_ctrls_push(WasmValidator *v, const CtrlFrame *fr) {
+    if (v->nctrls == v->cap_ctrls) {
+        uint32_t nc = v->cap_ctrls != 0 ? v->cap_ctrls * 2 : 16;
+        CtrlFrame *p = (CtrlFrame *)realloc(v->ctrls, (size_t)nc * sizeof(CtrlFrame));
+        if (p == (CtrlFrame *)0)
+            return -1;
+        v->ctrls = p;
+        v->cap_ctrls = nc;
+    }
+    v->ctrls[v->nctrls++] = *fr;
+    return 0;
+}
+
+static int val_unreachable(WasmValidator *v, uint32_t off) {
+    CtrlFrame *fr;
+    if (v->nctrls == 0)
+        return wasm_val_fail(v, off, "unexpected unreachable outside a block");
+    fr = &v->ctrls[v->nctrls - 1];
+    v->nvals = fr->height;
+    fr->polymorphic = 1;
+    return 0;
+}
+
+static int val_pop_ctrl(WasmValidator *v, CtrlFrame *out, uint32_t off) {
+    CtrlFrame fr;
+    uint8_t ibuf[1];
+    const uint8_t *rp;
+    uint32_t nr = 0;
+    if (v->nctrls == 0)
+        return wasm_val_fail(v, off, "unexpected end");
+    fr = v->ctrls[v->nctrls - 1];
+    rp = wasm_result_ptr(v->m, v, &fr, ibuf, &nr);
+    if (nr > 0 && val_pop_list(v, rp, nr, off, fr.opcode == FRAME_FUNC ? "end of function" : "end of block") != 0)
+        return -1;
+    if (v->nvals != fr.height) {
+        wasm_val_fail(v, off, "type mismatch: %u value(s) left on the stack at end of block",
+                      (unsigned)(v->nvals - fr.height));
+        return -1;
+    }
+    v->nctrls--;
+    if (out != (CtrlFrame *)0)
+        *out = fr;
+    return 0;
+}
+
+/* Push a control frame at the current stack height, then push its parameters. */
+static int val_push_frame(WasmValidator *v, uint8_t opcode, uint8_t bt_kind, uint8_t bt_val,
+                          uint32_t typeidx, uint32_t off) {
+    CtrlFrame fr;
+    const uint8_t *pp;
+    uint32_t np = 0;
+    if (bt_kind == 2 && typeidx >= v->m->ntypes)
+        return wasm_val_fail(v, off, "unknown type %u", typeidx);
+    memset((void *)&fr, 0, sizeof(fr));
+    fr.opcode = opcode;
+    fr.bt_kind = bt_kind;
+    fr.bt_val = bt_val;
+    fr.typeidx = typeidx;
+    fr.height = v->nvals;
+    fr.offset = off;
+    if (val_ctrls_push(v, &fr) != 0)
+        return wasm_val_fail(v, off, "out of memory");
+    if (opcode == FRAME_FUNC)
+        return 0;
+    pp = wasm_param_ptr(v->m, bt_kind, typeidx, &np);
+    if (np > 0 && val_push_list(v, pp, np) != 0)
+        return -1;
+    return 0;
+}
+
+static int val_push_block(WasmValidator *v, uint8_t opcode, const WasmInstr *in, uint32_t off) {
+    const uint8_t *pp;
+    uint32_t np = 0;
+    if (in->bt_kind == 2 && in->typeidx >= v->m->ntypes)
+        return wasm_val_fail(v, off, "unknown type %u in block type", in->typeidx);
+    pp = wasm_param_ptr(v->m, in->bt_kind, in->typeidx, &np);
+    if (np > 0 && val_pop_list(v, pp, np, off, "block") != 0)
+        return -1;
+    return val_push_frame(v, opcode, in->bt_kind, in->bt_val, in->typeidx, off);
+}
+
+static int val_apply_sig(WasmValidator *v, const WasmOpMeta *meta, uint32_t off) {
+    uint32_t i;
+    for (i = meta->np; i > 0; i--) {
+        if (val_pop_expect(v, meta->p[i - 1], off, meta->name) != 0)
+            return -1;
+    }
+    for (i = 0; i < meta->nr; i++) {
+        if (val_push(v, meta->r[i]) != 0)
+            return -1;
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Memory / SIMD helpers                                               */
+/* ------------------------------------------------------------------ */
+static int wasm_mem_natural_align(uint8_t prefix, uint32_t op) {
+    if (prefix == 0) {
+        switch (op) {
+            case 0x28: return 2; /* i32.load */
+            case 0x29: return 3; /* i64.load */
+            case 0x2a: return 2; /* f32.load */
+            case 0x2b: return 3; /* f64.load */
+            case 0x2c: case 0x2d: return 0;
+            case 0x2e: case 0x2f: return 1;
+            case 0x30: case 0x31: return 0;
+            case 0x32: case 0x33: return 1;
+            case 0x34: case 0x35: return 2;
+            case 0x36: case 0x38: case 0x3a: return 2;
+            case 0x37: case 0x39: return 3;
+            case 0x3b: return 1;
+            case 0x3c: return 0;
+            case 0x3d: return 1;
+            case 0x3e: return 2;
+            default: return -1;
+        }
+    }
+    if (prefix == 0xfd) {
+        switch (op) {
+            case 0: return 4;    /* v128.load */
+            case 1: case 2: case 3: case 4: case 5: case 6: return 3; /* load8x8..32x2 */
+            case 7: return 0;    /* v128.load8_splat */
+            case 8: return 1;
+            case 9: return 2;
+            case 10: return 3;
+            case 11: return 4;   /* v128.store */
+            case 84: case 88: return 0; /* lane ops */
+            case 85: case 89: return 1;
+            case 86: case 90: return 2;
+            case 87: case 91: return 3;
+            case 92: return 2;   /* v128.load32_zero */
+            case 93: return 3;   /* v128.load64_zero */
+            default: return -1;
+        }
+    }
+    return -1;
+}
+
+static uint8_t wasm_mem_access_type(uint8_t prefix, uint32_t op) {
+    if (prefix == 0xfd)
+        return VT_V128;
+    switch (op) {
+        case 0x28: case 0x2c: case 0x2d: case 0x2e: case 0x2f:
+        case 0x36: case 0x3a: case 0x3b:
+            return VT_I32;
+        case 0x29: case 0x30: case 0x31: case 0x32: case 0x33: case 0x34: case 0x35:
+        case 0x37: case 0x3c: case 0x3d: case 0x3e:
+            return VT_I64;
+        case 0x2a: case 0x38:
+            return VT_F32;
+        case 0x2b: case 0x39:
+            return VT_F64;
+        default:
+            return VT_UNKNOWN;
+    }
+}
+
+static int wasm_lane_limit(uint8_t prefix, uint32_t op) {
+    if (prefix != 0xfd)
+        return -1;
+    switch (op) {
+        case 21: case 22: case 23: case 84: case 88: return 16;
+        case 24: case 25: case 26: case 85: case 89: return 8;
+        case 27: case 28: case 31: case 32: case 86: case 90: return 4;
+        case 29: case 30: case 33: case 34: case 87: case 91: return 2;
+        default: return -1;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Const expressions                                                   */
+/* ------------------------------------------------------------------ */
+/* Evaluate a constant expression (core const ops, reference constants,
+ * immutable global.get and the extended-const i32/i64 add/sub/mul).
+ * global_limit is the number of globals visible to the expression: for a
+ * global initialiser that is the global's own index (earlier globals plus
+ * imports), for element/data offsets it is every global in the module. */
+static int wasm_const_expr_type(const WasmModule *m, uint32_t off, uint32_t len, const char *section,
+                                WasmError *err, uint8_t *out_type, uint32_t global_limit) {
+    WasmReader r;
+    WasmError local;
+    WasmInstr in;
+    uint8_t stack[128];
+    int sp = 0;
+    int ended = 0;
+    wasm_error_clear(&local);
+    wasm_reader_init(&r, m->bytes, m->len, err);
+    r.pos = off;
+    r.limit = off + len;
+    r.section = section;
+    while (r.pos < r.limit) {
+        uint32_t ioff = (uint32_t)r.pos;
+        if (wasm_decode_instr(&r, &in) != 0)
+            return -1;
+        if (in.prefix == 0 && in.op == 0x0b) {
+            wasm_instr_free(&in);
+            ended = 1;
+            break;
+        }
+        if (in.prefix == 0) {
+            switch (in.op) {
+                case 0x41: stack[sp++] = VT_I32; break;
+                case 0x42: stack[sp++] = VT_I64; break;
+                case 0x43: stack[sp++] = VT_F32; break;
+                case 0x44: stack[sp++] = VT_F64; break;
+                case 0xd0:
+                    if (!wasm_is_reftype_byte(in.valtype)) {
+                        wasm_instr_free(&in);
+                        wasm_error_set(err, WASM_ERR_INVALID, section, ioff, "malformed reference type in const expression");
+                        return -1;
+                    }
+                    stack[sp++] = in.valtype;
+                    break;
+                case 0xd2:
+                    if (in.funcidx >= m->nfuncs) {
+                        wasm_instr_free(&in);
+                        wasm_error_set(err, WASM_ERR_INVALID, section, ioff, "unknown function %u in constant expression", in.funcidx);
+                        return -1;
+                    }
+                    stack[sp++] = VT_FUNCREF;
+                    break;
+                case 0x23:
+                    if (in.globalidx >= m->nglobals || in.globalidx >= global_limit) {
+                        wasm_instr_free(&in);
+                        wasm_error_set(err, WASM_ERR_INVALID, section, ioff, "unknown global %u in constant expression", in.globalidx);
+                        return -1;
+                    }
+                    if (m->globals[in.globalidx].mut) {
+                        wasm_instr_free(&in);
+                        wasm_error_set(err, WASM_ERR_INVALID, section, ioff, "constant expression required: global.get %u refers to a mutable global", in.globalidx);
+                        return -1;
+                    }
+                    stack[sp++] = m->globals[in.globalidx].type;
+                    break;
+                case 0x6a: case 0x6b: case 0x6c: /* i32.add/sub/mul */
+                    if (sp < 2 || stack[sp - 1] != VT_I32 || stack[sp - 2] != VT_I32) {
+                        wasm_instr_free(&in);
+                        wasm_error_set(err, WASM_ERR_INVALID, section, ioff, "type mismatch: extended constant %s expects two i32 operands", in.meta->name);
+                        return -1;
+                    }
+                    sp--;
+                    break;
+                case 0x7c: case 0x7d: case 0x7e: /* i64.add/sub/mul */
+                    if (sp < 2 || stack[sp - 1] != VT_I64 || stack[sp - 2] != VT_I64) {
+                        wasm_instr_free(&in);
+                        wasm_error_set(err, WASM_ERR_INVALID, section, ioff, "type mismatch: extended constant %s expects two i64 operands", in.meta->name);
+                        return -1;
+                    }
+                    sp--;
+                    break;
+                default:
+                    wasm_error_set(err, WASM_ERR_INVALID, section, ioff, "constant expression required (found %s)",
+                                   in.meta != (const WasmOpMeta *)0 ? in.meta->name : "?op");
+                    wasm_instr_free(&in);
+                    return -1;
+            }
+        } else if (in.prefix == 0xfd && in.op == 12) {
+            stack[sp++] = VT_V128;
+        } else {
+            wasm_error_set(err, WASM_ERR_INVALID, section, ioff, "constant expression required (found %s)",
+                           in.meta != (const WasmOpMeta *)0 ? in.meta->name : "?op");
+            wasm_instr_free(&in);
+            return -1;
+        }
+        wasm_instr_free(&in);
+        if (sp >= 128) {
+            wasm_error_set(err, WASM_ERR_INVALID, section, ioff, "constant expression is too deep");
+            return -1;
+        }
+    }
+    if (!ended) {
+        wasm_error_set(err, WASM_ERR_INVALID, section, off, "unexpected end of constant expression");
+        return -1;
+    }
+    if (r.pos != r.limit) {
+        wasm_error_set(err, WASM_ERR_INVALID, section, (uint32_t)r.pos, "constant expression required: trailing bytes after end");
+        return -1;
+    }
+    if (sp != 1) {
+        wasm_error_set(err, WASM_ERR_INVALID, section, off, "type mismatch: constant expression leaves %d value(s), expected 1", sp);
+        return -1;
+    }
+    *out_type = stack[0];
+    (void)local;
+    return 0;
+}
+
+static int wasm_check_const_expr(const WasmModule *m, uint32_t off, uint32_t len, const char *section,
+                                 WasmError *err, uint8_t expect, uint32_t global_limit) {
+    uint8_t t = VT_UNKNOWN;
+    if (wasm_const_expr_type(m, off, len, section, err, &t, global_limit) != 0)
+        return -1;
+    if (t != expect) {
+        wasm_error_set(err, WASM_ERR_INVALID, section, off, "type mismatch: constant expression has type %s, expected %s",
+                       wasm_valtype_name(t), wasm_valtype_name(expect));
+        return -1;
+    }
+    return 0;
+}
+
+/* Returns the referenced function index if the expression starts with ref.func, else 0xffffffff. */
+static uint32_t wasm_const_expr_ref_func(const WasmModule *m, uint32_t off, uint32_t len) {
+    WasmReader r;
+    WasmError local;
+    WasmInstr in;
+    uint32_t result = 0xffffffffu;
+    wasm_error_clear(&local);
+    wasm_reader_init(&r, m->bytes, m->len, &local);
+    r.pos = off;
+    r.limit = off + len;
+    while (r.pos < r.limit) {
+        if (wasm_decode_instr(&r, &in) != 0)
+            break;
+        if (in.prefix == 0 && in.op == 0xd2) {
+            result = in.funcidx;
+            wasm_instr_free(&in);
+            break;
+        }
+        wasm_instr_free(&in);
+        if (in.prefix == 0 && in.op == 0x0b)
+            break;
+    }
+    return result;
+}
+
+/* ------------------------------------------------------------------ */
+/* Limits                                                              */
+/* ------------------------------------------------------------------ */
+static int wasm_check_limits(const WasmModule *m, uint32_t min, uint32_t max, uint8_t has_max,
+                             uint32_t max_bound, int is_memory, uint32_t off, const char *section,
+                             WasmError *err) {
+    if (is_memory) {
+        if (min > 65536u) {
+            wasm_error_set(err, WASM_ERR_INVALID, section, off, "memory size must be at most 65536 pages (4GiB)");
+            return -1;
+        }
+        if (has_max && max > 65536u) {
+            wasm_error_set(err, WASM_ERR_INVALID, section, off, "memory size must be at most 65536 pages (4GiB)");
+            return -1;
+        }
+    } else {
+        (void)max_bound;
+    }
+    if (has_max && min > max) {
+        wasm_error_set(err, WASM_ERR_INVALID, section, off, "size minimum must not be greater than maximum (%u > %u)", min, max);
+        return -1;
+    }
+    (void)m;
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Function body validation                                            */
+/* ------------------------------------------------------------------ */
+static int wasm_check_align(WasmValidator *v, const WasmInstr *in) {
+    int natural = wasm_mem_natural_align(in->prefix, in->op);
+    if (natural < 0)
+        return 0;
+    if (in->align > (uint32_t)natural) {
+        return wasm_val_fail(v, in->offset, "alignment must not be larger than natural (%u > %u)",
+                              in->align, (unsigned)natural);
+    }
+    return 0;
+}
+
+static int val_check_data_index(WasmValidator *v, uint32_t idx, uint32_t off) {
+    if (!v->m->s_datacount)
+        return wasm_val_fail(v, off, "data count section required");
+    if (idx >= v->m->ndatas)
+        return wasm_val_fail(v, off, "unknown data segment %u", idx);
+    return 0;
+}
+
+static int val_instruction(WasmValidator *v, const WasmInstr *in, int *finished) {
+    const WasmModule *m = v->m;
+    uint32_t off = in->offset;
+    const WasmOpMeta *meta = in->meta;
+    if (meta == (const WasmOpMeta *)0)
+        return wasm_val_fail(v, off, "illegal opcode");
+    switch (meta->special) {
+        case SPEC_UNREACHABLE:
+            return val_unreachable(v, off);
+        case SPEC_NOP:
+            return 0;
+        case SPEC_BLOCK:
+            return val_push_block(v, 0x02, in, off);
+        case SPEC_LOOP:
+            return val_push_block(v, 0x03, in, off);
+        case SPEC_IF:
+            if (val_pop_expect(v, VT_I32, off, "if") != 0)
+                return -1;
+            return val_push_block(v, 0x04, in, off);
+        case SPEC_ELSE: {
+            CtrlFrame fr;
+            if (val_pop_ctrl(v, &fr, off) != 0)
+                return -1;
+            if (fr.opcode != 0x04)
+                return wasm_val_fail(v, off, "else without matching if");
+            return val_push_frame(v, 0x05, fr.bt_kind, fr.bt_val, fr.typeidx, off);
+        }
+        case SPEC_END: {
+            CtrlFrame fr;
+            uint8_t ibuf[1];
+            const uint8_t *rp;
+            uint32_t nr = 0;
+            if (val_pop_ctrl(v, &fr, off) != 0)
+                return -1;
+            if (fr.opcode == 0x04) {
+                /* if without else: parameter and result types must match */
+                uint32_t np = 0;
+                const uint8_t *pp = wasm_param_ptr(m, fr.bt_kind, fr.typeidx, &np);
+                rp = wasm_result_ptr(m, v, &fr, ibuf, &nr);
+                if (np != nr || (nr > 0 && memcmp(pp, rp, nr) != 0))
+                    return wasm_val_fail(v, fr.offset, "type mismatch: if without else must have matching parameter and result types");
+            }
+            rp = wasm_result_ptr(m, v, &fr, ibuf, &nr);
+            if (nr > 0 && val_push_list(v, rp, nr) != 0)
+                return -1;
+            if (fr.opcode == FRAME_FUNC)
+                *finished = 1;
+            return 0;
+        }
+        case SPEC_BR: {
+            CtrlFrame *fr;
+            uint8_t ibuf[1];
+            const uint8_t *lp;
+            uint32_t ln = 0;
+            if (in->labelidx >= v->nctrls)
+                return wasm_val_fail(v, off, "unknown label %u", in->labelidx);
+            fr = &v->ctrls[v->nctrls - 1 - in->labelidx];
+            lp = wasm_label_ptr(m, v, fr, ibuf, &ln);
+            if (ln > 0 && val_pop_list(v, lp, ln, off, "br") != 0)
+                return -1;
+            return val_unreachable(v, off);
+        }
+        case SPEC_BR_IF: {
+            CtrlFrame *fr;
+            uint8_t ibuf[1];
+            const uint8_t *lp;
+            uint32_t ln = 0;
+            if (val_pop_expect(v, VT_I32, off, "br_if") != 0)
+                return -1;
+            if (in->labelidx >= v->nctrls)
+                return wasm_val_fail(v, off, "unknown label %u", in->labelidx);
+            fr = &v->ctrls[v->nctrls - 1 - in->labelidx];
+            lp = wasm_label_ptr(m, v, fr, ibuf, &ln);
+            if (ln > 0 && val_pop_list(v, lp, ln, off, "br_if") != 0)
+                return -1;
+            if (ln > 0 && val_push_list(v, lp, ln) != 0)
+                return -1;
+            return 0;
+        }
+        case SPEC_BR_TABLE: {
+            uint8_t dibuf[1];
+            const uint8_t *dp;
+            uint32_t dn = 0, i, k;
+            CtrlFrame *dfr;
+            if (val_pop_expect(v, VT_I32, off, "br_table") != 0)
+                return -1;
+            if (in->default_target >= v->nctrls)
+                return wasm_val_fail(v, off, "unknown label %u in br_table", in->default_target);
+            dfr = &v->ctrls[v->nctrls - 1 - in->default_target];
+            dp = wasm_label_ptr(m, v, dfr, dibuf, &dn);
+            for (i = 0; i < in->ntargets; i++) {
+                CtrlFrame *tfr;
+                uint8_t tibuf[1];
+                const uint8_t *tp;
+                uint32_t tn = 0;
+                if (in->targets[i] >= v->nctrls)
+                    return wasm_val_fail(v, off, "unknown label %u in br_table", in->targets[i]);
+                tfr = &v->ctrls[v->nctrls - 1 - in->targets[i]];
+                tp = wasm_label_ptr(m, v, tfr, tibuf, &tn);
+                if (tn != dn)
+                    return wasm_val_fail(v, off, "type mismatch: br_table target %u has arity %u, expected %u",
+                                          in->targets[i], tn, dn);
+                for (k = 0; k < dn; k++) {
+                    if (tp[k] != dp[k])
+                        return wasm_val_fail(v, off, "type mismatch: br_table target %u has type %s, expected %s",
+                                              in->targets[i], wasm_valtype_name(tp[k]), wasm_valtype_name(dp[k]));
+                }
+            }
+            if (dn > 0 && val_pop_list(v, dp, dn, off, "br_table") != 0)
+                return -1;
+            return val_unreachable(v, off);
+        }
+        case SPEC_RETURN: {
+            if (v->ftype->nresults > 0 &&
+                val_pop_list(v, v->ftype->results, v->ftype->nresults, off, "return") != 0)
+                return -1;
+            return val_unreachable(v, off);
+        }
+        case SPEC_CALL: {
+            const WasmFuncType *ft;
+            if (in->funcidx >= m->nfuncs)
+                return wasm_val_fail(v, off, "unknown function %u", in->funcidx);
+            ft = &m->types[m->func_types[in->funcidx]];
+            if (val_pop_list(v, ft->params, ft->nparams, off, "call") != 0)
+                return -1;
+            return val_push_list(v, ft->results, ft->nresults);
+        }
+        case SPEC_CALL_INDIRECT: {
+            const WasmFuncType *ft;
+            if (in->tableidx >= m->ntables)
+                return wasm_val_fail(v, off, "unknown table %u", in->tableidx);
+            if (m->tables[in->tableidx].reftype != VT_FUNCREF)
+                return wasm_val_fail(v, off, "type mismatch: call_indirect table %u is not of type funcref", in->tableidx);
+            if (in->typeidx >= m->ntypes)
+                return wasm_val_fail(v, off, "unknown type %u", in->typeidx);
+            if (val_pop_expect(v, VT_I32, off, "call_indirect") != 0)
+                return -1;
+            ft = &m->types[in->typeidx];
+            if (val_pop_list(v, ft->params, ft->nparams, off, "call_indirect") != 0)
+                return -1;
+            return val_push_list(v, ft->results, ft->nresults);
+        }
+        case SPEC_DROP: {
+            uint8_t t;
+            return val_pop(v, off, &t);
+        }
+        case SPEC_SELECT: {
+            uint8_t t1, t2, r;
+            if (val_pop_expect(v, VT_I32, off, "select") != 0)
+                return -1;
+            if (val_pop(v, off, &t1) != 0)
+                return -1;
+            if (val_pop(v, off, &t2) != 0)
+                return -1;
+            if (t1 != VT_UNKNOWN && !(wasm_is_num(t1) || wasm_is_vec(t1)))
+                return wasm_val_fail(v, off, "type mismatch: select operand must be numeric or vector, got %s", wasm_valtype_name(t1));
+            if (t2 != VT_UNKNOWN && !(wasm_is_num(t2) || wasm_is_vec(t2)))
+                return wasm_val_fail(v, off, "type mismatch: select operand must be numeric or vector, got %s", wasm_valtype_name(t2));
+            if (t1 == VT_UNKNOWN) r = t2;
+            else if (t2 == VT_UNKNOWN) r = t1;
+            else if (t1 != t2)
+                return wasm_val_fail(v, off, "type mismatch: select operands have different types %s and %s",
+                                      wasm_valtype_name(t1), wasm_valtype_name(t2));
+            else r = t1;
+            return val_push(v, r);
+        }
+        case SPEC_SELECT_T: {
+            if (val_pop_expect(v, VT_I32, off, "select") != 0)
+                return -1;
+            if (val_pop_expect(v, in->valtype, off, "select") != 0)
+                return -1;
+            if (val_pop_expect(v, in->valtype, off, "select") != 0)
+                return -1;
+            return val_push(v, in->valtype);
+        }
+        case SPEC_LOCAL_GET:
+            if (in->localidx >= v->nlocals)
+                return wasm_val_fail(v, off, "unknown local %u", in->localidx);
+            return val_push(v, v->locals[in->localidx]);
+        case SPEC_LOCAL_SET:
+            if (in->localidx >= v->nlocals)
+                return wasm_val_fail(v, off, "unknown local %u", in->localidx);
+            return val_pop_expect(v, v->locals[in->localidx], off, meta->name);
+        case SPEC_LOCAL_TEE:
+            if (in->localidx >= v->nlocals)
+                return wasm_val_fail(v, off, "unknown local %u", in->localidx);
+            if (val_pop_expect(v, v->locals[in->localidx], off, meta->name) != 0)
+                return -1;
+            return val_push(v, v->locals[in->localidx]);
+        case SPEC_GLOBAL_GET:
+            if (in->globalidx >= m->nglobals)
+                return wasm_val_fail(v, off, "unknown global %u", in->globalidx);
+            return val_push(v, m->globals[in->globalidx].type);
+        case SPEC_GLOBAL_SET:
+            if (in->globalidx >= m->nglobals)
+                return wasm_val_fail(v, off, "unknown global %u", in->globalidx);
+            if (!m->globals[in->globalidx].mut)
+                return wasm_val_fail(v, off, "global %u is immutable", in->globalidx);
+            return val_pop_expect(v, m->globals[in->globalidx].type, off, meta->name);
+        case SPEC_TABLE_GET:
+            if (in->tableidx >= m->ntables)
+                return wasm_val_fail(v, off, "unknown table %u", in->tableidx);
+            if (val_pop_expect(v, VT_I32, off, meta->name) != 0)
+                return -1;
+            return val_push(v, m->tables[in->tableidx].reftype);
+        case SPEC_TABLE_SET:
+            if (in->tableidx >= m->ntables)
+                return wasm_val_fail(v, off, "unknown table %u", in->tableidx);
+            if (val_pop_expect(v, m->tables[in->tableidx].reftype, off, meta->name) != 0)
+                return -1;
+            return val_pop_expect(v, VT_I32, off, meta->name);
+        case SPEC_MEM_LOAD: {
+            if (m->nmems == 0)
+                return wasm_val_fail(v, off, "unknown memory 0 (no memory declared)");
+            if (wasm_check_align(v, in) != 0)
+                return -1;
+            if (val_pop_expect(v, VT_I32, off, meta->name) != 0)
+                return -1;
+            return val_push(v, wasm_mem_access_type(in->prefix, in->op));
+        }
+        case SPEC_MEM_STORE: {
+            if (m->nmems == 0)
+                return wasm_val_fail(v, off, "unknown memory 0 (no memory declared)");
+            if (wasm_check_align(v, in) != 0)
+                return -1;
+            if (val_pop_expect(v, wasm_mem_access_type(in->prefix, in->op), off, meta->name) != 0)
+                return -1;
+            return val_pop_expect(v, VT_I32, off, meta->name);
+        }
+        case SPEC_MEM_LOAD_LANE: {
+            int lim;
+            if (m->nmems == 0)
+                return wasm_val_fail(v, off, "unknown memory 0 (no memory declared)");
+            if (wasm_check_align(v, in) != 0)
+                return -1;
+            lim = wasm_lane_limit(in->prefix, in->op);
+            if (lim < 0 || in->lane >= (uint8_t)lim)
+                return wasm_val_fail(v, off, "invalid lane index %u for %s", in->lane, meta->name);
+            if (val_pop_expect(v, VT_V128, off, meta->name) != 0)
+                return -1;
+            if (val_pop_expect(v, VT_I32, off, meta->name) != 0)
+                return -1;
+            return val_push(v, VT_V128);
+        }
+        case SPEC_MEM_STORE_LANE: {
+            int lim;
+            if (m->nmems == 0)
+                return wasm_val_fail(v, off, "unknown memory 0 (no memory declared)");
+            if (wasm_check_align(v, in) != 0)
+                return -1;
+            lim = wasm_lane_limit(in->prefix, in->op);
+            if (lim < 0 || in->lane >= (uint8_t)lim)
+                return wasm_val_fail(v, off, "invalid lane index %u for %s", in->lane, meta->name);
+            if (val_pop_expect(v, VT_V128, off, meta->name) != 0)
+                return -1;
+            return val_pop_expect(v, VT_I32, off, meta->name);
+        }
+        case SPEC_MEMORY_SIZE:
+            if (in->memidx != 0)
+                return wasm_val_fail(v, off, "unknown memory %u", in->memidx);
+            if (m->nmems == 0)
+                return wasm_val_fail(v, off, "unknown memory 0 (no memory declared)");
+            return val_push(v, VT_I32);
+        case SPEC_MEMORY_GROW:
+            if (in->memidx != 0)
+                return wasm_val_fail(v, off, "unknown memory %u", in->memidx);
+            if (m->nmems == 0)
+                return wasm_val_fail(v, off, "unknown memory 0 (no memory declared)");
+            if (val_pop_expect(v, VT_I32, off, meta->name) != 0)
+                return -1;
+            return val_push(v, VT_I32);
+        case SPEC_MEMORY_INIT:
+            if (in->memidx != 0)
+                return wasm_val_fail(v, off, "unknown memory %u", in->memidx);
+            if (m->nmems == 0)
+                return wasm_val_fail(v, off, "unknown memory 0 (no memory declared)");
+            if (val_check_data_index(v, in->dataidx, off) != 0)
+                return -1;
+            if (val_pop_expect(v, VT_I32, off, meta->name) != 0) return -1;
+            if (val_pop_expect(v, VT_I32, off, meta->name) != 0) return -1;
+            return val_pop_expect(v, VT_I32, off, meta->name);
+        case SPEC_MEMORY_COPY:
+            if (in->memidx != 0 || in->memidx2 != 0)
+                return wasm_val_fail(v, off, "unknown memory %u", in->memidx != 0 ? in->memidx : in->memidx2);
+            if (m->nmems == 0)
+                return wasm_val_fail(v, off, "unknown memory 0 (no memory declared)");
+            if (val_pop_expect(v, VT_I32, off, meta->name) != 0) return -1;
+            if (val_pop_expect(v, VT_I32, off, meta->name) != 0) return -1;
+            return val_pop_expect(v, VT_I32, off, meta->name);
+        case SPEC_MEMORY_FILL:
+            if (in->memidx != 0)
+                return wasm_val_fail(v, off, "unknown memory %u", in->memidx);
+            if (m->nmems == 0)
+                return wasm_val_fail(v, off, "unknown memory 0 (no memory declared)");
+            if (val_pop_expect(v, VT_I32, off, meta->name) != 0) return -1;
+            if (val_pop_expect(v, VT_I32, off, meta->name) != 0) return -1;
+            return val_pop_expect(v, VT_I32, off, meta->name);
+        case SPEC_DATA_DROP:
+            return val_check_data_index(v, in->dataidx, off);
+        case SPEC_TABLE_INIT: {
+            if (in->tableidx >= m->ntables)
+                return wasm_val_fail(v, off, "unknown table %u", in->tableidx);
+            if (in->elemidx >= m->nelems)
+                return wasm_val_fail(v, off, "unknown elem segment %u", in->elemidx);
+            if (m->tables[in->tableidx].reftype != m->elems[in->elemidx].elemtype)
+                return wasm_val_fail(v, off, "type mismatch: table.init element type %s does not match table %s",
+                                      wasm_valtype_name(m->elems[in->elemidx].elemtype),
+                                      wasm_valtype_name(m->tables[in->tableidx].reftype));
+            if (val_pop_expect(v, VT_I32, off, meta->name) != 0) return -1;
+            if (val_pop_expect(v, VT_I32, off, meta->name) != 0) return -1;
+            return val_pop_expect(v, VT_I32, off, meta->name);
+        }
+        case SPEC_ELEM_DROP:
+            if (in->elemidx >= m->nelems)
+                return wasm_val_fail(v, off, "unknown elem segment %u", in->elemidx);
+            return 0;
+        case SPEC_TABLE_COPY:
+            if (in->tableidx >= m->ntables)
+                return wasm_val_fail(v, off, "unknown table %u", in->tableidx);
+            if (in->tableidx2 >= m->ntables)
+                return wasm_val_fail(v, off, "unknown table %u", in->tableidx2);
+            if (m->tables[in->tableidx].reftype != m->tables[in->tableidx2].reftype)
+                return wasm_val_fail(v, off, "type mismatch: table.copy table types differ (%s vs %s)",
+                                      wasm_valtype_name(m->tables[in->tableidx].reftype),
+                                      wasm_valtype_name(m->tables[in->tableidx2].reftype));
+            if (val_pop_expect(v, VT_I32, off, meta->name) != 0) return -1;
+            if (val_pop_expect(v, VT_I32, off, meta->name) != 0) return -1;
+            return val_pop_expect(v, VT_I32, off, meta->name);
+        case SPEC_TABLE_GROW:
+            if (in->tableidx >= m->ntables)
+                return wasm_val_fail(v, off, "unknown table %u", in->tableidx);
+            if (val_pop_expect(v, VT_I32, off, meta->name) != 0) return -1;
+            if (val_pop_expect(v, m->tables[in->tableidx].reftype, off, meta->name) != 0) return -1;
+            return val_push(v, VT_I32);
+        case SPEC_TABLE_SIZE:
+            if (in->tableidx >= m->ntables)
+                return wasm_val_fail(v, off, "unknown table %u", in->tableidx);
+            return val_push(v, VT_I32);
+        case SPEC_TABLE_FILL:
+            if (in->tableidx >= m->ntables)
+                return wasm_val_fail(v, off, "unknown table %u", in->tableidx);
+            if (val_pop_expect(v, VT_I32, off, meta->name) != 0) return -1;
+            if (val_pop_expect(v, m->tables[in->tableidx].reftype, off, meta->name) != 0) return -1;
+            return val_pop_expect(v, VT_I32, off, meta->name);
+        case SPEC_REF_NULL:
+            if (!wasm_is_reftype_byte(in->valtype))
+                return wasm_val_fail(v, off, "malformed reference type in ref.null");
+            return val_push(v, in->valtype);
+        case SPEC_REF_IS_NULL: {
+            uint8_t t;
+            if (val_pop(v, off, &t) != 0)
+                return -1;
+            if (t != VT_UNKNOWN && !wasm_is_ref(t))
+                return wasm_val_fail(v, off, "type mismatch: ref.is_null expected a reference type, got %s", wasm_valtype_name(t));
+            return val_push(v, VT_I32);
+        }
+        case SPEC_REF_FUNC:
+            if (in->funcidx >= m->nfuncs)
+                return wasm_val_fail(v, off, "unknown function %u", in->funcidx);
+            if (v->declared == (const uint8_t *)0 || !v->declared[in->funcidx])
+                return wasm_val_fail(v, off, "undeclared function reference %u", in->funcidx);
+            return val_push(v, VT_FUNCREF);
+        case SPEC_ILLEGAL:
+            return wasm_val_fail(v, off, "illegal opcode");
+        case SPEC_NONE: {
+            int lim;
+            if (meta->imm == IMM_LANE) {
+                lim = wasm_lane_limit(in->prefix, in->op);
+                if (lim >= 0 && in->lane >= (uint8_t)lim)
+                    return wasm_val_fail(v, off, "invalid lane index %u for %s", in->lane, meta->name);
+            }
+            if (meta->imm == IMM_SHUFFLE) {
+                for (int k = 0; k < 16; k++) {
+                    if (in->lanes[k] >= 32)
+                        return wasm_val_fail(v, off, "invalid lane index %u in shuffle", in->lanes[k]);
+                }
+            }
+            return val_apply_sig(v, meta, off);
+        }
+        default:
+            return wasm_val_fail(v, off, "unsupported instruction %s", meta->name != (const char *)0 ? meta->name : "?");
+    }
+}
+
+static int wasm_validate_function(WasmValidator *v, uint32_t funcidx, const WasmCode *c, uint8_t *declared) {
+    WasmReader r;
+    WasmInstr in;
+    int finished = 0;
+    uint32_t t, i;
+    const WasmFuncType *ft;
+    if (funcidx >= v->m->nfuncs)
+        return -1;
+    t = v->m->func_types[funcidx];
+    if (t >= v->m->ntypes) {
+        return wasm_val_fail(v, c->body_off, "function %u has unknown type %u", funcidx, t);
+    }
+    ft = &v->m->types[t];
+    v->ftype = ft;
+    v->funcidx = funcidx;
+    v->declared = declared;
+    v->section = "code";
+    v->nvals = 0;
+    v->nctrls = 0;
+    v->nlocals = ft->nparams + c->total_locals;
+    {
+        uint8_t *nl = (uint8_t *)realloc(v->locals, v->nlocals > 0 ? v->nlocals : 1);
+        if (nl == (uint8_t *)0)
+            return wasm_val_fail(v, c->body_off, "out of memory");
+        v->locals = nl;
+    }
+    if (ft->nparams > 0)
+        memcpy(v->locals, ft->params, ft->nparams);
+    if (c->total_locals > 0)
+        memcpy(v->locals + ft->nparams, c->local_types, c->total_locals);
+
+    if (val_push_frame(v, FRAME_FUNC, 2, 0, t, c->code_off) != 0)
+        return -1;
+
+    wasm_reader_init(&r, v->m->bytes, v->m->len, v->err);
+    r.pos = c->code_off;
+    r.limit = c->code_off + c->code_len;
+    r.section = "code";
+    r.func_index = funcidx;
+
+    while (r.pos < r.limit) {
+        if (wasm_decode_instr(&r, &in) != 0)
+            return -1;
+        {
+            int rc = val_instruction(v, &in, &finished);
+            wasm_instr_free(&in);
+            if (rc != 0)
+                return -1;
+        }
+        if (finished)
+            break;
+    }
+    if (!finished)
+        return wasm_val_fail(v, (uint32_t)r.pos, "unexpected end of function (missing end opcode)");
+    if (r.pos != r.limit)
+        return wasm_val_fail(v, (uint32_t)r.pos, "unexpected content after function end");
+    if (v->nvals != ft->nresults)
+        return wasm_val_fail(v, c->code_off, "type mismatch: function leaves %u value(s), expected %u",
+                              (unsigned)v->nvals, (unsigned)ft->nresults);
+    for (i = 0; i < ft->nresults; i++) {
+        uint8_t got = v->vals[v->nvals - ft->nresults + i];
+        if (got != ft->results[i] && got != VT_UNKNOWN)
+            return wasm_val_fail(v, c->code_off, "type mismatch: result %u expected %s, got %s", i,
+                                  wasm_valtype_name(ft->results[i]), wasm_valtype_name(got));
+    }
+    (void)declared;
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Module validation                                                   */
+/* ------------------------------------------------------------------ */
+static int wasm_validate_module(const WasmModule *m, WasmError *err) {
+    uint32_t i, j;
+    uint8_t *declared = (uint8_t *)0;
+    WasmValidator v;
+    wasm_validator_init(&v, m, err);
+
+    /* imports */
+    for (i = 0; i < m->nimports; i++) {
+        const WasmImport *im = &m->imports[i];
+        wasm_error_clear(err);
+        if (im->kind == EXT_FUNC) {
+            if (im->typeidx >= m->ntypes) {
+                wasm_error_set(err, WASM_ERR_INVALID, "import", im->offset, "function import %u has unknown type %u", i, im->typeidx);
+                goto fail;
+            }
+        } else if (im->kind == EXT_TABLE) {
+            if (wasm_check_limits(m, im->min, im->max, im->has_max, 0xffffffffu, 0, im->offset, "import", err) != 0)
+                goto fail;
+        } else if (im->kind == EXT_MEMORY) {
+            if (wasm_check_limits(m, im->min, im->max, im->has_max, 0xffffffffu, 1, im->offset, "import", err) != 0)
+                goto fail;
+        }
+    }
+
+    /* defined functions' type indices */
+    for (i = 0; i < m->ndefined_funcs; i++) {
+        uint32_t fi = m->n_imported_funcs + i;
+        if (m->func_types[fi] >= m->ntypes) {
+            wasm_error_set(err, WASM_ERR_INVALID, "function", m->ncodes > 0 && i < m->ncodes ? m->codes[i].body_off : 0,
+                           "function %u has unknown type %u", fi, m->func_types[fi]);
+            goto fail;
+        }
+    }
+
+    /* tables */
+    for (i = 0; i < m->ntables; i++) {
+        if (wasm_check_limits(m, m->tables[i].min, m->tables[i].max, m->tables[i].has_max, 0xffffffffu, 0,
+                              m->tables[i].offset, "table", err) != 0)
+            goto fail;
+        if (!wasm_is_reftype_byte(m->tables[i].reftype)) {
+            wasm_error_set(err, WASM_ERR_INVALID, "table", m->tables[i].offset, "malformed table reference type");
+            goto fail;
+        }
+    }
+
+    /* memories */
+    for (i = 0; i < m->nmems; i++) {
+        if (wasm_check_limits(m, m->mems[i].min, m->mems[i].max, m->mems[i].has_max, 0xffffffffu, 1,
+                              m->mems[i].offset, "memory", err) != 0)
+            goto fail;
+    }
+    if (m->nmems > 1) {
+        wasm_error_set(err, WASM_ERR_INVALID, "memory", m->mems[1].offset, "multiple memories are not supported (found %u)", m->nmems);
+        goto fail;
+    }
+
+    /* globals */
+    for (i = 0; i < m->nglobals; i++) {
+        const WasmGlobal *g = &m->globals[i];
+        if (g->is_import)
+            continue;
+        if (wasm_check_const_expr(m, g->init_off, g->init_len, "global", err, g->type, i) != 0)
+            goto fail;
+    }
+
+    /* declared function set: exports, element segments and global initialisers */
+    declared = (uint8_t *)calloc(m->nfuncs > 0 ? m->nfuncs : 1, 1);
+    if (declared == (uint8_t *)0) {
+        wasm_error_set(err, WASM_ERR_INVALID, "module", 0, "out of memory");
+        goto fail;
+    }
+    for (i = 0; i < m->nexports; i++) {
+        if (m->exports[i].kind == EXT_FUNC && m->exports[i].index < m->nfuncs)
+            declared[m->exports[i].index] = 1;
+    }
+    for (i = 0; i < m->nelems; i++) {
+        const WasmElem *e = &m->elems[i];
+        for (j = 0; j < e->nfuncs; j++) {
+            if (e->funcidxs[j] < m->nfuncs)
+                declared[e->funcidxs[j]] = 1;
+        }
+        for (j = 0; j < e->nexprs; j++) {
+            uint32_t rfi = wasm_const_expr_ref_func(m, e->expr_off[j], e->expr_len[j]);
+            if (rfi < m->nfuncs)
+                declared[rfi] = 1;
+        }
+    }
+    for (i = 0; i < m->nglobals; i++) {
+        const WasmGlobal *g = &m->globals[i];
+        if (g->is_import)
+            continue;
+        {
+            uint32_t rfi = wasm_const_expr_ref_func(m, g->init_off, g->init_len);
+            if (rfi < m->nfuncs)
+                declared[rfi] = 1;
+        }
+    }
+
+    /* exports */
+    for (i = 0; i < m->nexports; i++) {
+        const WasmExport *e = &m->exports[i];
+        for (j = 0; j < i; j++) {
+            if (strcmp(m->exports[j].name, e->name) == 0) {
+                wasm_error_set(err, WASM_ERR_INVALID, "export", e->offset, "duplicate export name \"%s\"", e->name);
+                goto fail;
+            }
+        }
+        switch (e->kind) {
+            case EXT_FUNC:
+                if (e->index >= m->nfuncs) {
+                    wasm_error_set(err, WASM_ERR_INVALID, "export", e->offset, "unknown function %u in export \"%s\"", e->index, e->name);
+                    goto fail;
+                }
+                break;
+            case EXT_TABLE:
+                if (e->index >= m->ntables) {
+                    wasm_error_set(err, WASM_ERR_INVALID, "export", e->offset, "unknown table %u in export \"%s\"", e->index, e->name);
+                    goto fail;
+                }
+                break;
+            case EXT_MEMORY:
+                if (e->index >= m->nmems) {
+                    wasm_error_set(err, WASM_ERR_INVALID, "export", e->offset, "unknown memory %u in export \"%s\"", e->index, e->name);
+                    goto fail;
+                }
+                break;
+            case EXT_GLOBAL:
+                if (e->index >= m->nglobals) {
+                    wasm_error_set(err, WASM_ERR_INVALID, "export", e->offset, "unknown global %u in export \"%s\"", e->index, e->name);
+                    goto fail;
+                }
+                break;
+            default:
+                wasm_error_set(err, WASM_ERR_INVALID, "export", e->offset, "malformed export kind %u", e->kind);
+                goto fail;
+        }
+    }
+
+    /* start */
+    if (m->has_start) {
+        const WasmFuncType *ft;
+        if (m->start_func >= m->nfuncs) {
+            wasm_error_set(err, WASM_ERR_INVALID, "start", m->start_offset, "unknown start function %u", m->start_func);
+            goto fail;
+        }
+        ft = &m->types[m->func_types[m->start_func]];
+        if (ft->nparams != 0 || ft->nresults != 0) {
+            wasm_error_set(err, WASM_ERR_INVALID, "start", m->start_offset,
+                           "start function must have type [] -> [], got %u parameter(s) and %u result(s)",
+                           ft->nparams, ft->nresults);
+            goto fail;
+        }
+    }
+
+    /* element segments */
+    for (i = 0; i < m->nelems; i++) {
+        const WasmElem *e = &m->elems[i];
+        int active = (e->flags == 0 || e->flags == 2 || e->flags == 4 || e->flags == 6);
+        uint32_t tidx = (e->flags == 2 || e->flags == 6) ? e->tableidx : 0;
+        if (active) {
+            if (tidx >= m->ntables) {
+                wasm_error_set(err, WASM_ERR_INVALID, "element", e->offset, "unknown table %u in element segment %u", tidx, i);
+                goto fail;
+            }
+            if (m->tables[tidx].reftype != e->elemtype) {
+                wasm_error_set(err, WASM_ERR_INVALID, "element", e->offset,
+                               "type mismatch: element segment %u has type %s but table %u has type %s", i,
+                               wasm_valtype_name(e->elemtype), tidx, wasm_valtype_name(m->tables[tidx].reftype));
+                goto fail;
+            }
+            if (wasm_check_const_expr(m, e->offset_off, e->offset_len, "element", err, VT_I32, m->nglobals) != 0)
+                goto fail;
+        }
+        for (j = 0; j < e->nfuncs; j++) {
+            if (e->funcidxs[j] >= m->nfuncs) {
+                wasm_error_set(err, WASM_ERR_INVALID, "element", e->offset, "unknown function %u in element segment %u", e->funcidxs[j], i);
+                goto fail;
+            }
+        }
+        for (j = 0; j < e->nexprs; j++) {
+            if (wasm_check_const_expr(m, e->expr_off[j], e->expr_len[j], "element", err, e->elemtype, m->nglobals) != 0)
+                goto fail;
+        }
+    }
+
+    /* data segments */
+    for (i = 0; i < m->ndatas; i++) {
+        const WasmData *d = &m->datas[i];
+        if (d->flags == 0 || d->flags == 2) {
+            uint32_t midx = d->flags == 2 ? d->memidx : 0;
+            if (midx >= m->nmems) {
+                wasm_error_set(err, WASM_ERR_INVALID, "data", d->offset, "unknown memory %u in data segment %u", midx, i);
+                goto fail;
+            }
+            if (wasm_check_const_expr(m, d->offset_off, d->offset_len, "data", err, VT_I32, m->nglobals) != 0)
+                goto fail;
+        }
+    }
+
+    /* function bodies */
+    for (i = 0; i < m->ncodes; i++) {
+        uint32_t fi = m->n_imported_funcs + i;
+        if (wasm_validate_function(&v, fi, &m->codes[i], declared) != 0)
+            goto fail;
+    }
+
+    free(declared);
+    wasm_validator_free(&v);
+    return 0;
+
+fail:
+    free(declared);
+    wasm_validator_free(&v);
+    return -1;
+}
+
+#endif

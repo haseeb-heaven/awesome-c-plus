@@ -186,6 +186,27 @@ class BwOut {
     }
 };
 
+static const char *bw_scan_newline(const char *p, size_t n) {
+    size_t i = 0u;
+    while (i + 8u <= n) {
+        unsigned long long w;
+        unsigned long long x;
+        unsigned long long m;
+        __builtin_memcpy(&w, p + i, 8u);
+        x = w ^ 0x0A0A0A0A0A0A0A0AULL;
+        m = (x - 0x0101010101010101ULL) & ~x & 0x8080808080808080ULL;
+        if (m != 0ULL)
+            return p + i + (size_t)(__builtin_ctzll(m) >> 3);
+        i += 8u;
+    }
+    while (i < n) {
+        if (p[i] == '\n')
+            return p + i;
+        i++;
+    }
+    return (const char *)0;
+}
+
 class BwReader {
     FILE *fp;
     char *buf;
@@ -247,7 +268,7 @@ class BwReader {
             if (this->pos < this->len) {
                 const char *start = this->buf + this->pos;
                 size_t avail = this->len - this->pos;
-                const char *nl = (const char *)memchr(start, '\n', avail);
+                const char *nl = bw_scan_newline(start, avail);
                 if (nl != (const char *)0) {
                     size_t n = (size_t)(nl - start);
                     this->line = start;
@@ -725,20 +746,58 @@ class BwRecord {
         const char *p = this->rec;
         const char *end = this->rec + this->rec_len;
         const char *start = p;
+        unsigned long long cc = (unsigned long long)(unsigned char)c;
+        BwField *fl;
+        size_t nf;
+        size_t need;
         if (this->rec_len == 0u) {
             this->add_field(this->rec, 0u);
             return;
         }
+        need = this->nf + this->rec_len + 1u;
+        if (need > this->fcap) {
+            size_t ncap = this->fcap == 0u ? 16u : this->fcap;
+            while (ncap < need)
+                ncap *= 2u;
+            this->fields = (BwField *)bw_heap_resize((char *)this->fields,
+                                                     ncap * sizeof(BwField));
+            this->fcap = ncap;
+        }
+        fl = this->fields;
+        nf = this->nf;
+        while (p + 8 <= end) {
+            unsigned long long w = 0;
+            unsigned long long x;
+            unsigned long long m;
+            __builtin_memcpy(&w, p, 8u);
+            x = w ^ (cc * 0x0101010101010101ULL);
+            m = (x - 0x0101010101010101ULL) & ~x & 0x8080808080808080ULL;
+            while (m != 0ULL) {
+                const char *hit = p + (size_t)(__builtin_ctzll(m) >> 3);
+                fl[nf].p = start;
+                fl[nf].len = (size_t)(hit - start);
+                fl[nf].owned = (char *)0;
+                nf++;
+                start = hit + 1;
+                m &= m - 1ULL;
+            }
+            p += 8;
+        }
         while (p < end) {
             if (*p == c) {
-                this->add_field(start, (size_t)(p - start));
-                p++;
-                start = p;
-            } else {
-                p++;
+                fl[nf].p = start;
+                fl[nf].len = (size_t)(p - start);
+                fl[nf].owned = (char *)0;
+                nf++;
+                start = p + 1;
             }
+            p++;
         }
-        this->add_field(start, (size_t)(end - start));
+        fl[nf].p = start;
+        fl[nf].len = (size_t)(end - start);
+        fl[nf].owned = (char *)0;
+        nf++;
+        this->nf = nf;
     }
 
     void split_regex(BwRegex *r) {
@@ -800,6 +859,17 @@ class BwRecord {
         this->rec_len = len;
         this->rec_owned = 0;
         return this->split(pool, fs, fs_len);
+    }
+
+    int set_borrowed_char(const char *p, size_t len, char c) {
+        if (this->rec_owned)
+            free(this->rec);
+        this->rec = (char *)p;
+        this->rec_len = len;
+        this->rec_owned = 0;
+        this->clear_fields();
+        this->split_char(c);
+        return 0;
     }
 
     int set_owned(char *p, size_t len, BwRegexPool *pool, const char *fs,

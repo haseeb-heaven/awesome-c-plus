@@ -488,7 +488,13 @@ static void bw_exec(BwRun *rt, BwNode *n) {
 
 static int bw_pattern_true(BwRun *rt, BwNode *pat) {
     BwValue pv = bw_eval(rt, pat);
-    int matched = rt->err == (const char *)0 ? bw_truthy(rt, &pv) : 0;
+    int matched = 0;
+    if (rt->err == (const char *)0) {
+        if (pv.type == BW_NUM)
+            matched = pv.num != 0.0;
+        else
+            matched = bw_truthy(rt, &pv);
+    }
     bw_release(&pv);
     return matched;
 }
@@ -519,7 +525,15 @@ static void bw_run_rules(BwRun *rt, int kind) {
                 if (rt->err != (const char *)0)
                     break;
             } else if (rule->pattern != (BwNode *)0) {
-                matched = bw_pattern_true(rt, rule->pattern);
+                if (rule->pattern->kind == BN_BIN) {
+                    BwValue fast;
+                    if (bw_eval_field_num_cmp(rt, rule->pattern, &fast))
+                        matched = fast.num != 0.0;
+                    else
+                        matched = bw_pattern_true(rt, rule->pattern);
+                } else {
+                    matched = bw_pattern_true(rt, rule->pattern);
+                }
                 if (rt->err != (const char *)0)
                     break;
             }
@@ -555,20 +569,46 @@ static int bw_process_stream(BwRun *rt, FILE *fp, const char *filename) {
     BwReader reader = BwReader(fp);
     size_t nr_idx;
     size_t fnr_idx;
+    int use_nr = rt->prog->uses_nr;
+    int use_fnr = rt->prog->uses_fnr;
     bw_set_var_str(rt, "FILENAME", 8u, filename, strlen(filename), 0);
-    bw_set_var_num(rt, "FNR", 3u, 0.0);
-    nr_idx = bw_vars_slot(rt->vars, "NR", 2u);
-    fnr_idx = bw_vars_slot(rt->vars, "FNR", 3u);
+    if (use_fnr)
+        bw_set_var_num(rt, "FNR", 3u, 0.0);
+    nr_idx = use_nr ? bw_vars_slot(rt->vars, "NR", 2u) : 0u;
+    fnr_idx = use_fnr ? bw_vars_slot(rt->vars, "FNR", 3u) : 0u;
+    char fsbuf[64];
+    size_t fslen = 0;
+    const char *fs = "";
+    int fs_stable = !rt->prog->assigns_fs;
+    int fs_char_mode = 0;
+    char fs_char = ' ';
+    if (fs_stable) {
+        fs = bw_cur_fs(rt, fsbuf, &fslen);
+        if (fslen == 1u && fs[0] != ' ')
+            fs_char_mode = 1;
+        if (fs_char_mode)
+            fs_char = fs[0];
+    }
     while (reader.next()) {
-        char fsbuf[64];
-        size_t fslen = 0;
-        const char *fs = bw_cur_fs(rt, fsbuf, &fslen);
         BwRecord *rec = rt->rec;
         BwRegexPool *pool = rt->pool;
-        int brc = rec->set_borrowed(reader.data(), reader.length(), pool, fs, fslen);
+        int brc;
+        if (fs_char_mode) {
+            brc = rec->set_borrowed_char(reader.data(), reader.length(),
+                                         fs_char);
+        } else {
+            if (!fs_stable) {
+                fslen = 0;
+                fs = bw_cur_fs(rt, fsbuf, &fslen);
+            }
+            brc = rec->set_borrowed(reader.data(), reader.length(), pool, fs,
+                                    fslen);
+        }
         if (brc != 0) { bw_fail(rt, "invalid field separator regex"); return -1; }
-        bw_vars_bump(rt->vars, nr_idx);
-        bw_vars_bump(rt->vars, fnr_idx);
+        if (use_nr)
+            bw_vars_bump(rt->vars, nr_idx);
+        if (use_fnr)
+            bw_vars_bump(rt->vars, fnr_idx);
         bw_run_rules(rt, BR_MAIN);
         if (rt->err != (const char *)0)
             return -1;
