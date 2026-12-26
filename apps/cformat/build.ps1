@@ -21,7 +21,7 @@ Set-Location $ProjectDir
 
 $Cplus = $env:CPLUS
 if (-not $Cplus) {
-    $sdk = Join-Path $env:USERPROFILE ".capy\work\cplus-sdk\bin\c+.exe"
+    $sdk = Join-Path $env:USERPROFILE ".capy\work\cplus-sdk-0.4.0\bin\c+.exe"
     if (Test-Path $sdk) {
         $Cplus = $sdk
     } else {
@@ -30,7 +30,7 @@ if (-not $Cplus) {
     }
 }
 if (-not $Cplus) {
-    Write-Error "C+ compiler not found. Install c+ 0.3.3-alpha or set `$env:CPLUS."
+    Write-Error "C+ compiler not found. Install c+ 0.4.0-alpha or set `$env:CPLUS."
     exit 1
 }
 

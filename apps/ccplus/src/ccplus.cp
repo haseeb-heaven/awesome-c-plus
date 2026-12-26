@@ -356,7 +356,7 @@ static int color_enabled(Options *o) {
 
 static int process_file(const char *path, Options *o) {
     char *src;
-    int len;
+    int len = 0;
     int status = 0;
     TokVec toks;
     int unit = -1;

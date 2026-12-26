@@ -389,7 +389,7 @@ static const char *diag_kind_name(int kind) {
 /* Print one diagnostic with the offending source line and a caret underline. */
 static void diag_print_entry(FILE *out, CcDiagEntry *d, int with_color) {
     const char *src_line;
-    int src_len, i, pad;
+    int src_len = 0, i, pad;
     src_line = source_line(d->file, d->line, &src_len);
     if (with_color) {
         if (d->kind == CC_DIAG_ERROR)

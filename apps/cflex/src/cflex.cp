@@ -1476,6 +1476,10 @@ int main(int argc, char **argv) {
                 }
                 mode = argv[++i];
             }
+            if (mode == nullptr) {
+                fprintf(stderr, "cflex: --unmatched needs a mode\n");
+                return 1;
+            }
             if (strcmp(mode, "error") == 0)
                 unmatched = 0;
             else if (strcmp(mode, "echo") == 0)
@@ -1568,7 +1572,7 @@ int main(int argc, char **argv) {
         free(fl);
         out.drop();
     }
-    if (want_report) {
+    if (want_report && report_path != nullptr) {
         CfBuf out = CfBuf();
         cf_write_report(&out, &sp, &cc, &cc.table, do_minimize);
         if (cf_write_file(report_path, out.str(), out.size()) != 0) {

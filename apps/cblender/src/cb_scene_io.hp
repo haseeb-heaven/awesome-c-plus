@@ -8,6 +8,14 @@
 #include "cb_scene.hp"
 #include "cb_json.hp"
 
+static char *cbuf_take_data(CbBuf *b) {
+    char *p = b->data;
+    b->data = NULL;
+    b->len = 0;
+    b->cap = 0;
+    return p;
+}
+
 static inline void cbj_num(CbBuf *b, double v) {
     char t[48];
     snprintf(t, sizeof(t), "%.9g", v);
@@ -157,7 +165,7 @@ static inline char *scene_to_json(const Scene *s) {
         cbuf_add(&b, i + 1 < s->nobjs ? ",\n" : "\n");
     }
     cbuf_add(&b, "  ]\n}\n");
-    return b.data;
+    return cbuf_take_data(&b);
 }
 
 static inline void cb_io_err(char *err, size_t errsz, const char *msg) {

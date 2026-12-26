@@ -426,22 +426,22 @@ class Out {
 
 static int ct_utf8_encode(uint32_t cp, char *out) {
     if (cp < 0x80u) {
-        out[0] = (char)cp;
+        out[0] = (char)(unsigned char)cp;
         return 1;
     } else if (cp < 0x800u) {
-        out[0] = (char)(0xC0u | (cp >> 6));
-        out[1] = (char)(0x80u | (cp & 0x3Fu));
+        out[0] = (char)(unsigned char)(0xC0u | (cp >> 6));
+        out[1] = (char)(unsigned char)(0x80u | (cp & 0x3Fu));
         return 2;
     } else if (cp < 0x10000u) {
-        out[0] = (char)(0xE0u | (cp >> 12));
-        out[1] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
-        out[2] = (char)(0x80u | (cp & 0x3Fu));
+        out[0] = (char)(unsigned char)(0xE0u | (cp >> 12));
+        out[1] = (char)(unsigned char)(0x80u | ((cp >> 6) & 0x3Fu));
+        out[2] = (char)(unsigned char)(0x80u | (cp & 0x3Fu));
         return 3;
     }
-    out[0] = (char)(0xF0u | (cp >> 18));
-    out[1] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
-    out[2] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
-    out[3] = (char)(0x80u | (cp & 0x3Fu));
+    out[0] = (char)(unsigned char)(0xF0u | (cp >> 18));
+    out[1] = (char)(unsigned char)(0x80u | ((cp >> 12) & 0x3Fu));
+    out[2] = (char)(unsigned char)(0x80u | ((cp >> 6) & 0x3Fu));
+    out[3] = (char)(unsigned char)(0x80u | (cp & 0x3Fu));
     return 4;
 }
 
@@ -1266,10 +1266,9 @@ static void paragraph_render(Buffer *b, Rect area, const Paragraph *p) {
                     if (p->alignment == ALIGN_CENTER) tx += (area.w - seg_w) / 2;
                     else if (p->alignment == ALIGN_RIGHT) tx += area.w - seg_w;
                     if (tx < area.x) tx = area.x;
-                    char tmp[1024];
+                    char tmp[1024] = {0};
                     int n = fit < 1023 ? fit : 1023;
-                    memcpy(tmp, s + pos, (size_t)n);
-                    tmp[n] = 0;
+                    if (n > 0) memcpy(tmp, s + pos, (size_t)n);
                     buf_text(b, tx, yy, rect_right(area) - tx, tmp, p->style);
                 }
                 row++;
@@ -3500,9 +3499,8 @@ static void mods_write(int mods, Out *o) {
 static void event_format(const Event *ev, Out *o) {
     if (ev->kind == EVENT_KEY) {
         if (ev->key.code == KEY_CHAR) {
-            char tmp[8];
-            int n = ct_utf8_encode(ev->key.ch, tmp);
-            tmp[n] = 0;
+            char tmp[8] = {0};
+            ct_utf8_encode(ev->key.ch, tmp);
             o->printf("Key:Char(%s) mods=", tmp);
         } else {
             o->printf("Key:%s mods=", key_code_name(ev->key.code));

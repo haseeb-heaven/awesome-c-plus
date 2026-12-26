@@ -18,7 +18,7 @@ walkthrough in
 ## Build and run
 
 ```sh
-# from the repo root; needs the C+ compiler (CPLUS, ~/.capy/work/cplus-sdk/bin/c+ or c+ on PATH)
+# from the repo root; needs the C+ compiler (CPLUS, ~/.capy/work/cplus-sdk-0.4.0/bin/c+ or c+ on PATH)
 # and SDL3 development files (pkg-config sdl3)
 bash apps/cedit/build.sh                 # -> apps/cedit/bin/cedit + dist/cedit-<os>-<arch>
 bash apps/cedit/run.sh tests/cedit/fixtures/demo.md   # build-if-needed and launch

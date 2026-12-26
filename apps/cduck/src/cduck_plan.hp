@@ -260,11 +260,18 @@ static void expr_label_into(Sb *sb, Expr *e) {
     }
 }
 
+static char *sb_detach(Sb *sb) {
+    char *p = sb->p;
+    sb->p = nullptr;
+    return p;
+}
+
 static char *expr_label(Expr *e) {
     Sb sb;
     sb_init_q(&sb);
     expr_label_into(&sb, e);
-    return sb.p ? sb.p : qm_strdup("?");
+    char *p = sb_detach(&sb);
+    return p ? p : qm_strdup("?");
 }
 
 /* ------------------------------------------------------------------ */

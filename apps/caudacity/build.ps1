@@ -1,6 +1,6 @@
 # caudacity build script for Windows.
 #
-# NOT SUPPORTED as of c+ 0.3.3-alpha: the upstream C+ toolchain only ships
+# NOT SUPPORTED as of c+ 0.4.0-alpha: this app is not validated on Windows; the upstream C+ toolchain ships
 # macOS arm64 and Linux x86_64 archives (no windows-x86_64 build), and this
 # app links SDL3 plus miniaudio's platform audio backends. The Modern C+
 # sources are portable C17 and build unchanged once a Windows C+ toolchain
@@ -17,5 +17,5 @@
 # On Windows, use `caudacity.exe gui file.wav` for the editor, or the CLI
 # modes documented in README.md (no macOS-only API is used by the C+ source).
 param([switch]$Release)
-Write-Error "caudacity: Windows build is not supported with c+ 0.3.3-alpha (no Windows C+ toolchain is published). See the comment at the top of build.ps1 for the manual build recipe."
+Write-Error "caudacity: Windows build is not supported as of c+ 0.4.0-alpha (not validated on Windows). See the comment at the top of build.ps1 for the manual build recipe."
 exit 1

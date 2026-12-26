@@ -6,7 +6,8 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
-SDK="$HOME/.capy/work/cplus-sdk"
+cd "$HERE"
+SDK="$HOME/.capy/work/cplus-sdk-0.4.0"
 if [ -x "$SDK/bin/c+" ]; then
   export PATH="$SDK/bin:$PATH"
 fi

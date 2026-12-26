@@ -28,7 +28,7 @@ the validator reports malformed tables instead of reading past them.
 ## Build and run
 
 ```sh
-export PATH="$HOME/.capy/work/cplus-sdk/bin:$PATH"
+export PATH="$HOME/.capy/work/cplus-sdk-0.4.0/bin:$PATH"
 bash apps/celf/build.sh            # macOS / Linux -> bin/celf and dist/celf-macos-arm64
 apps/celf/bin/celf --help
 ```

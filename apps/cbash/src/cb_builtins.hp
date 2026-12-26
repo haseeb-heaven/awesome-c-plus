@@ -4,6 +4,9 @@
 #define CPLUS_APP_CBASH_BUILTINS_HP
 
 #include "cb_core.hp"
+
+static void cb_assign_flag(int *p, int v) { if (p != (int *)0) *p = v; }
+static int cb_read_flag(const int *p) { return p != (const int *)0 ? *p : 0; }
 #include "cb_ast.hp"
 #include "cb_arith.hp"
 #include "cb_expand.hp"
@@ -292,13 +295,7 @@ static int cb_bi_printf(CbShell *sh, int argc, char **argv) {
             if (conv == 's' || conv == 'S') {
                 CbBuf_appc(&spec, 's');
                 CbBuf tmp = {0};
-                int need = snprintf((char *)0, 0, CbBuf_cstr(&spec), arg);
-                if (need < 0)
-                    need = 0;
-                char *buf = (char *)cb_xmalloc((size_t)need + 1u);
-                snprintf(buf, (size_t)need + 1u, CbBuf_cstr(&spec), arg);
-                CbBuf_apps(&out, buf);
-                free(buf);
+                CbBuf_appf(&out, CbBuf_cstr(&spec), arg);
                 CbBuf_reset(&tmp);
             CbBuf_drop(&tmp); 
 } else if (conv == 'b') {
@@ -313,13 +310,7 @@ static int cb_bi_printf(CbShell *sh, int argc, char **argv) {
                     for (size_t k = 0; k + 1u < spec.len; k++)
                         CbBuf_appc(&spec2, spec.data[k]);
                     CbBuf_appc(&spec2, 's');
-                    int need = snprintf((char *)0, 0, CbBuf_cstr(&spec2), CbBuf_cstr(&esc));
-                    if (need < 0)
-                        need = 0;
-                    char *buf = (char *)cb_xmalloc((size_t)need + 1u);
-                    snprintf(buf, (size_t)need + 1u, CbBuf_cstr(&spec2), CbBuf_cstr(&esc));
-                    CbBuf_apps(&out, buf);
-                    free(buf);
+                    CbBuf_appf(&out, CbBuf_cstr(&spec2), CbBuf_cstr(&esc));
                     (void)prec;
                     (void)sp;
                 CbBuf_drop(&spec2); CbBuf_drop(&sp); 
@@ -350,13 +341,7 @@ static int cb_bi_printf(CbShell *sh, int argc, char **argv) {
                 }
                 CbBuf_apps(&spec, "ll");
                 CbBuf_appc(&spec, 'd');
-                int need = snprintf((char *)0, 0, CbBuf_cstr(&spec), v);
-                if (need < 0)
-                    need = 0;
-                char *buf = (char *)cb_xmalloc((size_t)need + 1u);
-                snprintf(buf, (size_t)need + 1u, CbBuf_cstr(&spec), v);
-                CbBuf_apps(&out, buf);
-                free(buf);
+                CbBuf_appf(&out, CbBuf_cstr(&spec), v);
             } else if (conv == 'u' || conv == 'o' || conv == 'x' || conv == 'X') {
                 unsigned long long v = 0;
                 if (arg[0] != 0) {
@@ -370,13 +355,7 @@ static int cb_bi_printf(CbShell *sh, int argc, char **argv) {
                 }
                 CbBuf_apps(&spec, "ll");
                 CbBuf_appc(&spec, conv);
-                int need = snprintf((char *)0, 0, CbBuf_cstr(&spec), v);
-                if (need < 0)
-                    need = 0;
-                char *buf = (char *)cb_xmalloc((size_t)need + 1u);
-                snprintf(buf, (size_t)need + 1u, CbBuf_cstr(&spec), v);
-                CbBuf_apps(&out, buf);
-                free(buf);
+                CbBuf_appf(&out, CbBuf_cstr(&spec), v);
             } else if (conv == 'f' || conv == 'F' || conv == 'e' ||
                        conv == 'E' || conv == 'g' || conv == 'G') {
                 double d = 0;
@@ -390,13 +369,7 @@ static int cb_bi_printf(CbShell *sh, int argc, char **argv) {
                     }
                 }
                 CbBuf_appc(&spec, conv);
-                int need = snprintf((char *)0, 0, CbBuf_cstr(&spec), d);
-                if (need < 0)
-                    need = 0;
-                char *buf = (char *)cb_xmalloc((size_t)need + 1u);
-                snprintf(buf, (size_t)need + 1u, CbBuf_cstr(&spec), d);
-                CbBuf_apps(&out, buf);
-                free(buf);
+                CbBuf_appf(&out, CbBuf_cstr(&spec), d);
             } else {
                 fprintf(stderr, "%s: printf: `%%%c': invalid conversion\n",
                         sh->progname, conv);
@@ -477,7 +450,7 @@ static int cb_bi_cd(CbShell *sh, int argc, char **argv) {
         dest = cb_xstrdup(argv[i]);
     }
     if (chdir(dest) != 0) {
-        fprintf(stderr, "%s: cd: %s: %s\n", sh->progname, dest,
+        fprintf(stderr, "%s: cd: %s: %s\n", sh->progname, dest != (char *)0 ? dest : "",
                 strerror(errno));
         free(dest);
         return 1;
@@ -577,7 +550,7 @@ unsigned char __cplus_dropped_1 = 0;
     while (1) {
         if (nchars >= 0 && (int)line.len >= nchars)
             break;
-        char c;
+        char c = 0;
         ssize_t r = read(0, &c, 1);
         if (r < 0) {
             if (errno == EINTR)
@@ -590,7 +563,7 @@ unsigned char __cplus_dropped_1 = 0;
         }
         got_any = 1;
         if (!raw && c == '\\') {
-            char nxt;
+            char nxt = 0;
             ssize_t r2 = read(0, &nxt, 1);
             if (r2 <= 0) {
                 eof = 1;
@@ -955,7 +928,7 @@ static int cb_bi_export(CbShell *sh, int argc, char **argv) {
             if (!cb_valid_ident(name)) {
                 fprintf(stderr, "%s: export: `%s': not a valid identifier\n",
                         sh->progname, argv[i]);
-                free(name);
+                cb_release_ptr(name);
                 st = 1;
                 continue;
             }
@@ -969,7 +942,7 @@ static int cb_bi_export(CbShell *sh, int argc, char **argv) {
             v->flags |= CB_V_EXPORT;
             if (unexport)
                 v->flags &= ~CB_V_EXPORT;
-            free(name);
+            cb_release_ptr(name);
         } else {
             if (!cb_valid_ident(argv[i])) {
                 fprintf(stderr, "%s: export: `%s': not a valid identifier\n",
@@ -1020,7 +993,7 @@ static int cb_bi_readonly(CbShell *sh, int argc, char **argv) {
             v->value = cb_xstrdup(eq + 1);
             v->is_set = 1;
             v->flags |= CB_V_READONLY;
-            free(name);
+            cb_release_ptr(name);
         } else {
             CbVar *v = cb_get_var(sh, argv[i]);
             v->flags |= CB_V_READONLY;
@@ -1049,7 +1022,7 @@ static int cb_decl_spec(CbShell *sh, const char *spec, int local,
     if (!cb_valid_ident(name)) {
         fprintf(stderr, "%s: `%s': not a valid identifier\n", sh->progname,
                 spec);
-        free(name);
+        cb_release_ptr(name);
         return 1;
     }
     CbVar *existing = cb_find_var(sh, name);
@@ -1068,13 +1041,13 @@ static int cb_decl_spec(CbShell *sh, const char *spec, int local,
     } else if (local) {
         fprintf(stderr, "%s: local: can only be used in a function\n",
                 sh->progname);
-        free(name);
+        cb_release_ptr(name);
         return 1;
     }
     CbVar *v = cb_get_var(sh, name);
     if (v->flags & CB_V_READONLY) {
         fprintf(stderr, "%s: %s: readonly variable\n", sh->progname, name);
-        free(name);
+        cb_release_ptr(name);
         return 1;
     }
     if (arr_kind == CB_VAR_INDEXED) {
@@ -1112,7 +1085,7 @@ static int cb_decl_spec(CbShell *sh, const char *spec, int local,
             char err[128];
             if (cb_arith_eval(sh, val, &iv, err, sizeof(err)) != 0) {
                 fprintf(stderr, "%s: %s: %s\n", sh->progname, name, err);
-                free(name);
+                cb_release_ptr(name);
                 return 1;
             }
             CbBuf b = {0};
@@ -1158,7 +1131,7 @@ static int cb_decl_spec(CbShell *sh, const char *spec, int local,
         v->flags |= CB_V_READONLY;
     if (exp)
         v->flags |= CB_V_EXPORT;
-    free(name);
+    cb_release_ptr(name);
     return 0;
 }
 
@@ -1941,7 +1914,7 @@ static int cb_bi_mapfile(CbShell *sh, int argc, char **argv, int strip_nl) {
     CbStrs_init(&v->vals);
     v->kind = CB_VAR_INDEXED;
     CbBuf cur = {0};
-    char c;
+    char c = 0;
     while (read(0, &c, 1) == 1) {
         if (c == delim) {
             CbStrs_push(&v->elems, CbBuf_cstr(&cur));
@@ -2165,14 +2138,14 @@ static int cb_bi_complete(CbShell *sh, int argc, char **argv) {
     CbStrs_free_all(&c->words);
     CbStrs_init(&c->words);
     CbBuf cur = {0};
-    for (size_t k = 0; words[k] != 0; k++) {
-        if (words[k] == ' ') {
+    for (size_t k = 0; *(words + k) != 0; k++) {
+        if (*(words + k) == ' ') {
             if (cur.len > 0u) {
                 CbStrs_push(&c->words, CbBuf_cstr(&cur));
                 CbBuf_reset(&cur);
             }
         } else {
-            CbBuf_appc(&cur, words[k]);
+            CbBuf_appc(&cur, *(words + k));
         }
     }
     if (cur.len > 0u)
@@ -2265,14 +2238,14 @@ static int cb_bi_shopt(CbShell *sh, int argc, char **argv) {
             continue;
         }
         if (set)
-            *flag = 1;
+            cb_assign_flag(flag, 1);
         else if (unset)
-            *flag = 0;
+            cb_assign_flag(flag, 0);
         else if (!quiet) {
-            printf("%-15s %s\n", name, *flag ? "on" : "off");
+            printf("%-15s %s\n", name, cb_read_flag(flag) ? "on" : "off");
         }
         if (quiet)
-            st = *flag ? 0 : 1;
+            st = cb_read_flag(flag) ? 0 : 1;
     }
     return st;
 }
@@ -2329,7 +2302,7 @@ static int cb_bi_alias(CbShell *sh, int argc, char **argv) {
                 sh->naliases++;
                 name = (char *)0;
             }
-            free(name);
+            cb_release_ptr(name);
         } else {
             CbAlias *a = cb_find_alias(sh, argv[i]);
             if (a != (CbAlias *)0)

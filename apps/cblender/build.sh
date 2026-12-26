@@ -5,10 +5,11 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
-CPLUS="${CPLUS_BIN:-$HOME/.capy/work/cplus-sdk/bin/c+}"
+cd "$HERE"
+CPLUS="${CPLUS_BIN:-$HOME/.capy/work/cplus-sdk-0.4.0/bin/c+}"
 if [ ! -x "$CPLUS" ]; then CPLUS="$(command -v c+ || true)"; fi
 if [ -z "$CPLUS" ]; then
-  echo "error: C+ compiler not found. Install c+ 0.3.3-alpha or set CPLUS_BIN=/path/to/c+" >&2
+  echo "error: C+ compiler not found. Install c+ 0.4.0-alpha or set CPLUS_BIN=/path/to/c+" >&2
   exit 1
 fi
 

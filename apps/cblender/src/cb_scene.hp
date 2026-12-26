@@ -72,8 +72,12 @@ typedef struct Scene {
 static inline int scene_add_material(Scene *s, const char *name, float r, float g, float b,
                                      float spec, float shin, float emis);
 
+static void scene_zero_scene(Scene *s) {
+    *s = (Scene){0};
+}
+
 static inline void scene_init(Scene *s) {
-    memset(s, 0, sizeof(*s));
+    scene_zero_scene(s);
     snprintf(s->name, sizeof(s->name), "untitled");
     s->cam.pos = v3(4.8f, 3.4f, 6.4f);
     s->cam.target = v3(0.1f, 0.75f, 0.15f);

@@ -42,14 +42,14 @@ It ships as:
 
 ## Build
 
-Requires: C+ 0.3.3-alpha (`c+` on `PATH` or `$CPLUS`), OpenSSL headers and
+Requires: C+ 0.4.0-alpha (`c+` on `PATH` or `$CPLUS`), OpenSSL headers and
 libraries, zlib headers and library.
 
 ### macOS (Homebrew)
 
 ```sh
 brew install openssl@3 zlib          # if not already present
-export PATH="$HOME/.capy/work/cplus-sdk/bin:$PATH"
+export PATH="$HOME/.capy/work/cplus-sdk-0.4.0/bin:$PATH"
 cd apps/ccurl
 ./build.sh                           # or ./build.sh --debug
 ./bin/ccurl --version
@@ -65,7 +65,7 @@ build copies `dist/ccurl-<os>-<arch>` (here `ccurl-macos-arm64`).
 ```sh
 sudo apt-get install -y build-essential pkg-config libssl-dev zlib1g-dev   # Debian/Ubuntu
 # or: sudo dnf install gcc pkgconf openssl-devel zlib-devel               # Fedora
-export PATH="$HOME/.capy/work/cplus-sdk/bin:$PATH"
+export PATH="$HOME/.capy/work/cplus-sdk-0.4.0/bin:$PATH"
 cd apps/ccurl && ./build.sh
 ```
 

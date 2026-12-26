@@ -234,7 +234,7 @@ static int parse_struct_spec(Parser *p, int is_union, int *out_node);
 static int parse_enum_spec(Parser *p, int *out_node);
 
 static int p_declarator_abstract(Parser *p, int ty) {
-    char *name;
+    char *name = (char *)0;
     return p_declarator(p, ty, &name);
 }
 
@@ -556,8 +556,8 @@ static int p_type_suffix(Parser *p, int ty) {
         save = p->pos;
         {
             int e = parse_assign(p);
-            int ok;
-            long long v;
+            int ok = 0;
+            long long v = 0;
             v = p_const_eval(p, e, &ok);
             if (!ok) {
                 diag_error(tok_at(p, save)->file, tok_at(p, save)->line, tok_at(p, save)->col,
@@ -847,7 +847,7 @@ static int parse_struct_spec(Parser *p, int is_union, int *out_node) {
                 expect(p, "(");
                 {
                     int e = parse_assign(p);
-                    int ok;
+                    int ok = 0;
                     long long v = p_const_eval(p, e, &ok);
                     if (ok && v == 0)
                         diag_error(pk(p)->file, pk(p)->line, pk(p)->col, "static assertion failed");
@@ -879,7 +879,7 @@ static int parse_struct_spec(Parser *p, int is_union, int *out_node) {
                     fty = p_declarator(p, fds.type_id, &fname);
                     if (match(p, ":")) {
                         int e = parse_cond(p);
-                        int ok;
+                        int ok = 0;
                         long long v = p_const_eval(p, e, &ok);
                         if (!ok) {
                             diag_error(pk(p)->file, pk(p)->line, pk(p)->col, "bit-field width must be a constant");
@@ -990,7 +990,7 @@ static int parse_enum_spec(Parser *p, int *out_node) {
         p->pos++;
         if (match(p, "=")) {
             int e = parse_cond(p);
-            int ok;
+            int ok = 0;
             val = p_const_eval(p, e, &ok);
             if (!ok) {
                 diag_error(nt->file, nt->line, nt->col, cc_fmt("enumerator value for '%s' is not a constant", name));
@@ -1113,8 +1113,8 @@ static int parse_primary(Parser *p) {
             return nd_id(n);
         }
         {
-            long long v;
-            int uns, ok;
+            long long v = 0;
+            int uns = 0, ok = 0;
             Node *n;
             cc_parse_int_text(s, &v, &uns, &ok);
             if (!ok) {

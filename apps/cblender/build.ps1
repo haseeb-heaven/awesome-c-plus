@@ -2,7 +2,7 @@
 #
 # Requirements:
 #   * C+ compiler (c+.exe) on PATH or CPLUS_BIN. A native Windows C+ compiler
-#     is not published for v0.3.3-alpha, so on Windows this script is only
+#     is not published for v0.4.0-alpha, so on Windows this script is only
 #     usable once such a compiler is installed; the headless commands
 #     (--selftest, render, viewport, script, bench) are pure C+ and portable.
 #   * SDL3 SDK (set SDL3_DIR, e.g. SDL3-devel-3.x.x-VC) and zlib (ZLIB_DIR with

@@ -490,17 +490,19 @@ void history_clear(Session *s) {
     s->hist.redo_n = 0;
 }
 
-static int history_grow(Snapshot **arr, int *cap, int n) {
+static int history_grow(Snapshot *arr, int *cap, int n, Snapshot **out) {
     Snapshot *p;
     int nc;
-    if (n < *cap)
+    if (n < *cap) {
+        *out = arr;
         return 1;
+    }
     nc = (*cap == 0) ? 8 : (*cap * 2);
-    p = (Snapshot *)realloc(*arr, (size_t)nc * sizeof(Snapshot));
+    p = (Snapshot *)realloc(arr, (size_t)nc * sizeof(Snapshot));
     if (p == NULL)
         return 0;
-    *arr = p;
     *cap = nc;
+    *out = p;
     return 1;
 }
 
@@ -531,9 +533,13 @@ int history_push(Session *s) {
     snap.frames = s->a.frames;
     snap.channels = s->a.channels;
     snap.rate = s->a.rate;
-    if (!history_grow(&s->hist.undo, &s->hist.undo_cap, s->hist.undo_n)) {
-        free(copy);
-        return 0;
+    {
+        Snapshot *grown = NULL;
+        if (!history_grow(s->hist.undo, &s->hist.undo_cap, s->hist.undo_n, &grown)) {
+            free(copy);
+            return 0;
+        }
+        s->hist.undo = grown;
     }
     s->hist.undo[s->hist.undo_n++] = snap;
     {
@@ -574,10 +580,14 @@ int history_undo(Session *s) {
         }
         memcpy(cur.data, s->a.data, bytes);
     }
-    if (!history_grow(&s->hist.redo, &s->hist.redo_cap, s->hist.redo_n)) {
-        free(cur.data);
-        s->hist.undo_n++;
-        return 0;
+    {
+        Snapshot *grown = NULL;
+        if (!history_grow(s->hist.redo, &s->hist.redo_cap, s->hist.redo_n, &grown)) {
+            free(cur.data);
+            s->hist.undo_n++;
+            return 0;
+        }
+        s->hist.redo = grown;
     }
     s->hist.redo[s->hist.redo_n++] = cur;
     audio_take(&s->a, &prev);
@@ -616,10 +626,14 @@ int history_redo(Session *s) {
         }
         memcpy(cur.data, s->a.data, bytes);
     }
-    if (!history_grow(&s->hist.undo, &s->hist.undo_cap, s->hist.undo_n)) {
-        free(cur.data);
-        s->hist.redo_n++;
-        return 0;
+    {
+        Snapshot *grown = NULL;
+        if (!history_grow(s->hist.undo, &s->hist.undo_cap, s->hist.undo_n, &grown)) {
+            free(cur.data);
+            s->hist.redo_n++;
+            return 0;
+        }
+        s->hist.undo = grown;
     }
     s->hist.undo[s->hist.undo_n++] = cur;
     audio_take(&s->a, &next);

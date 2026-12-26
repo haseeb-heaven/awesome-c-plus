@@ -80,7 +80,7 @@ Legend: ✅ supported · ⚠️ partial or with caveats · ❌ not supported (ho
 
 ## Build
 
-Requirements: C+ compiler **0.3.3-alpha** (`c+` on `PATH` or `$CPLUS`), **SDL3** with headers
+Requirements: C+ compiler **0.4.0-alpha** (`c+` on `PATH` or `$CPLUS`), **SDL3** with headers
 (`/opt/homebrew` on macOS, `/usr/local` or `/usr` on Linux), and the system **libsqlite3**
 (part of macOS's SDK and available as `-lsqlite3` on Linux).
 
@@ -96,7 +96,7 @@ CPLUS=/path/to/c+ ./build.sh
 - **Linux** — install `libsdl3-dev` and `libsqlite3-dev`, then `./build.sh`; the release
   binary is copied to `dist/cdbstudio-linux-x86_64`.
 - **Windows** — not supported yet: there is no published Windows C+ compiler binary
-  (v0.3.3-alpha ships macOS arm64 / Linux x86_64). `build.ps1` explains this and exits
+  (v0.4.0-alpha ships macOS arm64 / Linux x86_64). `build.ps1` explains this and exits
   non-zero; it is not a silent no-op.
 
 Release binary: [`dist/cdbstudio-macos-arm64`](dist/cdbstudio-macos-arm64) (172 KB, standalone

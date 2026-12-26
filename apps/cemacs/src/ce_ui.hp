@@ -146,7 +146,7 @@ static int screen_text(Screen *s, int x, int y, int maxw, const char *text, size
     int col = 0;
     size_t i = 0;
     while (i < len) {
-        uint32_t cp;
+        uint32_t cp = 0;
         int n = utf8_decode(text + i, len - i, &cp);
         i += (size_t)n;
         if (cp == '\t') cp = ' ';
@@ -205,7 +205,7 @@ static int visual_col_of(const Buffer *b, int pos, int tab_width) {
     int col = 0;
     int i = ls;
     while (i < pos && (size_t)i < b->len) {
-        uint32_t cp;
+        uint32_t cp = 0;
         int n = utf8_decode(b->text + i, b->len - (size_t)i, &cp);
         if (cp == '\t') col += tab_width - (col % tab_width);
         else if (cp >= 32) col += cp_width(cp);
@@ -302,8 +302,9 @@ static void draw_window(Editor *ed, Screen *s, WinNode *n, bool active) {
     }
 
     int total_lines = line_count_of(b);
-    unsigned char *cls = NULL;
-    size_t cls_cap = 0;
+    size_t cls_cap = 64;
+    unsigned char *cls = (unsigned char *)xmalloc(cls_cap);
+    if (cls == NULL) return;
 
     for (int row = 0; row < text_h; row++) {
         int y = n->y + row;
@@ -320,7 +321,9 @@ static void draw_window(Editor *ed, Screen *s, WinNode *n, bool active) {
         size_t ll = (size_t)(le - ls);
         if (ll + 1 > cls_cap) {
             cls_cap = ll + 64;
-            cls = (unsigned char *)xrealloc(cls, cls_cap);
+            unsigned char *ncls = (unsigned char *)xrealloc(cls, cls_cap);
+            if (ncls == NULL) break;
+            cls = ncls;
         }
         if (lex) {
             lex_line(b->mode, b->text + ls, ll, &lex_state, cls);
@@ -352,7 +355,7 @@ static void draw_window(Editor *ed, Screen *s, WinNode *n, bool active) {
         size_t i = 0;
         int base_x = n->x + gutter;
         while (i < ll) {
-            uint32_t cp;
+            uint32_t cp = 0;
             int cn = utf8_decode(b->text + ls + i, ll - i, &cp);
             int cw;
             if (cp == '\t') {

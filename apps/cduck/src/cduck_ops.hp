@@ -1419,9 +1419,9 @@ static int join_collect_pairs(Op *op, Batch *lb) {
     int nr = op->rtab->nrows;
     PairVec raw;
     memset(&raw, 0, sizeof(raw));
-    Col **lkc = nullptr;
+    Col **lkc = (Col **)tmp_alloc(sizeof(Col *) * (size_t)(op->nlkeys > 0 ? op->nlkeys : 1));
+    if (lkc == nullptr) return 0;
     if (op->nlkeys > 0) {
-        lkc = (Col **)tmp_alloc(sizeof(Col *) * (size_t)op->nlkeys);
         for (int k = 0; k < op->nlkeys; k++) {
             lkc[k] = eval_expr(op->lkeys[k], lb);
             if (lkc[k] == nullptr) return 0;
@@ -1431,7 +1431,7 @@ static int join_collect_pairs(Op *op, Batch *lb) {
         if (op->nlkeys > 0) {
             uint64_t h = 0xcbf29ce484222325ULL;
             for (int k = 0; k < op->nlkeys; k++) {
-                h ^= hash_val(col_get(lkc[k], l));
+                h ^= hash_val(col_get(*(lkc + k), l));
                 h *= 0x100000001b3ULL;
             }
             int b = (int)(h & (uint64_t)(op->hcap - 1));

@@ -181,8 +181,8 @@ static SVal *lp_list(LispParser *p) {
         SVal *item = lp_expr(p);
         if (p->err) return sv_nil();
         SVal *cell = sv_cons(item, sv_nil());
-        if (!head) head = cell;
-        else tail->cdr = cell;
+        if (tail != nullptr) tail->cdr = cell;
+        else head = cell;
         tail = cell;
     }
     return head ? head : sv_nil();
@@ -570,7 +570,7 @@ static SVal *lisp_call_builtin(int id, SVal *args) {
         return lisp_fail("length expects a string or list");
     }
     case B_SUBSTRING: {
-        const char *s;
+        const char *s = "";
         double a0 = 0, a1 = -1;
         if (!sv_arg_str(sv_nth(args, 0), &s)) return lisp_fail("substring expects a string");
         if (sv_nth(args, 1)) sv_arg_num(sv_nth(args, 1), &a0);
@@ -584,7 +584,7 @@ static SVal *lisp_call_builtin(int id, SVal *args) {
         return sv_str_n(s + i0, (size_t)(i1 - i0));
     }
     case B_STRING_EQ: {
-        const char *a, *c;
+        const char *a = "", *c = "";
         if (!sv_arg_str(sv_nth(args, 0), &a) || !sv_arg_str(sv_nth(args, 1), &c))
             return lisp_fail("string= expects two strings");
         return sv_bool(strcmp(a, c) == 0);
@@ -598,12 +598,12 @@ static SVal *lisp_call_builtin(int id, SVal *args) {
         return sv_str(buf);
     }
     case B_STR_TO_NUM: {
-        const char *s;
+        const char *s = "";
         if (!sv_arg_str(sv_nth(args, 0), &s)) return lisp_fail("string-to-number expects a string");
         return sv_num(atof(s));
     }
     case B_FORMAT: {
-        const char *f;
+        const char *f = "";
         if (!sv_arg_str(sv_nth(args, 0), &f)) return lisp_fail("format expects a format string");
         Str out;
         str_init(&out);
@@ -616,8 +616,8 @@ static SVal *lisp_call_builtin(int id, SVal *args) {
         SVal *head = NULL, *tail = NULL;
         for (SVal *a = args; a && a->t == SV_LIST; a = a->cdr) {
             SVal *cell = sv_cons(a->car, sv_nil());
-            if (!head) head = cell;
-            else tail->cdr = cell;
+            if (tail != nullptr) tail->cdr = cell;
+            else head = cell;
             tail = cell;
         }
         return head ? head : sv_nil();
@@ -643,8 +643,8 @@ static SVal *lisp_call_builtin(int id, SVal *args) {
             SVal *l = a->car;
             for (SVal *e = l; e && e->t == SV_LIST; e = e->cdr) {
                 SVal *cell = sv_cons(e->car, sv_nil());
-                if (!head) head = cell;
-                else tail->cdr = cell;
+                if (tail != nullptr) tail->cdr = cell;
+                else head = cell;
                 tail = cell;
             }
         }
@@ -673,8 +673,8 @@ static SVal *lisp_call_builtin(int id, SVal *args) {
             if (g_lisp_err_flag) return sv_nil();
             if (id == B_MAP) {
                 SVal *cell = sv_cons(r, sv_nil());
-                if (!head) head = cell;
-                else tail->cdr = cell;
+                if (tail != nullptr) tail->cdr = cell;
+                else head = cell;
                 tail = cell;
             }
         }
@@ -714,7 +714,7 @@ static SVal *lisp_call_builtin(int id, SVal *args) {
         return r;
     }
     case B_INSERT: {
-        const char *s;
+        const char *s = "";
         if (!ed || !b || !w) return lisp_fail("insert: no current buffer");
         if (!sv_arg_str(sv_nth(args, 0), &s)) return lisp_fail("insert expects a string");
         edit_insert(ed, b, w->point, s, strlen(s));
@@ -759,7 +759,7 @@ static SVal *lisp_call_builtin(int id, SVal *args) {
         return sv_true();
     }
     case B_OPEN_FILE: {
-        const char *p;
+        const char *p = "";
         if (!ed) return lisp_fail("open-file: no editor");
         if (!sv_arg_str(sv_nth(args, 0), &p)) return lisp_fail("open-file expects a path");
         char err[256];
@@ -770,14 +770,14 @@ static SVal *lisp_call_builtin(int id, SVal *args) {
         return sv_true();
     }
     case B_SET_BUFFER_MODE: {
-        const char *m;
+        const char *m = "";
         if (!b) return lisp_fail("set-buffer-mode: no current buffer");
         if (!sv_arg_str(sv_nth(args, 0), &m)) return lisp_fail("set-buffer-mode expects a mode name");
         buf_set_mode(b, m);
         return sv_true();
     }
     case B_SEARCH_FORWARD: {
-        const char *s;
+        const char *s = "";
         if (!b || !w) return lisp_fail("search-forward: no current buffer");
         if (!sv_arg_str(sv_nth(args, 0), &s)) return lisp_fail("search-forward expects a string");
         int pos = buf_find_from(b, s, strlen(s), w->point, true);
@@ -786,7 +786,7 @@ static SVal *lisp_call_builtin(int id, SVal *args) {
         return sv_num((double)w->point);
     }
     case B_REPLACE_ALL: {
-        const char *from, *to;
+        const char *from = "", *to = "";
         if (!ed || !b) return lisp_fail("replace-all: no current buffer");
         if (!sv_arg_str(sv_nth(args, 0), &from) || !sv_arg_str(sv_nth(args, 1), &to))
             return lisp_fail("replace-all expects two strings");
@@ -822,7 +822,7 @@ static SVal *lisp_call_builtin(int id, SVal *args) {
         return sv_num((double)(c - a));
     }
     case B_DEFINE_KEY: {
-        const char *map, *seq, *cmd;
+        const char *map = "", *seq = "", *cmd = "";
         if (!ed) return lisp_fail("define-key: no editor");
         if (!sv_arg_str(sv_nth(args, 0), &map) || !sv_arg_str(sv_nth(args, 1), &seq) || !sv_arg_str(sv_nth(args, 2), &cmd))
             return lisp_fail("define-key expects (define-key \"map\" \"keys\" \"command\")");
@@ -834,7 +834,7 @@ static SVal *lisp_call_builtin(int id, SVal *args) {
         return sv_true();
     }
     case B_GLOBAL_SET_KEY: {
-        const char *seq, *cmd;
+        const char *seq = "", *cmd = "";
         if (!ed) return lisp_fail("global-set-key: no editor");
         if (!sv_arg_str(sv_nth(args, 0), &seq) || !sv_arg_str(sv_nth(args, 1), &cmd))
             return lisp_fail("global-set-key expects a key sequence and a command");
@@ -842,7 +842,7 @@ static SVal *lisp_call_builtin(int id, SVal *args) {
         return sv_true();
     }
     case B_LOCAL_SET_KEY: {
-        const char *seq, *cmd;
+        const char *seq = "", *cmd = "";
         if (!ed) return lisp_fail("local-set-key: no editor");
         if (!sv_arg_str(sv_nth(args, 0), &seq) || !sv_arg_str(sv_nth(args, 1), &cmd))
             return lisp_fail("local-set-key expects a key sequence and a command");
@@ -852,7 +852,7 @@ static SVal *lisp_call_builtin(int id, SVal *args) {
         return sv_true();
     }
     case B_ADD_HOOK: {
-        const char *hook;
+        const char *hook = "";
         if (!sv_arg_str(sv_nth(args, 0), &hook)) return lisp_fail("add-hook expects a hook name");
         int which = -1;
         if (strcmp(hook, "before-save") == 0) which = CE_HOOK_BEFORE_SAVE;
@@ -865,7 +865,7 @@ static SVal *lisp_call_builtin(int id, SVal *args) {
         return sv_true();
     }
     case B_RUN_HOOK: {
-        const char *hook;
+        const char *hook = "";
         if (!sv_arg_str(sv_nth(args, 0), &hook)) return lisp_fail("run-hook expects a hook name");
         int which = -1;
         if (strcmp(hook, "before-save") == 0) which = CE_HOOK_BEFORE_SAVE;
@@ -876,7 +876,7 @@ static SVal *lisp_call_builtin(int id, SVal *args) {
         return sv_true();
     }
     case B_COMMAND: {
-        const char *name, *doc;
+        const char *name = "", *doc = "";
         if (!ed) return lisp_fail("command: no editor");
         if (!sv_arg_str(sv_nth(args, 0), &name)) return lisp_fail("command expects a name");
         if (!sv_arg_str(sv_nth(args, 1), &doc)) doc = "";
@@ -908,7 +908,7 @@ static SVal *lisp_call_builtin(int id, SVal *args) {
         return sv_true();
     }
     case B_LOAD_FILE: {
-        const char *p;
+        const char *p = "";
         if (!sv_arg_str(sv_nth(args, 0), &p)) return lisp_fail("load-file expects a path");
         char expanded[2048];
         path_expand(p, expanded, sizeof expanded);
@@ -956,7 +956,7 @@ static SVal *lisp_call_builtin(int id, SVal *args) {
         return sv_eval(v, g_lisp_env);
     }
     case B_GETENV: {
-        const char *name;
+        const char *name = "";
         if (!sv_arg_str(sv_nth(args, 0), &name)) return lisp_fail("getenv expects a variable name");
         const char *v = getenv(name);
         return v ? sv_str(v) : sv_nil();
@@ -989,7 +989,7 @@ static SVal *lisp_call_builtin(int id, SVal *args) {
     case B_LINE_END:
         return sv_num((w && b) ? (double)line_end_of(b, w->point) : 0.0);
     case B_UPCASE: case B_DOWNCASE: {
-        const char *s;
+        const char *s = "";
         if (!sv_arg_str(sv_nth(args, 0), &s)) return lisp_fail("%s expects a string", LISP_BUILTIN_NAMES[id]);
         char *tmp = xstrdup(s);
         for (char *q = tmp; *q; q++) {
@@ -1004,8 +1004,8 @@ static SVal *lisp_call_builtin(int id, SVal *args) {
         SVal *head = NULL, *tail = NULL;
         for (Buffer *bb = ed ? ed->bufs : NULL; bb; bb = bb->next) {
             SVal *cell = sv_cons(sv_str(bb->name), sv_nil());
-            if (!head) head = cell;
-            else tail->cdr = cell;
+            if (tail != nullptr) tail->cdr = cell;
+            else head = cell;
             tail = cell;
         }
         return head ? head : sv_nil();

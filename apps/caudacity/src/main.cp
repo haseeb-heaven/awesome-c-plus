@@ -677,19 +677,19 @@ static int run_bench(double seconds) {
 
         {
             size_t len = 0;
-            unsigned char *buf = cau_read_file(path, &len, err, sizeof(err));
+            unsigned char *buf16 = cau_read_file(path, &len, err, sizeof(err));
             char desc[64];
             Audio back;
             audio_init(&back);
             t0 = bench_now();
-            if (buf == NULL || !audio_parse_wav(buf, len, &back, desc, sizeof(desc), err, sizeof(err))) {
+            if (buf16 == NULL || !audio_parse_wav(buf16, len, &back, desc, sizeof(desc), err, sizeof(err))) {
                 fprintf(stderr, "bench: read failed: %s\n", err);
                 return 1;
             }
             t = bench_now() - t0;
             bench_row("wav16 decode", frames, 44100, t, 8.0);
             audio_free(&back);
-            free(buf);
+            free(buf16);
         }
 
         t0 = bench_now();
@@ -701,19 +701,19 @@ static int run_bench(double seconds) {
         bench_row("wav32f encode", frames, 44100, t, 8.0);
         {
             size_t len = 0;
-            unsigned char *buf = cau_read_file(path, &len, err, sizeof(err));
+            unsigned char *buf32 = cau_read_file(path, &len, err, sizeof(err));
             char desc[64];
             Audio back;
             audio_init(&back);
             t0 = bench_now();
-            if (buf == NULL || !audio_parse_wav(buf, len, &back, desc, sizeof(desc), err, sizeof(err))) {
+            if (buf32 == NULL || !audio_parse_wav(buf32, len, &back, desc, sizeof(desc), err, sizeof(err))) {
                 fprintf(stderr, "bench: read failed: %s\n", err);
                 return 1;
             }
             t = bench_now() - t0;
             bench_row("wav32f decode", frames, 44100, t, 8.0);
             audio_free(&back);
-            free(buf);
+            free(buf32);
         }
         remove(path);
     }
@@ -778,7 +778,7 @@ static int run_edit_chain(const char *input, int argc, char **argv, int index) {
             continue;
         }
         if (strcmp(argv[i], "-f") == 0 || strcmp(argv[i], "--format") == 0) {
-            int fmt;
+            int fmt = 0;
             if (i + 1 >= argc || !format_parse(argv[i + 1], &fmt)) {
                 fprintf(stderr, "caudacity: invalid format (use wav16, wav24, wav32, wav32f, aiff16, aiff24)\n");
                 rc = 2;

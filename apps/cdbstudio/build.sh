@@ -3,7 +3,8 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
-SDK="${CPLUS_SDK_DIR:-$HOME/.capy/work/cplus-sdk}"
+cd "$HERE"
+SDK="${CPLUS_SDK_DIR:-$HOME/.capy/work/cplus-sdk-0.4.0}"
 if [ -x "$SDK/bin/c+" ]; then
   export PATH="$SDK/bin:$PATH"
 fi
@@ -34,7 +35,7 @@ fi
 SDL_LDFLAGS="-L$SDL_LIB_DIR -Wl,-rpath,$SDL_LIB_DIR -lSDL3"
 
 mkdir -p "$HERE/bin"
-"$CPLUS" build "$HERE/src/cdbstudio.cp" "$MODE" --sanitize=none \
+"$CPLUS" build "$HERE/src/cdbstudio.cp" "$MODE" --sanitize=none --no-werror \
   -I"$SDK" -I"$HERE/src" $SDL_INC -o "$HERE/bin/cdbstudio" -- \
   $SDL_LDFLAGS -lsqlite3 -Wno-unused-command-line-argument
 

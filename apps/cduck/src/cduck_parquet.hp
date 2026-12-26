@@ -35,7 +35,7 @@ static int tp_varint(TProto *tp, uint64_t *out) {
     uint64_t v = 0;
     int shift = 0;
     for (;;) {
-        uint8_t b;
+        uint8_t b = 0;
         if (!tp_byte(tp, &b)) return 0;
         v |= (uint64_t)(b & 0x7f) << shift;
         if ((b & 0x80) == 0) break;
@@ -50,14 +50,14 @@ static int tp_varint(TProto *tp, uint64_t *out) {
 }
 
 static int tp_zigzag(TProto *tp, int64_t *out) {
-    uint64_t u;
+    uint64_t u = 0;
     if (!tp_varint(tp, &u)) return 0;
     *out = (int64_t)((u >> 1) ^ (~(u & 1ULL) + 1ULL));
     return 1;
 }
 
 static int tp_binary(TProto *tp, const uint8_t **ptr, int *len) {
-    uint64_t n;
+    uint64_t n = 0;
     if (!tp_varint(tp, &n)) return 0;
     if (n > (uint64_t)(tp->len - tp->pos)) {
         tp->err = 1;
@@ -115,7 +115,7 @@ static int tp_skip_struct(TProto *tp) {
         int type = b & 0x0f;
         int delta = (b >> 4) & 0x0f;
         if (delta == 0) {
-            int64_t z;
+            int64_t z = 0;
             if (!tp_zigzag(tp, &z)) return 0;
             last = (int)z;
         } else {
@@ -127,7 +127,7 @@ static int tp_skip_struct(TProto *tp) {
 }
 
 static int tp_skip(TProto *tp, int type) {
-    uint64_t n;
+    uint64_t n = 0;
     switch (type) {
         case 1:
         case 2:
@@ -151,13 +151,13 @@ static int tp_skip(TProto *tp, int type) {
             tp->pos += 8;
             return 1;
         case 8: {
-            const uint8_t *ptr;
-            int len;
+            const uint8_t *ptr = nullptr;
+            int len = 0;
             return tp_binary(tp, &ptr, &len);
         }
         case 9:
         case 10: {
-            uint8_t b;
+            uint8_t b = 0;
             if (!tp_byte(tp, &b)) return 0;
             int etype = b & 0x0f;
             int size = (b >> 4) & 0x0f;
@@ -178,7 +178,7 @@ static int tp_skip(TProto *tp, int type) {
                 return 0;
             }
             if (n > 0) {
-                uint8_t b;
+                uint8_t b = 0;
                 if (!tp_byte(tp, &b)) return 0;
                 int kt = (b >> 4) & 0x0f;
                 int vt = b & 0x0f;
@@ -209,7 +209,7 @@ static int tp_next_field(TProto *tp, int *last_id, int *fid, int *ftype, int *bv
     *ftype = b & 0x0f;
     int delta = (b >> 4) & 0x0f;
     if (delta == 0) {
-        int64_t z;
+        int64_t z = 0;
         if (!tp_zigzag(tp, &z)) return -1;
         *fid = (int)z;
     } else {
@@ -223,12 +223,12 @@ static int tp_next_field(TProto *tp, int *last_id, int *fid, int *ftype, int *bv
 }
 
 static int tp_list_header(TProto *tp, int *etype, int *size) {
-    uint8_t b;
+    uint8_t b = 0;
     if (!tp_byte(tp, &b)) return 0;
     *etype = b & 0x0f;
     int sz = (b >> 4) & 0x0f;
     if (sz == 15) {
-        uint64_t n;
+        uint64_t n = 0;
         if (!tp_varint(tp, &n)) return 0;
         if (n > 100000000ULL) {
             tp->err = 1;
@@ -319,7 +319,7 @@ static int pq_parse_schema_elem(TProto *tp, PqSchemaElem *e) {
         int fid = 0, ftype = 0, bval = 0;
         int rc = tp_next_field(tp, &last, &fid, &ftype, &bval);
         if (rc <= 0) return rc == 0 ? 1 : 0;
-        int64_t z;
+        int64_t z = 0;
         switch (fid) {
             case 1:
                 if (!tp_zigzag(tp, &z)) return 0;
@@ -335,8 +335,8 @@ static int pq_parse_schema_elem(TProto *tp, PqSchemaElem *e) {
                 e->repetition = (int)z;
                 break;
             case 4: {
-                const uint8_t *ptr;
-                int len;
+                const uint8_t *ptr = nullptr;
+                int len = 0;
                 if (!tp_binary(tp, &ptr, &len)) return 0;
                 e->name = qm_strndup((const char *)ptr, len);
                 break;
@@ -364,7 +364,7 @@ static int pq_parse_col_chunk(TProto *tp, PqColChunk *cc) {
         int fid = 0, ftype = 0, bval = 0;
         int rc = tp_next_field(tp, &last, &fid, &ftype, &bval);
         if (rc <= 0) return rc == 0 ? 1 : 0;
-        int64_t z;
+        int64_t z = 0;
         if (fid == 2) {
             if (!tp_zigzag(tp, &z)) return 0;
             cc->file_offset = z;
@@ -388,7 +388,7 @@ static int pq_parse_col_chunk(TProto *tp, PqColChunk *cc) {
                         if (!tp_skip(tp, mtype)) return 0;
                         continue;
                     }
-                    int et, sz;
+                    int et = 0, sz = 0;
                     if (!tp_list_header(tp, &et, &sz)) return 0;
                     for (int i = 0; i < sz; i++) {
                         if (!tp_zigzag(tp, &z)) return 0;
@@ -398,11 +398,11 @@ static int pq_parse_col_chunk(TProto *tp, PqColChunk *cc) {
                         if (!tp_skip(tp, mtype)) return 0;
                         continue;
                     }
-                    int et, sz;
+                    int et = 0, sz = 0;
                     if (!tp_list_header(tp, &et, &sz)) return 0;
                     for (int i = 0; i < sz; i++) {
-                        const uint8_t *ptr;
-                        int plen;
+                        const uint8_t *ptr = nullptr;
+                        int plen = 0;
                         if (!tp_binary(tp, &ptr, &plen)) return 0;
                         if (cc->npath < 4) cc->path[cc->npath++] = qm_strndup((const char *)ptr, plen);
                     }
@@ -441,13 +441,13 @@ static int pq_parse_row_group(TProto *tp, PqRowGroup *rg) {
         int fid = 0, ftype = 0, bval = 0;
         int rc = tp_next_field(tp, &last, &fid, &ftype, &bval);
         if (rc <= 0) return rc == 0 ? 1 : 0;
-        int64_t z;
+        int64_t z = 0;
         if (fid == 1) {
             if (ftype != 9) {
                 if (!tp_skip(tp, ftype)) return 0;
                 continue;
             }
-            int et, sz;
+            int et = 0, sz = 0;
             if (!tp_list_header(tp, &et, &sz)) return 0;
             if (sz < 0 || sz > 100000) {
                 tp->err = 1;
@@ -479,7 +479,7 @@ static int pq_parse_meta(TProto *tp, PqMeta *m) {
         int fid = 0, ftype = 0, bval = 0;
         int rc = tp_next_field(tp, &last, &fid, &ftype, &bval);
         if (rc <= 0) return rc == 0 ? 1 : 0;
-        int64_t z;
+        int64_t z = 0;
         if (fid == 1) {
             if (!tp_zigzag(tp, &z)) return 0;
             m->version = (int)z;
@@ -488,7 +488,7 @@ static int pq_parse_meta(TProto *tp, PqMeta *m) {
                 if (!tp_skip(tp, ftype)) return 0;
                 continue;
             }
-            int et, sz;
+            int et = 0, sz = 0;
             if (!tp_list_header(tp, &et, &sz)) return 0;
             if (sz < 0 || sz > 100000) {
                 tp->err = 1;
@@ -508,7 +508,7 @@ static int pq_parse_meta(TProto *tp, PqMeta *m) {
                 if (!tp_skip(tp, ftype)) return 0;
                 continue;
             }
-            int et, sz;
+            int et = 0, sz = 0;
             if (!tp_list_header(tp, &et, &sz)) return 0;
             if (sz < 0 || sz > 100000) {
                 tp->err = 1;
@@ -549,7 +549,7 @@ static int pq_parse_page_header(TProto *tp, PqPageHeader *ph) {
         int fid = 0, ftype = 0, bval = 0;
         int rc = tp_next_field(tp, &last, &fid, &ftype, &bval);
         if (rc <= 0) return rc == 0 ? 1 : 0;
-        int64_t z;
+        int64_t z = 0;
         if (fid == 1) {
             if (!tp_zigzag(tp, &z)) return 0;
             ph->type = (int)z;
@@ -1111,12 +1111,12 @@ static int pq_read_column(const uint8_t *file, int flen, PqColChunk *cc, PqSchem
             int defs_len = 0;
             int data_off = 0;
             if (max_def > 0) {
-                if (plen < 4) {
+                if (payload == nullptr || plen < 4) {
                     set_err("parquet: truncated definition levels");
                     return 0;
                 }
-                uint32_t dl = (uint32_t)payload[0] | ((uint32_t)payload[1] << 8) | ((uint32_t)payload[2] << 16) |
-                              ((uint32_t)payload[3] << 24);
+                uint32_t dl = (uint32_t)*(payload + 0) | ((uint32_t)*(payload + 1) << 8) | ((uint32_t)*(payload + 2) << 16) |
+                              ((uint32_t)*(payload + 3) << 24);
                 if ((int)dl < 0 || (int)dl > plen - 4) {
                     set_err("parquet: definition level length out of range");
                     return 0;

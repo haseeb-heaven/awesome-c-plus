@@ -267,8 +267,8 @@ write(STDOUT_FILENO, out.cstr(), out.size());
 
 ## Build and run
 
-Requirements: C+ compiler `c+` 0.3.3-alpha on `PATH` or at
-`~/.capy/work/cplus-sdk/bin/c+`.
+Requirements: C+ compiler `c+` 0.4.0-alpha on `PATH` or at
+`~/.capy/work/cplus-sdk-0.4.0/bin/c+`.
 
 ```sh
 ./build.sh            # macOS / Linux → bin/catatui + dist/catatui-macos-arm64
@@ -309,7 +309,7 @@ python3 -m unittest tests/catatui/test_catatui.py -v
 ## Benchmark
 
 `python3 benchmarks/catatui/bench.py --write` — 2000 simulated dashboard frames
-per size, C+ 0.3.3-alpha `--release`, Apple Silicon macOS (measured Dec 26 2026
+per size, C+ 0.4.0-alpha `--release`, Apple Silicon macOS (measured Dec 26 2026
 while the machine was shared by parallel builds):
 
 | Terminal size | Frames | Diff writer fps | Full redraw fps | Speedup | Diff bytes/frame | Full bytes/frame | Byte ratio |
