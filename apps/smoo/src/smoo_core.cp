@@ -1066,7 +1066,8 @@ static CPLUS_NULLABLE char *smoo_lower_dup(const char *s, uint32_t n) {
     if (out == NULL) return NULL;
     for (uint32_t i = 0; i < n; i++) {
         char c = s[i];
-        out[i] = (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
+        if (c >= 'A' && c <= 'Z') out[i] = (char)(c + 32);
+        else out[i] = c;
     }
     out[n] = '\0';
     return out;
@@ -1116,7 +1117,7 @@ int smoo_find_from(const SmooDoc *d, const char *q, uint32_t from, int backward,
         }
     }
     const char *p = hay;
-    const char *hend = hay + n;
+    const char *hend = (const char *)((uintptr_t)hay + (uintptr_t)n);
     while (p < hend) {
         const char *f = smoo_search_next(p, hend, needle, ql);
         if (f == NULL) break;
@@ -1185,7 +1186,7 @@ int smoo_count_matches(const SmooDoc *d, const char *q, int ignore_case) {
         }
     }
     const char *p = hay;
-    const char *hend = hay + n;
+    const char *hend = (const char *)((uintptr_t)hay + (uintptr_t)n);
     while (p < hend) {
         const char *f = smoo_search_next(p, hend, needle, ql);
         if (f == NULL) break;
@@ -1229,7 +1230,7 @@ int smoo_replace_all(SmooDoc *d, const char *q, const char *repl, int ignore_cas
             }
         }
         const char *p = hay;
-        const char *hend = hay + n;
+        const char *hend = (const char *)((uintptr_t)hay + (uintptr_t)n);
         while (p < hend) {
             const char *f = smoo_search_next(p, hend, needle, ql);
             if (f == NULL) break;

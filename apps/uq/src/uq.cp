@@ -499,14 +499,17 @@ static Src src_new(const char *s, size_t len) {
 }
 
 static int src_peek(Src *p) {
+    if (p->s == nullptr) return -1;
     return p->pos < p->len ? (unsigned char)p->s[p->pos] : -1;
 }
 
 static int src_at(Src *p, size_t i) {
+    if (p->s == nullptr || i >= p->len) return -1;
     return (unsigned char)p->s[i];
 }
 
 static int src_next(Src *p) {
+    if (p->s == nullptr || p->pos >= p->len) return -1;
     int c = (unsigned char)p->s[p->pos++];
     if (c == '\n') {
         p->line++;
@@ -518,6 +521,7 @@ static int src_next(Src *p) {
 }
 
 static void src_ws(Src *p) {
+    if (p->s == nullptr) return;
     for (;;) {
         while (p->pos < p->len) {
             int c = src_peek(p);

@@ -419,12 +419,12 @@ static void sha_final(Sha256 *s, char *hex) {
     size_t pad_len = (s->n < 56) ? (56 - s->n) : (120 - s->n);
     memset(pad, 0, sizeof(pad));
     pad[0] = 0x80;
-    for (int i = 0; i < 8; i++) pad[pad_len + i] = (unsigned char)(bits >> (56 - i * 8));
+    for (int i = 0; i < 8; i++) pad[pad_len + i] = (unsigned char)((bits >> (56 - i * 8)) & 0xFFu);
     sha_update(s, pad, pad_len + 8);
     static const char *hx = "0123456789abcdef";
     for (int i = 0; i < 8; i++) {
         for (int j = 0; j < 4; j++) {
-            unsigned char b = (unsigned char)(s->h[i] >> (24 - j * 8));
+            unsigned char b = (unsigned char)((s->h[i] >> (24 - j * 8)) & 0xFFu);
             hex[i * 8 + j * 2] = hx[b >> 4];
             hex[i * 8 + j * 2 + 1] = hx[b & 15];
         }
@@ -447,7 +447,7 @@ static int rand_hex(char *out, int bytes_len) {
     }
     if (got < n) {
         long t = now_epoch() * 2654435761L + (long)getpid();
-        for (int i = got; i < n; i++) { t = t * 6364136223846793005L + 1442695040888963407L; buf[i] = (unsigned char)(t >> 33); }
+        for (int i = got; i < n; i++) { t = t * 6364136223846793005L + 1442695040888963407L; buf[i] = (unsigned char)((t >> 33) & 0xFFLL); }
     }
     static const char *hx = "0123456789abcdef";
     for (int i = 0; i < n; i++) {
