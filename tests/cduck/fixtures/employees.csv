@@ -1,0 +1,13 @@
+id,name,dept,salary,active
+1,Alice,eng,120000.0,true
+2,Bob,eng,100000.0,true
+3,Carol,sales,90000.0,false
+4,Dan,sales,95000.0,true
+5,Eve,eng,,false
+6,Frank,ops,70000.5,true
+7,Grace,eng,135000.0,true
+8,Heidi,sales,,true
+9,Ivan,ops,65000.0,false
+10,Judy,eng,115000.0,true
+11,Mallory,sales,88000.0,true
+12,Niaj,ops,72000.0,false

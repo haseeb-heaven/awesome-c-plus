@@ -1,0 +1,515 @@
+/* cduck_plan.hp — plan tree nodes, expression labels, equality and rewrite helpers. */
+#ifndef CDUCK_PLAN_HP
+#define CDUCK_PLAN_HP
+
+/* ------------------------------------------------------------------ */
+/* plan tree (for EXPLAIN)                                             */
+/* ------------------------------------------------------------------ */
+
+typedef struct PlanNode {
+    char *label;
+    char *detail;
+    struct PlanNode **kids;
+    int nkids;
+    int capkids;
+    long est_rows;
+    long act_rows;
+    double ms;
+    int timed;
+} PlanNode;
+
+static PlanNode *plan_new(const char *label, const char *detail) {
+    PlanNode *p = (PlanNode *)qm_alloc(sizeof(PlanNode));
+    p->label = qm_strdup(label);
+    p->detail = detail ? qm_strdup(detail) : qm_strdup("");
+    p->est_rows = -1;
+    p->act_rows = 0;
+    return p;
+}
+
+static void plan_add(PlanNode *parent, PlanNode *kid) {
+    if (parent == nullptr || kid == nullptr) return;
+    if (parent->nkids == parent->capkids) {
+        int ncap = parent->capkids ? parent->capkids * 2 : 4;
+        PlanNode **nk = (PlanNode **)qm_alloc(sizeof(PlanNode *) * (size_t)ncap);
+        if (parent->kids != nullptr) memcpy(nk, parent->kids, sizeof(PlanNode *) * (size_t)parent->nkids);
+        parent->kids = nk;
+        parent->capkids = ncap;
+    }
+    parent->kids[parent->nkids++] = kid;
+}
+
+static void plan_print(PlanNode *p, Sb *sb, int depth, int analyze) {
+    for (int i = 0; i < depth; i++) sb_puts(sb, "  ");
+    if (depth > 0) sb_puts(sb, "-> ");
+    sb_puts(sb, p->label);
+    if (p->detail[0]) {
+        sb_puts(sb, " ");
+        sb_puts(sb, p->detail);
+    }
+    if (analyze) {
+        sb_printf(sb, "  [rows=%ld, time=%.3f ms]", p->act_rows, p->ms);
+    } else if (p->est_rows >= 0) {
+        sb_printf(sb, "  [est_rows=%ld]", p->est_rows);
+    }
+    sb_puts(sb, "\n");
+    for (int i = 0; i < p->nkids; i++) plan_print(p->kids[i], sb, depth + 1, analyze);
+}
+
+/* ------------------------------------------------------------------ */
+/* function names                                                      */
+/* ------------------------------------------------------------------ */
+
+static const char *agg_name(int id) {
+    switch (id) {
+        case AG_COUNT: return "count";
+        case AG_SUM: return "sum";
+        case AG_AVG: return "avg";
+        case AG_MIN: return "min";
+        case AG_MAX: return "max";
+        case WF_ROW_NUMBER: return "row_number";
+        case WF_RANK: return "rank";
+        case WF_DENSE_RANK: return "dense_rank";
+        case WF_NTILE: return "ntile";
+        case WF_LAG: return "lag";
+        case WF_LEAD: return "lead";
+        case WF_FIRST_VALUE: return "first_value";
+        case WF_LAST_VALUE: return "last_value";
+        default: return "?";
+    }
+}
+
+static const char *func_name(int id) {
+    switch (id) {
+        case FN_ABS: return "abs";
+        case FN_ROUND: return "round";
+        case FN_FLOOR: return "floor";
+        case FN_CEIL: return "ceil";
+        case FN_SQRT: return "sqrt";
+        case FN_POWER: return "power";
+        case FN_MOD: return "mod";
+        case FN_LENGTH: return "length";
+        case FN_UPPER: return "upper";
+        case FN_LOWER: return "lower";
+        case FN_SUBSTR: return "substr";
+        case FN_TRIM: return "trim";
+        case FN_LTRIM: return "ltrim";
+        case FN_RTRIM: return "rtrim";
+        case FN_REPLACE: return "replace";
+        case FN_CONCAT: return "concat";
+        case FN_COALESCE: return "coalesce";
+        case FN_NULLIF: return "nullif";
+        case FN_IFNULL: return "ifnull";
+        case FN_GREATEST: return "greatest";
+        case FN_LEAST: return "least";
+        case FN_TYPEOF: return "typeof";
+        default: return "?";
+    }
+}
+
+static const char *op_name(ExOpKind op) {
+    switch (op) {
+        case OP_ADD: return "+";
+        case OP_SUB: return "-";
+        case OP_MUL: return "*";
+        case OP_DIV: return "/";
+        case OP_MOD: return "%";
+        case OP_CONCAT: return "||";
+        case OP_EQ: return "=";
+        case OP_NE: return "<>";
+        case OP_LT: return "<";
+        case OP_LE: return "<=";
+        case OP_GT: return ">";
+        case OP_GE: return ">=";
+        case OP_AND: return "AND";
+        case OP_OR: return "OR";
+        case OP_NEG: return "-";
+        case OP_NOT: return "NOT";
+        default: return "?";
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* expression labels                                                   */
+/* ------------------------------------------------------------------ */
+
+static void expr_label_into(Sb *sb, Expr *e) {
+    if (e == nullptr) {
+        sb_puts(sb, "?");
+        return;
+    }
+    switch (e->kind) {
+        case EX_LIT:
+            if (e->lit.t == TY_STR) {
+                sb_putc(sb, '\'');
+                sb_putn(sb, e->lit.s, e->lit.slen);
+                sb_putc(sb, '\'');
+            } else {
+                val_format(sb, e->lit);
+            }
+            break;
+        case EX_COL:
+            if (e->qual != nullptr) {
+                sb_puts(sb, e->qual);
+                sb_putc(sb, '.');
+            }
+            sb_puts(sb, e->name);
+            break;
+        case EX_STAR:
+            if (e->qual != nullptr) {
+                sb_puts(sb, e->qual);
+                sb_putc(sb, '.');
+            }
+            sb_putc(sb, '*');
+            break;
+        case EX_UNARY:
+            if (e->op == OP_NOT) sb_puts(sb, "NOT ");
+            else sb_puts(sb, op_name(e->op));
+            expr_label_into(sb, e->lhs);
+            break;
+        case EX_BINARY:
+            expr_label_into(sb, e->lhs);
+            sb_putc(sb, ' ');
+            sb_puts(sb, op_name(e->op));
+            sb_putc(sb, ' ');
+            expr_label_into(sb, e->rhs);
+            break;
+        case EX_ISNULL:
+            expr_label_into(sb, e->lhs);
+            sb_puts(sb, e->neg ? " IS NOT NULL" : " IS NULL");
+            break;
+        case EX_BETWEEN:
+            expr_label_into(sb, e->lhs);
+            sb_puts(sb, e->neg ? " NOT BETWEEN " : " BETWEEN ");
+            expr_label_into(sb, e->args[0]);
+            sb_puts(sb, " AND ");
+            expr_label_into(sb, e->args[1]);
+            break;
+        case EX_IN:
+            expr_label_into(sb, e->lhs);
+            sb_puts(sb, e->neg ? " NOT IN (" : " IN (");
+            for (int i = 0; i < e->nargs; i++) {
+                if (i > 0) sb_puts(sb, ", ");
+                expr_label_into(sb, e->args[i]);
+            }
+            sb_putc(sb, ')');
+            break;
+        case EX_LIKE:
+            expr_label_into(sb, e->lhs);
+            sb_puts(sb, e->neg ? " NOT " : " ");
+            sb_puts(sb, e->like_ci ? "ILIKE " : "LIKE ");
+            expr_label_into(sb, e->rhs);
+            break;
+        case EX_CASE:
+            sb_puts(sb, "CASE");
+            break;
+        case EX_CAST:
+            sb_puts(sb, "CAST(");
+            expr_label_into(sb, e->lhs);
+            sb_puts(sb, " AS ");
+            sb_puts(sb, (e->cast_type == TY_INT) ? "INT" : (e->cast_type == TY_DOUBLE ? "DOUBLE" : (e->cast_type == TY_STR ? "STRING" : "BOOL")));
+            sb_putc(sb, ')');
+            break;
+        case EX_FUNC:
+            sb_puts(sb, func_name(e->func));
+            sb_putc(sb, '(');
+            for (int i = 0; i < e->nargs; i++) {
+                if (i > 0) sb_puts(sb, ", ");
+                expr_label_into(sb, e->args[i]);
+            }
+            sb_putc(sb, ')');
+            break;
+        case EX_AGG:
+            sb_puts(sb, agg_name(e->func));
+            sb_putc(sb, '(');
+            if (e->agg_distinct) sb_puts(sb, "DISTINCT ");
+            if (e->agg_star) sb_putc(sb, '*');
+            else if (e->nargs > 0) expr_label_into(sb, e->args[0]);
+            sb_putc(sb, ')');
+            break;
+        case EX_WINDOW:
+            sb_puts(sb, agg_name(e->func));
+            sb_putc(sb, '(');
+            for (int i = 0; i < e->nargs; i++) {
+                if (i > 0) sb_puts(sb, ", ");
+                expr_label_into(sb, e->args[i]);
+            }
+            sb_putc(sb, ')');
+            sb_puts(sb, " OVER (");
+            if (e->npart > 0) {
+                sb_puts(sb, "PARTITION BY ");
+                for (int i = 0; i < e->npart; i++) {
+                    if (i > 0) sb_puts(sb, ", ");
+                    expr_label_into(sb, e->part[i]);
+                }
+                if (e->norder > 0) sb_putc(sb, ' ');
+            }
+            if (e->norder > 0) {
+                sb_puts(sb, "ORDER BY ");
+                for (int i = 0; i < e->norder; i++) {
+                    if (i > 0) sb_puts(sb, ", ");
+                    expr_label_into(sb, e->order[i].e);
+                    if (e->order[i].desc) sb_puts(sb, " DESC");
+                }
+            }
+            sb_putc(sb, ')');
+            break;
+        default:
+            sb_puts(sb, "?");
+            break;
+    }
+}
+
+static char *expr_label(Expr *e) {
+    Sb sb;
+    sb_init_q(&sb);
+    expr_label_into(&sb, e);
+    return sb.p ? sb.p : qm_strdup("?");
+}
+
+/* ------------------------------------------------------------------ */
+/* structural equality of expressions                                  */
+/* ------------------------------------------------------------------ */
+
+static int expr_equal(Expr *a, Expr *b) {
+    if (a == b) return 1;
+    if (a == nullptr || b == nullptr) return 0;
+    if (a->kind != b->kind) return 0;
+    switch (a->kind) {
+        case EX_LIT:
+            if (a->lit.t != b->lit.t) return 0;
+            if (a->lit.t == TY_INT || a->lit.t == TY_BOOL) return a->lit.i == b->lit.i;
+            if (a->lit.t == TY_DOUBLE) return a->lit.d == b->lit.d;
+            if (a->lit.t == TY_STR) return a->lit.slen == b->lit.slen && (a->lit.slen == 0 || memcmp(a->lit.s, b->lit.s, (size_t)a->lit.slen) == 0);
+            return 1;
+        case EX_COL:
+            if (!name_eq_ci(a->name, b->name)) return 0;
+            if ((a->qual == nullptr) != (b->qual == nullptr)) return 0;
+            return a->qual == nullptr || name_eq_ci(a->qual, b->qual);
+        case EX_STAR:
+            if ((a->qual == nullptr) != (b->qual == nullptr)) return 0;
+            return a->qual == nullptr || name_eq_ci(a->qual, b->qual);
+        case EX_UNARY:
+            return a->op == b->op && expr_equal(a->lhs, b->lhs);
+        case EX_BINARY:
+            return a->op == b->op && expr_equal(a->lhs, b->lhs) && expr_equal(a->rhs, b->rhs);
+        case EX_ISNULL:
+            return a->neg == b->neg && expr_equal(a->lhs, b->lhs);
+        case EX_BETWEEN:
+        case EX_IN:
+            if (a->neg != b->neg || a->nargs != b->nargs || !expr_equal(a->lhs, b->lhs)) return 0;
+            for (int i = 0; i < a->nargs; i++)
+                if (!expr_equal(a->args[i], b->args[i])) return 0;
+            return 1;
+        case EX_LIKE:
+            return a->neg == b->neg && a->like_ci == b->like_ci && expr_equal(a->lhs, b->lhs) && expr_equal(a->rhs, b->rhs);
+        case EX_CASE:
+            if (!expr_equal(a->lhs, b->lhs) || a->nargs != b->nargs) return 0;
+            for (int i = 0; i < a->nargs; i++)
+                if (!expr_equal(a->args[i], b->args[i])) return 0;
+            return 1;
+        case EX_CAST:
+            return a->cast_type == b->cast_type && expr_equal(a->lhs, b->lhs);
+        case EX_FUNC:
+            if (a->func != b->func || a->nargs != b->nargs) return 0;
+            for (int i = 0; i < a->nargs; i++)
+                if (!expr_equal(a->args[i], b->args[i])) return 0;
+            return 1;
+        case EX_AGG:
+            if (a->func != b->func || a->agg_distinct != b->agg_distinct || a->agg_star != b->agg_star) return 0;
+            if (a->nargs != b->nargs) return 0;
+            for (int i = 0; i < a->nargs; i++)
+                if (!expr_equal(a->args[i], b->args[i])) return 0;
+            return 1;
+        case EX_WINDOW:
+            if (a->func != b->func || a->nargs != b->nargs || a->npart != b->npart || a->norder != b->norder) return 0;
+            if (a->has_frame != b->has_frame || a->frame_unit != b->frame_unit) return 0;
+            if (a->has_frame && (a->fstart_kind != b->fstart_kind || a->fend_kind != b->fend_kind || a->fstart_n != b->fstart_n || a->fend_n != b->fend_n)) return 0;
+            for (int i = 0; i < a->nargs; i++)
+                if (!expr_equal(a->args[i], b->args[i])) return 0;
+            for (int i = 0; i < a->npart; i++)
+                if (!expr_equal(a->part[i], b->part[i])) return 0;
+            for (int i = 0; i < a->norder; i++) {
+                if (a->order[i].desc != b->order[i].desc || !expr_equal(a->order[i].e, b->order[i].e)) return 0;
+            }
+            return 1;
+        default:
+            return 0;
+    }
+}
+
+/* Returns 1 if the expression tree contains an aggregate node. */
+static int expr_has_agg(Expr *e) {
+    if (e == nullptr) return 0;
+    if (e->kind == EX_AGG) return 1;
+    if (expr_has_agg(e->lhs) || expr_has_agg(e->rhs)) return 1;
+    for (int i = 0; i < e->nargs; i++)
+        if (expr_has_agg(e->args[i])) return 1;
+    for (int i = 0; i < e->npart; i++)
+        if (expr_has_agg(e->part[i])) return 1;
+    for (int i = 0; i < e->norder; i++)
+        if (expr_has_agg(e->order[i].e)) return 1;
+    return 0;
+}
+
+static int expr_has_window(Expr *e) {
+    if (e == nullptr) return 0;
+    if (e->kind == EX_WINDOW) return 1;
+    if (expr_has_window(e->lhs) || expr_has_window(e->rhs)) return 1;
+    for (int i = 0; i < e->nargs; i++)
+        if (expr_has_window(e->args[i])) return 1;
+    return 0;
+}
+
+typedef struct ExprVec {
+    Expr **items;
+    int n;
+    int cap;
+} ExprVec;
+
+static void exprvec_push(ExprVec *v, Expr *e) {
+    if (v->n == v->cap) {
+        int ncap = v->cap ? v->cap * 2 : 8;
+        Expr **np = (Expr **)qm_alloc(sizeof(Expr *) * (size_t)ncap);
+        if (v->n > 0) memcpy(np, v->items, sizeof(Expr *) * (size_t)v->n);
+        v->items = np;
+        v->cap = ncap;
+    }
+    v->items[v->n++] = e;
+}
+
+static void collect_aggs(Expr *e, ExprVec *out) {
+    if (e == nullptr) return;
+    if (e->kind == EX_AGG) {
+        for (int i = 0; i < out->n; i++) {
+            if (expr_equal(out->items[i], e)) return;
+        }
+        exprvec_push(out, e);
+        for (int i = 0; i < e->nargs; i++) collect_aggs(e->args[i], out);
+        return;
+    }
+    if (e->kind == EX_WINDOW) {
+        for (int i = 0; i < e->nargs; i++) collect_aggs(e->args[i], out);
+        for (int i = 0; i < e->npart; i++) collect_aggs(e->part[i], out);
+        for (int i = 0; i < e->norder; i++) collect_aggs(e->order[i].e, out);
+        return;
+    }
+    collect_aggs(e->lhs, out);
+    collect_aggs(e->rhs, out);
+    for (int i = 0; i < e->nargs; i++) collect_aggs(e->args[i], out);
+}
+
+static void collect_windows(Expr *e, ExprVec *out) {
+    if (e == nullptr) return;
+    if (e->kind == EX_WINDOW) {
+        for (int i = 0; i < out->n; i++) {
+            if (expr_equal(out->items[i], e)) return;
+        }
+        exprvec_push(out, e);
+        return;
+    }
+    collect_windows(e->lhs, out);
+    collect_windows(e->rhs, out);
+    for (int i = 0; i < e->nargs; i++) collect_windows(e->args[i], out);
+}
+
+static Expr *ex_col_ref(const char *name) {
+    Expr *e = ex_new(EX_COL);
+    e->name = qm_strdup(name);
+    return e;
+}
+
+/* Rewrites group-by expressions and aggregate nodes to synthetic column refs. */
+static Expr *rewrite_aggs(Expr *e, ExprVec *groups, ExprVec *aggs) {
+    if (e == nullptr) return nullptr;
+    for (int i = 0; i < groups->n; i++) {
+        if (expr_equal(e, groups->items[i])) {
+            char nm[32];
+            snprintf(nm, sizeof(nm), "__g%d", i);
+            return ex_col_ref(nm);
+        }
+    }
+    if (e->kind == EX_AGG) {
+        for (int i = 0; i < aggs->n; i++) {
+            if (expr_equal(e, aggs->items[i])) {
+                char nm[32];
+                snprintf(nm, sizeof(nm), "__a%d", i);
+                return ex_col_ref(nm);
+            }
+        }
+        set_err("internal: aggregate not collected");
+        return nullptr;
+    }
+    Expr *n = ex_new(e->kind);
+    *n = *e;
+    n->lhs = rewrite_aggs(e->lhs, groups, aggs);
+    n->rhs = rewrite_aggs(e->rhs, groups, aggs);
+    if (e->nargs > 0) {
+        Expr **na = (Expr **)qm_alloc(sizeof(Expr *) * (size_t)e->nargs);
+        for (int i = 0; i < e->nargs; i++) na[i] = rewrite_aggs(e->args[i], groups, aggs);
+        n->args = na;
+    }
+    if (e->npart > 0) {
+        Expr **np = (Expr **)qm_alloc(sizeof(Expr *) * (size_t)e->npart);
+        for (int i = 0; i < e->npart; i++) np[i] = rewrite_aggs(e->part[i], groups, aggs);
+        n->part = np;
+    }
+    if (e->norder > 0) {
+        OrderItem *no = (OrderItem *)qm_alloc(sizeof(OrderItem) * (size_t)e->norder);
+        memcpy(no, e->order, sizeof(OrderItem) * (size_t)e->norder);
+        for (int i = 0; i < e->norder; i++) no[i].e = rewrite_aggs(e->order[i].e, groups, aggs);
+        n->order = no;
+    }
+    return n;
+}
+
+static Expr *rewrite_windows(Expr *e, ExprVec *wins) {
+    if (e == nullptr) return nullptr;
+    if (e->kind == EX_WINDOW) {
+        for (int i = 0; i < wins->n; i++) {
+            if (expr_equal(e, wins->items[i])) {
+                char nm[32];
+                snprintf(nm, sizeof(nm), "__w%d", i);
+                return ex_col_ref(nm);
+            }
+        }
+        set_err("internal: window function not collected");
+        return nullptr;
+    }
+    Expr *n = ex_new(e->kind);
+    *n = *e;
+    n->lhs = rewrite_windows(e->lhs, wins);
+    n->rhs = rewrite_windows(e->rhs, wins);
+    if (e->nargs > 0) {
+        Expr **na = (Expr **)qm_alloc(sizeof(Expr *) * (size_t)e->nargs);
+        for (int i = 0; i < e->nargs; i++) na[i] = rewrite_windows(e->args[i], wins);
+        n->args = na;
+    }
+    return n;
+}
+
+/* Find an unqualified column name in a schema; returns index or -1. */
+static int schema_find(Schema *s, const char *name) {
+    for (int i = 0; i < s->ncols; i++) {
+        if (name_eq_ci(s->names[i], name)) return i;
+    }
+    return -1;
+}
+
+static Schema schema_join(Schema *l, Schema *r) {
+    Schema s;
+    s.ncols = l->ncols + r->ncols;
+    s.names = (char **)qm_alloc(sizeof(char *) * (size_t)(s.ncols ? s.ncols : 1));
+    s.tables = (char **)qm_alloc(sizeof(char *) * (size_t)(s.ncols ? s.ncols : 1));
+    for (int i = 0; i < l->ncols; i++) {
+        s.names[i] = l->names[i];
+        s.tables[i] = l->tables ? l->tables[i] : nullptr;
+    }
+    for (int i = 0; i < r->ncols; i++) {
+        s.names[l->ncols + i] = r->names[i];
+        s.tables[l->ncols + i] = r->tables ? r->tables[i] : nullptr;
+    }
+    return s;
+}
+
+#endif

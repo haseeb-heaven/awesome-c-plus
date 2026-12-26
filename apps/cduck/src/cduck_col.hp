@@ -1,0 +1,315 @@
+/* cduck_col.hp — columnar vectors, batches and tables. */
+#ifndef CDUCK_COL_HP
+#define CDUCK_COL_HP
+
+typedef struct Col {
+    ValType type;
+    int len;
+    int cap;
+    int persistent;
+    int64_t *i;
+    double *d;
+    const char **s;
+    int *sl;
+    uint8_t *valid;
+} Col;
+
+typedef struct Batch {
+    int nrows;
+    int row0;
+    int ncols;
+    char **names;
+    Col **cols;
+} Batch;
+
+typedef struct Table {
+    int nrows;
+    int ncols;
+    char **names;
+    Col *cols;
+} Table;
+
+/* ------------------------------------------------------------------ */
+/* string interning (query pool)                                       */
+/* ------------------------------------------------------------------ */
+
+typedef struct InternEnt {
+    const char *s;
+    int len;
+    uint64_t hash;
+    struct InternEnt *next;
+} InternEnt;
+
+#define CDUCK_INTERN_BUCKETS 4096
+
+static InternEnt **g_intern_tab = nullptr;
+static int g_intern_count = 0;
+
+static void qm_intern_reset(void) {
+    g_intern_tab = nullptr;
+    g_intern_count = 0;
+}
+
+static const char *qm_intern(const char *s, int len) {
+    if (g_intern_tab == nullptr) {
+        g_intern_tab = (InternEnt **)qm_alloc(sizeof(InternEnt *) * CDUCK_INTERN_BUCKETS);
+    }
+    if (len < 0) len = 0;
+    uint64_t h = hash_bytes(s ? s : "", len);
+    int b = (int)(h & (uint64_t)(CDUCK_INTERN_BUCKETS - 1));
+    InternEnt *e = g_intern_tab[b];
+    while (e != nullptr) {
+        if (e->hash == h && e->len == len) {
+            if (len == 0 || memcmp(e->s, s, (size_t)len) == 0) return e->s;
+        }
+        e = e->next;
+    }
+    char *copy = qm_strndup(s ? s : "", len);
+    InternEnt *ne = (InternEnt *)qm_alloc(sizeof(InternEnt));
+    ne->s = copy;
+    ne->len = len;
+    ne->hash = h;
+    ne->next = g_intern_tab[b];
+    g_intern_tab[b] = ne;
+    g_intern_count++;
+    return copy;
+}
+
+
+
+static void col_init(Col *c, ValType t, int persistent) {
+    memset(c, 0, sizeof(*c));
+    c->type = t;
+    c->persistent = persistent;
+}
+
+static void col_reserve(Col *c, int need) {
+    if (need <= c->cap) return;
+    int ncap = c->cap ? c->cap : 16;
+    while (ncap < need) ncap = ncap * 2;
+    if (c->persistent) {
+        c->valid = (uint8_t *)qm_realloc((void *)c->valid, (size_t)ncap);
+        if (c->type == TY_INT || c->type == TY_BOOL) c->i = (int64_t *)qm_realloc((void *)c->i, sizeof(int64_t) * (size_t)ncap);
+        if (c->type == TY_DOUBLE) c->d = (double *)qm_realloc((void *)c->d, sizeof(double) * (size_t)ncap);
+        if (c->type == TY_STR) {
+            c->s = (const char **)qm_realloc((void *)c->s, sizeof(char *) * (size_t)ncap);
+            c->sl = (int *)qm_realloc((void *)c->sl, sizeof(int) * (size_t)ncap);
+        }
+    } else {
+        c->valid = (uint8_t *)tmp_realloc((void *)c->valid, (size_t)ncap);
+        if (c->type == TY_INT || c->type == TY_BOOL) c->i = (int64_t *)tmp_realloc((void *)c->i, sizeof(int64_t) * (size_t)ncap);
+        if (c->type == TY_DOUBLE) c->d = (double *)tmp_realloc((void *)c->d, sizeof(double) * (size_t)ncap);
+        if (c->type == TY_STR) {
+            c->s = (const char **)tmp_realloc((void *)c->s, sizeof(char *) * (size_t)ncap);
+            c->sl = (int *)tmp_realloc((void *)c->sl, sizeof(int) * (size_t)ncap);
+        }
+    }
+    c->cap = ncap;
+}
+
+/* Upgrade an int column that receives a double to double (value preserving). */
+static int col_upgrade_to_double(Col *c) {
+    if (c->type == TY_DOUBLE) return 1;
+    if (c->type != TY_INT) {
+        set_err("incompatible result types in expression (%s vs double)", ty_name(c->type));
+        return 0;
+    }
+    int old = c->len;
+    int64_t *oldi = c->i;
+    uint8_t *oldv = c->valid;
+    int oldcap = c->cap;
+    c->type = TY_DOUBLE;
+    c->d = nullptr;
+    c->i = nullptr;
+    c->valid = nullptr;
+    c->cap = 0;
+    c->len = old;
+    col_reserve(c, oldcap > old ? oldcap : old + 1);
+    for (int r = 0; r < old; r++) {
+        c->valid[r] = oldv ? oldv[r] : 0;
+        if (c->valid[r]) c->d[r] = (double)oldi[r];
+    }
+    return 1;
+}
+
+static int col_put(Col *c, int row, Value v) {
+    if (c->type == TY_NULL && v.t != TY_NULL) {
+        c->type = v.t;
+        c->cap = 0;
+    }
+    if (v.t == TY_DOUBLE && c->type == TY_INT) {
+        if (!col_upgrade_to_double(c)) return 0;
+    }
+    col_reserve(c, row + 1);
+    if (row + 1 > c->len) c->len = row + 1;
+    if (v.t == TY_NULL) {
+        c->valid[row] = 0;
+        return 1;
+    }
+    if (c->type == TY_INT || c->type == TY_BOOL) {
+        if (v.t == TY_DOUBLE) return 0;
+        if (v.t == TY_STR) {
+            set_err("incompatible result types in expression (%s vs %s)", ty_name(c->type), ty_name(v.t));
+            return 0;
+        }
+        c->i[row] = v.i;
+        c->valid[row] = 1;
+        return 1;
+    }
+    if (c->type == TY_DOUBLE) {
+        if (v.t == TY_STR) {
+            set_err("incompatible result types in expression (%s vs %s)", ty_name(c->type), ty_name(v.t));
+            return 0;
+        }
+        c->d[row] = v.t == TY_DOUBLE ? v.d : (double)v.i;
+        c->valid[row] = 1;
+        return 1;
+    }
+    if (c->type == TY_STR) {
+        if (v.t != TY_STR) {
+            set_err("incompatible result types in expression (%s vs %s)", ty_name(c->type), ty_name(v.t));
+            return 0;
+        }
+        if (c->persistent) {
+            c->s[row] = qm_intern(v.s ? v.s : "", v.slen);
+        } else {
+            c->s[row] = v.s;
+        }
+        c->sl[row] = v.slen;
+        c->valid[row] = 1;
+        return 1;
+    }
+    c->valid[row] = 0;
+    return 1;
+}
+
+static void col_set_null(Col *c, int row) {
+    col_reserve(c, row + 1);
+    if (row + 1 > c->len) c->len = row + 1;
+    c->valid[row] = 0;
+}
+
+static void col_set_i(Col *c, int row, int64_t v) {
+    col_reserve(c, row + 1);
+    if (row + 1 > c->len) c->len = row + 1;
+    c->i[row] = v;
+    c->valid[row] = 1;
+}
+
+static void col_set_d(Col *c, int row, double v) {
+    if (c->type == TY_INT) col_upgrade_to_double(c);
+    col_reserve(c, row + 1);
+    if (row + 1 > c->len) c->len = row + 1;
+    c->d[row] = v;
+    c->valid[row] = 1;
+}
+
+static void col_set_s(Col *c, int row, const char *s, int slen) {
+    col_reserve(c, row + 1);
+    if (row + 1 > c->len) c->len = row + 1;
+    c->s[row] = s;
+    c->sl[row] = slen;
+    c->valid[row] = 1;
+}
+
+static void col_push_i(Col *c, int64_t v) { col_set_i(c, c->len, v); }
+static void col_push_null(Col *c) { col_set_null(c, c->len); }
+static void col_push_d(Col *c, double v) { col_set_d(c, c->len, v); }
+static void col_push_s(Col *c, const char *s, int slen) { col_set_s(c, c->len, s, slen); }
+
+static Value col_get(Col *c, int row) {
+    if (row < 0 || row >= c->len || c->valid == nullptr || !c->valid[row]) return val_null();
+    switch (c->type) {
+        case TY_BOOL: return val_bool(c->i[row] != 0);
+        case TY_INT: return val_int(c->i[row]);
+        case TY_DOUBLE: return val_double(c->d[row]);
+        case TY_STR: return val_str(c->s[row], c->sl[row]);
+        default: return val_null();
+    }
+}
+
+static Value b_get(Batch *b, int col, int r) {
+    return col_get(b->cols[col], b->row0 + r);
+}
+
+static Batch *batch_new(int ncols, int nrows, int persistent) {
+    Batch *b = (Batch *)(persistent ? qm_alloc(sizeof(Batch)) : tmp_alloc(sizeof(Batch)));
+    b->ncols = ncols;
+    b->nrows = nrows;
+    b->row0 = 0;
+    size_t psz = (size_t)ncols * sizeof(Col *);
+    b->cols = (Col **)(persistent ? qm_alloc(psz) : tmp_alloc(psz));
+    for (int i = 0; i < ncols; i++) {
+        Col *c = (Col *)(persistent ? qm_alloc(sizeof(Col)) : tmp_alloc(sizeof(Col)));
+        col_init(c, TY_NULL, persistent);
+        b->cols[i] = c;
+    }
+    return b;
+}
+
+/* Zero-copy slice of a table as a batch.  The batch header and column pointer
+ * array come from the temp pool; the columns are shared. */
+static Batch *table_slice(Table *t, int row0, int nrows) {
+    Batch *b = (Batch *)tmp_alloc(sizeof(Batch));
+    b->nrows = nrows;
+    b->row0 = row0;
+    b->ncols = t->ncols;
+    b->names = t->names;
+    b->cols = (Col **)tmp_alloc(sizeof(Col *) * (size_t)(t->ncols ? t->ncols : 1));
+    for (int i = 0; i < t->ncols; i++) b->cols[i] = &t->cols[i];
+    return b;
+}
+
+static void val_format(Sb *b, Value v) {
+    if (v.t == TY_NULL) {
+        sb_puts(b, "NULL");
+    } else if (v.t == TY_BOOL) {
+        sb_puts(b, v.i ? "true" : "false");
+    } else if (v.t == TY_INT) {
+        sb_printf(b, "%lld", (long long)v.i);
+    } else if (v.t == TY_DOUBLE) {
+        sb_printf(b, "%.15g", v.d);
+    } else {
+        sb_putn(b, v.s ? v.s : "", v.slen);
+    }
+}
+
+static const char *val_to_cstr(Value v, char *num, int ncap) {
+    if (v.t == TY_NULL) return "";
+    if (v.t == TY_BOOL) return v.i ? "true" : "false";
+    if (v.t == TY_INT) {
+        snprintf(num, (size_t)ncap, "%lld", (long long)v.i);
+        return num;
+    }
+    if (v.t == TY_DOUBLE) {
+        snprintf(num, (size_t)ncap, "%.15g", v.d);
+        return num;
+    }
+    return v.s;
+}
+
+/* Hash a row projection (used by DISTINCT and GROUP BY). */
+static uint64_t hash_row(Batch *b, int r, int *cols, int ncols) {
+    uint64_t h = 0xcbf29ce484222325ULL;
+    for (int i = 0; i < ncols; i++) {
+        Value v = b_get(b, cols[i], r);
+        h ^= hash_val(v);
+        h *= 0x100000001b3ULL;
+    }
+    return h;
+}
+
+static int row_equal(Batch *b, int r1, int r2, int *cols, int ncols) {
+    for (int i = 0; i < ncols; i++) {
+        Value a = b_get(b, cols[i], r1);
+        Value c = b_get(b, cols[i], r2);
+        if (a.t == TY_NULL || c.t == TY_NULL) {
+            if (a.t != c.t) return 0;
+            continue;
+        }
+        if (!val_same(a, c)) return 0;
+    }
+    return 1;
+}
+
+#endif

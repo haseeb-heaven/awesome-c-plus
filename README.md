@@ -95,7 +95,7 @@ accept `--selftest` to run headless.
 - **Memory safety without a rewrite.** C+ adds deterministic RAII/`drop()`
   cleanup, nullability annotations and a static safety analyser on top of C, and
   still compiles through the host Clang/LLVM backend to native binaries.
-- **Built for real apps, not just demos.** These 29 projects exercise the
+- **Built for real apps, not just demos.** These 30 projects exercise the
   language across parsers, databases, servers, TUIs, native macOS apps, games
   and WebAssembly — with numbers to prove they hold up.
 - **Optional zero-heap stdlib.** When you want C++-style containers
@@ -104,7 +104,7 @@ accept `--selftest` to run headless.
 
 ## Projects
 
-29 projects — 22 under `apps/` and 7 under `games/` — all ✅ shipped, each with a
+30 projects — 23 under `apps/` and 7 under `games/` — all ✅ shipped, each with a
 release build, tests and screenshots (the four newest games ship tests through the
 WASM smoke suite in `tests/wasm/`).
 
@@ -112,6 +112,7 @@ WASM smoke suite in `tests/wasm/`).
 | --- | --- | --- | --- | --- |
 | apps | **[python-parser](apps/python-parser/README.md)** | Zero-copy C+ Python parser and AST | Parse throughput vs CPython `ast` | ✅ shipped |
 | apps | **[cplusdb](apps/cplusdb/README.md)** | Single-file Git-style branching database with branch / diff / merge / restore | Branch, diff, merge and restore latency (vs `git` CLI) | ✅ shipped |
+| apps | **[cduck](apps/cduck/README.md)** | Columnar analytical SQL engine over CSV and Parquet (subset): vectorized execution, joins, GROUP BY/HAVING, window functions, EXPLAIN, CLI + embeddable C library | Query time vs SQLite/DuckDB on the same CSV | ✅ shipped |
 | apps | **[rivet-actors](apps/rivet-actors/README.md)** | Durable realtime actor runtime | Messages/sec and recovery time with durable actors | ✅ shipped |
 | apps | **[stillroom-backend](apps/stillroom-backend/README.md)** | Minimal HTTP server | Tiny binary size and flat RSS after a post-benchmark load | ✅ shipped |
 | apps | **[catatui](apps/catatui/README.md)** | Terminal UI toolkit with a double-buffered cell grid | Full-screen frame render rate (200×60 cell grid) | ✅ shipped |
@@ -193,6 +194,7 @@ One horizontal reel per group — each cell links to the project README. The row
 <td align="center" valign="top"><a href="apps/python-parser/README.md"><img src="docs/screenshots/python-parser/tokens-and-bench.png" width="420" alt="token stream, --bench timings and the CPython ast comparison"></a><br><b>python-parser</b><br><sub>token stream, --bench timings and the CPython ast comparison</sub></td>
 <td align="center" valign="top"><a href="apps/cplusdb/README.md"><img src="docs/screenshots/cplusdb/session.png" width="420" alt="cplusdb terminal session: init, commit, branch and a three-way merge conflict"></a><br><b>cplusdb</b><br><sub>single-file Git-style database</sub></td>
 <td align="center" valign="top"><a href="apps/cplusdb/README.md"><img src="docs/screenshots/cplusdb/log-diff-bench.png" width="420" alt="log, diff, verify, compact and benchmark"></a><br><b>cplusdb</b><br><sub>log, diff, verify, compact and benchmark</sub></td>
+<td align="center" valign="top"><a href="apps/cduck/README.md"><img src="docs/screenshots/cduck/session.png" width="420" alt="cduck terminal session: self-test, join with GROUP BY/HAVING, window function over Parquet, EXPLAIN ANALYZE and JSON output"></a><br><b>cduck</b><br><sub>columnar analytical SQL engine</sub></td>
 <td align="center" valign="top"><a href="apps/rivet-actors/README.md"><img src="docs/screenshots/rivet-actors/session.png" width="420" alt="rivet-actors script check, RPC session and data directory listing"></a><br><b>rivet-actors</b><br><sub>durable realtime actor runtime</sub></td>
 <td align="center" valign="top"><a href="apps/rivet-actors/README.md"><img src="docs/screenshots/rivet-actors/restart-and-bench.png" width="420" alt="state replayed after a restart, plus the benchmark"></a><br><b>rivet-actors</b><br><sub>state replayed after a restart, plus the benchmark</sub></td>
 <td align="center" valign="top"><a href="apps/stillroom-backend/README.md"><img src="docs/screenshots/stillroom-backend/routes.png" width="420" alt="stillroom-backend answering every HTTP route via curl, including arena stats"></a><br><b>stillroom-backend</b><br><sub>minimal HTTP/1.1 JSON server</sub></td>
@@ -276,6 +278,7 @@ baseline details.
 | --- | --- | --- | --- |
 | **python-parser** | In-process lex + parse + AST: **2.452 ms** on a 23 KB / 793-line file (**9.4 MB/s**); full JSON-AST subprocess 10.882 ms | CPython 3.15 `ast.parse` 3.532 ms in-process (**1.44x faster**; 2.54x faster than a CPython subprocess) | [results](benchmarks/python-parser/results.md) |
 | **cplusdb** | `set` **7.74 ms**, `commit` **17.42 ms**, 500-line `diff` **37.11 ms** (medians); 200 records staged in 1.66 s | `git add` one file 22.53 ms; 200 files with git 4.76 s (**2.9x slower** than cplusdb) | [results](benchmarks/cplusdb/results.md) |
+| **cduck** | 200k-row CSV (8.6 MB): filter+count **279 ms**, GROUP BY **360 ms**, hash-join aggregation **390 ms**, window ranking **486 ms**; ingestion floor 252 ms | SQLite 3.54 in-memory: 13 / 156 / 853 / 78 ms (cduck **0.46x faster** on the join, **1.0x** on distinct+sort, 2–21x slower elsewhere); DuckDB 1.7–43 ms (**6.9–311x slower**) | [results](benchmarks/cduck/results.md) |
 | **rivet-actors** | **24,729 msg/s** on one persistent connection, p50 29 µs / p99 157 µs; restart with 2,025-entry log → first reply **13.3 ms** | Python JSON-lines server 19,580 msg/s (**1.3x**) | [results](benchmarks/rivet-actors/results.md) |
 | **stillroom-backend** | **8,205 req/s** sequential and **20,703 req/s** on 8 connections; spawn → first 200 **14.1 ms**; idle RSS 11.75 MB | Python `ThreadingHTTPServer` 5,046 / 13,141 req/s, 87.6 ms, 21.0 MB (1.6x–6.2x) | [results](benchmarks/stillroom-backend/results.md) |
 | **catatui** | **1,263.8 fps** diff writer at 200×60 (621 B/frame); **6,137.2 fps** at 80×24 | Naive full redraw 982.2 fps at 200×60 (1.29x slower, 34x more bytes/frame) | [results](benchmarks/catatui/results.md) |

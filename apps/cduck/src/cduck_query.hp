@@ -1,0 +1,990 @@
+/* cduck_query.hp — logical planner and executor for a SELECT statement. */
+#ifndef CDUCK_QUERY_HP
+#define CDUCK_QUERY_HP
+
+typedef struct TableReg {
+    char *name;
+    char *path;
+    int fmt;
+} TableReg;
+
+typedef struct EngineConfig {
+    TableReg *regs;
+    int nregs;
+    int capregs;
+    int analyze;
+} EngineConfig;
+
+static void config_init(EngineConfig *cfg) {
+    memset(cfg, 0, sizeof(*cfg));
+}
+
+static void config_add(EngineConfig *cfg, const char *name, const char *path, int fmt) {
+    if (cfg->nregs == cfg->capregs) {
+        int ncap = cfg->capregs ? cfg->capregs * 2 : 8;
+        TableReg *nr = (TableReg *)qm_alloc(sizeof(TableReg) * (size_t)ncap);
+        if (cfg->nregs > 0) memcpy(nr, cfg->regs, sizeof(TableReg) * (size_t)cfg->nregs);
+        cfg->regs = nr;
+        cfg->capregs = ncap;
+    }
+    cfg->regs[cfg->nregs].name = qm_strdup(name);
+    cfg->regs[cfg->nregs].path = qm_strdup(path);
+    cfg->regs[cfg->nregs].fmt = fmt;
+    cfg->nregs++;
+}
+
+static TableReg *config_find(EngineConfig *cfg, const char *name) {
+    for (int i = 0; i < cfg->nregs; i++) {
+        if (name_eq_ci(cfg->regs[i].name, name)) return &cfg->regs[i];
+    }
+    return nullptr;
+}
+
+typedef struct QueryResult {
+    Table *table;
+    int ncols;
+    char **names;
+    PlanNode *plan;
+    int explain;  /* 0 = result set, 1 = EXPLAIN plan, 2 = EXPLAIN ANALYZE */
+    long rows;
+} QueryResult;
+
+static int ends_with_ci(const char *s, const char *suf) {
+    int n = (int)strlen(s);
+    int m = (int)strlen(suf);
+    if (m > n) return 0;
+    return kw_eq(s + n - m, m, suf);
+}
+
+static Table *load_table_path(const char *path, int fmt) {
+    int f = fmt;
+    if (f == 0) {
+        if (ends_with_ci(path, ".parquet") || ends_with_ci(path, ".pq")) f = 2;
+        else f = 1;
+    }
+    if (f == 2) return parquet_load_file(path);
+    return csv_load_file(path);
+}
+
+static char *path_base_alias(const char *path) {
+    const char *slash = strrchr(path, '/');
+    const char *base = slash != nullptr ? slash + 1 : path;
+    int n = (int)strlen(base);
+    const char *dot = strrchr(base, '.');
+    if (dot != nullptr) n = (int)(dot - base);
+    if (n <= 0) n = (int)strlen(base);
+    return qm_strndup(base, n);
+}
+
+/* ------------------------------------------------------------------ */
+/* FROM clause                                                         */
+/* ------------------------------------------------------------------ */
+
+static Op *build_scan(TableRef *tr, EngineConfig *cfg, Schema *out_schema) {
+    const char *path = nullptr;
+    int fmt = tr->file_format;
+    char *alias = nullptr;
+    if (tr->kind == TR_FILE || tr->kind == TR_FUNC) {
+        path = tr->path;
+        alias = tr->alias != nullptr ? tr->alias : path_base_alias(path);
+    } else {
+        TableReg *reg = config_find(cfg, tr->name);
+        if (reg != nullptr) {
+            path = reg->path;
+            if (fmt == 0) fmt = reg->fmt;
+            alias = tr->alias != nullptr ? tr->alias : reg->name;
+        } else {
+            FILE *probe = fopen(tr->name, "rb");
+            if (probe != nullptr) {
+                fclose(probe);
+                path = tr->name;
+                alias = tr->alias != nullptr ? tr->alias : path_base_alias(path);
+            } else {
+                set_err("unknown table '%s' (register it with --table NAME=PATH or use read_csv('path')/read_parquet('path'))",
+                        tr->name);
+                return nullptr;
+            }
+        }
+    }
+    Table *t = load_table_path(path, fmt);
+    if (t == nullptr) return nullptr;
+
+    Op *op = op_new(OP_SCAN);
+    op->table = t;
+    op->scan_pos = 0;
+    out_schema->ncols = t->ncols;
+    out_schema->names = t->names;
+    out_schema->tables = (char **)qm_alloc(sizeof(char *) * (size_t)(t->ncols ? t->ncols : 1));
+    for (int i = 0; i < t->ncols; i++) out_schema->tables[i] = alias;
+
+    char detail[512];
+    const char *kindname = ends_with_ci(path, ".parquet") || ends_with_ci(path, ".pq") ? "parquet" : "csv";
+    snprintf(detail, sizeof(detail), "'%s' (%s, %d rows, %d cols)", path, kindname, t->nrows, t->ncols);
+    PlanNode *pn = plan_new("Scan", detail);
+    pn->est_rows = t->nrows;
+    op->pn = pn;
+    return op;
+}
+
+static int col_on_side(Expr *e, Schema *s) {
+    for (int i = 0; i < s->ncols; i++) {
+        if (!name_eq_ci(s->names[i], e->name)) continue;
+        if (e->qual != nullptr && !name_eq_ci(s->tables ? s->tables[i] : "", e->qual)) continue;
+        return 1;
+    }
+    return 0;
+}
+
+static void expr_side_walk(Expr *e, Schema *ls, Schema *rs, int *mask, int *unknown) {
+    if (e == nullptr || *unknown) return;
+    if (e->kind == EX_COL) {
+        int l = col_on_side(e, ls);
+        int r = col_on_side(e, rs);
+        if (!l && !r) {
+            *unknown = 1;
+            return;
+        }
+        if (l && r) *mask |= 3;
+        else if (l) *mask |= 1;
+        else *mask |= 2;
+        return;
+    }
+    if (e->kind == EX_STAR || e->kind == EX_AGG || e->kind == EX_WINDOW) {
+        *unknown = 1;
+        return;
+    }
+    expr_side_walk(e->lhs, ls, rs, mask, unknown);
+    expr_side_walk(e->rhs, ls, rs, mask, unknown);
+    for (int i = 0; i < e->nargs; i++) expr_side_walk(e->args[i], ls, rs, mask, unknown);
+}
+
+/* 1 = left only, 2 = right only, 0 = neither/both/unknown */
+static int expr_side(Expr *e, Schema *ls, Schema *rs) {
+    int mask = 0, unknown = 0;
+    expr_side_walk(e, ls, rs, &mask, &unknown);
+    if (unknown) return 0;
+    if (mask == 1) return 1;
+    if (mask == 2) return 2;
+    return 0;
+}
+
+static void split_equi(Expr *on, Schema *ls, Schema *rs, ExprVec *lk, ExprVec *rk, ExprVec *residual) {
+    if (on == nullptr) return;
+    if (on->kind == EX_BINARY && on->op == OP_AND) {
+        split_equi(on->lhs, ls, rs, lk, rk, residual);
+        split_equi(on->rhs, ls, rs, lk, rk, residual);
+        return;
+    }
+    if (on->kind == EX_BINARY && on->op == OP_EQ) {
+        int sl = expr_side(on->lhs, ls, rs);
+        int sr = expr_side(on->rhs, ls, rs);
+        if (sl == 1 && sr == 2) {
+            exprvec_push(lk, on->lhs);
+            exprvec_push(rk, on->rhs);
+            return;
+        }
+        if (sl == 2 && sr == 1) {
+            exprvec_push(lk, on->rhs);
+            exprvec_push(rk, on->lhs);
+            return;
+        }
+    }
+    exprvec_push(residual, on);
+}
+
+static Expr *combine_and(ExprVec *v) {
+    if (v->n == 0) return nullptr;
+    Expr *acc = v->items[0];
+    for (int i = 1; i < v->n; i++) {
+        Expr *b = ex_new(EX_BINARY);
+        b->op = OP_AND;
+        b->lhs = acc;
+        b->rhs = v->items[i];
+        acc = b;
+    }
+    return acc;
+}
+
+static char *join_label_from_expr(Expr *e) {
+    return expr_label(e);
+}
+
+static int build_from(TableRef *first, EngineConfig *cfg, Op **out_op, Schema *out_schema) {
+    Op *cur_op = build_scan(first, cfg, out_schema);
+    if (cur_op == nullptr) return 0;
+    Schema cur = *out_schema;
+    for (TableRef *tr = first->next; tr != nullptr; tr = tr->next) {
+        Schema rs;
+        Op *rop = build_scan(tr, cfg, &rs);
+        if (rop == nullptr) return 0;
+        ExprVec lk, rk, residual;
+        memset(&lk, 0, sizeof(lk));
+        memset(&rk, 0, sizeof(rk));
+        memset(&residual, 0, sizeof(residual));
+        if (tr->nusing > 0) {
+            for (int u = 0; u < tr->nusing; u++) {
+                int li = -1, ri = -1;
+                for (int i = 0; i < cur.ncols; i++) {
+                    if (name_eq_ci(cur.names[i], tr->using_cols[u])) {
+                        li = i;
+                        break;
+                    }
+                }
+                for (int i = 0; i < rs.ncols; i++) {
+                    if (name_eq_ci(rs.names[i], tr->using_cols[u])) {
+                        ri = i;
+                        break;
+                    }
+                }
+                if (li < 0) {
+                    set_err("USING column '%s' not found on the left side of the join", tr->using_cols[u]);
+                    return 0;
+                }
+                if (ri < 0) {
+                    set_err("USING column '%s' not found on the right side of the join", tr->using_cols[u]);
+                    return 0;
+                }
+                Expr *le = ex_new(EX_COL);
+                le->name = qm_strdup(cur.names[li]);
+                if (cur.tables != nullptr) le->qual = cur.tables[li];
+                Expr *re = ex_new(EX_COL);
+                re->name = qm_strdup(rs.names[ri]);
+                if (rs.tables != nullptr) re->qual = rs.tables[ri];
+                exprvec_push(&lk, le);
+                exprvec_push(&rk, re);
+            }
+        } else if (tr->on != nullptr) {
+            split_equi(tr->on, &cur, &rs, &lk, &rk, &residual);
+        }
+        Schema comb = schema_join(&cur, &rs);
+        Op *j = op_new(OP_JOIN);
+        j->child = cur_op;
+        j->right = rop;
+        j->jtype = tr->jtype;
+        j->lschema = cur;
+        j->rschema = rs;
+        j->jnames = comb.names;
+        j->jncols = comb.ncols;
+        if (lk.n > 0) {
+            j->nlkeys = lk.n;
+            j->nrkeys = rk.n;
+            j->lkeys = (Expr **)qm_alloc(sizeof(Expr *) * (size_t)lk.n);
+            j->rkeys = (Expr **)qm_alloc(sizeof(Expr *) * (size_t)rk.n);
+            for (int k = 0; k < lk.n; k++) {
+                j->lkeys[k] = lk.items[k];
+                j->rkeys[k] = rk.items[k];
+                if (!bind_expr(j->lkeys[k], &cur)) return 0;
+                if (!bind_expr(j->rkeys[k], &rs)) return 0;
+            }
+        }
+        Expr *cond = combine_and(&residual);
+        if (cond != nullptr) {
+            if (!bind_expr(cond, &comb)) return 0;
+            j->jcond = cond;
+        }
+        const char *jtname = tr->jtype == 1 ? "left" : (tr->jtype == 2 ? "right" : (tr->jtype == 3 ? "full" : (tr->jtype == 4 ? "cross" : "inner")));
+        char detail[256];
+        if (lk.n > 0) snprintf(detail, sizeof(detail), "hash %s (%d key%s)", jtname, lk.n, lk.n == 1 ? "" : "s");
+        else snprintf(detail, sizeof(detail), "nested loop %s", jtname);
+        PlanNode *pn = plan_new("Join", detail);
+        long lest = cur_op->pn ? cur_op->pn->est_rows : -1;
+        long rest = rop->pn ? rop->pn->est_rows : -1;
+        if (lest >= 0 && rest >= 0) {
+            if (lk.n > 0) {
+                long e = lest * rest / 10;
+                if (e < 1) e = 1;
+                pn->est_rows = e;
+            } else pn->est_rows = lest * rest;
+        }
+        plan_add(pn, cur_op->pn);
+        plan_add(pn, rop->pn);
+        j->pn = pn;
+        cur_op = j;
+        cur = comb;
+
+        if (tr->nusing > 0) {
+            /* drop the right-hand duplicate USING columns */
+            int keep = 0;
+            int *keep_idx = (int *)qm_alloc(sizeof(int) * (size_t)cur.ncols);
+            char **newnames = (char **)qm_alloc(sizeof(char *) * (size_t)cur.ncols);
+            for (int i = 0; i < cur.ncols; i++) {
+                int drop = 0;
+                if (i >= cur.ncols - rs.ncols) {
+                    for (int u = 0; u < tr->nusing; u++) {
+                        if (name_eq_ci(cur.names[i], tr->using_cols[u])) drop = 1;
+                    }
+                }
+                if (!drop) {
+                    keep_idx[keep] = i;
+                    newnames[keep] = cur.names[i];
+                    keep++;
+                }
+            }
+            Op *p = op_new(OP_PROJECT);
+            p->child = cur_op;
+            p->nexprs = keep;
+            p->exprs = (Expr **)qm_alloc(sizeof(Expr *) * (size_t)(keep ? keep : 1));
+            p->out_names = newnames;
+            for (int i = 0; i < keep; i++) {
+                Expr *e = ex_new(EX_COL);
+                e->col_idx = keep_idx[i];
+                e->name = nullptr;
+                p->exprs[i] = e;
+            }
+            PlanNode *ppn = plan_new("Projection", "USING columns");
+            ppn->est_rows = pn->est_rows;
+            plan_add(ppn, pn);
+            p->pn = ppn;
+            cur_op = p;
+            Schema ns;
+            ns.ncols = keep;
+            ns.names = newnames;
+            ns.tables = (char **)qm_alloc(sizeof(char *) * (size_t)(keep ? keep : 1));
+            {
+                int k = 0;
+                for (int i = 0; i < cur.ncols; i++) {
+                    int drop = 0;
+                    if (i >= cur.ncols - rs.ncols) {
+                        for (int u = 0; u < tr->nusing; u++) {
+                            if (name_eq_ci(cur.names[i], tr->using_cols[u])) drop = 1;
+                        }
+                    }
+                    if (!drop) {
+                        ns.tables[k] = cur.tables ? cur.tables[i] : nullptr;
+                        k++;
+                    }
+                }
+            }
+            cur = ns;
+        }
+    }
+    *out_op = cur_op;
+    *out_schema = cur;
+    return 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* rewritten expression validation                                     */
+/* ------------------------------------------------------------------ */
+
+static int check_synthetic_only(Expr *e, const char *colname_out) {
+    if (e == nullptr) return 1;
+    if (e->kind == EX_COL) {
+        if (e->name == nullptr || !(e->name[0] == '_' && e->name[1] == '_')) {
+            snprintf((char *)colname_out, 128, "%s", e->name ? e->name : "?");
+            return 0;
+        }
+        return 1;
+    }
+    if (!check_synthetic_only(e->lhs, colname_out)) return 0;
+    if (!check_synthetic_only(e->rhs, colname_out)) return 0;
+    for (int i = 0; i < e->nargs; i++)
+        if (!check_synthetic_only(e->args[i], colname_out)) return 0;
+    for (int i = 0; i < e->npart; i++)
+        if (!check_synthetic_only(e->part[i], colname_out)) return 0;
+    for (int i = 0; i < e->norder; i++)
+        if (!check_synthetic_only(e->order[i].e, colname_out)) return 0;
+    return 1;
+}
+
+static int eval_const_int(Expr *e, int64_t *out, const char *what) {
+    Batch *b = batch_new(0, 1, 0);
+    Col *c = eval_expr(e, b);
+    if (c == nullptr) return 0;
+    Value v = col_get(c, 0);
+    if (v.t == TY_NULL) {
+        set_err("%s must not be NULL", what);
+        return 0;
+    }
+    if (v.t == TY_STR) {
+        set_err("%s must be an integer", what);
+        return 0;
+    }
+    int64_t iv = v.t == TY_DOUBLE ? (int64_t)v.d : v.i;
+    if (iv < 0) {
+        set_err("%s must be non-negative", what);
+        return 0;
+    }
+    *out = iv;
+    return 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* main planning + execution                                           */
+/* ------------------------------------------------------------------ */
+
+static int build_order_key(SelectStmt *stmt, OrderItem *oi, Schema *cur, ExprVec *proj_exprs, int nsel, SortKey *sk) {
+    Expr *e = oi->e;
+    int reuse = -1;
+    if (e->kind == EX_LIT && (e->lit.t == TY_INT || e->lit.t == TY_BOOL)) {
+        int64_t k = e->lit.i;
+        if (k < 1 || k > nsel) {
+            set_err("ORDER BY position %lld is out of range", (long long)k);
+            return 0;
+        }
+        reuse = (int)k - 1;
+    } else if (e->kind == EX_COL && e->qual == nullptr) {
+        for (int i = 0; i < nsel; i++) {
+            if (stmt->items[i].alias != nullptr && name_eq_ci(stmt->items[i].alias, e->name)) {
+                reuse = i;
+                break;
+            }
+        }
+    }
+    if (reuse >= 0) {
+        exprvec_push(proj_exprs, proj_exprs->items[reuse]);
+    } else {
+        if (!bind_expr(e, cur)) return 0;
+        exprvec_push(proj_exprs, e);
+    }
+    sk->desc = oi->desc;
+    sk->nulls_first = oi->nulls_set ? oi->nulls_first : (oi->desc ? 1 : 0);
+    return 1;
+}
+
+static QueryResult *run_statement(SelectStmt *stmt, EngineConfig *cfg) {
+    Op *cur_op = nullptr;
+    Schema cur;
+    memset(&cur, 0, sizeof(cur));
+    clear_err();
+
+    /* 1. FROM */
+    if (stmt->from != nullptr) {
+        if (!build_from(stmt->from, cfg, &cur_op, &cur)) return nullptr;
+    } else {
+        cur_op = op_new(OP_DUMMY);
+        cur_op->pn = plan_new("Dummy", "one row");
+        cur_op->pn->est_rows = 1;
+        cur.ncols = 0;
+        cur.names = (char **)qm_alloc(sizeof(char *));
+        cur.tables = (char **)qm_alloc(sizeof(char *));
+    }
+
+    /* pre-compute display labels */
+    for (int i = 0; i < stmt->nitems; i++) {
+        SelectItem *it = &stmt->items[i];
+        if (it->label == nullptr) {
+            if (it->alias != nullptr) it->label = it->alias;
+            else if (it->e->kind == EX_STAR) it->label = qm_strdup("*");
+            else if (it->e->kind == EX_COL) it->label = qm_strdup(it->e->name);
+            else it->label = expr_label(it->e);
+        }
+    }
+
+    /* 2. WHERE */
+    if (stmt->where != nullptr) {
+        if (expr_has_agg(stmt->where)) {
+            set_err("aggregate functions are not allowed in WHERE");
+            return nullptr;
+        }
+        if (expr_has_window(stmt->where)) {
+            set_err("window functions are not allowed in WHERE");
+            return nullptr;
+        }
+        if (!bind_expr(stmt->where, &cur)) return nullptr;
+        Op *f = op_new(OP_FILTER);
+        f->child = cur_op;
+        f->pred = stmt->where;
+        PlanNode *pn = plan_new("Filter", expr_label(stmt->where));
+        long ce = cur_op->pn ? cur_op->pn->est_rows : -1;
+        if (ce >= 0) pn->est_rows = ce > 1 ? ce / 2 : ce;
+        plan_add(pn, cur_op->pn);
+        f->pn = pn;
+        cur_op = f;
+    }
+
+    /* 3. aggregation */
+    int need_agg = stmt->ngroup > 0 || stmt->having != nullptr;
+    for (int i = 0; i < stmt->nitems && !need_agg; i++)
+        if (expr_has_agg(stmt->items[i].e)) need_agg = 1;
+    for (int i = 0; i < stmt->norder && !need_agg; i++)
+        if (expr_has_agg(stmt->order[i].e)) need_agg = 1;
+
+    ExprVec groups;
+    memset(&groups, 0, sizeof(groups));
+    ExprVec aggs;
+    memset(&aggs, 0, sizeof(aggs));
+
+    if (need_agg) {
+        for (int i = 0; i < stmt->ngroup; i++) {
+            Expr *g = stmt->group[i];
+            Expr *resolved = nullptr;
+            if (g->kind == EX_LIT && (g->lit.t == TY_INT || g->lit.t == TY_BOOL)) {
+                int64_t k = g->lit.i;
+                if (k < 1 || k > stmt->nitems) {
+                    set_err("GROUP BY position %lld is out of range", (long long)k);
+                    return nullptr;
+                }
+                resolved = stmt->items[k - 1].e;
+            } else if (g->kind == EX_COL && g->qual == nullptr) {
+                /* alias of a select item, unless the name is a real input column */
+                int real = schema_find(&cur, g->name) >= 0;
+                int alias_idx = -1;
+                for (int k = 0; k < stmt->nitems; k++) {
+                    if (stmt->items[k].alias != nullptr && name_eq_ci(stmt->items[k].alias, g->name)) {
+                        alias_idx = k;
+                        break;
+                    }
+                }
+                if (!real && alias_idx >= 0) resolved = stmt->items[alias_idx].e;
+                else resolved = g;
+            } else {
+                resolved = g;
+            }
+            if (resolved->kind == EX_STAR) {
+                set_err("'*' is not allowed in GROUP BY");
+                return nullptr;
+            }
+            if (expr_has_agg(resolved)) {
+                set_err("aggregate functions are not allowed in GROUP BY");
+                return nullptr;
+            }
+            if (!bind_expr(resolved, &cur)) return nullptr;
+            exprvec_push(&groups, resolved);
+        }
+        if (stmt->having != nullptr) {
+            if (expr_has_window(stmt->having)) {
+                set_err("window functions are not allowed in HAVING");
+                return nullptr;
+            }
+            collect_aggs(stmt->having, &aggs);
+        }
+        for (int i = 0; i < stmt->nitems; i++) collect_aggs(stmt->items[i].e, &aggs);
+        for (int i = 0; i < stmt->norder; i++) collect_aggs(stmt->order[i].e, &aggs);
+        for (int i = 0; i < aggs.n; i++) {
+            Expr *a = aggs.items[i];
+            if (a->kind != EX_AGG) continue;
+            for (int k = 0; k < a->nargs; k++) {
+                if (expr_has_agg(a->args[k])) {
+                    set_err("aggregate functions cannot be nested");
+                    return nullptr;
+                }
+                if (expr_has_window(a->args[k])) {
+                    set_err("window functions are not allowed inside aggregate arguments");
+                    return nullptr;
+                }
+                if (!bind_expr(a->args[k], &cur)) return nullptr;
+            }
+        }
+
+        Op *agg = op_new(OP_AGG);
+        agg->child = cur_op;
+        agg->ngexprs = groups.n;
+        agg->gexprs = groups.items;
+        agg->naggs = aggs.n;
+        agg->aggs = (AggSpec *)qm_alloc(sizeof(AggSpec) * (size_t)(aggs.n ? aggs.n : 1));
+        agg->dsets = (DSet *)qm_alloc(sizeof(DSet) * (size_t)(aggs.n ? aggs.n : 1));
+        for (int i = 0; i < aggs.n; i++) {
+            Expr *a = aggs.items[i];
+            agg->aggs[i].func = a->func;
+            agg->aggs[i].distinct = a->agg_distinct;
+            agg->aggs[i].star = a->agg_star;
+            agg->aggs[i].arg = a->nargs > 0 ? a->args[0] : nullptr;
+        }
+        int ncols = groups.n + aggs.n;
+        char **names = (char **)qm_alloc(sizeof(char *) * (size_t)(ncols ? ncols : 1));
+        for (int i = 0; i < groups.n; i++) {
+            char nm[32];
+            snprintf(nm, sizeof(nm), "__g%d", i);
+            names[i] = qm_strdup(nm);
+        }
+        for (int i = 0; i < aggs.n; i++) {
+            char nm[32];
+            snprintf(nm, sizeof(nm), "__a%d", i);
+            names[groups.n + i] = qm_strdup(nm);
+        }
+        agg->aggnames = names;
+        char detail[128];
+        snprintf(detail, sizeof(detail), "(groups=%d, aggregates=%d)", groups.n, aggs.n);
+        PlanNode *pn = plan_new("HashAggregate", detail);
+        long ce = cur_op->pn ? cur_op->pn->est_rows : -1;
+        if (ce >= 0) {
+            if (groups.n == 0) pn->est_rows = 1;
+            else pn->est_rows = ce > 10 ? ce / 10 : 1;
+        }
+        plan_add(pn, cur_op->pn);
+        agg->pn = pn;
+        cur_op = agg;
+
+        Schema ns;
+        ns.ncols = ncols;
+        ns.names = names;
+        ns.tables = (char **)qm_alloc(sizeof(char *) * (size_t)(ncols ? ncols : 1));
+        for (int i = 0; i < ncols; i++) ns.tables[i] = nullptr;
+        cur = ns;
+
+        /* rewrite select, having, order */
+        for (int i = 0; i < stmt->nitems; i++) {
+            stmt->items[i].e = rewrite_aggs(stmt->items[i].e, &groups, &aggs);
+            if (stmt->items[i].e == nullptr) return nullptr;
+        }
+        if (stmt->having != nullptr) {
+            stmt->having = rewrite_aggs(stmt->having, &groups, &aggs);
+            if (stmt->having == nullptr) return nullptr;
+            char bad[128];
+            if (!check_synthetic_only(stmt->having, bad)) {
+                set_err("column '%s' must appear in GROUP BY or be used in an aggregate function", bad);
+                return nullptr;
+            }
+            if (!bind_expr(stmt->having, &cur)) return nullptr;
+            Op *f = op_new(OP_FILTER);
+            f->child = cur_op;
+            f->pred = stmt->having;
+            PlanNode *hpn = plan_new("Having", expr_label(stmt->having));
+            hpn->est_rows = pn->est_rows;
+            plan_add(hpn, pn);
+            f->pn = hpn;
+            cur_op = f;
+        }
+        for (int i = 0; i < stmt->norder; i++) {
+            stmt->order[i].e = rewrite_aggs(stmt->order[i].e, &groups, &aggs);
+            if (stmt->order[i].e == nullptr) return nullptr;
+        }
+    }
+
+    /* validate non-aggregated select items reference real columns */
+    if (need_agg) {
+        for (int i = 0; i < stmt->nitems; i++) {
+            if (stmt->items[i].e->kind == EX_STAR) continue;
+            char bad[128];
+            if (!check_synthetic_only(stmt->items[i].e, bad)) {
+                set_err("column '%s' must appear in GROUP BY or be used in an aggregate function", bad);
+                return nullptr;
+            }
+        }
+        for (int i = 0; i < stmt->norder; i++) {
+            Expr *oe = stmt->order[i].e;
+            if (oe->kind == EX_COL && oe->qual == nullptr) {
+                int is_alias = 0;
+                for (int k = 0; k < stmt->nitems; k++) {
+                    if (stmt->items[k].label != nullptr && name_eq_ci(stmt->items[k].label, oe->name)) is_alias = 1;
+                }
+                if (is_alias) continue;
+            }
+            char bad[128];
+            if (!check_synthetic_only(oe, bad)) {
+                set_err("column '%s' must appear in GROUP BY or be used in an aggregate function", bad);
+                return nullptr;
+            }
+        }
+    }
+
+    /* 4. window functions */
+    ExprVec wins;
+    memset(&wins, 0, sizeof(wins));
+    for (int i = 0; i < stmt->nitems; i++) collect_windows(stmt->items[i].e, &wins);
+    for (int i = 0; i < stmt->norder; i++) collect_windows(stmt->order[i].e, &wins);
+    if (wins.n > 0) {
+        Op *wop = op_new(OP_WINDOW);
+        wop->child = cur_op;
+        wop->nexprs = cur.ncols;
+        wop->out_names = cur.names;
+        wop->nwins = wins.n;
+        wop->wins = (WinSpec *)qm_alloc(sizeof(WinSpec) * (size_t)wins.n);
+        for (int w = 0; w < wins.n; w++) {
+            Expr *we = wins.items[w];
+            if (!bind_expr(we, &cur)) return nullptr;
+            int f = we->func;
+            int nargs = we->nargs;
+            int ok = 1;
+            if (f == WF_ROW_NUMBER || f == WF_RANK || f == WF_DENSE_RANK) ok = nargs == 0;
+            else if (f == WF_NTILE) ok = nargs == 1;
+            else if (f == WF_LAG || f == WF_LEAD) ok = nargs >= 1 && nargs <= 3;
+            else if (f == WF_FIRST_VALUE || f == WF_LAST_VALUE) ok = nargs == 1;
+            else if (f == AG_COUNT) ok = we->agg_star || nargs == 1;
+            else ok = nargs == 1;
+            if (!ok) {
+                set_err("wrong number of arguments for window function %s()", agg_name(f));
+                return nullptr;
+            }
+            if (we->agg_distinct) {
+                set_err("DISTINCT is not supported inside window aggregate functions");
+                return nullptr;
+            }
+            for (int k = 0; k < nargs; k++) {
+                if (expr_has_window(we->args[k])) {
+                    set_err("window functions cannot be nested");
+                    return nullptr;
+                }
+            }
+            wop->wins[w].we = we;
+            wop->wins[w].arge = nargs > 0 ? we->args[0] : nullptr;
+            wop->wins[w].arg2e = nargs > 1 ? we->args[1] : nullptr;
+            wop->wins[w].arg3e = nargs > 2 ? we->args[2] : nullptr;
+        }
+        int ncols = cur.ncols + wins.n;
+        char **names = (char **)qm_alloc(sizeof(char *) * (size_t)ncols);
+        for (int i = 0; i < cur.ncols; i++) names[i] = cur.names[i];
+        for (int w = 0; w < wins.n; w++) {
+            char nm[32];
+            snprintf(nm, sizeof(nm), "__w%d", w);
+            names[cur.ncols + w] = qm_strdup(nm);
+        }
+        wop->aggnames = names;
+        PlanNode *pn = plan_new("Window", "window functions");
+        {
+            char detail[256];
+            detail[0] = 0;
+            int at = 0;
+            for (int w = 0; w < wins.n; w++) {
+                int n = snprintf(detail + at, sizeof(detail) - (size_t)at, "%s%s()", w > 0 ? ", " : "", agg_name(wins.items[w]->func));
+                if (n < 0) break;
+                at += n;
+                if (at > (int)sizeof(detail) - 16) break;
+            }
+            pn->detail = qm_strdup(detail);
+        }
+        long ce = cur_op->pn ? cur_op->pn->est_rows : -1;
+        pn->est_rows = ce;
+        plan_add(pn, cur_op->pn);
+        wop->pn = pn;
+        cur_op = wop;
+
+        for (int i = 0; i < stmt->nitems; i++) {
+            stmt->items[i].e = rewrite_windows(stmt->items[i].e, &wins);
+            if (stmt->items[i].e == nullptr) return nullptr;
+        }
+        for (int i = 0; i < stmt->norder; i++) {
+            stmt->order[i].e = rewrite_windows(stmt->order[i].e, &wins);
+            if (stmt->order[i].e == nullptr) return nullptr;
+        }
+        Schema ns;
+        ns.ncols = ncols;
+        ns.names = names;
+        ns.tables = (char **)qm_alloc(sizeof(char *) * (size_t)ncols);
+        for (int i = 0; i < ncols; i++) ns.tables[i] = i < cur.ncols && cur.tables ? cur.tables[i] : nullptr;
+        cur = ns;
+    }
+
+    /* 5. expand stars against the final pre-projection schema */
+    {
+        SelectItem *expanded = (SelectItem *)qm_alloc(sizeof(SelectItem) * (size_t)(stmt->nitems * (cur.ncols > 0 ? cur.ncols : 1) + 1));
+        int nexp = 0;
+        for (int i = 0; i < stmt->nitems; i++) {
+            SelectItem *it = &stmt->items[i];
+            if (it->e->kind != EX_STAR) {
+                expanded[nexp++] = *it;
+                continue;
+            }
+            int matched = 0;
+            for (int c = 0; c < cur.ncols; c++) {
+                if (it->e->qual != nullptr && !name_eq_ci(cur.tables ? cur.tables[c] : "", it->e->qual)) continue;
+                if (need_agg && !(cur.names[c][0] == '_' && cur.names[c][1] == '_')) {
+                    set_err("column '%s' must appear in GROUP BY or be used in an aggregate function", cur.names[c]);
+                    return nullptr;
+                }
+                Expr *cref = ex_new(EX_COL);
+                cref->name = qm_strdup(cur.names[c]);
+                if (cur.tables != nullptr) cref->qual = cur.tables[c];
+                SelectItem ni;
+                ni.e = cref;
+                ni.alias = qm_strdup(cur.names[c]);
+                ni.label = qm_strdup(cur.names[c]);
+                expanded[nexp++] = ni;
+                matched++;
+            }
+            if (matched == 0) {
+                set_err("unknown table in '%s.*'", it->e->qual ? it->e->qual : "");
+                return nullptr;
+            }
+        }
+        stmt->items = expanded;
+        stmt->nitems = nexp;
+    }
+
+    /* 6. build projection + sort keys */
+    int nsel = stmt->nitems;
+    ExprVec proj;
+    memset(&proj, 0, sizeof(proj));
+    for (int i = 0; i < nsel; i++) {
+        if (!bind_expr(stmt->items[i].e, &cur)) return nullptr;
+        exprvec_push(&proj, stmt->items[i].e);
+    }
+    ExprVec skexprs;
+    memset(&skexprs, 0, sizeof(skexprs));
+    int nsort = stmt->norder;
+    SortKey *skeys = (SortKey *)qm_alloc(sizeof(SortKey) * (size_t)(nsort ? nsort : 1));
+    /* order keys may refer to select expressions directly */
+    for (int i = 0; i < nsort; i++) {
+        Expr *e = stmt->order[i].e;
+        int reuse = -1;
+        if (e->kind == EX_LIT && (e->lit.t == TY_INT || e->lit.t == TY_BOOL)) {
+            int64_t k = e->lit.i;
+            if (k < 1 || k > nsel) {
+                set_err("ORDER BY position %lld is out of range", (long long)k);
+                return nullptr;
+            }
+            reuse = (int)k - 1;
+        } else if (e->kind == EX_COL && e->qual == nullptr) {
+            for (int k = 0; k < nsel; k++) {
+                if (name_eq_ci(stmt->items[k].label, e->name)) {
+                    reuse = k;
+                    break;
+                }
+            }
+        }
+        if (reuse >= 0) {
+            exprvec_push(&skexprs, proj.items[reuse]);
+        } else {
+            if (!bind_expr(e, &cur)) return nullptr;
+            exprvec_push(&skexprs, e);
+        }
+        skeys[i].col = nsel + i;
+        skeys[i].desc = stmt->order[i].desc;
+        skeys[i].nulls_first = stmt->order[i].nulls_set ? stmt->order[i].nulls_first : (stmt->order[i].desc ? 1 : 0);
+    }
+    int total = nsel + nsort;
+    Expr **all_exprs = (Expr **)qm_alloc(sizeof(Expr *) * (size_t)(total ? total : 1));
+    char **all_names = (char **)qm_alloc(sizeof(char *) * (size_t)(total ? total : 1));
+    char **out_names = (char **)qm_alloc(sizeof(char *) * (size_t)(nsel ? nsel : 1));
+    for (int i = 0; i < nsel; i++) {
+        all_exprs[i] = proj.items[i];
+        all_names[i] = stmt->items[i].label;
+        out_names[i] = stmt->items[i].label;
+    }
+    for (int i = 0; i < nsort; i++) {
+        char nm[32];
+        snprintf(nm, sizeof(nm), "__sk%d", i);
+        all_exprs[nsel + i] = skexprs.items[i];
+        all_names[nsel + i] = qm_strdup(nm);
+    }
+
+    /* 7. projection */
+    Op *projop = op_new(OP_PROJECT);
+    projop->child = cur_op;
+    projop->nexprs = total;
+    projop->exprs = all_exprs;
+    projop->out_names = all_names;
+    {
+        Sb sb;
+        sb_init_q(&sb);
+        sb_puts(&sb, "[");
+        for (int i = 0; i < nsel; i++) {
+            if (i > 0) sb_puts(&sb, ", ");
+            sb_puts(&sb, out_names[i]);
+        }
+        sb_puts(&sb, "]");
+        PlanNode *pn = plan_new("Projection", sb.p ? sb.p : "");
+        pn->est_rows = cur_op->pn ? cur_op->pn->est_rows : -1;
+        plan_add(pn, cur_op->pn);
+        projop->pn = pn;
+    }
+    cur_op = projop;
+
+    if (stmt->distinct) {
+        Op *dop = op_new(OP_DISTINCT);
+        dop->child = cur_op;
+        dop->out_names = all_names;
+        dop->dist_nvis = nsel;
+        dop->dist_ntotal = total;
+        PlanNode *pn = plan_new("Distinct", "");
+        long ce = cur_op->pn ? cur_op->pn->est_rows : -1;
+        pn->est_rows = ce >= 0 ? (ce > 1 ? ce / 2 : ce) : -1;
+        plan_add(pn, cur_op->pn);
+        dop->pn = pn;
+        cur_op = dop;
+    }
+    if (nsort > 0) {
+        Op *sop = op_new(OP_SORT);
+        sop->child = cur_op;
+        sop->out_names = all_names;
+        sop->nexprs = total;
+        sop->skeys = skeys;
+        sop->nskeys = nsort;
+        Sb sb;
+        sb_init_q(&sb);
+        sb_puts(&sb, "[");
+        for (int i = 0; i < nsort; i++) {
+            if (i > 0) sb_puts(&sb, ", ");
+            sb_puts(&sb, out_names[skeys[i].col - nsel]);
+            sb_puts(&sb, " ");
+            sb_puts(&sb, skeys[i].desc ? "DESC" : "ASC");
+        }
+        sb_puts(&sb, "]");
+        PlanNode *pn = plan_new("Sort", sb.p ? sb.p : "");
+        pn->est_rows = cur_op->pn ? cur_op->pn->est_rows : -1;
+        plan_add(pn, cur_op->pn);
+        sop->pn = pn;
+        cur_op = sop;
+    }
+    int64_t lim_count = INT64_MAX;
+    int64_t lim_offset = 0;
+    int have_limit = 0;
+    if (stmt->limit != nullptr) {
+        if (!eval_const_int(stmt->limit, &lim_count, "LIMIT")) return nullptr;
+        have_limit = 1;
+    }
+    if (stmt->offset != nullptr) {
+        if (!eval_const_int(stmt->offset, &lim_offset, "OFFSET")) return nullptr;
+        have_limit = 1;
+    }
+    if (have_limit) {
+        Op *lop = op_new(OP_LIMIT);
+        lop->child = cur_op;
+        lop->lim_count = lim_count;
+        lop->lim_offset = lim_offset;
+        char detail[96];
+        if (stmt->limit != nullptr && stmt->offset != nullptr) snprintf(detail, sizeof(detail), "limit %lld offset %lld", (long long)lim_count, (long long)lim_offset);
+        else if (stmt->limit != nullptr) snprintf(detail, sizeof(detail), "limit %lld", (long long)lim_count);
+        else snprintf(detail, sizeof(detail), "offset %lld", (long long)lim_offset);
+        PlanNode *pn = plan_new("Limit", detail);
+        long ce = cur_op->pn ? cur_op->pn->est_rows : -1;
+        if (ce >= 0) pn->est_rows = ce < lim_count ? ce : lim_count;
+        plan_add(pn, cur_op->pn);
+        lop->pn = pn;
+        cur_op = lop;
+    }
+    if (total > nsel) {
+        Op *strip = op_new(OP_PROJECT);
+        strip->child = cur_op;
+        strip->nexprs = nsel;
+        strip->exprs = (Expr **)qm_alloc(sizeof(Expr *) * (size_t)(nsel ? nsel : 1));
+        for (int i = 0; i < nsel; i++) {
+            Expr *e = ex_new(EX_COL);
+            e->col_idx = i;
+            e->name = nullptr;
+            strip->exprs[i] = e;
+        }
+        strip->out_names = out_names;
+        PlanNode *pn = plan_new("Output", "");
+        pn->est_rows = cur_op->pn ? cur_op->pn->est_rows : -1;
+        plan_add(pn, cur_op->pn);
+        strip->pn = pn;
+        cur_op = strip;
+    }
+
+    QueryResult *res = (QueryResult *)qm_alloc(sizeof(QueryResult));
+    res->names = out_names;
+    res->ncols = nsel;
+    res->plan = cur_op->pn;
+    res->explain = stmt->explain;
+
+    if (stmt->explain == 1) {
+        res->table = nullptr;
+        return res;
+    }
+    if (stmt->explain == 2) {
+        cfg->analyze = 1;
+        g_analyze = 1;
+    }
+    /* 8. run */
+    Table *out = materialize(cur_op, out_names, nsel);
+    if (out == nullptr) return nullptr;
+    out->names = out_names;
+    res->table = out;
+    res->rows = out->nrows;
+    return res;
+}
+
+static QueryResult *run_sql(const char *sql, EngineConfig *cfg) {
+    clear_err();
+    g_analyze = 0;
+    Parser p;
+    p_init(&p, sql);
+    if (p.failed) return nullptr;
+    SelectStmt *stmt = parse_statement(&p);
+    if (stmt == nullptr || p.failed) return nullptr;
+    return run_statement(stmt, cfg);
+}
+
+#endif
