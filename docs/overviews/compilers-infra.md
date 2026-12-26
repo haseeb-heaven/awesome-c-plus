@@ -1,6 +1,6 @@
 # Apps — compilers & infrastructure
 
-Six compiler / infrastructure building blocks written in C+ (`.cp`), built with
+Eight compiler / infrastructure building blocks written in C+ (`.cp`), built with
 the C+ compiler `c+` v0.3.3-alpha and released as macOS arm64 binaries under
 `apps/<project>/dist/`.
 
@@ -12,11 +12,13 @@ the C+ compiler `c+` v0.3.3-alpha and released as macOS arm64 binaries under
 | [rivet-actors](../../apps/rivet-actors/) | durable actor runtime: mailboxes, timers, append-only state logs, TCP JSON-lines RPC | 23 | [results.md](../../benchmarks/rivet-actors/results.md) |
 | [stillroom-backend](../../apps/stillroom-backend/) | minimal HTTP/1.1 JSON server with request arenas, items API, bench + stats endpoints | 24 | [results.md](../../benchmarks/stillroom-backend/results.md) |
 | [cformat](../../apps/cformat/) | token-based C+ source formatter: K&R/Allman, spacing, width wrapping, alignment, `--check`/`--diff`/in-place, `// fmt off` | 67 | [results.md](../../benchmarks/cformat/results.md) |
+| [cflex](../../apps/cflex/) | lex/flex-style lexer generator: regex → NFA → DFA (subset construction) → minimized DFA → C+ lexer with longest match and start conditions | 72 | [results.md](../../benchmarks/cflex/results.md) |
+| [cbison](../../apps/cbison/) | yacc/bison-style LALR(1) parser generator: grammar → LR(0) states + LALR lookaheads → conflict reports → C+ parser + header | 71 | [results.md](../../benchmarks/cbison/results.md) |
 
 Run everything:
 
 ```sh
-python3 -m pytest tests/cpython tests/ccplus tests/cplusdb tests/rivet-actors tests/stillroom-backend tests/cformat -q
+python3 -m pytest tests/cpython tests/ccplus tests/cplusdb tests/rivet-actors tests/stillroom-backend tests/cformat tests/cflex tests/cbison -q
 ```
 
 `apps/tools/termshot.m` is a small macOS CoreGraphics/CoreText helper that renders

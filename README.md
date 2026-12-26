@@ -96,8 +96,7 @@ accept `--selftest` to run headless.
 - **Memory safety without a rewrite.** C+ adds deterministic RAII/`drop()`
   cleanup, nullability annotations and a static safety analyser on top of C, and
   still compiles through the host Clang/LLVM backend to native binaries.
-- **Built for real apps, not just demos.** These 30 projects exercise the
-- **Built for real apps, not just demos.** These 39 projects exercise the
+- **Built for real apps, not just demos.** These 42 projects exercise the
   language across parsers, databases, servers, TUIs, native macOS apps, games
   and WebAssembly — with numbers to prove they hold up.
 - **Optional zero-heap stdlib.** When you want C++-style containers
@@ -106,7 +105,7 @@ accept `--selftest` to run headless.
 
 ## Projects
 
-40 projects — 33 under `apps/` and 7 under `games/` — all ✅ shipped, each with a
+42 projects — 35 under `apps/` and 7 under `games/` — all ✅ shipped, each with a
 release build, tests and screenshots (the four newest games ship tests through the
 WASM smoke suite in `tests/wasm/`).
 
@@ -114,6 +113,8 @@ WASM smoke suite in `tests/wasm/`).
 | --- | --- | --- | --- | --- |
 | apps | **[cpython](apps/cpython/README.md)** | Zero-copy C+ Python parser and AST | Parse throughput vs CPython `ast` | ✅ shipped |
 | apps | **[ccplus](apps/ccplus/README.md)** | C11/C17 compiler frontend in Modern C+: preprocessor, lexer, parser, type checker, diagnostics, JSON/IR/C emitters | Frontend throughput vs `clang -fsyntax-only` | ✅ shipped |
+| apps | **[cflex](apps/cflex/README.md)** | Lex/flex-style lexer generator: regex → NFA → DFA → minimized DFA → C+ lexer | DFA generation time and generated lexer throughput vs flex 2.6.4 | ✅ shipped |
+| apps | **[cbison](apps/cbison/README.md)** | Yacc/bison-style LALR(1) parser generator: grammar → LALR tables → C+ parser | Table generation vs GNU Bison 2.3; JSON parse throughput vs CPython | ✅ shipped |
 | apps | **[cplusdb](apps/cplusdb/README.md)** | Single-file Git-style branching database with branch / diff / merge / restore | Branch, diff, merge and restore latency (vs `git` CLI) | ✅ shipped |
 | apps | **[cduck](apps/cduck/README.md)** | Columnar analytical SQL engine over CSV and Parquet (subset): vectorized execution, joins, GROUP BY/HAVING, window functions, EXPLAIN, CLI + embeddable C library | Query time vs SQLite/DuckDB on the same CSV | ✅ shipped |
 | apps | **[cpg](apps/cpg/README.md)** | PostgreSQL-inspired client-server database: v3 wire protocol, MVCC snapshot isolation, B-tree indexes, WAL, md5/SCRAM auth, psql-like CLI | Insert throughput and query latency vs SQLite 3 | ✅ shipped |
@@ -225,6 +226,10 @@ One horizontal reel per group — each cell links to the project README. The row
 <td align="center" valign="top"><a href="apps/cmemcached/README.md"><img src="docs/screenshots/cmemcached/cmemcached-session.png" width="420" alt="cmemcached answering a memcached text protocol session: set, add, append, incr, gets cas, TTL expiry and stats"></a><br><b>cmemcached</b><br><sub>memcached text protocol session</sub></td>
 <td align="center" valign="top"><a href="apps/cmemcached/README.md"><img src="docs/screenshots/cmemcached/cmemcached-benchmark.png" width="420" alt="cmemcached pipelined throughput, latency and memory vs a Python socket baseline"></a><br><b>cmemcached</b><br><sub>throughput, latency and memory vs a Python baseline</sub></td>
 </tr>
+<td align="center" valign="top"><a href="apps/cflex/README.md"><img src="docs/screenshots/cflex/session.png" width="420" alt="cflex selftest, stats and the minimized DFA for the tokens.l example"></a><br><b>cflex</b><br><sub>lex/flex-style lexer generator</sub></td>
+<td align="center" valign="top"><a href="apps/cflex/README.md"><img src="docs/screenshots/cflex/generated-lexer.png" width="420" alt="a generated C+ lexer tokenizing input, plus the 160-rule benchmark spec stats"></a><br><b>cflex</b><br><sub>generated lexer and benchmark spec stats</sub></td>
+<td align="center" valign="top"><a href="apps/cbison/README.md"><img src="docs/screenshots/cbison/session.png" width="420" alt="cbison selftest and the generated calculator parser evaluating expressions"></a><br><b>cbison</b><br><sub>yacc/bison-style LALR(1) parser generator</sub></td>
+<td align="center" valign="top"><a href="apps/cbison/README.md"><img src="docs/screenshots/cbison/states-and-json.png" width="420" alt="cbison grammar stats, LALR(1) states with lookaheads and the JSON validator output"></a><br><b>cbison</b><br><sub>LALR(1) states and the cbison + cflex JSON validator</sub></td>
 </table>
 
 **apps (CLI & devtools)**
@@ -340,6 +345,8 @@ baseline details.
 | --- | --- | --- | --- |
 | **cpython** | In-process lex + parse + AST: **2.452 ms** on a 23 KB / 793-line file (**9.4 MB/s**); full JSON-AST subprocess 10.882 ms | CPython 3.15 `ast.parse` 3.532 ms in-process (**1.44x faster**; 2.54x faster than a CPython subprocess) | [results](benchmarks/cpython/results.md) |
 | **ccplus** | C11/C17 frontend: **17,345 lines/s** and **132,061 tokens/s** over 9,341 lines; the generated 8,017-line file checks in 433.07 ms; 21-case `--selftest` passes | `clang -fsyntax-only` 390.4 ms on the 8,017-line file (**1.11x slower**); small-file total is dominated by clang's startup and SDK headers | [results](benchmarks/ccplus/results.md) |
+| **cflex** | 160-rule spec → 3,066 NFA → 787 minimized DFA states (24 classes, 85,992 B tables) in **191.64 ms**; generated lexer tokenizes 6.4 MB at **26.6 MB/s** (1,138,412 tokens) | flex 2.6.4: 30.09 ms to generate (**6.4x slower**); flex+clang lexer 99.4 MB/s (**3.73x slower**); same token count; 116,088 B vs 52,744 B | [results](benchmarks/cflex/results.md) |
+| **cbison** | 189-rule grammar → **318 LALR(1) states in 11.34 ms**; JSON validator **26.84 ms** for 2.10 MB (**78.2 MB/s**), 51,720 B binary | GNU Bison 2.3 24.96 ms (**2.2x faster**); CPython `json.loads` 87.39 ms (**3.3x faster**) | [results](benchmarks/cbison/results.md) |
 | **cplusdb** | `set` **7.74 ms**, `commit` **17.42 ms**, 500-line `diff` **37.11 ms** (medians); 200 records staged in 1.66 s | `git add` one file 22.53 ms; 200 files with git 4.76 s (**2.9x slower** than cplusdb) | [results](benchmarks/cplusdb/results.md) |
 | **cduck** | 200k-row CSV (8.6 MB): filter+count **279 ms**, GROUP BY **360 ms**, hash-join aggregation **390 ms**, window ranking **486 ms**; ingestion floor 252 ms | SQLite 3.54 in-memory: 13 / 156 / 853 / 78 ms (cduck **0.46x faster** on the join, **1.0x** on distinct+sort, 2–21x slower elsewhere); DuckDB 1.7–43 ms (**6.9–311x slower**) | [results](benchmarks/cduck/results.md) |
 | **cpg** | Durable WAL (fsync per commit): autocommit insert **10,724 rows/s**, bulk transactional insert **53,323 rows/s**, PK point select **102.6 µs**, 5,000-row aggregate **1.26 ms** (medians of 3) | SQLite 3 in-process: 18,521 / 1,042,515 rows/s, 2.30 µs, 0.214 ms (**1.7x–67.5x slower** — TCP client/server vs embedded library) | [results](benchmarks/cpg/results.md) |
