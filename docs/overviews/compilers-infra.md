@@ -1,7 +1,7 @@
 # Apps — compilers & infrastructure
 
 Eleven compiler / infrastructure building blocks written in C+ (`.cp`), built with
-the C+ compiler `c+` v0.3.3-alpha and released as macOS arm64 binaries under
+the C+ compiler `c+` v0.4.0-alpha and released as macOS arm64 binaries under
 `apps/<project>/dist/`.
 
 | Project | What it is | Tests | Benchmark |
