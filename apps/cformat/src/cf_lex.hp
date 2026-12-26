@@ -1,0 +1,354 @@
+/* cformat lexer: C+ tokens (C17 plus the C+ keywords), comments, preprocessor
+ * lines and source positions. The formatter only needs token boundaries, so
+ * this is a pure scanner with no parser and no allocation per token. */
+#ifndef CPLUS_APPS_CFORMAT_LEX_HP
+#define CPLUS_APPS_CFORMAT_LEX_HP
+
+#include <stdint.h>
+#include <string.h>
+#include "cf_util.hp"
+
+enum {
+    CF_TOK_EOF = 0,
+    CF_TOK_IDENT,
+    CF_TOK_NUMBER,
+    CF_TOK_STRING,
+    CF_TOK_CHAR,
+    CF_TOK_PUNCT,
+    CF_TOK_LINE_COMMENT,
+    CF_TOK_BLOCK_COMMENT,
+    CF_TOK_PP
+};
+
+typedef struct CfTok {
+    int kind;
+    size_t off;
+    size_t len;
+    int line;
+    int col;
+    int nl_before;
+    int ws_before;
+} CfTok;
+
+typedef struct CfTokVec {
+    CfTok *items;
+    size_t count;
+    size_t cap;
+} CfTokVec;
+
+typedef struct CfLexError {
+    int line;
+    int col;
+    char msg[96];
+} CfLexError;
+
+static void cf_tokvec_init(CfTokVec *v) {
+    v->items = (CfTok *)0;
+    v->count = 0;
+    v->cap = 0;
+}
+
+static void cf_tokvec_free(CfTokVec *v) {
+    free(v->items);
+    v->items = (CfTok *)0;
+    v->count = 0;
+    v->cap = 0;
+}
+
+static int cf_tokvec_push(CfTokVec *v, CfTok t) {
+    if (v->count == v->cap) {
+        size_t ncap = v->cap == 0u ? 256u : v->cap * 2u;
+        CfTok *next = (CfTok *)realloc(v->items, ncap * sizeof(CfTok));
+        if (next == (CfTok *)0)
+            return -1;
+        v->items = next;
+        v->cap = ncap;
+    }
+    v->items[v->count++] = t;
+    return 0;
+}
+
+static const char *const CF_PUNCTS[] = {
+    "...", "<<=", ">>=", "->*", "##", "<:", ":>", "<%", "%>", "%:",
+    "::", "->", "++", "--", "<<", ">>", "<=", ">=", "==", "!=",
+    "&&", "||", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", ".*",
+    (const char *)0
+};
+
+static int cf_is_ident_start(unsigned char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' ||
+           c == '$' || c >= 0x80u;
+}
+
+static int cf_is_ident_cont(unsigned char c) {
+    return cf_is_ident_start(c) || (c >= '0' && c <= '9');
+}
+
+static int cf_is_digit(unsigned char c) {
+    return c >= '0' && c <= '9';
+}
+
+typedef struct CfScan {
+    const char *src;
+    size_t len;
+    size_t i;
+    int line;
+    int col;
+    int at_bol;
+    CfLexError *err;
+} CfScan;
+
+static void cf_scan_advance(CfScan *s, size_t n) {
+    size_t k;
+    for (k = 0; k < n && s->i < s->len; k++) {
+        if (s->src[s->i] == '\n') {
+            s->line++;
+            s->col = 1;
+        } else {
+            s->col++;
+        }
+        s->i++;
+    }
+}
+
+static void cf_scan_fail(CfScan *s, int line, int col, const char *msg) {
+    if (s->err != (CfLexError *)0 && s->err->msg[0] == 0) {
+        s->err->line = line;
+        s->err->col = col;
+        snprintf(s->err->msg, sizeof(s->err->msg), "%s", msg);
+    }
+}
+
+/* Length of a punctuator at s->i, or 0. */
+static size_t cf_punct_len(const char *src, size_t len, size_t i) {
+    int k;
+    for (k = 0; CF_PUNCTS[k] != (const char *)0; k++) {
+        size_t m = strlen(CF_PUNCTS[k]);
+        if (i + m <= len && memcmp(src + i, CF_PUNCTS[k], m) == 0)
+            return m;
+    }
+    return 0;
+}
+
+/* Consumes one quoted literal starting at the quote character. */
+static size_t cf_scan_quoted(CfScan *s, size_t start_i, char quote,
+                             const char *what) {
+    int sline = s->line;
+    int scol = s->col;
+    cf_scan_advance(s, 1u);
+    while (s->i < s->len) {
+        char c = s->src[s->i];
+        if (c == '\\') {
+            if (s->i + 1u < s->len) {
+                if (s->src[s->i + 1u] == '\n') {
+                    cf_scan_advance(s, 2u);
+                    continue;
+                }
+                if (s->src[s->i + 1u] == '\r' && s->i + 2u < s->len &&
+                    s->src[s->i + 2u] == '\n') {
+                    cf_scan_advance(s, 3u);
+                    continue;
+                }
+                cf_scan_advance(s, 2u);
+                continue;
+            }
+            cf_scan_advance(s, 1u);
+            break;
+        }
+        if (c == quote) {
+            cf_scan_advance(s, 1u);
+            return s->i - start_i;
+        }
+        if (c == '\n') {
+            cf_scan_fail(s, sline, scol, what);
+            return s->i - start_i;
+        }
+        cf_scan_advance(s, 1u);
+    }
+    cf_scan_fail(s, sline, scol, what);
+    return s->i - start_i;
+}
+
+static int cf_lex(const char *src, size_t len, CfTokVec *out,
+                  CfLexError *err) {
+    CfScan s;
+    s.src = src;
+    s.len = len;
+    s.i = 0;
+    s.line = 1;
+    s.col = 1;
+    s.at_bol = 1;
+    s.err = err;
+    if (err != (CfLexError *)0) {
+        err->line = 0;
+        err->col = 0;
+        err->msg[0] = 0;
+    }
+    while (s.i < s.len) {
+        int nl = 0;
+        int ws = 0;
+        /* Whitespace and backslash-newline continuations. */
+        for (;;) {
+            if (s.i >= s.len)
+                break;
+            unsigned char c = (unsigned char)s.src[s.i];
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\v' || c == '\f') {
+                ws = 1;
+                cf_scan_advance(&s, 1u);
+                continue;
+            }
+            if (c == '\n') {
+                ws = 1;
+                nl++;
+                s.at_bol = 1;
+                cf_scan_advance(&s, 1u);
+                continue;
+            }
+            if (c == '\\' && s.i + 1u < s.len && s.src[s.i + 1u] == '\n') {
+                ws = 1;
+                nl++;
+                s.at_bol = 1;
+                cf_scan_advance(&s, 2u);
+                continue;
+            }
+            if (c == '\\' && s.i + 2u < s.len && s.src[s.i + 1u] == '\r' &&
+                s.src[s.i + 2u] == '\n') {
+                ws = 1;
+                nl++;
+                s.at_bol = 1;
+                cf_scan_advance(&s, 3u);
+                continue;
+            }
+            break;
+        }
+        if (s.i >= s.len)
+            break;
+        size_t start = s.i;
+        int sline = s.line;
+        int scol = s.col;
+        unsigned char c = (unsigned char)s.src[s.i];
+        int kind = CF_TOK_PUNCT;
+
+        if (c == '/' && s.i + 1u < s.len && s.src[s.i + 1u] == '/') {
+            while (s.i < s.len && s.src[s.i] != '\n')
+                cf_scan_advance(&s, 1u);
+            kind = CF_TOK_LINE_COMMENT;
+        } else if (c == '/' && s.i + 1u < s.len && s.src[s.i + 1u] == '*') {
+            cf_scan_advance(&s, 2u);
+            int closed = 0;
+            while (s.i < s.len) {
+                if (s.src[s.i] == '*' && s.i + 1u < s.len &&
+                    s.src[s.i + 1u] == '/') {
+                    cf_scan_advance(&s, 2u);
+                    closed = 1;
+                    break;
+                }
+                cf_scan_advance(&s, 1u);
+            }
+            if (!closed)
+                cf_scan_fail(&s, sline, scol, "unterminated block comment");
+            kind = CF_TOK_BLOCK_COMMENT;
+        } else if (c == '#' && s.at_bol) {
+            /* Whole logical preprocessor line, including continuations. */
+            while (s.i < s.len) {
+                char d = s.src[s.i];
+                if (d == '\\' && s.i + 1u < s.len && s.src[s.i + 1u] == '\n') {
+                    cf_scan_advance(&s, 2u);
+                    continue;
+                }
+                if (d == '\\' && s.i + 2u < s.len && s.src[s.i + 1u] == '\r' &&
+                    s.src[s.i + 2u] == '\n') {
+                    cf_scan_advance(&s, 3u);
+                    continue;
+                }
+                if (d == '\n')
+                    break;
+                cf_scan_advance(&s, 1u);
+            }
+            /* A trailing \r before \n on the last line stays trimmed later. */
+            kind = CF_TOK_PP;
+        } else if (c == '"' || c == '\'') {
+            kind = c == '"' ? CF_TOK_STRING : CF_TOK_CHAR;
+            cf_scan_quoted(&s, start, (char)c,
+                           c == '"' ? "unterminated string literal"
+                                    : "unterminated character literal");
+        } else if ((c == 'u' || c == 'U' || c == 'L') &&
+                   s.i + 1u < s.len &&
+                   (s.src[s.i + 1u] == '"' || s.src[s.i + 1u] == '\'')) {
+            char quote = s.src[s.i + 1u];
+            kind = quote == '"' ? CF_TOK_STRING : CF_TOK_CHAR;
+            cf_scan_advance(&s, 1u);
+            cf_scan_quoted(&s, start, quote,
+                           quote == '"' ? "unterminated string literal"
+                                        : "unterminated character literal");
+        } else if (c == 'u' && s.i + 2u < s.len && s.src[s.i + 1u] == '8' &&
+                   (s.src[s.i + 2u] == '"' || s.src[s.i + 2u] == '\'')) {
+            char quote = s.src[s.i + 2u];
+            kind = quote == '"' ? CF_TOK_STRING : CF_TOK_CHAR;
+            cf_scan_advance(&s, 2u);
+            cf_scan_quoted(&s, start, quote,
+                           quote == '"' ? "unterminated string literal"
+                                        : "unterminated character literal");
+        } else if (cf_is_digit(c) ||
+                   (c == '.' && s.i + 1u < s.len &&
+                    cf_is_digit((unsigned char)s.src[s.i + 1u]))) {
+            cf_scan_advance(&s, 1u);
+            while (s.i < s.len) {
+                unsigned char d = (unsigned char)s.src[s.i];
+                if (cf_is_ident_cont(d) || d == '.') {
+                    cf_scan_advance(&s, 1u);
+                    continue;
+                }
+                if ((d == '+' || d == '-') && s.i > start) {
+                    char prev = s.src[s.i - 1u];
+                    if (prev == 'e' || prev == 'E' || prev == 'p' ||
+                        prev == 'P') {
+                        cf_scan_advance(&s, 1u);
+                        continue;
+                    }
+                }
+                break;
+            }
+            kind = CF_TOK_NUMBER;
+        } else if (cf_is_ident_start(c)) {
+            cf_scan_advance(&s, 1u);
+            while (s.i < s.len &&
+                   cf_is_ident_cont((unsigned char)s.src[s.i]))
+                cf_scan_advance(&s, 1u);
+            kind = CF_TOK_IDENT;
+        } else {
+            size_t plen = cf_punct_len(s.src, s.len, s.i);
+            cf_scan_advance(&s, plen > 0u ? plen : 1u);
+            kind = CF_TOK_PUNCT;
+        }
+
+        CfTok t;
+        t.kind = kind;
+        t.off = start;
+        t.len = s.i - start;
+        t.line = sline;
+        t.col = scol;
+        t.nl_before = nl;
+        t.ws_before = ws;
+        if (cf_tokvec_push(out, t) != 0)
+            return -1;
+        s.at_bol = 0;
+        if (kind == CF_TOK_LINE_COMMENT)
+            s.at_bol = 1;
+        if ((err != (CfLexError *)0) && err->msg[0] != 0)
+            return 1;
+    }
+    CfTok eof;
+    eof.kind = CF_TOK_EOF;
+    eof.off = len;
+    eof.len = 0;
+    eof.line = s.line;
+    eof.col = s.col;
+    eof.nl_before = 0;
+    eof.ws_before = 0;
+    if (cf_tokvec_push(out, eof) != 0)
+        return -1;
+    return 0;
+}
+
+#endif

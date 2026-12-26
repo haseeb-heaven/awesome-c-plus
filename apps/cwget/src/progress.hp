@@ -1,0 +1,240 @@
+/* cwget — live progress: bar on a terminal, timestamped records otherwise. */
+#ifndef CWGET_PROGRESS_HP
+#define CWGET_PROGRESS_HP
+
+#include <pthread.h>
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+#include "options.hp"
+#include "state.hp"
+#include "util.hp"
+
+typedef struct Progress {
+    pthread_mutex_t mu;
+    pthread_t tid;
+    int threaded;
+    int stop;
+    int mode;
+    int tty;
+    char label[512];
+    unsigned long long total;
+    unsigned long long done;
+    int seg_count;
+    unsigned long long seg_done[CW_MAX_SEGMENTS];
+    double start_time;
+    double last_time;
+    double last_print;
+    unsigned long long last_done;
+    double speed;
+    int bar_printed;
+    int ticks;
+    /* optional segmented-state persistence, saved from the progress timer */
+    int save_state;
+    char state_path[CW_PATH_MAX];
+    char state_url[CW_URL_MAX];
+    unsigned long long state_total;
+    Segment *segs;
+    int segs_count;
+} Progress;
+
+static void progress_init(Progress *p, int mode, const char *label) {
+    memset(p, 0, sizeof(*p));
+    pthread_mutex_init(&p->mu, NULL);
+    p->mode = mode;
+    p->tty = isatty(STDERR_FILENO) ? 1 : 0;
+    if (mode == CW_PROGRESS_AUTO)
+        p->mode = p->tty ? CW_PROGRESS_BAR : CW_PROGRESS_PLAIN;
+    if (mode == CW_PROGRESS_NONE)
+        p->mode = CW_PROGRESS_NONE;
+    snprintf(p->label, sizeof(p->label), "%s", label != NULL ? label : "");
+    p->speed = 0.0;
+}
+
+static void progress_destroy(Progress *p) {
+    pthread_mutex_destroy(&p->mu);
+}
+
+static void progress_set_total(Progress *p, unsigned long long total) {
+    pthread_mutex_lock(&p->mu);
+    if (total > 0)
+        p->total = total;
+    pthread_mutex_unlock(&p->mu);
+}
+
+static void progress_set_done(Progress *p, unsigned long long done) {
+    pthread_mutex_lock(&p->mu);
+    p->done = done;
+    pthread_mutex_unlock(&p->mu);
+}
+
+static void progress_add(Progress *p, int seg, unsigned long long n) {
+    pthread_mutex_lock(&p->mu);
+    p->done += n;
+    if (seg >= 0 && seg < CW_MAX_SEGMENTS && seg < p->seg_count) {
+        p->seg_done[seg] += n;
+        if (p->segs != NULL && seg < p->segs_count)
+            p->segs[seg].done = p->seg_done[seg];
+    }
+    pthread_mutex_unlock(&p->mu);
+}
+
+static unsigned long long progress_seg_done(Progress *p, int seg) {
+    unsigned long long v = 0;
+    pthread_mutex_lock(&p->mu);
+    if (seg >= 0 && seg < CW_MAX_SEGMENTS)
+        v = p->seg_done[seg];
+    pthread_mutex_unlock(&p->mu);
+    return v;
+}
+
+/* The server ignored a Range request and restarted the body at byte 0. */
+static void progress_rewind(Progress *p) {
+    pthread_mutex_lock(&p->mu);
+    p->done = 0;
+    p->speed = 0.0;
+    p->last_done = 0;
+    p->last_time = cw_now();
+    pthread_mutex_unlock(&p->mu);
+}
+
+static void progress_attach_state(Progress *p, const char *state_path, const char *url,
+                                  unsigned long long total, Segment *segs, int count) {
+    pthread_mutex_lock(&p->mu);
+    snprintf(p->state_path, sizeof(p->state_path), "%s", state_path);
+    snprintf(p->state_url, sizeof(p->state_url), "%s", url);
+    p->state_total = total;
+    p->segs = segs;
+    p->segs_count = count;
+    p->seg_count = count;
+    for (int i = 0; i < count && i < CW_MAX_SEGMENTS; i++)
+        p->seg_done[i] = segs[i].done;
+    p->save_state = 1;
+    pthread_mutex_unlock(&p->mu);
+}
+
+static void progress_render(Progress *p, double t) {
+    char b_done[32];
+    char b_total[32];
+    char b_speed[40];
+    char b_eta[32];
+    double pct = 0.0;
+    double dt = t - p->last_time;
+    double eta = -1.0;
+
+    if (dt >= 0.05) {
+        unsigned long long dd = p->done >= p->last_done ? p->done - p->last_done : 0ULL;
+        double inst = (double)dd / dt;
+        p->speed = p->speed <= 0.0 ? inst : p->speed * 0.6 + inst * 0.4;
+        p->last_time = t;
+        p->last_done = p->done;
+    }
+    if (p->total > 0)
+        pct = 100.0 * (double)p->done / (double)p->total;
+    if (pct > 100.0)
+        pct = 100.0;
+    fmt_bytes(p->done, b_done, sizeof(b_done));
+    fmt_bytes(p->total, b_total, sizeof(b_total));
+    fmt_speed(p->speed, b_speed, sizeof(b_speed));
+    if (p->total > 0 && p->speed > 1.0)
+        eta = (double)(p->total > p->done ? p->total - p->done : 0ULL) / p->speed;
+    fmt_eta(eta, b_eta, sizeof(b_eta));
+
+    if (p->mode == CW_PROGRESS_BAR) {
+        char bar[41];
+        int filled = (int)(pct * 40.0 / 100.0);
+        if (filled < 0)
+            filled = 0;
+        if (filled > 40)
+            filled = 40;
+        for (int i = 0; i < 40; i++)
+            bar[i] = i < filled ? '#' : '-';
+        bar[40] = '\0';
+        if (p->total > 0)
+            fprintf(stderr, "\r\033[K%s [%s] %5.1f%% %s/%s %s", p->label, bar, pct, b_done, b_total, b_speed);
+        else
+            fprintf(stderr, "\r\033[K%s %s %s", p->label, b_done, b_speed);
+        if (p->seg_count > 1)
+            fprintf(stderr, " segs=%d ETA %s", p->seg_count, b_eta);
+        else if (p->total > 0)
+            fprintf(stderr, " ETA %s", b_eta);
+        fflush(stderr);
+        p->bar_printed = 1;
+    } else if (p->mode == CW_PROGRESS_PLAIN) {
+        fprintf(stderr, "PROGRESS label=%s done=%llu total=%llu pct=%.1f speed=%.1f elapsed=%.2f\n",
+                p->label, p->done, p->total, pct, p->speed, t - p->start_time);
+        fflush(stderr);
+    }
+}
+
+static void *progress_thread(void *arg) {
+    Progress *p = (Progress *)arg;
+    for (;;) {
+        struct timespec ts;
+        double t;
+        ts.tv_sec = 0;
+        ts.tv_nsec = 100L * 1000L * 1000L;
+        nanosleep(&ts, NULL);
+        pthread_mutex_lock(&p->mu);
+        if (p->stop) {
+            pthread_mutex_unlock(&p->mu);
+            break;
+        }
+        p->ticks++;
+        t = cw_now();
+        if (p->save_state && p->segs != NULL && (p->ticks % 2) == 0)
+            (void)state_write(p->state_path, p->state_url, p->state_total, p->segs, p->segs_count);
+        if (p->mode != CW_PROGRESS_NONE) {
+            if (p->mode == CW_PROGRESS_BAR || t - p->last_print >= 1.0) {
+                progress_render(p, t);
+                p->last_print = t;
+            }
+        }
+        pthread_mutex_unlock(&p->mu);
+    }
+    return NULL;
+}
+
+static void progress_detach_state(Progress *p) {
+    pthread_mutex_lock(&p->mu);
+    p->save_state = 0;
+    p->segs = NULL;
+    p->segs_count = 0;
+    pthread_mutex_unlock(&p->mu);
+}
+
+static void progress_start(Progress *p) {
+    p->stop = 0;
+    p->bar_printed = 0;
+    p->speed = 0.0;
+    p->start_time = cw_now();
+    p->last_time = p->start_time;
+    p->last_print = p->start_time;
+    if (p->mode == CW_PROGRESS_NONE && !p->save_state)
+        return;
+    if (pthread_create(&p->tid, NULL, progress_thread, p) == 0)
+        p->threaded = 1;
+}
+
+static void progress_stop(Progress *p) {
+    if (p->threaded) {
+        pthread_mutex_lock(&p->mu);
+        p->stop = 1;
+        pthread_mutex_unlock(&p->mu);
+        pthread_join(p->tid, NULL);
+        p->threaded = 0;
+    }
+    if (p->mode == CW_PROGRESS_PLAIN && (p->done > 0 || p->total > 0)) {
+        pthread_mutex_lock(&p->mu);
+        progress_render(p, cw_now());
+        pthread_mutex_unlock(&p->mu);
+    }
+    if (p->bar_printed) {
+        fprintf(stderr, "\r\033[K");
+        fflush(stderr);
+        p->bar_printed = 0;
+    }
+}
+
+#endif

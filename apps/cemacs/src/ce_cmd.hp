@@ -1,0 +1,2308 @@
+/* ce_cmd.hp — command registry, keymaps, minibuffer state machine, commands. */
+#ifndef CE_CMD_HP
+#define CE_CMD_HP
+
+#include "ce_lisp.hp"
+
+#define KEY_CTRL 1
+#define KEY_META 2
+
+enum {
+    K_NONE = 0xE000,
+    K_RET,
+    K_TAB,
+    K_ESC,
+    K_BACKSPACE,
+    K_UP,
+    K_DOWN,
+    K_LEFT,
+    K_RIGHT,
+    K_HOME,
+    K_END,
+    K_PGUP,
+    K_PGDN,
+    K_INS,
+    K_DEL,
+    K_F1,
+    K_F2,
+    K_F3,
+    K_F4,
+    K_F5,
+    K_F6,
+    K_F7,
+    K_F8,
+    K_F9,
+    K_F10,
+    K_F11,
+    K_F12
+};
+
+typedef struct {
+    uint32_t cp;
+    int mods;
+} Key;
+
+static bool key_is_special(const Key *k) {
+    return k->cp >= K_NONE;
+}
+
+static const char *key_special_name(uint32_t cp) {
+    switch (cp) {
+    case K_RET: return "RET";
+    case K_TAB: return "TAB";
+    case K_ESC: return "ESC";
+    case K_BACKSPACE: return "BS";
+    case K_UP: return "UP";
+    case K_DOWN: return "DOWN";
+    case K_LEFT: return "LEFT";
+    case K_RIGHT: return "RIGHT";
+    case K_HOME: return "HOME";
+    case K_END: return "END";
+    case K_PGUP: return "PGUP";
+    case K_PGDN: return "PGDN";
+    case K_INS: return "INS";
+    case K_DEL: return "DEL";
+    case K_F1: return "F1";
+    case K_F2: return "F2";
+    case K_F3: return "F3";
+    case K_F4: return "F4";
+    case K_F5: return "F5";
+    case K_F6: return "F6";
+    case K_F7: return "F7";
+    case K_F8: return "F8";
+    case K_F9: return "F9";
+    case K_F10: return "F10";
+    case K_F11: return "F11";
+    case K_F12: return "F12";
+    default: return "?";
+    }
+}
+
+static void key_token(const Key *k, char *out, size_t n) {
+    char base[16];
+    if (key_is_special(k)) {
+        snprintf(base, sizeof base, "%s", key_special_name(k->cp));
+    } else if (k->cp == ' ') {
+        snprintf(base, sizeof base, "SPC");
+    } else if (k->cp == '\\') {
+        snprintf(base, sizeof base, "\\");
+    } else {
+        int len = utf8_encode(k->cp, base);
+        base[len] = 0;
+    }
+    char pre[8];
+    pre[0] = 0;
+    if (k->mods & KEY_CTRL) strncat(pre, "C-", sizeof pre - strlen(pre) - 1);
+    if (k->mods & KEY_META) strncat(pre, "M-", sizeof pre - strlen(pre) - 1);
+    snprintf(out, n, "%s%s", pre, base);
+}
+
+static bool key_parse_chord(const char *tok, Key *k) {
+    memset(k, 0, sizeof *k);
+    const char *s = tok;
+    if (strncasecmp(s, "C-", 2) == 0) {
+        k->mods |= KEY_CTRL;
+        s += 2;
+    }
+    if (strncasecmp(s, "M-", 2) == 0) {
+        k->mods |= KEY_META;
+        s += 2;
+    }
+    if (strncasecmp(s, "C-", 2) == 0) {
+        k->mods |= KEY_CTRL;
+        s += 2;
+    }
+    static const struct { const char *name; uint32_t cp; } specials[] = {
+        {"RET", K_RET}, {"ENTER", K_RET}, {"TAB", K_TAB}, {"ESC", K_ESC},
+        {"BS", K_BACKSPACE}, {"BACKSPACE", K_BACKSPACE}, {"UP", K_UP}, {"DOWN", K_DOWN},
+        {"LEFT", K_LEFT}, {"RIGHT", K_RIGHT}, {"HOME", K_HOME}, {"END", K_END},
+        {"PGUP", K_PGUP}, {"PGDN", K_PGDN}, {"INS", K_INS}, {"DEL", K_DEL},
+        {"F1", K_F1}, {"F2", K_F2}, {"F3", K_F3}, {"F4", K_F4}, {"F5", K_F5},
+        {"F6", K_F6}, {"F7", K_F7}, {"F8", K_F8}, {"F9", K_F9}, {"F10", K_F10},
+        {"F11", K_F11}, {"F12", K_F12}, {"SPC", ' '}, {"SPACE", ' '},
+        {NULL, 0}
+    };
+    for (int i = 0; specials[i].name; i++) {
+        if (strcasecmp(s, specials[i].name) == 0) {
+            k->cp = specials[i].cp;
+            return true;
+        }
+    }
+    if (s[0] == 0) return false;
+    uint32_t cp;
+    int n = utf8_decode(s, strlen(s), &cp);
+    if (s[n] != 0) return false; /* more than one literal character */
+    if (k->mods & KEY_CTRL) {
+        if (cp >= 'A' && cp <= 'Z') cp = cp - 'A' + 'a';
+        if (cp == ' ') cp = 0;
+    }
+    k->cp = cp;
+    return true;
+}
+
+/* ---- command ids --------------------------------------------------------- */
+
+enum {
+    CMD_FORWARD_CHAR = 0, CMD_BACKWARD_CHAR, CMD_NEXT_LINE, CMD_PREVIOUS_LINE,
+    CMD_BEGINNING_OF_LINE, CMD_END_OF_LINE, CMD_FORWARD_WORD, CMD_BACKWARD_WORD,
+    CMD_BEGINNING_OF_BUFFER, CMD_END_OF_BUFFER, CMD_GOTO_LINE, CMD_SCROLL_UP, CMD_SCROLL_DOWN,
+    CMD_FORWARD_PARAGRAPH, CMD_BACKWARD_PARAGRAPH,
+    CMD_NEWLINE, CMD_NEWLINE_AND_INDENT, CMD_DELETE_CHAR, CMD_BACKWARD_DELETE_CHAR,
+    CMD_KILL_LINE, CMD_KILL_WORD, CMD_BACKWARD_KILL_WORD, CMD_KILL_REGION, CMD_COPY_REGION,
+    CMD_YANK, CMD_OPEN_LINE, CMD_TRANSPOSE_CHARS, CMD_UPCASE_WORD, CMD_DOWNCASE_WORD,
+    CMD_CAPITALIZE_WORD, CMD_INDENT_LINE, CMD_UNDO, CMD_REDO, CMD_SET_MARK, CMD_EXCHANGE_POINT_AND_MARK,
+    CMD_MARK_WHOLE_BUFFER, CMD_JOIN_LINE, CMD_COMMENT_DWIM, CMD_FILL_PARAGRAPH,
+    CMD_FIND_FILE, CMD_SAVE_BUFFER, CMD_WRITE_FILE, CMD_SWITCH_BUFFER, CMD_KILL_BUFFER, CMD_LIST_BUFFERS,
+    CMD_REVERT_BUFFER, CMD_INSERT_FILE, CMD_SAVE_BUFFERS_KILL_EMACS,
+    CMD_SPLIT_WINDOW_BELOW, CMD_SPLIT_WINDOW_RIGHT, CMD_DELETE_WINDOW, CMD_DELETE_OTHER_WINDOWS,
+    CMD_OTHER_WINDOW, CMD_BALANCE_WINDOWS,
+    CMD_ISEARCH_FORWARD, CMD_ISEARCH_BACKWARD, CMD_QUERY_REPLACE, CMD_REPLACE_STRING,
+    CMD_DIRED, CMD_DIRED_UP, CMD_DIRED_REFRESH, CMD_DIRED_NEXT, CMD_DIRED_PREV, CMD_DIRED_TOGGLE_MARK,
+    CMD_DIRED_UNMARK_ALL, CMD_DIRED_FIND_FILE, CMD_DIRED_DELETE, CMD_DIRED_EXECUTE, CMD_DIRED_RENAME,
+    CMD_DIRED_MKDIR,
+    CMD_CPLUS_MODE, CMD_PYTHON_MODE, CMD_MARKDOWN_MODE, CMD_JSON_MODE, CMD_TEXT_MODE, CMD_FUNDAMENTAL_MODE,
+    CMD_TOGGLE_LINE_NUMBERS, CMD_TOGGLE_AUTO_FILL, CMD_TOGGLE_OVERWRITE, CMD_TOGGLE_WHITESPACE,
+    CMD_TOGGLE_COLUMN_NUMBERS, CMD_TOGGLE_READ_ONLY, CMD_TOGGLE_SYNTAX_HIGHLIGHT,
+    CMD_DESCRIBE_COMMAND, CMD_DESCRIBE_KEY, CMD_DESCRIBE_VARIABLE, CMD_LIST_COMMANDS, CMD_HELP_CHEATSHEET,
+    CMD_ABOUT, CMD_EVAL_EXPRESSION, CMD_LOAD_FILE, CMD_SHELL_COMMAND, CMD_KEYBOARD_QUIT,
+    CMD_NBUILTIN
+};
+
+typedef struct {
+    const char *name;
+    const char *doc;
+} CmdDef;
+
+static const CmdDef CMD_DEFS[CMD_NBUILTIN] = {
+    {"forward-char", "Move point one character forward."},
+    {"backward-char", "Move point one character backward."},
+    {"next-line", "Move point down one line."},
+    {"previous-line", "Move point up one line."},
+    {"beginning-of-line", "Move point to the beginning of the current line."},
+    {"end-of-line", "Move point to the end of the current line."},
+    {"forward-word", "Move point to the end of the next word."},
+    {"backward-word", "Move point to the start of the previous word."},
+    {"beginning-of-buffer", "Move point to the start of the buffer."},
+    {"end-of-buffer", "Move point to the end of the buffer."},
+    {"goto-line", "Prompt for a line number and move point there."},
+    {"scroll-up", "Scroll the current window one screen forward."},
+    {"scroll-down", "Scroll the current window one screen backward."},
+    {"forward-paragraph", "Move to the start of the next paragraph."},
+    {"backward-paragraph", "Move to the start of the previous paragraph."},
+    {"newline", "Insert a newline at point."},
+    {"newline-and-indent", "Insert a newline and indent like the previous line."},
+    {"delete-char", "Delete the character after point."},
+    {"backward-delete-char", "Delete the character before point."},
+    {"kill-line", "Kill from point to the end of the line (or the newline at EOL)."},
+    {"kill-word", "Kill from point to the end of the current word."},
+    {"backward-kill-word", "Kill from point back to the start of the current word."},
+    {"kill-region", "Kill the region between mark and point."},
+    {"copy-region", "Copy the region between mark and point to the kill ring."},
+    {"yank", "Insert the most recently killed text at point."},
+    {"open-line", "Insert a newline without moving point."},
+    {"transpose-chars", "Swap the characters around point."},
+    {"upcase-word", "Uppercase the word after point."},
+    {"downcase-word", "Lowercase the word after point."},
+    {"capitalize-word", "Capitalize the word after point."},
+    {"indent-line", "Indent the current line (or insert an indent at point)."},
+    {"undo", "Undo the last editing command."},
+    {"redo", "Redo the last undone command."},
+    {"set-mark", "Set the mark at point."},
+    {"exchange-point-and-mark", "Swap point and mark."},
+    {"mark-whole-buffer", "Select the whole buffer."},
+    {"join-line", "Join the current line with the previous one."},
+    {"comment-dwim", "Toggle a line comment on the current line."},
+    {"fill-paragraph", "Reflow the paragraph around point to fill-column."},
+    {"find-file", "Visit a file (prompts for a path)."},
+    {"save-buffer", "Save the current buffer to its file."},
+    {"write-file", "Save the current buffer to a new file."},
+    {"switch-buffer", "Switch the current window to another buffer."},
+    {"kill-buffer", "Close the current buffer."},
+    {"list-buffers", "Show the buffer list."},
+    {"revert-buffer", "Reload the current buffer from disk."},
+    {"insert-file", "Insert the contents of a file at point."},
+    {"save-buffers-kill-emacs", "Quit cemacs when no modified buffers remain."},
+    {"split-window-below", "Split the current window into upper and lower windows."},
+    {"split-window-right", "Split the current window into left and right windows."},
+    {"delete-window", "Close the current window."},
+    {"delete-other-windows", "Make the current window the only one."},
+    {"other-window", "Move to the next window."},
+    {"balance-windows", "Redistribute the window sizes evenly."},
+    {"isearch-forward", "Incremental search forward."},
+    {"isearch-backward", "Incremental search backward."},
+    {"query-replace", "Interactive replace with y/n/!/q answers."},
+    {"replace-string", "Replace all occurrences of a string."},
+    {"dired", "Open a directory listing."},
+    {"dired-up-directory", "Go to the parent directory."},
+    {"dired-refresh", "Re-read the directory listing."},
+    {"dired-next", "Move to the next directory entry."},
+    {"dired-prev", "Move to the previous directory entry."},
+    {"dired-toggle-mark", "Mark the entry at point and move down."},
+    {"dired-unmark-all", "Remove all marks."},
+    {"dired-find-file", "Open the entry at point."},
+    {"dired-delete", "Mark the entry at point for deletion."},
+    {"dired-execute", "Delete the marked entries (asks for confirmation)."},
+    {"dired-rename", "Rename the entry at point."},
+    {"dired-create-directory", "Create a directory in the current listing."},
+    {"cplus-mode", "Switch the buffer to C+ mode."},
+    {"python-mode", "Switch the buffer to Python mode."},
+    {"markdown-mode", "Switch the buffer to Markdown mode."},
+    {"json-mode", "Switch the buffer to JSON mode."},
+    {"text-mode", "Switch the buffer to Text mode."},
+    {"fundamental-mode", "Switch the buffer to Fundamental mode."},
+    {"line-number-mode", "Toggle the line-number gutter."},
+    {"auto-fill-mode", "Toggle automatic word wrapping at fill-column."},
+    {"overwrite-mode", "Toggle overwrite mode."},
+    {"whitespace-mode", "Toggle trailing-whitespace highlighting."},
+    {"column-number-mode", "Toggle the column number in the mode line."},
+    {"read-only-mode", "Toggle whether the buffer can be edited."},
+    {"syntax-highlight-mode", "Toggle syntax highlighting."},
+    {"describe-command", "Show the documentation for a command."},
+    {"describe-key", "Show which command a key sequence runs."},
+    {"describe-variable", "Show the value of an editor variable."},
+    {"list-commands", "List every registered command."},
+    {"help-cheatsheet", "Show the keybinding cheatsheet."},
+    {"about-cemacs", "Show version and build information."},
+    {"eval-expression", "Evaluate a C+ mini-language expression."},
+    {"load-file", "Evaluate a C+ mini-language file."},
+    {"shell-command", "Run a shell command and show its output."},
+    {"keyboard-quit", "Cancel the current command or prefix key."}
+};
+
+static Cmd *cmd_find(Editor *ed, const char *name) {
+    for (int i = 0; i < ed->ncmds; i++) {
+        if (strcmp(ed->cmds[i].name, name) == 0) return &ed->cmds[i];
+    }
+    return NULL;
+}
+
+static void cmd_register(Editor *ed, const char *name, const char *doc, int fn_id) {
+    if (cmd_find(ed, name)) return;
+    if (ed->ncmds == ed->cmdcap) {
+        ed->cmdcap = ed->cmdcap ? ed->cmdcap * 2 : 128;
+        ed->cmds = (Cmd *)xrealloc(ed->cmds, (size_t)ed->cmdcap * sizeof(Cmd));
+    }
+    Cmd *c = &ed->cmds[ed->ncmds++];
+    memset(c, 0, sizeof *c);
+    snprintf(c->name, sizeof c->name, "%s", name);
+    snprintf(c->doc, sizeof c->doc, "%s", doc);
+    c->user = false;
+    c->src_id = -1;
+    c->fn_id = fn_id;
+}
+
+/* ---- editing helpers ----------------------------------------------------- */
+
+static Window *cur_win(Editor *ed) {
+    return (ed->active) ? ed->active->win : NULL;
+}
+
+static Buffer *cur_buf(Editor *ed) {
+    Window *w = cur_win(ed);
+    return w ? w->buf : NULL;
+}
+
+static bool can_edit(Editor *ed) {
+    Buffer *b = cur_buf(ed);
+    if (!b) return false;
+    if (b->readonly) {
+        ed_error(ed, "Buffer is read-only: %s", b->name);
+        return false;
+    }
+    return true;
+}
+
+static int utf8_step_fwd(const Buffer *b, int pos) {
+    if ((size_t)pos >= b->len) return pos;
+    uint32_t cp;
+    int n = utf8_decode(b->text + pos, b->len - (size_t)pos, &cp);
+    return pos + n;
+}
+
+static int utf8_step_back(const Buffer *b, int pos) {
+    if (pos <= 0) return 0;
+    int i = pos - 1;
+    while (i > 0 && ((unsigned char)b->text[i] & 0xC0) == 0x80) i--;
+    return i;
+}
+
+static bool is_word_char(unsigned char c) {
+    return isalnum(c) || c == '_';
+}
+
+static int word_end_fwd(const Buffer *b, int pos) {
+    int i = pos;
+    while ((size_t)i < b->len && !is_word_char((unsigned char)b->text[i])) i++;
+    while ((size_t)i < b->len && is_word_char((unsigned char)b->text[i])) i++;
+    return i;
+}
+
+static int word_start_back(const Buffer *b, int pos) {
+    int i = pos;
+    while (i > 0 && !is_word_char((unsigned char)b->text[i - 1])) i--;
+    while (i > 0 && is_word_char((unsigned char)b->text[i - 1])) i--;
+    return i;
+}
+
+static int count_chars_n(const char *s, size_t n) {
+    int c = 0;
+    for (size_t i = 0; i < n; i++)
+        if (((unsigned char)s[i] & 0xC0) != 0x80) c++;
+    return c;
+}
+
+static void self_insert(Editor *ed, uint32_t cp) {
+    Window *w = cur_win(ed);
+    Buffer *b = cur_buf(ed);
+    if (!w || !b || !can_edit(ed)) return;
+    char enc[8];
+    int n = utf8_encode(cp, enc);
+    if (ed->overwrite_mode && (size_t)w->point < b->len && b->text[w->point] != '\n') {
+        int nxt = utf8_step_fwd(b, w->point);
+        edit_delete(ed, b, w->point, (size_t)(nxt - w->point));
+    }
+    edit_insert(ed, b, w->point, enc, (size_t)n);
+    w->point += n;
+    if (ed->auto_fill && cp == ' ') {
+        int ls = line_start_of(b, w->point);
+        int col = count_chars_n(b->text + ls, (size_t)(w->point - ls));
+        if (col > ed->fill_column) {
+            int cut = w->point;
+            while (cut > ls && b->text[cut - 1] == ' ') cut--;
+            edit_delete(ed, b, cut, (size_t)(w->point - cut));
+            edit_insert(ed, b, cut, "\n", 1);
+            w->point = cut + 1;
+        }
+    }
+}
+
+/* ---- window helpers ------------------------------------------------------ */
+
+static void win_activate_first(Editor *ed) {
+    WinNode *arr[64];
+    int n = 0;
+    win_collect_leaves(ed->root, arr, &n, 64);
+    if (n > 0) ed->active = arr[0];
+}
+
+static void cmd_do_split(Editor *ed, bool side_by_side) {
+    WinNode *cur = ed->active;
+    if (!cur || !cur->leaf) return;
+    Window *ow = cur->win;
+    WinNode *a = win_make_node(ow->buf);
+    free(a->win);
+    a->win = ow;
+    WinNode *c = win_make_node(ow->buf);
+    c->win->point = ow->point;
+    c->win->mark = ow->mark;
+    c->win->top_line = ow->top_line;
+    cur->leaf = false;
+    cur->a = a;
+    cur->b = c;
+    cur->side_by_side = side_by_side;
+    cur->win = NULL;
+    ed->active = a;
+    win_layout(ed->root, 0, 0, ed->screen_w, ed->screen_h - 1);
+}
+
+static void cmd_do_delete_window(Editor *ed) {
+    if (!ed->active) return;
+    if (ed->active == ed->root) {
+        ed_error(ed, "Cannot delete the only window");
+        return;
+    }
+    WinNode *target = ed->active;
+    if (ed->root && !ed->root->leaf) {
+        win_reduce_delete(ed->root, target);
+    }
+    win_activate_first(ed);
+    win_layout(ed->root, 0, 0, ed->screen_w, ed->screen_h - 1);
+}
+
+/* ---- prompt plumbing ----------------------------------------------------- */
+
+static void mini_start(Editor *ed, MiniKind kind, const char *prompt, const char *initial) {
+    MiniState *m = &ed->mini;
+    m->kind = kind;
+    m->chain = MINI_NONE;
+    snprintf(m->prompt, sizeof m->prompt, "%s", prompt);
+    snprintf(m->input, sizeof m->input, "%s", initial ? initial : "");
+    m->ilen = (int)strlen(m->input);
+    m->icur = m->ilen;
+}
+
+static void mini_clear(Editor *ed) {
+    MiniState *m = &ed->mini;
+    m->kind = MINI_NONE;
+    m->chain = MINI_NONE;
+    m->qr_active = false;
+    m->ilen = 0;
+    m->icur = 0;
+    m->input[0] = 0;
+    ed->hl_len = 0;
+}
+
+static void mini_set_input(MiniState *m, const char *s) {
+    snprintf(m->input, sizeof m->input, "%s", s);
+    m->ilen = (int)strlen(m->input);
+    m->icur = m->ilen;
+}
+
+static void default_dir(Editor *ed, char *out, size_t outsz) {
+    Buffer *b = cur_buf(ed);
+    if (b && b->path[0]) {
+        char d[2048];
+        path_dir(b->path, d, sizeof d);
+        snprintf(out, outsz, "%s/", d);
+        return;
+    }
+    if (b && b->is_dired) {
+        snprintf(out, outsz, "%s%s", b->dired_dir, b->dired_dir[strlen(b->dired_dir) - 1] == '/' ? "" : "/");
+        return;
+    }
+    char cwd[1024];
+    if (getcwd(cwd, sizeof cwd) == NULL) cwd[0] = 0;
+    snprintf(out, outsz, "%s%s", cwd, cwd[0] ? "/" : "");
+}
+
+static Buffer *help_buffer(Editor *ed, const char *name) {
+    Buffer *hb = ed_find_buffer_name(ed, name);
+    if (!hb) hb = buf_new(ed, name);
+    hb->len = 0;
+    if (hb->text) hb->text[0] = 0;
+    hb->path[0] = 0;
+    hb->is_dired = false;
+    hb->readonly = true;
+    hb->modified = false;
+    buf_set_mode(hb, "help");
+    return hb;
+}
+
+static void help_append(Buffer *hb, const char *fmt, ...) {
+    char tmp[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(tmp, sizeof tmp, fmt, ap);
+    va_end(ap);
+    if (n < 0) return;
+    size_t k = (size_t)n;
+    if (k >= sizeof tmp) k = sizeof tmp - 1;
+    buf_insert_raw(hb, (int)hb->len, tmp, k);
+    hb->modified = false;
+}
+
+static void help_show(Editor *ed, Buffer *hb, int point) {
+    ed_show_buffer(ed, hb, point);
+}
+
+/* ---- search -------------------------------------------------------------- */
+
+static void isearch_refresh(Editor *ed, bool forward, bool from_origin) {
+    Window *w = cur_win(ed);
+    Buffer *b = cur_buf(ed);
+    MiniState *m = &ed->mini;
+    if (!w || !b) return;
+    if (m->ilen == 0) {
+        w->point = m->search_origin;
+        ed->hl_len = 0;
+        return;
+    }
+    int start;
+    if (from_origin) start = forward ? m->search_origin : m->search_origin;
+    else start = forward ? (ed->hl_len > 0 ? ed->hl_pos + 1 : m->search_origin) : (ed->hl_pos > 0 ? ed->hl_pos : m->search_origin);
+    int hit;
+    if (forward) hit = buf_find_from(b, m->input, (size_t)m->ilen, start, true);
+    else {
+        int frm = from_origin ? m->search_origin : ed->hl_pos;
+        hit = buf_find_back(b, m->input, (size_t)m->ilen, frm, true);
+    }
+    if (hit < 0) {
+        ed_error(ed, "Search failed: %s", m->input);
+        return;
+    }
+    ed->hl_pos = hit;
+    ed->hl_len = m->ilen;
+    w->point = hit;
+    snprintf(ed->echo, sizeof ed->echo, "%s%s", forward ? "I-search: " : "I-search backward: ", m->input);
+    ed->echo_error = false;
+}
+
+static void start_isearch(Editor *ed, bool forward) {
+    Window *w = cur_win(ed);
+    if (!w) return;
+    MiniState *m = &ed->mini;
+    m->search_origin = w->point;
+    m->search_origin_mark = w->mark;
+    m->search_origin_mark_active = w->mark_active;
+    ed->hl_pos = w->point;
+    ed->hl_len = 0;
+    mini_start(ed, forward ? MINI_ISEARCH_FWD : MINI_ISEARCH_BWD, forward ? "I-search: " : "I-search backward: ", "");
+}
+
+/* ---- query replace ------------------------------------------------------- */
+
+static void query_replace_step(Editor *ed, int from_pos) {
+    Window *w = cur_win(ed);
+    Buffer *b = cur_buf(ed);
+    MiniState *m = &ed->mini;
+    if (!w || !b) return;
+    size_t fl = strlen(m->qr_from);
+    if (fl == 0) {
+        m->qr_active = false;
+        mini_clear(ed);
+        return;
+    }
+    int hit = buf_find_from(b, m->qr_from, fl, from_pos, false);
+    if (hit < 0) {
+        ed_message(ed, "Replaced %d occurrence%s", m->qr_count, m->qr_count == 1 ? "" : "s");
+        m->qr_active = false;
+        mini_clear(ed);
+        return;
+    }
+    m->qr_pos = hit;
+    m->qr_active = true;
+    w->point = hit;
+    mini_start(ed, MINI_QR_ASK, "Query replace (y/n/!/q): ", "");
+    m->qr_active = true;
+    ed->hl_pos = hit;
+    ed->hl_len = (int)fl;
+    ed_message(ed, "Query replacing %s with %s", m->qr_from, m->qr_to);
+}
+
+static void query_replace_apply(Editor *ed) {
+    Window *w = cur_win(ed);
+    Buffer *b = cur_buf(ed);
+    MiniState *m = &ed->mini;
+    if (!w || !b) return;
+    size_t fl = strlen(m->qr_from);
+    size_t tl = strlen(m->qr_to);
+    int pos = m->qr_pos;
+    edit_delete(ed, b, pos, fl);
+    edit_insert(ed, b, pos, m->qr_to, tl);
+    m->qr_count++;
+    w->point = pos + (int)tl;
+    query_replace_step(ed, pos + (int)tl);
+}
+
+/* ---- buffer-list --------------------------------------------------------- */
+
+static void fill_buffer_list(Editor *ed) {
+    Buffer *hb = help_buffer(ed, "*Buffer List*");
+    help_append(hb, "  Name                    Size  Mode        File\n");
+    help_append(hb, "  ----                    ----  ----        ----\n");
+    Window *w = cur_win(ed);
+    for (Buffer *b = ed->bufs; b; b = b->next) {
+        help_append(hb, "%c %-23s %6d  %-11s %s\n", (w && w->buf == b) ? '*' : ' ', b->name,
+                    (int)b->len, b->mode, b->path);
+    }
+    help_show(ed, hb, 0);
+}
+
+/* ---- command dispatch ---------------------------------------------------- */
+
+static void cmd_start_prompt_open(Editor *ed) {
+    char dir[2048];
+    default_dir(ed, dir, sizeof dir);
+    mini_start(ed, MINI_OPEN_FILE, "Find file: ", dir);
+}
+
+static void cmd_save_current(Editor *ed) {
+    Buffer *b = cur_buf(ed);
+    if (!b) return;
+    if (b->path[0] == 0) {
+        mini_start(ed, MINI_WRITE_FILE, "Write file: ", "");
+        return;
+    }
+    char err[256];
+    err[0] = 0;
+    if (buf_save_to(ed, b, NULL, err, sizeof err))
+        ed_message(ed, "Wrote %s", b->path);
+    else
+        ed_error(ed, "%s", err);
+}
+
+static void cmd_kill_buffer(Editor *ed) {
+    Buffer *b = cur_buf(ed);
+    if (!b) return;
+    if (b->modified) {
+        ed_error(ed, "Buffer %s is modified; save it first (C-x C-s)", b->name);
+        return;
+    }
+    if (ed->root->leaf) {
+        /* keep one buffer alive: replace with *scratch* */
+        Buffer *sc = ed_find_buffer_name(ed, "*scratch*");
+        if (!sc) sc = buf_new(ed, "*scratch*");
+        if (sc == b) {
+            ed_error(ed, "Cannot kill the only buffer");
+            return;
+        }
+        ed_show_buffer(ed, sc, -1);
+    } else {
+        WinNode *arr[64];
+        int n = 0;
+        win_collect_leaves(ed->root, arr, &n, 64);
+        Buffer *next = NULL;
+        for (int i = 0; i < n; i++) {
+            if (arr[i]->win->buf != b) {
+                next = arr[i]->win->buf;
+                break;
+            }
+        }
+        if (!next) {
+            Buffer *sc = ed_find_buffer_name(ed, "*scratch*");
+            if (!sc) sc = buf_new(ed, "*scratch*");
+            next = sc;
+        }
+        for (int i = 0; i < n; i++) {
+            if (arr[i]->win->buf == b) arr[i]->win->buf = next;
+        }
+    }
+    /* unlink and free */
+    Buffer **pp = &ed->bufs;
+    while (*pp) {
+        if (*pp == b) {
+            *pp = b->next;
+            buf_free(b);
+            return;
+        }
+        pp = &(*pp)->next;
+    }
+}
+
+static void cmd_list_commands(Editor *ed) {
+    Buffer *hb = help_buffer(ed, "*Commands*");
+    help_append(hb, "cemacs commands (%d):\n\n", ed->ncmds);
+    for (int i = 0; i < ed->ncmds; i++) {
+        Cmd *c = &ed->cmds[i];
+        help_append(hb, "  %-26s %s%s\n", c->name, c->doc, c->user ? "  [user]" : "");
+    }
+    help_show(ed, hb, 0);
+}
+
+static void help_append_map(Buffer *hb, const Keymap *k, const char *title) {
+    help_append(hb, "%s (%d bindings):\n", title, k->n);
+    for (int i = 0; i < k->n; i++) {
+        help_append(hb, "  %-16s %s\n", k->binds[i].seq, k->binds[i].cmd);
+    }
+    help_append(hb, "\n");
+}
+
+static void cmd_help_cheatsheet(Editor *ed) {
+    Buffer *hb = help_buffer(ed, "*Help*");
+    help_append(hb, "cemacs keybindings\n==================\n\n");
+    help_append_map(hb, &ed->global, "Global keymap");
+    for (int i = 0; i < ed->nmode_maps; i++) {
+        char title[64];
+        snprintf(title, sizeof title, "Mode keymap: %s", ed->mode_maps[i].name);
+        help_append_map(hb, &ed->mode_maps[i], title);
+    }
+    help_append(hb, "Every command is also available through M-x.\n");
+    help_show(ed, hb, 0);
+}
+
+static void cmd_describe_command(Editor *ed, const char *name) {
+    Cmd *c = cmd_find(ed, name);
+    if (!c) {
+        ed_error(ed, "No such command: %s", name);
+        return;
+    }
+    Buffer *hb = help_buffer(ed, "*Help*");
+    help_append(hb, "%s\n%s\n\n", c->name, "----------------");
+    help_append(hb, "%s\n\n", c->doc[0] ? c->doc : "(no documentation)");
+    help_append(hb, "Source: %s\n", c->user ? "init script (C+ mini-language lambda)" : "built in (C+)");
+    help_append(hb, "Key bindings:\n");
+    int found = 0;
+    for (int i = 0; i < ed->global.n; i++) {
+        if (strcmp(ed->global.binds[i].cmd, name) == 0) {
+            help_append(hb, "  %s\n", ed->global.binds[i].seq);
+            found++;
+        }
+    }
+    for (int m = 0; m < ed->nmode_maps; m++) {
+        for (int i = 0; i < ed->mode_maps[m].n; i++) {
+            if (strcmp(ed->mode_maps[m].binds[i].cmd, name) == 0) {
+                help_append(hb, "  %s  (%s mode)\n", ed->mode_maps[m].binds[i].seq, ed->mode_maps[m].name);
+                found++;
+            }
+        }
+    }
+    if (!found) help_append(hb, "  (not bound)\n");
+    help_show(ed, hb, 0);
+}
+
+static const char *lookup_binding(Editor *ed, const char *norm, bool *partial) {
+    Buffer *b = cur_buf(ed);
+    bool part = false;
+    const char *hit = NULL;
+    if (b) {
+        Keymap *km = ed_mode_map(ed, b->mode, false);
+        if (km) {
+            const char *c = keymap_exact(km, norm);
+            if (c && !hit) hit = c;
+            if (keymap_has_prefix(km, norm)) part = true;
+        }
+    }
+    const char *c = keymap_exact(&ed->global, norm);
+    if (c && !hit) hit = c;
+    if (keymap_has_prefix(&ed->global, norm)) part = true;
+    if (partial) *partial = part;
+    return hit;
+}
+
+static void cmd_describe_key(Editor *ed, const char *seq_in) {
+    char norm[64];
+    key_seq_normalize(seq_in, norm, sizeof norm);
+    bool partial = false;
+    const char *cmd = lookup_binding(ed, norm, &partial);
+    Buffer *hb = help_buffer(ed, "*Help*");
+    help_append(hb, "Key sequence: %s\n\n", norm);
+    if (cmd) {
+        Cmd *c = cmd_find(ed, cmd);
+        help_append(hb, "%s runs the command %s.\n\n%s\n", norm, cmd, c ? c->doc : "");
+    } else if (partial) {
+        help_append(hb, "%s is a prefix key.\n", norm);
+    } else {
+        help_append(hb, "%s is undefined.\n", norm);
+    }
+    help_show(ed, hb, 0);
+}
+
+static void cmd_describe_variable(Editor *ed, const char *name) {
+    SVal *v = NULL;
+    if (!lisp_get_editor_var(ed, name, &v)) {
+        ed_error(ed, "No such variable: %s", name);
+        return;
+    }
+    Str out;
+    str_init(&out);
+    lisp_print_val(&out, v);
+    Buffer *hb = help_buffer(ed, "*Help*");
+    help_append(hb, "%s\n\nValue: %s\n", name, out.data ? out.data : "nil");
+    str_free(&out);
+    help_show(ed, hb, 0);
+}
+
+static void cmd_fill_paragraph(Editor *ed) {
+    Window *w = cur_win(ed);
+    Buffer *b = cur_buf(ed);
+    if (!w || !b || !can_edit(ed)) return;
+    int ls = line_start_of(b, w->point);
+    int start = ls;
+    while (start > 0) {
+        int prev_end = start - 1;
+        int prev_start = line_start_of(b, prev_end);
+        if (prev_end == prev_start) break;
+        start = prev_start;
+    }
+    int end = line_end_of(b, w->point);
+    while ((size_t)end < b->len) {
+        int nxt = end + 1;
+        int nxt_end = line_end_of(b, nxt);
+        if (nxt_end == nxt) break;
+        end = nxt_end;
+    }
+    Str text;
+    str_init(&text);
+    Str line;
+    str_init(&line);
+    Str out;
+    str_init(&out);
+    for (int i = start; i < end; i++) {
+        if (b->text[i] == '\n') {
+            str_addc(&line, ' ');
+        } else {
+            str_addc(&line, b->text[i]);
+        }
+    }
+    size_t p = 0;
+    while (p < line.len) {
+        while (p < line.len && line.data[p] == ' ') p++;
+        size_t q = p;
+        while (q < line.len && line.data[q] != ' ') q++;
+        if (q > p) {
+            size_t wl = q - p;
+            if (text.len > 0 && (int)(text.len + 1 + wl) > ed->fill_column) {
+                str_addc(&out, '\n');
+                text.len = 0;
+            } else if (text.len > 0) {
+                str_addc(&out, ' ');
+            }
+            str_addn(&out, line.data + p, wl);
+            str_addn(&text, line.data + p, wl);
+        }
+        p = q;
+    }
+    (void)ls;
+    edit_delete(ed, b, start, (size_t)(end - start));
+    edit_insert(ed, b, start, out.data ? out.data : "", out.len);
+    w->point = start;
+    str_free(&text);
+    str_free(&line);
+    str_free(&out);
+    ed_message(ed, "Filled paragraph");
+}
+
+static void cmd_comment_dwim(Editor *ed) {
+    Window *w = cur_win(ed);
+    Buffer *b = cur_buf(ed);
+    if (!w || !b || !can_edit(ed)) return;
+    const char *prefix = "# ";
+    if (strcmp(b->mode, "cplus") == 0) prefix = "// ";
+    else if (strcmp(b->mode, "markdown") == 0) prefix = "> ";
+    int ls = line_start_of(b, w->point);
+    int le = line_end_of(b, w->point);
+    size_t pl = strlen(prefix);
+    if ((size_t)(le - ls) >= pl && strncmp(b->text + ls, prefix, pl) == 0) {
+        edit_delete(ed, b, ls, pl);
+        w->point = ls;
+    } else {
+        edit_insert(ed, b, ls, prefix, pl);
+        w->point = ls + (int)pl;
+    }
+}
+
+static void cmd_shell_command(Editor *ed, const char *cmdline) {
+    FILE *p = popen(cmdline, "r");
+    if (!p) {
+        ed_error(ed, "Could not run: %s", cmdline);
+        return;
+    }
+    Str out;
+    str_init(&out);
+    char buf[512];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof buf, p)) > 0) str_addn(&out, buf, n);
+    int rc = pclose(p);
+    Buffer *sb = help_buffer(ed, "*shell*");
+    sb->readonly = false;
+    help_append(sb, "$ %s\n", cmdline);
+    buf_insert_raw(sb, (int)sb->len, out.data ? out.data : "", out.len);
+    sb->modified = false;
+    sb->readonly = true;
+    help_show(ed, sb, 0);
+    ed_message(ed, "Shell command exited %d (%d bytes)", rc, (int)out.len);
+    str_free(&out);
+}
+
+static void cmd_revert(Editor *ed) {
+    Buffer *b = cur_buf(ed);
+    Window *w = cur_win(ed);
+    if (!b || !w) return;
+    if (b->path[0] == 0) {
+        ed_error(ed, "Buffer has no file to revert from");
+        return;
+    }
+    char *data = NULL;
+    size_t len = 0;
+    if (file_read_all(b->path, &data, &len, NULL) != 0) {
+        ed_error(ed, "Cannot read %s", b->path);
+        return;
+    }
+    edit_begin(ed);
+    group_push(&ed->group, 0, (int)b->len, false, b->text ? b->text : "", b->len);
+    buf_delete_raw(b, 0, b->len);
+    group_push(&ed->group, 0, (int)len, true, data, len);
+    buf_insert_raw(b, 0, data, len);
+    b->modified = false;
+    edit_end(ed, b);
+    w->point = 0;
+    w->top_line = 0;
+    free(data);
+    ed_message(ed, "Reverted %s", b->name);
+}
+
+static void dired_goto_line(Editor *ed, int entry_index) {
+    Window *w = cur_win(ed);
+    Buffer *b = cur_buf(ed);
+    if (!w || !b || !b->is_dired) return;
+    if (entry_index < 0) entry_index = 0;
+    if (entry_index >= b->nentries) entry_index = b->nentries > 0 ? b->nentries - 1 : 0;
+    w->point = line_begin_pos(b, entry_index);
+}
+
+static int dired_current_entry(Editor *ed) {
+    Window *w = cur_win(ed);
+    Buffer *b = cur_buf(ed);
+    if (!w || !b || !b->is_dired) return -1;
+    int ln = line_number_of(b, w->point);
+    return dired_entry_on_line(b, ln);
+}
+
+static void dired_show(Editor *ed, const char *dir) {
+    Buffer *b = dired_open_buffer(ed, dir);
+    ed_show_buffer(ed, b, 0);
+    ed_message(ed, "Dired: %s (%d entries)", b->dired_dir, b->nentries);
+}
+
+static void cmd_dired_execute_delete(Editor *ed) {
+    Buffer *b = cur_buf(ed);
+    if (!b || !b->is_dired) return;
+    int marked = 0;
+    for (int i = 0; i < b->nentries; i++)
+        if (b->entries[i].marked) marked++;
+    if (marked == 0) {
+        ed_message(ed, "No marked entries");
+        return;
+    }
+    mini_start(ed, MINI_DIRED_CONFIRM_DELETE, "Delete marked entries? (yes/no) ", "");
+}
+
+static void dired_do_delete(Editor *ed, const char *answer) {
+    Buffer *b = cur_buf(ed);
+    if (!b || !b->is_dired) return;
+    if (strcasecmp(answer, "yes") != 0 && strcasecmp(answer, "y") != 0) {
+        ed_message(ed, "Delete cancelled");
+        return;
+    }
+    int removed = 0, errors = 0;
+    for (int i = 0; i < b->nentries; i++) {
+        if (!b->entries[i].marked) continue;
+        if (strcmp(b->entries[i].name, ".") == 0 || strcmp(b->entries[i].name, "..") == 0) continue;
+        char full[4096];
+        path_join(b->dired_dir, b->entries[i].name, full, sizeof full);
+        if (remove(full) == 0) removed++;
+        else errors++;
+    }
+    int keep = 0;
+    for (int i = 0; i < b->nentries; i++) {
+        if (b->entries[i].marked) continue;
+        if (keep != i) b->entries[keep] = b->entries[i];
+        keep++;
+    }
+    b->nentries = keep;
+    dired_rebuild_text(b);
+    Window *w = cur_win(ed);
+    if (w) w->point = 0;
+    ed_message(ed, "Deleted %d entr%s%s", removed, removed == 1 ? "y" : "ies",
+               errors ? " (some failed)" : "");
+}
+
+static void cmd_dired_up(Editor *ed) {
+    Buffer *b = cur_buf(ed);
+    if (!b || !b->is_dired) return;
+    char parent[2048];
+    path_normalize(b->dired_dir, parent, sizeof parent);
+    char up[2048];
+    snprintf(up, sizeof up, "%s/..", b->dired_dir);
+    char norm[2048];
+    path_normalize(up, norm, sizeof norm);
+    dired_show(ed, norm);
+}
+
+static void cmd_dired_rename(Editor *ed) {
+    Buffer *b = cur_buf(ed);
+    int idx = dired_current_entry(ed);
+    if (!b || idx < 0) {
+        ed_error(ed, "No entry at point");
+        return;
+    }
+    mini_start(ed, MINI_DIRED_RENAME, "Rename entry to: ", b->entries[idx].name);
+    ed->mini.qr_pos = idx;
+}
+
+static void dired_do_rename(Editor *ed, int idx, const char *newname) {
+    Buffer *b = cur_buf(ed);
+    if (!b || !b->is_dired || idx < 0 || idx >= b->nentries) return;
+    char oldp[4096], newp[4096];
+    path_join(b->dired_dir, b->entries[idx].name, oldp, sizeof oldp);
+    path_join(b->dired_dir, newname, newp, sizeof newp);
+    if (rename(oldp, newp) != 0) {
+        ed_error(ed, "Rename failed: %s", strerror(errno));
+        return;
+    }
+    dired_refresh(b);
+    ed_message(ed, "Renamed to %s", newname);
+}
+
+static void dired_do_mkdir(Editor *ed, const char *name) {
+    Buffer *b = cur_buf(ed);
+    if (!b || !b->is_dired) return;
+    char full[4096];
+    path_join(b->dired_dir, name, full, sizeof full);
+    if (mkdir(full, 0775) != 0) {
+        ed_error(ed, "mkdir failed: %s", strerror(errno));
+        return;
+    }
+    dired_refresh(b);
+    ed_message(ed, "Created %s", name);
+}
+
+static void cmd_eval_expression_prompt(Editor *ed) {
+    mini_start(ed, MINI_EVAL, "Eval: ", "");
+}
+
+static void cmd_goto_line_prompt(Editor *ed) {
+    mini_start(ed, MINI_GOTO_LINE, "Goto line: ", "");
+}
+
+/* ---- the dispatcher ------------------------------------------------------ */
+
+static void cmd_dispatch(Editor *ed, int id) {
+    Window *w = cur_win(ed);
+    Buffer *b = cur_buf(ed);
+    if (!w || !b) return;
+    switch (id) {
+    case CMD_FORWARD_CHAR: w->point = utf8_step_fwd(b, w->point); break;
+    case CMD_BACKWARD_CHAR: w->point = utf8_step_back(b, w->point); break;
+    case CMD_NEXT_LINE: {
+        int ln = line_number_of(b, w->point);
+        int col = count_chars_n(b->text + line_start_of(b, w->point), (size_t)(w->point - line_start_of(b, w->point)));
+        int target = ln + 1;
+        int line_begin = line_begin_pos(b, target);
+        int line_end = line_end_of(b, line_begin);
+        int p = line_begin;
+        int c = 0;
+        while (p < line_end && c < col) {
+            p = utf8_step_fwd(b, p);
+            c++;
+        }
+        w->point = p;
+        break;
+    }
+    case CMD_PREVIOUS_LINE: {
+        int ln = line_number_of(b, w->point);
+        int col = count_chars_n(b->text + line_start_of(b, w->point), (size_t)(w->point - line_start_of(b, w->point)));
+        if (ln == 0) {
+            w->point = 0;
+            break;
+        }
+        int target = ln - 1;
+        int line_begin = line_begin_pos(b, target);
+        int line_end = line_end_of(b, line_begin);
+        int p = line_begin;
+        int c = 0;
+        while (p < line_end && c < col) {
+            p = utf8_step_fwd(b, p);
+            c++;
+        }
+        w->point = p;
+        break;
+    }
+    case CMD_BEGINNING_OF_LINE: w->point = line_start_of(b, w->point); break;
+    case CMD_END_OF_LINE: w->point = line_end_of(b, w->point); break;
+    case CMD_FORWARD_WORD: w->point = word_end_fwd(b, w->point); break;
+    case CMD_BACKWARD_WORD: w->point = word_start_back(b, w->point); break;
+    case CMD_BEGINNING_OF_BUFFER: w->point = 0; break;
+    case CMD_END_OF_BUFFER: w->point = (int)b->len; break;
+    case CMD_GOTO_LINE: cmd_goto_line_prompt(ed); break;
+    case CMD_SCROLL_UP: {
+        int th = ed->active->h - 1;
+        if (th < 2) th = 2;
+        int new_top = w->top_line + th - 2;
+        if (new_top < 0) new_top = 0;
+        if (new_top > line_count_of(b) - 1) new_top = line_count_of(b) - 1;
+        w->top_line = new_top;
+        w->point = line_begin_pos(b, new_top);
+        break;
+    }
+    case CMD_SCROLL_DOWN: {
+        int th = ed->active->h - 1;
+        if (th < 2) th = 2;
+        int new_top = w->top_line - (th - 2);
+        if (new_top < 0) new_top = 0;
+        w->top_line = new_top;
+        w->point = line_begin_pos(b, new_top);
+        break;
+    }
+    case CMD_FORWARD_PARAGRAPH: {
+        int pos = w->point;
+        while ((size_t)pos < b->len) {
+            pos = line_end_of(b, pos);
+            if ((size_t)pos + 1 >= b->len) {
+                pos = (int)b->len;
+                break;
+            }
+            int nxt_start = pos + 1;
+            int nxt_end = line_end_of(b, nxt_start);
+            if (nxt_end == nxt_start) {
+                while ((size_t)nxt_end < b->len && b->text[nxt_end] == '\n') nxt_end++;
+                pos = nxt_end;
+                break;
+            }
+            pos = nxt_end;
+        }
+        w->point = pos;
+        break;
+    }
+    case CMD_BACKWARD_PARAGRAPH: {
+        int pos = w->point;
+        int start = line_start_of(b, pos);
+        if (start > 0) {
+            int p = start - 1;
+            while (p > 0) {
+                int ls = line_start_of(b, p);
+                int le = line_end_of(b, ls);
+                if (le == ls) break;
+                p = ls;
+                if (p == 0) break;
+                int pls = line_start_of(b, p - 1);
+                if (line_end_of(b, pls) == pls) break;
+            }
+            w->point = p;
+        } else {
+            w->point = 0;
+        }
+        break;
+    }
+    case CMD_NEWLINE:
+        if (!can_edit(ed)) break;
+        edit_insert(ed, b, w->point, "\n", 1);
+        w->point++;
+        break;
+    case CMD_NEWLINE_AND_INDENT: {
+        if (!can_edit(ed)) break;
+        int ls = line_start_of(b, w->point);
+        int i = ls;
+        while ((size_t)i < b->len && (b->text[i] == ' ' || b->text[i] == '\t')) i++;
+        int indent_len = i - ls;
+        int le = line_end_of(b, w->point);
+        int last = le - 1;
+        while (last >= ls && (b->text[last] == ' ' || b->text[last] == '\t')) last--;
+        bool opens = last >= ls && (b->text[last] == '{' || b->text[last] == ':' || b->text[last] == '(');
+        Str s;
+        str_init(&s);
+        str_addc(&s, '\n');
+        if (indent_len > 0) str_addn(&s, b->text + ls, (size_t)indent_len);
+        if (opens) {
+            for (int k = 0; k < ed->indent_width; k++) str_addc(&s, ' ');
+        }
+        edit_insert(ed, b, w->point, s.data, s.len);
+        w->point += (int)s.len;
+        str_free(&s);
+        break;
+    }
+    case CMD_DELETE_CHAR:
+        if (!can_edit(ed)) break;
+        if ((size_t)w->point < b->len) {
+            int nxt = utf8_step_fwd(b, w->point);
+            edit_delete(ed, b, w->point, (size_t)(nxt - w->point));
+        }
+        break;
+    case CMD_BACKWARD_DELETE_CHAR:
+        if (!can_edit(ed)) break;
+        if (w->point > 0) {
+            int prev = utf8_step_back(b, w->point);
+            edit_delete(ed, b, prev, (size_t)(w->point - prev));
+            w->point = prev;
+        }
+        break;
+    case CMD_KILL_LINE: {
+        if (!can_edit(ed)) break;
+        int le = line_end_of(b, w->point);
+        int n = 0;
+        if ((size_t)w->point == (size_t)le) {
+            n = ((size_t)le < b->len) ? 1 : 0;
+        } else {
+            n = le - w->point;
+        }
+        if (n > 0) {
+            kill_push(ed, b->text + w->point, (size_t)n);
+            edit_delete(ed, b, w->point, (size_t)n);
+        }
+        break;
+    }
+    case CMD_KILL_WORD: {
+        if (!can_edit(ed)) break;
+        int end = word_end_fwd(b, w->point);
+        if (end > w->point) {
+            kill_push(ed, b->text + w->point, (size_t)(end - w->point));
+            edit_delete(ed, b, w->point, (size_t)(end - w->point));
+        }
+        break;
+    }
+    case CMD_BACKWARD_KILL_WORD: {
+        if (!can_edit(ed)) break;
+        int start = word_start_back(b, w->point);
+        if (start < w->point) {
+            kill_push(ed, b->text + start, (size_t)(w->point - start));
+            edit_delete(ed, b, start, (size_t)(w->point - start));
+            w->point = start;
+        }
+        break;
+    }
+    case CMD_KILL_REGION: case CMD_COPY_REGION: {
+        if (!w->mark_active) {
+            ed_error(ed, "The mark is not set now");
+            break;
+        }
+        int a = w->mark < w->point ? w->mark : w->point;
+        int c = w->mark < w->point ? w->point : w->mark;
+        kill_push(ed, b->text + a, (size_t)(c - a));
+        if (id == CMD_KILL_REGION) {
+            if (!can_edit(ed)) break;
+            edit_delete(ed, b, a, (size_t)(c - a));
+            w->point = a;
+        }
+        w->mark_active = false;
+        break;
+    }
+    case CMD_YANK: {
+        if (!can_edit(ed)) break;
+        int n = 0;
+        const char *s = kill_last(ed, &n);
+        if (!s) {
+            ed_error(ed, "Kill ring is empty");
+            break;
+        }
+        edit_insert(ed, b, w->point, s, (size_t)n);
+        w->point += n;
+        break;
+    }
+    case CMD_OPEN_LINE:
+        if (!can_edit(ed)) break;
+        edit_insert(ed, b, w->point, "\n", 1);
+        break;
+    case CMD_TRANSPOSE_CHARS: {
+        if (!can_edit(ed)) break;
+        if (w->point == 0 || (size_t)w->point >= b->len) break;
+        int a = utf8_step_back(b, w->point);
+        int c = utf8_step_fwd(b, w->point);
+        if (a == w->point) break;
+        char tmp[16];
+        size_t al = (size_t)(w->point - a), cl = (size_t)(c - w->point);
+        if (al + cl > sizeof tmp) break;
+        memcpy(tmp, b->text + a, al);
+        memcpy(tmp + al, b->text + w->point, cl);
+        edit_delete(ed, b, a, al + cl);
+        edit_insert(ed, b, a, tmp + al, cl);
+        edit_insert(ed, b, a + (int)cl, tmp, al);
+        w->point = a + (int)(al + cl);
+        break;
+    }
+    case CMD_UPCASE_WORD: case CMD_DOWNCASE_WORD: case CMD_CAPITALIZE_WORD: {
+        if (!can_edit(ed)) break;
+        int end = word_end_fwd(b, w->point);
+        int len = end - w->point;
+        if (len <= 0) break;
+        char *tmp = xstrndup(b->text + w->point, (size_t)len);
+        for (int i = 0; i < len; i++) {
+            if (id == CMD_UPCASE_WORD) tmp[i] = (char)toupper((unsigned char)tmp[i]);
+            else if (id == CMD_DOWNCASE_WORD) tmp[i] = (char)tolower((unsigned char)tmp[i]);
+            else if (!is_word_char((unsigned char)b->text[w->point + i]))
+                tmp[i] = (char)tolower((unsigned char)tmp[i]);
+            else if (i == 0 || !is_word_char((unsigned char)b->text[w->point + i - 1]))
+                tmp[i] = (char)toupper((unsigned char)tmp[i]);
+            else
+                tmp[i] = (char)tolower((unsigned char)tmp[i]);
+        }
+        edit_delete(ed, b, w->point, (size_t)len);
+        edit_insert(ed, b, w->point, tmp, (size_t)len);
+        w->point = end;
+        free(tmp);
+        break;
+    }
+    case CMD_INDENT_LINE: {
+        if (!can_edit(ed)) break;
+        int ls = line_start_of(b, w->point);
+        int le = line_end_of(b, w->point);
+        int i = ls;
+        while (i < le && (b->text[i] == ' ' || b->text[i] == '\t')) i++;
+        bool blank = (i == le);
+        int target = 0;
+        if (strcmp(b->mode, "cplus") == 0 || strcmp(b->mode, "python") == 0 || strcmp(b->mode, "json") == 0) {
+            if (ls > 0) {
+                int pls = line_start_of(b, ls - 1);
+                int ple = line_end_of(b, pls);
+                int q = pls;
+                while (q < ple && (b->text[q] == ' ' || b->text[q] == '\t')) q++;
+                bool pblank = (q == ple);
+                target = pblank ? 0 : (q - pls);
+                if (!blank) {
+                    int last = ple - 1;
+                    while (last >= pls && (b->text[last] == ' ' || b->text[last] == '\t')) last--;
+                    if (last >= pls && (b->text[last] == '{' || b->text[last] == ':')) target += ed->indent_width;
+                }
+                if (target == 0 && !blank) target = ed->indent_width;
+            } else if (!blank) {
+                target = ed->indent_width;
+            }
+        }
+        if (blank) {
+            edit_delete(ed, b, ls, (size_t)(i - ls));
+            for (int k = 0; k < target; k++) edit_insert(ed, b, ls + k, " ", 1);
+            w->point = ls + target;
+        } else {
+            /* align to the next tab stop / indent unit beyond the current indent */
+            int cur = i - ls;
+            int next = ((cur / ed->indent_width) + 1) * ed->indent_width;
+            if (strcmp(b->mode, "text") == 0 || strcmp(b->mode, "fundamental") == 0) {
+                for (int k = 0; k < ed->tab_width; k++) edit_insert(ed, b, w->point, " ", 1);
+                w->point += ed->tab_width;
+            } else {
+                int add = next - cur;
+                for (int k = 0; k < add; k++) edit_insert(ed, b, ls + cur + k, " ", 1);
+                w->point = w->point + add;
+            }
+        }
+        break;
+    }
+    case CMD_UNDO: buf_undo(ed, b); break;
+    case CMD_REDO: buf_redo(ed, b); break;
+    case CMD_SET_MARK:
+        w->mark = w->point;
+        w->mark_active = true;
+        ed_message(ed, "Mark set");
+        break;
+    case CMD_EXCHANGE_POINT_AND_MARK:
+        if (!w->mark_active) {
+            ed_error(ed, "No mark set in this buffer");
+            break;
+        }
+        {
+            int t = w->point;
+            w->point = w->mark;
+            w->mark = t;
+        }
+        break;
+    case CMD_MARK_WHOLE_BUFFER:
+        w->mark = 0;
+        w->point = (int)b->len;
+        w->mark_active = true;
+        ed_message(ed, "Mark set");
+        break;
+    case CMD_JOIN_LINE: {
+        if (!can_edit(ed)) break;
+        int ls = line_start_of(b, w->point);
+        if (ls == 0) break;
+        int prev_end = ls - 1;
+        int cut_start = prev_end;
+        while (cut_start > 0 && (b->text[cut_start - 1] == ' ' || b->text[cut_start - 1] == '\t')) cut_start--;
+        int cut_end = ls;
+        while ((size_t)cut_end < b->len && (b->text[cut_end] == ' ' || b->text[cut_end] == '\t')) cut_end++;
+        edit_delete(ed, b, cut_start, (size_t)(cut_end - cut_start));
+        edit_insert(ed, b, cut_start, " ", 1);
+        w->point = cut_start + 1;
+        break;
+    }
+    case CMD_COMMENT_DWIM: cmd_comment_dwim(ed); break;
+    case CMD_FILL_PARAGRAPH: cmd_fill_paragraph(ed); break;
+    case CMD_FIND_FILE: cmd_start_prompt_open(ed); break;
+    case CMD_SAVE_BUFFER: cmd_save_current(ed); break;
+    case CMD_WRITE_FILE:
+        mini_start(ed, MINI_WRITE_FILE, "Write file: ", b->path[0] ? b->path : "");
+        break;
+    case CMD_SWITCH_BUFFER:
+        mini_start(ed, MINI_SWITCH_BUFFER, "Switch to buffer: ", "");
+        break;
+    case CMD_KILL_BUFFER: cmd_kill_buffer(ed); break;
+    case CMD_LIST_BUFFERS: fill_buffer_list(ed); break;
+    case CMD_REVERT_BUFFER: cmd_revert(ed); break;
+    case CMD_INSERT_FILE:
+        mini_start(ed, MINI_INSERT_FILE, "Insert file: ", "");
+        break;
+    case CMD_SAVE_BUFFERS_KILL_EMACS: {
+        int dirty = 0;
+        for (Buffer *bb = ed->bufs; bb; bb = bb->next)
+            if (bb->modified) dirty++;
+        if (dirty > 0) {
+            ed_error(ed, "Modified buffers exist; save them first (%d unsaved)", dirty);
+            break;
+        }
+        ed->quit = true;
+        break;
+    }
+    case CMD_SPLIT_WINDOW_BELOW: cmd_do_split(ed, false); break;
+    case CMD_SPLIT_WINDOW_RIGHT: cmd_do_split(ed, true); break;
+    case CMD_DELETE_WINDOW: cmd_do_delete_window(ed); break;
+    case CMD_DELETE_OTHER_WINDOWS: {
+        Window *ow = ed->active->win;
+        WinNode *r = ed->root;
+        if (!r->leaf) {
+            ed->active->win = NULL; /* keep the active window; only the tree nodes go */
+            win_free_node(r->a);
+            win_free_node(r->b);
+            r->a = NULL;
+            r->b = NULL;
+        }
+        r->leaf = true;
+        r->a = NULL;
+        r->b = NULL;
+        r->win = ow;
+        ed->active = r;
+        win_layout(ed->root, 0, 0, ed->screen_w, ed->screen_h - 1);
+        break;
+    }
+    case CMD_OTHER_WINDOW: {
+        WinNode *arr[64];
+        int n = 0;
+        win_collect_leaves(ed->root, arr, &n, 64);
+        if (n < 2) {
+            ed_message(ed, "Only one window");
+            break;
+        }
+        int idx = 0;
+        for (int i = 0; i < n; i++)
+            if (arr[i] == ed->active) idx = i;
+        ed->active = arr[(idx + 1) % n];
+        break;
+    }
+    case CMD_BALANCE_WINDOWS:
+        win_layout(ed->root, 0, 0, ed->screen_w, ed->screen_h - 1);
+        ed_message(ed, "Windows balanced");
+        break;
+    case CMD_ISEARCH_FORWARD: start_isearch(ed, true); break;
+    case CMD_ISEARCH_BACKWARD: start_isearch(ed, false); break;
+    case CMD_QUERY_REPLACE:
+        mini_start(ed, MINI_QR_FROM, "Query replace: ", "");
+        break;
+    case CMD_REPLACE_STRING:
+        mini_start(ed, MINI_REPLACE_FROM, "Replace string: ", "");
+        break;
+    case CMD_DIRED: {
+        char dir[2048];
+        default_dir(ed, dir, sizeof dir);
+        mini_start(ed, MINI_DIRED_OPEN, "Dired (directory): ", dir);
+        break;
+    }
+    case CMD_DIRED_UP: cmd_dired_up(ed); break;
+    case CMD_DIRED_REFRESH:
+        if (!b->is_dired) {
+            ed_error(ed, "Not a directory listing");
+            break;
+        }
+        dired_refresh(b);
+        w->point = 0;
+        break;
+    case CMD_DIRED_NEXT: {
+        int e = dired_current_entry(ed);
+        if (e >= 0 && e + 1 < b->nentries) dired_goto_line(ed, e + 1);
+        break;
+    }
+    case CMD_DIRED_PREV: {
+        int e = dired_current_entry(ed);
+        if (e > 0) dired_goto_line(ed, e - 1);
+        break;
+    }
+    case CMD_DIRED_TOGGLE_MARK: {
+        int e = dired_current_entry(ed);
+        if (e < 0) {
+            ed_error(ed, "No entry at point");
+            break;
+        }
+        b->entries[e].marked = !b->entries[e].marked;
+        dired_rebuild_text(b);
+        if (e + 1 < b->nentries) dired_goto_line(ed, e + 1);
+        else dired_goto_line(ed, e);
+        break;
+    }
+    case CMD_DIRED_UNMARK_ALL:
+        for (int i = 0; i < b->nentries; i++) b->entries[i].marked = false;
+        dired_rebuild_text(b);
+        break;
+    case CMD_DIRED_FIND_FILE: {
+        int e = dired_current_entry(ed);
+        if (e < 0) {
+            ed_error(ed, "No entry at point");
+            break;
+        }
+        char full[4096];
+        path_join(b->dired_dir, b->entries[e].name, full, sizeof full);
+        char err[256];
+        err[0] = 0;
+        char *canon = NULL;
+        (void)canon;
+        Buffer *nb = buf_open_path(ed, full, err, sizeof err, NULL);
+        if (!nb) {
+            ed_error(ed, "%s", err);
+            break;
+        }
+        ed_show_buffer(ed, nb, 0);
+        ce_run_hook(ed, CE_HOOK_ON_OPEN);
+        break;
+    }
+    case CMD_DIRED_DELETE: {
+        int e = dired_current_entry(ed);
+        if (e < 0) {
+            ed_error(ed, "No entry at point");
+            break;
+        }
+        if (strcmp(b->entries[e].name, ".") == 0 || strcmp(b->entries[e].name, "..") == 0) {
+            ed_error(ed, "Refusing to mark . or ..");
+            break;
+        }
+        b->entries[e].marked = true;
+        dired_rebuild_text(b);
+        if (e + 1 < b->nentries) dired_goto_line(ed, e + 1);
+        else dired_goto_line(ed, e);
+        break;
+    }
+    case CMD_DIRED_EXECUTE: cmd_dired_execute_delete(ed); break;
+    case CMD_DIRED_RENAME: cmd_dired_rename(ed); break;
+    case CMD_DIRED_MKDIR:
+        mini_start(ed, MINI_DIRED_MKDIR, "Create directory: ", "");
+        break;
+    case CMD_CPLUS_MODE: buf_set_mode(b, "cplus"); ed_message(ed, "Switched to C+ mode"); break;
+    case CMD_PYTHON_MODE: buf_set_mode(b, "python"); ed_message(ed, "Switched to Python mode"); break;
+    case CMD_MARKDOWN_MODE: buf_set_mode(b, "markdown"); ed_message(ed, "Switched to Markdown mode"); break;
+    case CMD_JSON_MODE: buf_set_mode(b, "json"); ed_message(ed, "Switched to JSON mode"); break;
+    case CMD_TEXT_MODE: buf_set_mode(b, "text"); ed_message(ed, "Switched to Text mode"); break;
+    case CMD_FUNDAMENTAL_MODE: buf_set_mode(b, "fundamental"); ed_message(ed, "Switched to Fundamental mode"); break;
+    case CMD_TOGGLE_LINE_NUMBERS:
+        ed->line_numbers = !ed->line_numbers;
+        ed_message(ed, "Line numbers %s", ed->line_numbers ? "on" : "off");
+        break;
+    case CMD_TOGGLE_AUTO_FILL:
+        ed->auto_fill = !ed->auto_fill;
+        ed_message(ed, "Auto fill %s", ed->auto_fill ? "on" : "off");
+        break;
+    case CMD_TOGGLE_OVERWRITE:
+        ed->overwrite_mode = !ed->overwrite_mode;
+        ed_message(ed, "Overwrite mode %s", ed->overwrite_mode ? "on" : "off");
+        break;
+    case CMD_TOGGLE_WHITESPACE:
+        ed->whitespace_mode = !ed->whitespace_mode;
+        ed_message(ed, "Whitespace mode %s", ed->whitespace_mode ? "on" : "off");
+        break;
+    case CMD_TOGGLE_COLUMN_NUMBERS:
+        ed->column_numbers = !ed->column_numbers;
+        ed_message(ed, "Column numbers %s", ed->column_numbers ? "on" : "off");
+        break;
+    case CMD_TOGGLE_READ_ONLY:
+        b->readonly = !b->readonly;
+        ed_message(ed, "Read-only mode %s", b->readonly ? "on" : "off");
+        break;
+    case CMD_TOGGLE_SYNTAX_HIGHLIGHT:
+        ed->syntax_highlight = !ed->syntax_highlight;
+        ed_message(ed, "Syntax highlighting %s", ed->syntax_highlight ? "on" : "off");
+        break;
+    case CMD_DESCRIBE_COMMAND: mini_start(ed, MINI_DESCRIBE_CMD, "Describe command: ", ""); break;
+    case CMD_DESCRIBE_KEY: mini_start(ed, MINI_DESCRIBE_KEY, "Describe key: ", ""); break;
+    case CMD_DESCRIBE_VARIABLE: mini_start(ed, MINI_DESCRIBE_VAR, "Describe variable: ", ""); break;
+    case CMD_LIST_COMMANDS: cmd_list_commands(ed); break;
+    case CMD_HELP_CHEATSHEET: cmd_help_cheatsheet(ed); break;
+    case CMD_ABOUT: {
+        int nb = 0;
+        for (Buffer *bb = ed->bufs; bb; bb = bb->next) nb++;
+        ed_message(ed, "cemacs 1.0.0 (C+ 0.3.3-alpha) - %d commands, %d key bindings, %d buffers",
+                   ed->ncmds, ed->global.n, nb);
+        break;
+    }
+    case CMD_EVAL_EXPRESSION: cmd_eval_expression_prompt(ed); break;
+    case CMD_LOAD_FILE: mini_start(ed, MINI_LOAD_FILE, "Load file: ", ""); break;
+    case CMD_SHELL_COMMAND: mini_start(ed, MINI_SHELL_CMD, "Shell command: ", ""); break;
+    case CMD_KEYBOARD_QUIT:
+        ed->pending[0] = 0;
+        mini_clear(ed);
+        ed_message(ed, "Quit");
+        break;
+    default:
+        break;
+    }
+}
+
+static bool cmd_run(Editor *ed, const char *name) {
+    Cmd *c = cmd_find(ed, name);
+    if (!c) {
+        ed_error(ed, "Undefined command: %s", name);
+        return false;
+    }
+    if (c->user) {
+        if (c->src_id >= 0) lisp_call_user_command(ed, c->src_id);
+        return true;
+    }
+    if (c->fn_id >= 0 && c->fn_id < CMD_NBUILTIN) cmd_dispatch(ed, c->fn_id);
+    return true;
+}
+
+/* ---- completion ---------------------------------------------------------- */
+
+static void completion_collect(Editor *ed, MiniKind kind, const char *prefix, Str *out, int max_items) {
+    int count = 0;
+    if (kind == MINI_MX) {
+        for (int i = 0; i < ed->ncmds && count < max_items; i++) {
+            if (strncmp(ed->cmds[i].name, prefix, strlen(prefix)) == 0) {
+                if (count) str_addc(out, ' ');
+                str_add(out, ed->cmds[i].name);
+                count++;
+            }
+        }
+    } else if (kind == MINI_SWITCH_BUFFER || kind == MINI_KILL_BUFFER) {
+        for (Buffer *b = ed->bufs; b && count < max_items; b = b->next) {
+            if (strncmp(b->name, prefix, strlen(prefix)) == 0) {
+                if (count) str_addc(out, ' ');
+                str_add(out, b->name);
+                count++;
+            }
+        }
+    } else if (kind == MINI_OPEN_FILE || kind == MINI_WRITE_FILE || kind == MINI_DIRED_OPEN ||
+               kind == MINI_LOAD_FILE || kind == MINI_INSERT_FILE) {
+        char expanded[2048];
+        path_expand(prefix, expanded, sizeof expanded);
+        char dir[2048];
+        const char *base = path_base(expanded);
+        path_dir(expanded, dir, sizeof dir);
+        if (strcmp(expanded, base) == 0) snprintf(dir, sizeof dir, ".");
+        DIR *d = opendir(dir);
+        if (!d) return;
+        struct dirent *de;
+        while ((de = readdir(d)) != NULL && count < max_items) {
+            if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+            if (strncmp(de->d_name, base, strlen(base)) != 0) continue;
+            if (count) str_addc(out, ' ');
+            str_add(out, de->d_name);
+            char full[4096];
+            path_join(dir, de->d_name, full, sizeof full);
+            if (path_is_dir(full)) str_addc(out, '/');
+            count++;
+        }
+        closedir(d);
+    }
+}
+
+static void mini_complete(Editor *ed) {
+    MiniState *m = &ed->mini;
+    Str out;
+    str_init(&out);
+    completion_collect(ed, m->kind, m->input, &out, 40);
+    if (out.len == 0) {
+        ed_message(ed, "[No match]");
+    } else {
+        /* complete the longest common prefix */
+        char first[256];
+        size_t fl = 0;
+        const char *p = out.data;
+        while (*p && *p != ' ') p++;
+        fl = (size_t)(p - out.data);
+        if (fl >= sizeof first) fl = sizeof first - 1;
+        memcpy(first, out.data, fl);
+        first[fl] = 0;
+        const char *q = out.data;
+        while (*q) {
+            const char *e = q;
+            while (*e && *e != ' ') e++;
+            size_t l = (size_t)(e - q);
+            size_t k = 0;
+            while (k < fl && k < l && first[k] == q[k]) k++;
+            fl = k;
+            q = *e ? e + 1 : e;
+        }
+        if (fl > strlen(m->input)) {
+            first[fl] = 0;
+            mini_set_input(m, first);
+        }
+        int items = 0;
+        for (const char *r = out.data; *r; r++)
+            if (*r == ' ') items++;
+        if (items == 0) {
+            mini_set_input(m, out.data);
+        } else {
+            ed_message(ed, "[%s]", out.data);
+        }
+    }
+    str_free(&out);
+}
+
+/* ---- minibuffer key handling --------------------------------------------- */
+
+static void mini_accept(Editor *ed);
+
+static void handle_isearch_key(Editor *ed, Key *k) {
+    MiniState *m = &ed->mini;
+    bool forward = (m->kind == MINI_ISEARCH_FWD);
+    if (k->mods == 0 && !key_is_special(k) && k->cp >= 32) {
+        if (m->ilen < 250) {
+            char enc[8];
+            int n = utf8_encode(k->cp, enc);
+            memcpy(m->input + m->ilen, enc, (size_t)n);
+            m->ilen += n;
+            m->input[m->ilen] = 0;
+            m->icur = m->ilen;
+        }
+        isearch_refresh(ed, forward, true);
+        return;
+    }
+    if (k->mods == 0 && !key_is_special(k) && k->cp == ' ') {
+        if (m->ilen < 250) m->input[m->ilen++] = ' ';
+        isearch_refresh(ed, forward, true);
+        return;
+    }
+    char tok[16];
+    key_token(k, tok, sizeof tok);
+    if (strcmp(tok, "RET") == 0) {
+        Window *w = cur_win(ed);
+        if (w && ed->hl_len > 0) w->point = ed->hl_pos;
+        ed_message(ed, "Match");
+        mini_clear(ed);
+        return;
+    }
+    if (strcmp(tok, "C-g") == 0 || strcmp(tok, "ESC") == 0) {
+        Window *w = cur_win(ed);
+        if (w) {
+            w->point = m->search_origin;
+            w->mark = m->search_origin_mark;
+            w->mark_active = m->search_origin_mark_active;
+        }
+        ed_message(ed, "Quit");
+        mini_clear(ed);
+        return;
+    }
+    if (strcmp(tok, "BS") == 0) {
+        if (m->ilen > 0) {
+            int i = m->ilen - 1;
+            while (i > 0 && ((unsigned char)m->input[i] & 0xC0) == 0x80) i--;
+            m->ilen = i;
+            m->input[m->ilen] = 0;
+            m->icur = m->ilen;
+        }
+        isearch_refresh(ed, forward, true);
+        return;
+    }
+    if (strcmp(tok, "C-s") == 0 || strcmp(tok, "C-r") == 0) {
+        bool fwd = strcmp(tok, "C-s") == 0;
+        if ((fwd && !forward) || (!fwd && forward)) {
+            /* switching direction re-searches from the origin */
+            m->kind = fwd ? MINI_ISEARCH_FWD : MINI_ISEARCH_BWD;
+            isearch_refresh(ed, fwd, true);
+            return;
+        }
+        if (m->ilen == 0) return;
+        isearch_refresh(ed, fwd, false);
+        return;
+    }
+    /* any other key exits the search */
+    Window *w = cur_win(ed);
+    if (w) w->point = m->search_origin;
+    mini_clear(ed);
+}
+
+static void handle_mini_key(Editor *ed, Key *k) {
+    MiniState *m = &ed->mini;
+    if (m->kind == MINI_ISEARCH_FWD || m->kind == MINI_ISEARCH_BWD) {
+        handle_isearch_key(ed, k);
+        return;
+    }
+    char tok[16];
+    key_token(k, tok, sizeof tok);
+    if (m->kind == MINI_QR_ASK) {
+        if (strcmp(tok, "RET") == 0 || strcmp(tok, "C-g") == 0 || strcmp(tok, "ESC") == 0 || strcmp(tok, "q") == 0) {
+            ed_message(ed, "Replaced %d occurrence%s", m->qr_count, m->qr_count == 1 ? "" : "s");
+            ed->hl_len = 0;
+            mini_clear(ed);
+            return;
+        }
+        if (strcmp(tok, "y") == 0 || strcmp(tok, "SPC") == 0) {
+            query_replace_apply(ed);
+            return;
+        }
+        if (strcmp(tok, "n") == 0 || strcmp(tok, "BS") == 0) {
+            query_replace_step(ed, m->qr_pos + (int)strlen(m->qr_from));
+            return;
+        }
+        if (strcmp(tok, "!") == 0) {
+            /* replace all remaining */
+            for (;;) {
+                Window *w = cur_win(ed);
+                Buffer *b = cur_buf(ed);
+                if (!w || !b) break;
+                size_t fl = strlen(m->qr_from);
+                int hit = buf_find_from(b, m->qr_from, fl, m->qr_pos, false);
+                if (hit < 0) break;
+                size_t tl = strlen(m->qr_to);
+                edit_delete(ed, b, hit, fl);
+                edit_insert(ed, b, hit, m->qr_to, tl);
+                m->qr_count++;
+                m->qr_pos = hit + (int)tl;
+            }
+            ed_message(ed, "Replaced %d occurrence%s", m->qr_count, m->qr_count == 1 ? "" : "s");
+            ed->hl_len = 0;
+            mini_clear(ed);
+            return;
+        }
+        if (strcmp(tok, "C-g") == 0) {
+            m->qr_active = false;
+            mini_clear(ed);
+            return;
+        }
+        return;
+    }
+    if (strcmp(tok, "RET") == 0) {
+        mini_accept(ed);
+        return;
+    }
+    if (strcmp(tok, "C-g") == 0 || strcmp(tok, "ESC") == 0) {
+        if (m->kind == MINI_DESCRIBE_KEY) {
+            /* ESC as a key chord: keep going (describe C-x ESC etc.) is not supported */
+        }
+        ed_message(ed, "Quit");
+        mini_clear(ed);
+        return;
+    }
+    if (strcmp(tok, "TAB") == 0) {
+        mini_complete(ed);
+        return;
+    }
+    if (strcmp(tok, "BS") == 0) {
+        if (m->icur > 0) {
+            int i = m->icur - 1;
+            while (i > 0 && ((unsigned char)m->input[i] & 0xC0) == 0x80) i--;
+            memmove(m->input + i, m->input + m->icur, (size_t)(m->ilen - m->icur + 1));
+            m->ilen -= (m->icur - i);
+            m->icur = i;
+        }
+        return;
+    }
+    if (strcmp(tok, "C-a") == 0 || strcmp(tok, "HOME") == 0) { m->icur = 0; return; }
+    if (strcmp(tok, "C-e") == 0 || strcmp(tok, "END") == 0) { m->icur = m->ilen; return; }
+    if (strcmp(tok, "C-b") == 0 || strcmp(tok, "LEFT") == 0) {
+        if (m->icur > 0) m->icur--;
+        return;
+    }
+    if (strcmp(tok, "C-f") == 0 || strcmp(tok, "RIGHT") == 0) {
+        if (m->icur < m->ilen) m->icur++;
+        return;
+    }
+    if (strcmp(tok, "C-k") == 0) {
+        m->ilen = m->icur;
+        m->input[m->ilen] = 0;
+        return;
+    }
+    if (strcmp(tok, "C-d") == 0) {
+        if (m->icur < m->ilen) {
+            memmove(m->input + m->icur, m->input + m->icur + 1, (size_t)(m->ilen - m->icur));
+            m->ilen--;
+        }
+        return;
+    }
+    if ((k->mods & ~(KEY_META)) == 0 && !key_is_special(k) && k->cp < 256 && !(k->mods & KEY_META)) {
+        char enc[8];
+        int n = utf8_encode(k->cp, enc);
+        if (m->ilen + n < (int)sizeof m->input - 1) {
+            memmove(m->input + m->icur + n, m->input + m->icur, (size_t)(m->ilen - m->icur + 1));
+            memcpy(m->input + m->icur, enc, (size_t)n);
+            m->ilen += n;
+            m->icur += n;
+        }
+        return;
+    }
+    if (strcmp(tok, "SPC") == 0) {
+        if (m->ilen + 1 < (int)sizeof m->input - 1) {
+            memmove(m->input + m->icur + 1, m->input + m->icur, (size_t)(m->ilen - m->icur + 1));
+            m->input[m->icur] = ' ';
+            m->ilen++;
+            m->icur++;
+        }
+        return;
+    }
+}
+
+static void mini_accept(Editor *ed) {
+    MiniState *m = &ed->mini;
+    char val[1024];
+    snprintf(val, sizeof val, "%s", m->input);
+    MiniKind kind = m->kind;
+    switch (kind) {
+    case MINI_OPEN_FILE: {
+        char err[256];
+        err[0] = 0;
+        mini_clear(ed);
+        if (val[0] == 0) break;
+        if (strcmp(val, ".") == 0 || strcmp(val, "..") == 0) break;
+        Buffer *nb = buf_open_path(ed, val, err, sizeof err, NULL);
+        if (!nb) {
+            ed_error(ed, "%s", err);
+            break;
+        }
+        ed_show_buffer(ed, nb, 0);
+        ce_run_hook(ed, CE_HOOK_ON_OPEN);
+        ed_message(ed, "Opened %s (%d lines, %s mode)", nb->name, line_count_of(nb), nb->mode);
+        break;
+    }
+    case MINI_WRITE_FILE: {
+        mini_clear(ed);
+        Buffer *b = cur_buf(ed);
+        if (!b) break;
+        if (val[0] == 0) break;
+        char err[256];
+        err[0] = 0;
+        if (buf_save_to(ed, b, val, err, sizeof err))
+            ed_message(ed, "Wrote %s", b->path);
+        else
+            ed_error(ed, "%s", err);
+        break;
+    }
+    case MINI_SWITCH_BUFFER: {
+        mini_clear(ed);
+        if (val[0] == 0) break;
+        Buffer *tb = ed_find_buffer_name(ed, val);
+        if (!tb) {
+            ed_error(ed, "No such buffer: %s", val);
+            break;
+        }
+        ed_show_buffer(ed, tb, -1);
+        ed_message(ed, "Switched to %s", tb->name);
+        break;
+    }
+    case MINI_KILL_BUFFER: {
+        mini_clear(ed);
+        Buffer *tb = ed_find_buffer_name(ed, val);
+        if (!tb) {
+            ed_error(ed, "No such buffer: %s", val);
+            break;
+        }
+        ed_show_buffer(ed, tb, -1);
+        cmd_kill_buffer(ed);
+        break;
+    }
+    case MINI_MX: {
+        mini_clear(ed);
+        if (val[0] == 0) break;
+        cmd_run(ed, val);
+        break;
+    }
+    case MINI_QR_FROM:
+        if (val[0] == 0) {
+            mini_clear(ed);
+            break;
+        }
+        snprintf(m->qr_from, sizeof m->qr_from, "%s", val);
+        m->qr_count = 0;
+        m->qr_pos = cur_win(ed) ? cur_win(ed)->point : 0;
+        m->chain = MINI_QR_TO;
+        m->kind = MINI_NONE;
+        mini_start(ed, MINI_QR_TO, "Query replace with: ", "");
+        break;
+    case MINI_QR_TO:
+        snprintf(m->qr_to, sizeof m->qr_to, "%s", val);
+        mini_clear(ed);
+        query_replace_step(ed, m->qr_pos);
+        break;
+    case MINI_REPLACE_FROM:
+        if (val[0] == 0) {
+            mini_clear(ed);
+            break;
+        }
+        snprintf(m->qr_from, sizeof m->qr_from, "%s", val);
+        m->kind = MINI_NONE;
+        mini_start(ed, MINI_REPLACE_TO, "Replace with: ", "");
+        break;
+    case MINI_REPLACE_TO: {
+        snprintf(m->qr_to, sizeof m->qr_to, "%s", val);
+        mini_clear(ed);
+        Buffer *b = cur_buf(ed);
+        Window *w = cur_win(ed);
+        if (!b || !w || !can_edit(ed)) break;
+        size_t fl = strlen(m->qr_from), tl = strlen(m->qr_to);
+        int count = 0;
+        if (fl == 0) break;
+        int pos = 0;
+        while (pos <= (int)b->len - (int)fl) {
+            int hit = buf_find_from(b, m->qr_from, fl, pos, false);
+            if (hit < 0) break;
+            edit_delete(ed, b, hit, fl);
+            edit_insert(ed, b, hit, m->qr_to, tl);
+            pos = hit + (int)tl;
+            count++;
+        }
+        ed_message(ed, "Replaced %d occurrence%s", count, count == 1 ? "" : "s");
+        break;
+    }
+    case MINI_DIRED_OPEN: {
+        mini_clear(ed);
+        if (val[0] == 0) break;
+        char expanded[2048];
+        path_expand(val, expanded, sizeof expanded);
+        if (!path_is_dir(expanded)) {
+            ed_error(ed, "Not a directory: %s", val);
+            break;
+        }
+        dired_show(ed, val);
+        break;
+    }
+    case MINI_GOTO_LINE: {
+        mini_clear(ed);
+        int ln = atoi(val);
+        Window *w = cur_win(ed);
+        Buffer *b = cur_buf(ed);
+        if (!w || !b) break;
+        int total = line_count_of(b);
+        if (ln < 1 || ln > total) {
+            ed_error(ed, "Line number out of range: %s (1-%d)", val, total);
+            break;
+        }
+        w->point = line_begin_pos(b, ln - 1);
+        w->top_line = ln - 1;
+        ed_message(ed, "Line %d", ln);
+        break;
+    }
+    case MINI_SHELL_CMD: {
+        mini_clear(ed);
+        if (val[0] == 0) break;
+        cmd_shell_command(ed, val);
+        break;
+    }
+    case MINI_EVAL: {
+        mini_clear(ed);
+        char err[256];
+        err[0] = 0;
+        SVal *v = lisp_eval_string(ed, val, err, sizeof err);
+        if (err[0]) {
+            ed_error(ed, "Eval error: %s", err);
+            break;
+        }
+        Str out;
+        str_init(&out);
+        lisp_print_val(&out, v);
+        ed_message(ed, "=> %s", out.data ? out.data : "nil");
+        str_free(&out);
+        break;
+    }
+    case MINI_LOAD_FILE: {
+        mini_clear(ed);
+        if (val[0] == 0) break;
+        char expanded[2048];
+        path_expand(val, expanded, sizeof expanded);
+        char *data = NULL;
+        size_t len = 0;
+        if (file_read_all(expanded, &data, &len, NULL) != 0) {
+            ed_error(ed, "Cannot read %s", expanded);
+            break;
+        }
+        char err[256];
+        err[0] = 0;
+        lisp_eval_string(ed, data, err, sizeof err);
+        free(data);
+        if (err[0]) ed_error(ed, "Init error: %s", err);
+        else ed_message(ed, "Loaded %s", expanded);
+        break;
+    }
+    case MINI_DIRED_CONFIRM_DELETE: {
+        mini_clear(ed);
+        dired_do_delete(ed, val);
+        break;
+    }
+    case MINI_DIRED_RENAME: {
+        int idx = m->qr_pos;
+        mini_clear(ed);
+        if (val[0]) dired_do_rename(ed, idx, val);
+        break;
+    }
+    case MINI_DIRED_MKDIR: {
+        mini_clear(ed);
+        if (val[0]) dired_do_mkdir(ed, val);
+        break;
+    }
+    case MINI_DESCRIBE_KEY: {
+        mini_clear(ed);
+        if (val[0]) cmd_describe_key(ed, val);
+        break;
+    }
+    case MINI_DESCRIBE_CMD: {
+        mini_clear(ed);
+        if (val[0]) cmd_describe_command(ed, val);
+        break;
+    }
+    case MINI_DESCRIBE_VAR: {
+        mini_clear(ed);
+        if (val[0]) cmd_describe_variable(ed, val);
+        break;
+    }
+    case MINI_INSERT_FILE: {
+        mini_clear(ed);
+        Buffer *b = cur_buf(ed);
+        Window *w = cur_win(ed);
+        if (!b || !w || val[0] == 0) break;
+        if (!can_edit(ed)) break;
+        char *data = NULL;
+        size_t len = 0;
+        char expanded[2048];
+        path_expand(val, expanded, sizeof expanded);
+        if (file_read_all(expanded, &data, &len, NULL) != 0) {
+            ed_error(ed, "Cannot read %s", val);
+            break;
+        }
+        edit_insert(ed, b, w->point, data, len);
+        w->point += (int)len;
+        free(data);
+        ed_message(ed, "Inserted %s", val);
+        break;
+    }
+    default:
+        mini_clear(ed);
+        break;
+    }
+}
+
+/* ---- top-level key handling ---------------------------------------------- */
+
+static void handle_normal_key(Editor *ed, Key *k) {
+    char tok[16];
+    key_token(k, tok, sizeof tok);
+    if (strcmp(tok, "C-g") == 0) {
+        ed->pending[0] = 0;
+        ed_message(ed, "Quit");
+        return;
+    }
+    if (ed->pending[0]) {
+        char seq[96];
+        snprintf(seq, sizeof seq, "%s %s", ed->pending, tok);
+        bool partial = false;
+        const char *cmd = lookup_binding(ed, seq, &partial);
+        if (cmd) {
+            snprintf(ed->pending, sizeof ed->pending, "%s", seq);
+            ed->pending[0] = 0;
+            ed->echo[0] = 0;
+            ed->echo_error = false;
+            cmd_run(ed, cmd);
+            return;
+        }
+        if (partial) {
+            snprintf(ed->pending, sizeof ed->pending, "%s", seq);
+            snprintf(ed->echo, sizeof ed->echo, "%s-", seq);
+            ed->echo_error = false;
+            return;
+        }
+        snprintf(ed->echo, sizeof ed->echo, "%s is undefined", seq);
+        ed->echo_error = true;
+        ed->pending[0] = 0;
+        return;
+    }
+    if (strcmp(tok, "M-x") == 0) {
+        mini_start(ed, MINI_MX, "M-x ", "");
+        return;
+    }
+    if (strcmp(tok, "F1") == 0) {
+        ed->pending[0] = 0;
+        mini_start(ed, MINI_DESCRIBE_KEY, "Describe key: ", "");
+        return;
+    }
+    bool printable = (k->mods == 0 && !key_is_special(k) && k->cp >= 32);
+    if (printable) {
+        bool partial = false;
+        const char *cmd = lookup_binding(ed, tok, &partial);
+        if (cmd) {
+            cmd_run(ed, cmd);
+            return;
+        }
+        self_insert(ed, k->cp);
+        return;
+    }
+    bool partial = false;
+    const char *cmd = lookup_binding(ed, tok, &partial);
+    if (cmd) {
+        cmd_run(ed, cmd);
+        return;
+    }
+    if (partial) {
+        snprintf(ed->pending, sizeof ed->pending, "%s", tok);
+        snprintf(ed->echo, sizeof ed->echo, "%s-", tok);
+        ed->echo_error = false;
+        return;
+    }
+    ed_error(ed, "%s is undefined", tok);
+}
+
+/* Feed one key event into the editor. */
+static void ce_setkey(Editor *ed, Key *k) {
+    ed->keys_processed++;
+    if (ed->echo_error) ed->echo[0] = 0;
+    if (ed->mini.kind != MINI_NONE) handle_mini_key(ed, k);
+    else handle_normal_key(ed, k);
+    Buffer *b = cur_buf(ed);
+    if (b) edit_end(ed, b);
+}
+
+/* ---- bindings and registration ------------------------------------------- */
+
+static void key_bind(Editor *ed, const char *seq, const char *cmd) {
+    keymap_add(&ed->global, seq, cmd);
+}
+
+static void ce_setup_keymaps(Editor *ed) {
+    key_bind(ed, "C-f", "forward-char");
+    key_bind(ed, "C-b", "backward-char");
+    key_bind(ed, "C-n", "next-line");
+    key_bind(ed, "C-p", "previous-line");
+    key_bind(ed, "C-a", "beginning-of-line");
+    key_bind(ed, "C-e", "end-of-line");
+    key_bind(ed, "M-f", "forward-word");
+    key_bind(ed, "M-b", "backward-word");
+    key_bind(ed, "M-<", "beginning-of-buffer");
+    key_bind(ed, "M->", "end-of-buffer");
+    key_bind(ed, "M-g g", "goto-line");
+    key_bind(ed, "C-v", "scroll-up");
+    key_bind(ed, "M-v", "scroll-down");
+    key_bind(ed, "M-{", "backward-paragraph");
+    key_bind(ed, "M-}", "forward-paragraph");
+    key_bind(ed, "UP", "previous-line");
+    key_bind(ed, "DOWN", "next-line");
+    key_bind(ed, "LEFT", "backward-char");
+    key_bind(ed, "RIGHT", "forward-char");
+    key_bind(ed, "HOME", "beginning-of-line");
+    key_bind(ed, "END", "end-of-line");
+    key_bind(ed, "PGUP", "scroll-up");
+    key_bind(ed, "PGDN", "scroll-down");
+    key_bind(ed, "RET", "newline");
+    key_bind(ed, "C-j", "newline-and-indent");
+    key_bind(ed, "C-d", "delete-char");
+    key_bind(ed, "BS", "backward-delete-char");
+    key_bind(ed, "C-k", "kill-line");
+    key_bind(ed, "M-d", "kill-word");
+    key_bind(ed, "M-BS", "backward-kill-word");
+    key_bind(ed, "C-w", "kill-region");
+    key_bind(ed, "M-w", "copy-region");
+    key_bind(ed, "C-y", "yank");
+    key_bind(ed, "C-o", "open-line");
+    key_bind(ed, "C-t", "transpose-chars");
+    key_bind(ed, "M-u", "upcase-word");
+    key_bind(ed, "M-l", "downcase-word");
+    key_bind(ed, "M-c", "capitalize-word");
+    key_bind(ed, "TAB", "indent-line");
+    key_bind(ed, "C-/", "undo");
+    key_bind(ed, "C-_", "undo");
+    key_bind(ed, "C-x u", "undo");
+    key_bind(ed, "M-_", "redo");
+    key_bind(ed, "C-SPC", "set-mark");
+    key_bind(ed, "C-x C-x", "exchange-point-and-mark");
+    key_bind(ed, "C-x h", "mark-whole-buffer");
+    key_bind(ed, "M-^", "join-line");
+    key_bind(ed, "M-;", "comment-dwim");
+    key_bind(ed, "M-q", "fill-paragraph");
+    key_bind(ed, "C-x C-f", "find-file");
+    key_bind(ed, "C-x C-s", "save-buffer");
+    key_bind(ed, "C-x C-w", "write-file");
+    key_bind(ed, "C-x b", "switch-buffer");
+    key_bind(ed, "C-x k", "kill-buffer");
+    key_bind(ed, "C-x C-b", "list-buffers");
+    key_bind(ed, "C-x C-r", "revert-buffer");
+    key_bind(ed, "C-x i", "insert-file");
+    key_bind(ed, "C-x C-c", "save-buffers-kill-emacs");
+    key_bind(ed, "C-x 2", "split-window-below");
+    key_bind(ed, "C-x 3", "split-window-right");
+    key_bind(ed, "C-x 0", "delete-window");
+    key_bind(ed, "C-x 1", "delete-other-windows");
+    key_bind(ed, "C-x o", "other-window");
+    key_bind(ed, "C-x +", "balance-windows");
+    key_bind(ed, "C-s", "isearch-forward");
+    key_bind(ed, "C-r", "isearch-backward");
+    key_bind(ed, "M-%", "query-replace");
+    key_bind(ed, "C-x d", "dired");
+    key_bind(ed, "C-h k", "describe-key");
+    key_bind(ed, "C-h f", "describe-command");
+    key_bind(ed, "C-h v", "describe-variable");
+    key_bind(ed, "C-h b", "help-cheatsheet");
+    key_bind(ed, "C-h ?", "help-cheatsheet");
+    key_bind(ed, "M-:", "eval-expression");
+    key_bind(ed, "M-!", "shell-command");
+    Keymap *dm = ed_mode_map(ed, "dired", true);
+    if (dm) {
+        keymap_add(dm, "n", "dired-next");
+        keymap_add(dm, "p", "dired-prev");
+        keymap_add(dm, "m", "dired-toggle-mark");
+        keymap_add(dm, "d", "dired-delete");
+        keymap_add(dm, "x", "dired-execute");
+        keymap_add(dm, "u", "dired-unmark-all");
+        keymap_add(dm, "g", "dired-refresh");
+        keymap_add(dm, "^", "dired-up-directory");
+        keymap_add(dm, "R", "dired-rename");
+        keymap_add(dm, "+", "dired-create-directory");
+        keymap_add(dm, "RET", "dired-find-file");
+    }
+}
+
+static void ce_register_commands(Editor *ed) {
+    for (int i = 0; i < CMD_NBUILTIN; i++) {
+        cmd_register(ed, CMD_DEFS[i].name, CMD_DEFS[i].doc, i);
+    }
+}
+
+#endif

@@ -11,6 +11,8 @@ There is no network and no mocks: every assertion comes from the compiled game.
 | `test_auto_race_is_deterministic` | Two seeded races produce identical cars and times |
 | `test_championship_five_rounds` | `--championship` runs 5 rounds, awards 101 points per round (505 total) and names the points leader champion |
 | `test_ppm_frame_and_garage_screen` | `--ppm` writes a 960x540 24-bit PPM for the race and for the garage menu |
+| `test_garage_showroom_and_title` | `--screen garage` renders the 3D showroom behind the menu for every circuit (all five cards differ, >150 colours) and `--screen title` renders its own frame |
+| `test_wasm_build_is_present` | `web/wasm/formula.wasm` and `bundle.js` ship the same game; the showroom and the browser start-request path are present |
 | `test_bench` | `--bench` reports fps, render ms and physics ms |
 | `test_modern_cplus_only` | default compiler mode (no `--legacy-c`), SDL3 `Stage`, `Audio` and `TriMesh` classes with `drop()`, the original's ten teams and five circuits |
 | `test_windowed_mode_dummy_video` | The real SDL3 windowed loop presents frames and writes a screenshot under `SDL_VIDEODRIVER=dummy` |

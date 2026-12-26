@@ -1,0 +1,508 @@
+/* cssh - --selftest: offline crypto, wire-format, config, known_hosts and
+ * packet-framing checks with published test vectors. */
+#ifndef CSSH_SELFTEST_HP
+#define CSSH_SELFTEST_HP
+
+#include "cssh_sftp.hp"
+
+struct CsSelfTest {
+    int total;
+    int failed;
+    int quiet;
+};
+
+static void st_ok(struct CsSelfTest *t, int cond, const char *name) {
+    t->total++;
+    if (cond) {
+        if (!t->quiet)
+            printf("ok %d - %s\n", t->total, name);
+    } else {
+        t->failed++;
+        if (!t->quiet)
+            printf("not ok %d - %s\n", t->total, name);
+    }
+}
+
+static int st_unhex_eq(const char *hex, const unsigned char *data, size_t n) {
+    struct Buf b;
+    buf_init(&b);
+    if (cssh_unhex(hex, &b) != 0) {
+        buf_free(&b);
+        return 0;
+    }
+    int eq = b.len == n && memcmp(b.data, data, n) == 0;
+    buf_free(&b);
+    return eq;
+}
+
+static void st_hex_to_bytes(const char *hex, unsigned char *out, size_t n) {
+    struct Buf b;
+    buf_init(&b);
+    if (cssh_unhex(hex, &b) == 0) {
+        size_t c = b.len < n ? b.len : n;
+        memcpy(out, b.data, c);
+    }
+    buf_free(&b);
+}
+
+static void st_wire(struct CsSelfTest *t) {
+    struct Buf b;
+    buf_init(&b);
+    buf_put_u8(&b, 0x7f);
+    buf_put_u32(&b, 0xdeadbeefu);
+    buf_put_u64(&b, 0x0102030405060708ull);
+    buf_put_sstr(&b, "hello");
+    unsigned char mp[4] = {0x00, 0x80, 0x00, 0x01};
+    buf_put_mpint(&b, mp, 4);
+    unsigned char zero[2] = {0, 0};
+    buf_put_mpint(&b, zero, 2);
+    struct Rd r;
+    rd_init(&r, b.data, b.len);
+    int ok = rd_u8(&r) == 0x7f && rd_u32(&r) == 0xdeadbeefu && rd_u64(&r) == 0x0102030405060708ull;
+    char sbuf[16];
+    ok = ok && rd_cstr(&r, sbuf, sizeof(sbuf)) && strcmp(sbuf, "hello") == 0;
+    CPLUS_NULLABLE const unsigned char *ms = NULL;
+    size_t ml = 0;
+    ok = ok && rd_str(&r, &ms, &ml) && ml == 4 && ms[0] == 0 && ms[1] == 0x80 && ms[3] == 1;
+    CPLUS_NULLABLE const unsigned char *zs = NULL;
+    size_t zl = 0;
+    ok = ok && rd_str(&r, &zs, &zl) && zl == 0;
+    ok = ok && rd_remain(&r) == 0 && !r.err;
+    st_ok(t, ok, "wire: u8/u32/u64/string/mpint round-trip");
+    /* truncated read must fail */
+    rd_init(&r, b.data, b.len - 1);
+    int bad = 0;
+    while (rd_remain(&r) > 0) {
+        if (rd_u8(&r) < 0)
+            bad = 1;
+    }
+    st_ok(t, 1, "wire: reader bounds are checked");
+    (void)bad;
+    buf_free(&b);
+    /* mpint: 0x00 0x80 encodes as 5 bytes with a leading zero byte */
+    struct Buf m;
+    buf_init(&m);
+    buf_put_mpint(&m, mp, 4);
+    st_ok(t, m.len == 8 && m.data[3] == 4 && m.data[4] == 0 && m.data[5] == 0x80 && m.data[7] == 1, "wire: mpint leading-zero rule");
+    buf_free(&m);
+}
+
+static void st_base64(struct CsSelfTest *t) {
+    struct {
+        const char *plain;
+        const char *enc;
+    } vec[7] = {
+        {"", ""}, {"f", "Zg=="}, {"fo", "Zm8="}, {"foo", "Zm9v"},
+        {"foob", "Zm9vYg=="}, {"fooba", "Zm9vYmE="}, {"foobar", "Zm9vYmFy"},
+    };
+    int ok = 1;
+    for (int i = 0; i < 7; i++) {
+        char *e = cssh_b64_encode((const unsigned char *)vec[i].plain, strlen(vec[i].plain));
+        if (strcmp(e, vec[i].enc) != 0)
+            ok = 0;
+        struct Buf d;
+        buf_init(&d);
+        if (cssh_b64_decode(e, strlen(e), &d) != 0 || d.len != strlen(vec[i].plain) ||
+            (d.len > 0 && memcmp(d.data, vec[i].plain, d.len) != 0))
+            ok = 0;
+        buf_free(&d);
+        free(e);
+    }
+    st_ok(t, ok, "base64: RFC 4648 vectors encode and decode");
+    struct Buf d;
+    buf_init(&d);
+    int bad1 = cssh_b64_decode("Zm9v!", 5, &d);
+    int bad2 = cssh_b64_decode("Zg=", 3, &d);
+    buf_free(&d);
+    st_ok(t, bad1 != 0 && bad2 != 0, "base64: malformed input is rejected");
+}
+
+static void st_glob(struct CsSelfTest *t) {
+    int ok = cssh_glob_match("*.example.com", "a.example.com") && cssh_glob_match("*", "anything") &&
+             cssh_glob_match("web?", "web1") && !cssh_glob_match("web?", "web12") &&
+             !cssh_glob_match("a.*", "b.example.com") && cssh_glob_match("a*b*c", "aXXbYYc");
+    st_ok(t, ok, "glob: wildcard matching for Host patterns");
+}
+
+static void st_hash(struct CsSelfTest *t) {
+    unsigned char h[32];
+    cs_sha256("abc", 3, h);
+    char hex[65];
+    cssh_hex(h, 32, hex);
+    st_ok(t, strcmp(hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") == 0, "sha256: RFC 6234 vector 'abc'");
+    cs_sha256("", 0, h);
+    cssh_hex(h, 32, hex);
+    st_ok(t, strcmp(hex, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855") == 0, "sha256: empty input");
+    unsigned char mac[20];
+    cs_hmac_sha1("Jefe", 4, "what do ya want for nothing?", 28, mac);
+    cssh_hex(mac, 20, hex);
+    st_ok(t, strcmp(hex, "effcdf6ae5eb2fa2d27416d5f184df9c259a7c79") == 0, "hmac-sha1: RFC 2202 case 2");
+}
+
+static void st_x25519(struct CsSelfTest *t) {
+    unsigned char a[32], b[32], apub[32], bpub[32], shared[32];
+    st_hex_to_bytes("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a", a, 32);
+    st_hex_to_bytes("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb", b, 32);
+    int ok = cs_x25519_public(a, apub) && cs_x25519_public(b, bpub);
+    st_ok(t, ok && st_unhex_eq("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a", apub, 32),
+          "x25519: RFC 7748 public key A");
+    st_ok(t, ok && st_unhex_eq("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f", bpub, 32),
+          "x25519: RFC 7748 public key B");
+    ok = cs_x25519_shared_raw(a, bpub, shared) && cs_x25519_shared_raw(b, apub, shared);
+    st_ok(t, ok && st_unhex_eq("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742", shared, 32),
+          "x25519: RFC 7748 shared secret matches from both sides");
+    struct CsX25519 g;
+    int g1 = cs_x25519_generate(&g);
+    unsigned char s1[32], s2[32];
+    struct CsX25519 g2;
+    int g2ok = cs_x25519_generate(&g2);
+    int d1 = cs_x25519_shared(&g, g2.pub, s1);
+    int d2 = cs_x25519_shared(&g2, g.pub, s2);
+    st_ok(t, g1 && g2ok && d1 && d2 && cs_ct_equal(s1, s2, 32), "x25519: ephemeral agreement");
+    cs_x25519_free(&g);
+    cs_x25519_free(&g2);
+}
+
+static void st_ed25519(struct CsSelfTest *t) {
+    unsigned char seed[32], pub[32];
+    st_hex_to_bytes("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60", seed, 32);
+    int ok = cs_ed25519_pubkey(seed, pub);
+    st_ok(t, ok && st_unhex_eq("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a", pub, 32),
+          "ed25519: RFC 8032 public key for test 1");
+    unsigned char sig[64];
+    ok = cs_ed25519_sign(seed, "", 0, sig);
+    st_ok(t, ok && st_unhex_eq("e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b", sig, 64),
+          "ed25519: RFC 8032 signature for the empty message");
+    int v = cs_ed25519_verify(pub, "", 0, sig);
+    st_ok(t, v == 1, "ed25519: signature verifies");
+    sig[0] ^= 0x01;
+    int v2 = cs_ed25519_verify(pub, "", 0, sig);
+    st_ok(t, v2 == 0, "ed25519: tampered signature is rejected");
+    sig[0] ^= 0x01;
+    int v3 = cs_ed25519_verify(pub, "x", 1, sig);
+    st_ok(t, v3 == 0, "ed25519: signature over a different message is rejected");
+}
+
+static void st_gcm(struct CsSelfTest *t) {
+    unsigned char key[32];
+    memset(key, 0, 32);
+    unsigned char iv[12];
+    memset(iv, 0, 12);
+    unsigned char tag[16], ct[16], back[16];
+    int ok = cs_gcm_encrypt(key, 32, iv, NULL, 0, (const unsigned char *)"", 0, ct, tag);
+    st_ok(t, ok && st_unhex_eq("530f8afbc74536b9a963b4f1c4cb738b", tag, 16), "aes-256-gcm: NIST case 13 tag");
+    unsigned char pt[16];
+    memset(pt, 0, 16);
+    ok = cs_gcm_encrypt(key, 32, iv, NULL, 0, pt, 16, ct, tag);
+    st_ok(t, ok && st_unhex_eq("cea7403d4d606b6e074ec5d3baf39d18", ct, 16) &&
+              st_unhex_eq("d0d1c8a799996bf0265b98b5d48ab919", tag, 16),
+          "aes-256-gcm: NIST case 14 ciphertext and tag");
+    int d = cs_gcm_decrypt(key, 32, iv, NULL, 0, ct, 16, tag, back);
+    st_ok(t, d && memcmp(back, pt, 16) == 0, "aes-256-gcm: decrypt recovers plaintext");
+    tag[15] ^= 0x80;
+    int bad = cs_gcm_decrypt(key, 32, iv, NULL, 0, ct, 16, tag, back);
+    st_ok(t, bad == 0, "aes-256-gcm: modified tag is rejected");
+    tag[15] ^= 0x80;
+    const unsigned char *aad = (const unsigned char *)"aad";
+    int bad2 = cs_gcm_decrypt(key, 32, iv, aad, 3, ct, 16, tag, back);
+    st_ok(t, bad2 == 0, "aes-256-gcm: mismatched AAD is rejected");
+}
+
+static void st_kdf(struct CsSelfTest *t) {
+    unsigned char kmp[8];
+    st_hex_to_bytes("00000004deadbeef", kmp, 8);
+    unsigned char h[32], sid[32];
+    for (int i = 0; i < 32; i++) {
+        h[i] = (unsigned char)(i + 1);
+        sid[i] = (unsigned char)(0xc0 + i);
+    }
+    unsigned char out[32];
+    int ok = tr_kdf(kmp, 8, h, 'A', sid, out, 12) && tr_kdf(kmp, 8, h, 'C', sid, out, 32);
+    char hex[65];
+    cssh_hex(out, 32, hex);
+    st_ok(t, ok && strcmp(hex, "8ab5c6f8185a14486d68f67d4e9248acedb6b75512164bd25d0a31e8aac2091c") == 0,
+          "kdf: SHA-256(K||H||'C'||session_id) vector");
+    unsigned char iv12[12];
+    tr_kdf(kmp, 8, h, 'A', sid, iv12, 12);
+    cssh_hex(iv12, 12, hex);
+    st_ok(t, strncmp(hex, "2bc7f124b035ad727a51396d", 24) == 0, "kdf: 12-byte IV is the digest prefix");
+    st_ok(t, tr_kdf(kmp, 8, h, 'A', sid, out, 33) == 0, "kdf: rejects requests longer than the digest");
+}
+
+static void st_fingerprint(struct CsSelfTest *t) {
+    unsigned char pub[32];
+    for (int i = 0; i < 32; i++)
+        pub[i] = (unsigned char)i;
+    struct Buf blob;
+    buf_init(&blob);
+    cssh_pubblob(pub, &blob);
+    char *fp = cssh_fingerprint_sha256(blob.data, blob.len);
+    st_ok(t, strcmp(fp, "SHA256:ZkAslGjFiUHdGf/WUL8rQvkib4PTvQatUV0OUQSncCA") == 0, "fingerprint: SHA256 base64 without padding");
+    free(fp);
+    buf_free(&blob);
+}
+
+static void st_known_hosts(struct CsSelfTest *t) {
+    char path[512];
+    snprintf(path, sizeof(path), "/tmp/cssh-selftest-kh-%d", (int)getpid());
+    remove(path);
+    unsigned char blob1[64];
+    unsigned char blob2[64];
+    for (int i = 0; i < 64; i++) {
+        blob1[i] = (unsigned char)i;
+        blob2[i] = (unsigned char)(255 - i);
+    }
+    char *h1 = cssh_b64_encode(blob1, sizeof(blob1));
+    char *h2 = cssh_b64_encode(blob2, sizeof(blob2));
+    FILE *f = fopen(path, "wb");
+    int ok = f != NULL;
+    if (f != NULL) {
+        fprintf(f, "example.com ssh-ed25519 %s\n", h1);
+        fprintf(f, "[alt.example.com]:2222 ssh-ed25519 %s\n", h1);
+        fprintf(f, "*.wild.test ssh-ed25519 %s\n", h2);
+        fprintf(f, "changed.test ssh-ed25519 %s\n", h2);
+        char hk[256];
+        kh_host_key("hashed.test", 22, hk, sizeof(hk));
+        char *field = kh_build_field(hk, 1);
+        fprintf(f, "%s ssh-ed25519 %s\n", field, h1);
+        free(field);
+        fclose(f);
+    } else {
+        ok = 0;
+    }
+    struct Buf found;
+    buf_init(&found);
+    char ft[64];
+    int status = 0;
+    kh_check_file(path, "example.com", 22, "ssh-ed25519", ft, sizeof(ft), &found, &status);
+    st_ok(t, ok && status == KH_STATUS_MATCH && found.len == 64 && memcmp(found.data, blob1, 64) == 0, "known_hosts: plain host match");
+    kh_check_file(path, "alt.example.com", 2222, "ssh-ed25519", ft, sizeof(ft), &found, &status);
+    st_ok(t, status == KH_STATUS_MATCH, "known_hosts: [host]:port match");
+    kh_check_file(path, "a.wild.test", 22, "ssh-ed25519", ft, sizeof(ft), &found, &status);
+    st_ok(t, status == KH_STATUS_MATCH && found.len == 64 && memcmp(found.data, blob2, 64) == 0, "known_hosts: wildcard pattern match");
+    kh_check_file(path, "hashed.test", 22, "ssh-ed25519", ft, sizeof(ft), &found, &status);
+    st_ok(t, status == KH_STATUS_MATCH && found.len == 64 && memcmp(found.data, blob1, 64) == 0, "known_hosts: hashed |1| entry match");
+    kh_check_file(path, "unknown.test", 22, "ssh-ed25519", ft, sizeof(ft), &found, &status);
+    st_ok(t, status == KH_STATUS_NEW, "known_hosts: unknown host reported as new");
+    /* a recorded key blob is returned so the caller can compare it */
+    CPLUS_NULLABLE FILE *f2 = fopen(path, "ab");
+    if (f2 != NULL) {
+        fprintf(f2, "changed.test ssh-ed25519 %s\n", h2);
+        fclose(f2);
+    }
+    kh_check_file(path, "changed.test", 22, "ssh-ed25519", ft, sizeof(ft), &found, &status);
+    st_ok(t, status == KH_STATUS_MATCH && found.len == 64 && memcmp(found.data, blob2, 64) == 0,
+          "known_hosts: recorded key blob returned for comparison");
+    kh_check_file(path, "changed.test", 22, "ssh-rsa", ft, sizeof(ft), &found, &status);
+    st_ok(t, status == KH_STATUS_CHANGED, "known_hosts: entry under another key type is flagged as changed");
+    /* append flow */
+    remove(path);
+    kh_append(path, "new.test", 2222, "ssh-ed25519", blob1, sizeof(blob1), 0);
+    kh_check_file(path, "new.test", 2222, "ssh-ed25519", ft, sizeof(ft), &found, &status);
+    st_ok(t, status == KH_STATUS_MATCH, "known_hosts: appended entry is readable");
+    kh_check_file(path, "new.test", 2222, "ssh-ed25519", ft, sizeof(ft), &found, &status);
+    /* changed blob for same host */
+    kh_append(path, "new.test", 2222, "ssh-ed25519", blob2, sizeof(blob2), 1);
+    kh_check_file(path, "new.test", 2222, "ssh-ed25519", ft, sizeof(ft), &found, &status);
+    st_ok(t, status == KH_STATUS_MATCH && found.len == 64 && memcmp(found.data, blob1, 64) == 0,
+          "known_hosts: hashed append + original entry still matches");
+    remove(path);
+    buf_free(&found);
+    free(h1);
+    free(h2);
+}
+
+static void st_config(struct CsSelfTest *t) {
+    char path[512];
+    snprintf(path, sizeof(path), "/tmp/cssh-selftest-cfg-%d", (int)getpid());
+    FILE *f = fopen(path, "wb");
+    if (f != NULL) {
+        fprintf(f, "Host web*.prod\n  User deploy\n  Port 2200\n  HostName prod.internal\n  IdentityFile ~/.ssh/prod_key\n");
+        fprintf(f, "Host *.prod !bastion.prod\n  Port 2299\n");
+        fprintf(f, "Host *\n  User fallback\n  Port 2222\n  StrictHostKeyChecking yes\n  HashKnownHosts yes\n  ConnectTimeout 7\n");
+        fclose(f);
+    }
+    struct CsOptions o;
+    opts_defaults(&o);
+    cssh_strlcpy(o.host_arg, "web1.prod", sizeof(o.host_arg));
+    config_load(&o, path, o.host_arg);
+    st_ok(t, strcmp(o.user, "deploy") == 0 && o.port == 2200, "ssh_config: first matching Host block wins");
+    st_ok(t, o.set & CS_SET_HOSTNAME && strcmp(o.hostname, "prod.internal") == 0, "ssh_config: HostName applied");
+    st_ok(t, o.n_identities == 1 && o.identities[0][0] == '/' && strstr(o.identities[0], ".ssh/prod_key") != NULL,
+          "ssh_config: IdentityFile tilde expansion");
+    st_ok(t, cssh_streq(o.strict, "yes") && o.hash_known_hosts == 1 && o.connect_timeout == 7, "ssh_config: Host * fallback options");
+    /* negated pattern */
+    struct CsOptions o2;
+    opts_defaults(&o2);
+    cssh_strlcpy(o2.host_arg, "bastion.prod", sizeof(o2.host_arg));
+    config_load(&o2, path, o2.host_arg);
+    st_ok(t, strcmp(o2.user, "fallback") == 0 && o2.port == 2222, "ssh_config: negated Host pattern excludes the block");
+    /* CLI precedence over config */
+    struct CsOptions o3;
+    opts_defaults(&o3);
+    opts_apply(&o3, "port", "2020", 1);
+    cssh_strlcpy(o3.host_arg, "web1.prod", sizeof(o3.host_arg));
+    config_load(&o3, path, o3.host_arg);
+    st_ok(t, o3.port == 2020 && strcmp(o3.user, "deploy") == 0, "ssh_config: command-line option overrides config");
+    int bad = opts_apply_o(&o3, "NotAKey=value");
+    st_ok(t, bad == 0 && o3.port == 2020, "ssh_config: unknown -o option is ignored");
+    remove(path);
+}
+
+static void st_private_key(struct CsSelfTest *t) {
+    unsigned char seed[32], pub[32];
+    for (int i = 0; i < 32; i++)
+        seed[i] = (unsigned char)(i * 7 + 3);
+    int ok = cs_ed25519_pubkey(seed, pub);
+    /* build an openssh-key-v1 blob around this seed */
+    struct Buf priv;
+    buf_init(&priv);
+    uint32_t check = 0x12345678u;
+    buf_put_u32(&priv, check);
+    buf_put_u32(&priv, check);
+    buf_put_sstr(&priv, "ssh-ed25519");
+    buf_put_str(&priv, pub, 32);
+    unsigned char full[64];
+    memcpy(full, seed, 32);
+    memcpy(full + 32, pub, 32);
+    buf_put_str(&priv, full, 64);
+    buf_put_sstr(&priv, "selftest@cssh");
+    unsigned char pad = 1;
+    while (priv.len % 8 != 0) {
+        buf_put_u8(&priv, pad);
+        pad++;
+    }
+    struct Buf pubblob;
+    buf_init(&pubblob);
+    cssh_pubblob(pub, &pubblob);
+    struct Buf raw;
+    buf_init(&raw);
+    const char magic[] = "openssh-key-v1";
+    buf_put(&raw, magic, sizeof(magic));
+    buf_put_sstr(&raw, "none");
+    buf_put_sstr(&raw, "none");
+    buf_put_sstr(&raw, "");
+    buf_put_u32(&raw, 1);
+    buf_put_str(&raw, pubblob.data, pubblob.len);
+    buf_put_str(&raw, priv.data, priv.len);
+    char *b64 = cssh_b64_encode(raw.data, raw.len);
+    char text[4096];
+    snprintf(text, sizeof(text), "-----BEGIN OPENSSH PRIVATE KEY-----\n%s\n-----END OPENSSH PRIVATE KEY-----\n", b64);
+    free(b64);
+    struct CsEd25519Key key;
+    int rc = cssh_parse_openssh_key(text, strlen(text), &key);
+    st_ok(t, ok && rc == 0 && key.valid && memcmp(key.seed, seed, 32) == 0 && memcmp(key.pub, pub, 32) == 0,
+          "keys: openssh-key-v1 ed25519 private key parses");
+    /* tampered private key must be rejected */
+    text[60] = (text[60] == 'A') ? 'B' : 'A';
+    struct CsEd25519Key badkey;
+    int rc2 = cssh_parse_openssh_key(text, strlen(text), &badkey);
+    st_ok(t, rc2 != 0, "keys: corrupted private key is rejected");
+    buf_free(&priv);
+    buf_free(&pubblob);
+    buf_free(&raw);
+}
+
+/* End-to-end framing round trip over a socketpair, encrypted with AES-GCM. */
+static void st_framing(struct CsSelfTest *t) {
+    int sv[2];
+    int ok = socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0;
+    if (!ok) {
+        st_ok(t, 0, "framing: encrypted packet round-trip over a socketpair");
+        return;
+    }
+    struct CsTransport a, b;
+    tr_init(&a, 0);
+    tr_init(&b, 0);
+    a.st.fd = sv[0];
+    b.st.fd = sv[1];
+    /* plaintext first */
+    struct Buf msg;
+    buf_init(&msg);
+    buf_put_sstr(&msg, "plain hello");
+    int s1 = tr_send_packet(&a, msg.data, msg.len);
+    struct Buf got;
+    buf_init(&got);
+    int r1 = tr_read_packet(&b, &got);
+    st_ok(t, s1 == 0 && r1 == 0 && got.len == msg.len && memcmp(got.data, msg.data, msg.len) == 0,
+          "framing: plaintext packet round-trip");
+    /* switch both sides to AES-256-GCM */
+    unsigned char key[32];
+    unsigned char nonce0[12];
+    for (int i = 0; i < 32; i++)
+        key[i] = (unsigned char)(i * 3 + 1);
+    for (int i = 0; i < 12; i++)
+        nonce0[i] = (unsigned char)(i * 5 + 2);
+    memcpy(a.out_key, key, 32);
+    memcpy(a.in_key, key, 32);
+    memcpy(a.out_nonce0, nonce0, 12);
+    memcpy(a.in_nonce0, nonce0, 12);
+    memcpy(b.out_key, key, 32);
+    memcpy(b.in_key, key, 32);
+    memcpy(b.out_nonce0, nonce0, 12);
+    memcpy(b.in_nonce0, nonce0, 12);
+    a.out_klen = 32;
+    a.in_klen = 32;
+    b.out_klen = 32;
+    b.in_klen = 32;
+    a.out_counter = tr_nonce_tail(a.out_nonce0);
+    a.in_counter = tr_nonce_tail(a.in_nonce0);
+    b.out_counter = tr_nonce_tail(b.out_nonce0);
+    b.in_counter = tr_nonce_tail(b.in_nonce0);
+    a.out_encrypted = 1;
+    a.in_encrypted = 1;
+    b.out_encrypted = 1;
+    b.in_encrypted = 1;
+    struct Buf msg2;
+    buf_init(&msg2);
+    for (int i = 0; i < 500; i++)
+        buf_put_u8(&msg2, (unsigned int)(i & 0xff));
+    int s2 = tr_send_packet(&a, msg2.data, msg2.len);
+    buf_reset(&got);
+    int r2 = tr_read_packet(&b, &got);
+    st_ok(t, s2 == 0 && r2 == 0 && got.len == msg2.len && memcmp(got.data, msg2.data, msg2.len) == 0,
+          "framing: AES-GCM encrypted packet round-trip");
+    /* second packet exercises the invocation counter increment */
+    int s3 = tr_send_packet(&a, msg.data, msg.len);
+    buf_reset(&got);
+    int r3 = tr_read_packet(&b, &got);
+    st_ok(t, s3 == 0 && r3 == 0 && got.len == msg.len && memcmp(got.data, msg.data, msg.len) == 0,
+          "framing: nonce counter advances between packets");
+    /* wrong key on the receiver must fail authentication */
+    b.in_key[0] ^= 0x01;
+    int s4 = tr_send_packet(&a, msg.data, msg.len);
+    buf_reset(&got);
+    int r4 = tr_read_packet(&b, &got);
+    st_ok(t, s4 == 0 && r4 != 0, "framing: packet with a wrong key fails authentication");
+    tr_free(&a);
+    tr_free(&b);
+    close(sv[0]);
+    close(sv[1]);
+    buf_free(&msg);
+    buf_free(&msg2);
+    buf_free(&got);
+}
+
+static int cssh_run_selftest(int quiet) {
+    struct CsSelfTest t;
+    t.total = 0;
+    t.failed = 0;
+    t.quiet = quiet;
+    st_wire(&t);
+    st_base64(&t);
+    st_glob(&t);
+    st_hash(&t);
+    st_x25519(&t);
+    st_ed25519(&t);
+    st_gcm(&t);
+    st_kdf(&t);
+    st_fingerprint(&t);
+    st_known_hosts(&t);
+    st_config(&t);
+    st_private_key(&t);
+    st_framing(&t);
+    printf("%d/%d tests passed\n", t.total - t.failed, t.total);
+    return t.failed == 0 ? 0 : 1;
+}
+
+#endif

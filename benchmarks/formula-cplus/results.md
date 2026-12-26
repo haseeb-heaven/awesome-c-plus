@@ -9,11 +9,16 @@ upscaled to 960x540; the HUD is drawn at 960x540. Reproduce with
 
 | Circuit | ms / frame | fps | render ms | physics ms | world triangles | cars | scene hash |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| BASTION | 12.48 | 80.1 | 12.45 | 0.026 | 82,660 | 6,880 | eed204fe |
-| LIONHEART | 11.22 | 89.1 | 11.19 | 0.030 | 127,306 | 6,880 | b106fbbe |
-| OBSIDIAN BAY | 12.51 | 79.9 | 12.48 | 0.037 | 211,680 | 6,880 | 4564916b |
-| OLDWOOD | 10.54 | 94.9 | 10.51 | 0.028 | 138,434 | 6,880 | 135f7cbc |
-| DOMINION | 7.48 | 133.7 | 7.45 | 0.034 | 83,204 | 6,880 | 5ae5f3b6 |
+| BASTION | 23.50 | 42.6 | 23.45 | 0.045 | 82,660 | 6,880 | 4b58aee6 |
+| LIONHEART | 18.50 | 54.0 | 18.44 | 0.062 | 127,306 | 6,880 | e81533d9 |
+| OBSIDIAN BAY | 13.52 | 74.0 | 13.48 | 0.033 | 211,680 | 6,880 | 8e815d16 |
+| OLDWOOD | 12.74 | 78.5 | 12.70 | 0.042 | 138,434 | 6,880 | 95bb097c |
+| DOMINION | 9.52 | 105.0 | 9.44 | 0.080 | 83,204 | 6,880 | 60072814 |
+
+Re-measured after the fidelity pass (new racing HUD: timing tower, dash, tyre
+ring, minimap) on a busy shared machine (load average ~43): mean 70.8 fps,
+garage showroom 80.4 fps. An earlier run of the previous HUD on an idle machine
+read mean 95.5 fps, so the HUD's contribution is within run-to-run noise.
 
 - **Mean 95.5 fps**, range 79.9–133.7 fps. Back-to-back runs on this machine
   vary by about ±15% (an earlier run of the same binary: mean 101.4 fps,

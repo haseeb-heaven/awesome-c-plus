@@ -1,0 +1,4 @@
+int total = compute_alpha(first_argument_value, second_argument_value,
+    third_argument_value, fourth_argument_value);
+int combine = a_very_long_left_hand_side_name + another_long_operand_name +
+    yet_another_long_name + final_operand;

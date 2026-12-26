@@ -1,0 +1,953 @@
+/*
+ * game.hp — tic-tac-toe game core: rules, deterministic AI and software UI.
+ *
+ * Shared by the native SDL3 window (src/main.cp) and the WebAssembly canvas
+ * build (wasm/ttt_wasm.cp).  You are X, the CPU is O.  Three difficulties:
+ * Easy (uniform random free cell), Medium (win or block, else random) and
+ * Impossible (perfect minimax: never loses).  Every random source is a seeded
+ * LCG, so a given difficulty and seed always reproduces the same game.
+ *
+ * Rendering is a 920x660 software framebuffer: sidebar with score cards, turn
+ * indicator, difficulty selector and New Game button; a crisp 3x3 board whose
+ * X/O strokes draw themselves in with analytic anti-aliased SDF shapes and a
+ * highlight through the winning line.
+ */
+#ifndef TTT_GAME_HP
+#define TTT_GAME_HP
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include "../../../games/common/fb.hp"
+#ifndef CPLUS_NULLABLE
+#define CPLUS_NULLABLE
+#endif
+
+#define TTT_W 920
+#define TTT_H 660
+
+#define TTT_EMPTY 0
+#define TTT_X 1
+#define TTT_O 2
+
+#define TTT_EASY 0
+#define TTT_MEDIUM 1
+#define TTT_IMPOSSIBLE 2
+
+#define TTT_PLAYING 0
+#define TTT_X_WINS 1
+#define TTT_O_WINS 2
+#define TTT_DRAW 3
+
+#define TTT_K_UP 1
+#define TTT_K_DOWN 2
+#define TTT_K_LEFT 3
+#define TTT_K_RIGHT 4
+#define TTT_K_ENTER 5
+#define TTT_K_R 6
+#define TTT_K_ONE 7
+#define TTT_K_TWO 8
+#define TTT_K_THREE 9
+
+#define TTT_SFX_PLACE_X 1
+#define TTT_SFX_PLACE_O 2
+#define TTT_SFX_WIN 3
+#define TTT_SFX_LOSE 4
+#define TTT_SFX_DRAW 5
+#define TTT_SFX_CLICK 6
+
+/* ---- layout -------------------------------------------------------------- */
+#define TTT_SIDEBAR_X 16
+#define TTT_SIDEBAR_Y 16
+#define TTT_SIDEBAR_W 252
+#define TTT_SIDEBAR_H 628
+#define TTT_CONTENT_X 32
+#define TTT_CONTENT_W 220
+#define TTT_CENTER_X 142
+
+#define TTT_BOARD_X 328
+#define TTT_BOARD_Y 68
+#define TTT_CELL 180
+#define TTT_BOARD_SIZE 540
+#define TTT_BOARD_CX 598
+
+#define TTT_SCORE_Y 88
+#define TTT_SCORE_W 68
+#define TTT_SCORE_H 76
+#define TTT_SCORE_GAP 8
+
+#define TTT_STATUS_X 32
+#define TTT_STATUS_Y 180
+#define TTT_STATUS_W 220
+#define TTT_STATUS_H 72
+
+#define TTT_DIFF_Y 292
+#define TTT_DIFF_H 38
+#define TTT_DIFF_STEP 46
+
+#define TTT_NEWGAME_X 32
+#define TTT_NEWGAME_Y 446
+#define TTT_NEWGAME_W 220
+#define TTT_NEWGAME_H 54
+
+#define TTT_ANIM_MARK 0.28f
+#define TTT_ANIM_LINE 0.34f
+#define TTT_AI_DELAY 0.42f
+
+/* ---- palette ------------------------------------------------------------- */
+#define TTT_C_BG_TOP rgb(9, 13, 26)
+#define TTT_C_BG_BOT rgb(20, 28, 54)
+#define TTT_C_PANEL rgb(15, 23, 43)
+#define TTT_C_PANEL_EDGE rgb(35, 53, 90)
+#define TTT_C_CARD rgb(21, 31, 56)
+#define TTT_C_CARD_EDGE rgb(39, 57, 94)
+#define TTT_C_BOARD rgb(11, 20, 38)
+#define TTT_C_GRID rgb(44, 63, 101)
+#define TTT_C_TEXT rgb(232, 238, 255)
+#define TTT_C_MUTED rgb(138, 156, 194)
+#define TTT_C_DIM rgb(88, 106, 142)
+#define TTT_C_X rgb(76, 201, 240)
+#define TTT_C_O rgb(255, 123, 114)
+#define TTT_C_GOLD rgb(255, 209, 102)
+#define TTT_C_GREEN rgb(86, 214, 140)
+#define TTT_C_BLUE rgb(59, 130, 246)
+#define TTT_C_BLUE_EDGE rgb(125, 177, 255)
+#define TTT_C_BLUE_HOVER rgb(24, 41, 74)
+#define TTT_C_BTN rgb(22, 34, 60)
+#define TTT_C_BTN_EDGE rgb(42, 60, 96)
+
+static const int TTT_LINES[8][3] = {
+    {0, 1, 2}, {3, 4, 5}, {6, 7, 8},
+    {0, 3, 6}, {1, 4, 7}, {2, 5, 8},
+    {0, 4, 8}, {2, 4, 6},
+};
+
+/* ---- small SDF drawing helpers ------------------------------------------ */
+
+static inline float ttt_clampf(float v, float lo, float hi) {
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
+static inline float ttt_sd_round_box(float px, float py, float x, float y, float w, float h, float r) {
+    float cx = x + w * 0.5f;
+    float cy = y + h * 0.5f;
+    float qx = fabsf(px - cx) - (w * 0.5f - r);
+    float qy = fabsf(py - cy) - (h * 0.5f - r);
+    float ax = qx > 0.0f ? qx : 0.0f;
+    float ay = qy > 0.0f ? qy : 0.0f;
+    float outside = sqrtf(ax * ax + ay * ay);
+    float inside = fminf(fmaxf(qx, qy), 0.0f);
+    return outside + inside - r;
+}
+
+static inline void ttt_blend_cov(Framebuffer *fb, int px, int py, uint32_t c, float cov) {
+    if (cov <= 0.0f) return;
+    if (cov >= 0.999f) fb_px(fb, px, py, c);
+    else fb_blend(fb, px, py, c, cov);
+}
+
+static inline void ttt_fill_round(Framebuffer *fb, float x, float y, float w, float h, float r, uint32_t c, float a) {
+    int x0 = (int)floorf(x) - 1, y0 = (int)floorf(y) - 1;
+    int x1 = (int)ceilf(x + w) + 1, y1 = (int)ceilf(y + h) + 1;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > fb->w) x1 = fb->w;
+    if (y1 > fb->h) y1 = fb->h;
+    for (int py = y0; py < y1; py++) {
+        for (int px = x0; px < x1; px++) {
+            float d = ttt_sd_round_box((float)px + 0.5f, (float)py + 0.5f, x, y, w, h, r);
+            ttt_blend_cov(fb, px, py, c, ttt_clampf(0.5f - d, 0.0f, 1.0f) * a);
+        }
+    }
+}
+
+static inline void ttt_outline_round(Framebuffer *fb, float x, float y, float w, float h, float r, float thick, uint32_t c, float a) {
+    float half = thick * 0.5f;
+    int x0 = (int)floorf(x - thick) - 1, y0 = (int)floorf(y - thick) - 1;
+    int x1 = (int)ceilf(x + w + thick) + 1, y1 = (int)ceilf(y + h + thick) + 1;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > fb->w) x1 = fb->w;
+    if (y1 > fb->h) y1 = fb->h;
+    for (int py = y0; py < y1; py++) {
+        for (int px = x0; px < x1; px++) {
+            float d = fabsf(ttt_sd_round_box((float)px + 0.5f, (float)py + 0.5f, x, y, w, h, r)) - half;
+            ttt_blend_cov(fb, px, py, c, ttt_clampf(0.5f - d, 0.0f, 1.0f) * a);
+        }
+    }
+}
+
+static inline float ttt_sd_segment(float px, float py, float ax, float ay, float bx, float by, float half) {
+    float vx = bx - ax, vy = by - ay;
+    float wx = px - ax, wy = py - ay;
+    float len2 = vx * vx + vy * vy;
+    float t = len2 > 1e-6f ? (wx * vx + wy * vy) / len2 : 0.0f;
+    t = ttt_clampf(t, 0.0f, 1.0f);
+    float dx = wx - vx * t, dy = wy - vy * t;
+    return sqrtf(dx * dx + dy * dy) - half;
+}
+
+static inline void ttt_capsule(Framebuffer *fb, float ax, float ay, float bx, float by, float half, uint32_t c, float a) {
+    int x0 = (int)floorf(fminf(ax, bx) - half) - 1, y0 = (int)floorf(fminf(ay, by) - half) - 1;
+    int x1 = (int)ceilf(fmaxf(ax, bx) + half) + 2, y1 = (int)ceilf(fmaxf(ay, by) + half) + 2;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > fb->w) x1 = fb->w;
+    if (y1 > fb->h) y1 = fb->h;
+    for (int py = y0; py < y1; py++) {
+        for (int px = x0; px < x1; px++) {
+            float d = ttt_sd_segment((float)px + 0.5f, (float)py + 0.5f, ax, ay, bx, by, half);
+            ttt_blend_cov(fb, px, py, c, ttt_clampf(0.5f - d, 0.0f, 1.0f) * a);
+        }
+    }
+}
+
+static inline void ttt_text_c(Framebuffer *fb, int cx, int y, const char *s, uint32_t c, int scale) {
+    fb_text(fb, cx - fb_text_w(s, scale) / 2, y, s, c, scale);
+}
+
+static inline void ttt_cell_center(int cell, int *cx, int *cy) {
+    int col = cell % 3, row = cell / 3;
+    *cx = TTT_BOARD_X + col * TTT_CELL + TTT_CELL / 2;
+    *cy = TTT_BOARD_Y + row * TTT_CELL + TTT_CELL / 2;
+}
+
+static inline int ttt_cell_at(int x, int y) {
+    if (x < TTT_BOARD_X || y < TTT_BOARD_Y) return -1;
+    if (x >= TTT_BOARD_X + TTT_BOARD_SIZE || y >= TTT_BOARD_Y + TTT_BOARD_SIZE) return -1;
+    int col = (x - TTT_BOARD_X) / TTT_CELL;
+    int row = (y - TTT_BOARD_Y) / TTT_CELL;
+    return row * 3 + col;
+}
+
+static inline int ttt_in_rect(int x, int y, int rx, int ry, int rw, int rh) {
+    return x >= rx && y >= ry && x < rx + rw && y < ry + rh;
+}
+
+/* ---- pure rules ---------------------------------------------------------- */
+
+static inline int ttt_winner_line(const int *b, CPLUS_NULLABLE int *out_line) {
+    for (int i = 0; i < 8; i++) {
+        int a = b[TTT_LINES[i][0]];
+        int c = b[TTT_LINES[i][1]];
+        int d = b[TTT_LINES[i][2]];
+        if (a != TTT_EMPTY && a == c && c == d) {
+            if (out_line) *out_line = i;
+            return a;
+        }
+    }
+    if (out_line) *out_line = -1;
+    return TTT_EMPTY;
+}
+
+static inline int ttt_free_count(const int *b) {
+    int n = 0;
+    for (int i = 0; i < 9; i++)
+        if (b[i] == TTT_EMPTY) n++;
+    return n;
+}
+
+/* Score from O's point of view: +10..+1 for an O win (sooner is better),
+ * -10..-1 for an X win, 0 for a draw. */
+static int ttt_minimax(int *b, int player, int depth, CPLUS_NULLABLE long *nodes) {
+    if (nodes) (*nodes)++;
+    int w = ttt_winner_line(b, NULL);
+    if (w == TTT_O) return 10 - depth;
+    if (w == TTT_X) return depth - 10;
+    if (ttt_free_count(b) == 0) return 0;
+    if (player == TTT_O) {
+        int best = -100;
+        for (int i = 0; i < 9; i++) {
+            if (b[i] != TTT_EMPTY) continue;
+            b[i] = TTT_O;
+            int v = ttt_minimax(b, TTT_X, depth + 1, nodes);
+            b[i] = TTT_EMPTY;
+            if (v > best) best = v;
+        }
+        return best;
+    }
+    int best = 100;
+    for (int i = 0; i < 9; i++) {
+        if (b[i] != TTT_EMPTY) continue;
+        b[i] = TTT_X;
+        int v = ttt_minimax(b, TTT_O, depth + 1, nodes);
+        b[i] = TTT_EMPTY;
+        if (v < best) best = v;
+    }
+    return best;
+}
+
+static unsigned ttt_next_rng(unsigned state) {
+    return state * 1664525u + 1013904223u;
+}
+
+/* Pick O's move on board b (b is not modified).  Deterministic for a given
+ * difficulty, seed and board.  `nodes` collects minimax visits when non-NULL. */
+static int ttt_pick_move(int *b, int difficulty, CPLUS_NULLABLE unsigned *rng, CPLUS_NULLABLE long *nodes) {
+    int free_cells[9];
+    int n = 0;
+    for (int i = 0; i < 9; i++)
+        if (b[i] == TTT_EMPTY) free_cells[n++] = i;
+    if (n == 0) return -1;
+    if (difficulty == TTT_EASY) {
+        unsigned s = rng ? *rng : 0x9e3779b9u;
+        s = ttt_next_rng(s);
+        if (rng) *rng = s;
+        return free_cells[(s >> 16) % (unsigned)n];
+    }
+    if (difficulty == TTT_MEDIUM) {
+        for (int i = 0; i < 9; i++) {
+            if (b[i] != TTT_EMPTY) continue;
+            b[i] = TTT_O;
+            int w = ttt_winner_line(b, NULL);
+            b[i] = TTT_EMPTY;
+            if (w == TTT_O) return i;
+        }
+        for (int i = 0; i < 9; i++) {
+            if (b[i] != TTT_EMPTY) continue;
+            b[i] = TTT_X;
+            int w = ttt_winner_line(b, NULL);
+            b[i] = TTT_EMPTY;
+            if (w == TTT_X) return i;
+        }
+        unsigned s = rng ? *rng : 0x9e3779b9u;
+        s = ttt_next_rng(s);
+        if (rng) *rng = s;
+        return free_cells[(s >> 16) % (unsigned)n];
+    }
+    int best = -1000;
+    int best_i = free_cells[0];
+    for (int k = 0; k < n; k++) {
+        int i = free_cells[k];
+        b[i] = TTT_O;
+        int v = ttt_minimax(b, TTT_X, 1, nodes);
+        b[i] = TTT_EMPTY;
+        if (v > best) {
+            best = v;
+            best_i = i;
+        }
+    }
+    return best_i;
+}
+
+static const char *ttt_difficulty_name(int d) {
+    if (d == TTT_EASY) return "EASY";
+    if (d == TTT_MEDIUM) return "MEDIUM";
+    return "IMPOSSIBLE";
+}
+
+/* ---- game state + UI ----------------------------------------------------- */
+
+class TicTacToeGame {
+    int board[9];
+    int difficulty;
+    int turn;
+    int state;
+    int win_line;
+    int wins, draws, losses;
+    int cursor;
+    int hover;
+    int use_mouse;
+    int pointer_x, pointer_y;
+    float anim[9];
+    float anim_win;
+    float ai_timer;
+    float clock;
+    unsigned rng;
+    int round_no;
+    int pending_sound;
+
+    void refresh_state(void);
+    void apply_move(int cell, int mark);
+
+public:
+    TicTacToeGame(void);
+
+    void reset_match(void);
+    void next_round(void);
+    void set_difficulty(int d);
+    int player_move(int cell);
+    void pointer_move(int x, int y);
+    void pointer_click(int x, int y);
+    void key(int k);
+    void step(float dt);
+    void render(Framebuffer *fb);
+
+    /* read-only accessors (tests, wasm HUD) */
+    int cell(int i) { return (i >= 0 && i < 9) ? this->board[i] : TTT_EMPTY; }
+    int get_difficulty(void) { return this->difficulty; }
+    int get_turn(void) { return this->turn; }
+    int get_state(void) { return this->state; }
+    int get_win_line(void) { return this->win_line; }
+    int get_wins(void) { return this->wins; }
+    int get_draws(void) { return this->draws; }
+    int get_losses(void) { return this->losses; }
+    int get_cursor(void) { return this->cursor; }
+    int get_hover(void) { return this->hover; }
+    float get_anim(int i) { return (i >= 0 && i < 9) ? this->anim[i] : 0.0f; }
+    float get_clock(void) { return this->clock; }
+    int take_sound(void) {
+        int s = this->pending_sound;
+        this->pending_sound = 0;
+        return s;
+    }
+
+    /* deterministic AI helpers (also used by --selftest) */
+    int test_pick(int difficulty, CPLUS_NULLABLE unsigned *rng, CPLUS_NULLABLE long *nodes);
+    int test_minimax(unsigned *rng);
+    void test_board(const int *cells);
+    int test_setup(const int *cells, int difficulty, int w, int d, int l);
+    int test_set_cell(int cell, int mark);
+};
+
+TicTacToeGame::TicTacToeGame(void) {
+    memset(this->board, 0, sizeof(this->board));
+    memset(this->anim, 0, sizeof(this->anim));
+    this->difficulty = TTT_MEDIUM;
+    this->turn = TTT_X;
+    this->state = TTT_PLAYING;
+    this->win_line = -1;
+    this->wins = 0;
+    this->draws = 0;
+    this->losses = 0;
+    this->cursor = 4;
+    this->hover = -1;
+    this->use_mouse = 0;
+    this->pointer_x = -1;
+    this->pointer_y = -1;
+    this->anim_win = 0.0f;
+    this->ai_timer = 0.0f;
+    this->clock = 0.0f;
+    this->rng = 0x51ed270bu;
+    this->round_no = 1;
+    this->pending_sound = 0;
+}
+
+void TicTacToeGame::reset_match(void) {
+    memset(this->board, 0, sizeof(this->board));
+    memset(this->anim, 0.0f, sizeof(this->anim));
+    this->turn = TTT_X;
+    this->state = TTT_PLAYING;
+    this->win_line = -1;
+    this->wins = 0;
+    this->draws = 0;
+    this->losses = 0;
+    this->cursor = 4;
+    this->hover = -1;
+    this->anim_win = 0.0f;
+    this->ai_timer = 0.0f;
+    this->rng = 0x51ed270bu;
+    this->round_no = 1;
+    this->pending_sound = TTT_SFX_CLICK;
+}
+
+void TicTacToeGame::next_round(void) {
+    memset(this->board, 0, sizeof(this->board));
+    memset(this->anim, 0.0f, sizeof(this->anim));
+    this->turn = TTT_X;
+    this->state = TTT_PLAYING;
+    this->win_line = -1;
+    this->cursor = 4;
+    this->hover = -1;
+    this->anim_win = 0.0f;
+    this->ai_timer = 0.0f;
+    this->round_no++;
+    this->pending_sound = TTT_SFX_CLICK;
+}
+
+void TicTacToeGame::set_difficulty(int d) {
+    if (d < TTT_EASY) d = TTT_EASY;
+    if (d > TTT_IMPOSSIBLE) d = TTT_IMPOSSIBLE;
+    if (d == this->difficulty) return;
+    this->difficulty = d;
+    this->next_round();
+}
+
+void TicTacToeGame::refresh_state(void) {
+    int line = -1;
+    int w = ttt_winner_line(this->board, &line);
+    if (w == TTT_X) {
+        this->state = TTT_X_WINS;
+        this->win_line = line;
+        this->wins++;
+        this->anim_win = 0.0f;
+        this->pending_sound = TTT_SFX_WIN;
+    } else if (w == TTT_O) {
+        this->state = TTT_O_WINS;
+        this->win_line = line;
+        this->losses++;
+        this->anim_win = 0.0f;
+        this->pending_sound = TTT_SFX_LOSE;
+    } else if (ttt_free_count(this->board) == 0) {
+        this->state = TTT_DRAW;
+        this->win_line = -1;
+        this->draws++;
+        this->anim_win = 0.0f;
+        this->pending_sound = TTT_SFX_DRAW;
+    }
+}
+
+void TicTacToeGame::apply_move(int cell, int mark) {
+    this->board[cell] = mark;
+    this->anim[cell] = 0.0f;
+    this->hover = -1;
+    this->pending_sound = mark == TTT_X ? TTT_SFX_PLACE_X : TTT_SFX_PLACE_O;
+    this->refresh_state();
+    if (this->state == TTT_PLAYING) {
+        if (mark == TTT_X) {
+            this->turn = TTT_O;
+            this->ai_timer = TTT_AI_DELAY;
+        } else {
+            this->turn = TTT_X;
+            this->ai_timer = 0.0f;
+        }
+    }
+}
+
+int TicTacToeGame::player_move(int cell) {
+    if (this->state != TTT_PLAYING || this->turn != TTT_X) return 0;
+    if (cell < 0 || cell > 8 || this->board[cell] != TTT_EMPTY) return 0;
+    this->apply_move(cell, TTT_X);
+    return 1;
+}
+
+void TicTacToeGame::pointer_move(int x, int y) {
+    if (x != this->pointer_x || y != this->pointer_y) {
+        this->pointer_x = x;
+        this->pointer_y = y;
+        this->use_mouse = 1;
+    }
+    this->hover = ttt_cell_at(x, y);
+}
+
+void TicTacToeGame::pointer_click(int x, int y) {
+    this->pointer_x = x;
+    this->pointer_y = y;
+    this->use_mouse = 1;
+    this->hover = ttt_cell_at(x, y);
+    if (ttt_in_rect(x, y, TTT_NEWGAME_X, TTT_NEWGAME_Y, TTT_NEWGAME_W, TTT_NEWGAME_H)) {
+        this->reset_match();
+        return;
+    }
+    for (int i = 0; i < 3; i++) {
+        if (ttt_in_rect(x, y, TTT_CONTENT_X, TTT_DIFF_Y + i * TTT_DIFF_STEP, TTT_CONTENT_W, TTT_DIFF_H)) {
+            this->set_difficulty(i);
+            this->pending_sound = TTT_SFX_CLICK;
+            return;
+        }
+    }
+    int cell = ttt_cell_at(x, y);
+    if (cell < 0) return;
+    if (this->state != TTT_PLAYING) {
+        this->next_round();
+        return;
+    }
+    this->player_move(cell);
+}
+
+void TicTacToeGame::key(int k) {
+    if (k == TTT_K_R) {
+        this->reset_match();
+        return;
+    }
+    if (k == TTT_K_ONE) { this->set_difficulty(TTT_EASY); return; }
+    if (k == TTT_K_TWO) { this->set_difficulty(TTT_MEDIUM); return; }
+    if (k == TTT_K_THREE) { this->set_difficulty(TTT_IMPOSSIBLE); return; }
+    if (k == TTT_K_ENTER) {
+        if (this->state != TTT_PLAYING) {
+            this->next_round();
+        } else if (this->turn == TTT_X) {
+            this->player_move(this->cursor);
+        }
+        return;
+    }
+    if (k == TTT_K_LEFT || k == TTT_K_RIGHT || k == TTT_K_UP || k == TTT_K_DOWN) {
+        this->use_mouse = 0;
+        int col = this->cursor % 3, row = this->cursor / 3;
+        if (k == TTT_K_LEFT) col = (col + 2) % 3;
+        else if (k == TTT_K_RIGHT) col = (col + 1) % 3;
+        else if (k == TTT_K_UP) row = (row + 2) % 3;
+        else row = (row + 1) % 3;
+        this->cursor = row * 3 + col;
+    }
+}
+
+void TicTacToeGame::step(float dt) {
+    if (dt < 0.0f) dt = 0.0f;
+    if (dt > 0.1f) dt = 0.1f;
+    this->clock += dt;
+    for (int i = 0; i < 9; i++) {
+        if (this->board[i] != TTT_EMPTY && this->anim[i] < 1.0f) {
+            this->anim[i] += dt / TTT_ANIM_MARK;
+            if (this->anim[i] > 1.0f) this->anim[i] = 1.0f;
+        }
+    }
+    if (this->state != TTT_PLAYING && this->anim_win < 1.0f) {
+        this->anim_win += dt / TTT_ANIM_LINE;
+        if (this->anim_win > 1.0f) this->anim_win = 1.0f;
+    }
+    if (this->state == TTT_PLAYING && this->turn == TTT_O) {
+        this->ai_timer -= dt;
+        if (this->ai_timer <= 0.0f) {
+            int mv = ttt_pick_move(this->board, this->difficulty, &this->rng, NULL);
+            if (mv >= 0) this->apply_move(mv, TTT_O);
+        }
+    }
+}
+
+/* ---- test / demo hooks --------------------------------------------------- */
+
+int TicTacToeGame::test_pick(int difficulty, CPLUS_NULLABLE unsigned *rng, CPLUS_NULLABLE long *nodes) {
+    return ttt_pick_move(this->board, difficulty, rng, nodes);
+}
+
+int TicTacToeGame::test_minimax(unsigned *rng) {
+    (void)rng;
+    return ttt_minimax(this->board, TTT_X, 0, NULL);
+}
+
+void TicTacToeGame::test_board(const int *cells) {
+    for (int i = 0; i < 9; i++) this->board[i] = cells[i];
+}
+
+int TicTacToeGame::test_set_cell(int cell, int mark) {
+    if (cell < 0 || cell > 8) return 0;
+    if (this->board[cell] != TTT_EMPTY) return 0;
+    this->board[cell] = mark;
+    this->anim[cell] = 1.0f;
+    return 1;
+}
+
+int TicTacToeGame::test_setup(const int *cells, int difficulty, int w, int d, int l) {
+    memset(this->anim, 0.0f, sizeof(this->anim));
+    this->difficulty = difficulty;
+    this->wins = w;
+    this->draws = d;
+    this->losses = l;
+    int line = -1;
+    int winner = TTT_EMPTY;
+    int full = 1;
+    for (int i = 0; i < 9; i++) {
+        this->board[i] = cells[i];
+        if (cells[i] != TTT_EMPTY) this->anim[i] = 1.0f;
+        else full = 0;
+    }
+    winner = ttt_winner_line(this->board, &line);
+    this->turn = TTT_X;
+    this->ai_timer = 0.0f;
+    if (winner == TTT_X) {
+        this->state = TTT_X_WINS;
+        this->win_line = line;
+    } else if (winner == TTT_O) {
+        this->state = TTT_O_WINS;
+        this->win_line = line;
+    } else if (full) {
+        this->state = TTT_DRAW;
+        this->win_line = -1;
+    } else {
+        this->state = TTT_PLAYING;
+        this->win_line = -1;
+    }
+    this->anim_win = this->state == TTT_PLAYING ? 0.0f : 1.0f;
+    return this->state;
+}
+
+/* ---- rendering ----------------------------------------------------------- */
+
+static void ttt_draw_bg(Framebuffer *fb) {
+    for (int y = 0; y < TTT_H; y++) {
+        float t = (float)y / (float)TTT_H;
+        uint32_t row = mixc(TTT_C_BG_TOP, TTT_C_BG_BOT, t);
+        fb_rect(fb, 0, y, TTT_W, 1, row);
+    }
+    /* soft vignette corners */
+    fb_rect_alpha(fb, 0, 0, TTT_W, 2, 0x000000, 0.5f);
+    fb_rect_alpha(fb, 0, TTT_H - 2, TTT_W, 2, 0x000000, 0.5f);
+}
+
+static void ttt_draw_mark(Framebuffer *fb, int mark, int cx, int cy, float p, float glow, float s) {
+    if (p <= 0.0f) return;
+    if (p > 1.0f) p = 1.0f;
+    uint32_t col = mark == TTT_X ? TTT_C_X : TTT_C_O;
+    float half = 9.0f * s;
+    if (mark == TTT_X) {
+        float r = 42.0f * s;
+        float ax = (float)cx - r, ay = (float)cy - r;
+        float bx = (float)cx + r, by = (float)cy + r;
+        float dx = (float)cx + r, dy = (float)cy - r;
+        float ex = (float)cx - r, ey = (float)cy + r;
+        float p1 = ttt_clampf(p / 0.55f, 0.0f, 1.0f);
+        float p2 = ttt_clampf((p - 0.42f) / 0.58f, 0.0f, 1.0f);
+        if (glow > 0.0f) {
+            ttt_capsule(fb, ax, ay, ax + (bx - ax) * p1, ay + (by - ay) * p1, half + 7.0f * s, col, 0.14f * glow);
+            if (p2 > 0.0f)
+                ttt_capsule(fb, dx, dy, dx + (ex - dx) * p2, dy + (ey - dy) * p2, half + 7.0f * s, col, 0.14f * glow);
+        }
+        if (p1 > 0.0f)
+            ttt_capsule(fb, ax, ay, ax + (bx - ax) * p1, ay + (by - ay) * p1, half, col, 1.0f);
+        if (p2 > 0.0f)
+            ttt_capsule(fb, dx, dy, dx + (ex - dx) * p2, dy + (ey - dy) * p2, half, col, 1.0f);
+        return;
+    }
+    float r = 41.0f * s;
+    float sweep = p * 360.0f;
+    float start_deg = -90.0f;
+    float end_rad = (start_deg + sweep) * 0.0174532925f;
+    float ex = (float)cx + cosf(end_rad) * r;
+    float ey = (float)cy + sinf(end_rad) * r;
+    float sx = (float)cx;
+    float sy = (float)cy - r;
+    int x0 = (int)floorf((float)cx - r - half - 2.0f), y0 = (int)floorf((float)cy - r - half - 2.0f);
+    int x1 = (int)ceilf((float)cx + r + half + 2.0f), y1 = (int)ceilf((float)cy + r + half + 2.0f);
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > fb->w) x1 = fb->w;
+    if (y1 > fb->h) y1 = fb->h;
+    for (int py = y0; py < y1; py++) {
+        for (int px = x0; px < x1; px++) {
+            float fx = (float)px + 0.5f, fy = (float)py + 0.5f;
+            float dx = fx - (float)cx, dy = fy - (float)cy;
+            float dist = sqrtf(dx * dx + dy * dy);
+            float d = 1e9f;
+            if (p >= 1.0f) {
+                d = fabsf(dist - r) - half;
+            } else {
+                float ang = atan2f(dy, dx) * 57.2957795f;
+                float rel = ang - start_deg;
+                if (rel < 0.0f) rel += 360.0f;
+                if (rel <= sweep) d = fabsf(dist - r) - half;
+                float ds = hypotf(fx - sx, fy - sy) - half;
+                if (ds < d) d = ds;
+                float de = hypotf(fx - ex, fy - ey) - half;
+                if (de < d) d = de;
+            }
+            float cov = ttt_clampf(0.5f - d, 0.0f, 1.0f);
+            if (cov > 0.0f) ttt_blend_cov(fb, px, py, col, cov);
+            if (glow > 0.0f && cov > 0.0f) {
+                /* glow ring underlay: a slightly wider pass */
+            }
+        }
+    }
+    if (glow > 0.0f) {
+        for (int py = y0; py < y1; py++) {
+            for (int px = x0; px < x1; px++) {
+                float fx = (float)px + 0.5f, fy = (float)py + 0.5f;
+                float dx = fx - (float)cx, dy = fy - (float)cy;
+                float dist = sqrtf(dx * dx + dy * dy);
+                float d = fabsf(dist - r) - (half + 6.0f * s);
+                if (p < 1.0f) {
+                    float ang = atan2f(dy, dx) * 57.2957795f;
+                    float rel = ang - start_deg;
+                    if (rel < 0.0f) rel += 360.0f;
+                    if (rel > sweep) continue;
+                }
+                float cov = ttt_clampf(0.5f - d, 0.0f, 1.0f);
+                if (cov > 0.0f) ttt_blend_cov(fb, px, py, col, cov * 0.14f * glow);
+            }
+        }
+    }
+}
+
+static void ttt_draw_sidebar(TicTacToeGame *g, Framebuffer *fb) {
+    ttt_fill_round(fb, (float)TTT_SIDEBAR_X, (float)TTT_SIDEBAR_Y, (float)TTT_SIDEBAR_W, (float)TTT_SIDEBAR_H, 24.0f, TTT_C_PANEL, 1.0f);
+    ttt_outline_round(fb, (float)TTT_SIDEBAR_X, (float)TTT_SIDEBAR_Y, (float)TTT_SIDEBAR_W, (float)TTT_SIDEBAR_H, 24.0f, 2.0f, TTT_C_PANEL_EDGE, 1.0f);
+
+    /* title */
+    fb_text(fb, 76, 34, "TIC", TTT_C_X, 2);
+    fb_text(fb, 112, 34, "-", TTT_C_DIM, 2);
+    fb_text(fb, 124, 34, "TAC", TTT_C_TEXT, 2);
+    fb_text(fb, 160, 34, "-", TTT_C_DIM, 2);
+    fb_text(fb, 172, 34, "TOE", TTT_C_O, 2);
+    fb_rect(fb, 76, 54, 66, 3, TTT_C_X);
+    fb_rect(fb, 142, 54, 66, 3, TTT_C_O);
+    ttt_text_c(fb, TTT_CENTER_X, 66, "MODERN C+  SDL3 + WASM", TTT_C_DIM, 1);
+
+    /* score cards */
+    const char *labels[3] = {"YOU", "DRAWS", "CPU"};
+    int values[3] = {g->get_wins(), g->get_draws(), g->get_losses()};
+    uint32_t vcols[3] = {TTT_C_X, TTT_C_GOLD, TTT_C_O};
+    for (int i = 0; i < 3; i++) {
+        int cx = TTT_CONTENT_X + i * (TTT_SCORE_W + TTT_SCORE_GAP);
+        ttt_fill_round(fb, (float)cx, (float)TTT_SCORE_Y, (float)TTT_SCORE_W, (float)TTT_SCORE_H, 12.0f, TTT_C_CARD, 1.0f);
+        ttt_outline_round(fb, (float)cx, (float)TTT_SCORE_Y, (float)TTT_SCORE_W, (float)TTT_SCORE_H, 12.0f, 1.5f, TTT_C_CARD_EDGE, 1.0f);
+        ttt_text_c(fb, cx + TTT_SCORE_W / 2, TTT_SCORE_Y + 12, labels[i], TTT_C_MUTED, 1);
+        char num[16];
+        snprintf(num, sizeof(num), "%d", values[i]);
+        ttt_text_c(fb, cx + TTT_SCORE_W / 2, TTT_SCORE_Y + 34, num, vcols[i], 3);
+    }
+
+    /* turn / result card */
+    int sx = TTT_STATUS_X, sy = TTT_STATUS_Y, sw = TTT_STATUS_W, sh = TTT_STATUS_H;
+    ttt_fill_round(fb, (float)sx, (float)sy, (float)sw, (float)sh, 14.0f, TTT_C_CARD, 1.0f);
+    ttt_outline_round(fb, (float)sx, (float)sy, (float)sw, (float)sh, 14.0f, 1.5f, TTT_C_CARD_EDGE, 1.0f);
+    int icx = sx + 32, icy = sy + sh / 2;
+    int st = g->get_state();
+    if (st == TTT_PLAYING && g->get_turn() == TTT_X) {
+        ttt_draw_mark(fb, TTT_X, icx, icy, 1.0f, 0.0f, 0.40f);
+        fb_text(fb, sx + 62, sy + 18, "YOUR TURN", TTT_C_X, 2);
+        fb_text(fb, sx + 62, sy + 44, "PLACE AN X", TTT_C_MUTED, 1);
+    } else if (st == TTT_PLAYING) {
+        ttt_draw_mark(fb, TTT_O, icx, icy, 1.0f, 0.0f, 0.40f);
+        fb_text(fb, sx + 62, sy + 18, "CPU TURN", TTT_C_O, 2);
+        fb_text(fb, sx + 62, sy + 44, "THINKING", TTT_C_MUTED, 1);
+        /* animated thinking dots */
+        int phase = (int)(g->get_clock() * 7.0f) % 4;
+        for (int i = 0; i < 3; i++) {
+            uint32_t dc = i < phase ? TTT_C_O : TTT_C_BTN_EDGE;
+            fb_rect(fb, sx + 122 + i * 9, sy + 48, 5, 5, dc);
+        }
+    } else if (st == TTT_X_WINS) {
+        ttt_draw_mark(fb, TTT_X, icx, icy, 1.0f, 0.0f, 0.40f);
+        fb_text(fb, sx + 62, sy + 18, "YOU WIN!", TTT_C_GREEN, 2);
+        fb_text(fb, sx + 62, sy + 44, "ENTER FOR NEXT", TTT_C_MUTED, 1);
+    } else if (st == TTT_O_WINS) {
+        ttt_draw_mark(fb, TTT_O, icx, icy, 1.0f, 0.0f, 0.40f);
+        fb_text(fb, sx + 62, sy + 18, "CPU WINS", TTT_C_O, 2);
+        fb_text(fb, sx + 62, sy + 44, "ENTER FOR NEXT", TTT_C_MUTED, 1);
+    } else {
+        fb_text(fb, sx + 22, sy + 18, "DRAW", TTT_C_GOLD, 2);
+        fb_text(fb, sx + 22, sy + 44, "ENTER FOR NEXT", TTT_C_MUTED, 1);
+    }
+
+    /* difficulty selector */
+    fb_text(fb, TTT_CONTENT_X, 272, "DIFFICULTY", TTT_C_MUTED, 1);
+    fb_text(fb, TTT_CONTENT_X + TTT_CONTENT_W - 36, 272, "1 2 3", TTT_C_DIM, 1);
+    for (int i = 0; i < 3; i++) {
+        int by = TTT_DIFF_Y + i * TTT_DIFF_STEP;
+        int selected = g->get_difficulty() == i;
+        int hov = g->pointer_x >= TTT_CONTENT_X && g->pointer_x < TTT_CONTENT_X + TTT_CONTENT_W &&
+                  g->pointer_y >= by && g->pointer_y < by + TTT_DIFF_H;
+        uint32_t fill = selected ? TTT_C_BLUE : (hov ? TTT_C_BLUE_HOVER : TTT_C_BTN);
+        uint32_t edge = selected ? TTT_C_BLUE_EDGE : (hov ? rgb(72, 106, 168) : TTT_C_BTN_EDGE);
+        uint32_t fg = selected ? rgb(245, 249, 255) : (hov ? TTT_C_TEXT : TTT_C_MUTED);
+        ttt_fill_round(fb, (float)TTT_CONTENT_X, (float)by, (float)TTT_CONTENT_W, (float)TTT_DIFF_H, 10.0f, fill, 1.0f);
+        ttt_outline_round(fb, (float)TTT_CONTENT_X, (float)by, (float)TTT_CONTENT_W, (float)TTT_DIFF_H, 10.0f, selected ? 2.0f : 1.5f, edge, 1.0f);
+        char keynum[4];
+        snprintf(keynum, sizeof(keynum), "%d", i + 1);
+        fb_text(fb, TTT_CONTENT_X + 12, by + 15, keynum, selected ? rgb(190, 214, 255) : TTT_C_DIM, 1);
+        ttt_text_c(fb, TTT_CONTENT_X + TTT_CONTENT_W / 2, by + 11, ttt_difficulty_name(i), fg, 2);
+        if (selected) {
+            /* selected tick dot */
+            fb_circle(fb, TTT_CONTENT_X + TTT_CONTENT_W - 18, by + TTT_DIFF_H / 2, 4, rgb(236, 244, 255));
+        }
+    }
+
+    /* New Game button */
+    int ng_hov = g->pointer_x >= TTT_NEWGAME_X && g->pointer_x < TTT_NEWGAME_X + TTT_NEWGAME_W &&
+                 g->pointer_y >= TTT_NEWGAME_Y && g->pointer_y < TTT_NEWGAME_Y + TTT_NEWGAME_H;
+    ttt_fill_round(fb, (float)TTT_NEWGAME_X, (float)TTT_NEWGAME_Y, (float)TTT_NEWGAME_W, (float)TTT_NEWGAME_H, 14.0f,
+                   ng_hov ? rgb(39, 185, 127) : rgb(31, 158, 110), 1.0f);
+    ttt_outline_round(fb, (float)TTT_NEWGAME_X, (float)TTT_NEWGAME_Y, (float)TTT_NEWGAME_W, (float)TTT_NEWGAME_H, 14.0f, 2.0f,
+                      ng_hov ? rgb(110, 240, 190) : rgb(67, 217, 155), 1.0f);
+    ttt_text_c(fb, TTT_CENTER_X, TTT_NEWGAME_Y + 20, "NEW GAME", rgb(244, 255, 250), 2);
+
+    /* controls */
+    static const char *help[5] = {
+        "ARROWS  MOVE CURSOR",
+        "ENTER   PLACE MARK",
+        "R       NEW GAME",
+        "MOUSE   CLICK TO PLAY",
+        "1 2 3   DIFFICULTY",
+    };
+    for (int i = 0; i < 5; i++)
+        fb_text(fb, TTT_CONTENT_X, 524 + i * 16, help[i], TTT_C_DIM, 1);
+    fb_rect(fb, TTT_CONTENT_X, 608, TTT_CONTENT_W, 1, TTT_C_PANEL_EDGE);
+    ttt_text_c(fb, TTT_CENTER_X, 618, "IMPOSSIBLE = PERFECT MINIMAX", TTT_C_DIM, 1);
+}
+
+static void ttt_draw_board(TicTacToeGame *g, Framebuffer *fb) {
+    /* header strip */
+    fb_text(fb, TTT_BOARD_X, 30, "YOU  X", TTT_C_X, 1);
+    char round[32];
+    snprintf(round, sizeof(round), "ROUND %d", 1 + (g->get_wins() + g->get_draws() + g->get_losses()));
+    ttt_text_c(fb, TTT_BOARD_CX, 30, round, TTT_C_DIM, 1);
+    const char *cpu = "CPU  O";
+    fb_text(fb, TTT_BOARD_X + TTT_BOARD_SIZE - fb_text_w(cpu, 1), 30, cpu, TTT_C_O, 1);
+
+    /* board panel with shadow + border */
+    ttt_fill_round(fb, (float)(TTT_BOARD_X - 14), (float)(TTT_BOARD_Y - 10), (float)(TTT_BOARD_SIZE + 28), (float)(TTT_BOARD_SIZE + 28), 26.0f, rgb(4, 7, 15), 0.55f);
+    ttt_fill_round(fb, (float)(TTT_BOARD_X - 12), (float)(TTT_BOARD_Y - 12), (float)(TTT_BOARD_SIZE + 24), (float)(TTT_BOARD_SIZE + 24), 24.0f, rgb(16, 26, 48), 1.0f);
+    ttt_outline_round(fb, (float)(TTT_BOARD_X - 12), (float)(TTT_BOARD_Y - 12), (float)(TTT_BOARD_SIZE + 24), (float)(TTT_BOARD_SIZE + 24), 24.0f, 2.0f, rgb(42, 62, 100), 1.0f);
+    ttt_fill_round(fb, (float)TTT_BOARD_X, (float)TTT_BOARD_Y, (float)TTT_BOARD_SIZE, (float)TTT_BOARD_SIZE, 14.0f, TTT_C_BOARD, 1.0f);
+
+    /* winning cells halo (under the marks) */
+    int st = g->get_state();
+    float wl = g->anim_win;
+    if ((st == TTT_X_WINS || st == TTT_O_WINS) && g->get_win_line() >= 0) {
+        uint32_t hc = TTT_C_GOLD;
+        int line = g->get_win_line();
+        for (int k = 0; k < 3; k++) {
+            int cell = TTT_LINES[line][k];
+            int cx = TTT_BOARD_X + (cell % 3) * TTT_CELL;
+            int cy = TTT_BOARD_Y + (cell / 3) * TTT_CELL;
+            ttt_fill_round(fb, (float)(cx + 10), (float)(cy + 10), (float)(TTT_CELL - 20), (float)(TTT_CELL - 20), 20.0f, hc, 0.10f * wl);
+            ttt_outline_round(fb, (float)(cx + 10), (float)(cy + 10), (float)(TTT_CELL - 20), (float)(TTT_CELL - 20), 20.0f, 2.0f, hc, 0.55f * wl);
+        }
+    }
+
+    /* hover / keyboard cursor highlight */
+    int highlight = -1;
+    if (st == TTT_PLAYING && g->get_turn() == TTT_X) {
+        if (g->pointer_x >= 0) highlight = g->get_hover();
+        if (highlight < 0) highlight = g->get_cursor();
+        if (highlight >= 0 && g->cell(highlight) != TTT_EMPTY) highlight = -1;
+    }
+    if (highlight >= 0) {
+        int cx = TTT_BOARD_X + (highlight % 3) * TTT_CELL;
+        int cy = TTT_BOARD_Y + (highlight / 3) * TTT_CELL;
+        uint32_t hc = TTT_C_X;
+        ttt_fill_round(fb, (float)(cx + 11), (float)(cy + 11), (float)(TTT_CELL - 22), (float)(TTT_CELL - 22), 18.0f, hc, 0.10f);
+        ttt_outline_round(fb, (float)(cx + 11), (float)(cy + 11), (float)(TTT_CELL - 22), (float)(TTT_CELL - 22), 18.0f, 2.0f, hc, 0.62f);
+    }
+
+    /* crisp grid */
+    uint32_t grid = TTT_C_GRID;
+    for (int i = 1; i < 3; i++) {
+        float gx = (float)(TTT_BOARD_X + i * TTT_CELL);
+        float gy = (float)(TTT_BOARD_Y + i * TTT_CELL);
+        ttt_capsule(fb, gx, (float)(TTT_BOARD_Y + 14), gx, (float)(TTT_BOARD_Y + TTT_BOARD_SIZE - 14), 2.2f, grid, 1.0f);
+        ttt_capsule(fb, (float)(TTT_BOARD_X + 14), gy, (float)(TTT_BOARD_X + TTT_BOARD_SIZE - 14), gy, 2.2f, grid, 1.0f);
+    }
+
+    /* marks with draw-in animation */
+    for (int i = 0; i < 9; i++) {
+        int mark = g->cell(i);
+        if (mark == TTT_EMPTY) continue;
+        int cx, cy;
+        ttt_cell_center(i, &cx, &cy);
+        ttt_draw_mark(fb, mark, cx, cy, g->get_anim(i), 1.0f, 1.0f);
+    }
+
+    /* winning line */
+    if ((st == TTT_X_WINS || st == TTT_O_WINS) && g->get_win_line() >= 0 && wl > 0.0f) {
+        int line = g->get_win_line();
+        int c0 = TTT_LINES[line][0], c2 = TTT_LINES[line][2];
+        int x0, y0, x1, y1;
+        ttt_cell_center(c0, &x0, &y0);
+        ttt_cell_center(c2, &x1, &y1);
+        float dx = (float)(x1 - x0), dy = (float)(y1 - y0);
+        float len = sqrtf(dx * dx + dy * dy);
+        float ux = dx / len, uy = dy / len;
+        x0 = (int)((float)x0 - ux * 30.0f);
+        y0 = (int)((float)y0 - uy * 30.0f);
+        x1 = (int)((float)x1 + ux * 30.0f);
+        y1 = (int)((float)y1 + uy * 30.0f);
+        float ex = (float)x0 + (float)(x1 - x0) * wl;
+        float ey = (float)y0 + (float)(y1 - y0) * wl;
+        ttt_capsule(fb, (float)x0, (float)y0, ex, ey, 16.0f, TTT_C_GOLD, 0.16f);
+        ttt_capsule(fb, (float)x0, (float)y0, ex, ey, 6.5f, TTT_C_GOLD, 1.0f);
+        ttt_capsule(fb, (float)x0, (float)y0, ex, ey, 2.0f, rgb(255, 246, 214), 0.85f);
+    }
+}
+
+void TicTacToeGame::render(Framebuffer *fb) {
+    if (!fb || !fb->px) return;
+    ttt_draw_bg(fb);
+    ttt_draw_board(this, fb);
+    ttt_draw_sidebar(this, fb);
+}
+
+#endif
