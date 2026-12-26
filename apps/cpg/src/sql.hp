@@ -1,0 +1,1277 @@
+/*
+ * cpg — sql.hp: SQL lexer and recursive-descent parser.
+ *
+ * Supported grammar (see README compatibility matrix):
+ *   SELECT [DISTINCT] items [FROM t [alias] [JOIN t [alias] ON expr]...]
+ *          [WHERE expr] [GROUP BY exprs] [HAVING expr]
+ *          [ORDER BY expr [ASC|DESC] ...] [LIMIT n] [OFFSET n]
+ *   INSERT INTO t [(cols)] VALUES (...), (...)
+ *   UPDATE t SET c = e, ... [WHERE e]      DELETE FROM t [WHERE e]
+ *   CREATE TABLE / DROP TABLE / CREATE [UNIQUE] INDEX / DROP INDEX / TRUNCATE
+ *   BEGIN | COMMIT | ROLLBACK | SHOW | SET | EXPLAIN | PREPARE | EXECUTE |
+ *   DEALLOCATE | CHECKPOINT | SHOW TABLES | DESCRIBE t
+ */
+#ifndef CPG_SQL_HP
+#define CPG_SQL_HP
+
+typedef enum {
+    TT_EOF = 0,
+    TT_IDENT,
+    TT_INT,
+    TT_FLOAT,
+    TT_STR,
+    TT_PARAM,
+    TT_SYM
+} TokType;
+
+typedef struct {
+    const char *src;
+    int pos;
+    int len;
+    TokType type;
+    char text[512];
+    long long ival;
+    double fval;
+    int tok_start;
+    int tok_end;
+} Lexer;
+
+typedef struct {
+    Lexer lx;
+    char err[512];
+    char code[8];
+    int failed;
+    int param_count;
+} Parser;
+
+static void parse_error(Parser *p, const char *code, const char *msg) {
+    if (p->failed) return;
+    p->failed = 1;
+    str_copy(p->err, sizeof(p->err), msg);
+    str_copy(p->code, sizeof(p->code), code);
+}
+
+static void parse_error_at(Parser *p, const char *code, const char *msg, const char *near) {
+    if (p->failed) return;
+    char tmp[512];
+    if (near && near[0]) snprintf(tmp, sizeof(tmp), "%s at or near \"%s\"", msg, near);
+    else snprintf(tmp, sizeof(tmp), "%s", msg);
+    parse_error(p, code, tmp);
+}
+
+static void lex_next(Parser *p) {
+    Lexer *lx = &p->lx;
+    while (lx->pos < lx->len) {
+        char c = lx->src[lx->pos];
+        if (isspace((unsigned char)c)) {
+            lx->pos++;
+            continue;
+        }
+        if (c == '-' && lx->pos + 1 < lx->len && lx->src[lx->pos + 1] == '-') {
+            while (lx->pos < lx->len && lx->src[lx->pos] != '\n') lx->pos++;
+            continue;
+        }
+        if (c == '/' && lx->pos + 1 < lx->len && lx->src[lx->pos + 1] == '*') {
+            lx->pos += 2;
+            while (lx->pos + 1 < lx->len && !(lx->src[lx->pos] == '*' && lx->src[lx->pos + 1] == '/')) lx->pos++;
+            if (lx->pos + 1 < lx->len) lx->pos += 2;
+            continue;
+        }
+        break;
+    }
+    lx->tok_start = lx->pos;
+    if (lx->pos >= lx->len) {
+        lx->type = TT_EOF;
+        lx->text[0] = '\0';
+        lx->tok_end = lx->pos;
+        return;
+    }
+    char c = lx->src[lx->pos];
+    if (isalpha((unsigned char)c) || c == '_') {
+        int n = 0;
+        while (lx->pos < lx->len) {
+            char d = lx->src[lx->pos];
+            if (!(isalnum((unsigned char)d) || d == '_' || d == '$')) break;
+            if (n < (int)sizeof(lx->text) - 1) lx->text[n++] = d;
+            lx->pos++;
+        }
+        lx->text[n] = '\0';
+        lx->type = TT_IDENT;
+    } else if (c == '"') {
+        lx->pos++;
+        int n = 0;
+        while (lx->pos < lx->len) {
+            char d = lx->src[lx->pos];
+            if (d == '"') {
+                if (lx->pos + 1 < lx->len && lx->src[lx->pos + 1] == '"') {
+                    if (n < (int)sizeof(lx->text) - 1) lx->text[n++] = '"';
+                    lx->pos += 2;
+                    continue;
+                }
+                lx->pos++;
+                break;
+            }
+            if (n < (int)sizeof(lx->text) - 1) lx->text[n++] = d;
+            lx->pos++;
+        }
+        lx->text[n] = '\0';
+        lx->type = TT_IDENT;
+    } else if (isdigit((unsigned char)c) || (c == '.' && lx->pos + 1 < lx->len && isdigit((unsigned char)lx->src[lx->pos + 1]))) {
+        int n = 0;
+        int is_float = 0;
+        while (lx->pos < lx->len) {
+            char d = lx->src[lx->pos];
+            if (isdigit((unsigned char)d) || d == '.') {
+                if (d == '.') is_float = 1;
+                if (n < (int)sizeof(lx->text) - 1) lx->text[n++] = d;
+                lx->pos++;
+            } else if ((d == 'e' || d == 'E') && lx->pos + 1 < lx->len &&
+                       (isdigit((unsigned char)lx->src[lx->pos + 1]) ||
+                        ((lx->src[lx->pos + 1] == '+' || lx->src[lx->pos + 1] == '-') && lx->pos + 2 < lx->len && isdigit((unsigned char)lx->src[lx->pos + 2])))) {
+                is_float = 1;
+                if (n < (int)sizeof(lx->text) - 1) lx->text[n++] = d;
+                lx->pos++;
+                if (lx->src[lx->pos] == '+' || lx->src[lx->pos] == '-') {
+                    if (n < (int)sizeof(lx->text) - 1) lx->text[n++] = lx->src[lx->pos];
+                    lx->pos++;
+                }
+            } else {
+                break;
+            }
+        }
+        lx->text[n] = '\0';
+        if (is_float) {
+            lx->type = TT_FLOAT;
+            lx->fval = atof(lx->text);
+        } else {
+            lx->type = TT_INT;
+            lx->ival = strtoll(lx->text, nullptr, 10);
+        }
+    } else if (c == '\'') {
+        lx->pos++;
+        Buf b;
+        buf_init(&b);
+        while (lx->pos < lx->len) {
+            char d = lx->src[lx->pos];
+            if (d == '\'') {
+                if (lx->pos + 1 < lx->len && lx->src[lx->pos + 1] == '\'') {
+                    buf_addc(&b, '\'');
+                    lx->pos += 2;
+                    continue;
+                }
+                lx->pos++;
+                break;
+            }
+            buf_addc(&b, d);
+            lx->pos++;
+        }
+        lx->type = TT_STR;
+        str_copy(lx->text, sizeof(lx->text), b.data ? b.data : "");
+        buf_free(&b);
+        if (lx->pos >= lx->len && (lx->len == 0 || lx->src[lx->len - 1] != '\'')) {
+            parse_error(p, "42601", "unterminated quoted string");
+        }
+    } else if (c == '$' && lx->pos + 1 < lx->len && isdigit((unsigned char)lx->src[lx->pos + 1])) {
+        lx->pos++;
+        int n = 0;
+        while (lx->pos < lx->len && isdigit((unsigned char)lx->src[lx->pos]) && n < 10) {
+            lx->text[n++] = lx->src[lx->pos++];
+        }
+        lx->text[n] = '\0';
+        lx->type = TT_PARAM;
+        lx->ival = atoll(lx->text);
+    } else {
+        lx->type = TT_SYM;
+        int n = 0;
+        if (c == '<' || c == '>' || c == '!' || c == '=' || c == '|' || c == ':') {
+            lx->text[n++] = c;
+            lx->pos++;
+            char d = lx->pos < lx->len ? lx->src[lx->pos] : 0;
+            if ((c == '<' && (d == '=' || d == '>')) || (c == '>' && d == '=') ||
+                (c == '!' && d == '=') || (c == '|' && d == '|') || (c == ':' && d == ':')) {
+                lx->text[n++] = d;
+                lx->pos++;
+            }
+        } else {
+            lx->text[n++] = c;
+            lx->pos++;
+        }
+        lx->text[n] = '\0';
+    }
+    lx->tok_end = lx->pos;
+}
+
+static Parser *parser_new(const char *sql) {
+    Parser *p = (Parser *)calloc(1, sizeof(Parser));
+    p->lx.src = sql;
+    p->lx.len = (int)strlen(sql);
+    p->lx.pos = 0;
+    lex_next(p);
+    return p;
+}
+
+static int tok_is_kw(Parser *p, const char *kw) {
+    return p->lx.type == TT_IDENT && strcasecmp(p->lx.text, kw) == 0;
+}
+
+static int tok_is_sym(Parser *p, const char *s) {
+    return p->lx.type == TT_SYM && strcmp(p->lx.text, s) == 0;
+}
+
+static int accept_kw(Parser *p, const char *kw) {
+    if (tok_is_kw(p, kw)) {
+        lex_next(p);
+        return 1;
+    }
+    return 0;
+}
+
+static int accept_sym(Parser *p, const char *s) {
+    if (tok_is_sym(p, s)) {
+        lex_next(p);
+        return 1;
+    }
+    return 0;
+}
+
+static void expect_kw(Parser *p, const char *kw) {
+    if (!accept_kw(p, kw)) {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "expected %s", kw);
+        parse_error_at(p, "42601", msg, p->lx.text);
+    }
+}
+
+static void expect_sym(Parser *p, const char *s) {
+    if (!accept_sym(p, s)) {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "syntax error, expected \"%s\"", s);
+        parse_error_at(p, "42601", msg, p->lx.text);
+    }
+}
+
+static Expr *parse_expr(Parser *p);
+static int is_alias_keyword(const char *s);
+
+static void parse_ident_into(Parser *p, char *out, size_t cap, const char *what) {
+    if (p->failed) return;
+    if (p->lx.type != TT_IDENT) {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "expected %s", what);
+        parse_error_at(p, "42601", msg, p->lx.text);
+        out[0] = '\0';
+        return;
+    }
+    /* identifiers are folded to lower case, PostgreSQL style */
+    str_lower_into(out, cap, p->lx.text);
+    lex_next(p);
+}
+
+static Expr *parse_primary(Parser *p) {
+    if (p->failed) return nullptr;
+    if (p->lx.type == TT_INT) {
+        Expr *e = expr_new(EX_LIT);
+        e->lit = val_int(p->lx.ival);
+        lex_next(p);
+        return e;
+    }
+    if (p->lx.type == TT_FLOAT) {
+        Expr *e = expr_new(EX_LIT);
+        e->lit = val_float(p->lx.fval);
+        lex_next(p);
+        return e;
+    }
+    if (p->lx.type == TT_STR) {
+        Expr *e = expr_new(EX_LIT);
+        e->lit = val_text(p->lx.text);
+        lex_next(p);
+        return e;
+    }
+    if (p->lx.type == TT_PARAM) {
+        Expr *e = expr_new(EX_PARAM);
+        e->param = (int)p->lx.ival;
+        if (e->param < 1) parse_error(p, "42601", "there is no parameter $0");
+        if (e->param > p->param_count) p->param_count = e->param;
+        lex_next(p);
+        return e;
+    }
+    if (accept_sym(p, "(")) {
+        Expr *e = parse_expr(p);
+        expect_sym(p, ")");
+        return e;
+    }
+    if (accept_kw(p, "NULL")) {
+        Expr *e = expr_new(EX_LIT);
+        e->lit = val_null();
+        return e;
+    }
+    if (accept_kw(p, "TRUE")) {
+        Expr *e = expr_new(EX_LIT);
+        e->lit = val_bool(1);
+        return e;
+    }
+    if (accept_kw(p, "FALSE")) {
+        Expr *e = expr_new(EX_LIT);
+        e->lit = val_bool(0);
+        return e;
+    }
+    if (p->lx.type == TT_IDENT) {
+        char name[64];
+        str_lower_into(name, sizeof(name), p->lx.text);
+        if (is_alias_keyword(name)) {
+            parse_error_at(p, "42601", "syntax error", p->lx.text);
+            return nullptr;
+        }
+        lex_next(p);
+        if (tok_is_sym(p, "(")) {
+            lex_next(p);
+            Expr *e = expr_new(EX_FUNC);
+            str_copy(e->func, sizeof(e->func), name);
+            if (accept_sym(p, "*")) {
+                e->star_arg = 1;
+            } else if (!tok_is_sym(p, ")")) {
+                for (;;) {
+                    Expr *a = parse_expr(p);
+                    if (p->failed) {
+                        expr_free(e);
+                        return nullptr;
+                    }
+                    e->args = (Expr **)xrealloc(e->args, sizeof(Expr *) * (size_t)(e->nargs + 1));
+                    e->args[e->nargs++] = a;
+                    if (!accept_sym(p, ",")) break;
+                }
+            }
+            expect_sym(p, ")");
+            return e;
+        }
+        Expr *e = expr_new(EX_COL);
+        str_copy(e->col, sizeof(e->col), name);
+        if (accept_sym(p, ".")) {
+            char second[64];
+            parse_ident_into(p, second, sizeof(second), "column name");
+            if (accept_sym(p, ".")) {
+                /* schema.table.column: keep table + column */
+                str_copy(e->tbl, sizeof(e->tbl), second);
+                parse_ident_into(p, e->col, sizeof(e->col), "column name");
+            } else {
+                str_copy(e->tbl, sizeof(e->tbl), name);
+                str_copy(e->col, sizeof(e->col), second);
+            }
+        }
+        return e;
+    }
+    parse_error_at(p, "42601", "syntax error", p->lx.text);
+    return nullptr;
+}
+
+static Expr *parse_unary(Parser *p) {
+    if (accept_sym(p, "-")) {
+        Expr *e = expr_new(EX_UNOP);
+        str_copy(e->op, sizeof(e->op), "-");
+        e->l = parse_unary(p);
+        return e;
+    }
+    if (accept_sym(p, "+")) return parse_unary(p);
+    if (accept_kw(p, "NOT")) {
+        Expr *e = expr_new(EX_UNOP);
+        str_copy(e->op, sizeof(e->op), "NOT");
+        e->l = parse_unary(p);
+        return e;
+    }
+    return parse_primary(p);
+}
+
+static Expr *parse_mul(Parser *p) {
+    Expr *l = parse_unary(p);
+    while (!p->failed && (tok_is_sym(p, "*") || tok_is_sym(p, "/") || tok_is_sym(p, "%"))) {
+        char op[4];
+        str_copy(op, sizeof(op), p->lx.text);
+        lex_next(p);
+        Expr *e = expr_new(EX_BINOP);
+        str_copy(e->op, sizeof(e->op), op);
+        e->l = l;
+        e->r = parse_unary(p);
+        l = e;
+    }
+    return l;
+}
+
+static Expr *parse_add(Parser *p) {
+    Expr *l = parse_mul(p);
+    while (!p->failed && (tok_is_sym(p, "+") || tok_is_sym(p, "-") || tok_is_sym(p, "||"))) {
+        char op[4];
+        str_copy(op, sizeof(op), p->lx.text);
+        lex_next(p);
+        Expr *e = expr_new(EX_BINOP);
+        str_copy(e->op, sizeof(e->op), op);
+        e->l = l;
+        e->r = parse_mul(p);
+        l = e;
+    }
+    return l;
+}
+
+static Expr *parse_comparison(Parser *p) {
+    Expr *l = parse_add(p);
+    for (;;) {
+        if (p->failed) return l;
+        if (tok_is_sym(p, "=") || tok_is_sym(p, "<") || tok_is_sym(p, ">") ||
+            tok_is_sym(p, "<=") || tok_is_sym(p, ">=") || tok_is_sym(p, "<>") || tok_is_sym(p, "!=")) {
+            char op[4];
+            str_copy(op, sizeof(op), p->lx.text);
+            if (strcmp(op, "!=") == 0) str_copy(op, sizeof(op), "<>");
+            lex_next(p);
+            Expr *e = expr_new(EX_BINOP);
+            str_copy(e->op, sizeof(e->op), op);
+            e->l = l;
+            e->r = parse_add(p);
+            l = e;
+            continue;
+        }
+        if (tok_is_kw(p, "IS")) {
+            lex_next(p);
+            int neg = accept_kw(p, "NOT");
+            if (accept_kw(p, "NULL")) {
+                Expr *e = expr_new(EX_ISNULL);
+                e->l = l;
+                e->negated = neg;
+                l = e;
+                continue;
+            }
+            if (accept_kw(p, "TRUE")) {
+                Expr *e = expr_new(EX_BINOP);
+                str_copy(e->op, sizeof(e->op), neg ? "<>" : "=");
+                e->l = l;
+                e->r = expr_new(EX_LIT);
+                e->r->lit = val_bool(1);
+                l = e;
+                continue;
+            }
+            if (accept_kw(p, "FALSE")) {
+                Expr *e = expr_new(EX_BINOP);
+                str_copy(e->op, sizeof(e->op), neg ? "<>" : "=");
+                e->l = l;
+                e->r = expr_new(EX_LIT);
+                e->r->lit = val_bool(0);
+                l = e;
+                continue;
+            }
+            parse_error_at(p, "42601", "syntax error after IS", p->lx.text);
+            return l;
+        }
+        int neg = 0;
+        int save_pos = p->lx.pos;
+        if (tok_is_kw(p, "NOT")) {
+            /* NOT IN / NOT LIKE / NOT BETWEEN */
+            neg = 1;
+            lex_next(p);
+        }
+        if (tok_is_kw(p, "IN")) {
+            lex_next(p);
+            expect_sym(p, "(");
+            Expr *e = expr_new(EX_IN);
+            e->l = l;
+            e->negated = neg;
+            if (!tok_is_sym(p, ")")) {
+                for (;;) {
+                    Expr *item = parse_expr(p);
+                    if (p->failed) break;
+                    e->list = (Expr **)xrealloc(e->list, sizeof(Expr *) * (size_t)(e->nlist + 1));
+                    e->list[e->nlist++] = item;
+                    if (!accept_sym(p, ",")) break;
+                }
+            }
+            expect_sym(p, ")");
+            l = e;
+            continue;
+        }
+        if (tok_is_kw(p, "LIKE") || tok_is_kw(p, "ILIKE")) {
+            int ilike = tok_is_kw(p, "ILIKE");
+            lex_next(p);
+            Expr *e = expr_new(EX_BINOP);
+            str_copy(e->op, sizeof(e->op), ilike ? (neg ? "NOT ILIKE" : "ILIKE") : (neg ? "NOT LIKE" : "LIKE"));
+            e->l = l;
+            e->r = parse_add(p);
+            l = e;
+            continue;
+        }
+        if (tok_is_kw(p, "BETWEEN")) {
+            lex_next(p);
+            Expr *e = expr_new(EX_BETWEEN);
+            e->l = l;
+            e->negated = neg;
+            e->r = parse_add(p);
+            expect_kw(p, "AND");
+            e->x = parse_add(p);
+            l = e;
+            continue;
+        }
+        if (neg) {
+            p->lx.pos = save_pos;
+            char msg[64];
+            snprintf(msg, sizeof(msg), "syntax error at or near NOT");
+            parse_error(p, "42601", msg);
+            return l;
+        }
+        break;
+    }
+    return l;
+}
+
+static Expr *parse_and(Parser *p) {
+    Expr *l = parse_comparison(p);
+    while (!p->failed && accept_kw(p, "AND")) {
+        Expr *e = expr_new(EX_BINOP);
+        str_copy(e->op, sizeof(e->op), "AND");
+        e->l = l;
+        e->r = parse_comparison(p);
+        l = e;
+    }
+    return l;
+}
+
+static Expr *parse_expr(Parser *p) {
+    Expr *l = parse_and(p);
+    while (!p->failed && accept_kw(p, "OR")) {
+        Expr *e = expr_new(EX_BINOP);
+        str_copy(e->op, sizeof(e->op), "OR");
+        e->l = l;
+        e->r = parse_and(p);
+        l = e;
+    }
+    return l;
+}
+
+/* Keywords that cannot be a bare alias. */
+static int is_alias_keyword(const char *s) {
+    static const char *kws[] = {"FROM", "WHERE", "GROUP", "ORDER", "LIMIT", "OFFSET", "HAVING",
+                                "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "OUTER", "ON", "AND", "OR",
+                                "UNION", "SET", "VALUES", "RETURNING", "INTO", "AS", "USING", "CROSS",
+                                "ASC", "DESC", "NULLS", "FOR", "WINDOW", nullptr};
+    for (int i = 0; kws[i]; i++) {
+        if (strcasecmp(s, kws[i]) == 0) return 1;
+    }
+    return 0;
+}
+
+static ColType parse_type_name(Parser *p, int *ok) {
+    *ok = 1;
+    char t[64];
+    if (p->lx.type != TT_IDENT) {
+        parse_error_at(p, "42601", "expected type name", p->lx.text);
+        *ok = 0;
+        return CT_TEXT;
+    }
+    str_lower_into(t, sizeof(t), p->lx.text);
+    lex_next(p);
+    /* multi-word types */
+    if (strcmp(t, "character") == 0 && accept_kw(p, "VARYING")) str_copy(t, sizeof(t), "varchar");
+    if (strcmp(t, "double") == 0) accept_kw(p, "PRECISION");
+    if (accept_sym(p, "(")) {
+        while (!p->failed && !tok_is_sym(p, ")") && p->lx.type != TT_EOF) lex_next(p);
+        expect_sym(p, ")");
+    }
+    if (strcmp(t, "int") == 0 || strcmp(t, "integer") == 0 || strcmp(t, "int4") == 0 ||
+        strcmp(t, "int8") == 0 || strcmp(t, "bigint") == 0 || strcmp(t, "smallint") == 0 ||
+        strcmp(t, "int2") == 0 || strcmp(t, "serial") == 0 || strcmp(t, "bigserial") == 0) {
+        return CT_INT;
+    }
+    if (strcmp(t, "text") == 0 || strcmp(t, "varchar") == 0 || strcmp(t, "char") == 0 ||
+        strcmp(t, "character") == 0 || strcmp(t, "timestamp") == 0 || strcmp(t, "date") == 0 ||
+        strcmp(t, "timestamptz") == 0 || strcmp(t, "uuid") == 0) {
+        return CT_TEXT;
+    }
+    if (strcmp(t, "bool") == 0 || strcmp(t, "boolean") == 0) return CT_BOOL;
+    if (strcmp(t, "real") == 0 || strcmp(t, "float") == 0 || strcmp(t, "float4") == 0 ||
+        strcmp(t, "float8") == 0 || strcmp(t, "double") == 0 || strcmp(t, "numeric") == 0 ||
+        strcmp(t, "decimal") == 0) {
+        return CT_FLOAT;
+    }
+    char msg[128];
+    snprintf(msg, sizeof(msg), "type \"%s\" does not exist", t);
+    parse_error(p, "42704", msg);
+    *ok = 0;
+    return CT_TEXT;
+}
+
+static void parse_order_list(Parser *p, Stmt *s) {
+    for (;;) {
+        OrderItem oi;
+        memset(&oi, 0, sizeof(oi));
+        oi.expr = parse_expr(p);
+        if (accept_kw(p, "DESC")) oi.desc = 1;
+        else accept_kw(p, "ASC");
+        if (accept_kw(p, "NULLS")) {
+            oi.has_nulls_order = 1;
+            if (accept_kw(p, "FIRST")) oi.nulls_first = 1;
+            else expect_kw(p, "LAST");
+        }
+        s->order = (OrderItem *)xrealloc(s->order, sizeof(OrderItem) * (size_t)(s->norder + 1));
+        s->order[s->norder++] = oi;
+        if (!accept_sym(p, ",")) break;
+        if (p->failed) break;
+    }
+}
+
+static Stmt *parse_select(Parser *p) {
+    Stmt *s = stmt_new(ST_SELECT);
+    accept_kw(p, "ALL");
+    if (accept_kw(p, "DISTINCT")) s->distinct = 1;
+    for (;;) {
+        SelectItem it;
+        memset(&it, 0, sizeof(it));
+        if (tok_is_sym(p, "*")) {
+            lex_next(p);
+            it.is_star = 1;
+        } else {
+            /* table.* */
+            if (p->lx.type == TT_IDENT && p->lx.text[0] && p->lx.tok_end < p->lx.len &&
+                p->lx.src[p->lx.tok_end] == '.') {
+                int save_pos = p->lx.pos;
+                int save_start = p->lx.tok_start;
+                int save_end = p->lx.tok_end;
+                char tname[64];
+                str_lower_into(tname, sizeof(tname), p->lx.text);
+                Lexer saved = p->lx;
+                lex_next(p);
+                if (tok_is_sym(p, ".")) {
+                    lex_next(p);
+                    if (tok_is_sym(p, "*")) {
+                        lex_next(p);
+                        it.is_star = 1;
+                        it.star_table_only = 1;
+                        str_copy(it.alias, sizeof(it.alias), tname);
+                    } else {
+                        p->lx = saved;
+                        (void)save_pos;
+                        (void)save_start;
+                        (void)save_end;
+                        it.expr = parse_expr(p);
+                    }
+                } else {
+                    p->lx = saved;
+                    it.expr = parse_expr(p);
+                }
+            } else {
+                it.expr = parse_expr(p);
+            }
+            if (!it.is_star) {
+                if (accept_kw(p, "AS")) {
+                    parse_ident_into(p, it.alias, sizeof(it.alias), "alias");
+                } else if (p->lx.type == TT_IDENT && !is_alias_keyword(p->lx.text)) {
+                    parse_ident_into(p, it.alias, sizeof(it.alias), "alias");
+                }
+            }
+        }
+        s->items = (SelectItem *)xrealloc(s->items, sizeof(SelectItem) * (size_t)(s->nitems + 1));
+        s->items[s->nitems++] = it;
+        if (!accept_sym(p, ",") || p->failed) break;
+    }
+    if (accept_kw(p, "FROM")) {
+        for (;;) {
+            TableRef tr;
+            memset(&tr, 0, sizeof(tr));
+            parse_ident_into(p, tr.table, sizeof(tr.table), "table name");
+            if (accept_kw(p, "AS")) {
+                parse_ident_into(p, tr.alias, sizeof(tr.alias), "alias");
+            } else if (p->lx.type == TT_IDENT && !is_alias_keyword(p->lx.text)) {
+                parse_ident_into(p, tr.alias, sizeof(tr.alias), "alias");
+            }
+            tr.join_type = (s->nfrom == 0) ? 0 : 1;
+            s->from = (TableRef *)xrealloc(s->from, sizeof(TableRef) * (size_t)(s->nfrom + 1));
+            s->from[s->nfrom++] = tr;
+            for (;;) {
+                if (tok_is_sym(p, ",")) {
+                    lex_next(p);
+                    break;
+                }
+                int jt = 0;
+                if (accept_kw(p, "JOIN")) jt = 1;
+                else if (accept_kw(p, "INNER")) {
+                    expect_kw(p, "JOIN");
+                    jt = 1;
+                } else if (accept_kw(p, "LEFT")) {
+                    accept_kw(p, "OUTER");
+                    expect_kw(p, "JOIN");
+                    jt = 2;
+                } else if (accept_kw(p, "CROSS")) {
+                    expect_kw(p, "JOIN");
+                    jt = 1;
+                } else {
+                    break;
+                }
+                TableRef jt_ref;
+                memset(&jt_ref, 0, sizeof(jt_ref));
+                parse_ident_into(p, jt_ref.table, sizeof(jt_ref.table), "table name");
+                if (accept_kw(p, "AS")) {
+                    parse_ident_into(p, jt_ref.alias, sizeof(jt_ref.alias), "alias");
+                } else if (p->lx.type == TT_IDENT && !is_alias_keyword(p->lx.text)) {
+                    parse_ident_into(p, jt_ref.alias, sizeof(jt_ref.alias), "alias");
+                }
+                jt_ref.join_type = jt;
+                if (jt != 0 && accept_kw(p, "ON")) {
+                    jt_ref.on = parse_expr(p);
+                } else if (jt != 0 && accept_kw(p, "USING")) {
+                    expect_sym(p, "(");
+                    char cname[64];
+                    parse_ident_into(p, cname, sizeof(cname), "column name");
+                    expect_sym(p, ")");
+                    Expr *l = expr_new(EX_COL);
+                    str_copy(l->col, sizeof(l->col), cname);
+                    Expr *r = expr_new(EX_COL);
+                    str_copy(r->col, sizeof(r->col), cname);
+                    Expr *eq = expr_new(EX_BINOP);
+                    str_copy(eq->op, sizeof(eq->op), "=");
+                    eq->l = l;
+                    eq->r = r;
+                    jt_ref.on = eq;
+                }
+                s->from = (TableRef *)xrealloc(s->from, sizeof(TableRef) * (size_t)(s->nfrom + 1));
+                s->from[s->nfrom++] = jt_ref;
+            }
+            if (p->failed) return s;
+            if (!tok_is_sym(p, ",")) break;
+            /* loop back, comma already consumed */
+        }
+    }
+    if (accept_kw(p, "WHERE")) s->where = parse_expr(p);
+    if (accept_kw(p, "GROUP")) {
+        expect_kw(p, "BY");
+        for (;;) {
+            Expr *g = parse_expr(p);
+            s->group_by = (Expr **)xrealloc(s->group_by, sizeof(Expr *) * (size_t)(s->ngroup + 1));
+            s->group_by[s->ngroup++] = g;
+            if (!accept_sym(p, ",")) break;
+        }
+    }
+    if (accept_kw(p, "HAVING")) s->having = parse_expr(p);
+    if (accept_kw(p, "ORDER")) {
+        expect_kw(p, "BY");
+        parse_order_list(p, s);
+    }
+    for (;;) {
+        if (accept_kw(p, "LIMIT")) {
+            if (accept_kw(p, "ALL")) {
+                /* no limit */
+            } else {
+                s->limit = parse_expr(p);
+                if (s->limit && s->limit->kind == EX_LIT && s->limit->lit.type == VAL_INT && s->limit->lit.i < 0) {
+                    parse_error(p, "42601", "LIMIT must not be negative");
+                }
+            }
+            continue;
+        }
+        if (accept_kw(p, "OFFSET")) {
+            s->offset = parse_expr(p);
+            accept_kw(p, "ROW");
+            accept_kw(p, "ROWS");
+            continue;
+        }
+        break;
+    }
+    return s;
+}
+
+static Stmt *parse_create(Parser *p) {
+    if (accept_kw(p, "TABLE")) {
+        Stmt *s = stmt_new(ST_CREATE_TABLE);
+        s->ct = (CreateTableStmt *)calloc(1, sizeof(CreateTableStmt));
+        if (accept_kw(p, "IF")) {
+            expect_kw(p, "NOT");
+            expect_kw(p, "EXISTS");
+            s->ct->if_not_exists = 1;
+        }
+        /* allow schema-qualified names: public.t */
+        char nm[64];
+        parse_ident_into(p, nm, sizeof(nm), "table name");
+        while (accept_sym(p, ".")) parse_ident_into(p, nm, sizeof(nm), "table name");
+        str_copy(s->ct->name, sizeof(s->ct->name), nm);
+        expect_sym(p, "(");
+        for (;;) {
+            if (p->failed) break;
+            if (tok_is_kw(p, "PRIMARY") || tok_is_kw(p, "UNIQUE") || tok_is_kw(p, "CONSTRAINT")) {
+                accept_kw(p, "CONSTRAINT");
+                if (tok_is_kw(p, "PRIMARY")) {
+                    lex_next(p);
+                    expect_kw(p, "KEY");
+                    expect_sym(p, "(");
+                    for (;;) {
+                        char cn[64];
+                        parse_ident_into(p, cn, sizeof(cn), "column name");
+                        if (s->ct->npk < 8) str_copy(s->ct->pk_cols[s->ct->npk++], 64, cn);
+                        if (!accept_sym(p, ",")) break;
+                    }
+                    expect_sym(p, ")");
+                } else if (tok_is_kw(p, "UNIQUE")) {
+                    lex_next(p);
+                    expect_sym(p, "(");
+                    char cn[64];
+                    parse_ident_into(p, cn, sizeof(cn), "column name");
+                    expect_sym(p, ")");
+                    for (int i = 0; i < s->ct->ncols; i++) {
+                        if (strcmp(s->ct->cols[i].name, cn) == 0) s->ct->cols[i].unique = 1;
+                    }
+                } else {
+                    parse_error_at(p, "0A000", "unsupported table constraint", p->lx.text);
+                }
+            } else {
+                ColumnDef cd;
+                memset(&cd, 0, sizeof(cd));
+                parse_ident_into(p, cd.name, sizeof(cd.name), "column name");
+                int ok = 1;
+                cd.type = parse_type_name(p, &ok);
+                for (;;) {
+                    if (accept_kw(p, "NOT")) {
+                        expect_kw(p, "NULL");
+                        cd.notnull = 1;
+                    } else if (accept_kw(p, "NULL")) {
+                        cd.notnull = 0;
+                    } else if (accept_kw(p, "PRIMARY")) {
+                        expect_kw(p, "KEY");
+                        cd.primary = 1;
+                        cd.notnull = 1;
+                        cd.unique = 1;
+                    } else if (accept_kw(p, "UNIQUE")) {
+                        cd.unique = 1;
+                    } else if (accept_kw(p, "DEFAULT")) {
+                        cd.defexpr = parse_expr(p);
+                    } else if (accept_kw(p, "CHECK")) {
+                        parse_error_at(p, "0A000", "CHECK constraints are not supported", "CHECK");
+                    } else if (accept_kw(p, "REFERENCES")) {
+                        parse_error_at(p, "0A000", "foreign keys are not supported", "REFERENCES");
+                    } else {
+                        break;
+                    }
+                }
+                if (s->ct->ncols >= CPG_MAX_COLS) {
+                    parse_error(p, "54011", "too many columns");
+                } else {
+                    s->ct->cols[s->ct->ncols++] = cd;
+                }
+            }
+            if (!accept_sym(p, ",")) break;
+        }
+        expect_sym(p, ")");
+        if (s->ct->ncols == 0 && !p->failed) parse_error(p, "42601", "table must have at least one column");
+        return s;
+    }
+    if (accept_kw(p, "UNIQUE")) {
+        expect_kw(p, "INDEX");
+        Stmt *s = stmt_new(ST_CREATE_INDEX);
+        s->idx_unique = 1;
+        return s;
+    }
+    if (accept_kw(p, "INDEX")) {
+        return nullptr; /* handled by caller via idx_unique path: unreachable */
+    }
+    parse_error_at(p, "42601", "syntax error at or near CREATE", p->lx.text);
+    return nullptr;
+}
+
+static Stmt *parse_create_index_rest(Parser *p, Stmt *s) {
+    if (accept_kw(p, "IF")) {
+        expect_kw(p, "NOT");
+        expect_kw(p, "EXISTS");
+    }
+    char nm[64];
+    parse_ident_into(p, nm, sizeof(nm), "index name");
+    while (accept_sym(p, ".")) parse_ident_into(p, nm, sizeof(nm), "index name");
+    str_copy(s->name, sizeof(s->name), nm);
+    expect_kw(p, "ON");
+    char tn[64];
+    parse_ident_into(p, tn, sizeof(tn), "table name");
+    while (accept_sym(p, ".")) parse_ident_into(p, tn, sizeof(tn), "table name");
+    str_copy(s->table, sizeof(s->table), tn);
+    expect_sym(p, "(");
+    parse_ident_into(p, s->idx_col, sizeof(s->idx_col), "column name");
+    if (tok_is_sym(p, ",")) {
+        parse_error_at(p, "0A000", "multi-column indexes are not supported", ",");
+    }
+    expect_sym(p, ")");
+    return s;
+}
+
+static Stmt *parse_insert(Parser *p) {
+    Stmt *s = stmt_new(ST_INSERT);
+    expect_kw(p, "INTO");
+    parse_ident_into(p, s->table, sizeof(s->table), "table name");
+    while (accept_sym(p, ".")) parse_ident_into(p, s->table, sizeof(s->table), "table name");
+    if (tok_is_sym(p, "(")) {
+        lex_next(p);
+        for (;;) {
+            char cn[64];
+            parse_ident_into(p, cn, sizeof(cn), "column name");
+            s->ins_cols = (char **)xrealloc(s->ins_cols, sizeof(char *) * (size_t)(s->nins_cols + 1));
+            s->ins_cols[s->nins_cols++] = xstrdup(cn);
+            if (!accept_sym(p, ",")) break;
+        }
+        expect_sym(p, ")");
+    }
+    expect_kw(p, "VALUES");
+    for (;;) {
+        expect_sym(p, "(");
+        Expr **row = nullptr;
+        int n = 0;
+        if (!tok_is_sym(p, ")")) {
+            for (;;) {
+                Expr *e = parse_expr(p);
+                row = (Expr **)xrealloc(row, sizeof(Expr *) * (size_t)(n + 1));
+                row[n++] = e;
+                if (!accept_sym(p, ",")) break;
+            }
+        }
+        expect_sym(p, ")");
+        s->ins_rows = (Expr ***)xrealloc(s->ins_rows, sizeof(Expr **) * (size_t)(s->nins_rows + 1));
+        s->ins_rowlens = (int *)xrealloc(s->ins_rowlens, sizeof(int) * (size_t)(s->nins_rows + 1));
+        s->ins_rows[s->nins_rows] = row;
+        s->ins_rowlens[s->nins_rows] = n;
+        s->nins_rows++;
+        if (!accept_sym(p, ",")) break;
+        if (p->failed) break;
+    }
+    return s;
+}
+
+static Stmt *parse_update(Parser *p) {
+    Stmt *s = stmt_new(ST_UPDATE);
+    parse_ident_into(p, s->table, sizeof(s->table), "table name");
+    while (accept_sym(p, ".")) parse_ident_into(p, s->table, sizeof(s->table), "table name");
+    expect_kw(p, "SET");
+    for (;;) {
+        SetItem si;
+        memset(&si, 0, sizeof(si));
+        parse_ident_into(p, si.col, sizeof(si.col), "column name");
+        expect_sym(p, "=");
+        si.expr = parse_expr(p);
+        s->sets = (SetItem *)xrealloc(s->sets, sizeof(SetItem) * (size_t)(s->nsets + 1));
+        s->sets[s->nsets++] = si;
+        if (!accept_sym(p, ",")) break;
+    }
+    if (accept_kw(p, "WHERE")) s->where = parse_expr(p);
+    return s;
+}
+
+static Stmt *parse_delete(Parser *p) {
+    Stmt *s = stmt_new(ST_DELETE);
+    expect_kw(p, "FROM");
+    parse_ident_into(p, s->table, sizeof(s->table), "table name");
+    while (accept_sym(p, ".")) parse_ident_into(p, s->table, sizeof(s->table), "table name");
+    if (accept_kw(p, "WHERE")) s->where = parse_expr(p);
+    return s;
+}
+
+static void skip_to_statement_end(Parser *p) {
+    while (p->lx.type != TT_EOF && !tok_is_sym(p, ";")) lex_next(p);
+}
+
+static Stmt *parse_one_statement(Parser *p);
+
+static Stmt *parse_prepare(Parser *p) {
+    Stmt *s = stmt_new(ST_PREPARE);
+    parse_ident_into(p, s->prep_name, sizeof(s->prep_name), "prepared statement name");
+    if (accept_sym(p, "(")) {
+        while (!p->failed && !tok_is_sym(p, ")") && p->lx.type != TT_EOF) {
+            if (p->lx.type == TT_IDENT) lex_next(p);
+            else lex_next(p);
+            accept_sym(p, ",");
+        }
+        expect_sym(p, ")");
+    }
+    expect_kw(p, "AS");
+    /* capture remaining SQL text from current token start */
+    int start = p->lx.tok_start;
+    int before_params = p->param_count;
+    Stmt *inner = parse_one_statement(p);
+    stmt_free(inner);
+    int end = p->lx.tok_start;
+    int n = end - start;
+    while (n > 0 && (p->lx.src[start + n - 1] == ' ' || p->lx.src[start + n - 1] == '\n' ||
+                     p->lx.src[start + n - 1] == '\t' || p->lx.src[start + n - 1] == '\r' ||
+                     p->lx.src[start + n - 1] == ';'))
+        n--;
+    if (n >= (int)sizeof(s->prep_sql)) n = (int)sizeof(s->prep_sql) - 1;
+    memcpy(s->prep_sql, p->lx.src + start, (size_t)n);
+    s->prep_sql[n] = '\0';
+    (void)before_params;
+    p->param_count = before_params; /* outer statement takes no params */
+    return s;
+}
+
+static Stmt *parse_one_statement(Parser *p) {
+    Stmt *s = nullptr;
+    if (tok_is_kw(p, "SELECT")) {
+        /* could be SELECT ... or parenthesised select */
+        lex_next(p);
+        s = parse_select(p);
+    } else if (tok_is_kw(p, "WITH")) {
+        parse_error_at(p, "0A000", "WITH (common table expressions) is not supported", "WITH");
+        return nullptr;
+    } else if (tok_is_kw(p, "(")) {
+        lex_next(p);
+        if (tok_is_kw(p, "SELECT")) {
+            lex_next(p);
+            s = parse_select(p);
+            expect_sym(p, ")");
+        } else {
+            parse_error_at(p, "42601", "syntax error", "(");
+        }
+    } else if (tok_is_kw(p, "VALUES")) {
+        lex_next(p);
+        s = stmt_new(ST_SELECT);
+        for (;;) {
+            expect_sym(p, "(");
+            SelectItem it;
+            memset(&it, 0, sizeof(it));
+            it.expr = parse_expr(p);
+            expect_sym(p, ")");
+            s->items = (SelectItem *)xrealloc(s->items, sizeof(SelectItem) * (size_t)(s->nitems + 1));
+            s->items[s->nitems++] = it;
+            if (!accept_sym(p, ",")) break;
+        }
+    } else if (tok_is_kw(p, "INSERT")) {
+        lex_next(p);
+        s = parse_insert(p);
+    } else if (tok_is_kw(p, "UPDATE")) {
+        lex_next(p);
+        s = parse_update(p);
+    } else if (tok_is_kw(p, "DELETE")) {
+        lex_next(p);
+        s = parse_delete(p);
+    } else if (tok_is_kw(p, "CREATE")) {
+        lex_next(p);
+        if (tok_is_kw(p, "INDEX")) {
+            lex_next(p);
+            s = stmt_new(ST_CREATE_INDEX);
+            s = parse_create_index_rest(p, s);
+        } else if (tok_is_kw(p, "UNIQUE")) {
+            lex_next(p);
+            expect_kw(p, "INDEX");
+            s = stmt_new(ST_CREATE_INDEX);
+            s->idx_unique = 1;
+            s = parse_create_index_rest(p, s);
+        } else {
+            s = parse_create(p);
+        }
+    } else if (tok_is_kw(p, "DROP")) {
+        lex_next(p);
+        if (accept_kw(p, "TABLE")) {
+            s = stmt_new(ST_DROP_TABLE);
+            if (accept_kw(p, "IF")) {
+                expect_kw(p, "EXISTS");
+                s->if_exists = 1;
+            }
+            parse_ident_into(p, s->name, sizeof(s->name), "table name");
+            while (accept_sym(p, ".")) parse_ident_into(p, s->name, sizeof(s->name), "table name");
+            accept_kw(p, "CASCADE");
+            accept_kw(p, "RESTRICT");
+        } else if (accept_kw(p, "INDEX")) {
+            s = stmt_new(ST_DROP_INDEX);
+            if (accept_kw(p, "IF")) {
+                expect_kw(p, "EXISTS");
+                s->if_exists = 1;
+            }
+            parse_ident_into(p, s->name, sizeof(s->name), "index name");
+            while (accept_sym(p, ".")) parse_ident_into(p, s->name, sizeof(s->name), "index name");
+        } else {
+            parse_error_at(p, "42601", "syntax error at or near DROP", p->lx.text);
+        }
+    } else if (tok_is_kw(p, "TRUNCATE")) {
+        lex_next(p);
+        accept_kw(p, "TABLE");
+        s = stmt_new(ST_TRUNCATE);
+        parse_ident_into(p, s->name, sizeof(s->name), "table name");
+        while (accept_sym(p, ".")) parse_ident_into(p, s->name, sizeof(s->name), "table name");
+    } else if (tok_is_kw(p, "BEGIN") || tok_is_kw(p, "START")) {
+        lex_next(p);
+        if (tok_is_kw(p, "START")) expect_kw(p, "TRANSACTION");
+        else accept_kw(p, "TRANSACTION");
+        accept_kw(p, "WORK");
+        /* optional ISOLATION LEVEL ... / READ WRITE: accepted and ignored (only snapshot isolation) */
+        skip_to_statement_end(p);
+        s = stmt_new(ST_BEGIN);
+        str_copy(s->show_var, sizeof(s->show_var), "READ COMMITTED");
+    } else if (tok_is_kw(p, "COMMIT") || tok_is_kw(p, "END")) {
+        lex_next(p);
+        accept_kw(p, "TRANSACTION");
+        accept_kw(p, "WORK");
+        s = stmt_new(ST_COMMIT);
+    } else if (tok_is_kw(p, "ROLLBACK") || tok_is_kw(p, "ABORT")) {
+        lex_next(p);
+        if (tok_is_kw(p, "TO")) {
+            parse_error_at(p, "0A000", "savepoints are not supported", "TO");
+            return nullptr;
+        }
+        accept_kw(p, "TRANSACTION");
+        accept_kw(p, "WORK");
+        s = stmt_new(ST_ROLLBACK);
+    } else if (tok_is_kw(p, "SHOW")) {
+        lex_next(p);
+        if (tok_is_kw(p, "TABLES")) {
+            lex_next(p);
+            s = stmt_new(ST_SHOW_TABLES);
+        } else {
+            s = stmt_new(ST_SHOW);
+            if (tok_is_kw(p, "TRANSACTION")) {
+                lex_next(p);
+                accept_kw(p, "ISOLATION");
+                accept_kw(p, "LEVEL");
+                str_copy(s->show_var, sizeof(s->show_var), "transaction_isolation");
+            } else if (p->lx.type == TT_IDENT) {
+                str_lower_into(s->show_var, sizeof(s->show_var), p->lx.text);
+                lex_next(p);
+                while (p->lx.type == TT_IDENT && !tok_is_kw(p, "EOF")) {
+                    /* multi-word GUC names: append */
+                    char part[64];
+                    str_lower_into(part, sizeof(part), p->lx.text);
+                    lex_next(p);
+                }
+            } else {
+                parse_error_at(p, "42601", "syntax error at or near SHOW", p->lx.text);
+            }
+        }
+    } else if (tok_is_kw(p, "DESCRIBE") || tok_is_kw(p, "DESC")) {
+        lex_next(p);
+        s = stmt_new(ST_DESCRIBE);
+        parse_ident_into(p, s->name, sizeof(s->name), "table name");
+    } else if (tok_is_kw(p, "SET")) {
+        lex_next(p);
+        s = stmt_new(ST_SET);
+        if (accept_kw(p, "TRANSACTION")) {
+            skip_to_statement_end(p);
+            str_copy(s->show_var, sizeof(s->show_var), "transaction");
+            str_copy(s->set_val, sizeof(s->set_val), "ok");
+        } else if (accept_kw(p, "SESSION")) {
+            if (p->lx.type == TT_IDENT) {
+                str_lower_into(s->show_var, sizeof(s->show_var), p->lx.text);
+                lex_next(p);
+                accept_sym(p, "=");
+                accept_kw(p, "TO");
+                if (p->lx.type == TT_IDENT || p->lx.type == TT_STR || p->lx.type == TT_INT) {
+                    str_copy(s->set_val, sizeof(s->set_val), p->lx.text);
+                    lex_next(p);
+                }
+                skip_to_statement_end(p);
+            }
+        } else if (p->lx.type == TT_IDENT) {
+            str_lower_into(s->show_var, sizeof(s->show_var), p->lx.text);
+            lex_next(p);
+            accept_sym(p, "=");
+            accept_kw(p, "TO");
+            if (p->lx.type == TT_IDENT || p->lx.type == TT_STR || p->lx.type == TT_INT || p->lx.type == TT_FLOAT) {
+                str_copy(s->set_val, sizeof(s->set_val), p->lx.text);
+                lex_next(p);
+            }
+            skip_to_statement_end(p);
+        } else {
+            parse_error_at(p, "42601", "syntax error at or near SET", p->lx.text);
+        }
+    } else if (tok_is_kw(p, "EXPLAIN")) {
+        lex_next(p);
+        s = stmt_new(ST_EXPLAIN);
+        if (accept_kw(p, "ANALYZE")) s->explain_analyze = 1;
+        else if (accept_kw(p, "(")) {
+            /* EXPLAIN (ANALYZE, ...) */
+            while (!p->failed && !tok_is_sym(p, ")") && p->lx.type != TT_EOF) {
+                if (tok_is_kw(p, "ANALYZE")) s->explain_analyze = 1;
+                lex_next(p);
+            }
+            expect_sym(p, ")");
+        }
+        s->sub = parse_one_statement(p);
+    } else if (tok_is_kw(p, "PREPARE")) {
+        lex_next(p);
+        s = parse_prepare(p);
+    } else if (tok_is_kw(p, "EXECUTE")) {
+        lex_next(p);
+        s = stmt_new(ST_EXECUTE);
+        parse_ident_into(p, s->prep_name, sizeof(s->prep_name), "prepared statement name");
+        if (accept_sym(p, "(")) {
+            if (!tok_is_sym(p, ")")) {
+                for (;;) {
+                    Expr *a = parse_expr(p);
+                    s->exec_args = (Expr **)xrealloc(s->exec_args, sizeof(Expr *) * (size_t)(s->nargs + 1));
+                    s->exec_args[s->nargs++] = a;
+                    if (!accept_sym(p, ",")) break;
+                }
+            }
+            expect_sym(p, ")");
+        }
+    } else if (tok_is_kw(p, "DEALLOCATE")) {
+        lex_next(p);
+        accept_kw(p, "PREPARE");
+        s = stmt_new(ST_DEALLOCATE);
+        accept_kw(p, "ALL");
+        if (p->lx.type == TT_IDENT) {
+            str_lower_into(s->prep_name, sizeof(s->prep_name), p->lx.text);
+            lex_next(p);
+        }
+    } else if (tok_is_kw(p, "CHECKPOINT")) {
+        lex_next(p);
+        s = stmt_new(ST_CHECKPOINT);
+    } else if (tok_is_kw(p, "VACUUM") || tok_is_kw(p, "ANALYZE") || tok_is_kw(p, "LISTEN") ||
+               tok_is_kw(p, "NOTIFY") || tok_is_kw(p, "COPY") || tok_is_kw(p, "ALTER") ||
+               tok_is_kw(p, "GRANT") || tok_is_kw(p, "REVOKE") || tok_is_kw(p, "DO")) {
+        char kw[64];
+        str_lower_into(kw, sizeof(kw), p->lx.text);
+        char msg[128];
+        snprintf(msg, sizeof(msg), "%s is not supported by cpg", kw);
+        parse_error(p, "0A000", msg);
+        return nullptr;
+    } else {
+        parse_error_at(p, "42601", "syntax error", p->lx.text);
+        return nullptr;
+    }
+    return s;
+}
+
+static ParseResult parse_sql(const char *sql) {
+    ParseResult pr;
+    memset(&pr, 0, sizeof(pr));
+    Parser *p = parser_new(sql);
+    for (;;) {
+        while (accept_sym(p, ";")) {
+        }
+        if (p->lx.type == TT_EOF) break;
+        if (p->failed) break;
+        Stmt *s = parse_one_statement(p);
+        if (p->failed) {
+            if (s) stmt_free(s);
+            break;
+        }
+        if (s && s->kind != ST_EMPTY) {
+            if (!accept_sym(p, ";") && p->lx.type != TT_EOF) {
+                /* trailing garbage; psql ignores "\\g" style? no - error */
+                if (p->lx.type == TT_IDENT && p->lx.text[0] == '\\') {
+                    parse_error_at(p, "42601", "meta-commands are not valid in SQL", p->lx.text);
+                } else {
+                    parse_error_at(p, "42601", "syntax error", p->lx.text);
+                }
+            }
+        }
+        if (p->failed) {
+            if (s) stmt_free(s);
+            break;
+        }
+        if (s) {
+            pr.stmts = (Stmt **)xrealloc(pr.stmts, sizeof(Stmt *) * (size_t)(pr.nstmts + 1));
+            pr.stmts[pr.nstmts++] = s;
+        }
+    }
+    pr.nparams = p->param_count;
+    if (p->failed) {
+        str_copy(pr.error, sizeof(pr.error), p->err);
+        str_copy(pr.errcode, sizeof(pr.errcode), p->code[0] ? p->code : "42601");
+    }
+    /* free */
+    free(p);
+    return pr;
+}
+
+static void parse_result_free(ParseResult *pr) {
+    for (int i = 0; i < pr->nstmts; i++) stmt_free(pr->stmts[i]);
+    if (pr->stmts) free(pr->stmts);
+    pr->stmts = nullptr;
+    pr->nstmts = 0;
+}
+
+#endif /* CPG_SQL_HP */

@@ -1,0 +1,380 @@
+/* ce_lex.hp — per-mode syntax classification used by the renderer. */
+#ifndef CE_LEX_HP
+#define CE_LEX_HP
+
+#include "ce_base.hp"
+
+enum {
+    HL_TEXT = 0,
+    HL_KEYWORD = 1,
+    HL_TYPE = 2,
+    HL_STRING = 3,
+    HL_COMMENT = 4,
+    HL_NUMBER = 5,
+    HL_PREPROC = 6,
+    HL_SPECIAL = 7,
+    HL_HEADING = 8,
+    HL_LINK = 9
+};
+
+static bool lex_is_ident_start(unsigned char c) {
+    return isalpha(c) || c == '_';
+}
+
+static bool lex_is_ident(unsigned char c) {
+    return isalnum(c) || c == '_';
+}
+
+static bool lex_word_in(const char *w, size_t n, const char *const *table) {
+    for (int i = 0; table[i]; i++) {
+        if (strlen(table[i]) == n && memcmp(table[i], w, n) == 0) return true;
+    }
+    return false;
+}
+
+static const char *const CPP_KEYWORDS[] = {
+    "if", "else", "while", "for", "return", "break", "continue", "switch", "case",
+    "default", "goto", "do", "sizeof", "typedef", "struct", "union", "enum",
+    "static", "extern", "const", "volatile", "register", "inline", "restrict",
+    "resource", "class", "managed", "owned", "auto", "self", "this",
+    "true", "false", "NULL", "nullptr", "include", "define", "ifdef", "ifndef",
+    "endif", "pragma", "elif",
+    NULL
+};
+
+static const char *const CPP_TYPES[] = {
+    "void", "int", "char", "long", "short", "float", "double", "unsigned", "signed",
+    "bool", "_Bool", "size_t", "ssize_t", "ptrdiff_t", "intptr_t", "uintptr_t",
+    "int8_t", "int16_t", "int32_t", "int64_t", "uint8_t", "uint16_t", "uint32_t",
+    "uint64_t", "FILE", "DIR", "Str", "Buffer", "Editor", "Window", "WinNode",
+    "Keymap", "KeyBind", "Cmd", "Screen", "Cell", "UndoOp", "UndoGroup", "DiredEntry",
+    "MiniState", "MiniKind", "struct", "Str",
+    NULL
+};
+
+static const char *const PY_KEYWORDS[] = {
+    "def", "class", "return", "if", "elif", "else", "for", "while", "in", "not",
+    "and", "or", "is", "import", "from", "as", "with", "try", "except", "finally",
+    "raise", "lambda", "True", "False", "None", "pass", "break", "continue",
+    "yield", "global", "nonlocal", "assert", "del", "async", "await",
+    NULL
+};
+
+static void lex_cplus(const char *line, size_t len, int *state, unsigned char *cls) {
+    size_t i = 0;
+    if (*state == 1) {
+        size_t j = 0;
+        bool closed = false;
+        while (j + 1 < len) {
+            if (line[j] == '*' && line[j + 1] == '/') {
+                j += 2;
+                closed = true;
+                break;
+            }
+            j++;
+        }
+        if (closed) {
+            for (size_t k = 0; k < j; k++) cls[k] = HL_COMMENT;
+            *state = 0;
+            i = j;
+        } else {
+            for (size_t k = 0; k < len; k++) cls[k] = HL_COMMENT;
+            return;
+        }
+    }
+    bool line_start = (i == 0);
+    if (line_start) {
+        size_t p = 0;
+        while (p < len && (line[p] == ' ' || line[p] == '\t')) p++;
+        if (p < len && line[p] == '#') {
+            for (size_t k = p; k < len; k++) cls[k] = HL_PREPROC;
+            /* still highlight string literals inside the directive */
+            for (size_t k = p; k < len; k++) {
+                if (line[k] == '"') {
+                    size_t q = k + 1;
+                    while (q < len && line[q] != '"') {
+                        if (line[q] == '\\' && q + 1 < len) q++;
+                        q++;
+                    }
+                    size_t e = q < len ? q + 1 : len;
+                    for (size_t k2 = k; k2 < e; k2++) cls[k2] = (k2 == k || k2 == e - 1) ? HL_PREPROC : HL_STRING;
+                    k = e > 0 ? e - 1 : e;
+                }
+            }
+            return;
+        }
+    }
+    while (i < len) {
+        unsigned char c = (unsigned char)line[i];
+        if (c == '/' && i + 1 < len && line[i + 1] == '/') {
+            for (size_t k = i; k < len; k++) cls[k] = HL_COMMENT;
+            return;
+        }
+        if (c == '/' && i + 1 < len && line[i + 1] == '*') {
+            size_t j = i + 2;
+            bool closed = false;
+            while (j + 1 < len) {
+                if (line[j] == '*' && line[j + 1] == '/') {
+                    j += 2;
+                    closed = true;
+                    break;
+                }
+                j++;
+            }
+            if (closed) {
+                for (size_t k = i; k < j; k++) cls[k] = HL_COMMENT;
+                i = j;
+                continue;
+            }
+            for (size_t k = i; k < len; k++) cls[k] = HL_COMMENT;
+            *state = 1;
+            return;
+        }
+        if (c == '"' || c == '\'') {
+            unsigned char q = c;
+            size_t j = i + 1;
+            while (j < len && (unsigned char)line[j] != q) {
+                if (line[j] == '\\' && j + 1 < len) j++;
+                j++;
+            }
+            size_t e = j < len ? j + 1 : len;
+            for (size_t k = i; k < e; k++) cls[k] = HL_STRING;
+            i = e;
+            continue;
+        }
+        if (isdigit(c)) {
+            size_t j = i + 1;
+            while (j < len && (isalnum((unsigned char)line[j]) || line[j] == '.' ||
+                               line[j] == '_' || line[j] == '\'' ||
+                               ((line[j] == '+' || line[j] == '-') && j > i &&
+                                (line[j - 1] == 'e' || line[j - 1] == 'E' || line[j - 1] == 'p'))))
+                j++;
+            for (size_t k = i; k < j; k++) cls[k] = HL_NUMBER;
+            i = j;
+            continue;
+        }
+        if (lex_is_ident_start(c)) {
+            size_t j = i + 1;
+            while (j < len && lex_is_ident((unsigned char)line[j])) j++;
+            size_t wl = j - i;
+            if (lex_word_in(line + i, wl, CPP_TYPES)) {
+                for (size_t k = i; k < j; k++) cls[k] = HL_TYPE;
+            } else if (lex_word_in(line + i, wl, CPP_KEYWORDS)) {
+                for (size_t k = i; k < j; k++) cls[k] = HL_KEYWORD;
+            } else {
+                size_t p = j;
+                while (p < len && line[p] == ' ') p++;
+                if (p < len && line[p] == '(') {
+                    for (size_t k = i; k < j; k++) cls[k] = HL_SPECIAL;
+                }
+            }
+            i = j;
+            continue;
+        }
+        i++;
+    }
+}
+
+static void lex_python(const char *line, size_t len, int *state, unsigned char *cls) {
+    size_t i = 0;
+    if (*state == 2) { /* inside a triple-quoted string */
+        size_t j = 0;
+        bool closed = false;
+        while (j + 2 < len) {
+            if (line[j] == '"' && line[j + 1] == '"' && line[j + 2] == '"') {
+                j += 3;
+                closed = true;
+                break;
+            }
+            j++;
+        }
+        if (closed) {
+            for (size_t k = 0; k < j; k++) cls[k] = HL_STRING;
+            *state = 0;
+            i = j;
+        } else {
+            for (size_t k = 0; k < len; k++) cls[k] = HL_STRING;
+            return;
+        }
+    }
+    while (i < len) {
+        unsigned char c = (unsigned char)line[i];
+        if (c == '#') {
+            for (size_t k = i; k < len; k++) cls[k] = HL_COMMENT;
+            return;
+        }
+        if ((c == '"' || c == '\'') && i + 2 < len && line[i + 1] == (char)c && line[i + 2] == (char)c) {
+            size_t j = i + 3;
+            bool closed = false;
+            while (j + 2 < len) {
+                if (line[j] == (char)c && line[j + 1] == (char)c && line[j + 2] == (char)c) {
+                    j += 3;
+                    closed = true;
+                    break;
+                }
+                j++;
+            }
+            if (closed) {
+                for (size_t k = i; k < j; k++) cls[k] = HL_STRING;
+                i = j;
+                continue;
+            }
+            for (size_t k = i; k < len; k++) cls[k] = HL_STRING;
+            *state = 2;
+            return;
+        }
+        if (c == '"' || c == '\'') {
+            size_t j = i + 1;
+            while (j < len && (unsigned char)line[j] != c) {
+                if (line[j] == '\\' && j + 1 < len) j++;
+                j++;
+            }
+            size_t e = j < len ? j + 1 : len;
+            for (size_t k = i; k < e; k++) cls[k] = HL_STRING;
+            i = e;
+            continue;
+        }
+        if (c == '@' && i + 1 < len && lex_is_ident_start((unsigned char)line[i + 1])) {
+            size_t j = i + 1;
+            while (j < len && (lex_is_ident((unsigned char)line[j]) || line[j] == '.')) j++;
+            for (size_t k = i; k < j; k++) cls[k] = HL_PREPROC;
+            i = j;
+            continue;
+        }
+        if (isdigit(c)) {
+            size_t j = i + 1;
+            while (j < len && (isalnum((unsigned char)line[j]) || line[j] == '.' || line[j] == '_')) j++;
+            for (size_t k = i; k < j; k++) cls[k] = HL_NUMBER;
+            i = j;
+            continue;
+        }
+        if (lex_is_ident_start(c)) {
+            size_t j = i + 1;
+            while (j < len && lex_is_ident((unsigned char)line[j])) j++;
+            if (lex_word_in(line + i, j - i, PY_KEYWORDS)) {
+                for (size_t k = i; k < j; k++) cls[k] = HL_KEYWORD;
+            } else {
+                size_t p = j;
+                while (p < len && line[p] == ' ') p++;
+                if (p < len && line[p] == '(') {
+                    for (size_t k = i; k < j; k++) cls[k] = HL_SPECIAL;
+                }
+            }
+            i = j;
+            continue;
+        }
+        i++;
+    }
+}
+
+static void lex_json(const char *line, size_t len, int *state, unsigned char *cls) {
+    (void)state;
+    size_t i = 0;
+    while (i < len) {
+        unsigned char c = (unsigned char)line[i];
+        if (c == '"') {
+            size_t j = i + 1;
+            while (j < len && line[j] != '"') {
+                if (line[j] == '\\' && j + 1 < len) j++;
+                j++;
+            }
+            size_t e = j < len ? j + 1 : len;
+            size_t p = e;
+            while (p < len && (line[p] == ' ' || line[p] == '\t')) p++;
+            unsigned char k = (p < len && line[p] == ':') ? HL_SPECIAL : HL_STRING;
+            for (size_t q = i; q < e; q++) cls[q] = k;
+            i = e;
+            continue;
+        }
+        if (isdigit(c) || (c == '-' && i + 1 < len && isdigit((unsigned char)line[i + 1]))) {
+            size_t j = i + 1;
+            while (j < len && (isalnum((unsigned char)line[j]) || line[j] == '.' || line[j] == '+' || line[j] == '-'))
+                j++;
+            for (size_t q = i; q < j; q++) cls[q] = HL_NUMBER;
+            i = j;
+            continue;
+        }
+        if (isalpha(c)) {
+            size_t j = i + 1;
+            while (j < len && isalpha((unsigned char)line[j])) j++;
+            if (lex_word_in(line + i, j - i, (const char *const[]){"true", "false", "null", NULL}))
+                for (size_t q = i; q < j; q++) cls[q] = HL_KEYWORD;
+            i = j;
+            continue;
+        }
+        i++;
+    }
+}
+
+static void lex_markdown(const char *line, size_t len, int *state, unsigned char *cls) {
+    size_t p = 0;
+    while (p < len && line[p] == ' ') p++;
+    if (p + 2 < len && line[p] == '`' && line[p + 1] == '`' && line[p + 2] == '`') {
+        *state = (*state == 3) ? 0 : 3;
+        for (size_t k = 0; k < len; k++) cls[k] = HL_COMMENT;
+        return;
+    }
+    if (*state == 3) {
+        for (size_t k = 0; k < len; k++) cls[k] = HL_COMMENT;
+        return;
+    }
+    if (p < len && line[p] == '#') {
+        size_t q = p;
+        while (q < len && line[q] == '#') q++;
+        if (q < len && line[q] == ' ') {
+            for (size_t k = 0; k < len; k++) cls[k] = HL_HEADING;
+            return;
+        }
+    }
+    if (p < len && (line[p] == '>' || (line[p] == '-' && p + 1 < len && line[p + 1] == ' '))) {
+        for (size_t k = p; k < len && k < p + 2; k++) cls[k] = HL_KEYWORD;
+    }
+    /* inline code, links and emphasis */
+    size_t i = 0;
+    while (i < len) {
+        if (line[i] == '`') {
+            size_t j = i + 1;
+            while (j < len && line[j] != '`') j++;
+            if (j < len) {
+                for (size_t k = i; k <= j; k++) cls[k] = HL_STRING;
+                i = j + 1;
+                continue;
+            }
+        }
+        if (line[i] == '[') {
+            size_t j = i + 1;
+            while (j < len && line[j] != ']') j++;
+            if (j + 1 < len && line[j] == ']' && line[j + 1] == '(') {
+                size_t e = j + 2;
+                while (e < len && line[e] != ')') e++;
+                if (e < len) {
+                    for (size_t k = i; k <= e; k++) cls[k] = HL_LINK;
+                    i = e + 1;
+                    continue;
+                }
+            }
+        }
+        if ((line[i] == '*' || line[i] == '_') && i + 1 < len && line[i + 1] != ' ') {
+            size_t j = i + 1;
+            while (j < len && line[j] != line[i]) j++;
+            if (j < len && j > i + 1) {
+                for (size_t k = i; k <= j; k++) cls[k] = HL_SPECIAL;
+                i = j + 1;
+                continue;
+            }
+        }
+        i++;
+    }
+}
+
+/* Classify one line. `state` carries block-comment / fence state between lines. */
+static void lex_line(const char *mode, const char *line, size_t len, int *state, unsigned char *cls) {
+    memset(cls, 0, len);
+    if (!mode) return;
+    if (strcmp(mode, "cplus") == 0) lex_cplus(line, len, state, cls);
+    else if (strcmp(mode, "python") == 0) lex_python(line, len, state, cls);
+    else if (strcmp(mode, "json") == 0) lex_json(line, len, state, cls);
+    else if (strcmp(mode, "markdown") == 0) lex_markdown(line, len, state, cls);
+}
+
+#endif

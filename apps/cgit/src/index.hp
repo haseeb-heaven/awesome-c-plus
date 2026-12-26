@@ -1,0 +1,328 @@
+/* The git index (.git/index, version 2/3). */
+#ifndef CGIT_INDEX_HP
+#define CGIT_INDEX_HP
+
+struct IndexEnt {
+    char *path;
+    uint32_t mode;
+    struct Oid oid;
+    int stage;
+    uint32_t ctime_sec;
+    uint32_t ctime_nsec;
+    uint32_t mtime_sec;
+    uint32_t mtime_nsec;
+    uint32_t dev;
+    uint32_t ino;
+    uint32_t uid;
+    uint32_t gid;
+    uint32_t size;
+};
+
+struct Index {
+    struct IndexEnt *ents;
+    size_t count;
+    size_t cap;
+};
+
+static void index_init(struct Index *ix) {
+    ix->ents = (struct IndexEnt *)0;
+    ix->count = 0u;
+    ix->cap = 0u;
+}
+
+static void index_free(struct Index *ix) {
+    size_t i;
+    for (i = 0; i < ix->count; i++)
+        cg_free(ix->ents[i].path);
+    cg_free(ix->ents);
+    index_init(ix);
+}
+
+static int index_cmp_ent(const void *a, const void *b) {
+    const struct IndexEnt *x = (const struct IndexEnt *)a;
+    const struct IndexEnt *y = (const struct IndexEnt *)b;
+    int c = strcmp(x->path, y->path);
+    if (c != 0)
+        return c;
+    return x->stage - y->stage;
+}
+
+static void index_sort(struct Index *ix) {
+    if (ix->count > 1u)
+        qsort(ix->ents, ix->count, sizeof(struct IndexEnt), index_cmp_ent);
+}
+
+static int index_push_ent(struct Index *ix, const struct IndexEnt *e) {
+    if (ix->count == ix->cap) {
+        size_t next = ix->cap == 0u ? 64u : ix->cap * 2u;
+        ix->ents = (struct IndexEnt *)cg_realloc(ix->ents, next * sizeof(struct IndexEnt));
+        ix->cap = next;
+    }
+    ix->ents[ix->count] = *e;
+    ix->ents[ix->count].path = cg_strdup(e->path);
+    ix->count += 1u;
+    return 0;
+}
+
+/* Binary search for (path, stage); returns index or -1. */
+static int index_find_stage(struct Index *ix, const char *path, int stage) {
+    size_t lo = 0u;
+    size_t hi = ix->count;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2u;
+        int c = strcmp(ix->ents[mid].path, path);
+        if (c == 0) {
+            int s = ix->ents[mid].stage;
+            if (s == stage)
+                return (int)mid;
+            if (s < stage)
+                lo = mid + 1u;
+            else
+                hi = mid;
+        } else if (c < 0) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+    return -1;
+}
+
+static int index_find(struct Index *ix, const char *path) { return index_find_stage(ix, path, 0); }
+
+/* Returns 1 when the path has any unmerged stage (1..3) entries. */
+static int index_is_conflicted(struct Index *ix, const char *path) {
+    return index_find_stage(ix, path, 1) >= 0 || index_find_stage(ix, path, 2) >= 0 ||
+           index_find_stage(ix, path, 3) >= 0;
+}
+
+/* Removes every entry for `path` (all stages). */
+static void index_remove_path(struct Index *ix, const char *path) {
+    size_t i = 0u;
+    while (i < ix->count) {
+        if (cg_streq(ix->ents[i].path, path)) {
+            cg_free(ix->ents[i].path);
+            memmove(&ix->ents[i], &ix->ents[i + 1u], (ix->count - i - 1u) * sizeof(struct IndexEnt));
+            ix->count -= 1u;
+        } else {
+            i++;
+        }
+    }
+}
+
+/* Inserts or replaces a stage-0 entry for its path. */
+static void index_put(struct Index *ix, const struct IndexEnt *e) {
+    struct IndexEnt copy = *e;
+    size_t i = 0u;
+    copy.stage = 0;
+    index_remove_path(ix, e->path);
+    /* insertion-sorted insert keeps the index ordered */
+    if (ix->count == ix->cap) {
+        size_t next = ix->cap == 0u ? 64u : ix->cap * 2u;
+        ix->ents = (struct IndexEnt *)cg_realloc(ix->ents, next * sizeof(struct IndexEnt));
+        ix->cap = next;
+    }
+    while (i < ix->count && strcmp(ix->ents[i].path, copy.path) < 0)
+        i++;
+    memmove(&ix->ents[i + 1u], &ix->ents[i], (ix->count - i) * sizeof(struct IndexEnt));
+    ix->ents[i] = copy;
+    ix->ents[i].path = cg_strdup(copy.path);
+    ix->count += 1u;
+}
+
+static int index_read(const struct Repo *r, struct Index *ix) {
+    char *path = repo_gitpath(r, "index");
+    struct Buf fb;
+    size_t pos;
+    uint32_t version;
+    uint32_t count;
+    uint32_t i;
+    index_init(ix);
+    buf_init(&fb);
+    if (cg_read_file(path, &fb) != 0) {
+        buf_free(&fb);
+        cg_free(path);
+        return 0; /* no index yet */
+    }
+    cg_free(path);
+    if (fb.len < 12u || memcmp(fb.data, "DIRC", 4u) != 0) {
+        buf_free(&fb);
+        fprintf(stderr, "error: bad index file signature\n");
+        return -1;
+    }
+    {
+        struct Sha1 c;
+        unsigned char digest[20];
+        sha1_init(&c);
+        sha1_update(&c, fb.data, fb.len - 20u);
+        sha1_final(&c, digest);
+        if (memcmp(digest, fb.data + fb.len - 20u, 20u) != 0) {
+            buf_free(&fb);
+            fprintf(stderr, "error: index checksum mismatch\n");
+            return -1;
+        }
+    }
+    version = cg_be32(fb.data + 4u);
+    if (version != 2u && version != 3u) {
+        buf_free(&fb);
+        fprintf(stderr, "error: unsupported index version %u\n", (unsigned)version);
+        return -1;
+    }
+    count = cg_be32(fb.data + 8u);
+    pos = 12u;
+    for (i = 0; i < count; i++) {
+        struct IndexEnt e;
+        uint16_t flags;
+        size_t entry_start = pos;
+        size_t plen;
+        size_t entry_len;
+        memset(&e, 0, sizeof(struct IndexEnt));
+        if (pos + 62u > fb.len - 20u) {
+            index_free(ix);
+            buf_free(&fb);
+            return -1;
+        }
+        e.ctime_sec = cg_be32(fb.data + pos);
+        e.ctime_nsec = cg_be32(fb.data + pos + 4u);
+        e.mtime_sec = cg_be32(fb.data + pos + 8u);
+        e.mtime_nsec = cg_be32(fb.data + pos + 12u);
+        e.dev = cg_be32(fb.data + pos + 16u);
+        e.ino = cg_be32(fb.data + pos + 20u);
+        e.mode = cg_be32(fb.data + pos + 24u);
+        e.uid = cg_be32(fb.data + pos + 28u);
+        e.gid = cg_be32(fb.data + pos + 32u);
+        e.size = cg_be32(fb.data + pos + 36u);
+        memcpy(e.oid.b, fb.data + pos + 40u, 20u);
+        flags = (uint16_t)((fb.data[pos + 60] << 8) | fb.data[pos + 61]);
+        e.stage = (int)((flags >> 12) & 3);
+        pos += 62u;
+        if (version == 3u && (flags & 0x4000) != 0) {
+            pos += 2u;
+        }
+        plen = flags & 0x0fffu;
+        if (plen == 0x0fffu) {
+            plen = strlen((const char *)(fb.data + pos));
+        }
+        if (pos + plen > fb.len - 20u) {
+            index_free(ix);
+            buf_free(&fb);
+            return -1;
+        }
+        e.path = cg_strndup((const char *)(fb.data + pos), plen);
+        entry_len = 62u + (version == 3u && (flags & 0x4000) != 0 ? 2u : 0u) + strlen(e.path) + 1u;
+        entry_len = (entry_len + 7u) & ~(size_t)7u;
+        pos = entry_start + entry_len;
+        index_push_ent(ix, &e);
+        cg_free(e.path);
+    }
+    buf_free(&fb);
+    index_sort(ix);
+    return 0;
+}
+
+static int index_write(const struct Repo *r, struct Index *ix) {
+    char *path = repo_gitpath(r, "index");
+    struct Buf out;
+    size_t i;
+    struct Sha1 c;
+    unsigned char digest[20];
+    int rc;
+    index_sort(ix);
+    buf_init(&out);
+    buf_add(&out, "DIRC", 4u);
+    buf_add_be32(&out, 2u);
+    buf_add_be32(&out, (uint32_t)ix->count);
+    for (i = 0; i < ix->count; i++) {
+        const struct IndexEnt *e = &ix->ents[i];
+        size_t plen = strlen(e->path);
+        size_t entry_len;
+        size_t pad;
+        uint16_t flags;
+        size_t k;
+        buf_add_be32(&out, e->ctime_sec);
+        buf_add_be32(&out, e->ctime_nsec);
+        buf_add_be32(&out, e->mtime_sec);
+        buf_add_be32(&out, e->mtime_nsec);
+        buf_add_be32(&out, e->dev);
+        buf_add_be32(&out, e->ino);
+        buf_add_be32(&out, e->mode);
+        buf_add_be32(&out, e->uid);
+        buf_add_be32(&out, e->gid);
+        buf_add_be32(&out, e->size);
+        buf_add(&out, e->oid.b, 20u);
+        flags = (uint16_t)((plen < 0x0fffu ? plen : 0x0fffu) | ((uint16_t)(e->stage & 3) << 12));
+        buf_addc(&out, (int)((flags >> 8) & 0xff));
+        buf_addc(&out, (int)(flags & 0xff));
+        buf_add(&out, e->path, plen + 1u);
+        entry_len = 62u + plen + 1u;
+        pad = (8u - (entry_len % 8u)) % 8u;
+        for (k = 0; k < pad; k++)
+            buf_addc(&out, 0);
+    }
+    sha1_init(&c);
+    sha1_update(&c, out.data, out.len);
+    sha1_final(&c, digest);
+    buf_add(&out, digest, 20u);
+    rc = cg_write_file(path, out.data, out.len);
+    buf_free(&out);
+    cg_free(path);
+    return rc;
+}
+
+/* Fills stat info and oid for a worktree file; returns 0 on success. */
+static int index_stat_file(const struct Repo *r, const char *relpath, struct IndexEnt *e) {
+    char *full = repo_workpath(r, relpath);
+    struct stat st;
+    struct Buf data;
+    int rc = -1;
+    memset(e, 0, sizeof(struct IndexEnt));
+    if (lstat(full, &st) == 0) {
+#ifdef __APPLE__
+        e->ctime_sec = (uint32_t)st.st_ctimespec.tv_sec;
+        e->ctime_nsec = (uint32_t)st.st_ctimespec.tv_nsec;
+        e->mtime_sec = (uint32_t)st.st_mtimespec.tv_sec;
+        e->mtime_nsec = (uint32_t)st.st_mtimespec.tv_nsec;
+#else
+        e->ctime_sec = (uint32_t)st.st_ctim.tv_sec;
+        e->ctime_nsec = (uint32_t)st.st_ctim.tv_nsec;
+        e->mtime_sec = (uint32_t)st.st_mtim.tv_sec;
+        e->mtime_nsec = (uint32_t)st.st_mtim.tv_nsec;
+#endif
+        e->dev = (uint32_t)st.st_dev;
+        e->ino = (uint32_t)st.st_ino;
+        e->uid = (uint32_t)st.st_uid;
+        e->gid = (uint32_t)st.st_gid;
+        e->size = (uint32_t)st.st_size;
+        if (S_ISLNK(st.st_mode)) {
+            char linkbuf[4096];
+            ssize_t n = readlink(full, linkbuf, sizeof(linkbuf));
+            e->mode = CGIT_MODE_LINK;
+            if (n >= 0) {
+                if (obj_hash(CGIT_OBJ_BLOB, (const unsigned char *)linkbuf, (size_t)n, &e->oid) == 0)
+                    rc = 0;
+            }
+        } else {
+            e->mode = ((st.st_mode & 0111) != 0) ? CGIT_MODE_EXEC : CGIT_MODE_FILE;
+            buf_init(&data);
+            if (cg_read_file(full, &data) == 0) {
+                if (obj_hash(CGIT_OBJ_BLOB, data.data, data.len, &e->oid) == 0)
+                    rc = 0;
+            }
+            buf_free(&data);
+        }
+    }
+    cg_free(full);
+    return rc;
+}
+
+/* 1 when the worktree file content differs from the index entry. */
+static int index_worktree_differs(const struct Repo *r, const struct IndexEnt *e) {
+    struct IndexEnt cur;
+    if (index_stat_file(r, e->path, &cur) != 0)
+        return 1; /* deleted */
+    if (cur.mode != e->mode)
+        return 1;
+    return oid_eq(&cur.oid, &e->oid) ? 0 : 1;
+}
+
+#endif

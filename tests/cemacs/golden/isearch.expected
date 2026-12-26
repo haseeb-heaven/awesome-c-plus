@@ -1,0 +1,6 @@
+----- buffer input.txt (46 bytes) -----
+alpha beta gamma
+delta epsilon
+zeta eta theta
+----- end -----
+SCRIPT OK: isearch.script (11 lines, 4 assertions, 41 keys)

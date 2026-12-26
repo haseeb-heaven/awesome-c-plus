@@ -1,0 +1,6 @@
+# Golden session: incremental search then query replace all.
+type alpha beta gamma alpha
+keys C-a C-s g a m m a RET
+assert-point: 11
+keys M-% a l p h a RET X RET !
+dump-buffer

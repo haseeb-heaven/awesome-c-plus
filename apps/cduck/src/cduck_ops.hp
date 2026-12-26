@@ -1,0 +1,1619 @@
+/* cduck_ops.hp — vectorized execution operators (pull-based batch pipeline). */
+#ifndef CDUCK_OPS_HP
+#define CDUCK_OPS_HP
+
+/* ------------------------------------------------------------------ */
+/* operator declarations                                               */
+/* ------------------------------------------------------------------ */
+
+typedef enum {
+    OP_DUMMY = 0,
+    OP_SCAN,
+    OP_FILTER,
+    OP_PROJECT,
+    OP_JOIN,
+    OP_AGG,
+    OP_WINDOW,
+    OP_DISTINCT,
+    OP_SORT,
+    OP_LIMIT
+} OpKind;
+
+typedef struct AggSpec {
+    int func;
+    int distinct;
+    int star;
+    Expr *arg;
+} AggSpec;
+
+typedef struct Acc {
+    int64_t count;
+    int has;
+    int isd;
+    int64_t si;
+    double sd;
+    Value ext;
+} Acc;
+
+typedef struct DSet {
+    uint64_t *hashes;
+    int *gids;
+    Value *vals;
+    uint8_t *used;
+    int cap;
+    int n;
+} DSet;
+
+typedef struct WinSpec {
+    Expr *we;
+    Expr *arge;
+    Expr *arg2e;
+    Expr *arg3e;
+} WinSpec;
+
+typedef struct SortKey {
+    int col;
+    int desc;
+    int nulls_first;
+} SortKey;
+
+typedef struct Op Op;
+struct Op {
+    OpKind kind;
+    PlanNode *pn;
+    Op *child;
+    Op *right;
+    int done;
+    int failed;
+
+    /* scan / dummy */
+    Table *table;
+    int scan_pos;
+
+    /* filter */
+    Expr *pred;
+
+    /* project */
+    Expr **exprs;
+    int nexprs;
+    char **out_names;
+
+    /* join */
+    int jtype;
+    Expr **lkeys;
+    int nlkeys;
+    Expr **rkeys;
+    int nrkeys;
+    Expr *jcond;
+    Schema lschema;
+    Schema rschema;
+    char **jnames;
+    int jncols;
+    int jobuilt;
+    Table *rtab;
+    uint64_t *rhash;
+    Value *rkeyvals;
+    int *slots;
+    int hcap;
+    int *nextr;
+    uint8_t *rmatched;
+    int *pairs_l;
+    int *pairs_r;
+    int npairs;
+    int pair_pos;
+    int pairs_cap;
+    int left_done;
+    int right_unmatched_done;
+    Batch *lcur;
+
+    /* aggregation */
+    Expr **gexprs;
+    int ngexprs;
+    AggSpec *aggs;
+    int naggs;
+    int agg_built;
+    int *gslots;
+    int gcap;
+    Value *gkeys;
+    int ngroups;
+    int gcapgroups;
+    Acc *accs;
+    DSet *dsets;
+    char **aggnames;
+
+    /* window */
+    WinSpec *wins;
+    int nwins;
+
+    int dist_nvis;
+    int dist_ntotal;
+
+    /* materialized output shared by agg/window/distinct/sort */
+    Table *mat;
+    int mat_built;
+    int mat_pos;
+    int *sort_order;
+    SortKey *skeys;
+    int nskeys;
+
+    /* limit */
+    int64_t lim_count;
+    int64_t lim_offset;
+    int64_t lim_seen;
+    int64_t lim_emitted;
+};
+
+static Op *op_new(OpKind kind) {
+    Op *op = (Op *)qm_alloc(sizeof(Op));
+    op->kind = kind;
+    return op;
+}
+
+static Batch *op_next(Op *op);
+
+/* ------------------------------------------------------------------ */
+/* batch/table helpers                                                 */
+/* ------------------------------------------------------------------ */
+
+static void col_assign_clone(Col *dst, Col *src, int n) {
+    memset(dst, 0, sizeof(Col));
+    col_init(dst, src->type, 1);
+    col_reserve(dst, n > 0 ? n : 1);
+    dst->len = n;
+    if (n > 0) {
+        if (src->valid != nullptr) memcpy(dst->valid, src->valid, (size_t)n);
+        else memset(dst->valid, 0, (size_t)n);
+        if ((src->type == TY_INT || src->type == TY_BOOL) && src->i != nullptr)
+            memcpy(dst->i, src->i, sizeof(int64_t) * (size_t)n);
+        if (src->type == TY_DOUBLE && src->d != nullptr) memcpy(dst->d, src->d, sizeof(double) * (size_t)n);
+        if (src->type == TY_STR && src->s != nullptr) {
+            for (int i = 0; i < n; i++) {
+                dst->s[i] = src->valid != nullptr && src->valid[i] ? qm_intern(src->s[i], src->sl[i]) : "";
+                dst->sl[i] = src->sl[i];
+            }
+        }
+    }
+}
+
+static Batch *batch_clone_persistent(Batch *in) {
+    int n = in->nrows;
+    Batch *out = batch_new(in->ncols, n, 1);
+    out->names = in->names;
+    for (int c = 0; c < in->ncols; c++) {
+        Col *src = in->cols[c];
+        Col *dst = out->cols[c];
+        int row0 = in->row0;
+        if (n > 0) {
+            /* copy slice [row0, row0+n) */
+            memset(dst, 0, sizeof(Col));
+            col_init(dst, src->type, 1);
+            col_reserve(dst, n);
+            dst->len = n;
+            if (src->valid != nullptr) memcpy(dst->valid, src->valid + row0, (size_t)n);
+            if ((src->type == TY_INT || src->type == TY_BOOL) && src->i != nullptr)
+                memcpy(dst->i, src->i + row0, sizeof(int64_t) * (size_t)n);
+            if (src->type == TY_DOUBLE && src->d != nullptr) memcpy(dst->d, src->d + row0, sizeof(double) * (size_t)n);
+            if (src->type == TY_STR && src->s != nullptr) {
+                for (int i = 0; i < n; i++) {
+                    dst->s[i] = src->valid != nullptr && src->valid[row0 + i] ? qm_intern(src->s[row0 + i], src->sl[row0 + i]) : "";
+                    dst->sl[i] = src->sl[row0 + i];
+                }
+            }
+        } else {
+            memset(dst, 0, sizeof(Col));
+            col_init(dst, src->type, 1);
+            col_reserve(dst, 1);
+            dst->len = 0;
+        }
+    }
+    return out;
+}
+
+static Batch *batch_select_rows(Batch *in, int *rows, int cnt, char **names) {
+    Batch *out = batch_new(in->ncols, cnt, 1);
+    out->names = names;
+    for (int c = 0; c < in->ncols; c++) {
+        Col *dst = out->cols[c];
+        Col *src = in->cols[c];
+        memset(dst, 0, sizeof(Col));
+        col_init(dst, src->type, 1);
+        col_reserve(dst, cnt > 0 ? cnt : 1);
+        dst->len = cnt;
+        for (int i = 0; i < cnt; i++) {
+            int r = in->row0 + rows[i];
+            if (src->valid == nullptr || !src->valid[r]) {
+                dst->valid[i] = 0;
+                continue;
+            }
+            dst->valid[i] = 1;
+            if (src->type == TY_INT || src->type == TY_BOOL) dst->i[i] = src->i[r];
+            else if (src->type == TY_DOUBLE) dst->d[i] = src->d[r];
+            else if (src->type == TY_STR) {
+                dst->s[i] = qm_intern(src->s[r], src->sl[r]);
+                dst->sl[i] = src->sl[r];
+            }
+        }
+    }
+    return out;
+}
+
+static Table *table_new(int ncols, char **names) {
+    Table *t = (Table *)qm_alloc(sizeof(Table));
+    t->ncols = ncols;
+    t->names = names;
+    t->cols = (Col *)qm_alloc(sizeof(Col) * (size_t)(ncols ? ncols : 1));
+    for (int i = 0; i < ncols; i++) col_init(&t->cols[i], TY_NULL, 1);
+    return t;
+}
+
+static int table_append_batch(Table *t, Batch *b) {
+    int base = t->nrows;
+    for (int r = 0; r < b->nrows; r++) {
+        for (int c = 0; c < t->ncols; c++) {
+            Value v = b_get(b, c, r);
+            if (v.t == TY_NULL) col_set_null(&t->cols[c], base + r);
+            else if (!col_put(&t->cols[c], base + r, v)) return 0;
+        }
+    }
+    t->nrows += b->nrows;
+    return 1;
+}
+
+static Table *materialize(Op *op, char **names, int ncols) {
+    Op *probe = op;
+    while (probe != nullptr && probe->kind == OP_FILTER) probe = probe->child;
+    (void)probe;
+    Table *t = table_new(ncols, names);
+    for (;;) {
+        tmp_reset();
+        Batch *b = op_next(op);
+        if (b == nullptr) break;
+        if (!table_append_batch(t, b)) return nullptr;
+    }
+    tmp_reset();
+    if (g_err[0] != 0) return nullptr;
+    return t;
+}
+
+static Batch *table_chunk_batch(Table *t, int pos, int limit) {
+    int n = t->nrows - pos;
+    if (n > limit) n = limit;
+    if (n <= 0) return nullptr;
+    Batch *view = table_slice(t, pos, n);
+    return batch_clone_persistent(view);
+}
+
+/* ------------------------------------------------------------------ */
+/* scan / dummy / filter / project / limit                             */
+/* ------------------------------------------------------------------ */
+
+static Batch *op_next_scan(Op *op) {
+    if (op->scan_pos >= op->table->nrows) return nullptr;
+    int n = op->table->nrows - op->scan_pos;
+    if (n > CDUCK_BATCH) n = CDUCK_BATCH;
+    Batch *b = table_slice(op->table, op->scan_pos, n);
+    op->scan_pos += n;
+    return b;
+}
+
+static int predicate_true(Col *p, int row) {
+    Value v = col_get(p, row);
+    if (v.t == TY_NULL) return 0;
+    if (v.t == TY_BOOL || v.t == TY_INT) return v.i != 0;
+    if (v.t == TY_DOUBLE) return v.d != 0.0;
+    return 0;
+}
+
+static Batch *op_next_filter(Op *op) {
+    for (;;) {
+        Batch *b = op_next(op->child);
+        if (b == nullptr) return nullptr;
+        Col *p = eval_expr(op->pred, b);
+        if (p == nullptr) return nullptr;
+        int *rows = (int *)tmp_alloc(sizeof(int) * (size_t)(b->nrows ? b->nrows : 1));
+        int cnt = 0;
+        for (int i = 0; i < b->nrows; i++) {
+            if (predicate_true(p, i)) rows[cnt++] = i;
+        }
+        if (p->type == TY_STR) {
+            set_err("WHERE/HAVING condition cannot be a string");
+            return nullptr;
+        }
+        if (cnt > 0) return batch_select_rows(b, rows, cnt, b->names);
+    }
+}
+
+static Batch *op_next_project(Op *op) {
+    Batch *b = op_next(op->child);
+    if (b == nullptr) return nullptr;
+    Batch *out = batch_new(op->nexprs, b->nrows, 1);
+    out->names = op->out_names;
+    for (int j = 0; j < op->nexprs; j++) {
+        Col *c = eval_expr(op->exprs[j], b);
+        if (c == nullptr) return nullptr;
+        if (c->type == TY_STR) {
+            /* strings are fine; this branch intentionally left for clarity */
+        }
+        col_assign_clone(out->cols[j], c, b->nrows);
+    }
+    return out;
+}
+
+static Batch *op_next_limit(Op *op) {
+    while (op->lim_emitted < op->lim_count) {
+        Batch *b = op_next(op->child);
+        if (b == nullptr) return nullptr;
+        int start = 0;
+        if (op->lim_seen < op->lim_offset) {
+            int64_t need = op->lim_offset - op->lim_seen;
+            if (need >= b->nrows) {
+                op->lim_seen += b->nrows;
+                continue;
+            }
+            start = (int)need;
+            op->lim_seen = op->lim_offset;
+        }
+        int avail = b->nrows - start;
+        int64_t rem = op->lim_count - op->lim_emitted;
+        int take = avail;
+        if ((int64_t)take > rem) take = (int)rem;
+        if (take <= 0) return nullptr;
+        int *rows = (int *)tmp_alloc(sizeof(int) * (size_t)take);
+        for (int i = 0; i < take; i++) rows[i] = start + i;
+        op->lim_emitted += take;
+        return batch_select_rows(b, rows, take, b->names);
+    }
+    return nullptr;
+}
+
+/* ------------------------------------------------------------------ */
+/* sort                                                                */
+/* ------------------------------------------------------------------ */
+
+static Table *g_sort_table = nullptr;
+static SortKey *g_sort_keys = nullptr;
+static int g_sort_nkeys = 0;
+
+static int sort_cmp_rows(const void *pa, const void *pb) {
+    int ra = *(const int *)pa;
+    int rb = *(const int *)pb;
+    for (int k = 0; k < g_sort_nkeys; k++) {
+        SortKey *sk = &g_sort_keys[k];
+        Value a = col_get(&g_sort_table->cols[sk->col], ra);
+        Value b = col_get(&g_sort_table->cols[sk->col], rb);
+        if (a.t == TY_NULL || b.t == TY_NULL) {
+            if (a.t == TY_NULL && b.t == TY_NULL) continue;
+            if (a.t == TY_NULL) return sk->nulls_first ? -1 : 1;
+            return sk->nulls_first ? 1 : -1;
+        }
+        int c = 0;
+        if (!val_cmp_nonnull(a, b, &c)) {
+            g_err[0] = 0;
+            c = 0;
+        }
+        if (c != 0) return sk->desc ? -c : c;
+    }
+    return ra < rb ? -1 : (ra > rb ? 1 : 0);
+}
+
+static Batch *op_next_sort(Op *op) {
+    if (!op->mat_built) {
+        char **names = op->out_names;
+        int ncols = op->nexprs;
+        Table *in = materialize(op->child, names, ncols);
+        if (in == nullptr) return nullptr;
+        int n = in->nrows;
+        int *idx = (int *)qm_alloc(sizeof(int) * (size_t)(n ? n : 1));
+        for (int i = 0; i < n; i++) idx[i] = i;
+        g_sort_table = in;
+        g_sort_keys = op->skeys;
+        g_sort_nkeys = op->nskeys;
+        if (n > 1) qsort(idx, (size_t)n, sizeof(int), sort_cmp_rows);
+        op->mat = in;
+        op->sort_order = idx;
+        op->mat_built = 1;
+        op->mat_pos = 0;
+    }
+    if (op->mat_pos >= op->mat->nrows) return nullptr;
+    int n = op->mat->nrows - op->mat_pos;
+    if (n > CDUCK_BATCH) n = CDUCK_BATCH;
+    Batch *view = table_slice(op->mat, 0, op->mat->nrows);
+    int *rows = (int *)tmp_alloc(sizeof(int) * (size_t)n);
+    for (int i = 0; i < n; i++) rows[i] = op->sort_order[op->mat_pos + i];
+    Batch *out = batch_select_rows(view, rows, n, op->mat->names);
+    op->mat_pos += n;
+    return out;
+}
+
+/* ------------------------------------------------------------------ */
+/* distinct                                                            */
+/* ------------------------------------------------------------------ */
+
+static uint64_t table_row_hash(Table *t, int row, int nvis) {
+    uint64_t h = 0xcbf29ce484222325ULL;
+    for (int c = 0; c < nvis; c++) {
+        h ^= hash_val(col_get(&t->cols[c], row));
+        h *= 0x100000001b3ULL;
+    }
+    return h;
+}
+
+static int table_row_equal(Table *t, int r1, int r2, int nvis) {
+    for (int c = 0; c < nvis; c++) {
+        Value a = col_get(&t->cols[c], r1);
+        Value b = col_get(&t->cols[c], r2);
+        if (a.t == TY_NULL || b.t == TY_NULL) {
+            if (a.t != b.t) return 0;
+            continue;
+        }
+        if (!val_same(a, b)) return 0;
+    }
+    return 1;
+}
+
+static Batch *op_next_distinct(Op *op) {
+    if (!op->mat_built) {
+        int nvis = op->dist_nvis;
+        int total = op->dist_ntotal;
+        char **in_names = op->out_names;
+        Table *in = materialize(op->child, in_names, total);
+        if (in == nullptr) return nullptr;
+        Table *out = table_new(total, in_names);
+        char **outnames = (char **)qm_alloc(sizeof(char *) * (size_t)total);
+        for (int i = 0; i < total; i++) outnames[i] = in_names[i];
+        out->names = outnames;
+        int hcap = 64;
+        while (hcap < in->nrows * 2) hcap *= 2;
+        int *slots = (int *)qm_alloc(sizeof(int) * (size_t)hcap);
+        for (int i = 0; i < hcap; i++) slots[i] = -1;
+        int *next = (int *)qm_alloc(sizeof(int) * (size_t)(in->nrows ? in->nrows : 1));
+        int mask = hcap - 1;
+        int outrows = 0;
+        for (int r = 0; r < in->nrows; r++) {
+            uint64_t h = table_row_hash(in, r, nvis);
+            int b = (int)(h & (uint64_t)mask);
+            int found = 0;
+            for (int cur = slots[b]; cur >= 0; cur = next[cur]) {
+                if (table_row_equal(in, cur, r, nvis)) {
+                    found = 1;
+                    break;
+                }
+            }
+            if (found) continue;
+            /* append to out */
+            for (int c = 0; c < total; c++) {
+                Value v = col_get(&in->cols[c], r);
+                if (v.t == TY_NULL) col_set_null(&out->cols[c], outrows);
+                else if (!col_put(&out->cols[c], outrows, v)) return nullptr;
+            }
+            next[r] = slots[b];
+            slots[b] = r;
+            outrows++;
+        }
+        out->nrows = outrows;
+        op->mat = out;
+        op->mat_built = 1;
+        op->mat_pos = 0;
+    }
+    if (op->mat_pos >= op->mat->nrows) return nullptr;
+    Batch *out = table_chunk_batch(op->mat, op->mat_pos, CDUCK_BATCH);
+    if (out == nullptr) return nullptr;
+    op->mat_pos += out->nrows;
+    return out;
+}
+
+/* ------------------------------------------------------------------ */
+/* aggregation                                                         */
+/* ------------------------------------------------------------------ */
+
+static uint64_t hash_values(Value *v, int n) {
+    uint64_t h = 0xcbf29ce484222325ULL;
+    for (int i = 0; i < n; i++) {
+        h ^= hash_val(v[i]);
+        h *= 0x100000001b3ULL;
+    }
+    return h;
+}
+
+static int values_equal_null_safe(Value *a, Value *b, int n) {
+    for (int i = 0; i < n; i++) {
+        if (a[i].t == TY_NULL || b[i].t == TY_NULL) {
+            if (a[i].t != b[i].t) return 0;
+            continue;
+        }
+        if (!val_same(a[i], b[i])) return 0;
+    }
+    return 1;
+}
+
+static void acc_add(Acc *ac, int func, Value v) {
+    if (func == AG_COUNT) {
+        ac->count++;
+        return;
+    }
+    if (v.t == TY_NULL) return;
+    if (func == AG_SUM) {
+        ac->has = 1;
+        ac->count++;
+        if (v.t == TY_DOUBLE) {
+            if (!ac->isd) {
+                ac->isd = 1;
+                ac->sd = (double)ac->si;
+            }
+            ac->sd += v.d;
+        } else {
+            if (ac->isd) ac->sd += (double)v.i;
+            else ac->si += v.i;
+        }
+        return;
+    }
+    if (func == AG_AVG) {
+        ac->has = 1;
+        ac->count++;
+        ac->sd += v.t == TY_DOUBLE ? v.d : (double)v.i;
+        return;
+    }
+    if (func == AG_MIN || func == AG_MAX) {
+        if (!ac->has) {
+            ac->has = 1;
+            ac->ext = v;
+            return;
+        }
+        int c = 0;
+        if (val_cmp_nonnull(v, ac->ext, &c)) {
+            if ((func == AG_MIN && c < 0) || (func == AG_MAX && c > 0)) ac->ext = v;
+        } else {
+            g_err[0] = 0;
+        }
+    }
+}
+
+static Value acc_result(Acc *ac, int func) {
+    if (func == AG_COUNT) return val_int(ac->count);
+    if (!ac->has) return val_null();
+    if (func == AG_SUM) return ac->isd ? val_double(ac->sd) : val_int(ac->si);
+    if (func == AG_AVG) return ac->count > 0 ? val_double(ac->sd / (double)ac->count) : val_null();
+    return ac->ext;
+}
+
+/* distinct aggregate set keyed by (group id, value) */
+static int dset_grow(DSet *s) {
+    int ncap = s->cap ? s->cap * 2 : 64;
+    uint64_t *nh = (uint64_t *)qm_alloc(sizeof(uint64_t) * (size_t)ncap);
+    int *ng = (int *)qm_alloc(sizeof(int) * (size_t)ncap);
+    Value *nv = (Value *)qm_alloc(sizeof(Value) * (size_t)ncap);
+    uint8_t *nu = (uint8_t *)qm_alloc((size_t)ncap);
+    int mask = ncap - 1;
+    for (int i = 0; i < s->cap; i++) {
+        if (!s->used[i]) continue;
+        int b = (int)(s->hashes[i] & (uint64_t)mask);
+        while (nu[b]) b = (b + 1) & mask;
+        nu[b] = 1;
+        nh[b] = s->hashes[i];
+        ng[b] = s->gids[i];
+        nv[b] = s->vals[i];
+    }
+    s->hashes = nh;
+    s->gids = ng;
+    s->vals = nv;
+    s->used = nu;
+    s->cap = ncap;
+    return 1;
+}
+
+/* Returns 1 if the value is new (added), 0 if already seen. */
+static int dset_add(DSet *s, int gid, Value v) {
+    if (s->cap == 0 || (s->n + 1) * 10 >= s->cap * 7) dset_grow(s);
+    uint64_t h = mix64(hash_val(v) ^ mix64((uint64_t)gid + 0x1234ULL));
+    int mask = s->cap - 1;
+    int b = (int)(h & (uint64_t)mask);
+    for (;;) {
+        if (!s->used[b]) {
+            s->used[b] = 1;
+            s->hashes[b] = h;
+            s->gids[b] = gid;
+            s->vals[b] = v;
+            s->n++;
+            return 1;
+        }
+        if (s->hashes[b] == h && s->gids[b] == gid && val_same(s->vals[b], v)) return 0;
+        b = (b + 1) & mask;
+    }
+}
+
+static int agg_rehash(Op *op, int ncap) {
+    int *ns = (int *)qm_alloc(sizeof(int) * (size_t)ncap);
+    for (int i = 0; i < ncap; i++) ns[i] = -1;
+    int mask = ncap - 1;
+    for (int g = 0; g < op->ngroups; g++) {
+        uint64_t h = hash_values(&op->gkeys[g * op->ngexprs], op->ngexprs);
+        int b = (int)(h & (uint64_t)mask);
+        while (ns[b] >= 0) b = (b + 1) & mask;
+        ns[b] = g;
+    }
+    op->gslots = ns;
+    op->gcap = ncap;
+    return 1;
+}
+
+static int agg_grow_groups(Op *op, int ncap) {
+    int oldn = op->ngroups;
+    if (op->ngexprs > 0) {
+        Value *nk = (Value *)qm_alloc(sizeof(Value) * (size_t)(ncap * op->ngexprs));
+        if (op->gkeys != nullptr && oldn > 0) memcpy(nk, op->gkeys, sizeof(Value) * (size_t)(oldn * op->ngexprs));
+        op->gkeys = nk;
+    }
+    if (op->naggs > 0) {
+        Acc *na = (Acc *)qm_alloc(sizeof(Acc) * (size_t)(ncap * op->naggs));
+        if (op->accs != nullptr && oldn > 0) memcpy(na, op->accs, sizeof(Acc) * (size_t)(oldn * op->naggs));
+        op->accs = na;
+    }
+    op->gcapgroups = ncap;
+    return 1;
+}
+
+static int agg_find_or_add(Op *op, Value *keys) {
+    if (op->ngexprs == 0) return 0;
+    if (op->gcap == 0) {
+        op->gcapgroups = 16;
+        agg_grow_groups(op, op->gcapgroups);
+        agg_rehash(op, 64);
+    }
+    if ((op->ngroups + 1) * 10 >= op->gcap * 7) {
+        agg_rehash(op, op->gcap * 2);
+    }
+    uint64_t h = hash_values(keys, op->ngexprs);
+    int mask = op->gcap - 1;
+    int b = (int)(h & (uint64_t)mask);
+    while (op->gslots[b] >= 0) {
+        int g = op->gslots[b];
+        if (values_equal_null_safe(&op->gkeys[g * op->ngexprs], keys, op->ngexprs)) return g;
+        b = (b + 1) & mask;
+    }
+    if (op->ngroups >= op->gcapgroups) agg_grow_groups(op, op->gcapgroups * 2);
+    int gid = op->ngroups++;
+    for (int k = 0; k < op->ngexprs; k++) op->gkeys[gid * op->ngexprs + k] = keys[k];
+    op->gslots[b] = gid;
+    return gid;
+}
+
+static int agg_process_batch(Op *op, Batch *b) {
+    int n = b->nrows;
+    Col **gk = (Col **)tmp_alloc(sizeof(Col *) * (size_t)(op->ngexprs ? op->ngexprs : 1));
+    for (int k = 0; k < op->ngexprs; k++) {
+        gk[k] = eval_expr(op->gexprs[k], b);
+        if (gk[k] == nullptr) return 0;
+    }
+    Col **ak = (Col **)tmp_alloc(sizeof(Col *) * (size_t)(op->naggs ? op->naggs : 1));
+    for (int j = 0; j < op->naggs; j++) {
+        ak[j] = nullptr;
+        if (!op->aggs[j].star) {
+            ak[j] = eval_expr(op->aggs[j].arg, b);
+            if (ak[j] == nullptr) return 0;
+        }
+    }
+    Value *keys = (Value *)tmp_alloc(sizeof(Value) * (size_t)(op->ngexprs ? op->ngexprs : 1));
+    for (int r = 0; r < n; r++) {
+        for (int k = 0; k < op->ngexprs; k++) keys[k] = col_get(gk[k], r);
+        int gid = agg_find_or_add(op, keys);
+        for (int j = 0; j < op->naggs; j++) {
+            Acc *ac = &op->accs[gid * op->naggs + j];
+            AggSpec *spec = &op->aggs[j];
+            if (spec->star) {
+                ac->count++;
+                continue;
+            }
+            Value v = col_get(ak[j], r);
+            if (v.t == TY_NULL) continue;
+            if (spec->distinct) {
+                if (!dset_add(&op->dsets[j], gid, v)) continue;
+            }
+            acc_add(ac, spec->func, v);
+        }
+    }
+    return 1;
+}
+
+static Batch *op_next_agg(Op *op) {
+    if (!op->agg_built) {
+        op->agg_built = 1;
+        if (op->ngexprs == 0) {
+            /* always one group when there is no GROUP BY */
+            op->gcapgroups = 1;
+            agg_grow_groups(op, 1);
+            op->gcap = 64;
+            agg_rehash(op, 64);
+            op->ngroups = 1;
+            op->gslots[0] = 0;
+        }
+        for (;;) {
+            tmp_reset();
+            Batch *b = op_next(op->child);
+            if (b == nullptr) break;
+            if (!agg_process_batch(op, b)) return nullptr;
+        }
+        tmp_reset();
+        int ncols = op->ngexprs + op->naggs;
+        Table *out = table_new(ncols, op->aggnames);
+        for (int g = 0; g < op->ngroups; g++) {
+            for (int k = 0; k < op->ngexprs; k++) {
+                Value v = op->gkeys[g * op->ngexprs + k];
+                if (v.t == TY_NULL) col_set_null(&out->cols[k], g);
+                else if (!col_put(&out->cols[k], g, v)) return nullptr;
+            }
+            for (int j = 0; j < op->naggs; j++) {
+                Value v = acc_result(&op->accs[g * op->naggs + j], op->aggs[j].func);
+                if (v.t == TY_NULL) col_set_null(&out->cols[op->ngexprs + j], g);
+                else if (!col_put(&out->cols[op->ngexprs + j], g, v)) return nullptr;
+            }
+        }
+        out->nrows = op->ngroups;
+        op->mat = out;
+        op->mat_built = 1;
+        op->mat_pos = 0;
+    }
+    if (op->mat_pos >= op->mat->nrows) return nullptr;
+    Batch *out = table_chunk_batch(op->mat, op->mat_pos, CDUCK_BATCH);
+    if (out == nullptr) return nullptr;
+    op->mat_pos += out->nrows;
+    return out;
+}
+
+/* ------------------------------------------------------------------ */
+/* window functions                                                    */
+/* ------------------------------------------------------------------ */
+
+typedef struct WAcc {
+    int64_t count;
+    int has;
+    int isd;
+    int64_t si;
+    double sd;
+    Value ext;
+} WAcc;
+
+static void wacc_add(WAcc *a, int func, Value v) {
+    if (func == AG_COUNT) {
+        a->count++;
+        return;
+    }
+    if (v.t == TY_NULL) return;
+    if (func == AG_SUM) {
+        a->has = 1;
+        a->count++;
+        if (v.t == TY_DOUBLE) {
+            if (!a->isd) {
+                a->isd = 1;
+                a->sd = (double)a->si;
+            }
+            a->sd += v.d;
+        } else {
+            if (a->isd) a->sd += (double)v.i;
+            else a->si += v.i;
+        }
+        return;
+    }
+    if (func == AG_AVG) {
+        a->has = 1;
+        a->count++;
+        a->sd += v.t == TY_DOUBLE ? v.d : (double)v.i;
+        return;
+    }
+    if (func == AG_MIN || func == AG_MAX) {
+        if (!a->has) {
+            a->has = 1;
+            a->ext = v;
+            return;
+        }
+        int c = 0;
+        if (val_cmp_nonnull(v, a->ext, &c)) {
+            if ((func == AG_MIN && c < 0) || (func == AG_MAX && c > 0)) a->ext = v;
+        } else {
+            g_err[0] = 0;
+        }
+    }
+}
+
+static Value wacc_result(WAcc *a, int func) {
+    if (func == AG_COUNT) return val_int(a->count);
+    if (!a->has) return val_null();
+    if (func == AG_SUM) return a->isd ? val_double(a->sd) : val_int(a->si);
+    if (func == AG_AVG) return a->count > 0 ? val_double(a->sd / (double)a->count) : val_null();
+    return a->ext;
+}
+
+static Table *g_win_table = nullptr;
+static Col **g_win_pk = nullptr;
+static int g_win_npk = 0;
+static Col **g_win_ok = nullptr;
+static int g_win_nok = 0;
+static OrderItem *g_win_order = nullptr;
+
+static int win_cmp_values(Value a, Value b) {
+    if (a.t == TY_NULL || b.t == TY_NULL) {
+        if (a.t == TY_NULL && b.t == TY_NULL) return 0;
+        return a.t == TY_NULL ? 1 : -1; /* nulls last in window ORDER BY by default */
+    }
+    int c = 0;
+    if (!val_cmp_nonnull(a, b, &c)) {
+        g_err[0] = 0;
+        return 0;
+    }
+    return c;
+}
+
+static int win_cmp_rows(const void *pa, const void *pb) {
+    int ra = *(const int *)pa;
+    int rb = *(const int *)pb;
+    for (int k = 0; k < g_win_npk; k++) {
+        Value a = col_get(g_win_pk[k], ra);
+        Value b = col_get(g_win_pk[k], rb);
+        if (a.t == TY_NULL || b.t == TY_NULL) {
+            if (a.t == TY_NULL && b.t == TY_NULL) continue;
+            return a.t == TY_NULL ? 1 : -1;
+        }
+        int c = 0;
+        if (!val_cmp_nonnull(a, b, &c)) {
+            g_err[0] = 0;
+            c = 0;
+        }
+        if (c != 0) return c;
+    }
+    for (int k = 0; k < g_win_nok; k++) {
+        Value a = col_get(g_win_ok[k], ra);
+        Value b = col_get(g_win_ok[k], rb);
+        if (g_win_order[k].nulls_set) {
+            if (a.t == TY_NULL || b.t == TY_NULL) {
+                if (a.t == TY_NULL && b.t == TY_NULL) continue;
+                if (a.t == TY_NULL) return g_win_order[k].nulls_first ? -1 : 1;
+                return g_win_order[k].nulls_first ? 1 : -1;
+            }
+        } else {
+            if (a.t == TY_NULL || b.t == TY_NULL) {
+                if (a.t == TY_NULL && b.t == TY_NULL) continue;
+                if (g_win_order[k].desc) return a.t == TY_NULL ? -1 : 1;
+                return a.t == TY_NULL ? 1 : -1;
+            }
+        }
+        int c = 0;
+        if (!val_cmp_nonnull(a, b, &c)) {
+            g_err[0] = 0;
+            c = 0;
+        }
+        if (c != 0) return g_win_order[k].desc ? -c : c;
+    }
+    return ra < rb ? -1 : (ra > rb ? 1 : 0);
+}
+
+/* Evaluate an expression over every row of a table into a persistent column. */
+static Col *eval_over_table(Expr *e, Table *t) {
+    Col *out = (Col *)qm_alloc(sizeof(Col));
+    col_init(out, TY_NULL, 1);
+    col_reserve(out, t->nrows > 0 ? t->nrows : 1);
+    out->len = t->nrows;
+    for (int pos = 0; pos < t->nrows; pos += CDUCK_BATCH) {
+        int n = t->nrows - pos;
+        if (n > CDUCK_BATCH) n = CDUCK_BATCH;
+        Batch *view = table_slice(t, pos, n);
+        Col *c = eval_expr(e, view);
+        if (c == nullptr) return nullptr;
+        for (int r = 0; r < n; r++) {
+            Value v = col_get(c, r);
+            if (v.t == TY_NULL) out->valid[pos + r] = 0;
+            else if (!col_put(out, pos + r, v)) return nullptr;
+        }
+        tmp_reset();
+    }
+    return out;
+}
+
+static int order_keys_equal(Col **ok, int nok, int ra, int rb) {
+    for (int k = 0; k < nok; k++) {
+        Value a = col_get(ok[k], ra);
+        Value b = col_get(ok[k], rb);
+        if (a.t == TY_NULL && b.t == TY_NULL) continue;
+        if (a.t == TY_NULL || b.t == TY_NULL) return 0;
+        int c = 0;
+        if (!val_cmp_nonnull(a, b, &c)) {
+            g_err[0] = 0;
+            return 0;
+        }
+        if (c != 0) return 0;
+    }
+    return 1;
+}
+
+/* Computes the frame [*lo, *hi] (inclusive, in sorted positions) for position p
+ * in partition [ps, pe). Returns 0 on error. */
+static int win_frame_bounds(Expr *we, int *peer_lo, int *peer_hi, int p, int ps, int pe, int *lo, int *hi) {
+    int unit, sk, sn, ek, en;
+    int has_order = we->norder > 0;
+    if (!we->has_frame) {
+        unit = 1;
+        sk = 0;
+        sn = 0;
+        ek = has_order ? 2 : 4;
+        en = 0;
+    } else {
+        unit = we->frame_unit;
+        sk = we->fstart_kind;
+        sn = we->fstart_n;
+        ek = we->fend_kind;
+        en = we->fend_n;
+    }
+    if (unit == 1 && ((sk == 1 || sk == 3) || (ek == 1 || ek == 3))) {
+        set_err("RANGE frames with numeric offsets are not supported (use ROWS BETWEEN)");
+        return 0;
+    }
+    int l = 0, h = 0;
+    if (unit == 0) {
+        if (sk == 0) l = ps;
+        else if (sk == 1) l = p - sn;
+        else if (sk == 2) l = p;
+        else if (sk == 3) l = p + sn;
+        else l = pe;
+        if (ek == 0) h = ps - 1;
+        else if (ek == 1) h = p - sn;
+        else if (ek == 2) h = p;
+        else if (ek == 3) h = p + en;
+        else h = pe - 1;
+    } else {
+        if (sk == 0) l = ps;
+        else if (sk == 2) l = peer_lo[p];
+        else l = pe;
+        if (ek == 2) h = peer_hi[p];
+        else if (ek == 4) h = pe - 1;
+        else h = ps - 1;
+    }
+    if (l < ps) l = ps;
+    if (h > pe - 1) h = pe - 1;
+    *lo = l;
+    *hi = h;
+    return 1;
+}
+
+static int compute_window(Table *t, WinSpec *ws, Col *res) {
+    Expr *we = ws->we;
+    int n = t->nrows;
+    int npk = we->npart;
+    int nok = we->norder;
+
+    Col **pk = (Col **)qm_alloc(sizeof(Col *) * (size_t)(npk ? npk : 1));
+    for (int k = 0; k < npk; k++) {
+        pk[k] = eval_over_table(we->part[k], t);
+        if (pk[k] == nullptr) return 0;
+    }
+    Col **ok = (Col **)qm_alloc(sizeof(Col *) * (size_t)(nok ? nok : 1));
+    for (int k = 0; k < nok; k++) {
+        ok[k] = eval_over_table(we->order[k].e, t);
+        if (ok[k] == nullptr) return 0;
+    }
+    Col *argc = nullptr;
+    if (ws->arge != nullptr) {
+        argc = eval_over_table(ws->arge, t);
+        if (argc == nullptr) return 0;
+    }
+    Col *arg2c = nullptr;
+    if (ws->arg2e != nullptr) {
+        arg2c = eval_over_table(ws->arg2e, t);
+        if (arg2c == nullptr) return 0;
+    }
+    Col *arg3c = nullptr;
+    if (ws->arg3e != nullptr) {
+        arg3c = eval_over_table(ws->arg3e, t);
+        if (arg3c == nullptr) return 0;
+    }
+
+    int *idx = (int *)qm_alloc(sizeof(int) * (size_t)(n ? n : 1));
+    for (int i = 0; i < n; i++) idx[i] = i;
+    if (n > 1 && (npk > 0 || nok > 0)) {
+        g_win_table = t;
+        g_win_pk = pk;
+        g_win_npk = npk;
+        g_win_ok = ok;
+        g_win_nok = nok;
+        g_win_order = we->order;
+        qsort(idx, (size_t)n, sizeof(int), win_cmp_rows);
+    }
+
+    col_reserve(res, n > 0 ? n : 1);
+    res->len = n;
+
+    int *peer_lo = (int *)tmp_alloc(sizeof(int) * (size_t)(n ? n : 1));
+    int *peer_hi = (int *)tmp_alloc(sizeof(int) * (size_t)(n ? n : 1));
+
+    int pos = 0;
+    while (pos < n) {
+        int ps = pos;
+        int pe = pos + 1;
+        while (pe < n) {
+            int samep = 1;
+            for (int k = 0; k < npk; k++) {
+                Value a = col_get(pk[k], idx[pe]);
+                Value b = col_get(pk[k], idx[ps]);
+                if (a.t == TY_NULL && b.t == TY_NULL) continue;
+                if (a.t != b.t) {
+                    samep = 0;
+                    break;
+                }
+                if (a.t == TY_NULL) {
+                    samep = 0;
+                    break;
+                }
+                int c = 0;
+                if (!val_cmp_nonnull(a, b, &c)) {
+                    g_err[0] = 0;
+                    samep = 0;
+                    break;
+                }
+                if (c != 0) {
+                    samep = 0;
+                    break;
+                }
+            }
+            if (!samep) break;
+            pe++;
+        }
+        /* peer groups within the partition (sorted by order keys) */
+        for (int a = ps; a < pe;) {
+            int b = a + 1;
+            while (b < pe && order_keys_equal(ok, nok, idx[a], idx[b])) b++;
+            for (int q = a; q < b; q++) {
+                peer_lo[q] = a;
+                peer_hi[q] = b - 1;
+            }
+            a = b;
+        }
+
+        int func = we->func;
+        int partn = pe - ps;
+        if (func == WF_ROW_NUMBER) {
+            for (int q = ps; q < pe; q++) col_put(res, idx[q], val_int(q - ps + 1));
+        } else if (func == WF_RANK) {
+            int64_t rank = 1;
+            for (int q = ps; q < pe; q++) {
+                if (q > ps && !order_keys_equal(ok, nok, idx[q - 1], idx[q])) rank = q - ps + 1;
+                col_put(res, idx[q], val_int(rank));
+            }
+        } else if (func == WF_DENSE_RANK) {
+            int64_t rank = 1;
+            for (int q = ps; q < pe; q++) {
+                if (q > ps && !order_keys_equal(ok, nok, idx[q - 1], idx[q])) rank++;
+                col_put(res, idx[q], val_int(rank));
+            }
+        } else if (func == WF_NTILE) {
+            for (int q = ps; q < pe; q++) {
+                Value kv = col_get(argc, idx[q]);
+                if (kv.t == TY_NULL || kv.t == TY_STR || kv.i <= 0) {
+                    res->valid[idx[q]] = 0;
+                    continue;
+                }
+                int64_t k = kv.t == TY_DOUBLE ? (int64_t)kv.d : kv.i;
+                if (k <= 0) {
+                    res->valid[idx[q]] = 0;
+                    continue;
+                }
+                int p = q - ps;
+                int64_t base = partn / k;
+                int64_t rem = partn % k;
+                int64_t bucket;
+                if (base == 0) bucket = p + 1;
+                else if (p < rem * (base + 1)) bucket = p / (base + 1) + 1;
+                else bucket = rem + (p - rem * (base + 1)) / base + 1;
+                col_put(res, idx[q], val_int(bucket));
+            }
+        } else if (func == WF_LAG || func == WF_LEAD) {
+            for (int q = ps; q < pe; q++) {
+                int64_t off = 1;
+                if (arg2c != nullptr) {
+                    Value ov = col_get(arg2c, idx[q]);
+                    if (ov.t == TY_NULL || ov.t == TY_STR) {
+                        res->valid[idx[q]] = 0;
+                        continue;
+                    }
+                    off = ov.t == TY_DOUBLE ? (int64_t)ov.d : ov.i;
+                }
+                int64_t target = func == WF_LAG ? (q - off) : (q + off);
+                if (target >= ps && target < pe) {
+                    Value v = col_get(argc, idx[target]);
+                    if (v.t == TY_NULL) res->valid[idx[q]] = 0;
+                    else col_put(res, idx[q], v);
+                } else if (arg3c != nullptr) {
+                    Value dv = col_get(arg3c, idx[q]);
+                    if (dv.t == TY_NULL) res->valid[idx[q]] = 0;
+                    else col_put(res, idx[q], dv);
+                } else {
+                    res->valid[idx[q]] = 0;
+                }
+            }
+        } else if (func == WF_FIRST_VALUE || func == WF_LAST_VALUE) {
+            for (int q = ps; q < pe; q++) {
+                int lo = 0, hi = 0;
+                if (!win_frame_bounds(we, peer_lo, peer_hi, q, ps, pe, &lo, &hi)) return 0;
+                if (lo > hi) {
+                    res->valid[idx[q]] = 0;
+                    continue;
+                }
+                int pick = func == WF_FIRST_VALUE ? lo : hi;
+                Value v = col_get(argc, idx[pick]);
+                if (v.t == TY_NULL) res->valid[idx[q]] = 0;
+                else col_put(res, idx[q], v);
+            }
+        } else {
+            /* aggregate over frame */
+            int unit = we->has_frame ? we->frame_unit : 1;
+            int sk = we->has_frame ? we->fstart_kind : 0;
+            int ek = we->has_frame ? we->fend_kind : (nok > 0 ? 2 : 4);
+            int star = we->agg_star;
+            int fast_whole = (sk == 0 && ek == 4);
+            int fast_cum_rows = (unit == 0 && sk == 0 && ek == 2);
+            int fast_cum_range = (unit == 1 && sk == 0 && ek == 2);
+            if (fast_whole) {
+                WAcc acc;
+                memset(&acc, 0, sizeof(acc));
+                for (int q = ps; q < pe; q++) {
+                    if (star) acc.count++;
+                    else wacc_add(&acc, func, col_get(argc, idx[q]));
+                }
+                Value v = wacc_result(&acc, func);
+                for (int q = ps; q < pe; q++) {
+                    if (v.t == TY_NULL) res->valid[idx[q]] = 0;
+                    else col_put(res, idx[q], v);
+                }
+            } else if (fast_cum_rows) {
+                WAcc acc;
+                memset(&acc, 0, sizeof(acc));
+                for (int q = ps; q < pe; q++) {
+                    if (star) acc.count++;
+                    else wacc_add(&acc, func, col_get(argc, idx[q]));
+                    Value v = wacc_result(&acc, func);
+                    if (v.t == TY_NULL) res->valid[idx[q]] = 0;
+                    else col_put(res, idx[q], v);
+                }
+            } else if (fast_cum_range) {
+                WAcc acc;
+                memset(&acc, 0, sizeof(acc));
+                for (int q = ps; q < pe; q++) {
+                    if (peer_lo[q] == q) {
+                        /* first row of a peer group: add the whole peer group first */
+                        for (int r = q; r <= peer_hi[q]; r++) {
+                            if (star) acc.count++;
+                            else wacc_add(&acc, func, col_get(argc, idx[r]));
+                        }
+                    }
+                    Value v = wacc_result(&acc, func);
+                    if (v.t == TY_NULL) res->valid[idx[q]] = 0;
+                    else col_put(res, idx[q], v);
+                }
+            } else {
+                for (int q = ps; q < pe; q++) {
+                    int lo = 0, hi = 0;
+                    if (!win_frame_bounds(we, peer_lo, peer_hi, q, ps, pe, &lo, &hi)) return 0;
+                    WAcc acc;
+                    memset(&acc, 0, sizeof(acc));
+                    for (int r = lo; r <= hi; r++) {
+                        if (star) acc.count++;
+                        else wacc_add(&acc, func, col_get(argc, idx[r]));
+                    }
+                    Value v = wacc_result(&acc, func);
+                    if (v.t == TY_NULL) res->valid[idx[q]] = 0;
+                    else col_put(res, idx[q], v);
+                }
+            }
+        }
+        pos = pe;
+    }
+    return 1;
+}
+
+static Batch *op_next_window(Op *op) {
+    if (!op->mat_built) {
+        Table *in = materialize(op->child, op->out_names, op->nexprs);
+        if (in == nullptr) return nullptr;
+        Table *out = table_new(op->nexprs + op->nwins, op->aggnames);
+        for (int c = 0; c < op->nexprs; c++) {
+            Col *dst = &out->cols[c];
+            Col *src = &in->cols[c];
+            memset(dst, 0, sizeof(Col));
+            col_init(dst, src->type, 1);
+            col_reserve(dst, in->nrows > 0 ? in->nrows : 1);
+            dst->len = in->nrows;
+            if (in->nrows > 0) {
+                if (src->valid != nullptr) memcpy(dst->valid, src->valid, (size_t)in->nrows);
+                if ((src->type == TY_INT || src->type == TY_BOOL) && src->i != nullptr)
+                    memcpy(dst->i, src->i, sizeof(int64_t) * (size_t)in->nrows);
+                if (src->type == TY_DOUBLE && src->d != nullptr) memcpy(dst->d, src->d, sizeof(double) * (size_t)in->nrows);
+                if (src->type == TY_STR && src->s != nullptr) {
+                    for (int i = 0; i < in->nrows; i++) {
+                        dst->s[i] = src->valid != nullptr && src->valid[i] ? qm_intern(src->s[i], src->sl[i]) : "";
+                        dst->sl[i] = src->sl[i];
+                    }
+                }
+            }
+        }
+        for (int w = 0; w < op->nwins; w++) {
+            Col *res = &out->cols[op->nexprs + w];
+            col_init(res, TY_NULL, 1);
+            if (!compute_window(in, &op->wins[w], res)) return nullptr;
+        }
+        out->nrows = in->nrows;
+        op->mat = out;
+        op->mat_built = 1;
+        op->mat_pos = 0;
+        op->nexprs = op->nexprs + op->nwins;
+        op->out_names = op->aggnames;
+    }
+    if (op->mat_pos >= op->mat->nrows) return nullptr;
+    Batch *out = table_chunk_batch(op->mat, op->mat_pos, CDUCK_BATCH);
+    if (out == nullptr) return nullptr;
+    op->mat_pos += out->nrows;
+    return out;
+}
+
+/* ------------------------------------------------------------------ */
+/* joins                                                               */
+/* ------------------------------------------------------------------ */
+
+static int join_add_pair(Op *op, int l, int r) {
+    if (op->npairs == op->pairs_cap) {
+        int ncap = op->pairs_cap ? op->pairs_cap * 2 : 256;
+        int *nl = (int *)qm_alloc(sizeof(int) * (size_t)ncap);
+        int *nr = (int *)qm_alloc(sizeof(int) * (size_t)ncap);
+        if (op->npairs > 0) {
+            memcpy(nl, op->pairs_l, sizeof(int) * (size_t)op->npairs);
+            memcpy(nr, op->pairs_r, sizeof(int) * (size_t)op->npairs);
+        }
+        op->pairs_l = nl;
+        op->pairs_r = nr;
+        op->pairs_cap = ncap;
+    }
+    op->pairs_l[op->npairs] = l;
+    op->pairs_r[op->npairs] = r;
+    op->npairs++;
+    return 1;
+}
+
+static Batch *join_build_batch(Op *op, int start, int count, int persistent) {
+    int nl = op->lschema.ncols;
+    int nr = op->rschema.ncols;
+    Batch *out = batch_new(nl + nr, count, persistent);
+    out->names = op->jnames;
+    for (int c = 0; c < nl; c++) {
+        Col *dst = out->cols[c];
+        Col *src = op->lcur != nullptr ? op->lcur->cols[c] : nullptr;
+        memset(dst, 0, sizeof(Col));
+        col_init(dst, src != nullptr ? src->type : TY_NULL, persistent);
+        col_reserve(dst, count > 0 ? count : 1);
+        dst->len = count;
+        for (int i = 0; i < count; i++) {
+            int pl = op->pairs_l[start + i];
+            if (pl < 0 || src == nullptr) {
+                dst->valid[i] = 0;
+                continue;
+            }
+            int r = op->lcur->row0 + pl;
+            if (src->valid == nullptr || !src->valid[r]) {
+                dst->valid[i] = 0;
+                continue;
+            }
+            dst->valid[i] = 1;
+            if (src->type == TY_INT || src->type == TY_BOOL) dst->i[i] = src->i[r];
+            else if (src->type == TY_DOUBLE) dst->d[i] = src->d[r];
+            else if (src->type == TY_STR) {
+                dst->s[i] = qm_intern(src->s[r], src->sl[r]);
+                dst->sl[i] = src->sl[r];
+            }
+        }
+    }
+    for (int c = 0; c < nr; c++) {
+        Col *dst = out->cols[nl + c];
+        Col *src = &op->rtab->cols[c];
+        memset(dst, 0, sizeof(Col));
+        col_init(dst, src->type, persistent);
+        col_reserve(dst, count > 0 ? count : 1);
+        dst->len = count;
+        for (int i = 0; i < count; i++) {
+            int pr = op->pairs_r[start + i];
+            if (pr < 0) {
+                dst->valid[i] = 0;
+                continue;
+            }
+            if (src->valid == nullptr || !src->valid[pr]) {
+                dst->valid[i] = 0;
+                continue;
+            }
+            dst->valid[i] = 1;
+            if (src->type == TY_INT || src->type == TY_BOOL) dst->i[i] = src->i[pr];
+            else if (src->type == TY_DOUBLE) dst->d[i] = src->d[pr];
+            else if (src->type == TY_STR) {
+                dst->s[i] = src->s[pr];
+                dst->sl[i] = src->sl[pr];
+            }
+        }
+    }
+    return out;
+}
+
+static int join_build_right(Op *op) {
+    op->rtab = materialize(op->right, op->rschema.names, op->rschema.ncols);
+    if (op->rtab == nullptr) return 0;
+    int nr = op->rtab->nrows;
+    op->rmatched = (uint8_t *)qm_alloc((size_t)(nr ? nr : 1));
+    op->nextr = (int *)qm_alloc(sizeof(int) * (size_t)(nr ? nr : 1));
+    if (op->nlkeys > 0) {
+        int hcap = 64;
+        while (hcap < nr * 2) hcap *= 2;
+        op->hcap = hcap;
+        op->slots = (int *)qm_alloc(sizeof(int) * (size_t)hcap);
+        for (int i = 0; i < hcap; i++) op->slots[i] = -1;
+        op->rhash = (uint64_t *)qm_alloc(sizeof(uint64_t) * (size_t)(nr ? nr : 1));
+        op->rkeyvals = (Value *)qm_alloc(sizeof(Value) * (size_t)((nr ? nr : 1) * (size_t)op->nlkeys));
+        for (int base = 0; base < nr; base += CDUCK_BATCH) {
+            int n = nr - base;
+            if (n > CDUCK_BATCH) n = CDUCK_BATCH;
+            Batch *view = table_slice(op->rtab, base, n);
+            Col **kc = (Col **)tmp_alloc(sizeof(Col *) * (size_t)op->nlkeys);
+            for (int k = 0; k < op->nlkeys; k++) {
+                kc[k] = eval_expr(op->rkeys[k], view);
+                if (kc[k] == nullptr) return 0;
+            }
+            for (int r = 0; r < n; r++) {
+                uint64_t h = 0xcbf29ce484222325ULL;
+                for (int k = 0; k < op->nlkeys; k++) {
+                    Value v = col_get(kc[k], r);
+                    op->rkeyvals[(base + r) * op->nlkeys + k] = v;
+                    h ^= hash_val(v);
+                    h *= 0x100000001b3ULL;
+                }
+                op->rhash[base + r] = h;
+                int b = (int)(h & (uint64_t)(hcap - 1));
+                op->nextr[base + r] = op->slots[b];
+                op->slots[b] = base + r;
+            }
+            tmp_reset();
+        }
+    }
+    return 1;
+}
+
+static int join_keys_match(Op *op, Batch *lb, int lrow, Col **lkc, int rrow) {
+    for (int k = 0; k < op->nlkeys; k++) {
+        Value a = col_get(lkc[k], lrow);
+        Value b = op->rkeyvals[rrow * op->nlkeys + k];
+        if (a.t == TY_NULL || b.t == TY_NULL) {
+            if (a.t != b.t) return 0;
+            continue;
+        }
+        if (!val_same(a, b)) return 0;
+    }
+    return 1;
+}
+
+typedef struct PairVec {
+    int *l;
+    int *r;
+    int n;
+    int cap;
+} PairVec;
+
+static void pv_add(PairVec *pv, int l, int r) {
+    if (pv->n == pv->cap) {
+        int ncap = pv->cap ? pv->cap * 2 : 256;
+        int *nl = (int *)tmp_alloc(sizeof(int) * (size_t)ncap);
+        int *nr = (int *)tmp_alloc(sizeof(int) * (size_t)ncap);
+        if (pv->n > 0) {
+            memcpy(nl, pv->l, sizeof(int) * (size_t)pv->n);
+            memcpy(nr, pv->r, sizeof(int) * (size_t)pv->n);
+        }
+        pv->l = nl;
+        pv->r = nr;
+        pv->cap = ncap;
+    }
+    pv->l[pv->n] = l;
+    pv->r[pv->n] = r;
+    pv->n++;
+}
+
+static int join_collect_pairs(Op *op, Batch *lb) {
+    int n = lb->nrows;
+    int nr = op->rtab->nrows;
+    PairVec raw;
+    memset(&raw, 0, sizeof(raw));
+    Col **lkc = nullptr;
+    if (op->nlkeys > 0) {
+        lkc = (Col **)tmp_alloc(sizeof(Col *) * (size_t)op->nlkeys);
+        for (int k = 0; k < op->nlkeys; k++) {
+            lkc[k] = eval_expr(op->lkeys[k], lb);
+            if (lkc[k] == nullptr) return 0;
+        }
+    }
+    for (int l = 0; l < n; l++) {
+        if (op->nlkeys > 0) {
+            uint64_t h = 0xcbf29ce484222325ULL;
+            for (int k = 0; k < op->nlkeys; k++) {
+                h ^= hash_val(col_get(lkc[k], l));
+                h *= 0x100000001b3ULL;
+            }
+            int b = (int)(h & (uint64_t)(op->hcap - 1));
+            for (int r = op->slots[b]; r >= 0; r = op->nextr[r]) {
+                if (op->rhash[r] != h) continue;
+                if (join_keys_match(op, lb, l, lkc, r)) pv_add(&raw, l, r);
+            }
+        } else {
+            for (int r = 0; r < nr; r++) pv_add(&raw, l, r);
+        }
+    }
+    if (raw.n > 50000000) {
+        set_err("join produces more than 50 million intermediate rows in one batch");
+        return 0;
+    }
+    /* evaluate residual condition per chunk of raw pairs */
+    op->npairs = 0;
+    op->pair_pos = 0;
+    int *accepted_l = (int *)qm_alloc(sizeof(int) * (size_t)(raw.n ? raw.n : 1));
+    int *accepted_r = (int *)qm_alloc(sizeof(int) * (size_t)(raw.n ? raw.n : 1));
+    int nacc = 0;
+    if (op->jcond == nullptr) {
+        for (int i = 0; i < raw.n; i++) {
+            accepted_l[i] = raw.l[i];
+            accepted_r[i] = raw.r[i];
+        }
+        nacc = raw.n;
+    } else {
+        /* assemble a temporary join batch for each chunk and test the condition */
+        int save_np = op->npairs;
+        int save_pp = op->pair_pos;
+        op->npairs = raw.n;
+        op->pair_pos = 0;
+        int *old_l = op->pairs_l;
+        int *old_r = op->pairs_r;
+        int old_cap = op->pairs_cap;
+        op->pairs_l = raw.l;
+        op->pairs_r = raw.r;
+        op->pairs_cap = raw.cap;
+        for (int base = 0; base < raw.n; base += CDUCK_BATCH) {
+            int cnt = raw.n - base;
+            if (cnt > CDUCK_BATCH) cnt = CDUCK_BATCH;
+            Batch *jb = join_build_batch(op, base, cnt, 0);
+            Col *pred = eval_expr(op->jcond, jb);
+            if (pred == nullptr) return 0;
+            for (int i = 0; i < cnt; i++) {
+                if (predicate_true(pred, i)) {
+                    accepted_l[nacc] = raw.l[base + i];
+                    accepted_r[nacc] = raw.r[base + i];
+                    nacc++;
+                }
+            }
+            tmp_reset();
+        }
+        op->npairs = save_np;
+        op->pair_pos = save_pp;
+        op->pairs_l = old_l;
+        op->pairs_r = old_r;
+        op->pairs_cap = old_cap;
+    }
+    for (int i = 0; i < nacc; i++) {
+        join_add_pair(op, accepted_l[i], accepted_r[i]);
+        if (accepted_r[i] >= 0) op->rmatched[accepted_r[i]] = 1;
+    }
+    if (op->jtype == 1 || op->jtype == 3) {
+        uint8_t *lm = (uint8_t *)tmp_alloc((size_t)(n ? n : 1));
+        for (int i = 0; i < nacc; i++) {
+            if (accepted_r[i] >= 0) lm[accepted_l[i]] = 1;
+        }
+        for (int l = 0; l < n; l++) {
+            if (!lm[l]) join_add_pair(op, l, -1);
+        }
+    }
+    return 1;
+}
+
+static Batch *op_next_join(Op *op) {
+    if (!op->jobuilt) {
+        op->jobuilt = 1;
+        if (!join_build_right(op)) return nullptr;
+    }
+    for (;;) {
+        if (op->pair_pos < op->npairs) {
+            int cnt = op->npairs - op->pair_pos;
+            if (cnt > CDUCK_BATCH) cnt = CDUCK_BATCH;
+            Batch *out = join_build_batch(op, op->pair_pos, cnt, 1);
+            op->pair_pos += cnt;
+            return out;
+        }
+        if (op->left_done) {
+            if (!op->right_unmatched_done && (op->jtype == 2 || op->jtype == 3)) {
+                op->right_unmatched_done = 1;
+                int nr = op->rtab->nrows;
+                op->npairs = 0;
+                op->pair_pos = 0;
+                for (int r = 0; r < nr; r++) {
+                    if (!op->rmatched[r]) join_add_pair(op, -1, r);
+                }
+                if (op->npairs > 0) continue;
+            }
+            return nullptr;
+        }
+        Batch *lb = op_next(op->child);
+        if (lb == nullptr) {
+            op->left_done = 1;
+            continue;
+        }
+        op->lcur = batch_clone_persistent(lb);
+        if (!join_collect_pairs(op, op->lcur)) return nullptr;
+        op->pair_pos = 0;
+        tmp_reset();
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* dispatch                                                            */
+/* ------------------------------------------------------------------ */
+
+static int g_analyze = 0;
+
+static double now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1.0e6;
+}
+
+static Batch *op_next_impl(Op *op) {
+    if (op == nullptr || op->done) return nullptr;
+    Batch *out = nullptr;
+    switch (op->kind) {
+        case OP_DUMMY:
+            if (op->scan_pos > 0) return nullptr;
+            op->scan_pos = 1;
+            out = batch_new(0, 1, 1);
+            break;
+        case OP_SCAN:
+            out = op_next_scan(op);
+            break;
+        case OP_FILTER:
+            out = op_next_filter(op);
+            break;
+        case OP_PROJECT:
+            out = op_next_project(op);
+            break;
+        case OP_JOIN:
+            out = op_next_join(op);
+            break;
+        case OP_AGG:
+            out = op_next_agg(op);
+            break;
+        case OP_WINDOW:
+            out = op_next_window(op);
+            break;
+        case OP_DISTINCT:
+            out = op_next_distinct(op);
+            break;
+        case OP_SORT:
+            out = op_next_sort(op);
+            break;
+        case OP_LIMIT:
+            out = op_next_limit(op);
+            break;
+        default:
+            return nullptr;
+    }
+    if (out == nullptr) {
+        op->done = 1;
+        if (g_err[0] != 0) op->failed = 1;
+    }
+    return out;
+}
+
+static Batch *op_next(Op *op) {
+    if (!g_analyze) return op_next_impl(op);
+    double t0 = now_ms();
+    Batch *out = op_next_impl(op);
+    double dt = now_ms() - t0;
+    if (op != nullptr && op->pn != nullptr) {
+        op->pn->ms += dt;
+        if (out != nullptr) op->pn->act_rows += out->nrows;
+    }
+    return out;
+}
+
+#endif

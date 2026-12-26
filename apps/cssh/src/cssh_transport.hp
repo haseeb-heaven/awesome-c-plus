@@ -1,0 +1,1298 @@
+/* cssh - SSH-2 transport layer: TCP/stream connect, version exchange, KEXINIT
+ * negotiation, curve25519-sha256 key exchange, ssh-ed25519 host keys,
+ * aes256/128-gcm@openssh.com packet cipher, channels and flow control. */
+#ifndef CSSH_TRANSPORT_HP
+#define CSSH_TRANSPORT_HP
+
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <poll.h>
+#include <fcntl.h>
+#include <sys/time.h>
+#include "cssh_config.hp"
+
+/* SSH message numbers */
+#define SSH_MSG_DISCONNECT 1
+#define SSH_MSG_IGNORE 2
+#define SSH_MSG_UNIMPLEMENTED 3
+#define SSH_MSG_DEBUG 4
+#define SSH_MSG_SERVICE_REQUEST 5
+#define SSH_MSG_SERVICE_ACCEPT 6
+#define SSH_MSG_EXT_INFO 7
+#define SSH_MSG_KEXINIT 20
+#define SSH_MSG_NEWKEYS 21
+#define SSH_MSG_KEX_ECDH_INIT 30
+#define SSH_MSG_KEX_ECDH_REPLY 31
+#define SSH_MSG_USERAUTH_REQUEST 50
+#define SSH_MSG_USERAUTH_FAILURE 51
+#define SSH_MSG_USERAUTH_SUCCESS 52
+#define SSH_MSG_USERAUTH_BANNER 53
+#define SSH_MSG_USERAUTH_PK_OK 60
+#define SSH_MSG_USERAUTH_INFO_REQUEST 60
+#define SSH_MSG_USERAUTH_INFO_RESPONSE 61
+#define SSH_MSG_GLOBAL_REQUEST 80
+#define SSH_MSG_REQUEST_SUCCESS 81
+#define SSH_MSG_REQUEST_FAILURE 82
+#define SSH_MSG_CHANNEL_OPEN 90
+#define SSH_MSG_CHANNEL_OPEN_CONFIRMATION 91
+#define SSH_MSG_CHANNEL_OPEN_FAILURE 92
+#define SSH_MSG_CHANNEL_WINDOW_ADJUST 93
+#define SSH_MSG_CHANNEL_DATA 94
+#define SSH_MSG_CHANNEL_EXTENDED_DATA 95
+#define SSH_MSG_CHANNEL_EOF 96
+#define SSH_MSG_CHANNEL_CLOSE 97
+#define SSH_MSG_CHANNEL_REQUEST 98
+#define SSH_MSG_CHANNEL_SUCCESS 99
+#define SSH_MSG_CHANNEL_FAILURE 100
+
+#define MAX_CHANS 4
+#define CSSH_LOCAL_WINDOW (2u * 1024u * 1024u)
+#define CSSH_LOCAL_MAXPKT 32768u
+#define CSSH_MAX_PACKET 400000u
+
+#define CS_STREAM_SOCKET 0
+#define CS_STREAM_CHANNEL 1
+
+struct CsTransport;
+
+struct CsChan {
+    int used;
+    uint32_t local_id;
+    uint32_t remote_id;
+    int open_confirmed;
+    int open_failed;
+    char open_fail_desc[256];
+    uint32_t local_window;
+    uint32_t local_consumed;
+    uint32_t local_max;
+    uint32_t remote_window;
+    uint32_t remote_maxpkt;
+    int sent_eof;
+    int got_eof;
+    int got_close;
+    int sent_close;
+    int have_exit;
+    int exit_status;
+    int have_signal;
+    char exit_signal[32];
+    int pending_request_reply;
+    int request_reply;
+    struct Buf rx;
+    struct Buf rx_err;
+};
+
+struct CsStream {
+    int kind;
+    int fd;
+    struct CsTransport *outer;
+    uint32_t chan; /* channel index on outer */
+};
+
+struct CsTransport {
+    struct CsStream st;
+    int verbose;
+    char err[512];
+    char remote_version[256];
+    char local_version[64];
+    int out_encrypted;
+    int in_encrypted;
+    int keys_ready;
+    unsigned char session_id[32];
+    int have_session_id;
+    unsigned char out_key[32];
+    int out_klen;
+    unsigned char out_nonce0[12];
+    uint64_t out_counter;
+    unsigned char in_key[32];
+    int in_klen;
+    unsigned char in_nonce0[12];
+    uint64_t in_counter;
+    uint32_t in_seq;
+    uint32_t out_seq;
+    int eof;
+    struct CsChan chans[MAX_CHANS];
+    struct Buf raw;
+    struct Buf payload;
+};
+
+/* ---------------- errors and debug ---------------- */
+
+static int tr_fail(struct CsTransport *tr, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(tr->err, sizeof(tr->err), fmt, ap);
+    va_end(ap);
+    return -1;
+}
+
+static void tr_debug(struct CsTransport *tr, const char *fmt, ...) {
+    if (!tr->verbose)
+        return;
+    va_list ap;
+    va_start(ap, fmt);
+    fprintf(stderr, "debug: ");
+    vfprintf(stderr, fmt, ap);
+    fprintf(stderr, "\n");
+    va_end(ap);
+}
+
+static void tr_init(struct CsTransport *tr, int verbose) {
+    memset(tr, 0, sizeof(*tr));
+    tr->verbose = verbose;
+    tr->st.fd = -1;
+    tr->st.kind = CS_STREAM_SOCKET;
+    buf_init(&tr->raw);
+    buf_init(&tr->payload);
+    for (int i = 0; i < MAX_CHANS; i++) {
+        buf_init(&tr->chans[i].rx);
+        buf_init(&tr->chans[i].rx_err);
+        tr->chans[i].local_id = (uint32_t)i;
+    }
+    snprintf(tr->local_version, sizeof(tr->local_version), "%s", CSSH_CLIENT_ID);
+}
+
+static void tr_free(struct CsTransport *tr) {
+    buf_free(&tr->raw);
+    buf_free(&tr->payload);
+    for (int i = 0; i < MAX_CHANS; i++) {
+        buf_free(&tr->chans[i].rx);
+        buf_free(&tr->chans[i].rx_err);
+    }
+    tr->st.fd = -1;
+}
+
+/* ---------------- test vector hooks ---------------- */
+
+/* Derived-key expansion used by the KEX: SHA-256(K_mpint || H || letter || session_id). */
+static int tr_kdf(const unsigned char *kmpint, size_t klen, const unsigned char h[32],
+                  char letter, const unsigned char sid[32], unsigned char *out, size_t outlen) {
+    if (outlen > 32)
+        return 0;
+    struct Buf b;
+    buf_init(&b);
+    buf_put(&b, kmpint, klen);
+    buf_put(&b, h, 32);
+    buf_put_u8(&b, (unsigned int)letter);
+    buf_put(&b, sid, 32);
+    unsigned char digest[32];
+    int ok = cs_sha256(b.data, b.len, digest);
+    buf_free(&b);
+    if (!ok)
+        return 0;
+    memcpy(out, digest, outlen);
+    return 1;
+}
+
+/* ---------------- stream I/O ---------------- */
+
+static int chan_dispatch(struct CsTransport *tr, int type, const unsigned char *p, size_t n);
+static int tr_read_packet(struct CsTransport *tr, struct Buf *out);
+static int chan_send_data(struct CsTransport *tr, uint32_t idx, const unsigned char *data, size_t n);
+static int tr_stream_write_chan(struct CsTransport *tr, const unsigned char *data, size_t n);
+static int tr_send_packet(struct CsTransport *tr, const unsigned char *payload, size_t len);
+
+static int tr_stream_write(struct CsTransport *tr, const void *data, size_t n) {
+    const unsigned char *p = (const unsigned char *)data;
+    size_t off = 0;
+    if (tr->st.kind == CS_STREAM_SOCKET) {
+        while (off < n) {
+            ssize_t w = send(tr->st.fd, p + off, n - off, 0);
+            if (w < 0) {
+                if (errno == EINTR)
+                    continue;
+                return tr_fail(tr, "write to socket failed: %s", strerror(errno));
+            }
+            if (w == 0)
+                return tr_fail(tr, "write to socket returned 0");
+            off += (size_t)w;
+        }
+        return 0;
+    }
+    return tr_stream_write_chan(tr, p, n);
+}
+
+/* Forward-declared wrapper: writes through a channel stream. */
+static int tr_stream_write_chan(struct CsTransport *tr, const unsigned char *data, size_t n) {
+    struct CsTransport *o = tr->st.outer;
+    uint32_t idx = tr->st.chan;
+    while (n > 0) {
+        struct CsChan *c = &o->chans[idx];
+        if (c->got_close || o->eof)
+            return tr_fail(tr, "proxy channel closed by peer");
+        if (c->remote_window == 0) {
+            struct Buf tmp;
+            buf_init(&tmp);
+            int rc = tr_read_packet(o, &tmp);
+            if (rc == 0 && tmp.len > 0)
+                chan_dispatch(o, tmp.data[0], tmp.data + 1, tmp.len - 1);
+            buf_free(&tmp);
+            if (rc != 0) {
+                tr_fail(tr, "proxy connection failed: %s", o->err);
+                return -1;
+            }
+            continue;
+        }
+        uint32_t chunk = (uint32_t)n;
+        if (chunk > c->remote_window)
+            chunk = c->remote_window;
+        if (chunk > c->remote_maxpkt)
+            chunk = c->remote_maxpkt;
+        if (chunk > 16384u)
+            chunk = 16384u;
+        struct Buf b;
+        buf_init(&b);
+        buf_put_u8(&b, SSH_MSG_CHANNEL_DATA);
+        buf_put_u32(&b, c->remote_id);
+        buf_put_str(&b, data, chunk);
+        int rc = tr_send_packet(o, b.data, b.len);
+        buf_free(&b);
+        if (rc != 0) {
+            tr_fail(tr, "proxy send failed: %s", o->err);
+            return -1;
+        }
+        c->remote_window -= chunk;
+        data += chunk;
+        n -= chunk;
+    }
+    return 0;
+}
+
+static int tr_stream_read(struct CsTransport *tr, void *buf, size_t n) {
+    unsigned char *out = (unsigned char *)buf;
+    size_t off = 0;
+    if (tr->st.kind == CS_STREAM_SOCKET) {
+        while (off < n) {
+            ssize_t r = recv(tr->st.fd, out + off, n - off, 0);
+            if (r < 0) {
+                if (errno == EINTR)
+                    continue;
+                return tr_fail(tr, "read from socket failed: %s", strerror(errno));
+            }
+            if (r == 0)
+                return tr_fail(tr, "connection closed by remote host");
+            off += (size_t)r;
+        }
+        return 0;
+    }
+    struct CsTransport *o = tr->st.outer;
+    uint32_t idx = tr->st.chan;
+    struct CsChan *c = &o->chans[idx];
+    while (c->rx.len < n) {
+        if (c->got_close || o->eof) {
+            if (c->rx.len > 0)
+                return tr_fail(tr, "proxy channel closed with partial data");
+            return tr_fail(tr, "proxy channel closed by peer");
+        }
+        struct Buf tmp;
+        buf_init(&tmp);
+        int rc = tr_read_packet(o, &tmp);
+        if (rc == 0 && tmp.len > 0)
+            chan_dispatch(o, tmp.data[0], tmp.data + 1, tmp.len - 1);
+        buf_free(&tmp);
+        if (rc != 0) {
+            tr_fail(tr, "proxy connection failed: %s", o->err);
+            return -1;
+        }
+    }
+    memcpy(out, c->rx.data, n);
+    memmove(c->rx.data, c->rx.data + n, c->rx.len - n);
+    c->rx.len -= n;
+    return 0;
+}
+
+/* ---------------- packet framing ---------------- */
+
+static void tr_make_nonce(unsigned char nonce[12], const unsigned char base[12], uint64_t ctr) {
+    memcpy(nonce, base, 12);
+    for (int i = 0; i < 8; i++)
+        nonce[4 + i] = (unsigned char)((ctr >> (56 - i * 8)) & 0xffu);
+}
+
+static uint64_t tr_nonce_tail(const unsigned char base[12]) {
+    uint64_t v = 0;
+    for (int i = 0; i < 8; i++)
+        v = (v << 8) | (uint64_t)base[4 + i];
+    return v;
+}
+
+static int tr_send_packet(struct CsTransport *tr, const unsigned char *payload, size_t len) {
+    if (len > CSSH_MAX_PACKET)
+        return tr_fail(tr, "outgoing packet too large");
+    unsigned char hdr[4];
+    if (!tr->out_encrypted) {
+        size_t block = 8;
+        size_t pad = block - ((5 + len) % block);
+        if (pad < 4)
+            pad += block;
+        uint32_t plen = (uint32_t)(1 + len + pad);
+        hdr[0] = (unsigned char)((plen >> 24) & 0xffu);
+        hdr[1] = (unsigned char)((plen >> 16) & 0xffu);
+        hdr[2] = (unsigned char)((plen >> 8) & 0xffu);
+        hdr[3] = (unsigned char)(plen & 0xffu);
+        struct Buf b;
+        buf_init(&b);
+        buf_put(&b, hdr, 4);
+        buf_put_u8(&b, (unsigned int)pad);
+        buf_put(&b, payload, len);
+        unsigned char padding[64];
+        cs_random(padding, pad);
+        buf_put(&b, padding, pad);
+        int rc = tr_stream_write(tr, b.data, b.len);
+        buf_free(&b);
+        if (rc != 0)
+            return -1;
+        tr->out_seq++;
+        return 0;
+    }
+    size_t block = 16;
+    size_t pad = block - ((1 + len) % block);
+    if (pad < 4)
+        pad += block;
+    uint32_t plen = (uint32_t)(1 + len + pad);
+    hdr[0] = (unsigned char)((plen >> 24) & 0xffu);
+    hdr[1] = (unsigned char)((plen >> 16) & 0xffu);
+    hdr[2] = (unsigned char)((plen >> 8) & 0xffu);
+    hdr[3] = (unsigned char)(plen & 0xffu);
+    struct Buf plain;
+    buf_init(&plain);
+    buf_put_u8(&plain, (unsigned int)pad);
+    buf_put(&plain, payload, len);
+    unsigned char padding[64];
+    cs_random(padding, pad);
+    buf_put(&plain, padding, pad);
+    unsigned char *ct = (unsigned char *)cssh_xmalloc(plen + 16);
+    unsigned char tag[16];
+    unsigned char nonce[12];
+    tr_make_nonce(nonce, tr->out_nonce0, tr->out_counter);
+    int ok = cs_gcm_encrypt(tr->out_key, tr->out_klen, nonce, hdr, 4, plain.data, plen, ct, tag);
+    buf_free(&plain);
+    if (!ok) {
+        free(ct);
+        return tr_fail(tr, "packet encryption failed");
+    }
+    struct Buf wire;
+    buf_init(&wire);
+    buf_put(&wire, hdr, 4);
+    buf_put(&wire, ct, plen);
+    buf_put(&wire, tag, 16);
+    free(ct);
+    int rc = tr_stream_write(tr, wire.data, wire.len);
+    buf_free(&wire);
+    if (rc != 0)
+        return -1;
+    tr->out_counter++;
+    tr->out_seq++;
+    return 0;
+}
+
+static int tr_read_packet(struct CsTransport *tr, struct Buf *out) {
+    buf_reset(out);
+    unsigned char hdr[5];
+    if (!tr->in_encrypted) {
+        if (tr_stream_read(tr, hdr, 4) != 0)
+            return -1;
+        unsigned char h4[4];
+        memcpy(h4, hdr, 4);
+        uint32_t plen = ((uint32_t)hdr[0] << 24) | ((uint32_t)hdr[1] << 16) | ((uint32_t)hdr[2] << 8) | (uint32_t)hdr[3];
+        if (plen < 5 || plen > CSSH_MAX_PACKET)
+            return tr_fail(tr, "invalid packet length %u", plen);
+        struct Buf body;
+        buf_init(&body);
+        buf_reserve(&body, plen);
+        body.len = plen;
+        if (tr_stream_read(tr, body.data, plen) != 0) {
+            buf_free(&body);
+            return -1;
+        }
+        unsigned char pad = body.data[0];
+        if ((size_t)pad + 1 >= plen) {
+            buf_free(&body);
+            return tr_fail(tr, "invalid padding length");
+        }
+        buf_put(out, body.data + 1, plen - 1 - pad);
+        buf_free(&body);
+        tr->in_seq++;
+        (void)h4;
+        return 0;
+    }
+    if (tr_stream_read(tr, hdr, 4) != 0)
+        return -1;
+    unsigned char h4[4];
+    memcpy(h4, hdr, 4);
+    uint32_t plen = ((uint32_t)h4[0] << 24) | ((uint32_t)h4[1] << 16) | ((uint32_t)h4[2] << 8) | (uint32_t)h4[3];
+    if (plen < 16 || plen > CSSH_MAX_PACKET)
+        return tr_fail(tr, "invalid packet length %u", plen);
+    struct Buf body;
+    buf_init(&body);
+    buf_reserve(&body, plen + 16);
+    body.len = plen + 16;
+    if (tr_stream_read(tr, body.data, (size_t)plen + 16) != 0) {
+        buf_free(&body);
+        return -1;
+    }
+    unsigned char nonce[12];
+    tr_make_nonce(nonce, tr->in_nonce0, tr->in_counter);
+    struct Buf plain;
+    buf_init(&plain);
+    buf_reserve(&plain, plen);
+    plain.len = plen;
+    int ok = cs_gcm_decrypt(tr->in_key, tr->in_klen, nonce, h4, 4, body.data, plen, body.data + plen, plain.data);
+    buf_free(&body);
+    if (!ok) {
+        buf_free(&plain);
+        return tr_fail(tr, "packet authentication failed (corrupt or tampered packet)");
+    }
+    unsigned char pad = plain.data[0];
+    if ((size_t)pad + 1 >= plen) {
+        buf_free(&plain);
+        return tr_fail(tr, "invalid padding length");
+    }
+    buf_put(out, plain.data + 1, plen - 1 - pad);
+    buf_free(&plain);
+    tr->in_counter++;
+    tr->in_seq++;
+    return 0;
+}
+
+/* ---------------- channel plumbing ---------------- */
+
+static int chan_alloc(struct CsTransport *tr) {
+    for (int i = 0; i < MAX_CHANS; i++) {
+        if (!tr->chans[i].used) {
+            struct CsChan *c = &tr->chans[i];
+            buf_reset(&c->rx);
+            buf_reset(&c->rx_err);
+            c->used = 1;
+            c->local_id = (uint32_t)i;
+            c->remote_id = 0;
+            c->open_confirmed = 0;
+            c->open_failed = 0;
+            c->open_fail_desc[0] = 0;
+            c->local_window = CSSH_LOCAL_WINDOW;
+            c->local_consumed = 0;
+            c->local_max = CSSH_LOCAL_MAXPKT;
+            c->remote_window = 0;
+            c->remote_maxpkt = 0;
+            c->sent_eof = 0;
+            c->got_eof = 0;
+            c->got_close = 0;
+            c->sent_close = 0;
+            c->have_exit = 0;
+            c->exit_status = 0;
+            c->have_signal = 0;
+            c->exit_signal[0] = 0;
+            c->pending_request_reply = 0;
+            c->request_reply = 0;
+            return i;
+        }
+    }
+    return -1;
+}
+
+static int chan_send_data(struct CsTransport *tr, uint32_t idx, const unsigned char *data, size_t n) {
+    struct CsChan *c = &tr->chans[idx];
+    while (n > 0) {
+        if (c->got_close || tr->eof)
+            return tr_fail(tr, "channel closed while sending");
+        if (c->remote_window == 0) {
+            struct Buf tmp;
+            buf_init(&tmp);
+            int rc = tr_read_packet(tr, &tmp);
+            if (rc == 0 && tmp.len > 0)
+                chan_dispatch(tr, tmp.data[0], tmp.data + 1, tmp.len - 1);
+            buf_free(&tmp);
+            if (rc != 0)
+                return -1;
+            continue;
+        }
+        uint32_t chunk = (uint32_t)n;
+        if (chunk > c->remote_window)
+            chunk = c->remote_window;
+        if (chunk > c->remote_maxpkt)
+            chunk = c->remote_maxpkt;
+        if (chunk > 16384u)
+            chunk = 16384u;
+        struct Buf b;
+        buf_init(&b);
+        buf_put_u8(&b, SSH_MSG_CHANNEL_DATA);
+        buf_put_u32(&b, c->remote_id);
+        buf_put_str(&b, data, chunk);
+        int rc = tr_send_packet(tr, b.data, b.len);
+        buf_free(&b);
+        if (rc != 0)
+            return -1;
+        c->remote_window -= chunk;
+        data += chunk;
+        n -= chunk;
+    }
+    return 0;
+}
+
+static int chan_request(struct CsTransport *tr, uint32_t idx, const char *name, const unsigned char *payload, size_t plen, int want_reply);
+
+static int chan_dispatch(struct CsTransport *tr, int type, const unsigned char *p, size_t n) {
+    struct Rd r;
+    rd_init(&r, p, n);
+    if (type == SSH_MSG_CHANNEL_OPEN) {
+        char otype[64];
+        if (!rd_cstr(&r, otype, sizeof(otype)))
+            return 1;
+        uint32_t sender = rd_u32(&r);
+        (void)rd_u32(&r);
+        (void)rd_u32(&r);
+        if (r.err)
+            return 1;
+        struct Buf b;
+        buf_init(&b);
+        buf_put_u8(&b, SSH_MSG_CHANNEL_OPEN_FAILURE);
+        buf_put_u32(&b, sender);
+        buf_put_u32(&b, 3); /* unknown channel type */
+        buf_put_sstr(&b, "cssh does not accept server-initiated channels");
+        buf_put_sstr(&b, "");
+        tr_send_packet(tr, b.data, b.len);
+        buf_free(&b);
+        return 1;
+    }
+    if (type == SSH_MSG_CHANNEL_OPEN_CONFIRMATION || type == SSH_MSG_CHANNEL_OPEN_FAILURE) {
+        uint32_t recip = rd_u32(&r);
+        if (r.err || recip >= MAX_CHANS || !tr->chans[recip].used)
+            return 1;
+        struct CsChan *c = &tr->chans[recip];
+        if (type == SSH_MSG_CHANNEL_OPEN_CONFIRMATION) {
+            c->remote_id = rd_u32(&r);
+            c->remote_window = rd_u32(&r);
+            c->remote_maxpkt = rd_u32(&r);
+            if (!r.err)
+                c->open_confirmed = 1;
+        } else {
+            (void)rd_u32(&r);
+            rd_cstr(&r, c->open_fail_desc, sizeof(c->open_fail_desc));
+            c->open_failed = 1;
+        }
+        return 1;
+    }
+    if (type == SSH_MSG_CHANNEL_WINDOW_ADJUST) {
+        uint32_t recip = rd_u32(&r);
+        uint32_t add = rd_u32(&r);
+        if (r.err || recip >= MAX_CHANS || !tr->chans[recip].used)
+            return 1;
+        tr->chans[recip].remote_window += add;
+        return 1;
+    }
+    if (type == SSH_MSG_CHANNEL_DATA || type == SSH_MSG_CHANNEL_EXTENDED_DATA) {
+        uint32_t recip = rd_u32(&r);
+        uint32_t dtype = 0;
+        if (type == SSH_MSG_CHANNEL_EXTENDED_DATA)
+            dtype = rd_u32(&r);
+        CPLUS_NULLABLE const unsigned char *data = NULL;
+        size_t dlen = 0;
+        if (!rd_str(&r, &data, &dlen) || r.err)
+            return 1;
+        if (recip >= MAX_CHANS || !tr->chans[recip].used)
+            return 1;
+        struct CsChan *c = &tr->chans[recip];
+        if (dtype == 0)
+            buf_put(&c->rx, data, dlen);
+        else
+            buf_put(&c->rx_err, data, dlen);
+        c->local_consumed += (uint32_t)dlen;
+        c->local_window = c->local_window > (uint32_t)dlen ? c->local_window - (uint32_t)dlen : 0;
+        if (c->local_window <= CSSH_LOCAL_WINDOW / 2 && c->local_consumed > 0) {
+            struct Buf b;
+            buf_init(&b);
+            buf_put_u8(&b, SSH_MSG_CHANNEL_WINDOW_ADJUST);
+            buf_put_u32(&b, c->remote_id);
+            buf_put_u32(&b, c->local_consumed);
+            if (tr->verbose)
+                fprintf(stderr, "debug: window-adjust +%u\n", c->local_consumed);
+            c->local_window += c->local_consumed;
+            c->local_consumed = 0;
+            tr_send_packet(tr, b.data, b.len);
+            buf_free(&b);
+        }
+        return 1;
+    }
+    if (type == SSH_MSG_CHANNEL_EOF) {
+        uint32_t recip = rd_u32(&r);
+        if (!r.err && recip < MAX_CHANS && tr->chans[recip].used)
+            tr->chans[recip].got_eof = 1;
+        return 1;
+    }
+    if (type == SSH_MSG_CHANNEL_CLOSE) {
+        uint32_t recip = rd_u32(&r);
+        if (r.err || recip >= MAX_CHANS || !tr->chans[recip].used)
+            return 1;
+        struct CsChan *c = &tr->chans[recip];
+        c->got_close = 1;
+        if (!c->sent_close) {
+            struct Buf b;
+            buf_init(&b);
+            buf_put_u8(&b, SSH_MSG_CHANNEL_CLOSE);
+            buf_put_u32(&b, c->remote_id);
+            c->sent_close = 1;
+            tr_send_packet(tr, b.data, b.len);
+            buf_free(&b);
+        }
+        return 1;
+    }
+    if (type == SSH_MSG_CHANNEL_REQUEST) {
+        uint32_t recip = rd_u32(&r);
+        char rtype[64];
+        if (!rd_cstr(&r, rtype, sizeof(rtype)))
+            return 1;
+        int want = rd_u8(&r);
+        if (r.err)
+            return 1;
+        if (recip >= MAX_CHANS || !tr->chans[recip].used)
+            return 1;
+        struct CsChan *c = &tr->chans[recip];
+        if (strcmp(rtype, "exit-status") == 0) {
+            uint32_t st = rd_u32(&r);
+            if (!r.err) {
+                c->have_exit = 1;
+                c->exit_status = (int)st;
+            }
+        } else if (strcmp(rtype, "exit-signal") == 0) {
+            char sname[32];
+            if (rd_cstr(&r, sname, sizeof(sname))) {
+                c->have_signal = 1;
+                cssh_strlcpy(c->exit_signal, sname, sizeof(c->exit_signal));
+            }
+        } else if (want) {
+            struct Buf b;
+            buf_init(&b);
+            buf_put_u8(&b, SSH_MSG_CHANNEL_FAILURE);
+            buf_put_u32(&b, c->remote_id);
+            tr_send_packet(tr, b.data, b.len);
+            buf_free(&b);
+        }
+        return 1;
+    }
+    if (type == SSH_MSG_CHANNEL_SUCCESS || type == SSH_MSG_CHANNEL_FAILURE) {
+        uint32_t recip = rd_u32(&r);
+        if (!r.err && recip < MAX_CHANS && tr->chans[recip].used) {
+            struct CsChan *c = &tr->chans[recip];
+            if (c->pending_request_reply) {
+                c->request_reply = type == SSH_MSG_CHANNEL_SUCCESS ? 1 : 2;
+                c->pending_request_reply = 0;
+            }
+        }
+        return 1;
+    }
+    return 0;
+}
+
+/* Sends a CHANNEL_REQUEST. Returns 1 on success, 0 on failure, -1 on transport error. */
+static int chan_request(struct CsTransport *tr, uint32_t idx, const char *name, const unsigned char *payload, size_t plen, int want_reply) {
+    struct CsChan *c = &tr->chans[idx];
+    struct Buf b;
+    buf_init(&b);
+    buf_put_u8(&b, SSH_MSG_CHANNEL_REQUEST);
+    buf_put_u32(&b, c->remote_id);
+    buf_put_sstr(&b, name);
+    buf_put_u8(&b, want_reply ? 1u : 0u);
+    if (plen > 0)
+        buf_put(&b, payload, plen);
+    int rc = tr_send_packet(tr, b.data, b.len);
+    buf_free(&b);
+    if (rc != 0)
+        return -1;
+    if (!want_reply)
+        return 1;
+    c->pending_request_reply = 1;
+    c->request_reply = 0;
+    while (c->pending_request_reply) {
+        struct Buf tmp;
+        buf_init(&tmp);
+        rc = tr_read_packet(tr, &tmp);
+        int handled = 0;
+        if (rc == 0 && tmp.len > 0) {
+            int t = tmp.data[0];
+            if (t == SSH_MSG_DISCONNECT) {
+                char desc[256];
+                desc[0] = 0;
+                struct Rd r;
+                rd_init(&r, tmp.data + 1, tmp.len - 1);
+                (void)rd_u32(&r);
+                rd_cstr(&r, desc, sizeof(desc));
+                rc = tr_fail(tr, "server disconnected: %s", desc);
+            } else if (t == SSH_MSG_IGNORE || t == SSH_MSG_DEBUG || t == SSH_MSG_EXT_INFO) {
+                handled = 1;
+            } else if (t == SSH_MSG_GLOBAL_REQUEST) {
+                struct Rd r;
+                rd_init(&r, tmp.data + 1, tmp.len - 1);
+                char nm[64];
+                int wr = 0;
+                if (rd_cstr(&r, nm, sizeof(nm)))
+                    wr = rd_u8(&r);
+                if (!r.err && wr) {
+                    struct Buf rb;
+                    buf_init(&rb);
+                    buf_put_u8(&rb, SSH_MSG_REQUEST_FAILURE);
+                    tr_send_packet(tr, rb.data, rb.len);
+                    buf_free(&rb);
+                }
+                handled = 1;
+            } else if (t >= 90 && t <= 100) {
+                chan_dispatch(tr, t, tmp.data + 1, tmp.len - 1);
+                handled = 1;
+            }
+        }
+        buf_free(&tmp);
+        if (rc != 0)
+            return -1;
+        (void)handled;
+    }
+    return c->request_reply == 1 ? 1 : 0;
+}
+
+/* ---------------- message waiting ---------------- */
+
+static int tr_read_message(struct CsTransport *tr, struct Buf *out) {
+    while (1) {
+        if (tr_read_packet(tr, out) != 0)
+            return -1;
+        if (out->len == 0)
+            return tr_fail(tr, "empty packet payload");
+        int type = out->data[0];
+        if (type == SSH_MSG_DISCONNECT) {
+            struct Rd r;
+            rd_init(&r, out->data + 1, out->len - 1);
+            uint32_t reason = rd_u32(&r);
+            char desc[256];
+            desc[0] = 0;
+            rd_cstr(&r, desc, sizeof(desc));
+            return tr_fail(tr, "server disconnected (%u): %s", reason, desc);
+        }
+        if (type == SSH_MSG_IGNORE || type == SSH_MSG_DEBUG || type == SSH_MSG_EXT_INFO ||
+            type == SSH_MSG_UNIMPLEMENTED || type == SSH_MSG_REQUEST_SUCCESS || type == SSH_MSG_REQUEST_FAILURE)
+            continue;
+        return 0;
+    }
+}
+
+/* Waits for a specific message type, handling channel traffic in between. */
+static int tr_wait_msg(struct CsTransport *tr, int want, struct Buf *out) {
+    while (1) {
+        if (tr_read_message(tr, out) != 0)
+            return -1;
+        int type = out->data[0];
+        if (type == want)
+            return 0;
+        if (type >= 90 && type <= 100) {
+            chan_dispatch(tr, type, out->data + 1, out->len - 1);
+            continue;
+        }
+        if (type == SSH_MSG_GLOBAL_REQUEST) {
+            struct Rd r;
+            rd_init(&r, out->data + 1, out->len - 1);
+            char nm[64];
+            int wr = 0;
+            if (rd_cstr(&r, nm, sizeof(nm)))
+                wr = rd_u8(&r);
+            if (!r.err && wr) {
+                struct Buf b;
+                buf_init(&b);
+                buf_put_u8(&b, SSH_MSG_REQUEST_FAILURE);
+                tr_send_packet(tr, b.data, b.len);
+                buf_free(&b);
+            }
+            continue;
+        }
+        if (type == SSH_MSG_KEXINIT)
+            return tr_fail(tr, "server requested rekeying (SSH_MSG_KEXINIT); cssh does not support rekey");
+        return tr_fail(tr, "unexpected message type %d (wanted %d)", type, want);
+    }
+}
+
+/* ---------------- version exchange and key exchange ---------------- */
+
+static int tr_version_exchange(struct CsTransport *tr) {
+    struct Buf out;
+    buf_init(&out);
+    buf_put_cstr(&out, tr->local_version);
+    buf_put_cstr(&out, "\r\n");
+    int rc = tr_stream_write(tr, out.data, out.len);
+    buf_free(&out);
+    if (rc != 0)
+        return -1;
+    char line[512];
+    for (int lines = 0; lines < 40; lines++) {
+        size_t n = 0;
+        while (1) {
+            unsigned char c = 0;
+            if (tr_stream_read(tr, &c, 1) != 0)
+                return -1;
+            if (c == '\n')
+                break;
+            if (n + 1 < sizeof(line))
+                line[n++] = (char)c;
+            if (n >= 255)
+                return tr_fail(tr, "identification line too long");
+        }
+        while (n > 0 && line[n - 1] == '\r')
+            n--;
+        line[n] = 0;
+        if (strncmp(line, "SSH-", 4) == 0) {
+            if (strncmp(line, "SSH-2.0-", 8) != 0 && strncmp(line, "SSH-1.99-", 9) != 0)
+                return tr_fail(tr, "unsupported protocol version: %s", line);
+            cssh_strlcpy(tr->remote_version, line, sizeof(tr->remote_version));
+            tr_debug(tr, "remote software version %s", tr->remote_version);
+            return 0;
+        }
+    }
+    return tr_fail(tr, "no SSH identification string received");
+}
+
+struct CsVerifyCtx {
+    const char *host;
+    int port;
+    const char *known_hosts;
+    const char *strict;
+    int hash_known_hosts;
+    int key_added;
+    int key_nosave;
+    char msg[512];
+};
+
+static int host_verify_key(struct CsVerifyCtx *v, const unsigned char *blob, size_t bloblen) {
+    char *fp = cssh_fingerprint_sha256(blob, bloblen);
+    struct Buf found;
+    buf_init(&found);
+    char found_type[64];
+    found_type[0] = 0;
+    int status = KH_STATUS_NEW;
+    kh_check_file(v->known_hosts, v->host, v->port, "ssh-ed25519", found_type, sizeof(found_type), &found, &status);
+    char hostkey[512];
+    kh_host_key(v->host, v->port, hostkey, sizeof(hostkey));
+    if (status == KH_STATUS_MATCH) {
+        int same = found.len == bloblen && cs_ct_equal(found.data, blob, bloblen);
+        buf_free(&found);
+        if (same) {
+            snprintf(v->msg, sizeof(v->msg), "host key %s verified (%s)", fp, hostkey);
+            free(fp);
+            return 0;
+        }
+        buf_free(&found);
+        status = KH_STATUS_CHANGED;
+    } else {
+        buf_free(&found);
+    }
+    if (status == KH_STATUS_CHANGED) {
+        snprintf(v->msg, sizeof(v->msg),
+                 "REMOTE HOST IDENTIFICATION HAS CHANGED for %s (presented key %s does not match the key recorded in %s)",
+                 hostkey, fp, v->known_hosts);
+        free(fp);
+        return -1;
+    }
+    if (cssh_streq_ci(v->strict, "yes")) {
+        snprintf(v->msg, sizeof(v->msg),
+                 "no host key in %s for %s (%s) and StrictHostKeyChecking=yes", v->known_hosts, hostkey, fp);
+        free(fp);
+        return -1;
+    }
+    if (cssh_streq_ci(v->strict, "no")) {
+        snprintf(v->msg, sizeof(v->msg), "host key %s accepted without recording (StrictHostKeyChecking=no)", fp);
+        v->key_nosave = 1;
+        free(fp);
+        return 0;
+    }
+    /* accept-new: record it */
+    if (kh_append(v->known_hosts, v->host, v->port, "ssh-ed25519", blob, bloblen, v->hash_known_hosts) != 0) {
+        snprintf(v->msg, sizeof(v->msg), "cannot record host key in %s: %s", v->known_hosts, strerror(errno));
+        free(fp);
+        return -1;
+    }
+    snprintf(v->msg, sizeof(v->msg), "new host key %s for %s recorded in %s", fp, hostkey, v->known_hosts);
+    v->key_added = 1;
+    free(fp);
+    return 0;
+}
+
+static int namelist_has(const unsigned char *list, size_t len, const char *name) {
+    size_t nl = strlen(name);
+    size_t start = 0;
+    for (size_t i = 0; i <= len; i++) {
+        if (i == len || list[i] == ',') {
+            if (i - start == nl && memcmp(list + start, name, nl) == 0)
+                return 1;
+            start = i + 1;
+        }
+    }
+    return 0;
+}
+
+static int namelist_pick(const char *ours, const unsigned char *theirs, size_t tlen, char *out, size_t cap) {
+    size_t start = 0;
+    size_t ol = strlen(ours);
+    for (size_t i = 0; i <= ol; i++) {
+        if (i == ol || ours[i] == ',') {
+            char cand[64];
+            size_t n = i - start;
+            if (n > 0 && n < sizeof(cand)) {
+                memcpy(cand, ours + start, n);
+                cand[n] = 0;
+                if (namelist_has(theirs, tlen, cand)) {
+                    cssh_strlcpy(out, cand, cap);
+                    return 1;
+                }
+            }
+            start = i + 1;
+        }
+    }
+    return 0;
+}
+
+static int tr_kex(struct CsTransport *tr, struct CsVerifyCtx *verify) {
+    struct Buf ic;
+    buf_init(&ic);
+    buf_put_u8(&ic, SSH_MSG_KEXINIT);
+    unsigned char cookie[16];
+    cs_random(cookie, 16);
+    buf_put(&ic, cookie, 16);
+    buf_put_sstr(&ic, "curve25519-sha256,curve25519-sha256@libssh.org");
+    buf_put_sstr(&ic, "ssh-ed25519");
+    buf_put_sstr(&ic, "aes256-gcm@openssh.com,aes128-gcm@openssh.com");
+    buf_put_sstr(&ic, "aes256-gcm@openssh.com,aes128-gcm@openssh.com");
+    buf_put_sstr(&ic, "hmac-sha2-256");
+    buf_put_sstr(&ic, "hmac-sha2-256");
+    buf_put_sstr(&ic, "none");
+    buf_put_sstr(&ic, "none");
+    buf_put_sstr(&ic, "");
+    buf_put_sstr(&ic, "");
+    buf_put_u8(&ic, 0);
+    buf_put_u32(&ic, 0);
+    if (tr_send_packet(tr, ic.data, ic.len) != 0) {
+        buf_free(&ic);
+        return -1;
+    }
+    struct Buf is;
+    buf_init(&is);
+    if (tr_wait_msg(tr, SSH_MSG_KEXINIT, &is) != 0) {
+        buf_free(&ic);
+        buf_free(&is);
+        return -1;
+    }
+    /* parse server KEXINIT */
+    struct Rd r;
+    rd_init(&r, is.data + 1, is.len - 1);
+    rd_bytes(&r, NULL, 16);
+    CPLUS_NULLABLE const unsigned char *skex = NULL;
+    size_t skex_len = 0;
+    CPLUS_NULLABLE const unsigned char *shk = NULL;
+    size_t shk_len = 0;
+    CPLUS_NULLABLE const unsigned char *sc2s = NULL;
+    size_t sc2s_len = 0;
+    CPLUS_NULLABLE const unsigned char *ss2c = NULL;
+    size_t ss2c_len = 0;
+    if (!rd_str(&r, &skex, &skex_len) || !rd_str(&r, &shk, &shk_len) || !rd_str(&r, &sc2s, &sc2s_len) ||
+        !rd_str(&r, &ss2c, &ss2c_len)) {
+        buf_free(&ic);
+        buf_free(&is);
+        return tr_fail(tr, "malformed KEXINIT from server");
+    }
+    char kex_name[64];
+    char hk_name[64];
+    char c2s_name[64];
+    char s2c_name[64];
+    if (!namelist_pick("curve25519-sha256,curve25519-sha256@libssh.org", skex, skex_len, kex_name, sizeof(kex_name))) {
+        buf_free(&ic);
+        buf_free(&is);
+        return tr_fail(tr, "no common key exchange algorithm (server offered no curve25519-sha256)");
+    }
+    if (!namelist_pick("ssh-ed25519", shk, shk_len, hk_name, sizeof(hk_name))) {
+        buf_free(&ic);
+        buf_free(&is);
+        return tr_fail(tr, "no common host key algorithm (server offered no ssh-ed25519)");
+    }
+    if (!namelist_pick("aes256-gcm@openssh.com,aes128-gcm@openssh.com", sc2s, sc2s_len, c2s_name, sizeof(c2s_name)) ||
+        !namelist_pick("aes256-gcm@openssh.com,aes128-gcm@openssh.com", ss2c, ss2c_len, s2c_name, sizeof(s2c_name))) {
+        buf_free(&ic);
+        buf_free(&is);
+        return tr_fail(tr, "no common cipher (server offered no aes-gcm@openssh.com)");
+    }
+    int keylen = strncmp(c2s_name, "aes256", 6) == 0 ? 32 : 16;
+    int keylen_in = strncmp(s2c_name, "aes256", 6) == 0 ? 32 : 16;
+    tr_debug(tr, "kex: algorithm %s, host key %s, cipher c2s %s / s2c %s", kex_name, hk_name, c2s_name, s2c_name);
+
+    /* ephemeral x25519 */
+    struct CsX25519 x;
+    if (!cs_x25519_generate(&x)) {
+        buf_free(&ic);
+        buf_free(&is);
+        return tr_fail(tr, "x25519 key generation failed");
+    }
+    struct Buf kinit;
+    buf_init(&kinit);
+    buf_put_u8(&kinit, SSH_MSG_KEX_ECDH_INIT);
+    buf_put_str(&kinit, x.pub, 32);
+    int rc = tr_send_packet(tr, kinit.data, kinit.len);
+    buf_free(&kinit);
+    if (rc != 0) {
+        cs_x25519_free(&x);
+        buf_free(&ic);
+        buf_free(&is);
+        return -1;
+    }
+    struct Buf reply;
+    buf_init(&reply);
+    if (tr_wait_msg(tr, SSH_MSG_KEX_ECDH_REPLY, &reply) != 0) {
+        cs_x25519_free(&x);
+        buf_free(&ic);
+        buf_free(&is);
+        buf_free(&reply);
+        return -1;
+    }
+    struct Rd rr;
+    rd_init(&rr, reply.data + 1, reply.len - 1);
+    CPLUS_NULLABLE const unsigned char *ks = NULL;
+    size_t ks_len = 0;
+    CPLUS_NULLABLE const unsigned char *qs = NULL;
+    size_t qs_len = 0;
+    CPLUS_NULLABLE const unsigned char *sig = NULL;
+    size_t sig_len = 0;
+    if (!rd_str(&rr, &ks, &ks_len) || !rd_str(&rr, &qs, &qs_len) || !rd_str(&rr, &sig, &sig_len) || rr.err ||
+        qs_len != 32) {
+        cs_x25519_free(&x);
+        buf_free(&ic);
+        buf_free(&is);
+        buf_free(&reply);
+        return tr_fail(tr, "malformed KEX_ECDH_REPLY");
+    }
+    unsigned char shared[32];
+    int shared_ok = cs_x25519_shared(&x, qs, shared);
+    cs_x25519_free(&x);
+    if (!shared_ok) {
+        buf_free(&ic);
+        buf_free(&is);
+        buf_free(&reply);
+        return tr_fail(tr, "x25519 shared secret computation failed");
+    }
+    /* K as mpint, then exchange hash H */
+    struct Buf kmp;
+    buf_init(&kmp);
+    buf_put_mpint(&kmp, shared, 32);
+    struct Buf hashin;
+    buf_init(&hashin);
+    buf_put_sstr(&hashin, tr->local_version);
+    buf_put_sstr(&hashin, tr->remote_version);
+    buf_put_str(&hashin, ic.data, ic.len);
+    buf_put_str(&hashin, is.data, is.len);
+    buf_put_str(&hashin, ks, ks_len);
+    buf_put_str(&hashin, x.pub, 32);
+    buf_put_str(&hashin, qs, qs_len);
+    buf_put(&hashin, kmp.data, kmp.len);
+    unsigned char h[32];
+    int hok = cs_sha256(hashin.data, hashin.len, h);
+    buf_free(&hashin);
+    if (!hok) {
+        buf_free(&kmp);
+        buf_free(&ic);
+        buf_free(&is);
+        buf_free(&reply);
+        return tr_fail(tr, "sha256 failed");
+    }
+    if (cssh_verify_host_key_sig(ks, ks_len, h, 32, sig, sig_len) != 0) {
+        buf_free(&kmp);
+        buf_free(&ic);
+        buf_free(&is);
+        buf_free(&reply);
+        return tr_fail(tr, "host key signature verification failed (possible man-in-the-middle)");
+    }
+    if (host_verify_key(verify, ks, ks_len) != 0) {
+        tr_fail(tr, "%s", verify->msg);
+        buf_free(&kmp);
+        buf_free(&ic);
+        buf_free(&is);
+        buf_free(&reply);
+        return -1;
+    }
+    tr_debug(tr, "%s", verify->msg);
+    if (!tr->have_session_id) {
+        memcpy(tr->session_id, h, 32);
+        tr->have_session_id = 1;
+    }
+    /* derive keys */
+    if (!tr_kdf(kmp.data, kmp.len, h, 'C', tr->session_id, tr->out_key, (size_t)keylen) ||
+        !tr_kdf(kmp.data, kmp.len, h, 'D', tr->session_id, tr->in_key, (size_t)keylen_in) ||
+        !tr_kdf(kmp.data, kmp.len, h, 'A', tr->session_id, tr->out_nonce0, 12) ||
+        !tr_kdf(kmp.data, kmp.len, h, 'B', tr->session_id, tr->in_nonce0, 12)) {
+        buf_free(&kmp);
+        buf_free(&ic);
+        buf_free(&is);
+        buf_free(&reply);
+        return tr_fail(tr, "key derivation failed");
+    }
+    tr->out_klen = keylen;
+    tr->in_klen = keylen_in;
+    tr->out_counter = tr_nonce_tail(tr->out_nonce0);
+    tr->in_counter = tr_nonce_tail(tr->in_nonce0);
+    buf_free(&kmp);
+    buf_free(&ic);
+    buf_free(&is);
+    buf_free(&reply);
+    /* NEWKEYS: outgoing switches immediately after our NEWKEYS, incoming after theirs */
+    unsigned char nk = SSH_MSG_NEWKEYS;
+    if (tr_send_packet(tr, &nk, 1) != 0)
+        return -1;
+    tr->out_encrypted = 1;
+    struct Buf got;
+    buf_init(&got);
+    if (tr_wait_msg(tr, SSH_MSG_NEWKEYS, &got) != 0) {
+        buf_free(&got);
+        return -1;
+    }
+    buf_free(&got);
+    tr->in_encrypted = 1;
+    tr->keys_ready = 1;
+    return 0;
+}
+
+/* ---------------- polling ---------------- */
+
+static int tr_poll_fd(struct CsTransport *tr) {
+    while (tr->st.kind == CS_STREAM_CHANNEL)
+        tr = tr->st.outer;
+    return tr->st.fd;
+}
+
+/* True when a channel-backed transport already has bytes buffered below it. */
+static int tr_stream_has_buffered(struct CsTransport *tr) {
+    while (tr->st.kind == CS_STREAM_CHANNEL) {
+        struct CsTransport *o = tr->st.outer;
+        if (o->chans[tr->st.chan].rx.len > 0)
+            return 1;
+        tr = o;
+    }
+    return 0;
+}
+
+/* Reads and dispatches at most one message, waiting up to timeout_ms (0 = poll only). */
+static int tr_pump_once(struct CsTransport *tr, int timeout_ms) {
+    if (!tr_stream_has_buffered(tr)) {
+        int fd = tr_poll_fd(tr);
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int pr = poll(&pfd, 1, timeout_ms);
+        if (pr < 0) {
+            if (errno == EINTR)
+                return 0;
+            return tr_fail(tr, "poll failed: %s", strerror(errno));
+        }
+        if (pr == 0)
+            return 0;
+    }
+    struct Buf msg;
+    buf_init(&msg);
+    int rc = tr_read_message(tr, &msg);
+    if (rc == 0 && msg.len > 0) {
+        int t = msg.data[0];
+        if (t >= 90 && t <= 100)
+            chan_dispatch(tr, t, msg.data + 1, msg.len - 1);
+        else if (t == SSH_MSG_GLOBAL_REQUEST) {
+            struct Rd r;
+            rd_init(&r, msg.data + 1, msg.len - 1);
+            char nm[64];
+            int wr = 0;
+            if (rd_cstr(&r, nm, sizeof(nm)))
+                wr = rd_u8(&r);
+            if (!r.err && wr) {
+                struct Buf b;
+                buf_init(&b);
+                buf_put_u8(&b, SSH_MSG_REQUEST_FAILURE);
+                tr_send_packet(tr, b.data, b.len);
+                buf_free(&b);
+            }
+        } else if (t == SSH_MSG_KEXINIT) {
+            rc = tr_fail(tr, "server requested rekeying (SSH_MSG_KEXINIT); cssh does not support rekey");
+        } else if (t == SSH_MSG_CHANNEL_OPEN) {
+            /* handled by chan_dispatch only when routed as channel range; do it here */
+        } else if (t == 90) {
+            chan_dispatch(tr, t, msg.data + 1, msg.len - 1);
+        } else if (t == 1) {
+            rc = -1;
+        } else {
+            /* ignore other transport messages */
+        }
+    }
+    buf_free(&msg);
+    if (rc != 0)
+        return -1;
+    return 1;
+}
+
+/* Blocks until the channel's open confirmation or failure arrives. */
+static int chan_wait_open(struct CsTransport *tr, uint32_t idx) {
+    struct CsChan *c = &tr->chans[idx];
+    while (!c->open_confirmed && !c->open_failed) {
+        struct Buf tmp;
+        buf_init(&tmp);
+        int rc = tr_read_packet(tr, &tmp);
+        if (rc == 0 && tmp.len > 0)
+            chan_dispatch(tr, tmp.data[0], tmp.data + 1, tmp.len - 1);
+        buf_free(&tmp);
+        if (rc != 0)
+            return -1;
+    }
+    if (c->open_failed)
+        return tr_fail(tr, "channel open failed: %s", c->open_fail_desc);
+    return 0;
+}
+
+static int chan_open_session(struct CsTransport *tr, uint32_t *out_idx) {
+    int idx = chan_alloc(tr);
+    if (idx < 0)
+        return tr_fail(tr, "no free channel slots");
+    struct CsChan *c = &tr->chans[idx];
+    struct Buf b;
+    buf_init(&b);
+    buf_put_u8(&b, SSH_MSG_CHANNEL_OPEN);
+    buf_put_sstr(&b, "session");
+    buf_put_u32(&b, c->local_id);
+    buf_put_u32(&b, c->local_window);
+    buf_put_u32(&b, c->local_max);
+    int rc = tr_send_packet(tr, b.data, b.len);
+    buf_free(&b);
+    if (rc != 0)
+        return -1;
+    if (chan_wait_open(tr, (uint32_t)idx) != 0)
+        return -1;
+    *out_idx = (uint32_t)idx;
+    return 0;
+}
+
+static int chan_send_eof(struct CsTransport *tr, uint32_t idx) {
+    struct CsChan *c = &tr->chans[idx];
+    if (c->sent_eof)
+        return 0;
+    struct Buf b;
+    buf_init(&b);
+    buf_put_u8(&b, SSH_MSG_CHANNEL_EOF);
+    buf_put_u32(&b, c->remote_id);
+    c->sent_eof = 1;
+    int rc = tr_send_packet(tr, b.data, b.len);
+    buf_free(&b);
+    return rc;
+}
+
+static int chan_send_close(struct CsTransport *tr, uint32_t idx) {
+    struct CsChan *c = &tr->chans[idx];
+    if (c->sent_close)
+        return 0;
+    struct Buf b;
+    buf_init(&b);
+    buf_put_u8(&b, SSH_MSG_CHANNEL_CLOSE);
+    buf_put_u32(&b, c->remote_id);
+    c->sent_close = 1;
+    int rc = tr_send_packet(tr, b.data, b.len);
+    buf_free(&b);
+    return rc;
+}
+
+#endif

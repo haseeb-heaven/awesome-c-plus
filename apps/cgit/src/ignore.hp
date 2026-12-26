@@ -1,0 +1,213 @@
+/* .gitignore / .git/info/exclude matching. */
+#ifndef CGIT_IGNORE_HP
+#define CGIT_IGNORE_HP
+
+#include <fnmatch.h>
+
+struct IgnoreRule {
+    char *base; /* directory holding the rule, "" for repo root */
+    char *pat;
+    int negated;
+    int dir_only;
+    int anchored;
+};
+
+struct Ignores {
+    struct IgnoreRule *rules;
+    size_t count;
+    size_t cap;
+};
+
+static void ignores_init(struct Ignores *ig) {
+    ig->rules = (struct IgnoreRule *)0;
+    ig->count = 0u;
+    ig->cap = 0u;
+}
+
+static void ignores_free(struct Ignores *ig) {
+    size_t i;
+    for (i = 0; i < ig->count; i++) {
+        cg_free(ig->rules[i].base);
+        cg_free(ig->rules[i].pat);
+    }
+    cg_free(ig->rules);
+    ignores_init(ig);
+}
+
+static void ignores_add_rule(struct Ignores *ig, const char *base, const char *line) {
+    char *pat;
+    size_t n;
+    int negated = 0;
+    int dir_only = 0;
+    int anchored = 0;
+    const char *p = line;
+    while (*p == ' ' && p[1] != '\0')
+        p++;
+    if (*p == '\0' || *p == '#')
+        return;
+    /* strip trailing whitespace (unescaped) */
+    pat = cg_strdup(p);
+    n = strlen(pat);
+    while (n > 0u && (pat[n - 1u] == ' ' || pat[n - 1u] == '\t' || pat[n - 1u] == '\r')) {
+        if (n >= 2u && pat[n - 2u] == '\\')
+            break;
+        pat[--n] = '\0';
+    }
+    if (n == 0u) {
+        cg_free(pat);
+        return;
+    }
+    if (pat[0] == '!') {
+        negated = 1;
+        memmove(pat, pat + 1, strlen(pat));
+        n -= 1u;
+    }
+    if (n > 0u && pat[n - 1u] == '/') {
+        dir_only = 1;
+        pat[--n] = '\0';
+    }
+    if (n > 0u && pat[0] == '/') {
+        anchored = 1;
+        memmove(pat, pat + 1, strlen(pat));
+        n -= 1u;
+    }
+    if (strchr(pat, '/') != (char *)0)
+        anchored = 1;
+    if (n == 0u) {
+        cg_free(pat);
+        return;
+    }
+    if (ig->count == ig->cap) {
+        size_t next = ig->cap == 0u ? 16u : ig->cap * 2u;
+        ig->rules = (struct IgnoreRule *)cg_realloc(ig->rules, next * sizeof(struct IgnoreRule));
+        ig->cap = next;
+    }
+    ig->rules[ig->count].base = cg_strdup(base);
+    ig->rules[ig->count].pat = pat;
+    ig->rules[ig->count].negated = negated;
+    ig->rules[ig->count].dir_only = dir_only;
+    ig->rules[ig->count].anchored = anchored;
+    ig->count += 1u;
+}
+
+static void ignores_load_file(struct Ignores *ig, const char *base, const char *path) {
+    struct Buf fb;
+    char *text;
+    char *line;
+    buf_init(&fb);
+    if (cg_read_file(path, &fb) != 0) {
+        buf_free(&fb);
+        return;
+    }
+    text = cg_strdup(buf_cstr(&fb));
+    buf_free(&fb);
+    line = text;
+    while (line != (char *)0) {
+        char *nl = strchr(line, '\n');
+        char *next = (char *)0;
+        if (nl != (char *)0) {
+            *nl = '\0';
+            next = nl + 1;
+        }
+        ignores_add_rule(ig, base, line);
+        line = next;
+    }
+    cg_free(text);
+}
+
+/* Loads .git/info/exclude plus every .gitignore in the worktree. */
+static void ignores_load(struct Repo *r, struct Ignores *ig) {
+    ignores_init(ig);
+    if (r->workdir[0] == '\0')
+        return;
+    {
+        char *excl = repo_gitpath(r, "info/exclude");
+        ignores_load_file(ig, "", excl);
+        cg_free(excl);
+    }
+    {
+        char *root_gi = repo_workpath(r, ".gitignore");
+        ignores_load_file(ig, "", root_gi);
+        cg_free(root_gi);
+    }
+    {
+        struct StrVec files;
+        size_t i;
+        sv_init(&files);
+        cg_walk_files(r->workdir, &files);
+        for (i = 0; i < files.count; i++) {
+            const char *rel = files.items[i];
+            if (cg_streq(cg_basename(rel), ".gitignore")) {
+                char *full = repo_workpath(r, rel);
+                char *dir = cg_dirname(rel);
+                const char *base = cg_streq(dir, ".") ? "" : dir;
+                ignores_load_file(ig, base, full);
+                cg_free(full);
+                cg_free(dir);
+            }
+        }
+        sv_free(&files);
+    }
+}
+
+/* 1 when a single pattern matches `rel` (already relative to the rule base). */
+static int ignore_rule_matches(const struct IgnoreRule *ru, const char *rel, int is_dir) {
+    char *sub;
+    const char *target;
+    int matched;
+    if (ru->dir_only && !is_dir)
+        return 0;
+    target = rel;
+    if (ru->anchored) {
+        matched = fnmatch(ru->pat, target, 0) == 0;
+    } else {
+        const char *slash = strrchr(rel, '/');
+        target = slash == (const char *)0 ? rel : slash + 1;
+        matched = fnmatch(ru->pat, target, 0) == 0;
+    }
+    sub = (char *)0;
+    (void)sub;
+    return matched;
+}
+
+/* 1 when `relpath` (repo-relative) is ignored. */
+static int ignore_match(const struct Ignores *ig, const char *relpath, int is_dir) {
+    size_t i;
+    int ignored = 0;
+    for (i = 0; i < ig->count; i++) {
+        const struct IgnoreRule *ru = &ig->rules[i];
+        size_t blen = strlen(ru->base);
+        const char *rel;
+        int matched = 0;
+        if (blen > 0u) {
+            if (strncmp(relpath, ru->base, blen) != 0 || relpath[blen] != '/')
+                continue;
+            rel = relpath + blen + 1u;
+        } else {
+            rel = relpath;
+        }
+        if (ignore_rule_matches(ru, rel, is_dir))
+            matched = 1;
+        if (!matched) {
+            /* any ancestor directory matching a rule ignores the path */
+            size_t k;
+            size_t rlen = strlen(rel);
+            for (k = 1u; k < rlen; k++) {
+                if (rel[k] == '/') {
+                    char *anc = cg_strndup(rel, k);
+                    int m = ignore_rule_matches(ru, anc, 1);
+                    cg_free(anc);
+                    if (m) {
+                        matched = 1;
+                        break;
+                    }
+                }
+            }
+        }
+        if (matched)
+            ignored = ru->negated ? 0 : 1;
+    }
+    return ignored;
+}
+
+#endif
