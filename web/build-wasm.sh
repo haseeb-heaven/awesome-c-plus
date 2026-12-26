@@ -29,7 +29,7 @@ CFLAGS=(-O2 -ffreestanding -ffp-contract=off -fno-builtin -nostdinc
         -isystem "$RESOURCE_INCLUDE" -isystem "$SHIM" -w)
 GAME_HEAP=$((24 * 1024 * 1024))
 APP_HEAP=$((48 * 1024 * 1024))
-# 40 MiB: last-drop statics (z-buffer + RGBA) + heap need ~34 MiB
+# 40 MiB: 2D game statics (framebuffer + scratch) + heap
 GAME_MEM_INIT=$((40 * 1024 * 1024))
 GAME_MEM_MAX=$((80 * 1024 * 1024))
 # formula-cplus (3D): 260k-triangle world mesh + scratch mesh + the 960x540
@@ -186,7 +186,7 @@ build_app() { # build_app <name> <src.cp> [include-dir]
   link_wasm "$OUT/$name.wasm" "$obj" "$BUILD/wasm_libc_apps.o" -- "$APP_MEM_INIT" "$APP_MEM_MAX"
 }
 
-GAMES=(last-drop formula snake maze-3d retro-maze-3d pacman doom tic-tac-toe)
+GAMES=(formula snake maze-3d retro-maze-3d pacman doom tic-tac-toe)
 APPS=(uq cpython cplusdb mu cpip)
 need_games_libc=0
 need_apps_libc=0
@@ -202,7 +202,6 @@ fi
 if [ "$need_games_libc" = "1" ]; then
   echo "== games (software framebuffer -> canvas)"
   build_libc "$GAME_HEAP" "$BUILD/wasm_libc_games.o"
-  if want last-drop; then build_core_game last-drop "$ROOT/games/last-drop" "$ROOT/games/last-drop/src/core.hp" "$ROOT/games/last-drop/wasm/lastdrop_wasm.cp"; fi
   if want formula; then build_formula; fi
   if want snake; then build_core_game snake "$ROOT/games/snake" "$ROOT/games/snake/src/core.cp" "$ROOT/games/snake/wasm/snake_wasm.cp"; fi
   if want maze-3d; then build_core_game maze-3d "$ROOT/games/maze-3d" "$ROOT/games/maze-3d/src/core.cp" "$ROOT/games/maze-3d/wasm/maze3d_wasm.cp"; fi
@@ -234,7 +233,7 @@ echo "done -> $OUT"
 python3 - "$OUT" <<'PY'
 import base64, json, os, sys
 out = sys.argv[1]
-names = ["last-drop", "formula", "snake", "maze-3d", "retro-maze-3d", "pacman", "doom",
+names = ["formula", "snake", "maze-3d", "retro-maze-3d", "pacman", "doom",
          "tic-tac-toe", "cgimp", "uq", "cpython", "cplusdb", "mu", "cpip"]
 entries = {}
 for n in names:

@@ -40,7 +40,6 @@ DOOM_SYMBOLS = GAME_SYMBOLS + [
     "cp_px", "cp_py", "cp_audio_ptr", "cp_audio_frames",
 ]
 TARGETS = {
-    "last-drop": GAME_SYMBOLS,
     "formula": GAME_SYMBOLS,
     "snake": GAME_SYMBOLS,
     "maze-3d": GAME_SYMBOLS,

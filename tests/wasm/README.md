@@ -12,7 +12,7 @@ Checks the browser/WASM targets of the showcase:
 - `web/build-wasm.sh` lowers Modern C+ (`c+ --emit-c`) and targets wasm32
   without emscripten,
 - when `node` is on PATH, `smoke.mjs` instantiates every module, renders game
-  frames for last-drop, formula, snake, maze-3d, retro-maze-3d, pacman and
+  frames for formula, snake, maze-3d, retro-maze-3d, pacman and
   tic-tac-toe (distinct pixels, advancing framebuffer hash, audio events;
   tic-tac-toe also exercises `cp_pointer`, the difficulty selector and the
   keyboard cursor) and runs real CLI commands (`uq convert`,

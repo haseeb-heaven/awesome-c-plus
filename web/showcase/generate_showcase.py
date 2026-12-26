@@ -321,6 +321,8 @@ PROJECTS = [
     },
 ]
 
+EXCLUDED_IDS = {"last-drop"}
+
 CATEGORY_ORDER = [
     "Games 3D",
     "CLI & devtools",
@@ -352,6 +354,8 @@ def main() -> int:
     entries = []
 
     for project in PROJECTS:
+        if project["id"] in EXCLUDED_IDS:
+            continue
         entry = {
             "id": project["id"],
             "name": project["name"],
@@ -372,7 +376,7 @@ def main() -> int:
 
     project_ids = {project["id"] for project in PROJECTS}
     for carried in json.loads(DATA_FILE.read_text(encoding="utf-8")):
-        if carried.get("id") in project_ids:
+        if carried.get("id") in project_ids or carried.get("id") in EXCLUDED_IDS:
             continue
         entry = dict(carried)
         entry["origin"] = "c-plus"
