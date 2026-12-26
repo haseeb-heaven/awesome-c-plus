@@ -15,6 +15,7 @@ import json
 import math
 import os
 import re
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -171,15 +172,28 @@ def main():
             best_vp_line = r.strip()
         out["cli_viewport_960x720_ms"] = best_vp
         out["cli_viewport_line"] = best_vp_line
-        ray_small = parse_kv(run("render", scene, tmp / "small.png", "--width", 96, "--height", 72, "--samples", 1, "--no-bvh"))
-        out["c_nobvh_96x72_ms"] = ray_small["ms"]
-        ray_small_bvh = parse_kv(run("render", scene, tmp / "small2.png", "--width", 96, "--height", 72, "--samples", 1))
-        out["c_bvh_96x72_ms"] = ray_small_bvh["ms"]
+        def median_render_ms(width, height, *extra):
+            samples = []
+            for i in range(6):  # one warm-up + median of 5
+                r = parse_kv(run("render", scene, tmp / "med.png", "--width", str(width), "--height", str(height),
+                                 "--samples", 1, *extra))
+                if i > 0:
+                    samples.append(float(r["ms"]))
+            return statistics.median(samples)
+
+        out["c_nobvh_96x72_ms"] = median_render_ms(96, 72, "--no-bvh")
+        out["c_bvh_96x72_ms"] = median_render_ms(96, 72)
         py_w, py_h = 96, 72
-        t0 = time.perf_counter()
-        hits = python_ray_reference(data, py_w, py_h)
-        py_ms = (time.perf_counter() - t0) * 1000.0
-        out["python_rays"] = {"w": py_w, "h": py_h, "ms": py_ms, "hits": hits}
+        py_samples = []
+        hits = 0
+        for i in range(6):  # one warm-up + median of 5
+            t0 = time.perf_counter()
+            hits = python_ray_reference(data, py_w, py_h)
+            dt = (time.perf_counter() - t0) * 1000.0
+            if i > 0:
+                py_samples.append(dt)
+        py_ms = statistics.median(py_samples)
+        out["python_rays"] = {"w": py_w, "h": py_h, "ms": py_ms, "hits": hits, "samples": py_samples}
 
     m = out["mesh"]
     rb = out["raster_big"]
@@ -223,11 +237,15 @@ def main():
     md.append(f"| C+ ray tracer, BVH + shadows + shading, 1 sample | 96x72 | {c_bvh_ms:.1f} ms | {pts / (c_bvh_ms / 1000.0):,.0f} |\n")
     md.append(f"| C+ ray tracer, brute force, 1 sample | 96x72 | {c_nobvh_ms:.1f} ms | {pts / (c_nobvh_ms / 1000.0):,.0f} |\n")
     md.append(f"| Python reference, first hit only | 96x72 | {py['ms']:.1f} ms | {pts / (py['ms'] / 1000.0):,.0f} |\n")
-    md.append(f"\nThe C+ BVH tracer is **{py['ms'] / c_bvh_ms:,.0f}x faster** than the Python reference at the same resolution while also doing "
-              "shadow rays and full Phong shading. Note that process start-up (~20 ms) dominates the CLI timings of the very small renders.\n")
+    md.append(f"\nThe C+ BVH tracer is **{py['ms'] / c_bvh_ms:,.0f}x faster** than the Python reference on the same 96x72 image. "
+              "This is a **combined language + algorithm (BVH) + shading-features comparison**, not a like-for-like language speedup: "
+              "the Python reference is brute force with no shading or shadows, while the C+ number uses the BVH and Phong shading. "
+              f"Against the like-for-like no-BVH C+ brute-force renderer ({c_nobvh_ms:.1f} ms, still with Phong shading and shadows) "
+              f"the ratio is {py['ms'] / c_nobvh_ms:,.0f}x. The headline ratios use the median of 5 runs after one warm-up. "
+              "Note that process start-up (~20 ms) dominates the CLI timings of the very small renders.\n")
     md.append("## Notes\n")
-    md.append("- The timing rows report the best (minimum) observation over repeated runs, since this shared bench machine sees load spikes from other build jobs; "
-              "the mesh and OBJ numbers are small enough to be dominated by cache effects.\n")
+    md.append("- The ray-trace baseline rows are medians of 5 runs after one warm-up; the in-process mesh/raster rows are the best (minimum) of 3 runs, "
+              "since this shared bench machine sees load spikes from other build jobs. The mesh and OBJ numbers are small enough to be dominated by cache effects.\n")
     md.append("- The rasterizer shades every visible pixel per frame in software; a GPU-backed viewport (SDL3 GPU API) would be faster "
               "for very large scenes, and is out of scope for this software-renderer build.\n")
     md.append("- No Blender installation is present on the benchmarking machine, so the baseline here is the Python reference above "

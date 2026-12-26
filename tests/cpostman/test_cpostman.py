@@ -25,6 +25,10 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
+import sys as _sys
+import os as _os
+_sys.path.insert(0, _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))
+from desktop_gate import skip_if_locked, require_desktop
 
 ROOT = Path(__file__).resolve().parents[2]
 PROJECT = ROOT / "apps" / "cpostman"
@@ -531,6 +535,7 @@ class GuiTest(unittest.TestCase):
         return ws
 
     def test_gui_screenshot_png(self):
+        skip_if_locked(self)
         ws = self._ws("ws_gui_shot")
         shot = Path(TMPROOT) / "gui.png"
         r = run_cli(["gui", "--workspace", ws, "--shot", str(shot), "--run"], timeout=60)
@@ -549,6 +554,7 @@ class GuiTest(unittest.TestCase):
         self.assertEqual(hist[0]["url"], f"{BASE}/users")
 
     def test_gui_window_opens_with_title(self):
+        skip_if_locked(self)
         ws = self._ws("ws_gui_window")
         proc = subprocess.Popen([str(BIN), "gui", "--workspace", ws],
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=ENV)

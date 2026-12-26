@@ -68,6 +68,12 @@ public:
     void render(Framebuffer *fb);
     int get_screen(void) { return this->screen; }
     int is_won(void) { return this->won; }
+    float get_x(void) { return this->player_x; }
+    float get_z(void) { return this->player_z; }
+    float get_angle(void) { return this->angle; }
+    float get_stamina(void) { return this->stamina; }
+    float get_seconds_left(void) { return this->seconds_left; }
+    void dbg_warp(float x, float z) { this->player_x = x; this->player_z = z; }
 };
 
 static const char RETRO_MAP[RETRO_MAPH][RETRO_MAPW + 1] = {

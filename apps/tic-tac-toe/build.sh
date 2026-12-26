@@ -18,7 +18,7 @@ else
   exit 1
 fi
 # shellcheck disable=SC2086
-"$CPLUS" build "$DIR/src/main.cp" --release --no-werror $SDL_CFLAGS -o "$DIR/bin/tic-tac-toe" -- $SDL_LIBS -lm
+"$CPLUS" build "$DIR/src/main.cp" --release --sanitize=none --no-werror $SDL_CFLAGS -o "$DIR/bin/tic-tac-toe" -- $SDL_LIBS -lm
 case "$(uname -s)-$(uname -m)" in
   Darwin-arm64)
     mkdir -p "$DIR/dist"

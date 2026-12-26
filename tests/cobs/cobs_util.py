@@ -3,6 +3,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -98,3 +99,18 @@ def wait_for(predicate, timeout=20.0, interval=0.2):
             return value
         time.sleep(interval)
     return None
+
+def screen_locked():
+    """True when the macOS login session is locked (no visible compositor)."""
+    if sys.platform != "darwin":
+        return False
+    import plistlib
+    try:
+        out = subprocess.run(["ioreg", "-n", "Root", "-d1", "-a"],
+                             capture_output=True, timeout=5).stdout
+        return bool(plistlib.loads(out).get("CGSSessionScreenIsLocked"))
+    except Exception:
+        return False
+
+
+LOCKED_REASON = "macOS session is locked (CGSSessionScreenIsLocked); needs a visible desktop"

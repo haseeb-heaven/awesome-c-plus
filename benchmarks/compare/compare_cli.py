@@ -1195,11 +1195,11 @@ def bench_demos():
 # driver
 # --------------------------------------------------------------------------
 
+# cplusdb, rivet-actors and stillroom-backend are not repeated here: each has a
+# canonical measured benchmark in benchmarks/<project>/results.md (different
+# baselines and harnesses), and the two copies disagreed on verdicts.
 ORDER = [
     ("cpython", bench_cpython),
-    ("cplusdb", bench_cplusdb),
-    ("rivet-actors", bench_rivet_actors),
-    ("stillroom-backend", bench_stillroom),
     ("catatui", bench_catatui),
     ("cpip", bench_cpip),
     ("uq", bench_uq),

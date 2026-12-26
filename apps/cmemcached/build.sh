@@ -24,7 +24,7 @@ for arg in "$@"; do
 done
 
 mkdir -p "$PROJECT_DIR/bin"
-"$CPLUS" build "$PROJECT_DIR/src/cmemcached.cp" "$MODE" -o "$PROJECT_DIR/bin/cmemcached"
+"$CPLUS" build "$PROJECT_DIR/src/cmemcached.cp" "$MODE" --sanitize=none -o "$PROJECT_DIR/bin/cmemcached"
 echo "built bin/cmemcached"
 
 if [ "$MODE" = "--release" ]; then

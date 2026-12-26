@@ -6,6 +6,10 @@ import sys
 import time
 import unittest
 from pathlib import Path
+import sys as _sys
+import os as _os
+_sys.path.insert(0, _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))
+from desktop_gate import skip_if_locked, require_desktop
 
 ROOT = Path(__file__).resolve().parents[2]
 PROJECT = ROOT / "apps" / "macos-launcher"
@@ -108,6 +112,7 @@ class LauncherHeadlessTest(unittest.TestCase):
 @unittest.skipUnless(sys.platform == "darwin", "SDL3 GUI test runs on macOS only")
 class LauncherGuiTest(unittest.TestCase):
     def test_panel_shows_and_launches_selected_app(self):
+        skip_if_locked(self)
         proc = subprocess.Popen([str(BIN), "--show", "calculator"],
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         launched = False

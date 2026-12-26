@@ -56,7 +56,7 @@ def rss_kb(cmd):
         if m:
             v = int(m.group(1))
             # macOS /usr/bin/time -l reports bytes; Linux reports KiB. Normalise to KiB.
-            return v // 1024 if v > 10_000_000 else v
+            return v // 1024 if platform.system() == "Darwin" else v
     except Exception:
         pass
     return None
@@ -135,7 +135,9 @@ def main():
             "- Cold start is wall time of a full subprocess run (fork/exec, dynamic link, program, exit).\n"
             "- The mock source exercises the real SSE parser and token writer; it does not open sockets.\n"
             "- Python baseline `py_mu_equiv.py` streams the same mock reply in 4-byte writes with no SSE parsing.\n"
+            "- On a long (24 KB) streamed reply mu is slower than the Python baseline: the mock source re-parses every SSE chunk through the real parser (~113 ms vs ~17 ms). On short prompts mu wins on process start-up.\n"
             f"- Every timing is the median of {N} runs after warm caches.\n"
+            "- Peak RSS is normalised from `/usr/bin/time -l` bytes to KiB on Darwin (Linux reports KiB already).\n"
         )
         (HERE / "results.md").write_text(doc)
         print("wrote", HERE / "results.md")

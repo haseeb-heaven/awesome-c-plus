@@ -12,7 +12,7 @@ Run with `python3 benchmarks/macos-launcher/bench.py`.
 | In-process query latency (`--bench`, 20,000 queries of "chr" over 127 apps) | 3.502 µs/query |
 | GUI cold start (launch → window visible) | 242.2 ms |
 | Idle RSS | 78,624 KB |
-| Idle CPU | 1.5 % (sampled 1.5 s after launch) |
+| Idle CPU | 0.1 % (sampled 1.5 s after launch) |
 
 Raw output:
 

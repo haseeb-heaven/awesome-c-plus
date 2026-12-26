@@ -8,6 +8,10 @@ import time
 import unittest
 import zipfile
 from pathlib import Path
+import sys as _sys
+import os as _os
+_sys.path.insert(0, _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))
+from desktop_gate import skip_if_locked, require_desktop
 
 ROOT = Path(__file__).resolve().parents[2]
 PROJECT = ROOT / "apps" / "theos-reader"
@@ -494,6 +498,7 @@ class TheosGuiTest(TheosBase):
         return data
 
     def test_gui_renders_states(self):
+        skip_if_locked(self)
         main = self.shot("main", "goto:100")
         self.shot("search", "find:fuzzy;jumpmatch")
         self.shot("toc", "toc;select:2")
@@ -513,6 +518,7 @@ class TheosGuiTest(TheosBase):
         self.assertIn("window_h=", settings)
 
     def test_gui_marks_and_library_actions(self):
+        skip_if_locked(self)
         a = Path(self.tmp) / "alpha.txt"
         a.write_text("# Alpha\n\nbody\n")
         self.run_cli("--import", a)
@@ -525,6 +531,7 @@ class TheosGuiTest(TheosBase):
         self.assertGreater(len(lib), 20_000)
 
     def test_window_opens_and_scrolls(self):
+        skip_if_locked(self)
         proc = subprocess.Popen(
             [str(BIN), str(SAMPLE)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=self.env
         )

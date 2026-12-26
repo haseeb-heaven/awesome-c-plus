@@ -464,3 +464,18 @@ Note on baseline availability: the following comparisons are against substitute 
 3. **Consistency gate in CI**: fail if any result is derived from one run or min-only, if units mismatch (e.g. RSS), if a README row has no matching results row, or if a build script for a benchmarked project lacks `--sanitize=none`.
 4. **Fix the specific defects**: A2-BM-001 (mu RSS), A2-BM-002 (cshell-parser boundary), A2-BM-003 (sewing-pattern stale table), A2-BM-004 (cblender ratio), A2-BM-005 (cross-doc contradictions), A2-BM-006..008 (statistic/label mismatches), A2-BM-009 (mu streaming disclosure), A2-BM-010..016 (ratio labels, provenance, baseline substitution).
 
+
+## Phase 2 A2 fix status (2026-12-26)
+
+| Finding | Status | Evidence |
+| --- | --- | --- |
+| A2-BM-001 mu RSS unit bug | Fixed | `benchmarks/mu/bench.py` converts `/usr/bin/time -l` bytes to KiB on Darwin (no magnitude heuristic); regenerated `benchmarks/mu/results.md`: mu 2032 KB vs Python 12928 KB. |
+| A2-BM-002 cshell-parser headline | Partial (results side fixed; README is owned elsewhere) | `benchmarks/cshell-parser/results.md` already reports the like-for-like cold check (281 ms vs dash 62 ms = 4.5x slower); recommended root README rows: original 0.062, C+ 0.281, verdict "C+ slower 4.5x". |
+| A2-BM-003 sewing-pattern stale table | Fixed | `benchmarks/sewing-pattern/bench.py --write` now emits the Markdown table and raw JSON from one run (verified: 8,309.12 ms table == JSON total_ms 8309.119; RSS/CPU/startup all match). |
+| A2-BM-004 cblender conflated ratio | Fixed | `benchmarks/cblender/bench.py` uses median of 5 runs after one warm-up for the C+ BVH, C+ brute-force and Python reference; results.md labels the headline as combined language+algorithm+shading and also reports the no-BVH comparison; regenerated results: C+ BVH 3.7 ms, C+ brute force 58.9 ms, Python 3565.4 ms -> 964x (combined), 61x (no-BVH). Recommended README rows: 3.57 / 0.0037 / "C+ faster 964x (language + BVH combined)". |
+| A2-BM-005 contradictory compare verdicts | Fixed | Removed the duplicated rivet-actors, cplusdb and stillroom-backend rows from `benchmarks/compare/cli.md`, `rows-cli.json` and `compare_cli.py` ORDER so each project's `benchmarks/<project>/results.md` is the single canonical source. |
+| A2-BM-006 cpip median/best wording | Fixed | `benchmarks/cpip/results.md` and `bench.py` now state "best of 7 runs (minimum)" everywhere. |
+| A2-BM-007 crsync prose ratio | Fixed | Prose corrected 4.1x -> 5.1x (matches 4501.7 / 885.5). |
+| A2-BM-008 macos-launcher CPU mismatch | Fixed | Table now 0.1 %, matching raw JSON `idle_cpu_percent: 0.1`. |
+| A2-BM-009 mu streaming note | Partial (results side fixed; README is owned elsewhere) | `benchmarks/mu/bench.py --write` adds a note that the 24 KB mock stream is ~6x slower than the Python baseline (113 ms vs 17 ms) and that peak RSS is normalised per OS. |
+| A2-BM-010..016 broad methodology/labelling | Not fixed here | Cross-project provenance, stat selection across cybenchmarks and root README wording need a coordinated benchmark pass; left for a follow-up. |

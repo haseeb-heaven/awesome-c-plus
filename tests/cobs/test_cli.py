@@ -4,7 +4,12 @@ import subprocess
 
 import pytest
 
-from cobs_util import BIN, PROJECT, ensure_built, run_cobs, run_json
+from cobs_util import BIN, LOCKED_REASON, PROJECT, ensure_built, run_cobs, run_json, screen_locked
+
+
+def _need_desktop():
+    if screen_locked():
+        pytest.skip(LOCKED_REASON)
 
 
 def test_version():
@@ -61,6 +66,7 @@ def test_selftest_json():
 
 
 def test_list_displays_json():
+    _need_desktop()
     proc, payload = run_json("list", "displays", "--json")
     assert proc.returncode == 0
     assert payload["ok"] is True
@@ -76,6 +82,7 @@ def test_list_displays_json():
 
 
 def test_list_displays_table():
+    _need_desktop()
     proc = run_cobs("list")
     assert proc.returncode == 0
     assert "ID" in proc.stdout and "Scale" in proc.stdout
@@ -83,6 +90,7 @@ def test_list_displays_table():
 
 
 def test_list_windows_json():
+    _need_desktop()
     proc, payload = run_json("list", "windows", "--json")
     assert proc.returncode == 0
     assert payload["ok"] is True
@@ -94,6 +102,7 @@ def test_list_windows_json():
 
 
 def test_list_windows_table():
+    _need_desktop()
     proc = run_cobs("list", "windows")
     assert proc.returncode == 0
     assert "App" in proc.stdout and "Title" in proc.stdout
@@ -143,6 +152,7 @@ def test_bad_arguments_json_mode():
 
 
 def test_region_outside_display_is_rejected(tmp_path):
+    _need_desktop()
     out = tmp_path / "r.mp4"
     proc = run_cobs("record", "-o", out, "--region", "0,0,99999,99999", "--json")
     assert proc.returncode == 1
@@ -151,6 +161,7 @@ def test_region_outside_display_is_rejected(tmp_path):
 
 
 def test_unknown_display_is_rejected(tmp_path):
+    _need_desktop()
     out = tmp_path / "d.mp4"
     proc = run_cobs("record", "-o", out, "--display", "424242", "--json")
     assert proc.returncode == 1
@@ -159,6 +170,7 @@ def test_unknown_display_is_rejected(tmp_path):
 
 
 def test_unknown_window_is_rejected(tmp_path):
+    _need_desktop()
     out = tmp_path / "w.mp4"
     proc = run_cobs("record", "-o", out, "--window", "definitely-not-a-window-xyz", "--json")
     assert proc.returncode == 1

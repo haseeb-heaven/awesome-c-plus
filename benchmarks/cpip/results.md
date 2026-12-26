@@ -8,7 +8,7 @@ Measured on this machine: arm64, macOS 27.2.1, Python 3.15.3, C+ 0.3.3-alpha rel
 - Warm cache hit: an unpacked wheel cache (`~/.cache/cpip/unpacked/<key>`) stores the verified file image; a cache-hit install copies those files into a new target without inflating or re-hashing the wheel.
 - Already installed: same wheel version present in the target skips unpacking entirely (`Requirement already satisfied`).
 - Baseline: `benchmarks/cpip/baseline_install.py` — the same algorithm in Python using the stdlib `zipfile` (zlib in C), `hashlib` (OpenSSL SHA-256) and `json`.
-- Each cell is the median of 7 runs after one warm-up; wall time of the whole process (including process start-up). The host was shared with other builds, so absolute times fluctuate by tens of ms; ratios are paired within the same invocation.
+- Each cell is the **best of 7 runs** (the minimum, i.e. the least-contended sample on a shared host) after one warm-up; wall time of the whole process (including process start-up). The host was shared with other builds, so absolute times fluctuate by tens of ms; ratios are paired within the same invocation.
 
 ## Wheels
 

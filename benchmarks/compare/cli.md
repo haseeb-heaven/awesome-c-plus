@@ -7,9 +7,6 @@ Measured on this machine: macOS 27.2.1 / arm64 / Python 3.15.3 / load avg 8.4, 7
 | Name | Binary Size | RAM Usage | Disk Usage | C+ Faster/Slower |
 | --- | --- | --- | --- | --- |
 | cpython | 391.7 KB vs 34.6 KB (11.1x larger) | 32.0 MB vs 17.1 MB (1.9x larger) | 391.7 KB vs 85.8 MB (219.2x smaller) | 2.29x faster |
-| cplusdb | 475.6 KB vs 3.3 MB (6.9x smaller) | 28.2 MB vs 7.4 MB (3.8x larger) | 475.6 KB vs 4.1 MB (8.5x smaller) | 1.20x slower — C+ is slower here |
-| rivet-actors | 363.7 KB vs 34.6 KB (10.0x larger) | 12.4 MB vs 23.2 MB (1.9x smaller) | 363.7 KB vs 85.8 MB (236.0x smaller) | 1.93x faster |
-| stillroom-backend | 344.0 KB vs 34.6 KB (10.0x larger) | 12.0 MB vs 21.1 MB (1.8x smaller) | 344.0 KB vs 85.8 MB (249.6x smaller) | 1.23x faster |
 | catatui | 363.3 KB vs 34.6 KB (10.0x larger) | 12.0 MB vs 16.4 MB (1.4x smaller) | 363.3 KB vs 85.8 MB (236.3x smaller) | 3.83x slower — C+ is slower here |
 | cpip | 417.6 KB vs 34.6 KB (12.5x larger) | 25.4 MB vs 21.9 MB (1.2x larger) | 417.6 KB vs 85.8 MB (205.6x smaller) | 1.79x slower — C+ is slower here |
 | uq | 407.1 KB vs 34.6 KB (11.1x larger) | 158.3 MB vs 117.4 MB (1.3x larger) | 407.1 KB vs 85.8 MB (210.9x smaller) | 1.41x faster |
@@ -40,39 +37,6 @@ Time ratio is the baseline's wall time divided by the C+ wall time on the same w
 - In-process: C+ 2.79 ms vs CPython ast.parse 3.53 ms.
 - Rust lexer baseline (hand-written tokenizer, `rustc -O`): 3.95 ms vs C+ `--tokens` 13.57 ms (0.29x C+ relative to Rust); Rust binary 491448 B.
 - **Notes:** One-shot CLI parse of sample_1000.py (793 lines, 23 KB): C+ `--stats` 13.32 ms vs CPython `ast.parse` in a fresh process 30.52 ms. In-process parse (no start-up): C+ 2.79 ms vs CPython 3.53 ms (1.27x). C+ AST nodes 3448 vs CPython 5246. Rust lexer baseline (hand-written tokenizer, `rustc -O`): 3.95 ms vs C+ `--tokens` 13.57 ms (0.29x C+ relative to Rust); Rust binary 491448 B.
-
-### cplusdb
-
-- **Workload:** Stage 200 records (one CLI call each) + first commit; vs git init + 200 `git add` + `git commit`
-- **Baseline:** git 2.39.1 CLI
-- **Verdict:** 1.20x slower — C+ is slower here (C+ 2712.39 ms vs git 2.39.1 CLI 2257.95 ms); RAM 28.2 MB vs 7.4 MB; binary 475.6 KB vs 3.3 MB; installed footprint 475.6 KB vs 4.1 MB (git 3.29 MB binary + 0.77 MB linked dylibs (2 files)).
-- Batch: C+ 2712 ms vs git 2258 ms (median of 3).
-- Per-op: `set` 8.9 ms vs `git add` 7.4 ms; single-process peak RSS 28896 KB vs 7600 KB.
-- Storage: .cdb 27.8 KB vs .git 51.5 KB.
-- **Notes:** Batch = 200 records staged one CLI call each + first commit, median of 3 batches. Per-op medians: cplusdb `set` 8.9 ms vs `git add` 7.4 ms. Storage after the batch: cplusdb file 28477 B vs git .git 52739 B for the same content (cplusdb is smaller).
-
-### rivet-actors
-
-- **Workload:** 2000 `send` actor messages on one persistent TCP connection with per-message .jsonl log append
-- **Baseline:** Python 3.15 asyncio JSON-lines server (same protocol)
-- **Verdict:** 1.93x faster (C+ 151.45 ms vs Python 3.15 asyncio JSON-lines server (same protocol) 292.26 ms); RAM 12.4 MB vs 23.2 MB; binary 363.7 KB vs 34.6 KB; installed footprint 363.7 KB vs 85.8 MB (python3 executable 0.03 MB + libpython 5.89 MB + stdlib 79.9 MB).
-- Throughput: C+ 13,206 msg/s vs Python asyncio 6,843 msg/s.
-- Per-message median latency: C+ 55 µs vs Python 125 µs.
-- Server RSS after the run: C+ 12672 KB vs Python 23712 KB.
-- **Notes:** 2000 JSON-lines actor messages on one persistent TCP connection, each durably appended to a .jsonl log before the reply. Median of 5 alternating runs; per-message median latency C+ 55 µs vs Python asyncio 125 µs. The Python baseline is a bare asyncio socket loop with the same protocol (no mailboxes, timers or scheduling); the C+ runtime also implements timers, actor state and crash replay, which the Python baseline does not.
-
-### stillroom-backend
-
-- **Workload:** 5000 sequential keep-alive `GET /health` requests on one connection
-- **Baseline:** Python 3.15 ThreadingHTTPServer (same handler)
-- **Verdict:** 1.23x faster (C+ 579.16 ms vs Python 3.15 ThreadingHTTPServer (same handler) 713.40 ms); RAM 12.0 MB vs 21.1 MB; binary 344.0 KB vs 34.6 KB; installed footprint 344.0 KB vs 85.8 MB (python3 executable 0.03 MB + libpython 5.89 MB + stdlib 79.9 MB).
-- Startup: C+ 13.2 ms vs Python 88.6 ms.
-- Idle RSS: C+ 12272 KB vs Python 21600 KB.
-- 8 concurrent connections: C+ 14,963 req/s vs Python 10,515 req/s.
-- Tiny Node v26.15.1 `http` server: 9,400 req/s sequential, 13,788 req/s with 8 connections, RSS 43424 KB, startup 162.9 ms, binary 0.0 MB. A Go 1.21 server was built but its binary aborts on this macOS (dyld: missing LC_UUID).
-- Best-case sequential (min of 5): C+ 9,445 req/s vs Python 8,469 req/s.
-- Server CPU time for the 10,000 requests: C+ 0.46 s vs Python 0.57 s (1.24x C+ faster in CPU work).
-- **Notes:** 5000 sequential keep-alive `GET /health` requests on one connection, median of 5 alternating trials (each trial = fresh server; host load fluctuates, so best-case sequential: C+ 9,445 req/s vs Python 8,469 req/s). Startup to first 200: C+ 13.2 ms vs Python 88.6 ms. 8 concurrent connections: C+ 14,963 req/s vs Python 10,515 req/s. Server CPU time (user+sys) for the 10,000 requests: C+ 0.46 s vs Python 0.57 s. Tiny Node v26.15.1 `http` server: 9,400 req/s sequential, 13,788 req/s with 8 connections, RSS 43424 KB, startup 162.9 ms, binary 0.0 MB. A Go 1.21 server was built but its binary aborts on this macOS (dyld: missing LC_UUID).
 
 ### catatui
 

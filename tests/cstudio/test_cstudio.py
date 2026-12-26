@@ -13,6 +13,10 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+import sys as _sys
+import os as _os
+_sys.path.insert(0, _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))
+from desktop_gate import skip_if_locked, require_desktop
 
 ROOT = Path(__file__).resolve().parents[2]
 PROJECT = ROOT / "apps" / "cstudio"
@@ -536,6 +540,7 @@ class DebuggerTest(unittest.TestCase):
 @unittest.skipUnless(sys.platform == "darwin", "SDL3 GUI launch check runs on macOS only")
 class GuiLaunchTest(unittest.TestCase):
     def test_launches_window_with_project_title(self):
+        skip_if_locked(self)
         if shutil.which("osascript") is None:
             self.skipTest("osascript not available")
         proc = subprocess.Popen([str(BIN), str(SAMPLE)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,

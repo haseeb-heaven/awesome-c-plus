@@ -132,6 +132,20 @@ apps/cedit/bin/cedit --version
 apps/cedit/bin/cedit --help
 ```
 
+
+## Benchmark
+
+Headless HTML export (`cedit --export in.md out.html`) versus pandoc on the
+same input, median of 10 runs (5 for the 40x fixture), in
+[benchmarks/cedit/results.md](../../benchmarks/cedit/results.md):
+
+| Input | Source bytes | cedit (C+) ms | pandoc ms |
+| --- | ---: | ---: | ---: |
+| demo.md | 756 | 6.78 | 40.12 |
+| large.md (40x fixture) | 30,320 | 6.27 | 171.11 |
+
+Reproduce with `python3 benchmarks/cedit/bench.py`.
+
 ## Tests
 
 ```sh
