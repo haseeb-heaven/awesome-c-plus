@@ -1,0 +1,315 @@
+/* In-memory representation of a WebAssembly module for cwasm.
+ *
+ * The decoder (wasm_decode.hp) fills these structures; validation, printing,
+ * statistics and re-encoding all read from them.  All index spaces (functions,
+ * tables, memories, globals) are flattened so imports come first and are
+ * followed by the definitions from the corresponding sections.
+ */
+#ifndef CWASM_WASM_MODULE_HP
+#define CWASM_WASM_MODULE_HP
+
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
+#include "wasm_format.hp"
+
+typedef struct {
+    uint32_t nparams;
+    uint8_t *params;
+    uint32_t nresults;
+    uint8_t *results;
+} WasmFuncType;
+
+typedef struct {
+    char *module;
+    char *name;
+    uint8_t kind;
+    /* func */
+    uint32_t typeidx;
+    /* table */
+    uint8_t reftype;
+    /* table / memory limits */
+    uint32_t min;
+    uint32_t max;
+    uint8_t has_max;
+    uint8_t shared;
+    /* global */
+    uint8_t valtype;
+    uint8_t mut;
+    uint32_t offset; /* file offset of the import entry */
+} WasmImport;
+
+typedef struct {
+    uint8_t reftype;
+    uint32_t min;
+    uint32_t max;
+    uint8_t has_max;
+    uint8_t shared;
+    uint8_t is_import;
+    uint32_t offset;
+} WasmTable;
+
+typedef struct {
+    uint32_t min;
+    uint32_t max;
+    uint8_t has_max;
+    uint8_t shared;
+    uint8_t is_import;
+    uint32_t offset;
+} WasmMemory;
+
+typedef struct {
+    uint8_t type;
+    uint8_t mut;
+    uint8_t is_import;
+    uint32_t init_off; /* absolute file offset of the init expr (defined only) */
+    uint32_t init_len;
+} WasmGlobal;
+
+typedef struct {
+    char *name;
+    uint8_t kind;
+    uint32_t index;
+    uint32_t offset;
+} WasmExport;
+
+typedef struct {
+    uint32_t flags;
+    uint32_t tableidx;
+    uint8_t elemtype; /* VT_FUNCREF / VT_EXTERNREF */
+    uint32_t offset_off;
+    uint32_t offset_len;
+    uint32_t nfuncs;
+    uint32_t *funcidxs;
+    uint32_t nexprs;
+    uint32_t *expr_off;
+    uint32_t *expr_len;
+    uint32_t offset; /* file offset of the segment */
+} WasmElem;
+
+typedef struct {
+    uint32_t flags;
+    uint32_t memidx;
+    uint32_t offset_off;
+    uint32_t offset_len;
+    uint32_t data_off; /* absolute file offset of the payload bytes */
+    uint32_t data_len;
+    uint32_t offset; /* file offset of the segment */
+} WasmData;
+
+typedef struct {
+    uint32_t body_off; /* absolute file offset of the locals decls */
+    uint32_t body_len; /* declared body size */
+    uint32_t code_off; /* absolute file offset of the first instruction */
+    uint32_t code_len; /* body_len - locals header size */
+    uint32_t nlocal_decls;
+    uint32_t total_locals;
+    uint8_t *local_types; /* flattened declared local types */
+} WasmCode;
+
+typedef struct {
+    char *name;
+    uint32_t payload_off;
+    uint32_t payload_len;
+    uint32_t offset;   /* file offset of the section id byte */
+    uint32_t size;     /* total section size including id and length prefix */
+    int after_id;      /* id of the preceding standard section, -1 if before all */
+    int name_section;  /* 1 when the section name is "name" */
+} WasmCustom;
+
+typedef struct {
+    uint32_t subsection;
+    uint32_t idx;
+    uint32_t idx2;
+    char *name;
+} WasmNameEntry;
+
+typedef struct {
+    int present;
+    int valid;
+    char *module_name;
+    WasmNameEntry *entries;
+    uint32_t nentries;
+    uint32_t cap;
+    char error[160];
+} WasmNames;
+
+typedef struct {
+    const uint8_t *bytes;
+    size_t len;
+
+    /* presence flags */
+    int s_type, s_import, s_function, s_table, s_memory, s_global;
+    int s_export, s_start, s_element, s_code, s_data, s_datacount;
+    int has_start;
+    uint32_t code_sec_offset;
+    uint32_t start_func;
+    uint32_t start_offset;
+
+    /* type section */
+    WasmFuncType *types;
+    uint32_t ntypes;
+
+    /* import section */
+    WasmImport *imports;
+    uint32_t nimports;
+    uint32_t n_imported_funcs;
+    uint32_t n_imported_tables;
+    uint32_t n_imported_mems;
+    uint32_t n_imported_globals;
+
+    /* flattened index spaces */
+    uint32_t *func_types;    /* type index per function */
+    uint32_t nfuncs;         /* total, including imported */
+    uint32_t ndefined_funcs;
+    WasmTable *tables;
+    uint32_t ntables;
+    WasmMemory *mems;
+    uint32_t nmems;
+    WasmGlobal *globals;
+    uint32_t nglobals;
+
+    /* export section */
+    WasmExport *exports;
+    uint32_t nexports;
+
+    /* element section */
+    WasmElem *elems;
+    uint32_t nelems;
+
+    /* code section (one per defined function) */
+    WasmCode *codes;
+    uint32_t ncodes;
+
+    /* data section */
+    WasmData *datas;
+    uint32_t ndatas;
+    uint32_t datacount; /* from the data count section when present */
+
+    /* custom sections and name section */
+    WasmCustom *customs;
+    uint32_t ncustoms;
+    WasmNames names;
+
+    /* re-encoding placement: custom section indices grouped after section ids */
+    int has_recode_layout;
+} WasmModule;
+
+static void wasm_module_init(WasmModule *m, const uint8_t *bytes, size_t len) {
+    memset((void *)m, 0, sizeof(WasmModule));
+    m->bytes = bytes;
+    m->len = len;
+}
+
+static char *wasm_strdup(const char *s) {
+    size_t n;
+    char *p;
+    if (s == (const char *)0)
+        return (char *)0;
+    n = strlen(s) + 1;
+    p = (char *)malloc(n);
+    if (p == (char *)0)
+        return (char *)0;
+    memcpy(p, s, n);
+    return p;
+}
+
+static void wasm_names_free(WasmNames *names) {
+    uint32_t i;
+    if (names->module_name != (char *)0)
+        free(names->module_name);
+    for (i = 0; i < names->nentries; i++)
+        free(names->entries[i].name);
+    if (names->entries != (WasmNameEntry *)0)
+        free(names->entries);
+    memset((void *)names, 0, sizeof(WasmNames));
+}
+
+static void wasm_module_free(WasmModule *m) {
+    uint32_t i, j;
+    for (i = 0; i < m->ntypes; i++) {
+        free(m->types[i].params);
+        free(m->types[i].results);
+    }
+    free(m->types);
+    for (i = 0; i < m->nimports; i++) {
+        free(m->imports[i].module);
+        free(m->imports[i].name);
+    }
+    free(m->imports);
+    free(m->func_types);
+    free(m->tables);
+    free(m->mems);
+    free(m->globals);
+    for (i = 0; i < m->nexports; i++)
+        free(m->exports[i].name);
+    free(m->exports);
+    for (i = 0; i < m->nelems; i++) {
+        free(m->elems[i].funcidxs);
+        free(m->elems[i].expr_off);
+        free(m->elems[i].expr_len);
+    }
+    free(m->elems);
+    for (i = 0; i < m->ncodes; i++)
+        free(m->codes[i].local_types);
+    free(m->codes);
+    free(m->datas);
+    for (i = 0; i < m->ncustoms; i++)
+        free(m->customs[i].name);
+    free(m->customs);
+    wasm_names_free(&m->names);
+    (void)j;
+    memset((void *)m, 0, sizeof(WasmModule));
+}
+
+/* ------------------------------------------------------------------ */
+/* Name helpers                                                        */
+/* ------------------------------------------------------------------ */
+static const char *wasm_name_lookup3(const WasmModule *m, uint32_t subsection, uint32_t idx, uint32_t idx2) {
+    uint32_t i;
+    for (i = 0; i < m->names.nentries; i++) {
+        const WasmNameEntry *e = &m->names.entries[i];
+        if (e->subsection == subsection && e->idx == idx && e->idx2 == idx2)
+            return e->name;
+    }
+    return (const char *)0;
+}
+
+static const char *wasm_func_name(const WasmModule *m, uint32_t funcidx) {
+    return wasm_name_lookup3(m, 1, funcidx, 0);
+}
+
+static const char *wasm_type_name(const WasmModule *m, uint32_t idx) {
+    return wasm_name_lookup3(m, 4, idx, 0);
+}
+
+static const char *wasm_table_name(const WasmModule *m, uint32_t idx) {
+    return wasm_name_lookup3(m, 5, idx, 0);
+}
+
+static const char *wasm_memory_name(const WasmModule *m, uint32_t idx) {
+    return wasm_name_lookup3(m, 6, idx, 0);
+}
+
+static const char *wasm_global_name(const WasmModule *m, uint32_t idx) {
+    return wasm_name_lookup3(m, 7, idx, 0);
+}
+
+static const char *wasm_elem_name(const WasmModule *m, uint32_t idx) {
+    return wasm_name_lookup3(m, 8, idx, 0);
+}
+
+static const char *wasm_data_name(const WasmModule *m, uint32_t idx) {
+    return wasm_name_lookup3(m, 9, idx, 0);
+}
+
+static const char *wasm_local_name(const WasmModule *m, uint32_t funcidx, uint32_t localidx) {
+    return wasm_name_lookup3(m, 2, funcidx, localidx);
+}
+
+static const char *wasm_label_name(const WasmModule *m, uint32_t funcidx, uint32_t labelidx) {
+    return wasm_name_lookup3(m, 3, funcidx, labelidx);
+}
+
+#endif

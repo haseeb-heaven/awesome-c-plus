@@ -1,0 +1,985 @@
+/* Human-readable output for cwasm: WAT-like disassembly, inspect, sections,
+ * imports/exports, names, custom-section notes, stats and lookup.
+ */
+#ifndef CWASM_WASM_PRINT_HP
+#define CWASM_WASM_PRINT_HP
+
+#include <stdint.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include "wasm_format.hp"
+#include "wasm_module.hp"
+#include "wasm_decode.hp"
+#include "wasm_validate.hp"
+
+typedef struct {
+    uint8_t id;
+    uint32_t offset;      /* section id byte */
+    uint32_t size;        /* id + length prefix + payload */
+    uint32_t payload_off; /* first payload byte after the size prefix */
+    uint32_t payload_len;
+    const char *name;
+} SecInfo;
+
+static int wasm_scan_sections(const WasmModule *m, SecInfo *list, int max, int *count) {
+    size_t pos = 8;
+    int n = 0;
+    while (pos < m->len) {
+        WasmError local;
+        WasmReader r;
+        uint8_t id;
+        uint32_t size;
+        size_t start = pos;
+        wasm_error_clear(&local);
+        wasm_reader_init(&r, m->bytes, m->len, &local);
+        r.pos = pos;
+        if (wasm_rd_u8(&r, &id) != 0 || wasm_rd_u32(&r, &size) != 0)
+            return -1;
+        if ((size_t)size > m->len - r.pos)
+            return -1;
+        if (n < max) {
+            list[n].id = id;
+            list[n].offset = (uint32_t)start;
+            list[n].size = (uint32_t)(r.pos - start + size);
+            list[n].payload_off = (uint32_t)r.pos;
+            list[n].payload_len = size;
+            list[n].name = wasm_section_name(id);
+        }
+        n++;
+        pos = r.pos + size;
+    }
+    *count = n;
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Formatting helpers                                                  */
+/* ------------------------------------------------------------------ */
+static void wasm_format_params_results(const WasmFuncType *ft, char *buf, size_t cap) {
+    size_t used = 0;
+    uint32_t i;
+    if (ft->nparams > 0) {
+        used += (size_t)snprintf(buf + used, used < cap ? cap - used : 0, "(param");
+        for (i = 0; i < ft->nparams && used < cap; i++)
+            used += (size_t)snprintf(buf + used, cap - used, " %s", wasm_valtype_name(ft->params[i]));
+        used += (size_t)snprintf(buf + used, used < cap ? cap - used : 0, ")");
+    }
+    if (ft->nresults > 0) {
+        used += (size_t)snprintf(buf + used, used < cap ? cap - used : 0, "%s(result", used > 0 ? " " : "");
+        for (i = 0; i < ft->nresults && used < cap; i++)
+            used += (size_t)snprintf(buf + used, cap - used, " %s", wasm_valtype_name(ft->results[i]));
+        used += (size_t)snprintf(buf + used, used < cap ? cap - used : 0, ")");
+    }
+    if (used == 0 && cap > 0)
+        buf[0] = '\0';
+}
+
+static void wasm_format_f32(uint32_t bits, char *buf, size_t cap) {
+    float f;
+    memcpy((void *)&f, &bits, 4);
+    if (isnan(f)) {
+        snprintf(buf, cap, "nan:0x%x", bits & 0x7fffffu);
+    } else if (isinf(f)) {
+        snprintf(buf, cap, "%s", (bits >> 31) ? "-inf" : "inf");
+    } else {
+        snprintf(buf, cap, "%.9g", (double)f);
+    }
+}
+
+static void wasm_format_f64(uint64_t bits, char *buf, size_t cap) {
+    double d;
+    memcpy((void *)&d, &bits, 8);
+    if (isnan(d)) {
+        snprintf(buf, cap, "nan:0x%llx", (unsigned long long)(bits & 0xfffffffffffffULL));
+    } else if (isinf(d)) {
+        snprintf(buf, cap, "%s", (bits >> 63) ? "-inf" : "inf");
+    } else {
+        snprintf(buf, cap, "%.17g", d);
+    }
+}
+
+/* Format one instruction (no offset, no newline) into buf. */
+static int wasm_format_instr(const WasmModule *m, const WasmInstr *in, char *buf, size_t cap) {
+    const WasmOpMeta *meta = in->meta;
+    size_t used = 0;
+    if (meta == (const WasmOpMeta *)0) {
+        snprintf(buf, cap, "<illegal opcode 0x%02x 0x%x>", in->prefix, in->op);
+        return -1;
+    }
+    used += (size_t)snprintf(buf + used, cap - used, "%s", meta->name);
+    switch (meta->imm) {
+        case IMM_NONE:
+            break;
+        case IMM_BLOCKTYPE:
+            if (in->bt_kind == 1) {
+                used += (size_t)snprintf(buf + used, cap - used, " (result %s)", wasm_valtype_name(in->bt_val));
+            } else if (in->bt_kind == 2) {
+                if (in->typeidx < m->ntypes) {
+                    char sig[256];
+                    wasm_format_params_results(&m->types[in->typeidx], sig, sizeof(sig));
+                    used += (size_t)snprintf(buf + used, cap - used, " (type %u) %s", in->typeidx, sig);
+                } else {
+                    used += (size_t)snprintf(buf + used, cap - used, " (type %u)", in->typeidx);
+                }
+            }
+            break;
+        case IMM_LABEL:
+            used += (size_t)snprintf(buf + used, cap - used, " %u", in->labelidx);
+            break;
+        case IMM_FUNCIDX:
+            used += (size_t)snprintf(buf + used, cap - used, " %u", in->funcidx);
+            break;
+        case IMM_TYPEIDX:
+            used += (size_t)snprintf(buf + used, cap - used, " %u", in->typeidx);
+            break;
+        case IMM_TABLEIDX:
+            used += (size_t)snprintf(buf + used, cap - used, " %u", in->tableidx);
+            break;
+        case IMM_MEMIDX:
+            if (in->memidx != 0)
+                used += (size_t)snprintf(buf + used, cap - used, " %u", in->memidx);
+            break;
+        case IMM_GLOBALIDX:
+            used += (size_t)snprintf(buf + used, cap - used, " %u", in->globalidx);
+            break;
+        case IMM_LOCALIDX:
+            used += (size_t)snprintf(buf + used, cap - used, " %u", in->localidx);
+            break;
+        case IMM_DATAIDX:
+            used += (size_t)snprintf(buf + used, cap - used, " %u", in->dataidx);
+            break;
+        case IMM_ELEMIDX:
+            used += (size_t)snprintf(buf + used, cap - used, " %u", in->elemidx);
+            break;
+        case IMM_BRTABLE: {
+            uint32_t i;
+            for (i = 0; i < in->ntargets && used < cap; i++)
+                used += (size_t)snprintf(buf + used, cap - used, " %u", in->targets[i]);
+            used += (size_t)snprintf(buf + used, cap - used, " %u", in->default_target);
+            break;
+        }
+        case IMM_CALL_INDIRECT:
+            used += (size_t)snprintf(buf + used, cap - used, " (type %u)", in->typeidx);
+            if (in->tableidx != 0)
+                used += (size_t)snprintf(buf + used, cap - used, " (table %u)", in->tableidx);
+            break;
+        case IMM_MEMARG:
+        case IMM_MEMARG_LANE: {
+            int natural = wasm_mem_natural_align(in->prefix, in->op);
+            if (in->offset_field != 0)
+                used += (size_t)snprintf(buf + used, cap - used, " offset=%u", in->offset_field);
+            if (natural >= 0 && in->align != (uint32_t)natural)
+                used += (size_t)snprintf(buf + used, cap - used, " align=%u", 1u << (in->align & 31));
+            if (meta->imm == IMM_MEMARG_LANE)
+                used += (size_t)snprintf(buf + used, cap - used, " %u", in->lane);
+            break;
+        }
+        case IMM_I32:
+            used += (size_t)snprintf(buf + used, cap - used, " %d", (int)in->u32);
+            break;
+        case IMM_I64:
+            used += (size_t)snprintf(buf + used, cap - used, " %lld", (long long)in->s64);
+            break;
+        case IMM_F32: {
+            char fbuf[48];
+            wasm_format_f32(in->u32, fbuf, sizeof(fbuf));
+            used += (size_t)snprintf(buf + used, cap - used, " %s", fbuf);
+            break;
+        }
+        case IMM_F64: {
+            char fbuf[48];
+            wasm_format_f64(in->u64, fbuf, sizeof(fbuf));
+            used += (size_t)snprintf(buf + used, cap - used, " %s", fbuf);
+            break;
+        }
+        case IMM_V128: {
+            int k;
+            used += (size_t)snprintf(buf + used, cap - used, " i8x16");
+            for (k = 0; k < 16 && used < cap; k++)
+                used += (size_t)snprintf(buf + used, cap - used, " 0x%02x", in->lanes[k]);
+            break;
+        }
+        case IMM_SHUFFLE: {
+            int k;
+            for (k = 0; k < 16 && used < cap; k++)
+                used += (size_t)snprintf(buf + used, cap - used, " %u", in->lanes[k]);
+            break;
+        }
+        case IMM_LANE:
+            used += (size_t)snprintf(buf + used, cap - used, " %u", in->lane);
+            break;
+        case IMM_SELECT_T:
+            used += (size_t)snprintf(buf + used, cap - used, " (result %s)", wasm_valtype_name(in->valtype));
+            break;
+        case IMM_HEAPTYPE:
+            used += (size_t)snprintf(buf + used, cap - used, " %s", in->valtype == VT_EXTERNREF ? "extern" : "func");
+            break;
+        case IMM_MEM_INIT:
+            used += (size_t)snprintf(buf + used, cap - used, " %u", in->dataidx);
+            if (in->memidx != 0)
+                used += (size_t)snprintf(buf + used, cap - used, " %u", in->memidx);
+            break;
+        case IMM_MEM_COPY:
+            break;
+        case IMM_TABLE_INIT:
+            used += (size_t)snprintf(buf + used, cap - used, " %u", in->elemidx);
+            if (in->tableidx != 0)
+                used += (size_t)snprintf(buf + used, cap - used, " %u", in->tableidx);
+            break;
+        case IMM_TABLE_COPY:
+            if (in->tableidx != 0 || in->tableidx2 != 0)
+                used += (size_t)snprintf(buf + used, cap - used, " %u %u", in->tableidx, in->tableidx2);
+            break;
+        default:
+            break;
+    }
+    return 0;
+}
+
+/* Format a constant expression as "instr; instr; ..." without the final end. */
+static void wasm_format_expr(const WasmModule *m, uint32_t off, uint32_t len, char *buf, size_t cap) {
+    WasmReader r;
+    WasmError local;
+    size_t used = 0;
+    int first = 1;
+    wasm_error_clear(&local);
+    wasm_reader_init(&r, m->bytes, m->len, &local);
+    r.pos = off;
+    r.limit = off + len;
+    buf[0] = '\0';
+    while (r.pos < r.limit) {
+        WasmInstr in;
+        char ibuf[160];
+        if (wasm_decode_instr(&r, &in) != 0)
+            break;
+        if (in.prefix == 0 && in.op == 0x0b) {
+            wasm_instr_free(&in);
+            break;
+        }
+        if (wasm_format_instr(m, &in, ibuf, sizeof(ibuf)) == 0) {
+            used += (size_t)snprintf(buf + used, used < cap ? cap - used : 0, "%s%s", first ? "" : " ", ibuf);
+            first = 0;
+        }
+        wasm_instr_free(&in);
+    }
+    if (used == 0 && cap > 0)
+        snprintf(buf, cap, "<empty>");
+}
+
+static void wasm_print_escaped(FILE *out, const uint8_t *p, uint32_t n) {
+    uint32_t i;
+    fputc('"', out);
+    for (i = 0; i < n; i++) {
+        uint8_t c = p[i];
+        if (c == '"' || c == '\\') {
+            fputc('\\', out);
+            fputc((int)c, out);
+        } else if (c >= 0x20 && c < 0x7f) {
+            fputc((int)c, out);
+        } else {
+            fprintf(out, "\\%02x", c);
+        }
+    }
+    fputc('"', out);
+}
+
+/* ------------------------------------------------------------------ */
+/* Commands                                                            */
+/* ------------------------------------------------------------------ */
+static void wasm_cmd_sections(const WasmModule *m, FILE *out) {
+    SecInfo list[256];
+    int n = 0, i;
+    if (wasm_scan_sections(m, list, 256, &n) != 0) {
+        fprintf(out, "error: could not scan sections\n");
+        return;
+    }
+    fprintf(out, "%-4s %-10s %10s %10s  %s\n", "ID", "SECTION", "OFFSET", "SIZE", "DETAIL");
+    for (i = 0; i < n; i++) {
+        const SecInfo *s = &list[i];
+        char detail[128];
+        detail[0] = '\0';
+        if (s->id == SEC_CUSTOM) {
+            uint32_t k;
+            for (k = 0; k < m->ncustoms; k++) {
+                if (m->customs[k].offset == s->offset) {
+                    snprintf(detail, sizeof(detail), "\"%s\" (%u bytes)", m->customs[k].name, m->customs[k].payload_len);
+                    break;
+                }
+            }
+        } else if (s->id == SEC_TYPE) {
+            snprintf(detail, sizeof(detail), "%u type(s)", m->ntypes);
+        } else if (s->id == SEC_IMPORT) {
+            snprintf(detail, sizeof(detail), "%u import(s)", m->nimports);
+        } else if (s->id == SEC_FUNCTION) {
+            snprintf(detail, sizeof(detail), "%u function(s)", m->ndefined_funcs);
+        } else if (s->id == SEC_TABLE) {
+            snprintf(detail, sizeof(detail), "%u table(s)", m->ntables - m->n_imported_tables);
+        } else if (s->id == SEC_MEMORY) {
+            snprintf(detail, sizeof(detail), "%u memory(ies)", m->nmems - m->n_imported_mems);
+        } else if (s->id == SEC_GLOBAL) {
+            snprintf(detail, sizeof(detail), "%u global(s)", m->nglobals - m->n_imported_globals);
+        } else if (s->id == SEC_EXPORT) {
+            snprintf(detail, sizeof(detail), "%u export(s)", m->nexports);
+        } else if (s->id == SEC_START) {
+            snprintf(detail, sizeof(detail), "function %u", m->start_func);
+        } else if (s->id == SEC_ELEMENT) {
+            snprintf(detail, sizeof(detail), "%u segment(s)", m->nelems);
+        } else if (s->id == SEC_CODE) {
+            snprintf(detail, sizeof(detail), "%u body(ies)", m->ncodes);
+        } else if (s->id == SEC_DATA) {
+            snprintf(detail, sizeof(detail), "%u segment(s)", m->ndatas);
+        } else if (s->id == SEC_DATACOUNT) {
+            snprintf(detail, sizeof(detail), "%u data segment(s)", m->datacount);
+        }
+        fprintf(out, "%-4u %-10s %10u %10u  %s\n", (unsigned)s->id, s->name, s->offset, s->size, detail);
+    }
+    fprintf(out, "\ntotal: %d section(s), %zu bytes\n", n, m->len);
+}
+
+static void wasm_cmd_types(const WasmModule *m, FILE *out) {
+    uint32_t i;
+    for (i = 0; i < m->ntypes; i++) {
+        char sig[512];
+        const char *nm = wasm_type_name(m, i);
+        wasm_format_params_results(&m->types[i], sig, sizeof(sig));
+        fprintf(out, "type[%u]%s%s%s %s\n", i, nm != (const char *)0 ? " $" : "", nm != (const char *)0 ? nm : "",
+                sig[0] != '\0' ? " " : "", sig[0] != '\0' ? sig : "()");
+    }
+    fprintf(out, "%u type(s)\n", m->ntypes);
+}
+
+static void wasm_cmd_imports(const WasmModule *m, FILE *out) {
+    uint32_t i;
+    if (m->nimports == 0) {
+        fprintf(out, "no imports\n");
+        return;
+    }
+    for (i = 0; i < m->nimports; i++) {
+        const WasmImport *im = &m->imports[i];
+        if (im->kind == EXT_FUNC) {
+            char sig[512];
+            if (im->typeidx < m->ntypes)
+                wasm_format_params_results(&m->types[im->typeidx], sig, sizeof(sig));
+            else
+                snprintf(sig, sizeof(sig), "<unknown type>");
+            fprintf(out, "func \"%s\".\"%s\" (type %u) %s\n", im->module, im->name, im->typeidx, sig);
+        } else if (im->kind == EXT_TABLE) {
+            fprintf(out, "table \"%s\".\"%s\" %s min=%u", im->module, im->name,
+                    wasm_valtype_name(im->reftype), im->min);
+            if (im->has_max)
+                fprintf(out, " max=%u", im->max);
+            fprintf(out, "\n");
+        } else if (im->kind == EXT_MEMORY) {
+            fprintf(out, "memory \"%s\".\"%s\" min=%u", im->module, im->name, im->min);
+            if (im->has_max)
+                fprintf(out, " max=%u", im->max);
+            fprintf(out, "\n");
+        } else if (im->kind == EXT_GLOBAL) {
+            fprintf(out, "global \"%s\".\"%s\" %s%s%s\n", im->module, im->name,
+                    im->mut ? "(mut " : "", wasm_valtype_name(im->valtype), im->mut ? ")" : "");
+        }
+    }
+    fprintf(out, "%u import(s)\n", m->nimports);
+}
+
+static void wasm_cmd_exports(const WasmModule *m, FILE *out) {
+    uint32_t i;
+    if (m->nexports == 0) {
+        fprintf(out, "no exports\n");
+        return;
+    }
+    for (i = 0; i < m->nexports; i++) {
+        const WasmExport *e = &m->exports[i];
+        fprintf(out, "%s \"%s\" -> %s %u", wasm_external_kind_name(e->kind), e->name, wasm_external_kind_name(e->kind), e->index);
+        if (e->kind == EXT_FUNC && e->index < m->nfuncs) {
+            uint32_t t = m->func_types[e->index];
+            char sig[512];
+            if (t < m->ntypes) {
+                wasm_format_params_results(&m->types[t], sig, sizeof(sig));
+                fprintf(out, " %s", sig);
+            }
+        }
+        fprintf(out, "\n");
+    }
+    fprintf(out, "%u export(s)\n", m->nexports);
+}
+
+static void wasm_cmd_functions(const WasmModule *m, FILE *out) {
+    uint32_t i;
+    fprintf(out, "%-6s %-6s %-6s %6s %8s  %s\n", "INDEX", "KIND", "TYPE", "LOCALS", "BYTES", "SIGNATURE");
+    for (i = 0; i < m->nfuncs; i++) {
+        uint32_t t = m->func_types[i];
+        char sig[512];
+        uint32_t locals = 0;
+        uint32_t bytes = 0;
+        if (i < m->n_imported_funcs) {
+            fprintf(out, "%-6u %-6s %-6u %6s %8s  ", i, "import", t, "-", "-");
+        } else {
+            uint32_t ci = i - m->n_imported_funcs;
+            locals = m->codes[ci].total_locals;
+            bytes = m->codes[ci].body_len;
+            fprintf(out, "%-6u %-6s %-6u %6u %8u  ", i, "def", t, locals, bytes);
+        }
+        if (t < m->ntypes) {
+            wasm_format_params_results(&m->types[t], sig, sizeof(sig));
+            fprintf(out, "%s", sig[0] != '\0' ? sig : "()");
+        } else {
+            fprintf(out, "<unknown type %u>", t);
+        }
+        {
+            const char *nm = wasm_func_name(m, i);
+            if (nm != (const char *)0)
+                fprintf(out, "  $%s", nm);
+        }
+        fprintf(out, "\n");
+    }
+    fprintf(out, "%u function(s) (%u imported, %u defined)\n", m->nfuncs, m->n_imported_funcs, m->ndefined_funcs);
+}
+
+static void wasm_print_constexpr_inline(const WasmModule *m, uint32_t off, uint32_t len, FILE *out) {
+    char ebuf[512];
+    wasm_format_expr(m, off, len, ebuf, sizeof(ebuf));
+    fprintf(out, "(%s)", ebuf);
+}
+
+static int wasm_disassemble_function(const WasmModule *m, uint32_t funcidx, FILE *out) {
+    uint32_t ci = funcidx - m->n_imported_funcs;
+    const WasmCode *c;
+    const WasmFuncType *ft;
+    uint32_t t;
+    WasmReader r;
+    WasmError local;
+    int depth = 0;
+    const char *nm;
+    if (funcidx < m->n_imported_funcs || ci >= m->ncodes)
+        return -1;
+    c = &m->codes[ci];
+    t = m->func_types[funcidx];
+    ft = t < m->ntypes ? &m->types[t] : (const WasmFuncType *)0;
+    nm = wasm_func_name(m, funcidx);
+
+    fprintf(out, "  (func ");
+    if (nm != (const char *)0)
+        fprintf(out, "$%s ", nm);
+    fprintf(out, "(;%u;) (type %u)", funcidx, t);
+    if (ft != (const WasmFuncType *)0) {
+        uint32_t i;
+        if (ft->nparams > 0) {
+            fprintf(out, " (param");
+            for (i = 0; i < ft->nparams; i++)
+                fprintf(out, " %s", wasm_valtype_name(ft->params[i]));
+            fprintf(out, ")");
+        }
+        if (ft->nresults > 0) {
+            fprintf(out, " (result");
+            for (i = 0; i < ft->nresults; i++)
+                fprintf(out, " %s", wasm_valtype_name(ft->results[i]));
+            fprintf(out, ")");
+        }
+    }
+    if (c->total_locals > 0) {
+        uint32_t i;
+        fprintf(out, "\n    (local");
+        for (i = 0; i < c->total_locals; i++)
+            fprintf(out, " %s", wasm_valtype_name(c->local_types[i]));
+        fprintf(out, ")");
+    }
+    fprintf(out, "\n");
+
+    wasm_error_clear(&local);
+    wasm_reader_init(&r, m->bytes, m->len, &local);
+    r.pos = c->code_off;
+    r.limit = c->code_off + c->code_len;
+    r.section = "code";
+    while (r.pos < r.limit) {
+        WasmInstr in;
+        char ibuf[256];
+        int is_end;
+        size_t after;
+        if (wasm_decode_instr(&r, &in) != 0)
+            return -1;
+        is_end = (in.prefix == 0 && in.op == 0x0b);
+        after = r.pos;
+        if (is_end) {
+            if (depth == 0) {
+                wasm_instr_free(&in);
+                break;
+            }
+            depth--;
+            if (wasm_format_instr(m, &in, ibuf, sizeof(ibuf)) == 0) {
+                int k;
+                for (k = 0; k < depth; k++) fprintf(out, "  ");
+                fprintf(out, "    %s\n", ibuf);
+            }
+        } else if (in.prefix == 0 && in.op == 0x05) { /* else */
+            int k;
+            for (k = 0; k < depth - 1; k++) fprintf(out, "  ");
+            if (wasm_format_instr(m, &in, ibuf, sizeof(ibuf)) == 0)
+                fprintf(out, "    %s\n", ibuf);
+        } else {
+            int k;
+            for (k = 0; k < depth; k++) fprintf(out, "  ");
+            if (wasm_format_instr(m, &in, ibuf, sizeof(ibuf)) == 0)
+                fprintf(out, "    %s\n", ibuf);
+            if (in.prefix == 0 && (in.op == 0x02 || in.op == 0x03 || in.op == 0x04))
+                depth++;
+        }
+        wasm_instr_free(&in);
+    }
+    fprintf(out, "  )\n");
+    return 0;
+}
+
+static int wasm_cmd_disassemble(const WasmModule *m, int func_filter, FILE *out) {
+    uint32_t i;
+    fprintf(out, "(module");
+    if (m->names.module_name != (char *)0)
+        fprintf(out, " $%s", m->names.module_name);
+    fprintf(out, "\n");
+    for (i = 0; i < m->ntypes; i++) {
+        char sig[512];
+        wasm_format_params_results(&m->types[i], sig, sizeof(sig));
+        fprintf(out, "  (type (;%u;) (func%s%s))\n", i, sig[0] != '\0' ? " " : "", sig[0] != '\0' ? sig : "");
+    }
+    for (i = 0; i < m->nimports; i++) {
+        const WasmImport *im = &m->imports[i];
+        if (im->kind == EXT_FUNC) {
+            char sig[512];
+            wasm_format_params_results(&m->types[im->typeidx], sig, sizeof(sig));
+            fprintf(out, "  (import \"%s\" \"%s\" (func (;%u;) (type %u) %s))\n", im->module, im->name, i, im->typeidx, sig);
+        } else if (im->kind == EXT_TABLE) {
+                fprintf(out, "  (import \"%s\" \"%s\" (table (;%u;) %u", im->module, im->name,
+                    (unsigned)i, im->min);
+            if (im->has_max)
+                fprintf(out, " %u", im->max);
+            fprintf(out, " %s))\n", wasm_valtype_name(im->reftype));
+        } else if (im->kind == EXT_MEMORY) {
+            fprintf(out, "  (import \"%s\" \"%s\" (memory (;%u;) %u", im->module, im->name, (unsigned)i, im->min);
+            if (im->has_max)
+                fprintf(out, " %u", im->max);
+            fprintf(out, "))\n");
+        } else if (im->kind == EXT_GLOBAL) {
+            fprintf(out, "  (import \"%s\" \"%s\" (global (;%u;) %s%s))\n", im->module, im->name, (unsigned)i,
+                    im->mut ? "(mut " : "", wasm_valtype_name(im->valtype));
+        }
+    }
+    for (i = m->n_imported_tables; i < m->ntables; i++) {
+        fprintf(out, "  (table (;%u;) %u", i, m->tables[i].min);
+        if (m->tables[i].has_max)
+            fprintf(out, " %u", m->tables[i].max);
+        fprintf(out, " %s)\n", wasm_valtype_name(m->tables[i].reftype));
+    }
+    for (i = m->n_imported_mems; i < m->nmems; i++) {
+        fprintf(out, "  (memory (;%u;) %u", i, m->mems[i].min);
+        if (m->mems[i].has_max)
+            fprintf(out, " %u", m->mems[i].max);
+        fprintf(out, ")\n");
+    }
+    for (i = m->n_imported_globals; i < m->nglobals; i++) {
+        fprintf(out, "  (global (;%u;) %s%s%s ", i, m->globals[i].mut ? "(mut " : "",
+                wasm_valtype_name(m->globals[i].type), m->globals[i].mut ? ")" : "");
+        wasm_print_constexpr_inline(m, m->globals[i].init_off, m->globals[i].init_len, out);
+        fprintf(out, ")\n");
+    }
+    for (i = 0; i < m->nexports; i++) {
+        fprintf(out, "  (export \"%s\" (%s %u))\n", m->exports[i].name,
+                wasm_external_kind_name(m->exports[i].kind), m->exports[i].index);
+    }
+    if (m->has_start)
+        fprintf(out, "  (start %u)\n", m->start_func);
+    for (i = 0; i < m->nelems; i++) {
+        const WasmElem *e = &m->elems[i];
+        uint32_t j;
+        fprintf(out, "  (elem (;%u;)", i);
+        if (e->flags == 0 || e->flags == 2 || e->flags == 4 || e->flags == 6) {
+            if (e->flags == 2 || e->flags == 6)
+                fprintf(out, "\n    (table %u)", e->tableidx);
+            fprintf(out, "\n    ");
+            wasm_print_constexpr_inline(m, e->offset_off, e->offset_len, out);
+        }
+        if (e->flags >= 4) {
+            fprintf(out, " %s\n   ", e->elemtype == VT_EXTERNREF ? "externref" : "funcref");
+            for (j = 0; j < e->nexprs; j++) {
+                fprintf(out, " ");
+                wasm_print_constexpr_inline(m, e->expr_off[j], e->expr_len[j], out);
+            }
+        } else {
+            fprintf(out, " func");
+            for (j = 0; j < e->nfuncs; j++)
+                fprintf(out, " %u", e->funcidxs[j]);
+        }
+        fprintf(out, ")\n");
+    }
+    for (i = 0; i < m->ncodes; i++) {
+        uint32_t fi = m->n_imported_funcs + i;
+        if (func_filter >= 0 && (uint32_t)func_filter != fi)
+            continue;
+        if (wasm_disassemble_function(m, fi, out) != 0) {
+            fprintf(out, "  ;; error decoding function %u\n", fi);
+        }
+    }
+    for (i = 0; i < m->ndatas; i++) {
+        const WasmData *d = &m->datas[i];
+        fprintf(out, "  (data (;%u;)", i);
+        if (d->flags == 0 || d->flags == 2) {
+            if (d->flags == 2)
+                fprintf(out, " (memory %u)", d->memidx);
+            fprintf(out, " ");
+            wasm_print_constexpr_inline(m, d->offset_off, d->offset_len, out);
+        }
+        fprintf(out, " ");
+        if (d->data_len > 64) {
+            wasm_print_escaped(out, m->bytes + d->data_off, 32);
+            fprintf(out, " ... (%u bytes total)", d->data_len);
+        } else {
+            wasm_print_escaped(out, m->bytes + d->data_off, d->data_len);
+        }
+        fprintf(out, ")\n");
+    }
+    for (i = 0; i < m->ncustoms; i++) {
+        if (m->customs[i].name_section)
+            continue;
+        fprintf(out, "  ;; custom section \"%s\" (%u bytes)\n", m->customs[i].name, m->customs[i].payload_len);
+    }
+    fprintf(out, ")\n");
+    return 0;
+}
+
+static void wasm_cmd_names(const WasmModule *m, int func_filter, FILE *out) {
+    uint32_t i;
+    if (!m->names.present) {
+        fprintf(out, "no name section present\n");
+        return;
+    }
+    if (!m->names.valid) {
+        fprintf(out, "name section is malformed: %s\n", m->names.error);
+        return;
+    }
+    if (m->names.module_name != (char *)0)
+        fprintf(out, "module name: %s\n", m->names.module_name);
+    for (i = 0; i < m->names.nentries; i++) {
+        const WasmNameEntry *e = &m->names.entries[i];
+        if (e->subsection != 1 && e->subsection != 2 && e->subsection != 3)
+            continue;
+        if (func_filter >= 0 && (int)e->idx != func_filter)
+            continue;
+        if (e->subsection == 1)
+            fprintf(out, "func %u: %s\n", e->idx, e->name);
+        else if (e->subsection == 2)
+            fprintf(out, "func %u local %u: %s\n", e->idx, e->idx2, e->name);
+        else
+            fprintf(out, "func %u label %u: %s\n", e->idx, e->idx2, e->name);
+    }
+    {
+        uint32_t counts[12];
+        memset(counts, 0, sizeof(counts));
+        for (i = 0; i < m->names.nentries; i++) {
+            uint32_t sub = m->names.entries[i].subsection;
+            if (sub < 12)
+                counts[sub]++;
+        }
+        fprintf(out, "names: %u function, %u local, %u label, %u type, %u global, %u data\n",
+                counts[1], counts[2], counts[3], counts[4], counts[7], counts[9]);
+    }
+}
+
+static void wasm_print_producers(const WasmModule *m, const WasmCustom *c, FILE *out) {
+    WasmReader r;
+    WasmError local;
+    uint32_t n, i;
+    wasm_error_clear(&local);
+    wasm_reader_init(&r, m->bytes, m->len, &local);
+    r.pos = c->payload_off;
+    r.limit = c->payload_off + c->payload_len;
+    if (wasm_rd_u32(&r, &n) != 0 || n > 1000) {
+        fprintf(out, "(malformed producers section)\n");
+        return;
+    }
+    fprintf(out, "producers:");
+    for (i = 0; i < n; i++) {
+        char *field = (char *)0;
+        uint32_t k, cnt;
+        if (wasm_rd_name(&r, &field) != 0)
+            return;
+        fprintf(out, "\n  %s:", field);
+        free(field);
+        if (wasm_rd_u32(&r, &cnt) != 0)
+            return;
+        for (k = 0; k < cnt; k++) {
+            char *pn = (char *)0;
+            char *pv = (char *)0;
+            if (wasm_rd_name(&r, &pn) != 0 || wasm_rd_name(&r, &pv) != 0) {
+                free(pn);
+                free(pv);
+                return;
+            }
+            fprintf(out, " %s %s", pn, pv);
+            free(pn);
+            free(pv);
+        }
+    }
+    fprintf(out, "\n");
+}
+
+static void wasm_print_target_features(const WasmModule *m, const WasmCustom *c, FILE *out) {
+    WasmReader r;
+    WasmError local;
+    uint32_t n, i;
+    wasm_error_clear(&local);
+    wasm_reader_init(&r, m->bytes, m->len, &local);
+    r.pos = c->payload_off;
+    r.limit = c->payload_off + c->payload_len;
+    if (wasm_rd_u32(&r, &n) != 0 || n > 1000) {
+        fprintf(out, "(malformed target_features section)\n");
+        return;
+    }
+    fprintf(out, "target_features:");
+    for (i = 0; i < n; i++) {
+        uint8_t prefix;
+        char *name = (char *)0;
+        if (wasm_rd_u8(&r, &prefix) != 0 || wasm_rd_name(&r, &name) != 0)
+            return;
+        fprintf(out, " %c%s", prefix == 0x2b ? '+' : (prefix == 0x2d ? '-' : '?'), name);
+        free(name);
+    }
+    fprintf(out, "\n");
+}
+
+static void wasm_cmd_notes(const WasmModule *m, FILE *out) {
+    uint32_t i;
+    if (m->ncustoms == 0) {
+        fprintf(out, "no custom sections\n");
+        return;
+    }
+    for (i = 0; i < m->ncustoms; i++) {
+        const WasmCustom *c = &m->customs[i];
+        fprintf(out, "custom \"%s\": offset %u, payload %u bytes\n", c->name, c->offset, c->payload_len);
+        if (strcmp(c->name, "producers") == 0)
+            wasm_print_producers(m, c, out);
+        else if (strcmp(c->name, "target_features") == 0)
+            wasm_print_target_features(m, c, out);
+        else if (c->name_section) {
+            if (m->names.valid) {
+                uint32_t k, fn = 0, ln = 0;
+                for (k = 0; k < m->names.nentries; k++) {
+                    if (m->names.entries[k].subsection == 1) fn++;
+                    if (m->names.entries[k].subsection == 2) ln++;
+                }
+                fprintf(out, "  name section:%s%s (%u function name(s), %u local name(s))\n",
+                        m->names.module_name != (char *)0 ? " module " : "",
+                        m->names.module_name != (char *)0 ? m->names.module_name : "",
+                        fn, ln);
+            } else {
+                fprintf(out, "  name section is malformed: %s\n", m->names.error);
+            }
+        } else {
+            uint32_t chars = 0, k;
+            for (k = 0; k < c->payload_len && k < 64; k++) {
+                uint8_t b = m->bytes[c->payload_off + k];
+                if (b >= 0x20 && b < 0x7f)
+                    chars++;
+            }
+            fprintf(out, "  printable bytes in first %u: %u\n", c->payload_len < 64 ? c->payload_len : 64u, chars);
+        }
+    }
+    fprintf(out, "%u custom section(s)\n", m->ncustoms);
+}
+
+typedef struct {
+    char name[64];
+    uint64_t count;
+    uint64_t bytes;
+} OpStat;
+
+static void wasm_cmd_stats(const WasmModule *m, FILE *out) {
+    OpStat *ops = (OpStat *)0;
+    uint32_t nops = 0, capops = 0;
+    uint64_t total_instrs = 0, total_code_bytes = 0;
+    uint32_t i, errors = 0;
+
+    for (i = 0; i < m->ncodes; i++) {
+        WasmReader r;
+        WasmError local;
+        wasm_error_clear(&local);
+        wasm_reader_init(&r, m->bytes, m->len, &local);
+        r.pos = m->codes[i].code_off;
+        r.limit = m->codes[i].code_off + m->codes[i].code_len;
+        r.section = "code";
+        total_code_bytes += m->codes[i].body_len;
+        while (r.pos < r.limit) {
+            WasmInstr in;
+            uint32_t k;
+            if (wasm_decode_instr(&r, &in) != 0) {
+                errors++;
+                break;
+            }
+            total_instrs++;
+            for (k = 0; k < nops; k++) {
+                if (strcmp(ops[k].name, in.meta->name) == 0) {
+                    ops[k].count++;
+                    ops[k].bytes += in.len;
+                    break;
+                }
+            }
+            if (k == nops) {
+                if (nops == capops) {
+                    uint32_t nc = capops != 0 ? capops * 2 : 64;
+                    OpStat *p = (OpStat *)realloc(ops, (size_t)nc * sizeof(OpStat));
+                    if (p == (OpStat *)0) {
+                        wasm_instr_free(&in);
+                        free(ops);
+                        fprintf(out, "out of memory\n");
+                        return;
+                    }
+                    ops = p;
+                    capops = nc;
+                }
+                memset((void *)&ops[nops], 0, sizeof(OpStat));
+                snprintf(ops[nops].name, sizeof(ops[nops].name), "%s", in.meta->name);
+                ops[nops].count = 1;
+                ops[nops].bytes = in.len;
+                nops++;
+            }
+            wasm_instr_free(&in);
+        }
+    }
+
+    fprintf(out, "file size:          %zu bytes\n", m->len);
+    fprintf(out, "types:              %u\n", m->ntypes);
+    fprintf(out, "imports:            %u\n", m->nimports);
+    fprintf(out, "functions:          %u (%u imported, %u defined)\n", m->nfuncs, m->n_imported_funcs, m->ndefined_funcs);
+    fprintf(out, "tables:             %u\n", m->ntables);
+    fprintf(out, "memories:           %u\n", m->nmems);
+    fprintf(out, "globals:            %u\n", m->nglobals);
+    fprintf(out, "exports:            %u\n", m->nexports);
+    fprintf(out, "elements:           %u\n", m->nelems);
+    fprintf(out, "data segments:      %u\n", m->ndatas);
+    fprintf(out, "custom sections:    %u\n", m->ncustoms);
+    fprintf(out, "code bytes:         %llu\n", (unsigned long long)total_code_bytes);
+    fprintf(out, "instructions:       %llu\n", (unsigned long long)total_instrs);
+    if (total_instrs > 0)
+        fprintf(out, "average instr size: %.2f bytes\n", (double)total_code_bytes / (double)total_instrs);
+    if (errors > 0)
+        fprintf(out, "decode errors:      %u\n", errors);
+    fprintf(out, "\ntop opcodes:\n");
+    for (i = 0; i < nops && i < 15; i++) {
+        uint32_t best = i, k;
+        for (k = i + 1; k < nops; k++) {
+            if (ops[k].count > ops[best].count)
+                best = k;
+        }
+        if (best != i) {
+            OpStat tmp = ops[i];
+            ops[i] = ops[best];
+            ops[best] = tmp;
+        }
+        fprintf(out, "  %-24s %8llu  (%5.1f%%)\n", ops[i].name, (unsigned long long)ops[i].count,
+                total_instrs > 0 ? 100.0 * (double)ops[i].count / (double)total_instrs : 0.0);
+    }
+    fprintf(out, "%u distinct opcode(s)\n", nops);
+    free(ops);
+}
+
+static void wasm_cmd_inspect(const WasmModule *m, FILE *out) {
+    uint32_t i;
+    SecInfo list[256];
+    int nsec = 0;
+    fprintf(out, "size:          %zu bytes\n", m->len);
+    fprintf(out, "version:       1 (\\0asm)\n");
+    if (wasm_scan_sections(m, list, 256, &nsec) == 0) {
+        fprintf(out, "sections:      %d (", nsec);
+        for (i = 0; (int)i < nsec; i++) {
+            if (list[i].id == SEC_CUSTOM) {
+                uint32_t k;
+                for (k = 0; k < m->ncustoms; k++) {
+                    if (m->customs[k].offset == list[i].offset) {
+                        fprintf(out, "%scustom:%s", i == 0 ? "" : ", ", m->customs[k].name);
+                        break;
+                    }
+                }
+            } else {
+                fprintf(out, "%s%s", i == 0 ? "" : ", ", list[i].name);
+            }
+        }
+        fprintf(out, ")\n");
+    }
+    fprintf(out, "types:         %u\n", m->ntypes);
+    fprintf(out, "imports:       %u (func %u, table %u, memory %u, global %u)\n", m->nimports,
+            m->n_imported_funcs, m->n_imported_tables, m->n_imported_mems, m->n_imported_globals);
+    fprintf(out, "functions:     %u defined (+%u imported, %u total)\n", m->ndefined_funcs, m->n_imported_funcs, m->nfuncs);
+    fprintf(out, "tables:        %u\n", m->ntables);
+    fprintf(out, "memories:      %u\n", m->nmems);
+    for (i = 0; i < m->nmems; i++) {
+        fprintf(out, "  memory[%u]: min %u pages", i, m->mems[i].min);
+        if (m->mems[i].has_max)
+            fprintf(out, " max %u pages", m->mems[i].max);
+        fprintf(out, "%s\n", m->mems[i].is_import ? " (imported)" : "");
+    }
+    fprintf(out, "globals:       %u\n", m->nglobals);
+    fprintf(out, "exports:       %u\n", m->nexports);
+    for (i = 0; i < m->nexports && i < 12; i++)
+        fprintf(out, "  \"%s\" (%s %u)\n", m->exports[i].name, wasm_external_kind_name(m->exports[i].kind), m->exports[i].index);
+    if (m->nexports > 12)
+        fprintf(out, "  ... %u more\n", m->nexports - 12);
+    if (m->has_start)
+        fprintf(out, "start:         func %u\n", m->start_func);
+    else
+        fprintf(out, "start:         none\n");
+    fprintf(out, "elements:      %u segment(s)\n", m->nelems);
+    fprintf(out, "code:          %u body(ies)\n", m->ncodes);
+    fprintf(out, "data:          %u segment(s)\n", m->ndatas);
+    fprintf(out, "custom:        %u section(s)\n", m->ncustoms);
+    for (i = 0; i < m->ncustoms; i++)
+        fprintf(out, "  \"%s\" (%u bytes)\n", m->customs[i].name, m->customs[i].payload_len);
+}
+
+static void wasm_cmd_lookup(const WasmModule *m, const char *query, FILE *out) {
+    uint32_t i;
+    int found = 0;
+    for (i = 0; i < m->nexports; i++) {
+        if (strcmp(m->exports[i].name, query) == 0) {
+            fprintf(out, "export \"%s\": %s %u\n", m->exports[i].name,
+                    wasm_external_kind_name(m->exports[i].kind), m->exports[i].index);
+            if (m->exports[i].kind == EXT_FUNC && m->exports[i].index < m->nfuncs) {
+                uint32_t t = m->func_types[m->exports[i].index];
+                char sig[512];
+                if (t < m->ntypes) {
+                    wasm_format_params_results(&m->types[t], sig, sizeof(sig));
+                    fprintf(out, "  signature: %s\n", sig[0] != '\0' ? sig : "()");
+                }
+            }
+            found = 1;
+        }
+    }
+    for (i = 0; i < m->names.nentries; i++) {
+        const WasmNameEntry *e = &m->names.entries[i];
+        if (e->subsection == 1 && strcmp(e->name, query) == 0) {
+            uint32_t fidx = e->idx;
+            fprintf(out, "function name \"%s\": func %u", query, fidx);
+            if (fidx < m->nfuncs) {
+                uint32_t t = m->func_types[fidx];
+                char sig[512];
+                if (t < m->ntypes) {
+                    wasm_format_params_results(&m->types[t], sig, sizeof(sig));
+                    fprintf(out, " (type %u) %s", t, sig[0] != '\0' ? sig : "()");
+                }
+            }
+            fprintf(out, "\n");
+            found = 1;
+        }
+    }
+    for (i = 0; i < m->nimports; i++) {
+        if (strcmp(m->imports[i].module, query) == 0 || strcmp(m->imports[i].name, query) == 0) {
+            fprintf(out, "import \"%s\".\"%s\": %s\n", m->imports[i].module, m->imports[i].name,
+                    wasm_external_kind_name(m->imports[i].kind));
+            found = 1;
+        }
+    }
+    if (!found)
+        fprintf(out, "not found: %s\n", query);
+}
+
+#endif
