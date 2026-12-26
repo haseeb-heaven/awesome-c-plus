@@ -1,0 +1,882 @@
+/* File utilities: cat, cp, mv, rm, mkdir, touch. */
+#ifndef CCOREUTILS_UT_FS2_HP
+#define CCOREUTILS_UT_FS2_HP
+
+#include "ut_fs.hp"
+
+/* ============================== cat =================================== */
+
+static int cc_cat(int argc, char **argv) {
+    int number = 0, number_nonblank = 0, show_ends = 0, show_tabs = 0;
+    int squeeze = 0, show_all = 0, show_nonprinting = 0;
+    StrVec files = StrVec();
+    int i;
+    int rc = 0;
+    long line_no = 1;
+    int prev_blank = 0;
+    int end_opts = 0;
+    int plain;
+    files.init();
+    for (i = 1; i < argc; i++) {
+        const char *arg = cc_argv_get(argv, i);
+        if (!end_opts && strcmp(arg, "--") == 0) { end_opts = 1; continue; }
+        if (!end_opts && strcmp(arg, "--help") == 0) {
+            printf("Usage: cat [-bEnsTvA] [file ...]\n");
+            files.drop();
+            return 0;
+        }
+        if (!end_opts && arg[0] == '-' && arg[1] != '\0' && arg[1] != '-') {
+            if (!cc_bundle_allowed(arg, "bEnsTuvA")) {
+                cc_error1("illegal option -- %s", arg);
+                files.drop();
+                return 2;
+            }
+            for (const char *p = arg + 1; *p != '\0'; p++) {
+                if (*p == 'n') number = 1;
+                else if (*p == 'b') number_nonblank = 1;
+                else if (*p == 'E') show_ends = 1;
+                else if (*p == 'T') show_tabs = 1;
+                else if (*p == 's') squeeze = 1;
+                else if (*p == 'A') { show_all = 1; }
+                else if (*p == 'v') show_nonprinting = 1;
+            }
+        } else {
+            files.push(arg);
+        }
+    }
+    if (files.size() == 0u)
+        files.push("-");
+    plain = !(number || number_nonblank || show_ends || show_tabs || squeeze ||
+              show_all || show_nonprinting);
+    for (i = 0; i < (int)files.size(); i++) {
+        const char *path = files.at((size_t)i);
+        FILE *fp;
+        char inbuf[65536];
+        size_t got;
+        int at_start = 1;
+        int cur_blank = 0;
+        Buf outb;
+        outb.init();
+        if (strcmp(path, "-") == 0)
+            fp = stdin;
+        else
+            fp = fopen(path, "rb");
+        if (fp == (FILE *)0) {
+            cc_errno(path);
+            rc = 1;
+            outb.drop();
+            continue;
+        }
+        while ((got = fread(inbuf, 1, sizeof(inbuf), fp)) > 0u) {
+            size_t k;
+            if (plain) {
+                if (cc_stdout(inbuf, got) != 0) {
+                    rc = 1;
+                    break;
+                }
+                continue;
+            }
+            for (k = 0; k < got; k++) {
+                unsigned char c = (unsigned char)inbuf[k];
+                if (at_start) {
+                    if (c == '\n' && squeeze && prev_blank) {
+                        continue;
+                    }
+                    cur_blank = (c == '\n') ? 1 : 0;
+                    if (number_nonblank) {
+                        if (c != '\n') {
+                            char nb[32];
+                            snprintf(nb, sizeof(nb), "%6ld\t", line_no);
+                            outb.append_str(nb);
+                            line_no += 1;
+                        }
+                    } else if (number) {
+                        char nb[32];
+                        snprintf(nb, sizeof(nb), "%6ld\t", line_no);
+                        outb.append_str(nb);
+                        line_no += 1;
+                    }
+                    at_start = 0;
+                }
+                if (c == '\n') {
+                    if (show_ends || show_all)
+                        outb.append_c('$');
+                    outb.append_c('\n');
+                    at_start = 1;
+                    prev_blank = cur_blank;
+                    cur_blank = 0;
+                } else {
+                    cur_blank = 0;
+                    if (c == '\t' && (show_tabs || show_all)) {
+                        outb.append_str("^I");
+                    } else if (c < 32 && (show_nonprinting || show_all)) {
+                        outb.append_c('^');
+                        outb.append_c((char)(c + 64));
+                    } else if (c == 127 && (show_nonprinting || show_all)) {
+                        outb.append_str("^?");
+                    } else if (c >= 128 && (show_nonprinting || show_all)) {
+                        if (c >= 160) {
+                            outb.append_str("M-");
+                            if (c >= 192) outb.append_c((char)(c - 128));
+                            else outb.append_c((char)(c - 128 + 64));
+                        } else {
+                            outb.append_str("M-^");
+                            outb.append_c((char)(c - 128 + 64));
+                        }
+                    } else {
+                        outb.append_c((char)c);
+                    }
+                }
+                if (outb.size() >= 60000u) {
+                    if (cc_stdout(outb.data(), outb.size()) != 0)
+                        rc = 1;
+                    outb.clear();
+                }
+            }
+        }
+        if (outb.size() > 0u) {
+            if (cc_stdout(outb.data(), outb.size()) != 0)
+                rc = 1;
+        }
+        outb.drop();
+        if (fp != stdin)
+            fclose(fp);
+    }
+    files.drop();
+    return rc;
+}
+
+/* ============================== cp ==================================== */
+
+typedef struct CpOpts {
+    int recursive;
+    int force;
+    int no_clobber;
+    int preserve;
+    int verbose;
+} CpOpts;
+
+static int cp_copy_regular(const char *src, const char *dst, const struct stat *sst,
+                           const CpOpts *opts) {
+    FILE *in;
+    FILE *out;
+    char chunk[65536];
+    size_t got;
+    in = fopen(src, "rb");
+    if (in == (FILE *)0) {
+        cc_errno(src);
+        return 1;
+    }
+    out = fopen(dst, "wb");
+    if (out == (FILE *)0) {
+        cc_errno(dst);
+        return 1;
+    }
+    {
+        int failed = 0;
+        while ((got = fread(chunk, 1, sizeof(chunk), in)) > 0u) {
+            if (fwrite(chunk, 1, got, out) != got) {
+                failed = 1;
+                break;
+            }
+        }
+        if (ferror(in) != 0)
+            failed = 1;
+        fclose(in);
+        if (fclose(out) != 0)
+            failed = 1;
+        if (failed) {
+            cc_errno(dst);
+            return 1;
+        }
+    }
+    if (opts->preserve) {
+        struct timeval tv[2];
+        chmod(dst, sst->st_mode & 07777);
+        tv[0].tv_sec = sst->st_atime;
+        tv[0].tv_usec = 0;
+        tv[1].tv_sec = sst->st_mtime;
+        tv[1].tv_usec = 0;
+        utimes(dst, tv);
+    }
+    if (opts->verbose)
+        printf("%s -> %s\n", src, dst);
+    return 0;
+}
+
+static int cp_copy(const char *src, const char *dst, const CpOpts *opts, int depth);
+
+static int cp_into_dir(const char *src, const char *dst, const CpOpts *opts, int depth) {
+    if (cc_is_dir(dst)) {
+        char base[PATH_MAX];
+        char *target;
+        int rc;
+        cc_basename(src, base, sizeof(base));
+        target = cc_join_path(dst, base);
+        if (target == (char *)0)
+            return 1;
+        rc = cp_copy(src, target, opts, depth);
+        stdlib_release(target);
+        return rc;
+    }
+    return cp_copy(src, dst, opts, depth);
+}
+
+static int cp_copy(const char *src, const char *dst, const CpOpts *opts, int depth) {
+    struct stat sst;
+    struct stat dstst;
+    int dst_exists;
+    if (depth > 64) {
+        cc_error1("too many levels of symbolic links: %s", src);
+        return 1;
+    }
+    if (stat(src, &sst) != 0) {
+        cc_errno(src);
+        return 1;
+    }
+    if (S_ISDIR(sst.st_mode)) {
+        DIR *dp;
+        struct dirent *de;
+        int rc = 0;
+        if (!opts->recursive) {
+            cc_error1("%s is a directory (not copied).", src);
+            return 1;
+        }
+        dst_exists = (lstat(dst, &dstst) == 0);
+        if (dst_exists && !S_ISDIR(dstst.st_mode)) {
+            cc_error1("%s: Not a directory", dst);
+            return 1;
+        }
+        if (!dst_exists) {
+            mode_t mode = opts->preserve ? (sst.st_mode & 07777) : 0777;
+            if (mkdir(dst, mode) != 0) {
+                cc_errno(dst);
+                return 1;
+            }
+            if (opts->verbose)
+                printf("%s -> %s\n", src, dst);
+        }
+        dp = opendir(src);
+        if (dp == (DIR *)0) {
+            cc_errno(src);
+            return 1;
+        }
+        while ((de = readdir(dp)) != (struct dirent *)0) {
+            char *sub_src;
+            char *sub_dst;
+            if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
+                continue;
+            sub_src = cc_join_path(src, de->d_name);
+            sub_dst = cc_join_path(dst, de->d_name);
+            if (sub_src == (char *)0 || sub_dst == (char *)0) {
+                rc = 1;
+            } else if (cp_copy(sub_src, sub_dst, opts, depth + 1) != 0) {
+                rc = 1;
+            }
+            if (sub_src != (char *)0) stdlib_release(sub_src);
+            if (sub_dst != (char *)0) stdlib_release(sub_dst);
+        }
+        closedir(dp);
+        if (opts->preserve) {
+            struct timeval tv[2];
+            chmod(dst, sst.st_mode & 07777);
+            tv[0].tv_sec = sst.st_atime;
+            tv[0].tv_usec = 0;
+            tv[1].tv_sec = sst.st_mtime;
+            tv[1].tv_usec = 0;
+            utimes(dst, tv);
+        }
+        return rc;
+    }
+    dst_exists = (lstat(dst, &dstst) == 0);
+    if (dst_exists) {
+        if (dstst.st_dev == sst.st_dev && dstst.st_ino == sst.st_ino) {
+            cc_error1("%s and destination are identical", src);
+            return 1;
+        }
+        if (opts->no_clobber) {
+            if (opts->verbose)
+                printf("%s not overwritten\n", dst);
+            return 0;
+        }
+        if (S_ISDIR(dstst.st_mode)) {
+            char base[PATH_MAX];
+            char *target;
+            int rc;
+            cc_basename(src, base, sizeof(base));
+            target = cc_join_path(dst, base);
+            if (target == (char *)0)
+                return 1;
+            rc = cp_copy(src, target, opts, depth + 1);
+            stdlib_release(target);
+            return rc;
+        }
+        if (opts->force)
+            unlink(dst);
+    }
+    return cp_copy_regular(src, dst, &sst, opts);
+}
+
+static int cc_cp(int argc, char **argv) {
+    CpOpts opts;
+    StrVec args = StrVec();
+    int i;
+    int rc = 0;
+    int end_opts = 0;
+    memset(&opts, 0, sizeof(opts));
+    args.init();
+    for (i = 1; i < argc; i++) {
+        const char *arg = cc_argv_get(argv, i);
+        if (!end_opts && strcmp(arg, "--") == 0) { end_opts = 1; continue; }
+        if (!end_opts && strcmp(arg, "--help") == 0) {
+            printf("Usage: cp [-Rfiprv] source target\n");
+            args.drop();
+            return 0;
+        }
+        if (!end_opts && arg[0] == '-' && arg[1] != '\0' && arg[1] != '-') {
+            if (!cc_bundle_allowed(arg, "Rrfpvn")) {
+                cc_error1("illegal option -- %s", arg);
+                args.drop();
+                return 2;
+            }
+            for (const char *p = arg + 1; *p != '\0'; p++) {
+                if (*p == 'R' || *p == 'r') opts.recursive = 1;
+                else if (*p == 'f') opts.force = 1;
+                else if (*p == 'p') opts.preserve = 1;
+                else if (*p == 'v') opts.verbose = 1;
+                else if (*p == 'n') opts.no_clobber = 1;
+            }
+        } else {
+            args.push(arg);
+        }
+    }
+    if (args.size() < 2u) {
+        fprintf(stderr, "usage: cp [-Rfiprv] source target\n");
+        args.drop();
+        return 2;
+    }
+    {
+        const char *dst = args.at(args.size() - 1u);
+        int dst_is_dir = cc_is_dir(dst);
+        if (args.size() > 2u && !dst_is_dir) {
+            cc_error1("target %s is not a directory", dst);
+            args.drop();
+            return 1;
+        }
+        for (i = 0; i < (int)args.size() - 1; i++) {
+            const char *src = args.at((size_t)i);
+            int r = dst_is_dir ? cp_into_dir(src, dst, &opts, 0)
+                               : cp_copy(src, dst, &opts, 0);
+            if (r != 0)
+                rc = 1;
+        }
+    }
+    args.drop();
+    return rc;
+}
+
+/* ============================== mv ==================================== */
+
+static int rm_remove_tree_internal(const char *path);
+
+static int cc_mv(int argc, char **argv) {
+    CpOpts opts;
+    StrVec args = StrVec();
+    int i;
+    int rc = 0;
+    int end_opts = 0;
+    memset(&opts, 0, sizeof(opts));
+    opts.recursive = 1;
+    args.init();
+    for (i = 1; i < argc; i++) {
+        const char *arg = cc_argv_get(argv, i);
+        if (!end_opts && strcmp(arg, "--") == 0) { end_opts = 1; continue; }
+        if (!end_opts && strcmp(arg, "--help") == 0) {
+            printf("Usage: mv [-fvn] source target\n");
+            args.drop();
+            return 0;
+        }
+        if (!end_opts && arg[0] == '-' && arg[1] != '\0' && arg[1] != '-') {
+            if (!cc_bundle_allowed(arg, "fvn")) {
+                cc_error1("illegal option -- %s", arg);
+                args.drop();
+                return 2;
+            }
+            for (const char *p = arg + 1; *p != '\0'; p++) {
+                if (*p == 'f') opts.force = 1;
+                else if (*p == 'v') opts.verbose = 1;
+                else if (*p == 'n') opts.no_clobber = 1;
+            }
+        } else {
+            args.push(arg);
+        }
+    }
+    if (args.size() < 2u) {
+        fprintf(stderr, "usage: mv [-fvn] source target\n");
+        args.drop();
+        return 2;
+    }
+    {
+        const char *dst = args.at(args.size() - 1u);
+        int dst_is_dir = cc_is_dir(dst);
+        if (args.size() > 2u && !dst_is_dir) {
+            cc_error1("target %s is not a directory", dst);
+            args.drop();
+            return 1;
+        }
+        for (i = 0; i < (int)args.size() - 1; i++) {
+            const char *src = args.at((size_t)i);
+            char *target;
+            char base[PATH_MAX];
+            if (dst_is_dir) {
+                cc_basename(src, base, sizeof(base));
+                target = cc_join_path(dst, base);
+            } else {
+                target = cc_strdup(dst);
+            }
+            if (target == (char *)0) { rc = 1; continue; }
+            {
+                struct stat sst, dstst;
+                int moved = 0;
+                if (lstat(src, &sst) != 0) {
+                    cc_errno(src);
+                    rc = 1;
+                    moved = 1;
+                }
+                if (!moved && opts.no_clobber && lstat(target, &dstst) == 0) {
+                    moved = 1;
+                }
+                if (!moved && opts.force)
+                    unlink(target);
+                if (!moved && rename(src, target) == 0) {
+                    if (opts.verbose)
+                        printf("%s -> %s\n", src, target);
+                    moved = 1;
+                }
+                if (!moved && errno == EXDEV) {
+                    if (cp_copy(src, target, &opts, 0) != 0) {
+                        rc = 1;
+                    } else {
+                        rm_remove_tree_internal(src);
+                        if (opts.verbose)
+                            printf("%s -> %s\n", src, target);
+                    }
+                    moved = 1;
+                }
+                if (!moved) {
+                    cc_errno(src);
+                    rc = 1;
+                }
+            }
+            stdlib_release(target);
+        }
+    }
+    args.drop();
+    return rc;
+}
+
+/* ============================== rm ==================================== */
+
+typedef struct RmOpts {
+    int recursive;
+    int force;
+    int dir_ok;
+    int verbose;
+} RmOpts;
+
+static int rm_path(const char *path, const RmOpts *opts) {
+    struct stat st;
+    if (lstat(path, &st) != 0) {
+        if (opts->force && errno == ENOENT)
+            return 0;
+        cc_errno(path);
+        return 1;
+    }
+    if (S_ISDIR(st.st_mode)) {
+        DIR *dp;
+        struct dirent *de;
+        int rc = 0;
+        if (!opts->recursive) {
+            if (opts->dir_ok) {
+                if (rmdir(path) != 0) {
+                    cc_errno(path);
+                    return 1;
+                }
+                if (opts->verbose)
+                    printf("removed directory '%s'\n", path);
+                return 0;
+            }
+            cc_error1("%s: is a directory", path);
+            return 1;
+        }
+        dp = opendir(path);
+        if (dp == (DIR *)0) {
+            cc_errno(path);
+            return 1;
+        }
+        while ((de = readdir(dp)) != (struct dirent *)0) {
+            char *sub;
+            if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
+                continue;
+            sub = cc_join_path(path, de->d_name);
+            if (sub == (char *)0) {
+                rc = 1;
+                continue;
+            }
+            if (rm_path(sub, opts) != 0)
+                rc = 1;
+            stdlib_release(sub);
+        }
+        closedir(dp);
+        if (rmdir(path) != 0) {
+            if (!(opts->force && errno == ENOENT)) {
+                cc_errno(path);
+                rc = 1;
+            }
+        } else if (opts->verbose) {
+            printf("removed directory '%s'\n", path);
+        }
+        return rc;
+    }
+    if (unlink(path) != 0) {
+        if (opts->force && errno == ENOENT)
+            return 0;
+        cc_errno(path);
+        return 1;
+    }
+    if (opts->verbose)
+        printf("removed '%s'\n", path);
+    return 0;
+}
+
+static int rm_remove_tree_internal(const char *path) {
+    RmOpts opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.recursive = 1;
+    opts.force = 1;
+    return rm_path(path, &opts);
+}
+
+static int cc_rm(int argc, char **argv) {
+    RmOpts opts;
+    StrVec paths = StrVec();
+    int i;
+    int rc = 0;
+    int end_opts = 0;
+    memset(&opts, 0, sizeof(opts));
+    paths.init();
+    for (i = 1; i < argc; i++) {
+        const char *arg = cc_argv_get(argv, i);
+        if (!end_opts && strcmp(arg, "--") == 0) { end_opts = 1; continue; }
+        if (!end_opts && strcmp(arg, "--help") == 0) {
+            printf("Usage: rm [-dfRv] file ...\n");
+            paths.drop();
+            return 0;
+        }
+        if (!end_opts && arg[0] == '-' && arg[1] != '\0' && arg[1] != '-') {
+            if (!cc_bundle_allowed(arg, "Rrfdv")) {
+                cc_error1("illegal option -- %s", arg);
+                paths.drop();
+                return 2;
+            }
+            for (const char *p = arg + 1; *p != '\0'; p++) {
+                if (*p == 'R' || *p == 'r') opts.recursive = 1;
+                else if (*p == 'f') opts.force = 1;
+                else if (*p == 'd') opts.dir_ok = 1;
+                else if (*p == 'v') opts.verbose = 1;
+            }
+        } else {
+            paths.push(arg);
+        }
+    }
+    if (paths.size() == 0u) {
+        if (!opts.force) {
+            fprintf(stderr, "usage: rm [-dfRv] file ...\n");
+            paths.drop();
+            return 2;
+        }
+        paths.drop();
+        return 0;
+    }
+    for (i = 0; i < (int)paths.size(); i++) {
+        const char *p = paths.at((size_t)i);
+        size_t n = strlen(p);
+        if (strcmp(p, "/") == 0 || strcmp(p, ".") == 0 || strcmp(p, "..") == 0 ||
+            (n >= 2u && strcmp(p + n - 2u, "/.") == 0) ||
+            (n >= 3u && strcmp(p + n - 3u, "/..") == 0)) {
+            cc_error1("%s: refusing to remove '.' or '..' or '/'", p);
+            rc = 1;
+            continue;
+        }
+        if (rm_path(p, &opts) != 0)
+            rc = 1;
+    }
+    paths.drop();
+    return rc;
+}
+
+/* ============================== mkdir ================================= */
+
+static int mkdir_one(const char *path, mode_t mode, int parents, int verbose) {
+    struct stat st;
+    if (mkdir(path, mode) == 0) {
+        if (verbose)
+            printf("%s: created directory '%s'\n", cc_prog, path);
+        return 0;
+    }
+    if (errno == EEXIST) {
+        if (parents && stat(path, &st) == 0 && S_ISDIR(st.st_mode))
+            return 0;
+        cc_errno(path);
+        return 1;
+    }
+    if (parents && errno == ENOENT) {
+        char parent[PATH_MAX];
+        size_t n;
+        cc_dirname(path, parent, sizeof(parent));
+        n = strlen(path);
+        if (n > 0u && path[n - 1u] == '/') {
+            /* trailing slash: parent is the path without the final component */
+        }
+        if (strcmp(parent, ".") != 0 && strcmp(parent, path) != 0) {
+            if (mkdir_one(parent, mode, 1, verbose) != 0)
+                return 1;
+        }
+        if (mkdir(path, mode) == 0) {
+            if (verbose)
+                printf("%s: created directory '%s'\n", cc_prog, path);
+            return 0;
+        }
+        if (errno == EEXIST && stat(path, &st) == 0 && S_ISDIR(st.st_mode))
+            return 0;
+    }
+    cc_errno(path);
+    return 1;
+}
+
+static int cc_mkdir(int argc, char **argv) {
+    StrVec paths = StrVec();
+    int parents = 0, verbose = 0;
+    int have_mode = 0;
+    mode_t mode = 0777;
+    int i;
+    int rc = 0;
+    paths.init();
+    for (i = 1; i < argc; i++) {
+        const char *arg = cc_argv_get(argv, i);
+        if (strcmp(arg, "--help") == 0) {
+            printf("Usage: mkdir [-pv] [-m mode] directory ...\n");
+            paths.drop();
+            return 0;
+        }
+        if (strcmp(arg, "-p") == 0) parents = 1;
+        else if (strcmp(arg, "-v") == 0) verbose = 1;
+        else if (strcmp(arg, "-m") == 0 && i + 1 < argc) {
+            unsigned long m;
+            char *end = (char *)0;
+            i += 1;
+            m = strtoul(cc_argv_get(argv, i), &end, 8);
+            if (end == (char *)0 || *end != '\0' || m > 07777u) {
+                cc_error1("invalid mode: %s", cc_argv_get(argv, i));
+                paths.drop();
+                return 2;
+            }
+            mode = (mode_t)m;
+            have_mode = 1;
+        } else if (arg[0] == '-' && arg[1] != '\0') {
+            if (!cc_bundle_allowed(arg, "pv")) {
+                cc_error1("illegal option -- %s", arg);
+                paths.drop();
+                return 2;
+            }
+            for (const char *p = arg + 1; *p != '\0'; p++) {
+                if (*p == 'p') parents = 1;
+                else if (*p == 'v') verbose = 1;
+            }
+        } else {
+            paths.push(arg);
+        }
+    }
+    (void)have_mode;
+    if (paths.size() == 0u) {
+        fprintf(stderr, "usage: mkdir [-pv] [-m mode] directory ...\n");
+        paths.drop();
+        return 2;
+    }
+    for (i = 0; i < (int)paths.size(); i++) {
+        if (mkdir_one(paths.at((size_t)i), mode, parents, verbose) != 0)
+            rc = 1;
+    }
+    paths.drop();
+    return rc;
+}
+
+/* ============================== touch ================================= */
+
+static int touch_parse_stamp(const char *text, struct timespec *ts) {
+    /* [[CC]YY]MMDDhhmm[.ss] */
+    char clean[32];
+    size_t n = strlen(text);
+    int cc = 0, yy = 0, mm = 1, dd = 1, hh = 0, mi = 0, ss = 0;
+    struct tm tmv;
+    time_t t;
+    int pos = 0;
+    if (n < 8u || n > 15u)
+        return -1;
+    memcpy(clean, text, n + 1u);
+    {
+        char *dot = strchr(clean, '.');
+        if (dot != (char *)0) {
+            *dot = '\0';
+            if (strlen(dot + 1) != 2)
+                return -1;
+            ss = atoi(dot + 1);
+            if (ss < 0 || ss > 61) return -1;
+            n = strlen(clean);
+        }
+    }
+    if (n == 8u) {
+        /* MMDDhhmm */
+        if (sscanf(clean, "%2d%2d%2d%2d", &mm, &dd, &hh, &mi) != 4)
+            return -1;
+        {
+            time_t now = time((time_t *)0);
+            struct tm cur;
+            localtime_r(&now, &cur);
+            yy = cur.tm_year + 1900;
+        }
+    } else if (n == 10u) {
+        if (sscanf(clean, "%2d%2d%2d%2d%2d", &yy, &mm, &dd, &hh, &mi) != 5)
+            return -1;
+        yy += (yy < 69) ? 2000 : 1900;
+        if (yy < 1969) yy += 100;
+    } else if (n == 12u) {
+        if (sscanf(clean, "%4d%2d%2d%2d%2d", &cc, &mm, &dd, &hh, &mi) != 5)
+            return -1;
+        yy = cc;
+    } else {
+        return -1;
+    }
+    if (yy < 1969)
+        yy += 2000;
+    if (mm < 1 || mm > 12 || dd < 1 || dd > 31 || hh < 0 || hh > 23 || mi < 0 || mi > 59)
+        return -1;
+    memset(&tmv, 0, sizeof(tmv));
+    tmv.tm_year = yy - 1900;
+    tmv.tm_mon = mm - 1;
+    tmv.tm_mday = dd;
+    tmv.tm_hour = hh;
+    tmv.tm_min = mi;
+    tmv.tm_sec = ss;
+    tmv.tm_isdst = -1;
+    t = mktime(&tmv);
+    ts->tv_sec = t;
+    ts->tv_nsec = 0;
+    (void)pos;
+    return 0;
+}
+
+static int cc_touch(int argc, char **argv) {
+    StrVec paths = StrVec();
+    int no_create = 0, opt_a = 0, opt_m = 0;
+    int have_ref = 0, have_stamp = 0;
+    struct timespec ref_ts;
+    int i;
+    int rc = 0;
+    paths.init();
+    memset(&ref_ts, 0, sizeof(ref_ts));
+    for (i = 1; i < argc; i++) {
+        const char *arg = cc_argv_get(argv, i);
+        if (strcmp(arg, "--help") == 0) {
+            printf("Usage: touch [-acm] [-r file] [-t [[CC]YY]MMDDhhmm[.ss]] file ...\n");
+            paths.drop();
+            return 0;
+        }
+        if (strcmp(arg, "-a") == 0) opt_a = 1;
+        else if (strcmp(arg, "-m") == 0) opt_m = 1;
+        else if (strcmp(arg, "-c") == 0) no_create = 1;
+        else if (strcmp(arg, "-r") == 0 && i + 1 < argc) {
+            struct stat st;
+            i += 1;
+            if (stat(cc_argv_get(argv, i), &st) != 0) {
+                cc_errno(cc_argv_get(argv, i));
+                paths.drop();
+                return 1;
+            }
+            ref_ts.tv_sec = st.st_mtime;
+            ref_ts.tv_nsec = 0;
+            have_ref = 1;
+        } else if (strcmp(arg, "-t") == 0 && i + 1 < argc) {
+            i += 1;
+            if (touch_parse_stamp(cc_argv_get(argv, i), &ref_ts) != 0) {
+                cc_error1("invalid timestamp: %s", cc_argv_get(argv, i));
+                paths.drop();
+                return 1;
+            }
+            have_stamp = 1;
+        } else if (arg[0] == '-' && arg[1] != '\0') {
+            if (!cc_bundle_allowed(arg, "amc")) {
+                cc_error1("illegal option -- %s", arg);
+                paths.drop();
+                return 2;
+            }
+            for (const char *p = arg + 1; *p != '\0'; p++) {
+                if (*p == 'a') opt_a = 1;
+                else if (*p == 'm') opt_m = 1;
+                else if (*p == 'c') no_create = 1;
+            }
+        } else {
+            paths.push(arg);
+        }
+    }
+    if (paths.size() == 0u) {
+        fprintf(stderr, "usage: touch [-acm] file ...\n");
+        paths.drop();
+        return 2;
+    }
+    for (i = 0; i < (int)paths.size(); i++) {
+        const char *path = paths.at((size_t)i);
+        struct stat st;
+        int exists = (stat(path, &st) == 0);
+        struct timespec ts[2];
+        time_t now = time((time_t *)0);
+        if (!exists) {
+            if (no_create)
+                continue;
+            {
+                FILE *fp = fopen(path, "ab");
+                if (fp == (FILE *)0) {
+                    cc_errno(path);
+                    rc = 1;
+                    continue;
+                }
+                fclose(fp);
+            }
+            if (stat(path, &st) != 0)
+                st.st_atime = now;
+        }
+        ts[0].tv_sec = st.st_atime;
+        ts[0].tv_nsec = 0;
+        ts[1].tv_sec = st.st_mtime;
+        ts[1].tv_nsec = 0;
+        if (have_ref || have_stamp) {
+            ts[0] = ref_ts;
+            ts[1] = ref_ts;
+        } else {
+            ts[0].tv_sec = now;
+            ts[1].tv_sec = now;
+        }
+        if (opt_a && !opt_m)
+            ts[1].tv_sec = st.st_mtime;
+        else if (opt_m && !opt_a)
+            ts[0].tv_sec = st.st_atime;
+        if (utimensat(AT_FDCWD, path, ts, 0) != 0) {
+            cc_errno(path);
+            rc = 1;
+        }
+    }
+    paths.drop();
+    return rc;
+}
+
+#endif

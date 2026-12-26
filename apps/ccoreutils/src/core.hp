@@ -1,0 +1,649 @@
+/* Shared runtime helpers for ccoreutils (Modern C+, C+ 0.3.3-alpha).
+ *
+ * Owned containers (StrVec, Buf, SizeVec) use the checked C+ stdlib heap so
+ * allocation failures stay observable and every drop() is deterministic.
+ * No POSIX shims live here: utilities call libc directly.
+ */
+#ifndef CCOREUTILS_CORE_HP
+#define CCOREUTILS_CORE_HP
+
+#include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <fnmatch.h>
+#include <grp.h>
+#include <limits.h>
+#include <pwd.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#ifdef __APPLE__
+#include <sys/mount.h>
+#endif
+#include <sys/time.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+#include "stdlib/error.hp"
+
+#define CC_NAME "ccoreutils"
+#define CC_VERSION "1.0.0"
+
+extern char **environ;
+
+/* Program name used in diagnostics.  The dispatcher sets it to the utility
+ * name invoked (e.g. "ls") so error lines match the system tool. */
+static char cc_prog_buf[64] = "ccoreutils";
+static const char *cc_prog = cc_prog_buf;
+static int cc_exit_status = 0;
+
+static inline const char *cc_argv_get(char **argv, int index) {
+    char *p;
+    __builtin_memcpy(&p, argv + index, sizeof(char *));
+    return p;
+}
+
+static inline void cc_set_prog(const char *name) {
+    size_t n;
+    if (name == (const char *)0 || *name == '\0')
+        return;
+    n = strlen(name);
+    if (n >= sizeof(cc_prog_buf))
+        n = sizeof(cc_prog_buf) - 1u;
+    memcpy(cc_prog_buf, name, n);
+    cc_prog_buf[n] = '\0';
+    cc_prog = cc_prog_buf;
+}
+
+static inline char *cc_strdup(const char *text) {
+    size_t len;
+    char *copy;
+    if (text == (const char *)0)
+        return (char *)0;
+    len = strlen(text);
+    copy = (char *)stdlib_alloc(len + 1u);
+    if (copy == (char *)0)
+        return (char *)0;
+    memcpy(copy, text, len);
+    copy[len] = '\0';
+    return copy;
+}
+
+static inline char *cc_strndup(const char *text, size_t n) {
+    size_t len;
+    char *copy;
+    if (text == (const char *)0)
+        return (char *)0;
+    len = strnlen(text, n);
+    copy = (char *)stdlib_alloc(len + 1u);
+    if (copy == (char *)0)
+        return (char *)0;
+    memcpy(copy, text, len);
+    copy[len] = '\0';
+    return copy;
+}
+
+static inline void cc_error(const char *fmt, const char *a, const char *b) {
+    fprintf(stderr, "%s: ", cc_prog);
+    fprintf(stderr, fmt, a, b);
+    fputc('\n', stderr);
+}
+
+static inline void cc_error1(const char *fmt, const char *a) {
+    fprintf(stderr, "%s: ", cc_prog);
+    fprintf(stderr, fmt, a);
+    fputc('\n', stderr);
+}
+
+static inline void cc_errno(const char *what) {
+    fprintf(stderr, "%s: %s: %s\n", cc_prog, what, strerror(errno));
+}
+
+static inline void cc_warnx(const char *fmt, const char *a) {
+    fprintf(stderr, "%s: ", cc_prog);
+    fprintf(stderr, fmt, a);
+    fputc('\n', stderr);
+}
+
+/* Owned list of NUL-terminated strings. */
+class StrVec {
+    char **items;
+    size_t count;
+    size_t cap;
+
+    void init(void) {
+        this->items = (char **)0;
+        this->count = 0;
+        this->cap = 0;
+    }
+
+    size_t size(void) { return this->count; }
+
+    const char *at(size_t index) {
+        if (index >= this->count)
+            return "";
+        return this->items[index];
+    }
+
+    char *mutable_at(size_t index) {
+        if (index >= this->count)
+            return (char *)0;
+        return this->items[index];
+    }
+
+    int reserve(size_t want) {
+        size_t next;
+        void *grown;
+        if (want <= this->cap)
+            return 0;
+        next = this->cap == 0 ? (size_t)16 : this->cap;
+        while (next < want) {
+            if (next > ((size_t)-1) / 2u)
+                return -1;
+            next *= 2u;
+        }
+        grown = stdlib_realloc(this->items, next * sizeof(char *));
+        if (grown == (void *)0)
+            return -1;
+        this->items = (char **)grown;
+        this->cap = next;
+        return 0;
+    }
+
+    int push_n(const char *text, size_t len) {
+        char *copy;
+        if (this->reserve(this->count + 1u) != 0)
+            return -1;
+        copy = (char *)stdlib_alloc(len + 1u);
+        if (copy == (char *)0)
+            return -1;
+        if (len > 0u)
+            memcpy(copy, text, len);
+        copy[len] = '\0';
+        this->items[this->count] = copy;
+        this->count += 1u;
+        return 0;
+    }
+
+    int push(const char *text) {
+        if (text == (const char *)0)
+            return -1;
+        return this->push_n(text, strlen(text));
+    }
+
+    int set_owned(size_t index, char *text) {
+        if (index >= this->count || text == (char *)0)
+            return -1;
+        stdlib_release(this->items[index]);
+        this->items[index] = text;
+        return 0;
+    }
+
+    /* Takes ownership of an stdlib-allocated string. */
+    int push_owned(char *text) {
+        if (text == (char *)0)
+            return -1;
+        if (this->reserve(this->count + 1u) != 0) {
+            stdlib_release(text);
+            return -1;
+        }
+        this->items[this->count] = text;
+        this->count += 1u;
+        return 0;
+    }
+
+    void clear(void) {
+        size_t i;
+        for (i = 0; i < this->count; i++)
+            stdlib_release(this->items[i]);
+        this->count = 0;
+    }
+
+    void drop(void) {
+        this->clear();
+        if (this->items != (char **)0)
+            stdlib_release(this->items);
+        this->items = (char **)0;
+        this->cap = 0;
+    }
+};
+
+/* Owned growable byte buffer; data() is NUL-terminated once non-empty. */
+class Buf {
+    char *bytes;
+    size_t len;
+    size_t cap;
+
+    void init(void) {
+        this->bytes = (char *)0;
+        this->len = 0;
+        this->cap = 0;
+    }
+
+    size_t size(void) { return this->len; }
+    char *data(void) { return this->bytes; }
+
+    void clear(void) {
+        this->len = 0;
+        if (this->bytes != (char *)0)
+            this->bytes[0] = '\0';
+    }
+
+    int reserve(size_t want) {
+        size_t next;
+        void *grown;
+        if (want <= this->cap)
+            return 0;
+        next = this->cap == 0 ? (size_t)1024 : this->cap;
+        while (next < want) {
+            if (next > ((size_t)-1) / 2u)
+                return -1;
+            next *= 2u;
+        }
+        grown = stdlib_realloc(this->bytes, next);
+        if (grown == (void *)0)
+            return -1;
+        this->bytes = (char *)grown;
+        this->cap = next;
+        return 0;
+    }
+
+    int append(const char *data, size_t n) {
+        if (n == 0u)
+            return 0;
+        if (data == (const char *)0)
+            return -1;
+        if (this->len > ((size_t)-1) - n - 1u)
+            return -1;
+        if (this->reserve(this->len + n + 1u) != 0)
+            return -1;
+        memcpy(this->bytes + this->len, data, n);
+        this->len += n;
+        this->bytes[this->len] = '\0';
+        return 0;
+    }
+
+    int append_c(char c) { return this->append(&c, 1u); }
+
+    int append_str(const char *s) {
+        if (s == (const char *)0)
+            return 0;
+        return this->append(s, strlen(s));
+    }
+
+    int append_format(const char *fmt, const char *a, long long n) {
+        char tmp[1024];
+        int wrote;
+        wrote = snprintf(tmp, sizeof(tmp), fmt, a, n);
+        if (wrote < 0)
+            return -1;
+        if ((size_t)wrote >= sizeof(tmp))
+            wrote = (int)sizeof(tmp) - 1;
+        return this->append(tmp, (size_t)wrote);
+    }
+
+    int read_file(const char *path) {
+        FILE *fp;
+        char chunk[65536];
+        size_t got;
+        if (path == (const char *)0)
+            return -1;
+        fp = fopen(path, "rb");
+        if (fp == (FILE *)0)
+            return -1;
+        while ((got = fread(chunk, 1, sizeof(chunk), fp)) > 0u) {
+            if (this->append(chunk, got) != 0) {
+                fclose(fp);
+                return -1;
+            }
+        }
+        if (ferror(fp) != 0) {
+            fclose(fp);
+            return -1;
+        }
+        fclose(fp);
+        return 0;
+    }
+
+    int read_stream(FILE *fp) {
+        char chunk[65536];
+        size_t got;
+        if (fp == (FILE *)0)
+            return -1;
+        while ((got = fread(chunk, 1, sizeof(chunk), fp)) > 0u) {
+            if (this->append(chunk, got) != 0)
+                return -1;
+        }
+        if (ferror(fp) != 0)
+            return -1;
+        return 0;
+    }
+
+    void drop(void) {
+        if (this->bytes != (char *)0)
+            stdlib_release(this->bytes);
+        this->bytes = (char *)0;
+        this->len = 0;
+        this->cap = 0;
+    }
+};
+
+/* Owned growable array of indices (line numbers, entry indices). */
+class SizeVec {
+    size_t *items;
+    size_t count;
+    size_t cap;
+
+    void init(void) {
+        this->items = (size_t *)0;
+        this->count = 0;
+        this->cap = 0;
+    }
+
+    size_t size(void) { return this->count; }
+
+    size_t at(size_t index) {
+        if (index >= this->count)
+            return 0;
+        return this->items[index];
+    }
+
+    int set(size_t index, size_t value) {
+        if (index >= this->count)
+            return -1;
+        this->items[index] = value;
+        return 0;
+    }
+
+    int push(size_t value) {
+        if (this->count >= this->cap) {
+            size_t next = this->cap == 0 ? (size_t)32 : this->cap * 2u;
+            void *grown = stdlib_realloc(this->items, next * sizeof(size_t));
+            if (grown == (void *)0)
+                return -1;
+            this->items = (size_t *)grown;
+            this->cap = next;
+        }
+        this->items[this->count] = value;
+        this->count += 1u;
+        return 0;
+    }
+
+    void clear(void) { this->count = 0; }
+
+    void drop(void) {
+        if (this->items != (size_t *)0)
+            stdlib_release(this->items);
+        this->items = (size_t *)0;
+        this->count = 0;
+        this->cap = 0;
+    }
+};
+
+/* ---- small parsing helpers ------------------------------------------- */
+
+static inline int cc_parse_long(const char *text, long long *out) {
+    char *end = (char *)0;
+    long long value;
+    if (text == (const char *)0 || *text == '\0' || isspace((unsigned char)*text))
+        return -1;
+    errno = 0;
+    value = strtoll(text, &end, 10);
+    if (errno != 0 || end == text || *end != '\0')
+        return -1;
+    *out = value;
+    return 0;
+}
+
+static inline int cc_parse_double(const char *text, double *out) {
+    char *end = (char *)0;
+    double value;
+    if (text == (const char *)0 || *text == '\0' || isspace((unsigned char)*text))
+        return -1;
+    errno = 0;
+    value = strtod(text, &end);
+    if (errno != 0 || end == text || *end != '\0')
+        return -1;
+    *out = value;
+    return 0;
+}
+
+/* Parse a size with optional c/k/m/g/t (1024-based), b (512-based) suffix. */
+static inline int cc_parse_size(const char *text, unsigned long long *out) {
+    char *end = (char *)0;
+    unsigned long long value;
+    unsigned long long limit = (unsigned long long)-1;
+    if (text == (const char *)0 || *text == '\0' || *text == '-' ||
+        *text == '+' || isspace((unsigned char)*text))
+        return -1;
+    errno = 0;
+    value = strtoull(text, &end, 10);
+    if (errno != 0 || end == text)
+        return -1;
+    if (*end != '\0') {
+        char c = (char)tolower((unsigned char)*end);
+        const char *rest = end + 1;
+        if (c != 'k' && c != 'm' && c != 'g' && c != 't' && c != 'b' &&
+            c != 'c' && c != 'w')
+            return -1;
+        if (rest[0] != '\0' && strcmp(rest, "b") != 0 && strcmp(rest, "ib") != 0)
+            return -1;
+        if (c == 'k') {
+            if (value > (limit >> 10)) return -1;
+            value <<= 10;
+        } else if (c == 'm') {
+            if (value > (limit >> 20)) return -1;
+            value <<= 20;
+        } else if (c == 'g') {
+            if (value > (limit >> 30)) return -1;
+            value <<= 30;
+        } else if (c == 't') {
+            if (value > (limit >> 40)) return -1;
+            value <<= 40;
+        } else if (c == 'b') {
+            if (value > (limit >> 9)) return -1;
+            value <<= 9;
+        }
+    }
+    *out = value;
+    return 0;
+}
+
+/* Human-readable size with one decimal above 1024 (ls -h, du -h, df -h). */
+static inline void cc_human_size(unsigned long long bytes, int base,
+                                 char *out, size_t out_size) {
+    static const char *units = "KMGTPE";
+    double value = (double)bytes;
+    int unit = -1;
+    if (base < 2)
+        base = 1024;
+    while (value >= (double)base && unit < 5) {
+        value /= (double)base;
+        unit += 1;
+    }
+    if (unit < 0) {
+        snprintf(out, out_size, "%llu", bytes);
+        return;
+    }
+    if (value < 10.0)
+        snprintf(out, out_size, "%.1f%c", value, units[unit]);
+    else
+        snprintf(out, out_size, "%.0f%c", value, units[unit]);
+}
+
+/* Format a mode as the 10-character ls -l string. */
+static inline void cc_mode_string(mode_t mode, char *out) {
+    char type = '-';
+    if (S_ISDIR(mode)) type = 'd';
+    else if (S_ISLNK(mode)) type = 'l';
+    else if (S_ISCHR(mode)) type = 'c';
+    else if (S_ISBLK(mode)) type = 'b';
+    else if (S_ISFIFO(mode)) type = 'p';
+    else if (S_ISSOCK(mode)) type = 's';
+    out[0] = type;
+    out[1] = (mode & S_IRUSR) ? 'r' : '-';
+    out[2] = (mode & S_IWUSR) ? 'w' : '-';
+    out[3] = (mode & S_ISUID) ? ((mode & S_IXUSR) ? 's' : 'S')
+                              : ((mode & S_IXUSR) ? 'x' : '-');
+    out[4] = (mode & S_IRGRP) ? 'r' : '-';
+    out[5] = (mode & S_IWGRP) ? 'w' : '-';
+    out[6] = (mode & S_ISGID) ? ((mode & S_IXGRP) ? 's' : 'S')
+                              : ((mode & S_IXGRP) ? 'x' : '-');
+    out[7] = (mode & S_IROTH) ? 'r' : '-';
+    out[8] = (mode & S_IWOTH) ? 'w' : '-';
+    out[9] = (mode & S_ISVTX) ? ((mode & S_IXOTH) ? 't' : 'T')
+                              : ((mode & S_IXOTH) ? 'x' : '-');
+    out[10] = '\0';
+}
+
+static inline void cc_basename(const char *path, char *out, size_t out_size) {
+    size_t len;
+    size_t end;
+    size_t start;
+    size_t i;
+    if (path == (const char *)0 || *path == '\0') {
+        snprintf(out, out_size, ".");
+        return;
+    }
+    len = strlen(path);
+    end = len;
+    while (end > 1u && path[end - 1u] == '/')
+        end -= 1u;
+    start = end;
+    while (start > 0u && path[start - 1u] != '/')
+        start -= 1u;
+    for (i = start; i < end && (i - start) < out_size - 1u; i++)
+        out[i - start] = path[i];
+    out[i - start] = '\0';
+    if (out[0] == '\0')
+        snprintf(out, out_size, "/");
+}
+
+static inline void cc_dirname(const char *path, char *out, size_t out_size) {
+    size_t len;
+    size_t end;
+    if (path == (const char *)0 || *path == '\0') {
+        snprintf(out, out_size, ".");
+        return;
+    }
+    len = strlen(path);
+    end = len;
+    while (end > 1u && path[end - 1u] == '/')
+        end -= 1u;
+    while (end > 0u && path[end - 1u] != '/')
+        end -= 1u;
+    while (end > 1u && path[end - 1u] == '/')
+        end -= 1u;
+    if (end == 0u) {
+        snprintf(out, out_size, ".");
+        return;
+    }
+    if (end >= out_size)
+        end = out_size - 1u;
+    memcpy(out, path, end);
+    out[end] = '\0';
+}
+
+/* Join dir + "/" + name; caller frees with stdlib_release. */
+static inline char *cc_join_path(const char *dir, const char *name) {
+    size_t dl = strlen(dir);
+    size_t nl = strlen(name);
+    int need_slash = (dl > 0u && dir[dl - 1u] != '/') ? 1 : 0;
+    char *out = (char *)stdlib_alloc(dl + (size_t)need_slash + nl + 1u);
+    if (out == (char *)0)
+        return (char *)0;
+    memcpy(out, dir, dl);
+    if (need_slash) {
+        out[dl] = '/';
+        dl += 1u;
+    }
+    memcpy(out + dl, name, nl);
+    out[dl + nl] = '\0';
+    return out;
+}
+
+static inline int cc_is_dir(const char *path) {
+    struct stat st;
+    if (stat(path, &st) != 0)
+        return 0;
+    return S_ISDIR(st.st_mode) ? 1 : 0;
+}
+
+static inline int cc_path_exists(const char *path) {
+    struct stat st;
+    return lstat(path, &st) == 0 ? 1 : 0;
+}
+
+/* Read an entire file into a Buf.  Returns 0 on success. */
+static inline int cc_read_file(const char *path, Buf *out) {
+    return out->read_file(path);
+}
+
+/* Read contents of path or stdin when path is "-" or null. */
+static inline int cc_read_input(const char *path, Buf *out) {
+    if (path == (const char *)0 || strcmp(path, "-") == 0)
+        return out->read_stream(stdin);
+    return out->read_file(path);
+}
+
+/* Write bytes to path, or stdout when path is null/"-".  Returns 0/-1. */
+static inline int cc_write_output(const char *path, const char *data, size_t len) {
+    FILE *fp;
+    if (path == (const char *)0 || strcmp(path, "-") == 0) {
+        if (len > 0u && fwrite(data, 1, len, stdout) != len)
+            return -1;
+        return 0;
+    }
+    fp = fopen(path, "wb");
+    if (fp == (FILE *)0)
+        return -1;
+    if (len > 0u && fwrite(data, 1, len, fp) != len) {
+        fclose(fp);
+        return -1;
+    }
+    if (fclose(fp) != 0)
+        return -1;
+    return 0;
+}
+
+/* Read one line (without the trailing newline) into out.  Returns 1 when a
+ * line was read, 0 at EOF. */
+static inline int cc_read_line(FILE *fp, Buf *out) {
+    int c;
+    int any = 0;
+    if (out->size() > 0u)
+        out->clear();
+    while ((c = fgetc(fp)) != EOF) {
+        any = 1;
+        if (c == '\n')
+            break;
+        if (out->append_c((char)c) != 0)
+            return any;
+    }
+    return any;
+}
+
+static inline int cc_stdout(const char *data, size_t len) {
+    if (len == 0u)
+        return 0;
+    return fwrite(data, 1, len, stdout) == len ? 0 : -1;
+}
+
+/* Parse an option bundle such as "-abc" into single-character flags.
+ * Returns 1 if every character is in allowed, 0 otherwise. */
+static inline int cc_bundle_allowed(const char *arg, const char *allowed) {
+    const char *p = arg + 1;
+    while (*p != '\0') {
+        if (strchr(allowed, *p) == (char *)0)
+            return 0;
+        p += 1;
+    }
+    return 1;
+}
+
+#endif

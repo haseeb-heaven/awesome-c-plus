@@ -1,0 +1,1276 @@
+/* Metadata utilities: chmod, stat, ln, readlink, du, df. */
+#ifndef CCOREUTILS_UT_META_HP
+#define CCOREUTILS_UT_META_HP
+
+#include "ut_fs2.hp"
+
+/* ============================== chmod ================================= */
+
+static int chmod_symbolic_clause(const char *clause, mode_t *mode, int is_dir) {
+    const char *p = clause;
+    int who = 0;
+    char op;
+    mode_t bits = 0;
+    mode_t clear_mask = 0;
+    if (*p == '\0')
+        return -1;
+    while (*p == 'u' || *p == 'g' || *p == 'o' || *p == 'a') {
+        if (*p == 'u') who |= 0700;
+        else if (*p == 'g') who |= 0070;
+        else if (*p == 'o') who |= 0007;
+        else if (*p == 'a') who |= 0777;
+        p += 1;
+    }
+    if (who == 0)
+        who = 0777;
+    op = *p;
+    if (op != '+' && op != '-' && op != '=')
+        return -1;
+    p += 1;
+    if ((*p == 'u' || *p == 'g' || *p == 'o') && (p[1] == '\0' || p[1] == ',')) {
+        mode_t src;
+        if (*p == 'u') src = (*mode >> 6) & 7;
+        else if (*p == 'g') src = (*mode >> 3) & 7;
+        else src = *mode & 7;
+        bits = (src << 6) | (src << 3) | src;
+        p += 1;
+    } else {
+        while (*p != '\0' && *p != ',') {
+            if (*p == 'r') bits |= 0444;
+            else if (*p == 'w') bits |= 0222;
+            else if (*p == 'x') bits |= 0111;
+            else if (*p == 'X') {
+                if (is_dir || (*mode & 0111) != 0)
+                    bits |= 0111;
+            } else if (*p == 's') bits |= 06000;
+            else if (*p == 't') bits |= 01000;
+            else return -1;
+            p += 1;
+        }
+    }
+    if (op == '+') {
+        *mode = *mode | (bits & who) | (bits & 07000);
+    } else if (op == '-') {
+        *mode = (*mode & ~(bits & who)) & ~(bits & 07000);
+    } else {
+        clear_mask = who;
+        *mode = (*mode & ~clear_mask) | (bits & who);
+        if (bits & 07000)
+            *mode = (*mode & ~(bits & 07000)) | (bits & 07000);
+    }
+    if (*p != '\0' && *p != ',')
+        return -1;
+    return 0;
+}
+
+static int chmod_apply_spec(const char *spec, mode_t current, int is_dir, mode_t *out) {
+    if (*spec == '\0')
+        return -1;
+    if (spec[0] >= '0' && spec[0] <= '7') {
+        const char *p = spec;
+        mode_t value = 0;
+        while (*p != '\0') {
+            if (*p < '0' || *p > '7')
+                return -1;
+            value = (value << 3) | (mode_t)(*p - '0');
+            if (value > 07777)
+                return -1;
+            p += 1;
+        }
+        *out = value;
+        return 0;
+    }
+    {
+        char clause[256];
+        size_t clen = 0;
+        mode_t mode = current & 07777;
+        const char *p = spec;
+        while (*p != '\0') {
+            if (*p == ',') {
+                clause[clen] = '\0';
+                if (clen == 0u || chmod_symbolic_clause(clause, &mode, is_dir) != 0)
+                    return -1;
+                clen = 0;
+            } else {
+                if (clen + 1u >= sizeof(clause))
+                    return -1;
+                clause[clen] = *p;
+                clen += 1u;
+            }
+            p += 1;
+        }
+        if (clen > 0u) {
+            clause[clen] = '\0';
+            if (chmod_symbolic_clause(clause, &mode, is_dir) != 0)
+                return -1;
+        }
+        *out = mode;
+        return 0;
+    }
+}
+
+typedef struct ChmodOpts {
+    int recursive;
+    int verbose;
+    int silent;
+} ChmodOpts;
+
+static int chmod_one(const char *spec, const char *path, const ChmodOpts *opts, int depth) {
+    struct stat st;
+    mode_t new_mode = 0;
+    int rc = 0;
+    if (depth > 64)
+        return 1;
+    if (stat(path, &st) != 0) {
+        if (!opts->silent) cc_errno(path);
+        return 1;
+    }
+    if (chmod_apply_spec(spec, st.st_mode, S_ISDIR(st.st_mode), &new_mode) != 0) {
+        cc_error1("invalid mode: %s", spec);
+        return 2;
+    }
+    if (chmod(path, new_mode) != 0) {
+        if (!opts->silent) cc_errno(path);
+        return 1;
+    }
+    if (opts->verbose) {
+        char perms[16];
+        cc_mode_string(new_mode, perms);
+        printf("%s mode of '%s'\n", perms, path);
+    }
+    if (opts->recursive && S_ISDIR(st.st_mode)) {
+        DIR *dp = opendir(path);
+        struct dirent *de;
+        if (dp == (DIR *)0) {
+            if (!opts->silent) cc_errno(path);
+            return 1;
+        }
+        while ((de = readdir(dp)) != (struct dirent *)0) {
+            char *sub;
+            if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
+                continue;
+            sub = cc_join_path(path, de->d_name);
+            if (sub == (char *)0) { rc = 1; continue; }
+            if (chmod_one(spec, sub, opts, depth + 1) != 0)
+                rc = 1;
+            stdlib_release(sub);
+        }
+        closedir(dp);
+    }
+    return rc;
+}
+
+static int cc_chmod(int argc, char **argv) {
+    ChmodOpts opts;
+    StrVec paths = StrVec();
+    StrVec specs = StrVec();
+    int i;
+    int rc = 0;
+    int end_opts = 0;
+    memset(&opts, 0, sizeof(opts));
+    paths.init();
+    specs.init();
+    for (i = 1; i < argc; i++) {
+        const char *arg = cc_argv_get(argv, i);
+        if (!end_opts && strcmp(arg, "--") == 0) { end_opts = 1; continue; }
+        if (!end_opts && strcmp(arg, "--help") == 0) {
+            printf("Usage: chmod [-Rfv] mode file ...\n");
+            printf("  mode is octal (755, 2755) or symbolic (u+x,go-w,a=rX)\n");
+            paths.drop(); specs.drop();
+            return 0;
+        }
+        if (!end_opts && arg[0] == '-' && arg[1] != '\0' && arg[1] != '-') {
+            if (!cc_bundle_allowed(arg, "Rfv")) {
+                cc_error1("illegal option -- %s", arg);
+                paths.drop(); specs.drop();
+                return 2;
+            }
+            for (const char *p = arg + 1; *p != '\0'; p++) {
+                if (*p == 'R') opts.recursive = 1;
+                else if (*p == 'v') opts.verbose = 1;
+                else if (*p == 'f') opts.silent = 1;
+            }
+        } else if (specs.size() == 0u) {
+            specs.push(arg);
+        } else {
+            paths.push(arg);
+        }
+    }
+    if (specs.size() == 0u || paths.size() == 0u) {
+        fprintf(stderr, "usage: chmod [-Rfv] mode file ...\n");
+        paths.drop(); specs.drop();
+        return 2;
+    }
+    for (i = 0; i < (int)paths.size(); i++) {
+        if (chmod_one(specs.at(0), paths.at((size_t)i), &opts, 0) != 0)
+            rc = 1;
+    }
+    paths.drop();
+    specs.drop();
+    return rc;
+}
+
+/* ============================== stat ================================== */
+
+static void stat_time_string(time_t sec, long nsec, char *out, size_t out_size) {
+    struct tm tmv;
+    char date[64];
+    char zone[16];
+    localtime_r(&sec, &tmv);
+    strftime(date, sizeof(date), "%Y-%m-%d %H:%M:%S", &tmv);
+    strftime(zone, sizeof(zone), "%z", &tmv);
+    snprintf(out, out_size, "%s.%09ld %s", date, nsec, zone);
+}
+
+static const char *stat_file_type(mode_t mode, off_t size) {
+    if (S_ISREG(mode)) return size == 0 ? "regular empty file" : "regular file";
+    if (S_ISDIR(mode)) return "directory";
+    if (S_ISLNK(mode)) return "symbolic link";
+    if (S_ISCHR(mode)) return "character special file";
+    if (S_ISBLK(mode)) return "block special file";
+    if (S_ISFIFO(mode)) return "fifo";
+    if (S_ISSOCK(mode)) return "socket";
+    return "unknown";
+}
+
+static unsigned long long stat_nsec(const struct stat *st, int which) {
+#ifdef __APPLE__
+    if (which == 0) return (unsigned long long)st->st_atimespec.tv_nsec;
+    if (which == 1) return (unsigned long long)st->st_mtimespec.tv_nsec;
+    if (which == 2) return (unsigned long long)st->st_ctimespec.tv_nsec;
+    return (unsigned long long)st->st_birthtimespec.tv_nsec;
+#else
+    if (which == 0) return (unsigned long long)st->st_atim.tv_nsec;
+    if (which == 1) return (unsigned long long)st->st_mtim.tv_nsec;
+    if (which == 2) return (unsigned long long)st->st_ctim.tv_nsec;
+    return 0u;
+#endif
+}
+
+static time_t stat_birth_sec(const struct stat *st, int *ok) {
+#ifdef __APPLE__
+    *ok = 1;
+    return st->st_birthtime;
+#else
+    *ok = 0;
+    return (time_t)0;
+#endif
+}
+
+static void stat_format_file(const char *fmt, const char *name, const struct stat *st) {
+    const char *p = fmt;
+    while (*p != '\0') {
+        if (*p == '\\') {
+            p += 1;
+            if (*p == 'n') { putchar('\n'); p += 1; }
+            else if (*p == 't') { putchar('\t'); p += 1; }
+            else if (*p == '\\') { putchar('\\'); p += 1; }
+            else if (*p == '\0') break;
+            else { putchar('\\'); putchar(*p); p += 1; }
+            continue;
+        }
+        if (*p == '%' && p[1] != '\0') {
+            char tbuf[96];
+            p += 1;
+            switch (*p) {
+                case '%': putchar('%'); break;
+                case 'n': fputs(name, stdout); break;
+                case 'N': printf("'%s'", name); break;
+                case 's': printf("%lld", (long long)st->st_size); break;
+                case 'b': printf("%lld", (long long)st->st_blocks); break;
+                case 'B': printf("512"); break;
+                case 'f': printf("%llx", (unsigned long long)st->st_mode); break;
+                case 'F': fputs(stat_file_type(st->st_mode, st->st_size), stdout); break;
+                case 'a': printf("%o", (unsigned)(st->st_mode & 07777)); break;
+                case 'A': {
+                    char perms[16];
+                    cc_mode_string(st->st_mode, perms);
+                    fputs(perms, stdout);
+                    break;
+                }
+                case 'u': printf("%lu", (unsigned long)st->st_uid); break;
+                case 'U': {
+                    struct passwd *pw = getpwuid(st->st_uid);
+                    fputs(pw != (struct passwd *)0 ? pw->pw_name : "UNKNOWN", stdout);
+                    break;
+                }
+                case 'g': printf("%lu", (unsigned long)st->st_gid); break;
+                case 'G': {
+                    struct group *gr = getgrgid(st->st_gid);
+                    fputs(gr != (struct group *)0 ? gr->gr_name : "UNKNOWN", stdout);
+                    break;
+                }
+                case 'h': printf("%lu", (unsigned long)st->st_nlink); break;
+                case 'i': printf("%llu", (unsigned long long)st->st_ino); break;
+                case 'd': printf("%llu", (unsigned long long)st->st_dev); break;
+                case 'D': printf("%llx", (unsigned long long)st->st_dev); break;
+                case 't': printf("%llx", (unsigned long long)((st->st_rdev >> 8) & 0xff)); break;
+                case 'T': printf("%llx", (unsigned long long)(st->st_rdev & 0xff)); break;
+                case 'x':
+                    stat_time_string(st->st_atime, (long)stat_nsec(st, 0), tbuf, sizeof(tbuf));
+                    fputs(tbuf, stdout);
+                    break;
+                case 'X': printf("%lld", (long long)st->st_atime); break;
+                case 'y':
+                    stat_time_string(st->st_mtime, (long)stat_nsec(st, 1), tbuf, sizeof(tbuf));
+                    fputs(tbuf, stdout);
+                    break;
+                case 'Y': printf("%lld", (long long)st->st_mtime); break;
+                case 'z':
+                    stat_time_string(st->st_ctime, (long)stat_nsec(st, 2), tbuf, sizeof(tbuf));
+                    fputs(tbuf, stdout);
+                    break;
+                case 'Z': printf("%lld", (long long)st->st_ctime); break;
+                case 'w': {
+                    int ok = 0;
+                    time_t bt = stat_birth_sec(st, &ok);
+                    if (!ok) fputs("-", stdout);
+                    else {
+                        stat_time_string(bt, (long)stat_nsec(st, 3), tbuf, sizeof(tbuf));
+                        fputs(tbuf, stdout);
+                    }
+                    break;
+                }
+                case 'W': {
+                    int ok = 0;
+                    time_t bt = stat_birth_sec(st, &ok);
+                    printf("%lld", (long long)(ok ? bt : 0));
+                    break;
+                }
+                default:
+                    putchar('%');
+                    putchar(*p);
+                    break;
+            }
+            p += 1;
+            continue;
+        }
+        putchar(*p);
+        p += 1;
+    }
+}
+
+static const char *stat_fs_type(const char *path) {
+#ifdef __APPLE__
+    static struct statfs sfs;
+    if (statfs(path, &sfs) == 0 && sfs.f_fstypename[0] != '\0')
+        return sfs.f_fstypename;
+    return "unknown";
+#else
+    (void)path;
+    return "unknown";
+#endif
+}
+
+static void stat_format_fs(const char *fmt, const char *name, const struct statvfs *vfs) {
+    const char *p = fmt;
+    while (*p != '\0') {
+        if (*p == '\\') {
+            p += 1;
+            if (*p == 'n') { putchar('\n'); p += 1; }
+            else if (*p == 't') { putchar('\t'); p += 1; }
+            else if (*p == '\\') { putchar('\\'); p += 1; }
+            else if (*p == '\0') break;
+            else { putchar('\\'); putchar(*p); p += 1; }
+            continue;
+        }
+        if (*p == '%' && p[1] != '\0') {
+            p += 1;
+            switch (*p) {
+                case '%': putchar('%'); break;
+                case 'n': fputs(name, stdout); break;
+                case 'T': fputs(stat_fs_type(name), stdout); break;
+                case 'b': printf("%llu", (unsigned long long)vfs->f_blocks); break;
+                case 'f': printf("%llu", (unsigned long long)vfs->f_bfree); break;
+                case 'a': printf("%llu", (unsigned long long)vfs->f_bavail); break;
+                case 'c': printf("%llu", (unsigned long long)vfs->f_files); break;
+                case 'd': printf("%llu", (unsigned long long)vfs->f_ffree); break;
+                case 's': printf("%llu", (unsigned long long)vfs->f_frsize); break;
+                case 'S': printf("%llu", (unsigned long long)vfs->f_bsize); break;
+                case 'l': printf("%llu", (unsigned long long)vfs->f_namemax); break;
+                default:
+                    putchar('%');
+                    putchar(*p);
+                    break;
+            }
+            p += 1;
+            continue;
+        }
+        putchar(*p);
+        p += 1;
+    }
+}
+
+static void stat_print_default(const char *name, const struct stat *st) {
+    char perms[16];
+    char tbuf[96];
+    int ok = 0;
+    time_t bt = stat_birth_sec(st, &ok);
+    struct passwd *pw = getpwuid(st->st_uid);
+    struct group *gr = getgrgid(st->st_gid);
+    char uname[64], gname[64];
+    snprintf(uname, sizeof(uname), "%s", pw != (struct passwd *)0 ? pw->pw_name : "UNKNOWN");
+    snprintf(gname, sizeof(gname), "%s", gr != (struct group *)0 ? gr->gr_name : "UNKNOWN");
+    cc_mode_string(st->st_mode, perms);
+    printf("  File: %s\n", name);
+    printf("  Size: %-12lld Blocks: %-8lld IO Block: %-6llu %s\n",
+           (long long)st->st_size, (long long)st->st_blocks,
+           (unsigned long long)st->st_blksize, stat_file_type(st->st_mode, st->st_size));
+    printf("Device: %llxh/%llud  Inode: %-12llu Links: %lu\n",
+           (unsigned long long)st->st_dev, (unsigned long long)st->st_dev,
+           (unsigned long long)st->st_ino, (unsigned long)st->st_nlink);
+    printf("Access: (%04o/%s)  Uid: (%5lu/%s)   Gid: (%5lu/%s)\n",
+           (unsigned)(st->st_mode & 07777), perms,
+           (unsigned long)st->st_uid, uname, (unsigned long)st->st_gid, gname);
+    stat_time_string(st->st_atime, (long)stat_nsec(st, 0), tbuf, sizeof(tbuf));
+    printf("Access: %s\n", tbuf);
+    stat_time_string(st->st_mtime, (long)stat_nsec(st, 1), tbuf, sizeof(tbuf));
+    printf("Modify: %s\n", tbuf);
+    stat_time_string(st->st_ctime, (long)stat_nsec(st, 2), tbuf, sizeof(tbuf));
+    printf("Change: %s\n", tbuf);
+    if (ok) {
+        stat_time_string(bt, (long)stat_nsec(st, 3), tbuf, sizeof(tbuf));
+        printf(" Birth: %s\n", tbuf);
+    } else {
+        printf(" Birth: -\n");
+    }
+}
+
+static void stat_print_fs_default(const char *name, const struct statvfs *vfs) {
+    printf("  File: \"%s\"\n", name);
+    printf("    ID: %llx Namelen: %llu Type: %s\n",
+           (unsigned long long)vfs->f_fsid, (unsigned long long)vfs->f_namemax,
+           stat_fs_type(name));
+    printf("Block size: %llu Fundamental block size: %llu\n",
+           (unsigned long long)vfs->f_frsize, (unsigned long long)vfs->f_bsize);
+    printf("Blocks: Total: %llu Free: %llu Available: %llu\n",
+           (unsigned long long)vfs->f_blocks, (unsigned long long)vfs->f_bfree,
+           (unsigned long long)vfs->f_bavail);
+    printf("Inodes: Total: %llu Free: %llu\n",
+           (unsigned long long)vfs->f_files, (unsigned long long)vfs->f_ffree);
+}
+
+static int cc_stat(int argc, char **argv) {
+    StrVec paths = StrVec();
+    int follow = 0, fs_mode = 0;
+    const char *format = (const char *)0;
+    int i;
+    int rc = 0;
+    paths.init();
+    for (i = 1; i < argc; i++) {
+        const char *arg = cc_argv_get(argv, i);
+        if (strcmp(arg, "--help") == 0) {
+            printf("Usage: stat [-Lf] [-c format] [--format=format] file ...\n");
+            paths.drop();
+            return 0;
+        }
+        if (strcmp(arg, "-L") == 0) follow = 1;
+        else if (strcmp(arg, "-f") == 0) fs_mode = 1;
+        else if (strcmp(arg, "-c") == 0 && i + 1 < argc) { i += 1; format = cc_argv_get(argv, i); }
+        else if (strncmp(arg, "--format=", 9) == 0) format = arg + 9;
+        else if (arg[0] == '-' && argc > 1 && (strcmp(arg, "-c") == 0 || strcmp(arg, "--format") == 0) && i + 1 < argc) {
+            i += 1;
+            format = cc_argv_get(argv, i);
+        } else if (arg[0] == '-' && arg[1] != '\0') {
+            if (!cc_bundle_allowed(arg, "Lft")) {
+                cc_error1("illegal option -- %s", arg);
+                paths.drop();
+                return 2;
+            }
+            for (const char *p = arg + 1; *p != '\0'; p++) {
+                if (*p == 'L') follow = 1;
+                else if (*p == 'f') fs_mode = 1;
+            }
+        } else {
+            paths.push(arg);
+        }
+    }
+    if (paths.size() == 0u) {
+        fprintf(stderr, "usage: stat [-Lf] [-c format] file ...\n");
+        paths.drop();
+        return 2;
+    }
+    for (i = 0; i < (int)paths.size(); i++) {
+        const char *path = paths.at((size_t)i);
+        if (fs_mode) {
+            struct statvfs vfs;
+            if (statvfs(path, &vfs) != 0) {
+                cc_errno(path);
+                rc = 1;
+                continue;
+            }
+            if (format != (const char *)0)
+                stat_format_fs(format, path, &vfs);
+            else
+                stat_print_fs_default(path, &vfs);
+        } else {
+            struct stat st;
+            int r = follow ? stat(path, &st) : lstat(path, &st);
+            if (r != 0) {
+                cc_errno(path);
+                rc = 1;
+                continue;
+            }
+            if (format != (const char *)0) {
+                stat_format_file(format, path, &st);
+                putchar('\n');
+            } else {
+                stat_print_default(path, &st);
+            }
+        }
+    }
+    paths.drop();
+    return rc;
+}
+
+/* ============================== ln ==================================== */
+
+static char *path_relative_to(const char *target, const char *link_path) {
+    char *abs_target = realpath(target, (char *)0);
+    char ldir[PATH_MAX];
+    char *abs_dir;
+    size_t i = 0, common = 0;
+    char *result;
+    if (abs_target == (char *)0)
+        return (char *)0;
+    cc_dirname(link_path, ldir, sizeof(ldir));
+    abs_dir = realpath(ldir, (char *)0);
+    if (abs_dir == (char *)0) {
+        stdlib_release(abs_target);
+        return (char *)0;
+    }
+    while (abs_target[i] != '\0' && abs_dir[i] != '\0' && abs_target[i] == abs_dir[i]) {
+        if (abs_target[i] == '/')
+            common = i + 1u;
+        i += 1u;
+    }
+    {
+        Buf b = Buf();
+        size_t k;
+        b.init();
+        for (k = common; abs_dir[k] != '\0'; k++) {
+            if (abs_dir[k] == '/') {
+                b.append_str("../");
+            }
+        }
+        if (abs_dir[k - 1u] != '/') {
+            /* dir itself is a prefix of target or vice versa: count remaining
+             * dir components that are not shared */
+            size_t start = common;
+            while (start < k && abs_dir[start] != '\0') {
+                char *slash = strchr(abs_dir + start, '/');
+                b.append_str("../");
+                if (slash == (char *)0)
+                    break;
+                start = (size_t)(slash - abs_dir) + 1u;
+            }
+        }
+        if (abs_target[common] == '\0')
+            b.append_str(".");
+        else
+            b.append_str(abs_target + common);
+        result = cc_strdup(b.data() != (char *)0 ? b.data() : "");
+        b.drop();
+    }
+    free(abs_target);
+    free(abs_dir);
+    return result;
+}
+
+static int cc_ln(int argc, char **argv) {
+    int symbolic = 0, force = 0, no_deref = 0, verbose = 0, relative = 0;
+    StrVec args = StrVec();
+    int i;
+    int rc = 0;
+    int end_opts = 0;
+    args.init();
+    for (i = 1; i < argc; i++) {
+        const char *arg = cc_argv_get(argv, i);
+        if (!end_opts && strcmp(arg, "--") == 0) { end_opts = 1; continue; }
+        if (!end_opts && strcmp(arg, "--help") == 0) {
+            printf("Usage: ln [-sfnrv] target link_name | target ... directory\n");
+            args.drop();
+            return 0;
+        }
+        if (!end_opts && arg[0] == '-' && arg[1] != '\0' && arg[1] != '-') {
+            if (!cc_bundle_allowed(arg, "sfnrv")) {
+                cc_error1("illegal option -- %s", arg);
+                args.drop();
+                return 2;
+            }
+            for (const char *p = arg + 1; *p != '\0'; p++) {
+                if (*p == 's') symbolic = 1;
+                else if (*p == 'f') force = 1;
+                else if (*p == 'n') no_deref = 1;
+                else if (*p == 'v') verbose = 1;
+                else if (*p == 'r') relative = 1;
+            }
+        } else {
+            args.push(arg);
+        }
+    }
+    if (args.size() < 1u) {
+        fprintf(stderr, "usage: ln [-sfnrv] target ... directory\n");
+        args.drop();
+        return 2;
+    }
+    {
+        const char *last = args.at(args.size() - 1u);
+        struct stat lst;
+        int last_is_dir = (stat(last, &lst) == 0 && S_ISDIR(lst.st_mode)) ? 1 : 0;
+        if (no_deref && last_is_dir) {
+            if (lstat(last, &lst) == 0 && S_ISLNK(lst.st_mode))
+                last_is_dir = 0;
+        }
+        if (args.size() == 1u || (args.size() == 2u && !last_is_dir)) {
+            const char *src = args.at(0);
+            const char *dst = args.size() == 1u ? "." : args.at(1);
+            char base[PATH_MAX];
+            char *target;
+            if (args.size() == 1u) {
+                cc_basename(src, base, sizeof(base));
+                target = cc_join_path(".", base);
+            } else {
+                target = cc_strdup(dst);
+            }
+            if (target == (char *)0) { args.drop(); return 1; }
+            if (relative && symbolic) {
+                char *rel = path_relative_to(src, target);
+                if (rel != (char *)0) {
+                    stdlib_release(target);
+                    target = rel;
+                }
+            }
+            if (force)
+                unlink(target);
+            if (symbolic) {
+                if (symlink(src, target) != 0) {
+                    cc_errno(target);
+                    rc = 1;
+                } else if (verbose) {
+                    printf("%s -> %s\n", target, src);
+                }
+            } else {
+                if (link(src, target) != 0) {
+                    cc_errno(target);
+                    rc = 1;
+                } else if (verbose) {
+                    printf("%s -> %s\n", target, src);
+                }
+            }
+            stdlib_release(target);
+        } else {
+            const char *dst_dir = last;
+            for (i = 0; i < (int)args.size() - 1; i++) {
+                const char *src = args.at((size_t)i);
+                char base[PATH_MAX];
+                char *target;
+                char *link_src = (char *)0;
+                cc_basename(src, base, sizeof(base));
+                target = cc_join_path(dst_dir, base);
+                if (target == (char *)0) { rc = 1; continue; }
+                if (relative && symbolic) {
+                    link_src = path_relative_to(src, target);
+                    if (link_src == (char *)0)
+                        link_src = cc_strdup(src);
+                }
+                if (force)
+                    unlink(target);
+                if (symbolic) {
+                    const char *ls = link_src != (char *)0 ? link_src : src;
+                    if (symlink(ls, target) != 0) {
+                        cc_errno(target);
+                        rc = 1;
+                    } else if (verbose) {
+                        printf("%s -> %s\n", target, ls);
+                    }
+                } else {
+                    if (link(src, target) != 0) {
+                        cc_errno(target);
+                        rc = 1;
+                    } else if (verbose) {
+                        printf("%s -> %s\n", target, src);
+                    }
+                }
+                if (link_src != (char *)0)
+                    stdlib_release(link_src);
+                stdlib_release(target);
+            }
+        }
+    }
+    args.drop();
+    return rc;
+}
+
+/* ============================== readlink ============================== */
+
+static char *readlink_canonical(const char *path, int mode) {
+    /* mode: 1 = -f (all but last exist), 2 = -e (all exist), 3 = -m (none) */
+    char *rp;
+    if (path == (const char *)0 || *path == '\0')
+        return (char *)0;
+    rp = realpath(path, (char *)0);
+    if (rp != (char *)0) {
+        char *copy = cc_strdup(rp);
+        free(rp);
+        return copy;
+    }
+    if (mode == 2)
+        return (char *)0;
+    {
+        char parent[PATH_MAX];
+        char *abs_parent;
+        char base[PATH_MAX];
+        char clean[PATH_MAX];
+        char *result;
+        cc_dirname(path, parent, sizeof(parent));
+        cc_basename(path, base, sizeof(base));
+        abs_parent = realpath(parent, (char *)0);
+        if (abs_parent != (char *)0) {
+            char *joined = cc_join_path(abs_parent, base);
+            free(abs_parent);
+            if (joined == (char *)0)
+                return (char *)0;
+            snprintf(clean, sizeof(clean), "%s", joined);
+            stdlib_release(joined);
+            if (mode == 1) {
+                struct stat st;
+                if (lstat(clean, &st) != 0 && errno == ENOENT) {
+                    /* last component may not exist for -f */
+                } else if (S_ISLNK(st.st_mode)) {
+                    char *again = realpath(clean, (char *)0);
+                    if (again != (char *)0) {
+                        result = cc_strdup(again);
+                        free(again);
+                        return result;
+                    }
+                }
+            }
+            result = cc_strdup(clean);
+            return result;
+        }
+        if (mode != 3)
+            return (char *)0;
+        /* mode 3: lexically normalize the path */
+        {
+            char *cwd = getcwd((char *)0, 0);
+            char *full;
+            StrVec parts = StrVec();
+            size_t i;
+            if (cwd == (char *)0)
+                return (char *)0;
+            if (path[0] == '/')
+                full = cc_strdup(path);
+            else
+                full = cc_join_path(cwd, path);
+            free(cwd);
+            if (full == (char *)0)
+                return (char *)0;
+            parts.init();
+            {
+                char *save = (char *)0;
+                char *tok = strtok_r(full, "/", &save);
+                while (tok != (char *)0) {
+                    if (strcmp(tok, ".") == 0) {
+                        /* skip */
+                    } else if (strcmp(tok, "..") == 0) {
+                        if (parts.size() > 0u)
+                            parts.clear();
+                    } else {
+                        parts.push(tok);
+                    }
+                    tok = strtok_r((char *)0, "/", &save);
+                }
+            }
+            {
+                Buf b = Buf();
+                b.init();
+                if (parts.size() == 0u)
+                    b.append_str("/");
+                for (i = 0; i < parts.size(); i++) {
+                    b.append_c('/');
+                    b.append_str(parts.at(i));
+                }
+                result = cc_strdup(b.data());
+                b.drop();
+            }
+            parts.drop();
+            stdlib_release(full);
+            return result;
+        }
+    }
+}
+
+static int cc_readlink(int argc, char **argv) {
+    int no_newline = 0, quiet = 0, mode = 0;
+    StrVec paths = StrVec();
+    int i;
+    int rc = 0;
+    paths.init();
+    for (i = 1; i < argc; i++) {
+        const char *arg = cc_argv_get(argv, i);
+        if (strcmp(arg, "--help") == 0) {
+            printf("Usage: readlink [-fnqem] file ...\n");
+            paths.drop();
+            return 0;
+        }
+        if (strcmp(arg, "--") == 0) continue;
+        if (arg[0] == '-' && arg[1] != '\0' && arg[1] != '-') {
+            if (!cc_bundle_allowed(arg, "fnqem")) {
+                cc_error1("illegal option -- %s", arg);
+                paths.drop();
+                return 2;
+            }
+            for (const char *p = arg + 1; *p != '\0'; p++) {
+                if (*p == 'n') no_newline = 1;
+                else if (*p == 'q') quiet = 1;
+                else if (*p == 'f') mode = 1;
+                else if (*p == 'e') mode = 2;
+                else if (*p == 'm') mode = 3;
+            }
+        } else {
+            paths.push(arg);
+        }
+    }
+    if (paths.size() == 0u) {
+        fprintf(stderr, "usage: readlink [-fnqem] file ...\n");
+        paths.drop();
+        return 2;
+    }
+    for (i = 0; i < (int)paths.size(); i++) {
+        const char *path = paths.at((size_t)i);
+        if (mode == 0) {
+            char target[PATH_MAX];
+            ssize_t n = readlink(path, target, sizeof(target) - 1u);
+            if (n < 0) {
+                if (!quiet) cc_errno(path);
+                rc = 1;
+                continue;
+            }
+            target[n] = '\0';
+            fputs(target, stdout);
+            if (!no_newline) putchar('\n');
+        } else {
+            char *canon = readlink_canonical(path, mode);
+            if (canon == (char *)0) {
+                if (!quiet) cc_errno(path);
+                rc = 1;
+                continue;
+            }
+            fputs(canon, stdout);
+            if (!no_newline) putchar('\n');
+            stdlib_release(canon);
+        }
+    }
+    paths.drop();
+    return rc;
+}
+
+/* ============================== du =================================== */
+
+typedef struct DuOpts {
+    int summarize;
+    int all;
+    int total;
+    int human;
+    unsigned long long unit;
+    int apparent;
+    int max_depth;
+    int one_fs;
+} DuOpts;
+
+typedef struct DuInode {
+    dev_t dev;
+    ino_t ino;
+} DuInode;
+
+class DuSeen {
+    DuInode *items;
+    size_t count;
+    size_t cap;
+
+    void init(void) { this->items = (DuInode *)0; this->count = 0; this->cap = 0; }
+    int seen_add(dev_t dev, ino_t ino) {
+        size_t i;
+        for (i = 0; i < this->count; i++) {
+            if (this->items[i].dev == dev && this->items[i].ino == ino)
+                return 1;
+        }
+        if (this->count >= this->cap) {
+            size_t next = this->cap == 0 ? (size_t)256 : this->cap * 2u;
+            void *g = stdlib_realloc(this->items, next * sizeof(DuInode));
+            if (g == (void *)0)
+                return 0;
+            this->items = (DuInode *)g;
+            this->cap = next;
+        }
+        this->items[this->count].dev = dev;
+        this->items[this->count].ino = ino;
+        this->count += 1u;
+        return 0;
+    }
+    void drop(void) {
+        if (this->items != (DuInode *)0) stdlib_release(this->items);
+        this->items = (DuInode *)0;
+        this->count = 0;
+        this->cap = 0;
+    }
+};
+
+static void du_print_size(unsigned long long bytes, const DuOpts *opts, const char *path) {
+    char hbuf[32];
+    if (opts->human) {
+        cc_human_size(bytes, 1024, hbuf, sizeof(hbuf));
+        printf("%s\t%s\n", hbuf, path);
+    } else {
+        printf("%llu\t%s\n", bytes / opts->unit, path);
+    }
+}
+
+static unsigned long long du_walk(const char *path, const DuOpts *opts, DuSeen *seen,
+                                  int depth, dev_t root_dev, int *rc) {
+    struct stat st;
+    unsigned long long own = 0;
+    unsigned long long sub = 0;
+    int is_dir;
+    int print = 0;
+    if (lstat(path, &st) != 0) {
+        cc_errno(path);
+        *rc = 1;
+        return 0;
+    }
+    is_dir = S_ISDIR(st.st_mode) ? 1 : 0;
+    if (opts->one_fs && depth > 0 && st.st_dev != root_dev)
+        return 0;
+    if (opts->apparent)
+        own = (unsigned long long)st.st_size;
+    else
+        own = (unsigned long long)st.st_blocks * 512u;
+    if (!is_dir) {
+        int dup = seen->seen_add(st.st_dev, st.st_ino);
+        if (dup)
+            own = 0;
+        if ((opts->all || depth == 0) && (opts->max_depth < 0 || depth <= opts->max_depth))
+            print = 1;
+    } else {
+        DIR *dp = opendir(path);
+        struct dirent *de;
+        if (dp == (DIR *)0) {
+            cc_errno(path);
+            *rc = 1;
+            return own;
+        }
+        while ((de = readdir(dp)) != (struct dirent *)0) {
+            char *child;
+            if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
+                continue;
+            child = cc_join_path(path, de->d_name);
+            if (child == (char *)0) { *rc = 1; continue; }
+            sub += du_walk(child, opts, seen, depth + 1, root_dev, rc);
+            stdlib_release(child);
+        }
+        closedir(dp);
+        if (!opts->summarize) {
+            if (opts->max_depth < 0 || depth <= opts->max_depth)
+                print = 1;
+        }
+    }
+    {
+        unsigned long long total = own + sub;
+        if (print && (opts->summarize ? depth == 0 : 1))
+            du_print_size(total, opts, path);
+        if (opts->summarize && depth == 0 && !print)
+            du_print_size(total, opts, path);
+        return total;
+    }
+}
+
+static int cc_du(int argc, char **argv) {
+    DuOpts opts;
+    StrVec paths = StrVec();
+    DuSeen seen = DuSeen();
+    int i;
+    int rc = 0;
+    unsigned long long grand = 0;
+    memset(&opts, 0, sizeof(opts));
+    opts.unit = 1024u;
+    opts.max_depth = -1;
+    seen.init();
+    paths.init();
+    for (i = 1; i < argc; i++) {
+        const char *arg = cc_argv_get(argv, i);
+        if (strcmp(arg, "--help") == 0) {
+            printf("Usage: du [-abchkmsx] [-d depth] [file ...]\n");
+            seen.drop(); paths.drop();
+            return 0;
+        }
+        if (strcmp(arg, "--") == 0) continue;
+        if (strcmp(arg, "-s") == 0) opts.summarize = 1;
+        else if (strcmp(arg, "-a") == 0) opts.all = 1;
+        else if (strcmp(arg, "-c") == 0) opts.total = 1;
+        else if (strcmp(arg, "-h") == 0) opts.human = 1;
+        else if (strcmp(arg, "-k") == 0) { opts.unit = 1024u; opts.apparent = 0; }
+        else if (strcmp(arg, "-m") == 0) { opts.unit = 1048576u; opts.apparent = 0; }
+        else if (strcmp(arg, "-b") == 0) { opts.apparent = 1; opts.unit = 1u; }
+        else if (strcmp(arg, "-x") == 0) opts.one_fs = 1;
+        else if (strcmp(arg, "-d") == 0 && i + 1 < argc) {
+            long long d = 0;
+            i += 1;
+            if (cc_parse_long(cc_argv_get(argv, i), &d) != 0 || d < 0) {
+                cc_error1("invalid depth: %s", cc_argv_get(argv, i));
+                seen.drop(); paths.drop();
+                return 2;
+            }
+            opts.max_depth = (int)d;
+        } else if (arg[0] == '-' && arg[1] != '\0') {
+            if (!cc_bundle_allowed(arg, "sabchkmx")) {
+                cc_error1("illegal option -- %s", arg);
+                seen.drop(); paths.drop();
+                return 2;
+            }
+            for (const char *p = arg + 1; *p != '\0'; p++) {
+                if (*p == 's') opts.summarize = 1;
+                else if (*p == 'a') opts.all = 1;
+                else if (*p == 'b') { opts.apparent = 1; opts.unit = 1u; }
+                else if (*p == 'c') opts.total = 1;
+                else if (*p == 'h') opts.human = 1;
+                else if (*p == 'k') { opts.unit = 1024u; opts.apparent = 0; }
+                else if (*p == 'm') { opts.unit = 1048576u; opts.apparent = 0; }
+                else if (*p == 'x') opts.one_fs = 1;
+            }
+        } else {
+            paths.push(arg);
+        }
+    }
+    if (paths.size() == 0u)
+        paths.push(".");
+    if (opts.summarize && opts.all) {
+        /* -s wins: only the top-level operand is printed */
+    }
+    for (i = 0; i < (int)paths.size(); i++) {
+        const char *path = paths.at((size_t)i);
+        struct stat st;
+        dev_t root_dev = 0;
+        if (lstat(path, &st) == 0)
+            root_dev = st.st_dev;
+        grand += du_walk(path, &opts, &seen, 0, root_dev, &rc);
+    }
+    if (opts.total)
+        du_print_size(grand, &opts, "total");
+    seen.drop();
+    paths.drop();
+    return rc;
+}
+
+/* ============================== df =================================== */
+
+typedef struct DfRow {
+    char *fs;
+    char *mount;
+    char *type;
+    unsigned long long total;
+    unsigned long long used;
+    unsigned long long avail;
+    int pct;
+} DfRow;
+
+class DfList {
+    DfRow *items;
+    size_t count;
+    size_t cap;
+
+    void init(void) { this->items = (DfRow *)0; this->count = 0; this->cap = 0; }
+    size_t size(void) { return this->count; }
+    DfRow *at(size_t i) {
+        if (i >= this->count) return (DfRow *)0;
+        return &this->items[i];
+    }
+    int push(const char *fs, const char *mount, const char *type,
+             unsigned long long total, unsigned long long used, unsigned long long avail,
+             int pct) {
+        DfRow *r;
+        if (this->count >= this->cap) {
+            size_t next = this->cap == 0 ? (size_t)16 : this->cap * 2u;
+            void *g = stdlib_realloc(this->items, next * sizeof(DfRow));
+            if (g == (void *)0)
+                return -1;
+            this->items = (DfRow *)g;
+            this->cap = next;
+        }
+        r = &this->items[this->count];
+        r->fs = cc_strdup(fs);
+        r->mount = cc_strdup(mount);
+        r->type = cc_strdup(type);
+        r->total = total;
+        r->used = used;
+        r->avail = avail;
+        r->pct = pct;
+        this->count += 1u;
+        return 0;
+    }
+    void drop(void) {
+        size_t i;
+        for (i = 0; i < this->count; i++) {
+            stdlib_release(this->items[i].fs);
+            stdlib_release(this->items[i].mount);
+            stdlib_release(this->items[i].type);
+        }
+        if (this->items != (DfRow *)0) stdlib_release(this->items);
+        this->items = (DfRow *)0;
+        this->count = 0;
+        this->cap = 0;
+    }
+};
+
+static int df_row_add(DfList *rows, const char *fs, const char *mount, unsigned long long unit) {
+    struct statvfs vfs;
+    unsigned long long total, used, avail;
+    int pct = 0;
+    if (statvfs(mount, &vfs) != 0)
+        return -1;
+    total = (unsigned long long)vfs.f_blocks * (unsigned long long)vfs.f_frsize;
+    used = (total - (unsigned long long)vfs.f_bfree * (unsigned long long)vfs.f_frsize);
+    avail = (unsigned long long)vfs.f_bavail * (unsigned long long)vfs.f_frsize;
+    if (used + avail > 0u)
+        pct = (int)((used * 100u + (used + avail) - 1u) / (used + avail));
+    return rows->push(fs, mount, stat_fs_type(mount),
+                      total / unit, used / unit, avail / unit, pct);
+}
+
+static int cc_df(int argc, char **argv) {
+    int human = 0;
+    unsigned long long unit = 1024u;
+    int posix = 0;
+    int show_type = 0;
+    StrVec paths = StrVec();
+    DfList rows = DfList();
+    int i;
+    int rc = 0;
+    rows.init();
+    paths.init();
+    for (i = 1; i < argc; i++) {
+        const char *arg = cc_argv_get(argv, i);
+        if (strcmp(arg, "--help") == 0) {
+            printf("Usage: df [-hkmPT] [file ...]\n");
+            rows.drop(); paths.drop();
+            return 0;
+        }
+        if (strcmp(arg, "--") == 0) continue;
+        if (arg[0] == '-' && arg[1] != '\0') {
+            if (!cc_bundle_allowed(arg, "hkmPT")) {
+                cc_error1("illegal option -- %s", arg);
+                rows.drop(); paths.drop();
+                return 2;
+            }
+            for (const char *p = arg + 1; *p != '\0'; p++) {
+                if (*p == 'h') human = 1;
+                else if (*p == 'k') { unit = 1024u; human = 0; }
+                else if (*p == 'm') { unit = 1048576u; human = 0; }
+                else if (*p == 'P') posix = 1;
+                else if (*p == 'T') show_type = 1;
+            }
+        } else {
+            paths.push(arg);
+        }
+    }
+    if (paths.size() == 0u) {
+#ifdef __APPLE__
+        struct statfs *mfs = (struct statfs *)0;
+        int n = getmntinfo(&mfs, MNT_NOWAIT);
+        for (i = 0; i < n; i++)
+            df_row_add(&rows, mfs[i].f_mntfromname, mfs[i].f_mntonname, unit);
+#else
+        {
+            FILE *fp = fopen("/proc/mounts", "rb");
+            char line[4096];
+            if (fp != (FILE *)0) {
+                while (fgets(line, sizeof(line), fp) != (char *)0) {
+                    char dev[1024], mnt[1024];
+                    if (sscanf(line, "%1023s %1023s", dev, mnt) == 2)
+                        df_row_add(&rows, dev, mnt, unit);
+                }
+                fclose(fp);
+            }
+        }
+#endif
+    } else {
+        for (i = 0; i < (int)paths.size(); i++) {
+            const char *path = paths.at((size_t)i);
+            struct stat st;
+            char resolved[PATH_MAX];
+            if (stat(path, &st) != 0) {
+                cc_errno(path);
+                rc = 1;
+                continue;
+            }
+            snprintf(resolved, sizeof(resolved), "%s", path);
+            if (df_row_add(&rows, resolved, resolved, unit) != 0) {
+                cc_errno(path);
+                rc = 1;
+            }
+        }
+    }
+    /* column widths */
+    {
+        int w_total = 0, w_used = 0, w_avail = 0, w_fs = 0, w_mount = 0, w_type = 0;
+        char b1[64], b2[64], b3[64];
+        for (i = 0; i < (int)rows.size(); i++) {
+            DfRow *r = rows.at((size_t)i);
+            if (human) {
+                cc_human_size(r->total * unit, 1024, b1, sizeof(b1));
+                cc_human_size(r->used * unit, 1024, b2, sizeof(b2));
+                cc_human_size(r->avail * unit, 1024, b3, sizeof(b3));
+            } else {
+                snprintf(b1, sizeof(b1), "%llu", r->total);
+                snprintf(b2, sizeof(b2), "%llu", r->used);
+                snprintf(b3, sizeof(b3), "%llu", r->avail);
+            }
+            if ((int)strlen(b1) > w_total) w_total = (int)strlen(b1);
+            if ((int)strlen(b2) > w_used) w_used = (int)strlen(b2);
+            if ((int)strlen(b3) > w_avail) w_avail = (int)strlen(b3);
+            if ((int)strlen(r->fs) > w_fs) w_fs = (int)strlen(r->fs);
+            if ((int)strlen(r->mount) > w_mount) w_mount = (int)strlen(r->mount);
+            if ((int)strlen(r->type) > w_type) w_type = (int)strlen(r->type);
+        }
+        if (w_fs < 10) w_fs = 10;
+        if (w_mount < 10) w_mount = 10;
+        if (w_total < 9) w_total = 9;
+        if (w_used < 6) w_used = 6;
+        if (w_avail < 6) w_avail = 6;
+        if (human) {
+            if (w_total < 5) w_total = 5;
+            if (w_used < 5) w_used = 5;
+            if (w_avail < 5) w_avail = 5;
+        }
+        printf("%-*s", w_fs, "Filesystem");
+        if (show_type) printf(" %-*s", w_type, "Type");
+        printf(" %*s %*s %*s %5s %s\n", w_total, human ? "Size" : "1K-blocks",
+               w_used, human ? "Used" : "Used", w_avail, human ? "Avail" : "Avail",
+               "Use%", "Mounted on");
+        for (i = 0; i < (int)rows.size(); i++) {
+            DfRow *r = rows.at((size_t)i);
+            if (human) {
+                cc_human_size(r->total * unit, 1024, b1, sizeof(b1));
+                cc_human_size(r->used * unit, 1024, b2, sizeof(b2));
+                cc_human_size(r->avail * unit, 1024, b3, sizeof(b3));
+            } else {
+                snprintf(b1, sizeof(b1), "%llu", r->total);
+                snprintf(b2, sizeof(b2), "%llu", r->used);
+                snprintf(b3, sizeof(b3), "%llu", r->avail);
+            }
+            if (posix) {
+                printf("%s %llu %llu %llu %d%% %s\n", r->fs, r->total, r->used, r->avail, r->pct, r->mount);
+            } else {
+                printf("%-*s", w_fs, r->fs);
+                if (show_type) printf(" %-*s", w_type, r->type);
+                printf(" %*s %*s %*s %4d%% %s\n", w_total, b1, w_used, b2, w_avail, b3,
+                       r->pct, r->mount);
+            }
+        }
+    }
+    rows.drop();
+    paths.drop();
+    return rc;
+}
+
+#endif
