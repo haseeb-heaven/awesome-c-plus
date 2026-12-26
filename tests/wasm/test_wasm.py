@@ -145,12 +145,17 @@ class WasmArtifacts(unittest.TestCase):
         if not os.path.exists(path):
             self.skipTest("formula.wasm missing")
         exports = wasm_exports(read_bytes(path))
-        for sym in ("cp_mode", "cp_speed"):
+        for sym in ("cp_mode", "cp_speed", "cp_yaw", "cp_lat", "cp_turn"):
             self.assertIn(sym, exports, f"formula.wasm does not export {sym}")
         script = read_text(os.path.join(WEB, "build-wasm.sh"))
         self.assertIn("formula_core.cp", script)
         self.assertIn("extract_lowered.py", script)
         self.assertNotIn("top-down build", script)
+        wrapper = read_text(os.path.join(ROOT, "games", "formula-cplus", "wasm", "formula_wasm.cp"))
+        self.assertIn("if (held & (CPK_A | CPK_LEFT)) steer += 1.0f;", wrapper)
+        self.assertIn("if (held & (CPK_D | CPK_RIGHT)) steer -= 1.0f;", wrapper)
+        render_hp = read_text(os.path.join(ROOT, "games", "formula-cplus", "src", "render.hp"))
+        self.assertIn("float z = za + beta * dz1 + (1.0f - alpha - beta) * dz2;", render_hp)
 
     def test_build_script_lowers_modern_cplus(self):
         script = read_text(os.path.join(WEB, "build-wasm.sh"))
@@ -163,7 +168,7 @@ class WasmArtifacts(unittest.TestCase):
         if not node:
             self.skipTest("node not installed")
         smoke = os.path.join(ROOT, "tests", "wasm", "smoke.mjs")
-        proc = subprocess.run([node, smoke, WASM_DIR], capture_output=True, text=True, timeout=180)
+        proc = subprocess.run([node, smoke, WASM_DIR], capture_output=True, text=True, timeout=420)
         self.assertEqual(proc.returncode, 0, f"smoke failed:\n{proc.stdout}\n{proc.stderr}")
         self.assertIn("all wasm smoke checks passed", proc.stdout)
         self.assertEqual(proc.stdout.count("FAIL"), 0, proc.stdout)

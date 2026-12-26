@@ -59,8 +59,8 @@ static Pad wasm_pad(unsigned held, unsigned pressed) {
     if (pressed & CPK_Q) p.level = 1;
     if (pressed & CPK_E) p.aid = 1;
     float steer = 0.0f;
-    if (held & (CPK_D | CPK_RIGHT)) steer += 1.0f;
-    if (held & (CPK_A | CPK_LEFT)) steer -= 1.0f;
+    if (held & (CPK_A | CPK_LEFT)) steer += 1.0f;
+    if (held & (CPK_D | CPK_RIGHT)) steer -= 1.0f;
     p.steer = steer;
     p.gas = (held & (CPK_W | CPK_UP)) ? 1.0f : 0.0f;
     p.brake = (held & (CPK_S | CPK_DOWN)) ? 1.0f : 0.0f;
@@ -123,6 +123,20 @@ __attribute__((export_name("cp_hash"))) unsigned cp_wasm_hash(void) {
 }
 
 __attribute__((export_name("cp_mode"))) int cp_wasm_mode(void) { return g_ready ? g_game.mode : 0; }
+
+/* Test hooks: the player's heading, lateral track offset and steering sign. */
+__attribute__((export_name("cp_yaw"))) float cp_wasm_yaw(void) {
+    if (!g_ready || g_game.race.n_cars <= 0) return 0.0f;
+    return g_game.race.cars[0].car.yaw;
+}
+__attribute__((export_name("cp_lat"))) float cp_wasm_lat(void) {
+    if (!g_ready || g_game.race.n_cars <= 0) return 0.0f;
+    return g_game.race.cars[0].car.lat;
+}
+__attribute__((export_name("cp_turn"))) float cp_wasm_turn(void) {
+    if (!g_ready) return 0.0f;
+    return g_game.turn;
+}
 
 __attribute__((export_name("cp_speed"))) int cp_wasm_speed(void) {
     if (!g_ready || g_game.race.n_cars <= 0) return 0;

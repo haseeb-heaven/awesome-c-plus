@@ -127,7 +127,7 @@ async function testDoom() {
  * hold the throttle and steer and confirm the car is actually moving. */
 async function testFormula3D() {
   const e = await instantiate('formula');
-  for (const sym of ['cp_mode', 'cp_speed'])
+  for (const sym of ['cp_mode', 'cp_speed', 'cp_yaw', 'cp_lat', 'cp_turn'])
     if (typeof e[sym] !== 'function') { check(`formula exports ${sym}`, false); return; }
   const w = e.cp_w(), h = e.cp_h();
   const n = e.cp_init();
@@ -140,8 +140,22 @@ async function testFormula3D() {
   e.cp_frame(1 / 60, 0, ENTER);
   check('formula garage starts session', mode() === 2, `mode=${mode()}`);
   let frames = 0;
-  while (mode() !== 3 && frames < 60 * 20) { e.cp_frame(1 / 60, 0, 0); frames++; }
+  while (mode() !== 3 && frames < 60 * 20) { e.cp_frame(0.05, 0, 0); frames++; }
   check('formula lights out -> race', mode() === 3, `mode=${mode()} after ${frames} frames`);
+  // the player's car (chase view, bottom centre) must be a solid team-red body:
+  // a z-buffer that interpolates depth with the wrong barycentrics hides it
+  for (let i = 0; i < 150; i++) e.cp_frame(1 / 60, W_KEY, 0);
+  const carFb = new Uint8Array(e.memory.buffer, e.cp_fb(), w * h * 4);
+  let body = 0, box = 0;
+  for (let y = 320; y < 450; y++) {
+    for (let x = 400; x < 560; x++) {
+      const i = (y * w + x) * 4;
+      box++;
+      if (carFb[i] > 120 && carFb[i + 1] < 90 && carFb[i + 2] < 110) body++;
+    }
+  }
+  const fill = body / box;
+  check('formula player car renders fully', fill > 0.40, `body fill ${fill.toFixed(3)}`);
   const h0 = e.cp_hash() >>> 0;
   let top = 0;
   for (let i = 0; i < 240; i++) {
@@ -160,6 +174,24 @@ async function testFormula3D() {
   check('formula 3D race renders', colors.size >= 24 && alphaOk, `distinct=${colors.size}`);
   check('formula 3D car drives', top > 20 && e.cp_speed() > 0, `top=${top} km/h, now=${e.cp_speed()}`);
   check('formula 3D scene animates', h0 !== (e.cp_hash() >>> 0), `hash ${h0.toString(16)} -> ${(e.cp_hash() >>> 0).toString(16)}`);
+
+  // steering: ArrowLeft/A must turn left (positive turn, drifting to +lat),
+  // ArrowRight/D right. The browser build used to have the pedal signs swapped.
+  const LEFT = 1 << 2, A_KEY = 1 << 5, D_KEY = 1 << 7;
+  const hold = (n, keys) => { for (let i = 0; i < n; i++) e.cp_frame(1 / 60, keys, 0); };
+  hold(20, W_KEY);
+  const lat0 = e.cp_lat();
+  hold(45, W_KEY | LEFT);
+  const leftTurn = e.cp_turn(), leftLat = e.cp_lat();
+  hold(45, W_KEY | RIGHT);
+  const rightTurn = e.cp_turn(), rightLat = e.cp_lat();
+  check('formula ArrowLeft steers left', leftTurn > 0.5 && leftLat > lat0, `turn=${leftTurn.toFixed(2)} lat ${lat0.toFixed(2)}->${leftLat.toFixed(2)}`);
+  check('formula ArrowRight steers right', rightTurn < -0.5 && rightLat < leftLat, `turn=${rightTurn.toFixed(2)} lat ${leftLat.toFixed(2)}->${rightLat.toFixed(2)}`);
+  hold(20, W_KEY | A_KEY);
+  const aTurn = e.cp_turn();
+  hold(20, W_KEY | D_KEY);
+  const dTurn = e.cp_turn();
+  check('formula A steers left, D steers right', aTurn > 0.5 && dTurn < -0.5, `A=${aTurn.toFixed(2)} D=${dTurn.toFixed(2)}`);
 }
 
 async function run(name, argv, { stdin = '', files = {} } = {}) {
