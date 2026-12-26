@@ -1,0 +1,203 @@
+/* cssh - OpenSSH ed25519 private key parsing and public-key blobs. */
+#ifndef CSSH_KEYS_HP
+#define CSSH_KEYS_HP
+
+#include "cssh_crypto.hp"
+
+struct CsEd25519Key {
+    int valid;
+    unsigned char seed[32];
+    unsigned char pub[32];
+};
+
+static int cssh_read_file(const char *path, struct Buf *out) {
+    FILE *f = fopen(path, "rb");
+    if (f == NULL)
+        return -1;
+    unsigned char tmp[8192];
+    size_t n = 0;
+    while ((n = fread(tmp, 1, sizeof(tmp), f)) > 0)
+        buf_put(out, tmp, n);
+    int bad = ferror(f);
+    fclose(f);
+    return bad ? -1 : 0;
+}
+
+/* Builds the SSH public key blob: string "ssh-ed25519" + string key(32). */
+static void cssh_pubblob(const unsigned char pub[32], struct Buf *out) {
+    buf_put_sstr(out, "ssh-ed25519");
+    buf_put_str(out, pub, 32);
+}
+
+/* "SHA256:<base64, no padding>" over the public key blob, as OpenSSH prints it. */
+static char *cssh_fingerprint_sha256(const unsigned char *blob, size_t n) {
+    unsigned char h[32];
+    if (!cs_sha256(blob, n, h))
+        return cssh_strdup("SHA256:?");
+    char *b = cssh_b64_encode(h, 32);
+    size_t bl = strlen(b);
+    while (bl > 0 && b[bl - 1] == '=')
+        b[--bl] = 0;
+    char *res = (char *)cssh_xmalloc(bl + 8);
+    snprintf(res, bl + 8, "SHA256:%s", b);
+    free(b);
+    return res;
+}
+
+/* Parses an unencrypted OpenSSH "openssh-key-v1" ed25519 private key. */
+static int cssh_parse_openssh_key(const char *text, size_t textlen, struct CsEd25519Key *key) {
+    key->valid = 0;
+    memset(key->seed, 0, 32);
+    memset(key->pub, 0, 32);
+    const char *begin = "-----BEGIN OPENSSH PRIVATE KEY-----";
+    const char *end = "-----END OPENSSH PRIVATE KEY-----";
+    if (textlen == 0)
+        return -1;
+    size_t i = 0;
+    int found = 0;
+    while (i + strlen(begin) <= textlen) {
+        if (memcmp(text + i, begin, strlen(begin)) == 0) {
+            i += strlen(begin);
+            found = 1;
+            break;
+        }
+        i++;
+    }
+    if (!found)
+        return -1;
+    size_t j = i;
+    int found_end = 0;
+    while (j + strlen(end) <= textlen) {
+        if (memcmp(text + j, end, strlen(end)) == 0) {
+            found_end = 1;
+            break;
+        }
+        j++;
+    }
+    if (!found_end)
+        return -1;
+    struct Buf raw;
+    buf_init(&raw);
+    if (cssh_b64_decode(text + i, j - i, &raw) != 0) {
+        buf_free(&raw);
+        return -1;
+    }
+    const char magic[] = "openssh-key-v1";
+    size_t mlen = sizeof(magic);
+    if (raw.len < mlen + 4 || memcmp(raw.data, magic, mlen) != 0) {
+        buf_free(&raw);
+        return -1;
+    }
+    struct Rd r;
+    rd_init(&r, raw.data + mlen, raw.len - mlen);
+    CPLUS_NULLABLE const unsigned char *ciphername = NULL;
+    size_t ciphername_len = 0;
+    CPLUS_NULLABLE const unsigned char *kdfname = NULL;
+    size_t kdfname_len = 0;
+    CPLUS_NULLABLE const unsigned char *kdfopts = NULL;
+    size_t kdfopts_len = 0;
+    int got = rd_str(&r, &ciphername, &ciphername_len) && rd_str(&r, &kdfname, &kdfname_len) &&
+              rd_str(&r, &kdfopts, &kdfopts_len);
+    (void)kdfopts;
+    (void)kdfopts_len;
+    if (!got || ciphername_len != 4 || memcmp(ciphername, "none", 4) != 0) {
+        buf_free(&raw);
+        return -1;
+    }
+    if (kdfname_len != 4 || memcmp(kdfname, "none", 4) != 0) {
+        buf_free(&raw);
+        return -1;
+    }
+    uint32_t nkeys = rd_u32(&r);
+    if (r.err || nkeys != 1) {
+        buf_free(&raw);
+        return -1;
+    }
+    CPLUS_NULLABLE const unsigned char *pubblob = NULL;
+    size_t pubblob_len = 0;
+    if (!rd_str(&r, &pubblob, &pubblob_len)) {
+        buf_free(&raw);
+        return -1;
+    }
+    CPLUS_NULLABLE const unsigned char *privsec = NULL;
+    size_t privsec_len = 0;
+    if (!rd_str(&r, &privsec, &privsec_len)) {
+        buf_free(&raw);
+        return -1;
+    }
+    struct Rd pr;
+    rd_init(&pr, privsec, privsec_len);
+    uint32_t check1 = rd_u32(&pr);
+    uint32_t check2 = rd_u32(&pr);
+    if (pr.err || check1 != check2) {
+        buf_free(&raw);
+        return -1;
+    }
+    char ktype[64];
+    if (!rd_cstr(&pr, ktype, sizeof(ktype)) || strcmp(ktype, "ssh-ed25519") != 0) {
+        buf_free(&raw);
+        return -1;
+    }
+    CPLUS_NULLABLE const unsigned char *pub = NULL;
+    size_t pub_len = 0;
+    CPLUS_NULLABLE const unsigned char *priv = NULL;
+    size_t priv_len = 0;
+    if (!rd_str(&pr, &pub, &pub_len) || !rd_str(&pr, &priv, &priv_len)) {
+        buf_free(&raw);
+        return -1;
+    }
+    if (pr.err || pub_len != 32 || priv_len != 64) {
+        buf_free(&raw);
+        return -1;
+    }
+    unsigned char derived[32];
+    if (!cs_ed25519_pubkey(priv, derived) || !cs_ct_equal(derived, pub, 32) || !cs_ct_equal(priv + 32, pub, 32)) {
+        buf_free(&raw);
+        return -1;
+    }
+    memcpy(key->seed, priv, 32);
+    memcpy(key->pub, pub, 32);
+    key->valid = 1;
+    buf_free(&raw);
+    return 0;
+}
+
+static int cssh_load_identity(const char *path, struct CsEd25519Key *key) {
+    struct Buf file;
+    buf_init(&file);
+    int rc = cssh_read_file(path, &file);
+    if (rc != 0) {
+        buf_free(&file);
+        return -1;
+    }
+    rc = cssh_parse_openssh_key((const char *)file.data, file.len, key);
+    buf_free(&file);
+    return rc;
+}
+
+/* Verifies that an ssh-ed25519 host key blob carries a valid signature. */
+static int cssh_verify_host_key_sig(const unsigned char *blob, size_t bloblen, const unsigned char *hash, size_t hashlen, const unsigned char *sig, size_t siglen) {
+    struct Rd kr;
+    rd_init(&kr, blob, bloblen);
+    char ktype[64];
+    if (!rd_cstr(&kr, ktype, sizeof(ktype)) || strcmp(ktype, "ssh-ed25519") != 0)
+        return -1;
+    CPLUS_NULLABLE const unsigned char *pub = NULL;
+    size_t pub_len = 0;
+    if (!rd_str(&kr, &pub, &pub_len) || pub_len != 32)
+        return -1;
+    struct Rd sr;
+    rd_init(&sr, sig, siglen);
+    char stype[64];
+    if (!rd_cstr(&sr, stype, sizeof(stype)) || strcmp(stype, "ssh-ed25519") != 0)
+        return -1;
+    CPLUS_NULLABLE const unsigned char *sigbytes = NULL;
+    size_t sigbytes_len = 0;
+    if (!rd_str(&sr, &sigbytes, &sigbytes_len) || sigbytes_len != 64)
+        return -1;
+    if (!cs_ed25519_verify(pub, hash, hashlen, sigbytes))
+        return -1;
+    return 0;
+}
+
+#endif

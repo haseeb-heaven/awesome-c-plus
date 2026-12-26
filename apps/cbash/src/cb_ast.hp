@@ -1,0 +1,1782 @@
+/* cbash AST and parser: tokenizer, recursive-descent shell grammar,
+ * heredoc capture, assignment/array-literal and redirection parsing. */
+#ifndef CPLUS_APP_CBASH_AST_HP
+#define CPLUS_APP_CBASH_AST_HP
+
+#include "cb_core.hp"
+
+enum {
+    NODE_SIMPLE = 1,
+    NODE_LIST,
+    NODE_PIPE,
+    NODE_ANDOR,
+    NODE_SUBSHELL,
+    NODE_GROUP,
+    NODE_IF,
+    NODE_IFBRANCH,
+    NODE_WHILE,
+    NODE_FOR,
+    NODE_FORARITH,
+    NODE_CASE,
+    NODE_CASEITEM,
+    NODE_FUNC,
+    NODE_ARITH,
+    NODE_COND
+};
+
+enum {
+    R_IN = 1,
+    R_OUT,
+    R_APPEND,
+    R_RDWR,
+    R_CLOBBER,
+    R_DUP,
+    R_HEREDOC,
+    R_HERESTR,
+    R_BOTH_OUT,
+    R_BOTH_APPEND
+};
+
+typedef struct CbRedir {
+    int fd;
+    int kind;
+    char *target;
+    char *body;
+    size_t body_len;
+    int here_expand;
+    int here_strip;
+    struct CbRedir *next;
+} CbRedir;
+
+typedef struct CbAssign {
+    char *name;
+    int append;
+    char *index;
+    char *value_raw;
+    int is_array;
+    CbStrs words;
+    struct CbAssign *next;
+} CbAssign;
+
+struct CbNode {
+    int kind;
+    struct CbNode *next;
+    struct CbNode *a;
+    struct CbNode *b;
+    struct CbNode *c;
+    CbStrs words;
+    CbAssign *assigns;
+    CbRedir *redirs;
+    char *name;
+    char *text;
+    int flags;
+    int is_bg;
+};
+
+static CbNode *cb_node_new(int kind) {
+    CbNode *n = (CbNode *)cb_xmalloc(sizeof(CbNode));
+    memset(n, 0, sizeof(CbNode));
+    n->kind = kind;
+    CbStrs_init(&n->words);
+    return n;
+}
+
+static void cb_redir_free(CbRedir *r) {
+    while (r != (CbRedir *)0) {
+        CbRedir *next = r->next;
+        free(r->target);
+        free(r->body);
+        free(r);
+        r = next;
+    }
+}
+
+static void cb_assign_free(CbAssign *a) {
+    while (a != (CbAssign *)0) {
+        CbAssign *next = a->next;
+        free(a->name);
+        free(a->index);
+        free(a->value_raw);
+        CbStrs_free_all(&a->words);
+        free(a);
+        a = next;
+    }
+}
+
+static void cb_node_free(CbNode *n) {
+    if (n == (CbNode *)0)
+        return;
+    cb_node_free(n->next);
+    cb_node_free(n->a);
+    cb_node_free(n->b);
+    cb_node_free(n->c);
+    CbStrs_free_all(&n->words);
+    cb_assign_free(n->assigns);
+    cb_redir_free(n->redirs);
+    free(n->name);
+    free(n->text);
+    free(n);
+}
+
+/* ------------------------------------------------------------------ */
+/* Tokenizer                                                           */
+/* ------------------------------------------------------------------ */
+
+enum {
+    T_EOF = 0,
+    T_NL,
+    T_WORD,
+    T_OP,
+    T_IONUM
+};
+
+typedef struct CbTok {
+    int kind;
+    char *text;
+    int fd;
+} CbTok;
+
+typedef struct CbParser {
+    CbShell *sh;
+    const char *src;
+    size_t len;
+    size_t pos;
+    CbTok cur;
+    int have;
+    char err[256];
+    int incomplete;
+    CbRedir *pending[32];
+    int npending;
+    int depth;
+} CbParser;
+
+static void cb_tok_clear(CbTok *t) {
+    free(t->text);
+    t->text = (char *)0;
+    t->kind = T_EOF;
+    t->fd = -1;
+}
+
+/* Scans a paren group starting at s[i]=='(' and returns the index just past
+ * the matching ')'. Respects quotes and nested $. */
+static size_t cb_scan_parens(const char *s, size_t n, size_t i);
+
+static size_t cb_scan_dquote(const char *s, size_t n, size_t i);
+
+static size_t cb_scan_backtick(const char *s, size_t n, size_t i) {
+    /* i points just past the opening backtick */
+    while (i < n) {
+        if (s[i] == '\\' && i + 1u < n) {
+            i += 2u;
+            continue;
+        }
+        if (s[i] == '`')
+            return i + 1u;
+        i++;
+    }
+    return n;
+}
+
+static size_t cb_scan_ansi_c(const char *s, size_t n, size_t i) {
+    /* i points just past $' */
+    while (i < n) {
+        if (s[i] == '\\' && i + 1u < n) {
+            i += 2u;
+            continue;
+        }
+        if (s[i] == '\'')
+            return i + 1u;
+        i++;
+    }
+    return n;
+}
+
+static size_t cb_scan_brace_group(const char *s, size_t n, size_t i) {
+    /* i points at '{' of ${ */
+    int depth = 0;
+    while (i < n) {
+        char c = s[i];
+        if (c == '\\' && i + 1u < n) {
+            i += 2u;
+            continue;
+        }
+        if (c == '\'') {
+            i++;
+            while (i < n && s[i] != '\'')
+                i++;
+            if (i < n)
+                i++;
+            continue;
+        }
+        if (c == '"') {
+            i = cb_scan_dquote(s, n, i + 1u);
+            continue;
+        }
+        if (c == '`') {
+            i = cb_scan_backtick(s, n, i + 1u);
+            continue;
+        }
+        if (c == '$' && i + 1u < n) {
+            if (s[i + 1u] == '(') {
+                i = cb_scan_parens(s, n, i + 1u);
+                continue;
+            }
+            if (s[i + 1u] == '{') {
+                i = cb_scan_brace_group(s, n, i + 1u);
+                continue;
+            }
+        }
+        if (c == '{') {
+            depth++;
+            i++;
+            continue;
+        }
+        if (c == '}') {
+            depth--;
+            i++;
+            if (depth == 0)
+                return i;
+            continue;
+        }
+        i++;
+    }
+    return n;
+}
+
+static size_t cb_scan_parens(const char *s, size_t n, size_t i) {
+    /* i points at '(' */
+    int depth = 0;
+    while (i < n) {
+        char c = s[i];
+        if (c == '\\' && i + 1u < n) {
+            i += 2u;
+            continue;
+        }
+        if (c == '\'') {
+            i++;
+            while (i < n && s[i] != '\'')
+                i++;
+            if (i < n)
+                i++;
+            continue;
+        }
+        if (c == '"') {
+            i = cb_scan_dquote(s, n, i + 1u);
+            continue;
+        }
+        if (c == '`') {
+            i = cb_scan_backtick(s, n, i + 1u);
+            continue;
+        }
+        if (c == '$' && i + 1u < n) {
+            if (s[i + 1u] == '(' ) {
+                /* nested substitution: consume it atomically */
+                i = cb_scan_parens(s, n, i + 1u);
+                continue;
+            }
+            if (s[i + 1u] == '{') {
+                i = cb_scan_brace_group(s, n, i + 1u);
+                continue;
+            }
+        }
+        if (c == '(') {
+            depth++;
+            i++;
+            continue;
+        }
+        if (c == ')') {
+            depth--;
+            i++;
+            if (depth == 0)
+                return i;
+            continue;
+        }
+        i++;
+    }
+    return n;
+}
+
+static size_t cb_scan_dquote(const char *s, size_t n, size_t i) {
+    /* i points just past the opening quote */
+    while (i < n) {
+        char c = s[i];
+        if (c == '\\' && i + 1u < n) {
+            i += 2u;
+            continue;
+        }
+        if (c == '"')
+            return i + 1u;
+        if (c == '$' && i + 1u < n) {
+            if (s[i + 1u] == '(') {
+                i = cb_scan_parens(s, n, i + 1u);
+                continue;
+            }
+            if (s[i + 1u] == '{') {
+                i = cb_scan_brace_group(s, n, i + 1u);
+                continue;
+            }
+        }
+        if (c == '`') {
+            i = cb_scan_backtick(s, n, i + 1u);
+            continue;
+        }
+        i++;
+    }
+    return n;
+}
+
+static int cb_word_break(char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '|' || c == '&' ||
+           c == ';' || c == '(' || c == ')' || c == '<' || c == '>' ||
+           c == '`';
+}
+
+static size_t cb_scan_word_span(const char *s, size_t n, size_t i) {
+    while (i < n) {
+        char c = s[i];
+        if (c == '\\') {
+            i += (i + 1u < n) ? 2u : 1u;
+            continue;
+        }
+        if (c == '\'') {
+            i++;
+            while (i < n && s[i] != '\'')
+                i++;
+            if (i < n)
+                i++;
+            continue;
+        }
+        if (c == '"') {
+            i = cb_scan_dquote(s, n, i + 1u);
+            continue;
+        }
+        if (c == '`') {
+            i = cb_scan_backtick(s, n, i + 1u);
+            continue;
+        }
+        if (c == '$' && i + 1u < n) {
+            if (s[i + 1u] == '(') {
+                i = cb_scan_parens(s, n, i + 1u);
+                continue;
+            }
+            if (s[i + 1u] == '{') {
+                i = cb_scan_brace_group(s, n, i + 1u);
+                continue;
+            }
+            if (s[i + 1u] == '\'') {
+                i = cb_scan_ansi_c(s, n, i + 2u);
+                continue;
+            }
+            if (s[i + 1u] == '"') {
+                i = cb_scan_dquote(s, n, i + 2u);
+                continue;
+            }
+            i++;
+            continue;
+        }
+        if (c == '<' || c == '>') {
+            if (i + 1u < n && s[i + 1u] == '(') {
+                i = cb_scan_parens(s, n, i + 1u);
+                continue;
+            }
+            break;
+        }
+        if (cb_word_break(c))
+            break;
+        i++;
+    }
+    return i;
+}
+
+static int cb_match_op(const char *s, size_t n, size_t i, int *out_len) {
+    static const char *ops[] = {
+        "&&", "||", ";;&", ";;", ";&", "|&", "|", "&>>", "&>", "&", ";",
+        "(", ")", "<<<", "<<-", "<<", "<&", "<>", "<", ">>", ">&", ">|", ">",
+        (const char *)0
+    };
+    for (int k = 0; ops[k] != (const char *)0; k++) {
+        size_t l = strlen(ops[k]);
+        if (i + l <= n && strncmp(s + i, ops[k], l) == 0) {
+            *out_len = (int)l;
+            return k;
+        }
+    }
+    return -1;
+}
+
+static void cb_parser_read_heredocs(CbParser *p) {
+    for (int h = 0; h < p->npending; h++) {
+        CbRedir *r = p->pending[h];
+        /* Unquote the delimiter stored in r->target */
+        CbBuf delim = {0};
+        int quoted = 0;
+        const char *t = r->target;
+        for (size_t i = 0; t[i] != 0; i++) {
+            char c = t[i];
+            if (c == '\'') {
+                quoted = 1;
+                i++;
+                while (t[i] != 0 && t[i] != '\'') {
+                    CbBuf_appc(&delim, t[i]);
+                    i++;
+                }
+                if (t[i] == 0)
+                    break;
+            } else if (c == '"') {
+                quoted = 1;
+                i++;
+                while (t[i] != 0 && t[i] != '"') {
+                    if (t[i] == '\\' && t[i + 1u] != 0 &&
+                        (t[i + 1u] == '"' || t[i + 1u] == '\\' ||
+                         t[i + 1u] == '$' || t[i + 1u] == '`')) {
+                        i++;
+                        CbBuf_appc(&delim, t[i]);
+                        i++;
+                        continue;
+                    }
+                    CbBuf_appc(&delim, t[i]);
+                    i++;
+                }
+                if (t[i] == 0)
+                    break;
+            } else if (c == '\\') {
+                quoted = 1;
+                if (t[i + 1u] != 0) {
+                    CbBuf_appc(&delim, t[i + 1u]);
+                    i++;
+                }
+            } else {
+                CbBuf_appc(&delim, c);
+            }
+        }
+        r->here_expand = quoted ? 0 : 1;
+        CbBuf body = {0};
+        int found = 0;
+        while (p->pos <= p->len) {
+            size_t start = p->pos;
+            size_t e = start;
+            while (e < p->len && p->src[e] != '\n')
+                e++;
+            size_t line_len = e - start;
+            size_t cmp_start = start;
+            if (r->here_strip) {
+                while (cmp_start < e && p->src[cmp_start] == '\t')
+                    cmp_start++;
+            }
+            size_t cmp_len = e - cmp_start;
+            if (cmp_len == delim.len &&
+                strncmp(p->src + cmp_start, CbBuf_cstr(&delim), delim.len) == 0) {
+                p->pos = e < p->len ? e + 1u : e;
+                found = 1;
+                break;
+            }
+            if (e >= p->len) {
+                /* EOF before delimiter */
+                if (cmp_len > 0u)
+                    CbBuf_app(&body, p->src + cmp_start, cmp_len);
+                p->pos = p->len;
+                break;
+            }
+            CbBuf_app(&body, p->src + cmp_start, cmp_len);
+            CbBuf_appc(&body, '\n');
+            p->pos = e + 1u;
+        }
+        if (!found) {
+            p->incomplete = 1;
+            snprintf(p->err, sizeof(p->err), "here-document delimited by end-of-file (wanted `%s')", CbBuf_cstr(&delim));
+        }
+        r->body = CbBuf_take(&body);
+        r->body_len = strlen(r->body);
+    CbBuf_drop(&body); CbBuf_drop(&delim); 
+}
+    p->npending = 0;
+}
+
+static void cb_tokenize(CbParser *p) {
+    cb_tok_clear(&p->cur);
+    const char *s = p->src;
+    size_t n = p->len;
+    while (p->pos < n) {
+        char c = s[p->pos];
+        if (c == ' ' || c == '\t' || c == '\r') {
+            p->pos++;
+            continue;
+        }
+        if (c == '\\' && p->pos + 1u < n && s[p->pos + 1u] == '\n') {
+            p->pos += 2u;
+            continue;
+        }
+        if (c == '#') {
+            while (p->pos < n && s[p->pos] != '\n')
+                p->pos++;
+            continue;
+        }
+        break;
+    }
+    if (p->pos >= n) {
+        p->cur.kind = T_EOF;
+        p->cur.text = cb_xstrdup("");
+        if (p->npending > 0)
+            cb_parser_read_heredocs(p);
+        return;
+    }
+    char c = s[p->pos];
+    if (c == '\n') {
+        p->pos++;
+        p->cur.kind = T_NL;
+        p->cur.text = cb_xstrdup("\n");
+        if (p->npending > 0)
+            cb_parser_read_heredocs(p);
+        return;
+    }
+    /* io number: digits directly followed by < or > */
+    if (isdigit((unsigned char)c)) {
+        size_t j = p->pos;
+        while (j < n && isdigit((unsigned char)s[j]))
+            j++;
+        if (j < n && (s[j] == '<' || s[j] == '>')) {
+            p->cur.kind = T_IONUM;
+            p->cur.text = cb_xstrndup(s + p->pos, j - p->pos);
+            p->cur.fd = atoi(p->cur.text);
+            p->pos = j;
+            return;
+        }
+    }
+    int oplen = 0;
+    int opidx = -1;
+    if (!((c == '<' || c == '>') && p->pos + 1u < n && s[p->pos + 1u] == '('))
+        opidx = cb_match_op(s, n, p->pos, &oplen);
+    if (opidx >= 0) {
+        p->cur.kind = T_OP;
+        p->cur.text = cb_xstrndup(s + p->pos, (size_t)oplen);
+        p->pos += (size_t)oplen;
+        return;
+    }
+    size_t start = p->pos;
+    size_t end = cb_scan_word_span(s, n, p->pos);
+    if (end == start) {
+        /* Should not happen; consume one byte to guarantee progress. */
+        end = start + 1u;
+    }
+    p->cur.kind = T_WORD;
+    p->cur.text = cb_xstrndup(s + start, end - start);
+    p->pos = end;
+}
+
+static void cb_advance(CbParser *p) {
+    if (p->have) {
+        cb_tok_clear(&p->cur);
+        p->have = 0;
+    }
+    cb_tokenize(p);
+    p->have = 1;
+}
+
+static CbTok *cb_pk(CbParser *p) {
+    if (!p->have)
+        cb_advance(p);
+    return &p->cur;
+}
+
+static int cb_tok_op(CbParser *p, const char *op) {
+    CbTok *t = cb_pk(p);
+    return t->kind == T_OP && strcmp(t->text, op) == 0;
+}
+
+static int cb_tok_word(CbParser *p, const char *kw) {
+    CbTok *t = cb_pk(p);
+    if (t->kind == T_EOF)
+        p->incomplete = 1;
+    return t->kind == T_WORD && strcmp(t->text, kw) == 0;
+}
+
+static int cb_tok_eof(CbParser *p) {
+    return cb_pk(p)->kind == T_EOF;
+}
+
+static void cb_set_err(CbParser *p, const char *fmt, const char *a) {
+    if (p->err[0] == 0) {
+        snprintf(p->err, sizeof(p->err), fmt, a);
+    }
+}
+
+static void cb_skip_newlines(CbParser *p) {
+    while (cb_pk(p)->kind == T_NL)
+        cb_advance(p);
+}
+
+static int cb_word_in_list(const char *w, const char *stops) {
+    if (stops == (const char *)0)
+        return 0;
+    size_t wl = strlen(w);
+    const char *s = stops;
+    while (*s != 0) {
+        while (*s == ' ')
+            s++;
+        const char *e = s;
+        while (*e != 0 && *e != ' ')
+            e++;
+        if ((size_t)(e - s) == wl && strncmp(s, w, wl) == 0)
+            return 1;
+        s = e;
+    }
+    return 0;
+}
+
+static CbNode *cb_parse_andor(CbParser *p, int *ok);
+
+/* Parses a redirection if the current token begins one. Returns 1 when
+ * consumed. */
+static int cb_parse_redir(CbParser *p, CbRedir **head, CbRedir **tail) {
+    int fd = -1;
+    CbTok *t = cb_pk(p);
+    if (t->kind == T_IONUM) {
+        /* peek the op after the number without consuming if it is not a
+         * redirection (e.g. "2" as a command name) */
+        size_t save_pos = p->pos;
+        CbTok save_tok;
+        save_tok = p->cur;
+        int save_have = p->have;
+        int num_fd = t->fd;
+        cb_advance(p);
+        CbTok *nxt = cb_pk(p);
+        int is_redir = 0;
+        if (nxt->kind == T_OP && (nxt->text[0] == '<' || nxt->text[0] == '>'))
+            is_redir = 1;
+        if (!is_redir) {
+            /* restore: the number is a plain word */
+            cb_tok_clear(&p->cur);
+            p->cur = save_tok;
+            p->have = save_have;
+            p->pos = save_pos;
+            return 0;
+        }
+        fd = num_fd;
+    } else if (!(t->kind == T_OP && (t->text[0] == '<' || t->text[0] == '>' ||
+                                     strcmp(t->text, "&>") == 0 ||
+                                     strcmp(t->text, "&>>") == 0))) {
+        return 0;
+    }
+    t = cb_pk(p);
+    if (t->kind != T_OP) {
+        cb_set_err(p, "syntax error near unexpected token `%s'", t->text);
+        return -1;
+    }
+    const char *op = t->text;
+    int kind = 0;
+    int both = 0;
+    if (strcmp(op, "<") == 0)
+        kind = R_IN;
+    else if (strcmp(op, ">") == 0)
+        kind = R_OUT;
+    else if (strcmp(op, ">>") == 0)
+        kind = R_APPEND;
+    else if (strcmp(op, "<>") == 0)
+        kind = R_RDWR;
+    else if (strcmp(op, ">|") == 0)
+        kind = R_CLOBBER;
+    else if (strcmp(op, ">&") == 0 || strcmp(op, "<&") == 0)
+        kind = R_DUP;
+    else if (strcmp(op, "<<") == 0)
+        kind = R_HEREDOC;
+    else if (strcmp(op, "<<-") == 0)
+        kind = R_HEREDOC;
+    else if (strcmp(op, "<<<") == 0)
+        kind = R_HERESTR;
+    else if (strcmp(op, "&>") == 0)
+        kind = R_BOTH_OUT;
+    else if (strcmp(op, "&>>") == 0)
+        kind = R_BOTH_APPEND;
+    else {
+        cb_set_err(p, "syntax error near `%s'", op);
+        return -1;
+    }
+    int strip = (strcmp(op, "<<-") == 0) ? 1 : 0;
+    if (strcmp(op, "<&") == 0 && fd == -1)
+        fd = 0;
+    cb_advance(p);
+    CbTok *tg = cb_pk(p);
+    if (tg->kind != T_WORD) {
+        p->incomplete = tg->kind == T_EOF ? 1 : 0;
+        cb_set_err(p, "syntax error near unexpected token `%s'", tg->text);
+        return -1;
+    }
+    CbRedir *r = (CbRedir *)cb_xmalloc(sizeof(CbRedir));
+    memset(r, 0, sizeof(CbRedir));
+    r->fd = both ? -1 : fd;
+    r->kind = kind;
+    r->target = cb_xstrdup(tg->text);
+    r->here_strip = strip;
+    if (kind == R_HEREDOC && p->npending < 32)
+        p->pending[p->npending++] = r;
+    cb_advance(p);
+    if (*head == (CbRedir *)0)
+        *head = r;
+    else
+        (*tail)->next = r;
+    *tail = r;
+    return 1;
+}
+
+static void cb_append_redirs(CbParser *p, CbNode *n) {
+    CbRedir *tail = n->redirs;
+    if (tail != (CbRedir *)0) {
+        while (tail->next != (CbRedir *)0)
+            tail = tail->next;
+    }
+    while (cb_parse_redir(p, &n->redirs, &tail))
+        ;
+}
+
+/* Parse an assignment word. Returns 1 and fills out fields when raw is an
+ * assignment; the caller frees. */
+static int cb_parse_assign_parts(const char *raw, char **name, int *append,
+                                 char **index, char **value, int *is_array_eq) {
+    size_t i = 0;
+    if (!cb_is_name_start(raw[0]))
+        return 0;
+    i = 1u;
+    while (raw[i] != 0 && cb_is_name_char(raw[i]))
+        i++;
+    size_t name_end = i;
+    char *idx = (char *)0;
+    if (raw[i] == '[') {
+        int depth = 1;
+        size_t j = i + 1u;
+        while (raw[j] != 0 && depth > 0) {
+            if (raw[j] == '[')
+                depth++;
+            else if (raw[j] == ']')
+                depth--;
+            if (depth == 0)
+                break;
+            j++;
+        }
+        if (depth != 0)
+            return 0;
+        idx = cb_xstrndup(raw + i + 1u, j - (i + 1u));
+        i = j + 1u;
+    }
+    int app = 0;
+    if (raw[i] == '+') {
+        app = 1;
+        i++;
+    }
+    if (raw[i] != '=')
+        return 0;
+    i++;
+    *name = cb_xstrndup(raw, name_end);
+    *index = idx;
+    *append = app;
+    *is_array_eq = (raw[i] == 0) ? 1 : 0;
+    *value = cb_xstrdup(raw + i);
+    return 1;
+}
+
+static int cb_looks_like_assign(const char *raw) {
+    if (!cb_is_name_start(raw[0]))
+        return 0;
+    size_t i = 1u;
+    while (raw[i] != 0 && cb_is_name_char(raw[i]))
+        i++;
+    if (raw[i] == '[') {
+        int depth = 1;
+        size_t j = i + 1u;
+        while (raw[j] != 0 && depth > 0) {
+            if (raw[j] == '[')
+                depth++;
+            else if (raw[j] == ']')
+                depth--;
+            if (depth == 0)
+                break;
+            j++;
+        }
+        if (depth != 0)
+            return 0;
+        i = j + 1u;
+    }
+    if (raw[i] == '+')
+        i++;
+    return raw[i] == '=';
+}
+
+/* Scans the raw arithmetic text following "(( " from source and returns a
+ * copy of the inner expression, advancing p past the closing "))". Returns
+ * NULL on an unterminated expression. */
+static char *cb_scan_arith_body(CbParser *p, size_t start) {
+    const char *s = p->src;
+    size_t n = p->len;
+    int depth = 2;
+    size_t i = start;
+    while (i < n) {
+        char c = s[i];
+        if (c == '\\' && i + 1u < n) {
+            i += 2u;
+            continue;
+        }
+        if (c == '\'') {
+            i++;
+            while (i < n && s[i] != '\'')
+                i++;
+            if (i < n)
+                i++;
+            continue;
+        }
+        if (c == '"') {
+            i = cb_scan_dquote(s, n, i + 1u);
+            continue;
+        }
+        if (c == '(') {
+            depth++;
+            i++;
+            continue;
+        }
+        if (c == ')') {
+            depth--;
+            if (depth == 0) {
+                /* i points at the final ')' of "))" */
+                char *body = cb_xstrndup(s + start, i - 1u - start);
+                p->pos = i + 1u;
+                if (p->have) {
+                    cb_tok_clear(&p->cur);
+                    p->have = 0;
+                }
+                return body;
+            }
+            i++;
+            continue;
+        }
+        i++;
+    }
+    return (char *)0;
+}
+
+static CbNode *cb_parse_list(CbParser *p, const char *stops, int *ok);
+static CbNode *cb_parse_command(CbParser *p, int *ok);
+
+static CbNode *cb_parse_pipeline(CbParser *p, int *ok) {
+    int negate = 0;
+    while (cb_tok_word(p, "!")) {
+        negate = !negate;
+        cb_advance(p);
+    }
+    CbNode *first = cb_parse_command(p, ok);
+    if (!*ok || first == (CbNode *)0)
+        return first;
+    if (!(cb_tok_op(p, "|") || cb_tok_op(p, "|&"))) {
+        if (negate) {
+            CbNode *solo = cb_node_new(NODE_PIPE);
+            solo->flags = negate;
+            solo->a = first;
+            return solo;
+        }
+        return first;
+    }
+    CbNode *pipe = cb_node_new(NODE_PIPE);
+    pipe->flags = negate;
+    pipe->a = first;
+    CbNode *tail = first;
+    while (cb_tok_op(p, "|") || cb_tok_op(p, "|&")) {
+        int both = cb_tok_op(p, "|&");
+        cb_advance(p);
+        cb_skip_newlines(p);
+        CbNode *st = cb_parse_command(p, ok);
+        if (!*ok || st == (CbNode *)0) {
+            if (*ok)
+                cb_set_err(p, "syntax error near `%s'", "|");
+            *ok = 0;
+            cb_node_free(pipe);
+            return (CbNode *)0;
+        }
+        st->flags = both ? 1 : 0;
+        /* store per-stage |& flag: reuse a spare field via sep? Keep simple:
+         * mark stage->b pointer unused. */
+        tail->next = st;
+        tail = st;
+    }
+    return pipe;
+}
+
+static CbNode *cb_parse_andor(CbParser *p, int *ok) {
+    CbNode *left = cb_parse_pipeline(p, ok);
+    if (!*ok)
+        return left;
+    while (cb_tok_op(p, "&&") || cb_tok_op(p, "||")) {
+        int is_or = cb_tok_op(p, "||");
+        cb_advance(p);
+        cb_skip_newlines(p);
+        CbNode *right = cb_parse_pipeline(p, ok);
+        if (!*ok || right == (CbNode *)0) {
+            if (*ok)
+                cb_set_err(p, "syntax error near `%s'", is_or ? "||" : "&&");
+            *ok = 0;
+            cb_node_free(left);
+            return (CbNode *)0;
+        }
+        CbNode *n = cb_node_new(NODE_ANDOR);
+        n->flags = is_or ? 1 : 0;
+        n->a = left;
+        n->b = right;
+        left = n;
+    }
+    return left;
+}
+
+static CbNode *cb_parse_list(CbParser *p, const char *stops, int *ok) {
+    CbNode *list = cb_node_new(NODE_LIST);
+    CbNode *tail = (CbNode *)0;
+    for (;;) {
+        while (cb_pk(p)->kind == T_NL || cb_tok_op(p, ";"))
+            cb_advance(p);
+        if (cb_pk(p)->kind == T_EOF)
+            break;
+        if (cb_tok_op(p, ")"))
+            break;
+        if (cb_pk(p)->kind == T_OP && cb_pk(p)->text[0] == ';')
+            break; /* ;; ;& ;;& */
+        if (cb_pk(p)->kind == T_WORD && cb_word_in_list(cb_pk(p)->text, stops))
+            break;
+        CbNode *cmd = cb_parse_andor(p, ok);
+        if (!*ok)
+            break;
+        if (cmd == (CbNode *)0)
+            break;
+        int bg = 0;
+        int had_sep = 0;
+        if (cb_tok_op(p, "&")) {
+            bg = 1;
+            had_sep = 1;
+            cb_advance(p);
+        } else if (cb_tok_op(p, ";")) {
+            had_sep = 1;
+            cb_advance(p);
+        } else if (cb_pk(p)->kind == T_NL) {
+            had_sep = 1;
+            cb_advance(p);
+        }
+        cmd->is_bg = bg;
+        if (tail == (CbNode *)0) {
+            list->a = cmd;
+            tail = cmd;
+        } else {
+            tail->next = cmd;
+            tail = cmd;
+        }
+        if (!had_sep && cb_pk(p)->kind != T_EOF && !cb_tok_op(p, ")") &&
+            !(cb_pk(p)->kind == T_OP && cb_pk(p)->text[0] == ';') &&
+            !(cb_pk(p)->kind == T_WORD && cb_word_in_list(cb_pk(p)->text, stops))) {
+            /* missing separator: likely a syntax error unless the next token
+             * is a redirection handled inside the command already */
+            cb_set_err(p, "syntax error near unexpected token `%s'", cb_pk(p)->text);
+            *ok = 0;
+            break;
+        }
+        if (p->incomplete) {
+            *ok = 0;
+            break;
+        }
+    }
+    if (list->a == (CbNode *)0) {
+        cb_node_free(list);
+        return (CbNode *)0;
+    }
+    return list;
+}
+
+static int cb_is_redir_op(CbParser *p) {
+    CbTok *t = cb_pk(p);
+    if (t->kind == T_IONUM)
+        return 1;
+    if (t->kind == T_OP && (t->text[0] == '<' || t->text[0] == '>' ||
+                            strcmp(t->text, "&>") == 0 ||
+                            strcmp(t->text, "&>>") == 0))
+        return 1;
+    return 0;
+}
+
+static CbNode *cb_parse_cond(CbParser *p, int *ok) {
+    /* current token is "[[" */
+    cb_advance(p);
+    CbNode *n = cb_node_new(NODE_COND);
+    while (1) {
+        CbTok *t = cb_pk(p);
+        if (t->kind == T_EOF) {
+            p->incomplete = 1;
+            cb_set_err(p, "syntax error: unexpected EOF looking for `%s'", "]]");
+            *ok = 0;
+            cb_node_free(n);
+            return (CbNode *)0;
+        }
+        if (t->kind == T_NL) {
+            cb_advance(p);
+            continue;
+        }
+        if (t->kind == T_WORD && strcmp(t->text, "]]") == 0) {
+            cb_advance(p);
+            break;
+        }
+        CbStrs_push(&n->words, t->text);
+        cb_advance(p);
+    }
+    cb_append_redirs(p, n);
+    return n;
+}
+
+static CbNode *cb_parse_if(CbParser *p, int *ok) {
+    cb_advance(p); /* if */
+    CbNode *node = cb_node_new(NODE_IF);
+    CbNode *head = (CbNode *)0;
+    CbNode *tail = (CbNode *)0;
+    for (;;) {
+        CbNode *cond = cb_parse_list(p, "then", ok);
+        if (!*ok)
+            goto fail;
+        if (cond == (CbNode *)0) {
+            if (cb_pk(p)->kind == T_EOF)
+                p->incomplete = 1;
+            else
+                cb_set_err(p, "syntax error near `%s'", cb_pk(p)->text);
+            *ok = 0;
+            goto fail;
+        }
+        if (!cb_tok_word(p, "then")) {
+            if (p->incomplete)
+                *ok = 0;
+            else
+                cb_set_err(p, "syntax error near `%s' (expected `then')", cb_pk(p)->text);
+            *ok = 0;
+            cb_node_free(cond);
+            goto fail;
+        }
+        cb_advance(p);
+        CbNode *body = cb_parse_list(p, "elif else fi", ok);
+        if (!*ok) {
+            cb_node_free(cond);
+            cb_node_free(body);
+            goto fail;
+        }
+        CbNode *br = cb_node_new(NODE_IFBRANCH);
+        br->a = cond;
+        br->b = body;
+        if (tail == (CbNode *)0)
+            head = br;
+        else
+            tail->next = br;
+        tail = br;
+        if (cb_tok_word(p, "elif")) {
+            cb_advance(p);
+            continue;
+        }
+        break;
+    }
+    node->a = head;
+    if (cb_tok_word(p, "else")) {
+        cb_advance(p);
+        node->c = cb_parse_list(p, "fi", ok);
+        if (!*ok)
+            goto fail;
+    }
+    if (cb_tok_word(p, "fi")) {
+        cb_advance(p);
+    } else {
+        if (cb_pk(p)->kind == T_EOF)
+            p->incomplete = 1;
+        if (p->err[0] == 0)
+            cb_set_err(p, "syntax error near `%s' (expected `fi')", cb_pk(p)->text);
+        *ok = 0;
+        goto fail;
+    }
+    cb_append_redirs(p, node);
+    return node;
+fail:
+    cb_node_free(node);
+    return (CbNode *)0;
+}
+
+static CbNode *cb_parse_loop(CbParser *p, int *ok, int until) {
+    cb_advance(p); /* while / until */
+    CbNode *node = cb_node_new(NODE_WHILE);
+    node->flags = until;
+    node->a = cb_parse_list(p, "do", ok);
+    if (!*ok)
+        goto fail;
+    if (!cb_tok_word(p, "do")) {
+        if (p->incomplete)
+            *ok = 0;
+        else
+            cb_set_err(p, "syntax error near `%s' (expected `do')", cb_pk(p)->text);
+        *ok = 0;
+        goto fail;
+    }
+    cb_advance(p);
+    node->b = cb_parse_list(p, "done", ok);
+    if (!*ok)
+        goto fail;
+    if (!cb_tok_word(p, "done")) {
+        if (p->incomplete)
+            *ok = 0;
+        else
+            cb_set_err(p, "syntax error near `%s' (expected `done')", cb_pk(p)->text);
+        *ok = 0;
+        goto fail;
+    }
+    cb_advance(p);
+    cb_append_redirs(p, node);
+    return node;
+fail:
+    cb_node_free(node);
+    return (CbNode *)0;
+}
+
+static CbNode *cb_parse_for(CbParser *p, int *ok) {
+    cb_advance(p); /* for */
+    /* arithmetic for? */
+    if (cb_tok_op(p, "(") && p->pos < p->len && p->src[p->pos] == '(') {
+        size_t inner_start = p->pos + 1u;
+        char *inner = cb_scan_arith_body(p, inner_start);
+        if (inner == (char *)0) {
+            p->incomplete = 1;
+            cb_set_err(p, "syntax error: unterminated arithmetic `%s'", "((");
+            *ok = 0;
+            return (CbNode *)0;
+        }
+        CbNode *node = cb_node_new(NODE_FORARITH);
+        /* split top-level semicolons into 3 parts */
+        CbBuf part = {0};
+        int partno = 0;
+        int depth = 0;
+        for (size_t i = 0; inner[i] != 0; i++) {
+            char c = inner[i];
+            if (c == '(')
+                depth++;
+            else if (c == ')')
+                depth--;
+            if (c == ';' && depth == 0 && partno < 2) {
+                CbStrs_push(&node->words, CbBuf_cstr(&part));
+                CbBuf_reset(&part);
+                partno++;
+                continue;
+            }
+            CbBuf_appc(&part, c);
+        }
+        CbStrs_push(&node->words, CbBuf_cstr(&part));
+        while (node->words.n < 3u)
+            CbStrs_push(&node->words, "");
+        free(inner);
+        cb_skip_newlines(p);
+        if (cb_tok_op(p, ";"))
+            cb_advance(p);
+        cb_skip_newlines(p);
+        if (!cb_tok_word(p, "do")) {
+            if (p->incomplete)
+                *ok = 0;
+            else
+                cb_set_err(p, "syntax error near `%s' (expected `do')", cb_pk(p)->text);
+            *ok = 0;
+            cb_node_free(node);
+            { __typeof__(( CbNode * ) 0) __cplus_ret = (( CbNode * ) 0); CbBuf_drop(&part);  return __cplus_ret;; }
+        }
+        cb_advance(p);
+        node->a = cb_parse_list(p, "done", ok);
+        if (!*ok) {
+            cb_node_free(node);
+            CbBuf_drop(&part);
+            return (CbNode *)0;
+        }
+        if (!cb_tok_word(p, "done")) {
+            if (p->incomplete)
+                *ok = 0;
+            else
+                cb_set_err(p, "syntax error near `%s' (expected `done')", cb_pk(p)->text);
+            *ok = 0;
+            cb_node_free(node);
+            CbBuf_drop(&part);
+            return (CbNode *)0;
+        }
+        cb_advance(p);
+        cb_append_redirs(p, node);
+        { __typeof__(node) __cplus_ret = (node); CbBuf_drop(&part);  return __cplus_ret;; }
+    CbBuf_drop(&part); 
+}
+    if (cb_pk(p)->kind != T_WORD) {
+        if (p->incomplete)
+            *ok = 0;
+        else
+            cb_set_err(p, "syntax error near `%s' (expected variable name)", cb_pk(p)->text);
+        *ok = 0;
+        return (CbNode *)0;
+    }
+    CbNode *node = cb_node_new(NODE_FOR);
+    node->name = cb_xstrdup(cb_pk(p)->text);
+    cb_advance(p);
+    cb_skip_newlines(p);
+    if (cb_tok_word(p, "in")) {
+        node->flags = 1;
+        cb_advance(p);
+        while (cb_pk(p)->kind == T_WORD)
+        {
+            if (strcmp(cb_pk(p)->text, "do") == 0)
+                break;
+            CbStrs_push(&node->words, cb_pk(p)->text);
+            cb_advance(p);
+        }
+        if (cb_tok_op(p, ";") || cb_pk(p)->kind == T_NL)
+            cb_advance(p);
+        cb_skip_newlines(p);
+    } else {
+        if (cb_tok_op(p, ";"))
+            cb_advance(p);
+        cb_skip_newlines(p);
+    }
+    if (!cb_tok_word(p, "do")) {
+        if (p->incomplete)
+            *ok = 0;
+        else
+            cb_set_err(p, "syntax error near `%s' (expected `do')", cb_pk(p)->text);
+        *ok = 0;
+        goto fail;
+    }
+    cb_advance(p);
+    node->a = cb_parse_list(p, "done", ok);
+    if (!*ok)
+        goto fail;
+    if (!cb_tok_word(p, "done")) {
+        if (p->incomplete)
+            *ok = 0;
+        else
+            cb_set_err(p, "syntax error near `%s' (expected `done')", cb_pk(p)->text);
+        *ok = 0;
+        goto fail;
+    }
+    cb_advance(p);
+    cb_append_redirs(p, node);
+    return node;
+fail:
+    cb_node_free(node);
+    return (CbNode *)0;
+}
+
+static CbNode *cb_parse_case(CbParser *p, int *ok) {
+    cb_advance(p); /* case */
+    if (cb_pk(p)->kind != T_WORD) {
+        if (p->incomplete)
+            *ok = 0;
+        else
+            cb_set_err(p, "syntax error near `%s'", cb_pk(p)->text);
+        *ok = 0;
+        return (CbNode *)0;
+    }
+    CbNode *node = cb_node_new(NODE_CASE);
+    node->text = cb_xstrdup(cb_pk(p)->text);
+    cb_advance(p);
+    cb_skip_newlines(p);
+    if (!cb_tok_word(p, "in")) {
+        if (p->incomplete)
+            *ok = 0;
+        else
+            cb_set_err(p, "syntax error near `%s' (expected `in')", cb_pk(p)->text);
+        *ok = 0;
+        cb_node_free(node);
+        return (CbNode *)0;
+    }
+    cb_advance(p);
+    CbNode *tail = (CbNode *)0;
+    for (;;) {
+        cb_skip_newlines(p);
+        if (cb_tok_op(p, ";"))
+            cb_advance(p);
+        if (cb_tok_word(p, "esac")) {
+            cb_advance(p);
+            break;
+        }
+        if (cb_pk(p)->kind == T_EOF) {
+            p->incomplete = 1;
+            if (p->err[0] == 0)
+                cb_set_err(p, "syntax error: unexpected EOF looking for `%s'", "esac");
+            *ok = 0;
+            cb_node_free(node);
+            return (CbNode *)0;
+        }
+        CbNode *item = cb_node_new(NODE_CASEITEM);
+        if (cb_tok_op(p, "("))
+            cb_advance(p);
+        int got_pat = 0;
+        while (1) {
+            if (cb_pk(p)->kind != T_WORD) {
+                if (p->incomplete)
+                    *ok = 0;
+                else
+                    cb_set_err(p, "syntax error near `%s' (expected case pattern)", cb_pk(p)->text);
+                *ok = 0;
+                cb_node_free(item);
+                cb_node_free(node);
+                return (CbNode *)0;
+            }
+            CbStrs_push(&item->words, cb_pk(p)->text);
+            got_pat = 1;
+            cb_advance(p);
+            if (cb_tok_op(p, "|")) {
+                cb_advance(p);
+                continue;
+            }
+            break;
+        }
+        if (!got_pat || !cb_tok_op(p, ")")) {
+            if (p->incomplete)
+                *ok = 0;
+            else
+                cb_set_err(p, "syntax error near `%s' (expected `)')", cb_pk(p)->text);
+            *ok = 0;
+            cb_node_free(item);
+            cb_node_free(node);
+            return (CbNode *)0;
+        }
+        cb_advance(p);
+        item->a = cb_parse_list(p, "esac", ok);
+        if (!*ok) {
+            cb_node_free(item);
+            cb_node_free(node);
+            return (CbNode *)0;
+        }
+        if (cb_tok_op(p, ";;")) {
+            item->flags = 0;
+            cb_advance(p);
+        } else if (cb_tok_op(p, ";&")) {
+            item->flags = 1;
+            cb_advance(p);
+        } else if (cb_tok_op(p, ";;&")) {
+            item->flags = 2;
+            cb_advance(p);
+        } else {
+            item->flags = 0;
+        }
+        if (tail == (CbNode *)0)
+            node->a = item;
+        else
+            tail->next = item;
+        tail = item;
+    }
+    cb_append_redirs(p, node);
+    return node;
+}
+
+static CbNode *cb_parse_funcdef(CbParser *p, int *ok, const char *name, int is_function_kw) {
+    /* current token is the function name or the 'function' keyword */
+    char *fname = (char *)0;
+    if (is_function_kw) {
+        cb_advance(p);
+        if (cb_pk(p)->kind != T_WORD) {
+            if (p->incomplete)
+                *ok = 0;
+            else
+                cb_set_err(p, "syntax error near `%s' (expected function name)", cb_pk(p)->text);
+            *ok = 0;
+            return (CbNode *)0;
+        }
+        fname = cb_xstrdup(cb_pk(p)->text);
+        cb_advance(p);
+        if (cb_tok_op(p, "(")) {
+            cb_advance(p);
+            if (cb_tok_op(p, ")"))
+                cb_advance(p);
+        }
+    } else {
+        fname = cb_xstrdup(name);
+        cb_advance(p); /* name */
+        cb_advance(p); /* ( */
+        cb_advance(p); /* ) */
+    }
+    cb_skip_newlines(p);
+    CbNode *body = cb_parse_command(p, ok);
+    if (!*ok || body == (CbNode *)0) {
+        if (*ok)
+            cb_set_err(p, "syntax error near `%s'", cb_pk(p)->text);
+        *ok = 0;
+        free(fname);
+        cb_node_free(body);
+        return (CbNode *)0;
+    }
+    CbNode *n = cb_node_new(NODE_FUNC);
+    n->name = fname;
+    n->a = body;
+    return n;
+}
+
+static int cb_check_func_parens(CbParser *p) {
+    /* After the current word token, check for "()" in the source. */
+    size_t i = p->pos;
+    while (i < p->len && (p->src[i] == ' ' || p->src[i] == '\t'))
+        i++;
+    if (i >= p->len || p->src[i] != '(')
+        return 0;
+    i++;
+    while (i < p->len && (p->src[i] == ' ' || p->src[i] == '\t'))
+        i++;
+    if (i >= p->len || p->src[i] != ')')
+        return 0;
+    return 1;
+}
+
+static CbNode *cb_parse_command(CbParser *p, int *ok) {
+    cb_skip_newlines(p);
+    CbTok *t = cb_pk(p);
+    if (t->kind == T_EOF) {
+        p->incomplete = 1;
+        *ok = 0;
+        return (CbNode *)0;
+    }
+    if (t->kind == T_OP && strcmp(t->text, "(") == 0) {
+        /* arithmetic command or subshell */
+        if (p->pos < p->len && p->src[p->pos] == '(') {
+            size_t inner_start = p->pos + 1u;
+            char *inner = cb_scan_arith_body(p, inner_start);
+            if (inner == (char *)0) {
+                p->incomplete = 1;
+                cb_set_err(p, "syntax error: unterminated arithmetic `%s'", "((");
+                *ok = 0;
+                return (CbNode *)0;
+            }
+            CbNode *n = cb_node_new(NODE_ARITH);
+            n->text = inner;
+            cb_append_redirs(p, n);
+            return n;
+        }
+        cb_advance(p);
+        CbNode *n = cb_node_new(NODE_SUBSHELL);
+        n->a = cb_parse_list(p, "", ok);
+        if (!*ok) {
+            cb_node_free(n);
+            return (CbNode *)0;
+        }
+        if (!cb_tok_op(p, ")")) {
+            if (p->incomplete)
+                *ok = 0;
+            else
+                cb_set_err(p, "syntax error near `%s' (expected `)')", cb_pk(p)->text);
+            *ok = 0;
+            cb_node_free(n);
+            return (CbNode *)0;
+        }
+        cb_advance(p);
+        cb_append_redirs(p, n);
+        return n;
+    }
+    if (t->kind == T_WORD) {
+        if (strcmp(t->text, "{") == 0) {
+            cb_advance(p);
+            CbNode *n = cb_node_new(NODE_GROUP);
+            n->a = cb_parse_list(p, "}", ok);
+            if (!*ok) {
+                cb_node_free(n);
+                return (CbNode *)0;
+            }
+            if (!cb_tok_word(p, "}")) {
+                if (p->incomplete)
+                    *ok = 0;
+                else
+                    cb_set_err(p, "syntax error near `%s' (expected `}')", cb_pk(p)->text);
+                *ok = 0;
+                cb_node_free(n);
+                return (CbNode *)0;
+            }
+            cb_advance(p);
+            cb_append_redirs(p, n);
+            return n;
+        }
+        if (strcmp(t->text, "if") == 0)
+            return cb_parse_if(p, ok);
+        if (strcmp(t->text, "while") == 0)
+            return cb_parse_loop(p, ok, 0);
+        if (strcmp(t->text, "until") == 0)
+            return cb_parse_loop(p, ok, 1);
+        if (strcmp(t->text, "for") == 0)
+            return cb_parse_for(p, ok);
+        if (strcmp(t->text, "case") == 0)
+            return cb_parse_case(p, ok);
+        if (strcmp(t->text, "function") == 0)
+            return cb_parse_funcdef(p, ok, (const char *)0, 1);
+        if (strcmp(t->text, "[[") == 0)
+            return cb_parse_cond(p, ok);
+        if (strcmp(t->text, "then") == 0 || strcmp(t->text, "fi") == 0 ||
+            strcmp(t->text, "do") == 0 || strcmp(t->text, "done") == 0 ||
+            strcmp(t->text, "esac") == 0 || strcmp(t->text, "}") == 0 ||
+            strcmp(t->text, "elif") == 0 || strcmp(t->text, "else") == 0) {
+            cb_set_err(p, "syntax error near unexpected token `%s'", t->text);
+            *ok = 0;
+            return (CbNode *)0;
+        }
+        if (cb_valid_ident(t->text) && cb_check_func_parens(p))
+            return cb_parse_funcdef(p, ok, t->text, 0);
+    }
+    /* simple command */
+    CbNode *n = cb_node_new(NODE_SIMPLE);
+    CbAssign *atail = (CbAssign *)0;
+    CbRedir *rtail = (CbRedir *)0;
+    for (;;) {
+        CbTok *cur = cb_pk(p);
+        if (cur->kind == T_EOF || cur->kind == T_NL)
+            break;
+        if (cur->kind == T_OP) {
+            if (strcmp(cur->text, "&&") == 0 || strcmp(cur->text, "||") == 0 ||
+                strcmp(cur->text, "|") == 0 || strcmp(cur->text, "|&") == 0 ||
+                strcmp(cur->text, ";") == 0 || strcmp(cur->text, "&") == 0 ||
+                strcmp(cur->text, ";;") == 0 || strcmp(cur->text, ";&") == 0 ||
+                strcmp(cur->text, ";;&") == 0 || strcmp(cur->text, ")") == 0)
+                break;
+            if (cb_is_redir_op(p)) {
+                if (!cb_parse_redir(p, &n->redirs, &rtail)) {
+                    if (p->err[0] == 0 && !p->incomplete)
+                        cb_set_err(p, "syntax error near `%s'", cb_pk(p)->text);
+                    *ok = 0;
+                    cb_node_free(n);
+                    return (CbNode *)0;
+                }
+                continue;
+            }
+            if (cur->text[0] == '<' || cur->text[0] == '>') {
+                *ok = 0;
+                if (p->err[0] == 0)
+                    cb_set_err(p, "syntax error near `%s'", cur->text);
+                cb_node_free(n);
+                return (CbNode *)0;
+            }
+            break;
+        }
+        if (cur->kind == T_IONUM) {
+            int rr = cb_parse_redir(p, &n->redirs, &rtail);
+            if (rr == 1)
+                continue;
+            if (rr < 0) {
+                *ok = 0;
+                if (p->err[0] == 0 && !p->incomplete)
+                    cb_set_err(p, "syntax error near `%s'", cb_pk(p)->text);
+                cb_node_free(n);
+                return (CbNode *)0;
+            }
+            /* not a redirection: the digits form an ordinary word */
+            CbStrs_push(&n->words, cur->text);
+            cb_advance(p);
+            continue;
+        }
+        if (cur->kind == T_WORD) {
+            if (n->words.n == 0u && cb_looks_like_assign(cur->text)) {
+                char *name = (char *)0;
+                char *index = (char *)0;
+                char *value = (char *)0;
+                int append = 0;
+                int array_eq = 0;
+                cb_parse_assign_parts(cur->text, &name, &append, &index, &value, &array_eq);
+                CbAssign *a = (CbAssign *)cb_xmalloc(sizeof(CbAssign));
+                memset(a, 0, sizeof(CbAssign));
+                CbStrs_init(&a->words);
+                a->name = name;
+                a->append = append;
+                a->index = index;
+                a->value_raw = value;
+                cb_advance(p);
+                if (array_eq) {
+                    /* array literal: a=(words...) */
+                    if (cb_tok_op(p, "(")) {
+                        cb_advance(p);
+                        a->is_array = 1;
+                        while (!cb_tok_op(p, ")")) {
+                            if (cb_pk(p)->kind == T_EOF) {
+                                p->incomplete = 1;
+                                CbStrs_free_all(&a->words);
+                                free(a->name);
+                                free(a->index);
+                                free(a->value_raw);
+                                free(a);
+                                *ok = 0;
+                                cb_node_free(n);
+                                return (CbNode *)0;
+                            }
+                            if (cb_pk(p)->kind == T_NL) {
+                                cb_advance(p);
+                                continue;
+                            }
+                            if (cb_pk(p)->kind != T_WORD) {
+                                cb_set_err(p, "syntax error near `%s'", cb_pk(p)->text);
+                                *ok = 0;
+                                CbStrs_free_all(&a->words);
+                                free(a->name);
+                                free(a->index);
+                                free(a->value_raw);
+                                free(a);
+                                cb_node_free(n);
+                                return (CbNode *)0;
+                            }
+                            CbStrs_push(&a->words, cb_pk(p)->text);
+                            cb_advance(p);
+                        }
+                        cb_advance(p);
+                    }
+                }
+                if (atail == (CbAssign *)0)
+                    n->assigns = a;
+                else
+                    atail->next = a;
+                atail = a;
+                continue;
+            }
+            CbStrs_push(&n->words, cur->text);
+            cb_advance(p);
+            continue;
+        }
+        break;
+    }
+    if (n->words.n == 0u && n->assigns == (CbAssign *)0 && n->redirs == (CbRedir *)0) {
+        if (p->incomplete) {
+            *ok = 0;
+        } else {
+            cb_set_err(p, "syntax error near unexpected token `%s'", cb_pk(p)->text);
+            *ok = 0;
+        }
+        cb_node_free(n);
+        return (CbNode *)0;
+    }
+    return n;
+}
+
+/* True when the source ends inside an open quote, substitution or after a
+ * trailing backslash, i.e. more input could still complete it. */
+static int cb_src_needs_more(const char *s, size_t n) {
+    size_t i = 0;
+    while (i < n) {
+        char c = s[i];
+        if (c == '\\') {
+            if (i + 1u >= n)
+                return 1;
+            i += 2u;
+            continue;
+        }
+        if (c == '#') {
+            if (i == 0u || s[i - 1u] == ' ' || s[i - 1u] == '\t' ||
+                s[i - 1u] == '\n' || s[i - 1u] == ';' || s[i - 1u] == '|' ||
+                s[i - 1u] == '&' || s[i - 1u] == '(') {
+                while (i < n && s[i] != '\n')
+                    i++;
+                continue;
+            }
+        }
+        if (c == '\'') {
+            size_t k = i + 1u;
+            while (k < n && s[k] != '\'')
+                k++;
+            if (k >= n)
+                return 1;
+            i = k + 1u;
+            continue;
+        }
+        if (c == '"') {
+            size_t k = i + 1u;
+            int closed = 0;
+            while (k < n) {
+                if (s[k] == '\\') {
+                    k += 2u;
+                    continue;
+                }
+                if (s[k] == '"') {
+                    closed = 1;
+                    k++;
+                    break;
+                }
+                if (s[k] == '$' && k + 1u < n && s[k + 1u] == '(') {
+                    size_t e = cb_scan_parens(s, n, k + 1u);
+                    if (e >= n && s[n - 1u] != ')')
+                        return 1;
+                    k = e;
+                    continue;
+                }
+                if (s[k] == '$' && k + 1u < n && s[k + 1u] == '{') {
+                    size_t e = cb_scan_brace_group(s, n, k + 1u);
+                    if (e >= n && s[n - 1u] != '}')
+                        return 1;
+                    k = e;
+                    continue;
+                }
+                if (s[k] == '`') {
+                    size_t e = cb_scan_backtick(s, n, k + 1u);
+                    if (e >= n && s[n - 1u] != '`')
+                        return 1;
+                    k = e;
+                    continue;
+                }
+                k++;
+            }
+            if (!closed)
+                return 1;
+            i = k;
+            continue;
+        }
+        if (c == '`') {
+            size_t e = cb_scan_backtick(s, n, i + 1u);
+            if (e >= n && s[n - 1u] != '`')
+                return 1;
+            i = e;
+            continue;
+        }
+        if (c == '$' && i + 1u < n && s[i + 1u] == '(') {
+            size_t e = cb_scan_parens(s, n, i + 1u);
+            if (e >= n && s[n - 1u] != ')')
+                return 1;
+            i = e;
+            continue;
+        }
+        if (c == '$' && i + 1u < n && s[i + 1u] == '{') {
+            size_t e = cb_scan_brace_group(s, n, i + 1u);
+            if (e >= n && s[n - 1u] != '}')
+                return 1;
+            i = e;
+            continue;
+        }
+        i++;
+    }
+    return 0;
+}
+
+/* Parse a complete source string. Returns 0 on success, -1 on error; when
+ * *incomplete is set the input is an unterminated construct. */
+static int cb_parse(const char *src, CbShell *sh, CbNode **out, char *errbuf,
+                    size_t errcap, int *incomplete) {
+    CbParser p;
+    memset(&p, 0, sizeof(p));
+    p.sh = sh;
+    p.src = src;
+    p.len = strlen(src);
+    p.pos = 0;
+    p.have = 0;
+    if (errbuf != (char *)0 && errcap > 0u)
+        errbuf[0] = 0;
+    if (incomplete != (int *)0)
+        *incomplete = 0;
+    *out = (CbNode *)0;
+    int ok = 1;
+    CbNode *list = cb_parse_list(&p, "", &ok);
+    if (ok && !cb_tok_eof(&p)) {
+        cb_set_err(&p, "syntax error near unexpected token `%s'", cb_pk(&p)->text);
+        ok = 0;
+    }
+    if (ok && cb_src_needs_more(src, p.len)) {
+        cb_set_err(&p, "syntax error: unexpected EOF while looking for matching `%s'",
+                   "quote");
+        ok = 0;
+        p.incomplete = 1;
+    }
+    if (!ok) {
+        cb_node_free(list);
+        if (errbuf != (char *)0)
+            snprintf(errbuf, errcap, "%s", p.err);
+        if (p.incomplete == 0 && cb_src_needs_more(src, p.len))
+            p.incomplete = 1;
+        if (incomplete != (int *)0)
+            *incomplete = p.incomplete;
+        cb_tok_clear(&p.cur);
+        return -1;
+    }
+    *out = list;
+    cb_tok_clear(&p.cur);
+    return 0;
+}
+
+#endif

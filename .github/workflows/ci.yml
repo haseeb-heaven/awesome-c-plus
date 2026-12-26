@@ -71,6 +71,11 @@ jobs:
       - name: Install pytest
         run: python3 -m pip install --user pytest
 
+      # ccurl links OpenSSL + zlib (see apps/ccurl/build.sh).
+      - name: Install OpenSSL and zlib development packages (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libssl-dev zlib1g-dev pkg-config
+
       # The C+ macOS release binary dynamically links Homebrew's LLVM, z3 and
       # zstd; GitHub's macOS runners do not ship LLVM 23.x by default.
       - name: Install C+ runtime dependencies (macOS)

@@ -23,7 +23,7 @@ HEIGHT = int(sys.argv[3])
 RESULT = sys.argv[4]
 
 SPARK = " .:-=+*#%@"
-PROC_NAMES = ["cplus", "python-parser", "cplusdb", "rivet-actors", "stillroom", "catatui",
+PROC_NAMES = ["cplus", "cpython", "cplusdb", "rivet-actors", "stillroom", "catatui",
               "cpip", "uq", "mu", "claude", "dockerd", "WindowServer"]
 PROC_USERS = ["haseeb", "haseeb", "haseeb", "root", "haseeb", "haseeb", "haseeb", "haseeb",
               "haseeb", "haseeb", "root", "haseeb"]

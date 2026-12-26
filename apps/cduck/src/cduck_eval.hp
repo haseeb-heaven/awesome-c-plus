@@ -1,0 +1,1067 @@
+/* cduck_eval.hp — schema binding and vectorized expression evaluation. */
+#ifndef CDUCK_EVAL_HP
+#define CDUCK_EVAL_HP
+
+typedef struct Schema {
+    int ncols;
+    char **names;
+    char **tables;
+} Schema;
+
+static int name_eq_ci(const char *a, const char *b) {
+    if (a == nullptr || b == nullptr) return 0;
+    while (*a && *b) {
+        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) return 0;
+        a++;
+        b++;
+    }
+    return *a == 0 && *b == 0;
+}
+
+static int name_eq_len_ci(const char *a, const char *b, int blen) {
+    int i = 0;
+    for (; i < blen; i++) {
+        if (a[i] == 0) return 0;
+        if (tolower((unsigned char)a[i]) != tolower((unsigned char)b[i])) return 0;
+    }
+    return a[i] == 0;
+}
+
+/* Resolve column references in an expression tree against a schema. */
+static int bind_expr(Expr *e, Schema *s) {
+    if (e == nullptr) return 1;
+    switch (e->kind) {
+        case EX_COL: {
+            if (e->name == nullptr && e->col_idx >= 0) return 1;
+            int found = -1;
+            int count = 0;
+            for (int i = 0; i < s->ncols; i++) {
+                if (!name_eq_ci(s->names[i], e->name)) continue;
+                if (e->qual != nullptr && !name_eq_ci(s->tables ? s->tables[i] : "", e->qual)) continue;
+                if (found < 0) found = i;
+                count++;
+            }
+            if (count == 0) {
+                if (e->qual != nullptr) set_err("unknown column '%s.%s'", e->qual, e->name);
+                else set_err("unknown column '%s'", e->name);
+                return 0;
+            }
+            if (count > 1) {
+                set_err("ambiguous column reference '%s'", e->name);
+                return 0;
+            }
+            e->col_idx = found;
+            e->bound = 1;
+            return 1;
+        }
+        case EX_STAR:
+            return 1;
+        default:
+            break;
+    }
+    if (!bind_expr(e->lhs, s)) return 0;
+    if (!bind_expr(e->rhs, s)) return 0;
+    for (int i = 0; i < e->nargs; i++) {
+        if (!bind_expr(e->args[i], s)) return 0;
+    }
+    for (int i = 0; i < e->npart; i++) {
+        if (!bind_expr(e->part[i], s)) return 0;
+    }
+    for (int i = 0; i < e->norder; i++) {
+        if (!bind_expr(e->order[i].e, s)) return 0;
+    }
+    return 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* truthiness and comparisons                                          */
+/* ------------------------------------------------------------------ */
+
+/* Three-valued truth: *out = -1 for nullptr, 0 false, 1 true. Returns 0 on type error. */
+static int val_truth3(Value v, int *out) {
+    switch (v.t) {
+        case TY_NULL: *out = -1; return 1;
+        case TY_BOOL: *out = v.i ? 1 : 0; return 1;
+        case TY_INT: *out = v.i != 0 ? 1 : 0; return 1;
+        case TY_DOUBLE: *out = v.d != 0.0 ? 1 : 0; return 1;
+        default:
+            set_err("boolean value required, got string");
+            return 0;
+    }
+}
+
+/* Compare two values for a SQL comparison operator.  Returns 1 with *out set
+ * to -1 for nullptr else 0/1.  Returns 0 on type mismatch (g_err set). */
+static int compare_op(ExOpKind op, Value a, Value b, int *out) {
+    if (a.t == TY_NULL || b.t == TY_NULL) {
+        *out = -1;
+        return 1;
+    }
+    /* numeric vs numeric-string coercion */
+    int a_num = a.t == TY_INT || a.t == TY_DOUBLE || a.t == TY_BOOL;
+    int b_num = b.t == TY_INT || b.t == TY_DOUBLE || b.t == TY_BOOL;
+    if (a.t == TY_STR && b_num) {
+        double dv = 0.0;
+        if (parse_double_strict(a.s, a.slen, &dv)) {
+            a = val_double(dv);
+        }
+    } else if (b.t == TY_STR && a_num) {
+        double dv = 0.0;
+        if (parse_double_strict(b.s, b.slen, &dv)) {
+            b = val_double(dv);
+        }
+    }
+    if (a.t == TY_BOOL && (b.t == TY_INT || b.t == TY_DOUBLE)) a = val_int(a.i);
+    if (b.t == TY_BOOL && (a.t == TY_INT || a.t == TY_DOUBLE)) b = val_int(b.i);
+    int c = 0;
+    if (!val_cmp_nonnull(a, b, &c)) return 0;
+    switch (op) {
+        case OP_EQ: *out = c == 0; break;
+        case OP_NE: *out = c != 0; break;
+        case OP_LT: *out = c < 0; break;
+        case OP_LE: *out = c <= 0; break;
+        case OP_GT: *out = c > 0; break;
+        case OP_GE: *out = c >= 0; break;
+        default: *out = 0; break;
+    }
+    return 1;
+}
+
+static int like_match(const char *s, int sl, const char *p, int pl, int ci) {
+    int si = 0, pi = 0;
+    int star_p = -1, star_s = 0;
+    while (si < sl) {
+        if (pi < pl && p[pi] == '%') {
+            star_p = pi++;
+            star_s = si;
+        } else if (pi < pl && (p[pi] == '_' || (ci ? tolower((unsigned char)p[pi]) == tolower((unsigned char)s[si])
+                                                    : p[pi] == s[si]))) {
+            pi++;
+            si++;
+        } else if (star_p >= 0) {
+            pi = star_p + 1;
+            si = ++star_s;
+        } else {
+            return 0;
+        }
+    }
+    while (pi < pl && p[pi] == '%') pi++;
+    return pi == pl;
+}
+
+static int utf8_count(const char *s, int slen) {
+    int n = 0;
+    for (int i = 0; i < slen; i++) {
+        if (((unsigned char)s[i] & 0xC0) != 0x80) n++;
+    }
+    return n;
+}
+
+/* Byte offset of 0-based character index (clamped to slen). */
+static int utf8_off(const char *s, int slen, int cidx) {
+    if (cidx <= 0) return 0;
+    int ci = 0;
+    for (int i = 0; i < slen; i++) {
+        if (((unsigned char)s[i] & 0xC0) != 0x80) {
+            if (ci == cidx) return i;
+            ci++;
+        }
+    }
+    return slen;
+}
+
+/* ------------------------------------------------------------------ */
+/* evaluation                                                          */
+/* ------------------------------------------------------------------ */
+
+static Col *eval_expr(Expr *e, Batch *b);
+static Col *eval_predicate_col(Expr *e, Batch *b);
+static Col *eval_binary(Expr *e, Batch *b);
+static Value cast_value(Value v, ValType t);
+static Col *eval_scalar(Expr *e, Batch *b);
+
+static Col *eval_expr(Expr *e, Batch *b) {
+    int n = b->nrows;
+    if (e == nullptr) {
+        set_err("internal: null expression");
+        return nullptr;
+    }
+    switch (e->kind) {
+        case EX_LIT: {
+            Col *c = (Col *)tmp_alloc(sizeof(Col));
+            col_init(c, TY_NULL, 0);
+            col_reserve(c, n > 0 ? n : 1);
+            c->len = n;
+            for (int i = 0; i < n; i++) {
+                if (!col_put(c, i, e->lit)) return nullptr;
+            }
+            return c;
+        }
+        case EX_COL: {
+            if (e->col_idx < 0 || e->col_idx >= b->ncols) {
+                set_err("internal: unbound column reference");
+                return nullptr;
+            }
+            Col *src = b->cols[e->col_idx];
+            Col *c = (Col *)tmp_alloc(sizeof(Col));
+            col_init(c, src->type, 0);
+            col_reserve(c, n > 0 ? n : 1);
+            c->len = n;
+            if (n > 0) {
+                if (src->valid != nullptr) memcpy(c->valid, src->valid + b->row0, (size_t)n);
+                else memset(c->valid, 0, (size_t)n);
+                if ((src->type == TY_INT || src->type == TY_BOOL) && src->i != nullptr)
+                    memcpy(c->i, src->i + b->row0, sizeof(int64_t) * (size_t)n);
+                if (src->type == TY_DOUBLE && src->d != nullptr) memcpy(c->d, src->d + b->row0, sizeof(double) * (size_t)n);
+                if (src->type == TY_STR && src->s != nullptr) {
+                    memcpy(c->s, src->s + b->row0, sizeof(char *) * (size_t)n);
+                    memcpy(c->sl, src->sl + b->row0, sizeof(int) * (size_t)n);
+                }
+            }
+            return c;
+        }
+        case EX_STAR:
+            set_err("internal: unexpanded '*'");
+            return nullptr;
+        case EX_UNARY: {
+            Col *a = eval_expr(e->lhs, b);
+            if (a == nullptr) return nullptr;
+            Col *c = (Col *)tmp_alloc(sizeof(Col));
+            if (e->op == OP_NOT) {
+                col_init(c, TY_BOOL, 0);
+                col_reserve(c, n > 0 ? n : 1);
+                c->len = n;
+                for (int i = 0; i < n; i++) {
+                    int t = 0;
+                    if (!val_truth3(col_get(a, i), &t)) return nullptr;
+                    if (t < 0) c->valid[i] = 0;
+                    else {
+                        c->i[i] = t ? 0 : 1;
+                        c->valid[i] = 1;
+                    }
+                }
+                return c;
+            }
+            if (e->op == OP_NEG) {
+                if (a->type == TY_INT) {
+                    col_init(c, TY_INT, 0);
+                    col_reserve(c, n > 0 ? n : 1);
+                    c->len = n;
+                    for (int i = 0; i < n; i++) {
+                        c->valid[i] = a->valid[i];
+                        if (a->valid[i]) c->i[i] = (int64_t)(0 - (uint64_t)a->i[i]);
+                    }
+                    return c;
+                }
+                if (a->type == TY_DOUBLE) {
+                    col_init(c, TY_DOUBLE, 0);
+                    col_reserve(c, n > 0 ? n : 1);
+                    c->len = n;
+                    for (int i = 0; i < n; i++) {
+                        c->valid[i] = a->valid[i];
+                        if (a->valid[i]) c->d[i] = -a->d[i];
+                    }
+                    return c;
+                }
+                if (a->type == TY_NULL) {
+                    col_init(c, TY_NULL, 0);
+                    col_reserve(c, n > 0 ? n : 1);
+                    c->len = n;
+                    memset(c->valid, 0, (size_t)n);
+                    return c;
+                }
+                set_err("cannot negate a %s value", ty_name(a->type));
+                return nullptr;
+            }
+            set_err("internal: unknown unary operator");
+            return nullptr;
+        }
+        case EX_BINARY:
+            return eval_binary(e, b);
+        case EX_ISNULL: {
+            Col *a = eval_expr(e->lhs, b);
+            if (a == nullptr) return nullptr;
+            Col *c = (Col *)tmp_alloc(sizeof(Col));
+            col_init(c, TY_BOOL, 0);
+            col_reserve(c, n > 0 ? n : 1);
+            c->len = n;
+            for (int i = 0; i < n; i++) {
+                int isnull = !a->valid[i];
+                c->i[i] = e->neg ? !isnull : isnull;
+                c->valid[i] = 1;
+            }
+            return c;
+        }
+        case EX_BETWEEN: {
+            Col *x = eval_expr(e->lhs, b);
+            Col *lo = eval_expr(e->args[0], b);
+            Col *hi = eval_expr(e->args[1], b);
+            if (x == nullptr || lo == nullptr || hi == nullptr) return nullptr;
+            Col *c = (Col *)tmp_alloc(sizeof(Col));
+            col_init(c, TY_BOOL, 0);
+            col_reserve(c, n > 0 ? n : 1);
+            c->len = n;
+            for (int i = 0; i < n; i++) {
+                int r1 = 0, r2 = 0;
+                Value vx = col_get(x, i), vl = col_get(lo, i), vh = col_get(hi, i);
+                if (!compare_op(OP_GE, vx, vl, &r1)) return nullptr;
+                if (!compare_op(OP_LE, vx, vh, &r2)) return nullptr;
+                int res;
+                if (r1 == 0 || r2 == 0) res = 0;
+                else if (r1 < 0 || r2 < 0) res = -1;
+                else res = 1;
+                if (e->neg) {
+                    if (res >= 0) res = res ? 0 : 1;
+                }
+                if (res < 0) c->valid[i] = 0;
+                else {
+                    c->i[i] = res;
+                    c->valid[i] = 1;
+                }
+            }
+            return c;
+        }
+        case EX_IN: {
+            Col *x = eval_expr(e->lhs, b);
+            if (x == nullptr) return nullptr;
+            int k = e->nargs;
+            Col **vals = (Col **)tmp_alloc(sizeof(Col *) * (size_t)(k ? k : 1));
+            for (int j = 0; j < k; j++) {
+                vals[j] = eval_expr(e->args[j], b);
+                if (vals[j] == nullptr) return nullptr;
+            }
+            Col *c = (Col *)tmp_alloc(sizeof(Col));
+            col_init(c, TY_BOOL, 0);
+            col_reserve(c, n > 0 ? n : 1);
+            c->len = n;
+            for (int i = 0; i < n; i++) {
+                Value vx = col_get(x, i);
+                int res;
+                if (vx.t == TY_NULL) {
+                    res = -1;
+                } else {
+                    int found = 0, saw_null = 0;
+                    for (int j = 0; j < k; j++) {
+                        Value vy = col_get(vals[j], i);
+                        if (vy.t == TY_NULL) {
+                            saw_null = 1;
+                            continue;
+                        }
+                        int eq = 0;
+                        if (!compare_op(OP_EQ, vx, vy, &eq)) return nullptr;
+                        if (eq == 1) {
+                            found = 1;
+                            break;
+                        }
+                    }
+                    if (found) res = 1;
+                    else if (saw_null) res = -1;
+                    else res = 0;
+                }
+                if (e->neg && res >= 0) res = res ? 0 : 1;
+                if (res < 0) c->valid[i] = 0;
+                else {
+                    c->i[i] = res;
+                    c->valid[i] = 1;
+                }
+            }
+            return c;
+        }
+        case EX_LIKE: {
+            Col *s = eval_expr(e->lhs, b);
+            Col *p = eval_expr(e->rhs, b);
+            if (s == nullptr || p == nullptr) return nullptr;
+            Col *c = (Col *)tmp_alloc(sizeof(Col));
+            col_init(c, TY_BOOL, 0);
+            col_reserve(c, n > 0 ? n : 1);
+            c->len = n;
+            for (int i = 0; i < n; i++) {
+                Value vs = col_get(s, i);
+                Value vp = col_get(p, i);
+                if (vs.t == TY_NULL || vp.t == TY_NULL) {
+                    c->valid[i] = 0;
+                    continue;
+                }
+                if (vs.t != TY_STR || vp.t != TY_STR) {
+                    set_err("LIKE requires string operands");
+                    return nullptr;
+                }
+                int m = like_match(vs.s, vs.slen, vp.s, vp.slen, e->like_ci);
+                if (e->neg) m = !m;
+                c->i[i] = m;
+                c->valid[i] = 1;
+            }
+            return c;
+        }
+        case EX_CASE: {
+            Col *operand = nullptr;
+            if (e->lhs != nullptr) {
+                operand = eval_expr(e->lhs, b);
+                if (operand == nullptr) return nullptr;
+            }
+            int npairs = e->nargs / 2;
+            int has_else = (e->nargs % 2) == 1;
+            Col **conds = (Col **)tmp_alloc(sizeof(Col *) * (size_t)(npairs ? npairs : 1));
+            Col **results = (Col **)tmp_alloc(sizeof(Col *) * (size_t)(npairs ? npairs : 1));
+            for (int j = 0; j < npairs; j++) {
+                conds[j] = eval_expr(e->args[j * 2], b);
+                results[j] = eval_expr(e->args[j * 2 + 1], b);
+                if (conds[j] == nullptr || results[j] == nullptr) return nullptr;
+            }
+            Col *els = nullptr;
+            if (has_else) {
+                els = eval_expr(e->args[e->nargs - 1], b);
+                if (els == nullptr) return nullptr;
+            }
+            Col *c = (Col *)tmp_alloc(sizeof(Col));
+            col_init(c, TY_NULL, 0);
+            col_reserve(c, n > 0 ? n : 1);
+            c->len = n;
+            for (int i = 0; i < n; i++) {
+                Value chosen = val_null();
+                int matched = 0;
+                for (int j = 0; j < npairs; j++) {
+                    int take = 0;
+                    if (operand != nullptr) {
+                        Value ov = col_get(operand, i);
+                        Value cv = col_get(conds[j], i);
+                        int eq = 0;
+                        if (!compare_op(OP_EQ, ov, cv, &eq)) return nullptr;
+                        take = eq == 1;
+                    } else {
+                        int t = 0;
+                        if (!val_truth3(col_get(conds[j], i), &t)) return nullptr;
+                        take = t == 1;
+                    }
+                    if (take) {
+                        chosen = col_get(results[j], i);
+                        matched = 1;
+                        break;
+                    }
+                }
+                if (!matched && els != nullptr) chosen = col_get(els, i);
+                if (chosen.t == TY_NULL) c->valid[i] = 0;
+                else if (!col_put(c, i, chosen)) return nullptr;
+                if (chosen.t == TY_NULL) c->valid[i] = 0;
+            }
+            return c;
+        }
+        case EX_CAST: {
+            Col *a = eval_expr(e->lhs, b);
+            if (a == nullptr) return nullptr;
+            Col *c = (Col *)tmp_alloc(sizeof(Col));
+            col_init(c, (ValType)e->cast_type, 0);
+            col_reserve(c, n > 0 ? n : 1);
+            c->len = n;
+            for (int i = 0; i < n; i++) {
+                Value v = col_get(a, i);
+                if (v.t == TY_NULL) {
+                    c->valid[i] = 0;
+                    continue;
+                }
+                Value r = cast_value(v, (ValType)e->cast_type);
+                if (r.t == TY_NULL) {
+                    c->valid[i] = 0;
+                    continue;
+                }
+                if (!col_put(c, i, r)) return nullptr;
+            }
+            return c;
+        }
+        case EX_FUNC: {
+            Col *c = eval_scalar(e, b);
+            return c;
+        }
+        case EX_AGG:
+            set_err("aggregate function is not allowed here");
+            return nullptr;
+        case EX_WINDOW:
+            set_err("window function is not allowed here");
+            return nullptr;
+        default:
+            set_err("internal: unknown expression kind %d", (int)e->kind);
+            return nullptr;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* casts, binary operators, scalar functions                           */
+/* ------------------------------------------------------------------ */
+
+static Value cast_value(Value v, ValType t) {
+    if (v.t == TY_NULL) return val_null();
+    if (v.t == t) return v;
+    if (t == TY_INT) {
+        if (v.t == TY_BOOL) return val_int(v.i);
+        if (v.t == TY_DOUBLE) {
+            if (isnan(v.d) || v.d >= 9.2233720368547758e18 || v.d <= -9.2233720368547758e18) return val_null();
+            return val_int((int64_t)v.d);
+        }
+        int64_t iv = 0;
+        if (parse_int_strict(v.s, v.slen, &iv)) return val_int(iv);
+        double dv = 0.0;
+        if (parse_double_strict(v.s, v.slen, &dv)) {
+            if (isnan(dv) || dv >= 9.2233720368547758e18 || dv <= -9.2233720368547758e18) return val_null();
+            return val_int((int64_t)dv);
+        }
+        return val_null();
+    }
+    if (t == TY_DOUBLE) {
+        if (v.t == TY_INT || v.t == TY_BOOL) return val_double((double)v.i);
+        double dv = 0.0;
+        if (parse_double_strict(v.s, v.slen, &dv)) return val_double(dv);
+        return val_null();
+    }
+    if (t == TY_STR) {
+        Sb sb;
+        sb_init(&sb);
+        val_format(&sb, v);
+        return val_str(tmp_strndup(sb.p ? sb.p : "", sb.n), sb.n);
+    }
+    if (t == TY_BOOL) {
+        if (v.t == TY_INT) return val_bool(v.i != 0);
+        if (v.t == TY_DOUBLE) return val_bool(v.d != 0.0);
+        if (v.t == TY_STR) {
+            if (kw_eq(v.s, v.slen, "true") || kw_eq(v.s, v.slen, "t") || kw_eq(v.s, v.slen, "1") ||
+                kw_eq(v.s, v.slen, "yes"))
+                return val_bool(1);
+            if (kw_eq(v.s, v.slen, "false") || kw_eq(v.s, v.slen, "f") || kw_eq(v.s, v.slen, "0") ||
+                kw_eq(v.s, v.slen, "no"))
+                return val_bool(0);
+            int64_t iv = 0;
+            if (parse_int_strict(v.s, v.slen, &iv)) return val_bool(iv != 0);
+            return val_null();
+        }
+        return val_null();
+    }
+    return val_null();
+}
+
+static int append_value_text(Sb *sb, Value v) {
+    if (v.t == TY_STR) {
+        sb_putn(sb, v.s ? v.s : "", v.slen);
+    } else {
+        val_format(sb, v);
+    }
+    return 1;
+}
+
+static Col *eval_binary(Expr *e, Batch *b) {
+    int n = b->nrows;
+    ExOpKind op = e->op;
+    Col *l = eval_expr(e->lhs, b);
+    if (l == nullptr) return nullptr;
+    Col *r = eval_expr(e->rhs, b);
+    if (r == nullptr) return nullptr;
+    if (op == OP_AND || op == OP_OR) {
+        Col *c = (Col *)tmp_alloc(sizeof(Col));
+        col_init(c, TY_BOOL, 0);
+        col_reserve(c, n > 0 ? n : 1);
+        c->len = n;
+        for (int i = 0; i < n; i++) {
+            int lt = 0, rt = 0;
+            if (!val_truth3(col_get(l, i), &lt)) return nullptr;
+            if (!val_truth3(col_get(r, i), &rt)) return nullptr;
+            int res;
+            if (op == OP_AND) {
+                if (lt == 0 || rt == 0) res = 0;
+                else if (lt < 0 || rt < 0) res = -1;
+                else res = 1;
+            } else {
+                if (lt == 1 || rt == 1) res = 1;
+                else if (lt < 0 || rt < 0) res = -1;
+                else res = 0;
+            }
+            if (res < 0) col_set_null(c, i);
+            else col_set_i(c, i, res);
+        }
+        return c;
+    }
+    if (op == OP_EQ || op == OP_NE || op == OP_LT || op == OP_LE || op == OP_GT || op == OP_GE) {
+        Col *c = (Col *)tmp_alloc(sizeof(Col));
+        col_init(c, TY_BOOL, 0);
+        col_reserve(c, n > 0 ? n : 1);
+        c->len = n;
+        for (int i = 0; i < n; i++) {
+            int res = 0;
+            if (!compare_op(op, col_get(l, i), col_get(r, i), &res)) return nullptr;
+            if (res < 0) col_set_null(c, i);
+            else col_set_i(c, i, res);
+        }
+        return c;
+    }
+    if (op == OP_CONCAT) {
+        Col *c = (Col *)tmp_alloc(sizeof(Col));
+        col_init(c, TY_STR, 0);
+        col_reserve(c, n > 0 ? n : 1);
+        c->len = n;
+        for (int i = 0; i < n; i++) {
+            Value va = col_get(l, i), vb = col_get(r, i);
+            if (va.t == TY_NULL || vb.t == TY_NULL) {
+                c->valid[i] = 0;
+                continue;
+            }
+            Sb sb;
+            sb_init(&sb);
+            append_value_text(&sb, va);
+            append_value_text(&sb, vb);
+            char *out = tmp_strndup(sb.p ? sb.p : "", sb.n);
+            c->s[i] = out;
+            c->sl[i] = sb.n;
+            c->valid[i] = 1;
+        }
+        return c;
+    }
+    /* arithmetic */
+    if (l->type == TY_STR || r->type == TY_STR) {
+        set_err("arithmetic requires numeric operands, got string");
+        return nullptr;
+    }
+    int use_double = (op == OP_DIV) || l->type == TY_DOUBLE || r->type == TY_DOUBLE;
+    Col *c = (Col *)tmp_alloc(sizeof(Col));
+    col_init(c, use_double ? TY_DOUBLE : TY_INT, 0);
+    col_reserve(c, n > 0 ? n : 1);
+    c->len = n;
+    for (int i = 0; i < n; i++) {
+        if (i < l->len && !l->valid[i]) {
+            c->valid[i] = 0;
+            continue;
+        }
+        if (i < r->len && !r->valid[i]) {
+            c->valid[i] = 0;
+            continue;
+        }
+        Value va = col_get(l, i), vb = col_get(r, i);
+        if (va.t == TY_NULL || vb.t == TY_NULL) {
+            c->valid[i] = 0;
+            continue;
+        }
+        if (use_double) {
+            double x = va.t == TY_DOUBLE ? va.d : (double)va.i;
+            double y = vb.t == TY_DOUBLE ? vb.d : (double)vb.i;
+            double res = 0.0;
+            int isnull = 0;
+            if (op == OP_ADD) res = x + y;
+            else if (op == OP_SUB) res = x - y;
+            else if (op == OP_MUL) res = x * y;
+            else if (op == OP_DIV) {
+                if (y == 0.0) isnull = 1;
+                else res = x / y;
+            } else if (op == OP_MOD) {
+                if (y == 0.0) isnull = 1;
+                else res = fmod(x, y);
+            }
+            if (isnull) c->valid[i] = 0;
+            else {
+                c->d[i] = res;
+                c->valid[i] = 1;
+            }
+        } else {
+            int64_t x = va.i, y = vb.i;
+            int64_t res = 0;
+            int isnull = 0;
+            if (op == OP_ADD) res = (int64_t)((uint64_t)x + (uint64_t)y);
+            else if (op == OP_SUB) res = (int64_t)((uint64_t)x - (uint64_t)y);
+            else if (op == OP_MUL) res = (int64_t)((uint64_t)x * (uint64_t)y);
+            else if (op == OP_MOD) {
+                if (y == 0) isnull = 1;
+                else if (x == INT64_MIN && y == -1) res = 0;
+                else res = x % y;
+            }
+            if (isnull) c->valid[i] = 0;
+            else {
+                c->i[i] = res;
+                c->valid[i] = 1;
+            }
+        }
+    }
+    return c;
+}
+
+static int want_args(Expr *e, int lo, int hi, const char *fname) {
+    if (e->nargs < lo || e->nargs > hi) {
+        if (lo == hi) set_err("%s() expects %d argument%s, got %d", fname, lo, lo == 1 ? "" : "s", e->nargs);
+        else set_err("%s() expects %d to %d arguments, got %d", fname, lo, hi, e->nargs);
+        return 0;
+    }
+    return 1;
+}
+
+static Col *eval_scalar(Expr *e, Batch *b) {
+    int n = b->nrows;
+    int k = e->nargs;
+    Col **a = (Col **)tmp_alloc(sizeof(Col *) * (size_t)(k ? k : 1));
+    for (int j = 0; j < k; j++) {
+        a[j] = eval_expr(e->args[j], b);
+        if (a[j] == nullptr) return nullptr;
+    }
+    Col *c = (Col *)tmp_alloc(sizeof(Col));
+    int fn = e->func;
+    if (fn == FN_ABS) {
+        if (!want_args(e, 1, 1, "abs")) return nullptr;
+        int isd = a[0]->type == TY_DOUBLE;
+        if (a[0]->type == TY_STR) {
+            set_err("abs() requires a numeric argument");
+            return nullptr;
+        }
+        col_init(c, isd ? TY_DOUBLE : TY_INT, 0);
+        col_reserve(c, n > 0 ? n : 1);
+        c->len = n;
+        for (int i = 0; i < n; i++) {
+            if (!a[0]->valid[i]) { c->valid[i] = 0; continue; }
+            if (isd) {
+                c->d[i] = fabs(a[0]->d[i]);
+                c->valid[i] = 1;
+            } else {
+                int64_t v = a[0]->i[i];
+                c->i[i] = v < 0 ? (int64_t)(0 - (uint64_t)v) : v;
+                c->valid[i] = 1;
+            }
+        }
+        return c;
+    }
+    if (fn == FN_ROUND) {
+        if (!want_args(e, 1, 2, "round")) return nullptr;
+        if (a[0]->type == TY_STR) { set_err("round() requires a numeric argument"); return nullptr; }
+        int one_arg = e->nargs == 1;
+        int intres = one_arg && a[0]->type == TY_INT;
+        col_init(c, intres ? TY_INT : TY_DOUBLE, 0);
+        col_reserve(c, n > 0 ? n : 1);
+        c->len = n;
+        for (int i = 0; i < n; i++) {
+            if (!a[0]->valid[i]) { c->valid[i] = 0; continue; }
+            double x = a[0]->type == TY_DOUBLE ? a[0]->d[i] : (double)a[0]->i[i];
+            double digits = 0.0;
+            if (!one_arg) {
+                if (!a[1]->valid[i]) { c->valid[i] = 0; continue; }
+                Value dv = col_get(a[1], i);
+                if (dv.t == TY_NULL) { c->valid[i] = 0; continue; }
+                digits = dv.t == TY_DOUBLE ? dv.d : (double)dv.i;
+                if (digits > 15.0) digits = 15.0;
+                if (digits < -15.0) digits = -15.0;
+            }
+            if (intres) {
+                c->i[i] = (int64_t)x;
+                c->valid[i] = 1;
+            } else {
+                double f = pow(10.0, digits);
+                double r = round(x * f) / f;
+                c->d[i] = r;
+                c->valid[i] = 1;
+            }
+        }
+        return c;
+    }
+    if (fn == FN_FLOOR || fn == FN_CEIL) {
+        if (!want_args(e, 1, 1, fn == FN_FLOOR ? "floor" : "ceil")) return nullptr;
+        if (a[0]->type == TY_STR) { set_err("%s() requires a numeric argument", fn == FN_FLOOR ? "floor" : "ceil"); return nullptr; }
+        int isd = a[0]->type == TY_DOUBLE;
+        col_init(c, isd ? TY_DOUBLE : TY_INT, 0);
+        col_reserve(c, n > 0 ? n : 1);
+        c->len = n;
+        for (int i = 0; i < n; i++) {
+            if (!a[0]->valid[i]) { c->valid[i] = 0; continue; }
+            if (isd) { c->d[i] = fn == FN_FLOOR ? floor(a[0]->d[i]) : ceil(a[0]->d[i]); c->valid[i] = 1; }
+            else { c->i[i] = a[0]->i[i]; c->valid[i] = 1; }
+        }
+        return c;
+    }
+    if (fn == FN_SQRT) {
+        if (!want_args(e, 1, 1, "sqrt")) return nullptr;
+        col_init(c, TY_DOUBLE, 0);
+        col_reserve(c, n > 0 ? n : 1);
+        c->len = n;
+        for (int i = 0; i < n; i++) {
+            Value v = col_get(a[0], i);
+            if (v.t == TY_NULL || v.t == TY_STR) { c->valid[i] = 0; if (v.t == TY_STR) { set_err("sqrt() requires a numeric argument"); return nullptr; } continue; }
+            double x = v.t == TY_DOUBLE ? v.d : (double)v.i;
+            if (x < 0.0) { c->valid[i] = 0; continue; }
+            c->d[i] = sqrt(x);
+            c->valid[i] = 1;
+        }
+        return c;
+    }
+    if (fn == FN_POWER) {
+        if (!want_args(e, 2, 2, "power")) return nullptr;
+        col_init(c, TY_DOUBLE, 0);
+        col_reserve(c, n > 0 ? n : 1);
+        c->len = n;
+        for (int i = 0; i < n; i++) {
+            Value x = col_get(a[0], i), y = col_get(a[1], i);
+            if (x.t == TY_NULL || y.t == TY_NULL) { c->valid[i] = 0; continue; }
+            if (x.t == TY_STR || y.t == TY_STR) { set_err("power() requires numeric arguments"); return nullptr; }
+            double r = pow(x.t == TY_DOUBLE ? x.d : (double)x.i, y.t == TY_DOUBLE ? y.d : (double)y.i);
+            if (isnan(r) || isinf(r)) { c->valid[i] = 0; continue; }
+            c->d[i] = r;
+            c->valid[i] = 1;
+        }
+        return c;
+    }
+    if (fn == FN_MOD) {
+        if (!want_args(e, 2, 2, "mod")) return nullptr;
+        int isd = a[0]->type == TY_DOUBLE || a[1]->type == TY_DOUBLE;
+        col_init(c, isd ? TY_DOUBLE : TY_INT, 0);
+        col_reserve(c, n > 0 ? n : 1);
+        c->len = n;
+        for (int i = 0; i < n; i++) {
+            Value x = col_get(a[0], i), y = col_get(a[1], i);
+            if (x.t == TY_NULL || y.t == TY_NULL) { c->valid[i] = 0; continue; }
+            if (x.t == TY_STR || y.t == TY_STR) { set_err("mod() requires numeric arguments"); return nullptr; }
+            if (isd) {
+                double dx = x.t == TY_DOUBLE ? x.d : (double)x.i;
+                double dy = y.t == TY_DOUBLE ? y.d : (double)y.i;
+                if (dy == 0.0) { c->valid[i] = 0; continue; }
+                c->d[i] = fmod(dx, dy);
+                c->valid[i] = 1;
+            } else {
+                if (y.i == 0) { c->valid[i] = 0; continue; }
+                if (x.i == INT64_MIN && y.i == -1) c->i[i] = 0;
+                else c->i[i] = x.i % y.i;
+                c->valid[i] = 1;
+            }
+        }
+        return c;
+    }
+    if (fn == FN_LENGTH) {
+        if (!want_args(e, 1, 1, "length")) return nullptr;
+        col_init(c, TY_INT, 0);
+        col_reserve(c, n > 0 ? n : 1);
+        c->len = n;
+        for (int i = 0; i < n; i++) {
+            Value v = col_get(a[0], i);
+            if (v.t == TY_NULL) { c->valid[i] = 0; continue; }
+            if (v.t != TY_STR) { set_err("length() requires a string argument"); return nullptr; }
+            c->i[i] = utf8_count(v.s, v.slen);
+            c->valid[i] = 1;
+        }
+        return c;
+    }
+    if (fn == FN_UPPER || fn == FN_LOWER) {
+        if (!want_args(e, 1, 1, fn == FN_UPPER ? "upper" : "lower")) return nullptr;
+        col_init(c, TY_STR, 0);
+        col_reserve(c, n > 0 ? n : 1);
+        c->len = n;
+        for (int i = 0; i < n; i++) {
+            Value v = col_get(a[0], i);
+            if (v.t == TY_NULL) { c->valid[i] = 0; continue; }
+            if (v.t != TY_STR) { set_err("%s() requires a string argument", fn == FN_UPPER ? "upper" : "lower"); return nullptr; }
+            char *buf = (char *)tmp_alloc((size_t)v.slen + 1);
+            for (int j = 0; j < v.slen; j++) {
+                unsigned char ch = (unsigned char)v.s[j];
+                buf[j] = (char)(fn == FN_UPPER ? toupper(ch) : tolower(ch));
+            }
+            buf[v.slen] = 0;
+            c->s[i] = buf;
+            c->sl[i] = v.slen;
+            c->valid[i] = 1;
+        }
+        return c;
+    }
+    if (fn == FN_SUBSTR) {
+        if (!want_args(e, 2, 3, "substr")) return nullptr;
+        col_init(c, TY_STR, 0);
+        col_reserve(c, n > 0 ? n : 1);
+        c->len = n;
+        for (int i = 0; i < n; i++) {
+            Value s = col_get(a[0], i), st = col_get(a[1], i);
+            if (s.t == TY_NULL || st.t == TY_NULL) { c->valid[i] = 0; continue; }
+            if (s.t != TY_STR) { set_err("substr() requires a string as first argument"); return nullptr; }
+            if (st.t == TY_STR || st.t == TY_DOUBLE) { set_err("substr() start must be an integer"); return nullptr; }
+            int64_t start = st.i;
+            int64_t clen = -1;
+            if (e->nargs == 3) {
+                Value lv = col_get(a[2], i);
+                if (lv.t == TY_NULL) { c->valid[i] = 0; continue; }
+                if (lv.t == TY_STR || lv.t == TY_DOUBLE) { set_err("substr() length must be an integer"); return nullptr; }
+                clen = lv.i;
+            }
+            int has_len = e->nargs == 3;
+            int total = utf8_count(s.s, s.slen);
+            int64_t st0 = start;
+            if (st0 > total) st0 = total + 1;
+            if (st0 == 0) {
+                st0 = 1;
+                if (has_len) clen -= 1;
+            } else if (st0 < 0) {
+                st0 = total + st0 + 1;
+                if (st0 < 1) st0 = 1;
+            }
+            if (st0 < 1) st0 = 1;
+            int64_t end_idx;
+            if (!has_len) end_idx = total;
+            else if (clen <= 0) end_idx = st0 - 1;
+            else end_idx = st0 - 1 + clen;
+            if (end_idx > total) end_idx = total;
+            if (end_idx < st0 - 1) end_idx = st0 - 1;
+            int b0 = utf8_off(s.s, s.slen, (int)(st0 - 1));
+            int b1 = utf8_off(s.s, s.slen, (int)end_idx);
+            if (b1 < b0) b1 = b0;
+            char *out = tmp_strndup(s.s + b0, b1 - b0);
+            c->s[i] = out;
+            c->sl[i] = b1 - b0;
+            c->valid[i] = 1;
+        }
+        return c;
+    }
+    if (fn == FN_TRIM || fn == FN_LTRIM || fn == FN_RTRIM) {
+        if (!want_args(e, 1, 2, fn == FN_TRIM ? "trim" : (fn == FN_LTRIM ? "ltrim" : "rtrim"))) return nullptr;
+        col_init(c, TY_STR, 0);
+        col_reserve(c, n > 0 ? n : 1);
+        c->len = n;
+        for (int i = 0; i < n; i++) {
+            Value s = col_get(a[0], i);
+            if (s.t == TY_NULL) { c->valid[i] = 0; continue; }
+            if (s.t != TY_STR) { set_err("trim() requires a string argument"); return nullptr; }
+            const char *cut = " \t\r\n";
+            int cutlen = 4;
+            if (e->nargs == 2) {
+                Value cv = col_get(a[1], i);
+                if (cv.t == TY_NULL) { c->valid[i] = 0; continue; }
+                if (cv.t != TY_STR) { set_err("trim() cut set must be a string"); return nullptr; }
+                cut = cv.s;
+                cutlen = cv.slen;
+            }
+            int b0 = 0, b1 = s.slen;
+            if (fn == FN_TRIM || fn == FN_LTRIM) {
+                while (b0 < b1) {
+                    int hit = 0;
+                    for (int j = 0; j < cutlen; j++) if (s.s[b0] == cut[j]) hit = 1;
+                    if (!hit) break;
+                    b0++;
+                }
+            }
+            if (fn == FN_TRIM || fn == FN_RTRIM) {
+                while (b1 > b0) {
+                    int hit = 0;
+                    for (int j = 0; j < cutlen; j++) if (s.s[b1 - 1] == cut[j]) hit = 1;
+                    if (!hit) break;
+                    b1--;
+                }
+            }
+            c->s[i] = tmp_strndup(s.s + b0, b1 - b0);
+            c->sl[i] = b1 - b0;
+            c->valid[i] = 1;
+        }
+        return c;
+    }
+    if (fn == FN_REPLACE) {
+        if (!want_args(e, 3, 3, "replace")) return nullptr;
+        col_init(c, TY_STR, 0);
+        col_reserve(c, n > 0 ? n : 1);
+        c->len = n;
+        for (int i = 0; i < n; i++) {
+            Value s = col_get(a[0], i), f = col_get(a[1], i), t = col_get(a[2], i);
+            if (s.t == TY_NULL || f.t == TY_NULL || t.t == TY_NULL) { c->valid[i] = 0; continue; }
+            if (s.t != TY_STR || f.t != TY_STR || t.t != TY_STR) { set_err("replace() requires string arguments"); return nullptr; }
+            if (f.slen == 0) {
+                c->s[i] = tmp_strndup(s.s, s.slen);
+                c->sl[i] = s.slen;
+                c->valid[i] = 1;
+                continue;
+            }
+            Sb sb;
+            sb_init(&sb);
+            int j = 0;
+            while (j < s.slen) {
+                if (j + f.slen <= s.slen && memcmp(s.s + j, f.s, (size_t)f.slen) == 0) {
+                    sb_putn(&sb, t.s, t.slen);
+                    j += f.slen;
+                } else {
+                    sb_putc(&sb, s.s[j]);
+                    j++;
+                }
+            }
+            c->s[i] = tmp_strndup(sb.p ? sb.p : "", sb.n);
+            c->sl[i] = sb.n;
+            c->valid[i] = 1;
+        }
+        return c;
+    }
+    if (fn == FN_CONCAT) {
+        if (!want_args(e, 1, 64, "concat")) return nullptr;
+        col_init(c, TY_STR, 0);
+        col_reserve(c, n > 0 ? n : 1);
+        c->len = n;
+        for (int i = 0; i < n; i++) {
+            Sb sb;
+            sb_init(&sb);
+            for (int j = 0; j < k; j++) {
+                Value v = col_get(a[j], i);
+                if (v.t == TY_NULL) continue;
+                append_value_text(&sb, v);
+            }
+            c->s[i] = tmp_strndup(sb.p ? sb.p : "", sb.n);
+            c->sl[i] = sb.n;
+            c->valid[i] = 1;
+        }
+        return c;
+    }
+    if (fn == FN_COALESCE || fn == FN_GREATEST || fn == FN_LEAST) {
+        if (!want_args(e, 1, 64, fn == FN_COALESCE ? "coalesce" : (fn == FN_GREATEST ? "greatest" : "least"))) return nullptr;
+        col_init(c, TY_NULL, 0);
+        col_reserve(c, n > 0 ? n : 1);
+        c->len = n;
+        for (int i = 0; i < n; i++) {
+            Value chosen = val_null();
+            int have = 0;
+            for (int j = 0; j < k; j++) {
+                Value v = col_get(a[j], i);
+                if (v.t == TY_NULL) continue;
+                if (fn == FN_COALESCE) { chosen = v; have = 1; break; }
+                if (!have) { chosen = v; have = 1; continue; }
+                int cmp = 0;
+                if (!val_cmp_nonnull(v, chosen, &cmp)) return nullptr;
+                if ((fn == FN_GREATEST && cmp > 0) || (fn == FN_LEAST && cmp < 0)) chosen = v;
+            }
+            if (!have) { c->valid[i] = 0; continue; }
+            if (!col_put(c, i, chosen)) return nullptr;
+        }
+        return c;
+    }
+    if (fn == FN_NULLIF) {
+        if (!want_args(e, 2, 2, "nullif")) return nullptr;
+        col_init(c, TY_NULL, 0);
+        col_reserve(c, n > 0 ? n : 1);
+        c->len = n;
+        for (int i = 0; i < n; i++) {
+            Value x = col_get(a[0], i), y = col_get(a[1], i);
+            int eq = 0;
+            if (!compare_op(OP_EQ, x, y, &eq)) return nullptr;
+            if (eq == 1 || x.t == TY_NULL) { c->valid[i] = 0; continue; }
+            if (!col_put(c, i, x)) return nullptr;
+        }
+        return c;
+    }
+    if (fn == FN_IFNULL) {
+        if (!want_args(e, 2, 2, "ifnull")) return nullptr;
+        col_init(c, TY_NULL, 0);
+        col_reserve(c, n > 0 ? n : 1);
+        c->len = n;
+        for (int i = 0; i < n; i++) {
+            Value x = col_get(a[0], i);
+            if (x.t == TY_NULL) x = col_get(a[1], i);
+            if (x.t == TY_NULL) { c->valid[i] = 0; continue; }
+            if (!col_put(c, i, x)) return nullptr;
+        }
+        return c;
+    }
+    if (fn == FN_TYPEOF) {
+        if (!want_args(e, 1, 1, "typeof")) return nullptr;
+        col_init(c, TY_STR, 0);
+        col_reserve(c, n > 0 ? n : 1);
+        c->len = n;
+        for (int i = 0; i < n; i++) {
+            Value v = col_get(a[0], i);
+            const char *tn = ty_name(v.t);
+            c->s[i] = tn;
+            c->sl[i] = (int)strlen(tn);
+            c->valid[i] = 1;
+        }
+        return c;
+    }
+    set_err("internal: unknown function id %d", fn);
+    return nullptr;
+}
+
+
+#endif

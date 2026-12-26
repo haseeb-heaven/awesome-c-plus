@@ -1,0 +1,604 @@
+/* cssh - SFTP (v3) lite client: stat, ls, get, put, mkdir, rm, rmdir, rename. */
+#ifndef CSSH_SFTP_HP
+#define CSSH_SFTP_HP
+
+#include "cssh_session.hp"
+
+#define SFTP_FXP_INIT 1
+#define SFTP_FXP_VERSION 2
+#define SFTP_FXP_OPEN 3
+#define SFTP_FXP_CLOSE 4
+#define SFTP_FXP_READ 5
+#define SFTP_FXP_WRITE 6
+#define SFTP_FXP_LSTAT 7
+#define SFTP_FXP_OPENDIR 11
+#define SFTP_FXP_READDIR 12
+#define SFTP_FXP_REMOVE 13
+#define SFTP_FXP_MKDIR 14
+#define SFTP_FXP_RMDIR 15
+#define SFTP_FXP_STAT 17
+#define SFTP_FXP_RENAME 18
+#define SFTP_FXP_STATUS 101
+#define SFTP_FXP_HANDLE 102
+#define SFTP_FXP_DATA 103
+#define SFTP_FXP_NAME 104
+#define SFTP_FXP_ATTRS 105
+
+#define SFTP_FXF_READ 0x01u
+#define SFTP_FXF_WRITE 0x02u
+#define SFTP_FXF_CREAT 0x08u
+#define SFTP_FXF_TRUNC 0x10u
+
+struct CsSftp {
+    struct CsTransport *tr;
+    uint32_t chan;
+    uint32_t next_id;
+};
+
+struct CsSftpStat {
+    uint64_t size;
+    uint32_t perms;
+    uint32_t mtime;
+    uint64_t uid;
+    uint64_t gid;
+    int have_perms;
+    int have_mtime;
+};
+
+static int sftp_chan_read(struct CsTransport *tr, uint32_t idx, void *buf, size_t n) {
+    struct CsChan *c = &tr->chans[idx];
+    while (c->rx.len < n) {
+        if (c->got_close)
+            return tr_fail(tr, "sftp channel closed by server");
+        int rc = tr_pump_once(tr, 60000);
+        if (rc < 0)
+            return -1;
+        if (rc == 0 && c->rx.len < n) {
+            /* keep waiting; long transfers can idle */
+            continue;
+        }
+    }
+    memcpy(buf, c->rx.data, n);
+    memmove(c->rx.data, c->rx.data + n, c->rx.len - n);
+    c->rx.len -= n;
+    c->local_consumed += (uint32_t)n;
+    c->local_window = c->local_window > (uint32_t)n ? c->local_window - (uint32_t)n : 0;
+    if (c->local_window <= CSSH_LOCAL_WINDOW / 2) {
+        struct Buf b;
+        buf_init(&b);
+        buf_put_u8(&b, SSH_MSG_CHANNEL_WINDOW_ADJUST);
+        buf_put_u32(&b, c->remote_id);
+        buf_put_u32(&b, c->local_consumed);
+        c->local_window += c->local_consumed;
+        c->local_consumed = 0;
+        int rc = tr_send_packet(tr, b.data, b.len);
+        buf_free(&b);
+        if (rc != 0)
+            return -1;
+    }
+    return 0;
+}
+
+static int sftp_send(struct CsSftp *s, struct Buf *pkt) {
+    if (s->tr->verbose && pkt->len > 0) {
+        char hex[193];
+        size_t show = pkt->len < 64 ? pkt->len : 64;
+        cssh_hex(pkt->data, show, hex);
+        fprintf(stderr, "debug: sftp send type=%d len=%zu hex=%s\n", pkt->data[0], pkt->len, hex);
+    }
+    struct Buf wire;
+    buf_init(&wire);
+    buf_put_u32(&wire, (uint32_t)pkt->len);
+    buf_put(&wire, pkt->data, pkt->len);
+    int rc = chan_send_data(s->tr, s->chan, wire.data, wire.len);
+    buf_free(&wire);
+    return rc;
+}
+
+static int sftp_recv(struct CsSftp *s, struct Buf *out) {
+    buf_reset(out);
+    unsigned char lenb[4];
+    if (sftp_chan_read(s->tr, s->chan, lenb, 4) != 0)
+        return -1;
+    uint32_t len = ((uint32_t)lenb[0] << 24) | ((uint32_t)lenb[1] << 16) | ((uint32_t)lenb[2] << 8) | (uint32_t)lenb[3];
+    if (len == 0 || len > 400000)
+        return tr_fail(s->tr, "invalid sftp packet length %u", len);
+    buf_reserve(out, len);
+    out->len = len;
+    if (sftp_chan_read(s->tr, s->chan, out->data, len) != 0)
+        return -1;
+    out->data[len] = 0;
+    return 0;
+}
+
+static void sftp_status_text(uint32_t code, char *out, size_t cap) {
+    switch (code) {
+    case 0:
+        cssh_strlcpy(out, "ok", cap);
+        break;
+    case 1:
+        cssh_strlcpy(out, "end of file", cap);
+        break;
+    case 2:
+        cssh_strlcpy(out, "no such file", cap);
+        break;
+    case 3:
+        cssh_strlcpy(out, "permission denied", cap);
+        break;
+    default:
+        cssh_strlcpy(out, "failure", cap);
+        break;
+    }
+}
+
+/* Sends a request and waits for the response with the matching id; verifies id. */
+static int sftp_request(struct CsSftp *s, struct Buf *req, uint32_t id, struct Buf *resp) {
+    if (sftp_send(s, req) != 0)
+        return -1;
+    if (sftp_recv(s, resp) != 0)
+        return -1;
+    struct Rd r;
+    rd_init(&r, resp->data, resp->len);
+    int type = rd_u8(&r);
+    uint32_t rid = rd_u32(&r);
+    if (r.err || rid != id)
+        return tr_fail(s->tr, "sftp response id mismatch (got %u, expected %u)", rid, id);
+    return type;
+}
+
+/* Parses an attrs structure from the reader. */
+static void sftp_parse_attrs(struct Rd *r, struct CsSftpStat *st) {
+    uint32_t flags = rd_u32(r);
+    if (flags & 0x00000001u)
+        st->size = rd_u64(r);
+    if (flags & 0x00000002u) {
+        st->uid = rd_u32(r);
+        st->gid = rd_u32(r);
+    }
+    if (flags & 0x00000004u) {
+        st->perms = rd_u32(r);
+        st->have_perms = 1;
+    }
+    if (flags & 0x00000008u) {
+        st->mtime = rd_u32(r);
+        (void)rd_u32(r);
+        st->have_mtime = 1;
+    }
+    if (flags & 0x80000000u) {
+        uint32_t cnt = rd_u32(r);
+        for (uint32_t i = 0; i < cnt && !r->err; i++) {
+            CPLUS_NULLABLE const unsigned char *t = NULL;
+            size_t tl = 0;
+            CPLUS_NULLABLE const unsigned char *d = NULL;
+            size_t dl = 0;
+            rd_str(r, &t, &tl);
+            rd_str(r, &d, &dl);
+        }
+    }
+}
+
+static int sftp_init(struct CsSftp *s) {
+    struct Buf req;
+    buf_init(&req);
+    buf_put_u8(&req, SFTP_FXP_INIT);
+    buf_put_u32(&req, 3);
+    int rc = sftp_send(s, &req);
+    buf_free(&req);
+    if (rc != 0)
+        return -1;
+    struct Buf resp;
+    buf_init(&resp);
+    if (sftp_recv(s, &resp) != 0) {
+        buf_free(&resp);
+        return -1;
+    }
+    struct Rd r;
+    rd_init(&r, resp.data, resp.len);
+    int type = rd_u8(&r);
+    uint32_t ver = rd_u32(&r);
+    buf_free(&resp);
+    if (type != SFTP_FXP_VERSION || r.err)
+        return tr_fail(s->tr, "sftp server did not send VERSION");
+    if (ver < 3)
+        return tr_fail(s->tr, "sftp server version %u is older than 3", ver);
+    return 0;
+}
+
+static int sftp_open(struct CsSftp *s, const char *path, uint32_t pflags, struct Buf *handle) {
+    uint32_t id = s->next_id++;
+    struct Buf req;
+    buf_init(&req);
+    buf_put_u8(&req, SFTP_FXP_OPEN);
+    buf_put_u32(&req, id);
+    buf_put_sstr(&req, path);
+    buf_put_u32(&req, pflags);
+    buf_put_u32(&req, 0);
+    struct Buf resp;
+    buf_init(&resp);
+    int type = sftp_request(s, &req, id, &resp);
+    buf_free(&req);
+    if (type < 0) {
+        buf_free(&resp);
+        return -1;
+    }
+    struct Rd r;
+    rd_init(&r, resp.data, resp.len);
+    rd_u8(&r);
+    rd_u32(&r);
+    if (type == SFTP_FXP_HANDLE) {
+        CPLUS_NULLABLE const unsigned char *h = NULL;
+        size_t hl = 0;
+        if (!rd_str(&r, &h, &hl)) {
+            buf_free(&resp);
+            return tr_fail(s->tr, "malformed sftp HANDLE");
+        }
+        buf_reset(handle);
+        buf_put(handle, h, hl);
+        buf_free(&resp);
+        return 0;
+    }
+    uint32_t code = rd_u32(&r);
+    char text[64];
+    char msg[128];
+    msg[0] = 0;
+    rd_cstr(&r, msg, sizeof(msg));
+    sftp_status_text(code, text, sizeof(text));
+    int rc = tr_fail(s->tr, "sftp open %s: %s%s%s", path, text, msg[0] ? ": " : "", msg);
+    buf_free(&resp);
+    return rc;
+}
+
+static int sftp_close_handle(struct CsSftp *s, const struct Buf *handle) {
+    uint32_t id = s->next_id++;
+    struct Buf req;
+    buf_init(&req);
+    buf_put_u8(&req, SFTP_FXP_CLOSE);
+    buf_put_u32(&req, id);
+    buf_put_str(&req, handle->data, handle->len);
+    struct Buf resp;
+    buf_init(&resp);
+    int type = sftp_request(s, &req, id, &resp);
+    buf_free(&req);
+    if (type < 0) {
+        buf_free(&resp);
+        return -1;
+    }
+    if (type == SFTP_FXP_STATUS) {
+        struct Rd r;
+        rd_init(&r, resp.data, resp.len);
+        rd_u8(&r);
+        rd_u32(&r);
+        uint32_t code = rd_u32(&r);
+        if (code != 0) {
+            buf_free(&resp);
+            return tr_fail(s->tr, "sftp close: status %u", code);
+        }
+    }
+    buf_free(&resp);
+    return 0;
+}
+
+/* Reads up to want bytes at offset. Returns byte count (0 = EOF) or -1. */
+static int sftp_read_chunk(struct CsSftp *s, const struct Buf *handle, uint64_t offset, unsigned char *buf, size_t want) {
+    uint32_t id = s->next_id++;
+    struct Buf req;
+    buf_init(&req);
+    buf_put_u8(&req, SFTP_FXP_READ);
+    buf_put_u32(&req, id);
+    buf_put_str(&req, handle->data, handle->len);
+    buf_put_u64(&req, offset);
+    buf_put_u32(&req, (uint32_t)want);
+    struct Buf resp;
+    buf_init(&resp);
+    int type = sftp_request(s, &req, id, &resp);
+    buf_free(&req);
+    if (type < 0) {
+        buf_free(&resp);
+        return -1;
+    }
+    struct Rd r;
+    rd_init(&r, resp.data, resp.len);
+    rd_u8(&r);
+    rd_u32(&r);
+    if (type == SFTP_FXP_DATA) {
+        CPLUS_NULLABLE const unsigned char *d = NULL;
+        size_t dl = 0;
+        if (!rd_str(&r, &d, &dl) || dl > want) {
+            buf_free(&resp);
+            return tr_fail(s->tr, "malformed sftp DATA");
+        }
+        memcpy(buf, d, dl);
+        buf_free(&resp);
+        return (int)dl;
+    }
+    if (type == SFTP_FXP_STATUS) {
+        uint32_t code = rd_u32(&r);
+        buf_free(&resp);
+        if (code == 1)
+            return 0;
+        return tr_fail(s->tr, "sftp read failed: status %u", code);
+    }
+    buf_free(&resp);
+    return tr_fail(s->tr, "unexpected sftp response %d to READ", type);
+}
+
+static int sftp_write_chunk(struct CsSftp *s, const struct Buf *handle, uint64_t offset, const unsigned char *data, size_t len) {
+    uint32_t id = s->next_id++;
+    struct Buf req;
+    buf_init(&req);
+    buf_put_u8(&req, SFTP_FXP_WRITE);
+    buf_put_u32(&req, id);
+    buf_put_str(&req, handle->data, handle->len);
+    buf_put_u64(&req, offset);
+    buf_put_str(&req, data, len);
+    struct Buf resp;
+    buf_init(&resp);
+    int type = sftp_request(s, &req, id, &resp);
+    buf_free(&req);
+    if (type < 0) {
+        buf_free(&resp);
+        return -1;
+    }
+    if (type != SFTP_FXP_STATUS) {
+        buf_free(&resp);
+        return tr_fail(s->tr, "unexpected sftp response %d to WRITE", type);
+    }
+    struct Rd r;
+    rd_init(&r, resp.data, resp.len);
+    rd_u8(&r);
+    rd_u32(&r);
+    uint32_t code = rd_u32(&r);
+    buf_free(&resp);
+    if (code != 0)
+        return tr_fail(s->tr, "sftp write failed: status %u", code);
+    return 0;
+}
+
+static int sftp_write_all(struct CsSftp *s, const struct Buf *handle, const unsigned char *data, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        size_t chunk = len - off;
+        if (chunk > 32768u)
+            chunk = 32768u;
+        if (sftp_write_chunk(s, handle, (uint64_t)off, data + off, chunk) != 0)
+            return -1;
+        off += chunk;
+    }
+    return 0;
+}
+
+static int sftp_read_all(struct CsSftp *s, const struct Buf *handle, struct Buf *out) {
+    unsigned char tmp[32768];
+    uint64_t off = 0;
+    while (1) {
+        int n = sftp_read_chunk(s, handle, off, tmp, sizeof(tmp));
+        if (n < 0)
+            return -1;
+        if (n == 0)
+            return 0;
+        buf_put(out, tmp, (size_t)n);
+        off += (uint64_t)n;
+    }
+}
+
+static int sftp_stat_path(struct CsSftp *s, const char *path, int follow, struct CsSftpStat *st) {
+    memset(st, 0, sizeof(*st));
+    uint32_t id = s->next_id++;
+    struct Buf req;
+    buf_init(&req);
+    buf_put_u8(&req, follow ? SFTP_FXP_STAT : SFTP_FXP_LSTAT);
+    buf_put_u32(&req, id);
+    buf_put_sstr(&req, path);
+    struct Buf resp;
+    buf_init(&resp);
+    int type = sftp_request(s, &req, id, &resp);
+    buf_free(&req);
+    if (type < 0) {
+        buf_free(&resp);
+        return -1;
+    }
+    struct Rd r;
+    rd_init(&r, resp.data, resp.len);
+    rd_u8(&r);
+    rd_u32(&r);
+    if (type == SFTP_FXP_ATTRS) {
+        sftp_parse_attrs(&r, st);
+        buf_free(&resp);
+        return 0;
+    }
+    if (type == SFTP_FXP_STATUS) {
+        uint32_t code = rd_u32(&r);
+        buf_free(&resp);
+        return tr_fail(s->tr, "sftp stat %s: status %u", path, code);
+    }
+    buf_free(&resp);
+    return tr_fail(s->tr, "unexpected sftp response %d to stat", type);
+}
+
+static int sftp_mkdir_path(struct CsSftp *s, const char *path) {
+    uint32_t id = s->next_id++;
+    struct Buf req;
+    buf_init(&req);
+    buf_put_u8(&req, SFTP_FXP_MKDIR);
+    buf_put_u32(&req, id);
+    buf_put_sstr(&req, path);
+    buf_put_u32(&req, 0);
+    struct Buf resp;
+    buf_init(&resp);
+    int type = sftp_request(s, &req, id, &resp);
+    buf_free(&req);
+    int rc = 0;
+    if (type < 0) {
+        rc = -1;
+    } else if (type == SFTP_FXP_STATUS) {
+        struct Rd r;
+        rd_init(&r, resp.data, resp.len);
+        rd_u8(&r);
+        rd_u32(&r);
+        uint32_t code = rd_u32(&r);
+        char text[64];
+        sftp_status_text(code, text, sizeof(text));
+        if (code != 0)
+            rc = tr_fail(s->tr, "sftp mkdir %s: %s", path, text);
+    } else {
+        rc = tr_fail(s->tr, "unexpected sftp response %d to mkdir", type);
+    }
+    buf_free(&resp);
+    return rc;
+}
+
+static int sftp_simple_op(struct CsSftp *s, int op, const char *path, const char *arg2, const char *label) {
+    uint32_t id = s->next_id++;
+    struct Buf req;
+    buf_init(&req);
+    buf_put_u8(&req, op);
+    buf_put_u32(&req, id);
+    buf_put_sstr(&req, path);
+    if (op == SFTP_FXP_MKDIR)
+        buf_put_u32(&req, 0);
+    if (arg2 != NULL)
+        buf_put_sstr(&req, arg2);
+    struct Buf resp;
+    buf_init(&resp);
+    int type = sftp_request(s, &req, id, &resp);
+    buf_free(&req);
+    int rc = 0;
+    if (type < 0) {
+        rc = -1;
+    } else if (type == SFTP_FXP_STATUS) {
+        struct Rd r;
+        rd_init(&r, resp.data, resp.len);
+        rd_u8(&r);
+        rd_u32(&r);
+        uint32_t code = rd_u32(&r);
+        char text[64];
+        sftp_status_text(code, text, sizeof(text));
+        if (code != 0)
+            rc = tr_fail(s->tr, "sftp %s %s: %s", label, path, text);
+    } else {
+        rc = tr_fail(s->tr, "unexpected sftp response %d to %s", type, label);
+    }
+    buf_free(&resp);
+    return rc;
+}
+
+static int sftp_opendir(struct CsSftp *s, const char *path, struct Buf *handle) {
+    uint32_t id = s->next_id++;
+    struct Buf req;
+    buf_init(&req);
+    buf_put_u8(&req, SFTP_FXP_OPENDIR);
+    buf_put_u32(&req, id);
+    buf_put_sstr(&req, path);
+    struct Buf resp;
+    buf_init(&resp);
+    int type = sftp_request(s, &req, id, &resp);
+    buf_free(&req);
+    if (type < 0) {
+        buf_free(&resp);
+        return -1;
+    }
+    struct Rd r;
+    rd_init(&r, resp.data, resp.len);
+    rd_u8(&r);
+    rd_u32(&r);
+    if (type == SFTP_FXP_HANDLE) {
+        CPLUS_NULLABLE const unsigned char *h = NULL;
+        size_t hl = 0;
+        if (!rd_str(&r, &h, &hl)) {
+            buf_free(&resp);
+            return tr_fail(s->tr, "malformed sftp HANDLE");
+        }
+        buf_reset(handle);
+        buf_put(handle, h, hl);
+        buf_free(&resp);
+        return 0;
+    }
+    uint32_t code = rd_u32(&r);
+    char text[64];
+    sftp_status_text(code, text, sizeof(text));
+    int rc = tr_fail(s->tr, "sftp opendir %s: %s", path, text);
+    buf_free(&resp);
+    return rc;
+}
+
+/* Lists a directory as "mode size mtime name" lines. Returns 0 or -1. */
+static int sftp_list_dir(struct CsSftp *s, const char *path, struct Buf *text_out, int *count_out) {
+    struct Buf handle;
+    buf_init(&handle);
+    if (sftp_opendir(s, path, &handle) != 0) {
+        buf_free(&handle);
+        return -1;
+    }
+    int count = 0;
+    while (1) {
+        uint32_t id = s->next_id++;
+        struct Buf req;
+        buf_init(&req);
+        buf_put_u8(&req, SFTP_FXP_READDIR);
+        buf_put_u32(&req, id);
+        buf_put_str(&req, handle.data, handle.len);
+        struct Buf resp;
+        buf_init(&resp);
+        int type = sftp_request(s, &req, id, &resp);
+        buf_free(&req);
+        if (type < 0) {
+            buf_free(&resp);
+            sftp_close_handle(s, &handle);
+            buf_free(&handle);
+            return -1;
+        }
+        struct Rd r;
+        rd_init(&r, resp.data, resp.len);
+        rd_u8(&r);
+        rd_u32(&r);
+        if (type == SFTP_FXP_STATUS) {
+            uint32_t code = rd_u32(&r);
+            buf_free(&resp);
+            if (code == 1)
+                break;
+            sftp_close_handle(s, &handle);
+            buf_free(&handle);
+            return tr_fail(s->tr, "sftp readdir %s: status %u", path, code);
+        }
+        if (type != SFTP_FXP_NAME) {
+            buf_free(&resp);
+            sftp_close_handle(s, &handle);
+            buf_free(&handle);
+            return tr_fail(s->tr, "unexpected sftp response %d to readdir", type);
+        }
+        uint32_t cnt = rd_u32(&r);
+        for (uint32_t i = 0; i < cnt && !r.err; i++) {
+            CPLUS_NULLABLE const unsigned char *name = NULL;
+            size_t nl = 0;
+            CPLUS_NULLABLE const unsigned char *longname = NULL;
+            size_t ll = 0;
+            if (!rd_str(&r, &name, &nl) || !rd_str(&r, &longname, &ll))
+                break;
+            struct CsSftpStat st;
+            memset(&st, 0, sizeof(st));
+            sftp_parse_attrs(&r, &st);
+            char mode[11];
+            uint32_t p = st.have_perms ? st.perms : 0;
+            mode[0] = (p & 040000u) ? 'd' : '-';
+            mode[1] = (p & 0400u) ? 'r' : '-';
+            mode[2] = (p & 0200u) ? 'w' : '-';
+            mode[3] = (p & 0100u) ? 'x' : '-';
+            mode[4] = (p & 0040u) ? 'r' : '-';
+            mode[5] = (p & 0020u) ? 'w' : '-';
+            mode[6] = (p & 0010u) ? 'x' : '-';
+            mode[7] = (p & 0004u) ? 'r' : '-';
+            mode[8] = (p & 0002u) ? 'w' : '-';
+            mode[9] = (p & 0001u) ? 'x' : '-';
+            mode[10] = 0;
+            buf_putf(text_out, "%s %10llu %s\n", mode, (unsigned long long)st.size, name);
+            count++;
+        }
+        buf_free(&resp);
+    }
+    sftp_close_handle(s, &handle);
+    buf_free(&handle);
+    *count_out = count;
+    return 0;
+}
+
+#endif
