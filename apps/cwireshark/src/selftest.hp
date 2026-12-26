@@ -1,0 +1,975 @@
+/* cwireshark — built-in self tests (--selftest).
+ *
+ * Synthetic frames are assembled byte by byte and fed through the same
+ * dissection, filtering, pcap I/O and stream-reassembly code the CLI uses.
+ */
+#ifndef CW_SELFTEST_HP
+#define CW_SELFTEST_HP
+
+#include "common.hp"
+#include "pcap.hp"
+#include "dissect.hp"
+#include "filter.hp"
+#include "store.hp"
+#include "follow.hp"
+
+typedef struct StBuf {
+    uint8_t b[2048];
+    size_t len;
+} StBuf;
+
+static void st_init(StBuf *s) { s->len = 0; }
+static void st_u8(StBuf *s, uint8_t v) { if (s->len < sizeof(s->b)) s->b[s->len++] = v; }
+static void st_u16(StBuf *s, uint16_t v) { st_u8(s, (uint8_t)(v >> 8)); st_u8(s, (uint8_t)(v & 0xff)); }
+static void st_u24(StBuf *s, uint32_t v) { st_u8(s, (uint8_t)((v >> 16) & 0xff)); st_u8(s, (uint8_t)((v >> 8) & 0xff)); st_u8(s, (uint8_t)(v & 0xff)); }
+static void st_u32(StBuf *s, uint32_t v) { st_u16(s, (uint16_t)(v >> 16)); st_u16(s, (uint16_t)(v & 0xffff)); }
+static void st_bytes(StBuf *s, const void *p, size_t n) { size_t i; const uint8_t *q = (const uint8_t *)p; for (i = 0; i < n; i++) st_u8(s, q[i]); }
+static void st_str(StBuf *s, const char *t) { st_bytes(s, t, strlen(t)); }
+
+static uint16_t st_checksum(const uint8_t *h, size_t n) {
+    uint32_t sum = 0;
+    size_t i;
+    for (i = 0; i + 1 < n; i += 2)
+        sum += cw_rd_be16(h + i);
+    if ((n & 1u) != 0)
+        sum += (uint32_t)h[n - 1] << 8;
+    while ((sum >> 16) != 0)
+        sum = (sum & 0xffffu) + (sum >> 16);
+    return (uint16_t)(~sum & 0xffffu);
+}
+
+static const uint8_t ST_MAC_A[6] = {0x02, 0x00, 0x00, 0x00, 0x00, 0x01};
+static const uint8_t ST_MAC_B[6] = {0x02, 0x00, 0x00, 0x00, 0x00, 0x02};
+
+static void st_eth(StBuf *s, uint16_t ethertype) {
+    st_bytes(s, ST_MAC_B, 6);
+    st_bytes(s, ST_MAC_A, 6);
+    st_u16(s, ethertype);
+}
+
+static void st_vlan(StBuf *s, uint16_t vid, uint16_t inner) {
+    st_u16(s, 0x8100);
+    st_u16(s, (uint16_t)(vid & 0x0fffu));
+    st_u16(s, inner);
+}
+
+static void st_ipv4(StBuf *s, uint8_t proto, const uint8_t *src, const uint8_t *dst, uint16_t payload_len) {
+    size_t off = s->len;
+    uint16_t total = (uint16_t)(20 + payload_len);
+    uint16_t cs;
+    st_u8(s, 0x45);
+    st_u8(s, 0x00);
+    st_u16(s, total);
+    st_u16(s, 0x1c46);
+    st_u16(s, 0x4000);
+    st_u8(s, 64);
+    st_u8(s, proto);
+    st_u16(s, 0);
+    st_bytes(s, src, 4);
+    st_bytes(s, dst, 4);
+    cs = st_checksum(s->b + off, 20);
+    s->b[off + 10] = (uint8_t)(cs >> 8);
+    s->b[off + 11] = (uint8_t)(cs & 0xff);
+}
+
+static void st_ipv6(StBuf *s, uint8_t next, const uint8_t *src, const uint8_t *dst, uint16_t payload_len) {
+    st_u32(s, 0x60000000u);
+    st_u16(s, payload_len);
+    st_u8(s, next);
+    st_u8(s, 64);
+    st_bytes(s, src, 16);
+    st_bytes(s, dst, 16);
+}
+
+static void st_udp(StBuf *s, uint16_t sport, uint16_t dport, uint16_t payload_len) {
+    st_u16(s, sport);
+    st_u16(s, dport);
+    st_u16(s, (uint16_t)(8 + payload_len));
+    st_u16(s, 0);
+}
+
+static void st_tcp(StBuf *s, uint16_t sport, uint16_t dport, uint32_t seq, uint32_t ack, uint16_t flags, uint16_t window) {
+    st_u16(s, sport);
+    st_u16(s, dport);
+    st_u32(s, seq);
+    st_u32(s, ack);
+    st_u8(s, 0x50);
+    st_u8(s, (uint8_t)(flags & 0xff));
+    st_u16(s, window);
+    st_u16(s, 0);
+    st_u16(s, 0);
+}
+
+static void st_dns_name(StBuf *s, const char *name) {
+    const char *p = name;
+    while (*p != '\0') {
+        const char *dot = strchr(p, '.');
+        size_t len = dot == (const char *)0 ? strlen(p) : (size_t)(dot - p);
+        st_u8(s, (uint8_t)len);
+        st_bytes(s, p, len);
+        if (dot == (const char *)0)
+            break;
+        p = dot + 1;
+    }
+    st_u8(s, 0);
+}
+
+static void st_dns_query(StBuf *s, uint16_t id, const char *name, uint16_t qtype) {
+    st_u16(s, id);
+    st_u16(s, 0x0100);
+    st_u16(s, 1);
+    st_u16(s, 0);
+    st_u16(s, 0);
+    st_u16(s, 0);
+    st_dns_name(s, name);
+    st_u16(s, qtype);
+    st_u16(s, 1);
+}
+
+static void st_dns_response(StBuf *s, uint16_t id, const char *name, uint32_t addr_host_order) {
+    st_u16(s, id);
+    st_u16(s, 0x8180);
+    st_u16(s, 1);
+    st_u16(s, 1);
+    st_u16(s, 0);
+    st_u16(s, 0);
+    st_dns_name(s, name);
+    st_u16(s, 1);
+    st_u16(s, 1);
+    /* answer: compressed name pointer to offset 12 */
+    st_u16(s, 0xc00c);
+    st_u16(s, 1);
+    st_u16(s, 1);
+    st_u32(s, 60);
+    st_u16(s, 4);
+    st_u8(s, (uint8_t)(addr_host_order >> 24));
+    st_u8(s, (uint8_t)(addr_host_order >> 16));
+    st_u8(s, (uint8_t)(addr_host_order >> 8));
+    st_u8(s, (uint8_t)addr_host_order);
+}
+
+/* Build an Ethernet + IPv4 + UDP + DNS query frame. */
+static size_t st_frame_dns_query(StBuf *out) {
+    StBuf dns;
+    st_init(out);
+    st_init(&dns);
+    st_dns_query(&dns, 0x1234, "example.com", 1);
+    st_eth(out, 0x0800);
+    st_ipv4(out, 17, (const uint8_t *)"\x0a\x00\x00\x05", (const uint8_t *)"\x0a\x00\x00\x35", (uint16_t)(8 + dns.len));
+    st_udp(out, 53000, 53, (uint16_t)dns.len);
+    st_bytes(out, dns.b, dns.len);
+    return out->len;
+}
+
+static size_t st_frame_dns_response(StBuf *out) {
+    StBuf dns;
+    st_init(out);
+    st_init(&dns);
+    st_dns_response(&dns, 0x1234, "example.com", 0x5db8d822u); /* 93.184.216.34 */
+    st_eth(out, 0x0800);
+    st_ipv4(out, 17, (const uint8_t *)"\x0a\x00\x00\x35", (const uint8_t *)"\x0a\x00\x00\x05", (uint16_t)(8 + dns.len));
+    st_udp(out, 53, 53000, (uint16_t)dns.len);
+    st_bytes(out, dns.b, dns.len);
+    return out->len;
+}
+
+static size_t st_frame_http_get(StBuf *out, const uint8_t *src, const uint8_t *dst) {
+    const char *req = "GET /index.html HTTP/1.1\r\nHost: example.com\r\nUser-Agent: cwireshark-selftest/1.0\r\nAccept: */*\r\n\r\n";
+    size_t plen = strlen(req);
+    st_init(out);
+    st_eth(out, 0x0800);
+    st_ipv4(out, 6, src, dst, (uint16_t)(20 + plen));
+    st_tcp(out, 52344, 80, 1000, 0, 0x018, 64240); /* PSH, ACK */
+    st_str(out, req);
+    return out->len;
+}
+
+static size_t st_frame_http_response(StBuf *out, const uint8_t *src, const uint8_t *dst) {
+    const char *resp = "HTTP/1.1 200 OK\r\nServer: cwireshark-test\r\nContent-Type: text/html\r\nContent-Length: 5\r\n\r\nhello";
+    size_t plen = strlen(resp);
+    st_init(out);
+    st_eth(out, 0x0800);
+    st_ipv4(out, 6, src, dst, (uint16_t)(20 + plen));
+    st_tcp(out, 80, 52344, 5000, 1078, 0x018, 65535);
+    st_str(out, resp);
+    return out->len;
+}
+
+static size_t st_frame_tcp_syn(StBuf *out, const uint8_t *src, const uint8_t *dst, uint16_t sport, uint16_t dport, uint32_t seq) {
+    st_init(out);
+    st_eth(out, 0x0800);
+    st_ipv4(out, 6, src, dst, 20);
+    st_tcp(out, sport, dport, seq, 0, 0x002, 64240);
+    return out->len;
+}
+
+static size_t st_frame_tls_client_hello(StBuf *out) {
+    const char *sni = "api.example.com";
+    const char *alpn = "h2";
+    size_t sni_len = strlen(sni);
+    size_t alpn_len = strlen(alpn);
+    size_t sni_list = 2 + 1 + 2 + sni_len;
+    size_t sni_ext = 4 + sni_list;
+    size_t alpn_list = 2 + 1 + alpn_len;
+    size_t alpn_ext = 4 + alpn_list;
+    size_t exts = sni_ext + alpn_ext;
+    size_t hs_body = 2 + 32 + 1 + 2 + 2 + 1 + 1 + 2 + exts;
+    size_t record_len = 4 + hs_body;
+    StBuf tls;
+    st_init(out);
+    st_init(&tls);
+    st_u8(&tls, 0x16);       /* handshake */
+    st_u16(&tls, 0x0301);    /* record version TLS 1.0 */
+    st_u16(&tls, (uint16_t)record_len);
+    st_u8(&tls, 0x01);       /* ClientHello */
+    st_u24(&tls, (uint32_t)hs_body);
+    st_u16(&tls, 0x0303);
+    {
+        int k;
+        for (k = 0; k < 32; k++)
+            st_u8(&tls, (uint8_t)k);
+    }
+    st_u8(&tls, 0);          /* session id length */
+    st_u16(&tls, 2);
+    st_u16(&tls, 0x1301);
+    st_u8(&tls, 1);
+    st_u8(&tls, 0);
+    st_u16(&tls, (uint16_t)exts);
+    /* SNI */
+    st_u16(&tls, 0x0000);
+    st_u16(&tls, (uint16_t)sni_list);
+    st_u16(&tls, (uint16_t)(1 + 2 + sni_len));
+    st_u8(&tls, 0);
+    st_u16(&tls, (uint16_t)sni_len);
+    st_bytes(&tls, sni, sni_len);
+    /* ALPN */
+    st_u16(&tls, 0x0010);
+    st_u16(&tls, (uint16_t)alpn_list);
+    st_u16(&tls, (uint16_t)(1 + alpn_len));
+    st_u8(&tls, (uint8_t)alpn_len);
+    st_bytes(&tls, alpn, alpn_len);
+
+    st_eth(out, 0x0800);
+    st_ipv4(out, 6, (const uint8_t *)"\x0a\x00\x00\x05", (const uint8_t *)"\x0a\x00\x00\x0a", (uint16_t)(20 + tls.len));
+    st_tcp(out, 50123, 443, 1, 0, 0x018, 65535);
+    st_bytes(out, tls.b, tls.len);
+    return out->len;
+}
+
+static size_t st_frame_arp_request(StBuf *out) {
+    st_init(out);
+    st_eth(out, 0x0806);
+    st_u16(out, 1);
+    st_u16(out, 0x0800);
+    st_u8(out, 6);
+    st_u8(out, 4);
+    st_u16(out, 1);
+    st_bytes(out, ST_MAC_A, 6);
+    st_bytes(out, (const uint8_t *)"\x0a\x00\x00\x01", 4);
+    st_bytes(out, (const uint8_t *)"\x00\x00\x00\x00\x00\x00", 6);
+    st_bytes(out, (const uint8_t *)"\x0a\x00\x00\x02", 4);
+    return out->len;
+}
+
+static size_t st_frame_icmpv6_echo(StBuf *out) {
+    StBuf icmp;
+    uint8_t src[16] = {0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+    uint8_t dst[16] = {0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2};
+    st_init(out);
+    st_init(&icmp);
+    st_u8(&icmp, 128);
+    st_u8(&icmp, 0);
+    st_u16(&icmp, 0);
+    st_u16(&icmp, 0x4242);
+    st_u16(&icmp, 7);
+    st_bytes(&icmp, "ping", 4);
+    st_eth(out, 0x86dd);
+    st_ipv6(out, 58, src, dst, (uint16_t)icmp.len);
+    st_bytes(out, icmp.b, icmp.len);
+    return out->len;
+}
+
+static size_t st_frame_vlan_udp(StBuf *out) {
+    StBuf dns;
+    st_init(out);
+    st_init(&dns);
+    st_dns_query(&dns, 0x7777, "vlan.test", 28);
+    st_bytes(out, ST_MAC_A, 6);
+    st_bytes(out, ST_MAC_B, 6);
+    st_vlan(out, 100, 0x0800);
+    st_ipv4(out, 17, (const uint8_t *)"\x0a\x00\x00\x05", (const uint8_t *)"\x0a\x00\x00\x35", (uint16_t)(8 + dns.len));
+    st_udp(out, 53001, 53, (uint16_t)dns.len);
+    st_bytes(out, dns.b, dns.len);
+    return out->len;
+}
+
+
+static int st_write_file(const char *path, const uint8_t *data, size_t len) {
+    FILE *f = fopen(path, "wb");
+    int ok = 0;
+    if (f != (FILE *)0) {
+        if (fwrite(data, 1, len, f) == len)
+            ok = 1;
+        fclose(f);
+    }
+    return ok;
+}
+
+static int st_check(int cond, const char *what) {
+    if (!cond) {
+        fprintf(stderr, "      check failed: %s\n", what);
+        return 0;
+    }
+    return 1;
+}
+
+/* ---------------- tests ---------------- */
+
+static int st_test_pcap_roundtrip(void) {
+    char path[128];
+    char err[128];
+    PcapWriter w;
+    PcapReader r;
+    PcapPacket pkt;
+    PcapPacket out;
+    uint8_t data[6] = {1, 2, 3, 4, 5, 6};
+    int ok = 1;
+    snprintf(path, sizeof(path), "/tmp/cwireshark_selftest_%d.pcap", (int)getpid());
+    w = pcap_writer_open(path, 1, 0, err, sizeof(err));
+    ok &= st_check(!w.failed, "writer opens");
+    memset(&pkt, 0, sizeof(pkt));
+    pkt.ts_sec = 1700000000ull;
+    pkt.ts_nsec = 123456000u;
+    pkt.caplen = 6;
+    pkt.origlen = 60;
+    pkt.data = data;
+    ok &= st_check(pcap_writer_write(&w, &pkt) == 0, "write record");
+    PcapWriter_drop(&w);
+    r = pcap_reader_open(path);
+    ok &= st_check(r.fp != (FILE *)0 && r.linktype == 1, "reader opens with linktype 1");
+    memset(&out, 0, sizeof(out));
+    ok &= st_check(pcap_next(&r, &out) == 1, "read record");
+    ok &= st_check(out.ts_sec == 1700000000ull && out.ts_nsec == 123456000u, "timestamps preserved");
+    ok &= st_check(out.caplen == 6 && out.origlen == 60, "lengths preserved");
+    ok &= st_check(out.data != (uint8_t *)0 && memcmp(out.data, data, 6) == 0, "bytes preserved");
+    pcap_packet_free(&out);
+    ok &= st_check(pcap_next(&r, &out) == 0, "clean EOF");
+    PcapReader_drop(&r);
+    remove(path);
+    return ok;
+}
+
+static int st_test_pcap_bigendian(void) {
+    char path[128];
+    uint8_t be[40];
+    PcapReader r;
+    PcapPacket out;
+    int ok = 1;
+    snprintf(path, sizeof(path), "/tmp/cwireshark_selftest_be_%d.pcap", (int)getpid());
+    /* big-endian global header */
+    be[0] = 0xa1; be[1] = 0xb2; be[2] = 0xc3; be[3] = 0xd4;
+    be[4] = 0; be[5] = 2; be[6] = 0; be[7] = 4;
+    be[8] = 0; be[9] = 0; be[10] = 0; be[11] = 0;
+    be[12] = 0; be[13] = 0; be[14] = 0; be[15] = 0;
+    be[16] = 0; be[17] = 0; be[18] = 0xff; be[19] = 0xff;
+    be[20] = 0; be[21] = 0; be[22] = 0; be[23] = 1;
+    /* record: ts_sec 0x11223344, ts_usec 0x0000000a, caplen 4, origlen 4, data "abcd" */
+    be[24] = 0x11; be[25] = 0x22; be[26] = 0x33; be[27] = 0x44;
+    be[28] = 0; be[29] = 0; be[30] = 0; be[31] = 0x0a;
+    be[32] = 0; be[33] = 0; be[34] = 0; be[35] = 4;
+    be[36] = 0; be[37] = 0; be[38] = 0; be[39] = 4;
+    {
+        uint8_t full[44];
+        memcpy(full, be, 40);
+        memcpy(full + 40, "abcd", 4);
+        ok &= st_check(st_write_file(path, full, 44), "write big-endian fixture");
+    }
+    r = pcap_reader_open(path);
+    ok &= st_check(r.fp != (FILE *)0, "open big-endian pcap");
+    ok &= st_check(r.swapped == 1 && r.linktype == 1, "byte order and link type detected");
+    memset(&out, 0, sizeof(out));
+    ok &= st_check(pcap_next(&r, &out) == 1, "read big-endian record");
+    ok &= st_check(out.ts_sec == 0x11223344ull && out.ts_nsec == 10000u, "swapped timestamps");
+    ok &= st_check(out.caplen == 4 && out.data[0] == 'a' && out.data[3] == 'd', "payload bytes");
+    pcap_packet_free(&out);
+    PcapReader_drop(&r);
+    remove(path);
+    return ok;
+}
+
+static int st_test_pcapng(void) {
+    char path[128];
+    uint8_t ng[28 + 20 + 40];
+    size_t n = 0;
+    PcapReader r;
+    PcapPacket out;
+    int ok = 1;
+    snprintf(path, sizeof(path), "/tmp/cwireshark_selftest_ng_%d.pcapng", (int)getpid());
+    memset(ng, 0, sizeof(ng));
+    /* section header block: type 0x0A0D0D0A, len 28, byte-order magic 0x1A2B3C4D, version 1.0, section len -1 */
+    ng[n++] = 0x0a; ng[n++] = 0x0d; ng[n++] = 0x0d; ng[n++] = 0x0a;
+    ng[n++] = 28; ng[n++] = 0; ng[n++] = 0; ng[n++] = 0;
+    ng[n++] = 0x4d; ng[n++] = 0x3c; ng[n++] = 0x2b; ng[n++] = 0x1a;
+    ng[n++] = 1; ng[n++] = 0; ng[n++] = 0; ng[n++] = 0;
+    ng[n++] = 0xff; ng[n++] = 0xff; ng[n++] = 0xff; ng[n++] = 0xff; ng[n++] = 0xff; ng[n++] = 0xff; ng[n++] = 0xff; ng[n++] = 0xff;
+    ng[n++] = 28; ng[n++] = 0; ng[n++] = 0; ng[n++] = 0;
+    /* interface description block: type 1, len 20, linktype 1, reserved 0, snaplen 65535 */
+    ng[n++] = 1; ng[n++] = 0; ng[n++] = 0; ng[n++] = 0;
+    ng[n++] = 20; ng[n++] = 0; ng[n++] = 0; ng[n++] = 0;
+    ng[n++] = 1; ng[n++] = 0; ng[n++] = 0; ng[n++] = 0;
+    ng[n++] = 0xff; ng[n++] = 0xff; ng[n++] = 0; ng[n++] = 0;
+    ng[n++] = 20; ng[n++] = 0; ng[n++] = 0; ng[n++] = 0;
+    /* enhanced packet block: type 6, len 40, ifid 0, ts_high 0, ts_low 1000000, caplen 8, origlen 8, data 8 bytes */
+    ng[n++] = 6; ng[n++] = 0; ng[n++] = 0; ng[n++] = 0;
+    ng[n++] = 40; ng[n++] = 0; ng[n++] = 0; ng[n++] = 0;
+    ng[n++] = 0; ng[n++] = 0; ng[n++] = 0; ng[n++] = 0;
+    ng[n++] = 0; ng[n++] = 0; ng[n++] = 0; ng[n++] = 0;
+    ng[n++] = 0x40; ng[n++] = 0x42; ng[n++] = 0x0f; ng[n++] = 0; /* 1000000 */
+    ng[n++] = 8; ng[n++] = 0; ng[n++] = 0; ng[n++] = 0;
+    ng[n++] = 8; ng[n++] = 0; ng[n++] = 0; ng[n++] = 0;
+    ng[n++] = 'a'; ng[n++] = 'b'; ng[n++] = 'c'; ng[n++] = 'd'; ng[n++] = 'e'; ng[n++] = 'f'; ng[n++] = 'g'; ng[n++] = 'h';
+    ng[n++] = 40; ng[n++] = 0; ng[n++] = 0; ng[n++] = 0;
+    ok &= st_check(st_write_file(path, ng, n), "write pcapng fixture");
+    r = pcap_reader_open(path);
+    ok &= st_check(r.fp != (FILE *)0 && r.fmt == PCAP_FMT_PCAPNG, "pcapng detected");
+    memset(&out, 0, sizeof(out));
+    ok &= st_check(pcap_next(&r, &out) == 1, "read enhanced packet block");
+    ok &= st_check(r.linktype == 1, "interface link type from IDB");
+    ok &= st_check(out.caplen == 8 && memcmp(out.data, "abcdefgh", 8) == 0, "pcapng payload");
+    ok &= st_check(out.ts_sec == 1 && out.ts_nsec == 0, "pcapng default microsecond resolution");
+    pcap_packet_free(&out);
+    PcapReader_drop(&r);
+    remove(path);
+    return ok;
+}
+
+static int st_test_pcap_errors(void) {
+    char path[128];
+    PcapReader r;
+    char msg[128];
+    int ok = 1;
+    snprintf(path, sizeof(path), "/tmp/cwireshark_selftest_bad_%d.pcap", (int)getpid());
+    ok &= st_check(st_write_file(path, (const uint8_t *)"not a capture file at all", 25), "write garbage fixture");
+    r = pcap_reader_open(path);
+    ok &= st_check(r.fp == (FILE *)0 || r.had_error, "garbage file rejected");
+    PcapReader_drop(&r);
+    {
+        uint8_t h[24] = {0xd4, 0xc3, 0xb2, 0xa1, 2, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 1, 0, 0, 0};
+        ok &= st_check(st_write_file(path, h, 24), "write header-only pcap");
+    }
+    r = pcap_reader_open(path);
+    ok &= st_check(r.fp != (FILE *)0, "header-only pcap opens");
+    {
+        PcapPacket out;
+        memset(&out, 0, sizeof(out));
+        ok &= st_check(pcap_next(&r, &out) == 0, "empty pcap reports EOF");
+    }
+    PcapReader_drop(&r);
+    {
+        uint8_t h[40] = {0xd4, 0xc3, 0xb2, 0xa1, 2, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 1, 0, 0, 0,
+                         0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0x7f, 4, 0, 0, 0};
+        ok &= st_check(st_write_file(path, h, 40), "write bad-record fixture");
+    }
+    r = pcap_reader_open(path);
+    {
+        PcapPacket out;
+        int rc;
+        memset(&out, 0, sizeof(out));
+        rc = pcap_next(&r, &out);
+        ok &= st_check(rc == -1, "absurd record length rejected");
+        ok &= st_check(r.error[0] != '\0', "error message recorded");
+    }
+    PcapReader_drop(&r);
+    remove(path);
+    (void)msg;
+    return ok;
+}
+
+static int st_dissect_buf(const StBuf *s, uint32_t linktype, Dissect *d) {
+    dissect_packet(s->b, s->len, s->len, linktype, d);
+    return 1;
+}
+
+static int st_test_dissect_dns(void) {
+    StBuf s;
+    Dissect d;
+    int ok = 1;
+    st_frame_dns_query(&s);
+    st_dissect_buf(&s, 1, &d);
+    ok &= st_check(d.has_eth && d.has_ip && d.has_udp && d.has_dns, "DNS query layers");
+    ok &= st_check(d.ip_checksum_status == 1, "IPv4 header checksum valid");
+    ok &= st_check(strcmp(d.dns_qname, "example.com") == 0, "question name decoded");
+    ok &= st_check(d.dns_qtype == 1, "question type A");
+    ok &= st_check(strcmp(d.protocol_col, "DNS") == 0, "protocol column DNS");
+    ok &= st_check(strstr(d.info, "Standard query 0x1234 A example.com") != (char *)0, "query info");
+    ok &= st_check(strcmp(d.info, "Standard query 0x1234 A example.com") == 0, "exact query info");
+    st_frame_dns_response(&s);
+    st_dissect_buf(&s, 1, &d);
+    ok &= st_check(d.has_dns && d.dns_is_response, "DNS response");
+    ok &= st_check(strcmp(d.dns_first_a, "93.184.216.34") == 0, "A record decoded via compression pointer");
+    ok &= st_check(strcmp(d.dns_answers[0], "A 93.184.216.34 (ttl 60)") == 0, "answer summary");
+    ok &= st_check(strstr(d.info, "Standard query response 0x1234 A example.com") != (char *)0, "response info");
+    return ok;
+}
+
+static int st_test_dissect_dns_malformed(void) {
+    /* truncated DNS: header says 1 question but no bytes follow */
+    uint8_t buf[64];
+    Dissect d;
+    int ok = 1;
+    memset(buf, 0, sizeof(buf));
+    /* build: eth + ip + udp + dns 12-byte header with qdcount 1 */
+    /* reuse builder */
+    StBuf s;
+    st_init(&s);
+    st_eth(&s, 0x0800);
+    st_ipv4(&s, 17, (const uint8_t *)"\x0a\x00\x00\x05", (const uint8_t *)"\x0a\x00\x00\x35", 8 + 12);
+    st_udp(&s, 53000, 53, 12);
+    st_u16(&s, 0x1234);
+    st_u16(&s, 0x0100);
+    st_u16(&s, 1);
+    st_u16(&s, 0);
+    st_u16(&s, 0);
+    st_u16(&s, 0);
+    st_dissect_buf(&s, 1, &d);
+    ok &= st_check(d.has_dns, "malformed DNS still recognised");
+    ok &= st_check(d.malformed || d.dns_qname[0] == '\0', "malformed DNS does not invent names");
+    (void)buf;
+    return ok;
+}
+
+static int st_test_dissect_http(void) {
+    StBuf s;
+    Dissect d;
+    int ok = 1;
+    st_frame_http_get(&s, (const uint8_t *)"\x0a\x00\x00\x05", (const uint8_t *)"\x0a\x00\x00\x02");
+    st_dissect_buf(&s, 1, &d);
+    ok &= st_check(d.has_tcp && d.has_http, "HTTP request layers");
+    ok &= st_check(d.http_is_request, "request flag");
+    ok &= st_check(strcmp(d.http_method, "GET") == 0, "method");
+    ok &= st_check(strcmp(d.http_uri, "/index.html") == 0, "uri");
+    ok &= st_check(strcmp(d.http_host, "example.com") == 0, "Host header");
+    ok &= st_check(strcmp(d.http_user_agent, "cwireshark-selftest/1.0") == 0, "User-Agent header");
+    ok &= st_check(strcmp(d.protocol_col, "HTTP") == 0, "protocol column HTTP");
+    ok &= st_check(strcmp(d.info, "GET /index.html HTTP/1.1") == 0, "request info");
+    ok &= st_check(d.tcp_dport == 80 && d.tcp_sport == 52344, "TCP ports");
+    ok &= st_check(d.tcp_flags == 0x018, "TCP PSH+ACK flags");
+    st_frame_http_response(&s, (const uint8_t *)"\x0a\x00\x00\x02", (const uint8_t *)"\x0a\x00\x00\x05");
+    st_dissect_buf(&s, 1, &d);
+    ok &= st_check(!d.http_is_request && d.http_status == 200, "response status");
+    ok &= st_check(strcmp(d.http_reason, "OK") == 0, "reason phrase");
+    ok &= st_check(strcmp(d.http_server, "cwireshark-test") == 0, "Server header");
+    ok &= st_check(d.http_has_length && d.http_content_length == 5, "Content-Length");
+    ok &= st_check(strcmp(d.http_content_type, "text/html") == 0, "Content-Type");
+    ok &= st_check(strcmp(d.info, "HTTP/1.1 200 OK") == 0, "response info");
+    return ok;
+}
+
+static int st_test_dissect_tls(void) {
+    StBuf s;
+    Dissect d;
+    int ok = 1;
+    st_frame_tls_client_hello(&s);
+    st_dissect_buf(&s, 1, &d);
+    ok &= st_check(d.has_tcp && d.has_tls, "TLS layers");
+    ok &= st_check(d.tls_content_type == 22, "handshake record");
+    ok &= st_check(d.tls_handshake_type == 1, "ClientHello");
+    ok &= st_check(strcmp(d.tls_sni, "api.example.com") == 0, "SNI parsed");
+    ok &= st_check(strcmp(d.tls_alpn, "h2") == 0, "ALPN parsed");
+    ok &= st_check(strcmp(d.info, "Client Hello (SNI=api.example.com)") == 0, "TLS info");
+    ok &= st_check(strcmp(d.protocol_col, "TLS") == 0, "protocol column TLS");
+    return ok;
+}
+
+static int st_test_dissect_arp(void) {
+    StBuf s;
+    Dissect d;
+    int ok = 1;
+    st_frame_arp_request(&s);
+    st_dissect_buf(&s, 1, &d);
+    ok &= st_check(d.has_arp && !d.has_ip, "ARP layer");
+    ok &= st_check(d.arp_op == 1, "ARP request opcode");
+    ok &= st_check(strcmp(d.info, "Who has 10.0.0.2? Tell 10.0.0.1") == 0, "ARP info");
+    ok &= st_check(strcmp(d.protocol_col, "ARP") == 0, "ARP protocol column");
+    return ok;
+}
+
+static int st_test_dissect_icmpv6(void) {
+    StBuf s;
+    Dissect d;
+    int ok = 1;
+    st_frame_icmpv6_echo(&s);
+    st_dissect_buf(&s, 1, &d);
+    ok &= st_check(d.has_ip && d.ip_is_v6, "IPv6 layer");
+    ok &= st_check(d.has_icmp6 && d.icmp_type == 128 && d.icmp_code == 0, "ICMPv6 echo request");
+    ok &= st_check(d.icmp_has_id && d.icmp_id == 0x4242 && d.icmp_seq == 7, "echo id and seq");
+    ok &= st_check(d.ip_proto == 58 && d.ip_ttl == 64, "next header and hop limit");
+    ok &= st_check(strcmp(d.protocol_col, "ICMPv6") == 0, "ICMPv6 protocol column");
+    return ok;
+}
+
+static int st_test_dissect_vlan(void) {
+    StBuf s;
+    Dissect d;
+    int ok = 1;
+    st_frame_vlan_udp(&s);
+    st_dissect_buf(&s, 1, &d);
+    ok &= st_check(d.has_vlan && d.vlan_id[0] == 100, "VLAN id 100");
+    ok &= st_check(d.has_ip && d.has_udp && d.has_dns, "inner IPv4/UDP/DNS dissected");
+    ok &= st_check(strcmp(d.dns_qname, "vlan.test") == 0 && d.dns_qtype == 28, "inner DNS question");
+    return ok;
+}
+
+static int st_test_dissect_bad_checksum(void) {
+    StBuf s;
+    Dissect d;
+    int ok = 1;
+    st_frame_dns_query(&s);
+    /* corrupt a header byte inside the IPv4 source address (offset 14 + 12) */
+    s.b[14 + 12] ^= 0xff;
+    st_dissect_buf(&s, 1, &d);
+    ok &= st_check(d.has_ip && d.ip_checksum_status == 0, "corrupted header checksum detected");
+    return ok;
+}
+
+static int st_test_dissect_fragment(void) {
+    uint8_t src[4] = {10, 0, 0, 5};
+    uint8_t dst[4] = {10, 0, 0, 2};
+    StBuf s;
+    Dissect d;
+    int ok = 1;
+    st_init(&s);
+    st_eth(&s, 0x0800);
+    /* IPv4 header with frag offset 185 (1480 bytes) and MF clear */
+    st_u8(&s, 0x45);
+    st_u8(&s, 0);
+    st_u16(&s, 20 + 8);
+    st_u16(&s, 0x1c47);
+    st_u16(&s, (uint16_t)((185 | 0x2000)));
+    st_u8(&s, 64);
+    st_u8(&s, 17);
+    st_u16(&s, 0);
+    st_bytes(&s, src, 4);
+    st_bytes(&s, dst, 4);
+    st_bytes(&s, "abcdefgh", 8);
+    st_dissect_buf(&s, 1, &d);
+    ok &= st_check(d.has_ip && d.ip_is_fragment, "fragment flag");
+    ok &= st_check(d.ip_frag_off == 1480, "fragment offset in bytes");
+    ok &= st_check(!d.has_udp && strstr(d.info, "Fragmented") != (char *)0, "non-first fragment not dissected as UDP");
+    return ok;
+}
+
+static int st_test_dissect_loopback(void) {
+    StBuf s;
+    Dissect d;
+    int ok = 1;
+    /* DLT_NULL: 4-byte host-order AF_INET (2) + IPv4 + UDP + DNS */
+    StBuf inner;
+    st_init(&s);
+    st_init(&inner);
+    {
+        StBuf dns;
+        st_init(&dns);
+        st_dns_query(&dns, 0x2222, "loop.test", 1);
+        st_ipv4(&inner, 17, (const uint8_t *)"\x7f\x00\x00\x01", (const uint8_t *)"\x7f\x00\x00\x01", (uint16_t)(8 + dns.len));
+        st_udp(&inner, 40000, 53, (uint16_t)dns.len);
+        st_bytes(&inner, dns.b, dns.len);
+    }
+    st_u8(&s, 2); st_u8(&s, 0); st_u8(&s, 0); st_u8(&s, 0);
+    st_bytes(&s, inner.b, inner.len);
+    st_dissect_buf(&s, 0, &d);
+    ok &= st_check(d.has_ip && d.has_udp && d.has_dns, "loopback DLT_NULL dissected");
+    ok &= st_check(strcmp(d.dns_qname, "loop.test") == 0, "loopback DNS name");
+    ok &= st_check(strcmp(d.ip_src[0] == 127 ? "ok" : "bad", "ok") == 0, "loopback address 127.0.0.1");
+    return ok;
+}
+
+/* Build the packet list used by filter and stream tests. */
+static void st_build_sample(PacketList *pl) {
+    StBuf s;
+    PcapPacket pkt;
+    memset(&pkt, 0, sizeof(pkt));
+    pl_init(pl, 1, 0);
+    st_frame_arp_request(&s);
+    pkt.ts_sec = 100; pkt.ts_nsec = 0; pkt.caplen = (uint32_t)s.len; pkt.origlen = (uint32_t)s.len;
+    pkt.data = (uint8_t *)cw_xmalloc(s.len); memcpy(pkt.data, s.b, s.len);
+    pl_push_owned(pl, &pkt, 1);
+    st_frame_dns_query(&s);
+    pkt.ts_sec = 100; pkt.ts_nsec = 1000000; pkt.caplen = (uint32_t)s.len; pkt.origlen = (uint32_t)s.len;
+    pkt.data = (uint8_t *)cw_xmalloc(s.len); memcpy(pkt.data, s.b, s.len);
+    pl_push_owned(pl, &pkt, 1);
+    st_frame_dns_response(&s);
+    pkt.ts_sec = 100; pkt.ts_nsec = 2000000; pkt.caplen = (uint32_t)s.len; pkt.origlen = (uint32_t)s.len;
+    pkt.data = (uint8_t *)cw_xmalloc(s.len); memcpy(pkt.data, s.b, s.len);
+    pl_push_owned(pl, &pkt, 1);
+    st_frame_http_get(&s, (const uint8_t *)"\x0a\x00\x00\x05", (const uint8_t *)"\x0a\x00\x00\x02");
+    pkt.ts_sec = 100; pkt.ts_nsec = 3000000; pkt.caplen = (uint32_t)s.len; pkt.origlen = (uint32_t)s.len;
+    pkt.data = (uint8_t *)cw_xmalloc(s.len); memcpy(pkt.data, s.b, s.len);
+    pl_push_owned(pl, &pkt, 1);
+    st_frame_http_response(&s, (const uint8_t *)"\x0a\x00\x00\x02", (const uint8_t *)"\x0a\x00\x00\x05");
+    pkt.ts_sec = 100; pkt.ts_nsec = 4000000; pkt.caplen = (uint32_t)s.len; pkt.origlen = (uint32_t)s.len;
+    pkt.data = (uint8_t *)cw_xmalloc(s.len); memcpy(pkt.data, s.b, s.len);
+    pl_push_owned(pl, &pkt, 1);
+    st_frame_tls_client_hello(&s);
+    pkt.ts_sec = 100; pkt.ts_nsec = 5000000; pkt.caplen = (uint32_t)s.len; pkt.origlen = (uint32_t)s.len;
+    pkt.data = (uint8_t *)cw_xmalloc(s.len); memcpy(pkt.data, s.b, s.len);
+    pl_push_owned(pl, &pkt, 1);
+    st_frame_icmpv6_echo(&s);
+    pkt.ts_sec = 100; pkt.ts_nsec = 6000000; pkt.caplen = (uint32_t)s.len; pkt.origlen = (uint32_t)s.len;
+    pkt.data = (uint8_t *)cw_xmalloc(s.len); memcpy(pkt.data, s.b, s.len);
+    pl_push_owned(pl, &pkt, 1);
+}
+
+static int st_filter_count(PacketList *pl, const char *expr, char *err, size_t errlen) {
+    Filter f;
+    int n = 0;
+    size_t i;
+    if (!f.compile(expr)) {
+        snprintf(err, errlen, "%s", f.error());
+        return -1;
+    }
+    for (i = 0; i < pl->count; i++) {
+        if (f.matches(&pl->items[i].fm, &pl->items[i].d))
+            n++;
+    }
+    return n;
+}
+
+static int st_test_filter(void) {
+    PacketList pl;
+    char err[256];
+    int ok = 1;
+    st_build_sample(&pl);
+    ok &= st_check(st_filter_count(&pl, "arp", err, sizeof(err)) == 1, "filter: arp");
+    ok &= st_check(st_filter_count(&pl, "dns", err, sizeof(err)) == 2, "filter: dns");
+    ok &= st_check(st_filter_count(&pl, "tcp", err, sizeof(err)) == 3, "filter: tcp");
+    ok &= st_check(st_filter_count(&pl, "udp", err, sizeof(err)) == 2, "filter: udp");
+    ok &= st_check(st_filter_count(&pl, "http", err, sizeof(err)) == 2, "filter: http");
+    ok &= st_check(st_filter_count(&pl, "tls", err, sizeof(err)) == 1, "filter: tls");
+    ok &= st_check(st_filter_count(&pl, "ipv6", err, sizeof(err)) == 1, "filter: ipv6");
+    ok &= st_check(st_filter_count(&pl, "icmpv6", err, sizeof(err)) == 1, "filter: icmpv6");
+    ok &= st_check(st_filter_count(&pl, "dst port 53", err, sizeof(err)) == 1, "filter: dst port 53");
+    ok &= st_check(st_filter_count(&pl, "port 53", err, sizeof(err)) == 2, "filter: port 53");
+    ok &= st_check(st_filter_count(&pl, "port 80", err, sizeof(err)) == 2, "filter: port 80");
+    ok &= st_check(st_filter_count(&pl, "src port 80", err, sizeof(err)) == 1, "filter: src port 80");
+    ok &= st_check(st_filter_count(&pl, "host 10.0.0.2", err, sizeof(err)) == 3, "filter: host 10.0.0.2");
+    ok &= st_check(st_filter_count(&pl, "src host 10.0.0.5", err, sizeof(err)) == 3, "filter: src host 10.0.0.5");
+    ok &= st_check(st_filter_count(&pl, "tcp.port == 443", err, sizeof(err)) == 1, "filter: tcp.port == 443");
+    ok &= st_check(st_filter_count(&pl, "tcp.port != 80", err, sizeof(err)) == 1, "filter: tcp.port != 80");
+    ok &= st_check(st_filter_count(&pl, "http.host == \"example.com\"", err, sizeof(err)) == 1, "filter: http.host ==");
+    ok &= st_check(st_filter_count(&pl, "http.host contains \"ample\"", err, sizeof(err)) == 1, "filter: http.host contains");
+    ok &= st_check(st_filter_count(&pl, "dns.qry.name == example.com", err, sizeof(err)) == 2, "filter: dns.qry.name");
+    ok &= st_check(st_filter_count(&pl, "dns.flags.response == 1", err, sizeof(err)) == 1, "filter: dns.flags.response");
+    ok &= st_filter_count(&pl, "dns.qry.type == 28", err, sizeof(err)) == 0;
+    ok &= st_check(st_filter_count(&pl, "arp or dns", err, sizeof(err)) == 3, "filter: or");
+    ok &= st_check(st_filter_count(&pl, "tcp and dns", err, sizeof(err)) == 0, "filter: and");
+    ok &= st_check(st_filter_count(&pl, "!(arp or dns)", err, sizeof(err)) == 4, "filter: not with parens");
+    ok &= st_check(st_filter_count(&pl, "not tcp", err, sizeof(err)) == 4, "filter: not");
+    ok &= st_check(st_filter_count(&pl, "tcp.flags.syn == 1", err, sizeof(err)) == 0, "filter: tcp.flags.syn == 1 (none)");
+    ok &= st_check(st_filter_count(&pl, "tcp.flags.psh == 1 && tcp.flags.ack == 1", err, sizeof(err)) == 3, "filter: psh && ack");
+    ok &= st_check(st_filter_count(&pl, "frame.len > 100", err, sizeof(err)) == 3, "filter: frame.len > 100");
+    ok &= st_check(st_filter_count(&pl, "frame.len > 200", err, sizeof(err)) == 0, "filter: frame.len > 200");
+    ok &= st_check(st_filter_count(&pl, "frame.len < 60", err, sizeof(err)) == 1, "filter: frame.len < 60");
+    ok &= st_check(st_filter_count(&pl, "frame.number <= 3", err, sizeof(err)) == 3, "filter: frame.number <=");
+    ok &= st_check(st_filter_count(&pl, "eth.src == 02:00:00:00:00:01", err, sizeof(err)) == 7, "filter: eth.src");
+    ok &= st_check(st_filter_count(&pl, "tls.handshake.extensions_server_name == api.example.com", err, sizeof(err)) == 1, "filter: TLS SNI");
+    ok &= st_check(st_filter_count(&pl, "", err, sizeof(err)) == 7, "filter: empty matches all");
+    ok &= st_check(st_filter_count(&pl, "http.request.method == GET", err, sizeof(err)) == 1, "filter: http method");
+    PacketList_drop(&pl);
+    return ok;
+}
+
+static int st_test_filter_errors(void) {
+    Filter f;
+    int ok = 1;
+    ok &= st_check(!f.compile("tcp.port == "), "reject trailing operator");
+    ok &= st_check(!f.compile("bogus.field == 1"), "reject unknown field");
+    ok &= st_check(!f.compile("(tcp"), "reject unbalanced paren");
+    ok &= st_check(!f.compile("tcp matches foo"), "reject unsupported operator");
+    ok &= st_check(!f.compile("nosuchproto"), "reject unknown protocol");
+    ok &= st_check(!f.compile("port http"), "reject non-numeric port");
+    ok &= st_check(!f.compile("host"), "reject host without value");
+    ok &= st_check(!f.compile("tcp 80"), "reject trailing token");
+    ok &= st_check(!f.compile("tcp.port == \"unterminated"), "reject unterminated string");
+    ok &= st_check(f.compile("tcp.port == 80") == 1, "accept valid filter after failures");
+    ok &= st_check(f.ok(), "ok() flag");
+    ok &= st_check(!f.compile("frame.number == 1 and "), "reject dangling and");
+    return ok;
+}
+
+static int st_test_reassembly(void) {
+    /* SYN, then two data segments (second out of order), one retransmission,
+     * one out-of-order segment, and a server reply carrying the HTTP response. */
+    PacketList pl;
+    PcapPacket pkt;
+    StBuf s;
+    TcpStream *streams = (TcpStream *)0;
+    int n;
+    int vis[16];
+    int i;
+    int ok = 1;
+    const char *want = "GET /hello HTTP/1.1\r\nHost: x\r\n\r\n";
+    CWStr out;
+    uint8_t cip[4] = {10, 0, 0, 5};
+    uint8_t sip[4] = {10, 0, 0, 2};
+    pl_init(&pl, 1, 0);
+    /* 0: SYN client -> server */
+    st_frame_tcp_syn(&s, cip, sip, 40000, 80, 1000);
+    memset(&pkt, 0, sizeof(pkt));
+    pkt.ts_sec = 10; pkt.caplen = (uint32_t)s.len; pkt.origlen = (uint32_t)s.len;
+    pkt.data = (uint8_t *)cw_xmalloc(s.len); memcpy(pkt.data, s.b, s.len);
+    pl_push_owned(&pl, &pkt, 1);
+    /* 1: second half (seq 1011) arrives first (out of order) */
+    {
+        const char *part = " HTTP/1.1\r\nHost: x\r\n\r\n";
+        st_init(&s);
+        st_eth(&s, 0x0800);
+        st_ipv4(&s, 6, cip, sip, (uint16_t)(20 + strlen(part)));
+        st_tcp(&s, 40000, 80, 1011, 1, 0x018, 65535);
+        st_str(&s, part);
+        memset(&pkt, 0, sizeof(pkt));
+        pkt.ts_sec = 10; pkt.ts_nsec = 2000; pkt.caplen = (uint32_t)s.len; pkt.origlen = (uint32_t)s.len;
+        pkt.data = (uint8_t *)cw_xmalloc(s.len); memcpy(pkt.data, s.b, s.len);
+        pl_push_owned(&pl, &pkt, 1);
+    }
+    /* 2: first 10 bytes of request (seq 1001) fills the gap */
+    {
+        const char *part = "GET /hello";
+        st_init(&s);
+        st_eth(&s, 0x0800);
+        st_ipv4(&s, 6, cip, sip, (uint16_t)(20 + 10));
+        st_tcp(&s, 40000, 80, 1001, 1, 0x018, 65535);
+        st_bytes(&s, part, 10);
+        memset(&pkt, 0, sizeof(pkt));
+        pkt.ts_sec = 10; pkt.ts_nsec = 1000; pkt.caplen = (uint32_t)s.len; pkt.origlen = (uint32_t)s.len;
+        pkt.data = (uint8_t *)cw_xmalloc(s.len); memcpy(pkt.data, s.b, s.len);
+        pl_push_owned(&pl, &pkt, 1);
+    }
+    /* 3: retransmission of first segment */
+    {
+        const char *part = "GET /hello";
+        st_init(&s);
+        st_eth(&s, 0x0800);
+        st_ipv4(&s, 6, cip, sip, (uint16_t)(20 + 10));
+        st_tcp(&s, 40000, 80, 1001, 1, 0x018, 65535);
+        st_bytes(&s, part, 10);
+        memset(&pkt, 0, sizeof(pkt));
+        pkt.ts_sec = 10; pkt.ts_nsec = 3000; pkt.caplen = (uint32_t)s.len; pkt.origlen = (uint32_t)s.len;
+        pkt.data = (uint8_t *)cw_xmalloc(s.len); memcpy(pkt.data, s.b, s.len);
+        pl_push_owned(&pl, &pkt, 1);
+    }
+    /* 4: server reply */
+    {
+        const char *part = "HTTP/1.1 200 OK\r\n\r\nhi";
+        st_init(&s);
+        st_eth(&s, 0x0800);
+        st_ipv4(&s, 6, sip, cip, (uint16_t)(20 + strlen(part)));
+        st_tcp(&s, 80, 40000, 5000, 1030, 0x018, 65535);
+        st_str(&s, part);
+        memset(&pkt, 0, sizeof(pkt));
+        pkt.ts_sec = 10; pkt.ts_nsec = 4000; pkt.caplen = (uint32_t)s.len; pkt.origlen = (uint32_t)s.len;
+        pkt.data = (uint8_t *)cw_xmalloc(s.len); memcpy(pkt.data, s.b, s.len);
+        pl_push_owned(&pl, &pkt, 1);
+    }
+    for (i = 0; i < (int)pl.count; i++)
+        vis[i] = i;
+    n = tcp_streams_build(&pl, vis, (int)pl.count, &streams);
+    ok &= st_check(n == 1, "one TCP stream");
+    ok &= st_check(streams[0].packets == 5, "stream packet count");
+    ok &= st_check(streams[0].client_is_a == 0, "client detected from SYN (10.0.0.5 sorts after 10.0.0.2)");
+    ok &= st_check(streams[0].buf_b.len == strlen(want), "reassembled client length");
+    ok &= st_check(memcmp(streams[0].buf_b.data, want, strlen(want)) == 0, "reassembled client bytes");
+    ok &= st_check(streams[0].buf_a.len == strlen("HTTP/1.1 200 OK\r\n\r\nhi"), "server reply length");
+    cwstr_init(&out);
+    follow_render(&streams[0], 0, 0, &out);
+    ok &= st_check(strstr(out.data, "Follow: TCP stream 0") != (char *)0, "follow header");
+    ok &= st_check(strstr(out.data, "[client -> server]") != (char *)0, "client direction");
+    ok &= st_check(strstr(out.data, "GET /hello HTTP/1.1") != (char *)0, "follow text");
+    ok &= st_check(strstr(out.data, "HTTP/1.1 200 OK") != (char *)0, "follow reply");
+    cwstr_free(&out);
+    cwstr_init(&out);
+    follow_render(&streams[0], 0, 1, &out);
+    ok &= st_check(strstr(out.data, "47 45 54") != (char *)0, "follow hex mode");
+    cwstr_free(&out);
+    tcp_streams_free(streams, n);
+    PacketList_drop(&pl);
+    return ok;
+}
+
+static int st_test_dns_name_decode(void) {
+    /* example.com at offset 0 followed by a pointer back to it */
+    uint8_t buf[32];
+    char out[64];
+    size_t used = 0;
+    int ok = 1;
+    size_t n = 0;
+    buf[n++] = 7; memcpy(buf + n, "example", 7); n += 7;
+    buf[n++] = 3; memcpy(buf + n, "com", 3); n += 3;
+    buf[n++] = 0;
+    buf[n++] = 0xc0; buf[n++] = 0x00;
+    ok &= st_check(dns_read_name(buf, n, 0, out, sizeof(out), &used) == 1 && strcmp(out, "example.com") == 0 && used == 13, "plain label name");
+    ok &= st_check(dns_read_name(buf, n, 13, out, sizeof(out), &used) == 1 && strcmp(out, "example.com") == 0 && used == 2, "compression pointer name");
+    /* pointer loop must be rejected */
+    buf[0] = 0xc0; buf[1] = 0x00;
+    ok &= st_check(dns_read_name(buf, n, 0, out, sizeof(out), &used) == 0, "pointer loop rejected");
+    /* truncated label rejected */
+    buf[0] = 9; buf[1] = 'a'; buf[2] = 'b'; buf[3] = 0;
+    ok &= st_check(dns_read_name(buf, 4, 0, out, sizeof(out), &used) == 0, "truncated label rejected");
+    return ok;
+}
+
+static int st_test_json_escape(void) {
+    CWStr s;
+    int ok = 1;
+    cwstr_init(&s);
+    cwstr_json(&s, "a\"b\\c\nd");
+    ok &= st_check(strcmp(s.data, "\"a\\\"b\\\\c\\nd\"") == 0, "JSON escaping");
+    cwstr_free(&s);
+    return ok;
+}
+
+typedef struct StCase {
+    const char *name;
+    int (*fn)(void);
+} StCase;
+
+static int cw_selftest_run(void) {
+    static const StCase cases[] = {
+        {"pcap_roundtrip", st_test_pcap_roundtrip},
+        {"pcap_bigendian", st_test_pcap_bigendian},
+        {"pcapng_read", st_test_pcapng},
+        {"pcap_errors", st_test_pcap_errors},
+        {"dissect_dns", st_test_dissect_dns},
+        {"dissect_dns_malformed", st_test_dissect_dns_malformed},
+        {"dissect_http", st_test_dissect_http},
+        {"dissect_tls", st_test_dissect_tls},
+        {"dissect_arp", st_test_dissect_arp},
+        {"dissect_icmpv6", st_test_dissect_icmpv6},
+        {"dissect_vlan", st_test_dissect_vlan},
+        {"dissect_bad_checksum", st_test_dissect_bad_checksum},
+        {"dissect_fragment", st_test_dissect_fragment},
+        {"dissect_loopback", st_test_dissect_loopback},
+        {"filter_expressions", st_test_filter},
+        {"filter_errors", st_test_filter_errors},
+        {"tcp_reassembly", st_test_reassembly},
+        {"dns_name_decode", st_test_dns_name_decode},
+        {"json_escape", st_test_json_escape},
+    };
+    size_t i;
+    int pass = 0;
+    int fail = 0;
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        int ok = cases[i].fn();
+        if (ok) {
+            pass++;
+            printf("ok   %s\n", cases[i].name);
+        } else {
+            fail++;
+            printf("FAIL %s\n", cases[i].name);
+        }
+    }
+    printf("\nselftest: %d passed, %d failed, %zu total\n", pass, fail, sizeof(cases) / sizeof(cases[0]));
+    return fail == 0 ? 0 : 1;
+}
+
+#endif

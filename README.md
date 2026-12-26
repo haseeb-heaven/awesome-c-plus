@@ -2,8 +2,7 @@
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 ![C+](https://img.shields.io/badge/C%2B-v0.3.3--alpha-6e40c9.svg)
-![Projects: 68](https://img.shields.io/badge/projects-68-brightgreen.svg)
-![Projects: 68](https://img.shields.io/badge/projects-68-brightgreen.svg)
+![Projects: 69](https://img.shields.io/badge/projects-69-brightgreen.svg)
 
 ![Release: v1.0.0](https://img.shields.io/badge/release-v1.0.0-blue.svg)
 ![Platform: macOS | Linux | Windows](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey.svg)
@@ -98,7 +97,7 @@ accept `--selftest` to run headless.
 - **Memory safety without a rewrite.** C+ adds deterministic RAII/`drop()`
   cleanup, nullability annotations and a static safety analyser on top of C, and
   still compiles through the host Clang/LLVM backend to native binaries.
-- **Built for real apps, not just demos.** These 68 projects exercise the
+- **Built for real apps, not just demos.** These 69 projects exercise the
   language across parsers, databases, servers, TUIs, native macOS apps, games
   and WebAssembly — with numbers to prove they hold up.
 - **Optional zero-heap stdlib.** When you want C++-style containers
@@ -107,7 +106,7 @@ accept `--selftest` to run headless.
 
 ## Projects
 
-68 projects — 61 under `apps/` and 7 under `games/` — all ✅ shipped, each with a
+69 projects — 62 under `apps/` and 7 under `games/` — all ✅ shipped, each with a
 release build, tests and screenshots (the four newest games ship tests through the
 WASM smoke suite in `tests/wasm/`).
 
@@ -172,6 +171,7 @@ WASM smoke suite in `tests/wasm/`).
 | apps | **[cgimp](apps/cgimp/README.md)** | Layered raster image editor: selection, brushes, transforms, filters, undo/redo, PNG/JPEG/BMP IO — SDL3 GUI + headless CLI | Filter/transform latency vs ImageMagick on 960×600 and 1920×1080 | ✅ shipped |
 | apps | **[cblender](apps/cblender/README.md)** | 3D modelling and rendering studio: mesh primitives, extrude / bevel / chamfer editing, transforms, materials, lights, camera, OBJ import/export, undo/redo, software viewport (shaded / wireframe) and BVH ray tracer to PNG | Raster viewport frame rate, ray-trace time, mesh edit latency | ✅ shipped |
 | apps | **[cpostman](apps/cpostman/README.md)** | API development studio: SDL3 HTTP client with collections, environments, auth helpers, history and curl export | End-to-end request latency vs `curl`; request-layer throughput | ✅ shipped |
+| apps | **[cwireshark](apps/cwireshark/README.md)** | Network packet analyzer: pcap/pcapng, live BPF/AF_PACKET capture, Ethernet/IP/TCP/UDP/ICMP/ARP/DNS/HTTP/TLS dissection, Wireshark-style display filters, three-pane TUI, TCP stream follow, statistics | Dissection + filter throughput (vs tcpdump raw read) | ✅ shipped |
 | games | **[doom-cplus](games/doom-cplus/README.md)** | Real DOOM Episode 1 shareware in Modern C+ (ported from R44VC0RP/bloom), SDL3 desktop + browser WASM (Play at `web/index.html?app=doom`) | Engine tics per second, binary size, RSS | ✅ shipped |
 | games | **[last-drop](games/last-drop/README.md)** | Port of rohit's Last Drop: slingshot, heartbeat ring, blood flood, 3 bosses | Frame rate / frame time at target resolution | ✅ shipped |
 | apps | **[tic-tac-toe](apps/tic-tac-toe/README.md)** | SDL3 + WASM tic-tac-toe: drawn board, animated X/O strokes, mouse + keyboard, Easy / Medium / Impossible (perfect minimax) AI and scoreboard | Render frame rate and perfect-play AI correctness | ✅ shipped |
@@ -374,6 +374,8 @@ One horizontal reel per group — each cell links to the project README. The row
 <td align="center" valign="top"><a href="apps/cblender/README.md"><img src="docs/screenshots/cblender/cblender-edit-mode.png" width="420" alt="cblender edit mode: a picked face extruded and bevelled with vertex and edge overlay"></a><br><b>cblender</b><br><sub>edit mode: pick a face, extrude and bevel</sub></td>
 <td align="center" valign="top"><a href="apps/cblender/README.md"><img src="docs/screenshots/cblender/cblender-render-preview.png" width="420" alt="cblender showing a 960x720 ray-traced render with shadows inside the editor"></a><br><b>cblender</b><br><sub>BVH ray-traced still with shadows</sub></td>
 <td align="center" valign="top"><a href="apps/cpostman/README.md"><img src="docs/screenshots/cpostman/studio.png" width="420" alt="cpostman studio window: collections and history sidebar, GET {{baseUrl}}/users request with a 200 OK badge and a pretty-printed JSON response"></a><br><b>cpostman</b><br><sub>API development studio: SDL3 HTTP client with collections, environments and curl export</sub></td>
+<td align="center" valign="top"><a href="apps/cwireshark/README.md"><img src="docs/screenshots/cwireshark/tui-main.png" width="420" alt="cwireshark TUI with packet list, protocol detail tree and hex bytes"></a><br><b>cwireshark</b><br><sub>three-pane packet analyzer TUI</sub></td>
+<td align="center" valign="top"><a href="apps/cwireshark/README.md"><img src="docs/screenshots/cwireshark/tui-follow.png" width="420" alt="cwireshark following a reassembled HTTP TCP stream"></a><br><b>cwireshark</b><br><sub>follow TCP stream (reassembled HTTP)</sub></td>
 </tr>
 <tr>
 <td align="center" valign="top"><a href="apps/cwriter/README.md"><img src="docs/screenshots/cwriter/cwriter-window.png" width="420" alt="cwriter editing the C+ Writer Field Guide in its SDL3 window"></a><br><b>cwriter</b><br><sub>rich-text document editor</sub></td>
@@ -475,6 +477,7 @@ baseline details.
 | **caudacity** | 30 s stereo 44.1 kHz: **gain 1.13 ms** (26,643 xRT), normalize 5.62 ms, reverse 2.36 ms, WAV16 encode/decode 21.2/5.5 ms, peaking EQ 78.6 ms | Python loop +3 dB 2,586 ms (**2,288x slower**); ffmpeg end-to-end WAV→WAV +3 dB 282 ms (107 xRT) vs caudacity in-process 26.7 ms (1,124 xRT) | [results](benchmarks/caudacity/results.md) |
 | **cgimp** | PNG decode+encode 960×600 **47.6 ms**; gaussian blur σ=2 **99.5 ms**; rotate 90° **58.8 ms**; blur σ=3 1920×1080 **275.8 ms**; `--selftest` (77 checks) 14.9 ms; GUI first frame 106.8 ms | ImageMagick (`magick`) 148.5 ms / 1,070.2 ms / 279.1 ms / 7,766.5 ms (**1.4×–28× faster**); JPEG encode 29.0 ms vs 20.6 ms (**1.4× slower**); binary 385,912 B | [results](benchmarks/cgimp/results.md) |
 | **cblender** | Software viewport **35 ms/frame (28 fps) at 960×640** (Phong per pixel, 1,070-triangle studio scene); BVH ray tracer **64× faster** than brute force (480×320 in 72 ms); extrude / bevel / chamfer **0.2–0.4 µs** | Pure-Python ray-triangle reference on the same scene is ≈ 2,300× slower than the C+ BVH tracer | [results](benchmarks/cblender/results.md) |
+| **cwireshark** | 200k packets (25.9 MB): dissect + table **0.698 s** (286,477 pkt/s, 37.1 MB/s); dissect + filter 0.775 s (258,170 pkt/s); fields export 1.437 s; JSON 50k 0.411 s | `tcpdump -r -nn -w /dev/null` raw read 0.043 s (4.67 M pkt/s) — cwireshark is slower, as it dissects every packet; tshark not installed | [results](benchmarks/cwireshark/results.md) |
 | **doom-cplus** | **1219 tics/s** on E1M1 (0.82 ms/tic, 35× realtime at 35 Hz); 991–1957 tics/s across maps; binary 164.9 KiB | Peak RSS 23.2 MiB (proof run) / 32.8 MiB (SDL3 host) | [results](benchmarks/doom-cplus/results.md) |
 | **last-drop** | **89 fps** (11.18 ms) at 300 frames → 82 fps at 600 → **92 fps** (10.93 ms) at 1200, 960×600 software 3D renderer + blood flood mesh | — | [results](benchmarks/last-drop/results.md) |
 | **formula-cplus** | **80–134 fps** (12.5–7.5 ms/frame) for 20 cars + software 3D renderer across all 5 circuits; physics **0.03 ms/frame**; binary 441 KB, RSS 15.9 MB | — | [results](benchmarks/formula-cplus/results.md) |

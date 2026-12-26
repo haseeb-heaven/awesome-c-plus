@@ -1,0 +1,96 @@
+/* cwireshark — packet store.
+ *
+ * PacketList owns the captured packets (PacketRec: frame metadata, raw bytes
+ * and the dissected view) and frees them through drop().
+ */
+#ifndef CW_STORE_HP
+#define CW_STORE_HP
+
+#include "common.hp"
+#include "pcap.hp"
+#include "dissect.hp"
+#include "filter.hp"
+
+typedef struct PacketRec {
+    FrameMeta fm;
+    uint8_t *data;
+    uint32_t caplen;
+    Dissect d;
+} PacketRec;
+
+resource struct PacketList {
+    PacketRec *items;
+    size_t count;
+    size_t cap;
+    uint32_t linktype;
+    int nano;
+};
+
+void PacketList_drop(PacketList *self) {
+    size_t i;
+    for (i = 0; i < self->count; i++) {
+        if (self->items[i].data != (uint8_t *)0)
+            free(self->items[i].data);
+    }
+    if (self->items != (PacketRec *)0)
+        free(self->items);
+    self->items = (PacketRec *)0;
+    self->count = 0;
+    self->cap = 0;
+}
+
+static void pl_init(PacketList *pl, uint32_t linktype, int nano) {
+    pl->items = (PacketRec *)0;
+    pl->count = 0;
+    pl->cap = 0;
+    pl->linktype = linktype;
+    pl->nano = nano;
+}
+
+/* Take ownership of pkt->data and dissect it immediately. */
+static PacketRec *pl_push_owned(PacketList *pl, PcapPacket *pkt, uint32_t linktype) {
+    PacketRec *rec;
+    if (pl->count == pl->cap) {
+        pl->cap = pl->cap == 0 ? 64 : pl->cap * 2;
+        pl->items = (PacketRec *)cw_xrealloc(pl->items, pl->cap * sizeof(PacketRec));
+    }
+    rec = &pl->items[pl->count];
+    memset(rec, 0, sizeof(*rec));
+    rec->fm.number = (uint32_t)(pl->count + 1);
+    rec->fm.ts_sec = pkt->ts_sec;
+    rec->fm.ts_nsec = pkt->ts_nsec;
+    rec->fm.caplen = pkt->caplen;
+    rec->fm.wirelen = pkt->origlen;
+    rec->fm.linktype = linktype;
+    rec->data = pkt->data;
+    pkt->data = (uint8_t *)0;
+    rec->caplen = pkt->caplen;
+    dissect_packet(rec->data, rec->caplen, rec->fm.wirelen, linktype, &rec->d);
+    pl->count++;
+    return rec;
+}
+
+/* Indices of packets matching the filter (NULL or empty filter matches all). */
+static int *pl_visible(const PacketList *pl, const Filter *f, int *out_count) {
+    int *idx = (int *)cw_xmalloc((pl->count == 0 ? 1 : pl->count) * sizeof(int));
+    size_t i;
+    int n = 0;
+    for (i = 0; i < pl->count; i++) {
+        const PacketRec *rec = &pl->items[i];
+        if (f == (const Filter *)0 || f->matches(&rec->fm, &rec->d))
+            idx[n++] = (int)i;
+    }
+    *out_count = n;
+    return idx;
+}
+
+static const PacketRec *pl_find_frame(const PacketList *pl, uint32_t number) {
+    size_t k;
+    for (k = 0; k < pl->count; k++) {
+        if (pl->items[k].fm.number == number)
+            return &pl->items[k];
+    }
+    return (const PacketRec *)0;
+}
+
+#endif

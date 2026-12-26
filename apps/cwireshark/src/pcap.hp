@@ -1,0 +1,391 @@
+/* cwireshark — packet capture file I/O.
+ *
+ * Reads classic libpcap files (both byte orders, microsecond and nanosecond
+ * magic) and pcapng files (IDB / EPB / SPB / obsolete PB blocks); writes
+ * classic pcap.  PcapReader and PcapWriter are resource structs: their
+ * drop() runs automatically at scope exit.
+ */
+#ifndef CW_PCAP_HP
+#define CW_PCAP_HP
+
+#include "common.hp"
+
+#define PCAP_MAX_CAPLEN (64u * 1024u * 1024u)
+#define PCAP_MAX_NG_IFACES 16
+
+typedef struct PcapPacket {
+    uint64_t ts_sec;
+    uint32_t ts_nsec;
+    uint32_t caplen;
+    uint32_t origlen;
+    uint8_t *data;
+} PcapPacket;
+
+enum { PCAP_FMT_CLASSIC = 1, PCAP_FMT_PCAPNG = 2 };
+
+resource struct PcapReader {
+    FILE *fp;
+    int fmt;
+    int swapped;
+    int nano;
+    uint32_t linktype;
+    uint32_t snaplen;
+    uint32_t ng_if_count;
+    uint32_t ng_if_linktype[PCAP_MAX_NG_IFACES];
+    uint32_t ng_if_units[PCAP_MAX_NG_IFACES];
+    uint64_t ng_if_offset[PCAP_MAX_NG_IFACES];
+    uint64_t packets;
+    uint64_t bytes;
+    char error[256];
+    int had_error;
+};
+
+void PcapReader_drop(PcapReader *self) {
+    if (self->fp != (FILE *)0) {
+        fclose(self->fp);
+        self->fp = (FILE *)0;
+    }
+}
+
+static uint32_t pcap_rd32(const uint8_t *b, int swapped) {
+    uint32_t v = cw_rd_le32(b);
+    return swapped ? cw_swap32(v) : v;
+}
+
+static uint16_t pcap_rd16(const uint8_t *b, int swapped) {
+    uint16_t v = cw_rd_le16(b);
+    return swapped ? cw_swap16(v) : v;
+}
+
+static void pcap_rerror(PcapReader *r, const char *fmt, ...) {
+    va_list ap;
+    if (r->had_error)
+        return;
+    va_start(ap, fmt);
+    vsnprintf(r->error, sizeof(r->error), fmt, ap);
+    va_end(ap);
+    r->had_error = 1;
+}
+
+static PcapReader pcap_reader_open(const char *path) {
+    PcapReader r;
+    uint8_t head[24];
+    size_t got;
+    memset(&r, 0, sizeof(r));
+    r.fp = fopen(path, "rb");
+    if (r.fp == (FILE *)0) {
+        pcap_rerror(&r, "cannot open '%s': %s", path, strerror(errno));
+        return r;
+    }
+    got = fread(head, 1, 4, r.fp);
+    if (got < 4) {
+        pcap_rerror(&r, "file is too short to be a capture file");
+        return r;
+    }
+    if (head[0] == 0x0a && head[1] == 0x0d && head[2] == 0x0d && head[3] == 0x0a) {
+        r.fmt = PCAP_FMT_PCAPNG;
+        r.linktype = 0;
+        if (fseek(r.fp, 0, SEEK_SET) != 0) {
+            pcap_rerror(&r, "cannot rewind pcapng file");
+            return r;
+        }
+        return r;
+    }
+    if (head[0] == 0xd4 && head[1] == 0xc3 && head[2] == 0xb2 && head[3] == 0xa1) {
+        r.fmt = PCAP_FMT_CLASSIC;
+        r.swapped = 0;
+    } else if (head[0] == 0xa1 && head[1] == 0xb2 && head[2] == 0xc3 && head[3] == 0xd4) {
+        r.fmt = PCAP_FMT_CLASSIC;
+        r.swapped = 1;
+    } else if (head[0] == 0x4d && head[1] == 0x3c && head[2] == 0xb2 && head[3] == 0xa1) {
+        r.fmt = PCAP_FMT_CLASSIC;
+        r.swapped = 0;
+        r.nano = 1;
+    } else if (head[0] == 0xa1 && head[1] == 0xb2 && head[2] == 0x3c && head[3] == 0x4d) {
+        r.fmt = PCAP_FMT_CLASSIC;
+        r.swapped = 1;
+        r.nano = 1;
+    } else {
+        pcap_rerror(&r, "not a pcap or pcapng file (bad magic %02x%02x%02x%02x)", head[0], head[1], head[2], head[3]);
+        return r;
+    }
+    got = fread(head + 4, 1, 20, r.fp);
+    if (got < 20) {
+        pcap_rerror(&r, "truncated pcap global header");
+        return r;
+    }
+    if (pcap_rd16(head + 4, r.swapped) != 2) {
+        pcap_rerror(&r, "unsupported pcap version %u.%u", (unsigned)pcap_rd16(head + 4, r.swapped),
+                    (unsigned)pcap_rd16(head + 6, r.swapped));
+        return r;
+    }
+    r.snaplen = pcap_rd32(head + 16, r.swapped);
+    r.linktype = pcap_rd32(head + 20, r.swapped) & 0x0fffffffu;
+    return r;
+}
+
+static void pcap_packet_free(PcapPacket *p) {
+    if (p->data != (uint8_t *)0)
+        free(p->data);
+    p->data = (uint8_t *)0;
+    p->caplen = 0;
+}
+
+/* Returns 1 for a packet, 0 at clean EOF, -1 on an error (see r->error). */
+static int pcap_next(PcapReader *r, PcapPacket *out) {
+    if (r->fp == (FILE *)0)
+        return -1;
+    if (r->fmt == PCAP_FMT_CLASSIC) {
+    uint8_t rec[16];
+    size_t got = fread(rec, 1, 16, r->fp);
+    uint32_t caplen;
+    uint32_t origlen;
+    if (got == 0)
+        return 0;
+    if (got < 16) {
+        pcap_rerror(r, "truncated packet record header");
+        return -1;
+    }
+    caplen = pcap_rd32(rec + 8, r->swapped);
+    origlen = pcap_rd32(rec + 12, r->swapped);
+    if (caplen > PCAP_MAX_CAPLEN) {
+        pcap_rerror(r, "packet record claims %u captured bytes (limit %u)", (unsigned)caplen, (unsigned)PCAP_MAX_CAPLEN);
+        return -1;
+    }
+    out->ts_sec = (uint64_t)pcap_rd32(rec, r->swapped);
+    out->ts_nsec = pcap_rd32(rec + 4, r->swapped);
+    if (!r->nano)
+        out->ts_nsec *= 1000u;
+    out->caplen = caplen;
+    out->origlen = origlen;
+    out->data = (uint8_t *)cw_xmalloc(caplen == 0 ? 1 : caplen);
+    if (caplen > 0 && fread(out->data, 1, caplen, r->fp) != caplen) {
+        pcap_packet_free(out);
+        pcap_rerror(r, "truncated packet data");
+        return -1;
+    }
+    r->packets++;
+    r->bytes += origlen;
+    return 1;
+}
+
+    {
+    for (;;) {
+        uint8_t bh[8];
+        size_t got = fread(bh, 1, 8, r->fp);
+        uint32_t btype;
+        uint32_t blen;
+        uint8_t *body;
+        uint32_t bodylen;
+        uint32_t trailer;
+        if (got == 0)
+            return 0;
+        if (got < 8) {
+            pcap_rerror(r, "truncated pcapng block header");
+            return -1;
+        }
+        btype = cw_rd_le32(bh);
+        blen = cw_rd_le32(bh + 4);
+        if (blen < 12 || blen > PCAP_MAX_CAPLEN) {
+            pcap_rerror(r, "pcapng block length %u out of range", (unsigned)blen);
+            return -1;
+        }
+        bodylen = blen - 12;
+        body = (uint8_t *)cw_xmalloc(bodylen == 0 ? 1 : bodylen);
+        if ((bodylen > 0 && fread(body, 1, bodylen, r->fp) != bodylen) || fread(bh, 1, 4, r->fp) != 4) {
+            free(body);
+            pcap_rerror(r, "truncated pcapng block body");
+            return -1;
+        }
+        trailer = cw_rd_le32(bh);
+        if (trailer != blen) {
+            free(body);
+            pcap_rerror(r, "pcapng block length mismatch (%u vs %u)", (unsigned)blen, (unsigned)trailer);
+            return -1;
+        }
+        if (btype == 1u) {
+            /* Interface Description Block */
+            uint32_t idx = r->ng_if_count;
+            if (idx < PCAP_MAX_NG_IFACES) {
+                uint32_t pos = 8;
+                r->ng_if_linktype[idx] = bodylen >= 8 ? (uint32_t)cw_rd_le16(body) : 0;
+                r->ng_if_units[idx] = 1000000u;
+                r->ng_if_offset[idx] = 0;
+                while (pos + 4 <= bodylen) {
+                    uint16_t ocode = cw_rd_le16(body + pos);
+                    uint16_t olen = cw_rd_le16(body + pos + 2);
+                    pos += 4;
+                    if (pos + olen > bodylen)
+                        break;
+                    if (ocode == 9 && olen >= 1) {
+                        uint8_t resol = body[pos];
+                        if ((resol & 0x80) != 0) {
+                            uint32_t shift = (uint32_t)(resol & 0x7f);
+                            if (shift <= 30)
+                                r->ng_if_units[idx] = 1000000000u / (1u << shift);
+                            else
+                                r->ng_if_units[idx] = 1;
+                        } else if (resol <= 9) {
+                            uint32_t u = 1;
+                            uint32_t k;
+                            for (k = 0; k < resol; k++)
+                                u *= 10u;
+                            r->ng_if_units[idx] = u;
+                        }
+                    } else if (ocode == 14 && olen >= 8) {
+                        int64_t off = (int64_t)((uint64_t)cw_rd_le32(body + pos) | ((uint64_t)cw_rd_le32(body + pos + 4) << 32));
+                        r->ng_if_offset[idx] = (uint64_t)off;
+                    } else if (ocode == 0) {
+                        break;
+                    }
+                    pos += (olen + 3u) & ~3u;
+                }
+                r->ng_if_count++;
+            }
+            free(body);
+            continue;
+        }
+        if (btype == 6u || btype == 2u || btype == 3u) {
+            /* Enhanced Packet Block, obsolete Packet Block, Simple Packet Block */
+            uint32_t ifid = 0;
+            uint64_t ticks = 0;
+            uint32_t caplen = 0;
+            uint32_t origlen = 0;
+            uint32_t off = 0;
+            if (btype == 6u && bodylen >= 20) {
+                ifid = cw_rd_le32(body);
+                ticks = ((uint64_t)cw_rd_le32(body + 4) << 32) | (uint64_t)cw_rd_le32(body + 8);
+                caplen = cw_rd_le32(body + 12);
+                origlen = cw_rd_le32(body + 16);
+                off = 20;
+            } else if (btype == 2u && bodylen >= 20) {
+                ifid = cw_rd_le16(body);
+                ticks = ((uint64_t)cw_rd_le32(body + 4) << 32) | (uint64_t)cw_rd_le32(body + 8);
+                caplen = cw_rd_le32(body + 12);
+                origlen = cw_rd_le32(body + 16);
+                off = 20;
+            } else if (btype == 3u && bodylen >= 4) {
+                origlen = cw_rd_le32(body);
+                caplen = origlen;
+                if (r->ng_if_count > 0 && caplen > r->snaplen && r->snaplen > 0)
+                    caplen = r->snaplen;
+                if (caplen > bodylen - 4)
+                    caplen = bodylen - 4;
+                off = 4;
+            } else {
+                free(body);
+                continue;
+            }
+            if (caplen > PCAP_MAX_CAPLEN || off + caplen > bodylen) {
+                free(body);
+                pcap_rerror(r, "pcapng packet exceeds its block");
+                return -1;
+            }
+            out->data = (uint8_t *)cw_xmalloc(caplen == 0 ? 1 : caplen);
+            if (caplen > 0)
+                memcpy(out->data, body + off, caplen);
+            out->caplen = caplen;
+            out->origlen = origlen;
+            if (btype != 3u) {
+                uint32_t units = 1000000u;
+                uint64_t tsoff = 0;
+                if (ifid < r->ng_if_count && ifid < PCAP_MAX_NG_IFACES) {
+                    units = r->ng_if_units[ifid];
+                    tsoff = r->ng_if_offset[ifid];
+                }
+                out->ts_sec = (uint64_t)((int64_t)tsoff + (int64_t)(ticks / (units == 0 ? 1 : units)));
+                out->ts_nsec = (uint32_t)(((ticks % (units == 0 ? 1 : units)) * 1000000000ull) / (units == 0 ? 1 : units));
+            } else {
+                out->ts_sec = 0;
+                out->ts_nsec = 0;
+            }
+            if (ifid < r->ng_if_count && ifid < PCAP_MAX_NG_IFACES && r->linktype == 0)
+                r->linktype = r->ng_if_linktype[ifid];
+            free(body);
+            r->packets++;
+            r->bytes += origlen;
+            return 1;
+        }
+        free(body);
+    }
+}
+}
+
+/* ---- writer ---- */
+
+resource struct PcapWriter {
+    FILE *fp;
+    int nano;
+    int failed;
+};
+
+void PcapWriter_drop(PcapWriter *self) {
+    if (self->fp != (FILE *)0) {
+        fclose(self->fp);
+        self->fp = (FILE *)0;
+    }
+}
+
+static PcapWriter pcap_writer_open(const char *path, uint32_t linktype, int nano, char *err, size_t errlen) {
+    PcapWriter w;
+    uint8_t h[24];
+    memset(&w, 0, sizeof(w));
+    memset(h, 0, sizeof(h));
+    w.fp = fopen(path, "wb");
+    if (w.fp == (FILE *)0) {
+        if (err != (char *)0)
+            snprintf(err, errlen, "cannot create '%s': %s", path, strerror(errno));
+        w.failed = 1;
+        return w;
+    }
+    w.nano = nano;
+    if (nano) {
+        h[0] = 0x4d; h[1] = 0x3c; h[2] = 0xb2; h[3] = 0xa1;
+    } else {
+        h[0] = 0xd4; h[1] = 0xc3; h[2] = 0xb2; h[3] = 0xa1;
+    }
+    h[4] = 2; h[5] = 0; h[6] = 4; h[7] = 0;
+    h[16] = 0x00; h[17] = 0x00; h[18] = 0x04; h[19] = 0x00;
+    h[20] = (uint8_t)(linktype & 0xffu);
+    h[21] = (uint8_t)((linktype >> 8) & 0xffu);
+    h[22] = (uint8_t)((linktype >> 16) & 0xffu);
+    h[23] = (uint8_t)((linktype >> 24) & 0xffu);
+    if (fwrite(h, 1, sizeof(h), w.fp) != sizeof(h)) {
+        if (err != (char *)0)
+            snprintf(err, errlen, "cannot write pcap header to '%s'", path);
+        w.failed = 1;
+    }
+    return w;
+}
+
+static int pcap_writer_write(PcapWriter *w, const PcapPacket *p) {
+    uint8_t rec[16];
+    uint32_t frac;
+    if (w->fp == (FILE *)0 || w->failed)
+        return -1;
+    frac = w->nano ? p->ts_nsec : (p->ts_nsec / 1000u);
+    rec[0] = (uint8_t)(p->ts_sec & 0xffu);
+    rec[1] = (uint8_t)((p->ts_sec >> 8) & 0xffu);
+    rec[2] = (uint8_t)((p->ts_sec >> 16) & 0xffu);
+    rec[3] = (uint8_t)((p->ts_sec >> 24) & 0xffu);
+    rec[4] = (uint8_t)(frac & 0xffu);
+    rec[5] = (uint8_t)((frac >> 8) & 0xffu);
+    rec[6] = (uint8_t)((frac >> 16) & 0xffu);
+    rec[7] = (uint8_t)((frac >> 24) & 0xffu);
+    rec[8] = (uint8_t)(p->caplen & 0xffu);
+    rec[9] = (uint8_t)((p->caplen >> 8) & 0xffu);
+    rec[10] = (uint8_t)((p->caplen >> 16) & 0xffu);
+    rec[11] = (uint8_t)((p->caplen >> 24) & 0xffu);
+    rec[12] = (uint8_t)(p->origlen & 0xffu);
+    rec[13] = (uint8_t)((p->origlen >> 8) & 0xffu);
+    rec[14] = (uint8_t)((p->origlen >> 16) & 0xffu);
+    rec[15] = (uint8_t)((p->origlen >> 24) & 0xffu);
+    if (fwrite(rec, 1, 16, w->fp) != 16)
+        w->failed = 1;
+    if (!w->failed && p->caplen > 0 && fwrite(p->data, 1, p->caplen, w->fp) != p->caplen)
+        w->failed = 1;
+    return w->failed ? -1 : 0;
+}
+
+
+#endif
