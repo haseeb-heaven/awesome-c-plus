@@ -260,6 +260,16 @@ PROJECTS = [
         "run": "cd apps/smoo && ./build.sh && ./bin/smoo",
     },
     {
+        "id": "cdbstudio",
+        "name": "cdbstudio",
+        "category": "Desktop apps",
+        "summary": "Desktop database studio for SQLite and CSV: browse tables, run SQL, edit rows, schema/DDL, export CSV/JSON, query history.",
+        "dir": "apps/cdbstudio",
+        "screenshot": "docs/screenshots/cdbstudio/cdbstudio-live-window.png",
+        "reason": "Native SDL3 desktop window; no browser build.",
+        "run": "cd apps/cdbstudio && ./build.sh && ./bin/cdbstudio --db data.db",
+    },
+    {
         "id": "cbrowser",
         "name": "cbrowser",
         "category": "Desktop apps",

@@ -1,0 +1,68 @@
+[
+  {
+    "benchmark": "CSV import (50,000 rows into SQLite)",
+    "cdbstudio_ms": 71.59,
+    "baseline": "python sqlite3 executemany",
+    "baseline_ms": 77.9,
+    "ratio": 0.92,
+    "note": "import builds a table from the CSV file and inserts inside one transaction"
+  },
+  {
+    "benchmark": "catalogue: list tables (cold start)",
+    "cdbstudio_ms": 20.03,
+    "baseline": "sqlite3 CLI .tables",
+    "baseline_ms": 8.64,
+    "ratio": 2.32,
+    "note": ""
+  },
+  {
+    "benchmark": "aggregate: GROUP BY over 50,000 rows",
+    "cdbstudio_ms": 30.96,
+    "baseline": "sqlite3 CLI",
+    "baseline_ms": 25.21,
+    "ratio": 1.23,
+    "note": ""
+  },
+  {
+    "benchmark": "query + JSON output (<=500 rows)",
+    "cdbstudio_ms": 21.36,
+    "baseline": "python sqlite3 + json",
+    "baseline_ms": 52.16,
+    "ratio": 0.41,
+    "note": ""
+  },
+  {
+    "benchmark": "export 50,000 rows to JSON file",
+    "cdbstudio_ms": 79.99,
+    "baseline": "python sqlite3 + json",
+    "baseline_ms": 154.56,
+    "ratio": 0.52,
+    "note": ""
+  },
+  {
+    "benchmark": "CSV counted through SQL (in-memory import)",
+    "cdbstudio_ms": 68.47,
+    "baseline": "python csv.reader count",
+    "baseline_ms": 67.02,
+    "ratio": 1.02,
+    "note": ""
+  },
+  {
+    "benchmark": "CSV update + atomic write-back",
+    "cdbstudio_ms": 103.31,
+    "baseline": "python csv read+rewrite",
+    "baseline_ms": 83.09,
+    "ratio": 1.24,
+    "note": ""
+  },
+  {
+    "benchmark": "headless GUI frame render (1536x1020 BMP)",
+    "cdbstudio_ms": 34.72,
+    "note": "cold process, includes SDL surface + drawing"
+  },
+  {
+    "benchmark": "engine selftest (16 checks)",
+    "cdbstudio_ms": 17.29,
+    "note": "16 in-process engine checks"
+  }
+]

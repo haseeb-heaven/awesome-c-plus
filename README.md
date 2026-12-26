@@ -2,7 +2,7 @@
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 ![C+](https://img.shields.io/badge/C%2B-v0.3.3--alpha-6e40c9.svg)
-![Projects: 64](https://img.shields.io/badge/projects-64-brightgreen.svg)
+![Projects: 65](https://img.shields.io/badge/projects-65-brightgreen.svg)
 ![Release: v1.0.0](https://img.shields.io/badge/release-v1.0.0-blue.svg)
 ![Platform: macOS | Linux | Windows](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey.svg)
 
@@ -96,7 +96,7 @@ accept `--selftest` to run headless.
 - **Memory safety without a rewrite.** C+ adds deterministic RAII/`drop()`
   cleanup, nullability annotations and a static safety analyser on top of C, and
   still compiles through the host Clang/LLVM backend to native binaries.
-- **Built for real apps, not just demos.** These 64 projects exercise the
+- **Built for real apps, not just demos.** These 65 projects exercise the
   language across parsers, databases, servers, TUIs, native macOS apps, games
   and WebAssembly — with numbers to prove they hold up.
 - **Optional zero-heap stdlib.** When you want C++-style containers
@@ -105,7 +105,7 @@ accept `--selftest` to run headless.
 
 ## Projects
 
-64 projects — 57 under `apps/` and 7 under `games/` — all ✅ shipped, each with a
+65 projects — 58 under `apps/` and 7 under `games/` — all ✅ shipped, each with a
 release build, tests and screenshots (the four newest games ship tests through the
 WASM smoke suite in `tests/wasm/`).
 
@@ -123,6 +123,7 @@ WASM smoke suite in `tests/wasm/`).
 | apps | **[cduck](apps/cduck/README.md)** | Columnar analytical SQL engine over CSV and Parquet (subset): vectorized execution, joins, GROUP BY/HAVING, window functions, EXPLAIN, CLI + embeddable C library | Query time vs SQLite/DuckDB on the same CSV | ✅ shipped |
 | apps | **[cpg](apps/cpg/README.md)** | PostgreSQL-inspired client-server database: v3 wire protocol, MVCC snapshot isolation, B-tree indexes, WAL, md5/SCRAM auth, psql-like CLI | Insert throughput and query latency vs SQLite 3 | ✅ shipped |
 | apps | **[credis](apps/credis/README.md)** | Redis-compatible in-memory data server (RESP2/RESP3, strings, lists, hashes, sets, zsets, expiry, pub/sub, MULTI/EXEC, snapshot + AOF) | `redis-benchmark` throughput vs `redis-server` 8.12.2; differential conformance against real Redis | ✅ shipped |
+| apps | **[cdbstudio](apps/cdbstudio/README.md)** | Desktop database studio for SQLite and CSV files: browse tables, run SQL, edit rows, schema/DDL, export CSV/JSON, query history (SDL3 GUI + CLI) | Query/export latency and CSV import vs `sqlite3` CLI and Python | ✅ shipped |
 | apps | **[rivet-actors](apps/rivet-actors/README.md)** | Durable realtime actor runtime | Messages/sec and recovery time with durable actors | ✅ shipped |
 | apps | **[stillroom-backend](apps/stillroom-backend/README.md)** | Minimal HTTP server | Tiny binary size and flat RSS after a post-benchmark load | ✅ shipped |
 | apps | **[cprometheus](apps/cprometheus/README.md)** | Prometheus-compatible collector: scrapes endpoints, in-memory TSDB, PromQL subset, HTTP API, web UI | Exposition parse throughput and query latency vs a Python reference parser | ✅ shipped |
@@ -347,6 +348,8 @@ One horizontal reel per group — each cell links to the project README. The row
 <td align="center" valign="top"><a href="apps/cemacs/README.md"><img src="docs/screenshots/cemacs/cemacs-editing.png" width="420" alt="cemacs Emacs-style terminal editor with split windows editing a C+ file and a Markdown note"></a><br><b>cemacs</b><br><sub>Emacs-style extensible terminal editor</sub></td>
 <td align="center" valign="top"><a href="apps/cbrowser/README.md"><img src="docs/screenshots/cbrowser/cbrowser-start.png" width="420" alt="CBrowser native AppKit browser showing its start page"></a><br><b>cbrowser</b><br><sub>native browser (CBrowser) start page</sub></td>
 <td align="center" valign="top"><a href="apps/cbrowser/README.md"><img src="docs/screenshots/cbrowser/cbrowser-local.png" width="420" alt="CBrowser toolbar, bookmarks bar, tabs and a local page rendered by WebKit"></a><br><b>cbrowser</b><br><sub>toolbar, bookmarks, tabs and a WebKit page</sub></td>
+<td align="center" valign="top"><a href="apps/cdbstudio/README.md"><img src="docs/screenshots/cdbstudio/cdbstudio-live-window.png" width="420" alt="cdbstudio desktop database studio window browsing the customers table"></a><br><b>cdbstudio</b><br><sub>SQLite + CSV database studio</sub></td>
+<td align="center" valign="top"><a href="apps/cdbstudio/README.md"><img src="docs/screenshots/cdbstudio/cdbstudio-sql.png" width="420" alt="cdbstudio SQL editor with a joined result grid"></a><br><b>cdbstudio</b><br><sub>SQL editor with result grid</sub></td>
 <td align="center" valign="top"><a href="apps/macos-launcher/README.md"><img src="docs/screenshots/macos-launcher/macos-launcher-query.png" width="420" alt="macos-launcher AppKit panel with the fuzzy query chr showing matching applications"></a><br><b>macos-launcher</b><br><sub>Spotlight-style fuzzy hotkey launcher</sub></td>
 <td align="center" valign="top"><a href="apps/theos-reader/README.md"><img src="docs/screenshots/theos-reader/theos-reader.png" width="420" alt="theos-reader reading the sample book"></a><br><b>theos-reader</b><br><sub>fast memory-mapped reader</sub></td>
 <td align="center" valign="top"><a href="apps/theos-reader/README.md"><img src="docs/screenshots/theos-reader/theos-reader-search.png" width="420" alt="search highlight for “fuzzy”"></a><br><b>theos-reader</b><br><sub>search highlight for “fuzzy”</sub></td>
@@ -449,6 +452,7 @@ baseline details.
 | **cbrowser** | Native AppKit + WKWebView with bookmarks/find/zoom; `--selftest` **106.8 ms** (18 checks); GUI cold start **2,998.1 ms**; idle CPU **0.0 %**; idle RSS 26,672 KB | Binary 196,328 B; WebKit renders in its own content process | [results](benchmarks/cbrowser/results.md) |
 | **macos-launcher** | In-process fuzzy query **10.207 µs**; cold CLI query **7.02 ms** median over 127 apps; GUI cold start 242.2 ms; idle RSS 78,624 KB | CLI time is dominated by process start | [results](benchmarks/macos-launcher/results.md) |
 | **theos-reader** | 42-row frame layout **1.981 µs** (21.2M rows/s); `--stats` 9.57 ms; GUI cold start **239.9 ms**; idle RSS 86,080 KB | Binary 123,024 B; idle CPU 4.4 % | [results](benchmarks/theos-reader/results.md) |
+| **cdbstudio** | 50k rows: CSV import **71.59 ms**, GROUP BY **30.96 ms**, query + JSON output **21.36 ms**, JSON export **79.99 ms**; headless GUI frame 34.72 ms | `sqlite3` CLI GROUP BY 25.21 ms (**1.23× slower**), cold catalogue 20.03 ms vs 8.64 ms (**2.32× slower**); Python query + JSON 52.16 ms and JSON export 154.56 ms (cdbstudio 2.4× / 1.9× faster) | [results](benchmarks/cdbstudio/results.md) |
 | **sewing-pattern** | **360.69 µs/step** — 2,772 steps/s (**~46x realtime** at 60 Hz) for 384 particles / 1,418 constraints; max stretch 1.1201; GUI cold start 316.7 ms | 20,000 steps in 7.21 s | [results](benchmarks/sewing-pattern/results.md) |
 | **cobs** | 4 s @1920x1200, 30 fps target: **118 frames**, 29.5 fps delivered, **0 dropped**, 4.57 s wall; RTMP 90 frames in 3.77 s; release binary 253,864 B | ffmpeg 9.1 avfoundation: 116 frames @3360x2100, 29.0 fps, 5.36 s wall | [results](benchmarks/cobs/results.md) |
 | **cwriter** | Markdown → HTML **157.04 ms** (189 KB, 115 pages), Markdown → `.cwd` **45.44 ms**, layout **961 ms**, render page PNG **1,625 ms**; cold start **15.0 ms** | pandoc md → HTML 7,190 ms in the same session (**faster**); binary 453,224 B | [results](benchmarks/cwriter/results.md) |
