@@ -1,0 +1,985 @@
+/* archive.hp: zip and tar(.gz) reading — DEFLATE inflate, gzip, zip central
+ * directory and ustar/pax headers — used for archive browsing and extraction.
+ */
+#ifndef CMC_ARCHIVE_HP
+#define CMC_ARCHIVE_HP
+
+#include "cmc.hp"
+
+/* ------------------------------------------------------------------ */
+/* DEFLATE (RFC 1951)                                                  */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    const unsigned char *in;
+    size_t len;
+    size_t pos;
+    uint32_t bitbuf;
+    int bitcnt;
+} CmcBits;
+
+static int cmc_bits(CmcBits *br, int n, uint32_t *out) {
+    while (br->bitcnt < n) {
+        if (br->pos >= br->len) return -1;
+        br->bitbuf |= ((uint32_t)br->in[br->pos++]) << br->bitcnt;
+        br->bitcnt += 8;
+    }
+    *out = br->bitbuf & ((1u << n) - 1u);
+    br->bitbuf >>= n;
+    br->bitcnt -= n;
+    return 0;
+}
+
+typedef struct {
+    int count[16];
+    int symbol[288];
+} CmcHuff;
+
+static void cmc_huff_build(CmcHuff *h, const int *lengths, int n) {
+    int i;
+    int offs[16];
+    for (i = 0; i < 16; i++) h->count[i] = 0;
+    for (i = 0; i < n; i++) {
+        if (lengths[i] >= 0 && lengths[i] < 16) h->count[lengths[i]]++;
+    }
+    h->count[0] = 0;
+    offs[1] = 0;
+    for (i = 1; i < 15; i++) offs[i + 1] = offs[i] + h->count[i];
+    for (i = 0; i < n; i++) {
+        if (lengths[i] > 0 && lengths[i] < 16) {
+            h->symbol[offs[lengths[i]]] = i;
+            offs[lengths[i]]++;
+        }
+    }
+}
+
+static int cmc_huff_decode(CmcBits *br, const CmcHuff *h, int *sym) {
+    int code = 0;
+    int first = 0;
+    int index = 0;
+    int len;
+    for (len = 1; len <= 15; len++) {
+        uint32_t b;
+        int count;
+        if (cmc_bits(br, 1, &b) != 0) return -1;
+        code |= (int)b;
+        count = h->count[len];
+        if (code - count < first) {
+            int idx = index + (code - first);
+            if (idx < 0 || idx >= 288) return -1;
+            *sym = h->symbol[idx];
+            return 0;
+        }
+        index += count;
+        first = (first + count) << 1;
+        code <<= 1;
+    }
+    return -1;
+}
+
+static const int CMC_LEN_BASE[29] = {3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+                                     35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258};
+static const int CMC_LEN_EXTRA[29] = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+                                      3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0};
+static const int CMC_DIST_BASE[30] = {1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
+                                      257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193,
+                                      12289, 16385, 24577};
+static const int CMC_DIST_EXTRA[30] = {0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
+                                       7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13};
+
+static int cmc_inflate_codes(CmcBits *br, CmcHuff *lit, CmcHuff *dist, Buf *out, size_t max_out) {
+    for (;;) {
+        int sym;
+        if (cmc_huff_decode(br, lit, &sym) != 0) return -1;
+        if (sym < 256) {
+            if (buf_size(out) >= max_out) return -1;
+            if (buf_putc(out, sym) != 0) return -1;
+        } else if (sym == 256) {
+            return 0;
+        } else {
+            int li = sym - 257;
+            int len;
+            int di;
+            int dlen;
+            uint32_t e;
+            size_t from;
+            int k;
+            if (li < 0 || li >= 29) return -1;
+            len = CMC_LEN_BASE[li];
+            if (CMC_LEN_EXTRA[li] > 0) {
+                if (cmc_bits(br, CMC_LEN_EXTRA[li], &e) != 0) return -1;
+                len += (int)e;
+            }
+            if (cmc_huff_decode(br, dist, &di) != 0) return -1;
+            if (di < 0 || di >= 30) return -1;
+            dlen = CMC_DIST_BASE[di];
+            if (CMC_DIST_EXTRA[di] > 0) {
+                if (cmc_bits(br, CMC_DIST_EXTRA[di], &e) != 0) return -1;
+                dlen += (int)e;
+            }
+            if ((size_t)dlen > buf_size(out)) return -1;
+            if (buf_size(out) + (size_t)len > max_out) return -1;
+            from = buf_size(out) - (size_t)dlen;
+            for (k = 0; k < len; k++) {
+                unsigned char b = buf_bytes(out)[from + (size_t)k];
+                if (buf_putc(out, (int)b) != 0) return -1;
+            }
+        }
+    }
+}
+
+/* Inflate a raw DEFLATE stream. Returns 0 on success. */
+static int cmc_inflate_raw(const unsigned char *in, size_t inlen, Buf *out, size_t max_out) {
+    CmcBits br;
+    uint32_t bfinal = 0;
+    int blocks = 0;
+    br.in = in;
+    br.len = inlen;
+    br.pos = 0;
+    br.bitbuf = 0;
+    br.bitcnt = 0;
+    while (!bfinal) {
+        uint32_t btype = 0;
+        if (++blocks > 100000) return -1;
+        if (cmc_bits(&br, 1, &bfinal) != 0) return -1;
+        if (cmc_bits(&br, 2, &btype) != 0) return -1;
+        if (btype == 0u) {
+            unsigned blen;
+            unsigned bnlen;
+            br.bitbuf = 0;
+            br.bitcnt = 0;
+            if (br.pos + 4u > br.len) return -1;
+            blen = (unsigned)br.in[br.pos] | ((unsigned)br.in[br.pos + 1] << 8);
+            bnlen = (unsigned)br.in[br.pos + 2] | ((unsigned)br.in[br.pos + 3] << 8);
+            if ((blen ^ 0xFFFFu) != bnlen) return -1;
+            br.pos += 4u;
+            if (br.pos + blen > br.len) return -1;
+            if (buf_size(out) + blen > max_out) return -1;
+            if (buf_append(out, br.in + br.pos, blen) != 0) return -1;
+            br.pos += blen;
+        } else if (btype == 1u || btype == 2u) {
+            CmcHuff lit;
+            CmcHuff dist;
+            int lengths[320];
+            int i;
+            if (btype == 1u) {
+                for (i = 0; i < 144; i++) lengths[i] = 8;
+                for (i = 144; i < 256; i++) lengths[i] = 9;
+                for (i = 256; i < 280; i++) lengths[i] = 7;
+                for (i = 280; i < 288; i++) lengths[i] = 8;
+                cmc_huff_build(&lit, lengths, 288);
+                for (i = 0; i < 30; i++) lengths[i] = 5;
+                cmc_huff_build(&dist, lengths, 30);
+            } else {
+                static const int order[19] = {16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15};
+                int clen[19];
+                int hlit;
+                int hdist;
+                int hclen;
+                CmcHuff clh;
+                int total;
+                uint32_t v;
+                if (cmc_bits(&br, 5, &v) != 0) return -1;
+                hlit = (int)v + 257;
+                if (cmc_bits(&br, 5, &v) != 0) return -1;
+                hdist = (int)v + 1;
+                if (cmc_bits(&br, 4, &v) != 0) return -1;
+                hclen = (int)v + 4;
+                if (hlit > 286 || hdist > 30) return -1;
+                for (i = 0; i < 19; i++) clen[i] = 0;
+                for (i = 0; i < hclen; i++) {
+                    if (cmc_bits(&br, 3, &v) != 0) return -1;
+                    clen[order[i]] = (int)v;
+                }
+                cmc_huff_build(&clh, clen, 19);
+                total = 0;
+                while (total < hlit + hdist) {
+                    int sym;
+                    if (cmc_huff_decode(&br, &clh, &sym) != 0) return -1;
+                    if (sym < 16) {
+                        lengths[total++] = sym;
+                    } else if (sym == 16) {
+                        int prev;
+                        int rep;
+                        if (total == 0) return -1;
+                        if (cmc_bits(&br, 2, &v) != 0) return -1;
+                        prev = lengths[total - 1];
+                        rep = 3 + (int)v;
+                        while (rep-- > 0 && total < 320) lengths[total++] = prev;
+                    } else if (sym == 17) {
+                        int rep;
+                        if (cmc_bits(&br, 3, &v) != 0) return -1;
+                        rep = 3 + (int)v;
+                        while (rep-- > 0 && total < 320) lengths[total++] = 0;
+                    } else if (sym == 18) {
+                        int rep;
+                        if (cmc_bits(&br, 7, &v) != 0) return -1;
+                        rep = 11 + (int)v;
+                        while (rep-- > 0 && total < 320) lengths[total++] = 0;
+                    } else {
+                        return -1;
+                    }
+                }
+                cmc_huff_build(&lit, lengths, hlit);
+                cmc_huff_build(&dist, lengths + hlit, hdist);
+            }
+            if (cmc_inflate_codes(&br, &lit, &dist, out, max_out) != 0) return -1;
+        } else {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+/* gunzip: skips the gzip header and inflates the member. */
+static int cmc_gunzip(const unsigned char *in, size_t inlen, Buf *out, size_t max_out) {
+    size_t p = 10;
+    unsigned flags;
+    if (inlen < 18u || in[0] != 0x1fu || in[1] != 0x8bu || in[2] != 8u) return -1;
+    flags = in[3];
+    if (flags & 4u) {
+        unsigned xlen;
+        if (p + 2u > inlen) return -1;
+        xlen = (unsigned)in[p] | ((unsigned)in[p + 1] << 8);
+        p += 2u + xlen;
+    }
+    if (flags & 8u) {
+        while (p < inlen && in[p] != 0) p++;
+        p++;
+    }
+    if (flags & 16u) {
+        while (p < inlen && in[p] != 0) p++;
+        p++;
+    }
+    if (flags & 2u) p += 2u;
+    if (p >= inlen) return -1;
+    return cmc_inflate_raw(in + p, inlen - p, out, max_out);
+}
+
+/* ------------------------------------------------------------------ */
+/* Archive entry tables                                                */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    char name[CMC_ARC_MAX];
+    long long size;
+    long long csize;
+    long long mtime;
+    unsigned long long offset;
+    unsigned int method;
+    unsigned int flags;
+    unsigned char is_dir;
+    unsigned char is_link;
+    unsigned char pad[2];
+} ArcEntry;
+
+class ArcList {
+    ArcEntry *items;
+    int count;
+    int cap;
+
+    void init(void) {
+        this->items = (ArcEntry *)0;
+        this->count = 0;
+        this->cap = 0;
+    }
+
+    void drop(void) {
+        if (this->items != (ArcEntry *)0) stdlib_release(this->items);
+        this->items = (ArcEntry *)0;
+        this->count = 0;
+        this->cap = 0;
+    }
+
+    int size(void) { return this->count; }
+
+    ArcEntry *at(int i) {
+        if (i < 0 || i >= this->count) return (ArcEntry *)0;
+        return &this->items[i];
+    }
+
+    int push(const char *name, long long size, long long csize, long long mtime,
+             unsigned long long offset, unsigned int method, unsigned int flags, int is_dir, int is_link) {
+        ArcEntry *e;
+        if (this->count >= this->cap) {
+            int next = this->cap == 0 ? 32 : this->cap * 2;
+            void *grown = stdlib_realloc(this->items, (size_t)next * sizeof(ArcEntry));
+            if (grown == (void *)0) return -1;
+            this->items = (ArcEntry *)grown;
+            this->cap = next;
+        }
+        e = &this->items[this->count];
+        memset(e, 0, sizeof(ArcEntry));
+        cmc_str_copy(e->name, sizeof(e->name), name);
+        e->size = size;
+        e->csize = csize;
+        e->mtime = mtime;
+        e->offset = offset;
+        e->method = method;
+        e->flags = flags;
+        e->is_dir = (unsigned char)is_dir;
+        e->is_link = (unsigned char)is_link;
+        this->count++;
+        return 0;
+    }
+};
+
+static unsigned long cmc_le16(const unsigned char *p) {
+    return (unsigned long)p[0] | ((unsigned long)p[1] << 8);
+}
+
+static unsigned long cmc_le32(const unsigned char *p) {
+    return (unsigned long)p[0] | ((unsigned long)p[1] << 8) | ((unsigned long)p[2] << 16) | ((unsigned long)p[3] << 24);
+}
+
+static long long cmc_dos_time(unsigned long date, unsigned long time) {
+    struct tm tm;
+    time_t t;
+    memset(&tm, 0, sizeof(tm));
+    tm.tm_year = (int)((date >> 9) & 0x7F) + 80;
+    tm.tm_mon = (int)((date >> 5) & 0x0F) - 1;
+    tm.tm_mday = (int)(date & 0x1F);
+    tm.tm_hour = (int)((time >> 11) & 0x1F);
+    tm.tm_min = (int)((time >> 5) & 0x3F);
+    tm.tm_sec = (int)((time & 0x1F) * 2);
+    t = timegm(&tm);
+    if (t < 0) return 0;
+    return (long long)t;
+}
+
+/* Archive kind by file name: 1 = zip, 2 = tar, 3 = tar.gz / tgz. */
+static int arc_kind(const char *name) {
+    size_t n;
+    if (name == (const char *)0) return 0;
+    n = strlen(name);
+    if (n >= 4u && strcasecmp(name + n - 4u, ".zip") == 0) return 1;
+    if (n >= 4u && strcasecmp(name + n - 4u, ".tar") == 0) return 2;
+    if (n >= 7u && strcasecmp(name + n - 7u, ".tar.gz") == 0) return 3;
+    if (n >= 4u && strcasecmp(name + n - 4u, ".tgz") == 0) return 3;
+    return 0;
+}
+
+static int arc_is_archive(const char *name) {
+    return arc_kind(name) != 0;
+}
+
+static int arc_parse_zip(const unsigned char *data, size_t len, ArcList *out, char *err, size_t errcap) {
+    long eocd = -1;
+    long scan;
+    unsigned long total;
+    unsigned long cd_off;
+    unsigned long p;
+    unsigned long i;
+    if (len < 22u) {
+        if (errcap > 0u) snprintf(err, errcap, "not a zip archive");
+        return -1;
+    }
+    scan = (long)len - 22;
+    {
+        long low = (long)len - 65557;
+        if (low < 0) low = 0;
+        for (; scan >= low; scan--) {
+            if (data[scan] == 0x50 && data[scan + 1] == 0x4b && data[scan + 2] == 0x05 && data[scan + 3] == 0x06) {
+                eocd = scan;
+                break;
+            }
+        }
+    }
+    if (eocd < 0) {
+        if (errcap > 0u) snprintf(err, errcap, "not a zip archive (no end-of-central-directory record)");
+        return -1;
+    }
+    total = cmc_le16(data + eocd + 10);
+    cd_off = cmc_le32(data + eocd + 16);
+    if (total == 0xFFFFu || cd_off == 0xFFFFFFFFu) {
+        if (errcap > 0u) snprintf(err, errcap, "zip64 archives are not supported");
+        return -1;
+    }
+    p = cd_off;
+    for (i = 0; i < total; i++) {
+        unsigned long nlen;
+        unsigned long xlen;
+        unsigned long clen;
+        unsigned long flags;
+        unsigned long method;
+        unsigned long csize;
+        unsigned long usize;
+        unsigned long off;
+        unsigned long ext;
+        unsigned long date;
+        unsigned long tim;
+        char name[CMC_ARC_MAX];
+        int is_dir;
+        if ((size_t)p + 46u > len || cmc_le32(data + p) != 0x02014b50u) {
+            if (errcap > 0u) snprintf(err, errcap, "corrupt zip central directory");
+            return -1;
+        }
+        flags = cmc_le16(data + p + 8);
+        method = cmc_le16(data + p + 10);
+        tim = cmc_le16(data + p + 12);
+        date = cmc_le16(data + p + 14);
+        csize = cmc_le32(data + p + 20);
+        usize = cmc_le32(data + p + 24);
+        nlen = cmc_le16(data + p + 28);
+        xlen = cmc_le16(data + p + 30);
+        clen = cmc_le16(data + p + 32);
+        ext = cmc_le32(data + p + 38);
+        off = cmc_le32(data + p + 42);
+        if (p + 46u + nlen > len) {
+            if (errcap > 0u) snprintf(err, errcap, "corrupt zip entry name");
+            return -1;
+        }
+        name[0] = 0;
+        {
+            unsigned long copy = nlen < CMC_ARC_MAX - 1u ? nlen : CMC_ARC_MAX - 1u;
+            memcpy(name, data + p + 46u, (size_t)copy);
+            name[copy] = 0;
+        }
+        if (csize == 0xFFFFFFFFu || usize == 0xFFFFFFFFu || off == 0xFFFFFFFFu) {
+            if (errcap > 0u) snprintf(err, errcap, "zip64 entry %s is not supported", name);
+            return -1;
+        }
+        is_dir = (name[0] != 0 && name[strlen(name) - 1u] == '/') ? 1 : 0;
+        if (!is_dir && ((ext >> 16) & 0170000u) == 0040000u) is_dir = 1;
+        if (out->push(name, (long long)usize, (long long)csize, cmc_dos_time(date, tim), (unsigned long long)off, (unsigned int)method, (unsigned int)flags, is_dir, 0) != 0) {
+            if (errcap > 0u) snprintf(err, errcap, "out of memory");
+            return -1;
+        }
+        p += 46u + nlen + xlen + clen;
+    }
+    return 0;
+}
+
+static unsigned long long cmc_tar_octal(const unsigned char *field, int len) {
+    unsigned long long v = 0;
+    int i = 0;
+    if (len > 0 && (field[0] & 0x80u)) {
+        /* base-256 */
+        v = (unsigned long long)(field[0] & 0x7Fu);
+        for (i = 1; i < len; i++) v = (v << 8) | (unsigned long long)field[i];
+        return v;
+    }
+    while (i < len && (field[i] == ' ' || field[i] == 0)) i++;
+    for (; i < len && field[i] >= '0' && field[i] <= '7'; i++) v = (v << 3) | (unsigned long long)(field[i] - '0');
+    return v;
+}
+
+static void cmc_tar_str(const unsigned char *field, int len, char *dst, size_t cap) {
+    int n = len;
+    while (n > 0 && (field[n - 1] == 0 || field[n - 1] == ' ')) n--;
+    if ((size_t)n >= cap) n = (int)cap - 1;
+    memcpy(dst, field, (size_t)n);
+    dst[n] = 0;
+}
+
+static int arc_parse_tar(const unsigned char *data, size_t len, ArcList *out, char *err, size_t errcap) {
+    size_t p = 0;
+    char override_name[CMC_ARC_MAX];
+    long long override_size = -1;
+    int have_name = 0;
+    int have_size = 0;
+    int saw_entry = 0;
+    override_name[0] = 0;
+    while (p + 512u <= len) {
+        const unsigned char *h = data + p;
+        int nonzero = 0;
+        char name[CMC_ARC_MAX];
+        long long size;
+        long long mtime;
+        int type;
+        size_t blocks;
+        size_t i;
+        for (i = 0; i < 512u; i++) {
+            if (h[i] != 0) {
+                nonzero = 1;
+                break;
+            }
+        }
+        if (!nonzero) break;
+        saw_entry = 1;
+        cmc_tar_str(h, 100, name, sizeof(name));
+        if (memcmp(h + 257, "ustar", 5) == 0) {
+            char prefix[160];
+            cmc_tar_str(h + 345, 155, prefix, sizeof(prefix));
+            if (prefix[0] != 0) {
+                char full[CMC_ARC_MAX];
+                snprintf(full, sizeof(full), "%s/%s", prefix, name);
+                cmc_str_copy(name, sizeof(name), full);
+            }
+        }
+        size = (long long)cmc_tar_octal(h + 124, 12);
+        mtime = (long long)cmc_tar_octal(h + 136, 12);
+        type = h[156];
+        p += 512u;
+        blocks = ((size_t)size + 511u) / 512u;
+        if (type == 'L') {
+            /* GNU long name: data is the next file's name */
+            size_t n = size < (long long)sizeof(override_name) - 1 ? (size_t)size : sizeof(override_name) - 1;
+            if (p + size > len) break;
+            memcpy(override_name, data + p, n);
+            override_name[n] = 0;
+            have_name = 1;
+            p += blocks * 512u;
+            continue;
+        }
+        if (type == 'x' || type == 'X') {
+            /* pax extended header: records "len key=value\n" */
+            size_t q = p;
+            size_t end = p + (size_t)size <= len ? p + (size_t)size : len;
+            while (q < end) {
+                size_t rstart = q;
+                size_t rec_len = 0;
+                size_t k = q;
+                while (k < end && data[k] >= '0' && data[k] <= '9') {
+                    rec_len = rec_len * 10u + (size_t)(data[k] - '0');
+                    k++;
+                }
+                if (rec_len == 0u || rstart + rec_len > end) break;
+                if (data[k] == ' ') k++;
+                if (k + 5u <= end && memcmp(data + k, "path=", 5) == 0) {
+                    size_t vlen = rstart + rec_len - (k + 5u);
+                    if (vlen > 0u && data[rstart + rec_len - 1u] == '\n') vlen--;
+                    if (vlen >= sizeof(override_name)) vlen = sizeof(override_name) - 1u;
+                    memcpy(override_name, data + k + 5u, vlen);
+                    override_name[vlen] = 0;
+                    have_name = 1;
+                } else if (k + 5u <= end && memcmp(data + k, "size=", 5) == 0) {
+                    char num[32];
+                    size_t vlen = rstart + rec_len - (k + 5u);
+                    size_t j;
+                    if (vlen > 0u && data[rstart + rec_len - 1u] == '\n') vlen--;
+                    if (vlen >= sizeof(num)) vlen = sizeof(num) - 1u;
+                    for (j = 0; j < vlen; j++) num[j] = (char)data[k + 5u + j];
+                    num[vlen] = 0;
+                    override_size = strtoll(num, (char **)0, 10);
+                    have_size = 1;
+                }
+                q = rstart + rec_len;
+            }
+            p += blocks * 512u;
+            continue;
+        }
+        if (have_name) {
+            cmc_str_copy(name, sizeof(name), override_name);
+            have_name = 0;
+        }
+        if (have_size) {
+            size = override_size;
+            blocks = ((size_t)size + 511u) / 512u;
+            override_size = -1;
+            have_size = 0;
+        }
+        /* strip leading "./" and duplicate slashes */
+        if (name[0] == '.' && name[1] == '/') {
+            memmove(name, name + 2, strlen(name + 2) + 1u);
+        }
+        if (name[0] != 0 && (type == '0' || type == 0 || type == 7 || type == 5 || type == '5')) {
+            size_t nlen = strlen(name);
+            int is_dir = (type == 5 || type == '5' || (nlen > 0 && name[nlen - 1u] == '/')) ? 1 : 0;
+            if (out->push(name, is_dir ? 0 : size, is_dir ? 0 : size, mtime, 0, 0, 0, is_dir, 0) != 0) {
+                if (errcap > 0u) snprintf(err, errcap, "out of memory");
+                return -1;
+            }
+        }
+        p += blocks * 512u;
+    }
+    if (!saw_entry) {
+        if (errcap > 0u) snprintf(err, errcap, "not a tar archive");
+        return -1;
+    }
+    return 0;
+}
+
+/* Read every entry header of an archive file. kind 0 = autodetect by name. */
+static int arc_list_file(const char *path, ArcList *out, char *err, size_t errcap) {
+    int kind = arc_kind(path);
+    Buf data;
+    int rc;
+    buf_init(&data);
+    if (kind == 0) {
+        const char *probe = strrchr(path, '.');
+        if (probe == (const char *)0) {
+            if (errcap > 0u) snprintf(err, errcap, "unknown archive type");
+            return -1;
+        }
+        if (strcasecmp(probe, ".gz") == 0) kind = 3;
+        else if (strcasecmp(probe, ".zip") == 0) kind = 1;
+        else if (strcasecmp(probe, ".tar") == 0) kind = 2;
+        else {
+            if (errcap > 0u) snprintf(err, errcap, "unknown archive type");
+            return -1;
+        }
+    }
+    if (cmc_file_read(path, &data, (size_t)1024 * 1024 * 1024) != 0) {
+        if (errcap > 0u) snprintf(err, errcap, "cannot read %s: %s", path, strerror(errno));
+        buf_drop(&data);
+        return -1;
+    }
+    if (kind == 1) {
+        rc = arc_parse_zip(buf_bytes(&data), buf_size(&data), out, err, errcap);
+    } else if (kind == 2) {
+        rc = arc_parse_tar(buf_bytes(&data), buf_size(&data), out, err, errcap);
+    } else {
+        Buf raw;
+        buf_init(&raw);
+        rc = cmc_gunzip(buf_bytes(&data), buf_size(&data), &raw, (size_t)1024 * 1024 * 1024);
+        if (rc != 0) {
+            if (errcap > 0u) snprintf(err, errcap, "cannot gunzip %s: corrupt or unsupported gzip stream", path);
+        } else {
+            rc = arc_parse_tar(buf_bytes(&raw), buf_size(&raw), out, err, errcap);
+        }
+        buf_drop(&raw);
+    }
+    buf_drop(&data);
+    return rc;
+}
+
+/* Read one file entry (zip or tar/.tar.gz) into `out` (cleared first). */
+static int arc_read_entry(const char *path, const char *entry, Buf *out, size_t max_out, char *err, size_t errcap) {
+    int kind = arc_kind(path);
+    Buf data;
+    int rc = -1;
+    buf_clear(out);
+    if (kind == 0) {
+        if (errcap > 0u) snprintf(err, errcap, "unknown archive type");
+        return -1;
+    }
+    buf_init(&data);
+    if (cmc_file_read(path, &data, (size_t)1024 * 1024 * 1024) != 0) {
+        if (errcap > 0u) snprintf(err, errcap, "cannot read %s: %s", path, strerror(errno));
+        buf_drop(&data);
+        return -1;
+    }
+    if (kind == 1) {
+        ArcList list = ArcList();
+        list.init();
+        if (arc_parse_zip(buf_bytes(&data), buf_size(&data), &list, err, errcap) != 0) {
+            list.drop();
+            buf_drop(&data);
+            return -1;
+        }
+        {
+            int i;
+            for (i = 0; i < list.size(); i++) {
+                ArcEntry *e = list.at(i);
+                if (e == (ArcEntry *)0) continue;
+                if (strcmp(e->name, entry) == 0) {
+                    unsigned long long off = e->offset;
+                    unsigned long nlen;
+                    unsigned long xlen;
+                    if (e->flags & 1u) {
+                        if (errcap > 0u) snprintf(err, errcap, "%s is encrypted", entry);
+                        break;
+                    }
+                    if (off + 30u > (unsigned long long)buf_size(&data) || cmc_le32(buf_bytes(&data) + off) != 0x04034b50u) {
+                        if (errcap > 0u) snprintf(err, errcap, "corrupt local header for %s", entry);
+                        break;
+                    }
+                    nlen = cmc_le16(buf_bytes(&data) + off + 26u);
+                    xlen = cmc_le16(buf_bytes(&data) + off + 28u);
+                    {
+                        unsigned long long dstart = off + 30u + nlen + xlen;
+                        unsigned long long csize = (unsigned long long)e->csize;
+                        if (dstart + csize > (unsigned long long)buf_size(&data)) {
+                            if (errcap > 0u) snprintf(err, errcap, "truncated archive data for %s", entry);
+                            break;
+                        }
+                        if (e->method == 0u) {
+                            if ((size_t)e->size > max_out) {
+                                if (errcap > 0u) snprintf(err, errcap, "%s is too large to view", entry);
+                                break;
+                            }
+                            buf_append(out, buf_bytes(&data) + dstart, (size_t)csize);
+                            rc = 0;
+                        } else if (e->method == 8u) {
+                            if (cmc_inflate_raw(buf_bytes(&data) + dstart, (size_t)csize, out, max_out) == 0) rc = 0;
+                            else if (errcap > 0u) snprintf(err, errcap, "cannot inflate %s", entry);
+                        } else {
+                            if (errcap > 0u) snprintf(err, errcap, "unsupported zip compression method %u for %s", e->method, entry);
+                        }
+                    }
+                    break;
+                }
+            }
+            if (i == list.size() && rc != 0) {
+                if (errcap > 0u) snprintf(err, errcap, "%s: no such entry in archive", entry);
+            }
+        }
+        list.drop();
+    } else if (kind == 2) {
+        /* walk tar data blocks directly */
+        size_t p = 0;
+        char override_name[CMC_ARC_MAX];
+        int have_name = 0;
+        override_name[0] = 0;
+        while (p + 512u <= buf_size(&data)) {
+            const unsigned char *h = buf_bytes(&data) + p;
+            char name[CMC_ARC_MAX];
+            long long size;
+            int type;
+            size_t blocks;
+            size_t i;
+            int nonzero = 0;
+            for (i = 0; i < 512u; i++) {
+                if (h[i] != 0) {
+                    nonzero = 1;
+                    break;
+                }
+            }
+            if (!nonzero) break;
+            cmc_tar_str(h, 100, name, sizeof(name));
+            if (memcmp(h + 257, "ustar", 5) == 0) {
+                char prefix[160];
+                cmc_tar_str(h + 345, 155, prefix, sizeof(prefix));
+                if (prefix[0] != 0) {
+                    snprintf(name, sizeof(name), "%s/%s", prefix, name);
+                }
+            }
+            size = (long long)cmc_tar_octal(h + 124, 12);
+            type = h[156];
+            p += 512u;
+            blocks = ((size_t)size + 511u) / 512u;
+            if (type == 'L') {
+                size_t n = size < (long long)sizeof(override_name) - 1 ? (size_t)size : sizeof(override_name) - 1;
+                if (p + (size_t)size > buf_size(&data)) break;
+                memcpy(override_name, buf_bytes(&data) + p, n);
+                override_name[n] = 0;
+                have_name = 1;
+                p += blocks * 512u;
+                continue;
+            }
+            if (type == 'x' || type == 'X') {
+                size_t q = p;
+                size_t end = p + (size_t)size <= buf_size(&data) ? p + (size_t)size : buf_size(&data);
+                while (q < end) {
+                    size_t rstart = q;
+                    size_t rec_len = 0;
+                    size_t k = q;
+                    while (k < end && buf_bytes(&data)[k] >= '0' && buf_bytes(&data)[k] <= '9') {
+                        rec_len = rec_len * 10u + (size_t)(buf_bytes(&data)[k] - '0');
+                        k++;
+                    }
+                    if (rec_len == 0u || rstart + rec_len > end) break;
+                    if (buf_bytes(&data)[k] == ' ') k++;
+                    if (k + 5u <= end && memcmp(buf_bytes(&data) + k, "path=", 5) == 0) {
+                        size_t vlen = rstart + rec_len - (k + 5u);
+                        if (vlen > 0u && buf_bytes(&data)[rstart + rec_len - 1u] == '\n') vlen--;
+                        if (vlen >= sizeof(override_name)) vlen = sizeof(override_name) - 1u;
+                        memcpy(override_name, buf_bytes(&data) + k + 5u, vlen);
+                        override_name[vlen] = 0;
+                        have_name = 1;
+                    }
+                    q = rstart + rec_len;
+                }
+                p += blocks * 512u;
+                continue;
+            }
+            if (have_name) {
+                cmc_str_copy(name, sizeof(name), override_name);
+                have_name = 0;
+            }
+            if (name[0] == '.' && name[1] == '/') memmove(name, name + 2, strlen(name + 2) + 1u);
+            if (strcmp(name, entry) == 0 && (type == '0' || type == 0 || type == 7)) {
+                if (p + (size_t)size > buf_size(&data)) {
+                    if (errcap > 0u) snprintf(err, errcap, "truncated archive data for %s", entry);
+                    break;
+                }
+                if ((size_t)size > max_out) {
+                    if (errcap > 0u) snprintf(err, errcap, "%s is too large to view", entry);
+                    break;
+                }
+                buf_append(out, buf_bytes(&data) + p, (size_t)size);
+                rc = 0;
+                break;
+            }
+            p += blocks * 512u;
+        }
+        if (rc != 0 && (errcap == 0u || err[0] == 0)) {
+            if (errcap > 0u) snprintf(err, errcap, "%s: no such entry in archive", entry);
+        }
+    } else {
+        Buf raw;
+        buf_init(&raw);
+        if (cmc_gunzip(buf_bytes(&data), buf_size(&data), &raw, (size_t)1024 * 1024 * 1024) != 0) {
+            if (errcap > 0u) snprintf(err, errcap, "cannot gunzip %s", path);
+        } else {
+            /* parse from the decompressed buffer using a temp file-free walk */
+            size_t p = 0;
+            while (p + 512u <= buf_size(&raw)) {
+                const unsigned char *h = buf_bytes(&raw) + p;
+                char name[CMC_ARC_MAX];
+                long long size;
+                int type;
+                size_t blocks;
+                size_t i;
+                int nonzero = 0;
+                for (i = 0; i < 512u; i++) {
+                    if (h[i] != 0) {
+                        nonzero = 1;
+                        break;
+                    }
+                }
+                if (!nonzero) break;
+                cmc_tar_str(h, 100, name, sizeof(name));
+                if (memcmp(h + 257, "ustar", 5) == 0) {
+                    char prefix[160];
+                    cmc_tar_str(h + 345, 155, prefix, sizeof(prefix));
+                    if (prefix[0] != 0) snprintf(name, sizeof(name), "%s/%s", prefix, name);
+                }
+                size = (long long)cmc_tar_octal(h + 124, 12);
+                type = h[156];
+                p += 512u;
+                blocks = ((size_t)size + 511u) / 512u;
+                if (name[0] == '.' && name[1] == '/') memmove(name, name + 2, strlen(name + 2) + 1u);
+                if (strcmp(name, entry) == 0 && (type == '0' || type == 0 || type == 7)) {
+                    if (p + (size_t)size <= buf_size(&raw)) {
+                        if ((size_t)size > max_out) {
+                            if (errcap > 0u) snprintf(err, errcap, "%s is too large to view", entry);
+                        } else {
+                            buf_append(out, buf_bytes(&raw) + p, (size_t)size);
+                            rc = 0;
+                        }
+                    } else if (errcap > 0u) {
+                        snprintf(err, errcap, "truncated archive data for %s", entry);
+                    }
+                    break;
+                }
+                p += blocks * 512u;
+            }
+            if (rc != 0 && (errcap == 0u || err[0] == 0)) {
+                if (errcap > 0u) snprintf(err, errcap, "%s: no such entry in archive", entry);
+            }
+        }
+        buf_drop(&raw);
+    }
+    buf_drop(&data);
+    return rc;
+}
+
+/* Extract one archive entry (a file, or a directory and everything beneath
+ * it) into `dst_dir`, creating intermediate directories. Returns 0 on success
+ * and adds the number of files written to *count. */
+static int arc_extract_path(const char *arc_file, const char *entry, const char *dst_dir, int *count, char *err, size_t errcap) {
+    ArcList list = ArcList();
+    int i;
+    size_t plen;
+    int matched = 0;
+    list.init();
+    if (arc_list_file(arc_file, &list, err, errcap) != 0) {
+        list.drop();
+        return -1;
+    }
+    plen = strlen(entry);
+    while (plen > 0u && entry[plen - 1u] == '/') plen--;
+    for (i = 0; i < list.size(); i++) {
+        ArcEntry *e = list.at(i);
+        const char *rel;
+        char target[CMC_PATH_MAX * 2];
+        char parent[CMC_PATH_MAX * 2];
+        char base[CMC_NAME_MAX];
+        if (e == (ArcEntry *)0) continue;
+        if (strncmp(e->name, entry, plen) != 0) continue;
+        if (e->name[plen] != 0 && e->name[plen] != '/') continue;
+        matched = 1;
+        rel = e->name + plen;
+        if (rel[0] == '/') rel++;
+        if (rel[0] == 0) {
+            cmc_str_copy(base, sizeof(base), cmc_base(e->name));
+            cmc_join(dst_dir, base, target, sizeof(target));
+        } else {
+            char root[CMC_PATH_MAX];
+            cmc_str_copy(base, sizeof(base), cmc_base(entry));
+            cmc_join(dst_dir, base, root, sizeof(root));
+            cmc_join(root, rel, target, sizeof(target));
+        }
+        if (e->is_dir) {
+            if (fs_mkdir_p(target, err, errcap) != 0) {
+                list.drop();
+                return -1;
+            }
+            continue;
+        }
+        cmc_dirname(target, parent, sizeof(parent));
+        if (fs_mkdir_p(parent, err, errcap) != 0) {
+            list.drop();
+            return -1;
+        }
+        {
+            Buf data;
+            buf_init(&data);
+            if (arc_read_entry(arc_file, e->name, &data, (size_t)512 * 1024 * 1024, err, errcap) != 0) {
+                buf_drop(&data);
+                list.drop();
+                return -1;
+            }
+            if (cmc_file_write(target, buf_bytes(&data), buf_size(&data), 0644u) != 0) {
+                if (errcap > 0u) snprintf(err, errcap, "cannot write %s: %s", target, strerror(errno));
+                buf_drop(&data);
+                list.drop();
+                return -1;
+            }
+            buf_drop(&data);
+        }
+        if (count != (int *)0) (*count)++;
+    }
+    if (!matched) {
+        if (errcap > 0u) snprintf(err, errcap, "%s: no such entry in archive", entry);
+        list.drop();
+        return -1;
+    }
+    list.drop();
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Archive browsing in a pane                                          */
+/* ------------------------------------------------------------------ */
+
+static char g_arc_err[256];
+
+static int arc_fill_pane(Pane *p) {
+    ArcList list = ArcList();
+    int i;
+    size_t plen;
+    list.init();
+    g_arc_err[0] = 0;
+    if (arc_list_file(p->arc_file, &list, g_arc_err, sizeof(g_arc_err)) != 0) {
+        list.drop();
+        return -1;
+    }
+    plen = strlen(p->arc_dir);
+    for (i = 0; i < list.size(); i++) {
+        ArcEntry *e = list.at(i);
+        const char *rest;
+        const char *slash;
+        if (e == (ArcEntry *)0) continue;
+        if (plen > 0u && strncmp(e->name, p->arc_dir, plen) != 0) continue;
+        rest = e->name + plen;
+        if (rest[0] == 0) continue;
+        slash = strchr(rest, '/');
+        if (slash == (const char *)0) {
+            el_push(&p->list, rest, e->size, e->mtime, S_IFREG | 0644u, EK_A_FILE);
+        } else {
+            char dname[CMC_NAME_MAX];
+            size_t dlen = (size_t)(slash - rest);
+            int j;
+            int exists = 0;
+            if (dlen >= sizeof(dname)) dlen = sizeof(dname) - 1u;
+            memcpy(dname, rest, dlen);
+            dname[dlen] = 0;
+            for (j = 0; j < el_size(&p->list); j++) {
+                Entry *x = el_at(&p->list, j);
+                if (x != (Entry *)0 && strcmp(x->name, dname) == 0) {
+                    exists = 1;
+                    break;
+                }
+            }
+            if (!exists) el_push(&p->list, dname, 0, 0, S_IFDIR | 0755u, EK_A_DIR);
+        }
+    }
+    list.drop();
+    el_sort(&p->list, p->sort_mode, p->sort_desc);
+    return 0;
+}
+
+#endif

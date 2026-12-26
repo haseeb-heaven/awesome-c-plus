@@ -1,0 +1,535 @@
+/* fs.hp: directory entries, sorting/filtering and file operations. */
+#ifndef CMC_FS_HP
+#define CMC_FS_HP
+
+#include "cmc.hp"
+
+#define EK_FILE 0
+#define EK_DIR 1
+#define EK_LINK 2
+#define EK_OTHER 3
+#define EK_ARCHIVE 4
+#define EK_A_DIR 5
+#define EK_A_FILE 6
+
+#define SORT_NAME 0
+#define SORT_EXT 1
+#define SORT_SIZE 2
+#define SORT_MTIME 3
+#define SORT_UNSORTED 4
+#define SORT_MODE_COUNT 5
+
+static const char *const cmc_sort_names[SORT_MODE_COUNT] = {"Name", "Extension", "Size", "Modify time", "Unsorted"};
+
+/* Defined in archive.hp; forward declared here for the listing. */
+static int arc_is_archive(const char *name);
+
+typedef struct {
+    char name[CMC_NAME_MAX];
+    long long size;
+    long long mtime;
+    unsigned int mode;
+    unsigned char kind;
+    unsigned char marked;
+    unsigned char is_exec;
+    unsigned char pad;
+} Entry;
+
+static int entry_is_dir(const Entry *e) {
+    return e->kind == EK_DIR || e->kind == EK_A_DIR;
+}
+
+static int g_sort_mode = SORT_NAME;
+static int g_sort_desc = 0;
+
+static const char *entry_ext(const char *name) {
+    const char *slash = strrchr(name, '/');
+    const char *dot = strrchr(name, '.');
+    if (dot == (const char *)0) return "";
+    if (slash != (const char *)0 && dot < slash) return "";
+    if (dot == name) return "";
+    return dot + 1;
+}
+
+static int entry_cmp(const void *pa, const void *pb) {
+    const Entry *a = (const Entry *)pa;
+    const Entry *b = (const Entry *)pb;
+    int da = entry_is_dir(a) ? 0 : 1;
+    int db = entry_is_dir(b) ? 0 : 1;
+    int r = 0;
+    if (da != db) return da < db ? -1 : 1;
+    switch (g_sort_mode) {
+        case SORT_NAME:
+            r = strcasecmp(a->name, b->name);
+            if (r == 0) r = strcmp(a->name, b->name);
+            break;
+        case SORT_EXT: {
+            r = strcasecmp(entry_ext(a->name), entry_ext(b->name));
+            if (r == 0) r = strcasecmp(a->name, b->name);
+            if (r == 0) r = strcmp(a->name, b->name);
+            break;
+        }
+        case SORT_SIZE:
+            r = a->size < b->size ? -1 : (a->size > b->size ? 1 : 0);
+            if (r == 0) r = strcasecmp(a->name, b->name);
+            break;
+        case SORT_MTIME:
+            r = a->mtime < b->mtime ? -1 : (a->mtime > b->mtime ? 1 : 0);
+            if (r == 0) r = strcasecmp(a->name, b->name);
+            break;
+        default:
+            r = 0;
+            break;
+    }
+    if (g_sort_desc) r = -r;
+    return r;
+}
+
+typedef struct {
+    Entry *items;
+    int count;
+    int cap;
+} EntryList;
+
+static void el_init(EntryList *l) {
+    l->items = (Entry *)0;
+    l->count = 0;
+    l->cap = 0;
+}
+
+static void el_drop(EntryList *l) {
+    if (l->items != (Entry *)0) stdlib_release(l->items);
+    l->items = (Entry *)0;
+    l->count = 0;
+    l->cap = 0;
+}
+
+static int el_size(EntryList *l) { return l->count; }
+
+static Entry * CPLUS_NULLABLE el_at(EntryList *l, int i) {
+    if (i < 0 || i >= l->count) return (Entry *)0;
+    return &l->items[i];
+}
+
+static Entry *el_data(EntryList *l) { return l->items; }
+
+static void el_clear(EntryList *l) { l->count = 0; }
+
+static int el_push(EntryList *l, const char *name, long long size, long long mtime, unsigned int mode, int kind) {
+    Entry *e;
+    if (l->count >= l->cap) {
+        int next = l->cap == 0 ? 32 : l->cap * 2;
+        void *grown = stdlib_realloc(l->items, (size_t)next * sizeof(Entry));
+        if (grown == (void *)0) return -1;
+        l->items = (Entry *)grown;
+        l->cap = next;
+    }
+    e = &l->items[l->count];
+    memset(e, 0, sizeof(Entry));
+    cmc_str_copy(e->name, sizeof(e->name), name);
+    e->size = size;
+    e->mtime = mtime;
+    e->mode = mode;
+    e->kind = (unsigned char)kind;
+    e->is_exec = (S_ISREG(mode) && (mode & 0111u)) ? 1u : 0u;
+    l->count++;
+    return 0;
+}
+
+static void el_sort(EntryList *l, int mode, int desc) {
+    if (mode == SORT_UNSORTED || l->count < 2) return;
+    g_sort_mode = mode;
+    g_sort_desc = desc;
+    qsort(l->items, (size_t)l->count, sizeof(Entry), entry_cmp);
+}
+
+typedef struct {
+    char cwd[CMC_PATH_MAX];
+    EntryList list;
+    int cursor; /* 0 = "..", 1..count = entries */
+    int top;
+    int sort_mode;
+    int sort_desc;
+    int show_hidden;
+    char filter[128];
+    int brief;
+    int in_archive;
+    char arc_file[CMC_PATH_MAX];
+    char arc_dir[CMC_ARC_MAX];
+} Pane;
+
+static void pane_init(Pane *p, const char *dir) {
+    memset(p, 0, sizeof(Pane));
+    el_init(&p->list);
+    cmc_str_copy(p->cwd, sizeof(p->cwd), dir);
+    p->sort_mode = SORT_NAME;
+    p->sort_desc = 0;
+    p->show_hidden = 0;
+    p->cursor = 0;
+}
+
+static void pane_drop(Pane *p) {
+    el_drop(&p->list);
+}
+
+static int pane_load(Pane *p);
+static int arc_fill_pane(Pane *p);
+
+static void pane_set_dir(Pane *p, const char *dir) {
+    char norm[CMC_PATH_MAX];
+    cmc_norm(dir, norm, sizeof(norm));
+    cmc_str_copy(p->cwd, sizeof(p->cwd), norm);
+    p->in_archive = 0;
+    p->arc_file[0] = 0;
+    p->arc_dir[0] = 0;
+    p->cursor = 0;
+    p->top = 0;
+}
+
+/* Full path of list entry `idx` (0-based into list). */
+static void pane_entry_path(Pane *p, int idx, char *dst, size_t cap) {
+    Entry *e = el_at(&p->list, idx);
+    if (e == (Entry *)0) {
+        cmc_str_copy(dst, cap, p->cwd);
+        return;
+    }
+    cmc_join(p->cwd, e->name, dst, cap);
+}
+
+/* Clamp cursor/top after the list changed and rows is the visible height. */
+static void pane_clamp(Pane *p, int rows) {
+    int total = el_size(&p->list) + 1;
+    if (rows < 1) rows = 1;
+    if (p->cursor < 0) p->cursor = 0;
+    if (p->cursor >= total) p->cursor = total - 1;
+    if (p->cursor < p->top) p->top = p->cursor;
+    if (p->cursor >= p->top + rows) p->top = p->cursor - rows + 1;
+    if (p->top > total - 1) p->top = total - 1;
+    if (p->top < 0) p->top = 0;
+}
+
+/* Reload the real directory (or the archive view). Returns 0, or -1 with
+ * errno set. Keeps the cursor on the same name when possible. */
+static int pane_load(Pane *p) {
+    char keep[CMC_NAME_MAX];
+    int had_keep = 0;
+    keep[0] = 0;
+    if (!p->in_archive && p->cursor > 0 && p->cursor <= el_size(&p->list)) {
+        Entry *cur = el_at(&p->list, p->cursor - 1);
+        if (cur != (Entry *)0) {
+            cmc_str_copy(keep, sizeof(keep), cur->name);
+            had_keep = 1;
+        }
+    }
+    el_clear(&p->list);
+    if (p->in_archive) {
+        if (arc_fill_pane(p) != 0) return -1;
+    } else {
+        DIR *d = opendir(p->cwd);
+        struct dirent *de;
+        if (d == (DIR *)0) return -1;
+        while ((de = readdir(d)) != (struct dirent *)0) {
+            char full[CMC_PATH_MAX];
+            struct stat sb;
+            int kind;
+            if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+            if (!p->show_hidden && de->d_name[0] == '.') continue;
+            if (p->filter[0] != 0 && fnmatch(p->filter, de->d_name, 0) != 0) continue;
+            cmc_join(p->cwd, de->d_name, full, sizeof(full));
+            if (lstat(full, &sb) != 0) continue;
+            if (S_ISDIR(sb.st_mode)) kind = EK_DIR;
+            else if (S_ISLNK(sb.st_mode)) kind = EK_LINK;
+            else if (S_ISREG(sb.st_mode)) kind = arc_is_archive(de->d_name) ? EK_ARCHIVE : EK_FILE;
+            else kind = EK_OTHER;
+            if (el_push(&p->list, de->d_name, (long long)sb.st_size, (long long)sb.st_mtime, (unsigned int)sb.st_mode, kind) != 0) break;
+        }
+        closedir(d);
+        el_sort(&p->list, p->sort_mode, p->sort_desc);
+    }
+    p->cursor = 0;
+    if (had_keep) {
+        int i;
+        for (i = 0; i < el_size(&p->list); i++) {
+            Entry *e = el_at(&p->list, i);
+            if (e != (Entry *)0 && strcmp(e->name, keep) == 0) {
+                p->cursor = i + 1;
+                break;
+            }
+        }
+    }
+    p->top = 0;
+    pane_clamp(p, 20);
+    return 0;
+}
+
+static Entry * CPLUS_NULLABLE pane_sel(Pane *p) {
+    if (p->cursor <= 0) return (Entry *)0;
+    return el_at(&p->list, p->cursor - 1);
+}
+
+static int pane_marked_count(Pane *p) {
+    int i;
+    int n = 0;
+    for (i = 0; i < el_size(&p->list); i++) {
+        Entry *e = el_at(&p->list, i);
+        if (e != (Entry *)0 && e->marked) n++;
+    }
+    return n;
+}
+
+static long long pane_marked_bytes(Pane *p) {
+    int i;
+    long long total = 0;
+    for (i = 0; i < el_size(&p->list); i++) {
+        Entry *e = el_at(&p->list, i);
+        if (e != (Entry *)0 && e->marked) total += e->size;
+    }
+    return total;
+}
+
+static void pane_clear_marks(Pane *p) {
+    int i;
+    for (i = 0; i < el_size(&p->list); i++) {
+        Entry *e = el_at(&p->list, i);
+        if (e != (Entry *)0) e->marked = 0;
+    }
+}
+
+/* Mark (or unmark) every entry matching a glob mask. When `mask` is "*" all
+ * entries are affected. Returns the number of entries whose mark changed. */
+static int pane_mark_mask(Pane *p, const char *mask, int value) {
+    int i;
+    int changed = 0;
+    for (i = 0; i < el_size(&p->list); i++) {
+        Entry *e = el_at(&p->list, i);
+        if (e != (Entry *)0) {
+            int match = fnmatch(mask, e->name, 0) == 0 ? 1 : 0;
+            if (match && (int)e->marked != value) {
+                e->marked = (unsigned char)value;
+                changed++;
+            }
+        }
+    }
+    return changed;
+}
+
+/* ------------------------------------------------------------------ */
+/* File operations                                                     */
+/* ------------------------------------------------------------------ */
+
+static void cmc_err(char *err, size_t errcap, const char *what, const char *path) {
+    if (errcap == 0u) return;
+    if (errno != 0) snprintf(err, errcap, "%s %s: %s", what, path, strerror(errno));
+    else snprintf(err, errcap, "%s %s", what, path);
+}
+
+static int fs_copy_file(const char *src, const char *dst, char *err, size_t errcap) {
+    int in;
+    int out;
+    unsigned char buf[131072];
+    struct stat sb;
+    int failed = 0;
+    if (stat(src, &sb) != 0) {
+        cmc_err(err, errcap, "cannot stat", src);
+        return -1;
+    }
+    in = open(src, O_RDONLY);
+    if (in < 0) {
+        cmc_err(err, errcap, "cannot open", src);
+        return -1;
+    }
+    out = open(dst, O_WRONLY | O_CREAT | O_TRUNC, (mode_t)(sb.st_mode & 0777u));
+    if (out < 0) {
+        cmc_err(err, errcap, "cannot create", dst);
+        close(in);
+        return -1;
+    }
+    for (;;) {
+        ssize_t n = read(in, buf, sizeof(buf));
+        ssize_t off = 0;
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            cmc_err(err, errcap, "read", src);
+            failed = 1;
+            break;
+        }
+        if (n == 0) break;
+        while (off < n) {
+            ssize_t w = write(out, buf + off, (size_t)(n - off));
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                cmc_err(err, errcap, "write", dst);
+                failed = 1;
+                break;
+            }
+            off += w;
+        }
+        if (failed) break;
+    }
+    close(in);
+    if (close(out) != 0 && !failed) {
+        cmc_err(err, errcap, "close", dst);
+        failed = 1;
+    }
+    if (!failed) {
+        struct timespec ts[2];
+        ts[0].tv_sec = sb.st_atime;
+        ts[0].tv_nsec = 0;
+        ts[1].tv_sec = sb.st_mtime;
+        ts[1].tv_nsec = 0;
+        utimensat(AT_FDCWD, dst, ts, 0);
+    }
+    return failed ? -1 : 0;
+}
+
+/* Copy a file, directory tree or symlink. Existing destination files are
+ * overwritten; an existing destination directory receives the source
+ * contents. */
+static int fs_copy_entry(const char *src, const char *dst, char *err, size_t errcap) {
+    struct stat sb;
+    if (lstat(src, &sb) != 0) {
+        cmc_err(err, errcap, "cannot stat", src);
+        return -1;
+    }
+    if (S_ISLNK(sb.st_mode)) {
+        char target[CMC_PATH_MAX];
+        ssize_t n = readlink(src, target, sizeof(target) - 1u);
+        if (n < 0) {
+            cmc_err(err, errcap, "cannot read link", src);
+            return -1;
+        }
+        target[n] = 0;
+        unlink(dst);
+        if (symlink(target, dst) != 0) {
+            cmc_err(err, errcap, "cannot create link", dst);
+            return -1;
+        }
+        return 0;
+    }
+    if (S_ISDIR(sb.st_mode)) {
+        DIR *d;
+        struct dirent *de;
+        struct stat db;
+        if (stat(dst, &db) != 0) {
+            if (mkdir(dst, (mode_t)(sb.st_mode & 0777u) | 0700u) != 0) {
+                cmc_err(err, errcap, "cannot create directory", dst);
+                return -1;
+            }
+        } else if (!S_ISDIR(db.st_mode)) {
+            if (errcap > 0u) snprintf(err, errcap, "destination %s exists and is not a directory", dst);
+            return -1;
+        }
+        d = opendir(src);
+        if (d == (DIR *)0) {
+            cmc_err(err, errcap, "cannot read directory", src);
+            return -1;
+        }
+        while ((de = readdir(d)) != (struct dirent *)0) {
+            char sp[CMC_PATH_MAX];
+            char dp[CMC_PATH_MAX];
+            if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+            cmc_join(src, de->d_name, sp, sizeof(sp));
+            cmc_join(dst, de->d_name, dp, sizeof(dp));
+            if (fs_copy_entry(sp, dp, err, errcap) != 0) {
+                closedir(d);
+                return -1;
+            }
+        }
+        closedir(d);
+        chmod(dst, (mode_t)(sb.st_mode & 0777u) | 0700u);
+        return 0;
+    }
+    if (S_ISREG(sb.st_mode)) return fs_copy_file(src, dst, err, errcap);
+    if (errcap > 0u) snprintf(err, errcap, "cannot copy special file %s", src);
+    return -1;
+}
+
+static int fs_remove_tree(const char *path, char *err, size_t errcap) {
+    struct stat sb;
+    if (lstat(path, &sb) != 0) {
+        cmc_err(err, errcap, "cannot stat", path);
+        return -1;
+    }
+    if (S_ISDIR(sb.st_mode)) {
+        DIR *d = opendir(path);
+        struct dirent *de;
+        if (d == (DIR *)0) {
+            cmc_err(err, errcap, "cannot read directory", path);
+            return -1;
+        }
+        while ((de = readdir(d)) != (struct dirent *)0) {
+            char child[CMC_PATH_MAX];
+            if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+            cmc_join(path, de->d_name, child, sizeof(child));
+            if (fs_remove_tree(child, err, errcap) != 0) {
+                closedir(d);
+                return -1;
+            }
+        }
+        closedir(d);
+        if (rmdir(path) != 0) {
+            cmc_err(err, errcap, "cannot remove", path);
+            return -1;
+        }
+        return 0;
+    }
+    if (unlink(path) != 0) {
+        cmc_err(err, errcap, "cannot remove", path);
+        return -1;
+    }
+    return 0;
+}
+
+static int fs_move_entry(const char *src, const char *dst, char *err, size_t errcap) {
+    if (rename(src, dst) == 0) return 0;
+    if (errno != EXDEV) {
+        cmc_err(err, errcap, "cannot move", src);
+        return -1;
+    }
+    if (fs_copy_entry(src, dst, err, errcap) != 0) return -1;
+    return fs_remove_tree(src, err, errcap);
+}
+
+static int fs_mkdir_p(const char *path, char *err, size_t errcap) {
+    char tmp[CMC_PATH_MAX];
+    size_t len;
+    size_t i;
+    cmc_str_copy(tmp, sizeof(tmp), path);
+    len = strlen(tmp);
+    while (len > 1u && tmp[len - 1u] == '/') {
+        tmp[len - 1u] = 0;
+        len--;
+    }
+    for (i = 1u; i < len; i++) {
+        if (tmp[i] == '/') {
+            char saved = tmp[i];
+            tmp[i] = 0;
+            if (tmp[0] != 0 && mkdir(tmp, 0755) != 0 && errno != EEXIST) {
+                cmc_err(err, errcap, "cannot create directory", tmp);
+                return -1;
+            }
+            tmp[i] = saved;
+        }
+    }
+    if (mkdir(tmp, 0755) != 0) {
+        if (errno == EEXIST && cmc_is_dir(tmp)) return 0;
+        cmc_err(err, errcap, "cannot create directory", tmp);
+        return -1;
+    }
+    return 0;
+}
+
+/* Absolute, normalised path of `in` given the pane's working directory. */
+static void fs_abs_path(const char *cwd, const char *in, char *dst, size_t cap) {
+    char expanded[CMC_PATH_MAX];
+    char joined[CMC_PATH_MAX * 2];
+    cmc_expand_tilde(in, expanded, sizeof(expanded));
+    if (expanded[0] == '/') {
+        cmc_norm(expanded, dst, cap);
+        return;
+    }
+    cmc_join(cwd, expanded, joined, sizeof(joined));
+    cmc_norm(joined, dst, cap);
+}
+
+#endif

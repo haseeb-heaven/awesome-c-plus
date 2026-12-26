@@ -96,7 +96,7 @@ accept `--selftest` to run headless.
 - **Memory safety without a rewrite.** C+ adds deterministic RAII/`drop()`
   cleanup, nullability annotations and a static safety analyser on top of C, and
   still compiles through the host Clang/LLVM backend to native binaries.
-- **Built for real apps, not just demos.** These 46 projects exercise the
+- **Built for real apps, not just demos.** These 58 projects exercise the
   language across parsers, databases, servers, TUIs, native macOS apps, games
   and WebAssembly — with numbers to prove they hold up.
 - **Optional zero-heap stdlib.** When you want C++-style containers
@@ -105,7 +105,7 @@ accept `--selftest` to run headless.
 
 ## Projects
 
-46 projects — 39 under `apps/` and 7 under `games/` — all ✅ shipped, each with a
+58 projects — 51 under `apps/` and 7 under `games/` — all ✅ shipped, each with a
 release build, tests and screenshots (the four newest games ship tests through the
 WASM smoke suite in `tests/wasm/`).
 
@@ -138,6 +138,7 @@ WASM smoke suite in `tests/wasm/`).
 | apps | **[cdu](apps/cdu/README.md)** | Disk-usage analyzer in Modern C+ (port of Blood bdu) | Digest-checked throughput vs Blood bdu 0.1.3 | ✅ shipped |
 | apps | **[cjq](apps/cjq/README.md)** | JSON query/filter engine in Modern C+ (port of Blood bjq) | Digest-checked throughput vs Blood bjq 0.1.2 | ✅ shipped |
 | apps | **[clsp](apps/clsp/README.md)** | Language Server Protocol framework in Modern C+: JSON-RPC 2.0 stdio transport, dispatcher, LSP server with JSON and C+ sample analyzers | LSP request round-trip throughput; JSON and C+ diagnostics throughput | ✅ shipped |
+| apps | **[cmc](apps/cmc/README.md)** | Midnight Commander-style dual-pane terminal file manager: viewer, editor, archive browsing, copy / move / mkdir / delete | Full-screen diff render rate; listing, copy and startup vs `ls`/`cp` | ✅ shipped |
 | apps | **[cawk](apps/cawk/README.md)** | AWK interpreter in Modern C+ (port of Blood bawk) | Digest-checked throughput vs Blood bawk 0.1.3 | ✅ shipped |
 | apps | **[ctools](apps/ctools/README.md)** | PATH shim/alias switcher for the Blood CLI suite in Modern C+ (port of blood-tools) | Digest-checked shim install vs Blood blood-tools 0.2.1 | ✅ shipped |
 | apps | **[cbash](apps/cbash/README.md)** | Bash-inspired shell in Modern C+ (parser, expansion, pipelines, traps, interactive line editor) | Output-checked script throughput vs `/bin/bash` | ✅ shipped |
@@ -255,6 +256,8 @@ One horizontal reel per group — each cell links to the project README. The row
 <td align="center" valign="top"><a href="apps/celf/README.md"><img src="docs/screenshots/celf/session.png" width="420" alt="celf inspecting a real Linux CI-built ELF64 binary: info, header, sections, symbols, notes, lookup and check"></a><br><b>celf</b><br><sub>ELF64 reader, writer and inspection utilities</sub></td>
 <td align="center" valign="top"><a href="apps/chaproxy/README.md"><img src="docs/screenshots/chaproxy/session.png" width="420" alt="chaproxy terminal session: round-robin requests across two backends, stats output and health-check ejection of a failing backend"></a><br><b>chaproxy</b><br><sub>HTTP + TCP load balancer</sub></td>
 <td align="center" valign="top"><a href="apps/cbash/README.md"><img src="docs/screenshots/cbash/session.png" width="420" alt="cbash running brace expansion, associative arrays, recursion, parameter expansion and process substitution"></a><br><b>cbash</b><br><sub>Bash-inspired shell written in C+</sub></td>
+<td align="center" valign="top"><a href="apps/cmc/README.md"><img src="docs/screenshots/cmc/panels.png" width="420" alt="cmc dual-pane file manager: two directory panels, menu bar, command line and F-key bar"></a><br><b>cmc</b><br><sub>Midnight Commander-style dual-pane file manager</sub></td>
+<td align="center" valign="top"><a href="apps/cmc/README.md"><img src="docs/screenshots/cmc/archive.png" width="420" alt="cmc browsing the contents of a zip archive inside the left panel"></a><br><b>cmc</b><br><sub>a zip archive opened inside a panel</sub></td>
 </tr>
 </table>
 
@@ -403,6 +406,7 @@ baseline details.
 | **cjq** | `select(.score >= 90) \| {id, name}` over 60k objects **50.41 ms**, 87,792 KiB peak RSS | Blood bjq 0.1.2 31.30 ms (**1.61x slower**); same SHA-256 digest; 299,536 B vs 3,020,928 B | [results](benchmarks/cjq/results.md) · [combined](benchmarks/cli-ports/results.md) |
 | **clsp** | LSP hover **6,318 req/s** over stdio (158 µs mean); `didChange`→diagnostics p50 **7.51 ms** on 61 KiB JSON; `check` 2.10 MB JSON **126.9 ms** CPU (84.3 MiB RSS); C+ 174 KiB **11.2 ms** (443k lines/s); binary 218,040 B | CPython `json.loads` 91.0 ms on the same file (**1.39x slower** for clsp check incl. diagnostics + outline) | [results](benchmarks/clsp/results.md) |
 | **cawk** | Field-sum with `END { printf }` over 400k TSV rows **31.45 ms**, 1,872 KiB peak RSS | Blood bawk 0.1.3 18.42 ms (**1.71x slower**); same SHA-256 digest; 316,504 B vs 1,332,672 B | [results](benchmarks/cawk/results.md) · [combined](benchmarks/cli-ports/results.md) |
+| **cmc** | Diff render **58,903 fps** at 80×24 / **25,046** at 120×40 / **8,512** at 200×60 (198–573 B/frame); 5,000 files listed in **33.8 ms** (147,998 entries/s); 32 MiB copy **186.1 MiB/s**; startup **7.45 ms**; binary 254,000 B | Full redraw 41,271 / 11,251 / 2,733 fps (3.0–5.2% of its bytes); `ls -la` 68.8 ms; `cp` 163.0 MiB/s on the same run (disk-cache bound, the order flips between runs); `ls -la` 41.46 ms | [results](benchmarks/cmc/results.md) |
 | **ctools** | `shim --all` into a fresh directory **5.13 ms**, 1,952 KiB peak RSS | Blood blood-tools 0.2.1 41.51 ms (**0.12x faster**); identical shim files; 281,912 B vs 369,648 B | [results](benchmarks/ctools/results.md) · [combined](benchmarks/cli-ports/results.md) |
 | **cgit** | `init` **18.3 ms**, `add` 100 files **47.1 ms**, `commit` **12.4 ms**, `diff` 1200 lines **23.8 ms**, 3-way `merge` **14.4 ms**, `clone` 20 commits/800 files **785.6 ms** | real `git 2.39.1` on the same machine: init 69.3 ms, add 432.6 ms, commit 99.8 ms, diff 36.2 ms, merge 199.6 ms, clone 705.9 ms; cgit `status` is slower (2.84x–6.06x; no stat cache) | [results](benchmarks/cgit/results.md) |
 | **cbash** | 20k `(( s += i * 2 ))` loop **88.83 ms**; 500 `$()` function calls + array appends **779.77 ms**; startup 9.77 ms; peak RSS 1.8–2.3 MiB; binary 305,368 B | macOS `/bin/bash` 3.2.57 134.98 ms (**0.66x**, 1.52x faster), 1,039.64 ms (**0.75x**), startup 9.57 ms (1.02x); output SHA-256 identical; pipeline startup 1.82x slower; bash binary 1,961,872 B | [results](benchmarks/cbash/results.md) |

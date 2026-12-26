@@ -1,0 +1,465 @@
+/* editor.hp: built-in full-screen text editor. */
+#ifndef CMC_EDITOR_HP
+#define CMC_EDITOR_HP
+
+#include "cmc.hp"
+#include "screen.hp"
+
+#define EDIT_MAX_BYTES ((size_t)16 * 1024 * 1024)
+
+typedef struct {
+    char path[CMC_PATH_MAX];
+    Buf data;
+    long long pos;
+    long long top_pos;
+    long long left;
+    long long pref_col;
+    int pref_col_valid;
+    int modified;
+    unsigned int file_mode;
+    int rows;
+    int cols;
+    long long cursor_line;
+    long long cursor_col;
+} Editor;
+
+static void editor_free(Editor *e) { buf_drop(&e->data); }
+
+static long long editor_line_start(Editor *e, long long pos) {
+    unsigned char *d = buf_bytes(&e->data);
+    if (pos > (long long)buf_size(&e->data)) pos = (long long)buf_size(&e->data);
+    while (pos > 0 && d[pos - 1] != '\n') pos--;
+    return pos;
+}
+
+static long long editor_line_end(Editor *e, long long pos) {
+    long long len = (long long)buf_size(&e->data);
+    unsigned char *d = buf_bytes(&e->data);
+    if (pos > len) pos = len;
+    while (pos < len && d[pos] != '\n') pos++;
+    return pos;
+}
+
+static void editor_metrics(Editor *e, long long *line_out, long long *col_out) {
+    long long i;
+    long long line = 0;
+    long long ls = 0;
+    unsigned char *d = buf_bytes(&e->data);
+    for (i = 0; i < e->pos; i++) {
+        if (d[i] == '\n') {
+            line++;
+            ls = i + 1;
+        }
+    }
+    *line_out = line;
+    *col_out = e->pos - ls;
+}
+
+static int editor_open(Editor *e, const char *path, char *err, size_t errcap) {
+    struct stat sb;
+    memset(e, 0, sizeof(Editor));
+    buf_init(&e->data);
+    cmc_str_copy(e->path, sizeof(e->path), path);
+    e->file_mode = 0644u;
+    if (lstat(path, &sb) == 0) {
+        if (S_ISDIR(sb.st_mode)) {
+            if (errcap > 0u) snprintf(err, errcap, "%s is a directory", path);
+            return -1;
+        }
+        if ((long long)sb.st_size > (long long)EDIT_MAX_BYTES) {
+            if (errcap > 0u) snprintf(err, errcap, "%s is too large to edit (>16 MB)", path);
+            return -1;
+        }
+        if (cmc_file_read(path, &e->data, EDIT_MAX_BYTES) != 0) {
+            if (errcap > 0u) snprintf(err, errcap, "cannot read %s: %s", path, strerror(errno));
+            return -1;
+        }
+        e->file_mode = (unsigned int)sb.st_mode & 0777u;
+    } else if (errno != ENOENT) {
+        if (errcap > 0u) snprintf(err, errcap, "cannot open %s: %s", path, strerror(errno));
+        return -1;
+    } else {
+        e->modified = 1; /* new file: mark dirty so saving is explicit */
+    }
+    buf_cstr(&e->data);
+    e->pos = 0;
+    e->top_pos = 0;
+    e->modified = 0;
+    return 0;
+}
+
+static int editor_save(Editor *e, char *err, size_t errcap) {
+    if (buf_cstr(&e->data) == (char *)0) {
+        if (errcap > 0u) snprintf(err, errcap, "out of memory");
+        return -1;
+    }
+    if (cmc_file_write(e->path, buf_bytes(&e->data), buf_size(&e->data), e->file_mode) != 0) {
+        if (errcap > 0u) snprintf(err, errcap, "cannot save %s: %s", e->path, strerror(errno));
+        return -1;
+    }
+    e->modified = 0;
+    return 0;
+}
+
+static void editor_insert_bytes(Editor *e, const unsigned char *b, size_t n) {
+    if (buf_size(&e->data) + n > EDIT_MAX_BYTES) return;
+    if (buf_splice(&e->data, (size_t)e->pos, 0u, b, n) == 0) {
+        e->pos += (long long)n;
+        e->modified = 1;
+        e->pref_col_valid = 0;
+    }
+}
+
+static void editor_insert_cp(Editor *e, uint32_t cp) {
+    unsigned char tmp[4];
+    int n = 0;
+    if (cp < 0x80u) {
+        tmp[0] = (unsigned char)cp;
+        n = 1;
+    } else if (cp < 0x800u) {
+        tmp[0] = (unsigned char)(0xC0u | (cp >> 6));
+        tmp[1] = (unsigned char)(0x80u | (cp & 0x3Fu));
+        n = 2;
+    } else if (cp < 0x10000u) {
+        tmp[0] = (unsigned char)(0xE0u | (cp >> 12));
+        tmp[1] = (unsigned char)(0x80u | ((cp >> 6) & 0x3Fu));
+        tmp[2] = (unsigned char)(0x80u | (cp & 0x3Fu));
+        n = 3;
+    } else {
+        tmp[0] = (unsigned char)(0xF0u | (cp >> 18));
+        tmp[1] = (unsigned char)(0x80u | ((cp >> 12) & 0x3Fu));
+        tmp[2] = (unsigned char)(0x80u | ((cp >> 6) & 0x3Fu));
+        tmp[3] = (unsigned char)(0x80u | (cp & 0x3Fu));
+        n = 4;
+    }
+    editor_insert_bytes(e, tmp, (size_t)n);
+}
+
+static void editor_prev_char(Editor *e) {
+    unsigned char *d = buf_bytes(&e->data);
+    if (e->pos <= 0) return;
+    e->pos--;
+    while (e->pos > 0 && (d[e->pos] & 0xC0u) == 0x80u) e->pos--;
+}
+
+static void editor_next_char(Editor *e) {
+    long long len = (long long)buf_size(&e->data);
+    unsigned char *d = buf_bytes(&e->data);
+    if (e->pos >= len) return;
+    e->pos++;
+    while (e->pos < len && (d[e->pos] & 0xC0u) == 0x80u) e->pos++;
+}
+
+/* Display column (tabs expanded to 8) of byte offset `p` on its line. */
+static long long editor_disp_col(Editor *e, long long p) {
+    long long ls = editor_line_start(e, p);
+    long long i;
+    long long col = 0;
+    unsigned char *d = buf_bytes(&e->data);
+    for (i = ls; i < p; i++) {
+        if (d[i] == '\t') col += 8 - (col % 8);
+        else if ((d[i] & 0xC0u) != 0x80u) {
+            uint32_t cp;
+            int n = cmc_utf8_next((const char *)(d + i), &cp);
+            int cw = cmc_cp_width(cp);
+            col += cw == 0 ? 1 : cw;
+            (void)n;
+        }
+    }
+    return col;
+}
+
+/* Byte offset in line starting at `ls` for display column `want`. */
+static long long editor_pos_for_col(Editor *e, long long ls, long long want) {
+    long long len = (long long)buf_size(&e->data);
+    long long i = ls;
+    long long col = 0;
+    unsigned char *d = buf_bytes(&e->data);
+    while (i < len && d[i] != '\n') {
+        long long next;
+        uint32_t cp;
+        int n;
+        if (d[i] == '\t') next = col + (8 - (col % 8));
+        else {
+            n = cmc_utf8_next((const char *)(d + i), &cp);
+            next = col + (cmc_cp_width(cp) == 2 ? 2 : 1);
+        }
+        if (next > want) break;
+        col = next;
+        if (d[i] == '\t') i++;
+        else {
+            n = cmc_utf8_next((const char *)(d + i), &cp);
+            i += n;
+        }
+    }
+    return i;
+}
+
+static void editor_render(Editor *e, Screen *s) {
+    int w = s->width();
+    int h = s->height();
+    int body = h - 2;
+    int r;
+    long long cline = 0;
+    long long ccol = 0;
+    long long top_line = 0;
+    long long cur_line_idx = 0;
+    long long cur_col = 0;
+    long long ls;
+    long long start;
+    char head[256];
+    char foot[256];
+    int gutter = 6;
+    Style hdr = st_bga(CC_BLACK, CC_CYAN, CM_BOLD);
+    Style foot_st = st_bga(CC_WHITE, CC_BLUE, 0);
+    Style plain = st_plain();
+    Style gutter_st = st_fg(CC_GRAY);
+    unsigned char *d = buf_bytes(&e->data);
+    if (body < 1) body = 1;
+    e->rows = body;
+    e->cols = w;
+    editor_metrics(e, &cline, &ccol);
+    e->cursor_line = cline;
+    e->cursor_col = ccol;
+    /* top_pos is a line start; move it so the cursor line is visible */
+    ls = editor_line_start(e, e->pos);
+    if (ls < e->top_pos) e->top_pos = ls;
+    for (;;) {
+        long long t;
+        long long lines = 0;
+        t = e->top_pos;
+        while (t < ls && lines < 100000) {
+            if (d[t] == '\n') lines++;
+            t++;
+        }
+        if (lines < body) break;
+        e->top_pos = editor_line_end(e, e->top_pos) + 1;
+        if (e->top_pos > (long long)buf_size(&e->data)) e->top_pos = (long long)buf_size(&e->data);
+    }
+    /* horizontal scroll to keep the cursor visible */
+    cur_col = editor_disp_col(e, e->pos);
+    if (cur_col < e->left) e->left = cur_col;
+    if (cur_col >= e->left + (long long)(w - gutter)) e->left = cur_col - (long long)(w - gutter) + 1;
+    if (e->left < 0) e->left = 0;
+
+    s->clear();
+    if (e->modified) snprintf(head, sizeof(head), " Edit: %s  [modified] ", e->path);
+    else snprintf(head, sizeof(head), " Edit: %s ", e->path);
+    s->text_pad(0, 0, w, head, hdr);
+    snprintf(foot, sizeof(foot), " line %lld, col %lld  (%lld bytes)   F2/Ctrl-S save  Ctrl-Q quit  Ctrl-F find  Ctrl-G goto  Esc quit ",
+             cline + 1, ccol + 1, (long long)buf_size(&e->data));
+    s->text_pad(0, h - 1, w, foot, foot_st);
+
+    start = e->top_pos;
+    top_line = 0;
+    /* line number of top_pos */
+    {
+        long long i;
+        for (i = 0; i < start; i++) {
+            if (d[i] == '\n') top_line++;
+        }
+    }
+    for (r = 0; r < body; r++) {
+        long long line_no = top_line + r + 1;
+        long long le;
+        long long i;
+        int col = 0;
+        int disp = 0;
+        char num[16];
+        if (start > (long long)buf_size(&e->data)) break;
+        le = editor_line_end(e, start);
+        snprintf(num, sizeof(num), "%5lld ", line_no);
+        s->text_pad(0, 1 + r, gutter, num, gutter_st);
+        for (i = start; i < le; i++) {
+            uint32_t cp;
+            int n;
+            int cw;
+            if (d[i] == '\t') {
+                int spaces = 8 - (disp % 8);
+                int k;
+                for (k = 0; k < spaces; k++) {
+                    if (disp >= e->left && col < w - gutter - 1) s->set(gutter + col, 1 + r, ' ', plain);
+                    if (disp >= e->left) col++;
+                    disp++;
+                }
+                continue;
+            }
+            n = cmc_utf8_next((const char *)(d + i), &cp);
+            if (cp < 0x20u || cp == 0x7fu) cp = 0x00B7u;
+            cw = cmc_cp_width(cp);
+            if (cw == 0) cw = 1;
+            if (disp >= e->left) {
+                if (col + cw <= w - gutter) {
+                    if (cw == 1) s->set(gutter + col, 1 + r, cp, plain);
+                    else {
+                        s->text(gutter + col, 1 + r, cw, (const char *)(d + i), plain);
+                    }
+                }
+                col += cw;
+            }
+            disp += cw;
+            i += n - 1;
+        }
+        /* draw the cursor cell by reversing it */
+        if (start <= e->pos && e->pos <= le) {
+            int cx = gutter + (int)(cur_col - e->left);
+            int cy = 1 + r;
+            if (cx >= gutter && cx < w && cy >= 1 && cy < h - 1) {
+                Cell *cell = (Cell *)0;
+                (void)cell;
+                s->set(cx, cy, 0x2588u, st_bga(CC_BLACK, CC_WHITE, 0));
+            }
+        }
+        if (le >= (long long)buf_size(&e->data)) {
+            break;
+        }
+        start = le + 1;
+    }
+}
+
+/* Move the cursor up/down one line, keeping the preferred display column. */
+static void editor_move_vertical(Editor *e, int dir) {
+    long long col = editor_disp_col(e, e->pos);
+    long long ls;
+    if (e->pref_col_valid) col = e->pref_col;
+    e->pref_col = col;
+    e->pref_col_valid = 1;
+    ls = editor_line_start(e, e->pos);
+    if (dir < 0) {
+        long long prev;
+        if (ls == 0) {
+            e->pos = 0;
+            return;
+        }
+        prev = editor_line_start(e, ls - 1);
+        e->pos = editor_pos_for_col(e, prev, col);
+    } else {
+        long long le = editor_line_end(e, e->pos);
+        if (le >= (long long)buf_size(&e->data)) return;
+        e->pos = editor_pos_for_col(e, le + 1, col);
+    }
+}
+
+static long long editor_find(Editor *e, const char *needle, long long from) {
+    size_t nlen = strlen(needle);
+    long long len = (long long)buf_size(&e->data);
+    unsigned char *d = buf_bytes(&e->data);
+    long long i;
+    if (nlen == 0u) return -1;
+    for (i = from; i + (long long)nlen <= len; i++) {
+        if (strncasecmp((const char *)(d + i), needle, nlen) == 0) return i;
+    }
+    for (i = 0; i + (long long)nlen <= from && i + (long long)nlen <= len; i++) {
+        if (strncasecmp((const char *)(d + i), needle, nlen) == 0) return i;
+    }
+    return -1;
+}
+
+/* Returns: 0 keep editing, 1 close requested (dirty handled by the caller). */
+static int editor_key(Editor *e, Key k) {
+    long long len = (long long)buf_size(&e->data);
+    unsigned char *d = buf_bytes(&e->data);
+    int page = e->rows > 2 ? e->rows - 1 : 1;
+    if (k.code == K_ESC) return 1;
+    if (k.code == K_CHAR && k.mods == 0) {
+        if (k.ch == '\r') return 0;
+        editor_insert_cp(e, k.ch);
+        return 0;
+    }
+    if (k.code == K_CHAR && k.mods == KM_CTRL) {
+        if (k.ch == 'q') return 1;
+        if (k.ch == 'a') e->pos = editor_line_start(e, e->pos);
+        else if (k.ch == 'e') e->pos = editor_line_end(e, e->pos);
+        else if (k.ch == 'k') {
+            long long le = editor_line_end(e, e->pos);
+            long long del = le - e->pos;
+            if (le < len) del++;
+            if (del > 0) {
+                if (buf_splice(&e->data, (size_t)e->pos, (size_t)del, (const unsigned char *)0, 0u) == 0) {
+                    e->modified = 1;
+                    e->pref_col_valid = 0;
+                }
+            }
+        } else if (k.ch == 'd') {
+            if (e->pos < len) {
+                long long p = e->pos;
+                e->pos++;
+                while (e->pos < len && (d[e->pos] & 0xC0u) == 0x80u) e->pos++;
+                buf_splice(&e->data, (size_t)p, (size_t)(e->pos - p), (const unsigned char *)0, 0u);
+                e->pos = p;
+                e->modified = 1;
+                e->pref_col_valid = 0;
+            }
+        }
+        return 0;
+    }
+    if (k.code == K_CHAR) return 0;
+    if (k.code == K_ENTER) {
+        unsigned char nl = '\n';
+        editor_insert_bytes(e, &nl, 1u);
+        return 0;
+    }
+    if (k.code == K_TAB) {
+        unsigned char tb = '\t';
+        editor_insert_bytes(e, &tb, 1u);
+        return 0;
+    }
+    if (k.code == K_BS) {
+        if (e->pos > 0) {
+            long long end = e->pos;
+            editor_prev_char(e);
+            if (buf_splice(&e->data, (size_t)e->pos, (size_t)(end - e->pos), (const unsigned char *)0, 0u) == 0) {
+                e->modified = 1;
+                e->pref_col_valid = 0;
+            }
+        }
+        return 0;
+    }
+    if (k.code == K_DEL) {
+        if (e->pos < len) {
+            long long end = e->pos + 1;
+            while (end < len && (d[end] & 0xC0u) == 0x80u) end++;
+            buf_splice(&e->data, (size_t)e->pos, (size_t)(end - e->pos), (const unsigned char *)0, 0u);
+            e->modified = 1;
+            e->pref_col_valid = 0;
+        }
+        return 0;
+    }
+    if (k.code == K_LEFT) {
+        editor_prev_char(e);
+        e->pref_col_valid = 0;
+        return 0;
+    }
+    if (k.code == K_RIGHT) {
+        editor_next_char(e);
+        e->pref_col_valid = 0;
+        return 0;
+    }
+    if (k.code == K_UP) {
+        editor_move_vertical(e, -1);
+        return 0;
+    }
+    if (k.code == K_DOWN) {
+        editor_move_vertical(e, 1);
+        return 0;
+    }
+    if (k.code == K_HOME) {
+        e->pos = editor_line_start(e, e->pos);
+        e->pref_col_valid = 0;
+        return 0;
+    }
+    if (k.code == K_END) {
+        e->pos = editor_line_end(e, e->pos);
+        e->pref_col_valid = 0;
+        return 0;
+    }
+    if (k.code == K_PGUP || k.code == K_PGDN) {
+        int i;
+        int n = k.code == K_PGUP ? -page : page;
+        for (i = 0; i < (n < 0 ? -n : n); i++) editor_move_vertical(e, n < 0 ? -1 : 1);
+        return 0;
+    }
+    return 0;
+}
+
+#endif

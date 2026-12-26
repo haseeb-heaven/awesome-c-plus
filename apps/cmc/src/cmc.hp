@@ -1,0 +1,469 @@
+/* cmc — Midnight Commander-style dual-pane file manager in Modern C+.
+ *
+ * cmc.hp: shared constants, small path/text helpers and the growable byte
+ * buffer used by the viewer, the editor and the archive readers.
+ */
+#ifndef CMC_COMMON_HP
+#define CMC_COMMON_HP
+
+#include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <fnmatch.h>
+#include <limits.h>
+#include <pwd.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/select.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <sys/types.h>
+#include <termios.h>
+#include <sys/ioctl.h>
+#include <time.h>
+#include <unistd.h>
+#include "stdlib/error.hp"
+
+#define CMC_VERSION "1.0.0"
+#define CMC_NAME "cmc"
+
+#define CMC_PATH_MAX 1024
+#define CMC_NAME_MAX 256
+#define CMC_ARC_MAX 512
+
+/* Colour palette indices (16 ANSI colours). CMC_COLOR_DEFAULT means the
+ * terminal's own default foreground/background. */
+#define CMC_COLOR_DEFAULT 16
+
+enum {
+    CC_BLACK = 0, CC_RED, CC_GREEN, CC_YELLOW, CC_BLUE, CC_MAGENTA, CC_CYAN, CC_WHITE,
+    CC_GRAY, CC_BRED, CC_BGREEN, CC_BYELLOW, CC_BBLUE, CC_BMAGENTA, CC_BCYAN, CC_BWHITE
+};
+
+#define CM_BOLD 1
+#define CM_DIM 2
+#define CM_ITALIC 4
+#define CM_UNDERLINE 8
+#define CM_REVERSE 16
+
+typedef struct {
+    uint8_t fg;
+    uint8_t bg;
+    uint8_t attrs;
+} Style;
+
+static Style st_make(uint8_t fg, uint8_t bg, uint8_t attrs) {
+    Style s;
+    s.fg = fg;
+    s.bg = bg;
+    s.attrs = attrs;
+    return s;
+}
+
+static Style st_plain(void) { return st_make(CMC_COLOR_DEFAULT, CMC_COLOR_DEFAULT, 0); }
+static Style st_fg(uint8_t c) { return st_make(c, CMC_COLOR_DEFAULT, 0); }
+static Style st_fgb(uint8_t c, uint8_t attrs) { return st_make(c, CMC_COLOR_DEFAULT, attrs); }
+static Style st_fga(uint8_t c, uint8_t attrs) { return st_make(c, CMC_COLOR_DEFAULT, attrs); }
+static Style st_bg(uint8_t fg, uint8_t bg) { return st_make(fg, bg, 0); }
+static Style st_bga(uint8_t fg, uint8_t bg, uint8_t attrs) { return st_make(fg, bg, attrs); }
+
+/* ------------------------------------------------------------------ */
+/* Growable byte buffer                                                */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    unsigned char *data;
+    size_t len;
+    size_t cap;
+} Buf;
+
+static void buf_init(Buf *b) {
+    b->data = (unsigned char *)0;
+    b->len = 0;
+    b->cap = 0;
+}
+
+static void buf_drop(Buf *b) {
+    if (b->data != (unsigned char *)0) stdlib_release(b->data);
+    b->data = (unsigned char *)0;
+    b->len = 0;
+    b->cap = 0;
+}
+
+static size_t buf_size(Buf *b) { return b->len; }
+static size_t buf_capacity(Buf *b) { return b->cap; }
+static unsigned char *buf_bytes(Buf *b) { return b->data; }
+
+static void buf_clear(Buf *b) {
+    b->len = 0;
+    if (b->data != (unsigned char *)0) b->data[0] = 0;
+}
+
+static int buf_reserve(Buf *b, size_t want) {
+    size_t next;
+    void *grown;
+    if (want + 1u <= b->cap) return 0;
+    next = b->cap == 0u ? (size_t)256 : b->cap;
+    while (next < want + 1u) {
+        if (next > ((size_t)-1) / 2u) return -1;
+        next *= 2u;
+    }
+    grown = stdlib_realloc(b->data, next);
+    if (grown == (void *)0) return -1;
+    b->data = (unsigned char *)grown;
+    b->cap = next;
+    return 0;
+}
+
+static int buf_append(Buf *b, const void *p, size_t n) {
+    if (n == 0u) return 0;
+    if (buf_reserve(b, b->len + n) != 0) return -1;
+    memcpy(b->data + b->len, p, n);
+    b->len += n;
+    b->data[b->len] = 0;
+    return 0;
+}
+
+static int buf_append_str(Buf *b, const char *s) {
+    if (s == (const char *)0) return 0;
+    return buf_append(b, s, strlen(s));
+}
+
+static int buf_putc(Buf *b, int c) {
+    unsigned char ch = (unsigned char)c;
+    return buf_append(b, &ch, 1u);
+}
+
+static int buf_append_cp(Buf *b, uint32_t cp) {
+    unsigned char tmp[4];
+    int n = 0;
+    if (cp < 0x80u) {
+        tmp[0] = (unsigned char)cp;
+        n = 1;
+    } else if (cp < 0x800u) {
+        tmp[0] = (unsigned char)(0xC0u | (cp >> 6));
+        tmp[1] = (unsigned char)(0x80u | (cp & 0x3Fu));
+        n = 2;
+    } else if (cp < 0x10000u) {
+        tmp[0] = (unsigned char)(0xE0u | (cp >> 12));
+        tmp[1] = (unsigned char)(0x80u | ((cp >> 6) & 0x3Fu));
+        tmp[2] = (unsigned char)(0x80u | (cp & 0x3Fu));
+        n = 3;
+    } else if (cp < 0x110000u) {
+        tmp[0] = (unsigned char)(0xF0u | (cp >> 18));
+        tmp[1] = (unsigned char)(0x80u | ((cp >> 12) & 0x3Fu));
+        tmp[2] = (unsigned char)(0x80u | ((cp >> 6) & 0x3Fu));
+        tmp[3] = (unsigned char)(0x80u | (cp & 0x3Fu));
+        n = 4;
+    } else {
+        tmp[0] = '?';
+        n = 1;
+    }
+    return buf_append(b, tmp, (size_t)n);
+}
+
+/* Replace [pos, pos+del) with ins[0..add). */
+static int buf_splice(Buf *b, size_t pos, size_t del, const unsigned char *ins, size_t add) {
+    size_t tail;
+    size_t newsz;
+    if (pos > b->len) pos = b->len;
+    if (del > b->len - pos) del = b->len - pos;
+    tail = b->len - pos - del;
+    newsz = pos + add + tail;
+    if (newsz > b->len) {
+        if (buf_reserve(b, newsz) != 0) return -1;
+    }
+    if (tail > 0u) memmove(b->data + pos + add, b->data + pos + del, tail);
+    if (add > 0u && ins != (const unsigned char *)0) memmove(b->data + pos, ins, add);
+    b->len = newsz;
+    b->data[b->len] = 0;
+    return 0;
+}
+
+static char *buf_cstr(Buf *b) {
+    if (b->data == (unsigned char *)0) {
+        if (buf_reserve(b, 8u) != 0) return (char *)0;
+        b->data[0] = 0;
+    }
+    return (char *)b->data;
+}
+
+/* ------------------------------------------------------------------ */
+/* String / path helpers                                               */
+/* ------------------------------------------------------------------ */
+
+static int cmc_str_copy(char *dst, size_t cap, const char *src) {
+    size_t n;
+    if (cap == 0u) return 0;
+    if (src == (const char *)0) src = "";
+    n = strlen(src);
+    if (n >= cap) n = cap - 1u;
+    memcpy(dst, src, n);
+    dst[n] = 0;
+    return (int)n;
+}
+
+static int cmc_str_cat(char *dst, size_t cap, const char *src) {
+    size_t have = strlen(dst);
+    size_t add;
+    if (have + 1u >= cap) return 0;
+    add = strlen(src);
+    if (add > cap - have - 1u) add = cap - have - 1u;
+    memcpy(dst + have, src, add);
+    dst[have + add] = 0;
+    return (int)add;
+}
+
+static const char *cmc_base(const char *path) {
+    const char *slash;
+    if (path == (const char *)0 || path[0] == '\0') return "";
+    slash = strrchr(path, '/');
+    if (slash == (const char *)0) return path;
+    if (slash[1] == '\0') return slash;
+    return slash + 1;
+}
+
+/* Directory part of `path`, written into `dst`. "/" for top-level entries. */
+static void cmc_dirname(const char *path, char *dst, size_t cap) {
+    const char *slash;
+    size_t n;
+    if (path == (const char *)0 || path[0] == '\0') {
+        cmc_str_copy(dst, cap, ".");
+        return;
+    }
+    slash = strrchr(path, '/');
+    if (slash == (const char *)0) {
+        cmc_str_copy(dst, cap, ".");
+        return;
+    }
+    if (slash == path) {
+        cmc_str_copy(dst, cap, "/");
+        return;
+    }
+    n = (size_t)(slash - path);
+    if (n >= cap) n = cap - 1u;
+    memcpy(dst, path, n);
+    dst[n] = 0;
+}
+
+/* Join `base` and `name`; an absolute `name` or `base`=="~" is handled. */
+static void cmc_join(const char *base, const char *name, char *dst, size_t cap) {
+    size_t blen;
+    if (name == (const char *)0) name = "";
+    if (name[0] == '/') {
+        cmc_str_copy(dst, cap, name);
+        return;
+    }
+    if (base == (const char *)0 || base[0] == '\0') base = "/";
+    cmc_str_copy(dst, cap, base);
+    blen = strlen(dst);
+    if (blen > 0u && dst[blen - 1u] != '/') cmc_str_cat(dst, cap, "/");
+    cmc_str_cat(dst, cap, name);
+}
+
+/* Lexically normalise a path (collapses "//", "/./" and "/../"). */
+typedef struct {
+    int start;
+    int len;
+} CmcSeg;
+
+static void cmc_norm(const char *in, char *dst, size_t cap) {
+    char tmp[CMC_PATH_MAX];
+    CmcSeg segs[256];
+    int nseg = 0;
+    int absolute = 0;
+    int i = 0;
+    int n;
+    cmc_str_copy(tmp, sizeof(tmp), in == (const char *)0 ? "." : in);
+    n = (int)strlen(tmp);
+    if (n > 0 && tmp[0] == '/') absolute = 1;
+    while (i < n) {
+        int s;
+        int len;
+        while (i < n && tmp[i] == '/') i++;
+        s = i;
+        while (i < n && tmp[i] != '/') i++;
+        len = i - s;
+        if (len == 0) continue;
+        if (len == 1 && tmp[s] == '.') continue;
+        if (len == 2 && tmp[s] == '.' && tmp[s + 1] == '.') {
+            if (nseg > 0) {
+                CmcSeg t = segs[nseg - 1];
+                if (t.len == 2 && tmp[t.start] == '.' && tmp[t.start + 1] == '.') {
+                    if (nseg < 256) {
+                        segs[nseg].start = s;
+                        segs[nseg].len = len;
+                        nseg++;
+                    }
+                } else {
+                    nseg--;
+                }
+            } else if (!absolute) {
+                if (nseg < 256) {
+                    segs[nseg].start = s;
+                    segs[nseg].len = len;
+                    nseg++;
+                }
+            }
+            continue;
+        }
+        if (nseg < 256) {
+            segs[nseg].start = s;
+            segs[nseg].len = len;
+            nseg++;
+        }
+    }
+    dst[0] = 0;
+    if (absolute) cmc_str_cat(dst, cap, "/");
+    for (i = 0; i < nseg; i++) {
+        char part[CMC_NAME_MAX];
+        int l = segs[i].len;
+        if (l >= (int)sizeof(part)) l = (int)sizeof(part) - 1;
+        memcpy(part, tmp + segs[i].start, (size_t)l);
+        part[l] = 0;
+        if (i > 0) cmc_str_cat(dst, cap, "/");
+        cmc_str_cat(dst, cap, part);
+    }
+    if (dst[0] == 0) cmc_str_copy(dst, cap, absolute ? "/" : ".");
+}
+
+/* Expand a leading "~" or "~user" using the passwd database. */
+static void cmc_expand_tilde(const char *in, char *dst, size_t cap) {
+    const char *home;
+    if (in == (const char *)0 || in[0] != '~') {
+        cmc_str_copy(dst, cap, in == (const char *)0 ? "" : in);
+        return;
+    }
+    if (in[1] == '\0' || in[1] == '/') {
+        home = getenv("HOME");
+        if (home == (const char *)0) home = "/";
+        cmc_str_copy(dst, cap, home);
+        if (in[1] == '/') cmc_str_cat(dst, cap, in + 1);
+        return;
+    }
+    {
+        char user[128];
+        const char *slash = strchr(in + 1, '/');
+        size_t n = slash != (const char *)0 ? (size_t)(slash - (in + 1)) : strlen(in + 1);
+        struct passwd *pw;
+        if (n >= sizeof(user)) n = sizeof(user) - 1u;
+        memcpy(user, in + 1, n);
+        user[n] = 0;
+        pw = getpwnam(user);
+        if (pw == (struct passwd *)0) {
+            cmc_str_copy(dst, cap, in);
+            return;
+        }
+        cmc_str_copy(dst, cap, pw->pw_dir);
+        if (slash != (const char *)0) cmc_str_cat(dst, cap, slash);
+    }
+}
+
+static void cmc_human_size(long long bytes, char *dst, size_t cap) {
+    double v = (double)bytes;
+    if (bytes < 0) {
+        snprintf(dst, cap, "%lld", bytes);
+        return;
+    }
+    if (bytes < 1024) snprintf(dst, cap, "%lld", bytes);
+    else if (bytes < 1024LL * 1024LL) snprintf(dst, cap, "%.1fK", v / 1024.0);
+    else if (bytes < 1024LL * 1024LL * 1024LL) snprintf(dst, cap, "%.1fM", v / (1024.0 * 1024.0));
+    else snprintf(dst, cap, "%.1fG", v / (1024.0 * 1024.0 * 1024.0));
+}
+
+static void cmc_mode_string(unsigned int mode, char *dst, size_t cap) {
+    char out[11];
+    out[0] = S_ISDIR(mode) ? 'd' : (S_ISLNK(mode) ? 'l' : (S_ISCHR(mode) ? 'c' : (S_ISBLK(mode) ? 'b' : (S_ISFIFO(mode) ? 'p' : (S_ISSOCK(mode) ? 's' : '-')))));
+    out[1] = (mode & S_IRUSR) ? 'r' : '-';
+    out[2] = (mode & S_IWUSR) ? 'w' : '-';
+    out[3] = (mode & S_IXUSR) ? ((mode & S_ISUID) ? 's' : 'x') : ((mode & S_ISUID) ? 'S' : '-');
+    out[4] = (mode & S_IRGRP) ? 'r' : '-';
+    out[5] = (mode & S_IWGRP) ? 'w' : '-';
+    out[6] = (mode & S_IXGRP) ? ((mode & S_ISGID) ? 's' : 'x') : ((mode & S_ISGID) ? 'S' : '-');
+    out[7] = (mode & S_IROTH) ? 'r' : '-';
+    out[8] = (mode & S_IWOTH) ? 'w' : '-';
+    out[9] = (mode & S_IXOTH) ? ((mode & S_ISVTX) ? 't' : 'x') : ((mode & S_ISVTX) ? 'T' : '-');
+    out[10] = 0;
+    cmc_str_copy(dst, cap, out);
+}
+
+static void cmc_time_string(long long t, const char *fmt, char *dst, size_t cap) {
+    time_t tt = (time_t)t;
+    struct tm tm;
+    if (t <= 0) {
+        cmc_str_copy(dst, cap, "");
+        return;
+    }
+    if (localtime_r(&tt, &tm) == (struct tm *)0) {
+        cmc_str_copy(dst, cap, "");
+        return;
+    }
+    strftime(dst, cap, fmt, &tm);
+}
+
+/* Read a whole file into `out` (appends, does not clear). cap 0 = no limit.
+ * Returns 0 on success, -1 on error (errno set). */
+static int cmc_file_read(const char *path, Buf *out, size_t cap) {
+    int fd = open(path, O_RDONLY);
+    unsigned char chunk[65536];
+    if (fd < 0) return -1;
+    for (;;) {
+        ssize_t n = read(fd, chunk, sizeof(chunk));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return -1;
+        }
+        if (n == 0) break;
+        if (cap > 0u && buf_size(out) + (size_t)n > cap) {
+            size_t room = cap > buf_size(out) ? cap - buf_size(out) : 0u;
+            if (room > 0u) buf_append(out, chunk, room);
+            break;
+        }
+        if (buf_append(out, chunk, (size_t)n) != 0) {
+            close(fd);
+            errno = ENOMEM;
+            return -1;
+        }
+    }
+    close(fd);
+    return 0;
+}
+
+static int cmc_file_write(const char *path, const unsigned char *data, size_t len, unsigned int mode) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, (mode_t)(mode & 0777u));
+    size_t off = 0;
+    if (fd < 0) return -1;
+    while (off < len) {
+        ssize_t n = write(fd, data + off, len - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return -1;
+        }
+        off += (size_t)n;
+    }
+    if (close(fd) != 0) return -1;
+    return 0;
+}
+
+static int cmc_is_dir(const char *path) {
+    struct stat sb;
+    if (stat(path, &sb) != 0) return 0;
+    return S_ISDIR(sb.st_mode) ? 1 : 0;
+}
+
+static int cmc_exists(const char *path) {
+    struct stat sb;
+    return lstat(path, &sb) == 0 ? 1 : 0;
+}
+
+static long long cmc_now(void) {
+    return (long long)time((time_t *)0);
+}
+
+#endif

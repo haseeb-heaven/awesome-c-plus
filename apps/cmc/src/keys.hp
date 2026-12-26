@@ -1,0 +1,254 @@
+/* keys.hp: terminal key decoder (xterm/VT sequences) and key names. */
+#ifndef CMC_KEYS_HP
+#define CMC_KEYS_HP
+
+#include "cmc.hp"
+
+#define KM_SHIFT 1
+#define KM_ALT 2
+#define KM_CTRL 4
+
+enum {
+    K_NONE = 0, K_CHAR, K_ENTER, K_TAB, K_BTAB, K_BS, K_ESC,
+    K_UP, K_DOWN, K_LEFT, K_RIGHT, K_HOME, K_END, K_PGUP, K_PGDN,
+    K_DEL, K_INS,
+    K_F1, K_F2, K_F3, K_F4, K_F5, K_F6, K_F7, K_F8, K_F9, K_F10, K_F11, K_F12,
+    K_UNKNOWN
+};
+
+typedef struct {
+    int code;
+    uint32_t ch;
+    int mods;
+} Key;
+
+static Key key_make(int code, uint32_t ch, int mods) {
+    Key k;
+    k.code = code;
+    k.ch = ch;
+    k.mods = mods;
+    return k;
+}
+
+static int key_csi_mods(int param) {
+    int m = param - 1;
+    int out = 0;
+    if (m & 1) out |= KM_SHIFT;
+    if (m & 2) out |= KM_ALT;
+    if (m & 4) out |= KM_CTRL;
+    return out;
+}
+
+static int key_fcode(int n) {
+    switch (n) {
+        case 1: return K_F1;
+        case 2: return K_F2;
+        case 3: return K_F3;
+        case 4: return K_F4;
+        case 5: return K_F5;
+        case 6: return K_F6;
+        case 7: return K_F7;
+        case 8: return K_F8;
+        case 9: return K_F9;
+        case 10: return K_F10;
+        case 11: return K_F11;
+        case 12: return K_F12;
+        default: return K_UNKNOWN;
+    }
+}
+
+/* Decode complete keys from `buf`. Returns number of keys written; *consumed
+ * gets the number of bytes used. Incomplete escape sequences are left in the
+ * buffer for the next call. */
+static int key_decode(const unsigned char *buf, size_t len, Key *out, int max, size_t *consumed) {
+    size_t i = 0;
+    int count = 0;
+    while (i < len && count < max) {
+        unsigned char c = buf[i];
+        if (c == 0x1b) {
+            if (i + 1u >= len) {
+                out[count++] = key_make(K_ESC, 0, 0);
+                i++;
+                continue;
+            }
+            {
+                unsigned char n1 = buf[i + 1u];
+                if (n1 == '[') {
+                    size_t j = i + 2u;
+                    size_t pstart = j;
+                    int params[4];
+                    int nparams = 0;
+                    int k;
+                    while (j < len && buf[j] >= 0x20u && buf[j] <= 0x3fu) j++;
+                    if (j >= len) break; /* incomplete CSI */
+                    /* parse numeric parameters */
+                    params[0] = 0;
+                    params[1] = 0;
+                    params[2] = 0;
+                    params[3] = 0;
+                    nparams = 1;
+                    for (k = (int)pstart; k < (int)j; k++) {
+                        if (buf[k] >= '0' && buf[k] <= '9') {
+                            if (nparams <= 4) params[nparams - 1] = params[nparams - 1] * 10 + (int)(buf[k] - '0');
+                        } else if (buf[k] == ';' && nparams < 4) {
+                            nparams++;
+                        }
+                    }
+                    {
+                        unsigned char fin = buf[j];
+                        int mods = nparams >= 2 ? key_csi_mods(params[1]) : 0;
+                        int code = K_UNKNOWN;
+                        uint32_t ch = 0;
+                        if (fin == 'A') code = K_UP;
+                        else if (fin == 'B') code = K_DOWN;
+                        else if (fin == 'C') code = K_RIGHT;
+                        else if (fin == 'D') code = K_LEFT;
+                        else if (fin == 'H') code = K_HOME;
+                        else if (fin == 'F') code = K_END;
+                        else if (fin == 'Z') { code = K_BTAB; mods |= KM_SHIFT; }
+                        else if (fin == '~') {
+                            int p = params[0];
+                            if (p == 1 || p == 7) code = K_HOME;
+                            else if (p == 2) code = K_INS;
+                            else if (p == 3) code = K_DEL;
+                            else if (p == 4 || p == 8) code = K_END;
+                            else if (p == 5) code = K_PGUP;
+                            else if (p == 6) code = K_PGDN;
+                            else if (p >= 11 && p <= 15) code = key_fcode(p - 10);
+                            else if (p >= 17 && p <= 21) code = key_fcode(p - 11);
+                            else if (p == 23 || p == 24) code = key_fcode(p - 12);
+                            else code = K_UNKNOWN;
+                        } else if (fin == 'u' && params[0] > 0) {
+                            /* kitty/CSI-u basic code point */
+                            code = K_CHAR;
+                            ch = (uint32_t)params[0];
+                        }
+                        out[count++] = key_make(code, ch, mods);
+                        i = j + 1u;
+                        continue;
+                    }
+                } else if (n1 == 'O') {
+                    if (i + 2u >= len) break;
+                    {
+                        unsigned char fin = buf[i + 2u];
+                        int code = K_UNKNOWN;
+                        if (fin == 'P') code = K_F1;
+                        else if (fin == 'Q') code = K_F2;
+                        else if (fin == 'R') code = K_F3;
+                        else if (fin == 'S') code = K_F4;
+                        else if (fin == 'A') code = K_UP;
+                        else if (fin == 'B') code = K_DOWN;
+                        else if (fin == 'C') code = K_RIGHT;
+                        else if (fin == 'D') code = K_LEFT;
+                        else if (fin == 'H') code = K_HOME;
+                        else if (fin == 'F') code = K_END;
+                        else if (fin == 'M') code = K_ENTER;
+                        out[count++] = key_make(code, 0, 0);
+                        i += 3u;
+                        continue;
+                    }
+                } else if (n1 >= '1' && n1 <= '9') {
+                    /* MC-style ESC+digit = F1..F9 */
+                    out[count++] = key_make(key_fcode((int)(n1 - '0')), 0, 0);
+                    i += 2u;
+                    continue;
+                } else if (n1 == '0') {
+                    out[count++] = key_make(K_F10, 0, 0);
+                    i += 2u;
+                    continue;
+                } else {
+                    uint32_t cp;
+                    int n = cmc_utf8_next((const char *)(buf + i + 1u), &cp);
+                    out[count++] = key_make(K_CHAR, cp, KM_ALT);
+                    i += 1u + (size_t)n;
+                    continue;
+                }
+            }
+        }
+        if (c == 0x0d || c == 0x0a) {
+            out[count++] = key_make(K_ENTER, 0, 0);
+            i++;
+            continue;
+        }
+        if (c == 0x09) {
+            out[count++] = key_make(K_TAB, 0, 0);
+            i++;
+            continue;
+        }
+        if (c == 0x7f || c == 0x08) {
+            out[count++] = key_make(K_BS, 0, 0);
+            i++;
+            continue;
+        }
+        if (c < 0x20u) {
+            if (c == 0) {
+                out[count++] = key_make(K_UNKNOWN, 0, 0);
+            } else {
+                out[count++] = key_make(K_CHAR, (uint32_t)('a' + (int)c - 1), KM_CTRL);
+            }
+            i++;
+            continue;
+        }
+        {
+            uint32_t cp;
+            int n = cmc_utf8_next((const char *)(buf + i), &cp);
+            out[count++] = key_make(K_CHAR, cp, 0);
+            i += (size_t)n;
+        }
+    }
+    *consumed = i;
+    return count;
+}
+
+/* Token -> key, for the scripted test mode. Returns 0 on success. */
+static int key_from_token(const char *tok, Key *out) {
+    if (strcmp(tok, "up") == 0) { *out = key_make(K_UP, 0, 0); return 0; }
+    if (strcmp(tok, "down") == 0) { *out = key_make(K_DOWN, 0, 0); return 0; }
+    if (strcmp(tok, "left") == 0) { *out = key_make(K_LEFT, 0, 0); return 0; }
+    if (strcmp(tok, "right") == 0) { *out = key_make(K_RIGHT, 0, 0); return 0; }
+    if (strcmp(tok, "home") == 0) { *out = key_make(K_HOME, 0, 0); return 0; }
+    if (strcmp(tok, "end") == 0) { *out = key_make(K_END, 0, 0); return 0; }
+    if (strcmp(tok, "pgup") == 0) { *out = key_make(K_PGUP, 0, 0); return 0; }
+    if (strcmp(tok, "pgdn") == 0) { *out = key_make(K_PGDN, 0, 0); return 0; }
+    if (strcmp(tok, "enter") == 0) { *out = key_make(K_ENTER, 0, 0); return 0; }
+    if (strcmp(tok, "tab") == 0) { *out = key_make(K_TAB, 0, 0); return 0; }
+    if (strcmp(tok, "btab") == 0) { *out = key_make(K_BTAB, 0, 0); return 0; }
+    if (strcmp(tok, "bs") == 0) { *out = key_make(K_BS, 0, 0); return 0; }
+    if (strcmp(tok, "del") == 0) { *out = key_make(K_DEL, 0, 0); return 0; }
+    if (strcmp(tok, "ins") == 0) { *out = key_make(K_INS, 0, 0); return 0; }
+    if (strcmp(tok, "esc") == 0) { *out = key_make(K_ESC, 0, 0); return 0; }
+    if (strcmp(tok, "space") == 0) { *out = key_make(K_CHAR, ' ', 0); return 0; }
+    if (strcmp(tok, "f1") == 0) { *out = key_make(K_F1, 0, 0); return 0; }
+    if (strcmp(tok, "f2") == 0) { *out = key_make(K_F2, 0, 0); return 0; }
+    if (strcmp(tok, "f3") == 0) { *out = key_make(K_F3, 0, 0); return 0; }
+    if (strcmp(tok, "f4") == 0) { *out = key_make(K_F4, 0, 0); return 0; }
+    if (strcmp(tok, "f5") == 0) { *out = key_make(K_F5, 0, 0); return 0; }
+    if (strcmp(tok, "f6") == 0) { *out = key_make(K_F6, 0, 0); return 0; }
+    if (strcmp(tok, "f7") == 0) { *out = key_make(K_F7, 0, 0); return 0; }
+    if (strcmp(tok, "f8") == 0) { *out = key_make(K_F8, 0, 0); return 0; }
+    if (strcmp(tok, "f9") == 0) { *out = key_make(K_F9, 0, 0); return 0; }
+    if (strcmp(tok, "f10") == 0) { *out = key_make(K_F10, 0, 0); return 0; }
+    if (strcmp(tok, "f11") == 0) { *out = key_make(K_F11, 0, 0); return 0; }
+    if (strcmp(tok, "f12") == 0) { *out = key_make(K_F12, 0, 0); return 0; }
+    if (strcmp(tok, "c-s") == 0) { *out = key_make(K_CHAR, 's', KM_CTRL); return 0; }
+    if (strcmp(tok, "c-f") == 0) { *out = key_make(K_CHAR, 'f', KM_CTRL); return 0; }
+    if (strcmp(tok, "c-r") == 0) { *out = key_make(K_CHAR, 'r', KM_CTRL); return 0; }
+    if (strcmp(tok, "c-u") == 0) { *out = key_make(K_CHAR, 'u', KM_CTRL); return 0; }
+    if (strcmp(tok, "c-o") == 0) { *out = key_make(K_CHAR, 'o', KM_CTRL); return 0; }
+    if (strcmp(tok, "c-x") == 0) { *out = key_make(K_CHAR, 'x', KM_CTRL); return 0; }
+    if (strcmp(tok, "c-q") == 0) { *out = key_make(K_CHAR, 'q', KM_CTRL); return 0; }
+    if (strcmp(tok, "c-a") == 0) { *out = key_make(K_CHAR, 'a', KM_CTRL); return 0; }
+    if (strcmp(tok, "c-e") == 0) { *out = key_make(K_CHAR, 'e', KM_CTRL); return 0; }
+    if (strcmp(tok, "c-k") == 0) { *out = key_make(K_CHAR, 'k', KM_CTRL); return 0; }
+    if (strcmp(tok, "c-g") == 0) { *out = key_make(K_CHAR, 'g', KM_CTRL); return 0; }
+    if (strcmp(tok, "c-l") == 0) { *out = key_make(K_CHAR, 'l', KM_CTRL); return 0; }
+    if (strcmp(tok, "c-backslash") == 0) { *out = key_make(K_CHAR, '\\', KM_CTRL); return 0; }
+    if (strcmp(tok, "m-h") == 0) { *out = key_make(K_CHAR, 'h', KM_ALT); return 0; }
+    if (strcmp(tok, "m-!") == 0) { *out = key_make(K_CHAR, '!', KM_ALT); return 0; }
+    if (strcmp(tok, "m-*") == 0) { *out = key_make(K_CHAR, '*', KM_ALT); return 0; }
+    if (strcmp(tok, "m-s") == 0) { *out = key_make(K_CHAR, 's', KM_ALT); return 0; }
+    if (tok[0] != 0 && tok[1] == 0) { *out = key_make(K_CHAR, (uint32_t)(unsigned char)tok[0], 0); return 0; }
+    return -1;
+}
+
+#endif

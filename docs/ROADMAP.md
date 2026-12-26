@@ -106,7 +106,7 @@ Feasible = the core runtime primitives the project needs were probed ✅ above
 | HAS-12 | `cemacs` | Extensible terminal editor | Editor yes; Lisp-subset interpreter is the bulk | catatui, cvi/smoo buffer | high |
 | HAS-13 | `ccoreutils` | Core Unix file/text utilities | Yes — file/fs/process syscalls; CLI only | — | low (define vs cgrep/cfd/cdu) |
 | HAS-14 | `cgit` | Git-compatible VCS | Mostly — zlib in system SDK, SHA-1/256 via OpenSSL ✅; pack/idx protocol in-tree | cplusdb patterns, cssh (transport), ccurl (HTTP) | high |
-| HAS-15 | `cmc` | Midnight-Commander-style file manager | Yes — catatui ✅ + pty preview ✅ | catatui, pty helper | low |
+| HAS-15 | `cmc` | Midnight-Commander-style file manager | Yes — catatui ✅ + pty preview ✅ — shipped: `apps/cmc` (7,552 LOC, 84 tests, own cell-grid renderer) | catatui, pty helper | low |
 | HAS-16 | `cssh` | SSH client and transport | Primitives ✅ (OpenSSL/libsodium), but SSH KEX/ciphers/channel protocol must be written in-tree | catatui (session UI) | high |
 | HAS-17 | `csqlite` | Embedded relational SQL DB | Yes — file I/O/locks/mmap ✅; parser/VM/B-tree in-tree | csql-parser (optional), csqlite | medium |
 | HAS-18 | `credis` | Redis-compatible in-memory server | Yes — sockets + kqueue/poll ✅; event loop in-tree | — | medium |
