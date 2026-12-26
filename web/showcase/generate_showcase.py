@@ -170,6 +170,16 @@ PROJECTS = [
         "run": "cd apps/rivet-actors && ./build.sh",
     },
     {
+        "id": "cprometheus",
+        "name": "cprometheus",
+        "category": "Compilers & infra",
+        "summary": "Prometheus-compatible collector: scrapes endpoints, in-memory TSDB, PromQL subset, HTTP API and web UI.",
+        "dir": "apps/cprometheus",
+        "screenshot": "docs/screenshots/cprometheus/webui.png",
+        "reason": "Runs a local scrape server and query engine; the browser sandbox has no network server.",
+        "run": "cd apps/cprometheus && ./build.sh",
+    },
+    {
         "id": "stillroom-backend",
         "name": "stillroom-backend",
         "category": "Compilers & infra",

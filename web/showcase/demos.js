@@ -97,6 +97,18 @@ window.CPLUS_DEMOS = [
     "wasm": "cplusdb"
   },
   {
+    "id": "cprometheus",
+    "name": "cprometheus",
+    "category": "Compilers & infra",
+    "summary": "Prometheus-compatible collector: scrapes endpoints, in-memory TSDB, PromQL subset, HTTP API and web UI.",
+    "source": "apps/cprometheus",
+    "sourceUrl": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/apps/cprometheus/README.md",
+    "run": "cd apps/cprometheus && ./build.sh",
+    "mode": "local",
+    "screenshot": "shots/webui.png",
+    "reason": "Runs a local scrape server and query engine; the browser sandbox has no network server."
+  },
+  {
     "id": "cpython",
     "name": "cpython",
     "category": "Compilers & infra",
@@ -169,18 +181,6 @@ window.CPLUS_DEMOS = [
     "wasm": "mu"
   },
   {
-    "id": "macos-launcher",
-    "name": "macos-launcher",
-    "category": "Desktop apps",
-    "summary": "Fuzzy hotkey application launcher for macOS.",
-    "source": "apps/macos-launcher",
-    "sourceUrl": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/apps/macos-launcher/README.md",
-    "run": "cd apps/macos-launcher && ./build.sh",
-    "mode": "local",
-    "screenshot": "shots/macos-launcher-query.png",
-    "reason": "Global hotkey and AppKit window; macOS-only desktop app."
-  },
-  {
     "id": "cbrowser",
     "name": "cbrowser",
     "category": "Desktop apps",
@@ -191,6 +191,18 @@ window.CPLUS_DEMOS = [
     "mode": "local",
     "screenshot": "shots/cbrowser-start.png",
     "reason": "Native AppKit + WebKit window; macOS-only desktop app."
+  },
+  {
+    "id": "macos-launcher",
+    "name": "macos-launcher",
+    "category": "Desktop apps",
+    "summary": "Fuzzy hotkey application launcher for macOS.",
+    "source": "apps/macos-launcher",
+    "sourceUrl": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/apps/macos-launcher/README.md",
+    "run": "cd apps/macos-launcher && ./build.sh",
+    "mode": "local",
+    "screenshot": "shots/macos-launcher-query.png",
+    "reason": "Global hotkey and AppKit window; macOS-only desktop app."
   },
   {
     "id": "sewing-pattern",
