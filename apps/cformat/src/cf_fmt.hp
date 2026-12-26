@@ -1,0 +1,1829 @@
+/* cformat formatter engine.
+ *
+ * A token-based, layout-preserving formatter for C+ source:
+ *   - indentation, K&R / Allman braces, operator and punctuation spacing
+ *   - line wrapping at a column limit with indented continuations
+ *   - alignment of consecutive assignments and trailing comments
+ *   - blank-line preservation (collapsed to max_blank)
+ *   - `// fmt off` .. `// fmt on` regions copied verbatim
+ * The formatter is a pure function of its tokens, so formatting twice yields
+ * the same text (idempotent). */
+#ifndef CPLUS_APPS_CFORMAT_FMT_HP
+#define CPLUS_APPS_CFORMAT_FMT_HP
+
+#include <string.h>
+#include "cf_lex.hp"
+#include "cf_util.hp"
+
+enum { CF_STYLE_KNR = 0, CF_STYLE_ALLMAN = 1 };
+enum { CF_ALIGN_NONE = 0, CF_ALIGN_COMMENTS = 1, CF_ALIGN_ASSIGNMENTS = 2, CF_ALIGN_ALL = 3 };
+
+typedef struct CfOpts {
+    int style;
+    int indent;
+    int width;
+    int align;          /* CF_ALIGN_* bit mask */
+    int max_blank;
+} CfOpts;
+
+static void cf_opts_default(CfOpts *o) {
+    o->style = CF_STYLE_KNR;
+    o->indent = 4;
+    o->width = 80;
+    o->align = CF_ALIGN_ALL;
+    o->max_blank = 1;
+}
+
+enum { CF_LINE_BLANK = 1, CF_LINE_VERBATIM = 2 };
+
+typedef struct CfLine {
+    char *text;
+    size_t len;
+    int indent;        /* indent level */
+    int comment_col;   /* index in text of a trailing comment, or -1 */
+    int flags;
+} CfLine;
+
+typedef struct CfLines {
+    CfLine *items;
+    size_t count;
+    size_t cap;
+} CfLines;
+
+static void cf_lines_init(CfLines *ls) {
+    ls->items = (CfLine *)0;
+    ls->count = 0;
+    ls->cap = 0;
+}
+
+static void cf_lines_free(CfLines *ls) {
+    size_t i;
+    for (i = 0; i < ls->count; i++)
+        free(ls->items[i].text);
+    free(ls->items);
+    ls->items = (CfLine *)0;
+    ls->count = 0;
+    ls->cap = 0;
+}
+
+static int cf_lines_push_own(CfLines *ls, char *text, size_t len, int indent,
+                             int comment_col, int flags) {
+    if (ls->count == ls->cap) {
+        size_t ncap = ls->cap == 0u ? 64u : ls->cap * 2u;
+        CfLine *next = (CfLine *)realloc(ls->items, ncap * sizeof(CfLine));
+        if (next == (CfLine *)0)
+            return -1;
+        ls->items = next;
+        ls->cap = ncap;
+    }
+    CfLine *ln = &ls->items[ls->count++];
+    ln->text = text;
+    ln->len = len;
+    ln->indent = indent;
+    ln->comment_col = comment_col;
+    ln->flags = flags;
+    return 0;
+}
+
+static int cf_lines_push(CfLines *ls, const char *text, size_t len, int indent,
+                         int comment_col, int flags) {
+    char *copy = (char *)malloc(len + 1u);
+    if (copy == (char *)0)
+        return -1;
+    if (len > 0u)
+        memcpy(copy, text, len);
+    copy[len] = 0;
+    return cf_lines_push_own(ls, copy, len, indent, comment_col, flags);
+}
+
+static int cf_lines_push_blank(CfLines *ls) {
+    return cf_lines_push(ls, "", 0u, 0, -1, CF_LINE_BLANK);
+}
+
+enum { CF_CTX_BLOCK = 1, CF_CTX_PAREN, CF_CTX_BRACKET, CF_CTX_INIT, CF_CTX_SINGLE };
+enum { CF_CTRL_NONE = 0, CF_CTRL_IF, CF_CTRL_FOR, CF_CTRL_WHILE, CF_CTRL_SWITCH };
+
+typedef struct CfCtx {
+    int kind;
+    int base_indent;
+    int ctrl_kind;
+    int is_switch;
+    int in_case;
+    int is_type_body;
+    int is_do;
+    long open_idx;
+} CfCtx;
+
+typedef struct CfBrk {
+    int pos;
+    int pri;
+} CfBrk;
+
+typedef struct CfFmt {
+    CfOpts opts;
+    const char *src;
+    size_t srclen;
+    const CfTok *toks;
+    size_t ntoks;
+    const char *path;
+
+    CfLines lines;
+    CfBuf lb;               /* current logical line */
+    int lb_started;
+    int lb_indent;          /* captured indent level for the line being built */
+    CfBrk *brk;
+    size_t nbrk;
+    size_t brkcap;
+
+    int indent;             /* current indent level */
+    int line_indent_override;
+    CfCtx *ctx;
+    size_t nctx;
+    size_t ctxcap;
+
+    int at_stmt_start;
+    int stmt_decl;
+    int paren_depth;
+    int pending_block_close;
+    int pending_block_close_do;
+    int pending_switch;
+    int in_case_label;
+    int in_label;
+    int after_label;
+    int pending_block_close_type;
+    int force_space_before;
+    long cast_paren_idx;
+    int had_error;
+    char err[128];
+    int err_line;
+    int err_col;
+} CfFmt;
+
+/* ---------- keyword / token classification ---------- */
+
+static const char *const CF_TYPE_KW[] = {
+    "void", "char", "short", "int", "long", "float", "double", "signed",
+    "unsigned", "_Bool", "_Complex", "_Imaginary", "struct", "union", "enum",
+    "class", "resource", "managed", "owned", "auto", "const", "volatile",
+    "static", "extern", "register", "inline", "restrict", "_Atomic",
+    "typedef", "_Noreturn", "_Thread_local", "_Alignas", "_Alignof",
+    "_Generic", "_Static_assert", "size_t", "ssize_t", "ptrdiff_t",
+    "int8_t", "int16_t", "int32_t", "int64_t", "uint8_t", "uint16_t",
+    "uint32_t", "uint64_t", "uintptr_t", "intptr_t", "FILE", "bool",
+    (const char *)0
+};
+
+static const char *const CF_CTRL_KW[] = {
+    "if", "else", "for", "while", "do", "switch", "case", "default",
+    "return", "goto", "break", "continue", "sizeof",
+    (const char *)0
+};
+
+static int cf_in_list(const char *const *list, const char *s, size_t n) {
+    int i;
+    for (i = 0; list[i] != (const char *)0; i++) {
+        if (cf_streq_n(s, n, list[i]))
+            return 1;
+    }
+    return 0;
+}
+
+static int cf_kw_is_type(const char *s, size_t n) {
+    return cf_in_list(CF_TYPE_KW, s, n);
+}
+
+static int cf_kw_is_ctrl(const char *s, size_t n) {
+    return cf_in_list(CF_CTRL_KW, s, n);
+}
+
+static int cf_kw_is_keyword(const char *s, size_t n) {
+    return cf_kw_is_type(s, n) || cf_kw_is_ctrl(s, n);
+}
+
+/* Control keywords that take a space before their '(' . */
+static int cf_kw_ctrl_paren(const char *s, size_t n) {
+    return cf_streq_n(s, n, "if") || cf_streq_n(s, n, "while") ||
+           cf_streq_n(s, n, "for") || cf_streq_n(s, n, "switch") ||
+           cf_streq_n(s, n, "return") || cf_streq_n(s, n, "case") ||
+           cf_streq_n(s, n, "else") || cf_streq_n(s, n, "do");
+}
+
+static int cf_tok_is_punct(const CfFmt *st, size_t i, const char *lit) {
+    const CfTok *t = &st->toks[i];
+    return t->kind == CF_TOK_PUNCT &&
+           cf_streq_n(st->src + t->off, t->len, lit);
+}
+
+static int cf_tok_is_word(const CfFmt *st, size_t i, const char *lit) {
+    const CfTok *t = &st->toks[i];
+    return t->kind == CF_TOK_IDENT &&
+           cf_streq_n(st->src + t->off, t->len, lit);
+}
+
+static long cf_prev_code(const CfFmt *st, size_t i) {
+    while (i > 0u) {
+        i--;
+        int k = st->toks[i].kind;
+        if (k == CF_TOK_LINE_COMMENT || k == CF_TOK_BLOCK_COMMENT)
+            continue;
+        return (long)i;
+    }
+    return -1;
+}
+
+static long cf_next_code(const CfFmt *st, size_t i) {
+    while (i < st->ntoks) {
+        int k = st->toks[i].kind;
+        if (k == CF_TOK_EOF)
+            return -1;
+        if (k == CF_TOK_LINE_COMMENT || k == CF_TOK_BLOCK_COMMENT) {
+            i++;
+            continue;
+        }
+        return (long)i;
+    }
+    return -1;
+}
+
+static int cf_tok_operand_end(const CfFmt *st, size_t idx) {
+    const CfTok *t = &st->toks[idx];
+    const char *s = st->src + t->off;
+    if (t->kind == CF_TOK_IDENT)
+        return !cf_kw_is_keyword(s, t->len);
+    if (t->kind == CF_TOK_NUMBER || t->kind == CF_TOK_STRING ||
+        t->kind == CF_TOK_CHAR)
+        return 1;
+    if (t->kind == CF_TOK_PUNCT) {
+        if (cf_streq_n(s, t->len, ")") || cf_streq_n(s, t->len, "]"))
+            return 1;
+        if (cf_streq_n(s, t->len, "++") || cf_streq_n(s, t->len, "--"))
+            return 1;
+    }
+    return 0;
+}
+
+static int cf_assignment_op(const char *s, size_t n) {
+    static const char *const ops[] = {"=", "+=", "-=", "*=", "/=", "%=",
+                                      "&=", "|=", "^=", "<<=", ">>=",
+                                      (const char *)0};
+    return cf_in_list(ops, s, n);
+}
+
+static int cf_break_op(const char *s, size_t n) {
+    static const char *const ops[] = {"+", "-", "*", "/", "%", "&", "|", "^",
+                                      "<<", ">>", "&&", "||", "==", "!=",
+                                      "<", ">", "<=", ">=", "?", ":",
+                                      (const char *)0};
+    return cf_in_list(ops, s, n);
+}
+
+/* previous code token index among those used for spacing / unary checks */
+static long cf_prev_code_from(const CfFmt *st, size_t i) {
+    return cf_prev_code(st, i);
+}
+
+static int cf_in_type_paren(const CfFmt *st, size_t idx) {
+    long j = (long)idx - 1;
+    int depth = 0;
+    while (j >= 0) {
+        const CfTok *t = &st->toks[j];
+        const char *s = st->src + t->off;
+        if (t->kind == CF_TOK_PUNCT) {
+            if (cf_streq_n(s, t->len, ")") || cf_streq_n(s, t->len, "]"))
+                depth++;
+            else if (cf_streq_n(s, t->len, "(")) {
+                if (depth == 0)
+                    break;
+                depth--;
+            } else if (depth == 0 && !cf_streq_n(s, t->len, "*")) {
+                return 0;
+            }
+        } else if (t->kind != CF_TOK_IDENT) {
+            if (depth == 0)
+                return 0;
+        }
+        j--;
+    }
+    if (j < 0)
+        return 0;
+    /* tokens between '(' and the star must be identifiers / '*' only */
+    long k;
+    int first = 1;
+    for (k = j + 1; k < (long)idx; k++) {
+        const CfTok *t = &st->toks[k];
+        if (t->kind == CF_TOK_IDENT) {
+            first = 0;
+            continue;
+        }
+        if (t->kind == CF_TOK_PUNCT) {
+            const char *s = st->src + t->off;
+            if (cf_streq_n(s, t->len, "*"))
+                continue;
+        }
+        return 0;
+    }
+    return first == 0;
+}
+
+static int cf_star_is_pointer(CfFmt *st, size_t idx) {
+    if (st->stmt_decl)
+        return 1;
+    long pi = cf_prev_code_from(st, idx);
+    if (pi >= 0) {
+        const CfTok *p = &st->toks[pi];
+        if (p->kind == CF_TOK_IDENT &&
+            cf_kw_is_type(st->src + p->off, p->len))
+            return 1;
+    }
+    long ni = cf_next_code(st, idx + 1);
+    if (ni >= 0 && st->toks[ni].kind == CF_TOK_PUNCT) {
+        const char *ns = st->src + st->toks[ni].off;
+        if (cf_streq_n(ns, st->toks[ni].len, ")") ||
+            cf_streq_n(ns, st->toks[ni].len, ",")) {
+            if (cf_in_type_paren(st, idx))
+                return 1;
+        }
+    }
+    return 0;
+}
+
+/* Is the punctuation token at idx a unary prefix operator? */
+static int cf_punct_is_unary_prefix(CfFmt *st, size_t idx) {
+    const CfTok *t = &st->toks[idx];
+    const char *s = st->src + t->off;
+    size_t l = t->len;
+    long pi;
+    int prev_end = 0;
+    if (t->kind != CF_TOK_PUNCT)
+        return 0;
+    pi = cf_prev_code_from(st, idx);
+    if (pi >= 0)
+        prev_end = cf_tok_operand_end(st, (size_t)pi);
+    if (pi >= 0 && st->cast_paren_idx == pi)
+        prev_end = 0;
+    if (l == 1 && (s[0] == '!' || s[0] == '~'))
+        return 1;
+    if (l == 1 && s[0] == '*')
+        return cf_star_is_pointer(st, idx) || !prev_end;
+    if (l == 1 && s[0] == '&')
+        return !prev_end;
+    if (l == 1 && (s[0] == '+' || s[0] == '-'))
+        return !prev_end;
+    if (l == 2 && (memcmp(s, "++", 2) == 0 || memcmp(s, "--", 2) == 0))
+        return !prev_end;
+    return 0;
+}
+
+/* ---------- line builder ---------- */
+
+static void cf_lb_begin(CfFmt *st) {
+    if (!st->lb_started) {
+        st->lb_started = 1;
+        st->lb_indent = st->line_indent_override >= 0 ? st->line_indent_override
+                                                      : st->indent;
+    }
+}
+
+static int cf_lb_empty(const CfFmt *st) {
+    return st->lb.len == 0u;
+}
+
+static void cf_lb_reset(CfFmt *st) {
+    cf_buf_clear(&st->lb);
+    st->nbrk = 0;
+    st->lb_started = 0;
+    st->line_indent_override = -1;
+}
+
+static void cf_lb_space(CfFmt *st) {
+    if (st->lb.len > 0u && st->lb.data[st->lb.len - 1u] != ' ')
+        cf_buf_putc(&st->lb, ' ');
+}
+
+static void cf_lb_append_n(CfFmt *st, const char *p, size_t n) {
+    cf_lb_begin(st);
+    cf_buf_putn(&st->lb, p, n);
+}
+
+static void cf_lb_append(CfFmt *st, const char *p) {
+    cf_lb_append_n(st, p, strlen(p));
+}
+
+static void cf_lb_break(CfFmt *st, int pri) {
+    if (st->lb.len == 0u)
+        return;
+    if (st->nbrk == st->brkcap) {
+        size_t ncap = st->brkcap == 0u ? 32u : st->brkcap * 2u;
+        CfBrk *next = (CfBrk *)realloc(st->brk, ncap * sizeof(CfBrk));
+        if (next == (CfBrk *)0)
+            return;
+        st->brk = next;
+        st->brkcap = ncap;
+    }
+    st->brk[st->nbrk].pos = (int)st->lb.len;
+    st->brk[st->nbrk].pri = pri;
+    st->nbrk++;
+}
+
+static size_t cf_rtrim_len(const char *s, size_t start, size_t end) {
+    while (end > start && (s[end - 1u] == ' ' || s[end - 1u] == '\t' ||
+                           s[end - 1u] == '\r'))
+        end--;
+    return end;
+}
+
+/* Pushes st->lb into the line list, wrapping at the column limit. */
+static void cf_flush_line(CfFmt *st) {
+    if (st->lb.len == 0u) {
+        st->lb_started = 0;
+        st->line_indent_override = -1;
+        return;
+    }
+    const char *s = st->lb.data;
+    size_t n = st->lb.len;
+    int base_level = st->lb_started ? st->lb_indent : st->indent;
+    int unit = st->opts.indent;
+    int width = st->opts.width;
+    int base_cols = base_level * unit;
+    size_t pos = 0;
+    int first = 1;
+    while (pos < n) {
+        while (pos < n && s[pos] == ' ')
+            pos++;
+        if (pos >= n)
+            break;
+        int cols = first ? base_cols : base_cols + unit;
+        size_t rem = n - pos;
+        int avail = width - cols;
+        size_t best = 0;
+        int bestpri = -1;
+        size_t first_after = 0;
+        size_t k;
+        int need_wrap = width > 0 && (int)rem > avail;
+        if (need_wrap && avail > 4) {
+            for (k = 0; k < st->nbrk; k++) {
+                size_t b = (size_t)st->brk[k].pos;
+                if (b <= pos || b >= n)
+                    continue;
+                if ((int)(b - pos) <= avail) {
+                    if (st->brk[k].pri > bestpri ||
+                        (st->brk[k].pri == bestpri && b > best)) {
+                        best = b;
+                        bestpri = st->brk[k].pri;
+                    }
+                } else if (first_after == 0) {
+                    first_after = b;
+                }
+            }
+        }
+        if (need_wrap && best == 0)
+            best = first_after;
+        if (!need_wrap || best == 0 || best <= pos) {
+            size_t end = cf_rtrim_len(s, pos, n);
+            size_t len = end - pos;
+            if (len > 0u)
+                cf_lines_push(&st->lines, s + pos, len,
+                              first ? base_level : base_level + 1, -1, 0);
+            break;
+        }
+        size_t end = cf_rtrim_len(s, pos, best);
+        if (end > pos)
+            cf_lines_push(&st->lines, s + pos, end - pos,
+                          first ? base_level : base_level + 1, -1, 0);
+        pos = best;
+        first = 0;
+    }
+    cf_lb_reset(st);
+}
+
+/* Attach a trailing comment to the last emitted non-blank line. */
+static int cf_attach_comment(CfLines *ls, const char *text, size_t len) {
+    if (ls->count == 0u)
+        return 0;
+    len = cf_rtrim_len(text, 0u, len);
+    CfLine *ln = &ls->items[ls->count - 1u];
+    while (ln->len > 0u &&
+           (ln->text[ln->len - 1u] == ' ' || ln->text[ln->len - 1u] == '\t'))
+        ln->len--;
+    char *nt = (char *)realloc(ln->text, ln->len + 1u + len + 1u);
+    if (nt == (char *)0)
+        return -1;
+    nt[ln->len] = ' ';
+    if (len > 0u)
+        memcpy(nt + ln->len + 1u, text, len);
+    ln->comment_col = (int)ln->len + 1;
+    ln->len = ln->len + 1u + len;
+    nt[ln->len] = 0;
+    ln->text = nt;
+    return 0;
+}
+
+static void cf_maybe_blank(CfFmt *st, const CfTok *t) {
+    if (st->opts.max_blank <= 0)
+        return;
+    if (t->nl_before < 2)
+        return;
+    if (!cf_lb_empty(st))
+        return;
+    if (st->lines.count == 0u)
+        return;
+    if (st->lines.items[st->lines.count - 1u].flags & CF_LINE_BLANK)
+        return;
+    int blanks = t->nl_before - 1;
+    if (blanks > st->opts.max_blank)
+        blanks = st->opts.max_blank;
+    int k;
+    for (k = 0; k < blanks; k++)
+        cf_lines_push_blank(&st->lines);
+}
+
+/* ---------- context stack ---------- */
+
+static void cf_ctx_push(CfFmt *st, CfCtx c) {
+    if (st->nctx == st->ctxcap) {
+        size_t ncap = st->ctxcap == 0u ? 32u : st->ctxcap * 2u;
+        CfCtx *next = (CfCtx *)realloc(st->ctx, ncap * sizeof(CfCtx));
+        if (next == (CfCtx *)0)
+            abort();
+        st->ctx = next;
+        st->ctxcap = ncap;
+    }
+    st->ctx[st->nctx++] = c;
+}
+
+static CfCtx cf_ctx_top(const CfFmt *st) {
+    CfCtx c;
+    memset(&c, 0, sizeof(c));
+    if (st->nctx > 0u)
+        c = st->ctx[st->nctx - 1u];
+    return c;
+}
+
+static int cf_in_bracket(const CfFmt *st) {
+    int i;
+    for (i = 0; i < (int)st->nctx; i++) {
+        if (st->ctx[i].kind == CF_CTX_BRACKET)
+            return 1;
+    }
+    return 0;
+}
+
+/* ---------- declaration lookahead ---------- */
+
+static int cf_looks_like_decl(CfFmt *st, size_t i) {
+    const CfTok *t = &st->toks[i];
+    const char *s = st->src + t->off;
+    if (t->kind != CF_TOK_IDENT)
+        return 0;
+    if (cf_kw_is_type(s, t->len))
+        return 1;
+    if (cf_kw_is_ctrl(s, t->len))
+        return 0;
+    long j = cf_next_code(st, i + 1u);
+    if (j < 0)
+        return 0;
+    const CfTok *u = &st->toks[j];
+    const char *us = st->src + u->off;
+    if (u->kind == CF_TOK_IDENT)
+        return 1;
+    if (u->kind == CF_TOK_PUNCT &&
+        (cf_streq_n(us, u->len, "*") || cf_streq_n(us, u->len, "&"))) {
+        long k = cf_next_code(st, (size_t)j + 1u);
+        if (k >= 0 && st->toks[k].kind == CF_TOK_IDENT)
+            return 1;
+    }
+    return 0;
+}
+
+/* ---------- spacing ---------- */
+
+/* Is the parenthesis spanning (open_idx, close_idx) a cast? */
+static int cf_paren_is_cast(CfFmt *st, long open_idx, size_t close_idx) {
+    if (open_idx < 0)
+        return 0;
+    size_t k;
+    int has_type_kw = 0;
+    int has_star = 0;
+    int ntok = 0;
+    for (k = (size_t)open_idx + 1u; k < close_idx; k++) {
+        const CfTok *t = &st->toks[k];
+        const char *s = st->src + t->off;
+        if (t->kind == CF_TOK_IDENT) {
+            if (cf_kw_is_type(s, t->len))
+                has_type_kw = 1;
+            else if (cf_kw_is_ctrl(s, t->len))
+                return 0;
+            ntok++;
+            continue;
+        }
+        if (t->kind == CF_TOK_PUNCT && cf_streq_n(s, t->len, "*")) {
+            has_star = 1;
+            ntok++;
+            continue;
+        }
+        return 0;
+    }
+    if (ntok == 0)
+        return 0;
+    if (has_type_kw)
+        return 1;
+    if (has_star)
+        return 1;
+    if (ntok == 1) {
+        long pi = cf_prev_code(st, (size_t)open_idx);
+        if (pi < 0)
+            return 0;
+        if (cf_tok_operand_end(st, (size_t)pi))
+            return 0;
+        long ni = cf_next_code(st, close_idx + 1u);
+        if (ni < 0)
+            return 0;
+        const CfTok *nt = &st->toks[ni];
+        const char *ns = st->src + nt->off;
+        if (nt->kind == CF_TOK_IDENT || nt->kind == CF_TOK_NUMBER ||
+            nt->kind == CF_TOK_STRING || nt->kind == CF_TOK_CHAR)
+            return 1;
+        if (nt->kind == CF_TOK_PUNCT && cf_streq_n(ns, nt->len, "("))
+            return 1;
+        return 0;
+    }
+    return 0;
+}
+
+static int cf_stmt_decl_pointer_paren(CfFmt *st, size_t paren_idx) {
+    if (!st->stmt_decl)
+        return 0;
+    long j = cf_next_code(st, paren_idx + 1u);
+    return j >= 0 && cf_tok_is_punct(st, (size_t)j, "*");
+}
+
+static int cf_need_space(CfFmt *st, size_t i) {
+    if (i == 0u)
+        return 0;
+    const CfTok *cur = &st->toks[i];
+    const CfTok *prev = &st->toks[i - 1u];
+    const char *cs = st->src + cur->off;
+    size_t cl = cur->len;
+    const char *ps = st->src + prev->off;
+    size_t pl = prev->len;
+
+    if (st->force_space_before)
+        return 1;
+    if (st->cast_paren_idx >= 0 && cf_prev_code(st, i) == st->cast_paren_idx) {
+        if (cur->kind == CF_TOK_IDENT || cur->kind == CF_TOK_NUMBER ||
+            cur->kind == CF_TOK_STRING || cur->kind == CF_TOK_CHAR)
+            return 0;
+        if (cur->kind == CF_TOK_PUNCT && cl == 1 &&
+            (cs[0] == '-' || cs[0] == '+' || cs[0] == '!' || cs[0] == '~' ||
+             cs[0] == '*' || cs[0] == '&' || cs[0] == '('))
+            return 0;
+    }
+    if (prev->kind == CF_TOK_PP || prev->kind == CF_TOK_LINE_COMMENT)
+        return 0;
+    if (prev->kind == CF_TOK_BLOCK_COMMENT)
+        return 1;
+    if (cur->kind == CF_TOK_BLOCK_COMMENT)
+        return 1;
+
+    int cur_punct = cur->kind == CF_TOK_PUNCT;
+    int prev_punct = prev->kind == CF_TOK_PUNCT;
+
+    if (cur_punct) {
+        if (cl == 1 && (cs[0] == ';' || cs[0] == ',' || cs[0] == ')' ||
+                        cs[0] == ']' || cs[0] == '['))
+            return 0;
+        if (cl == 2 && (memcmp(cs, "->", 2) == 0 || memcmp(cs, "::", 2) == 0 ||
+                        memcmp(cs, ".*", 2) == 0 || memcmp(cs, "##", 2) == 0))
+            return 0;
+        if (cl == 3 && memcmp(cs, "->*", 3) == 0)
+            return 0;
+        if (cl == 1 && cs[0] == '.')
+            return 0;
+        if (cl == 2 && (memcmp(cs, "++", 2) == 0 || memcmp(cs, "--", 2) == 0)) {
+            /* postfix stays tight, prefix takes the usual spacing */
+            long pi = cf_prev_code_from(st, i);
+            if (pi >= 0 && cf_tok_operand_end(st, (size_t)pi))
+                return 0;
+            if (prev_punct)
+                return prev->len == 1 && (ps[0] == '(' || ps[0] == '[') ? 0 : 1;
+            return 1;
+        }
+        if (cl == 1 && cs[0] == '(') {
+            if (prev->kind == CF_TOK_IDENT) {
+                if (cf_kw_ctrl_paren(ps, pl))
+                    return 1;
+                if (cf_kw_is_type(ps, pl))
+                    return 1;
+                if (cf_stmt_decl_pointer_paren(st, i))
+                    return 1;
+                return 0;
+            }
+            if (prev_punct) {
+                if (pl == 1 && (ps[0] == ')' || ps[0] == ']'))
+                    return 0;
+                if (pl == 1 && ps[0] == '(')
+                    return 0;
+                if (cf_punct_is_unary_prefix(st, i - 1u))
+                    return 0;
+                return 1;
+            }
+            return 1;
+        }
+        if (cl == 1 && cs[0] == '{') {
+            if (prev_punct && pl == 1 &&
+                (ps[0] == '(' || ps[0] == '[' || ps[0] == '{'))
+                return 0;
+            return 1;
+        }
+        if (prev_punct) {
+            if (pl == 1 && (ps[0] == '(' || ps[0] == '[' || ps[0] == '!'))
+                return 0;
+            if (pl == 1 && ps[0] == '~')
+                return 0;
+            if (pl == 2 && (memcmp(ps, "->", 2) == 0 ||
+                            memcmp(ps, "::", 2) == 0 ||
+                            memcmp(ps, ".*", 2) == 0 ||
+                            memcmp(ps, "##", 2) == 0))
+                return 0;
+            if (pl == 3 && memcmp(ps, "->*", 3) == 0)
+                return 0;
+            if (pl == 1 && ps[0] == '.')
+                return 0;
+            if (cf_punct_is_unary_prefix(st, i - 1u))
+                return 0;
+            if (pl == 1 && ps[0] == '{')
+                return 0;
+            return 1;
+        }
+        return 1;
+    }
+
+    /* current token is an identifier / literal */
+    if (prev_punct) {
+        if (pl == 1 && (ps[0] == '(' || ps[0] == '['))
+            return 0;
+        if (pl == 1 && (ps[0] == '!' || ps[0] == '~'))
+            return 0;
+        if (pl == 2 && (memcmp(ps, "->", 2) == 0 || memcmp(ps, "::", 2) == 0 ||
+                        memcmp(ps, ".*", 2) == 0 || memcmp(ps, "##", 2) == 0))
+            return 0;
+        if (pl == 3 && memcmp(ps, "->*", 3) == 0)
+            return 0;
+        if (pl == 1 && ps[0] == '.')
+            return 0;
+        if (cf_punct_is_unary_prefix(st, i - 1u))
+            return 0;
+        if (pl == 1 && ps[0] == '{')
+            return 0;
+        if (pl == 2 && (memcmp(ps, "++", 2) == 0 || memcmp(ps, "--", 2) == 0)) {
+            if (cf_punct_is_unary_prefix(st, i - 1u))
+                return 0;
+            return 1;
+        }
+        return 1;
+    }
+    return 1;
+}
+
+static void cf_emit_tok(CfFmt *st, size_t i) {
+    if (cf_need_space(st, i))
+        cf_lb_space(st);
+    cf_lb_append_n(st, st->src + st->toks[i].off, st->toks[i].len);
+    st->force_space_before = 0;
+}
+
+/* ---------- comments ---------- */
+
+static void cf_push_text_line(CfFmt *st, const char *text, size_t len,
+                              int flags) {
+    size_t end = cf_rtrim_len(text, 0u, len);
+    cf_lines_push(&st->lines, text, end, st->indent, -1, flags);
+}
+
+static void cf_do_line_comment(CfFmt *st, size_t i) {
+    const CfTok *t = &st->toks[i];
+    const char *s = st->src + t->off;
+    size_t l = t->len;
+    int trailing;
+    if (st->pending_block_close) {
+        cf_flush_line(st);
+        st->pending_block_close = 0;
+        st->pending_block_close_do = 0;
+        st->pending_block_close_type = 0;
+        st->at_stmt_start = 1;
+    }
+    trailing = !cf_lb_empty(st) ||
+               (t->nl_before == 0 && st->lines.count > 0u &&
+                !(st->lines.items[st->lines.count - 1u].flags &
+                  (CF_LINE_BLANK | CF_LINE_VERBATIM)));
+    if (trailing) {
+        if (!cf_lb_empty(st))
+            cf_flush_line(st);
+        if (st->lines.count > 0u)
+            cf_attach_comment(&st->lines, s, l);
+        st->line_indent_override = st->at_stmt_start ? -1 : st->indent + 1;
+    } else {
+        cf_maybe_blank(st, t);
+        cf_push_text_line(st, s, l, 0);
+    }
+}
+
+static void cf_do_block_comment(CfFmt *st, size_t i) {
+    const CfTok *t = &st->toks[i];
+    const char *s = st->src + t->off;
+    size_t l = t->len;
+    int has_nl = 0;
+    size_t k;
+    for (k = 0; k < l; k++) {
+        if (s[k] == '\n') {
+            has_nl = 1;
+            break;
+        }
+    }
+    if (st->pending_block_close) {
+        cf_flush_line(st);
+        st->pending_block_close = 0;
+        st->pending_block_close_do = 0;
+        st->pending_block_close_type = 0;
+        st->at_stmt_start = 1;
+    }
+    if (!has_nl) {
+        if (!cf_lb_empty(st)) {
+            cf_lb_space(st);
+            cf_lb_append_n(st, s, l);
+            st->force_space_before = 1;
+            return;
+        }
+        if (t->nl_before == 0 && st->lines.count > 0u &&
+            !(st->lines.items[st->lines.count - 1u].flags &
+              (CF_LINE_BLANK | CF_LINE_VERBATIM))) {
+            cf_attach_comment(&st->lines, s, l);
+            return;
+        }
+        cf_maybe_blank(st, t);
+        cf_push_text_line(st, s, l, 0);
+        return;
+    }
+    /* multi-line block comment: one output line per physical line */
+    if (!cf_lb_empty(st))
+        cf_flush_line(st);
+    if (cf_lb_empty(st))
+        cf_maybe_blank(st, t);
+    size_t p = 0;
+    int first = 1;
+    while (p <= l) {
+        size_t e = p;
+        while (e < l && s[e] != '\n')
+            e++;
+        size_t a = p;
+        while (a < e && (s[a] == ' ' || s[a] == '\t'))
+            a++;
+        size_t b = cf_rtrim_len(s, a, e);
+        if (!first && a < b && s[a] == '*') {
+            /* align the continuation stars under the opening slash */
+            CfBuf tmp;
+            cf_buf_init(&tmp);
+            cf_buf_putc(&tmp, ' ');
+            cf_buf_putn(&tmp, s + a, b - a);
+            cf_lines_push(&st->lines, tmp.data, tmp.len, st->indent, -1, 0);
+            cf_buf_free(&tmp);
+        } else {
+            cf_lines_push(&st->lines, s + a, b - a, st->indent, -1,
+                          a == b ? CF_LINE_BLANK : 0);
+        }
+        first = 0;
+        if (e >= l)
+            break;
+        p = e + 1u;
+    }
+}
+
+/* ---------- preprocessor / fmt off ---------- */
+
+static void cf_do_pp(CfFmt *st, size_t i) {
+    const CfTok *t = &st->toks[i];
+    const char *s = st->src + t->off;
+    size_t l = t->len;
+    if (!cf_lb_empty(st))
+        cf_flush_line(st);
+    if (st->pending_block_close) {
+        st->pending_block_close = 0;
+        st->pending_block_close_do = 0;
+        st->pending_block_close_type = 0;
+    }
+    cf_maybe_blank(st, t);
+    size_t p = 0;
+    while (p <= l) {
+        size_t e = p;
+        while (e < l && s[e] != '\n')
+            e++;
+        size_t b = cf_rtrim_len(s, p, e);
+        cf_lines_push(&st->lines, s + p, b - p, 0, -1, CF_LINE_VERBATIM);
+        if (e >= l)
+            break;
+        p = e + 1u;
+    }
+    st->at_stmt_start = 1;
+    st->stmt_decl = 0;
+}
+
+/* Returns non-zero when the comment carries a `fmt off` / `fmt on` marker. */
+static int cf_marker_kind(const char *s, size_t l) {
+    /* returns 1 for off, 2 for on, 0 for neither */
+    size_t i;
+    for (i = 0; i + 3u <= l; i++) {
+        if (s[i] == 'f' && s[i + 1u] == 'm' && s[i + 2u] == 't') {
+            size_t j = i + 3u;
+            while (j < l && (s[j] == ' ' || s[j] == ':' || s[j] == '\t'))
+                j++;
+            if (j + 2u <= l && s[j] == 'o' && s[j + 1u] == 'f' &&
+                s[j + 2u] == 'f')
+                return 1;
+            if (j + 2u <= l && s[j] == 'o' && s[j + 1u] == 'n' &&
+                (j + 3u == l || !((s[j + 2u] >= 'a' && s[j + 2u] <= 'z') ||
+                                  (s[j + 2u] >= 'A' && s[j + 2u] <= 'Z'))))
+                return 2;
+        }
+    }
+    if (cf_contains_n(s, l, "clang-format off"))
+        return 1;
+    if (cf_contains_n(s, l, "clang-format on"))
+        return 2;
+    return 0;
+}
+
+static size_t cf_do_fmt_off(CfFmt *st, size_t i) {
+    const CfTok *t = &st->toks[i];
+    cf_do_line_comment(st, i);
+    size_t pos = t->off + t->len;
+    while (pos < st->srclen && st->src[pos] != '\n')
+        pos++;
+    if (pos < st->srclen)
+        pos++;
+    size_t end = pos;
+    while (end < st->srclen) {
+        size_t le = end;
+        while (le < st->srclen && st->src[le] != '\n')
+            le++;
+        if (cf_marker_kind(st->src + end, le - end) == 2 ||
+            cf_marker_kind(st->src + end, le - end) == 1) {
+            /* stop after the closing marker line */
+            end = le < st->srclen ? le + 1u : le;
+            break;
+        }
+        end = le < st->srclen ? le + 1u : le;
+    }
+    if (end < pos)
+        end = pos;
+    size_t p = pos;
+    while (p < end) {
+        size_t le = p;
+        while (le < end && st->src[le] != '\n')
+            le++;
+        size_t b = cf_rtrim_len(st->src, p, le);
+        cf_lines_push(&st->lines, st->src + p, b - p, 0, -1, CF_LINE_VERBATIM);
+        p = le < end ? le + 1u : end;
+    }
+    size_t j = i;
+    while (j + 1u < st->ntoks && st->toks[j + 1u].off < end)
+        j++;
+    st->at_stmt_start = 1;
+    st->stmt_decl = 0;
+    st->line_indent_override = -1;
+    return j + 1u;
+}
+
+/* ---------- braces ---------- */
+
+static int cf_brace_is_block(CfFmt *st, size_t i) {
+    const CfTok *p;
+    const char *ps;
+    const CfCtx top = cf_ctx_top(st);
+    if (i == 0u)
+        return 1;
+    p = &st->toks[i - 1u];
+    ps = st->src + p->off;
+    if (p->kind == CF_TOK_PUNCT) {
+        if (cf_streq_n(ps, p->len, ")") || cf_streq_n(ps, p->len, "]"))
+            return 1;
+        if (cf_streq_n(ps, p->len, ":"))
+            return st->after_label ? 1 : 0;
+        if (cf_streq_n(ps, p->len, "=") || cf_streq_n(ps, p->len, "?") ||
+            cf_streq_n(ps, p->len, "[") || cf_streq_n(ps, p->len, "("))
+            return 0;
+        if (cf_streq_n(ps, p->len, ",")) {
+            if (top.kind == CF_CTX_INIT || top.kind == CF_CTX_PAREN)
+                return 0;
+            return 1;
+        }
+        if (cf_streq_n(ps, p->len, "{")) {
+            if (top.kind == CF_CTX_INIT)
+                return 0;
+            return 1;
+        }
+        return 0;
+    }
+    if (p->kind == CF_TOK_IDENT) {
+        if (cf_streq_n(ps, p->len, "return"))
+            return 0;
+        if (cf_streq_n(ps, p->len, "else") || cf_streq_n(ps, p->len, "do"))
+            return 1;
+        return 1;
+    }
+    return 0;
+}
+
+static int cf_brace_is_type_body(CfFmt *st, size_t i) {
+    long j;
+    int depth = 0;
+    for (j = (long)i - 1; j >= 0; j--) {
+        const CfTok *t = &st->toks[j];
+        const char *s = st->src + t->off;
+        if (t->kind == CF_TOK_PUNCT) {
+            if (cf_streq_n(s, t->len, ")") || cf_streq_n(s, t->len, "]")) {
+                depth++;
+                continue;
+            }
+            if (cf_streq_n(s, t->len, "(") || cf_streq_n(s, t->len, "[")) {
+                if (depth > 0)
+                    depth--;
+                continue;
+            }
+            if (depth > 0)
+                continue;
+            if (cf_streq_n(s, t->len, ";") || cf_streq_n(s, t->len, "{") ||
+                cf_streq_n(s, t->len, "}"))
+                break;
+            if (cf_streq_n(s, t->len, "="))
+                return 0;
+        } else if (t->kind == CF_TOK_IDENT && depth == 0) {
+            if (cf_streq_n(s, t->len, "struct") ||
+                cf_streq_n(s, t->len, "union") ||
+                cf_streq_n(s, t->len, "enum") ||
+                cf_streq_n(s, t->len, "class"))
+                return 1;
+        }
+    }
+    return 0;
+}
+
+static size_t cf_do_open_brace(CfFmt *st, size_t i) {
+    if (!cf_brace_is_block(st, i)) {
+        if (cf_need_space(st, i))
+            cf_lb_space(st);
+        cf_lb_append(st, "{");
+        CfCtx c;
+        memset(&c, 0, sizeof(c));
+        c.kind = CF_CTX_INIT;
+        c.base_indent = st->indent;
+        cf_ctx_push(st, c);
+        st->indent++;
+        st->force_space_before = 0;
+        st->at_stmt_start = 0;
+        return i + 1u;
+    }
+    int is_switch = st->pending_switch;
+    st->pending_switch = 0;
+    int is_do = 0;
+    long pi = cf_prev_code_from(st, i);
+    if (pi >= 0 && cf_tok_is_word(st, (size_t)pi, "do"))
+        is_do = 1;
+    int is_type_body = cf_brace_is_type_body(st, i);
+    if (st->opts.style == CF_STYLE_KNR && i + 1u < st->ntoks &&
+        cf_tok_is_punct(st, i + 1u, "}")) {
+        if (!cf_lb_empty(st))
+            cf_lb_space(st);
+        cf_lb_append(st, "{}");
+        st->at_stmt_start = 0;
+        st->stmt_decl = 0;
+        st->force_space_before = 0;
+        return i + 2u;
+    }
+    if (st->opts.style == CF_STYLE_ALLMAN) {
+        cf_flush_line(st);
+        cf_lb_append(st, "{");
+        cf_flush_line(st);
+    } else {
+        if (!cf_lb_empty(st))
+            cf_lb_space(st);
+        cf_lb_append(st, "{");
+        cf_flush_line(st);
+    }
+    CfCtx c;
+    memset(&c, 0, sizeof(c));
+    c.kind = CF_CTX_BLOCK;
+    c.base_indent = st->indent;
+    c.is_switch = is_switch;
+    c.is_type_body = is_type_body;
+    c.is_do = is_do;
+    cf_ctx_push(st, c);
+    st->indent++;
+    st->at_stmt_start = 1;
+    st->stmt_decl = 0;
+    st->force_space_before = 0;
+    return i + 1u;
+}
+
+static size_t cf_do_close_brace(CfFmt *st, size_t i) {
+    CfCtx top;
+    memset(&top, 0, sizeof(top));
+    if (st->nctx > 0u) {
+        top = st->ctx[st->nctx - 1u];
+        if (top.kind == CF_CTX_SINGLE) {
+            /* unbalanced single-body context: unwind it first */
+            while (st->nctx > 0u &&
+                   st->ctx[st->nctx - 1u].kind == CF_CTX_SINGLE) {
+                st->nctx--;
+                if (st->indent > 0)
+                    st->indent--;
+            }
+            if (st->nctx > 0u)
+                top = st->ctx[st->nctx - 1u];
+            else
+                memset(&top, 0, sizeof(top));
+        }
+    }
+    if (top.kind == CF_CTX_INIT) {
+        st->nctx--;
+        cf_lb_append(st, "}");
+        st->indent = top.base_indent;
+        return i + 1u;
+    }
+    if (top.kind == CF_CTX_BLOCK) {
+        st->nctx--;
+        if (top.is_switch && top.in_case)
+            st->indent = top.base_indent + 1;
+        if (st->indent > 0)
+            st->indent--;
+        cf_flush_line(st);
+        st->line_indent_override = -1;
+        cf_lb_append(st, "}");
+        st->pending_block_close = 1;
+        st->pending_block_close_do = top.is_do;
+        st->pending_block_close_type = top.is_type_body;
+        st->at_stmt_start = 0;
+        return i + 1u;
+    }
+    /* stray close brace: emit it on its own line */
+    cf_flush_line(st);
+    cf_lb_append(st, "}");
+    return i + 1u;
+}
+
+/* ---------- token handlers ---------- */
+
+static void cf_pop_singles(CfFmt *st) {
+    while (st->nctx > 0u && st->ctx[st->nctx - 1u].kind == CF_CTX_SINGLE) {
+        st->nctx--;
+        if (st->indent > 0)
+            st->indent--;
+    }
+}
+
+static void cf_before_code(CfFmt *st, size_t i) {
+    const CfTok *t = &st->toks[i];
+    const char *txt = st->src + t->off;
+
+    if (st->after_label && !cf_tok_is_punct(st, i, "{"))
+        st->after_label = 0;
+    if (st->pending_block_close) {
+        if (t->kind == CF_TOK_PUNCT &&
+            (cf_streq_n(txt, t->len, ";") || cf_streq_n(txt, t->len, ","))) {
+            st->pending_block_close = 0;
+            st->pending_block_close_do = 0;
+            st->pending_block_close_type = 0;
+        } else if (st->pending_block_close_type &&
+                   t->kind == CF_TOK_IDENT &&
+                   !cf_kw_is_keyword(txt, t->len)) {
+            cf_lb_space(st);
+            st->pending_block_close = 0;
+            st->pending_block_close_do = 0;
+            st->pending_block_close_type = 0;
+        } else if (t->kind == CF_TOK_IDENT &&
+                   cf_streq_n(txt, t->len, "else")) {
+            if (st->opts.style == CF_STYLE_ALLMAN)
+                cf_flush_line(st);
+            else
+                cf_lb_space(st);
+            st->pending_block_close = 0;
+            st->pending_block_close_do = 0;
+            st->pending_block_close_type = 0;
+        } else if (t->kind == CF_TOK_IDENT &&
+                   cf_streq_n(txt, t->len, "while") &&
+                   st->pending_block_close_do) {
+            cf_lb_space(st);
+            st->pending_block_close = 0;
+            st->pending_block_close_do = 0;
+            st->pending_block_close_type = 0;
+        } else {
+            cf_flush_line(st);
+            st->pending_block_close = 0;
+            st->pending_block_close_do = 0;
+            st->pending_block_close_type = 0;
+            cf_pop_singles(st);
+            st->at_stmt_start = 1;
+            st->stmt_decl = 0;
+        }
+    }
+
+    if (st->at_stmt_start) {
+        if (cf_lb_empty(st))
+            cf_maybe_blank(st, t);
+        CfCtx top = cf_ctx_top(st);
+        if (top.kind == CF_CTX_BLOCK && top.is_switch &&
+            t->kind == CF_TOK_IDENT &&
+            (cf_streq_n(txt, t->len, "case") ||
+             cf_streq_n(txt, t->len, "default"))) {
+            st->indent = top.base_indent + 1;
+            st->in_case_label = 1;
+        } else if (t->kind == CF_TOK_IDENT && !cf_kw_is_keyword(txt, t->len)) {
+            long nx = cf_next_code(st, i + 1u);
+            if (nx >= 0 && cf_tok_is_punct(st, (size_t)nx, ":")) {
+                st->in_label = 1;
+                st->line_indent_override = st->indent > 0 ? st->indent - 1 : 0;
+            }
+        }
+        st->stmt_decl = cf_looks_like_decl(st, i);
+        st->at_stmt_start = 0;
+    }
+}
+
+static void cf_after_else(CfFmt *st, size_t i) {
+    long nx = cf_next_code(st, i + 1u);
+    if (nx < 0)
+        return;
+    if (cf_tok_is_punct(st, (size_t)nx, "{") ||
+        cf_tok_is_word(st, (size_t)nx, "if"))
+        return;
+    cf_flush_line(st);
+    CfCtx c;
+    memset(&c, 0, sizeof(c));
+    c.kind = CF_CTX_SINGLE;
+    c.base_indent = st->indent;
+    cf_ctx_push(st, c);
+    st->indent++;
+    st->at_stmt_start = 1;
+    st->stmt_decl = 0;
+}
+
+static size_t cf_do_code_token(CfFmt *st, size_t i) {
+    const CfTok *t = &st->toks[i];
+    const char *txt = st->src + t->off;
+    size_t tl = t->len;
+
+    if (t->kind == CF_TOK_PUNCT) {
+        if (cf_streq_n(txt, tl, "{"))
+            return cf_do_open_brace(st, i);
+        if (cf_streq_n(txt, tl, "}"))
+            return cf_do_close_brace(st, i);
+        if (cf_streq_n(txt, tl, ";")) {
+            cf_lb_append(st, ";");
+            if (st->paren_depth > 0) {
+                return i + 1u;
+            }
+            cf_flush_line(st);
+            {
+                long nx = cf_next_code(st, i + 1u);
+                if (nx >= 0 && cf_tok_is_word(st, (size_t)nx, "else")) {
+                    if (st->nctx > 0u &&
+                        st->ctx[st->nctx - 1u].kind == CF_CTX_SINGLE) {
+                        st->nctx--;
+                        if (st->indent > 0)
+                            st->indent--;
+                    }
+                } else {
+                    cf_pop_singles(st);
+                }
+            }
+            st->at_stmt_start = 1;
+            st->stmt_decl = 0;
+            st->in_case_label = 0;
+            return i + 1u;
+        }
+        if (cf_streq_n(txt, tl, ",")) {
+            if (cf_need_space(st, i))
+                cf_lb_space(st);
+            cf_lb_append(st, ",");
+            cf_lb_break(st, 3);
+            return i + 1u;
+        }
+        if (cf_streq_n(txt, tl, "(")) {
+            if (cf_need_space(st, i))
+                cf_lb_space(st);
+            cf_lb_append(st, "(");
+            CfCtx c;
+            memset(&c, 0, sizeof(c));
+            c.kind = CF_CTX_PAREN;
+            c.base_indent = st->indent;
+            c.ctrl_kind = CF_CTRL_NONE;
+            c.open_idx = (long)i;
+            long pi = cf_prev_code_from(st, i);
+            if (pi >= 0) {
+                if (cf_tok_is_word(st, (size_t)pi, "if"))
+                    c.ctrl_kind = CF_CTRL_IF;
+                else if (cf_tok_is_word(st, (size_t)pi, "for"))
+                    c.ctrl_kind = CF_CTRL_FOR;
+                else if (cf_tok_is_word(st, (size_t)pi, "while"))
+                    c.ctrl_kind = CF_CTRL_WHILE;
+                else if (cf_tok_is_word(st, (size_t)pi, "switch"))
+                    c.ctrl_kind = CF_CTRL_SWITCH;
+            }
+            cf_ctx_push(st, c);
+            st->paren_depth++;
+            st->force_space_before = 0;
+            cf_lb_break(st, 1);
+            if (c.ctrl_kind == CF_CTRL_FOR)
+                st->stmt_decl = 1;
+            return i + 1u;
+        }
+        if (cf_streq_n(txt, tl, ")")) {
+            cf_lb_append(st, ")");
+            CfCtx pc;
+            memset(&pc, 0, sizeof(pc));
+            if (st->nctx > 0u && st->ctx[st->nctx - 1u].kind == CF_CTX_PAREN)
+                pc = st->ctx[st->nctx-- - 1u];
+            if (st->paren_depth > 0)
+                st->paren_depth--;
+            if (pc.kind == CF_CTX_PAREN && pc.ctrl_kind == CF_CTRL_NONE &&
+                cf_paren_is_cast(st, pc.open_idx, i))
+                st->cast_paren_idx = (long)i;
+            if (pc.ctrl_kind == CF_CTRL_SWITCH)
+                st->pending_switch = 1;
+            if (pc.ctrl_kind == CF_CTRL_IF || pc.ctrl_kind == CF_CTRL_FOR ||
+                pc.ctrl_kind == CF_CTRL_WHILE) {
+                long nx = cf_next_code(st, i + 1u);
+                int body_inline = 0;
+                if (nx < 0) {
+                    body_inline = 1;
+                } else if (cf_tok_is_punct(st, (size_t)nx, "{") ||
+                           cf_tok_is_punct(st, (size_t)nx, ";")) {
+                    body_inline = 1;
+                }
+                if (!body_inline) {
+                    cf_flush_line(st);
+                    CfCtx sc;
+                    memset(&sc, 0, sizeof(sc));
+                    sc.kind = CF_CTX_SINGLE;
+                    sc.base_indent = st->indent;
+                    cf_ctx_push(st, sc);
+                    st->indent++;
+                    st->at_stmt_start = 1;
+                    st->stmt_decl = 0;
+                }
+            }
+            return i + 1u;
+        }
+        if (cf_streq_n(txt, tl, "[")) {
+            if (cf_need_space(st, i))
+                cf_lb_space(st);
+            cf_lb_append(st, "[");
+            CfCtx c;
+            memset(&c, 0, sizeof(c));
+            c.kind = CF_CTX_BRACKET;
+            c.base_indent = st->indent;
+            cf_ctx_push(st, c);
+            return i + 1u;
+        }
+        if (cf_streq_n(txt, tl, "]")) {
+            if (st->nctx > 0u && st->ctx[st->nctx - 1u].kind == CF_CTX_BRACKET)
+                st->nctx--;
+            cf_lb_append(st, "]");
+            return i + 1u;
+        }
+        if (cf_streq_n(txt, tl, ":")) {
+            if (st->in_case_label) {
+                cf_lb_append(st, ":");
+                st->in_case_label = 0;
+                long nx = cf_next_code(st, i + 1u);
+                int keep_brace =
+                    st->opts.style == CF_STYLE_KNR && nx >= 0 &&
+                    cf_tok_is_punct(st, (size_t)nx, "{");
+                CfCtx top = cf_ctx_top(st);
+                if (top.kind == CF_CTX_BLOCK && top.is_switch) {
+                    st->ctx[st->nctx - 1u].in_case = 1;
+                    st->indent = keep_brace ? top.base_indent + 1
+                                            : top.base_indent + 2;
+                }
+                if (!keep_brace) {
+                    cf_flush_line(st);
+                    st->at_stmt_start = 1;
+                }
+                st->stmt_decl = 0;
+                st->after_label = 1;
+                return i + 1u;
+            }
+            if (st->in_label) {
+                cf_lb_append(st, ":");
+                cf_flush_line(st);
+                st->in_label = 0;
+                st->at_stmt_start = 1;
+                st->stmt_decl = 0;
+                st->after_label = 1;
+                return i + 1u;
+            }
+            if (cf_need_space(st, i))
+                cf_lb_space(st);
+            cf_lb_append(st, ":");
+            cf_lb_break(st, 2);
+            return i + 1u;
+        }
+        if (cf_assignment_op(txt, tl)) {
+            cf_emit_tok(st, i);
+            if (st->paren_depth == 0) {
+                st->stmt_decl = 0;
+            } else {
+                CfCtx top = cf_ctx_top(st);
+                if (top.kind == CF_CTX_PAREN && top.ctrl_kind == CF_CTRL_FOR)
+                    st->stmt_decl = 0;
+            }
+            cf_lb_break(st, 2);
+            return i + 1u;
+        }
+        if (cf_break_op(txt, tl)) {
+            cf_emit_tok(st, i);
+            cf_lb_break(st, 2);
+            return i + 1u;
+        }
+        cf_emit_tok(st, i);
+        return i + 1u;
+    }
+
+    if (t->kind == CF_TOK_IDENT && cf_streq_n(txt, tl, "else")) {
+        cf_emit_tok(st, i);
+        cf_after_else(st, i);
+        return i + 1u;
+    }
+    cf_emit_tok(st, i);
+    return i + 1u;
+}
+
+/* ---------- alignment ---------- */
+
+static int cf_line_assign_op(const char *s, size_t len, size_t *op_pos,
+                             size_t *op_len) {
+    size_t i;
+    int depth = 0;
+    int found = 0;
+    for (i = 0; i < len; i++) {
+        char c = s[i];
+        if (c == '"' || c == '\'') {
+            char q = c;
+            i++;
+            while (i < len) {
+                if (s[i] == '\\' && i + 1u < len) {
+                    i += 2u;
+                    continue;
+                }
+                if (s[i] == q)
+                    break;
+                i++;
+            }
+            continue;
+        }
+        if (c == '/' && i + 1u < len && s[i + 1u] == '/')
+            break;
+        if (c == '/' && i + 1u < len && s[i + 1u] == '*') {
+            i += 2u;
+            while (i + 1u < len && !(s[i] == '*' && s[i + 1u] == '/'))
+                i++;
+            i++;
+            continue;
+        }
+        if (c == '(' || c == '[') {
+            depth++;
+            continue;
+        }
+        if (c == ')' || c == ']') {
+            if (depth > 0)
+                depth--;
+            continue;
+        }
+        if (depth != 0)
+            continue;
+        if (c == '=') {
+            int prev_simple = i > 0u && s[i - 1u] != '=' && s[i - 1u] != '!' &&
+                              s[i - 1u] != '<' && s[i - 1u] != '>' &&
+                              s[i - 1u] != '+' && s[i - 1u] != '-' &&
+                              s[i - 1u] != '*' && s[i - 1u] != '/' &&
+                              s[i - 1u] != '%' && s[i - 1u] != '&' &&
+                              s[i - 1u] != '|' && s[i - 1u] != '^';
+            if (i + 1u < len && s[i + 1u] == '=')
+                continue; /* == */
+            if (prev_simple) {
+                if (found)
+                    return 0;
+                found = 1;
+                *op_pos = i;
+                *op_len = 1u;
+            }
+            continue;
+        }
+        if ((c == '+' || c == '-' || c == '*' || c == '/' || c == '%' ||
+             c == '&' || c == '|' || c == '^') &&
+            i + 1u < len && s[i + 1u] == '=') {
+            if (c == '&' && i > 0u && s[i - 1u] == '&')
+                continue;
+            if (c == '|' && i > 0u && s[i - 1u] == '|')
+                continue;
+            if (found)
+                return 0;
+            found = 1;
+            *op_pos = i;
+            *op_len = 1u;
+            i++;
+            continue;
+        }
+        if (c == '<' || c == '>') {
+            if (i + 2u < len && s[i + 1u] == c && s[i + 2u] == '=') {
+                if (found)
+                    return 0;
+                found = 1;
+                *op_pos = i;
+                *op_len = 3u;
+                i += 2u;
+            }
+            continue;
+        }
+    }
+    return found;
+}
+
+static int cf_line_assignable(const CfLine *ln, size_t *op_pos) {
+    if (ln->flags & (CF_LINE_BLANK | CF_LINE_VERBATIM))
+        return 0;
+    if (ln->text[0] == '#')
+        return 0;
+    size_t oplen = 0;
+    size_t code_len = ln->comment_col >= 0 ? (size_t)ln->comment_col : ln->len;
+    if (!cf_line_assign_op(ln->text, code_len, op_pos, &oplen))
+        return 0;
+    /* need a non-empty left side */
+    size_t i = 0;
+    while (i < *op_pos && (ln->text[i] == ' ' || ln->text[i] == '\t'))
+        i++;
+    return i < *op_pos;
+}
+
+static void cf_align_assignments(CfFmt *st) {
+    CfLines *ls = &st->lines;
+    size_t i = 0;
+    while (i < ls->count) {
+        size_t op0 = 0;
+        if (!cf_line_assignable(&ls->items[i], &op0)) {
+            i++;
+            continue;
+        }
+        size_t j = i + 1u;
+        while (j < ls->count && ls->items[j].indent == ls->items[i].indent) {
+            size_t opj = 0;
+            if (!cf_line_assignable(&ls->items[j], &opj))
+                break;
+            j++;
+        }
+        if (j - i >= 2u) {
+            size_t target = 0;
+            size_t k;
+            for (k = i; k < j; k++) {
+                size_t op = 0;
+                cf_line_assignable(&ls->items[k], &op);
+                size_t lhs = op;
+                while (lhs > 0u && (ls->items[k].text[lhs - 1u] == ' '))
+                    lhs--;
+                if (lhs > target)
+                    target = lhs;
+            }
+            target += 1u;
+            for (k = i; k < j; k++) {
+                CfLine *ln = &ls->items[k];
+                size_t op = 0;
+                cf_line_assignable(ln, &op);
+                size_t lhs = op;
+                while (lhs > 0u && (ln->text[lhs - 1u] == ' '))
+                    lhs--;
+                size_t gap = target - lhs;
+                if (gap < 1u)
+                    gap = 1u;
+                size_t newlen = lhs + gap + (ln->len - op);
+                char *nt = (char *)malloc(newlen + 1u);
+                if (nt == (char *)0)
+                    continue;
+                memcpy(nt, ln->text, lhs);
+                memset(nt + lhs, ' ', gap);
+                memcpy(nt + lhs + gap, ln->text + op, ln->len - op);
+                nt[newlen] = 0;
+                long delta = (long)newlen - (long)ln->len;
+                if (ln->comment_col >= 0)
+                    ln->comment_col = (int)((long)ln->comment_col + delta);
+                free(ln->text);
+                ln->text = nt;
+                ln->len = newlen;
+            }
+        }
+        i = j;
+    }
+}
+
+static void cf_align_comments(CfFmt *st) {
+    CfLines *ls = &st->lines;
+    size_t i = 0;
+    while (i < ls->count) {
+        if (ls->items[i].comment_col < 0) {
+            i++;
+            continue;
+        }
+        size_t j = i + 1u;
+        while (j < ls->count && ls->items[j].comment_col >= 0)
+            j++;
+        if (j - i >= 2u) {
+            size_t target = 0;
+            size_t k;
+            for (k = i; k < j; k++) {
+                CfLine *ln = &ls->items[k];
+                size_t cc = (size_t)ln->comment_col;
+                while (cc > 0u && ln->text[cc - 1u] == ' ')
+                    cc--;
+                size_t col = (size_t)ln->indent * (size_t)st->opts.indent + cc;
+                if (col + 1u > target)
+                    target = col + 1u;
+            }
+            if (st->opts.width > 0 && target > (size_t)st->opts.width) {
+                i = j;
+                continue;
+            }
+            for (k = i; k < j; k++) {
+                CfLine *ln = &ls->items[k];
+                size_t cc = (size_t)ln->comment_col;
+                size_t code_end = cc;
+                while (code_end > 0u && ln->text[code_end - 1u] == ' ')
+                    code_end--;
+                size_t base = (size_t)ln->indent * (size_t)st->opts.indent;
+                size_t want = target - base; /* column inside text */
+                if (want <= code_end)
+                    want = code_end + 1u;
+                size_t clen = ln->len - cc;
+                size_t newlen = want + clen;
+                char *nt = (char *)malloc(newlen + 1u);
+                if (nt == (char *)0)
+                    continue;
+                memcpy(nt, ln->text, code_end);
+                memset(nt + code_end, ' ', want - code_end);
+                memcpy(nt + want, ln->text + cc, clen);
+                nt[newlen] = 0;
+                free(ln->text);
+                ln->text = nt;
+                ln->len = newlen;
+                ln->comment_col = (int)want;
+            }
+        }
+        i = j;
+    }
+}
+
+/* ---------- render ---------- */
+
+static void cf_render(CfFmt *st, CfBuf *out, int eol_crlf) {
+    const char *eol = eol_crlf ? "\r\n" : "\n";
+    size_t i;
+    for (i = 0; i < st->lines.count; i++) {
+        CfLine *ln = &st->lines.items[i];
+        if (ln->flags & CF_LINE_VERBATIM) {
+            cf_buf_putn(out, ln->text, ln->len);
+        } else if (ln->flags & CF_LINE_BLANK) {
+            /* empty line */
+        } else {
+            cf_buf_spaces(out, (size_t)ln->indent * (size_t)st->opts.indent);
+            cf_buf_putn(out, ln->text, ln->len);
+        }
+        cf_buf_puts(out, eol);
+    }
+}
+
+static void cf_fmt_init(CfFmt *st, const CfTok *toks, size_t ntoks,
+                        const char *src, size_t srclen, const CfOpts *opts,
+                        const char *path) {
+    memset(st, 0, sizeof(*st));
+    st->opts = *opts;
+    st->src = src;
+    st->srclen = srclen;
+    st->toks = toks;
+    st->ntoks = ntoks;
+    st->path = path;
+    st->line_indent_override = -1;
+    st->cast_paren_idx = -1;
+    cf_lines_init(&st->lines);
+    cf_buf_init(&st->lb);
+}
+
+static void cf_fmt_free(CfFmt *st) {
+    cf_lines_free(&st->lines);
+    cf_buf_free(&st->lb);
+    free(st->brk);
+    free(st->ctx);
+    st->brk = (CfBrk *)0;
+    st->ctx = (CfCtx *)0;
+}
+
+/* Trim trailing blank lines and normalise the final newline. */
+static void cf_fmt_finish(CfFmt *st) {
+    if (!cf_lb_empty(st))
+        cf_flush_line(st);
+    while (st->lines.count > 0u &&
+           (st->lines.items[st->lines.count - 1u].flags & CF_LINE_BLANK)) {
+        CfLine *ln = &st->lines.items[st->lines.count - 1u];
+        free(ln->text);
+        st->lines.count--;
+    }
+}
+
+/* Full pipeline: lex, format, align, render. Returns 0 on success, 1 on a lex
+ * error (err/err_line/err_col filled) and -1 on allocation failure. */
+static int cf_format_text(const char *src, size_t srclen, const CfOpts *opts,
+                          const char *path, int eol_crlf, char **out,
+                          size_t *out_len, char *err, size_t errcap,
+                          int *err_line, int *err_col) {
+    CfTokVec tv;
+    CfLexError le;
+    cf_tokvec_init(&tv);
+    int rc = cf_lex(src, srclen, &tv, &le);
+    if (rc < 0) {
+        cf_tokvec_free(&tv);
+        if (err != (char *)0)
+            snprintf(err, errcap, "out of memory");
+        return -1;
+    }
+    if (rc > 0) {
+        if (err != (char *)0)
+            snprintf(err, errcap, "%s", le.msg);
+        if (err_line != (int *)0)
+            *err_line = le.line;
+        if (err_col != (int *)0)
+            *err_col = le.col;
+        cf_tokvec_free(&tv);
+        return 1;
+    }
+    CfFmt st;
+    cf_fmt_init(&st, tv.items, tv.count, src, srclen, opts, path);
+    size_t i = 0;
+    while (i < st.ntoks) {
+        const CfTok *t = &st.toks[i];
+        if (t->kind == CF_TOK_EOF)
+            break;
+        if (t->kind == CF_TOK_PP) {
+            cf_do_pp(&st, i);
+            i++;
+            continue;
+        }
+        if (t->kind == CF_TOK_LINE_COMMENT) {
+            if (cf_marker_kind(st.src + t->off, t->len) == 1) {
+                i = cf_do_fmt_off(&st, i);
+                continue;
+            }
+            cf_do_line_comment(&st, i);
+            i++;
+            continue;
+        }
+        if (t->kind == CF_TOK_BLOCK_COMMENT) {
+            cf_do_block_comment(&st, i);
+            i++;
+            continue;
+        }
+        cf_before_code(&st, i);
+        i = cf_do_code_token(&st, i);
+    }
+    cf_fmt_finish(&st);
+    if (st.opts.align & CF_ALIGN_ASSIGNMENTS)
+        cf_align_assignments(&st);
+    if (st.opts.align & CF_ALIGN_COMMENTS)
+        cf_align_comments(&st);
+    CfBuf outb;
+    cf_buf_init(&outb);
+    cf_render(&st, &outb, eol_crlf);
+    cf_fmt_free(&st);
+    cf_tokvec_free(&tv);
+    if (outb.data == (char *)0) {
+        if (cf_buf_reserve(&outb, 1u) != 0)
+            return -1;
+        outb.data[0] = 0;
+    }
+    *out = outb.data;
+    *out_len = outb.len;
+    return 0;
+}
+
+/* Detects the dominant line ending of a buffer: returns 1 for CRLF. */
+static int cf_detect_crlf(const char *src, size_t len) {
+    size_t i;
+    size_t crlf = 0;
+    size_t lf = 0;
+    for (i = 0; i < len; i++) {
+        if (src[i] == '\n') {
+            if (i > 0u && src[i - 1u] == '\r')
+                crlf++;
+            else
+                lf++;
+        }
+    }
+    return crlf > lf;
+}
+
+#endif

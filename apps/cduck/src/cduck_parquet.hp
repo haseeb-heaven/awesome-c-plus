@@ -1,0 +1,1278 @@
+/* cduck_parquet.hp — Parquet subset reader.
+ *
+ * Supported subset (flat schemas written by Arrow/DuckDB/Pandas and similar):
+ *   - OPTIONAL / REQUIRED flat leaf columns (no nested, repeated or INT96)
+ *   - BOOLEAN, INT32, INT64, FLOAT, DOUBLE, BYTE_ARRAY (as string)
+ *   - UNCOMPRESSED and SNAPPY codecs
+ *   - PLAIN, RLE_DICTIONARY and PLAIN_DICTIONARY value encodings
+ *   - data page v1 and v2, multiple row groups and pages, definition levels
+ * Anything outside the subset produces a clear diagnostic, never a crash.
+ */
+#ifndef CDUCK_PARQUET_HP
+#define CDUCK_PARQUET_HP
+
+/* ------------------------------------------------------------------ */
+/* Thrift compact protocol reader                                      */
+/* ------------------------------------------------------------------ */
+
+typedef struct TProto {
+    const uint8_t *p;
+    int pos;
+    int len;
+    int err;
+} TProto;
+
+static int tp_byte(TProto *tp, uint8_t *out) {
+    if (tp->pos >= tp->len) {
+        tp->err = 1;
+        return 0;
+    }
+    *out = tp->p[tp->pos++];
+    return 1;
+}
+
+static int tp_varint(TProto *tp, uint64_t *out) {
+    uint64_t v = 0;
+    int shift = 0;
+    for (;;) {
+        uint8_t b;
+        if (!tp_byte(tp, &b)) return 0;
+        v |= (uint64_t)(b & 0x7f) << shift;
+        if ((b & 0x80) == 0) break;
+        shift += 7;
+        if (shift > 63) {
+            tp->err = 1;
+            return 0;
+        }
+    }
+    *out = v;
+    return 1;
+}
+
+static int tp_zigzag(TProto *tp, int64_t *out) {
+    uint64_t u;
+    if (!tp_varint(tp, &u)) return 0;
+    *out = (int64_t)((u >> 1) ^ (~(u & 1ULL) + 1ULL));
+    return 1;
+}
+
+static int tp_binary(TProto *tp, const uint8_t **ptr, int *len) {
+    uint64_t n;
+    if (!tp_varint(tp, &n)) return 0;
+    if (n > (uint64_t)(tp->len - tp->pos)) {
+        tp->err = 1;
+        return 0;
+    }
+    *ptr = tp->p + tp->pos;
+    *len = (int)n;
+    tp->pos += (int)n;
+    return 1;
+}
+
+static int tp_double(TProto *tp, double *out) {
+    if (tp->len - tp->pos < 8) {
+        tp->err = 1;
+        return 0;
+    }
+    double d = 0.0;
+    memcpy(&d, tp->p + tp->pos, 8);
+    tp->pos += 8;
+    *out = d;
+    return 1;
+}
+
+static int tp_skip(TProto *tp, int type);
+
+static int tp_skip_list(TProto *tp, int etype, int size) {
+    if (size < 0 || size > 100000000) {
+        tp->err = 1;
+        return 0;
+    }
+    for (int i = 0; i < size; i++) {
+        if (etype == 1 || etype == 2) {
+            /* booleans in lists occupy one byte in the compact protocol */
+            if (tp->pos >= tp->len) {
+                tp->err = 1;
+                return 0;
+            }
+            tp->pos++;
+        } else if (!tp_skip(tp, etype)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int tp_skip_struct(TProto *tp) {
+    int last = 0;
+    for (;;) {
+        if (tp->pos >= tp->len) {
+            tp->err = 1;
+            return 0;
+        }
+        uint8_t b = tp->p[tp->pos++];
+        if (b == 0) return 1;
+        int type = b & 0x0f;
+        int delta = (b >> 4) & 0x0f;
+        if (delta == 0) {
+            int64_t z;
+            if (!tp_zigzag(tp, &z)) return 0;
+            last = (int)z;
+        } else {
+            last += delta;
+        }
+        if (type == 1 || type == 2) continue;
+        if (!tp_skip(tp, type)) return 0;
+    }
+}
+
+static int tp_skip(TProto *tp, int type) {
+    uint64_t n;
+    switch (type) {
+        case 1:
+        case 2:
+            return 1;
+        case 3:
+            if (tp->pos >= tp->len) {
+                tp->err = 1;
+                return 0;
+            }
+            tp->pos++;
+            return 1;
+        case 4:
+        case 5:
+        case 6:
+            return tp_varint(tp, &n);
+        case 7:
+            if (tp->len - tp->pos < 8) {
+                tp->err = 1;
+                return 0;
+            }
+            tp->pos += 8;
+            return 1;
+        case 8: {
+            const uint8_t *ptr;
+            int len;
+            return tp_binary(tp, &ptr, &len);
+        }
+        case 9:
+        case 10: {
+            uint8_t b;
+            if (!tp_byte(tp, &b)) return 0;
+            int etype = b & 0x0f;
+            int size = (b >> 4) & 0x0f;
+            if (size == 15) {
+                if (!tp_varint(tp, &n)) return 0;
+                if (n > 100000000ULL) {
+                    tp->err = 1;
+                    return 0;
+                }
+                size = (int)n;
+            }
+            return tp_skip_list(tp, etype, size);
+        }
+        case 11: {
+            if (!tp_varint(tp, &n)) return 0;
+            if (n > 100000000ULL) {
+                tp->err = 1;
+                return 0;
+            }
+            if (n > 0) {
+                uint8_t b;
+                if (!tp_byte(tp, &b)) return 0;
+                int kt = (b >> 4) & 0x0f;
+                int vt = b & 0x0f;
+                for (uint64_t i = 0; i < n; i++) {
+                    if (!tp_skip(tp, kt)) return 0;
+                    if (!tp_skip(tp, vt)) return 0;
+                }
+            }
+            return 1;
+        }
+        case 12:
+            return tp_skip_struct(tp);
+        default:
+            tp->err = 1;
+            return 0;
+    }
+}
+
+/* Reads the next field header. Returns 1 for a field, 0 for STOP, -1 on error.
+ * For boolean fields the value is delivered in *bval (1/0) with no payload. */
+static int tp_next_field(TProto *tp, int *last_id, int *fid, int *ftype, int *bval) {
+    if (tp->pos >= tp->len) {
+        tp->err = 1;
+        return -1;
+    }
+    uint8_t b = tp->p[tp->pos++];
+    if (b == 0) return 0;
+    *ftype = b & 0x0f;
+    int delta = (b >> 4) & 0x0f;
+    if (delta == 0) {
+        int64_t z;
+        if (!tp_zigzag(tp, &z)) return -1;
+        *fid = (int)z;
+    } else {
+        *fid = *last_id + delta;
+    }
+    *last_id = *fid;
+    *bval = 0;
+    if (*ftype == 1) *bval = 1;
+    else if (*ftype == 2) *bval = 0;
+    return 1;
+}
+
+static int tp_list_header(TProto *tp, int *etype, int *size) {
+    uint8_t b;
+    if (!tp_byte(tp, &b)) return 0;
+    *etype = b & 0x0f;
+    int sz = (b >> 4) & 0x0f;
+    if (sz == 15) {
+        uint64_t n;
+        if (!tp_varint(tp, &n)) return 0;
+        if (n > 100000000ULL) {
+            tp->err = 1;
+            return 0;
+        }
+        sz = (int)n;
+    }
+    *size = sz;
+    return 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* Parquet metadata                                                    */
+/* ------------------------------------------------------------------ */
+
+#define PQ_BOOLEAN 0
+#define PQ_INT32 1
+#define PQ_INT64 2
+#define PQ_INT96 3
+#define PQ_FLOAT 4
+#define PQ_DOUBLE 5
+#define PQ_BYTE_ARRAY 6
+#define PQ_FIXED_LEN 7
+
+#define PQ_REP_REQUIRED 0
+#define PQ_REP_OPTIONAL 1
+#define PQ_REP_REPEATED 2
+
+#define PQ_CODEC_UNCOMPRESSED 0
+#define PQ_CODEC_SNAPPY 1
+
+#define PQ_ENC_PLAIN 0
+#define PQ_ENC_RLE 3
+#define PQ_ENC_PLAIN_DICTIONARY 2
+#define PQ_ENC_RLE_DICTIONARY 8
+
+#define PQ_PAGE_DATA 0
+#define PQ_PAGE_INDEX 1
+#define PQ_PAGE_DICTIONARY 2
+#define PQ_PAGE_DATA_V2 3
+
+typedef struct PqSchemaElem {
+    int has_type;
+    int type;
+    int type_length;
+    int repetition;
+    char *name;
+    int num_children;
+    int converted_type;
+} PqSchemaElem;
+
+typedef struct PqColChunk {
+    int has_meta;
+    int type;
+    int codec;
+    char *path[4];
+    int npath;
+    int64_t num_values;
+    int64_t total_uncompressed;
+    int64_t total_compressed;
+    int64_t data_page_offset;
+    int64_t dictionary_page_offset;
+    int64_t file_offset;
+} PqColChunk;
+
+typedef struct PqRowGroup {
+    PqColChunk *cols;
+    int ncols;
+    int cac;
+    int64_t num_rows;
+} PqRowGroup;
+
+typedef struct PqMeta {
+    int version;
+    PqSchemaElem *schema;
+    int nschema;
+    int cschema;
+    int64_t num_rows;
+    PqRowGroup *rgs;
+    int nrgs;
+    int crgs;
+} PqMeta;
+
+static int pq_parse_schema_elem(TProto *tp, PqSchemaElem *e) {
+    memset(e, 0, sizeof(*e));
+    int last = 0;
+    for (;;) {
+        int fid = 0, ftype = 0, bval = 0;
+        int rc = tp_next_field(tp, &last, &fid, &ftype, &bval);
+        if (rc <= 0) return rc == 0 ? 1 : 0;
+        int64_t z;
+        switch (fid) {
+            case 1:
+                if (!tp_zigzag(tp, &z)) return 0;
+                e->has_type = 1;
+                e->type = (int)z;
+                break;
+            case 2:
+                if (!tp_zigzag(tp, &z)) return 0;
+                e->type_length = (int)z;
+                break;
+            case 3:
+                if (!tp_zigzag(tp, &z)) return 0;
+                e->repetition = (int)z;
+                break;
+            case 4: {
+                const uint8_t *ptr;
+                int len;
+                if (!tp_binary(tp, &ptr, &len)) return 0;
+                e->name = qm_strndup((const char *)ptr, len);
+                break;
+            }
+            case 5:
+                if (!tp_zigzag(tp, &z)) return 0;
+                e->num_children = (int)z;
+                break;
+            case 6:
+                if (!tp_zigzag(tp, &z)) return 0;
+                e->converted_type = (int)z;
+                break;
+            default:
+                if (!tp_skip(tp, ftype)) return 0;
+                break;
+        }
+    }
+}
+
+static int pq_parse_col_chunk(TProto *tp, PqColChunk *cc) {
+    memset(cc, 0, sizeof(*cc));
+    cc->dictionary_page_offset = -1;
+    int last = 0;
+    for (;;) {
+        int fid = 0, ftype = 0, bval = 0;
+        int rc = tp_next_field(tp, &last, &fid, &ftype, &bval);
+        if (rc <= 0) return rc == 0 ? 1 : 0;
+        int64_t z;
+        if (fid == 2) {
+            if (!tp_zigzag(tp, &z)) return 0;
+            cc->file_offset = z;
+        } else if (fid == 3) {
+            if (ftype != 12) {
+                if (!tp_skip(tp, ftype)) return 0;
+                continue;
+            }
+            cc->has_meta = 1;
+            int mlast = 0;
+            for (;;) {
+                int mfid = 0, mtype = 0, mb = 0;
+                int mrc = tp_next_field(tp, &mlast, &mfid, &mtype, &mb);
+                if (mrc < 0) return 0;
+                if (mrc == 0) break;
+                if (mfid == 1) {
+                    if (!tp_zigzag(tp, &z)) return 0;
+                    cc->type = (int)z;
+                } else if (mfid == 2) {
+                    if (mtype != 9) {
+                        if (!tp_skip(tp, mtype)) return 0;
+                        continue;
+                    }
+                    int et, sz;
+                    if (!tp_list_header(tp, &et, &sz)) return 0;
+                    for (int i = 0; i < sz; i++) {
+                        if (!tp_zigzag(tp, &z)) return 0;
+                    }
+                } else if (mfid == 3) {
+                    if (mtype != 9) {
+                        if (!tp_skip(tp, mtype)) return 0;
+                        continue;
+                    }
+                    int et, sz;
+                    if (!tp_list_header(tp, &et, &sz)) return 0;
+                    for (int i = 0; i < sz; i++) {
+                        const uint8_t *ptr;
+                        int plen;
+                        if (!tp_binary(tp, &ptr, &plen)) return 0;
+                        if (cc->npath < 4) cc->path[cc->npath++] = qm_strndup((const char *)ptr, plen);
+                    }
+                } else if (mfid == 4) {
+                    if (!tp_zigzag(tp, &z)) return 0;
+                    cc->codec = (int)z;
+                } else if (mfid == 5) {
+                    if (!tp_zigzag(tp, &z)) return 0;
+                    cc->num_values = z;
+                } else if (mfid == 6) {
+                    if (!tp_zigzag(tp, &z)) return 0;
+                    cc->total_uncompressed = z;
+                } else if (mfid == 7) {
+                    if (!tp_zigzag(tp, &z)) return 0;
+                    cc->total_compressed = z;
+                } else if (mfid == 9) {
+                    if (!tp_zigzag(tp, &z)) return 0;
+                    cc->data_page_offset = z;
+                } else if (mfid == 11) {
+                    if (!tp_zigzag(tp, &z)) return 0;
+                    cc->dictionary_page_offset = z;
+                } else {
+                    if (!tp_skip(tp, mtype)) return 0;
+                }
+            }
+        } else {
+            if (!tp_skip(tp, ftype)) return 0;
+        }
+    }
+}
+
+static int pq_parse_row_group(TProto *tp, PqRowGroup *rg) {
+    memset(rg, 0, sizeof(*rg));
+    int last = 0;
+    for (;;) {
+        int fid = 0, ftype = 0, bval = 0;
+        int rc = tp_next_field(tp, &last, &fid, &ftype, &bval);
+        if (rc <= 0) return rc == 0 ? 1 : 0;
+        int64_t z;
+        if (fid == 1) {
+            if (ftype != 9) {
+                if (!tp_skip(tp, ftype)) return 0;
+                continue;
+            }
+            int et, sz;
+            if (!tp_list_header(tp, &et, &sz)) return 0;
+            if (sz < 0 || sz > 100000) {
+                tp->err = 1;
+                return 0;
+            }
+            rg->cols = (PqColChunk *)qm_alloc(sizeof(PqColChunk) * (size_t)(sz ? sz : 1));
+            rg->cac = sz;
+            for (int i = 0; i < sz; i++) {
+                if (et != 12) {
+                    tp->err = 1;
+                    return 0;
+                }
+                if (!pq_parse_col_chunk(tp, &rg->cols[i])) return 0;
+                rg->ncols = i + 1;
+            }
+        } else if (fid == 3) {
+            if (!tp_zigzag(tp, &z)) return 0;
+            rg->num_rows = z;
+        } else {
+            if (!tp_skip(tp, ftype)) return 0;
+        }
+    }
+}
+
+static int pq_parse_meta(TProto *tp, PqMeta *m) {
+    memset(m, 0, sizeof(*m));
+    int last = 0;
+    for (;;) {
+        int fid = 0, ftype = 0, bval = 0;
+        int rc = tp_next_field(tp, &last, &fid, &ftype, &bval);
+        if (rc <= 0) return rc == 0 ? 1 : 0;
+        int64_t z;
+        if (fid == 1) {
+            if (!tp_zigzag(tp, &z)) return 0;
+            m->version = (int)z;
+        } else if (fid == 2) {
+            if (ftype != 9) {
+                if (!tp_skip(tp, ftype)) return 0;
+                continue;
+            }
+            int et, sz;
+            if (!tp_list_header(tp, &et, &sz)) return 0;
+            if (sz < 0 || sz > 100000) {
+                tp->err = 1;
+                return 0;
+            }
+            m->schema = (PqSchemaElem *)qm_alloc(sizeof(PqSchemaElem) * (size_t)(sz ? sz : 1));
+            m->cschema = sz;
+            for (int i = 0; i < sz; i++) {
+                if (!pq_parse_schema_elem(tp, &m->schema[i])) return 0;
+                m->nschema = i + 1;
+            }
+        } else if (fid == 3) {
+            if (!tp_zigzag(tp, &z)) return 0;
+            m->num_rows = z;
+        } else if (fid == 4) {
+            if (ftype != 9) {
+                if (!tp_skip(tp, ftype)) return 0;
+                continue;
+            }
+            int et, sz;
+            if (!tp_list_header(tp, &et, &sz)) return 0;
+            if (sz < 0 || sz > 100000) {
+                tp->err = 1;
+                return 0;
+            }
+            m->rgs = (PqRowGroup *)qm_alloc(sizeof(PqRowGroup) * (size_t)(sz ? sz : 1));
+            m->crgs = sz;
+            for (int i = 0; i < sz; i++) {
+                if (!pq_parse_row_group(tp, &m->rgs[i])) return 0;
+                m->nrgs = i + 1;
+            }
+        } else {
+            if (!tp_skip(tp, ftype)) return 0;
+        }
+    }
+}
+
+typedef struct PqPageHeader {
+    int type;
+    int uncompressed_size;
+    int compressed_size;
+    int num_values;
+    int encoding;
+    int def_level_encoding;
+    int rep_level_encoding;
+    int num_nulls;
+    int num_rows;
+    int def_bytes_len;
+    int rep_bytes_len;
+    int is_compressed;
+} PqPageHeader;
+
+static int pq_parse_page_header(TProto *tp, PqPageHeader *ph) {
+    memset(ph, 0, sizeof(*ph));
+    ph->is_compressed = 1;
+    int last = 0;
+    for (;;) {
+        int fid = 0, ftype = 0, bval = 0;
+        int rc = tp_next_field(tp, &last, &fid, &ftype, &bval);
+        if (rc <= 0) return rc == 0 ? 1 : 0;
+        int64_t z;
+        if (fid == 1) {
+            if (!tp_zigzag(tp, &z)) return 0;
+            ph->type = (int)z;
+        } else if (fid == 2) {
+            if (!tp_zigzag(tp, &z)) return 0;
+            ph->uncompressed_size = (int)z;
+        } else if (fid == 3) {
+            if (!tp_zigzag(tp, &z)) return 0;
+            ph->compressed_size = (int)z;
+        } else if (fid == 5 || fid == 7 || fid == 8) {
+            if (ftype != 12) {
+                if (!tp_skip(tp, ftype)) return 0;
+                continue;
+            }
+            int slast = 0;
+            for (;;) {
+                int sfid = 0, sftype = 0, sb = 0;
+                int src = tp_next_field(tp, &slast, &sfid, &sftype, &sb);
+                if (src < 0) return 0;
+                if (src == 0) break;
+                if (fid == 5) {
+                    if (sfid == 1 || sfid == 2 || sfid == 3 || sfid == 4) {
+                        if (!tp_zigzag(tp, &z)) return 0;
+                        if (sfid == 1) ph->num_values = (int)z;
+                        else if (sfid == 2) ph->encoding = (int)z;
+                        else if (sfid == 3) ph->def_level_encoding = (int)z;
+                        else ph->rep_level_encoding = (int)z;
+                    } else if (!tp_skip(tp, sftype)) return 0;
+                } else if (fid == 7) {
+                    if (sfid == 1) {
+                        if (!tp_zigzag(tp, &z)) return 0;
+                        ph->num_values = (int)z;
+                    } else if (sfid == 2) {
+                        if (!tp_zigzag(tp, &z)) return 0;
+                        ph->encoding = (int)z;
+                    } else if (!tp_skip(tp, sftype)) return 0;
+                } else {
+                    if (sfid == 1 || sfid == 2 || sfid == 3 || sfid == 4 || sfid == 5 || sfid == 6) {
+                        if (!tp_zigzag(tp, &z)) return 0;
+                        if (sfid == 1) ph->num_values = (int)z;
+                        else if (sfid == 2) ph->num_nulls = (int)z;
+                        else if (sfid == 3) ph->num_rows = (int)z;
+                        else if (sfid == 4) ph->encoding = (int)z;
+                        else if (sfid == 5) ph->def_bytes_len = (int)z;
+                        else ph->rep_bytes_len = (int)z;
+                    } else if (sfid == 7) {
+                        if (sftype != 1 && sftype != 2) {
+                            if (!tp_skip(tp, sftype)) return 0;
+                        }
+                        ph->is_compressed = sb;
+                    } else if (!tp_skip(tp, sftype)) return 0;
+                }
+            }
+        } else {
+            if (!tp_skip(tp, ftype)) return 0;
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Snappy raw block decoder                                            */
+/* ------------------------------------------------------------------ */
+
+static const uint8_t *pq_snappy_decode(const uint8_t *src, int slen, int *out_len) {
+    int pos = 0;
+    uint64_t ulen = 0;
+    int shift = 0;
+    for (;;) {
+        if (pos >= slen) {
+            set_err("parquet: malformed Snappy stream (length)");
+            return nullptr;
+        }
+        uint8_t b = src[pos++];
+        ulen |= (uint64_t)(b & 0x7f) << shift;
+        if ((b & 0x80) == 0) break;
+        shift += 7;
+        if (shift > 35) {
+            set_err("parquet: malformed Snappy stream (length overflow)");
+            return nullptr;
+        }
+    }
+    if (ulen > (uint64_t)INT_MAX) {
+        set_err("parquet: Snappy block too large");
+        return nullptr;
+    }
+    uint8_t *out = (uint8_t *)qm_alloc((size_t)ulen + 1);
+    int opos = 0;
+    while (pos < slen) {
+        uint8_t tag = src[pos++];
+        int kind = tag & 3;
+        if (kind == 0) {
+            int len = (tag >> 2);
+            if (len < 60) {
+                len = len + 1;
+            } else {
+                int extra = len - 59;
+                if (pos + extra > slen || extra > 4) {
+                    set_err("parquet: malformed Snappy literal");
+                    return nullptr;
+                }
+                uint32_t v = 0;
+                for (int i = 0; i < extra; i++) v |= (uint32_t)src[pos++] << (8 * i);
+                if (v > (uint32_t)INT_MAX) {
+                    set_err("parquet: Snappy literal too large");
+                    return nullptr;
+                }
+                len = (int)v + 1;
+            }
+            if (pos + len > slen || opos + len > (int)ulen) {
+                set_err("parquet: malformed Snappy literal length");
+                return nullptr;
+            }
+            memcpy(out + opos, src + pos, (size_t)len);
+            pos += len;
+            opos += len;
+        } else {
+            int len = 0;
+            int off = 0;
+            if (kind == 1) {
+                if (pos >= slen) {
+                    set_err("parquet: malformed Snappy copy");
+                    return nullptr;
+                }
+                len = ((tag >> 2) & 7) + 4;
+                off = ((tag >> 5) << 8) | src[pos++];
+            } else if (kind == 2) {
+                if (pos + 2 > slen) {
+                    set_err("parquet: malformed Snappy copy");
+                    return nullptr;
+                }
+                len = (tag >> 2) + 1;
+                off = src[pos] | (src[pos + 1] << 8);
+                pos += 2;
+            } else {
+                if (pos + 4 > slen) {
+                    set_err("parquet: malformed Snappy copy");
+                    return nullptr;
+                }
+                len = (tag >> 2) + 1;
+                off = (int)((uint32_t)src[pos] | ((uint32_t)src[pos + 1] << 8) | ((uint32_t)src[pos + 2] << 16) |
+                            ((uint32_t)src[pos + 3] << 24));
+                pos += 4;
+            }
+            if (off <= 0 || off > opos || opos + len > (int)ulen) {
+                set_err("parquet: Snappy copy offset out of range");
+                return nullptr;
+            }
+            for (int i = 0; i < len; i++) {
+                out[opos + i] = out[opos - off + i];
+            }
+            opos += len;
+        }
+    }
+    if (opos != (int)ulen) {
+        set_err("parquet: Snappy block decoded %d of %d bytes", opos, (int)ulen);
+        return nullptr;
+    }
+    *out_len = opos;
+    return out;
+}
+
+/* ------------------------------------------------------------------ */
+/* RLE / bit-packed hybrid decoder                                     */
+/* ------------------------------------------------------------------ */
+
+typedef struct RleDec {
+    const uint8_t *p;
+    int len;
+    int pos;
+    int bit_width;
+    int rle_rem;
+    uint32_t rle_val;
+    int bp_rem;
+    int bp_used;
+    int bp_start;
+    int bp_total;
+    int err;
+} RleDec;
+
+static void rle_init(RleDec *d, const uint8_t *p, int len, int bit_width) {
+    memset(d, 0, sizeof(*d));
+    d->p = p;
+    d->len = len;
+    d->bit_width = bit_width;
+}
+
+static uint32_t rle_bp_value(RleDec *d, int idx) {
+    int w = d->bit_width;
+    if (w == 0) return 0;
+    int bit = idx * w;
+    int byte = bit >> 3;
+    int shift = bit & 7;
+    uint32_t v = 0;
+    int nbytes = (w + shift + 7) / 8;
+    for (int k = 0; k < nbytes; k++) {
+        int at = d->bp_start + byte + k;
+        uint8_t b = at < d->len ? d->p[at] : 0;
+        v |= (uint32_t)b << (8 * k);
+    }
+    v >>= shift;
+    if (w < 32) v &= (1u << w) - 1u;
+    return v;
+}
+
+static uint32_t rle_next(RleDec *d) {
+    for (;;) {
+        if (d->rle_rem > 0) {
+            d->rle_rem--;
+            return d->rle_val;
+        }
+        if (d->bp_rem > 0) {
+            uint32_t v = rle_bp_value(d, d->bp_used);
+            d->bp_used++;
+            d->bp_rem--;
+            if (d->bp_rem == 0) d->pos = d->bp_start + d->bp_total;
+            return v;
+        }
+        if (d->pos >= d->len) {
+            d->err = 1;
+            return 0;
+        }
+        uint64_t header = 0;
+        int shift = 0;
+        for (;;) {
+            if (d->pos >= d->len) {
+                d->err = 1;
+                return 0;
+            }
+            uint8_t b = d->p[d->pos++];
+            header |= (uint64_t)(b & 0x7f) << shift;
+            if ((b & 0x80) == 0) break;
+            shift += 7;
+            if (shift > 63) {
+                d->err = 1;
+                return 0;
+            }
+        }
+        if (header & 1) {
+            uint64_t groups = header >> 1;
+            if (groups > (uint64_t)(d->len) + 1) {
+                d->err = 1;
+                return 0;
+            }
+            d->bp_start = d->pos;
+            d->bp_total = (int)groups * d->bit_width;
+            if (d->bp_total > d->len - d->pos) {
+                d->err = 1;
+                return 0;
+            }
+            d->bp_rem = (int)groups * 8;
+            d->bp_used = 0;
+        } else {
+            uint64_t count = header >> 1;
+            if (count > 1000000000ULL) {
+                d->err = 1;
+                return 0;
+            }
+            int nbytes = (d->bit_width + 7) / 8;
+            uint32_t val = 0;
+            for (int k = 0; k < nbytes; k++) {
+                if (d->pos >= d->len) {
+                    d->err = 1;
+                    return 0;
+                }
+                val |= (uint32_t)d->p[d->pos++] << (8 * k);
+            }
+            d->rle_val = val;
+            d->rle_rem = (int)count;
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Page value decoding                                                 */
+/* ------------------------------------------------------------------ */
+
+static int pq_type_to_valtype(int pqtype) {
+    switch (pqtype) {
+        case PQ_BOOLEAN: return TY_BOOL;
+        case PQ_INT32:
+        case PQ_INT64: return TY_INT;
+        case PQ_FLOAT:
+        case PQ_DOUBLE: return TY_DOUBLE;
+        case PQ_BYTE_ARRAY: return TY_STR;
+        default: return -1;
+    }
+}
+
+/* Decodes `count` PLAIN values into out[0..count). Returns 1 on success. */
+static int pq_decode_plain(int pqtype, const uint8_t *p, int len, int pos, int count, Value *out) {
+    if (count == 0) return 1;
+    if (pqtype == PQ_BOOLEAN) {
+        int need = (count + 7) / 8;
+        if (pos + need > len) {
+            set_err("parquet: truncated BOOLEAN values");
+            return 0;
+        }
+        for (int i = 0; i < count; i++) {
+            int bit = (p[pos + (i >> 3)] >> (i & 7)) & 1;
+            out[i] = val_bool(bit);
+        }
+        return 1;
+    }
+    if (pqtype == PQ_INT32) {
+        if (len - pos < count * 4) {
+            set_err("parquet: truncated INT32 values");
+            return 0;
+        }
+        for (int i = 0; i < count; i++) {
+            int32_t v = (int32_t)((uint32_t)p[pos] | ((uint32_t)p[pos + 1] << 8) | ((uint32_t)p[pos + 2] << 16) |
+                                  ((uint32_t)p[pos + 3] << 24));
+            pos += 4;
+            out[i] = val_int((int64_t)v);
+        }
+        return 1;
+    }
+    if (pqtype == PQ_INT64) {
+        if (len - pos < count * 8) {
+            set_err("parquet: truncated INT64 values");
+            return 0;
+        }
+        for (int i = 0; i < count; i++) {
+            uint64_t u = 0;
+            for (int k = 0; k < 8; k++) u |= (uint64_t)p[pos + k] << (8 * k);
+            pos += 8;
+            out[i] = val_int((int64_t)u);
+        }
+        return 1;
+    }
+    if (pqtype == PQ_FLOAT) {
+        if (len - pos < count * 4) {
+            set_err("parquet: truncated FLOAT values");
+            return 0;
+        }
+        for (int i = 0; i < count; i++) {
+            float f = 0.0f;
+            memcpy(&f, p + pos, 4);
+            pos += 4;
+            out[i] = val_double((double)f);
+        }
+        return 1;
+    }
+    if (pqtype == PQ_DOUBLE) {
+        if (len - pos < count * 8) {
+            set_err("parquet: truncated DOUBLE values");
+            return 0;
+        }
+        for (int i = 0; i < count; i++) {
+            double d = 0.0;
+            memcpy(&d, p + pos, 8);
+            pos += 8;
+            out[i] = val_double(d);
+        }
+        return 1;
+    }
+    if (pqtype == PQ_BYTE_ARRAY) {
+        for (int i = 0; i < count; i++) {
+            if (len - pos < 4) {
+                set_err("parquet: truncated BYTE_ARRAY length");
+                return 0;
+            }
+            uint32_t sl = (uint32_t)p[pos] | ((uint32_t)p[pos + 1] << 8) | ((uint32_t)p[pos + 2] << 16) |
+                          ((uint32_t)p[pos + 3] << 24);
+            pos += 4;
+            if ((int)sl < 0 || (int)sl > len - pos) {
+                set_err("parquet: truncated BYTE_ARRAY value");
+                return 0;
+            }
+            out[i] = val_str((const char *)(p + pos), (int)sl);
+            pos += (int)sl;
+        }
+        return 1;
+    }
+    set_err("parquet: unsupported physical type %d", pqtype);
+    return 0;
+}
+
+/* Decode `nvals` non-null values from a data page payload into vals[]. */
+static int pq_decode_values(int pqtype, const uint8_t *payload, int plen, int nvals, int encoding, Value *dict,
+                            int ndict, Value *vals) {
+    if (encoding == PQ_ENC_PLAIN) {
+        return pq_decode_plain(pqtype, payload, plen, 0, nvals, vals);
+    }
+    if (encoding == PQ_ENC_RLE_DICTIONARY || encoding == PQ_ENC_PLAIN_DICTIONARY) {
+        if (ndict <= 0 || dict == nullptr) {
+            set_err("parquet: dictionary-encoded page without a dictionary");
+            return 0;
+        }
+        if (plen < 1) {
+            set_err("parquet: truncated dictionary page data");
+            return 0;
+        }
+        int bw = payload[0];
+        if (bw < 0 || bw > 32) {
+            set_err("parquet: invalid dictionary bit width %d", bw);
+            return 0;
+        }
+        RleDec rd;
+        rle_init(&rd, payload + 1, plen - 1, bw);
+        for (int i = 0; i < nvals; i++) {
+            uint32_t idx = rle_next(&rd);
+            if (rd.err || idx >= (uint32_t)ndict) {
+                set_err("parquet: dictionary index out of range");
+                return 0;
+            }
+            vals[i] = dict[idx];
+        }
+        return 1;
+    }
+    if (encoding == PQ_ENC_RLE) {
+        if (pqtype != PQ_BOOLEAN) {
+            set_err("parquet: RLE value encoding is only supported for BOOLEAN columns");
+            return 0;
+        }
+        if (plen < 4) {
+            set_err("parquet: truncated RLE value data");
+            return 0;
+        }
+        uint32_t rlen = (uint32_t)payload[0] | ((uint32_t)payload[1] << 8) | ((uint32_t)payload[2] << 16) |
+                        ((uint32_t)payload[3] << 24);
+        if ((int)rlen < 0 || (int)rlen > plen - 4) {
+            set_err("parquet: RLE value length out of range");
+            return 0;
+        }
+        RleDec rd;
+        rle_init(&rd, payload + 4, (int)rlen, 1);
+        for (int i = 0; i < nvals; i++) {
+            uint32_t v = rle_next(&rd);
+            if (rd.err) {
+                set_err("parquet: malformed RLE boolean values");
+                return 0;
+            }
+            vals[i] = val_bool(v & 1);
+        }
+        return 1;
+    }
+    set_err("parquet: unsupported Parquet value encoding %d (supported: PLAIN, RLE, RLE_DICTIONARY, PLAIN_DICTIONARY)",
+            encoding);
+    return 0;
+}
+
+/* Decodes one data page payload into `num_values` rows (nulls included) and
+ * appends them to the output column. */
+static int pq_decode_data_page(int pqtype, int max_def, const uint8_t *payload, int plen, int num_values,
+                               int encoding, int is_v2, const uint8_t *defs, int defs_len, Value *dict,
+                               int ndict, Col *out) {
+    if (max_def > 0) {
+        RleDec rd;
+        rle_init(&rd, defs, defs_len, 1);
+        int *levels = (int *)tmp_alloc(sizeof(int) * (size_t)(num_values ? num_values : 1));
+        int nvals = 0;
+        for (int i = 0; i < num_values; i++) {
+            levels[i] = (int)rle_next(&rd);
+            if (rd.err) {
+                set_err("parquet: malformed definition levels");
+                return 0;
+            }
+            if (levels[i] > 0) nvals++;
+        }
+        Value *vals = (Value *)tmp_alloc(sizeof(Value) * (size_t)(nvals ? nvals : 1));
+        if (!pq_decode_values(pqtype, payload, plen, nvals, encoding, dict, ndict, vals)) return 0;
+        int row = out->len;
+        int at = 0;
+        for (int i = 0; i < num_values; i++) {
+            if (levels[i] > 0) {
+                if (!col_put(out, row, vals[at++])) return 0;
+            } else {
+                col_set_null(out, row);
+            }
+            row++;
+        }
+        return 1;
+    }
+    Value *vals = (Value *)tmp_alloc(sizeof(Value) * (size_t)(num_values ? num_values : 1));
+    if (!pq_decode_values(pqtype, payload, plen, num_values, encoding, dict, ndict, vals)) return 0;
+    int row = out->len;
+    for (int i = 0; i < num_values; i++) {
+        if (!col_put(out, row + i, vals[i])) return 0;
+    }
+    return 1;
+}
+
+static int pq_read_column(const uint8_t *file, int flen, PqColChunk *cc, PqSchemaElem *se, int *have_dict_hint, Col *out) {
+    (void)have_dict_hint;
+    int pqtype = cc->type;
+    int max_def = se->repetition == PQ_REP_OPTIONAL ? 1 : 0;
+    int64_t pos64 = cc->dictionary_page_offset >= 0 ? cc->dictionary_page_offset : cc->data_page_offset;
+    if (pos64 < 4 || pos64 >= (int64_t)flen) {
+        set_err("parquet: column '%s' page offset out of range", se->name ? se->name : "?");
+        return 0;
+    }
+    int pos = (int)pos64;
+    int64_t decoded = 0;
+    Value *dict = nullptr;
+    int ndict = 0;
+    int pages = 0;
+    while (decoded < cc->num_values) {
+        pages++;
+        if (pages > 1000000) {
+            set_err("parquet: too many pages in column '%s'", se->name ? se->name : "?");
+            return 0;
+        }
+        TProto tp;
+        tp.p = file;
+        tp.pos = pos;
+        tp.len = flen;
+        tp.err = 0;
+        PqPageHeader ph;
+        if (!pq_parse_page_header(&tp, &ph)) {
+            set_err("parquet: corrupt page header in column '%s'", se->name ? se->name : "?");
+            return 0;
+        }
+        int hdr_end = tp.pos;
+        if (ph.compressed_size < 0 || ph.uncompressed_size < 0 || hdr_end + ph.compressed_size > flen) {
+            set_err("parquet: page size out of range in column '%s'", se->name ? se->name : "?");
+            return 0;
+        }
+        const uint8_t *raw = file + hdr_end;
+        int rawlen = ph.compressed_size;
+        const uint8_t *payload = nullptr;
+        int plen = 0;
+        if (ph.type == PQ_PAGE_INDEX) {
+            pos = hdr_end + ph.compressed_size;
+            continue;
+        }
+        if (ph.type == PQ_PAGE_DICTIONARY) {
+            if (cc->codec == PQ_CODEC_UNCOMPRESSED) {
+                payload = raw;
+                plen = rawlen;
+            } else if (cc->codec == PQ_CODEC_SNAPPY) {
+                payload = pq_snappy_decode(raw, rawlen, &plen);
+                if (payload == nullptr) return 0;
+            } else {
+                set_err("parquet: unsupported compression codec %d (supported: UNCOMPRESSED, SNAPPY)", cc->codec);
+                return 0;
+            }
+            if (ph.num_values < 0 || ph.num_values > 100000000) {
+                set_err("parquet: dictionary page too large");
+                return 0;
+            }
+            ndict = ph.num_values;
+            dict = (Value *)qm_alloc(sizeof(Value) * (size_t)(ndict ? ndict : 1));
+            if (!pq_decode_plain(pqtype, payload, plen, 0, ndict, dict)) return 0;
+            pos = hdr_end + ph.compressed_size;
+            continue;
+        }
+        if (ph.type == PQ_PAGE_DATA) {
+            if (cc->codec == PQ_CODEC_UNCOMPRESSED) {
+                payload = raw;
+                plen = rawlen;
+            } else if (cc->codec == PQ_CODEC_SNAPPY) {
+                payload = pq_snappy_decode(raw, rawlen, &plen);
+                if (payload == nullptr) return 0;
+            } else {
+                set_err("parquet: unsupported compression codec %d (supported: UNCOMPRESSED, SNAPPY)", cc->codec);
+                return 0;
+            }
+            const uint8_t *defs = nullptr;
+            int defs_len = 0;
+            int data_off = 0;
+            if (max_def > 0) {
+                if (plen < 4) {
+                    set_err("parquet: truncated definition levels");
+                    return 0;
+                }
+                uint32_t dl = (uint32_t)payload[0] | ((uint32_t)payload[1] << 8) | ((uint32_t)payload[2] << 16) |
+                              ((uint32_t)payload[3] << 24);
+                if ((int)dl < 0 || (int)dl > plen - 4) {
+                    set_err("parquet: definition level length out of range");
+                    return 0;
+                }
+                defs = payload + 4;
+                defs_len = (int)dl;
+                data_off = 4 + (int)dl;
+            }
+            if (!pq_decode_data_page(pqtype, max_def, payload + data_off, plen - data_off, ph.num_values,
+                                     ph.encoding, 0, defs, defs_len, dict, ndict, out))
+                return 0;
+            decoded += ph.num_values;
+            pos = hdr_end + ph.compressed_size;
+            continue;
+        }
+        if (ph.type == PQ_PAGE_DATA_V2) {
+            int rep_len = max_def >= 0 ? ph.rep_bytes_len : 0;
+            int def_len = ph.def_bytes_len;
+            if (rep_len < 0 || def_len < 0 || rep_len + def_len > rawlen) {
+                set_err("parquet: invalid page v2 level lengths");
+                return 0;
+            }
+            const uint8_t *lv = raw;
+            int rest_len = rawlen - rep_len - def_len;
+            const uint8_t *rest = raw + rep_len + def_len;
+            if (ph.is_compressed) {
+                if (cc->codec == PQ_CODEC_UNCOMPRESSED) {
+                    payload = rest;
+                    plen = rest_len;
+                } else if (cc->codec == PQ_CODEC_SNAPPY) {
+                    payload = pq_snappy_decode(rest, rest_len, &plen);
+                    if (payload == nullptr) return 0;
+                } else {
+                    set_err("parquet: unsupported compression codec %d (supported: UNCOMPRESSED, SNAPPY)", cc->codec);
+                    return 0;
+                }
+            } else {
+                payload = rest;
+                plen = rest_len;
+            }
+            const uint8_t *defs = lv + rep_len;
+            if (!pq_decode_data_page(pqtype, max_def, payload, plen, ph.num_values, ph.encoding, 1, defs, def_len, dict,
+                                     ndict, out))
+                return 0;
+            decoded += ph.num_values;
+            pos = hdr_end + ph.compressed_size;
+            continue;
+        }
+        set_err("parquet: unknown page type %d", ph.type);
+        return 0;
+    }
+    if (decoded != cc->num_values) {
+        set_err("parquet: column '%s' decoded %lld of %lld values", se->name ? se->name : "?", (long long)decoded,
+                (long long)cc->num_values);
+        return 0;
+    }
+    return 1;
+}
+
+static Table *parquet_parse_buffer(const uint8_t *file, int flen) {
+    if (flen < 12 || memcmp(file, "PAR1", 4) != 0 || memcmp(file + flen - 4, "PAR1", 4) != 0) {
+        set_err("parquet: not a Parquet file (missing PAR1 magic)");
+        return nullptr;
+    }
+    uint32_t flen32 = (uint32_t)file[flen - 8] | ((uint32_t)file[flen - 7] << 8) | ((uint32_t)file[flen - 6] << 16) |
+                      ((uint32_t)file[flen - 5] << 24);
+    if ((int)flen32 < 0 || (int)flen32 > flen - 12) {
+        set_err("parquet: invalid footer length");
+        return nullptr;
+    }
+    int meta_start = flen - 8 - (int)flen32;
+    TProto tp;
+    tp.p = file;
+    tp.pos = meta_start;
+    tp.len = flen - 8;
+    tp.err = 0;
+    PqMeta meta;
+    if (!pq_parse_meta(&tp, &meta)) {
+        set_err("parquet: corrupt metadata");
+        return nullptr;
+    }
+    if (meta.nschema < 1) {
+        set_err("parquet: file has no schema");
+        return nullptr;
+    }
+    int root_children = meta.schema[0].num_children;
+    int ncols = meta.nschema - 1;
+    if (root_children != ncols || ncols <= 0) {
+        set_err("parquet: nested schemas are not supported (root has %d children, %d schema elements)", root_children,
+                ncols);
+        return nullptr;
+    }
+    ValType *types = (ValType *)qm_alloc(sizeof(ValType) * (size_t)ncols);
+    char **names = (char **)qm_alloc(sizeof(char *) * (size_t)ncols);
+    for (int i = 0; i < ncols; i++) {
+        PqSchemaElem *se = &meta.schema[i + 1];
+        if (se->num_children != 0) {
+            set_err("parquet: nested column '%s' is not supported", se->name ? se->name : "?");
+            return nullptr;
+        }
+        if (se->repetition == PQ_REP_REPEATED) {
+            set_err("parquet: repeated column '%s' is not supported", se->name ? se->name : "?");
+            return nullptr;
+        }
+        if (!se->has_type) {
+            set_err("parquet: column '%s' has no physical type", se->name ? se->name : "?");
+            return nullptr;
+        }
+        int vt = pq_type_to_valtype(se->type);
+        if (vt < 0) {
+            set_err("parquet: unsupported physical type %d for column '%s' (supported: BOOLEAN, INT32, INT64, FLOAT, DOUBLE, BYTE_ARRAY)",
+                    se->type, se->name ? se->name : "?");
+            return nullptr;
+        }
+        types[i] = (ValType)vt;
+        names[i] = se->name ? se->name : qm_strdup("col");
+    }
+    Table *t = (Table *)qm_alloc(sizeof(Table));
+    t->ncols = ncols;
+    t->names = names;
+    t->cols = (Col *)qm_alloc(sizeof(Col) * (size_t)ncols);
+    for (int i = 0; i < ncols; i++) {
+        col_init(&t->cols[i], types[i], 1);
+    }
+    for (int r = 0; r < meta.nrgs; r++) {
+        PqRowGroup *rg = &meta.rgs[r];
+        if (rg->ncols != ncols) {
+            set_err("parquet: row group %d has %d column chunks, expected %d", r, rg->ncols, ncols);
+            return nullptr;
+        }
+        for (int c = 0; c < ncols; c++) {
+            PqColChunk *cc = &rg->cols[c];
+            if (!cc->has_meta) {
+                set_err("parquet: column chunk missing metadata");
+                return nullptr;
+            }
+            if (!pq_read_column(file, flen, cc, &meta.schema[c + 1], nullptr, &t->cols[c])) return nullptr;
+            tmp_reset();
+        }
+    }
+    int nrows = t->ncols > 0 ? t->cols[0].len : 0;
+    for (int c = 0; c < ncols; c++) {
+        if (t->cols[c].len != nrows) {
+            set_err("parquet: column '%s' has %d rows, expected %d", names[c], t->cols[c].len, nrows);
+            return nullptr;
+        }
+    }
+    t->nrows = nrows;
+    return t;
+}
+
+static Table *parquet_load_file(const char *path) {
+    int len = 0;
+    char *buf = cd_read_file(path, &len);
+    if (buf == nullptr) return nullptr;
+    return parquet_parse_buffer((const uint8_t *)buf, len);
+}
+
+#endif

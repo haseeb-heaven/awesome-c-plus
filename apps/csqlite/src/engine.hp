@@ -1,0 +1,4564 @@
+/* engine.hp — schema catalog, expression evaluator, query executor, DML/DDL
+ * and the public C API for csqlite. */
+#ifndef CSQLITE_ENGINE_HP
+#define CSQLITE_ENGINE_HP
+
+#include "sql.hp"
+#include "btree.hp"
+
+#define MAX_AGGS 64
+
+/* ------------------------------------------------------------------ */
+/* Schema                                                              */
+/* ------------------------------------------------------------------ */
+
+typedef struct ColumnDef {
+    char name[64];
+    char type[32];
+    int affinity;
+    int primary_key;
+    int not_null;
+    int unique;
+    int autoincrement;
+    int has_default;
+    Val defval; /* owned */
+} ColumnDef;
+
+typedef struct TableDef {
+    int used;
+    char name[64];
+    uint32_t root;
+    int ncols;
+    ColumnDef cols[CSQL_MAX_COLS];
+    int has_rowid_pk;
+    int rowid_pk_col;
+    int64_t next_rowid;
+    int64_t cat_rowid;
+} TableDef;
+
+typedef struct IndexDef {
+    int used;
+    char name[64];
+    char table[64];
+    int table_idx;
+    uint32_t root;
+    int unique;
+    int auto_index;
+    int ncols;
+    int cols[CSQL_MAX_COLS];
+    int64_t cat_rowid;
+} IndexDef;
+
+struct csqlite {
+    Pager pager;
+    TableDef tables[CSQL_MAX_TABLES];
+    int ntables;
+    IndexDef indexes[CSQL_MAX_INDEXES];
+    int nindexes;
+    char errmsg[512];
+    int errcode;
+    int in_explicit;
+    int64_t last_insert_rowid;
+    int changes;
+    int total_changes;
+    int schema_loaded;
+};
+
+struct csqlite_stmt {
+    csqlite *db;
+    AstArena arena;
+    Statement *ast;
+    char *sql;
+    int ncols;
+    char **col_names;
+    int nbinds;
+    Val *binds;
+    int executed;
+    int failed;
+    int errcode;
+    Val **rows;
+    int nrows;
+    int row_cap;
+    int cur_idx;
+    Val *cur_row;
+    int explain;
+    char textbuf[64];
+};
+
+static void db_set_err(csqlite *db, int code, const char *fmt, ...) {
+    db->errcode = code;
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(db->errmsg, sizeof(db->errmsg), fmt, ap);
+    va_end(ap);
+}
+
+static int type_affinity(const char *t) {
+    if (t == (const char *)0 || t[0] == 0) return AFF_NONE;
+    char up[32];
+    int n = (int)strlen(t);
+    if (n > 31) n = 31;
+    for (int i = 0; i < n; i++) up[i] = (char)toupper((unsigned char)t[i]);
+    up[n] = 0;
+    if (strstr(up, "INT") != (char *)0) return AFF_INT;
+    if (strstr(up, "CHAR") != (char *)0 || strstr(up, "CLOB") != (char *)0 || strstr(up, "TEXT") != (char *)0)
+        return AFF_TEXT;
+    if (strstr(up, "BLOB") != (char *)0) return AFF_NONE;
+    if (strstr(up, "REAL") != (char *)0 || strstr(up, "FLOA") != (char *)0 || strstr(up, "DOUB") != (char *)0)
+        return AFF_REAL;
+    return AFF_NUMERIC;
+}
+
+static void schema_clear(csqlite *db) {
+    for (int i = 0; i < db->ntables; i++) {
+        TableDef *t = &db->tables[i];
+        if (!t->used) continue;
+        for (int c = 0; c < t->ncols; c++) {
+            if (t->cols[c].has_default) val_free(&t->cols[c].defval);
+        }
+        t->used = 0;
+    }
+    for (int i = 0; i < db->nindexes; i++) db->indexes[i].used = 0;
+    db->ntables = 0;
+    db->nindexes = 0;
+}
+
+static TableDef *schema_find_table(csqlite *db, const char *name) {
+    for (int i = 0; i < db->ntables; i++) {
+        if (db->tables[i].used && str_ieq(db->tables[i].name, name)) return &db->tables[i];
+    }
+    return (TableDef *)0;
+}
+
+static IndexDef *schema_find_index(csqlite *db, const char *name) {
+    for (int i = 0; i < db->nindexes; i++) {
+        if (db->indexes[i].used && str_ieq(db->indexes[i].name, name)) return &db->indexes[i];
+    }
+    return (IndexDef *)0;
+}
+
+static int table_find_column(TableDef *t, const char *name) {
+    for (int i = 0; i < t->ncols; i++) {
+        if (str_ieq(t->cols[i].name, name)) return i;
+    }
+    return -1;
+}
+
+static BTree table_tree(csqlite *db, TableDef *t) {
+    BTree b;
+    b.p = &db->pager;
+    b.root = t->root;
+    b.is_index = 0;
+    b.ncols = 0;
+    return b;
+}
+
+static BTree index_tree(csqlite *db, IndexDef *ix) {
+    BTree b;
+    b.p = &db->pager;
+    b.root = ix->root;
+    b.is_index = 1;
+    b.ncols = ix->ncols;
+    return b;
+}
+
+/* Record encoding: [u8 header_len = ncols+1][type bytes][values]. */
+static void record_encode(Buf *b, const Val *vals, int ncols) {
+    b->reset();
+    char hdr[2];
+    hdr[0] = (char)(ncols + 1);
+    b->append_n(hdr, 1);
+    char types[CSQL_MAX_COLS];
+    for (int i = 0; i < ncols; i++) types[i] = (char)vals[i].type;
+    b->append_n(types, (size_t)ncols);
+    for (int i = 0; i < ncols; i++) {
+        const Val *v = &vals[i];
+        if (v->type == VT_INT) {
+            uint8_t t[8];
+            put_be64(t, (uint64_t)v->i);
+            b->append_n((const char *)t, 8u);
+        } else if (v->type == VT_REAL) {
+            uint64_t bits = 0;
+            memcpy(&bits, &v->r, 8);
+            uint8_t t[8];
+            put_be64(t, bits);
+            b->append_n((const char *)t, 8u);
+        } else if (v->type == VT_TEXT || v->type == VT_BLOB) {
+            uint8_t t[10];
+            int n = put_varint(t, (uint64_t)v->n);
+            b->append_n((const char *)t, (size_t)n);
+            if (v->n > 0) b->append_n(v->s, (size_t)v->n);
+        }
+    }
+}
+
+/* Decodes a record.  On success every slot is initialized and owned by the
+ * caller; on failure every slot is initialized to NULL and any partial data is
+ * released. */
+static int record_decode(const uint8_t *buf, int len, int ncols, Val *vals) {
+    if (len < 1 || buf[0] != ncols + 1 || len < buf[0]) {
+        for (int i = 0; i < ncols; i++) val_init(&vals[i]);
+        return -1;
+    }
+    int hdr_len = buf[0];
+    int pos = hdr_len;
+    int ok = 1;
+    int i = 0;
+    for (; i < ncols && ok; i++) {
+        val_init(&vals[i]);
+        uint8_t t = buf[1 + i];
+        if (t == VT_NULL) continue;
+        if (t == VT_INT) {
+            if (pos + 8 > len) {
+                ok = 0;
+            } else {
+                vals[i].type = VT_INT;
+                vals[i].i = (int64_t)get_be64(buf + pos);
+                pos += 8;
+            }
+        } else if (t == VT_REAL) {
+            if (pos + 8 > len) {
+                ok = 0;
+            } else {
+                uint64_t bits = get_be64(buf + pos);
+                double d = 0.0;
+                memcpy(&d, &bits, 8);
+                vals[i].type = VT_REAL;
+                vals[i].r = d;
+                pos += 8;
+            }
+        } else if (t == VT_TEXT || t == VT_BLOB) {
+            uint64_t ln = 0;
+            int c = get_varint(buf + pos, len - pos, &ln);
+            if (c < 0 || pos + c + (int)ln > len) {
+                ok = 0;
+            } else {
+                pos += c;
+                if (t == VT_TEXT) val_set_text_n(&vals[i], (const char *)(buf + pos), (int)ln);
+                else val_set_blob(&vals[i], (const void *)(buf + pos), (int)ln);
+                pos += (int)ln;
+            }
+        } else {
+            ok = 0;
+        }
+    }
+    if (!ok) {
+        for (int j = 0; j < i; j++) val_free(&vals[j]);
+        for (int j = i; j < ncols; j++) val_init(&vals[j]);
+        return -1;
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Catalog persistence                                                 */
+/* ------------------------------------------------------------------ */
+
+static BTree catalog_btree(csqlite *db) {
+    BTree b;
+    b.p = &db->pager;
+    b.root = db->pager.catalog_root;
+    b.is_index = 0;
+    b.ncols = 0;
+    return b;
+}
+
+static int catalog_store(csqlite *db, int64_t *rowid_io, const char *payload, int plen) {
+    BTree ct = catalog_btree(db);
+    if (*rowid_io > 0) {
+        uint8_t k[8];
+        put_be64(k, (uint64_t)*rowid_io);
+        int del = 0;
+        if (btree_delete(&db->pager, &ct, k, 8, &del) != 0) return -1;
+    } else {
+        int64_t mx = 0;
+        int has = btree_max_rowid(&db->pager, &ct, &mx);
+        if (has < 0) return -1;
+        *rowid_io = has ? mx + 1 : 1;
+    }
+    uint8_t k[8];
+    put_be64(k, (uint64_t)*rowid_io);
+    int rc = btree_insert(&db->pager, &ct, k, 8, (const uint8_t *)payload, plen);
+    if (rc != 0) {
+        if (rc == 1) db_set_err(db, CSQLITE_ERROR, "internal error: catalog key collision");
+        else db_set_err(db, CSQLITE_ERROR, "%s", db->pager.errmsg);
+        return -1;
+    }
+    pager_set_catalog_root(&db->pager, ct.root);
+    return 0;
+}
+
+static int catalog_delete_row(csqlite *db, int64_t rowid) {
+    if (rowid <= 0) return 0;
+    BTree ct = catalog_btree(db);
+    uint8_t k[8];
+    put_be64(k, (uint64_t)rowid);
+    int del = 0;
+    if (btree_delete(&db->pager, &ct, k, 8, &del) != 0) {
+        db_set_err(db, CSQLITE_ERROR, "%s", db->pager.errmsg);
+        return -1;
+    }
+    return 0;
+}
+
+static int schema_store_table(csqlite *db, TableDef *t) {
+    Buf b = Buf();
+    b.printf("T|%s|%u|%d|", t->name, t->root, t->ncols);
+    for (int i = 0; i < t->ncols; i++) {
+        ColumnDef *c = &t->cols[i];
+        int flags = (c->primary_key ? 1 : 0) | (c->not_null ? 2 : 0) | (c->unique ? 4 : 0) |
+                    (c->autoincrement ? 8 : 0);
+        if (i > 0) b.append_ch(';');
+        b.printf("%s,%s,%d,", c->name, c->type, flags);
+        if (!c->has_default) b.append("-");
+        else if (c->defval.type == VT_NULL) b.append("n");
+        else if (c->defval.type == VT_INT) b.printf("i:%lld", (long long)c->defval.i);
+        else if (c->defval.type == VT_REAL) b.printf("r:%.17g", c->defval.r);
+        else if (c->defval.type == VT_TEXT) {
+            b.append("s:");
+            for (int j = 0; j < c->defval.n; j++) b.printf("%02x", (unsigned char)c->defval.s[j]);
+        }
+    }
+    int rc = catalog_store(db, &t->cat_rowid, b.cstr(), (int)b.size());
+    b.drop();
+    return rc;
+}
+
+static int schema_store_index(csqlite *db, IndexDef *ix) {
+    Buf b = Buf();
+    b.printf("I|%s|%s|%u|%d|%d|%d|", ix->name, ix->table, ix->root, ix->unique, ix->auto_index, ix->ncols);
+    for (int i = 0; i < ix->ncols; i++) {
+        if (i > 0) b.append_ch(',');
+        b.printf("%d", ix->cols[i]);
+    }
+    int rc = catalog_store(db, &ix->cat_rowid, b.cstr(), (int)b.size());
+    b.drop();
+    return rc;
+}
+
+static char *field_next(char **pp, char sep) {
+    char *s = *pp;
+    if (s == (char *)0) return (char *)0;
+    char *e = strchr(s, sep);
+    if (e != (char *)0) {
+        *e = 0;
+        *pp = e + 1;
+    } else {
+        *pp = (char *)0;
+    }
+    return s;
+}
+
+static void hex_decode(const char *hex, Val *v) {
+    int hl = (int)strlen(hex);
+    int n = hl / 2;
+    Buf b = Buf();
+    for (int i = 0; i < n; i++) {
+        int hi = 0;
+        int lo = 0;
+        char a = hex[i * 2];
+        char c = hex[i * 2 + 1];
+        if (a >= '0' && a <= '9') hi = a - '0';
+        else if (a >= 'a' && a <= 'f') hi = a - 'a' + 10;
+        else hi = 0;
+        if (c >= '0' && c <= '9') lo = c - '0';
+        else if (c >= 'a' && c <= 'f') lo = c - 'a' + 10;
+        else lo = 0;
+        b.append_ch((char)((hi << 4) | lo));
+    }
+    val_set_text_n(v, b.cstr(), n);
+    b.drop();
+}
+
+static int schema_parse_table(csqlite *db, char *payload, int64_t cat_rowid) {
+    char *pp = payload;
+    char *kind = field_next(&pp, '|');
+    if (kind == (char *)0 || kind[0] != 'T') return -1;
+    if (db->ntables >= CSQL_MAX_TABLES) return -1;
+    TableDef *t = &db->tables[db->ntables];
+    memset(t, 0, sizeof(TableDef));
+    char *fname = field_next(&pp, '|');
+    char *froot = field_next(&pp, '|');
+    char *fncols = field_next(&pp, '|');
+    if (fname == (char *)0 || froot == (char *)0 || fncols == (char *)0) return -1;
+    snprintf(t->name, sizeof(t->name), "%s", fname);
+    t->root = (uint32_t)strtoul(froot, (char **)0, 10);
+    int ncols = atoi(fncols);
+    if (ncols < 0 || ncols > CSQL_MAX_COLS) return -1;
+    t->ncols = 0;
+    for (int i = 0; i < ncols; i++) {
+        char *cdef = field_next(&pp, ';');
+        if (cdef == (char *)0) return -1;
+        char *cp = cdef;
+        char *cname = field_next(&cp, ',');
+        char *ctype = field_next(&cp, ',');
+        char *cflags = field_next(&cp, ',');
+        char *cdefv = field_next(&cp, ',');
+        if (cname == (char *)0 || ctype == (char *)0 || cflags == (char *)0 || cdefv == (char *)0) return -1;
+        ColumnDef *c = &t->cols[t->ncols];
+        memset(c, 0, sizeof(ColumnDef));
+        snprintf(c->name, sizeof(c->name), "%s", cname);
+        snprintf(c->type, sizeof(c->type), "%s", ctype);
+        c->affinity = type_affinity(c->type);
+        int flags = atoi(cflags);
+        c->primary_key = (flags & 1) ? 1 : 0;
+        c->not_null = (flags & 2) ? 1 : 0;
+        c->unique = (flags & 4) ? 1 : 0;
+        c->autoincrement = (flags & 8) ? 1 : 0;
+        val_init(&c->defval);
+        if (cdefv[0] == '-') {
+            c->has_default = 0;
+        } else if (cdefv[0] == 'n') {
+            c->has_default = 1;
+            c->defval.type = VT_NULL;
+        } else if (cdefv[0] == 'i' && cdefv[1] == ':') {
+            c->has_default = 1;
+            c->defval.type = VT_INT;
+            c->defval.i = (int64_t)strtoll(cdefv + 2, (char **)0, 10);
+        } else if (cdefv[0] == 'r' && cdefv[1] == ':') {
+            c->has_default = 1;
+            c->defval.type = VT_REAL;
+            c->defval.r = strtod(cdefv + 2, (char **)0);
+        } else if (cdefv[0] == 's' && cdefv[1] == ':') {
+            c->has_default = 1;
+            hex_decode(cdefv + 2, &c->defval);
+        } else {
+            c->has_default = 0;
+        }
+        t->ncols++;
+    }
+    t->cat_rowid = cat_rowid;
+    t->next_rowid = 1;
+    t->used = 1;
+    int npk = 0;
+    int pkcol = -1;
+    for (int i = 0; i < t->ncols; i++) {
+        if (t->cols[i].primary_key) {
+            npk++;
+            pkcol = i;
+        }
+    }
+    if (npk == 1 && pkcol >= 0 && t->cols[pkcol].affinity == AFF_INT) {
+        t->has_rowid_pk = 1;
+        t->rowid_pk_col = pkcol;
+    }
+    db->ntables++;
+    return 0;
+}
+
+static int schema_parse_index(csqlite *db, char *payload, int64_t cat_rowid) {
+    char *pp = payload;
+    char *kind = field_next(&pp, '|');
+    if (kind == (char *)0 || kind[0] != 'I') return -1;
+    if (db->nindexes >= CSQL_MAX_INDEXES) return -1;
+    IndexDef *ix = &db->indexes[db->nindexes];
+    memset(ix, 0, sizeof(IndexDef));
+    char *fname = field_next(&pp, '|');
+    char *ftab = field_next(&pp, '|');
+    char *froot = field_next(&pp, '|');
+    char *funiq = field_next(&pp, '|');
+    char *fauto = field_next(&pp, '|');
+    char *fncols = field_next(&pp, '|');
+    if (fname == (char *)0 || ftab == (char *)0 || froot == (char *)0 || funiq == (char *)0 ||
+        fauto == (char *)0 || fncols == (char *)0)
+        return -1;
+    snprintf(ix->name, sizeof(ix->name), "%s", fname);
+    snprintf(ix->table, sizeof(ix->table), "%s", ftab);
+    ix->root = (uint32_t)strtoul(froot, (char **)0, 10);
+    ix->unique = atoi(funiq);
+    ix->auto_index = atoi(fauto);
+    int ncols = atoi(fncols);
+    if (ncols <= 0 || ncols > CSQL_MAX_COLS) return -1;
+    ix->ncols = ncols;
+    for (int i = 0; i < ncols; i++) {
+        char *f = field_next(&pp, ',');
+        if (f == (char *)0) return -1;
+        ix->cols[i] = atoi(f);
+    }
+    ix->cat_rowid = cat_rowid;
+    ix->used = 1;
+    ix->table_idx = -1;
+    db->nindexes++;
+    return 0;
+}
+
+static int db_load_schema(csqlite *db) {
+    schema_clear(db);
+    BTree ct = catalog_btree(db);
+    BCursor c;
+    c.t = &ct;
+    if (bc_first(&c) != 0) {
+        db_set_err(db, CSQLITE_ERROR, "catalog read failed: %s", db->pager.errmsg);
+        return -1;
+    }
+    while (c.valid) {
+        int vlen = 0;
+        const uint8_t *val = bc_val(&c, &vlen);
+        int klen = 0;
+        const uint8_t *k = bc_key(&c, &klen);
+        int64_t cat_rowid = (int64_t)get_be64(k);
+        char *copy = (char *)malloc((size_t)vlen + 1u);
+        if (copy == (char *)0) abort();
+        memcpy(copy, val, (size_t)vlen);
+        copy[vlen] = 0;
+        int rc = 0;
+        if (copy[0] == 'T') rc = schema_parse_table(db, copy, cat_rowid);
+        else if (copy[0] == 'I') rc = schema_parse_index(db, copy, cat_rowid);
+        free(copy);
+        if (rc != 0) {
+            db_set_err(db, CSQLITE_ERROR, "corrupt catalog entry");
+            return -1;
+        }
+        bc_next(&c);
+    }
+    for (int i = 0; i < db->nindexes; i++) {
+        TableDef *t = schema_find_table(db, db->indexes[i].table);
+        if (t == (TableDef *)0) {
+            db->indexes[i].table_idx = -1;
+            continue;
+        }
+        db->indexes[i].table_idx = (int)(t - db->tables);
+    }
+    for (int i = 0; i < db->ntables; i++) {
+        TableDef *t = &db->tables[i];
+        if (!t->used) continue;
+        BTree tb = table_tree(db, t);
+        int64_t mx = 0;
+        int has = btree_max_rowid(&db->pager, &tb, &mx);
+        if (has < 0) {
+            db_set_err(db, CSQLITE_ERROR, "%s", db->pager.errmsg);
+            return -1;
+        }
+        t->next_rowid = has ? mx + 1 : 1;
+    }
+    db->schema_loaded = 1;
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Expression evaluation                                               */
+/* ------------------------------------------------------------------ */
+
+typedef struct Scope {
+    csqlite *db;
+    int ntables;
+    TableDef *tables[CSQL_MAX_JOIN];
+    const char *aliases[CSQL_MAX_JOIN];
+    int offsets[CSQL_MAX_JOIN];
+    int total_cols;
+} Scope;
+
+typedef struct EvalCtx {
+    csqlite *db;
+    Scope *scope;
+    Val *vals;
+    int64_t rowids[CSQL_MAX_JOIN];
+    Val *binds;
+    int nbinds;
+    Val *agg_vals;
+    int failed;
+    int errcode;
+    char errmsg[256];
+} EvalCtx;
+
+static int eval_fail(EvalCtx *ctx, int code, const char *fmt, ...) {
+    if (ctx->failed) return -1;
+    ctx->failed = 1;
+    ctx->errcode = code;
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(ctx->errmsg, sizeof(ctx->errmsg), fmt, ap);
+    va_end(ap);
+    return -1;
+}
+
+static void scope_add(Scope *sc, TableDef *t, const char *alias) {
+    int i = sc->ntables;
+    sc->tables[i] = t;
+    sc->aliases[i] = alias;
+    sc->offsets[i] = sc->total_cols;
+    sc->total_cols += t->ncols;
+    sc->ntables++;
+}
+
+static int expr_eval(Expr *e, EvalCtx *ctx, Val *out);
+
+static int resolve_column(Scope *sc, Expr *e, EvalCtx *ctx) {
+    if (e->resolved) return 0;
+    if (sc == (Scope *)0) {
+        return eval_fail(ctx, CSQLITE_ERROR, "no such column: %s", e->name);
+    }
+    if (e->table != (char *)0) {
+        int found = -1;
+        for (int i = 0; i < sc->ntables; i++) {
+            if (str_ieq(sc->aliases[i], e->table) || str_ieq(sc->tables[i]->name, e->table)) {
+                found = i;
+                break;
+            }
+        }
+        if (found < 0) return eval_fail(ctx, CSQLITE_ERROR, "no such table: %s", e->table);
+        int ci = table_find_column(sc->tables[found], e->name);
+        if (ci < 0) {
+            if (str_ieq(e->name, "rowid")) {
+                e->tbl_idx = found;
+                e->col_idx = -1;
+                e->is_rowid = 1;
+                e->resolved = 1;
+                return 0;
+            }
+            return eval_fail(ctx, CSQLITE_ERROR, "no such column: %s.%s", e->table, e->name);
+        }
+        e->tbl_idx = found;
+        e->col_idx = ci;
+        e->resolved = 1;
+        return 0;
+    }
+    int found = -1;
+    int ci_found = -1;
+    for (int i = 0; i < sc->ntables; i++) {
+        int ci = table_find_column(sc->tables[i], e->name);
+        if (ci >= 0) {
+            if (found >= 0) return eval_fail(ctx, CSQLITE_ERROR, "ambiguous column name: %s", e->name);
+            found = i;
+            ci_found = ci;
+        }
+    }
+    if (found < 0) {
+        if (str_ieq(e->name, "rowid") && sc->ntables == 1) {
+            e->tbl_idx = 0;
+            e->col_idx = -1;
+            e->is_rowid = 1;
+            e->resolved = 1;
+            return 0;
+        }
+        return eval_fail(ctx, CSQLITE_ERROR, "no such column: %s", e->name);
+    }
+    e->tbl_idx = found;
+    e->col_idx = ci_found;
+    e->resolved = 1;
+    return 0;
+}
+
+static int expr_affinity_of(Scope *sc, Expr *e) {
+    if (sc == (Scope *)0) return AFF_NONE;
+    if (e->kind != EX_COL || !e->resolved || e->tbl_idx < 0 || e->col_idx < 0) return AFF_NONE;
+    return sc->tables[e->tbl_idx]->cols[e->col_idx].affinity;
+}
+
+static int fn_is_aggregate(const char *name) {
+    return str_ieq(name, "count") || str_ieq(name, "sum") || str_ieq(name, "avg") || str_ieq(name, "min") ||
+           str_ieq(name, "max");
+}
+
+static int fn_is_scalar(const char *name) {
+    return str_ieq(name, "upper") || str_ieq(name, "lower") || str_ieq(name, "length") || str_ieq(name, "abs") ||
+           str_ieq(name, "coalesce") || str_ieq(name, "ifnull") || str_ieq(name, "typeof") ||
+           str_ieq(name, "round") || str_ieq(name, "substr") || str_ieq(name, "substring") ||
+           str_ieq(name, "trim") || str_ieq(name, "ltrim") || str_ieq(name, "rtrim") || str_ieq(name, "cast");
+}
+
+static int like_match(const char *p, int pn, const char *s, int sn, int esc) {
+    int pi = 0;
+    int si = 0;
+    while (pi < pn) {
+        char pc = p[pi];
+        if (esc >= 0 && (unsigned char)pc == (unsigned char)esc && pi + 1 < pn) {
+            pc = p[pi + 1];
+            pi += 2;
+            if (si >= sn) return 0;
+            if (tolower((unsigned char)s[si]) != tolower((unsigned char)pc)) return 0;
+            si++;
+            continue;
+        }
+        if (pc == '%') {
+            while (pi < pn && p[pi] == '%') pi++;
+            if (pi >= pn) return 1;
+            while (si <= sn) {
+                if (like_match(p + pi, pn - pi, s + si, sn - si, esc)) return 1;
+                si++;
+            }
+            return 0;
+        }
+        if (pc == '_') {
+            if (si >= sn) return 0;
+            si++;
+            pi++;
+            continue;
+        }
+        if (si >= sn) return 0;
+        if (tolower((unsigned char)s[si]) != tolower((unsigned char)pc)) return 0;
+        si++;
+        pi++;
+    }
+    return si == sn;
+}
+
+/* Convert any value to text in a malloc'd buffer (caller frees). */
+static char *val_to_text_alloc(const Val *v, int *out_len) {
+    if (v->type == VT_TEXT) {
+        char *p = (char *)malloc((size_t)v->n + 1u);
+        if (p == (char *)0) abort();
+        if (v->n > 0) memcpy(p, v->s, (size_t)v->n);
+        p[v->n] = 0;
+        if (out_len != (int *)0) *out_len = v->n;
+        return p;
+    }
+    if (v->type == VT_INT) {
+        char tmp[32];
+        int n = snprintf(tmp, sizeof(tmp), "%lld", (long long)v->i);
+        char *p = (char *)malloc((size_t)n + 1u);
+        if (p == (char *)0) abort();
+        memcpy(p, tmp, (size_t)n + 1u);
+        if (out_len != (int *)0) *out_len = n;
+        return p;
+    }
+    if (v->type == VT_REAL) {
+        char tmp[64];
+        int n = snprintf(tmp, sizeof(tmp), "%.15g", v->r);
+        char *p = (char *)malloc((size_t)n + 1u);
+        if (p == (char *)0) abort();
+        memcpy(p, tmp, (size_t)n + 1u);
+        if (out_len != (int *)0) *out_len = n;
+        return p;
+    }
+    if (v->type == VT_BLOB) {
+        char *p = (char *)malloc((size_t)v->n + 1u);
+        if (p == (char *)0) abort();
+        if (v->n > 0) memcpy(p, v->s, (size_t)v->n);
+        p[v->n] = 0;
+        if (out_len != (int *)0) *out_len = v->n;
+        return p;
+    }
+    char *p = (char *)malloc(1u);
+    if (p == (char *)0) abort();
+    p[0] = 0;
+    if (out_len != (int *)0) *out_len = 0;
+    return p;
+}
+
+static void eval_compare_pair(Expr *l, Expr *r, Val *lv, Val *rv, Scope *sc) {
+    int al = expr_affinity_of(sc, l);
+    int ar = expr_affinity_of(sc, r);
+    if (al != AFF_NONE) val_apply_affinity(rv, al);
+    if (ar != AFF_NONE) val_apply_affinity(lv, ar);
+}
+
+static int expr_has_columns(Expr *e) {
+    if (e == (Expr *)0) return 0;
+    if (e->kind == EX_COL) return 1;
+    if (expr_has_columns(e->a)) return 1;
+    if (expr_has_columns(e->b)) return 1;
+    if (expr_has_columns(e->c)) return 1;
+    for (int i = 0; i < e->nargs; i++) {
+        if (expr_has_columns(e->args[i])) return 1;
+    }
+    return 0;
+}
+
+/* Maximum (tbl_idx + 1) referenced by the expression, 0 when none. */
+static int expr_max_table(Expr *e) {
+    if (e == (Expr *)0) return 0;
+    int m = 0;
+    if (e->kind == EX_COL && e->resolved) m = e->tbl_idx + 1;
+    int t = expr_max_table(e->a);
+    if (t > m) m = t;
+    t = expr_max_table(e->b);
+    if (t > m) m = t;
+    t = expr_max_table(e->c);
+    if (t > m) m = t;
+    for (int i = 0; i < e->nargs; i++) {
+        t = expr_max_table(e->args[i]);
+        if (t > m) m = t;
+    }
+    return m;
+}
+
+static int expr_has_agg(Expr *e) {
+    if (e == (Expr *)0) return 0;
+    if (e->kind == EX_FUNC && fn_is_aggregate(e->name)) return 1;
+    if (expr_has_agg(e->a)) return 1;
+    if (expr_has_agg(e->b)) return 1;
+    if (expr_has_agg(e->c)) return 1;
+    for (int i = 0; i < e->nargs; i++) {
+        if (expr_has_agg(e->args[i])) return 1;
+    }
+    return 0;
+}
+
+static int expr_prepare(Expr *e, Scope *sc, EvalCtx *ctx, int allow_agg, int *has_agg) {
+    if (e == (Expr *)0) return 0;
+    if (e->kind == EX_COL) {
+        if (sc == (Scope *)0) return eval_fail(ctx, CSQLITE_ERROR, "no such column: %s", e->name);
+        return resolve_column(sc, e, ctx);
+    }
+    if (e->kind == EX_FUNC) {
+        if (fn_is_aggregate(e->name)) {
+            if (!allow_agg) return eval_fail(ctx, CSQLITE_ERROR, "misuse of aggregate function: %s()", e->name);
+            if (e->star_arg) {
+                if (!str_ieq(e->name, "count"))
+                    return eval_fail(ctx, CSQLITE_ERROR, "wrong number of arguments to function %s()", e->name);
+            } else {
+                if (e->nargs != 1) {
+                    if (!(str_ieq(e->name, "count") && e->nargs == 0))
+                        return eval_fail(ctx, CSQLITE_ERROR, "wrong number of arguments to function %s()", e->name);
+                }
+            }
+            if (has_agg != (int *)0) *has_agg = 1;
+            for (int i = 0; i < e->nargs; i++) {
+                int sub = 0;
+                if (expr_prepare(e->args[i], sc, ctx, 0, &sub) != 0) return -1;
+                if (sub) return eval_fail(ctx, CSQLITE_ERROR, "misuse of aggregate function: %s()", e->name);
+            }
+            return 0;
+        }
+        if (!fn_is_scalar(e->name))
+            return eval_fail(ctx, CSQLITE_ERROR, "no such function: %s", e->name);
+        int need = -1;
+        int lo = 0;
+        int hi = 0;
+        if (str_ieq(e->name, "upper") || str_ieq(e->name, "lower") || str_ieq(e->name, "length") ||
+            str_ieq(e->name, "abs") || str_ieq(e->name, "typeof")) {
+            lo = 1; hi = 1;
+        } else if (str_ieq(e->name, "coalesce") || str_ieq(e->name, "ifnull")) {
+            lo = 1; hi = 99;
+        } else if (str_ieq(e->name, "round")) {
+            lo = 1; hi = 2;
+        } else if (str_ieq(e->name, "substr") || str_ieq(e->name, "substring")) {
+            lo = 2; hi = 3;
+        } else if (str_ieq(e->name, "trim") || str_ieq(e->name, "ltrim") || str_ieq(e->name, "rtrim")) {
+            lo = 1; hi = 2;
+        } else if (str_ieq(e->name, "cast")) {
+            lo = 2; hi = 2;
+        }
+        (void)need;
+        if (e->star_arg || e->nargs < lo || e->nargs > hi) {
+            return eval_fail(ctx, CSQLITE_ERROR, "wrong number of arguments to function %s()", e->name);
+        }
+        for (int i = 0; i < e->nargs; i++) {
+            if (expr_prepare(e->args[i], sc, ctx, allow_agg, has_agg) != 0) return -1;
+        }
+        return 0;
+    }
+    if (expr_prepare(e->a, sc, ctx, allow_agg, has_agg) != 0) return -1;
+    if (expr_prepare(e->b, sc, ctx, allow_agg, has_agg) != 0) return -1;
+    if (expr_prepare(e->c, sc, ctx, allow_agg, has_agg) != 0) return -1;
+    for (int i = 0; i < e->nargs; i++) {
+        if (expr_prepare(e->args[i], sc, ctx, allow_agg, has_agg) != 0) return -1;
+    }
+    return 0;
+}
+
+static void eval_string_fn(Expr *e, Expr *arg, EvalCtx *ctx, Val *out, int mode) {
+    /* mode 0 = upper, 1 = lower, 2 = length, 3 = trim, 4 = ltrim, 5 = rtrim */
+    Val v;
+    val_init(&v);
+    if (expr_eval(arg, ctx, &v) != 0) {
+        val_free(&v);
+        return;
+    }
+    if (v.type == VT_NULL) {
+        val_free(&v);
+        val_set_null(out);
+        return;
+    }
+    int n = 0;
+    char *s = val_to_text_alloc(&v, &n);
+    val_free(&v);
+    if (mode == 0 || mode == 1) {
+        for (int i = 0; i < n; i++) {
+            unsigned char c = (unsigned char)s[i];
+            if (mode == 0 && c >= 'a' && c <= 'z') s[i] = (char)(c - 32);
+            if (mode == 1 && c >= 'A' && c <= 'Z') s[i] = (char)(c + 32);
+        }
+        val_take_text(out, s, n);
+        return;
+    }
+    if (mode == 2) {
+        free(s);
+        val_set_int(out, (int64_t)n);
+        return;
+    }
+    /* trim family: optional char set */
+    char *chars = (char *)0;
+    int cn = 0;
+    if (e->nargs == 2) {
+        Val cv;
+        val_init(&cv);
+        if (expr_eval(e->args[1], ctx, &cv) != 0) {
+            free(s);
+            val_free(&cv);
+            return;
+        }
+        if (cv.type == VT_NULL) {
+            free(s);
+            val_free(&cv);
+            val_set_null(out);
+            return;
+        }
+        chars = val_to_text_alloc(&cv, &cn);
+        val_free(&cv);
+    } else {
+        chars = xstrdup(" ");
+        cn = 1;
+    }
+    int a = 0;
+    int b = n;
+    if (mode == 3 || mode == 4) {
+        while (a < b) {
+            int hit = 0;
+            for (int j = 0; j < cn; j++) {
+                if (s[a] == chars[j]) {
+                    hit = 1;
+                    break;
+                }
+            }
+            if (!hit) break;
+            a++;
+        }
+    }
+    if (mode == 3 || mode == 5) {
+        while (b > a) {
+            int hit = 0;
+            for (int j = 0; j < cn; j++) {
+                if (s[b - 1] == chars[j]) {
+                    hit = 1;
+                    break;
+                }
+            }
+            if (!hit) break;
+            b--;
+        }
+    }
+    free(chars);
+    char *r = (char *)malloc((size_t)(b - a) + 1u);
+    if (r == (char *)0) abort();
+    if (b > a) memcpy(r, s + a, (size_t)(b - a));
+    r[b - a] = 0;
+    free(s);
+    val_take_text(out, r, b - a);
+}
+
+static int expr_eval(Expr *e, EvalCtx *ctx, Val *out) {
+    if (e == (Expr *)0) {
+        val_set_null(out);
+        return 0;
+    }
+    switch (e->kind) {
+    case EX_LIT:
+        if (e->lit.type == VT_NULL) val_set_null(out);
+        else if (e->lit.type == VT_INT) val_set_int(out, e->lit.i);
+        else if (e->lit.type == VT_REAL) val_set_real(out, e->lit.r);
+        else if (e->lit.type == VT_TEXT) val_set_text_n(out, e->lit.s, e->lit.n);
+        else if (e->lit.type == VT_BLOB) val_set_blob(out, e->lit.s, e->lit.n);
+        else val_set_null(out);
+        return 0;
+    case EX_PARAM:
+        if (ctx->binds != (Val *)0 && e->param_idx >= 0 && e->param_idx < ctx->nbinds)
+            val_copy(out, &ctx->binds[e->param_idx]);
+        else
+            val_set_null(out);
+        return 0;
+    case EX_COL:
+        if (!e->resolved && resolve_column(ctx->scope, e, ctx) != 0) return -1;
+        if (e->is_rowid) {
+            val_set_int(out, ctx->rowids[e->tbl_idx]);
+            return 0;
+        }
+        val_copy(out, &ctx->vals[ctx->scope->offsets[e->tbl_idx] + e->col_idx]);
+        return 0;
+    case EX_UNARY: {
+        Val v;
+        val_init(&v);
+        if (e->op == OP_ISNULL || e->op == OP_NOTNULL) {
+            if (expr_eval(e->a, ctx, &v) != 0) {
+                val_free(&v);
+                return -1;
+            }
+            int isnull = v.type == VT_NULL;
+            val_free(&v);
+            val_set_int(out, e->op == OP_ISNULL ? isnull : !isnull);
+            return 0;
+        }
+        if (expr_eval(e->a, ctx, &v) != 0) {
+            val_free(&v);
+            return -1;
+        }
+        if (e->op == OP_NOT) {
+            if (v.type == VT_NULL) val_set_null(out);
+            else val_set_int(out, val_truthy(&v) ? 0 : 1);
+            val_free(&v);
+            return 0;
+        }
+        if (v.type == VT_NULL) {
+            val_set_null(out);
+            val_free(&v);
+            return 0;
+        }
+        if (e->op == OP_NEG) {
+            if (v.type == VT_INT) val_set_int(out, -v.i);
+            else if (v.type == VT_REAL) val_set_real(out, -v.r);
+            else if (v.type == VT_TEXT) {
+                int64_t iv = 0;
+                double rv = 0.0;
+                int isi = 0;
+                if (text_to_number(v.s, v.n, &iv, &rv, &isi)) {
+                    if (isi) val_set_int(out, -iv);
+                    else val_set_real(out, -rv);
+                } else {
+                    val_set_real(out, -val_to_double(&v));
+                }
+            } else val_set_null(out);
+        } else {
+            if (v.type == VT_INT) val_set_int(out, v.i);
+            else if (v.type == VT_REAL) val_set_real(out, v.r);
+            else val_set_real(out, val_to_double(&v));
+        }
+        val_free(&v);
+        return 0;
+    }
+    case EX_BINARY: {
+        if (e->op == OP_AND) {
+            Val lv;
+            val_init(&lv);
+            if (expr_eval(e->a, ctx, &lv) != 0) {
+                val_free(&lv);
+                return -1;
+            }
+            if (lv.type != VT_NULL && !val_truthy(&lv)) {
+                val_free(&lv);
+                val_set_int(out, 0);
+                return 0;
+            }
+            Val rv;
+            val_init(&rv);
+            if (expr_eval(e->b, ctx, &rv) != 0) {
+                val_free(&lv);
+                val_free(&rv);
+                return -1;
+            }
+            if (rv.type != VT_NULL && !val_truthy(&rv)) val_set_int(out, 0);
+            else if (lv.type == VT_NULL || rv.type == VT_NULL) val_set_null(out);
+            else val_set_int(out, 1);
+            val_free(&lv);
+            val_free(&rv);
+            return 0;
+        }
+        if (e->op == OP_OR) {
+            Val lv;
+            val_init(&lv);
+            if (expr_eval(e->a, ctx, &lv) != 0) {
+                val_free(&lv);
+                return -1;
+            }
+            if (lv.type != VT_NULL && val_truthy(&lv)) {
+                val_free(&lv);
+                val_set_int(out, 1);
+                return 0;
+            }
+            Val rv;
+            val_init(&rv);
+            if (expr_eval(e->b, ctx, &rv) != 0) {
+                val_free(&lv);
+                val_free(&rv);
+                return -1;
+            }
+            if (rv.type != VT_NULL && val_truthy(&rv)) val_set_int(out, 1);
+            else if (lv.type == VT_NULL || rv.type == VT_NULL) val_set_null(out);
+            else val_set_int(out, 0);
+            val_free(&lv);
+            val_free(&rv);
+            return 0;
+        }
+        if (e->op == OP_IN || e->op == OP_NOTIN) {
+            Val lv;
+            val_init(&lv);
+            if (expr_eval(e->a, ctx, &lv) != 0) {
+                val_free(&lv);
+                return -1;
+            }
+            if (lv.type == VT_NULL) {
+                val_free(&lv);
+                val_set_null(out);
+                return 0;
+            }
+            int aff = expr_affinity_of(ctx->scope, e->a);
+            int found = 0;
+            int has_null = 0;
+            for (int i = 0; i < e->nargs && !found; i++) {
+                Val av;
+                val_init(&av);
+                if (expr_eval(e->args[i], ctx, &av) != 0) {
+                    val_free(&lv);
+                    val_free(&av);
+                    return -1;
+                }
+                if (av.type == VT_NULL) {
+                    has_null = 1;
+                } else {
+                    if (aff != AFF_NONE) val_apply_affinity(&av, aff);
+                    if (val_compare(&lv, &av) == 0) found = 1;
+                }
+                val_free(&av);
+            }
+            val_free(&lv);
+            if (found) val_set_int(out, e->op == OP_IN ? 1 : 0);
+            else if (has_null) val_set_null(out);
+            else val_set_int(out, e->op == OP_IN ? 0 : 1);
+            return 0;
+        }
+        Val lv;
+        Val rv;
+        val_init(&lv);
+        val_init(&rv);
+        if (expr_eval(e->a, ctx, &lv) != 0) {
+            val_free(&lv);
+            val_free(&rv);
+            return -1;
+        }
+        if (expr_eval(e->b, ctx, &rv) != 0) {
+            val_free(&lv);
+            val_free(&rv);
+            return -1;
+        }
+        int op = e->op;
+        if (op == OP_ADD || op == OP_SUB || op == OP_MUL || op == OP_DIV || op == OP_MOD) {
+            if (lv.type == VT_NULL || rv.type == VT_NULL) {
+                val_set_null(out);
+            } else if (lv.type == VT_INT && rv.type == VT_INT) {
+                if (op == OP_ADD) val_set_int(out, lv.i + rv.i);
+                else if (op == OP_SUB) val_set_int(out, lv.i - rv.i);
+                else if (op == OP_MUL) val_set_int(out, lv.i * rv.i);
+                else if (op == OP_DIV) {
+                    if (rv.i == 0) val_set_null(out);
+                    else val_set_int(out, lv.i / rv.i);
+                } else {
+                    if (rv.i == 0) val_set_null(out);
+                    else val_set_int(out, lv.i % rv.i);
+                }
+            } else {
+                double a = val_to_double(&lv);
+                double b = val_to_double(&rv);
+                if (op == OP_ADD) val_set_real(out, a + b);
+                else if (op == OP_SUB) val_set_real(out, a - b);
+                else if (op == OP_MUL) val_set_real(out, a * b);
+                else if (op == OP_DIV) {
+                    if (b == 0.0) val_set_null(out);
+                    else val_set_real(out, a / b);
+                } else {
+                    int64_t ia = (int64_t)a;
+                    int64_t ib = (int64_t)b;
+                    if (ib == 0) val_set_null(out);
+                    else val_set_int(out, ia % ib);
+                }
+            }
+        } else if (op == OP_CONCAT) {
+            if (lv.type == VT_NULL || rv.type == VT_NULL) {
+                val_set_null(out);
+            } else {
+                int la = 0;
+                int lb = 0;
+                char *sa = val_to_text_alloc(&lv, &la);
+                char *sb = val_to_text_alloc(&rv, &lb);
+                char *r = (char *)malloc((size_t)la + (size_t)lb + 1u);
+                if (r == (char *)0) abort();
+                if (la > 0) memcpy(r, sa, (size_t)la);
+                if (lb > 0) memcpy(r + la, sb, (size_t)lb);
+                r[la + lb] = 0;
+                free(sa);
+                free(sb);
+                val_take_text(out, r, la + lb);
+            }
+        } else if (op == OP_EQ || op == OP_NE || op == OP_LT || op == OP_LE || op == OP_GT || op == OP_GE ||
+                   op == OP_IS || op == OP_ISNOT) {
+            int negate = op == OP_NE || op == OP_ISNOT;
+            if (op == OP_IS || op == OP_ISNOT) {
+                int eqres = 0;
+                if (lv.type == VT_NULL && rv.type == VT_NULL) eqres = 1;
+                else if (lv.type == VT_NULL || rv.type == VT_NULL) eqres = 0;
+                else eqres = val_compare(&lv, &rv) == 0;
+                val_set_int(out, negate ? !eqres : eqres);
+            } else {
+                if (lv.type == VT_NULL || rv.type == VT_NULL) {
+                    val_set_null(out);
+                } else {
+                    eval_compare_pair(e->a, e->b, &lv, &rv, ctx->scope);
+                    int c = val_compare(&lv, &rv);
+                    int res = 0;
+                    if (op == OP_EQ) res = c == 0;
+                    else if (op == OP_NE) res = c != 0;
+                    else if (op == OP_LT) res = c < 0;
+                    else if (op == OP_LE) res = c <= 0;
+                    else if (op == OP_GT) res = c > 0;
+                    else res = c >= 0;
+                    val_set_int(out, res);
+                }
+            }
+        } else if (op == OP_LIKE || op == OP_NOTLIKE) {
+            if (lv.type == VT_NULL || rv.type == VT_NULL) {
+                val_set_null(out);
+            } else {
+                int la = 0;
+                int lb = 0;
+                char *sa = val_to_text_alloc(&lv, &la);
+                char *sb = val_to_text_alloc(&rv, &lb);
+                int esc = -1;
+                if (e->c != (Expr *)0) {
+                    Val ev;
+                    val_init(&ev);
+                    if (expr_eval(e->c, ctx, &ev) == 0) {
+                        int le = 0;
+                        char *se = val_to_text_alloc(&ev, &le);
+                        if (le > 0) esc = (unsigned char)se[0];
+                        free(se);
+                    }
+                    val_free(&ev);
+                }
+                int m = like_match(sb, lb, sa, la, esc);
+                free(sa);
+                free(sb);
+                val_set_int(out, op == OP_LIKE ? m : !m);
+            }
+        } else if (op == OP_BETWEEN || op == OP_NOTBETWEEN) {
+            Val hv;
+            val_init(&hv);
+            if (expr_eval(e->c, ctx, &hv) != 0) {
+                val_free(&lv);
+                val_free(&rv);
+                val_free(&hv);
+                return -1;
+            }
+            int between = 0;
+            if (lv.type == VT_NULL || rv.type == VT_NULL || hv.type == VT_NULL) {
+                val_set_null(out);
+            } else {
+                eval_compare_pair(e->a, e->b, &lv, &rv, ctx->scope);
+                int c1 = val_compare(&lv, &rv) >= 0;
+                int c2 = val_compare(&lv, &hv) <= 0;
+                between = c1 && c2;
+                val_set_int(out, op == OP_BETWEEN ? between : !between);
+            }
+            val_free(&hv);
+        } else {
+            val_set_null(out);
+        }
+        val_free(&lv);
+        val_free(&rv);
+        return 0;
+    }
+    case EX_FUNC: {
+        if (fn_is_aggregate(e->name)) {
+            if (ctx->agg_vals != (Val *)0 && e->agg_slot >= 0) {
+                val_copy(out, &ctx->agg_vals[e->agg_slot]);
+                return 0;
+            }
+            return eval_fail(ctx, CSQLITE_ERROR, "misuse of aggregate function: %s()", e->name);
+        }
+        if (str_ieq(e->name, "upper")) {
+            eval_string_fn(e, e->args[0], ctx, out, 0);
+            return ctx->failed ? -1 : 0;
+        }
+        if (str_ieq(e->name, "lower")) {
+            eval_string_fn(e, e->args[0], ctx, out, 1);
+            return ctx->failed ? -1 : 0;
+        }
+        if (str_ieq(e->name, "length")) {
+            eval_string_fn(e, e->args[0], ctx, out, 2);
+            return ctx->failed ? -1 : 0;
+        }
+        if (str_ieq(e->name, "trim")) {
+            eval_string_fn(e, e->args[0], ctx, out, 3);
+            return ctx->failed ? -1 : 0;
+        }
+        if (str_ieq(e->name, "ltrim")) {
+            eval_string_fn(e, e->args[0], ctx, out, 4);
+            return ctx->failed ? -1 : 0;
+        }
+        if (str_ieq(e->name, "rtrim")) {
+            eval_string_fn(e, e->args[0], ctx, out, 5);
+            return ctx->failed ? -1 : 0;
+        }
+        if (str_ieq(e->name, "coalesce") || str_ieq(e->name, "ifnull")) {
+            for (int i = 0; i < e->nargs; i++) {
+                Val v;
+                val_init(&v);
+                if (expr_eval(e->args[i], ctx, &v) != 0) {
+                    val_free(&v);
+                    return -1;
+                }
+                if (v.type != VT_NULL) {
+                    val_take_text(out, v.s, v.n);
+                    out->type = v.type;
+                    out->i = v.i;
+                    out->r = v.r;
+                    v.s = (char *)0;
+                    val_free(&v);
+                    return 0;
+                }
+                val_free(&v);
+            }
+            val_set_null(out);
+            return 0;
+        }
+        if (str_ieq(e->name, "typeof")) {
+            Val v;
+            val_init(&v);
+            if (expr_eval(e->args[0], ctx, &v) != 0) {
+                val_free(&v);
+                return -1;
+            }
+            const char *t = "null";
+            if (v.type == VT_INT) t = "integer";
+            else if (v.type == VT_REAL) t = "real";
+            else if (v.type == VT_TEXT) t = "text";
+            else if (v.type == VT_BLOB) t = "blob";
+            val_free(&v);
+            val_set_text(out, t);
+            return 0;
+        }
+        if (str_ieq(e->name, "abs")) {
+            Val v;
+            val_init(&v);
+            if (expr_eval(e->args[0], ctx, &v) != 0) {
+                val_free(&v);
+                return -1;
+            }
+            if (v.type == VT_NULL) val_set_null(out);
+            else if (v.type == VT_INT) val_set_int(out, v.i < 0 ? -v.i : v.i);
+            else val_set_real(out, val_to_double(&v) < 0 ? -val_to_double(&v) : val_to_double(&v));
+            val_free(&v);
+            return 0;
+        }
+        if (str_ieq(e->name, "round")) {
+            Val v;
+            val_init(&v);
+            if (expr_eval(e->args[0], ctx, &v) != 0) {
+                val_free(&v);
+                return -1;
+            }
+            if (v.type == VT_NULL) {
+                val_set_null(out);
+                val_free(&v);
+                return 0;
+            }
+            int digits = 0;
+            if (e->nargs == 2) {
+                Val dv;
+                val_init(&dv);
+                if (expr_eval(e->args[1], ctx, &dv) != 0) {
+                    val_free(&v);
+                    val_free(&dv);
+                    return -1;
+                }
+                digits = (int)val_to_int(&dv);
+                val_free(&dv);
+                if (digits < 0) digits = 0;
+                if (digits > 15) digits = 15;
+            }
+            double x = val_to_double(&v);
+            double factor = 1.0;
+            for (int i = 0; i < digits; i++) factor *= 10.0;
+            double y = x * factor;
+            double r = 0.0;
+            if (y >= 0) r = (double)(int64_t)(y + 0.5);
+            else r = (double)(int64_t)(y - 0.5);
+            if (y > 9.0e18 || y < -9.0e18) r = y;
+            val_free(&v);
+            val_set_real(out, r / factor);
+            return 0;
+        }
+        if (str_ieq(e->name, "substr") || str_ieq(e->name, "substring")) {
+            Val sv;
+            Val stv;
+            val_init(&sv);
+            val_init(&stv);
+            if (expr_eval(e->args[0], ctx, &sv) != 0 || expr_eval(e->args[1], ctx, &stv) != 0) {
+                val_free(&sv);
+                val_free(&stv);
+                return -1;
+            }
+            if (sv.type == VT_NULL || stv.type == VT_NULL) {
+                val_set_null(out);
+                val_free(&sv);
+                val_free(&stv);
+                return 0;
+            }
+            int n = 0;
+            char *s = val_to_text_alloc(&sv, &n);
+            int64_t start = val_to_int(&stv);
+            int64_t len = n;
+            int has_len = 0;
+            if (e->nargs == 3) {
+                Val lv2;
+                val_init(&lv2);
+                if (expr_eval(e->args[2], ctx, &lv2) != 0) {
+                    free(s);
+                    val_free(&sv);
+                    val_free(&stv);
+                    val_free(&lv2);
+                    return -1;
+                }
+                if (lv2.type == VT_NULL) {
+                    free(s);
+                    val_free(&sv);
+                    val_free(&stv);
+                    val_free(&lv2);
+                    val_set_null(out);
+                    return 0;
+                }
+                len = val_to_int(&lv2);
+                has_len = 1;
+                val_free(&lv2);
+            }
+            val_free(&sv);
+            val_free(&stv);
+            int64_t idx = 0;
+            int64_t take = 0;
+            if (start > 0) idx = start - 1;
+            else if (start < 0) idx = n + start;
+            else idx = 0;
+            if (!has_len) take = n - idx;
+            else if (len >= 0) take = len;
+            else {
+                take = idx + len;
+                idx = 0;
+            }
+            if (idx < 0) {
+                take += idx;
+                idx = 0;
+            }
+            if (idx > n) idx = n;
+            if (take < 0) take = 0;
+            if (idx + take > n) take = n - idx;
+            char *r = (char *)malloc((size_t)take + 1u);
+            if (r == (char *)0) abort();
+            if (take > 0) memcpy(r, s + idx, (size_t)take);
+            r[take] = 0;
+            free(s);
+            val_take_text(out, r, (int)take);
+            return 0;
+        }
+        if (str_ieq(e->name, "cast")) {
+            Val v;
+            val_init(&v);
+            if (expr_eval(e->args[0], ctx, &v) != 0) {
+                val_free(&v);
+                return -1;
+            }
+            const char *tn = "";
+            if (e->args[1]->kind == EX_LIT && e->args[1]->lit.type == VT_TEXT)
+                tn = e->args[1]->lit.s;
+            int aff = type_affinity(tn);
+            if (v.type == VT_NULL) {
+                val_set_null(out);
+            } else if (aff == AFF_INT) {
+                int64_t iv = val_to_int(&v);
+                val_set_int(out, iv);
+            } else if (aff == AFF_REAL) {
+                double d = val_to_double(&v);
+                val_set_real(out, d);
+            } else if (aff == AFF_TEXT || aff == AFF_NONE) {
+                int n = 0;
+                char *s = val_to_text_alloc(&v, &n);
+                val_take_text(out, s, n);
+            } else {
+                val_copy(out, &v);
+                val_apply_affinity(out, AFF_NUMERIC);
+            }
+            val_free(&v);
+            return 0;
+        }
+        val_set_null(out);
+        return 0;
+    }
+    case EX_CASE: {
+        Val operand;
+        int has_operand = e->a != (Expr *)0;
+        val_init(&operand);
+        if (has_operand) {
+            if (expr_eval(e->a, ctx, &operand) != 0) {
+                val_free(&operand);
+                return -1;
+            }
+        }
+        for (int i = 0; i + 1 < e->nargs; i += 2) {
+            Val cond;
+            val_init(&cond);
+            if (expr_eval(e->args[i], ctx, &cond) != 0) {
+                val_free(&operand);
+                val_free(&cond);
+                return -1;
+            }
+            int hit = 0;
+            if (has_operand) {
+                if (operand.type != VT_NULL && cond.type != VT_NULL && val_compare(&operand, &cond) == 0) hit = 1;
+            } else {
+                hit = val_truthy(&cond);
+            }
+            val_free(&cond);
+            if (hit) {
+                val_free(&operand);
+                return expr_eval(e->args[i + 1], ctx, out);
+            }
+        }
+        val_free(&operand);
+        if (e->b != (Expr *)0) return expr_eval(e->b, ctx, out);
+        val_set_null(out);
+        return 0;
+    }
+    default:
+        val_set_null(out);
+        return 0;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* SELECT execution                                                    */
+/* ------------------------------------------------------------------ */
+
+typedef struct SrcRow {
+    Val *vals;
+    int64_t rowids[CSQL_MAX_JOIN];
+} SrcRow;
+
+typedef struct AccessCond {
+    int col;
+    int op;
+    Expr *rhs;
+} AccessCond;
+
+typedef struct TableAccess {
+    int kind;
+    int idx_pos;
+    int nconds;
+    AccessCond conds[CSQL_MAX_COLS];
+} TableAccess;
+
+typedef struct RowOut {
+    Val *vals;
+    Val *keys;
+} RowOut;
+
+typedef struct SelectExec {
+    csqlite *db;
+    Statement *st;
+    SelectStmt *sel;
+    Scope scope;
+    SrcRow *src;
+    int nsrc;
+    int src_cap;
+    TableAccess access[CSQL_MAX_JOIN];
+    Val *gkeys;
+    int ngroup;
+    Expr *aggs[MAX_AGGS];
+    int naggs;
+    int grouped;
+    int ncols;
+    char **col_names;
+    int norder;
+    int *ord_col;
+    Val *binds;
+    int nbinds;
+    int failed;
+    int errcode;
+    char errmsg[256];
+} SelectExec;
+
+static int sx_fail(SelectExec *sx, int code, const char *fmt, ...) {
+    if (sx->failed) return -1;
+    sx->failed = 1;
+    sx->errcode = code;
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(sx->errmsg, sizeof(sx->errmsg), fmt, ap);
+    va_end(ap);
+    return -1;
+}
+
+static int sx_fail_from(SelectExec *sx, EvalCtx *ctx) {
+    return sx_fail(sx, ctx->errcode ? ctx->errcode : CSQLITE_ERROR, "%s", ctx->errmsg);
+}
+
+static void collect_aggs_slot(Expr *e, Expr **aggs, int *n) {
+    if (e == (Expr *)0) return;
+    if (e->kind == EX_FUNC && fn_is_aggregate(e->name)) {
+        e->is_agg = 1;
+        if (e->agg_slot < 0) {
+            e->agg_slot = *n;
+            if (*n < MAX_AGGS) aggs[(*n)++] = e;
+        }
+        return;
+    }
+    collect_aggs_slot(e->a, aggs, n);
+    collect_aggs_slot(e->b, aggs, n);
+    collect_aggs_slot(e->c, aggs, n);
+    for (int i = 0; i < e->nargs; i++) collect_aggs_slot(e->args[i], aggs, n);
+}
+
+static void collect_conjuncts(Expr *e, Expr **out, int *n, int max) {
+    if (e == (Expr *)0) return;
+    if (e->kind == EX_BINARY && e->op == OP_AND) {
+        collect_conjuncts(e->a, out, n, max);
+        collect_conjuncts(e->b, out, n, max);
+        return;
+    }
+    if (*n < max) out[*n] = e;
+    (*n)++;
+}
+
+static int flip_cmp_op(int op) {
+    if (op == OP_GT) return OP_LT;
+    if (op == OP_GE) return OP_LE;
+    if (op == OP_LT) return OP_GT;
+    if (op == OP_LE) return OP_GE;
+    return op;
+}
+
+static int table_has_cond(TableAccess *ac, int col, int op) {
+    for (int i = 0; i < ac->nconds; i++) {
+        if (ac->conds[i].col == col && ac->conds[i].op == op) return 1;
+    }
+    return 0;
+}
+
+static int table_has_range(TableAccess *ac, int col) {
+    for (int i = 0; i < ac->nconds; i++) {
+        if (ac->conds[i].col == col &&
+            (ac->conds[i].op == OP_GT || ac->conds[i].op == OP_GE || ac->conds[i].op == OP_LT ||
+             ac->conds[i].op == OP_LE))
+            return 1;
+    }
+    return 0;
+}
+
+static AccessCond *table_find_cond(TableAccess *ac, int col, int op) {
+    for (int i = 0; i < ac->nconds; i++) {
+        if (ac->conds[i].col == col && ac->conds[i].op == op) return &ac->conds[i];
+    }
+    return (AccessCond *)0;
+}
+
+static void plan_access(SelectExec *sx, int depth, Expr *filter) {
+    TableAccess *ac = &sx->access[depth];
+    memset(ac, 0, sizeof(TableAccess));
+    TableDef *t = sx->scope.tables[depth];
+    if (filter == (Expr *)0) return;
+    Expr *conj[64];
+    int nc = 0;
+    collect_conjuncts(filter, conj, &nc, 64);
+    if (nc > 64) nc = 64;
+    for (int i = 0; i < nc; i++) {
+        Expr *c = conj[i];
+        if (c->kind != EX_BINARY) continue;
+        int op = c->op;
+        if (op != OP_EQ && op != OP_GT && op != OP_GE && op != OP_LT && op != OP_LE) continue;
+        Expr *colside = (Expr *)0;
+        Expr *rhs = (Expr *)0;
+        int eff_op = op;
+        if (c->a->kind == EX_COL && c->a->resolved && c->a->tbl_idx == depth &&
+            expr_max_table(c->b) <= depth && !expr_has_agg(c->b)) {
+            colside = c->a;
+            rhs = c->b;
+        } else if (c->b->kind == EX_COL && c->b->resolved && c->b->tbl_idx == depth &&
+                   expr_max_table(c->a) <= depth && !expr_has_agg(c->a)) {
+            colside = c->b;
+            rhs = c->a;
+            eff_op = flip_cmp_op(op);
+        } else {
+            continue;
+        }
+        if (ac->nconds >= CSQL_MAX_COLS - 1) break;
+        AccessCond *cond = &ac->conds[ac->nconds];
+        int condcol = colside->is_rowid ? -1 : colside->col_idx;
+        if (condcol >= 0 && t->has_rowid_pk && t->rowid_pk_col == condcol) condcol = -1;
+        cond->col = condcol;
+        cond->op = eff_op;
+        cond->rhs = rhs;
+        ac->nconds++;
+    }
+    int tidx = (int)(t - sx->db->tables);
+    int best = -1;
+    int best_score = 0;
+    for (int j = 0; j < sx->db->nindexes; j++) {
+        IndexDef *ix = &sx->db->indexes[j];
+        if (!ix->used || ix->table_idx != tidx) continue;
+        int score = 0;
+        for (int k = 0; k < ix->ncols; k++) {
+            if (table_has_cond(ac, ix->cols[k], OP_EQ)) {
+                score += 2;
+                continue;
+            }
+            if (table_has_range(ac, ix->cols[k])) score += 1;
+            break;
+        }
+        if (score > best_score) {
+            best_score = score;
+            best = j;
+        }
+    }
+    if (table_has_cond(ac, -1, OP_EQ)) {
+        ac->kind = 1;
+    } else if (best >= 0) {
+        ac->kind = 2;
+        ac->idx_pos = best;
+    } else if (table_has_range(ac, -1)) {
+        ac->kind = 1;
+    } else {
+        ac->kind = 0;
+    }
+}
+
+static void reset_agg_slots(Expr *e) {
+    if (e == (Expr *)0) return;
+    if (e->kind == EX_FUNC) {
+        e->agg_slot = -1;
+        e->is_agg = 0;
+    }
+    reset_agg_slots(e->a);
+    reset_agg_slots(e->b);
+    reset_agg_slots(e->c);
+    for (int i = 0; i < e->nargs; i++) reset_agg_slots(e->args[i]);
+}
+
+static int order_item_is_output(SelectStmt *sel, Expr *e) {
+    if (e->kind == EX_LIT && e->lit.type == VT_INT) return 1;
+    if (e->kind == EX_COL && e->table == (char *)0) {
+        for (int i = 0; i < sel->nitems; i++) {
+            if (sel->items[i].alias != (char *)0 && str_ieq(sel->items[i].alias, e->name)) return 1;
+        }
+    }
+    return 0;
+}
+
+static int select_build(SelectExec *sx, csqlite *db, Statement *st, Val *binds, int nbinds) {
+    memset(sx, 0, sizeof(SelectExec));
+    sx->db = db;
+    sx->st = st;
+    sx->sel = st->sel;
+    sx->binds = binds;
+    sx->nbinds = nbinds;
+    SelectStmt *sel = st->sel;
+    if (sel->ntables > CSQL_MAX_JOIN) return sx_fail(sx, CSQLITE_ERROR, "too many tables in join");
+    for (int i = 0; i < sel->ntables; i++) {
+        TableDef *t = schema_find_table(db, sel->tables[i].name);
+        if (t == (TableDef *)0) return sx_fail(sx, CSQLITE_ERROR, "no such table: %s", sel->tables[i].name);
+        scope_add(&sx->scope, t, sel->tables[i].alias != (char *)0 ? sel->tables[i].alias : t->name);
+    }
+    sx->scope.db = db;
+    EvalCtx pctx;
+    memset(&pctx, 0, sizeof(pctx));
+    pctx.db = db;
+    pctx.scope = &sx->scope;
+    pctx.binds = binds;
+    pctx.nbinds = nbinds;
+    int has_agg = 0;
+    for (int i = 0; i < sel->nitems; i++) {
+        if (sel->items[i].star) return sx_fail(sx, CSQLITE_ERROR, "internal error: star not expanded");
+        if (expr_prepare(sel->items[i].expr, &sx->scope, &pctx, 1, &has_agg) != 0)
+            return sx_fail_from(sx, &pctx);
+    }
+    for (int i = 0; i < sel->ntables; i++) {
+        if (sel->tables[i].on != (Expr *)0) {
+            if (expr_prepare(sel->tables[i].on, &sx->scope, &pctx, 0, &has_agg) != 0)
+                return sx_fail_from(sx, &pctx);
+        }
+    }
+    if (sel->where != (Expr *)0) {
+        if (expr_prepare(sel->where, &sx->scope, &pctx, 0, &has_agg) != 0) return sx_fail_from(sx, &pctx);
+    }
+    for (int i = 0; i < sel->ngroup; i++) {
+        if (expr_has_agg(sel->groups[i]))
+            return sx_fail(sx, CSQLITE_ERROR, "aggregate functions are not allowed in GROUP BY");
+        if (expr_prepare(sel->groups[i], &sx->scope, &pctx, 0, &has_agg) != 0) return sx_fail_from(sx, &pctx);
+    }
+    if (sel->having != (Expr *)0) {
+        if (expr_prepare(sel->having, &sx->scope, &pctx, 1, &has_agg) != 0) return sx_fail_from(sx, &pctx);
+    }
+    for (int i = 0; i < sel->norder; i++) {
+        Expr *oe = sel->order[i].expr;
+        if (order_item_is_output(sel, oe)) {
+            reset_agg_slots(oe);
+            continue;
+        }
+        if (expr_prepare(oe, &sx->scope, &pctx, 1, &has_agg) != 0) return sx_fail_from(sx, &pctx);
+    }
+    if (sel->limit != (Expr *)0) {
+        if (expr_has_columns(sel->limit) || expr_has_agg(sel->limit))
+            return sx_fail(sx, CSQLITE_ERROR, "LIMIT must be a constant");
+        if (expr_prepare(sel->limit, (Scope *)0, &pctx, 0, &has_agg) != 0) return sx_fail_from(sx, &pctx);
+    }
+    if (sel->offset != (Expr *)0) {
+        if (expr_has_columns(sel->offset) || expr_has_agg(sel->offset))
+            return sx_fail(sx, CSQLITE_ERROR, "OFFSET must be a constant");
+        if (expr_prepare(sel->offset, (Scope *)0, &pctx, 0, &has_agg) != 0) return sx_fail_from(sx, &pctx);
+    }
+    int n = 0;
+    for (int i = 0; i < sel->nitems; i++) {
+        reset_agg_slots(sel->items[i].expr);
+        collect_aggs_slot(sel->items[i].expr, sx->aggs, &n);
+    }
+    if (sel->having != (Expr *)0) reset_agg_slots(sel->having);
+    for (int i = 0; i < sel->norder; i++) {
+        if (order_item_is_output(sel, sel->order[i].expr)) continue;
+        reset_agg_slots(sel->order[i].expr);
+    }
+    if (sel->having != (Expr *)0) collect_aggs_slot(sel->having, sx->aggs, &n);
+    for (int i = 0; i < sel->norder; i++) collect_aggs_slot(sel->order[i].expr, sx->aggs, &n);
+    sx->naggs = n > MAX_AGGS ? MAX_AGGS : n;
+    sx->ngroup = sel->ngroup;
+    sx->grouped = (sel->ngroup > 0 || sx->naggs > 0) ? 1 : 0;
+    for (int d = 0; d < sel->ntables; d++) {
+        Expr *filter = d == 0 ? sel->where : sel->tables[d].on;
+        plan_access(sx, d, filter);
+    }
+    sx->ncols = sel->nitems;
+    return 0;
+}
+
+static int sel_push_row(SelectExec *sx, EvalCtx *ctx) {
+    if (sx->nsrc == sx->src_cap) {
+        int ncap = sx->src_cap == 0 ? 64 : sx->src_cap * 2;
+        SrcRow *n = (SrcRow *)malloc((size_t)ncap * sizeof(SrcRow));
+        if (n == (SrcRow *)0) abort();
+        if (sx->src != (SrcRow *)0) {
+            memcpy(n, sx->src, (size_t)sx->nsrc * sizeof(SrcRow));
+            free(sx->src);
+        }
+        sx->src = n;
+        sx->src_cap = ncap;
+    }
+    SrcRow *r = &sx->src[sx->nsrc];
+    int total = sx->scope.total_cols;
+    r->vals = (Val *)malloc(sizeof(Val) * (size_t)(total > 0 ? total : 1));
+    if (r->vals == (Val *)0) abort();
+    for (int i = 0; i < total; i++) val_copy_raw(&r->vals[i], &ctx->vals[i]);
+    for (int i = 0; i < sx->scope.ntables; i++) r->rowids[i] = ctx->rowids[i];
+    sx->nsrc++;
+    return 0;
+}
+
+static int exec_candidate(SelectExec *sx, int depth, EvalCtx *ctx);
+static int exec_join_level(SelectExec *sx, int depth, EvalCtx *ctx);
+
+static int candidate_row(SelectExec *sx, int depth, EvalCtx *ctx, int64_t rowid, const uint8_t *rec, int reclen) {
+    TableDef *t = sx->scope.tables[depth];
+    int off = sx->scope.offsets[depth];
+    for (int i = 0; i < t->ncols; i++) val_free(&ctx->vals[off + i]);
+    if (record_decode(rec, reclen, t->ncols, &ctx->vals[off]) != 0)
+        return sx_fail(sx, CSQLITE_ERROR, "corrupt row record in table %s", t->name);
+    ctx->rowids[depth] = rowid;
+    return exec_candidate(sx, depth, ctx);
+}
+
+static int exec_candidate(SelectExec *sx, int depth, EvalCtx *ctx) {
+    TableRef *tr = &sx->sel->tables[depth];
+    if (tr->on != (Expr *)0) {
+        Val cond;
+        val_init(&cond);
+        if (expr_eval(tr->on, ctx, &cond) != 0) {
+            val_free(&cond);
+            return sx_fail_from(sx, ctx);
+        }
+        int ok = val_truthy(&cond);
+        val_free(&cond);
+        if (!ok) return 0;
+    }
+    if (exec_join_level(sx, depth + 1, ctx) < 0) return -1;
+    return 1;
+}
+
+static int exec_join_level(SelectExec *sx, int depth, EvalCtx *ctx) {
+    if (sx->failed) return -1;
+    if (depth >= sx->scope.ntables) {
+        if (sx->sel->where != (Expr *)0) {
+            Val cond;
+            val_init(&cond);
+            if (expr_eval(sx->sel->where, ctx, &cond) != 0) {
+                val_free(&cond);
+                return sx_fail_from(sx, ctx);
+            }
+            int ok = val_truthy(&cond);
+            val_free(&cond);
+            if (!ok) return 0;
+        }
+        return sel_push_row(sx, ctx);
+    }
+    TableDef *t = sx->scope.tables[depth];
+    TableAccess *ac = &sx->access[depth];
+    BTree tree = table_tree(sx->db, t);
+    int matched = 0;
+    int rc = 0;
+    if (ac->kind == 1) {
+        int have_eq = 0;
+        int64_t eqv = 0;
+        int64_t lo = 0;
+        int64_t hi = 0;
+        int lo_set = 0;
+        int hi_set = 0;
+        int lo_incl = 1;
+        int hi_incl = 1;
+        int impossible = 0;
+        for (int i = 0; i < ac->nconds; i++) {
+            AccessCond *c = &ac->conds[i];
+            if (c->col != -1) continue;
+            Val v;
+            val_init(&v);
+            if (expr_eval(c->rhs, ctx, &v) != 0) {
+                val_free(&v);
+                return sx_fail_from(sx, ctx);
+            }
+            if (v.type == VT_NULL) {
+                val_free(&v);
+                impossible = 1;
+                break;
+            }
+            int64_t iv = val_to_int(&v);
+            val_free(&v);
+            if (c->op == OP_EQ) {
+                have_eq = 1;
+                eqv = iv;
+            } else if (c->op == OP_GT) {
+                lo = iv;
+                lo_set = 1;
+                lo_incl = 0;
+            } else if (c->op == OP_GE) {
+                lo = iv;
+                lo_set = 1;
+                lo_incl = 1;
+            } else if (c->op == OP_LT) {
+                hi = iv;
+                hi_set = 1;
+                hi_incl = 0;
+            } else if (c->op == OP_LE) {
+                hi = iv;
+                hi_set = 1;
+                hi_incl = 1;
+            }
+        }
+        if (!impossible && have_eq) {
+            const uint8_t *rec = (const uint8_t *)0;
+            int reclen = 0;
+            int f = btree_find_rowid(&sx->db->pager, &tree, eqv, &rec, &reclen);
+            if (f < 0) return sx_fail(sx, CSQLITE_ERROR, "%s", sx->db->pager.errmsg);
+            if (f == 1) {
+                rc = candidate_row(sx, depth, ctx, eqv, rec, reclen);
+                if (rc < 0) return -1;
+                if (rc > 0) matched = 1;
+            }
+        } else if (!impossible) {
+            uint8_t probe[8];
+            put_be64(probe, (uint64_t)(lo_set ? lo : INT64_MIN));
+            BCursor cur;
+            cur.t = &tree;
+            if (bc_seek(&cur, probe, 8) != 0) return sx_fail(sx, CSQLITE_ERROR, "%s", sx->db->pager.errmsg);
+            while (cur.valid) {
+                int kl = 0;
+                const uint8_t *k = bc_key(&cur, &kl);
+                int64_t rowid = (int64_t)get_be64(k);
+                if (lo_set && (rowid < lo || (rowid == lo && !lo_incl))) {
+                    bc_next(&cur);
+                    continue;
+                }
+                if (hi_set && (rowid > hi || (rowid == hi && !hi_incl))) break;
+                int rl = 0;
+                const uint8_t *rec = bc_val(&cur, &rl);
+                rc = candidate_row(sx, depth, ctx, rowid, rec, rl);
+                if (rc < 0) return -1;
+                if (rc > 0) matched = 1;
+                bc_next(&cur);
+            }
+        }
+    } else if (ac->kind == 2) {
+        IndexDef *ix = &sx->db->indexes[ac->idx_pos];
+        Val eq[CSQL_MAX_COLS];
+        Val lo_v;
+        Val hi_v;
+        for (int i = 0; i < CSQL_MAX_COLS; i++) val_init(&eq[i]);
+        val_init(&lo_v);
+        val_init(&hi_v);
+        int neq = 0;
+        int impossible = 0;
+        for (int i = 0; i < ix->ncols; i++) {
+            AccessCond *ec = table_find_cond(ac, ix->cols[i], OP_EQ);
+            if (ec == (AccessCond *)0) break;
+            if (expr_eval(ec->rhs, ctx, &eq[neq]) != 0) {
+                impossible = 2;
+                break;
+            }
+            if (eq[neq].type == VT_NULL) {
+                impossible = 1;
+                break;
+            }
+            val_apply_affinity(&eq[neq], t->cols[ix->cols[i]].affinity);
+            neq++;
+        }
+        AccessCond *lo_c = (AccessCond *)0;
+        AccessCond *hi_c = (AccessCond *)0;
+        if (impossible == 0 && neq < ix->ncols) {
+            for (int i = 0; i < ac->nconds; i++) {
+                AccessCond *c = &ac->conds[i];
+                if (c->col != ix->cols[neq]) continue;
+                if ((c->op == OP_GT || c->op == OP_GE) && lo_c == (AccessCond *)0) lo_c = c;
+                if ((c->op == OP_LT || c->op == OP_LE) && hi_c == (AccessCond *)0) hi_c = c;
+            }
+        }
+        int have_lo = 0;
+        int have_hi = 0;
+        if (lo_c != (AccessCond *)0) {
+            if (expr_eval(lo_c->rhs, ctx, &lo_v) != 0) impossible = 2;
+            else {
+                val_apply_affinity(&lo_v, t->cols[ix->cols[neq]].affinity);
+                if (lo_v.type != VT_NULL) have_lo = 1;
+            }
+        }
+        if (hi_c != (AccessCond *)0 && impossible == 0) {
+            if (expr_eval(hi_c->rhs, ctx, &hi_v) != 0) impossible = 2;
+            else {
+                val_apply_affinity(&hi_v, t->cols[ix->cols[neq]].affinity);
+                if (hi_v.type != VT_NULL) have_hi = 1;
+            }
+        }
+        if (impossible == 2) {
+            for (int i = 0; i < CSQL_MAX_COLS; i++) val_free(&eq[i]);
+            val_free(&lo_v);
+            val_free(&hi_v);
+            return sx_fail_from(sx, ctx);
+        }
+        if (impossible == 0) {
+            Val probe[CSQL_MAX_COLS];
+            for (int i = 0; i < ix->ncols; i++) {
+                val_init(&probe[i]);
+                if (i < neq) val_copy(&probe[i], &eq[i]);
+                else if (i == neq && have_lo) val_copy(&probe[i], &lo_v);
+            }
+            Buf kb = Buf();
+            idx_key_encode(&kb, probe, ix->ncols, INT64_MIN);
+            BTree itree = index_tree(sx->db, ix);
+            BCursor cur;
+            cur.t = &itree;
+            if (bc_seek(&cur, (const uint8_t *)kb.cstr(), (int)kb.size()) != 0) {
+                kb.drop();
+                for (int i = 0; i < ix->ncols; i++) val_free(&probe[i]);
+                for (int i = 0; i < CSQL_MAX_COLS; i++) val_free(&eq[i]);
+                val_free(&lo_v);
+                val_free(&hi_v);
+                return sx_fail(sx, CSQLITE_ERROR, "%s", sx->db->pager.errmsg);
+            }
+            while (cur.valid) {
+                int kl = 0;
+                const uint8_t *k = bc_key(&cur, &kl);
+                int ok = 1;
+                for (int i = 0; i < neq && ok; i++) {
+                    int pos = 0;
+                    Val v;
+                    int bad = 0;
+                    for (int j = 0; j <= i; j++) {
+                        if (idx_decode_val(k, kl, &pos, &v) != 0) {
+                            bad = 1;
+                            break;
+                        }
+                    }
+                    if (bad) {
+                        ok = 0;
+                        break;
+                    }
+                    if (val_compare(&v, &eq[i]) != 0) ok = 0;
+                }
+                if (!ok) break;
+                if (neq < ix->ncols && (have_lo || have_hi)) {
+                    int pos = 0;
+                    Val v;
+                    int bad = 0;
+                    for (int j = 0; j <= neq; j++) {
+                        if (idx_decode_val(k, kl, &pos, &v) != 0) {
+                            bad = 1;
+                            break;
+                        }
+                    }
+                    if (bad) break;
+                    if (have_lo) {
+                        int c = val_compare(&v, &lo_v);
+                        if (c < 0 || (c == 0 && lo_c->op == OP_GT)) {
+                            bc_next(&cur);
+                            continue;
+                        }
+                    }
+                    if (have_hi) {
+                        int c = val_compare(&v, &hi_v);
+                        if (c > 0 || (c == 0 && hi_c->op == OP_LT)) break;
+                    }
+                }
+                int64_t rowid = (int64_t)get_be64(k + kl - 8);
+                const uint8_t *rec = (const uint8_t *)0;
+                int reclen = 0;
+                int f = btree_find_rowid(&sx->db->pager, &tree, rowid, &rec, &reclen);
+                if (f < 0) {
+                    sx_fail(sx, CSQLITE_ERROR, "%s", sx->db->pager.errmsg);
+                    break;
+                }
+                if (f == 1) {
+                    rc = candidate_row(sx, depth, ctx, rowid, rec, reclen);
+                    if (rc < 0) break;
+                    if (rc > 0) matched = 1;
+                }
+                bc_next(&cur);
+            }
+            kb.drop();
+            for (int i = 0; i < ix->ncols; i++) val_free(&probe[i]);
+        }
+        for (int i = 0; i < CSQL_MAX_COLS; i++) val_free(&eq[i]);
+        val_free(&lo_v);
+        val_free(&hi_v);
+        if (sx->failed) return -1;
+    } else {
+        BCursor cur;
+        cur.t = &tree;
+        if (bc_first(&cur) != 0) return sx_fail(sx, CSQLITE_ERROR, "%s", sx->db->pager.errmsg);
+        while (cur.valid) {
+            int kl = 0;
+            const uint8_t *k = bc_key(&cur, &kl);
+            int64_t rowid = (int64_t)get_be64(k);
+            int rl = 0;
+            const uint8_t *rec = bc_val(&cur, &rl);
+            rc = candidate_row(sx, depth, ctx, rowid, rec, rl);
+            if (rc < 0) return -1;
+            if (rc > 0) matched = 1;
+            bc_next(&cur);
+        }
+    }
+    TableRef *tr = &sx->sel->tables[depth];
+    if (tr->join == 2 && !matched && !sx->failed) {
+        int off = sx->scope.offsets[depth];
+        for (int i = 0; i < t->ncols; i++) val_set_null(&ctx->vals[off + i]);
+        ctx->rowids[depth] = 0;
+        if (exec_join_level(sx, depth + 1, ctx) < 0) return -1;
+    }
+    return 0;
+}
+
+static int compute_aggregate(SelectExec *sx, Expr *agg, int *order, int s, int e, Val *out) {
+    EvalCtx rctx;
+    memset(&rctx, 0, sizeof(rctx));
+    rctx.db = sx->db;
+    rctx.scope = &sx->scope;
+    rctx.binds = sx->binds;
+    rctx.nbinds = sx->nbinds;
+    int distinct = agg->distinct;
+    Val *seen = (Val *)0;
+    int nseen = 0;
+    if (distinct) {
+        int cap = e - s;
+        if (cap < 1) cap = 1;
+        seen = (Val *)malloc(sizeof(Val) * (size_t)cap);
+        if (seen == (Val *)0) abort();
+        for (int i = 0; i < cap; i++) val_init(&seen[i]);
+    }
+    int is_count = str_ieq(agg->name, "count");
+    int is_sum = str_ieq(agg->name, "sum");
+    int is_avg = str_ieq(agg->name, "avg");
+    int is_min = str_ieq(agg->name, "min");
+    int is_max = str_ieq(agg->name, "max");
+    int64_t cnt = 0;
+    int64_t sum_i = 0;
+    double sum_r = 0.0;
+    int all_int = 1;
+    int have_val = 0;
+    Val best;
+    val_init(&best);
+    int rc = 0;
+    for (int k = s; k < e && rc == 0; k++) {
+        int r = order[k];
+        rctx.vals = sx->src[r].vals;
+        for (int i = 0; i < sx->scope.ntables; i++) rctx.rowids[i] = sx->src[r].rowids[i];
+        if (is_count && (agg->star_arg || agg->nargs == 0)) {
+            cnt++;
+            continue;
+        }
+        Val v;
+        val_init(&v);
+        if (expr_eval(agg->args[0], &rctx, &v) != 0) {
+            val_free(&v);
+            sx_fail_from(sx, &rctx);
+            rc = -1;
+            break;
+        }
+        if (v.type == VT_NULL) {
+            val_free(&v);
+            continue;
+        }
+        if (distinct) {
+            int dup = 0;
+            for (int d = 0; d < nseen; d++) {
+                if (val_compare(&seen[d], &v) == 0) {
+                    dup = 1;
+                    break;
+                }
+            }
+            if (dup) {
+                val_free(&v);
+                continue;
+            }
+            val_copy(&seen[nseen], &v);
+            nseen++;
+        }
+        if (is_count) {
+            cnt++;
+            val_free(&v);
+            continue;
+        }
+        if (is_sum || is_avg) {
+            if (v.type == VT_INT) {
+                sum_i += v.i;
+                sum_r += (double)v.i;
+                if (is_avg) all_int = 0;
+            } else {
+                all_int = 0;
+                double d = val_to_double(&v);
+                sum_r += d;
+                sum_i += (int64_t)d;
+            }
+            cnt++;
+            val_free(&v);
+            continue;
+        }
+        if (is_min || is_max) {
+            if (!have_val) {
+                val_copy(&best, &v);
+                have_val = 1;
+            } else {
+                int c = val_compare(&v, &best);
+                if ((is_min && c < 0) || (is_max && c > 0)) val_copy(&best, &v);
+            }
+        }
+        val_free(&v);
+    }
+    if (rc == 0) {
+        if (is_count) val_set_int(out, cnt);
+        else if (is_sum) {
+            if (cnt == 0) val_set_null(out);
+            else if (all_int) val_set_int(out, sum_i);
+            else val_set_real(out, sum_r);
+        } else if (is_avg) {
+            if (cnt == 0) val_set_null(out);
+            else val_set_real(out, sum_r / (double)cnt);
+        } else if (is_min || is_max) {
+            if (have_val) val_copy(out, &best);
+            else val_set_null(out);
+        } else {
+            val_set_null(out);
+        }
+    }
+    val_free(&best);
+    if (seen != (Val *)0) {
+        for (int i = 0; i < nseen; i++) val_free(&seen[i]);
+        free(seen);
+    }
+    return rc;
+}
+
+static int cmp_group_keys(SelectExec *sx, int a, int b) {
+    for (int i = 0; i < sx->ngroup; i++) {
+        int c = val_compare(&sx->gkeys[a * sx->ngroup + i], &sx->gkeys[b * sx->ngroup + i]);
+        if (c != 0) return c;
+    }
+    return 0;
+}
+
+static void sort_group_idx(SelectExec *sx, int *idx, int *tmp, int n) {
+    for (int width = 1; width < n; width *= 2) {
+        int i = 0;
+        while (i < n) {
+            int mid = i + width < n ? i + width : n;
+            int end = i + 2 * width < n ? i + 2 * width : n;
+            int a = i;
+            int b = mid;
+            int k = i;
+            while (a < mid && b < end) {
+                if (cmp_group_keys(sx, idx[a], idx[b]) <= 0) {
+                    tmp[k] = idx[a];
+                    a++;
+                } else {
+                    tmp[k] = idx[b];
+                    b++;
+                }
+                k++;
+            }
+            while (a < mid) {
+                tmp[k] = idx[a];
+                a++;
+                k++;
+            }
+            while (b < end) {
+                tmp[k] = idx[b];
+                b++;
+                k++;
+            }
+            i += 2 * width;
+        }
+        memcpy(idx, tmp, (size_t)n * sizeof(int));
+    }
+}
+
+static int cmp_rowout(RowOut *a, RowOut *b, int nkeys, const int *desc) {
+    for (int i = 0; i < nkeys; i++) {
+        int c = val_compare(&a->keys[i], &b->keys[i]);
+        if (c != 0) return desc[i] ? -c : c;
+    }
+    return 0;
+}
+
+static void sort_rowouts(RowOut **arr, RowOut **tmp, int n, int nkeys, const int *desc) {
+    for (int width = 1; width < n; width *= 2) {
+        int i = 0;
+        while (i < n) {
+            int mid = i + width < n ? i + width : n;
+            int end = i + 2 * width < n ? i + 2 * width : n;
+            int a = i;
+            int b = mid;
+            int k = i;
+            while (a < mid && b < end) {
+                if (cmp_rowout(arr[a], arr[b], nkeys, desc) <= 0) {
+                    tmp[k] = arr[a];
+                    a++;
+                } else {
+                    tmp[k] = arr[b];
+                    b++;
+                }
+                k++;
+            }
+            while (a < mid) {
+                tmp[k] = arr[a];
+                a++;
+                k++;
+            }
+            while (b < end) {
+                tmp[k] = arr[b];
+                b++;
+                k++;
+            }
+            i += 2 * width;
+        }
+        memcpy(arr, tmp, (size_t)n * sizeof(RowOut *));
+    }
+}
+
+static int build_out_row(SelectExec *sx, EvalCtx *ctx, RowOut *ro) {
+    SelectStmt *sel = sx->sel;
+    int ncols = sx->ncols;
+    ro->vals = (Val *)malloc(sizeof(Val) * (size_t)(ncols > 0 ? ncols : 1));
+    if (ro->vals == (Val *)0) abort();
+    for (int i = 0; i < ncols; i++) val_init(&ro->vals[i]);
+    ro->keys = (Val *)0;
+    for (int i = 0; i < ncols; i++) {
+        if (expr_eval(sel->items[i].expr, ctx, &ro->vals[i]) != 0) {
+            for (int j = 0; j < ncols; j++) val_free(&ro->vals[j]);
+            free(ro->vals);
+            ro->vals = (Val *)0;
+            return sx_fail_from(sx, ctx);
+        }
+    }
+    if (sx->norder > 0) {
+        ro->keys = (Val *)malloc(sizeof(Val) * (size_t)sx->norder);
+        if (ro->keys == (Val *)0) abort();
+        for (int k = 0; k < sx->norder; k++) {
+            val_init(&ro->keys[k]);
+            int col = sx->ord_col[k];
+            if (col >= 0) {
+                val_copy(&ro->keys[k], &ro->vals[col]);
+            } else if (expr_eval(sel->order[k].expr, ctx, &ro->keys[k]) != 0) {
+                for (int j = 0; j < sx->norder; j++) val_free(&ro->keys[j]);
+                free(ro->keys);
+                ro->keys = (Val *)0;
+                for (int j = 0; j < ncols; j++) val_free(&ro->vals[j]);
+                free(ro->vals);
+                ro->vals = (Val *)0;
+                return sx_fail_from(sx, ctx);
+            }
+        }
+    }
+    return 0;
+}
+
+static void free_rowout(RowOut *ro, int ncols, int norder) {
+    if (ro->vals != (Val *)0) {
+        for (int i = 0; i < ncols; i++) val_free(&ro->vals[i]);
+        free(ro->vals);
+        ro->vals = (Val *)0;
+    }
+    if (ro->keys != (Val *)0) {
+        for (int i = 0; i < norder; i++) val_free(&ro->keys[i]);
+        free(ro->keys);
+        ro->keys = (Val *)0;
+    }
+}
+
+static int select_run(SelectExec *sx, Val ***out_rows, int *out_nrows, char **col_names, int ncols) {
+    *out_rows = (Val **)0;
+    *out_nrows = 0;
+    SelectStmt *sel = sx->sel;
+    sx->ncols = ncols;
+    sx->col_names = col_names;
+    sx->norder = sel->norder;
+    sx->ord_col = (int *)0;
+    if (sx->norder > 0) {
+        sx->ord_col = (int *)malloc(sizeof(int) * (size_t)sx->norder);
+        for (int k = 0; k < sx->norder; k++) {
+            sx->ord_col[k] = -1;
+            Expr *oe = sel->order[k].expr;
+            if (oe->kind == EX_LIT && oe->lit.type == VT_INT) {
+                int64_t v = oe->lit.i;
+                if (v >= 1 && v <= ncols) sx->ord_col[k] = (int)(v - 1);
+            } else if (oe->kind == EX_COL && oe->table == (char *)0) {
+                for (int i = 0; i < ncols; i++) {
+                    if (str_ieq(col_names[i], oe->name)) {
+                        sx->ord_col[k] = i;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    int total = sx->scope.total_cols;
+    Val *work = (Val *)malloc(sizeof(Val) * (size_t)(total > 0 ? total : 1));
+    if (work == (Val *)0) abort();
+    for (int i = 0; i < total; i++) val_init(&work[i]);
+    EvalCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.db = sx->db;
+    ctx.scope = &sx->scope;
+    ctx.vals = work;
+    ctx.binds = sx->binds;
+    ctx.nbinds = sx->nbinds;
+    int rc = exec_join_level(sx, 0, &ctx);
+    for (int i = 0; i < total; i++) val_free(&work[i]);
+    free(work);
+    if (rc < 0 || sx->failed) return -1;
+
+    int nsrc = sx->nsrc;
+    int cap = nsrc > 0 ? nsrc : 8;
+    RowOut **outs = (RowOut **)malloc(sizeof(RowOut *) * (size_t)cap);
+    RowOut **outs_tmp = (RowOut **)malloc(sizeof(RowOut *) * (size_t)cap);
+    if (outs == (RowOut **)0 || outs_tmp == (RowOut **)0) abort();
+    int nouts = 0;
+
+    if (sx->grouped) {
+        int ngroup = sx->ngroup;
+        int stride = ngroup > 0 ? ngroup : 1;
+        Val *gkeys = (Val *)malloc(sizeof(Val) * (size_t)(nsrc > 0 ? nsrc : 1) * (size_t)stride);
+        if (gkeys == (Val *)0) abort();
+        for (int i = 0; i < nsrc * stride; i++) val_init(&gkeys[i]);
+        sx->gkeys = gkeys;
+        EvalCtx gctx;
+        memset(&gctx, 0, sizeof(gctx));
+        gctx.db = sx->db;
+        gctx.scope = &sx->scope;
+        gctx.binds = sx->binds;
+        gctx.nbinds = sx->nbinds;
+        for (int r = 0; r < nsrc; r++) {
+            gctx.vals = sx->src[r].vals;
+            for (int i = 0; i < sx->scope.ntables; i++) gctx.rowids[i] = sx->src[r].rowids[i];
+            for (int g = 0; g < ngroup; g++) {
+                if (expr_eval(sel->groups[g], &gctx, &gkeys[r * stride + g]) != 0) {
+                    sx_fail_from(sx, &gctx);
+                    sx->gkeys = (Val *)0;
+                    for (int i = 0; i < nsrc * stride; i++) val_free(&gkeys[i]);
+                    free(gkeys);
+                    for (int i = 0; i < nouts; i++) free_rowout(outs[i], ncols, sx->norder);
+                    free(outs);
+                    free(outs_tmp);
+                    return -1;
+                }
+            }
+        }
+        int *order = (int *)malloc(sizeof(int) * (size_t)(nsrc > 0 ? nsrc : 1));
+        int *tmp = (int *)malloc(sizeof(int) * (size_t)(nsrc > 0 ? nsrc : 1));
+        for (int i = 0; i < nsrc; i++) order[i] = i;
+        sort_group_idx(sx, order, tmp, nsrc);
+        if (nsrc == 0 && ngroup == 0) {
+            /* Aggregate query without GROUP BY always returns one row. */
+            Val aggv0[MAX_AGGS];
+            for (int a = 0; a < MAX_AGGS; a++) val_init(&aggv0[a]);
+            for (int a = 0; a < sx->naggs; a++) {
+                if (compute_aggregate(sx, sx->aggs[a], order, 0, 0, &aggv0[a]) != 0) break;
+            }
+            if (!sx->failed) {
+                Val empty_vals[CSQL_MAX_JOIN * CSQL_MAX_COLS];
+                int total0 = sx->scope.total_cols;
+                for (int t = 0; t < total0; t++) val_init(&empty_vals[t]);
+                gctx.vals = empty_vals;
+                for (int t = 0; t < CSQL_MAX_JOIN; t++) gctx.rowids[t] = 0;
+                gctx.agg_vals = aggv0;
+                int keep = 1;
+                if (sel->having != (Expr *)0) {
+                    Val hv;
+                    val_init(&hv);
+                    if (expr_eval(sel->having, &gctx, &hv) != 0) {
+                        val_free(&hv);
+                        sx_fail_from(sx, &gctx);
+                        keep = 0;
+                    } else {
+                        keep = val_truthy(&hv);
+                        val_free(&hv);
+                    }
+                }
+                if (keep && !sx->failed) {
+                    RowOut *ro = (RowOut *)malloc(sizeof(RowOut));
+                    if (ro == (RowOut *)0) abort();
+                    memset(ro, 0, sizeof(RowOut));
+                    if (build_out_row(sx, &gctx, ro) != 0) free(ro);
+                    else {
+                        if (nouts == cap) {
+                            int ncap = cap * 2;
+                            RowOut **no = (RowOut **)malloc(sizeof(RowOut *) * (size_t)ncap);
+                            RowOut **nt = (RowOut **)malloc(sizeof(RowOut *) * (size_t)ncap);
+                            if (no == (RowOut **)0 || nt == (RowOut **)0) abort();
+                            memcpy(no, outs, (size_t)nouts * sizeof(RowOut *));
+                            free(outs);
+                            free(outs_tmp);
+                            outs = no;
+                            outs_tmp = nt;
+                            cap = ncap;
+                        }
+                        outs[nouts] = ro;
+                        nouts++;
+                    }
+                }
+                for (int t = 0; t < total0; t++) val_free(&empty_vals[t]);
+            }
+            for (int a = 0; a < MAX_AGGS; a++) val_free(&aggv0[a]);
+        }
+        int i = 0;
+        while (i < nsrc && !sx->failed) {
+            int j = i + 1;
+            while (j < nsrc && cmp_group_keys(sx, order[i], order[j]) == 0) j++;
+            Val aggv[MAX_AGGS];
+            for (int a = 0; a < MAX_AGGS; a++) val_init(&aggv[a]);
+            for (int a = 0; a < sx->naggs; a++) {
+                if (compute_aggregate(sx, sx->aggs[a], order, i, j, &aggv[a]) != 0) break;
+            }
+            if (!sx->failed) {
+                int r0 = order[i];
+                gctx.vals = sx->src[r0].vals;
+                for (int t = 0; t < sx->scope.ntables; t++) gctx.rowids[t] = sx->src[r0].rowids[t];
+                gctx.agg_vals = aggv;
+                int keep = 1;
+                if (sel->having != (Expr *)0) {
+                    Val hv;
+                    val_init(&hv);
+                    if (expr_eval(sel->having, &gctx, &hv) != 0) {
+                        val_free(&hv);
+                        sx_fail_from(sx, &gctx);
+                        keep = 0;
+                    } else {
+                        keep = val_truthy(&hv);
+                        val_free(&hv);
+                    }
+                }
+                if (keep && !sx->failed) {
+                    if (nouts == cap) {
+                        int ncap = cap * 2;
+                        RowOut **no = (RowOut **)malloc(sizeof(RowOut *) * (size_t)ncap);
+                        RowOut **nt = (RowOut **)malloc(sizeof(RowOut *) * (size_t)ncap);
+                        if (no == (RowOut **)0 || nt == (RowOut **)0) abort();
+                        memcpy(no, outs, (size_t)nouts * sizeof(RowOut *));
+                        free(outs);
+                        free(outs_tmp);
+                        outs = no;
+                        outs_tmp = nt;
+                        cap = ncap;
+                    }
+                    RowOut *ro = (RowOut *)malloc(sizeof(RowOut));
+                    if (ro == (RowOut *)0) abort();
+                    memset(ro, 0, sizeof(RowOut));
+                    if (build_out_row(sx, &gctx, ro) != 0) {
+                        free(ro);
+                    } else {
+                        outs[nouts] = ro;
+                        nouts++;
+                    }
+                }
+            }
+            for (int a = 0; a < MAX_AGGS; a++) val_free(&aggv[a]);
+            i = j;
+        }
+        free(order);
+        free(tmp);
+        sx->gkeys = (Val *)0;
+        for (int k = 0; k < nsrc * stride; k++) val_free(&gkeys[k]);
+        free(gkeys);
+    } else {
+        EvalCtx rctx;
+        memset(&rctx, 0, sizeof(rctx));
+        rctx.db = sx->db;
+        rctx.scope = &sx->scope;
+        rctx.binds = sx->binds;
+        rctx.nbinds = sx->nbinds;
+        for (int r = 0; r < nsrc && !sx->failed; r++) {
+            rctx.vals = sx->src[r].vals;
+            for (int i = 0; i < sx->scope.ntables; i++) rctx.rowids[i] = sx->src[r].rowids[i];
+            if (nouts == cap) {
+                int ncap = cap * 2;
+                RowOut **no = (RowOut **)malloc(sizeof(RowOut *) * (size_t)ncap);
+                RowOut **nt = (RowOut **)malloc(sizeof(RowOut *) * (size_t)ncap);
+                if (no == (RowOut **)0 || nt == (RowOut **)0) abort();
+                memcpy(no, outs, (size_t)nouts * sizeof(RowOut *));
+                free(outs);
+                free(outs_tmp);
+                outs = no;
+                outs_tmp = nt;
+                cap = ncap;
+            }
+            RowOut *ro = (RowOut *)malloc(sizeof(RowOut));
+            if (ro == (RowOut *)0) abort();
+            memset(ro, 0, sizeof(RowOut));
+            if (build_out_row(sx, &rctx, ro) != 0) {
+                free(ro);
+                break;
+            }
+            outs[nouts] = ro;
+            nouts++;
+        }
+    }
+    if (sx->failed) {
+        for (int i = 0; i < nouts; i++) free_rowout(outs[i], ncols, sx->norder);
+        free(outs);
+        free(outs_tmp);
+        if (sx->ord_col != (int *)0) free(sx->ord_col);
+        sx->ord_col = (int *)0;
+        return -1;
+    }
+    int keep_n = nouts;
+    if (sel->distinct) {
+        int w = 0;
+        for (int i = 0; i < nouts; i++) {
+            int dup = 0;
+            for (int j2 = 0; j2 < w; j2++) {
+                int eq = 1;
+                for (int c = 0; c < ncols; c++) {
+                    if (val_compare(&outs[i]->vals[c], &outs[j2]->vals[c]) != 0) {
+                        eq = 0;
+                        break;
+                    }
+                }
+                if (eq) {
+                    dup = 1;
+                    break;
+                }
+            }
+            if (dup) {
+                free_rowout(outs[i], ncols, sx->norder);
+                free(outs[i]);
+            } else {
+                outs[w] = outs[i];
+                w++;
+            }
+        }
+        keep_n = w;
+    }
+    if (sx->norder > 0 && keep_n > 1) {
+        int *desc = (int *)malloc(sizeof(int) * (size_t)sx->norder);
+        for (int k = 0; k < sx->norder; k++) desc[k] = sel->order[k].desc;
+        sort_rowouts(outs, outs_tmp, keep_n, sx->norder, desc);
+        free(desc);
+    }
+    int64_t limit = -1;
+    int64_t offset = 0;
+    EvalCtx lctx;
+    memset(&lctx, 0, sizeof(lctx));
+    lctx.db = sx->db;
+    lctx.binds = sx->binds;
+    lctx.nbinds = sx->nbinds;
+    if (sel->limit != (Expr *)0) {
+        Val lv;
+        val_init(&lv);
+        if (expr_eval(sel->limit, &lctx, &lv) == 0) {
+            if (lv.type != VT_NULL) limit = val_to_int(&lv);
+        }
+        val_free(&lv);
+    }
+    if (sel->offset != (Expr *)0) {
+        Val ov;
+        val_init(&ov);
+        if (expr_eval(sel->offset, &lctx, &ov) == 0) {
+            if (ov.type != VT_NULL) offset = val_to_int(&ov);
+        }
+        val_free(&ov);
+    }
+    if (offset < 0) offset = 0;
+    int start = (int)(offset > keep_n ? keep_n : offset);
+    int end = keep_n;
+    if (limit >= 0 && offset + limit < keep_n) end = (int)(offset + limit);
+    int out_n = end - start;
+    if (out_n < 0) out_n = 0;
+    Val **rows = (Val **)malloc(sizeof(Val *) * (size_t)(out_n > 0 ? out_n : 1));
+    if (rows == (Val **)0) abort();
+    for (int i = 0; i < out_n; i++) {
+        rows[i] = outs[start + i]->vals;
+        outs[start + i]->vals = (Val *)0;
+    }
+    for (int i = 0; i < keep_n; i++) {
+        free_rowout(outs[i], ncols, sx->norder);
+        free(outs[i]);
+    }
+    free(outs);
+    free(outs_tmp);
+    if (sx->ord_col != (int *)0) free(sx->ord_col);
+    sx->ord_col = (int *)0;
+    /* source rows are no longer needed */
+    for (int i = 0; i < nsrc; i++) {
+        for (int c = 0; c < sx->scope.total_cols; c++) val_free(&sx->src[i].vals[c]);
+        free(sx->src[i].vals);
+    }
+    free(sx->src);
+    sx->src = (SrcRow *)0;
+    sx->nsrc = 0;
+    *out_rows = rows;
+    *out_nrows = out_n;
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Index and table row helpers                                         */
+/* ------------------------------------------------------------------ */
+
+static int schema_alloc_table(csqlite *db) {
+    for (int i = 0; i < db->ntables; i++) {
+        if (!db->tables[i].used) return i;
+    }
+    if (db->ntables >= CSQL_MAX_TABLES) return -1;
+    int i = db->ntables;
+    db->ntables++;
+    return i;
+}
+
+static int schema_alloc_index(csqlite *db) {
+    for (int i = 0; i < db->nindexes; i++) {
+        if (!db->indexes[i].used) return i;
+    }
+    if (db->nindexes >= CSQL_MAX_INDEXES) return -1;
+    int i = db->nindexes;
+    db->nindexes++;
+    return i;
+}
+
+static void idx_key_from_row(IndexDef *ix, const Val *rowvals, int64_t rowid, Buf *kb) {
+    Val keyvals[CSQL_MAX_COLS];
+    for (int i = 0; i < ix->ncols; i++) val_shallow(&keyvals[i], &rowvals[ix->cols[i]]);
+    idx_key_encode(kb, keyvals, ix->ncols, rowid);
+}
+
+static int index_insert_row(csqlite *db, IndexDef *ix, TableDef *t, const Val *rowvals, int64_t rowid) {
+    (void)t;
+    Buf kb = Buf();
+    idx_key_from_row(ix, rowvals, rowid, &kb);
+    BTree it = index_tree(db, ix);
+    int rc = btree_insert(&db->pager, &it, (const uint8_t *)kb.cstr(), (int)kb.size(), (const uint8_t *)0, 0);
+    kb.drop();
+    if (rc == 1) {
+        db_set_err(db, CSQLITE_ERROR, "UNIQUE constraint failed: index %s", ix->name);
+        return -1;
+    }
+    if (rc < 0) {
+        db_set_err(db, CSQLITE_ERROR, "%s", db->pager.errmsg);
+        return -1;
+    }
+    if (it.root != ix->root) {
+        ix->root = it.root;
+        if (schema_store_index(db, ix) != 0) return -1;
+    }
+    return 0;
+}
+
+static int index_delete_row(csqlite *db, IndexDef *ix, const Val *rowvals, int64_t rowid) {
+    Buf kb = Buf();
+    idx_key_from_row(ix, rowvals, rowid, &kb);
+    BTree it = index_tree(db, ix);
+    int del = 0;
+    int rc = btree_delete(&db->pager, &it, (const uint8_t *)kb.cstr(), (int)kb.size(), &del);
+    kb.drop();
+    if (rc != 0) {
+        db_set_err(db, CSQLITE_ERROR, "%s", db->pager.errmsg);
+        return -1;
+    }
+    return 0;
+}
+
+/* Returns 1 when another row (other than skip_rowid) already holds the same
+ * index key prefix. */
+static int index_unique_violation(csqlite *db, IndexDef *ix, const Val *rowvals, int64_t skip_rowid) {
+    /* SQL UNIQUE treats NULLs as distinct: a key with any NULL never clashes. */
+    for (int i = 0; i < ix->ncols; i++) {
+        if (rowvals[ix->cols[i]].type == VT_NULL) return 0;
+    }
+    Buf kb = Buf();
+    idx_key_from_row(ix, rowvals, INT64_MIN, &kb);
+    BTree it = index_tree(db, ix);
+    BCursor c;
+    c.t = &it;
+    int viol = 0;
+    if (bc_seek(&c, (const uint8_t *)kb.cstr(), (int)kb.size()) == 0) {
+        while (c.valid) {
+            int kl = 0;
+            const uint8_t *k = bc_key(&c, &kl);
+            Val kv[CSQL_MAX_COLS];
+            int64_t kr = 0;
+            if (idx_key_decode(k, kl, ix->ncols, kv, &kr) != 0) break;
+            int eq = 1;
+            for (int i = 0; i < ix->ncols; i++) {
+                if (val_compare(&kv[i], &rowvals[ix->cols[i]]) != 0) {
+                    eq = 0;
+                    break;
+                }
+            }
+            if (!eq) break;
+            if (kr != skip_rowid) {
+                viol = 1;
+                break;
+            }
+            bc_next(&c);
+        }
+    }
+    kb.drop();
+    return viol;
+}
+
+static int table_insert_row(csqlite *db, TableDef *t, int64_t rowid, const Val *vals, Buf *recbuf) {
+    record_encode(recbuf, vals, t->ncols);
+    BTree tb = table_tree(db, t);
+    uint8_t k[8];
+    put_be64(k, (uint64_t)rowid);
+    int rc = btree_insert(&db->pager, &tb, k, 8, (const uint8_t *)recbuf->cstr(), (int)recbuf->size());
+    if (rc == 1) return 1;
+    if (rc < 0) {
+        db_set_err(db, CSQLITE_ERROR, "%s", db->pager.errmsg);
+        return -1;
+    }
+    if (tb.root != t->root) {
+        t->root = tb.root;
+        if (schema_store_table(db, t) != 0) return -1;
+    }
+    return 0;
+}
+
+static int table_delete_row(csqlite *db, TableDef *t, int64_t rowid) {
+    BTree tb = table_tree(db, t);
+    uint8_t k[8];
+    put_be64(k, (uint64_t)rowid);
+    int del = 0;
+    if (btree_delete(&db->pager, &tb, k, 8, &del) != 0) {
+        db_set_err(db, CSQLITE_ERROR, "%s", db->pager.errmsg);
+        return -1;
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* DDL                                                                 */
+/* ------------------------------------------------------------------ */
+
+static int index_create_internal(csqlite *db, TableDef *t, const char *name, const int *cols, int ncols,
+                                 int unique, int auto_index) {
+    if (schema_find_index(db, name) != (IndexDef *)0) {
+        db_set_err(db, CSQLITE_ERROR, "index %s already exists", name);
+        return -1;
+    }
+    if (schema_find_table(db, name) != (TableDef *)0) {
+        db_set_err(db, CSQLITE_ERROR, "there is already a table named %s", name);
+        return -1;
+    }
+    int slot = schema_alloc_index(db);
+    if (slot < 0) {
+        db_set_err(db, CSQLITE_ERROR, "too many indexes");
+        return -1;
+    }
+    IndexDef *ix = &db->indexes[slot];
+    memset(ix, 0, sizeof(IndexDef));
+    snprintf(ix->name, sizeof(ix->name), "%s", name);
+    snprintf(ix->table, sizeof(ix->table), "%s", t->name);
+    ix->table_idx = (int)(t - db->tables);
+    ix->unique = unique ? 1 : 0;
+    ix->auto_index = auto_index ? 1 : 0;
+    ix->ncols = ncols;
+    for (int i = 0; i < ncols; i++) ix->cols[i] = cols[i];
+    uint32_t root = 0;
+    if (btree_create(&db->pager, 1, &root) != 0) {
+        db_set_err(db, CSQLITE_ERROR, "%s", db->pager.errmsg);
+        ix->used = 0;
+        return -1;
+    }
+    ix->root = root;
+    ix->used = 1;
+    BTree tb = table_tree(db, t);
+    BCursor c;
+    c.t = &tb;
+    if (bc_first(&c) != 0) {
+        db_set_err(db, CSQLITE_ERROR, "%s", db->pager.errmsg);
+        ix->used = 0;
+        return -1;
+    }
+    Val row[CSQL_MAX_COLS];
+    while (c.valid) {
+        int kl = 0;
+        const uint8_t *k = bc_key(&c, &kl);
+        int64_t rowid = (int64_t)get_be64(k);
+        int rl = 0;
+        const uint8_t *rec = bc_val(&c, &rl);
+        if (record_decode(rec, rl, t->ncols, row) != 0) {
+            db_set_err(db, CSQLITE_ERROR, "corrupt row while building index %s", name);
+            ix->used = 0;
+            return -1;
+        }
+        if (unique) {
+            int viol = 0;
+            int has_null = 0;
+            for (int i = 0; i < ix->ncols; i++) {
+                if (row[ix->cols[i]].type == VT_NULL) has_null = 1;
+            }
+            if (has_null) {
+                int rc2 = index_insert_row(db, ix, t, row, rowid);
+                for (int i = 0; i < t->ncols; i++) val_free(&row[i]);
+                if (rc2 != 0) {
+                    ix->used = 0;
+                    return -1;
+                }
+                bc_next(&c);
+                continue;
+            }
+            Buf kb = Buf();
+            idx_key_from_row(ix, row, INT64_MIN, &kb);
+            BTree it2 = index_tree(db, ix);
+            BCursor c2;
+            c2.t = &it2;
+            if (bc_seek(&c2, (const uint8_t *)kb.cstr(), (int)kb.size()) == 0 && c2.valid) {
+                int kl2 = 0;
+                const uint8_t *k2 = bc_key(&c2, &kl2);
+                Val kv[CSQL_MAX_COLS];
+                int64_t kr = 0;
+                if (idx_key_decode(k2, kl2, ix->ncols, kv, &kr) == 0) {
+                    int eq = 1;
+                    for (int i = 0; i < ix->ncols; i++) {
+                        if (val_compare(&kv[i], &row[ix->cols[i]]) != 0) {
+                            eq = 0;
+                            break;
+                        }
+                    }
+                    if (eq) viol = 1;
+                }
+            }
+            kb.drop();
+            if (viol) {
+                db_set_err(db, CSQLITE_ERROR, "UNIQUE constraint failed: %s.%s", t->name, t->cols[cols[0]].name);
+                for (int i = 0; i < t->ncols; i++) val_free(&row[i]);
+                ix->used = 0;
+                return -1;
+            }
+        }
+        int rc = index_insert_row(db, ix, t, row, rowid);
+        for (int i = 0; i < t->ncols; i++) val_free(&row[i]);
+        if (rc != 0) {
+            ix->used = 0;
+            return -1;
+        }
+        bc_next(&c);
+    }
+    if (schema_store_index(db, ix) != 0) {
+        ix->used = 0;
+        return -1;
+    }
+    return 0;
+}
+
+static int exec_create_table(csqlite *db, Statement *st) {
+    if (schema_find_table(db, st->name) != (TableDef *)0) {
+        if (st->if_not_exists) return 0;
+        db_set_err(db, CSQLITE_ERROR, "table %s already exists", st->name);
+        return -1;
+    }
+    if (schema_find_index(db, st->name) != (IndexDef *)0) {
+        db_set_err(db, CSQLITE_ERROR, "there is already an index named %s", st->name);
+        return -1;
+    }
+    if (st->ncols <= 0) {
+        db_set_err(db, CSQLITE_ERROR, "table %s must have at least one column", st->name);
+        return -1;
+    }
+    if (st->ncols > CSQL_MAX_COLS) {
+        db_set_err(db, CSQLITE_ERROR, "too many columns (limit %d)", CSQL_MAX_COLS);
+        return -1;
+    }
+    for (int i = 0; i < st->ncols; i++) {
+        for (int j = i + 1; j < st->ncols; j++) {
+            if (str_ieq(st->cols[i].name, st->cols[j].name)) {
+                db_set_err(db, CSQLITE_ERROR, "duplicate column name: %s", st->cols[i].name);
+                return -1;
+            }
+        }
+    }
+    int slot = schema_alloc_table(db);
+    if (slot < 0) {
+        db_set_err(db, CSQLITE_ERROR, "too many tables");
+        return -1;
+    }
+    TableDef *t = &db->tables[slot];
+    memset(t, 0, sizeof(TableDef));
+    snprintf(t->name, sizeof(t->name), "%s", st->name);
+    t->ncols = st->ncols;
+    int npk = 0;
+    int pkcol = -1;
+    for (int i = 0; i < st->ncols; i++) {
+        ColSpec *cs = &st->cols[i];
+        ColumnDef *c = &t->cols[i];
+        memset(c, 0, sizeof(ColumnDef));
+        snprintf(c->name, sizeof(c->name), "%s", cs->name);
+        if (cs->type != (char *)0) snprintf(c->type, sizeof(c->type), "%s", cs->type);
+        c->affinity = type_affinity(c->type);
+        c->primary_key = cs->primary_key;
+        c->not_null = cs->not_null;
+        c->unique = cs->unique;
+        c->autoincrement = cs->autoincrement;
+        val_init(&c->defval);
+        if (cs->has_default) {
+            c->has_default = 1;
+            val_copy(&c->defval, &cs->defval);
+        }
+        if (cs->primary_key) {
+            npk++;
+            pkcol = i;
+        }
+    }
+    if (npk > 1) {
+        db_set_err(db, CSQLITE_ERROR, "table %s has more than one primary key", t->name);
+        for (int i = 0; i < t->ncols; i++) val_free(&t->cols[i].defval);
+        t->used = 0;
+        return -1;
+    }
+    if (npk == 1) {
+        t->cols[pkcol].not_null = 1;
+        if (t->cols[pkcol].affinity == AFF_INT) {
+            t->has_rowid_pk = 1;
+            t->rowid_pk_col = pkcol;
+        }
+    }
+    uint32_t root = 0;
+    if (btree_create(&db->pager, 0, &root) != 0) {
+        db_set_err(db, CSQLITE_ERROR, "%s", db->pager.errmsg);
+        for (int i = 0; i < t->ncols; i++) val_free(&t->cols[i].defval);
+        t->used = 0;
+        return -1;
+    }
+    t->root = root;
+    t->next_rowid = 1;
+    t->used = 1;
+    if (schema_store_table(db, t) != 0) {
+        for (int i = 0; i < t->ncols; i++) val_free(&t->cols[i].defval);
+        t->used = 0;
+        return -1;
+    }
+    for (int i = 0; i < t->ncols; i++) {
+        int need = 0;
+        if (t->cols[i].unique && !(t->has_rowid_pk && t->rowid_pk_col == i)) need = 1;
+        if (t->cols[i].primary_key && !t->has_rowid_pk) need = 1;
+        if (!need) continue;
+        char iname[128];
+        snprintf(iname, sizeof(iname), "%s_%s_key", t->name, t->cols[i].name);
+        int cols[1];
+        cols[0] = i;
+        if (index_create_internal(db, t, iname, cols, 1, 1, 1) != 0) return -1;
+    }
+    return 0;
+}
+
+static int exec_create_index(csqlite *db, Statement *st) {
+    TableDef *t = schema_find_table(db, st->table);
+    if (t == (TableDef *)0) {
+        db_set_err(db, CSQLITE_ERROR, "no such table: %s", st->table);
+        return -1;
+    }
+    if (schema_find_index(db, st->name) != (IndexDef *)0) {
+        if (st->if_not_exists) return 0;
+        db_set_err(db, CSQLITE_ERROR, "index %s already exists", st->name);
+        return -1;
+    }
+    int cols[CSQL_MAX_COLS];
+    for (int i = 0; i < st->nicols; i++) {
+        int ci = table_find_column(t, st->icols[i]);
+        if (ci < 0) {
+            db_set_err(db, CSQLITE_ERROR, "table %s has no column named %s", t->name, st->icols[i]);
+            return -1;
+        }
+        cols[i] = ci;
+    }
+    return index_create_internal(db, t, st->name, cols, st->nicols, st->unique, 0);
+}
+
+static int exec_drop_table(csqlite *db, Statement *st) {
+    TableDef *t = schema_find_table(db, st->name);
+    if (t == (TableDef *)0) {
+        if (st->if_exists) return 0;
+        db_set_err(db, CSQLITE_ERROR, "no such table: %s", st->name);
+        return -1;
+    }
+    int tidx = (int)(t - db->tables);
+    for (int i = 0; i < db->nindexes; i++) {
+        if (db->indexes[i].used && db->indexes[i].table_idx == tidx) {
+            if (catalog_delete_row(db, db->indexes[i].cat_rowid) != 0) return -1;
+            db->indexes[i].used = 0;
+        }
+    }
+    if (catalog_delete_row(db, t->cat_rowid) != 0) return -1;
+    for (int i = 0; i < t->ncols; i++) val_free(&t->cols[i].defval);
+    t->used = 0;
+    return 0;
+}
+
+static int exec_drop_index(csqlite *db, Statement *st) {
+    IndexDef *ix = schema_find_index(db, st->name);
+    if (ix == (IndexDef *)0) {
+        if (st->if_exists) return 0;
+        db_set_err(db, CSQLITE_ERROR, "no such index: %s", st->name);
+        return -1;
+    }
+    if (catalog_delete_row(db, ix->cat_rowid) != 0) return -1;
+    ix->used = 0;
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* DML                                                                 */
+/* ------------------------------------------------------------------ */
+
+static void free_val_array(Val *vals, int n) {
+    for (int i = 0; i < n; i++) val_free(&vals[i]);
+}
+
+static int exec_insert(csqlite *db, Statement *st, Val *binds, int nbinds) {
+    TableDef *t = schema_find_table(db, st->table);
+    if (t == (TableDef *)0) {
+        db_set_err(db, CSQLITE_ERROR, "no such table: %s", st->table);
+        return -1;
+    }
+    int colmap[CSQL_MAX_COLS];
+    for (int i = 0; i < CSQL_MAX_COLS; i++) colmap[i] = -1;
+    int expected = t->ncols;
+    if (st->nicols > 0) {
+        for (int j = 0; j < st->nicols; j++) {
+            int ci = table_find_column(t, st->icols[j]);
+            if (ci < 0) {
+                db_set_err(db, CSQLITE_ERROR, "table %s has no column named %s", t->name, st->icols[j]);
+                return -1;
+            }
+            if (colmap[ci] >= 0) {
+                db_set_err(db, CSQLITE_ERROR, "duplicate column name: %s", st->icols[j]);
+                return -1;
+            }
+            colmap[ci] = j;
+        }
+        expected = st->nicols;
+    } else {
+        for (int i = 0; i < t->ncols; i++) colmap[i] = i;
+    }
+    EvalCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.db = db;
+    ctx.binds = binds;
+    ctx.nbinds = nbinds;
+    Buf rec = Buf();
+    int64_t changes = 0;
+    int rc = 0;
+    for (int r = 0; r < st->nrows && rc == 0; r++) {
+        if (st->row_counts[r] != expected) {
+            db_set_err(db, CSQLITE_ERROR, "table %s has %d columns but %d values were supplied", t->name,
+                       expected, st->row_counts[r]);
+            rc = -1;
+            break;
+        }
+        Val row[CSQL_MAX_COLS];
+        for (int i = 0; i < t->ncols; i++) val_init(&row[i]);
+        for (int c = 0; c < t->ncols; c++) {
+            int vpos = colmap[c];
+            if (vpos >= 0) {
+                if (expr_eval(st->rows[r][vpos], &ctx, &row[c]) != 0) {
+                    db_set_err(db, ctx.errcode ? ctx.errcode : CSQLITE_ERROR, "%s", ctx.errmsg);
+                    rc = -1;
+                    break;
+                }
+                val_apply_affinity(&row[c], t->cols[c].affinity);
+            } else if (t->cols[c].has_default) {
+                val_copy(&row[c], &t->cols[c].defval);
+                val_apply_affinity(&row[c], t->cols[c].affinity);
+            }
+        }
+        if (rc != 0) {
+            free_val_array(row, t->ncols);
+            break;
+        }
+        int64_t rowid = 0;
+        if (t->has_rowid_pk) {
+            int pc = t->rowid_pk_col;
+            if (row[pc].type == VT_NULL) {
+                rowid = t->next_rowid;
+                val_set_int(&row[pc], rowid);
+            } else {
+                rowid = val_to_int(&row[pc]);
+                val_set_int(&row[pc], rowid);
+            }
+        } else {
+            rowid = t->next_rowid;
+        }
+        for (int c = 0; c < t->ncols; c++) {
+            int must = t->cols[c].not_null || (t->has_rowid_pk && t->rowid_pk_col == c);
+            if (must && row[c].type == VT_NULL) {
+                db_set_err(db, CSQLITE_ERROR, "NOT NULL constraint failed: %s.%s", t->name, t->cols[c].name);
+                rc = -1;
+                break;
+            }
+        }
+        if (rc != 0) {
+            free_val_array(row, t->ncols);
+            break;
+        }
+        /* uniqueness for non-rowid-pk/unique indexes */
+        for (int i = 0; i < db->nindexes && rc == 0; i++) {
+            IndexDef *ix = &db->indexes[i];
+            if (!ix->used || !ix->unique || ix->table_idx != (int)(t - db->tables)) continue;
+            if (index_unique_violation(db, ix, row, INT64_MIN)) {
+                db_set_err(db, CSQLITE_ERROR, "UNIQUE constraint failed: %s.%s", t->name,
+                           t->cols[ix->cols[0]].name);
+                rc = -1;
+            }
+        }
+        if (rc != 0) {
+            free_val_array(row, t->ncols);
+            break;
+        }
+        int ins = table_insert_row(db, t, rowid, row, &rec);
+        if (ins == 1) {
+            if (t->has_rowid_pk)
+                db_set_err(db, CSQLITE_ERROR, "UNIQUE constraint failed: %s.%s", t->name,
+                           t->cols[t->rowid_pk_col].name);
+            else
+                db_set_err(db, CSQLITE_ERROR, "UNIQUE constraint failed: %s.rowid", t->name);
+            rc = -1;
+        } else if (ins < 0) {
+            rc = -1;
+        }
+        for (int i = 0; i < db->nindexes && rc == 0; i++) {
+            IndexDef *ix = &db->indexes[i];
+            if (!ix->used || ix->table_idx != (int)(t - db->tables)) continue;
+            if (index_insert_row(db, ix, t, row, rowid) != 0) rc = -1;
+        }
+        if (rc == 0) {
+            if (rowid >= t->next_rowid) t->next_rowid = rowid + 1;
+            db->last_insert_rowid = rowid;
+            changes++;
+        }
+        free_val_array(row, t->ncols);
+    }
+    rec.drop();
+    if (rc != 0) return -1;
+    db->changes = (int)changes;
+    db->total_changes += (int)changes;
+    return 0;
+}
+
+typedef struct MatchSet {
+    int n;
+    int cap;
+    int64_t *rowids;
+    Val **rows;
+    int ncols;
+} MatchSet;
+
+static void matchset_free(MatchSet *ms) {
+    for (int i = 0; i < ms->n; i++) {
+        free_val_array(ms->rows[i], ms->ncols);
+        free(ms->rows[i]);
+    }
+    free(ms->rows);
+    free(ms->rowids);
+    ms->rows = (Val **)0;
+    ms->rowids = (int64_t *)0;
+    ms->n = 0;
+}
+
+static int matchset_add(MatchSet *ms, int64_t rowid, Val *vals, int ncols) {
+    if (ms->n == ms->cap) {
+        int ncap = ms->cap == 0 ? 32 : ms->cap * 2;
+        int64_t *nr = (int64_t *)malloc(sizeof(int64_t) * (size_t)ncap);
+        Val **nv = (Val **)malloc(sizeof(Val *) * (size_t)ncap);
+        if (nr == (int64_t *)0 || nv == (Val **)0) abort();
+        if (ms->n > 0) {
+            memcpy(nr, ms->rowids, (size_t)ms->n * sizeof(int64_t));
+            memcpy(nv, ms->rows, (size_t)ms->n * sizeof(Val *));
+        }
+        free(ms->rowids);
+        free(ms->rows);
+        ms->rowids = nr;
+        ms->rows = nv;
+        ms->cap = ncap;
+    }
+    Val *copy = (Val *)malloc(sizeof(Val) * (size_t)ncols);
+    if (copy == (Val *)0) abort();
+    for (int i = 0; i < ncols; i++) val_copy_raw(&copy[i], &vals[i]);
+    ms->rows[ms->n] = copy;
+    ms->rowids[ms->n] = rowid;
+    ms->n++;
+    return 0;
+}
+
+/* True when the expression names a table's rowid (the rowid alias column or
+ * the bare `rowid` keyword). */
+static int expr_is_rowid_col(TableDef *t, Expr *e) {
+    if (e->kind != EX_COL) return 0;
+    if (e->is_rowid) return 1;
+    if (e->table != (char *)0 && !str_ieq(e->table, t->name)) return 0;
+    if (t->has_rowid_pk && str_ieq(e->name, t->cols[t->rowid_pk_col].name)) return 1;
+    if (table_find_column(t, e->name) >= 0) return 0;
+    return str_ieq(e->name, "rowid");
+}
+
+static int table_scan_matches(csqlite *db, TableDef *t, Expr *where, Val *binds, int nbinds, MatchSet *ms) {
+    memset(ms, 0, sizeof(MatchSet));
+    ms->ncols = t->ncols;
+    EvalCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.db = db;
+    ctx.binds = binds;
+    ctx.nbinds = nbinds;
+    Scope sc;
+    memset(&sc, 0, sizeof(sc));
+    sc.db = db;
+    scope_add(&sc, t, t->name);
+    ctx.scope = &sc;
+    BTree tb = table_tree(db, t);
+    /* Fast path: `WHERE <rowid> = <constant>` seeks the table B-tree once
+     * instead of scanning every row.  The full WHERE clause still runs on
+     * the row that was found. */
+    if (where != (Expr *)0 && where->kind == EX_BINARY && where->op == OP_EQ) {
+        Expr *rhs = (Expr *)0;
+        if (expr_is_rowid_col(t, where->a)) rhs = where->b;
+        else if (expr_is_rowid_col(t, where->b)) rhs = where->a;
+        if (rhs != (Expr *)0 && !expr_has_columns(rhs) && !expr_has_agg(rhs)) {
+            Val kv;
+            val_init(&kv);
+            int er = expr_eval(rhs, &ctx, &kv);
+            if (er == 0) {
+                int rc = 0;
+                if (kv.type != VT_NULL) {
+                    int64_t rid = val_to_int(&kv);
+                    const uint8_t *rec = (const uint8_t *)0;
+                    int rl = 0;
+                    int f = btree_find_rowid(&db->pager, &tb, rid, &rec, &rl);
+                    if (f < 0) {
+                        db_set_err(db, CSQLITE_ERROR, "%s", db->pager.errmsg);
+                        rc = -1;
+                    } else if (f == 1) {
+                        Val row[CSQL_MAX_COLS];
+                        if (record_decode(rec, rl, t->ncols, row) != 0) {
+                            db_set_err(db, CSQLITE_ERROR, "corrupt row record in table %s", t->name);
+                            rc = -1;
+                        } else {
+                            ctx.vals = row;
+                            ctx.rowids[0] = rid;
+                            Val cond;
+                            val_init(&cond);
+                            if (expr_eval(where, &ctx, &cond) != 0) {
+                                db_set_err(db, ctx.errcode ? ctx.errcode : CSQLITE_ERROR, "%s", ctx.errmsg);
+                                rc = -1;
+                            } else if (val_truthy(&cond)) {
+                                matchset_add(ms, rid, row, t->ncols);
+                            }
+                            val_free(&cond);
+                            free_val_array(row, t->ncols);
+                        }
+                    }
+                }
+                val_free(&kv);
+                return rc;
+            }
+            val_free(&kv);
+        }
+    }
+    BCursor c;
+    c.t = &tb;
+    if (bc_first(&c) != 0) {
+        db_set_err(db, CSQLITE_ERROR, "%s", db->pager.errmsg);
+        return -1;
+    }
+    Val row[CSQL_MAX_COLS];
+    int rc = 0;
+    while (c.valid && rc == 0) {
+        int kl = 0;
+        const uint8_t *k = bc_key(&c, &kl);
+        int64_t rowid = (int64_t)get_be64(k);
+        int rl = 0;
+        const uint8_t *rec = bc_val(&c, &rl);
+        if (record_decode(rec, rl, t->ncols, row) != 0) {
+            db_set_err(db, CSQLITE_ERROR, "corrupt row record in table %s", t->name);
+            rc = -1;
+            break;
+        }
+        int keep = 1;
+        if (where != (Expr *)0) {
+            ctx.vals = row;
+            ctx.rowids[0] = rowid;
+            Val cond;
+            val_init(&cond);
+            if (expr_eval(where, &ctx, &cond) != 0) {
+                db_set_err(db, ctx.errcode ? ctx.errcode : CSQLITE_ERROR, "%s", ctx.errmsg);
+                rc = -1;
+            } else {
+                keep = val_truthy(&cond);
+            }
+            val_free(&cond);
+        }
+        if (rc == 0 && keep) matchset_add(ms, rowid, row, t->ncols);
+        free_val_array(row, t->ncols);
+        bc_next(&c);
+    }
+    return rc;
+}
+
+static int exec_update(csqlite *db, Statement *st, Val *binds, int nbinds) {
+    TableDef *t = schema_find_table(db, st->table);
+    if (t == (TableDef *)0) {
+        db_set_err(db, CSQLITE_ERROR, "no such table: %s", st->table);
+        return -1;
+    }
+    int setcols[CSQL_MAX_COLS];
+    for (int i = 0; i < st->nsets; i++) {
+        int ci = table_find_column(t, st->set_cols[i]);
+        if (ci < 0) {
+            db_set_err(db, CSQLITE_ERROR, "no such column: %s", st->set_cols[i]);
+            return -1;
+        }
+        setcols[i] = ci;
+    }
+    Scope sc;
+    memset(&sc, 0, sizeof(sc));
+    sc.db = db;
+    scope_add(&sc, t, t->name);
+    EvalCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.db = db;
+    ctx.scope = &sc;
+    ctx.binds = binds;
+    ctx.nbinds = nbinds;
+    MatchSet ms;
+    if (table_scan_matches(db, t, st->where, binds, nbinds, &ms) != 0) {
+        matchset_free(&ms);
+        return -1;
+    }
+    Buf rec = Buf();
+    int rc = 0;
+    int64_t changes = 0;
+    for (int r = 0; r < ms.n && rc == 0; r++) {
+        Val newvals[CSQL_MAX_COLS];
+        for (int i = 0; i < t->ncols; i++) val_copy_raw(&newvals[i], &ms.rows[r][i]);
+        ctx.vals = ms.rows[r];
+        ctx.rowids[0] = ms.rowids[r];
+        for (int i = 0; i < st->nsets && rc == 0; i++) {
+            Val nv;
+            val_init(&nv);
+            if (expr_eval(st->set_exprs[i], &ctx, &nv) != 0) {
+                db_set_err(db, ctx.errcode ? ctx.errcode : CSQLITE_ERROR, "%s", ctx.errmsg);
+                val_free(&nv);
+                rc = -1;
+                break;
+            }
+            val_free(&newvals[setcols[i]]);
+            val_apply_affinity(&nv, t->cols[setcols[i]].affinity);
+            newvals[setcols[i]] = nv;
+        }
+        if (rc == 0) {
+            for (int c = 0; c < t->ncols; c++) {
+                int must = t->cols[c].not_null || (t->has_rowid_pk && t->rowid_pk_col == c);
+                if (must && newvals[c].type == VT_NULL) {
+                    db_set_err(db, CSQLITE_ERROR, "NOT NULL constraint failed: %s.%s", t->name, t->cols[c].name);
+                    rc = -1;
+                    break;
+                }
+            }
+        }
+        int64_t oldrowid = ms.rowids[r];
+        int64_t newrowid = oldrowid;
+        if (rc == 0 && t->has_rowid_pk) {
+            int pc = t->rowid_pk_col;
+            newrowid = val_to_int(&newvals[pc]);
+            if (newrowid == 0 && newvals[pc].type == VT_NULL) newrowid = oldrowid;
+            val_set_int(&newvals[pc], newrowid);
+        }
+        if (rc == 0) {
+            for (int i = 0; i < db->nindexes && rc == 0; i++) {
+                IndexDef *ix = &db->indexes[i];
+                if (!ix->used || !ix->unique || ix->table_idx != (int)(t - db->tables)) continue;
+                if (index_unique_violation(db, ix, newvals, oldrowid)) {
+                    db_set_err(db, CSQLITE_ERROR, "UNIQUE constraint failed: %s.%s", t->name,
+                               t->cols[ix->cols[0]].name);
+                    rc = -1;
+                }
+            }
+        }
+        if (rc == 0 && newrowid != oldrowid) {
+            const uint8_t *existing = (const uint8_t *)0;
+            int elen = 0;
+            BTree tb0 = table_tree(db, t);
+            int f = btree_find_rowid(&db->pager, &tb0, newrowid, &existing, &elen);
+            if (f == 1) {
+                db_set_err(db, CSQLITE_ERROR, "UNIQUE constraint failed: %s.%s", t->name,
+                           t->cols[t->rowid_pk_col].name);
+                rc = -1;
+            } else if (f < 0) {
+                db_set_err(db, CSQLITE_ERROR, "%s", db->pager.errmsg);
+                rc = -1;
+            }
+        }
+        if (rc == 0) {
+            for (int i = 0; i < db->nindexes && rc == 0; i++) {
+                IndexDef *ix = &db->indexes[i];
+                if (!ix->used || ix->table_idx != (int)(t - db->tables)) continue;
+                if (index_delete_row(db, ix, ms.rows[r], oldrowid) != 0) rc = -1;
+            }
+            if (rc == 0 && table_delete_row(db, t, oldrowid) != 0) rc = -1;
+            if (rc == 0) {
+                int ins = table_insert_row(db, t, newrowid, newvals, &rec);
+                if (ins == 1) {
+                    db_set_err(db, CSQLITE_ERROR, "UNIQUE constraint failed: %s.rowid", t->name);
+                    rc = -1;
+                } else if (ins < 0) {
+                    rc = -1;
+                }
+            }
+            for (int i = 0; i < db->nindexes && rc == 0; i++) {
+                IndexDef *ix = &db->indexes[i];
+                if (!ix->used || ix->table_idx != (int)(t - db->tables)) continue;
+                if (index_insert_row(db, ix, t, newvals, newrowid) != 0) rc = -1;
+            }
+            if (rc == 0) {
+                if (newrowid >= t->next_rowid) t->next_rowid = newrowid + 1;
+                changes++;
+            }
+        }
+        free_val_array(newvals, t->ncols);
+    }
+    rec.drop();
+    matchset_free(&ms);
+    if (rc != 0) return -1;
+    db->changes = (int)changes;
+    db->total_changes += (int)changes;
+    return 0;
+}
+
+static int exec_delete(csqlite *db, Statement *st, Val *binds, int nbinds) {
+    TableDef *t = schema_find_table(db, st->table);
+    if (t == (TableDef *)0) {
+        db_set_err(db, CSQLITE_ERROR, "no such table: %s", st->table);
+        return -1;
+    }
+    MatchSet ms;
+    if (table_scan_matches(db, t, st->where, binds, nbinds, &ms) != 0) {
+        matchset_free(&ms);
+        return -1;
+    }
+    int rc = 0;
+    for (int r = 0; r < ms.n && rc == 0; r++) {
+        for (int i = 0; i < db->nindexes && rc == 0; i++) {
+            IndexDef *ix = &db->indexes[i];
+            if (!ix->used || ix->table_idx != (int)(t - db->tables)) continue;
+            if (index_delete_row(db, ix, ms.rows[r], ms.rowids[r]) != 0) rc = -1;
+        }
+        if (rc == 0 && table_delete_row(db, t, ms.rowids[r]) != 0) rc = -1;
+    }
+    int changed = ms.n;
+    matchset_free(&ms);
+    if (rc != 0) return -1;
+    db->changes = changed;
+    db->total_changes += changed;
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Transactions, statement execution and preparing                     */
+/* ------------------------------------------------------------------ */
+
+static void stmt_free_rows(csqlite_stmt *stmt) {
+    if (stmt->rows != (Val **)0) {
+        for (int i = 0; i < stmt->nrows; i++) {
+            if (stmt->rows[i] != (Val *)0) {
+                for (int c = 0; c < stmt->ncols; c++) val_free(&stmt->rows[i][c]);
+                free(stmt->rows[i]);
+            }
+        }
+        free(stmt->rows);
+    }
+    stmt->rows = (Val **)0;
+    stmt->nrows = 0;
+    stmt->cur_row = (Val *)0;
+    stmt->cur_idx = -1;
+}
+
+static int db_stmt_begin(csqlite *db, int is_write) {
+    int timeout = db->pager.busy_timeout_ms;
+    if (is_write && db->pager.readonly) {
+        db_set_err(db, CSQLITE_READONLY, "attempt to write a readonly database");
+        return -1;
+    }
+    if (db->in_explicit) {
+        if (is_write && db->pager.lock_mode != 2) {
+            if (pager_lock(&db->pager, 2, timeout) != 0) {
+                db_set_err(db, CSQLITE_BUSY, "%s", db->pager.errmsg);
+                return -1;
+            }
+            int changed = pager_refresh(&db->pager);
+            if (changed < 0) {
+                db_set_err(db, CSQLITE_ERROR, "%s", db->pager.errmsg);
+                return -1;
+            }
+            if (changed == 1) {
+                db->pager.txn_base_npages = db->pager.npages;
+                db->pager.ndirty = 0;
+                if (db_load_schema(db) != 0) return -1;
+            }
+        }
+        return 0;
+    }
+    if (pager_lock(&db->pager, is_write ? 2 : 1, timeout) != 0) {
+        db_set_err(db, CSQLITE_BUSY, "%s", db->pager.errmsg);
+        return -1;
+    }
+    int changed = pager_refresh(&db->pager);
+    if (changed < 0) {
+        pager_unlock(&db->pager);
+        db_set_err(db, CSQLITE_ERROR, "%s", db->pager.errmsg);
+        return -1;
+    }
+    if (changed == 1 && db_load_schema(db) != 0) {
+        pager_unlock(&db->pager);
+        return -1;
+    }
+    pager_begin(&db->pager);
+    return 0;
+}
+
+static int db_stmt_end(csqlite *db, int ok) {
+    if (db->in_explicit) {
+        if (!ok) {
+            pager_rollback(&db->pager);
+            pager_unlock(&db->pager);
+            db->in_explicit = 0;
+            db_load_schema(db);
+        }
+        return 0;
+    }
+    int rc = 0;
+    if (ok) {
+        if (pager_commit(&db->pager) != 0) {
+            db_set_err(db, CSQLITE_ERROR, "%s", db->pager.errmsg);
+            pager_rollback(&db->pager);
+            rc = -1;
+        }
+    } else {
+        pager_rollback(&db->pager);
+    }
+    pager_unlock(&db->pager);
+    if (!ok || rc != 0) db_load_schema(db);
+    return rc;
+}
+
+static int exec_begin(csqlite *db) {
+    if (db->in_explicit) {
+        db_set_err(db, CSQLITE_ERROR, "cannot start a transaction within a transaction");
+        return -1;
+    }
+    if (pager_lock(&db->pager, 1, db->pager.busy_timeout_ms) != 0) {
+        db_set_err(db, CSQLITE_BUSY, "%s", db->pager.errmsg);
+        return -1;
+    }
+    int changed = pager_refresh(&db->pager);
+    if (changed < 0 || (changed == 1 && db_load_schema(db) != 0)) {
+        pager_unlock(&db->pager);
+        if (changed < 0) db_set_err(db, CSQLITE_ERROR, "%s", db->pager.errmsg);
+        return -1;
+    }
+    pager_begin(&db->pager);
+    db->in_explicit = 1;
+    return 0;
+}
+
+static int exec_commit(csqlite *db) {
+    if (!db->in_explicit) {
+        db_set_err(db, CSQLITE_ERROR, "cannot commit - no transaction is active");
+        return -1;
+    }
+    if (db->pager.txn_write && pager_commit(&db->pager) != 0) {
+        db_set_err(db, CSQLITE_ERROR, "%s", db->pager.errmsg);
+        pager_rollback(&db->pager);
+        pager_unlock(&db->pager);
+        db->in_explicit = 0;
+        db_load_schema(db);
+        return -1;
+    }
+    db->pager.in_txn = 0;
+    pager_unlock(&db->pager);
+    db->in_explicit = 0;
+    return 0;
+}
+
+static int exec_rollback(csqlite *db) {
+    if (!db->in_explicit) {
+        db_set_err(db, CSQLITE_ERROR, "cannot rollback - no transaction is active");
+        return -1;
+    }
+    pager_rollback(&db->pager);
+    pager_unlock(&db->pager);
+    db->in_explicit = 0;
+    db_load_schema(db);
+    return 0;
+}
+
+static int explain_rows(csqlite_stmt *stmt, SelectExec *sx) {
+    int cap = 8;
+    Val **rows = (Val **)malloc(sizeof(Val *) * (size_t)cap);
+    if (rows == (Val **)0) return -1;
+    int n = 0;
+    char line[512];
+    for (int d = 0; d < sx->sel->ntables; d++) {
+        TableAccess *ac = &sx->access[d];
+        const char *tname = sx->scope.tables[d]->name;
+        if (ac->kind == 0) {
+            snprintf(line, sizeof(line), "SCAN %s", tname);
+        } else if (ac->kind == 1) {
+            snprintf(line, sizeof(line), "SEARCH %s USING INTEGER PRIMARY KEY (rowid=?)", tname);
+        } else {
+            IndexDef *ix = &sx->db->indexes[ac->idx_pos];
+            Buf eb = Buf();
+            int eqc = 0;
+            for (int k = 0; k < ix->ncols; k++) {
+                if (table_has_cond(ac, ix->cols[k], OP_EQ)) {
+                    if (eqc > 0) eb.append_ch(',');
+                    eb.printf("%s=?", sx->scope.tables[d]->cols[ix->cols[k]].name);
+                    eqc++;
+                } else {
+                    if (table_has_range(ac, ix->cols[k])) {
+                        if (eqc > 0) eb.append_ch(',');
+                        eb.printf("%s>?", sx->scope.tables[d]->cols[ix->cols[k]].name);
+                        eqc++;
+                    }
+                    break;
+                }
+            }
+            snprintf(line, sizeof(line), "SEARCH %s USING INDEX %s (%s)", tname, ix->name, eb.cstr());
+            eb.drop();
+        }
+        Val *rv = (Val *)malloc(sizeof(Val));
+        if (rv == (Val *)0) abort();
+        val_init(rv);
+        val_set_text(rv, line);
+        if (n == cap) {
+            int ncap = cap * 2;
+            Val **nr = (Val **)malloc(sizeof(Val *) * (size_t)ncap);
+            if (nr == (Val **)0) abort();
+            memcpy(nr, rows, (size_t)n * sizeof(Val *));
+            free(rows);
+            rows = nr;
+            cap = ncap;
+        }
+        rows[n] = rv;
+        n++;
+    }
+    if (sx->sel->ngroup > 0) {
+        Val *rv = (Val *)malloc(sizeof(Val));
+        if (rv == (Val *)0) abort();
+        val_init(rv);
+        val_set_text(rv, "USE TEMP B-TREE FOR GROUP BY");
+        if (n == cap) {
+            int ncap = cap * 2;
+            Val **nr = (Val **)malloc(sizeof(Val *) * (size_t)ncap);
+            memcpy(nr, rows, (size_t)n * sizeof(Val *));
+            free(rows);
+            rows = nr;
+            cap = ncap;
+        }
+        rows[n] = rv;
+        n++;
+    }
+    if (sx->norder > 0) {
+        Val *rv = (Val *)malloc(sizeof(Val));
+        if (rv == (Val *)0) abort();
+        val_init(rv);
+        val_set_text(rv, "USE TEMP B-TREE FOR ORDER BY");
+        if (n == cap) {
+            int ncap = cap * 2;
+            Val **nr = (Val **)malloc(sizeof(Val *) * (size_t)ncap);
+            memcpy(nr, rows, (size_t)n * sizeof(Val *));
+            free(rows);
+            rows = nr;
+            cap = ncap;
+        }
+        rows[n] = rv;
+        n++;
+    }
+    if (sx->sel->distinct) {
+        Val *rv = (Val *)malloc(sizeof(Val));
+        if (rv == (Val *)0) abort();
+        val_init(rv);
+        val_set_text(rv, "USE TEMP B-TREE FOR DISTINCT");
+        if (n == cap) {
+            int ncap = cap * 2;
+            Val **nr = (Val **)malloc(sizeof(Val *) * (size_t)ncap);
+            memcpy(nr, rows, (size_t)n * sizeof(Val *));
+            free(rows);
+            rows = nr;
+            cap = ncap;
+        }
+        rows[n] = rv;
+        n++;
+    }
+    stmt->rows = rows;
+    stmt->nrows = n;
+    return 0;
+}
+
+static int exec_pragma(csqlite *db, Statement *st, csqlite_stmt *res) {
+    const char *name = st->pragma;
+    const char *val = st->pragma_value;
+    if (str_ieq(name, "synchronous")) {
+        if (val != (char *)0) {
+            if (str_ieq(val, "OFF") || strcmp(val, "0") == 0) db->pager.sync_mode = 0;
+            else db->pager.sync_mode = 1;
+        }
+        return 0;
+    }
+    if (str_ieq(name, "journal_mode")) {
+        Val *rv = (Val *)malloc(sizeof(Val));
+        if (rv == (Val *)0) return -1;
+        val_init(rv);
+        val_set_text(rv, "delete");
+        Val **rows = (Val **)malloc(sizeof(Val *));
+        rows[0] = rv;
+        res->rows = rows;
+        res->nrows = 1;
+        return 0;
+    }
+    if (str_ieq(name, "page_size")) {
+        Val *rv = (Val *)malloc(sizeof(Val));
+        if (rv == (Val *)0) return -1;
+        val_init(rv);
+        val_set_int(rv, CSQL_PAGE_SIZE);
+        Val **rows = (Val **)malloc(sizeof(Val *));
+        rows[0] = rv;
+        res->rows = rows;
+        res->nrows = 1;
+        return 0;
+    }
+    if (str_ieq(name, "foreign_keys")) {
+        Val *rv = (Val *)malloc(sizeof(Val));
+        if (rv == (Val *)0) return -1;
+        val_init(rv);
+        val_set_int(rv, 0);
+        Val **rows = (Val **)malloc(sizeof(Val *));
+        rows[0] = rv;
+        res->rows = rows;
+        res->nrows = 1;
+        return 0;
+    }
+    db_set_err(db, CSQLITE_ERROR, "unknown pragma: %s", name);
+    return -1;
+}
+
+static int stmt_execute(csqlite_stmt *stmt) {
+    csqlite *db = stmt->db;
+    Statement *st = stmt->ast;
+    db->errcode = 0;
+    db->errmsg[0] = 0;
+    stmt_free_rows(stmt);
+    if (st == (Statement *)0) return 0;
+    switch (st->kind) {
+    case ST_BEGIN:
+        return exec_begin(db);
+    case ST_COMMIT:
+        return exec_commit(db);
+    case ST_ROLLBACK:
+        return exec_rollback(db);
+    case ST_PRAGMA:
+        return exec_pragma(db, st, stmt);
+    case ST_SELECT: {
+        if (db_stmt_begin(db, 0) != 0) return -1;
+        SelectExec sx;
+        if (select_build(&sx, db, st, stmt->binds, stmt->nbinds) != 0) {
+            db_set_err(db, sx.errcode ? sx.errcode : CSQLITE_ERROR, "%s", sx.errmsg);
+            db_stmt_end(db, 0);
+            return -1;
+        }
+        int rc = 0;
+        if (st->explain) {
+            if (explain_rows(stmt, &sx) != 0) {
+                db_set_err(db, CSQLITE_ERROR, "out of memory");
+                rc = -1;
+            }
+        } else {
+            Val **rows = (Val **)0;
+            int nrows = 0;
+            rc = select_run(&sx, &rows, &nrows, stmt->col_names, stmt->ncols);
+            if (rc != 0) db_set_err(db, sx.errcode ? sx.errcode : CSQLITE_ERROR, "%s", sx.errmsg);
+            else {
+                stmt->rows = rows;
+                stmt->nrows = nrows;
+            }
+        }
+        db_stmt_end(db, rc == 0 ? 1 : 0);
+        return rc;
+    }
+    default: {
+        if (db_stmt_begin(db, 1) != 0) return -1;
+        db->changes = 0;
+        int rc = 0;
+        if (st->kind == ST_INSERT) rc = exec_insert(db, st, stmt->binds, stmt->nbinds);
+        else if (st->kind == ST_UPDATE) rc = exec_update(db, st, stmt->binds, stmt->nbinds);
+        else if (st->kind == ST_DELETE) rc = exec_delete(db, st, stmt->binds, stmt->nbinds);
+        else if (st->kind == ST_CREATE_TABLE) rc = exec_create_table(db, st);
+        else if (st->kind == ST_CREATE_INDEX) rc = exec_create_index(db, st);
+        else if (st->kind == ST_DROP_TABLE) rc = exec_drop_table(db, st);
+        else if (st->kind == ST_DROP_INDEX) rc = exec_drop_index(db, st);
+        else rc = -1;
+        if (rc != 0) {
+            db_stmt_end(db, 0);
+            return -1;
+        }
+        if (db_stmt_end(db, 1) != 0) return -1;
+        return 0;
+    }
+    }
+}
+
+static char *expr_label(AstArena *arena, Expr *e, const char *sql) {
+    if (e->kind == EX_COL && e->name != (char *)0) return ast_arena_dup_str(arena, e->name);
+    int a = e->start;
+    int b = e->end;
+    int len = (int)strlen(sql);
+    if (a < 0) a = 0;
+    if (b > len) b = len;
+    if (b < a) b = a;
+    while (a < b && isspace((unsigned char)sql[a])) a++;
+    while (b > a && isspace((unsigned char)sql[b - 1])) b--;
+    return ast_arena_dup(arena, sql + a, (size_t)(b - a));
+}
+
+static int expand_select_stars(csqlite *db, Statement *st, AstArena *arena, char *err, int errlen) {
+    SelectStmt *sel = st->sel;
+    TableDef *tabs[CSQL_MAX_JOIN];
+    int nt = sel->ntables;
+    if (nt > CSQL_MAX_JOIN) {
+        snprintf(err, (size_t)errlen, "too many tables in join");
+        return -1;
+    }
+    for (int i = 0; i < nt; i++) {
+        tabs[i] = schema_find_table(db, sel->tables[i].name);
+        if (tabs[i] == (TableDef *)0) {
+            snprintf(err, (size_t)errlen, "no such table: %s", sel->tables[i].name);
+            return -1;
+        }
+    }
+    int has_star = 0;
+    for (int i = 0; i < sel->nitems; i++) {
+        if (sel->items[i].star) has_star = 1;
+    }
+    if (!has_star) return 0;
+    if (nt == 0) {
+        snprintf(err, (size_t)errlen, "no tables specified");
+        return -1;
+    }
+    int newn = 0;
+    for (int i = 0; i < sel->nitems; i++) {
+        SelectItem *it = &sel->items[i];
+        if (!it->star) {
+            newn++;
+        } else if (it->star == 1) {
+            for (int d = 0; d < nt; d++) newn += tabs[d]->ncols;
+        } else {
+            int found = -1;
+            for (int d = 0; d < nt; d++) {
+                const char *al = sel->tables[d].alias != (char *)0 ? sel->tables[d].alias : tabs[d]->name;
+                if (str_ieq(al, it->star_table) || str_ieq(tabs[d]->name, it->star_table)) found = d;
+            }
+            if (found < 0) {
+                snprintf(err, (size_t)errlen, "no such table: %s", it->star_table);
+                return -1;
+            }
+            newn += tabs[found]->ncols;
+        }
+    }
+    SelectItem *ni = (SelectItem *)ast_arena_alloc(arena, sizeof(SelectItem) * (size_t)(newn > 0 ? newn : 1));
+    if (ni == (SelectItem *)0) abort();
+    memset(ni, 0, sizeof(SelectItem) * (size_t)(newn > 0 ? newn : 1));
+    int k = 0;
+    for (int i = 0; i < sel->nitems; i++) {
+        SelectItem *it = &sel->items[i];
+        if (!it->star) {
+            ni[k] = *it;
+            k++;
+            continue;
+        }
+        int d0 = 0;
+        int d1 = nt;
+        if (it->star == 2) {
+            for (int d = 0; d < nt; d++) {
+                const char *al = sel->tables[d].alias != (char *)0 ? sel->tables[d].alias : tabs[d]->name;
+                if (str_ieq(al, it->star_table) || str_ieq(tabs[d]->name, it->star_table)) {
+                    d0 = d;
+                    d1 = d + 1;
+                }
+            }
+        }
+        for (int d = d0; d < d1; d++) {
+            for (int c = 0; c < tabs[d]->ncols; c++) {
+                Expr *e = (Expr *)ast_arena_alloc(arena, sizeof(Expr));
+                memset(e, 0, sizeof(Expr));
+                e->kind = EX_COL;
+                e->name = ast_arena_dup_str(arena, tabs[d]->cols[c].name);
+                e->tbl_idx = d;
+                e->col_idx = c;
+                e->resolved = 1;
+                e->agg_slot = -1;
+                e->start = 0;
+                e->end = 0;
+                ni[k].expr = e;
+                ni[k].alias = ast_arena_dup_str(arena, tabs[d]->cols[c].name);
+                k++;
+            }
+        }
+    }
+    sel->items = ni;
+    sel->nitems = newn;
+    return 0;
+}
+
+static int prepare_validate(csqlite *db, Statement *st, csqlite_stmt *stmt, char *err, int errlen) {
+    stmt->ncols = 0;
+    stmt->col_names = (char **)0;
+    switch (st->kind) {
+    case ST_SELECT: {
+        if (expand_select_stars(db, st, &stmt->arena, err, errlen) != 0) return -1;
+        SelectExec sx;
+        if (select_build(&sx, db, st, (Val *)0, 0) != 0) {
+            snprintf(err, (size_t)errlen, "%s", sx.errmsg);
+            return -1;
+        }
+        if (st->explain) {
+            stmt->ncols = 1;
+            stmt->col_names = (char **)ast_arena_alloc(&stmt->arena, sizeof(char *));
+            stmt->col_names[0] = ast_arena_dup_str(&stmt->arena, "plan");
+        } else {
+            int nc = st->sel->nitems;
+            stmt->ncols = nc;
+            stmt->col_names = (char **)ast_arena_alloc(&stmt->arena, sizeof(char *) * (size_t)(nc > 0 ? nc : 1));
+            for (int i = 0; i < nc; i++) {
+                SelectItem *it = &st->sel->items[i];
+                if (it->alias != (char *)0) stmt->col_names[i] = it->alias;
+                else stmt->col_names[i] = expr_label(&stmt->arena, it->expr, stmt->sql != (char *)0 ? stmt->sql : "");
+            }
+        }
+        return 0;
+    }
+    case ST_INSERT: {
+        TableDef *t = schema_find_table(db, st->table);
+        if (t == (TableDef *)0) {
+            snprintf(err, (size_t)errlen, "no such table: %s", st->table);
+            return -1;
+        }
+        if (st->nicols > 0) {
+            for (int j = 0; j < st->nicols; j++) {
+                if (table_find_column(t, st->icols[j]) < 0) {
+                    snprintf(err, (size_t)errlen, "table %s has no column named %s", t->name, st->icols[j]);
+                    return -1;
+                }
+                for (int k = 0; k < j; k++) {
+                    if (str_ieq(st->icols[k], st->icols[j])) {
+                        snprintf(err, (size_t)errlen, "duplicate column name: %s", st->icols[j]);
+                        return -1;
+                    }
+                }
+            }
+        }
+        int expected = st->nicols > 0 ? st->nicols : t->ncols;
+        for (int r = 0; r < st->nrows; r++) {
+            if (st->row_counts[r] != expected) {
+                snprintf(err, (size_t)errlen, "table %s has %d columns but %d values were supplied", t->name,
+                         expected, st->row_counts[r]);
+                return -1;
+            }
+        }
+        EvalCtx vctx;
+        memset(&vctx, 0, sizeof(vctx));
+        vctx.db = db;
+        int hagg = 0;
+        for (int r = 0; r < st->nrows; r++) {
+            for (int v = 0; v < st->row_counts[r]; v++) {
+                Expr *e = st->rows[r][v];
+                if (expr_has_columns(e)) {
+                    snprintf(err, (size_t)errlen, "column references are not allowed in VALUES");
+                    return -1;
+                }
+                if (expr_prepare(e, (Scope *)0, &vctx, 0, &hagg) != 0) {
+                    snprintf(err, (size_t)errlen, "%s", vctx.errmsg);
+                    return -1;
+                }
+            }
+        }
+        return 0;
+    }
+    case ST_UPDATE:
+    case ST_DELETE: {
+        TableDef *t = schema_find_table(db, st->table);
+        if (t == (TableDef *)0) {
+            snprintf(err, (size_t)errlen, "no such table: %s", st->table);
+            return -1;
+        }
+        Scope sc;
+        memset(&sc, 0, sizeof(sc));
+        sc.db = db;
+        scope_add(&sc, t, t->name);
+        EvalCtx vctx;
+        memset(&vctx, 0, sizeof(vctx));
+        vctx.db = db;
+        vctx.scope = &sc;
+        int hagg = 0;
+        if (st->kind == ST_UPDATE) {
+            for (int i = 0; i < st->nsets; i++) {
+                if (table_find_column(t, st->set_cols[i]) < 0) {
+                    snprintf(err, (size_t)errlen, "no such column: %s", st->set_cols[i]);
+                    return -1;
+                }
+                if (expr_prepare(st->set_exprs[i], &sc, &vctx, 0, &hagg) != 0) {
+                    snprintf(err, (size_t)errlen, "%s", vctx.errmsg);
+                    return -1;
+                }
+            }
+        }
+        if (st->where != (Expr *)0) {
+            if (expr_prepare(st->where, &sc, &vctx, 0, &hagg) != 0) {
+                snprintf(err, (size_t)errlen, "%s", vctx.errmsg);
+                return -1;
+            }
+        }
+        return 0;
+    }
+    case ST_CREATE_INDEX: {
+        TableDef *t = schema_find_table(db, st->table);
+        if (t == (TableDef *)0) {
+            snprintf(err, (size_t)errlen, "no such table: %s", st->table);
+            return -1;
+        }
+        for (int i = 0; i < st->nicols; i++) {
+            if (table_find_column(t, st->icols[i]) < 0) {
+                snprintf(err, (size_t)errlen, "table %s has no column named %s", t->name, st->icols[i]);
+                return -1;
+            }
+        }
+        return 0;
+    }
+    case ST_CREATE_TABLE:
+    case ST_DROP_TABLE:
+    case ST_DROP_INDEX:
+    case ST_BEGIN:
+    case ST_COMMIT:
+    case ST_ROLLBACK:
+        return 0;
+    case ST_PRAGMA: {
+        if (str_ieq(st->pragma, "journal_mode") || str_ieq(st->pragma, "page_size") ||
+            str_ieq(st->pragma, "foreign_keys")) {
+            stmt->ncols = 1;
+            stmt->col_names = (char **)ast_arena_alloc(&stmt->arena, sizeof(char *));
+            stmt->col_names[0] = ast_arena_dup_str(&stmt->arena, st->pragma);
+        }
+        return 0;
+    }
+    default:
+        return 0;
+    }
+}
+
+static int prepare_at(csqlite *db, const char *sql, csqlite_stmt **out, const char **tail_out, char **errmsg) {
+    *out = (csqlite_stmt *)0;
+    csqlite_stmt *stmt = (csqlite_stmt *)calloc(1, sizeof(csqlite_stmt));
+    if (stmt == (csqlite_stmt *)0) {
+        if (errmsg != (char **)0) *errmsg = xstrdup("out of memory");
+        return CSQLITE_ERROR;
+    }
+    stmt->db = db;
+    stmt->cur_idx = -1;
+    ast_arena_init(&stmt->arena);
+    Statement *ast = (Statement *)0;
+    char err[512];
+    err[0] = 0;
+    const char *tail = sql;
+    if (sql_parse_statement(&stmt->arena, sql, &ast, &tail, err, sizeof(err)) != 0) {
+        db_set_err(db, CSQLITE_ERROR, "%s", err);
+        if (errmsg != (char **)0) *errmsg = xstrdup(err);
+        ast_arena_drop(&stmt->arena);
+        free(stmt);
+        if (tail_out != (const char **)0) *tail_out = tail;
+        return CSQLITE_ERROR;
+    }
+    if (tail_out != (const char **)0) *tail_out = tail;
+    if (ast == (Statement *)0) {
+        ast_arena_drop(&stmt->arena);
+        free(stmt);
+        return CSQLITE_OK;
+    }
+    stmt->ast = ast;
+    stmt->sql = xstrdup(sql);
+    stmt->nbinds = ast->nparams;
+    stmt->explain = ast->explain;
+    if (ast->nparams > 0) {
+        stmt->binds = (Val *)calloc((size_t)ast->nparams + 1u, sizeof(Val));
+        if (stmt->binds == (Val *)0) abort();
+        for (int i = 0; i < ast->nparams; i++) val_init(&stmt->binds[i]);
+    }
+    if (prepare_validate(db, ast, stmt, err, sizeof(err)) != 0) {
+        db_set_err(db, CSQLITE_ERROR, "%s", err);
+        if (errmsg != (char **)0) *errmsg = xstrdup(err);
+        if (stmt->binds != (Val *)0) {
+            for (int i = 0; i < ast->nparams; i++) val_free(&stmt->binds[i]);
+            free(stmt->binds);
+        }
+        if (stmt->sql != (char *)0) free(stmt->sql);
+        ast_arena_drop(&stmt->arena);
+        free(stmt);
+        return CSQLITE_ERROR;
+    }
+    *out = stmt;
+    return CSQLITE_OK;
+}
+
+/* ------------------------------------------------------------------ */
+/* Public C API                                                        */
+/* ------------------------------------------------------------------ */
+
+static char g_open_error[512];
+
+const char *csqlite_last_open_error(void) {
+    return g_open_error;
+}
+
+const char *csqlite_version(void) {
+    return CSQL_VERSION_STRING;
+}
+
+int csqlite_libversion_number(void) {
+    return 100;
+}
+
+int csqlite_open_v2(const char *path, csqlite **out, int flags) {
+    if (out == (csqlite **)0) return CSQLITE_ERROR;
+    *out = (csqlite *)0;
+    g_open_error[0] = 0;
+    if (path == (const char *)0) {
+        snprintf(g_open_error, sizeof(g_open_error), "null database path");
+        return CSQLITE_ERROR;
+    }
+    int readonly = 0;
+    if ((flags & CSQLITE_OPEN_READONLY) && !(flags & CSQLITE_OPEN_READWRITE)) readonly = 1;
+    int create = (flags & CSQLITE_OPEN_CREATE) != 0;
+    if (!readonly && !create) {
+        if (access(path, F_OK) != 0) {
+            snprintf(g_open_error, sizeof(g_open_error), "unable to open database file: %s (no such file)", path);
+            return CSQLITE_ERROR;
+        }
+    }
+    if (readonly && access(path, F_OK) != 0) {
+        snprintf(g_open_error, sizeof(g_open_error), "unable to open database file: %s (no such file)", path);
+        return CSQLITE_ERROR;
+    }
+    csqlite *db = (csqlite *)calloc(1, sizeof(csqlite));
+    if (db == (csqlite *)0) return CSQLITE_ERROR;
+    if (pager_open(&db->pager, path, readonly, 1) != 0) {
+        snprintf(g_open_error, sizeof(g_open_error), "%s", db->pager.errmsg);
+        pager_close(&db->pager);
+        free(db);
+        return CSQLITE_ERROR;
+    }
+    if (db_load_schema(db) != 0) {
+        snprintf(g_open_error, sizeof(g_open_error), "%s", db->errmsg);
+        pager_close(&db->pager);
+        free(db);
+        return CSQLITE_ERROR;
+    }
+    db->pager.busy_timeout_ms = 5000;
+    *out = db;
+    return CSQLITE_OK;
+}
+
+int csqlite_open(const char *path, csqlite **out) {
+    return csqlite_open_v2(path, out, CSQLITE_OPEN_READWRITE | CSQLITE_OPEN_CREATE);
+}
+
+int csqlite_close(csqlite *db) {
+    if (db == (csqlite *)0) return CSQLITE_OK;
+    if (db->in_explicit) {
+        pager_rollback(&db->pager);
+        pager_unlock(&db->pager);
+        db->in_explicit = 0;
+    }
+    for (int i = 0; i < db->ntables; i++) {
+        TableDef *t = &db->tables[i];
+        if (!t->used) continue;
+        for (int c = 0; c < t->ncols; c++) {
+            if (t->cols[c].has_default) val_free(&t->cols[c].defval);
+        }
+    }
+    pager_close(&db->pager);
+    free(db);
+    return CSQLITE_OK;
+}
+
+int csqlite_prepare(csqlite *db, const char *sql, csqlite_stmt **out) {
+    if (db == (csqlite *)0 || sql == (const char *)0 || out == (csqlite_stmt **)0) return CSQLITE_ERROR;
+    *out = (csqlite_stmt *)0;
+    const char *tail = sql;
+    csqlite_stmt *stmt = (csqlite_stmt *)0;
+    char *msg = (char *)0;
+    int rc = prepare_at(db, sql, &stmt, &tail, &msg);
+    if (rc != CSQLITE_OK) {
+        db_set_err(db, CSQLITE_ERROR, "%s", msg != (char *)0 ? msg : "parse error");
+        if (msg != (char *)0) free(msg);
+        return rc;
+    }
+    if (stmt == (csqlite_stmt *)0) {
+        db_set_err(db, CSQLITE_ERROR, "empty statement");
+        return CSQLITE_ERROR;
+    }
+    if (!sql_is_blank(tail)) {
+        csqlite_finalize(stmt);
+        db_set_err(db, CSQLITE_ERROR, "more than one statement passed to csqlite_prepare");
+        return CSQLITE_ERROR;
+    }
+    *out = stmt;
+    return CSQLITE_OK;
+}
+
+int csqlite_bind_parameter_count(csqlite_stmt *stmt) {
+    return stmt == (csqlite_stmt *)0 ? 0 : stmt->nbinds;
+}
+
+static int bind_check(csqlite_stmt *stmt, int index, const char *fn) {
+    if (stmt == (csqlite_stmt *)0) return -1;
+    if (index < 1 || index > stmt->nbinds) {
+        db_set_err(stmt->db, CSQLITE_ERROR, "%s: column index out of range (%d, parameters %d)", fn, index,
+                   stmt->nbinds);
+        return -1;
+    }
+    return 0;
+}
+
+int csqlite_bind_int64(csqlite_stmt *stmt, int index, int64_t value) {
+    if (bind_check(stmt, index, "bind_int64") != 0) return CSQLITE_ERROR;
+    val_set_int(&stmt->binds[index - 1], value);
+    return CSQLITE_OK;
+}
+
+int csqlite_bind_double(csqlite_stmt *stmt, int index, double value) {
+    if (bind_check(stmt, index, "bind_double") != 0) return CSQLITE_ERROR;
+    val_set_real(&stmt->binds[index - 1], value);
+    return CSQLITE_OK;
+}
+
+int csqlite_bind_text(csqlite_stmt *stmt, int index, const char *value, int len) {
+    if (bind_check(stmt, index, "bind_text") != 0) return CSQLITE_ERROR;
+    if (value == (const char *)0) {
+        val_set_null(&stmt->binds[index - 1]);
+        return CSQLITE_OK;
+    }
+    int n = len < 0 ? (int)strlen(value) : len;
+    val_set_text_n(&stmt->binds[index - 1], value, n);
+    return CSQLITE_OK;
+}
+
+int csqlite_bind_blob(csqlite_stmt *stmt, int index, const void *value, int len) {
+    if (bind_check(stmt, index, "bind_blob") != 0) return CSQLITE_ERROR;
+    if (value == (const void *)0) {
+        val_set_null(&stmt->binds[index - 1]);
+        return CSQLITE_OK;
+    }
+    val_set_blob(&stmt->binds[index - 1], value, len);
+    return CSQLITE_OK;
+}
+
+int csqlite_bind_null(csqlite_stmt *stmt, int index) {
+    if (bind_check(stmt, index, "bind_null") != 0) return CSQLITE_ERROR;
+    val_set_null(&stmt->binds[index - 1]);
+    return CSQLITE_OK;
+}
+
+int csqlite_step(csqlite_stmt *stmt) {
+    if (stmt == (csqlite_stmt *)0) return CSQLITE_ERROR;
+    if (stmt->failed) return stmt->errcode != 0 ? stmt->errcode : CSQLITE_ERROR;
+    if (!stmt->executed) {
+        int rc = stmt_execute(stmt);
+        if (rc != 0) {
+            stmt->failed = 1;
+            stmt->errcode = stmt->db->errcode != 0 ? stmt->db->errcode : CSQLITE_ERROR;
+            return stmt->errcode;
+        }
+        stmt->executed = 1;
+        stmt->cur_idx = -1;
+        stmt->cur_row = (Val *)0;
+    }
+    if (stmt->nrows == 0 || stmt->ncols == 0) return CSQLITE_DONE;
+    stmt->cur_idx = stmt->cur_idx + 1;
+    if (stmt->cur_idx >= stmt->nrows) {
+        stmt->cur_row = (Val *)0;
+        return CSQLITE_DONE;
+    }
+    stmt->cur_row = stmt->rows[stmt->cur_idx];
+    return CSQLITE_ROW;
+}
+
+int csqlite_reset(csqlite_stmt *stmt) {
+    if (stmt == (csqlite_stmt *)0) return CSQLITE_OK;
+    stmt_free_rows(stmt);
+    stmt->executed = 0;
+    stmt->failed = 0;
+    stmt->errcode = 0;
+    return CSQLITE_OK;
+}
+
+int csqlite_finalize(csqlite_stmt *stmt) {
+    if (stmt == (csqlite_stmt *)0) return CSQLITE_OK;
+    stmt_free_rows(stmt);
+    if (stmt->binds != (Val *)0) {
+        for (int i = 0; i < stmt->nbinds; i++) val_free(&stmt->binds[i]);
+        free(stmt->binds);
+        stmt->binds = (Val *)0;
+    }
+    if (stmt->sql != (char *)0) {
+        free(stmt->sql);
+        stmt->sql = (char *)0;
+    }
+    ast_arena_drop(&stmt->arena);
+    free(stmt);
+    return CSQLITE_OK;
+}
+
+int csqlite_exec(csqlite *db, const char *sql, char **errmsg) {
+    if (errmsg != (char **)0) *errmsg = (char *)0;
+    if (db == (csqlite *)0 || sql == (const char *)0) return CSQLITE_ERROR;
+    const char *tail = sql;
+    char *msg = (char *)0;
+    for (;;) {
+        csqlite_stmt *stmt = (csqlite_stmt *)0;
+        int rc = prepare_at(db, tail, &stmt, &tail, &msg);
+        if (rc != CSQLITE_OK) {
+            if (errmsg != (char **)0) *errmsg = msg;
+            else if (msg != (char *)0) free(msg);
+            return rc;
+        }
+        if (stmt == (csqlite_stmt *)0) break;
+        for (;;) {
+            int sr = csqlite_step(stmt);
+            if (sr == CSQLITE_ROW) continue;
+            if (sr == CSQLITE_DONE) break;
+            if (errmsg != (char **)0) *errmsg = xstrdup(csqlite_errmsg(db));
+            csqlite_finalize(stmt);
+            return sr;
+        }
+        csqlite_finalize(stmt);
+        if (sql_is_blank(tail)) break;
+    }
+    return CSQLITE_OK;
+}
+
+int csqlite_column_count(csqlite_stmt *stmt) {
+    return stmt == (csqlite_stmt *)0 ? 0 : stmt->ncols;
+}
+
+const char *csqlite_column_name(csqlite_stmt *stmt, int col) {
+    if (stmt == (csqlite_stmt *)0 || col < 0 || col >= stmt->ncols) return (const char *)0;
+    return stmt->col_names[col];
+}
+
+int csqlite_column_type(csqlite_stmt *stmt, int col) {
+    if (stmt == (csqlite_stmt *)0 || stmt->cur_row == (Val *)0 || col < 0 || col >= stmt->ncols) return CSQLITE_NULL;
+    const Val *v = &stmt->cur_row[col];
+    if (v->type == VT_INT) return CSQLITE_INTEGER;
+    if (v->type == VT_REAL) return CSQLITE_FLOAT;
+    if (v->type == VT_TEXT) return CSQLITE_TEXT;
+    if (v->type == VT_BLOB) return CSQLITE_BLOB;
+    return CSQLITE_NULL;
+}
+
+int64_t csqlite_column_int64(csqlite_stmt *stmt, int col) {
+    if (stmt == (csqlite_stmt *)0 || stmt->cur_row == (Val *)0 || col < 0 || col >= stmt->ncols) return 0;
+    return val_to_int(&stmt->cur_row[col]);
+}
+
+double csqlite_column_double(csqlite_stmt *stmt, int col) {
+    if (stmt == (csqlite_stmt *)0 || stmt->cur_row == (Val *)0 || col < 0 || col >= stmt->ncols) return 0.0;
+    return val_to_double(&stmt->cur_row[col]);
+}
+
+const char *csqlite_column_text(csqlite_stmt *stmt, int col) {
+    if (stmt == (csqlite_stmt *)0 || stmt->cur_row == (Val *)0 || col < 0 || col >= stmt->ncols)
+        return (const char *)0;
+    const Val *v = &stmt->cur_row[col];
+    if (v->type == VT_TEXT || v->type == VT_BLOB) return v->s != (char *)0 ? v->s : "";
+    if (v->type == VT_NULL) return (const char *)0;
+    if (v->type == VT_INT) {
+        snprintf(stmt->textbuf, sizeof(stmt->textbuf), "%lld", (long long)v->i);
+        return stmt->textbuf;
+    }
+    snprintf(stmt->textbuf, sizeof(stmt->textbuf), "%.15g", v->r);
+    return stmt->textbuf;
+}
+
+const void *csqlite_column_blob(csqlite_stmt *stmt, int col) {
+    if (stmt == (csqlite_stmt *)0 || stmt->cur_row == (Val *)0 || col < 0 || col >= stmt->ncols)
+        return (const void *)0;
+    const Val *v = &stmt->cur_row[col];
+    if (v->type == VT_TEXT || v->type == VT_BLOB) return v->s;
+    return (const void *)0;
+}
+
+int csqlite_column_bytes(csqlite_stmt *stmt, int col) {
+    if (stmt == (csqlite_stmt *)0 || stmt->cur_row == (Val *)0 || col < 0 || col >= stmt->ncols) return 0;
+    const Val *v = &stmt->cur_row[col];
+    if (v->type == VT_TEXT || v->type == VT_BLOB) return v->n;
+    return 0;
+}
+
+int csqlite_changes(csqlite *db) {
+    return db == (csqlite *)0 ? 0 : db->changes;
+}
+
+int64_t csqlite_last_insert_rowid(csqlite *db) {
+    return db == (csqlite *)0 ? 0 : db->last_insert_rowid;
+}
+
+const char *csqlite_errmsg(csqlite *db) {
+    return db == (csqlite *)0 ? "null database handle" : db->errmsg;
+}
+
+int csqlite_errcode(csqlite *db) {
+    return db == (csqlite *)0 ? CSQLITE_ERROR : db->errcode;
+}
+
+int csqlite_busy_timeout(csqlite *db, int ms) {
+    if (db == (csqlite *)0) return CSQLITE_ERROR;
+    db->pager.busy_timeout_ms = ms < 0 ? 0 : ms;
+    return CSQLITE_OK;
+}
+
+int csqlite_page_count(csqlite *db) {
+    if (db == (csqlite *)0) return 0;
+    return (int)db->pager.npages;
+}
+
+int csqlite_page_size(csqlite *db) {
+    (void)db;
+    return CSQL_PAGE_SIZE;
+}
+
+int csqlite_total_changes(csqlite *db) {
+    return db == (csqlite *)0 ? 0 : db->total_changes;
+}
+
+#endif /* CSQLITE_ENGINE_HP */

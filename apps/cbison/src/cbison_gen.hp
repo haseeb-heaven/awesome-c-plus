@@ -1,0 +1,455 @@
+/* cbison emitter: generated C+ parser, generated .hp header, and the
+ * --dump-states / --dump-tables / --report renderers. Generated code uses the
+ * classic yacc calling convention: the user supplies yylex() and a global
+ * long yylval; yyparse() returns 0 on acceptance. */
+#ifndef CPLUS_CLI_CBISON_GEN_HP
+#define CPLUS_CLI_CBISON_GEN_HP
+
+#include "cbison_lalr.hp"
+
+static void cb_guard_name(const char *path, CbBuf *out) {
+    const char *base = path;
+    for (const char *p = path; *p != '\0'; p++)
+        if (*p == '/' || *p == '\\')
+            base = p + 1;
+    out->add("CBISON_");
+    for (const char *p = base; *p != '\0'; p++) {
+        char c = *p;
+        if (c >= 'a' && c <= 'z')
+            out->addc((char)(c - 'a' + 'A'));
+        else if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))
+            out->addc(c);
+        else
+            out->addc('_');
+    }
+    out->add("_HP");
+}
+
+static void cb_base_name(const char *path, CbBuf *out) {
+    const char *base = path;
+    for (const char *p = path; *p != '\0'; p++)
+        if (*p == '/' || *p == '\\')
+            base = p + 1;
+    out->add(base);
+}
+
+static int cb_tok_max_code(const CbGrammar *g) {
+    int m = 127;
+    for (int i = 1; i < g->nterms; i++)
+        if (!g->terms[i].is_char && g->terms[i].code > m)
+            m = g->terms[i].code;
+    return m;
+}
+
+static void cb_emit_token_defines(CbBuf *out, const CbGrammar *g) {
+    out->add("/* token codes */\n");
+    for (int i = 1; i < g->nterms; i++) {
+        if (g->terms[i].is_char)
+            continue;
+        out->fmt("#define %s %d\n", g->terms[i].name, g->terms[i].code);
+    }
+}
+
+static void cb_emit_int_array(CbBuf *out, const char *type, const char *name, const int *v,
+                              int n) {
+    out->fmt("static const %s %s[%d] = {", type, name, n);
+    for (int i = 0; i < n; i++) {
+        if (i % 16 == 0)
+            out->add("\n    ");
+        out->fmt("%d%s", v[i], i + 1 < n ? "," : "");
+        if (i % 16 != 15 && i + 1 < n)
+            out->addc(' ');
+    }
+    out->add("\n};\n");
+}
+
+static void cb_emit_short_array(CbBuf *out, const char *name, const int *v, int n) {
+    out->fmt("static const short %s[%d] = {", name, n);
+    for (int i = 0; i < n; i++) {
+        if (i % 16 == 0)
+            out->add("\n    ");
+        out->fmt("%d%s", v[i], i + 1 < n ? "," : "");
+        if (i % 16 != 15 && i + 1 < n)
+            out->addc(' ');
+    }
+    out->add("\n};\n");
+}
+
+static void cb_emit_tables(CbBuf *out, CbTables *t) {
+    CbGrammar *g = t->g;
+    int T = g->nterms;
+    int N = g->nnts;
+    int ns = t->nstates;
+    out->fmt("#define CFP_NSTATES %d\n", ns);
+    out->fmt("#define CFP_NTOKENS %d\n", T);
+    out->fmt("#define CFP_NNTS %d\n", N);
+    out->fmt("#define CFP_NRULES %d\n", g->nrules);
+    cb_emit_int_array(out, "int", "cfp_action", t->action, ns * T);
+    cb_emit_int_array(out, "int", "cfp_goto", t->goto_tbl, ns * N);
+    int *lhs = (int *)cb_xmalloc((size_t)(g->nrules > 0 ? g->nrules : 1) * sizeof(int));
+    int *rlen = (int *)cb_xmalloc((size_t)(g->nrules > 0 ? g->nrules : 1) * sizeof(int));
+    int *badj = (int *)cb_xmalloc((size_t)(g->nrules > 0 ? g->nrules : 1) * sizeof(int));
+    for (int r = 0; r < g->nrules; r++) {
+        lhs[r] = g->rules[r].lhs;
+        rlen[r] = g->rules[r].rlen;
+        badj[r] = g->rules[r].mid_offset > 0 ? -g->rules[r].mid_offset : 0;
+    }
+    cb_emit_short_array(out, "cfp_lhs", lhs, g->nrules);
+    cb_emit_short_array(out, "cfp_rlen", rlen, g->nrules);
+    cb_emit_short_array(out, "cfp_base_adj", badj, g->nrules);
+    int maxcode = cb_tok_max_code(g);
+    int *lookup = (int *)cb_xmalloc((size_t)(maxcode + 1) * sizeof(int));
+    for (int i = 0; i <= maxcode; i++)
+        lookup[i] = -1;
+    for (int i = 1; i < T; i++)
+        if (g->terms[i].code >= 0 && g->terms[i].code <= maxcode)
+            lookup[g->terms[i].code] = i;
+    cb_emit_int_array(out, "int", "cfp_tok_lookup", lookup, maxcode + 1);
+    out->fmt("#define CFP_TOK_MAX %d\n", maxcode);
+    free(lookup);
+    free(lhs);
+    free(rlen);
+    free(badj);
+}
+
+/* Emits an action body with $$ -> cfp_v and $n -> cfp_vals[cfp_base + n - 1]. */
+static void cb_emit_action(CbBuf *out, const char *act) {
+    size_t n = strlen(act);
+    size_t i = 0u;
+    while (i < n) {
+        char c = act[i];
+        if (c == '"' || c == '\'') {
+            char q = c;
+            out->addc(c);
+            i++;
+            while (i < n) {
+                if (act[i] == '\\' && i + 1u < n) {
+                    out->addc(act[i]);
+                    out->addc(act[i + 1u]);
+                    i += 2u;
+                    continue;
+                }
+                out->addc(act[i]);
+                if (act[i] == q) {
+                    i++;
+                    break;
+                }
+                i++;
+            }
+            continue;
+        }
+        if (c == '/' && i + 1u < n && act[i + 1u] == '/') {
+            while (i < n && act[i] != '\n') {
+                out->addc(act[i]);
+                i++;
+            }
+            continue;
+        }
+        if (c == '/' && i + 1u < n && act[i + 1u] == '*') {
+            out->add("/*");
+            i += 2u;
+            while (i + 1u < n && !(act[i] == '*' && act[i + 1u] == '/')) {
+                out->addc(act[i]);
+                i++;
+            }
+            if (i + 1u < n) {
+                out->add("*/");
+                i += 2u;
+            }
+            continue;
+        }
+        if (c == '$' && i + 1u < n) {
+            char d = act[i + 1u];
+            if (d == '$') {
+                out->add("cfp_v");
+                i += 2u;
+                continue;
+            }
+            if (d >= '0' && d <= '9') {
+                int v = 0;
+                size_t j = i + 1u;
+                while (j < n && act[j] >= '0' && act[j] <= '9') {
+                    v = v * 10 + (act[j] - '0');
+                    j++;
+                }
+                out->fmt("cfp_vals[cfp_base + %d]", v - 1);
+                i = j;
+                continue;
+            }
+        }
+        out->addc(c);
+        i++;
+    }
+}
+
+static void cb_emit_lexer_helpers_placeholder(void) {}
+
+static void cb_emit_header(CbBuf *out, const CbGrammar *g, const CbTables *t,
+                           const char *spec_name, const char *version,
+                           const char *header_path) {
+    CbBuf guard = CbBuf();
+    cb_guard_name(header_path, &guard);
+    out->fmt("/* Generated by cbison %s from %s — do not edit. */\n", version, spec_name);
+    out->fmt("#ifndef %s\n#define %s\n\n", guard.str(), guard.str());
+    cb_emit_token_defines(out, g);
+    out->add("\n");
+    out->fmt("#define CFP_NSTATES %d\n", t->nstates);
+    out->add("extern long yylval;\n");
+    out->add("extern int yylineno;\n");
+    out->add("extern long cfp_result;\n");
+    out->add("int yyparse(void);\n");
+    out->add("int yylex(void);\n");
+    out->fmt("\n#endif /* %s */\n", guard.str());
+    guard.drop();
+}
+
+static void cb_emit_parser(CbBuf *out, CbGrammar *g, CbTables *t, const char *spec_name,
+                           const char *version, const char *header_path) {
+    out->fmt("/* Generated by cbison %s from %s — do not edit. */\n", version, spec_name);
+    out->add("#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n");
+    if (header_path != nullptr) {
+        CbBuf base = CbBuf();
+        cb_base_name(header_path, &base);
+        out->fmt("#include \"%s\"\n", base.str());
+        base.drop();
+    }
+    out->add("\n");
+    if (header_path == nullptr) {
+        cb_emit_token_defines(out, g);
+        out->add("\n");
+    }
+    out->add("/* ==== user prologue ==== */\n");
+    if (cb_buf_len(&g->prologue) > 0u) {
+        out->add(cb_buf_cstr(&g->prologue));
+        if (cb_buf_cstr(&g->prologue)[cb_buf_len(&g->prologue) - 1u] != '\n')
+            out->addc('\n');
+    }
+    out->add("\n");
+    out->add("extern int yylex(void);\n");
+    out->add("extern long yylval;\n");
+    out->add("extern int yylineno;\n");
+    out->add("long cfp_result = 0;\n\n");
+    out->add("#ifndef CFP_USER_YYERROR\n");
+    out->add("static int cfp_default_yyerror(const char *msg) {\n");
+    out->add("    fprintf(stderr, \"%s at line %d\\n\", msg, yylineno);\n");
+    out->add("    return 0;\n");
+    out->add("}\n");
+    out->add("#define yyerror cfp_default_yyerror\n");
+    out->add("#else\n");
+    out->add("int yyerror(const char *msg);\n");
+    out->add("#endif\n\n");
+    out->add("#define CFP_ACCEPT 2147483647\n");
+    out->add("#ifndef CFP_STACK_SIZE\n#define CFP_STACK_SIZE 10000\n#endif\n\n");
+    cb_emit_tables(out, t);
+    out->add("\n");
+    out->add("int yyparse(void) {\n");
+    out->add("    static int cfp_stack[CFP_STACK_SIZE];\n");
+    out->add("    static long cfp_vals[CFP_STACK_SIZE];\n");
+    out->add("    int cfp_sp = 0;\n");
+    out->add("    int cfp_tok;\n");
+    out->add("    long cfp_lv = 0;\n");
+    out->add("    int cfp_have_tok = 0;\n");
+    out->add("    long cfp_v = 0;\n");
+    out->add("    cfp_stack[0] = 0;\n");
+    out->add("    cfp_vals[0] = 0;\n");
+    out->add("    for (;;) {\n");
+    out->add("        int cfp_state = cfp_stack[cfp_sp];\n");
+    out->add("        if (!cfp_have_tok) {\n");
+    out->add("            cfp_tok = yylex();\n");
+    out->add("            cfp_lv = yylval;\n");
+    out->add("            cfp_have_tok = 1;\n");
+    out->add("        }\n");
+    out->add("        int cfp_ti = 0;\n");
+    out->add("        if (cfp_tok > 0 && cfp_tok <= CFP_TOK_MAX)\n");
+    out->add("            cfp_ti = cfp_tok_lookup[cfp_tok] >= 0 ? cfp_tok_lookup[cfp_tok] : 0;\n");
+    out->add("        int cfp_act = cfp_action[cfp_state * CFP_NTOKENS + cfp_ti];\n");
+    out->add("        if (cfp_act == CFP_ACCEPT) {\n");
+    out->add("            cfp_result = cfp_vals[cfp_sp];\n");
+    out->add("            return 0;\n");
+    out->add("        }\n");
+    out->add("        if (cfp_act > 0) {\n");
+    out->add("            if (cfp_sp + 1 >= CFP_STACK_SIZE) {\n");
+    out->add("                yyerror(\"parser stack overflow\");\n");
+    out->add("                return 1;\n");
+    out->add("            }\n");
+    out->add("            cfp_sp++;\n");
+    out->add("            cfp_stack[cfp_sp] = cfp_act - 1;\n");
+    out->add("            cfp_vals[cfp_sp] = cfp_lv;\n");
+    out->add("            cfp_have_tok = 0;\n");
+    out->add("            continue;\n");
+    out->add("        }\n");
+    out->add("        if (cfp_act < 0) {\n");
+    out->add("            int cfp_r = -cfp_act;\n");
+    out->add("            int cfp_base = cfp_sp - cfp_rlen[cfp_r] + 1 + cfp_base_adj[cfp_r];\n");
+    out->add("            cfp_v = cfp_rlen[cfp_r] > 0 ? cfp_vals[cfp_base] : 0;\n");
+    out->add("            switch (cfp_r) {\n");
+    for (int r = 1; r < g->nrules; r++) {
+        CbRule *rule = &g->rules[r];
+        out->fmt("                case %d:\n", r);
+        out->fmt("                    /* rule %d: %s ->", r, g->nts[rule->lhs].name);
+        for (int k = 0; k < rule->rlen; k++) {
+            int sym = rule->rhs[k];
+            if (sym < g->nterms)
+                out->fmt(" %s", g->terms[sym].name);
+            else
+                out->fmt(" %s", g->nts[sym - g->nterms].name);
+        }
+        out->add(" */\n");
+        if (rule->action != nullptr) {
+            out->add("                    {\n");
+            cb_emit_action(out, rule->action);
+            out->add("\n                    }\n");
+        }
+        out->add("                    break;\n");
+    }
+    out->add("                default:\n");
+    out->add("                    break;\n");
+    out->add("            }\n");
+    out->add("            cfp_sp -= cfp_rlen[cfp_r];\n");
+    out->add("            int cfp_prev = cfp_stack[cfp_sp];\n");
+    out->add("            int cfp_g = cfp_goto[cfp_prev * CFP_NNTS + cfp_lhs[cfp_r]];\n");
+    out->add("            if (cfp_g < 0) {\n");
+    out->add("                yyerror(\"internal error: missing goto entry\");\n");
+    out->add("                return 1;\n");
+    out->add("            }\n");
+    out->add("            cfp_sp++;\n");
+    out->add("            cfp_stack[cfp_sp] = cfp_g;\n");
+    out->add("            cfp_vals[cfp_sp] = cfp_v;\n");
+    out->add("            continue;\n");
+    out->add("        }\n");
+    out->add("        yyerror(\"syntax error\");\n");
+    out->add("        return 1;\n");
+    out->add("    }\n");
+    out->add("}\n");
+    out->add("\n/* ==== user epilogue ==== */\n");
+    if (cb_buf_len(&g->epilogue) > 0u)
+        out->add(cb_buf_cstr(&g->epilogue));
+}
+
+/* ------------------------------------------------------------------ */
+/* dumps and reports                                                    */
+/* ------------------------------------------------------------------ */
+
+static void cb_emit_lookahead_names(CbBuf *out, const CbGrammar *g, const CbBitVec *la) {
+    out->addc('[');
+    int first = 1;
+    for (int t = 0; t < g->nterms; t++) {
+        if (!cb_bv_test(la, t))
+            continue;
+        if (!first)
+            out->add(", ");
+        first = 0;
+        out->add(g->terms[t].name);
+    }
+    out->addc(']');
+}
+
+static void cb_dump_states(CbBuf *out, CbTables *t) {
+    CbGrammar *g = t->g;
+    int T = g->nterms;
+    for (int s = 0; s < t->nstates; s++) {
+        CbState *st = &t->states[s];
+        out->fmt("state %d\n", s);
+        for (int i = 0; i < st->nitems; i++) {
+            int rule = st->items[i].rule;
+            int dot = st->items[i].dot;
+            const CbRule *r = &g->rules[rule];
+            out->fmt("    %s ->", g->nts[r->lhs].name);
+            for (int k = 0; k < r->rlen; k++) {
+                if (k == dot)
+                    out->add(" .");
+                int sym = r->rhs[k];
+                if (sym < T)
+                    out->fmt(" %s", g->terms[sym].name);
+                else
+                    out->fmt(" %s", g->nts[sym - T].name);
+            }
+            if (dot == r->rlen)
+                out->add(" .");
+            out->add("  ");
+            cb_emit_lookahead_names(out, g, &st->la[i]);
+            out->addc('\n');
+        }
+        for (int term = 0; term < T; term++) {
+            int tr = t->trans[s * g->nsyms + term];
+            if (tr >= 0)
+                out->fmt("    %s    shift, and go to state %d\n", g->terms[term].name, tr);
+        }
+        for (int n = 1; n < g->nnts; n++) {
+            int tr = t->trans[s * g->nsyms + (T + n)];
+            if (tr >= 0)
+                out->fmt("    %s    go to state %d\n", g->nts[n].name, tr);
+        }
+        out->add("\n");
+    }
+}
+
+static const char *cb_conflict_kind(const CbConflict *c) {
+    if (c->kind == 0)
+        return "shift/reduce";
+    return "reduce/reduce";
+}
+
+static void cb_dump_conflicts(CbBuf *out, CbTables *t) {
+    CbGrammar *g = t->g;
+    for (int i = 0; i < t->nconf; i++) {
+        const CbConflict *c = &t->conflicts[i];
+        out->fmt("conflict: %s in state %d on token %s", cb_conflict_kind(c), c->state,
+                 g->terms[c->term].name);
+        if (c->kind == 0) {
+            out->fmt(", rule %d (%s) vs shift", c->rule_a, g->nts[g->rules[c->rule_a].lhs].name);
+            if (c->resolved) {
+                if (c->resolution == 1)
+                    out->add(" -> resolved: shift (precedence)");
+                else if (c->resolution == 2)
+                    out->add(" -> resolved: reduce (precedence)");
+                else
+                    out->add(" -> resolved: error (nonassoc)");
+            } else {
+                out->add(" -> unresolved: shift wins by default");
+            }
+        } else {
+            out->fmt(", rule %d vs rule %d -> unresolved: rule %d wins by default",
+                     c->rule_a, c->rule_b, c->rule_a);
+        }
+        out->addc('\n');
+    }
+}
+
+static void cb_dump_tables(CbBuf *out, CbTables *t) {
+    cb_emit_tables(out, t);
+}
+
+static void cb_report_text(CbBuf *out, CbGrammar *g, CbTables *t) {
+    out->fmt("Grammar: %s\n", g->fname);
+    out->fmt("  rules: %d (plus augmented start rule 0)\n", g->nrules - 1);
+    out->fmt("  terminals: %d (including $end)\n", g->nterms);
+    out->fmt("  nonterminals: %d (excluding $accept)\n", g->nnts - 1);
+    out->fmt("  start symbol: %s\n", g->nts[g->start_nt].name);
+    out->fmt("  states: %d\n", t->nstates);
+    out->fmt("  conflicts: %d shift/reduce (%d unresolved), %d reduce/reduce (%d unresolved)\n\n",
+             t->resolved_sr + t->unresolved_sr, t->unresolved_sr,
+             t->resolved_rr + t->unresolved_rr, t->unresolved_rr);
+    if (t->nconf > 0) {
+        out->add("Conflicts\n---------\n");
+        cb_dump_conflicts(out, t);
+        out->addc('\n');
+    }
+    out->add("Grammar rules\n-------------\n");
+    for (int r = 1; r < g->nrules; r++) {
+        const CbRule *rule = &g->rules[r];
+        out->fmt("  %d %s ->", r, g->nts[rule->lhs].name);
+        for (int k = 0; k < rule->rlen; k++) {
+            int sym = rule->rhs[k];
+            if (sym < g->nterms)
+                out->fmt(" %s", g->terms[sym].name);
+            else
+                out->fmt(" %s", g->nts[sym - g->nterms].name);
+        }
+        out->addc('\n');
+    }
+    out->add("\nStates\n------\n");
+    cb_dump_states(out, t);
+}
+
+#endif

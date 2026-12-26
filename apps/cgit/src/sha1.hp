@@ -1,0 +1,121 @@
+/* SHA-1 (RFC 3174) — cgit object ids are SHA-1 digests. */
+#ifndef CGIT_SHA1_HP
+#define CGIT_SHA1_HP
+
+#include <stdint.h>
+#include <string.h>
+
+struct Sha1 {
+    uint32_t h[5];
+    uint64_t total;
+    unsigned char block[64];
+    size_t blen;
+};
+
+static uint32_t sha1_rol(uint32_t v, int bits) {
+    return (v << bits) | (v >> (32 - bits));
+}
+
+static void sha1_init(struct Sha1 *c) {
+    c->h[0] = 0x67452301u;
+    c->h[1] = 0xEFCDAB89u;
+    c->h[2] = 0x98BADCFEu;
+    c->h[3] = 0x10325476u;
+    c->h[4] = 0xC3D2E1F0u;
+    c->total = 0u;
+    c->blen = 0u;
+}
+
+static void sha1_block(struct Sha1 *c, const unsigned char *p) {
+    uint32_t w[80];
+    uint32_t a, b, d, e, f, k, temp;
+    uint32_t cc;
+    int i;
+    for (i = 0; i < 16; i++)
+        w[i] = ((uint32_t)p[i * 4] << 24) | ((uint32_t)p[i * 4 + 1] << 16) | ((uint32_t)p[i * 4 + 2] << 8) |
+               (uint32_t)p[i * 4 + 3];
+    for (i = 16; i < 80; i++)
+        w[i] = sha1_rol(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+    a = c->h[0];
+    b = c->h[1];
+    cc = c->h[2];
+    d = c->h[3];
+    e = c->h[4];
+    for (i = 0; i < 80; i++) {
+        if (i < 20) {
+            f = (b & cc) | ((~b) & d);
+            k = 0x5A827999u;
+        } else if (i < 40) {
+            f = b ^ cc ^ d;
+            k = 0x6ED9EBA1u;
+        } else if (i < 60) {
+            f = (b & cc) | (b & d) | (cc & d);
+            k = 0x8F1BBCDCu;
+        } else {
+            f = b ^ cc ^ d;
+            k = 0xCA62C1D6u;
+        }
+        temp = sha1_rol(a, 5) + f + e + k + w[i];
+        e = d;
+        d = cc;
+        cc = sha1_rol(b, 30);
+        b = a;
+        a = temp;
+    }
+    c->h[0] += a;
+    c->h[1] += b;
+    c->h[2] += cc;
+    c->h[3] += d;
+    c->h[4] += e;
+}
+
+static void sha1_update(struct Sha1 *c, const void *data, size_t len) {
+    const unsigned char *p = (const unsigned char *)data;
+    size_t i = 0u;
+    c->total += (uint64_t)len;
+    while (i < len) {
+        size_t take = 64u - c->blen;
+        if (take > len - i)
+            take = len - i;
+        memcpy(c->block + c->blen, p + i, take);
+        c->blen += take;
+        i += take;
+        if (c->blen == 64u) {
+            sha1_block(c, c->block);
+            c->blen = 0u;
+        }
+    }
+}
+
+static void sha1_final(struct Sha1 *c, unsigned char out[20]) {
+    uint64_t bits = c->total * 8u;
+    unsigned char pad = 0x80u;
+    unsigned char zero = 0x00u;
+    unsigned char lenbytes[8];
+    int i;
+    sha1_update(c, &pad, 1u);
+    while (c->blen != 56u)
+        sha1_update(c, &zero, 1u);
+    for (i = 0; i < 8; i++)
+        lenbytes[i] = (unsigned char)((bits >> (56 - i * 8)) & 0xffu);
+    c->total -= 8u;
+    sha1_update(c, lenbytes, 8u);
+    for (i = 0; i < 5; i++) {
+        out[i * 4] = (unsigned char)((c->h[i] >> 24) & 0xffu);
+        out[i * 4 + 1] = (unsigned char)((c->h[i] >> 16) & 0xffu);
+        out[i * 4 + 2] = (unsigned char)((c->h[i] >> 8) & 0xffu);
+        out[i * 4 + 3] = (unsigned char)(c->h[i] & 0xffu);
+    }
+}
+
+static void sha1_hex(const unsigned char digest[20], char out[41]) {
+    static const char *digits = "0123456789abcdef";
+    int i;
+    for (i = 0; i < 20; i++) {
+        out[i * 2] = digits[(digest[i] >> 4) & 0x0f];
+        out[i * 2 + 1] = digits[digest[i] & 0x0f];
+    }
+    out[40] = '\0';
+}
+
+#endif

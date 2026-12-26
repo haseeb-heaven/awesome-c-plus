@@ -1,0 +1,14 @@
+# Golden session: the C+ mini-language evaluator.
+eval (+ 1 2 (* 3 4))
+eval (concat "ce" "macs")
+eval (format "%s v%d" "cemacs" 1)
+eval (let ((x 4)) (* x x))
+eval (defun sq (n) (* n n))
+eval (sq 12)
+eval (map sq (list 1 2 3))
+eval (setq tab-width 4)
+eval tab-width
+type ab
+keys C-a TAB
+assert-buffer: \s\s\s\sab
+dump-echo

@@ -1,0 +1,45 @@
+/*
+ * csql-parser — umbrella header and embeddable library API.
+ *
+ *   SqlArena ast = SqlArena(CSQL_AST_ARENA_BYTES); g_ast = &ast;
+ *   SNode *script = csql_try_parse(src, len, 1, 1);   // nullptr + g_err on error
+ *   emit_json / emit_sexp / emit_pretty (script, &OutBuf)
+ *
+ * See examples/embed.cp for a complete embedding program.
+ */
+#ifndef CSQL_HP
+#define CSQL_HP
+
+#include "csql_core.hp"
+#include "csql_lexer.hp"
+#include "csql_ast.hp"
+#include "csql_print.hp"
+
+static void csql_lex(const char *src, int len, int line, int col, SqlTokVec *tv) {
+    memset(tv, 0, sizeof(*tv));
+    QLexer lx;
+    memset(&lx, 0, sizeof(QLexer));
+    lx.src = src;
+    lx.len = len;
+    lx.pos = 0;
+    lx.line = line;
+    lx.col = col;
+    lx.tv = tv;
+    qlex_run(&lx);
+}
+
+static SNode *csql_try_parse(const char *src, int len, int line, int col) {
+    sql_error_clear();
+    g_err_jmp_armed = 1;
+    if (setjmp(g_err_jmp) != 0) {
+        g_err_jmp_armed = 0;
+        return nullptr;
+    }
+    SqlTokVec tv;
+    csql_lex(src, len, line, col, &tv);
+    SNode *script = parse_script_tokens(tv.v, tv.n);
+    g_err_jmp_armed = 0;
+    return script;
+}
+
+#endif

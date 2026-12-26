@@ -1,0 +1,300 @@
+/* chaproxy shared utilities: growable byte buffers, monotonic clocks, logging
+ * and small string helpers.  Everything here is header-only and heap-backed so
+ * the proxy's memory use is bounded by the buffers a connection actually
+ * needs. */
+#ifndef CHAPROXY_UTIL_HP
+#define CHAPROXY_UTIL_HP
+
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <time.h>
+#include <unistd.h>
+
+#define CHAPROXY_VERSION "0.1.0"
+
+static long long cp_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000LL + (long long)(ts.tv_nsec / 1000000LL);
+}
+
+static unsigned long long cp_now_us(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (unsigned long long)ts.tv_sec * 1000000ULL +
+           (unsigned long long)(ts.tv_nsec / 1000LL);
+}
+
+/* ------------------------------------------------------------------ */
+/* Growable byte buffer                                                */
+/* ------------------------------------------------------------------ */
+
+typedef struct Buf {
+    char *data;
+    size_t len;
+    size_t cap;
+} Buf;
+
+static void buf_init(Buf *b) {
+    b->data = nullptr;
+    b->len = 0;
+    b->cap = 0;
+}
+
+static void buf_free(Buf *b) {
+    if (b->data)
+        free(b->data);
+    b->data = nullptr;
+    b->len = 0;
+    b->cap = 0;
+}
+
+static void buf_reset(Buf *b) {
+    b->len = 0;
+    if (b->data)
+        b->data[0] = 0;
+}
+
+static int buf_reserve(Buf *b, size_t extra) {
+    size_t need;
+    size_t next;
+    char *grown;
+    if (extra > ((size_t)-1) - b->len - 1)
+        return -1;
+    need = b->len + extra + 1;
+    if (need <= b->cap)
+        return 0;
+    next = b->cap == 0 ? (size_t)256 : b->cap;
+    while (next < need) {
+        if (next > ((size_t)-1) / 2u)
+            return -1;
+        next *= 2;
+    }
+    grown = (char *)realloc(b->data, next);
+    if (!grown)
+        return -1;
+    b->data = grown;
+    b->cap = next;
+    return 0;
+}
+
+static int buf_append(Buf *b, const void *data, size_t n) {
+    if (buf_reserve(b, n) != 0)
+        return -1;
+    if (n > 0 && data)
+        memcpy(b->data + b->len, data, n);
+    b->len += n;
+    b->data[b->len] = 0;
+    return 0;
+}
+
+static int buf_append_str(Buf *b, const char *s) {
+    return buf_append(b, s, strlen(s));
+}
+
+static int buf_printf(Buf *b, const char *fmt, ...) {
+    char small[512];
+    va_list ap;
+    int n;
+    va_start(ap, fmt);
+    n = vsnprintf(small, sizeof(small), fmt, ap);
+    va_end(ap);
+    if (n < 0)
+        return -1;
+    if ((size_t)n < sizeof(small))
+        return buf_append(b, small, (size_t)n);
+    if (buf_reserve(b, (size_t)n) != 0)
+        return -1;
+    va_start(ap, fmt);
+    vsnprintf(b->data + b->len, (size_t)n + 1, fmt, ap);
+    va_end(ap);
+    b->len += (size_t)n;
+    return 0;
+}
+
+static int buf_set(Buf *b, const char *s) {
+    buf_reset(b);
+    return buf_append(b, s, strlen(s));
+}
+
+static void buf_consume(Buf *b, size_t n) {
+    if (n == 0 || b->len == 0)
+        return;
+    if (n >= b->len) {
+        b->len = 0;
+        if (b->data)
+            b->data[0] = 0;
+        return;
+    }
+    memmove(b->data, b->data + n, b->len - n);
+    b->len -= n;
+    b->data[b->len] = 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Logging                                                             */
+/* ------------------------------------------------------------------ */
+
+/* 0 = errors only, 1 = info (default), 2 = debug (per-request lines). */
+static int g_log_level = 1;
+static int g_log_stderr_ready = 1;
+
+static void cp_log_ts(char *out, size_t cap) {
+    struct timeval tv;
+    struct tm tm;
+    gettimeofday(&tv, nullptr);
+    localtime_r(&tv.tv_sec, &tm);
+    snprintf(out, cap, "%02d:%02d:%02d.%03d", tm.tm_hour, tm.tm_min, tm.tm_sec,
+             (int)(tv.tv_usec / 1000));
+}
+
+static void cp_log(int level, const char *tag, const char *fmt, ...) {
+    char ts[32];
+    va_list ap;
+    if (level > g_log_level)
+        return;
+    if (!g_log_stderr_ready)
+        return;
+    cp_log_ts(ts, sizeof(ts));
+    fprintf(stderr, "%s %-5s ", ts, tag);
+    va_start(ap, fmt);
+    vfprintf(stderr, fmt, ap);
+    va_end(ap);
+    fputc('\n', stderr);
+    fflush(stderr);
+}
+
+#define LOG_ERROR(...) cp_log(0, "error", __VA_ARGS__)
+#define LOG_WARN(...) cp_log(0, "warn", __VA_ARGS__)
+#define LOG_INFO(...) cp_log(1, "info", __VA_ARGS__)
+#define LOG_DEBUG(...) cp_log(2, "debug", __VA_ARGS__)
+
+/* ------------------------------------------------------------------ */
+/* String helpers                                                      */
+/* ------------------------------------------------------------------ */
+
+static int cp_ieq(const char *a, const char *b) {
+    return strcasecmp(a, b) == 0;
+}
+
+/* Copy src into dst (capacity cap), always NUL-terminated.  Returns 1 when the
+ * value fit completely, 0 when it was truncated. */
+static int cp_copy(char *dst, size_t cap, const char *src) {
+    size_t n;
+    if (cap == 0)
+        return 0;
+    if (!src)
+        src = "";
+    n = strlen(src);
+    if (n >= cap) {
+        memcpy(dst, src, cap - 1);
+        dst[cap - 1] = 0;
+        return 0;
+    }
+    memcpy(dst, src, n + 1);
+    return 1;
+}
+
+static int cp_parse_int(const char *s, long long *out) {
+    char *end = nullptr;
+    long long v;
+    if (!s || !*s)
+        return -1;
+    errno = 0;
+    v = strtoll(s, &end, 10);
+    if (errno != 0 || end == s || *end != 0)
+        return -1;
+    *out = v;
+    return 0;
+}
+
+static int cp_parse_bool(const char *s, int *out) {
+    if (cp_ieq(s, "true") || cp_ieq(s, "yes") || cp_ieq(s, "on") || strcmp(s, "1") == 0) {
+        *out = 1;
+        return 0;
+    }
+    if (cp_ieq(s, "false") || cp_ieq(s, "no") || cp_ieq(s, "off") || strcmp(s, "0") == 0) {
+        *out = 0;
+        return 0;
+    }
+    return -1;
+}
+
+/* Split "host:port", "[v6]:port", ":port" or "port" into host and port.
+ * Returns 0 on success, -1 on malformed input. */
+static int cp_parse_hostport(const char *s, char *host, size_t host_cap, int *port) {
+    const char *colon;
+    char portbuf[16];
+    long long p = -1;
+    size_t hlen;
+    if (!s || !*s)
+        return -1;
+    if (s[0] == '[') {
+        const char *close = strchr(s, ']');
+        if (!close || close[1] != ':')
+            return -1;
+        hlen = (size_t)(close - s - 1);
+        if (hlen + 1 > host_cap)
+            return -1;
+        memcpy(host, s + 1, hlen);
+        host[hlen] = 0;
+        if (cp_copy(portbuf, sizeof(portbuf), close + 2) == 0)
+            return -1;
+    } else {
+        colon = strrchr(s, ':');
+        if (!colon) {
+            /* bare port: bind on all interfaces */
+            host[0] = 0;
+            if (cp_copy(portbuf, sizeof(portbuf), s) == 0)
+                return -1;
+        } else {
+            hlen = (size_t)(colon - s);
+            if (hlen + 1 > host_cap)
+                return -1;
+            memcpy(host, s, hlen);
+            host[hlen] = 0;
+            if (cp_copy(portbuf, sizeof(portbuf), colon + 1) == 0)
+                return -1;
+        }
+    }
+    if (cp_parse_int(portbuf, &p) != 0 || p < 1 || p > 65535)
+        return -1;
+    *port = (int)p;
+    return 0;
+}
+
+static int cp_set_nonblock(int fd) {
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0)
+        return -1;
+    return fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+}
+
+static void cp_suppress_sigpipe(int fd) {
+#ifdef SO_NOSIGPIPE
+    int one = 1;
+    if (fd >= 0)
+        (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#else
+    (void)fd;
+#endif
+}
+
+static int cp_send_flags(void) {
+#ifdef MSG_NOSIGNAL
+    return MSG_NOSIGNAL;
+#else
+    return 0;
+#endif
+}
+
+#endif /* CHAPROXY_UTIL_HP */

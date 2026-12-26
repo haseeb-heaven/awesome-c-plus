@@ -1,0 +1,631 @@
+/* ccplus type system: canonical C11 types stored in an arena, with struct,
+ * union and enum records, compatibility rules and pretty printing.
+ */
+#ifndef CCPLUS_TYPE_HP
+#define CCPLUS_TYPE_HP
+
+#include "cc_util.hp"
+
+#define TY_NONE 0
+#define TY_VOID 1
+#define TY_BOOL 2
+#define TY_CHAR 3
+#define TY_SCHAR 4
+#define TY_UCHAR 5
+#define TY_SHORT 6
+#define TY_USHORT 7
+#define TY_INT 8
+#define TY_UINT 9
+#define TY_LONG 10
+#define TY_ULONG 11
+#define TY_LLONG 12
+#define TY_ULLONG 13
+#define TY_FLOAT 14
+#define TY_DOUBLE 15
+#define TY_LDOUBLE 16
+#define TY_PTR 17
+#define TY_ARRAY 18
+#define TY_FUNC 19
+#define TY_STRUCT 20
+#define TY_UNION 21
+#define TY_ENUM 22
+
+#define REC_STRUCT 0
+#define REC_UNION 1
+#define REC_ENUM 2
+
+typedef struct CType {
+    int kind;
+    int base;       /* pointee / element / return type / enum underlying */
+    int array_len;  /* element count, -1 = incomplete */
+    int is_const;
+    int is_volatile;
+    int is_restrict;
+    int record;     /* record id for struct/union/enum */
+    int nparams;    /* function parameter count */
+    int *params;    /* function parameter type ids */
+    int variadic;
+    int has_proto;  /* 1 if the parameter list was a prototype (not just ()) */
+    int array_vla;
+} CType;
+
+static CType **g_types = (CType **)0;
+static int g_type_count = 0;
+static int g_type_cap = 0;
+
+typedef struct Field {
+    char *name;
+    int type_id;
+    int bitwidth; /* -1 when not a bitfield */
+    int node;
+} Field;
+
+typedef struct Record {
+    char *tag;
+    int kind; /* REC_STRUCT / REC_UNION / REC_ENUM */
+    Field *fields;
+    int nfields;
+    int capfields;
+    int complete;
+    int size;
+    int align;
+    int node;
+    long long *enum_values;
+    int nenum;
+    int capenum;
+} Record;
+
+static Record **g_records = (Record **)0;
+static int g_record_count = 0;
+static int g_record_cap = 0;
+
+static int ty_alloc(int kind, int base) {
+    CType *t;
+    if (g_type_count >= g_type_cap) {
+        int next = g_type_cap == 0 ? 128 : g_type_cap * 2;
+        g_types = (CType **)cc_realloc(g_types, (size_t)next * sizeof(CType *));
+        g_type_cap = next;
+    }
+    t = (CType *)cc_alloc(sizeof(CType));
+    t->kind = kind;
+    t->base = base;
+    t->array_len = -2;
+    t->is_const = 0;
+    t->is_volatile = 0;
+    t->is_restrict = 0;
+    t->record = -1;
+    t->nparams = 0;
+    t->params = (int *)0;
+    t->variadic = 0;
+    t->has_proto = 1;
+    t->array_vla = 0;
+    g_types[g_type_count] = t;
+    g_type_count++;
+    return g_type_count - 1;
+}
+
+static CType *ty_get(int id) {
+    if (id <= 0 || id >= g_type_count)
+        return (CType *)0;
+    return g_types[id];
+}
+
+static int ty_new(int kind) {
+    return ty_alloc(kind, 0);
+}
+
+static int g_ty_inited = 0;
+
+static void ty_init(void) {
+    int i;
+    if (g_ty_inited)
+        return;
+    g_ty_inited = 1;
+    /* ids 0..16 are reserved so that the kind constants double as type ids
+     * for the fundamental types */
+    for (i = 0; i <= TY_LDOUBLE; i++) {
+        int id = ty_alloc(i, 0);
+        (void)id;
+    }
+}
+
+static int ty_ptr(int base) {
+    return ty_alloc(TY_PTR, base);
+}
+
+static int ty_array(int base, int len) {
+    int id = ty_alloc(TY_ARRAY, base);
+    ty_get(id)->array_len = len;
+    return id;
+}
+
+static int ty_func(int ret, int *params, int nparams, int variadic, int has_proto) {
+    int id = ty_alloc(TY_FUNC, ret);
+    CType *t = ty_get(id);
+    t->nparams = nparams;
+    t->variadic = variadic;
+    t->has_proto = has_proto;
+    t->params = (int *)0;
+    if (nparams > 0) {
+        int i;
+        t->params = (int *)cc_alloc((size_t)nparams * sizeof(int));
+        for (i = 0; i < nparams; i++)
+            t->params[i] = params[i];
+    }
+    return id;
+}
+
+static int ty_with_const(int id, int is_const) {
+    CType *src = ty_get(id);
+    int nid;
+    CType *dst;
+    if (src == (CType *)0)
+        return id;
+    if (src->is_const == is_const)
+        return id;
+    nid = ty_alloc(src->kind, src->base);
+    dst = ty_get(nid);
+    *dst = *src;
+    dst->is_const = is_const;
+    return nid;
+}
+
+static int ty_with_qual(int id, int is_const, int is_volatile, int is_restrict) {
+    CType *src = ty_get(id);
+    int nid;
+    CType *dst;
+    if (src == (CType *)0)
+        return id;
+    if (src->is_const == is_const && src->is_volatile == is_volatile && src->is_restrict == is_restrict)
+        return id;
+    nid = ty_alloc(src->kind, src->base);
+    dst = ty_get(nid);
+    *dst = *src;
+    dst->is_const = is_const;
+    dst->is_volatile = is_volatile;
+    dst->is_restrict = is_restrict;
+    return nid;
+}
+
+static int rec_new(int kind, const char *tag, int node) {
+    Record *r;
+    if (g_record_count >= g_record_cap) {
+        int next = g_record_cap == 0 ? 32 : g_record_cap * 2;
+        g_records = (Record **)cc_realloc(g_records, (size_t)next * sizeof(Record *));
+        g_record_cap = next;
+    }
+    r = (Record *)cc_alloc(sizeof(Record));
+    r->tag = tag == (const char *)0 ? (char *)0 : cc_strdup(tag);
+    r->kind = kind;
+    r->fields = (Field *)0;
+    r->nfields = 0;
+    r->capfields = 0;
+    r->complete = 0;
+    r->size = 0;
+    r->align = 1;
+    r->node = node;
+    r->enum_values = (long long *)0;
+    r->nenum = 0;
+    r->capenum = 0;
+    g_records[g_record_count] = r;
+    g_record_count++;
+    return g_record_count - 1;
+}
+
+static Record *rec_get(int id) {
+    if (id < 0 || id >= g_record_count)
+        return (Record *)0;
+    return g_records[id];
+}
+
+static void rec_add_field(int rid, const char *name, int type_id, int bitwidth, int node) {
+    Record *r = rec_get(rid);
+    Field *f;
+    if (r == (Record *)0)
+        return;
+    if (r->nfields >= r->capfields) {
+        int next = r->capfields == 0 ? 8 : r->capfields * 2;
+        Field *grown = (Field *)cc_alloc((size_t)next * sizeof(Field));
+        int i;
+        for (i = 0; i < r->nfields; i++)
+            grown[i] = r->fields[i];
+        r->fields = grown;
+        r->capfields = next;
+    }
+    f = &r->fields[r->nfields];
+    f->name = name == (const char *)0 ? (char *)0 : cc_strdup(name);
+    f->type_id = type_id;
+    f->bitwidth = bitwidth;
+    f->node = node;
+    r->nfields++;
+}
+
+static int ty_struct(int rid) {
+    int id = ty_alloc(TY_STRUCT, 0);
+    ty_get(id)->record = rid;
+    return id;
+}
+
+static int ty_union(int rid) {
+    int id = ty_alloc(TY_UNION, 0);
+    ty_get(id)->record = rid;
+    return id;
+}
+
+static int ty_enum(int rid) {
+    int id = ty_alloc(TY_ENUM, 0);
+    ty_get(id)->record = rid;
+    ty_get(id)->base = TY_INT;
+    return id;
+}
+
+static int ty_is_integer(int id) {
+    CType *t = ty_get(id);
+    if (t == (CType *)0)
+        return 0;
+    if (t->kind >= TY_BOOL && t->kind <= TY_ULLONG)
+        return 1;
+    if (t->kind == TY_ENUM)
+        return 1;
+    return 0;
+}
+
+static int ty_is_float(int id) {
+    CType *t = ty_get(id);
+    if (t == (CType *)0)
+        return 0;
+    return t->kind == TY_FLOAT || t->kind == TY_DOUBLE || t->kind == TY_LDOUBLE;
+}
+
+static int ty_is_arith(int id) {
+    return ty_is_integer(id) || ty_is_float(id);
+}
+
+static int ty_is_ptr(int id) {
+    CType *t = ty_get(id);
+    return t != (CType *)0 && t->kind == TY_PTR;
+}
+
+static int ty_is_array(int id) {
+    CType *t = ty_get(id);
+    return t != (CType *)0 && t->kind == TY_ARRAY;
+}
+
+static int ty_is_func(int id) {
+    CType *t = ty_get(id);
+    return t != (CType *)0 && t->kind == TY_FUNC;
+}
+
+static int ty_is_void(int id) {
+    CType *t = ty_get(id);
+    return t != (CType *)0 && t->kind == TY_VOID;
+}
+
+static int ty_is_record(int id) {
+    CType *t = ty_get(id);
+    return t != (CType *)0 && (t->kind == TY_STRUCT || t->kind == TY_UNION);
+}
+
+static int ty_is_unsigned(int id) {
+    CType *t = ty_get(id);
+    if (t == (CType *)0)
+        return 0;
+    if (t->kind == TY_BOOL || t->kind == TY_UCHAR || t->kind == TY_USHORT || t->kind == TY_UINT ||
+        t->kind == TY_ULONG || t->kind == TY_ULLONG || t->kind == TY_ENUM)
+        return 1;
+    return 0;
+}
+
+static int ty_is_scalar(int id) {
+    CType *t = ty_get(id);
+    if (ty_is_arith(id))
+        return 1;
+    if (t != (CType *)0 && (t->kind == TY_PTR || t->kind == TY_ARRAY))
+        return 1;
+    return 0;
+}
+
+static int ty_base(int id) {
+    CType *t = ty_get(id);
+    if (t == (CType *)0)
+        return 0;
+    if (t->kind == TY_ENUM)
+        return t->base > 0 ? t->base : TY_INT;
+    return t->base;
+}
+
+/* Array and function types decay to pointers in rvalue contexts. */
+static int ty_decay(int id) {
+    CType *t = ty_get(id);
+    if (t == (CType *)0)
+        return id;
+    if (t->kind == TY_ARRAY)
+        return ty_ptr(t->base);
+    if (t->kind == TY_FUNC)
+        return ty_ptr(id);
+    return id;
+}
+
+static int ty_int_rank(int id) {
+    CType *t = ty_get(id);
+    if (t == (CType *)0)
+        return 0;
+    if (t->kind == TY_BOOL)
+        return 1;
+    if (t->kind == TY_CHAR || t->kind == TY_SCHAR || t->kind == TY_UCHAR)
+        return 2;
+    if (t->kind == TY_SHORT || t->kind == TY_USHORT)
+        return 3;
+    if (t->kind == TY_INT || t->kind == TY_UINT || t->kind == TY_ENUM)
+        return 4;
+    if (t->kind == TY_LONG || t->kind == TY_ULONG)
+        return 5;
+    if (t->kind == TY_LLONG || t->kind == TY_ULLONG)
+        return 6;
+    return 0;
+}
+
+static int ty_size(int id) {
+    CType *t = ty_get(id);
+    Record *r;
+    if (t == (CType *)0)
+        return 0;
+    switch (t->kind) {
+    case TY_VOID:
+        return 0;
+    case TY_BOOL:
+    case TY_CHAR:
+    case TY_SCHAR:
+    case TY_UCHAR:
+        return 1;
+    case TY_SHORT:
+    case TY_USHORT:
+        return 2;
+    case TY_INT:
+    case TY_UINT:
+    case TY_FLOAT:
+    case TY_ENUM:
+        return 4;
+    case TY_LONG:
+    case TY_ULONG:
+    case TY_LLONG:
+    case TY_ULLONG:
+    case TY_DOUBLE:
+    case TY_PTR:
+        return 8;
+    case TY_LDOUBLE:
+        return 16;
+    case TY_ARRAY:
+        if (t->array_len < 0)
+            return 0;
+        return ty_size(t->base) * t->array_len;
+    case TY_FUNC:
+        return 0;
+    case TY_STRUCT:
+    case TY_UNION:
+        r = rec_get(t->record);
+        if (r == (Record *)0 || !r->complete)
+            return 0;
+        return r->size;
+    }
+    return 0;
+}
+
+static int ty_record_complete(int id) {
+    CType *t = ty_get(id);
+    Record *r;
+    if (t == (CType *)0)
+        return 0;
+    if (t->kind != TY_STRUCT && t->kind != TY_UNION && t->kind != TY_ENUM)
+        return 1;
+    r = rec_get(t->record);
+    return r != (Record *)0 && r->complete;
+}
+
+static int ty_array_incomplete(int id) {
+    CType *t = ty_get(id);
+    if (t == (CType *)0)
+        return 0;
+    if (t->kind != TY_ARRAY)
+        return 0;
+    if (t->array_len < 0)
+        return 1;
+    return ty_array_incomplete(t->base);
+}
+
+static int ty_is_qual(int id) {
+    CType *t = ty_get(id);
+    return t != (CType *)0 && (t->is_const || t->is_volatile || t->is_restrict);
+}
+
+/* Compatibility ignoring top-level qualifiers (assignment compatibility). */
+static int ty_compat(int a, int b) {
+    CType *ta;
+    CType *tb;
+    if (a == b)
+        return 1;
+    ta = ty_get(a);
+    tb = ty_get(b);
+    if (ta == (CType *)0 || tb == (CType *)0)
+        return 0;
+    if (ta->kind == TY_ENUM && tb->kind == TY_ENUM)
+        return ta->record == tb->record;
+    if (ta->kind == TY_ENUM)
+        return tb->kind == TY_INT;
+    if (tb->kind == TY_ENUM)
+        return ta->kind == TY_INT;
+    if (ta->kind != tb->kind)
+        return 0;
+    switch (ta->kind) {
+    case TY_PTR:
+        return ty_compat(ta->base, tb->base);
+    case TY_ARRAY:
+        if (ta->array_len >= 0 && tb->array_len >= 0 && ta->array_len != tb->array_len)
+            return 0;
+        return ty_compat(ta->base, tb->base);
+    case TY_FUNC:
+        return 1;
+    case TY_STRUCT:
+    case TY_UNION:
+        return ta->record == tb->record;
+    default:
+        return 1;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Type names                                                          */
+/* ------------------------------------------------------------------ */
+
+static const char *ty_prims[] = {"<none>",    "void",      "_Bool",   "char",      "signed char", "unsigned char",
+                                 "short",     "unsigned short", "int", "unsigned int", "long",    "unsigned long",
+                                 "long long", "unsigned long long", "float", "double", "long double"};
+
+static void ty_name_into(int id, StrBuf *sb);
+static void ty_name_decl(int id, const char *inner, StrBuf *sb);
+
+static void ty_name_qual(int id, StrBuf *sb) {
+    CType *t = ty_get(id);
+    if (t == (CType *)0)
+        return;
+    if (t->is_const)
+        sb->append("const ");
+    if (t->is_volatile)
+        sb->append("volatile ");
+    if (t->is_restrict)
+        sb->append("restrict ");
+}
+
+/* Print the base type name with its qualifiers (no declarator operators). */
+static void ty_print_base(int id, StrBuf *sb) {
+    CType *t = ty_get(id);
+    if (t == (CType *)0) {
+        sb->append("<unknown>");
+        return;
+    }
+    if (t->kind == TY_STRUCT || t->kind == TY_UNION) {
+        Record *r = rec_get(t->record);
+        ty_name_qual(id, sb);
+        sb->append(t->kind == TY_STRUCT ? "struct " : "union ");
+        if (r != (Record *)0 && r->tag != (char *)0)
+            sb->append(r->tag);
+        else
+            sb->append("<anonymous>");
+        return;
+    }
+    if (t->kind == TY_ENUM) {
+        Record *r = rec_get(t->record);
+        sb->append("enum ");
+        if (r != (Record *)0 && r->tag != (char *)0)
+            sb->append(r->tag);
+        else
+            sb->append("<anonymous>");
+        return;
+    }
+    ty_name_qual(id, sb);
+    if (t->kind >= 0 && t->kind <= TY_LDOUBLE)
+        sb->append(ty_prims[t->kind]);
+    else
+        sb->append("<type>");
+}
+
+static void ty_name_into(int id, StrBuf *sb) {
+    CType *t = ty_get(id);
+    if (t == (CType *)0) {
+        sb->append("<unknown>");
+        return;
+    }
+    if (t->kind == TY_PTR || t->kind == TY_ARRAY || t->kind == TY_FUNC) {
+        ty_name_decl(id, "", sb);
+        return;
+    }
+    ty_print_base(id, sb);
+}
+
+/* Build a declarator-style name: e.g. "int (*)(int)" for a function pointer. */
+static void ty_name_decl(int id, const char *inner, StrBuf *sb) {
+    CType *t = ty_get(id);
+    if (t == (CType *)0) {
+        sb->append("<unknown>");
+        return;
+    }
+    if (t->kind == TY_PTR) {
+        StrBuf nb;
+        CType *bt = ty_get(t->base);
+        int needs_group = bt != (CType *)0 && (bt->kind == TY_FUNC || bt->kind == TY_ARRAY);
+        nb.init();
+        if (needs_group) {
+            nb.append("(");
+            nb.append("*");
+            if (t->is_const)
+                nb.append("const ");
+            nb.append(inner == (const char *)0 ? "" : inner);
+            nb.append(")");
+        } else {
+            nb.append("*");
+            if (t->is_const)
+                nb.append("const ");
+            if (inner != (const char *)0 && inner[0] != '\0')
+                nb.append(inner);
+        }
+        ty_name_decl(t->base, nb.cstr(), sb);
+        nb.free_all();
+        return;
+    }
+    if (t->kind == TY_ARRAY) {
+        StrBuf nb;
+        nb.init();
+        nb.append(inner == (const char *)0 ? "" : inner);
+        if (t->array_len >= 0)
+            nb.append(cc_fmt("[%d]", t->array_len));
+        else
+            nb.append("[]");
+        ty_name_decl(t->base, nb.cstr(), sb);
+        nb.free_all();
+        return;
+    }
+    if (t->kind == TY_FUNC) {
+        StrBuf nb;
+        int i;
+        nb.init();
+        nb.append(inner == (const char *)0 ? "" : inner);
+        nb.append("(");
+        if (t->nparams == 0 && !t->variadic)
+            nb.append("void");
+        for (i = 0; i < t->nparams; i++) {
+            if (i > 0)
+                nb.append(", ");
+            ty_name_decl(t->params[i], "", &nb);
+        }
+        if (t->variadic) {
+            if (t->nparams > 0)
+                nb.append(", ");
+            nb.append("...");
+        }
+        nb.append(")");
+        ty_name_decl(t->base, nb.cstr(), sb);
+        nb.free_all();
+        return;
+    }
+    ty_print_base(id, sb);
+    if (inner != (const char *)0 && inner[0] != '\0') {
+        sb->append(" ");
+        sb->append(inner);
+    }
+}
+
+static const char *ty_name(int id) {
+    static char bufs[4][256];
+    static int slot = 0;
+    StrBuf sb;
+    char *out;
+    sb.init();
+    ty_name_decl(id, "", &sb);
+    out = bufs[slot];
+    slot = (slot + 1) % 4;
+    snprintf(out, 256, "%s", sb.cstr());
+    sb.free_all();
+    return out;
+}
+
+#endif

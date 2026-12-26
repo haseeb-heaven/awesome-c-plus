@@ -1,0 +1,120 @@
+/* cwget — segmented resume state (<output>.cwget) load/save. */
+#ifndef CWGET_STATE_HP
+#define CWGET_STATE_HP
+
+#include <stdio.h>
+#include <string.h>
+#include "plan.hp"
+#include "util.hp"
+
+static int state_path_for(const char *output_path, char *out, size_t cap) {
+    if (snprintf(out, cap, "%s.cwget", output_path) >= (int)cap)
+        return 0;
+    return 1;
+}
+
+/* Atomic save: write a sibling temp file, then rename over the target. */
+static int state_write(const char *path, const char *url, unsigned long long total,
+                       const Segment *segs, int count) {
+    char tmp[CW_PATH_MAX + 64];
+    FILE *f;
+    int ok = 1;
+    if (snprintf(tmp, sizeof(tmp), "%s.tmp", path) >= (int)sizeof(tmp))
+        return 0;
+    f = fopen(tmp, "w");
+    if (f == NULL)
+        return 0;
+    if (fprintf(f, "cwget-state 1\nurl %s\nsize %llu\ncount %d\n", url, total, count) < 0)
+        ok = 0;
+    for (int i = 0; i < count && ok; i++) {
+        if (fprintf(f, "%llu %llu %llu\n", segs[i].start, segs[i].end, segs[i].done) < 0)
+            ok = 0;
+    }
+    if (fclose(f) != 0)
+        ok = 0;
+    if (!ok) {
+        remove(tmp);
+        return 0;
+    }
+    if (rename(tmp, path) != 0) {
+        remove(tmp);
+        return 0;
+    }
+    return 1;
+}
+
+/* Load a state file.  Returns the segment count when the file is valid and
+ * matches (url, total); otherwise 0 (the caller restarts from scratch). */
+static int state_read(const char *path, const char *url, unsigned long long total,
+                      Segment *segs, int cap) {
+    FILE *f = fopen(path, "r");
+    char line[CW_URL_MAX + 64];
+    char file_url[CW_URL_MAX];
+    unsigned long long file_total = 0;
+    int count = 0;
+    int seen_version = 0;
+    int line_no = 0;
+    int ok = 1;
+
+    if (f == NULL)
+        return 0;
+    file_url[0] = '\0';
+    while (fgets(line, sizeof(line), f) != NULL && ok) {
+        size_t len = strlen(line);
+        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r'))
+            line[--len] = '\0';
+        line_no++;
+        if (line_no == 1) {
+            if (strcmp(line, "cwget-state 1") != 0)
+                ok = 0;
+            else
+                seen_version = 1;
+        } else if (strncmp(line, "url ", 4) == 0) {
+            snprintf(file_url, sizeof(file_url), "%s", line + 4);
+        } else if (strncmp(line, "size ", 5) == 0) {
+            if (!parse_ull(line + 5, &file_total))
+                ok = 0;
+        } else if (strncmp(line, "count ", 6) == 0) {
+            unsigned long long n = 0;
+            if (!parse_ull(line + 6, &n) || n < 1ULL || n > (unsigned long long)cap)
+                ok = 0;
+            else
+                count = (int)n;
+        } else {
+            unsigned long long a = 0, b = 0, c = 0;
+            char extra[8];
+            int idx = line_no - 5;
+            if (count <= 0 || idx < 0 || idx >= count || idx >= cap)
+                ok = 0;
+            else if (sscanf(line, "%llu %llu %llu %7s", &a, &b, &c, extra) != 3)
+                ok = 0;
+            else {
+                segs[idx].start = a;
+                segs[idx].end = b;
+                segs[idx].done = c;
+                segs[idx].status = 0;
+                segs[idx].attempts = 0;
+                segs[idx].http_code = 0;
+                segs[idx].last_error[0] = '\0';
+            }
+        }
+    }
+    fclose(f);
+    if (!ok || !seen_version || count <= 0 || strcmp(file_url, url) != 0 || file_total != total)
+        return 0;
+    /* Validate the layout: contiguous, in range, done within bounds. */
+    {
+        unsigned long long cursor = 0;
+        for (int i = 0; i < count; i++) {
+            if (segs[i].start != cursor || segs[i].end < segs[i].start ||
+                segs[i].end >= total || segs[i].done > segs[i].end - segs[i].start + 1ULL)
+                return 0;
+            cursor = segs[i].end + 1ULL;
+        }
+        if (cursor != total)
+            return 0;
+    }
+    return count;
+}
+
+#endif

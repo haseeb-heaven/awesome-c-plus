@@ -1,0 +1,1137 @@
+/*
+ * gui.hp — the SDL3 waveform editor window.
+ *
+ * Layout: title bar, two rows of tool buttons, a time ruler, a zoomable
+ * waveform with drag selection and playhead, and a three-line status bar.
+ * Every button maps onto the same command interpreter the CLI uses, so the
+ * GUI and the headless `--script` mode run identical editing code.
+ */
+#ifndef CAUDACITY_GUI_HP
+#define CAUDACITY_GUI_HP
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include "SDL3/SDL.h"
+#include "caudacity.h"
+#include "stdlib/gfx_sdl3.hp"
+
+#define GUI_W 1200
+#define GUI_H 760
+#define GUI_TITLE_H 40
+#define GUI_BTN_Y1 46
+#define GUI_BTN_Y2 82
+#define GUI_BTN_H 30
+#define GUI_BTN_W 105
+#define GUI_BTN_GAP 2
+#define GUI_RULER_Y 118
+#define GUI_WAVE_Y 150
+#define GUI_WAVE_H 530
+#define GUI_STATUS_Y 688
+
+enum {
+    ACT_NONE = 0,
+    ACT_PLAY, ACT_STOP, ACT_REC, ACT_UNDO, ACT_REDO, ACT_CUT, ACT_COPY,
+    ACT_PASTE, ACT_TRIM, ACT_SILENCE, ACT_REVERSE, ACT_NORMALIZE, ACT_AMPLIFY,
+    ACT_FADEIN, ACT_FADEOUT, ACT_BASS, ACT_TREBLE, ACT_ZOOM_IN, ACT_ZOOM_OUT,
+    ACT_ZOOM_FIT, ACT_EXPORT, ACT_QUIT
+};
+
+enum {
+    PR_NONE = 0,
+    PR_AMPLIFY, PR_FADEIN, PR_FADEOUT, PR_BASS, PR_TREBLE
+};
+
+typedef struct {
+    const char *label;
+    int action;
+} GuiButton;
+
+static const GuiButton GUI_ROW1[11] = {
+    {"Play", ACT_PLAY}, {"Stop", ACT_STOP}, {"Rec", ACT_REC}, {"Undo", ACT_UNDO},
+    {"Redo", ACT_REDO}, {"Cut", ACT_CUT}, {"Copy", ACT_COPY}, {"Paste", ACT_PASTE},
+    {"Trim", ACT_TRIM}, {"Silence", ACT_SILENCE}, {"Reverse", ACT_REVERSE}
+};
+
+static const GuiButton GUI_ROW2[11] = {
+    {"Normalize", ACT_NORMALIZE}, {"Amplify", ACT_AMPLIFY}, {"Fade In", ACT_FADEIN},
+    {"Fade Out", ACT_FADEOUT}, {"Bass EQ", ACT_BASS}, {"Treble EQ", ACT_TREBLE},
+    {"Zoom -", ACT_ZOOM_OUT}, {"Zoom +", ACT_ZOOM_IN}, {"Fit", ACT_ZOOM_FIT},
+    {"Export", ACT_EXPORT}, {"Quit", ACT_QUIT}
+};
+
+typedef struct {
+    Session *s;
+    CauEngine eng;
+    cplus_gfx_window g;
+    size_t view_start;
+    size_t view_len;
+    int dragging;
+    size_t drag_anchor;
+    int prompt_action;
+    char prompt_label[48];
+    char prompt_buf[32];
+    int prompt_len;
+    int running;
+    int recording;
+    char msg[300];
+    size_t play_head;
+    int mouse_x, mouse_y;
+} Gui;
+
+/* ------------------------------------------------------------------ */
+/* Small helpers                                                       */
+/* ------------------------------------------------------------------ */
+
+static void gui_set_msg(Gui *gui, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(gui->msg, sizeof(gui->msg), fmt, ap);
+    va_end(ap);
+    snprintf(gui->s->status, sizeof(gui->s->status), "%s", gui->msg);
+}
+
+static void gui_fmt_time(char *buf, size_t n, double secs) {
+    int m;
+    double s;
+    if (secs < 0.0)
+        secs = 0.0;
+    m = (int)(secs / 60.0);
+    s = secs - (double)m * 60.0;
+    if (m > 0)
+        snprintf(buf, n, "%d:%06.3f", m, s);
+    else
+        snprintf(buf, n, "%.3fs", s);
+}
+
+static void gui_text(Gui *gui, int x, int y, unsigned char r, unsigned char gg, unsigned char b, const char *text) {
+    uint64_t now = SDL_GetTicks();
+    (void)now;
+    cplus_gfx_color(&gui->g, r, gg, b);
+    cplus_gfx_text(&gui->g, x, y, text);
+}
+
+static size_t gui_frame_at_x(Gui *gui, int x) {
+    size_t frames = gui->s->a.frames;
+    double rel;
+    if (frames == 0 || gui->view_len == 0)
+        return 0;
+    if (x < 0)
+        x = 0;
+    if (x >= GUI_W)
+        x = GUI_W - 1;
+    rel = (double)x / (double)GUI_W * (double)gui->view_len;
+    {
+        size_t f = gui->view_start + (size_t)rel;
+        if (f > frames)
+            f = frames;
+        return f;
+    }
+}
+
+static int gui_x_at_frame(Gui *gui, size_t frame) {
+    double rel;
+    if (gui->view_len == 0)
+        return -100000;
+    rel = ((double)frame - (double)gui->view_start) / (double)gui->view_len * (double)GUI_W;
+    if (rel < -1e6)
+        rel = -1e6;
+    if (rel > 1e6)
+        rel = 1e6;
+    return (int)rel;
+}
+
+static void gui_clamp_view(Gui *gui) {
+    size_t frames = gui->s->a.frames;
+    if (frames == 0) {
+        gui->view_start = 0;
+        gui->view_len = 1;
+        return;
+    }
+    if (gui->view_len < 64)
+        gui->view_len = 64;
+    if (gui->view_len > frames)
+        gui->view_len = frames;
+    if (gui->view_len == 0)
+        gui->view_len = 1;
+    if (gui->view_start > frames)
+        gui->view_start = frames;
+    if (gui->view_start + gui->view_len > frames)
+        gui->view_start = (frames > gui->view_len) ? (frames - gui->view_len) : 0;
+}
+
+static void gui_fit(Gui *gui) {
+    size_t frames = gui->s->a.frames;
+    gui->view_start = 0;
+    gui->view_len = frames > 0 ? frames : 1;
+    gui_clamp_view(gui);
+}
+
+static void gui_zoom(Gui *gui, double factor, size_t anchor) {
+    size_t frames = gui->s->a.frames;
+    double ratio;
+    size_t new_len;
+    if (frames == 0)
+        return;
+    ratio = (double)(anchor - gui->view_start) / (double)(gui->view_len > 0 ? gui->view_len : 1);
+    new_len = (size_t)llround((double)gui->view_len * factor);
+    if (new_len < 64)
+        new_len = 64;
+    if (new_len > frames)
+        new_len = frames;
+    {
+        double ns = (double)anchor - ratio * (double)new_len;
+        if (ns < 0.0)
+            ns = 0.0;
+        if (ns > (double)frames)
+            ns = (double)frames;
+        gui->view_start = (size_t)ns;
+        gui->view_len = new_len;
+    }
+    gui_clamp_view(gui);
+}
+
+/* ------------------------------------------------------------------ */
+/* Editing actions                                                     */
+/* ------------------------------------------------------------------ */
+
+static int gui_selection_range(Gui *gui, size_t *start, size_t *end) {
+    Session *s = gui->s;
+    if (s->a.frames == 0)
+        return 0;
+    if (s->sel_active && s->sel_b > s->sel_a) {
+        *start = s->sel_a;
+        *end = s->sel_b;
+        return 1;
+    }
+    *start = 0;
+    *end = s->a.frames;
+    return 1;
+}
+
+static int gui_apply(Gui *gui, const char *line) {
+    char err[256];
+    Session *s = gui->s;
+    if (engine_play_active(&gui->eng))
+        engine_play_stop(&gui->eng);
+    err[0] = '\0';
+    if (!script_exec(s, line, err, sizeof(err))) {
+        gui_set_msg(gui, "%s", err);
+        return 0;
+    }
+    if (s->status[0] != '\0')
+        snprintf(gui->msg, sizeof(gui->msg), "%s", s->status);
+    gui_clamp_view(gui);
+    return 1;
+}
+
+static void gui_prompt_open(Gui *gui, int action, const char *label, const char *defval) {
+    gui->prompt_action = action;
+    snprintf(gui->prompt_label, sizeof(gui->prompt_label), "%s", label);
+    snprintf(gui->prompt_buf, sizeof(gui->prompt_buf), "%s", defval);
+    gui->prompt_len = (int)strlen(gui->prompt_buf);
+}
+
+static void gui_prompt_commit(Gui *gui) {
+    char line[128];
+    int action = gui->prompt_action;
+    char *end = NULL;
+    double v;
+    gui->prompt_action = PR_NONE;
+    v = strtod(gui->prompt_buf, &end);
+    if (end == gui->prompt_buf || end[0] != '\0' || v != v) {
+        gui_set_msg(gui, "Invalid number '%.24s'", gui->prompt_buf);
+        return;
+    }
+    if (action == PR_AMPLIFY)
+        snprintf(line, sizeof(line), "amplify %.4f", v);
+    else if (action == PR_FADEIN)
+        snprintf(line, sizeof(line), "fade in %.4f", v);
+    else if (action == PR_FADEOUT)
+        snprintf(line, sizeof(line), "fade out %.4f", v);
+    else if (action == PR_BASS)
+        snprintf(line, sizeof(line), "eq low 250 %.4f", v);
+    else if (action == PR_TREBLE)
+        snprintf(line, sizeof(line), "eq high 4000 %.4f", v);
+    else
+        return;
+    gui_apply(gui, line);
+}
+
+static void gui_export_default(Gui *gui) {
+    char path[CAU_MAX_PATH + 32];
+    Session *s = gui->s;
+    if (s->a.frames == 0) {
+        gui_set_msg(gui, "Nothing to export");
+        return;
+    }
+    if (s->path[0] != '\0') {
+        const char *slash = strrchr(s->path, '/');
+        const char *base = slash != NULL ? slash + 1 : s->path;
+        const char *dot = strrchr(base, '.');
+        size_t dirlen = slash != NULL ? (size_t)(slash - s->path + 1) : 0;
+        char stem[512];
+        size_t sl = dot != NULL ? (size_t)(dot - base) : strlen(base);
+        if (sl > sizeof(stem) - 16)
+            sl = sizeof(stem) - 16;
+        memcpy(stem, base, sl);
+        stem[sl] = '\0';
+        if (dirlen > CAU_MAX_PATH - 64)
+            dirlen = 0;
+        memcpy(path, s->path, dirlen);
+        snprintf(path + dirlen, sizeof(path) - dirlen, "%s-edited%s", stem, format_extension(s->export_fmt));
+    } else {
+        snprintf(path, sizeof(path), "caudacity-export%s", format_extension(s->export_fmt));
+    }
+    {
+        char err[256];
+        if (engine_play_active(&gui->eng))
+            engine_play_stop(&gui->eng);
+        err[0] = '\0';
+        if (audio_write_file(path, &s->a, s->export_fmt, err, sizeof(err))) {
+            s->dirty = 0;
+            gui_set_msg(gui, "Exported %s (%s)", path, format_name(s->export_fmt));
+        } else {
+            gui_set_msg(gui, "Export failed: %s", err);
+        }
+    }
+}
+
+static void gui_record_toggle(Gui *gui) {
+    Session *s = gui->s;
+    if (!gui->recording) {
+        int ch = s->a.frames > 0 ? s->a.channels : 1;
+        int rate = s->a.frames > 0 ? s->a.rate : 44100;
+        if (engine_record_start(&gui->eng, ch, rate)) {
+            gui->recording = 1;
+            gui_set_msg(gui, "Recording via %s… press R or Rec to stop", engine_backend(&gui->eng));
+        } else {
+            gui_set_msg(gui, "No capture device available");
+        }
+        return;
+    }
+    {
+        Audio rec;
+        audio_init(&rec);
+        engine_record_stop(&gui->eng, &rec, 1);
+        gui->recording = 0;
+        if (rec.frames == 0) {
+            gui_set_msg(gui, "Recording produced no audio");
+            audio_free(&rec);
+            return;
+        }
+        if (s->a.frames == 0) {
+            if (history_push(s)) {
+                audio_set(&s->a, rec.channels, rec.rate, rec.frames);
+                memcpy(s->a.data, rec.data, rec.frames * (size_t)rec.channels * sizeof(float));
+                s->cursor = s->a.frames;
+                s->dirty = 1;
+                gui_fit(gui);
+                gui_set_msg(gui, "Recorded %.2f s (%d ch, %d Hz)", (double)rec.frames / rec.rate, rec.channels, rec.rate);
+            }
+        } else {
+            size_t at = s->cursor <= s->a.frames ? s->cursor : s->a.frames;
+            if (history_push(s)) {
+                if (!dsp_insert(&s->a, at, rec.data, rec.frames, rec.channels)) {
+                    (void)history_undo(s);
+                    gui_set_msg(gui, "Inserting the recording failed (out of memory)");
+                } else {
+                    s->cursor = at + rec.frames;
+                    if (s->cursor > s->a.frames)
+                        s->cursor = s->a.frames;
+                    s->dirty = 1;
+                    gui_set_msg(gui, "Inserted %.2f s recording", (double)rec.frames / rec.rate);
+                }
+            }
+        }
+        audio_free(&rec);
+        gui_clamp_view(gui);
+    }
+}
+
+static void gui_action(Gui *gui, int action) {
+    Session *s = gui->s;
+    size_t a, b;
+    switch (action) {
+        case ACT_PLAY:
+            if (engine_play_active(&gui->eng)) {
+                gui->play_head = engine_play_position(&gui->eng);
+                engine_play_stop(&gui->eng);
+                gui_set_msg(gui, "Stopped");
+                break;
+            }
+            if (s->a.frames == 0) {
+                gui_set_msg(gui, "Nothing to play");
+                break;
+            }
+            if (s->sel_active && s->sel_b > s->sel_a) {
+                a = s->sel_a;
+                b = s->sel_b;
+            } else {
+                a = s->cursor <= s->a.frames ? s->cursor : 0;
+                b = s->a.frames;
+                if (a >= b)
+                    a = 0;
+            }
+            if (engine_play_start(&gui->eng, &s->a, a, b)) {
+                gui->play_head = a;
+                gui_set_msg(gui, "Playing via %s", engine_backend(&gui->eng));
+                if (a < gui->view_start || a >= gui->view_start + gui->view_len)
+                    gui->view_start = a;
+                gui_clamp_view(gui);
+            } else {
+                gui_set_msg(gui, "No audio output device available");
+            }
+            break;
+        case ACT_STOP:
+            if (gui->recording)
+                gui_record_toggle(gui);
+            if (engine_play_active(&gui->eng)) {
+                gui->play_head = engine_play_position(&gui->eng);
+                engine_play_stop(&gui->eng);
+            }
+            gui_set_msg(gui, "Stopped");
+            break;
+        case ACT_REC:
+            gui_record_toggle(gui);
+            break;
+        case ACT_UNDO:
+            if (engine_play_active(&gui->eng))
+                engine_play_stop(&gui->eng);
+            if (session_undo(s))
+                gui_set_msg(gui, "Undo");
+            else
+                gui_set_msg(gui, "Nothing to undo");
+            gui_clamp_view(gui);
+            break;
+        case ACT_REDO:
+            if (engine_play_active(&gui->eng))
+                engine_play_stop(&gui->eng);
+            if (session_redo(s))
+                gui_set_msg(gui, "Redo");
+            else
+                gui_set_msg(gui, "Nothing to redo");
+            gui_clamp_view(gui);
+            break;
+        case ACT_CUT:
+            if (!s->sel_active) {
+                gui_set_msg(gui, "Select a range to cut");
+                break;
+            }
+            if (gui_apply(gui, "cut"))
+                gui_set_msg(gui, "Cut %zu frames to clipboard", s->clip.frames);
+            break;
+        case ACT_COPY:
+            if (!s->sel_active) {
+                gui_set_msg(gui, "Select a range to copy");
+                break;
+            }
+            if (gui_apply(gui, "copy"))
+                gui_set_msg(gui, "Copied %zu frames", s->clip.frames);
+            break;
+        case ACT_PASTE:
+            if (!s->has_clip) {
+                gui_set_msg(gui, "Clipboard is empty");
+                break;
+            }
+            {
+                size_t at = s->sel_active ? s->sel_a : (s->cursor > 0 ? s->cursor : s->a.frames);
+                if (gui_apply(gui, "paste"))
+                    gui_set_msg(gui, "Pasted %zu frames at %.3f s", s->clip.frames, (double)at / (double)(s->a.rate > 0 ? s->a.rate : 44100));
+            }
+            break;
+        case ACT_TRIM:
+            if (!s->sel_active) {
+                gui_set_msg(gui, "Select a range to trim to");
+                break;
+            }
+            {
+                char tline[96];
+                snprintf(tline, sizeof(tline), "trim %zus %zus", s->sel_a, s->sel_b);
+                gui_apply(gui, tline);
+            }
+            break;
+        case ACT_SILENCE:
+            if (!s->sel_active) {
+                gui_set_msg(gui, "Select a range to silence");
+                break;
+            }
+            gui_apply(gui, "silence");
+            break;
+        case ACT_REVERSE:
+            gui_apply(gui, "reverse");
+            break;
+        case ACT_NORMALIZE:
+            if (s->a.frames == 0) {
+                gui_set_msg(gui, "Nothing to normalize");
+                break;
+            }
+            {
+                size_t st, en;
+                gui_selection_range(gui, &st, &en);
+                if (dsp_peak(&s->a, st, en) <= 1e-12)
+                    gui_set_msg(gui, "Selection is silent — nothing to normalize");
+                else
+                    gui_apply(gui, "normalize -1.0");
+            }
+            break;
+        case ACT_AMPLIFY:
+            gui_prompt_open(gui, PR_AMPLIFY, "Amplify (dB):", "3");
+            break;
+        case ACT_FADEIN:
+        case ACT_FADEOUT: {
+            size_t st, en;
+            double def;
+            gui_selection_range(gui, &st, &en);
+            def = (double)(en - st) / (double)(s->a.rate > 0 ? s->a.rate : 44100) * 0.1;
+            if (def < 0.05)
+                def = 0.05;
+            if (def > 5.0)
+                def = 5.0;
+            {
+                char dv[32];
+                snprintf(dv, sizeof(dv), "%.3f", def);
+                gui_prompt_open(gui, action == ACT_FADEIN ? PR_FADEIN : PR_FADEOUT,
+                                action == ACT_FADEIN ? "Fade in (seconds):" : "Fade out (seconds):", dv);
+            }
+            break;
+        }
+        case ACT_BASS:
+            gui_prompt_open(gui, PR_BASS, "Low shelf @250 Hz (dB):", "3");
+            break;
+        case ACT_TREBLE:
+            gui_prompt_open(gui, PR_TREBLE, "High shelf @4 kHz (dB):", "3");
+            break;
+        case ACT_ZOOM_IN:
+            gui_zoom(gui, 0.5, s->sel_active ? (s->sel_a + s->sel_b) / 2 : (gui->view_start + gui->view_len / 2));
+            break;
+        case ACT_ZOOM_OUT:
+            gui_zoom(gui, 2.0, s->sel_active ? (s->sel_a + s->sel_b) / 2 : (gui->view_start + gui->view_len / 2));
+            break;
+        case ACT_ZOOM_FIT:
+            gui_fit(gui);
+            gui_set_msg(gui, "Zoom fit");
+            break;
+        case ACT_EXPORT:
+            gui_export_default(gui);
+            break;
+        case ACT_QUIT:
+            gui->running = 0;
+            break;
+        default:
+            break;
+    }
+    (void)a;
+    (void)b;
+}
+
+/* Trim needs its explicit frame range from the selection. */
+static void gui_trim_selection(Gui *gui) {
+    Session *s = gui->s;
+    char line[96];
+    if (!s->sel_active) {
+        gui_set_msg(gui, "Select a range to trim to");
+        return;
+    }
+    snprintf(line, sizeof(line), "trim %zus %zus", s->sel_a, s->sel_b);
+    gui_apply(gui, line);
+}
+
+/* ------------------------------------------------------------------ */
+/* Drawing                                                             */
+/* ------------------------------------------------------------------ */
+
+static void gui_draw_button(Gui *gui, int x, int y, int w, int h, const char *label, int hover, int active) {
+    unsigned char r = 40, gg = 48, b = 66;
+    int tw;
+    int tx;
+    if (active) { r = 36; gg = 120; b = 128; }
+    else if (hover) { r = 58; gg = 74; b = 102; }
+    cplus_gfx_rect(&gui->g, x, y, w, h, 70, 86, 116);
+    cplus_gfx_rect(&gui->g, x + 1, y + 1, w - 2, h - 2, r, gg, b);
+    tw = (int)strlen(label) * 8;
+    tx = x + (w - tw) / 2;
+    gui_text(gui, tx, y + (h - 8) / 2, 232, 238, 248, label);
+}
+
+static double gui_pick_interval(double visible_secs) {
+    static const double steps[] = {0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5,
+                                   1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0};
+    double want = visible_secs * 90.0 / (double)GUI_W;
+    for (size_t i = 0; i < sizeof(steps) / sizeof(steps[0]); i++) {
+        if (steps[i] >= want)
+            return steps[i];
+    }
+    return 600.0;
+}
+
+static void gui_draw_wave(Gui *gui) {
+    Session *s = gui->s;
+    int rate = s->a.rate > 0 ? s->a.rate : 44100;
+    int center = GUI_WAVE_Y + GUI_WAVE_H / 2;
+    int amp_h = GUI_WAVE_H / 2 - 14;
+    double visible_secs = (double)gui->view_len / (double)rate;
+    double interval = gui_pick_interval(visible_secs);
+    double start_t = (double)gui->view_start / (double)rate;
+    cplus_gfx_window *g = &gui->g;
+
+    cplus_gfx_rect(g, 0, GUI_RULER_Y, GUI_W, GUI_WAVE_Y - GUI_RULER_Y, 17, 21, 31);
+    cplus_gfx_rect(g, 0, GUI_WAVE_Y, GUI_W, GUI_WAVE_H, 12, 15, 23);
+    if (s->a.frames == 0) {
+        gui_text(gui, 340, center - 8, 120, 136, 160, "No audio loaded — run: caudacity gui file.wav");
+        return;
+    }
+    /* zero line */
+    cplus_gfx_rect(g, 0, center, GUI_W, 1, 30, 38, 54);
+    /* selection overlay */
+    if (s->sel_active) {
+        int x0 = gui_x_at_frame(gui, s->sel_a);
+        int x1 = gui_x_at_frame(gui, s->sel_b);
+        SDL_FRect sel;
+        if (x0 < 0) x0 = 0;
+        if (x1 > GUI_W) x1 = GUI_W;
+        if (x1 > x0) {
+            SDL_SetRenderDrawBlendMode(g->renderer, SDL_BLENDMODE_BLEND);
+            SDL_SetRenderDrawColor(g->renderer, 56, 132, 255, 64);
+            sel.x = (float)x0;
+            sel.y = (float)GUI_WAVE_Y;
+            sel.w = (float)(x1 - x0);
+            sel.h = (float)GUI_WAVE_H;
+            SDL_RenderFillRect(g->renderer, &sel);
+            SDL_SetRenderDrawBlendMode(g->renderer, SDL_BLENDMODE_NONE);
+        }
+    }
+    /* waveform: min/max per pixel column */
+    for (int x = 0; x < GUI_W; x++) {
+        size_t f0 = gui->view_start + (size_t)((double)x * (double)gui->view_len / (double)GUI_W);
+        size_t f1 = gui->view_start + (size_t)((double)(x + 1) * (double)gui->view_len / (double)GUI_W);
+        float mn = 0.0f, mx = 0.0f;
+        size_t span, stride, i;
+        int y0, y1;
+        int in_sel = s->sel_active && f0 >= s->sel_a && f0 < s->sel_b;
+        if (f0 >= s->a.frames)
+            break;
+        if (f1 <= f0)
+            f1 = f0 + 1;
+        if (f1 > s->a.frames)
+            f1 = s->a.frames;
+        span = f1 - f0;
+        stride = span / 256 + 1;
+        mn = s->a.data[f0 * (size_t)s->a.channels];
+        mx = mn;
+        for (i = f0; i < f1; i += stride) {
+            float v = 0.0f;
+            for (int c = 0; c < s->a.channels; c++)
+                v += s->a.data[i * (size_t)s->a.channels + (size_t)c];
+            v /= (float)s->a.channels;
+            if (v < mn) mn = v;
+            if (v > mx) mx = v;
+        }
+        y0 = center - (int)((double)mx * (double)amp_h);
+        y1 = center - (int)((double)mn * (double)amp_h);
+        if (y0 < GUI_WAVE_Y) y0 = GUI_WAVE_Y;
+        if (y1 > GUI_WAVE_Y + GUI_WAVE_H - 1) y1 = GUI_WAVE_Y + GUI_WAVE_H - 1;
+        if (y1 < y0) {
+            int t = y0; y0 = y1; y1 = t;
+        }
+        if (y1 == y0)
+            y1 = y0 + 1;
+        if (in_sel)
+            SDL_SetRenderDrawColor(g->renderer, 130, 200, 255, 255);
+        else
+            SDL_SetRenderDrawColor(g->renderer, 58, 196, 186, 255);
+        SDL_RenderLine(g->renderer, (float)x, (float)y0, (float)x, (float)y1);
+    }
+    /* ruler ticks and labels */
+    {
+        double t = floor(start_t / interval) * interval;
+        int guard = 0;
+        char lab[128];
+        while (t <= start_t + visible_secs + interval && guard < 400) {
+            double px = (t - start_t) / visible_secs * (double)GUI_W;
+            if (px >= 0.0 && px < GUI_W - 1) {
+                int x = (int)px;
+                cplus_gfx_rect(g, x, GUI_RULER_Y + 20, 1, GUI_WAVE_Y - GUI_RULER_Y - 20, 70, 84, 110);
+                if (interval >= 1.0) {
+                    int total = (int)(t + 0.0001);
+                    snprintf(lab, sizeof(lab), "%d:%02d", total / 60, total % 60);
+                } else {
+                    snprintf(lab, sizeof(lab), "%.3fs", t);
+                }
+                gui_text(gui, x + 3, GUI_RULER_Y + 5, 150, 166, 190, lab);
+            }
+            t += interval;
+            guard++;
+        }
+    }
+    /* cursor */
+    {
+        int x = gui_x_at_frame(gui, s->cursor);
+        if (x >= 0 && x < GUI_W)
+            cplus_gfx_rect(g, x, GUI_WAVE_Y, 1, GUI_WAVE_H, 235, 238, 245);
+    }
+    /* playhead */
+    if (engine_play_active(&gui->eng) || gui->play_head > 0) {
+        size_t ph = engine_play_active(&gui->eng) ? engine_play_position(&gui->eng) : gui->play_head;
+        int x = gui_x_at_frame(gui, ph);
+        if (x >= 0 && x < GUI_W)
+            cplus_gfx_rect(g, x, GUI_WAVE_Y, 2, GUI_WAVE_H, 255, 92, 92);
+    }
+    /* overlay info */
+    {
+        char info[200];
+        char tcur[32], ttot[32], tsel[32];
+        double cur_s = (double)s->cursor / (double)rate;
+        double tot_s = (double)s->a.frames / (double)rate;
+        double zoom_pct = 100.0 * (double)gui->view_len / (double)s->a.frames;
+        gui_fmt_time(tcur, sizeof(tcur), cur_s);
+        gui_fmt_time(ttot, sizeof(ttot), tot_s);
+        if (s->sel_active)
+            snprintf(tsel, sizeof(tsel), "%.3f s selected", (double)(s->sel_b - s->sel_a) / (double)rate);
+        else
+            snprintf(tsel, sizeof(tsel), "no selection");
+        snprintf(info, sizeof(info), "%s / %s   %s   view %.1f%% (%.2f s)   %d Hz %dch", tcur, ttot, tsel, zoom_pct, visible_secs, rate, s->a.channels);
+        gui_text(gui, 12, GUI_WAVE_Y + 8, 190, 200, 220, info);
+    }
+}
+
+static void gui_draw_scene(Gui *gui) {
+    Session *s = gui->s;
+    cplus_gfx_window *g = &gui->g;
+    char line[300];
+    int rate = s->a.rate > 0 ? s->a.rate : 44100;
+    gui_clamp_view(gui);
+
+    cplus_gfx_clear(g, 12, 15, 23);
+    /* title bar */
+    cplus_gfx_rect(g, 0, 0, GUI_W, GUI_TITLE_H, 18, 22, 32);
+    cplus_gfx_rect(g, 0, 0, 5, GUI_TITLE_H, 64, 209, 197);
+    gui_text(gui, 18, 8, 90, 224, 212, "CAUDACITY");
+    gui_text(gui, 18, 22, 110, 126, 152, "waveform audio editor");
+    {
+        char title[400];
+        if (s->a.frames > 0) {
+            char dur[32];
+            const char *base = s->path[0] ? strrchr(s->path, '/') : NULL;
+            gui_fmt_time(dur, sizeof(dur), (double)s->a.frames / (double)rate);
+            snprintf(title, sizeof(title), "%s%s%s   |   %s   |   %d Hz  %d ch  %zu frames   |   peak %.2f dBFS",
+                     base ? base + 1 : (s->path[0] ? s->path : "untitled"), s->dirty ? " *" : "",
+                     "", dur, rate, s->a.channels, s->a.frames, dsp_peak_db(&s->a, 0, s->a.frames));
+        } else {
+            snprintf(title, sizeof(title), "no file loaded");
+        }
+        gui_text(gui, 160, 15, 196, 206, 224, title);
+    }
+    /* button rows */
+    cplus_gfx_rect(g, 0, GUI_TITLE_H, GUI_W, GUI_BTN_Y2 + GUI_BTN_H + 4 - GUI_TITLE_H, 21, 26, 38);
+    for (int i = 0; i < 11; i++) {
+        int x = 12 + i * (GUI_BTN_W + GUI_BTN_GAP);
+        int hover = gui->mouse_x >= x && gui->mouse_x < x + GUI_BTN_W && gui->mouse_y >= GUI_BTN_Y1 && gui->mouse_y < GUI_BTN_Y1 + GUI_BTN_H;
+        int active = (GUI_ROW1[i].action == ACT_PLAY && engine_play_active(&gui->eng)) ||
+                     (GUI_ROW1[i].action == ACT_REC && gui->recording);
+        gui_draw_button(gui, x, GUI_BTN_Y1, GUI_BTN_W, GUI_BTN_H, GUI_ROW1[i].label, hover, active);
+    }
+    for (int i = 0; i < 11; i++) {
+        int x = 12 + i * (GUI_BTN_W + GUI_BTN_GAP);
+        int hover = gui->mouse_x >= x && gui->mouse_x < x + GUI_BTN_W && gui->mouse_y >= GUI_BTN_Y2 && gui->mouse_y < GUI_BTN_Y2 + GUI_BTN_H;
+        gui_draw_button(gui, x, GUI_BTN_Y2, GUI_BTN_W, GUI_BTN_H, GUI_ROW2[i].label, hover, 0);
+    }
+    gui_draw_wave(gui);
+
+    /* status bar */
+    cplus_gfx_rect(g, 0, GUI_STATUS_Y, GUI_W, GUI_H - GUI_STATUS_Y, 18, 22, 32);
+    cplus_gfx_rect(g, 0, GUI_STATUS_Y, GUI_W, 1, 44, 54, 74);
+    {
+        char stat[300];
+        char selbuf[64];
+        if (s->sel_active)
+            snprintf(selbuf, sizeof(selbuf), "sel %.3f-%.3f s (%.3f s)", (double)s->sel_a / rate, (double)s->sel_b / rate, (double)(s->sel_b - s->sel_a) / rate);
+        else
+            snprintf(selbuf, sizeof(selbuf), "no selection");
+        snprintf(stat, sizeof(stat), "%zu frames @ %d Hz  |  %s  |  undo %d  redo %d  |  export %s",
+                 s->a.frames, rate, selbuf, s->hist.undo_n, s->hist.redo_n, format_name(s->export_fmt));
+        gui_text(gui, 12, GUI_STATUS_Y + 10, 160, 172, 194, stat);
+    }
+    gui_text(gui, 12, GUI_STATUS_Y + 28, 92, 220, 206, gui->msg[0] ? gui->msg : (s->status[0] ? s->status : "Ready"));
+    gui_text(gui, 12, GUI_STATUS_Y + 48, 108, 122, 146,
+             "Space play  |  drag select  |  F/G fade  A amplify  N normalize  B/E EQ  T trim  Del silence  Ctrl+Z/Y undo/redo  Ctrl+E export  Esc quit");
+
+    /* prompt box */
+    if (gui->prompt_action != PR_NONE) {
+        int px = GUI_W / 2 - 190;
+        int py = GUI_WAVE_Y + 120;
+        char shown[40];
+        snprintf(shown, sizeof(shown), "%s_", gui->prompt_buf);
+        cplus_gfx_rect(g, px - 2, py - 2, 384, 74, 64, 209, 197);
+        cplus_gfx_rect(g, px, py, 380, 70, 26, 32, 48);
+        gui_text(gui, px + 14, py + 14, 190, 200, 220, gui->prompt_label);
+        gui_text(gui, px + 14, py + 40, 255, 255, 255, shown);
+    }
+}
+
+static void gui_render(Gui *gui) {
+    gui_draw_scene(gui);
+    cplus_gfx_present(&gui->g);
+}
+
+/* ------------------------------------------------------------------ */
+/* Event handling                                                      */
+/* ------------------------------------------------------------------ */
+
+static void gui_handle_key(Gui *gui, SDL_KeyboardEvent *key) {
+    Session *s = gui->s;
+    SDL_Keycode k = key->key;
+    int ctrl = (key->mod & SDL_KMOD_CTRL) != 0;
+    int shift = (key->mod & SDL_KMOD_SHIFT) != 0;
+
+    if (gui->prompt_action != PR_NONE) {
+        if (k == SDLK_RETURN || k == SDLK_KP_ENTER) {
+            gui_prompt_commit(gui);
+        } else if (k == SDLK_ESCAPE) {
+            gui->prompt_action = PR_NONE;
+            gui_set_msg(gui, "Cancelled");
+        } else if (k == SDLK_BACKSPACE) {
+            if (gui->prompt_len > 0) {
+                gui->prompt_len--;
+                gui->prompt_buf[gui->prompt_len] = '\0';
+            }
+        }
+        return;
+    }
+    if (ctrl) {
+        if (k == SDLK_Z) {
+            gui_action(gui, shift ? ACT_REDO : ACT_UNDO);
+            return;
+        }
+        if (k == SDLK_Y) {
+            gui_action(gui, ACT_REDO);
+            return;
+        }
+        if (k == SDLK_X) { gui_action(gui, ACT_CUT); return; }
+        if (k == SDLK_C) { gui_action(gui, ACT_COPY); return; }
+        if (k == SDLK_V) { gui_action(gui, ACT_PASTE); return; }
+        if (k == SDLK_E) { gui_action(gui, ACT_EXPORT); return; }
+        if (k == SDLK_A) { gui_action(gui, ACT_SILENCE); return; }
+        return;
+    }
+    switch (k) {
+        case SDLK_SPACE:
+            gui_action(gui, ACT_PLAY);
+            break;
+        case SDLK_R:
+            gui_action(gui, ACT_REC);
+            break;
+        case SDLK_DELETE:
+        case SDLK_BACKSPACE:
+            gui_action(gui, ACT_SILENCE);
+            break;
+        case SDLK_T:
+            gui_trim_selection(gui);
+            break;
+        case SDLK_F:
+            gui_action(gui, ACT_FADEIN);
+            break;
+        case SDLK_G:
+            gui_action(gui, ACT_FADEOUT);
+            break;
+        case SDLK_N:
+            gui_action(gui, ACT_NORMALIZE);
+            break;
+        case SDLK_A:
+            gui_action(gui, ACT_AMPLIFY);
+            break;
+        case SDLK_B:
+            gui_action(gui, ACT_BASS);
+            break;
+        case SDLK_E:
+            gui_action(gui, ACT_TREBLE);
+            break;
+        case SDLK_EQUALS:
+        case SDLK_PLUS:
+        case SDLK_KP_PLUS:
+            gui_apply(gui, "amplify 1.0");
+            break;
+        case SDLK_MINUS:
+        case SDLK_KP_MINUS:
+            gui_apply(gui, "amplify -1.0");
+            break;
+        case SDLK_LEFT:
+        case SDLK_RIGHT: {
+            size_t step = gui->view_len / 100;
+            if (step < 1)
+                step = 1;
+            if (k == SDLK_LEFT) {
+                if (s->cursor > step) s->cursor -= step; else s->cursor = 0;
+            } else {
+                s->cursor += step;
+                if (s->cursor > s->a.frames) s->cursor = s->a.frames;
+            }
+            if (shift) {
+                if (!s->sel_active)
+                    session_selection_set(s, s->cursor > step ? s->cursor - step : 0, s->cursor);
+                else
+                    session_selection_set(s, s->sel_a, s->cursor);
+            }
+            break;
+        }
+        case SDLK_I:
+        case SDLK_O:
+            gui_zoom(gui, k == SDLK_I ? 0.5 : 2.0, s->sel_active ? (s->sel_a + s->sel_b) / 2 : s->cursor);
+            break;
+        case SDLK_0:
+            gui_action(gui, ACT_ZOOM_FIT);
+            break;
+        case SDLK_HOME:
+            gui->view_start = 0;
+            gui_clamp_view(gui);
+            break;
+        case SDLK_ESCAPE:
+            gui->running = 0;
+            break;
+        default:
+            break;
+    }
+}
+
+static void gui_handle_mouse_down(Gui *gui, float mx, float my) {
+    Session *s = gui->s;
+    int x = (int)mx, y = (int)my;
+    gui->mouse_x = x;
+    gui->mouse_y = y;
+    if (gui->prompt_action != PR_NONE) {
+        if (y >= GUI_WAVE_Y + 120 && y < GUI_WAVE_Y + 190 && x >= GUI_W / 2 - 190 && x < GUI_W / 2 + 190) {
+            gui_prompt_commit(gui);
+        } else {
+            gui->prompt_action = PR_NONE;
+        }
+        return;
+    }
+    for (int i = 0; i < 11; i++) {
+        int bx = 12 + i * (GUI_BTN_W + GUI_BTN_GAP);
+        if (x >= bx && x < bx + GUI_BTN_W && y >= GUI_BTN_Y1 && y < GUI_BTN_Y1 + GUI_BTN_H) {
+            int act = GUI_ROW1[i].action;
+            if (act == ACT_TRIM)
+                gui_trim_selection(gui);
+            else
+                gui_action(gui, act);
+            return;
+        }
+        if (x >= bx && x < bx + GUI_BTN_W && y >= GUI_BTN_Y2 && y < GUI_BTN_Y2 + GUI_BTN_H) {
+            gui_action(gui, GUI_ROW2[i].action);
+            return;
+        }
+    }
+    if (y >= GUI_WAVE_Y && y < GUI_WAVE_Y + GUI_WAVE_H && s->a.frames > 0) {
+        size_t f = gui_frame_at_x(gui, x);
+        if (engine_play_active(&gui->eng))
+            engine_play_stop(&gui->eng);
+        gui->dragging = 1;
+        gui->drag_anchor = f;
+        s->cursor = f;
+        session_selection_clear(s);
+    }
+}
+
+static void gui_handle_mouse_move(Gui *gui, float mx, float my) {
+    Session *s = gui->s;
+    int x = (int)mx, y = (int)my;
+    gui->mouse_x = x;
+    gui->mouse_y = y;
+    if (gui->dragging && s->a.frames > 0) {
+        size_t f = gui_frame_at_x(gui, x);
+        session_selection_set(s, gui->drag_anchor, f);
+        s->cursor = f;
+    }
+}
+
+static void gui_handle_drop(Gui *gui, const char *path) {
+    Audio loaded;
+    char info[96];
+    char err[256];
+    if (path == NULL)
+        return;
+    audio_init(&loaded);
+    info[0] = '\0';
+    err[0] = '\0';
+    if (!audio_load(path, &loaded, info, sizeof(info), err, sizeof(err))) {
+        gui_set_msg(gui, "Cannot load: %s", err);
+        return;
+    }
+    session_set_audio(gui->s, &loaded, path);
+    gui_fit(gui);
+    gui_set_msg(gui, "Loaded %s (%s)", path, info);
+}
+
+/* Run a `;`-separated script inside the GUI's session. */
+static int gui_run_script(Gui *gui, const char *script) {
+    char buf[4096];
+    char err[256];
+    size_t start = 0, n;
+    Session *s = gui->s;
+    snprintf(buf, sizeof(buf), "%s", script);
+    n = strlen(buf);
+    for (size_t i = 0; i <= n; i++) {
+        if (i == n || buf[i] == ';') {
+            buf[i] = '\0';
+            {
+                char *cmd = buf + start;
+                while (*cmd == ' ' || *cmd == '\t')
+                    cmd++;
+                if (*cmd != '\0') {
+                    if (strncmp(cmd, "record ", 7) == 0) {
+                        double secs = atof(cmd + 7);
+                        Audio rec;
+                        audio_init(&rec);
+                        err[0] = '\0';
+                        if (!engine_record_blocking(&gui->eng, secs, s->a.frames > 0 ? s->a.channels : 1,
+                                                    s->a.frames > 0 ? s->a.rate : 44100, &rec, err, sizeof(err))) {
+                            snprintf(gui->msg, sizeof(gui->msg), "%s", err);
+                            audio_free(&rec);
+                            return 0;
+                        }
+                        if (s->a.frames == 0) {
+                            history_push(s);
+                            audio_set(&s->a, rec.channels, rec.rate, rec.frames);
+                            memcpy(s->a.data, rec.data, rec.frames * (size_t)rec.channels * sizeof(float));
+                            s->cursor = s->a.frames;
+                            s->dirty = 1;
+                            gui_fit(gui);
+                        } else {
+                            size_t at = s->cursor <= s->a.frames ? s->cursor : s->a.frames;
+                            history_push(s);
+                            dsp_insert(&s->a, at, rec.data, rec.frames, rec.channels);
+                            s->cursor = at + rec.frames;
+                            s->dirty = 1;
+                        }
+                        audio_free(&rec);
+                        gui_set_msg(gui, "Recorded %.2f s", secs);
+                    } else {
+                        err[0] = '\0';
+                        if (!script_exec(s, cmd, err, sizeof(err))) {
+                            snprintf(gui->msg, sizeof(gui->msg), "%s", err);
+                            return 0;
+                        }
+                        snprintf(gui->msg, sizeof(gui->msg), "%s", s->status);
+                        gui_clamp_view(gui);
+                    }
+                }
+            }
+            start = i + 1;
+        }
+    }
+    return 1;
+}
+
+int gui_run(const char *file, const char *script, const char *shot_path, int export_fmt, char *err, size_t err_len) {
+    Session session;
+    Gui gui;
+    Audio loaded;
+    char info[96];
+    int rc = 0;
+
+    session_init(&session);
+    memset(&gui, 0, sizeof(gui));
+    gui.s = &session;
+    session.export_fmt = export_fmt;
+    engine_init(&gui.eng);
+    gui.view_start = 0;
+    gui.view_len = 1;
+    gui.running = 1;
+
+    if (file != NULL) {
+        audio_init(&loaded);
+        info[0] = '\0';
+        if (err != NULL)
+            err[0] = '\0';
+        if (!audio_load(file, &loaded, info, sizeof(info), err, err_len)) {
+            engine_shutdown(&gui.eng);
+            session_free(&session);
+            return 0;
+        }
+        session_set_audio(&session, &loaded, file);
+        snprintf(gui.msg, sizeof(gui.msg), "Loaded %s (%s)", file, info);
+        gui_fit(&gui);
+    }
+    if (!cplus_gfx_open(&gui.g, "caudacity — waveform audio editor", GUI_W, GUI_H)) {
+        if (err != NULL)
+            snprintf(err, err_len, "cannot open an SDL3 window: %s", SDL_GetError());
+        engine_shutdown(&gui.eng);
+        session_free(&session);
+        return 0;
+    }
+    SDL_SetRenderDrawBlendMode(gui.g.renderer, SDL_BLENDMODE_BLEND);
+    SDL_StartTextInput(gui.g.window);
+
+    if (script != NULL) {
+        if (!gui_run_script(&gui, script)) {
+            snprintf(err, err_len, "%s", gui.msg[0] ? gui.msg : "script failed");
+            rc = 0;
+        } else {
+            rc = 1;
+        }
+        gui_draw_scene(&gui);
+        if (rc && shot_path != NULL) {
+            if (!cplus_gfx_screenshot(&gui.g, shot_path)) {
+                snprintf(err, err_len, "cannot write screenshot '%s'", shot_path);
+                rc = 0;
+            }
+        }
+        cplus_gfx_present(&gui.g);
+        cplus_gfx_close(&gui.g);
+        engine_shutdown(&gui.eng);
+        session_free(&session);
+        return rc;
+    }
+
+    while (gui.running) {
+        SDL_Event ev;
+        while (SDL_PollEvent(&ev)) {
+            if (ev.type == SDL_EVENT_QUIT) {
+                gui.running = 0;
+            } else if (ev.type == SDL_EVENT_KEY_DOWN) {
+                gui_handle_key(&gui, &ev.key);
+            } else if (ev.type == SDL_EVENT_TEXT_INPUT) {
+                if (gui.prompt_action != PR_NONE && ev.text.text != NULL) {
+                    size_t l = strlen(ev.text.text);
+                    for (size_t k = 0; k < l && gui.prompt_len < (int)sizeof(gui.prompt_buf) - 2; k++) {
+                        char ch = ev.text.text[k];
+                        if ((ch >= '0' && ch <= '9') || ch == '.' || ch == '-' || ch == '+')
+                            gui.prompt_buf[gui.prompt_len++] = ch;
+                    }
+                    gui.prompt_buf[gui.prompt_len] = '\0';
+                }
+            } else if (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
+                if (ev.button.button == SDL_BUTTON_LEFT)
+                    gui_handle_mouse_down(&gui, ev.button.x, ev.button.y);
+            } else if (ev.type == SDL_EVENT_MOUSE_BUTTON_UP) {
+                gui.dragging = 0;
+            } else if (ev.type == SDL_EVENT_MOUSE_MOTION) {
+                gui_handle_mouse_move(&gui, ev.motion.x, ev.motion.y);
+            } else if (ev.type == SDL_EVENT_MOUSE_WHEEL) {
+                size_t anchor = gui_frame_at_x(&gui, (int)ev.wheel.mouse_x);
+                gui_zoom(&gui, ev.wheel.y > 0 ? 0.8 : 1.25, anchor);
+            } else if (ev.type == SDL_EVENT_DROP_FILE) {
+                gui_handle_drop(&gui, ev.drop.data);
+            }
+        }
+        if (gui.recording)
+            gui_clamp_view(&gui);
+        if (!engine_play_active(&gui.eng) && gui.play_head > 0)
+            gui.play_head = 0;
+        if (engine_play_active(&gui.eng)) {
+            size_t ph = engine_play_position(&gui.eng);
+            if (ph >= gui.view_start + gui.view_len || ph < gui.view_start)
+                gui.view_start = ph > gui.view_len / 4 ? ph - gui.view_len / 4 : 0;
+        }
+        gui_render(&gui);
+        SDL_Delay(12);
+    }
+    SDL_StopTextInput(gui.g.window);
+    cplus_gfx_close(&gui.g);
+    engine_shutdown(&gui.eng);
+    session_free(&session);
+    return 1;
+}
+
+#endif

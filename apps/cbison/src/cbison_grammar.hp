@@ -1,0 +1,1184 @@
+/* cbison grammar front-end: tokenizes a yacc/bison-style grammar and builds
+ * the resolved symbol and rule tables (terminals, nonterminals, augmented
+ * start rule, mid-rule actions, precedence, tokens). */
+#ifndef CPLUS_CLI_CBISON_GRAMMAR_HP
+#define CPLUS_CLI_CBISON_GRAMMAR_HP
+
+#include "cbison_core.hp"
+
+enum CbAssoc {
+    CB_ASSOC_NONE = 0,
+    CB_ASSOC_LEFT = 1,
+    CB_ASSOC_RIGHT = 2,
+    CB_ASSOC_NONASSOC = 3
+};
+
+typedef struct CbTerm {
+    char *name;
+    int code;
+    int is_char;
+    int prec;
+    int assoc;
+    int declared;
+} CbTerm;
+
+typedef struct CbNt {
+    char *name;
+} CbNt;
+
+typedef struct CbRule {
+    int lhs; /* nonterminal index */
+    int *rhs; /* terminal index (< nterms) or nterms + nonterminal index */
+    int rlen;
+    int mid_offset; /* synthetic mid-rule rules: outer symbols before the action */
+    char *action; /* text inside the outer braces, or nullptr */
+    int prec_sym; /* %prec symbol id, or -1 */
+    int lineno;
+} CbRule;
+
+typedef struct CbConflict {
+    int state;
+    int term;
+    int kind; /* 0 shift/reduce, 1 reduce/reduce */
+    int rule_a;
+    int rule_b; /* -1 for a shift */
+    int resolved; /* 1 when precedence resolved it */
+    int resolution; /* 0 default, 1 shift, 2 reduce, 3 error (nonassoc) */
+} CbConflict;
+
+typedef struct CbGrammar {
+    CbTerm *terms;
+    int nterms;
+    int tcap;
+    CbNt *nts;
+    int nnts;
+    int ncap;
+    CbRule *rules;
+    int nrules;
+    int rcap;
+    int start_nt;
+    int expect;
+    int expect_rr;
+    CbBuf prologue;
+    CbBuf epilogue;
+    char err[512];
+    int err_line;
+    const char *fname;
+    int nsyms;
+    int nmid;
+    CbBuf warnings;
+    int nwarnings;
+} CbGrammar;
+
+/* Buffer accessors: C+ method calls on class members work inside the file
+ * that defines the owning struct, so the other headers use these helpers. */
+static size_t cb_buf_len(CbBuf *b) {
+    return b->size();
+}
+
+static const char *cb_buf_cstr(CbBuf *b) {
+    return b->str();
+}
+
+/* ------------------------------------------------------------------ */
+/* raw rules collected while parsing                                    */
+/* ------------------------------------------------------------------ */
+
+typedef struct CbRawRule {
+    char *lhs;
+    char **rhs;
+    int rlen;
+    int rcap;
+    char *action;
+    char *prec_name;
+    int mid_offset;
+    int lineno;
+} CbRawRule;
+
+typedef struct CbRawList {
+    CbRawRule *v;
+    int n;
+    int cap;
+} CbRawList;
+
+static void cb_raw_add_rhs(CbRawRule *r, const char *name) {
+    if (r->rlen == r->rcap) {
+        r->rcap = r->rcap == 0 ? 8 : r->rcap * 2;
+        r->rhs = (char **)cb_xrealloc(r->rhs, (size_t)r->rcap * sizeof(char *));
+    }
+    r->rhs[r->rlen++] = cb_xstrdup(name);
+}
+
+static CbRawRule *cb_raw_list_add(CbRawList *l, const char *lhs, int lineno) {
+    if (l->n == l->cap) {
+        l->cap = l->cap == 0 ? 16 : l->cap * 2;
+        l->v = (CbRawRule *)cb_xrealloc(l->v, (size_t)l->cap * sizeof(CbRawRule));
+    }
+    CbRawRule *r = &l->v[l->n++];
+    memset(r, 0, sizeof(CbRawRule));
+    r->lhs = cb_xstrdup(lhs);
+    r->prec_name = nullptr;
+    r->lineno = lineno;
+    return r;
+}
+
+/* ------------------------------------------------------------------ */
+/* tokenizer                                                            */
+/* ------------------------------------------------------------------ */
+
+enum CbTokKind {
+    CB_TK_EOF = 0,
+    CB_TK_IDENT,
+    CB_TK_CHAR,
+    CB_TK_DIRECTIVE,
+    CB_TK_PCTPCT,
+    CB_TK_COLON,
+    CB_TK_SEMI,
+    CB_TK_PIPE,
+    CB_TK_ACTION,
+    CB_TK_PROLOGUE
+};
+
+typedef struct CbTok {
+    int kind;
+    char *text;
+    int ival;
+    int line;
+} CbTok;
+
+typedef struct CbLex {
+    const char *src;
+    size_t pos;
+    size_t len;
+    int line;
+    CbTok cur;
+    int has_cur;
+    CbTok peek;
+    int has_peek;
+    CbGrammar *g;
+} CbLex;
+
+static int cb_is_alpha(int c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+}
+
+static int cb_is_alnum(int c) {
+    return cb_is_alpha(c) || (c >= '0' && c <= '9');
+}
+
+static int cb_grammar_error(CbGrammar *g, int lineno, const char *fmt, ...) {
+    char tmp[384];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(tmp, sizeof(tmp), fmt, ap);
+    va_end(ap);
+    if (g->err[0] == '\0') {
+        g->err_line = lineno;
+        snprintf(g->err, sizeof(g->err), "%s", tmp);
+    }
+    return -1;
+}
+
+static void cb_grammar_warn(CbGrammar *g, int lineno, const char *fmt, ...) {
+    char tmp[384];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(tmp, sizeof(tmp), fmt, ap);
+    va_end(ap);
+    g->warnings.fmt("%s:%d: warning: %s\n", g->fname, lineno, tmp);
+    g->nwarnings++;
+}
+
+static int cb_hexval(int c) {
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if (c >= 'a' && c <= 'f')
+        return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F')
+        return c - 'A' + 10;
+    return -1;
+}
+
+static size_t cb_skip_ws(CbLex *lx) {
+    int moved = 0;
+    for (;;) {
+        if (lx->pos >= lx->len)
+            break;
+        char c = lx->src[lx->pos];
+        if (c == ' ' || c == '\t' || c == '\r') {
+            lx->pos++;
+            moved = 1;
+            continue;
+        }
+        if (c == '\n') {
+            lx->pos++;
+            lx->line++;
+            moved = 1;
+            continue;
+        }
+        if (c == '/' && lx->pos + 1u < lx->len && lx->src[lx->pos + 1u] == '/') {
+            while (lx->pos < lx->len && lx->src[lx->pos] != '\n')
+                lx->pos++;
+            moved = 1;
+            continue;
+        }
+        if (c == '/' && lx->pos + 1u < lx->len && lx->src[lx->pos + 1u] == '*') {
+            lx->pos += 2u;
+            while (lx->pos + 1u < lx->len &&
+                   !(lx->src[lx->pos] == '*' && lx->src[lx->pos + 1u] == '/')) {
+                if (lx->src[lx->pos] == '\n')
+                    lx->line++;
+                lx->pos++;
+            }
+            if (lx->pos + 1u < lx->len)
+                lx->pos += 2u;
+            moved = 1;
+            continue;
+        }
+        break;
+    }
+    return (size_t)moved;
+}
+
+/* Reads a balanced brace block starting at the '{' at lx->pos. Returns the
+ * text between the outer braces (malloc'd) or nullptr on error. */
+static char *cb_read_braced(CbLex *lx, int open_line, int *out_line) {
+    size_t start = lx->pos; /* at '{' */
+    int depth = 0;
+    int inq = 0;
+    int insq = 0;
+    int blockcom = 0;
+    size_t i = start;
+    while (i < lx->len) {
+        char c = lx->src[i];
+        if (blockcom) {
+            if (c == '*' && i + 1u < lx->len && lx->src[i + 1u] == '/') {
+                blockcom = 0;
+                i += 2u;
+                continue;
+            }
+            i++;
+            continue;
+        }
+        if (inq) {
+            if (c == '\\' && i + 1u < lx->len) {
+                i += 2u;
+                continue;
+            }
+            if (c == '"')
+                inq = 0;
+            i++;
+            continue;
+        }
+        if (insq) {
+            if (c == '\\' && i + 1u < lx->len) {
+                i += 2u;
+                continue;
+            }
+            if (c == '\'')
+                insq = 0;
+            i++;
+            continue;
+        }
+        if (c == '"') {
+            inq = 1;
+            i++;
+            continue;
+        }
+        if (c == '\'') {
+            insq = 1;
+            i++;
+            continue;
+        }
+        if (c == '/' && i + 1u < lx->len && lx->src[i + 1u] == '*') {
+            blockcom = 1;
+            i += 2u;
+            continue;
+        }
+        if (c == '/' && i + 1u < lx->len && lx->src[i + 1u] == '/') {
+            while (i < lx->len && lx->src[i] != '\n')
+                i++;
+            continue;
+        }
+        if (c == '{')
+            depth++;
+        else if (c == '}') {
+            depth--;
+            if (depth == 0) {
+                char *body = cb_xstrndup(lx->src + start + 1u, i - start - 1u);
+                lx->pos = i + 1u;
+                if (out_line != nullptr)
+                    *out_line = lx->line;
+                return body;
+            }
+        }
+        if (c == '\n')
+            lx->line++;
+        i++;
+    }
+    (void)open_line;
+    lx->pos = i;
+    return nullptr;
+}
+
+static void cb_lex_begin(CbLex *lx, CbGrammar *g, const char *src) {
+    lx->src = src;
+    lx->pos = 0u;
+    lx->len = strlen(src);
+    lx->line = 1;
+    lx->has_cur = 0;
+    lx->has_peek = 0;
+    lx->g = g;
+    memset(&lx->cur, 0, sizeof(lx->cur));
+    memset(&lx->peek, 0, sizeof(lx->peek));
+}
+
+static int cb_lex_token(CbLex *lx, CbTok *out) {
+    cb_skip_ws(lx);
+    memset(out, 0, sizeof(CbTok));
+    out->line = lx->line;
+    if (lx->pos >= lx->len) {
+        out->kind = CB_TK_EOF;
+        return 0;
+    }
+    const char *s = lx->src;
+    char c = s[lx->pos];
+    if (c == '%') {
+        if (lx->pos + 1u < lx->len && s[lx->pos + 1u] == '%') {
+            lx->pos += 2u;
+            out->kind = CB_TK_PCTPCT;
+            return 0;
+        }
+        if (lx->pos + 1u < lx->len && s[lx->pos + 1u] == '{') {
+            size_t start = lx->pos + 2u;
+            size_t i = start;
+            int closed = 0;
+            while (i + 1u < lx->len) {
+                if (s[i] == '%' && s[i + 1u] == '}') {
+                    closed = 1;
+                    break;
+                }
+                if (s[i] == '\n')
+                    lx->line++;
+                i++;
+            }
+            if (!closed) {
+                cb_grammar_error(lx->g, out->line, "unterminated %%{ block (missing %%})");
+                out->kind = CB_TK_EOF;
+                return -1;
+            }
+            out->text = cb_xstrndup(s + start, i - start);
+            out->kind = CB_TK_PROLOGUE;
+            lx->pos = i + 2u;
+            return 0;
+        }
+        size_t start = lx->pos + 1u;
+        size_t i = start;
+        while (i < lx->len && (cb_is_alnum((unsigned char)s[i]) || s[i] == '-'))
+            i++;
+        out->text = cb_xstrndup(s + lx->pos, i - lx->pos);
+        out->kind = CB_TK_DIRECTIVE;
+        lx->pos = i;
+        return 0;
+    }
+    if (c == '{') {
+        char *body = cb_read_braced(lx, out->line, &lx->line);
+        if (body == nullptr) {
+            cb_grammar_error(lx->g, out->line, "unterminated action block (missing '}')");
+            out->kind = CB_TK_EOF;
+            return -1;
+        }
+        out->text = body;
+        out->kind = CB_TK_ACTION;
+        return 0;
+    }
+    if (c == '\'') {
+        size_t i = lx->pos + 1u;
+        int code = -1;
+        if (i < lx->len && s[i] == '\\') {
+            i++;
+            if (i >= lx->len) {
+                cb_grammar_error(lx->g, out->line, "unterminated character literal");
+                out->kind = CB_TK_EOF;
+                return -1;
+            }
+            char e = s[i++];
+            if (e == 'n') code = '\n';
+            else if (e == 't') code = '\t';
+            else if (e == 'r') code = '\r';
+            else if (e == 'f') code = '\f';
+            else if (e == 'v') code = '\v';
+            else if (e == 'a') code = '\a';
+            else if (e == 'b') code = '\b';
+            else if (e == '0') code = 0;
+            else if (e == 'x') {
+                int v = 0;
+                int digits = 0;
+                while (i < lx->len && digits < 2 && cb_hexval((unsigned char)s[i]) >= 0) {
+                    v = v * 16 + cb_hexval((unsigned char)s[i]);
+                    i++;
+                    digits++;
+                }
+                if (digits == 0) {
+                    cb_grammar_error(lx->g, out->line, "bad \\x escape in character literal");
+                    out->kind = CB_TK_EOF;
+                    return -1;
+                }
+                code = v;
+            } else {
+                code = (unsigned char)e;
+            }
+        } else if (i < lx->len) {
+            code = (unsigned char)s[i++];
+        }
+        if (i >= lx->len || s[i] != '\'') {
+            cb_grammar_error(lx->g, out->line, "unterminated character literal");
+            out->kind = CB_TK_EOF;
+            return -1;
+        }
+        i++;
+        lx->pos = i;
+        out->kind = CB_TK_CHAR;
+        out->ival = code;
+        return 0;
+    }
+    if (c == ':') {
+        lx->pos++;
+        out->kind = CB_TK_COLON;
+        return 0;
+    }
+    if (c == ';') {
+        lx->pos++;
+        out->kind = CB_TK_SEMI;
+        return 0;
+    }
+    if (c == '|') {
+        lx->pos++;
+        out->kind = CB_TK_PIPE;
+        return 0;
+    }
+    if (cb_is_alpha((unsigned char)c) || (c >= '0' && c <= '9')) {
+        size_t i = lx->pos;
+        while (i < lx->len && cb_is_alnum((unsigned char)s[i]))
+            i++;
+        out->text = cb_xstrndup(s + lx->pos, i - lx->pos);
+        out->kind = CB_TK_IDENT;
+        lx->pos = i;
+        return 0;
+    }
+    cb_grammar_error(lx->g, out->line, "unexpected character '%c'", c);
+    out->kind = CB_TK_EOF;
+    return -1;
+}
+
+static CbTok *cb_lex_cur(CbLex *lx) {
+    if (!lx->has_cur) {
+        cb_lex_token(lx, &lx->cur);
+        lx->has_cur = 1;
+    }
+    return &lx->cur;
+}
+
+static CbTok *cb_lex_peek(CbLex *lx) {
+    if (!lx->has_peek) {
+        if (!lx->has_cur) {
+            cb_lex_token(lx, &lx->cur);
+            lx->has_cur = 1;
+        }
+        cb_lex_token(lx, &lx->peek);
+        lx->has_peek = 1;
+    }
+    return &lx->peek;
+}
+
+static void cb_lex_next(CbLex *lx) {
+    if (lx->has_peek) {
+        lx->cur = lx->peek;
+        lx->has_cur = 1;
+        lx->has_peek = 0;
+        return;
+    }
+    lx->has_cur = 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* symbol table helpers                                                 */
+/* ------------------------------------------------------------------ */
+
+static int cb_term_find(const CbGrammar *g, const char *name) {
+    for (int i = 0; i < g->nterms; i++)
+        if (strcmp(g->terms[i].name, name) == 0)
+            return i;
+    return -1;
+}
+
+static int cb_nt_find(const CbGrammar *g, const char *name) {
+    for (int i = 0; i < g->nnts; i++)
+        if (strcmp(g->nts[i].name, name) == 0)
+            return i;
+    return -1;
+}
+
+static int cb_term_add(CbGrammar *g, const char *name, int code, int is_char) {
+    int id = cb_term_find(g, name);
+    if (id >= 0)
+        return id;
+    if (g->nterms == g->tcap) {
+        g->tcap = g->tcap == 0 ? 32 : g->tcap * 2;
+        g->terms = (CbTerm *)cb_xrealloc(g->terms, (size_t)g->tcap * sizeof(CbTerm));
+    }
+    id = g->nterms++;
+    g->terms[id].name = cb_xstrdup(name);
+    g->terms[id].code = code;
+    g->terms[id].is_char = is_char;
+    g->terms[id].prec = 0;
+    g->terms[id].assoc = CB_ASSOC_NONE;
+    g->terms[id].declared = 0;
+    return id;
+}
+
+static int cb_nt_add(CbGrammar *g, const char *name) {
+    int id = cb_nt_find(g, name);
+    if (id >= 0)
+        return id;
+    if (g->nnts == g->ncap) {
+        g->ncap = g->ncap == 0 ? 32 : g->ncap * 2;
+        g->nts = (CbNt *)cb_xrealloc(g->nts, (size_t)g->ncap * sizeof(CbNt));
+    }
+    id = g->nnts++;
+    g->nts[id].name = cb_xstrdup(name);
+    return id;
+}
+
+static char *cb_char_name(int code) {
+    char buf[32];
+    if (code == '\n')
+        snprintf(buf, sizeof(buf), "'\\n'");
+    else if (code == '\t')
+        snprintf(buf, sizeof(buf), "'\\t'");
+    else if (code == '\r')
+        snprintf(buf, sizeof(buf), "'\\r'");
+    else if (code == '\\')
+        snprintf(buf, sizeof(buf), "'\\\\'");
+    else if (code == '\'')
+        snprintf(buf, sizeof(buf), "'\\''");
+    else if (code >= 32 && code < 127)
+        snprintf(buf, sizeof(buf), "'%c'", (char)code);
+    else
+        snprintf(buf, sizeof(buf), "'\\x%02x'", (unsigned)code);
+    return cb_xstrdup(buf);
+}
+
+static int cb_add_term_name(CbGrammar *g, const char *name) {
+    /* name is either an identifier or a "'x'" literal produced by cb_char_name */
+    if (name[0] == '\'')
+        return cb_term_find(g, name);
+    return cb_term_find(g, name);
+}
+
+/* Adds a terminal for a char literal code, using its display name. */
+static int cb_term_add_char(CbGrammar *g, int code) {
+    char *nm = cb_char_name(code);
+    int id = cb_term_find(g, nm);
+    if (id < 0) {
+        int next_code = 258;
+        for (int i = 0; i < g->nterms; i++)
+            if (!g->terms[i].is_char && g->terms[i].code >= next_code)
+                next_code = g->terms[i].code + 1;
+        id = cb_term_add(g, nm, code, 1);
+        (void)next_code;
+    }
+    free(nm);
+    return id;
+}
+
+/* ------------------------------------------------------------------ */
+/* grammar parser                                                       */
+/* ------------------------------------------------------------------ */
+
+static int cb_grammar_init(CbGrammar *g, const char *fname) {
+    memset(g, 0, sizeof(CbGrammar));
+    g->prologue = CbBuf();
+    g->epilogue = CbBuf();
+    g->warnings = CbBuf();
+    g->fname = fname;
+    g->start_nt = -1;
+    g->expect = -1;
+    g->expect_rr = -1;
+    /* terminal 0 is the end marker */
+    g->tcap = 32;
+    g->terms = (CbTerm *)cb_xmalloc((size_t)g->tcap * sizeof(CbTerm));
+    g->terms[0].name = cb_xstrdup("$end");
+    g->terms[0].code = 0;
+    g->terms[0].is_char = 0;
+    g->terms[0].prec = 0;
+    g->terms[0].assoc = CB_ASSOC_NONE;
+    g->terms[0].declared = 1;
+    g->nterms = 1;
+    /* nonterminal 0 is the augmented start S' */
+    g->ncap = 32;
+    g->nts = (CbNt *)cb_xmalloc((size_t)g->ncap * sizeof(CbNt));
+    g->nts[0].name = cb_xstrdup("$accept");
+    g->nnts = 1;
+    return 0;
+}
+
+static void cb_grammar_free(CbGrammar *g) {
+    for (int i = 0; i < g->nterms; i++)
+        free(g->terms[i].name);
+    free(g->terms);
+    for (int i = 0; i < g->nnts; i++)
+        free(g->nts[i].name);
+    free(g->nts);
+    for (int i = 0; i < g->nrules; i++) {
+        free(g->rules[i].rhs);
+        free(g->rules[i].action);
+    }
+    free(g->rules);
+    g->prologue.drop();
+    g->epilogue.drop();
+    g->warnings.drop();
+}
+
+/* Assigns precedence level and associativity to a list of tokens. The caller
+ * supplies a monotonically increasing level (later declarations bind tighter). */
+static int cb_add_prec(CbGrammar *g, int assoc, int level, CbLex *lx, int *out_count) {
+    int count = 0;
+    for (;;) {
+        CbTok *t = cb_lex_cur(lx);
+        if (t->kind == CB_TK_IDENT) {
+            int id = cb_term_find(g, t->text);
+            if (id < 0) {
+                int code = 258;
+                for (int i = 1; i < g->nterms; i++)
+                    if (!g->terms[i].is_char && g->terms[i].code >= code)
+                        code = g->terms[i].code + 1;
+                id = cb_term_add(g, t->text, code, 0);
+            }
+            if (g->terms[id].prec != 0)
+                return cb_grammar_error(g, t->line, "symbol '%s' already has a precedence declaration",
+                                        t->text);
+            g->terms[id].assoc = assoc;
+            g->terms[id].prec = level;
+            cb_lex_next(lx);
+            count++;
+            continue;
+        }
+        if (t->kind == CB_TK_CHAR) {
+            char *nm = cb_char_name(t->ival);
+            int id = cb_term_find(g, nm);
+            if (id < 0)
+                id = cb_term_add(g, nm, t->ival, 1);
+            free(nm);
+            if (g->terms[id].prec != 0)
+                return cb_grammar_error(g, t->line, "character literal already has a precedence declaration");
+            g->terms[id].assoc = assoc;
+            g->terms[id].prec = level;
+            cb_lex_next(lx);
+            count++;
+            continue;
+        }
+        break;
+    }
+    *out_count = count;
+    return 0;
+}
+
+static int cb_prec_level;
+
+typedef struct CbParseState {
+    CbGrammar *g;
+    CbLex lx;
+    CbRawList raw;
+    int failed;
+} CbParseState;
+
+static int cb_parse_declarations(CbParseState *ps, int *seen_sep) {
+    CbGrammar *g = ps->g;
+    CbLex *lx = &ps->lx;
+    *seen_sep = 0;
+    for (;;) {
+        CbTok *t = cb_lex_cur(lx);
+        if (t->kind == CB_TK_EOF) {
+            cb_grammar_error(g, t->line, "missing first '%%%%' separator between declarations and rules");
+            return -1;
+        }
+        if (t->kind == CB_TK_PCTPCT) {
+            cb_lex_next(lx);
+            *seen_sep = 1;
+            return 0;
+        }
+        if (t->kind == CB_TK_PROLOGUE) {
+            g->prologue.add(t->text);
+            g->prologue.addc('\n');
+            cb_lex_next(lx);
+            continue;
+        }
+        if (t->kind != CB_TK_DIRECTIVE) {
+            return cb_grammar_error(g, t->line,
+                                    "expected a %% directive in the declarations section (missing first %%%% separator?)");
+        }
+        char *dir = cb_xstrdup(t->text);
+        int dline = t->line;
+        cb_lex_next(lx);
+        if (strcmp(dir, "%token") == 0) {
+            for (;;) {
+                CbTok *a = cb_lex_cur(lx);
+                if (a->kind == CB_TK_IDENT) {
+                    int id = cb_term_find(g, a->text);
+                    if (id < 0) {
+                        int code = 258;
+                        for (int i = 1; i < g->nterms; i++)
+                            if (!g->terms[i].is_char && g->terms[i].code >= code)
+                                code = g->terms[i].code + 1;
+                        id = cb_term_add(g, a->text, code, 0);
+                    }
+                    if (g->terms[id].declared) {
+                        free(dir);
+                        return cb_grammar_error(g, a->line, "token '%s' is declared twice", a->text);
+                    }
+                    g->terms[id].declared = 1;
+                    cb_lex_next(lx);
+                    continue;
+                }
+                if (a->kind == CB_TK_CHAR) {
+                    char *nm = cb_char_name(a->ival);
+                    int id = cb_term_find(g, nm);
+                    if (id < 0)
+                        id = cb_term_add(g, nm, a->ival, 1);
+                    free(nm);
+                    g->terms[id].declared = 1;
+                    cb_lex_next(lx);
+                    continue;
+                }
+                break;
+            }
+        } else if (strcmp(dir, "%left") == 0 || strcmp(dir, "%right") == 0 ||
+                   strcmp(dir, "%nonassoc") == 0) {
+            int assoc = CB_ASSOC_LEFT;
+            if (strcmp(dir, "%right") == 0)
+                assoc = CB_ASSOC_RIGHT;
+            else if (strcmp(dir, "%nonassoc") == 0)
+                assoc = CB_ASSOC_NONASSOC;
+            cb_prec_level++;
+            int touched = 0;
+            if (cb_add_prec(g, assoc, cb_prec_level, lx, &touched) < 0) {
+                free(dir);
+                return -1;
+            }
+            if (touched == 0) {
+                free(dir);
+                return cb_grammar_error(g, dline, "%s needs at least one token", dir);
+            }
+        } else if (strcmp(dir, "%start") == 0) {
+            CbTok *a = cb_lex_cur(lx);
+            if (a->kind != CB_TK_IDENT) {
+                free(dir);
+                return cb_grammar_error(g, dline, "%%start needs a nonterminal name");
+            }
+            if (g->start_nt >= 0) {
+                free(dir);
+                return cb_grammar_error(g, dline, "%%start given more than once");
+            }
+            g->start_nt = cb_nt_add(g, a->text);
+            cb_lex_next(lx);
+        } else if (strcmp(dir, "%expect") == 0 || strcmp(dir, "%expect-rr") == 0) {
+            CbTok *a = cb_lex_cur(lx);
+            int val = 0;
+            if (a->kind != CB_TK_IDENT) {
+                free(dir);
+                return cb_grammar_error(g, dline, "%s needs a non-negative number", dir);
+            }
+            for (const char *p = a->text; *p != '\0'; p++) {
+                if (*p < '0' || *p > '9') {
+                    free(dir);
+                    return cb_grammar_error(g, dline, "%s needs a non-negative number", dir);
+                }
+                val = val * 10 + (*p - '0');
+            }
+            if (strcmp(dir, "%expect") == 0)
+                g->expect = val;
+            else
+                g->expect_rr = val;
+            cb_lex_next(lx);
+        } else if (strcmp(dir, "%type") == 0 || strcmp(dir, "%nterm") == 0) {
+            for (;;) {
+                CbTok *a = cb_lex_cur(lx);
+                if (a->kind == CB_TK_IDENT || a->kind == CB_TK_CHAR) {
+                    cb_lex_next(lx);
+                    continue;
+                }
+                break;
+            }
+        } else {
+            free(dir);
+            return cb_grammar_error(g, dline, "unsupported directive '%s'", dir);
+        }
+        free(dir);
+    }
+}
+
+static const char *cb_tok_display(const CbTok *t, char *buf, size_t cap) {
+    if (t->kind == CB_TK_IDENT || t->kind == CB_TK_DIRECTIVE)
+        return t->text;
+    if (t->kind == CB_TK_CHAR) {
+        snprintf(buf, cap, "char(%d)", t->ival);
+        return buf;
+    }
+    if (t->kind == CB_TK_ACTION)
+        return "{...}";
+    if (t->kind == CB_TK_COLON)
+        return ":";
+    if (t->kind == CB_TK_SEMI)
+        return ";";
+    if (t->kind == CB_TK_PIPE)
+        return "|";
+    if (t->kind == CB_TK_PCTPCT)
+        return "%%";
+    if (t->kind == CB_TK_PROLOGUE)
+        return "%{...%}";
+    return "end of file";
+}
+
+static int cb_parse_rules(CbParseState *ps) {
+    CbGrammar *g = ps->g;
+    CbLex *lx = &ps->lx;
+    for (;;) {
+        CbTok *t = cb_lex_cur(lx);
+        if (t->kind == CB_TK_EOF)
+            return 0;
+        if (t->kind == CB_TK_PCTPCT) {
+            /* everything after the second %% is the epilogue */
+            char *rest = cb_xstrdup(lx->src + lx->pos);
+            g->epilogue.add(rest);
+            free(rest);
+            lx->pos = lx->len;
+            return 0;
+        }
+        if (t->kind == CB_TK_PROLOGUE) {
+            g->prologue.add(t->text);
+            g->prologue.addc('\n');
+            cb_lex_next(lx);
+            continue;
+        }
+        if (t->kind != CB_TK_IDENT) {
+            char buf[32];
+            return cb_grammar_error(g, t->line, "expected a rule (nonterminal name), got '%s'",
+                                    cb_tok_display(t, buf, sizeof(buf)));
+        }
+        char *lhs = cb_xstrdup(t->text);
+        int rule_line = t->line;
+        cb_lex_next(lx);
+        t = cb_lex_cur(lx);
+        if (t->kind != CB_TK_COLON) {
+            char buf[32];
+            cb_grammar_error(g, t->line, "expected ':' after '%s', got '%s'", lhs,
+                             cb_tok_display(t, buf, sizeof(buf)));
+            free(lhs);
+            return -1;
+        }
+        cb_lex_next(lx);
+        int done_rule = 0;
+        while (!done_rule) {
+            /* one alternative */
+            CbRawRule *rr = cb_raw_list_add(&ps->raw, lhs, rule_line);
+            int alt_done = 0;
+            while (!alt_done) {
+                t = cb_lex_cur(lx);
+                if (t->kind == CB_TK_IDENT) {
+                    cb_raw_add_rhs(rr, t->text);
+                    cb_lex_next(lx);
+                    continue;
+                }
+                if (t->kind == CB_TK_CHAR) {
+                    char *nm = cb_char_name(t->ival);
+                    cb_raw_add_rhs(rr, nm);
+                    free(nm);
+                    cb_lex_next(lx);
+                    continue;
+                }
+                if (t->kind == CB_TK_ACTION) {
+                    char *body = cb_xstrdup(t->text);
+                    int act_line = t->line;
+                    cb_lex_next(lx);
+                    CbTok *nx = cb_lex_cur(lx);
+                    if (nx->kind == CB_TK_PIPE || nx->kind == CB_TK_SEMI || nx->kind == CB_TK_EOF) {
+                        if (rr->action != nullptr) {
+                            free(body);
+                            free(lhs);
+                            return cb_grammar_error(g, act_line, "alternative has more than one final action");
+                        }
+                        rr->action = body;
+                    } else {
+                        /* mid-rule action: synthesize a nullable nonterminal */
+                        g->nmid++;
+                        char syn[48];
+                        snprintf(syn, sizeof(syn), "$@%d", g->nmid);
+                        CbRawRule *mid = cb_raw_list_add(&ps->raw, syn, act_line);
+                        mid->action = body;
+                        mid->mid_offset = rr->rlen;
+                        cb_raw_add_rhs(rr, syn);
+                    }
+                    continue;
+                }
+                if (t->kind == CB_TK_DIRECTIVE) {
+                    if (strcmp(t->text, "%prec") == 0) {
+                        cb_lex_next(lx);
+                        CbTok *a = cb_lex_cur(lx);
+                        if (a->kind == CB_TK_IDENT) {
+                            free(rr->prec_name);
+                            rr->prec_name = cb_xstrdup(a->text);
+                            cb_lex_next(lx);
+                            continue;
+                        }
+                        if (a->kind == CB_TK_CHAR) {
+                            free(rr->prec_name);
+                            rr->prec_name = cb_char_name(a->ival);
+                            cb_lex_next(lx);
+                            continue;
+                        }
+                        free(lhs);
+                        return cb_grammar_error(g, a->line, "%%prec needs a token");
+                    }
+                    if (strcmp(t->text, "%empty") == 0) {
+                        cb_lex_next(lx);
+                        continue;
+                    }
+                    free(lhs);
+                    return cb_grammar_error(g, t->line, "unexpected directive '%s' in a rule", t->text);
+                }
+                if (t->kind == CB_TK_PIPE) {
+                    cb_lex_next(lx);
+                    alt_done = 1;
+                } else if (t->kind == CB_TK_SEMI) {
+                    cb_lex_next(lx);
+                    alt_done = 1;
+                    done_rule = 1;
+                } else if (t->kind == CB_TK_EOF) {
+                    free(lhs);
+                    return cb_grammar_error(g, t->line, "unexpected end of file inside a rule (missing ';')");
+                } else {
+                    char buf[32];
+                    free(lhs);
+                    return cb_grammar_error(g, t->line, "unexpected '%s' in a rule",
+                                            cb_tok_display(t, buf, sizeof(buf)));
+                }
+            }
+        }
+        free(lhs);
+    }
+}
+
+/* Validates $n / $$ references in an action. nlimit is the highest legal $n. */
+static int cb_validate_action(CbGrammar *g, const char *act, int nlimit, int lineno) {
+    size_t n = strlen(act);
+    size_t i = 0u;
+    while (i < n) {
+        char c = act[i];
+        if (c == '"' || c == '\'') {
+            char q = c;
+            i++;
+            while (i < n) {
+                if (act[i] == '\\' && i + 1u < n) {
+                    i += 2u;
+                    continue;
+                }
+                if (act[i] == q) {
+                    i++;
+                    break;
+                }
+                i++;
+            }
+            continue;
+        }
+        if (c == '/' && i + 1u < n && act[i + 1u] == '/') {
+            while (i < n && act[i] != '\n')
+                i++;
+            continue;
+        }
+        if (c == '/' && i + 1u < n && act[i + 1u] == '*') {
+            i += 2u;
+            while (i + 1u < n && !(act[i] == '*' && act[i + 1u] == '/'))
+                i++;
+            i += 2u;
+            continue;
+        }
+        if (c == '$' && i + 1u < n) {
+            char d = act[i + 1u];
+            if (d >= '0' && d <= '9') {
+                int v = 0;
+                size_t j = i + 1u;
+                while (j < n && act[j] >= '0' && act[j] <= '9') {
+                    v = v * 10 + (act[j] - '0');
+                    j++;
+                }
+                if (v < 1 || v > nlimit)
+                    return cb_grammar_error(g, lineno, "semantic value $%d is out of range (rule has %d symbol%s)",
+                                            v, nlimit, nlimit == 1 ? "" : "s");
+                i = j;
+                continue;
+            }
+            if (d == '$' || d == '@') {
+                i += 2u;
+                continue;
+            }
+            if (d == '<') {
+                return cb_grammar_error(g, lineno, "typed semantic references ($<type>n) are not supported");
+            }
+            return cb_grammar_error(g, lineno, "'$' must be followed by '$' or a symbol position");
+        }
+        if (c == '@' && i + 1u < n && (act[i + 1u] == '$' || (act[i + 1u] >= '0' && act[i + 1u] <= '9'))) {
+            return cb_grammar_error(g, lineno, "location references (@n, @$) are not supported");
+        }
+        i++;
+    }
+    return 0;
+}
+
+/* Resolves raw rules into final symbol ids and rules. */
+static int cb_grammar_resolve(CbGrammar *g, CbRawList *raw) {
+    /* nonterminals: every lhs is a nonterminal */
+    for (int i = 0; i < raw->n; i++)
+        cb_nt_add(g, raw->v[i].lhs);
+
+    /* tokens referenced as char literals in rules become terminals too */
+    for (int i = 0; i < raw->n; i++) {
+        CbRawRule *rr = &raw->v[i];
+        for (int k = 0; k < rr->rlen; k++) {
+            const char *nm = rr->rhs[k];
+            if (nm[0] == '\'' && cb_term_find(g, nm) < 0) {
+                /* decode the literal name back to its byte code */
+                int code = (unsigned char)nm[1];
+                if (nm[1] == '\\') {
+                    char e = nm[2];
+                    if (e == 'n') code = '\n';
+                    else if (e == 't') code = '\t';
+                    else if (e == 'r') code = '\r';
+                    else if (e == '\\') code = '\\';
+                    else if (e == '\'') code = '\'';
+                    else if (e == 'x') {
+                        char h1 = nm[3];
+                        int hi = cb_hexval((unsigned char)h1);
+                        int lo = nm[4] != '\'' ? cb_hexval((unsigned char)nm[4]) : -1;
+                        code = lo >= 0 ? hi * 16 + lo : hi;
+                    }
+                }
+                cb_term_add(g, nm, code, 1);
+            }
+        }
+    }
+
+    int T = g->nterms;
+    int N = g->nnts;
+    g->nsyms = T + N;
+
+    if (g->start_nt < 0) {
+        if (raw->n == 0)
+            return cb_grammar_error(g, 1, "grammar has no rules");
+        g->start_nt = cb_nt_find(g, raw->v[0].lhs);
+    }
+
+    /* rule 0: $accept -> start */
+    g->rcap = raw->n + 4;
+    g->rules = (CbRule *)cb_xmalloc((size_t)g->rcap * sizeof(CbRule));
+    g->nrules = 0;
+    {
+        CbRule *r = &g->rules[g->nrules++];
+        memset(r, 0, sizeof(CbRule));
+        r->lhs = 0;
+        r->rlen = 1;
+        r->rhs = (int *)cb_xmalloc(sizeof(int));
+        r->rhs[0] = T + g->start_nt;
+        r->prec_sym = -1;
+        r->lineno = 0;
+        r->mid_offset = 0;
+    }
+
+    for (int i = 0; i < raw->n; i++) {
+        CbRawRule *rr = &raw->v[i];
+        CbRule *r = &g->rules[g->nrules++];
+        memset(r, 0, sizeof(CbRule));
+        r->lhs = cb_nt_find(g, rr->lhs);
+        r->rlen = rr->rlen;
+        r->rhs = (int *)cb_xmalloc((size_t)(rr->rlen > 0 ? rr->rlen : 1) * sizeof(int));
+        for (int k = 0; k < rr->rlen; k++) {
+            const char *nm = rr->rhs[k];
+            int ti = cb_term_find(g, nm);
+            if (ti >= 0) {
+                r->rhs[k] = ti;
+                continue;
+            }
+            int nti = cb_nt_find(g, nm);
+            if (nti >= 0 && rr->lhs[0] != '$') {
+                r->rhs[k] = T + nti;
+                continue;
+            }
+            if (nti >= 0) {
+                r->rhs[k] = T + nti;
+                continue;
+            }
+            /* the name is not a known terminal or nonterminal */
+            g->nrules--;
+            return cb_grammar_error(g, rr->lineno,
+                                    "symbol '%s' is used in a rule but is neither a %%token nor defined by a rule",
+                                    nm);
+        }
+        r->mid_offset = rr->mid_offset;
+        r->action = rr->action != nullptr ? cb_xstrdup(rr->action) : nullptr;
+        r->prec_sym = -1;
+        r->lineno = rr->lineno;
+        if (rr->prec_name != nullptr) {
+            int pi = cb_term_find(g, rr->prec_name);
+            if (pi < 0)
+                return cb_grammar_error(g, rr->lineno, "%%prec symbol '%s' is not a token", rr->prec_name);
+            r->prec_sym = pi;
+        }
+        int access = rr->lhs[0] == '$' ? rr->mid_offset : rr->rlen;
+        if (r->action != nullptr) {
+            if (cb_validate_action(g, r->action, access, rr->lineno) < 0)
+                return -1;
+        }
+    }
+
+    /* every nonterminal needs a rule */
+    for (int n = 1; n < g->nnts; n++) {
+        int has = 0;
+        for (int k = 1; k < g->nrules; k++)
+            if (g->rules[k].lhs == n)
+                has = 1;
+        if (!has)
+            return cb_grammar_error(g, 1, "nonterminal '%s' has no rules", g->nts[n].name);
+    }
+    return 0;
+}
+
+static int cb_parse_grammar(CbGrammar *g, const char *text, const char *fname) {
+    (void)fname;
+    CbParseState ps;
+    memset(&ps, 0, sizeof(ps));
+    ps.g = g;
+    cb_lex_begin(&ps.lx, g, text);
+    cb_prec_level = 0;
+    int seen = 0;
+    int rc = cb_parse_declarations(&ps, &seen);
+    if (rc == 0)
+        rc = cb_parse_rules(&ps);
+    if (rc == 0 && g->err[0] != '\0')
+        rc = -1;
+    if (rc == 0)
+        rc = cb_grammar_resolve(g, &ps.raw);
+    if (rc == 0 && g->err[0] != '\0')
+        rc = -1;
+    for (int i = 0; i < ps.raw.n; i++) {
+        free(ps.raw.v[i].lhs);
+        for (int k = 0; k < ps.raw.v[i].rlen; k++)
+            free(ps.raw.v[i].rhs[k]);
+        free(ps.raw.v[i].rhs);
+        free(ps.raw.v[i].action);
+        free(ps.raw.v[i].prec_name);
+    }
+    free(ps.raw.v);
+    return rc;
+}
+
+#endif

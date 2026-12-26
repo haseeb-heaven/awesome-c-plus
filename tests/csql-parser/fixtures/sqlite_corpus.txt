@@ -1,0 +1,73 @@
+SELECT id, name FROM employees ORDER BY salary DESC LIMIT 3
+SELECT name, salary * 12 AS annual FROM employees WHERE dept_id = 1 AND salary > 90 ORDER BY annual DESC
+SELECT d.name AS dept, count(*) AS n, avg(e.salary) AS avg_salary FROM employees AS e JOIN departments AS d ON d.id = e.dept_id GROUP BY d.name HAVING count(*) >= 1 ORDER BY n DESC, dept ASC
+SELECT e.name, m.name AS manager FROM employees e LEFT JOIN employees m ON m.id = e.manager_id ORDER BY e.id
+SELECT o.id, o.amount, i.sku, i.qty, i.price, i.qty * i.price AS line_total FROM orders o JOIN items i ON i.order_id = o.id WHERE o.status = 'paid' ORDER BY o.id, i.id
+SELECT status, count(*) FROM orders GROUP BY status ORDER BY 2 DESC
+SELECT name FROM employees WHERE id IN (SELECT emp_id FROM orders WHERE amount > 30)
+SELECT name FROM employees WHERE id NOT IN (SELECT dept_id FROM departments)
+SELECT * FROM orders WHERE EXISTS (SELECT 1 FROM tags WHERE tags.order_id = orders.id AND tag = 'vip')
+SELECT o.id, (SELECT count(*) FROM items i WHERE i.order_id = o.id) AS n_items FROM orders o ORDER BY o.id
+WITH paid AS (SELECT * FROM orders WHERE status = 'paid') SELECT count(*), sum(amount) FROM paid
+WITH RECURSIVE nums(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM nums WHERE n < 5) SELECT n FROM nums ORDER BY n
+SELECT status, sum(amount) AS total FROM orders GROUP BY status HAVING sum(amount) > 10 ORDER BY total DESC
+SELECT name, CASE WHEN salary >= 100 THEN 'high' WHEN salary >= 90 THEN 'mid' ELSE 'low' END AS band FROM employees ORDER BY id
+SELECT CAST(salary AS INTEGER) AS s, round(salary * 1.1, 2) AS raised FROM employees ORDER BY id
+SELECT upper(name), lower(name), length(name), substr(name, 1, 2) FROM employees ORDER BY id
+SELECT name || ' (' || salary || ')' AS label FROM employees ORDER BY id
+SELECT * FROM employees WHERE salary BETWEEN 85 AND 110 ORDER BY salary
+SELECT * FROM employees WHERE name LIKE 'A%' OR name GLOB 'K*' ORDER BY id
+SELECT count(DISTINCT dept_id), sum(DISTINCT salary) FROM employees
+SELECT dept_id, group_concat(name, ', ') FROM employees GROUP BY dept_id ORDER BY dept_id
+SELECT id, amount, sum(amount) OVER (ORDER BY id) AS running FROM orders ORDER BY id
+SELECT id, emp_id, amount, row_number() OVER (PARTITION BY emp_id ORDER BY amount DESC) AS rn FROM orders ORDER BY id
+SELECT id, emp_id, rank() OVER (PARTITION BY emp_id ORDER BY amount DESC) AS rk, dense_rank() OVER (ORDER BY amount) AS dr FROM orders ORDER BY id
+SELECT id, amount, lag(amount) OVER (ORDER BY id) AS prev, lead(amount) OVER (ORDER BY id) AS next FROM orders ORDER BY id
+SELECT id, amount, avg(amount) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS ma FROM orders ORDER BY id
+SELECT max(amount) - min(amount) AS spread, count(*) FROM orders
+SELECT id FROM orders ORDER BY amount DESC, id ASC LIMIT 2 OFFSET 1
+SELECT name, salary FROM employees ORDER BY salary DESC NULLS LAST, name
+SELECT name AS n, dept_id AS d FROM employees WHERE dept_id IS NOT NULL ORDER BY n
+SELECT * FROM employees WHERE manager_id IS NULL
+SELECT e.name FROM employees e WHERE e.salary > (SELECT avg(salary) FROM employees WHERE dept_id = e.dept_id) ORDER BY e.id
+SELECT dept_id, count(*) FROM employees GROUP BY dept_id HAVING count(*) > 1
+SELECT 'it''s' AS quoted, 1 + 2 * 3 AS calc, (1 + 2) * 3 AS parens, -5 AS neg, 10 % 3 AS mod
+SELECT 1 / 2, 7 / 2, 7.0 / 2, 2 * 3.5
+SELECT coalesce(NULL, NULL, 'fallback') AS c, ifnull(NULL, 0) AS i2, nullif(5, 5) AS n, abs(-3) AS a
+SELECT typeof(1) AS ti, typeof('x') AS ts, typeof(NULL) AS tn
+SELECT id, amount FROM orders WHERE amount NOT BETWEEN 20 AND 60 ORDER BY id
+SELECT id, status FROM orders WHERE status IN ('paid', 'open') ORDER BY id
+SELECT count(*) FROM orders WHERE amount > 0 AND status <> 'cancelled'
+SELECT name FROM employees ORDER BY name COLLATE NOCASE
+INSERT INTO audit (msg) VALUES ('hello')
+INSERT INTO audit (id, msg) VALUES (10, 'ten'), (11, 'eleven')
+INSERT OR IGNORE INTO departments (id, name) VALUES (1, 'dup'), (4, 'hr')
+INSERT OR REPLACE INTO departments (id, name) VALUES (3, 'operations')
+INSERT INTO audit (msg) VALUES ('conflict') ON CONFLICT (id) DO NOTHING
+UPDATE employees SET salary = salary + 1 WHERE dept_id = 1
+UPDATE orders SET status = 'closed' WHERE status = 'open' RETURNING id, status
+UPDATE employees SET manager_id = NULL WHERE id = 1
+DELETE FROM tags WHERE tag = 'new'
+DELETE FROM orders WHERE status = 'cancelled' RETURNING id
+DELETE FROM audit WHERE id > 100
+CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP)
+CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY)
+CREATE TABLE pairs (a INTEGER, b INTEGER, PRIMARY KEY (a, b))
+CREATE TABLE refs (id INTEGER PRIMARY KEY, note_id INTEGER REFERENCES notes(id) ON DELETE CASCADE)
+CREATE TABLE constrained (id INTEGER PRIMARY KEY, code TEXT UNIQUE NOT NULL, qty INTEGER CHECK (qty >= 0) DEFAULT 1)
+CREATE INDEX idx_orders_status ON orders (status)
+CREATE UNIQUE INDEX idx_emp_name ON employees (name)
+CREATE INDEX idx_orders_emp_amount ON orders (emp_id, amount DESC) WHERE amount > 0
+CREATE VIEW paid_orders AS SELECT id, emp_id, amount FROM orders WHERE status = 'paid'
+SELECT * FROM paid_orders ORDER BY id
+CREATE VIEW order_totals (order_id, total) AS SELECT order_id, sum(qty * price) FROM items GROUP BY order_id
+DROP VIEW paid_orders
+DROP INDEX idx_orders_status
+DROP TABLE IF EXISTS pairs
+ALTER TABLE notes ADD COLUMN pinned INTEGER DEFAULT 0
+ALTER TABLE notes RENAME COLUMN body TO content
+ALTER TABLE notes RENAME TO memos
+ALTER TABLE memos DROP COLUMN pinned
+SELECT * FROM order_totals ORDER BY order_id
+SELECT o.id, t.total FROM orders o JOIN order_totals t ON t.order_id = o.id ORDER BY o.id
+SELECT * FROM memos ORDER BY id

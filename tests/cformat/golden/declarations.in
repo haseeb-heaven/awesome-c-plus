@@ -1,0 +1,4 @@
+typedef struct Node{int value;struct Node*next;}Node;
+enum Color{RED,GREEN=2,BLUE};
+static const int table[4]={1,2,3,4};
+int matrix[2][2]={{1,2},{3,4}};

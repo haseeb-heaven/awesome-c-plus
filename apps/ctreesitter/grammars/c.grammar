@@ -1,0 +1,68 @@
+// C subset grammar: preprocessor lines, functions, declarations, struct
+// definitions, control flow statements and C expressions with full precedence.
+grammar c
+
+extras _ws comment
+
+token _ws = /[ \t\r\n]+/
+token comment = /\/\/[^\n]*|\/\*([^*]|\*+[^*\/])*\*+\//
+token preproc = /#[^\n]*/
+token identifier = /[A-Za-z_][A-Za-z0-9_]*/
+token number = /0[xX][0-9a-fA-F]+|[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?/
+token string = /"([^"\\\n]|\\.)*"/
+token charlit = /'([^'\\\n]|\\.)+'/
+
+keyword int void char long short unsigned signed float double const static struct
+keyword return if else while for do break continue sizeof
+
+rule translation_unit = top_item*
+rule top_item = preproc | function_def | struct_decl | declaration
+rule struct_decl = struct_def ";"
+rule function_def = type: type_spec name: identifier "(" params: parameter_list? ")" body: compound
+rule parameter_list = parameter ("," parameter)*
+rule parameter = "void" | type: type_spec name: identifier
+rule type_spec = modifier* type_base modifier*
+rule modifier = "const" | "static"
+rule type_base = "unsigned" "long" "long" | "unsigned" "long" | "unsigned" "int" | "long" "long" | "unsigned" | "signed" | "long" | "short" | "int" | "char" | "float" | "double" | "void" | struct_def
+rule struct_def = "struct" name: identifier ("{" field_decl* "}")?
+rule field_decl = type_spec declarator_list ";"
+rule declaration = type: type_spec decls: declarator_list ";"
+rule declarator_list = declarator ("," declarator)*
+rule declarator = name: identifier array* init: ("=" initializer)?
+rule array = "[" number? "]"
+rule initializer = expression | "{" initializer_list? "}"
+rule initializer_list = initializer ("," initializer)*
+
+rule compound = "{" statement* "}"
+rule statement = compound | if_stmt | while_stmt | for_stmt | do_stmt | return_stmt | break_stmt | continue_stmt | declaration | expr_stmt
+rule if_stmt = "if" "(" cond: expression ")" then: statement ("else" else_branch: statement)?
+rule while_stmt = "while" "(" cond: expression ")" body: statement
+rule for_stmt = "for" "(" init: for_init? ";" cond: expression? ";" update: expression? ")" body: statement
+rule for_init = declaration_nosemi | expression
+rule declaration_nosemi = type: type_spec decls: declarator_list
+rule do_stmt = "do" body: statement "while" "(" cond: expression ")" ";"
+rule return_stmt = "return" expression? ";"
+rule break_stmt = "break" ";"
+rule continue_stmt = "continue" ";"
+rule expr_stmt = expression ";"
+
+rule expression = assignment
+rule assignment = conditional (assign_op assignment)?
+rule assign_op = "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>="
+rule conditional = logical_or ("?" expression ":" conditional)?
+rule logical_or = logical_and ("||" logical_and)*
+rule logical_and = bit_or ("&&" bit_or)*
+rule bit_or = bit_xor ("|" bit_xor)*
+rule bit_xor = bit_and ("^" bit_and)*
+rule bit_and = equality ("&" equality)*
+rule equality = relational (("==" | "!=") relational)*
+rule relational = shift (("<" | ">" | "<=" | ">=") shift)*
+rule shift = additive (("<<" | ">>") additive)*
+rule additive = multiplicative (("+" | "-") multiplicative)*
+rule multiplicative = unary (("*" | "/" | "%") unary)*
+rule unary = unary_op unary | "sizeof" "(" (type_spec | expression) ")" | postfix
+rule unary_op = "!" | "~" | "-" | "+" | "*" | "&" | "++" | "--"
+rule postfix = primary postfix_op*
+rule postfix_op = "(" args: argument_list? ")" | "[" expression "]" | "." member: identifier | "->" member: identifier | "++" | "--"
+rule argument_list = expression ("," expression)*
+rule primary = identifier | number | string | charlit | "(" expression ")"

@@ -1,0 +1,328 @@
+/* cbison core: checked allocators, growable buffers/vectors and a small
+ * 64-bit hash set used while building LR(0) item closures. */
+#ifndef CPLUS_CLI_CBISON_CORE_HP
+#define CPLUS_CLI_CBISON_CORE_HP
+
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static void *cb_xmalloc(size_t n) {
+    void *p = malloc(n == 0u ? 1u : n);
+    if (p == nullptr) {
+        fprintf(stderr, "cbison: out of memory\n");
+        exit(3);
+    }
+    return p;
+}
+
+static void *cb_xrealloc(void *old, size_t n) {
+    void *p = realloc(old, n == 0u ? 1u : n);
+    if (p == nullptr) {
+        fprintf(stderr, "cbison: out of memory\n");
+        exit(3);
+    }
+    return p;
+}
+
+static char *cb_xstrdup(const char *s) {
+    size_t n = strlen(s);
+    char *p = (char *)cb_xmalloc(n + 1u);
+    memcpy(p, s, n + 1u);
+    return p;
+}
+
+static char *cb_xstrndup(const char *s, size_t n) {
+    char *p = (char *)cb_xmalloc(n + 1u);
+    memcpy(p, s, n);
+    p[n] = '\0';
+    return p;
+}
+
+static uint64_t cb_hash_bytes(const void *p, size_t n) {
+    const unsigned char *b = (const unsigned char *)p;
+    uint64_t h = (uint64_t)1469598103934665603ULL;
+    for (size_t i = 0u; i < n; i++) {
+        h ^= (uint64_t)b[i];
+        h *= (uint64_t)1099511628211ULL;
+    }
+    return h;
+}
+
+static uint64_t cb_hash_mix(uint64_t x) {
+    x ^= x >> 33;
+    x *= (uint64_t)0xff51afd7ed558ccdULL;
+    x ^= x >> 33;
+    x *= (uint64_t)0xc4ceb9fe1a85ec53ULL;
+    x ^= x >> 33;
+    return x;
+}
+
+class CbBuf {
+    char *data;
+    size_t len;
+    size_t cap;
+
+    CbBuf() {
+        this->data = nullptr;
+        this->len = 0u;
+        this->cap = 0u;
+    }
+
+    void drop(void) {
+        free(this->data);
+        this->data = nullptr;
+        this->len = 0u;
+        this->cap = 0u;
+    }
+
+    void ensure(size_t extra) {
+        if (this->len + extra + 1u <= this->cap)
+            return;
+        size_t nc = this->cap == 0u ? 256u : this->cap;
+        while (nc < this->len + extra + 1u)
+            nc *= 2u;
+        char *nd = (char *)cb_xrealloc(this->data, nc);
+        this->data = nd;
+        this->cap = nc;
+    }
+
+    void addn(const char *s, size_t n) {
+        this->ensure(n);
+        if (n > 0u)
+            memcpy(this->data + this->len, s, n);
+        this->len += n;
+        this->data[this->len] = '\0';
+    }
+
+    void add(const char *s) {
+        this->addn(s, strlen(s));
+    }
+
+    void addc(char c) {
+        this->ensure(1u);
+        this->data[this->len++] = c;
+        this->data[this->len] = '\0';
+    }
+
+    void fmt(const char *format, ...) {
+        char tmp[1024];
+        va_list ap;
+        va_start(ap, format);
+        int n = vsnprintf(tmp, sizeof(tmp), format, ap);
+        va_end(ap);
+        if (n < 0)
+            return;
+        if ((size_t)n < sizeof(tmp)) {
+            this->addn(tmp, (size_t)n);
+            return;
+        }
+        char *big = (char *)cb_xmalloc((size_t)n + 1u);
+        va_start(ap, format);
+        vsnprintf(big, (size_t)n + 1u, format, ap);
+        va_end(ap);
+        this->addn(big, (size_t)n);
+        free(big);
+    }
+
+    const char *str(void) {
+        return this->data == nullptr ? "" : this->data;
+    }
+
+    size_t size(void) {
+        return this->len;
+    }
+
+    void clear(void) {
+        this->len = 0u;
+        if (this->data != nullptr)
+            this->data[0] = '\0';
+    }
+};
+
+class CbIntVec {
+    int *v;
+    int n;
+    int cap;
+
+    CbIntVec() {
+        this->v = nullptr;
+        this->n = 0;
+        this->cap = 0;
+    }
+
+    void drop(void) {
+        free(this->v);
+        this->v = nullptr;
+        this->n = 0;
+        this->cap = 0;
+    }
+
+    void push(int x) {
+        if (this->n == this->cap) {
+            int nc = this->cap == 0 ? 8 : this->cap * 2;
+            int *nv = (int *)cb_xrealloc(this->v, (size_t)nc * sizeof(int));
+            this->v = nv;
+            this->cap = nc;
+        }
+        this->v[this->n++] = x;
+    }
+
+    int size(void) {
+        return this->n;
+    }
+
+    int at(int i) {
+        return this->v[i];
+    }
+
+    int *raw(void) {
+        return this->v;
+    }
+
+    int pop(void) {
+        if (this->n == 0)
+            return -1;
+        return this->v[--this->n];
+    }
+
+    void clear(void) {
+        this->n = 0;
+    }
+
+    void sort_ints(void) {
+        for (int i = 1; i < this->n; i++) {
+            int x = this->v[i];
+            int j = i - 1;
+            while (j >= 0 && this->v[j] > x) {
+                this->v[j + 1] = this->v[j];
+                j--;
+            }
+            this->v[j + 1] = x;
+        }
+    }
+};
+
+/* Open-addressing set of non-negative 64-bit keys. */
+class CbHashSet {
+    uint64_t *keys;
+    int cap;
+    int count;
+
+    CbHashSet() {
+        this->keys = nullptr;
+        this->cap = 0;
+        this->count = 0;
+    }
+
+    void drop(void) {
+        free(this->keys);
+        this->keys = nullptr;
+        this->cap = 0;
+        this->count = 0;
+    }
+
+    void rehash(int ncap) {
+        uint64_t *nk = (uint64_t *)cb_xmalloc((size_t)ncap * sizeof(uint64_t));
+        for (int i = 0; i < ncap; i++)
+            nk[i] = ~(uint64_t)0;
+        int mask = ncap - 1;
+        for (int i = 0; i < this->cap; i++) {
+            uint64_t k = this->keys[i];
+            if (k == ~(uint64_t)0)
+                continue;
+            uint64_t h = cb_hash_mix(k);
+            int slot = (int)(h & (uint64_t)mask);
+            while (nk[slot] != ~(uint64_t)0)
+                slot = (slot + 1) & mask;
+            nk[slot] = k;
+        }
+        free(this->keys);
+        this->keys = nk;
+        this->cap = ncap;
+    }
+
+    /* Returns 1 when the key was newly inserted, 0 when it was present. */
+    int insert(uint64_t key) {
+        if (this->cap == 0)
+            this->rehash(64);
+        if ((this->count + 1) * 2 >= this->cap)
+            this->rehash(this->cap * 2);
+        int mask = this->cap - 1;
+        int slot = (int)(cb_hash_mix(key) & (uint64_t)mask);
+        for (;;) {
+            if (this->keys[slot] == ~(uint64_t)0) {
+                this->keys[slot] = key;
+                this->count++;
+                return 1;
+            }
+            if (this->keys[slot] == key)
+                return 0;
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    void clear(void) {
+        for (int i = 0; i < this->cap; i++)
+            this->keys[i] = ~(uint64_t)0;
+        this->count = 0;
+    }
+};
+
+/* Bitset over terminals (or any small int universe), dynamic words. */
+typedef struct CbBitVec {
+    uint64_t *w;
+    int words;
+} CbBitVec;
+
+static void cb_bv_init(CbBitVec *b, int n) {
+    b->words = (n + 63) / 64;
+    if (b->words < 1)
+        b->words = 1;
+    b->w = (uint64_t *)cb_xmalloc((size_t)b->words * sizeof(uint64_t));
+    for (int i = 0; i < b->words; i++)
+        b->w[i] = 0u;
+}
+
+static void cb_bv_free(CbBitVec *b) {
+    free(b->w);
+    b->w = nullptr;
+    b->words = 0;
+}
+
+static void cb_bv_zero(CbBitVec *b) {
+    for (int i = 0; i < b->words; i++)
+        b->w[i] = 0u;
+}
+
+static void cb_bv_set(CbBitVec *b, int i) {
+    b->w[(unsigned)i >> 6] |= (uint64_t)1 << ((unsigned)i & 63u);
+}
+
+static int cb_bv_test(const CbBitVec *b, int i) {
+    return (int)((b->w[(unsigned)i >> 6] >> ((unsigned)i & 63u)) & 1u);
+}
+
+static int cb_bv_or(CbBitVec *d, const CbBitVec *s) {
+    int changed = 0;
+    for (int i = 0; i < d->words; i++) {
+        uint64_t nv = d->w[i] | s->w[i];
+        if (nv != d->w[i]) {
+            d->w[i] = nv;
+            changed = 1;
+        }
+    }
+    return changed;
+}
+
+static int cb_bv_count(const CbBitVec *b, int n) {
+    int c = 0;
+    for (int i = 0; i < n; i++)
+        if (cb_bv_test(b, i))
+            c++;
+    return c;
+}
+
+#endif

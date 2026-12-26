@@ -1,0 +1,52 @@
+/* cwget — segment planning for parallel ranged downloads. */
+#ifndef CWGET_PLAN_HP
+#define CWGET_PLAN_HP
+
+#include "util.hp"
+
+typedef struct Segment {
+    unsigned long long start;
+    unsigned long long end;   /* inclusive */
+    unsigned long long done;  /* bytes completed from start */
+    int status;               /* 0 pending, 1 done, 2 failed */
+    int attempts;
+    int http_code;
+    char last_error[256];
+} Segment;
+
+/* Split `total` bytes into `want` contiguous segments of at least `min_size`.
+ * Returns the segment count (>= 2), or 0 when a segmented plan is not
+ * worthwhile (single stream is used instead).  The union of all segments is
+ * exactly [0, total-1] with no gaps and no overlap. */
+static int plan_segments(unsigned long long total, int want,
+                         unsigned long long min_size, Segment *segs, int cap) {
+    int count;
+    unsigned long long base;
+    unsigned long long rem;
+    unsigned long long cursor = 0;
+    if (want <= 1 || total == 0 || min_size == 0 || cap < 2)
+        return 0;
+    count = want;
+    if (count > cap)
+        count = cap;
+    if (total / min_size < (unsigned long long)count)
+        count = (int)(total / min_size);
+    if (count < 2)
+        return 0;
+    base = total / (unsigned long long)count;
+    rem = total % (unsigned long long)count;
+    for (int i = 0; i < count; i++) {
+        unsigned long long len = base + (i == count - 1 ? rem : 0ULL);
+        segs[i].start = cursor;
+        segs[i].end = cursor + len - 1ULL;
+        segs[i].done = 0;
+        segs[i].status = 0;
+        segs[i].attempts = 0;
+        segs[i].http_code = 0;
+        segs[i].last_error[0] = '\0';
+        cursor += len;
+    }
+    return count;
+}
+
+#endif

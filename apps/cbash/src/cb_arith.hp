@@ -1,0 +1,842 @@
+/* cbash arithmetic evaluator: recursive-descent integer expressions with
+ * assignment, ++/--, ternary, arrays and variable-indirection recursion. */
+#ifndef CPLUS_APP_CBASH_ARITH_HP
+#define CPLUS_APP_CBASH_ARITH_HP
+
+#include "cb_core.hp"
+
+typedef struct CbArith {
+    CbShell *sh;
+    const char *s;
+    size_t pos;
+    int err;
+    char errmsg[160];
+    int depth;
+} CbArith;
+
+static void ar_err(CbArith *a, const char *msg) {
+    if (!a->err) {
+        a->err = 1;
+        snprintf(a->errmsg, sizeof(a->errmsg), "%s", msg);
+    }
+}
+
+static void ar_ws(CbArith *a) {
+    while (a->s[a->pos] == ' ' || a->s[a->pos] == '\t' ||
+           a->s[a->pos] == '\n' || a->s[a->pos] == '\r')
+        a->pos++;
+}
+
+static int ar_peek2(CbArith *a, const char *op) {
+    size_t l = strlen(op);
+    return strncmp(a->s + a->pos, op, l) == 0;
+}
+
+static int ar_take(CbArith *a, const char *op) {
+    if (ar_peek2(a, op)) {
+        a->pos += strlen(op);
+        return 1;
+    }
+    return 0;
+}
+
+static long long cb_arith_expr(CbArith *a);
+
+static CbVar *ar_find(CbShell *sh, const char *name) {
+    return cb_find_var(sh, name);
+}
+
+/* Reads an integer from the arithmetic value of a variable (recursively). */
+static long long ar_value_from_string(CbArith *a, const char *txt) {
+    if (txt == (const char *)0 || txt[0] == 0)
+        return 0;
+    /* fast path: plain decimal */
+    int plain = 1;
+    size_t i = 0;
+    if (txt[0] == '-' || txt[0] == '+')
+        i = 1u;
+    for (; txt[i] != 0; i++) {
+        if (!isdigit((unsigned char)txt[i])) {
+            plain = 0;
+            break;
+        }
+    }
+    if (plain)
+        return strtoll(txt, (char **)0, 10);
+    if (a->depth > 32) {
+        ar_err(a, "expression recursion level exceeded");
+        return 0;
+    }
+    CbArith sub;
+    memset(&sub, 0, sizeof(sub));
+    sub.sh = a->sh;
+    sub.s = txt;
+    sub.pos = 0;
+    sub.depth = a->depth + 1;
+    long long v = cb_arith_expr(&sub);
+    if (sub.err) {
+        ar_err(a, sub.errmsg);
+        return 0;
+    }
+    ar_ws(&sub);
+    if (sub.s[sub.pos] != 0)
+        ar_err(a, "invalid arithmetic expression");
+    return v;
+}
+
+static long long ar_read_var(CbShell *sh, const char *name) {
+    CbVar *v = ar_find(sh, name);
+    CbArith tmp;
+    memset(&tmp, 0, sizeof(tmp));
+    tmp.sh = sh;
+    if (v == (CbVar *)0 || !v->is_set)
+        return 0;
+    if (v->kind == CB_VAR_ASSOC) {
+        return 0;
+    }
+    if (v->kind == CB_VAR_INDEXED) {
+        const char *e = v->elems.n > 0u ? CbStrs_get(&v->elems, 0) : "0";
+        return ar_value_from_string(&tmp, e);
+    }
+    return ar_value_from_string(&tmp, v->value != (char *)0 ? v->value : "0");
+}
+
+static void ar_store_var(CbShell *sh, const char *name, long long value) {
+    CbVar *v = cb_get_var(sh, name);
+    if (v->flags & CB_V_READONLY)
+        return;
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%lld", value);
+    if (v->kind == CB_VAR_INDEXED) {
+        if (v->elems.n == 0u)
+            CbStrs_push(&v->elems, buf);
+        else
+            CbStrs_set_own(&v->elems, 0, cb_xstrdup(buf));
+        free(v->value);
+        v->value = cb_xstrdup(buf);
+    } else if (v->kind == CB_VAR_ASSOC) {
+        /* scalar slot of assoc is the empty key */
+        int found = -1;
+        for (size_t i = 0; i < v->keys.n; i++) {
+            if (strcmp(CbStrs_get(&v->keys, i), "") == 0) {
+                found = (int)i;
+                break;
+            }
+        }
+        if (found >= 0) {
+            CbStrs_set_own(&v->vals, (size_t)found, cb_xstrdup(buf));
+        } else {
+            CbStrs_push(&v->keys, "");
+            CbStrs_push(&v->vals, buf);
+        }
+        v->is_set = 1;
+    } else {
+        free(v->value);
+        v->value = cb_xstrdup(buf);
+        v->is_set = 1;
+    }
+}
+
+static long long ar_read_elem(CbShell *sh, const char *name, long long idx,
+                              const char *key) {
+    CbVar *v = ar_find(sh, name);
+    CbArith tmp;
+    memset(&tmp, 0, sizeof(tmp));
+    tmp.sh = sh;
+    if (v == (CbVar *)0)
+        return 0;
+    if (v->kind == CB_VAR_ASSOC && key != (const char *)0) {
+        for (size_t i = 0; i < v->keys.n; i++) {
+            if (strcmp(CbStrs_get(&v->keys, i), key) == 0)
+                return ar_value_from_string(&tmp, CbStrs_get(&v->vals, i));
+        }
+        return 0;
+    }
+    if (v->kind == CB_VAR_INDEXED || v->kind == CB_VAR_ASSOC) {
+        if (idx < 0)
+            idx += (long long)v->elems.n;
+        if (idx < 0 || (size_t)idx >= v->elems.n)
+            return 0;
+        return ar_value_from_string(&tmp, CbStrs_get(&v->elems, (size_t)idx));
+    }
+    return 0;
+}
+
+static void ar_store_elem(CbShell *sh, const char *name, long long idx,
+                          const char *key, long long value) {
+    CbVar *v = cb_get_var(sh, name);
+    if (v->flags & CB_V_READONLY)
+        return;
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%lld", value);
+    if (v->kind == CB_VAR_ASSOC) {
+        const char *k = key != (const char *)0 ? key : "";
+        for (size_t i = 0; i < v->keys.n; i++) {
+            if (strcmp(CbStrs_get(&v->keys, i), k) == 0) {
+                CbStrs_set_own(&v->vals, i, cb_xstrdup(buf));
+                v->is_set = 1;
+                return;
+            }
+        }
+        CbStrs_push(&v->keys, k);
+        CbStrs_push(&v->vals, buf);
+        v->is_set = 1;
+        return;
+    }
+    if (v->kind == CB_VAR_SCALAR && v->is_set) {
+        /* promote existing scalar to indexed array element 0 */
+        char *old = v->value;
+        v->value = (char *)0;
+        v->kind = CB_VAR_INDEXED;
+        CbStrs_init(&v->elems);
+        CbStrs_push_own(&v->elems, old);
+    }
+    v->kind = CB_VAR_INDEXED;
+    if (idx < 0)
+        idx = 0;
+    CbStrs_set_own(&v->elems, (size_t)idx, cb_xstrdup(buf));
+    v->is_set = 1;
+    if (v->value == (char *)0)
+        v->value = cb_xstrdup(CbStrs_get(&v->elems, 0));
+}
+
+static int ar_is_ident_start(char c) {
+    return isalpha((unsigned char)c) || c == '_';
+}
+
+static void ar_parse_ident(CbArith *a, CbBuf *name, int *has_index) {
+    *has_index = 0;
+    while (ar_is_ident_start(a->s[a->pos]) || isdigit((unsigned char)a->s[a->pos])) {
+        CbBuf_appc(name, a->s[a->pos]);
+        a->pos++;
+    }
+    /* skip whitespace before subscript to detect it */
+    size_t save = a->pos;
+    ar_ws(a);
+    if (a->s[a->pos] == '[') {
+        *has_index = 1;
+    } else {
+        a->pos = save;
+    }
+}
+
+/* Parses the subscript after '[', leaving pos after ']'. Evaluates to an
+ * integer; when the variable is associative the raw text is also captured. */
+static long long ar_parse_subscript(CbArith *a, CbBuf *rawkey) {
+    ar_ws(a);
+    if (a->s[a->pos] != '[') {
+        ar_err(a, "expected `['");
+        return 0;
+    }
+    a->pos++;
+    size_t start = a->pos;
+    int depth = 1;
+    while (a->s[a->pos] != 0 && depth > 0) {
+        if (a->s[a->pos] == '[')
+            depth++;
+        else if (a->s[a->pos] == ']') {
+            depth--;
+            if (depth == 0)
+                break;
+        }
+        a->pos++;
+    }
+    if (a->s[a->pos] != ']') {
+        ar_err(a, "unterminated array subscript");
+        return 0;
+    }
+    if (rawkey != (CbBuf *)0)
+        CbBuf_app(rawkey, a->s + start, a->pos - start);
+    char *sub = cb_xstrndup(a->s + start, a->pos - start);
+    a->pos++;
+    /* trim spaces from key */
+    size_t klen = strlen(sub);
+    while (klen > 0u && (sub[klen - 1u] == ' ' || sub[klen - 1u] == '\t')) {
+        sub[klen - 1u] = 0;
+        klen--;
+    }
+    size_t kstart = 0;
+    while (sub[kstart] == ' ' || sub[kstart] == '\t')
+        kstart++;
+    /* Try integer evaluation first */
+    CbArith subev;
+    memset(&subev, 0, sizeof(subev));
+    subev.sh = a->sh;
+    subev.s = sub + kstart;
+    subev.pos = 0;
+    subev.depth = a->depth + 1;
+    long long v = cb_arith_expr(&subev);
+    ar_ws(&subev);
+    if (subev.err || subev.s[subev.pos] != 0) {
+        /* not numeric: keep 0 and let the caller use the raw key */
+        free(sub);
+        if (rawkey != (CbBuf *)0) {
+            /* strip the leading spaces of the raw key */
+            CbBuf tmp = {0};
+            CbBuf_apps(&tmp, CbBuf_cstr(rawkey) + kstart);
+            CbBuf_reset(rawkey);
+            CbBuf_apps(rawkey, CbBuf_cstr(&tmp));
+        CbBuf_drop(&tmp); 
+}
+        return 0;
+    }
+    free(sub);
+    return v;
+}
+
+static long long ar_parse_primary(CbArith *a) {
+    ar_ws(a);
+    char c = a->s[a->pos];
+    if (c == '(') {
+        a->pos++;
+        long long v = cb_arith_expr(a);
+        ar_ws(a);
+        if (a->s[a->pos] != ')') {
+            ar_err(a, "expected `)'");
+            return 0;
+        }
+        a->pos++;
+        return v;
+    }
+    if (c == '$') {
+        a->pos++;
+        if (a->s[a->pos] == '{') {
+            /* ${name} or ${name[sub]} inside arithmetic */
+            a->pos++;
+            CbBuf nm = {0};
+            CbBuf rawk = {0};
+            while (a->s[a->pos] != 0 && a->s[a->pos] != '}' &&
+                   a->s[a->pos] != '[')
+                CbBuf_appc(&nm, a->s[a->pos++]);
+            CbVar *v = ar_find(a->sh, CbBuf_cstr(&nm));
+            long long val;
+            if (a->s[a->pos] == '[') {
+                long long idx = ar_parse_subscript(a, &rawk);
+                if (v != (CbVar *)0 && v->kind == CB_VAR_ASSOC)
+                    val = ar_read_elem(a->sh, CbBuf_cstr(&nm), 0, CbBuf_cstr(&rawk));
+                else
+                    val = ar_read_elem(a->sh, CbBuf_cstr(&nm), idx, (const char *)0);
+            } else {
+                val = ar_read_var(a->sh, CbBuf_cstr(&nm));
+            }
+            if (a->s[a->pos] == '}')
+                a->pos++;
+            { __typeof__(val) __cplus_ret = (val); CbBuf_drop(&rawk); CbBuf_drop(&nm);  return __cplus_ret;; }
+        CbBuf_drop(&rawk); CbBuf_drop(&nm); 
+}
+        CbBuf nm = {0};
+        while (ar_is_ident_start(a->s[a->pos]) || isdigit((unsigned char)a->s[a->pos]))
+            CbBuf_appc(&nm, a->s[a->pos++]);
+        if (nm.len == 0u)
+            { __typeof__(0) __cplus_ret = (0); CbBuf_drop(&nm);  return __cplus_ret;; }
+        if (CbBuf_cstr(&nm)[0] == '?' || CbBuf_cstr(&nm)[0] == '#' || CbBuf_cstr(&nm)[0] == '$')
+            { __typeof__(CbBuf_cstr ( & nm ) [ 0 ] == '#' ? ( long long ) a -> sh -> pos . n : ( long long ) a -> sh -> last_status) __cplus_ret = (CbBuf_cstr ( & nm ) [ 0 ] == '#' ? ( long long ) a -> sh -> pos . n : ( long long ) a -> sh -> last_status); CbBuf_drop(&nm);  return __cplus_ret;; }
+        { __typeof__(ar_read_var ( a -> sh , CbBuf_cstr ( & nm ) )) __cplus_ret = (ar_read_var ( a -> sh , CbBuf_cstr ( & nm ) )); CbBuf_drop(&nm);  return __cplus_ret;; }
+    CbBuf_drop(&nm); 
+}
+    if (isdigit((unsigned char)c)) {
+        /* base#number, 0x, 0octal, decimal */
+        size_t start = a->pos;
+        while (isalnum((unsigned char)a->s[a->pos]) || a->s[a->pos] == '#')
+            a->pos++;
+        char *tok = cb_xstrndup(a->s + start, a->pos - start);
+        long long v = 0;
+        char *hash = strchr(tok, '#');
+        if (hash != (char *)0) {
+            int base = atoi(tok);
+            if (base < 2 || base > 64) {
+                free(tok);
+                ar_err(a, "invalid arithmetic base");
+                return 0;
+            }
+            char *p = hash + 1;
+            int neg = 0;
+            if (*p == '-') {
+                neg = 1;
+                p++;
+            }
+            while (*p != 0) {
+                int d;
+                if (*p >= '0' && *p <= '9')
+                    d = *p - '0';
+                else if (*p >= 'a' && *p <= 'z')
+                    d = *p - 'a' + 10;
+                else if (*p >= 'A' && *p <= 'Z')
+                    d = *p - 'A' + 36;
+                else if (*p == '@')
+                    d = 62;
+                else if (*p == '_')
+                    d = 63;
+                else
+                    break;
+                v = v * base + d;
+                p++;
+            }
+            if (neg)
+                v = -v;
+        } else if (tok[0] == '0' && (tok[1] == 'x' || tok[1] == 'X')) {
+            v = strtoll(tok, (char **)0, 16);
+        } else if (tok[0] == '0' && tok[1] != 0) {
+            v = strtoll(tok, (char **)0, 8);
+        } else {
+            v = strtoll(tok, (char **)0, 10);
+        }
+        free(tok);
+        return v;
+    }
+    if (ar_is_ident_start(c)) {
+        CbBuf nm = {0};
+        CbBuf rawk = {0};
+        int has_index = 0;
+        ar_parse_ident(a, &nm, &has_index);
+        long long idx = 0;
+        long long rv;
+        if (has_index) {
+            idx = ar_parse_subscript(a, &rawk);
+            CbVar *v = ar_find(a->sh, CbBuf_cstr(&nm));
+            if (v != (CbVar *)0 && v->kind == CB_VAR_ASSOC)
+                rv = ar_read_elem(a->sh, CbBuf_cstr(&nm), 0, CbBuf_cstr(&rawk));
+            else
+                rv = ar_read_elem(a->sh, CbBuf_cstr(&nm), idx, (const char *)0);
+        } else {
+            rv = ar_read_var(a->sh, CbBuf_cstr(&nm));
+        }
+        /* postfix ++ / -- */
+        size_t save = a->pos;
+        ar_ws(a);
+        if (ar_peek2(a, "++") || ar_peek2(a, "--")) {
+            int inc = a->s[a->pos] == '+';
+            a->pos += 2u;
+            long long nv = inc ? rv + 1 : rv - 1;
+            if (has_index) {
+                CbVar *v = ar_find(a->sh, CbBuf_cstr(&nm));
+                if (v != (CbVar *)0 && v->kind == CB_VAR_ASSOC)
+                    ar_store_elem(a->sh, CbBuf_cstr(&nm), 0, CbBuf_cstr(&rawk), nv);
+                else
+                    ar_store_elem(a->sh, CbBuf_cstr(&nm), idx, (const char *)0, nv);
+            } else {
+                ar_store_var(a->sh, CbBuf_cstr(&nm), nv);
+            }
+            { __typeof__(rv) __cplus_ret = (rv); CbBuf_drop(&rawk); CbBuf_drop(&nm);  return __cplus_ret;; }
+        }
+        a->pos = save;
+        { __typeof__(rv) __cplus_ret = (rv); CbBuf_drop(&rawk); CbBuf_drop(&nm);  return __cplus_ret;; }
+    CbBuf_drop(&rawk); CbBuf_drop(&nm); 
+}
+    ar_err(a, "syntax error in arithmetic expression");
+    a->pos++;
+    return 0;
+}
+
+static long long ar_parse_power(CbArith *a);
+
+static long long ar_parse_unary(CbArith *a) {
+    ar_ws(a);
+    if (ar_take(a, "++") || ar_take(a, "--")) {
+        int inc = a->s[a->pos - 1u] == '+';
+        ar_ws(a);
+        CbBuf nm = {0};
+        CbBuf rawk = {0};
+        int has_index = 0;
+        if (!ar_is_ident_start(a->s[a->pos])) {
+            ar_err(a, "operand expected");
+            { __typeof__(0) __cplus_ret = (0); CbBuf_drop(&rawk); CbBuf_drop(&nm);  return __cplus_ret;; }
+        }
+        ar_parse_ident(a, &nm, &has_index);
+        long long cur;
+        long long idx = 0;
+        CbVar *v = ar_find(a->sh, CbBuf_cstr(&nm));
+        if (has_index) {
+            idx = ar_parse_subscript(a, &rawk);
+            if (v != (CbVar *)0 && v->kind == CB_VAR_ASSOC)
+                cur = ar_read_elem(a->sh, CbBuf_cstr(&nm), 0, CbBuf_cstr(&rawk));
+            else
+                cur = ar_read_elem(a->sh, CbBuf_cstr(&nm), idx, (const char *)0);
+        } else {
+            cur = ar_read_var(a->sh, CbBuf_cstr(&nm));
+        }
+        long long nv = inc ? cur + 1 : cur - 1;
+        if (has_index) {
+            if (v != (CbVar *)0 && v->kind == CB_VAR_ASSOC)
+                ar_store_elem(a->sh, CbBuf_cstr(&nm), 0, CbBuf_cstr(&rawk), nv);
+            else
+                ar_store_elem(a->sh, CbBuf_cstr(&nm), idx, (const char *)0, nv);
+        } else {
+            ar_store_var(a->sh, CbBuf_cstr(&nm), nv);
+        }
+        { __typeof__(nv) __cplus_ret = (nv); CbBuf_drop(&rawk); CbBuf_drop(&nm);  return __cplus_ret;; }
+    CbBuf_drop(&rawk); CbBuf_drop(&nm); 
+}
+    if (ar_take(a, "!")) {
+        return !ar_parse_unary(a);
+    }
+    if (a->s[a->pos] == '~') {
+        a->pos++;
+        return ~ar_parse_unary(a);
+    }
+    if (a->s[a->pos] == '-' && !(a->s[a->pos + 1u] >= '0' && a->s[a->pos + 1u] <= '9')) {
+        a->pos++;
+        return -ar_parse_unary(a);
+    }
+    if (a->s[a->pos] == '-' && a->s[a->pos + 1u] != 0 &&
+        (a->s[a->pos + 1u] >= '0' && a->s[a->pos + 1u] <= '9')) {
+        a->pos++;
+        return -ar_parse_power(a);
+    }
+    if (a->s[a->pos] == '+') {
+        a->pos++;
+        return ar_parse_unary(a);
+    }
+    return ar_parse_power(a);
+}
+
+static long long ar_parse_power(CbArith *a) {
+    long long base = ar_parse_primary(a);
+    size_t save = a->pos;
+    ar_ws(a);
+    if (ar_take(a, "**")) {
+        long long exp = ar_parse_unary(a);
+        long long r = 1;
+        if (exp < 0) {
+            ar_err(a, "exponent less than 0");
+            return 0;
+        }
+        for (long long i = 0; i < exp; i++)
+            r *= base;
+        return r;
+    }
+    a->pos = save;
+    return base;
+}
+
+static long long ar_parse_mul(CbArith *a) {
+    long long v = ar_parse_unary(a);
+    for (;;) {
+        ar_ws(a);
+        /* avoid treating ** as multiplication */
+        if (ar_peek2(a, "**"))
+            break;
+        if (a->s[a->pos] == '*') {
+            a->pos++;
+            long long r = ar_parse_unary(a);
+            v *= r;
+        } else if (a->s[a->pos] == '/' && a->s[a->pos + 1u] != '=') {
+            a->pos++;
+            long long r = ar_parse_unary(a);
+            if (r == 0) {
+                ar_err(a, "division by 0");
+                return 0;
+            }
+            v /= r;
+        } else if (a->s[a->pos] == '%' && a->s[a->pos + 1u] != '=') {
+            a->pos++;
+            long long r = ar_parse_unary(a);
+            if (r == 0) {
+                ar_err(a, "division by 0");
+                return 0;
+            }
+            v %= r;
+        } else {
+            break;
+        }
+    }
+    return v;
+}
+
+static long long ar_parse_add(CbArith *a) {
+    long long v = ar_parse_mul(a);
+    for (;;) {
+        ar_ws(a);
+        if (ar_peek2(a, "++") || ar_peek2(a, "--"))
+            break;
+        if (a->s[a->pos] == '+') {
+            a->pos++;
+            v += ar_parse_mul(a);
+        } else if (a->s[a->pos] == '-') {
+            a->pos++;
+            v -= ar_parse_mul(a);
+        } else {
+            break;
+        }
+    }
+    return v;
+}
+
+static long long ar_parse_shift(CbArith *a) {
+    long long v = ar_parse_add(a);
+    for (;;) {
+        ar_ws(a);
+        if (ar_peek2(a, "<<=") || ar_peek2(a, ">>="))
+            break;
+        if (ar_peek2(a, "<<")) {
+            a->pos += 2u;
+            v = v << ar_parse_add(a);
+        } else if (ar_peek2(a, ">>")) {
+            a->pos += 2u;
+            v = v >> ar_parse_add(a);
+        } else if (ar_peek2(a, "<=") || ar_peek2(a, ">=")) {
+            break;
+        } else {
+            break;
+        }
+    }
+    return v;
+}
+
+static long long ar_parse_rel(CbArith *a) {
+    long long v = ar_parse_shift(a);
+    for (;;) {
+        ar_ws(a);
+        if (ar_take(a, "<="))
+            v = v <= ar_parse_shift(a);
+        else if (ar_take(a, ">="))
+            v = v >= ar_parse_shift(a);
+        else if (ar_peek2(a, "<<"))
+            break;
+        else if (ar_peek2(a, ">>"))
+            break;
+        else if (a->s[a->pos] == '<') {
+            a->pos++;
+            v = v < ar_parse_shift(a);
+        } else if (a->s[a->pos] == '>') {
+            a->pos++;
+            v = v > ar_parse_shift(a);
+        } else {
+            break;
+        }
+    }
+    return v;
+}
+
+static long long ar_parse_eq(CbArith *a) {
+    long long v = ar_parse_rel(a);
+    for (;;) {
+        ar_ws(a);
+        if (ar_take(a, "=="))
+            v = v == ar_parse_rel(a);
+        else if (ar_take(a, "!="))
+            v = v != ar_parse_rel(a);
+        else
+            break;
+    }
+    return v;
+}
+
+static long long ar_parse_bitand(CbArith *a) {
+    long long v = ar_parse_eq(a);
+    for (;;) {
+        ar_ws(a);
+        if (a->s[a->pos] == '&' && a->s[a->pos + 1u] != '&' &&
+            a->s[a->pos + 1u] != '=') {
+            a->pos++;
+            v = v & ar_parse_eq(a);
+        } else {
+            break;
+        }
+    }
+    return v;
+}
+
+static long long ar_parse_bitxor(CbArith *a) {
+    long long v = ar_parse_bitand(a);
+    for (;;) {
+        ar_ws(a);
+        if (a->s[a->pos] == '^' && a->s[a->pos + 1u] != '=') {
+            a->pos++;
+            v = v ^ ar_parse_bitand(a);
+        } else {
+            break;
+        }
+    }
+    return v;
+}
+
+static long long ar_parse_bitor(CbArith *a) {
+    long long v = ar_parse_bitxor(a);
+    for (;;) {
+        ar_ws(a);
+        if (a->s[a->pos] == '|' && a->s[a->pos + 1u] != '|' &&
+            a->s[a->pos + 1u] != '=') {
+            a->pos++;
+            v = v | ar_parse_bitxor(a);
+        } else {
+            break;
+        }
+    }
+    return v;
+}
+
+static long long ar_parse_land(CbArith *a) {
+    long long v = ar_parse_bitor(a);
+    for (;;) {
+        ar_ws(a);
+        if (ar_peek2(a, "&&")) {
+            a->pos += 2u;
+            long long r = ar_parse_bitor(a);
+            v = (v != 0) && (r != 0);
+        } else {
+            break;
+        }
+    }
+    return v;
+}
+
+static long long ar_parse_lor(CbArith *a) {
+    long long v = ar_parse_land(a);
+    for (;;) {
+        ar_ws(a);
+        if (ar_peek2(a, "||")) {
+            a->pos += 2u;
+            long long r = ar_parse_land(a);
+            v = (v != 0) || (r != 0);
+        } else {
+            break;
+        }
+    }
+    return v;
+}
+
+static long long ar_parse_ternary(CbArith *a) {
+    long long c = ar_parse_lor(a);
+    ar_ws(a);
+    if (a->s[a->pos] == '?') {
+        a->pos++;
+        long long t = cb_arith_expr(a);
+        ar_ws(a);
+        if (a->s[a->pos] != ':') {
+            ar_err(a, "expected `:' in conditional expression");
+            return 0;
+        }
+        a->pos++;
+        long long f = ar_parse_ternary(a);
+        return c ? t : f;
+    }
+    return c;
+}
+
+static long long ar_parse_assign(CbArith *a) {
+    ar_ws(a);
+    /* Look ahead for an lvalue followed by an assignment operator. */
+    size_t save = a->pos;
+    if (ar_is_ident_start(a->s[a->pos])) {
+        CbBuf nm = {0};
+        CbBuf rawk = {0};
+        int has_index = 0;
+        ar_parse_ident(a, &nm, &has_index);
+        long long idx = 0;
+        if (has_index)
+            idx = ar_parse_subscript(a, &rawk);
+        ar_ws(a);
+        const char *ops[12] = {"=", "+=", "-=", "*=", "/=", "%=", "<<=",
+                               ">>=", "&=", "^=", "|=", (const char *)0};
+        int which = -1;
+        for (int k = 0; ops[k] != (const char *)0; k++) {
+            size_t l = strlen(ops[k]);
+            if (strncmp(a->s + a->pos, ops[k], l) == 0) {
+                which = k;
+                break;
+            }
+        }
+        if (which >= 0) {
+            if (which == 0 && (a->s[a->pos + 1u] == '=')) {
+                /* "==" comparison: not assignment */
+                which = -1;
+            }
+        }
+        if (which >= 0) {
+            size_t l = strlen(ops[which]);
+            a->pos += l;
+            long long rhs = ar_parse_assign(a);
+            CbVar *v = ar_find(a->sh, CbBuf_cstr(&nm));
+            long long cur = 0;
+            if (which != 0) {
+                if (has_index) {
+                    if (v != (CbVar *)0 && v->kind == CB_VAR_ASSOC)
+                        cur = ar_read_elem(a->sh, CbBuf_cstr(&nm), 0, CbBuf_cstr(&rawk));
+                    else
+                        cur = ar_read_elem(a->sh, CbBuf_cstr(&nm), idx, (const char *)0);
+                } else {
+                    cur = ar_read_var(a->sh, CbBuf_cstr(&nm));
+                }
+            }
+            long long nv = rhs;
+            switch (which) {
+                case 0: nv = rhs; break;
+                case 1: nv = cur + rhs; break;
+                case 2: nv = cur - rhs; break;
+                case 3: nv = cur * rhs; break;
+                case 4:
+                    if (rhs == 0) {
+                        ar_err(a, "division by 0");
+                        { __typeof__(0) __cplus_ret = (0); CbBuf_drop(&rawk); CbBuf_drop(&nm);  return __cplus_ret;; }
+                    }
+                    nv = cur / rhs;
+                    break;
+                case 5:
+                    if (rhs == 0) {
+                        ar_err(a, "division by 0");
+                        { __typeof__(0) __cplus_ret = (0); CbBuf_drop(&rawk); CbBuf_drop(&nm);  return __cplus_ret;; }
+                    }
+                    nv = cur % rhs;
+                    break;
+                case 6: nv = cur << rhs; break;
+                case 7: nv = cur >> rhs; break;
+                case 8: nv = cur & rhs; break;
+                case 9: nv = cur ^ rhs; break;
+                case 10: nv = cur | rhs; break;
+                default: break;
+            }
+            if (has_index) {
+                if (v != (CbVar *)0 && v->kind == CB_VAR_ASSOC)
+                    ar_store_elem(a->sh, CbBuf_cstr(&nm), 0, CbBuf_cstr(&rawk), nv);
+                else
+                    ar_store_elem(a->sh, CbBuf_cstr(&nm), idx, (const char *)0, nv);
+            } else {
+                ar_store_var(a->sh, CbBuf_cstr(&nm), nv);
+            }
+            { __typeof__(nv) __cplus_ret = (nv); CbBuf_drop(&rawk); CbBuf_drop(&nm);  return __cplus_ret;; }
+        }
+    CbBuf_drop(&rawk); CbBuf_drop(&nm); 
+}
+    a->pos = save;
+    return ar_parse_ternary(a);
+}
+
+static long long cb_arith_expr(CbArith *a) {
+    long long v = ar_parse_assign(a);
+    for (;;) {
+        ar_ws(a);
+        if (a->s[a->pos] == ',') {
+            a->pos++;
+            v = ar_parse_assign(a);
+        } else {
+            break;
+        }
+    }
+    return v;
+}
+
+/* Evaluates an arithmetic expression. Returns 0 on success. */
+static int cb_arith_eval(CbShell *sh, const char *expr, long long *out,
+                         char *err, size_t errcap) {
+    CbArith a;
+    memset(&a, 0, sizeof(a));
+    a.sh = sh;
+    a.s = expr;
+    a.pos = 0;
+    a.depth = 0;
+    long long v = cb_arith_expr(&a);
+    ar_ws(&a);
+    if (!a.err && a.s[a.pos] != 0)
+        ar_err(&a, "syntax error in arithmetic expression");
+    if (a.err) {
+        if (err != (char *)0)
+            snprintf(err, errcap, "%s", a.errmsg);
+        *out = 0;
+        return -1;
+    }
+    *out = v;
+    return 0;
+}
+
+#endif

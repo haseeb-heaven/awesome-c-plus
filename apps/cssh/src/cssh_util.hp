@@ -1,0 +1,472 @@
+/* cssh - shared helpers: growable byte buffer, wire reader, base64/hex, glob,
+ * path helpers. Included by every cssh module. */
+#ifndef CSSH_UTIL_HP
+#define CSSH_UTIL_HP
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+#include <stdarg.h>
+#include <ctype.h>
+#include <errno.h>
+#include <signal.h>
+#include <unistd.h>
+#include <sys/types.h>
+#include <sys/stat.h>
+#include <cplus/cplus.h>
+
+#define CSSH_CLIENT_ID "SSH-2.0-cssh_0.1.0"
+
+static void *cssh_xmalloc(size_t n) {
+    void *p = malloc(n == 0 ? 1 : n);
+    if (p == NULL) {
+        fprintf(stderr, "cssh: out of memory\n");
+        abort();
+    }
+    return p;
+}
+
+static void *cssh_xrealloc(void *p, size_t n) {
+    void *q = realloc(p, n == 0 ? 1 : n);
+    if (q == NULL) {
+        fprintf(stderr, "cssh: out of memory\n");
+        abort();
+    }
+    return q;
+}
+
+static char *cssh_strdup(const char *s) {
+    size_t n = strlen(s);
+    char *p = (char *)cssh_xmalloc(n + 1);
+    memcpy(p, s, n);
+    p[n] = 0;
+    return p;
+}
+
+static char *cssh_strndup(const char *s, size_t n) {
+    char *p = (char *)cssh_xmalloc(n + 1);
+    memcpy(p, s, n);
+    p[n] = 0;
+    return p;
+}
+
+/* ---------------- growable byte buffer ---------------- */
+
+struct Buf {
+    unsigned char *data;
+    size_t len;
+    size_t cap;
+};
+
+static void buf_init(struct Buf *b) {
+    b->data = (unsigned char *)0;
+    b->len = 0;
+    b->cap = 0;
+}
+
+static void buf_free(struct Buf *b) {
+    free(b->data);
+    b->data = (unsigned char *)0;
+    b->len = 0;
+    b->cap = 0;
+}
+
+static void buf_reset(struct Buf *b) {
+    b->len = 0;
+}
+
+static void buf_reserve(struct Buf *b, size_t extra) {
+    if (b->len + extra + 1 <= b->cap)
+        return;
+    size_t ncap = b->cap == 0 ? 256 : b->cap * 2;
+    while (ncap < b->len + extra + 1)
+        ncap *= 2;
+    b->data = (unsigned char *)cssh_xrealloc(b->data, ncap);
+    b->cap = ncap;
+}
+
+static void buf_put(struct Buf *b, const void *p, size_t n) {
+    if (n == 0)
+        return;
+    buf_reserve(b, n);
+    memcpy(b->data + b->len, p, n);
+    b->len += n;
+    b->data[b->len] = 0;
+}
+
+static void buf_put_u8(struct Buf *b, unsigned int v) {
+    unsigned char c = (unsigned char)(v & 0xffu);
+    buf_put(b, &c, 1);
+}
+
+static void buf_put_u32(struct Buf *b, uint32_t v) {
+    unsigned char t[4];
+    t[0] = (unsigned char)((v >> 24) & 0xffu);
+    t[1] = (unsigned char)((v >> 16) & 0xffu);
+    t[2] = (unsigned char)((v >> 8) & 0xffu);
+    t[3] = (unsigned char)(v & 0xffu);
+    buf_put(b, t, 4);
+}
+
+static void buf_put_u64(struct Buf *b, uint64_t v) {
+    unsigned char t[8];
+    t[0] = (unsigned char)((v >> 56) & 0xffu);
+    t[1] = (unsigned char)((v >> 48) & 0xffu);
+    t[2] = (unsigned char)((v >> 40) & 0xffu);
+    t[3] = (unsigned char)((v >> 32) & 0xffu);
+    t[4] = (unsigned char)((v >> 24) & 0xffu);
+    t[5] = (unsigned char)((v >> 16) & 0xffu);
+    t[6] = (unsigned char)((v >> 8) & 0xffu);
+    t[7] = (unsigned char)(v & 0xffu);
+    buf_put(b, t, 8);
+}
+
+/* raw bytes, no length prefix */
+static void buf_put_raw(struct Buf *b, const void *p, size_t n) {
+    buf_put(b, p, n);
+}
+
+static void buf_put_cstr(struct Buf *b, const char *s) {
+    buf_put(b, s, strlen(s));
+}
+
+/* SSH string: uint32 length + bytes */
+static void buf_put_str(struct Buf *b, const void *p, size_t n) {
+    buf_put_u32(b, (uint32_t)n);
+    if (n > 0)
+        buf_put(b, p, n);
+}
+
+static void buf_put_sstr(struct Buf *b, const char *s) {
+    buf_put_str(b, s, strlen(s));
+}
+
+/* SSH mpint from an unsigned big-endian byte string */
+static void buf_put_mpint(struct Buf *b, const unsigned char *v, size_t n) {
+    size_t i = 0;
+    while (i < n && v[i] == 0)
+        i++;
+    if (i == n) {
+        buf_put_u32(b, 0);
+        return;
+    }
+    size_t rem = n - i;
+    size_t need = rem + (v[i] >= 0x80 ? 1u : 0u);
+    buf_put_u32(b, (uint32_t)need);
+    if (v[i] >= 0x80)
+        buf_put_u8(b, 0);
+    buf_put(b, v + i, rem);
+}
+
+static void buf_putf(struct Buf *b, const char *fmt, ...) {
+    char tmp[2048];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
+    va_end(ap);
+    if (n < 0)
+        return;
+    if ((size_t)n < sizeof(tmp)) {
+        buf_put(b, tmp, (size_t)n);
+        return;
+    }
+    char *big = (char *)cssh_xmalloc((size_t)n + 1);
+    va_start(ap, fmt);
+    vsnprintf(big, (size_t)n + 1, fmt, ap);
+    va_end(ap);
+    buf_put(b, big, (size_t)n);
+    free(big);
+}
+
+/* ---------------- wire reader ---------------- */
+
+struct Rd {
+    const unsigned char *p;
+    size_t len;
+    size_t off;
+    int err;
+};
+
+static void rd_init(struct Rd *r, const void *p, size_t len) {
+    r->p = (const unsigned char *)p;
+    r->len = len;
+    r->off = 0;
+    r->err = 0;
+}
+
+static size_t rd_remain(struct Rd *r) {
+    return r->off <= r->len ? r->len - r->off : 0;
+}
+
+static int rd_bytes(struct Rd *r, void *out, size_t n) {
+    if (r->err || n > rd_remain(r)) {
+        r->err = 1;
+        return -1;
+    }
+    if (out != NULL && n > 0)
+        memcpy(out, r->p + r->off, n);
+    r->off += n;
+    return 0;
+}
+
+static int rd_u8(struct Rd *r) {
+    if (r->err || rd_remain(r) < 1) {
+        r->err = 1;
+        return -1;
+    }
+    int v = r->p[r->off];
+    r->off++;
+    return v;
+}
+
+static uint32_t rd_u32(struct Rd *r) {
+    if (r->err || rd_remain(r) < 4) {
+        r->err = 1;
+        return 0;
+    }
+    const unsigned char *q = r->p + r->off;
+    r->off += 4;
+    return ((uint32_t)q[0] << 24) | ((uint32_t)q[1] << 16) | ((uint32_t)q[2] << 8) | (uint32_t)q[3];
+}
+
+static uint64_t rd_u64(struct Rd *r) {
+    if (r->err || rd_remain(r) < 8) {
+        r->err = 1;
+        return 0;
+    }
+    const unsigned char *q = r->p + r->off;
+    r->off += 8;
+    uint64_t hi = ((uint64_t)q[0] << 24) | ((uint64_t)q[1] << 16) | ((uint64_t)q[2] << 8) | (uint64_t)q[3];
+    uint64_t lo = ((uint64_t)q[4] << 24) | ((uint64_t)q[5] << 16) | ((uint64_t)q[6] << 8) | (uint64_t)q[7];
+    return (hi << 32) | lo;
+}
+
+/* returns 1 on success and points *out into the reader's buffer */
+static int rd_str(struct Rd *r, const unsigned char **out, size_t *outlen) {
+    uint32_t n = rd_u32(r);
+    if (r->err || (size_t)n > rd_remain(r)) {
+        r->err = 1;
+        *out = (const unsigned char *)0;
+        *outlen = 0;
+        return 0;
+    }
+    *out = r->p + r->off;
+    *outlen = n;
+    r->off += n;
+    return 1;
+}
+
+static int rd_cstr(struct Rd *r, char *out, size_t cap) {
+    CPLUS_NULLABLE const unsigned char *s = NULL;
+    size_t n = 0;
+    if (!rd_str(r, &s, &n))
+        return 0;
+    if (cap > 0) {
+        size_t c = n < cap - 1 ? n : cap - 1;
+        if (c > 0)
+            memcpy(out, s, c);
+        out[c] = 0;
+    }
+    return 1;
+}
+
+/* ---------------- hex / base64 ---------------- */
+
+static void cssh_hex(const unsigned char *in, size_t n, char *out) {
+    static const char HEX[] = "0123456789abcdef";
+    for (size_t i = 0; i < n; i++) {
+        out[i * 2] = HEX[(in[i] >> 4) & 0x0f];
+        out[i * 2 + 1] = HEX[in[i] & 0x0f];
+    }
+    out[n * 2] = 0;
+}
+
+static int cssh_hexval(int c) {
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if (c >= 'a' && c <= 'f')
+        return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F')
+        return c - 'A' + 10;
+    return -1;
+}
+
+static int cssh_unhex(const char *in, struct Buf *out) {
+    size_t n = strlen(in);
+    if ((n & 1u) != 0)
+        return -1;
+    for (size_t i = 0; i < n; i += 2) {
+        int a = cssh_hexval((unsigned char)in[i]);
+        int b = cssh_hexval((unsigned char)in[i + 1]);
+        if (a < 0 || b < 0)
+            return -1;
+        buf_put_u8(out, (unsigned int)((a << 4) | b));
+    }
+    return 0;
+}
+
+static const char CSSH_B64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+static char *cssh_b64_encode(const unsigned char *in, size_t n) {
+    size_t outn = ((n + 2) / 3) * 4;
+    char *out = (char *)cssh_xmalloc(outn + 1);
+    size_t o = 0;
+    size_t i = 0;
+    while (i + 3 <= n) {
+        uint32_t v = ((uint32_t)in[i] << 16) | ((uint32_t)in[i + 1] << 8) | (uint32_t)in[i + 2];
+        out[o++] = CSSH_B64[(v >> 18) & 63];
+        out[o++] = CSSH_B64[(v >> 12) & 63];
+        out[o++] = CSSH_B64[(v >> 6) & 63];
+        out[o++] = CSSH_B64[v & 63];
+        i += 3;
+    }
+    if (n - i == 1) {
+        uint32_t v = (uint32_t)in[i] << 16;
+        out[o++] = CSSH_B64[(v >> 18) & 63];
+        out[o++] = CSSH_B64[(v >> 12) & 63];
+        out[o++] = '=';
+        out[o++] = '=';
+    } else if (n - i == 2) {
+        uint32_t v = ((uint32_t)in[i] << 16) | ((uint32_t)in[i + 1] << 8);
+        out[o++] = CSSH_B64[(v >> 18) & 63];
+        out[o++] = CSSH_B64[(v >> 12) & 63];
+        out[o++] = CSSH_B64[(v >> 6) & 63];
+        out[o++] = '=';
+    }
+    out[o] = 0;
+    return out;
+}
+
+static int cssh_b64_value(int c) {
+    if (c >= 'A' && c <= 'Z')
+        return c - 'A';
+    if (c >= 'a' && c <= 'z')
+        return c - 'a' + 26;
+    if (c >= '0' && c <= '9')
+        return c - '0' + 52;
+    if (c == '+')
+        return 62;
+    if (c == '/')
+        return 63;
+    return -1;
+}
+
+/* returns 0 on success, -1 on malformed input */
+static int cssh_b64_decode(const char *in, size_t n, struct Buf *out) {
+    uint32_t acc = 0;
+    int bits = 0;
+    size_t pad = 0;
+    int real = 0;
+    for (size_t i = 0; i < n; i++) {
+        int c = (unsigned char)in[i];
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n')
+            continue;
+        if (c == '=') {
+            pad++;
+            real++;
+            continue;
+        }
+        if (pad > 0)
+            return -1;
+        int v = cssh_b64_value(c);
+        if (v < 0)
+            return -1;
+        acc = (acc << 6) | (uint32_t)v;
+        bits += 6;
+        real++;
+        if (bits >= 8) {
+            bits -= 8;
+            buf_put_u8(out, (unsigned int)((acc >> bits) & 0xffu));
+        }
+    }
+    if (real % 4 != 0)
+        return -1;
+    return 0;
+}
+
+/* ---------------- string / path helpers ---------------- */
+
+static int cssh_streq(const char *a, const char *b) {
+    return strcmp(a, b) == 0;
+}
+
+static int cssh_streq_ci(const char *a, const char *b) {
+    while (*a && *b) {
+        if (tolower((unsigned char)*a) != tolower((unsigned char)*b))
+            return 0;
+        a++;
+        b++;
+    }
+    return *a == 0 && *b == 0;
+}
+
+static int cssh_starts_with(const char *s, const char *prefix) {
+    size_t n = strlen(prefix);
+    return strncmp(s, prefix, n) == 0;
+}
+
+static void cssh_strlcpy(char *dst, const char *src, size_t cap) {
+    if (cap == 0)
+        return;
+    size_t n = strlen(src);
+    if (n >= cap)
+        n = cap - 1;
+    memcpy(dst, src, n);
+    dst[n] = 0;
+}
+
+/* trim whitespace in place, returns pointer into s */
+static char *cssh_trim(char *s) {
+    while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n')
+        s++;
+    size_t n = strlen(s);
+    while (n > 0 && (s[n - 1] == ' ' || s[n - 1] == '\t' || s[n - 1] == '\r' || s[n - 1] == '\n'))
+        s[--n] = 0;
+    return s;
+}
+
+static int cssh_glob_match(const char *pat, const char *s) {
+    CPLUS_NULLABLE const char *star_p = NULL;
+    CPLUS_NULLABLE const char *star_s = NULL;
+    while (*s) {
+        if (*pat == '*' && pat[1] == '*') {
+            pat++;
+        } else if (*pat == '?' || *pat == *s) {
+            pat++;
+            s++;
+        } else if (*pat == '*') {
+            star_p = pat;
+            star_s = s;
+            pat++;
+        } else if (star_p != NULL) {
+            pat = star_p + 1;
+            star_s++;
+            s = star_s;
+            continue;
+        } else {
+            return 0;
+        }
+    }
+    while (*pat == '*')
+        pat++;
+    return *pat == 0;
+}
+
+static const char *cssh_home(void) {
+    const char *h = getenv("HOME");
+    if (h != NULL && h[0] != 0)
+        return h;
+    return ".";
+}
+
+/* expands a leading ~ or ~/ ; writes into out */
+static void cssh_expand_tilde(const char *in, char *out, size_t cap) {
+    if (in[0] == '~' && (in[1] == '/' || in[1] == 0)) {
+        snprintf(out, cap, "%s%s", cssh_home(), in + 1);
+        return;
+    }
+    cssh_strlcpy(out, in, cap);
+}
+
+#endif
