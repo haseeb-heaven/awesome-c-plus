@@ -85,6 +85,18 @@ window.CPLUS_DEMOS = [
     "wasm": "cplusdb"
   },
   {
+    "id": "cprometheus",
+    "name": "cprometheus",
+    "category": "Compilers & infra",
+    "summary": "Prometheus-compatible collector: scrapes endpoints, in-memory TSDB, PromQL subset, HTTP API and web UI.",
+    "source": "apps/cprometheus",
+    "sourceUrl": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/apps/cprometheus/README.md",
+    "run": "cd apps/cprometheus && ./build.sh",
+    "mode": "local",
+    "screenshot": "shots/webui.png",
+    "reason": "Runs a local scrape server and query engine; the browser sandbox has no network server."
+  },
+  {
     "id": "python-parser",
     "name": "python-parser",
     "category": "Compilers & infra",
