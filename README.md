@@ -2,7 +2,7 @@
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 ![C+](https://img.shields.io/badge/C%2B-v0.3.3--alpha-6e40c9.svg)
-![Projects: 71](https://img.shields.io/badge/projects-71-brightgreen.svg)
+![Projects: 72](https://img.shields.io/badge/projects-72-brightgreen.svg)
 
 ![Release: v1.0.0](https://img.shields.io/badge/release-v1.0.0-blue.svg)
 ![Platform: macOS | Linux | Windows](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey.svg)
@@ -97,7 +97,7 @@ accept `--selftest` to run headless.
 - **Memory safety without a rewrite.** C+ adds deterministic RAII/`drop()`
   cleanup, nullability annotations and a static safety analyser on top of C, and
   still compiles through the host Clang/LLVM backend to native binaries.
-- **Built for real apps, not just demos.** These 71 projects exercise the
+- **Built for real apps, not just demos.** These 72 projects exercise the
   language across parsers, databases, servers, TUIs, native macOS apps, games
   and WebAssembly — with numbers to prove they hold up.
 - **Optional zero-heap stdlib.** When you want C++-style containers
@@ -106,7 +106,7 @@ accept `--selftest` to run headless.
 
 ## Projects
 
-71 projects — 64 under `apps/` and 7 under `games/` — all ✅ shipped, each with a
+72 projects — 65 under `apps/` and 7 under `games/` — all ✅ shipped, each with a
 release build, tests and screenshots (the four newest games ship tests through the
 WASM smoke suite in `tests/wasm/`).
 
@@ -135,7 +135,8 @@ WASM smoke suite in `tests/wasm/`).
 | apps | **[cvi](apps/cvi/README.md)** | Vim-inspired modal terminal editor (modes, motions, operators, text objects, registers, marks, undo, search/substitute, ex commands, buffers, splits, syntax highlighting) | Frame render rate and open/edit latency vs Vim | ✅ shipped |
 | apps | **[ctmux](apps/ctmux/README.md)** | Terminal multiplexer in Modern C+: sessions, windows, split panes, PTY per pane, scrollback + copy mode, detach/attach | VT emulator throughput, frame render rate, CLI round trip vs tmux | ✅ shipped |
 | apps | **[chtop](apps/chtop/README.md)** | Interactive process monitor in Modern C+: live table, sort, tree, filter, threads, signal menu; libproc + /proc backends | Process scan latency and snapshot latency vs `ps`/`top` | ✅ shipped |
-| apps | **[catatui](apps/catatui/README.md)** | Ratatui-equivalent terminal UI toolkit: full widget set, braille Chart/Canvas, 256/RGB colours, rich text, layout solver, 14 demos | Full-screen frame render rate + diff vs full redraw (200×60 cell grid) | ✅ shipped |
+| apps | **[cnginx](apps/cnginx/README.md)** | HTTP/1.1 server and reverse proxy (static, gzip, ranges, TLS, upstream pools) | Requests/sec vs Python `http.server` (nginx not installed on the bench host) | ✅ shipped |
+| apps | **[catatui](apps/catatui/README.md)** | Terminal UI toolkit with a double-buffered cell grid | Full-screen frame render rate (200×60 cell grid) | ✅ shipped |
 | apps | **[cpip](apps/cpip/README.md)** | Fast pip-like installer using a local wheel cache | Cached-package install time vs `pip` | ✅ shipped |
 | apps | **[uq](apps/uq/README.md)** | Zero-dependency YAML / JSON / XML / TOML converter | Conversion throughput and startup time | ✅ shipped |
 | apps | **[cgrep](apps/cgrep/README.md)** | rg-compatible recursive search in Modern C+ (port of Blood bgrep) | Digest-checked throughput vs Blood bgrep 0.1.9 | ✅ shipped |
@@ -252,6 +253,8 @@ One horizontal reel per group — each cell links to the project README. The row
 <td align="center" valign="top"><a href="apps/cformat/README.md"><img src="docs/screenshots/cformat/session.png" width="420" alt="cformat terminal session: version, unified diff, in-place format, --check, selftest and benchmark"></a><br><b>cformat</b><br><sub>token-based C+ source formatter</sub></td>
 <td align="center" valign="top"><a href="apps/cmemcached/README.md"><img src="docs/screenshots/cmemcached/cmemcached-session.png" width="420" alt="cmemcached answering a memcached text protocol session: set, add, append, incr, gets cas, TTL expiry and stats"></a><br><b>cmemcached</b><br><sub>memcached text protocol session</sub></td>
 <td align="center" valign="top"><a href="apps/cmemcached/README.md"><img src="docs/screenshots/cmemcached/cmemcached-benchmark.png" width="420" alt="cmemcached pipelined throughput, latency and memory vs a Python socket baseline"></a><br><b>cmemcached</b><br><sub>throughput, latency and memory vs a Python baseline</sub></td>
+<td align="center" valign="top"><a href="apps/cnginx/README.md"><img src="docs/screenshots/cnginx/terminal.png" width="420" alt="cnginx terminal session: static file, gzip, range, stub status and access log"></a><br><b>cnginx</b><br><sub>HTTP/1.1 server: static, gzip, ranges, status, logs</sub></td>
+<td align="center" valign="top"><a href="apps/cnginx/README.md"><img src="docs/screenshots/cnginx/proxy-tls.png" width="420" alt="cnginx reverse proxy, autoindex and TLS 1.3 handshake"></a><br><b>cnginx</b><br><sub>reverse proxy, autoindex, TLS 1.3</sub></td>
 </tr>
 <td align="center" valign="top"><a href="apps/cflex/README.md"><img src="docs/screenshots/cflex/session.png" width="420" alt="cflex selftest, stats and the minimized DFA for the tokens.l example"></a><br><b>cflex</b><br><sub>lex/flex-style lexer generator</sub></td>
 <td align="center" valign="top"><a href="apps/cflex/README.md"><img src="docs/screenshots/cflex/generated-lexer.png" width="420" alt="a generated C+ lexer tokenizing input, plus the 160-rule benchmark spec stats"></a><br><b>cflex</b><br><sub>generated lexer and benchmark spec stats</sub></td>
@@ -455,7 +458,8 @@ baseline details.
 | **cvi** | Full 120×40 frame render **58.84 µs** (**16,995 fps**); load 10k lines **1.418 ms**; spawn → open 10k lines → quit **6.05 ms** median; insert 40 chars **17.45 µs**; `:%s/` on 2,000 lines **2.03 ms** | Vim 9.2 `-u NONE -es` open+quit 22.75 ms (cvi **0.27×**, faster); edit+save 9.87 ms vs Vim 32.44 ms (**0.30×**) | [results](benchmarks/cvi/results.md) |
 | **ctmux** | VT emulator **3.3 MB/s** plain / **3.1 MB/s** ANSI; frame render **1,351 fps** at 80×24, **244 fps** at 160×48; `capture-screen` CLI **6.52 ms**; `new-session -d` **7.53 ms** | tmux `capture-pane` 9.85 ms and `new-session` 11.65 ms (ctmux faster on both); scrollback search 42 µs/query | [results](benchmarks/ctmux/results.md) |
 | **chtop** | Full scan of 97 processes/190 threads **0.79 ms**; frame render **1,178 fps** at 120×40; `--snapshot` **11.96 ms** end to end | `ps -axo` 60.14 ms and `top -l 1` 568.49 ms (full CLI invocations, slower than chtop's snapshot) | [results](benchmarks/chtop/results.md) |
-| **catatui** | **227.1 fps** diff writer at 200×60 (748 B/frame); **1,366.4 fps** at 80×24 | Naive full redraw 141.0 fps at 200×60 (1.61x slower, 28x more bytes/frame) | [results](benchmarks/catatui/results.md) |
+| **cnginx** | **2,293 req/s** on 1 keep-alive connection, **4,500** on 8, **7,514** on 64, **343.8 MB/s** streaming 100 KiB files; spawn → first 200 **68 ms**; idle RSS 23.2 MB; 188 KB binary | Python `ThreadingHTTPServer` 489 / 1,970 / 4,244 req/s, 257.5 MB/s (1.3x–4.7x); nginx was not installed on the bench host | [results](benchmarks/cnginx/results.md) |
+| **catatui** | **1,263.8 fps** diff writer at 200×60 (621 B/frame); **6,137.2 fps** at 80×24 | Naive full redraw 982.2 fps at 200×60 (1.29x slower, 34x more bytes/frame) | [results](benchmarks/catatui/results.md) |
 | **cpip** | 2,000 tiny files: **322.5 ms** fresh (**1.18x**) / 260.9 ms cached (1.05x) vs Python | 3.74 MB wheel: 171.0 ms vs 92.5 ms Python (**0.54x**, slower — own inflater + SHA-256) | [results](benchmarks/cpip/results.md) |
 | **uq** | 13 MB JSON→JSON convert **727.7 ms**; field lookup 368.5 ms | `python3 json` 970.8 ms (**1.33x faster**); lookup 311.5 ms (0.85x) | [results](benchmarks/uq/results.md) |
 | **cgrep** | Literal search of the 10 MiB tree **23.62 ms**, 4,576 KiB peak RSS | Blood bgrep 0.1.9 15.10 ms (**1.56x slower**); same SHA-256 digest; 137,960 B vs 4,004,480 B | [results](benchmarks/cgrep/results.md) · [combined](benchmarks/cli-ports/results.md) |
