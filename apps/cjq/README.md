@@ -40,20 +40,21 @@ benchmarks/cli-ports/bench.py: both binaries produce the same SHA-256 output bef
 | Binary | Bytes |
 | --- | ---: |
 | Blood bjq 0.1.2 (bjq) | 3,020,928 |
-| C+ cjq | 299,536 (0.10x) |
+| C+ cjq | 317,776 (0.11x) |
 
 Workload: bjq -c '.[] | select(.score >= 90) | {id, name}' data.json — output SHA-256
 a4ee6a1fdddf3593e326e88f1e38d55f3c869d5bd513b682b25e2b57c2f1a7b6 (identical for Blood and C+).
 
 | Metric | Blood | C+ | C+ / Blood |
 | --- | ---: | ---: | ---: |
-| Median wall time | 31.30 ms | 50.41 ms | 1.61x slower |
-| Peak RSS | 9,216 KiB | 87,792 KiB | 9.53x |
-| Binary size | 3,020,928 bytes | 299,536 bytes | 0.10x |
+| Median wall time | 43.56 ms | 22.27 ms | 0.51x faster |
+| Peak RSS | 9,216 KiB | 6,976 KiB | 0.76x |
+| Binary size | 3,020,928 bytes | 317,776 bytes | 0.11x |
 
-Measured on this Apple Silicon MacBook Pro (macOS arm64), median of 11 end-to-end process runs.
-The C+ DOM keeps the whole 5 MB input in memory (87 MB peak vs 9 MB for Blood's streaming
-reader); wall time is 1.61x slower on this query workload.
+Measured on this Apple Silicon MacBook Pro (macOS arm64), median of 25 end-to-end process runs.
+Top-level `.[] | ...` filters stream array elements one at a time with a reusable arena, and the
+common `select(.field OP literal) | {fields}` shape is fused into a single scan that keeps only
+the referenced fields (peak RSS is now below Blood's reader).
 
 ## Supported options
 

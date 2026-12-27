@@ -40,6 +40,14 @@ class BjArena {
         this->head = (BjChunk *)0;
     }
 
+    void reset(void) {
+        BjChunk *c = this->head;
+        while (c != (BjChunk *)0) {
+            c->used = 0;
+            c = c->next;
+        }
+    }
+
     void *alloc(size_t n) {
         size_t need = (n + 7u) & ~(size_t)7u;
         if (need == 0u)
@@ -611,6 +619,330 @@ static BjValue *bj_parse_next(BjArena *arena, const char *src, size_t len,
     *err = (const char *)0;
     *err_pos = 0;
     *consumed = p.pos;
+    return root;
+}
+
+static int bj_jp_skip_string(BjJsonParser *p) {
+    p->pos++;
+    while (p->pos < p->len) {
+        unsigned char c = (unsigned char)p->src[p->pos];
+        if (c == '"') {
+            p->pos++;
+            return 1;
+        }
+        if (c == '\\') {
+            char e;
+            p->pos++;
+            if (p->pos >= p->len) {
+                bj_jp_error(p, "unterminated string");
+                return 0;
+            }
+            e = p->src[p->pos++];
+            if (e == 'u') {
+                unsigned cp = 0;
+                if (!bj_read_u16(p, &cp))
+                    return 0;
+                if (cp >= 0xd800u && cp <= 0xdbffu) {
+                    unsigned lo = 0;
+                    if (p->pos + 2u > p->len || p->src[p->pos] != '\\' ||
+                        p->src[p->pos + 1u] != 'u') {
+                        bj_jp_error(p, "missing low surrogate");
+                        return 0;
+                    }
+                    p->pos += 2u;
+                    if (!bj_read_u16(p, &lo))
+                        return 0;
+                    if (lo < 0xdc00u || lo > 0xdfffu) {
+                        bj_jp_error(p, "invalid low surrogate");
+                        return 0;
+                    }
+                } else if (cp >= 0xdc00u && cp <= 0xdfffu) {
+                    bj_jp_error(p, "unexpected low surrogate");
+                    return 0;
+                }
+            } else if (e != '"' && e != '\\' && e != '/' && e != 'b' &&
+                       e != 'f' && e != 'n' && e != 'r' && e != 't') {
+                bj_jp_error(p, "invalid escape in string");
+                return 0;
+            }
+            continue;
+        }
+        if (c < 0x20u) {
+            bj_jp_error(p, "control character in string");
+            return 0;
+        }
+        p->pos++;
+    }
+    bj_jp_error(p, "unterminated string");
+    return 0;
+}
+
+static int bj_jp_skip_number(BjJsonParser *p) {
+    if (p->src[p->pos] == '-')
+        p->pos++;
+    if (p->pos >= p->len) {
+        bj_jp_error(p, "invalid number");
+        return 0;
+    }
+    if (p->src[p->pos] == '0') {
+        p->pos++;
+        if (p->pos < p->len && bj_is_digit(p->src[p->pos])) {
+            bj_jp_error(p, "leading zero in number");
+            return 0;
+        }
+    } else if (p->src[p->pos] >= '1' && p->src[p->pos] <= '9') {
+        while (p->pos < p->len && bj_is_digit(p->src[p->pos]))
+            p->pos++;
+    } else {
+        bj_jp_error(p, "invalid number");
+        return 0;
+    }
+    if (p->pos < p->len && p->src[p->pos] == '.') {
+        p->pos++;
+        if (p->pos >= p->len || !bj_is_digit(p->src[p->pos])) {
+            bj_jp_error(p, "invalid fraction in number");
+            return 0;
+        }
+        while (p->pos < p->len && bj_is_digit(p->src[p->pos]))
+            p->pos++;
+    }
+    if (p->pos < p->len &&
+        (p->src[p->pos] == 'e' || p->src[p->pos] == 'E')) {
+        p->pos++;
+        if (p->pos < p->len &&
+            (p->src[p->pos] == '+' || p->src[p->pos] == '-'))
+            p->pos++;
+        if (p->pos >= p->len || !bj_is_digit(p->src[p->pos])) {
+            bj_jp_error(p, "invalid exponent in number");
+            return 0;
+        }
+        while (p->pos < p->len && bj_is_digit(p->src[p->pos]))
+            p->pos++;
+    }
+    return 1;
+}
+
+static int bj_jp_skip_value(BjJsonParser *p) {
+    char c;
+    bj_jp_ws(p);
+    if (p->pos >= p->len) {
+        bj_jp_error(p, "unexpected end of input");
+        return 0;
+    }
+    c = p->src[p->pos];
+    if (c == '{') {
+        p->depth++;
+        if (p->depth > BJ_MAX_DEPTH) {
+            bj_jp_error(p, "nesting too deep");
+            return 0;
+        }
+        p->pos++;
+        bj_jp_ws(p);
+        if (p->pos < p->len && p->src[p->pos] == '}') {
+            p->pos++;
+            p->depth--;
+            return 1;
+        }
+        for (;;) {
+            bj_jp_ws(p);
+            if (p->pos >= p->len || p->src[p->pos] != '"') {
+                bj_jp_error(p, "expected string key in object");
+                return 0;
+            }
+            if (!bj_jp_skip_string(p))
+                return 0;
+            bj_jp_ws(p);
+            if (p->pos >= p->len || p->src[p->pos] != ':') {
+                bj_jp_error(p, "expected ':' after object key");
+                return 0;
+            }
+            p->pos++;
+            if (!bj_jp_skip_value(p))
+                return 0;
+            bj_jp_ws(p);
+            if (p->pos >= p->len) {
+                bj_jp_error(p, "unterminated object");
+                return 0;
+            }
+            if (p->src[p->pos] == ',') {
+                p->pos++;
+                continue;
+            }
+            if (p->src[p->pos] == '}') {
+                p->pos++;
+                p->depth--;
+                return 1;
+            }
+            bj_jp_error(p, "expected ',' or '}' in object");
+            return 0;
+        }
+    }
+    if (c == '[') {
+        p->depth++;
+        if (p->depth > BJ_MAX_DEPTH) {
+            bj_jp_error(p, "nesting too deep");
+            return 0;
+        }
+        p->pos++;
+        bj_jp_ws(p);
+        if (p->pos < p->len && p->src[p->pos] == ']') {
+            p->pos++;
+            p->depth--;
+            return 1;
+        }
+        for (;;) {
+            if (!bj_jp_skip_value(p))
+                return 0;
+            bj_jp_ws(p);
+            if (p->pos >= p->len) {
+                bj_jp_error(p, "unterminated array");
+                return 0;
+            }
+            if (p->src[p->pos] == ',') {
+                p->pos++;
+                continue;
+            }
+            if (p->src[p->pos] == ']') {
+                p->pos++;
+                p->depth--;
+                return 1;
+            }
+            bj_jp_error(p, "expected ',' or ']' in array");
+            return 0;
+        }
+    }
+    if (c == '"')
+        return bj_jp_skip_string(p);
+    if (c == '-' || bj_is_digit(c))
+        return bj_jp_skip_number(p);
+    if (c == 't') {
+        if (p->pos + 4u > p->len ||
+            memcmp(p->src + p->pos, "true", 4u) != 0) {
+            bj_jp_error(p, "invalid literal");
+            return 0;
+        }
+        p->pos += 4u;
+        return 1;
+    }
+    if (c == 'f') {
+        if (p->pos + 5u > p->len ||
+            memcmp(p->src + p->pos, "false", 5u) != 0) {
+            bj_jp_error(p, "invalid literal");
+            return 0;
+        }
+        p->pos += 5u;
+        return 1;
+    }
+    if (c == 'n') {
+        if (p->pos + 4u > p->len ||
+            memcmp(p->src + p->pos, "null", 4u) != 0) {
+            bj_jp_error(p, "invalid literal");
+            return 0;
+        }
+        p->pos += 4u;
+        return 1;
+    }
+    bj_jp_error(p, "unexpected character");
+    return 0;
+}
+
+static int bj_jp_key_eq(const char *k, size_t klen, const char *want,
+                        size_t wlen) {
+    size_t i;
+    if (klen != wlen)
+        return 0;
+    if (klen == 0u)
+        return 1;
+    if (k[0] != want[0])
+        return 0;
+    for (i = 1; i < klen; i++) {
+        if (k[i] != want[i])
+            return 0;
+    }
+    return 1;
+}
+
+static int bj_jp_filter_object(BjJsonParser *p, const char **keys,
+                               const size_t *klens, size_t nkeys,
+                               BjValue **out_vals) {
+    size_t i;
+    bj_jp_ws(p);
+    if (p->pos >= p->len || p->src[p->pos] != '{')
+        return 0;
+    p->depth++;
+    if (p->depth > BJ_MAX_DEPTH)
+        return 0;
+    p->pos++;
+    bj_jp_ws(p);
+    if (p->pos < p->len && p->src[p->pos] == '}') {
+        p->pos++;
+        return 1;
+    }
+    for (;;) {
+        const char *kptr = "";
+        size_t klen = 0u;
+        int found = -1;
+        bj_jp_ws(p);
+        if (p->pos >= p->len || p->src[p->pos] != '"')
+            return 0;
+        if (bj_jp_key_slice(p, &kptr, &klen) != 0)
+            return 0;
+        for (i = 0; i < nkeys; i++) {
+            if (bj_jp_key_eq(kptr, klen, keys[i], klens[i])) {
+                found = (int)i;
+                break;
+            }
+        }
+        bj_jp_ws(p);
+        if (p->pos >= p->len || p->src[p->pos] != ':')
+            return 0;
+        p->pos++;
+        if (found >= 0) {
+            BjValue *v = bj_jp_value(p);
+            if (v == (BjValue *)0)
+                return 0;
+            out_vals[found] = v;
+        } else {
+            if (!bj_jp_skip_value(p))
+                return 0;
+        }
+        bj_jp_ws(p);
+        if (p->pos >= p->len)
+            return 0;
+        if (p->src[p->pos] == ',') {
+            p->pos++;
+            continue;
+        }
+        if (p->src[p->pos] == '}') {
+            p->pos++;
+            return 1;
+        }
+        return 0;
+    }
+}
+
+static BjValue *bj_parse_next_at(BjArena *arena, const char *src, size_t len,
+                                 size_t start, size_t *next_pos,
+                                 const char **err, size_t *err_pos) {
+    BjJsonParser p;
+    p.src = src;
+    p.len = len;
+    p.pos = start;
+    p.arena = arena;
+    p.err = (const char *)0;
+    p.err_pos = 0;
+    p.depth = 0;
+    BjValue *root = bj_jp_value(&p);
+    if (root == (BjValue *)0) {
+        *err = p.err;
+        *err_pos = p.err_pos;
+        *next_pos = start;
+        return (BjValue *)0;
+    }
+    bj_jp_ws(&p);
+    *err = (const char *)0;
+    *err_pos = 0;
+    *next_pos = p.pos;
     return root;
 }
 

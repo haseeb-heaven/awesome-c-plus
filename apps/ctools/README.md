@@ -40,18 +40,20 @@ the combined [benchmarks/cli-ports/results.md](../../benchmarks/cli-ports/result
 | Binary | Bytes |
 | --- | ---: |
 | Blood blood-tools 0.2.1 (blood-tools) | 369,648 |
-| C+ ctools | 281,912 (0.76x) |
+| C+ ctools | 282,824 (0.77x) |
 
 Workload: blood-tools shim --all --dir <fresh dir> — five shim files (awk du fd jq rg) written
 with identical contents, true for Blood and C+.
 
 | Metric | Blood | C+ | C+ / Blood |
 | --- | ---: | ---: | ---: |
-| Median wall time | 41.51 ms | 5.13 ms | 0.12x faster |
-| Peak RSS | 2,256 KiB | 1,952 KiB | 0.87x |
-| Binary size | 369,648 bytes | 281,912 bytes | 0.76x |
+| Median wall time | 52.51 ms | 9.55 ms | 0.18x faster |
+| Peak RSS | 2,256 KiB | 1,776 KiB | 0.79x |
+| Binary size | 369,648 bytes | 282,824 bytes | 0.77x |
 
-Measured on this Apple Silicon MacBook Pro (macOS arm64), median of 11 end-to-end process runs.
+Measured on this Apple Silicon MacBook Pro (macOS arm64), median of 25 end-to-end process runs.
+Shim scripts are built once into a pre-sized buffer and written with a single POSIX
+open/write/fchmod pass.
 
 ## Commands
 

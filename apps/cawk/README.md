@@ -40,18 +40,21 @@ benchmarks/cli-ports/bench.py: both binaries produce the same SHA-256 output bef
 | Binary | Bytes |
 | --- | ---: |
 | Blood bawk 0.1.3 (bawk) | 1,332,672 |
-| C+ cawk | 316,504 (0.24x) |
+| C+ cawk | 317,864 (0.24x) |
 
 Workload: bawk -F '\t' '$3 >= 900 { sum += $3; n++ } END { printf "%d %.2f\n", n, sum / n }' records.tsv —
 output SHA-256 043784dc28de28afa7e122192086b84842cdea1757382010c17b0e865f90ef7c (identical for Blood and C+).
 
 | Metric | Blood | C+ | C+ / Blood |
 | --- | ---: | ---: | ---: |
-| Median wall time | 18.42 ms | 31.45 ms | 1.71x slower |
-| Peak RSS | 2,832 KiB | 1,872 KiB | 0.66x |
-| Binary size | 1,332,672 bytes | 316,504 bytes | 0.24x |
+| Median wall time | 22.06 ms | 15.72 ms | 0.71x faster |
+| Peak RSS | 2,816 KiB | 1,984 KiB | 0.70x |
+| Binary size | 1,332,672 bytes | 317,864 bytes | 0.24x |
 
-Measured on this Apple Silicon MacBook Pro (macOS arm64), median of 11 end-to-end process runs.
+Measured on this Apple Silicon MacBook Pro (macOS arm64), median of 25 end-to-end process runs.
+The single-rule `$k OP NUM { accumulators }` filter is compiled into a tight record loop that
+scans each record once, parses the compared field numerically and updates plain accumulators
+without the general AST evaluator.
 
 ## Supported surface
 

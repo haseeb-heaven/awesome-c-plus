@@ -686,6 +686,71 @@ static BjQuery *bq_parse_pipe_inner(BjQParser *p) {
     }
 }
 
+static int bj_query_single(BjQuery *q) {
+    if (q == (BjQuery *)0)
+        return 0;
+    if (q->kind == BQ_IDENTITY || q->kind == BQ_LITERAL ||
+        q->kind == BQ_VAR || q->kind == BQ_LENGTH || q->kind == BQ_KEYS ||
+        q->kind == BQ_TYPE || q->kind == BQ_EMPTY || q->kind == BQ_NOT ||
+        q->kind == BQ_HAS || q->kind == BQ_JOIN || q->kind == BQ_ADD ||
+        q->kind == BQ_MAP || q->kind == BQ_ARRAY)
+        return 1;
+    if (q->kind == BQ_FIELD || q->kind == BQ_INDEX)
+        return bj_query_single(q->a);
+    if (q->kind == BQ_SELECT)
+        return bj_query_single(q->a);
+    if (q->kind == BQ_CMP || q->kind == BQ_ALT)
+        return bj_query_single(q->a) && bj_query_single(q->b);
+    if (q->kind == BQ_PIPE)
+        return bj_query_single(q->a) && bj_query_single(q->b);
+    if (q->kind == BQ_OBJECT) {
+        BjQuery *pair = q->a;
+        while (pair != (BjQuery *)0) {
+            if (!bj_query_single(pair->a))
+                return 0;
+            pair = pair->next;
+        }
+        return 1;
+    }
+    return 0;
+}
+
+static BjQuery *bj_stream_rest(BjArena *arena, BjQuery *query) {
+    BjQuery *rights[32];
+    BjQuery *q = query;
+    size_t nr = 0u;
+    if (q == (BjQuery *)0)
+        return (BjQuery *)0;
+    while (q->kind == BQ_PIPE) {
+        if (nr >= 32u)
+            return (BjQuery *)0;
+        rights[nr++] = q->b;
+        q = q->a;
+    }
+    if (q->kind != BQ_ITER)
+        return (BjQuery *)0;
+    if (q->a == (BjQuery *)0)
+        return (BjQuery *)0;
+    if (q->a->kind != BQ_IDENTITY)
+        return (BjQuery *)0;
+    if (nr == 0u)
+        return (BjQuery *)0;
+    {
+        BjQuery *rest = rights[nr - 1u];
+        size_t i = nr - 1u;
+        while (i > 0u) {
+            i--;
+            BjQuery *node = (BjQuery *)arena->alloc(sizeof(BjQuery));
+            memset(node, 0, sizeof(BjQuery));
+            node->kind = BQ_PIPE;
+            node->a = rest;
+            node->b = rights[i];
+            rest = node;
+        }
+        return rest;
+    }
+}
+
 static BjQuery *bj_parse_query(BjArena *arena, const char *src, size_t len,
                                const char **err, size_t *err_pos) {
     BjQParser p;
