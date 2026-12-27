@@ -4,6 +4,24 @@
 
 typedef enum { FMT_TABLE = 0, FMT_JSON, FMT_CSV, FMT_NDJSON } OutFormat;
 
+static int json_utf8_len(const unsigned char *p, int avail) {
+    unsigned char c = p[0];
+    int n = 0;
+    unsigned int cp = 0;
+    if (c >= 0xC2 && c <= 0xDF) { n = 1; cp = (unsigned int)(c & 0x1F); }
+    else if (c >= 0xE0 && c <= 0xEF) { n = 2; cp = (unsigned int)(c & 0x0F); }
+    else if (c >= 0xF0 && c <= 0xF4) { n = 3; cp = (unsigned int)(c & 0x07); }
+    else return 0;
+    if (1 + n > avail) return 0;
+    for (int k = 1; k <= n; k++) {
+        if ((p[k] & 0xC0) != 0x80) return 0;
+        cp = (cp << 6) | (unsigned int)(p[k] & 0x3F);
+    }
+    if (n == 2 && (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF))) return 0;
+    if (n == 3 && (cp < 0x10000 || cp > 0x10FFFF)) return 0;
+    return n + 1;
+}
+
 static void json_escape_into(Sb *sb, const char *s, int len) {
     sb_putc(sb, '"');
     for (int i = 0; i < len; i++) {
@@ -14,7 +32,15 @@ static void json_escape_into(Sb *sb, const char *s, int len) {
         else if (c == '\r') sb_puts(sb, "\\r");
         else if (c == '\t') sb_puts(sb, "\\t");
         else if (c < 0x20) sb_printf(sb, "\\u%04x", c);
-        else sb_putc(sb, (char)c);
+        else if (c >= 0x80) {
+            int n = json_utf8_len((const unsigned char *)s + i, len - i);
+            if (n > 0) {
+                for (int k = 0; k < n; k++) sb_putc(sb, s[i + k]);
+                i += n - 1;
+            } else {
+                sb_printf(sb, "\\u%04x", (unsigned int)c);
+            }
+        } else sb_putc(sb, (char)c);
     }
     sb_putc(sb, '"');
 }

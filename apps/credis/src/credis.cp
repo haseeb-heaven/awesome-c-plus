@@ -6333,6 +6333,7 @@ static int aof_replay(const char *path) {
     }
     tmp->authenticated = 1;
     size_t pos = 0;
+    size_t last_good = 0;
     int ncmd = 0;
     while (pos < got) {
         while (pos < got && (buf[pos] == '\r' || buf[pos] == '\n')) pos++;
@@ -6343,6 +6344,7 @@ static int aof_replay(const char *path) {
         int st = parse_command(buf + pos, got - pos, &consumed, &argc, &argv);
         if (st != 1 || argc <= 0) break;
         pos += consumed;
+        last_good = pos;
         CPLUS_NULLABLE const Cmd *cmd = cmd_lookup(argv[0]->p, argv[0]->len);
         if (cmd) {
             tmp->loading = 1;
@@ -6355,6 +6357,7 @@ static int aof_replay(const char *path) {
     }
     client_free(tmp);
     raw_release(buf);
+    if (last_good < got) truncate(path, (off_t)last_good);
     return ncmd;
 }
 
@@ -6652,6 +6655,7 @@ static int persist_load_all(void) {
     int has_rdb = stat(rdbfile, &st) == 0 && st.st_size > 0;
     if (g_srv.appendonly && has_aof) {
         replayed = aof_replay(aofpath);
+        if (aof_open_append() != 0) fprintf(stderr, "credis: warning: cannot open %s for append\n", aofpath);
         return replayed < 0 ? 0 : replayed;
     }
     if (has_rdb) {
