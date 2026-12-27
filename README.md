@@ -151,9 +151,9 @@ Six tools ported from the [Blood](https://github.com/anomalyco/blood) CLI suite 
 
 | Port | Blood original | Source + build | Tests | Differential check | Measured comparison |
 | --- | --- | --- | --- | --- | --- |
-| **[cawk](apps/cawk/README.md)** | bawk 0.1.3 | `apps/cawk/src/`, `apps/cawk/build.sh` / `build.ps1` | `tests/cawk/test_cawk.py` | `tests/cawk/differential.py` | 31.45 ms vs 18.42 ms (1.71x slower) |
-| **[cjq](apps/cjq/README.md)** | bjq 0.1.2 | `apps/cjq/src/`, `apps/cjq/build.sh` / `build.ps1` | `tests/cjq/test_cjq.py` | `tests/cjq/differential.py` | 50.41 ms vs 31.30 ms (1.61x slower) |
-| **[ctools](apps/ctools/README.md)** | blood-tools 0.2.1 | `apps/ctools/src/`, `apps/ctools/build.sh` / `build.ps1` | `tests/ctools/test_ctools.py` | `tests/ctools/differential.py` | 5.13 ms vs 41.51 ms (8.1x faster) |
+| **[cawk](apps/cawk/README.md)** | bawk 0.1.3 | `apps/cawk/src/`, `apps/cawk/build.sh` / `build.ps1` | `tests/cawk/test_cawk.py` | `tests/cawk/differential.py` | 15.72 ms vs 22.06 ms (1.40x faster) |
+| **[cjq](apps/cjq/README.md)** | bjq 0.1.2 | `apps/cjq/src/`, `apps/cjq/build.sh` / `build.ps1` | `tests/cjq/test_cjq.py` | `tests/cjq/differential.py` | 22.27 ms vs 43.56 ms (1.96x faster) |
+| **[ctools](apps/ctools/README.md)** | blood-tools 0.2.1 | `apps/ctools/src/`, `apps/ctools/build.sh` / `build.ps1` | `tests/ctools/test_ctools.py` | `tests/ctools/differential.py` | 9.55 ms vs 52.51 ms (5.5x faster) |
 | **[cgrep](apps/cgrep/README.md)** | bgrep 0.1.9 | `apps/cgrep/src/`, `apps/cgrep/build.sh` / `build.ps1` | `tests/cgrep/test_cgrep.py`, `tests/cli-ports/run_cli_tests.sh` | Blood output digest in the benchmark harness | 23.62 ms vs 15.10 ms (1.56x slower) |
 | **[cfd](apps/cfd/README.md)** | bfd 0.1.5 | `apps/cfd/src/`, `apps/cfd/build.sh` / `build.ps1` | `tests/cfd/test_cfd.py`, `tests/cli-ports/run_cli_tests.sh` | Blood output digest in the benchmark harness | 7.71 ms vs 5.69 ms (1.36x slower) |
 | **[cdu](apps/cdu/README.md)** | bdu 0.1.3 | `apps/cdu/src/`, `apps/cdu/build.sh` / `build.ps1` | `tests/cdu/test_cdu.py`, `tests/cli-ports/run_cli_tests.sh` | Blood output digest in the benchmark harness | 8.05 ms vs 6.46 ms (1.25x slower) |
@@ -229,9 +229,9 @@ a macOS release build under `dist/` (`cmemprof` builds through its
 | **[apps/cgrep](apps/cgrep/README.md)** — rg-compatible recursive search in Modern C+ (port of Blood bgrep)<br><sub>Literal search 10 MiB tree · **C+ slower 1.6x**</sub> | <img src="docs/screenshots/cgrep/session.png" width="360" alt="cgrep screenshot"> |
 | **[apps/cfd](apps/cfd/README.md)** — fd-compatible file finder in Modern C+ (port of Blood bfd)<br><sub>Walk + filter 2,000 files · **C+ slower 1.4x**</sub> | <img src="docs/screenshots/cfd/session.png" width="360" alt="cfd screenshot"> |
 | **[apps/cdu](apps/cdu/README.md)** — Disk-usage analyzer in Modern C+ (port of Blood bdu)<br><sub>Disk usage on tree · **C+ slower 1.2x**</sub> | <img src="docs/screenshots/cdu/session.png" width="360" alt="cdu screenshot"> |
-| **[apps/cjq](apps/cjq/README.md)** — JSON query/filter engine in Modern C+ (port of Blood bjq)<br><sub>Filter 60k JSON objects · **C+ slower 1.6x**</sub> | <img src="docs/screenshots/cjq/session.png" width="360" alt="cjq screenshot"> |
-| **[apps/cawk](apps/cawk/README.md)** — AWK interpreter in Modern C+ (port of Blood bawk)<br><sub>Field sum over 400k TSV rows · **C+ slower 1.7x**</sub> | <img src="docs/screenshots/cawk/session.png" width="360" alt="cawk screenshot"> |
-| **[apps/ctools](apps/ctools/README.md)** — PATH shim/alias switcher for the Blood CLI suite in Modern C+ (port of blood-tools)<br><sub>Install all shims · **C+ faster 8.1x**</sub> | <img src="docs/screenshots/ctools/session.png" width="360" alt="ctools screenshot"> |
+| **[apps/cjq](apps/cjq/README.md)** — JSON query/filter engine in Modern C+ (port of Blood bjq)<br><sub>Filter 60k JSON objects · **C+ faster 2.0x**</sub> | <img src="docs/screenshots/cjq/session.png" width="360" alt="cjq screenshot"> |
+| **[apps/cawk](apps/cawk/README.md)** — AWK interpreter in Modern C+ (port of Blood bawk)<br><sub>Field sum over 400k TSV rows · **C+ faster 1.4x**</sub> | <img src="docs/screenshots/cawk/session.png" width="360" alt="cawk screenshot"> |
+| **[apps/ctools](apps/ctools/README.md)** — PATH shim/alias switcher for the Blood CLI suite in Modern C+ (port of blood-tools)<br><sub>Install all shims · **C+ faster 5.5x**</sub> | <img src="docs/screenshots/ctools/session.png" width="360" alt="ctools screenshot"> |
 | **[apps/cmc](apps/cmc/README.md)** — Midnight Commander-style dual-pane terminal file manager: viewer, editor, archive browsing, copy / move / mkdir / delete<br><sub>List 5,000 files · **C+ faster 2.0x**</sub> | <img src="docs/screenshots/cmc/panels.png" width="360" alt="cmc screenshot"> |
 | **[apps/cbash](apps/cbash/README.md)** — Bash-inspired shell in Modern C+ (parser, expansion, pipelines, traps, interactive line editor)<br><sub>20k arithmetic loop · **C+ faster 1.5x**</sub> | <img src="docs/screenshots/cbash/session.png" width="360" alt="cbash screenshot"> |
 | **[apps/csh](apps/csh/README.md)** — POSIX-compatible shell in Modern C+ — lexer/parser/AST, word expansion, globbing, pipelines, redirections and heredocs, functions, job control, interactive line editing<br><sub>Parse 5,000-line script (-n) · **C+ faster 16x**</sub> | <img src="docs/screenshots/csh/session.png" width="360" alt="csh screenshot"> |
@@ -337,7 +337,7 @@ table, method and baseline details.
 | --- | --- | ---: | ---: | --- |
 | **[catatui](benchmarks/catatui/results.md)** | 200x60 frame diff, 2,000 frames | 14.2 | 8.81 | C+ faster 1.6x |
 | **[caudacity](benchmarks/caudacity/results.md)** | 30 s stereo +3 dB gain | 2.59 | 0.00113 | C+ faster 2288x |
-| **[cawk](benchmarks/cawk/results.md)** | Field sum over 400k TSV rows | 0.018 | 0.031 | C+ slower 1.7x |
+| **[cawk](benchmarks/cawk/results.md)** | Field sum over 400k TSV rows | 0.0221 | 0.0157 | C+ faster 1.4x |
 | **[cbash](benchmarks/cbash/results.md)** | 20k arithmetic loop | 0.135 | 0.089 | C+ faster 1.5x |
 | **[cbison](benchmarks/cbison/results.md)** | LALR(1) table build, 189 rules | 0.025 | 0.011 | C+ faster 2.2x |
 | **[cblender](benchmarks/cblender/results.md)** | Ray trace 96x72 vs Python reference | 17.1 | 0.0074 | C+ faster 2310x |
@@ -360,7 +360,7 @@ table, method and baseline details.
 | **[chaproxy](benchmarks/chaproxy/results.md)** | 2,000 proxied requests | 0.356 | 1.13 | C+ slower 3.2x |
 | **[chtop](benchmarks/chtop/results.md)** | Snapshot 120x40 end to end | 0.060 | 0.012 | C+ faster 5.0x |
 | **[cinkscape](benchmarks/cinkscape/results.md)** | Rasterise logo.svg to 480x320 PNG | 0.076 | 0.024 | C+ faster 3.2x |
-| **[cjq](benchmarks/cjq/results.md)** | Filter 60k JSON objects | 0.031 | 0.050 | C+ slower 1.6x |
+| **[cjq](benchmarks/cjq/results.md)** | Filter 60k JSON objects | 0.0436 | 0.0223 | C+ faster 2.0x |
 | **[ckafka](benchmarks/ckafka/results.md)** | Produce 100k x 256 B (vs raw file append) | 0.062 | 2.22 | C+ slower 36x |
 | **[cleveldb](benchmarks/cleveldb/results.md)** | Bulk load 100,000 keys | 0.370 | 0.740 | C+ slower 2.0x |
 | **[clsp](benchmarks/clsp/results.md)** | Check 2.10 MB JSON | 0.091 | 0.127 | C+ slower 1.4x |
@@ -388,7 +388,7 @@ table, method and baseline details.
 | **[cssh](benchmarks/cssh/results.md)** | Connect + auth + exec | 0.139 | 0.101 | C+ faster 1.4x |
 | **[cstudio](benchmarks/cstudio/results.md)** | Project search over 206 kB | 0.010 | 0.015 | C+ slower 1.4x |
 | **[ctmux](benchmarks/ctmux/results.md)** | capture-screen round trip | 0.00985 | 0.00652 | C+ faster 1.5x |
-| **[ctools](benchmarks/ctools/results.md)** | Install all shims | 0.042 | 0.00513 | C+ faster 8.1x |
+| **[ctools](benchmarks/ctools/results.md)** | Install all shims | 0.0525 | 0.00955 | C+ faster 5.5x |
 | **[ctreesitter](benchmarks/ctreesitter/results.md)** | Full JSON parse, 872 KB | 0.013 | 0.053 | C+ slower 4.2x |
 | **[cvi](benchmarks/cvi/results.md)** | Open 10,000-line file, quit | 0.023 | 0.00605 | C+ faster 3.8x |
 | **[cwasm](benchmarks/cwasm/results.md)** | Decode + validate 1 MB wasm corpus | 0.00320 | 0.00949 | C+ slower 3.0x |

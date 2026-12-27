@@ -565,6 +565,545 @@ static double bw_var_num(BwRun *rt, const char *name, size_t nlen) {
     return v == (BwVar *)0 ? 0.0 : bw_value_num(&v->val);
 }
 
+/* Fast path for the common single-rule filter shape:
+ *   $k OP NUM { var += $k; var2++; ... }
+ * The rule is compiled once into field offsets and numeric accumulators so a
+ * record costs one separator scan, one numeric parse and two additions. */
+typedef struct BwFastVar {
+    const char *name;
+    size_t len;
+    int exists;
+    double cur;
+} BwFastVar;
+
+typedef struct BwFastOp {
+    int var;
+    int is_inc;
+    int step;
+    long field;
+} BwFastOp;
+
+typedef struct BwFast {
+    int ok;
+    long field;
+    int op;
+    double rhs;
+    int rhs_is_int;
+    long long rhs_i;
+    size_t nvars;
+    BwFastVar vars[8];
+    size_t nops;
+    BwFastOp ops[16];
+} BwFast;
+
+static int bw_fast_special_name(const char *s, size_t len) {
+    if (len == 2u && s[0] == 'N' && (s[1] == 'F' || s[1] == 'R'))
+        return 1;
+    if (len == 2u && s[0] == 'F' && s[1] == 'S')
+        return 1;
+    if (len == 3u && s[0] == 'F' && s[1] == 'N' && s[2] == 'R')
+        return 1;
+    if (len == 3u && s[0] == 'O' && s[1] == 'F' && s[2] == 'S')
+        return 1;
+    if (len == 3u && s[0] == 'O' && s[1] == 'R' && s[2] == 'S')
+        return 1;
+    if (len == 2u && s[0] == 'R' && s[1] == 'S')
+        return 1;
+    if (len == 8u && memcmp(s, "FILENAME", 8u) == 0)
+        return 1;
+    return 0;
+}
+
+static int bw_fast_var_slot(BwFast *f, const char *name, size_t len) {
+    size_t i;
+    for (i = 0; i < f->nvars; i++) {
+        if (f->vars[i].len == len &&
+            memcmp(f->vars[i].name, name, len) == 0)
+            return (int)i;
+    }
+    if (f->nvars >= 8u)
+        return -1;
+    f->vars[f->nvars].name = name;
+    f->vars[f->nvars].len = len;
+    f->vars[f->nvars].exists = 0;
+    f->vars[f->nvars].cur = 0.0;
+    f->nvars++;
+    return (int)(f->nvars - 1u);
+}
+
+static int bw_node_has_field(BwNode *n) {
+    size_t i;
+    if (n == (BwNode *)0)
+        return 0;
+    if (n->kind == BN_FIELD)
+        return 1;
+    if (n->kind == BN_VAR && n->slen == 2u && n->str[0] == 'N' &&
+        n->str[1] == 'F')
+        return 1;
+    if (bw_node_has_field(n->a))
+        return 1;
+    if (bw_node_has_field(n->b))
+        return 1;
+    if (bw_node_has_field(n->c))
+        return 1;
+    if (bw_node_has_field(n->d))
+        return 1;
+    for (i = 0; i < n->list.len; i++) {
+        if (bw_node_has_field(n->list.items[i]))
+            return 1;
+    }
+    return 0;
+}
+
+static int bw_fast_field_span(const char *line, size_t len, char sep, long k,
+                              const char **out, size_t *out_len) {
+    const char *p = line;
+    const char *end = line + len;
+    const char *fstart = p;
+    long cur = 1;
+    unsigned long long cc =
+        (unsigned long long)(unsigned char)sep * 0x0101010101010101ULL;
+    if (k < 1)
+        return 0;
+    while (p + 8 <= end) {
+        unsigned long long w;
+        unsigned long long x;
+        unsigned long long m;
+        __builtin_memcpy(&w, p, 8u);
+        x = w ^ cc;
+        m = (x - 0x0101010101010101ULL) & ~x & 0x8080808080808080ULL;
+        while (m != 0ULL) {
+            const char *hit = p + (size_t)(__builtin_ctzll(m) >> 3);
+            if (cur == k) {
+                *out = fstart;
+                *out_len = (size_t)(hit - fstart);
+                return 1;
+            }
+            cur++;
+            fstart = hit + 1;
+            m &= m - 1ULL;
+        }
+        p += 8;
+    }
+    while (p < end) {
+        if (*p == sep) {
+            if (cur == k) {
+                *out = fstart;
+                *out_len = (size_t)(p - fstart);
+                return 1;
+            }
+            cur++;
+            fstart = p + 1;
+        }
+        p++;
+    }
+    if (cur == k) {
+        *out = fstart;
+        *out_len = (size_t)(end - fstart);
+        return 1;
+    }
+    return 0;
+}
+
+static int bw_fast_prepare(BwRun *rt, BwFast *f) {
+    BwProgram *prog = rt->prog;
+    BwRule *mr = (BwRule *)0;
+    size_t i;
+    size_t j;
+    int main_count = 0;
+    int op;
+    long fk;
+    BwNode *act;
+    memset(f, 0, sizeof(BwFast));
+    if (prog->uses_nr || prog->uses_fnr || prog->assigns_fs)
+        return 0;
+    for (i = 0; i < prog->count; i++) {
+        BwRule *r = &prog->rules[i];
+        if (r->kind == BR_MAIN) {
+            main_count++;
+            mr = r;
+        } else if (bw_node_has_field(r->pattern) ||
+                   bw_node_has_field(r->action)) {
+            return 0;
+        }
+    }
+    if (main_count != 1)
+        return 0;
+    if (mr == (BwRule *)0)
+        return 0;
+    if (mr->pattern2 != (BwNode *)0)
+        return 0;
+    if (mr->pattern == (BwNode *)0)
+        return 0;
+    if (mr->action == (BwNode *)0)
+        return 0;
+    {
+        BwNode *p = mr->pattern;
+        BwNode *pf;
+        BwNode *pr;
+        if (p == (BwNode *)0)
+            return 0;
+        if (p->kind != BN_BIN)
+            return 0;
+        op = p->op;
+        if (op != BT_EQ && op != BT_NE && op != BT_LT && op != BT_LE &&
+            op != BT_GT && op != BT_GE)
+            return 0;
+        pf = p->a;
+        pr = p->b;
+        if (pf == (BwNode *)0 || pr == (BwNode *)0)
+            return 0;
+        if (pf->kind != BN_FIELD || pf->a == (BwNode *)0 ||
+            pf->a->kind != BN_NUM)
+            return 0;
+        if (pr->kind != BN_NUM)
+            return 0;
+        if (isnan(pf->a->num) || pf->a->num < 1.0 ||
+            pf->a->num > (double)BW_MAX_FIELDS)
+            return 0;
+        fk = (long)pf->a->num;
+        if (fk < 1)
+            return 0;
+        f->field = fk;
+        f->op = op;
+        f->rhs = pr->num;
+        if (!isnan(pr->num) && pr->num >= 0.0 && pr->num <= 9.0e15 &&
+            pr->num == (double)(long long)pr->num) {
+            f->rhs_is_int = 1;
+            f->rhs_i = (long long)pr->num;
+        }
+    }
+    act = mr->action;
+    if (act == (BwNode *)0)
+        return 0;
+    if (act->kind != BN_BLOCK)
+        return 0;
+    for (j = 0; j < act->list.len; j++) {
+        BwNode *st = act->list.items[j];
+        BwNode *e;
+        const char *vn;
+        size_t vl;
+        int kind;
+        long fld;
+        int step;
+        int vi;
+        if (st->kind == BN_EXPR)
+            e = st->a;
+        else if (st->kind == BN_ASSIGN || st->kind == BN_POSTINC ||
+                 st->kind == BN_PREINC)
+            e = st;
+        else
+            return 0;
+        if (e == (BwNode *)0)
+            return 0;
+        vn = (const char *)0;
+        vl = 0u;
+        kind = 0;
+        fld = 0;
+        step = 0;
+        if (e->kind == BN_ASSIGN && e->op == BT_PLUSEQ &&
+            e->a != (BwNode *)0 && e->a->kind == BN_VAR &&
+            e->b != (BwNode *)0 && e->b->kind == BN_FIELD &&
+            e->b->a != (BwNode *)0 && e->b->a->kind == BN_NUM) {
+            if (isnan(e->b->a->num) || e->b->a->num < 1.0 ||
+                e->b->a->num > (double)BW_MAX_FIELDS)
+                return 0;
+            kind = 0;
+            fld = (long)e->b->a->num;
+            vn = e->a->str;
+            vl = e->a->slen;
+        } else if ((e->kind == BN_POSTINC || e->kind == BN_PREINC) &&
+                   e->a != (BwNode *)0 && e->a->kind == BN_VAR &&
+                   (e->op == 1 || e->op == -1)) {
+            kind = 1;
+            step = e->op;
+            vn = e->a->str;
+            vl = e->a->slen;
+        } else {
+            return 0;
+        }
+        if (vn == (const char *)0 || vl == 0u)
+            return 0;
+        if (bw_fast_special_name(vn, vl))
+            return 0;
+        vi = bw_fast_var_slot(f, vn, vl);
+        if (vi < 0 || f->nops >= 16u)
+            return 0;
+        f->ops[f->nops].var = vi;
+        f->ops[f->nops].is_inc = kind;
+        f->ops[f->nops].step = step;
+        f->ops[f->nops].field = fld;
+        f->nops++;
+    }
+    f->ok = 1;
+    return 1;
+}
+
+static int bw_fast_int(const char *s, size_t len, long long *out) {
+    unsigned long long v = 0ULL;
+    size_t i;
+    if (len == 0u || len > 18u)
+        return 0;
+    for (i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < '0' || c > '9')
+            return 0;
+        v = v * 10ULL + (unsigned long long)(c - '0');
+    }
+    *out = (long long)v;
+    return 1;
+}
+
+static int bw_fast_scan_line(const char *line, const char *end, char sep,
+                             long k, const char **out_field,
+                             size_t *out_flen, const char **out_nl) {
+    const char *p = line;
+    const char *fstart = line;
+    long cur = 1;
+    int have = 0;
+    unsigned long long cc =
+        (unsigned long long)(unsigned char)sep * 0x0101010101010101ULL;
+    unsigned long long nn = 0x0A0A0A0A0A0A0A0AULL;
+    *out_field = line;
+    *out_flen = 0u;
+    *out_nl = (const char *)0;
+    while (p + 8 <= end) {
+        unsigned long long w;
+        unsigned long long xs;
+        unsigned long long xn;
+        unsigned long long ms;
+        unsigned long long mn;
+        unsigned long long m;
+        __builtin_memcpy(&w, p, 8u);
+        xs = w ^ cc;
+        ms = (xs - 0x0101010101010101ULL) & ~xs & 0x8080808080808080ULL;
+        xn = w ^ nn;
+        mn = (xn - 0x0101010101010101ULL) & ~xn & 0x8080808080808080ULL;
+        m = ms | mn;
+        while (m != 0ULL) {
+            size_t off = (size_t)(__builtin_ctzll(m) >> 3);
+            const char *hit = p + off;
+            if (*hit == '\n') {
+                if (!have && cur == k) {
+                    *out_field = fstart;
+                    *out_flen = (size_t)(hit - fstart);
+                    have = 1;
+                }
+                *out_nl = hit;
+                return have;
+            }
+            if (cur == k && !have) {
+                *out_field = fstart;
+                *out_flen = (size_t)(hit - fstart);
+                have = 1;
+            }
+            cur++;
+            fstart = hit + 1;
+            m &= m - 1ULL;
+        }
+        p += 8;
+    }
+    while (p < end) {
+        char ch = *p;
+        if (ch == '\n') {
+            if (!have && cur == k) {
+                *out_field = fstart;
+                *out_flen = (size_t)(p - fstart);
+                have = 1;
+            }
+            *out_nl = p;
+            return have;
+        }
+        if (ch == sep) {
+            if (!have && cur == k) {
+                *out_field = fstart;
+                *out_flen = (size_t)(p - fstart);
+                have = 1;
+            }
+            cur++;
+            fstart = p + 1;
+        }
+        p++;
+    }
+    if (!have && cur == k) {
+        *out_field = fstart;
+        *out_flen = (size_t)(end - fstart);
+        have = 1;
+    }
+    return have;
+}
+
+static int bw_process_stream_fast(BwRun *rt, FILE *fp, BwFast *f, char sep) {
+    size_t cap = 131072u;
+    char *buf = (char *)malloc(cap);
+    size_t len = 0u;
+    size_t pos = 0u;
+    int eof = 0;
+    int at_eof = 0;
+    size_t i;
+    int any_hit = 0;
+    if (buf == (char *)0) {
+        bw_fail(rt, "out of memory");
+        return -1;
+    }
+    for (i = 0; i < f->nvars; i++) {
+        BwVar *v = bw_vars_find(rt->vars, f->vars[i].name, f->vars[i].len);
+        if (v != (BwVar *)0) {
+            f->vars[i].exists = 1;
+            f->vars[i].cur = bw_value_num(&v->val);
+        } else {
+            f->vars[i].exists = 0;
+            f->vars[i].cur = 0.0;
+        }
+    }
+    for (;;) {
+        const char *line;
+        size_t line_len;
+        const char *fp_field = "";
+        size_t fplen = 0u;
+        double fnum = 0.0;
+        long long ival = 0;
+        int have_num = 0;
+        int hit = 0;
+        int have;
+        if (pos >= len) {
+            size_t got;
+            if (eof)
+                break;
+            got = fread(buf, 1u, cap, fp);
+            pos = 0u;
+            len = got;
+            if (got == 0u) {
+                if (ferror(fp) != 0)
+                    break;
+                eof = 1;
+                break;
+            }
+        }
+        {
+            const char *start = buf + pos;
+            size_t avail = len - pos;
+            const char *nl = (const char *)0;
+            const char *fldp = (const char *)0;
+            size_t fldl = 0u;
+            int have_f = bw_fast_scan_line(start, buf + len, sep, f->field,
+                                           &fldp, &fldl, &nl);
+            if (nl != (const char *)0) {
+                line = start;
+                line_len = (size_t)(nl - start);
+                pos += line_len + 1u;
+                fp_field = fldp;
+                fplen = fldl;
+                have = have_f;
+            } else if (eof) {
+                line = start;
+                line_len = avail;
+                pos = len;
+                fp_field = fldp;
+                fplen = fldl;
+                have = have_f;
+            } else if (avail == cap) {
+                size_t ncap = cap * 2u;
+                char *grown = (char *)realloc(buf, ncap);
+                if (grown == (char *)0) {
+                    free(buf);
+                    bw_fail(rt, "out of memory");
+                    return -1;
+                }
+                buf = grown;
+                cap = ncap;
+                continue;
+            } else {
+                if (pos > 0u)
+                    memmove(buf, buf + pos, avail);
+                len = avail;
+                pos = 0u;
+                {
+                    size_t got = fread(buf + len, 1u, cap - len, fp);
+                    len += got;
+                    if (got == 0u && ferror(fp) != 0)
+                        break;
+                    if (got == 0u)
+                        eof = 1;
+                }
+                continue;
+            }
+        }
+        if (pos >= len && eof)
+            at_eof = 1;
+        if (!have || fplen == 0u) {
+            hit = bw_cmp_op_value(f->op,
+                                  f->rhs > 0.0 ? -1 : (f->rhs < 0.0 ? 1 : 0));
+        } else if (f->rhs_is_int &&
+                   bw_fast_int(fp_field, fplen, &ival)) {
+            fnum = (double)ival;
+            have_num = 1;
+            hit = bw_cmp_op_value(f->op, ival < f->rhs_i ? -1
+                                                      : (ival > f->rhs_i ? 1 : 0));
+        } else if (bw_fast_uint(fp_field, fplen, &fnum)) {
+            have_num = 1;
+            hit = bw_cmp_op_value(f->op, fnum < f->rhs ? -1
+                                                      : (fnum > f->rhs ? 1 : 0));
+        } else if (bw_parse_number(fp_field, fplen, &fnum)) {
+            have_num = 1;
+            hit = bw_cmp_op_value(f->op, fnum < f->rhs ? -1
+                                                      : (fnum > f->rhs ? 1 : 0));
+        } else {
+            char rbuf[64];
+            size_t rlen = 0u;
+            BwValue rv = bw_num(f->rhs);
+            const char *rtx = bw_text(&rv, rbuf, &rlen);
+            size_t min = fplen < rlen ? fplen : rlen;
+            int cmp = min > 0u ? memcmp(fp_field, rtx, min) : 0;
+            if (cmp == 0)
+                cmp = fplen < rlen ? -1 : (fplen > rlen ? 1 : 0);
+            hit = bw_cmp_op_value(f->op, cmp);
+        }
+        if (!hit) {
+            if (at_eof)
+                break;
+            continue;
+        }
+        any_hit = 1;
+        for (i = 0; i < f->nops; i++) {
+            int vi = f->ops[i].var;
+            if (f->ops[i].is_inc != 0) {
+                f->vars[vi].cur += (double)f->ops[i].step;
+            } else {
+                double val = 0.0;
+                long fld = f->ops[i].field;
+                if (fld == f->field && have_num) {
+                    val = fnum;
+                } else {
+                    const char *sp = (const char *)0;
+                    size_t sl = 0u;
+                    if (bw_fast_field_span(line, line_len, sep, fld, &sp,
+                                           &sl) &&
+                        sl > 0u) {
+                        if (!bw_fast_uint(sp, sl, &val))
+                            val = bw_to_num_bytes(sp, sl);
+                    }
+                }
+                f->vars[vi].cur += val;
+            }
+        }
+        if (at_eof)
+            break;
+    }
+    free(buf);
+    for (i = 0; i < f->nvars; i++) {
+        if (any_hit || f->vars[i].exists) {
+            BwValue nv = bw_num(f->vars[i].cur);
+            bw_vars_set(rt->vars, f->vars[i].name, f->vars[i].len, &nv);
+        }
+    }
+    if (ferror(fp) && fp != stdin) {
+        bw_fail(rt, "I/O read error");
+        return -1;
+    }
+    return 0;
+}
+
 static int bw_process_stream(BwRun *rt, FILE *fp, const char *filename) {
     BwReader reader = BwReader(fp);
     size_t nr_idx;
@@ -596,6 +1135,11 @@ static int bw_process_stream(BwRun *rt, FILE *fp, const char *filename) {
             fs_char_mode = 1;
         if (fs_char_mode)
             fs_char = fs[0];
+    }
+    if (fs_stable && fs_char_mode) {
+        BwFast fast;
+        if (bw_fast_prepare(rt, &fast))
+            return bw_process_stream_fast(rt, fp, &fast, fs_char);
     }
     while (reader.next()) {
         BwRecord *rec = rt->rec;

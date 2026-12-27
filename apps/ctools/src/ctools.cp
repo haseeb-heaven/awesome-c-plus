@@ -3,6 +3,7 @@
 #include "shim_template.hp"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -160,37 +161,75 @@ static void canonical_dir(const char *dir, char *out, size_t cap) {
     snprintf(out, cap, "%s", dir);
 }
 
-static void append_cstr(string *out, const char *s) {
-    out->append(s);
-}
+static const char *BT_EXTRA = "elif [ \"$rc\" -eq 3 ]; then\n    fb='exit3'\n";
 
-static void build_script(const char *tpl, const char *tool,
-                         const char *blood, const char *dir, string *out) {
+static char *build_script(const char *tpl, const char *tool,
+                          const char *blood, const char *dir,
+                          size_t *out_len) {
+    size_t tlen = strlen(tpl);
+    size_t tool_len = strlen(tool);
+    size_t blood_len = strlen(blood);
+    size_t dir_len = strlen(dir);
+    size_t extra_len = strlen(BT_EXTRA);
     size_t i = 0;
-    size_t len = strlen(tpl);
-    while (i < len) {
+    size_t n = 0;
+    size_t p = 0;
+    char *out;
+    while (i < tlen) {
         if (tpl[i] != '@') {
-            out->push_back(tpl[i]);
+            n++;
             i++;
             continue;
         }
-        if (i + 6u <= len && memcmp(tpl + i, "@TOOL@", 6u) == 0) {
-            append_cstr(out, tool);
+        if (i + 6u <= tlen && memcmp(tpl + i, "@TOOL@", 6u) == 0) {
+            n += tool_len;
             i += 6u;
-        } else if (i + 7u <= len && memcmp(tpl + i, "@BLOOD@", 7u) == 0) {
-            append_cstr(out, blood);
+        } else if (i + 7u <= tlen && memcmp(tpl + i, "@BLOOD@", 7u) == 0) {
+            n += blood_len;
             i += 7u;
-        } else if (i + 5u <= len && memcmp(tpl + i, "@DIR@", 5u) == 0) {
-            append_cstr(out, dir);
+        } else if (i + 5u <= tlen && memcmp(tpl + i, "@DIR@", 5u) == 0) {
+            n += dir_len;
             i += 5u;
-        } else if (i + 7u <= len && memcmp(tpl + i, "@EXTRA@", 7u) == 0) {
-            append_cstr(out, "elif [ \"$rc\" -eq 3 ]; then\n    fb='exit3'\n");
+        } else if (i + 7u <= tlen && memcmp(tpl + i, "@EXTRA@", 7u) == 0) {
+            n += extra_len;
             i += 7u;
         } else {
-            out->push_back(tpl[i]);
+            n++;
             i++;
         }
     }
+    out = (char *)malloc(n + 1u);
+    if (out == (char *)0)
+        abort();
+    i = 0;
+    while (i < tlen) {
+        if (tpl[i] != '@') {
+            out[p++] = tpl[i++];
+            continue;
+        }
+        if (i + 6u <= tlen && memcmp(tpl + i, "@TOOL@", 6u) == 0) {
+            memcpy(out + p, tool, tool_len);
+            p += tool_len;
+            i += 6u;
+        } else if (i + 7u <= tlen && memcmp(tpl + i, "@BLOOD@", 7u) == 0) {
+            memcpy(out + p, blood, blood_len);
+            p += blood_len;
+            i += 7u;
+        } else if (i + 5u <= tlen && memcmp(tpl + i, "@DIR@", 5u) == 0) {
+            memcpy(out + p, dir, dir_len);
+            p += dir_len;
+            i += 5u;
+        } else if (i + 7u <= tlen && memcmp(tpl + i, "@EXTRA@", 7u) == 0) {
+            memcpy(out + p, BT_EXTRA, extra_len);
+            p += extra_len;
+            i += 7u;
+        } else {
+            out[p++] = tpl[i++];
+        }
+    }
+    out[p] = 0;
+    *out_len = p;
+    return out;
 }
 
 static int shim_write_fail(const char *path) {
@@ -209,8 +248,6 @@ static int write_shim(const char *dir, int idx, int no_fallback) {
     struct stat lst;
     if (lstat(path, &lst) == 0 && S_ISLNK(lst.st_mode))
         unlink(path);
-    FILE *fp = fopen(path, "w");
-    if (fp == (FILE *)0) return shim_write_fail(path);
     const char *tpl;
     if (no_fallback)
         tpl = SHIM_NOFALLBACK_TPL;
@@ -218,12 +255,31 @@ static int write_shim(const char *dir, int idx, int no_fallback) {
         tpl = SHIM_FALLBACK_JQ_TPL;
     else
         tpl = SHIM_FALLBACK_TPL;
-    string out = string("");
-    build_script(tpl, TOOLS[idx].standard, TOOLS[idx].blood, dir, &out);
-    size_t written = fwrite(out.c_str(), 1u, out.len(), fp);
-    int close_rc = fclose(fp);
-    if (written != out.len() || close_rc != 0) return shim_write_fail(path);
-    chmod(path, 0755);
+    size_t out_len = 0u;
+    char *out = build_script(tpl, TOOLS[idx].standard, TOOLS[idx].blood, dir,
+                             &out_len);
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+    if (fd < 0) {
+        free(out);
+        return shim_write_fail(path);
+    }
+    size_t pos = 0u;
+    int werr = 0;
+    while (pos < out_len) {
+        ssize_t w = write(fd, out + pos, out_len - pos);
+        if (w < 0) {
+            if (errno == EINTR)
+                continue;
+            werr = 1;
+            break;
+        }
+        pos += (size_t)w;
+    }
+    int chmod_rc = fchmod(fd, 0755);
+    int close_rc = close(fd);
+    free(out);
+    if (werr || pos != out_len || chmod_rc != 0 || close_rc != 0)
+        return shim_write_fail(path);
     return 0;
 }
 

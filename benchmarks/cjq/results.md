@@ -5,7 +5,7 @@ Digest-checked against the Blood original on the same generated corpus (`benchma
 | Binary | Bytes |
 | --- | ---: |
 | Blood bjq 0.1.2 (`bjq`) | 3,020,928 |
-| C+ `cjq` | 317,312 (0.11x) |
+| C+ `cjq` | 317,776 (0.11x) |
 
 Workload: `bjq -c .[] | select(.score >= 90) | {id, name} data.json`
 
@@ -13,8 +13,8 @@ Output SHA-256 (identical for Blood, C+ and `expected.json`): `a4ee6a1fdddf3593e
 
 | Metric | Blood | C+ | C+ / Blood |
 | --- | ---: | ---: | ---: |
-| Median wall time | 25.97 ms | 23.49 ms | 0.91x faster |
-| Peak RSS | 9,216 KiB | 51,296 KiB | 5.57x |
-| Binary size | 3,020,928 bytes | 317,312 bytes | 0.11x |
+| Median wall time | 43.56 ms | 22.27 ms | 0.51x faster |
+| Peak RSS | 9,216 KiB | 6,976 KiB | 0.76x |
+| Binary size | 3,020,928 bytes | 317,776 bytes | 0.11x |
 
-Medians over 11 end-to-end process runs on this Apple Silicon MacBook Pro (macOS arm64); wall time is measured around the process, peak RSS is `ru_maxrss` from `/usr/bin/time -l`. Corpus and methodology: [benchmarks/cli-ports/README.md](../../benchmarks/cli-ports/README.md).
+Medians over 25 end-to-end process runs on this Apple Silicon MacBook Pro (macOS arm64); wall time is measured around the process, peak RSS is `ru_maxrss` from `/usr/bin/time -l`. Corpus and methodology: [benchmarks/cli-ports/README.md](../../benchmarks/cli-ports/README.md).

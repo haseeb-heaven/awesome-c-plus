@@ -64,6 +64,7 @@ class BjVars {
 
 typedef struct {
     BjArena *arena;
+    BjArena *lit_arena;
     BjVars *vars;
     const char *err;
     char errbuf[256];
@@ -151,33 +152,6 @@ static void bj_num_text(const BjValue *v, char *buf, size_t cap) {
         snprintf(buf, cap, "%.17g", d);
 }
 
-static void bj_write_json_str(FILE *fp, const char *s, size_t len) {
-    fputc('"', fp);
-    size_t i;
-    for (i = 0; i < len; i++) {
-        unsigned char c = (unsigned char)s[i];
-        if (c == '"')
-            fputs("\\\"", fp);
-        else if (c == '\\')
-            fputs("\\\\", fp);
-        else if (c == '\b')
-            fputs("\\b", fp);
-        else if (c == '\f')
-            fputs("\\f", fp);
-        else if (c == '\n')
-            fputs("\\n", fp);
-        else if (c == '\r')
-            fputs("\\r", fp);
-        else if (c == '\t')
-            fputs("\\t", fp);
-        else if (c < 0x20u)
-            fprintf(fp, "\\u%04x", (unsigned)c);
-        else
-            fputc((int)c, fp);
-    }
-    fputc('"', fp);
-}
-
 typedef struct {
     FILE *fp;
     BjArena *arena;
@@ -185,17 +159,95 @@ typedef struct {
     int sort_keys;
     char unit[16];
     size_t unit_len;
+    char outbuf[65536];
+    size_t outlen;
+    int failed;
 } BjWriter;
 
+static void bj_w_flush(BjWriter *w) {
+    if (w->outlen > 0u) {
+        size_t wrote = fwrite(w->outbuf, 1u, w->outlen, w->fp);
+        if (wrote != w->outlen)
+            w->failed = 1;
+        w->outlen = 0u;
+    }
+}
+
+static void bj_w_write(BjWriter *w, const char *p, size_t n) {
+    while (n > 0u) {
+        size_t room = sizeof(w->outbuf) - w->outlen;
+        size_t take = n < room ? n : room;
+        if (take > 0u)
+            memcpy(w->outbuf + w->outlen, p, take);
+        w->outlen += take;
+        p += take;
+        n -= take;
+        if (w->outlen == sizeof(w->outbuf))
+            bj_w_flush(w);
+    }
+}
+
+static void bj_w_putc(BjWriter *w, int c) {
+    if (w->outlen == sizeof(w->outbuf))
+        bj_w_flush(w);
+    w->outbuf[w->outlen++] = (char)c;
+}
+
+static void bj_w_cstr(BjWriter *w, const char *s) {
+    bj_w_write(w, s, strlen(s));
+}
+
 static void bj_indent(BjWriter *w, int depth) {
+    int d;
     if (w->unit_len == 0u)
         return;
-    int d;
-    for (d = 0; d < depth; d++) {
-        size_t i;
-        for (i = 0; i < w->unit_len; i++)
-            fputc((int)w->unit[i], w->fp);
+    for (d = 0; d < depth; d++)
+        bj_w_write(w, w->unit, w->unit_len);
+}
+
+static void bj_write_json_str(BjWriter *w, const char *s, size_t len) {
+    size_t i = 0;
+    size_t start = 0;
+    bj_w_putc(w, '"');
+    while (i < len) {
+        unsigned char c = (unsigned char)s[i];
+        if (c != '"' && c != '\\' && c >= 0x20u) {
+            i++;
+            continue;
+        }
+        if (i > start)
+            bj_w_write(w, s + start, i - start);
+        if (c == '"')
+            bj_w_write(w, "\\\"", 2u);
+        else if (c == '\\')
+            bj_w_write(w, "\\\\", 2u);
+        else if (c == '\b')
+            bj_w_write(w, "\\b", 2u);
+        else if (c == '\f')
+            bj_w_write(w, "\\f", 2u);
+        else if (c == '\n')
+            bj_w_write(w, "\\n", 2u);
+        else if (c == '\r')
+            bj_w_write(w, "\\r", 2u);
+        else if (c == '\t')
+            bj_w_write(w, "\\t", 2u);
+        else {
+            char esc[8];
+            static const char *hexd = "0123456789abcdef";
+            esc[0] = '\\';
+            esc[1] = 'u';
+            esc[2] = '0';
+            esc[3] = '0';
+            esc[4] = hexd[(c >> 4) & 0xfu];
+            esc[5] = hexd[c & 0xfu];
+            bj_w_write(w, esc, 6u);
+        }
+        i++;
+        start = i;
     }
+    if (len > start)
+        bj_w_write(w, s + start, len - start);
+    bj_w_putc(w, '"');
 }
 
 static int bj_key_before(const BjValue *obj, size_t a, size_t b) {
@@ -210,48 +262,48 @@ static int bj_key_before(const BjValue *obj, size_t a, size_t b) {
 
 static void bj_write_value(BjWriter *w, const BjValue *v, int depth) {
     if (v->type == BJ_NULL) {
-        fputs("null", w->fp);
+        bj_w_cstr(w, "null");
         return;
     }
     if (v->type == BJ_BOOL) {
-        fputs(v->boolean ? "true" : "false", w->fp);
+        bj_w_cstr(w, v->boolean ? "true" : "false");
         return;
     }
     if (v->type == BJ_NUM) {
         char nb[512];
         bj_num_text(v, nb, sizeof(nb));
-        fputs(nb, w->fp);
+        bj_w_cstr(w, nb);
         return;
     }
     if (v->type == BJ_STR) {
-        bj_write_json_str(w->fp, v->str, v->len);
+        bj_write_json_str(w, v->str, v->len);
         return;
     }
     if (v->type == BJ_ARR) {
         if (v->count == 0u) {
-            fputs("[]", w->fp);
+            bj_w_cstr(w, "[]");
             return;
         }
-        fputc('[', w->fp);
+        bj_w_putc(w, '[');
         size_t i;
         for (i = 0; i < v->count; i++) {
             if (i > 0u)
-                fputc(',', w->fp);
+                bj_w_putc(w, ',');
             if (!w->compact) {
-                fputc('\n', w->fp);
+                bj_w_putc(w, '\n');
                 bj_indent(w, depth + 1);
             }
             bj_write_value(w, v->items[i], depth + 1);
         }
         if (!w->compact) {
-            fputc('\n', w->fp);
+            bj_w_putc(w, '\n');
             bj_indent(w, depth);
         }
-        fputc(']', w->fp);
+        bj_w_putc(w, ']');
         return;
     }
     if (v->count == 0u) {
-        fputs("{}", w->fp);
+        bj_w_cstr(w, "{}");
         return;
     }
     BjArena *warena = w->arena;
@@ -270,26 +322,26 @@ static void bj_write_value(BjWriter *w, const BjValue *v, int depth) {
             order[j] = cur;
         }
     }
-    fputc('{', w->fp);
+    bj_w_putc(w, '{');
     for (i = 0; i < v->count; i++) {
         size_t k = order[i];
         if (i > 0u)
-            fputc(',', w->fp);
+            bj_w_putc(w, ',');
         if (!w->compact) {
-            fputc('\n', w->fp);
+            bj_w_putc(w, '\n');
             bj_indent(w, depth + 1);
         }
-        bj_write_json_str(w->fp, v->members[k].key, v->members[k].klen);
-        fputc(':', w->fp);
+        bj_write_json_str(w, v->members[k].key, v->members[k].klen);
+        bj_w_putc(w, ':');
         if (!w->compact)
-            fputc(' ', w->fp);
+            bj_w_putc(w, ' ');
         bj_write_value(w, v->members[k].val, depth + 1);
     }
     if (!w->compact) {
-        fputc('\n', w->fp);
+        bj_w_putc(w, '\n');
         bj_indent(w, depth);
     }
-    fputc('}', w->fp);
+    bj_w_putc(w, '}');
 }
 
 static void bj_run_fail(BjRun *rt, const char *fmt, const char *a,
@@ -708,30 +760,32 @@ static void bj_eval_call(BjRun *rt, BjQuery *q, BjValue *in, BjList *out) {
 }
 
 static BjValue *bj_lit_value(BjRun *rt, BjQuery *q) {
+    BjArena *la = rt->lit_arena != (BjArena *)0 ? rt->lit_arena : rt->arena;
     if (q->lit != (BjValue *)0)
         return q->lit;
     if (q->lit_type == BQ_LIT_NULL)
-        q->lit = bj_make_null(rt->arena);
+        q->lit = bj_make_null(la);
     else if (q->lit_type == BQ_LIT_BOOL)
-        q->lit = bj_make_bool(rt->arena, q->boolean);
+        q->lit = bj_make_bool(la, q->boolean);
     else if (q->lit_type == BQ_LIT_NUM) {
-        q->lit = bj_make_num(rt->arena, q->num);
+        q->lit = bj_make_num(la, q->num);
         q->lit->str = q->raw;
         q->lit->len = q->raw_len;
     } else {
-        q->lit = bj_make_str(rt->arena, q->name, q->name_len);
+        q->lit = bj_make_str(la, q->name, q->name_len);
     }
     return q->lit;
 }
 
 static BjValue *bj_bool_value(BjRun *rt, int b) {
+    BjArena *la = rt->lit_arena != (BjArena *)0 ? rt->lit_arena : rt->arena;
     if (b) {
         if (rt->v_true == (BjValue *)0)
-            rt->v_true = bj_make_bool(rt->arena, 1);
+            rt->v_true = bj_make_bool(la, 1);
         return rt->v_true;
     }
     if (rt->v_false == (BjValue *)0)
-        rt->v_false = bj_make_bool(rt->arena, 0);
+        rt->v_false = bj_make_bool(la, 0);
     return rt->v_false;
 }
 
@@ -890,6 +944,15 @@ static int bj_eval_one(BjRun *rt, BjQuery *q, BjValue *in, BjValue **out) {
         *out = obj;
         return 1;
     }
+    if (q->kind == BQ_PIPE) {
+        BjValue *mid = (BjValue *)0;
+        int rc = bj_eval_one(rt, q->a, in, &mid);
+        if (rc != 1)
+            return rc;
+        if (rt->err != (const char *)0)
+            return 1;
+        return bj_eval_one(rt, q->b, mid, out);
+    }
     return 0;
 }
 
@@ -946,6 +1009,18 @@ static void bj_eval(BjRun *rt, BjQuery *q, BjValue *in, BjList *out) {
         }
         bj_list_push(rt->arena, out, v);
         return;
+    }
+    if (q->kind == BQ_PIPE) {
+        BjValue *one = (BjValue *)0;
+        int one_rc = bj_eval_one(rt, q, in, &one);
+        if (rt->err != (const char *)0)
+            return;
+        if (one_rc == 1) {
+            bj_list_push(rt->arena, out, one);
+            return;
+        }
+        if (one_rc == 2)
+            return;
     }
     if (q->kind == BQ_PIPE) {
         BjList left;
@@ -1051,7 +1126,7 @@ static void bj_emit_value(BjRun *rt, BjWriter *w, BjValue *v, int raw_strings,
                           int *last_truthy, int *had_output) {
     if (v->type == BJ_STR && raw_strings) {
         if (v->len > 0u)
-            fwrite(v->str, 1u, v->len, w->fp);
+            bj_w_write(w, v->str, v->len);
     } else {
         bj_write_value(w, v, 0);
     }
