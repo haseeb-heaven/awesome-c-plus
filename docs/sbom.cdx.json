@@ -1,10 +1,10 @@
 {
   "bomFormat": "CycloneDX",
   "specVersion": "1.5",
-  "serialNumber": "urn:uuid:c176f5bf-4f80-50bb-94ac-808dbe2b615d",
+  "serialNumber": "urn:uuid:9142e4f2-9a39-5ce3-9277-03d0ff9b428c",
   "version": 1,
   "metadata": {
-    "timestamp": "2026-12-27T08:55:30+05:30",
+    "timestamp": "2026-12-27T08:57:30+05:30",
     "tools": {
       "components": [
         {
@@ -18,7 +18,7 @@
       "type": "application",
       "bom-ref": "awesome-c-plus",
       "name": "awesome-c-plus",
-      "version": "d52765a086c5",
+      "version": "996749e54e17",
       "licenses": [
         {
           "license": {
@@ -40,7 +40,7 @@
       },
       {
         "name": "cplus:project-count",
-        "value": "78"
+        "value": "79"
       },
       {
         "name": "cplus:licence-note",
@@ -1110,6 +1110,29 @@
         {
           "name": "cplus:path",
           "value": "apps/cmemcached"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:cmemprof",
+      "name": "cmemprof",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/cmemprof"
         },
         {
           "name": "cplus:licence-source",
@@ -2213,6 +2236,7 @@
         "project:clsp",
         "project:cmc",
         "project:cmemcached",
+        "project:cmemprof",
         "project:cnginx",
         "project:cobs",
         "project:cody",
@@ -2466,6 +2490,12 @@
     },
     {
       "ref": "project:cmemcached",
+      "dependsOn": [
+        "component:cplus-sdk"
+      ]
+    },
+    {
+      "ref": "project:cmemprof",
       "dependsOn": [
         "component:cplus-sdk"
       ]
