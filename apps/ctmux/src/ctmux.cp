@@ -6,7 +6,7 @@
  * (ctmux --server) keeps the ptys alive across detach/attach; clients talk
  * to it over a Unix domain socket.
  *
- * Build:  ./build.sh            (c+ build src/ctmux.cp --release ...)
+ * Build:  ./build.sh            (c+ src/ctmux.cp --release ...)
  * Run:    ./bin/ctmux --help
  */
 #include <ctype.h>
@@ -165,26 +165,31 @@ static int write_all(int fd, const char *data, size_t len) {
 }
 
 /* Encode a Unicode code point into UTF-8. Returns the byte count. */
+static void utf8_store(char *out, int idx, uint32_t v) {
+    unsigned char b = (unsigned char)v;
+    memcpy(out + idx, &b, 1);
+}
+
 static int utf8_encode(uint32_t cp, char *out) {
     if (cp < 0x80u) {
-        out[0] = (char)cp;
+        utf8_store(out, 0, cp);
         return 1;
     }
     if (cp < 0x800u) {
-        out[0] = (char)(0xC0u | (cp >> 6));
-        out[1] = (char)(0x80u | (cp & 0x3Fu));
+        utf8_store(out, 0, 0xC0u | (cp >> 6));
+        utf8_store(out, 1, 0x80u | (cp & 0x3Fu));
         return 2;
     }
     if (cp < 0x10000u) {
-        out[0] = (char)(0xE0u | (cp >> 12));
-        out[1] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
-        out[2] = (char)(0x80u | (cp & 0x3Fu));
+        utf8_store(out, 0, 0xE0u | (cp >> 12));
+        utf8_store(out, 1, 0x80u | ((cp >> 6) & 0x3Fu));
+        utf8_store(out, 2, 0x80u | (cp & 0x3Fu));
         return 3;
     }
-    out[0] = (char)(0xF0u | (cp >> 18));
-    out[1] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
-    out[2] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
-    out[3] = (char)(0x80u | (cp & 0x3Fu));
+    utf8_store(out, 0, 0xF0u | (cp >> 18));
+    utf8_store(out, 1, 0x80u | ((cp >> 12) & 0x3Fu));
+    utf8_store(out, 2, 0x80u | ((cp >> 6) & 0x3Fu));
+    utf8_store(out, 3, 0x80u | (cp & 0x3Fu));
     return 4;
 }
 
@@ -327,7 +332,7 @@ static void pane_hist_push(Pane *p, const Cell *row) {
         uint32_t ch = row[x].ch;
         if (ch == 0u)
             ch = (uint32_t)' ';
-        n += utf8_encode(ch, buf + n);
+        n += utf8_encode(ch, &buf[n]);
     }
     while (n > 0 && buf[n - 1] == ' ')
         n--;
@@ -548,7 +553,7 @@ static int pane_row_text(Pane *p, int y, char *out, int outsz) {
         uint32_t ch = p->cells[y * p->width + x].ch;
         if (ch == 0u)
             ch = (uint32_t)' ';
-        n += utf8_encode(ch, line + n);
+        n += utf8_encode(ch, &line[n]);
     }
     while (n > 0 && line[n - 1] == ' ')
         n--;
@@ -1404,7 +1409,7 @@ static void pane_kill(Pane *p) {
         p->master = -1;
     }
     if (p->pid > 0) {
-        int status;
+        int status = 0;
         int i;
         kill(p->pid, SIGHUP);
         kill(p->pid, SIGTERM);
@@ -2302,7 +2307,7 @@ static void frame_emit_text(SessionState *s, OutBuf *o) {
         int n = 0;
         for (x = 0; x < s->frame_w && n < (int)sizeof(line) - 8; x++) {
             Cell *c = &s->frame[y * s->frame_w + x];
-            n += utf8_encode(c->ch != 0u ? c->ch : (uint32_t)' ', line + n);
+            n += utf8_encode(c->ch != 0u ? c->ch : (uint32_t)' ', &line[n]);
         }
         while (n > 0 && line[n - 1] == ' ')
             n--;
@@ -3043,7 +3048,7 @@ static void server_read_pane(SessionState *s, int wslot, int pslot) {
 static int read_line_fd(int fd, char *line, int max) {
     int len = 0;
     while (len < max - 1) {
-        char c;
+        char c = 0;
         ssize_t n = read(fd, &c, 1);
         if (n <= 0)
             return -1;
@@ -3319,7 +3324,7 @@ static void server_run(SessionState *s) {
             }
         }
         /* reap exited children */
-        int status;
+        int status = 0;
         pid_t wp;
         while ((wp = waitpid(-1, &status, WNOHANG)) > 0) {
             for (i = 0; i < MAX_WINDOWS; i++) {
@@ -3469,7 +3474,7 @@ static int start_server(const char *name, int cols, int rows) {
             close(fd);
             return 0;
         }
-        int st;
+        int st = 0;
         pid_t wp = waitpid(pid, &st, WNOHANG);
         if (wp == pid)
             return -1;
@@ -3555,7 +3560,7 @@ static int client_attach(const char *name) {
     char line[256];
     int li = 0;
     while (li < 255) {
-        char c;
+        char c = 0;
         ssize_t n = read(fd, &c, 1);
         if (n <= 0)
             break;
@@ -4011,15 +4016,14 @@ static int cmd_ls(void) {
     struct dirent *de;
     int count = 0;
     while ((de = readdir(d)) != (struct dirent *)0) {
-        size_t len = strlen(de->d_name);
+        int len = (int)strlen(de->d_name);
         if (len < 6 || strcmp(de->d_name + len - 5, ".sock") != 0)
             continue;
         char name[64];
-        size_t nlen = len - 5;
-        if (nlen >= sizeof name)
+        int nlen = len - 5;
+        if (nlen >= (int)sizeof name)
             continue;
-        memcpy(name, de->d_name, nlen);
-        name[nlen] = '\0';
+        snprintf(name, sizeof name, "%.*s", nlen, de->d_name);
         OutBuf resp;
         ob_init(&resp);
         if (request_session(name, "INFO\n", 5, &resp) == 0 && resp.len > 0) {
@@ -4045,15 +4049,14 @@ static int cmd_kill_server(void) {
         return 0;
     struct dirent *de;
     while ((de = readdir(d)) != (struct dirent *)0) {
-        size_t len = strlen(de->d_name);
+        int len = (int)strlen(de->d_name);
         if (len < 6 || strcmp(de->d_name + len - 5, ".sock") != 0)
             continue;
         char name[64];
-        size_t nlen = len - 5;
-        if (nlen >= sizeof name)
+        int nlen = len - 5;
+        if (nlen >= (int)sizeof name)
             continue;
-        memcpy(name, de->d_name, nlen);
-        name[nlen] = '\0';
+        snprintf(name, sizeof name, "%.*s", nlen, de->d_name);
         OutBuf resp;
         ob_init(&resp);
         request_session(name, "KILL\n", 5, &resp);
@@ -4191,7 +4194,7 @@ int main(int argc, char **argv) {
         return server_main(argv[2], atoi(argv[3]), atoi(argv[4]));
     }
     if (argc >= 2 && (strcmp(argv[1], "--version") == 0 || strcmp(argv[1], "-V") == 0)) {
-        printf("ctmux %s (Modern C+, C+ 0.3.3-alpha)\n", CTMUX_VERSION);
+        printf("ctmux %s (Modern C+, C+ 0.4.0-alpha)\n", CTMUX_VERSION);
         return 0;
     }
     if (argc >= 2 && (strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0)) {
@@ -4209,7 +4212,7 @@ int main(int argc, char **argv) {
 
     char cmd[64];
     cmd[0] = '\0';
-    char target[64];
+    static char target[64];
     strncpy(target, "main", sizeof target - 1);
     target[sizeof target - 1] = '\0';
     int detached = 0;

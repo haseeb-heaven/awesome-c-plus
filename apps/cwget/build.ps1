@@ -1,8 +1,8 @@
 # Build cwget on Windows with the C+ Windows SDK.
 #
 # Status: cwget is written against POSIX (pthreads, pwrite, ftruncate, isatty)
-# and libcurl.  C+ 0.4.0-alpha ships no Windows compiler binary, so this script
-# is a documented best-effort build: it compiles when a c+ executable and a
+# and libcurl. The C+ 0.4.0-alpha release ships Windows compiler archives, so
+# this script is a documented best-effort build: it compiles when c+.exe and a
 # libcurl import library (vcpkg or the curl-for-win package) are available,
 # and otherwise exits with a clear message instead of producing a broken
 # binary.
@@ -46,7 +46,7 @@ $mode = if ($Debug) { "--debug" } else { "--release --sanitize=none" }
 New-Item -ItemType Directory -Force -Path "$ProjectDir\bin" | Out-Null
 $out = "$ProjectDir\bin\cwget.exe"
 $argsList = @(
-    "build", "$ProjectDir\src\cwget.cp"
+    "$ProjectDir\src\cwget.cp"
 ) + ($mode -split " ") + @(
     "--default", "--no-werror", "-I", "$ProjectDir\src", "-o", $out, "--",
     "-L$curlLib", "-lcurl", "-lws2_32", "-lm"

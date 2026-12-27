@@ -65,7 +65,7 @@ verify: ok (1 edits, 56 nodes reused, 0 full reparses)
 
 ## Build
 
-macOS / Linux (C+ 0.3.3-alpha):
+macOS / Linux (C+ 0.4.0-alpha):
 
 ```sh
 cd apps/ctreesitter
@@ -252,7 +252,7 @@ and 12 fields; `ctreesitter grammars --json` reports live counts.
 ## Benchmarks
 
 Measured with `python3 benchmarks/ctreesitter/bench.py` on this Apple Silicon
-MacBook Pro (arm64, macOS) using the C+ v0.3.3-alpha `--release` binary. The
+MacBook Pro (arm64, macOS) using the C+ v0.4.0-alpha `--release` binary. The
 script builds deterministic corpora (6,000 JSON records ≈ 0.8 MB; 1,200 C
 functions ≈ 0.4 MB), runs repeated full parses, applies local edits inside
 identifier/number/string tokens, and compares JSON with CPython's

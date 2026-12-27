@@ -43,7 +43,6 @@
 #include <arpa/inet.h>
 
 #include <cplus/cplus.h>
-#include "stdlib/error.hp"
 
 #define CPROM_VERSION "0.1.0"
 
@@ -91,7 +90,7 @@ static void cstr_copy(char *dst, size_t cap, const char *src) {
 
 static CPLUS_NULLABLE char *cstr_dup(const char *s) {
     size_t n = strlen(s);
-    char *p = (char *)stdlib_alloc(n + 1);
+    char *p = (char *)malloc(n + 1);
     if (p == NULL) return NULL;
     memcpy(p, s, n + 1);
     return p;
@@ -114,7 +113,7 @@ static int sb_reserve(SBuf *b, size_t extra) {
     if (b->len + extra + 1 <= b->cap) return 0;
     size_t next = b->cap ? b->cap : 256;
     while (next < b->len + extra + 1) next *= 2;
-    char *grown = (char *)stdlib_realloc(b->data, next);
+    char *grown = (char *)realloc(b->data, next);
     if (grown == NULL) return -1;
     b->data = grown;
     b->cap = next;
@@ -154,10 +153,18 @@ static void write_stdout(const char *data, size_t len) {
 }
 
 static void sb_free(SBuf *b) {
-    if (b->data != NULL) stdlib_release(b->data);
+    if (b->data != NULL) free(b->data);
     b->data = NULL;
     b->len = 0;
     b->cap = 0;
+}
+
+static char *sb_take(SBuf *b) {
+    char *r = b->data;
+    b->data = NULL;
+    b->len = 0;
+    b->cap = 0;
+    return r;
 }
 
 static void sb_reset(SBuf *b) {
@@ -199,11 +206,11 @@ static int parse_duration_ms(const char *s, int64_t *out) {
 }
 
 /* parse a float the way the exposition format allows (NaN, +Inf, -Inf) */
-static int parse_float_strict(const char *s, size_t n, double *out) {
-    if (n == 0 || n >= 64) return -1;
+static int parse_float_strict(const char *s, size_t len, double *out) {
+    if (len == 0 || len >= 64) return -1;
     char tmp[64];
-    memcpy(tmp, s, n);
-    tmp[n] = 0;
+    memcpy(tmp, s, len);
+    tmp[len] = 0;
     if (strcmp(tmp, "NaN") == 0 || strcmp(tmp, "nan") == 0) { *out = NAN; return 0; }
     if (strcmp(tmp, "+Inf") == 0 || strcmp(tmp, "Inf") == 0 || strcmp(tmp, "inf") == 0) { *out = INFINITY; return 0; }
     if (strcmp(tmp, "-Inf") == 0 || strcmp(tmp, "-inf") == 0) { *out = -INFINITY; return 0; }
@@ -647,7 +654,7 @@ static int tsdb_intern(Tsdb *db, const char *name, const Label *labels, int nlab
     cstr_copy(s->canon, sizeof(s->canon), canon);
     s->hash = h;
     s->cap = db->retention;
-    s->samples = (Sample *)stdlib_alloc((size_t)s->cap * sizeof(Sample));
+    s->samples = (Sample *)malloc((size_t)s->cap * sizeof(Sample));
     if (s->samples == NULL) return -1;
     db->nseries++;
     int mask = HASH_SLOTS - 1;
@@ -1263,18 +1270,19 @@ static int eval_selector_instant(Tsdb *db, const Expr *e, int64_t t_ms, QVec *ou
     for (int i = 0; i < db->nseries; i++) {
         Series *s = &db->series[i];
         if (!s->used || !series_matches(s, e)) continue;
-    CPLUS_NULLABLE const Sample *hit = NULL;
+    int have_hit = 0;
+        double hit_value = 0;
         for (int k = s->count - 1; k >= 0; k--) {
             const Sample *sm = series_sample(s, k);
             if (sm->ts <= t_eff) {
-                if (sm->ts >= t_eff - LOOKBACK_MS) hit = sm;
+                if (sm->ts >= t_eff - LOOKBACK_MS) { have_hit = 1; hit_value = sm->value; }
                 break;
             }
         }
-        if (hit == NULL) continue;
+        if (!have_hit) continue;
         if (out->n >= MAX_QVEC) break;
         QS *q = &out->items[out->n++];
-        qs_from_labels(q, s->labels, s->nlabels, hit->value, 1);
+        qs_from_labels(q, s->labels, s->nlabels, hit_value, 1);
     }
     return 0;
 }
@@ -1598,7 +1606,7 @@ typedef struct HttpResp {
 } HttpResp;
 
 static void http_resp_free(HttpResp *r) {
-    if (r->body != NULL) stdlib_release(r->body);
+    if (r->body != NULL) free(r->body);
     r->body = NULL;
     r->body_len = 0;
 }
@@ -2234,7 +2242,7 @@ static void scrape_target(App *app, int idx) {
     int ok = 0;
     int samples = 0;
     int64_t scrape_ts = t_start;
-    FamilyInfo *families = (FamilyInfo *)stdlib_alloc(sizeof(FamilyInfo) * MAX_FAMILIES);
+    FamilyInfo *families = (FamilyInfo *)malloc(sizeof(FamilyInfo) * MAX_FAMILIES);
     if (families == NULL) {
         cstr_copy(errbuf, sizeof(errbuf), "out of memory");
     } else {
@@ -2249,11 +2257,11 @@ static void scrape_target(App *app, int idx) {
         } else {
             ParseStats pst;
             char perr[256];
-            FamilyInfo *valfam = (FamilyInfo *)stdlib_alloc(sizeof(FamilyInfo) * MAX_FAMILIES);
+            FamilyInfo *valfam = (FamilyInfo *)malloc(sizeof(FamilyInfo) * MAX_FAMILIES);
             int valid = 0;
             if (valfam != NULL) {
                 valid = parse_exposition(resp.body, resp.body_len, sink_noop, &g_noop_ctx, valfam, &pst, perr, sizeof(perr)) == 0;
-                stdlib_release(valfam);
+                free(valfam);
             } else {
                 cstr_copy(perr, sizeof(perr), "out of memory");
             }
@@ -2279,7 +2287,7 @@ static void scrape_target(App *app, int idx) {
             }
             http_resp_free(&resp);
         }
-        stdlib_release(families);
+        free(families);
     }
 
     double duration_s = (double)(now_ms() - t_start) / 1000.0;
@@ -2571,8 +2579,8 @@ static int api_query(App *app, const char *expr_src, int64_t t_ms, int range_mod
                     if (q->nlabels > 0) memcpy(row->labels, q->labels, (size_t)q->nlabels * sizeof(Label));
                     row->cap = nsteps;
                     row->n = 0;
-                    row->vals = (double *)stdlib_alloc((size_t)nsteps * sizeof(double));
-                    row->tss = (int64_t *)stdlib_alloc((size_t)nsteps * sizeof(int64_t));
+                    row->vals = (double *)malloc((size_t)nsteps * sizeof(double));
+                    row->tss = (int64_t *)malloc((size_t)nsteps * sizeof(int64_t));
                     if (row->vals == NULL || row->tss == NULL) { row->cap = 0; continue; }
                 }
                 MatrixRow *row = &g_rows[ri];
@@ -2611,8 +2619,8 @@ static int api_query(App *app, const char *expr_src, int64_t t_ms, int range_mod
         }
         for (int i = 0; i < nrows; i++) {
             MatrixRow *row = &g_rows[i];
-            if (row->vals != NULL) stdlib_release(row->vals);
-            if (row->tss != NULL) stdlib_release(row->tss);
+            if (row->vals != NULL) free(row->vals);
+            if (row->tss != NULL) free(row->tss);
             row->vals = NULL;
             row->tss = NULL;
         }
@@ -3136,7 +3144,7 @@ static void dispatch_request(App *app, HttpReq *rq, SBuf *out) {
     } else if (strcmp(path, "/api/v1/status/tsdb") == 0) {
         handle_tsdb_status(app, &body, &status);
     } else if (strcmp(path, "/api/v1/status/buildinfo") == 0) {
-        sb_appendf(&body, "{\"status\":\"success\",\"data\":{\"version\":\"%s\",\"revision\":\"\",\"branch\":\"\",\"buildUser\":\"cprometheus\",\"buildDate\":\"\",\"goVersion\":\"c+ 0.3.3-alpha\"}}\n", CPROM_VERSION);
+        sb_appendf(&body, "{\"status\":\"success\",\"data\":{\"version\":\"%s\",\"revision\":\"\",\"branch\":\"\",\"buildUser\":\"cprometheus\",\"buildDate\":\"\",\"goVersion\":\"c+ 0.4.0-alpha\"}}\n", CPROM_VERSION);
     } else {
         char msg[256];
         snprintf(msg, sizeof(msg), "path not found: %s", path);
@@ -3545,7 +3553,7 @@ static int sink_collect(void *ctx, const char *name, const Label *labels, int nl
     if (ol->n == ol->cap) {
         int next = ol->cap ? ol->cap * 2 : 64;
         if (next > MAX_SCRAPE_OUT) next = MAX_SCRAPE_OUT;
-        OutSample *grown = (OutSample *)stdlib_realloc(ol->items, (size_t)next * sizeof(OutSample));
+        OutSample *grown = (OutSample *)realloc(ol->items, (size_t)next * sizeof(OutSample));
         if (grown == NULL) return 0;
         ol->items = grown;
         ol->cap = next;
@@ -3562,7 +3570,7 @@ static int sink_collect(void *ctx, const char *name, const Label *labels, int nl
 }
 
 static void outlist_free(OutList *ol) {
-    if (ol->items != NULL) stdlib_release(ol->items);
+    if (ol->items != NULL) free(ol->items);
     ol->items = NULL;
     ol->n = 0;
     ol->cap = 0;
@@ -3639,7 +3647,7 @@ static CPLUS_NULLABLE char *read_all_stream(FILE *f, size_t *out_len) {
         if (b.len > 64L * 1024L * 1024L) { sb_free(&b); return NULL; }
     }
     *out_len = b.len;
-    return b.data;
+    return sb_take(&b);
 }
 
 static int cmd_parse(int argc, char **argv) {
@@ -3683,7 +3691,7 @@ static int cmd_parse(int argc, char **argv) {
         else fprintf(stderr, "cprometheus parse: read failed or input too large\n");
         return 1;
     }
-    FamilyInfo *families = (FamilyInfo *)stdlib_alloc(sizeof(FamilyInfo) * MAX_FAMILIES);
+    FamilyInfo *families = (FamilyInfo *)malloc(sizeof(FamilyInfo) * MAX_FAMILIES);
     char err[256];
     ParseStats stats;
     OutList ol;
@@ -3705,9 +3713,9 @@ static int cmd_parse(int argc, char **argv) {
     } else {
         fprintf(stderr, "cprometheus parse: %s: %s\n", source, err);
     }
-    if (families != NULL) stdlib_release(families);
+    if (families != NULL) free(families);
     outlist_free(&ol);
-    stdlib_release(data);
+    free(data);
     return rc;
 }
 
@@ -3771,7 +3779,7 @@ static int cmd_scrape(int argc, char **argv) {
         http_resp_free(&resp);
         return 1;
     }
-    FamilyInfo *families = (FamilyInfo *)stdlib_alloc(sizeof(FamilyInfo) * MAX_FAMILIES);
+    FamilyInfo *families = (FamilyInfo *)malloc(sizeof(FamilyInfo) * MAX_FAMILIES);
     char err[256];
     ParseStats stats;
     OutList ol;
@@ -3802,7 +3810,7 @@ static int cmd_scrape(int argc, char **argv) {
     } else {
         fprintf(stderr, "cprometheus scrape: %s: %s\n", url, err);
     }
-    if (families != NULL) stdlib_release(families);
+    if (families != NULL) free(families);
     outlist_free(&ol);
     http_resp_free(&resp);
     return rc;
@@ -3941,12 +3949,13 @@ static int cmd_bench(int argc, char **argv) {
             total++;
         }
     }
-    FamilyInfo *families = (FamilyInfo *)stdlib_alloc(sizeof(FamilyInfo) * MAX_FAMILIES);
+    FamilyInfo *families = (FamilyInfo *)malloc(sizeof(FamilyInfo) * MAX_FAMILIES);
     ParseStats pst;
     char err[256];
     if (families == NULL || parse_exposition(text.data, text.len, sink_noop, &g_noop_ctx, families, &pst, err, sizeof(err)) != 0) {
         fprintf(stderr, "cprometheus bench: generated exposition failed to parse: %s\n", err);
-        if (families != NULL) stdlib_release(families);
+        if (families != NULL) free(families);
+        families = NULL;
         sb_free(&text);
         return 1;
     }
@@ -3957,7 +3966,7 @@ static int cmd_bench(int argc, char **argv) {
 
     int retention = (int)(per_series + 16);
     if (retention > 2048) retention = 2048;
-    Tsdb *db = (Tsdb *)stdlib_alloc(sizeof(Tsdb));
+    Tsdb *db = (Tsdb *)malloc(sizeof(Tsdb));
     memset(db, 0, sizeof(*db));
     tsdb_init(db, retention);
     Label lab[3];
@@ -4024,10 +4033,10 @@ static int cmd_bench(int argc, char **argv) {
     write_stdout(sb_cstr(&jb), jb.len);
     sb_free(&jb);
     for (int i = 0; i < db->nseries; i++) {
-        if (db->series[i].samples != NULL) stdlib_release(db->series[i].samples);
+        if (db->series[i].samples != NULL) free(db->series[i].samples);
     }
-    stdlib_release(db);
-    stdlib_release(families);
+    free(db);
+    free(families);
     sb_free(&text);
     return 0;
 }
@@ -4092,7 +4101,7 @@ static int split_host_port(const char *s, char *host, size_t hcap, int *port) {
 }
 
 static int cmd_serve(int argc, char **argv) {
-    App *app = (App *)stdlib_alloc(sizeof(App));
+    App *app = (App *)malloc(sizeof(App));
     if (app == NULL) { fprintf(stderr, "cprometheus: out of memory\n"); return 2; }
     memset(app, 0, sizeof(*app));
     cstr_copy(app->listen_host, sizeof(app->listen_host), "127.0.0.1");
@@ -4110,13 +4119,13 @@ static int cmd_serve(int argc, char **argv) {
         else if (strcmp(argv[i], "--listen") == 0 && i + 1 < argc) {
             if (split_host_port(argv[++i], app->listen_host, sizeof(app->listen_host), &app->listen_port) != 0) {
                 fprintf(stderr, "cprometheus: bad --listen value\n");
-                stdlib_release(app);
+                free(app);
                 return 2;
             }
         } else if (strncmp(argv[i], "--listen=", 9) == 0) {
             if (split_host_port(argv[i] + 9, app->listen_host, sizeof(app->listen_host), &app->listen_port) != 0) {
                 fprintf(stderr, "cprometheus: bad --listen value\n");
-                stdlib_release(app);
+                free(app);
                 return 2;
             }
         } else if (strcmp(argv[i], "--target") == 0 && i + 1 < argc) {
@@ -4124,28 +4133,28 @@ static int cmd_serve(int argc, char **argv) {
         } else if (strcmp(argv[i], "--scrape-interval") == 0 && i + 1 < argc) {
             if (parse_duration_ms(argv[++i], &app->scrape_interval_ms) != 0 || app->scrape_interval_ms < 100) {
                 fprintf(stderr, "cprometheus: bad --scrape-interval\n");
-                stdlib_release(app);
+                free(app);
                 return 2;
             }
         } else if (strcmp(argv[i], "--scrape-timeout") == 0 && i + 1 < argc) {
             if (parse_duration_ms(argv[++i], &app->scrape_timeout_ms) != 0 || app->scrape_timeout_ms < 100) {
                 fprintf(stderr, "cprometheus: bad --scrape-timeout\n");
-                stdlib_release(app);
+                free(app);
                 return 2;
             }
         } else if (strcmp(argv[i], "--retention-points") == 0 && i + 1 < argc) {
             long r = atol(argv[++i]);
-            if (r < 1 || r > 2048) { fprintf(stderr, "cprometheus: --retention-points must be 1..2048\n"); stdlib_release(app); return 2; }
+            if (r < 1 || r > 2048) { fprintf(stderr, "cprometheus: --retention-points must be 1..2048\n"); free(app); return 2; }
             app->retention = (int)r;
         } else if (strcmp(argv[i], "--verbose") == 0) {
             app->verbose = 1;
         } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
             usage(stdout);
-            stdlib_release(app);
+            free(app);
             return 0;
         } else {
             fprintf(stderr, "cprometheus serve: unknown option '%s'\n", argv[i]);
-            stdlib_release(app);
+            free(app);
             return 2;
         }
     }
@@ -4156,7 +4165,7 @@ static int cmd_serve(int argc, char **argv) {
     if (config_path != NULL) {
         if (load_config(app, config_path, err, sizeof(err)) != 0) {
             fprintf(stderr, "cprometheus: config error: %s\n", err);
-            stdlib_release(app);
+            free(app);
             return 2;
         }
     }
@@ -4164,7 +4173,7 @@ static int cmd_serve(int argc, char **argv) {
         if (add_target(app, "target", targets[i], "/metrics", app->scrape_interval_ms,
                        app->scrape_timeout_ms, g_no_labels, 0, err, sizeof(err)) != 0) {
             fprintf(stderr, "cprometheus: target error: %s\n", err);
-            stdlib_release(app);
+            free(app);
             return 2;
         }
     }
@@ -4174,14 +4183,14 @@ static int cmd_serve(int argc, char **argv) {
         if (add_target(app, "cprometheus", self, "/metrics", app->scrape_interval_ms,
                        app->scrape_timeout_ms, g_no_labels, 0, err, sizeof(err)) != 0) {
             fprintf(stderr, "cprometheus: target error: %s\n", err);
-            stdlib_release(app);
+            free(app);
             return 2;
         }
     }
     if (app->scrape_timeout_ms > app->scrape_interval_ms) app->scrape_timeout_ms = app->scrape_interval_ms;
 
     int lfd = bind_listener(app->listen_host, app->listen_port);
-    if (lfd < 0) { stdlib_release(app); return 1; }
+    if (lfd < 0) { free(app); return 1; }
 
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
@@ -4192,7 +4201,7 @@ static int cmd_serve(int argc, char **argv) {
     if (pthread_create(&th, NULL, scrape_thread, app) != 0) {
         fprintf(stderr, "cprometheus: cannot start scraper thread\n");
         close(lfd);
-        stdlib_release(app);
+        free(app);
         return 1;
     }
     printf("cprometheus %s listening on http://%s:%d  targets=%d scrape_interval=%.3gs retention=%d\n",
@@ -4218,10 +4227,10 @@ static int cmd_serve(int argc, char **argv) {
     printf("cprometheus stopped (%lld scrapes, %lld http requests)\n",
            (long long)app->scrapes_total, (long long)app->http_requests_total);
     for (int i = 0; i < app->db.nseries; i++) {
-        if (app->db.series[i].samples != NULL) stdlib_release(app->db.series[i].samples);
+        if (app->db.series[i].samples != NULL) free(app->db.series[i].samples);
     }
     pthread_mutex_destroy(&app->mu);
-    stdlib_release(app);
+    free(app);
     return 0;
 }
 

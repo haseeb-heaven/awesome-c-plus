@@ -91,8 +91,8 @@ static void ct_collect_spans(CtTree *t, QResults *res, CtSpans *sp) {
         QResult *qr = &res->v[i];
         for (j = 0; j < qr->ncaps; j++) {
             CtNode *nd = &t->nodes[qr->caps[j].node];
-            const char *ansi;
-            int weight;
+            const char *ansi = NULL;
+            int weight = 0;
             ct_style_for(qr->caps[j].name, &ansi, &weight);
             CtSpan s;
             s.start = nd->start;
@@ -192,7 +192,7 @@ static void ct_spans_write_json(CtTree *t, CtSpans *sp, CtBuf *out) {
         CtSpan *s = &sp->v[k];
         if (k > 0)
             ct_buf_putc(out, ',');
-        int sl, sc, el, ec;
+        int sl = 0, sc = 0, el = 0, ec = 0;
         ct_tree_line_col(t, s->start, &sl, &sc);
         ct_tree_line_col(t, s->end, &el, &ec);
         ct_buf_puts(out, "{\"capture\":");

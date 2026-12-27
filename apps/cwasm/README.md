@@ -8,7 +8,7 @@ statistics, and re-encodes any module to a canonical binary.
 
 |  |  |
 | --- | --- |
-| **Language** | Modern C+ (C+ v0.3.3-alpha, safe mode) |
+| **Language** | Modern C+ (C+ v0.4.0-alpha, safe mode) |
 | **Binary** | `apps/cwasm/dist/cwasm-macos-arm64` (release, ~202 KB) |
 | **Tests** | `tests/cwasm/` — 37 tests, 123 subtests (pytest / unittest) |
 | **Benchmarks** | `benchmarks/cwasm/` — measured against Node.js `WebAssembly.validate` |
@@ -69,7 +69,7 @@ statistics, and re-encodes any module to a canonical binary.
 | Threads / atomics (`0xfe` prefix) | ❌ rejected cleanly as unsupported |
 | Multi-memory proposal | ❌ core limit: at most one memory |
 | Exception handling, GC types, tail calls, memory64, component model | ❌ not decoded |
-| Windows native binary | ❌ C+ SDK has no Windows release yet; build with WSL2 |
+| Windows native binary | ⚠️ build.ps1 uses the C+ Windows SDK when `c+.exe` is on PATH; WSL2 remains the verified path |
 
 Known gaps: the validator enforces the core 1.0 rule of a single memory, while
 modern V8 accepts the multi-memory proposal; atomics/threads modules are
@@ -120,9 +120,9 @@ bash apps/cwasm/build.sh            # release build -> bin/cwasm + dist/cwasm-<o
 bash apps/cwasm/build.sh --debug    # debug build
 ```
 
-Windows: the C+ 0.3.3-alpha toolchain has no Windows SDK release yet.
-`apps/cwasm/build.ps1` documents the intended build and exits with a clear
-message; on Windows build inside WSL2 with `wsl bash apps/cwasm/build.sh`.
+Windows: the C+ 0.4.0-alpha release includes Windows x64/arm64 compiler
+archives. `apps/cwasm/build.ps1` builds when `c+.exe` is on PATH; otherwise it
+exits with a clear message, and WSL2 remains a verified fallback (`wsl bash apps/cwasm/build.sh`).
 
 Builds through the repo integration scripts:
 
@@ -200,7 +200,7 @@ wasm_module_free(&m);
 counts, exports and the first function name:
 
 ```sh
-c+ build apps/cwasm/examples/embed.cp --release --default --no-werror --sanitize=none \
+c+ apps/cwasm/examples/embed.cp --release --default --no-werror --sanitize=none \
    -I apps/cwasm/src -o apps/cwasm/bin/cwasm-embed
 ./apps/cwasm/bin/cwasm-embed web/wasm/snake.wasm
 library check: web/wasm/snake.wasm is valid (48 functions, 25 exports)
@@ -252,7 +252,7 @@ The suite builds the binary if needed and covers:
 ## Benchmarks
 
 Measured with `python3 benchmarks/cwasm/bench.py --write` (macOS arm64, C+
-v0.3.3-alpha release build). Full table in
+v0.4.0-alpha release build). Full table in
 [`benchmarks/cwasm/results.md`](../../benchmarks/cwasm/results.md).
 
 Headline: decode + validate the 1 MB corpus (13 `web/wasm` modules + a 1,200-

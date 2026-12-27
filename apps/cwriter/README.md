@@ -8,7 +8,7 @@ A professional desktop document editor written in **Modern C+**: headings, **bol
 
 ## Why C+?
 
-The whole editor is one pipeline written in C+ 0.3.3-alpha (safe mode, no legacy mode): a plain document model, a deterministic paginator driven by real TrueType metrics (`stb_truetype`), and an SDL3 renderer that draws exactly what the exporters emit. Nothing is mocked: the page you see in the window is the same layout the PNG export renders, and every format converter is exercised by the test-suite.
+The whole editor is one pipeline written in C+ 0.4.0-alpha (safe mode, no legacy mode): a plain document model, a deterministic paginator driven by real TrueType metrics (`stb_truetype`), and an SDL3 renderer that draws exactly what the exporters emit. Nothing is mocked: the page you see in the window is the same layout the PNG export renders, and every format converter is exercised by the test-suite.
 
 * `src/cwriter_core.cp` — document model, editing operations, undo/redo, search/replace, statistics, file I/O
 * `src/cwriter_io.cp` — `.cwd` JSON codec, Markdown and HTML importers, Markdown/HTML/RTF/plain-text exporters
@@ -30,7 +30,7 @@ The whole editor is one pipeline written in C+ 0.3.3-alpha (safe mode, no legacy
 
 ## Build and run
 
-Requirements: macOS (arm64) or Linux with the C+ 0.3.3-alpha toolchain, SDL3 development libraries, and a system TrueType font (Georgia/Arial on macOS; DejaVu or Liberation on Linux).
+Requirements: macOS (arm64) or Linux with the C+ 0.4.0-alpha toolchain, SDL3 development libraries, and a system TrueType font (Georgia/Arial on macOS; DejaVu or Liberation on Linux).
 
 ```sh
 export PATH="$HOME/.capy/work/cplus-sdk/bin:$PATH"
@@ -39,7 +39,7 @@ cd apps/cwriter
 ./bin/cwriter samples/welcome.md  # open the editor window
 ```
 
-Linux: install `sdl3` (`pkg-config --cflags sdl3` is used when available) and run `./build.sh`. Windows: not supported by the C+ 0.3.3-alpha toolchain (no Windows `c+` or SDL3 import libraries); `build.ps1` exits non-zero with that explanation. The document core is portable C+ and can be built once a Windows toolchain exists.
+Linux: install `sdl3` (`pkg-config --cflags sdl3` is used when available) and run `./build.sh`. Windows: the C+ 0.4.0-alpha release includes Windows compiler archives, but cwriter needs SDL3 development/import libraries and has no native Windows port; `build.ps1` exits non-zero with that explanation. The document core is portable C+.
 
 Root build: `bash scripts/build-all.sh cwriter` (from the repository root) builds this project and installs the release binary at `apps/cwriter/dist/cwriter-macos-arm64`.
 
@@ -141,7 +141,7 @@ Binary size: `bin/cwriter` is a ~443 KiB release build linking the system SDL3 l
 | RTF export | ✅ | character formatting, alignment, lists, tables; images become placeholders |
 | Non-ASCII text | ⚠️ gap | UTF-8 is preserved through `.cwd`/Markdown/HTML/RTF, but the page view rasterises ASCII only (other bytes render as `?`) |
 | Typography | ⚠️ gap | no kerning, ligatures or right-to-left shaping; one serif family (Georgia, with DejaVu/Liberation fallback) |
-| Windows build | ⚠️ gap | toolchain/SDL3 not available for Windows; `build.ps1` reports this |
+| Windows build | ⚠️ gap | Windows C+ SDK exists, but SDL3 import libs and a Windows port are not provided; `build.ps1` reports this |
 | True printing / PDF | ⚠️ gap | print preview + PNG export only |
 
 ## Screenshots

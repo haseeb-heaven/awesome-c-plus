@@ -70,14 +70,14 @@ The parser is Modern C+ in the default compiler mode (no `--legacy-c`);
 
 ## Build
 
-Toolchain: the C+ compiler `c+` (v0.3.3-alpha). The SDK is expected on `PATH` or at
+Toolchain: the C+ compiler `c+` (v0.4.0-alpha). The SDK is expected on `PATH` or at
 `~/.capy/work/cplus-sdk/bin`.
 
 ```sh
 # macOS / Linux
 ./build.sh            # -> bin/cpython
 # Windows (PowerShell)
-./build.ps1           # -> bin/cpython.exe (C+ v0.3.3-alpha ships a Windows host build)
+./build.ps1           # -> bin/cpython.exe (C+ v0.4.0-alpha ships a Windows host build)
 ```
 
 Only the C standard library is used (`stdio`, `stdlib`, `string`, `time`), so the same

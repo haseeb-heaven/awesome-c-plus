@@ -1,7 +1,7 @@
 # credis
 
 A Redis-compatible in-memory data server written in **Modern C+** (`c+`
-0.3.3-alpha, safe mode). One binary, one thread, one `poll()` loop: RESP2/RESP3
+0.4.0-alpha, safe mode). One binary, one thread, one `poll()` loop: RESP2/RESP3
 wire protocol, strings, lists, hashes, sets and sorted sets, key expiry,
 pub/sub, `MULTI`/`EXEC`/`WATCH` transactions, RDB-style snapshots and an
 append-only file.
@@ -43,14 +43,14 @@ $ redis-cli ZRANGE board 0 -1 WITHSCORES
 ## Build
 
 ```bash
-# macOS / Linux (needs c+ 0.3.3-alpha on PATH or at ~/.capy/work/cplus-sdk/bin/c+)
+# macOS / Linux (needs c+ 0.4.0-alpha on PATH or at ~/.capy/work/cplus-sdk/bin/c+)
 ./build.sh                 # -> bin/credis, dist/credis-macos-arm64 (release)
 ./build.sh --debug         # -> bin/credis (debug, no dist copy)
 ```
 
-Windows: `build.ps1` exits with an explanation — the C+ 0.3.3-alpha release has
-no Windows compiler binary yet (macOS arm64 and Linux x86_64/arm64 only). Build
-under WSL2 with the Linux SDK.
+Windows: `build.ps1` runs when a Windows `c+.exe` (C+ 0.4.0-alpha ships Windows
+x64/arm64 archives) is on PATH, but the server uses POSIX sockets/pthreads and
+is not verified natively on Windows — build under WSL2 with the Linux SDK.
 
 The repo-wide `scripts/build-all.sh credis` does the same thing.
 

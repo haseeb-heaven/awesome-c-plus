@@ -7,7 +7,7 @@ same generated corpus, asserts an identical SHA-256 output digest (also checked 
 
 | Port | Blood original | Workload | Output SHA-256 | Blood ms | C+ ms | C+ vs Blood | Blood RSS | C+ RSS | Blood bytes | C+ bytes |
 | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| ctools | blood-tools 0.2.1 | `shim --all --dir <scratch>` | `3196f2b090498c27` | 39.02 | 3.87 | 0.10x faster | 2,256 KiB | 1,952 KiB | 369,648 | 283,080 |
+| ctools | blood-tools 0.2.1 | `shim --all --dir <scratch>` | `3196f2b090498c27` | 29.47 | 3.63 | 0.12x faster | 2,256 KiB | 1,952 KiB | 369,648 | 283,080 |
 
 Medians over the repeated runs; per-port details in `benchmarks/<port>/results.md`.
 

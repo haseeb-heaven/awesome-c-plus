@@ -13,6 +13,6 @@ if (-not (Get-Command c+ -ErrorAction SilentlyContinue)) {
     exit 1
 }
 New-Item -ItemType Directory -Force -Path bin | Out-Null
-& c+ build src/cpython.cp --release --sanitize=none -o bin/cpython.exe
+& c+ src/cpython.cp --release --sanitize=none -o bin/cpython.exe
 if ($LASTEXITCODE -ne 0) { Write-Error "build failed"; exit $LASTEXITCODE }
 Write-Host "built bin/cpython.exe"

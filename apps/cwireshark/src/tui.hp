@@ -661,7 +661,7 @@ static void tui_draw(TuiState *st) {
 static int tui_read_key(int timeout_ms) {
     fd_set rfds;
     struct timeval tv;
-    unsigned char ch;
+    unsigned char ch = 0;
     FD_ZERO(&rfds);
     FD_SET(STDIN_FILENO, &rfds);
     tv.tv_sec = timeout_ms / 1000;

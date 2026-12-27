@@ -201,7 +201,12 @@ static void qlex_next(QLex *lx) {
             }
             if (n + 2 > cap) {
                 cap *= 2;
-                out = (char *)ct_realloc_or_die(out, cap);
+                char *grown_out = (char *)realloc(out, cap);
+                if (grown_out == NULL) {
+                    fprintf(stderr, "ctreesitter: out of memory\n");
+                    exit(70);
+                }
+                out = grown_out;
             }
             out[n++] = ch;
             i++;
@@ -321,6 +326,7 @@ static void q_parse_postfix(QLex *lx, QPat *p) {
     while (t->type == QT_CAPTURE) {
         q_add_cap(p, t->text);
         free(t->text);
+        t->text = NULL;
         qadvance(lx);
         t = qpeek(lx);
     }
@@ -338,17 +344,20 @@ static int q_parse_predicate(QLex *lx, QPat *p) {
     memset(&pr, 0, sizeof(pr));
     pr.op = q_strdup_n(t->text, strlen(t->text));
     free(t->text);
+    t->text = NULL;
     qadvance(lx);
     t = qpeek(lx);
     if (t->type == QT_CAPTURE) {
         pr.cap = q_strdup_n(t->text, strlen(t->text));
         free(t->text);
+        t->text = NULL;
         qadvance(lx);
     }
     t = qpeek(lx);
     while (t->type == QT_STRING && pr.nargs < 4) {
         pr.args[pr.nargs++] = q_strdup_n(t->text, strlen(t->text));
         free(t->text);
+        t->text = NULL;
         qadvance(lx);
         t = qpeek(lx);
     }
@@ -549,6 +558,7 @@ static QPat *q_parse_pattern(QLex *lx, CtGrammar *g) {
         QPat *p = q_newpat(QP_ANON);
         p->anon_text = q_strdup_n(t->text, strlen(t->text));
         free(t->text);
+        t->text = NULL;
         qadvance(lx);
         q_parse_postfix(lx, p);
         return p;

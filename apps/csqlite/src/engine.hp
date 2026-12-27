@@ -165,9 +165,9 @@ static BTree index_tree(csqlite *db, IndexDef *ix) {
 /* Record encoding: [u8 header_len = ncols+1][type bytes][values]. */
 static void record_encode(Buf *b, const Val *vals, int ncols) {
     b->reset();
-    char hdr[2];
-    hdr[0] = (char)(ncols + 1);
-    b->append_n(hdr, 1);
+    char chdr[2];
+    chdr[0] = (char)(ncols + 1);
+    b->append_n(chdr, 1);
     char types[CSQL_MAX_COLS];
     for (int i = 0; i < ncols; i++) types[i] = (char)vals[i].type;
     b->append_n(types, (size_t)ncols);
@@ -900,6 +900,10 @@ static void eval_string_fn(Expr *e, Expr *arg, EvalCtx *ctx, Val *out, int mode)
     } else {
         chars = xstrdup(" ");
         cn = 1;
+    }
+    if (chars == (char *)0) {
+        free(s);
+        return;
     }
     int a = 0;
     int b = n;
@@ -1651,8 +1655,8 @@ static void plan_access(SelectExec *sx, int depth, Expr *filter) {
         if (c->kind != EX_BINARY) continue;
         int op = c->op;
         if (op != OP_EQ && op != OP_GT && op != OP_GE && op != OP_LT && op != OP_LE) continue;
-        Expr *colside = (Expr *)0;
-        Expr *rhs = (Expr *)0;
+        Expr *colside = c->a;
+        Expr *rhs = c->b;
         int eff_op = op;
         if (c->a->kind == EX_COL && c->a->resolved && c->a->tbl_idx == depth &&
             expr_max_table(c->b) <= depth && !expr_has_agg(c->b)) {
@@ -2003,7 +2007,10 @@ static int exec_join_level(SelectExec *sx, int depth, EvalCtx *ctx) {
         }
         int have_lo = 0;
         int have_hi = 0;
+        int lo_is_gt = 0;
+        int hi_is_lt = 0;
         if (lo_c != (AccessCond *)0) {
+            lo_is_gt = lo_c->op == OP_GT;
             if (expr_eval(lo_c->rhs, ctx, &lo_v) != 0) impossible = 2;
             else {
                 val_apply_affinity(&lo_v, t->cols[ix->cols[neq]].affinity);
@@ -2011,6 +2018,7 @@ static int exec_join_level(SelectExec *sx, int depth, EvalCtx *ctx) {
             }
         }
         if (hi_c != (AccessCond *)0 && impossible == 0) {
+            hi_is_lt = hi_c->op == OP_LT;
             if (expr_eval(hi_c->rhs, ctx, &hi_v) != 0) impossible = 2;
             else {
                 val_apply_affinity(&hi_v, t->cols[ix->cols[neq]].affinity);
@@ -2077,14 +2085,14 @@ static int exec_join_level(SelectExec *sx, int depth, EvalCtx *ctx) {
                     if (bad) break;
                     if (have_lo) {
                         int c = val_compare(&v, &lo_v);
-                        if (c < 0 || (c == 0 && lo_c->op == OP_GT)) {
+                        if (c < 0 || (c == 0 && lo_is_gt)) {
                             bc_next(&cur);
                             continue;
                         }
                     }
                     if (have_hi) {
                         int c = val_compare(&v, &hi_v);
-                        if (c > 0 || (c == 0 && hi_c->op == OP_LT)) break;
+                        if (c > 0 || (c == 0 && hi_is_lt)) break;
                     }
                 }
                 int64_t rowid = (int64_t)get_be64(k + kl - 8);
@@ -2143,15 +2151,13 @@ static int compute_aggregate(SelectExec *sx, Expr *agg, int *order, int s, int e
     rctx.binds = sx->binds;
     rctx.nbinds = sx->nbinds;
     int distinct = agg->distinct;
-    Val *seen = (Val *)0;
+    int seen_cap = e - s;
+    if (seen_cap < 1) seen_cap = 1;
+    Val *seen = (Val *)malloc(sizeof(Val) * (size_t)seen_cap);
+    if (seen == (Val *)0) abort();
+    for (int i = 0; i < seen_cap; i++) val_init(&seen[i]);
     int nseen = 0;
-    if (distinct) {
-        int cap = e - s;
-        if (cap < 1) cap = 1;
-        seen = (Val *)malloc(sizeof(Val) * (size_t)cap);
-        if (seen == (Val *)0) abort();
-        for (int i = 0; i < cap; i++) val_init(&seen[i]);
-    }
+    (void)distinct;
     int is_count = str_ieq(agg->name, "count");
     int is_sum = str_ieq(agg->name, "sum");
     int is_avg = str_ieq(agg->name, "avg");
@@ -2186,6 +2192,7 @@ static int compute_aggregate(SelectExec *sx, Expr *agg, int *order, int s, int e
             continue;
         }
         if (distinct) {
+            if (seen == (Val *)0) continue;
             int dup = 0;
             for (int d = 0; d < nseen; d++) {
                 if (val_compare(&seen[d], &v) == 0) {
@@ -2305,6 +2312,8 @@ static int cmp_rowout(RowOut *a, RowOut *b, int nkeys, const int *desc) {
     }
     return 0;
 }
+
+static void outs_array_release(RowOut **a) { if (a != (RowOut **)0) free(a); }
 
 static void sort_rowouts(RowOut **arr, RowOut **tmp, int n, int nkeys, const int *desc) {
     for (int width = 1; width < n; width *= 2) {
@@ -2463,8 +2472,8 @@ static int select_run(SelectExec *sx, Val ***out_rows, int *out_nrows, char **co
                     for (int i = 0; i < nsrc * stride; i++) val_free(&gkeys[i]);
                     free(gkeys);
                     for (int i = 0; i < nouts; i++) free_rowout(outs[i], ncols, sx->norder);
-                    free(outs);
-                    free(outs_tmp);
+                    outs_array_release(outs);
+                    outs_array_release(outs_tmp);
                     return -1;
                 }
             }
@@ -2508,12 +2517,10 @@ static int select_run(SelectExec *sx, Val ***out_rows, int *out_nrows, char **co
                     else {
                         if (nouts == cap) {
                             int ncap = cap * 2;
-                            RowOut **no = (RowOut **)malloc(sizeof(RowOut *) * (size_t)ncap);
-                            RowOut **nt = (RowOut **)malloc(sizeof(RowOut *) * (size_t)ncap);
-                            if (no == (RowOut **)0 || nt == (RowOut **)0) abort();
-                            memcpy(no, outs, (size_t)nouts * sizeof(RowOut *));
-                            free(outs);
-                            free(outs_tmp);
+                            RowOut **no = (RowOut **)realloc(outs, sizeof(RowOut *) * (size_t)ncap);
+                            if (no == (RowOut **)0) abort();
+                            RowOut **nt = (RowOut **)realloc(outs_tmp, sizeof(RowOut *) * (size_t)ncap);
+                            if (nt == (RowOut **)0) abort();
                             outs = no;
                             outs_tmp = nt;
                             cap = ncap;
@@ -2556,12 +2563,10 @@ static int select_run(SelectExec *sx, Val ***out_rows, int *out_nrows, char **co
                 if (keep && !sx->failed) {
                     if (nouts == cap) {
                         int ncap = cap * 2;
-                        RowOut **no = (RowOut **)malloc(sizeof(RowOut *) * (size_t)ncap);
-                        RowOut **nt = (RowOut **)malloc(sizeof(RowOut *) * (size_t)ncap);
-                        if (no == (RowOut **)0 || nt == (RowOut **)0) abort();
-                        memcpy(no, outs, (size_t)nouts * sizeof(RowOut *));
-                        free(outs);
-                        free(outs_tmp);
+                        RowOut **no = (RowOut **)realloc(outs, sizeof(RowOut *) * (size_t)ncap);
+                        if (no == (RowOut **)0) abort();
+                        RowOut **nt = (RowOut **)realloc(outs_tmp, sizeof(RowOut *) * (size_t)ncap);
+                        if (nt == (RowOut **)0) abort();
                         outs = no;
                         outs_tmp = nt;
                         cap = ncap;
@@ -2597,12 +2602,10 @@ static int select_run(SelectExec *sx, Val ***out_rows, int *out_nrows, char **co
             for (int i = 0; i < sx->scope.ntables; i++) rctx.rowids[i] = sx->src[r].rowids[i];
             if (nouts == cap) {
                 int ncap = cap * 2;
-                RowOut **no = (RowOut **)malloc(sizeof(RowOut *) * (size_t)ncap);
-                RowOut **nt = (RowOut **)malloc(sizeof(RowOut *) * (size_t)ncap);
-                if (no == (RowOut **)0 || nt == (RowOut **)0) abort();
-                memcpy(no, outs, (size_t)nouts * sizeof(RowOut *));
-                free(outs);
-                free(outs_tmp);
+                RowOut **no = (RowOut **)realloc(outs, sizeof(RowOut *) * (size_t)ncap);
+                if (no == (RowOut **)0) abort();
+                RowOut **nt = (RowOut **)realloc(outs_tmp, sizeof(RowOut *) * (size_t)ncap);
+                if (nt == (RowOut **)0) abort();
                 outs = no;
                 outs_tmp = nt;
                 cap = ncap;
@@ -2620,8 +2623,8 @@ static int select_run(SelectExec *sx, Val ***out_rows, int *out_nrows, char **co
     }
     if (sx->failed) {
         for (int i = 0; i < nouts; i++) free_rowout(outs[i], ncols, sx->norder);
-        free(outs);
-        free(outs_tmp);
+        outs_array_release(outs);
+        outs_array_release(outs_tmp);
         if (sx->ord_col != (int *)0) free(sx->ord_col);
         sx->ord_col = (int *)0;
         return -1;
@@ -2699,8 +2702,8 @@ static int select_run(SelectExec *sx, Val ***out_rows, int *out_nrows, char **co
         free_rowout(outs[i], ncols, sx->norder);
         free(outs[i]);
     }
-    free(outs);
-    free(outs_tmp);
+    outs_array_release(outs);
+    outs_array_release(outs_tmp);
     if (sx->ord_col != (int *)0) free(sx->ord_col);
     sx->ord_col = (int *)0;
     /* source rows are no longer needed */

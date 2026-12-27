@@ -242,15 +242,15 @@ static int apply_one_redir(Shell *sh, Redir *r, SavedFd **save_list) {
         }
         case R_DUP_OUT:
         case R_DUP_IN: {
-            char *word = expand_assign_value(sh, r->target_raw ? r->target_raw : "");
-            if (!word) return 1;
-            int tf = dup_target_fd(word);
+            char *dupword = expand_assign_value(sh, r->target_raw ? r->target_raw : "");
+            if (!dupword) return 1;
+            int tf = dup_target_fd(dupword);
             if (tf == -1) {
-                csh_err_msg("%s: ambiguous redirect", word);
-                free(word);
+                csh_err_msg("%s: ambiguous redirect", dupword);
+                free(dupword);
                 return 1;
             }
-            free(word);
+            free(dupword);
             if (tf == -2) {
                 int dfd = r->fd;
                 if (save_list) {
@@ -291,6 +291,9 @@ static int apply_one_redir(Shell *sh, Redir *r, SavedFd **save_list) {
             }
             unlink(tmpl);
             free(tmpl);
+            if (body == (char *)0) {
+                return 1;
+            }
             size_t blen = strlen(body);
             size_t off = 0;
             while (off < blen) {
@@ -339,6 +342,8 @@ static int apply_redirs(Shell *sh, Redir *r, SavedFd **save_list) {
 }
 
 /* ---- External command execution ---- */
+static void path_cand_release(char *p) { free(p); }
+
 static char *find_in_path(Shell *sh, const char *cmd, int *found_noexec) {
     *found_noexec = 0;
     const char *path = var_get(sh, "PATH");
@@ -353,15 +358,15 @@ static char *find_in_path(Shell *sh, const char *cmd, int *found_noexec) {
         struct stat st;
         if (stat(cand, &st) == 0) {
             if (S_ISDIR(st.st_mode)) {
-                free(cand);
+                path_cand_release(cand);
             } else if (access(cand, X_OK) == 0) {
                 return cand;
             } else {
                 *found_noexec = 1;
-                free(cand);
+                path_cand_release(cand);
             }
         } else {
-            free(cand);
+            path_cand_release(cand);
         }
         if (!colon) break;
         p = colon + 1;
@@ -720,13 +725,13 @@ static int exec_pipeline(Shell *sh, Node *pn, int in_child) {
 }
 
 static int exec_background(Shell *sh, Node *node) {
-    char *text = node_to_text(node);
+    char *bgtext = node_to_text(node);
     fflush(stdout);
     fflush(stderr);
     pid_t pid = fork();
     if (pid < 0) {
         csh_err_msg("fork: %s", strerror(errno));
-        free(text);
+        free(bgtext);
         return 1;
     }
     if (pid == 0) {
@@ -746,9 +751,9 @@ static int exec_background(Shell *sh, Node *node) {
     if (sh->job_control) setpgid(pid, pid);
     pid_t pids[1];
     pids[0] = pid;
-    job_add(sh, pid, pids, 1, text, JOB_RUNNING);
+    job_add(sh, pid, pids, 1, bgtext, JOB_RUNNING);
     sh->last_bg_pid = pid;
-    free(text);
+    free(bgtext);
     return 0;
 }
 
@@ -765,9 +770,10 @@ static int call_function(Shell *sh, Func *fn, int argc, char **argv) {
     for (int i = 0; i < newn; i++) new_args[i] = csh_strdup(argv[i + 1]);
     sh->pos_args = new_args;
     sh->npos = newn;
-    LocalSave *locals = (LocalSave *)0;
+    LocalSave **locals_slot = (LocalSave **)csh_xmalloc(sizeof(LocalSave *));
+    *locals_slot = (LocalSave *)0;
     LocalSave *old_locals = sh->cur_locals;
-    sh->cur_locals = &locals;
+    sh->cur_locals = locals_slot;
     sh->func_depth++;
     int status = 0;
     FlowFrame f;
@@ -781,7 +787,8 @@ static int call_function(Shell *sh, Func *fn, int argc, char **argv) {
             flow_pop(&f, sh);
             sh->func_depth--;
             sh->cur_locals = old_locals;
-            local_restore_all(sh, &locals);
+            local_restore_all(sh, locals_slot);
+            free(locals_slot);
             csh_free_strv_array(sh->pos_args, sh->npos);
             sh->pos_args = old_args;
             sh->npos = old_n;
@@ -791,7 +798,8 @@ static int call_function(Shell *sh, Func *fn, int argc, char **argv) {
     }
     flow_pop(&f, sh);
     sh->func_depth--;
-    local_restore_all(sh, &locals);
+    local_restore_all(sh, locals_slot);
+    free(locals_slot);
     sh->cur_locals = old_locals;
     csh_free_strv_array(sh->pos_args, sh->npos);
     sh->pos_args = old_args;
@@ -953,9 +961,8 @@ static int exec_simple(Shell *sh, Node *n, int in_child) {
     (void)in_child;
     int nas = 0;
     for (Assign *a = n->assigns; a; a = a->next) nas++;
-    TmpAssign *as = (TmpAssign *)0;
+    TmpAssign *as = (TmpAssign *)csh_xmalloc((size_t)(nas > 0 ? nas : 1) * sizeof(TmpAssign));
     if (nas > 0) {
-        as = (TmpAssign *)csh_xmalloc((size_t)nas * sizeof(TmpAssign));
         int k = 0;
         for (Assign *a = n->assigns; a; a = a->next, k++) {
             char *val = expand_assign_value(sh, a->raw_value);
@@ -1100,9 +1107,9 @@ static int exec_simple(Shell *sh, Node *n, int in_child) {
         return status;
     }
 
-    char *text = node_to_text(n);
-    status = run_external(sh, argv, n->redirs, as, nas, text);
-    free(text);
+    char *cmdtext = node_to_text(n);
+    status = run_external(sh, argv, n->redirs, as, nas, cmdtext);
+    free(cmdtext);
     free_tmp_assigns(as, nas);
     sv_free(&words);
     return status;
@@ -1199,20 +1206,20 @@ static int exec_node(Shell *sh, Node *n, int in_child) {
 /* Parse and execute shell text in the current process. */
 static int csh_run_text(Shell *sh, const char *text, int is_subshell) {
     (void)is_subshell;
-    Parser p;
-    memset(&p, 0, sizeof(p));
-    lx_init(&p.lx, sh, text);
+    Parser runp;
+    memset(&runp, 0, sizeof(runp));
+    lx_init(&runp.lx, sh, text);
     int last = sh->last_status;
     for (;;) {
         if (sh->exit_requested) break;
-        Node *cmd = parse_next_command(&p);
+        Node *cmd = parse_next_command(&runp);
         if (!cmd) {
-            const char *msg = p.errmsg[0] ? p.errmsg : (p.lx.errmsg[0] ? p.lx.errmsg : "syntax error");
+            const char *msg = runp.errmsg[0] ? runp.errmsg : (runp.lx.errmsg[0] ? runp.lx.errmsg : "syntax error");
             fprintf(stderr, "%s: %s\n", csh_progname(), msg);
             last = 2;
             break;
         }
-        fixup_heredocs(cmd, &p.lx);
+        fixup_heredocs(cmd, &runp.lx);
         int is_empty = (cmd->kind == NODE_LIST && cmd->body == NULL);
         if (!is_empty) {
             if (!sh->opt_noexec) {
@@ -1221,17 +1228,17 @@ static int csh_run_text(Shell *sh, const char *text, int is_subshell) {
             }
         }
         free_node(cmd);
-        if (p.error) {
-            fprintf(stderr, "%s: %s\n", csh_progname(), p.errmsg);
+        if (runp.error) {
+            fprintf(stderr, "%s: %s\n", csh_progname(), runp.errmsg);
             last = 2;
             break;
         }
-        Token *t = p_peek(&p);
-        if (t->type == TK_EOF && !p.error) break;
+        Token *t = p_peek(&runp);
+        if (t->type == TK_EOF && !runp.error) break;
         if (is_empty) continue;
     }
-    p_clear_ahead(&p);
-    lx_free(&p.lx);
+    p_clear_ahead(&runp);
+    lx_free(&runp.lx);
     return last;
 }
 

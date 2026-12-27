@@ -34,10 +34,10 @@ headers once with `sudo apt-get install libcurl4-openssl-dev`.
 
 Release binary: `apps/cwget/dist/cwget-macos-arm64` (built with `--release`).
 
-Windows: `build.ps1` is provided but **not verified on Windows** — C+ 0.3.3-alpha
-ships no Windows compiler binary, and cwget uses POSIX threads, `pwrite` and
-`ftruncate`. The script compiles when a `c+` executable and a libcurl import
-library are present and otherwise exits with an explicit message.
+Windows: `build.ps1` is provided but **not verified on Windows** — the C+
+0.4.0-alpha release includes Windows compiler archives, but cwget uses POSIX
+threads, `pwrite` and `ftruncate`. The script attempts a build when `c+.exe` and
+a libcurl import library are present and otherwise exits with an explicit message.
 
 ## Usage
 
@@ -140,7 +140,7 @@ before any download starts and report the line number.
 | HTTP proxy / cookies / Digest/NTLM auth | ❌ | not implemented; Basic auth only |
 | `Retry-After` header honoring | ❌ | backoff is purely exponential |
 | Config file / `~/.wgetrc` | ❌ | flags and queue files only |
-| Windows build | ⚠️ unverified | `build.ps1` documented, no C+ Windows compiler exists for 0.3.3-alpha |
+| Windows build | ⚠️ unverified | `build.ps1` documented; Windows C+ SDK exists, POSIX API port not verified |
 | HTTP/3 / FTP / gopher | ❌ | refused by the protocol policy |
 
 ## Architecture

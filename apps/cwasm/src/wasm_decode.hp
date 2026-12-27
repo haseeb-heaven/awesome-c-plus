@@ -280,7 +280,7 @@ static int wasm_utf8_valid(const uint8_t *s, size_t n) {
 
 /* Read a length-prefixed UTF-8 name, returning a heap copy. */
 static int wasm_rd_name(WasmReader *r, char **out) {
-    uint32_t n;
+    uint32_t n = 0;
     size_t at = r->pos;
     char *s;
     if (wasm_rd_u32(r, &n) != 0)
@@ -303,6 +303,8 @@ static int wasm_rd_name(WasmReader *r, char **out) {
     return 0;
 }
 
+static void *wasm_xrealloc(void *p, size_t n) { return realloc(p, n); }
+
 static int wasm_grow(void **arr, uint32_t *cap, uint32_t need, size_t elem) {
     uint32_t nc;
     void *p;
@@ -311,7 +313,7 @@ static int wasm_grow(void **arr, uint32_t *cap, uint32_t need, size_t elem) {
     nc = *cap != 0 ? *cap * 2 : 8;
     while (nc < need)
         nc *= 2;
-    p = realloc(*arr, (size_t)nc * elem);
+    p = wasm_xrealloc(*arr, (size_t)nc * elem);
     if (p == (void *)0)
         return -1;
     *arr = p;
@@ -321,7 +323,7 @@ static int wasm_grow(void **arr, uint32_t *cap, uint32_t need, size_t elem) {
 
 static int wasm_rd_valtype(WasmReader *r, uint8_t *out) {
     size_t at = r->pos;
-    uint8_t b;
+    uint8_t b = 0;
     if (wasm_rd_u8(r, &b) != 0)
         return -1;
     if (!wasm_is_valtype(b)) {
@@ -334,7 +336,7 @@ static int wasm_rd_valtype(WasmReader *r, uint8_t *out) {
 
 static int wasm_rd_reftype(WasmReader *r, uint8_t *out) {
     size_t at = r->pos;
-    uint8_t b;
+    uint8_t b = 0;
     if (wasm_rd_u8(r, &b) != 0)
         return -1;
     if (!wasm_is_reftype_byte(b)) {
@@ -347,7 +349,7 @@ static int wasm_rd_reftype(WasmReader *r, uint8_t *out) {
 
 static int wasm_rd_limits(WasmReader *r, uint32_t *min, uint32_t *max, uint8_t *has_max, uint8_t *shared) {
     size_t at = r->pos;
-    uint8_t flags;
+    uint8_t flags = 0;
     if (wasm_rd_u8(r, &flags) != 0)
         return -1;
     if (flags > 0x01) {
@@ -376,7 +378,7 @@ static int wasm_rd_limits(WasmReader *r, uint32_t *min, uint32_t *max, uint8_t *
 /* ------------------------------------------------------------------ */
 static int wasm_decode_instr(WasmReader *r, WasmInstr *in) {
     size_t at = r->pos;
-    uint8_t b;
+    uint8_t b = 0;
     uint32_t sub = 0;
     uint8_t prefix = 0;
     const WasmOpMeta *meta;
@@ -412,7 +414,7 @@ static int wasm_decode_instr(WasmReader *r, WasmInstr *in) {
         case IMM_NONE:
             break;
         case IMM_BLOCKTYPE: {
-            int64_t v;
+            int64_t v = 0;
             if (wasm_rd_s33(r, &v) != 0)
                 return -1;
             if (v >= 0) {
@@ -464,7 +466,7 @@ static int wasm_decode_instr(WasmReader *r, WasmInstr *in) {
             if (wasm_rd_u32(r, &in->elemidx) != 0) return -1;
             break;
         case IMM_BRTABLE: {
-            uint32_t n, i;
+            uint32_t n = 0, i;
             size_t nat = r->pos;
             if (wasm_rd_u32(r, &n) != 0) return -1;
             if ((size_t)n > r->limit - r->pos) {
@@ -505,14 +507,14 @@ static int wasm_decode_instr(WasmReader *r, WasmInstr *in) {
             if (wasm_rd_u8(r, &in->lane) != 0) return -1;
             break;
         case IMM_I32: {
-            int32_t v;
+            int32_t v = 0;
             if (wasm_rd_s32(r, &v) != 0) return -1;
             in->s64 = (int64_t)v;
             in->u32 = (uint32_t)v;
             break;
         }
         case IMM_I64: {
-            int64_t v;
+            int64_t v = 0;
             if (wasm_rd_s64(r, &v) != 0) return -1;
             in->s64 = v;
             in->u64 = (uint64_t)v;
@@ -535,7 +537,7 @@ static int wasm_decode_instr(WasmReader *r, WasmInstr *in) {
             if (wasm_rd_u8(r, &in->lane) != 0) return -1;
             break;
         case IMM_SELECT_T: {
-            uint32_t n;
+            uint32_t n = 0;
             if (wasm_rd_u32(r, &n) != 0) return -1;
             if (n != 1) {
                 wasm_rd_error(r, WASM_ERR_MALFORMED, at, "invalid result arity %u for typed select", n);
@@ -614,14 +616,14 @@ static int wasm_names_add(WasmNames *names, uint32_t subsection, uint32_t idx, u
 }
 
 static int wasm_parse_namemap(WasmReader *r, WasmNames *names, uint32_t subsection, int indirect, uint32_t parent) {
-    uint32_t n, i;
+    uint32_t n = 0, i;
     if (wasm_rd_u32(r, &n) != 0)
         return -1;
     for (i = 0; i < n; i++) {
-        uint32_t idx, idx2 = 0;
+        uint32_t idx = 0, idx2 = 0;
         char *nm = (char *)0;
         if (indirect) {
-            uint32_t m, j;
+            uint32_t m = 0, j;
             if (wasm_rd_u32(r, &idx) != 0) return -1;
             if (wasm_rd_u32(r, &m) != 0) return -1;
             for (j = 0; j < m; j++) {
@@ -654,8 +656,8 @@ static void wasm_decode_name_section(WasmModule *m, const uint8_t *data, size_t 
     m->names.present = 1;
     m->names.valid = 1;
     while (r.pos < r.limit) {
-        uint8_t id;
-        uint32_t size;
+        uint8_t id = 0;
+        uint32_t size = 0;
         size_t sub_end;
         if (wasm_rd_u8(&r, &id) != 0)
             goto failed;
@@ -699,7 +701,7 @@ failed:
 /* Module decoding                                                     */
 /* ------------------------------------------------------------------ */
 static int wasm_decode_type_section(WasmReader *r, WasmModule *m) {
-    uint32_t n, i;
+    uint32_t n = 0, i;
     if (wasm_rd_u32(r, &n) != 0)
         return -1;
     if (n > 0) {
@@ -710,8 +712,8 @@ static int wasm_decode_type_section(WasmReader *r, WasmModule *m) {
         }
     }
     for (i = 0; i < n; i++) {
-        uint8_t form;
-        uint32_t np, nr, j;
+        uint8_t form = 0;
+        uint32_t np = 0, nr = 0, j;
         size_t at = r->pos;
         if (wasm_rd_u8(r, &form) != 0)
             return -1;
@@ -761,7 +763,7 @@ static int wasm_decode_type_section(WasmReader *r, WasmModule *m) {
 }
 
 static int wasm_decode_import_section(WasmReader *r, WasmModule *m) {
-    uint32_t n, i;
+    uint32_t n = 0, i;
     if (wasm_rd_u32(r, &n) != 0)
         return -1;
     if (n > 0) {
@@ -773,7 +775,7 @@ static int wasm_decode_import_section(WasmReader *r, WasmModule *m) {
     }
     for (i = 0; i < n; i++) {
         WasmImport *im = &m->imports[i];
-        uint8_t kind;
+        uint8_t kind = 0;
         im->offset = (uint32_t)r->pos;
         if (wasm_rd_name(r, &im->module) != 0)
             return -1;
@@ -828,7 +830,7 @@ static int wasm_decode_import_section(WasmReader *r, WasmModule *m) {
             m->nmems++;
             m->n_imported_mems++;
         } else if (kind == EXT_GLOBAL) {
-            uint8_t mut;
+            uint8_t mut = 0;
             WasmGlobal *ng;
             if (wasm_rd_valtype(r, &im->valtype) != 0)
                 return -1;
@@ -861,7 +863,7 @@ static int wasm_decode_import_section(WasmReader *r, WasmModule *m) {
 }
 
 static int wasm_decode_function_section(WasmReader *r, WasmModule *m) {
-    uint32_t n, i;
+    uint32_t n = 0, i;
     if (wasm_rd_u32(r, &n) != 0)
         return -1;
     if (n > 10000000u) {
@@ -885,7 +887,7 @@ static int wasm_decode_function_section(WasmReader *r, WasmModule *m) {
         }
     }
     for (i = 0; i < n; i++) {
-        uint32_t t;
+        uint32_t t = 0;
         if (wasm_rd_u32(r, &t) != 0)
             return -1;
         m->func_types[m->n_imported_funcs + i] = t;
@@ -894,7 +896,7 @@ static int wasm_decode_function_section(WasmReader *r, WasmModule *m) {
 }
 
 static int wasm_decode_table_section(WasmReader *r, WasmModule *m) {
-    uint32_t n, i;
+    uint32_t n = 0, i;
     uint32_t base = m->ntables;
     if (wasm_rd_u32(r, &n) != 0)
         return -1;
@@ -921,7 +923,7 @@ static int wasm_decode_table_section(WasmReader *r, WasmModule *m) {
 }
 
 static int wasm_decode_memory_section(WasmReader *r, WasmModule *m) {
-    uint32_t n, i;
+    uint32_t n = 0, i;
     uint32_t base = m->nmems;
     if (wasm_rd_u32(r, &n) != 0)
         return -1;
@@ -946,7 +948,7 @@ static int wasm_decode_memory_section(WasmReader *r, WasmModule *m) {
 }
 
 static int wasm_decode_global_section(WasmReader *r, WasmModule *m) {
-    uint32_t n, i;
+    uint32_t n = 0, i;
     uint32_t base = m->nglobals;
     if (wasm_rd_u32(r, &n) != 0)
         return -1;
@@ -961,8 +963,8 @@ static int wasm_decode_global_section(WasmReader *r, WasmModule *m) {
     }
     for (i = 0; i < n; i++) {
         WasmGlobal *g = &m->globals[base + i];
-        uint8_t mut;
-        uint32_t eoff, elen;
+        uint8_t mut = 0;
+        uint32_t eoff = 0, elen = 0;
         if (wasm_rd_valtype(r, &g->type) != 0)
             return -1;
         if (wasm_rd_u8(r, &mut) != 0)
@@ -983,7 +985,7 @@ static int wasm_decode_global_section(WasmReader *r, WasmModule *m) {
 }
 
 static int wasm_decode_export_section(WasmReader *r, WasmModule *m) {
-    uint32_t n, i;
+    uint32_t n = 0, i;
     if (wasm_rd_u32(r, &n) != 0)
         return -1;
     if (n > 0) {
@@ -995,7 +997,7 @@ static int wasm_decode_export_section(WasmReader *r, WasmModule *m) {
     }
     for (i = 0; i < n; i++) {
         WasmExport *e = &m->exports[i];
-        uint8_t kind;
+        uint8_t kind = 0;
         e->offset = (uint32_t)r->pos;
         if (wasm_rd_name(r, &e->name) != 0)
             return -1;
@@ -1014,7 +1016,7 @@ static int wasm_decode_export_section(WasmReader *r, WasmModule *m) {
 }
 
 static int wasm_decode_element_section(WasmReader *r, WasmModule *m) {
-    uint32_t n, i;
+    uint32_t n = 0, i;
     if (wasm_rd_u32(r, &n) != 0)
         return -1;
     if (n > 0) {
@@ -1026,7 +1028,7 @@ static int wasm_decode_element_section(WasmReader *r, WasmModule *m) {
     }
     for (i = 0; i < n; i++) {
         WasmElem *e = &m->elems[i];
-        uint32_t flags;
+        uint32_t flags = 0;
         e->offset = (uint32_t)r->pos;
         if (wasm_rd_u32(r, &flags) != 0)
             return -1;
@@ -1045,7 +1047,7 @@ static int wasm_decode_element_section(WasmReader *r, WasmModule *m) {
                 return -1;
         }
         if (flags == 1 || flags == 2 || flags == 3) {
-            uint8_t ek;
+            uint8_t ek = 0;
             if (wasm_rd_u8(r, &ek) != 0)
                 return -1;
             if (ek != 0x00) {
@@ -1054,13 +1056,13 @@ static int wasm_decode_element_section(WasmReader *r, WasmModule *m) {
             }
         }
         if (flags == 5 || flags == 6 || flags == 7) {
-            uint8_t rt;
+            uint8_t rt = 0;
             if (wasm_rd_reftype(r, &rt) != 0)
                 return -1;
             e->elemtype = rt;
         }
         {
-            uint32_t cnt;
+            uint32_t cnt = 0;
             if (wasm_rd_u32(r, &cnt) != 0)
                 return -1;
             if (flags <= 3) {
@@ -1100,7 +1102,7 @@ static int wasm_decode_element_section(WasmReader *r, WasmModule *m) {
 }
 
 static int wasm_decode_code_section(WasmReader *r, WasmModule *m) {
-    uint32_t n, i;
+    uint32_t n = 0, i;
     size_t section_start = r->pos;
     if (wasm_rd_u32(r, &n) != 0)
         return -1;
@@ -1113,7 +1115,7 @@ static int wasm_decode_code_section(WasmReader *r, WasmModule *m) {
     }
     for (i = 0; i < n; i++) {
         WasmCode *c = &m->codes[i];
-        uint32_t size, ndecls, j;
+        uint32_t size = 0, ndecls = 0, j;
         size_t body_start, body_end;
         uint32_t total = 0;
         if (wasm_rd_u32(r, &size) != 0)
@@ -1135,8 +1137,8 @@ static int wasm_decode_code_section(WasmReader *r, WasmModule *m) {
             }
             c->nlocal_decls = ndecls;
             for (j = 0; j < ndecls; j++) {
-                uint32_t cnt;
-                uint8_t vt;
+                uint32_t cnt = 0;
+                uint8_t vt = 0;
                 if (wasm_rd_u32(r, &cnt) != 0) { r->limit = saved_limit; return -1; }
                 if (wasm_rd_valtype(r, &vt) != 0) { r->limit = saved_limit; return -1; }
                 if (cnt > 50000u || total > 50000u - cnt) {
@@ -1174,7 +1176,7 @@ static int wasm_decode_code_section(WasmReader *r, WasmModule *m) {
 }
 
 static int wasm_decode_data_section(WasmReader *r, WasmModule *m) {
-    uint32_t n, i;
+    uint32_t n = 0, i;
     if (wasm_rd_u32(r, &n) != 0)
         return -1;
     if (n > 0) {
@@ -1186,7 +1188,7 @@ static int wasm_decode_data_section(WasmReader *r, WasmModule *m) {
     }
     for (i = 0; i < n; i++) {
         WasmData *d = &m->datas[i];
-        uint32_t flags, dlen;
+        uint32_t flags = 0, dlen = 0;
         d->offset = (uint32_t)r->pos;
         if (wasm_rd_u32(r, &flags) != 0)
             return -1;
@@ -1241,8 +1243,8 @@ static int wasm_decode_module(WasmModule *m, const uint8_t *data, size_t len, Wa
     r.pos = 8;
 
     while (r.pos < len) {
-        uint8_t id;
-        uint32_t size;
+        uint8_t id = 0;
+        uint32_t size = 0;
         size_t id_off = r.pos;
         size_t sec_end;
         if (wasm_rd_u8(&r, &id) != 0)
@@ -1266,6 +1268,8 @@ static int wasm_decode_module(WasmModule *m, const uint8_t *data, size_t len, Wa
             char *cname = (char *)0;
             size_t name_len_pos = r.pos;
             if (wasm_rd_name(&r, &cname) != 0)
+                return -1;
+            if (cname == (char *)0)
                 return -1;
             {
                 WasmCustom *nc = (WasmCustom *)realloc(m->customs, (size_t)(m->ncustoms + 1) * sizeof(WasmCustom));

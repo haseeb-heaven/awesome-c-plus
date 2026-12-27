@@ -1,6 +1,6 @@
 # csh — a POSIX-compatible shell in Modern C+
 
-`csh` is a complete, working command shell written in Modern C+ (C+ 0.3.3-alpha,
+`csh` is a complete, working command shell written in Modern C+ (C+ 0.4.0-alpha,
 default safe mode, `.cp` + `.hp` sources). It parses and runs POSIX shell
 scripts, supports interactive line editing with history and tab completion, and
 implements real job control (foreground/background process groups, `Ctrl-Z`,
@@ -19,7 +19,7 @@ and process-group job control.
 C+ keeps the direct POSIX syscall surface (`fork`, `execv`, `pipe`, `dup2`,
 `waitpid`, `tcsetpgrp`, `termios`) while giving the shell C+'s default safe mode
 and `.cp`/`.hp` source layout. The shell needs no external libraries: it is one
-statically laid out program built with `c+ build`.
+statically laid out program built with `c+`.
 
 ## Architecture
 
@@ -106,7 +106,7 @@ parser library) and the executor only walks the AST.
 
 ## Build
 
-Requires C+ 0.3.3-alpha (`c+` on `PATH`, or set `CPLUS=/path/to/c+`).
+Requires C+ 0.4.0-alpha (`c+` on `PATH`, or set `CPLUS=/path/to/c+`).
 
 ```sh
 # macOS / Apple Silicon
@@ -116,7 +116,7 @@ Requires C+ 0.3.3-alpha (`c+` on `PATH`, or set `CPLUS=/path/to/c+`).
 ./build.sh --release
 
 # manual
-c+ build src/csh_main.cp --release --default --no-werror --sanitize=none -I src -o bin/csh
+c+ src/csh_main.cp --release --default --no-werror --sanitize=none -I src -o bin/csh
 ```
 
 The compiler resolves `csh` via `CPLUS` or the bundled SDK path
@@ -184,7 +184,7 @@ scripts/test-all.sh csh
 ## Benchmarks
 
 Measured with `python3 benchmarks/csh/bench.py` on this Apple Silicon MacBook
-Pro (arm64, macOS 27.2.1, C+ 0.3.3-alpha release build). Full methodology and
+Pro (arm64, macOS 27.2.1, C+ 0.4.0-alpha release build). Full methodology and
 run-to-run range are in [benchmarks/csh/results.md](../../benchmarks/csh/results.md).
 
 | Workload | csh | /bin/sh (bash 3.2) | bash |

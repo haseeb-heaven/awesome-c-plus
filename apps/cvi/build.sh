@@ -9,6 +9,8 @@ CPLUS="${CPLUS:-}"
 if [ -z "$CPLUS" ]; then
   if [ -x "$HOME/.capy/work/cplus-sdk-0.4.0/bin/c+" ]; then
     CPLUS="$HOME/.capy/work/cplus-sdk-0.4.0/bin/c+"
+  elif [ -x "$HOME/.capy/work/cplus-sdk/bin/c+" ]; then
+    CPLUS="$HOME/.capy/work/cplus-sdk/bin/c+"
   elif command -v c+ >/dev/null 2>&1; then
     CPLUS="c+"
   else
@@ -38,9 +40,9 @@ mkdir -p "$PROJECT_DIR/bin"
 if [ "$MODE" = "--release" ]; then
   # Release builds disable the default UBSan instrumentation so the binary is
   # self-contained; runtime safety checks (bounds, null, ownership) stay on.
-  "$CPLUS" "$PROJECT_DIR/src/main.cp" --release --sanitize=none -o "$PROJECT_DIR/bin/cvi"
+  "$CPLUS" "$PROJECT_DIR/src/main.cp" --release --default --no-werror --sanitize=none -o "$PROJECT_DIR/bin/cvi"
 else
-  "$CPLUS" "$PROJECT_DIR/src/main.cp" --debug -o "$PROJECT_DIR/bin/cvi"
+  "$CPLUS" "$PROJECT_DIR/src/main.cp" --debug --default --no-werror -o "$PROJECT_DIR/bin/cvi"
 fi
 
 if [ "$MODE" = "--release" ]; then

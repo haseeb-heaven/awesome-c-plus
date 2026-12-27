@@ -159,7 +159,7 @@ static int val_pop(WasmValidator *v, uint32_t off, uint8_t *out) {
 }
 
 static int val_pop_expect(WasmValidator *v, uint8_t expect, uint32_t off, const char *what) {
-    uint8_t actual;
+    uint8_t actual = 0;
     if (val_pop(v, off, &actual) != 0)
         return -1;
     if (actual != expect && actual != VT_UNKNOWN && expect != VT_UNKNOWN) {
@@ -426,20 +426,40 @@ static int wasm_const_expr_type(const WasmModule *m, uint32_t off, uint32_t len,
                     stack[sp++] = m->globals[in.globalidx].type;
                     break;
                 case 0x6a: case 0x6b: case 0x6c: /* i32.add/sub/mul */
-                    if (sp < 2 || stack[sp - 1] != VT_I32 || stack[sp - 2] != VT_I32) {
-                        wasm_instr_free(&in);
-                        wasm_error_set(err, WASM_ERR_INVALID, section, ioff, "type mismatch: extended constant %s expects two i32 operands", in.meta->name);
-                        return -1;
+                    {
+                        if (sp < 2) {
+                            wasm_instr_free(&in);
+                            wasm_error_set(err, WASM_ERR_INVALID, section, ioff, "type mismatch: extended constant %s expects two i32 operands", in.meta->name);
+                            return -1;
+                        }
+                        int t1 = sp - 1;
+                        int t2 = sp - 2;
+                        if (t1 < 0 || t2 < 0 || t1 >= 128 || t2 >= 128 ||
+                            stack[t1] != VT_I32 || stack[t2] != VT_I32) {
+                            wasm_instr_free(&in);
+                            wasm_error_set(err, WASM_ERR_INVALID, section, ioff, "type mismatch: extended constant %s expects two i32 operands", in.meta->name);
+                            return -1;
+                        }
+                        sp--;
                     }
-                    sp--;
                     break;
                 case 0x7c: case 0x7d: case 0x7e: /* i64.add/sub/mul */
-                    if (sp < 2 || stack[sp - 1] != VT_I64 || stack[sp - 2] != VT_I64) {
-                        wasm_instr_free(&in);
-                        wasm_error_set(err, WASM_ERR_INVALID, section, ioff, "type mismatch: extended constant %s expects two i64 operands", in.meta->name);
-                        return -1;
+                    {
+                        if (sp < 2) {
+                            wasm_instr_free(&in);
+                            wasm_error_set(err, WASM_ERR_INVALID, section, ioff, "type mismatch: extended constant %s expects two i64 operands", in.meta->name);
+                            return -1;
+                        }
+                        int t1 = sp - 1;
+                        int t2 = sp - 2;
+                        if (t1 < 0 || t2 < 0 || t1 >= 128 || t2 >= 128 ||
+                            stack[t1] != VT_I64 || stack[t2] != VT_I64) {
+                            wasm_instr_free(&in);
+                            wasm_error_set(err, WASM_ERR_INVALID, section, ioff, "type mismatch: extended constant %s expects two i64 operands", in.meta->name);
+                            return -1;
+                        }
+                        sp--;
                     }
-                    sp--;
                     break;
                 default:
                     wasm_error_set(err, WASM_ERR_INVALID, section, ioff, "constant expression required (found %s)",
@@ -707,11 +727,11 @@ static int val_instruction(WasmValidator *v, const WasmInstr *in, int *finished)
             return val_push_list(v, ft->results, ft->nresults);
         }
         case SPEC_DROP: {
-            uint8_t t;
+            uint8_t t = 0;
             return val_pop(v, off, &t);
         }
         case SPEC_SELECT: {
-            uint8_t t1, t2, r;
+            uint8_t t1 = 0, t2 = 0, r;
             if (val_pop_expect(v, VT_I32, off, "select") != 0)
                 return -1;
             if (val_pop(v, off, &t1) != 0)
@@ -913,7 +933,7 @@ static int val_instruction(WasmValidator *v, const WasmInstr *in, int *finished)
                 return wasm_val_fail(v, off, "malformed reference type in ref.null");
             return val_push(v, in->valtype);
         case SPEC_REF_IS_NULL: {
-            uint8_t t;
+            uint8_t t = 0;
             if (val_pop(v, off, &t) != 0)
                 return -1;
             if (t != VT_UNKNOWN && !wasm_is_ref(t))
@@ -1226,13 +1246,14 @@ static int wasm_validate_module(const WasmModule *m, WasmError *err) {
             goto fail;
     }
 
-    free(declared);
     wasm_validator_free(&v);
+    free(declared);
+    declared = (uint8_t *)0;
     return 0;
 
 fail:
-    free(declared);
     wasm_validator_free(&v);
+    free(declared);
     return -1;
 }
 

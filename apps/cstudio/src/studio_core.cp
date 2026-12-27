@@ -1354,7 +1354,7 @@ int studio_config_load(const char *dir, StudioConfig *cfg) {
     if (cfg->build_cmd[0] == '\0') {
         studio_join_path(path, (int)sizeof path, dir, "build.sh");
         if (studio_file_exists(path)) snprintf(cfg->build_cmd, sizeof cfg->build_cmd, "./build.sh");
-        else if (cfg->entry[0] != '\0') snprintf(cfg->build_cmd, sizeof cfg->build_cmd, "c+ build %s -o bin/app", cfg->entry);
+        else if (cfg->entry[0] != '\0') snprintf(cfg->build_cmd, sizeof cfg->build_cmd, "c+ %s -o bin/app", cfg->entry);
         else snprintf(cfg->build_cmd, sizeof cfg->build_cmd, "true");
     }
     if (cfg->test_cmd[0] == '\0') {

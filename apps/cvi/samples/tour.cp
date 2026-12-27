@@ -1,6 +1,6 @@
 /*
  * tour.cp — a small Modern C+ program used in the cvi screenshots.
- * Build: c+ build samples/tour.cp --release -o bin/tour
+ * Build: c+ samples/tour.cp --release -o bin/tour
  */
 #include "cplus/cplus.h"
 #include <stdio.h>

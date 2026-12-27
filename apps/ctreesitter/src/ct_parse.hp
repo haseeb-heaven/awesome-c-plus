@@ -847,7 +847,12 @@ static int ct_reparse_candidate(CtTree *t, uint32_t cand, const char *newsrc, si
  * chain ending in the candidate at path[plen - 1]. */
 static void ct_splice_fragment(CtTree *t, uint32_t *path, int plen, CtNode *frag, uint32_t fn,
                                uint32_t old_end, long delta, uint32_t old_cand_field) {
-    uint32_t cand = path[plen - 1];
+    uint32_t cand = 0;
+    if (plen > 0) {
+        int pi = plen - 1;
+        if (pi >= 0 && pi < 512)
+            cand = path[pi];
+    }
     uint32_t cand_size = t->nodes[cand].subtree_size;
     uint32_t oldn = t->n;
     uint32_t newn = oldn - cand_size + fn;
@@ -924,7 +929,9 @@ static int ct_tree_edit(CtTree *t, size_t start, size_t old_end, const char *rep
     if (t->n > 0 && ct_find_candidate_path(t, (uint32_t)start, (uint32_t)old_end, path, &plen) >= 0) {
         int level = 0;
         while (plen > 0) {
-            uint32_t c = path[plen - 1];
+            int pidx = plen - 1;
+            if (pidx < 0 || pidx >= 512) break;
+            uint32_t c = path[pidx];
             CtNode old = t->nodes[c];
             uint32_t expected_end;
             if (old.end >= (uint32_t)old_end)

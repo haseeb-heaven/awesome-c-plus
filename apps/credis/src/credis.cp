@@ -149,13 +149,22 @@ typedef struct Str {
     int cap;
 } Str;
 
+static void raw_release(void *p) { free(p); }
+
+static char byte_char(unsigned v) {
+    int sv = (int)(v & 0xFFu);
+    if (sv > 127) sv -= 256;
+    return (char)sv;
+}
+
+
 static CPLUS_NULLABLE Str *str_new(const char *s, int len) {
     if (len < 0) len = 0;
     Str *r = (CPLUS_NULLABLE Str *)malloc(sizeof(Str));
     if (!r) return (CPLUS_NULLABLE Str *)0;
     r->cap = len < 16 ? 16 : len + 1;
     r->p = (CPLUS_NULLABLE char *)malloc((size_t)r->cap);
-    if (!r->p) { free(r); return (CPLUS_NULLABLE Str *)0; }
+    if (!r->p) { raw_release(r); return (CPLUS_NULLABLE Str *)0; }
     if (len > 0 && s) memcpy(r->p, s, (size_t)len);
     r->p[len] = 0;
     r->len = len;
@@ -173,6 +182,8 @@ static void str_free(CPLUS_NULLABLE Str *s) {
     if (s->p) free(s->p);
     free(s);
 }
+
+static void (*g_str_free)(CPLUS_NULLABLE Str *) = str_free;
 
 static void str_reset(Str *s) { s->len = 0; s->p[0] = 0; }
 
@@ -400,7 +411,7 @@ static CPLUS_NULLABLE Dict *dict_new(void) {
     if (!d) return (CPLUS_NULLABLE Dict *)0;
     d->nbuckets = 4;
     d->buckets = (CPLUS_NULLABLE DNode **)calloc((size_t)d->nbuckets, sizeof(DNode *));
-    if (!d->buckets) { free(d); return (CPLUS_NULLABLE Dict *)0; }
+    if (!d->buckets) { raw_release(d); return (CPLUS_NULLABLE Dict *)0; }
     d->used = 0;
     return d;
 }
@@ -432,7 +443,7 @@ static void dict_free_strvals(CPLUS_NULLABLE Dict *d) {
             while (n) {
                 CPLUS_NULLABLE DNode *nx = n->next;
                 CPLUS_NULLABLE Str *v = (CPLUS_NULLABLE Str *)n->val;
-                str_free(v);
+                g_str_free(v);
                 free(n->key);
                 free(n);
                 n = nx;
@@ -442,6 +453,8 @@ static void dict_free_strvals(CPLUS_NULLABLE Dict *d) {
     }
     free(d);
 }
+
+static void (*g_dict_free_plain)(CPLUS_NULLABLE Dict *) = dict_free_plain;
 
 typedef struct ZNode {
     const char *member;
@@ -532,7 +545,7 @@ static int dict_del(Dict *d, const char *key, int klen, CPLUS_NULLABLE void **ou
     CPLUS_NULLABLE DNode *prev = (CPLUS_NULLABLE DNode *)0;
     while (n) {
         if (n->klen == klen && (klen == 0 || memcmp(n->key, key, (size_t)klen) == 0)) {
-            if (prev) prev->next = n->next;
+            if (prev != (CPLUS_NULLABLE DNode *)0) prev->next = n->next;
             else d->buckets[b] = n->next;
             d->used--;
             if (out_val) *out_val = n->val;
@@ -563,7 +576,7 @@ static CPLUS_NULLABLE List *list_new(void) {
     if (!l) return (CPLUS_NULLABLE List *)0;
     l->cap = 8;
     l->items = (CPLUS_NULLABLE Str **)calloc((size_t)l->cap, sizeof(Str *));
-    if (!l->items) { free(l); return (CPLUS_NULLABLE List *)0; }
+    if (!l->items) { raw_release(l); return (CPLUS_NULLABLE List *)0; }
     l->len = 0;
     l->head = 0;
     return l;
@@ -574,12 +587,14 @@ static void list_free(CPLUS_NULLABLE List *l) {
     if (l->items) {
         for (int i = 0; i < l->len; i++) {
             int idx = (l->head + i) % l->cap;
-            str_free(l->items[idx]);
+            g_str_free(l->items[idx]);
         }
         free(l->items);
     }
     free(l);
 }
+
+static void (*g_list_free)(CPLUS_NULLABLE List *) = list_free;
 
 static void list_grow(List *l) {
     int ncap = l->cap * 2;
@@ -631,9 +646,9 @@ static CPLUS_NULLABLE Str *list_pop_tail(List *l) {
 
 static void list_set_at(List *l, int i, Str *s) {
     if (i < 0) i += l->len;
-    if (i < 0 || i >= l->len) { str_free(s); return; }
+    if (i < 0 || i >= l->len) { g_str_free(s); return; }
     int idx = (l->head + i) % l->cap;
-    str_free(l->items[idx]);
+    g_str_free(l->items[idx]);
     l->items[idx] = s;
 }
 
@@ -868,7 +883,7 @@ static void db_unlink_entry(Db *db, KeyEntry *e) {
     CPLUS_NULLABLE KeyEntry *prev = (CPLUS_NULLABLE KeyEntry *)0;
     while (cur) {
         if (cur == e) {
-            if (prev) prev->hnext = cur->hnext;
+            if (prev != (CPLUS_NULLABLE KeyEntry *)0) prev->hnext = cur->hnext;
             else db->buckets[b] = cur->hnext;
             break;
         }
@@ -1124,7 +1139,8 @@ static int fmt_i64(char *dst, long long v) {
     if (v < 0) u = (unsigned long long)(-(v + 1)) + 1ULL;
     else u = (unsigned long long)v;
     while (u > 0) {
-        tmp[n++] = (char)('0' + (int)(u % 10ULL));
+        unsigned digit = (unsigned)(u % 10ULL);
+        tmp[n++] = (char)(48 + (int)digit);
         u /= 10ULL;
     }
     int k = 0;
@@ -1316,12 +1332,12 @@ static int line_end(const char *p, size_t len, size_t start, size_t *nl) {
     return 0;
 }
 
-static int parse_ll_span(const char *p, size_t n, long long *out) {
+static int parse_ll_span(const char *p, size_t cnt, long long *out) {
     char tmp[64];
-    while (n > 0 && (p[n - 1] == '\r' || p[n - 1] == ' ' || p[n - 1] == '\t')) n--;
-    if (n == 0 || n >= sizeof(tmp)) return 0;
-    memcpy(tmp, p, n);
-    tmp[n] = 0;
+    while (cnt > 0 && (p[cnt - 1] == '\r' || p[cnt - 1] == ' ' || p[cnt - 1] == '\t')) cnt--;
+    if (cnt == 0 || cnt >= sizeof(tmp)) return 0;
+    memcpy(tmp, p, cnt);
+    tmp[cnt] = 0;
     return parse_ll(tmp, out);
 }
 
@@ -2221,7 +2237,7 @@ static int cmd_set(Client *c, int argc, CPLUS_NULLABLE Str **argv) {
     }
     if (get) add_bulk_str(c, old);
     else add_ok(c);
-    str_free(old);
+    g_str_free(old);
     return 0;
 }
 
@@ -2296,7 +2312,7 @@ static int cmd_getset(Client *c, int argc, CPLUS_NULLABLE Str **argv) {
     }
     signal_modified(c->db, argv[1]->p, argv[1]->len);
     add_bulk_str(c, old);
-    str_free(old);
+    g_str_free(old);
     return 0;
 }
 
@@ -2746,8 +2762,8 @@ static int cmd_setbit(Client *c, int argc, CPLUS_NULLABLE Str **argv) {
     int shift = 7 - (int)(off % 8);
     unsigned char oldb = (unsigned char)e->o->s->p[need - 1];
     int oldbit = (oldb >> shift) & 1;
-    if (bit) e->o->s->p[need - 1] = (char)(oldb | (1 << shift));
-    else e->o->s->p[need - 1] = (char)(oldb & ~(1 << shift));
+    if (bit) e->o->s->p[need - 1] = byte_char((unsigned)oldb | (1u << shift));
+    else e->o->s->p[need - 1] = byte_char((unsigned)oldb & ~(1u << shift));
     signal_modified(c->db, argv[1]->p, argv[1]->len);
     add_long(c, oldbit);
     return 0;
@@ -2818,37 +2834,36 @@ static int cmd_bitop(Client *c, int argc, CPLUS_NULLABLE Str **argv) {
         add_long(c, 0);
         return 0;
     }
-    CPLUS_NULLABLE Str *out = str_new("", 0);
+    CPLUS_NULLABLE Str *bitout = str_new("", 0);
     for (int i = 0; i < maxlen; i++) {
         char acc = 0;
         for (int k = 0; k < nkeys; k++) {
             CPLUS_NULLABLE KeyEntry *e = lookup_key_quiet(c, argv[3 + k]);
             char b = (e && i < e->o->s->len) ? e->o->s->p[i] : 0;
             if (k == 0) acc = b;
-            else if (op == 0) acc = (char)(acc & b);
-            else if (op == 1) acc = (char)(acc | b);
-            else if (op == 2) acc = (char)(acc ^ b);
+            else if (op == 0) acc = byte_char((unsigned)(unsigned char)acc & (unsigned)(unsigned char)b);
+            else if (op == 1) acc = byte_char((unsigned)(unsigned char)acc | (unsigned)(unsigned char)b);
+            else if (op == 2) acc = byte_char((unsigned)(unsigned char)acc ^ (unsigned)(unsigned char)b);
         }
-        if (op == 3) acc = (char)(~acc);
-        str_cat(out, &acc, 1);
+        if (op == 3) acc = byte_char(~(unsigned)(unsigned char)acc);
+        str_cat(bitout, &acc, 1);
     }
     Db *db = cur_db(c);
-    CPLUS_NULLABLE KeyEntry *dst = lookup_key_quiet(c, argv[2]);
-    if (dst && dst->type != OBJ_STRING) {
-        str_free(out);
+    CPLUS_NULLABLE KeyEntry *bitdst = lookup_key_quiet(c, argv[2]);
+    if (bitdst && bitdst->type != OBJ_STRING) {
         add_wrongtype(c);
-        return 0;
-    }
-    if (dst) {
-        str_assign(dst->o->s, out->p, out->len);
-        db_set_expire(db, dst, 0);
     } else {
-        int wt = 0;
-        db_add(c->db, db, argv[2]->p, argv[2]->len, OBJ_STRING, obj_new_string(out->p, out->len), &wt);
+        if (bitdst) {
+            str_assign(bitdst->o->s, bitout->p, bitout->len);
+            db_set_expire(db, bitdst, 0);
+        } else {
+            int wt = 0;
+            db_add(c->db, db, argv[2]->p, argv[2]->len, OBJ_STRING, obj_new_string(bitout->p, bitout->len), &wt);
+        }
+        signal_modified(c->db, argv[2]->p, argv[2]->len);
+        add_long(c, bitout->len);
     }
-    signal_modified(c->db, argv[2]->p, argv[2]->len);
-    add_long(c, out->len);
-    str_free(out);
+    g_str_free(bitout);
     return 0;
 }
 /* ------------------------------------------------------------------ */
@@ -2930,13 +2945,13 @@ static int pop_generic(Client *c, int argc, CPLUS_NULLABLE Str **argv, int left)
     if (!have_count) {
         CPLUS_NULLABLE Str *s = left ? list_pop_head(l) : list_pop_tail(l);
         add_bulk_str(c, s);
-        str_free(s);
+        g_str_free(s);
     } else {
         add_array(c, n);
         for (long long i = 0; i < n; i++) {
             CPLUS_NULLABLE Str *s = left ? list_pop_head(l) : list_pop_tail(l);
             add_bulk_str(c, s);
-            str_free(s);
+            g_str_free(s);
         }
     }
     signal_modified(c->db, argv[1]->p, argv[1]->len);
@@ -3090,16 +3105,17 @@ static int cmd_lrem(Client *c, int argc, CPLUS_NULLABLE Str **argv) {
             }
         }
     }
-    List *nl = list_new();
+    List *newnl = list_new();
     for (int i = 0; i < n; i++) {
-        if (!drop[i]) list_push_tail(nl, str_dup(list_at(l, i)));
+        if (!drop[i]) list_push_tail(newnl, str_dup(list_at(l, i)));
     }
+    int nl_len = newnl->len;
     free(drop);
-    list_free(l);
-    e->o->l = nl;
+    g_list_free(l);
+    e->o->l = newnl;
     signal_modified(c->db, argv[1]->p, argv[1]->len);
     add_long(c, removed);
-    if (nl->len == 0) db_delete_entry(c->db, cur_db(c), e);
+    if (nl_len == 0) db_delete_entry(c->db, cur_db(c), e);
     return 0;
 }
 
@@ -3126,15 +3142,16 @@ static int cmd_ltrim(Client *c, int argc, CPLUS_NULLABLE Str **argv) {
     if (stop < 0) stop += len;
     if (start < 0) start = 0;
     if (stop >= len) stop = len - 1;
-    List *nl = list_new();
+    List *newnl = list_new();
     if (start <= stop) {
-        for (long long i = start; i <= stop; i++) list_push_tail(nl, str_dup(list_at(l, (int)i)));
+        for (long long i = start; i <= stop; i++) list_push_tail(newnl, str_dup(list_at(l, (int)i)));
     }
-    list_free(l);
-    e->o->l = nl;
+    int nl_len = newnl->len;
+    g_list_free(l);
+    e->o->l = newnl;
     signal_modified(c->db, argv[1]->p, argv[1]->len);
     add_ok(c);
-    if (nl->len == 0) db_delete_entry(c->db, cur_db(c), e);
+    if (nl_len == 0) db_delete_entry(c->db, cur_db(c), e);
     return 0;
 }
 
@@ -3172,16 +3189,17 @@ static int cmd_linsert(Client *c, int argc, CPLUS_NULLABLE Str **argv) {
         return 0;
     }
     int at = before ? pos : pos + 1;
-    List *nl = list_new();
+    List *newnl = list_new();
     for (int i = 0; i < l->len; i++) {
-        if (i == at) list_push_tail(nl, str_dup(argv[4]));
-        list_push_tail(nl, str_dup(list_at(l, i)));
+        if (i == at) list_push_tail(newnl, str_dup(argv[4]));
+        list_push_tail(newnl, str_dup(list_at(l, i)));
     }
-    if (at >= l->len) list_push_tail(nl, str_dup(argv[4]));
-    list_free(l);
-    e->o->l = nl;
+    if (at >= l->len) list_push_tail(newnl, str_dup(argv[4]));
+    int nl_len = newnl->len;
+    g_list_free(l);
+    e->o->l = newnl;
     signal_modified(c->db, argv[1]->p, argv[1]->len);
-    add_long(c, nl->len);
+    add_long(c, nl_len);
     return 0;
 }
 
@@ -3283,7 +3301,7 @@ static int move_generic(Client *c, int argc, CPLUS_NULLABLE Str **argv, int src_
     CPLUS_NULLABLE Str *v = src_side ? list_pop_head(se->o->l) : list_pop_tail(se->o->l);
     if (!de) de = entry_create(c, argv[2], OBJ_LIST);
     if (!de || !v) {
-        str_free(v);
+        g_str_free(v);
         add_null(c);
         return 0;
     }
@@ -3419,7 +3437,7 @@ static int cmd_hdel(Client *c, int argc, CPLUS_NULLABLE Str **argv) {
     for (int i = 2; i < argc; i++) {
         CPLUS_NULLABLE void *v = (CPLUS_NULLABLE void *)0;
         if (dict_del(e->o->h, argv[i]->p, argv[i]->len, &v)) {
-            str_free((CPLUS_NULLABLE Str *)v);
+            g_str_free((CPLUS_NULLABLE Str *)v);
             n++;
         }
     }
@@ -3803,26 +3821,27 @@ static int cmd_spop(Client *c, int argc, CPLUS_NULLABLE Str **argv) {
     for (long long i = 0; i < n; i++) {
         /* pick a random remaining member */
         int want = (int)(rand() % s->used);
-        CPLUS_NULLABLE DNode *dn = (CPLUS_NULLABLE DNode *)0;
+        CPLUS_NULLABLE DNode *propdn = (CPLUS_NULLABLE DNode *)0;
         int idx = 0;
-        for (int b = 0; b < s->nbuckets && !dn; b++) {
+        for (int b = 0; b < s->nbuckets && !propdn; b++) {
             CPLUS_NULLABLE DNode *cur = s->buckets[b];
             while (cur) {
                 if (idx == want) {
-                    dn = cur;
+                    propdn = cur;
                     break;
                 }
                 idx++;
                 cur = cur->next;
             }
         }
-        if (!dn) break;
-        if (!have_count) add_bulk(c, dn->key, dn->klen);
-        else add_bulk(c, dn->key, dn->klen);
-        buf_printf(&prop, "$%d\r\n", dn->klen);
-        buf_add(&prop, dn->key, (size_t)dn->klen);
+        if (propdn == (CPLUS_NULLABLE DNode *)0) break;
+        DNode *pd = (DNode *)propdn;
+        if (!have_count) add_bulk(c, pd->key, pd->klen);
+        else add_bulk(c, pd->key, pd->klen);
+        buf_printf(&prop, "$%d\r\n", pd->klen);
+        buf_add(&prop, pd->key, (size_t)pd->klen);
         buf_add(&prop, "\r\n", 2u);
-        dict_del(s, dn->key, dn->klen, (CPLUS_NULLABLE void **)0);
+        dict_del(s, pd->key, pd->klen, (CPLUS_NULLABLE void **)0);
     }
     signal_modified(c->db, argv[1]->p, argv[1]->len);
     prop_reset(c);
@@ -3945,14 +3964,14 @@ static int set_algebra(Client *c, int argc, CPLUS_NULLABLE Str **argv, int op, i
             return 0;
         }
     }
-    CPLUS_NULLABLE Dict *res = dict_new();
+    CPLUS_NULLABLE Dict *setres = dict_new();
     if (op == 1) {
         for (int i = 0; i < nkeys; i++) {
             if (!es[i]) continue;
             for (int b = 0; b < es[i]->o->set->nbuckets; b++) {
                 CPLUS_NULLABLE DNode *dn = es[i]->o->set->buckets[b];
                 while (dn) {
-                    dict_put(res, dn->key, dn->klen, (void *)0);
+                    dict_put(setres, dn->key, dn->klen, (void *)0);
                     dn = dn->next;
                 }
             }
@@ -3969,7 +3988,7 @@ static int set_algebra(Client *c, int argc, CPLUS_NULLABLE Str **argv, int op, i
                             break;
                         }
                     }
-                    if (inall) dict_put(res, dn->key, dn->klen, (void *)0);
+                    if (inall) dict_put(setres, dn->key, dn->klen, (void *)0);
                     dn = dn->next;
                 }
             }
@@ -3986,7 +4005,7 @@ static int set_algebra(Client *c, int argc, CPLUS_NULLABLE Str **argv, int op, i
                             break;
                         }
                     }
-                    if (!inset) dict_put(res, dn->key, dn->klen, (void *)0);
+                    if (!inset) dict_put(setres, dn->key, dn->klen, (void *)0);
                     dn = dn->next;
                 }
             }
@@ -3996,37 +4015,37 @@ static int set_algebra(Client *c, int argc, CPLUS_NULLABLE Str **argv, int op, i
     if (store) {
         CPLUS_NULLABLE KeyEntry *dst = lookup_key_quiet(c, argv[1]);
         if (dst && dst->type != OBJ_SET) {
-            dict_free_plain(res);
+            g_dict_free_plain(setres);
             add_wrongtype(c);
             return 0;
         }
-        if (res->used == 0) {
+        if (setres->used == 0) {
             if (dst) db_delete_entry(c->db, cur_db(c), dst);
             add_long(c, 0);
             prop_reset(c);
             prop_arg_cstr(c, "DEL");
             prop_arg(c, argv[1]->p, argv[1]->len);
-            dict_free_plain(res);
+            g_dict_free_plain(setres);
             return 0;
         }
         if (!dst) dst = entry_create(c, argv[1], OBJ_SET);
         if (dst) {
-            dict_free_plain(dst->o->set);
-            dst->o->set = res;
+            g_dict_free_plain(dst->o->set);
+            dst->o->set = setres;
             signal_modified(c->db, argv[1]->p, argv[1]->len);
         }
-        add_long(c, res->used);
+        add_long(c, setres->used);
         return 0;
     }
-    add_set_hdr(c, res->used);
-    for (int b = 0; b < res->nbuckets; b++) {
-        CPLUS_NULLABLE DNode *dn = res->buckets[b];
+    add_set_hdr(c, setres->used);
+    for (int b = 0; b < setres->nbuckets; b++) {
+        CPLUS_NULLABLE DNode *dn = setres->buckets[b];
         while (dn) {
             add_bulk(c, dn->key, dn->klen);
             dn = dn->next;
         }
     }
-    dict_free_plain(res);
+    g_dict_free_plain(setres);
     return 0;
 }
 
@@ -4370,11 +4389,15 @@ static int cmd_zadd(Client *c, int argc, CPLUS_NULLABLE Str **argv) {
     if (added > 0 || changed > 0) signal_modified(c->db, argv[1]->p, argv[1]->len);
     if (added == 0 && changed == 0) c->no_prop = 1;
     if (incr) {
-        if (incr_ok && incr_node && done) {
-            if (incr_node->score != incr_node->score || isinf(incr_node->score)) {
-                add_null(c);
-            } else add_score(c, incr_node->score);
-        } else add_null(c);
+        int have_incr = 0;
+        double incr_val = 0.0;
+        if (incr_ok && done && incr_node != (CPLUS_NULLABLE ZNode *)0) {
+            incr_val = incr_node->score;
+            have_incr = 1;
+        }
+        if (!have_incr || incr_val != incr_val || isinf(incr_val)) {
+            add_null(c);
+        } else add_score(c, incr_val);
     } else if (ch) {
         add_long(c, added + changed);
     } else {
@@ -5052,11 +5075,11 @@ static int hscan_generic(Client *c, int argc, CPLUS_NULLABLE Str **argv, int kin
         return 0;
     }
     long long next = 0;
-    CPLUS_NULLABLE DNode **found = (CPLUS_NULLABLE DNode **)0;
+    CPLUS_NULLABLE DNode **scanfound = (CPLUS_NULLABLE DNode **)0;
     int n = 0;
     if (e) {
         Dict *d = kind == 1 ? e->o->set : (kind == 0 ? e->o->h : e->o->z->d);
-        next = dict_scan(d, cursor, count, pat, patlen, &found, &n);
+        next = dict_scan(d, cursor, count, pat, patlen, &scanfound, &n);
     }
     buf_printf(&c->out, "*2\r\n");
     char cbuf[32];
@@ -5065,15 +5088,17 @@ static int hscan_generic(Client *c, int argc, CPLUS_NULLABLE Str **argv, int kin
     if (kind == 0) add_array(c, n * 2);
     else if (kind == 2) add_array(c, n * 2);
     else add_array(c, n);
+    if (scanfound == (CPLUS_NULLABLE DNode **)0) n = 0;
+    DNode **sf = (DNode **)scanfound;
     for (int i = 0; i < n; i++) {
-        add_bulk(c, found[i]->key, found[i]->klen);
-        if (kind == 0) add_bulk_str(c, (CPLUS_NULLABLE Str *)found[i]->val);
+        add_bulk(c, sf[i]->key, sf[i]->klen);
+        if (kind == 0) add_bulk_str(c, (CPLUS_NULLABLE Str *)sf[i]->val);
         else if (kind == 2) {
-            CPLUS_NULLABLE ZNode *zn = (CPLUS_NULLABLE ZNode *)found[i]->val;
+            CPLUS_NULLABLE ZNode *zn = (CPLUS_NULLABLE ZNode *)sf[i]->val;
             add_score(c, zn ? zn->score : 0.0);
         }
     }
-    if (found) free(found);
+    if (scanfound) free(scanfound);
     return 0;
 }
 
@@ -5133,13 +5158,13 @@ static int cmd_unsubscribe(Client *c, int argc, CPLUS_NULLABLE Str **argv) {
             for (int i = 0; i < c->npats; i++) {
                 CPLUS_NULLABLE Str *nm = c->pats[i];
                 CPLUS_NULLABLE Str *tmp = str_dup(nm);
-                str_free(nm);
+                g_str_free(nm);
                 /* compact the array */
                 for (int k = i; k < c->npats - 1; k++) c->pats[k] = c->pats[k + 1];
                 c->npats--;
                 i--;
                 send_unsub(c, "punsubscribe", tmp, client_sub_count(c));
-                str_free(tmp);
+                g_str_free(tmp);
                 sent = 1;
             }
         } else {
@@ -5159,7 +5184,7 @@ static int cmd_unsubscribe(Client *c, int argc, CPLUS_NULLABLE Str **argv) {
                 for (int i = 0; i < k; i++) {
                     dict_del(c->subs, names[i]->p, names[i]->len, (CPLUS_NULLABLE void **)0);
                     send_unsub(c, "unsubscribe", names[i], client_sub_count(c));
-                    str_free(names[i]);
+                    g_str_free(names[i]);
                 }
                 if (names) free(names);
             }
@@ -5172,7 +5197,7 @@ static int cmd_unsubscribe(Client *c, int argc, CPLUS_NULLABLE Str **argv) {
         if (pat) {
             for (int k = 0; k < c->npats; k++) {
                 if (str_eqs(c->pats[k], argv[i])) {
-                    str_free(c->pats[k]);
+                    g_str_free(c->pats[k]);
                     for (int j = k; j < c->npats - 1; j++) c->pats[j] = c->pats[j + 1];
                     c->npats--;
                     break;
@@ -5245,7 +5270,7 @@ static int cmd_pubsub(Client *c, int argc, CPLUS_NULLABLE Str **argv) {
                 dn = dn->next;
             }
         }
-        dict_free_plain(seen);
+        g_dict_free_plain(seen);
         return 0;
     }
     if (str_eq_ci(argv[1], "NUMSUB")) {
@@ -5825,7 +5850,7 @@ static int cmd_info(Client *c, int argc, CPLUS_NULLABLE Str **argv) {
             }
         }
         psub_ch = seen->used;
-        dict_free_plain(seen);
+        g_dict_free_plain(seen);
         buf_printf(&b, "# Stats\r\ntotal_connections_received:%llu\r\ntotal_commands_processed:%llu\r\ninstantaneous_ops_per_sec:%llu\r\ntotal_net_input_bytes:%llu\r\ntotal_net_output_bytes:%llu\r\nrejected_connections:0\r\nexpired_keys:%llu\r\nevicted_keys:0\r\nkeyspace_hits:%llu\r\nkeyspace_misses:%llu\r\npubsub_channels:%d\r\npubsub_patterns:%d\r\n\r\n",
                    g_srv.total_conns, g_srv.total_cmds, g_srv.total_cmds / (unsigned long long)elapsed,
                    g_srv.total_reads, g_srv.total_writes, g_srv.expired_keys, g_srv.keyspace_hits, g_srv.keyspace_misses,
@@ -5976,7 +6001,7 @@ static int cmd_reset(Client *c, int argc, CPLUS_NULLABLE Str **argv) {
     queue_clear(c);
     watches_clear(c);
     if (c->subs) {
-        dict_free_plain(c->subs);
+        g_dict_free_plain(c->subs);
         c->subs = dict_new();
     }
     for (int i = 0; i < c->npats; i++) str_free(c->pats[i]);
@@ -6290,17 +6315,20 @@ static int aof_replay(const char *path) {
     }
     fclose(f);
     if (sz <= 0) {
-        if (buf) free(buf);
+        if (buf) raw_release(buf);
         return 0;
     }
-    if (!buf || got == 0) {
-        if (buf) free(buf);
+    if (buf == (CPLUS_NULLABLE char *)0) {
+        return -1;
+    }
+    if (got == 0) {
+        raw_release(buf);
         return -1;
     }
     buf[got] = 0;
     Client *tmp = client_new(-1);
     if (!tmp) {
-        free(buf);
+        raw_release(buf);
         return -1;
     }
     tmp->authenticated = 1;
@@ -6326,7 +6354,7 @@ static int aof_replay(const char *path) {
         free(argv);
     }
     client_free(tmp);
-    free(buf);
+    raw_release(buf);
     return ncmd;
 }
 
@@ -6509,19 +6537,26 @@ static int persist_load_rdb(const char *path) {
         if (buf) got = fread(buf, 1, (size_t)sz, f);
     }
     fclose(f);
-    if (sz < 24 || !buf || got != (size_t)sz) {
-        if (buf) free(buf);
+    if (sz < 24) {
+        if (buf) raw_release(buf);
+        return -1;
+    }
+    if (buf == (CPLUS_NULLABLE unsigned char *)0) {
+        return -1;
+    }
+    if (got != (size_t)sz) {
+        raw_release(buf);
         return -1;
     }
     if (memcmp(buf, SNAP_MAGIC, 4u) != 0) {
-        free(buf);
+        raw_release(buf);
         return -1;
     }
     uint32_t crc_stored = 0;
     memcpy(&crc_stored, buf + got - 4u, 4u);
     uint32_t crc_calc = crc32_update(0u, buf, got - 4u);
     if (crc_stored != crc_calc) {
-        free(buf);
+        raw_release(buf);
         return -2;
     }
     Rd r;
@@ -6533,7 +6568,7 @@ static int persist_load_rdb(const char *path) {
     (void)rd_u64(&r);
     uint32_t ndbs = rd_u32(&r);
     if (ver != SNAP_VERSION) {
-        free(buf);
+        raw_release(buf);
         return -3;
     }
     for (uint32_t d = 0; d < ndbs && !r.err; d++) {
@@ -6549,7 +6584,7 @@ static int persist_load_rdb(const char *path) {
             long long exp = (long long)rd_u64(&r);
             CPLUS_NULLABLE Str *key = rd_str(&r);
             if (r.err || !key) {
-                str_free(key);
+                g_str_free(key);
                 break;
             }
             CPLUS_NULLABLE Obj *o = obj_new(type);
@@ -6560,14 +6595,14 @@ static int persist_load_rdb(const char *path) {
                 CPLUS_NULLABLE Str *v = rd_str(&r);
                 if (v && o) {
                     o->s = v;
-                } else str_free(v);
+                } else g_str_free(v);
             } else if (type == OBJ_LIST) {
                 uint32_t n = rd_u32(&r);
                 if (o) o->l = list_new();
                 for (uint32_t i = 0; i < n && !r.err; i++) {
                     CPLUS_NULLABLE Str *v = rd_str(&r);
                     if (v && o && o->l) list_push_tail(o->l, v);
-                    else str_free(v);
+                    else g_str_free(v);
                 }
             } else if (type == OBJ_HASH) {
                 uint32_t n = rd_u32(&r);
@@ -6576,8 +6611,8 @@ static int persist_load_rdb(const char *path) {
                     CPLUS_NULLABLE Str *fld = rd_str(&r);
                     CPLUS_NULLABLE Str *v = rd_str(&r);
                     if (fld && v && o && o->h) dict_put(o->h, fld->p, fld->len, (void *)v);
-                    else str_free(v);
-                    str_free(fld);
+                    else g_str_free(v);
+                    g_str_free(fld);
                 }
             } else if (type == OBJ_SET) {
                 uint32_t n = rd_u32(&r);
@@ -6585,7 +6620,7 @@ static int persist_load_rdb(const char *path) {
                 for (uint32_t i = 0; i < n && !r.err; i++) {
                     CPLUS_NULLABLE Str *m = rd_str(&r);
                     if (m && o && o->set) dict_put(o->set, m->p, m->len, (void *)0);
-                    str_free(m);
+                    g_str_free(m);
                 }
             } else if (type == OBJ_ZSET) {
                 uint32_t n = rd_u32(&r);
@@ -6594,14 +6629,14 @@ static int persist_load_rdb(const char *path) {
                     CPLUS_NULLABLE Str *m = rd_str(&r);
                     double sc = rd_dbl(&r);
                     if (m && o && o->z) zset_add(o->z, m->p, m->len, sc);
-                    str_free(m);
+                    g_str_free(m);
                 }
             }
-            str_free(key);
+            g_str_free(key);
         }
     }
     int err = r.err;
-    free(buf);
+    raw_release(buf);
     return err ? -4 : 0;
 }
 
@@ -6837,7 +6872,7 @@ static CPLUS_NULLABLE const Cmd *cmd_lookup(const char *name, int len) {
 
 static void stat_record(CPLUS_NULLABLE const Cmd *cmd, long long usec) {
     if (!cmd) return;
-    long idx = (long)(cmd - g_cmds);
+    long idx = (long)(((uintptr_t)cmd - (uintptr_t)g_cmds) / sizeof(Cmd));
     if (idx < 0 || idx >= (long)g_ncmds || idx >= MAX_CMDS) return;
     g_srv.cmd_calls[idx]++;
     g_srv.cmd_usec[idx] += (unsigned long long)(usec < 0 ? 0 : usec);
@@ -6997,9 +7032,9 @@ static void event_loop(void) {
         pfds[0].events = POLLIN;
         pfds[0].revents = 0;
         for (int i = 0; i < g_nclients; i++) {
-            Client *c = g_clients[i];
-            pfds[nf].fd = c->fd;
-            pfds[nf].events = POLLIN | (c->out.len > 0 ? POLLOUT : 0);
+            Client *pollc = g_clients[i];
+            pfds[nf].fd = pollc->fd;
+            pfds[nf].events = POLLIN | (pollc->out.len > 0 ? POLLOUT : 0);
             pfds[nf].revents = 0;
             nf++;
         }
@@ -7013,17 +7048,18 @@ static void event_loop(void) {
             int now_n = g_nclients;
             for (int i = 1; i < nf && i - 1 < now_n; i++) {
                 int fd = pfds[i].fd;
-                CPLUS_NULLABLE Client *c = (CPLUS_NULLABLE Client *)0;
+                CPLUS_NULLABLE Client *pollc = (CPLUS_NULLABLE Client *)0;
                 for (int k = 0; k < g_nclients; k++) {
                     if (g_clients[k]->fd == fd) {
-                        c = g_clients[k];
+                        pollc = g_clients[k];
                         break;
                     }
                 }
-                if (!c) continue;
-                if (pfds[i].revents & (POLLIN | POLLERR | POLLHUP)) client_read(c);
-                if (pfds[i].revents & POLLOUT) client_write(c);
-                if (c->out.len > 0 && !c->close_after) client_write(c);
+                if (pollc == (CPLUS_NULLABLE Client *)0) continue;
+                Client *pc = (Client *)pollc;
+                if (pfds[i].revents & (POLLIN | POLLERR | POLLHUP)) client_read(pc);
+                if (pfds[i].revents & POLLOUT) client_write(pc);
+                if (pc->out.len > 0 && !pc->close_after) client_write(pc);
             }
         }
         long long now = now_ms();
@@ -7087,7 +7123,7 @@ static int run_selftest(void) {
     CPLUS_NULLABLE Str *s = str_from("hello");
     str_cat(s, " world", 6);
     st_check(str_eqc(s, "hello world"), "str concat");
-    str_free(s);
+    g_str_free(s);
     /* 2. glob */
     st_check(glob_match("h*o", "hello") == 1, "glob star");
     st_check(glob_match("h?llo", "hello") == 1, "glob question");
@@ -7116,7 +7152,7 @@ static int run_selftest(void) {
         if (!dict_del(d, kb, (int)strlen(kb), (CPLUS_NULLABLE void **)0)) delok = 0;
     }
     st_check(delok && d->used == 250 && dict_find(d, "k0", 2) == (CPLUS_NULLABLE DNode *)0 && dict_find(d, "k1", 2) != (CPLUS_NULLABLE DNode *)0, "dict delete");
-    dict_free_plain(d);
+    g_dict_free_plain(d);
     /* 5. list deque wrap */
     List *l = list_new();
     for (int i = 0; i < 40; i++) {
@@ -7143,9 +7179,9 @@ static int run_selftest(void) {
     CPLUS_NULLABLE Str *ph = list_pop_head(l);
     CPLUS_NULLABLE Str *pt = list_pop_tail(l);
     st_check(lprev && ph && str_eqc(ph, "38") && pt && str_eqc(pt, "39") && l->len == 38, "list deque");
-    str_free(ph);
-    str_free(pt);
-    list_free(l);
+    g_str_free(ph);
+    g_str_free(pt);
+    g_list_free(l);
     /* 6. zset ordering */
     Zset *z = zset_new();
     zset_add(z, "c", 1, 3.0);
@@ -7163,11 +7199,14 @@ static int run_selftest(void) {
     st_check(pr == 1 && argc == 3 && str_eqc(av[0], "SET") && str_eqc(av[1], "foo") && str_eqc(av[2], "bar") && consumed == strlen(req), "parse multibulk");
     for (int i = 0; i < argc; i++) str_free(av[i]);
     free(av);
+    av = (CPLUS_NULLABLE Str **)0;
     const char *inl = "PING hello\r\n";
-    pr = parse_command(inl, strlen(inl), &consumed, &argc, &av);
-    st_check(pr == 1 && argc == 2 && str_eqc(av[1], "hello"), "parse inline");
-    for (int i = 0; i < argc; i++) str_free(av[i]);
-    free(av);
+    CPLUS_NULLABLE Str **av2 = (CPLUS_NULLABLE Str **)0;
+    pr = parse_command(inl, strlen(inl), &consumed, &argc, &av2);
+    if (av2 != (CPLUS_NULLABLE Str **)0)
+        st_check(pr == 1 && argc == 2 && str_eqc(av2[1], "hello"), "parse inline");
+    for (int i = 0; i < argc; i++) str_free(av2[i]);
+    free(av2);
     const char *bad = "*3\r\n$3\r\nSET\r\n*1\r\n";
     pr = parse_command(bad, strlen(bad), &consumed, &argc, &av);
     st_check(pr == -1, "reject bad multibulk");

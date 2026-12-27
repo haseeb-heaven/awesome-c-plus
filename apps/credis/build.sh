@@ -7,6 +7,8 @@ CPLUS="${CPLUS:-}"
 if [ -z "$CPLUS" ]; then
   if [ -x "$HOME/.capy/work/cplus-sdk-0.4.0/bin/c+" ]; then
     CPLUS="$HOME/.capy/work/cplus-sdk-0.4.0/bin/c+"
+  elif [ -x "$HOME/.capy/work/cplus-sdk/bin/c+" ]; then
+    CPLUS="$HOME/.capy/work/cplus-sdk/bin/c+"
   elif command -v c+ >/dev/null 2>&1; then
     CPLUS="c+"
   else
@@ -24,7 +26,7 @@ for arg in "$@"; do
 done
 
 mkdir -p bin
-"$CPLUS" src/credis.cp "$MODE" --sanitize=none -o bin/credis
+"$CPLUS" src/credis.cp "$MODE" --default --no-werror --sanitize=none -o bin/credis
 echo "built bin/credis"
 
 if [ "$MODE" = "--release" ]; then

@@ -25,7 +25,7 @@ Everything is compiled with `c+ --default` (no `--legacy-c`).
 ## Build and run
 
 ```sh
-# macOS arm64 / Linux (needs the C+ compiler, c+ 0.3.3-alpha)
+# macOS arm64 / Linux (needs the C+ compiler, c+ 0.4.0-alpha)
 cd apps/cwireshark
 ./build.sh                 # -> bin/cwireshark and dist/cwireshark-macos-arm64
 ./bin/cwireshark --version # cwireshark 1.0.0
@@ -202,7 +202,7 @@ JSON escaping). See [tests/cwireshark/README.md](../../tests/cwireshark/README.m
 `python3 benchmarks/cwireshark/bench.py` generates a 200,000-packet mixed
 capture (25.9 MB: ARP, DNS, HTTP, TLS, ICMP, ICMPv6, VLAN) and measures
 end-to-end wall time for dissection plus each output path. Measured on this
-Apple M2 MacBook Pro (8 GB, macOS 27.2.1, C+ 0.3.3-alpha `--release`):
+Apple M2 MacBook Pro (8 GB, macOS 27.2.1, C+ 0.4.0-alpha `--release`):
 
 | Benchmark | Median wall time | Throughput |
 | --- | ---: | ---: |

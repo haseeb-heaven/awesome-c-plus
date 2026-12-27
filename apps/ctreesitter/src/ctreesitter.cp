@@ -74,25 +74,30 @@ static int read_all(const char *path, char **out, size_t *out_len) {
     }
     size_t cap = 8192;
     size_t len = 0;
-    char *buf = (char *)malloc(cap + 1);
-    if (buf == (char *)0) {
+    char *fbuf = (char *)malloc(cap + 1);
+    if (fbuf == (char *)0) {
         fprintf(stderr, "ctreesitter: out of memory\n");
         exit(70);
     }
     for (;;) {
         if (len + 4096 > cap) {
             cap *= 2;
-            buf = (char *)ct_realloc_or_die(buf, cap + 1);
+            char *fgrown = (char *)realloc(fbuf, cap + 1);
+            if (fgrown == NULL) {
+                fprintf(stderr, "ctreesitter: out of memory\n");
+                exit(70);
+            }
+            fbuf = fgrown;
         }
-        size_t n = fread(buf + len, 1, cap - len, fp);
+        size_t n = fread(fbuf + len, 1, cap - len, fp);
         len += n;
         if (n == 0)
             break;
     }
-    buf[len] = 0;
+    fbuf[len] = 0;
     if (!is_stdin)
         fclose(fp);
-    *out = buf;
+    *out = fbuf;
     *out_len = len;
     return 1;
 }
@@ -168,12 +173,12 @@ static void report_tree_errors(CtTree *t, const char *path) {
         CtNode *nd = &t->nodes[i];
         if (!(nd->flags & (CT_F_ERROR | CT_F_MISSING)))
             continue;
-        int line, col;
+        int line = 0, col = 0;
         ct_tree_line_col(t, nd->start, &line, &col);
         if (nd->flags & CT_F_MISSING) {
             fprintf(stderr, "%s:%d:%d: error: missing %s\n", path, line, col, ct_sym_name(t->g, (int)nd->kind));
         } else {
-            int el, ec;
+            int el = 0, ec = 0;
             ct_tree_line_col(t, nd->end, &el, &ec);
             fprintf(stderr, "%s:%d:%d: error: unexpected input (%.20s)\n", path, line, col,
                     nd->start < t->src_len ? t->src + nd->start : "");
@@ -307,7 +312,7 @@ static int cmd_parse(int argc, char **argv) {
 
 static void capture_to_json(CtTree *t, const char *capname, uint32_t ni, CtBuf *b) {
     CtNode *nd = &t->nodes[ni];
-    int sl, sc, el, ec;
+    int sl = 0, sc = 0, el = 0, ec = 0;
     ct_tree_line_col(t, nd->start, &sl, &sc);
     ct_tree_line_col(t, nd->end, &el, &ec);
     ct_buf_puts(b, "{\"capture\":");
@@ -415,7 +420,7 @@ static int cmd_query(int argc, char **argv) {
         for (ri = 0; ri < res.n; ri++) {
             for (ci = 0; ci < res.v[ri].ncaps; ci++) {
                 CtNode *nd = &t.nodes[res.v[ri].caps[ci].node];
-                int sl, sc;
+                int sl = 0, sc = 0;
                 ct_tree_line_col(&t, nd->start, &sl, &sc);
                 ct_buf_printf(&out, "%s\t%s\t%d:%d\t%.*s\n", res.v[ri].caps[ci].name, ct_sym_name(&lg.g, (int)nd->kind),
                               sl, sc, (int)(nd->end - nd->start), t.src + nd->start);
@@ -625,7 +630,7 @@ static int cmd_symbols(int argc, char **argv) {
         for (ri = 0; ri < res.n; ri++) {
             for (ci = 0; ci < res.v[ri].ncaps; ci++) {
                 CtNode *nd = &t.nodes[res.v[ri].caps[ci].node];
-                int sl, sc;
+                int sl = 0, sc = 0;
                 ct_tree_line_col(&t, nd->start, &sl, &sc);
                 if (!first)
                     ct_buf_putc(&out, ',');
@@ -642,7 +647,7 @@ static int cmd_symbols(int argc, char **argv) {
         for (ri = 0; ri < res.n; ri++) {
             for (ci = 0; ci < res.v[ri].ncaps; ci++) {
                 CtNode *nd = &t.nodes[res.v[ri].caps[ci].node];
-                int sl, sc;
+                int sl = 0, sc = 0;
                 ct_tree_line_col(&t, nd->start, &sl, &sc);
                 ct_buf_printf(&out, "%s\t%.*s\t%d:%d\n", res.v[ri].caps[ci].name, (int)(nd->end - nd->start),
                               t.src + nd->start, sl, sc);

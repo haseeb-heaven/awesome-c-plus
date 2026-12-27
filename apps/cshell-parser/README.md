@@ -65,7 +65,7 @@ the C+ SDK headers and the C standard library:
 
 ## Build
 
-Toolchain: the C+ compiler `c+` (v0.3.3-alpha). The SDK is expected on `PATH` or at
+Toolchain: the C+ compiler `c+` (v0.4.0-alpha). The SDK is expected on `PATH` or at
 `~/.capy/work/cplus-sdk/bin`.
 
 ```sh
@@ -124,7 +124,7 @@ a `K_SCRIPT` node or `nullptr` with `g_err` (`line`, `col`, `msg`) set; `emit_js
 `emit_sexp`, `emit_pretty` write to an `OutBuf`. See `examples/embed.cp`:
 
 ```sh
-c+ build examples/embed.cp --release --default --no-werror --sanitize=none -I src -o bin/embed
+c+ examples/embed.cp --release --default --no-werror --sanitize=none -I src -o bin/embed
 ./bin/embed 'for f in *.c; do gcc "$f"; done'
 ```
 
@@ -154,7 +154,7 @@ the embed example built from source. See `tests/cshell-parser/README.md`.
 
 ## Benchmark
 
-Measured on this Apple Silicon MacBook Pro (macOS 27.2.1, arm64) with the C+ 0.3.3-alpha
+Measured on this Apple Silicon MacBook Pro (macOS 27.2.1, arm64) with the C+ 0.4.0-alpha
 release build on a deterministic 328,037-byte POSIX shell corpus (12,762 lines,
 81,847 AST nodes, 48,845 tokens). Full method and numbers in
 [`benchmarks/cshell-parser/results.md`](../../benchmarks/cshell-parser/results.md).

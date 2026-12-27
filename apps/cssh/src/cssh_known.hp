@@ -184,6 +184,8 @@ static int kh_append(const char *path, const char *host, int port, const char *k
     if (f == NULL) {
         free(field);
         free(b64);
+        field = NULL;
+        b64 = NULL;
         return -1;
     }
     fprintf(f, "%s %s %s\n", field, keytype, b64);

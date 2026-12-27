@@ -13,21 +13,21 @@ static const char *g_file = "<stdin>";
 static char *read_all(ShellArena *mem, FILE *fp, int *out_len) {
     int cap = 65536;
     int n = 0;
-    char *buf = (char *)mem->alloc((size_t)cap);
+    char *rdbuf = (char *)mem->alloc((size_t)cap);
     while (1) {
         if (n == cap) {
             int nc = cap * 2;
-            char *nb = (char *)mem->alloc((size_t)nc);
-            memcpy(nb, buf, (size_t)n);
-            buf = nb;
+            char *rdnb = (char *)mem->alloc((size_t)nc);
+            memcpy(rdnb, rdbuf, (size_t)n);
+            rdbuf = rdnb;
             cap = nc;
         }
-        size_t got = fread(buf + n, 1, (size_t)(cap - n), fp);
+        size_t got = fread(rdbuf + n, 1, (size_t)(cap - n), fp);
         if (got == 0) break;
         n += (int)got;
     }
     *out_len = n;
-    return buf;
+    return rdbuf;
 }
 
 static void print_syntax_error(void) {
@@ -262,10 +262,12 @@ static int selftest(void) {
 }
 
 int main(int argc, char **argv) {
-    ShellArena ast = ShellArena(CSHELL_AST_ARENA_BYTES);
+    ShellArena *astp = (ShellArena *)malloc(sizeof(ShellArena));
+    if (astp == nullptr) { fprintf(stderr, "%s: cannot allocate the arena\n", g_prog); return 2; }
+    *astp = ShellArena(CSHELL_AST_ARENA_BYTES);
     ShellArena src_mem = ShellArena(CSHELL_SRC_ARENA_BYTES);
-    if (!ast.is_ready() || !src_mem.is_ready()) { fprintf(stderr, "%s: cannot allocate the arena\n", g_prog); return 2; }
-    g_ast = &ast;
+    if (!astp->is_ready() || !src_mem.is_ready()) { fprintf(stderr, "%s: cannot allocate the arena\n", g_prog); return 2; }
+    g_ast = astp;
 
     const char *path = nullptr;
     const char *code = nullptr;
@@ -299,7 +301,7 @@ int main(int argc, char **argv) {
         g_file = "<string>";
     } else if (path) {
         FILE *fp = fopen(path, "rb");
-        if (!fp) { fprintf(stderr, "%s: cannot open '%s'\n", g_prog, path); return 2; }
+        if (!fp) { fprintf(stderr, "%s: cannot open '%s'\n", g_prog, path != nullptr ? path : "?"); return 2; }
         src = read_all(&src_mem, fp, &len);
         fclose(fp);
         g_file = path;

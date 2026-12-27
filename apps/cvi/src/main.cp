@@ -5,7 +5,7 @@
  *   cvi --keys KEYS FILE          scripted/headless: run keys, dump results
  *   cvi --selftest                built-in unit checks
  *
- * Build: c+ build src/main.cp --release --sanitize=none -o bin/cvi
+ * Build: c+ src/main.cp --release --sanitize=none -o bin/cvi
  */
 #include "cvi_term.hp"
 

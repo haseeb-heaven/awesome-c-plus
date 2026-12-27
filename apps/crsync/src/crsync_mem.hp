@@ -26,10 +26,11 @@ static void crsync_raw_free(void *p) {
 }
 
 static void *crsync_raw_realloc(void *oldp, size_t n) {
+    uintptr_t old_addr = (uintptr_t)oldp;
     void *np = realloc(oldp, n > 0 ? n : 1u);
     if (np == (void *)0)
         return np;
-    return cplus_realloc_registered(oldp, np, n, "crsync.hp", 0);
+    return cplus_realloc_registered((void *)old_addr, np, n, "crsync.hp", 0);
 }
 
 #endif

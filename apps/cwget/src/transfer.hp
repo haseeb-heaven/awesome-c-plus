@@ -334,7 +334,7 @@ static int curl_rc_retryable(CURLcode rc) {
  * inclusive byte range for ranged transfers; sequential transfers pass the
  * resume offset as range_from (range_to -1, is_ranged 0). */
 static void xfer_run(const Options *o, const char *url, const XferSink *sink,
-                     TransferOutcome *out, long long range_from, long long range_to,
+                     TransferOutcome *xout, long long range_from, long long range_to,
                      int is_ranged) {
     CURL *h;
     CURLcode rc;
@@ -344,7 +344,7 @@ static void xfer_run(const Options *o, const char *url, const XferSink *sink,
     long http_code = 0;
     struct curl_slist *slist = NULL;
 
-    memset(out, 0, sizeof(*out));
+    { TransferOutcome zero = {0}; *xout = zero; }
     memset(&ctx, 0, sizeof(ctx));
     ctx.fd = sink->fd;
     ctx.sink_mode = sink->mode;
@@ -359,15 +359,15 @@ static void xfer_run(const Options *o, const char *url, const XferSink *sink,
 
     h = curl_easy_init();
     if (h == NULL) {
-        snprintf(out->error, sizeof(out->error), "curl_easy_init failed");
-        out->exit_code = 1;
+        snprintf(xout->error, sizeof(xout->error), "curl_easy_init failed");
+        xout->exit_code = 1;
         return;
     }
     errbuf[0] = '\0';
     if (!xfer_setup(h, o, url, &ctx, &slist)) {
-        snprintf(out->error, sizeof(out->error), "failed to prepare request headers");
-        out->exit_code = 1;
-        out->fatal = 1;
+        snprintf(xout->error, sizeof(xout->error), "failed to prepare request headers");
+        xout->exit_code = 1;
+        xout->fatal = 1;
         curl_easy_cleanup(h);
         return;
     }
@@ -386,68 +386,68 @@ static void xfer_run(const Options *o, const char *url, const XferSink *sink,
         curl_slist_free_all(slist);
 
     ctx.meta.http_code = http_code;
-    out->http_code = http_code;
-    out->written = ctx.written;
-    out->range_ok = (http_code == 206 && ctx.meta.has_range &&
+    xout->http_code = http_code;
+    xout->written = ctx.written;
+    xout->range_ok = (http_code == 206 && ctx.meta.has_range &&
                      ctx.meta.cr_start == (unsigned long long)range_from) ? 1 : 0;
-    out->no_range_support = ctx.no_range_support;
-    out->rejected = ctx.reject;
-    out->rewound = ctx.rewound;
-    out->total = 0;
+    xout->no_range_support = ctx.no_range_support;
+    xout->rejected = ctx.reject;
+    xout->rewound = ctx.rewound;
+    xout->total = 0;
     if (ctx.meta.has_range && ctx.meta.cr_total > 0)
-        out->total = ctx.meta.cr_total;
+        xout->total = ctx.meta.cr_total;
     else if (http_code == 200 && ctx.meta.has_content_length && !ctx.meta.chunked)
-        out->total = ctx.meta.content_length;
+        xout->total = ctx.meta.content_length;
 
     if (ctx.reject) {
-        snprintf(out->error, sizeof(out->error), "%s", ctx.reject_reason);
-        out->exit_code = ctx.no_range_support ? 8 : 1;
-        out->fatal = 1;
+        snprintf(xout->error, sizeof(xout->error), "%s", ctx.reject_reason);
+        xout->exit_code = ctx.no_range_support ? 8 : 1;
+        xout->fatal = 1;
         curl_easy_cleanup(h);
         return;
     }
     if (http_code == 416 && ctx.meta.star_total > 0) {
-        out->total = ctx.meta.star_total;
-        snprintf(out->error, sizeof(out->error), "HTTP 416 %s (resource is %llu bytes)",
+        xout->total = ctx.meta.star_total;
+        snprintf(xout->error, sizeof(xout->error), "HTTP 416 %s (resource is %llu bytes)",
                  http_reason(416), ctx.meta.star_total);
-        out->exit_code = 8;
-        out->fatal = 1;
+        xout->exit_code = 8;
+        xout->fatal = 1;
         curl_easy_cleanup(h);
         return;
     }
     if (http_code >= 400) {
-        snprintf(out->error, sizeof(out->error), "HTTP %ld %s", http_code, http_reason(http_code));
-        out->exit_code = 8;
-        out->fatal = http_code_retryable(http_code) ? 0 : 1;
+        snprintf(xout->error, sizeof(xout->error), "HTTP %ld %s", http_code, http_reason(http_code));
+        xout->exit_code = 8;
+        xout->fatal = http_code_retryable(http_code) ? 0 : 1;
         curl_easy_cleanup(h);
         return;
     }
     if (sink->mode == 0 && rc == CURLE_WRITE_ERROR && http_code >= 200 && http_code < 400) {
         /* Probe intentionally stopped after reading the headers. */
-        out->ok = 1;
-        out->exit_code = 0;
+        xout->ok = 1;
+        xout->exit_code = 0;
         curl_easy_cleanup(h);
         return;
     }
     if (rc != CURLE_OK) {
         if (errbuf[0] != '\0')
-            snprintf(out->error, sizeof(out->error), "%s", errbuf);
+            snprintf(xout->error, sizeof(xout->error), "%s", errbuf);
         else
-            snprintf(out->error, sizeof(out->error), "%s", curl_easy_strerror(rc));
-        out->exit_code = rc == CURLE_WRITE_ERROR ? 1 : 4;
-        out->fatal = curl_rc_retryable((CURLcode)rc) ? 0 : 1;
+            snprintf(xout->error, sizeof(xout->error), "%s", curl_easy_strerror(rc));
+        xout->exit_code = rc == CURLE_WRITE_ERROR ? 1 : 4;
+        xout->fatal = curl_rc_retryable((CURLcode)rc) ? 0 : 1;
         curl_easy_cleanup(h);
         return;
     }
     if (is_ranged && http_code != 206) {
-        snprintf(out->error, sizeof(out->error), "expected 206 Partial Content, got %ld", http_code);
-        out->exit_code = 8;
-        out->fatal = 1;
+        snprintf(xout->error, sizeof(xout->error), "expected 206 Partial Content, got %ld", http_code);
+        xout->exit_code = 8;
+        xout->fatal = 1;
         curl_easy_cleanup(h);
         return;
     }
-    out->ok = 1;
-    out->exit_code = 0;
+    xout->ok = 1;
+    xout->exit_code = 0;
     curl_easy_cleanup(h);
 }
 

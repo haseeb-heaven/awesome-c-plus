@@ -186,29 +186,29 @@ static int bi_printf(Shell *sh, int argc, char **argv) {
             /* parse spec */
             const char *spec_start = p;
             p++;
-            char spec[64];
+            char fmt_spec[64];
             int si = 0;
-            spec[si++] = '%';
-            while (*p && strchr("-+ #0", *p) && si < 40) spec[si++] = *p++;
+            fmt_spec[si++] = '%';
+            while (*p && strchr("-+ #0", *p) && si < 40) fmt_spec[si++] = *p++;
             /* width */
             if (*p == '*') {
                 int w = (argi < argc) ? atoi(argv[argi++]) : 0;
                 used = 1;
-                si += snprintf(spec + si, (size_t)(60 - si), "%d", w);
+                si += snprintf(fmt_spec + si, (size_t)(60 - si), "%d", w);
                 p++;
             } else {
-                while (isdigit((unsigned char)*p) && si < 40) spec[si++] = *p++;
+                while (isdigit((unsigned char)*p) && si < 40) fmt_spec[si++] = *p++;
             }
             /* precision */
             if (*p == '.') {
-                spec[si++] = *p++;
+                fmt_spec[si++] = *p++;
                 if (*p == '*') {
                     int pr = (argi < argc) ? atoi(argv[argi++]) : 0;
                     used = 1;
-                    si += snprintf(spec + si, (size_t)(60 - si), "%d", pr);
+                    si += snprintf(fmt_spec + si, (size_t)(60 - si), "%d", pr);
                     p++;
                 } else {
-                    while (isdigit((unsigned char)*p) && si < 40) spec[si++] = *p++;
+                    while (isdigit((unsigned char)*p) && si < 40) fmt_spec[si++] = *p++;
                 }
             }
             /* skip length modifiers */
@@ -217,8 +217,8 @@ static int bi_printf(Shell *sh, int argc, char **argv) {
             const char *arg = (argi < argc) ? argv[argi] : "";
             if (argi < argc) { argi++; used = 1; }
             if (conv == 's' || conv == 'b') {
-                spec[si++] = 's';
-                spec[si] = '\0';
+                fmt_spec[si++] = 's';
+                fmt_spec[si] = '\0';
                 char *val;
                 if (conv == 'b') {
                     StrBuf b;
@@ -228,59 +228,59 @@ static int bi_printf(Shell *sh, int argc, char **argv) {
                 } else {
                     val = csh_strdup(arg);
                 }
-                int need = snprintf((char *)0, 0, spec, val);
+                int need = snprintf((char *)0, 0, fmt_spec, val);
                 if (need > 0) {
                     char *buf = (char *)csh_xmalloc((size_t)need + 1u);
-                    snprintf(buf, (size_t)need + 1u, spec, val);
+                    snprintf(buf, (size_t)need + 1u, fmt_spec, val);
                     out_write(buf, (size_t)need);
                     free(buf);
                 }
                 free(val);
             } else if (conv == 'c') {
-                spec[si++] = 'c';
-                spec[si] = '\0';
+                fmt_spec[si++] = 'c';
+                fmt_spec[si] = '\0';
                 int ch = arg[0] ? (unsigned char)arg[0] : 0;
-                int need = snprintf((char *)0, 0, spec, ch);
+                int need = snprintf((char *)0, 0, fmt_spec, ch);
                 if (need > 0) {
                     char *buf = (char *)csh_xmalloc((size_t)need + 1u);
-                    snprintf(buf, (size_t)need + 1u, spec, ch);
+                    snprintf(buf, (size_t)need + 1u, fmt_spec, ch);
                     out_write(buf, (size_t)need);
                     free(buf);
                 }
             } else if (conv == 'd' || conv == 'i') {
-                spec[si++] = 'l';
-                spec[si++] = 'l';
-                spec[si++] = 'd';
-                spec[si] = '\0';
+                fmt_spec[si++] = 'l';
+                fmt_spec[si++] = 'l';
+                fmt_spec[si++] = 'd';
+                fmt_spec[si] = '\0';
                 long long v = arg[0] ? strtoll(arg, (char **)0, 0) : 0;
-                int need = snprintf((char *)0, 0, spec, v);
+                int need = snprintf((char *)0, 0, fmt_spec, v);
                 if (need > 0) {
                     char *buf = (char *)csh_xmalloc((size_t)need + 1u);
-                    snprintf(buf, (size_t)need + 1u, spec, v);
+                    snprintf(buf, (size_t)need + 1u, fmt_spec, v);
                     out_write(buf, (size_t)need);
                     free(buf);
                 }
             } else if (conv == 'u' || conv == 'o' || conv == 'x' || conv == 'X') {
-                spec[si++] = 'l';
-                spec[si++] = 'l';
-                spec[si++] = conv;
-                spec[si] = '\0';
+                fmt_spec[si++] = 'l';
+                fmt_spec[si++] = 'l';
+                fmt_spec[si++] = conv;
+                fmt_spec[si] = '\0';
                 unsigned long long v = arg[0] ? strtoull(arg, (char **)0, 0) : 0;
-                int need = snprintf((char *)0, 0, spec, v);
+                int need = snprintf((char *)0, 0, fmt_spec, v);
                 if (need > 0) {
                     char *buf = (char *)csh_xmalloc((size_t)need + 1u);
-                    snprintf(buf, (size_t)need + 1u, spec, v);
+                    snprintf(buf, (size_t)need + 1u, fmt_spec, v);
                     out_write(buf, (size_t)need);
                     free(buf);
                 }
             } else if (conv == 'f' || conv == 'e' || conv == 'g' || conv == 'F' || conv == 'E' || conv == 'G') {
-                spec[si++] = conv;
-                spec[si] = '\0';
+                fmt_spec[si++] = conv;
+                fmt_spec[si] = '\0';
                 double v = arg[0] ? strtod(arg, (char **)0) : 0.0;
-                int need = snprintf((char *)0, 0, spec, v);
+                int need = snprintf((char *)0, 0, fmt_spec, v);
                 if (need > 0) {
                     char *buf = (char *)csh_xmalloc((size_t)need + 1u);
-                    snprintf(buf, (size_t)need + 1u, spec, v);
+                    snprintf(buf, (size_t)need + 1u, fmt_spec, v);
                     out_write(buf, (size_t)need);
                     free(buf);
                 }
@@ -642,7 +642,7 @@ static int bi_shift(Shell *sh, int argc, char **argv) {
 /* ---- read ---- */
 static int read_one_line_fd(int fd, StrBuf *line) {
     for (;;) {
-        char c;
+        char c = 0;
         ssize_t n = read(fd, &c, 1);
         if (n == 0) return line->len > 0 ? 1 : 0;
         if (n < 0) {
@@ -673,7 +673,7 @@ static int bi_read(Shell *sh, int argc, char **argv) {
     StrBuf line;
     sb_init(&line);
     for (;;) {
-        char c;
+        char c = 0;
         ssize_t n = read(0, &c, 1);
         if (n < 0) {
             if (errno == EINTR) continue;
@@ -681,7 +681,7 @@ static int bi_read(Shell *sh, int argc, char **argv) {
         }
         if (n == 0) break;
         if (!raw && c == '\\') {
-            char c2;
+            char c2 = 0;
             ssize_t n2 = read(0, &c2, 1);
             if (n2 <= 0) break;
             if (c2 == '\n') continue; /* line continuation */
@@ -1041,26 +1041,26 @@ static int bi_source(Shell *sh, int argc, char **argv) {
         for (int i = 2; i < argc; i++) sh->pos_args[i - 2] = csh_strdup(argv[i]);
         sh->npos = argc - 2;
     }
-    char *text = sb_detach(&content);
+    char *source_text = sb_detach(&content);
     sh->source_depth++;
     int status = 0;
     FlowFrame f;
     flow_push(&f, sh);
     if (setjmp(f.jb) == 0) {
-        status = csh_run_text(sh, text, 0);
+        status = csh_run_text(sh, source_text, 0);
     } else {
         if (sh->flow_kind == CSH_FLOW_RETURN) status = sh->flow_status;
         else {
             flow_pop(&f, sh);
             sh->source_depth--;
-            free(text);
+            free(source_text);
             flow_rethrow(sh);
             return status;
         }
     }
     flow_pop(&f, sh);
     sh->source_depth--;
-    free(text);
+    free(source_text);
     if (argc > 2) {
         csh_free_strv_array(sh->pos_args, sh->npos);
         sh->pos_args = old_args;
@@ -1112,10 +1112,11 @@ static int bi_type(Shell *sh, int argc, char **argv) {
             printf("%s is a shell builtin\n", name);
         } else {
             int noexec = 0;
-            char *p = find_in_path(sh, name, &noexec);
-            if (p) {
-                printf("%s is %s\n", name, p);
-                free(p);
+            char *typep = find_in_path(sh, name, &noexec);
+            if (typep) {
+                printf("%s is %s\n", name, typep);
+                free(typep);
+                typep = (char *)0;
             } else {
                 csh_err_msg("type: %s: not found", name);
                 status = 1;
@@ -1147,8 +1148,8 @@ static int bi_command(Shell *sh, int argc, char **argv) {
             else if (is_builtin_name(name)) printf("%s\n", name);
             else {
                 int noexec = 0;
-                char *p = find_in_path(sh, name, &noexec);
-                if (p) { printf("%s\n", p); free(p); }
+                char *cmdp = find_in_path(sh, name, &noexec);
+                if (cmdp) { printf("%s\n", cmdp); free(cmdp); cmdp = (char *)0; }
                 else { status = 1; if (mode == 2) csh_err_msg("command: %s: not found", name); }
             }
         }
@@ -1159,12 +1160,13 @@ static int bi_command(Shell *sh, int argc, char **argv) {
         return run_builtin(sh, name, argc - i, argv + i);
     }
     int noexec = 0;
-    char *p = find_in_path(sh, name, &noexec);
-    if (!p) {
+    char *cp = find_in_path(sh, name, &noexec);
+    if (!cp) {
         csh_err_msg("%s: %s", name, noexec ? "permission denied" : "command not found");
         return noexec ? 126 : 127;
     }
-    free(p);
+    free(cp);
+    cp = (char *)0;
     return run_external(sh, argv + i, (Redir *)0, (TmpAssign *)0, 0, name);
 }
 
@@ -1416,8 +1418,9 @@ static int bi_local(Shell *sh, int argc, char **argv) {
         return 1;
     }
     if (!sh->cur_locals) {
-        LocalSave *empty = (LocalSave *)0;
-        sh->cur_locals = &empty;
+        LocalSave **slot = (LocalSave **)csh_xmalloc(sizeof(LocalSave *));
+        *slot = (LocalSave *)0;
+        sh->cur_locals = slot;
     }
     LocalSave **list = (LocalSave **)sh->cur_locals;
     for (int i = 1; i < argc; i++) {

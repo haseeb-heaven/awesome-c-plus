@@ -280,7 +280,7 @@ static int wasm_recode_body(WasmBuf *out, const WasmModule *m, const WasmCode *c
     WasmReader r;
     WasmError local;
     WasmBuf body;
-    uint32_t ndecls, j;
+    uint32_t ndecls = 0, j;
     memset((void *)&body, 0, sizeof(body));
     wasm_error_clear(&local);
     wasm_reader_init(&r, m->bytes, m->len, &local);
@@ -290,8 +290,8 @@ static int wasm_recode_body(WasmBuf *out, const WasmModule *m, const WasmCode *c
         return -1;
     wb_u32(&body, ndecls);
     for (j = 0; j < ndecls; j++) {
-        uint32_t cnt;
-        uint8_t vt;
+        uint32_t cnt = 0;
+        uint8_t vt = 0;
         if (wasm_rd_u32(&r, &cnt) != 0 || wasm_rd_u8(&r, &vt) != 0) {
             wb_free(&body);
             return -1;

@@ -13,7 +13,7 @@ Output SHA-256 (identical for Blood, C+ and `expected.json`): `3196f2b090498c279
 
 | Metric | Blood | C+ | C+ / Blood |
 | --- | ---: | ---: | ---: |
-| Median wall time | 39.02 ms | 3.87 ms | 0.10x faster |
+| Median wall time | 29.47 ms | 3.63 ms | 0.12x faster |
 | Peak RSS | 2,256 KiB | 1,952 KiB | 0.87x |
 | Binary size | 369,648 bytes | 283,080 bytes | 0.77x |
 

@@ -1,6 +1,6 @@
 # cpostman — API development studio in C+
 
-`cpostman` is a Postman-style HTTP client written in Modern C+ 0.3.3-alpha: an
+`cpostman` is a Postman-style HTTP client written in Modern C+ 0.4.0-alpha: an
 SDL3 desktop studio for building requests (method, URL, query, headers, JSON /
 form / raw body, auth helpers), plus a headless CLI for scripted API calls.
 Collections, environments and request history are saved to one JSON workspace;
@@ -18,7 +18,7 @@ and `SDL3` expect, while giving the project checked pointer annotations
 (`CPLUS_NULLABLE`), deterministic cleanup helpers and one compiler for both the
 GUI and the CLI binary. There is no Objective-C or C shim: the whole tool is a
 single `.cp` translation unit built in the compiler's default safe mode (`c+
-build src/cpostman.cp --release`, no `--legacy-c`).
+src/cpostman.cp --release`, no `--legacy-c`).
 
 ## Features
 
@@ -61,7 +61,7 @@ build src/cpostman.cp --release`, no `--legacy-c`).
 
 ## Build
 
-Requires the C+ compiler **0.3.3-alpha** plus SDL3 and libcurl development
+Requires the C+ compiler **0.4.0-alpha** plus SDL3 and libcurl development
 files.
 
 ```sh
@@ -80,10 +80,7 @@ bash apps/cpostman/build.sh
 and prints `bin/cpostman` as its last line. From the repository root:
 `scripts/build-all.sh cpostman`.
 
-**Windows** — see [build.ps1](build.ps1). It is currently documented as
-unsupported: the C+ 0.3.3-alpha release publishes no native Windows compiler
-binary, and SDL3 + libcurl must come from vcpkg. The script prints the exact
-command to use once `c+.exe` is available.
+**Windows** — see [build.ps1](build.ps1). The C+ 0.4.0-alpha release includes Windows x64/arm64 compiler archives; cpostman also needs SDL3 + libcurl from vcpkg. The script prints the exact command to use once `c+.exe` and those libraries are available (not run in this macOS batch).
 
 ## Usage
 
@@ -212,7 +209,7 @@ Events). See [tests/cpostman/README.md](../../tests/cpostman/README.md).
 ## Benchmark
 
 Measured on this Apple Silicon MacBook Pro (arm64, macOS 27.2.1) with the C+
-0.3.3-alpha release build; full method and caveats in
+0.4.0-alpha release build; full method and caveats in
 [benchmarks/cpostman/results.md](../../benchmarks/cpostman/results.md).
 
 | Measurement | cpostman | Baseline |
@@ -251,7 +248,7 @@ wall-clock and is the quietest of 3 attempts.
 | GraphQL / gRPC / WebSocket | ❌ not implemented | HTTP/1.1 + HTTP/2 (via libcurl) only |
 | Tests/scripts/pre-request hooks | ❌ not implemented | postman-style scripting is out of scope |
 | Linux build | ✅ documented (`build.sh` + apt packages) | verified on macOS arm64 here; Linux path is the same source/build script |
-| Windows | ⚠️ unsupported in v1.0.0 | no C+ Windows release binary yet — see [build.ps1](build.ps1) |
+| Windows | ⚠️ unverified | requires Windows `c+.exe` plus SDL3/libcurl via vcpkg — see [build.ps1](build.ps1) |
 
 ## Implementation notes
 
@@ -275,5 +272,5 @@ wall-clock and is the quietest of 3 attempts.
   helpers; keyboard input via `SDL_EVENT_TEXT_INPUT`; `--shot` captures the
   rendered frame with `SDL_RenderReadPixels` + `SDL_SavePNG` (retrying until
   the compositor returns a non-blank frame).
-- **Release binary** — `apps/cpostman/dist/cpostman-macos-arm64` (C+ 0.3.3-alpha
+- **Release binary** — `apps/cpostman/dist/cpostman-macos-arm64` (C+ 0.4.0-alpha
   `--release`).

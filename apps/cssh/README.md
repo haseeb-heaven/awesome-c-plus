@@ -64,7 +64,7 @@ Honest coverage against OpenSSH 10.5 (the server used for the integration tests)
 
 ## Build and run
 
-Requires the C+ compiler (`c+` 0.3.3-alpha) and OpenSSL 3 (`libcrypto` + headers).
+Requires the C+ compiler (`c+` 0.4.0-alpha) and OpenSSL 3 (`libcrypto` + headers).
 
 ```sh
 # macOS:  brew install openssl@3     (auto-detected in /opt/homebrew or /usr/local)

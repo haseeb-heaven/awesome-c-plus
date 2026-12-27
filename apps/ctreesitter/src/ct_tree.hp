@@ -312,7 +312,7 @@ static void ct_tree_write_sexp(CtTree *t, CtBuf *b) {
 static void ct_tree_json_node(CtTree *t, CtBuf *b, uint32_t idx) {
     CtNode *nd = &t->nodes[idx];
     CtGrammar *g = t->g;
-    int sr, sc, er, ec;
+    int sr = 0, sc = 0, er = 0, ec = 0;
     ct_tree_point(t, nd->start, &sr, &sc);
     ct_tree_point(t, nd->end, &er, &ec);
     ct_buf_puts(b, "{\"kind\":");

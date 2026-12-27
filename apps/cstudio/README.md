@@ -14,7 +14,7 @@ terminal, drives LLDB breakpoints with locals and a backtrace, and speaks LSP
 
 * **One native binary, 1.5k lines of GUI.** The whole IDE — window, panels,
   editor, terminal, debugger, language server — compiles through the C+
-  compiler to a single ~207 kB SDL3 executable (`c+ build ... --release`).
+  compiler to a single ~207 kB SDL3 executable (`c+ ... --release`).
 * **Modern C+ only.** Default safe mode (`--default`), `.cp` sources, C+
   stdlib `stdlib/gfx_sdl3.hp` + `stdlib/input.hp` for the window and events,
   `CPLUS_NULLABLE` ownership annotations, no `--legacy-c`, no Objective-C shims.
@@ -43,9 +43,9 @@ terminal, drives LLDB breakpoints with locals and a backtrace, and speaks LSP
 
 ## Honest gaps
 
-* **Windows:** not supported yet — the C+ 0.3.3-alpha toolchain has no Windows
-  compiler asset and the terminal/runner/LSP use POSIX pty/fork; `build.ps1`
-  exits with that explanation.
+* **Windows:** not supported yet — the terminal/runner/LSP use POSIX pty/fork/
+  poll and need a ConPTY port (the C+ 0.4.0-alpha release does ship Windows
+  compiler archives); `build.ps1` exits with that explanation.
 * **Linux:** `build.sh` links SDL3 the same way as macOS; it was not run on a
   Linux machine in this batch (the SDL3 facade `stdlib/gfx_sdl3.hp` is the same
   one used by the other SDL3 apps). macOS arm64 is the tested platform.
@@ -127,7 +127,7 @@ keeps the release binary self-contained.
   buffer with the same symbol extractor as the outline.
 * **LLDB** — the C+ compiler's `--debug` object map points at deleted temp
   objects, so `cstudio` produces a line-accurate debug build itself:
-  `c+ build <entry> --emit-c .cstudio/debug.c`, then
+  `c+ <entry> --emit-c .cstudio/debug.c`, then
   `clang -g -O0 -std=gnu17 -I<sdk> ... -o .cstudio/cstudio-debug` (the lowered C
   keeps `#line` directives back to the `.cp` files). LLDB runs on a pty; the
   driver sends command lines and waits until the prompt ends the output, then
@@ -136,14 +136,14 @@ keeps the release binary self-contained.
 ## Build
 
 ```sh
-export PATH="$HOME/.capy/work/cplus-sdk/bin:$PATH"   # c+ 0.3.3-alpha
+export PATH="$HOME/.capy/work/cplus-sdk/bin:$PATH"   # c+ 0.4.0-alpha
 cd apps/cstudio
 ./build.sh                # -> bin/cstudio, dist/cstudio-macos-arm64
 ```
 
 `build.sh` honors `$CPLUS` and accepts `--release` (default) / `--debug`. On
 macOS it links the Homebrew SDL3 (`brew install sdl3`); on Linux it links the
-system `SDL3`. Windows: see `build.ps1` (unsupported, explains why).
+system `SDL3`. Windows: see `build.ps1` (POSIX pty/fork port needed; explains why).
 
 ```sh
 ./bin/cstudio samples/hello-cplus      # open the sample project in the IDE
@@ -229,7 +229,7 @@ demos:
 
 ```
 .cstudio.json          name, entry, build, test, theme
-build.sh               c+ build src/main.cp ... -o bin/hello
+build.sh               c+ src/main.cp ... -o bin/hello
 src/main.cp            entry point
 src/greeter.cp         Greeting struct + greeter_banner/greeter_twice
 tests/test_hello.py    unittest that builds and runs the binary
@@ -255,7 +255,7 @@ and press DEBUG to hit the breakpoint in `main`.
 
 Defaults when a key is omitted: `name` = folder name; `entry` = `src/main.cp`
 or `main.cp` if present; `build` = `./build.sh` if present, else
-`c+ build <entry> -o bin/app`; `test` = `./test.sh` if present, else
+`c+ <entry> -o bin/app`; `test` = `./test.sh` if present, else
 `python3 -m unittest discover -s tests` when `tests/` exists; `lsp` = built-in
 server (`cstudio --lsp`); `theme` = `dark`.
 
@@ -297,8 +297,8 @@ anything here.
    `--test`, `--search`, `--edit`, `--lsp-probe`, `--term-probe`,
    `--debug-probe`) so tests and other tools can drive it without a display.
 8. **Platform** — macOS arm64 is the reference platform (SDL3 from Homebrew);
-   Linux is expected to build via the same `build.sh`; Windows is unsupported
-   (documented in `build.ps1`).
+   Linux is expected to build via the same `build.sh`; Windows needs a POSIX
+   pty/fork port (documented in `build.ps1`).
 
 ## Tests
 

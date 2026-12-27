@@ -63,6 +63,14 @@ static void sb_free(SB *b) {
     b->cap = 0;
 }
 
+static char *sb_take(SB *b) {
+    char *r = b->data;
+    b->data = NULL;
+    b->len = 0;
+    b->cap = 0;
+    return r;
+}
+
 static void sb_reserve(SB *b, size_t extra) {
     if (b->data == NULL) sb_init(b);
     if (b->data == NULL) return;
@@ -308,21 +316,31 @@ static int jp_hex4(const char *p, unsigned *out) {
     return 1;
 }
 
+static void sb_put_u8(SB *b, unsigned byte) {
+    sb_reserve(b, 1);
+    if (b->data == NULL) return;
+    int sv = (int)(byte & 0xFFu);
+    if (sv >= 128) sv -= 256;
+    b->data[b->len] = (char)sv;
+    b->len++;
+    b->data[b->len] = '\0';
+}
+
 static void sb_utf8(SB *b, unsigned cp) {
     if (cp <= 0x7F) {
-        sb_putc(b, (char)cp);
+        sb_put_u8(b, cp);
     } else if (cp <= 0x7FF) {
-        sb_putc(b, (char)(0xC0 | (cp >> 6)));
-        sb_putc(b, (char)(0x80 | (cp & 0x3F)));
+        sb_put_u8(b, 0xC0u | (cp >> 6));
+        sb_put_u8(b, 0x80u | (cp & 0x3Fu));
     } else if (cp <= 0xFFFF) {
-        sb_putc(b, (char)(0xE0 | (cp >> 12)));
-        sb_putc(b, (char)(0x80 | ((cp >> 6) & 0x3F)));
-        sb_putc(b, (char)(0x80 | (cp & 0x3F)));
+        sb_put_u8(b, 0xE0u | (cp >> 12));
+        sb_put_u8(b, 0x80u | ((cp >> 6) & 0x3Fu));
+        sb_put_u8(b, 0x80u | (cp & 0x3Fu));
     } else {
-        sb_putc(b, (char)(0xF0 | (cp >> 18)));
-        sb_putc(b, (char)(0x80 | ((cp >> 12) & 0x3F)));
-        sb_putc(b, (char)(0x80 | ((cp >> 6) & 0x3F)));
-        sb_putc(b, (char)(0x80 | (cp & 0x3F)));
+        sb_put_u8(b, 0xF0u | (cp >> 18));
+        sb_put_u8(b, 0x80u | ((cp >> 12) & 0x3Fu));
+        sb_put_u8(b, 0x80u | ((cp >> 6) & 0x3Fu));
+        sb_put_u8(b, 0x80u | (cp & 0x3Fu));
     }
 }
 
@@ -385,7 +403,7 @@ static CPLUS_NULLABLE char *jp_string_raw(JParser *jp) {
     }
     jp->p++;
     if (b.data == NULL) return cp_strdup("");
-    return b.data;
+    return sb_take(&b);
 }
 
 static CPLUS_NULLABLE JVal *jp_value(JParser *jp, int depth);
@@ -636,7 +654,7 @@ static CPLUS_NULLABLE char *json_to_text(const JVal *v, int pretty) {
     SB b;
     sb_init(&b);
     json_write_into(&b, v, pretty, 0);
-    return b.data;
+    return sb_take(&b);
 }
 
 static int pretty_json_text(const char *in, SB *out) {
@@ -3015,14 +3033,14 @@ static void g_clip(Gui *gu, int x, int y, int maxw, const char *s, int r, int g,
     int maxc = maxw / 8;
     if (maxc > 240) maxc = 240;
     char tmp[256];
-    int n = 0;
+    int nn = 0;
     if (s != NULL) {
-        while (s[n] != '\0' && n < maxc) {
-            tmp[n] = s[n];
-            n++;
+        while (nn < maxc && s[nn] != '\0') {
+            tmp[nn] = s[nn];
+            nn++;
         }
     }
-    tmp[n] = '\0';
+    tmp[nn] = '\0';
     g_text(gu, x, y, tmp, r, g, b);
 }
 
@@ -3494,7 +3512,7 @@ static void gui_draw(Gui *gu) {
     for (int i = 0; i < shown_flat; i++) {
         int ry = gu->flat_y0 + i * 22;
         if (i == gu->sel_flat) g_fill(gu, 0, ry - 3, L.side_w, 21, 58, 66, 92);
-        int mr, mg, mb;
+        int mr = 0, mg = 0, mb = 0;
         method_rgb(gu->flat_method[i], &mr, &mg, &mb);
         g_text(gu, 10, ry, gu->flat_method[i], mr, mg, mb);
         g_clip(gu, 70, ry, L.side_w - 78, gu->flat_label[i], 220, 226, 238);
@@ -3512,7 +3530,7 @@ static void gui_draw(Gui *gu) {
     for (int i = 0; i < nh; i++) {
         JVal *he = hist->items[i];
         int ry = gu->hist_y0 + i * 18;
-        int mr, mg, mb;
+        int mr = 0, mg = 0, mb = 0;
         method_rgb(jv_get_str(he, "method", "GET"), &mr, &mg, &mb);
         g_clip(gu, 10, ry, 36, jv_get_str(he, "method", ""), mr, mg, mb);
         int st = jv_get_int(he, "status", 0);
@@ -3533,7 +3551,7 @@ static void gui_draw(Gui *gu) {
     draw_button(gu, 10, L.save_y, L.side_w - 20, 26, "SAVE REQUEST", 62, 76, 108);
 
     /* request bar */
-    int mr, mg, mb;
+    int mr = 0, mg = 0, mb = 0;
     method_rgb(gu->method, &mr, &mg, &mb);
     draw_button(gu, L.method_x, L.method_y, L.method_w, L.method_h, gu->method, mr, mg, mb);
     draw_field(gu, L.url_x, L.url_y, L.url_w, L.url_h, gu->url, gu->focus == 1, "Enter request URL  (use {{variables}} from the environment)", gu->focus == 1);
@@ -3626,7 +3644,7 @@ static void gui_draw(Gui *gu) {
         g_text(gu, L.mx + 14, L.resp_y + 10, "ERROR", 255, 255, 255);
         g_clip(gu, L.mx + 162, L.resp_y + 10, 420, gu->resp.error, 190, 60, 60);
     } else {
-        int sr, sg, sb;
+        int sr = 0, sg = 0, sb = 0;
         status_rgb(gu->resp.status, &sr, &sg, &sb);
         char badge[20];
         snprintf(badge, sizeof badge, "%ld", gu->resp.status);

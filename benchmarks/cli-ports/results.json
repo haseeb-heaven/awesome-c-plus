@@ -20,7 +20,7 @@
       ]
     },
     "blood_path": "/Users/haseeb-mir/.capy/work/blood-bin/blood-tools-0.2.1/blood-tools",
-    "cplus_path": "/Users/haseeb-mir/.capy/work/cplus-040-mig/apps/ctools/bin/ctools",
+    "cplus_path": "/Users/haseeb-mir/.capy/worktrees/jam_01MARWYXCZWV5463HA5ABK5DG7/awesome-c-plus/apps/ctools/bin/ctools",
     "blood_bytes": 369648,
     "cplus_bytes": 283080,
     "ok": true,
@@ -29,14 +29,14 @@
     "expected": "3196f2b090498c2791b22a26141af0e60d53a7caaf8f9f59fef0e366ec4f24a0",
     "digest": "3196f2b090498c2791b22a26141af0e60d53a7caaf8f9f59fef0e366ec4f24a0",
     "repeats": 11,
-    "blood_ms": 39.02,
-    "cplus_ms": 3.872,
-    "ratio": 0.099,
+    "blood_ms": 29.469,
+    "cplus_ms": 3.632,
+    "ratio": 0.123,
     "blood_rss_kb": 2256.0,
     "cplus_rss_kb": 1952.0,
-    "blood_min_ms": 30.17,
-    "cplus_min_ms": 3.661,
-    "blood_max_ms": 54.636,
-    "cplus_max_ms": 5.53
+    "blood_min_ms": 28.765,
+    "cplus_min_ms": 3.564,
+    "blood_max_ms": 32.471,
+    "cplus_max_ms": 4.561
   }
 ]
