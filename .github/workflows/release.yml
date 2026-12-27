@@ -38,7 +38,7 @@ on:
       tag:
         description: "Release tag to build and attach binaries to"
         required: true
-        default: "v1.0.0"
+        default: "v2.0.0"
       source_ref:
         description: "Git ref to build from (default: the release tag itself; use develop to include fixes merged after the tag)"
         required: false

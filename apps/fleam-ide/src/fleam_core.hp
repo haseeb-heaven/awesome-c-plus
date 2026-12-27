@@ -2303,7 +2303,7 @@ static void config_defaults(Config *c, const char *root, int kind, const char *s
     runner[0] = 0;
     if (kind == KIND_CPLUS) {
         if (c->check_cmd[0] == 0) cpyn(c->check_cmd, sizeof(c->check_cmd), "c+ check {file}");
-        if (c->build_cmd[0] == 0) cpyn(c->build_cmd, sizeof(c->build_cmd), "c+ build {file} --release -o /tmp/fleam-{stem}.bin");
+        if (c->build_cmd[0] == 0) cpyn(c->build_cmd, sizeof(c->build_cmd), "c+ {file} --release -o /tmp/fleam-{stem}.bin");
         if (c->run_cmd[0] == 0) cpyn(c->run_cmd, sizeof(c->run_cmd), "c+ run {file}");
         if (c->test_cmd[0] == 0) {
             if (find_test_runner(root, runner, sizeof(runner))) {

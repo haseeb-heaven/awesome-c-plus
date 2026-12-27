@@ -654,7 +654,7 @@ static void app_debug_start(App *a) {
      * #line directives). */
     char cmd[FLEAM_PATH * 4];
     snprintf(cmd, sizeof(cmd),
-             "c+ build '%s' --debug -c -o '%s.o' 2>&1 && /usr/bin/clang '%s.o' \"$(dirname \"$(dirname \"$(command -v c+)\")\" )/lib/libcplus_runtime.a\" -fsanitize=undefined -o '%s' 2>&1",
+             "c+ '%s' --debug -c -o '%s.o' 2>&1 && /usr/bin/clang '%s.o' \"$(dirname \"$(dirname \"$(command -v c+)\")\" )/lib/libcplus_runtime.a\" -fsanitize=undefined -o '%s' 2>&1",
              d->path, prog, prog, prog);
     app_console_f(a, "\n$ %s\n", cmd);
     sb_clear(&a->proc_out);
