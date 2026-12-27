@@ -1,0 +1,34 @@
+name: Linux probe
+on:
+  workflow_dispatch:
+    inputs:
+      script:
+        description: "Bash run after setup"
+        required: true
+        default: "scripts/build-all.sh --release csh crsync clsp cmemprof && scripts/test-all.sh csh crsync clsp cmemprof"
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-python@7f4fc3e22c37d6ff65e88745f38bd3157c663f7c
+        with:
+          python-version: '3.12'
+      - run: python3 -m pip install --user pytest
+      - name: Install deps
+        run: |
+          sudo apt-get update && sudo apt-get install -y libssl-dev libcurl4-openssl-dev zlib1g-dev pkg-config lldb gdb
+          scripts/install-sdl3-linux.sh
+      - name: Bootstrap toolchain
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          scripts/bootstrap-toolchain.sh
+          echo "$HOME/.capy/work/cplus-sdk-0.4.0/bin" >> "$GITHUB_PATH"
+      - name: Probe
+        env:
+          PROBE_SCRIPT: ${{ inputs.script }}
+        run: |
+          set -x
+          bash -c "$PROBE_SCRIPT"
