@@ -154,9 +154,9 @@ Six tools ported from the [Blood](https://github.com/anomalyco/blood) CLI suite 
 | **[cawk](apps/cawk/README.md)** | bawk 0.1.3 | `apps/cawk/src/`, `apps/cawk/build.sh` / `build.ps1` | `tests/cawk/test_cawk.py` | `tests/cawk/differential.py` | 31.45 ms vs 18.42 ms (1.71x slower) |
 | **[cjq](apps/cjq/README.md)** | bjq 0.1.2 | `apps/cjq/src/`, `apps/cjq/build.sh` / `build.ps1` | `tests/cjq/test_cjq.py` | `tests/cjq/differential.py` | 50.41 ms vs 31.30 ms (1.61x slower) |
 | **[ctools](apps/ctools/README.md)** | blood-tools 0.2.1 | `apps/ctools/src/`, `apps/ctools/build.sh` / `build.ps1` | `tests/ctools/test_ctools.py` | `tests/ctools/differential.py` | 5.13 ms vs 41.51 ms (8.1x faster) |
-| **[cgrep](apps/cgrep/README.md)** | bgrep 0.1.9 | `apps/cgrep/src/`, `apps/cgrep/build.sh` / `build.ps1` | `tests/cgrep/test_cgrep.py`, `tests/cli-ports/run_cli_tests.sh` | Blood output digest in the benchmark harness | 23.62 ms vs 15.10 ms (1.56x slower) |
-| **[cfd](apps/cfd/README.md)** | bfd 0.1.5 | `apps/cfd/src/`, `apps/cfd/build.sh` / `build.ps1` | `tests/cfd/test_cfd.py`, `tests/cli-ports/run_cli_tests.sh` | Blood output digest in the benchmark harness | 7.71 ms vs 5.69 ms (1.36x slower) |
-| **[cdu](apps/cdu/README.md)** | bdu 0.1.3 | `apps/cdu/src/`, `apps/cdu/build.sh` / `build.ps1` | `tests/cdu/test_cdu.py`, `tests/cli-ports/run_cli_tests.sh` | Blood output digest in the benchmark harness | 8.05 ms vs 6.46 ms (1.25x slower) |
+| **[cgrep](apps/cgrep/README.md)** | bgrep 0.1.9 | `apps/cgrep/src/`, `apps/cgrep/build.sh` / `build.ps1` | `tests/cgrep/test_cgrep.py`, `tests/cli-ports/run_cli_tests.sh` | Blood output digest in the benchmark harness | 22.15 ms vs 21.65 ms (1.02x slower) |
+| **[cfd](apps/cfd/README.md)** | bfd 0.1.5 | `apps/cfd/src/`, `apps/cfd/build.sh` / `build.ps1` | `tests/cfd/test_cfd.py`, `tests/cli-ports/run_cli_tests.sh` | Blood output digest in the benchmark harness | 9.77 ms vs 10.83 ms (1.11x faster) |
+| **[cdu](apps/cdu/README.md)** | bdu 0.1.3 | `apps/cdu/src/`, `apps/cdu/build.sh` / `build.ps1` | `tests/cdu/test_cdu.py`, `tests/cli-ports/run_cli_tests.sh` | Blood output digest in the benchmark harness | 8.92 ms vs 10.12 ms (1.13x faster) |
 
 The benchmark harness is [`benchmarks/cli-ports/`](benchmarks/cli-ports/README.md) (`gen_corpus.py`, `measure.py`, `bench.py`, `run_suite.sh`): both binaries run the same generated corpus and must produce byte-identical output before timing. Combined numbers are in [`benchmarks/cli-ports/results.md`](benchmarks/cli-ports/results.md), per-port details in `benchmarks/<port>/results.md`.
 
@@ -346,17 +346,17 @@ table, method and baseline details.
 | **[ccplus](benchmarks/ccplus/results.md)** | Check 9,341-line C corpus | 2.76 | 0.539 | C+ faster 5.1x |
 | **[ccurl](benchmarks/ccurl/results.md)** | HTTPS GET /hello (median) | 0.056 | 0.024 | C+ faster 2.3x |
 | **[cdbstudio](benchmarks/cdbstudio/results.md)** | Query + JSON output, 500 rows | 0.052 | 0.021 | C+ faster 2.4x |
-| **[cdu](benchmarks/cdu/results.md)** | Disk usage on tree | 0.00646 | 0.00805 | C+ slower 1.2x |
+| **[cdu](benchmarks/cdu/results.md)** | Disk usage on tree | 0.01012 | 0.00892 | C+ faster 1.1x |
 | **[cduck](benchmarks/cduck/results.md)** | Hash-join aggregation, 200k rows | 0.853 | 0.390 | C+ faster 2.2x |
 | **[celf](benchmarks/celf/results.md)** | sections on 796 KB ELF | 0.087 | 0.00943 | C+ faster 9.2x |
 | **[cemacs](benchmarks/cemacs/results.md)** | Startup | 0.043 | 0.00057 | C+ faster 76x |
-| **[cfd](benchmarks/cfd/results.md)** | Walk + filter 2,000 files | 0.00569 | 0.00771 | C+ slower 1.4x |
+| **[cfd](benchmarks/cfd/results.md)** | Walk + filter 2,000 files | 0.01083 | 0.00977 | C+ faster 1.1x |
 | **[cflex](benchmarks/cflex/results.md)** | Generate lexer from 160-rule spec | 0.030 | 0.192 | C+ slower 6.4x |
 | **[cformat](benchmarks/cformat/results.md)** | Format 4,083-line C+ corpus | 0.856 | 0.038 | C+ faster 22x |
 | **[cgdb](benchmarks/cgdb/results.md)** | Start-up to breakpoint | 0.434 | 0.443 | parity |
 | **[cgimp](benchmarks/cgimp/results.md)** | Gaussian blur sigma=3, 1920x1080 | 7.77 | 0.276 | C+ faster 28x |
 | **[cgit](benchmarks/cgit/results.md)** | add 100 files | 0.433 | 0.047 | C+ faster 9.2x |
-| **[cgrep](benchmarks/cgrep/results.md)** | Literal search 10 MiB tree | 0.015 | 0.024 | C+ slower 1.6x |
+| **[cgrep](benchmarks/cgrep/results.md)** | Literal search 10 MiB tree | 0.02165 | 0.02215 | parity |
 | **[chaproxy](benchmarks/chaproxy/results.md)** | 2,000 proxied requests | 0.356 | 1.13 | C+ slower 3.2x |
 | **[chtop](benchmarks/chtop/results.md)** | Snapshot 120x40 end to end | 0.060 | 0.012 | C+ faster 5.0x |
 | **[cinkscape](benchmarks/cinkscape/results.md)** | Rasterise logo.svg to 480x320 PNG | 0.076 | 0.024 | C+ faster 3.2x |

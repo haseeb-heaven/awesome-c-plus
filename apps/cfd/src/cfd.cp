@@ -8,6 +8,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <limits.h>
+#include <pthread.h>
 #include <regex.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -71,6 +72,65 @@ static void bfd_usage(FILE *out) {
             "--and, --base-directory, --search-path, --strip-cwd-prefix, --batch-size.\n",
             BFD_VERSION);
 }
+
+/* Worker-local output buffer for parallel subtree walks. */
+class GrowBuf {
+    char *bytes;
+    size_t len;
+    size_t cap;
+
+    GrowBuf() {
+        this->bytes = (char *)0;
+        this->len = 0;
+        this->cap = 0;
+    }
+
+    void drop(void) {
+        free(this->bytes);
+        this->bytes = (char *)0;
+        this->len = 0;
+        this->cap = 0;
+    }
+
+    size_t size(void) { return this->len; }
+    const char *data(void) { return this->bytes == (char *)0 ? "" : this->bytes; }
+
+    int append(const char *src, size_t n) {
+        if (n == 0u)
+            return 0;
+        if (this->len + n > this->cap) {
+            size_t next = this->cap == 0u ? (size_t)4096 : this->cap;
+            char *grown;
+            while (next < this->len + n)
+                next *= 2u;
+            grown = (char *)malloc(next);
+            if (grown == (char *)0)
+                return -1;
+            if (this->bytes != (char *)0) {
+                memcpy(grown, this->bytes, this->len);
+                free(this->bytes);
+            }
+            this->bytes = grown;
+            this->cap = next;
+        }
+        memcpy(this->bytes + this->len, src, n);
+        this->len += n;
+        return 0;
+    }
+
+    int append_c(char c) { return this->append(&c, 1u); }
+};
+
+typedef struct bfd_par_arg {
+    void *finder;
+    const char *root;
+    char **names;
+    GrowBuf *bufs;
+    size_t count;
+    size_t *next;
+} bfd_par_arg;
+
+static void *bfd_par_proc(void *p);
 
 class BfdOptions {
     const char *pattern;
@@ -229,6 +289,214 @@ static int bfd_has_upper(const char *text) {
     return 0;
 }
 
+static int bfd_is_regex_meta(char c) {
+    return strchr(".^$*+?()[]{}|", c) != (char *)0;
+}
+
+/* Literal prefix/suffix that every match of an unanchored-anywhere regex must
+ * contain: the leading literal text is a required substring, and the trailing
+ * literal text before a final '$' is a required suffix.  Used only as a cheap
+ * rejection filter before regexec. */
+static void bfd_regex_affixes(const char *pat, char *prefix, size_t *plen,
+                              char *suffix, size_t *slen) {
+    size_t n = strlen(pat);
+    size_t i = 0;
+    size_t j;
+    size_t k;
+    *plen = 0;
+    *slen = 0;
+    if (n > 0u && pat[0] == '^')
+        i = 1u;
+    while (i < n) {
+        char c = pat[i];
+        if (c == '\\') {
+            if (i + 1u < n &&
+                (bfd_is_regex_meta(pat[i + 1u]) || pat[i + 1u] == '\\')) {
+                if (*plen < 255u)
+                    prefix[(*plen)++] = pat[i + 1u];
+                i += 2u;
+                continue;
+            }
+            break;
+        }
+        if (bfd_is_regex_meta(c))
+            break;
+        if (*plen < 255u)
+            prefix[(*plen)++] = c;
+        i++;
+    }
+    prefix[*plen] = '\0';
+    if (n == 0u || pat[n - 1u] != '$')
+        return;
+    j = n - 1u;
+    {
+        size_t back = 0;
+        size_t q = j;
+        while (q > 0u && pat[q - 1u] == '\\') {
+            back++;
+            q--;
+        }
+        if ((back & 1u) != 0u)
+            return;
+    }
+    while (j > 0u) {
+        char c = pat[j - 1u];
+        if (c == '\\') {
+            if (j >= 2u &&
+                (bfd_is_regex_meta(pat[j - 2u]) || pat[j - 2u] == '\\')) {
+                if (*slen < 255u)
+                    suffix[*slen] = pat[j - 2u];
+                (*slen)++;
+                j -= 2u;
+                continue;
+            }
+            break;
+        }
+        if (bfd_is_regex_meta(c))
+            break;
+        if (*slen < 255u)
+            suffix[*slen] = c;
+        (*slen)++;
+        j--;
+    }
+    for (k = 0; k < *slen / 2u; k++) {
+        char t = suffix[k];
+        suffix[k] = suffix[*slen - 1u - k];
+        suffix[*slen - 1u - k] = t;
+    }
+    suffix[*slen] = '\0';
+}
+
+
+static int bfd_compile_simple_re(const char *pat, unsigned char *kind,
+                                 char *chr, size_t *out_n, int *out_bol,
+                                 int *out_eol) {
+    size_t n = strlen(pat);
+    size_t i = 0;
+    size_t end = n;
+    size_t count = 0;
+    int bol = 0;
+    int eol = 0;
+    int stars = 0;
+    if (n > 0u && pat[0] == '^') {
+        bol = 1;
+        i = 1u;
+    }
+    if (end > i && pat[end - 1u] == '$') {
+        size_t back = 0;
+        size_t q = end - 1u;
+        while (q > 0u && pat[q - 1u] == '\\') {
+            back++;
+            q--;
+        }
+        if ((back & 1u) == 0u) {
+            eol = 1;
+            end--;
+        }
+    }
+    while (i < end) {
+        char c = pat[i];
+        if (count >= 250u)
+            return 0;
+        if (c == '\\') {
+            if (i + 1u >= end)
+                return 0;
+            {
+                char x = pat[i + 1u];
+                if (!bfd_is_regex_meta(x) && x != '\\')
+                    return 0;
+                kind[count] = 0;
+                chr[count] = x;
+                count++;
+                i += 2u;
+            }
+            continue;
+        }
+        if (c == '.') {
+            if (i + 1u < end && pat[i + 1u] == '*') {
+                if (stars > 0)
+                    return 0;
+                stars++;
+                kind[count] = 2;
+                chr[count] = 0;
+                count++;
+                i += 2u;
+                continue;
+            }
+            kind[count] = 1;
+            chr[count] = 0;
+            count++;
+            i++;
+            continue;
+        }
+        if (bfd_is_regex_meta(c))
+            return 0;
+        kind[count] = 0;
+        chr[count] = c;
+        count++;
+        i++;
+    }
+    *out_n = count;
+    *out_bol = bol;
+    *out_eol = eol;
+    return 1;
+}
+
+static int bfd_simple_seq(const unsigned char *kind, const char *chr,
+                          size_t from, size_t to, const char *s, size_t slen,
+                          size_t pos, size_t *out_pos) {
+    size_t i;
+    for (i = from; i < to; i++) {
+        if (pos >= slen)
+            return 0;
+        if (kind[i] == 0 && s[pos] != chr[i])
+            return 0;
+        pos++;
+    }
+    *out_pos = pos;
+    return 1;
+}
+
+static int bfd_simple_match(const unsigned char *kind, const char *chr,
+                            size_t n, int bol, int eol, const char *s) {
+    size_t slen = strlen(s);
+    size_t star = n;
+    size_t start;
+    size_t i;
+    for (i = 0; i < n; i++) {
+        if (kind[i] == 2) {
+            star = i;
+            break;
+        }
+    }
+    for (start = 0; start <= slen; start++) {
+        if (bol && start != 0u)
+            break;
+        if (star == n) {
+            size_t e = 0;
+            if (bfd_simple_seq(kind, chr, 0, n, s, slen, start, &e)) {
+                if (!eol || e == slen)
+                    return 1;
+            }
+        } else {
+            size_t head_end = 0;
+            size_t gap;
+            if (!bfd_simple_seq(kind, chr, 0, star, s, slen, start, &head_end))
+                continue;
+            for (gap = slen - head_end + 1u; gap > 0u; gap--) {
+                size_t tail_start = head_end + (gap - 1u);
+                size_t e = 0;
+                if (bfd_simple_seq(kind, chr, star + 1u, n, s, slen,
+                                   tail_start, &e)) {
+                    if (!eol || e == slen)
+                        return 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
 class BfdMatcher {
     char pattern[BFD_MAX_BUFFER];
     int mode;
@@ -237,6 +505,16 @@ class BfdMatcher {
     regex_t re;
     int has_re;
     int compile_error;
+    char re_prefix[256];
+    char re_suffix[256];
+    size_t re_prefix_len;
+    size_t re_suffix_len;
+    int simple_re;
+    int re_bol;
+    int re_eol;
+    unsigned char re_kind[256];
+    char re_chr[256];
+    size_t re_tok_len;
 
     void reset(void) {
         this->pattern[0] = '\0';
@@ -245,6 +523,14 @@ class BfdMatcher {
         this->full_path = 0;
         this->has_re = 0;
         this->compile_error = 0;
+        this->re_prefix[0] = '\0';
+        this->re_suffix[0] = '\0';
+        this->re_prefix_len = 0;
+        this->re_suffix_len = 0;
+        this->simple_re = 0;
+        this->re_bol = 0;
+        this->re_eol = 0;
+        this->re_tok_len = 0;
     }
 
     int init(const char *pat, int kind, int case_mode, int full) {
@@ -270,6 +556,13 @@ class BfdMatcher {
                 return -1;
             }
             this->has_re = 1;
+            if (!this->fold) {
+                bfd_regex_affixes(pat, this->re_prefix, &this->re_prefix_len,
+                                  this->re_suffix, &this->re_suffix_len);
+                this->simple_re = bfd_compile_simple_re(
+                    pat, this->re_kind, this->re_chr, &this->re_tok_len,
+                    &this->re_bol, &this->re_eol);
+            }
         }
         return 0;
     }
@@ -280,8 +573,23 @@ class BfdMatcher {
             return 1;
         if (this->full_path || strchr(this->pattern, '/') != (char *)0)
             candidate = path;
-        if (this->has_re)
+        if (this->has_re) {
+            if (this->re_prefix_len > 0u &&
+                strstr(candidate, this->re_prefix) == (char *)0)
+                return 0;
+            if (this->re_suffix_len > 0u) {
+                size_t cl = strlen(candidate);
+                if (cl < this->re_suffix_len ||
+                    memcmp(candidate + cl - this->re_suffix_len,
+                           this->re_suffix, this->re_suffix_len) != 0)
+                    return 0;
+            }
+            if (this->simple_re)
+                return bfd_simple_match(this->re_kind, this->re_chr,
+                                        this->re_tok_len, this->re_bol,
+                                        this->re_eol, candidate);
             return regexec(&this->re, candidate, 0, (regmatch_t *)0, 0) == 0;
+        }
         if (this->mode == KIND_GLOB)
             return cli_glob_match(this->pattern, candidate, this->fold);
         if (this->mode == KIND_EXACT)
@@ -309,6 +617,11 @@ class BfdFinder {
     dev_t *anc_dev;
     ino_t *anc_ino;
     size_t anc_cap;
+    int need_stat_filters;
+    int type_needs_stat;
+    time_t now;
+    int parallel;
+    int parallel_error;
 
     BfdFinder(void) {
         this->opts = (BfdOptions *)0;
@@ -319,6 +632,11 @@ class BfdFinder {
         this->anc_dev = (dev_t *)0;
         this->anc_ino = (ino_t *)0;
         this->anc_cap = 0;
+        this->need_stat_filters = 0;
+        this->type_needs_stat = 0;
+        this->now = 0;
+        this->parallel = 0;
+        this->parallel_error = 0;
         this->matcher.reset();
         this->rules.init();
     }
@@ -336,23 +654,19 @@ class BfdFinder {
                 return -1;
             next *= 2u;
         }
-        nd = (dev_t *)stdlib_calloc(next, sizeof(dev_t));
-        ni = (ino_t *)stdlib_calloc(next, sizeof(ino_t));
+        nd = (dev_t *)calloc(next, sizeof(dev_t));
+        ni = (ino_t *)calloc(next, sizeof(ino_t));
         if (nd == (dev_t *)0 || ni == (ino_t *)0) {
-            if (nd != (dev_t *)0)
-                stdlib_release(nd);
-            if (ni != (ino_t *)0)
-                stdlib_release(ni);
+            free(nd);
+            free(ni);
             return -1;
         }
         for (i = 0; i < this->anc_cap; i++) {
             nd[i] = this->anc_dev[i];
             ni[i] = this->anc_ino[i];
         }
-        if (this->anc_dev != (dev_t *)0)
-            stdlib_release(this->anc_dev);
-        if (this->anc_ino != (ino_t *)0)
-            stdlib_release(this->anc_ino);
+        free(this->anc_dev);
+        free(this->anc_ino);
         this->anc_dev = nd;
         this->anc_ino = ni;
         this->anc_cap = next;
@@ -363,10 +677,8 @@ class BfdFinder {
     void cleanup(void) {
         this->matcher.drop();
         this->rules.drop();
-        if (this->anc_dev != (dev_t *)0)
-            stdlib_release(this->anc_dev);
-        if (this->anc_ino != (ino_t *)0)
-            stdlib_release(this->anc_ino);
+        free(this->anc_dev);
+        free(this->anc_ino);
         this->anc_dev = (dev_t *)0;
         this->anc_ino = (ino_t *)0;
         this->anc_cap = 0;
@@ -398,6 +710,16 @@ class BfdFinder {
                 ext++;
             if (*ext == '\0')
                 return -1;
+        }
+        this->need_stat_filters = options->size_count > 0 ||
+                                  options->has_within || options->has_before;
+        for (i = 0; i < (int)options->types.size(); i++) {
+            const char *tn = options->types.at(i);
+            if (strcmp(tn, "f") != 0 && strcmp(tn, "file") != 0 &&
+                strcmp(tn, "d") != 0 && strcmp(tn, "dir") != 0 &&
+                strcmp(tn, "directory") != 0 && strcmp(tn, "l") != 0 &&
+                strcmp(tn, "symlink") != 0)
+                this->type_needs_stat = 1;
         }
         return 0;
     }
@@ -529,10 +851,10 @@ class BfdFinder {
         return 0;
     }
 
-    void emit_path(const char *display, int is_dir) {
-        char out[PATH_MAX + 8];
+    void emit_path(const char *display, int is_dir, GrowBuf *out) {
         char full[PATH_MAX];
         const char *shown = display;
+        size_t n;
         if (this->opts->absolute) {
             if (realpath(display, full) != (char *)0) {
                 shown = full;
@@ -548,22 +870,24 @@ class BfdFinder {
         }
         if (strncmp(shown, "./", 2) == 0)
             shown += 2;
-        snprintf(out, sizeof(out), "%s%s", shown, is_dir ? "/" : "");
-        if (this->opts->print0) {
-            size_t n = strlen(out);
-            out[n] = '\0';
-            {
-                size_t wrote = fwrite(out, 1, n + 1u, stdout);
-                if (wrote != n + 1u)
-                    return;
-            }
-        } else {
-            fprintf(stdout, "%s\n", out);
+        n = strlen(shown);
+        if (out != (GrowBuf *)0) {
+            (void)out->append(shown, n);
+            if (is_dir)
+                (void)out->append_c('/');
+            (void)out->append_c(this->opts->print0 ? '\0' : '\n');
+            return;
         }
+        if (fwrite(shown, 1, n, stdout) != n)
+            return;
+        if (is_dir)
+            fputc('/', stdout);
+        fputc(this->opts->print0 ? '\0' : '\n', stdout);
     }
 
     int consider(const char *name, const char *rel, int depth,
-                 const struct stat *st, const struct stat *lst, int is_dir) {
+                 const struct stat *st, const struct stat *lst, int is_dir,
+                 GrowBuf *out) {
         char display[PATH_MAX];
         if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
             return 0;
@@ -586,7 +910,7 @@ class BfdFinder {
             return 0;
         if (!this->size_matches(st))
             return 0;
-        if (!this->time_matches(st, time((time_t *)0)))
+        if (!this->time_matches(st, this->now))
             return 0;
         if (!this->matcher.matches(name, display))
             return 0;
@@ -595,21 +919,119 @@ class BfdFinder {
             this->stop = 1;
             return 1;
         }
-        this->emit_path(display, is_dir);
-        this->found++;
-        if (this->opts->first_only ||
-            (this->opts->max_results > 0u &&
-             this->found >= this->opts->max_results))
-            this->stop = 1;
+        this->emit_path(display, is_dir, out);
+        if (!this->parallel) {
+            this->found++;
+            if (this->opts->first_only ||
+                (this->opts->max_results > 0u &&
+                 this->found >= this->opts->max_results))
+                this->stop = 1;
+        }
         return this->stop;
     }
 
-    int walk_dir(const char *root, const char *rel, int depth, int anc_count) {
-        char dirpath[PATH_MAX];
+    int process_entry(const char *root, const char *rel_dir, const char *name,
+                      int depth, int anc_count, GrowBuf *out,
+                      int entry_type) {
         char child_rel[PATH_MAX];
         char child_path[PATH_MAX];
+        struct stat lst = {0};
+        struct stat st = {0};
+        int is_link = 0;
+        int is_dir = 0;
+        int have_type = 0;
+        int need_stat = 0;
+        if (this->stop)
+            return 0;
+        if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
+            return 0;
+        if (!this->opts->hidden && cli_is_hidden_name(name))
+            return 0;
+        if (rel_dir[0] == '\0') {
+            if (strlen(name) >= sizeof(child_rel))
+                return 0;
+            memcpy(child_rel, name, strlen(name) + 1u);
+        } else if (cli_join_path(rel_dir, name, child_rel,
+                                 sizeof(child_rel)) != 0) {
+            return 0;
+        }
+        if (cli_join_path(root, child_rel, child_path,
+                          sizeof(child_path)) != 0)
+            return 0;
+        if (entry_type == 1) {
+            have_type = 1;
+            is_dir = 1;
+        } else if (entry_type == 2) {
+            have_type = 1;
+        } else if (entry_type == 3) {
+            have_type = 1;
+            is_link = 1;
+        }
+        need_stat = !have_type || this->need_stat_filters ||
+                    this->type_needs_stat ||
+                    (this->opts->follow && (is_link || is_dir));
+        if (need_stat) {
+            if (lstat(child_path, &lst) != 0) {
+                if (this->opts->show_errors)
+                    cli_perror_path("bfd", child_path);
+                return 0;
+            }
+            is_link = S_ISLNK(lst.st_mode) ? 1 : 0;
+            if (this->opts->follow && is_link) {
+                if (stat(child_path, &st) != 0) {
+                    if (this->opts->show_errors)
+                        cli_perror_path("bfd", child_path);
+                    return 0;
+                }
+            } else {
+                st = lst;
+            }
+            is_dir = S_ISDIR(st.st_mode) ? 1 : 0;
+        } else {
+            st.st_mode = is_dir ? (mode_t)S_IFDIR
+                                : (is_link ? (mode_t)S_IFLNK
+                                           : (mode_t)S_IFREG);
+            lst = st;
+        }
+        if (this->consider(name, child_rel, depth, &st, &lst, is_dir, out))
+            return 1;
+        if (is_dir && !this->stop) {
+            int blocked = 0;
+            int j;
+            if (!this->opts->follow && is_link)
+                return 0;
+            if (this->opts->max_depth_set &&
+                (unsigned long)depth >= this->opts->max_depth)
+                return 0;
+            if (this->opts->follow) {
+                for (j = 0; j < anc_count; j++) {
+                    if (this->anc_dev[j] == st.st_dev &&
+                        this->anc_ino[j] == st.st_ino) {
+                        blocked = 1;
+                        break;
+                    }
+                }
+                if (blocked ||
+                    this->anc_reserve((size_t)anc_count + 1u) != 0)
+                    return 0;
+                this->anc_dev[anc_count] = st.st_dev;
+                this->anc_ino[anc_count] = st.st_ino;
+            }
+            (void)this->walk_dir(root, child_rel, depth + 1,
+                                 this->opts->follow ? anc_count + 1
+                                                    : anc_count,
+                                 out);
+            return 0;
+        }
+        return 0;
+    }
+
+    int walk_dir(const char *root, const char *rel, int depth, int anc_count,
+                 GrowBuf *out) {
+        char dirpath[PATH_MAX];
         DIR *d;
         struct dirent *ent;
+        int rc = 0;
         if (this->stop)
             return 0;
         if (this->opts->max_depth_set &&
@@ -629,69 +1051,146 @@ class BfdFinder {
             return -1;
         }
         while (!this->stop && (ent = readdir(d)) != (struct dirent *)0) {
-            const char *name = ent->d_name;
-            struct stat lst = {0};
-            struct stat st = {0};
-            int is_link = 0;
-            int is_dir = 0;
-            if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
-                continue;
-            if (!this->opts->hidden && cli_is_hidden_name(name))
-                continue;
-            if (rel[0] == '\0') {
-                if (strlen(name) >= sizeof(child_rel))
-                    continue;
-                memcpy(child_rel, name, strlen(name) + 1u);
-            } else if (cli_join_path(rel, name, child_rel,
-                                     sizeof(child_rel)) != 0) {
-                continue;
-            }
-            if (cli_join_path(root, child_rel, child_path,
-                              sizeof(child_path)) != 0)
-                continue;
-            if (lstat(child_path, &lst) != 0) {
-                if (this->opts->show_errors)
-                    cli_perror_path("bfd", child_path);
-                continue;
-            }
-            is_link = S_ISLNK(lst.st_mode) ? 1 : 0;
-            if (this->opts->follow && is_link) {
-                if (stat(child_path, &st) != 0) {
-                    if (this->opts->show_errors)
-                        cli_perror_path("bfd", child_path);
-                    continue;
+            int et = 0;
+#if defined(DT_DIR) && defined(DT_REG) && defined(DT_LNK)
+            if (ent->d_type == DT_DIR)
+                et = 1;
+            else if (ent->d_type == DT_REG)
+                et = 2;
+            else if (ent->d_type == DT_LNK)
+                et = 3;
+#endif
+            {
+                int pr = this->process_entry(root, rel, ent->d_name, depth,
+                                             anc_count, out, et);
+                if (pr < 0) {
+                    rc = -1;
+                    break;
                 }
-            } else {
-                st = lst;
-            }
-            is_dir = S_ISDIR(st.st_mode) ? 1 : 0;
-            if (this->consider(name, child_rel, depth, &st, &lst, is_dir))
-                break;
-            if (is_dir && !this->stop) {
-                int blocked = 0;
-                int j;
-                if (!this->opts->follow && is_link)
-                    continue;
-                if (this->opts->max_depth_set &&
-                    (unsigned long)depth >= this->opts->max_depth)
-                    continue;
-                for (j = 0; j < anc_count; j++) {
-                    if (this->anc_dev[j] == st.st_dev &&
-                        this->anc_ino[j] == st.st_ino) {
-                        blocked = 1;
-                        break;
-                    }
-                }
-                if (blocked ||
-                    this->anc_reserve((size_t)anc_count + 1u) != 0)
-                    continue;
-                this->anc_dev[anc_count] = st.st_dev;
-                this->anc_ino[anc_count] = st.st_ino;
-                this->walk_dir(root, child_rel, depth + 1, anc_count + 1);
+                if (pr > 0)
+                    break;
             }
         }
         closedir(d);
-        return 0;
+        return rc;
+    }
+
+    int parallel_ok(void) {
+        if (this->opts->quiet || this->opts->first_only)
+            return 0;
+        if (this->opts->max_results > 0u)
+            return 0;
+        if (this->opts->follow)
+            return 0;
+        return 1;
+    }
+
+    int walk_root_parallel(const char *root) {
+        DIR *d;
+        if (this->opts->max_depth_set && 1ul > this->opts->max_depth)
+            return 0;
+        d = opendir(root);
+        struct dirent *ent;
+        char **names;
+        GrowBuf *bufs;
+        size_t count = 0;
+        size_t cap = 32;
+        size_t i;
+        size_t threads;
+        size_t t;
+        long ncpu;
+        if (d == (DIR *)0) {
+            if (this->opts->show_errors)
+                cli_perror_path("bfd", root);
+            return -1;
+        }
+        names = (char **)malloc(cap * sizeof(char *));
+        if (names == (char **)0) {
+            closedir(d);
+            return this->walk_dir(root, "", 1, 1, (GrowBuf *)0);
+        }
+        while ((ent = readdir(d)) != (struct dirent *)0) {
+            const char *nm = ent->d_name;
+            size_t nl;
+            if (strcmp(nm, ".") == 0 || strcmp(nm, "..") == 0)
+                continue;
+            if (!this->opts->hidden && cli_is_hidden_name(nm))
+                continue;
+            if (count == cap) {
+                size_t ncap = cap * 2u;
+                char **grown = (char **)realloc(names, ncap * sizeof(char *));
+                if (grown == (char **)0)
+                    break;
+                names = grown;
+                cap = ncap;
+            }
+            nl = strlen(nm);
+            names[count] = (char *)malloc(nl + 1u);
+            if (names[count] == (char *)0)
+                break;
+            memcpy(names[count], nm, nl + 1u);
+            count++;
+        }
+        closedir(d);
+        if (count < 8u) {
+            this->parallel = 1;
+            for (i = 0; i < count; i++)
+                (void)this->process_entry(root, "", names[i], 1, 1,
+                                          (GrowBuf *)0, 0);
+            this->parallel = 0;
+            for (i = 0; i < count; i++)
+                free(names[i]);
+            free(names);
+            return 0;
+        }
+        bufs = (GrowBuf *)malloc(count * sizeof(GrowBuf));
+        if (bufs == (GrowBuf *)0) {
+            for (i = 0; i < count; i++)
+                free(names[i]);
+            free(names);
+            return this->walk_dir(root, "", 1, 1, (GrowBuf *)0);
+        }
+        for (i = 0; i < count; i++) {
+            GrowBuf empty = GrowBuf();
+            bufs[i] = empty;
+        }
+        ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+        threads = ncpu >= 2 ? (size_t)ncpu : 1u;
+        if (threads > 8u)
+            threads = 8u;
+        if (threads > count)
+            threads = count;
+        this->parallel = 1;
+        this->parallel_error = 0;
+        {
+            pthread_t tids[8];
+            bfd_par_arg args[8];
+            size_t next = 0;
+            for (t = 0; t < threads; t++) {
+                args[t].finder = this;
+                args[t].root = root;
+                args[t].names = names;
+                args[t].bufs = bufs;
+                args[t].count = count;
+                args[t].next = &next;
+            }
+            for (t = 0; t + 1u < threads; t++)
+                (void)pthread_create(&tids[t], (pthread_attr_t *)0,
+                                     bfd_par_proc, &args[t]);
+            bfd_par_proc(&args[threads - 1u]);
+            for (t = 0; t + 1u < threads; t++)
+                (void)pthread_join(tids[t], (void **)0);
+        }
+        this->parallel = 0;
+        for (i = 0; i < count; i++) {
+            if (bufs[i].size() > 0u)
+                (void)fwrite(bufs[i].data(), 1, bufs[i].size(), stdout);
+            bufs[i].drop();
+            free(names[i]);
+        }
+        free(names);
+        free(bufs);
+        return this->parallel_error != 0 ? -1 : 0;
     }
 
     int consider_root(const char *root) {
@@ -700,6 +1199,7 @@ class BfdFinder {
         int is_link = 0;
         int is_dir = 0;
         this->current_root = root;
+        this->now = time((time_t *)0);
         if (lstat(root, &lst) != 0) {
             if (this->opts->show_errors)
                 cli_perror_path("bfd", root);
@@ -724,8 +1224,12 @@ class BfdFinder {
                 return -1;
             this->anc_dev[0] = st.st_dev;
             this->anc_ino[0] = st.st_ino;
-            if (this->walk_dir(root, "", 1, 1) != 0)
+            if (this->parallel_ok()) {
+                if (this->walk_root_parallel(root) != 0)
+                    return -1;
+            } else if (this->walk_dir(root, "", 1, 1, (GrowBuf *)0) != 0) {
                 return -1;
+            }
         } else {
             const char *base = root;
             const char *slash = strrchr(root, '/');
@@ -744,7 +1248,7 @@ class BfdFinder {
                 return 0;
             if (!this->size_matches(&st))
                 return 0;
-            if (!this->time_matches(&st, time((time_t *)0)))
+            if (!this->time_matches(&st, this->now))
                 return 0;
             if (!this->matcher.matches(base, root))
                 return 0;
@@ -752,7 +1256,7 @@ class BfdFinder {
                 this->found++;
                 this->stop = 1;
             } else {
-                this->emit_path(root, 0);
+                this->emit_path(root, 0, (GrowBuf *)0);
                 this->found++;
             }
         }
@@ -991,12 +1495,29 @@ static int bfd_parse_args(BfdOptions *o, int argc, char **argv) {
     return 0;
 }
 
+static void *bfd_par_proc(void *p) {
+    bfd_par_arg *arg = (bfd_par_arg *)p;
+    BfdFinder *f = (BfdFinder *)arg->finder;
+    for (;;) {
+        size_t i = __atomic_fetch_add(arg->next, 1u, __ATOMIC_RELAXED);
+        if (i >= arg->count)
+            break;
+        if (f->process_entry(arg->root, "", arg->names[i], 1, 1,
+                             &arg->bufs[i], 0) != 0)
+            __atomic_fetch_add(&f->parallel_error, 1, __ATOMIC_RELAXED);
+    }
+    return p;
+}
+
 int main(int argc, char **argv) {
     BfdOptions opts = BfdOptions();
     BfdFinder finder = BfdFinder();
-    int rc = bfd_parse_args(&opts, argc, argv);
+    static char outbuf[65536];
+    int rc;
     int status = 0;
     size_t r;
+    setvbuf(stdout, outbuf, _IOFBF, sizeof(outbuf));
+    rc = bfd_parse_args(&opts, argc, argv);
     if (rc == 1)
         return 0;
     if (rc == -2)
