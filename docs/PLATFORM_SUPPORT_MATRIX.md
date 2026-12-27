@@ -7,7 +7,7 @@ rows after touching a `build.sh`, `build.ps1`, `web/wasm/` or a `dist/` binary
 
 - **Projects:** 75 (68 under `apps/`, 7 under `games/`).
 - **macOS arm64:** 72/75 have a committed `dist/<project>-macos-arm64` release build.
-- **Linux:** only `cbrowser`, `cobs`, `macos-computer-use` are blocked by a Darwin gate in `build.sh`; every other script is source-portable or needs the documented dev libraries. No Linux binary is built or tested by this repository's default CI, so Linux support is *source-level*, not verified release output — except for the assets listed on the current GitHub release.
+- **Linux:** the `Build and test (ubuntu-latest)` CI job installs the C+ 0.4.0-alpha Linux SDK plus OpenSSL, libcurl, zlib and SDL3, builds all 75 projects and runs the test suite. 71 projects build natively; the 4 macOS-only apps (`cbrowser`, `cobs`, `macos-computer-use`, `macos-launcher`) skip cleanly on non-Darwin. Linux binaries are built into `bin/` on the runner but not committed to `dist/`.
 - **Windows:** v0.4.0-alpha publishes Windows compiler assets (`cplus-v0.4.0-alpha-windows-*.zip`), but this repository's CI does not run on Windows yet, so no Windows binary is shipped. `build.ps1`: 39 functional (untested), 4 print a build recipe and exit 0 without building, 28 documented unsupported, 4 missing.
 - **WASM:** 12 browser builds — `cgimp`, `cpip`, `cplusdb`, `cpython`, `mu`, `tic-tac-toe`, `uq`, `last-drop`, `maze-3d`, `pacman`, `retro-maze-3d`, `snake` (see `web/build-wasm.sh`). These go through the lowering-only pipeline: C+ static analysis and `--strict` do not run on the WASM path.
 - **Runtime linkage:** 48/72 committed macOS binaries link only system libraries; 24 link Homebrew libraries (table below).
@@ -33,7 +33,7 @@ See [SAFETY_GUARANTEES.md](SAFETY_GUARANTEES.md) for what these flags do and do 
 | `cbash` | apps | yes | source-portable | documented unsupported | — | — |
 | `cbison` | apps | yes | source-portable | functional script (untested) | — | — |
 | `cblender` | apps | yes | source; Homebrew paths hard-coded (+SDL3, system dev libs) | functional script (untested) | — | `libSDL3.0.dylib` |
-| `cbrowser` | apps | yes | macOS only (build.sh exits on non-Darwin) | documented unsupported | — | — |
+| `cbrowser` | apps | yes | macOS only (build.sh and tests skip on non-Darwin) | documented unsupported | — | — |
 | `ccoreutils` | apps | yes | source-portable | functional script (untested) | — | — |
 | `ccplus` | apps | yes | source-portable | functional script (untested) | — | — |
 | `ccurl` | apps | yes | source; Homebrew paths hard-coded (+system dev libs, zlib) | documented unsupported | — | `libssl.4.dylib`, `libcrypto.4.dylib` |
@@ -60,7 +60,7 @@ See [SAFETY_GUARANTEES.md](SAFETY_GUARANTEES.md) for what these flags do and do 
 | `cmc` | apps | yes | source-portable | functional script (untested) | — | — |
 | `cmemcached` | apps | yes | source-portable | documented unsupported | — | `libclang_rt.ubsan_osx_dynamic.dylib` |
 | `cnginx` | apps | yes | source; Homebrew paths hard-coded (+system dev libs, zlib) | documented unsupported | — | `libssl.4.dylib`, `libcrypto.4.dylib` |
-| `cobs` | apps | yes | macOS only (build.sh exits on non-Darwin) | documented unsupported | — | `libSDL3.0.dylib` |
+| `cobs` | apps | yes | macOS only (build.sh and tests skip on non-Darwin) | documented unsupported | — | `libSDL3.0.dylib` |
 | `cpg` | apps | yes | source-portable | documented unsupported | — | — |
 | `cpip` | apps | yes | source-portable | functional script (untested) | cpip.wasm | — |
 | `cplus-anything` | apps | yes | source-portable | documented unsupported | — | — |
@@ -85,8 +85,8 @@ See [SAFETY_GUARANTEES.md](SAFETY_GUARANTEES.md) for what these flags do and do 
 | `cwireshark` | apps | yes | source-portable | documented unsupported | — | — |
 | `cwriter` | apps | yes | source; Homebrew paths hard-coded (+SDL3, system dev libs) | documented unsupported | — | `libSDL3.0.dylib` |
 | `fleam-ide` | apps | yes | source; Homebrew paths hard-coded (+SDL3) | functional script (untested) | — | `libSDL3.0.dylib` |
-| `macos-computer-use` | apps | yes | macOS only (build.sh exits on non-Darwin) | documented unsupported | — | — |
-| `macos-launcher` | apps | yes | source; Homebrew paths hard-coded (+SDL3) | recipe only (exit 0, untested) | — | `libSDL3.0.dylib` |
+| `macos-computer-use` | apps | yes | macOS only (build.sh and tests skip on non-Darwin) | documented unsupported | — | — |
+| `macos-launcher` | apps | yes | macOS only (build.sh and tests skip on non-Darwin) | recipe only (exit 0, untested) | — | `libSDL3.0.dylib` |
 | `mu` | apps | yes | source-portable | functional script (untested) | mu.wasm | — |
 | `rivet-actors` | apps | yes | source-portable | documented unsupported | — | — |
 | `sewing-pattern` | apps | yes | source; Homebrew paths hard-coded (+SDL3) | recipe only (exit 0, untested) | — | `libSDL3.0.dylib` |
