@@ -111,7 +111,7 @@ jobs:
             if (cd "$dir" && bash ./build.sh --release) >"$log" 2>&1; then
               bin="$dir/bin/$proj"
               if [ ! -f "$bin" ]; then
-                bin="$(find "$dir/bin" -maxdepth 1 -type f -perm -u+x ! -name '*.o' ! -name '*.wasm' ! -name 'slugify-port' 2>/dev/null | head -n 1)"
+                bin="$(find "$dir/bin" -maxdepth 1 -type f -perm -u+x ! -name '*.o' ! -name '*.wasm' ! -name 'slugify-port' 2>/dev/null | head -n 1 || true)"
               fi
               if [ -n "$bin" ] && [ -f "$bin" ]; then
                 out="staging/${proj}-${PLATFORM_TAG}"
@@ -271,7 +271,7 @@ jobs:
             if (cd "$dir" && bash ./build.sh --release) >"$log" 2>&1; then
               bin="$dir/bin/$proj"
               if [ ! -f "$bin" ]; then
-                bin="$(find "$dir/bin" -maxdepth 1 -type f -perm -u+x ! -name '*.o' ! -name '*.wasm' ! -name 'slugify-port' 2>/dev/null | head -n 1)"
+                bin="$(find "$dir/bin" -maxdepth 1 -type f -perm -u+x ! -name '*.o' ! -name '*.wasm' ! -name 'slugify-port' 2>/dev/null | head -n 1 || true)"
               fi
               if [ -n "$bin" ] && [ -f "$bin" ]; then
                 cp "$bin" "$out"
