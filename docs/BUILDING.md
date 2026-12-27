@@ -217,9 +217,10 @@ On macOS also clear the quarantine flag if Gatekeeper blocks it:
   Gatekeeper blocks a download, clear the quarantine bit:
   `xattr -d com.apple.quarantine <binary>`. Desktop apps and the games open
   their native window; CLI tools run in Terminal.
-- **Linux**: the binaries are ELF x86_64. Six AppKit-only apps are excluded
-  from the Linux release matrix (`cbrowser`, `cody`, `macos-computer-use`,
-  `macos-launcher`, `sewing-pattern`, `theos-reader`). Every other
+- **Linux**: the binaries are ELF x86_64. Seven macOS-only apps are excluded
+  from the Linux release matrix (`cbrowser`, `cobs`, `cody`,
+  `macos-computer-use`, `macos-launcher`, `sewing-pattern`, `theos-reader`).
+  Every other
   `build.sh` is source-portable or needs Linux development packages: SDL3 (`libsdl3-dev`) for the windowed apps and games,
   OpenSSL/zlib or pkg-config for `ccurl`, `cnginx`, `cssh`, `cwget`, and
   Homebrew library paths that are hard-coded in several scripts (see
