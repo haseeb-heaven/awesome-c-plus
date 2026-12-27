@@ -253,6 +253,8 @@ static DocumentAnalysis *srv_analysis(ClspServer *s, ClspDoc *doc) {
                 size_t ncap = s->cache_cap == 0 ? 8u : s->cache_cap * 2u;
                 CacheEntry *nc = (CacheEntry *)realloc(s->cache, ncap * sizeof(CacheEntry));
                 if (nc == (CacheEntry *)0) abort();
+                if (ncap > s->cache_cap)
+                    memset(nc + s->cache_cap, 0, (ncap - s->cache_cap) * sizeof(CacheEntry));
                 s->cache = nc;
                 s->cache_cap = ncap;
             }
