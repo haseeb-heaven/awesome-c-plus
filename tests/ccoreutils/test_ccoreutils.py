@@ -47,12 +47,12 @@ def run(util, *args, input=None, cwd=None, env=None, timeout=20):
     )
 
 
-def sysrun(tool, *args, input=None, cwd=None):
+def sysrun(tool, *args, input=None, cwd=None, env=None):
     if input is None:
-        return subprocess.run([tool, *map(str, args)], capture_output=True, cwd=cwd)
+        return subprocess.run([tool, *map(str, args)], capture_output=True, cwd=cwd, env=env)
     if isinstance(input, str):
         input = input.encode()
-    return subprocess.run([tool, *map(str, args)], input=input, capture_output=True, cwd=cwd)
+    return subprocess.run([tool, *map(str, args)], input=input, capture_output=True, cwd=cwd, env=env)
 
 
 @pytest.fixture()
@@ -506,9 +506,12 @@ def test_wc_multiple_total_and_stdin(work):
 def test_sort_golden(work):
     f = work / "f.txt"
     f.write_text("banana\napple\nCherry\napple\n10\n2\n\n  spaced\n")
+    cenv = dict(os.environ)
+    cenv["LC_ALL"] = "C"
+    cenv["LANG"] = "C"
     for args in (["-n"], ["-r"], ["-u"], ["-f"], ["-b"]):
-        a = run("sort", *args, f)
-        b = sysrun("/usr/bin/sort", *args, f)
+        a = run("sort", *args, f, env=cenv)
+        b = sysrun("/usr/bin/sort", *args, f, env=cenv)
         if b.returncode == 0:
             assert a.stdout == b.stdout, args
 

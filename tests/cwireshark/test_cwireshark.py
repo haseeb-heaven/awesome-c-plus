@@ -701,7 +701,8 @@ class TestFollowAndStats(CwTestCase):
 
 
 LOOPBACK = "lo0" if sys.platform == "darwin" else "lo"
-CAN_LIVE_CAPTURE = sys.platform == "darwin" or os.geteuid() == 0
+CAN_LIVE_CAPTURE = (os.environ.get("CI") != "true"
+                   and (sys.platform == "darwin" or os.geteuid() == 0))
 
 
 class TestLiveCapture(CwTestCase):
@@ -716,7 +717,7 @@ class TestLiveCapture(CwTestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("cannot capture", r.stderr)
 
-    @unittest.skipUnless(CAN_LIVE_CAPTURE, "live packet capture needs root/CAP_NET_RAW on Linux")
+    @unittest.skipUnless(CAN_LIVE_CAPTURE, "live packet capture needs a permitted capture device (not available on hosted CI)")
     def test_live_capture_loopback(self):
         port = 54321
         env = dict(os.environ)
@@ -738,7 +739,7 @@ class TestLiveCapture(CwTestCase):
         self.assertIn(str(port), out)
         self.assertIn("UDP", out)
 
-    @unittest.skipUnless(CAN_LIVE_CAPTURE, "live packet capture needs root/CAP_NET_RAW on Linux")
+    @unittest.skipUnless(CAN_LIVE_CAPTURE, "live packet capture needs a permitted capture device (not available on hosted CI)")
     def test_live_capture_write_file(self):
         outfile = os.path.join(self.tmp, "live.pcap")
         port = 54322

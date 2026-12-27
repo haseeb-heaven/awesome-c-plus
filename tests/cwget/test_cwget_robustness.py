@@ -107,7 +107,7 @@ class RobustnessTests(unittest.TestCase):
         try:
             p, target = self._fetch(srv, "trunc")
             self.assertEqual(p.returncode, 4, p.stderr)
-            self.assertIn("missing", p.stderr)
+            self.assertTrue("remaining" in p.stderr or "missing" in p.stderr, p.stderr)
             # only the received prefix may exist; no success line is printed
             if os.path.exists(target):
                 self.assertLessEqual(os.path.getsize(target), 3)

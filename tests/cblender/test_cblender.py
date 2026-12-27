@@ -639,6 +639,8 @@ class GuiTest(unittest.TestCase):
 
     def test_gui_exports_and_quit(self):
         skip_if_locked(self)
+        if not WINID.exists():
+            self.skipTest("requires the winid helper (Accessibility window lookup)")
         with tempfile.TemporaryDirectory() as tmp:
             scene = Path(tmp) / "studio.json"
             self.assertEqual(run("studio", scene).returncode, 0)

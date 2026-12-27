@@ -636,6 +636,7 @@ def _winid(name="cdbstudio"):
 
 
 @unittest.skipUnless(sys.platform == "darwin", "SDL3 window test runs on macOS only")
+@unittest.skipUnless(WINID.exists(), "requires the winid helper (Accessibility window lookup)")
 class CdbLiveGuiTest(CdbTestCase):
     def launch(self, db):
         env = dict(self.env)

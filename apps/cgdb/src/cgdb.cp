@@ -2932,12 +2932,13 @@ static int selftest_live(void) {
     int started = 0;
     static const char *FIXTURE =
         "#include <stdio.h>\n"
-        "int add(int a, int b) {\n"
-        "    int s = a + b; return s;\n"
+        "int cgdb_add(int a, int b) {\n"
+        "    int s = a + b;\n"
+        "    return s;\n"
         "}\n"
         "int main(void) {\n"
         "    int x = 7;\n"
-        "    int y = add(x, 5);\n"
+        "    int y = cgdb_add(x, 5);\n"
         "    printf(\"%d\\n\", y);\n"
         "    return 0;\n"
         "}\n";
@@ -2972,14 +2973,14 @@ static int selftest_live(void) {
     st_check(app_open_target(&a, bin, noargs, 0, &r) == 0, "live: open target");
     res_free(&r);
     res_init(&r);
-    app_command(&a, "break add", &r);
-    st_check(r.ok && sb_has(&r.text, "Breakpoint 1 at fixture.c:3 in add"), "live: set breakpoint by function");
+    app_command(&a, "break cgdb_add", &r);
+    st_check(r.ok && sb_has(&r.text, "Breakpoint 1 at fixture.c:3 in cgdb_add"), "live: set breakpoint by function");
     res_free(&r);
     res_init(&r);
     app_command(&a, "run", &r);
-    st_check(r.ok && strcmp(a.state, "stopped") == 0 && strcmp(a.cur_func, "add") == 0 && a.cur_line == 3,
+    st_check(r.ok && strcmp(a.state, "stopped") == 0 && strcmp(a.cur_func, "cgdb_add") == 0 && a.cur_line == 3,
              "live: run stops at breakpoint");
-    st_check(sb_has(&r.text, "Stopped at fixture.c:3 in add (breakpoint 1)"), "live: stop line mentions location");
+    st_check(sb_has(&r.text, "Stopped at fixture.c:3 in cgdb_add (breakpoint 1)"), "live: stop line mentions location");
     res_free(&r);
     res_init(&r);
     app_command(&a, "locals", &r);
@@ -3003,7 +3004,11 @@ static int selftest_live(void) {
     res_free(&r);
     res_init(&r);
     app_command(&a, "backtrace", &r);
-    st_check(r.ok && sb_has(&r.text, "#0  add") && sb_has(&r.text, "#1  main"), "live: backtrace has add and main");
+    st_check(r.ok && sb_has(&r.text, "#0  cgdb_add") && sb_has(&r.text, "#1  main"), "live: backtrace has add and main");
+    res_free(&r);
+    res_init(&r);
+    app_command(&a, "next", &r);
+    st_check(r.ok, "live: next steps over a statement");
     res_free(&r);
     res_init(&r);
     app_command(&a, "next", &r);

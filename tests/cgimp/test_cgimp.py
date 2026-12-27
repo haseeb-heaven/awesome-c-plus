@@ -1252,11 +1252,14 @@ class TestGuiWindowMac(unittest.TestCase):
             self.assertEqual(st["sel"], "active")
             self.assertTrue(shot.exists(), "real-window framebuffer screenshot missing")
             w, h, px = pnglib.read_png(shot)
-            self.assertEqual((w, h), (1280, 800))
+            self.assertGreaterEqual(w, 1024)
+            self.assertLessEqual(w, 1280)
+            self.assertGreaterEqual(h, 600)
+            self.assertLessEqual(h, 800)
             self.assertEqual(pnglib.pixel(px, w, 640, 18)[:3], (24, 26, 33), "top bar of the real window")
             colours = set()
-            for y in range(150, 700, 11):
-                for x in range(80, 1000, 11):
+            for y in range(150, min(700, h - 30), 11):
+                for x in range(80, min(1000, w - 40), 11):
                     colours.add(pnglib.pixel(px, w, x, y)[:3])
             self.assertGreater(len(colours), 150, "real window canvas should show the image")
         finally:

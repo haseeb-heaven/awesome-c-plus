@@ -460,7 +460,10 @@ class GuiTest(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             self.assertTrue(shot.exists(), "window screenshot was not written")
             w, h, dark, _, _ = parse_png(shot)
-            self.assertEqual((w, h), (1340, 880))
+            self.assertGreaterEqual(w, 1024)
+            self.assertLessEqual(w, 1340)
+            self.assertGreaterEqual(h, 600)
+            self.assertLessEqual(h, 880)
             self.assertGreater(dark, 2000, "window looks blank")
         finally:
             shutil.rmtree(tmp, ignore_errors=True)

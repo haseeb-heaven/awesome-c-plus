@@ -64,14 +64,14 @@ ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 
 FIXTURE_SRC = """#include <stdio.h>
 
-int add(int a, int b) {
+int cgdb_add(int a, int b) {
     int s = a + b;
     return s;
 }
 
 int main(int argc, char **argv) {
     int x = 7;
-    int y = add(x, 5);
+    int y = cgdb_add(x, 5);
     if (argc > 1) printf("arg:%s\\n", argv[1]);
     printf("%d\\n", y);
     return 0;
@@ -256,23 +256,23 @@ class CgdbBatchTests(unittest.TestCase):
 
     def test_full_debug_workflow(self):
         p, recs = run_batch_json([
-            "break add", "run", "locals", "print a + b", "set s = 100",
+            "break cgdb_add", "run", "locals", "print a + b", "set s = 100",
             "memory &a 4", "backtrace", "next", "registers", "register " + REG_PC,
-            "disassemble add", "threads", "continue", "status",
+            "disassemble cgdb_add", "threads", "continue", "status",
         ])
         self.assertEqual(p.returncode, 0, p.stderr)
         r = by_cmd(recs)
         self.assertEqual(len(recs), 14)
 
-        self.assertTrue(r["break add"]["ok"])
-        self.assertIn("Breakpoint 1 at fixture.c:4 in add", r["break add"]["text"])
+        self.assertTrue(r["break cgdb_add"]["ok"])
+        self.assertIn("Breakpoint 1 at fixture.c:4 in cgdb_add", r["break cgdb_add"]["text"])
 
         self.assertTrue(r["run"]["ok"])
         self.assertEqual(r["run"]["stop"]["state"], "stopped")
-        self.assertEqual(r["run"]["stop"]["func"], "add")
+        self.assertEqual(r["run"]["stop"]["func"], "cgdb_add")
         self.assertEqual(r["run"]["stop"]["line"], 4)
         self.assertEqual(r["run"]["stop"]["reason"], "breakpoint")
-        self.assertIn("Stopped at fixture.c:4 in add (breakpoint 1)", r["run"]["text"])
+        self.assertIn("Stopped at fixture.c:4 in cgdb_add (breakpoint 1)", r["run"]["text"])
 
         locals_text = r["locals"]["text"]
         self.assertIn("a = 7 (int)", locals_text)
@@ -289,11 +289,11 @@ class CgdbBatchTests(unittest.TestCase):
         self.assertIn("|....|", mem)
 
         bt = r["backtrace"]["text"]
-        self.assertIn("> #0  add at fixture.c:4", bt)
+        self.assertIn("> #0  cgdb_add at fixture.c:4", bt)
         self.assertIn("#1  main at fixture.c:10", bt)
 
         self.assertTrue(r["next"]["ok"])
-        self.assertEqual(r["next"]["stop"]["func"], "add")
+        self.assertEqual(r["next"]["stop"]["func"], "cgdb_add")
         self.assertEqual(r["next"]["stop"]["line"], 5)
         self.assertIn("(step)", r["next"]["text"])
 
@@ -304,7 +304,7 @@ class CgdbBatchTests(unittest.TestCase):
 
         self.assertRegex(r["register " + REG_PC]["text"], REG_PC + r" = 0x[0-9a-f]+")
 
-        disas = r["disassemble add"]["text"]
+        disas = r["disassemble cgdb_add"]["text"]
         self.assertRegex(disas, r"0x[0-9a-f]+  [a-z]+\s+")
 
         self.assertIn("thread #1", r["threads"]["text"])
@@ -326,7 +326,7 @@ class CgdbBatchTests(unittest.TestCase):
         r = recs
         self.assertEqual(r[1]["stop"]["func"], "main")
         self.assertEqual(r[1]["stop"]["line"], 10)
-        self.assertEqual(r[2]["stop"]["func"], "add", r[2])
+        self.assertEqual(r[2]["stop"]["func"], "cgdb_add", r[2])
         self.assertEqual(r[3]["stop"]["line"], 5, r[3])
         fin = r[4]
         self.assertTrue(fin["ok"])
@@ -341,7 +341,7 @@ class CgdbBatchTests(unittest.TestCase):
 
     def test_breakpoints_management(self):
         p, recs = run_batch_json([
-            "break add",             # 0
+            "break cgdb_add",             # 0
             "break fixture.c:12",    # 1
             "breakpoints",           # 2
             "disable 1",             # 3
@@ -356,7 +356,7 @@ class CgdbBatchTests(unittest.TestCase):
         ])
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(len(recs), 12)
-        self.assertIn("Breakpoint 1 at fixture.c:4 in add", recs[0]["text"])
+        self.assertIn("Breakpoint 1 at fixture.c:4 in cgdb_add", recs[0]["text"])
         self.assertIn("Breakpoint 2 at fixture.c:12 in main", recs[1]["text"])
         bp_all = recs[2]["text"].splitlines()
         self.assertTrue(any("1" in l and "fixture.c:4" in l and "yes" in l for l in bp_all), bp_all)
@@ -412,25 +412,25 @@ class CgdbBatchTests(unittest.TestCase):
         try:
             cmdfile = os.path.join(d, "cmds.txt")
             with open(cmdfile, "w") as fh:
-                fh.write("# comment line\nbreak add\nrun\nlocals\n")
+                fh.write("# comment line\nbreak cgdb_add\nrun\nlocals\n")
             p = run_cgdb(["--batch", "--command-file", cmdfile, fixture()])
             self.assertEqual(p.returncode, 0, p.stderr)
-            self.assertIn("(cgdb) break add", p.stdout)
-            self.assertIn("Breakpoint 1 at fixture.c:4 in add", p.stdout)
+            self.assertIn("(cgdb) break cgdb_add", p.stdout)
+            self.assertIn("Breakpoint 1 at fixture.c:4 in cgdb_add", p.stdout)
             self.assertIn("(cgdb) locals", p.stdout)
             self.assertIn("a = 7 (int)", p.stdout)
         finally:
             shutil.rmtree(d, ignore_errors=True)
 
     def test_list_command_reads_source(self):
-        p, recs = run_batch_json(["break add", "run", "list", "list 10 4"])
+        p, recs = run_batch_json(["break cgdb_add", "run", "list", "list 10 4"])
         self.assertEqual(p.returncode, 0, p.stderr)
         listing = recs[2]["text"]
-        self.assertIn("int add(int a, int b) {", listing)
+        self.assertIn("int cgdb_add(int a, int b) {", listing)
         self.assertRegex(listing, r">\s+4\s+int s = a \+ b;")
         window = recs[3]["text"]
         self.assertIn("int x = 7;", window)
-        self.assertIn("int y = add(x, 5);", window)
+        self.assertIn("int y = cgdb_add(x, 5);", window)
 
     def test_help_command(self):
         p, recs = run_batch_json(["help"])
@@ -474,7 +474,7 @@ class CgdbBatchTests(unittest.TestCase):
 
     def test_negative_commands_while_stopped(self):
         p, recs = run_batch_json([
-            "break add", "run",
+            "break cgdb_add", "run",
             "frame 99",
             "memory 0x0 4",
             "memory &a 4 blobs",
@@ -518,12 +518,12 @@ class CgdbUiSnapshotTests(unittest.TestCase):
         fixture_dir()
 
     def test_frame_geometry_and_help_pane(self):
-        p, text = run_dump(["break add", "run"], pane="help", size="100x28")
+        p, text = run_dump(["break cgdb_add", "run"], pane="help", size="100x28")
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertTrue(p.stdout.startswith("\x1b[?25l\x1b[H"))
         self.assertIn("cgdb 1.0.0", text)
         self.assertIn("fixture", text)
-        self.assertIn("stopped at fixture.c:4 in add [breakpoint 1]", text)
+        self.assertIn("stopped at fixture.c:4 in cgdb_add [breakpoint 1]", text)
         self.assertIn("┌─ fixture.c", text)
         self.assertIn("4/15", text)
         self.assertIn("┌─ help ─", text)
@@ -531,18 +531,18 @@ class CgdbUiSnapshotTests(unittest.TestCase):
         self.assertIn("(cgdb)", text)
         # the frame has exactly 28 terminal rows
         self.assertEqual(text.count("\n"), 27, text)
-        self.assertIn("int add(int a, int b)", text)
+        self.assertIn("int cgdb_add(int a, int b)", text)
         self.assertIn("●", text)
 
     def test_locals_pane(self):
-        p, text = run_dump(["break add", "run", "locals"], pane="locals")
+        p, text = run_dump(["break cgdb_add", "run", "locals"], pane="locals")
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn("locals", text)
         self.assertRegex(text, r"a\s+int\s+7")
         self.assertRegex(text, r"b\s+int\s+5")
 
     def test_registers_pane(self):
-        p, text = run_dump(["break add", "run"], pane="registers")
+        p, text = run_dump(["break cgdb_add", "run"], pane="registers")
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn("registers", text)
         self.assertIn(REG_A, text)
@@ -551,15 +551,15 @@ class CgdbUiSnapshotTests(unittest.TestCase):
         self.assertNotIn("(no registers)", text)
 
     def test_stack_pane(self):
-        p, text = run_dump(["break add", "run"], pane="stack")
+        p, text = run_dump(["break cgdb_add", "run"], pane="stack")
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn("stack", text)
-        self.assertRegex(text, r"> #0\s+add\s+fixture\.c:4")
+        self.assertRegex(text, r"> #0\s+cgdb_add\s+fixture\.c:4")
         self.assertIn("main", text)
         self.assertIn("#1", text)
 
     def test_breakpoints_pane(self):
-        p, text = run_dump(["break add", "break fixture.c:12", "run"], pane="breakpoints")
+        p, text = run_dump(["break cgdb_add", "break fixture.c:12", "run"], pane="breakpoints")
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn("breakpoints", text)
         self.assertIn("#1", text)
@@ -568,20 +568,20 @@ class CgdbUiSnapshotTests(unittest.TestCase):
         self.assertIn("fixture.c:12", text)
 
     def test_memory_pane(self):
-        p, text = run_dump(["break add", "run", "memory &a 32"], pane="memory")
+        p, text = run_dump(["break cgdb_add", "run", "memory &a 32"], pane="memory")
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn("memory", text)
         self.assertIn("07 00 00 00", text)
         self.assertNotIn("(no memory data)", text)
 
     def test_disassembly_pane(self):
-        p, text = run_dump(["break add", "run"], pane="disassembly")
+        p, text = run_dump(["break cgdb_add", "run"], pane="disassembly")
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn("disassembly", text)
         self.assertRegex(text, r"0x[0-9a-f]+\s+(sub|str|ldr|add|mov|ret|stp|ldp)")
 
     def test_narrow_terminal_still_renders(self):
-        p, text = run_dump(["break add", "run"], pane="locals", size="64x18")
+        p, text = run_dump(["break cgdb_add", "run"], pane="locals", size="64x18")
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(text.count("\n"), 17, text)
         self.assertIn("cgdb 1.0.0", text)
