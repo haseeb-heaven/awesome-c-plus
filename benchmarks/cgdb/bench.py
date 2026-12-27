@@ -209,7 +209,7 @@ def main():
         out = os.path.join(ROOT, "benchmarks", "cgdb", "results.md")
         with open(out, "w") as fh:
             fh.write("# cgdb benchmark results\n\n")
-            fh.write(f"Measured on this machine: {machine}, macOS arm64, C+ 0.3.3-alpha release build.\n\n")
+            fh.write(f"Measured on this machine: {machine}, macOS arm64, C+ 0.4.0-alpha release build.\n\n")
             fh.write("Baseline: LLDB's `-b -s <script>` batch mode doing the same work. "
                      "Per-operation figures subtract the measured start-up time and divide by the "
                      "number of operations in the session, so they isolate the frontend + protocol cost.\n\n")

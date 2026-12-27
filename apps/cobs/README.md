@@ -97,7 +97,7 @@ through a thin Objective-C C-ABI bridge (`src/bridge.m`), everything else
 
 ## Build
 
-Requirements: macOS 14 or newer, the C+ compiler 0.3.3-alpha (found through
+Requirements: macOS 14 or newer, the C+ compiler 0.4.0-alpha (found through
 `$CPLUS`, `~/.capy/work/cplus-sdk/bin/c+`, or `c+` on `PATH`), and SDL3 for
 the GUI (`brew install sdl3`, headers in `/opt/homebrew/include`, library in
 `/opt/homebrew/lib`). `clang` (Xcode command-line tools) compiles the bridge.
@@ -199,7 +199,7 @@ permission denied), and the scripted SDL GUI end-to-end runs. Details in
 
 ## Benchmarks
 
-Measured on the Apple Silicon MacBook Pro (arm64), macOS 27.2.1, C+ 0.3.3-alpha.
+Measured on the Apple Silicon MacBook Pro (arm64), macOS 27.2.1, C+ 0.4.0-alpha.
 
 | Metric | cobs | ffmpeg 9.1 |
 | --- | --- | --- |

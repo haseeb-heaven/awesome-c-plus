@@ -91,7 +91,7 @@ compatible with the Kafka protocol and does not claim to be a Kafka drop-in.
 
 ## Build
 
-Requirements: the C+ compiler (`c+` v0.3.3-alpha) and Python 3 for the tests.
+Requirements: the C+ compiler (`c+` v0.4.0-alpha) and Python 3 for the tests.
 
 ```sh
 export PATH="$HOME/.capy/work/cplus-sdk/bin:$PATH"   # or scripts/bootstrap-toolchain.sh
@@ -107,7 +107,7 @@ cd apps/ckafka
 or `dist/ckafka-linux-arm64` depending on the host.
 
 **Windows.** Not supported natively yet: the broker and clients use POSIX
-sockets, `poll(2)`, `unistd.h` and `dirent.h`, which the C+ 0.3.3-alpha Windows
+sockets, `poll(2)`, `unistd.h` and `dirent.h`, which the C+ 0.4.0-alpha Windows
 backend does not provide. `build.ps1` explains this and exits non-zero; use WSL2
 with the Linux toolchain (`bash build.sh`).
 
@@ -273,7 +273,7 @@ covers.
 ## Benchmark
 
 Measured with `python3 benchmarks/ckafka/bench.py` (Apple M2, macOS arm64,
-C+ 0.3.3-alpha release build; machine load ~117 during the reported run).
+C+ 0.4.0-alpha release build; machine load ~117 during the reported run).
 
 | Metric | Result |
 | --- | ---: |

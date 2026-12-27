@@ -6,7 +6,7 @@ nodes and handles, snap to a grid and to other shapes, manage a layer stack,
 undo/redo, save SVG and export a PNG — plus a headless CLI that rasterises and
 edits SVG files without opening a window.
 
-Everything is written in **C+ 0.3.3-alpha** (checked/safe mode, `.cp` + `.hp`,
+Everything is written in **C+ 0.4.0-alpha** (checked/safe mode, `.cp` + `.hp`,
 no `--legacy-c`) and ships as one 220 KB standalone binary.
 
 ![cinkscape editing the logo sample](../../docs/screenshots/cinkscape/cinkscape-editor.png)
@@ -65,7 +65,7 @@ no `--legacy-c`) and ships as one 220 KB standalone binary.
 
 ## Build & run
 
-Requirements: the C+ compiler (`c+` 0.3.3-alpha on `PATH` or `$CPLUS`),
+Requirements: the C+ compiler (`c+` 0.4.0-alpha on `PATH` or `$CPLUS`),
 SDL3 development files and zlib.
 
 ```sh

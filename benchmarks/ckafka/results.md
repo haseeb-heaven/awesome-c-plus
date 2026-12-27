@@ -5,7 +5,7 @@ arguments: 100,000 messages × 256-byte values, batch 500, broker on
 `127.0.0.1` with a temporary data directory and 64 MiB segments).
 
 - Host: Haseeb's MacBook Pro — Apple M2 (8 cores), 8 GB RAM, macOS 27.2.1 arm64
-- Compiler: C+ 0.3.3-alpha, `--release` (safe mode, no `--legacy-c`)
+- Compiler: C+ 0.4.0-alpha, `--release` (safe mode, no `--legacy-c`)
 - Binary: `apps/ckafka/bin/ckafka`, 186,456 bytes
 - Date: 2026-12-26
 

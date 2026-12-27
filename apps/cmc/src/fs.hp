@@ -158,14 +158,18 @@ typedef struct {
     char arc_dir[CMC_ARC_MAX];
 } Pane;
 
-static void pane_init(Pane *p, const char *dir) {
-    memset(p, 0, sizeof(Pane));
-    el_init(&p->list);
-    cmc_str_copy(p->cwd, sizeof(p->cwd), dir);
-    p->sort_mode = SORT_NAME;
-    p->sort_desc = 0;
-    p->show_hidden = 0;
-    p->cursor = 0;
+static void pane_zero(Pane *pane, size_t nbytes) {
+    memset(pane, 0, nbytes);
+}
+
+static void pane_init(Pane *pane, const char *dir) {
+    pane_zero(pane, sizeof(Pane));
+    el_init(&pane->list);
+    cmc_str_copy(pane->cwd, sizeof(pane->cwd), dir);
+    pane->sort_mode = SORT_NAME;
+    pane->sort_desc = 0;
+    pane->show_hidden = 0;
+    pane->cursor = 0;
 }
 
 static void pane_drop(Pane *p) {

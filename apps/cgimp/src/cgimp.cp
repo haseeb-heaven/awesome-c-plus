@@ -44,7 +44,7 @@ static const char *CGIMP_HELP =
 
 static void cg_print_version(void) {
     printf("cgimp %s\n", CGIMP_VERSION);
-    printf("toolchain: C+ 0.3.3-alpha (default safe mode), stb_image/stb_image_write (C ABI), GUI SDL3\n");
+    printf("toolchain: C+ 0.4.0-alpha (default safe mode), stb_image/stb_image_write (C ABI), GUI SDL3\n");
 }
 
 /* ---------------- option lookup helpers ---------------- */
@@ -651,7 +651,7 @@ static void cg_selftest_suite(void) {
     cg_chk(cg_parse_color("red", &c) == 0 && c.r == 255 && c.g == 0 && c.b == 0, "colour: named colour", "wrong channels");
     cg_chk(cg_parse_color("#12345", &c) != 0 && cg_parse_color("zzz", &c) != 0, "colour: reject malformed", "accepted bad input");
     cg_chk(cg_parse_color("#11223344", &c) == 0 && c.a == 0x44, "colour: parse alpha", "alpha wrong");
-    int iv;
+    int iv = 0;
     double dv;
     cg_chk(cg_parse_int("42", &iv) == 0 && iv == 42 && cg_parse_int("4x", &iv) != 0, "numbers: integer parse/reject", "bad");
     cg_chk(cg_parse_double("2.5", &dv) == 0 && cg_parse_double("", &dv) != 0, "numbers: double parse/reject", "bad");
@@ -927,7 +927,7 @@ static void cg_selftest_suite(void) {
     CgImage art = cg_img_new(23, 17);
     for (int y = 0; y < 17; y++) {
         for (int x = 0; x < 23; x++) {
-            cg_set_px(&art, x, y, cg_rgba((unsigned char)(x * 11), (unsigned char)(y * 15), (unsigned char)((x + y) * 7), (unsigned char)(200 + (x % 2) * 55)));
+            cg_set_px(&art, x, y, cg_rgba((unsigned char)(x * 11), (unsigned char)(y * 15), (unsigned char)(((x + y) * 7) % 256), (unsigned char)(200 + (x % 2) * 55)));
         }
     }
     char png_path[320], bmp_path[320], jpg_path[320], err[256];

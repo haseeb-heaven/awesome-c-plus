@@ -57,7 +57,7 @@ with `drop()` cleanup and the safety mode checks indexes and allocation extents.
 powershell -File build.ps1   # Windows (see note in build.ps1; not executed here)
 ```
 
-Requires the C+ compiler (`c+` 0.3.3-alpha) on PATH or at
+Requires the C+ compiler (`c+` 0.4.0-alpha) on PATH or at
 `~/.capy/work/cplus-sdk/bin/c+`.
 
 ## Usage

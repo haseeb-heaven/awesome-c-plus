@@ -46,7 +46,7 @@ END
 
 ## Build and run
 
-Requires the C+ compiler `c+` v0.3.3-alpha on `PATH` (or `CPLUS=/path/to/c+`).
+Requires the C+ compiler `c+` v0.4.0-alpha on `PATH` (or `CPLUS=/path/to/c+`).
 
 ```sh
 # macOS / Linux

@@ -6,7 +6,7 @@ pointers, arenas, `drop()` cleanup), then proving the port behaves identically.
 
 | Piece | File | What it does |
 | --- | --- | --- |
-| Porting skill | [`SKILL.md`](SKILL.md) | The instructions an LLM follows: workflow, type/idiom map, per-language recipes, C+ 0.3.3-alpha compiler quirks, definition of done |
+| Porting skill | [`SKILL.md`](SKILL.md) | The instructions an LLM follows: workflow, type/idiom map, per-language recipes, C+ 0.4.0-alpha compiler quirks, definition of done |
 | Checker CLI | `src/main.cp` → `bin/cplus-anything` | Deterministic scanner (44 rules) that finds porting hazards and emits a **C+ port checklist** in Markdown, plain text or JSON |
 | Differential harness | `scripts/difftest.py` | Runs the original Python function and the compiled C+ port on the same cases and compares outputs |
 | Worked example | `examples/slugify/` | `slugify.py` → `slugify.cp` (`class` + `drop()`, `Slice` views) with 16 diff-tested cases |
@@ -25,7 +25,7 @@ pointers, arenas, `drop()` cleanup), then proving the port behaves identically.
 
 ## Build
 
-Requires the C+ compiler (`c+` v0.3.3-alpha) and a POSIX system.
+Requires the C+ compiler (`c+` v0.4.0-alpha) and a POSIX system.
 
 | OS | Command |
 | --- | --- |

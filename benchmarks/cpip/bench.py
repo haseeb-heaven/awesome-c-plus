@@ -190,7 +190,7 @@ def main():
         md = []
         md.append("# cpip benchmark results\n")
         md.append(f"Measured on this machine: {platform.machine()}, macOS {platform.mac_ver()[0]}, "
-                  f"Python {platform.python_version()}, C+ 0.3.3-alpha release build.\n")
+                  f"Python {platform.python_version()}, C+ 0.4.0-alpha release build.\n")
         md.append("## Setup\n")
         md.append("- `cpip` (C+): `cpip install <name> --wheelhouse <dir> --target <t> --quiet` — parses the "
                   "zip central directory into a table, inflates deflate entries with a table-driven Huffman "

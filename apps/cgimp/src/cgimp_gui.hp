@@ -431,7 +431,7 @@ static int cg_menu_drop_width(CgApp *app, int mi) {
 }
 
 static void cg_gui_menu_item_rect(CgApp *app, int mi, int ii, int *x, int *y, int *w, int *h) {
-    int tx, ty, tw, th;
+    int tx = 0, ty = 0, tw = 0, th = 0;
     cg_gui_menu_title_rect(app, mi, &tx, &ty, &tw, &th);
     *x = tx;
     *y = GUI_TOPBAR_H + ii * GUI_MENU_ITEM_H;
@@ -443,7 +443,7 @@ static int cg_hit_menu_title(CgApp *app, double mx, double my) {
     if (my < 0 || my >= GUI_TOPBAR_H)
         return -1;
     for (int i = 0; i < GUI_MENU_COUNT; i++) {
-        int x, y, w, h;
+        int x = 0, y = 0, w = 0, h = 0;
         cg_gui_menu_title_rect(app, i, &x, &y, &w, &h);
         if (mx >= x && mx < x + w)
             return i;
@@ -455,7 +455,7 @@ static int cg_hit_menu_item(CgApp *app, int mi, double mx, double my) {
     if (mi < 0 || mi >= GUI_MENU_COUNT)
         return -1;
     for (int i = 0; i < k_menus[mi].n; i++) {
-        int x, y, w, h;
+        int x = 0, y = 0, w = 0, h = 0;
         cg_gui_menu_item_rect(app, mi, i, &x, &y, &w, &h);
         if (mx >= x && mx < x + w && my >= y && my < y + h)
             return i;
@@ -473,7 +473,7 @@ static void cg_gui_tool_rect(CgApp *app, int ti, int *x, int *y, int *w, int *h)
 
 static int cg_hit_tool(CgApp *app, double mx, double my) {
     for (int i = 0; i < GUI_TOOL_COUNT; i++) {
-        int x, y, w, h;
+        int x = 0, y = 0, w = 0, h = 0;
         cg_gui_tool_rect(app, i, &x, &y, &w, &h);
         if (mx >= x && mx < x + w && my >= y && my < y + h)
             return i;
@@ -486,7 +486,7 @@ static void cg_gui_panel_x(const CgApp *app, int *px) {
 }
 
 static void cg_gui_swatch_rect(CgApp *app, int idx, int *x, int *y, int *w, int *h) {
-    int px;
+    int px = 0;
     cg_gui_panel_x(app, &px);
     int col = idx % 8;
     int row = idx / 8;
@@ -498,7 +498,7 @@ static void cg_gui_swatch_rect(CgApp *app, int idx, int *x, int *y, int *w, int 
 
 static int cg_hit_palette(CgApp *app, double mx, double my) {
     for (int i = 0; i < 16; i++) {
-        int x, y, w, h;
+        int x = 0, y = 0, w = 0, h = 0;
         cg_gui_swatch_rect(app, i, &x, &y, &w, &h);
         if (mx >= x && mx < x + w && my >= y && my < y + h)
             return i;
@@ -507,7 +507,7 @@ static int cg_hit_palette(CgApp *app, double mx, double my) {
 }
 
 static void cg_gui_size_btn_rect(CgApp *app, int which, int *x, int *y, int *w, int *h) {
-    int px;
+    int px = 0;
     cg_gui_panel_x(app, &px);
     *x = px + (which == 0 ? 100 : 168);
     *y = GUI_TOPBAR_H + 158;
@@ -517,7 +517,7 @@ static void cg_gui_size_btn_rect(CgApp *app, int which, int *x, int *y, int *w, 
 
 static int cg_hit_size_btn(CgApp *app, double mx, double my) {
     for (int i = 0; i < 2; i++) {
-        int x, y, w, h;
+        int x = 0, y = 0, w = 0, h = 0;
         cg_gui_size_btn_rect(app, i, &x, &y, &w, &h);
         if (mx >= x && mx < x + w && my >= y && my < y + h)
             return i;
@@ -541,7 +541,7 @@ static int cg_gui_layer_rows_visible(const CgApp *app) {
 static int cg_hit_layer_row(CgApp *app, double mx, double my, int *on_eye) {
     if (app->doc == nullptr)
         return -1;
-    int px;
+    int px = 0;
     cg_gui_panel_x(app, &px);
     int y0 = cg_gui_layer_row_y(app);
     int rows = cg_gui_layer_rows_visible(app);
@@ -561,7 +561,7 @@ static int cg_hit_layer_row(CgApp *app, double mx, double my, int *on_eye) {
 }
 
 static void cg_gui_layer_btn_rect(CgApp *app, int which, int *x, int *y, int *w, int *h) {
-    int px;
+    int px = 0;
     cg_gui_panel_x(app, &px);
     *x = px + 12 + which * 38;
     *y = app->win_h - GUI_STATUS_H - 34;
@@ -571,7 +571,7 @@ static void cg_gui_layer_btn_rect(CgApp *app, int which, int *x, int *y, int *w,
 
 static int cg_hit_layer_btn(CgApp *app, double mx, double my) {
     for (int i = 0; i < 6; i++) {
-        int x, y, w, h;
+        int x = 0, y = 0, w = 0, h = 0;
         cg_gui_layer_btn_rect(app, i, &x, &y, &w, &h);
         if (mx >= x && mx < x + w && my >= y && my < y + h)
             return i;
@@ -589,7 +589,7 @@ static void cg_gui_dialog_rect(const CgApp *app, int *x, int *y, int *w, int *h)
 }
 
 static void cg_gui_dialog_btn_rect(const CgApp *app, int which, int *x, int *y, int *w, int *h) {
-    int dx, dy, dw, dh;
+    int dx = 0, dy = 0, dw = 0, dh = 0;
     cg_gui_dialog_rect(app, &dx, &dy, &dw, &dh);
     *w = 84;
     *h = 28;
@@ -599,7 +599,7 @@ static void cg_gui_dialog_btn_rect(const CgApp *app, int which, int *x, int *y, 
 
 static int cg_hit_dialog_btn(CgApp *app, double mx, double my) {
     for (int i = 0; i < 2; i++) {
-        int x, y, w, h;
+        int x = 0, y = 0, w = 0, h = 0;
         cg_gui_dialog_btn_rect(app, i, &x, &y, &w, &h);
         if (mx >= x && mx < x + w && my >= y && my < y + h)
             return i;
@@ -610,7 +610,7 @@ static int cg_hit_dialog_btn(CgApp *app, double mx, double my) {
 /* ---------------- view transform ---------------- */
 
 static void cg_view_center(CgApp *app) {
-    int vx, vy, vw, vh;
+    int vx = 0, vy = 0, vw = 0, vh = 0;
     cg_gui_viewport(app, &vx, &vy, &vw, &vh);
     if (app->doc == nullptr)
         return;
@@ -619,7 +619,7 @@ static void cg_view_center(CgApp *app) {
 }
 
 static void cg_view_fit(CgApp *app) {
-    int vx, vy, vw, vh;
+    int vx = 0, vy = 0, vw = 0, vh = 0;
     cg_gui_viewport(app, &vx, &vy, &vw, &vh);
     if (app->doc == nullptr)
         return;
@@ -646,13 +646,13 @@ static void cg_view_zoom_at(CgApp *app, double sx, double sy, double factor) {
 }
 
 static void cg_view_zoom_center(CgApp *app, double factor) {
-    int vx, vy, vw, vh;
+    int vx = 0, vy = 0, vw = 0, vh = 0;
     cg_gui_viewport(app, &vx, &vy, &vw, &vh);
     cg_view_zoom_at(app, (double)vx + (double)vw / 2.0, (double)vy + (double)vh / 2.0, factor);
 }
 
 static int cg_canvas_point(CgApp *app, double mx, double my, double *ix, double *iy) {
-    int vx, vy, vw, vh;
+    int vx = 0, vy = 0, vw = 0, vh = 0;
     cg_gui_viewport(app, &vx, &vy, &vw, &vh);
     if (mx < vx || my < vy || mx >= vx + vw || my >= vy + vh)
         return 0;
@@ -984,7 +984,7 @@ static void cg_gui_crop_to_selection(CgApp *app) {
         cg_gui_status(app, "Crop to Selection needs an active selection");
         return;
     }
-    int x0, y0, x1, y1;
+    int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
     if (!cg_mask_bbox(app->doc->sel, app->doc->w, app->doc->h, &x0, &y0, &x1, &y1)) {
         cg_gui_status(app, "Selection is empty");
         return;
@@ -1311,7 +1311,7 @@ static void cg_move_begin(CgApp *app, double px, double py) {
     app->move_lift_x = 0;
     app->move_lift_y = 0;
     if (app->doc->sel != nullptr) {
-        int x0, y0, x1, y1;
+        int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
         if (cg_mask_bbox(app->doc->sel, app->doc->w, app->doc->h, &x0, &y0, &x1, &y1)) {
             int lw = x1 - x0 + 1;
             int lh = y1 - y0 + 1;
@@ -1462,7 +1462,7 @@ static void cg_gui_mouse_down(CgApp *app, double mx, double my, int button) {
     }
     if (app->doc == nullptr)
         return;
-    double px, py;
+    double px = 0, py;
     if (!cg_canvas_point(app, mx, my, &px, &py))
         return;
     if (button == SDL_BUTTON_MIDDLE || app->space_down != 0) {
@@ -1492,7 +1492,7 @@ static void cg_gui_mouse_down(CgApp *app, double mx, double my, int button) {
         return;
     }
     if (app->tool == CG_TOOL_FILL) {
-        int ix, iy;
+        int ix = 0, iy = 0;
         if (cg_doc_point_in(app, px, py, &ix, &iy)) {
             CPLUS_NULLABLE CgLayer *l = cg_doc_active_layer(app->doc);
             if (l != nullptr) {
@@ -1679,7 +1679,7 @@ static void cg_gui_mouse_up(CgApp *app, double mx, double my, int button) {
 static void cg_gui_wheel(CgApp *app, double mx, double my, double dy) {
     if (app->doc == nullptr || app->dialog_open)
         return;
-    int vx, vy, vw, vh;
+    int vx = 0, vy = 0, vw = 0, vh = 0;
     cg_gui_viewport(app, &vx, &vy, &vw, &vh);
     if (mx < vx || my < vy || mx >= vx + vw || my >= vy + vh)
         return;
@@ -1885,7 +1885,7 @@ static void cg_gui_render(CgApp *app) {
     SDL_SetRenderDrawColor(app->ren, 30, 32, 39, 255);
     SDL_RenderClear(app->ren);
 
-    int vx, vy, vw, vh;
+    int vx = 0, vy = 0, vw = 0, vh = 0;
     cg_gui_viewport(app, &vx, &vy, &vw, &vh);
 
     /* ---- canvas ---- */
@@ -1958,7 +1958,7 @@ static void cg_gui_render(CgApp *app) {
             cg_gui_frame(app, x0 + 1, y0 + 1, x1 - x0 - 2, y1 - y0 - 2, 255, 214, 64, 255);
         }
         if ((app->tool == CG_TOOL_BRUSH || app->tool == CG_TOOL_PENCIL || app->tool == CG_TOOL_ERASER) && !app->dragging) {
-            double ix, iy;
+            double ix = 0, iy = 0;
             if (cg_canvas_point(app, app->mouse_x, app->mouse_y, &ix, &iy)) {
                 double r = app->brush_size * app->zoom / 2.0;
                 double cx = app->pan_x + ix * app->zoom;
@@ -1989,7 +1989,7 @@ static void cg_gui_render(CgApp *app) {
     cg_gui_line(app, 0, GUI_TOPBAR_H - 0.5, app->win_w, GUI_TOPBAR_H - 0.5, 48, 52, 64, 255);
     cg_font_draw(app, 12, 9, "cgimp", 255, 214, 64);
     for (int i = 0; i < GUI_MENU_COUNT; i++) {
-        int x, y, w, h;
+        int x = 0, y = 0, w = 0, h = 0;
         cg_gui_menu_title_rect(app, i, &x, &y, &w, &h);
         if (app->menu_open == i)
             cg_gui_rect(app, x, y, w, h, 52, 56, 70, 255);
@@ -2005,7 +2005,7 @@ static void cg_gui_render(CgApp *app) {
     cg_gui_rect(app, 0, GUI_TOPBAR_H, GUI_TOOLBAR_W, app->win_h - GUI_TOPBAR_H - GUI_STATUS_H, 28, 30, 38, 255);
     cg_gui_line(app, GUI_TOOLBAR_W - 0.5, GUI_TOPBAR_H, GUI_TOOLBAR_W - 0.5, app->win_h - GUI_STATUS_H, 48, 52, 64, 255);
     for (int i = 0; i < GUI_TOOL_COUNT; i++) {
-        int x, y, w, h;
+        int x = 0, y = 0, w = 0, h = 0;
         cg_gui_tool_rect(app, i, &x, &y, &w, &h);
         int active = app->tool == i;
         if (active)
@@ -2019,13 +2019,13 @@ static void cg_gui_render(CgApp *app) {
     }
 
     /* ---- right panel ---- */
-    int px;
+    int px = 0;
     cg_gui_panel_x(app, &px);
     cg_gui_rect(app, px, GUI_TOPBAR_H, GUI_PANEL_W, app->win_h - GUI_TOPBAR_H - GUI_STATUS_H, 26, 28, 36, 255);
     cg_gui_line(app, px + 0.5, GUI_TOPBAR_H, px + 0.5, app->win_h - GUI_STATUS_H, 48, 52, 64, 255);
     cg_font_draw(app, px + 14, GUI_TOPBAR_H + 12, "COLOUR", 138, 148, 170);
     for (int i = 0; i < 16; i++) {
-        int x, y, w, h;
+        int x = 0, y = 0, w = 0, h = 0;
         cg_gui_swatch_rect(app, i, &x, &y, &w, &h);
         unsigned int v = k_palette[i];
         cg_gui_rect(app, x, y, w, h, (unsigned char)((v >> 16) & 255), (unsigned char)((v >> 8) & 255), (unsigned char)(v & 255), 255);
@@ -2044,7 +2044,7 @@ static void cg_gui_render(CgApp *app) {
 
     cg_font_draw(app, px + 14, GUI_TOPBAR_H + 160, "Size", 138, 148, 170);
     for (int i = 0; i < 2; i++) {
-        int x, y, w, h;
+        int x = 0, y = 0, w = 0, h = 0;
         cg_gui_size_btn_rect(app, i, &x, &y, &w, &h);
         cg_gui_rect(app, x, y, w, h, 48, 52, 68, 255);
         cg_gui_frame(app, x, y, w, h, 72, 78, 96, 255);
@@ -2083,7 +2083,7 @@ static void cg_gui_render(CgApp *app) {
     int lb_y = app->win_h - GUI_STATUS_H - 34;
     const char *lb_labels[6] = {"+", "Dup", "Del", "Up", "Dn", "Mrg"};
     for (int i = 0; i < 6; i++) {
-        int x, y, w, h;
+        int x = 0, y = 0, w = 0, h = 0;
         cg_gui_layer_btn_rect(app, i, &x, &y, &w, &h);
         cg_gui_rect(app, x, y, w, h, 44, 48, 62, 255);
         cg_gui_frame(app, x, y, w, h, 68, 74, 92, 255);
@@ -2103,7 +2103,7 @@ static void cg_gui_render(CgApp *app) {
         cg_font_draw(app, 12, sy + 4, left, 170, 178, 196);
     }
     if (app->doc != nullptr) {
-        double ix, iy;
+        double ix = 0, iy = 0;
         char right[160];
         if (cg_canvas_point(app, app->mouse_x, app->mouse_y, &ix, &iy))
             snprintf(right, sizeof(right), "x=%d  y=%d   %.0f%%", (int)floor(ix), (int)floor(iy), app->zoom * 100.0);
@@ -2121,13 +2121,13 @@ static void cg_gui_render(CgApp *app) {
     if (app->menu_open >= 0 && app->menu_open < GUI_MENU_COUNT) {
         const CgMenuDef *m = &k_menus[app->menu_open];
         int mw = cg_menu_drop_width(app, app->menu_open);
-        int tx, ty, tw, th;
+        int tx = 0, ty = 0, tw = 0, th = 0;
         cg_gui_menu_title_rect(app, app->menu_open, &tx, &ty, &tw, &th);
         cg_gui_rect(app, tx + 2, GUI_TOPBAR_H + 2, mw, m->n * GUI_MENU_ITEM_H + 4, 12, 13, 17, 150);
         cg_gui_rect(app, tx, GUI_TOPBAR_H, mw, m->n * GUI_MENU_ITEM_H + 4, 38, 41, 54, 255);
         cg_gui_frame(app, tx, GUI_TOPBAR_H, mw, m->n * GUI_MENU_ITEM_H + 4, 76, 82, 104, 255);
         for (int i = 0; i < m->n; i++) {
-            int ix, iy, iw, ih;
+            int ix = 0, iy = 0, iw = 0, ih = 0;
             cg_gui_menu_item_rect(app, app->menu_open, i, &ix, &iy, &iw, &ih);
             if (app->mouse_x >= ix && app->mouse_x < ix + iw && app->mouse_y >= iy && app->mouse_y < iy + ih)
                 cg_gui_rect(app, ix + 1, iy, iw - 2, ih, 56, 92, 168, 255);
@@ -2140,7 +2140,7 @@ static void cg_gui_render(CgApp *app) {
     /* ---- modal dialog ---- */
     if (app->dialog_open) {
         cg_gui_rect(app, 0, 0, app->win_w, app->win_h, 0, 0, 0, 120);
-        int dx, dy, dw, dh;
+        int dx = 0, dy = 0, dw = 0, dh = 0;
         cg_gui_dialog_rect(app, &dx, &dy, &dw, &dh);
         cg_gui_rect(app, dx + 4, dy + 4, dw, dh, 8, 9, 12, 170);
         cg_gui_rect(app, dx, dy, dw, dh, 42, 45, 58, 255);
@@ -2153,7 +2153,7 @@ static void cg_gui_render(CgApp *app) {
         cg_gui_rect(app, dx + 26 + iw + 1, dy + 58, 1.5, 20, 255, 214, 64, 255);
         cg_font_draw(app, dx + 18, dy + 94, "Enter: confirm    Esc: cancel    Backspace: delete", 150, 158, 178);
         for (int i = 0; i < 2; i++) {
-            int bx, by, bw, bh;
+            int bx = 0, by = 0, bw = 0, bh = 0;
             cg_gui_dialog_btn_rect(app, i, &bx, &by, &bw, &bh);
             cg_gui_rect(app, bx, by, bw, bh, i == 0 ? 56 : 58, i == 0 ? 92 : 62, i == 0 ? 168 : 82, 255);
             cg_gui_frame(app, bx, by, bw, bh, 96, 104, 128, 255);
@@ -2383,7 +2383,7 @@ static void cg_script_menu_click(CgApp *app, const char *menu_name, const char *
         fprintf(stderr, "cgimp: script: unknown item '%s' in menu '%s'\n", item_name, menu_name);
         return;
     }
-    int tx, ty, tw, th, ix, iy, iw, ih;
+    int tx = 0, ty = 0, tw = 0, th = 0, ix = 0, iy = 0, iw = 0, ih = 0;
     cg_gui_menu_title_rect(app, mi, &tx, &ty, &tw, &th);
     cg_gui_menu_item_rect(app, mi, ii, &ix, &iy, &iw, &ih);
     double mx = (double)tx + (double)tw / 2.0;
@@ -2498,7 +2498,7 @@ static int cg_script_step(CgApp *app) {
         } else if (strcmp(cmd, "wheel") == 0 && nt >= 2) {
             double dy = 0.0;
             cg_parse_double(tok[1], &dy);
-            int vx, vy, vw, vh;
+            int vx = 0, vy = 0, vw = 0, vh = 0;
             cg_gui_viewport(app, &vx, &vy, &vw, &vh);
             SDL_Event ev;
             SDL_zero(ev);

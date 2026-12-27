@@ -21,8 +21,8 @@ if [ -z "${CPLUS:-}" ]; then
 fi
 
 mkdir -p "$HERE/bin" "$HERE/dist"
-"$CPLUS" "$HERE/src/main.cp" --release --sanitize=none -o "$HERE/bin/cplus-anything"
-"$CPLUS" "$HERE/examples/slugify/slugify.cp" --release --sanitize=none -o "$HERE/bin/slugify-port"
+"$CPLUS" "$HERE/src/main.cp" --release --default --no-werror --sanitize=none -o "$HERE/bin/cplus-anything"
+"$CPLUS" "$HERE/examples/slugify/slugify.cp" --release --default --no-werror --sanitize=none -o "$HERE/bin/slugify-port"
 
 case "$(uname -s)-$(uname -m)" in
     Darwin-arm64)  cp "$HERE/bin/cplus-anything" "$HERE/dist/cplus-anything-macos-arm64" ;;

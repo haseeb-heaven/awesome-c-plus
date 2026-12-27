@@ -1,6 +1,6 @@
 # cpg — a PostgreSQL-inspired client-server database in Modern C+
 
-`cpg` is a real client/server relational database written in Modern C+ (C+ 0.3.3-alpha,
+`cpg` is a real client/server relational database written in Modern C+ (C+ 0.4.0-alpha,
 default safe mode, no `--legacy-c`). One binary is both the **server** and a
 **psql-style client** that speaks the PostgreSQL v3 wire protocol over TCP.
 
@@ -65,7 +65,7 @@ macOS (arm64) and Linux:
 
 The script looks for `c+` at `~/.capy/work/cplus-sdk/bin/c+`, `$CPLUS`, or on `PATH`.
 Windows is **not supported** at this time (the server uses POSIX sockets, pthreads
-and termios, and the C+ 0.3.3-alpha toolchain ships macOS/Linux targets only);
+and termios, and the C+ 0.4.0-alpha toolchain ships macOS/Linux targets only);
 `build.ps1` exits with that explanation. Quick build with the SDK directly:
 
 ```sh

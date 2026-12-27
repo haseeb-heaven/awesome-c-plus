@@ -257,7 +257,8 @@ static void gui_export_png_to(Gui *a, const char *out_path) {
         int ok = png_write(path, im.px, im.w, im.h);
         img_free(&im);
         char m[420];
-        snprintf(m, sizeof m, ok ? "exported %s" : "PNG export failed", path);
+        if (ok) snprintf(m, sizeof m, "exported %s", path);
+        else snprintf(m, sizeof m, "PNG export failed");
         gui_set_msg(a, m);
     } else {
         gui_set_msg(a, "PNG export failed");

@@ -200,7 +200,7 @@ static void enc_val(Buf *b, const Value *v) {
     if (v->type == VAL_INT) {
         enc_i64(b, v->i);
     } else if (v->type == VAL_FLOAT) {
-        unsigned long long u;
+        unsigned long long u = 0;
         memcpy(&u, &v->d, 8);
         enc_i64(b, (long long)u);
     } else if (v->type == VAL_BOOL) {
@@ -417,9 +417,11 @@ static void bt_split_child(BNode *parent, int i) {
     }
     full->n = t - 1;
     for (int j = parent->n; j > i; j--) {
+        int src = j - 1;
+        if (src < 0) src = 0;
         parent->child[j + 1] = parent->child[j];
-        parent->keys[j] = parent->keys[j - 1];
-        parent->rowids[j] = parent->rowids[j - 1];
+        parent->keys[j] = parent->keys[src];
+        parent->rowids[j] = parent->rowids[src];
     }
     parent->keys[i] = full->keys[t - 1];
     parent->rowids[i] = full->rowids[t - 1];
@@ -1246,7 +1248,7 @@ static Engine *engine_open(const char *datadir, int wal_sync, char *errbuf, size
     E->wal_fd = open(path, O_RDWR | O_CREAT, 0644);
     if (E->wal_fd < 0) {
         snprintf(errbuf, errcap, "cannot open WAL: %s", strerror(errno));
-        free(E);
+        g_free_fn(E);
         return nullptr;
     }
     lseek(E->wal_fd, 0, SEEK_END);
@@ -1290,7 +1292,7 @@ static void engine_close(Engine *E) {
     if (E->wal_fd >= 0) close(E->wal_fd);
     buf_free(&E->wal_tail);
     pthread_mutex_destroy(&E->mu);
-    free(E);
+    g_free_fn(E);
 }
 
 /* ---------------- active xid registry ---------------- */

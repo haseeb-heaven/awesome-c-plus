@@ -387,7 +387,7 @@ static int apply_op(Editor *e, const char *op) {
     }
     if (strcmp(cmd, "select") == 0 || strcmp(cmd, "select-none") == 0) {
         if (strcmp(cmd, "select-none") == 0) { e->sel = -1; e->node_sel = -1; return 1; }
-        long idx;
+        long idx = 0;
         if (n < 2 || !parse_ll(tok[1], &idx) || idx < 0 || idx >= d->n) { editor_set_msg(e, "select: index out of range"); return 0; }
         e->sel = (int)idx;
         e->node_sel = -1;
@@ -573,7 +573,7 @@ static int apply_op(Editor *e, const char *op) {
         return 1;
     }
     if (strcmp(cmd, "node-move") == 0) {
-        long i; double dx, dy;
+        long i = 0; double dx, dy;
         if (sel->kind != SK_PATH) { editor_set_msg(e, "node-move needs a path shape"); return 0; }
         if (n < 4 || !parse_ll(tok[1], &i) || !parse_dd(tok[2], &dx) || !parse_dd(tok[3], &dy) || i < 0 || i >= sel->n_nodes) {
             editor_set_msg(e, "node-move needs i dx dy (in range)");
@@ -586,7 +586,7 @@ static int apply_op(Editor *e, const char *op) {
         return 1;
     }
     if (strcmp(cmd, "handle-move") == 0) {
-        long i; double x, y;
+        long i = 0; double x, y;
         if (sel->kind != SK_PATH) { editor_set_msg(e, "handle-move needs a path shape"); return 0; }
         if (n < 5 || !parse_ll(tok[1], &i) || !parse_dd(tok[3], &x) || !parse_dd(tok[4], &y) ||
             (strcmp(tok[2], "in") != 0 && strcmp(tok[2], "out") != 0) || i < 0 || i >= sel->n_nodes) {
@@ -599,7 +599,7 @@ static int apply_op(Editor *e, const char *op) {
         return 1;
     }
     if (strcmp(cmd, "node-add") == 0) {
-        long pos; double x, y;
+        long pos = 0; double x, y;
         if (sel->kind != SK_PATH) { editor_set_msg(e, "node-add needs a path shape"); return 0; }
         if (n < 4 || !parse_ll(tok[1], &pos) || !parse_dd(tok[2], &x) || !parse_dd(tok[3], &y)) {
             editor_set_msg(e, "node-add needs pos x y");
@@ -613,7 +613,7 @@ static int apply_op(Editor *e, const char *op) {
         return 1;
     }
     if (strcmp(cmd, "node-split") == 0) {
-        long i; double t;
+        long i = 0; double t;
         if (sel->kind != SK_PATH) { editor_set_msg(e, "node-split needs a path shape"); return 0; }
         if (n < 3 || !parse_ll(tok[1], &i) || !parse_dd(tok[2], &t) || t < 0 || t > 1 || i < 0 || i >= sel->n_nodes) {
             editor_set_msg(e, "node-split needs i t (0..1)");
@@ -624,7 +624,7 @@ static int apply_op(Editor *e, const char *op) {
         return 1;
     }
     if (strcmp(cmd, "node-delete") == 0) {
-        long i;
+        long i = 0;
         if (sel->kind != SK_PATH) { editor_set_msg(e, "node-delete needs a path shape"); return 0; }
         if (n < 2 || !parse_ll(tok[1], &i)) { editor_set_msg(e, "node-delete needs i"); return 0; }
         hist_snapshot(e);
@@ -797,7 +797,7 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (strcmp(cmd, "--version") == 0 || strcmp(cmd, "-V") == 0) {
-        printf("cinkscape %s (C+ 0.3.3-alpha, SDL3)\n", CINK_VERSION);
+        printf("cinkscape %s (C+ 0.4.0-alpha, SDL3)\n", CINK_VERSION);
         return 0;
     }
     if (strcmp(cmd, "--selftest") == 0) return cink_selftest();

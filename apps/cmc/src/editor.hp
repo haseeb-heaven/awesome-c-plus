@@ -159,7 +159,7 @@ static long long editor_disp_col(Editor *e, long long p) {
     for (i = ls; i < p; i++) {
         if (d[i] == '\t') col += 8 - (col % 8);
         else if ((d[i] & 0xC0u) != 0x80u) {
-            uint32_t cp;
+            uint32_t cp = 0;
             int n = cmc_utf8_next((const char *)(d + i), &cp);
             int cw = cmc_cp_width(cp);
             col += cw == 0 ? 1 : cw;
@@ -177,7 +177,7 @@ static long long editor_pos_for_col(Editor *e, long long ls, long long want) {
     unsigned char *d = buf_bytes(&e->data);
     while (i < len && d[i] != '\n') {
         long long next;
-        uint32_t cp;
+        uint32_t cp = 0;
         int n;
         if (d[i] == '\t') next = col + (8 - (col % 8));
         else {
@@ -271,7 +271,7 @@ static void editor_render(Editor *e, Screen *s) {
         snprintf(num, sizeof(num), "%5lld ", line_no);
         s->text_pad(0, 1 + r, gutter, num, gutter_st);
         for (i = start; i < le; i++) {
-            uint32_t cp;
+            uint32_t cp = 0;
             int n;
             int cw;
             if (d[i] == '\t') {

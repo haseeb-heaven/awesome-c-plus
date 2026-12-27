@@ -1,6 +1,6 @@
 # cpip benchmark results
 
-Measured on this machine: arm64, macOS 27.2.1, Python 3.15.3, C+ 0.3.3-alpha release build.
+Measured on this machine: arm64, macOS 27.2.1, Python 3.15.3, C+ 0.4.0-alpha release build.
 
 ## Setup
 

@@ -62,10 +62,13 @@ static inline int hist_push(CPLUS_NULLABLE char ***stack, int *n, int *cap, cons
     if (*n >= *cap) {
         int ncap = *cap ? *cap * 2 : 16;
         if (ncap > CINK_HIST_DEPTH) ncap = CINK_HIST_DEPTH;
-        CPLUS_NULLABLE char **ns = (CPLUS_NULLABLE char **)realloc(*stack, sizeof(char *) * (size_t)ncap);
+        CPLUS_NULLABLE char **old_stack = *stack;
+        CPLUS_NULLABLE char **ns = (CPLUS_NULLABLE char **)malloc(sizeof(char *) * (size_t)ncap);
         if (ns == NULL) return 0;
+        if (old_stack != NULL && *n > 0) memcpy(ns, old_stack, sizeof(char *) * (size_t)(*n));
         *stack = ns;
         *cap = ncap;
+        free(old_stack);
     }
     CPLUS_NULLABLE char *copy = (CPLUS_NULLABLE char *)malloc(strlen(data) + 1);
     if (copy == NULL) return 0;

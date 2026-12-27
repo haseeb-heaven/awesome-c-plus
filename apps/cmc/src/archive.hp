@@ -59,7 +59,7 @@ static int cmc_huff_decode(CmcBits *br, const CmcHuff *h, int *sym) {
     int index = 0;
     int len;
     for (len = 1; len <= 15; len++) {
-        uint32_t b;
+        uint32_t b = 0;
         int count;
         if (cmc_bits(br, 1, &b) != 0) return -1;
         code |= (int)b;
@@ -89,7 +89,7 @@ static const int CMC_DIST_EXTRA[30] = {0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5,
 
 static int cmc_inflate_codes(CmcBits *br, CmcHuff *lit, CmcHuff *dist, Buf *out, size_t max_out) {
     for (;;) {
-        int sym;
+        int sym = 0;
         if (cmc_huff_decode(br, lit, &sym) != 0) return -1;
         if (sym < 256) {
             if (buf_size(out) >= max_out) return -1;
@@ -99,9 +99,9 @@ static int cmc_inflate_codes(CmcBits *br, CmcHuff *lit, CmcHuff *dist, Buf *out,
         } else {
             int li = sym - 257;
             int len;
-            int di;
+            int di = 0;
             int dlen;
-            uint32_t e;
+            uint32_t e = 0;
             size_t from;
             int k;
             if (li < 0 || li >= 29) return -1;
@@ -178,7 +178,7 @@ static int cmc_inflate_raw(const unsigned char *in, size_t inlen, Buf *out, size
                 int hclen;
                 CmcHuff clh;
                 int total;
-                uint32_t v;
+                uint32_t v = 0;
                 if (cmc_bits(&br, 5, &v) != 0) return -1;
                 hlit = (int)v + 257;
                 if (cmc_bits(&br, 5, &v) != 0) return -1;
@@ -194,7 +194,7 @@ static int cmc_inflate_raw(const unsigned char *in, size_t inlen, Buf *out, size
                 cmc_huff_build(&clh, clen, 19);
                 total = 0;
                 while (total < hlit + hdist) {
-                    int sym;
+                    int sym = 0;
                     if (cmc_huff_decode(&br, &clh, &sym) != 0) return -1;
                     if (sym < 16) {
                         lengths[total++] = sym;

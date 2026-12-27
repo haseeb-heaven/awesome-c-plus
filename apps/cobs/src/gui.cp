@@ -320,8 +320,10 @@ static void gui_load_sources(Gui *g) {
     g->display_count = 0;
     g->window_count = 0;
     if (cobs_list_displays_json(buf, cap) > 0) {
-        const char *p = buf;
-        while ((p = strchr(p, '{')) != NULL && g->display_count < GUI_MAX_DISP) {
+        size_t off = 0;
+        while (g->display_count < GUI_MAX_DISP) {
+            const char *p = strchr(buf + off, '{');
+            if (p == NULL) break;
             const char *e = strchr(p, '}');
             if (e == NULL) break;
             char obj[2048];
@@ -340,12 +342,15 @@ static void gui_load_sources(Gui *g) {
                          name[0] ? name : "Display", w, h);
                 g->display_count++;
             }
-            p = e + 1;
+            off = (size_t)(e - buf) + 1;
+            if (off >= cap) break;
         }
     }
     if (cobs_list_windows_json(buf, cap, 1) > 0) {
-        const char *p = buf;
-        while ((p = strchr(p, '{')) != NULL && g->window_count < GUI_MAX_WIN) {
+        size_t off = 0;
+        while (g->window_count < GUI_MAX_WIN) {
+            const char *p = strchr(buf + off, '{');
+            if (p == NULL) break;
             const char *e = strchr(p, '}');
             if (e == NULL) break;
             char obj[4096];
@@ -366,7 +371,8 @@ static void gui_load_sources(Gui *g) {
                          app[0] ? app : "App", title[0] ? title : "(untitled)");
                 g->window_count++;
             }
-            p = e + 1;
+            off = (size_t)(e - buf) + 1;
+            if (off >= cap) break;
         }
     }
     free(buf);
@@ -482,10 +488,10 @@ static double now_s(void) {
     return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
 }
 
-static void fmt_bytes(int64_t b, char *out, size_t cap) {
-    if (b >= 1024 * 1024) snprintf(out, cap, "%.2f MB", (double)b / 1048576.0);
-    else if (b >= 1024) snprintf(out, cap, "%.1f KB", (double)b / 1024.0);
-    else snprintf(out, cap, "%lld B", (long long)b);
+static void fmt_bytes(int64_t b, char *dst, size_t dstcap) {
+    if (b >= 1024 * 1024) snprintf(dst, dstcap, "%.2f MB", (double)b / 1048576.0);
+    else if (b >= 1024) snprintf(dst, dstcap, "%.1f KB", (double)b / 1024.0);
+    else snprintf(dst, dstcap, "%lld B", (long long)b);
 }
 
 /* ------------------------------------------------------------------ */
@@ -983,7 +989,7 @@ static void draw_gui(Gui *g, SDL_Renderer *ren, int mx, int my, int *clicked) {
     char status_short[68];
     snprintf(status_short, sizeof(status_short), "%.65s", g->status[0] ? g->status : "Ready");
     text(ren, 12, CANVAS_H - 23, status_short, g->status_err ? C_RED : C_MUTED);
-    text_right(ren, CANVAS_W - 12, CANVAS_H - 23, "cobs 1.0.0  ·  C+ 0.3.3-alpha  ·  SDL3", C_DIM);
+    text_right(ren, CANVAS_W - 12, CANVAS_H - 23, "cobs 1.0.0  ·  C+ 0.4.0-alpha  ·  SDL3", C_DIM);
 }
 
 /* ------------------------------------------------------------------ */

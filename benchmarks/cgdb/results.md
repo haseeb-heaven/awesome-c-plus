@@ -1,6 +1,6 @@
 # cgdb benchmark results
 
-Measured on this machine: Darwin arm64, macOS arm64, C+ 0.3.3-alpha release build.
+Measured on this machine: Darwin arm64, macOS arm64, C+ 0.4.0-alpha release build.
 
 Baseline: LLDB's `-b -s <script>` batch mode doing the same work. Per-operation figures subtract the measured start-up time and divide by the number of operations in the session, so they isolate the frontend + protocol cost.
 

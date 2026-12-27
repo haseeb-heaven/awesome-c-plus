@@ -767,10 +767,12 @@ static void ui_set_entry(IEntry *e, char **kbuf, char **vbuf, const IEntry *src)
     k[src->ilen] = 0;
     if (src->vlen > 0) memcpy(v, src->val, (size_t)src->vlen);
     v[src->vlen] = 0;
-    free(*kbuf);
-    free(*vbuf);
+    char *old_k = *kbuf;
+    char *old_v = *vbuf;
     *kbuf = k;
     *vbuf = v;
+    free(old_k);
+    free(old_v);
     e->ikey = k;
     e->ilen = src->ilen;
     e->ukey = k;

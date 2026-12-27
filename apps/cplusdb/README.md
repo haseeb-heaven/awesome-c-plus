@@ -198,7 +198,7 @@ file unchanged.
 ## Build
 
 ```sh
-./build.sh        # macOS / Linux -> bin/cplusdb (c+ v0.3.3-alpha)
+./build.sh        # macOS / Linux -> bin/cplusdb (c+ v0.4.0-alpha)
 ./build.ps1       # Windows       -> bin/cplusdb.exe (documented; see script)
 ```
 

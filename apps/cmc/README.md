@@ -69,7 +69,7 @@ apps/cmc/bin/cmc                        # start with . on the left and $HOME on 
 apps/cmc/bin/cmc --left ~/src --right /tmp
 ```
 
-The compiler is the C+ toolchain (`c+` 0.3.3-alpha). `build.sh` calls it with
+The compiler is the C+ toolchain (`c+` 0.4.0-alpha). `build.sh` calls it with
 `--release --default --no-werror --sanitize=none -I src` so the files find each other through
 `#include "app.hp"`. `run.sh` builds when needed and runs the binary.
 

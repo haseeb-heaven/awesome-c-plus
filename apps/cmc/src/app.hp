@@ -510,7 +510,7 @@ static void render_panel(App *a, Screen *s, int idx, int x, int y, int w, int h)
         const char *t = title;
         int skip = title_cols - (w - 5);
         while (skip > 0 && *t != 0) {
-            uint32_t cp;
+            uint32_t cp = 0;
             int n = cmc_utf8_next(t, &cp);
             t += n;
             skip--;
@@ -1860,7 +1860,7 @@ static void cmd_execute(App *a) {
         printf("\n%s\n", m);
         fflush(stdout);
         {
-            char ch;
+            char ch = 0;
             for (;;) {
                 ssize_t r = read(STDIN_FILENO, &ch, 1);
                 if (r <= 0) break;
@@ -2454,7 +2454,7 @@ static int app_script_run(App *a, const char *script, Screen *screen, Out *out, 
         if (strncmp(tok, "type:", 5) == 0) {
             const char *t = tok + 5;
             while (*t != 0) {
-                uint32_t cp;
+                uint32_t cp = 0;
                 int n = cmc_utf8_next(t, &cp);
                 Key k = key_make(K_CHAR, cp, 0);
                 app_key(a, k);

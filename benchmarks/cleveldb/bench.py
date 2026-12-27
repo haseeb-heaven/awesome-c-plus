@@ -227,7 +227,7 @@ def render_markdown(data, args):
     lines.append("")
     lines.append(f"Measured on {data['machine']} ({platform.system()} {platform.release()}, "
                  f"Python {platform.python_version()}, SQLite {sqlite3.sqlite_version}, "
-                 f"C+ 0.3.3-alpha).")
+                 f"C+ 0.4.0-alpha).")
     lines.append(f"Workload: {args.entries:,} keys x {args.value_size}-byte values, "
                  f"{args.gets:,} random point lookups. Date: {data['date']}.")
     lines.append("")

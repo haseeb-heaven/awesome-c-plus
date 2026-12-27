@@ -67,14 +67,14 @@ typedef struct RespFraming {
 
 static void http_req_reset(HttpReq *r) {
     if (r->raw)
-        free(r->raw);
+        cplus_free_registered(r->raw, __FILE__, __LINE__);
     memset(r, 0, sizeof(*r));
     r->content_length = -1;
 }
 
 static void http_resp_reset(HttpResp *r) {
     if (r->raw)
-        free(r->raw);
+        cplus_free_registered(r->raw, __FILE__, __LINE__);
     memset(r, 0, sizeof(*r));
     r->content_length = -1;
 }
