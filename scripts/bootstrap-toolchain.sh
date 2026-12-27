@@ -13,6 +13,10 @@
 #   CPLUS_SDK_DIR   install directory (default: $HOME/.capy/work/cplus-sdk-0.4.0)
 #   CPLUS_VERSION   release tag (default: v0.4.0-alpha)
 #   CPLUS_TARBALL   use a local tarball instead of downloading
+#
+# The download is verified against a pinned SHA-256 (from the c-plus release
+# notes) and the script aborts on a mismatch. A version without a pinned hash
+# is refused unless CPLUS_ALLOW_UNPINNED=1 is set explicitly.
 set -euo pipefail
 
 CPLUS_VERSION="${CPLUS_VERSION:-v0.4.0-alpha}"
@@ -64,6 +68,48 @@ list_assets() {
     gh release view "$CPLUS_VERSION" -R "$CPLUS_REPO" --json assets \
       --jq '.assets[].name' 2>/dev/null | grep -E '\.(tar\.gz|zip)$' || true
   fi
+}
+
+# Pinned SHA-256 digests of the published C+ SDK archives, copied from the
+# c-plus release notes for v0.4.0-alpha. Keep in sync when bumping the pin.
+pinned_sha256() {
+  case "$1:$2:$3" in
+    v0.4.0-alpha:linux:x86_64) printf '2fc87b4d370349bad889cf4b89f77f39ab4907988183008b0351cfd5cb84e2c2\n' ;;
+    v0.4.0-alpha:linux:arm64) printf '999b2a32339d5e92d06862cd38573d1e73803c711c0ca9856946bb7f1c5d5ad8\n' ;;
+    v0.4.0-alpha:macos:arm64) printf '5fda5d6b8630f04b58eea5a807620f2f3550962c3697c8d6cb51706a486b7beb\n' ;;
+    v0.4.0-alpha:macos:x86_64) printf '82225dc460d7c124c1b99451b130d40ff3088cfcd97aef0c63a245a6d1ac1f51\n' ;;
+    *) return 1 ;;
+  esac
+}
+
+verify_tarball_checksum() {
+  local file="$1" expected actual
+  expected="$(pinned_sha256 "$CPLUS_VERSION" "$PLATFORM" "$ARCH" || true)"
+  if [ -z "$expected" ]; then
+    if [ "${CPLUS_ALLOW_UNPINNED:-0}" = "1" ]; then
+      echo "warning: no pinned SHA-256 for $CPLUS_VERSION $PLATFORM-$ARCH; skipping verification (CPLUS_ALLOW_UNPINNED=1)" >&2
+      return 0
+    fi
+    echo "error: no pinned SHA-256 for $ASSET. Refusing to install an unverified toolchain." >&2
+    echo "Add the digest to pinned_sha256() in scripts/bootstrap-toolchain.sh, or set CPLUS_ALLOW_UNPINNED=1 to override." >&2
+    exit 1
+  fi
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual="$(sha256sum "$file" | awk '{print $1}')"
+  elif command -v shasum >/dev/null 2>&1; then
+    actual="$(shasum -a 256 "$file" | awk '{print $1}')"
+  else
+    echo "error: neither sha256sum nor shasum is available to verify $ASSET" >&2
+    exit 1
+  fi
+  if [ "$actual" != "$expected" ]; then
+    echo "error: SHA-256 mismatch for $ASSET" >&2
+    echo "  expected $expected" >&2
+    echo "  got      $actual" >&2
+    echo "Refusing to extract a tampered or corrupt toolchain archive." >&2
+    exit 1
+  fi
+  echo "Verified SHA-256 of $ASSET: $actual"
 }
 
 fail_missing_asset() {
@@ -158,6 +204,8 @@ else
     fail_missing_asset "$ASSET"
   fi
 fi
+
+verify_tarball_checksum "$TARBALL"
 
 STAGE="$TMP_DIR/stage"
 mkdir -p "$STAGE"

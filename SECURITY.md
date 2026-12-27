@@ -52,13 +52,25 @@ themselves):
 - Release binaries are **not code-signed or notarised**, and macOS may require
   clearing the quarantine bit (documented in `docs/BUILDING.md`).
 - Absence of a control that is already recorded as open in
-  [docs/audit/SECURITY_AUDIT.md](docs/audit/SECURITY_AUDIT.md) (no SBOM,
-  unpinned GitHub Action tags, no checksum verification in the toolchain
-  bootstrap script, best-effort CI build/test steps). A concrete exploit of one
-  of these is still welcome as a report.
+  [docs/audit/SECURITY_AUDIT.md](docs/audit/SECURITY_AUDIT.md) (unsigned release
+  binaries, no sanitizer/fuzz harness for C+ sources, advisory-only vulnerability
+  scan, no consolidated root third-party notices file). A concrete exploit of
+  one of these is still welcome as a report.
 - Deliberately malformed input used only to crash a sample CLI tool with no
   impact beyond that process is a bug report, not a security advisory — open a
   normal issue (or a pull request with a test).
+
+## Automated controls
+
+Every push and pull request runs `.github/workflows/supply-chain.yml`:
+gitleaks plus an offline scanner (`scripts/scan-secrets.py`) for committed
+credentials, an action pinning/hardening policy check, an SBOM and licence
+inventory freshness check (`docs/sbom.cdx.json`,
+`docs/audit/DEPENDENCY_LICENCE_INVENTORY.md`), and an advisory Trivy
+vulnerability scan. CodeQL analyses the Python tooling and JavaScript site.
+Release binaries are checksum-verified and carry GitHub build-provenance
+attestations. Report a bypass of any of these controls through the private
+advisory channel above.
 
 ## Safe-harbour
 

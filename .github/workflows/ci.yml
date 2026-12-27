@@ -28,10 +28,16 @@ jobs:
                    scripts/bench-all.sh scripts/package-release.sh scripts/release_projects.py \
                    scripts/check-release-consistency.py scripts/render-release-notes.py \
                    scripts/verify-cplus-version.sh scripts/install-sdl3-linux.sh \
-                   scripts/release-matrix.json .github/workflows/ci.yml; do
+                   scripts/generate-sbom.py scripts/check-workflow-policy.py \
+                   scripts/scan-secrets.py scripts/verify-checksums.sh \
+                   scripts/reproducibility-check.sh scripts/write-toolchain-record.sh \
+                   scripts/gitleaks.toml docs/sbom.cdx.json \
+                   docs/audit/DEPENDENCY_LICENCE_INVENTORY.md \
+                   scripts/release-matrix.json .github/workflows/ci.yml \
+                   .github/workflows/supply-chain.yml .github/workflows/codeql.yml; do
             test -f "$f" || { echo "missing: $f"; exit 1; }
           done
-          for s in scripts/bootstrap-toolchain.sh scripts/build-all.sh scripts/test-all.sh scripts/bench-all.sh scripts/package-release.sh scripts/release_projects.py scripts/check-release-consistency.py scripts/render-release-notes.py scripts/verify-cplus-version.sh scripts/install-sdl3-linux.sh; do
+          for s in scripts/bootstrap-toolchain.sh scripts/build-all.sh scripts/test-all.sh scripts/bench-all.sh scripts/package-release.sh scripts/release_projects.py scripts/check-release-consistency.py scripts/render-release-notes.py scripts/verify-cplus-version.sh scripts/install-sdl3-linux.sh scripts/generate-sbom.py scripts/check-workflow-policy.py scripts/scan-secrets.py scripts/verify-checksums.sh scripts/reproducibility-check.sh scripts/write-toolchain-record.sh; do
             test -x "$s" || { echo "not executable: $s"; exit 1; }
           done
       - name: Shell syntax check

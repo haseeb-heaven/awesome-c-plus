@@ -1,0 +1,99 @@
+name: Supply chain
+
+# Secret scanning, workflow hardening policy, SBOM/licence freshness and
+# dependency vulnerability scanning. Everything runs on free GitHub-hosted
+# runners and needs no paid secrets or external accounts.
+
+on:
+  push:
+    branches: [develop]
+  pull_request:
+    branches: [develop]
+  workflow_dispatch:
+
+concurrency:
+  group: supply-chain-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  secret-scan:
+    name: Secret scan (gitleaks + local scanner)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - name: Deterministic local secret scan
+        run: python3 scripts/scan-secrets.py
+      - name: Gitleaks
+        uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITLEAKS_CONFIG: ${{ github.workspace }}/scripts/gitleaks.toml
+
+  workflow-policy:
+    name: Workflow hardening policy and actionlint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@7f4fc3e22c37d6ff65e88745f38bd3157c663f7c # v5
+        with:
+          python-version: '3.12'
+      - name: Check SHA pinning and continue-on-error policy
+        run: python3 scripts/check-workflow-policy.py
+      - name: Install actionlint (pinned archive + checksum)
+        run: |
+          set -eu
+          version="1.7.7"
+          archive="actionlint_${version}_linux_amd64.tar.gz"
+          curl -fsSL --proto '=https' --tlsv1.2 https://github.com/rhysd/actionlint/releases/download/v1.7.7/actionlint_1.7.7_linux_amd64.tar.gz -o "/tmp/${archive}"
+          echo "023070a287cd8cccd71515fedc843f1985bf96c436b7effaecce67290e7e0757  /tmp/${archive}" | sha256sum -c -
+          tar -xzf "/tmp/${archive}" -C /tmp actionlint
+          sudo mv /tmp/actionlint /usr/local/bin/actionlint
+          actionlint --version
+      - name: Lint workflows
+        run: actionlint -shellcheck= -color
+
+  sbom-and-licences:
+    name: SBOM and licence inventory
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@7f4fc3e22c37d6ff65e88745f38bd3157c663f7c # v5
+        with:
+          python-version: '3.12'
+      - name: Verify committed SBOM and licence inventory are current
+        run: python3 scripts/generate-sbom.py --check
+      - name: Validate CycloneDX document
+        run: |
+          python3 - <<'PY'
+          import json
+          d = json.load(open("docs/sbom.cdx.json"))
+          assert d["bomFormat"] == "CycloneDX", d.get("bomFormat")
+          assert d["specVersion"] == "1.5", d.get("specVersion")
+          apps = [c for c in d["components"] if c["type"] == "application"]
+          print(f"CycloneDX 1.5: {len(d['components'])} components ({len(apps)} applications)")
+          PY
+
+  vulnerability-scan:
+    name: Dependency vulnerability scan (advisory)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # Advisory: the repository has no package lockfiles, so Trivy inspects
+      # vendored/source files and binaries. Findings are printed in the job log
+      # and do not fail the build; promote to blocking once the dashboard is
+      # reviewed.
+      - name: Trivy filesystem scan
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: '0'
+          format: table
