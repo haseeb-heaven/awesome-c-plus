@@ -18,7 +18,7 @@ import time
 import zlib
 from pathlib import Path
 from zoneinfo import ZoneInfo
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import pytest
 
@@ -538,9 +538,10 @@ def test_no_photo_qualifies_keeps_current_picture(server):
 def test_rule_without_filters_does_not_exclude_photos(server):
     server.upload(make_png(20, 20, (7, 8, 9)), "2020-12-25 xmas.png")
     frame = add_frame(server)
+    today = datetime.now()
     status, body = server.action({
-        "op": "rule_save", "title": "Christmas", "kind": "annual", "start": "12-25",
-        "end": "12-26", "frame_ids": [frame["id"]], "names": [], "themes": [],
+        "op": "rule_save", "title": "Christmas", "kind": "annual", "start": today.strftime("%m-%d"),
+        "end": (today + timedelta(days=1)).strftime("%m-%d"), "frame_ids": [frame["id"]], "names": [], "themes": [],
         "cadence": 2, "cadence_unit": "days", "times": ["09:15"],
     })
     assert status == 200

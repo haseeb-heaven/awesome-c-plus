@@ -87,7 +87,7 @@ def values_match(a, b, tol):
 
 
 def build_cplus(src, out_bin, extra_flags):
-    cmd = [find_cplus(), "build", str(src), "--release"] + extra_flags + ["-o", str(out_bin)]
+    cmd = [find_cplus(), str(src), "--release"] + extra_flags + ["-o", str(out_bin)]
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0:
         sys.stderr.write(r.stdout + r.stderr)

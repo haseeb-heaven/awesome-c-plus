@@ -179,18 +179,20 @@ class TestCliSurface(Base):
         self.assertEqual(rc, 1)
 
     def test_bad_option_values(self):
-        for args in [
-            ["init", "/tmp/x", "--write-buffer", "0"],
-            ["init", "/tmp/x", "--write-buffer", "abc"],
-            ["init", "/tmp/x", "--block-size", "8"],
-            ["init", "/tmp/x", "--bloom-bits", "99"],
-            ["init", "/tmp/x", "--max-l0", "0"],
-            ["scan", "/tmp/x", "--snapshot", "xx"],
-            ["scan", "/tmp/x", "--limit", "-3"],
-        ]:
-            rc, out, err = run_text(args)
-            self.assertEqual(rc, 2, f"{args} -> {rc} {err}")
-        self.assertFalse(os.path.exists("/tmp/x"))
+        with tempfile.TemporaryDirectory() as tmp:
+            db = os.path.join(tmp, "x")
+            for args in [
+                ["init", db, "--write-buffer", "0"],
+                ["init", db, "--write-buffer", "abc"],
+                ["init", db, "--block-size", "8"],
+                ["init", db, "--bloom-bits", "99"],
+                ["init", db, "--max-l0", "0"],
+                ["scan", db, "--snapshot", "xx"],
+                ["scan", db, "--limit", "-3"],
+            ]:
+                rc, out, err = run_text(args)
+                self.assertEqual(rc, 2, f"{args} -> {rc} {err}")
+            self.assertFalse(os.path.exists(db))
 
 
 class TestBasicKv(Base):

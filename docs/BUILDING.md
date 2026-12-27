@@ -204,7 +204,7 @@ fallback for raw binaries and for files copied from another filesystem.
 Download and run one:
 
 ```sh
-gh release download v1.0.0 -R haseeb-heaven/awesome-c-plus -p 'uq-linux-x86_64.tar.gz'
+gh release download v2.0.0 -R haseeb-heaven/awesome-c-plus -p 'uq-linux-x86_64.tar.gz'
 tar -xzf uq-linux-x86_64.tar.gz
 chmod +x uq-linux-x86_64
 ./uq-linux-x86_64 --help
@@ -217,10 +217,10 @@ On macOS also clear the quarantine flag if Gatekeeper blocks it:
   Gatekeeper blocks a download, clear the quarantine bit:
   `xattr -d com.apple.quarantine <binary>`. Desktop apps and the games open
   their native window; CLI tools run in Terminal.
-- **Linux**: the binaries are ELF x86_64. Only three projects are macOS-only at
-  the build-script level — `cbrowser`, `cobs` and `macos-computer-use` exit on
-  non-Darwin. Every other `build.sh` is source-portable or needs Linux
-  development packages: SDL3 (`libsdl3-dev`) for the windowed apps and games,
+- **Linux**: the binaries are ELF x86_64. Six AppKit-only apps are excluded
+  from the Linux release matrix (`cbrowser`, `cody`, `macos-computer-use`,
+  `macos-launcher`, `sewing-pattern`, `theos-reader`). Every other
+  `build.sh` is source-portable or needs Linux development packages: SDL3 (`libsdl3-dev`) for the windowed apps and games,
   OpenSSL/zlib or pkg-config for `ccurl`, `cnginx`, `cssh`, `cwget`, and
   Homebrew library paths that are hard-coded in several scripts (see
   `PLATFORM_SUPPORT_MATRIX.md`). Source-level portability is not verified
@@ -242,7 +242,7 @@ On macOS also clear the quarantine flag if Gatekeeper blocks it:
 `.github/workflows/release.yml` builds the assets:
 
 - **Triggers**: pushing a tag matching `v*`, or `workflow_dispatch` with a
-  `tag` input (default `v1.0.0`; the release for that tag must already exist).
+  `tag` input (default `v2.0.0`; the release for that tag must already exist).
   The workflow file has to be on the default branch for `workflow_dispatch`.
   By default the build checks out the release tag's commit; pass
   `source_ref=develop` on dispatch to build from `develop` instead, which
@@ -259,8 +259,9 @@ On macOS also clear the quarantine flag if Gatekeeper blocks it:
   checksum file with `actions/upload-artifact`, and then attaches the archives
   with `gh release upload <tag> ... --clobber`. A `combined-checksums` job
   then merges both platform checksum files into `SHA256SUMS.txt`.
-- Per-project build failures (for example `macos-computer-use` on Linux) are
-  logged and skipped; the job fails only if no binary was produced.
+- Each job fails if any project expected by `scripts/release-matrix.json` is
+  missing from the built set; macOS-only exclusions are listed there with a
+  reason.
 - `permissions: contents: write` with `GH_TOKEN: secrets.GITHUB_TOKEN` is
   enough; no extra secrets are needed.
 
@@ -282,15 +283,14 @@ pushes and pull requests to `develop`: it bootstraps the toolchain with
 `scripts/bootstrap-toolchain.sh`, checks the scripts, then runs
 `scripts/build-all.sh` and `scripts/test-all.sh`. Current failure semantics:
 
-- **Blocking:** the file-presence/syntax scaffold check and the showcase site
-  tests (`node tests/showcase/test_showcase.mjs`, WASM tests).
-- **Non-blocking:** the full build and test steps are marked
-  `continue-on-error: true`, so a regression in an app or game does not fail the
-  CI check yet; their logs are uploaded as artifacts.
-- There is no Windows job and no check that the README's release table matches
-  the live release. After changing release assets or build scripts, re-derive
-  the generated tables by hand:
-  `gh release view v1.0.0 -R haseeb-heaven/awesome-c-plus --json assets --jq '.assets[].name'`
+- **Blocking:** the scaffold check, the showcase site tests
+  (`node tests/showcase/test_showcase.mjs`, WASM tests), the release-matrix and
+  packaging tests, and the full `scripts/build-all.sh` / `scripts/test-all.sh`
+  run on both macOS and Linux; logs are uploaded as artifacts.
+- There is no Windows job, and the README-vs-release link check runs as an
+  advisory step. After changing release assets or build scripts, re-derive the
+  generated tables from the release:
+  `gh release view v2.0.0 -R haseeb-heaven/awesome-c-plus --json assets --jq '.assets[].name'`
   for the README release table, and `otool -L <dist binary>` plus the build
   scripts for `docs/PLATFORM_SUPPORT_MATRIX.md`.
 

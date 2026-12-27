@@ -1124,7 +1124,7 @@ int main(int argc, char **argv) {
         g_regex_ok[ci] = regcomp(&g_regex[ci], RULES[ci].pattern, REG_EXTENDED | REG_NOSUB) == 0;
     }
 
-    struct Report *reps = (struct Report *)calloc((size_t)nfiles, sizeof(struct Report));
+    struct Report *reps = (struct Report *)calloc((size_t)nfiles + 1, sizeof(struct Report));
     if (!reps) return 2;
     int read_errors = 0;
     int worst = -1;
