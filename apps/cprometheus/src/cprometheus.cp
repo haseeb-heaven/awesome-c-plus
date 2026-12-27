@@ -45,6 +45,12 @@
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
 
+#if !defined(__APPLE__)
+/* glibc declares strptime only when _XOPEN_SOURCE is set before any header;
+   the C+ compiler emits its own preamble, so declare it explicitly here. */
+extern char *strptime(const char *s, const char *format, struct tm *tm);
+#endif
+
 #include <cplus/cplus.h>
 
 #define CPROM_VERSION "0.1.0"
