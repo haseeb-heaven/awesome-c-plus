@@ -2,7 +2,7 @@
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 ![C+](https://img.shields.io/badge/C%2B-v0.4.0--alpha-6e40c9.svg)
-![Projects: 76](https://img.shields.io/badge/projects-76-brightgreen.svg)
+![Projects: 77](https://img.shields.io/badge/projects-77-brightgreen.svg)
 
 ![Release: v1.0.0](https://img.shields.io/badge/release-v1.0.0-blue.svg)
 ![Platform: macOS arm64 release | Linux and Windows source](https://img.shields.io/badge/platform-macOS%20release%20%7C%20Linux%20%26%20Windows%20source-lightgrey.svg)
@@ -13,7 +13,7 @@ supported patterns (experimental alpha; **not memory-safe in every situation**)
 from [haseeb-heaven/c-plus](https://github.com/haseeb-heaven/c-plus). See
 [Safety guarantees](#safety-guarantees) below.
 
-Every project here is a real, working implementation, not a stub. 73 of 76
+Every project here is a real, working implementation, not a stub. 74 of 77
 projects ship a committed release build, an end-to-end test suite, a measured
 benchmark and screenshots; the three browser-only WASM games (`maze-3d`,
 `retro-maze-3d`, `snake`) ship the WASM build and README only, and `cedit` has
@@ -115,8 +115,8 @@ by default.
 
 In this showcase:
 
-- 52 of 76 `build.sh` scripts pass `--no-werror` (unverified-operation
-  diagnostics are warnings there), 36 pass `--default`, and **none** uses
+- 53 of 77 `build.sh` scripts pass `--no-werror` (unverified-operation
+  diagnostics are warnings there), 38 pass `--default`, and **none** uses
   `--strict`.
 - Six macOS applications include Objective-C shims (3,479 lines) compiled by
   Clang outside the C+ analyser.
@@ -139,7 +139,7 @@ probes behind it.
   checks and a static analyser on top of C, and still compiles through the host
   Clang/LLVM backend to native binaries. It is a pragmatic step up from C, not
   a borrow-checked language — see [Safety guarantees](#safety-guarantees).
-- **Built for real apps, not just demos.** These 76 projects exercise the
+- **Built for real apps, not just demos.** These 77 projects exercise the
   language across parsers, databases, servers, TUIs, native macOS apps, games
   and WebAssembly — with numbers to prove they hold up.
 - **Optional zero-heap stdlib.** When you want C++-style containers
@@ -163,7 +163,7 @@ The benchmark harness is [`benchmarks/cli-ports/`](benchmarks/cli-ports/README.m
 
 ## Projects & screenshots
 
-76 projects — 69 under `apps/` and 7 under `games/`. Every card links to the
+77 projects — 70 under `apps/` and 7 under `games/`. Every card links to the
 project README and shows its screenshot beside the one-line description and
 headline benchmark verdict (full numbers in [Benchmarks](#benchmarks)). 73 of
 them ship a committed macOS release build, tests and screenshots; the three
@@ -203,6 +203,7 @@ build and README only, and `cedit` has no benchmark table.
 | **[apps/rivet-actors](apps/rivet-actors/README.md)** — Durable realtime actor runtime<br><sub>2,000 sends, one connection · **C+ slower 1.5x**</sub> | <img src="docs/screenshots/rivet-actors/session.png" width="360" alt="rivet-actors screenshot"> |
 | **[apps/stillroom-backend](apps/stillroom-backend/README.md)** — Minimal HTTP server<br><sub>5,000 sequential GETs · **C+ faster 1.7x**</sub> | <img src="docs/screenshots/stillroom-backend/routes.png" width="360" alt="stillroom-backend screenshot"> |
 | **[apps/cprometheus](apps/cprometheus/README.md)** — Prometheus-compatible collector: scrapes endpoints, in-memory TSDB, PromQL subset, HTTP API, web UI<br><sub>Parse exposition of 10,000 samples · **C+ faster 11x**</sub> | <img src="docs/screenshots/cprometheus/webui.png" width="360" alt="cprometheus screenshot"> |
+| **[apps/cproto](apps/cproto/README.md)** — Protocol Buffers (proto3) compiler and runtime: .proto parser, JSON descriptor, wire encode/decode, JSON ↔ binary, C+ codegen (encode/decode/accessors)<br><sub>JSON ↔ binary, 1,000-person address book · **C+ faster 14x**</sub> | <img src="docs/screenshots/cproto/session.png" width="360" alt="cproto screenshot"> |
 | **[apps/ccurl](apps/ccurl/README.md)** — HTTP/1.1 client library and curl-like CLI (TLS via OpenSSL, gzip/deflate, cookies, chunked, multipart, keep-alive)<br><sub>HTTPS GET /hello (median) · **C+ faster 2.3x**</sub> | <img src="docs/screenshots/ccurl/session.png" width="360" alt="ccurl screenshot"> |
 | **[apps/cmemcached](apps/cmemcached/README.md)** — memcached-compatible in-memory cache server (text protocol, expiry, slab-class LRU eviction)<br><sub>Pipelined SET, 20,000 ops · **C+ faster 1.5x**</sub> | <img src="docs/screenshots/cmemcached/cmemcached-session.png" width="360" alt="cmemcached screenshot"> |
 | **[apps/chaproxy](apps/chaproxy/README.md)** — HTTP + TCP load balancer: weighted round-robin / least-connections, active health checks, retries, timeouts, path routing, stats endpoint<br><sub>2,000 proxied requests · **C+ slower 3.2x**</sub> | <img src="docs/screenshots/chaproxy/session.png" width="360" alt="chaproxy screenshot"> |
@@ -372,6 +373,7 @@ table, method and baseline details.
 | **[cpm](benchmarks/cpm/results.md)** | Resolve 250-package registry | 0.0464 | 0.00940 | C+ faster 4.9x |
 | **[cpostman](benchmarks/cpostman/results.md)** | Send one request end-to-end | 0.016 | 0.028 | C+ slower 1.8x |
 | **[cprometheus](benchmarks/cprometheus/results.md)** | Parse exposition of 10,000 samples | 2.40 | 0.218 | C+ faster 11x |
+| **[cproto](benchmarks/cproto/results.md)** | Encode + decode 1,000-person address book (30×) | 2.017 | 0.14823 | C+ faster 14x |
 | **[cpython](benchmarks/cpython/results.md)** | Parse 793-line Python file | 0.00349 | 0.00226 | C+ faster 1.5x |
 | **[credis](benchmarks/credis/results.md)** | SET, 100k ops via redis-benchmark | 0.486 | 0.859 | C+ slower 1.8x |
 | **[crsync](benchmarks/crsync/results.md)** | 64 MiB file, 64-byte edit | 0.885 | 4.50 | C+ slower 5.1x |

@@ -1,0 +1,88 @@
+d: 3.141592653589793
+f: 1.5
+i32: -2147483648
+i64: -9223372036854775808
+u32: 4294967295
+u64: 18446744073709551615
+s32: -12345
+s64: -9223372036854775807
+fx32: 305419896
+fx64: 1311768467463790320
+sfx32: -12345
+sfx64: -1311768467463790320
+b: true
+str: "héllo, 世界"
+raw: "\000\001\002\003\004\377"
+mood: NEG
+tag {
+  key: "k"
+  value: "v"
+}
+r_i32: 1
+r_i32: -1
+r_i32: 300
+r_i64: -1
+r_i64: 9223372036854775807
+r_u32: 0
+r_u32: 4294967295
+r_u64: 0
+r_u64: 18446744073709551615
+r_s32: -1
+r_s32: 0
+r_s32: 1
+r_s64: -9223372036854775808
+r_s64: 9223372036854775807
+r_fx32: 1
+r_fx32: 4294967295
+r_fx64: 1
+r_fx64: 18446744073709551615
+r_sfx32: -1
+r_sfx32: 1
+r_sfx64: -1
+r_sfx64: 1
+r_b: true
+r_b: false
+r_b: true
+r_f: 1.5
+r_f: -2.25
+r_d: 0.5
+r_d: 100000000000.25
+r_mood: HAPPY
+r_mood: NEG
+r_mood: NUMBER_7
+r_str: "a"
+r_str: ""
+r_str: "ü"
+r_raw: ""
+r_raw: "\001\002\003"
+r_tag {
+  key: "a"
+  value: "1"
+}
+r_tag {
+  key: "b"
+}
+unpacked: 7
+unpacked: 8
+unpacked64: 9
+unpacked64: -10
+c_tag {
+  key: "ck"
+  value: "cv"
+}
+opt_i32: 0
+opt_b: false
+opt_mood: MOOD_UNSPECIFIED
+opt_raw: ""
+nested {
+  depth: 2
+  names: "n1"
+  names: "n2"
+}
+nested_list {
+  depth: 1
+}
+nested_list {
+  depth: 2
+  names: "x"
+}

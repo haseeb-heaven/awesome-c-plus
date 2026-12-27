@@ -1,0 +1,2 @@
+syntax = "proto3";
+message M { group G = 1 { int32 x = 1; } }

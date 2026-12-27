@@ -1,0 +1,2 @@
+syntax = "proto2";
+message Legacy { optional int32 x = 1; }

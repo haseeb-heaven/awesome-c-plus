@@ -1,0 +1,73 @@
+syntax = "proto3";
+
+package kitchen;
+
+import "shared.proto";
+
+enum Mood {
+  MOOD_UNSPECIFIED = 0;
+  HAPPY = 1;
+  SAD = 2;
+  ANGRY = 3;
+  NUMBER_7 = 7;
+  NEG = -1;
+}
+
+message Everything {
+  double d = 1;
+  float f = 2;
+  int32 i32 = 3;
+  int64 i64 = 4;
+  uint32 u32 = 5;
+  uint64 u64 = 6;
+  sint32 s32 = 7;
+  sint64 s64 = 8;
+  fixed32 fx32 = 9;
+  fixed64 fx64 = 10;
+  sfixed32 sfx32 = 11;
+  sfixed64 sfx64 = 12;
+  bool b = 13;
+  string str = 14;
+  bytes raw = 15;
+  Mood mood = 16;
+  shared.Tag tag = 17;
+
+  repeated int32 r_i32 = 18;
+  repeated int64 r_i64 = 19;
+  repeated uint32 r_u32 = 20;
+  repeated uint64 r_u64 = 21;
+  repeated sint32 r_s32 = 22;
+  repeated sint64 r_s64 = 23;
+  repeated fixed32 r_fx32 = 24;
+  repeated fixed64 r_fx64 = 25;
+  repeated sfixed32 r_sfx32 = 26;
+  repeated sfixed64 r_sfx64 = 27;
+  repeated bool r_b = 28;
+  repeated float r_f = 29;
+  repeated double r_d = 30;
+  repeated Mood r_mood = 31;
+  repeated string r_str = 32;
+  repeated bytes r_raw = 33;
+  repeated shared.Tag r_tag = 34;
+  repeated int32 unpacked = 35 [packed = false];
+  repeated int64 unpacked64 = 36 [packed = false];
+
+  oneof choice {
+    int32 c_int = 37;
+    string c_str = 38;
+    shared.Tag c_tag = 39;
+    bytes c_raw = 40;
+  }
+
+  optional int32 opt_i32 = 41;
+  optional bool opt_b = 42;
+  optional Mood opt_mood = 43;
+  optional bytes opt_raw = 44;
+
+  message Nested {
+    int32 depth = 1;
+    repeated string names = 2;
+  }
+  Nested nested = 45;
+  repeated Nested nested_list = 46;
+}
