@@ -16,10 +16,14 @@ if [ -z "$CPLUS" ]; then
 fi
 
 mkdir -p bin
-"$CPLUS" src/catatui.cp --release --sanitize=none --no-werror -o bin/catatui
+"$CPLUS" src/catatui.cp --release --sanitize=none --no-werror -o bin/catatui -- -lm
 echo "built bin/catatui"
 
 # Keep the release binary in dist/ as well (macOS arm64 host).
 mkdir -p dist
-cp bin/catatui dist/catatui-macos-arm64
-echo "copied dist/catatui-macos-arm64"
+if [ "$(uname -s)" = "Darwin" ] && [ "$(uname -m)" = "arm64" ]; then
+  cp bin/catatui dist/catatui-macos-arm64
+  echo "copied dist/catatui-macos-arm64"
+else
+  echo "built bin/catatui"
+fi

@@ -22,5 +22,7 @@ mkdir -p bin
 echo "built bin/cprometheus"
 
 mkdir -p dist
-cp bin/cprometheus dist/cprometheus-macos-arm64
-echo "copied dist/cprometheus-macos-arm64"
+if [ "$(uname -s)" = "Darwin" ] && [ "$(uname -m)" = "arm64" ]; then
+  cp bin/cprometheus dist/cprometheus-macos-arm64
+  echo "copied dist/cprometheus-macos-arm64"
+fi

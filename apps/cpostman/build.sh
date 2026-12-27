@@ -46,6 +46,9 @@ fi
 if [ -d /opt/homebrew/opt/curl/lib ] && [ -d /opt/homebrew/opt/curl/include ]; then
   EXTRA_CFLAGS+=("-I/opt/homebrew/opt/curl/include")
   EXTRA_LDFLAGS+=("-L/opt/homebrew/opt/curl/lib" "-Wl,-rpath,/opt/homebrew/opt/curl/lib")
+elif command -v pkg-config >/dev/null 2>&1 && pkg-config --exists libcurl 2>/dev/null; then
+  while read -r flag; do [ -n "$flag" ] && EXTRA_CFLAGS+=("$flag"); done < <(pkg-config --cflags libcurl | tr ' ' '\n')
+  while read -r flag; do [ -n "$flag" ] && EXTRA_LDFLAGS+=("$flag"); done < <(pkg-config --libs libcurl | tr ' ' '\n')
 fi
 
 mkdir -p "$PROJECT_DIR/bin"
@@ -57,8 +60,10 @@ mkdir -p "$PROJECT_DIR/bin"
 # Keep the release binary in dist/ as well.
 case "$MODE" in
   --release)
-    mkdir -p "$PROJECT_DIR/dist"
-    cp "$PROJECT_DIR/bin/cpostman" "$PROJECT_DIR/dist/cpostman-macos-arm64"
+    if [ "$(uname -s)" = "Darwin" ] && [ "$(uname -m)" = "arm64" ]; then
+      mkdir -p "$PROJECT_DIR/dist"
+      cp "$PROJECT_DIR/bin/cpostman" "$PROJECT_DIR/dist/cpostman-macos-arm64"
+    fi
     ;;
 esac
 

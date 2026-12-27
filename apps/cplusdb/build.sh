@@ -16,7 +16,7 @@ if [ -z "$CPLUS" ]; then
 fi
 
 mkdir -p bin
-"$CPLUS" src/cplusdb.cp --release --default --no-werror --sanitize=none -o bin/cplusdb
+"$CPLUS" src/cplusdb.cp --release --default --no-werror --sanitize=none -o bin/cplusdb -- -lm
 mkdir -p dist
 if [ "$(uname -s)" = "Darwin" ] && [ "$(uname -m)" = "arm64" ]; then
   cp bin/cplusdb dist/cplusdb-macos-arm64

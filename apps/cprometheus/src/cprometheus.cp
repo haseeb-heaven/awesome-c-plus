@@ -1,3 +1,6 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 /*
  * cprometheus — a Prometheus-compatible metrics collector in Modern C+.
  *

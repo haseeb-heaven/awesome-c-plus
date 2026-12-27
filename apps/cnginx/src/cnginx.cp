@@ -1,3 +1,6 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 /*
  * cnginx — HTTP/1.1 server and reverse proxy in Modern C+.
  *
