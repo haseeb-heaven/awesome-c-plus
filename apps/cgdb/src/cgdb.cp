@@ -2933,8 +2933,7 @@ static int selftest_live(void) {
     static const char *FIXTURE =
         "#include <stdio.h>\n"
         "int cgdb_add(int a, int b) {\n"
-        "    int s = a + b;\n"
-        "    return s;\n"
+        "    return a + b;\n"
         "}\n"
         "int main(void) {\n"
         "    int x = 7;\n"
