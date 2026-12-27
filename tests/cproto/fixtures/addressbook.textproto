@@ -1,0 +1,19 @@
+title: "Friends"
+revision: 4
+people {
+  name: "Alice"
+  id: 123
+  email: "alice@example.com"
+  phones { number: "555-0100" type: PHONE_TYPE_MOBILE }
+  phones { number: "555-0101" type: PHONE_TYPE_HOME }
+  contact_phone: 15550001111
+  nickname: ""
+  avatar: "\000\001\002\377"
+  active: true
+}
+people {
+  name: "Bob"
+  id: -7
+  phones { number: "555-0102" type: PHONE_TYPE_WORK }
+  active: false
+}

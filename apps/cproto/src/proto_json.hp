@@ -1,0 +1,1136 @@
+/*
+ * cproto — JSON tree parser, proto3 JSON <-> PVal mapping and protoc-style
+ * text format output.
+ *
+ * JSON mapping follows the canonical proto3 JSON encoding where practical:
+ * lowerCamelCase field names (original proto names are also accepted on
+ * input), 64-bit integers as strings, bytes as base64, enums as names, and
+ * "Infinity"/"-Infinity"/"NaN" for non-finite floats. Unknown JSON fields
+ * are rejected unless --ignore-unknown is given.
+ */
+#ifndef PROTO_JSON_HP
+#define PROTO_JSON_HP
+
+#include "proto_wire.hp"
+#include <math.h>
+
+/* ------------------------------------------------------------------ */
+/* JSON tree                                                           */
+/* ------------------------------------------------------------------ */
+
+typedef enum { JV_NULL = 0, JV_BOOL, JV_NUM, JV_STR, JV_ARR, JV_OBJ } JKind;
+
+typedef struct JVal {
+    int kind;
+    int b;
+    double num;
+    char *raw;
+    int raw_len;
+    char *s;
+    int slen;
+    struct JVal **items;
+    int n;
+    int cap;
+    char **keys;
+    int *key_lens;
+    int line;
+    int col;
+} JVal;
+
+typedef struct {
+    const char *src;
+    int len;
+    int pos;
+    int line;
+    int col;
+    PbArena *arena;
+    int depth;
+} JParse;
+
+static void jp_adv(JParse *p) {
+    if (p->pos < p->len) {
+        if (p->src[p->pos] == '\n') { p->line++; p->col = 1; }
+        else p->col++;
+        p->pos++;
+    }
+}
+
+static void jp_skip_ws(JParse *p) {
+    while (p->pos < p->len) {
+        char c = p->src[p->pos];
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') jp_adv(p);
+        else break;
+    }
+}
+
+static JVal *jval_new(JParse *p, int kind) {
+    JVal *v = (JVal *)arena_alloc(p->arena, sizeof(JVal));
+    memset(v, 0, sizeof(JVal));
+    v->kind = kind;
+    v->line = p->line;
+    v->col = p->col;
+    return v;
+}
+
+static void jval_push(JParse *p, JVal *arr, JVal *item) {
+    if (arr->n == arr->cap) {
+        int nc = arr->cap ? arr->cap * 2 : 8;
+        JVal **ni = (JVal **)arena_alloc(p->arena, sizeof(JVal *) * (size_t)nc);
+        if (arr->n) memcpy(ni, arr->items, sizeof(JVal *) * (size_t)arr->n);
+        arr->items = ni;
+        if (arr->kind == JV_OBJ) {
+            char **nk = (char **)arena_alloc(p->arena, sizeof(char *) * (size_t)nc);
+            int *nl = (int *)arena_alloc(p->arena, sizeof(int) * (size_t)nc);
+            if (arr->n) {
+                memcpy(nk, arr->keys, sizeof(char *) * (size_t)arr->n);
+                memcpy(nl, arr->key_lens, sizeof(int) * (size_t)arr->n);
+            }
+            arr->keys = nk;
+            arr->key_lens = nl;
+        }
+        arr->cap = nc;
+    }
+    arr->items[arr->n++] = item;
+}
+
+static void jp_fail(JParse *p, const char *msg) {
+    err_set(p->line, p->col, "JSON: %s", msg);
+}
+
+static int hexval(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+/* parse a JSON string; returns decoded (arena) string */
+static char *jp_string(JParse *p, int *out_len) {
+    if (p->pos >= p->len || p->src[p->pos] != '"') {
+        jp_fail(p, "expected string");
+        return nullptr;
+    }
+    jp_adv(p);
+    Buf b;
+    buf_init(&b);
+    while (1) {
+        if (p->pos >= p->len) {
+            jp_fail(p, "unterminated string");
+            buf_free(&b);
+            return nullptr;
+        }
+        unsigned char c = (unsigned char)p->src[p->pos];
+        if (c == '"') { jp_adv(p); break; }
+        if (c < 0x20) {
+            jp_fail(p, "unescaped control character in string");
+            buf_free(&b);
+            return nullptr;
+        }
+        if (c != '\\') {
+            buf_putc(&b, (char)c);
+            jp_adv(p);
+            continue;
+        }
+        jp_adv(p);
+        if (p->pos >= p->len) {
+            jp_fail(p, "unterminated escape");
+            buf_free(&b);
+            return nullptr;
+        }
+        char e = p->src[p->pos];
+        jp_adv(p);
+        switch (e) {
+            case '"': buf_putc(&b, '"'); break;
+            case '\\': buf_putc(&b, '\\'); break;
+            case '/': buf_putc(&b, '/'); break;
+            case 'b': buf_putc(&b, '\b'); break;
+            case 'f': buf_putc(&b, '\f'); break;
+            case 'n': buf_putc(&b, '\n'); break;
+            case 'r': buf_putc(&b, '\r'); break;
+            case 't': buf_putc(&b, '\t'); break;
+            case 'u': {
+                if (p->pos + 4 > p->len) {
+                    jp_fail(p, "truncated \\u escape");
+                    buf_free(&b);
+                    return nullptr;
+                }
+                unsigned int cp = 0;
+                for (int i = 0; i < 4; i++) {
+                    int h = hexval(p->src[p->pos + i]);
+                    if (h < 0) {
+                        jp_fail(p, "invalid \\u escape");
+                        buf_free(&b);
+                        return nullptr;
+                    }
+                    cp = (cp << 4) | (unsigned int)h;
+                }
+                for (int i = 0; i < 4; i++) jp_adv(p);
+                if (cp >= 0xd800 && cp <= 0xdbff) {
+                    if (p->pos + 6 > p->len || p->src[p->pos] != '\\' || p->src[p->pos + 1] != 'u') {
+                        jp_fail(p, "unpaired surrogate in \\u escape");
+                        buf_free(&b);
+                        return nullptr;
+                    }
+                    unsigned int lo = 0;
+                    for (int i = 0; i < 4; i++) {
+                        int h = hexval(p->src[p->pos + 2 + i]);
+                        if (h < 0) {
+                            jp_fail(p, "invalid surrogate escape");
+                            buf_free(&b);
+                            return nullptr;
+                        }
+                        lo = (lo << 4) | (unsigned int)h;
+                    }
+                    if (lo < 0xdc00 || lo > 0xdfff) {
+                        jp_fail(p, "invalid low surrogate");
+                        buf_free(&b);
+                        return nullptr;
+                    }
+                    for (int i = 0; i < 6; i++) jp_adv(p);
+                    cp = 0x10000u + ((cp - 0xd800u) << 10) + (lo - 0xdc00u);
+                } else if (cp >= 0xdc00 && cp <= 0xdfff) {
+                    jp_fail(p, "unexpected low surrogate");
+                    buf_free(&b);
+                    return nullptr;
+                }
+                if (cp < 0x80) {
+                    buf_putc(&b, (char)cp);
+                } else if (cp < 0x800) {
+                    buf_putc(&b, (char)(0xc0 | (cp >> 6)));
+                    buf_putc(&b, (char)(0x80 | (cp & 0x3f)));
+                } else if (cp < 0x10000) {
+                    buf_putc(&b, (char)(0xe0 | (cp >> 12)));
+                    buf_putc(&b, (char)(0x80 | ((cp >> 6) & 0x3f)));
+                    buf_putc(&b, (char)(0x80 | (cp & 0x3f)));
+                } else {
+                    buf_putc(&b, (char)(0xf0 | (cp >> 18)));
+                    buf_putc(&b, (char)(0x80 | ((cp >> 12) & 0x3f)));
+                    buf_putc(&b, (char)(0x80 | ((cp >> 6) & 0x3f)));
+                    buf_putc(&b, (char)(0x80 | (cp & 0x3f)));
+                }
+                break;
+            }
+            default:
+                jp_fail(p, "invalid escape sequence");
+                buf_free(&b);
+                return nullptr;
+        }
+    }
+    char *out = arena_strndup(p->arena, b.p ? b.p : "", b.n);
+    if (out_len) *out_len = b.n;
+    buf_free(&b);
+    return out;
+}
+
+static JVal *jp_number(JParse *p) {
+    int st = p->pos;
+    if (p->pos < p->len && p->src[p->pos] == '-') jp_adv(p);
+    if (p->pos >= p->len || !isdigit((unsigned char)p->src[p->pos])) {
+        jp_fail(p, "invalid number");
+        return nullptr;
+    }
+    if (p->src[p->pos] == '0') {
+        jp_adv(p);
+    } else {
+        while (p->pos < p->len && isdigit((unsigned char)p->src[p->pos])) jp_adv(p);
+    }
+    if (p->pos < p->len && p->src[p->pos] == '.') {
+        jp_adv(p);
+        if (p->pos >= p->len || !isdigit((unsigned char)p->src[p->pos])) {
+            jp_fail(p, "invalid number fraction");
+            return nullptr;
+        }
+        while (p->pos < p->len && isdigit((unsigned char)p->src[p->pos])) jp_adv(p);
+    }
+    if (p->pos < p->len && (p->src[p->pos] == 'e' || p->src[p->pos] == 'E')) {
+        jp_adv(p);
+        if (p->pos < p->len && (p->src[p->pos] == '+' || p->src[p->pos] == '-')) jp_adv(p);
+        if (p->pos >= p->len || !isdigit((unsigned char)p->src[p->pos])) {
+            jp_fail(p, "invalid number exponent");
+            return nullptr;
+        }
+        while (p->pos < p->len && isdigit((unsigned char)p->src[p->pos])) jp_adv(p);
+    }
+    JVal *v = jval_new(p, JV_NUM);
+    v->raw = arena_strndup(p->arena, p->src + st, p->pos - st);
+    v->raw_len = p->pos - st;
+    char tmp[128];
+    if (v->raw_len < (int)sizeof(tmp)) {
+        memcpy(tmp, v->raw, (size_t)v->raw_len);
+        tmp[v->raw_len] = '\0';
+        v->num = strtod(tmp, nullptr);
+    } else {
+        v->num = 0.0;
+        jp_fail(p, "number literal too long");
+        return nullptr;
+    }
+    return v;
+}
+
+static JVal *jp_value(JParse *p);
+
+static JVal *jp_array(JParse *p) {
+    JVal *arr = jval_new(p, JV_ARR);
+    jp_adv(p);
+    jp_skip_ws(p);
+    if (p->pos < p->len && p->src[p->pos] == ']') { jp_adv(p); return arr; }
+    while (1) {
+        jp_skip_ws(p);
+        JVal *item = jp_value(p);
+        if (!item) return nullptr;
+        jval_push(p, arr, item);
+        jp_skip_ws(p);
+        if (p->pos >= p->len) { jp_fail(p, "unterminated array"); return nullptr; }
+        if (p->src[p->pos] == ',') { jp_adv(p); continue; }
+        if (p->src[p->pos] == ']') { jp_adv(p); return arr; }
+        jp_fail(p, "expected ',' or ']' in array");
+        return nullptr;
+    }
+}
+
+static JVal *jp_object(JParse *p) {
+    JVal *obj = jval_new(p, JV_OBJ);
+    jp_adv(p);
+    jp_skip_ws(p);
+    if (p->pos < p->len && p->src[p->pos] == '}') { jp_adv(p); return obj; }
+    while (1) {
+        jp_skip_ws(p);
+        int klen = 0;
+        char *key = jp_string(p, &klen);
+        if (!key) return nullptr;
+        jp_skip_ws(p);
+        if (p->pos >= p->len || p->src[p->pos] != ':') { jp_fail(p, "expected ':' after object key"); return nullptr; }
+        jp_adv(p);
+        jp_skip_ws(p);
+        JVal *val = jp_value(p);
+        if (!val) return nullptr;
+        jval_push(p, obj, val);
+        obj->keys[obj->n - 1] = key;
+        obj->key_lens[obj->n - 1] = klen;
+        jp_skip_ws(p);
+        if (p->pos >= p->len) { jp_fail(p, "unterminated object"); return nullptr; }
+        if (p->src[p->pos] == ',') { jp_adv(p); continue; }
+        if (p->src[p->pos] == '}') { jp_adv(p); return obj; }
+        jp_fail(p, "expected ',' or '}' in object");
+        return nullptr;
+    }
+}
+
+static JVal *jp_value(JParse *p) {
+    jp_skip_ws(p);
+    if (p->pos >= p->len) { jp_fail(p, "unexpected end of input"); return nullptr; }
+    if (p->depth > 256) { jp_fail(p, "nesting too deep"); return nullptr; }
+    char c = p->src[p->pos];
+    if (c == '{') { p->depth++; JVal *v = jp_object(p); p->depth--; return v; }
+    if (c == '[') { p->depth++; JVal *v = jp_array(p); p->depth--; return v; }
+    if (c == '"') {
+        JVal *v = jval_new(p, JV_STR);
+        v->s = jp_string(p, &v->slen);
+        if (!v->s) return nullptr;
+        return v;
+    }
+    if (c == 't') {
+        if (p->pos + 4 <= p->len && memcmp(p->src + p->pos, "true", 4) == 0) {
+            JVal *v = jval_new(p, JV_BOOL);
+            v->b = 1;
+            for (int i = 0; i < 4; i++) jp_adv(p);
+            return v;
+        }
+        jp_fail(p, "invalid literal");
+        return nullptr;
+    }
+    if (c == 'f') {
+        if (p->pos + 5 <= p->len && memcmp(p->src + p->pos, "false", 5) == 0) {
+            JVal *v = jval_new(p, JV_BOOL);
+            v->b = 0;
+            for (int i = 0; i < 5; i++) jp_adv(p);
+            return v;
+        }
+        jp_fail(p, "invalid literal");
+        return nullptr;
+    }
+    if (c == 'n') {
+        if (p->pos + 4 <= p->len && memcmp(p->src + p->pos, "null", 4) == 0) {
+            JVal *v = jval_new(p, JV_NULL);
+            for (int i = 0; i < 4; i++) jp_adv(p);
+            return v;
+        }
+        jp_fail(p, "invalid literal");
+        return nullptr;
+    }
+    if (c == '-' || isdigit((unsigned char)c)) return jp_number(p);
+    jp_fail(p, "unexpected character in JSON value");
+    return nullptr;
+}
+
+/* parse a complete JSON document; NULL on error (g_err set) */
+static JVal *json_parse(PbArena *a, const char *src, int len) {
+    JParse p;
+    memset(&p, 0, sizeof(JParse));
+    p.src = src;
+    p.len = len;
+    p.pos = 0;
+    p.line = 1;
+    p.col = 1;
+    p.arena = a;
+    JVal *v = jp_value(&p);
+    if (!v) return nullptr;
+    jp_skip_ws(&p);
+    if (p.pos != p.len) {
+        jp_fail(&p, "trailing characters after JSON value");
+        return nullptr;
+    }
+    return v;
+}
+
+/* ------------------------------------------------------------------ */
+/* base64                                                              */
+/* ------------------------------------------------------------------ */
+
+static const char PB_B64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+static void base64_encode(Buf *b, const char *s, int n) {
+    int i = 0;
+    while (i < n) {
+        unsigned int x = (unsigned char)s[i++];
+        int have2 = i < n;
+        unsigned int y = have2 ? (unsigned char)s[i++] : 0;
+        int have3 = i < n;
+        unsigned int z = have3 ? (unsigned char)s[i++] : 0;
+        buf_putc(b, PB_B64[x >> 2]);
+        buf_putc(b, PB_B64[((x & 3) << 4) | (y >> 4)]);
+        buf_putc(b, have2 ? PB_B64[((y & 15) << 2) | (z >> 6)] : '=');
+        buf_putc(b, have3 ? PB_B64[z & 63] : '=');
+    }
+}
+
+static int b64_val(char c) {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+' || c == '-') return 62;
+    if (c == '/' || c == '_') return 63;
+    return -1;
+}
+
+/* decode base64 into arena buffer; returns 0 on error */
+static int base64_decode(PbArena *a, const char *s, int n, char **out, int *out_len) {
+    /* strip trailing '=' padding */
+    int effective = n;
+    while (effective > 0 && s[effective - 1] == '=') effective--;
+    int pad = n - effective;
+    if (pad > 2) return 0;
+    if (effective % 4 == 1) return 0;
+    if (pad > 0 && (effective + pad) % 4 != 0) return 0;
+    char *dst = (char *)arena_alloc(a, (size_t)(effective * 3 / 4 + 4));
+    int o = 0;
+    int acc = 0, bits = 0;
+    for (int i = 0; i < effective; i++) {
+        int v = b64_val(s[i]);
+        if (v < 0) return 0;
+        acc = (acc << 6) | v;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            dst[o++] = (char)((acc >> bits) & 0xff);
+        }
+    }
+    if (bits > 0 && (acc & ((1 << bits) - 1)) != 0) return 0;
+    *out = dst;
+    *out_len = o;
+    return 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* integer parsing                                                     */
+/* ------------------------------------------------------------------ */
+
+/* strict base-10 signed 64-bit; returns 0 on failure/overflow */
+static int parse_i64_text(const char *s, int len, int64_t *out) {
+    int i = 0;
+    int neg = 0;
+    if (len <= 0) return 0;
+    if (s[0] == '-') { neg = 1; i = 1; }
+    else if (s[0] == '+') { i = 1; }
+    if (i >= len) return 0;
+    uint64_t acc = 0;
+    uint64_t limit = neg ? 9223372036854775808ULL : 9223372036854775807ULL;
+    for (; i < len; i++) {
+        if (s[i] < '0' || s[i] > '9') return 0;
+        unsigned int d = (unsigned int)(s[i] - '0');
+        if (acc > (limit - d) / 10u) return 0;
+        acc = acc * 10u + d;
+    }
+    if (neg) {
+        if (acc == 9223372036854775808ULL) *out = (-9223372036854775807LL - 1);
+        else *out = -(int64_t)acc;
+    } else {
+        *out = (int64_t)acc;
+    }
+    return 1;
+}
+
+static int parse_u64_text(const char *s, int len, uint64_t *out) {
+    if (len <= 0) return 0;
+    int i = 0;
+    if (s[0] == '+') i = 1;
+    if (i >= len) return 0;
+    uint64_t acc = 0;
+    for (; i < len; i++) {
+        if (s[i] < '0' || s[i] > '9') return 0;
+        unsigned int d = (unsigned int)(s[i] - '0');
+        if (acc > (18446744073709551615ULL - d) / 10u) return 0;
+        acc = acc * 10u + d;
+    }
+    *out = acc;
+    return 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* proto JSON -> PVal                                                  */
+/* ------------------------------------------------------------------ */
+
+static int json_scalar_to_pval(PbArena *a, PbField *f, JVal *j, PVal **out);
+
+static PbEnumVal *enum_val_by_name(PbEnum *e, const char *name) {
+    if (!e) return nullptr;
+    for (int i = 0; i < e->nvals; i++) {
+        if (pb_streq(e->vals[i].name, name)) return &e->vals[i];
+    }
+    return nullptr;
+}
+
+static const char *enum_name_by_number(PbEnum *e, int32_t num) {
+    if (!e) return nullptr;
+    for (int i = 0; i < e->nvals; i++) {
+        if (e->vals[i].number == num) return e->vals[i].name;
+    }
+    return nullptr;
+}
+
+static int json_fill_message(PbArena *a, PVal *msg, JVal *obj, int ignore_unknown);
+
+static int json_scalar_to_pval(PbArena *a, PbField *f, JVal *j, PVal **out) {
+    *out = nullptr;
+    int line = j->line, col = j->col;
+    switch (f->type) {
+        case PB_TYPE_BOOL: {
+            if (j->kind != JV_BOOL) {
+                err_set(line, col, "field '%s' expects a JSON boolean", f->name);
+                return 0;
+            }
+            *out = pval_bool(a, j->b);
+            return 1;
+        }
+        case PB_TYPE_INT32:
+        case PB_TYPE_SINT32:
+        case PB_TYPE_SFIXED32: {
+            int64_t v = 0;
+            if (j->kind == JV_NUM) {
+                if (!parse_i64_text(j->raw, j->raw_len, &v)) {
+                    err_set(line, col, "field '%s' expects an integer", f->name);
+                    return 0;
+                }
+            } else if (j->kind == JV_STR) {
+                if (!parse_i64_text(j->s, j->slen, &v)) {
+                    err_set(line, col, "field '%s' expects an integer string", f->name);
+                    return 0;
+                }
+            } else {
+                err_set(line, col, "field '%s' expects an integer", f->name);
+                return 0;
+            }
+            if (v < -2147483648LL || v > 2147483647LL) {
+                err_set(line, col, "field '%s': value out of int32 range", f->name);
+                return 0;
+            }
+            *out = pval_int(a, v);
+            return 1;
+        }
+        case PB_TYPE_UINT32:
+        case PB_TYPE_FIXED32: {
+            uint64_t v = 0;
+            if (j->kind == JV_NUM) {
+                if (j->raw_len > 0 && j->raw[0] == '-') {
+                    err_set(line, col, "field '%s': negative value for unsigned field", f->name);
+                    return 0;
+                }
+                if (!parse_u64_text(j->raw, j->raw_len, &v)) {
+                    err_set(line, col, "field '%s' expects an unsigned integer", f->name);
+                    return 0;
+                }
+            } else if (j->kind == JV_STR) {
+                if (!parse_u64_text(j->s, j->slen, &v)) {
+                    err_set(line, col, "field '%s' expects an unsigned integer string", f->name);
+                    return 0;
+                }
+            } else {
+                err_set(line, col, "field '%s' expects an unsigned integer", f->name);
+                return 0;
+            }
+            if (v > 4294967295ULL) {
+                err_set(line, col, "field '%s': value out of uint32 range", f->name);
+                return 0;
+            }
+            *out = pval_uint(a, v);
+            return 1;
+        }
+        case PB_TYPE_INT64:
+        case PB_TYPE_SINT64:
+        case PB_TYPE_SFIXED64: {
+            int64_t v = 0;
+            if (j->kind == JV_NUM) {
+                if (!parse_i64_text(j->raw, j->raw_len, &v)) {
+                    err_set(line, col, "field '%s' expects a 64-bit integer", f->name);
+                    return 0;
+                }
+            } else if (j->kind == JV_STR) {
+                if (!parse_i64_text(j->s, j->slen, &v)) {
+                    err_set(line, col, "field '%s' expects a 64-bit integer string", f->name);
+                    return 0;
+                }
+            } else {
+                err_set(line, col, "field '%s' expects a 64-bit integer", f->name);
+                return 0;
+            }
+            *out = pval_int(a, v);
+            return 1;
+        }
+        case PB_TYPE_UINT64:
+        case PB_TYPE_FIXED64: {
+            uint64_t v = 0;
+            if (j->kind == JV_NUM) {
+                if (j->raw_len > 0 && j->raw[0] == '-') {
+                    err_set(line, col, "field '%s': negative value for unsigned field", f->name);
+                    return 0;
+                }
+                if (!parse_u64_text(j->raw, j->raw_len, &v)) {
+                    err_set(line, col, "field '%s' expects an unsigned 64-bit integer", f->name);
+                    return 0;
+                }
+            } else if (j->kind == JV_STR) {
+                if (!parse_u64_text(j->s, j->slen, &v)) {
+                    err_set(line, col, "field '%s' expects an unsigned 64-bit integer string", f->name);
+                    return 0;
+                }
+            } else {
+                err_set(line, col, "field '%s' expects an unsigned 64-bit integer", f->name);
+                return 0;
+            }
+            *out = pval_uint(a, v);
+            return 1;
+        }
+        case PB_TYPE_FLOAT:
+        case PB_TYPE_DOUBLE: {
+            double d = 0.0;
+            if (j->kind == JV_NUM) {
+                d = j->num;
+            } else if (j->kind == JV_STR) {
+                if (pb_streq(j->s, "NaN")) d = NAN;
+                else if (pb_streq(j->s, "Infinity")) d = INFINITY;
+                else if (pb_streq(j->s, "-Infinity")) d = -INFINITY;
+                else {
+                    char tmp[128];
+                    if (j->slen >= (int)sizeof(tmp)) {
+                        err_set(line, col, "field '%s': float string too long", f->name);
+                        return 0;
+                    }
+                    memcpy(tmp, j->s, (size_t)j->slen);
+                    tmp[j->slen] = '\0';
+                    char *end = nullptr;
+                    d = strtod(tmp, &end);
+                    if (!end || *end != '\0') {
+                        err_set(line, col, "field '%s' expects a number", f->name);
+                        return 0;
+                    }
+                }
+            } else {
+                err_set(line, col, "field '%s' expects a number", f->name);
+                return 0;
+            }
+            if (f->type == PB_TYPE_FLOAT) {
+                if (isfinite(d) && (d > 3.4028234663852886e38 || d < -3.4028234663852886e38)) {
+                    err_set(line, col, "field '%s': value out of float range", f->name);
+                    return 0;
+                }
+                if (!isfinite(d) && !isnan(d) && !isinf(d)) {
+                    err_set(line, col, "field '%s': value out of float range", f->name);
+                    return 0;
+                }
+                *out = pval_double(a, (double)(float)d);
+            } else {
+                *out = pval_double(a, d);
+            }
+            return 1;
+        }
+        case PB_TYPE_STRING: {
+            if (j->kind != JV_STR) {
+                err_set(line, col, "field '%s' expects a string", f->name);
+                return 0;
+            }
+            *out = pval_str(a, PV_STR, j->s, j->slen);
+            return 1;
+        }
+        case PB_TYPE_BYTES: {
+            if (j->kind != JV_STR) {
+                err_set(line, col, "field '%s' expects a base64 string", f->name);
+                return 0;
+            }
+            char *raw = nullptr;
+            int rlen = 0;
+            if (!base64_decode(a, j->s, j->slen, &raw, &rlen)) {
+                err_set(line, col, "field '%s': invalid base64", f->name);
+                return 0;
+            }
+            *out = pval_str(a, PV_BYTES, raw, rlen);
+            return 1;
+        }
+        case PB_TYPE_ENUM: {
+            int64_t num = 0;
+            if (j->kind == JV_STR) {
+                PbEnumVal *ev = enum_val_by_name(f->enum_type, j->s);
+                if (!ev) {
+                    err_set(line, col, "field '%s': unknown enum value '%s'", f->name, j->s);
+                    return 0;
+                }
+                *out = pval_int(a, ev->number);
+                return 1;
+            }
+            if (j->kind == JV_NUM) {
+                if (!parse_i64_text(j->raw, j->raw_len, &num) || num < -2147483648LL || num > 2147483647LL) {
+                    err_set(line, col, "field '%s' expects an enum name or int32 value", f->name);
+                    return 0;
+                }
+                *out = pval_int(a, num);
+                return 1;
+            }
+            err_set(line, col, "field '%s' expects an enum name or number", f->name);
+            return 0;
+        }
+        default:
+            err_set(line, col, "field '%s': unsupported type %s", f->name, pb_type_name(f->type));
+            return 0;
+    }
+}
+
+static int json_fill_message(PbArena *a, PVal *msg, JVal *obj, int ignore_unknown) {
+    PbMessage *m = msg->desc;
+    if (obj->kind != JV_OBJ) {
+        err_set(obj->line, obj->col, "expected a JSON object for message '%s'", m->full_name);
+        return 0;
+    }
+    int *seen = (int *)arena_alloc(a, sizeof(int) * (size_t)(m->nfields > 0 ? m->nfields : 1));
+    for (int i = 0; i < m->nfields; i++) seen[i] = 0;
+    int *seen_oneof = (int *)arena_alloc(a, sizeof(int) * (size_t)(m->noneofs > 0 ? m->noneofs : 1));
+    for (int i = 0; i < m->noneofs; i++) seen_oneof[i] = 0;
+    int *oneof_field = (int *)arena_alloc(a, sizeof(int) * (size_t)(m->noneofs > 0 ? m->noneofs : 1));
+    for (int i = 0; i < m->noneofs; i++) oneof_field[i] = -1;
+    for (int i = 0; i < obj->n; i++) {
+        const char *key = obj->keys[i];
+        JVal *val = obj->items[i];
+        PbField *f = pmsg_field_by_name(m, key, 1);
+        if (!f) f = pmsg_field_by_name(m, key, 0);
+        if (!f) {
+            if (ignore_unknown) continue;
+            err_set(val->line, val->col, "unknown field '%s' in message '%s'", key, m->full_name);
+            return 0;
+        }
+        if (val->kind == JV_NULL) {
+            if (f->repeated) {
+                err_set(val->line, val->col, "field '%s': null is not allowed for a repeated field", f->name);
+                return 0;
+            }
+            continue;
+        }
+        if (f->oneof_index >= 0) {
+            if (seen_oneof[f->oneof_index] && oneof_field[f->oneof_index] != f->id) {
+                err_set(val->line, val->col, "oneof '%s' has multiple fields set ('%s' and '%s')",
+                        m->oneof_names[f->oneof_index], m->fields[oneof_field[f->oneof_index]].name, f->name);
+                return 0;
+            }
+            seen_oneof[f->oneof_index] = 1;
+            oneof_field[f->oneof_index] = f->id;
+        }
+        if (seen[f->id]) {
+            err_set(val->line, val->col, "duplicate field '%s'", f->name);
+            return 0;
+        }
+        seen[f->id] = 1;
+        if (f->repeated) {
+            if (val->kind != JV_ARR) {
+                err_set(val->line, val->col, "field '%s' expects a JSON array", f->name);
+                return 0;
+            }
+            for (int k = 0; k < val->n; k++) {
+                JVal *item = val->items[k];
+                if (item->kind == JV_NULL) {
+                    err_set(item->line, item->col, "field '%s': null element in repeated field", f->name);
+                    return 0;
+                }
+                if (f->type == PB_TYPE_MESSAGE) {
+                    PVal *sub = pval_msg(a, f->msg_type);
+                    if (!json_fill_message(a, sub, item, ignore_unknown)) return 0;
+                    pmsg_add_repeated(a, msg, f, sub);
+                } else {
+                    PVal *pv = nullptr;
+                    if (!json_scalar_to_pval(a, f, item, &pv)) return 0;
+                    pmsg_add_repeated(a, msg, f, pv);
+                }
+            }
+        } else if (f->type == PB_TYPE_MESSAGE) {
+            PVal *sub = pval_msg(a, f->msg_type);
+            if (!json_fill_message(a, sub, val, ignore_unknown)) return 0;
+            pmsg_set_single(a, msg, f, sub);
+        } else {
+            PVal *pv = nullptr;
+            if (!json_scalar_to_pval(a, f, val, &pv)) return 0;
+            pmsg_set_single(a, msg, f, pv);
+        }
+    }
+    return 1;
+}
+
+/* convert a JSON document into a message tree */
+static PVal *json_to_message(PbArena *a, PbMessage *desc, const char *json, int len, int ignore_unknown) {
+    err_clear();
+    JVal *j = json_parse(a, json, len);
+    if (!j) return nullptr;
+    PVal *msg = pval_msg(a, desc);
+    if (!json_fill_message(a, msg, j, ignore_unknown)) return nullptr;
+    return msg;
+}
+
+/* ------------------------------------------------------------------ */
+/* PVal -> JSON                                                        */
+/* ------------------------------------------------------------------ */
+
+/* shortest decimal that round-trips through double */
+static void format_double(char *buf, size_t cap, double d) {
+    if (isnan(d)) { snprintf(buf, cap, "NaN"); return; }
+    if (isinf(d)) {
+        if (d < 0) snprintf(buf, cap, "-Infinity");
+        else snprintf(buf, cap, "Infinity");
+        return;
+    }
+    char t17[64], t16[64], t15[64];
+    snprintf(t17, sizeof(t17), "%.17g", d);
+    snprintf(t16, sizeof(t16), "%.16g", d);
+    snprintf(t15, sizeof(t15), "%.15g", d);
+    if (strtod(t15, nullptr) == d) snprintf(buf, cap, "%s", t15);
+    else if (strtod(t16, nullptr) == d) snprintf(buf, cap, "%s", t16);
+    else snprintf(buf, cap, "%s", t17);
+}
+
+static void format_float(char *buf, size_t cap, double dv) {
+    if (isnan(dv)) { snprintf(buf, cap, "NaN"); return; }
+    if (isinf(dv)) {
+        if (dv < 0) snprintf(buf, cap, "-Infinity");
+        else snprintf(buf, cap, "Infinity");
+        return;
+    }
+    float f = (float)dv;
+    char t9[64], t8[64], t7[64], t6[64];
+    snprintf(t9, sizeof(t9), "%.9g", (double)f);
+    snprintf(t8, sizeof(t8), "%.8g", (double)f);
+    snprintf(t7, sizeof(t7), "%.7g", (double)f);
+    snprintf(t6, sizeof(t6), "%.6g", (double)f);
+    if (strtof(t6, nullptr) == f) snprintf(buf, cap, "%s", t6);
+    else if (strtof(t7, nullptr) == f) snprintf(buf, cap, "%s", t7);
+    else if (strtof(t8, nullptr) == f) snprintf(buf, cap, "%s", t8);
+    else snprintf(buf, cap, "%s", t9);
+}
+
+static void json_emit_string_buf(Buf *b, const char *s, int n) {
+    buf_putc(b, '"');
+    for (int i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        switch (c) {
+            case '"': buf_puts(b, "\\\""); break;
+            case '\\': buf_puts(b, "\\\\"); break;
+            case '\n': buf_puts(b, "\\n"); break;
+            case '\r': buf_puts(b, "\\r"); break;
+            case '\t': buf_puts(b, "\\t"); break;
+            case '\b': buf_puts(b, "\\b"); break;
+            case '\f': buf_puts(b, "\\f"); break;
+            default:
+                if (c < 0x20) {
+                    char tmp[8];
+                    snprintf(tmp, sizeof(tmp), "\\u%04x", c);
+                    buf_puts(b, tmp);
+                } else {
+                    buf_putc(b, (char)c);
+                }
+                break;
+        }
+    }
+    buf_putc(b, '"');
+}
+
+static void json_indent(Buf *b, int pretty, int level) {
+    if (!pretty) return;
+    for (int i = 0; i < level * 2; i++) buf_putc(b, ' ');
+}
+
+static void json_emit_pval_scalar(Buf *b, PbField *f, PVal *v) {
+    char num[64];
+    switch (f->type) {
+        case PB_TYPE_BOOL:
+            buf_puts(b, v->i ? "true" : "false");
+            break;
+        case PB_TYPE_INT32:
+        case PB_TYPE_SINT32:
+        case PB_TYPE_SFIXED32:
+        case PB_TYPE_ENUM: {
+            const char *ename = f->type == PB_TYPE_ENUM ? enum_name_by_number(f->enum_type, (int32_t)v->i) : nullptr;
+            if (ename) json_emit_string_buf(b, ename, (int)strlen(ename));
+            else buf_putint(b, (long long)v->i);
+            break;
+        }
+        case PB_TYPE_UINT32:
+        case PB_TYPE_FIXED32:
+            buf_putint(b, (long long)v->u);
+            break;
+        case PB_TYPE_INT64:
+        case PB_TYPE_SINT64:
+        case PB_TYPE_SFIXED64:
+            snprintf(num, sizeof(num), "%lld", (long long)v->i);
+            buf_putc(b, '"');
+            buf_puts(b, num);
+            buf_putc(b, '"');
+            break;
+        case PB_TYPE_UINT64:
+        case PB_TYPE_FIXED64:
+            snprintf(num, sizeof(num), "%llu", (unsigned long long)v->u);
+            buf_putc(b, '"');
+            buf_puts(b, num);
+            buf_putc(b, '"');
+            break;
+        case PB_TYPE_FLOAT:
+            format_float(num, sizeof(num), v->d);
+            if (isnan(v->d) || isinf(v->d)) {
+                buf_putc(b, '"');
+                buf_puts(b, num);
+                buf_putc(b, '"');
+            } else {
+                buf_puts(b, num);
+            }
+            break;
+        case PB_TYPE_DOUBLE:
+            format_double(num, sizeof(num), v->d);
+            if (isnan(v->d) || isinf(v->d)) {
+                buf_putc(b, '"');
+                buf_puts(b, num);
+                buf_putc(b, '"');
+            } else {
+                buf_puts(b, num);
+            }
+            break;
+        case PB_TYPE_STRING:
+            json_emit_string_buf(b, v->s, v->slen);
+            break;
+        case PB_TYPE_BYTES:
+            buf_putc(b, '"');
+            base64_encode(b, v->s, v->slen);
+            buf_putc(b, '"');
+            break;
+        default:
+            buf_puts(b, "null");
+            break;
+    }
+}
+
+static void json_emit_message(Buf *b, PVal *msg, int pretty, int preserve_names, int level);
+
+static int json_field_visible(PbField *f, PFieldSlot *sl) {
+    if (sl->n == 0) return 0;
+    if (f->repeated) return 1;
+    PVal *v = sl->vals[0];
+    if (field_explicit_presence(f)) return 1;
+    return !pval_is_default(f, v);
+}
+
+static void json_emit_message(Buf *b, PVal *msg, int pretty, int preserve_names, int level) {
+    PbMessage *m = msg->desc;
+    int first = 1;
+    buf_putc(b, '{');
+    for (int si = 0; si < m->nfields; si++) {
+        int fi = m->sorted[si];
+        PbField *f = &m->fields[fi];
+        PFieldSlot *sl = &msg->slots[fi];
+        if (!json_field_visible(f, sl)) continue;
+        if (!first) buf_putc(b, ',');
+        if (pretty) {
+            buf_putc(b, '\n');
+            json_indent(b, pretty, level + 1);
+        }
+        first = 0;
+        const char *key = preserve_names ? f->name : f->json_name;
+        json_emit_string_buf(b, key, (int)strlen(key));
+        buf_puts(b, pretty ? ": " : ":");
+        if (f->repeated) {
+            buf_putc(b, '[');
+            for (int i = 0; i < sl->n; i++) {
+                if (i) buf_putc(b, ',');
+                if (pretty) {
+                    buf_putc(b, '\n');
+                    json_indent(b, pretty, level + 2);
+                }
+                if (f->type == PB_TYPE_MESSAGE) json_emit_message(b, sl->vals[i], pretty, preserve_names, level + 2);
+                else json_emit_pval_scalar(b, f, sl->vals[i]);
+            }
+            if (pretty && sl->n > 0) {
+                buf_putc(b, '\n');
+                json_indent(b, pretty, level + 1);
+            }
+            buf_putc(b, ']');
+        } else if (f->type == PB_TYPE_MESSAGE) {
+            json_emit_message(b, sl->vals[0], pretty, preserve_names, level + 1);
+        } else {
+            json_emit_pval_scalar(b, f, sl->vals[0]);
+        }
+    }
+    if (pretty && !first) {
+        buf_putc(b, '\n');
+        json_indent(b, pretty, level);
+    }
+    buf_putc(b, '}');
+}
+
+static void pval_to_json_buf(Buf *b, PVal *msg, int pretty, int preserve_names) {
+    json_emit_message(b, msg, pretty, preserve_names, 0);
+    if (pretty) buf_putc(b, '\n');
+}
+
+/* ------------------------------------------------------------------ */
+/* protoc-style text format output                                     */
+/* ------------------------------------------------------------------ */
+
+static void text_emit_escaped(Buf *b, const char *s, int n, int is_bytes) {
+    buf_putc(b, '"');
+    for (int i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        switch (c) {
+            case '"': buf_puts(b, "\\\""); break;
+            case '\\': buf_puts(b, "\\\\"); break;
+            case '\n': buf_puts(b, "\\n"); break;
+            case '\r': buf_puts(b, "\\r"); break;
+            case '\t': buf_puts(b, "\\t"); break;
+            default:
+                if (c >= 0x20 && c < 0x7f) {
+                    buf_putc(b, (char)c);
+                } else {
+                    char tmp[8];
+                    snprintf(tmp, sizeof(tmp), "\\%03o", c);
+                    buf_puts(b, tmp);
+                }
+                break;
+        }
+    }
+    buf_putc(b, '"');
+}
+
+static void text_indent(Buf *b, int level) {
+    for (int i = 0; i < level * 2; i++) buf_putc(b, ' ');
+}
+
+static void text_emit_message(Buf *b, PVal *msg, int level);
+
+static void text_emit_scalar(Buf *b, PbField *f, PVal *v) {
+    char num[64];
+    switch (f->type) {
+        case PB_TYPE_BOOL:
+            buf_puts(b, v->i ? "true" : "false");
+            break;
+        case PB_TYPE_INT32:
+        case PB_TYPE_SINT32:
+        case PB_TYPE_SFIXED32:
+        case PB_TYPE_INT64:
+        case PB_TYPE_SINT64:
+        case PB_TYPE_SFIXED64:
+            buf_putint(b, (long long)v->i);
+            break;
+        case PB_TYPE_UINT32:
+        case PB_TYPE_FIXED32:
+        case PB_TYPE_UINT64:
+        case PB_TYPE_FIXED64:
+            buf_putsize(b, (size_t)v->u);
+            break;
+        case PB_TYPE_ENUM: {
+            const char *ename = enum_name_by_number(f->enum_type, (int32_t)v->i);
+            if (ename) buf_puts(b, ename);
+            else buf_putint(b, (long long)v->i);
+            break;
+        }
+        case PB_TYPE_FLOAT:
+            format_float(num, sizeof(num), v->d);
+            if (isnan(v->d)) buf_puts(b, "nan");
+            else if (isinf(v->d)) buf_puts(b, v->d < 0 ? "-inf" : "inf");
+            else buf_puts(b, num);
+            break;
+        case PB_TYPE_DOUBLE:
+            if (isnan(v->d)) buf_puts(b, "nan");
+            else if (isinf(v->d)) buf_puts(b, v->d < 0 ? "-inf" : "inf");
+            else {
+                snprintf(num, sizeof(num), "%.17g", v->d);
+                buf_puts(b, num);
+            }
+            break;
+        case PB_TYPE_STRING:
+            text_emit_escaped(b, v->s, v->slen, 0);
+            break;
+        case PB_TYPE_BYTES:
+            text_emit_escaped(b, v->s, v->slen, 1);
+            break;
+        default:
+            break;
+    }
+}
+
+static void text_emit_message(Buf *b, PVal *msg, int level) {
+    PbMessage *m = msg->desc;
+    for (int si = 0; si < m->nfields; si++) {
+        int fi = m->sorted[si];
+        PbField *f = &m->fields[fi];
+        PFieldSlot *sl = &msg->slots[fi];
+        if (sl->n == 0) continue;
+        if (f->repeated) {
+            for (int i = 0; i < sl->n; i++) {
+                text_indent(b, level);
+                buf_puts(b, f->name);
+                if (f->type == PB_TYPE_MESSAGE) {
+                    buf_puts(b, " {\n");
+                    text_emit_message(b, sl->vals[i], level + 1);
+                    text_indent(b, level);
+                    buf_puts(b, "}\n");
+                } else {
+                    buf_putc(b, ':');
+                    buf_putc(b, ' ');
+                    text_emit_scalar(b, f, sl->vals[i]);
+                    buf_putc(b, '\n');
+                }
+            }
+        } else {
+            PVal *v = sl->vals[0];
+            if (!field_explicit_presence(f) && pval_is_default(f, v)) continue;
+            text_indent(b, level);
+            buf_puts(b, f->name);
+            if (f->type == PB_TYPE_MESSAGE) {
+                buf_puts(b, " {\n");
+                text_emit_message(b, v, level + 1);
+                text_indent(b, level);
+                buf_puts(b, "}\n");
+            } else {
+                buf_putc(b, ':');
+                buf_putc(b, ' ');
+                text_emit_scalar(b, f, v);
+                buf_putc(b, '\n');
+            }
+        }
+    }
+}
+
+static void pval_to_text_buf(Buf *b, PVal *msg) {
+    text_emit_message(b, msg, 0);
+}
+
+#endif

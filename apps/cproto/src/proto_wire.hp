@@ -1,0 +1,691 @@
+/*
+ * cproto — protocol buffers wire format and dynamic message tree.
+ *
+ * Wire types: 0 varint, 1 fixed64, 2 length-delimited, 5 fixed32.
+ * Scalar encoding follows proto3: negative int32/enum values are
+ * sign-extended to 64 bits and written as 10-byte varints; sint32/sint64 use
+ * zigzag; repeated packable fields are packed unless [packed = false].
+ * Decoders accept both packed and unpacked repeated fields.
+ */
+#ifndef PROTO_WIRE_HP
+#define PROTO_WIRE_HP
+
+#include "proto_schema.hp"
+
+/* ------------------------------------------------------------------ */
+/* wire primitives                                                     */
+/* ------------------------------------------------------------------ */
+
+static int wire_varint_size(uint64_t v) {
+    int n = 1;
+    while (v >= 0x80u) { v >>= 7; n++; }
+    return n;
+}
+
+static void wire_put_varint(Buf *b, uint64_t v) {
+    unsigned char tmp[10];
+    int n = 0;
+    while (v >= 0x80u) {
+        tmp[n++] = (unsigned char)((v & 0x7fu) | 0x80u);
+        v >>= 7;
+    }
+    tmp[n++] = (unsigned char)v;
+    buf_putn(b, (const char *)tmp, n);
+}
+
+/* returns 1 on success, 0 on truncated/overlong varint */
+static int wire_get_varint(const uint8_t *p, size_t len, size_t *pos, uint64_t *out) {
+    uint64_t result = 0;
+    int shift = 0;
+    size_t i = *pos;
+    while (i < len) {
+        uint8_t byte = p[i++];
+        if (shift == 63 && byte > 1) return 0;
+        result |= (uint64_t)(byte & 0x7fu) << shift;
+        if ((byte & 0x80u) == 0) {
+            *pos = i;
+            *out = result;
+            return 1;
+        }
+        shift += 7;
+        if (shift >= 70) return 0;
+    }
+    return 0;
+}
+
+static uint32_t zigzag_encode32(int32_t v) {
+    return ((uint32_t)v << 1) ^ (uint32_t)(v >> 31);
+}
+
+static int32_t zigzag_decode32(uint32_t v) {
+    return (int32_t)((v >> 1) ^ (uint32_t)(-(int32_t)(v & 1u)));
+}
+
+static uint64_t zigzag_encode64(int64_t v) {
+    return ((uint64_t)v << 1) ^ (uint64_t)(v >> 63);
+}
+
+static int64_t zigzag_decode64(uint64_t v) {
+    return (int64_t)((v >> 1) ^ (uint64_t)(-(int64_t)(v & 1u)));
+}
+
+static void wire_put_fixed32(Buf *b, uint32_t v) {
+    char tmp[4];
+    tmp[0] = (char)(v & 0xffu);
+    tmp[1] = (char)((v >> 8) & 0xffu);
+    tmp[2] = (char)((v >> 16) & 0xffu);
+    tmp[3] = (char)((v >> 24) & 0xffu);
+    buf_putn(b, tmp, 4);
+}
+
+static void wire_put_fixed64(Buf *b, uint64_t v) {
+    char tmp[8];
+    for (int i = 0; i < 8; i++) tmp[i] = (char)((v >> (i * 8)) & 0xffu);
+    buf_putn(b, tmp, 8);
+}
+
+static uint32_t wire_read_fixed32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint64_t wire_read_fixed64(const uint8_t *p) {
+    uint64_t v = 0;
+    for (int i = 0; i < 8; i++) v |= (uint64_t)p[i] << (i * 8);
+    return v;
+}
+
+static uint32_t float_to_bits(float f) {
+    uint32_t u = 0;
+    memcpy(&u, &f, 4);
+    return u;
+}
+
+static float bits_to_float(uint32_t u) {
+    float f = 0.0f;
+    memcpy(&f, &u, 4);
+    return f;
+}
+
+static uint64_t double_to_bits(double d) {
+    uint64_t u = 0;
+    memcpy(&u, &d, 8);
+    return u;
+}
+
+static double bits_to_double(uint64_t u) {
+    double d = 0.0;
+    memcpy(&d, &u, 8);
+    return d;
+}
+
+static int pb_utf8_valid(const char *s, int len) {
+    int i = 0;
+    while (i < len) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < 0x80) { i++; continue; }
+        int extra;
+        unsigned int cp;
+        if ((c & 0xe0) == 0xc0) { extra = 1; cp = c & 0x1fu; }
+        else if ((c & 0xf0) == 0xe0) { extra = 2; cp = c & 0x0fu; }
+        else if ((c & 0xf8) == 0xf0) { extra = 3; cp = c & 0x07u; }
+        else return 0;
+        if (i + extra >= len) return 0;
+        for (int k = 1; k <= extra; k++) {
+            unsigned char cc = (unsigned char)s[i + k];
+            if ((cc & 0xc0) != 0x80) return 0;
+            cp = (cp << 6) | (cc & 0x3fu);
+        }
+        if (extra == 1 && cp < 0x80) return 0;
+        if (extra == 2 && cp < 0x800) return 0;
+        if (extra == 3 && cp < 0x10000) return 0;
+        if (cp > 0x10ffff) return 0;
+        if (cp >= 0xd800 && cp <= 0xdfff) return 0;
+        i += extra + 1;
+    }
+    return 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* dynamic values                                                      */
+/* ------------------------------------------------------------------ */
+
+typedef enum {
+    PV_NULL = 0, PV_BOOL, PV_INT, PV_UINT, PV_DOUBLE, PV_STR, PV_BYTES, PV_MSG
+} PValKind;
+
+typedef struct PVal PVal;
+
+typedef struct {
+    int present;
+    PVal **vals;
+    int n;
+    int cap;
+} PFieldSlot;
+
+struct PVal {
+    int kind;
+    int64_t i;
+    uint64_t u;
+    double d;
+    char *s;
+    int slen;
+    PbMessage *desc;
+    PFieldSlot *slots;
+};
+
+static PVal *pval_new(PbArena *a, int kind) {
+    PVal *v = (PVal *)arena_alloc(a, sizeof(PVal));
+    memset(v, 0, sizeof(PVal));
+    v->kind = kind;
+    return v;
+}
+
+static PVal *pval_bool(PbArena *a, int b) {
+    PVal *v = pval_new(a, PV_BOOL);
+    v->i = b ? 1 : 0;
+    return v;
+}
+
+static PVal *pval_int(PbArena *a, int64_t x) {
+    PVal *v = pval_new(a, PV_INT);
+    v->i = x;
+    return v;
+}
+
+static PVal *pval_uint(PbArena *a, uint64_t x) {
+    PVal *v = pval_new(a, PV_UINT);
+    v->u = x;
+    return v;
+}
+
+static PVal *pval_double(PbArena *a, double d) {
+    PVal *v = pval_new(a, PV_DOUBLE);
+    v->d = d;
+    return v;
+}
+
+static PVal *pval_str(PbArena *a, int kind, const char *s, int len) {
+    PVal *v = pval_new(a, kind);
+    v->s = arena_strndup(a, s, len);
+    v->slen = len;
+    return v;
+}
+
+static PVal *pval_msg(PbArena *a, PbMessage *desc) {
+    PVal *v = pval_new(a, PV_MSG);
+    v->desc = desc;
+    int n = desc->nfields > 0 ? desc->nfields : 1;
+    v->slots = (PFieldSlot *)arena_alloc(a, sizeof(PFieldSlot) * (size_t)n);
+    if (desc->nfields > 0) memset(v->slots, 0, sizeof(PFieldSlot) * (size_t)desc->nfields);
+    return v;
+}
+
+static void pslot_push(PbArena *a, PFieldSlot *slot, PVal *v) {
+    if (slot->n == slot->cap) {
+        int nc = slot->cap ? slot->cap * 2 : 2;
+        PVal **nv = (PVal **)arena_alloc(a, sizeof(PVal *) * (size_t)nc);
+        if (slot->n) memcpy(nv, slot->vals, sizeof(PVal *) * (size_t)slot->n);
+        slot->vals = nv;
+        slot->cap = nc;
+    }
+    slot->vals[slot->n++] = v;
+    slot->present = 1;
+}
+
+static void pslot_clear(PFieldSlot *slot) {
+    slot->n = 0;
+    slot->present = 0;
+}
+
+static PbField *pmsg_field_by_number(PbMessage *m, int number) {
+    int lo = 0, hi = m->nfields - 1;
+    while (lo <= hi) {
+        int mid = (lo + hi) / 2;
+        PbField *f = &m->fields[m->sorted[mid]];
+        if (f->number == number) return f;
+        if (f->number < number) lo = mid + 1;
+        else hi = mid - 1;
+    }
+    return nullptr;
+}
+
+static PbField *pmsg_field_by_name(PbMessage *m, const char *name, int by_json) {
+    for (int i = 0; i < m->nfields; i++) {
+        PbField *f = &m->fields[i];
+        if (by_json) {
+            if (pb_streq(f->json_name, name)) return f;
+        } else {
+            if (pb_streq(f->name, name)) return f;
+        }
+    }
+    return nullptr;
+}
+
+/* the current single value of a singular field, or NULL */
+static PVal *pmsg_get(PVal *m, PbField *f) {
+    PFieldSlot *slot = &m->slots[f->id];
+    if (slot->n == 0) return nullptr;
+    return slot->vals[0];
+}
+
+/* clear the other members of a oneof (if any) */
+static void pmsg_clear_oneof(PVal *m, PbField *f) {
+    if (f->oneof_index < 0) return;
+    PbMessage *d = m->desc;
+    for (int i = 0; i < d->nfields; i++) {
+        if (i != f->id && d->fields[i].oneof_index == f->oneof_index) {
+            pslot_clear(&m->slots[i]);
+        }
+    }
+}
+
+/* replace the value of a singular field (returns the slot) */
+static PFieldSlot *pmsg_set_single(PbArena *a, PVal *m, PbField *f, PVal *v) {
+    pmsg_clear_oneof(m, f);
+    PFieldSlot *slot = &m->slots[f->id];
+    slot->n = 0;
+    pslot_push(a, slot, v);
+    return slot;
+}
+
+/* append to a repeated field (returns the slot) */
+static PFieldSlot *pmsg_add_repeated(PbArena *a, PVal *m, PbField *f, PVal *v) {
+    PFieldSlot *slot = &m->slots[f->id];
+    pslot_push(a, slot, v);
+    return slot;
+}
+
+/* default value test for implicit-presence scalar fields */
+static int pval_is_default(PbField *f, PVal *v) {
+    switch (f->type) {
+        case PB_TYPE_DOUBLE:
+        case PB_TYPE_FLOAT: return v->kind == PV_DOUBLE && v->d == 0.0;
+        case PB_TYPE_UINT32:
+        case PB_TYPE_UINT64:
+        case PB_TYPE_FIXED32:
+        case PB_TYPE_FIXED64: return v->kind == PV_UINT && v->u == 0;
+        case PB_TYPE_BOOL: return v->kind == PV_BOOL && v->i == 0;
+        case PB_TYPE_STRING:
+        case PB_TYPE_BYTES: return v->slen == 0;
+        case PB_TYPE_MESSAGE: return 0;
+        default: return v->kind == PV_INT && v->i == 0;
+    }
+}
+
+static int field_explicit_presence(PbField *f) {
+    return f->proto3_optional || f->oneof_index >= 0 || f->type == PB_TYPE_MESSAGE;
+}
+
+/* ------------------------------------------------------------------ */
+/* encoding                                                            */
+/* ------------------------------------------------------------------ */
+
+static void wire_put_tag(Buf *b, int number, int wire_type) {
+    wire_put_varint(b, ((uint64_t)(uint32_t)number << 3) | (uint64_t)wire_type);
+}
+
+/* append a scalar value without a tag (also used for packed payloads) */
+static void enc_scalar_payload(Buf *b, PbField *f, PVal *v, PbError *e) {
+    switch (f->type) {
+        case PB_TYPE_INT32:
+        case PB_TYPE_ENUM:
+            wire_put_varint(b, (uint64_t)(int64_t)(int32_t)v->i);
+            break;
+        case PB_TYPE_INT64:
+            wire_put_varint(b, (uint64_t)v->i);
+            break;
+        case PB_TYPE_UINT32:
+            wire_put_varint(b, (uint64_t)(uint32_t)v->u);
+            break;
+        case PB_TYPE_UINT64:
+            wire_put_varint(b, v->u);
+            break;
+        case PB_TYPE_SINT32:
+            wire_put_varint(b, (uint64_t)zigzag_encode32((int32_t)v->i));
+            break;
+        case PB_TYPE_SINT64:
+            wire_put_varint(b, zigzag_encode64(v->i));
+            break;
+        case PB_TYPE_BOOL:
+            wire_put_varint(b, v->i ? 1u : 0u);
+            break;
+        case PB_TYPE_FIXED32:
+            wire_put_fixed32(b, (uint32_t)v->u);
+            break;
+        case PB_TYPE_SFIXED32:
+            wire_put_fixed32(b, (uint32_t)(int32_t)v->i);
+            break;
+        case PB_TYPE_FLOAT:
+            wire_put_fixed32(b, float_to_bits((float)v->d));
+            break;
+        case PB_TYPE_FIXED64:
+            wire_put_fixed64(b, v->u);
+            break;
+        case PB_TYPE_SFIXED64:
+            wire_put_fixed64(b, (uint64_t)v->i);
+            break;
+        case PB_TYPE_DOUBLE:
+            wire_put_fixed64(b, double_to_bits(v->d));
+            break;
+        default:
+            if (e) err_setf("internal: enc_scalar_payload on type %s", pb_type_name(f->type));
+            break;
+    }
+}
+
+static void enc_message(PbArena *a, Buf *out, PVal *msg, PbError *e);
+
+static void enc_field_value(PbArena *a, Buf *out, PbField *f, PVal *v, PbError *e) {
+    if (f->type == PB_TYPE_MESSAGE) {
+        Buf tmp;
+        buf_init(&tmp);
+        enc_message(a, &tmp, v, e);
+        wire_put_tag(out, f->number, 2);
+        wire_put_varint(out, (uint64_t)tmp.n);
+        buf_append(out, &tmp);
+        buf_free(&tmp);
+        return;
+    }
+    if (f->type == PB_TYPE_STRING || f->type == PB_TYPE_BYTES) {
+        wire_put_tag(out, f->number, 2);
+        wire_put_varint(out, (uint64_t)v->slen);
+        if (v->slen > 0) buf_putn(out, v->s, v->slen);
+        return;
+    }
+    wire_put_tag(out, f->number, pb_type_wire_type(f->type));
+    enc_scalar_payload(out, f, v, e);
+}
+
+static void enc_message(PbArena *a, Buf *out, PVal *msg, PbError *e) {
+    PbMessage *m = msg->desc;
+    for (int si = 0; si < m->nfields; si++) {
+        int fi = m->sorted[si];
+        PbField *f = &m->fields[fi];
+        PFieldSlot *sl = &msg->slots[fi];
+        if (sl->n == 0) continue;
+        if (f->repeated) {
+            if (f->packed) {
+                Buf tmp;
+                buf_init(&tmp);
+                for (int i = 0; i < sl->n; i++) enc_scalar_payload(&tmp, f, sl->vals[i], e);
+                if (tmp.n > 0) {
+                    wire_put_tag(out, f->number, 2);
+                    wire_put_varint(out, (uint64_t)tmp.n);
+                    buf_append(out, &tmp);
+                }
+                buf_free(&tmp);
+            } else {
+                for (int i = 0; i < sl->n; i++) enc_field_value(a, out, f, sl->vals[i], e);
+            }
+        } else {
+            PVal *v = sl->vals[0];
+            if (!field_explicit_presence(f) && pval_is_default(f, v)) continue;
+            enc_field_value(a, out, f, v, e);
+        }
+    }
+}
+
+/* encode a message tree into out (appends) */
+static void wire_encode_message(PbArena *a, Buf *out, PVal *msg) {
+    enc_message(a, out, msg, &g_err);
+}
+
+/* returns the encoded size of a message without building the bytes */
+static size_t wire_message_size(PVal *msg);
+
+static size_t scalar_payload_size(PbField *f, PVal *v) {
+    switch (f->type) {
+        case PB_TYPE_INT32:
+        case PB_TYPE_ENUM: return (size_t)wire_varint_size((uint64_t)(int64_t)(int32_t)v->i);
+        case PB_TYPE_INT64: return (size_t)wire_varint_size((uint64_t)v->i);
+        case PB_TYPE_UINT32: return (size_t)wire_varint_size((uint64_t)(uint32_t)v->u);
+        case PB_TYPE_UINT64: return (size_t)wire_varint_size(v->u);
+        case PB_TYPE_SINT32: return (size_t)wire_varint_size((uint64_t)zigzag_encode32((int32_t)v->i));
+        case PB_TYPE_SINT64: return (size_t)wire_varint_size(zigzag_encode64(v->i));
+        case PB_TYPE_BOOL: return 1;
+        case PB_TYPE_FIXED32:
+        case PB_TYPE_SFIXED32:
+        case PB_TYPE_FLOAT: return 4;
+        case PB_TYPE_FIXED64:
+        case PB_TYPE_SFIXED64:
+        case PB_TYPE_DOUBLE: return 8;
+        default: return 0;
+    }
+}
+
+static size_t field_value_size(PVal *v, PbField *f) {
+    if (f->type == PB_TYPE_MESSAGE) return wire_message_size(v);
+    if (f->type == PB_TYPE_STRING || f->type == PB_TYPE_BYTES) return (size_t)v->slen;
+    return scalar_payload_size(f, v);
+}
+
+static size_t wire_message_size(PVal *msg) {
+    PbMessage *m = msg->desc;
+    size_t total = 0;
+    for (int si = 0; si < m->nfields; si++) {
+        int fi = m->sorted[si];
+        PbField *f = &m->fields[fi];
+        PFieldSlot *sl = &msg->slots[fi];
+        if (sl->n == 0) continue;
+        if (f->repeated) {
+            if (f->packed) {
+                size_t payload = 0;
+                for (int i = 0; i < sl->n; i++) payload += scalar_payload_size(f, sl->vals[i]);
+                total += (size_t)wire_varint_size(((uint64_t)(uint32_t)f->number << 3) | 2u) + (size_t)wire_varint_size((uint64_t)payload) + payload;
+            } else {
+                int nt = pb_type_wire_type(f->type);
+                for (int i = 0; i < sl->n; i++) {
+                    size_t psz = field_value_size(sl->vals[i], f);
+                    total += (size_t)wire_varint_size(((uint64_t)(uint32_t)f->number << 3) | (uint64_t)nt);
+                    if (nt == 2) total += (size_t)wire_varint_size((uint64_t)psz);
+                    total += psz;
+                }
+            }
+        } else {
+            PVal *v = sl->vals[0];
+            if (!field_explicit_presence(f) && pval_is_default(f, v)) continue;
+            int nt = pb_type_wire_type(f->type);
+            size_t psz = field_value_size(v, f);
+            total += (size_t)wire_varint_size(((uint64_t)(uint32_t)f->number << 3) | (uint64_t)nt);
+            if (nt == 2) total += (size_t)wire_varint_size((uint64_t)psz);
+            total += psz;
+        }
+    }
+    return total;
+}
+
+/* ------------------------------------------------------------------ */
+/* decoding                                                            */
+/* ------------------------------------------------------------------ */
+
+static const uint8_t *g_dec_base = nullptr;
+static size_t g_dec_len = 0;
+static int g_dec_line = 0;
+
+static int dec_fail(const char *msg) {
+    err_setf("wire decode at byte %zu: %s", g_dec_len, msg);
+    return 0;
+}
+
+static int dec_fail_off(size_t pos, const char *msg) {
+    err_setf("wire decode at byte %zu: %s", pos, msg);
+    return 0;
+}
+
+/* skip an unknown field; advances *pos */
+static int dec_skip_unknown(const uint8_t *p, size_t len, size_t *pos, int wire_type) {
+    if (wire_type == 0) {
+        uint64_t v = 0;
+        if (!wire_get_varint(p, len, pos, &v)) return dec_fail_off(*pos, "truncated varint in unknown field");
+        return 1;
+    }
+    if (wire_type == 1) {
+        if (*pos + 8 > len) return dec_fail_off(*pos, "truncated fixed64 in unknown field");
+        *pos += 8;
+        return 1;
+    }
+    if (wire_type == 5) {
+        if (*pos + 4 > len) return dec_fail_off(*pos, "truncated fixed32 in unknown field");
+        *pos += 4;
+        return 1;
+    }
+    if (wire_type == 2) {
+        uint64_t n = 0;
+        if (!wire_get_varint(p, len, pos, &n)) return dec_fail_off(*pos, "truncated length in unknown field");
+        if (n > (uint64_t)(len - *pos)) return dec_fail_off(*pos, "length-delimited unknown field exceeds input");
+        *pos += (size_t)n;
+        return 1;
+    }
+    return dec_fail_off(*pos, "unsupported wire type in unknown field (groups are not supported)");
+}
+
+/* returns 0 on error */
+static int decode_scalar(PbArena *a, const uint8_t *p, size_t len, size_t *pos, PbField *f, int wire_type, PVal **out) {
+    int nt = pb_type_wire_type(f->type);
+    if (wire_type != nt) {
+        err_setf("wire type %d does not match field '%s' (expected %d)", wire_type, f->name, nt);
+        return 0;
+    }
+    size_t start = *pos;
+    if (nt == 0) {
+        uint64_t u = 0;
+        if (!wire_get_varint(p, len, pos, &u)) return dec_fail_off(start, "truncated or overlong varint");
+        switch (f->type) {
+            case PB_TYPE_INT32: *out = pval_int(a, (int64_t)(int32_t)(uint32_t)(u & 0xffffffffu)); break;
+            case PB_TYPE_INT64: *out = pval_int(a, (int64_t)u); break;
+            case PB_TYPE_UINT32: *out = pval_uint(a, (uint64_t)(uint32_t)(u & 0xffffffffu)); break;
+            case PB_TYPE_UINT64: *out = pval_uint(a, u); break;
+            case PB_TYPE_SINT32: *out = pval_int(a, (int64_t)zigzag_decode32((uint32_t)(u & 0xffffffffu))); break;
+            case PB_TYPE_SINT64: *out = pval_int(a, zigzag_decode64(u)); break;
+            case PB_TYPE_BOOL: *out = pval_bool(a, u != 0); break;
+            case PB_TYPE_ENUM: *out = pval_int(a, (int64_t)(int32_t)(uint32_t)(u & 0xffffffffu)); break;
+            default: return dec_fail_off(start, "internal: unexpected varint type");
+        }
+        return 1;
+    }
+    if (nt == 1) {
+        if (*pos + 8 > len) return dec_fail_off(start, "truncated fixed64");
+        uint64_t u = wire_read_fixed64(p + *pos);
+        *pos += 8;
+        switch (f->type) {
+            case PB_TYPE_FIXED64: *out = pval_uint(a, u); break;
+            case PB_TYPE_SFIXED64: *out = pval_int(a, (int64_t)u); break;
+            case PB_TYPE_DOUBLE: *out = pval_double(a, bits_to_double(u)); break;
+            default: return dec_fail_off(start, "internal: unexpected fixed64 type");
+        }
+        return 1;
+    }
+    if (nt == 5) {
+        if (*pos + 4 > len) return dec_fail_off(start, "truncated fixed32");
+        uint32_t u = wire_read_fixed32(p + *pos);
+        *pos += 4;
+        switch (f->type) {
+            case PB_TYPE_FIXED32: *out = pval_uint(a, (uint64_t)u); break;
+            case PB_TYPE_SFIXED32: *out = pval_int(a, (int64_t)(int32_t)u); break;
+            case PB_TYPE_FLOAT: *out = pval_double(a, (double)bits_to_float(u)); break;
+            default: return dec_fail_off(start, "internal: unexpected fixed32 type");
+        }
+        return 1;
+    }
+    return dec_fail_off(start, "internal: unexpected scalar wire type");
+}
+
+static int dec_message_into(PbArena *a, PVal *msg, const uint8_t *p, size_t len);
+
+static int dec_message_into(PbArena *a, PVal *msg, const uint8_t *p, size_t len) {
+    PbMessage *m = msg->desc;
+    size_t pos = 0;
+    while (pos < len) {
+        size_t tagpos = pos;
+        uint64_t key = 0;
+        if (!wire_get_varint(p, len, &pos, &key)) return dec_fail_off(tagpos, "truncated tag varint");
+        int wire_type = (int)(key & 7u);
+        uint64_t fnum64 = key >> 3;
+        if (fnum64 == 0 || fnum64 > 536870911u) return dec_fail_off(tagpos, "invalid field number 0 in tag");
+        int fnum = (int)fnum64;
+        PbField *f = pmsg_field_by_number(m, fnum);
+        if (!f) {
+            if (!dec_skip_unknown(p, len, &pos, wire_type)) return 0;
+            continue;
+        }
+        if (f->type == PB_TYPE_MESSAGE) {
+            if (wire_type != 2) {
+                err_setf("wire type %d does not match message field '%s' (expected 2)", wire_type, f->name);
+                return 0;
+            }
+            uint64_t n = 0;
+            if (!wire_get_varint(p, len, &pos, &n)) return dec_fail_off(pos, "truncated submessage length");
+            if (n > (uint64_t)(len - pos)) return dec_fail_off(pos, "submessage length exceeds input");
+            if (f->repeated) {
+                PVal *sub = pval_msg(a, f->msg_type);
+                if (!dec_message_into(a, sub, p + pos, (size_t)n)) return 0;
+                pmsg_add_repeated(a, msg, f, sub);
+            } else {
+                PVal *cur = pmsg_get(msg, f);
+                if (cur) {
+                    /* protobuf merge semantics: repeated occurrences merge */
+                    if (!dec_message_into(a, cur, p + pos, (size_t)n)) return 0;
+                } else {
+                    PVal *sub = pval_msg(a, f->msg_type);
+                    if (!dec_message_into(a, sub, p + pos, (size_t)n)) return 0;
+                    pmsg_set_single(a, msg, f, sub);
+                }
+            }
+            pos += (size_t)n;
+            continue;
+        }
+        if (f->type == PB_TYPE_STRING || f->type == PB_TYPE_BYTES) {
+            if (wire_type != 2) {
+                err_setf("wire type %d does not match field '%s' (expected 2)", wire_type, f->name);
+                return 0;
+            }
+            uint64_t n = 0;
+            if (!wire_get_varint(p, len, &pos, &n)) return dec_fail_off(pos, "truncated string length");
+            if (n > (uint64_t)(len - pos)) return dec_fail_off(pos, "string/bytes length exceeds input");
+            if (f->type == PB_TYPE_STRING && !pb_utf8_valid((const char *)(p + pos), (int)n)) {
+                err_setf("invalid UTF-8 in string field '%s'", f->name);
+                return 0;
+            }
+            PVal *v = pval_str(a, f->type == PB_TYPE_STRING ? PV_STR : PV_BYTES, (const char *)(p + pos), (int)n);
+            if (f->repeated) pmsg_add_repeated(a, msg, f, v);
+            else pmsg_set_single(a, msg, f, v);
+            pos += (size_t)n;
+            continue;
+        }
+        /* scalar / enum */
+        if (f->repeated && pb_type_is_packable(f->type) && wire_type == 2 && pb_type_wire_type(f->type) != 2) {
+            uint64_t n = 0;
+            if (!wire_get_varint(p, len, &pos, &n)) return dec_fail_off(pos, "truncated packed length");
+            if (n > (uint64_t)(len - pos)) return dec_fail_off(pos, "packed payload exceeds input");
+            size_t subpos = pos;
+            size_t subend = pos + (size_t)n;
+            int nat = pb_type_wire_type(f->type);
+            while (subpos < subend) {
+                PVal *v = nullptr;
+                if (!decode_scalar(a, p, subend, &subpos, f, nat, &v)) return 0;
+                pmsg_add_repeated(a, msg, f, v);
+            }
+            if (subpos != subend) return dec_fail_off(subpos, "packed payload length mismatch");
+            pos = subend;
+            continue;
+        }
+        PVal *v = nullptr;
+        if (!decode_scalar(a, p, len, &pos, f, wire_type, &v)) return 0;
+        if (f->repeated) pmsg_add_repeated(a, msg, f, v);
+        else pmsg_set_single(a, msg, f, v);
+    }
+    return 1;
+}
+
+/* decode bytes into a fresh message value; NULL on error (g_err set) */
+static PVal *wire_decode_message(PbArena *a, PbMessage *desc, const uint8_t *p, size_t len) {
+    err_clear();
+    PVal *msg = pval_msg(a, desc);
+    g_dec_len = len;
+    g_dec_line = 0;
+    (void)g_dec_base;
+    if (!dec_message_into(a, msg, p, len)) return nullptr;
+    return msg;
+}
+
+#endif

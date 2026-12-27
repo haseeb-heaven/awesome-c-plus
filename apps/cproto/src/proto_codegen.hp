@@ -1,0 +1,1251 @@
+/*
+ * cproto — C+ code generator.
+ *
+ * `cproto compile schema.proto --out DIR` writes <base>.pb.hp (struct
+ * definitions, accessors and size/encode/decode prototypes plus a small
+ * static wire runtime) and <base>.pb.cp (encoders, decoders, free and field
+ * accessors). The generated C+ is plain C-compatible code with no dependency
+ * beyond the standard library.
+ */
+#ifndef PROTO_CODEGEN_HP
+#define PROTO_CODEGEN_HP
+
+#include "proto_json.hp"
+
+static void cg_emitf(Buf *b, const char *fmt, ...) {
+    char tmp[4096];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(tmp, sizeof(tmp), fmt, ap);
+    va_end(ap);
+    buf_puts(b, tmp);
+}
+
+static int cg_is_keyword(const char *s) {
+    static const char *kw[] = {
+        "auto", "break", "case", "char", "const", "continue", "default", "do",
+        "double", "else", "enum", "extern", "float", "for", "goto", "if",
+        "inline", "int", "long", "register", "restrict", "return", "short",
+        "signed", "sizeof", "static", "struct", "switch", "typedef", "union",
+        "unsigned", "void", "volatile", "while", "bool", "true", "false",
+        "class", "new", "delete", "this", "template", "operator", "namespace",
+        "using", "public", "private", "protected", "virtual", "friend", "nullptr",
+        nullptr
+    };
+    for (int i = 0; kw[i]; i++) {
+        if (pb_streq(kw[i], s)) return 1;
+    }
+    return 0;
+}
+
+/* C identifier: keywords get a trailing underscore */
+static void cg_ident(const char *s, char *out, size_t cap) {
+    snprintf(out, cap, "%s%s", s, cg_is_keyword(s) ? "_" : "");
+}
+
+static void cg_snake(const char *s, char *out, size_t cap) {
+    size_t j = 0;
+    for (size_t i = 0; s[i] && j + 2 < cap; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (isupper(c)) {
+            if (i > 0 && j > 0 && out[j - 1] != '_') out[j++] = '_';
+            out[j++] = (char)tolower(c);
+        } else {
+            out[j++] = (char)c;
+        }
+    }
+    out[j] = '\0';
+}
+
+static void cg_upper(const char *s, char *out, size_t cap) {
+    char sn[256];
+    cg_snake(s, sn, sizeof(sn));
+    size_t j = 0;
+    for (size_t i = 0; sn[i] && j + 1 < cap; i++) out[j++] = (char)toupper((unsigned char)sn[i]);
+    out[j] = '\0';
+}
+
+static void cg_msg_cname(PbMessage *m, char *out, size_t cap) {
+    if (m->parent) {
+        char pn[256];
+        cg_msg_cname(m->parent, pn, sizeof(pn));
+        snprintf(out, cap, "%s_%s", pn, m->name);
+    } else {
+        snprintf(out, cap, "%s", m->name);
+    }
+}
+
+static void cg_enum_cname(PbEnum *e, PbMessage *parent, char *out, size_t cap) {
+    if (parent) {
+        char pn[256];
+        cg_msg_cname(parent, pn, sizeof(pn));
+        snprintf(out, cap, "%s_%s", pn, e->name);
+    } else {
+        snprintf(out, cap, "%s", e->name);
+    }
+}
+
+static void cg_prefix(PbMessage *m, char *out, size_t cap) {
+    char cn[256];
+    cg_msg_cname(m, cn, sizeof(cn));
+    char sn[224];
+    cg_snake(cn, sn, sizeof(sn));
+    snprintf(out, cap, "%s_", sn);
+}
+
+/* enum typedef name lookup: enums are stored with full names; find parent message */
+static PbMessage *cg_enum_parent(PbSchema *s, PbEnum *e) {
+    for (int i = 0; i < s->nmessages; i++) {
+        PbMessage *m = s->messages[i];
+        for (int k = 0; k < m->nenums; k++) {
+            if (m->enums[k] == e) return m;
+        }
+    }
+    return nullptr;
+}
+
+static void cg_enum_type(PbSchema *s, PbEnum *e, char *out, size_t cap) {
+    cg_enum_cname(e, cg_enum_parent(s, e), out, cap);
+}
+
+static void cg_field_base_type(PbSchema *s, PbField *f, char *out, size_t cap) {
+    switch (f->type) {
+        case PB_TYPE_DOUBLE: snprintf(out, cap, "double"); break;
+        case PB_TYPE_FLOAT: snprintf(out, cap, "float"); break;
+        case PB_TYPE_INT32:
+        case PB_TYPE_SINT32:
+        case PB_TYPE_SFIXED32: snprintf(out, cap, "int32_t"); break;
+        case PB_TYPE_UINT32:
+        case PB_TYPE_FIXED32: snprintf(out, cap, "uint32_t"); break;
+        case PB_TYPE_INT64:
+        case PB_TYPE_SINT64:
+        case PB_TYPE_SFIXED64: snprintf(out, cap, "int64_t"); break;
+        case PB_TYPE_UINT64:
+        case PB_TYPE_FIXED64: snprintf(out, cap, "uint64_t"); break;
+        case PB_TYPE_BOOL: snprintf(out, cap, "int"); break;
+        case PB_TYPE_STRING: snprintf(out, cap, "char *"); break;
+        case PB_TYPE_BYTES: snprintf(out, cap, "CprotoBytes"); break;
+        case PB_TYPE_ENUM: cg_enum_type(s, f->enum_type, out, cap); break;
+        case PB_TYPE_MESSAGE: {
+            char cn[256];
+            cg_msg_cname(f->msg_type, cn, sizeof(cn));
+            snprintf(out, cap, "%s *", cn);
+            break;
+        }
+        default: snprintf(out, cap, "int"); break;
+    }
+}
+
+static void cg_enum_const(PbSchema *s, PbEnum *e, const char *valname, char *out, size_t cap) {
+    char tn[256];
+    cg_enum_cname(e, cg_enum_parent(s, e), tn, sizeof(tn));
+    char up[256];
+    cg_upper(tn, up, sizeof(up));
+    char vn[128];
+    cg_ident(valname, vn, sizeof(vn));
+    snprintf(out, cap, "%s_%s", up, vn);
+}
+
+static void cg_oneof_enum(PbMessage *m, const char *oneof, char *out, size_t cap) {
+    char cn[256];
+    cg_msg_cname(m, cn, sizeof(cn));
+    char os[128];
+    cg_ident(oneof, os, sizeof(os));
+    snprintf(out, cap, "%s_%s_case", cn, os);
+}
+
+static void cg_oneof_const(PbMessage *m, const char *oneof, const char *suffix, char *out, size_t cap) {
+    char cn[256];
+    cg_msg_cname(m, cn, sizeof(cn));
+    char up[256];
+    cg_upper(cn, up, sizeof(up));
+    char os[128];
+    cg_snake(oneof, os, sizeof(os));
+    char oup[128];
+    size_t j = 0;
+    for (size_t i = 0; os[i] && j + 1 < sizeof(oup); i++) oup[j++] = (char)toupper((unsigned char)os[i]);
+    oup[j] = '\0';
+    snprintf(out, cap, "%s_%s_%s", up, oup, suffix);
+}
+
+/* runtime helpers emitted into every generated header */
+static const char *CG_RUNTIME =
+    "#define CPB_UNUSED(x) ((void)(x))\n"
+    "static size_t cpb_varint_size(uint64_t v) {\n"
+    "    size_t n = 1;\n"
+    "    while (v >= 0x80u) { v >>= 7; n++; }\n"
+    "    return n;\n"
+    "}\n"
+    "static size_t cpb_put_varint(uint8_t *p, uint64_t v) {\n"
+    "    size_t n = 0;\n"
+    "    while (v >= 0x80u) { p[n++] = (uint8_t)((v & 0x7fu) | 0x80u); v >>= 7; }\n"
+    "    p[n++] = (uint8_t)v;\n"
+    "    return n;\n"
+    "}\n"
+    "static int cpb_get_varint(const uint8_t *p, size_t len, size_t *pos, uint64_t *out) {\n"
+    "    uint64_t r = 0;\n"
+    "    int shift = 0;\n"
+    "    size_t i = *pos;\n"
+    "    while (i < len) {\n"
+    "        uint8_t b = p[i++];\n"
+    "        if (shift == 63 && b > 1) return 0;\n"
+    "        r |= (uint64_t)(b & 0x7fu) << shift;\n"
+    "        if ((b & 0x80u) == 0) { *pos = i; *out = r; return 1; }\n"
+    "        shift += 7;\n"
+    "        if (shift >= 70) return 0;\n"
+    "    }\n"
+    "    return 0;\n"
+    "}\n"
+    "static size_t cpb_put_tag(uint8_t *p, int number, int wire) {\n"
+    "    return cpb_put_varint(p, ((uint64_t)(uint32_t)number << 3) | (uint64_t)wire);\n"
+    "}\n"
+    "static size_t cpb_put_fixed32(uint8_t *p, uint32_t v) {\n"
+    "    p[0] = (uint8_t)(v & 0xffu); p[1] = (uint8_t)((v >> 8) & 0xffu);\n"
+    "    p[2] = (uint8_t)((v >> 16) & 0xffu); p[3] = (uint8_t)((v >> 24) & 0xffu);\n"
+    "    return 4;\n"
+    "}\n"
+    "static size_t cpb_put_fixed64(uint8_t *p, uint64_t v) {\n"
+    "    for (int i = 0; i < 8; i++) p[i] = (uint8_t)((v >> (i * 8)) & 0xffu);\n"
+    "    return 8;\n"
+    "}\n"
+    "static uint32_t cpb_get_fixed32(const uint8_t *p) {\n"
+    "    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);\n"
+    "}\n"
+    "static uint64_t cpb_get_fixed64(const uint8_t *p) {\n"
+    "    uint64_t v = 0;\n"
+    "    for (int i = 0; i < 8; i++) v |= (uint64_t)p[i] << (i * 8);\n"
+    "    return v;\n"
+    "}\n"
+    "static uint32_t cpb_zz32(int32_t v) { return ((uint32_t)v << 1) ^ (uint32_t)(v >> 31); }\n"
+    "static int32_t cpb_unzz32(uint32_t v) { return (int32_t)((v >> 1) ^ (uint32_t)(-(int32_t)(v & 1u))); }\n"
+    "static uint64_t cpb_zz64(int64_t v) { return ((uint64_t)v << 1) ^ (uint64_t)(v >> 63); }\n"
+    "static int64_t cpb_unzz64(uint64_t v) { return (int64_t)((v >> 1) ^ (uint64_t)(-(int64_t)(v & 1u))); }\n"
+    "static float cpb_f32from(uint32_t u) { float f = 0.0f; memcpy(&f, &u, 4); return f; }\n"
+    "static double cpb_f64from(uint64_t u) { double d = 0.0; memcpy(&d, &u, 8); return d; }\n"
+    "static int cpb_skip_field(const uint8_t *p, size_t len, size_t *pos, int wire) {\n"
+    "    if (wire == 0) { uint64_t v = 0; return cpb_get_varint(p, len, pos, &v); }\n"
+    "    if (wire == 1) { if (*pos + 8 > len) return 0; *pos += 8; return 1; }\n"
+    "    if (wire == 5) { if (*pos + 4 > len) return 0; *pos += 4; return 1; }\n"
+    "    if (wire == 2) {\n"
+    "        uint64_t n = 0;\n"
+    "        if (!cpb_get_varint(p, len, pos, &n)) return 0;\n"
+    "        if (n > (uint64_t)(len - *pos)) return 0;\n"
+    "        *pos += (size_t)n; return 1;\n"
+    "    }\n"
+    "    return 0;\n"
+    "}\n"
+    "static int cpb_grow(void **arr, size_t *cap, size_t need, size_t item) {\n"
+    "    if (need <= *cap) return 1;\n"
+    "    size_t nc = *cap ? *cap * 2 : 8;\n"
+    "    while (nc < need) nc *= 2;\n"
+    "    void *np = malloc(nc * item);\n"
+    "    if (!np) return 0;\n"
+    "    if (*arr) { if (*cap > 0) memcpy(np, *arr, (*cap) * item); free(*arr); }\n"
+    "    *arr = np; *cap = nc; return 1;\n"
+    "}\n"
+    "static char *cpb_strdup(const char *s) {\n"
+    "    if (!s) return nullptr;\n"
+    "    size_t n = strlen(s);\n"
+    "    char *q = (char *)malloc(n + 1);\n"
+    "    if (!q) return nullptr;\n"
+    "    memcpy(q, s, n + 1);\n"
+    "    return q;\n"
+    "}\n"
+    "static uint8_t *cpb_dup_bytes(const uint8_t *p, size_t n) {\n"
+    "    if (!p || n == 0) return nullptr;\n"
+    "    uint8_t *q = (uint8_t *)malloc(n);\n"
+    "    if (!q) return nullptr;\n"
+    "    memcpy(q, p, n);\n"
+    "    return q;\n"
+    "}\n"
+    "static void cpb_set_str(char **dst, const char *v) {\n"
+    "    char *s = cpb_strdup(v);\n"
+    "    if (!s && v) return;\n"
+    "    if (*dst) free(*dst);\n"
+    "    *dst = s;\n"
+    "}\n"
+    "static void cpb_set_bytes(CprotoBytes *dst, const uint8_t *p, size_t n) {\n"
+    "    uint8_t *q = cpb_dup_bytes(p, n);\n"
+    "    if (n > 0 && !q) return;\n"
+    "    if (dst->p) free(dst->p);\n"
+    "    dst->p = q;\n"
+    "    dst->n = q ? n : 0;\n"
+    "}\n";
+
+/* ------------------------------------------------------------------ */
+/* header emission                                                     */
+/* ------------------------------------------------------------------ */
+
+static void cg_emit_struct(Buf *b, PbSchema *s, PbMessage *m) {
+    char tn[256], pfx[256];
+    cg_msg_cname(m, tn, sizeof(tn));
+    cg_prefix(m, pfx, sizeof(pfx));
+    cg_emitf(b, "struct %s {\n", tn);
+    for (int i = 0; i < m->nfields; i++) {
+        PbField *f = &m->fields[i];
+        char fn[128];
+        cg_ident(f->name, fn, sizeof(fn));
+        if (f->oneof_index >= 0) continue; /* emitted inside the union below */
+        char ty[256];
+        if (f->repeated) {
+            if (f->type == PB_TYPE_MESSAGE || f->type == PB_TYPE_STRING || f->type == PB_TYPE_BYTES) {
+                if (f->type == PB_TYPE_STRING) cg_emitf(b, "    char **%s;\n", fn);
+                else if (f->type == PB_TYPE_BYTES) cg_emitf(b, "    CprotoBytes *%s;\n", fn);
+                else {
+                    char cn[256];
+                    cg_msg_cname(f->msg_type, cn, sizeof(cn));
+                    cg_emitf(b, "    %s *%s;\n", cn, fn);
+                }
+            } else {
+                cg_field_base_type(s, f, ty, sizeof(ty));
+                cg_emitf(b, "    %s *%s;\n", ty, fn);
+            }
+            cg_emitf(b, "    size_t %s_len;\n    size_t %s_cap;\n", fn, fn);
+        } else {
+            cg_field_base_type(s, f, ty, sizeof(ty));
+            cg_emitf(b, "    %s %s;\n", ty, fn);
+            if (f->proto3_optional && f->type != PB_TYPE_MESSAGE) {
+                cg_emitf(b, "    int has_%s;\n", fn);
+            }
+        }
+    }
+    for (int o = 0; o < m->noneofs; o++) {
+        char on[128];
+        cg_ident(m->oneof_names[o], on, sizeof(on));
+        char etn[256];
+        cg_oneof_enum(m, m->oneof_names[o], etn, sizeof(etn));
+        cg_emitf(b, "    %s %s_case;\n", etn, on);
+        cg_emitf(b, "    union {\n");
+        for (int i = 0; i < m->nfields; i++) {
+            PbField *f = &m->fields[i];
+            if (f->oneof_index != o) continue;
+            char fn[128], ty[256];
+            cg_ident(f->name, fn, sizeof(fn));
+            cg_field_base_type(s, f, ty, sizeof(ty));
+            cg_emitf(b, "        %s %s;\n", ty, fn);
+        }
+        cg_emitf(b, "    } %s;\n", on);
+    }
+    cg_emitf(b, "};\n\n");
+    (void)pfx;
+}
+
+static void cg_emit_header(PbSchema *s, Buf *h) {
+    const char *base = strrchr(s->file_name, '/');
+    base = base ? base + 1 : s->file_name;
+    char stem[200];
+    snprintf(stem, sizeof(stem), "%s", base);
+    char *dot = strrchr(stem, '.');
+    if (dot) *dot = '\0';
+    char guard[256];
+    cg_upper(stem, guard, sizeof(guard));
+    size_t gl = strlen(guard);
+    for (size_t i = 0; i < gl; i++) {
+        if (!isalnum((unsigned char)guard[i])) guard[i] = '_';
+    }
+    cg_emitf(h, "/* Generated by cproto %s from %s. Do not edit by hand. */\n", CPROTO_VERSION, s->file_name);
+    cg_emitf(h, "#ifndef %s_PB_HP\n#define %s_PB_HP\n\n", guard, guard);
+    cg_emitf(h, "#include <stdint.h>\n#include <stddef.h>\n#include <stdlib.h>\n#include <string.h>\n\n");
+    cg_emitf(h, "typedef struct { uint8_t *p; size_t n; } CprotoBytes;\n\n");
+    buf_puts(h, CG_RUNTIME);
+    buf_puts(h, "\n");
+    /* forward declarations */
+    for (int i = 0; i < s->nmessages; i++) {
+        char cn[256];
+        cg_msg_cname(s->messages[i], cn, sizeof(cn));
+        cg_emitf(h, "typedef struct %s %s;\n", cn, cn);
+    }
+    buf_putc(h, '\n');
+    /* enums */
+    for (int i = 0; i < s->nenums; i++) {
+        PbEnum *e = s->enums[i];
+        char tn[256];
+        cg_enum_type(s, e, tn, sizeof(tn));
+        cg_emitf(h, "typedef enum %s {\n", tn);
+        for (int k = 0; k < e->nvals; k++) {
+            char cn[256];
+            cg_enum_const(s, e, e->vals[k].name, cn, sizeof(cn));
+            cg_emitf(h, "    %s = %d%s\n", cn, e->vals[k].number, k + 1 < e->nvals ? "," : "");
+        }
+        cg_emitf(h, "} %s;\n\n", tn);
+    }
+    /* oneof case enums */
+    for (int i = 0; i < s->nmessages; i++) {
+        PbMessage *m = s->messages[i];
+        for (int o = 0; o < m->noneofs; o++) {
+            char etn[256];
+            cg_oneof_enum(m, m->oneof_names[o], etn, sizeof(etn));
+            cg_emitf(h, "typedef enum %s {\n", etn);
+            char cn[256];
+            cg_oneof_const(m, m->oneof_names[o], "NONE", cn, sizeof(cn));
+            cg_emitf(h, "    %s = 0,\n", cn);
+            for (int i2 = 0; i2 < m->nfields; i2++) {
+                PbField *f = &m->fields[i2];
+                if (f->oneof_index != o) continue;
+                char fup[128];
+                cg_upper(f->name, fup, sizeof(fup));
+                cg_oneof_const(m, m->oneof_names[o], fup, cn, sizeof(cn));
+                cg_emitf(h, "    %s = %d,\n", cn, f->number);
+            }
+            cg_emitf(h, "} %s;\n\n", etn);
+        }
+    }
+    /* structs */
+    for (int i = 0; i < s->nmessages; i++) cg_emit_struct(h, s, s->messages[i]);
+    /* prototypes */
+    buf_puts(h, "/* lifecycle, wire size, encode/decode */\n");
+    for (int i = 0; i < s->nmessages; i++) {
+        PbMessage *m = s->messages[i];
+        char tn[256], pfx[256];
+        cg_msg_cname(m, tn, sizeof(tn));
+        cg_prefix(m, pfx, sizeof(pfx));
+        cg_emitf(h, "void %sfree(%s *m);\n", pfx, tn);
+        cg_emitf(h, "size_t %sencoded_size(const %s *m);\n", pfx, tn);
+        cg_emitf(h, "size_t %sencode(const %s *m, uint8_t *out, size_t cap);\n", pfx, tn);
+        cg_emitf(h, "int %sdecode(%s *m, const uint8_t *buf, size_t len);\n", pfx, tn);
+    }
+    buf_puts(h, "\n/* field accessors */\n");
+    for (int i = 0; i < s->nmessages; i++) {
+        PbMessage *m = s->messages[i];
+        char tn[256], pfx[256];
+        cg_msg_cname(m, tn, sizeof(tn));
+        cg_prefix(m, pfx, sizeof(pfx));
+        for (int o = 0; o < m->noneofs; o++) {
+            char etn[256];
+            cg_oneof_enum(m, m->oneof_names[o], etn, sizeof(etn));
+            char on[128];
+            cg_ident(m->oneof_names[o], on, sizeof(on));
+            cg_emitf(h, "%s %swhich_%s(const %s *m);\n", etn, pfx, on, tn);
+        }
+        for (int j = 0; j < m->nfields; j++) {
+            PbField *f = &m->fields[j];
+            char fn[128], ty[256];
+            cg_ident(f->name, fn, sizeof(fn));
+            cg_field_base_type(s, f, ty, sizeof(ty));
+            if (f->repeated) {
+                cg_emitf(h, "size_t %s%s_count(const %s *m);\n", pfx, fn, tn);
+                if (f->type == PB_TYPE_MESSAGE) {
+                    char cn[256];
+                    cg_msg_cname(f->msg_type, cn, sizeof(cn));
+                    cg_emitf(h, "const %s *%s%s_at(const %s *m, size_t i);\n", cn, pfx, fn, tn);
+                    cg_emitf(h, "%s *%sadd_%s(%s *m);\n", cn, pfx, fn, tn);
+                } else if (f->type == PB_TYPE_STRING) {
+                    cg_emitf(h, "const char *%s%s_at(const %s *m, size_t i);\n", pfx, fn, tn);
+                    cg_emitf(h, "void %sadd_%s(%s *m, const char *v);\n", pfx, fn, tn);
+                } else if (f->type == PB_TYPE_BYTES) {
+                    cg_emitf(h, "CprotoBytes %s%s_at(const %s *m, size_t i);\n", pfx, fn, tn);
+                    cg_emitf(h, "void %sadd_%s(%s *m, const uint8_t *p, size_t n);\n", pfx, fn, tn);
+                } else {
+                    cg_emitf(h, "%s %s%s_at(const %s *m, size_t i);\n", ty, pfx, fn, tn);
+                    cg_emitf(h, "void %sadd_%s(%s *m, %s v);\n", pfx, fn, tn, ty);
+                }
+                cg_emitf(h, "void %sclear_%s(%s *m);\n", pfx, fn, tn);
+                continue;
+            }
+            if (f->type == PB_TYPE_MESSAGE) {
+                char cn[256];
+                cg_msg_cname(f->msg_type, cn, sizeof(cn));
+                cg_emitf(h, "const %s *%sget_%s(const %s *m);\n", cn, pfx, fn, tn);
+                cg_emitf(h, "%s *%smutable_%s(%s *m);\n", cn, pfx, fn, tn);
+                cg_emitf(h, "void %sclear_%s(%s *m);\n", pfx, fn, tn);
+                continue;
+            }
+            /* scalar / string / bytes / enum */
+            if (f->type == PB_TYPE_STRING) {
+                cg_emitf(h, "const char *%sget_%s(const %s *m);\n", pfx, fn, tn);
+                cg_emitf(h, "void %sset_%s(%s *m, const char *v);\n", pfx, fn, tn);
+            } else if (f->type == PB_TYPE_BYTES) {
+                cg_emitf(h, "CprotoBytes %sget_%s(const %s *m);\n", pfx, fn, tn);
+                cg_emitf(h, "void %sset_%s(%s *m, const uint8_t *p, size_t n);\n", pfx, fn, tn);
+            } else {
+                cg_emitf(h, "%s %sget_%s(const %s *m);\n", ty, pfx, fn, tn);
+                cg_emitf(h, "void %sset_%s(%s *m, %s v);\n", pfx, fn, tn, ty);
+            }
+            if (f->proto3_optional || f->oneof_index >= 0) {
+                cg_emitf(h, "int %shas_%s(const %s *m);\n", pfx, fn, tn);
+                cg_emitf(h, "void %sclear_%s(%s *m);\n", pfx, fn, tn);
+            }
+        }
+    }
+    cg_emitf(h, "\n#endif\n");
+}
+
+/* ------------------------------------------------------------------ */
+/* source emission helpers                                             */
+/* ------------------------------------------------------------------ */
+
+static void cg_member_name(PbSchema *s, PbMessage *m, PbField *f, char *out, size_t cap) {
+    (void)s;
+    char fn[128];
+    cg_ident(f->name, fn, sizeof(fn));
+    if (f->oneof_index >= 0) {
+        char on[128];
+        cg_ident(m->oneof_names[f->oneof_index], on, sizeof(on));
+        snprintf(out, cap, "%s.%s", on, fn);
+    } else {
+        snprintf(out, cap, "%s", fn);
+    }
+}
+
+/* payload size expression for an element value expression `v` */
+static void cg_size_expr(PbSchema *s, PbField *f, const char *v, char *out, size_t cap) {
+    switch (f->type) {
+        case PB_TYPE_BOOL: snprintf(out, cap, "((%s) ? 1 : 0)", v); break;
+        case PB_TYPE_INT32:
+        case PB_TYPE_ENUM: snprintf(out, cap, "(uint64_t)(int64_t)(int32_t)(%s)", v); break;
+        case PB_TYPE_INT64: snprintf(out, cap, "(uint64_t)(%s)", v); break;
+        case PB_TYPE_UINT32: snprintf(out, cap, "(uint64_t)(uint32_t)(%s)", v); break;
+        case PB_TYPE_UINT64: snprintf(out, cap, "(uint64_t)(%s)", v); break;
+        case PB_TYPE_SINT32: snprintf(out, cap, "(uint64_t)cpb_zz32((int32_t)(%s))", v); break;
+        case PB_TYPE_SINT64: snprintf(out, cap, "cpb_zz64((int64_t)(%s))", v); break;
+        case PB_TYPE_STRING: snprintf(out, cap, "strlen(%s)", v); break;
+        case PB_TYPE_BYTES: snprintf(out, cap, "(%s).n", v); break;
+        case PB_TYPE_MESSAGE: {
+            char sub[256], spfx[256];
+            cg_msg_cname(f->msg_type, sub, sizeof(sub));
+            PbMessage *sm = f->msg_type;
+            cg_prefix(sm, spfx, sizeof(spfx));
+            snprintf(out, cap, "%sencoded_size(%s)", spfx, v);
+            (void)sub;
+            break;
+        }
+        default: snprintf(out, cap, "4"); break; /* fixed32/float */
+    }
+    (void)s;
+}
+
+static int cg_fixed_size(PbField *f) {
+    if (f->type == PB_TYPE_FLOAT || f->type == PB_TYPE_FIXED32 || f->type == PB_TYPE_SFIXED32) return 4;
+    if (f->type == PB_TYPE_DOUBLE || f->type == PB_TYPE_FIXED64 || f->type == PB_TYPE_SFIXED64) return 8;
+    return 0;
+}
+
+/* write one scalar value (no tag) into `out + n`, updating n */
+static void cg_emit_write_scalar(Buf *b, PbField *f, const char *v) {
+    switch (f->type) {
+        case PB_TYPE_BOOL:
+            cg_emitf(b, "n += cpb_put_varint(out + n, (%s) ? 1u : 0u);\n", v);
+            break;
+        case PB_TYPE_INT32:
+        case PB_TYPE_ENUM:
+            cg_emitf(b, "n += cpb_put_varint(out + n, (uint64_t)(int64_t)(int32_t)(%s));\n", v);
+            break;
+        case PB_TYPE_INT64:
+            cg_emitf(b, "n += cpb_put_varint(out + n, (uint64_t)(%s));\n", v);
+            break;
+        case PB_TYPE_UINT32:
+            cg_emitf(b, "n += cpb_put_varint(out + n, (uint64_t)(uint32_t)(%s));\n", v);
+            break;
+        case PB_TYPE_UINT64:
+            cg_emitf(b, "n += cpb_put_varint(out + n, (uint64_t)(%s));\n", v);
+            break;
+        case PB_TYPE_SINT32:
+            cg_emitf(b, "n += cpb_put_varint(out + n, (uint64_t)cpb_zz32((int32_t)(%s)));\n", v);
+            break;
+        case PB_TYPE_SINT64:
+            cg_emitf(b, "n += cpb_put_varint(out + n, cpb_zz64((int64_t)(%s)));\n", v);
+            break;
+        case PB_TYPE_FIXED32:
+            cg_emitf(b, "n += cpb_put_fixed32(out + n, (uint32_t)(%s));\n", v);
+            break;
+        case PB_TYPE_SFIXED32:
+            cg_emitf(b, "n += cpb_put_fixed32(out + n, (uint32_t)(int32_t)(%s));\n", v);
+            break;
+        case PB_TYPE_FLOAT:
+            cg_emitf(b, "{ float fv = (float)(%s); uint32_t fb = 0; memcpy(&fb, &fv, 4); n += cpb_put_fixed32(out + n, fb); }\n", v);
+            break;
+        case PB_TYPE_FIXED64:
+            cg_emitf(b, "n += cpb_put_fixed64(out + n, (uint64_t)(%s));\n", v);
+            break;
+        case PB_TYPE_SFIXED64:
+            cg_emitf(b, "n += cpb_put_fixed64(out + n, (uint64_t)(int64_t)(%s));\n", v);
+            break;
+        case PB_TYPE_DOUBLE:
+            cg_emitf(b, "{ double dv = (double)(%s); uint64_t db = 0; memcpy(&db, &dv, 8); n += cpb_put_fixed64(out + n, db); }\n", v);
+            break;
+        default:
+            break;
+    }
+}
+
+/* read one scalar element from (buf, end, pos) and store the C value expression in `out` */
+static void cg_emit_read_scalar(PbSchema *s, Buf *b, PbField *f, const char *end_expr, const char *pos_expr, const char *valname, const char *indent) {
+    int wire = pb_type_wire_type(f->type);
+    if (wire == 0) {
+        cg_emitf(b, "%suint64_t %s_u = 0;\n", indent, valname);
+        cg_emitf(b, "%sif (!cpb_get_varint(buf, %s, &%s, &%s_u)) goto fail;\n", indent, end_expr, pos_expr, valname);
+        switch (f->type) {
+            case PB_TYPE_INT32: cg_emitf(b, "%sint32_t %s = (int32_t)(uint32_t)(%s_u & 0xffffffffu);\n", indent, valname, valname); break;
+            case PB_TYPE_INT64: cg_emitf(b, "%sint64_t %s = (int64_t)%s_u;\n", indent, valname, valname); break;
+            case PB_TYPE_UINT32: cg_emitf(b, "%suint32_t %s = (uint32_t)(%s_u & 0xffffffffu);\n", indent, valname, valname); break;
+            case PB_TYPE_UINT64: cg_emitf(b, "%suint64_t %s = %s_u;\n", indent, valname, valname); break;
+            case PB_TYPE_SINT32: cg_emitf(b, "%sint32_t %s = cpb_unzz32((uint32_t)(%s_u & 0xffffffffu));\n", indent, valname, valname); break;
+            case PB_TYPE_SINT64: cg_emitf(b, "%sint64_t %s = cpb_unzz64(%s_u);\n", indent, valname, valname); break;
+            case PB_TYPE_BOOL: cg_emitf(b, "%sint %s = (%s_u != 0) ? 1 : 0;\n", indent, valname, valname); break;
+            case PB_TYPE_ENUM: {
+                char et[256];
+                cg_enum_type(s, f->enum_type, et, sizeof(et));
+                cg_emitf(b, "%s%s %s = (%s)(int32_t)(uint32_t)(%s_u & 0xffffffffu);\n", indent, et, valname, et, valname);
+                break;
+            }
+            default: cg_emitf(b, "%sint32_t %s = (int32_t)%s_u;\n", indent, valname, valname); break;
+        }
+    } else if (wire == 5) {
+        cg_emitf(b, "%sif (%s + 4 > %s) goto fail;\n", indent, pos_expr, end_expr);
+        cg_emitf(b, "%suint32_t %s_b = cpb_get_fixed32(buf + %s);\n", indent, valname, pos_expr);
+        cg_emitf(b, "%s%s += 4;\n", indent, pos_expr);
+        switch (f->type) {
+            case PB_TYPE_FIXED32: cg_emitf(b, "%suint32_t %s = %s_b;\n", indent, valname, valname); break;
+            case PB_TYPE_SFIXED32: cg_emitf(b, "%sint32_t %s = (int32_t)%s_b;\n", indent, valname, valname); break;
+            case PB_TYPE_FLOAT: cg_emitf(b, "%sfloat %s = cpb_f32from(%s_b);\n", indent, valname, valname); break;
+            default: break;
+        }
+    } else {
+        cg_emitf(b, "%sif (%s + 8 > %s) goto fail;\n", indent, pos_expr, end_expr);
+        cg_emitf(b, "%suint64_t %s_b = cpb_get_fixed64(buf + %s);\n", indent, valname, pos_expr);
+        cg_emitf(b, "%s%s += 8;\n", indent, pos_expr);
+        switch (f->type) {
+            case PB_TYPE_FIXED64: cg_emitf(b, "%suint64_t %s = %s_b;\n", indent, valname, valname); break;
+            case PB_TYPE_SFIXED64: cg_emitf(b, "%sint64_t %s = (int64_t)%s_b;\n", indent, valname, valname); break;
+            case PB_TYPE_DOUBLE: cg_emitf(b, "%sdouble %s = cpb_f64from(%s_b);\n", indent, valname, valname); break;
+            default: break;
+        }
+    }
+}
+
+static void cg_presence_cond(Buf *b, PbMessage *m, PbField *f, const char *prefix_var) {
+    /* writes a C boolean expression for whether the singular field is present */
+    char mem[256];
+    cg_member_name(nullptr, m, f, mem, sizeof(mem));
+    if (f->oneof_index >= 0) {
+        char fup[128], cn[256], oid[128];
+        cg_upper(f->name, fup, sizeof(fup));
+        cg_oneof_const(m, m->oneof_names[f->oneof_index], fup, cn, sizeof(cn));
+        cg_ident(m->oneof_names[f->oneof_index], oid, sizeof(oid));
+        cg_emitf(b, "%s->%s_case == %s", prefix_var, oid, cn);
+        return;
+    }
+    if (f->type == PB_TYPE_MESSAGE || f->type == PB_TYPE_STRING) {
+        cg_emitf(b, "%s->%s != nullptr", prefix_var, mem);
+        return;
+    }
+    if (f->proto3_optional) {
+        cg_emitf(b, "%s->has_%s", prefix_var, mem);
+        return;
+    }
+    if (f->type == PB_TYPE_BYTES) {
+        cg_emitf(b, "%s->%s.n != 0", prefix_var, mem);
+        return;
+    }
+    cg_emitf(b, "%s->%s != 0", prefix_var, mem);
+}
+
+static void cg_emit_size_fn(Buf *b, PbSchema *s, PbMessage *m) {
+    char tn[256], pfx[256];
+    cg_msg_cname(m, tn, sizeof(tn));
+    cg_prefix(m, pfx, sizeof(pfx));
+    cg_emitf(b, "size_t %sencoded_size(const %s *m) {\n", pfx, tn);
+    cg_emitf(b, "    size_t total = 0;\n");
+    for (int i = 0; i < m->nfields; i++) {
+        PbField *f = &m->fields[i];
+        int wt = pb_type_wire_type(f->type);
+        int tag = wire_varint_size(((uint64_t)(uint32_t)f->number << 3) | (uint64_t)wt);
+        char mem[256], vexpr[384];
+        cg_member_name(nullptr, m, f, mem, sizeof(mem));
+        if (f->repeated) {
+            cg_emitf(b, "    if (m->%s_len > 0) {\n", mem);
+            if (f->packed) {
+                cg_emitf(b, "        size_t payload = 0;\n");
+                cg_emitf(b, "        for (size_t i = 0; i < m->%s_len; i++) {\n", mem);
+                snprintf(vexpr, sizeof(vexpr), "m->%s[i]", mem);
+                if (cg_fixed_size(f)) {
+                    cg_emitf(b, "            payload += %d;\n", cg_fixed_size(f));
+                } else {
+                    char ex[512];
+                    cg_size_expr(s, f, vexpr, ex, sizeof(ex));
+                    cg_emitf(b, "            payload += cpb_varint_size(%s);\n", ex);
+                }
+                cg_emitf(b, "        }\n");
+                cg_emitf(b, "        total += %d + cpb_varint_size((uint64_t)payload) + payload;\n", tag);
+            } else if (f->type == PB_TYPE_MESSAGE) {
+                char spfx[256];
+                cg_prefix(f->msg_type, spfx, sizeof(spfx));
+                cg_emitf(b, "        for (size_t i = 0; i < m->%s_len; i++) {\n", mem);
+                cg_emitf(b, "            size_t l = %sencoded_size(&m->%s[i]);\n", spfx, mem);
+                cg_emitf(b, "            total += %d + cpb_varint_size((uint64_t)l) + l;\n", tag);
+                cg_emitf(b, "        }\n");
+            } else if (f->type == PB_TYPE_STRING) {
+                cg_emitf(b, "        for (size_t i = 0; i < m->%s_len; i++) {\n", mem);
+                cg_emitf(b, "            size_t l = strlen(m->%s[i]);\n", mem);
+                cg_emitf(b, "            total += %d + cpb_varint_size((uint64_t)l) + l;\n", tag);
+                cg_emitf(b, "        }\n");
+            } else if (f->type == PB_TYPE_BYTES) {
+                cg_emitf(b, "        for (size_t i = 0; i < m->%s_len; i++) {\n", mem);
+                cg_emitf(b, "            size_t l = m->%s[i].n;\n", mem);
+                cg_emitf(b, "            total += %d + cpb_varint_size((uint64_t)l) + l;\n", tag);
+                cg_emitf(b, "        }\n");
+            } else {
+                cg_emitf(b, "        for (size_t i = 0; i < m->%s_len; i++) {\n", mem);
+                snprintf(vexpr, sizeof(vexpr), "m->%s[i]", mem);
+                char ex[512];
+                cg_size_expr(s, f, vexpr, ex, sizeof(ex));
+                cg_emitf(b, "            total += %d + cpb_varint_size(%s);\n", tag, ex);
+                cg_emitf(b, "        }\n");
+            }
+            cg_emitf(b, "    }\n");
+        } else {
+            cg_emitf(b, "    if (");
+            cg_presence_cond(b, m, f, "m");
+            cg_emitf(b, ") {\n");
+            if (f->type == PB_TYPE_MESSAGE) {
+                char spfx[256];
+                cg_prefix(f->msg_type, spfx, sizeof(spfx));
+                cg_emitf(b, "        size_t l = %sencoded_size(m->%s);\n", spfx, mem);
+                cg_emitf(b, "        total += %d + cpb_varint_size((uint64_t)l) + l;\n", tag);
+            } else if (f->type == PB_TYPE_STRING) {
+                cg_emitf(b, "        size_t l = strlen(m->%s);\n", mem);
+                cg_emitf(b, "        total += %d + cpb_varint_size((uint64_t)l) + l;\n", tag);
+            } else if (f->type == PB_TYPE_BYTES) {
+                cg_emitf(b, "        size_t l = m->%s.n;\n", mem);
+                cg_emitf(b, "        total += %d + cpb_varint_size((uint64_t)l) + l;\n", tag);
+            } else {
+                int fixed = cg_fixed_size(f);
+                if (fixed) {
+                    cg_emitf(b, "        total += %d + %d;\n", tag, fixed);
+                } else {
+                    snprintf(vexpr, sizeof(vexpr), "m->%s", mem);
+                    char ex[512];
+                    cg_size_expr(s, f, vexpr, ex, sizeof(ex));
+                    cg_emitf(b, "        total += %d + cpb_varint_size(%s);\n", tag, ex);
+                }
+            }
+            cg_emitf(b, "    }\n");
+        }
+    }
+    cg_emitf(b, "    return total;\n}\n\n");
+}
+
+static void cg_emit_encode_fn(Buf *b, PbSchema *s, PbMessage *m) {
+    char tn[256], pfx[256];
+    cg_msg_cname(m, tn, sizeof(tn));
+    cg_prefix(m, pfx, sizeof(pfx));
+    cg_emitf(b, "size_t %sencode(const %s *m, uint8_t *out, size_t cap) {\n", pfx, tn);
+    cg_emitf(b, "    size_t need = %sencoded_size(m);\n", pfx);
+    cg_emitf(b, "    if (need > cap) return 0;\n");
+    cg_emitf(b, "    size_t n = 0;\n");
+    for (int i = 0; i < m->nfields; i++) {
+        PbField *f = &m->fields[i];
+        int wt = pb_type_wire_type(f->type);
+        char mem[256], vexpr[384];
+        cg_member_name(nullptr, m, f, mem, sizeof(mem));
+        if (f->repeated) {
+            cg_emitf(b, "    if (m->%s_len > 0) {\n", mem);
+            if (f->packed) {
+                cg_emitf(b, "        size_t payload = 0;\n");
+                cg_emitf(b, "        for (size_t i = 0; i < m->%s_len; i++) {\n", mem);
+                snprintf(vexpr, sizeof(vexpr), "m->%s[i]", mem);
+                if (cg_fixed_size(f)) {
+                    cg_emitf(b, "            payload += %d;\n", cg_fixed_size(f));
+                } else {
+                    char ex[512];
+                    cg_size_expr(s, f, vexpr, ex, sizeof(ex));
+                    cg_emitf(b, "            payload += cpb_varint_size(%s);\n", ex);
+                }
+                cg_emitf(b, "        }\n");
+                cg_emitf(b, "        n += cpb_put_tag(out + n, %d, 2);\n", f->number);
+                cg_emitf(b, "        n += cpb_put_varint(out + n, (uint64_t)payload);\n");
+                cg_emitf(b, "        for (size_t i = 0; i < m->%s_len; i++) {\n", mem);
+                cg_emit_write_scalar(b, f, vexpr);
+                cg_emitf(b, "        }\n");
+            } else if (f->type == PB_TYPE_MESSAGE) {
+                char spfx[256];
+                cg_prefix(f->msg_type, spfx, sizeof(spfx));
+                cg_emitf(b, "        for (size_t i = 0; i < m->%s_len; i++) {\n", mem);
+                cg_emitf(b, "            size_t l = %sencoded_size(&m->%s[i]);\n", spfx, mem);
+                cg_emitf(b, "            n += cpb_put_tag(out + n, %d, 2);\n", f->number);
+                cg_emitf(b, "            n += cpb_put_varint(out + n, (uint64_t)l);\n");
+                cg_emitf(b, "            n += %sencode(&m->%s[i], out + n, cap - n);\n", spfx, mem);
+                cg_emitf(b, "        }\n");
+            } else if (f->type == PB_TYPE_STRING) {
+                cg_emitf(b, "        for (size_t i = 0; i < m->%s_len; i++) {\n", mem);
+                cg_emitf(b, "            size_t l = strlen(m->%s[i]);\n", mem);
+                cg_emitf(b, "            n += cpb_put_tag(out + n, %d, 2);\n", f->number);
+                cg_emitf(b, "            n += cpb_put_varint(out + n, (uint64_t)l);\n");
+                cg_emitf(b, "            if (l > 0) memcpy(out + n, m->%s[i], l);\n", mem);
+                cg_emitf(b, "            n += l;\n");
+                cg_emitf(b, "        }\n");
+            } else if (f->type == PB_TYPE_BYTES) {
+                cg_emitf(b, "        for (size_t i = 0; i < m->%s_len; i++) {\n", mem);
+                cg_emitf(b, "            size_t l = m->%s[i].n;\n", mem);
+                cg_emitf(b, "            n += cpb_put_tag(out + n, %d, 2);\n", f->number);
+                cg_emitf(b, "            n += cpb_put_varint(out + n, (uint64_t)l);\n");
+                cg_emitf(b, "            if (l > 0) memcpy(out + n, m->%s[i].p, l);\n", mem);
+                cg_emitf(b, "            n += l;\n");
+                cg_emitf(b, "        }\n");
+            } else {
+                snprintf(vexpr, sizeof(vexpr), "m->%s[i]", mem);
+                cg_emitf(b, "        for (size_t i = 0; i < m->%s_len; i++) {\n", mem);
+                cg_emitf(b, "            n += cpb_put_tag(out + n, %d, %d);\n", f->number, wt);
+                cg_emit_write_scalar(b, f, vexpr);
+                cg_emitf(b, "        }\n");
+            }
+            cg_emitf(b, "    }\n");
+        } else {
+            cg_emitf(b, "    if (");
+            cg_presence_cond(b, m, f, "m");
+            cg_emitf(b, ") {\n");
+            if (f->type == PB_TYPE_MESSAGE) {
+                char spfx[256];
+                cg_prefix(f->msg_type, spfx, sizeof(spfx));
+                cg_emitf(b, "        size_t l = %sencoded_size(m->%s);\n", spfx, mem);
+                cg_emitf(b, "        n += cpb_put_tag(out + n, %d, 2);\n", f->number);
+                cg_emitf(b, "        n += cpb_put_varint(out + n, (uint64_t)l);\n");
+                cg_emitf(b, "        n += %sencode(m->%s, out + n, cap - n);\n", spfx, mem);
+            } else if (f->type == PB_TYPE_STRING) {
+                cg_emitf(b, "        size_t l = strlen(m->%s);\n", mem);
+                cg_emitf(b, "        n += cpb_put_tag(out + n, %d, 2);\n", f->number);
+                cg_emitf(b, "        n += cpb_put_varint(out + n, (uint64_t)l);\n");
+                cg_emitf(b, "        if (l > 0) memcpy(out + n, m->%s, l);\n", mem);
+                cg_emitf(b, "        n += l;\n");
+            } else if (f->type == PB_TYPE_BYTES) {
+                cg_emitf(b, "        size_t l = m->%s.n;\n", mem);
+                cg_emitf(b, "        n += cpb_put_tag(out + n, %d, 2);\n", f->number);
+                cg_emitf(b, "        n += cpb_put_varint(out + n, (uint64_t)l);\n");
+                cg_emitf(b, "        if (l > 0) memcpy(out + n, m->%s.p, l);\n", mem);
+                cg_emitf(b, "        n += l;\n");
+            } else {
+                cg_emitf(b, "        n += cpb_put_tag(out + n, %d, %d);\n", f->number, wt);
+                snprintf(vexpr, sizeof(vexpr), "m->%s", mem);
+                cg_emit_write_scalar(b, f, vexpr);
+            }
+            cg_emitf(b, "    }\n");
+        }
+    }
+    cg_emitf(b, "    return n;\n}\n\n");
+}
+
+/* oneof helpers */
+static void cg_emit_oneof_helpers(Buf *b, PbSchema *s, PbMessage *m) {
+    char tn[256], pfx[256];
+    cg_msg_cname(m, tn, sizeof(tn));
+    cg_prefix(m, pfx, sizeof(pfx));
+    for (int o = 0; o < m->noneofs; o++) {
+        const char *on = m->oneof_names[o];
+        char oid[128];
+        cg_ident(on, oid, sizeof(oid));
+        cg_emitf(b, "static void %sclear_%s(%s *m) {\n", pfx, oid, tn);
+        cg_emitf(b, "    switch (m->%s_case) {\n", oid);
+        for (int i = 0; i < m->nfields; i++) {
+            PbField *f = &m->fields[i];
+            if (f->oneof_index != o) continue;
+            char fup[128], cn[256], fn[128];
+            cg_upper(f->name, fup, sizeof(fup));
+            cg_oneof_const(m, on, fup, cn, sizeof(cn));
+            cg_ident(f->name, fn, sizeof(fn));
+            cg_emitf(b, "        case %s:\n", cn);
+            if (f->type == PB_TYPE_STRING) {
+                cg_emitf(b, "            if (m->%s.%s) { free(m->%s.%s); m->%s.%s = nullptr; }\n", oid, fn, oid, fn, oid, fn);
+            } else if (f->type == PB_TYPE_BYTES) {
+                cg_emitf(b, "            if (m->%s.%s.p) { free(m->%s.%s.p); }\n", oid, fn, oid, fn);
+                cg_emitf(b, "            m->%s.%s.p = nullptr; m->%s.%s.n = 0;\n", oid, fn, oid, fn);
+            } else if (f->type == PB_TYPE_MESSAGE) {
+                char spfx[256];
+                cg_prefix(f->msg_type, spfx, sizeof(spfx));
+                cg_emitf(b, "            if (m->%s.%s) { %sfree(m->%s.%s); free(m->%s.%s); m->%s.%s = nullptr; }\n",
+                         oid, fn, spfx, oid, fn, oid, fn, oid, fn);
+            }
+            cg_emitf(b, "            break;\n");
+        }
+        cg_emitf(b, "        default: break;\n");
+        cg_emitf(b, "    }\n");
+        cg_emitf(b, "    m->%s_case = 0;\n", oid);
+        cg_emitf(b, "}\n\n");
+    }
+}
+
+static void cg_emit_decode_fn(Buf *b, PbSchema *s, PbMessage *m) {
+    char tn[256], pfx[256];
+    cg_msg_cname(m, tn, sizeof(tn));
+    cg_prefix(m, pfx, sizeof(pfx));
+    cg_emitf(b, "int %sdecode(%s *m, const uint8_t *buf, size_t len) {\n", pfx, tn);
+    cg_emitf(b, "    memset(m, 0, sizeof(%s));\n", tn);
+    cg_emitf(b, "    size_t pos = 0;\n");
+    cg_emitf(b, "    while (pos < len) {\n");
+    cg_emitf(b, "        uint64_t key = 0;\n");
+    cg_emitf(b, "        if (!cpb_get_varint(buf, len, &pos, &key)) goto fail;\n");
+    cg_emitf(b, "        int field = (int)(key >> 3);\n");
+    cg_emitf(b, "        int wire = (int)(key & 7);\n");
+    cg_emitf(b, "        switch (field) {\n");
+    for (int i = 0; i < m->nfields; i++) {
+        PbField *f = &m->fields[i];
+        char mem[256], fn[128], fup[128], oid[128], ocn[256];
+        cg_member_name(nullptr, m, f, mem, sizeof(mem));
+        cg_ident(f->name, fn, sizeof(fn));
+        int wt = pb_type_wire_type(f->type);
+        cg_emitf(b, "        case %d: {\n", f->number);
+        if (f->oneof_index >= 0) {
+            cg_ident(m->oneof_names[f->oneof_index], oid, sizeof(oid));
+            cg_upper(f->name, fup, sizeof(fup));
+            cg_oneof_const(m, m->oneof_names[f->oneof_index], fup, ocn, sizeof(ocn));
+        }
+        if (f->repeated) {
+            /* packed for packable types */
+            if (pb_type_is_packable(f->type)) {
+                cg_emitf(b, "            if (wire == 2) {\n");
+                cg_emitf(b, "                uint64_t l = 0;\n");
+                cg_emitf(b, "                if (!cpb_get_varint(buf, len, &pos, &l) || l > len - pos) goto fail;\n");
+                cg_emitf(b, "                size_t sp = pos; size_t end = pos + (size_t)l;\n");
+                cg_emitf(b, "                while (sp < end) {\n");
+                cg_emit_read_scalar(s, b, f, "end", "sp", "el", "                    ");
+                char bty[256];
+                cg_field_base_type(s, f, bty, sizeof(bty));
+                cg_emitf(b, "                    if (!cpb_grow((void **)&m->%s, &m->%s_cap, m->%s_len + 1, sizeof(%s))) goto fail;\n", mem, mem, mem, bty);
+                cg_emitf(b, "                    m->%s[m->%s_len++] = el;\n", mem, mem);
+                cg_emitf(b, "                }\n");
+                cg_emitf(b, "                pos = end;\n");
+                cg_emitf(b, "            } else {\n");
+                cg_emitf(b, "                if (wire != %d) goto fail;\n", wt);
+                cg_emit_read_scalar(s, b, f, "len", "pos", "el", "                ");
+                char bty2[256];
+                cg_field_base_type(s, f, bty2, sizeof(bty2));
+                cg_emitf(b, "                if (!cpb_grow((void **)&m->%s, &m->%s_cap, m->%s_len + 1, sizeof(%s))) goto fail;\n", mem, mem, mem, bty2);
+                cg_emitf(b, "                m->%s[m->%s_len++] = el;\n", mem, mem);
+                cg_emitf(b, "            }\n");
+            } else if (f->type == PB_TYPE_STRING) {
+                cg_emitf(b, "            if (wire != 2) goto fail;\n");
+                cg_emitf(b, "            uint64_t l = 0;\n");
+                cg_emitf(b, "            if (!cpb_get_varint(buf, len, &pos, &l) || l > len - pos) goto fail;\n");
+                cg_emitf(b, "            char *s = (char *)malloc((size_t)l + 1);\n");
+                cg_emitf(b, "            if (!s) goto fail;\n");
+                cg_emitf(b, "            if (l > 0) memcpy(s, buf + pos, (size_t)l);\n");
+                cg_emitf(b, "            s[l] = '\\0';\n");
+                cg_emitf(b, "            if (!cpb_grow((void **)&m->%s, &m->%s_cap, m->%s_len + 1, sizeof(char *))) { free(s); goto fail; }\n", mem, mem, mem);
+                cg_emitf(b, "            m->%s[m->%s_len++] = s;\n", mem, mem);
+                cg_emitf(b, "            pos += (size_t)l;\n");
+            } else if (f->type == PB_TYPE_BYTES) {
+                cg_emitf(b, "            if (wire != 2) goto fail;\n");
+                cg_emitf(b, "            uint64_t l = 0;\n");
+                cg_emitf(b, "            if (!cpb_get_varint(buf, len, &pos, &l) || l > len - pos) goto fail;\n");
+                cg_emitf(b, "            uint8_t *p = cpb_dup_bytes(buf + pos, (size_t)l);\n");
+                cg_emitf(b, "            if (l > 0 && !p) goto fail;\n");
+                cg_emitf(b, "            if (!cpb_grow((void **)&m->%s, &m->%s_cap, m->%s_len + 1, sizeof(CprotoBytes))) { if (p) free(p); goto fail; }\n", mem, mem, mem);
+                cg_emitf(b, "            m->%s[m->%s_len].p = p; m->%s[m->%s_len].n = (size_t)l; m->%s_len++;\n", mem, mem, mem, mem, mem);
+                cg_emitf(b, "            pos += (size_t)l;\n");
+            } else {
+                char cn[256], spfx[256];
+                cg_msg_cname(f->msg_type, cn, sizeof(cn));
+                cg_prefix(f->msg_type, spfx, sizeof(spfx));
+                cg_emitf(b, "            if (wire != 2) goto fail;\n");
+                cg_emitf(b, "            uint64_t l = 0;\n");
+                cg_emitf(b, "            if (!cpb_get_varint(buf, len, &pos, &l) || l > len - pos) goto fail;\n");
+                cg_emitf(b, "            if (!cpb_grow((void **)&m->%s, &m->%s_cap, m->%s_len + 1, sizeof(%s))) goto fail;\n", mem, mem, mem, cn);
+                cg_emitf(b, "            memset(&m->%s[m->%s_len], 0, sizeof(%s));\n", mem, mem, cn);
+                cg_emitf(b, "            if (%sdecode(&m->%s[m->%s_len], buf + pos, (size_t)l) != 0) goto fail;\n", spfx, mem, mem);
+                cg_emitf(b, "            m->%s_len++;\n", mem);
+                cg_emitf(b, "            pos += (size_t)l;\n");
+            }
+        } else if (f->type == PB_TYPE_MESSAGE) {
+            char cn[256], spfx[256];
+            cg_msg_cname(f->msg_type, cn, sizeof(cn));
+            cg_prefix(f->msg_type, spfx, sizeof(spfx));
+            cg_emitf(b, "            if (wire != 2) goto fail;\n");
+            cg_emitf(b, "            uint64_t l = 0;\n");
+            cg_emitf(b, "            if (!cpb_get_varint(buf, len, &pos, &l) || l > len - pos) goto fail;\n");
+            if (f->oneof_index >= 0) {
+                cg_emitf(b, "            %sclear_%s(m);\n", pfx, oid);
+                cg_emitf(b, "            m->%s = (%s *)calloc(1, sizeof(%s));\n", mem, cn, cn);
+                cg_emitf(b, "            if (!m->%s) goto fail;\n", mem);
+                cg_emitf(b, "            if (%sdecode(m->%s, buf + pos, (size_t)l) != 0) goto fail;\n", spfx, mem);
+                cg_emitf(b, "            m->%s_case = %s;\n", oid, ocn);
+            } else {
+                cg_emitf(b, "            if (!m->%s) {\n", mem);
+                cg_emitf(b, "                m->%s = (%s *)calloc(1, sizeof(%s));\n", mem, cn, cn);
+                cg_emitf(b, "                if (!m->%s) goto fail;\n", mem);
+                cg_emitf(b, "            }\n");
+                cg_emitf(b, "            if (%sdecode(m->%s, buf + pos, (size_t)l) != 0) goto fail;\n", spfx, mem);
+            }
+            cg_emitf(b, "            pos += (size_t)l;\n");
+        } else if (f->type == PB_TYPE_STRING) {
+            cg_emitf(b, "            if (wire != 2) goto fail;\n");
+            cg_emitf(b, "            uint64_t l = 0;\n");
+            cg_emitf(b, "            if (!cpb_get_varint(buf, len, &pos, &l) || l > len - pos) goto fail;\n");
+            cg_emitf(b, "            char *s = (char *)malloc((size_t)l + 1);\n");
+            cg_emitf(b, "            if (!s) goto fail;\n");
+            cg_emitf(b, "            if (l > 0) memcpy(s, buf + pos, (size_t)l);\n");
+            cg_emitf(b, "            s[l] = '\\0';\n");
+            if (f->oneof_index >= 0) {
+                cg_emitf(b, "            %sclear_%s(m);\n", pfx, oid);
+                cg_emitf(b, "            m->%s = s;\n", mem);
+                cg_emitf(b, "            m->%s_case = %s;\n", oid, ocn);
+            } else {
+                cg_emitf(b, "            if (m->%s) free(m->%s);\n", mem, mem);
+                cg_emitf(b, "            m->%s = s;\n", mem);
+                if (f->proto3_optional) cg_emitf(b, "            m->has_%s = 1;\n", mem);
+            }
+            cg_emitf(b, "            pos += (size_t)l;\n");
+        } else if (f->type == PB_TYPE_BYTES) {
+            cg_emitf(b, "            if (wire != 2) goto fail;\n");
+            cg_emitf(b, "            uint64_t l = 0;\n");
+            cg_emitf(b, "            if (!cpb_get_varint(buf, len, &pos, &l) || l > len - pos) goto fail;\n");
+            cg_emitf(b, "            uint8_t *p = cpb_dup_bytes(buf + pos, (size_t)l);\n");
+            cg_emitf(b, "            if (l > 0 && !p) goto fail;\n");
+            if (f->oneof_index >= 0) {
+                cg_emitf(b, "            %sclear_%s(m);\n", pfx, oid);
+                cg_emitf(b, "            m->%s.p = p; m->%s.n = (size_t)l;\n", mem, mem);
+                cg_emitf(b, "            m->%s_case = %s;\n", oid, ocn);
+            } else {
+                cg_emitf(b, "            if (m->%s.p) free(m->%s.p);\n", mem, mem);
+                cg_emitf(b, "            m->%s.p = p; m->%s.n = (size_t)l;\n", mem, mem);
+                if (f->proto3_optional) cg_emitf(b, "            m->has_%s = 1;\n", mem);
+            }
+            cg_emitf(b, "            pos += (size_t)l;\n");
+        } else {
+            cg_emitf(b, "            if (wire != %d) goto fail;\n", wt);
+            cg_emit_read_scalar(s, b, f, "len", "pos", "el", "            ");
+            if (f->oneof_index >= 0) {
+                cg_emitf(b, "            %sclear_%s(m);\n", pfx, oid);
+                cg_emitf(b, "            m->%s = el;\n", mem);
+                cg_emitf(b, "            m->%s_case = %s;\n", oid, ocn);
+            } else {
+                cg_emitf(b, "            m->%s = el;\n", mem);
+                if (f->proto3_optional) cg_emitf(b, "            m->has_%s = 1;\n", mem);
+            }
+        }
+        cg_emitf(b, "            break;\n        }\n");
+    }
+    cg_emitf(b, "        default:\n");
+    cg_emitf(b, "            if (!cpb_skip_field(buf, len, &pos, wire)) goto fail;\n");
+    cg_emitf(b, "            break;\n");
+    cg_emitf(b, "        }\n");
+    cg_emitf(b, "    }\n");
+    cg_emitf(b, "    return 0;\nfail:\n");
+    cg_emitf(b, "    %sfree(m);\n", pfx);
+    cg_emitf(b, "    return -1;\n}\n\n");
+    (void)s;
+}
+
+static void cg_emit_free_fn(Buf *b, PbSchema *s, PbMessage *m) {
+    char tn[256], pfx[256];
+    cg_msg_cname(m, tn, sizeof(tn));
+    cg_prefix(m, pfx, sizeof(pfx));
+    cg_emitf(b, "void %sfree(%s *m) {\n", pfx, tn);
+    for (int i = 0; i < m->nfields; i++) {
+        PbField *f = &m->fields[i];
+        if (f->oneof_index >= 0) continue;
+        char fn[128], mem[256];
+        cg_ident(f->name, fn, sizeof(fn));
+        cg_member_name(nullptr, m, f, mem, sizeof(mem));
+        if (f->repeated) {
+            if (f->type == PB_TYPE_STRING) {
+                cg_emitf(b, "    for (size_t i = 0; i < m->%s_len; i++) { if (m->%s[i]) free(m->%s[i]); }\n", mem, mem, mem);
+            } else if (f->type == PB_TYPE_BYTES) {
+                cg_emitf(b, "    for (size_t i = 0; i < m->%s_len; i++) { if (m->%s[i].p) free(m->%s[i].p); }\n", mem, mem, mem);
+            } else if (f->type == PB_TYPE_MESSAGE) {
+                char spfx[256];
+                cg_prefix(f->msg_type, spfx, sizeof(spfx));
+                cg_emitf(b, "    for (size_t i = 0; i < m->%s_len; i++) %sfree(&m->%s[i]);\n", mem, spfx, mem);
+            }
+            cg_emitf(b, "    if (m->%s) { free(m->%s); m->%s = nullptr; }\n", mem, mem, mem);
+            cg_emitf(b, "    m->%s_len = 0; m->%s_cap = 0;\n", mem, mem);
+        } else if (f->type == PB_TYPE_STRING) {
+            cg_emitf(b, "    if (m->%s) { free(m->%s); m->%s = nullptr; }\n", mem, mem, mem);
+        } else if (f->type == PB_TYPE_BYTES) {
+            cg_emitf(b, "    if (m->%s.p) { free(m->%s.p); }\n", mem, mem);
+            cg_emitf(b, "    m->%s.p = nullptr; m->%s.n = 0;\n", mem, mem);
+        } else if (f->type == PB_TYPE_MESSAGE) {
+            char spfx[256];
+            cg_prefix(f->msg_type, spfx, sizeof(spfx));
+            cg_emitf(b, "    if (m->%s) { %sfree(m->%s); free(m->%s); m->%s = nullptr; }\n", mem, spfx, mem, mem, mem);
+        }
+    }
+    for (int o = 0; o < m->noneofs; o++) {
+        char oid[128];
+        cg_ident(m->oneof_names[o], oid, sizeof(oid));
+        cg_emitf(b, "    %sclear_%s(m);\n", pfx, oid);
+    }
+    cg_emitf(b, "    memset(m, 0, sizeof(%s));\n", tn);
+    cg_emitf(b, "}\n\n");
+}
+
+static void cg_emit_accessors(Buf *b, PbSchema *s, PbMessage *m) {
+    char tn[256], pfx[256];
+    cg_msg_cname(m, tn, sizeof(tn));
+    cg_prefix(m, pfx, sizeof(pfx));
+    for (int o = 0; o < m->noneofs; o++) {
+        char etn[256], oid[128];
+        cg_oneof_enum(m, m->oneof_names[o], etn, sizeof(etn));
+        cg_ident(m->oneof_names[o], oid, sizeof(oid));
+        cg_emitf(b, "%s %swhich_%s(const %s *m) { return m->%s_case; }\n", etn, pfx, oid, tn, oid);
+    }
+    for (int j = 0; j < m->nfields; j++) {
+        PbField *f = &m->fields[j];
+        char fn[128], mem[256], ty[256];
+        cg_ident(f->name, fn, sizeof(fn));
+        cg_member_name(nullptr, m, f, mem, sizeof(mem));
+        cg_field_base_type(s, f, ty, sizeof(ty));
+        int in_oneof = f->oneof_index >= 0;
+        char oid[128], ocn[256];
+        if (in_oneof) {
+            char fup[128];
+            cg_ident(m->oneof_names[f->oneof_index], oid, sizeof(oid));
+            cg_upper(f->name, fup, sizeof(fup));
+            cg_oneof_const(m, m->oneof_names[f->oneof_index], fup, ocn, sizeof(ocn));
+        }
+        if (f->repeated) {
+            cg_emitf(b, "size_t %s%s_count(const %s *m) { return m->%s_len; }\n", pfx, fn, tn, mem);
+            if (f->type == PB_TYPE_MESSAGE) {
+                char cn[256], spfx[256];
+                cg_msg_cname(f->msg_type, cn, sizeof(cn));
+                cg_prefix(f->msg_type, spfx, sizeof(spfx));
+                cg_emitf(b, "const %s *%s%s_at(const %s *m, size_t i) { if (i >= m->%s_len) return nullptr; return &m->%s[i]; }\n", cn, pfx, fn, tn, mem, mem);
+                cg_emitf(b, "%s *%sadd_%s(%s *m) {\n", cn, pfx, fn, tn);
+                cg_emitf(b, "    if (!cpb_grow((void **)&m->%s, &m->%s_cap, m->%s_len + 1, sizeof(%s))) return nullptr;\n", mem, mem, mem, cn);
+                cg_emitf(b, "    %s *slot = &m->%s[m->%s_len];\n", cn, mem, mem);
+                cg_emitf(b, "    memset(slot, 0, sizeof(%s));\n", cn);
+                cg_emitf(b, "    m->%s_len++;\n", mem);
+                cg_emitf(b, "    return slot;\n}\n");
+            } else if (f->type == PB_TYPE_STRING) {
+                cg_emitf(b, "const char *%s%s_at(const %s *m, size_t i) { if (i >= m->%s_len) return nullptr; return m->%s[i]; }\n", pfx, fn, tn, mem, mem);
+                cg_emitf(b, "void %sadd_%s(%s *m, const char *v) {\n", pfx, fn, tn);
+                cg_emitf(b, "    char *s = cpb_strdup(v);\n    if (!s) return;\n");
+                cg_emitf(b, "    if (!cpb_grow((void **)&m->%s, &m->%s_cap, m->%s_len + 1, sizeof(char *))) { free(s); return; }\n", mem, mem, mem);
+                cg_emitf(b, "    m->%s[m->%s_len++] = s;\n}\n", mem, mem);
+            } else if (f->type == PB_TYPE_BYTES) {
+                cg_emitf(b, "CprotoBytes %s%s_at(const %s *m, size_t i) { CprotoBytes z; z.p = nullptr; z.n = 0; if (i >= m->%s_len) return z; return m->%s[i]; }\n", pfx, fn, tn, mem, mem);
+                cg_emitf(b, "void %sadd_%s(%s *m, const uint8_t *p, size_t n) {\n", pfx, fn, tn);
+                cg_emitf(b, "    uint8_t *q = cpb_dup_bytes(p, n);\n    if (n > 0 && !q) return;\n");
+                cg_emitf(b, "    if (!cpb_grow((void **)&m->%s, &m->%s_cap, m->%s_len + 1, sizeof(CprotoBytes))) { if (q) free(q); return; }\n", mem, mem, mem);
+                cg_emitf(b, "    m->%s[m->%s_len].p = q; m->%s[m->%s_len].n = q ? n : 0; m->%s_len++;\n}\n", mem, mem, mem, mem, mem);
+            } else {
+                cg_emitf(b, "%s %s%s_at(const %s *m, size_t i) { if (i >= m->%s_len) { %s z = 0; return z; } return m->%s[i]; }\n", ty, pfx, fn, tn, mem, ty, mem);
+                cg_emitf(b, "void %sadd_%s(%s *m, %s v) {\n", pfx, fn, tn, ty);
+                cg_emitf(b, "    if (!cpb_grow((void **)&m->%s, &m->%s_cap, m->%s_len + 1, sizeof(%s))) return;\n", mem, mem, mem, ty);
+                cg_emitf(b, "    m->%s[m->%s_len++] = v;\n}\n", mem, mem);
+            }
+            /* clear */
+            cg_emitf(b, "void %sclear_%s(%s *m) {\n", pfx, fn, tn);
+            if (f->type == PB_TYPE_STRING) {
+                cg_emitf(b, "    for (size_t i = 0; i < m->%s_len; i++) { if (m->%s[i]) free(m->%s[i]); }\n", mem, mem, mem);
+            } else if (f->type == PB_TYPE_BYTES) {
+                cg_emitf(b, "    for (size_t i = 0; i < m->%s_len; i++) { if (m->%s[i].p) free(m->%s[i].p); }\n", mem, mem, mem);
+            } else if (f->type == PB_TYPE_MESSAGE) {
+                char spfx[256];
+                cg_prefix(f->msg_type, spfx, sizeof(spfx));
+                cg_emitf(b, "    for (size_t i = 0; i < m->%s_len; i++) %sfree(&m->%s[i]);\n", mem, spfx, mem);
+            }
+            cg_emitf(b, "    if (m->%s) free(m->%s);\n    m->%s = nullptr; m->%s_len = 0; m->%s_cap = 0;\n}\n", mem, mem, mem, mem, mem);
+            continue;
+        }
+        if (f->type == PB_TYPE_MESSAGE) {
+            char cn[256], spfx[256];
+            cg_msg_cname(f->msg_type, cn, sizeof(cn));
+            cg_prefix(f->msg_type, spfx, sizeof(spfx));
+            if (in_oneof) {
+                cg_emitf(b, "const %s *%sget_%s(const %s *m) { return m->%s_case == %s ? m->%s : nullptr; }\n", cn, pfx, fn, tn, oid, ocn, mem);
+                cg_emitf(b, "%s *%smutable_%s(%s *m) {\n", cn, pfx, fn, tn);
+                cg_emitf(b, "    if (m->%s_case != %s) {\n", oid, ocn);
+                cg_emitf(b, "        %sclear_%s(m);\n", pfx, oid);
+                cg_emitf(b, "        m->%s = nullptr;\n", mem);
+                cg_emitf(b, "        m->%s_case = %s;\n", oid, ocn);
+                cg_emitf(b, "    }\n");
+                cg_emitf(b, "    if (!m->%s) { m->%s = (%s *)calloc(1, sizeof(%s)); }\n", mem, mem, cn, cn);
+                cg_emitf(b, "    return m->%s;\n}\n", mem);
+            } else {
+                cg_emitf(b, "const %s *%sget_%s(const %s *m) { return m->%s; }\n", cn, pfx, fn, tn, mem);
+                cg_emitf(b, "%s *%smutable_%s(%s *m) {\n", cn, pfx, fn, tn);
+                cg_emitf(b, "    if (!m->%s) { m->%s = (%s *)calloc(1, sizeof(%s)); }\n", mem, mem, cn, cn);
+                cg_emitf(b, "    return m->%s;\n}\n", mem);
+            }
+            cg_emitf(b, "void %sclear_%s(%s *m) {\n", pfx, fn, tn);
+            if (in_oneof) {
+                cg_emitf(b, "    if (m->%s_case == %s) { %sclear_%s(m); }\n", oid, ocn, pfx, oid);
+            } else {
+                cg_emitf(b, "    if (m->%s) { %sfree(m->%s); free(m->%s); m->%s = nullptr; }\n", mem, spfx, mem, mem, mem);
+            }
+            cg_emitf(b, "}\n");
+            continue;
+        }
+        /* scalar/string/bytes/enum */
+        if (f->type == PB_TYPE_STRING) {
+            if (in_oneof) {
+                cg_emitf(b, "const char *%sget_%s(const %s *m) { return m->%s_case == %s ? m->%s : \"\"; }\n", pfx, fn, tn, oid, ocn, mem);
+            } else {
+                cg_emitf(b, "const char *%sget_%s(const %s *m) { return m->%s ? m->%s : \"\"; }\n", pfx, fn, tn, mem, mem);
+            }
+            cg_emitf(b, "void %sset_%s(%s *m, const char *v) {\n", pfx, fn, tn);
+            if (in_oneof) {
+                cg_emitf(b, "    char *s = cpb_strdup(v);\n    if (!s && v) return;\n");
+                cg_emitf(b, "    %sclear_%s(m);\n", pfx, oid);
+                cg_emitf(b, "    m->%s = s;\n    m->%s_case = %s;\n", mem, oid, ocn);
+            } else {
+                cg_emitf(b, "    cpb_set_str(&m->%s, v);\n", mem);
+                if (f->proto3_optional) cg_emitf(b, "    m->has_%s = v != nullptr;\n", mem);
+            }
+            cg_emitf(b, "}\n");
+        } else if (f->type == PB_TYPE_BYTES) {
+            if (in_oneof) {
+                cg_emitf(b, "CprotoBytes %sget_%s(const %s *m) { CprotoBytes z; z.p = nullptr; z.n = 0; return m->%s_case == %s ? m->%s : z; }\n", pfx, fn, tn, oid, ocn, mem);
+            } else {
+                cg_emitf(b, "CprotoBytes %sget_%s(const %s *m) { return m->%s; }\n", pfx, fn, tn, mem);
+            }
+            cg_emitf(b, "void %sset_%s(%s *m, const uint8_t *p, size_t n) {\n", pfx, fn, tn);
+            if (in_oneof) {
+                cg_emitf(b, "    if (n > 0 && !p) return;\n");
+                cg_emitf(b, "    uint8_t *q = cpb_dup_bytes(p, n);\n    if (n > 0 && !q) return;\n");
+                cg_emitf(b, "    %sclear_%s(m);\n", pfx, oid);
+                cg_emitf(b, "    m->%s.p = q; m->%s.n = q ? n : 0;\n    m->%s_case = %s;\n", mem, mem, oid, ocn);
+            } else {
+                cg_emitf(b, "    cpb_set_bytes(&m->%s, p, n);\n", mem);
+                if (f->proto3_optional) cg_emitf(b, "    m->has_%s = 1;\n", mem);
+            }
+            cg_emitf(b, "}\n");
+        } else {
+            if (in_oneof) {
+                cg_emitf(b, "%s %sget_%s(const %s *m) { %s z = 0; return m->%s_case == %s ? m->%s : z; }\n", ty, pfx, fn, tn, ty, oid, ocn, mem);
+            } else {
+                cg_emitf(b, "%s %sget_%s(const %s *m) { return m->%s; }\n", ty, pfx, fn, tn, mem);
+            }
+            cg_emitf(b, "void %sset_%s(%s *m, %s v) {\n", pfx, fn, tn, ty);
+            if (in_oneof) {
+                cg_emitf(b, "    %sclear_%s(m);\n", pfx, oid);
+                cg_emitf(b, "    m->%s = v;\n    m->%s_case = %s;\n", mem, oid, ocn);
+            } else {
+                cg_emitf(b, "    m->%s = v;\n", mem);
+                if (f->proto3_optional) cg_emitf(b, "    m->has_%s = 1;\n", mem);
+            }
+            cg_emitf(b, "}\n");
+        }
+        if (f->proto3_optional || in_oneof) {
+            if (in_oneof) {
+                cg_emitf(b, "int %shas_%s(const %s *m) { return m->%s_case == %s; }\n", pfx, fn, tn, oid, ocn);
+                cg_emitf(b, "void %sclear_%s(%s *m) { if (m->%s_case == %s) %sclear_%s(m); }\n", pfx, fn, tn, oid, ocn, pfx, oid);
+            } else {
+                cg_emitf(b, "int %shas_%s(const %s *m) { return m->has_%s; }\n", pfx, fn, tn, mem);
+                cg_emitf(b, "void %sclear_%s(%s *m) {\n", pfx, fn, tn);
+                if (f->type == PB_TYPE_STRING) cg_emitf(b, "    if (m->%s) { free(m->%s); m->%s = nullptr; }\n", mem, mem, mem);
+                else if (f->type == PB_TYPE_BYTES) cg_emitf(b, "    if (m->%s.p) { free(m->%s.p); }\n    m->%s.p = nullptr; m->%s.n = 0;\n", mem, mem, mem, mem);
+                else cg_emitf(b, "    memset(&m->%s, 0, sizeof(m->%s));\n", mem, mem);
+                cg_emitf(b, "    m->has_%s = 0;\n}\n", mem);
+            }
+        }
+    }
+}
+
+static void cg_emit_source(PbSchema *s, const char *header_name, Buf *c) {
+    cg_emitf(c, "/* Generated by cproto %s from %s. Do not edit by hand. */\n", CPROTO_VERSION, s->file_name);
+    cg_emitf(c, "#include \"%s\"\n\n", header_name);
+    for (int i = 0; i < s->nmessages; i++) cg_emit_oneof_helpers(c, s, s->messages[i]);
+    for (int i = 0; i < s->nmessages; i++) cg_emit_size_fn(c, s, s->messages[i]);
+    for (int i = 0; i < s->nmessages; i++) cg_emit_encode_fn(c, s, s->messages[i]);
+    for (int i = 0; i < s->nmessages; i++) cg_emit_free_fn(c, s, s->messages[i]);
+    for (int i = 0; i < s->nmessages; i++) cg_emit_decode_fn(c, s, s->messages[i]);
+    for (int i = 0; i < s->nmessages; i++) cg_emit_accessors(c, s, s->messages[i]);
+}
+
+/* generate header + source into out buffers */
+static void cg_generate(PbSchema *s, const char *header_name, Buf *h, Buf *c) {
+    cg_emit_header(s, h);
+    cg_emit_source(s, header_name, c);
+}
+
+#endif

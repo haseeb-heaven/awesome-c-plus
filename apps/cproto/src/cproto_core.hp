@@ -1,0 +1,249 @@
+/*
+ * cproto — core runtime: bump arena, growable byte buffer, diagnostics.
+ *
+ * Include order (all include-once headers):
+ *   cproto_core.hp      Arena, Buf, PbError, byte helpers
+ *   proto_schema.hp     proto3 lexer, parser, schema model, descriptor JSON
+ *   proto_wire.hp       PVal tree, wire encode/decode (varint, zigzag, packed)
+ *   proto_json.hp       JSON parser + proto3 JSON mapping + text format
+ *   proto_codegen.hp    C+ header/source generator (encode/decode/accessors)
+ *   cproto.cp           CLI driver and built-in self tests
+ */
+#ifndef CPROTO_CORE_HP
+#define CPROTO_CORE_HP
+
+#include <cplus/cplus.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+#include <stdarg.h>
+#include <ctype.h>
+#include <errno.h>
+
+#define CPROTO_VERSION "1.0.0"
+
+/* ------------------------------------------------------------------ */
+/* bump arena                                                          */
+/* ------------------------------------------------------------------ */
+
+typedef struct PbChunk {
+    struct PbChunk *next;
+    size_t used;
+    size_t cap;
+    char *data;
+} PbChunk;
+
+typedef struct {
+    PbChunk *head;
+    size_t total;
+} PbArena;
+
+static int arena_init(PbArena *a) {
+    a->head = nullptr;
+    a->total = 0;
+    return 1;
+}
+
+static void *arena_alloc(PbArena *a, size_t n) {
+    size_t need = (n + 15u) & ~(size_t)15u;
+    if (need == 0) need = 16;
+    PbChunk *c = a->head;
+    if (!c || c->used + need > c->cap) {
+        size_t cap = need > 262144u ? need : 262144u;
+        PbChunk *nc = (PbChunk *)malloc(sizeof(PbChunk));
+        if (!nc) { fprintf(stderr, "cproto: out of memory\n"); exit(2); }
+        char *data = (char *)malloc(cap);
+        if (!data) { fprintf(stderr, "cproto: out of memory\n"); exit(2); }
+        nc->next = a->head;
+        nc->used = 0;
+        nc->cap = cap;
+        nc->data = data;
+        a->head = nc;
+        c = nc;
+    }
+    void *p = c->data + c->used;
+    c->used += need;
+    a->total += need;
+    return p;
+}
+
+static char *arena_strndup(PbArena *a, const char *s, int n) {
+    char *q = (char *)arena_alloc(a, (size_t)n + 1);
+    if (n > 0) memcpy(q, s, (size_t)n);
+    q[n] = '\0';
+    return q;
+}
+
+static char *arena_strdup(PbArena *a, const char *s) {
+    return arena_strndup(a, s, (int)strlen(s));
+}
+
+static void arena_free(PbArena *a) {
+    PbChunk *c = a->head;
+    while (c) {
+        PbChunk *nx = c->next;
+        free(c->data);
+        free(c);
+        c = nx;
+    }
+    a->head = nullptr;
+    a->total = 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* growable byte buffer (heap)                                         */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    char *p;
+    int n;
+    int cap;
+} Buf;
+
+static void buf_init(Buf *b) {
+    b->p = nullptr;
+    b->n = 0;
+    b->cap = 0;
+}
+
+static void buf_reserve(Buf *b, int extra) {
+    if (b->n + extra + 1 <= b->cap) return;
+    int nc = b->cap ? b->cap * 2 : 256;
+    while (nc < b->n + extra + 1) nc *= 2;
+    char *np = (char *)malloc((size_t)nc);
+    if (!np) { fprintf(stderr, "cproto: out of memory\n"); exit(2); }
+    if (b->p) {
+        if (b->n > 0) memcpy(np, b->p, (size_t)b->n);
+        free(b->p);
+    }
+    b->p = np;
+    b->cap = nc;
+}
+
+static void buf_putn(Buf *b, const char *s, int n) {
+    if (n <= 0) return;
+    buf_reserve(b, n);
+    memcpy(b->p + b->n, s, (size_t)n);
+    b->n += n;
+    b->p[b->n] = '\0';
+}
+
+static void buf_puts(Buf *b, const char *s) {
+    buf_putn(b, s, (int)strlen(s));
+}
+
+static void buf_putc(Buf *b, char c) {
+    buf_reserve(b, 1);
+    b->p[b->n++] = c;
+    b->p[b->n] = '\0';
+}
+
+static void buf_putint(Buf *b, long long v) {
+    char tmp[32];
+    snprintf(tmp, sizeof(tmp), "%lld", v);
+    buf_puts(b, tmp);
+}
+
+static void buf_putsize(Buf *b, size_t v) {
+    char tmp[32];
+    snprintf(tmp, sizeof(tmp), "%zu", v);
+    buf_puts(b, tmp);
+}
+
+/* append b onto a; returns a */
+static void buf_append(Buf *a, Buf *b) {
+    if (b->n > 0) buf_putn(a, b->p, b->n);
+}
+
+static void buf_free(Buf *b) {
+    if (b->p) free(b->p);
+    b->p = nullptr;
+    b->n = 0;
+    b->cap = 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* diagnostics                                                         */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    int set;
+    int line;
+    int col;
+    char msg[600];
+} PbError;
+
+static PbError g_err;
+
+static void err_clear(void) {
+    g_err.set = 0;
+    g_err.line = 0;
+    g_err.col = 0;
+    g_err.msg[0] = '\0';
+}
+
+static void err_set(int line, int col, const char *fmt, ...) {
+    if (g_err.set) return;
+    g_err.set = 1;
+    g_err.line = line;
+    g_err.col = col;
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(g_err.msg, sizeof(g_err.msg), fmt, ap);
+    va_end(ap);
+}
+
+static void err_setf(const char *fmt, ...) {
+    if (g_err.set) return;
+    g_err.set = 1;
+    g_err.line = 0;
+    g_err.col = 0;
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(g_err.msg, sizeof(g_err.msg), fmt, ap);
+    va_end(ap);
+}
+
+/* ------------------------------------------------------------------ */
+/* small helpers                                                       */
+/* ------------------------------------------------------------------ */
+
+static int pb_streq(const char *a, const char *b) {
+    return strcmp(a, b) == 0;
+}
+
+static int pb_is_ident_start(unsigned char c) {
+    return isalpha(c) || c == '_';
+}
+
+static int pb_is_ident_cont(unsigned char c) {
+    return isalnum(c) || c == '_';
+}
+
+/* read a whole stream into a heap buffer (NUL-terminated) */
+static char *read_stream(FILE *fp, int *out_len) {
+    int cap = 65536;
+    int n = 0;
+    char *p = (char *)malloc((size_t)cap);
+    if (!p) { fprintf(stderr, "cproto: out of memory\n"); exit(2); }
+    while (1) {
+        if (n + 4096 > cap) {
+            int nc = cap * 2;
+            char *np = (char *)malloc((size_t)nc);
+            if (!np) { fprintf(stderr, "cproto: out of memory\n"); exit(2); }
+            if (n > 0) memcpy(np, p, (size_t)n);
+            free(p);
+            p = np;
+            cap = nc;
+        }
+        size_t got = fread(p + n, 1, 4096, fp);
+        if (got == 0) break;
+        n += (int)got;
+    }
+    p[n] = '\0';
+    if (out_len) *out_len = n;
+    return p;
+}
+
+#endif

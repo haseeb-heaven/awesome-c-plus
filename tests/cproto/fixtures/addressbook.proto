@@ -1,0 +1,38 @@
+syntax = "proto3";
+
+package tutorial;
+
+// A small address book schema exercising the proto3 subset supported by cproto.
+message Person {
+  enum PhoneType {
+    PHONE_TYPE_UNSPECIFIED = 0;
+    PHONE_TYPE_MOBILE = 1;
+    PHONE_TYPE_HOME = 2;
+    PHONE_TYPE_WORK = 3;
+  }
+
+  message PhoneNumber {
+    string number = 1;
+    PhoneType type = 2;
+  }
+
+  string name = 1;
+  int32 id = 2;
+  string email = 3;
+  repeated PhoneNumber phones = 4;
+
+  oneof contact {
+    string contact_email = 5;
+    int64 contact_phone = 6;
+  }
+
+  optional string nickname = 7;
+  bytes avatar = 8;
+  bool active = 9;
+}
+
+message AddressBook {
+  repeated Person people = 1;
+  string title = 2;
+  int32 revision = 3;
+}

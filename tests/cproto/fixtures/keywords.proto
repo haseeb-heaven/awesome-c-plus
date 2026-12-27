@@ -1,0 +1,19 @@
+syntax = "proto3";
+
+package kw;
+
+message Widget {
+  string default = 1;
+  string class = 2;
+  int32 switch = 3;
+  repeated string int = 4;
+  oneof case {
+    string union = 5;
+    int64 volatile = 6;
+  }
+  optional bool register = 7;
+  message struct {
+    int32 return = 1;
+  }
+  struct this = 8;
+}

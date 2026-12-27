@@ -1,0 +1,1 @@
+{"title":"Friends","revision":4,"people":[{"name":"Alice","id":123,"email":"alice@example.com","phones":[{"number":"555-0100","type":"PHONE_TYPE_MOBILE"},{"number":"555-0101","type":"PHONE_TYPE_HOME"}],"contactPhone":"15550001111","nickname":"","avatar":"AAEC/w==","active":true},{"name":"Bob","id":-7,"phones":[{"number":"555-0102","type":"PHONE_TYPE_WORK"}]}]}

@@ -1,0 +1,3 @@
+syntax = "proto3";
+import "does_not_exist.proto";
+message M { int32 a = 1; }

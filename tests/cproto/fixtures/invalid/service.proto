@@ -1,0 +1,3 @@
+syntax = "proto3";
+message Ping {}
+service PingService { rpc Ping(Ping) returns (Ping); }

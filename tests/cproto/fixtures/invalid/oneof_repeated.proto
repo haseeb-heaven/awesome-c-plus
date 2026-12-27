@@ -1,0 +1,2 @@
+syntax = "proto3";
+message M { oneof pick { repeated string a = 1; } }
