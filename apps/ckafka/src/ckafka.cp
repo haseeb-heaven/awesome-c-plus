@@ -299,7 +299,7 @@ static int mkdir_p(const char *path) {
 static int write_full(int fd, const unsigned char *buf, size_t len) {
     size_t off = 0;
     while (off < len) {
-        ssize_t n = write(fd, buf + off, len - off);
+        ssize_t n = write(fd, &buf[off], len - off);
         if (n < 0) {
             if (errno == EINTR) continue;
             return -1;
@@ -312,7 +312,7 @@ static int write_full(int fd, const unsigned char *buf, size_t len) {
 static int read_full(int fd, unsigned char *buf, size_t len) {
     size_t off = 0;
     while (off < len) {
-        ssize_t n = read(fd, buf + off, len - off);
+        ssize_t n = read(fd, &buf[off], len - off);
         if (n < 0) {
             if (errno == EINTR) continue;
             return -1;

@@ -1150,7 +1150,7 @@ done:
     if (S != nullptr) free(S);
     conn_free(&c);
     close(c.fd);
-    free(ca);
+    cplus_free_registered(ca, __FILE__, __LINE__);
     __sync_sub_and_fetch(&g_conn_count, 1);
     return nullptr;
 }

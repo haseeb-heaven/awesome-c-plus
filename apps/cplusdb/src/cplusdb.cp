@@ -1124,9 +1124,11 @@ static int load_db(Db *db, const char *path) {
     if (fseek(fp, 0, SEEK_END) == 0) sz = ftell(fp);
     if (sz < 0) sz = 0;
     fseek(fp, 0, SEEK_SET);
-    char *buf = db->alloc((size_t)sz + 1);
-    size_t got = fread(buf, 1, (size_t)sz, fp);
+    char *buf = (char *)malloc((size_t)sz + 1);
+    size_t got = 0;
+    if (buf) got = fread(buf, 1, (size_t)sz, fp);
     fclose(fp);
+    if (!buf) return 0;
     buf[got] = 0;
     g_file_bytes = (int)got;
     int pos = 0;
@@ -1137,7 +1139,7 @@ static int load_db(Db *db, const char *path) {
         int e = pos;
         while (e < len && buf[e] != '\n') e++;
         int ll = e - pos;
-        const char *line = buf + pos;
+        const char *line = &buf[pos];
         pos = e + 1;
         if (ll == 0) continue;
         if (first) {
@@ -1206,6 +1208,7 @@ static int load_db(Db *db, const char *path) {
             db->set_floor(atol(f[1]));
         }
     }
+    free(buf);
     return 1;
 }
 
@@ -3560,7 +3563,7 @@ static int cmd_import(Db *db, int argc, char **argv) {
         while (e < len && impbuf[e] != '\n') e++;
         int ll = e - pos;
         if (ll > 0 && impbuf[pos + ll - 1] == '\r') ll--;
-        const char *lnptr = impbuf + pos;
+        const char *lnptr = &impbuf[pos];
         pos = e + 1;
         line_no++;
         int blank = 1;
@@ -3611,7 +3614,7 @@ static int cmd_import(Db *db, int argc, char **argv) {
     free(impbuf);
     if (rc != 0) {
         char det[128];
-        snprintf(det, sizeof(det), ",\"lnptr\":%ld,\"imported\":%ld", ln, imported);
+        snprintf(det, sizeof(det), ",\"line\":%ld,\"imported\":%ld", ln, imported);
         const char *code = g_code ? g_code : "ERR_INVALID_JSON";
         return set_err_details(code, det);
     }

@@ -3271,7 +3271,7 @@ int main(int argc, char **argv) {
     if (cli.want_version) {
         printf("cgdb %s\n", CGDB_VERSION);
         printf("backend: LLDB Python API bridge (lldb -b)\n");
-        printf("built with: C+ %s\n", "0.3.3-alpha");
+        printf("built with: C+ %s\n", "0.4.0-alpha");
         return 0;
     }
     if (cli.want_selftest)

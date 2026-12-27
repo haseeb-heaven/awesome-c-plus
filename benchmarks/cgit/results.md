@@ -8,7 +8,7 @@ compression, index I/O and worktree scanning.
 
 - Machine: Apple Silicon MacBook Pro (arm64), macOS 27.2.1
 - Baseline: `git 2.39.1` (Homebrew), same environment (`GIT_CONFIG_NOSYSTEM=1`, no global config)
-- Build: cgit 0.1.0, C+ 0.3.3-alpha `--release --sanitize=none`
+- Build: cgit 0.1.0, C+ 0.4.0-alpha `--release --sanitize=none`
 - Method: `init`, `status`, `log` and `rev-parse` are the median of 3–5 runs; `add`, `commit`,
   `diff`, `merge` and `clone` are single timed runs over freshly prepared repositories.
 

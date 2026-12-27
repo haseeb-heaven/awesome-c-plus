@@ -797,7 +797,7 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (strcmp(cmd, "--version") == 0 || strcmp(cmd, "-V") == 0) {
-        printf("cinkscape %s (C+ 0.3.3-alpha, SDL3)\n", CINK_VERSION);
+        printf("cinkscape %s (C+ 0.4.0-alpha, SDL3)\n", CINK_VERSION);
         return 0;
     }
     if (strcmp(cmd, "--selftest") == 0) return cink_selftest();

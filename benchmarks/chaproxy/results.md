@@ -1,6 +1,6 @@
 # chaproxy benchmark results
 
-Measured on **Apple M2 (macOS arm64)**, C+ `0.3.3-alpha` release build
+Measured on **Apple M2 (macOS arm64)**, C+ `0.4.0-alpha` release build
 (`--release --default --no-werror --sanitize=none`), 2026-12-26.
 Reproduce with `python3 benchmarks/chaproxy/bench.py` (writes `results.json`).
 

@@ -589,7 +589,9 @@ static int client_query(Client *c, const char *sql, const char *mode, int expand
                     if (len < 0) {
                         row[i] = nullptr;
                     } else {
-                        row[i] = xstrndup(body.data + off, (size_t)len);
+                        row[i] = (char *)malloc((size_t)len + 1u);
+                        memcpy(row[i], body.data + off, (size_t)len);
+                        row[i][len] = 0;
                     }
                 }
                 if (len > 0) off += len;
@@ -1188,7 +1190,7 @@ static int cmd_serve(int argc, char **argv) {
         pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
         if (pthread_create(&th, &attr, connection_thread, args) != 0) {
             close(cfd);
-            free(args);
+            cplus_free_registered(args, __FILE__, __LINE__);
         }
         pthread_attr_destroy(&attr);
     }
@@ -1327,7 +1329,7 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (strcmp(a1, "--version") == 0 || strcmp(a1, "-V") == 0) {
-        printf("cpg %s (PostgreSQL 16 wire protocol v3 subset, C+ 0.3.3-alpha)\n", CPG_VERSION);
+        printf("cpg %s (PostgreSQL 16 wire protocol v3 subset, C+ 0.4.0-alpha)\n", CPG_VERSION);
         return 0;
     }
     if (strcmp(a1, "--selftest") == 0) {

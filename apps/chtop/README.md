@@ -1,6 +1,6 @@
 # chtop — an interactive process monitor in Modern C+
 
-`chtop` is an htop-style process monitor written in Modern C+ 0.3.3-alpha. It
+`chtop` is an htop-style process monitor written in Modern C+ 0.4.0-alpha. It
 shows a live process table (PID, user, state, CPU%, MEM%, RSS, threads, CPU
 time, command) with a system summary header, and adds sortable columns, a
 search/filter prompt, a process tree view, a thread view, a signal menu and an
@@ -58,7 +58,7 @@ process and thread tables, and nullability markers on optional pointers.
 
 ## Build
 
-Requirements: the C+ compiler (`c+` 0.3.3-alpha) on `PATH` or at
+Requirements: the C+ compiler (`c+` 0.4.0-alpha) on `PATH` or at
 `~/.capy/work/cplus-sdk/bin/c+`.
 
 ```sh

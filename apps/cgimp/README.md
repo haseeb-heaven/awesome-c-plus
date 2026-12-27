@@ -135,7 +135,7 @@ the headless CLI are native-only. Tests run the wasm module under Node:
 
 Prerequisites:
 
-- C+ toolchain v0.3.3-alpha (`c+` on `PATH`, or `CPLUS=/path/to/c+`; the SDK is
+- C+ toolchain v0.4.0-alpha (`c+` on `PATH`, or `CPLUS=/path/to/c+`; the SDK is
   detected at `~/.capy/work/cplus-sdk`, or set `CPLUS_SDK_DIR`). The vendored
   `third_party/stb` headers are taken from the SDK.
 - `clang` (to compile the `stb_image` C object once) and `libm`.
@@ -252,7 +252,7 @@ cgimp --selftest      # 77/77 checks: colour parsing, blend maths, filters,
 ## Benchmarks
 
 `python3 benchmarks/cgimp/bench.py --runs 5` — medians on an Apple Silicon
-MacBook Pro (arm64, macOS 27.2.1), C+ 0.3.3-alpha release build vs ImageMagick
+MacBook Pro (arm64, macOS 27.2.1), C+ 0.4.0-alpha release build vs ImageMagick
 (`magick`) on the same 960×600 sample. Full method and notes:
 [benchmarks/cgimp/results.md](../../benchmarks/cgimp/results.md).
 

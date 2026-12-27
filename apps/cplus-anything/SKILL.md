@@ -1,6 +1,6 @@
 ---
 name: cplus-anything
-description: Port a function or module from Python, JavaScript, TypeScript, Ruby, Go or Rust into idiomatic C+ (safe slices instead of raw pointers, arenas, drop() cleanup), then prove the port with a differential test. Use when asked to translate dynamic-language or managed-language code into C+ for the haseeb-heaven/c-plus toolchain (c+ v0.3.3-alpha).
+description: Port a function or module from Python, JavaScript, TypeScript, Ruby, Go or Rust into idiomatic C+ (safe slices instead of raw pointers, arenas, drop() cleanup), then prove the port with a differential test. Use when asked to translate dynamic-language or managed-language code into C+ for the haseeb-heaven/c-plus toolchain (c+ v0.4.0-alpha).
 ---
 
 # cplus-anything — port code to C+ without losing safety or behavior
@@ -127,7 +127,7 @@ This skill ships two executable tools and a worked example:
 - Traits/`dyn` → function table or tagged union; macros → plain functions or C+ templates.
 - `unsafe` is a stop sign: restate the invariant, then implement it with checked slices.
 
-## C+ 0.3.3-alpha compiler notes (learned the hard way)
+## C+ 0.4.0-alpha compiler notes (learned the hard way)
 
 - **Warnings are errors by default** (`CPLUS-FFI` pointer-extent notes on
   indexing raw pointer parameters, `CPLUS-NONNULL` on `NULL`, `CPLUS-ARITH`

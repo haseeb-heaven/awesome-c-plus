@@ -3,7 +3,7 @@
 Measured on this machine:
 
 - **Apple Silicon MacBook Pro (arm64, macOS 27.2.1)**
-- cgimp 1.0.0, C+ 0.3.3-alpha release build (`--release --default`, stb_image C
+- cgimp 1.0.0, C+ 0.4.0-alpha release build (`--release --default`, stb_image C
   object at `-O2`), SDL3 3.4.22 from Homebrew (GUI only)
 - Baseline: **ImageMagick** (`magick`, Homebrew) performing the equivalent
   operation on the same input and writing the same output format

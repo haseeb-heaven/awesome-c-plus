@@ -51,7 +51,7 @@ $ git fsck --full && git log --oneline
 
 ## Build and run
 
-Toolchain: C+ compiler `c+` **v0.3.3-alpha** (`PATH="$HOME/.capy/work/cplus-sdk/bin:$PATH"`).
+Toolchain: C+ compiler `c+` **v0.4.0-alpha** (`PATH="$HOME/.capy/work/cplus-sdk/bin:$PATH"`).
 Dependencies: system **zlib** and **libcurl** (both link through the C ABI;
 libcurl is used only for the smart-HTTP transport, zlib for every object).
 

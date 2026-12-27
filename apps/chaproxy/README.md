@@ -1,6 +1,6 @@
 # chaproxy — HTTP + TCP load balancer in Modern C+
 
-`chaproxy` is a single-binary layer-7 / layer-4 load balancer written in Modern C+ (`c+ 0.3.3-alpha`,
+`chaproxy` is a single-binary layer-7 / layer-4 load balancer written in Modern C+ (`c+ 0.4.0-alpha`,
 default safe mode). It fronts one or more upstream pools, balances traffic with **smooth weighted
 round-robin** or **least-connections**, runs **active health checks** on the same `poll()` loop as
 traffic, **retries** failed attempts on another upstream, enforces connect / response / idle
@@ -91,7 +91,7 @@ The release binary for macOS arm64 is committed at `apps/chaproxy/dist/chaproxy-
 **Windows:** `build.ps1` prints the reason native Windows is not supported (POSIX sockets, `poll()`,
 non-blocking `connect` with `EINPROGRESS`, `shutdown()` half-close semantics) and exits non-zero.
 Use WSL2 with the Linux build. The C+ SDK does not ship a native Windows compiler binary for
-v0.3.3-alpha either (see `docs/BUILDING.md`).
+v0.4.0-alpha either (see `docs/BUILDING.md`).
 
 ## Configuration
 

@@ -328,13 +328,13 @@ static void sha256_final(Sha256 *s, uint8_t out[32]) {
     uint8_t zero = 0;
     while (s->blen != 56u) sha256_update(s, &zero, 1u);
     uint8_t lenb[8];
-    for (int i = 0; i < 8; i++) lenb[i] = (uint8_t)(bits >> (56 - i * 8));
+    for (int i = 0; i < 8; i++) lenb[i] = (uint8_t)((bits >> (56 - i * 8)) & 0xFFu);
     sha256_update(s, lenb, 8u);
     for (int i = 0; i < 8; i++) {
-        out[i * 4] = (uint8_t)(s->h[i] >> 24);
-        out[i * 4 + 1] = (uint8_t)(s->h[i] >> 16);
-        out[i * 4 + 2] = (uint8_t)(s->h[i] >> 8);
-        out[i * 4 + 3] = (uint8_t)(s->h[i]);
+        out[i * 4] = (uint8_t)((s->h[i] >> 24) & 0xFFu);
+        out[i * 4 + 1] = (uint8_t)((s->h[i] >> 16) & 0xFFu);
+        out[i * 4 + 2] = (uint8_t)((s->h[i] >> 8) & 0xFFu);
+        out[i * 4 + 3] = (uint8_t)(s->h[i] & 0xFFu);
     }
 }
 
@@ -467,18 +467,18 @@ static void sha512_final(Sha512 *s, uint8_t *out, int is384) {
     while (s->blen != 112u) sha512_update(s, &zero, 1u);
     uint8_t lenb[16];
     for (int i = 0; i < 8; i++) lenb[i] = 0;
-    for (int i = 0; i < 8; i++) lenb[8 + i] = (uint8_t)(bits >> (56 - i * 8));
+    for (int i = 0; i < 8; i++) lenb[8 + i] = (uint8_t)((bits >> (56 - i * 8)) & 0xFFu);
     sha512_update(s, lenb, 16u);
     int words = is384 ? 6 : 8;
     for (int i = 0; i < words; i++) {
-        out[i * 8] = (uint8_t)(s->h[i] >> 56);
-        out[i * 8 + 1] = (uint8_t)(s->h[i] >> 48);
-        out[i * 8 + 2] = (uint8_t)(s->h[i] >> 40);
-        out[i * 8 + 3] = (uint8_t)(s->h[i] >> 32);
-        out[i * 8 + 4] = (uint8_t)(s->h[i] >> 24);
-        out[i * 8 + 5] = (uint8_t)(s->h[i] >> 16);
-        out[i * 8 + 6] = (uint8_t)(s->h[i] >> 8);
-        out[i * 8 + 7] = (uint8_t)(s->h[i]);
+        out[i * 8] = (uint8_t)((s->h[i] >> 56) & 0xFFu);
+        out[i * 8 + 1] = (uint8_t)((s->h[i] >> 48) & 0xFFu);
+        out[i * 8 + 2] = (uint8_t)((s->h[i] >> 40) & 0xFFu);
+        out[i * 8 + 3] = (uint8_t)((s->h[i] >> 32) & 0xFFu);
+        out[i * 8 + 4] = (uint8_t)((s->h[i] >> 24) & 0xFFu);
+        out[i * 8 + 5] = (uint8_t)((s->h[i] >> 16) & 0xFFu);
+        out[i * 8 + 6] = (uint8_t)((s->h[i] >> 8) & 0xFFu);
+        out[i * 8 + 7] = (uint8_t)(s->h[i] & 0xFFu);
     }
 }
 

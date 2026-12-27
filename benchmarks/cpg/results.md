@@ -1,7 +1,7 @@
 # cpg benchmark results
 
 Measured on this Apple Silicon MacBook Pro (arm64, macOS) with the **release**
-build of `cpg` (`apps/cpg/dist/cpg-macos-arm64`), C+ 0.3.3-alpha, 5,000-row
+build of `cpg` (`apps/cpg/dist/cpg-macos-arm64`), C+ 0.4.0-alpha, 5,000-row
 table, **durable WAL (`--wal-sync on`, fsync per commit)**.
 
 Reproduce:

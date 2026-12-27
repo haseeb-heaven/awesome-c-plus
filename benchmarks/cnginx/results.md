@@ -1,7 +1,7 @@
 # cnginx benchmark results
 
 Measured on **Apple M2, macOS 27.2.1 (arm64)**, cnginx 1.0.0 built with
-`c+ build --release` (C+ 0.3.3-alpha, v0.3.3-alpha release build, 188,360-byte
+`c+ build --release` (C+ 0.4.0-alpha, v0.4.0-alpha release build, 188,360-byte
 binary). Reproduce with:
 
 ```bash

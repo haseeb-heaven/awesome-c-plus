@@ -427,7 +427,7 @@ static int eval_scalar_func(Engine *E, Expr *e, RowCtx *ctx, Value **params, int
         *out = r;
     } else if (strcmp(f, "version") == 0) {
         char buf[128];
-        snprintf(buf, sizeof(buf), "PostgreSQL 16.0 (cpg %s, C+ 0.3.3-alpha)", CPG_VERSION);
+        snprintf(buf, sizeof(buf), "PostgreSQL 16.0 (cpg %s, C+ 0.4.0-alpha)", CPG_VERSION);
         *out = make_text_value(buf);
     } else if (strcmp(f, "now") == 0 || strcmp(f, "current_timestamp") == 0) {
         char buf[64];
@@ -1476,7 +1476,10 @@ static char *group_key_for(Engine *E, Stmt *s, RowCtx *ctx, Value **params, int 
     }
     *outlen = (int)b.len;
     {
-        char *res = b.data ? xstrdup(b.data) : xstrdup("");
+        int n = (int)b.len;
+        char *res = (char *)malloc((size_t)n + 1u);
+        if (n > 0 && b.data) memcpy(res, b.data, (size_t)n);
+        res[n] = 0;
         buf_free(&b);
         return res;
     }

@@ -1,7 +1,7 @@
 # cgdb — a terminal debugger frontend in C+
 
 `cgdb` is a full-screen terminal debugger frontend written in **Modern C+**
-0.3.3-alpha (default safe mode, `.cp` + `.hp`, C+ stdlib). It plays the role
+0.4.0-alpha (default safe mode, `.cp` + `.hp`, C+ stdlib). It plays the role
 cgdb plays for GDB: a source window with breakpoints and the current line, a
 side pane for locals / stack / registers / memory / breakpoints / disassembly,
 a gdb-flavoured command prompt and console — while the actual debugging is
@@ -60,7 +60,7 @@ release binary is ~170 KB with no runtime dependencies beyond libc and LLDB.
 
 ## Build
 
-Requirements: C+ 0.3.3-alpha, LLDB with its embedded Python (the system LLDB
+Requirements: C+ 0.4.0-alpha, LLDB with its embedded Python (the system LLDB
 that ships with macOS and most Linux distros has it), Python 3 (only for the
 build step that embeds the bridge script), and a C compiler for the tests and
 the selftest.
@@ -284,7 +284,7 @@ a fixture compiled at test time (37 checks on this machine).
 
 ## Benchmark
 
-Measured on this machine (arm64 macOS, C+ 0.3.3-alpha release build) —
+Measured on this machine (arm64 macOS, C+ 0.4.0-alpha release build) —
 full table and method in [benchmarks/cgdb/results.md](../../benchmarks/cgdb/results.md).
 
 | Benchmark | Unit | cgdb (C+ frontend) | LLDB batch baseline | Verdict |

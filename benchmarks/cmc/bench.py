@@ -161,7 +161,7 @@ def write_results(r):
     lines = []
     lines.append("# cmc benchmark results\n")
     lines.append("Measured on this Apple Silicon MacBook Pro (arm64, macOS 27.x) with the "
-                 "release build `apps/cmc/bin/cmc` (C+ 0.3.3-alpha, `--release --default "
+                 "release build `apps/cmc/bin/cmc` (C+ 0.4.0-alpha, `--release --default "
                  "--sanitize=none`), %d bytes. Reproduce with `python3 benchmarks/cmc/bench.py --write`.\n"
                  % r["binary_bytes"])
     lines.append("## 1. Frame render + diff write (240-entry directory, cursor moves every frame)\n")

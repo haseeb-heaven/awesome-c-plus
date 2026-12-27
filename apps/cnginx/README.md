@@ -22,7 +22,7 @@ complete HTTP server in one file with no external HTTP library.
 
 ## Build and run
 
-Requirements: C+ 0.3.3-alpha (`c+` on `PATH` or in `~/.capy/work/cplus-sdk/bin`),
+Requirements: C+ 0.4.0-alpha (`c+` on `PATH` or in `~/.capy/work/cplus-sdk/bin`),
 OpenSSL 3 headers and libraries, zlib.
 
 ```bash

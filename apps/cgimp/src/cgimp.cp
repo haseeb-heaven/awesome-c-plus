@@ -44,7 +44,7 @@ static const char *CGIMP_HELP =
 
 static void cg_print_version(void) {
     printf("cgimp %s\n", CGIMP_VERSION);
-    printf("toolchain: C+ 0.3.3-alpha (default safe mode), stb_image/stb_image_write (C ABI), GUI SDL3\n");
+    printf("toolchain: C+ 0.4.0-alpha (default safe mode), stb_image/stb_image_write (C ABI), GUI SDL3\n");
 }
 
 /* ---------------- option lookup helpers ---------------- */
@@ -927,7 +927,7 @@ static void cg_selftest_suite(void) {
     CgImage art = cg_img_new(23, 17);
     for (int y = 0; y < 17; y++) {
         for (int x = 0; x < 23; x++) {
-            cg_set_px(&art, x, y, cg_rgba((unsigned char)(x * 11), (unsigned char)(y * 15), (unsigned char)((x + y) * 7), (unsigned char)(200 + (x % 2) * 55)));
+            cg_set_px(&art, x, y, cg_rgba((unsigned char)(x * 11), (unsigned char)(y * 15), (unsigned char)(((x + y) * 7) % 256), (unsigned char)(200 + (x % 2) * 55)));
         }
     }
     char png_path[320], bmp_path[320], jpg_path[320], err[256];

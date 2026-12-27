@@ -989,7 +989,7 @@ static void draw_gui(Gui *g, SDL_Renderer *ren, int mx, int my, int *clicked) {
     char status_short[68];
     snprintf(status_short, sizeof(status_short), "%.65s", g->status[0] ? g->status : "Ready");
     text(ren, 12, CANVAS_H - 23, status_short, g->status_err ? C_RED : C_MUTED);
-    text_right(ren, CANVAS_W - 12, CANVAS_H - 23, "cobs 1.0.0  ·  C+ 0.3.3-alpha  ·  SDL3", C_DIM);
+    text_right(ren, CANVAS_W - 12, CANVAS_H - 23, "cobs 1.0.0  ·  C+ 0.4.0-alpha  ·  SDL3", C_DIM);
 }
 
 /* ------------------------------------------------------------------ */

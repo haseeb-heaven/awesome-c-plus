@@ -1,6 +1,6 @@
 # cobs benchmarks
 
-Machine: Apple MacBook Pro (Apple Silicon arm64), macOS 27.2.1, C+ 0.3.3-alpha,
+Machine: Apple MacBook Pro (Apple Silicon arm64), macOS 27.2.1, C+ 0.4.0-alpha,
 SDL3 3.4.22 (Homebrew), ffmpeg/ffprobe 9.1 (comparison baseline).
 Run with `python3 benchmarks/cobs/bench.py` (add `--json` for the raw JSON).
 

@@ -89,26 +89,31 @@ static uint32_t utf8_decode_at(const char *str, int *pi) {
     return (uint32_t)'?';
 }
 
+static void utf8_put(char *out, unsigned int v) {
+    unsigned char b = (unsigned char)(v & 0xFFu);
+    memcpy(out, &b, 1u);
+}
+
 static int utf8_encode(uint32_t cp, char *out) {
     if (cp < 0x80u) {
-        out[0] = (char)cp;
+        utf8_put(out, (unsigned int)cp);
         return 1;
     }
     if (cp < 0x800u) {
-        out[0] = (char)(0xC0u | (cp >> 6));
-        out[1] = (char)(0x80u | (cp & 0x3Fu));
+        utf8_put(out, 0xC0u | (cp >> 6));
+        utf8_put(out + 1, 0x80u | (cp & 0x3Fu));
         return 2;
     }
     if (cp < 0x10000u) {
-        out[0] = (char)(0xE0u | (cp >> 12));
-        out[1] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
-        out[2] = (char)(0x80u | (cp & 0x3Fu));
+        utf8_put(out, 0xE0u | (cp >> 12));
+        utf8_put(out + 1, 0x80u | ((cp >> 6) & 0x3Fu));
+        utf8_put(out + 2, 0x80u | (cp & 0x3Fu));
         return 3;
     }
-    out[0] = (char)(0xF0u | (cp >> 18));
-    out[1] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
-    out[2] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
-    out[3] = (char)(0x80u | (cp & 0x3Fu));
+    utf8_put(out, 0xF0u | (cp >> 18));
+    utf8_put(out + 1, 0x80u | ((cp >> 12) & 0x3Fu));
+    utf8_put(out + 2, 0x80u | ((cp >> 6) & 0x3Fu));
+    utf8_put(out + 3, 0x80u | (cp & 0x3Fu));
     return 4;
 }
 
@@ -2464,7 +2469,7 @@ int main(int argc, char **argv) {
             print_help();
             return 0;
         } else if (strcmp(a, "--version") == 0 || strcmp(a, "-V") == 0) {
-            printf("chtop %s (Modern C+, C+ 0.3.3-alpha)\n", CHTOP_VERSION);
+            printf("chtop %s (Modern C+, C+ 0.4.0-alpha)\n", CHTOP_VERSION);
             return 0;
         } else if (strcmp(a, "--selftest") == 0) {
             return run_selftest();

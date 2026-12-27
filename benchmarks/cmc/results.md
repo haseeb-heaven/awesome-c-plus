@@ -1,6 +1,6 @@
 # cmc benchmark results
 
-Measured on this Apple Silicon MacBook Pro (arm64, macOS 27.x) with the release build `apps/cmc/bin/cmc` (C+ 0.3.3-alpha, `--release --default --sanitize=none`), 254000 bytes. Reproduce with `python3 benchmarks/cmc/bench.py --write`.
+Measured on this Apple Silicon MacBook Pro (arm64, macOS 27.x) with the release build `apps/cmc/bin/cmc` (C+ 0.4.0-alpha, `--release --default --sanitize=none`), 254000 bytes. Reproduce with `python3 benchmarks/cmc/bench.py --write`.
 
 ## 1. Frame render + diff write (240-entry directory, cursor moves every frame)
 

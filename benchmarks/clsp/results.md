@@ -1,7 +1,7 @@
 # clsp — LSP framework benchmark
 
 Measured on this Apple Silicon MacBook Pro (Darwin 27.2.0 arm64 — Apple M2, 8 GB RAM) with the
-C+ v0.3.3-alpha `--release` build (`apps/clsp/bin/clsp`, **218,040 bytes**, `--sanitize=none`,
+C+ v0.4.0-alpha `--release` build (`apps/clsp/bin/clsp`, **218,040 bytes**, `--sanitize=none`,
 `--default` mode). Script: [`bench.py`](bench.py) (`python3 benchmarks/clsp/bench.py`), raw
 output: [`results.json`](results.json).
 

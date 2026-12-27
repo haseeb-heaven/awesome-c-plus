@@ -1,6 +1,6 @@
 # cleveldb benchmark results
 
-Measured on arm64 / arm (Darwin 27.2.0, Python 3.15.3, SQLite 3.55.0, C+ 0.3.3-alpha).
+Measured on arm64 / arm (Darwin 27.2.0, Python 3.15.3, SQLite 3.55.0, C+ 0.4.0-alpha).
 Workload: 100,000 keys x 100-byte values, 50,000 random point lookups. Date: 2026-12-26.
 
 Reproduce with:

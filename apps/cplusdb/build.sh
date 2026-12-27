@@ -2,12 +2,21 @@
 # Build cplusdb with the C+ compiler (c+ v0.4.0-alpha).
 set -euo pipefail
 cd "$(dirname "$0")"
-if ! command -v c+ >/dev/null 2>&1; then
-  export PATH="$HOME/.capy/work/cplus-sdk-0.4.0/bin:$PATH"
+
+CPLUS="${CPLUS:-}"
+if [ -z "$CPLUS" ]; then
+  if [ -x "$HOME/.capy/work/cplus-sdk-0.4.0/bin/c+" ]; then
+    CPLUS="$HOME/.capy/work/cplus-sdk-0.4.0/bin/c+"
+  elif command -v c+ >/dev/null 2>&1; then
+    CPLUS="c+"
+  else
+    echo "error: C+ compiler not found. Install c+ 0.4.0-alpha or set CPLUS=/path/to/c+" >&2
+    exit 1
+  fi
 fi
-command -v c+ >/dev/null 2>&1 || { echo "error: c+ compiler not found (see README: toolchain)" >&2; exit 1; }
+
 mkdir -p bin
-c+ src/cplusdb.cp --release --default --no-werror --sanitize=none -o bin/cplusdb
+"$CPLUS" src/cplusdb.cp --release --default --no-werror --sanitize=none -o bin/cplusdb
 mkdir -p dist
 if [ "$(uname -s)" = "Darwin" ] && [ "$(uname -m)" = "arm64" ]; then
   cp bin/cplusdb dist/cplusdb-macos-arm64

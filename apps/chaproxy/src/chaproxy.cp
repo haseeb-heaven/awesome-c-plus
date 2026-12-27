@@ -2783,7 +2783,7 @@ int main(int argc, char **argv) {
             fputs(CHAPROXY_USAGE, stdout);
             return 0;
         } else if (strcmp(a, "--version") == 0 || strcmp(a, "-V") == 0) {
-            printf("chaproxy %s (C+ 0.3.3-alpha, Modern C+)\n", CHAPROXY_VERSION);
+            printf("chaproxy %s (C+ 0.4.0-alpha, Modern C+)\n", CHAPROXY_VERSION);
             return 0;
         } else if (strcmp(a, "--selftest") == 0) {
             selftest = 1;

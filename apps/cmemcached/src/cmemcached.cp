@@ -190,7 +190,7 @@ static uint32_t key_hash(const char *k, size_t n) {
     h ^= h >> 33;
     h *= 0xff51afd7ed558ccdULL;
     h ^= h >> 33;
-    return (uint32_t)h;
+    return (uint32_t)(h & 0xFFFFFFFFull);
 }
 
 /* ================================================================== */

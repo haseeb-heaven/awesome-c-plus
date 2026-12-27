@@ -1496,7 +1496,7 @@ static void cg_gui_mouse_down(CgApp *app, double mx, double my, int button) {
         if (cg_doc_point_in(app, px, py, &ix, &iy)) {
             CPLUS_NULLABLE CgLayer *l = cg_doc_active_layer(app->doc);
             if (l != nullptr) {
-                int n = cg_flood_fill(&l->img, ix = 0, iy = 0, app->fg, 16, app->doc->sel);
+                int n = cg_flood_fill(&l->img, ix, iy, app->fg, 16, app->doc->sel);
                 if (n > 0) {
                     cg_hist_commit(&app->hist, app->doc, "Fill");
                     cg_gui_mark(app);
@@ -2184,7 +2184,7 @@ static int cg_gui_shot(CgApp *app, const char *path) {
         SDL_DestroySurface(s);
         return -1;
     }
-    int rc = cg_write_png_rgb(path, w = 0, h = 0, rgb);
+    int rc = cg_write_png_rgb(path, w, h, rgb);
     free(rgb);
     SDL_DestroySurface(s);
     if (rc == 0)

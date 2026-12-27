@@ -61,7 +61,7 @@ Honest coverage against a classic LevelDB feature list:
 | File locking between processes | ❌ | gap: one writer per process, assumed by convention (no `LOCK` file); concurrent writers can corrupt a database |
 | Iterator refresh on newer snapshots | ❌ | gap: an open iterator keeps its own view |
 | Repair tool | ❌ | gap: `verify` reports; there is no `repair` command |
-| Windows build | ❌ | gap: C+ 0.3.3-alpha has no Windows compiler asset; `build.ps1` explains this and exits non-zero |
+| Windows build | ❌ | gap: C+ 0.4.0-alpha has no Windows compiler asset; `build.ps1` explains this and exits non-zero |
 | LevelDB on-disk format compatibility | ❌ | not compatible (different footer magic, manifest format and bloom layout) |
 
 ## On-disk layout
@@ -88,7 +88,7 @@ Honest coverage against a classic LevelDB feature list:
 ## Build
 
 ```sh
-# macOS / Linux (C+ 0.3.3-alpha on PATH or at ~/.capy/work/cplus-sdk/bin/c+)
+# macOS / Linux (C+ 0.4.0-alpha on PATH or at ~/.capy/work/cplus-sdk/bin/c+)
 cd apps/cleveldb
 ./build.sh                 # release: bin/cleveldb + dist/cleveldb-macos-arm64
 ./build.sh --debug         # debug build with the compiler's default sanitizers
@@ -97,7 +97,7 @@ cd apps/cleveldb
 scripts/build-all.sh cleveldb
 ```
 
-Windows: the C+ 0.3.3-alpha SDK has no Windows compiler asset, so `build.ps1`
+Windows: the C+ 0.4.0-alpha SDK has no Windows compiler asset, so `build.ps1`
 prints the reason and exits non-zero instead of pretending to build. The CLI
 sources only use POSIX file APIs (`open/pread/pwrite/fsync/rename`), so a
 Windows port needs a small shim once `c+` itself runs on Windows.
@@ -184,7 +184,7 @@ python3 -m pytest tests/cleveldb -q
 
 `python3 benchmarks/cleveldb/bench.py --write` — 100,000 keys × 100-byte values,
 50,000 random point lookups, measured on this Apple Silicon MacBook Pro
-(macOS arm64, SQLite 3.55.0, C+ 0.3.3-alpha release build). Full method and
+(macOS arm64, SQLite 3.55.0, C+ 0.4.0-alpha release build). Full method and
 notes: [benchmarks/cleveldb/results.md](../../benchmarks/cleveldb/results.md).
 
 | Workload | cleveldb | SQLite 3 baseline | Comparison |
