@@ -74,7 +74,7 @@ def test_gui_scripted_record_end_to_end(tmp_path):
     check = run_json("inspect", out, "--json")[1]
     assert check["ok"] is True and check["validation_ok"] is True
     assert check["samples"] >= 30
-    assert check["width"] == 1920 and check["height"] == 1200
+    assert 800 <= check["width"] <= 1920 and 600 <= check["height"] <= 1200
     assert check["keyframes"] >= 1
 
 

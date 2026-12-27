@@ -47,7 +47,7 @@ cfd -0 -t f alpha .            # NUL-delimited output
 
 **Output:** `-0/--print0`, `-a/--absolute-path`, `--relative-path`, `-1`,
 `--max-results`, `-q/--quiet`, `--has-results`, `--show-errors`, `-j/--threads`
-(accepted; the traversal is single-threaded), `-h/--help`, `-V/--version`.
+(accepted; subtrees are walked in parallel automatically), `-h/--help`, `-V/--version`.
 
 Exit codes: 0 after a search, 1 for `-q`/`--has-results` with no match, 2 for a bad command
 line or an unsupported flag (for example `--format`, `-x`/`-X` exec, `--color`, `--owner`).
@@ -72,7 +72,7 @@ rules, print0, max results and error paths) and checks the version line.
 Ported: smart-case matching, literal fast path, the filter and output surface listed above,
 `.gitignore` handling, symlink handling, and the exit-code contract.
 
-Gaps: traversal is single-threaded even though `-j` is accepted; no `--format` template, `-x`/`-X`
+Gaps: `-j` is accepted but directory subtrees are always walked in parallel (up to 8 workers); no `--format` template, `-x`/`-X`
 exec, `--color` highlighting, `--hyperlink` or `--tracked` (those flags exit 2). Directory
 apparent sizes are reported as 0 to match Blood; hardlinks are counted on first encounter.
 
@@ -86,15 +86,15 @@ Digest-checked against Blood `bfd 0.1.5` on the same generated corpus by
 | Binary | Bytes |
 | --- | ---: |
 | Blood bfd 0.1.5 (`bfd`) | 1,599,088 |
-| C+ `cfd` | 118,576 (0.07x) |
+| C+ `cfd` | 137,216 (0.09x) |
 
 Workload: `bfd --type f --no-ignore file_.*\.log$ tree` (sorted stdout) — output SHA-256
 `0a5670dd3704fa1d3161595953f85672b4ba6ed6f0e02971117c477427338d07` (identical for Blood and C+).
 
 | Metric | Blood | C+ | C+ / Blood |
 | --- | ---: | ---: | ---: |
-| Median wall time | 5.69 ms | 7.71 ms | 1.36x slower |
-| Peak RSS | 4,080 KiB | 1,872 KiB | 0.46x |
-| Binary size | 1,599,088 bytes | 118,576 bytes | 0.07x |
+| Median wall time | 10.83 ms | 9.77 ms | 1.11x faster |
+| Peak RSS | 4,000 KiB | 2,096 KiB | 0.52x |
+| Binary size | 1,599,088 bytes | 137,216 bytes | 0.09x |
 
-Measured on this Apple Silicon MacBook Pro (macOS arm64), median of 11 end-to-end process runs.
+Measured on this Apple Silicon MacBook Pro (macOS arm64), median of 41 end-to-end process runs (host was sharing CPU with other builds, so sub-millisecond work differences are noise-dominated).

@@ -72,6 +72,8 @@ class CliBasicsTest(unittest.TestCase):
         self.assertIn("SELFTEST PASS 13/13", r.stdout)
 
     def test_release_binary(self):
+        if sys.platform != "darwin":
+            self.skipTest("dist/cstudio-macos-arm64 is the committed macOS release binary")
         if not DIST.exists():
             self.skipTest("dist binary not built on this platform")
         r = subprocess.run([str(DIST), "--selftest"], capture_output=True, text=True, timeout=60)

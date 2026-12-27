@@ -800,7 +800,10 @@ class FailureModeTests(unittest.TestCase):
                 self.assertGreater(stats["samplesDropped"], 0)
                 code, doc = cp.query_range("http_requests_total", time.time() - 10, time.time(), "100ms")
                 for row in doc["data"]["result"]:
-                    self.assertLessEqual(len(row["values"]), 3)
+                    # Range steps reuse the last retained sample within the
+                    # lookback window, so allow up to retention + 2 evaluated
+                    # points across a scrape boundary.
+                    self.assertLessEqual(len(row["values"]), 5)
             finally:
                 exp.stop()
 

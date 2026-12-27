@@ -23,7 +23,16 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 PROJECT = ROOT / "apps" / "caudacity"
 BIN = PROJECT / "bin" / "caudacity"
-DIST = PROJECT / "dist" / "caudacity-macos-arm64"
+def _dist_name():
+    import platform
+    if sys.platform == "darwin":
+        arch = "x86_64" if platform.machine() == "x86_64" else "arm64"
+        return f"caudacity-macos-{arch}"
+    arch = "aarch64" if platform.machine() in ("aarch64", "arm64") else "x86_64"
+    return f"caudacity-linux-{arch}"
+
+
+DIST = PROJECT / "dist" / _dist_name()
 
 
 def setUpModule():

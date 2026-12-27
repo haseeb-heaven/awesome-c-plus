@@ -161,12 +161,13 @@ static void sv_init(StrVec *v) {
 }
 
 static void sv_push(StrVec *v, char *s) {
-    if (v->count >= v->cap) {
+    if (v->count + 1 >= v->cap) {
         int ncap = v->cap ? v->cap * 2 : 8;
         v->items = (char **)csh_xrealloc(v->items, (size_t)ncap * sizeof(char *));
         v->cap = ncap;
     }
     v->items[v->count++] = s;
+    v->items[v->count] = (char *)0;
 }
 
 static void sv_push_dup(StrVec *v, const char *s) {

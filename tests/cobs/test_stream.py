@@ -1,13 +1,15 @@
 """End-to-end RTMP broadcasting tests against a local ingest server."""
 import socket
 import struct
+import sys
 
 import pytest
 
 from cobs_util import LOCKED_REASON, count_frames_ffprobe, ffprobe, have_ffprobe, run_cobs, run_json, screen_locked
 from rtmp_server import RtmpTestServer
 
-pytestmark = pytest.mark.skipif(screen_locked(), reason=LOCKED_REASON)
+pytestmark = [pytest.mark.skipif(sys.platform != "darwin", reason="cobs is macOS-only (ScreenCaptureKit/AVFoundation)"),
+              pytest.mark.skipif(screen_locked(), reason=LOCKED_REASON)]
 
 
 def _flv_tags(path):

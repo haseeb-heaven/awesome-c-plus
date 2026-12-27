@@ -13,7 +13,6 @@
 #include <time.h>
 #include <unistd.h>
 #include <sys/stat.h>
-#include <SDL3/SDL.h>
 
 #include "cplus/cplus.h"
 #include "stdlib/gfx_sdl3.hp"

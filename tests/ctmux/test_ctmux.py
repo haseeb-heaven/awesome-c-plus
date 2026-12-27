@@ -240,7 +240,8 @@ class CtmuxCliTests(CtmuxBase):
         self.pane_contains("work", "AFTER_INTERRUPT")
         # capture-pane -p prepends scrollback
         self.cmd("send-keys", "-t", "work", "seq", "1", "60", "Enter")
-        self.pane_contains("work", "60")
+        self.wait_for(lambda: "\n1\n2\n3\n" in self.capture_pane("work", history=True),
+                      msg="seq output in the scrollback")
         hist = self.capture_pane("work", history=True)
         self.assertIn("\n1\n2\n3\n", hist)
         hist = self.capture_pane("work", history=True).splitlines()

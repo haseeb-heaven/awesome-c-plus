@@ -1338,7 +1338,10 @@ static int run_bench(int iters, int bw, int bh) {
     /* ray tracer: small BVH vs brute force */
     int rw = bw / 2 < 320 ? 320 : bw / 2;
     int rh = bh / 2 < 240 ? 240 : bh / 2;
-    uint32_t *rt = (uint32_t *)malloc((size_t)bw * (size_t)bh * sizeof(uint32_t));
+    size_t rt_pixels = (size_t)bw * (size_t)bh;
+    if ((size_t)rw * (size_t)rh > rt_pixels)
+        rt_pixels = (size_t)rw * (size_t)rh;
+    uint32_t *rt = (uint32_t *)malloc(rt_pixels * sizeof(uint32_t));
     if (rt == NULL) {
         scene_destroy(&s);
         return 1;

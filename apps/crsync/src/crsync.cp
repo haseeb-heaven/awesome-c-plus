@@ -158,7 +158,7 @@ static void selftest_sha256(void) {
             crsync_hex(d, CRSYNC_DIGEST_LEN, hex);
             st_check(strcmp(hex, "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0") == 0,
                      "sha256 of one million a (chunked update)");
-            free(buf);
+            crsync_raw_free(buf);
         }
     }
 }
@@ -218,7 +218,7 @@ static void selftest_delta(void) {
                 lit += plan.items[i].len;
         st_check(ok && lit == 0, "identical file plans as pure block copies");
     }
-    free(out);
+    crsync_raw_free(out);
     crsync_tokens_free(&plan);
     crsync_sig_free(&sig);
 
@@ -244,7 +244,7 @@ static void selftest_delta(void) {
         st_check(ok, "mutated file reconstructs byte-identically");
         st_check(lit <= 4096u * 4u + 137u + 4096u, "mutated file ships only local literals");
     }
-    free(out);
+    crsync_raw_free(out);
     crsync_tokens_free(&plan);
     crsync_sig_free(&sig);
 
@@ -269,7 +269,7 @@ static void selftest_delta(void) {
         st_check(ok, "insertion in the middle reconstructs byte-identically");
         st_check(lit < 4096u * 6u, "insertion ships at most a few blocks of literal data");
     }
-    free(out);
+    crsync_raw_free(out);
     crsync_tokens_free(&plan);
     crsync_sig_free(&sig);
 
@@ -279,7 +279,7 @@ static void selftest_delta(void) {
     st_check(ok && plan.count == 1 && plan.items[0].kind == CRSYNC_TOKEN_LITERAL && plan.items[0].len == 1u,
              "empty signature plans one literal");
     crsync_tokens_free(&plan);
-    free(arena);
+    crsync_raw_free(arena);
 }
 
 static void selftest_glob(void) {
@@ -345,7 +345,7 @@ static void selftest_protocol(void) {
         ok = ok && crsync_cur_get_str(&cur, &s) == 0 && strcmp(s, "hello/world") == 0;
         ok = ok && crsync_cur_get_u64(&cur, &v) == 0 && v == 0x0102030405060708ULL;
         ok = ok && crsync_cur_get_u32(&cur, &u) == 0 && u == 0xDEADBEEFu;
-        free(s);
+        crsync_raw_free(s);
         st_check(ok, "framed message round trip");
         ok = crsync_read_msg(&r, &type, &in) == 0 && type == CRSYNC_MSG_R_SIG;
         crsync_cur_init(&cur, in.data, in.len);
@@ -408,7 +408,7 @@ static int sender_read_message(sender_ctx *s, uint8_t *type, crsync_buf *payload
         crsync_cur_init(&cur, payload->data, payload->len);
         if (crsync_cur_get_str(&cur, &msg) == 0) {
             fprintf(stderr, "crsync: receiver aborted: %s\n", msg);
-            free(msg);
+            crsync_raw_free(msg);
         } else {
             fprintf(stderr, "crsync: receiver aborted\n");
         }
@@ -659,7 +659,7 @@ static int sender_send_link(sender_ctx *s, const char *rel, const char *fs_path)
     n = readlink(fs_path, target, 4096u);
     if (n < 0) {
         crsync_warn("cannot read symlink %s", rel);
-        free(target);
+        crsync_raw_free(target);
         return 0;
     }
     target[n] = '\0';
@@ -673,7 +673,7 @@ static int sender_send_link(sender_ctx *s, const char *rel, const char *fs_path)
         return -1;
     }
     crsync_buf_free(&p);
-    free(target);
+    crsync_raw_free(target);
     s->files_seen += 1;
     return 0;
 }
@@ -719,21 +719,21 @@ static int sender_walk(sender_ctx *s, const char *fs_dir, const char *rel_dir) {
         char *rel = rel_dir[0] != '\0' ? crsync_join(rel_dir, names[i]) : crsync_strdup(names[i]);
         struct stat st;
         if (fs_path == (char *)0 || rel == (char *)0) {
-            free(fs_path);
-            free(rel);
+            crsync_raw_free(fs_path);
+            crsync_raw_free(rel);
             s->failed = 1;
             break;
         }
         if (lstat(fs_path, &st) != 0) {
             crsync_warn("cannot stat %s", fs_path);
-            free(fs_path);
-            free(rel);
+            crsync_raw_free(fs_path);
+            crsync_raw_free(rel);
             continue;
         }
         if (S_ISDIR(st.st_mode)) {
             if (crsync_is_excluded(s->opts, rel, 1)) {
-                free(fs_path);
-                free(rel);
+                crsync_raw_free(fs_path);
+                crsync_raw_free(rel);
                 continue;
             }
             if (s->opts->recursive) {
@@ -755,12 +755,12 @@ static int sender_walk(sender_ctx *s, const char *fs_dir, const char *rel_dir) {
         } else if (s->opts->verbose) {
             printf("skipping special file %s\n", rel);
         }
-        free(fs_path);
-        free(rel);
+        crsync_raw_free(fs_path);
+        crsync_raw_free(rel);
     }
     for (i = 0; i < count; i++)
-        free(names[i]);
-    free(names);
+        crsync_raw_free(names[i]);
+    crsync_raw_free(names);
     return s->failed ? -1 : 0;
 }
 
@@ -792,7 +792,7 @@ static int sender_send_source(sender_ctx *s, const char *src,
         if (!s->opts->recursive) {
             if (!s->opts->quiet)
                 fprintf(stderr, "crsync: skipping directory %s (use -r)\n", clean);
-            free(clean);
+            crsync_raw_free(clean);
             return 0;
         }
         if (trailing || name_override != (const char *)0) {
@@ -827,7 +827,7 @@ static int sender_send_source(sender_ctx *s, const char *src,
     } else {
         crsync_warn("skipping special file %s", clean);
     }
-    free(clean);
+    crsync_raw_free(clean);
     return s->failed ? -1 : 0;
 }
 
@@ -897,35 +897,35 @@ static int receiver_handle_dir(receiver_ctx *st, crsync_cur *cur) {
     CPLUS_NULLABLE char *full;
     if (crsync_cur_get_str(cur, &rel) != 0 || crsync_cur_get_u32(cur, &mode) != 0 ||
         crsync_cur_get_u64(cur, &mtime) != 0) {
-        free(rel);
+        crsync_raw_free(rel);
         return receiver_send_abort(st, "malformed directory message");
     }
     if (!crsync_relpath_ok(rel)) {
-        free(rel);
+        crsync_raw_free(rel);
         return receiver_send_abort(st, "unsafe path in directory message");
     }
     if (crsync_set_add(&st->seen, rel) != 0) {
-        free(rel);
+        crsync_raw_free(rel);
         return receiver_send_abort(st, "out of memory");
     }
     if (receiver_record_dir(st, rel, mode, (int64_t)mtime) != 0) {
-        free(rel);
+        crsync_raw_free(rel);
         return receiver_send_abort(st, "out of memory");
     }
     full = crsync_join(st->dest, rel);
     if (full == (char *)0) {
-        free(rel);
+        crsync_raw_free(rel);
         return receiver_send_abort(st, "out of memory");
     }
     if (!st->opts->dry_run) {
         if (crsync_mkdir_p(full) != 0) {
-            free(full);
-            free(rel);
+            crsync_raw_free(full);
+            crsync_raw_free(rel);
             return receiver_send_abort(st, "cannot create destination directory");
         }
     }
-    free(full);
-    free(rel);
+    crsync_raw_free(full);
+    crsync_raw_free(rel);
     return 0;
 }
 
@@ -935,58 +935,58 @@ static int receiver_handle_link(receiver_ctx *st, crsync_cur *cur) {
     char *full;
     struct stat sb;
     if (crsync_cur_get_str(cur, &rel) != 0 || crsync_cur_get_str(cur, &target) != 0) {
-        free(rel);
-        free(target);
+        crsync_raw_free(rel);
+        crsync_raw_free(target);
         return receiver_send_abort(st, "malformed symlink message");
     }
     if (!crsync_relpath_ok(rel)) {
-        free(rel);
-        free(target);
+        crsync_raw_free(rel);
+        crsync_raw_free(target);
         return receiver_send_abort(st, "unsafe path in symlink message");
     }
     if (crsync_set_add(&st->seen, rel) != 0) {
-        free(rel);
-        free(target);
+        crsync_raw_free(rel);
+        crsync_raw_free(target);
         return receiver_send_abort(st, "out of memory");
     }
     full = crsync_join(st->dest, rel);
     if (full == (char *)0) {
-        free(rel);
-        free(target);
+        crsync_raw_free(rel);
+        crsync_raw_free(target);
         return receiver_send_abort(st, "out of memory");
     }
     if (st->opts->dry_run) {
         st->links_created += 1;
-        free(full);
-        free(rel);
-        free(target);
+        crsync_raw_free(full);
+        crsync_raw_free(rel);
+        crsync_raw_free(target);
         return 0;
     }
     if (crsync_mkdir_parent(full) != 0) {
-        free(full);
-        free(rel);
-        free(target);
+        crsync_raw_free(full);
+        crsync_raw_free(rel);
+        crsync_raw_free(target);
         return receiver_send_abort(st, "cannot create parent directory for symlink");
     }
     if (lstat(full, &sb) == 0) {
         if (S_ISDIR(sb.st_mode)) {
-            free(full);
-            free(rel);
-            free(target);
+            crsync_raw_free(full);
+            crsync_raw_free(rel);
+            crsync_raw_free(target);
             return receiver_send_abort(st, "cannot replace a directory with a symlink");
         }
         unlink(full);
     }
     if (symlink(target, full) != 0) {
-        free(full);
-        free(rel);
-        free(target);
+        crsync_raw_free(full);
+        crsync_raw_free(rel);
+        crsync_raw_free(target);
         return receiver_send_abort(st, "cannot create symlink");
     }
     st->links_created += 1;
-    free(full);
-    free(rel);
-    free(target);
+    crsync_raw_free(full);
+    crsync_raw_free(rel);
+    crsync_raw_free(target);
     return 0;
 }
 
@@ -1012,20 +1012,20 @@ static int receiver_handle_file(receiver_ctx *st, crsync_cur *cur) {
 
     if (crsync_cur_get_str(cur, &rel) != 0 || crsync_cur_get_u64(cur, &size) != 0 ||
         crsync_cur_get_u32(cur, &mode) != 0 || crsync_cur_get_u64(cur, &mtime) != 0) {
-        free(rel);
+        crsync_raw_free(rel);
         return receiver_send_abort(st, "malformed file message");
     }
     if (!crsync_relpath_ok(rel)) {
-        free(rel);
+        crsync_raw_free(rel);
         return receiver_send_abort(st, "unsafe path in file message");
     }
     if (crsync_set_add(&st->seen, rel) != 0) {
-        free(rel);
+        crsync_raw_free(rel);
         return receiver_send_abort(st, "out of memory");
     }
     full = crsync_join(st->dest, rel);
     if (full == (char *)0) {
-        free(rel);
+        crsync_raw_free(rel);
         return receiver_send_abort(st, "out of memory");
     }
     memset(&sig, 0, sizeof(crsync_signature));
@@ -1039,13 +1039,13 @@ static int receiver_handle_file(receiver_ctx *st, crsync_cur *cur) {
                 old_mtime = crsync_stat_mtime_ns(&ost);
         } else if (mrc == -2) {
             if (lstat(full, &dst) == 0 && S_ISDIR(dst.st_mode)) {
-                free(full);
-                free(rel);
+                crsync_raw_free(full);
+                crsync_raw_free(rel);
                 return receiver_send_abort(st, "destination path is a directory");
             }
         } else if (mrc == -3) {
-            free(full);
-            free(rel);
+            crsync_raw_free(full);
+            crsync_raw_free(rel);
             return receiver_send_abort(st, "cannot read existing destination file");
         }
     }
@@ -1058,8 +1058,8 @@ static int receiver_handle_file(receiver_ctx *st, crsync_cur *cur) {
         crsync_buf_free(&p);
         crsync_map_close(&old);
         st->files_skipped += 1;
-        free(full);
-        free(rel);
+        crsync_raw_free(full);
+        crsync_raw_free(rel);
         return 0;
     }
 
@@ -1072,8 +1072,8 @@ static int receiver_handle_file(receiver_ctx *st, crsync_cur *cur) {
         if (crsync_send_msg(&st->w, CRSYNC_MSG_R_SIG, &p) != 0) {
             crsync_buf_free(&p);
             crsync_map_close(&old);
-            free(full);
-            free(rel);
+            crsync_raw_free(full);
+            crsync_raw_free(rel);
             return receiver_send_abort(st, "cannot send signature");
         }
     } else {
@@ -1082,8 +1082,8 @@ static int receiver_handle_file(receiver_ctx *st, crsync_cur *cur) {
         if (crsync_sig_build(old.data, old.len, bs, &sig) != 0) {
             crsync_buf_free(&p);
             crsync_map_close(&old);
-            free(full);
-            free(rel);
+            crsync_raw_free(full);
+            crsync_raw_free(rel);
             return receiver_send_abort(st, "cannot build block signature");
         }
         crsync_buf_put_u32(&p, sig.block_size);
@@ -1097,8 +1097,8 @@ static int receiver_handle_file(receiver_ctx *st, crsync_cur *cur) {
             crsync_buf_free(&p);
             crsync_sig_free(&sig);
             crsync_map_close(&old);
-            free(full);
-            free(rel);
+            crsync_raw_free(full);
+            crsync_raw_free(rel);
             return receiver_send_abort(st, "cannot send signature");
         }
     }
@@ -1111,8 +1111,8 @@ static int receiver_handle_file(receiver_ctx *st, crsync_cur *cur) {
         if (crsync_mkdir_parent(full) != 0) {
             crsync_sig_free(&sig);
             crsync_map_close(&old);
-            free(full);
-            free(rel);
+            crsync_raw_free(full);
+            crsync_raw_free(rel);
             return receiver_send_abort(st, "cannot create destination directory");
         }
         slash = strrchr(full, '/');
@@ -1127,21 +1127,21 @@ static int receiver_handle_file(receiver_ctx *st, crsync_cur *cur) {
                  (unsigned long long)st->tmp_seq);
         st->tmp_seq += 1;
         tmp = crsync_join(dir != (char *)0 ? dir : ".", tmpname);
-        free(dir);
+        crsync_raw_free(dir);
         if (tmp == (char *)0) {
             crsync_sig_free(&sig);
             crsync_map_close(&old);
-            free(full);
-            free(rel);
+            crsync_raw_free(full);
+            crsync_raw_free(rel);
             return receiver_send_abort(st, "out of memory");
         }
         out_fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
         if (out_fd < 0) {
-            free(tmp);
+            crsync_raw_free(tmp);
             crsync_sig_free(&sig);
             crsync_map_close(&old);
-            free(full);
-            free(rel);
+            crsync_raw_free(full);
+            crsync_raw_free(rel);
             return receiver_send_abort(st, "cannot create temporary file");
         }
     }
@@ -1159,11 +1159,11 @@ static int receiver_handle_file(receiver_ctx *st, crsync_cur *cur) {
                 close(out_fd);
             if (tmp != (char *)0)
                 unlink(tmp);
-            free(tmp);
+            crsync_raw_free(tmp);
             crsync_sig_free(&sig);
             crsync_map_close(&old);
-            free(full);
-            free(rel);
+            crsync_raw_free(full);
+            crsync_raw_free(rel);
             return receiver_send_abort(st, "truncated token stream");
         }
         if (type == CRSYNC_MSG_S_LITERAL) {
@@ -1173,11 +1173,11 @@ static int receiver_handle_file(receiver_ctx *st, crsync_cur *cur) {
                     close(out_fd);
                 if (tmp != (char *)0)
                     unlink(tmp);
-                free(tmp);
+                crsync_raw_free(tmp);
                 crsync_sig_free(&sig);
                 crsync_map_close(&old);
-                free(full);
-                free(rel);
+                crsync_raw_free(full);
+                crsync_raw_free(rel);
                 return receiver_send_abort(st, "literal data exceeds declared file size");
             }
             crsync_sha256_update(&sha, msg.data, msg.len);
@@ -1185,11 +1185,11 @@ static int receiver_handle_file(receiver_ctx *st, crsync_cur *cur) {
                 crsync_buf_free(&msg);
                 close(out_fd);
                 unlink(tmp);
-                free(tmp);
+                crsync_raw_free(tmp);
                 crsync_sig_free(&sig);
                 crsync_map_close(&old);
-                free(full);
-                free(rel);
+                crsync_raw_free(full);
+                crsync_raw_free(rel);
                 return receiver_send_abort(st, "write error");
             }
             produced += msg.len;
@@ -1232,11 +1232,11 @@ static int receiver_handle_file(receiver_ctx *st, crsync_cur *cur) {
                     close(out_fd);
                 if (tmp != (char *)0)
                     unlink(tmp);
-                free(tmp);
+                crsync_raw_free(tmp);
                 crsync_sig_free(&sig);
                 crsync_map_close(&old);
-                free(full);
-                free(rel);
+                crsync_raw_free(full);
+                crsync_raw_free(rel);
                 return receiver_send_abort(st, "invalid copy token");
             }
         } else if (type == CRSYNC_MSG_S_END_FILE) {
@@ -1253,11 +1253,11 @@ static int receiver_handle_file(receiver_ctx *st, crsync_cur *cur) {
                     close(out_fd);
                 if (tmp != (char *)0)
                     unlink(tmp);
-                free(tmp);
+                crsync_raw_free(tmp);
                 crsync_sig_free(&sig);
                 crsync_map_close(&old);
-                free(full);
-                free(rel);
+                crsync_raw_free(full);
+                crsync_raw_free(rel);
                 return receiver_send_abort(st, "malformed end-of-file message");
             }
             if (produced != size || declared != size ||
@@ -1267,11 +1267,11 @@ static int receiver_handle_file(receiver_ctx *st, crsync_cur *cur) {
                     close(out_fd);
                 if (tmp != (char *)0)
                     unlink(tmp);
-                free(tmp);
+                crsync_raw_free(tmp);
                 crsync_sig_free(&sig);
                 crsync_map_close(&old);
-                free(full);
-                free(rel);
+                crsync_raw_free(full);
+                crsync_raw_free(rel);
                 return receiver_send_abort(st, "integrity check failed");
             }
             crsync_buf_free(&msg);
@@ -1282,11 +1282,11 @@ static int receiver_handle_file(receiver_ctx *st, crsync_cur *cur) {
                 close(out_fd);
             if (tmp != (char *)0)
                 unlink(tmp);
-            free(tmp);
+            crsync_raw_free(tmp);
             crsync_sig_free(&sig);
             crsync_map_close(&old);
-            free(full);
-            free(rel);
+            crsync_raw_free(full);
+            crsync_raw_free(rel);
             return receiver_send_abort(st, "sender reported an error");
         } else {
             crsync_buf_free(&msg);
@@ -1294,11 +1294,11 @@ static int receiver_handle_file(receiver_ctx *st, crsync_cur *cur) {
                 close(out_fd);
             if (tmp != (char *)0)
                 unlink(tmp);
-            free(tmp);
+            crsync_raw_free(tmp);
             crsync_sig_free(&sig);
             crsync_map_close(&old);
-            free(full);
-            free(rel);
+            crsync_raw_free(full);
+            crsync_raw_free(rel);
             return receiver_send_abort(st, "unexpected message while receiving a file");
         }
         crsync_buf_free(&msg);
@@ -1313,24 +1313,24 @@ static int receiver_handle_file(receiver_ctx *st, crsync_cur *cur) {
             (void)crsync_set_fd_times(out_fd, (int64_t)mtime);
         if (close(out_fd) != 0) {
             unlink(tmp);
-            free(tmp);
+            crsync_raw_free(tmp);
             crsync_sig_free(&sig);
             crsync_map_close(&old);
-            free(full);
-            free(rel);
+            crsync_raw_free(full);
+            crsync_raw_free(rel);
             return receiver_send_abort(st, "cannot close temporary file");
         }
         out_fd = -1;
         if (rename(tmp, full) != 0) {
             unlink(tmp);
-            free(tmp);
+            crsync_raw_free(tmp);
             crsync_sig_free(&sig);
             crsync_map_close(&old);
-            free(full);
-            free(rel);
+            crsync_raw_free(full);
+            crsync_raw_free(rel);
             return receiver_send_abort(st, "cannot rename temporary file into place");
         }
-        free(tmp);
+        crsync_raw_free(tmp);
         tmp = (char *)0;
     } else if (st->opts->preserve_perms || st->opts->preserve_times) {
         /* nothing written on dry-run */
@@ -1343,16 +1343,16 @@ static int receiver_handle_file(receiver_ctx *st, crsync_cur *cur) {
     crsync_buf_init(&p);
     if (crsync_send_msg(&st->w, CRSYNC_MSG_R_ACK, &p) != 0) {
         crsync_buf_free(&p);
-        free(full);
-        free(rel);
+        crsync_raw_free(full);
+        crsync_raw_free(rel);
         return receiver_send_abort(st, "cannot acknowledge file");
     }
     crsync_buf_free(&p);
     if (st->opts->verbose)
         printf("%s  %llu bytes %s\n", rel, (unsigned long long)size,
                st->opts->dry_run ? "(dry-run)" : "synced");
-    free(full);
-    free(rel);
+    crsync_raw_free(full);
+    crsync_raw_free(rel);
     return 0;
 }
 
@@ -1367,7 +1367,7 @@ static int receiver_delete_walk(receiver_ctx *st, const char *rel_dir) {
         return 1;
     d = opendir(fs_dir);
     if (d == (DIR *)0) {
-        free(fs_dir);
+        crsync_raw_free(fs_dir);
         return 0;
     }
     while ((e = readdir(d)) != (struct dirent *)0) {
@@ -1387,13 +1387,13 @@ static int receiver_delete_walk(receiver_ctx *st, const char *rel_dir) {
         }
         fs = crsync_join(st->dest, rel);
         if (fs == (char *)0) {
-            free(rel);
+            crsync_raw_free(rel);
             remaining = 1;
             continue;
         }
         if (lstat(fs, &sb) != 0) {
-            free(fs);
-            free(rel);
+            crsync_raw_free(fs);
+            crsync_raw_free(rel);
             remaining = 1;
             continue;
         }
@@ -1434,11 +1434,11 @@ static int receiver_delete_walk(receiver_ctx *st, const char *rel_dir) {
         }
         if (keep)
             remaining = 1;
-        free(fs);
-        free(rel);
+        crsync_raw_free(fs);
+        crsync_raw_free(rel);
     }
     closedir(d);
-    free(fs_dir);
+    crsync_raw_free(fs_dir);
     return remaining;
 }
 
@@ -1456,7 +1456,7 @@ static void receiver_apply_dir_meta(receiver_ctx *st) {
             (void)chmod(full, (mode_t)(d->mode & 07777));
         if (st->opts->preserve_times)
             (void)crsync_set_path_times(full, d->mtime);
-        free(full);
+        crsync_raw_free(full);
     }
 }
 
@@ -1513,7 +1513,7 @@ static int receiver_process(receiver_ctx *st) {
             CPLUS_NULLABLE char *msg = (char *)0;
             if (crsync_cur_get_str(&cur, &msg) == 0) {
                 fprintf(stderr, "crsync: remote error: %s\n", msg);
-                free(msg);
+                crsync_raw_free(msg);
             }
             st->failed = 1;
             crsync_buf_free(&payload);
@@ -1532,8 +1532,8 @@ static void receiver_ctx_free(receiver_ctx *st) {
     size_t i;
     crsync_set_free(&st->seen);
     for (i = 0; i < st->dir_count; i++)
-        free(st->dirs[i].path);
-    free(st->dirs);
+        crsync_raw_free(st->dirs[i].path);
+    crsync_raw_free(st->dirs);
     st->dirs = (receiver_dir *)0;
     st->dir_count = 0;
     st->dir_cap = 0;
@@ -1670,7 +1670,7 @@ static char *build_server_command(const crsync_opts *o, int as_sender,
         if (arg != (char *)0) {
             snprintf(arg, n, "--exclude=%s", o->excludes[i]);
             append_quoted(&b, arg);
-            free(arg);
+            crsync_raw_free(arg);
         }
     }
     append_quoted(&b, ".");
@@ -1843,10 +1843,10 @@ static int do_push(const crsync_opts *opts, char **sources, int nsrc, const char
         char *cmd = build_server_command(opts, 0, dest, (char **)0, 0);
         if (cmd == (char *)0 || spawn_remote(&ch, opts->rsh, host, cmd) != 0) {
             crsync_warn("cannot start remote transport to %s", (host != (const char *)0) ? host : "local");
-            free(cmd);
+            crsync_raw_free(cmd);
             return 1;
         }
-        free(cmd);
+        crsync_raw_free(cmd);
     } else {
         if (spawn_local_receiver(&ch, opts, dest) != 0) {
             crsync_warn("cannot start receiver for %s", dest);
@@ -1923,10 +1923,10 @@ static int do_pull(const crsync_opts *opts, char **sources, int nsrc, const char
     cmd = build_server_command(opts, 1, (const char *)0, sources, nsrc);
     if (cmd == (char *)0 || spawn_remote(&ch, opts->rsh, host, cmd) != 0) {
         crsync_warn("cannot start remote sender on %s", host);
-        free(cmd);
+        crsync_raw_free(cmd);
         return 1;
     }
-    free(cmd);
+    crsync_raw_free(cmd);
     memset(&st, 0, sizeof(receiver_ctx));
     st.opts = opts;
     st.dest = dest;
@@ -1991,7 +1991,7 @@ static int parse_remote_spec(const char *arg, char **host, char **path) {
     (*host)[colon - arg] = '\0';
     *path = crsync_strdup(colon + 1);
     if (*path == (char *)0) {
-        free(*host);
+        crsync_raw_free(*host);
         return 0;
     }
     return 1;
@@ -2059,7 +2059,7 @@ static int parse_options(int argc, char **argv, crsync_opts *o, char ***position
             if (strncmp(arg, "--", 2) == 0 && eq != (const char *)0) {
                 nlen = (size_t)(eq - arg);
                 if (nlen >= sizeof(name)) {
-                    free(pos);
+                    crsync_raw_free(pos);
                     return 2;
                 }
                 memcpy(name, arg, nlen);
@@ -2072,19 +2072,19 @@ static int parse_options(int argc, char **argv, crsync_opts *o, char ***position
                 val = arg + 2;
             } else {
                 if (strlen(arg) >= sizeof(name)) {
-                    free(pos);
+                    crsync_raw_free(pos);
                     return 2;
                 }
                 memcpy(name, arg, strlen(arg) + 1u);
             }
             if (strcmp(name, "-h") == 0 || strcmp(name, "--help") == 0) {
                 crsync_usage(stdout);
-                free(pos);
+                crsync_raw_free(pos);
                 return 3;
             }
             if (strcmp(name, "-V") == 0 || strcmp(name, "--version") == 0) {
                 crsync_version();
-                free(pos);
+                crsync_raw_free(pos);
                 return 3;
             }
             if (strcmp(name, "-a") == 0 || strcmp(name, "--archive") == 0) {
@@ -2124,21 +2124,21 @@ static int parse_options(int argc, char **argv, crsync_opts *o, char ***position
                 if (val == (const char *)0) {
                     if (i + 1 >= argc) {
                         fprintf(stderr, "crsync: option %s needs a value\n", name);
-                        free(pos);
+                        crsync_raw_free(pos);
                         return 2;
                     }
                     val = argv[++i];
                 }
                 if (strcmp(name, "--exclude") == 0) {
                     if (crsync_opts_add_exclude(o, val) != 0) {
-                        free(pos);
+                        crsync_raw_free(pos);
                         return 2;
                     }
                 } else if (strcmp(name, "--exclude-from") == 0) {
                     int err = 0;
                     if (read_exclude_file(o, val, &err) != 0) {
                         fprintf(stderr, "crsync: cannot read exclude file %s\n", val);
-                        free(pos);
+                        crsync_raw_free(pos);
                         return 2;
                     }
                 } else if (strcmp(name, "--block-size") == 0) {
@@ -2146,7 +2146,7 @@ static int parse_options(int argc, char **argv, crsync_opts *o, char ***position
                         o->block_size > CRSYNC_MAX_BLOCK_SIZE) {
                         fprintf(stderr, "crsync: invalid --block-size %s (allowed %u..%u)\n", val,
                                 CRSYNC_MIN_BLOCK_SIZE, CRSYNC_MAX_BLOCK_SIZE);
-                        free(pos);
+                        crsync_raw_free(pos);
                         return 2;
                     }
                 } else if (strcmp(name, "-e") == 0 || strcmp(name, "--rsh") == 0) {
@@ -2179,12 +2179,12 @@ static int parse_options(int argc, char **argv, crsync_opts *o, char ***position
                 }
                 if (bad) {
                     fprintf(stderr, "crsync: unknown option %s\n", arg);
-                    free(pos);
+                    crsync_raw_free(pos);
                     return 2;
                 }
             } else {
                 fprintf(stderr, "crsync: unknown option %s\n", arg);
-                free(pos);
+                crsync_raw_free(pos);
                 return 2;
             }
             i++;
@@ -2195,7 +2195,7 @@ static int parse_options(int argc, char **argv, crsync_opts *o, char ***position
             cap *= 2;
             grown = (char **)crsync_raw_realloc(pos, (size_t)cap * sizeof(char *));
             if (grown == (char **)0) {
-                free(pos);
+                crsync_raw_free(pos);
                 return 2;
             }
             pos = grown;
@@ -2226,7 +2226,7 @@ static int server_mode(int argc, char **argv) {
         return rc == 3 ? 0 : 2;
     if (npos < 2) {
         fprintf(stderr, "crsync: --server expects ROOT PATH...\n");
-        free(pos);
+        crsync_raw_free(pos);
         return 2;
     }
     /* positionals[0] is the "." placeholder; the real paths follow */
@@ -2247,7 +2247,7 @@ static int server_mode(int argc, char **argv) {
             if (failed) {
                 fprintf(stderr, "crsync: protocol handshake failed\n");
                 crsync_writer_free(&s.w);
-                free(pos);
+                crsync_raw_free(pos);
                 crsync_opts_free(&o);
                 return 1;
             }
@@ -2271,12 +2271,12 @@ static int server_mode(int argc, char **argv) {
         crsync_writer_flush(&s.w);
         crsync_writer_free(&s.w);
         crsync_reader_free(&s.r);
-        free(pos);
+        crsync_raw_free(pos);
         crsync_opts_free(&o);
         return s.failed ? 1 : 0;
     }
     rc = receiver_run(&o, pos[1], STDIN_FILENO, STDOUT_FILENO);
-    free(pos);
+    crsync_raw_free(pos);
     crsync_opts_free(&o);
     return rc;
 }
@@ -2317,7 +2317,7 @@ int main(int argc, char **argv) {
     }
     if (npos < 2) {
         crsync_usage(stderr);
-        free(pos);
+        crsync_raw_free(pos);
         crsync_opts_free(&o);
         return 2;
     }
@@ -2393,7 +2393,7 @@ int main(int argc, char **argv) {
                         }
                     }
                     if (parent != (char *)0) {
-                        free(dest_dir);
+                        crsync_raw_free(dest_dir);
                         dest_dir = parent;
                     }
                     if (name_override == (char *)0)
@@ -2404,19 +2404,19 @@ int main(int argc, char **argv) {
                     if (do_push(&o, pos, nsrc, dest, (const char *)0, name_override) != 0)
                         failed = 1;
                 } else {
-                    free(dest_dir);
+                    crsync_raw_free(dest_dir);
                 }
             }
         }
-        free(dest_host);
-        free(dest_path);
-        free(src_host);
-        free(src_path);
-        free(name_override);
+        crsync_raw_free(dest_host);
+        crsync_raw_free(dest_path);
+        crsync_raw_free(src_host);
+        crsync_raw_free(src_path);
+        crsync_raw_free(name_override);
         if (dest != (char *)0 && dest != dest_arg)
-            free(dest);
+            crsync_raw_free(dest);
     }
-    free(pos);
+    crsync_raw_free(pos);
     crsync_opts_free(&o);
     return failed ? 1 : 0;
 }

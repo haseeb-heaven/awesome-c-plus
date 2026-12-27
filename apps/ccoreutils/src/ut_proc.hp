@@ -365,6 +365,36 @@ static int find_exec(const FindState *state, const FindNode *node, const char *p
     return rc;
 }
 
+static int find_match_ci(const char *pat, const char *name) {
+#ifdef FNM_CASEFOLD
+    return fnmatch(pat, name, FNM_CASEFOLD) == 0;
+#else
+    size_t plen = strlen(pat);
+    size_t nlen = strlen(name);
+    char *lp = (char *)malloc(plen + 1);
+    char *ln = (char *)malloc(nlen + 1);
+    if (lp == (char *)0 || ln == (char *)0) {
+        free(lp);
+        free(ln);
+        return fnmatch(pat, name, 0) == 0;
+    }
+    for (size_t i = 0; i < plen; i++) {
+        char c = pat[i];
+        lp[i] = (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
+    }
+    lp[plen] = '\0';
+    for (size_t i = 0; i < nlen; i++) {
+        char c = name[i];
+        ln[i] = (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
+    }
+    ln[nlen] = '\0';
+    int ok = fnmatch(lp, ln, 0) == 0;
+    free(lp);
+    free(ln);
+    return ok;
+#endif
+}
+
 static int find_eval(const FindState *state, int node_id, const char *path,
                      const char *base, const struct stat *st, const char *stype,
                      int depth) {
@@ -390,11 +420,7 @@ static int find_eval(const FindState *state, int node_id, const char *path,
         case FK_NAME:
             return fnmatch(n->arg, base, 0) == 0;
         case FK_INAME:
-#ifdef FNM_CASEFOLD
-            return fnmatch(n->arg, base, FNM_CASEFOLD) == 0;
-#else
-            return fnmatch(n->arg, base, 0) == 0;
-#endif
+            return find_match_ci(n->arg, base);
         case FK_PATH:
             return fnmatch(n->arg, path, 0) == 0;
         case FK_TYPE:

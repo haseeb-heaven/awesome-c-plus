@@ -3,6 +3,7 @@ import json
 import os
 import signal
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -11,7 +12,8 @@ import pytest
 from cobs_util import (BIN, PROJECT, LOCKED_REASON, count_frames_ffprobe, ensure_built, ffprobe,
                        have_ffprobe, run_cobs, run_json, screen_locked, top_level_boxes, wait_for)
 
-pytestmark = [pytest.mark.skipif(os.environ.get("COBS_SKIP_CAPTURE") == "1",
+pytestmark = [pytest.mark.skipif(sys.platform != "darwin", reason="cobs is macOS-only (ScreenCaptureKit/AVFoundation)"),
+              pytest.mark.skipif(os.environ.get("COBS_SKIP_CAPTURE") == "1",
                                 reason="capture tests disabled by COBS_SKIP_CAPTURE=1"),
               pytest.mark.skipif(screen_locked(), reason=LOCKED_REASON)]
 
@@ -86,14 +88,16 @@ def test_record_without_faststart_orders_mdat_before_moov(tmp_path):
 def test_record_region_crops_to_scaled_region(tmp_path):
     out = tmp_path / "region.mp4"
     payload = _record(out, "--frames", "24", "--region", "0,0,400,300", "--quiet")
-    assert payload["width"] == 800 and payload["height"] == 600
+    scale = payload["width"] // 400
+    assert scale in (1, 2), f"unexpected DPR scale {scale} (width={payload['width']})"
+    assert payload["width"] == 400 * scale and payload["height"] == 300 * scale
     proc, info = run_json("inspect", out, "--json")
     assert proc.returncode == 0
-    assert info["width"] == 800 and info["height"] == 600
+    assert info["width"] == 400 * scale and info["height"] == 300 * scale
     assert info["validation_ok"] is True
     if have_ffprobe():
         v = ffprobe(out)["streams"][0]
-        assert int(v["width"]) == 800 and int(v["height"]) == 600
+        assert int(v["width"]) == 400 * scale and int(v["height"]) == 300 * scale
 
 
 def test_record_max_width_downscale(tmp_path):
@@ -120,7 +124,7 @@ def test_record_quality_changes_the_target_bitrate(tmp_path):
 
     def target(quality):
         out = tmp_path / f"plan-{quality}.mp4"
-        p = subprocess.run([str(BIN), "record", "-o", str(out), "--region", "0,0,200,200",
+        p = subprocess.run([str(BIN), "record", "-o", str(out), "--region", "0,0,500,400",
                             "--frames", "1", "--quality", quality],
                            capture_output=True, text=True, timeout=120)
         assert p.returncode == 0, p.stderr

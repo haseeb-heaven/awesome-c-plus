@@ -5,7 +5,7 @@ Digest-checked against the Blood original on the same generated corpus (`benchma
 | Binary | Bytes |
 | --- | ---: |
 | Blood bfd 0.1.5 (`bfd`) | 1,599,088 |
-| C+ `cfd` | 119,872 (0.07x) |
+| C+ `cfd` | 137,216 (0.09x) |
 
 Workload: `bfd --type f --no-ignore file_.*\.log$ tree`
 
@@ -13,8 +13,8 @@ Output SHA-256 (identical for Blood, C+ and `expected.json`): `0a5670dd3704fa1d3
 
 | Metric | Blood | C+ | C+ / Blood |
 | --- | ---: | ---: | ---: |
-| Median wall time | 6.18 ms | 7.92 ms | 1.28x slower |
-| Peak RSS | 4,144 KiB | 1,872 KiB | 0.45x |
-| Binary size | 1,599,088 bytes | 119,872 bytes | 0.07x |
+| Median wall time | 10.83 ms | 9.77 ms | 0.90x faster |
+| Peak RSS | 4,000 KiB | 2,096 KiB | 0.52x |
+| Binary size | 1,599,088 bytes | 137,216 bytes | 0.09x |
 
-Medians over 11 end-to-end process runs on this Apple Silicon MacBook Pro (macOS arm64); wall time is measured around the process, peak RSS is `ru_maxrss` from `/usr/bin/time -l`. Corpus and methodology: [benchmarks/cli-ports/README.md](../../benchmarks/cli-ports/README.md).
+Medians over 41 end-to-end process runs on this Apple Silicon MacBook Pro (macOS arm64); wall time is measured around the process, peak RSS is `ru_maxrss` from `/usr/bin/time -l`. Corpus and methodology: [benchmarks/cli-ports/README.md](../../benchmarks/cli-ports/README.md).

@@ -42,7 +42,7 @@ cdu -E '*.log' -a .      # exclude glob
 **Filtering and traversal:** `-d/--max-depth`, `--min-bytes`, `-t` (threshold, signed),
 `-E/--exclude`, `-l/--count-links`, `-H`/`-L`/`-P`, `-x/--one-file-system`,
 `--exclude-caches`, `--exclude-kernfs`, `-r/--read-only`, `--no-tui`, `-j/--threads`
-(accepted; scanning is single-threaded).
+(accepted; the summarize path walks subtrees in parallel).
 
 **Output:** default ranked view, `--flat`, `--json`, `--paths-only`, `-0/--print0`,
 `--top`, `--sort size|name|count`, `-h/--help`, `-V/--version`.
@@ -70,8 +70,8 @@ units, symlinks, permission failures and error paths) and checks the version lin
 Ported: apparent and block-size accounting, hardlink deduplication, `-s`/`-c` GNU-style lines,
 the ranked/JSON/paths views, filtering and exit codes.
 
-Gaps: no interactive TUI or deletion, no `--tree`, `--by-ext`, ncdu import/export, and scanning
-is single-threaded even though `-j` is accepted.
+Gaps: no interactive TUI or deletion, no `--tree`, `--by-ext`, ncdu import/export; only the summarize path runs subtrees in parallel
+(`-j` is accepted).
 
 ## Benchmark
 
@@ -83,15 +83,15 @@ Digest-checked against Blood `bdu 0.1.3` on the same generated corpus by
 | Binary | Bytes |
 | --- | ---: |
 | Blood bdu 0.1.3 (`bdu`) | 1,351,088 |
-| C+ `cdu` | 135,008 (0.10x) |
+| C+ `cdu` | 136,832 (0.10x) |
 
 Workload: `bdu --apparent -s tree` — output SHA-256
 `79dbf964ea5b9466b3b62bc1bc1631a78a5469b9f724c57bb4e32dd0e85e495f` (identical for Blood and C+).
 
 | Metric | Blood | C+ | C+ / Blood |
 | --- | ---: | ---: | ---: |
-| Median wall time | 6.46 ms | 8.05 ms | 1.25x slower |
-| Peak RSS | 3,504 KiB | 2,240 KiB | 0.64x |
-| Binary size | 1,351,088 bytes | 135,008 bytes | 0.10x |
+| Median wall time | 10.12 ms | 8.92 ms | 1.13x faster |
+| Peak RSS | 3,488 KiB | 2,112 KiB | 0.61x |
+| Binary size | 1,351,088 bytes | 136,832 bytes | 0.10x |
 
-Measured on this Apple Silicon MacBook Pro (macOS arm64), median of 11 end-to-end process runs.
+Measured on this Apple Silicon MacBook Pro (macOS arm64), median of 41 end-to-end process runs (host was sharing CPU with other builds, so sub-millisecond work differences are noise-dominated).

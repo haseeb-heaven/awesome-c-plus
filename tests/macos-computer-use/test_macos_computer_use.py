@@ -242,6 +242,8 @@ class MacosComputerUseTests(unittest.TestCase):
 
     def test_click_type_key_and_save_end_to_end(self):
         skip_if_locked(self)
+        if os.environ.get("CI") == "true":
+            self.skipTest("input injection needs Accessibility permission granted to the runner")
         self.require_perms()
         win = self.activate_scratch()
         cx = int(win["x"] + win["w"] / 2)
