@@ -1,10 +1,10 @@
 {
   "bomFormat": "CycloneDX",
   "specVersion": "1.5",
-  "serialNumber": "urn:uuid:5655747d-a49d-5c3d-bd4f-d7a2d5530c92",
+  "serialNumber": "urn:uuid:9142e4f2-9a39-5ce3-9277-03d0ff9b428c",
   "version": 1,
   "metadata": {
-    "timestamp": "2026-12-27T08:20:28+05:30",
+    "timestamp": "2026-12-27T08:57:30+05:30",
     "tools": {
       "components": [
         {
@@ -18,7 +18,7 @@
       "type": "application",
       "bom-ref": "awesome-c-plus",
       "name": "awesome-c-plus",
-      "version": "940885a02780",
+      "version": "996749e54e17",
       "licenses": [
         {
           "license": {
@@ -40,7 +40,7 @@
       },
       {
         "name": "cplus:project-count",
-        "value": "77"
+        "value": "79"
       },
       {
         "name": "cplus:licence-note",
@@ -1119,6 +1119,29 @@
     },
     {
       "type": "application",
+      "bom-ref": "project:cmemprof",
+      "name": "cmemprof",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/cmemprof"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
       "bom-ref": "project:cnginx",
       "name": "cnginx",
       "version": "0.4.0-alpha",
@@ -1317,6 +1340,29 @@
         {
           "name": "cplus:path",
           "value": "apps/cpostman"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:cprof",
+      "name": "cprof",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/cprof"
         },
         {
           "name": "cplus:licence-source",
@@ -2190,6 +2236,7 @@
         "project:clsp",
         "project:cmc",
         "project:cmemcached",
+        "project:cmemprof",
         "project:cnginx",
         "project:cobs",
         "project:cody",
@@ -2199,6 +2246,7 @@
         "project:cplusdb",
         "project:cpm",
         "project:cpostman",
+        "project:cprof",
         "project:cprometheus",
         "project:cproto",
         "project:cpython",
@@ -2447,6 +2495,12 @@
       ]
     },
     {
+      "ref": "project:cmemprof",
+      "dependsOn": [
+        "component:cplus-sdk"
+      ]
+    },
+    {
       "ref": "project:cnginx",
       "dependsOn": [
         "component:cplus-sdk",
@@ -2507,6 +2561,12 @@
         "component:cplus-sdk",
         "component:libcurl",
         "component:sdl3"
+      ]
+    },
+    {
+      "ref": "project:cprof",
+      "dependsOn": [
+        "component:cplus-sdk"
       ]
     },
     {
