@@ -1,0 +1,316 @@
+/* cpm — selftest.hp: built-in checks (`cpm --selftest`). */
+#ifndef CPM_SELFTEST_HP
+#define CPM_SELFTEST_HP
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include "util.hp"
+#include "sha256.hp"
+#include "json.hp"
+#include "semver.hp"
+#include "model.hp"
+#include "tar.hp"
+#include "registry_io.hp"
+#include "resolver.hp"
+#include "install.hp"
+
+typedef struct SelfTest {
+    int total;
+    int failed;
+} SelfTest;
+
+static void st_check(SelfTest *st, int cond, const char *label) {
+    st->total++;
+    if (cond) {
+        printf("ok %d - %s\n", st->total, label);
+    } else {
+        st->failed++;
+        printf("not ok %d - %s\n", st->total, label);
+    }
+}
+
+static int st_write_pkg(const char *regdir, const char *name, const char *version, const DepSpec *deps, int ndeps,
+                        char *integrity_out, size_t icap) {
+    Manifest m;
+    manifest_init(&m);
+    cpm_copy(m.name, sizeof(m.name), name);
+    cpm_copy(m.version, sizeof(m.version), version);
+    if (ndeps > CPM_MAX_DEPS)
+        ndeps = CPM_MAX_DEPS;
+    const DepSpec *sd = deps;
+    for (int i = 0; i < ndeps; i++, sd++) {
+        DepSpec *md = m.deps + m.ndeps;
+        *md = *sd;
+        m.ndeps++;
+    }
+    JVal *mj = manifest_to_json(&m);
+    Buf mtext;
+    buf_init(&mtext);
+    jwrite(&mtext, mj, 0);
+    buf_addc(&mtext, '\n');
+    jfree(mj);
+
+    Buf hdr;
+    buf_init(&hdr);
+    char guard[128];
+    cpm_ident_upper(name, guard, sizeof(guard));
+    buf_printf(&hdr, "#ifndef SELFTEST_%s_H\n#define SELFTEST_%s_H\nint %s_version(void);\n#endif\n", guard, guard, name);
+
+    TarEnt ents[2];
+    ents[0].rel = "cplus.json";
+    ents[0].data = mtext.data;
+    ents[0].len = mtext.len;
+    ents[0].mode = 0644;
+    char hrel[128];
+    snprintf(hrel, sizeof(hrel), "include/%s.h", name);
+    ents[1].rel = hrel;
+    ents[1].data = hdr.data;
+    ents[1].len = hdr.len;
+    ents[1].mode = 0644;
+
+    char tbdir[CPM_PATH_MAX], tbpath[CPM_PATH_MAX];
+    cpm_join(tbdir, sizeof(tbdir), regdir, "tarballs");
+    cpm_mkdir_p(tbdir);
+    snprintf(tbpath, sizeof(tbpath), "%s/%s-%s.tar.gz", tbdir, name, version);
+    char err[256];
+    int ok = tar_gz_write(tbpath, ents, 2, 0, err, sizeof(err));
+    buf_free(&mtext);
+    buf_free(&hdr);
+    if (!ok)
+        return 0;
+    char hex[65];
+    if (!cpm_sha256_file(tbpath, hex))
+        return 0;
+    snprintf(integrity_out, icap, "sha256:%s", hex);
+    return 1;
+}
+
+static JVal *st_version_obj(const char *tarball, const char *integrity, const DepSpec *deps, int ndeps) {
+    JVal *v = jnew_obj();
+    jobj_set(v, "tarball", jnew_str(tarball));
+    jobj_set(v, "integrity", jnew_str(integrity));
+    jobj_set(v, "dependencies", deps_to_json(deps, ndeps));
+    return v;
+}
+
+static int cpm_selftest(void) {
+    SelfTest st;
+    st.total = 0;
+    st.failed = 0;
+    printf("TAP version 13\n");
+
+    /* SHA-256 */
+    char hex[65];
+    cpm_sha256_hex("abc", 3, hex);
+    st_check(&st, strcmp(hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") == 0, "sha256(abc)");
+    cpm_sha256_hex("", 0, hex);
+    st_check(&st, strcmp(hex, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855") == 0, "sha256(empty)");
+
+    /* semver */
+    st_check(&st, semver_cmp_str("1.10.0", "1.9.0") > 0, "semver 1.10.0 > 1.9.0");
+    st_check(&st, semver_satisfies("1.2.3", "^1.2.0") && !semver_satisfies("2.0.0", "^1.2.0"), "caret range");
+    st_check(&st, semver_satisfies("0.2.9", "^0.2.3") && !semver_satisfies("0.3.0", "^0.2.3"), "caret 0.x rule");
+    st_check(&st, semver_satisfies("1.2.9", "~1.2.3") && !semver_satisfies("1.3.0", "~1.2.3"), "tilde range");
+    st_check(&st, semver_satisfies("1.5.0", ">=1.0.0, <2.0.0") && !semver_satisfies("2.0.0", ">=1.0.0, <2.0.0"),
+             "comma AND range");
+    st_check(&st, semver_satisfies("1.4.2", "1.4.x") && !semver_satisfies("1.5.0", "1.4.x"), "wildcard range");
+    st_check(&st, semver_satisfies("2.0.0", "^1.0.0 || ^2.0.0"), "OR range");
+
+    /* JSON */
+    char jerr[256];
+    JVal *j = jparse("{\"a\": [1, true, \"x\"], \"b\": {\"k\": \"v\"}}", jerr, sizeof(jerr));
+    int jok = j && jarr_get(jobj_get(j, "a"), 2) && strcmp(jstr(jarr_get(jobj_get(j, "a"), 2)), "x") == 0 &&
+              jstr(jobj_get(jobj_get(j, "b"), "k")) && strcmp(jstr(jobj_get(jobj_get(j, "b"), "k")), "v") == 0;
+    st_check(&st, jok, "json parse");
+    Buf jb;
+    buf_init(&jb);
+    if (j)
+        jwrite(&jb, j, 0);
+    JVal *j2 = jparse(jb.data ? jb.data : "", jerr, sizeof(jerr));
+    st_check(&st, j2 != nullptr, "json roundtrip");
+    jfree(j);
+    jfree(j2);
+    buf_free(&jb);
+
+    /* temp workspace */
+    char base[] = "/tmp/cpm-selftest-XXXXXX";
+    char *tmp = mkdtemp(base);
+    if (!tmp) {
+        printf("not ok - mkdtemp\n");
+        return 1;
+    }
+    char regdir[CPM_PATH_MAX], proj[CPM_PATH_MAX];
+    cpm_join(regdir, sizeof(regdir), tmp, "registry");
+    cpm_join(proj, sizeof(proj), tmp, "project");
+    cpm_mkdir_p(regdir);
+    cpm_mkdir_p(proj);
+
+    /* tar round trip */
+    {
+        TarEnt te;
+        te.rel = "dir/hello.txt";
+        te.data = "hello tar";
+        te.len = 9;
+        te.mode = 0644;
+        char tarpath[CPM_PATH_MAX], dest[CPM_PATH_MAX];
+        cpm_join(tarpath, sizeof(tarpath), tmp, "rt.tar.gz");
+        cpm_join(dest, sizeof(dest), tmp, "rt-out");
+        char terr[256];
+        int wok = tar_gz_write(tarpath, &te, 1, 0, terr, sizeof(terr));
+        int xok = wok && tar_gz_extract(tarpath, dest, terr, sizeof(terr));
+        char fpath[CPM_PATH_MAX];
+        cpm_join(fpath, sizeof(fpath), dest, "dir/hello.txt");
+        size_t n = 0;
+        char *body = cpm_read_file(fpath, &n);
+        st_check(&st, xok && body && n == 9 && memcmp(body, "hello tar", 9) == 0, "tar.gz pack + extract roundtrip");
+        cpm_free(body);
+    }
+
+    /* registry fixtures */
+    char integ_alpha100[96], integ_alpha120[96], integ_beta[96], integ_gamma[96], integ_delta[96];
+    int ok = 1;
+    ok = ok && st_write_pkg(regdir, "alpha", "1.0.0", nullptr, 0, integ_alpha100, sizeof(integ_alpha100));
+    ok = ok && st_write_pkg(regdir, "alpha", "1.2.0", nullptr, 0, integ_alpha120, sizeof(integ_alpha120));
+    DepSpec beta_deps[1];
+    cpm_copy(beta_deps[0].name, sizeof(beta_deps[0].name), "alpha");
+    cpm_copy(beta_deps[0].range, sizeof(beta_deps[0].range), "^1.0.0");
+    ok = ok && st_write_pkg(regdir, "beta", "1.0.0", beta_deps, 1, integ_beta, sizeof(integ_beta));
+    DepSpec gamma_deps[1];
+    cpm_copy(gamma_deps[0].name, sizeof(gamma_deps[0].name), "alpha");
+    cpm_copy(gamma_deps[0].range, sizeof(gamma_deps[0].range), ">=1.1.0, <2.0.0");
+    ok = ok && st_write_pkg(regdir, "gamma", "1.0.0", gamma_deps, 1, integ_gamma, sizeof(integ_gamma));
+    DepSpec delta_deps[1];
+    cpm_copy(delta_deps[0].name, sizeof(delta_deps[0].name), "alpha");
+    cpm_copy(delta_deps[0].range, sizeof(delta_deps[0].range), ">=2.0.0");
+    ok = ok && st_write_pkg(regdir, "delta", "1.0.0", delta_deps, 1, integ_delta, sizeof(integ_delta));
+    st_check(&st, ok, "build registry fixtures");
+
+    JVal *root = jnew_obj();
+    jobj_set(root, "schema", jnew_num(1));
+    JVal *pkgs = jnew_obj();
+    jobj_set(root, "packages", pkgs);
+    JVal *pa = jnew_obj();
+    jobj_set(pa, "description", jnew_str("alpha package"));
+    JVal *pa_v = jnew_obj();
+    jobj_set(pa_v, "1.0.0", st_version_obj("tarballs/alpha-1.0.0.tar.gz", integ_alpha100, nullptr, 0));
+    jobj_set(pa_v, "1.2.0", st_version_obj("tarballs/alpha-1.2.0.tar.gz", integ_alpha120, nullptr, 0));
+    jobj_set(pa, "versions", pa_v);
+    jobj_set(pkgs, "alpha", pa);
+    JVal *pb = jnew_obj();
+    JVal *pb_v = jnew_obj();
+    jobj_set(pb_v, "1.0.0", st_version_obj("tarballs/beta-1.0.0.tar.gz", integ_beta, beta_deps, 1));
+    jobj_set(pb, "versions", pb_v);
+    jobj_set(pkgs, "beta", pb);
+    JVal *pg = jnew_obj();
+    JVal *pg_v = jnew_obj();
+    jobj_set(pg_v, "1.0.0", st_version_obj("tarballs/gamma-1.0.0.tar.gz", integ_gamma, gamma_deps, 1));
+    jobj_set(pg, "versions", pg_v);
+    jobj_set(pkgs, "gamma", pg);
+    JVal *pd = jnew_obj();
+    JVal *pd_v = jnew_obj();
+    jobj_set(pd_v, "1.0.0", st_version_obj("tarballs/delta-1.0.0.tar.gz", integ_delta, delta_deps, 1));
+    jobj_set(pd, "versions", pd_v);
+    jobj_set(pkgs, "delta", pd);
+    Buf ib;
+    buf_init(&ib);
+    jwrite(&ib, root, 0);
+    buf_addc(&ib, '\n');
+    jfree(root);
+    char ipath[CPM_PATH_MAX];
+    cpm_join(ipath, sizeof(ipath), regdir, "index.json");
+    cpm_write_file(ipath, ib.data, ib.len);
+    buf_free(&ib);
+
+    /* manifest + resolve */
+    {
+        Manifest m;
+        manifest_init(&m);
+        cpm_copy(m.name, sizeof(m.name), "demo");
+        cpm_copy(m.deps[0].name, sizeof(m.deps[0].name), "beta");
+        cpm_copy(m.deps[0].range, sizeof(m.deps[0].range), "^1.0.0");
+        cpm_copy(m.deps[1].name, sizeof(m.deps[1].name), "gamma");
+        cpm_copy(m.deps[1].range, sizeof(m.deps[1].range), "^1.0.0");
+        m.ndeps = 2;
+        char mpath[CPM_PATH_MAX];
+        cpm_join(mpath, sizeof(mpath), proj, "cplus.json");
+        manifest_save(mpath, &m);
+        Manifest loaded;
+        char err[512];
+        int loadok = manifest_load(mpath, &loaded, err, sizeof(err));
+        RegistrySource src;
+        Registry reg;
+        int rok = loadok && registry_source_parse(regdir, proj, &src, err, sizeof(err)) &&
+                  registry_load(&src, &reg, err, sizeof(err));
+        Lockfile lock;
+        int resok = rok && resolve_manifest(&reg, &loaded, &lock, err, sizeof(err));
+        st_check(&st, resok && lock.npkgs == 3, "resolve transitive diamond (3 packages)");
+        LockPkg *a = resok ? lock_find(&lock, "alpha") : nullptr;
+        st_check(&st, a && strcmp(a->version, "1.2.0") == 0, "picks highest version satisfying all constraints");
+
+        if (resok && a) {
+            char lpath[CPM_PATH_MAX];
+            cpm_join(lpath, sizeof(lpath), proj, "cplus.lock");
+            lock_save(lpath, &lock);
+            InstallStats ist;
+            char ierr[512];
+            int iok = install_lock(proj, &src, &lock, 0, 0, &ist, ierr, sizeof(ierr));
+            char hpath[CPM_PATH_MAX], ipath2[CPM_PATH_MAX], fpath[CPM_PATH_MAX];
+            cpm_join(ipath2, sizeof(ipath2), proj, "vendor/cache/alpha-1.2.0/include/alpha.h");
+            cpm_join(hpath, sizeof(hpath), proj, "vendor/cpm_deps.h");
+            cpm_join(fpath, sizeof(fpath), proj, "vendor/cpm_flags.txt");
+            st_check(&st, iok && ist.installed == 3 && cpm_file_exists(ipath2), "install unpacks verified packages");
+            int integ_ok = iok && install_write_integration(proj, &lock, ierr, sizeof(ierr));
+            st_check(&st, integ_ok && cpm_file_exists(hpath) && cpm_file_exists(fpath), "build-integration files generated");
+
+            /* integrity mismatch: corrupt the registry tarball for alpha 1.2.0 */
+            char tbpath[CPM_PATH_MAX];
+            cpm_join(tbpath, sizeof(tbpath), regdir, "tarballs/alpha-1.2.0.tar.gz");
+            FILE *f = fopen(tbpath, "ab");
+            if (f) {
+                fputc('X', f);
+                fclose(f);
+            }
+            cpm_exit_code = 1;
+            int bad = install_lock(proj, &src, &lock, 0, 1, &ist, ierr, sizeof(ierr));
+            st_check(&st, !bad && cpm_exit_code == 4, "integrity mismatch rejected");
+        } else {
+            st_check(&st, 0, "install unpacks verified packages");
+            st_check(&st, 0, "build-integration files generated");
+            st_check(&st, 0, "integrity mismatch rejected");
+        }
+        lock_free(&lock);
+        registry_free(&reg);
+
+        /* conflict: beta wants alpha ^1.0.0, delta wants alpha >=2.0.0 */
+        manifest_init(&m);
+        cpm_copy(m.name, sizeof(m.name), "conflict");
+        cpm_copy(m.deps[0].name, sizeof(m.deps[0].name), "beta");
+        cpm_copy(m.deps[0].range, sizeof(m.deps[0].range), "^1.0.0");
+        cpm_copy(m.deps[1].name, sizeof(m.deps[1].name), "delta");
+        cpm_copy(m.deps[1].range, sizeof(m.deps[1].range), "^1.0.0");
+        m.ndeps = 2;
+        RegistrySource src2;
+        Registry reg2;
+        char cerr[512];
+        Lockfile lock2;
+        int crok = registry_source_parse(regdir, proj, &src2, cerr, sizeof(cerr)) &&
+                   registry_load(&src2, &reg2, cerr, sizeof(cerr));
+        int cres = crok && resolve_manifest(&reg2, &m, &lock2, cerr, sizeof(cerr));
+        st_check(&st, crok && !cres && strstr(cerr, "version conflict") != nullptr, "version conflict reported");
+        if (crok)
+            registry_free(&reg2);
+        lock_free(&lock2);
+    }
+
+    cpm_rm_rf(tmp);
+    printf("1..%d\n", st.total);
+    if (st.failed == 0)
+        printf("# all %d checks passed\n", st.total);
+    else
+        printf("# %d of %d checks failed\n", st.failed, st.total);
+    return st.failed == 0 ? 0 : 1;
+}
+
+#endif
