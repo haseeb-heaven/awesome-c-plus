@@ -78,7 +78,7 @@ async function main() {
       const h = window.CPGame && window.CPGame.current && window.CPGame.current();
       return { canvas: !!c, w: c ? c.width : 0, h: c ? c.height : 0, handle: !!h, name: h ? h.name : '', frames: h ? h.frames : 0, url: location.href };
     })()`);
-    if (info.canvas && info.w === 672 && info.h === 864 && info.name === 'pacman') break;
+    if (info.canvas && info.w === 672 && info.h === 864 && info.name === 'pacman' && info.frames > 10) break;
   }
   console.log('page:', JSON.stringify(info));
   if (!info.canvas || info.w !== 672 || info.h !== 864 || info.name !== 'pacman') {
@@ -107,7 +107,11 @@ async function main() {
     return { yellow, wall, red, pink, cyan, orange, peach, white, pacX: [yellowMinX, yellowMaxX], pacY: [yellowMinY, yellowMaxY] };
   })()`);
 
-  const intro = await pixelStats();
+  let intro = await pixelStats();
+  for (let i = 0; i < 60 && intro.wall === 0 && intro.white === 0 && intro.yellow === 0; i++) {
+    await sleep(250);
+    intro = await pixelStats();
+  }
   console.log('intro pixels:', JSON.stringify(intro));
 
   const key = (type, code, keyName, vk) => send('Input.dispatchKeyEvent', {
