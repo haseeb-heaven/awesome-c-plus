@@ -811,8 +811,9 @@ static int cb_parse_declarations(CbParseState *ps, int *seen_sep) {
                 break;
             }
         } else {
+            int rc = cb_grammar_error(g, dline, "unsupported directive '%s'", dir);
             free(dir);
-            return cb_grammar_error(g, dline, "unsupported directive '%s'", dir);
+            return rc;
         }
         free(dir);
     }

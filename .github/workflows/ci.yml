@@ -100,12 +100,24 @@ jobs:
         run: python3 -m pip install --user pytest
 
       # ccurl links OpenSSL + zlib (see apps/ccurl/build.sh); 15 apps and
-      # games link SDL3.
-      - name: Install OpenSSL, zlib and SDL3 (Linux)
+      # games link SDL3. cgdb drives LLDB through its embedded Python bridge.
+      - name: Install OpenSSL, zlib, SDL3 and LLDB (Linux)
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update && sudo apt-get install -y libssl-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+          sudo apt-get update && sudo apt-get install -y libssl-dev libcurl4-openssl-dev zlib1g-dev pkg-config lldb
           scripts/install-sdl3-linux.sh
+
+      # 15 apps and games link SDL3 on macOS as well; Homebrew puts headers in
+      # /opt/homebrew/include and the library in /opt/homebrew/lib, which the
+      # build scripts already look for.
+      - name: Install SDL3 (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install sdl3 pkg-config
+          SDL3_PREFIX="$(brew --prefix sdl3)"
+          echo "SDL3_PREFIX=$SDL3_PREFIX"
+          echo "PKG_CONFIG_PATH=$SDL3_PREFIX/lib/pkgconfig:${PKG_CONFIG_PATH:-}" >> "$GITHUB_ENV"
+          pkg-config --modversion sdl3
 
       # The 0.4.0 macOS SDK bundles libLLVM.dylib and libzstd.1.dylib next to
       # bin/c+ (resolved through @executable_path/../lib), so no Homebrew LLVM
@@ -127,6 +139,7 @@ jobs:
         run: scripts/build-all.sh --release
 
       - name: Run all tests
+        timeout-minutes: 40
         run: scripts/test-all.sh
 
       - name: Upload build and test logs

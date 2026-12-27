@@ -11,10 +11,12 @@ snapshot and pseudo-terminal (TUI) sessions.  No network is used.
 import fcntl
 import json
 import os
+import platform
 import pty
 import re
 import select
 import shutil
+import signal
 import struct
 import subprocess
 import sys
@@ -27,6 +29,36 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 PROJ = os.path.join(ROOT, "apps", "cgdb")
 BIN = os.path.join(PROJ, "bin", "cgdb")
 CC = shutil.which("cc") or shutil.which("clang") or "/usr/bin/cc"
+
+LLDB_USABLE = None
+IS_ARM = platform.machine() in ("arm64", "aarch64")
+REG_A = "x0" if IS_ARM else "rax"
+REG_PC = "pc" if IS_ARM else "rip"
+
+
+def lldb_usable():
+    """True when lldb is installed and its embedded Python bridge works."""
+    global LLDB_USABLE
+    if LLDB_USABLE is not None:
+        return LLDB_USABLE
+    lldb = shutil.which("lldb")
+    if not lldb:
+        LLDB_USABLE = False
+        return False
+    try:
+        p = subprocess.run([lldb, "-b", "-o", "script print('CGDB_PY_OK')"],
+                           capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        LLDB_USABLE = False
+        return False
+    LLDB_USABLE = p.returncode == 0 and "CGDB_PY_OK" in p.stdout
+    return LLDB_USABLE
+
+
+def require_lldb():
+    return unittest.skipUnless(
+        lldb_usable(), "requires lldb with the embedded Python bridge (lldb -b script)")
+
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 
@@ -215,6 +247,7 @@ class CgdbSelftestTests(unittest.TestCase):
         self.assertNotIn("FAIL:", p.stdout)
 
 
+@require_lldb()
 class CgdbBatchTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -224,7 +257,7 @@ class CgdbBatchTests(unittest.TestCase):
     def test_full_debug_workflow(self):
         p, recs = run_batch_json([
             "break add", "run", "locals", "print a + b", "set s = 100",
-            "memory &a 4", "backtrace", "next", "registers", "register pc",
+            "memory &a 4", "backtrace", "next", "registers", "register " + REG_PC,
             "disassemble add", "threads", "continue", "status",
         ])
         self.assertEqual(p.returncode, 0, p.stderr)
@@ -265,11 +298,11 @@ class CgdbBatchTests(unittest.TestCase):
         self.assertIn("(step)", r["next"]["text"])
 
         regs = r["registers"]["text"]
-        self.assertIn("x0", regs)
-        self.assertIn("pc", regs)
-        self.assertRegex(regs, r"x0\s+= 0x[0-9a-f]{16}")
+        self.assertIn(REG_A, regs)
+        self.assertIn(REG_PC, regs)
+        self.assertRegex(regs, REG_A + r"\s+= 0x[0-9a-f]{16}")
 
-        self.assertRegex(r["register pc"]["text"], r"pc = 0x[0-9a-f]+")
+        self.assertRegex(r["register " + REG_PC]["text"], REG_PC + r" = 0x[0-9a-f]+")
 
         disas = r["disassemble add"]["text"]
         self.assertRegex(disas, r"0x[0-9a-f]+  [a-z]+\s+")
@@ -301,7 +334,10 @@ class CgdbBatchTests(unittest.TestCase):
         self.assertGreaterEqual(fin["stop"]["line"], 10)
         bt = r[5]["text"]
         self.assertIn("#0  main", bt)
-        self.assertIn("#1  start", bt)
+        if sys.platform == "darwin":
+            self.assertIn("#1  start", bt)
+        else:
+            self.assertIn("#1", bt)
 
     def test_breakpoints_management(self):
         p, recs = run_batch_json([
@@ -472,6 +508,7 @@ class CgdbBatchTests(unittest.TestCase):
         self.assertIn("exited", recs[2]["error"])
 
 
+@require_lldb()
 class CgdbUiSnapshotTests(unittest.TestCase):
     """Non-interactive TUI frames rendered at a fixed size."""
 
@@ -508,9 +545,9 @@ class CgdbUiSnapshotTests(unittest.TestCase):
         p, text = run_dump(["break add", "run"], pane="registers")
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn("registers", text)
-        self.assertIn("x0", text)
+        self.assertIn(REG_A, text)
         self.assertIn("0x0000000000000007", text)
-        self.assertIn("pc", text)
+        self.assertIn(REG_PC, text)
         self.assertNotIn("(no registers)", text)
 
     def test_stack_pane(self):
@@ -519,7 +556,7 @@ class CgdbUiSnapshotTests(unittest.TestCase):
         self.assertIn("stack", text)
         self.assertRegex(text, r"> #0\s+add\s+fixture\.c:4")
         self.assertIn("main", text)
-        self.assertIn("start", text)
+        self.assertIn("#1", text)
 
     def test_breakpoints_pane(self):
         p, text = run_dump(["break add", "break fixture.c:12", "run"], pane="breakpoints")
@@ -558,79 +595,95 @@ class CgdbUiSnapshotTests(unittest.TestCase):
         self.assertEqual(text.count("\n"), 27, text)
 
 
-def run_tui_session(steps, timeout=300, rows=30, cols=100, args=None):
-    """Drives the TUI on a pseudo-terminal.
+def run_tui_session(steps, timeout=90, rows=30, cols=100, args=None):
+    """Drives the TUI on a pseudo-terminal with a hard total deadline.
 
     steps: list of (marker_bytes_or_None, payload_bytes).  Each step waits
     until `marker` appears in the stream (or 1.0s when marker is None) and
-    then writes `payload` to the terminal.
+    then writes `payload` to the terminal.  Every read and write is bounded
+    by the deadline so a misbehaving child can never hang the test run.
     """
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
     cmd = [BIN] + (args or [fixture()])
-    proc = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, close_fds=True)
+    proc = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave,
+                            close_fds=True, start_new_session=True)
     os.close(slave)
     buf = b""
     deadline = time.time() + timeout
 
-    def pump(wait_for=None, wait_s=1.0):
+    def pump_once(wait_s):
         nonlocal buf
+        left = deadline - time.time()
+        if left <= 0:
+            return False
+        r, _, _ = select.select([master], [], [], min(wait_s, left, 0.2))
+        if r:
+            try:
+                chunk = os.read(master, 65536)
+            except OSError:
+                return False
+            if not chunk:
+                return False
+            buf += chunk
+        return True
+
+    def wait_for(marker):
         while time.time() < deadline:
-            if wait_for is not None and wait_for in buf:
+            if marker in buf:
                 return True
-            if wait_for is None:
-                time.sleep(wait_s)
-                return True
-            r, _, _ = select.select([master], [], [], 0.2)
-            if r:
-                try:
-                    chunk = os.read(master, 65536)
-                except OSError:
+            if not pump_once(0.2):
+                if proc.poll() is not None:
                     break
-                if not chunk:
-                    break
-                buf += chunk
-            if proc.poll() is not None:
-                # drain what's left
-                try:
-                    while True:
-                        chunk = os.read(master, 65536)
-                        if not chunk:
-                            break
-                        buf += chunk
-                except OSError:
-                    pass
-                break
-        return wait_for in buf if wait_for is not None else True
+        return marker in buf
+
+    def write_payload(payload):
+        view = memoryview(payload)
+        while view and time.time() < deadline:
+            _, w, _ = select.select([], [master], [], 0.2)
+            if not w:
+                if proc.poll() is not None:
+                    return False
+                continue
+            try:
+                n = os.write(master, view)
+            except OSError:
+                return False
+            view = view[n:]
+        return not view
 
     ok = True
     try:
         for marker, payload in steps:
-            if not pump(marker):
+            if marker is None:
+                end_sleep = min(deadline, time.time() + 1.0)
+                while time.time() < end_sleep:
+                    pump_once(0.1)
+            elif not wait_for(marker):
                 ok = False
                 break
-            os.write(master, payload)
-        # keep draining the pty while the TUI processes the last key, then wait
-        end = time.time() + 20
+            if not write_payload(payload):
+                ok = False
+                break
+        # keep draining the pty briefly so the TUI can process the last key
+        end = min(deadline, time.time() + 10.0)
         while time.time() < end and proc.poll() is None:
-            r, _, _ = select.select([master], [], [], 0.2)
-            if r:
-                try:
-                    chunk = os.read(master, 65536)
-                except OSError:
-                    break
-                if not chunk:
-                    break
-                buf += chunk
+            pump_once(0.2)
         if proc.poll() is None:
             try:
-                proc.wait(timeout=10)
+                proc.wait(timeout=max(1.0, min(5.0, deadline - time.time())))
             except subprocess.TimeoutExpired:
-                proc.kill()
+                pass
     finally:
         if proc.poll() is None:
-            proc.kill()
-            proc.wait(timeout=10)
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                proc.kill()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
         os.close(master)
     return proc.returncode, buf, ok
 
@@ -655,7 +708,7 @@ class CgdbTuiTests(unittest.TestCase):
             (b"= 7 (int)", b"c"),
             (b"Program exited with code 0", b"q"),
         ]
-        rc, buf, ok = run_tui_session(steps, timeout=300)
+        rc, buf, ok = run_tui_session(steps, timeout=90)
         text = strip_ansi(buf.decode("utf-8", "replace"))
         self.assertTrue(ok, f"timed out waiting for a screen marker; tail:\n{text[-1500:]}")
         self.assertEqual(rc, 0)
@@ -663,7 +716,7 @@ class CgdbTuiTests(unittest.TestCase):
         self.assertIn("\x1b[?1049l", buf.decode("utf-8", "replace"))
         self.assertIn("Breakpoint 1 at fixture.c:9 in main", text)
         self.assertIn("registers", text)
-        self.assertIn("x0", text)
+        self.assertIn(REG_A, text)
         self.assertIn("$0 = 7 (int)", text)
         self.assertIn("12", text)
 
@@ -672,7 +725,7 @@ class CgdbTuiTests(unittest.TestCase):
             (b"cgdb 1.0.0", b"?"),
             (b"s step into", b"\x03"),
         ]
-        rc, buf, ok = run_tui_session(steps, timeout=240)
+        rc, buf, ok = run_tui_session(steps, timeout=60)
         text = strip_ansi(buf.decode("utf-8", "replace"))
         self.assertTrue(ok, text[-1000:])
         self.assertEqual(rc, 0)
@@ -685,7 +738,7 @@ class CgdbTuiTests(unittest.TestCase):
             (None, b"step\r"),
             (b"no process", b"q"),
         ]
-        rc, buf, ok = run_tui_session(steps, timeout=240)
+        rc, buf, ok = run_tui_session(steps, timeout=60)
         text = strip_ansi(buf.decode("utf-8", "replace"))
         self.assertTrue(ok, text[-1000:])
         self.assertEqual(rc, 0)

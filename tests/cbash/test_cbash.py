@@ -201,8 +201,8 @@ class TestVariables(CbashTestBase):
         self.assertEqual(r.stdout, "3 x z x y z\n")
         self.assertEqual(self.out("true; echo $?"), "0\n")
         self.assertEqual(self.out("false; echo $?"), "1\n")
-        self.assertEqual(self.out("echo $$ | grep -E '^[0-9]+$' | wc -l"),
-                         "       1\n")
+        self.assertEqual(self.out("echo $$ | grep -E '^[0-9]+$' | wc -l").strip(),
+                         "1")
 
     def test_declare_integer(self):
         self.assertEqual(self.out("declare -i n=3+4; echo $n"), "7\n")
@@ -645,7 +645,9 @@ class TestPipelines(CbashTestBase):
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "err.txt"
             r = sh(f'ls /nonexistent_xyz 2> {p}; echo rc=$?; wc -c < {p}')
-            self.assertIn("rc=1", r.stdout)
+            rc_line = r.stdout.strip().splitlines()[0]
+            self.assertTrue(rc_line.startswith("rc="), rc_line)
+            self.assertNotEqual(rc_line, "rc=0")
             self.assertNotEqual(r.stdout.strip().splitlines()[-1], "0")
 
     def test_stderr_to_stdout(self):

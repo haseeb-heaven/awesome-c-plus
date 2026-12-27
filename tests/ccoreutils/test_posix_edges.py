@@ -139,5 +139,9 @@ def test_nul_separated_find_and_xargs_roundtrip(tmp_path):
     # xargs -0 passes each name as a single argument (wc -l -> one line per file)
     p2 = run("xargs", "-0", "wc", "-c", input=p.stdout)
     assert p2.returncode == 0, p2.stderr
-    assert b"a b.txt" in p2.stdout and b"c\nd.txt" in p2.stdout and b"plain.txt" in p2.stdout
+    # GNU wc quotes filenames containing a newline (c'$'\n''d.txt); BSD wc
+    # prints them raw, so accept either spelling for the newline case.
+    plain_stdout = p2.stdout.replace(b"'\\n'", b"\n")
+    assert b"a b.txt" in p2.stdout and b"plain.txt" in p2.stdout
+    assert b"c\nd.txt" in plain_stdout or b"c'$'\\n''d.txt" in p2.stdout
     assert b"total" in p2.stdout

@@ -10,6 +10,7 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
 import time
 
 import pytest
@@ -1000,8 +1001,12 @@ def test_base64_wrapping_default(work):
 def test_base64_matches_system_on_binary(work):
     data = bytes((i * 13) % 256 for i in range(1000))
     mine = run("base64", "-w", "0", input=data)
-    theirs = sysrun("/usr/bin/base64", input=data)
+    if sys.platform.startswith("linux"):
+        theirs = sysrun("/usr/bin/base64", "-w", "0", input=data)
+    else:
+        theirs = sysrun("/usr/bin/base64", input=data)
     assert mine.stdout == theirs.stdout
+    assert b"\n" not in mine.stdout[:-1]
     assert run("base64", "-d", input=theirs.stdout).stdout == data
 
 

@@ -23,7 +23,13 @@ from desktop_gate import skip_if_locked, require_desktop
 ROOT = Path(__file__).resolve().parents[2]
 PROJECT = ROOT / "apps" / "cdbstudio"
 BIN = PROJECT / "bin" / "cdbstudio"
-DIST = PROJECT / "dist" / "cdbstudio-macos-arm64"
+def _dist_name():
+    if sys.platform == "darwin":
+        return "cdbstudio-macos-arm64"
+    return "cdbstudio-linux-x86_64"
+
+
+DIST = PROJECT / "dist" / _dist_name()
 SAMPLES = PROJECT / "samples"
 WINID = Path.home() / ".capy" / "work" / "tools" / "winid"
 
