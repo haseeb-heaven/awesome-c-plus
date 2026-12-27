@@ -2,7 +2,7 @@
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 ![C+](https://img.shields.io/badge/C%2B-v0.4.0--alpha-6e40c9.svg)
-![Projects: 77](https://img.shields.io/badge/projects-77-brightgreen.svg)
+![Projects: 78](https://img.shields.io/badge/projects-78-brightgreen.svg)
 
 ![Release: v1.0.0](https://img.shields.io/badge/release-v1.0.0-blue.svg)
 ![Platform: macOS arm64 release | Linux and Windows source](https://img.shields.io/badge/platform-macOS%20release%20%7C%20Linux%20%26%20Windows%20source-lightgrey.svg)
@@ -13,7 +13,7 @@ supported patterns (experimental alpha; **not memory-safe in every situation**)
 from [haseeb-heaven/c-plus](https://github.com/haseeb-heaven/c-plus). See
 [Safety guarantees](#safety-guarantees) below.
 
-Every project here is a real, working implementation, not a stub. 74 of 77
+Every project here is a real, working implementation, not a stub. 75 of 78
 projects ship a committed release build, an end-to-end test suite, a measured
 benchmark and screenshots; the three browser-only WASM games (`maze-3d`,
 `retro-maze-3d`, `snake`) ship the WASM build and README only, and `cedit` has
@@ -115,8 +115,8 @@ by default.
 
 In this showcase:
 
-- 53 of 77 `build.sh` scripts pass `--no-werror` (unverified-operation
-  diagnostics are warnings there), 38 pass `--default`, and **none** uses
+- 54 of 78 `build.sh` scripts pass `--no-werror` (unverified-operation
+  diagnostics are warnings there), 39 pass `--default`, and **none** uses
   `--strict`.
 - Six macOS applications include Objective-C shims (3,479 lines) compiled by
   Clang outside the C+ analyser.
@@ -139,7 +139,7 @@ probes behind it.
   checks and a static analyser on top of C, and still compiles through the host
   Clang/LLVM backend to native binaries. It is a pragmatic step up from C, not
   a borrow-checked language — see [Safety guarantees](#safety-guarantees).
-- **Built for real apps, not just demos.** These 77 projects exercise the
+- **Built for real apps, not just demos.** These 78 projects exercise the
   language across parsers, databases, servers, TUIs, native macOS apps, games
   and WebAssembly — with numbers to prove they hold up.
 - **Optional zero-heap stdlib.** When you want C++-style containers
@@ -163,9 +163,9 @@ The benchmark harness is [`benchmarks/cli-ports/`](benchmarks/cli-ports/README.m
 
 ## Projects & screenshots
 
-77 projects — 70 under `apps/` and 7 under `games/`. Every card links to the
+78 projects — 71 under `apps/` and 7 under `games/`. Every card links to the
 project README and shows its screenshot beside the one-line description and
-headline benchmark verdict (full numbers in [Benchmarks](#benchmarks)). 73 of
+headline benchmark verdict (full numbers in [Benchmarks](#benchmarks)). 74 of
 them ship a committed macOS release build, tests and screenshots; the three
 browser-only WASM games (`maze-3d`, `retro-maze-3d`, `snake`) ship the WASM
 build and README only, and `cedit` has no benchmark table.
@@ -221,6 +221,7 @@ build and README only, and `cedit` has no benchmark table.
 | --- | --- |
 | **[apps/cgit](apps/cgit/README.md)** — Git-compatible version control in Modern C+: SHA-1 objects, packfiles, v2 index, diff, 3-way merge, clone/push/pull<br><sub>add 100 files · **C+ faster 9.2x**</sub> | <img src="docs/screenshots/cgit/session.png" width="360" alt="cgit screenshot"> |
 | **[apps/cformat](apps/cformat/README.md)** — Token-based C+ source formatter: K&R/Allman braces, spacing, width wrapping, alignment, `--check`/`--diff`/in-place, `// fmt off`<br><sub>Format 4,083-line C+ corpus · **C+ faster 22x**</sub> | <img src="docs/screenshots/cformat/session.png" width="360" alt="cformat screenshot"> |
+| **[apps/cmemprof](apps/cmemprof/README.md)** — Memory profiler and leak checker: C+ allocation interposer (`DYLD_INSERT_LIBRARIES` / `LD_PRELOAD`), leak stacks, double-free and quarantine use-after-free detection, heap timeline text / JSON / SVG, filters, `--selftest`<br><sub>Analyse 303k-event trace vs Python reference · **C+ faster 6.4x**</sub> | <img src="docs/screenshots/cmemprof/leaks-report.png" width="360" alt="cmemprof screenshot"> |
 | **[apps/catatui](apps/catatui/README.md)** — Terminal UI toolkit with a double-buffered cell grid<br><sub>200x60 frame diff, 2,000 frames · **C+ faster 1.6x**</sub> | <img src="docs/screenshots/catatui/dashboard.png" width="360" alt="catatui screenshot"> |
 | **[apps/cpm](apps/cpm/README.md)** — Package manager for C+: `cplus.json` manifest, semver resolution with backtracking, `cplus.lock` with SHA-256 integrity, local + HTTP registries, verified `vendor/cache` installs, pack/publish, explain<br><sub>Resolve 250-package registry · **C+ faster 4.9x**</sub> | <img src="docs/screenshots/cpm/session.png" width="360" alt="cpm screenshot"> |
 | **[apps/cpip](apps/cpip/README.md)** — Fast pip-like installer using a local wheel cache<br><sub>Install 3.74 MB wheel, warm cache · **C+ faster 1.4x**</sub> | <img src="docs/screenshots/cpip/session.png" width="360" alt="cpip screenshot"> |
@@ -364,6 +365,7 @@ table, method and baseline details.
 | **[clsp](benchmarks/clsp/results.md)** | Check 2.10 MB JSON | 0.091 | 0.127 | C+ slower 1.4x |
 | **[cmc](benchmarks/cmc/results.md)** | List 5,000 files | 0.069 | 0.034 | C+ faster 2.0x |
 | **[cmemcached](benchmarks/cmemcached/results.md)** | Pipelined SET, 20,000 ops | 0.126 | 0.084 | C+ faster 1.5x |
+| **[cmemprof](benchmarks/cmemprof/results.md)** | Analyse 303k-event trace vs Python reference | 0.177 | 0.0277 | C+ faster 6.4x |
 | **[cnginx](benchmarks/cnginx/results.md)** | 1,000 requests, 8 connections | 0.508 | 0.222 | C+ faster 2.3x |
 | **[cobs](benchmarks/cobs/results.md)** | 4 s 1920x1200 screen capture | 5.36 | 4.57 | C+ faster 1.2x |
 | **[cpg](benchmarks/cpg/results.md)** | 5,000-row aggregate scan | 0.000214 | 0.00126 | C+ slower 5.9x |

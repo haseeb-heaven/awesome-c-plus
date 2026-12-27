@@ -5,21 +5,21 @@ rows after touching a `build.sh`, `build.ps1`, `web/wasm/` or a `dist/` binary
 (flags and gates from the scripts, `web/wasm/` listing, `otool -L` on
 `dist/<project>-macos-arm64`).
 
-- **Projects:** 75 (68 under `apps/`, 7 under `games/`).
-- **macOS arm64:** 72/75 have a committed `dist/<project>-macos-arm64` release build.
-- **Linux:** the `Build and test (ubuntu-latest)` CI job installs the C+ 0.4.0-alpha Linux SDK plus OpenSSL, libcurl, zlib and SDL3, builds all 75 projects and runs the test suite. 71 projects build natively; the 4 macOS-only apps (`cbrowser`, `cobs`, `macos-computer-use`, `macos-launcher`) skip cleanly on non-Darwin. Linux binaries are built into `bin/` on the runner but not committed to `dist/`.
-- **Windows:** v0.4.0-alpha publishes Windows compiler assets (`cplus-v0.4.0-alpha-windows-*.zip`), but this repository's CI does not run on Windows yet, so no Windows binary is shipped. `build.ps1`: 39 functional (untested), 4 print a build recipe and exit 0 without building, 28 documented unsupported, 4 missing.
+- **Projects:** 78 (71 under `apps/`, 7 under `games/`).
+- **macOS arm64:** 77/78 have a committed `dist/<project>-macos-arm64` release build.
+- **Linux:** the `Build and test (ubuntu-latest)` CI job installs the C+ 0.4.0-alpha Linux SDK plus OpenSSL, libcurl, zlib and SDL3, builds all 78 projects and runs the test suite. 72 projects build natively; the 4 macOS-only apps (`cbrowser`, `cobs`, `macos-computer-use`, `macos-launcher`) skip cleanly on non-Darwin. Linux binaries are built into `bin/` on the runner but not committed to `dist/`.
+- **Windows:** v0.4.0-alpha publishes Windows compiler assets (`cplus-v0.4.0-alpha-windows-*.zip`), but this repository's CI does not run on Windows yet, so no Windows binary is shipped. `build.ps1`: 39 functional (untested), 4 print a build recipe and exit 0 without building, 28 documented unsupported, 4 missing (plus `cmemprof`, whose analyzer builds while its interposer is macOS/Linux only).
 - **WASM:** 12 browser builds — `cgimp`, `cpip`, `cplusdb`, `cpython`, `mu`, `tic-tac-toe`, `uq`, `last-drop`, `maze-3d`, `pacman`, `retro-maze-3d`, `snake` (see `web/build-wasm.sh`). These go through the lowering-only pipeline: C+ static analysis and `--strict` do not run on the WASM path.
-- **Runtime linkage:** 48/72 committed macOS binaries link only system libraries; 24 link Homebrew libraries (table below).
+- **Runtime linkage:** 51/77 committed macOS binaries link only system libraries; 26 link Homebrew libraries (table below).
 
 ## Build flags actually used by `build.sh`
 
 | Flag | Scripts | Meaning |
 | --- | ---: | --- |
-| `--no-werror` | 51 | Warnings are non-fatal for this build (the compiler's `[CPLUS-*]` diagnostics become warnings). |
-| `--default` | 36 | Explicit DEFAULT mode (report proven errors; warn on unverified operations). |
+| `--no-werror` | 52 | Warnings are non-fatal for this build (the compiler's `[CPLUS-*]` diagnostics become warnings). |
+| `--default` | 37 | Explicit DEFAULT mode (report proven errors; warn on unverified operations). |
 | `--strict` | 0 | Fail-closed mode is not used by any build script. |
-| `--sanitize=none` | 70 | Drops the dynamic sanitizer runtime so binaries run without a matching LLVM dylib. |
+| `--sanitize=none` | 71 | Drops the dynamic sanitizer runtime so binaries run without a matching LLVM dylib. |
 
 See [SAFETY_GUARANTEES.md](SAFETY_GUARANTEES.md) for what these flags do and do not guarantee.
 
@@ -59,6 +59,7 @@ See [SAFETY_GUARANTEES.md](SAFETY_GUARANTEES.md) for what these flags do and do 
 | `clsp` | apps | yes | source-portable | functional script (untested) | — | — |
 | `cmc` | apps | yes | source-portable | functional script (untested) | — | — |
 | `cmemcached` | apps | yes | source-portable | documented unsupported | — | `libclang_rt.ubsan_osx_dynamic.dylib` |
+| `cmemprof` | apps | yes | source-portable | report-only (`build.ps1` builds the analyzer; interposer is POSIX) | — | — |
 | `cnginx` | apps | yes | source; Homebrew paths hard-coded (+system dev libs, zlib) | documented unsupported | — | `libssl.4.dylib`, `libcrypto.4.dylib` |
 | `cobs` | apps | yes | macOS only (build.sh and tests skip on non-Darwin) | documented unsupported | — | `libSDL3.0.dylib` |
 | `cpg` | apps | yes | source-portable | documented unsupported | — | — |
