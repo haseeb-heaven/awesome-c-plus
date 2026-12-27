@@ -77,6 +77,10 @@ python3 -m http.server 8000          # or serve this folder
 node ../tests/wasm/smoke.mjs         # instantiate every module and render frames
 ```
 
+The build script uses the C+ 0.4.0-alpha compiler (`c+ <src> --emit-c`, no
+`build` subcommand) and looks for it at
+`~/.capy/work/cplus-sdk-0.4.0/bin/c+` unless `CPLUS_BIN` is set.
+
 ## Showcase gallery
 
 `web/showcase/index.html` is the single gallery for the showcase: each project

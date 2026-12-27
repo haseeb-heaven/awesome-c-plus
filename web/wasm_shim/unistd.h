@@ -10,6 +10,8 @@
 #define R_OK 4
 #define W_OK 2
 #define X_OK 1
+#define _SC_PAGESIZE 30
+long sysconf(int name);
 
 unsigned int sleep(unsigned int seconds);
 int usleep(unsigned int usec);

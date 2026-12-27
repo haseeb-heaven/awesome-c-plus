@@ -16,7 +16,7 @@ ROOT="$(cd "$DIR/.." && pwd)"
 OUT="$DIR/wasm"
 BUILD="$ROOT/build/wasm"
 SHIM="$DIR/wasm_shim"
-CPLUS="${CPLUS_BIN:-$HOME/.capy/work/cplus-sdk/bin/c+}"
+CPLUS="${CPLUS_BIN:-$HOME/.capy/work/cplus-sdk-0.4.0/bin/c+}"
 [ -x "$CPLUS" ] || CPLUS="$(command -v c+ || true)"
 if [ -z "$CPLUS" ] || [ ! -x "$CPLUS" ]; then echo "error: C+ compiler not found (set CPLUS_BIN)" >&2; exit 1; fi
 SDKDIR="$(cd "$(dirname "$CPLUS")/.." && pwd)"
@@ -26,7 +26,8 @@ fi
 
 RESOURCE_INCLUDE="$(clang --target=wasm32 -print-resource-dir)/include"
 CFLAGS=(-O2 -ffreestanding -ffp-contract=off -fno-builtin -nostdinc
-        -isystem "$RESOURCE_INCLUDE" -isystem "$SHIM" -w)
+        -isystem "$RESOURCE_INCLUDE" -isystem "$SHIM"
+        -I "$SDKDIR/third_party/ctl" -w)
 GAME_HEAP=$((24 * 1024 * 1024))
 APP_HEAP=$((48 * 1024 * 1024))
 # 40 MiB: 2D game statics (framebuffer + scratch) + heap
@@ -36,8 +37,8 @@ GAME_MEM_MAX=$((80 * 1024 * 1024))
 # framebuffers need a larger initial memory than the 2D games.
 FORMULA_MEM_INIT=$((64 * 1024 * 1024))
 FORMULA_MEM_MAX=$((128 * 1024 * 1024))
-APP_MEM_INIT=$((56 * 1024 * 1024))
-APP_MEM_MAX=$((128 * 1024 * 1024))
+APP_MEM_INIT=$((80 * 1024 * 1024))
+APP_MEM_MAX=$((2048 * 1024 * 1024))
 # cgimp (image editor): 16 snapshot history states of a 960x600 RGBA document
 # plus layer/stroke/filter scratch need a bigger heap than the small apps.
 CGIMP_HEAP=$((96 * 1024 * 1024))
@@ -74,9 +75,42 @@ want() {
 
 lower() { # lower <src.cp> <out.c>
   local src="$1" out="$2"
+  local hpdir="$BUILD/hp_$(basename "$out" .c)"
+  rm -rf "$hpdir"; mkdir -p "$hpdir"
   rm -f "$out"
-  "$CPLUS" build "$src" --release --no-werror --emit-c "$out" -o "$BUILD/_link_probe" >"$BUILD/lower.log" 2>&1 || true
+  snapshot_hp "$hpdir" &
+  local watcher=$!
+  TMPDIR="$hpdir" "$CPLUS" "$src" --release --no-werror --emit-c "$out" -o "$BUILD/_link_probe" >"$BUILD/lower.log" 2>&1 || true
+  stop_snapshot "$watcher"
+  restore_hp "$hpdir"
   if [ ! -s "$out" ]; then echo "error: c+ could not lower $src (see $BUILD/lower.log)" >&2; exit 1; fi
+  python3 "$SHIM/inline_hp.py" "$out"
+}
+
+# c+ 0.4.0 --emit-c / -E leave #include lines pointing at transient
+# cplus-hp-*.h lowered headers that c+ deletes on exit; snapshot them while
+# the compiler runs so the output can be made self-contained afterwards.
+snapshot_hp() { # snapshot_hp <dir>
+  local dir="$1"
+  while :; do
+    for f in "$dir"/cplus-hp-*.h; do
+      [ -s "$f" ] && cp -f "$f" "$dir/keep-$(basename "$f")" 2>/dev/null
+    done
+    sleep 0.05
+  done
+}
+
+stop_snapshot() { # stop_snapshot <pid>
+  kill "$1" 2>/dev/null || true
+  wait "$1" 2>/dev/null || true
+}
+
+restore_hp() { # restore_hp <dir>
+  local dir="$1"
+  for f in "$dir"/keep-cplus-hp-*.h; do
+    [ -e "$f" ] || continue
+    cp -f "$f" "$dir/$(basename "$f" | sed 's/^keep-//')"
+  done
 }
 
 # c+ --emit-c rewrites .hp includes to short-lived temp files that are gone
@@ -87,7 +121,7 @@ lower_core() { # lower_core <src.cp> <out.c> <name>
   local flat="$BUILD/$name.flat.cp"
   python3 "$SHIM/flatten_hp.py" "$src" "$flat" -I "$SDKDIR" -I "$SDKDIR/stdlib"
   rm -f "$out"
-  CPLUS_KEEP_TEMP=1 "$CPLUS" build "$flat" --release --no-werror --emit-c "$out" -o "$BUILD/_link_probe" >"$BUILD/lower.log" 2>&1 || true
+  CPLUS_KEEP_TEMP=1 "$CPLUS" "$flat" --release --no-werror --emit-c "$out" -o "$BUILD/_link_probe" >"$BUILD/lower.log" 2>&1 || true
   if [ ! -s "$out" ]; then echo "error: c+ could not lower $src (see $BUILD/lower.log)" >&2; exit 1; fi
 }
 
@@ -150,8 +184,14 @@ build_doom() { # doom-cplus: the pure BLOOM engine (no SDL); WAD is fetched by t
 build_formula() {
   local entry="$ROOT/games/formula-cplus/wasm/formula_core.cp"
   local pre="$BUILD/formula.pre.c"
-  rm -f "$pre" "$BUILD/formula.c"
-  "$CPLUS" build "$entry" --release --no-werror -E -o "$pre" >"$BUILD/lower.log" 2>&1 || true
+  local hpdir="$BUILD/formula_hp"
+  rm -rf "$hpdir" "$pre" "$BUILD/formula.c"
+  mkdir -p "$hpdir"
+  snapshot_hp "$hpdir" &
+  local watcher=$!
+  TMPDIR="$hpdir" "$CPLUS" "$entry" --release --no-werror -E -o "$pre" >"$BUILD/lower.log" 2>&1 || true
+  stop_snapshot "$watcher"
+  restore_hp "$hpdir"
   if [ ! -s "$pre" ]; then echo "error: c+ could not lower $entry (see $BUILD/lower.log)" >&2; exit 1; fi
   python3 "$SHIM/extract_lowered.py" "$pre" "$BUILD/formula.c"
   local obj="$BUILD/formula_wrap.o"
@@ -170,7 +210,7 @@ build_cgimp() {
   python3 "$SHIM/flatten_hp.py" "$entry" "$flat" \
     -I "$ROOT/apps/cgimp/src" -I "$ROOT/apps/cgimp/wasm" -I "$SDKDIR" -I "$SDKDIR/stdlib"
   rm -f "$BUILD/cgimp.c"
-  CPLUS_KEEP_TEMP=1 "$CPLUS" build "$flat" --release --no-werror --emit-c "$BUILD/cgimp.c" \
+  CPLUS_KEEP_TEMP=1 "$CPLUS" "$flat" --release --no-werror --emit-c "$BUILD/cgimp.c" \
     -o "$BUILD/_link_probe" >"$BUILD/lower.log" 2>&1 || true
   if [ ! -s "$BUILD/cgimp.c" ]; then echo "error: c+ could not lower $entry (see $BUILD/lower.log)" >&2; exit 1; fi
   local obj="$BUILD/cgimp_wrap.o"
@@ -191,7 +231,7 @@ build_cody() {
   python3 "$SHIM/flatten_hp.py" "$entry" "$flat" \
     -I "$ROOT/apps/cody/src" -I "$ROOT/apps/cody/wasm" -I "$SDKDIR" -I "$SDKDIR/stdlib"
   rm -f "$BUILD/cody.c"
-  CPLUS_KEEP_TEMP=1 "$CPLUS" build "$flat" --release --sanitize=none --no-werror --emit-c "$BUILD/cody.c" \
+  CPLUS_KEEP_TEMP=1 "$CPLUS" "$flat" --release --sanitize=none --no-werror --emit-c "$BUILD/cody.c" \
     -o "$BUILD/_link_probe" >"$BUILD/lower.log" 2>&1 || true
   if [ ! -s "$BUILD/cody.c" ]; then echo "error: c+ could not lower $entry (see $BUILD/lower.log)" >&2; exit 1; fi
   local obj="$BUILD/cody_wrap.o"

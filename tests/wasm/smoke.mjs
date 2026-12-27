@@ -252,11 +252,14 @@ async function testApps() {
   r = await run('cpython', ['cpython', '--json', '/a.py'], { files: { '/a.py': PY } });
   check('cpython json AST', r.rc === 0 && r.out.includes('"type":"Module"') && r.out.includes('"type":"FunctionDef"'));
 
-  r = await run('cplusdb', ['cplusdb', '/db.cdb', 'init']);
-  check('cplusdb init', r.rc === 0 && !!r.files['/db.cdb'] && r.out.includes('Initialized'));
+  r = await run('cplusdb', ['cplusdb', 'init', '/db.cdb']);
+  check('cplusdb init', r.rc === 0 && !!r.files['/db.cdb'] && r.out.includes('"latest_rev"'), r.out.trim());
   const db = r.files['/db.cdb'];
-  r = await run('cplusdb', ['cplusdb', '/db.cdb', 'shell'], { files: { '/db.cdb': db }, stdin: 'set hello world\ncommit first\nlog\n' });
-  check('cplusdb shell over stdin', r.rc === 0 && r.out.includes('staged hello') && r.out.includes('commit'), r.out.split('\n').filter(l => l.includes('commit')).slice(0, 1).join(''));
+  r = await run('cplusdb', ['cplusdb', 'put', '/db.cdb', 'hello', '{"n":1}'], { files: { '/db.cdb': db } });
+  check('cplusdb put', r.rc === 0 && r.out.includes('"rev":1') && !!r.files['/db.cdb'], r.out.trim());
+  const db2 = r.files['/db.cdb'];
+  r = await run('cplusdb', ['cplusdb', 'get', '/db.cdb', 'hello'], { files: { '/db.cdb': db2 } });
+  check('cplusdb get round trip', r.rc === 0 && r.out.includes('"doc":{"n":1}'), r.out.trim());
 
   r = await run('mu', ['mu', '--mock', '-p', 'hello wasm']);
   check('mu --mock', r.rc === 0 && r.out.includes('Hello from mu mock!') && r.out.includes('hello wasm'), r.out.trim());
