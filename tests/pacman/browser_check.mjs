@@ -63,7 +63,6 @@ async function main() {
   await send('Page.enable', {}, sessionId);
   await send('Runtime.enable', {}, sessionId);
   await send('Page.navigate', { url }, sessionId);
-  await sleep(2500);
 
   const evalJs = async (expr) => {
     const r = await send('Runtime.evaluate', { expression: expr, returnByValue: true, awaitPromise: true }, sessionId);
@@ -71,11 +70,16 @@ async function main() {
     return r.result.result.value;
   };
 
-  const info = await evalJs(`(() => {
-    const c = document.querySelector('canvas');
-    const h = window.CPGame && window.CPGame.current && window.CPGame.current();
-    return { canvas: !!c, w: c ? c.width : 0, h: c ? c.height : 0, handle: !!h, name: h ? h.name : '', frames: h ? h.frames : 0 };
-  })()`);
+  let info = { canvas: false, w: 0, h: 0, handle: false, name: '', frames: 0 };
+  for (let i = 0; i < 80; i++) {
+    await sleep(250);
+    info = await evalJs(`(() => {
+      const c = document.querySelector('canvas');
+      const h = window.CPGame && window.CPGame.current && window.CPGame.current();
+      return { canvas: !!c, w: c ? c.width : 0, h: c ? c.height : 0, handle: !!h, name: h ? h.name : '', frames: h ? h.frames : 0, url: location.href };
+    })()`);
+    if (info.canvas && info.w === 672 && info.h === 864 && info.name === 'pacman') break;
+  }
   console.log('page:', JSON.stringify(info));
   if (!info.canvas || info.w !== 672 || info.h !== 864 || info.name !== 'pacman') {
     console.log('FAIL browser did not start the pacman wasm player');

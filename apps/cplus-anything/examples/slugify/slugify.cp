@@ -72,15 +72,14 @@ class Slug {
 };
 
 int main(void) {
-    char *line = nullptr;
-    size_t line_cap = 0;
-    ssize_t n;
-    while ((n = getline(&line, &line_cap, stdin)) > 0) {
+    char line[4096];
+    while (fgets(line, (int)sizeof(line), stdin) != nullptr) {
+        size_t n = strlen(line);
         while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0;
-        Slug slug = Slug((size_t)n + 4);
+        Slug slug = Slug(n + 4);
         struct Slice input;
         input.ptr = line;
-        input.len = (size_t)n;
+        input.len = n;
         slug.feed(input);
         struct Slice result = slug.slice();
         if (result.len > 0) {
@@ -89,6 +88,5 @@ int main(void) {
         }
         fputc('\n', stdout);
     }
-    free(line);
     return 0;
 }
