@@ -50,6 +50,8 @@ def ensure_binary():
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+@unittest.skipUnless(sys.platform == "darwin",
+                     "cprof sampling uses macOS-only APIs (agent dylib); the Linux build is CLI/selftest only")
 class CprofTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

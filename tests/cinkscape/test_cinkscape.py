@@ -142,6 +142,8 @@ class CliBasicsTest(unittest.TestCase):
             tmp.cleanup()
 
     def test_release_binary_present(self):
+        if sys.platform != "darwin":
+            self.skipTest("dist/cinkscape-macos-arm64 is the committed macOS release binary")
         if not DIST.exists():
             self.skipTest("dist binary not built on this platform")
         self.assertGreater(DIST.stat().st_size, 50_000)

@@ -229,6 +229,8 @@ class PacmanTests(unittest.TestCase):
             if os.uname().sysname == "Darwin" else shutil.which("google-chrome"))
         if not node or not chrome or not os.path.exists(chrome):
             self.skipTest("node or Chrome not installed")
+        if os.environ.get("CI") == "true" and os.uname().sysname == "Darwin":
+            self.skipTest("headless Chrome cannot reach localhost on hosted macOS runners")
         sock = socket.socket()
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]

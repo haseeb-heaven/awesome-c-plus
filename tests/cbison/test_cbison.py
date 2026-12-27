@@ -50,10 +50,16 @@ def ensure_cflex():
                        capture_output=True)
 
 
+def _decode(data):
+    return data.decode("utf-8", "replace")
+
+
 def run_cbison(args, cwd=None, timeout=60):
     ensure_built()
-    return subprocess.run([str(BIN)] + list(args), capture_output=True, text=True,
-                          cwd=cwd, timeout=timeout)
+    p = subprocess.run([str(BIN)] + list(args), capture_output=True,
+                       cwd=cwd, timeout=timeout)
+    return subprocess.CompletedProcess(p.args, p.returncode,
+                                       _decode(p.stdout), _decode(p.stderr))
 
 
 def compile_cplus(*sources, out, cwd=None):

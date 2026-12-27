@@ -143,6 +143,8 @@ class SewingHeadlessTest(unittest.TestCase):
 class SewingGuiTest(unittest.TestCase):
     def test_window_runs_and_exports(self):
         skip_if_locked(self)
+        if not WINID.exists():
+            self.skipTest("requires the winid helper (Accessibility window lookup)")
         out_dir = Path.home() / "sewing-pattern-out"
         svg = out_dir / "sewing-pattern.svg"
         js = out_dir / "sewing-pattern.json"

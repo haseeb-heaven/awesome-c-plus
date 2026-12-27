@@ -100,6 +100,8 @@ class TheosHeadlessTest(TheosBase):
     def test_binary_and_release(self):
         self.assertTrue(BIN.exists())
         self.assertGreater(BIN.stat().st_size, 10_000)
+        if sys.platform != "darwin":
+            self.skipTest("dist/theos-reader-macos-arm64 is the committed macOS release binary")
         self.assertTrue(DIST.exists(), f"missing {DIST}")
         self.assertEqual(BIN.read_bytes(), DIST.read_bytes(), "dist binary is stale")
 

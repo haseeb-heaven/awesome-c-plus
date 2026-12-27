@@ -180,6 +180,8 @@ class CliBasicsTest(unittest.TestCase):
         self.assertIn("SELFTEST PASS 36/36", r.stdout)
 
     def test_release_binary_present_and_works(self):
+        if sys.platform != "darwin":
+            self.skipTest("dist/cpostman-macos-arm64 is the committed macOS release binary")
         self.assertTrue(DIST.exists(), f"missing release binary {DIST}")
         self.assertTrue(os.access(DIST, os.X_OK), "release binary is not executable")
         r = subprocess.run([str(DIST), "--selftest"], capture_output=True, text=True, timeout=30)

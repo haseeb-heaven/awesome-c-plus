@@ -700,22 +700,28 @@ class TestFollowAndStats(CwTestCase):
         self.assertIn("Packets: 0", r2.stdout)
 
 
+LOOPBACK = "lo0" if sys.platform == "darwin" else "lo"
+CAN_LIVE_CAPTURE = (os.environ.get("CI") != "true"
+                   and (sys.platform == "darwin" or os.geteuid() == 0))
+
+
 class TestLiveCapture(CwTestCase):
     def test_list_interfaces(self):
         r = run(["-D"])
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("Interfaces:", r.stdout)
-        self.assertIn("lo0", r.stdout)
+        self.assertIn(LOOPBACK, r.stdout)
 
     def test_bad_interface(self):
         r = run(["-i", "cw-no-such-iface0", "-c", "1"])
         self.assertEqual(r.returncode, 1)
         self.assertIn("cannot capture", r.stderr)
 
+    @unittest.skipUnless(CAN_LIVE_CAPTURE, "live packet capture needs a permitted capture device (not available on hosted CI)")
     def test_live_capture_loopback(self):
         port = 54321
         env = dict(os.environ)
-        proc = subprocess.Popen([BIN, "-i", "lo0", "-a", "3", "-Y", f"udp.port == {port}",
+        proc = subprocess.Popen([BIN, "-i", LOOPBACK, "-a", "3", "-Y", f"udp.port == {port}",
                                  "--no-color"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
         try:
             time.sleep(0.8)
@@ -733,10 +739,11 @@ class TestLiveCapture(CwTestCase):
         self.assertIn(str(port), out)
         self.assertIn("UDP", out)
 
+    @unittest.skipUnless(CAN_LIVE_CAPTURE, "live packet capture needs a permitted capture device (not available on hosted CI)")
     def test_live_capture_write_file(self):
         outfile = os.path.join(self.tmp, "live.pcap")
         port = 54322
-        proc = subprocess.Popen([BIN, "-i", "lo0", "-a", "3", "-w", outfile, "-Y", f"udp.port == {port}"],
+        proc = subprocess.Popen([BIN, "-i", LOOPBACK, "-a", "3", "-w", outfile, "-Y", f"udp.port == {port}"],
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
             time.sleep(0.8)

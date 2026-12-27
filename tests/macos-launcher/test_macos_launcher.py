@@ -115,6 +115,8 @@ class LauncherHeadlessTest(unittest.TestCase):
 class LauncherGuiTest(unittest.TestCase):
     def test_panel_shows_and_launches_selected_app(self):
         skip_if_locked(self)
+        if not WINID.exists():
+            self.skipTest("requires the winid helper (Accessibility window lookup)")
         proc = subprocess.Popen([str(BIN), "--show", "calculator"],
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         launched = False

@@ -10,6 +10,7 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
 import time
 
 import pytest
@@ -46,12 +47,12 @@ def run(util, *args, input=None, cwd=None, env=None, timeout=20):
     )
 
 
-def sysrun(tool, *args, input=None, cwd=None):
+def sysrun(tool, *args, input=None, cwd=None, env=None):
     if input is None:
-        return subprocess.run([tool, *map(str, args)], capture_output=True, cwd=cwd)
+        return subprocess.run([tool, *map(str, args)], capture_output=True, cwd=cwd, env=env)
     if isinstance(input, str):
         input = input.encode()
-    return subprocess.run([tool, *map(str, args)], input=input, capture_output=True, cwd=cwd)
+    return subprocess.run([tool, *map(str, args)], input=input, capture_output=True, cwd=cwd, env=env)
 
 
 @pytest.fixture()
@@ -505,9 +506,12 @@ def test_wc_multiple_total_and_stdin(work):
 def test_sort_golden(work):
     f = work / "f.txt"
     f.write_text("banana\napple\nCherry\napple\n10\n2\n\n  spaced\n")
+    cenv = dict(os.environ)
+    cenv["LC_ALL"] = "C"
+    cenv["LANG"] = "C"
     for args in (["-n"], ["-r"], ["-u"], ["-f"], ["-b"]):
-        a = run("sort", *args, f)
-        b = sysrun("/usr/bin/sort", *args, f)
+        a = run("sort", *args, f, env=cenv)
+        b = sysrun("/usr/bin/sort", *args, f, env=cenv)
         if b.returncode == 0:
             assert a.stdout == b.stdout, args
 
@@ -1000,9 +1004,13 @@ def test_base64_wrapping_default(work):
 def test_base64_matches_system_on_binary(work):
     data = bytes((i * 13) % 256 for i in range(1000))
     mine = run("base64", "-w", "0", input=data)
-    theirs = sysrun("/usr/bin/base64", input=data)
-    assert mine.stdout == theirs.stdout
-    assert run("base64", "-d", input=theirs.stdout).stdout == data
+    if sys.platform.startswith("linux"):
+        theirs = sysrun("/usr/bin/base64", "-w", "0", input=data)
+    else:
+        theirs = sysrun("/usr/bin/base64", input=data)
+    assert mine.stdout.rstrip(b"\n") == theirs.stdout.rstrip(b"\n")
+    assert b"\n" not in mine.stdout.rstrip(b"\n")
+    assert run("base64", "-d", input=mine.stdout).stdout == data
 
 
 def test_base64_negative_and_ignore(work):
