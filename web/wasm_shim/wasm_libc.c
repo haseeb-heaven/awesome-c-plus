@@ -28,6 +28,7 @@
 #include <sys/time.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <sys/mman.h>
 
 /* ------------------------------------------------------------------ imports */
 
@@ -1637,6 +1638,33 @@ void cplus_fatal(int code, const char *kind, const char *file, int line, const c
     __builtin_trap();
 }
 void (*cplus_fatal_hook)(int, const char *);
+void cplus_stl_fail(int code, const char *message, const char *file, int line) {
+    cplus_fatal(code, "stdlib", file, line, message ? message : "stdlib failure");
+}
+void *cplus_alloc(size_t size) { return malloc(size ? size : 1); }
+void *cplus_zalloc(size_t size) {
+    void *p = malloc(size ? size : 1);
+    if (p) memset(p, 0, size);
+    return p;
+}
+void *cplus_alloc_array(size_t count, size_t element_size) {
+    if (element_size && count > (size_t)-1 / element_size) return NULL;
+    return cplus_zalloc(count * element_size);
+}
+void *cplus_realloc(void *ptr, size_t size) { return realloc(ptr, size ? size : 1); }
+void cplus_zero(void *p, size_t size) { if (p) memset(p, 0, size); }
+void cplus_release(void *ptr) { if (ptr) free(ptr); }
+size_t cplus_alloc_bytes(const void *ptr) { (void)ptr; return 0; }
+void cplus_check_live(const void *ptr) { (void)ptr; }
+uint64_t cplus_allocation_generation(const void *ptr) { (void)ptr; return 0; }
+uint64_t cplus_epoch(void) { return 0; }
+int cplus_address_retired(const void *ptr) { (void)ptr; return 0; }
+int cplus_retired_ledger_full(void) { return 0; }
+void cplus_exception_enter(void *frame) { (void)frame; }
+void cplus_exception_pop(void) {}
+void cplus_exception_raise(int code, const char *message, const char *file, int line) {
+    cplus_fatal(code, "exception", file, line, message ? message : "unhandled exception");
+}
 
 int64_t __cplus_checked_add_i64(int64_t a, int64_t b, unsigned bits, unsigned is_signed) {
     (void)bits; (void)is_signed;
@@ -1677,8 +1705,7 @@ int64_t __cplus_checked_narrow_i64(uint64_t v, unsigned src_bits, unsigned dst_b
     return (int64_t)(uint64_t)(uint32_t)v;
 }
 size_t __cplus_checked_size_mul(size_t a, size_t b) { return a * b; }
-
-/* ------------------------------------------------------------- JS harness API */
+size_t __cplus_checked_size_add(size_t a, size_t b) { return a + b; }
 
 __attribute__((weak)) int cp_main(int argc, char **argv) { (void)argc; (void)argv; return -1; }
 
@@ -1764,3 +1791,454 @@ int mac_window_held(void *win, int key) { (void)win; (void)key; return 0; }
 int mac_window_closed(void *win) { (void)win; return 1; }
 double mac_window_time(void *win) { (void)win; return env_now_ms() / 1000.0; }
 void mac_window_close(void *win) { (void)win; }
+
+long sysconf(int name) {
+    (void)name;
+    return 4096;
+}
+
+static uintptr_t g_vm_next;
+
+void *mmap(void *addr, size_t len, int prot, int flags, int fd, long long offset) {
+    (void)addr; (void)prot; (void)flags; (void)fd; (void)offset;
+    if (len == 0) len = 1;
+    if (g_vm_next == 0) {
+        size_t pages = __builtin_wasm_memory_size(0);
+        g_vm_next = ((uintptr_t)pages * 65536u + 65535u) & ~(uintptr_t)65535u;
+    }
+    uintptr_t base = g_vm_next;
+    size_t span = (len + 65535u) & ~(size_t)65535u;
+    g_vm_next = base + span;
+    return (void *)base;
+}
+int mprotect(void *addr, size_t len, int prot) {
+    (void)prot;
+    uintptr_t need = (uintptr_t)addr + len;
+    size_t have = __builtin_wasm_memory_size(0) * 65536u;
+    if (need <= have) return 0;
+    size_t pages = (need - have + 65535u) / 65536u;
+    long prev = __builtin_wasm_memory_grow(0, pages);
+    return prev < 0 ? -1 : 0;
+}
+int munmap(void *addr, size_t len) {
+    (void)addr; (void)len;
+    return 0;
+}
+
+/* ------------------------------------------------------------ POSIX regex */
+
+#include <regex.h>
+
+enum {
+    RX_N_CHAR, RX_N_ANY, RX_N_CLASS, RX_N_BOL, RX_N_EOL,
+    RX_N_SEQ, RX_N_ALT, RX_N_REPEAT, RX_N_GROUP
+};
+
+typedef struct RxNode RxNode;
+struct RxNode {
+    int type;
+    unsigned char ch;
+    unsigned char cls[32];
+    int min, max;
+    int group;
+    RxNode *a;
+    RxNode *b;
+};
+
+enum {
+    RX_CHAR, RX_ANY, RX_CLASS, RX_BOL, RX_EOL,
+    RX_SPLIT, RX_JMP, RX_SAVE, RX_MATCH
+};
+
+typedef struct {
+    unsigned char op;
+    unsigned char ch;
+    int x, y;
+    unsigned char cls[32];
+} RxInst;
+
+typedef struct {
+    RxInst *code;
+    int n, cap;
+    int err;
+} RxProg;
+
+static RxNode *rx_node(int type) {
+    RxNode *n = (RxNode *)malloc(sizeof(RxNode));
+    if (!n) return NULL;
+    memset(n, 0, sizeof(*n));
+    n->type = type;
+    return n;
+}
+
+static void rx_add_branch(RxNode *head, RxNode *branch) {
+    RxNode *t = head;
+    while (t->b) t = t->b;
+    t->b = branch;
+}
+
+typedef struct {
+    const char *p;
+    int ngroup;
+    int err;
+} RxParse;
+
+static RxNode *rx_parse_alt(RxParse *P);
+
+static RxNode *rx_parse_class(RxParse *P) {
+    RxNode *n = rx_node(RX_N_CLASS);
+    if (!n) { P->err = 1; return NULL; }
+    int neg = 0;
+    if (*P->p == '^') { neg = 1; P->p++; }
+    int first = 1;
+    while (*P->p && (*P->p != ']' || first)) {
+        first = 0;
+        unsigned char c = (unsigned char)*P->p++;
+        if (c == '\\' && *P->p) c = (unsigned char)*P->p++;
+        if (*P->p == '-' && P->p[1] && P->p[1] != ']') {
+            P->p++;
+            unsigned char d = (unsigned char)*P->p++;
+            if (d == '\\' && *P->p) d = (unsigned char)*P->p++;
+            if (c <= d) for (int k = c; k <= d; k++) n->cls[k >> 3] |= (unsigned char)(1u << (k & 7));
+        } else {
+            n->cls[c >> 3] |= (unsigned char)(1u << (c & 7));
+        }
+    }
+    if (*P->p == ']') P->p++;
+    if (neg) for (int i = 0; i < 32; i++) n->cls[i] = (unsigned char)~n->cls[i];
+    return n;
+}
+
+static RxNode *rx_parse_atom(RxParse *P) {
+    char c = *P->p;
+    if (!c) return NULL;
+    if (c == '(') {
+        P->p++;
+        int g = ++P->ngroup;
+        RxNode *inner = rx_parse_alt(P);
+        if (*P->p == ')') P->p++;
+        RxNode *n = rx_node(RX_N_GROUP);
+        if (!n) { P->err = 1; return NULL; }
+        n->group = g;
+        n->a = inner;
+        return n;
+    }
+    if (c == '[') {
+        P->p++;
+        return rx_parse_class(P);
+    }
+    P->p++;
+    if (c == '.') return rx_node(RX_N_ANY);
+    if (c == '^') return rx_node(RX_N_BOL);
+    if (c == '$') return rx_node(RX_N_EOL);
+    if (c == '\\' && *P->p) c = *P->p++;
+    RxNode *n = rx_node(RX_N_CHAR);
+    if (!n) { P->err = 1; return NULL; }
+    n->ch = (unsigned char)c;
+    return n;
+}
+
+static RxNode *rx_parse_piece(RxParse *P) {
+    RxNode *a = rx_parse_atom(P);
+    if (!a) return NULL;
+    char c = *P->p;
+    if (c == '*' || c == '+' || c == '?' || c == '{') {
+        int min = 0, max = -1;
+        if (c == '*') { min = 0; max = -1; P->p++; }
+        else if (c == '+') { min = 1; max = -1; P->p++; }
+        else if (c == '?') { min = 0; max = 1; P->p++; }
+        else {
+            const char *q = P->p + 1;
+            int m = 0, have = 0;
+            while (*q >= '0' && *q <= '9') { m = m * 10 + (*q - '0'); q++; have = 1; }
+            if (!have) { /* literal brace */
+                RxNode *seq = rx_node(RX_N_SEQ); seq->a = a; return seq;
+            }
+            min = m;
+            if (*q == ',') {
+                q++;
+                int n2 = 0, have2 = 0;
+                while (*q >= '0' && *q <= '9') { n2 = n2 * 10 + (*q - '0'); q++; have2 = 1; }
+                max = have2 ? n2 : -1;
+            } else {
+                max = min;
+            }
+            if (*q == '}') P->p = q + 1;
+            else { RxNode *seq = rx_node(RX_N_SEQ); seq->a = a; return seq; }
+        }
+        RxNode *r = rx_node(RX_N_REPEAT);
+        if (!r) { P->err = 1; return NULL; }
+        r->min = min; r->max = max; r->a = a;
+        return r;
+    }
+    return a;
+}
+
+static RxNode *rx_parse_seq(RxParse *P) {
+    RxNode *head = NULL, *tail = NULL;
+    while (*P->p && *P->p != '|' && *P->p != ')') {
+        RxNode *piece = rx_parse_piece(P);
+        if (!piece) break;
+        if (!head) head = tail = piece;
+        else { tail->b = piece; tail = piece; }
+    }
+    if (!head) return rx_node(RX_N_SEQ);
+    if (!head->b) {
+        RxNode *s = rx_node(RX_N_SEQ);
+        if (!s) { P->err = 1; return NULL; }
+        s->a = head;
+        return s;
+    }
+    RxNode *s = rx_node(RX_N_SEQ);
+    if (!s) { P->err = 1; return NULL; }
+    s->a = head;
+    return s;
+}
+
+static RxNode *rx_parse_alt(RxParse *P) {
+    RxNode *first = rx_parse_seq(P);
+    if (*P->p != '|') return first;
+    RxNode *alt = rx_node(RX_N_ALT);
+    if (!alt) { P->err = 1; return NULL; }
+    alt->a = first;
+    while (*P->p == '|') {
+        P->p++;
+        RxNode *br = rx_parse_seq(P);
+        rx_add_branch(alt->a, br);
+    }
+    return alt;
+}
+
+static int rx_emit(RxProg *pg, int op, int x, int y, unsigned char ch) {
+    if (pg->n == pg->cap) {
+        int ncap = pg->cap ? pg->cap * 2 : 64;
+        RxInst *nc = (RxInst *)realloc(pg->code, (size_t)ncap * sizeof(RxInst));
+        if (!nc) { pg->err = 1; return 0; }
+        pg->code = nc;
+        pg->cap = ncap;
+    }
+    RxInst *in = &pg->code[pg->n];
+    memset(in, 0, sizeof(*in));
+    in->op = (unsigned char)op;
+    in->x = x; in->y = y; in->ch = ch;
+    return pg->n++;
+}
+
+static void rx_compile_node(RxProg *pg, RxNode *n) {
+    if (!n || pg->err) return;
+    switch (n->type) {
+    case RX_N_CHAR: rx_emit(pg, RX_CHAR, 0, 0, n->ch); break;
+    case RX_N_ANY: rx_emit(pg, RX_ANY, 0, 0, 0); break;
+    case RX_N_BOL: rx_emit(pg, RX_BOL, 0, 0, 0); break;
+    case RX_N_EOL: rx_emit(pg, RX_EOL, 0, 0, 0); break;
+    case RX_N_CLASS: {
+        int idx = rx_emit(pg, RX_CLASS, 0, 0, 0);
+        if (!pg->err) memcpy(pg->code[idx].cls, n->cls, 32);
+        break;
+    }
+    case RX_N_SEQ:
+        for (RxNode *c = n->a; c && !pg->err; c = c->b) rx_compile_node(pg, c);
+        break;
+    case RX_N_GROUP:
+        rx_emit(pg, RX_SAVE, 2 * n->group, 0, 0);
+        rx_compile_node(pg, n->a);
+        rx_emit(pg, RX_SAVE, 2 * n->group + 1, 0, 0);
+        break;
+    case RX_N_ALT: {
+        RxNode *br[128];
+        int nb = 0;
+        for (RxNode *c = n->a; c && nb < 128; c = c->b) br[nb++] = c;
+        int jmps[128], njmp = 0;
+        for (int i = 0; i < nb && !pg->err; i++) {
+            int split = -1;
+            if (i + 1 < nb) {
+                split = rx_emit(pg, RX_SPLIT, 0, 0, 0);
+                if (pg->err) break;
+                pg->code[split].x = pg->n;
+            }
+            rx_compile_node(pg, br[i]);
+            if (i + 1 < nb) {
+                jmps[njmp++] = rx_emit(pg, RX_JMP, 0, 0, 0);
+                if (pg->err) break;
+                pg->code[split].y = pg->n;
+            }
+        }
+        for (int i = 0; i < njmp; i++) pg->code[jmps[i]].x = pg->n;
+        break;
+    }
+    case RX_N_REPEAT: {
+        int mn = n->min;
+        if (mn > 64) mn = 64;
+        for (int i = 0; i < mn && !pg->err; i++) rx_compile_node(pg, n->a);
+        if (pg->err) break;
+        if (n->max < 0) {
+            int loop = pg->n;
+            int split = rx_emit(pg, RX_SPLIT, 0, 0, 0);
+            if (pg->err) break;
+            pg->code[split].x = pg->n;
+            rx_compile_node(pg, n->a);
+            rx_emit(pg, RX_JMP, loop, 0, 0);
+            pg->code[split].y = pg->n;
+        } else {
+            int extra = n->max - mn;
+            if (extra > 64) extra = 64;
+            for (int i = 0; i < extra && !pg->err; i++) {
+                int split = rx_emit(pg, RX_SPLIT, 0, 0, 0);
+                if (pg->err) break;
+                pg->code[split].x = pg->n;
+                rx_compile_node(pg, n->a);
+                pg->code[split].y = pg->n;
+            }
+        }
+        break;
+    }
+    default: break;
+    }
+}
+
+int regcomp(regex_t *re, const char *pat, int flags) {
+    if (!re || !pat) return REG_BADPAT;
+    re->nsub = 0;
+    re->ncode = 0;
+    re->flags = flags;
+    re->code = NULL;
+    RxParse P;
+    P.p = pat;
+    P.ngroup = 0;
+    P.err = 0;
+    RxNode *root = rx_parse_alt(&P);
+    if (P.err || !root) return REG_BADPAT;
+    re->nsub = P.ngroup;
+    RxProg pg;
+    pg.code = NULL; pg.n = 0; pg.cap = 0; pg.err = 0;
+    rx_emit(&pg, RX_SAVE, 0, 0, 0);
+    rx_compile_node(&pg, root);
+    rx_emit(&pg, RX_SAVE, 1, 0, 0);
+    rx_emit(&pg, RX_MATCH, 0, 0, 0);
+    if (pg.err) {
+        free(pg.code);
+        re->nsub = 0;
+        return REG_ESPACE;
+    }
+    re->code = pg.code;
+    re->ncode = pg.n;
+    return 0;
+}
+
+void regfree(regex_t *re) {
+    if (!re) return;
+    if (re->code) free(re->code);
+    re->code = NULL;
+    re->ncode = 0;
+    re->nsub = 0;
+}
+
+typedef struct {
+    RxInst *code;
+    int ncode;
+    const char *s;
+    size_t len;
+    ptrdiff_t *cap;
+    int icase;
+    long steps;
+} RxVm;
+
+static int rx_class_has(const unsigned char *cls, unsigned char c) {
+    return (cls[c >> 3] >> (c & 7)) & 1;
+}
+
+static int rx_run(RxVm *vm, int pc, size_t pos) {
+    if (++vm->steps > 2000000L) return 0;
+    RxInst *in = &vm->code[pc];
+    switch (in->op) {
+    case RX_CHAR: {
+        if (pos >= vm->len) return 0;
+        unsigned char c = (unsigned char)vm->s[pos];
+        int ok = (c == in->ch);
+        if (!ok && vm->icase) {
+            unsigned char lc = c >= 'A' && c <= 'Z' ? (unsigned char)(c + 32) : c;
+            unsigned char lch = in->ch >= 'A' && in->ch <= 'Z' ? (unsigned char)(in->ch + 32) : in->ch;
+            ok = (lc == lch);
+        }
+        return ok ? rx_run(vm, pc + 1, pos + 1) : 0;
+    }
+    case RX_ANY:
+        if (pos >= vm->len || vm->s[pos] == '\n') return 0;
+        return rx_run(vm, pc + 1, pos + 1);
+    case RX_CLASS: {
+        if (pos >= vm->len) return 0;
+        unsigned char c = (unsigned char)vm->s[pos];
+        int ok = rx_class_has(in->cls, c);
+        if (!ok && vm->icase) {
+            unsigned char lo = c >= 'A' && c <= 'Z' ? (unsigned char)(c + 32) : c;
+            unsigned char up = c >= 'a' && c <= 'z' ? (unsigned char)(c - 32) : c;
+            ok = rx_class_has(in->cls, lo) || rx_class_has(in->cls, up);
+        }
+        return ok ? rx_run(vm, pc + 1, pos + 1) : 0;
+    }
+    case RX_BOL: return pos == 0 ? rx_run(vm, pc + 1, pos) : 0;
+    case RX_EOL: return pos == vm->len ? rx_run(vm, pc + 1, pos) : 0;
+    case RX_SPLIT:
+        if (rx_run(vm, in->x, pos)) return 1;
+        return rx_run(vm, in->y, pos);
+    case RX_JMP: return rx_run(vm, in->x, pos);
+    case RX_SAVE: {
+        ptrdiff_t old = vm->cap[in->x];
+        vm->cap[in->x] = (ptrdiff_t)pos;
+        if (rx_run(vm, pc + 1, pos)) return 1;
+        vm->cap[in->x] = old;
+        return 0;
+    }
+    case RX_MATCH: return 1;
+    default: return 0;
+    }
+}
+
+int regexec(const regex_t *re, const char *s, size_t nmatch, regmatch_t pmatch[], int eflags) {
+    (void)eflags;
+    if (!re || !re->code || !s) return REG_NOMATCH;
+    int ncap = 2 * (re->nsub + 1);
+    ptrdiff_t *cap = (ptrdiff_t *)malloc((size_t)ncap * sizeof(ptrdiff_t));
+    if (!cap) return REG_ESPACE;
+    size_t len = strlen(s);
+    for (size_t start = 0; start <= len; start++) {
+        for (int i = 0; i < ncap; i++) cap[i] = -1;
+        RxVm vm;
+        vm.code = (RxInst *)re->code;
+        vm.ncode = re->ncode;
+        vm.s = s; vm.len = len; vm.cap = cap;
+        vm.icase = (re->flags & REG_ICASE) != 0;
+        vm.steps = 0;
+        if (rx_run(&vm, 0, start)) {
+            if (pmatch && nmatch > 0) {
+                for (size_t i = 0; i < nmatch; i++) {
+                    if ((int)(2 * i + 1) < ncap) {
+                        pmatch[i].rm_so = cap[2 * i];
+                        pmatch[i].rm_eo = cap[2 * i + 1];
+                    } else {
+                        pmatch[i].rm_so = -1;
+                        pmatch[i].rm_eo = -1;
+                    }
+                }
+            }
+            free(cap);
+            return 0;
+        }
+    }
+    free(cap);
+    return REG_NOMATCH;
+}
+
+size_t regerror(int err, const regex_t *re, char *buf, size_t size) {
+    (void)re;
+    const char *msg = err == REG_NOMATCH ? "no match" : "bad pattern";
+    size_t n = strlen(msg);
+    if (buf && size > 0) {
+        size_t k = n < size - 1 ? n : size - 1;
+        memcpy(buf, msg, k);
+        buf[k] = 0;
+    }
+    return n + 1;
+}
+
+/* ------------------------------------------------------------- JS harness API */

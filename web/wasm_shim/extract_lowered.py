@@ -5,17 +5,21 @@
 by the time the compiler exits, so the smaller wasm targets inline headers
 with flatten_hp.py before lowering. The 3D formula-cplus header tree is too
 large for the C+ frontend when lowered from that flattened file (the compiler
-traps), so its wasm build instead lowers with `c+ -E` (fully preprocessed
-output) and this script keeps the lowering prelude plus the C+ project
-sources, dropping every host libc/SDK header include. The wasm compile adds
-the freestanding mini-libc headers from web/wasm_shim itself.
+traps), so its wasm build instead lowers with `c+ -E` (preprocessed output)
+and this script keeps the lowering prelude plus the C+ project sources,
+dropping every host libc/SDK header include and inlining the transient
+`cplus-hp-*.h` lowered-header includes (which build-wasm.sh snapshots while
+c+ runs). The wasm compile adds the freestanding mini-libc headers from
+web/wasm_shim itself.
 
 Usage: extract_lowered.py <preprocessed.i> <out.c>
 """
+import os
 import re
 import sys
 
-MARK = re.compile(r'^#\s+(\d+)\s+"([^"]*)"')
+MARK = re.compile(r'^#\s*(?:line\s+)?(\d+)\s+"([^"]*)"')
+HP_INCLUDE = re.compile(r'^\s*#\s*include\s+"([^"]*cplus-hp-[^"]*)"')
 SHIM_INCLUDES = (
     "#include <stdio.h>\n"
     "#include <stdlib.h>\n"
@@ -31,9 +35,26 @@ def keep(path):
         return True
     if ".cplus-tmp" in path:
         return True
-    if "/T/cplus-hp-" in path:
+    if "cplus-hp-" in path:
         return True
     return False
+
+
+def inline_hp(path, seen, out):
+    real = os.path.abspath(path)
+    if real in seen:
+        return
+    seen.add(real)
+    with open(real, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            m = HP_INCLUDE.match(line)
+            if m:
+                inline_hp(m.group(1), seen, out)
+                continue
+            if re.match(r'^\s*#\s*include\s*[<"]', line):
+                continue
+            out.append(line)
+    seen.discard(real)
 
 
 def main(argv):
@@ -49,8 +70,15 @@ def main(argv):
             if m:
                 keep_lines = keep(m.group(2))
                 continue
-            if keep_lines:
-                out.append(line)
+            if not keep_lines:
+                continue
+            inc = HP_INCLUDE.match(line)
+            if inc:
+                inline_hp(inc.group(1), set(), out)
+                continue
+            if re.match(r'^\s*#\s*include\s*[<"]', line):
+                continue
+            out.append(line)
     with open(dst, "w", encoding="utf-8") as f:
         f.write(SHIM_INCLUDES)
         f.writelines(out)
