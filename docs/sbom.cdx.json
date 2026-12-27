@@ -1,10 +1,10 @@
 {
   "bomFormat": "CycloneDX",
   "specVersion": "1.5",
-  "serialNumber": "urn:uuid:644b3f09-a5ec-5d2e-8a58-dee88fc2b082",
+  "serialNumber": "urn:uuid:e935af86-0921-5026-a5a0-a752bcc129cf",
   "version": 1,
   "metadata": {
-    "timestamp": "2026-12-27T06:11:27+05:30",
+    "timestamp": "2026-12-27T08:03:27+05:30",
     "tools": {
       "components": [
         {
@@ -18,7 +18,7 @@
       "type": "application",
       "bom-ref": "awesome-c-plus",
       "name": "awesome-c-plus",
-      "version": "ad7342a7a183",
+      "version": "56f69927ebd0",
       "licenses": [
         {
           "license": {
@@ -40,7 +40,7 @@
       },
       {
         "name": "cplus:project-count",
-        "value": "75"
+        "value": "76"
       },
       {
         "name": "cplus:licence-note",
@@ -373,11 +373,11 @@
         },
         {
           "name": "cplus:used-by-count",
-          "value": "10"
+          "value": "11"
         },
         {
           "name": "cplus:used-by",
-          "value": "cblender, ccurl, cgit, cinkscape, cmc, cnginx, cody, cpip, retro-maze-3d, theos-reader"
+          "value": "cblender, ccurl, cgit, cinkscape, cmc, cnginx, cody, cpip, cpm, retro-maze-3d, theos-reader"
         }
       ]
     },
@@ -1280,6 +1280,29 @@
     },
     {
       "type": "application",
+      "bom-ref": "project:cpm",
+      "name": "cpm",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/cpm"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
       "bom-ref": "project:cpostman",
       "name": "cpostman",
       "version": "0.4.0-alpha",
@@ -2151,6 +2174,7 @@
         "project:cpip",
         "project:cplus-anything",
         "project:cplusdb",
+        "project:cpm",
         "project:cpostman",
         "project:cprometheus",
         "project:cpython",
@@ -2444,6 +2468,13 @@
       "ref": "project:cplusdb",
       "dependsOn": [
         "component:cplus-sdk"
+      ]
+    },
+    {
+      "ref": "project:cpm",
+      "dependsOn": [
+        "component:cplus-sdk",
+        "component:zlib"
       ]
     },
     {
