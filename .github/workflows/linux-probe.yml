@@ -1,11 +1,7 @@
 name: Linux probe
 on:
-  workflow_dispatch:
-    inputs:
-      script:
-        description: "Bash run after setup"
-        required: true
-        default: "scripts/build-all.sh --release csh crsync clsp cmemprof && scripts/test-all.sh csh crsync clsp cmemprof"
+  push:
+    branches: [debug/linux-probe]
 jobs:
   probe:
     runs-on: ubuntu-latest
@@ -27,8 +23,11 @@ jobs:
           scripts/bootstrap-toolchain.sh
           echo "$HOME/.capy/work/cplus-sdk-0.4.0/bin" >> "$GITHUB_PATH"
       - name: Probe
-        env:
-          PROBE_SCRIPT: ${{ inputs.script }}
         run: |
           set -x
-          bash -c "$PROBE_SCRIPT"
+          export PATH="$HOME/.capy/work/cplus-sdk-0.4.0/bin:$PATH"
+          scripts/build-all.sh --release csh crsync clsp cmemprof
+          for p in csh crsync clsp cmemprof; do echo "===== TEST $p"; TEST_TIMEOUT_SECONDS=120 scripts/test-all.sh $p; done
+          echo "===== GDB clsp selftest"
+          gdb -q -batch -ex run -ex bt --args apps/clsp/bin/clsp selftest 2>&1 | tail -50
+          echo "===== END"
