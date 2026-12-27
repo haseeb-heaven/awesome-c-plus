@@ -30,6 +30,7 @@ jobs:
           echo "===== TEST crsync"; TEST_TIMEOUT_SECONDS=120 scripts/test-all.sh crsync || true
           echo "===== TEST cmemprof"; TEST_TIMEOUT_SECONDS=120 scripts/test-all.sh cmemprof || true
           echo "===== BUILD clsp debug"
+          mkdir -p apps/clsp/bin
           (cd apps/clsp && c+ src/clsp.cp --debug --default --no-werror --sanitize=none -I src -g -o bin/clsp) || true
           echo "===== GDB clsp selftest"
           gdb -q -batch -ex run -ex bt --args apps/clsp/bin/clsp selftest 2>&1 | tail -80 || true
