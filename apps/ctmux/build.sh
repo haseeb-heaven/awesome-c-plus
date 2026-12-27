@@ -30,6 +30,8 @@ mkdir -p bin
 echo "built bin/ctmux"
 
 mkdir -p dist
-cp bin/ctmux dist/ctmux-macos-arm64
-echo "copied dist/ctmux-macos-arm64"
+if [ "$(uname -s)" = "Darwin" ] && [ "$(uname -m)" = "arm64" ]; then
+  cp bin/ctmux dist/ctmux-macos-arm64
+  echo "copied dist/ctmux-macos-arm64"
+fi
 echo "bin/ctmux"

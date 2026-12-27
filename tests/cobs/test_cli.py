@@ -2,9 +2,13 @@
 import json
 import subprocess
 
+import sys
 import pytest
 
 from cobs_util import BIN, LOCKED_REASON, PROJECT, ensure_built, run_cobs, run_json, screen_locked
+
+if sys.platform != "darwin":
+    pytest.skip("cobs is macOS-only", allow_module_level=True)
 
 
 def _need_desktop():

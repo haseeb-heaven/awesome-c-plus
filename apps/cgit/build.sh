@@ -24,8 +24,15 @@ for arg in "$@"; do
   esac
 done
 
+CURL_CFLAGS=()
+CURL_LIBS=(-l curl)
+if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists libcurl 2>/dev/null; then
+  read -r -a CURL_CFLAGS <<< "$(pkg-config --cflags libcurl)"
+  read -r -a CURL_LIBS <<< "$(pkg-config --libs libcurl)"
+fi
+
 mkdir -p "$PROJECT_DIR/bin" "$PROJECT_DIR/dist"
-"$CPLUS" "$PROJECT_DIR/src/cgit.cp" "$MODE" --sanitize=none --no-werror -I "$PROJECT_DIR/src" -l z -l curl -o "$PROJECT_DIR/bin/cgit"
+"$CPLUS" "$PROJECT_DIR/src/cgit.cp" "$MODE" --sanitize=none --no-werror -I "$PROJECT_DIR/src" "${CURL_CFLAGS[@]}" -l z -l curl -o "$PROJECT_DIR/bin/cgit" -- "${CURL_LIBS[@]}"
 
 if [ "$MODE" = "--release" ]; then
   case "$(uname -s)-$(uname -m)" in

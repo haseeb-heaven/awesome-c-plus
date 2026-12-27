@@ -104,7 +104,7 @@ jobs:
       - name: Install OpenSSL, zlib and SDL3 (Linux)
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update && sudo apt-get install -y libssl-dev zlib1g-dev pkg-config
+          sudo apt-get update && sudo apt-get install -y libssl-dev libcurl4-openssl-dev zlib1g-dev pkg-config
           scripts/install-sdl3-linux.sh
 
       # The 0.4.0 macOS SDK bundles libLLVM.dylib and libzstd.1.dylib next to

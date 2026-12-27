@@ -1,0 +1,146 @@
+/* cpm — registry_io.hp: load registry index and fetch tarballs from a local
+ * directory or an HTTP registry. */
+#ifndef CPM_REGISTRY_IO_HP
+#define CPM_REGISTRY_IO_HP
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "http.hp"
+#include "model.hp"
+#include "util.hp"
+
+typedef struct RegistrySource {
+    char spec[512];
+    int is_http;
+    char base[CPM_PATH_MAX];
+} RegistrySource;
+
+static int path_is_absolute(const char *p) {
+    return p[0] == '/';
+}
+
+static int registry_source_parse(const char *spec, const char *project_dir, RegistrySource *src, char *err, size_t errcap) {
+    memset(src, 0, sizeof(*src));
+    if (!spec || !spec[0]) {
+        cpm_copy(err, errcap, "no registry configured (use --registry <dir|http://...> or CPM_REGISTRY)");
+        return 0;
+    }
+    cpm_copy(src->spec, sizeof(src->spec), spec);
+    if (strncmp(spec, "http://", 7) == 0 || strncmp(spec, "https://", 8) == 0) {
+        src->is_http = 1;
+        cpm_copy(src->base, sizeof(src->base), spec);
+        size_t n = strlen(src->base);
+        while (n > 1 && src->base[n - 1] == '/')
+            src->base[--n] = '\0';
+        return 1;
+    }
+    const char *path = spec;
+    if (strncmp(spec, "file://", 7) == 0)
+        path = spec + 7;
+    src->is_http = 0;
+    if (path_is_absolute(path)) {
+        cpm_copy(src->base, sizeof(src->base), path);
+    } else {
+        if (!cpm_join(src->base, sizeof(src->base), project_dir, path)) {
+            cpm_copy(err, errcap, "registry path is too long");
+            return 0;
+        }
+    }
+    size_t n = strlen(src->base);
+    while (n > 1 && src->base[n - 1] == '/')
+        src->base[--n] = '\0';
+    return 1;
+}
+
+static int registry_load(const RegistrySource *src, Registry *reg, char *err, size_t errcap) {
+    Buf index_url;
+    buf_init(&index_url);
+    char *data = nullptr;
+    size_t len = 0;
+    if (src->is_http) {
+        buf_printf(&index_url, "%s/index.json", src->base);
+        unsigned char *body = nullptr;
+        if (!http_get(index_url.data, &body, &len, err, errcap)) {
+            buf_free(&index_url);
+            return 0;
+        }
+        buf_free(&index_url);
+        data = (char *)body;
+    } else {
+        buf_free(&index_url);
+        char ipath[CPM_PATH_MAX];
+        cpm_join(ipath, sizeof(ipath), src->base, "index.json");
+        data = cpm_read_file(ipath, &len);
+        if (!data) {
+            snprintf(err, errcap, "cannot read registry index: %s", ipath);
+            return 0;
+        }
+    }
+    char jerr[256];
+    JVal *root = jparse(data, jerr, sizeof(jerr));
+    cpm_free(data);
+    if (!root) {
+        snprintf(err, errcap, "invalid registry index: %s", jerr);
+        return 0;
+    }
+    int ok = registry_from_json(root, reg, err, errcap);
+    jfree(root);
+    return ok;
+}
+
+/* Fetch one tarball referenced by the registry into dest_path. */
+static int registry_fetch_tarball(const RegistrySource *src, const char *tarball, const char *dest_path, char *err, size_t errcap) {
+    if (!tarball || !tarball[0]) {
+        cpm_copy(err, errcap, "registry entry has no tarball path");
+        return 0;
+    }
+    if (strncmp(tarball, "http://", 7) == 0 || strncmp(tarball, "https://", 8) == 0) {
+        unsigned char *body = nullptr;
+        size_t len = 0;
+        if (!http_get(tarball, &body, &len, err, errcap))
+            return 0;
+        int ok = cpm_write_file(dest_path, body, len);
+        cpm_free(body);
+        if (!ok)
+            snprintf(err, errcap, "cannot write %s", dest_path);
+        return ok;
+    }
+    if (src->is_http) {
+        Buf url;
+        buf_init(&url);
+        const char *rel = tarball;
+        while (*rel == '/')
+            rel++;
+        buf_printf(&url, "%s/%s", src->base, rel);
+        unsigned char *body = nullptr;
+        size_t len = 0;
+        int ok = http_get(url.data, &body, &len, err, errcap);
+        buf_free(&url);
+        if (!ok)
+            return 0;
+        ok = cpm_write_file(dest_path, body, len);
+        cpm_free(body);
+        if (!ok)
+            snprintf(err, errcap, "cannot write %s", dest_path);
+        return ok;
+    }
+    char spath[CPM_PATH_MAX];
+    if (path_is_absolute(tarball))
+        cpm_copy(spath, sizeof(spath), tarball);
+    else if (!cpm_join(spath, sizeof(spath), src->base, tarball)) {
+        cpm_copy(err, errcap, "tarball path is too long");
+        return 0;
+    }
+    if (!cpm_file_exists(spath)) {
+        snprintf(err, errcap, "tarball not found in registry: %s", spath);
+        return 0;
+    }
+    if (!cpm_copy_file(spath, dest_path)) {
+        snprintf(err, errcap, "cannot copy tarball %s", spath);
+        return 0;
+    }
+    return 1;
+}
+
+#endif

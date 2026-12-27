@@ -10,6 +10,8 @@ import sys as _sys
 import os as _os
 _sys.path.insert(0, _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))
 from desktop_gate import skip_if_locked, require_desktop
+if sys.platform != "darwin":
+    raise unittest.SkipTest("macos-launcher is macOS-only")
 
 ROOT = Path(__file__).resolve().parents[2]
 PROJECT = ROOT / "apps" / "macos-launcher"

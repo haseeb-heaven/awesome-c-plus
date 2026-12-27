@@ -12,6 +12,14 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#define CGIT_ST_CTIM(st) ((st).st_ctimespec)
+#define CGIT_ST_MTIM(st) ((st).st_mtimespec)
+#else
+#define CGIT_ST_CTIM(st) ((st).st_ctim)
+#define CGIT_ST_MTIM(st) ((st).st_mtim)
+#endif
+
 #include "util.hp"
 #include "sha1.hp"
 #include "zlibio.hp"

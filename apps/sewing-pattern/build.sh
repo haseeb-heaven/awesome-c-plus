@@ -13,7 +13,7 @@ mkdir -p "$HERE/bin"
 
 "$CPLUS" "$HERE/src/cloth_core.cp" --release --sanitize=none --no-werror \
   -I"$SDK" -I/opt/homebrew/include -o "$HERE/bin/sewing-pattern" -- \
-  -L/opt/homebrew/lib -Wl,-rpath,/opt/homebrew/lib -lSDL3 -Wno-unused-command-line-argument
+  -L/opt/homebrew/lib -Wl,-rpath,/opt/homebrew/lib -lSDL3 -lm -Wno-unused-command-line-argument
 
 case "$(uname -s)-$(uname -m)" in
   Darwin-arm64)
