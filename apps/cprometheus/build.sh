@@ -18,7 +18,7 @@ if [ -z "$CPLUS" ]; then
 fi
 
 mkdir -p bin
-"$CPLUS" src/cprometheus.cp --release --default --no-werror --sanitize=none -o bin/cprometheus
+"$CPLUS" src/cprometheus.cp --release --default --no-werror --sanitize=none -o bin/cprometheus -- -lm
 echo "built bin/cprometheus"
 
 mkdir -p dist
