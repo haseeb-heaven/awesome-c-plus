@@ -183,6 +183,26 @@ static void pager_cleanup_quiet(Pager *p) {
     }
 }
 
+static int pager_btree_page_ok(const uint8_t *d) {
+    int type = (int)d[0];
+    if (type == PT_FREE) return 1;
+    if (type != PT_TABLE_LEAF && type != PT_TABLE_INTERIOR &&
+        type != PT_INDEX_LEAF && type != PT_INDEX_INTERIOR) return 0;
+    int nc = (int)get_be16(d + 2);
+    if (nc > 480) return 0;
+    int free_off = (int)get_be16(d + 8);
+    if (free_off < 12 + 2 * nc || free_off > CSQL_PAGE_SIZE) return 0;
+    for (int i = 0; i < nc; i++) {
+        int off = (int)get_be16(d + 12 + i * 2);
+        if (off < free_off || off + 2 > CSQL_PAGE_SIZE) return 0;
+        int clen = (int)get_be16(d + off);
+        if (off + 2 + clen > CSQL_PAGE_SIZE) return 0;
+        if (type == PT_TABLE_LEAF && clen < 8) return 0;
+        if (type == PT_TABLE_INTERIOR && clen < 12) return 0;
+    }
+    return 1;
+}
+
 static Page *pager_load_page(Pager *p, uint32_t no) {
     if (no >= p->npages) {
         pager_set_err(p, "page %u out of range (page_count %u)", no, p->npages);
@@ -200,6 +220,11 @@ static Page *pager_load_page(Pager *p, uint32_t no) {
             const char *msg = errno_text(errno);
             pager_set_err(p, "I/O error reading page %u: %s", no, msg);
         }
+        return (Page *)0;
+    }
+    if (no != 0 && !pager_btree_page_ok(pg->data)) {
+        page_release(pg);
+        pager_set_err(p, "corrupt page %u", no);
         return (Page *)0;
     }
     pg->dirty = 0;

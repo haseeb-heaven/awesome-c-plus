@@ -1040,6 +1040,7 @@ static SNode *parse_if(Parser *p) {
     adv_t(p);
     SNode *n = sn_new(K_IF, t->line, t->col);
     SNode *cond = parse_list(p, STOP_THEN);
+    if (cond == nullptr || cond->nv == 0) parse_unexpected(p, "a command");
     if (!at_plain(p, "then")) parse_unexpected(p, "`then'");
     adv_t(p);
     SNode *body = parse_list(p, STOP_ELIF | STOP_ELSE | STOP_FI);
@@ -1048,6 +1049,7 @@ static SNode *parse_if(Parser *p) {
     while (at_plain(p, "elif")) {
         adv_t(p);
         cond = parse_list(p, STOP_THEN);
+        if (cond == nullptr || cond->nv == 0) parse_unexpected(p, "a command");
         if (!at_plain(p, "then")) parse_unexpected(p, "`then'");
         adv_t(p);
         body = parse_list(p, STOP_ELIF | STOP_ELSE | STOP_FI);
@@ -1070,6 +1072,7 @@ static SNode *parse_while(Parser *p, int until) {
     SNode *n = sn_new(K_WHILE, t->line, t->col);
     n->flag = until;
     n->a = parse_list(p, STOP_DO);
+    if (n->a == nullptr || n->a->nv == 0) parse_unexpected(p, "a command");
     if (!at_plain(p, "do")) parse_unexpected(p, "`do'");
     adv_t(p);
     n->b = parse_list(p, STOP_DONE);
