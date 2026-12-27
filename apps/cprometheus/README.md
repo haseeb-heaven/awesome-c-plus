@@ -24,7 +24,7 @@ executable that starts instantly and holds a flat, predictable memory budget.
 C+ keeps direct control over those loops, while the default safe mode
 (UBSan bounds/null/alignment checks, warnings-as-errors, nullable annotations)
 stops the usual C failure modes — the whole source compiles without a single
-warning under `c+ 0.3.3-alpha`'s default policy. Growable text buffers use the
+warning under `c+ 0.4.0-alpha`'s default policy. Growable text buffers use the
 C+ standard library allocator (`stdlib_alloc`/`stdlib_realloc`/`stdlib_release`
 from `stdlib/error.hp`), and the query parser allocates its AST from a fixed
 256 KiB bump arena per query so a malformed query cannot leak memory.
@@ -88,19 +88,19 @@ from `stdlib/error.hp`), and the query parser allocates its AST from a fixed
 | Self-instrumentation `/metrics` | yes | ✅ | plus every stored series' latest value |
 | Web UI | built-in React UI | basic single-page UI | query box, result table, targets, metric list |
 | Config hot reload (`SIGHUP`) | yes | ❌ | restart to reload config |
-| Platforms | Linux/macOS/Windows | macOS arm64 tested, Linux documented | C+ 0.3.3-alpha has no Windows compiler asset yet; `build.ps1` documents this honestly |
+| Platforms | Linux/macOS/Windows | macOS arm64 tested, Linux documented | C+ 0.4.0-alpha ships Windows x64/arm64 archives; `build.ps1` runs when `c+` is on PATH (Windows not exercised here) |
 
 ## Build
 
 ```sh
-# macOS / Linux (needs c+ 0.3.3-alpha on PATH or at ~/.capy/work/cplus-sdk/bin/c+)
+# macOS / Linux (needs c+ 0.4.0-alpha on PATH or at ~/.capy/work/cplus-sdk/bin/c+)
 ./build.sh            # → bin/cprometheus and dist/cprometheus-macos-arm64
 
-# Windows (PowerShell; requires a Windows c+ binary, which upstream 0.3.3-alpha lacks)
+# Windows (PowerShell; use the c+.exe from the C+ 0.4.0-alpha Windows archive)
 powershell -File build.ps1
 ```
 
-The release binary is built with `c+ build src/cprometheus.cp --release
+The release binary is built with `c+ src/cprometheus.cp --release
 --sanitize=none` — the compiler's default safe mode stays enabled, only the
 Homebrew UBSan dylib is dropped so the binary is self-contained.
 

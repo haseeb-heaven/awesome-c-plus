@@ -340,7 +340,7 @@ static int queue_load_file(Options *o, const char *path) {
 
 static void print_version(void) {
     printf("cwget %s — Modern C+ download manager (segmented, resumable, mirrors)\n", CWGET_VERSION);
-    printf("built with C+ 0.3.3-alpha; transport libcurl %s\n", curl_version());
+    printf("built with C+ 0.4.0-alpha; transport libcurl %s\n", curl_version());
 }
 
 static void print_help(void) {

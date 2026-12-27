@@ -37,7 +37,7 @@ if [ -z "$OPENSSL_PREFIX" ]; then
 fi
 
 mkdir -p bin dist
-"$CPLUS" build src/cssh.cp --release --default --no-werror --sanitize=none \
+"$CPLUS" src/cssh.cp --release --default --no-werror --sanitize=none \
   -I src -I "$OPENSSL_PREFIX/include" -L "$OPENSSL_PREFIX/lib" -l crypto -o bin/cssh
 echo "built bin/cssh"
 cp bin/cssh "dist/cssh-macos-arm64"

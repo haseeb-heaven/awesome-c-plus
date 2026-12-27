@@ -72,7 +72,7 @@ static void crsync_usage(FILE *out) {
 static void crsync_version(void) {
     printf("crsync %s\n", CRSYNC_VERSION);
     printf("protocol CRSYNC1, sha256 block signatures, rolling weak checksum\n");
-    printf("C+ %s\n", "0.3.3-alpha");
+    printf("C+ %s\n", "0.4.0-alpha");
 }
 
 static void crsync_warn(const char *fmt, const char *a) {

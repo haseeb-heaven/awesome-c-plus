@@ -21,9 +21,9 @@ fi
 
 mkdir -p bin dist
 if [ "$MODE" = "--debug" ]; then
-  "$CPLUS" build src/cwasm.cp --default --no-werror --sanitize=none -I src -o bin/cwasm
+  "$CPLUS" src/cwasm.cp --default --no-werror --sanitize=none -I src -o bin/cwasm
 else
-  "$CPLUS" build src/cwasm.cp --release --default --no-werror --sanitize=none -I src -o bin/cwasm
+  "$CPLUS" src/cwasm.cp --release --default --no-werror --sanitize=none -I src -o bin/cwasm
 fi
 echo "built bin/cwasm"
 

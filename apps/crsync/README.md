@@ -1,7 +1,7 @@
 # crsync — incremental file synchronization in Modern C+
 
 `crsync` is an rsync-style file synchronizer written from scratch in Modern C+
-(`c+` 0.3.3-alpha, default safe mode, `.cp` + `.hp`, C+ stdlib/C ABI). It sends
+(`c+` 0.4.0-alpha, default safe mode, `.cp` + `.hp`, C+ stdlib/C ABI). It sends
 only the *differences* between a source and an existing destination:
 
 - **Rolling weak checksum** (Adler-32 over bytes) scans the source in
@@ -35,7 +35,7 @@ patterns (`*`, `**`, `?`, `[set]`), `--exclude-from`, `--checksum`,
 
 ## Build
 
-Requires the C+ compiler 0.3.3-alpha (`scripts/bootstrap-toolchain.sh`).
+Requires the C+ compiler 0.4.0-alpha (`scripts/bootstrap-toolchain.sh`).
 
 ```sh
 export PATH="$HOME/.capy/work/cplus-sdk/bin:$PATH"
@@ -48,7 +48,7 @@ scripts/build-all.sh crsync
 ```
 
 Windows: `apps/crsync/build.ps1` builds `bin\crsync.exe` with a native `c+.exe`
-once one is available (the v0.3.3-alpha release publishes macOS and Linux
+once one is available (the v0.4.0-alpha release publishes macOS and Linux
 tarballs only; the script is written against the same flags and has not been
 executed on Windows). The protocol and path handling are POSIX (`fork`, `pipe`,
 `mmap`, `utimensat`), so a Windows port needs a transport shim.
@@ -233,7 +233,7 @@ rather than an rsync delta.
 
 ![crsync session](../../docs/screenshots/crsync/session.png)
 
-## Compiler notes (C+ 0.3.3-alpha, default safe mode)
+## Compiler notes (C+ 0.4.0-alpha, default safe mode)
 
 - `.hp` helpers are precompiled without the allocator instrumentation the
   `.cp` translation unit gets. Mixing a header-allocated pointer with a

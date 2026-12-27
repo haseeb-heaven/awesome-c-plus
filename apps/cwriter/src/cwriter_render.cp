@@ -1120,7 +1120,7 @@ static void apply_style_flag(Editor *e, int flag) {
         }
         ed_touch(e);
     } else {
-        e->cur_style ^= (unsigned char)flag;
+        e->cur_style ^= (unsigned char)(flag & 0xFF);
         char msg[96];
         snprintf(msg, sizeof(msg), "Typing style: %s%s%s", (e->cur_style & 1) ? "bold " : "", (e->cur_style & 2) ? "italic " : "",
                  (e->cur_style & 4) ? "underline" : "");

@@ -1,9 +1,8 @@
 # build.ps1 — Windows build script for cwasm.
 #
-# The C+ 0.4.0-alpha toolchain publishes binaries for macOS (arm64) and Linux
-# (x86_64 / arm64) only; there is no Windows C+ SDK release yet, so this
-# script documents the intended build and fails clearly instead of pretending
-# to work.  On Windows, build inside WSL2 with the Linux toolchain:
+# The C+ 0.4.0-alpha release includes Windows x64/arm64 compiler archives.
+# This script builds when c+.exe is available; otherwise it fails clearly.
+# WSL2 with the Linux toolchain also works:
 #     wsl bash apps/cwasm/build.sh
 param(
     [string]$CPlus = $env:CPLUS

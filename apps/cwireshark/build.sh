@@ -27,7 +27,7 @@ for arg in "$@"; do
 done
 
 mkdir -p "$PROJECT_DIR/bin"
-"$CPLUS" build "$PROJECT_DIR/src/cwireshark.cp" "$MODE" --default --no-werror --sanitize=none -I "$PROJECT_DIR/src" -o "$PROJECT_DIR/bin/cwireshark"
+"$CPLUS" "$PROJECT_DIR/src/cwireshark.cp" "$MODE" --default --no-werror --sanitize=none -I "$PROJECT_DIR/src" -o "$PROJECT_DIR/bin/cwireshark"
 echo "built bin/cwireshark"
 
 if [ "$MODE" = "--release" ]; then

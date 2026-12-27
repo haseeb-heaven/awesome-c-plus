@@ -89,10 +89,9 @@ library object) and, on macOS arm64, copies the release binary to
 `dist/csqlite-macos-arm64`.
 
 Windows: `build.ps1` invokes `c+` when it is on PATH (`set CPLUS=...` to point
-at it). The C+ 0.3.3-alpha toolchain currently ships macOS and Linux builds, so
-on a machine without `c+` the script exits 1 with that explanation; the code
+at it); the C+ 0.4.0-alpha release includes Windows compiler archives. The code
 itself uses POSIX `pread`/`pwrite`/`fcntl` and needs a port of the pager before
-a native Windows build is possible.
+a native Windows build is possible, so Windows is not yet verified.
 
 ## Run
 

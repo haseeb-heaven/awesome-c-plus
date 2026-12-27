@@ -1,6 +1,6 @@
 # Build csqlite on Windows with the C+ compiler.
-# The C+ toolchain (c+ 0.4.0-alpha) is currently distributed for macOS/Linux;
-# see the project README for the Windows status.
+# The C+ 0.4.0-alpha release includes Windows compiler archives; csqlite's
+# pager still uses POSIX pread/pwrite/fcntl, so see the README for status.
 param([switch]$Release)
 
 $ErrorActionPreference = "Stop"
@@ -8,7 +8,7 @@ $projectDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $cplus = if ($env:CPLUS) { $env:CPLUS } else { "c+" }
 
 if (-not (Get-Command $cplus -ErrorAction SilentlyContinue)) {
-    [Console]::Error.WriteLine("csqlite: the C+ compiler (c+) was not found in PATH. The C+ 0.4.0-alpha toolchain currently ships macOS and Linux builds; set CPLUS to a Windows build when one is available.")
+    [Console]::Error.WriteLine("csqlite: the C+ compiler (c+) was not found in PATH. Install the C+ 0.4.0-alpha Windows archive and set CPLUS to c+.exe.")
     exit 1
 }
 

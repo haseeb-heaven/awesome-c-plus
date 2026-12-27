@@ -61,7 +61,7 @@ More screenshots: [search highlight](../../docs/screenshots/cvi/search.png),
 ## Build
 
 ```sh
-export PATH="$HOME/.capy/work/cplus-sdk/bin:$PATH"    # c+ 0.3.3-alpha
+export PATH="$HOME/.capy/work/cplus-sdk/bin:$PATH"    # c+ 0.4.0-alpha
 cd apps/cvi
 ./build.sh                 # release build -> bin/cvi and dist/cvi-macos-arm64
 ./build.sh --debug         # -O0 build with the default UBSan instrumentation
@@ -77,9 +77,9 @@ libc). The script copies the binary to `dist/cvi-linux-x86_64` /
 `dist/cvi-linux-arm64` on those hosts.
 
 **Windows**: not supported yet — `build.ps1` explains why and exits non-zero:
-C+ 0.3.3-alpha has no Windows compiler release (macOS arm64 + Linux only) and
-the interactive layer uses POSIX `termios`. The headless modes are plain ANSI C
-and will build once a Windows C+ toolchain exists; alternatively run under WSL.
+the interactive layer uses POSIX `termios`, which needs a ConPTY/Windows port
+(the C+ 0.4.0-alpha release ships Windows x64/arm64 compiler archives).
+Alternatively run under WSL.
 
 ## Run
 
@@ -158,7 +158,7 @@ Compared with Vim 9.x, what cvi does and does not implement today:
 | Scripting | `--keys`, `:normal`, macros, `.` repeat | Vimscript, Lua/PCRE, a startup config file (`~/.cvirc` not implemented — options are set per session with `:set`) |
 | Encodings | UTF-8 text, UTF-8-aware cursor movement, CRLF→LF on load, LF on save | other encodings, BOM preservation, binary / NUL bytes |
 | Large files | line-based buffer, fine for 10k–100k lines | piece-table / mmap editing for very large files; very long lines are re-lexed on edit |
-| Platforms | macOS arm64, Linux (x86_64 / arm64) | native Windows build (no C+ Windows toolchain yet) |
+| Platforms | macOS arm64, Linux (x86_64 / arm64) | native Windows build (POSIX termios interactive layer not ported) |
 
 Correctness limits worth knowing: cursor positions are byte offsets kept on
 UTF-8 code-point boundaries; wide (CJK) glyphs count as one cell; the

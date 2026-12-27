@@ -1,6 +1,6 @@
 /* embed.cp — minimal example of using the cwasm library headers.
  *
- * Build:  c+ build examples/embed.cp --release --default --no-werror --sanitize=none -I src -o bin/cwasm-embed
+ * Build:  c+ examples/embed.cp --release --default --no-werror --sanitize=none -I src -o bin/cwasm-embed
  * Run:    ./bin/cwasm-embed ../../web/wasm/snake.wasm
  */
 #include <stdio.h>

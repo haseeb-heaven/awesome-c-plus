@@ -149,7 +149,14 @@ typedef struct Str {
     int cap;
 } Str;
 
-static void (*g_raw_free)(void *) = free;
+static void raw_release(void *p) { free(p); }
+
+static char byte_char(unsigned v) {
+    int sv = (int)(v & 0xFFu);
+    if (sv > 127) sv -= 256;
+    return (char)sv;
+}
+
 
 static CPLUS_NULLABLE Str *str_new(const char *s, int len) {
     if (len < 0) len = 0;
@@ -157,7 +164,7 @@ static CPLUS_NULLABLE Str *str_new(const char *s, int len) {
     if (!r) return (CPLUS_NULLABLE Str *)0;
     r->cap = len < 16 ? 16 : len + 1;
     r->p = (CPLUS_NULLABLE char *)malloc((size_t)r->cap);
-    if (!r->p) { g_raw_free(r); return (CPLUS_NULLABLE Str *)0; }
+    if (!r->p) { raw_release(r); return (CPLUS_NULLABLE Str *)0; }
     if (len > 0 && s) memcpy(r->p, s, (size_t)len);
     r->p[len] = 0;
     r->len = len;
@@ -404,7 +411,7 @@ static CPLUS_NULLABLE Dict *dict_new(void) {
     if (!d) return (CPLUS_NULLABLE Dict *)0;
     d->nbuckets = 4;
     d->buckets = (CPLUS_NULLABLE DNode **)calloc((size_t)d->nbuckets, sizeof(DNode *));
-    if (!d->buckets) { g_raw_free(d); return (CPLUS_NULLABLE Dict *)0; }
+    if (!d->buckets) { raw_release(d); return (CPLUS_NULLABLE Dict *)0; }
     d->used = 0;
     return d;
 }
@@ -569,7 +576,7 @@ static CPLUS_NULLABLE List *list_new(void) {
     if (!l) return (CPLUS_NULLABLE List *)0;
     l->cap = 8;
     l->items = (CPLUS_NULLABLE Str **)calloc((size_t)l->cap, sizeof(Str *));
-    if (!l->items) { g_raw_free(l); return (CPLUS_NULLABLE List *)0; }
+    if (!l->items) { raw_release(l); return (CPLUS_NULLABLE List *)0; }
     l->len = 0;
     l->head = 0;
     return l;
@@ -2755,8 +2762,8 @@ static int cmd_setbit(Client *c, int argc, CPLUS_NULLABLE Str **argv) {
     int shift = 7 - (int)(off % 8);
     unsigned char oldb = (unsigned char)e->o->s->p[need - 1];
     int oldbit = (oldb >> shift) & 1;
-    if (bit) e->o->s->p[need - 1] = (char)(oldb | (1 << shift));
-    else e->o->s->p[need - 1] = (char)(oldb & ~(1 << shift));
+    if (bit) e->o->s->p[need - 1] = byte_char((unsigned)oldb | (1u << shift));
+    else e->o->s->p[need - 1] = byte_char((unsigned)oldb & ~(1u << shift));
     signal_modified(c->db, argv[1]->p, argv[1]->len);
     add_long(c, oldbit);
     return 0;
@@ -2834,11 +2841,11 @@ static int cmd_bitop(Client *c, int argc, CPLUS_NULLABLE Str **argv) {
             CPLUS_NULLABLE KeyEntry *e = lookup_key_quiet(c, argv[3 + k]);
             char b = (e && i < e->o->s->len) ? e->o->s->p[i] : 0;
             if (k == 0) acc = b;
-            else if (op == 0) acc = (char)(acc & b);
-            else if (op == 1) acc = (char)(acc | b);
-            else if (op == 2) acc = (char)(acc ^ b);
+            else if (op == 0) acc = byte_char((unsigned)(unsigned char)acc & (unsigned)(unsigned char)b);
+            else if (op == 1) acc = byte_char((unsigned)(unsigned char)acc | (unsigned)(unsigned char)b);
+            else if (op == 2) acc = byte_char((unsigned)(unsigned char)acc ^ (unsigned)(unsigned char)b);
         }
-        if (op == 3) acc = (char)(~acc);
+        if (op == 3) acc = byte_char(~(unsigned)(unsigned char)acc);
         str_cat(bitout, &acc, 1);
     }
     Db *db = cur_db(c);
@@ -6308,20 +6315,20 @@ static int aof_replay(const char *path) {
     }
     fclose(f);
     if (sz <= 0) {
-        if (buf) g_raw_free(buf);
+        if (buf) raw_release(buf);
         return 0;
     }
     if (buf == (CPLUS_NULLABLE char *)0) {
         return -1;
     }
     if (got == 0) {
-        g_raw_free(buf);
+        raw_release(buf);
         return -1;
     }
     buf[got] = 0;
     Client *tmp = client_new(-1);
     if (!tmp) {
-        g_raw_free(buf);
+        raw_release(buf);
         return -1;
     }
     tmp->authenticated = 1;
@@ -6347,7 +6354,7 @@ static int aof_replay(const char *path) {
         free(argv);
     }
     client_free(tmp);
-    g_raw_free(buf);
+    raw_release(buf);
     return ncmd;
 }
 
@@ -6531,25 +6538,25 @@ static int persist_load_rdb(const char *path) {
     }
     fclose(f);
     if (sz < 24) {
-        if (buf) g_raw_free(buf);
+        if (buf) raw_release(buf);
         return -1;
     }
     if (buf == (CPLUS_NULLABLE unsigned char *)0) {
         return -1;
     }
     if (got != (size_t)sz) {
-        g_raw_free(buf);
+        raw_release(buf);
         return -1;
     }
     if (memcmp(buf, SNAP_MAGIC, 4u) != 0) {
-        g_raw_free(buf);
+        raw_release(buf);
         return -1;
     }
     uint32_t crc_stored = 0;
     memcpy(&crc_stored, buf + got - 4u, 4u);
     uint32_t crc_calc = crc32_update(0u, buf, got - 4u);
     if (crc_stored != crc_calc) {
-        g_raw_free(buf);
+        raw_release(buf);
         return -2;
     }
     Rd r;
@@ -6561,7 +6568,7 @@ static int persist_load_rdb(const char *path) {
     (void)rd_u64(&r);
     uint32_t ndbs = rd_u32(&r);
     if (ver != SNAP_VERSION) {
-        g_raw_free(buf);
+        raw_release(buf);
         return -3;
     }
     for (uint32_t d = 0; d < ndbs && !r.err; d++) {
@@ -6629,7 +6636,7 @@ static int persist_load_rdb(const char *path) {
         }
     }
     int err = r.err;
-    g_raw_free(buf);
+    raw_release(buf);
     return err ? -4 : 0;
 }
 

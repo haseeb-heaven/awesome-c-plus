@@ -1050,10 +1050,12 @@ int studio_lsp_probe(const char *file, const char *server_cmd) {
         if (rid == sym_id) {
             have_sym = 1;
             studio_json_get_raw(resp, "result", sym_json, 32768);
-            const char *p = sym_json;
-            while ((p = strstr(p, "\"name\"")) != NULL) {
+            int soff = 0;
+            while (sym_json[soff] != '\0') {
+                const char *hit = strstr(sym_json + soff, "\"name\"");
+                if (hit == NULL) break;
                 sym_count++;
-                p += 6;
+                soff = (int)(hit - sym_json) + 6;
             }
             /* hover/definition at the first symbol's declaration position */
             if (sym_count > 0 && !sent_followup) {

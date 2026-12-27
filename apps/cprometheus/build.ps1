@@ -1,7 +1,6 @@
 # Build cprometheus on Windows with the C+ compiler.
-# The upstream C+ v0.4.0-alpha toolchain ships binaries for macOS arm64 and
-# Linux x86_64 only; there is no Windows compiler asset yet, so this script is
-# documented for completeness and fails with a clear message when c+ is absent.
+# The C+ v0.4.0-alpha release ships Windows x64/arm64 archives; install one and
+# put c+.exe on PATH (or set CPLUS) before running this script.
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
 
@@ -11,7 +10,7 @@ if (-not $cplus) {
     if ($cmd) { $cplus = $cmd.Source }
 }
 if (-not $cplus) {
-    Write-Error "C+ compiler not found. Install c+ 0.4.0-alpha (macOS/Linux builds available; no Windows binary yet) and set CPLUS or add c+ to PATH."
+    Write-Error "C+ compiler not found. Install c+ 0.4.0-alpha (Windows x64/arm64 archive) and set CPLUS or add c+ to PATH."
     exit 1
 }
 New-Item -ItemType Directory -Force -Path bin | Out-Null

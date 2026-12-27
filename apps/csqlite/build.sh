@@ -26,7 +26,7 @@ for arg in "$@"; do
 done
 
 mkdir -p "$PROJECT_DIR/bin" "$PROJECT_DIR/dist"
-"$CPLUS" build "$PROJECT_DIR/src/csqlite.cp" "$MODE" --default --no-werror --sanitize=none -o "$PROJECT_DIR/bin/csqlite"
+"$CPLUS" "$PROJECT_DIR/src/csqlite.cp" "$MODE" --default --no-werror --sanitize=none -o "$PROJECT_DIR/bin/csqlite"
 "$CPLUS" -c "$PROJECT_DIR/src/csqlite_lib.cp" "$MODE" --default --no-werror --sanitize=none -o "$PROJECT_DIR/bin/csqlite.o"
 
 if [ "$MODE" = "--release" ] && [ "$(uname -s)" = "Darwin" ] && [ "$(uname -m)" = "arm64" ]; then

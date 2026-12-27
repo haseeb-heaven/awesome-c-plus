@@ -12,21 +12,21 @@ static const char *g_file = "<stdin>";
 static char *read_all(SqlArena *mem, FILE *fp, int *out_len) {
     int cap = 65536;
     int n = 0;
-    char *buf = (char *)mem->alloc((size_t)cap);
+    char *rdbuf = (char *)mem->alloc((size_t)cap);
     while (1) {
         if (n == cap) {
             int nc = cap * 2;
-            char *nb = (char *)mem->alloc((size_t)nc);
-            memcpy(nb, buf, (size_t)n);
-            buf = nb;
+            char *rdnb = (char *)mem->alloc((size_t)nc);
+            memcpy(rdnb, rdbuf, (size_t)n);
+            rdbuf = rdnb;
             cap = nc;
         }
-        size_t got = fread(buf + n, 1, (size_t)(cap - n), fp);
+        size_t got = fread(rdbuf + n, 1, (size_t)(cap - n), fp);
         if (got == 0) break;
         n += (int)got;
     }
     *out_len = n;
-    return buf;
+    return rdbuf;
 }
 
 static void print_syntax_error(void) {

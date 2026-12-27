@@ -18,7 +18,7 @@ if [ -z "$CPLUS" ]; then
 fi
 
 mkdir -p bin
-"$CPLUS" build src/ctools.cp --release --default --no-werror --sanitize=none -I src -l m -o bin/ctools
+"$CPLUS" src/ctools.cp --release --default --no-werror --sanitize=none -I src -l m -o bin/ctools
 echo "built bin/ctools"
 
 mkdir -p dist

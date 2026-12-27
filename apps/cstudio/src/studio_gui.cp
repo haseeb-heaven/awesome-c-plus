@@ -155,36 +155,30 @@ static void gui_lsp_did_open(StudioDoc *d) {
     if (!G.lsp_started || !G.lsp_ready || d == NULL || d->path[0] == '\0') return;
     char *esc = (char *)malloc((size_t)d->len * 6 + 16);
     char *req = (char *)malloc(CSASTUDIO_RESP_CAP);
-    if (esc == NULL || req == NULL) {
-        free(esc);
-        free(req);
-        return;
-    }
+    if (esc != NULL && req != NULL) {
     studio_json_escape(d->data, esc, d->len * 6 + 15);
     snprintf(req, CSASTUDIO_RESP_CAP,
              "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file://%s\",\"languageId\":\"cplus\",\"version\":1,\"text\":\"%s\"}}}",
              d->path, esc);
     studio_lsp_send(&G.lsp, req);
-    free(esc);
-    free(req);
+    }
+    if (esc != NULL) free(esc);
+    if (req != NULL) free(req);
 }
 
 static void gui_lsp_did_change(StudioDoc *d) {
     if (!G.lsp_started || !G.lsp_ready || d == NULL || d->path[0] == '\0') return;
     char *esc = (char *)malloc((size_t)d->len * 6 + 16);
     char *req = (char *)malloc(CSASTUDIO_RESP_CAP);
-    if (esc == NULL || req == NULL) {
-        free(esc);
-        free(req);
-        return;
-    }
+    if (esc != NULL && req != NULL) {
     studio_json_escape(d->data, esc, d->len * 6 + 15);
     snprintf(req, CSASTUDIO_RESP_CAP,
              "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file://%s\",\"version\":2},\"contentChanges\":[{\"text\":\"%s\"}]}}",
              d->path, esc);
     studio_lsp_send(&G.lsp, req);
-    free(esc);
-    free(req);
+    }
+    if (esc != NULL) free(esc);
+    if (req != NULL) free(req);
 }
 
 static void gui_mark_edited(void) {
@@ -450,9 +444,10 @@ static void gui_handle_lsp_message(char *msg) {
         if (raw == NULL) return;
         if (studio_json_get_raw(msg, "diagnostics", raw, 65536)) {
             gui_remove_diags_for(path);
-            const char *p = raw;
-            while (p != NULL && *p != '\0') {
-                const char *ob = strchr(p, '{');
+            int roff = 0;
+            while (raw[roff] != '\0') {
+                const char *cur = raw + roff;
+                const char *ob = strchr(cur, '{');
                 if (ob == NULL) break;
                 const char *end = studio_json_skip_value(ob);
                 if (end == NULL) break;
@@ -471,7 +466,7 @@ static void gui_handle_lsp_message(char *msg) {
                 if (text[0] != '\0' && strstr(item, "\"range\"") != NULL) {
                     gui_add_diag(path, line + 1, 1, sev == 2 ? 2 : (sev == 3 ? 3 : 1), text);
                 }
-                p = end;
+                roff = (int)(end - raw);
             }
             if (G.panel == PANEL_OUTPUT) {
                 char st[200];
@@ -1003,20 +998,21 @@ static void gui_render_panels(cplus_gfx_window *g) {
     if (G.panel == PANEL_OUTPUT) {
         /* last crows lines of output (ANSI colours stripped) */
         static char clean_empty[1] = {0};
-        CPLUS_NULLABLE char *clean = (CPLUS_NULLABLE char *)malloc(CSA_PROC_CAP);
-        if (clean != NULL) {
-            gui_strip_ansi(G.output, G.output_len, clean, CSA_PROC_CAP);
-        } else {
-            clean = clean_empty;
+        CPLUS_NULLABLE char *heap_clean = (CPLUS_NULLABLE char *)malloc(CSA_PROC_CAP);
+        const char *clean = clean_empty;
+        if (heap_clean != NULL) {
+            gui_strip_ansi(G.output, G.output_len, heap_clean, CSA_PROC_CAP);
+            clean = heap_clean;
         }
         const char *lines[64];
         int nlines = 0;
-        const char *p = clean;
-        while (*p != '\0' && nlines < 64) {
-            lines[nlines++] = p;
-            const char *nl = strchr(p, '\n');
+        int loff = 0;
+        while (clean[loff] != '\0' && nlines < 64) {
+            const char *lp = clean + loff;
+            lines[nlines++] = lp;
+            const char *nl = strchr(lp, '\n');
             if (nl == NULL) break;
-            p = nl + 1;
+            loff = (int)(nl - clean) + 1;
         }
         int start = nlines > crows ? nlines - crows : 0;
         for (int i = start; i < nlines; i++) {
@@ -1035,19 +1031,20 @@ static void gui_render_panels(cplus_gfx_window *g) {
         if (nlines == 0 && !G.build_running && !G.test_running) {
             gui_text(g, 10, cy, T->dim, "Press BUILD or TEST (top bar) to run the project.");
         }
-        if (clean != clean_empty) free(clean);
+        if (heap_clean != NULL) free(heap_clean);
     } else if (G.panel == PANEL_TERMINAL) {
         char *clean = (char *)malloc(CSA_PROC_CAP);
         if (clean != NULL) {
             gui_strip_ansi(G.pty.out, G.pty.out_len, clean, CSA_PROC_CAP);
             const char *lines[64];
             int nlines = 0;
-            const char *p = clean;
-            while (*p != '\0' && nlines < 64) {
-                lines[nlines++] = p;
-                const char *nl = strchr(p, '\n');
+            int loff2 = 0;
+            while (clean[loff2] != '\0' && nlines < 64) {
+                const char *lp = clean + loff2;
+                lines[nlines++] = lp;
+                const char *nl = strchr(lp, '\n');
                 if (nl == NULL) break;
-                p = nl + 1;
+                loff2 = (int)(nl - clean) + 1;
             }
             int start = nlines > crows ? nlines - crows : 0;
             for (int i = start; i < nlines; i++) {

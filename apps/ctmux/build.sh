@@ -26,7 +26,7 @@ for arg in "$@"; do
 done
 
 mkdir -p bin
-"$CPLUS" build src/ctmux.cp "$MODE" --default --no-werror --sanitize=none -I src -o bin/ctmux
+"$CPLUS" src/ctmux.cp "$MODE" --default --no-werror --sanitize=none -I src -o bin/ctmux
 echo "built bin/ctmux"
 
 mkdir -p dist

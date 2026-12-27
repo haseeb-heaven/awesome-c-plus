@@ -30,7 +30,7 @@ if command -v python3 >/dev/null 2>&1; then
 fi
 
 mkdir -p "$PROJECT_DIR/bin"
-"$CPLUS" build "$PROJECT_DIR/src/ctreesitter.cp" "$MODE" --default --no-werror --sanitize=none \
+"$CPLUS" "$PROJECT_DIR/src/ctreesitter.cp" "$MODE" --default --no-werror --sanitize=none \
   -I "$PROJECT_DIR/src" -o "$PROJECT_DIR/bin/ctreesitter"
 
 if [ "$MODE" = "--release" ]; then

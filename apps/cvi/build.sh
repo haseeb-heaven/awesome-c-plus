@@ -40,9 +40,9 @@ mkdir -p "$PROJECT_DIR/bin"
 if [ "$MODE" = "--release" ]; then
   # Release builds disable the default UBSan instrumentation so the binary is
   # self-contained; runtime safety checks (bounds, null, ownership) stay on.
-  "$CPLUS" build "$PROJECT_DIR/src/main.cp" --release --default --no-werror --sanitize=none -o "$PROJECT_DIR/bin/cvi"
+  "$CPLUS" "$PROJECT_DIR/src/main.cp" --release --default --no-werror --sanitize=none -o "$PROJECT_DIR/bin/cvi"
 else
-  "$CPLUS" build "$PROJECT_DIR/src/main.cp" --debug --default --no-werror -o "$PROJECT_DIR/bin/cvi"
+  "$CPLUS" "$PROJECT_DIR/src/main.cp" --debug --default --no-werror -o "$PROJECT_DIR/bin/cvi"
 fi
 
 if [ "$MODE" = "--release" ]; then

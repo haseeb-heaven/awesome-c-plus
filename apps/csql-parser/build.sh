@@ -27,7 +27,7 @@ for arg in "$@"; do
 done
 
 mkdir -p bin dist
-"$CPLUS" build src/csql_parser.cp "$MODE" --default --no-werror --sanitize=none -I src -o bin/csql-parser
+"$CPLUS" src/csql_parser.cp "$MODE" --default --no-werror --sanitize=none -I src -o bin/csql-parser
 cp bin/csql-parser dist/csql-parser-macos-arm64
 echo "csql-parser: built bin/csql-parser (${MODE}), dist/csql-parser-macos-arm64"
 echo "bin/csql-parser"

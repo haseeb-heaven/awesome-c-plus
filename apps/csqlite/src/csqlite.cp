@@ -82,14 +82,25 @@ static void cli_result_add_row(CliResult *r, csqlite_stmt *st) {
             cell->inum = csqlite_column_int64(st, c);
             char tmp[32];
             snprintf(tmp, sizeof(tmp), "%lld", (long long)cell->inum);
-            cell->text = xstrdup(tmp);
+            size_t tn = strlen(tmp) + 1u;
+            char *tp = (char *)malloc(tn);
+            if (tp == (char *)0) abort();
+            memcpy(tp, tmp, tn);
+            cell->text = tp;
         } else if (cell->type == CSQLITE_FLOAT) {
             cell->dnum = csqlite_column_double(st, c);
             char tmp[64];
             snprintf(tmp, sizeof(tmp), "%.15g", cell->dnum);
-            cell->text = xstrdup(tmp);
+            size_t tn = strlen(tmp) + 1u;
+            char *tp = (char *)malloc(tn);
+            if (tp == (char *)0) abort();
+            memcpy(tp, tmp, tn);
+            cell->text = tp;
         } else if (cell->type == CSQLITE_NULL) {
-            cell->text = xstrdup("");
+            char *tp = (char *)malloc(1);
+            if (tp == (char *)0) abort();
+            tp[0] = 0;
+            cell->text = tp;
         } else {
             const char *t = csqlite_column_text(st, c);
             int n = csqlite_column_bytes(st, c);

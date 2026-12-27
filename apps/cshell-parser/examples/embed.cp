@@ -2,15 +2,17 @@
  * Library embedding example: parse a shell snippet with the cshell-parser
  * headers and walk the AST without going through the CLI.
  *
- *   c+ build examples/embed.cp --release --default --no-werror --sanitize=none -I src -o bin/embed
+ *   c+ examples/embed.cp --release --default --no-werror --sanitize=none -I src -o bin/embed
  *   ./bin/embed 'for f in *.c; do gcc "$f"; done'
  */
 #include "../src/cshell.hp"
 
 int main(int argc, char **argv) {
-    ShellArena ast = ShellArena(CSHELL_AST_ARENA_BYTES);
-    if (!ast.is_ready()) return 2;
-    g_ast = &ast;
+    ShellArena *ast = (ShellArena *)malloc(sizeof(ShellArena));
+    if (!ast) return 2;
+    *ast = ShellArena(CSHELL_AST_ARENA_BYTES);
+    if (!ast->is_ready()) return 2;
+    g_ast = ast;
     const char *src = argc > 1 ? argv[1] : "echo hi | cat";
     int len = (int)strlen(src);
 

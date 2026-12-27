@@ -180,7 +180,7 @@ int cw_text_set_flag(CwText *t, int start, int end, unsigned char flag, int on) 
     if (start >= end) return 0;
     for (int i = start; i < end; i++) {
         if (on) t->style[i] |= flag;
-        else t->style[i] &= (unsigned char)~flag;
+        else t->style[i] &= (unsigned char)((~flag) & 0xFF);
     }
     return 1;
 }
@@ -561,8 +561,8 @@ int cw_doc_toggle_style(CwDoc *d, int block, int cell, int start, int end, int f
         end = tmp;
     }
     if (start >= end) return 0;
-    int all_on = cw_text_span_has_flag(t, start, end, (unsigned char)flag);
-    cw_text_set_flag(t, start, end, (unsigned char)flag, all_on ? 0 : 1);
+    int all_on = cw_text_span_has_flag(t, start, end, (unsigned char)(flag & 0xFF));
+    cw_text_set_flag(t, start, end, (unsigned char)(flag & 0xFF), all_on ? 0 : 1);
     d->dirty = 1;
     return 1;
 }

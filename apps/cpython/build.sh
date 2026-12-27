@@ -15,5 +15,5 @@ if [ -z "${CPLUS:-}" ]; then
   fi
 fi
 mkdir -p bin
-"$CPLUS" build src/cpython.cp --release --default --no-werror --sanitize=none -o bin/cpython
+"$CPLUS" src/cpython.cp --release --default --no-werror --sanitize=none -o bin/cpython
 echo "built bin/cpython"

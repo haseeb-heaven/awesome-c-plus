@@ -29,7 +29,7 @@ for arg in "$@"; do
 done
 
 mkdir -p bin
-"$CPLUS" build src/csh_main.cp "$MODE" --default --no-werror --sanitize=none -I src -o bin/csh
+"$CPLUS" src/csh_main.cp "$MODE" --default --no-werror --sanitize=none -I src -o bin/csh
 echo "built bin/csh"
 
 if [ "$MODE" = "--release" ]; then

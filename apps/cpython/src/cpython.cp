@@ -1317,11 +1317,11 @@ static void parse_fstring_field(Node *joined, const char *s, int fs, int fe,
     int eline = 0, ecol = 0;
     text_pos(t, (debug ? fs : fs), &eline, &ecol);
     if (debug) {
-        Slice ds = decode_py_escapes(s + fs, expr_end - fs, is_raw);
+        Slice ds = decode_py_escapes(&s[fs], expr_end - fs, is_raw);
         fs_add_const(joined, ds);
     }
     int expr_stop = debug ? eq_pos : expr_end;
-    Node *expr = parse_sub_expr(s + fs, expr_stop - fs, eline, ecol);
+    Node *expr = parse_sub_expr(&s[fs], expr_stop - fs, eline, ecol);
 
     Node *fv = nd(is_template ? "Interpolation" : "FormattedValue", eline, ecol);
     set_node(fv, "value", expr);
@@ -1331,7 +1331,7 @@ static void parse_fstring_field(Node *joined, const char *s, int fs, int fe,
         int tstart = 0;
         while (tstart < tlen && (s[fs + tstart] == ' ' || s[fs + tstart] == '\t')) tstart++;
         Slice src_expr;
-        src_expr.p = s + fs + tstart;
+        src_expr.p = &s[fs + tstart];
         src_expr.len = tlen - tstart;
         set_str(fv, "str", src_expr);
     }
@@ -1358,7 +1358,7 @@ static void parse_fstring_body(Node *joined, const char *s, int start, int end,
         if (c == '{') {
             if (i + 1 < end && s[i + 1] == '{') {
                 if (i > chunk) {
-                    Slice ls = decode_py_escapes(s + chunk, i - chunk, is_raw);
+                    Slice ls = decode_py_escapes(&s[chunk], i - chunk, is_raw);
                     if (ls.len) fs_add_const(joined, ls);
                 }
                 Slice one;
@@ -1370,7 +1370,7 @@ static void parse_fstring_body(Node *joined, const char *s, int start, int end,
                 continue;
             }
             if (i > chunk) {
-                Slice ls = decode_py_escapes(s + chunk, i - chunk, is_raw);
+                Slice ls = decode_py_escapes(&s[chunk], i - chunk, is_raw);
                 if (ls.len) fs_add_const(joined, ls);
             }
             int fend = scan_fexpr(s, end, i + 1);
@@ -1382,7 +1382,7 @@ static void parse_fstring_body(Node *joined, const char *s, int start, int end,
         }
         if (c == '}' && i + 1 < end && s[i + 1] == '}') {
             if (i > chunk) {
-                Slice ls = decode_py_escapes(s + chunk, i - chunk, is_raw);
+                Slice ls = decode_py_escapes(&s[chunk], i - chunk, is_raw);
                 if (ls.len) fs_add_const(joined, ls);
             }
             Slice one;
@@ -1397,7 +1397,7 @@ static void parse_fstring_body(Node *joined, const char *s, int start, int end,
         i++;
     }
     if (end > chunk) {
-        Slice ls = decode_py_escapes(s + chunk, end - chunk, is_raw);
+        Slice ls = decode_py_escapes(&s[chunk], end - chunk, is_raw);
         if (ls.len) fs_add_const(joined, ls);
     }
 }

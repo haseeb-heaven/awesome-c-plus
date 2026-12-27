@@ -49,7 +49,7 @@ if [ -d /opt/homebrew/opt/curl/lib ] && [ -d /opt/homebrew/opt/curl/include ]; t
 fi
 
 mkdir -p "$PROJECT_DIR/bin"
-"$CPLUS" build "$PROJECT_DIR/src/cpostman.cp" "$MODE" --default --no-werror --sanitize=none \
+"$CPLUS" "$PROJECT_DIR/src/cpostman.cp" "$MODE" --default --no-werror --sanitize=none \
   -I"$PROJECT_DIR/src" "${EXTRA_CFLAGS[@]}" \
   -o "$PROJECT_DIR/bin/cpostman" -- \
   "${EXTRA_LDFLAGS[@]}" -lSDL3 -lcurl -Wno-unused-command-line-argument

@@ -26,7 +26,7 @@ for arg in "$@"; do
 done
 
 mkdir -p bin
-"$CPLUS" build src/credis.cp "$MODE" --default --no-werror --sanitize=none -o bin/credis
+"$CPLUS" src/credis.cp "$MODE" --default --no-werror --sanitize=none -o bin/credis
 echo "built bin/credis"
 
 if [ "$MODE" = "--release" ]; then

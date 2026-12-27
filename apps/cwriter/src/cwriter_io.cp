@@ -1536,13 +1536,13 @@ int cw_doc_import_html(CwDoc *d, const char *src) {
                 if (st.in_table && st.cur_cell >= 0) html_put(&st, ' ');
                 else if (st.cur_block >= 0) html_put(&st, ' ');
             } else if (strcmp(name, "b") == 0 || strcmp(name, "strong") == 0) {
-                if (is_close) st.flags &= (unsigned char)~CW_STYLE_BOLD;
+                if (is_close) st.flags &= (unsigned char)((~CW_STYLE_BOLD) & 0xFF);
                 else st.flags |= CW_STYLE_BOLD;
             } else if (strcmp(name, "i") == 0 || strcmp(name, "em") == 0) {
-                if (is_close) st.flags &= (unsigned char)~CW_STYLE_ITALIC;
+                if (is_close) st.flags &= (unsigned char)((~CW_STYLE_ITALIC) & 0xFF);
                 else st.flags |= CW_STYLE_ITALIC;
             } else if (strcmp(name, "u") == 0 || strcmp(name, "ins") == 0) {
-                if (is_close) st.flags &= (unsigned char)~CW_STYLE_UNDERLINE;
+                if (is_close) st.flags &= (unsigned char)((~CW_STYLE_UNDERLINE) & 0xFF);
                 else st.flags |= CW_STYLE_UNDERLINE;
             }
             i = j + 1;

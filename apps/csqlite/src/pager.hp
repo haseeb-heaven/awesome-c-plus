@@ -39,7 +39,7 @@ typedef struct Page {
     uint8_t *orig;
 } Page;
 
-static void page_release(Page *pg) { page_release(pg); }
+static void page_release(Page *pg) { free(pg); }
 
 typedef struct Pager {
     int fd;

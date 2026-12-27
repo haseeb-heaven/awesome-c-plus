@@ -29,7 +29,7 @@ for arg in "$@"; do
 done
 
 mkdir -p bin
-"$CPLUS" build src/crsync.cp "$MODE" --default --no-werror --sanitize=none -I src -o bin/crsync
+"$CPLUS" src/crsync.cp "$MODE" --default --no-werror --sanitize=none -I src -o bin/crsync
 echo "built bin/crsync"
 
 mkdir -p dist

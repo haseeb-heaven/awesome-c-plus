@@ -1,6 +1,6 @@
 # ctmux — a terminal multiplexer in Modern C+
 
-`ctmux` is a tmux-style terminal multiplexer written in Modern C+ 0.3.3-alpha.
+`ctmux` is a tmux-style terminal multiplexer written in Modern C+ 0.4.0-alpha.
 A per-session server owns the pseudo-terminals, windows and panes, so sessions
 survive detaching and reattaching; clients talk to the server over a Unix
 domain socket. Each pane runs its own shell on a POSIX pty and feeds a small
@@ -61,7 +61,7 @@ lookups such as "the current window".
 
 ## Build
 
-Requirements: the C+ compiler (`c+` 0.3.3-alpha) on `PATH` or at
+Requirements: the C+ compiler (`c+` 0.4.0-alpha) on `PATH` or at
 `~/.capy/work/cplus-sdk/bin/c+`; a POSIX system (macOS or Linux).
 
 ```sh

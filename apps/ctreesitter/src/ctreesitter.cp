@@ -74,30 +74,30 @@ static int read_all(const char *path, char **out, size_t *out_len) {
     }
     size_t cap = 8192;
     size_t len = 0;
-    char *buf = (char *)malloc(cap + 1);
-    if (buf == (char *)0) {
+    char *fbuf = (char *)malloc(cap + 1);
+    if (fbuf == (char *)0) {
         fprintf(stderr, "ctreesitter: out of memory\n");
         exit(70);
     }
     for (;;) {
         if (len + 4096 > cap) {
             cap *= 2;
-            char *grown_buf = (char *)realloc(buf, cap + 1);
-            if (grown_buf == NULL) {
+            char *fgrown = (char *)realloc(fbuf, cap + 1);
+            if (fgrown == NULL) {
                 fprintf(stderr, "ctreesitter: out of memory\n");
                 exit(70);
             }
-            buf = grown_buf;
+            fbuf = fgrown;
         }
-        size_t n = fread(buf + len, 1, cap - len, fp);
+        size_t n = fread(fbuf + len, 1, cap - len, fp);
         len += n;
         if (n == 0)
             break;
     }
-    buf[len] = 0;
+    fbuf[len] = 0;
     if (!is_stdin)
         fclose(fp);
-    *out = buf;
+    *out = fbuf;
     *out_len = len;
     return 1;
 }

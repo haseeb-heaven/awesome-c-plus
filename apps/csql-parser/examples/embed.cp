@@ -2,15 +2,17 @@
  * Library embedding example: parse SQL with the csql-parser headers and walk
  * the AST directly, without going through the CLI.
  *
- *   c+ build examples/embed.cp --release --default --no-werror --sanitize=none -I src -o bin/embed
+ *   c+ examples/embed.cp --release --default --no-werror --sanitize=none -I src -o bin/embed
  *   ./bin/embed 'SELECT id, name FROM users WHERE active = 1'
  */
 #include "../src/csql.hp"
 
 int main(int argc, char **argv) {
-    SqlArena ast = SqlArena(CSQL_AST_ARENA_BYTES);
-    if (!ast.is_ready()) return 2;
-    g_ast = &ast;
+    SqlArena *ast = (SqlArena *)malloc(sizeof(SqlArena));
+    if (!ast) return 2;
+    *ast = SqlArena(CSQL_AST_ARENA_BYTES);
+    if (!ast->is_ready()) return 2;
+    g_ast = ast;
     const char *src = argc > 1 ? argv[1] : "SELECT 1";
     int len = (int)strlen(src);
 

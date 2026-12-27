@@ -316,21 +316,31 @@ static int jp_hex4(const char *p, unsigned *out) {
     return 1;
 }
 
+static void sb_put_u8(SB *b, unsigned byte) {
+    sb_reserve(b, 1);
+    if (b->data == NULL) return;
+    int sv = (int)(byte & 0xFFu);
+    if (sv >= 128) sv -= 256;
+    b->data[b->len] = (char)sv;
+    b->len++;
+    b->data[b->len] = '\0';
+}
+
 static void sb_utf8(SB *b, unsigned cp) {
     if (cp <= 0x7F) {
-        sb_putc(b, (char)cp);
+        sb_put_u8(b, cp);
     } else if (cp <= 0x7FF) {
-        sb_putc(b, (char)(0xC0 | (cp >> 6)));
-        sb_putc(b, (char)(0x80 | (cp & 0x3F)));
+        sb_put_u8(b, 0xC0u | (cp >> 6));
+        sb_put_u8(b, 0x80u | (cp & 0x3Fu));
     } else if (cp <= 0xFFFF) {
-        sb_putc(b, (char)(0xE0 | (cp >> 12)));
-        sb_putc(b, (char)(0x80 | ((cp >> 6) & 0x3F)));
-        sb_putc(b, (char)(0x80 | (cp & 0x3F)));
+        sb_put_u8(b, 0xE0u | (cp >> 12));
+        sb_put_u8(b, 0x80u | ((cp >> 6) & 0x3Fu));
+        sb_put_u8(b, 0x80u | (cp & 0x3Fu));
     } else {
-        sb_putc(b, (char)(0xF0 | (cp >> 18)));
-        sb_putc(b, (char)(0x80 | ((cp >> 12) & 0x3F)));
-        sb_putc(b, (char)(0x80 | ((cp >> 6) & 0x3F)));
-        sb_putc(b, (char)(0x80 | (cp & 0x3F)));
+        sb_put_u8(b, 0xF0u | (cp >> 18));
+        sb_put_u8(b, 0x80u | ((cp >> 12) & 0x3Fu));
+        sb_put_u8(b, 0x80u | ((cp >> 6) & 0x3Fu));
+        sb_put_u8(b, 0x80u | (cp & 0x3Fu));
     }
 }
 

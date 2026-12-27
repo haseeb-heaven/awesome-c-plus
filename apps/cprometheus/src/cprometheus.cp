@@ -3144,7 +3144,7 @@ static void dispatch_request(App *app, HttpReq *rq, SBuf *out) {
     } else if (strcmp(path, "/api/v1/status/tsdb") == 0) {
         handle_tsdb_status(app, &body, &status);
     } else if (strcmp(path, "/api/v1/status/buildinfo") == 0) {
-        sb_appendf(&body, "{\"status\":\"success\",\"data\":{\"version\":\"%s\",\"revision\":\"\",\"branch\":\"\",\"buildUser\":\"cprometheus\",\"buildDate\":\"\",\"goVersion\":\"c+ 0.3.3-alpha\"}}\n", CPROM_VERSION);
+        sb_appendf(&body, "{\"status\":\"success\",\"data\":{\"version\":\"%s\",\"revision\":\"\",\"branch\":\"\",\"buildUser\":\"cprometheus\",\"buildDate\":\"\",\"goVersion\":\"c+ 0.4.0-alpha\"}}\n", CPROM_VERSION);
     } else {
         char msg[256];
         snprintf(msg, sizeof(msg), "path not found: %s", path);

@@ -78,7 +78,7 @@ C+ SDK headers and the C standard library:
 
 ## Build
 
-Toolchain: the C+ compiler `c+` (v0.3.3-alpha). The SDK is expected on `PATH` or at
+Toolchain: the C+ compiler `c+` (v0.4.0-alpha). The SDK is expected on `PATH` or at
 `~/.capy/work/cplus-sdk/bin`.
 
 ```sh
@@ -139,7 +139,7 @@ Example JSON (one line per parse; keys ordered `type, line, col, …`):
 write into an `OutBuf`. See `examples/embed.cp`:
 
 ```sh
-c+ build examples/embed.cp --release --default --no-werror --sanitize=none -I src -o bin/embed
+c+ examples/embed.cp --release --default --no-werror --sanitize=none -I src -o bin/embed
 ./bin/embed 'SELECT id, name FROM users WHERE active = 1'
 ```
 
@@ -171,7 +171,7 @@ bench, selftest, and the embed example built from source. See
 
 ## Benchmark
 
-Measured on this Apple Silicon MacBook Pro (macOS 27.2.1, arm64) with the C+ 0.3.3-alpha
+Measured on this Apple Silicon MacBook Pro (macOS 27.2.1, arm64) with the C+ 0.4.0-alpha
 release build on a deterministic 269,500-byte SQL corpus (1,120 statements, 65,241 AST
 nodes, 77,561 tokens). Full method in
 [`benchmarks/csql-parser/results.md`](../../benchmarks/csql-parser/results.md).

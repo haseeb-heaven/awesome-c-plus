@@ -27,7 +27,7 @@ for arg in "$@"; do
 done
 
 mkdir -p bin dist
-"$CPLUS" build src/cshell_parser.cp "$MODE" --default --no-werror --sanitize=none -I src -o bin/cshell-parser
+"$CPLUS" src/cshell_parser.cp "$MODE" --default --no-werror --sanitize=none -I src -o bin/cshell-parser
 cp bin/cshell-parser dist/cshell-parser-macos-arm64
 echo "cshell-parser: built bin/cshell-parser (${MODE}), dist/cshell-parser-macos-arm64"
 echo "bin/cshell-parser"
