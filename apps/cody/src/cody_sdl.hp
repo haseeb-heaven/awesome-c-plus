@@ -1,6 +1,6 @@
 /*
  * cody_sdl.hp — RAII owner for the SDL window + renderer of the Cody UI.
- * Included by cody_ui.cp after <SDL3/SDL.h>.
+ * Included by cody_engine.hp.
  */
 #ifndef CODY_SDL_HP
 #define CODY_SDL_HP

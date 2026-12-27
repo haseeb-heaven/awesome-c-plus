@@ -10,7 +10,6 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
-#include <SDL3/SDL.h>
 #include "cplus/cplus.h"
 #include "stdlib/input.hp"
 
