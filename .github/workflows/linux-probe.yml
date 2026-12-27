@@ -26,8 +26,11 @@ jobs:
         run: |
           set -x
           export PATH="$HOME/.capy/work/cplus-sdk-0.4.0/bin:$PATH"
-          scripts/build-all.sh --release csh crsync clsp cmemprof
-          for p in csh crsync clsp cmemprof; do echo "===== TEST $p"; TEST_TIMEOUT_SECONDS=120 scripts/test-all.sh $p; done
+          scripts/build-all.sh --release clsp crsync cmemprof csh || true
+          echo "===== TEST cmemprof"; TEST_TIMEOUT_SECONDS=120 scripts/test-all.sh cmemprof || true
           echo "===== GDB clsp selftest"
-          gdb -q -batch -ex run -ex bt --args apps/clsp/bin/clsp selftest 2>&1 | tail -50
+          gdb -q -batch -ex run -ex bt --args apps/clsp/bin/clsp selftest 2>&1 | tail -70 || true
+          echo "===== GDB crsync selftest"
+          gdb -q -batch -ex 'break cplus_print_fatal' -ex run -ex bt --args apps/crsync/bin/crsync --selftest 2>&1 | tail -70 || true
+          echo "===== TEST clsp"; TEST_TIMEOUT_SECONDS=120 scripts/test-all.sh clsp || true
           echo "===== END"
