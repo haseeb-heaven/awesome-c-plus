@@ -188,7 +188,8 @@ class FindReplace(unittest.TestCase):
         self.assertIn(("sub/b.hp", 1), files)
         for h in r["hits"]:
             self.assertIn("needle", h["preview"])
-        r = self.s.cmd("hit 2")
+        idx = next(i for i, (f, l) in enumerate(files, 1) if (f, l) == ("sub/b.hp", 1))
+        r = self.s.cmd(f"hit {idx}")
         self.assertTrue(r["ok"])
         self.assertEqual(r["line"], 1)
         self.assertTrue(r["path"].endswith("sub/b.hp"))

@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 import urllib.request
@@ -114,6 +115,8 @@ class BuildAndStartupTests(unittest.TestCase):
     def test_binary_and_dist_present(self):
         self.assertTrue(os.access(BIN, os.X_OK), "release binary not executable")
         self.assertGreater(os.path.getsize(BIN), 50_000)
+        if sys.platform != "darwin":
+            self.skipTest("dist/doom-cplus-macos-arm64 is the committed macOS release binary")
         if DIST in (None, "") or not os.path.exists(DIST):
             self.skipTest("dist binary not staged on this platform")
         self.assertEqual(os.path.getsize(BIN), os.path.getsize(DIST))

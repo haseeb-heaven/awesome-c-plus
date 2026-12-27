@@ -2932,8 +2932,16 @@ static int selftest_live(void) {
     int started = 0;
     static const char *FIXTURE =
         "#include <stdio.h>\n"
-        "int add(int a, int b) { int s = a + b; return s; }\n"
-        "int main(void) { int x = 7; int y = add(x, 5); printf(\"%d\\n\", y); return 0; }\n";
+        "int add(int a, int b) {\n"
+        "    int s = a + b;\n"
+        "    return s;\n"
+        "}\n"
+        "int main(void) {\n"
+        "    int x = 7;\n"
+        "    int y = add(x, 5);\n"
+        "    printf(\"%d\\n\", y);\n"
+        "    return 0;\n"
+        "}\n";
     if (mkdtemp(dir) == (char *)0)
         return 0;
     snprintf(src, sizeof(src), "%s/fixture.c", dir);
@@ -2966,13 +2974,13 @@ static int selftest_live(void) {
     res_free(&r);
     res_init(&r);
     app_command(&a, "break add", &r);
-    st_check(r.ok && sb_has(&r.text, "Breakpoint 1 at fixture.c:2 in add"), "live: set breakpoint by function");
+    st_check(r.ok && sb_has(&r.text, "Breakpoint 1 at fixture.c:3 in add"), "live: set breakpoint by function");
     res_free(&r);
     res_init(&r);
     app_command(&a, "run", &r);
-    st_check(r.ok && strcmp(a.state, "stopped") == 0 && strcmp(a.cur_func, "add") == 0 && a.cur_line == 2,
+    st_check(r.ok && strcmp(a.state, "stopped") == 0 && strcmp(a.cur_func, "add") == 0 && a.cur_line == 3,
              "live: run stops at breakpoint");
-    st_check(sb_has(&r.text, "Stopped at fixture.c:2 in add (breakpoint 1)"), "live: stop line mentions location");
+    st_check(sb_has(&r.text, "Stopped at fixture.c:3 in add (breakpoint 1)"), "live: stop line mentions location");
     res_free(&r);
     res_init(&r);
     app_command(&a, "locals", &r);
@@ -2988,7 +2996,11 @@ static int selftest_live(void) {
     res_free(&r);
     res_init(&r);
     app_command(&a, "registers", &r);
+#if defined(__aarch64__) || defined(__arm64__)
     st_check(r.ok && sb_has(&r.text, "pc") && sb_has(&r.text, "x0"), "live: registers list includes pc and x0");
+#else
+    st_check(r.ok && sb_has(&r.text, "rip") && sb_has(&r.text, "rax"), "live: registers list includes rip and rax");
+#endif
     res_free(&r);
     res_init(&r);
     app_command(&a, "backtrace", &r);

@@ -3,6 +3,7 @@ import json
 import os
 import signal
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -11,7 +12,8 @@ import pytest
 from cobs_util import (BIN, PROJECT, LOCKED_REASON, count_frames_ffprobe, ensure_built, ffprobe,
                        have_ffprobe, run_cobs, run_json, screen_locked, top_level_boxes, wait_for)
 
-pytestmark = [pytest.mark.skipif(os.environ.get("COBS_SKIP_CAPTURE") == "1",
+pytestmark = [pytest.mark.skipif(sys.platform != "darwin", reason="cobs is macOS-only (ScreenCaptureKit/AVFoundation)"),
+              pytest.mark.skipif(os.environ.get("COBS_SKIP_CAPTURE") == "1",
                                 reason="capture tests disabled by COBS_SKIP_CAPTURE=1"),
               pytest.mark.skipif(screen_locked(), reason=LOCKED_REASON)]
 

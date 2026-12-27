@@ -360,14 +360,46 @@ static CPLUS_NULLABLE const struct mach_header *cm_main_header(void) {
 }
 #endif
 
+#ifndef __APPLE__
+static uint64_t cm_linux_base = 0;
+static uint64_t cm_linux_size = 0;
+
+static int cm_linux_image_cb(struct dl_phdr_info *info, size_t size, void *data) {
+    uint64_t lo = 0;
+    uint64_t hi = 0;
+    int i;
+    (void)size;
+    (void)data;
+    if (info->dlpi_name != NULL && info->dlpi_name[0] != '\0')
+        return 0;
+    lo = (uint64_t)info->dlpi_addr;
+    hi = lo;
+    for (i = 0; i < info->dlpi_phnum; i++) {
+        if (info->dlpi_phdr[i].p_type == PT_LOAD) {
+            uint64_t end = lo + (uint64_t)info->dlpi_phdr[i].p_vaddr +
+                           (uint64_t)info->dlpi_phdr[i].p_memsz;
+            if (end > hi)
+                hi = end;
+        }
+    }
+    cm_linux_base = lo;
+    cm_linux_size = hi > lo ? hi - lo : 0;
+    return 1;
+}
+
+static void cm_linux_image(void) {
+    if (cm_linux_size != 0)
+        return;
+    dl_iterate_phdr(cm_linux_image_cb, NULL);
+}
+#endif
+
 static uint64_t cm_image_base(void) {
 #ifdef __APPLE__
     return (uint64_t)(uintptr_t)cm_main_header();
 #else
-    Dl_info di;
-    if (dladdr((void *)(uintptr_t)&cm_image_base, &di) != 0)
-        return (uint64_t)(uintptr_t)di.dli_fbase;
-    return 0;
+    cm_linux_image();
+    return cm_linux_base;
 #endif
 }
 
@@ -392,7 +424,8 @@ static uint64_t cm_image_size(void) {
     }
     return 0;
 #else
-    return 0;
+    cm_linux_image();
+    return cm_linux_size;
 #endif
 }
 

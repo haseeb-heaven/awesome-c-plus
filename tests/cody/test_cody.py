@@ -90,6 +90,8 @@ class CodySelftest(unittest.TestCase):
         self.assertIn("arena_pages=", r.stdout)
 
     def test_release_binary_selftest(self):
+        if sys.platform != "darwin":
+            self.skipTest("dist/cody-macos-arm64 is the committed macOS release binary")
         dist = PROJECT / "dist" / "cody-macos-arm64"
         self.assertTrue(dist.exists(), f"missing {dist}")
         r = subprocess.run([str(dist), "--selftest"], capture_output=True, text=True, timeout=60)
@@ -457,6 +459,8 @@ class CodyLargeFile(unittest.TestCase):
         self.assertLess(d["cursor_us"], 50)
         self.assertLess(d["stats_ms"], 1000)
 
+    @unittest.skipUnless(sys.platform == "darwin" or os.environ.get("DISPLAY"),
+                         "SDL3 screenshot rendering needs a display session")
     def test_large_file_gui_screenshot_is_quick(self):
         out = self.dir / "large.png"
         t0 = time.perf_counter()
@@ -471,6 +475,8 @@ class CodyLargeFile(unittest.TestCase):
         self.assertGreater(out.stat().st_size, 20_000)
 
 
+@unittest.skipUnless(sys.platform == "darwin" or os.environ.get("DISPLAY"),
+                     "SDL3 screenshot rendering needs a display session")
 class CodyScreenshots(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

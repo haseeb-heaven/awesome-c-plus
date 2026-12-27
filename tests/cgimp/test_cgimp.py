@@ -127,6 +127,8 @@ class TestCliBasics(CliTestCase):
     def test_binary_and_release_binary(self):
         self.assertTrue(BIN.exists())
         self.assertGreater(BIN.stat().st_size, 100_000)
+        if sys.platform != "darwin":
+            self.skipTest("dist/cgimp-macos-arm64 is the committed macOS release binary")
         self.assertTrue(DIST.exists(), f"missing release binary {DIST}")
         res = subprocess.run([str(DIST), "--version"], capture_output=True, text=True)
         self.assertEqual(res.returncode, 0)

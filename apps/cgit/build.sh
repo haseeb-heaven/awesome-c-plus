@@ -32,7 +32,7 @@ if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists libcurl 2>/dev/n
 fi
 
 mkdir -p "$PROJECT_DIR/bin" "$PROJECT_DIR/dist"
-"$CPLUS" "$PROJECT_DIR/src/cgit.cp" "$MODE" --sanitize=none --no-werror -I "$PROJECT_DIR/src" "${CURL_CFLAGS[@]}" -l z -l curl -o "$PROJECT_DIR/bin/cgit" -- "${CURL_LIBS[@]}"
+"$CPLUS" "$PROJECT_DIR/src/cgit.cp" "$MODE" --sanitize=none --no-werror -I "$PROJECT_DIR/src" ${CURL_CFLAGS[@]+"${CURL_CFLAGS[@]}"} -l z -l curl -o "$PROJECT_DIR/bin/cgit" -- ${CURL_LIBS[@]+"${CURL_LIBS[@]}"}
 
 if [ "$MODE" = "--release" ]; then
   case "$(uname -s)-$(uname -m)" in

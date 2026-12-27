@@ -288,7 +288,10 @@ def test_tokens_mode():
 @pytest.mark.parametrize("name", CORPUS_FILES)
 def test_ast_histogram_matches_cpython(name):
     path = CORPUS / name
-    tree = ast.parse(path.read_text())
+    try:
+        tree = ast.parse(path.read_text())
+    except SyntaxError as exc:
+        pytest.skip(f"host Python {sys.version.split()[0]} cannot parse {name}: {exc}")
     ours = hist_ours(parse_file(path))
     theirs = hist_cpython(tree)
     diff = {k: (theirs.get(k, 0), ours.get(k, 0)) for k in set(ours) | set(theirs)
@@ -299,7 +302,10 @@ def test_ast_histogram_matches_cpython(name):
 @pytest.mark.parametrize("name", CORPUS_FILES + [CONTROL_FILE])
 def test_definitions_match_cpython(name):
     path = CORPUS / name
-    tree = ast.parse(path.read_text())
+    try:
+        tree = ast.parse(path.read_text())
+    except SyntaxError as exc:
+        pytest.skip(f"host Python {sys.version.split()[0]} cannot parse {name}: {exc}")
     assert names_ours(parse_file(path)) == names_cpython(tree)
 
 

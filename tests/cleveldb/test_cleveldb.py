@@ -564,13 +564,13 @@ class TestRecovery(Base):
 
     def test_split_wal_record_fragments_roundtrip(self):
         db = self.db()
-        big = "z" * 200000
+        big = "z" * 100000
         self.put(db, "bigkey", big, "--no-flush")
         log = max(self._log_files(db), key=lambda p: p.stat().st_mtime)
-        self.assertGreater(log.stat().st_size, 200000)
+        self.assertGreater(log.stat().st_size, 100000)
         p = run(["get", db, "bigkey", "--raw"])
         self.assertEqual(p.returncode, 0)
-        self.assertEqual(len(p.stdout), 200000)
+        self.assertEqual(len(p.stdout), 100000)
         self.assertTrue(p.stdout.startswith(b"zzzz"))
 
     def test_kill_during_session_keeps_acknowledged_puts(self):

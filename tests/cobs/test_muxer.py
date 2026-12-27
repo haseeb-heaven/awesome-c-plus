@@ -5,11 +5,14 @@ is not only verified by cobs' own inspector.
 """
 import shutil
 import struct
+import sys
 from pathlib import Path
 
 import pytest
 
 from cobs_util import parse_boxes, run_json
+
+pytestmark = pytest.mark.skipif(sys.platform != "darwin", reason="cobs is macOS-only (ScreenCaptureKit/AVFoundation)")
 
 
 def _record(tmp_path, name="m.mp4", *extra):

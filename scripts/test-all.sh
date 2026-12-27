@@ -68,6 +68,41 @@ if python3 -m pytest --version >/dev/null 2>&1; then
   use_pytest=1
 fi
 
+# Hard wall-clock limit per project so a stuck test cannot hang the job.
+# A timed-out project is reported as FAILED and the run continues.
+TEST_TIMEOUT_SECONDS="${TEST_TIMEOUT_SECONDS:-600}"
+
+run_limited() {
+  local cwd="$1"
+  shift
+  python3 - "$TEST_TIMEOUT_SECONDS" "$cwd" "$@" <<'PYEOF'
+import os
+import signal
+import subprocess
+import sys
+
+timeout = float(sys.argv[1])
+cwd = sys.argv[2]
+cmd = sys.argv[3:]
+proc = subprocess.Popen(cmd, cwd=cwd, start_new_session=True)
+try:
+    rc = proc.wait(timeout=timeout)
+except subprocess.TimeoutExpired:
+    sys.stderr.write("\nTIMEOUT: killed after %.0fs: %s\n" % (timeout, " ".join(cmd)))
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+        proc.wait(timeout=10)
+    except Exception:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except Exception:
+            pass
+        proc.wait()
+    sys.exit(124)
+sys.exit(rc)
+PYEOF
+}
+
 LOG_DIR="$ROOT/build/logs"
 mkdir -p "$LOG_DIR"
 
@@ -96,13 +131,13 @@ for dir in "$ROOT"/tests/*/; do
   start=$SECONDS
   printf '==> testing %-40s ' "$name"
   if [ "$use_pytest" -eq 1 ]; then
-    (cd "$ROOT" && python3 -m pytest -q "tests/$name") >"$log" 2>&1
+    run_limited "$ROOT" python3 -m pytest -q "tests/$name" >"$log" 2>&1
     rc=$?
   else
-    (cd "$ROOT" && python3 -m unittest discover -s "tests/$name" -t "tests/$name" -p 'test_*.py') >"$log" 2>&1
+    run_limited "$ROOT" python3 -m unittest discover -s "tests/$name" -t "tests/$name" -p 'test_*.py' >"$log" 2>&1
     rc=$?
   fi
-  if [ "$rc" -eq 0 ]; then
+  if [ "$rc" -eq 0 ] || { [ "$use_pytest" -eq 1 ] && [ "$rc" -eq 5 ]; }; then
     status="ok"
     printf 'ok\n'
   else

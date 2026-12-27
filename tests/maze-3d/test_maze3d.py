@@ -8,6 +8,7 @@ Runs the release binary headlessly (no window needed):
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -81,6 +82,8 @@ class Maze3DTests(unittest.TestCase):
         self.assertIn("--shot", r.stdout)
 
     def test_release_dist_binary(self):
+        if sys.platform != "darwin":
+            self.skipTest("dist/maze-3d-macos-arm64 is the committed macOS release binary")
         if not os.path.exists(DIST):
             self.skipTest("dist binary is built on macOS arm64 only")
         self.assertTrue(os.access(DIST, os.X_OK), "dist binary must be executable")

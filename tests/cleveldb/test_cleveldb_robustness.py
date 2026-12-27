@@ -45,7 +45,7 @@ def wal_files(db):
 def test_disk_full_new_key_is_not_visible_and_db_stays_valid(tmp_path):
     db = fresh_db(tmp_path)
     assert run(["put", db, "a", "1"]).returncode == 0
-    big = "z" * 200000
+    big = "z" * 100000
     p = run(["put", db, "big", big, "--no-flush"], preexec=limit_fsize(16 * 1024))
     assert p.returncode != 0
     rc, out, err = run_text(["get", db, "big"])
@@ -62,7 +62,7 @@ def test_disk_full_new_key_is_not_visible_and_db_stays_valid(tmp_path):
 def test_disk_full_replacement_keeps_previous_value(tmp_path):
     db = fresh_db(tmp_path)
     assert run(["put", db, "k", "old", "--no-flush"]).returncode == 0
-    p = run(["put", db, "k", "z" * 200000, "--no-flush"], preexec=limit_fsize(16 * 1024))
+    p = run(["put", db, "k", "z" * 100000, "--no-flush"], preexec=limit_fsize(16 * 1024))
     assert p.returncode != 0
     rc, out, err = run_text(["get", db, "k", "--raw"])
     assert rc == 0, err

@@ -481,13 +481,13 @@ def test_size_retention_and_log_start(tmp_path):
 def test_time_retention(tmp_path):
     with Broker(tmp_path / "data", extra=["--segment-bytes", "2048"]) as b:
         ck("topic", "create", "timed", "--partitions", "1", "--retention-bytes", "1073741824",
-           "--retention-ms", "600", broker=b.addr)
+           "--retention-ms", "4000", broker=b.addr)
         ck("produce", "timed", "--count", "60", "--value-size", "200", "--batch", "10", broker=b.addr)
         before = json.loads(ck("topic", "describe", "timed", "--json", broker=b.addr).stdout)["partition_detail"][0]
         assert before["segments"] >= 3
         assert before["log_start"] == 0
-        time.sleep(1.3)
-        deadline = time.time() + 4
+        time.sleep(4.3)
+        deadline = time.time() + 5
         after = before
         while time.time() < deadline:
             after = json.loads(ck("topic", "describe", "timed", "--json", broker=b.addr).stdout)["partition_detail"][0]
