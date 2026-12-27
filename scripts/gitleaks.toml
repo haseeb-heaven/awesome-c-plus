@@ -1,0 +1,17 @@
+# Gitleaks configuration used by .github/workflows/supply-chain.yml.
+# Extends the default rule set and allowlists non-secret literals that appear
+# in the cssh parser sources (PEM header strings), the audit document (scanner
+# pattern examples) and the scanner/config files themselves.
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Documented parser literals and scanner pattern examples"
+paths = [
+  '''apps/cssh/src/cssh_keys\.hp''',
+  '''apps/cssh/src/cssh_selftest\.hp''',
+  '''docs/audit/SECURITY_AUDIT\.md''',
+  '''scripts/scan-secrets\.py''',
+  '''scripts/gitleaks\.toml''',
+  '''docs/screenshots/cssh/session\.txt''',
+]

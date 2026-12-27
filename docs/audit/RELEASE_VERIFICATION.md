@@ -291,3 +291,26 @@ Applied in `.github/workflows/*`, `scripts/release_projects.py`,
 | Linux build coverage | **Fixed** | CI and Linux release job install SDL3 (apt, falling back to a headless source build in `scripts/install-sdl3-linux.sh`) because 15 projects link SDL3. |
 | A1-06 compiler 0.4.0-alpha migration | **Open** | Separate A4 workstream; pin remains v0.3.3-alpha. |
 | A1-01 / A1-02 / A1-03 publish new release | **Open** | README.md and the published release are outside this workstream's file ownership; Phase 5 publishes the new tag via the fixed workflow. |
+
+## Phase 3 fix status (workstream A1 — release automation and supply chain)
+
+Landed on `develop` @ `ad7342a`; the compiler pin is now **v0.4.0-alpha** (the
+Phase 2 pin note above describes the earlier state).
+
+| Item | Status | Evidence (local runs on macOS arm64) |
+| --- | --- | --- |
+| Release SBOM | **Automated** | `release.yml` `combined-checksums` regenerates `sbom.cdx.json` from the tagged checkout, verifies the merged `SHA256SUMS.txt` against the downloaded archives, uploads the SBOM and attests it. Generator verified locally: 75 projects, 7 third-party libraries, DOOM WAD, C+ SDK; `--check` passes. |
+| Checksum verification | **Automated** | `scripts/verify-checksums.sh` runs inside both platform jobs after packaging and in `combined-checksums` over the merged file. Local run: 2 archives verified, tampered archive failed with exit 1. |
+| Toolchain record | **Automated** | `scripts/write-toolchain-record.sh` writes `TOOLCHAIN-linux-x86_64.txt` / `TOOLCHAIN-macos-arm64.txt` (commit, `c+ --version --format=json`, clang, host, SOURCE_DATE_EPOCH) and the workflow attaches both. Local sample: `cplus_version_json` = `{"compiler_version":"0.4.0-alpha",...}`. |
+| Build provenance | **Automated** | `actions/attest-build-provenance` pinned to v3 SHA `977bb373ede98d70efdf65b84cb5f73e068dcc2a`; job permissions `contents: write`, `id-token: write`, `attestations: write`. Attests archives + per-platform checksums + TOOLCHAIN in platform jobs and `SHA256SUMS.txt` + `sbom.cdx.json` in the combined job. Verify after a release with `gh attestation verify <asset> -R haseeb-heaven/awesome-c-plus`. |
+| Reproducible builds | **Verified** | `scripts/reproducibility-check.sh` rebuilds from a clean copy with `SOURCE_DATE_EPOCH` set to the git commit timestamp and compares SHA-256 to committed `dist/`: **5/5 PASS** (`uq`, `cgrep`, `cjq`, `catatui`, `cdu`); `--repeat cdu` produced identical rebuilds. |
+| Compiler download checksum | **Automated** | `scripts/bootstrap-toolchain.sh` pins SHA-256 for v0.4.0-alpha `linux-x86_64`, `linux-arm64`, `macos-arm64`, `macos-x86_64`; verified the genuine `macos-arm64` tarball and rejected a tampered copy (exit 1). |
+| Action pinning & policy | **Verified by CI** | `scripts/check-workflow-policy.py` (35 pinned references, one allowlisted advisory `continue-on-error`), actionlint v1.7.7 clean on all 5 workflows. |
+| Supply-chain scanning | **CI jobs added** | `.github/workflows/supply-chain.yml`: gitleaks + local secret scan (blocking), policy + actionlint (blocking), SBOM/licence freshness (blocking), Trivy vuln scan (advisory, `exit-code: 0`). `.github/workflows/codeql.yml`: CodeQL `python` + `javascript-typescript`, `security-extended`. |
+| Signing | **Needs maintainer** | GPG/minisign code signing is not enabled because it needs a signing key in repository secrets. |
+| Repo settings | **Needs maintainer** | Enable GitHub secret scanning + push protection; keep CodeQL default setup off (advanced workflow used). |
+
+A new release still has to be cut in Phase 5: run the `Release binaries`
+workflow, then confirm the assets include `sbom.cdx.json`, both TOOLCHAIN
+records and that `gh attestation verify` succeeds for the archives and
+`SHA256SUMS.txt`.

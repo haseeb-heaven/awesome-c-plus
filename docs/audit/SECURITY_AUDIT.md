@@ -171,3 +171,47 @@ rg -l --hidden -g '!.git' 'BEGIN (RSA|OPENSSH|EC|DSA) PRIVATE KEY|ghp_[A-Za-z0-9
 - **A3-SEC-04 (licence inventory) — partially fixed.** CONTRIBUTING and the README licence section state MIT except `games/doom-cplus` (GPL-2.0); a consolidated THIRD_PARTY_NOTICES file is still open.
 - **A3-SEC-05 (`bootstrap-toolchain.sh` checksum) — open.** Scripts are outside this workstream.
 - **A3-SEC-06 / A3-SEC-07 (workflow pinning, `continue-on-error`, no fuzzing/SAST) — documented / open.** `docs/BUILDING.md` CI section describes the actual failure semantics; the workflow itself is untouched.
+
+## Phase 3 fix status (workstream A1 — release automation and supply chain)
+
+All evidence below was produced locally on the M2 MacBook Pro (macOS arm64,
+C+ 0.4.0-alpha) against `develop` @ `ad7342a`.
+
+| Finding | Status | What changed / evidence |
+| --- | --- | --- |
+| A3-SEC-02 SBOM | **Fixed (artifact + CI)** | `scripts/generate-sbom.py` discovers all 75 projects and scans each `build.sh`/`build.ps1` and source include for third-party libraries. Outputs `docs/sbom.cdx.json` (CycloneDX 1.5: 75 application components, 7 third-party libraries — SDL3, OpenSSL, zlib, libcurl, miniaudio, stb, SQLite — the DOOM shareware WAD and the C+ toolchain, with dependency graph) and `docs/audit/DEPENDENCY_LICENCE_INVENTORY.md`. `--check` mode is a blocking CI job and `release.yml` regenerates and attaches `sbom.cdx.json`. |
+| A3-SEC-02 licence inventory | **Fixed (inventory); root notices open** | Per-project licence is read from `LICENSE` files (`games/doom-cplus` is GPL-2.0-only; all others MIT). Consolidated root `THIRD_PARTY_NOTICES.md` and README/CONTRIBUTING wording remain with the docs owner. |
+| A3-SEC-03 unsigned assets / checksum verification | **Partially fixed** | `release.yml` now verifies per-platform and merged checksums (`scripts/verify-checksums.sh`) before upload and runs `actions/attest-build-provenance@v3` (`977bb373…`, pinned) for archives, checksum files, TOOLCHAIN records and the SBOM. GPG/minisign **code signing still requires a signing key and repository secret**, so it is not enabled. |
+| A3-SEC-03 unverified compiler download | **Fixed** | `scripts/bootstrap-toolchain.sh` verifies the downloaded (or local) SDK tarball against pinned SHA-256 digests for v0.4.0-alpha and aborts on mismatch. Local run: genuine `macos-arm64` archive verified (`5fda5d6b…`); a tampered 1 KB archive was rejected with exit 1. |
+| A3-SEC-04 action pinning | **Verified** | `scripts/check-workflow-policy.py` reports **35/35** `uses:` references pinned to 40-char SHAs across 5 workflows; the one remaining `continue-on-error: true` is the documented README-vs-release advisory and is allowlisted by name. |
+| A3-SEC-04 static analysis | **Fixed (supported languages)** | `.github/workflows/codeql.yml` runs CodeQL (pinned `github/codeql-action@v4` SHA) with `security-extended` on `python` and `javascript-typescript`, plus weekly schedule. C+ `.cp/.hp` files are not a CodeQL language, so they remain covered only by compiler diagnostics. |
+| A3-SEC-04 vulnerability scanning | **Advisory** | `.github/workflows/supply-chain.yml` runs Trivy filesystem scan (pinned `aquasecurity/trivy-action@v0.36.0` SHA) for CRITICAL/HIGH fixed vulns with `exit-code: 0`; the repository has no lockfiles so the scan is advisory until reviewed. |
+| A3-SEC-06 reproducible-build metadata | **Fixed (tooling)** | `scripts/reproducibility-check.sh` rebuilds projects in clean copies with the git commit timestamp as `SOURCE_DATE_EPOCH` and compares against committed `dist/`; local run: `uq`, `cgrep`, `cjq`, `catatui`, `cdu` **5/5 PASS**, byte-identical to `dist/`. `scripts/write-toolchain-record.sh` writes `TOOLCHAIN-<platform>.txt` (commit, `c+ --version --format=json`, clang, host), attached to every release. |
+| A3-SEC-07 secret scanning | **Fixed** | `.github/workflows/supply-chain.yml` runs `gitleaks/gitleaks-action@v2` (pinned) with `scripts/gitleaks.toml` (allowlists the cssh PEM header literals, audit pattern examples and one cssh SSH debug capture) and a zero-dependency `scripts/scan-secrets.py`. Local run: 1,626 tracked files scanned, **0 live findings**; gitleaks 8.30.1 reported **no leaks**. |
+| A3-SEC-05 sanitizer/fuzz/static analysis of C+ code | **Open** | Unchanged; not a supply-chain workflow item. |
+
+### Actions / repository settings a maintainer must apply
+
+- **Secret scanning + push protection** (GitHub Settings → Code security): enable
+  the platform scanners; the CI gitleaks job works without them.
+- **CodeQL default setup** should stay **off** (advanced setup is used via
+  `.github/workflows/codeql.yml`) to avoid conflicting analyses.
+- **Artifact attestations** require no settings on a public repository; verify
+  with `gh attestation download` / `gh attestation verify <file> -R haseeb-heaven/awesome-c-plus`
+  after the next release. If the organisation disables attestations, the
+  release jobs need `attestations: write` re-approved.
+- **Code signing / notarisation** still needs a signing certificate or GPG key
+  stored as repository secrets, which this workstream intentionally does not
+  create.
+
+### Verification commands
+
+```sh
+python3 scripts/generate-sbom.py --check        # SBOM + licence inventory fresh
+python3 scripts/scan-secrets.py                 # 0 live findings
+python3 scripts/check-workflow-policy.py        # 35 pinned refs, policy OK
+actionlint -shellcheck= .github/workflows/*.yml # clean
+scripts/reproducibility-check.sh                # 5/5 pass
+scripts/bootstrap-toolchain.sh --dir /tmp/sdk    # pinned SHA-256 verified
+python3 -m unittest tests/release/test_release_archive.py -v   # 5/5 OK
+```

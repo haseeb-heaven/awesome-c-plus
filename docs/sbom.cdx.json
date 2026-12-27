@@ -1,0 +1,2690 @@
+{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.5",
+  "serialNumber": "urn:uuid:644b3f09-a5ec-5d2e-8a58-dee88fc2b082",
+  "version": 1,
+  "metadata": {
+    "timestamp": "2026-12-27T06:11:27+05:30",
+    "tools": {
+      "components": [
+        {
+          "type": "application",
+          "name": "generate-sbom.py",
+          "version": "1.0.0"
+        }
+      ]
+    },
+    "component": {
+      "type": "application",
+      "bom-ref": "awesome-c-plus",
+      "name": "awesome-c-plus",
+      "version": "ad7342a7a183",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/haseeb-heaven/awesome-c-plus"
+        }
+      ]
+    },
+    "properties": [
+      {
+        "name": "cplus:compiler-version",
+        "value": "0.4.0-alpha"
+      },
+      {
+        "name": "cplus:project-count",
+        "value": "75"
+      },
+      {
+        "name": "cplus:licence-note",
+        "value": "MIT unless noted; games/doom-cplus is GPL-2.0-only"
+      }
+    ]
+  },
+  "components": [
+    {
+      "type": "application",
+      "bom-ref": "component:cplus-sdk",
+      "name": "C+ compiler and SDK (c+)",
+      "version": "0.4.0-alpha",
+      "supplier": {
+        "name": "Haseeb Mir"
+      },
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "purl": "pkg:github/haseeb-heaven/c-plus@v0.4.0-alpha",
+      "externalReferences": [
+        {
+          "type": "website",
+          "url": "https://github.com/haseeb-heaven/c-plus"
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:role",
+          "value": "build toolchain pinned by scripts/bootstrap-toolchain.sh"
+        }
+      ]
+    },
+    {
+      "type": "data",
+      "bom-ref": "component:doom-shareware-wad",
+      "name": "DOOM shareware episode data (doom1.wad)",
+      "version": "shareware episode 1",
+      "supplier": {
+        "name": "id Software"
+      },
+      "licenses": [
+        {
+          "license": {
+            "name": "DOOM Shareware License (id Software, non-OSI)"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "1d7d43be501e67d927e415e0b8f3e29c3bf33075e859721816f652a526cac771"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/web/wasm/doom1.wad"
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "web/wasm/doom1.wad"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "component:libcurl",
+      "name": "libcurl",
+      "version": "8",
+      "supplier": {
+        "name": "Daniel Stenberg / curl contributors"
+      },
+      "licenses": [
+        {
+          "license": {
+            "id": "curl"
+          }
+        }
+      ],
+      "purl": "pkg:github/curl/curl",
+      "externalReferences": [
+        {
+          "type": "website",
+          "url": "https://github.com/curl/curl"
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:usage",
+          "value": "HTTP(S) client transfers"
+        },
+        {
+          "name": "cplus:used-by-count",
+          "value": "4"
+        },
+        {
+          "name": "cplus:used-by",
+          "value": "ccurl, cgit, cpostman, cwget"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "component:miniaudio",
+      "name": "miniaudio",
+      "version": "0.11",
+      "supplier": {
+        "name": "mackron"
+      },
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT-0"
+          }
+        },
+        {
+          "license": {
+            "id": "Unlicense"
+          }
+        }
+      ],
+      "purl": "pkg:github/mackron/miniaudio",
+      "externalReferences": [
+        {
+          "type": "website",
+          "url": "https://github.com/mackron/miniaudio"
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:usage",
+          "value": "Audio playback, capture and decoding (WAV/FLAC/MP3)"
+        },
+        {
+          "name": "cplus:used-by-count",
+          "value": "3"
+        },
+        {
+          "name": "cplus:used-by",
+          "value": "caudacity, last-drop, pacman"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "component:openssl",
+      "name": "OpenSSL",
+      "version": "3",
+      "supplier": {
+        "name": "OpenSSL Software Foundation"
+      },
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
+      "purl": "pkg:github/openssl/openssl@openssl-3.5",
+      "externalReferences": [
+        {
+          "type": "website",
+          "url": "https://github.com/openssl/openssl"
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:usage",
+          "value": "TLS, hashing and crypto primitives (libcrypto/libssl)"
+        },
+        {
+          "name": "cplus:used-by-count",
+          "value": "3"
+        },
+        {
+          "name": "cplus:used-by",
+          "value": "ccurl, cnginx, cssh"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "component:sdl3",
+      "name": "SDL3",
+      "version": "3",
+      "supplier": {
+        "name": "libsdl-org"
+      },
+      "licenses": [
+        {
+          "license": {
+            "id": "Zlib"
+          }
+        }
+      ],
+      "purl": "pkg:github/libsdl-org/SDL@release-3.2.x",
+      "externalReferences": [
+        {
+          "type": "website",
+          "url": "https://github.com/libsdl-org/SDL"
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:usage",
+          "value": "Window, input, audio and renderer backend for desktop apps and games"
+        },
+        {
+          "name": "cplus:used-by-count",
+          "value": "23"
+        },
+        {
+          "name": "cplus:used-by",
+          "value": "caudacity, cblender, cdbstudio, cedit, cgimp, cinkscape, cobs, cody, cpostman, cstudio, cwriter, doom-cplus, fleam-ide, formula-cplus, last-drop, macos-launcher, maze-3d, pacman, retro-maze-3d, sewing-pattern, snake, theos-reader, tic-tac-toe"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "component:sqlite3",
+      "name": "SQLite",
+      "version": "3",
+      "supplier": {
+        "name": "SQLite Consortium"
+      },
+      "licenses": [
+        {
+          "license": {
+            "name": "Public Domain (SQLite blessing)"
+          }
+        }
+      ],
+      "purl": "pkg:github/sqlite/sqlite",
+      "externalReferences": [
+        {
+          "type": "website",
+          "url": "https://www.sqlite.org/"
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:usage",
+          "value": "System libsqlite3 linked by cdbstudio"
+        },
+        {
+          "name": "cplus:used-by-count",
+          "value": "1"
+        },
+        {
+          "name": "cplus:used-by",
+          "value": "cdbstudio"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "component:stb",
+      "name": "stb (stb_image, stb_image_write, stb_truetype)",
+      "version": "unversioned header snapshot",
+      "supplier": {
+        "name": "Sean Barrett / stb contributors"
+      },
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        },
+        {
+          "license": {
+            "name": "Public Domain (dual choice)"
+          }
+        }
+      ],
+      "purl": "pkg:github/nothings/stb",
+      "externalReferences": [
+        {
+          "type": "website",
+          "url": "https://github.com/nothings/stb"
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:usage",
+          "value": "Image codecs and TrueType glyph rasterisation"
+        },
+        {
+          "name": "cplus:used-by-count",
+          "value": "2"
+        },
+        {
+          "name": "cplus:used-by",
+          "value": "cgimp, cwriter"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "component:zlib",
+      "name": "zlib",
+      "version": "1.3",
+      "supplier": {
+        "name": "Mark Adler / zlib contributors"
+      },
+      "licenses": [
+        {
+          "license": {
+            "id": "Zlib"
+          }
+        }
+      ],
+      "purl": "pkg:github/madler/zlib@v1.3.1",
+      "externalReferences": [
+        {
+          "type": "website",
+          "url": "https://github.com/madler/zlib"
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:usage",
+          "value": "DEFLATE compression and gzip streams"
+        },
+        {
+          "name": "cplus:used-by-count",
+          "value": "10"
+        },
+        {
+          "name": "cplus:used-by",
+          "value": "cblender, ccurl, cgit, cinkscape, cmc, cnginx, cody, cpip, retro-maze-3d, theos-reader"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:catatui",
+      "name": "catatui",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/catatui"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:caudacity",
+      "name": "caudacity",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/caudacity"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:cawk",
+      "name": "cawk",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/cawk"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:cbash",
+      "name": "cbash",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/cbash"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:cbison",
+      "name": "cbison",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/cbison"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:cblender",
+      "name": "cblender",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/cblender"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:cbrowser",
+      "name": "cbrowser",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/cbrowser"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:ccoreutils",
+      "name": "ccoreutils",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/ccoreutils"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:ccplus",
+      "name": "ccplus",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/ccplus"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:ccurl",
+      "name": "ccurl",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/ccurl"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:cdbstudio",
+      "name": "cdbstudio",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/cdbstudio"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:cdu",
+      "name": "cdu",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/cdu"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:cduck",
+      "name": "cduck",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/cduck"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:cedit",
+      "name": "cedit",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/cedit"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:celf",
+      "name": "celf",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/celf"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:cemacs",
+      "name": "cemacs",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/cemacs"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:cfd",
+      "name": "cfd",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/cfd"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:cflex",
+      "name": "cflex",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/cflex"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:cformat",
+      "name": "cformat",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/cformat"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:cgdb",
+      "name": "cgdb",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/cgdb"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:cgimp",
+      "name": "cgimp",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/cgimp"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:cgit",
+      "name": "cgit",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/cgit"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:cgrep",
+      "name": "cgrep",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/cgrep"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:chaproxy",
+      "name": "chaproxy",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/chaproxy"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:chtop",
+      "name": "chtop",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/chtop"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:cinkscape",
+      "name": "cinkscape",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/cinkscape"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:cjq",
+      "name": "cjq",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/cjq"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:ckafka",
+      "name": "ckafka",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/ckafka"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:cleveldb",
+      "name": "cleveldb",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/cleveldb"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:clsp",
+      "name": "clsp",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/clsp"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:cmc",
+      "name": "cmc",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/cmc"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:cmemcached",
+      "name": "cmemcached",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/cmemcached"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:cnginx",
+      "name": "cnginx",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/cnginx"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:cobs",
+      "name": "cobs",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/cobs"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:cody",
+      "name": "cody",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/cody"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:cpg",
+      "name": "cpg",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/cpg"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:cpip",
+      "name": "cpip",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/cpip"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:cplus-anything",
+      "name": "cplus-anything",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/cplus-anything"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:cplusdb",
+      "name": "cplusdb",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/cplusdb"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:cpostman",
+      "name": "cpostman",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/cpostman"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:cprometheus",
+      "name": "cprometheus",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/cprometheus"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:cpython",
+      "name": "cpython",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/cpython"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:credis",
+      "name": "credis",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/credis"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:crsync",
+      "name": "crsync",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/crsync"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:csh",
+      "name": "csh",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/csh"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:cshell-parser",
+      "name": "cshell-parser",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/cshell-parser"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:csql-parser",
+      "name": "csql-parser",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/csql-parser"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:csqlite",
+      "name": "csqlite",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/csqlite"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:cssh",
+      "name": "cssh",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/cssh"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:cstudio",
+      "name": "cstudio",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/cstudio"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:ctmux",
+      "name": "ctmux",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/ctmux"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:ctools",
+      "name": "ctools",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/ctools"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:ctreesitter",
+      "name": "ctreesitter",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/ctreesitter"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:cvi",
+      "name": "cvi",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/cvi"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:cwasm",
+      "name": "cwasm",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/cwasm"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:cwget",
+      "name": "cwget",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/cwget"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:cwireshark",
+      "name": "cwireshark",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/cwireshark"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:cwriter",
+      "name": "cwriter",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/cwriter"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:doom-cplus",
+      "name": "doom-cplus",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "GPL-2.0-only"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "games/doom-cplus"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "games/doom-cplus/LICENSE"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:fleam-ide",
+      "name": "fleam-ide",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/fleam-ide"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:formula-cplus",
+      "name": "formula-cplus",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "games/formula-cplus"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:last-drop",
+      "name": "last-drop",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "games/last-drop"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:macos-computer-use",
+      "name": "macos-computer-use",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/macos-computer-use"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:macos-launcher",
+      "name": "macos-launcher",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/macos-launcher"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:maze-3d",
+      "name": "maze-3d",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "games/maze-3d"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:mu",
+      "name": "mu",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/mu"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:pacman",
+      "name": "pacman",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "games/pacman"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:retro-maze-3d",
+      "name": "retro-maze-3d",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "games/retro-maze-3d"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:rivet-actors",
+      "name": "rivet-actors",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/rivet-actors"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:sewing-pattern",
+      "name": "sewing-pattern",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/sewing-pattern"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:snake",
+      "name": "snake",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "games/snake"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:stillroom-backend",
+      "name": "stillroom-backend",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/stillroom-backend"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:theos-reader",
+      "name": "theos-reader",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/theos-reader"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:tic-tac-toe",
+      "name": "tic-tac-toe",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/tic-tac-toe"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:uq",
+      "name": "uq",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/uq"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    }
+  ],
+  "dependencies": [
+    {
+      "ref": "awesome-c-plus",
+      "dependsOn": [
+        "component:cplus-sdk",
+        "project:catatui",
+        "project:caudacity",
+        "project:cawk",
+        "project:cbash",
+        "project:cbison",
+        "project:cblender",
+        "project:cbrowser",
+        "project:ccoreutils",
+        "project:ccplus",
+        "project:ccurl",
+        "project:cdbstudio",
+        "project:cdu",
+        "project:cduck",
+        "project:cedit",
+        "project:celf",
+        "project:cemacs",
+        "project:cfd",
+        "project:cflex",
+        "project:cformat",
+        "project:cgdb",
+        "project:cgimp",
+        "project:cgit",
+        "project:cgrep",
+        "project:chaproxy",
+        "project:chtop",
+        "project:cinkscape",
+        "project:cjq",
+        "project:ckafka",
+        "project:cleveldb",
+        "project:clsp",
+        "project:cmc",
+        "project:cmemcached",
+        "project:cnginx",
+        "project:cobs",
+        "project:cody",
+        "project:cpg",
+        "project:cpip",
+        "project:cplus-anything",
+        "project:cplusdb",
+        "project:cpostman",
+        "project:cprometheus",
+        "project:cpython",
+        "project:credis",
+        "project:crsync",
+        "project:csh",
+        "project:cshell-parser",
+        "project:csql-parser",
+        "project:csqlite",
+        "project:cssh",
+        "project:cstudio",
+        "project:ctmux",
+        "project:ctools",
+        "project:ctreesitter",
+        "project:cvi",
+        "project:cwasm",
+        "project:cwget",
+        "project:cwireshark",
+        "project:cwriter",
+        "project:doom-cplus",
+        "project:fleam-ide",
+        "project:formula-cplus",
+        "project:last-drop",
+        "project:macos-computer-use",
+        "project:macos-launcher",
+        "project:maze-3d",
+        "project:mu",
+        "project:pacman",
+        "project:retro-maze-3d",
+        "project:rivet-actors",
+        "project:sewing-pattern",
+        "project:snake",
+        "project:stillroom-backend",
+        "project:theos-reader",
+        "project:tic-tac-toe",
+        "project:uq"
+      ]
+    },
+    {
+      "ref": "project:catatui",
+      "dependsOn": [
+        "component:cplus-sdk"
+      ]
+    },
+    {
+      "ref": "project:caudacity",
+      "dependsOn": [
+        "component:cplus-sdk",
+        "component:miniaudio",
+        "component:sdl3"
+      ]
+    },
+    {
+      "ref": "project:cawk",
+      "dependsOn": [
+        "component:cplus-sdk"
+      ]
+    },
+    {
+      "ref": "project:cbash",
+      "dependsOn": [
+        "component:cplus-sdk"
+      ]
+    },
+    {
+      "ref": "project:cbison",
+      "dependsOn": [
+        "component:cplus-sdk"
+      ]
+    },
+    {
+      "ref": "project:cblender",
+      "dependsOn": [
+        "component:cplus-sdk",
+        "component:sdl3",
+        "component:zlib"
+      ]
+    },
+    {
+      "ref": "project:cbrowser",
+      "dependsOn": [
+        "component:cplus-sdk"
+      ]
+    },
+    {
+      "ref": "project:ccoreutils",
+      "dependsOn": [
+        "component:cplus-sdk"
+      ]
+    },
+    {
+      "ref": "project:ccplus",
+      "dependsOn": [
+        "component:cplus-sdk"
+      ]
+    },
+    {
+      "ref": "project:ccurl",
+      "dependsOn": [
+        "component:cplus-sdk",
+        "component:libcurl",
+        "component:openssl",
+        "component:zlib"
+      ]
+    },
+    {
+      "ref": "project:cdbstudio",
+      "dependsOn": [
+        "component:cplus-sdk",
+        "component:sdl3",
+        "component:sqlite3"
+      ]
+    },
+    {
+      "ref": "project:cdu",
+      "dependsOn": [
+        "component:cplus-sdk"
+      ]
+    },
+    {
+      "ref": "project:cduck",
+      "dependsOn": [
+        "component:cplus-sdk"
+      ]
+    },
+    {
+      "ref": "project:cedit",
+      "dependsOn": [
+        "component:cplus-sdk",
+        "component:sdl3"
+      ]
+    },
+    {
+      "ref": "project:celf",
+      "dependsOn": [
+        "component:cplus-sdk"
+      ]
+    },
+    {
+      "ref": "project:cemacs",
+      "dependsOn": [
+        "component:cplus-sdk"
+      ]
+    },
+    {
+      "ref": "project:cfd",
+      "dependsOn": [
+        "component:cplus-sdk"
+      ]
+    },
+    {
+      "ref": "project:cflex",
+      "dependsOn": [
+        "component:cplus-sdk"
+      ]
+    },
+    {
+      "ref": "project:cformat",
+      "dependsOn": [
+        "component:cplus-sdk"
+      ]
+    },
+    {
+      "ref": "project:cgdb",
+      "dependsOn": [
+        "component:cplus-sdk"
+      ]
+    },
+    {
+      "ref": "project:cgimp",
+      "dependsOn": [
+        "component:cplus-sdk",
+        "component:sdl3",
+        "component:stb"
+      ]
+    },
+    {
+      "ref": "project:cgit",
+      "dependsOn": [
+        "component:cplus-sdk",
+        "component:libcurl",
+        "component:zlib"
+      ]
+    },
+    {
+      "ref": "project:cgrep",
+      "dependsOn": [
+        "component:cplus-sdk"
+      ]
+    },
+    {
+      "ref": "project:chaproxy",
+      "dependsOn": [
+        "component:cplus-sdk"
+      ]
+    },
+    {
+      "ref": "project:chtop",
+      "dependsOn": [
+        "component:cplus-sdk"
+      ]
+    },
+    {
+      "ref": "project:cinkscape",
+      "dependsOn": [
+        "component:cplus-sdk",
+        "component:sdl3",
+        "component:zlib"
+      ]
+    },
+    {
+      "ref": "project:cjq",
+      "dependsOn": [
+        "component:cplus-sdk"
+      ]
+    },
+    {
+      "ref": "project:ckafka",
+      "dependsOn": [
+        "component:cplus-sdk"
+      ]
+    },
+    {
+      "ref": "project:cleveldb",
+      "dependsOn": [
+        "component:cplus-sdk"
+      ]
+    },
+    {
+      "ref": "project:clsp",
+      "dependsOn": [
+        "component:cplus-sdk"
+      ]
+    },
+    {
+      "ref": "project:cmc",
+      "dependsOn": [
+        "component:cplus-sdk",
+        "component:zlib"
+      ]
+    },
+    {
+      "ref": "project:cmemcached",
+      "dependsOn": [
+        "component:cplus-sdk"
+      ]
+    },
+    {
+      "ref": "project:cnginx",
+      "dependsOn": [
+        "component:cplus-sdk",
+        "component:openssl",
+        "component:zlib"
+      ]
+    },
+    {
+      "ref": "project:cobs",
+      "dependsOn": [
+        "component:cplus-sdk",
+        "component:sdl3"
+      ]
+    },
+    {
+      "ref": "project:cody",
+      "dependsOn": [
+        "component:cplus-sdk",
+        "component:sdl3",
+        "component:zlib"
+      ]
+    },
+    {
+      "ref": "project:cpg",
+      "dependsOn": [
+        "component:cplus-sdk"
+      ]
+    },
+    {
+      "ref": "project:cpip",
+      "dependsOn": [
+        "component:cplus-sdk",
+        "component:zlib"
+      ]
+    },
+    {
+      "ref": "project:cplus-anything",
+      "dependsOn": [
+        "component:cplus-sdk"
+      ]
+    },
+    {
+      "ref": "project:cplusdb",
+      "dependsOn": [
+        "component:cplus-sdk"
+      ]
+    },
+    {
+      "ref": "project:cpostman",
+      "dependsOn": [
+        "component:cplus-sdk",
+        "component:libcurl",
+        "component:sdl3"
+      ]
+    },
+    {
+      "ref": "project:cprometheus",
+      "dependsOn": [
+        "component:cplus-sdk"
+      ]
+    },
+    {
+      "ref": "project:cpython",
+      "dependsOn": [
+        "component:cplus-sdk"
+      ]
+    },
+    {
+      "ref": "project:credis",
+      "dependsOn": [
+        "component:cplus-sdk"
+      ]
+    },
+    {
+      "ref": "project:crsync",
+      "dependsOn": [
+        "component:cplus-sdk"
+      ]
+    },
+    {
+      "ref": "project:csh",
+      "dependsOn": [
+        "component:cplus-sdk"
+      ]
+    },
+    {
+      "ref": "project:cshell-parser",
+      "dependsOn": [
+        "component:cplus-sdk"
+      ]
+    },
+    {
+      "ref": "project:csql-parser",
+      "dependsOn": [
+        "component:cplus-sdk"
+      ]
+    },
+    {
+      "ref": "project:csqlite",
+      "dependsOn": [
+        "component:cplus-sdk"
+      ]
+    },
+    {
+      "ref": "project:cssh",
+      "dependsOn": [
+        "component:cplus-sdk",
+        "component:openssl"
+      ]
+    },
+    {
+      "ref": "project:cstudio",
+      "dependsOn": [
+        "component:cplus-sdk",
+        "component:sdl3"
+      ]
+    },
+    {
+      "ref": "project:ctmux",
+      "dependsOn": [
+        "component:cplus-sdk"
+      ]
+    },
+    {
+      "ref": "project:ctools",
+      "dependsOn": [
+        "component:cplus-sdk"
+      ]
+    },
+    {
+      "ref": "project:ctreesitter",
+      "dependsOn": [
+        "component:cplus-sdk"
+      ]
+    },
+    {
+      "ref": "project:cvi",
+      "dependsOn": [
+        "component:cplus-sdk"
+      ]
+    },
+    {
+      "ref": "project:cwasm",
+      "dependsOn": [
+        "component:cplus-sdk"
+      ]
+    },
+    {
+      "ref": "project:cwget",
+      "dependsOn": [
+        "component:cplus-sdk",
+        "component:libcurl"
+      ]
+    },
+    {
+      "ref": "project:cwireshark",
+      "dependsOn": [
+        "component:cplus-sdk"
+      ]
+    },
+    {
+      "ref": "project:cwriter",
+      "dependsOn": [
+        "component:cplus-sdk",
+        "component:sdl3",
+        "component:stb"
+      ]
+    },
+    {
+      "ref": "project:doom-cplus",
+      "dependsOn": [
+        "component:cplus-sdk",
+        "component:doom-shareware-wad",
+        "component:sdl3"
+      ]
+    },
+    {
+      "ref": "project:fleam-ide",
+      "dependsOn": [
+        "component:cplus-sdk",
+        "component:sdl3"
+      ]
+    },
+    {
+      "ref": "project:formula-cplus",
+      "dependsOn": [
+        "component:cplus-sdk",
+        "component:sdl3"
+      ]
+    },
+    {
+      "ref": "project:last-drop",
+      "dependsOn": [
+        "component:cplus-sdk",
+        "component:miniaudio",
+        "component:sdl3"
+      ]
+    },
+    {
+      "ref": "project:macos-computer-use",
+      "dependsOn": [
+        "component:cplus-sdk"
+      ]
+    },
+    {
+      "ref": "project:macos-launcher",
+      "dependsOn": [
+        "component:cplus-sdk",
+        "component:sdl3"
+      ]
+    },
+    {
+      "ref": "project:maze-3d",
+      "dependsOn": [
+        "component:cplus-sdk",
+        "component:sdl3"
+      ]
+    },
+    {
+      "ref": "project:mu",
+      "dependsOn": [
+        "component:cplus-sdk"
+      ]
+    },
+    {
+      "ref": "project:pacman",
+      "dependsOn": [
+        "component:cplus-sdk",
+        "component:miniaudio",
+        "component:sdl3"
+      ]
+    },
+    {
+      "ref": "project:retro-maze-3d",
+      "dependsOn": [
+        "component:cplus-sdk",
+        "component:sdl3",
+        "component:zlib"
+      ]
+    },
+    {
+      "ref": "project:rivet-actors",
+      "dependsOn": [
+        "component:cplus-sdk"
+      ]
+    },
+    {
+      "ref": "project:sewing-pattern",
+      "dependsOn": [
+        "component:cplus-sdk",
+        "component:sdl3"
+      ]
+    },
+    {
+      "ref": "project:snake",
+      "dependsOn": [
+        "component:cplus-sdk",
+        "component:sdl3"
+      ]
+    },
+    {
+      "ref": "project:stillroom-backend",
+      "dependsOn": [
+        "component:cplus-sdk"
+      ]
+    },
+    {
+      "ref": "project:theos-reader",
+      "dependsOn": [
+        "component:cplus-sdk",
+        "component:sdl3",
+        "component:zlib"
+      ]
+    },
+    {
+      "ref": "project:tic-tac-toe",
+      "dependsOn": [
+        "component:cplus-sdk",
+        "component:sdl3"
+      ]
+    },
+    {
+      "ref": "project:uq",
+      "dependsOn": [
+        "component:cplus-sdk"
+      ]
+    }
+  ]
+}

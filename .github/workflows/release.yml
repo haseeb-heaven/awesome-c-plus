@@ -20,6 +20,10 @@ name: Release binaries
 #   SHA256SUMS-linux-x86_64.txt
 #   SHA256SUMS-macos-arm64.txt
 #   SHA256SUMS.txt              (both platforms, written by the last job)
+#   TOOLCHAIN-linux-x86_64.txt
+#   TOOLCHAIN-macos-arm64.txt   (compiler + host record for reproducibility)
+#   sbom.cdx.json               (CycloneDX 1.5 SBOM generated from source)
+#   GitHub artifact attestations (build provenance, via actions/attest-build-provenance)
 #
 # The expected project list per platform comes from scripts/release-matrix.json
 # (projects that are macOS-only by design are listed there with a reason).
@@ -54,6 +58,10 @@ jobs:
   linux-x86_64:
     name: Linux x86_64 binaries
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     env:
       TAG: ${{ github.event.inputs.tag || github.ref_name }}
     steps:
@@ -150,6 +158,12 @@ jobs:
           fi
           bash scripts/package-release.sh "${PLATFORM_TAG}"
 
+      - name: Write toolchain record (Linux)
+        run: bash scripts/write-toolchain-record.sh "TOOLCHAIN-linux-x86_64.txt" linux-x86_64
+
+      - name: Verify Linux archive checksums
+        run: bash scripts/verify-checksums.sh SHA256SUMS-linux-x86_64.txt archives
+
       - name: Upload staging artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -158,6 +172,7 @@ jobs:
             staging/
             archives/
             SHA256SUMS-linux-x86_64.txt
+            TOOLCHAIN-linux-x86_64.txt
             build/logs/
             build/release/
           if-no-files-found: error
@@ -169,12 +184,24 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -eu
-          gh release upload "$TAG" archives/* "SHA256SUMS-linux-x86_64.txt" --clobber
+          gh release upload "$TAG" archives/* "SHA256SUMS-linux-x86_64.txt" "TOOLCHAIN-linux-x86_64.txt" --clobber
           gh release view "$TAG" --json assets --jq '.assets[].name' | grep -c -- '-linux-x86_64\.tar\.gz$' || true
+
+      - name: Attest Linux build provenance
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: |
+            archives/*.tar.gz
+            SHA256SUMS-linux-x86_64.txt
+            TOOLCHAIN-linux-x86_64.txt
 
   macos-arm64:
     name: macOS arm64 binaries
     runs-on: macos-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     env:
       TAG: ${{ github.event.inputs.tag || github.ref_name }}
     steps:
@@ -291,6 +318,12 @@ jobs:
           fi
           bash scripts/package-release.sh "${PLATFORM_TAG}"
 
+      - name: Write toolchain record (macOS)
+        run: bash scripts/write-toolchain-record.sh "TOOLCHAIN-macos-arm64.txt" macos-arm64
+
+      - name: Verify macOS archive checksums
+        run: bash scripts/verify-checksums.sh SHA256SUMS-macos-arm64.txt archives
+
       - name: Upload staging artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -299,6 +332,7 @@ jobs:
             staging/
             archives/
             SHA256SUMS-macos-arm64.txt
+            TOOLCHAIN-macos-arm64.txt
             build/logs/
             build/release/
           if-no-files-found: error
@@ -310,14 +344,26 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -eu
-          gh release upload "$TAG" archives/* "SHA256SUMS-macos-arm64.txt" --clobber
+          gh release upload "$TAG" archives/* "SHA256SUMS-macos-arm64.txt" "TOOLCHAIN-macos-arm64.txt" --clobber
           gh release view "$TAG" --json assets --jq '.assets[].name' | grep -c -- '-macos-arm64\.tar\.gz$' || true
 
+      - name: Attest macOS build provenance
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: |
+            archives/*.tar.gz
+            SHA256SUMS-macos-arm64.txt
+            TOOLCHAIN-macos-arm64.txt
+
   combined-checksums:
-    name: Combined SHA256SUMS.txt and release notes
+    name: Combined SHA256SUMS.txt, SBOM and release notes
     needs: [linux-x86_64, macos-arm64]
     if: always()
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     env:
       TAG: ${{ github.event.inputs.tag || github.ref_name }}
     steps:
@@ -362,6 +408,27 @@ jobs:
             echo "error: only ${merged}/2 platform checksum files were available; release is incomplete" >&2
             exit 1
           fi
+
+      - name: Verify merged checksums, generate SBOM and attach it
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -eu
+          mkdir -p verify build
+          cp artifacts/release-linux-x86_64/archives/*.tar.gz verify/ 2>/dev/null || true
+          cp artifacts/release-macos-arm64/archives/*.tar.gz verify/ 2>/dev/null || true
+          bash scripts/verify-checksums.sh SHA256SUMS.txt verify
+          python3 scripts/generate-sbom.py --output sbom.cdx.json \
+            --licence-output build/DEPENDENCY_LICENCE_INVENTORY.md
+          gh release upload "$TAG" sbom.cdx.json --clobber
+
+      - name: Attest release checksums and SBOM
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: |
+            SHA256SUMS.txt
+            sbom.cdx.json
 
   # ---------------------------------------------------------------------------
   # windows-x86_64 — DISABLED (kept as a skeleton for when a Windows compiler
