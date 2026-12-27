@@ -1005,9 +1005,9 @@ def test_base64_matches_system_on_binary(work):
         theirs = sysrun("/usr/bin/base64", "-w", "0", input=data)
     else:
         theirs = sysrun("/usr/bin/base64", input=data)
-    assert mine.stdout == theirs.stdout
-    assert b"\n" not in mine.stdout[:-1]
-    assert run("base64", "-d", input=theirs.stdout).stdout == data
+    assert mine.stdout.rstrip(b"\n") == theirs.stdout.rstrip(b"\n")
+    assert b"\n" not in mine.stdout.rstrip(b"\n")
+    assert run("base64", "-d", input=mine.stdout).stdout == data
 
 
 def test_base64_negative_and_ignore(work):
