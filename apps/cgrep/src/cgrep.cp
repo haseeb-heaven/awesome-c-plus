@@ -283,17 +283,15 @@ static size_t bgrep_anchor_index(const char *pat, size_t plen) {
 }
 
 /* Literal search over an arbitrary buffer, anchored on the rarest pattern
- * byte and confirmed with memcmp. */
-static const char * CPLUS_NULLABLE bgrep_buf_find(const char *hay, size_t hlen,
-                                                   const char *pat, size_t plen) {
+ * byte and confirmed with memcmp.  The anchor offset and key byte are
+ * precomputed once per pattern by the caller. */
+static const char * CPLUS_NULLABLE bgrep_buf_find_at(const char *hay, size_t hlen,
+                                                     const char *pat, size_t plen,
+                                                     size_t anchor, char key) {
     const char *p = hay;
     const char *limit;
-    size_t anchor;
-    char key = 0;
     if (plen == 0u || plen > hlen)
         return (const char *)0;
-    anchor = bgrep_anchor_index(pat, plen);
-    __builtin_memcpy(&key, pat + anchor, 1);
     limit = hay + hlen - plen;
     while (p <= limit) {
         const char *hit = (const char *)memchr(
@@ -306,6 +304,17 @@ static const char * CPLUS_NULLABLE bgrep_buf_find(const char *hay, size_t hlen,
         p = hit - anchor + 1u;
     }
     return (const char *)0;
+}
+
+static const char * CPLUS_NULLABLE bgrep_buf_find(const char *hay, size_t hlen,
+                                                   const char *pat, size_t plen) {
+    char key = 0;
+    size_t anchor;
+    if (plen == 0u || plen > hlen)
+        return (const char *)0;
+    anchor = bgrep_anchor_index(pat, plen);
+    __builtin_memcpy(&key, pat + anchor, 1);
+    return bgrep_buf_find_at(hay, hlen, pat, plen, anchor, key);
 }
 
 typedef struct grep_scan_cfg {
@@ -321,6 +330,8 @@ typedef struct grep_scan_cfg {
     int max_count_set;
     const char *pat;
     size_t plen;
+    size_t anchor;
+    char key;
 } grep_scan_cfg;
 
 typedef struct grep_file_entry {
@@ -473,8 +484,8 @@ static int grep_scan_literal(const grep_scan_cfg *cfg, const char *data, size_t 
     if (!cfg->text_mode && memchr(data, '\0', scan) != (const char *)0)
         return 0;
     while (cur < end && !zero_limit) {
-        const char *hit = bgrep_buf_find(cur, (size_t)(end - cur), cfg->pat,
-                                         cfg->plen);
+        const char *hit = bgrep_buf_find_at(cur, (size_t)(end - cur), cfg->pat,
+                                            cfg->plen, cfg->anchor, cfg->key);
         const char *ls;
         const char *le;
         size_t len;
@@ -575,10 +586,9 @@ static int grep_buf_ensure(grep_scan_buf *b, size_t need) {
     return 0;
 }
 
-static int grep_scan_file(const grep_scan_cfg *cfg, const char *path,
-                          long long known_size, grep_result *res,
-                          grep_scan_buf *buf, GrowBuf *outb) {
-    int mfd = open(path, O_RDONLY);
+static int grep_scan_fd(const grep_scan_cfg *cfg, int mfd, const char *path,
+                        long long known_size, grep_result *res,
+                        grep_scan_buf *buf, GrowBuf *outb) {
     size_t len = 0;
     size_t out_off = outb->size();
     int matched;
@@ -586,46 +596,59 @@ static int grep_scan_file(const grep_scan_cfg *cfg, const char *path,
     res->errnum = 0;
     res->out_off = 0u;
     res->len = 0u;
-    if (mfd < 0) {
-        res->error = 1;
-        res->errnum = errno;
-        return -1;
-    }
-    if (known_size < 0) {
-        struct stat st = {0};
-        if (fstat(mfd, &st) != 0 || !S_ISREG(st.st_mode)) {
+    if (known_size >= 0) {
+        size_t want = (size_t)known_size;
+        if (want > 0u && grep_buf_ensure(buf, want + 1u) != 0) {
             res->error = 1;
-            res->errnum = errno != 0 ? errno : EINVAL;
-            close(mfd);
+            res->errnum = ENOMEM;
             return -1;
         }
-        known_size = (long long)st.st_size;
-    }
-    size_t want = (size_t)known_size;
-    if (want > 0u && grep_buf_ensure(buf, want + 1u) != 0) {
-        res->error = 1;
-        res->errnum = ENOMEM;
-        close(mfd);
-        return -1;
-    }
-    while (len < want) {
-        size_t ask = want - len;
-        if (ask > buf->cap - len)
+        while (len < want) {
+            size_t ask = want - len;
+            if (ask > buf->cap - len)
+                ask = buf->cap - len;
+            ssize_t got = read(mfd, buf->bytes + len, ask);
+            if (got < 0) {
+                if (errno == EINTR)
+                    continue;
+                res->error = 1;
+                res->errnum = errno;
+                return -1;
+            }
+            if (got == 0)
+                break;
+            len += (size_t)got;
+        }
+    } else {
+        if (grep_buf_ensure(buf, (size_t)65536) != 0) {
+            res->error = 1;
+            res->errnum = ENOMEM;
+            return -1;
+        }
+        for (;;) {
+            ssize_t got;
+            size_t ask;
+            if (len == buf->cap && grep_buf_ensure(buf, buf->cap * 2u) != 0) {
+                res->error = 1;
+                res->errnum = ENOMEM;
+                return -1;
+            }
             ask = buf->cap - len;
-        ssize_t got = read(mfd, buf->bytes + len, ask);
-        if (got < 0) {
-            if (errno == EINTR)
-                continue;
-            res->error = 1;
-            res->errnum = errno;
-            close(mfd);
-            return -1;
+            got = read(mfd, buf->bytes + len, ask);
+            if (got < 0) {
+                if (errno == EINTR)
+                    continue;
+                res->error = 1;
+                res->errnum = errno;
+                return -1;
+            }
+            if (got == 0)
+                break;
+            len += (size_t)got;
+            if ((size_t)got < ask)
+                break;
         }
-        if (got == 0)
-            break;
-        len += (size_t)got;
     }
-    close(mfd);
     matched = grep_scan_literal(cfg, buf->bytes != (char *)0 ? buf->bytes : "",
                                 len, path, outb);
     res->out_off = out_off;
@@ -634,9 +657,24 @@ static int grep_scan_file(const grep_scan_cfg *cfg, const char *path,
     return 0;
 }
 
+static int grep_scan_file(const grep_scan_cfg *cfg, const char *path,
+                          long long known_size, grep_result *res,
+                          grep_scan_buf *buf, GrowBuf *outb) {
+    int mfd = open(path, O_RDONLY);
+    if (mfd < 0) {
+        res->error = 1;
+        res->errnum = errno;
+        res->out_off = 0u;
+        res->len = 0u;
+        return -1;
+    }
+    (void)grep_scan_fd(cfg, mfd, path, known_size, res, buf, outb);
+    close(mfd);
+    return 0;
+}
+
 static void *grep_worker_proc(void *p) {
     grep_worker_arg *arg = (grep_worker_arg *)p;
-    size_t i;
     GrowBuf outb = GrowBuf();
     arg->buf.bytes = (char *)0;
     arg->buf.cap = 0u;
@@ -644,12 +682,23 @@ static void *grep_worker_proc(void *p) {
     arg->outbuf_len = 0u;
     for (;;) {
         size_t i = __atomic_fetch_add(arg->next, 1u, __ATOMIC_RELAXED);
+        const char *path;
+        int mfd;
         if (i >= arg->total)
             break;
+        path = arg->paths + arg->files[i].path_off;
         arg->results[i].worker = arg->index;
-        (void)grep_scan_file(arg->cfg, arg->paths + arg->files[i].path_off,
-                             arg->files[i].size,
-                             &arg->results[i], &arg->buf, &outb);
+        mfd = open(path, O_RDONLY);
+        if (mfd < 0) {
+            arg->results[i].error = 1;
+            arg->results[i].errnum = errno;
+            arg->results[i].out_off = 0u;
+            arg->results[i].len = 0u;
+            continue;
+        }
+        (void)grep_scan_fd(arg->cfg, mfd, path, arg->files[i].size,
+                           &arg->results[i], &arg->buf, &outb);
+        close(mfd);
     }
     arg->outbuf = outb.take(&arg->outbuf_len);
     free(arg->buf.bytes);
@@ -1364,6 +1413,10 @@ class GrepRunner {
         cfg->max_count_set = this->opts->max_count_set;
         cfg->pat = pat;
         cfg->plen = strlen(pat);
+        cfg->anchor = cfg->plen > 0u ? bgrep_anchor_index(pat, cfg->plen) : 0u;
+        cfg->key = 0;
+        if (cfg->plen > 0u)
+            __builtin_memcpy(&cfg->key, pat + cfg->anchor, 1);
     }
 
     void process_raw_literal(const char *bytes, size_t n, const char *filename) {
@@ -1500,9 +1553,20 @@ class GrepRunner {
                 args[t].outbuf = (char *)0;
                 args[t].outbuf_len = 0u;
             }
-            for (t = 0u; t + 1u < threads; t++)
-                (void)pthread_create(&tids[t], (pthread_attr_t *)0,
-                                     grep_worker_proc, &args[t]);
+            {
+                pthread_attr_t attr;
+                int have_attr = 0;
+                if (pthread_attr_init(&attr) == 0) {
+                    (void)pthread_attr_setstacksize(&attr, (size_t)262144);
+                    have_attr = 1;
+                }
+                for (t = 0u; t + 1u < threads; t++)
+                    (void)pthread_create(&tids[t],
+                                         have_attr ? &attr : (pthread_attr_t *)0,
+                                         grep_worker_proc, &args[t]);
+                if (have_attr)
+                    pthread_attr_destroy(&attr);
+            }
             (void)grep_worker_proc(&args[threads - 1u]);
             for (t = 0u; t + 1u < threads; t++)
                 (void)pthread_join(tids[t], (void **)0);

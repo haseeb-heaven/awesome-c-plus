@@ -7,13 +7,19 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <sys/attr.h>
+#include <sys/vnode.h>
+#endif
 #include "cli_common.hp"
 
 #define BDU_VERSION "0.1.3"
@@ -38,11 +44,17 @@ class EntryTable {
     bdu_entry *items;
     size_t count;
     size_t cap;
+    char *arena;
+    size_t arena_len;
+    size_t arena_cap;
 
     void init(void) {
         this->items = (bdu_entry *)0;
         this->count = 0;
         this->cap = 0;
+        this->arena = (char *)0;
+        this->arena_len = 0;
+        this->arena_cap = 0;
     }
 
     size_t size(void) { return this->count; }
@@ -60,19 +72,28 @@ class EntryTable {
         char *copy;
         size_t n;
         if (this->count >= this->cap) {
-            size_t next = this->cap == 0 ? (size_t)64 : this->cap * 2u;
-            bdu_entry *grown = (bdu_entry *)stdlib_realloc(
-                this->items, next * sizeof(bdu_entry));
-            if (grown == (bdu_entry *)0)
+            size_t next = this->cap == 0 ? (size_t)256 : this->cap * 2u;
+            void *grown = realloc(this->items, next * sizeof(bdu_entry));
+            if (grown == (void *)0)
                 return -1;
-            this->items = grown;
+            this->items = (bdu_entry *)grown;
             this->cap = next;
         }
         n = strlen(path);
-        copy = (char *)stdlib_alloc(n + 1u);
-        if (copy == (char *)0)
-            return -1;
+        if (this->arena_len + n + 1u > this->arena_cap) {
+            size_t next = this->arena_cap == 0u ? (size_t)65536 : this->arena_cap;
+            void *grown;
+            while (next < this->arena_len + n + 1u)
+                next *= 2u;
+            grown = realloc(this->arena, next);
+            if (grown == (void *)0)
+                return -1;
+            this->arena = (char *)grown;
+            this->arena_cap = next;
+        }
+        copy = this->arena + this->arena_len;
         memcpy(copy, path, n + 1u);
+        this->arena_len += n + 1u;
         e = &this->items[this->count];
         e->path = copy;
         e->own_apparent = apparent;
@@ -92,14 +113,16 @@ class EntryTable {
     }
 
     void drop(void) {
-        size_t i;
-        for (i = 0; i < this->count; i++)
-            stdlib_release(this->items[i].path);
         if (this->items != (bdu_entry *)0)
-            stdlib_release(this->items);
+            free(this->items);
+        if (this->arena != (char *)0)
+            free(this->arena);
         this->items = (bdu_entry *)0;
+        this->arena = (char *)0;
         this->count = 0;
         this->cap = 0;
+        this->arena_len = 0;
+        this->arena_cap = 0;
     }
 };
 
@@ -133,9 +156,9 @@ class InodeSet {
     }
 
     int grow(void) {
-        size_t new_cap = this->cap == 0 ? (size_t)64 : this->cap * 2u;
+        size_t new_cap = this->cap == 0 ? (size_t)512 : this->cap * 2u;
         bdu_inode_slot *fresh =
-            (bdu_inode_slot *)stdlib_calloc(new_cap, sizeof(bdu_inode_slot));
+            (bdu_inode_slot *)calloc(new_cap, sizeof(bdu_inode_slot));
         size_t i;
         if (fresh == (bdu_inode_slot *)0)
             return -1;
@@ -149,7 +172,7 @@ class InodeSet {
             }
         }
         if (this->slots != (bdu_inode_slot *)0)
-            stdlib_release(this->slots);
+            free(this->slots);
         this->slots = fresh;
         this->cap = new_cap;
         return 0;
@@ -176,7 +199,7 @@ class InodeSet {
 
     void drop(void) {
         if (this->slots != (bdu_inode_slot *)0)
-            stdlib_release(this->slots);
+            free(this->slots);
         this->slots = (bdu_inode_slot *)0;
         this->cap = 0;
         this->count = 0;
@@ -449,11 +472,13 @@ class BduScanner {
                   int anc_count) {
         DIR *d = opendir(dirpath);
         struct dirent *ent;
+        int dfd;
         if (d == (DIR *)0) {
             cli_perror_path("bdu", dirpath);
             this->error_count++;
             return;
         }
+        dfd = dirfd(d);
         while ((ent = readdir(d)) != (struct dirent *)0) {
             const char *name = ent->d_name;
             char child[PATH_MAX];
@@ -461,6 +486,8 @@ class BduScanner {
             struct stat st = {0};
             int is_link = 0;
             int is_dir = 0;
+            int have_type = 0;
+            int need_stat = 0;
             int idx = -1;
             unsigned long long app = 0;
             unsigned long long disk = 0;
@@ -469,22 +496,44 @@ class BduScanner {
                 continue;
             if (cli_join_path(dirpath, name, child, sizeof(child)) != 0)
                 continue;
-            if (lstat(child, &lst) != 0) {
-                cli_perror_path("bdu", child);
-                this->error_count++;
-                continue;
+#if defined(DT_DIR) && defined(DT_REG) && defined(DT_LNK)
+            if (ent->d_type == DT_DIR) {
+                have_type = 1;
+                is_dir = 1;
+            } else if (ent->d_type == DT_REG) {
+                have_type = 1;
+            } else if (ent->d_type == DT_LNK) {
+                have_type = 1;
+                is_link = 1;
             }
-            is_link = S_ISLNK(lst.st_mode) ? 1 : 0;
-            if (is_link && this->opts->follow == 2) {
-                if (stat(child, &st) != 0) {
+#endif
+            need_stat = !have_type || is_link || !is_dir ||
+                        (is_dir && (!this->opts->chosen_apparent() ||
+                                    this->opts->time_mode ||
+                                    this->opts->one_fs ||
+                                    this->opts->exclude_caches ||
+                                    this->opts->follow == 2));
+            if (need_stat) {
+                if (fstatat(dfd, name, &lst, AT_SYMLINK_NOFOLLOW) != 0) {
                     cli_perror_path("bdu", child);
                     this->error_count++;
                     continue;
                 }
+                is_link = S_ISLNK(lst.st_mode) ? 1 : 0;
+                if (is_link && this->opts->follow == 2) {
+                    if (fstatat(dfd, name, &st, 0) != 0) {
+                        cli_perror_path("bdu", child);
+                        this->error_count++;
+                        continue;
+                    }
+                } else {
+                    st = lst;
+                }
+                is_dir = S_ISDIR(st.st_mode) ? 1 : 0;
             } else {
-                st = lst;
+                st.st_mode = is_dir ? (mode_t)S_IFDIR : (mode_t)S_IFREG;
+                lst = st;
             }
-            is_dir = S_ISDIR(st.st_mode) ? 1 : 0;
             if (this->excluded(name, child))
                 continue;
             if (is_dir) {
@@ -496,15 +545,17 @@ class BduScanner {
                     continue;
                 if (this->opts->exclude_caches && this->has_cache_tag(child))
                     continue;
-                for (j = 0; j < anc_count; j++) {
-                    if (this->anc_dev[j] == st.st_dev &&
-                        this->anc_ino[j] == st.st_ino) {
-                        cycle = 1;
-                        break;
+                if (this->opts->follow == 2) {
+                    for (j = 0; j < anc_count; j++) {
+                        if (this->anc_dev[j] == st.st_dev &&
+                            this->anc_ino[j] == st.st_ino) {
+                            cycle = 1;
+                            break;
+                        }
                     }
+                    if (cycle)
+                        continue;
                 }
-                if (cycle)
-                    continue;
             }
             app = is_dir ? 0ull : (unsigned long long)st.st_size;
             disk = (unsigned long long)st.st_blocks * 512ull;
@@ -525,13 +576,18 @@ class BduScanner {
             }
             if (is_dir) {
                 this->dir_count++;
-                if (this->anc_reserve((size_t)anc_count + 1u) != 0) {
-                    this->failed = 1;
+                if (this->opts->follow == 2) {
+                    if (this->anc_reserve((size_t)anc_count + 1u) != 0) {
+                        this->failed = 1;
+                    } else {
+                        this->anc_dev[anc_count] = st.st_dev;
+                        this->anc_ino[anc_count] = st.st_ino;
+                        this->scan_dir(child, idx, depth + 1, root_dev,
+                                       anc_count + 1);
+                    }
                 } else {
-                    this->anc_dev[anc_count] = st.st_dev;
-                    this->anc_ino[anc_count] = st.st_ino;
                     this->scan_dir(child, idx, depth + 1, root_dev,
-                                   anc_count + 1);
+                                   anc_count);
                 }
             } else if (is_link) {
                 this->symlink_count++;
@@ -1183,6 +1239,524 @@ static void bdu_print_gnu(BduOptions *o, BduScanner *s) {
     }
 }
 
+
+/* ---------- fast parallel summary (du -s) path ---------- */
+
+#if defined(__APPLE__)
+typedef struct __attribute__((aligned(4))) bdu_bulk_ent {
+    u_int32_t length;
+    u_int32_t returned_bits[5];
+    attrreference_t name;
+    dev_t devid;
+    fsobj_type_t objtype;
+    uint64_t fileid;
+    off_t allocsize;
+    off_t datalength;
+} bdu_bulk_ent;
+
+static void bdu_bulk_attrs(struct attrlist *alist) {
+    memset(alist, 0, sizeof(*alist));
+    alist->bitmapcount = ATTR_BIT_MAP_COUNT;
+    alist->commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME |
+                        ATTR_CMN_DEVID | ATTR_CMN_OBJTYPE |
+                        ATTR_CMN_FILEID;
+    alist->fileattr = ATTR_FILE_ALLOCSIZE | ATTR_FILE_DATALENGTH;
+}
+#endif
+
+
+
+typedef struct bdu_fast_sum {
+    unsigned long long app;
+    unsigned long long disk;
+    unsigned long long inodes;
+    unsigned long long sep;
+    unsigned long long files;
+    unsigned long long symlinks;
+    unsigned long long dirs;
+    unsigned long long errors;
+} bdu_fast_sum;
+
+typedef struct bdu_fast_ctx {
+    BduOptions *opts;
+    InodeSet *inodes;
+    pthread_mutex_t lock;
+} bdu_fast_ctx;
+
+typedef struct bdu_fast_task {
+    bdu_fast_ctx *ctx;
+    char **paths;
+    bdu_fast_sum *sums;
+    size_t count;
+    size_t *next;
+} bdu_fast_task;
+
+static void bdu_fast_zero(bdu_fast_sum *s) {
+    s->app = 0;
+    s->disk = 0;
+    s->inodes = 0;
+    s->sep = 0;
+    s->files = 0;
+    s->symlinks = 0;
+    s->dirs = 0;
+    s->errors = 0;
+}
+
+static void bdu_fast_merge(bdu_fast_sum *dst, const bdu_fast_sum *src) {
+    dst->app += src->app;
+    dst->disk += src->disk;
+    dst->inodes += src->inodes;
+    dst->files += src->files;
+    dst->symlinks += src->symlinks;
+    dst->dirs += src->dirs;
+    dst->errors += src->errors;
+}
+
+static int bdu_fast_excluded(BduOptions *o, const char *name, const char *path) {
+    int i;
+    for (i = 0; i < (int)o->excludes.size(); i++) {
+        const char *pat = o->excludes.at(i);
+        if (cli_glob_match(pat, name, 0) || cli_glob_match(pat, path, 0))
+            return 1;
+    }
+    return 0;
+}
+
+static void bdu_fast_scan_dir(bdu_fast_ctx *ctx, const char *dirpath,
+                              bdu_fast_sum *out);
+
+static void bdu_fast_add_file(bdu_fast_ctx *ctx, const struct stat *lst,
+                              bdu_fast_sum *out, int is_link, int add_sep) {
+    unsigned long long app = (unsigned long long)lst->st_size;
+    unsigned long long disk = (unsigned long long)lst->st_blocks * 512ull;
+    unsigned long long ino_count = 1;
+    if (!is_link && !ctx->opts->count_links) {
+        int fresh;
+        pthread_mutex_lock(&ctx->lock);
+        fresh = ctx->inodes->add((unsigned long long)lst->st_dev,
+                                 (unsigned long long)lst->st_ino);
+        pthread_mutex_unlock(&ctx->lock);
+        if (fresh == 0) {
+            app = 0;
+            disk = 0;
+            ino_count = 0;
+        }
+    }
+    out->app += app;
+    out->disk += disk;
+    out->inodes += ino_count;
+    if (add_sep)
+        out->sep += app;
+    if (is_link)
+        out->symlinks++;
+    else
+        out->files++;
+}
+
+static void bdu_fast_scan_dir(bdu_fast_ctx *ctx, const char *dirpath,
+                              bdu_fast_sum *out) {
+    DIR *d = opendir(dirpath);
+    int dfd;
+    bdu_fast_zero(out);
+    out->inodes = 1;
+    out->dirs = 1;
+    if (d == (DIR *)0) {
+        cli_perror_path("bdu", dirpath);
+        out->errors++;
+        return;
+    }
+    dfd = dirfd(d);
+#if defined(__APPLE__)
+    {
+        struct attrlist alist;
+        char bulkbuf[65536] __attribute__((aligned(8)));
+        bdu_bulk_attrs(&alist);
+        for (;;) {
+            int n = getattrlistbulk(dfd, &alist, bulkbuf, sizeof(bulkbuf), 0);
+            int i;
+            char *p;
+            if (n <= 0)
+                break;
+            p = bulkbuf;
+            for (i = 0; i < n; i++) {
+                bdu_bulk_ent *be = (bdu_bulk_ent *)p;
+                const char *name = (const char *)&be->name +
+                                   be->name.attr_dataoffset;
+                char child[PATH_MAX];
+                int is_dir = be->objtype == VDIR ? 1 : 0;
+                int is_link = be->objtype == VLNK ? 1 : 0;
+                p += be->length;
+                if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
+                    continue;
+                if (cli_join_path(dirpath, name, child, sizeof(child)) != 0)
+                    continue;
+                if (bdu_fast_excluded(ctx->opts, name, child))
+                    continue;
+                if (is_dir) {
+                    bdu_fast_sum sub;
+                    bdu_fast_scan_dir(ctx, child, &sub);
+                    bdu_fast_merge(out, &sub);
+                } else if (be->objtype == VREG || is_link) {
+                    struct stat lst = {0};
+                    lst.st_dev = be->devid;
+                    lst.st_ino = (ino_t)be->fileid;
+                    lst.st_size = (off_t)be->datalength;
+                    lst.st_blocks = (blkcnt_t)(be->allocsize / 512);
+                    bdu_fast_add_file(ctx, &lst, out, is_link, 1);
+                } else {
+                    struct stat lst = {0};
+                    if (fstatat(dfd, name, &lst, AT_SYMLINK_NOFOLLOW) != 0) {
+                        cli_perror_path("bdu", child);
+                        out->errors++;
+                        continue;
+                    }
+                    if (S_ISDIR(lst.st_mode)) {
+                        bdu_fast_sum sub;
+                        bdu_fast_scan_dir(ctx, child, &sub);
+                        bdu_fast_merge(out, &sub);
+                    } else {
+                        bdu_fast_add_file(ctx, &lst, out,
+                                          S_ISLNK(lst.st_mode) ? 1 : 0, 1);
+                    }
+                }
+            }
+        }
+    }
+#else
+    {
+        struct dirent *ent;
+        while ((ent = readdir(d)) != (struct dirent *)0) {
+            const char *name = ent->d_name;
+            char child[PATH_MAX];
+            struct stat lst = {0};
+            int is_dir = 0;
+            int is_link = 0;
+            if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
+                continue;
+            if (cli_join_path(dirpath, name, child, sizeof(child)) != 0)
+                continue;
+            if (bdu_fast_excluded(ctx->opts, name, child))
+                continue;
+#if defined(DT_DIR) && defined(DT_REG) && defined(DT_LNK)
+            if (ent->d_type == DT_DIR)
+                is_dir = 1;
+            else if (ent->d_type == DT_LNK)
+                is_link = 1;
+#endif
+            if (!is_dir) {
+                if (fstatat(dfd, name, &lst, AT_SYMLINK_NOFOLLOW) != 0) {
+                    cli_perror_path("bdu", child);
+                    out->errors++;
+                    continue;
+                }
+                is_link = S_ISLNK(lst.st_mode) ? 1 : 0;
+                is_dir = S_ISDIR(lst.st_mode) ? 1 : 0;
+            }
+            if (is_dir) {
+                bdu_fast_sum sub;
+                bdu_fast_scan_dir(ctx, child, &sub);
+                bdu_fast_merge(out, &sub);
+            } else {
+                bdu_fast_add_file(ctx, &lst, out, is_link, 1);
+            }
+        }
+    }
+#endif
+    closedir(d);
+}
+
+static void *bdu_fast_worker(void *p) {
+    bdu_fast_task *task = (bdu_fast_task *)p;
+    for (;;) {
+        size_t i = __atomic_fetch_add(task->next, 1u, __ATOMIC_RELAXED);
+        if (i >= task->count)
+            break;
+        bdu_fast_scan_dir(task->ctx, task->paths[i], &task->sums[i]);
+    }
+    return p;
+}
+
+typedef struct bdu_root_dir_list {
+    char *items[2048];
+    size_t count;
+} bdu_root_dir_list;
+
+static void bdu_fast_root_add_dir(bdu_root_dir_list *dl, const char *child) {
+    size_t nl;
+    char *copy;
+    if (dl->count >= 2048u)
+        return;
+    nl = strlen(child);
+    copy = (char *)malloc(nl + 1u);
+    if (copy == (char *)0)
+        return;
+    memcpy(copy, child, nl + 1u);
+    dl->items[dl->count++] = copy;
+}
+
+static void bdu_fast_scan_root_dir(bdu_fast_ctx *ctx, const char *root,
+                                   bdu_fast_sum *out) {
+    DIR *d = opendir(root);
+    int dfd;
+    bdu_root_dir_list dl;
+    bdu_fast_sum sums[2048];
+    bdu_fast_zero(out);
+    dl.count = 0;
+    out->inodes = 1;
+    out->dirs = 1;
+    if (d == (DIR *)0) {
+        cli_perror_path("bdu", root);
+        out->errors++;
+        return;
+    }
+    dfd = dirfd(d);
+#if defined(__APPLE__)
+    {
+        struct attrlist alist;
+        char bulkbuf[65536] __attribute__((aligned(8)));
+        bdu_bulk_attrs(&alist);
+        for (;;) {
+            int n = getattrlistbulk(dfd, &alist, bulkbuf, sizeof(bulkbuf), 0);
+            int i;
+            char *p;
+            if (n <= 0)
+                break;
+            p = bulkbuf;
+            for (i = 0; i < n; i++) {
+                bdu_bulk_ent *be = (bdu_bulk_ent *)p;
+                const char *name = (const char *)&be->name +
+                                   be->name.attr_dataoffset;
+                char child[PATH_MAX];
+                int is_dir = be->objtype == VDIR ? 1 : 0;
+                int is_link = be->objtype == VLNK ? 1 : 0;
+                p += be->length;
+                if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
+                    continue;
+                if (cli_join_path(root, name, child, sizeof(child)) != 0)
+                    continue;
+                if (bdu_fast_excluded(ctx->opts, name, child))
+                    continue;
+                if (is_dir) {
+                    if (dl.count >= 2048u) {
+                        bdu_fast_sum sub;
+                        bdu_fast_scan_dir(ctx, child, &sub);
+                        bdu_fast_merge(out, &sub);
+                    } else {
+                        bdu_fast_root_add_dir(&dl, child);
+                    }
+                } else if (be->objtype == VREG || is_link) {
+                    struct stat lst = {0};
+                    lst.st_dev = be->devid;
+                    lst.st_ino = (ino_t)be->fileid;
+                    lst.st_size = (off_t)be->datalength;
+                    lst.st_blocks = (blkcnt_t)(be->allocsize / 512);
+                    bdu_fast_add_file(ctx, &lst, out, is_link, 1);
+                } else {
+                    struct stat lst = {0};
+                    if (fstatat(dfd, name, &lst, AT_SYMLINK_NOFOLLOW) != 0) {
+                        cli_perror_path("bdu", child);
+                        out->errors++;
+                        continue;
+                    }
+                    if (S_ISDIR(lst.st_mode)) {
+                        bdu_fast_root_add_dir(&dl, child);
+                    } else {
+                        bdu_fast_add_file(ctx, &lst, out,
+                                          S_ISLNK(lst.st_mode) ? 1 : 0, 1);
+                    }
+                }
+            }
+        }
+    }
+#else
+    {
+        struct dirent *ent;
+        while ((ent = readdir(d)) != (struct dirent *)0) {
+            const char *name = ent->d_name;
+            char child[PATH_MAX];
+            struct stat lst = {0};
+            int is_dir = 0;
+            int is_link = 0;
+            if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
+                continue;
+            if (cli_join_path(root, name, child, sizeof(child)) != 0)
+                continue;
+            if (bdu_fast_excluded(ctx->opts, name, child))
+                continue;
+#if defined(DT_DIR) && defined(DT_REG) && defined(DT_LNK)
+            if (ent->d_type == DT_DIR)
+                is_dir = 1;
+            else if (ent->d_type == DT_LNK)
+                is_link = 1;
+#endif
+            if (!is_dir) {
+                if (fstatat(dfd, name, &lst, AT_SYMLINK_NOFOLLOW) != 0) {
+                    cli_perror_path("bdu", child);
+                    out->errors++;
+                    continue;
+                }
+                is_link = S_ISLNK(lst.st_mode) ? 1 : 0;
+                is_dir = S_ISDIR(lst.st_mode) ? 1 : 0;
+            }
+            if (is_dir) {
+                bdu_fast_root_add_dir(&dl, child);
+            } else {
+                bdu_fast_add_file(ctx, &lst, out, is_link, 1);
+            }
+        }
+    }
+#endif
+    closedir(d);
+    if (dl.count > 0u) {
+        if (dl.count >= 8u) {
+            long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+            size_t threads = ncpu >= 2 ? (size_t)ncpu : 1u;
+            size_t t;
+            size_t next = 0;
+            pthread_t tids[8];
+            bdu_fast_task tasks[8];
+            if (threads > 8u)
+                threads = 8u;
+            if (threads > dl.count)
+                threads = dl.count;
+            for (t = 0; t < threads; t++) {
+                tasks[t].ctx = ctx;
+                tasks[t].paths = dl.items;
+                tasks[t].sums = sums;
+                tasks[t].count = dl.count;
+                tasks[t].next = &next;
+            }
+            for (t = 0; t + 1u < threads; t++)
+                (void)pthread_create(&tids[t], (pthread_attr_t *)0,
+                                     bdu_fast_worker, &tasks[t]);
+            bdu_fast_worker(&tasks[threads - 1u]);
+            for (t = 0; t + 1u < threads; t++)
+                (void)pthread_join(tids[t], (void **)0);
+        } else {
+            size_t i;
+            for (i = 0; i < dl.count; i++)
+                bdu_fast_scan_dir(ctx, dl.items[i], &sums[i]);
+        }
+        {
+            size_t i;
+            for (i = 0; i < dl.count; i++)
+                bdu_fast_merge(out, &sums[i]);
+        }
+    }
+    {
+        size_t i;
+        for (i = 0; i < dl.count; i++)
+            free(dl.items[i]);
+    }
+}
+
+static int bdu_fast_summary(BduOptions *o) {
+    InodeSet inodes = InodeSet();
+    bdu_fast_ctx ctx;
+    size_t nroots = o->paths.size();
+    bdu_fast_sum *sums = (bdu_fast_sum *)calloc(nroots > 0u ? nroots : 1u,
+                                                sizeof(bdu_fast_sum));
+    int *is_dirs = (int *)calloc(nroots > 0u ? nroots : 1u, sizeof(int));
+    unsigned long long total_value = 0;
+    unsigned long long block_size = 1024;
+    int failed = 0;
+    size_t i;
+    inodes.init();
+    ctx.opts = o;
+    ctx.inodes = &inodes;
+    pthread_mutex_init(&ctx.lock, (pthread_mutexattr_t *)0);
+    for (i = 0; i < nroots; i++) {
+        const char *path = o->paths.at(i);
+        struct stat lst = {0};
+        if (lstat(path, &lst) != 0) {
+            cli_perror_path("bdu", path);
+            sums[i].errors = 1;
+            failed = 1;
+            continue;
+        }
+        if (S_ISDIR(lst.st_mode)) {
+            is_dirs[i] = 1;
+            bdu_fast_scan_root_dir(&ctx, path, &sums[i]);
+        } else {
+            bdu_fast_zero(&sums[i]);
+            if (S_ISLNK(lst.st_mode))
+                bdu_fast_add_file(&ctx, &lst, &sums[i], 1, 0);
+            else
+                bdu_fast_add_file(&ctx, &lst, &sums[i], 0, 0);
+        }
+    }
+    if (o->block_b)
+        block_size = 1;
+    else if (o->block_k)
+        block_size = 1024;
+    else if (o->block_m)
+        block_size = 1024ull * 1024ull;
+    else if (o->block_size_set)
+        block_size = o->block_size;
+    for (i = 0; i < nroots; i++) {
+        char value_buf[64];
+        unsigned long long value;
+        if (o->inodes_mode)
+            value = sums[i].inodes;
+        else if (o->separate_dirs && is_dirs[i])
+            value = sums[i].sep;
+        else
+            value = o->chosen_apparent() ? sums[i].app : sums[i].disk;
+        if (o->threshold_set) {
+            if (o->threshold_sign < 0) {
+                if (value > o->threshold_value)
+                    continue;
+            } else if (value < o->threshold_value) {
+                continue;
+            }
+        }
+        if (o->min_bytes_set && value < o->min_bytes)
+            continue;
+        if (o->human) {
+            bdu_human_gnu(value, o->si, value_buf, sizeof(value_buf));
+        } else if (o->inodes_mode) {
+            snprintf(value_buf, sizeof(value_buf), "%llu", value);
+        } else {
+            unsigned long long blocks = bdu_ceildiv(value, block_size);
+            snprintf(value_buf, sizeof(value_buf), "%llu", blocks);
+        }
+        printf("%s\t%s\n", value_buf, o->paths.at(i));
+        total_value += value;
+    }
+    if (o->total) {
+        char value_buf[64];
+        if (o->human)
+            bdu_human_gnu(total_value, o->si, value_buf, sizeof(value_buf));
+        else if (o->inodes_mode)
+            snprintf(value_buf, sizeof(value_buf), "%llu", total_value);
+        else {
+            unsigned long long blocks = bdu_ceildiv(total_value, block_size);
+            snprintf(value_buf, sizeof(value_buf), "%llu", blocks);
+        }
+        printf("%s\ttotal\n", value_buf);
+    }
+    pthread_mutex_destroy(&ctx.lock);
+    free(sums);
+    free(is_dirs);
+    inodes.drop();
+    return failed ? 1 : 0;
+}
+
+static int bdu_fast_eligible(BduOptions *o) {
+    if (!o->summarize)
+        return 0;
+    if (o->json_mode || o->paths_only || o->print0 || o->flat_mode)
+        return 0;
+    if (!bdu_is_gnu_mode(o))
+        return 0;
+    if (o->follow != 0 || o->time_mode || o->exclude_caches ||
+        o->one_fs || o->exclude_kernfs)
+        return 0;
+    if (!o->chosen_apparent() && !o->inodes_mode)
+        return 0;
+    return 1;
+}
+
 static int bdu_parse_args(BduOptions *o, int argc, char **argv) {
     int i = 1;
     while (i < argc) {
@@ -1440,6 +2014,11 @@ int main(int argc, char **argv) {
     if (rc != 0) {
         fprintf(stderr, "bdu: invalid option value\n");
         return 2;
+    }
+    if (bdu_fast_eligible(&opts)) {
+        int frc = bdu_fast_summary(&opts);
+        opts.drop();
+        return frc;
     }
     scanner.set_options(&opts);
     scanner.run();

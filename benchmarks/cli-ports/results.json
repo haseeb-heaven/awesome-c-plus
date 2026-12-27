@@ -1,5 +1,107 @@
 [
   {
+    "port": "cgrep",
+    "blood_tool": "bgrep",
+    "blood_version": "bgrep 0.1.9",
+    "workload": {
+      "args": [
+        "--no-heading",
+        "-n",
+        "-F",
+        "needle_7f3a",
+        "tree"
+      ],
+      "verify": "stdout",
+      "sort_lines": true
+    },
+    "blood_path": "/Users/haseeb-mir/.capy/work/blood-bin/bgrep-0.1.9/bgrep",
+    "cplus_path": "/Users/haseeb-mir/.capy/worktrees/jam_01MAVQQ88GPE8RHFBEDKVSJJWR/repo/apps/cgrep/bin/cgrep",
+    "blood_bytes": 4004480,
+    "cplus_bytes": 155944,
+    "ok": true,
+    "digest_blood": "f50f56b55cc2d65b9c63497da0fec247fbcdeaf4f05693ab77e6ccb944a4e1b6",
+    "digest_cplus": "f50f56b55cc2d65b9c63497da0fec247fbcdeaf4f05693ab77e6ccb944a4e1b6",
+    "expected": "f50f56b55cc2d65b9c63497da0fec247fbcdeaf4f05693ab77e6ccb944a4e1b6",
+    "digest": "f50f56b55cc2d65b9c63497da0fec247fbcdeaf4f05693ab77e6ccb944a4e1b6",
+    "repeats": 41,
+    "blood_ms": 21.649,
+    "cplus_ms": 22.145,
+    "ratio": 1.023,
+    "blood_rss_kb": 5584.0,
+    "cplus_rss_kb": 3072.0,
+    "blood_min_ms": 10.765,
+    "cplus_min_ms": 13.178,
+    "blood_max_ms": 35.891,
+    "cplus_max_ms": 38.322
+  },
+  {
+    "port": "cfd",
+    "blood_tool": "bfd",
+    "blood_version": "bfd 0.1.5",
+    "workload": {
+      "args": [
+        "--type",
+        "f",
+        "--no-ignore",
+        "file_.*\\.log$",
+        "tree"
+      ],
+      "verify": "stdout",
+      "sort_lines": true
+    },
+    "blood_path": "/Users/haseeb-mir/.capy/work/blood-bin/bfd-0.1.5/bfd",
+    "cplus_path": "/Users/haseeb-mir/.capy/worktrees/jam_01MAVQQ88GPE8RHFBEDKVSJJWR/repo/apps/cfd/bin/cfd",
+    "blood_bytes": 1599088,
+    "cplus_bytes": 137216,
+    "ok": true,
+    "digest_blood": "0a5670dd3704fa1d3161595953f85672b4ba6ed6f0e02971117c477427338d07",
+    "digest_cplus": "0a5670dd3704fa1d3161595953f85672b4ba6ed6f0e02971117c477427338d07",
+    "expected": "0a5670dd3704fa1d3161595953f85672b4ba6ed6f0e02971117c477427338d07",
+    "digest": "0a5670dd3704fa1d3161595953f85672b4ba6ed6f0e02971117c477427338d07",
+    "repeats": 41,
+    "blood_ms": 10.83,
+    "cplus_ms": 9.774,
+    "ratio": 0.903,
+    "blood_rss_kb": 4000.0,
+    "cplus_rss_kb": 2096.0,
+    "blood_min_ms": 5.951,
+    "cplus_min_ms": 4.753,
+    "blood_max_ms": 28.829,
+    "cplus_max_ms": 22.261
+  },
+  {
+    "port": "cdu",
+    "blood_tool": "bdu",
+    "blood_version": "bdu 0.1.3",
+    "workload": {
+      "args": [
+        "--apparent",
+        "-s",
+        "tree"
+      ],
+      "verify": "stdout"
+    },
+    "blood_path": "/Users/haseeb-mir/.capy/work/blood-bin/bdu-0.1.3/bdu",
+    "cplus_path": "/Users/haseeb-mir/.capy/worktrees/jam_01MAVQQ88GPE8RHFBEDKVSJJWR/repo/apps/cdu/bin/cdu",
+    "blood_bytes": 1351088,
+    "cplus_bytes": 136832,
+    "ok": true,
+    "digest_blood": "79dbf964ea5b9466b3b62bc1bc1631a78a5469b9f724c57bb4e32dd0e85e495f",
+    "digest_cplus": "79dbf964ea5b9466b3b62bc1bc1631a78a5469b9f724c57bb4e32dd0e85e495f",
+    "expected": "79dbf964ea5b9466b3b62bc1bc1631a78a5469b9f724c57bb4e32dd0e85e495f",
+    "digest": "79dbf964ea5b9466b3b62bc1bc1631a78a5469b9f724c57bb4e32dd0e85e495f",
+    "repeats": 41,
+    "blood_ms": 10.118,
+    "cplus_ms": 8.922,
+    "ratio": 0.882,
+    "blood_rss_kb": 3488.0,
+    "cplus_rss_kb": 2112.0,
+    "blood_min_ms": 5.843,
+    "cplus_min_ms": 5.27,
+    "blood_max_ms": 18.624,
+    "cplus_max_ms": 20.083
+  },
+  {
     "port": "ctools",
     "blood_tool": "blood-tools",
     "blood_version": "blood-tools 0.2.1",

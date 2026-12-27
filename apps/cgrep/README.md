@@ -88,15 +88,15 @@ Digest-checked against Blood `bgrep 0.1.9` on the same generated corpus by
 | Binary | Bytes |
 | --- | ---: |
 | Blood bgrep 0.1.9 (`bgrep`) | 4,004,480 |
-| C+ `cgrep` | 137,960 (0.03x) |
+| C+ `cgrep` | 155,944 (0.04x) |
 
 Workload: `bgrep --no-heading -n -F needle_7f3a tree` — output SHA-256
 `f50f56b55cc2d65b9c63497da0fec247fbcdeaf4f05693ab77e6ccb944a4e1b6` (identical for Blood and C+).
 
 | Metric | Blood | C+ | C+ / Blood |
 | --- | ---: | ---: | ---: |
-| Median wall time | 15.10 ms | 23.62 ms | 1.56x slower |
-| Peak RSS | 5,584 KiB | 4,576 KiB | 0.82x |
-| Binary size | 4,004,480 bytes | 137,960 bytes | 0.03x |
+| Median wall time | 21.65 ms | 22.15 ms | 1.02x slower |
+| Peak RSS | 5,584 KiB | 3,072 KiB | 0.55x |
+| Binary size | 4,004,480 bytes | 155,944 bytes | 0.04x |
 
-Measured on this Apple Silicon MacBook Pro (macOS arm64), median of 11 end-to-end process runs.
+Measured on this Apple Silicon MacBook Pro (macOS arm64), median of 41 end-to-end process runs (host was sharing CPU with other builds, so sub-millisecond work differences are noise-dominated).
