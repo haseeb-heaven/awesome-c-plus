@@ -508,10 +508,19 @@ def normalize_for_check(text: str) -> dict:
     return data
 
 
+def safe_output_path(raw: str) -> Path:
+    """Resolve an output path and refuse anything outside the repository."""
+    candidate = Path(raw)
+    resolved = (candidate if candidate.is_absolute() else ROOT / candidate).resolve()
+    if resolved != ROOT and ROOT not in resolved.parents:
+        raise SystemExit(f"refusing to write outside the repository: {raw}")
+    return resolved
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--output", default=str(SBOM_PATH), help="CycloneDX JSON output path")
-    ap.add_argument("--licence-output", default=str(LICENCE_PATH), help="licence inventory markdown path")
+    ap.add_argument("--output", default=str(SBOM_PATH), help="CycloneDX JSON output path (inside the repo)")
+    ap.add_argument("--licence-output", default=str(LICENCE_PATH), help="licence inventory markdown path (inside the repo)")
     ap.add_argument("--check", action="store_true", help="verify committed files match a fresh generation")
     ap.add_argument("--stdout", action="store_true", help="print the SBOM JSON to stdout and write nothing")
     args = ap.parse_args()
@@ -519,6 +528,8 @@ def main() -> int:
     sbom, project_rows = build_sbom()
     sbom_text = json.dumps(sbom, indent=2, ensure_ascii=False) + "\n"
     licence_text = licence_inventory(sbom, project_rows)
+    out = safe_output_path(args.output)
+    lic_out = safe_output_path(args.licence_output)
 
     if args.stdout:
         sys.stdout.write(sbom_text)
@@ -527,11 +538,11 @@ def main() -> int:
     if args.check:
         changed = []
         for path, expected, is_json in (
-            (Path(args.output), sbom_text, True),
-            (Path(args.licence_output), licence_text, False),
+            (out, sbom_text, True),
+            (lic_out, licence_text, False),
         ):
             if not path.is_file():
-                changed.append(f"missing: {path.relative_to(ROOT) if path.is_relative_to(ROOT) else path}")
+                changed.append(f"missing: {path.relative_to(ROOT)}")
                 continue
             current = path.read_text()
             if is_json:
@@ -539,7 +550,7 @@ def main() -> int:
             else:
                 same = current == expected
             if not same:
-                changed.append(f"stale: {path.relative_to(ROOT) if path.is_relative_to(ROOT) else path}")
+                changed.append(f"stale: {path.relative_to(ROOT)}")
         if changed:
             for line in changed:
                 print(line, file=sys.stderr)
@@ -548,16 +559,14 @@ def main() -> int:
         print(f"SBOM and licence inventory are up to date ({len(project_rows)} projects)")
         return 0
 
-    out = Path(args.output)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(sbom_text)
 
-    lic_out = Path(args.licence_output)
     lic_out.parent.mkdir(parents=True, exist_ok=True)
     lic_out.write_text(licence_text)
 
-    print(f"wrote {out.relative_to(ROOT) if out.is_relative_to(ROOT) else out}")
-    print(f"wrote {lic_out.relative_to(ROOT) if lic_out.is_relative_to(ROOT) else lic_out}")
+    print(f"wrote {out.relative_to(ROOT)}")
+    print(f"wrote {lic_out.relative_to(ROOT)}")
     print(
         f"{len(project_rows)} projects, {sum(1 for c in sbom['components'] if c['type'] == 'library')} third-party libraries"
     )
