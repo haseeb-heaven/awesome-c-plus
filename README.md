@@ -2,7 +2,7 @@
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 ![C+](https://img.shields.io/badge/C%2B-v0.4.0--alpha-6e40c9.svg)
-![Projects: 75](https://img.shields.io/badge/projects-75-brightgreen.svg)
+![Projects: 76](https://img.shields.io/badge/projects-76-brightgreen.svg)
 
 ![Release: v1.0.0](https://img.shields.io/badge/release-v1.0.0-blue.svg)
 ![Platform: macOS arm64 release | Linux and Windows source](https://img.shields.io/badge/platform-macOS%20release%20%7C%20Linux%20%26%20Windows%20source-lightgrey.svg)
@@ -13,7 +13,7 @@ supported patterns (experimental alpha; **not memory-safe in every situation**)
 from [haseeb-heaven/c-plus](https://github.com/haseeb-heaven/c-plus). See
 [Safety guarantees](#safety-guarantees) below.
 
-Every project here is a real, working implementation, not a stub. 72 of 75
+Every project here is a real, working implementation, not a stub. 73 of 76
 projects ship a committed release build, an end-to-end test suite, a measured
 benchmark and screenshots; the three browser-only WASM games (`maze-3d`,
 `retro-maze-3d`, `snake`) ship the WASM build and README only, and `cedit` has
@@ -115,7 +115,7 @@ by default.
 
 In this showcase:
 
-- 51 of 75 `build.sh` scripts pass `--no-werror` (unverified-operation
+- 52 of 76 `build.sh` scripts pass `--no-werror` (unverified-operation
   diagnostics are warnings there), 36 pass `--default`, and **none** uses
   `--strict`.
 - Six macOS applications include Objective-C shims (3,479 lines) compiled by
@@ -139,7 +139,7 @@ probes behind it.
   checks and a static analyser on top of C, and still compiles through the host
   Clang/LLVM backend to native binaries. It is a pragmatic step up from C, not
   a borrow-checked language — see [Safety guarantees](#safety-guarantees).
-- **Built for real apps, not just demos.** These 75 projects exercise the
+- **Built for real apps, not just demos.** These 76 projects exercise the
   language across parsers, databases, servers, TUIs, native macOS apps, games
   and WebAssembly — with numbers to prove they hold up.
 - **Optional zero-heap stdlib.** When you want C++-style containers
@@ -163,9 +163,9 @@ The benchmark harness is [`benchmarks/cli-ports/`](benchmarks/cli-ports/README.m
 
 ## Projects & screenshots
 
-75 projects — 68 under `apps/` and 7 under `games/`. Every card links to the
+76 projects — 69 under `apps/` and 7 under `games/`. Every card links to the
 project README and shows its screenshot beside the one-line description and
-headline benchmark verdict (full numbers in [Benchmarks](#benchmarks)). 72 of
+headline benchmark verdict (full numbers in [Benchmarks](#benchmarks)). 73 of
 them ship a committed macOS release build, tests and screenshots; the three
 browser-only WASM games (`maze-3d`, `retro-maze-3d`, `snake`) ship the WASM
 build and README only, and `cedit` has no benchmark table.
@@ -221,6 +221,7 @@ build and README only, and `cedit` has no benchmark table.
 | **[apps/cgit](apps/cgit/README.md)** — Git-compatible version control in Modern C+: SHA-1 objects, packfiles, v2 index, diff, 3-way merge, clone/push/pull<br><sub>add 100 files · **C+ faster 9.2x**</sub> | <img src="docs/screenshots/cgit/session.png" width="360" alt="cgit screenshot"> |
 | **[apps/cformat](apps/cformat/README.md)** — Token-based C+ source formatter: K&R/Allman braces, spacing, width wrapping, alignment, `--check`/`--diff`/in-place, `// fmt off`<br><sub>Format 4,083-line C+ corpus · **C+ faster 22x**</sub> | <img src="docs/screenshots/cformat/session.png" width="360" alt="cformat screenshot"> |
 | **[apps/catatui](apps/catatui/README.md)** — Terminal UI toolkit with a double-buffered cell grid<br><sub>200x60 frame diff, 2,000 frames · **C+ faster 1.6x**</sub> | <img src="docs/screenshots/catatui/dashboard.png" width="360" alt="catatui screenshot"> |
+| **[apps/cpm](apps/cpm/README.md)** — Package manager for C+: `cplus.json` manifest, semver resolution with backtracking, `cplus.lock` with SHA-256 integrity, local + HTTP registries, verified `vendor/cache` installs, pack/publish, explain<br><sub>Resolve 250-package registry · **C+ faster 4.9x**</sub> | <img src="docs/screenshots/cpm/session.png" width="360" alt="cpm screenshot"> |
 | **[apps/cpip](apps/cpip/README.md)** — Fast pip-like installer using a local wheel cache<br><sub>Install 3.74 MB wheel, warm cache · **C+ faster 1.4x**</sub> | <img src="docs/screenshots/cpip/session.png" width="360" alt="cpip screenshot"> |
 | **[apps/uq](apps/uq/README.md)** — Zero-dependency YAML / JSON / XML / TOML converter<br><sub>Convert 13 MB JSON to JSON · **C+ faster 1.4x**</sub> | <img src="docs/screenshots/uq/session.png" width="360" alt="uq screenshot"> |
 | **[apps/cgrep](apps/cgrep/README.md)** — rg-compatible recursive search in Modern C+ (port of Blood bgrep)<br><sub>Literal search 10 MiB tree · **C+ slower 1.6x**</sub> | <img src="docs/screenshots/cgrep/session.png" width="360" alt="cgrep screenshot"> |
@@ -368,6 +369,7 @@ table, method and baseline details.
 | **[cpip](benchmarks/cpip/results.md)** | Install 3.74 MB wheel, warm cache | 0.083 | 0.060 | C+ faster 1.4x |
 | **[cplus-anything](benchmarks/cplus-anything/results.md)** | Scan 120-file Python tree | 0.009 | 0.031 | C+ slower 3.4x |
 | **[cplusdb](benchmarks/cplusdb/results.md)** | Stage 200 records | 5.06 | 23.0 | C+ slower 4.5x |
+| **[cpm](benchmarks/cpm/results.md)** | Resolve 250-package registry | 0.0464 | 0.00940 | C+ faster 4.9x |
 | **[cpostman](benchmarks/cpostman/results.md)** | Send one request end-to-end | 0.016 | 0.028 | C+ slower 1.8x |
 | **[cprometheus](benchmarks/cprometheus/results.md)** | Parse exposition of 10,000 samples | 2.40 | 0.218 | C+ faster 11x |
 | **[cpython](benchmarks/cpython/results.md)** | Parse 793-line Python file | 0.00349 | 0.00226 | C+ faster 1.5x |

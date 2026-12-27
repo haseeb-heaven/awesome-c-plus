@@ -1,0 +1,465 @@
+/* cpm — model.hp: manifest (cplus.json), lockfile (cplus.lock) and
+ * registry index structures. */
+#ifndef CPM_MODEL_HP
+#define CPM_MODEL_HP
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "json.hp"
+#include "semver.hp"
+#include "sha256.hp"
+#include "util.hp"
+
+#define CPM_MAX_DEPS 64
+#define CPM_MAX_LIBS 16
+
+typedef struct DepSpec {
+    char name[64];
+    char range[64];
+} DepSpec;
+
+typedef struct Manifest {
+    char name[64];
+    char version[32];
+    char description[256];
+    char registry[512];
+    DepSpec deps[CPM_MAX_DEPS];
+    int ndeps;
+    char include_dir[128];
+    char libs[CPM_MAX_LIBS][64];
+    int nlibs;
+    char raw_sha[80];
+} Manifest;
+
+typedef struct LockPkg {
+    char name[64];
+    char version[32];
+    char source[512];
+    char integrity[128];
+    DepSpec deps[CPM_MAX_DEPS];
+    int ndeps;
+} LockPkg;
+
+typedef struct Lockfile {
+    int lockfile_version;
+    char manifest_hash[80];
+    LockPkg *pkgs;
+    int npkgs;
+    int cap;
+} Lockfile;
+
+typedef struct RegVersion {
+    char version[32];
+    char tarball[512];
+    char integrity[128];
+    DepSpec deps[CPM_MAX_DEPS];
+    int ndeps;
+} RegVersion;
+
+typedef struct RegPackage {
+    char name[64];
+    char description[256];
+    RegVersion *vers;
+    int nvers;
+    int cap;
+} RegPackage;
+
+typedef struct Registry {
+    RegPackage *pkgs;
+    int npkgs;
+    int cap;
+} Registry;
+
+static void deps_from_json(const JVal *deps, DepSpec *out, int max, int *count) {
+    *count = 0;
+    if (!deps || deps->type != J_OBJ)
+        return;
+    for (int i = 0; i < deps->n && *count < max; i++) {
+        const JVal *v = deps->vals[i];
+        const char *range = nullptr;
+        if (v && v->type == J_STR) {
+            range = v->str;
+        } else if (v && v->type == J_OBJ) {
+            const char *rv = jstr(jobj_get(v, "version"));
+            if (rv)
+                range = rv;
+        }
+        if (!range || range[0] == '\0')
+            range = "*";
+        DepSpec *d = out + *count;
+        cpm_copy(d->name, sizeof(d->name), deps->keys[i]);
+        cpm_copy(d->range, sizeof(d->range), range);
+        (*count)++;
+    }
+}
+
+static JVal *deps_to_json(const DepSpec *deps, int ndeps) {
+    JVal *o = jnew_obj();
+    const DepSpec *d = deps;
+    for (int i = 0; i < ndeps; i++, d++)
+        jobj_set(o, d->name, jnew_str(d->range));
+    return o;
+}
+
+static JVal *manifest_to_json(const Manifest *m) {
+    JVal *o = jnew_obj();
+    jobj_set(o, "name", jnew_str(m->name));
+    jobj_set(o, "version", jnew_str(m->version));
+    if (m->description[0])
+        jobj_set(o, "description", jnew_str(m->description));
+    if (m->registry[0])
+        jobj_set(o, "registry", jnew_str(m->registry));
+    jobj_set(o, "dependencies", deps_to_json(m->deps, m->ndeps));
+    if (m->include_dir[0] && strcmp(m->include_dir, "include") != 0)
+        jobj_set(o, "include", jnew_str(m->include_dir));
+    if (m->nlibs > 0) {
+        JVal *a = jnew_arr();
+        for (int i = 0; i < m->nlibs; i++)
+            jarr_push(a, jnew_str(m->libs[i]));
+        jobj_set(o, "libs", a);
+    }
+    return o;
+}
+
+static void manifest_init(Manifest *m) {
+    memset(m, 0, sizeof(*m));
+    cpm_copy(m->version, sizeof(m->version), "0.1.0");
+    cpm_copy(m->include_dir, sizeof(m->include_dir), "include");
+}
+
+static int manifest_from_json(const JVal *root, Manifest *m, char *err, size_t errcap) {
+    manifest_init(m);
+    if (!root || root->type != J_OBJ) {
+        cpm_copy(err, errcap, "manifest must be a JSON object");
+        return 0;
+    }
+    const char *name = jstr(jobj_get(root, "name"));
+    const char *version = jstr(jobj_get(root, "version"));
+    if (!name || !name[0]) {
+        cpm_copy(err, errcap, "manifest is missing \"name\"");
+        return 0;
+    }
+    if (!version || !version[0]) {
+        cpm_copy(err, errcap, "manifest is missing \"version\"");
+        return 0;
+    }
+    cpm_copy(m->name, sizeof(m->name), name);
+    cpm_copy(m->version, sizeof(m->version), version);
+    const char *desc = jstr(jobj_get(root, "description"));
+    if (desc)
+        cpm_copy(m->description, sizeof(m->description), desc);
+    const char *reg = jstr(jobj_get(root, "registry"));
+    if (reg)
+        cpm_copy(m->registry, sizeof(m->registry), reg);
+    const char *inc = jstr(jobj_get(root, "include"));
+    if (inc && inc[0])
+        cpm_copy(m->include_dir, sizeof(m->include_dir), inc);
+    deps_from_json(jobj_get(root, "dependencies"), m->deps, CPM_MAX_DEPS, &m->ndeps);
+    const JVal *libs = jobj_get(root, "libs");
+    if (libs && libs->type == J_ARR) {
+        for (int i = 0; i < libs->n && m->nlibs < CPM_MAX_LIBS; i++) {
+            const char *s = jstr(libs->items[i]);
+            if (s && s[0])
+                cpm_copy(m->libs[m->nlibs++], 64, s);
+        }
+    }
+    return 1;
+}
+
+static int manifest_load(const char *path, Manifest *m, char *err, size_t errcap) {
+    size_t len = 0;
+    char *data = cpm_read_file(path, &len);
+    if (!data) {
+        snprintf(err, errcap, "cannot read manifest: %s", path);
+        return 0;
+    }
+    char jerr[256];
+    JVal *root = jparse(data, jerr, sizeof(jerr));
+    if (!root) {
+        snprintf(err, errcap, "invalid manifest %s: %s", path, jerr);
+        cpm_free(data);
+        return 0;
+    }
+    int ok = manifest_from_json(root, m, err, errcap);
+    jfree(root);
+    if (ok) {
+        char hex[65];
+        cpm_sha256_hex(data, len, hex);
+        snprintf(m->raw_sha, sizeof(m->raw_sha), "sha256:%s", hex);
+    }
+    cpm_free(data);
+    return ok;
+}
+
+static int manifest_save(const char *path, const Manifest *m) {
+    JVal *root = manifest_to_json(m);
+    Buf b;
+    buf_init(&b);
+    jwrite(&b, root, 0);
+    buf_addc(&b, '\n');
+    jfree(root);
+    int ok = cpm_write_file(path, b.data, b.len);
+    buf_free(&b);
+    return ok;
+}
+
+static DepSpec *manifest_find_dep(Manifest *m, const char *name) {
+    for (int i = 0; i < m->ndeps; i++) {
+        if (strcmp(m->deps[i].name, name) == 0)
+            return &m->deps[i];
+    }
+    return nullptr;
+}
+
+static int manifest_remove_dep(Manifest *m, const char *name) {
+    for (int i = 0; i < m->ndeps; i++) {
+        if (strcmp(m->deps[i].name, name) == 0) {
+            for (int j = i; j + 1 < m->ndeps; j++)
+                m->deps[j] = m->deps[j + 1];
+            m->ndeps--;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* --- lockfile --- */
+
+static void lock_init(Lockfile *l) {
+    memset(l, 0, sizeof(*l));
+    l->lockfile_version = 1;
+}
+
+static void lock_free(Lockfile *l) {
+    cpm_free(l->pkgs);
+    l->pkgs = nullptr;
+    l->npkgs = 0;
+    l->cap = 0;
+}
+
+static LockPkg *lock_add(Lockfile *l) {
+    if (l->npkgs + 1 > l->cap) {
+        l->cap = l->cap ? l->cap * 2 : 8;
+        l->pkgs = (LockPkg *)cpm_xrealloc(l->pkgs, sizeof(LockPkg) * (size_t)l->cap);
+        if (!l->pkgs) {
+            fprintf(stderr, "cpm: out of memory\n");
+            exit(1);
+        }
+    }
+    LockPkg *p = &l->pkgs[l->npkgs++];
+    memset(p, 0, sizeof(*p));
+    return p;
+}
+
+static LockPkg *lock_find(Lockfile *l, const char *name) {
+    for (int i = 0; i < l->npkgs; i++) {
+        if (strcmp(l->pkgs[i].name, name) == 0)
+            return &l->pkgs[i];
+    }
+    return nullptr;
+}
+
+static int lockpkg_cmp(const void *a, const void *b) {
+    const LockPkg *pa = (const LockPkg *)a;
+    const LockPkg *pb = (const LockPkg *)b;
+    return strcmp(pa->name, pb->name);
+}
+
+static void lock_sort(Lockfile *l) {
+    if (l->npkgs > 1)
+        qsort(l->pkgs, (size_t)l->npkgs, sizeof(LockPkg), lockpkg_cmp);
+}
+
+static int lock_load(const char *path, Lockfile *l, char *err, size_t errcap) {
+    lock_init(l);
+    size_t len = 0;
+    char *data = cpm_read_file(path, &len);
+    if (!data) {
+        snprintf(err, errcap, "cannot read lockfile: %s", path);
+        return 0;
+    }
+    char jerr[256];
+    JVal *root = jparse(data, jerr, sizeof(jerr));
+    cpm_free(data);
+    if (!root) {
+        snprintf(err, errcap, "invalid lockfile %s: %s", path, jerr);
+        return 0;
+    }
+    const JVal *ver = jobj_get(root, "lockfile_version");
+    l->lockfile_version = (int)jnum(ver, 1);
+    const char *mh = jstr(jobj_get(root, "manifest_hash"));
+    if (mh)
+        cpm_copy(l->manifest_hash, sizeof(l->manifest_hash), mh);
+    const JVal *pkgs = jobj_get(root, "packages");
+    if (pkgs && pkgs->type == J_ARR) {
+        for (int i = 0; i < pkgs->n; i++) {
+            const JVal *o = pkgs->items[i];
+            if (!o || o->type != J_OBJ)
+                continue;
+            const char *name = jstr(jobj_get(o, "name"));
+            const char *version = jstr(jobj_get(o, "version"));
+            if (!name || !version)
+                continue;
+            LockPkg *p = lock_add(l);
+            cpm_copy(p->name, sizeof(p->name), name);
+            cpm_copy(p->version, sizeof(p->version), version);
+            const char *src = jstr(jobj_get(o, "source"));
+            if (src)
+                cpm_copy(p->source, sizeof(p->source), src);
+            const char *integ = jstr(jobj_get(o, "integrity"));
+            if (integ)
+                cpm_copy(p->integrity, sizeof(p->integrity), integ);
+            deps_from_json(jobj_get(o, "dependencies"), p->deps, CPM_MAX_DEPS, &p->ndeps);
+        }
+    }
+    jfree(root);
+    return 1;
+}
+
+static JVal *lock_to_json(const Lockfile *l) {
+    JVal *root = jnew_obj();
+    jobj_set(root, "lockfile_version", jnew_num(l->lockfile_version));
+    jobj_set(root, "manifest_hash", jnew_str(l->manifest_hash));
+    JVal *arr = jnew_arr();
+    for (int i = 0; i < l->npkgs; i++) {
+        const LockPkg *p = &l->pkgs[i];
+        JVal *o = jnew_obj();
+        jobj_set(o, "name", jnew_str(p->name));
+        jobj_set(o, "version", jnew_str(p->version));
+        jobj_set(o, "source", jnew_str(p->source));
+        jobj_set(o, "integrity", jnew_str(p->integrity));
+        jobj_set(o, "dependencies", deps_to_json(p->deps, p->ndeps));
+        jarr_push(arr, o);
+    }
+    jobj_set(root, "packages", arr);
+    return root;
+}
+
+static int lock_save(const char *path, const Lockfile *l) {
+    JVal *root = lock_to_json(l);
+    Buf b;
+    buf_init(&b);
+    jwrite(&b, root, 0);
+    buf_addc(&b, '\n');
+    jfree(root);
+    int ok = cpm_write_file(path, b.data, b.len);
+    buf_free(&b);
+    return ok;
+}
+
+/* --- registry index --- */
+
+static void registry_init(Registry *r) {
+    memset(r, 0, sizeof(*r));
+}
+
+static void registry_free(Registry *r) {
+    for (int i = 0; i < r->npkgs; i++)
+        cpm_free(r->pkgs[i].vers);
+    cpm_free(r->pkgs);
+    r->pkgs = nullptr;
+    r->npkgs = 0;
+    r->cap = 0;
+}
+
+static RegPackage *registry_find(Registry *r, const char *name) {
+    for (int i = 0; i < r->npkgs; i++) {
+        if (strcmp(r->pkgs[i].name, name) == 0)
+            return &r->pkgs[i];
+    }
+    return nullptr;
+}
+
+static int regversion_cmp_desc(const void *a, const void *b) {
+    const RegVersion *va = (const RegVersion *)a;
+    const RegVersion *vb = (const RegVersion *)b;
+    return semver_cmp_str(vb->version, va->version);
+}
+
+/* Returns the newest version entry of a package (or nullptr). */
+static RegVersion *regpackage_latest(RegPackage *p) {
+    if (!p || p->nvers == 0)
+        return nullptr;
+    RegVersion *best = &p->vers[0];
+    for (int i = 1; i < p->nvers; i++) {
+        if (semver_cmp_str(p->vers[i].version, best->version) > 0)
+            best = &p->vers[i];
+    }
+    return best;
+}
+
+static int registry_from_json(const JVal *root, Registry *r, char *err, size_t errcap) {
+    registry_init(r);
+    const JVal *pkgs = root ? jobj_get(root, "packages") : nullptr;
+    if (!pkgs || pkgs->type != J_OBJ) {
+        cpm_copy(err, errcap, "registry index is missing \"packages\"");
+        return 0;
+    }
+    for (int i = 0; i < pkgs->n; i++) {
+        const JVal *po = pkgs->vals[i];
+        if (!po || po->type != J_OBJ)
+            continue;
+        if (r->npkgs + 1 > r->cap) {
+            r->cap = r->cap ? r->cap * 2 : 8;
+            r->pkgs = (RegPackage *)cpm_xrealloc(r->pkgs, sizeof(RegPackage) * (size_t)r->cap);
+        }
+        RegPackage *p = &r->pkgs[r->npkgs++];
+        memset(p, 0, sizeof(*p));
+        cpm_copy(p->name, sizeof(p->name), pkgs->keys[i]);
+        const char *desc = jstr(jobj_get(po, "description"));
+        if (desc)
+            cpm_copy(p->description, sizeof(p->description), desc);
+        const JVal *versions = jobj_get(po, "versions");
+        if (!versions || versions->type != J_OBJ)
+            continue;
+        p->vers = (RegVersion *)calloc((size_t)versions->n, sizeof(RegVersion));
+        for (int j = 0; j < versions->n; j++) {
+            const JVal *vo = versions->vals[j];
+            if (!vo || vo->type != J_OBJ)
+                continue;
+            RegVersion *rv = &p->vers[p->nvers];
+            memset(rv, 0, sizeof(*rv));
+            cpm_copy(rv->version, sizeof(rv->version), versions->keys[j]);
+            const char *tb = jstr(jobj_get(vo, "tarball"));
+            if (tb)
+                cpm_copy(rv->tarball, sizeof(rv->tarball), tb);
+            const char *integ = jstr(jobj_get(vo, "integrity"));
+            if (integ)
+                cpm_copy(rv->integrity, sizeof(rv->integrity), integ);
+            deps_from_json(jobj_get(vo, "dependencies"), rv->deps, CPM_MAX_DEPS, &rv->ndeps);
+            p->nvers++;
+        }
+        if (p->nvers > 1)
+            qsort(p->vers, (size_t)p->nvers, sizeof(RegVersion), regversion_cmp_desc);
+    }
+    return 1;
+}
+
+/* Split "name@range" or "name" into parts. */
+static void split_pkg_spec(const char *spec, char *name, size_t namecap, char *range, size_t rangecap) {
+    const char *at = strchr(spec, '@');
+    if (!at) {
+        cpm_copy(name, namecap, spec);
+        range[0] = '\0';
+        return;
+    }
+    size_t n = (size_t)(at - spec);
+    if (n >= namecap)
+        n = namecap - 1;
+    memcpy(name, spec, n);
+    name[n] = '\0';
+    cpm_copy(range, rangecap, at + 1);
+}
+
+static int name_is_valid(const char *name) {
+    if (!name || !name[0])
+        return 0;
+    for (const char *p = name; *p; p++) {
+        if (!(isalnum((unsigned char)*p) || *p == '-' || *p == '_' || *p == '.'))
+            return 0;
+    }
+    return 1;
+}
+
+#endif

@@ -1,0 +1,272 @@
+/* cpm — http.hp: minimal HTTP/1.1 GET over plain sockets for HTTP registries. */
+#ifndef CPM_HTTP_HP
+#define CPM_HTTP_HP
+
+#include <errno.h>
+#include <netdb.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <sys/types.h>
+#include <unistd.h>
+#include "util.hp"
+
+static int http_is_url(const char *s) {
+    return strncmp(s, "http://", 7) == 0 || strncmp(s, "https://", 8) == 0;
+}
+
+static int http_send_all(int fd, const char *data, size_t len) {
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = send(fd, data + sent, len - sent, 0);
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR)
+                continue;
+            return 0;
+        }
+        sent += (size_t)n;
+    }
+    return 1;
+}
+
+/* Percent-encode a URL path leaving slashes intact. */
+static void http_encode_path(const char *in, char *out, size_t cap) {
+    static const char *hex = "0123456789ABCDEF";
+    size_t o = 0;
+    for (const unsigned char *p = (const unsigned char *)in; *p && o + 4 < cap; p++) {
+        unsigned char c = *p;
+        if (isalnum(c) || c == '/' || c == '-' || c == '_' || c == '.' || c == '~' || c == ':' || c == '@') {
+            out[o++] = (char)c;
+        } else {
+            out[o++] = '%';
+            out[o++] = hex[c >> 4];
+            out[o++] = hex[c & 15];
+        }
+    }
+    out[o] = '\0';
+}
+
+/* Decode a chunked transfer-encoding body. */
+static int http_dechunk(const unsigned char *body, size_t len, Buf *out) {
+    size_t pos = 0;
+    while (pos < len) {
+        size_t line_end = pos;
+        while (line_end + 1 < len && !(body[line_end] == '\r' && body[line_end + 1] == '\n'))
+            line_end++;
+        if (line_end + 1 >= len)
+            return 0;
+        char szbuf[32];
+        size_t sl = line_end - pos;
+        if (sl >= sizeof(szbuf))
+            sl = sizeof(szbuf) - 1;
+        memcpy(szbuf, body + pos, sl);
+        szbuf[sl] = '\0';
+        char *semi = strchr(szbuf, ';');
+        if (semi)
+            *semi = '\0';
+        cpm_trim(szbuf);
+        char *endp = nullptr;
+        unsigned long chunk = strtoul(szbuf, &endp, 16);
+        if (endp == szbuf)
+            return 0;
+        pos = line_end + 2;
+        if (chunk == 0)
+            return 1;
+        if (pos + chunk > len)
+            chunk = len - pos;
+        buf_add(out, body + pos, chunk);
+        pos += chunk;
+        if (pos + 1 < len && body[pos] == '\r' && body[pos + 1] == '\n')
+            pos += 2;
+    }
+    return 1;
+}
+
+/* GET an http:// URL. Returns 1 on HTTP 200, filling *out (caller frees).
+ * HTTPS is not supported by this socket client. */
+static int http_get(const char *url, unsigned char **out, size_t *out_len, char *err, size_t errcap) {
+    *out = nullptr;
+    *out_len = 0;
+    if (strncmp(url, "https://", 8) == 0) {
+        cpm_copy(err, errcap, "https:// is not supported by cpm's socket client (use http:// or a local registry)");
+        return 0;
+    }
+    if (strncmp(url, "http://", 7) != 0) {
+        cpm_copy(err, errcap, "unsupported URL scheme (only http:// and local paths)");
+        return 0;
+    }
+    const char *p = url + 7;
+    char host[256] = "";
+    char port[16] = "80";
+    const char *slash = strchr(p, '/');
+    const char *host_end = slash ? slash : p + strlen(p);
+    const char *colon = memchr(p, ':', (size_t)(host_end - p));
+    if (colon) {
+        size_t hl = (size_t)(colon - p);
+        if (hl >= sizeof(host))
+            hl = sizeof(host) - 1;
+        memcpy(host, p, hl);
+        host[hl] = '\0';
+        size_t pl = (size_t)(host_end - colon - 1);
+        if (pl >= sizeof(port))
+            pl = sizeof(port) - 1;
+        memcpy(port, colon + 1, pl);
+        port[pl] = '\0';
+    } else {
+        size_t hl = (size_t)(host_end - p);
+        if (hl >= sizeof(host))
+            hl = sizeof(host) - 1;
+        memcpy(host, p, hl);
+        host[hl] = '\0';
+    }
+    if (host[0] == '\0') {
+        cpm_copy(err, errcap, "empty host in URL");
+        return 0;
+    }
+    char rawpath[512];
+    if (slash)
+        cpm_copy(rawpath, sizeof(rawpath), slash);
+    else
+        cpm_copy(rawpath, sizeof(rawpath), "/");
+    char path[1024];
+    http_encode_path(rawpath, path, sizeof(path));
+
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo *res = nullptr;
+    int gai = getaddrinfo(host, port, &hints, &res);
+    if (gai != 0) {
+        snprintf(err, errcap, "resolve %s: %s", host, gai_strerror(gai));
+        return 0;
+    }
+    int fd = -1;
+    for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+        fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (fd < 0)
+            continue;
+        struct timeval tv;
+        tv.tv_sec = 15;
+        tv.tv_usec = 0;
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+        if (connect(fd, ai->ai_addr, ai->ai_addrlen) == 0)
+            break;
+        close(fd);
+        fd = -1;
+    }
+    freeaddrinfo(res);
+    if (fd < 0) {
+        snprintf(err, errcap, "connect %s:%s failed: %s", host, port, strerror(errno));
+        return 0;
+    }
+
+    Buf req;
+    buf_init(&req);
+    buf_printf(&req, "GET %s HTTP/1.1\r\nHost: %s:%s\r\nUser-Agent: cpm/%s\r\nAccept: */*\r\nConnection: close\r\n\r\n",
+               path, host, port, CPM_VERSION);
+    int sent = http_send_all(fd, req.data, req.len);
+    buf_free(&req);
+    if (!sent) {
+        close(fd);
+        cpm_copy(err, errcap, "failed to send HTTP request");
+        return 0;
+    }
+
+    Buf resp;
+    buf_init(&resp);
+    char chunk[8192];
+    ssize_t n;
+    while ((n = recv(fd, chunk, sizeof(chunk), 0)) > 0)
+        buf_add(&resp, chunk, (size_t)n);
+    close(fd);
+    if (resp.len == 0) {
+        buf_free(&resp);
+        cpm_copy(err, errcap, "empty HTTP response");
+        return 0;
+    }
+
+    /* locate header end */
+    size_t header_end = 0;
+    for (size_t i = 0; i + 3 < resp.len; i++) {
+        if (resp.data[i] == '\r' && resp.data[i + 1] == '\n' && resp.data[i + 2] == '\r' && resp.data[i + 3] == '\n') {
+            header_end = i + 4;
+            break;
+        }
+    }
+    if (header_end == 0) {
+        buf_free(&resp);
+        cpm_copy(err, errcap, "malformed HTTP response (no header terminator)");
+        return 0;
+    }
+    char status[128];
+    size_t sl = 0;
+    while (sl < header_end && resp.data[sl] != '\r' && sl < sizeof(status) - 1) {
+        status[sl] = resp.data[sl];
+        sl++;
+    }
+    status[sl] = '\0';
+    int code = 0;
+    char *sp = strchr(status, ' ');
+    if (sp)
+        code = atoi(sp + 1);
+    if (code != 200) {
+        snprintf(err, errcap, "HTTP %d for %s", code, url);
+        buf_free(&resp);
+        return 0;
+    }
+
+    int chunked = 0;
+    long long content_length = -1;
+    for (size_t i = 0; i + 1 < header_end; i++) {
+        if ((i == 0 || resp.data[i - 1] == '\n')) {
+            if (strncasecmp(resp.data + i, "Transfer-Encoding:", 18) == 0) {
+                size_t e = i;
+                while (e + 1 < header_end && resp.data[e] != '\r')
+                    e++;
+                char line[128];
+                size_t ll = e - i;
+                if (ll >= sizeof(line))
+                    ll = sizeof(line) - 1;
+                memcpy(line, resp.data + i, ll);
+                line[ll] = '\0';
+                if (strcasestr(line, "chunked"))
+                    chunked = 1;
+            } else if (strncasecmp(resp.data + i, "Content-Length:", 15) == 0) {
+                content_length = strtoll(resp.data + i + 15, nullptr, 10);
+            }
+        }
+    }
+
+    const unsigned char *body = (const unsigned char *)resp.data + header_end;
+    size_t body_len = resp.len - header_end;
+    Buf decoded;
+    buf_init(&decoded);
+    if (chunked) {
+        if (!http_dechunk(body, body_len, &decoded)) {
+            buf_free(&decoded);
+            buf_free(&resp);
+            cpm_copy(err, errcap, "malformed chunked HTTP body");
+            return 0;
+        }
+    } else if (content_length >= 0) {
+        size_t take = (size_t)content_length;
+        if (take > body_len)
+            take = body_len;
+        buf_add(&decoded, body, take);
+    } else {
+        buf_add(&decoded, body, body_len);
+    }
+    buf_free(&resp);
+    size_t final_len = decoded.len;
+    char *final_data = buf_take(&decoded);
+    *out = (unsigned char *)final_data;
+    *out_len = final_len;
+    return 1;
+}
+
+#endif
