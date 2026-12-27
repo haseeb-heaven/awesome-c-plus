@@ -13,7 +13,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
-#include "SDL3/SDL.h"
 #include "caudacity.h"
 #include "stdlib/gfx_sdl3.hp"
 

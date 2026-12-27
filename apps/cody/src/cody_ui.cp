@@ -3,7 +3,6 @@
  * command palette and the highlighted editor view for cody.
  * Included by cody_core.cp (single translation unit).
  */
-#include <SDL3/SDL.h>
 #include "stdlib/gfx_sdl3.hp"
 #include "cody_font.h"
 
