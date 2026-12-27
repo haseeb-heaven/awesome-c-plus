@@ -11,13 +11,13 @@ CPLUS="${CPLUS:-c+}"
 
 mkdir -p "$HERE/bin" "$HERE/obj"
 
-if [ "$(uname -s)" = "Darwin" ]; then
-  clang -c -fobjc-arc -O2 -mmacosx-version-min="${MACOSX_DEPLOYMENT_TARGET:-13.0}" -Wall -Wextra \
-    "$HERE/src/mac_shim.m" -o "$HERE/obj/mac_shim.o"
-  SHIM_LINK=("$HERE/obj/mac_shim.o" -framework Cocoa -framework ApplicationServices -framework Foundation)
-else
-  SHIM_LINK=()
+if [ "$(uname -s)" != "Darwin" ]; then
+  echo "skipped: macos-launcher is macOS-only (Cocoa + ApplicationServices)"
+  exit 0
 fi
+clang -c -fobjc-arc -O2 -mmacosx-version-min="${MACOSX_DEPLOYMENT_TARGET:-13.0}" -Wall -Wextra \
+  "$HERE/src/mac_shim.m" -o "$HERE/obj/mac_shim.o"
+SHIM_LINK=("$HERE/obj/mac_shim.o" -framework Cocoa -framework ApplicationServices -framework Foundation)
 
 "$CPLUS" "$HERE/src/launcher_core.cp" --release --sanitize=none --no-werror \
   -I"$SDK" -I/opt/homebrew/include -o "$HERE/bin/macos-launcher" -- \

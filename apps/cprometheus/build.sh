@@ -18,9 +18,11 @@ if [ -z "$CPLUS" ]; then
 fi
 
 mkdir -p bin
-"$CPLUS" src/cprometheus.cp --release --default --no-werror --sanitize=none -o bin/cprometheus
+"$CPLUS" src/cprometheus.cp --release --default --no-werror --sanitize=none -o bin/cprometheus -- -lm
 echo "built bin/cprometheus"
 
 mkdir -p dist
-cp bin/cprometheus dist/cprometheus-macos-arm64
-echo "copied dist/cprometheus-macos-arm64"
+if [ "$(uname -s)" = "Darwin" ] && [ "$(uname -m)" = "arm64" ]; then
+  cp bin/cprometheus dist/cprometheus-macos-arm64
+  echo "copied dist/cprometheus-macos-arm64"
+fi

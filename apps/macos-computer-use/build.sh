@@ -10,8 +10,8 @@ set -eu
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 
 if [ "$(uname -s)" != "Darwin" ]; then
-    echo "error: macos-computer-use uses macOS-only frameworks (Accessibility, CoreGraphics, AppKit) and builds on macOS only." >&2
-    exit 1
+    echo "skipped: macos-computer-use is macOS-only (Accessibility + CoreGraphics + AppKit)"
+    exit 0
 fi
 
 if [ -z "${CPLUS:-}" ]; then

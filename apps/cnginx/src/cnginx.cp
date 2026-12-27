@@ -1,3 +1,6 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 /*
  * cnginx — HTTP/1.1 server and reverse proxy in Modern C+.
  *
@@ -42,6 +45,12 @@
 #include <openssl/ssl.h>
 #include <openssl/err.h>
 #include <zlib.h>
+
+#if !defined(__APPLE__)
+/* glibc declares strptime only when _XOPEN_SOURCE is set before any header;
+   the C+ compiler emits its own preamble, so declare it explicitly here. */
+extern char *strptime(const char *s, const char *format, struct tm *tm);
+#endif
 
 #define CNGINX_VERSION "1.0.0"
 #define SERVER_TOKEN   "cnginx/1.0.0"

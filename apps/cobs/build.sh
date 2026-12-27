@@ -21,8 +21,8 @@ for arg in "$@"; do
 done
 
 if [ "$(uname -s)" != "Darwin" ]; then
-  echo "error: cobs uses ScreenCaptureKit and VideoToolbox and builds on macOS only." >&2
-  exit 1
+  echo "skipped: cobs is macOS-only (ScreenCaptureKit + VideoToolbox)"
+  exit 0
 fi
 
 MIN_OS="${MACOSX_DEPLOYMENT_TARGET:-14.0}"

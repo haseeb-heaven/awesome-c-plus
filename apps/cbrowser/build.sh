@@ -16,8 +16,8 @@ CC="${CC:-clang}"
 MIN_OS="${MACOSX_DEPLOYMENT_TARGET:-13.0}"
 
 if [ "$(uname -s)" != "Darwin" ]; then
-  echo "error: cbrowser renders pages with WebKit and builds on macOS only (AppKit + WKWebView)." >&2
-  exit 1
+  echo "skipped: cbrowser is macOS-only (AppKit + WKWebView)"
+  exit 0
 fi
 
 mkdir -p "$HERE/bin" "$HERE/obj"

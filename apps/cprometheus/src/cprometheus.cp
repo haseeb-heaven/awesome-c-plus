@@ -1,3 +1,6 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 /*
  * cprometheus — a Prometheus-compatible metrics collector in Modern C+.
  *
@@ -41,6 +44,12 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
+
+#if !defined(__APPLE__)
+/* glibc declares strptime only when _XOPEN_SOURCE is set before any header;
+   the C+ compiler emits its own preamble, so declare it explicitly here. */
+extern char *strptime(const char *s, const char *format, struct tm *tm);
+#endif
 
 #include <cplus/cplus.h>
 

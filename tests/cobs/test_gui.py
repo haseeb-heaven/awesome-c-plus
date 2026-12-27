@@ -3,9 +3,13 @@ import json
 import subprocess
 import time
 
+import sys
 import pytest
 
 from cobs_util import BIN, LOCKED_REASON, ensure_built, run_json, screen_locked, wait_for
+
+if sys.platform != "darwin":
+    pytest.skip("cobs is macOS-only", allow_module_level=True)
 
 pytestmark = pytest.mark.skipif(screen_locked(), reason=LOCKED_REASON)
 

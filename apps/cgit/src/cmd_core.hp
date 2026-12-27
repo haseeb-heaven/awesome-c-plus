@@ -199,10 +199,10 @@ static int git_add_file(struct Repo *r, struct Index *ix, const char *rel) {
             cg_free(full);
             return -1;
         }
-        e.ctime_sec = (uint32_t)st.st_ctimespec.tv_sec;
-        e.ctime_nsec = (uint32_t)st.st_ctimespec.tv_nsec;
-        e.mtime_sec = (uint32_t)st.st_mtimespec.tv_sec;
-        e.mtime_nsec = (uint32_t)st.st_mtimespec.tv_nsec;
+        e.ctime_sec = (uint32_t)CGIT_ST_CTIM(st).tv_sec;
+        e.ctime_nsec = (uint32_t)CGIT_ST_CTIM(st).tv_nsec;
+        e.mtime_sec = (uint32_t)CGIT_ST_MTIM(st).tv_sec;
+        e.mtime_nsec = (uint32_t)CGIT_ST_MTIM(st).tv_nsec;
         e.dev = (uint32_t)st.st_dev;
         e.ino = (uint32_t)st.st_ino;
         e.uid = (uint32_t)st.st_uid;
@@ -226,10 +226,10 @@ static int git_add_file(struct Repo *r, struct Index *ix, const char *rel) {
             cg_free(full);
             return -1;
         }
-        e.ctime_sec = (uint32_t)st.st_ctimespec.tv_sec;
-        e.ctime_nsec = (uint32_t)st.st_ctimespec.tv_nsec;
-        e.mtime_sec = (uint32_t)st.st_mtimespec.tv_sec;
-        e.mtime_nsec = (uint32_t)st.st_mtimespec.tv_nsec;
+        e.ctime_sec = (uint32_t)CGIT_ST_CTIM(st).tv_sec;
+        e.ctime_nsec = (uint32_t)CGIT_ST_CTIM(st).tv_nsec;
+        e.mtime_sec = (uint32_t)CGIT_ST_MTIM(st).tv_sec;
+        e.mtime_nsec = (uint32_t)CGIT_ST_MTIM(st).tv_nsec;
         e.dev = (uint32_t)st.st_dev;
         e.ino = (uint32_t)st.st_ino;
         e.uid = (uint32_t)st.st_uid;

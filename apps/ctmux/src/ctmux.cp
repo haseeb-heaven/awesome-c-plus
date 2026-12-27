@@ -1,3 +1,6 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 /* ctmux — a terminal multiplexer written in Modern C+.
  *
  * Sessions own windows; windows own panes laid out by a binary split tree;
