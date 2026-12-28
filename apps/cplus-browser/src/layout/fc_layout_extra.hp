@@ -1,0 +1,23 @@
+/* fc_layout_extra.hp — layout helpers not present in the frozen fc_layout.hp.
+ *
+ * The frozen contract (src/include/fc_layout.hp) describes the box arena and
+ * the five public entry points.  Hit testing and the module self-test live
+ * here so Wave 1 paint / Wave 2 window code (and the layout test harness) can
+ * reach them without changing the frozen header.
+ */
+#ifndef FC_LAYOUT_EXTRA_HP
+#define FC_LAYOUT_EXTRA_HP
+
+#include <stdint.h>
+#include "../include/fc_layout.hp"
+
+/* Topmost box whose border box contains (x, y); FC_NONE_ID if none. */
+fc_box_id fc_layout_hit_box(const fc_layout *lay, float x, float y);
+
+/* DOM node of the topmost hit box (FC_NONE_ID when nothing is hit). */
+fc_node_id fc_layout_hit_test(const fc_layout *lay, float x, float y);
+
+/* Layout module self-test; returns number of failures (0 == pass). */
+int fc_layout_selftest(void);
+
+#endif /* FC_LAYOUT_EXTRA_HP */
