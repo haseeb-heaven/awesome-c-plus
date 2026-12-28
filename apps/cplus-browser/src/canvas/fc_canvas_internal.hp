@@ -1,0 +1,27 @@
+/* fc_canvas_internal.hp — helpers shared by the canvas and path units. */
+#ifndef FC_CANVAS_INTERNAL_HP
+#define FC_CANVAS_INTERNAL_HP
+
+#include "fc_canvas_ext.hp"
+
+float fc_unit_clamp(float v);
+unsigned char fc_unit_byte(float v);
+void fc_pixel_blend(unsigned char *dst, float r, float g, float b, float a);
+int fc_canvas_draw_pixel(fc_canvas *c, int32_t x, int32_t y, fc_color color, float coverage);
+int fc_canvas_effective_clip(const fc_canvas *c, int32_t *ox0, int32_t *oy0, int32_t *ox1, int32_t *oy1);
+float fc_rect_coverage(float px, float py, float rx, float ry, float rw, float rh);
+fc_color fc_gradient_sample_linear(const fc_rect *r, const fc_gradient_stop *stops, uint32_t stop_count,
+                                   float angle_deg, float px, float py);
+fc_color fc_gradient_sample_radial(const fc_rect *r, const fc_gradient_stop *stops, uint32_t stop_count,
+                                   float px, float py);
+
+/* Scanline mask callback: receives one row of coverage values (0..1) for
+ * pixels [x0, x0 + count). */
+typedef void (*fc_scanline_fn)(int32_t py, int32_t x0, uint32_t count, const float *coverage, void *user);
+
+/* Rasterize edges (x0,y0,x1,y1 quads) into 4x sub-scanline coverage rows. */
+void fc_rasterize_edges(const float *edges, uint32_t edge_count, int fill_rule,
+                        int32_t clip_x0, int32_t clip_y0, int32_t clip_x1, int32_t clip_y1,
+                        fc_scanline_fn fn, void *user);
+
+#endif /* FC_CANVAS_INTERNAL_HP */

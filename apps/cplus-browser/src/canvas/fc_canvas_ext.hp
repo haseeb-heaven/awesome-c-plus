@@ -1,0 +1,85 @@
+/* fc_canvas_ext.hp — W1-1 additions that sit on top of the frozen
+ * fc_canvas.hp contract: vector paths (fill/stroke), scaled blits, clip
+ * reset and the module self-test.  The integration owner may fold these
+ * declarations into fc_canvas.hp in a later wave. */
+#ifndef FC_CANVAS_EXT_HP
+#define FC_CANVAS_EXT_HP
+
+#include <stdint.h>
+#include "../include/fc_canvas.hp"
+
+/* Path fill rules. */
+#define FC_FILL_NONZERO 0
+#define FC_FILL_EVENODD 1
+
+/* Stroke line caps. */
+#define FC_CAP_BUTT 0
+#define FC_CAP_ROUND 1
+#define FC_CAP_SQUARE 2
+
+/* Stroke line joins. */
+#define FC_JOIN_MITER 0
+#define FC_JOIN_ROUND 1
+#define FC_JOIN_BEVEL 2
+
+/* Verb codes in fc_path. */
+#define FC_PATH_MOVE 0
+#define FC_PATH_LINE 1
+#define FC_PATH_QUAD 2
+#define FC_PATH_CUBIC 3
+#define FC_PATH_CLOSE 4
+
+/* Device-space path: a verb stream plus a packed coordinate stream.
+ * move/line take 2 coords, quad 4 (cx, cy, x, y), cubic 6 (c1x, c1y,
+ * c2x, c2y, x, y), close takes none. */
+typedef struct fc_path {
+    unsigned char *verbs;
+    uint32_t verb_count;
+    uint32_t verb_cap;
+    float *coords;
+    uint32_t coord_count;
+    uint32_t coord_cap;
+    float start_x;
+    float start_y;
+    float cur_x;
+    float cur_y;
+    int has_current;
+    int subpath_open;
+} fc_path;
+
+void fc_path_init(fc_path *p);
+void fc_path_drop(fc_path *p);
+void fc_path_clear(fc_path *p);
+int fc_path_move_to(fc_path *p, float x, float y);
+int fc_path_line_to(fc_path *p, float x, float y);
+int fc_path_quad_to(fc_path *p, float cx, float cy, float x, float y);
+int fc_path_cubic_to(fc_path *p, float c1x, float c1y, float c2x, float c2y, float x, float y);
+int fc_path_arc(fc_path *p, float cx, float cy, float r, float start_deg, float end_deg, int ccw);
+int fc_path_close(fc_path *p);
+int fc_path_rect(fc_path *p, const fc_rect *r);
+int fc_path_round_rect(fc_path *p, const fc_rect *r, float radius);
+
+/* Fill a path with anti-aliased scanline coverage.  Subpaths are implicitly
+ * closed.  fill_rule is FC_FILL_NONZERO or FC_FILL_EVENODD. */
+void fc_canvas_fill_path(fc_canvas *c, const fc_path *path, fc_color color, int fill_rule);
+/* Fill a path with a linear gradient (same geometry as the rect gradient). */
+void fc_canvas_fill_path_linear_gradient(fc_canvas *c, const fc_path *path, int fill_rule,
+                                         const fc_gradient_stop *stops, uint32_t stop_count,
+                                         float angle_deg);
+/* Stroke a path with the given width, cap and join style. */
+void fc_canvas_stroke_path(fc_canvas *c, const fc_path *path, float width, fc_color color,
+                           int cap, int join);
+
+/* Resampled source-over blit: draws src into dst_rect (nearest or bilinear). */
+void fc_canvas_blit_scaled(fc_canvas *dst, const fc_canvas *src, const fc_rect *dst_rect,
+                           float alpha, int smooth);
+
+/* Clip stack: fc_canvas_clip_rect intersects the active clip with r;
+ * fc_canvas_clip_reset clears it. */
+void fc_canvas_clip_reset(fc_canvas *c);
+int fc_canvas_clip_get(const fc_canvas *c, fc_rect *out);
+
+/* Self-test: prints one line per check, returns 0 on success. */
+int fc_canvas_selftest(void);
+
+#endif /* FC_CANVAS_EXT_HP */
