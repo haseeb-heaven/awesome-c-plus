@@ -21,8 +21,44 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "fc_font_internal.hp"
+#include "fc_fonts_ext.hp"
 
 #define FC_GLYPH_CACHE_MAX 512u
+
+/* @font-face family aliases (CSS family -> local font file path). */
+#define FC_FONT_ALIAS_MAX 64
+typedef struct fc_font_alias_entry {
+    char family[256];
+    char path[1024];
+} fc_font_alias_entry;
+static fc_font_alias_entry fc_font_aliases[FC_FONT_ALIAS_MAX];
+static int fc_font_alias_count = 0;
+
+void fc_fonts_add_alias(const char *family, const char *path) {
+    char key[256];
+    int i;
+    if (family == (const char *)0 || path == (const char *)0 || family[0] == '\0' || path[0] == '\0')
+        return;
+    fc_font_fold_key(family, key, sizeof(key));
+    for (i = 0; i < fc_font_alias_count; i++) {
+        if (strcmp(fc_font_aliases[i].family, key) == 0) {
+            snprintf(fc_font_aliases[i].path, sizeof(fc_font_aliases[i].path), "%s", path);
+            return;
+        }
+    }
+    if (fc_font_alias_count >= FC_FONT_ALIAS_MAX) {
+        memmove(&fc_font_aliases[0], &fc_font_aliases[1],
+                (size_t)(FC_FONT_ALIAS_MAX - 1) * sizeof(fc_font_alias_entry));
+        fc_font_alias_count = FC_FONT_ALIAS_MAX - 1;
+    }
+    snprintf(fc_font_aliases[fc_font_alias_count].family, sizeof(fc_font_aliases[0].family), "%s", key);
+    snprintf(fc_font_aliases[fc_font_alias_count].path, sizeof(fc_font_aliases[0].path), "%s", path);
+    fc_font_alias_count++;
+}
+
+void fc_fonts_flush_aliases(void) {
+    fc_font_alias_count = 0;
+}
 
 /* Implemented in shims/fc_fonts_shim.c. */
 extern int fc_sysfonts_enumerate(void (*sink)(const char *path, void *user), void *user);
@@ -348,6 +384,19 @@ fc_font_id fc_fonts_resolve(fc_font_db *db, const char *family, uint32_t weight,
     {
         fc_font_id hit = fc_resolve_cached(db, key, weight, italic);
         if (hit != FC_NONE_ID) return hit;
+    }
+    if (key[0] != '\0') {
+        int ai;
+        for (ai = fc_font_alias_count - 1; ai >= 0; ai--) {
+            if (strcmp(fc_font_aliases[ai].family, key) == 0) {
+                fc_font_id alias_id = fc_fonts_load_file(db, fc_font_aliases[ai].path);
+                if (alias_id != FC_NONE_ID) {
+                    fc_resolve_store(db, key, weight, italic, alias_id);
+                    return alias_id;
+                }
+                break;
+            }
+        }
     }
     if (fc_db_scan_system(db) < 0 && db->face_count == 0) return FC_NONE_ID;
     if (db->face_count == 0) return FC_NONE_ID;

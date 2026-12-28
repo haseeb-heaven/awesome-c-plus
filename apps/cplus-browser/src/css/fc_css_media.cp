@@ -252,17 +252,27 @@ static int media_parse_ratio(const char *s, uint32_t a, uint32_t b, float *out) 
 }
 
 /* Evaluate `feature: value` or a range feature. */
-static int media_eval_feature(const char *s, uint32_t a, uint32_t b, uint32_t vw, uint32_t vh) {
+static int media_eval_feature(const char *s_outer, uint32_t a, uint32_t b, uint32_t vw, uint32_t vh) {
     char low[160];
+    char sub[192];
+    const char *s;
     uint32_t i;
     int depth = 0;
     uint32_t colon = FC_NONE_ID;
     uint32_t op_pos = FC_NONE_ID;
     uint32_t op_len = 0u;
     uint32_t l0, l1, r0, r1;
-    m_trim(s, &a, &b);
+    m_trim(s_outer, &a, &b);
     if (a >= b)
         return 1;
+    if (b - a >= (uint32_t)sizeof(sub))
+        return 0;
+    for (i = 0u; i < b - a; i++)
+        sub[i] = s_outer[a + i];
+    sub[b - a] = '\0';
+    b = b - a;
+    a = 0u;
+    s = sub;
     if (s[a] == '(' && s[b - 1u] == ')') {
         uint32_t na = a + 1u;
         uint32_t nb = b - 1u;

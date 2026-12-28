@@ -37,7 +37,7 @@ for arg in "$@"; do
 done
 
 SRC_DIR="$PROJECT_DIR/src"
-MODULES=(base cli dom html css style layout paint fonts canvas png svg image net js bindings window)
+MODULES=(base cli dom html css style layout paint fonts canvas png svg image net js bindings subres window)
 
 mod_deps() {
   case "$1" in
@@ -49,7 +49,8 @@ mod_deps() {
     image) echo "canvas net" ;;
     js) echo "base" ;;
     bindings) echo "dom html js net" ;;
-    window) echo "dom html css style layout paint canvas fonts net png" ;;
+    subres) echo "dom css image net fonts" ;;
+    window) echo "dom html css style layout paint canvas fonts net png js bindings subres" ;;
     *) echo "" ;;
   esac
 }
@@ -149,7 +150,7 @@ fi
 
 # The render pipeline needs HTML/DOM/CSS/style/layout/paint/canvas/PNG + net.
 PIPELINE_OK=1
-for need in dom html css style layout paint canvas png net fonts image; do
+for need in dom html css style layout paint canvas png net fonts image subres; do
   if ! has_module "$need"; then
     PIPELINE_OK=0
   fi

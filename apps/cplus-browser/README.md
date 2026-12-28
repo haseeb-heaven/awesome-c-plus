@@ -193,6 +193,7 @@ Terminal capture: `docs/screenshots/cplus-browser/wave0-selftest.png`
 ## Roadmap
 
 - **Wave 0 (done):** plan, 23 frozen headers, CLI stub, `fc_base`, golden corpus.
+- **Subresources:** external `<link rel="stylesheet">` and `@import` (document order, `media` attribute, resolved against the page or stylesheet URL), `<img src>`, `srcset`/`<picture>`, CSS `url(...)` backgrounds, `data:` URIs and `@font-face` sources are fetched through `fc_net` and cached per page. A per-page budget (`CPLUS_BROWSER_MAX_SUBRES`, request timeout and page deadline) bounds large pages and reports skipped loads on stderr.
 - **Wave 1:** static renderer — html/dom/css/style/layout/paint/canvas/fonts/png/svg/image/net/cli, golden PNG parity.
 - **Wave 2 (window + JS core shipped):** SDL3 interactive window with browser
   chrome and the fc_js engine (parser/interpreter/builtins) with page script
