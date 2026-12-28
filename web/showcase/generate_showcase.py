@@ -260,6 +260,15 @@ PROJECTS = [
         "run": "open apps/cplus-anything/SKILL.md",
     },
     {
+        "id": "cplus-browser-agent",
+        "name": "cplus-browser-agent",
+        "category": "CLI & devtools",
+        "summary": "Headless browser and static scraper in Modern C+, ported from Blood blood-browser: HTTP/1.1 fetch, HTML parser, CSS cascade, layout and paint, PNG screenshot, and text / links / metadata / markdown extraction. Measured 1.5x slower than upstream blood-browser on 14 local pages while shipping a 34x smaller binary.",
+        "dir": "apps/cplus-browser-agent",
+        "reason": "Native C+ CLI binary with no WASM build; run it from a terminal.",
+        "run": "cd apps/cplus-browser-agent && ./build.sh && ./bin/cplus-browser-agent html https://example.com",
+    },
+    {
         "id": "cody",
         "name": "cody",
         "category": "Desktop apps",

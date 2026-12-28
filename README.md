@@ -162,12 +162,13 @@ The benchmark harness is [`benchmarks/cli-ports/`](benchmarks/cli-ports/README.m
 
 ## Projects & screenshots
 
-79 projects — 72 under `apps/` and 7 under `games/`. Every card links to the
-project README and shows its screenshot beside the one-line description and
-headline benchmark verdict (full numbers in [Benchmarks](#benchmarks)). All 79
-ship an end-to-end test suite, a measured benchmark and screenshots; 78 commit
-a macOS release build under `dist/` (`cmemprof` builds through its
-`build.sh`).
+80 projects — 73 under `apps/` and 7 under `games/`. Every card links to the
+project README and shows its screenshot (when one exists) beside the one-line
+description and headline benchmark verdict (full numbers in
+[Benchmarks](#benchmarks)). All 80 ship an end-to-end test suite and a measured
+benchmark; 79 commit a macOS release build under `dist/` (`cmemprof` builds
+through its `build.sh`), and 79 have screenshots (`cplus-browser-agent` adds its
+window capture with the Wave 1 paint stream).
 
 ### Languages, parsers & compilers
 
@@ -243,6 +244,7 @@ a macOS release build under `dist/` (`cmemprof` builds through its
 | **[apps/cplus-anything](apps/cplus-anything/README.md)** — LLM porting skill: scripts + `SKILL.md` for translating code to idiomatic C+<br><sub>Scan 120-file Python tree · **C+ slower 3.4x**</sub> | <img src="docs/screenshots/cplus-anything/cplus-anything-terminal.png" width="360" alt="cplus-anything screenshot"> |
 | **[apps/mu](apps/mu/README.md)** — Thin LLM HTTP/SSE streaming CLI chat client<br><sub>Cold start --version · **C+ faster 6.0x**</sub> | <img src="docs/screenshots/mu/mu-terminal.png" width="360" alt="mu screenshot"> |
 | **[apps/macos-computer-use](apps/macos-computer-use/README.md)** — macOS Accessibility / CoreGraphics automation CLI<br><sub>Full-display screenshot · **C+ slower 1.1x**</sub> | <img src="docs/screenshots/macos-computer-use/cli-terminal.png" width="360" alt="macos-computer-use screenshot"> |
+| **[apps/cplus-browser-agent](apps/cplus-browser-agent/README.md)** — Headless browser and static scraper in Modern C+ (port of Blood blood-browser): HTTP/1.1 fetch, HTML parser, CSS cascade, layout and paint, PNG screenshot, text / links / metadata / markdown extraction<br><sub>14-page html + text + crawl vs blood-browser · **C+ slower 1.5x**</sub> | |
 
 ### Editors, IDEs & desktop apps
 
@@ -372,6 +374,7 @@ table, method and baseline details.
 | **[cpg](benchmarks/cpg/results.md)** | 5,000-row aggregate scan | 0.000214 | 0.00126 | C+ slower 5.9x |
 | **[cpip](benchmarks/cpip/results.md)** | Install 3.74 MB wheel, warm cache | 0.083 | 0.060 | C+ faster 1.4x |
 | **[cplus-anything](benchmarks/cplus-anything/results.md)** | Scan 120-file Python tree | 0.009 | 0.031 | C+ slower 3.4x |
+| **[cplus-browser-agent](benchmarks/cplus-browser-agent/results.md)** | 14-page html + text + crawl vs blood-browser | 0.415 | 0.631 | C+ slower 1.5x |
 | **[cplusdb](benchmarks/cplusdb/results.md)** | Stage 200 records | 5.06 | 23.0 | C+ slower 4.5x |
 | **[cpm](benchmarks/cpm/results.md)** | Resolve 250-package registry | 0.0464 | 0.00940 | C+ faster 4.9x |
 | **[cpostman](benchmarks/cpostman/results.md)** | Send one request end-to-end | 0.016 | 0.028 | C+ slower 1.8x |
