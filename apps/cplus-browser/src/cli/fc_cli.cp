@@ -57,6 +57,10 @@
 #ifdef FC_HAVE_WINDOW
 #include "../include/fc_window.hp"
 #endif
+#ifdef FC_HAVE_BINDINGS
+#include "../include/fc_bindings.hp"
+#include "../include/fc_js.hp"
+#endif
 
 /* Module self-test entry points delivered by the Wave 1 streams. */
 #ifdef FC_SELFTEST_DOM
@@ -98,13 +102,17 @@ int fc_net_selftest(int verbose);
 #ifdef FC_SELFTEST_WINDOW
 int fc_window_selftest(void);
 #endif
+#ifdef FC_SELFTEST_JS
+int fc_js_selftest(void);
+#endif
 
 typedef struct fc_cli_ext {
     int full_page;
     const char *module;
+    const char *js_run;
 } fc_cli_ext;
 
-static fc_cli_ext fc_ext = {0, (const char *)0};
+static fc_cli_ext fc_ext = {0, (const char *)0, (const char *)0};
 
 static const char *FC_USAGE =
     "cplus-browser — a tiny browser engine in C+ (port of Falco)\n"
@@ -133,6 +141,7 @@ static const char *FC_USAGE =
     "  --css <path>        External CSS file merged above <style> tags.\n"
     "  --window            Open the interactive window (same as `open`).\n"
     "  --module <name>     With --selftest: run one module self-test.\n"
+    "  --js-run <file.js>  Execute a JavaScript file and print console output.\n"
     "\n"
     "EXAMPLES\n"
     "  cplus-browser render page.html -o page.png\n"
@@ -188,6 +197,7 @@ int fc_cli_parse(int argc, char **argv, fc_cli_opts *out) {
     memset(out, 0, sizeof(*out));
     fc_ext.full_page = 0;
     fc_ext.module = (const char *)0;
+    fc_ext.js_run = (const char *)0;
     out->command = FC_CMD_NONE;
     out->width = FC_CLI_DEFAULT_WIDTH;
     out->height = FC_CLI_DEFAULT_HEIGHT;
@@ -277,6 +287,12 @@ int fc_cli_parse(int argc, char **argv, fc_cli_opts *out) {
             if (i + 1 >= argc)
                 return -1;
             fc_ext.module = argv[++i];
+            continue;
+        }
+        if (strcmp(a, "--js-run") == 0) {
+            if (i + 1 >= argc)
+                return -1;
+            fc_ext.js_run = argv[++i];
             continue;
         }
         if (strcmp(a, "--window") == 0) {
@@ -376,8 +392,16 @@ static void fc_selftest_list(int only_specific) {
 #else
     fprintf(stderr, "  fc_net       Wave 1 stream W1-9\n");
 #endif
+#ifdef FC_SELFTEST_JS
+    fprintf(stderr, "  fc_js        implemented\n");
+#else
     fprintf(stderr, "  fc_js        Wave 2\n");
+#endif
+#ifdef FC_HAVE_BINDINGS
+    fprintf(stderr, "  fc_bindings  implemented\n");
+#else
     fprintf(stderr, "  fc_bindings  Wave 2\n");
+#endif
 #ifdef FC_SELFTEST_WINDOW
     fprintf(stderr, "  fc_window    implemented\n");
 #else
@@ -447,6 +471,10 @@ static int fc_selftest_module(const char *name) {
     if (strcmp(name, "window") == 0)
         return fc_sst("fc_window", fc_window_selftest() != 0);
 #endif
+#ifdef FC_SELFTEST_JS
+    if (strcmp(name, "js") == 0)
+        return fc_sst("fc_js", fc_js_selftest() != 0);
+#endif
     fprintf(stderr, "error: unknown or not-yet-implemented module '%s'\n", name);
     return -1;
 }
@@ -499,6 +527,9 @@ static int fc_cli_selftest(void) {
 #endif
 #ifdef FC_SELFTEST_WINDOW
     fails += fc_sst("fc_window", fc_window_selftest() != 0);
+#endif
+#ifdef FC_SELFTEST_JS
+    fails += fc_sst("fc_js", fc_js_selftest() != 0);
 #endif
     fc_selftest_list(0);
     fprintf(stderr, "\nselftest: %s\n", fails == 0 ? "PASS" : "FAIL");
@@ -703,6 +734,25 @@ static int fc_cli_render_html(const unsigned char *bytes, uint32_t bytes_len,
                 herr.message != (const char *)0 ? herr.message : "parse error");
         goto done;
     }
+#ifdef FC_HAVE_BINDINGS
+    {
+        fc_binding_ctx bctx;
+        fc_js_vm *jsvm = fc_js_vm_new((fc_js_host *)0);
+        if (jsvm != (fc_js_vm *)0) {
+            memset(&bctx, 0, sizeof(bctx));
+            bctx.vm = jsvm;
+            bctx.doc = &doc;
+            bctx.intern = &intern;
+            bctx.base_url = opts->input;
+            fc_net_opts_default(&bctx.net_opts);
+            if (fc_bindings_attach(&bctx) == 0) {
+                fc_bindings_run_document_scripts(&bctx);
+                fc_bindings_detach(&bctx);
+            }
+            fc_js_vm_drop(jsvm);
+        }
+    }
+#endif
     if (fc_cli_load_css(opts, &doc, &css, &css_len) != 0) {
         fprintf(stderr, "error: failed to assemble CSS\n");
         goto done;
@@ -917,9 +967,41 @@ static int fc_cli_open(const fc_cli_opts *opts) {
 #endif
 }
 
+#ifdef FC_HAVE_BINDINGS
+static int fc_cli_js_run(const char *path) {
+    fc_binding_ctx bctx;
+    fc_js_vm *jsvm;
+    int rc;
+    if (path == (const char *)0 || path[0] == '\0') {
+        fprintf(stderr, "error: --js-run needs a script path\n");
+        return FC_EXIT_USAGE;
+    }
+    jsvm = fc_js_vm_new((fc_js_host *)0);
+    if (jsvm == (fc_js_vm *)0) {
+        fprintf(stderr, "error: failed to create JS VM\n");
+        return FC_EXIT_RENDER;
+    }
+    memset(&bctx, 0, sizeof(bctx));
+    bctx.vm = jsvm;
+    bctx.base_url = path;
+    fc_net_opts_default(&bctx.net_opts);
+    rc = fc_bindings_run_file(&bctx, path);
+    fc_js_vm_drop(jsvm);
+    if (rc != 0) {
+        fprintf(stderr, "error: script failed: %s\n", path);
+        return FC_EXIT_RENDER;
+    }
+    return FC_EXIT_OK;
+}
+#endif
+
 int fc_cli_run(const fc_cli_opts *opts) {
     if (opts == (const fc_cli_opts *)0)
         return FC_EXIT_USAGE;
+#ifdef FC_HAVE_BINDINGS
+    if (fc_ext.js_run != (const char *)0)
+        return fc_cli_js_run(fc_ext.js_run);
+#endif
     switch (opts->command) {
     case FC_CMD_VERSION:
         printf("cplus-browser %s (Falco 1.0.0 port, C+ 0.4.0)\n", fc_version());

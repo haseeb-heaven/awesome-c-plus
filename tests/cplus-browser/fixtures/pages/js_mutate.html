@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<html>
+<head><title>JS Mutation</title></head>
+<body>
+<h1 id="title">Loading...</h1>
+<div id="content"></div>
+<script>
+var title = document.getElementById("title");
+title.innerText = "JavaScript executed";
+title.style.color = "#cc0000";
+var content = document.getElementById("content");
+for (var i = 0; i < 60; i++) {
+  var p = document.createElement("p");
+  p.textContent = "Dynamic paragraph number " + (i + 1) + " rendered by the JS engine";
+  content.appendChild(p);
+}
+</script>
+</body>
+</html>

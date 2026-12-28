@@ -1,0 +1,12 @@
+<!DOCTYPE html>
+<html>
+<head><title>External Script</title></head>
+<body>
+<p id="out">static</p>
+<script src="js_helper.js"></script>
+<script>
+console.log("inline after external", document.getElementById("out").textContent);
+console.log("p count", document.getElementsByTagName("p").length);
+</script>
+</body>
+</html>
