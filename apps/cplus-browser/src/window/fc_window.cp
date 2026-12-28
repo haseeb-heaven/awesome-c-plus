@@ -51,6 +51,10 @@
 #include "../canvas/fc_canvas_ext.hp"
 #include "../include/fc_net.hp"
 #include "../include/fc_png.hp"
+#ifdef FC_HAVE_BINDINGS
+#include "../include/fc_bindings.hp"
+#include "../include/fc_js.hp"
+#endif
 
 #define FC_WIN_URL_CAP 2048
 #define FC_WIN_MAX_CANVAS_H 32768u
@@ -828,6 +832,25 @@ static int fc_win_build(fc_window *win) {
                 herr.message != (const char *)0 ? herr.message : "parse error");
         goto done;
     }
+#ifdef FC_HAVE_BINDINGS
+    {
+        fc_binding_ctx bctx;
+        fc_js_vm *jsvm = fc_js_vm_new((fc_js_host *)0);
+        if (jsvm != (fc_js_vm *)0) {
+            memset(&bctx, 0, sizeof(bctx));
+            bctx.vm = jsvm;
+            bctx.doc = &win->doc;
+            bctx.intern = &win->intern;
+            bctx.base_url = win->url;
+            fc_net_opts_default(&bctx.net_opts);
+            if (fc_bindings_attach(&bctx) == 0) {
+                fc_bindings_run_document_scripts(&bctx);
+                fc_bindings_detach(&bctx);
+            }
+            fc_js_vm_drop(jsvm);
+        }
+    }
+#endif
     cap = 4096u;
     css = (char *)malloc(cap);
     if (css == (char *)0)

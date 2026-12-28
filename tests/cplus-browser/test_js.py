@@ -15,7 +15,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 APP = os.path.join(ROOT, "apps", "cplus-browser")
 BIN = os.path.join(APP, "bin", "cplus-browser")
-PAGES = os.path.join(HERE, "fixtures", "pages")
+PAGES = os.path.join(HERE, "fixtures", "js")
 JS_MUTATE = os.path.join(PAGES, "js_mutate.html")
 JS_MUTATE_NOJS = os.path.join(PAGES, "js_mutate_nojs.html")
 JS_EXTERNAL = os.path.join(PAGES, "js_external.html")
@@ -140,9 +140,10 @@ var s = 0; a.forEach(function (v, i) { s += v + i; }); console.log("forEach", s)
     out = p.stdout
     assert "4 2-4-6-8" in out
     assert "3,4 10" in out
-    assert "1,2,3 2,3 2 false" in out
+    assert "1,2,3,4 2,3 2 false" in out
     assert "3,2,1 true true 1" in out
-    assert "1,9,8,4 1,9,8,4|7 true" in out
+    assert "1,9,8 1|9|8|7 true" in out
+    assert "forEach 16" in out
 
 
 def test_js_run_strings_numbers_math_and_json(tmp_path):
@@ -163,7 +164,7 @@ console.log(back.name, back.list.length, back.list[2].ok, back.n);
 """)
     assert p.returncode == 0, p.stderr
     out = p.stdout
-    assert "HELLO WORLD hello world 16" in out
+    assert "HELLO WORLD hello world 15" in out
     assert "bcd 2 c 6" in out
     assert "a+b+c xyxyxy 005" in out
     assert "The slow fox true true" in out

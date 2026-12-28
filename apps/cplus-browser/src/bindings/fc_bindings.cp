@@ -162,29 +162,79 @@ static void bind_set_text(fc_document *doc, fc_node_id node, const char *text, u
     }
 }
 
+static fc_node_id bind_import_node(fc_document *dst, const fc_document *src, fc_node_id sid) {
+    const fc_node *sn = fc_dom_node(src, sid);
+    fc_node_id out = FC_NONE_ID;
+    fc_node_id ch;
+    uint32_t i;
+    if (sn == (const fc_node *)0)
+        return FC_NONE_ID;
+    if (sn->kind == FC_NODE_TEXT) {
+        uint32_t tl = 0u;
+        const char *t = fc_dom_text(src, sid, &tl);
+        return fc_dom_create_text(dst, t != (const char *)0 ? t : "", tl);
+    }
+    if (sn->kind != FC_NODE_ELEMENT)
+        return FC_NONE_ID;
+    out = fc_dom_create_element(dst, fc_dom_tag(src, sid));
+    if (out == FC_NONE_ID)
+        return FC_NONE_ID;
+    for (i = 0; i < sn->attr_count; i++) {
+        const fc_attr *at = (const fc_attr *)fc_arena_ptr(&src->attrs,
+                               sn->attrs_off + i * (uint32_t)sizeof(fc_attr));
+        const char *nm;
+        const char *val;
+        if (at == (const fc_attr *)0)
+            break;
+        nm = fc_intern_str(src->intern, at->name_id);
+        val = (const char *)fc_arena_ptr(&src->text, at->value_off);
+        if (nm != (const char *)0)
+            fc_dom_set_attr(dst, out, nm, val != (const char *)0 ? val : "");
+    }
+    ch = sn->first_child;
+    while (ch != FC_NONE_ID) {
+        const fc_node *cn;
+        fc_node_id imp;
+        imp = bind_import_node(dst, src, ch);
+        if (imp != FC_NONE_ID)
+            fc_dom_append(dst, out, imp);
+        cn = fc_dom_node(src, ch);
+        if (cn == (const fc_node *)0)
+            break;
+        ch = cn->next_sibling;
+    }
+    return out;
+}
+
 static void bind_append_fragment(fc_document *doc, fc_node_id parent, const char *html, uint32_t len) {
+    fc_document tmp;
     fc_node_id frag = FC_NONE_ID;
     const fc_node *f;
     fc_node_id child;
     if (len == 0u)
         return;
-    if (fc_html_parse_fragment(doc, "div", (const unsigned char *)html, len, &frag) != 0)
+    if (fc_dom_init(&tmp, doc->intern) != 0)
         return;
-    if (frag == FC_NONE_ID)
-        return;
-    f = fc_dom_node(doc, frag);
-    if (f == (const fc_node *)0)
-        return;
-    child = f->first_child;
-    while (child != FC_NONE_ID) {
-        const fc_node *cn = fc_dom_node(doc, child);
-        fc_node_id next;
-        if (cn == (const fc_node *)0)
-            break;
-        next = cn->next_sibling;
-        fc_dom_append(doc, parent, child);
-        child = next;
+    if (fc_html_parse_fragment(&tmp, "div", (const unsigned char *)html, len, &frag) == 0 &&
+        frag != FC_NONE_ID) {
+        f = fc_dom_node(&tmp, frag);
+        if (f != (const fc_node *)0) {
+            child = f->first_child;
+            while (child != FC_NONE_ID) {
+                const fc_node *cn = fc_dom_node(&tmp, child);
+                fc_node_id next;
+                fc_node_id imp;
+                if (cn == (const fc_node *)0)
+                    break;
+                next = cn->next_sibling;
+                imp = bind_import_node(doc, &tmp, child);
+                if (imp != FC_NONE_ID)
+                    fc_dom_append(doc, parent, imp);
+                child = next;
+            }
+        }
     }
+    fc_dom_drop(&tmp);
 }
 
 static fc_js_value bind_inner_html(fcjs_bind *bd, fc_node_id node) {
@@ -625,21 +675,26 @@ static int bind_node_set(fcjs_bind *bd, fc_node_id node, const char *name, fc_js
             return 1;
         parent = pn->parent;
         if (parent != FC_NONE_ID) {
-            const fc_node *par = fc_dom_node(doc, parent);
             fc_node_id after = pn->next_sibling;
+            fc_node_id tmp_parent = parent;
+            fc_document tmp;
             fc_node_id frag = FC_NONE_ID;
-            (void)par;
-            if (fc_html_parse_fragment(doc, "div", (const unsigned char *)fcjs_str_data(vm, sid),
-                                       fcjs_str_len(vm, sid), &frag) == 0 && frag != FC_NONE_ID) {
-                const fc_node *f = fc_dom_node(doc, frag);
-                fc_node_id child = f != (const fc_node *)0 ? f->first_child : FC_NONE_ID;
-                fc_dom_remove(doc, node);
-                while (child != FC_NONE_ID) {
-                    const fc_node *cn = fc_dom_node(doc, child);
-                    fc_node_id next = cn != (const fc_node *)0 ? cn->next_sibling : FC_NONE_ID;
-                    fc_dom_insert_before(doc, parent, child, after);
-                    child = next;
+            if (fc_dom_init(&tmp, doc->intern) == 0) {
+                if (fc_html_parse_fragment(&tmp, "div", (const unsigned char *)fcjs_str_data(vm, sid),
+                                           fcjs_str_len(vm, sid), &frag) == 0 && frag != FC_NONE_ID) {
+                    const fc_node *f = fc_dom_node(&tmp, frag);
+                    fc_node_id child = f != (const fc_node *)0 ? f->first_child : FC_NONE_ID;
+                    fc_dom_remove(doc, node);
+                    while (child != FC_NONE_ID) {
+                        const fc_node *cn = fc_dom_node(&tmp, child);
+                        fc_node_id next = cn != (const fc_node *)0 ? cn->next_sibling : FC_NONE_ID;
+                        fc_node_id imp = bind_import_node(doc, &tmp, child);
+                        if (imp != FC_NONE_ID)
+                            fc_dom_insert_before(doc, tmp_parent, imp, after);
+                        child = next;
+                    }
                 }
+                fc_dom_drop(&tmp);
             }
         }
         return 1;
