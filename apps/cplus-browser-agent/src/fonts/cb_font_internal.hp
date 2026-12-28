@@ -1,0 +1,130 @@
+/* cb_font_internal.hp — private definitions shared by the src/fonts/ modules.
+ *
+ * Not part of the frozen contract: only cb_fonts.hp is public. CbFontFace is
+ * an opaque forward declaration there and is defined here so the sfnt, cmap,
+ * glyf, metrics, db and shape units can share it without exposing internals.
+ */
+#ifndef CB_FONT_INTERNAL_HP
+#define CB_FONT_INTERNAL_HP
+
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
+#include "../include/cb_fonts.hp"
+
+typedef struct CbFontTable {
+    uint32_t offset; /* byte offset in the file */
+    uint32_t length; /* byte length, clamped to the file size */
+} CbFontTable;
+
+typedef struct CbFontNameRec {
+    char family[256];
+    char style[128];
+    char full[256];
+    char postscript[256];
+    int have_family;
+} CbFontNameRec;
+
+struct CbFontFace {
+    char *path;            /* owned; NULL for a face not backed by a file */
+    uint8_t *data;         /* lazily (re)loaded file bytes, owned */
+    size_t data_size;
+    int data_loaded;       /* 0 = not yet, 1 = loaded, -1 = load failed */
+    int parsed;            /* metadata (tables, names, metrics) is ready */
+    uint32_t base;         /* sfnt offset inside the file (TTC member) */
+    CbFontTable cmap;
+    CbFontTable head;
+    CbFontTable hhea;
+    CbFontTable hmtx;
+    CbFontTable maxp;
+    CbFontTable os2;
+    CbFontTable name;
+    CbFontTable post;
+    CbFontTable loca;
+    CbFontTable glyf;
+    CbFontTable kern;
+    uint32_t cmap_at;      /* selected cmap subtable file offset */
+    uint32_t cmap_fmt;
+    int symbol;            /* (3,0) symbol cmap: low chars live at U+F000 */
+    uint32_t upem;
+    uint32_t num_glyphs;
+    uint32_t num_hmetrics;
+    int loca_long;
+    uint32_t weight;       /* 100..900 */
+    int italic;
+    int monospace;
+    char *family;          /* owned */
+    char *style;           /* owned */
+    char *full_name;       /* owned */
+    char *postscript;      /* owned */
+    int32_t ascent_units;  /* font units, positive up */
+    int32_t descent_units; /* font units, positive down */
+    int32_t line_gap_units;
+    int32_t x_height_units;
+    int32_t cap_height_units;
+    int32_t underline_pos_units;
+    int32_t underline_size_units;
+    int32_t strike_pos_units;
+    int32_t strike_size_units;
+};
+
+static inline uint16_t cb_font_u16(const uint8_t *p) {
+    return (uint16_t)(((uint32_t)p[0] << 8) | (uint32_t)p[1]);
+}
+
+static inline int16_t cb_font_i16(const uint8_t *p) {
+    return (int16_t)cb_font_u16(p);
+}
+
+static inline uint32_t cb_font_u32(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static inline int16_t cb_font_i16_at(const uint8_t *d, size_t size, size_t at) {
+    if (at + 2 > size) return 0;
+    return cb_font_i16(d + at);
+}
+
+static inline uint16_t cb_font_u16_at(const uint8_t *d, size_t size, size_t at) {
+    if (at + 2 > size) return 0;
+    return cb_font_u16(d + at);
+}
+
+static inline uint32_t cb_font_u32_at(const uint8_t *d, size_t size, size_t at) {
+    if (at + 4 > size) return 0;
+    return cb_font_u32(d + at);
+}
+
+static inline uint8_t cb_font_u8_at(const uint8_t *d, size_t size, size_t at) {
+    if (at + 1 > size) return 0;
+    return d[at];
+}
+
+/* ---- cross-module helpers (implemented in the listed .cp file) ---- */
+
+/* cb_font_sfnt.cp */
+CPLUS_NULLABLE char *cb_font_strdup(const char *s);
+int cb_font_read_file(const char *path, uint8_t **out, size_t *out_size);
+int cb_font_file_offsets(const uint8_t *data, size_t size, uint32_t *out, int cap);
+int cb_font_face_load(CbFontFace *face);
+int cb_font_face_parse(CbFontFace *face);
+int cb_font_face_ensure(CbFontFace *face);
+void cb_font_face_unload(CbFontFace *face);
+void cb_font_face_free(CbFontFace *face);
+void cb_font_fold_key(const char *in, char *out, size_t cap);
+
+/* cb_font_cmap.cp */
+uint32_t cb_font_cmap_raw(const CbFontFace *face, uint32_t at, uint32_t fmt, uint32_t cp);
+uint32_t cb_font_face_glyph(const CbFontFace *face, uint32_t cp);
+
+/* cb_font_glyf.cp */
+int cb_font_glyf_path(const CbFontFace *face, uint32_t gid, float scale, CbPath *out);
+int cb_font_glyf_bbox(const CbFontFace *face, uint32_t gid, int32_t box[4]);
+
+/* cb_font_metrics.cp */
+int32_t cb_font_advance_units(const CbFontFace *face, uint32_t gid);
+int32_t cb_font_lsb_units(const CbFontFace *face, uint32_t gid);
+int cb_font_kern_units(const CbFontFace *face, uint32_t left, uint32_t right);
+
+#endif /* CB_FONT_INTERNAL_HP */
