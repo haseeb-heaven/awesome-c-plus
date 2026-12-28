@@ -23,11 +23,13 @@ import os
 import platform
 import re
 import statistics
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import zlib
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
 
@@ -133,6 +135,69 @@ def png_dims(path: Path) -> tuple[int, int] | None:
     return int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
 
 
+def png_pixel_stats(path: Path) -> dict:
+    """Decode an RGBA8/RGB8 PNG and count non-white and dark pixels."""
+    data = path.read_bytes()
+    if len(data) < 24 or data[:8] != b"\x89PNG\r\n\x1a\n":
+        raise RuntimeError(f"{path.name} is not a PNG")
+    pos = 8
+    width = height = color_type = 0
+    idat = bytearray()
+    while pos < len(data):
+        (length,) = struct.unpack(">I", data[pos : pos + 4])
+        tag = data[pos + 4 : pos + 8]
+        body = data[pos + 8 : pos + 8 + length]
+        pos += 12 + length
+        if tag == b"IHDR":
+            width, height, _depth, color_type, _, _, _interlace = struct.unpack(">IIBBBBB", body)
+        elif tag == b"IDAT":
+            idat.extend(body)
+        elif tag == b"IEND":
+            break
+    bpp = 4 if color_type == 6 else 3
+    raw = zlib.decompress(bytes(idat))
+    stride = width * bpp
+    prev = bytearray(stride)
+    nonwhite = 0
+    dark = 0
+    offset = 0
+    for _y in range(height):
+        flt = raw[offset]
+        offset += 1
+        line = bytearray(raw[offset : offset + stride])
+        offset += stride
+        for i in range(stride):
+            a = line[i - bpp] if i >= bpp else 0
+            b = prev[i]
+            c = prev[i - bpp] if i >= bpp else 0
+            if flt == 1:
+                v = (line[i] + a) & 0xFF
+            elif flt == 2:
+                v = (line[i] + b) & 0xFF
+            elif flt == 3:
+                v = (line[i] + ((a + b) >> 1)) & 0xFF
+            elif flt == 4:
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                pred = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+                v = (line[i] + pred) & 0xFF
+            else:
+                v = line[i]
+            line[i] = v
+        for x in range(0, stride, bpp):
+            r, g, b = line[x], line[x + 1], line[x + 2]
+            if not (r == 255 and g == 255 and b == 255):
+                nonwhite += 1
+            if r < 64 and g < 64 and b < 64:
+                dark += 1
+        prev = line
+    return {
+        "pixels": width * height,
+        "nonwhite": nonwhite,
+        "dark": dark,
+    }
+
+
 def bench_page_set(tool: Path, command: str, pages: list[str], base: str, reps: int) -> dict:
     wall, rss, cpu = [], [], []
     for _ in range(reps):
@@ -217,6 +282,7 @@ def bench_screenshot(tool: Path, url: str, reps: int, workdir: Path) -> dict:
         "cpu_s": round(statistics.median(cpu), 4),
         "png_dims": list(dims),
         "png_bytes": out_png.stat().st_size,
+        "png_pixels": png_pixel_stats(out_png),
     }
 
 

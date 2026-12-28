@@ -131,6 +131,10 @@ typedef struct CbStyleTable CbStyleTable; /* opaque, owned by cb_css_cascade.cp 
 
 int cb_style_table_init(CbStyleTable *table, const CbDom *dom);
 void cb_style_table_drop(CbStyleTable *table);
+/* Explicitly owned style table (use the init/drop pair on NULL for the
+ * process-wide table instead). */
+CbStyleTable *cb_style_table_create(const CbDom *dom);
+void cb_style_table_destroy(CbStyleTable *table);
 /* Compute styles for every node in `dom` from `sheets[0..sheet_count)`.
  * Returns 0 on success. `sheets` may be NULL. */
 int cb_cascade_compute(CbStyleTable *table, const CbDom *dom, const CbStylesheet *const *sheets,

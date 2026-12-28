@@ -20,6 +20,10 @@ fixtures from a loopback HTTP server on `127.0.0.1:17443`.
   selftest, Wave 1 command output for html/text/links/metadata/markdown/
   tables/extract/screenshot, honest "not implemented yet" exit codes for
   Wave 2+ commands), frozen header checks, and golden manifest integrity.
+- `test_screenshot.py` — pixel-level screenshot tests: decoded PNGs must paint
+  red backgrounds and dark text ink, and each fixture page's screenshot must
+  match the committed golden's dimensions and painted-area shape over the
+  loopback server (a white-only regression fails).
 - `fixtures/pages/` — six offline HTML fixture pages.
 - `fixtures/assets/` — shared stylesheet and a 16×16 PNG.
 - `fixtures/extract-spec.json` — selector-spec used for golden `extract`.

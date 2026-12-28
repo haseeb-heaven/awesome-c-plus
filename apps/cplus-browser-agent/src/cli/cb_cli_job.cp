@@ -247,6 +247,31 @@ static const char *cli_net_error_code(CbNetError rc) {
 #define CB_JOB_HAVE_SCREENSHOT 1
 #endif
 
+#ifdef CB_JOB_HAVE_SCREENSHOT
+static void job_collect_doc_css(const CbDom *dom, uint32_t node, CbStylesheet *sheet) {
+    const CbNode *n = cb_dom_node_const(dom, node);
+    uint32_t child;
+    if (!n) return;
+    if (n->type == CB_NT_ELEMENT) {
+        const char *tag = cb_dom_tag(dom, node);
+        if (tag && strcmp(tag, "style") == 0) {
+            CbBuf css;
+            cb_buf_init(&css);
+            cb_dom_text_content(dom, node, &css);
+            if (cb_buf_len(&css) > 0) {
+                cb_css_parse(sheet, cb_buf_data(&css), cb_buf_len(&css));
+            }
+            cb_buf_drop(&css);
+        }
+    }
+    child = n->first_child;
+    while (child != CB_NODE_NONE) {
+        job_collect_doc_css(dom, child, sheet);
+        child = cb_dom_next_sibling(dom, child);
+    }
+}
+#endif
+
 static int cli_command_supported(uint32_t cmd) {
     switch (cmd) {
         case CB_CMD_HTML:
@@ -541,6 +566,9 @@ static void job_run(const CbCliOptions *opts, const char *url_in, CbCookieJar *j
                 CbLayout layout;
                 CbPaintOpts popts;
                 CbCanvas canvas;
+                CbStyleTable *styles = NULL;
+                CbStylesheet sheet;
+                int have_sheet = 0;
                 uint32_t out_h = 0;
                 int jpeg = cli_format_is_jpeg(opts);
                 long long t_render0 = cli_now_us();
@@ -549,12 +577,34 @@ static void job_run(const CbCliOptions *opts, const char *url_in, CbCookieJar *j
                 cb_font_db_init(&fonts);
                 cb_font_db_scan_system(&fonts);
                 cb_layout_init(&layout);
-                if (cb_layout_compute(&layout, &dom, NULL, &vp, &fonts, NULL, NULL) != 0) {
+                styles = cb_style_table_create(&dom);
+                if (styles) {
+                    CbMediaEnv menv;
+                    const CbStylesheet *sheets[1];
+                    uint32_t sheet_count = 0;
+                    cb_css_media_env_default(&menv);
+                    menv.width = vp.width;
+                    menv.height = vp.height;
+                    menv.dpr = vp.dpr;
+                    if (cb_css_stylesheet_init(&sheet, &dom.intern, CB_ORIGIN_AUTHOR) == 0) {
+                        job_collect_doc_css(&dom, dom.root, &sheet);
+                        have_sheet = 1;
+                        sheets[0] = &sheet;
+                        sheet_count = 1;
+                    }
+                    if (cb_cascade_compute(styles, &dom, sheet_count ? sheets : NULL,
+                                           sheet_count, &menv) != 0) {
+                        job_fail(out, CB_EXIT_RENDER, "internal", "style cascade failed");
+                    }
+                }
+                if (out->fail_exit == 0 &&
+                    cb_layout_compute(&layout, &dom, styles, &vp, &fonts, NULL, NULL) != 0) {
                     job_fail(out, CB_EXIT_RENDER, "internal", "layout failed");
-                } else {
+                }
+                if (out->fail_exit == 0) {
                     cb_paint_opts_default(&popts);
                     memset(&canvas, 0, sizeof(canvas));
-                    if (cb_paint_render_page(&canvas, &layout, &dom, NULL, &fonts, &popts,
+                    if (cb_paint_render_page(&canvas, &layout, &dom, styles, &fonts, &popts,
                                              opts->full_page, &out_h) != 0) {
                         job_fail(out, CB_EXIT_RENDER, "internal", "paint failed");
                     } else {
@@ -571,6 +621,8 @@ static void job_run(const CbCliOptions *opts, const char *url_in, CbCookieJar *j
                         cb_canvas_drop(&canvas);
                     }
                 }
+                if (have_sheet) cb_css_stylesheet_drop(&sheet);
+                if (styles) cb_style_table_destroy(styles);
                 cb_layout_drop(&layout);
                 cb_font_db_drop(&fonts);
                 job_timing(out, "render", cli_now_us() - t_render0);
