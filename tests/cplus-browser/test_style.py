@@ -403,7 +403,7 @@ static uint32_t mk_add_selector(fc_stylesheet *sheet, const mk_selector *sel) {
         return FC_NONE_ID;
     dst = (mk_selector *)fc_arena_ptr(&sheet->selectors, off);
     *dst = *sel;
-    return off / (uint32_t)sizeof(mk_selector);
+    return off;
 }
 
 static uint32_t mk_add_decl(fc_stylesheet *sheet, uint32_t prop_id, uint32_t val_id,
@@ -417,7 +417,7 @@ static uint32_t mk_add_decl(fc_stylesheet *sheet, uint32_t prop_id, uint32_t val
     d->value_id = val_id;
     d->important = important;
     d->origin = FC_ORIGIN_AUTHOR;
-    return off / (uint32_t)sizeof(fc_decl);
+    return off;
 }
 
 static uint32_t mk_add_rule(fc_stylesheet *sheet, const fc_rule *rule) {
@@ -602,15 +602,16 @@ static void mk_spec_selector(const mk_selector *sel, fc_specificity *sp) {
 int fc_css_selector_match(const fc_stylesheet *sheet, uint32_t selector_off,
                           const fc_document *doc, fc_node_id node, fc_specificity *out_spec) {
     const mk_selector *selectors;
-    uint32_t cap;
     const mk_selector *sel;
     if (sheet == (const fc_stylesheet *)0 || doc == (const fc_document *)0)
         return 0;
     selectors = (const mk_selector *)fc_arena_ptr(&sheet->selectors, 0);
-    cap = sheet->selectors.len / (uint32_t)sizeof(mk_selector);
-    if (selectors == (const mk_selector *)0 || selector_off >= cap)
+    if (selectors == (const mk_selector *)0 ||
+        selector_off + (uint32_t)sizeof(mk_selector) > sheet->selectors.len)
         return 0;
-    sel = &selectors[selector_off];
+    sel = (const mk_selector *)fc_arena_ptr(&sheet->selectors, selector_off);
+    if (sel == (const mk_selector *)0)
+        return 0;
     if (sel->count == 0u)
         return 0;
     if (out_spec != (fc_specificity *)0)
@@ -618,6 +619,35 @@ int fc_css_selector_match(const fc_stylesheet *sheet, uint32_t selector_off,
     if (!mk_match_at(sel, sel->count - 1u, doc, node))
         return 0;
     return 1;
+}
+
+int fc_css_selector_match_list(const fc_stylesheet *sheet, uint32_t selector_off,
+                               uint32_t selector_count, const fc_document *doc, fc_node_id node,
+                               fc_specificity *out_spec) {
+    uint32_t i;
+    int matched = 0;
+    fc_specificity best;
+    best.a = 0u;
+    best.b = 0u;
+    best.c = 0u;
+    if (sheet == (const fc_stylesheet *)0 || doc == (const fc_document *)0)
+        return 0;
+    for (i = 0u; i < selector_count; i++) {
+        fc_specificity sp;
+        sp.a = 0u;
+        sp.b = 0u;
+        sp.c = 0u;
+        if (fc_css_selector_match(sheet, selector_off + i * (uint32_t)sizeof(mk_selector), doc,
+                                  node, &sp)) {
+            if (!matched || sp.a > best.a ||
+                (sp.a == best.a && (sp.b > best.b || (sp.b == best.b && sp.c > best.c))))
+                best = sp;
+            matched = 1;
+        }
+    }
+    if (out_spec != (fc_specificity *)0)
+        *out_spec = best;
+    return matched;
 }
 
 static void mk_parse_declarations(mk_parser *p, fc_rule *rule) {
@@ -1549,6 +1579,39 @@ static void t_shadow_and_misc(void) {
     hdrop(&h);
 }
 
+static void t_multi_selector_decl(void) {
+    harness h;
+    fc_style_set set;
+    fc_node_id a, b;
+    const fc_computed *cs;
+    const char *css =
+        "div, span, p { color: #ff0000; font-size: 20px; margin-left: 3px; }\n"
+        ".first, .second, .third, .fourth { padding-top: 4px; padding-left: 8px; opacity: 0.25; }\n"
+        ".hit, #target, article { color: #00ff00; margin-left: 9px; font-weight: 700; }\n";
+    hinit(&h);
+    a = el(&h, "p", h.body);
+    fc_dom_set_attr(&h.doc, a, "class", "third");
+    fc_dom_set_attr(&h.doc, a, "id", "target");
+    b = el(&h, "div", h.body);
+    fc_dom_set_attr(&h.doc, b, "class", "first");
+    ck_int("multi compute", compute(&h, &set, css, "", 800u, 600u), 0);
+    cs = fc_style_for(&set, a);
+    ck_float("multi rule3 selector2 color r", cs->color.r, 0.0);
+    ck_float("multi rule3 selector2 color g", cs->color.g, 1.0);
+    ck_float("multi rule1 selector3 font-size", cs->font_size, 20.0);
+    ck_float("multi rule3 decl2 margin-left", cs->margin[3], 9.0);
+    ck_float("multi rule2 decl1 padding-top", cs->padding[0], 4.0);
+    ck_float("multi rule2 decl2 padding-left", cs->padding[3], 8.0);
+    ck_float("multi rule2 decl3 opacity", cs->opacity, 0.25);
+    ck_int("multi rule3 decl3 font-weight", (long)cs->font_weight, 700);
+    cs = fc_style_for(&set, b);
+    ck_float("multi div selector1 color r", cs->color.r, 1.0);
+    ck_float("multi div margin-left", cs->margin[3], 3.0);
+    ck_float("multi div padding-left", cs->padding[3], 8.0);
+    fc_style_drop(&set);
+    hdrop(&h);
+}
+
 static void t_selftest(void) {
     g_checks++;
     if (fc_style_selftest() != 0) {
@@ -1586,6 +1649,8 @@ int main(int argc, char **argv) {
         t_selectors_specificity();
     if (strcmp(which, "all") == 0 || strcmp(which, "shadow_and_misc") == 0)
         t_shadow_and_misc();
+    if (strcmp(which, "all") == 0 || strcmp(which, "multi_selector_decl") == 0)
+        t_multi_selector_decl();
     if (strcmp(which, "all") == 0 || strcmp(which, "selftest") == 0)
         t_selftest();
     printf("%s (%d checks, %d failed)\n", g_fails == 0 ? "OK" : "FAILED", g_checks, g_fails);
@@ -1607,6 +1672,7 @@ TESTS = [
     "media_inline_css",
     "selectors_specificity",
     "shadow_and_misc",
+    "multi_selector_decl",
 ]
 
 

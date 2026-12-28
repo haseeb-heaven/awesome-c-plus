@@ -10,6 +10,7 @@
 #include <string.h>
 #include <stdint.h>
 #include "fc_style_internal.hp"
+#include "../css/fc_css_internal.hp"
 
 int fc_style_cand_add(fc_style_cand_list *list, const fc_style_cand *c) {
     fc_style_cand *grown;
@@ -595,24 +596,18 @@ void fc_style_collect_sheet(fc_style_cand_list *list, fc_intern *t, const fc_sty
                             const fc_document *doc, fc_node_id node, uint32_t origin, uint32_t vw,
                             uint32_t vh, uint32_t *order_counter) {
     const fc_rule *rules;
-    const fc_decl *decls;
     uint32_t rule_cap;
-    uint32_t decl_cap;
     uint32_t r;
     if (list == (fc_style_cand_list *)0 || t == (fc_intern *)0 ||
         sheet == (const fc_stylesheet *)0 || doc == (const fc_document *)0)
         return;
     rules = (const fc_rule *)fc_arena_ptr(&sheet->rules, 0);
-    decls = (const fc_decl *)fc_arena_ptr(&sheet->decls, 0);
     if (rules == (const fc_rule *)0)
         return;
     rule_cap = sheet->rules.len / (uint32_t)sizeof(fc_rule);
-    decl_cap = decls != (const fc_decl *)0 ? sheet->decls.len / (uint32_t)sizeof(fc_decl) : 0u;
     for (r = 0; r < rule_cap; r++) {
         const fc_rule *rule = &rules[r];
         fc_specificity best = {0u, 0u, 0u};
-        int matched = 0;
-        uint32_t s;
         uint32_t d;
         if (rule->media_len > 0u && rule->media_off != FC_NONE_ID) {
             const char *prelude = (const char *)fc_arena_ptr(&sheet->text, rule->media_off);
@@ -620,33 +615,20 @@ void fc_style_collect_sheet(fc_style_cand_list *list, fc_intern *t, const fc_sty
                 fc_css_media_matches(prelude, rule->media_len, vw, vh) == 0)
                 continue;
         }
-        if (decls == (const fc_decl *)0 || rule->decl_count == 0u)
+        if (rule->decl_count == 0u || rule->selector_count == 0u)
             continue;
-        for (s = 0; s < rule->selector_count; s++) {
-            fc_specificity sp;
-            sp.a = 0u;
-            sp.b = 0u;
-            sp.c = 0u;
-            if (fc_css_selector_match(sheet, rule->selector_off + s, doc, node, &sp) != 0) {
-                if (matched == 0 || sp.a > best.a ||
-                    (sp.a == best.a && (sp.b > best.b ||
-                                        (sp.b == best.b && sp.c > best.c)))) {
-                    best = sp;
-                }
-                matched = 1;
-            }
-        }
-        if (matched == 0)
+        if (fc_css_selector_match_list(sheet, rule->selector_off, rule->selector_count, doc,
+                                       node, &best) == 0)
             continue;
         for (d = 0; d < rule->decl_count; d++) {
-            uint32_t di = rule->decl_off + d;
+            uint32_t di = rule->decl_off + d * (uint32_t)sizeof(fc_decl);
             const fc_decl *decl;
             const char *prop;
             const char *value;
             uint32_t order;
-            if (di >= decl_cap)
-                continue;
-            decl = &decls[di];
+            if (di < rule->decl_off || di + (uint32_t)sizeof(fc_decl) > sheet->decls.len)
+                break;
+            decl = (const fc_decl *)fc_arena_ptr(&sheet->decls, di);
             prop = fc_intern_str(t, decl->prop_id);
             value = fc_intern_str(t, decl->value_id);
             order = order_counter != (uint32_t *)0 ? *order_counter : r;
