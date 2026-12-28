@@ -10,6 +10,10 @@
 #include <string.h>
 #include <strings.h>
 #include <stdint.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include "fc_font_internal.hp"
 
 CPLUS_NULLABLE char *fc_font_strdup(const char *s) {
@@ -54,7 +58,33 @@ int fc_font_read_file(const char *path, uint8_t **out, size_t *out_size) {
     return 0;
 }
 
-/* Lowercases and strips everything except [a-z0-9] so "Helvetica" and
+int fc_font_map_file(const char *path, uint8_t **out, size_t *out_size) {
+    int fd;
+    struct stat st;
+    void *map;
+    if (!path || !out || !out_size) return -1;
+    *out = NULL;
+    *out_size = 0;
+    fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    if (fstat(fd, &st) != 0 || st.st_size <= 12 ||
+        (unsigned long long)st.st_size > 128ull * 1024ull * 1024ull) {
+        close(fd);
+        return -1;
+    }
+    map = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (map == MAP_FAILED) return -1;
+    *out = (uint8_t *)map;
+    *out_size = (size_t)st.st_size;
+    return 0;
+}
+
+void fc_font_unmap_file(uint8_t *data, size_t size) {
+    if (data && size > 0) (void)munmap((void *)data, size);
+}
+
+/* Lowercases and strips everything except [a-z0-9] so "Helvetica" and except [a-z0-9] so "Helvetica" and
  * "Helvetica Neue" compare predictably; spaces are kept as single spaces. */
 void fc_font_fold_key(const char *in, char *out, size_t cap) {
     size_t j = 0;
@@ -113,7 +143,7 @@ int fc_font_face_load(fc_font_face *face) {
         face->data_loaded = -1;
         return -1;
     }
-    if (fc_font_read_file(face->path, &buf, &size) != 0 || !buf) {
+    if (fc_font_map_file(face->path, &buf, &size) != 0 || !buf) {
         face->data_loaded = -1;
         return -1;
     }
@@ -125,7 +155,7 @@ int fc_font_face_load(fc_font_face *face) {
 
 void fc_font_face_unload(fc_font_face *face) {
     if (!face) return;
-    if (face->data) free(face->data);
+    if (face->data) fc_font_unmap_file(face->data, face->data_size);
     face->data = NULL;
     face->data_size = 0;
     face->data_loaded = 0;
@@ -463,7 +493,7 @@ int fc_font_face_ensure(fc_font_face *face) {
 
 void fc_font_face_free(fc_font_face *face) {
     if (!face) return;
-    if (face->data) free(face->data);
+    if (face->data) fc_font_unmap_file(face->data, face->data_size);
     face->data = NULL;
     face->data_size = 0;
     face->data_loaded = 0;

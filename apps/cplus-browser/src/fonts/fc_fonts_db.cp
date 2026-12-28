@@ -44,9 +44,11 @@ static void fc_cache_drop(fc_glyph_cache *cache) {
     uint32_t i;
     if (!cache) return;
     for (i = 0; i < cache->count; i++) {
-        if (cache->entries[i].alpha) free(cache->entries[i].alpha);
+        if (cache->entries[i].bm.alpha) free(cache->entries[i].bm.alpha);
     }
     if (cache->entries) free(cache->entries);
+    if (cache->buckets) free(cache->buckets);
+    if (cache->resolve) free(cache->resolve);
     free(cache);
 }
 
@@ -102,10 +104,10 @@ fc_font_id fc_fonts_load_file(fc_font_db *db, const char *path) {
         fc_font_id existing = fc_db_find_path(db, path);
         if (existing != FC_NONE_ID) return existing;
     }
-    if (fc_font_read_file(path, &buf, &len) != 0 || !buf) return FC_NONE_ID;
+    if (fc_font_map_file(path, &buf, &len) != 0 || !buf) return FC_NONE_ID;
     n = fc_font_file_offsets(buf, len, offsets, 256);
     if (n <= 0) {
-        free(buf);
+        fc_font_unmap_file(buf, len);
         return FC_NONE_ID;
     }
     for (i = 0; i < n; i++) {
@@ -131,7 +133,7 @@ fc_font_id fc_fonts_load_file(fc_font_db *db, const char *path) {
         if (first == FC_NONE_ID) first = db->face_count;
         added++;
     }
-    free(buf);
+    fc_font_unmap_file(buf, len);
     if (added == 0) return FC_NONE_ID;
     return first;
 }
@@ -303,15 +305,52 @@ static fc_font_id fc_match_any(const fc_font_db *db, uint32_t weight, int italic
     return best_id;
 }
 
+static fc_font_id fc_resolve_cached(fc_font_db *db, const char *key, uint32_t weight, int italic) {
+    fc_glyph_cache *cache = fc_cache_of(db);
+    uint32_t i;
+    if (!cache) return FC_NONE_ID;
+    for (i = 0; i < cache->resolve_count; i++) {
+        fc_resolve_cache_entry *e = &cache->resolve[i];
+        if (e->weight == weight && e->italic == italic && strcmp(e->family, key) == 0)
+            return e->font;
+    }
+    return FC_NONE_ID;
+}
+
+static void fc_resolve_store(fc_font_db *db, const char *key, uint32_t weight, int italic,
+                             fc_font_id font) {
+    fc_glyph_cache *cache = fc_cache_of(db);
+    fc_resolve_cache_entry *e;
+    if (!cache) return;
+    if (cache->resolve_count == cache->resolve_cap) {
+        uint32_t ncap = cache->resolve_cap ? cache->resolve_cap * 2 : 16;
+        fc_resolve_cache_entry *next =
+            (fc_resolve_cache_entry *)realloc(cache->resolve, (size_t)ncap * sizeof(fc_resolve_cache_entry));
+        if (!next) return;
+        cache->resolve = next;
+        cache->resolve_cap = ncap;
+    }
+    e = &cache->resolve[cache->resolve_count++];
+    memset(e, 0, sizeof(*e));
+    snprintf(e->family, sizeof(e->family), "%s", key ? key : "");
+    e->weight = weight;
+    e->italic = italic;
+    e->font = font;
+}
+
 fc_font_id fc_fonts_resolve(fc_font_db *db, const char *family, uint32_t weight, int italic) {
     char key[256];
     int monospace = 0;
     fc_font_id id = FC_NONE_ID;
     if (!db) return FC_NONE_ID;
-    if (fc_db_scan_system(db) < 0 && db->face_count == 0) return FC_NONE_ID;
-    if (db->face_count == 0) return FC_NONE_ID;
     key[0] = '\0';
     if (family) fc_font_fold_key(family, key, sizeof(key));
+    {
+        fc_font_id hit = fc_resolve_cached(db, key, weight, italic);
+        if (hit != FC_NONE_ID) return hit;
+    }
+    if (fc_db_scan_system(db) < 0 && db->face_count == 0) return FC_NONE_ID;
+    if (db->face_count == 0) return FC_NONE_ID;
     if (strcmp(key, "monospace") == 0 || strcmp(key, "ui-monospace") == 0) monospace = 1;
     if (key[0] != '\0' && strcmp(key, "serif") != 0 && strcmp(key, "sans-serif") != 0 &&
         strcmp(key, "sans") != 0 && strcmp(key, "monospace") != 0 &&
@@ -338,6 +377,7 @@ fc_font_id fc_fonts_resolve(fc_font_db *db, const char *family, uint32_t weight,
         if (id == FC_NONE_ID) id = fc_match_chain(db, FC_CHAIN_MONO, weight, italic, 1);
         if (id == FC_NONE_ID) id = fc_match_any(db, weight, italic, monospace);
     }
+    fc_resolve_store(db, key, weight, italic, id);
     return id;
 }
 
@@ -408,61 +448,90 @@ static uint32_t fc_size_key(float font_size) {
     return bits;
 }
 
+static uint32_t fc_glyph_hash(fc_font_id font, uint32_t gid, uint32_t size_key) {
+    uint32_t h = font * 2654435761u ^ gid * 2246822519u ^ size_key * 3266489917u;
+    return (h ^ (h >> 15)) & 1023u;
+}
+
+static void fc_glyph_buckets_init(fc_glyph_cache *cache) {
+    uint32_t i;
+    if (cache->buckets) return;
+    cache->bucket_cap = 1024u;
+    cache->buckets = (uint32_t *)malloc((size_t)cache->bucket_cap * sizeof(uint32_t));
+    if (!cache->buckets) {
+        cache->bucket_cap = 0u;
+        return;
+    }
+    for (i = 0; i < cache->bucket_cap; i++) cache->buckets[i] = 0xFFFFFFFFu;
+}
+
+static fc_glyph_cache_entry *fc_glyph_find(fc_glyph_cache *cache, fc_font_id font, uint32_t gid,
+                                           uint32_t key) {
+    uint32_t idx;
+    if (!cache || !cache->buckets) return NULL;
+    idx = cache->buckets[fc_glyph_hash(font, gid, key)];
+    while (idx != 0xFFFFFFFFu && idx < cache->count) {
+        fc_glyph_cache_entry *e = &cache->entries[idx];
+        if (e->font == font && e->gid == gid && e->size_key == key) return e;
+        idx = e->next;
+    }
+    return NULL;
+}
+
+static fc_glyph_cache_entry *fc_glyph_insert(fc_glyph_cache *cache, fc_font_id font, uint32_t gid,
+                                             uint32_t key, const fc_glyph_bitmap *bm) {
+    fc_glyph_cache_entry *e;
+    uint32_t idx, h;
+    if (!cache || !cache->buckets || cache->count >= FC_GLYPH_CACHE_MAX) return NULL;
+    if (cache->count == cache->cap) {
+        uint32_t ncap = cache->cap ? cache->cap * 2 : 32;
+        fc_glyph_cache_entry *next =
+            (fc_glyph_cache_entry *)realloc(cache->entries,
+                                            (size_t)ncap * sizeof(fc_glyph_cache_entry));
+        if (!next) return NULL;
+        cache->entries = next;
+        cache->cap = ncap;
+    }
+    idx = cache->count;
+    e = &cache->entries[idx];
+    memset(e, 0, sizeof(*e));
+    e->font = font;
+    e->gid = gid;
+    e->size_key = key;
+    e->bm = *bm;
+    e->bm.alpha = fc_dup_alpha(bm->alpha, (size_t)bm->w * (size_t)bm->h);
+    if (!e->bm.alpha && (size_t)bm->w * (size_t)bm->h > 0) return NULL;
+    h = fc_glyph_hash(font, gid, key);
+    e->next = cache->buckets[h];
+    cache->buckets[h] = idx;
+    cache->count++;
+    return e;
+}
+
 int fc_fonts_glyph(fc_font_db *db, fc_font_id font, fc_glyph_id gid, float font_size,
                    fc_glyph_bitmap *out) {
     fc_glyph_cache *cache;
-    uint32_t key;
-    uint32_t i;
+    fc_glyph_cache_entry *e;
     fc_glyph_bitmap tmp;
+    uint32_t key;
     if (!db || !out) return -1;
     memset(out, 0, sizeof(*out));
     cache = fc_cache_of(db);
     if (!cache) return -1;
+    fc_glyph_buckets_init(cache);
     key = fc_size_key(font_size);
-    for (i = 0; i < cache->count; i++) {
-        fc_glyph_cache_entry *e = &cache->entries[i];
-        if (e->font == font && e->gid == (uint32_t)gid && e->size_key == key) {
-            out->w = e->w;
-            out->h = e->h;
-            out->left = e->left;
-            out->top = e->top;
-            out->advance = e->advance;
-            out->alpha = fc_dup_alpha(e->alpha, (size_t)e->w * (size_t)e->h);
-            if (!out->alpha && (size_t)e->w * (size_t)e->h > 0) return -1;
-            return 0;
-        }
+    e = fc_glyph_find(cache, font, (uint32_t)gid, key);
+    if (e) {
+        *out = e->bm;
+        out->alpha = fc_dup_alpha(e->bm.alpha, (size_t)e->bm.w * (size_t)e->bm.h);
+        if (!out->alpha && (size_t)e->bm.w * (size_t)e->bm.h > 0) return -1;
+        return 0;
     }
-    memset(&tmp, 0, sizeof(fc_glyph_bitmap));
-    if (fc_rasterize_uncached(db, font, gid, font_size, &tmp) != 0) return -1;
+    memset(&tmp, 0, sizeof(tmp));
+    if (fc_rasterize_uncached(db, font, (uint32_t)gid, font_size, &tmp) != 0) return -1;
     *out = tmp;
-    if (cache->count < FC_GLYPH_CACHE_MAX) {
-        fc_glyph_cache_entry *e;
-        if (cache->count == cache->cap) {
-            uint32_t ncap = cache->cap ? cache->cap * 2 : 32;
-            fc_glyph_cache_entry *next =
-                (fc_glyph_cache_entry *)realloc(cache->entries,
-                                                (size_t)ncap * sizeof(fc_glyph_cache_entry));
-            if (next) {
-                cache->entries = next;
-                cache->cap = ncap;
-            }
-        }
-        if (cache->count < cache->cap) {
-            e = &cache->entries[cache->count];
-            memset(e, 0, sizeof(*e));
-            e->font = font;
-            e->gid = (uint32_t)gid;
-            e->size_key = key;
-            e->w = out->w;
-            e->h = out->h;
-            e->left = out->left;
-            e->top = out->top;
-            e->advance = out->advance;
-            e->alpha = fc_dup_alpha(out->alpha, (size_t)out->w * (size_t)out->h);
-            if (e->alpha || (size_t)out->w * (size_t)out->h == 0) cache->count++;
-        }
-        db->cache_count = cache->count;
-    }
+    fc_glyph_insert(cache, font, (uint32_t)gid, key, &tmp);
+    db->cache_count = cache->count;
     return 0;
 }
 
