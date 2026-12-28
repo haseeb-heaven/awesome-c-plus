@@ -25,6 +25,7 @@
 #include <stdint.h>
 #include <math.h>
 #include "../include/fc_layout.hp"
+#include "../style/fc_style_ext.hp"
 #include "fc_layout_extra.hp"
 
 #define FC_EDGE_T 0
@@ -51,6 +52,7 @@
 /* Off by default so the frozen contract tests exercise spec layout; the CLI
  * render pipeline turns it on to match the upstream Falco reference corpus. */
 static int g_fc_falco_compat = 0;
+static int g_fc_layout_standards = 0;
 
 void fc_layout_set_debug_fidelity(int on) {
     g_fc_falco_compat = on != 0 ? 1 : 0;
@@ -58,6 +60,14 @@ void fc_layout_set_debug_fidelity(int on) {
 
 int fc_layout_debug_fidelity(void) {
     return g_fc_falco_compat;
+}
+
+void fc_layout_set_standards(int on) {
+    g_fc_layout_standards = on != 0 ? 1 : 0;
+}
+
+int fc_layout_standards(void) {
+    return g_fc_layout_standards;
 }
 
 /* ------------------------------------------------------------------ */
@@ -260,6 +270,20 @@ static float attr_float(const fc_lay_ctx *c, const fc_node *n, const char *name,
     return (float)v;
 }
 
+static float fc_marg(const fc_computed *st, int i) {
+    float v;
+    if (st == (const fc_computed *)0)
+        return 0.0f;
+    v = st->margin[i];
+    if (v <= -1.0e8f)
+        return 0.0f;
+    return v;
+}
+
+static int fc_marg_is_auto(const fc_computed *st, int i) {
+    return st != (const fc_computed *)0 && st->margin[i] <= -1.0e8f;
+}
+
 static float st_border_edge(const fc_computed *st, int i) {
     if (st->border_style[i] == 0u)
         return 0.0f;
@@ -414,7 +438,7 @@ static void box_copy_edges_from_style(fc_lay_ctx *c, fc_box_id id, const fc_comp
     if (b == (fc_box *)0 || st == (const fc_computed *)0)
         return;
     for (i = 0; i < 4; i++) {
-        b->margin[i] = st->margin[i];
+        b->margin[i] = fc_marg(st, i);
         b->padding[i] = st->padding[i];
         b->border[i] = st_border_edge(st, i);
     }
@@ -436,6 +460,19 @@ static float measure_char_ascii(unsigned char ch, float font_size) {
     return font_size * avg;
 }
 
+static float measure_char_helvetica(unsigned char ch, float font_size) {
+    static const unsigned short w[95] = {
+        278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584, 278, 333, 278, 278,
+        556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 278, 278, 584, 584, 584, 556,
+        1015, 667, 667, 722, 722, 667, 611, 778, 722, 278, 500, 667, 556, 833, 722, 778,
+        667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611, 278, 278, 278, 469, 556,
+        333, 556, 556, 500, 556, 556, 278, 556, 556, 222, 222, 500, 222, 833, 556, 556,
+        556, 556, 333, 500, 278, 556, 500, 722, 500, 500, 500, 334, 260, 334, 584};
+    if (ch >= 32u && ch <= 126u)
+        return font_size * ((float)w[ch - 32u] / 1000.0f);
+    return measure_char_ascii(ch, font_size);
+}
+
 static float measure_text_n(const char *s, uint32_t len, float font_size) {
     float total = 0.0f;
     uint32_t i = 0u;
@@ -444,7 +481,10 @@ static float measure_text_n(const char *s, uint32_t len, float font_size) {
     while (i < len) {
         unsigned char ch = (unsigned char)s[i];
         if (ch < 0x80u) {
-            total += measure_char_ascii(ch, font_size);
+            if (g_fc_layout_standards)
+                total += measure_char_helvetica(ch, font_size);
+            else
+                total += measure_char_ascii(ch, font_size);
             i++;
         } else {
             /* approximate one non-ASCII scalar as a full-width-ish advance */
@@ -464,6 +504,12 @@ static float measure_text_n(const char *s, uint32_t len, float font_size) {
 
 static float space_advance(float font_size) {
     return measure_char_ascii((unsigned char)' ', font_size) * 0.3f;
+}
+
+static float inline_space_advance(float font_size) {
+    if (g_fc_layout_standards)
+        return font_size * 0.28f;
+    return space_advance(font_size);
 }
 
 static uint32_t falco_text_lines(const char *s, uint32_t len, float fs, float avail) {
@@ -738,11 +784,14 @@ static fc_box_id build_box(fc_lay_ctx *c, fc_node_id node, uint32_t parent, int 
 /* width / geometry helpers                                           */
 /* ------------------------------------------------------------------ */
 
+static int attr_length_or_percent(const fc_lay_ctx *c, const fc_node *n, const char *name,
+                                  float base, float *out);
+
 static float resolve_inner_width(const fc_lay_ctx *c, const fc_computed *st, fc_box_id id,
                                  float avail_w, float force_w) {
     float pad_lr = st->padding[FC_EDGE_L] + st->padding[FC_EDGE_R];
     float bor_lr = st_border_edge(st, FC_EDGE_L) + st_border_edge(st, FC_EDGE_R);
-    float mar_lr = st->margin[FC_EDGE_L] + st->margin[FC_EDGE_R];
+    float mar_lr = fc_marg(st, FC_EDGE_L) + fc_marg(st, FC_EDGE_R);
     float w;
     const fc_box *b = box_get(c, id);
     if (force_w >= 0.0f) {
@@ -755,7 +804,20 @@ static float resolve_inner_width(const fc_lay_ctx *c, const fc_computed *st, fc_
         if (st->box_sizing == 1u)
             w = w - pad_lr - bor_lr;
     } else {
-        w = avail_w - mar_lr - pad_lr - bor_lr;
+        w = -1.0f;
+        if (b != (const fc_box *)0 && b->node != FC_NONE_ID) {
+            const fc_node *n = node_get(c, b->node);
+            const char *tag = node_tag_name(c, n);
+            float aw = 0.0f;
+            if (strcmp(tag, "table") == 0 &&
+                attr_length_or_percent(c, n, "width", avail_w, &aw) && aw > 0.0f) {
+                w = aw - pad_lr - bor_lr;
+                if (w < 0.0f)
+                    w = 0.0f;
+            }
+        }
+        if (w < 0.0f)
+            w = avail_w - mar_lr - pad_lr - bor_lr;
     }
     if (st->max_width > 0.0f) {
         float mx = st->max_width;
@@ -962,10 +1024,10 @@ static void layout_abs_children(fc_lay_ctx *c, fc_box_id parent, fc_u32vec *abs_
         right = st->right;
         top = st->top;
         bottom = st->bottom;
-        mar_l = st->margin[FC_EDGE_L];
-        mar_r = st->margin[FC_EDGE_R];
-        mar_t = st->margin[FC_EDGE_T];
-        mar_b = st->margin[FC_EDGE_B];
+        mar_l = fc_marg(st, FC_EDGE_L);
+        mar_r = fc_marg(st, FC_EDGE_R);
+        mar_t = fc_marg(st, FC_EDGE_T);
+        mar_b = fc_marg(st, FC_EDGE_B);
         pad_lr = st->padding[FC_EDGE_L] + st->padding[FC_EDGE_R];
         pad_tb = st->padding[FC_EDGE_T] + st->padding[FC_EDGE_B];
         bor_lr = st_border_edge(st, FC_EDGE_L) + st_border_edge(st, FC_EDGE_R);
@@ -1319,7 +1381,7 @@ static void inline_text_run(fc_inline_state *s, fc_box_id orig, const char * CPL
                 i++;
             word_w = measure_text_n(text + start, i - start, fs);
             inline_ensure_line(s);
-            sp = s->pending_space && s->has_content ? space_advance(fs) : 0.0f;
+            sp = s->pending_space && s->has_content ? inline_space_advance(fs) : 0.0f;
             if (white_space != 3u && s->has_content &&
                 s->cur_x + sp + word_w > s->line_right + 0.001f) {
                 inline_flush_line(s);
@@ -1338,6 +1400,9 @@ static void inline_text_run(fc_inline_state *s, fc_box_id orig, const char * CPL
                 off = fc_arena_copy(&s->c->lay->text, text + start, i - start);
                 fid = fc_box_new(s->c, FC_BOX_TEXT, ob->node, FC_NONE_ID);
                 if (fid != FC_NONE_ID) {
+                    float text_h = fs;
+                    if (g_fc_layout_standards && lh_px > text_h)
+                        text_h = lh_px;
                     b = box_mut(s->c, fid);
                     if (b != (fc_box *)0) {
                         b->fragment_of = orig;
@@ -1346,11 +1411,11 @@ static void inline_text_run(fc_inline_state *s, fc_box_id orig, const char * CPL
                         b->x = s->cur_x;
                         b->y = s->line_y;
                         b->w = word_w;
-                        b->h = fs;
+                        b->h = text_h;
                         b->content_x = s->cur_x;
                         b->content_y = s->line_y;
                         b->content_w = word_w;
-                        b->content_h = fs;
+                        b->content_h = text_h;
                     }
                     inline_attach_frag(s, fid, s->cur_x, s->line_y, word_w, fs);
                 }
@@ -1374,10 +1439,10 @@ static void inline_atom(fc_inline_state *s, fc_box_id bid) {
     st = style_at(s->c, b->node);
     if (st == (const fc_computed *)0)
         return;
-    mar_l = st->margin[FC_EDGE_L];
-    mar_r = st->margin[FC_EDGE_R];
-    mar_t = st->margin[FC_EDGE_T];
-    mar_b = st->margin[FC_EDGE_B];
+    mar_l = fc_marg(st, FC_EDGE_L);
+    mar_r = fc_marg(st, FC_EDGE_R);
+    mar_t = fc_marg(st, FC_EDGE_T);
+    mar_b = fc_marg(st, FC_EDGE_B);
     pad_lr = st->padding[FC_EDGE_L] + st->padding[FC_EDGE_R];
     bor_lr = st_border_edge(st, FC_EDGE_L) + st_border_edge(st, FC_EDGE_R);
     inline_ensure_line(s);
@@ -1401,7 +1466,7 @@ static void inline_atom(fc_inline_state *s, fc_box_id bid) {
         outer_w = inner + pad_lr + bor_lr + mar_l + mar_r;
         force_w = inner;
     }
-    sp = s->pending_space && s->has_content ? space_advance(st_font_size(st)) : 0.0f;
+    sp = s->pending_space && s->has_content ? inline_space_advance(st_font_size(st)) : 0.0f;
     if (s->has_content && s->cur_x + sp + outer_w > s->line_right + 0.001f) {
         inline_flush_line(s);
         s->pending_space = 0;
@@ -1555,10 +1620,10 @@ static void layout_float_child(fc_lay_ctx *c, fc_box_id parent, fc_box_id child,
     if (st == (const fc_computed *)0)
         return;
     side = st->float_mode == 2u ? 2 : 1;
-    mar_l = st->margin[FC_EDGE_L];
-    mar_r = st->margin[FC_EDGE_R];
-    mar_t = st->margin[FC_EDGE_T];
-    mar_b = st->margin[FC_EDGE_B];
+    mar_l = fc_marg(st, FC_EDGE_L);
+    mar_r = fc_marg(st, FC_EDGE_R);
+    mar_t = fc_marg(st, FC_EDGE_T);
+    mar_b = fc_marg(st, FC_EDGE_B);
     pad_lr = st->padding[FC_EDGE_L] + st->padding[FC_EDGE_R];
     bor_lr = st_border_edge(st, FC_EDGE_L) + st_border_edge(st, FC_EDGE_R);
     if (st->width >= 0.0f) {
@@ -2085,10 +2150,10 @@ static float layout_flex_children(fc_lay_ctx *c, fc_box_id parent,
         it = &items[n];
         memset(it, 0, sizeof(*it));
         it->id = cid;
-        it->mar_l = cst == (const fc_computed *)0 ? 0.0f : cst->margin[FC_EDGE_L];
-        it->mar_r = cst == (const fc_computed *)0 ? 0.0f : cst->margin[FC_EDGE_R];
-        it->mar_t = cst == (const fc_computed *)0 ? 0.0f : cst->margin[FC_EDGE_T];
-        it->mar_b = cst == (const fc_computed *)0 ? 0.0f : cst->margin[FC_EDGE_B];
+        it->mar_l = cst == (const fc_computed *)0 ? 0.0f : fc_marg(cst, FC_EDGE_L);
+        it->mar_r = cst == (const fc_computed *)0 ? 0.0f : fc_marg(cst, FC_EDGE_R);
+        it->mar_t = cst == (const fc_computed *)0 ? 0.0f : fc_marg(cst, FC_EDGE_T);
+        it->mar_b = cst == (const fc_computed *)0 ? 0.0f : fc_marg(cst, FC_EDGE_B);
         it->pad_lr = cst == (const fc_computed *)0 ? 0.0f : cst->padding[FC_EDGE_L] + cst->padding[FC_EDGE_R];
         it->pad_tb = cst == (const fc_computed *)0 ? 0.0f : cst->padding[FC_EDGE_T] + cst->padding[FC_EDGE_B];
         it->bor_lr = cst == (const fc_computed *)0 ? 0.0f : st_border_edge(cst, FC_EDGE_L) + st_border_edge(cst, FC_EDGE_R);
@@ -2919,7 +2984,7 @@ static float layout_grid_children(fc_lay_ctx *c, fc_box_id parent,
                 const fc_computed *cst = nb == (const fc_box *)0 ? (const fc_computed *)0 : style_at(c, nb->node);
                 float outer_h = nb == (const fc_box *)0 ? 0.0f : nb->h;
                 if (cst != (const fc_computed *)0)
-                    outer_h += cst->margin[FC_EDGE_T] + cst->margin[FC_EDGE_B];
+                    outer_h += fc_marg(cst, FC_EDGE_T) + fc_marg(cst, FC_EDGE_B);
                 if (outer_h > rh && !(i < rows.n && rows.v[i].type == 1))
                     rh = outer_h;
             }
@@ -2943,71 +3008,169 @@ static float layout_grid_children(fc_lay_ctx *c, fc_box_id parent,
 /* table layout                                                       */
 /* ------------------------------------------------------------------ */
 
-static float layout_table_row(fc_lay_ctx *c, fc_box_id row, float cx, float cy,
-                              float cw, float col_w, uint32_t cols,
-                              float cb_x, float cb_y, float cb_w, float cb_h) {
-    uint32_t *kids;
-    uint32_t nkids = 0u;
-    uint32_t i;
-    uint32_t idx = 0u;
-    fc_u32vec keep;
-    float row_h = 0.0f;
-    memset(&keep, 0, sizeof(keep));
-    kids = snapshot_children(c, row, &nkids);
-    box_reset_children(c, row);
-    for (i = 0; i < nkids; i++) {
-        const fc_box *cb = box_get(c, kids[i]);
-        const fc_computed *cst = cb == (const fc_box *)0 ? (const fc_computed *)0 : style_at(c, cb->node);
-        float cell_x, force_w, pad_lr, bor_lr, mar_lr;
-        if (cb == (const fc_box *)0)
-            continue;
-        if (cst != (const fc_computed *)0 && is_abs_position(cst)) {
-            /* position after row height is known by the parent; here append raw */
+#define FC_TABLE_MAX_COLS 64
+
+typedef struct fc_tcell {
+    fc_box_id box;
+    uint32_t col;
+    uint32_t colspan;
+    float min_w;
+    float max_w;
+} fc_tcell;
+
+typedef struct fc_trow {
+    fc_box_id box;
+    fc_tcell cells[FC_TABLE_MAX_COLS];
+    uint32_t ncells;
+    uint32_t ncols;
+} fc_trow;
+
+static float text_min_content(const char *s, uint32_t len, float fs) {
+    float best = 0.0f;
+    float cur = 0.0f;
+    uint32_t i = 0u;
+    if (s == (const char *)0)
+        return 0.0f;
+    while (i < len) {
+        unsigned char ch = (unsigned char)s[i];
+        if (is_ws_char((char)ch)) {
+            if (cur > best)
+                best = cur;
+            cur = 0.0f;
+            i++;
             continue;
         }
-        if (cb->kind != FC_BOX_TABLE_CELL && !(cst != (const fc_computed *)0 && cst->display == FC_DISPLAY_TABLE_CELL))
-            continue;
-        cell_x = cx + (float)idx * (col_w);
-        mar_lr = cst == (const fc_computed *)0 ? 0.0f : cst->margin[FC_EDGE_L] + cst->margin[FC_EDGE_R];
-        pad_lr = cst == (const fc_computed *)0 ? 0.0f : cst->padding[FC_EDGE_L] + cst->padding[FC_EDGE_R];
-        bor_lr = cst == (const fc_computed *)0 ? 0.0f : st_border_edge(cst, FC_EDGE_L) + st_border_edge(cst, FC_EDGE_R);
-        force_w = col_w - mar_lr - pad_lr - bor_lr;
-        if (force_w < 0.0f)
-            force_w = 0.0f;
-        layout_box(c, kids[i], cell_x, cy, col_w, force_w, -1.0f,
-                   (const fc_float_vec *)0, cb_x, cb_y, cb_w, cb_h);
+        if (ch < 0x80u) {
+            if (g_fc_layout_standards)
+                cur += measure_char_helvetica(ch, fs);
+            else
+                cur += measure_char_ascii(ch, fs);
+            i++;
+        } else {
+            if ((ch & 0xE0u) == 0xC0u)
+                i += 2u;
+            else if ((ch & 0xF0u) == 0xE0u)
+                i += 3u;
+            else
+                i += 4u;
+            if (i > len)
+                break;
+            cur += fs * 0.60f;
+        }
+    }
+    if (cur > best)
+        best = cur;
+    return best;
+}
+
+static float measure_min_content(const fc_lay_ctx *c, fc_box_id id, int depth) {
+    const fc_box *b;
+    const fc_computed *st;
+    const fc_node *n;
+    uint32_t kind;
+    uint32_t child;
+    float acc = 0.0f;
+    float best = 0.0f;
+    if (depth > 64)
+        return 0.0f;
+    b = box_get(c, id);
+    if (b == (const fc_box *)0)
+        return 0.0f;
+    kind = b->kind;
+    n = node_get(c, b->node);
+    st = style_at(c, b->node);
+    if (kind == FC_BOX_TEXT) {
+        uint32_t len = 0u;
+        const char *text = node_text_ptr(c, n, &len);
+        return text_min_content(text, len, st_font_size(st));
+    }
+    if (kind == FC_BOX_REPLACED) {
+        if (st != (const fc_computed *)0 && st->width >= 0.0f)
+            return st->width;
+        return natural_width(c, n);
+    }
+    child = b->first_child;
+    while (child != FC_NONE_ID) {
+        const fc_box *cb = box_get(c, child);
+        if (cb == (const fc_box *)0)
+            break;
         {
-            const fc_box *nb = box_get(c, kids[i]);
-            if (nb != (const fc_box *)0) {
-                float bottom = (nb->y - cy) + nb->h + (cst == (const fc_computed *)0 ? 0.0f : cst->margin[FC_EDGE_B]);
-                if (bottom > row_h)
-                    row_h = bottom;
+            uint32_t ck = cb->kind;
+            if (ck == FC_BOX_TEXT || ck == FC_BOX_INLINE || ck == FC_BOX_INLINE_BLOCK ||
+                ck == FC_BOX_REPLACED) {
+                float w = measure_min_content(c, child, depth + 1);
+                if (ck == FC_BOX_INLINE || ck == FC_BOX_INLINE_BLOCK) {
+                    const fc_computed *cs = style_at(c, cb->node);
+                    if (cs != (const fc_computed *)0) {
+                        w += cs->padding[FC_EDGE_L] + cs->padding[FC_EDGE_R] +
+                             st_border_edge(cs, FC_EDGE_L) + st_border_edge(cs, FC_EDGE_R);
+                    }
+                }
+                acc += w;
+            } else {
+                float w = measure_min_content(c, child, depth + 1);
+                if (w > best)
+                    best = w;
             }
         }
-        fc_u32_push(&keep, kids[i]);
-        idx++;
-        if (idx >= cols)
-            break;
-    }
-    box_reset_children(c, row);
-    for (i = 0; i < keep.n; i++)
-        box_append(c, row, keep.v[i]);
-    {
-        fc_box *rb = box_mut(c, row);
-        if (rb != (fc_box *)0) {
-            rb->x = cx;
-            rb->y = cy;
-            rb->w = cw;
-            rb->h = row_h;
-            rb->content_x = cx;
-            rb->content_y = cy;
-            rb->content_w = cw;
-            rb->content_h = row_h;
+        {
+            const fc_box *cb2 = box_get(c, child);
+            child = cb2 == (const fc_box *)0 ? FC_NONE_ID : cb2->next_sibling;
         }
     }
-    if (kids != (uint32_t *)0) free(kids);
-    fc_u32_free(&keep);
-    return row_h;
+    return acc > best ? acc : best;
+}
+
+static int attr_length_or_percent(const fc_lay_ctx *c, const fc_node *n, const char *name,
+                                  float base, float *out) {
+    const char *p = "";
+    uint32_t len = 0u;
+    char buf[64];
+    char *end;
+    double v;
+    if (!node_attr(c, n, name, &p, &len) || len == 0u)
+        return 0;
+    if (len >= sizeof(buf))
+        len = (uint32_t)sizeof(buf) - 1u;
+    memcpy(buf, p, len);
+    buf[len] = '\0';
+    end = buf;
+    v = strtod(buf, &end);
+    if (end == buf)
+        return 0;
+    while (*end == ' ' || *end == '\t')
+        end++;
+    if (*end == '%') {
+        *out = (float)(v * (double)base / 100.0);
+        return 1;
+    }
+    if (*end == '\0' || (*end == 'p' && end[1] == 'x' && end[2] == '\0')) {
+        *out = (float)v;
+        return 1;
+    }
+    return 0;
+}
+
+static int cell_tag_is(const fc_lay_ctx *c, fc_box_id id) {
+    const fc_box *b = box_get(c, id);
+    const fc_computed *st;
+    if (b == (const fc_box *)0)
+        return 0;
+    if (b->kind == FC_BOX_TABLE_CELL)
+        return 1;
+    st = style_at(c, b->node);
+    return st != (const fc_computed *)0 && st->display == FC_DISPLAY_TABLE_CELL;
+}
+
+static int row_tag_is(const fc_lay_ctx *c, fc_box_id id) {
+    const fc_box *b = box_get(c, id);
+    const fc_computed *st;
+    if (b == (const fc_box *)0)
+        return 0;
+    if (b->kind == FC_BOX_TABLE_ROW)
+        return 1;
+    st = style_at(c, b->node);
+    return st != (const fc_computed *)0 && st->display == FC_DISPLAY_TABLE_ROW;
 }
 
 static void table_gather_rows(fc_lay_ctx *c, fc_box_id id, fc_u32vec *rows, int depth) {
@@ -3021,37 +3184,223 @@ static void table_gather_rows(fc_lay_ctx *c, fc_box_id id, fc_u32vec *rows, int 
         const fc_box *cb = box_get(c, kids[i]);
         if (cb == (const fc_box *)0)
             continue;
-        if (cb->kind == FC_BOX_TABLE_ROW)
+        if (row_tag_is(c, kids[i]))
             fc_u32_push(rows, kids[i]);
-        else {
-            const fc_computed *cst = style_at(c, cb->node);
-            if (cst != (const fc_computed *)0 && cst->display == FC_DISPLAY_TABLE_ROW)
-                fc_u32_push(rows, kids[i]);
-            else
-                table_gather_rows(c, kids[i], rows, depth + 1);
-        }
+        else
+            table_gather_rows(c, kids[i], rows, depth + 1);
     }
     if (kids != (uint32_t *)0)
         free(kids);
 }
 
-static uint32_t table_row_cell_count(fc_lay_ctx *c, fc_box_id row) {
+static void table_measure_row(fc_lay_ctx *c, fc_box_id row, fc_trow *tr) {
     uint32_t *kids;
     uint32_t nkids = 0u;
     uint32_t i;
-    uint32_t count = 0u;
+    uint32_t col = 0u;
+    tr->box = row;
+    tr->ncells = 0u;
+    tr->ncols = 0u;
     kids = snapshot_children(c, row, &nkids);
     for (i = 0; i < nkids; i++) {
         const fc_box *cb = box_get(c, kids[i]);
-        const fc_computed *cst = cb == (const fc_box *)0 ? (const fc_computed *)0 : style_at(c, cb->node);
-        if (cb == (const fc_box *)0)
+        const fc_computed *cst;
+        float cspan;
+        float pad_lr, bor_lr, mar_lr;
+        fc_tcell *tc;
+        if (cb == (const fc_box *)0 || !cell_tag_is(c, kids[i]))
             continue;
-        if (cb->kind == FC_BOX_TABLE_CELL || (cst != (const fc_computed *)0 && cst->display == FC_DISPLAY_TABLE_CELL))
-            count++;
+        if (tr->ncells >= FC_TABLE_MAX_COLS)
+            break;
+        cst = style_at(c, cb->node);
+        cspan = attr_float(c, node_get(c, cb->node), "colspan", 1.0f);
+        if (cspan < 1.0f)
+            cspan = 1.0f;
+        pad_lr = cst == (const fc_computed *)0 ? 0.0f : cst->padding[FC_EDGE_L] + cst->padding[FC_EDGE_R];
+        bor_lr = cst == (const fc_computed *)0 ? 0.0f
+                 : st_border_edge(cst, FC_EDGE_L) + st_border_edge(cst, FC_EDGE_R);
+        mar_lr = cst == (const fc_computed *)0 ? 0.0f : fc_marg(cst, FC_EDGE_L) + fc_marg(cst, FC_EDGE_R);
+        tc = &tr->cells[tr->ncells];
+        tc->box = kids[i];
+        tc->col = col;
+        tc->colspan = (uint32_t)cspan;
+        if (col + tc->colspan > FC_TABLE_MAX_COLS)
+            tc->colspan = FC_TABLE_MAX_COLS - col;
+        tc->min_w = measure_min_content(c, kids[i], 0) + pad_lr + bor_lr + mar_lr;
+        tc->max_w = estimate_max_content(c, kids[i], 0) + pad_lr + bor_lr + mar_lr;
+        if (cst != (const fc_computed *)0 && cst->width >= 0.0f) {
+            float cw_attr = cst->width + pad_lr + bor_lr + mar_lr;
+            if (cw_attr > tc->min_w)
+                tc->min_w = cw_attr;
+            if (cw_attr > tc->max_w)
+                tc->max_w = cw_attr;
+        }
+        tr->ncells++;
+        if (col + tc->colspan > tr->ncols)
+            tr->ncols = col + tc->colspan;
+        col += tc->colspan;
     }
     if (kids != (uint32_t *)0)
         free(kids);
-    return count;
+}
+
+static int node_attr_eq_ci(const fc_lay_ctx *c, const fc_node *n, const char *name,
+                           const char *want) {
+    const char *p = "";
+    uint32_t len = 0u;
+    uint32_t wl = (uint32_t)strlen(want);
+    uint32_t i;
+    if (n == (const fc_node *)0 || !node_attr(c, n, name, &p, &len))
+        return 0;
+    if (len != wl)
+        return 0;
+    for (i = 0u; i < len; i++) {
+        char a = p[i];
+        char b = want[i];
+        if (a >= 'A' && a <= 'Z')
+            a = (char)(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z')
+            b = (char)(b - 'A' + 'a');
+        if (a != b)
+            return 0;
+    }
+    return 1;
+}
+
+static void cell_valign(const fc_lay_ctx *c, fc_box_id cell, fc_box_id row, int *out) {
+    const fc_box *cb = box_get(c, cell);
+    const fc_node *n = cb == (const fc_box *)0 ? (const fc_node *)0 : node_get(c, cb->node);
+    const fc_box *rb = box_get(c, row);
+    const fc_node *rn = rb == (const fc_box *)0 ? (const fc_node *)0 : node_get(c, rb->node);
+    if (node_attr_eq_ci(c, n, "valign", "top")) {
+        *out = 0;
+        return;
+    }
+    if (node_attr_eq_ci(c, n, "valign", "bottom")) {
+        *out = 2;
+        return;
+    }
+    if (node_attr_eq_ci(c, n, "valign", "middle")) {
+        *out = 1;
+        return;
+    }
+    if (node_attr_eq_ci(c, rn, "valign", "top")) {
+        *out = 0;
+        return;
+    }
+    if (node_attr_eq_ci(c, rn, "valign", "bottom")) {
+        *out = 2;
+        return;
+    }
+    *out = 1;
+}
+
+static float layout_table_row(fc_lay_ctx *c, fc_box_id row, float cx, float cy,
+                              float cw, const float *col_x, const float *col_w,
+                              uint32_t ncols, fc_trow *tr,
+                              float cb_x, float cb_y, float cb_w, float cb_h) {
+    uint32_t *kids;
+    uint32_t nkids = 0u;
+    uint32_t i;
+    uint32_t k;
+    float row_h = 0.0f;
+    float cell_hs[FC_TABLE_MAX_COLS];
+    fc_u32vec keep;
+    const fc_computed *rst;
+    memset(&keep, 0, sizeof(keep));
+    kids = snapshot_children(c, row, &nkids);
+    box_reset_children(c, row);
+    for (k = 0; k < tr->ncells; k++) {
+        fc_tcell *tc = &tr->cells[k];
+        const fc_computed *cst = style_at(c, box_get(c, tc->box)->node);
+        uint32_t c0 = tc->col;
+        uint32_t c1 = tc->col + tc->colspan;
+        float cell_x, cell_w, mar_l, mar_r, pad_lr, bor_lr, force_w;
+        const fc_box *nb;
+        if (c1 > ncols)
+            c1 = ncols;
+        if (c0 >= c1)
+            continue;
+        cell_x = cx + col_x[c0];
+        cell_w = col_x[c1] - col_x[c0];
+        mar_l = cst == (const fc_computed *)0 ? 0.0f : fc_marg(cst, FC_EDGE_L);
+        mar_r = cst == (const fc_computed *)0 ? 0.0f : fc_marg(cst, FC_EDGE_R);
+        pad_lr = cst == (const fc_computed *)0 ? 0.0f : cst->padding[FC_EDGE_L] + cst->padding[FC_EDGE_R];
+        bor_lr = cst == (const fc_computed *)0 ? 0.0f
+                 : st_border_edge(cst, FC_EDGE_L) + st_border_edge(cst, FC_EDGE_R);
+        force_w = cell_w - mar_l - mar_r - pad_lr - bor_lr;
+        if (force_w < 0.0f)
+            force_w = 0.0f;
+        layout_box(c, tc->box, cell_x, cy, cell_w, force_w, -1.0f,
+                   (const fc_float_vec *)0, cb_x, cb_y, cb_w, cb_h);
+        nb = box_get(c, tc->box);
+        cell_hs[k] = nb == (const fc_box *)0 ? 0.0f : nb->h;
+        if (cell_hs[k] + (cst == (const fc_computed *)0 ? 0.0f : fc_marg(cst, FC_EDGE_T) +
+                          fc_marg(cst, FC_EDGE_B)) > row_h)
+            row_h = cell_hs[k] + (cst == (const fc_computed *)0 ? 0.0f : fc_marg(cst, FC_EDGE_T) +
+                                  fc_marg(cst, FC_EDGE_B));
+        fc_u32_push(&keep, tc->box);
+    }
+    rst = style_at(c, box_get(c, row)->node);
+    if (rst != (const fc_computed *)0 && rst->height >= 0.0f && rst->height > row_h)
+        row_h = rst->height;
+    if (row_h < 0.0f)
+        row_h = 0.0f;
+    for (k = 0; k < tr->ncells && k < keep.n; k++) {
+        fc_tcell *tc = &tr->cells[k];
+        fc_box *nb = box_mut(c, tc->box);
+        int va = 1;
+        float dy = 0.0f;
+        const fc_computed *cst = style_at(c, nb == (fc_box *)0 ? FC_NONE_ID : nb->node);
+        if (nb == (fc_box *)0)
+            continue;
+        cell_valign(c, tc->box, row, &va);
+        if (va == 1)
+            dy = (row_h - cell_hs[k]) * 0.5f;
+        else if (va == 2)
+            dy = row_h - cell_hs[k];
+        if (dy > 0.5f) {
+            uint32_t ch = nb->first_child;
+            while (ch != FC_NONE_ID) {
+                const fc_box *cbx = box_get(c, ch);
+                uint32_t next;
+                if (cbx == (const fc_box *)0)
+                    break;
+                next = cbx->next_sibling;
+                shift_subtree(c, ch, 0.0f, dy);
+                ch = next;
+            }
+        }
+        {
+            float pad_tb = cst == (const fc_computed *)0 ? 0.0f : cst->padding[FC_EDGE_T] + cst->padding[FC_EDGE_B];
+            float bor_tb = cst == (const fc_computed *)0 ? 0.0f
+                           : st_border_edge(cst, FC_EDGE_T) + st_border_edge(cst, FC_EDGE_B);
+            nb->h = row_h;
+            nb->content_h = row_h - pad_tb - bor_tb;
+            if (nb->content_h < 0.0f)
+                nb->content_h = 0.0f;
+        }
+    }
+    box_reset_children(c, row);
+    for (k = 0; k < keep.n; k++)
+        box_append(c, row, keep.v[k]);
+    {
+        fc_box *rb = box_mut(c, row);
+        if (rb != (fc_box *)0) {
+            rb->x = cx;
+            rb->y = cy;
+            rb->w = cw;
+            rb->h = row_h;
+            rb->content_x = cx;
+            rb->content_y = cy;
+            rb->content_w = cw;
+            rb->content_h = row_h;
+        }
+    }
+    if (kids != (uint32_t *)0)
+        free(kids);
+    fc_u32_free(&keep);
+    return row_h;
 }
 
 static float layout_table_children(fc_lay_ctx *c, fc_box_id parent,
@@ -3061,28 +3410,99 @@ static float layout_table_children(fc_lay_ctx *c, fc_box_id parent,
     uint32_t *kids;
     uint32_t nkids = 0u;
     uint32_t i;
+    uint32_t k;
+    uint32_t r;
     fc_u32vec rows;
-    uint32_t max_cols = 0u;
-    float col_w;
+    fc_trow trows[256];
+    uint32_t ntrows = 0u;
+    uint32_t ncols = 0u;
+    float col_min[FC_TABLE_MAX_COLS];
+    float col_max[FC_TABLE_MAX_COLS];
+    float col_w[FC_TABLE_MAX_COLS];
+    float col_x[FC_TABLE_MAX_COLS + 1];
+    float sum_min = 0.0f;
+    float sum_max = 0.0f;
     float cur_y = cy;
     fc_u32vec keep;
     (void)def_h;
     memset(&rows, 0, sizeof(rows));
     memset(&keep, 0, sizeof(keep));
+    for (k = 0; k < FC_TABLE_MAX_COLS; k++) {
+        col_min[k] = 0.0f;
+        col_max[k] = 0.0f;
+        col_w[k] = 0.0f;
+    }
     kids = snapshot_children(c, parent, &nkids);
     table_gather_rows(c, parent, &rows, 0);
-    for (i = 0; i < rows.n; i++) {
-        uint32_t cnt = table_row_cell_count(c, rows.v[i]);
-        if (cnt > max_cols)
-            max_cols = cnt;
+    for (r = 0; r < rows.n && ntrows < 256u; r++) {
+        table_measure_row(c, rows.v[r], &trows[ntrows]);
+        if (trows[ntrows].ncols > ncols)
+            ncols = trows[ntrows].ncols;
+        ntrows++;
     }
-    if (max_cols == 0u) {
-        if (kids != (uint32_t *)0) free(kids);
+    if (ncols == 0u) {
+        if (kids != (uint32_t *)0)
+            free(kids);
         fc_u32_free(&rows);
         return layout_flow_children(c, parent, cx, cy, cw, def_h, (const fc_float_vec *)0,
                                     abs_list, cb_x, cb_y, cb_w, cb_h);
     }
-    col_w = cw / (float)max_cols;
+    if (ncols > FC_TABLE_MAX_COLS)
+        ncols = FC_TABLE_MAX_COLS;
+    for (r = 0; r < ntrows; r++) {
+        fc_trow *tr = &trows[r];
+        for (k = 0; k < tr->ncells; k++) {
+            fc_tcell *tc = &tr->cells[k];
+            uint32_t c0 = tc->col;
+            uint32_t cspan = tc->colspan;
+            uint32_t ci;
+            if (cspan == 0u)
+                cspan = 1u;
+            if (c0 >= ncols)
+                continue;
+            if (c0 + cspan > ncols)
+                cspan = ncols - c0;
+            for (ci = c0; ci < c0 + cspan; ci++) {
+                float mn = tc->min_w / (float)cspan;
+                float mx = tc->max_w / (float)cspan;
+                if (mn > col_min[ci])
+                    col_min[ci] = mn;
+                if (mx > col_max[ci])
+                    col_max[ci] = mx;
+            }
+        }
+    }
+    for (k = 0; k < ncols; k++) {
+        sum_min += col_min[k];
+        sum_max += col_max[k];
+    }
+    if (sum_max <= 0.01f) {
+        float eq = cw / (float)ncols;
+        for (k = 0; k < ncols; k++)
+            col_w[k] = eq;
+    } else if (cw <= sum_min) {
+        for (k = 0; k < ncols; k++)
+            col_w[k] = col_min[k];
+    } else if (cw >= sum_max) {
+        float extra = cw - sum_max;
+        for (k = 0; k < ncols; k++)
+            col_w[k] = col_max[k] + extra * (col_max[k] / sum_max);
+    } else {
+        float ratio = (cw - sum_min) / (sum_max - sum_min);
+        for (k = 0; k < ncols; k++)
+            col_w[k] = col_min[k] + (col_max[k] - col_min[k]) * ratio;
+    }
+    col_x[0] = 0.0f;
+    for (k = 0; k < ncols; k++)
+        col_x[k + 1] = col_x[k] + col_w[k];
+    /* snap the last column to the exact table width */
+    if (ncols > 0u && sum_max > 0.01f) {
+        float diff = cw - col_x[ncols];
+        if (diff > -0.01f) {
+            col_w[ncols - 1u] += diff;
+            col_x[ncols] = cw;
+        }
+    }
     box_reset_children(c, parent);
     for (i = 0; i < nkids; i++) {
         fc_box_id child = kids[i];
@@ -3095,28 +3515,26 @@ static float layout_table_children(fc_lay_ctx *c, fc_box_id parent,
                 fc_u32_push(abs_list, child);
             continue;
         }
-        if (cb->kind == FC_BOX_TABLE_ROW ||
-            (cst != (const fc_computed *)0 && cst->display == FC_DISPLAY_TABLE_ROW)) {
-            float rh = layout_table_row(c, child, cx, cur_y, cw, col_w, max_cols,
-                                        cb_x, cb_y, cb_w, cb_h);
-            cur_y += rh;
-            fc_u32_push(&keep, child);
-        } else if (cb->kind == FC_BOX_TABLE_CELL) {
-            /* stray cell at table level: lay out in a synthetic row context */
-            cur_y += 0.0f;
+        if (row_tag_is(c, child)) {
+            fc_trow * CPLUS_NULLABLE match = (fc_trow *)0;
+            for (r = 0; r < ntrows; r++) {
+                if (trows[r].box == child) {
+                    match = &trows[r];
+                    break;
+                }
+            }
+            if (match != (fc_trow *)0)
+                cur_y += layout_table_row(c, child, cx, cur_y, cw, col_x, col_w, ncols, match,
+                                          cb_x, cb_y, cb_w, cb_h);
             fc_u32_push(&keep, child);
         } else {
-            /* row group (thead/tbody/tfoot) or caption */
             uint32_t *gk;
             uint32_t gn = 0u;
             uint32_t gi;
             int has_rows = 0;
             gk = snapshot_children(c, child, &gn);
             for (gi = 0; gi < gn; gi++) {
-                const fc_box *gb = box_get(c, gk[gi]);
-                const fc_computed *gst = gb == (const fc_box *)0 ? (const fc_computed *)0 : style_at(c, gb->node);
-                if (gb != (const fc_box *)0 &&
-                    (gb->kind == FC_BOX_TABLE_ROW || (gst != (const fc_computed *)0 && gst->display == FC_DISPLAY_TABLE_ROW)))
+                if (row_tag_is(c, gk[gi]))
                     has_rows = 1;
             }
             if (has_rows) {
@@ -3124,14 +3542,26 @@ static float layout_table_children(fc_lay_ctx *c, fc_box_id parent,
                 float gy = cur_y;
                 box_reset_children(c, child);
                 for (gi = 0; gi < gn; gi++) {
-                    const fc_box *gb = box_get(c, gk[gi]);
-                    const fc_computed *gst = gb == (const fc_box *)0 ? (const fc_computed *)0 : style_at(c, gb->node);
-                    if (gb == (const fc_box *)0)
-                        continue;
-                    if (gb->kind == FC_BOX_TABLE_ROW || (gst != (const fc_computed *)0 && gst->display == FC_DISPLAY_TABLE_ROW)) {
-                        float rh = layout_table_row(c, gk[gi], cx, cur_y, cw, col_w, max_cols,
-                                                    cb_x, cb_y, cb_w, cb_h);
-                        cur_y += rh;
+                    if (row_tag_is(c, gk[gi])) {
+                        fc_trow * CPLUS_NULLABLE match = (fc_trow *)0;
+                        for (r = 0; r < ntrows; r++) {
+                            if (trows[r].box == gk[gi]) {
+                                match = &trows[r];
+                                break;
+                            }
+                        }
+                        if (match != (fc_trow *)0)
+                            cur_y += layout_table_row(c, gk[gi], cx, cur_y, cw, col_x, col_w, ncols,
+                                                      match, cb_x, cb_y, cb_w, cb_h);
+                        box_append(c, child, gk[gi]);
+                    } else {
+                        layout_box(c, gk[gi], cx, cur_y, cw, -1.0f, -1.0f,
+                                   (const fc_float_vec *)0, cb_x, cb_y, cb_w, cb_h);
+                        {
+                            const fc_box *nb = box_get(c, gk[gi]);
+                            if (nb != (const fc_box *)0)
+                                cur_y = nb->y + nb->h + nb->margin[FC_EDGE_B];
+                        }
                         box_append(c, child, gk[gi]);
                     }
                 }
@@ -3146,10 +3576,12 @@ static float layout_table_children(fc_lay_ctx *c, fc_box_id parent,
                     grp->content_w = cw;
                     grp->content_h = cur_y - gy;
                 }
-                if (gk != (uint32_t *)0) free(gk);
+                if (gk != (uint32_t *)0)
+                    free(gk);
                 fc_u32_push(&keep, child);
             } else {
-                if (gk != (uint32_t *)0) free(gk);
+                if (gk != (uint32_t *)0)
+                    free(gk);
                 layout_box(c, child, cx, cur_y, cw, -1.0f, -1.0f,
                            (const fc_float_vec *)0, cb_x, cb_y, cb_w, cb_h);
                 {
@@ -3164,13 +3596,14 @@ static float layout_table_children(fc_lay_ctx *c, fc_box_id parent,
     box_reset_children(c, parent);
     for (i = 0; i < keep.n; i++)
         box_append(c, parent, keep.v[i]);
-    if (kids != (uint32_t *)0) free(kids);
+    if (kids != (uint32_t *)0)
+        free(kids);
     fc_u32_free(&rows);
     fc_u32_free(&keep);
     return cur_y - cy;
 }
 
-/* ------------------------------------------------------------------ */
+
 /* main layout_box                                                    */
 /* ------------------------------------------------------------------ */
 
@@ -3208,6 +3641,26 @@ static void layout_box(fc_lay_ctx *c, fc_box_id id, float origin_x, float origin
     }
     inner_w = resolve_inner_width(c, st, id, avail_w, force_w);
     def_h = resolve_definite_height(c, st, id, force_h);
+    {
+        float ml = margin[FC_EDGE_L];
+        float mr = margin[FC_EDGE_R];
+        int auto_l = fc_marg_is_auto(st, FC_EDGE_L);
+        int auto_r = fc_marg_is_auto(st, FC_EDGE_R);
+        int block_like = (kind == FC_BOX_BLOCK || kind == FC_BOX_TABLE || kind == FC_BOX_FLEX ||
+                          kind == FC_BOX_GRID || kind == FC_BOX_FLOAT) && force_w < 0.0f;
+        if (block_like && (auto_l || auto_r)) {
+            float used = inner_w + padding[FC_EDGE_L] + padding[FC_EDGE_R] +
+                         border[FC_EDGE_L] + border[FC_EDGE_R] + ml + mr;
+            if (avail_w > used) {
+                float free = avail_w - used;
+                if (auto_l && auto_r)
+                    ml += free * 0.5f;
+                else if (auto_l)
+                    ml += free;
+            }
+        }
+        margin[FC_EDGE_L] = ml;
+    }
     border_box_x = origin_x + margin[FC_EDGE_L];
     border_box_y = origin_y + margin[FC_EDGE_T];
     content_x = border_box_x + border[FC_EDGE_L] + padding[FC_EDGE_L];

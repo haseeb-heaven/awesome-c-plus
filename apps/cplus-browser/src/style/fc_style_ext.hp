@@ -1,0 +1,19 @@
+/* fc_style_ext.hp — non-frozen style helpers shared with the CLI and layout.
+ *
+ * Standards mode switches the UA stylesheet and the presentational HTML
+ * attribute hints to real browser defaults.  Legacy Falco mode (off) keeps
+ * the upstream snapshot behaviour the golden fixture corpus is pinned to.
+ */
+#ifndef FC_STYLE_EXT_HP
+#define FC_STYLE_EXT_HP
+
+#include <stdint.h>
+
+/* Sentinel stored in fc_computed.margin[] for `margin: auto`.  Layout turns
+ * it into the real alignment offset and never uses it as a length. */
+#define FC_MARGIN_AUTO (-1.0e9f)
+
+void fc_style_set_standards(int on);
+int fc_style_standards(void);
+
+#endif /* FC_STYLE_EXT_HP */

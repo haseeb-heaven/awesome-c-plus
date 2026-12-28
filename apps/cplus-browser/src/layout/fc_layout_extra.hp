@@ -27,4 +27,9 @@ int fc_layout_selftest(void);
 void fc_layout_set_debug_fidelity(int on);
 int fc_layout_debug_fidelity(void);
 
+/* Browser-semantics mode for modern pages (Helvetica text metrics, real
+ * line boxes).  Off for the legacy Falco fixture corpus and unit harnesses. */
+void fc_layout_set_standards(int on);
+int fc_layout_standards(void);
+
 #endif /* FC_LAYOUT_EXTRA_HP */

@@ -1,0 +1,26 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Table layout</title>
+<style>
+  body { margin: 0; font-family: sans-serif; font-size: 16px; }
+  table { width: 100%; border-collapse: collapse; }
+  td { padding: 8px; }
+</style>
+</head>
+<body>
+  <table>
+    <tr>
+      <td style="width: 100px; background: #00ff00">left</td>
+      <td style="background: #0000ff; color: #ffffff">middle column with text</td>
+      <td style="width: 200px; background: #ff0000">right</td>
+    </tr>
+    <tr>
+      <td colspan="2" style="background: #ffff00">span two columns</td>
+      <td style="background: #ff00ff">c</td>
+    </tr>
+  </table>
+</body>
+</html>
