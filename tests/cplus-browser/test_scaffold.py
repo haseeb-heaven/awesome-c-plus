@@ -199,7 +199,7 @@ def test_base_and_cli_are_the_wave0_and_w1_10_sources():
                         for f in files if f.endswith(".cp"))
     assert "base/fc_base.cp" in cp_files and "main.cp" in cp_files, cp_files
     assert "cli/fc_cli.cp" in cp_files, cp_files
-    for wave2 in ("forms/", "wasm/",
+    for wave2 in ("wasm/",
                   "webapi/", "webruntime/", "security/", "media/"):
         assert not any(f.startswith(wave2) for f in cp_files), (wave2, cp_files)
 

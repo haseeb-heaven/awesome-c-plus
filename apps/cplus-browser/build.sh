@@ -37,7 +37,7 @@ for arg in "$@"; do
 done
 
 SRC_DIR="$PROJECT_DIR/src"
-MODULES=(base cli dom html css style layout paint fonts canvas png svg image net js bindings subres window)
+MODULES=(base cli dom html css style layout paint fonts canvas png svg image net js bindings forms subres window)
 
 mod_deps() {
   case "$1" in
@@ -49,8 +49,9 @@ mod_deps() {
     image) echo "canvas net" ;;
     js) echo "base" ;;
     bindings) echo "dom html js net" ;;
+    forms) echo "dom html" ;;
     subres) echo "dom css image net fonts" ;;
-    window) echo "dom html css style layout paint canvas fonts net png js bindings subres" ;;
+    window) echo "dom html css style layout paint canvas fonts net png js bindings subres forms" ;;
     *) echo "" ;;
   esac
 }

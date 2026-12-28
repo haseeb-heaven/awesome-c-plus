@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Form post</title>
+<style>
+  body { margin: 0; font-family: sans-serif; background: #ffffff; color: #24292f; }
+  input, textarea, select { font-size: 14px; box-sizing: border-box; }
+  #name { position: absolute; left: 20px; top: 20px; width: 220px; height: 28px; border: 1px solid #999; padding: 2px 4px; }
+  #notes { position: absolute; left: 20px; top: 60px; width: 220px; height: 40px; border: 1px solid #999; padding: 2px 4px; }
+  #go { position: absolute; left: 20px; top: 110px; width: 80px; height: 28px; }
+</style>
+</head>
+<body>
+<form id="f" action="/submit" method="post">
+  <input id="name" name="name" type="text" value="Ada">
+  <textarea id="notes" name="notes">note</textarea>
+  <input type="hidden" name="token" value="t 1">
+  <input id="go" type="submit" value="Post">
+</form>
+</body>
+</html>

@@ -50,7 +50,9 @@
 #include "../include/fc_canvas.hp"
 #include "../canvas/fc_canvas_ext.hp"
 #include "../include/fc_net.hp"
+#include "../net/fc_net_ext.hp"
 #include "../include/fc_png.hp"
+#include "../forms/fc_forms_internal.hp"
 #ifdef FC_HAVE_BINDINGS
 #include "../include/fc_bindings.hp"
 #include "../include/fc_js.hp"
@@ -143,6 +145,10 @@ extern int fc_sdl_window_present(void *handle, const unsigned char *rgba, int wi
 extern int fc_sdl_window_pending(void *handle);
 extern void fc_sdl_window_wait(void *handle, int timeout_ms);
 extern int fc_sdl_window_poll(void *handle, fc_win_sdl_event *out);
+static void fc_win_apply_forms_action(fc_window *win);
+static void fc_win_run_script(fc_window *win, const char *script);
+static int fc_win_repaint_page(fc_window *win);
+static void fc_win_draw_form_overlay(fc_window *win);
 
 /* ------------------------------------------------------------------ */
 /* window state                                                       */
@@ -216,6 +222,8 @@ struct fc_window {
     int fonts_ready;
     fc_font_id ui_font;
     fc_subres_ctx *subres;
+
+    fc_form_state *forms;
 
     fc_win_link *links;
     int link_count;
@@ -593,7 +601,9 @@ static void fc_win_edit_right(const char *buf, int *cursor) {
 /* page fetch + build                                                 */
 /* ------------------------------------------------------------------ */
 
-static int fc_win_fetch(const char *url, unsigned char **out, uint32_t *out_len) {
+static int fc_win_fetch_method(const char *url, const char * CPLUS_NULLABLE method,
+                               const unsigned char * CPLUS_NULLABLE body, uint32_t body_len,
+                               unsigned char **out, uint32_t *out_len) {
     unsigned char * CPLUS_NULLABLE result = (unsigned char * CPLUS_NULLABLE)0;
     uint32_t result_len = 0u;
     *out = (unsigned char *)0;
@@ -604,9 +614,14 @@ static int fc_win_fetch(const char *url, unsigned char **out, uint32_t *out_len)
         fc_net_opts nopts;
         fc_http_response resp;
         unsigned char *copy;
+        int frc;
         fc_net_opts_default(&nopts);
         memset(&resp, 0, sizeof(resp));
-        if (fc_net_fetch(url, &nopts, (fc_cookie_jar *)0, &resp) != 0) {
+        if (method != (const char *)0 && strcmp(method, "GET") != 0 && body != (const unsigned char *)0)
+            frc = fc_net_fetch_method(url, &nopts, (fc_cookie_jar *)0, method, body, body_len, &resp);
+        else
+            frc = fc_net_fetch(url, &nopts, (fc_cookie_jar *)0, &resp);
+        if (frc != 0) {
             fprintf(stderr, "cplus-browser: failed to fetch %s\n", url);
             return -1;
         }
@@ -646,6 +661,10 @@ static int fc_win_fetch(const char *url, unsigned char **out, uint32_t *out_len)
     *out = result;
     *out_len = result_len;
     return 0;
+}
+
+static int fc_win_fetch(const char *url, unsigned char **out, uint32_t *out_len) {
+    return fc_win_fetch_method(url, "GET", (const unsigned char *)0, 0u, out, out_len);
 }
 
 static int fc_win_is_svg(const unsigned char *bytes, uint32_t len) {
@@ -699,6 +718,10 @@ static unsigned char * CPLUS_NULLABLE fc_win_svg_wrap(const unsigned char *bytes
 }
 
 static void fc_win_drop_page(fc_window *win) {
+    if (win->forms != (fc_form_state *)0) {
+        fc_forms_drop(win->forms);
+        win->forms = (fc_form_state *)0;
+    }
     if (win->subres != (fc_subres_ctx *)0) {
         fc_fonts_flush_aliases();
         fc_subres_drop(cplus_move(win->subres));
@@ -861,6 +884,7 @@ static int fc_win_build(fc_window *win) {
         }
     }
 #endif
+    win->forms = fc_forms_new(&win->doc);
 #ifdef FC_HAVE_SUBRES
     win->subres = fc_subres_create((uint32_t)win->win_w, (uint32_t)vp_h);
     if (win->subres == (fc_subres_ctx *)0)
@@ -923,6 +947,8 @@ static int fc_win_build(fc_window *win) {
         fprintf(stderr, "cplus-browser: layout failed\n");
         goto done;
     }
+    if (win->forms != (fc_form_state *)0)
+        fc_forms_set_layout(win->forms, &win->layout);
     content_h = fc_layout_content_height(&win->layout);
     canvas_h = (uint32_t)vp_h;
     if (content_h > 0.0f) {
@@ -987,7 +1013,10 @@ static void fc_win_update_title(fc_window *win) {
     fc_sdl_window_set_title(win->sdl, title);
 }
 
-static int fc_win_load(fc_window *win, const char *url, int push_history) {
+static int fc_win_load_method(fc_window *win, const char *url, int push_history,
+                              const char * CPLUS_NULLABLE method,
+                              const unsigned char * CPLUS_NULLABLE body,
+                              uint32_t body_len) {
     unsigned char * CPLUS_NULLABLE bytes = (unsigned char * CPLUS_NULLABLE)0;
     uint32_t len = 0u;
     char target[FC_WIN_URL_CAP];
@@ -995,7 +1024,7 @@ static int fc_win_load(fc_window *win, const char *url, int push_history) {
         return -1;
     snprintf(target, sizeof(target), "%s", url);
     target[sizeof(target) - 1u] = '\0';
-    if (fc_win_fetch(target, &bytes, &len) != 0)
+    if (fc_win_fetch_method(target, method, body, body_len, &bytes, &len) != 0)
         return -1;
     if (win->src != (unsigned char *)0)
         free(win->src);
@@ -1013,6 +1042,207 @@ static int fc_win_load(fc_window *win, const char *url, int push_history) {
     fc_win_update_title(win);
     win->dirty = 1;
     return 0;
+}
+
+static int fc_win_load(fc_window *win, const char *url, int push_history) {
+    return fc_win_load_method(win, url, push_history, "GET",
+                              (const unsigned char *)0, 0u);
+}
+
+static int fc_win_repaint_page(fc_window *win) {
+    fc_paint_ctx pctx;
+    if (win == (fc_window *)0 || win->canvas_ready == 0 ||
+        win->layout_ready == 0 || win->styles_ready == 0)
+        return -1;
+    fc_canvas_clear(&win->canvas, win->bg);
+    memset(&pctx, 0, sizeof(pctx));
+    pctx.doc = &win->doc;
+    pctx.styles = &win->styles;
+    pctx.layout = &win->layout;
+    pctx.fonts = win->fonts_ready ? &win->fonts : (fc_font_db *)0;
+#ifdef FC_HAVE_SUBRES
+    pctx.images = win->subres != (fc_subres_ctx *)0 ? fc_subres_image_cache(win->subres) : (fc_image_cache *)0;
+#else
+    pctx.images = (fc_image_cache *)0;
+#endif
+    pctx.canvas = &win->canvas;
+    if (fc_paint_render(&pctx) != 0)
+        return -1;
+    win->dirty = 1;
+    return 0;
+}
+
+static int fc_win_box_walk(const fc_layout *lay, fc_box_id id, uint32_t node,
+                           fc_rect *out) {
+    const fc_box *b;
+    fc_box_id cur;
+    if (id == FC_NONE_ID)
+        return 0;
+    b = fc_layout_box(lay, id);
+    if (b == (const fc_box *)0)
+        return 0;
+    if (b->node == node && b->w > 0.0f && b->h > 0.0f) {
+        out->x = b->x;
+        out->y = b->y;
+        out->w = b->w;
+        out->h = b->h;
+        return 1;
+    }
+    cur = b->first_child;
+    while (cur != FC_NONE_ID) {
+        const fc_box *cb = fc_layout_box(lay, cur);
+        fc_box_id next;
+        if (cb == (const fc_box *)0)
+            break;
+        next = cb->next_sibling;
+        if (fc_win_box_walk(lay, cur, node, out))
+            return 1;
+        cur = next;
+    }
+    return 0;
+}
+
+static int fc_win_box_for_node(const fc_window *win, uint32_t node, fc_rect *out) {
+    if (win->layout_ready == 0 || win->layout.root == FC_NONE_ID || node == FC_NONE_ID)
+        return 0;
+    return fc_win_box_walk(&win->layout, win->layout.root, node, out);
+}
+
+static void fc_win_control_walk(const fc_window *win, fc_box_id id, float x,
+                                float y, uint32_t *matched) {
+    const fc_box *b;
+    fc_box_id cur;
+    if (id == FC_NONE_ID)
+        return;
+    b = fc_layout_box(&win->layout, id);
+    if (b == (const fc_box *)0)
+        return;
+    if (b->node != FC_NONE_ID && b->w > 0.0f && b->h > 0.0f &&
+        x >= b->x && x < b->x + b->w && y >= b->y && y < b->y + b->h) {
+        const char *tag = fc_dom_tag(&win->doc, b->node);
+        if (tag != (const char *)0 &&
+            (strcmp(tag, "input") == 0 || strcmp(tag, "textarea") == 0 ||
+             strcmp(tag, "select") == 0 || strcmp(tag, "button") == 0))
+            *matched = b->node;
+    }
+    cur = b->first_child;
+    while (cur != FC_NONE_ID) {
+        const fc_box *cb = fc_layout_box(&win->layout, cur);
+        fc_box_id next;
+        if (cb == (const fc_box *)0)
+            break;
+        next = cb->next_sibling;
+        fc_win_control_walk(win, cur, x, y, matched);
+        cur = next;
+    }
+}
+
+static uint32_t fc_win_control_at(const fc_window *win, float x, float y) {
+    uint32_t matched = FC_NONE_ID;
+    if (win->layout_ready == 0 || win->layout.root == FC_NONE_ID)
+        return FC_NONE_ID;
+    if (win->forms == (fc_form_state *)0)
+        return FC_NONE_ID;
+    fc_win_control_walk(win, win->layout.root, x, y, &matched);
+    return matched;
+}
+
+static int fc_win_is_method(const char *method, const char *want) {
+    int i;
+    if (method == (const char *)0)
+        return 0;
+    for (i = 0; method[i] != '\0' && want[i] != '\0'; i++) {
+        char a = method[i];
+        char b = want[i];
+        if (a >= 'A' && a <= 'Z')
+            a = (char)(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z')
+            b = (char)(b - 'A' + 'a');
+        if (a != b)
+            return 0;
+    }
+    return method[i] == '\0' && want[i] == '\0';
+}
+
+/* Resolve a form action against the current page URL and append the encoded
+ * query for GET submissions. */
+static int fc_win_submit_url(const char *base, const char *action,
+                             const char *query, char *out, uint32_t cap) {
+    char resolved[FC_WIN_URL_CAP];
+    uint32_t n;
+    uint32_t qn;
+    char sep;
+    if (out == (char *)0 || cap == 0u)
+        return -1;
+    out[0] = '\0';
+    if (action == (const char *)0 || action[0] == '\0')
+        action = base;
+    if (fc_win_resolve_href(base, action, resolved, (uint32_t)sizeof(resolved)) != 0)
+        return -1;
+    n = (uint32_t)strlen(resolved);
+    if (query == (const char *)0 || query[0] == '\0') {
+        if (n + 1u > cap)
+            return -1;
+        strcpy(out, resolved);
+        return 0;
+    }
+    sep = strchr(resolved, '?') != (const char *)0 ? '&' : '?';
+    qn = (uint32_t)strlen(query);
+    if (n + 1u + qn + 1u > cap)
+        return -1;
+    memcpy(out, resolved, n);
+    out[n] = sep;
+    memcpy(out + n + 1u, query, qn);
+    out[n + 1u + qn] = '\0';
+    return 0;
+}
+
+static int fc_win_do_submit(fc_window *win, uint32_t node) {
+    char body[8192];
+    char target[FC_WIN_URL_CAP * 2];
+    uint32_t form;
+    const char * CPLUS_NULLABLE action;
+    const char * CPLUS_NULLABLE method;
+    int n;
+    if (win->forms == (fc_form_state *)0 || !win->dom_ready)
+        return -1;
+    n = fc_forms_submit(win->forms, node, body, (uint32_t)sizeof(body));
+    if (n < 0)
+        return -1;
+    form = fc_forms_form_of(win->forms, node);
+    action = (const char *)0;
+    method = (const char *)0;
+    if (form != FC_NONE_ID) {
+        action = fc_dom_get_attr(&win->doc, form, "action");
+        method = fc_dom_get_attr(&win->doc, form, "method");
+    }
+    if (fc_win_is_method(method, "post")) {
+        char resolved[FC_WIN_URL_CAP];
+        if (action == (const char *)0 || action[0] == '\0')
+            action = win->url;
+        if (fc_win_resolve_href(win->url, action, resolved, (uint32_t)sizeof(resolved)) != 0)
+            return -1;
+        /* JS submit dispatch: the bindings layer exposes no event hook yet,
+         * so submit event delivery is skipped gracefully. */
+        return fc_win_load_method(win, resolved, 1, "POST",
+                                  (const unsigned char *)body, (uint32_t)n);
+    }
+    if (fc_win_submit_url(win->url, action, body, target, (uint32_t)sizeof(target)) != 0)
+        return -1;
+    return fc_win_load(win, target, 1);
+}
+
+static void fc_win_apply_forms_action(fc_window *win) {
+    uint32_t sn;
+    if (win->forms == (fc_form_state *)0)
+        return;
+    sn = fc_forms_take_submit(win->forms);
+    if (sn != FC_NONE_ID) {
+        fc_win_do_submit(win, sn);
+        fc_forms_take_activate(win->forms);
+        return;
+    }
+    fc_forms_take_activate(win->forms);
 }
 
 static int fc_win_reload_now(fc_window *win) {
@@ -1271,6 +1501,316 @@ static void fc_win_draw_chrome(fc_window *win) {
     }
 }
 
+static float fc_win_measure_len(fc_window *win, fc_font_id font, float px,
+                                const char *text, int len) {
+    if (font == 0 || win->fonts_ready == 0 || text == (const char *)0 || len <= 0)
+        return 0.0f;
+    return fc_fonts_measure(&win->fonts, font, px, text, (uint32_t)len);
+}
+
+static int fc_win_next_char(const char *s, int pos, int len) {
+    int i = pos + 1;
+    while (i < len && ((unsigned char)s[i] & 0xC0u) == 0x80u)
+        i++;
+    return i;
+}
+
+static int fc_win_prev_char(const char *s, int pos) {
+    int i = pos;
+    if (i <= 0)
+        return 0;
+    i--;
+    while (i > 0 && ((unsigned char)s[i] & 0xC0u) == 0x80u)
+        i--;
+    return i;
+}
+
+static void fc_win_draw_ring(fc_canvas *c, const fc_rect *r, int focused) {
+    if (focused != 0)
+        fc_canvas_stroke_rect(c, r, 2.0f, fc_win_rgba(26, 115, 232, 255));
+    else
+        fc_canvas_stroke_rect(c, r, 1.0f, fc_win_rgba(170, 170, 170, 255));
+}
+
+static void fc_win_draw_text_field(fc_window *win, uint32_t node, const fc_rect *box,
+                                   int multiline) {
+    fc_canvas *c = &win->ui;
+    char val[1200];
+    char shown[1200];
+    const char *type;
+    fc_form_state *fs = win->forms;
+    fc_font_id font = win->ui_font;
+    float fs_px = 14.0f;
+    float line_h = fs_px * 1.35f;
+    float text_x = box->x + 8.0f;
+    float max_x = box->x + box->w - 8.0f;
+    float avail = max_x - text_x;
+    int cursor;
+    int sel_s = 0;
+    int sel_e = 0;
+    int has_sel;
+    int vlen;
+    int i;
+    int cur_line = 0;
+    int cur_col;
+    int lines = 1;
+    int first_line = 0;
+    int visible;
+    int line_idx;
+    int line_start;
+
+    if (avail < 4.0f)
+        return;
+    fc_forms_value(fs, node, val, (uint32_t)sizeof(val));
+    type = fc_dom_get_attr(&win->doc, node, "type");
+    vlen = (int)strlen(val);
+    if (vlen > (int)sizeof(shown) - 1)
+        vlen = (int)sizeof(shown) - 1;
+    memcpy(shown, val, (size_t)vlen);
+    shown[vlen] = '\0';
+    if (type != (const char *)0 && strcmp(type, "password") == 0) {
+        for (i = 0; i < vlen; i++)
+            shown[i] = '*';
+    }
+    cursor = fc_forms_cursor(fs);
+    if (cursor < 0)
+        cursor = 0;
+    if (cursor > vlen)
+        cursor = vlen;
+    has_sel = fc_forms_selection(fs, &sel_s, &sel_e);
+    if (has_sel != 0) {
+        if (sel_s < 0)
+            sel_s = 0;
+        if (sel_e > vlen)
+            sel_e = vlen;
+        if (sel_e < sel_s) {
+            int tmp = sel_s;
+            sel_s = sel_e;
+            sel_e = tmp;
+        }
+    }
+
+    fc_canvas_fill_rect(c, box, fc_win_rgba(255, 255, 255, 255));
+    if (multiline == 0) {
+        lines = 1;
+        line_start = 0;
+    } else {
+        int pos = 0;
+        cur_line = 0;
+        for (i = 0; i < vlen; i++) {
+            if (shown[i] == '\n') {
+                lines++;
+                if (i < cursor)
+                    cur_line++;
+            }
+        }
+        if (cursor >= vlen && vlen > 0 && shown[vlen - 1] == '\n')
+            cur_line = lines - 1;
+        if (cursor == vlen && vlen == 0)
+            cur_line = 0;
+        (void)pos;
+        line_start = 0;
+    }
+    visible = (int)((box->h - 8.0f) / line_h);
+    if (visible < 1)
+        visible = 1;
+    if (multiline != 0 && cur_line >= visible)
+        first_line = cur_line - visible + 1;
+    line_idx = 0;
+    line_start = 0;
+    while (line_idx < lines) {
+        int line_end = line_start;
+        int draw_y;
+        int start_off = 0;
+        int cs;
+        float baseline;
+        int seg_start;
+        int seg_end;
+        while (line_end < vlen && shown[line_end] != '\n')
+            line_end++;
+        if (line_idx >= first_line) {
+            draw_y = line_idx - first_line;
+            if ((float)draw_y * line_h + line_h <= box->h - 2.0f) {
+                float top = box->y + 4.0f + (float)draw_y * line_h;
+                baseline = top + (line_h - fs_px) * 0.5f + fs_px * 0.8f;
+                cs = cursor - line_start;
+                if (cs < 0)
+                    cs = 0;
+                if (cs > line_end - line_start)
+                    cs = line_end - line_start;
+                if (line_idx == cur_line) {
+                    while (start_off < cs &&
+                           fc_win_measure_len(win, font, fs_px, shown + line_start + start_off,
+                                              cs - start_off) > avail)
+                        start_off = fc_win_next_char(shown + line_start, start_off,
+                                                     line_end - line_start);
+                }
+                /* selection highlight on this line */
+                if (has_sel != 0) {
+                    int ov_s = sel_s > line_start ? sel_s : line_start;
+                    int ov_e = sel_e < line_end ? sel_e : line_end;
+                    if (ov_e > ov_s) {
+                        int rs = ov_s - line_start;
+                        int re = ov_e - line_start;
+                        float hx0;
+                        float hx1;
+                        fc_rect hi;
+                        if (rs < start_off)
+                            rs = start_off;
+                        hx0 = text_x + fc_win_measure_len(win, font, fs_px,
+                                                          shown + line_start + start_off,
+                                                          rs - start_off);
+                        hx1 = text_x + fc_win_measure_len(win, font, fs_px,
+                                                          shown + line_start + start_off,
+                                                          re - start_off);
+                        if (hx1 > max_x)
+                            hx1 = max_x;
+                        if (hx0 < text_x)
+                            hx0 = text_x;
+                        if (hx1 > hx0) {
+                            hi = fc_rect_make(hx0, box->y + 4.0f + (float)draw_y * line_h,
+                                              hx1 - hx0, line_h);
+                            fc_canvas_fill_rect(c, &hi, fc_win_rgba(189, 214, 255, 255));
+                        }
+                    }
+                }
+                seg_start = line_start + start_off;
+                seg_end = line_end;
+                if (seg_end > seg_start) {
+                    fc_win_draw_text(win, c, font, fs_px, text_x, baseline, max_x,
+                                     fc_win_rgba(32, 33, 36, 255), shown + seg_start);
+                }
+                if (line_idx == cur_line) {
+                    float cx = text_x + fc_win_measure_len(win, font, fs_px,
+                                                           shown + line_start + start_off,
+                                                           cs - start_off);
+                    fc_rect caret;
+                    if (cx > max_x)
+                        cx = max_x;
+                    caret = fc_rect_make(cx, box->y + 4.0f + (float)draw_y * line_h,
+                                         1.5f, line_h);
+                    fc_canvas_fill_rect(c, &caret, fc_win_rgba(32, 33, 36, 255));
+                }
+            }
+        }
+        line_idx++;
+        if (line_end >= vlen)
+            break;
+        line_start = line_end + 1;
+    }
+    fc_win_draw_ring(c, box, 1);
+}
+
+static void fc_win_draw_select_overlay(fc_window *win, uint32_t node, const fc_rect *box) {
+    fc_canvas *c = &win->ui;
+    fc_font_id font = win->ui_font;
+    float fs_px = 14.0f;
+    int idx = 0;
+    int count = 0;
+    int open = 0;
+    char opt[256];
+    float baseline = box->y + (box->h - fs_px) * 0.5f + fs_px * 0.8f;
+    int i;
+    int max_rows;
+    float row_h = 22.0f;
+    fc_forms_select_info(win->forms, node, &idx, &count, &open);
+    fc_canvas_fill_rect(c, box, fc_win_rgba(255, 255, 255, 255));
+    opt[0] = '\0';
+    if (count > 0)
+        fc_forms_option_text(win->forms, node, idx, opt, (uint32_t)sizeof(opt));
+    fc_win_draw_text(win, c, font, fs_px, box->x + 8.0f, baseline,
+                     box->x + box->w - 20.0f, fc_win_rgba(32, 33, 36, 255), opt);
+    fc_win_draw_text(win, c, font, 11.0f, box->x + box->w - 16.0f,
+                     box->y + box->h * 0.5f + 4.0f, box->x + box->w - 4.0f,
+                     fc_win_rgba(90, 95, 100, 255), "v");
+    fc_win_draw_ring(c, box, 1);
+    if (open == 0 || count <= 0)
+        return;
+    max_rows = count;
+    if (max_rows > 8)
+        max_rows = 8;
+    for (i = 0; i < max_rows; i++) {
+        fc_rect row;
+        char text[256];
+        float ry = box->y + box->h + (float)i * row_h;
+        if (ry + row_h > (float)(win->win_h - win->status_h))
+            break;
+        row = fc_rect_make(box->x, ry, box->w, row_h);
+        if (i == idx)
+            fc_canvas_fill_rect(c, &row, fc_win_rgba(232, 240, 254, 255));
+        else
+            fc_canvas_fill_rect(c, &row, fc_win_rgba(255, 255, 255, 255));
+        text[0] = '\0';
+        fc_forms_option_text(win->forms, node, i, text, (uint32_t)sizeof(text));
+        fc_win_draw_text(win, c, font, fs_px, row.x + 8.0f,
+                         ry + (row_h - fs_px) * 0.5f + fs_px * 0.8f,
+                         row.x + row.w - 4.0f, fc_win_rgba(32, 33, 36, 255), text);
+        fc_canvas_stroke_rect(c, &row, 1.0f, fc_win_rgba(190, 198, 206, 255));
+    }
+}
+
+static void fc_win_draw_check_overlay(fc_window *win, uint32_t node, const fc_rect *box,
+                                      int is_radio) {
+    fc_canvas *c = &win->ui;
+    float size = 14.0f;
+    float cx = box->x + (box->w - size) * 0.5f;
+    float cy = box->y + (box->h - size) * 0.5f;
+    fc_rect r;
+    int checked = fc_forms_checked(win->forms, node);
+    r = fc_rect_make(cx, cy, size, size);
+    if (is_radio != 0)
+        fc_canvas_fill_round_rect(c, &r, size * 0.5f, fc_win_rgba(255, 255, 255, 255));
+    else
+        fc_canvas_fill_rect(c, &r, fc_win_rgba(255, 255, 255, 255));
+    fc_canvas_stroke_rect(c, &r, 1.0f, fc_win_rgba(100, 100, 100, 255));
+    if (checked != 0) {
+        fc_rect inner;
+        if (is_radio != 0) {
+            inner = fc_rect_make(cx + 3.5f, cy + 3.5f, size - 7.0f, size - 7.0f);
+            fc_canvas_fill_round_rect(c, &inner, (size - 7.0f) * 0.5f,
+                                      fc_win_rgba(50, 120, 220, 255));
+        } else {
+            inner = fc_rect_make(cx + 3.0f, cy + 3.0f, size - 6.0f, size - 6.0f);
+            fc_canvas_fill_rect(c, &inner, fc_win_rgba(50, 120, 220, 255));
+        }
+    }
+    fc_win_draw_ring(c, box, 1);
+}
+
+static void fc_win_draw_form_overlay(fc_window *win) {
+    uint32_t focus;
+    fc_rect page_box;
+    fc_rect scr;
+    int kind;
+    if (win->forms == (fc_form_state *)0 || win->layout_ready == 0)
+        return;
+    focus = fc_forms_focused(win->forms);
+    if (focus == FC_NONE_ID)
+        return;
+    if (!fc_win_box_for_node(win, focus, &page_box))
+        return;
+    scr.x = page_box.x;
+    scr.y = page_box.y - (float)win->scroll_y + (float)win->toolbar_h;
+    scr.w = page_box.w;
+    scr.h = page_box.h;
+    if (scr.y + scr.h < (float)win->toolbar_h ||
+        scr.y > (float)(win->win_h - win->status_h))
+        return;
+    kind = fc_forms_node_kind(win->forms, focus);
+    if (kind == FC_FORM_KIND_TEXT)
+        fc_win_draw_text_field(win, focus, &scr, 0);
+    else if (kind == FC_FORM_KIND_TEXTAREA)
+        fc_win_draw_text_field(win, focus, &scr, 1);
+    else if (kind == FC_FORM_KIND_SELECT)
+        fc_win_draw_select_overlay(win, focus, &scr);
+    else if (kind == FC_FORM_KIND_CHECKBOX)
+        fc_win_draw_check_overlay(win, focus, &scr, 0);
+    else if (kind == FC_FORM_KIND_RADIO)
+        fc_win_draw_check_overlay(win, focus, &scr, 1);
+    else
+        fc_win_draw_ring(&win->ui, &scr, 1);
+}
+
 static int fc_win_ui_ensure(fc_window *win) {
     if (win->ui_ready != 0 && win->ui.width == (uint32_t)win->win_w &&
         win->ui.height == (uint32_t)win->win_h)
@@ -1324,6 +1864,7 @@ static int fc_win_present(fc_window *win) {
             }
         }
     }
+    fc_win_draw_form_overlay(win);
     fc_win_draw_chrome(win);
     return fc_sdl_window_present(win->sdl, win->ui.pixels, w, h);
 }
@@ -1331,6 +1872,64 @@ static int fc_win_present(fc_window *win) {
 /* ------------------------------------------------------------------ */
 /* event handling                                                     */
 /* ------------------------------------------------------------------ */
+
+static int fc_win_form_key(int wk) {
+    switch (wk) {
+    case FC_WK_BACKSPACE: return FC_FKEY_BACKSPACE;
+    case FC_WK_TAB: return FC_FKEY_TAB;
+    case FC_WK_ENTER: return FC_FKEY_ENTER;
+    case FC_WK_ESCAPE: return FC_FKEY_ESCAPE;
+    case FC_WK_LEFT: return FC_FKEY_LEFT;
+    case FC_WK_RIGHT: return FC_FKEY_RIGHT;
+    case FC_WK_UP: return FC_FKEY_UP;
+    case FC_WK_DOWN: return FC_FKEY_DOWN;
+    case FC_WK_HOME: return FC_FKEY_HOME;
+    case FC_WK_END: return FC_FKEY_END;
+    case FC_WK_SPACE: return ' ';
+    case FC_WK_A: return 'a';
+    case FC_WK_R: return 'r';
+    default: return 0;
+    }
+}
+
+static int fc_win_form_mods(int mods) {
+    int m = 0;
+    if ((mods & FC_WMOD_SHIFT) != 0)
+        m |= FC_FMOD_SHIFT;
+    if ((mods & (FC_WMOD_CTRL | FC_WMOD_GUI)) != 0)
+        m |= FC_FMOD_CTRL;
+    if ((mods & FC_WMOD_ALT) != 0)
+        m |= FC_FMOD_ALT;
+    return m;
+}
+
+static int fc_win_select_row_at(fc_window *win, uint32_t node, float mx, float my) {
+    fc_rect box;
+    float sx;
+    float sy;
+    float row_h = 22.0f;
+    int idx = 0;
+    int count = 0;
+    int open = 0;
+    int row;
+    if (win->forms == (fc_form_state *)0)
+        return -1;
+    if (!fc_win_box_for_node(win, node, &box))
+        return -1;
+    sx = box.x;
+    sy = box.y - (float)win->scroll_y + (float)win->toolbar_h;
+    if (mx < sx || mx >= sx + box.w)
+        return -1;
+    if (my < sy + box.h)
+        return -1;
+    fc_forms_select_info(win->forms, node, &idx, &count, &open);
+    if (open == 0)
+        return -1;
+    row = (int)((my - (sy + box.h)) / row_h);
+    if (row < 0 || row >= count || row >= 8)
+        return -1;
+    return row;
+}
 
 static void fc_win_handle_key(fc_window *win, const fc_win_sdl_event *ev) {
     int mods = ev->mods;
@@ -1403,6 +2002,50 @@ static void fc_win_handle_key(fc_window *win, const fc_win_sdl_event *ev) {
         return;
     }
 
+    if (win->forms != (fc_form_state *)0 && ev->key == FC_WK_TAB) {
+        uint32_t focus = fc_forms_focused(win->forms);
+        int fmods = fc_win_form_mods(mods);
+        if (focus == FC_NONE_ID)
+            fc_forms_focus_next(win->forms, (mods & FC_WMOD_SHIFT) != 0);
+        else
+            fc_forms_key_ex(win->forms, FC_FKEY_TAB, (const char *)0, fmods);
+        win->dirty = 1;
+        fc_win_apply_forms_action(win);
+        return;
+    }
+    if (win->forms != (fc_form_state *)0 && ev->key == FC_WK_A && accel != 0) {
+        uint32_t focus = fc_forms_focused(win->forms);
+        if (focus != FC_NONE_ID) {
+            fc_forms_key_ex(win->forms, 'a', (const char *)0, FC_FMOD_CTRL);
+            win->dirty = 1;
+            return;
+        }
+    }
+    if (win->forms != (fc_form_state *)0) {
+        uint32_t focus = fc_forms_focused(win->forms);
+        if (focus != FC_NONE_ID) {
+            int kind = fc_forms_node_kind(win->forms, focus);
+            int fk = fc_win_form_key(ev->key);
+            int fmods = fc_win_form_mods(mods);
+            if ((kind == FC_FORM_KIND_TEXT || kind == FC_FORM_KIND_TEXTAREA) &&
+                fk >= 32 && fk < 127)
+                return; /* inserted by the TEXT event */
+            if (fk != 0) {
+                if (fc_forms_key_ex(win->forms, fk, (const char *)0, fmods) != 0) {
+                    if (kind == FC_FORM_KIND_CHECKBOX || kind == FC_FORM_KIND_RADIO)
+                        fc_win_repaint_page(win);
+                    win->dirty = 1;
+                    fc_win_apply_forms_action(win);
+                    return;
+                }
+                if (ev->key == FC_WK_R && (mods & FC_WMOD_ALT) == 0)
+                    return;
+            } else if (ev->key == FC_WK_R && (mods & FC_WMOD_ALT) == 0) {
+                return;
+            }
+        }
+    }
+
     switch (ev->key) {
     case FC_WK_ESCAPE:
         win->quit = 1;
@@ -1454,8 +2097,30 @@ static void fc_win_handle_text(fc_window *win, const fc_win_sdl_event *ev) {
     char clean[32];
     int j = 0;
     size_t i;
-    if (win->url_edit == 0)
+    if (win->url_edit == 0) {
+        if (win->forms != (fc_form_state *)0) {
+            uint32_t focus = fc_forms_focused(win->forms);
+            if (focus != FC_NONE_ID) {
+                int kind = fc_forms_node_kind(win->forms, focus);
+                for (i = 0u; ev->text[i] != '\0' && j < 31; i++) {
+                    unsigned char ch = (unsigned char)ev->text[i];
+                    if (ch < 0x20u || ch == 0x7Fu)
+                        continue;
+                    clean[j++] = (char)ch;
+                }
+                clean[j] = '\0';
+                if (j > 0) {
+                    if (kind == FC_FORM_KIND_SELECT)
+                        fc_forms_key_ex(win->forms, (int)(unsigned char)clean[0],
+                                        (const char *)0, 0);
+                    else
+                        fc_forms_key_ex(win->forms, 0, clean, 0);
+                    win->dirty = 1;
+                }
+            }
+        }
         return;
+    }
     for (i = 0u; ev->text[i] != '\0' && j < 31; i++) {
         unsigned char ch = (unsigned char)ev->text[i];
         if (ch < 0x20u || ch == 0x7Fu)
@@ -1488,6 +2153,12 @@ static void fc_win_handle_mouse_down(fc_window *win, const fc_win_sdl_event *ev)
             fc_win_focus_url(win);
         else if (win->url_edit != 0)
             fc_win_blur_url(win);
+        if (win->forms != (fc_form_state *)0) {
+            if (fc_forms_focused(win->forms) != FC_NONE_ID) {
+                fc_forms_blur(win->forms);
+                win->dirty = 1;
+            }
+        }
         return;
     }
     if (ev->y >= (float)(win->win_h - win->status_h))
@@ -1495,6 +2166,40 @@ static void fc_win_handle_mouse_down(fc_window *win, const fc_win_sdl_event *ev)
     if (win->url_edit != 0) {
         fc_win_blur_url(win);
         return;
+    }
+    if (win->forms != (fc_form_state *)0) {
+        uint32_t focus = fc_forms_focused(win->forms);
+        if (focus != FC_NONE_ID && fc_forms_node_kind(win->forms, focus) == FC_FORM_KIND_SELECT) {
+            int row = fc_win_select_row_at(win, focus, ev->x, ev->y);
+            if (row >= 0) {
+                fc_forms_select_choose(win->forms, focus, row);
+                win->dirty = 1;
+                return;
+            }
+        }
+    }
+    if (win->forms != (fc_form_state *)0) {
+        float px = ev->x;
+        float py = ev->y - (float)win->toolbar_h + (float)win->scroll_y;
+        uint32_t node = py >= 0.0f ? fc_win_control_at(win, px, py) : FC_NONE_ID;
+        if (node != FC_NONE_ID) {
+            int kind = fc_forms_node_kind(win->forms, node);
+            int rc = fc_forms_click(win->forms, node);
+            if (kind == FC_FORM_KIND_CHECKBOX || kind == FC_FORM_KIND_RADIO)
+                fc_win_repaint_page(win);
+            if (rc != 0) {
+                win->dirty = 1;
+                fc_win_apply_forms_action(win);
+                return;
+            }
+            return;
+        }
+    }
+    if (win->forms != (fc_form_state *)0) {
+        if (fc_forms_focused(win->forms) != FC_NONE_ID) {
+            fc_forms_blur(win->forms);
+            win->dirty = 1;
+        }
     }
     {
         int idx = fc_win_hit_links(win->links, win->link_count,
@@ -1535,6 +2240,270 @@ static void fc_win_handle_mouse_move(fc_window *win, const fc_win_sdl_event *ev)
         win->cursor_kind = cursor;
         fc_sdl_window_set_cursor(win->sdl, cursor);
     }
+}
+
+static void fc_win_print_state(fc_window *win) {
+    char val[1200];
+    char sel_buf[64];
+    uint32_t focus;
+    const char *tag = "-";
+    const char *name = "";
+    int cursor = 0;
+    int checked = 0;
+    int s = 0;
+    int e = 0;
+    int has_sel = 0;
+    int sidx = 0;
+    int scount = 0;
+    int sopen = 0;
+    if (win->forms == (fc_form_state *)0)
+        return;
+    focus = fc_forms_focused(win->forms);
+    val[0] = '\0';
+    if (focus != FC_NONE_ID) {
+        const char *t = fc_dom_tag(&win->doc, focus);
+        const char *nm = fc_dom_get_attr(&win->doc, focus, "name");
+        if (t != (const char *)0)
+            tag = t;
+        if (nm != (const char *)0)
+            name = nm;
+        fc_forms_value(win->forms, focus, val, (uint32_t)sizeof(val));
+        cursor = fc_forms_cursor(win->forms);
+        checked = fc_forms_checked(win->forms, focus);
+        has_sel = fc_forms_selection(win->forms, &s, &e);
+        fc_forms_select_info(win->forms, focus, &sidx, &scount, &sopen);
+    }
+    snprintf(sel_buf, sizeof(sel_buf), "%d:%d", has_sel != 0 ? s : -1, has_sel != 0 ? e : -1);
+    fprintf(stderr,
+            "cplus-browser: state focus=%u tag=%s name=%s value=\"%s\" cursor=%d sel=%s checked=%d select=%d/%d/%d\n",
+            focus, tag, name, val, cursor, sel_buf, checked, sidx, scount, sopen);
+}
+
+static int fc_win_ci_eq(const char *a, const char *b) {
+    int i;
+    if (a == (const char *)0 || b == (const char *)0)
+        return 0;
+    for (i = 0; a[i] != '\0' && b[i] != '\0'; i++) {
+        char x = a[i];
+        char y = b[i];
+        if (x >= 'A' && x <= 'Z')
+            x = (char)(x - 'A' + 'a');
+        if (y >= 'A' && y <= 'Z')
+            y = (char)(y - 'A' + 'a');
+        if (x != y)
+            return 0;
+    }
+    return a[i] == '\0' && b[i] == '\0';
+}
+
+static int fc_win_ci_prefix(const char *s, const char *pre) {
+    size_t n;
+    size_t i;
+    if (s == (const char *)0 || pre == (const char *)0)
+        return 0;
+    n = strlen(pre);
+    for (i = 0u; i < n; i++) {
+        char x = s[i];
+        char y = pre[i];
+        if (x == '\0')
+            return 0;
+        if (x >= 'A' && x <= 'Z')
+            x = (char)(x - 'A' + 'a');
+        if (y >= 'A' && y <= 'Z')
+            y = (char)(y - 'A' + 'a');
+        if (x != y)
+            return 0;
+    }
+    return 1;
+}
+
+static void fc_win_script_key(fc_window *win, const char *spec) {
+    fc_win_sdl_event ev;
+    char word[64];
+    size_t i;
+    size_t n = 0u;
+    int mods = 0;
+    const char *p = spec;
+    int key = FC_WK_UNKNOWN;
+    while (*p == ' ')
+        p++;
+    while (*p != '\0' && n + 1u < sizeof(word)) {
+        if (*p == '+')
+            break;
+        word[n++] = *p++;
+    }
+    word[n] = '\0';
+    if (*p == '+' && (fc_win_ci_eq(word, "Shift") || fc_win_ci_eq(word, "Ctrl") ||
+                      fc_win_ci_eq(word, "Alt"))) {
+        if (fc_win_ci_eq(word, "Shift"))
+            mods |= FC_WMOD_SHIFT;
+        else if (fc_win_ci_eq(word, "Ctrl"))
+            mods |= FC_WMOD_CTRL;
+        else
+            mods |= FC_WMOD_ALT;
+        p++;
+        n = 0u;
+        while (*p != '\0' && n + 1u < sizeof(word))
+            word[n++] = *p++;
+        word[n] = '\0';
+    }
+    if (fc_win_ci_eq(word, "Return") || fc_win_ci_eq(word, "Enter"))
+        key = FC_WK_ENTER;
+    else if (fc_win_ci_eq(word, "Tab"))
+        key = FC_WK_TAB;
+    else if (fc_win_ci_eq(word, "Backspace"))
+        key = FC_WK_BACKSPACE;
+    else if (fc_win_ci_eq(word, "Delete"))
+        key = FC_WK_UNKNOWN;
+    else if (fc_win_ci_eq(word, "Left"))
+        key = FC_WK_LEFT;
+    else if (fc_win_ci_eq(word, "Right"))
+        key = FC_WK_RIGHT;
+    else if (fc_win_ci_eq(word, "Up"))
+        key = FC_WK_UP;
+    else if (fc_win_ci_eq(word, "Down"))
+        key = FC_WK_DOWN;
+    else if (fc_win_ci_eq(word, "Home"))
+        key = FC_WK_HOME;
+    else if (fc_win_ci_eq(word, "End"))
+        key = FC_WK_END;
+    else if (fc_win_ci_eq(word, "Escape") || fc_win_ci_eq(word, "Esc"))
+        key = FC_WK_ESCAPE;
+    else if (fc_win_ci_eq(word, "Space"))
+        key = FC_WK_SPACE;
+    else if (fc_win_ci_eq(word, "A"))
+        key = FC_WK_A;
+    else if (fc_win_ci_eq(word, "R"))
+        key = FC_WK_R;
+    memset(&ev, 0, sizeof(ev));
+    ev.type = FC_WEV_KEY;
+    ev.key = key;
+    ev.mods = mods;
+    if (fc_win_ci_eq(word, "Delete")) {
+        uint32_t focus = win->forms != (fc_form_state *)0 ? fc_forms_focused(win->forms) : FC_NONE_ID;
+        if (focus != FC_NONE_ID) {
+            fc_forms_key(win->forms, FC_FKEY_DELETE, "");
+            win->dirty = 1;
+        }
+        (void)i;
+        return;
+    }
+    fc_win_handle_key(win, &ev);
+    (void)i;
+}
+
+static void fc_win_script_focus(fc_window *win, const char *target) {
+    uint32_t node = FC_NONE_ID;
+    if (win->forms == (fc_form_state *)0 || !win->dom_ready)
+        return;
+    if (target[0] == '#') {
+        node = fc_dom_find_by_id(&win->doc, target + 1);
+    } else if (target[0] == '@') {
+        node = (uint32_t)atoi(target + 1);
+    } else {
+        uint32_t count = fc_dom_count(&win->doc);
+        uint32_t i;
+        for (i = 0u; i < count; i++) {
+            const char *nm = fc_dom_get_attr(&win->doc, i, "name");
+            const char *id = fc_dom_get_attr(&win->doc, i, "id");
+            if ((nm != (const char *)0 && strcmp(nm, target) == 0) ||
+                (id != (const char *)0 && strcmp(id, target) == 0)) {
+                if (fc_forms_is_focusable(&win->doc, i)) {
+                    node = i;
+                    break;
+                }
+            }
+        }
+    }
+    if (node != FC_NONE_ID && fc_forms_focus_node(win->forms, node) != FC_NONE_ID)
+        win->dirty = 1;
+}
+
+static void fc_win_run_script(fc_window *win, const char *script) {
+    char *copy;
+    char *p;
+    if (win == (fc_window *)0 || script == (const char *)0 || script[0] == '\0')
+        return;
+    copy = (char *)malloc(strlen(script) + 1u);
+    if (copy == (char *)0)
+        return;
+    strcpy(copy, script);
+    p = copy;
+    while (*p != '\0') {
+        char *cmd = p;
+        char *end;
+        char *arg;
+        size_t clen;
+        while (*p != '\0' && *p != ';' && *p != '\n')
+            p++;
+        if (*p != '\0') {
+            *p = '\0';
+            p++;
+        }
+        while (*cmd == ' ' || *cmd == '\t')
+            cmd++;
+        end = cmd + strlen(cmd);
+        while (end > cmd && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r')) {
+            end--;
+            *end = '\0';
+        }
+        if (*cmd == '\0')
+            continue;
+        if (fc_win_ci_prefix(cmd, "click ") || fc_win_ci_prefix(cmd, "click\t")) {
+            char *comma;
+            float cx;
+            float cy;
+            fc_win_sdl_event ev;
+            arg = cmd + 6;
+            while (*arg == ' ' || *arg == '\t')
+                arg++;
+            comma = strchr(arg, ',');
+            if (comma == (char *)0)
+                comma = strchr(arg, ' ');
+            cx = (float)atof(arg);
+            cy = (float)(comma != (char *)0 ? atof(comma + 1) : 0.0);
+            memset(&ev, 0, sizeof(ev));
+            ev.type = FC_WEV_MOUSE_DOWN;
+            ev.x = cx;
+            ev.y = cy;
+            fc_win_handle_mouse_down(win, &ev);
+        } else if (fc_win_ci_prefix(cmd, "type ")) {
+            arg = cmd + 5;
+            if (win->url_edit != 0) {
+                fc_win_edit_insert(win->url_text, (uint32_t)sizeof(win->url_text),
+                                   &win->url_cursor, &win->url_select_all, arg);
+                win->dirty = 1;
+            } else if (win->forms != (fc_form_state *)0 &&
+                       fc_forms_focused(win->forms) != FC_NONE_ID) {
+                fc_forms_key_ex(win->forms, 0, arg, 0);
+                win->dirty = 1;
+            }
+        } else if (fc_win_ci_prefix(cmd, "key ")) {
+            arg = cmd + 4;
+            fc_win_script_key(win, arg);
+        } else if (fc_win_ci_prefix(cmd, "focus ")) {
+            arg = cmd + 6;
+            while (*arg == ' ' || *arg == '\t')
+                arg++;
+            fc_win_script_focus(win, arg);
+        } else if (fc_win_ci_eq(cmd, "blur")) {
+            if (win->forms != (fc_form_state *)0) {
+                fc_forms_blur(win->forms);
+                win->dirty = 1;
+            }
+        } else if (fc_win_ci_prefix(cmd, "select ")) {
+            uint32_t focus = win->forms != (fc_form_state *)0 ? fc_forms_focused(win->forms) : FC_NONE_ID;
+            int idx = atoi(cmd + 7);
+            if (focus != FC_NONE_ID && fc_forms_node_kind(win->forms, focus) == FC_FORM_KIND_SELECT) {
+                fc_forms_select_choose(win->forms, focus, idx);
+                win->dirty = 1;
+            }
+        } else if (fc_win_ci_eq(cmd, "print")) {
+            fc_win_print_state(win);
+        }
+        (void)clen;
+    }
+    free(copy);
 }
 
 static void fc_win_handle_event(fc_window *win, const fc_win_sdl_event *ev) {
@@ -1711,6 +2680,15 @@ int fc_window_open(const fc_window_opts *opts) {
     if (max_frames < 0)
         max_frames = 0;
     dump_frame = getenv("CPLUS_BROWSER_DUMP_FRAME");
+    {
+        const char *script = getenv("CPLUS_BROWSER_SCRIPT");
+        if (script != (const char *)0 && script[0] != '\0') {
+            fc_win_run_script(win, script);
+            if (mf == (const char *)0)
+                max_frames = 1;
+            win->dirty = 1;
+        }
+    }
     win->dirty = 1;
     while (win->quit == 0) {
         fc_win_sdl_event ev;
@@ -1858,6 +2836,24 @@ int fc_window_selftest(void) {
     cursor = 0;
     fc_win_edit_right(buf, &cursor);
     if (cursor != 1) fails += fc_win_st_fail("edit right");
+
+    /* form submit URL building */
+    if (fc_win_submit_url("http://example.com/dir/form.html", "go", "q=1&x=2",
+                          out, sizeof(out)) != 0 ||
+        strcmp(out, "http://example.com/dir/go?q=1&x=2") != 0)
+        fails += fc_win_st_fail("submit url relative action");
+    if (fc_win_submit_url("http://example.com/dir/form.html", "", "q=1",
+                          out, sizeof(out)) != 0 ||
+        strcmp(out, "http://example.com/dir/form.html?q=1") != 0)
+        fails += fc_win_st_fail("submit url empty action");
+    if (fc_win_submit_url("http://example.com/dir/form.html", "go?x=1", "q=1",
+                          out, sizeof(out)) != 0 ||
+        strcmp(out, "http://example.com/dir/go?x=1&q=1") != 0)
+        fails += fc_win_st_fail("submit url existing query");
+    if (fc_win_submit_url("http://example.com/dir/form.html", "go", "",
+                          out, sizeof(out)) != 0 ||
+        strcmp(out, "http://example.com/dir/go") != 0)
+        fails += fc_win_st_fail("submit url no query");
 
     return fails;
 }

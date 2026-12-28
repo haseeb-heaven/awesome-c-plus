@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Form interact</title>
+<style>
+  body { margin: 0; font-family: sans-serif; background: #ffffff; color: #24292f; }
+  input, textarea, select, button { font-size: 14px; box-sizing: border-box; }
+  #name { position: absolute; left: 20px; top: 20px; width: 220px; height: 28px; border: 1px solid #999; padding: 2px 4px; }
+  #email { position: absolute; left: 20px; top: 60px; width: 220px; height: 28px; border: 1px solid #999; padding: 2px 4px; }
+  #pw { position: absolute; left: 20px; top: 100px; width: 220px; height: 28px; border: 1px solid #999; padding: 2px 4px; }
+  #notes { position: absolute; left: 20px; top: 140px; width: 220px; height: 60px; border: 1px solid #999; padding: 2px 4px; }
+  #color { position: absolute; left: 20px; top: 210px; width: 120px; height: 24px; border: 1px solid #999; }
+  #remember { position: absolute; left: 20px; top: 245px; width: 18px; height: 18px; }
+  #r1 { position: absolute; left: 20px; top: 270px; width: 18px; height: 18px; }
+  #r2 { position: absolute; left: 50px; top: 270px; width: 18px; height: 18px; }
+  #go { position: absolute; left: 20px; top: 300px; width: 80px; height: 28px; }
+  #dis { position: absolute; left: 120px; top: 300px; width: 100px; height: 28px; border: 1px solid #999; }
+</style>
+</head>
+<body>
+<form id="f" action="/submit" method="get">
+  <input id="name" name="name" type="text" value="Ada">
+  <input id="email" name="email" type="email">
+  <input id="pw" name="pw" type="password">
+  <textarea id="notes" name="notes">hi</textarea>
+  <select id="color" name="color">
+    <option value="red">Red</option>
+    <option value="green">Green</option>
+    <option value="blue">Blue</option>
+  </select>
+  <input id="remember" name="remember" type="checkbox" value="yes">
+  <input id="r1" name="plan" type="radio" value="free" checked>
+  <input id="r2" name="plan" type="radio" value="pro">
+  <input id="dis" name="dis" type="text" value="nope" disabled>
+  <input type="hidden" name="token" value="abc 123">
+  <input id="go" type="submit" value="Send">
+</form>
+</body>
+</html>

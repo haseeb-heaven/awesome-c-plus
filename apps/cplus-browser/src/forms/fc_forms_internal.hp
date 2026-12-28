@@ -1,0 +1,62 @@
+/* fc_forms_internal.hp — internal helpers shared by fc_forms, fc_window and
+ * tests.  The public contract in include/fc_forms.hp is frozen; these extra
+ * entry points expose editing state (caret, selection, checked/selected
+ * values) and deferred submit/activate requests to the window layer. */
+#ifndef FC_FORMS_INTERNAL_HP
+#define FC_FORMS_INTERNAL_HP
+
+#include <stdint.h>
+#include "../include/fc_forms.hp"
+#include "../include/fc_layout.hp"
+
+enum {
+    FC_FMOD_SHIFT = 1,
+    FC_FMOD_CTRL = 2,
+    FC_FMOD_ALT = 4
+};
+
+enum {
+    FC_FKEY_BACKSPACE = 8,
+    FC_FKEY_TAB = 9,
+    FC_FKEY_ENTER = 13,
+    FC_FKEY_ESCAPE = 27,
+    FC_FKEY_DELETE = 127,
+    FC_FKEY_LEFT = 0x100,
+    FC_FKEY_RIGHT = 0x101,
+    FC_FKEY_UP = 0x102,
+    FC_FKEY_DOWN = 0x103,
+    FC_FKEY_HOME = 0x104,
+    FC_FKEY_END = 0x105
+};
+
+enum {
+    FC_FORM_KIND_TEXT = 0,
+    FC_FORM_KIND_TEXTAREA = 1,
+    FC_FORM_KIND_SELECT = 2,
+    FC_FORM_KIND_CHECKBOX = 3,
+    FC_FORM_KIND_RADIO = 4,
+    FC_FORM_KIND_SUBMIT = 5,
+    FC_FORM_KIND_BUTTON = 6,
+    FC_FORM_KIND_OTHER = 7
+};
+
+int fc_forms_key_ex(fc_form_state *fs, int key, const char * CPLUS_NULLABLE text, int mods);
+uint32_t fc_forms_focused(const fc_form_state *fs);
+uint32_t fc_forms_focus_node(fc_form_state *fs, uint32_t node);
+void fc_forms_blur(fc_form_state *fs);
+uint32_t fc_forms_take_submit(fc_form_state *fs);
+uint32_t fc_forms_take_activate(fc_form_state *fs);
+uint32_t fc_forms_form_of(const fc_form_state *fs, uint32_t node);
+int fc_forms_value(const fc_form_state *fs, uint32_t node, char *out, uint32_t cap);
+int fc_forms_cursor(const fc_form_state *fs);
+int fc_forms_selection(const fc_form_state *fs, int *start, int *end);
+int fc_forms_checked(const fc_form_state *fs, uint32_t node);
+int fc_forms_select_info(const fc_form_state *fs, uint32_t node, int *index, int *count, int *open);
+int fc_forms_option_text(const fc_form_state *fs, uint32_t node, int idx, char *out, uint32_t cap);
+int fc_forms_option_value(const fc_form_state *fs, uint32_t node, int idx, char *out, uint32_t cap);
+int fc_forms_select_choose(fc_form_state *fs, uint32_t node, int idx);
+void fc_forms_set_layout(fc_form_state *fs, const fc_layout *layout);
+int fc_forms_node_kind(const fc_form_state *fs, uint32_t node);
+int fc_forms_selftest(void);
+
+#endif /* FC_FORMS_INTERNAL_HP */

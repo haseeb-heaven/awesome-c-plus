@@ -48,6 +48,13 @@
 #include <brotli/decode.h>
 #include "cplus/cplus.h"
 #include "../include/fc_net.hp"
+#include "fc_net_ext.hp"
+
+/* One-shot request override used by fc_net_fetch_method (form POST). */
+static const char * CPLUS_NULLABLE g_fc_req_method = NULL;
+static const unsigned char * CPLUS_NULLABLE g_fc_req_body = NULL;
+static uint32_t g_fc_req_body_len = 0u;
+static int g_fc_req_first = 0;
 
 #define FC_NET_OK 0
 #define FC_NET_ERR_ARG 1
@@ -1792,10 +1799,17 @@ static int build_request(cbuf *head, const fc_url_parts *u, const fc_net_opts *o
     char hostport[300];
     int default_port = u->is_tls ? 443 : 80;
     int ipv6 = (strchr(u->host, ':') != NULL);
+    const char *method = "GET";
+
+    if (!g_fc_req_first) {
+        /* only the first hop of a fetch_method call carries a custom body */
+    }
+    if (g_fc_req_first && g_fc_req_method && g_fc_req_method[0])
+        method = g_fc_req_method;
 
     if (url_path_encode(u->path, enc_path, sizeof(enc_path)) != 0)
         return FC_NET_ERR_URL;
-    if (cbuf_printf(head, "GET %s HTTP/1.1\r\n", enc_path) != 0) return FC_NET_ERR_ARG;
+    if (cbuf_printf(head, "%s %s HTTP/1.1\r\n", method, enc_path) != 0) return FC_NET_ERR_ARG;
 
     if (u->port == default_port) {
         snprintf(hostport, sizeof(hostport), "%s%s%s", ipv6 ? "[" : "", u->host,
@@ -1847,6 +1861,16 @@ static int build_request(cbuf *head, const fc_url_parts *u, const fc_net_opts *o
             if (*e == '\r' && e[1] == '\n') p = e + 2;
             else if (*e) p = e + 1;
             else p = e;
+        }
+    }
+    if (g_fc_req_first && g_fc_req_body != NULL) {
+        if (!extra_has_header(o->extra_headers, "Content-Type")) {
+            if (cbuf_puts(head, "Content-Type: application/x-www-form-urlencoded\r\n") != 0)
+                return FC_NET_ERR_ARG;
+        }
+        if (!extra_has_header(o->extra_headers, "Content-Length")) {
+            if (cbuf_printf(head, "Content-Length: %u\r\n", g_fc_req_body_len) != 0)
+                return FC_NET_ERR_ARG;
         }
     }
     if (cbuf_puts(head, "\r\n") != 0) return FC_NET_ERR_ARG;
@@ -2234,6 +2258,10 @@ static int fetch_one_hop(const char *url, const fc_net_opts *o,
     cbuf_init(&head);
     rc = build_request(&head, &parts, o, jar, url);
     if (rc == FC_NET_OK) rc = conn_write_all(&conn, head.data, head.n, deadline);
+    if (rc == FC_NET_OK && g_fc_req_first && g_fc_req_body != NULL && g_fc_req_body_len > 0u)
+        rc = conn_write_all(&conn, g_fc_req_body, (size_t)g_fc_req_body_len, deadline);
+    if (g_fc_req_first)
+        g_fc_req_first = 0;
     cbuf_free(&head);
     if (rc == FC_NET_OK) rc = read_response(&conn, hop, deadline);
     conn_close(&conn);
@@ -2480,4 +2508,32 @@ int fc_net_selftest(int verbose) {
         fprintf(stderr, "fc_net: %s (%d checks, %d failures)\n",
                 st_fail == 0 ? "PASS" : "FAIL", st_pass + st_fail, st_fail);
     return st_fail;
+}
+
+int fc_net_fetch_method(const char *url, const fc_net_opts *opts, fc_cookie_jar *jar,
+                        const char *method, const unsigned char *body, uint32_t body_len,
+                        fc_http_response *resp) {
+    fc_net_opts def;
+    fc_net_opts merged;
+    const fc_net_opts *src;
+    int rc;
+    if (opts != (const fc_net_opts *)0) {
+        src = opts;
+    } else {
+        fc_net_opts_default(&def);
+        src = &def;
+    }
+    merged = *src;
+    if (method != (const char *)0 && strcmp(method, "GET") != 0)
+        merged.use_cache = 0;
+    g_fc_req_method = method;
+    g_fc_req_body = body;
+    g_fc_req_body_len = body_len;
+    g_fc_req_first = 1;
+    rc = fc_net_fetch(url, &merged, jar, resp);
+    g_fc_req_method = NULL;
+    g_fc_req_body = NULL;
+    g_fc_req_body_len = 0u;
+    g_fc_req_first = 0;
+    return rc;
 }
