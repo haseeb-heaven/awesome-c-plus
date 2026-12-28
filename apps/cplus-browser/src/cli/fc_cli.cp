@@ -91,7 +91,7 @@ int fc_svg_selftest(void);
 int fc_image_selftest(void);
 #endif
 #ifdef FC_SELFTEST_NET
-int fc_net_selftest(void);
+int fc_net_selftest(int verbose);
 #endif
 
 typedef struct fc_cli_ext {
@@ -432,7 +432,7 @@ static int fc_selftest_module(const char *name) {
 #endif
 #ifdef FC_SELFTEST_NET
     if (strcmp(name, "net") == 0)
-        return fc_sst("fc_net", fc_net_selftest() != 0);
+        return fc_sst("fc_net", fc_net_selftest(0) != 0);
 #endif
     fprintf(stderr, "error: unknown or not-yet-implemented module '%s'\n", name);
     return -1;
@@ -479,7 +479,7 @@ static int fc_cli_selftest(void) {
     fails += fc_sst("fc_image", fc_image_selftest() != 0);
 #endif
 #ifdef FC_SELFTEST_NET
-    fails += fc_sst("fc_net", fc_net_selftest() != 0);
+    fails += fc_sst("fc_net", fc_net_selftest(0) != 0);
 #endif
 #ifdef FC_SELFTEST_PAINT
     fails += fc_sst("fc_paint", fc_paint_selftest() != 0);
@@ -654,7 +654,6 @@ static int fc_cli_render_html(const unsigned char *bytes, uint32_t bytes_len,
     fc_canvas canvas;
     fc_font_db fonts;
     int have_fonts = 0;
-    fc_image_cache * CPLUS_NULLABLE images = (fc_image_cache * CPLUS_NULLABLE)0;
     fc_paint_ctx pctx;
     fc_color bg;
     uint32_t canvas_h;
@@ -716,45 +715,28 @@ static int fc_cli_render_html(const unsigned char *bytes, uint32_t bytes_len,
     if (fc_fonts_init(&fonts) == 0)
         have_fonts = 1;
 #endif
-#ifdef FC_HAVE_IMAGE
-    images = fc_image_cache_new();
-#endif
     memset(&pctx, 0, sizeof(pctx));
     pctx.doc = &doc;
     pctx.styles = &styles;
     pctx.layout = &layout;
     pctx.fonts = have_fonts ? &fonts : (fc_font_db *)0;
-    pctx.images = images;
+    pctx.images = (fc_image_cache *)0;
     pctx.canvas = &canvas;
     if (fc_paint_render(&pctx) != 0) {
         fprintf(stderr, "error: paint failed\n");
-#ifdef FC_HAVE_IMAGE
-        if (images != (fc_image_cache *)0)
-            fc_image_cache_drop(images);
-#endif
-#ifdef FC_HAVE_FONTS
-        if (have_fonts)
-            fc_fonts_drop(&fonts);
-#endif
-        fc_canvas_drop(&canvas);
-        goto done;
-    }
-#ifdef FC_HAVE_IMAGE
-    if (images != (fc_image_cache *)0)
-        fc_image_cache_drop(images);
-#endif
-#ifdef FC_HAVE_FONTS
-    if (have_fonts)
-        fc_fonts_drop(&fonts);
-#endif
-    if (fc_png_write(&canvas, opts->out_path) != 0) {
+    } else if (fc_png_write(&canvas, opts->out_path) != 0) {
         fprintf(stderr, "error: failed to write PNG %s\n", opts->out_path);
-        fc_canvas_drop(&canvas);
-        goto done;
+    } else {
+        fprintf(stderr, "Rendered to %s (%ux%u)\n", opts->out_path, opts->width, canvas_h);
+        rc = FC_EXIT_OK;
     }
+#ifdef FC_HAVE_FONTS
+    if (have_fonts) {
+        fc_fonts_drop(&fonts);
+        have_fonts = 0;
+    }
+#endif
     fc_canvas_drop(&canvas);
-    fprintf(stderr, "Rendered to %s (%ux%u)\n", opts->out_path, opts->width, canvas_h);
-    rc = FC_EXIT_OK;
 
 done:
     if (dom_ready) {

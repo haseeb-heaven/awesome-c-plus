@@ -2,10 +2,11 @@
 # Build cplus-browser (C+ port of Falco) — macOS / Linux.
 #
 # Streams land as src/<module>/*.cp directories.  This script discovers them,
-# compiles every module source it finds and passes -D FC_HAVE_<MODULE> (and
-# -D FC_SELFTEST_<MODULE> when the module exposes fc_<module>_selftest), so
-# the CLI compiles as the Wave 0 stub before the modules exist and as the full
-# Wave 1 renderer once they land.
+# links each module only once its dependencies are present, and passes
+# -D FC_HAVE_<MODULE> (plus -D FC_SELFTEST_<MODULE> when the module exposes
+# fc_<module>_selftest) and -D FC_PIPELINE once the whole render pipeline is
+# available.  The CLI therefore compiles as the Wave 0 stub before the
+# modules exist and as the full Wave 1 renderer once they land.
 set -euo pipefail
 
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -38,36 +39,86 @@ done
 SRC_DIR="$PROJECT_DIR/src"
 MODULES=(base cli dom html css style layout paint fonts canvas png svg image net)
 
-SOURCES=("$SRC_DIR/main.cp")
-DEFINES=()
+mod_deps() {
+  case "$1" in
+    html|css) echo "dom" ;;
+    style) echo "dom css" ;;
+    layout) echo "dom style" ;;
+    paint) echo "dom style layout canvas fonts image" ;;
+    png|svg) echo "canvas" ;;
+    image) echo "canvas net" ;;
+    *) echo "" ;;
+  esac
+}
 
-have_mod=0
-for mod in "${MODULES[@]}"; do
-  dir="$SRC_DIR/$mod"
-  [ -d "$dir" ] || continue
-  shopt -s nullglob
-  files=("$dir"/*.cp)
-  shopt -u nullglob
-  [ "${#files[@]}" -gt 0 ] || continue
-  SOURCES+=("${files[@]}")
-  upper="$(echo "$mod" | tr '[:lower:]' '[:upper:]')"
-  DEFINES+=("-D" "FC_HAVE_${upper}")
-  if grep -rEq "fc_${mod}_selftest[[:space:]]*\(" "$dir" --include='*.cp'; then
-    DEFINES+=("-D" "FC_SELFTEST_${upper}")
-  fi
+# Resolve the linkable module subset: a module is enabled when its directory
+# has .cp sources and every dependency is enabled.
+ENABLED=" "
+changed=1
+while [ "$changed" = "1" ]; do
+  changed=0
+  for mod in "${MODULES[@]}"; do
+    case "$ENABLED" in *" $mod "*) continue ;; esac
+    shopt -s nullglob
+    raw=("$SRC_DIR/$mod"/*.cp)
+    shopt -u nullglob
+    files=()
+    for f in "${raw[@]}"; do
+      if grep -Eq "^[[:space:]]*int[[:space:]]+main[[:space:]]*\(" "$f"; then
+        continue
+      fi
+      files+=("$f")
+    done
+    [ "${#files[@]}" -gt 0 ] || continue
+    ok=1
+    for dep in $(mod_deps "$mod"); do
+      case "$ENABLED" in *" $dep "*) ;; *) ok=0 ;; esac
+    done
+    if [ "$ok" = "1" ]; then
+      ENABLED="$ENABLED$mod "
+      changed=1
+    fi
+  done
 done
 
 has_module() {
-  local m="$1" d
-  for d in "${DEFINES[@]}"; do
-    [ "$d" = "FC_HAVE_$m" ] && return 0
-  done
+  case "$ENABLED" in *" $1 "*) return 0 ;; esac
   return 1
 }
 
+SOURCES=("$SRC_DIR/main.cp")
+DEFINES=()
+SKIPPED=()
+for mod in "${MODULES[@]}"; do
+  if has_module "$mod"; then
+    shopt -s nullglob
+    raw=("$SRC_DIR/$mod"/*.cp)
+    shopt -u nullglob
+    files=()
+    for f in "${raw[@]}"; do
+      # stand-alone tools / harnesses carry their own main(); skip them
+      if grep -Eq "^[[:space:]]*int[[:space:]]+main[[:space:]]*\(" "$f"; then
+        continue
+      fi
+      files+=("$f")
+    done
+    SOURCES+=("${files[@]}")
+    upper="$(echo "$mod" | tr '[:lower:]' '[:upper:]')"
+    DEFINES+=("-D" "FC_HAVE_${upper}")
+    if grep -rEq "fc_${mod}_selftest[[:space:]]*\(" "$SRC_DIR/$mod" --include='*.cp'; then
+      DEFINES+=("-D" "FC_SELFTEST_${upper}")
+    fi
+  elif [ -d "$SRC_DIR/$mod" ]; then
+    SKIPPED+=("$mod")
+  fi
+done
+if [ "${#SKIPPED[@]}" -gt 0 ]; then
+  echo "waiting on modules (dependencies not present): ${SKIPPED[*]}" >&2
+fi
+
 # The render pipeline needs HTML/DOM/CSS/style/layout/paint/canvas/PNG + net.
 PIPELINE_OK=1
-for need in DOM HTML CSS STYLE LAYOUT PAINT CANVAS PNG NET; do
+for need in dom html css style layout paint canvas png net fonts image; do
   if ! has_module "$need"; then
     PIPELINE_OK=0
   fi
@@ -76,18 +127,26 @@ if [ "$PIPELINE_OK" = "1" ]; then
   DEFINES+=("-D" "FC_PIPELINE")
 fi
 
+# STB image shim for the image module (compiled against the SDK's bundled stb).
+SDK_DIR="$(cd "$(dirname "$CPLUS")/.." && pwd)"
+EXTRA_INCLUDES=()
+if has_module image && [ -f "$SRC_DIR/image/fc_stb_shim.c" ]; then
+  SOURCES+=("$SRC_DIR/image/fc_stb_shim.c")
+  [ -d "$SDK_DIR/third_party/stb" ] && EXTRA_INCLUDES+=("-I$SDK_DIR/third_party/stb")
+fi
+
 # Optional C shims (e.g. CoreText font lookup, SDL3) when present.
 shopt -s nullglob
 shims=("$PROJECT_DIR"/shims/*.c)
 shopt -u nullglob
-if [ "${#shims[@]}" -gt 0 ]; then
+if [ "${#shims[@]}" -gt 0 ] && { has_module fonts || has_module window; }; then
   SOURCES+=("${shims[@]}")
 fi
 
 # System libraries for the modules that need them.
 LDFLAGS=()
 BREW_PREFIX="$(brew --prefix 2>/dev/null || true)"
-if has_module NET || has_module PNG; then
+if has_module net || has_module png; then
   if [ -n "$BREW_PREFIX" ]; then
     [ -d "$BREW_PREFIX/opt/openssl@3/lib" ] && LDFLAGS+=("-L$BREW_PREFIX/opt/openssl@3/lib")
     [ -d "$BREW_PREFIX/opt/openssl@3/include" ] && LDFLAGS+=("-I$BREW_PREFIX/opt/openssl@3/include")
@@ -98,10 +157,10 @@ if has_module NET || has_module PNG; then
   fi
   LDFLAGS+=("-lz")
 fi
-if has_module NET; then
+if has_module net; then
   LDFLAGS+=("-lssl" "-lcrypto" "-lbrotlidec" "-lbrotlicommon")
 fi
-if has_module FONTS; then
+if has_module fonts; then
   LDFLAGS+=("-lm")
   if [ "$(uname -s)" = "Darwin" ]; then
     LDFLAGS+=("-framework" "CoreText" "-framework" "CoreFoundation")
@@ -110,7 +169,7 @@ fi
 
 mkdir -p "$PROJECT_DIR/bin"
 "$CPLUS" "$MODE" --no-werror --sanitize=none -I "$PROJECT_DIR/src/include" \
-  "${DEFINES[@]}" "${LDFLAGS[@]}" "${SOURCES[@]}" -o "$PROJECT_DIR/bin/cplus-browser"
+  "${EXTRA_INCLUDES[@]}" "${DEFINES[@]}" "${LDFLAGS[@]}" "${SOURCES[@]}" -o "$PROJECT_DIR/bin/cplus-browser"
 echo "built bin/cplus-browser"
 
 if [ "$MODE" = "--release" ]; then
