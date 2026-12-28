@@ -1,0 +1,247 @@
+/* cb_css_internal.hp — internal interfaces shared by the src/css/ module files.
+ *
+ * Not part of the frozen public contract (that is cb_css.hp). Everything here
+ * is prefixed cb_css__ so it cannot collide with another module's symbols.
+ * File map:
+ *   cb_css_token.cp    tokenizer + low-level text/number parsing helpers
+ *   cb_css_parse.cp    stylesheet parser, inline parsing, shorthand expansion
+ *   cb_css_selector.cp selector compiler/matcher + selector text interning
+ *   cb_css_media.cp    media query evaluation
+ *   cb_css_ua.cp       user-agent stylesheet
+ *   cb_css_cascade.cp  CbStyleTable, cascade, inheritance, computed values
+ *   cb_css_values.cp   typed computed getters + colour/length value helpers
+ */
+#ifndef CB_CSS_INTERNAL_HP
+#define CB_CSS_INTERNAL_HP
+
+#include <stddef.h>
+#include <stdint.h>
+#include "../include/cb_base.hp"
+#include "../include/cb_dom.hp"
+#include "../include/cb_css.hp"
+
+/* ------------------------------------------------------------------ */
+/* Tokenizer                                                           */
+/* ------------------------------------------------------------------ */
+
+/* Token slice conventions:
+ *   IDENT / FUNCTION / HASH / AT_KEYWORD : start/len cover the name only
+ *      (FUNCTION has consumed the '(' and functions as an opener)
+ *   STRING : raw bytes including the quotes
+ *   URL    : bytes inside url(...), trimmed
+ *   NUMBER / PERCENT : the numeric bytes
+ *   DIMENSION : numeric bytes + unit_start/unit_len relative to text
+ *   DELIM : one byte (ch)
+ *   everything else: the single punctuation byte
+ */
+enum {
+    CB_TOK_EOF = 0,
+    CB_TOK_WS = 1,
+    CB_TOK_IDENT = 2,
+    CB_TOK_FUNCTION = 3,
+    CB_TOK_AT_KEYWORD = 4,
+    CB_TOK_HASH = 5,
+    CB_TOK_STRING = 6,
+    CB_TOK_URL = 7,
+    CB_TOK_NUMBER = 8,
+    CB_TOK_PERCENT = 9,
+    CB_TOK_DIMENSION = 10,
+    CB_TOK_COLON = 11,
+    CB_TOK_SEMICOLON = 12,
+    CB_TOK_COMMA = 13,
+    CB_TOK_LBRACKET = 14,
+    CB_TOK_RBRACKET = 15,
+    CB_TOK_LPAREN = 16,
+    CB_TOK_RPAREN = 17,
+    CB_TOK_LBRACE = 18,
+    CB_TOK_RBRACE = 19,
+    CB_TOK_DELIM = 20
+};
+
+typedef struct CbCssToken {
+    uint32_t kind;
+    uint32_t start;
+    uint32_t len;
+    uint32_t unit_start;
+    uint32_t unit_len;
+    float number;
+    unsigned char ch;
+    unsigned char is_integer;
+} CbCssToken;
+
+typedef struct CbCssTokVec {
+    CbCssToken *items;
+    uint32_t count;
+    uint32_t capacity;
+} CbCssTokVec;
+
+int cb_css__tokenize(const char *text, size_t len, CbCssTokVec *out);
+void cb_css__tokvec_drop(CbCssTokVec *v);
+
+/* One value component: slice relative to the value text. */
+typedef struct CbCssSlice {
+    uint32_t start;
+    uint32_t len;
+} CbCssSlice;
+
+/* Splits on top-level whitespace outside parens/brackets/strings. Returns
+ * the number of components written (up to max_out). */
+int cb_css__split_components(const char *s, size_t len, CbCssSlice *out, int max_out);
+/* Splits on top-level commas. Returns count written. */
+int cb_css__split_commas(const char *s, size_t len, CbCssSlice *out, int max_out);
+
+/* Text helpers. */
+int cb_css__is_ws(unsigned char c);
+int cb_css__ieq(const char *a, size_t alen, const char *b);
+int cb_css__ieqn(const char *a, size_t alen, const char *b, size_t blen);
+void cb_css__trim_range(const char *s, size_t len, uint32_t *out_start, uint32_t *out_len);
+int cb_css__slice_ieq(const char *base, uint32_t off, uint32_t len, const char *lit);
+
+/* Numeric parsing: [sign] digits [. digits] [e[sign]digits]. `used` receives
+ * the number of bytes consumed. Returns 1 on a number, 0 otherwise. */
+int cb_css__scan_number(const char *s, size_t len, float *out, size_t *used);
+/* Parses a length or percentage component (including calc() linear mixes).
+ * Returns 1 when the whole slice is a length/percentage/zero. `px` receives
+ * the absolute px part, `pct` the percentage part (0..100 scale), `num`
+ * receives a unitless number when one was written. */
+int cb_css__parse_len(const char *s, size_t len, float em, float root_em, float vw, float vh,
+                      float *px_out, float *pct_out, float *num_out);
+/* Parses CSS colours (#hex, rgb/rgba/hsl/hsla, named, system colours). */
+int cb_css__parse_color(const char *s, size_t len, CbColor *out);
+int cb_css__color_name(const char *s, size_t len, CbColor *out);
+
+/* ------------------------------------------------------------------ */
+/* Selector engine (cb_css_selector.cp)                                */
+/* ------------------------------------------------------------------ */
+
+/* Public CbSelector.flags only uses the low two bits; the selector-text
+ * intern id is stored above them so cb_css_selector_matches() can find the
+ * selector text from the CbSelector alone (the frozen struct has no pointer
+ * and offset is relative to whichever storage the caller used). */
+#define CB_SEL__FLAGS_MASK 3u
+#define CB_SEL__ID_SHIFT 2
+
+typedef struct CbSelAst CbSelAst;
+
+typedef struct CbSelList {
+    CbSelAst **items;
+    uint32_t count;
+    uint32_t capacity;
+    uint32_t spec;
+    uint32_t flags;
+} CbSelList;
+
+/* Compiles one selector-list entry (no top-level comma). Returns the AST or
+ * NULL when invalid; *out_spec / *out_flags (public flags only) are filled. */
+CPLUS_NULLABLE CbSelAst *cb_css__sel_compile_one(const char *text, size_t len, uint32_t *out_spec,
+                                                 uint32_t *out_flags);
+/* Validates one selector and returns its specificity/flags; 0 ok, -1 invalid. */
+int cb_css__sel_validate(const char *text, size_t len, uint32_t *out_spec, uint32_t *out_flags);
+/* Compiles a comma-separated selector list. Any invalid entry makes the
+ * whole list invalid (CSS rule semantics). Returns 0 on success, -1 else. */
+int cb_css__sel_compile_list(const char *text, size_t len, CbSelList *out);
+void cb_css__sel_list_clear(CbSelList *list);
+void cb_css__sel_free(CbSelAst *ast);
+/* Frees the selector's nested arrays only; caller releases the AST itself. */
+void cb_css__sel_clear(CbSelAst *ast);
+int cb_css__sel_match_ast(const CbDom *dom, uint32_t node, const CbSelAst *ast);
+uint32_t cb_css__sel_ast_spec(const CbSelAst *ast);
+uint32_t cb_css__sel_ast_flags(const CbSelAst *ast);
+uint32_t cb_css__sel_intern_text(const char *text, size_t len);
+const char *cb_css__sel_text(uint32_t id, size_t *len);
+int cb_css__sel_match_cb(const CbDom *dom, uint32_t node, const CbSelector *sel);
+uint32_t cb_css__sel_flags_public(uint32_t flags);
+int cb_css__sel_has_top_comma(const char *text, size_t len);
+
+/* ------------------------------------------------------------------ */
+/* Property definitions and computed values                            */
+/* ------------------------------------------------------------------ */
+
+#define CB_VAL__HAS_KEYWORD 1u
+#define CB_VAL__HAS_LEN 2u
+#define CB_VAL__HAS_PCT 4u
+#define CB_VAL__HAS_NUM 8u
+#define CB_VAL__HAS_COLOR 16u
+#define CB_VAL__UNITLESS 32u
+
+typedef struct CbCssValue {
+    uint32_t prop;
+    uint32_t keyword;
+    uint32_t raw;
+    float number;
+    float px;
+    float pct;
+    CbColor color;
+    uint32_t flags;
+} CbCssValue;
+
+typedef struct CbPropDef {
+    const char *name;
+    uint8_t inherited;
+    uint8_t flags;
+    const char *initial;
+} CbPropDef;
+
+const CbPropDef *cb_css__prop_defs(int *out_count);
+const CbPropDef *cb_css__find_prop_def(const char *name);
+int cb_css__prop_is_inherited(const char *name);
+
+/* Parses a value in context. `em` is the element's computed font size, so
+ * lengths such as 2em resolve to px here; percentages stay in `pct`. */
+int cb_css__parse_value(CbIntern *intern, const char *text, size_t len, float em, float root_em,
+                        float vw, float vh, CbCssValue *out);
+
+/* Computed style table definition (opaque in the public header). */
+typedef struct CbCssNodeStyle {
+    CbCssValue *entries;
+    uint32_t count;
+    uint32_t capacity;
+} CbCssNodeStyle;
+
+struct CbStyleTable {
+    const CbDom *dom;
+    CbIntern *intern;
+    CbCssNodeStyle *nodes;
+    uint32_t node_count;
+    uint32_t env_set;
+    CbMediaEnv env;
+    float root_font_px;
+    float viewport_w;
+    float viewport_h;
+};
+
+const CbCssValue *cb_css__node_value(const CbStyleTable *table, uint32_t node, uint32_t prop);
+CbStyleTable *cb_css__resolve_table(const CbStyleTable *table);
+int cb_css__node_set(CbStyleTable *table, uint32_t node, uint32_t prop, const CbCssValue *value);
+uint32_t cb_css__prop_id(CbStyleTable *table, const char *name);
+
+/* Inline declaration parsing used by the cascade for `style` attributes. */
+typedef struct CbDeclList {
+    CbCssDecl *items;
+    uint32_t count;
+} CbDeclList;
+
+int cb_css__parse_inline_decls(const char *text, size_t len, CbIntern *intern, CbDeclList *out);
+void cb_css__free_decls(CbCssDecl *decls);
+
+/* Shorthand expansion. Appends the longhands of one declaration. */
+typedef struct CbLonghand {
+    uint32_t prop;
+    uint32_t value;
+} CbLonghand;
+
+typedef struct CbLonghandVec {
+    CbLonghand *items;
+    uint32_t count;
+    uint32_t capacity;
+} CbLonghandVec;
+
+int cb_css__expand_decl(CbIntern *intern, uint32_t prop, const char *value, size_t len,
+                        CbLonghandVec *out);
+
+/* Internal helpers shared between parse.cp/values.cp. */
+uint32_t cb_css__intern_slice(CbIntern *intern, const char *s, size_t len);
+uint32_t cb_css__intern_lower_slice(CbIntern *intern, const char *s, size_t len);
+int cb_css__keyword_eq(const char *s, size_t len, const char *kw);
+
+#endif /* CB_CSS_INTERNAL_HP */
