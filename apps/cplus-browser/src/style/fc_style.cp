@@ -156,6 +156,67 @@ static void fc_style_apply_sorted(fc_style_ctx *ctx, fc_computed *s,
     fc_style_finalize(ctx, s);
 }
 
+static int fc_style_attr_length(const char *v, float *out) {
+    char *end = (char *)v;
+    double d;
+    if (v == (const char *)0 || *v == '\0')
+        return 0;
+    d = strtod(v, &end);
+    if (end == v)
+        return 0;
+    while (*end == ' ' || *end == '\t')
+        end++;
+    if (*end != '\0' && !(end[0] == 'p' && end[1] == 'x' && end[2] == '\0'))
+        return 0;
+    *out = (float)d;
+    return 1;
+}
+
+static void fc_style_apply_svg_size(fc_style_ctx *ctx, fc_node_id id, fc_computed *s) {
+    const char *tag = fc_dom_tag(ctx->doc, id);
+    const char *w;
+    const char *h;
+    const char *vb;
+    float wv = 0.0f;
+    float hv = 0.0f;
+    int have_w;
+    int have_h;
+    if (tag == (const char *)0 || strcmp(tag, "svg") != 0)
+        return;
+    w = fc_style_get_attr(ctx->doc, id, "width");
+    h = fc_style_get_attr(ctx->doc, id, "height");
+    have_w = fc_style_attr_length(w, &wv) && wv > 0.0f;
+    have_h = fc_style_attr_length(h, &hv) && hv > 0.0f;
+    if (have_w)
+        s->width = wv;
+    if (have_h)
+        s->height = hv;
+    if (have_w && have_h)
+        return;
+    vb = fc_style_get_attr(ctx->doc, id, "viewBox");
+    if (vb == (const char *)0 || *vb == '\0')
+        vb = fc_style_get_attr(ctx->doc, id, "viewbox");
+    if (vb != (const char *)0 && *vb != '\0') {
+        float nums[4];
+        const char *q = vb;
+        int nn = 0;
+        while (nn < 4) {
+            char *end = (char *)q;
+            double d = strtod(q, &end);
+            if (end == q)
+                break;
+            nums[nn++] = (float)d;
+            q = end;
+        }
+        if (nn == 4) {
+            if (!have_w && nums[2] > 0.0f)
+                s->width = nums[2];
+            if (!have_h && nums[3] > 0.0f)
+                s->height = nums[3];
+        }
+    }
+}
+
 static void fc_style_compute_element(fc_style_ctx *ctx, fc_node_id id, const fc_node *n,
                                      const fc_computed *parent, fc_computed *s) {
     fc_style_cand_list cands;
@@ -181,6 +242,7 @@ static void fc_style_compute_element(fc_style_ctx *ctx, fc_node_id id, const fc_
         fc_style_collect_inline(&cands, ctx->intern, inline_style, ctx->vw, ctx->vh, &ctx->order);
     fc_style_sort_candidates(&cands);
     fc_style_apply_sorted(ctx, s, parent, &cands);
+    fc_style_apply_svg_size(ctx, id, s);
     fc_style_cand_free(&cands);
     (void)i;
     (void)win;

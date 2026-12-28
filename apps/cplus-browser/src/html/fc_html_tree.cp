@@ -162,6 +162,16 @@ static const char *tb_tag(fc_tb *tb, fc_node_id id) {
     return fc_dom_tag(tb->doc, id);
 }
 
+static int tb_in_foreign(fc_tb *tb) {
+    uint32_t i;
+    for (i = tb->stack_len; i > 0u; i--) {
+        const char *t = tb_tag(tb, tb->stack[i - 1u]);
+        if (t != (const char *)0 && (strcmp(t, "svg") == 0 || strcmp(t, "math") == 0))
+            return 1;
+    }
+    return 0;
+}
+
 static int tb_is_tag(fc_tb *tb, fc_node_id id, const char *tag) {
     const fc_node *n;
     if (id == FC_NONE_ID)
@@ -1378,7 +1388,9 @@ static int tb_in_body(fc_tb *tb, fc_html_token *tc) {
             return 0;
         }
         tb_reconstruct_formatting(tb);
-        tb_insert_element(tb, tc, tb_is_void_tag(name) ? 0 : 1, 0);
+        tb_insert_element(tb, tc,
+                          (tb_is_void_tag(name) || (tc->self_closing && tb_in_foreign(tb))) ? 0 : 1,
+                          0);
         return 0;
     }
     if (tc->type == FC_HTOK_END) {
