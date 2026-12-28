@@ -1,0 +1,41 @@
+/* fc_subres.hp — per-page subresource loader (external CSS, @import,
+ * images, @font-face). Not part of the frozen Wave 1 contracts. */
+#ifndef FC_SUBRES_HP
+#define FC_SUBRES_HP
+
+#include <stdint.h>
+#include "../include/fc_base.hp"
+#include "../include/fc_dom.hp"
+#include "../include/fc_image.hp"
+#include "../include/fc_fonts.hp"
+
+typedef struct fc_subres_ctx fc_subres_ctx;
+
+/* Create a loader for one page with the page viewport and the request
+ * budget (env CPLUS_BROWSER_MAX_SUBRES, default 96; per-request timeout
+ * CPLUS_BROWSER_SUBRES_TIMEOUT_MS, default 5000; page deadline
+ * CPLUS_BROWSER_SUBRES_DEADLINE_MS, default 20000). */
+fc_subres_ctx *fc_subres_create(uint32_t vw, uint32_t vh);
+void fc_subres_drop(fc_subres_ctx *ctx);
+
+/* Walk the DOM in document order, fetch <link rel=stylesheet> and expand
+ * @import rules, returning the combined CSS text (caller frees). */
+int fc_subres_collect_css(fc_subres_ctx *ctx, const fc_document *doc, const char *doc_url,
+                          char **out_css, uint32_t *out_len);
+/* Resolve srcset/picture, prefetch images referenced by the DOM and CSS
+ * (cached by URL) and annotate intrinsic dimensions where missing. */
+int fc_subres_prepare_images(fc_subres_ctx *ctx, fc_document *doc,
+                             const char *css, uint32_t css_len);
+/* Fetch @font-face url(...) sources and register them as aliases. */
+int fc_subres_prepare_fonts(fc_subres_ctx *ctx, const char *css, uint32_t css_len);
+/* Attach the fetched font faces to a font database (after fc_fonts_init). */
+void fc_subres_apply_fonts(fc_subres_ctx *ctx, fc_font_db *db);
+
+fc_image_cache *fc_subres_image_cache(fc_subres_ctx *ctx);
+const char *fc_subres_base_url(const fc_subres_ctx *ctx);
+int fc_subres_request_count(const fc_subres_ctx *ctx);
+
+/* Convert a CLI/window input (URL or local path) to a document base URL. */
+int fc_subres_base_from_input(const char *input, char *out, uint32_t cap);
+
+#endif /* FC_SUBRES_HP */

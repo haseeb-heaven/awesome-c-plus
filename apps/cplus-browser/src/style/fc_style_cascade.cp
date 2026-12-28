@@ -428,6 +428,8 @@ static void fc_style_collect_raw(fc_style_cand_list *list, fc_intern *t,
                 buf[tl] = '\0';
                 if (strstr(buf, "gradient(") != (char *)0)
                     fc_style_push(list, t, &tpl, "background-image", buf, 2u + i);
+                else if (strstr(buf, "url(") != (char *)0 || strstr(buf, "URL(") != (char *)0)
+                    fc_style_push(list, t, &tpl, "background-image", buf, 2u + i);
                 else if (fc_style_keyword_eq(buf, "none"))
                     fc_style_push(list, t, &tpl, "background-image", "none", 2u + i);
                 else if (fc_style_is_color_token(tok, tl))

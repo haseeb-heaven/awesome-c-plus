@@ -20,6 +20,21 @@
 #include "../include/fc_image.hp"
 #include "../include/fc_net.hp"
 #include "fc_image_internal.h"
+#include "fc_image_ext.hp"
+
+/* Default document base URL + network gate for subresource loading. */
+static char fc_image_base_url[2048] = "";
+static int fc_image_network_enabled = 1;
+
+void fc_image_set_base_url(const char *url) {
+    if (url == (const char *)0)
+        url = "";
+    snprintf(fc_image_base_url, sizeof(fc_image_base_url), "%s", url);
+}
+
+void fc_image_set_network_enabled(int enabled) {
+    fc_image_network_enabled = enabled != 0 ? 1 : 0;
+}
 
 /* stb_image shim (fc_stb_shim.c) — JPEG only. */
 extern unsigned char *stbi_load_from_memory(const unsigned char *buffer, int len,
@@ -1242,7 +1257,7 @@ static int fc_image_resolve(const char *url, const char *base_url, char *out, ui
     if (ulen >= cap)
         return -1;
     if (strncmp(url, "data:", 5u) == 0 || strncmp(url, "http://", 7u) == 0 ||
-        strncmp(url, "https://", 8u) == 0) {
+        strncmp(url, "https://", 8u) == 0 || strncmp(url, "file://", 7u) == 0) {
         memcpy(out, url, ulen + 1u);
         return 0;
     }
@@ -1292,8 +1307,13 @@ static int fc_image_decode_data_url(const char *url, fc_bitmap *out) {
 static int fc_image_load_raw(const char *where, fc_bitmap *out) {
     if (strncmp(where, "data:", 5u) == 0)
         return fc_image_decode_data_url(where, out);
-    if (strncmp(where, "http://", 7u) == 0 || strncmp(where, "https://", 8u) == 0) {
+    if (strncmp(where, "http://", 7u) == 0 || strncmp(where, "https://", 8u) == 0 ||
+        strncmp(where, "file://", 7u) == 0) {
         fc_net_opts opts;
+        if (strncmp(where, "http://", 7u) == 0 || strncmp(where, "https://", 8u) == 0) {
+            if (!fc_image_network_enabled)
+                return -1;
+        }
         fc_http_response resp;
         int rc;
         memset(&resp, 0, sizeof(resp));
@@ -1331,6 +1351,8 @@ int fc_image_load(fc_image_cache *cache, const char *url, const char *base_url, 
     out->width = 0u;
     out->height = 0u;
     out->rgba = (unsigned char *)0;
+    if (base_url == (const char *)0 || base_url[0] == '\0')
+        base_url = fc_image_base_url;
     if (fc_image_resolve(url, base_url, resolved, (uint32_t)sizeof(resolved)) != 0)
         return -1;
     cached = fc_image_cache_get(cache, resolved);

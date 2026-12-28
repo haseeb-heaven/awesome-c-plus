@@ -42,6 +42,9 @@
 #ifdef FC_HAVE_IMAGE
 #include "../include/fc_image.hp"
 #endif
+#ifdef FC_HAVE_SUBRES
+#include "../subres/fc_subres.hp"
+#endif
 #ifdef FC_HAVE_PAINT
 #include "../include/fc_paint.hp"
 #endif
@@ -635,7 +638,12 @@ static int fc_cli_is_svg(const unsigned char *bytes, uint32_t len) {
     return 0;
 }
 
-static int fc_cli_load_css(const fc_cli_opts *opts, const fc_document *doc,
+static int fc_cli_load_css(
+#ifdef FC_HAVE_SUBRES
+                           fc_subres_ctx *subres,
+#endif
+                           const fc_cli_opts *opts, const fc_document *doc,
+                           const char *doc_url,
                            char **out_css, uint32_t *out_len) {
     uint32_t cap = 4096u;
     uint32_t n;
@@ -644,19 +652,35 @@ static int fc_cli_load_css(const fc_cli_opts *opts, const fc_document *doc,
     if (css == (char *)0)
         return -1;
     css[0] = '\0';
-    n = fc_html_collect_style(doc, css, cap);
-    if (n >= cap) {
-        free(css);
-        cap = n + 1u;
-        css = (char *)malloc(cap);
-        if (css == (char *)0)
+#ifdef FC_HAVE_SUBRES
+    if (subres != (fc_subres_ctx *)0) {
+        char * CPLUS_NULLABLE combined = (char * CPLUS_NULLABLE)0;
+        uint32_t combined_len = 0u;
+        if (fc_subres_collect_css(subres, doc, doc_url, &combined, &combined_len) != 0 ||
+            combined == (char *)0) {
+            free(css);
             return -1;
+        }
+        free(css);
+        css = combined;
+        len = combined_len;
+    } else
+#endif
+    {
         n = fc_html_collect_style(doc, css, cap);
-        if (n >= cap)
-            n = cap - 1u;
+        if (n >= cap) {
+            free(css);
+            cap = n + 1u;
+            css = (char *)malloc(cap);
+            if (css == (char *)0)
+                return -1;
+            n = fc_html_collect_style(doc, css, cap);
+            if (n >= cap)
+                n = cap - 1u;
+        }
+        css[n] = '\0';
+        len = n;
     }
-    css[n] = '\0';
-    len = n;
     if (opts->css_path != (const char *)0) {
         unsigned char * CPLUS_NULLABLE extra = (unsigned char * CPLUS_NULLABLE)0;
         uint32_t extra_len = 0;
@@ -687,7 +711,7 @@ static int fc_cli_load_css(const fc_cli_opts *opts, const fc_document *doc,
 }
 
 static int fc_cli_render_html(const unsigned char *bytes, uint32_t bytes_len,
-                              const fc_cli_opts *opts) {
+                              const fc_cli_opts *opts, const char *doc_url) {
     fc_intern intern;
     fc_document doc;
     fc_html_error herr;
@@ -707,6 +731,9 @@ static int fc_cli_render_html(const unsigned char *bytes, uint32_t bytes_len,
     float content_h;
     int rc = FC_EXIT_RENDER;
     int dom_ready = 0;
+#ifdef FC_HAVE_SUBRES
+    fc_subres_ctx *subres = (fc_subres_ctx *)0;
+#endif
 
     memset(&sheet, 0, sizeof(sheet));
     memset(&styles, 0, sizeof(styles));
@@ -753,7 +780,14 @@ static int fc_cli_render_html(const unsigned char *bytes, uint32_t bytes_len,
         }
     }
 #endif
-    if (fc_cli_load_css(opts, &doc, &css, &css_len) != 0) {
+#ifdef FC_HAVE_SUBRES
+    subres = fc_subres_create(opts->width, opts->height);
+#endif
+    if (fc_cli_load_css(
+#ifdef FC_HAVE_SUBRES
+            subres,
+#endif
+            opts, &doc, doc_url, &css, &css_len) != 0) {
         fprintf(stderr, "error: failed to assemble CSS\n");
         goto done;
     }
@@ -767,6 +801,12 @@ static int fc_cli_render_html(const unsigned char *bytes, uint32_t bytes_len,
         fprintf(stderr, "error: style computation failed\n");
         goto done;
     }
+#ifdef FC_HAVE_SUBRES
+    if (subres != (fc_subres_ctx *)0) {
+        fc_subres_prepare_images(subres, &doc, css != (char *)0 ? css : "", css_len);
+        fc_subres_prepare_fonts(subres, css != (char *)0 ? css : "", css_len);
+    }
+#endif
     fc_layout_set_debug_fidelity(1);
     if (fc_layout_run(&layout, &doc, &styles, opts->width, opts->height, &intern) != 0) {
         fprintf(stderr, "error: layout failed\n");
@@ -788,7 +828,13 @@ static int fc_cli_render_html(const unsigned char *bytes, uint32_t bytes_len,
     pctx.styles = &styles;
     pctx.layout = &layout;
     pctx.fonts = have_fonts ? &fonts : (fc_font_db *)0;
+#ifdef FC_HAVE_SUBRES
+    pctx.images = subres != (fc_subres_ctx *)0 ? fc_subres_image_cache(subres) : (fc_image_cache *)0;
+    if (subres != (fc_subres_ctx *)0 && have_fonts)
+        fc_subres_apply_fonts(subres, &fonts);
+#else
     pctx.images = (fc_image_cache *)0;
+#endif
     pctx.canvas = &canvas;
     if (fc_paint_render(&pctx) != 0) {
         fprintf(stderr, "error: paint failed\n");
@@ -807,6 +853,12 @@ static int fc_cli_render_html(const unsigned char *bytes, uint32_t bytes_len,
     fc_canvas_drop(&canvas);
 
 done:
+#ifdef FC_HAVE_SUBRES
+    if (subres != (fc_subres_ctx *)0) {
+        fc_subres_drop(cplus_move(subres));
+        subres = (fc_subres_ctx *)0;
+    }
+#endif
     if (dom_ready) {
         fc_layout_drop(&layout);
         fc_style_drop(&styles);
@@ -894,7 +946,7 @@ static int fc_cli_render(const fc_cli_opts *opts) {
         rc = fc_cli_render_svg(bytes, bytes_len, opts);
         goto out;
     }
-    rc = fc_cli_render_html(bytes, bytes_len, opts);
+    rc = fc_cli_render_html(bytes, bytes_len, opts, input);
 
 out:
     if (have_resp)
