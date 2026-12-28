@@ -480,7 +480,7 @@ int fc_fonts_glyph(fc_font_db *db, fc_font_id font, fc_glyph_id gid,
     out->w = w;
     out->h = h;
     out->left = 0;
-    out->top = (int32_t)h;
+    out->top = -(int32_t)h;
     out->advance = font_size * 0.6f;
     {
         unsigned char *am = (unsigned char *)malloc((size_t)w * h);

@@ -102,6 +102,50 @@ def _bbox(img, color):
     return (min(xs), min(ys), max(xs), max(ys))
 
 
+def _ink_rows(img, y0=0, y1=None):
+    w, h, ch, rows = img
+    if y1 is None:
+        y1 = h
+    out = []
+    for y in range(y0, y1):
+        r = rows[y]
+        if any(r[x * ch] < 200 or r[x * ch + 1] < 200 or r[x * ch + 2] < 200
+               for x in range(w)):
+            out.append(y)
+    return out
+
+
+def _ink_word_runs(img, y0, y1, gap=8):
+    w, h, ch, rows = img
+    cols = [any(rows[y][x * ch] < 200 or rows[y][x * ch + 1] < 200 or
+                rows[y][x * ch + 2] < 200 for y in range(y0, y1))
+            for x in range(w)]
+    runs = []
+    start = last = None
+    for x, on in enumerate(cols):
+        if not on:
+            continue
+        if start is None:
+            start = x
+        elif x - last > gap:
+            runs.append((start, last))
+            start = x
+        last = x
+    if start is not None:
+        runs.append((start, last))
+    return runs
+
+
+def _row_bands(ys):
+    bands = []
+    for y in ys:
+        if bands and y == bands[-1][1] + 1:
+            bands[-1][1] = y
+        else:
+            bands.append([y, y])
+    return [tuple(b) for b in bands]
+
+
 def _color_runs_y(img, color, x=300):
     w, h, ch, rows = img
     ys = [y for y in range(h) if _pixel(img, x, y) == color]
@@ -139,6 +183,32 @@ def rendered(tmp_path_factory):
 def test_all_fixtures_match_golden_dimensions(rendered):
     for page, info in rendered.items():
         assert info["size"] == (info["golden"]["width"], info["golden"]["height"]), page
+
+
+def test_hello_text_placement_matches_golden(rendered):
+    img = _read_png(rendered["hello.html"]["path"])
+    gold = _read_png(os.path.join(GOLDEN, "hello.png"))
+    bands = _row_bands(_ink_rows(img))
+    gold_bands = _row_bands(_ink_rows(gold))
+    assert len(bands) == 2, bands  # h1 line + paragraph line, no wrapping/overlap
+    assert len(gold_bands) == 2, gold_bands
+    # glyph bitmaps sit at their baseline rows: band heights and gaps match golden
+    for band, gband in zip(bands, gold_bands):
+        assert abs(band[0] - gband[0]) <= 12, (band, gband)
+        assert abs((band[1] - band[0]) - (gband[1] - gband[0])) <= 4, (band, gband)
+    assert bands[1][0] - bands[0][1] >= 20
+    # per-word spacing on the h1 and paragraph runs matches golden within a few px
+    h1 = _ink_word_runs(img, bands[0][0], bands[0][1] + 1)
+    gold_h1 = _ink_word_runs(gold, gold_bands[0][0], gold_bands[0][1] + 1)
+    assert len(h1) == len(gold_h1) == 3, (h1, gold_h1)
+    for (s, e), (gs, ge) in zip(h1, gold_h1):
+        assert abs(s - gs) <= 15 and abs(e - ge) <= 20, (h1, gold_h1)
+        assert 55 <= e - s + 1 <= 95, (h1, gold_h1)
+    para = _ink_word_runs(img, bands[1][0], bands[1][1] + 1, gap=4)
+    gold_para = _ink_word_runs(gold, gold_bands[1][0], gold_bands[1][1] + 1, gap=4)
+    assert len(para) == 14, para
+    assert para[0][0] == gold_para[0][0]
+    assert abs(para[-1][1] - gold_para[-1][1]) <= 16
 
 
 def test_flex_grow_and_wrap_geometry(rendered):

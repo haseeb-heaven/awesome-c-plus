@@ -198,6 +198,18 @@ static const char *const FC_CHAIN_EMOJI[] = {
 };
 #endif
 
+static int fc_face_path_less(const fc_font_face *a, const fc_font_face *b) {
+    const char *pa = a->path ? a->path : "";
+    const char *pb = b->path ? b->path : "";
+    int c = strcmp(pa, pb);
+    if (c != 0) return c < 0;
+    pa = a->family ? a->family : "";
+    pb = b->family ? b->family : "";
+    c = strcmp(pa, pb);
+    if (c != 0) return c < 0;
+    return a->base < b->base;
+}
+
 static int fc_match_score(const fc_font_face *f, const char *key, uint32_t weight, int italic,
                           int check_family, int monospace) {
     int score = 0;
@@ -255,7 +267,8 @@ static fc_font_id fc_match_family(const fc_font_db *db, const char *name, uint32
     for (i = 0; i < db->face_count; i++) {
         int score = fc_match_score(&faces[i], key, weight, italic, 1, monospace);
         if (score < 0) continue;
-        if (best < 0 || score < best) {
+        if (best < 0 || score < best ||
+            (score == best && fc_face_path_less(&faces[i], &faces[best_id - 1]))) {
             best = score;
             best_id = i + 1;
         }
@@ -281,7 +294,8 @@ static fc_font_id fc_match_any(const fc_font_db *db, uint32_t weight, int italic
     for (i = 0; i < db->face_count; i++) {
         int score = fc_match_score(&faces[i], "", weight, italic, 0, monospace);
         if (score < 0) continue;
-        if (best < 0 || score < best) {
+        if (best < 0 || score < best ||
+            (score == best && fc_face_path_less(&faces[i], &faces[best_id - 1]))) {
             best = score;
             best_id = i + 1;
         }
