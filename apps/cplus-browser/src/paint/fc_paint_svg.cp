@@ -110,8 +110,10 @@ static void fc_paint_serialize_node(const fc_document *doc, fc_node_id id,
             if (attrs != (const fc_attr *)0) {
                 for (i = 0u; i < cn->attr_count; i++) {
                     const char *aname = fc_intern_str(doc->intern, attrs[i].name_id);
-                    const char *aval = (const char *)fc_arena_ptr(&doc->attrs, attrs[i].value_off);
-                    if (aname == (const char *)0 || aval == (const char *)0)
+                    if (aname == (const char *)0)
+                        continue;
+                    if (attrs[i].value_off + attrs[i].value_len > doc->text.len ||
+                        doc->text.data == (unsigned char *)0)
                         continue;
                     if (strcmp(aname, "data-falco-original") == 0 ||
                         strcmp(aname, "data-falco-standalone") == 0)
@@ -119,7 +121,8 @@ static void fc_paint_serialize_node(const fc_document *doc, fc_node_id id,
                     fc_paint_buf_cstr(b, " ");
                     fc_paint_buf_cstr(b, aname);
                     fc_paint_buf_cstr(b, "=\"");
-                    fc_paint_buf_escaped(b, aval, attrs[i].value_len, 1);
+                    fc_paint_buf_escaped(b, (const char *)(doc->text.data + attrs[i].value_off),
+                                         attrs[i].value_len, 1);
                     fc_paint_buf_cstr(b, "\"");
                 }
             }

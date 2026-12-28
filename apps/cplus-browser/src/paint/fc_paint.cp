@@ -371,14 +371,16 @@ static void fc_paint_box_own(fc_paint_ctx *ctx, const fc_box *b, const fc_comput
             fc_paint_image(ctx, b, st);
         return;
     }
+    if (tag != (const char *)0 && strcmp(tag, "svg") == 0) {
+        r = fc_rect_make(b->x + b->border[3], b->y + b->border[0],
+                         b->w - b->border[3] - b->border[1],
+                         b->h - b->border[0] - b->border[2]);
+        fc_paint_inline_svg(ctx, b->node, &r);
+        return;
+    }
     if (b->kind == FC_BOX_REPLACED) {
         if (st != (const fc_computed *)0)
             fc_paint_image(ctx, b, st);
-        return;
-    }
-    if (tag != (const char *)0 && strcmp(tag, "svg") == 0) {
-        r = fc_rect_make(b->x, b->y, b->w, b->h);
-        fc_paint_inline_svg(ctx, b->node, &r);
         return;
     }
     if (st == (const fc_computed *)0)
