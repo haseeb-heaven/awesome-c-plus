@@ -76,7 +76,7 @@ def test_selftest_passes():
     assert "fc_base: PASS (0 failures)" in p.stderr
     assert "selftest: PASS" in p.stderr
     assert "fc_dom" in p.stderr
-    assert "fc_js        Wave 2" in p.stderr
+    assert "fc_js        implemented" in p.stderr
 
 
 def test_render_missing_input_exits_2():
@@ -199,7 +199,7 @@ def test_base_and_cli_are_the_wave0_and_w1_10_sources():
                         for f in files if f.endswith(".cp"))
     assert "base/fc_base.cp" in cp_files and "main.cp" in cp_files, cp_files
     assert "cli/fc_cli.cp" in cp_files, cp_files
-    for wave2 in ("js/", "bindings/", "forms/", "wasm/",
+    for wave2 in ("forms/", "wasm/",
                   "webapi/", "webruntime/", "security/", "media/"):
         assert not any(f.startswith(wave2) for f in cp_files), (wave2, cp_files)
 

@@ -1,0 +1,563 @@
+/* fc_js_internal.hp — internal types shared by the fc_js module TUs.
+ * Not part of the frozen contract (src/include/fc_js.hp). */
+#ifndef FC_JS_INTERNAL_HP
+#define FC_JS_INTERNAL_HP
+
+#include <stdint.h>
+#include <stddef.h>
+#include "../include/fc_js.hp"
+
+/* ---- NaN-boxed value encoding -------------------------------------------
+ * A value is a plain IEEE-754 double unless its top 16 bits lie in
+ * 0x7FF9..0x7FFF (NaN payload space, never produced by make_number, which
+ * canonicalises NaNs).  Tagged values carry a 32-bit payload in the low bits.
+ * ------------------------------------------------------------------------ */
+#define FCJS_TAG_UNDEF   0x7FF9000000000000ull
+#define FCJS_TAG_NULL    0x7FFA000000000000ull
+#define FCJS_TAG_FALSE   0x7FFB000000000000ull
+#define FCJS_TAG_TRUE    0x7FFC000000000000ull
+#define FCJS_TAG_STRING  0x7FFD000000000000ull
+#define FCJS_TAG_OBJECT  0x7FFE000000000000ull
+#define FCJS_TAG_SYMBOL  0x7FFF000000000000ull
+#define FCJS_TOP_MASK    0xFFFF000000000000ull
+#define FCJS_PAYLOAD(v)  ((uint32_t)((v) & 0xFFFFFFFFull))
+
+enum {
+    FCJS_UNDEF = 0,
+    FCJS_NULL = 1,
+    FCJS_FALSE = 2,
+    FCJS_TRUE = 3,
+    FCJS_STRING = 4,
+    FCJS_OBJECT = 5,
+    FCJS_SYMBOL = 6
+};
+
+enum {
+    JSO_PLAIN = 0,
+    JSO_ARRAY = 1,
+    JSO_FUNCTION = 2,
+    JSO_NATIVE = 3,
+    JSO_HOST = 4,
+    JSO_STRING = 5,
+    JSO_NUMBER = 6,
+    JSO_BOOLEAN = 7,
+    JSO_DATE = 8,
+    JSO_ERROR = 9,
+    JSO_REGEXP = 10,
+    JSO_MAP = 11,
+    JSO_SET = 12,
+    JSO_ARGUMENTS = 13,
+    JSO_PROMISE = 14,
+    JSO_BOUND = 15
+};
+
+/* Host object tags used by the DOM bindings. */
+enum {
+    FCJS_HOST_DOCUMENT = 1,
+    FCJS_HOST_NODE = 2,
+    FCJS_HOST_STYLE = 3,
+    FCJS_HOST_WINDOW = 4,
+    FCJS_HOST_LOCATION = 5,
+    FCJS_HOST_OTHER = 6
+};
+
+enum {
+    ND_PROGRAM = 0,
+    ND_BLOCK,
+    ND_EMPTY,
+    ND_EXPR_STMT,
+    ND_NUM,
+    ND_STR,
+    ND_TEMPLATE,
+    ND_IDENT,
+    ND_BOOL,
+    ND_NULL,
+    ND_UNDEFINED,
+    ND_THIS,
+    ND_ARRAY,
+    ND_OBJECT,
+    ND_FUNC,
+    ND_CALL,
+    ND_NEW,
+    ND_MEMBER,
+    ND_ASSIGN,
+    ND_UPDATE,
+    ND_UNARY,
+    ND_BINARY,
+    ND_LOGICAL,
+    ND_COND,
+    ND_SEQ,
+    ND_VAR,
+    ND_VARDECL,
+    ND_IF,
+    ND_WHILE,
+    ND_DO,
+    ND_FOR,
+    ND_FORIN,
+    ND_BREAK,
+    ND_CONTINUE,
+    ND_RETURN,
+    ND_THROW,
+    ND_TRY,
+    ND_SWITCH,
+    ND_CASE,
+    ND_LABEL,
+    ND_PROP,
+    ND_SPREAD
+};
+
+enum {
+    OP_NONE = 0,
+    OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_MOD, OP_POW,
+    OP_LT, OP_GT, OP_LE, OP_GE, OP_EQ, OP_NE, OP_SEQ, OP_SNE,
+    OP_BIT_AND, OP_BIT_OR, OP_BIT_XOR, OP_SHL, OP_SHR, OP_USHR,
+    OP_IN, OP_INSTANCEOF,
+    OP_NOT, OP_NEG, OP_POS, OP_BIT_NOT, OP_TYPEOF, OP_VOID, OP_DELETE,
+    OP_ANDAND, OP_OROR, OP_NULLISH,
+    OP_INC, OP_DEC
+};
+
+enum {
+    CTRL_NONE = 0,
+    CTRL_RETURN = 1,
+    CTRL_BREAK = 2,
+    CTRL_CONTINUE = 3
+};
+
+enum {
+    TK_EOF = 0,
+    TK_NUM,
+    TK_STR,
+    TK_IDENT,
+    TK_PUNC,
+    TK_TSTR
+};
+
+typedef struct fc_js_node fc_js_node;
+typedef struct fc_js_env fc_js_env;
+typedef struct fc_js_object fc_js_object;
+typedef struct fc_js_arena fc_js_arena;
+typedef struct fc_js_vm fc_js_vm;
+
+typedef struct fc_js_string {
+    char *data;
+    uint32_t len;
+    uint32_t hash;
+} fc_js_string;
+
+typedef struct fc_js_prop {
+    uint32_t name;
+    fc_js_value value;
+    fc_js_value getter;
+    fc_js_value setter;
+} fc_js_prop;
+
+typedef fc_js_value (*fc_js_native_fn)(fc_js_vm *vm, fc_js_value this_val,
+                                       fc_js_value *args, uint32_t argc);
+
+struct fc_js_object {
+    int kind;
+    uint32_t proto;
+    fc_js_prop *props;
+    uint32_t prop_count;
+    uint32_t prop_cap;
+    fc_js_value *items;
+    uint32_t length;
+    uint32_t item_cap;
+    fc_js_native_fn native;
+    fc_js_node *fn_node;
+    fc_js_env *closure;
+    fc_js_value bound_this;
+    int has_bound_this;
+    uint32_t bound_argc;
+    fc_js_value *bound_args;
+    char *fn_name;
+    int host_tag;
+    int host_handle;
+    fc_js_value prim;
+    char *err_msg;
+    uint32_t bound_fn;
+};
+
+typedef struct fc_js_var {
+    uint32_t name;
+    fc_js_value value;
+    uint32_t is_const;
+} fc_js_var;
+
+struct fc_js_env {
+    fc_js_env *parent;
+    fc_js_var *vars;
+    uint32_t count;
+    uint32_t cap;
+    int is_function;
+    int refs;
+};
+
+typedef struct fc_js_nodelist {
+    fc_js_node **items;
+    uint32_t count;
+    uint32_t cap;
+} fc_js_nodelist;
+
+typedef struct fc_js_tplpart {
+    char *text;
+    uint32_t len;
+    fc_js_node *expr;
+} fc_js_tplpart;
+
+struct fc_js_node {
+    int kind;
+    int op;
+    int flags;
+    int line;
+    double num;
+    char *str;
+    uint32_t slen;
+    fc_js_node *a;
+    fc_js_node *b;
+    fc_js_node *c;
+    fc_js_node *d;
+    fc_js_nodelist list;
+    char **params;
+    uint32_t param_count;
+    char *name;
+    fc_js_tplpart *tparts;
+    uint32_t tpart_count;
+};
+
+typedef struct fc_js_token {
+    int kind;
+    int line;
+    int nl_before;
+    int tflag;
+    double num;
+    char *str;
+    uint32_t len;
+} fc_js_token;
+
+typedef struct fc_js_tokens {
+    fc_js_token *items;
+    uint32_t count;
+    uint32_t cap;
+} fc_js_tokens;
+
+typedef struct fc_js_block {
+    struct fc_js_block *next;
+    uint32_t cap;
+    uint32_t used;
+    unsigned char *data;
+} fc_js_block;
+
+struct fc_js_arena {
+    fc_js_block *head;
+};
+
+/* Host hook table: the DOM bindings layer plugs in per-object property and
+ * method interception without touching the frozen fc_js.hp contract. */
+typedef struct fc_js_host_hooks {
+    void *ctx;
+    int (*prop_get)(void *ctx, fc_js_vm *vm, int tag, int handle,
+                    const char *name, fc_js_value *out);
+    int (*prop_set)(void *ctx, fc_js_vm *vm, int tag, int handle,
+                    const char *name, fc_js_value value);
+    int (*call_method)(void *ctx, fc_js_vm *vm, int tag, int handle,
+                       const char *name, fc_js_value *args, uint32_t argc,
+                       fc_js_value *out);
+    void (*console_write)(void *ctx, fc_js_vm *vm, int level,
+                          const char *msg);
+} fc_js_host_hooks;
+
+struct fc_js_vm {
+    fc_js_host *host;
+    fc_js_host_hooks hooks;
+    int has_hooks;
+
+    fc_js_string **strings;
+    uint32_t string_count;
+    uint32_t string_cap;
+    uint32_t *str_buckets;
+    uint32_t str_bucket_cap;
+
+    fc_js_object **objects;
+    uint32_t obj_count;
+    uint32_t obj_cap;
+
+    fc_js_env *global_env;
+    uint32_t global_obj;
+
+    uint32_t proto_object;
+    uint32_t proto_array;
+    uint32_t proto_string;
+    uint32_t proto_number;
+    uint32_t proto_boolean;
+    uint32_t proto_function;
+    uint32_t proto_error;
+    uint32_t proto_type_error;
+    uint32_t proto_range_error;
+    uint32_t proto_date;
+    uint32_t proto_regexp;
+    uint32_t ctor_object;
+    uint32_t ctor_array;
+    uint32_t ctor_string;
+    uint32_t ctor_number;
+    uint32_t ctor_boolean;
+    uint32_t ctor_function;
+    uint32_t ctor_error;
+    uint32_t ctor_type_error;
+    uint32_t ctor_range_error;
+    uint32_t ctor_date;
+
+    int has_exc;
+    fc_js_value exc_value;
+    int ctrl;
+    fc_js_value ctrl_value;
+    fc_js_value cur_this;
+    int call_depth;
+    const char *filename;
+    uint64_t rng_state;
+    int steps;
+};
+
+char * CPLUS_NULLABLE fcjs_dupstr(const char *s);
+
+/* ---- allocation wrappers (plain C allocator; keeps the builtins TU free of
+ * direct malloc/calloc/realloc/free rewrites) ---- */
+void * CPLUS_NULLABLE fcjs_zone_get(uint32_t n);
+void * CPLUS_NULLABLE fcjs_zone_get0(uint32_t n);
+void * CPLUS_NULLABLE fcjs_zone_grow(void * CPLUS_NULLABLE p, uint32_t n);
+void fcjs_zone_drop(void * CPLUS_NULLABLE p);
+int fcjs_zone_grow_buf(void *pp, uint32_t n);
+
+/* ---- arena (AST + parse-time allocations) ---- */
+void fcjs_arena_init(fc_js_arena *a);
+void fcjs_arena_drop(fc_js_arena *a);
+void * CPLUS_NULLABLE fcjs_arena_alloc(fc_js_arena *a, uint32_t bytes);
+char * CPLUS_NULLABLE fcjs_arena_strndup(fc_js_arena *a, const char *s, uint32_t len);
+
+/* ---- lexer ---- */
+int fcjs_lex(const char *src, uint32_t len, fc_js_tokens *out, char *err, uint32_t err_cap);
+void fcjs_tokens_drop(fc_js_tokens *t);
+
+/* ---- parser ---- */
+fc_js_node * CPLUS_NULLABLE fcjs_parse(fc_js_vm *vm, const char *src, uint32_t len, fc_js_arena *arena, char *err, uint32_t err_cap);
+
+/* ---- values ---- */
+fc_js_value fcjs_undef(void);
+fc_js_value fcjs_null(void);
+fc_js_value fcjs_bool(int b);
+fc_js_value fcjs_num(double d);
+fc_js_value fcjs_str(fc_js_vm *vm, const char *s, uint32_t len);
+fc_js_value fcjs_cstr(fc_js_vm *vm, const char *s);
+fc_js_value fcjs_str_id(fc_js_vm *vm, uint32_t id);
+fc_js_value fcjs_obj_val(uint32_t obj_id);
+
+int fcjs_is_undef(fc_js_value v);
+int fcjs_is_null(fc_js_value v);
+int fcjs_is_nullish(fc_js_value v);
+int fcjs_is_bool(fc_js_value v);
+int fcjs_is_number(fc_js_value v);
+int fcjs_is_string(fc_js_value v);
+int fcjs_is_object_val(fc_js_value v);
+int fcjs_is_symbol(fc_js_value v);
+int fcjs_is_function(fc_js_vm *vm, fc_js_value v);
+int fcjs_is_array(fc_js_vm *vm, fc_js_value v);
+int fcjs_truthy(fc_js_vm *vm, fc_js_value v);
+double fcjs_num_of(fc_js_value v);
+uint32_t fcjs_obj_id_of(fc_js_value v);
+uint32_t fcjs_str_id_of(fc_js_value v);
+fc_js_string *fcjs_string_at(fc_js_vm *vm, uint32_t id);
+fc_js_object *fcjs_obj_at(fc_js_vm *vm, uint32_t id);
+fc_js_object *fcjs_obj_of(fc_js_vm *vm, fc_js_value v);
+
+uint32_t fcjs_intern(fc_js_vm *vm, const char *s, uint32_t len);
+uint32_t fcjs_intern_cstr(fc_js_vm *vm, const char *s);
+const char *fcjs_str_data(fc_js_vm *vm, uint32_t id);
+uint32_t fcjs_str_len(fc_js_vm *vm, uint32_t id);
+int fcjs_str_eq(fc_js_vm *vm, uint32_t a, uint32_t b);
+
+double fcjs_to_number(fc_js_vm *vm, fc_js_value v);
+int fcjs_to_boolean(fc_js_vm *vm, fc_js_value v);
+uint32_t fcjs_to_string_id(fc_js_vm *vm, fc_js_value v);
+char * CPLUS_NULLABLE fcjs_to_cstr_alloc(fc_js_vm *vm, fc_js_value v, uint32_t *out_len);
+int32_t fcjs_to_int32(fc_js_vm *vm, fc_js_value v);
+int fcjs_to_int(fc_js_vm *vm, fc_js_value v);
+uint32_t fcjs_to_uint(fc_js_vm *vm, fc_js_value v);
+uint32_t fcjs_str_to_array_index(const char *s, uint32_t len, uint32_t *out);
+
+/* ---- objects / properties ---- */
+uint32_t fcjs_new_object_raw(fc_js_vm *vm, int kind, uint32_t proto);
+fc_js_value fcjs_new_object(fc_js_vm *vm);
+fc_js_value fcjs_new_array(fc_js_vm *vm);
+fc_js_value fcjs_new_array_with(fc_js_vm *vm, uint32_t len);
+fc_js_value fcjs_new_native(fc_js_vm *vm, const char *name, fc_js_native_fn fn);
+fc_js_value fcjs_new_host(fc_js_vm *vm, int tag, int handle);
+fc_js_value fcjs_new_host_method(fc_js_vm *vm, int tag, int handle, const char *name);
+int fcjs_is_host_object(fc_js_vm *vm, fc_js_value v, int *tag, int *handle);
+fc_js_object *fcjs_obj_by_id(fc_js_vm *vm, uint32_t id);
+void fcjs_def_prop(fc_js_vm *vm, uint32_t obj_id, const char *name, fc_js_value v);
+void fcjs_def_prop_id(fc_js_vm *vm, uint32_t obj_id, uint32_t name_id, fc_js_value v);
+void fcjs_def_getter(fc_js_vm *vm, uint32_t obj_id, const char *name, fc_js_value fn);
+void fcjs_def_setter(fc_js_vm *vm, uint32_t obj_id, const char *name, fc_js_value fn);
+int fcjs_obj_has_own(fc_js_vm *vm, uint32_t obj_id, uint32_t name_id);
+fc_js_value fcjs_get_prop(fc_js_vm *vm, fc_js_value base, uint32_t name_id);
+fc_js_value fcjs_get_prop_cstr(fc_js_vm *vm, fc_js_value base, const char *name);
+int fcjs_set_prop(fc_js_vm *vm, fc_js_value base, uint32_t name_id, fc_js_value val);
+int fcjs_set_prop_cstr(fc_js_vm *vm, fc_js_value base, const char *name, fc_js_value val);
+fc_js_value fcjs_get_index(fc_js_vm *vm, fc_js_value base, uint32_t idx);
+int fcjs_set_index(fc_js_vm *vm, fc_js_value base, uint32_t idx, fc_js_value val);
+void fcjs_array_push(fc_js_vm *vm, fc_js_value arr, fc_js_value v);
+void fcjs_array_set_len(fc_js_vm *vm, uint32_t obj_id, uint32_t len);
+fc_js_value fcjs_array_get(fc_js_vm *vm, fc_js_value arr, uint32_t idx);
+uint32_t fcjs_array_length(fc_js_vm *vm, fc_js_value arr);
+fc_js_value fcjs_global_get(fc_js_vm *vm, const char *name);
+int fcjs_global_has(fc_js_vm *vm, const char *name);
+void fcjs_global_set(fc_js_vm *vm, const char *name, fc_js_value v);
+
+/* ---- functions / exceptions ---- */
+fc_js_value fcjs_call(fc_js_vm *vm, fc_js_value fn, fc_js_value this_val,
+                      fc_js_value *args, uint32_t argc);
+fc_js_value fcjs_construct(fc_js_vm *vm, fc_js_value ctor, fc_js_value *args,
+                           uint32_t argc);
+void fcjs_throw(fc_js_vm *vm, fc_js_value v);
+void fcjs_throw_error(fc_js_vm *vm, uint32_t proto_id, const char *kind, const char *msg);
+void fcjs_type_error(fc_js_vm *vm, const char *msg);
+void fcjs_range_error(fc_js_vm *vm, const char *msg);
+void fcjs_ref_error(fc_js_vm *vm, const char *msg);
+void fcjs_syntax_error_msg(fc_js_vm *vm, const char *msg);
+int fcjs_exc_pending(fc_js_vm *vm);
+
+/* ---- environments ---- */
+fc_js_env *fcjs_env_new(fc_js_vm *vm, fc_js_env *parent, int is_function);
+void fcjs_env_retain(fc_js_env *env);
+void fcjs_env_drop(fc_js_env *env);
+void fcjs_env_define(fc_js_vm *vm, fc_js_env *env, uint32_t name, fc_js_value v, int is_const);
+int fcjs_env_lookup(fc_js_env *env, uint32_t name, fc_js_value *out);
+int fcjs_env_assign(fc_js_vm *vm, fc_js_env *env, uint32_t name, fc_js_value v);
+
+/* ---- interpreter ---- */
+fc_js_value fcjs_eval_expr(fc_js_vm *vm, fc_js_env *env, fc_js_value this_val, fc_js_node *n);
+int fcjs_eval_stmt(fc_js_vm *vm, fc_js_env *env, fc_js_value this_val, fc_js_node *n);
+fc_js_value fcjs_eval_program(fc_js_vm *vm, fc_js_node *program, fc_js_env *env);
+
+/* ---- builtins (shared helpers across the builtin TUs) ---- */
+fc_js_value arg_at(fc_js_value *args, uint32_t argc, uint32_t i);
+void def_method(fc_js_vm *vm, uint32_t proto, const char *name, fc_js_native_fn fn);
+uint32_t this_str_id(fc_js_vm *vm, fc_js_value this_val);
+fc_js_object *this_array(fc_js_vm *vm, fc_js_value this_val);
+double this_num(fc_js_vm *vm, fc_js_value this_val);
+int clamp_index(int i, uint32_t len);
+int strict_eq(fc_js_vm *vm, fc_js_value a, fc_js_value b);
+uint32_t prop_index_name(fc_js_vm *vm, fc_js_value key);
+
+
+/* prototypes from fc_js_builtins.cp used by the second builtins TU */
+uint32_t prop_index_name(fc_js_vm *vm, fc_js_value key);
+int tag_is_true(fc_js_value v);
+fc_js_value arg_at(fc_js_value *args, uint32_t argc, uint32_t i);
+void def_method(fc_js_vm *vm, uint32_t proto, const char *name, fc_js_native_fn fn);
+uint32_t this_str_id(fc_js_vm *vm, fc_js_value this_val);
+double this_num(fc_js_vm *vm, fc_js_value this_val);
+fc_js_value bool_val(int b);
+fc_js_value math_abs(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value math_floor(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value math_ceil(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value math_round(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value math_trunc(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value math_sqrt(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value math_pow(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value math_min(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value math_max(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value math_random(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value math_sin(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value math_cos(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value math_tan(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value math_atan(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value math_atan2(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value math_log(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value math_log2(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value math_log10(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value math_exp(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value math_sign(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value native_parsefloat(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value native_parseint(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value native_isnan(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value native_isfinite(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value native_string_ctor(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value str_charat(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value str_charcodeat(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value str_codepointat(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value str_indexof(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value str_lastindexof(fc_js_vm *fc_js_vm_unused, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value str_includes(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value str_startswith(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value str_endswith(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+int clamp_index(int i, uint32_t len);
+fc_js_value str_slice(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value str_substring(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value str_substr(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value str_split(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+void str_append(fc_js_vm *vm, char **buf, uint32_t *blen, uint32_t *bcap, const char *data, uint32_t len);
+fc_js_value str_replace_impl(fc_js_vm *vm, fc_js_value *a, uint32_t ac, fc_js_value t, int all);
+fc_js_value str_replace(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value str_replaceall(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value str_toupper(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value str_tolower(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+int is_space_ch(unsigned char c);
+fc_js_value str_trim(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value str_trimstart(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value str_trimend(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value str_repeat(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value str_padimpl(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac, int start);
+fc_js_value str_padstart(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value str_padend(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value str_concat(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value str_at(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value str_fromcharcode(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value str_tostring(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value native_array_ctor(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value array_isarray(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value array_from(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value array_of(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value array_push(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value array_pop(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value array_shift(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value array_unshift(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value array_join(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value array_slice(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value array_splice(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value array_concat(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+int strict_eq(fc_js_vm *vm, fc_js_value a, fc_js_value b);
+fc_js_value array_indexof(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value array_lastindexof(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value array_includes(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value array_foreach(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value array_map(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value array_filter(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value array_reduce_impl(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac, int right);
+fc_js_value array_reduce(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value array_reduceright(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value array_some(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value array_every(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value array_find(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value array_findindex(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value array_reverse(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+int sort_cmp(fc_js_value a, fc_js_value b);
+fc_js_value array_sort(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value array_fill(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value array_flat(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value array_at(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value array_tostring(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+
+/* ---- builtins ---- */
+void fcjs_init_builtins(fc_js_vm *vm);
+fc_js_value fcjs_string_from_value(fc_js_vm *vm, fc_js_value v);
+int fcjs_value_format_number(double d, char *buf, uint32_t cap);
+uint32_t fcjs_utf8_encode(uint32_t cp, char *out);
+void fcjs_json_stringify(fc_js_vm *vm, fc_js_value v, char **out, uint32_t *out_len);
+fc_js_value fcjs_json_parse(fc_js_vm *vm, const char *src, uint32_t len);
+
+/* Hook registration used by fc_bindings. */
+void fcjs_set_host_hooks(fc_js_vm *vm, const fc_js_host_hooks *hooks);
+
+#endif /* FC_JS_INTERNAL_HP */

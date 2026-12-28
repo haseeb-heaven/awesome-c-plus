@@ -10,13 +10,21 @@ It is not a wrapper around WebKit, Gecko or Chromium — every module (HTML
 tokenizer, CSS parser, arena DOM, layout engine, software canvas, PNG encoder,
 fonts, JS VM, SVG renderer) is written in C+.
 
-> **Status: Wave 1 static renderer complete + interactive SDL3 window.** The
-> HTML/DOM/CSS/style/layout/paint/canvas/fonts/PNG/SVG/image/net modules
+> **Status: Wave 1 static renderer complete + SDL3 window + JS engine core.**
+> The HTML/DOM/CSS/style/layout/paint/canvas/fonts/PNG/SVG/image/net modules
 > render the 14-page fixture corpus with Falco golden geometry parity, and
-> `open <url|file>` now drives a real SDL3 window with browser chrome
+> `open <url|file>` drives a real SDL3 window with browser chrome
 > (Back/Forward/Reload/Home buttons, editable URL bar, status bar, link
-> clicks, wheel/key scrolling, resize). Remaining Wave 2 work (JS engine,
-> forms, event loop, web APIs) is tracked in
+> clicks, wheel/key scrolling, resize). Wave 2 now ships the JavaScript core
+> (`src/js/fc_js_*.cp`): lexer, parser, tree-walking interpreter with
+> closures / `this` / prototypes, and builtins (Object, Array, String,
+> Number, Math, JSON, Date, Error, console). Inline `<script>` and external
+> `<script src>` run in document order in both `render` and `open` through a
+> minimal DOM bridge (`src/bindings/fc_bindings.cp`: getElementById,
+> querySelector(All), innerText/textContent/innerHTML, attributes, tree
+> mutation, style, document.write), and `--js-run <file.js>` executes a
+> script standalone. Remaining Wave 2 work (event loop/timers, fetch/XHR,
+> WASM, forms, web APIs) is tracked in
 > [docs/plans/falco-port.md](../../docs/plans/falco-port.md).
 
 ## Build
@@ -50,6 +58,7 @@ Linux `libssl-dev zlib1g-dev libbrotli-dev libsdl3-dev`.
 cplus-browser render <url|file> [OPTIONS]   render a page to a PNG (Wave 1)
 cplus-browser open <url|file> [OPTIONS]     interactive SDL3 window
 cplus-browser --selftest                    run built-in module self-tests
+cplus-browser --js-run <file.js>            execute a script and print console output
 cplus-browser --version | -V
 cplus-browser --help | -h
 
@@ -185,8 +194,10 @@ Terminal capture: `docs/screenshots/cplus-browser/wave0-selftest.png`
 
 - **Wave 0 (done):** plan, 23 frozen headers, CLI stub, `fc_base`, golden corpus.
 - **Wave 1:** static renderer — html/dom/css/style/layout/paint/canvas/fonts/png/svg/image/net/cli, golden PNG parity.
-- **Wave 2 (window shipped):** SDL3 interactive window with browser chrome is
-  done; JS engine, WASM, forms, event loop, web APIs, security remain.
+- **Wave 2 (window + JS core shipped):** SDL3 interactive window with browser
+  chrome and the fc_js engine (parser/interpreter/builtins) with page script
+  execution are done; event loop/timers, fetch/XHR, WASM, forms, web APIs and
+  extended DOM bindings remain.
 
 Full inventory, stream ownership, test/benchmark plans and risks:
 [docs/plans/falco-port.md](../../docs/plans/falco-port.md).

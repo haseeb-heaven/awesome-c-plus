@@ -20,7 +20,8 @@ The suite builds `apps/cplus-browser/bin/cplus-browser` with `build.sh
 
 Wave 1 adds `test_render.py`, `test_net.py`, `test_goldens.py` and the
 upstream-test coverage map (`upstream_tests.json`); Wave 2 adds
-`test_js.py`, `test_forms.py`, `test_window.py`.
+`test_js.py` (the `--js-run` engine tests and page script execution,
+with fixtures under `fixtures/js/`), `test_forms.py`, `test_window.py`.
 
 ## Fixtures and goldens
 
