@@ -174,14 +174,18 @@ int main(void) {{ puts("headers-ok"); return 0; }}
         shutil.rmtree(td, ignore_errors=True)
 
 
-def test_only_base_is_implemented_in_wave0():
-    """Wave 0 implements fc_base + the CLI; no Wave 1/2 module files yet."""
+def test_base_and_cli_are_the_wave0_and_w1_10_sources():
+    """Wave 0 ships fc_base + main; W1-10 adds src/cli/fc_cli.cp."""
     src = os.path.join(APP, "src")
     cp_files = []
     for dirpath, _dirs, files in os.walk(src):
         cp_files.extend(os.path.relpath(os.path.join(dirpath, f), src)
                         for f in files if f.endswith(".cp"))
-    assert sorted(cp_files) == ["base/fc_base.cp", "main.cp"], cp_files
+    assert "base/fc_base.cp" in cp_files and "main.cp" in cp_files, cp_files
+    assert "cli/fc_cli.cp" in cp_files, cp_files
+    for wave2 in ("js/", "bindings/", "window/", "forms/", "wasm/",
+                  "webapi/", "webruntime/", "security/", "media/"):
+        assert not any(f.startswith(wave2) for f in cp_files), (wave2, cp_files)
 
 
 # ------------------------------------------------------------- goldens ----
