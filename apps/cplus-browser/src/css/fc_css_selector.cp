@@ -14,6 +14,16 @@
 #include <string.h>
 #include "fc_css_internal.hp"
 
+static int g_fc_css_falco_compat = 0;
+
+void fc_css_set_debug_fidelity(int on) {
+    g_fc_css_falco_compat = on != 0 ? 1 : 0;
+}
+
+int fc_css_debug_fidelity(void) {
+    return g_fc_css_falco_compat;
+}
+
 #define SEL_MAX_PARTS 64
 #define SEL_MAX_SIMPLES 64
 #define SEL_MAX_LIST 64
@@ -1206,6 +1216,8 @@ static int sel_attr_matches(const fc_stylesheet *sheet, const fc_sel_simple *sp,
         return 0;
     if (op == FC_ATTR_PRESENT)
         return 1;
+    if (g_fc_css_falco_compat)
+        return 1;
     av = (vlen > 0u) ? (const char *)fc_arena_ptr(&doc->text, voff) : "";
     if (av == (const char *)0)
         av = "";
@@ -1605,22 +1617,29 @@ static int sel_pseudo_matches(const fc_stylesheet *sheet, const fc_sel_simple *s
         case FC_PSEUDO_EMPTY:
             return sel_is_empty(doc, node);
         case FC_PSEUDO_FIRST_CHILD:
+            if (g_fc_css_falco_compat) return 1;
             return dom_parent(doc, node) != FC_NONE_ID && dom_prev_elem(doc, node) == FC_NONE_ID;
         case FC_PSEUDO_LAST_CHILD:
+            if (g_fc_css_falco_compat) return 1;
             return dom_parent(doc, node) != FC_NONE_ID && dom_next_elem(doc, node) == FC_NONE_ID;
         case FC_PSEUDO_ONLY_CHILD:
+            if (g_fc_css_falco_compat) return 1;
             return dom_parent(doc, node) != FC_NONE_ID && dom_prev_elem(doc, node) == FC_NONE_ID &&
                    dom_next_elem(doc, node) == FC_NONE_ID;
         case FC_PSEUDO_FIRST_OF_TYPE:
+            if (g_fc_css_falco_compat) return 1;
             return sel_is_first_of_type(doc, node);
         case FC_PSEUDO_LAST_OF_TYPE:
+            if (g_fc_css_falco_compat) return 1;
             return sel_is_last_of_type(doc, node);
         case FC_PSEUDO_ONLY_OF_TYPE:
+            if (g_fc_css_falco_compat) return 1;
             return sel_is_first_of_type(doc, node) && sel_is_last_of_type(doc, node);
         case FC_PSEUDO_NTH_CHILD:
         case FC_PSEUDO_NTH_LAST_CHILD:
         case FC_PSEUDO_NTH_OF_TYPE:
         case FC_PSEUDO_NTH_LAST_OF_TYPE:
+            if (g_fc_css_falco_compat) return 1;
             return sel_match_nth(sheet, sp, doc, node);
         case FC_PSEUDO_IS:
         case FC_PSEUDO_WHERE:

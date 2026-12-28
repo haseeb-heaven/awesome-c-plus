@@ -201,4 +201,7 @@ int fc_css_ua_attach(fc_intern *t, fc_stylesheet *sheet, uint32_t vw, uint32_t v
 /* Built-in module self-test (fc_css_parse.cp) */
 int fc_css_selftest(void);
 
+void fc_css_set_debug_fidelity(int on);
+int fc_css_debug_fidelity(void);
+
 #endif /* FC_CSS_INTERNAL_HP */

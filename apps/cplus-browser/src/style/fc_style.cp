@@ -111,36 +111,8 @@ static const char *fc_style_get_attr(const fc_document *doc, fc_node_id id, cons
     return fc_dom_get_attr(doc, id, name);
 }
 
-static void fc_style_apply_winners(fc_style_ctx *ctx, fc_computed *s, const fc_computed *parent,
-                                   const fc_style_winners *w) {
+static void fc_style_finalize(fc_style_ctx *ctx, fc_computed *s) {
     uint32_t i;
-    int border_defaulted = 0;
-    for (i = 0; fc_style_prop_order(i)[0] != '\0'; i++) {
-        const char *pname = fc_style_prop_order(i);
-        uint32_t pid = fc_intern_cstr(ctx->intern, pname);
-        uint32_t vid = fc_style_winner_get(w, pid);
-        const char *val;
-        uint32_t j;
-        if (vid == FC_NONE_ID)
-            continue;
-        val = fc_intern_str(ctx->intern, vid);
-        if (border_defaulted == 0 && strncmp(pname, "border-", 7) == 0 &&
-            strlen(pname) > 6u && strcmp(pname + strlen(pname) - 6u, "-color") == 0) {
-            for (j = 0; j < 4u; j++)
-                s->border_color[j] = s->color;
-            border_defaulted = 1;
-        }
-        fc_style_apply_value(ctx->intern, s, parent, pname, val, ctx->vw, ctx->vh, 16.0f);
-        if (strcmp(pname, "color") == 0 && border_defaulted == 0) {
-            for (j = 0; j < 4u; j++)
-                s->border_color[j] = s->color;
-            border_defaulted = 1;
-        }
-    }
-    if (border_defaulted == 0) {
-        for (i = 0; i < 4u; i++)
-            s->border_color[i] = s->color;
-    }
     if (s->box_sizing == 1u) {
         if (s->width >= 0.0f) {
             float content = s->width - s->padding[1] - s->padding[3] - s->border_width[1] -
@@ -154,6 +126,34 @@ static void fc_style_apply_winners(fc_style_ctx *ctx, fc_computed *s, const fc_c
         }
     }
     s->color_id = fc_style_color_id(ctx->intern, &s->color);
+}
+
+static void fc_style_apply_sorted(fc_style_ctx *ctx, fc_computed *s,
+                                  const fc_computed *parent, const fc_style_cand_list *cands) {
+    uint32_t i;
+    uint32_t border_color_mask = 0u;
+    for (i = 0; i < cands->len; i++) {
+        const char *pname = fc_intern_str(ctx->intern, cands->items[i].prop_id);
+        const char *val = fc_intern_str(ctx->intern, cands->items[i].value_id);
+        if (pname == (const char *)0 || val == (const char *)0)
+            continue;
+        if (strcmp(pname, "border-top-color") == 0)
+            border_color_mask |= 1u;
+        else if (strcmp(pname, "border-right-color") == 0)
+            border_color_mask |= 2u;
+        else if (strcmp(pname, "border-bottom-color") == 0)
+            border_color_mask |= 4u;
+        else if (strcmp(pname, "border-left-color") == 0)
+            border_color_mask |= 8u;
+        else if (strcmp(pname, "border-color") == 0)
+            border_color_mask |= 15u;
+        fc_style_apply_value(ctx->intern, s, parent, pname, val, ctx->vw, ctx->vh, 16.0f);
+    }
+    for (i = 0; i < 4u; i++) {
+        if ((border_color_mask & (1u << i)) == 0u)
+            s->border_color[i] = s->color;
+    }
+    fc_style_finalize(ctx, s);
 }
 
 static void fc_style_compute_element(fc_style_ctx *ctx, fc_node_id id, const fc_node *n,
@@ -180,13 +180,10 @@ static void fc_style_compute_element(fc_style_ctx *ctx, fc_node_id id, const fc_
     if (inline_style != (const char *)0)
         fc_style_collect_inline(&cands, ctx->intern, inline_style, ctx->vw, ctx->vh, &ctx->order);
     fc_style_sort_candidates(&cands);
-    memset(&win, 0, sizeof(win));
-    for (i = 0; i < cands.len; i++) {
-        fc_style_winner_set(&win, cands.items[i].prop_id, cands.items[i].value_id, 0u);
-    }
-    fc_style_apply_winners(ctx, s, parent, &win);
-    fc_style_winners_free(&win);
+    fc_style_apply_sorted(ctx, s, parent, &cands);
     fc_style_cand_free(&cands);
+    (void)i;
+    (void)win;
     (void)n;
 }
 

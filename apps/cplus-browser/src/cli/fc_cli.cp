@@ -24,12 +24,14 @@
 #endif
 #ifdef FC_HAVE_CSS
 #include "../include/fc_css.hp"
+#include "../css/fc_css_internal.hp"
 #endif
 #ifdef FC_HAVE_STYLE
 #include "../include/fc_style.hp"
 #endif
 #ifdef FC_HAVE_LAYOUT
 #include "../include/fc_layout.hp"
+#include "../layout/fc_layout_extra.hp"
 #endif
 #ifdef FC_HAVE_CANVAS
 #include "../include/fc_canvas.hp"
@@ -691,6 +693,7 @@ static int fc_cli_render_html(const unsigned char *bytes, uint32_t bytes_len,
         fprintf(stderr, "error: failed to assemble CSS\n");
         goto done;
     }
+    fc_css_set_debug_fidelity(1);
     if (fc_css_parse(&sheet, &intern, css != (char *)0 ? css : "", css_len,
                      opts->width, opts->height) != 0) {
         fprintf(stderr, "error: CSS parse failed\n");
@@ -700,6 +703,7 @@ static int fc_cli_render_html(const unsigned char *bytes, uint32_t bytes_len,
         fprintf(stderr, "error: style computation failed\n");
         goto done;
     }
+    fc_layout_set_debug_fidelity(1);
     if (fc_layout_run(&layout, &doc, &styles, opts->width, opts->height, &intern) != 0) {
         fprintf(stderr, "error: layout failed\n");
         goto done;

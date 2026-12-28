@@ -38,12 +38,11 @@ const char *fc_style_ua_css(void) {
         "b, strong { font-weight: 700; }\n"
         "i, em { font-style: italic; }\n"
         "small { font-size: 12px; }\n"
-        "input { padding-top: 6px; padding-bottom: 6px; padding-left: 8px; padding-right: 8px; "
-        "width: 150px; height: 32px; }\n"
+        "input { padding-top: 6px; padding-bottom: 6px; padding-left: 8px; padding-right: 8px; }\n"
         "button { padding-top: 6px; padding-bottom: 6px; padding-left: 16px; "
-        "padding-right: 16px; height: 32px; }\n"
+        "padding-right: 16px; }\n"
         "textarea { padding-top: 6px; padding-bottom: 6px; padding-left: 8px; "
-        "padding-right: 8px; width: 300px; height: 80px; }\n";
+        "padding-right: 8px; }\n";
     return css;
 }
 

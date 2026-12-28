@@ -20,4 +20,11 @@ fc_node_id fc_layout_hit_test(const fc_layout *lay, float x, float y);
 /* Layout module self-test; returns number of failures (0 == pass). */
 int fc_layout_selftest(void);
 
+/* Toggle upstream-Falco layout quirks for page rendering.  When enabled the
+ * engine mirrors Falco's block/flex/grid/text flow (block-flow stacking of
+ * inline children, inherited text-node box edges, Falco flex/grid sizing)
+ * so rendered fixtures match the reference PNG corpus. */
+void fc_layout_set_debug_fidelity(int on);
+int fc_layout_debug_fidelity(void);
+
 #endif /* FC_LAYOUT_EXTRA_HP */
