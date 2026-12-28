@@ -753,6 +753,8 @@ void fc_style_apply_value(fc_intern *t, fc_computed *s, const fc_computed *paren
         if (fc_css_has_gradient(buf) || strstr(buf, "gradient(") != (char *)0) {
             fc_style_lower_copy(buf, buf, sizeof(buf));
             s->background_image = fc_intern_cstr(t, buf);
+        } else if (strstr(buf, "url(") != (char *)0 || strstr(buf, "URL(") != (char *)0) {
+            s->background_image = fc_intern_cstr(t, buf);
         }
         return;
     }

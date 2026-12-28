@@ -1,0 +1,12 @@
+/* fc_image_ext.hp — image-module hooks used by the subresource loader. */
+#ifndef FC_IMAGE_EXT_HP
+#define FC_IMAGE_EXT_HP
+
+/* Default document base URL used when fc_image_load() is called with an
+ * empty base (paint passes ""), so relative img/background URLs resolve. */
+void fc_image_set_base_url(const char *url);
+/* Gate http(s)/file subresource fetching (0 disables new network loads so
+ * paint only uses prefetched cache entries and data: URIs). */
+void fc_image_set_network_enabled(int enabled);
+
+#endif /* FC_IMAGE_EXT_HP */

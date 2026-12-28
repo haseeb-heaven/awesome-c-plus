@@ -57,6 +57,8 @@
 #include "../include/fc_bindings.hp"
 #include "../include/fc_js.hp"
 #endif
+#include "../subres/fc_subres.hp"
+#include "../fonts/fc_fonts_ext.hp"
 
 #define FC_WIN_URL_CAP 2048
 #define FC_WIN_MAX_CANVAS_H 32768u
@@ -219,6 +221,7 @@ struct fc_window {
     fc_font_db fonts;
     int fonts_ready;
     fc_font_id ui_font;
+    fc_subres_ctx *subres;
 
     fc_form_state *forms;
 
@@ -719,6 +722,11 @@ static void fc_win_drop_page(fc_window *win) {
         fc_forms_drop(win->forms);
         win->forms = (fc_form_state *)0;
     }
+    if (win->subres != (fc_subres_ctx *)0) {
+        fc_fonts_flush_aliases();
+        fc_subres_drop(cplus_move(win->subres));
+        win->subres = (fc_subres_ctx *)0;
+    }
     if (win->canvas_ready) {
         fc_canvas_drop(&win->canvas);
         win->canvas_ready = 0;
@@ -814,6 +822,8 @@ static int fc_win_build(fc_window *win) {
     uint32_t utf8_len = 0u;
     char * CPLUS_NULLABLE css = (char * CPLUS_NULLABLE)0;
     uint32_t css_len = 0u;
+    uint32_t sub_len = 0u;
+    char * CPLUS_NULLABLE sub_css = (char * CPLUS_NULLABLE)0;
     uint32_t cap;
     uint32_t n;
     float content_h;
@@ -875,6 +885,18 @@ static int fc_win_build(fc_window *win) {
     }
 #endif
     win->forms = fc_forms_new(&win->doc);
+#ifdef FC_HAVE_SUBRES
+    win->subres = fc_subres_create((uint32_t)win->win_w, (uint32_t)vp_h);
+    if (win->subres == (fc_subres_ctx *)0)
+        goto done;
+    if (fc_subres_collect_css(win->subres, &win->doc, win->url, &sub_css, &sub_len) != 0 ||
+        sub_css == (char *)0)
+        goto done;
+    css = sub_css;
+    css_len = sub_len;
+    cap = sub_len + 1u;
+    n = sub_len;
+#else
     cap = 4096u;
     css = (char *)malloc(cap);
     if (css == (char *)0)
@@ -892,6 +914,7 @@ static int fc_win_build(fc_window *win) {
     }
     css[n] = '\0';
     css_len = n;
+#endif
     memset(&win->sheet, 0, sizeof(win->sheet));
     memset(&win->styles, 0, sizeof(win->styles));
     memset(&win->layout, 0, sizeof(win->layout));
@@ -908,6 +931,15 @@ static int fc_win_build(fc_window *win) {
         fprintf(stderr, "cplus-browser: style computation failed\n");
         goto done;
     }
+#ifdef FC_HAVE_SUBRES
+    if (win->subres != (fc_subres_ctx *)0) {
+        fc_subres_prepare_images(win->subres, &win->doc,
+                                 css != (char *)0 ? css : "", css_len);
+        fc_subres_prepare_fonts(win->subres, css != (char *)0 ? css : "", css_len);
+        if (win->fonts_ready)
+            fc_subres_apply_fonts(win->subres, &win->fonts);
+    }
+#endif
     fc_layout_set_debug_fidelity(1);
     win->layout_ready = 1;
     if (fc_layout_run(&win->layout, &win->doc, &win->styles,
@@ -939,7 +971,11 @@ static int fc_win_build(fc_window *win) {
     pctx.styles = &win->styles;
     pctx.layout = &win->layout;
     pctx.fonts = win->fonts_ready ? &win->fonts : (fc_font_db *)0;
+#ifdef FC_HAVE_SUBRES
+    pctx.images = win->subres != (fc_subres_ctx *)0 ? fc_subres_image_cache(win->subres) : (fc_image_cache *)0;
+#else
     pctx.images = (fc_image_cache *)0;
+#endif
     pctx.canvas = &win->canvas;
     if (fc_paint_render(&pctx) != 0)
         fprintf(stderr, "cplus-browser: paint failed\n");
@@ -1024,7 +1060,11 @@ static int fc_win_repaint_page(fc_window *win) {
     pctx.styles = &win->styles;
     pctx.layout = &win->layout;
     pctx.fonts = win->fonts_ready ? &win->fonts : (fc_font_db *)0;
+#ifdef FC_HAVE_SUBRES
+    pctx.images = win->subres != (fc_subres_ctx *)0 ? fc_subres_image_cache(win->subres) : (fc_image_cache *)0;
+#else
     pctx.images = (fc_image_cache *)0;
+#endif
     pctx.canvas = &win->canvas;
     if (fc_paint_render(&pctx) != 0)
         return -1;

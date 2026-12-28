@@ -1,0 +1,9 @@
+/* fc_fonts_ext.hp — font-module hooks for @font-face faces. */
+#ifndef FC_FONTS_EXT_HP
+#define FC_FONTS_EXT_HP
+
+/* Map a CSS font-family to a local font file path (loaded lazily). */
+void fc_fonts_add_alias(const char *family, const char *path);
+void fc_fonts_flush_aliases(void);
+
+#endif /* FC_FONTS_EXT_HP */
