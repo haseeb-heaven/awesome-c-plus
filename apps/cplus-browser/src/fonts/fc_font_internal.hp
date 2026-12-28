@@ -67,19 +67,27 @@ typedef struct fc_glyph_cache_entry {
     uint32_t font;
     uint32_t gid;
     uint32_t size_key;     /* float bits of the pixel size */
-    uint32_t w;
-    uint32_t h;
-    int32_t left;
-    int32_t top;
-    float advance;
-    unsigned char *alpha;  /* owned, w*h */
+    uint32_t next;         /* next entry index in the same hash bucket */
+    fc_glyph_bitmap bm;    /* bm.alpha owned, w*h */
 } fc_glyph_cache_entry;
+
+typedef struct fc_resolve_cache_entry {
+    char family[256];
+    uint32_t weight;
+    int italic;
+    fc_font_id font;
+} fc_resolve_cache_entry;
 
 typedef struct fc_glyph_cache {
     fc_glyph_cache_entry *entries;
     uint32_t count;
     uint32_t cap;
     int scanned;           /* 1 after the system font directories/CT were read */
+    uint32_t *buckets;
+    uint32_t bucket_cap;
+    fc_resolve_cache_entry *resolve;
+    uint32_t resolve_count;
+    uint32_t resolve_cap;
 } fc_glyph_cache;
 
 /* Glyph outline path in pixel units: y grows downward, origin at the pen
@@ -143,6 +151,8 @@ static inline uint8_t fc_font_u8_at(const uint8_t *d, size_t size, size_t at) {
 /* fc_font_sfnt.cp */
 CPLUS_NULLABLE char *fc_font_strdup(const char *s);
 int fc_font_read_file(const char *path, uint8_t **out, size_t *out_size);
+int fc_font_map_file(const char *path, uint8_t **out, size_t *out_size);
+void fc_font_unmap_file(uint8_t *data, size_t size);
 int fc_font_file_offsets(const uint8_t *data, size_t size, uint32_t *out, int cap);
 int fc_font_face_parse(fc_font_face *face);
 int fc_font_face_ensure(fc_font_face *face);

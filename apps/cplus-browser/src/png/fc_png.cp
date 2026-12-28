@@ -138,34 +138,68 @@ static void fc_png_chunk(fc_bytes *out, const char *type, CPLUS_NULLABLE const u
 /* ------------------------------------------------------------------ */
 
 typedef struct fc_bitw {
-    fc_bytes out;
-    uint32_t bits;
+    unsigned char *d;
+    uint32_t len;
+    uint32_t cap;
+    uint64_t bits;
     int nbits;
+    int oom;
 } fc_bitw;
 
+static void fc_bw_reserve(fc_bitw *bw, uint32_t extra) {
+    uint32_t nc;
+    unsigned char *nd;
+    if (bw->oom || bw->len + extra <= bw->cap)
+        return;
+    nc = bw->cap == 0u ? 256u : bw->cap;
+    while (nc < bw->len + extra) {
+        if (nc > 0x40000000u) {
+            bw->oom = 1;
+            return;
+        }
+        nc *= 2u;
+    }
+    nd = (unsigned char *)realloc(bw->d, nc);
+    if (nd == (unsigned char *)0) {
+        bw->oom = 1;
+        return;
+    }
+    bw->d = nd;
+    bw->cap = nc;
+}
+
+static void fc_bw_byte(fc_bitw *bw, unsigned char v) {
+    if (bw->oom)
+        return;
+    if (bw->len + 1u > bw->cap)
+        fc_bw_reserve(bw, 1u);
+    if (bw->oom)
+        return;
+    bw->d[bw->len++] = v;
+}
+
 static void fc_bw_put(fc_bitw *bw, uint32_t value, int nbits) {
-    bw->bits |= (value & ((1u << nbits) - 1u)) << bw->nbits;
+    if (bw->oom)
+        return;
+    if (bw->len + 8u > bw->cap)
+        fc_bw_reserve(bw, 8u);
+    if (bw->oom)
+        return;
+    bw->bits |= ((uint64_t)(value & ((1u << nbits) - 1u))) << bw->nbits;
     bw->nbits += nbits;
     while (bw->nbits >= 8) {
-        fc_bytes_byte(&bw->out, (unsigned char)(bw->bits & 0xFFu));
+        bw->d[bw->len++] = (unsigned char)(bw->bits & 0xFFu);
         bw->bits >>= 8;
         bw->nbits -= 8;
     }
 }
 
-/* Huffman codes travel MSB-first, bit packing is LSB-first. */
-static void fc_bw_put_rev(fc_bitw *bw, uint32_t code, int nbits) {
-    uint32_t rev = 0u;
-    int i;
-    for (i = 0; i < nbits; i++) {
-        rev = (rev << 1) | ((code >> i) & 1u);
-    }
-    fc_bw_put(bw, rev, nbits);
-}
-
 static void fc_bw_flush(fc_bitw *bw) {
-    if (bw->nbits > 0) {
-        fc_bytes_byte(&bw->out, (unsigned char)(bw->bits & 0xFFu));
+    if (bw->nbits > 0 && !bw->oom) {
+        if (bw->len + 1u > bw->cap)
+            fc_bw_reserve(bw, 1u);
+        if (!bw->oom)
+            bw->d[bw->len++] = (unsigned char)(bw->bits & 0xFFu);
         bw->bits = 0u;
         bw->nbits = 0;
     }
@@ -188,15 +222,38 @@ static const int fc_dist_extra[30] = {
     7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13
 };
 
+static uint32_t g_rev_code[288];
+static unsigned char g_rev_len[288];
+static uint32_t g_rev5[32];
+static int g_rev_ready = 0;
+
+static void fc_rev_tables_init(void) {
+    int sym, i;
+    if (g_rev_ready)
+        return;
+    for (sym = 0; sym < 288; sym++) {
+        uint32_t code, rev = 0u;
+        int len;
+        if (sym <= 143) { code = (uint32_t)(0x30 + sym); len = 8; }
+        else if (sym <= 255) { code = (uint32_t)(0x190 + sym - 144); len = 9; }
+        else if (sym <= 279) { code = (uint32_t)(sym - 256); len = 7; }
+        else { code = (uint32_t)(0xC0 + sym - 280); len = 8; }
+        for (i = 0; i < len; i++)
+            rev = (rev << 1) | ((code >> i) & 1u);
+        g_rev_code[sym] = rev;
+        g_rev_len[sym] = (unsigned char)len;
+    }
+    for (sym = 0; sym < 32; sym++) {
+        uint32_t rev = 0u;
+        for (i = 0; i < 5; i++)
+            rev = (rev << 1) | (((uint32_t)sym >> i) & 1u);
+        g_rev5[sym] = rev;
+    }
+    g_rev_ready = 1;
+}
+
 static void fc_emit_litlen(fc_bitw *bw, int sym) {
-    if (sym <= 143)
-        fc_bw_put_rev(bw, (uint32_t)(0x30 + sym), 8);
-    else if (sym <= 255)
-        fc_bw_put_rev(bw, (uint32_t)(0x190 + sym - 144), 9);
-    else if (sym <= 279)
-        fc_bw_put_rev(bw, (uint32_t)(sym - 256), 7);
-    else
-        fc_bw_put_rev(bw, (uint32_t)(0xC0 + sym - 280), 8);
+    fc_bw_put(bw, g_rev_code[sym], g_rev_len[sym]);
 }
 
 static void fc_emit_match(fc_bitw *bw, int length, int distance) {
@@ -216,7 +273,7 @@ static void fc_emit_match(fc_bitw *bw, int length, int distance) {
             break;
         }
     }
-    fc_bw_put_rev(bw, (uint32_t)di, 5);
+    fc_bw_put(bw, g_rev5[di], 5);
     if (fc_dist_extra[di] > 0)
         fc_bw_put(bw, (uint32_t)(distance - fc_dist_base[di]), fc_dist_extra[di]);
 }
@@ -232,6 +289,24 @@ static uint32_t fc_lz_hash(const unsigned char *p) {
     return (((uint32_t)p[0] << 10) ^ ((uint32_t)p[1] << 5) ^ (uint32_t)p[2]) & (FC_LZ_HASH_SIZE - 1u);
 }
 
+static int fc_match_len(const unsigned char *a, const unsigned char *b, uint32_t maxlen) {
+    uint32_t n = 0u;
+    while (n + 8u <= maxlen) {
+        uint64_t va = 0u, vb = 0u, x;
+        memcpy(&va, a + n, 8u);
+        memcpy(&vb, b + n, 8u);
+        x = va ^ vb;
+        if (x != 0u) {
+            int sh = 0;
+            while (((x >> (sh * 8)) & 0xFFu) == 0u) sh++;
+            return (int)(n + (uint32_t)sh);
+        }
+        n += 8u;
+    }
+    while (n < maxlen && a[n] == b[n]) n++;
+    return (int)n;
+}
+
 /* Builds a zlib stream for `data` into *out (caller frees). Returns 0 ok. */
 static int fc_zlib_deflate(const unsigned char *data, uint32_t len, CPLUS_NULLABLE unsigned char **out, uint32_t *out_len) {
     int32_t *head = (int32_t *)0, *prev = (int32_t *)0;
@@ -242,7 +317,10 @@ static int fc_zlib_deflate(const unsigned char *data, uint32_t len, CPLUS_NULLAB
     *out_len = 0u;
     if (len == 0u) {
         fc_bytes b;
-        memset(&b, 0, sizeof(b));
+        b.d = (unsigned char *)0;
+        b.len = 0u;
+        b.cap = 0u;
+        b.oom = 0;
         fc_bytes_byte(&b, 0x78u);
         fc_bytes_byte(&b, 0x9Cu);
         fc_bytes_byte(&b, 0x01u);
@@ -259,18 +337,27 @@ static int fc_zlib_deflate(const unsigned char *data, uint32_t len, CPLUS_NULLAB
         if (b.d != (unsigned char *)0) free(b.d);
         return -1;
     }
+    fc_rev_tables_init();
     head = (int32_t *)malloc(FC_LZ_HASH_SIZE * sizeof(int32_t));
     prev = (int32_t *)malloc((size_t)len * sizeof(int32_t));
     if (head == (int32_t *)0 || prev == (int32_t *)0)
         goto cleanup;
-    for (i = 0u; i < FC_LZ_HASH_SIZE; i++)
-        head[i] = -1;
-    for (i = 0u; i < len; i++)
-        prev[i] = -1;
+    memset(head, 0xFF, FC_LZ_HASH_SIZE * sizeof(int32_t));
 
-    memset(&bw, 0, sizeof(bw));
-    fc_bytes_byte(&bw.out, 0x78u);
-    fc_bytes_byte(&bw.out, 0x9Cu);
+    bw.d = (unsigned char *)0;
+    bw.len = 0u;
+    bw.cap = len + len / 8u + 64u;
+    bw.bits = 0u;
+    bw.nbits = 0;
+    bw.oom = 0;
+    bw.d = (unsigned char *)malloc(bw.cap);
+    if (!bw.d) {
+        bw.cap = 0u;
+        bw.oom = 1;
+        goto cleanup;
+    }
+    fc_bw_byte(&bw, 0x78u);
+    fc_bw_byte(&bw, 0x9Cu);
     fc_bw_put(&bw, 1u, 1);   /* BFINAL */
     fc_bw_put(&bw, 1u, 2);   /* BTYPE = 01 fixed Huffman */
 
@@ -284,13 +371,13 @@ static int fc_zlib_deflate(const unsigned char *data, uint32_t len, CPLUS_NULLAB
             while (cand >= 0 && chain < FC_LZ_MAX_CHAIN) {
                 uint32_t dist = pos - (uint32_t)cand;
                 int mlen;
+                uint32_t avail;
                 if (dist == 0u || dist > FC_LZ_WINDOW)
                     break;
-                mlen = 0;
-                while (mlen < FC_LZ_MAX_MATCH && pos + (uint32_t)mlen < len &&
-                       data[(uint32_t)cand + (uint32_t)mlen] == data[pos + (uint32_t)mlen]) {
-                    mlen++;
-                }
+                avail = len - pos;
+                if (avail > FC_LZ_MAX_MATCH)
+                    avail = FC_LZ_MAX_MATCH;
+                mlen = fc_match_len(data + (uint32_t)cand, data + pos, avail);
                 if (mlen > best_len) {
                     best_len = mlen;
                     best_dist = (int)dist;
@@ -319,24 +406,24 @@ static int fc_zlib_deflate(const unsigned char *data, uint32_t len, CPLUS_NULLAB
     }
     fc_emit_litlen(&bw, 256);
     fc_bw_flush(&bw);
-    if (!bw.out.oom && bw.out.d != (unsigned char *)0) {
+    if (!bw.oom && bw.d != (unsigned char *)0) {
         uint32_t ad = fc_adler32(data, len);
         unsigned char adb[4];
         adb[0] = (unsigned char)((ad >> 24) & 0xFFu);
         adb[1] = (unsigned char)((ad >> 16) & 0xFFu);
         adb[2] = (unsigned char)((ad >> 8) & 0xFFu);
         adb[3] = (unsigned char)(ad & 0xFFu);
-        fc_bytes_put(&bw.out, adb, 4u);
-        if (!bw.out.oom) {
-            *out = bw.out.d;
-            *out_len = bw.out.len;
+        for (i = 0u; i < 4u; i++)
+            fc_bw_byte(&bw, adb[i]);
+        if (!bw.oom) {
+            *out = bw.d;
+            *out_len = bw.len;
+            bw.d = (unsigned char *)0;
             rc = 0;
-        } else {
-            free(bw.out.d);
         }
-    } else if (bw.out.d != (unsigned char *)0) {
-        free(bw.out.d);
     }
+    if (bw.d != (unsigned char *)0)
+        free(bw.d);
 cleanup:
     if (head != (int32_t *)0) free(head);
     if (prev != (int32_t *)0) free(prev);
@@ -349,7 +436,10 @@ static int fc_zlib_stored(const unsigned char *data, uint32_t len, CPLUS_NULLABL
     uint32_t i = 0u;
     *out = (unsigned char *)0;
     *out_len = 0u;
-    memset(&b, 0, sizeof(b));
+    b.d = (unsigned char *)0;
+    b.len = 0u;
+    b.cap = 0u;
+    b.oom = 0;
     fc_bytes_byte(&b, 0x78u);
     fc_bytes_byte(&b, 0x01u);
     while (i < len) {
@@ -455,25 +545,38 @@ int fc_png_encode_rgba(uint32_t width, uint32_t height, const unsigned char *rgb
     if (rawlen / (rowbytes + 1u) != height)
         return -1;
     raw = (unsigned char *)malloc(rawlen);
-    trial = (unsigned char *)malloc(rowbytes);
-    if (raw != NULL && trial != NULL) {
+    if (raw != NULL) {
         for (y = 0u; y < height; y++) {
             const unsigned char *row = rgba + (size_t)y * (size_t)rowbytes;
             const unsigned char *prev = y > 0u ? rgba + (size_t)(y - 1u) * (size_t)rowbytes : (const unsigned char *)0;
+            uint32_t scores[5] = {0u, 0u, 0u, 0u, 0u};
+            uint32_t i;
             int best = 0, f;
-            uint32_t best_score = 0xFFFFFFFFu;
-            for (f = 0; f < 5; f++) {
-                unsigned char *dst = raw + (size_t)y * (size_t)(rowbytes + 1u);
-                uint32_t score;
-                fc_filter_row(f, row, prev, rowbytes, bpp, trial);
-                score = fc_filter_score(trial, rowbytes);
-                if (score < best_score) {
-                    best_score = score;
-                    best = f;
-                    memcpy(dst + 1u, trial, rowbytes);
-                }
+            unsigned char *dst = raw + (size_t)y * (size_t)(rowbytes + 1u);
+            for (i = 0u; i < rowbytes; i++) {
+                unsigned char a = i >= bpp ? row[i - bpp] : 0u;
+                unsigned char b = prev != (const unsigned char *)0 ? prev[i] : 0u;
+                unsigned char c = (prev != (const unsigned char *)0 && i >= bpp) ? prev[i - bpp] : 0u;
+                unsigned char x = row[i];
+                int v;
+                int d0, d1, d2, d3, d4;
+                d0 = (int)(signed char)x;
+                v = (int)x - (int)a; d1 = (int)(signed char)(unsigned char)(v & 0xFF);
+                v = (int)x - (int)b; d2 = (int)(signed char)(unsigned char)(v & 0xFF);
+                v = (int)x - (((int)a + (int)b) / 2); d3 = (int)(signed char)(unsigned char)(v & 0xFF);
+                v = (int)x - (int)fc_paeth(a, b, c); d4 = (int)(signed char)(unsigned char)(v & 0xFF);
+                scores[0] += (uint32_t)(d0 < 0 ? -d0 : d0);
+                scores[1] += (uint32_t)(d1 < 0 ? -d1 : d1);
+                scores[2] += (uint32_t)(d2 < 0 ? -d2 : d2);
+                scores[3] += (uint32_t)(d3 < 0 ? -d3 : d3);
+                scores[4] += (uint32_t)(d4 < 0 ? -d4 : d4);
             }
-            raw[(size_t)y * (size_t)(rowbytes + 1u)] = (unsigned char)best;
+            for (f = 1; f < 5; f++) {
+                if (scores[f] < scores[best])
+                    best = f;
+            }
+            fc_filter_row(best, row, prev, rowbytes, bpp, dst + 1u);
+            dst[0] = (unsigned char)best;
         }
     }
     if (trial != NULL) {
@@ -485,8 +588,16 @@ int fc_png_encode_rgba(uint32_t width, uint32_t height, const unsigned char *rgb
         uint32_t stored_len = 0u;
         if (fc_zlib_deflate(raw, rawlen, &z, &zlen) != 0)
             z = NULL;
-        if (fc_zlib_stored(raw, rawlen, &stored, &stored_len) != 0)
-            stored = NULL;
+        {
+            uint32_t nchunks = (rawlen + 65534u) / 65535u;
+            uint32_t want_stored = 6u + rawlen + 5u * nchunks;
+            if (rawlen == 0u)
+                want_stored = 11u;
+            if (z == NULL || want_stored < zlen) {
+                if (fc_zlib_stored(raw, rawlen, &stored, &stored_len) != 0)
+                    stored = NULL;
+            }
+        }
         if (stored != NULL) {
             if (z == NULL || stored_len < zlen) {
                 if (z != NULL) free(z);
