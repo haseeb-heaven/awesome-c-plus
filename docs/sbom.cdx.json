@@ -1,10 +1,10 @@
 {
   "bomFormat": "CycloneDX",
   "specVersion": "1.5",
-  "serialNumber": "urn:uuid:9142e4f2-9a39-5ce3-9277-03d0ff9b428c",
+  "serialNumber": "urn:uuid:10f098b0-8e70-5eec-8c71-120d156efe52",
   "version": 1,
   "metadata": {
-    "timestamp": "2026-12-27T08:57:30+05:30",
+    "timestamp": "2026-12-28T12:33:25+05:30",
     "tools": {
       "components": [
         {
@@ -18,7 +18,7 @@
       "type": "application",
       "bom-ref": "awesome-c-plus",
       "name": "awesome-c-plus",
-      "version": "996749e54e17",
+      "version": "767293c2259a",
       "licenses": [
         {
           "license": {
@@ -40,7 +40,7 @@
       },
       {
         "name": "cplus:project-count",
-        "value": "79"
+        "value": "81"
       },
       {
         "name": "cplus:licence-note",
@@ -220,11 +220,11 @@
         },
         {
           "name": "cplus:used-by-count",
-          "value": "3"
+          "value": "5"
         },
         {
           "name": "cplus:used-by",
-          "value": "ccurl, cnginx, cssh"
+          "value": "ccurl, cnginx, cplus-browser, cplus-browser-agent, cssh"
         }
       ]
     },
@@ -257,11 +257,11 @@
         },
         {
           "name": "cplus:used-by-count",
-          "value": "23"
+          "value": "24"
         },
         {
           "name": "cplus:used-by",
-          "value": "caudacity, cblender, cdbstudio, cedit, cgimp, cinkscape, cobs, cody, cpostman, cstudio, cwriter, doom-cplus, fleam-ide, formula-cplus, last-drop, macos-launcher, maze-3d, pacman, retro-maze-3d, sewing-pattern, snake, theos-reader, tic-tac-toe"
+          "value": "caudacity, cblender, cdbstudio, cedit, cgimp, cinkscape, cobs, cody, cplus-browser, cpostman, cstudio, cwriter, doom-cplus, fleam-ide, formula-cplus, last-drop, macos-launcher, maze-3d, pacman, retro-maze-3d, sewing-pattern, snake, theos-reader, tic-tac-toe"
         }
       ]
     },
@@ -336,11 +336,11 @@
         },
         {
           "name": "cplus:used-by-count",
-          "value": "2"
+          "value": "4"
         },
         {
           "name": "cplus:used-by",
-          "value": "cgimp, cwriter"
+          "value": "cgimp, cplus-browser, cplus-browser-agent, cwriter"
         }
       ]
     },
@@ -373,11 +373,11 @@
         },
         {
           "name": "cplus:used-by-count",
-          "value": "11"
+          "value": "13"
         },
         {
           "name": "cplus:used-by",
-          "value": "cblender, ccurl, cgit, cinkscape, cmc, cnginx, cody, cpip, cpm, retro-maze-3d, theos-reader"
+          "value": "cblender, ccurl, cgit, cinkscape, cmc, cnginx, cody, cpip, cplus-browser, cplus-browser-agent, cpm, retro-maze-3d, theos-reader"
         }
       ]
     },
@@ -1271,6 +1271,52 @@
         {
           "name": "cplus:path",
           "value": "apps/cplus-anything"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:cplus-browser",
+      "name": "cplus-browser",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/cplus-browser"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:cplus-browser-agent",
+      "name": "cplus-browser-agent",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/cplus-browser-agent"
         },
         {
           "name": "cplus:licence-source",
@@ -2243,6 +2289,8 @@
         "project:cpg",
         "project:cpip",
         "project:cplus-anything",
+        "project:cplus-browser",
+        "project:cplus-browser-agent",
         "project:cplusdb",
         "project:cpm",
         "project:cpostman",
@@ -2540,6 +2588,25 @@
       "ref": "project:cplus-anything",
       "dependsOn": [
         "component:cplus-sdk"
+      ]
+    },
+    {
+      "ref": "project:cplus-browser",
+      "dependsOn": [
+        "component:cplus-sdk",
+        "component:openssl",
+        "component:sdl3",
+        "component:stb",
+        "component:zlib"
+      ]
+    },
+    {
+      "ref": "project:cplus-browser-agent",
+      "dependsOn": [
+        "component:cplus-sdk",
+        "component:openssl",
+        "component:stb",
+        "component:zlib"
       ]
     },
     {
