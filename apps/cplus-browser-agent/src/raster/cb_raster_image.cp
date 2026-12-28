@@ -39,12 +39,33 @@ int cb_image_decode(const unsigned char *data, size_t len, CbImage *out, const c
     if (!out) return -1;
     memset(out, 0, sizeof(*out));
     if (cb_shim_image_decode(data, len, &px, &w, &h, err) != 0) return -1;
-    if (!px || w == 0u || h == 0u) {
-        if (px) cb_shim_image_free(px);
+    if (!px) {
         if (err) *err = "decoder returned an empty image";
         return -1;
     }
-    out->pixels = px;
+    if (w == 0u || h == 0u) {
+        cb_shim_image_free(px);
+        if (err) *err = "decoder returned an empty image";
+        return -1;
+    }
+    {
+        size_t bytes = (size_t)w * (size_t)h * 4u;
+        unsigned char *copy;
+        if ((uint64_t)w * (uint64_t)h * 4u > (uint64_t)SIZE_MAX) {
+            cb_shim_image_free(px);
+            if (err) *err = "decoded image is too large";
+            return -1;
+        }
+        copy = (unsigned char *)malloc(bytes);
+        if (!copy) {
+            cb_shim_image_free(px);
+            if (err) *err = "out of memory decoding image";
+            return -1;
+        }
+        memcpy(copy, px, bytes);
+        cb_shim_image_free(px);
+        out->pixels = copy;
+    }
     out->width = w;
     out->height = h;
     out->owns = 1;
@@ -53,7 +74,7 @@ int cb_image_decode(const unsigned char *data, size_t len, CbImage *out, const c
 
 void cb_image_free(CbImage *image) {
     if (!image) return;
-    if (image->owns && image->pixels) cb_shim_image_free(image->pixels);
+    if (image->owns && image->pixels) free(image->pixels);
     memset(image, 0, sizeof(*image));
 }
 

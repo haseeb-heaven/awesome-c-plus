@@ -16,9 +16,10 @@ fixtures from a loopback HTTP server on `127.0.0.1:17443`.
 
 ## Layout
 
-- `test_cplus_browser_agent.py` — Wave 0 CLI contract tests (help, version,
-  doctor, selftest, honest "not implemented yet" exit codes), frozen header
-  checks, and golden manifest integrity.
+- `test_cplus_browser_agent.py` — CLI contract tests (help, version, doctor,
+  selftest, Wave 1 command output for html/text/links/metadata/markdown/
+  tables/extract/screenshot, honest "not implemented yet" exit codes for
+  Wave 2+ commands), frozen header checks, and golden manifest integrity.
 - `fixtures/pages/` — six offline HTML fixture pages.
 - `fixtures/assets/` — shared stylesheet and a 16×16 PNG.
 - `fixtures/extract-spec.json` — selector-spec used for golden `extract`.
