@@ -1,0 +1,32 @@
+/* fc_png_ext.hp — W1-1 additions to fc_png.hp: the from-scratch PNG decoder
+ * and a raw-RGBA encoder entry point.  The decoder is consumed by W1-8
+ * (`fc_image.hp`) and by the W1-1 tests; `fc_png_decode_canvas` wraps it
+ * straight into an fc_canvas. */
+#ifndef FC_PNG_EXT_HP
+#define FC_PNG_EXT_HP
+
+#include <stdint.h>
+#include "../include/fc_png.hp"
+
+typedef struct fc_png_image {
+    uint32_t width;
+    uint32_t height;
+    unsigned char *rgba;      /* RGBA8, straight alpha */
+} fc_png_image;
+
+/* Encode a raw RGBA8 buffer (stride == width * 4). */
+int fc_png_encode_rgba(uint32_t width, uint32_t height, const unsigned char *rgba,
+                       unsigned char **out_bytes, uint32_t *out_len);
+
+/* Decode a PNG file image from memory into RGBA8.  Returns 0 on success. */
+int fc_png_decode(const unsigned char *bytes, uint32_t len, fc_png_image *out);
+void fc_png_image_drop(fc_png_image *img);
+/* Decode into an fc_canvas allocated by this call (free with fc_canvas_drop). */
+int fc_png_decode_canvas(const unsigned char *bytes, uint32_t len, fc_canvas *out);
+/* Read + decode a PNG file from disk into RGBA8. */
+int fc_png_read_file(const char *path, fc_png_image *out);
+
+/* Self-test: prints one line per check, returns 0 on success. */
+int fc_png_selftest(void);
+
+#endif /* FC_PNG_EXT_HP */
