@@ -613,15 +613,18 @@ static int fc_win_fetch(const char *url, unsigned char **out, uint32_t *out_len)
             fc_net_response_drop(&resp);
             return -1;
         }
-        copy = (unsigned char *)malloc((size_t)resp.body_len);
-        if (copy == (unsigned char *)0) {
+        {
+            uint32_t body_len = resp.body_len;
+            copy = (unsigned char *)malloc((size_t)body_len);
+            if (copy == (unsigned char *)0) {
+                fc_net_response_drop(&resp);
+                return -1;
+            }
+            memcpy(copy, resp.body, (size_t)body_len);
             fc_net_response_drop(&resp);
-            return -1;
+            *out = copy;
+            *out_len = body_len;
         }
-        memcpy(copy, resp.body, (size_t)resp.body_len);
-        fc_net_response_drop(&resp);
-        *out = copy;
-        *out_len = resp.body_len;
         return 0;
     }
     if (fc_net_read_file(url, &result, &result_len) != 0 || result == (unsigned char *)0) {

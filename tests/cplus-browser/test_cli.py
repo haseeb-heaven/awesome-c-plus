@@ -21,6 +21,7 @@ ROOT = os.path.dirname(os.path.dirname(HERE))
 APP = os.path.join(ROOT, "apps", "cplus-browser")
 BIN = os.path.join(APP, "bin", "cplus-browser")
 PAGES = os.path.join(HERE, "fixtures", "pages")
+REGRESSIONS = os.path.join(HERE, "fixtures", "regressions")
 HELLO = os.path.join(PAGES, "hello.html")
 
 
@@ -268,6 +269,44 @@ def test_render_css_flag_and_full_page_when_wired():
                      "--viewport", "400x300", "-o", out2)
         assert p2.returncode == 0, p2.stderr
         assert "warning" in p2.stderr
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+
+
+def test_render_svg_degenerate_arc_fixture_does_not_trap():
+    """An SVG arc with huge radii produces non-finite angles; must not trap."""
+    stub = _is_stub()
+    fixture = os.path.join(REGRESSIONS, "svg-degenerate-arc.html")
+    td = tempfile.mkdtemp(prefix="cplus-browser-svgarc-")
+    try:
+        out = os.path.join(td, "arc.png")
+        p = run_cli("render", fixture, "--viewport", "400x300", "-o", out)
+        if stub:
+            assert p.returncode == 3
+            return
+        assert p.returncode == 0, p.stderr
+        assert "floating-point conversion" not in p.stderr
+        w, h = _png_size(out)
+        assert w == 400 and h >= 300, (w, h)
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+
+
+def test_render_numeric_overflow_fixture_does_not_trap():
+    """Out-of-range CSS numbers (z-index, flex-grow) must clamp, not crash."""
+    stub = _is_stub()
+    fixture = os.path.join(REGRESSIONS, "numeric-overflow.html")
+    td = tempfile.mkdtemp(prefix="cplus-browser-num-")
+    try:
+        out = os.path.join(td, "overflow.png")
+        p = run_cli("render", fixture, "--viewport", "800x600", "-o", out)
+        if stub:
+            assert p.returncode == 3
+            return
+        assert p.returncode == 0, p.stderr
+        assert "floating-point conversion" not in p.stderr
+        w, h = _png_size(out)
+        assert w == 800 and h >= 600, (w, h)
     finally:
         shutil.rmtree(td, ignore_errors=True)
 

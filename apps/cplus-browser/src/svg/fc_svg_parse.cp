@@ -1301,8 +1301,12 @@ static int fc_svg_parse_element_at(const char *content, const char *limit, const
             if (fw != (const char *)0) {
                 if (fc_svg_ci_prefix(fw, "bold"))
                     out->font_weight = 700;
-                else
-                    out->font_weight = (int)fc_svg_attr_float(fw, 400.0f);
+                else {
+                    float w = fc_svg_attr_float(fw, 400.0f);
+                    if (!(w >= 1.0f && w <= 1000.0f))
+                        w = 400.0f;
+                    out->font_weight = (int)w;
+                }
             }
         }
         out->style = fc_svg_parse_style(attrs, na, doc);

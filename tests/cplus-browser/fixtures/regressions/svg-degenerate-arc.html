@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Degenerate SVG Arcs</title>
+<style>
+  body { margin: 16px; background: #ffffff; color: #1f2328; font-family: Helvetica, Arial, sans-serif; }
+  svg { width: 200px; height: 120px; }
+</style>
+</head>
+<body>
+  <svg viewBox="0 0 200 120">
+    <path d="M 10 60 A 1e39 1e39 0 0 1 190 60" fill="none" stroke="#333333"/>
+    <path d="M 10 80 A 20 10 0 0 1 60 90" fill="none" stroke="#333333"/>
+  </svg>
+  <p>An arc with out-of-range radii must not poison the path tessellation.</p>
+</body>
+</html>

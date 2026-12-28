@@ -245,15 +245,25 @@ static void fc_svg_rpaint_solid(const fc_svg_rpaint *p, unsigned *r, unsigned *g
 /* rasterizers                                                        */
 /* ------------------------------------------------------------------ */
 
+static int fc_svg_int_of(float v) {
+    if (!isfinite(v))
+        return 0;
+    if (v > 1.0e9f)
+        return 1000000000;
+    if (v < -1.0e9f)
+        return -1000000000;
+    return (int)v;
+}
+
 static void fc_svg_fill_rect_rpaint(fc_canvas *c, fc_rect r, float radius,
                                     const fc_svg_rpaint *p) {
     int x0, y0, x1, y1, py, px;
     if (p->kind == 0 || r.w <= 0.0f || r.h <= 0.0f)
         return;
-    x0 = (int)floorf(r.x);
-    y0 = (int)floorf(r.y);
-    x1 = (int)ceilf(r.x + r.w);
-    y1 = (int)ceilf(r.y + r.h);
+    x0 = fc_svg_int_of(floorf(r.x));
+    y0 = fc_svg_int_of(floorf(r.y));
+    x1 = fc_svg_int_of(ceilf(r.x + r.w));
+    y1 = fc_svg_int_of(ceilf(r.y + r.h));
     if (x0 < 0) x0 = 0;
     if (y0 < 0) y0 = 0;
     if (x1 > (int)c->width) x1 = (int)c->width;
@@ -283,10 +293,10 @@ static void fc_svg_fill_ellipse(fc_canvas *c, float cx, float cy, float rx, floa
     int x0, y0, x1, y1, py, px;
     if (p->kind == 0 || rx <= 0.0f || ry <= 0.0f)
         return;
-    x0 = (int)floorf(cx - rx);
-    y0 = (int)floorf(cy - ry);
-    x1 = (int)ceilf(cx + rx);
-    y1 = (int)ceilf(cy + ry);
+    x0 = fc_svg_int_of(floorf(cx - rx));
+    y0 = fc_svg_int_of(floorf(cy - ry));
+    x1 = fc_svg_int_of(ceilf(cx + rx));
+    y1 = fc_svg_int_of(ceilf(cy + ry));
     if (x0 < 0) x0 = 0;
     if (y0 < 0) y0 = 0;
     if (x1 > (int)c->width) x1 = (int)c->width;
@@ -319,10 +329,10 @@ static void fc_svg_stroke_ellipse(fc_canvas *c, float cx, float cy, float rx, fl
     inner_y = ry - width;
     if (inner_y < 0.001f)
         inner_y = 0.001f;
-    x0 = (int)floorf(cx - rx);
-    y0 = (int)floorf(cy - ry);
-    x1 = (int)ceilf(cx + rx);
-    y1 = (int)ceilf(cy + ry);
+    x0 = fc_svg_int_of(floorf(cx - rx));
+    y0 = fc_svg_int_of(floorf(cy - ry));
+    x1 = fc_svg_int_of(ceilf(cx + rx));
+    y1 = fc_svg_int_of(ceilf(cy + ry));
     if (x0 < 0) x0 = 0;
     if (y0 < 0) y0 = 0;
     if (x1 > (int)c->width) x1 = (int)c->width;
@@ -351,7 +361,7 @@ static void fc_svg_draw_line(fc_canvas *c, float x1, float y1, float x2, float y
     float dy = y2 - y1;
     float adx = dx < 0.0f ? -dx : dx;
     float ady = dy < 0.0f ? -dy : dy;
-    int steps = (int)ceilf(adx > ady ? adx : ady);
+    int steps = fc_svg_int_of(ceilf(adx > ady ? adx : ady));
     float half = width * 0.5f;
     int i;
     unsigned cr = 0, cg = 0, cb = 0;
@@ -367,10 +377,10 @@ static void fc_svg_draw_line(fc_canvas *c, float x1, float y1, float x2, float y
         float t = (float)i / (float)steps;
         float x = x1 + dx * t;
         float y = y1 + dy * t;
-        int x0 = (int)floorf(x - half);
-        int y0 = (int)floorf(y - half);
-        int x3 = (int)ceilf(x + half);
-        int y3 = (int)ceilf(y + half);
+        int x0 = fc_svg_int_of(floorf(x - half));
+        int y0 = fc_svg_int_of(floorf(y - half));
+        int x3 = fc_svg_int_of(ceilf(x + half));
+        int y3 = fc_svg_int_of(ceilf(y + half));
         int py, px;
         if (x0 < 0) x0 = 0;
         if (y0 < 0) y0 = 0;
@@ -400,8 +410,8 @@ static void fc_svg_fill_polygon(fc_canvas *c, const float *pts, int n, const fc_
         if (yv > max_y) max_y = yv;
     }
     {
-        int y0 = (int)floorf(min_y);
-        int y1 = (int)ceilf(max_y);
+        int y0 = fc_svg_int_of(floorf(min_y));
+        int y1 = fc_svg_int_of(ceilf(max_y));
         if (y0 < 0) y0 = 0;
         if (y1 > (int)c->height) y1 = (int)c->height;
         for (y = y0; y < y1; y++) {
@@ -429,8 +439,8 @@ static void fc_svg_fill_polygon(fc_canvas *c, const float *pts, int n, const fc_
                 xs[j + 1] = key;
             }
             for (i = 0; i + 1 < count; i += 2) {
-                int x0 = (int)floorf(xs[i]);
-                int x1 = (int)ceilf(xs[i + 1]);
+                int x0 = fc_svg_int_of(floorf(xs[i]));
+                int x1 = fc_svg_int_of(ceilf(xs[i + 1]));
                 int x;
                 if (x0 < 0) x0 = 0;
                 if (x1 > (int)c->width) x1 = (int)c->width;
@@ -457,6 +467,8 @@ typedef struct fc_svg_ptbuf {
 } fc_svg_ptbuf;
 
 static int fc_svg_pt_push(fc_svg_ptbuf *b, float x, float y) {
+    if (!isfinite(x) || !isfinite(y))
+        return 0;
     if (b->count * 2 + 2 > b->cap) {
         int ncap = b->cap == 0 ? 32 : b->cap * 2;
         float *grown = (float *)realloc(b->pts, (size_t)ncap * 2u * sizeof(float));
@@ -476,9 +488,16 @@ static float fc_svg_vec_angle(float ux, float uy, float vx, float vy) {
     double len = sqrt((double)(ux * ux + uy * uy) * (double)(vx * vx + vy * vy));
     double cross = (double)ux * (double)vy - (double)uy * (double)vx;
     double ang;
-    if (len == 0.0)
+    if (!(len > 0.0))
         return 0.0f;
-    ang = acos(dot / len);
+    {
+        double ratio = dot / len;
+        if (ratio > 1.0)
+            ratio = 1.0;
+        else if (ratio < -1.0)
+            ratio = -1.0;
+        ang = acos(ratio);
+    }
     if (cross < 0.0)
         ang = -ang;
     return (float)ang;
@@ -500,7 +519,8 @@ static void fc_svg_arc_points(fc_svg_ptbuf *b, float x0, float y0, const fc_svg_
     float y1p = -sinp * dx2 + cosp * dy2;
     float lambda, sign, sq, coef, cxp, cyp, cx, cy, theta1, dtheta;
     int i, segs;
-    if (rx == 0.0f || ry == 0.0f) {
+    if (!isfinite(rx) || !isfinite(ry) || !isfinite(x0) || !isfinite(y0) || !isfinite(x2) ||
+        !isfinite(y2) || !isfinite(phi) || rx == 0.0f || ry == 0.0f) {
         fc_svg_pt_push(b, x2, y2);
         return;
     }
@@ -531,7 +551,11 @@ static void fc_svg_arc_points(fc_svg_ptbuf *b, float x0, float y0, const fc_svg_
         dtheta -= (float)(2.0 * M_PI);
     else if (sweep && dtheta < 0.0f)
         dtheta += (float)(2.0 * M_PI);
-    segs = (int)ceilf((dtheta < 0.0f ? -dtheta : dtheta) / (float)(M_PI / 16.0));
+    if (!isfinite(theta1))
+        theta1 = 0.0f;
+    if (!isfinite(dtheta))
+        dtheta = 0.0f;
+    segs = fc_svg_int_of(ceilf((dtheta < 0.0f ? -dtheta : dtheta) / (float)(M_PI / 16.0)));
     if (segs < 2)
         segs = 2;
     if (segs > 64)
@@ -1004,10 +1028,10 @@ void fc_svg_render_element(fc_canvas *canvas, const fc_svg_doc *doc, const fc_sv
                 float ph = fs;
                 float bx = cx;
                 float by = baseline - ph;
-                int x0 = (int)floorf(bx);
-                int y0 = (int)floorf(by);
-                int x1 = (int)ceilf(bx + pw);
-                int y1 = (int)ceilf(by + ph);
+                int x0 = fc_svg_int_of(floorf(bx));
+                int y0 = fc_svg_int_of(floorf(by));
+                int x1 = fc_svg_int_of(ceilf(bx + pw));
+                int y1 = fc_svg_int_of(ceilf(by + ph));
                 int px, py;
                 if (x0 < 0) x0 = 0;
                 if (y0 < 0) y0 = 0;
