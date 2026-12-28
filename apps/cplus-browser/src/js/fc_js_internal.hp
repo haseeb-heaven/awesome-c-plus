@@ -103,7 +103,11 @@ enum {
     ND_CASE,
     ND_LABEL,
     ND_PROP,
-    ND_SPREAD
+    ND_SPREAD,
+    ND_CLASS,
+    ND_SUPER,
+    ND_AWAIT,
+    ND_REGEX
 };
 
 enum {
@@ -130,7 +134,8 @@ enum {
     TK_STR,
     TK_IDENT,
     TK_PUNC,
-    TK_TSTR
+    TK_TSTR,
+    TK_REGEX
 };
 
 typedef struct fc_js_node fc_js_node;
@@ -177,6 +182,16 @@ struct fc_js_object {
     fc_js_value prim;
     char *err_msg;
     uint32_t bound_fn;
+    char *re_pattern;
+    char *re_translated;
+    int re_flags_bits;
+    void *re_compiled;
+    int promise_state;
+    fc_js_value promise_result;
+    fc_js_value promise_reactions;
+    fc_js_node *class_node;
+    uint32_t class_parent_ctor;
+    uint32_t class_parent_proto;
 };
 
 typedef struct fc_js_var {
@@ -220,7 +235,10 @@ struct fc_js_node {
     fc_js_node *d;
     fc_js_nodelist list;
     char **params;
+    fc_js_node **param_defaults;
+    fc_js_node **param_patterns;
     uint32_t param_count;
+    uint32_t param_cap;
     char *name;
     fc_js_tplpart *tparts;
     uint32_t tpart_count;
@@ -267,6 +285,31 @@ typedef struct fc_js_host_hooks {
     void (*console_write)(void *ctx, fc_js_vm *vm, int level,
                           const char *msg);
 } fc_js_host_hooks;
+
+typedef struct fcjs_microtask {
+    int kind;
+    fc_js_value fn;
+    fc_js_value this_val;
+    fc_js_value args[4];
+    uint32_t argc;
+    fc_js_value promise;
+    fc_js_value next_promise;
+    int is_reject;
+    fc_js_value value;
+    struct fcjs_microtask *next;
+} fcjs_microtask;
+
+typedef struct fcjs_timer {
+    int id;
+    int64_t due_ms;
+    int64_t interval_ms;
+    int cleared;
+    int64_t seq;
+    fc_js_value fn;
+    fc_js_value args[4];
+    uint32_t argc;
+    struct fcjs_timer *next;
+} fcjs_timer;
 
 struct fc_js_vm {
     fc_js_host *host;
@@ -317,6 +360,22 @@ struct fc_js_vm {
     const char *filename;
     uint64_t rng_state;
     int steps;
+    int cur_line;
+    uint32_t proto_promise;
+    uint32_t ctor_promise;
+    fc_js_value symbol_iterator;
+    uint32_t sym_counter;
+    fcjs_microtask *micro_head;
+    fcjs_microtask *micro_tail;
+    fcjs_timer *timers;
+    int timer_seq;
+    void *cur_coro;
+    void **coro_table;
+    uint32_t coro_count;
+    uint32_t coro_cap;
+    fc_js_arena **arenas;
+    uint32_t arena_count;
+    uint32_t arena_cap;
 };
 
 char * CPLUS_NULLABLE fcjs_dupstr(const char *s);
@@ -559,5 +618,48 @@ fc_js_value fcjs_json_parse(fc_js_vm *vm, const char *src, uint32_t len);
 
 /* Hook registration used by fc_bindings. */
 void fcjs_set_host_hooks(fc_js_vm *vm, const fc_js_host_hooks *hooks);
+
+/* ---- RegExp ---- */
+typedef struct fcjs_rematch {
+    int matched;
+    uint32_t start;
+    uint32_t end;
+    uint32_t gstart[32];
+    uint32_t gend[32];
+    uint32_t ngroups;
+} fcjs_rematch;
+
+fc_js_value fcjs_new_regexp(fc_js_vm *vm, const char *pat, uint32_t plen, int flags_bits);
+int fcjs_is_regexp(fc_js_vm *vm, fc_js_value v);
+void fcjs_regexp_drop_obj(fc_js_object *o);
+int fcjs_regexp_match_at(fc_js_vm *vm, fc_js_value re, const char *str, uint32_t len,
+                         uint32_t start, fcjs_rematch *out);
+void fcjs_init_regexp(fc_js_vm *vm);
+fc_js_value fcjs_str_match(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value fcjs_str_search(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac);
+fc_js_value fcjs_str_replace_regex(fc_js_vm *vm, fc_js_value t, fc_js_value re, fc_js_value repl, int force_all);
+fc_js_value fcjs_str_split_regex(fc_js_vm *vm, fc_js_value t, fc_js_value re, uint32_t limit);
+
+/* ---- Promises / microtasks / timers / async ---- */
+fc_js_value fcjs_new_promise(fc_js_vm *vm);
+void fcjs_promise_settle(fc_js_vm *vm, fc_js_value promise, fc_js_value value, int is_reject);
+void fcjs_enqueue_call(fc_js_vm *vm, fc_js_value fn, fc_js_value this_val, fc_js_value *args, uint32_t argc);
+int fcjs_run_microtasks(fc_js_vm *vm);
+fc_js_value fcjs_await_value(fc_js_vm *vm, fc_js_value v);
+fc_js_value fcjs_async_call(fc_js_vm *vm, uint32_t fn_id, fc_js_value this_val, fc_js_value *args, uint32_t argc);
+void fcjs_init_promise(fc_js_vm *vm);
+void fcjs_timers_drop(fc_js_vm *vm);
+fc_js_value fcjs_make_bound_native(fc_js_vm *vm, fc_js_native_fn fn, fc_js_value this_val, const char *name);
+void fcjs_report_exception(fc_js_vm *vm, const char *where);
+int fcjs_drain_impl(fc_js_vm *vm, int64_t budget_ms);
+fc_js_value fcjs_exec_function_body(fc_js_vm *vm, uint32_t fn_id, fc_js_value this_val, fc_js_value *args, uint32_t argc);
+fc_js_value fcjs_promise_resolve_value(fc_js_vm *vm, fc_js_value v);
+fc_js_value fcjs_json_promise(fc_js_vm *vm, fc_js_value text);
+int fcjs_is_callable(fc_js_vm *vm, fc_js_value v);
+int64_t fcjs_now_ms(void);
+void fcjs_init_globals_extras(fc_js_vm *vm);
+
+/* keep an arena alive for the VM lifetime (deferred callbacks) */
+void fcjs_vm_keep_arena(fc_js_vm *vm, fc_js_arena *a);
 
 #endif /* FC_JS_INTERNAL_HP */

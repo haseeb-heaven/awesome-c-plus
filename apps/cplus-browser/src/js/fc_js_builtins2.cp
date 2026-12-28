@@ -1015,6 +1015,58 @@ static fc_js_value global_decodeuricomponent(fc_js_vm *vm, fc_js_value t, fc_js_
     }
 }
 
+static fc_js_value global_symbol_fn(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac) {
+    uint32_t sid = fcjs_to_string_id(vm, arg_at(a, ac, 0));
+    const char *d = fcjs_str_data(vm, sid);
+    uint32_t dl = fcjs_str_len(vm, sid);
+    char buf[128];
+    uint32_t id;
+    (void)t;
+    vm->sym_counter++;
+    snprintf(buf, sizeof(buf), "@@sym#%u#", (unsigned)vm->sym_counter);
+    {
+        uint32_t bl = (uint32_t)strlen(buf);
+        if (dl > 60u) dl = 60u;
+        memcpy(buf + bl, d, dl);
+        buf[bl + dl] = '\0';
+        id = fcjs_intern_cstr(vm, buf);
+    }
+    return FCJS_TAG_SYMBOL | (fc_js_value)id;
+}
+
+static fc_js_value ev_prevent_default(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac) {
+    fc_js_value cancel = fcjs_get_prop_cstr(vm, t, "cancelable");
+    (void)a; (void)ac;
+    if (fcjs_is_undef(cancel) || fcjs_truthy(vm, cancel))
+        fcjs_set_prop_cstr(vm, t, "defaultPrevented", fcjs_bool(1));
+    return fcjs_undef();
+}
+
+static fc_js_value ev_stop_propagation(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac) {
+    (void)a; (void)ac;
+    fcjs_set_prop_cstr(vm, t, "__stopped", fcjs_bool(1));
+    return fcjs_undef();
+}
+
+static fc_js_value global_event_fn(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac) {
+    fc_js_value ev = fcjs_new_object(vm);
+    uint32_t oid = fcjs_obj_id_of(ev);
+    fcjs_def_prop(vm, oid, "preventDefault", fcjs_new_native(vm, "preventDefault", ev_prevent_default));
+    fcjs_def_prop(vm, oid, "stopPropagation", fcjs_new_native(vm, "stopPropagation", ev_stop_propagation));
+    fcjs_def_prop(vm, oid, "stopImmediatePropagation", fcjs_new_native(vm, "stopImmediatePropagation", ev_stop_propagation));
+    fcjs_def_prop(vm, oid, "type", arg_at(a, ac, 0));
+    {
+        fc_js_value opts = arg_at(a, ac, 1);
+        fc_js_value b = fcjs_get_prop_cstr(vm, opts, "bubbles");
+        fc_js_value c = fcjs_get_prop_cstr(vm, opts, "cancelable");
+        fcjs_def_prop(vm, oid, "bubbles", fcjs_bool(fcjs_truthy(vm, b)));
+        fcjs_def_prop(vm, oid, "cancelable", fcjs_bool(fcjs_truthy(vm, c)));
+    }
+    fcjs_def_prop(vm, oid, "defaultPrevented", fcjs_bool(0));
+    (void)t;
+    return ev;
+}
+
 /* ---- init -------------------------------------------------------------- */
 
 static fc_js_value new_ctor(fc_js_vm *vm, const char *name, fc_js_native_fn fn, uint32_t proto) {
@@ -1118,6 +1170,8 @@ void fcjs_init_builtins(fc_js_vm *vm) {
     def_method(vm, vm->proto_string, "padEnd", str_padend);
     def_method(vm, vm->proto_string, "concat", str_concat);
     def_method(vm, vm->proto_string, "at", str_at);
+    def_method(vm, vm->proto_string, "match", fcjs_str_match);
+    def_method(vm, vm->proto_string, "search", fcjs_str_search);
     def_method(vm, vm->proto_string, "toString", str_tostring);
     def_method(vm, vm->proto_string, "valueOf", str_tostring);
 
@@ -1166,6 +1220,9 @@ void fcjs_init_builtins(fc_js_vm *vm) {
     c = new_ctor(vm, "Date", native_date_ctor, vm->proto_date);
     vm->ctor_date = fcjs_obj_id_of(c);
     fcjs_def_prop(vm, vm->ctor_date, "now", fcjs_new_native(vm, "now", date_now));
+
+    /* RegExp */
+    fcjs_init_regexp(vm);
 
     /* Math */
     math_obj = fcjs_new_object(vm);
@@ -1230,6 +1287,18 @@ void fcjs_init_builtins(fc_js_vm *vm) {
     fcjs_global_set(vm, "encodeURIComponent", fcjs_new_native(vm, "encodeURIComponent", global_encodeuricomponent));
     fcjs_global_set(vm, "decodeURIComponent", fcjs_new_native(vm, "decodeURIComponent", global_decodeuricomponent));
     fcjs_global_set(vm, "setTimeout", fcjs_new_native(vm, "setTimeout", global_settimeout));
+    fcjs_init_promise(vm);
+    {
+        fc_js_value sym_fn = fcjs_new_native(vm, "Symbol", global_symbol_fn);
+        fc_js_value iter_sym = FCJS_TAG_SYMBOL | (fc_js_value)fcjs_intern_cstr(vm, "@@iterator");
+        fcjs_def_prop(vm, fcjs_obj_id_of(sym_fn), "iterator", iter_sym);
+        vm->symbol_iterator = iter_sym;
+        fcjs_global_set(vm, "Symbol", sym_fn);
+        {
+            fc_js_value ev = fcjs_new_native(vm, "Event", global_event_fn);
+            fcjs_global_set(vm, "Event", ev);
+        }
+    }
     (void)g;
 }
 
@@ -1321,6 +1390,8 @@ void fc_js_vm_drop(fc_js_vm *vm) {
         fc_js_object *o = vm->objects[i];
         if (o == (fc_js_object *)0)
             continue;
+        if (o->kind == JSO_REGEXP)
+            fcjs_regexp_drop_obj(o);
         fcjs_zone_drop(o->props);
         fcjs_zone_drop(o->items);
         fcjs_zone_drop(o->fn_name);
@@ -1331,50 +1402,89 @@ void fc_js_vm_drop(fc_js_vm *vm) {
     fcjs_zone_drop(vm->objects);
     if (vm->global_env != (fc_js_env *)0)
         fcjs_env_drop(vm->global_env);
+    if (vm->arenas != (fc_js_arena **)0) {
+        uint32_t ai;
+        for (ai = 0; ai < vm->arena_count; ai++) {
+            if (vm->arenas[ai] != (fc_js_arena *)0) {
+                fcjs_arena_drop(vm->arenas[ai]);
+                fcjs_zone_drop(vm->arenas[ai]);
+            }
+        }
+        fcjs_zone_drop(vm->arenas);
+    }
+    if (vm->coro_table != (void **)0)
+        fcjs_zone_drop(vm->coro_table);
+    fcjs_timers_drop(vm);
     fcjs_zone_drop(vm);
+}
+
+void fcjs_vm_keep_arena(fc_js_vm *vm, fc_js_arena *a) {
+    if (vm == (fc_js_vm *)0 || a == (fc_js_arena *)0)
+        return;
+    if (vm->arena_count >= vm->arena_cap) {
+        uint32_t ncap = vm->arena_cap == 0u ? 16u : vm->arena_cap * 2u;
+        fc_js_arena **na = (fc_js_arena **)fcjs_zone_grow(vm->arenas, ncap * (uint32_t)sizeof(fc_js_arena *));
+        if (na == (fc_js_arena **)0)
+            return;
+        vm->arenas = na;
+        vm->arena_cap = ncap;
+    }
+    vm->arenas[vm->arena_count++] = a;
 }
 
 int fc_js_eval(fc_js_vm *vm, const char *source, uint32_t len, const char *filename,
                fc_js_value *out_result) {
-    fc_js_arena arena;
+    fc_js_arena *arena;
     fc_js_node *program = (fc_js_node *)0;
     char err[256];
     fc_js_value result;
     if (vm == (fc_js_vm *)0 || source == (const char *)0)
         return -1;
-    fcjs_arena_init(&arena);
+    arena = (fc_js_arena *)fcjs_zone_get0((uint32_t)sizeof(fc_js_arena));
+    if (arena == (fc_js_arena *)0)
+        return -1;
+    fcjs_arena_init(arena);
     vm->filename = filename;
-    program = fcjs_parse(vm, source, len, &arena, err, sizeof(err));
+    vm->cur_line = 1;
+    program = fcjs_parse(vm, source, len, arena, err, sizeof(err));
     if (program == (fc_js_node *)0) {
         fprintf(stderr, "SyntaxError: %s%s%s\n", err,
                 filename != (const char *)0 ? " in " : "",
                 filename != (const char *)0 ? filename : "");
-        fcjs_arena_drop(&arena);
+        fcjs_arena_drop(arena);
+        fcjs_zone_drop(arena);
         if (out_result != (fc_js_value *)0)
             *out_result = fcjs_undef();
         return 1;
     }
+    fcjs_vm_keep_arena(vm, arena);
     vm->has_exc = 0;
     vm->ctrl = CTRL_NONE;
     result = fcjs_eval_program(vm, program, vm->global_env);
     if (vm->has_exc) {
         uint32_t sid = fcjs_to_string_id(vm, vm->exc_value);
-        fprintf(stderr, "Uncaught %s\n", fcjs_str_data(vm, sid));
+        fprintf(stderr, "Uncaught %s", fcjs_str_data(vm, sid));
+        if (filename != (const char *)0)
+            fprintf(stderr, " at %s:%d", filename, vm->cur_line > 0 ? vm->cur_line : 1);
+        else
+            fprintf(stderr, " (line %d)", vm->cur_line > 0 ? vm->cur_line : 1);
+        fprintf(stderr, "\n");
         vm->has_exc = 0;
-        fcjs_arena_drop(&arena);
+        vm->exc_value = fcjs_undef();
+        vm->ctrl = CTRL_NONE;
         if (out_result != (fc_js_value *)0)
             *out_result = fcjs_undef();
         return 1;
     }
     if (out_result != (fc_js_value *)0)
         *out_result = result;
-    fcjs_arena_drop(&arena);
     return 0;
 }
 
 int fc_js_drain(fc_js_vm *vm, int64_t deadline_ms) {
-    (void)vm;
-    (void)deadline_ms;
+    if (vm == (fc_js_vm *)0)
+        return 0;
+    fcjs_drain_impl(vm, deadline_ms);
     return 0;
 }
 

@@ -147,6 +147,9 @@ static fc_js_node *parse_statement(fcjs_parser *p);
 static fc_js_node *parse_block(fcjs_parser *p);
 static fc_js_node *parse_function_node(fcjs_parser *p, int is_arrow);
 static fc_js_node *parse_primary_chain(fcjs_parser *p);
+static fc_js_node *parse_pattern(fcjs_parser *p);
+static fc_js_node *parse_class_node(fcjs_parser *p, int is_decl);
+static fc_js_node *parse_unary(fcjs_parser *p);
 
 static void semicolon(fcjs_parser *p) {
     if (eat_p(p, ";"))
@@ -249,15 +252,41 @@ static fc_js_node *mk_ident_node(fcjs_parser *p, const char *s, uint32_t len) {
     return n;
 }
 
+static void fn_push_param(fcjs_parser *p, fc_js_node *fn, char *name,
+                          fc_js_node *pattern, fc_js_node *def) {
+    if (fn->param_count >= fn->param_cap) {
+        uint32_t ncap = fn->param_cap == 0u ? 4u : fn->param_cap * 2u;
+        char **np = (char **)fcjs_arena_alloc(p->arena, ncap * (uint32_t)sizeof(char *));
+        fc_js_node **nd = (fc_js_node **)0;
+        fc_js_node **nt = (fc_js_node **)0;
+        if (np == (char **)0) { perr(p, "out of memory"); return; }
+        if (fn->params != (char **)0)
+            memcpy(np, fn->params, (size_t)fn->param_count * sizeof(char *));
+        nd = (fc_js_node **)fcjs_arena_alloc(p->arena, ncap * (uint32_t)sizeof(fc_js_node *));
+        if (nd == (fc_js_node **)0) { perr(p, "out of memory"); return; }
+        if (fn->param_defaults != (fc_js_node **)0)
+            memcpy(nd, fn->param_defaults, (size_t)fn->param_count * sizeof(fc_js_node *));
+        nt = (fc_js_node **)fcjs_arena_alloc(p->arena, ncap * (uint32_t)sizeof(fc_js_node *));
+        if (nt == (fc_js_node **)0) { perr(p, "out of memory"); return; }
+        if (fn->param_patterns != (fc_js_node **)0)
+            memcpy(nt, fn->param_patterns, (size_t)fn->param_count * sizeof(fc_js_node *));
+        fn->params = np;
+        fn->param_defaults = nd;
+        fn->param_patterns = nt;
+        fn->param_cap = ncap;
+    }
+    fn->params[fn->param_count] = name;
+    fn->param_defaults[fn->param_count] = def;
+    fn->param_patterns[fn->param_count] = pattern;
+    fn->param_count++;
+}
+
 static void parse_params(fcjs_parser *p, fc_js_node *fn) {
-    uint32_t cap = 0;
     if (!expect_p(p, "("))
         return;
     while (!p->failed && !is_p(p, ")")) {
         uint32_t len = 0;
-        char *name;
         if (eat_p(p, "...")) {
-            /* rest parameter: recorded with a leading "..." marker */
             char *inner = parse_name(p, &len);
             char *rest;
             if (inner == (char *)0) return;
@@ -265,39 +294,160 @@ static void parse_params(fcjs_parser *p, fc_js_node *fn) {
             if (rest == (char *)0) { perr(p, "out of memory"); return; }
             rest[0] = '.'; rest[1] = '.'; rest[2] = '.'; rest[3] = '\0';
             memcpy(rest + 3, inner, len + 1u);
-            if (fn->param_count >= cap) {
-                uint32_t ncap = cap == 0u ? 4u : cap * 2u;
-                char **np = (char **)fcjs_arena_alloc(p->arena, ncap * (uint32_t)sizeof(char *));
-                if (np == (char **)0) { perr(p, "out of memory"); return; }
-                if (fn->params != (char **)0)
-                    memcpy(np, fn->params, (size_t)fn->param_count * sizeof(char *));
-                fn->params = np;
-                cap = ncap;
-            }
-            fn->params[fn->param_count++] = rest;
+            fn_push_param(p, fn, rest, (fc_js_node *)0, (fc_js_node *)0);
             break;
         }
-        name = parse_name(p, &len);
-        if (name == (char *)0) return;
-        if (fn->param_count >= cap) {
-            uint32_t ncap = cap == 0u ? 4u : cap * 2u;
-            char **np = (char **)fcjs_arena_alloc(p->arena, ncap * (uint32_t)sizeof(char *));
-            if (np == (char **)0) { perr(p, "out of memory"); return; }
-            if (fn->params != (char **)0)
-                memcpy(np, fn->params, (size_t)fn->param_count * sizeof(char *));
-            fn->params = np;
-            cap = ncap;
-        }
-        fn->params[fn->param_count++] = name;
-        if (is_p(p, "=")) {
-            /* default value: parsed and discarded (callers pass explicit args) */
-            p->i++;
-            parse_assignment(p);
+        {
+            fc_js_node *pattern = (fc_js_node *)0;
+            fc_js_node *def = (fc_js_node *)0;
+            char * CPLUS_NULLABLE name = (char *)0;
+            if (is_p(p, "[") || is_p(p, "{")) {
+                pattern = parse_pattern(p);
+            } else {
+                name = parse_name(p, &len);
+                if (name == (char *)0) return;
+            }
+            if (is_p(p, "=")) {
+                p->i++;
+                def = parse_assignment(p);
+            }
+            fn_push_param(p, fn, name, pattern, def);
         }
         if (!eat_p(p, ","))
             break;
     }
     expect_p(p, ")");
+}
+
+static fc_js_node *parse_pattern(fcjs_parser *p) {
+    fc_js_node *target;
+    if (is_p(p, "[")) {
+        p->i++;
+        target = nnew(p, ND_ARRAY);
+        if (target == (fc_js_node *)0) return (fc_js_node *)0;
+        while (!p->failed && !is_p(p, "]")) {
+            fc_js_node *el;
+            if (is_p(p, ",")) {
+                p->i++;
+                nlist_add(p, &target->list, nnew(p, ND_UNDEFINED));
+                continue;
+            }
+            if (eat_p(p, "...")) {
+                el = nnew(p, ND_SPREAD);
+                if (el != (fc_js_node *)0) el->a = parse_pattern(p);
+            } else {
+                el = parse_pattern(p);
+            }
+            nlist_add(p, &target->list, el);
+            if (!eat_p(p, ","))
+                break;
+        }
+        expect_p(p, "]");
+    } else if (is_p(p, "{")) {
+        p->i++;
+        target = nnew(p, ND_OBJECT);
+        if (target == (fc_js_node *)0) return (fc_js_node *)0;
+        while (!p->failed && !is_p(p, "}")) {
+            fc_js_node *prop = nnew(p, ND_PROP);
+            if (prop == (fc_js_node *)0) return (fc_js_node *)0;
+            if (eat_p(p, "...")) {
+                prop->flags = 8;
+                prop->b = parse_pattern(p);
+                nlist_add(p, &target->list, prop);
+                if (!eat_p(p, ","))
+                    break;
+                continue;
+            }
+            if (is_p(p, "[")) {
+                p->i++;
+                prop->a = parse_assignment(p);
+                expect_p(p, "]");
+                prop->flags = 1;
+                if (eat_p(p, ":")) {
+                    prop->b = parse_pattern(p);
+                } else {
+                    prop->b = (fc_js_node *)0;
+                }
+            } else {
+                uint32_t klen = 0;
+                char * CPLUS_NULLABLE key = (char *)0;
+                if (pk(p)->kind == TK_STR) {
+                    key = arena_dup(p, pk(p)->str, pk(p)->len);
+                    klen = pk(p)->len;
+                    p->i++;
+                } else if (pk(p)->kind == TK_NUM) {
+                    char nbuf[32];
+                    snprintf(nbuf, sizeof(nbuf), "%.15g", pk(p)->num);
+                    key = arena_dup(p, nbuf, (uint32_t)strlen(nbuf));
+                    klen = (uint32_t)strlen(nbuf);
+                    p->i++;
+                } else {
+                    key = parse_name(p, &klen);
+                }
+                if (key == (char *)0) return target;
+                prop->str = key;
+                prop->slen = klen;
+                if (eat_p(p, ":")) {
+                    prop->b = parse_pattern(p);
+                } else {
+                    fc_js_node *id = mk_ident_node(p, key, klen);
+                    if (is_p(p, "=")) {
+                        fc_js_node *asg;
+                        p->i++;
+                        asg = nnew(p, ND_ASSIGN);
+                        if (asg != (fc_js_node *)0) {
+                            asg->a = id;
+                            asg->b = parse_assignment(p);
+                        }
+                        prop->b = asg;
+                        prop->flags |= 16;
+                    } else {
+                        prop->b = id;
+                        prop->flags |= 16;
+                    }
+                    if (is_p(p, "=")) {
+                        fc_js_node *asg;
+                        p->i++;
+                        asg = nnew(p, ND_ASSIGN);
+                        if (asg != (fc_js_node *)0) {
+                            asg->a = prop->b;
+                            asg->b = parse_assignment(p);
+                        }
+                        prop->b = asg;
+                    }
+                }
+            }
+            if (prop->b != (fc_js_node *)0 && is_p(p, "=") && prop->b->kind != ND_ASSIGN) {
+                fc_js_node *asg;
+                p->i++;
+                asg = nnew(p, ND_ASSIGN);
+                if (asg != (fc_js_node *)0) {
+                    asg->a = prop->b;
+                    asg->b = parse_assignment(p);
+                }
+                prop->b = asg;
+            }
+            nlist_add(p, &target->list, prop);
+            if (!eat_p(p, ","))
+                break;
+        }
+        expect_p(p, "}");
+    } else {
+        uint32_t len = 0;
+        char *name = parse_name(p, &len);
+        if (name == (char *)0) return (fc_js_node *)0;
+        target = mk_ident_node(p, name, len);
+    }
+    if (is_p(p, "=")) {
+        fc_js_node *asg = nnew(p, ND_ASSIGN);
+        p->i++;
+        if (asg != (fc_js_node *)0) {
+            asg->a = target;
+            asg->b = parse_assignment(p);
+            return asg;
+        }
+    }
+    return target;
 }
 
 static fc_js_node *parse_function_node(fcjs_parser *p, int is_arrow) {
@@ -343,6 +493,89 @@ static fc_js_node *parse_function_node(fcjs_parser *p, int is_arrow) {
     return fn;
 }
 
+static fc_js_node *parse_class_node(fcjs_parser *p, int is_decl) {
+    fc_js_node *c = nnew(p, is_decl ? ND_CLASS : ND_CLASS);
+    if (c == (fc_js_node *)0) return (fc_js_node *)0;
+    if (is_decl) c->flags |= 1;
+    if (pk(p)->kind == TK_IDENT && !is_kw(p, "extends") && !is_p(p, "{")) {
+        uint32_t len = 0;
+        c->name = parse_name(p, &len);
+    }
+    if (eat_kw(p, "extends")) {
+        c->a = parse_unary(p);
+    }
+    if (!expect_p(p, "{"))
+        return c;
+    while (!p->failed && !is_p(p, "}") && pk(p)->kind != TK_EOF) {
+        int is_static = 0;
+        int is_get = 0;
+        int is_set = 0;
+        int is_async = 0;
+        fc_js_node *prop = nnew(p, ND_PROP);
+        if (prop == (fc_js_node *)0) return c;
+        if (eat_p(p, ";"))
+            continue;
+        if (is_kw(p, "static") && !is_p_at(p, 1, "(")) {
+            p->i++;
+            is_static = 1;
+        }
+        if (is_kw(p, "async") && !is_p_at(p, 1, "(")) {
+            p->i++;
+            is_async = 1;
+        }
+        if ((is_kw(p, "get") || is_kw(p, "set")) &&
+            (pk_at(p, 1)->kind == TK_IDENT || is_p_at(p, 1, "[") ||
+             pk_at(p, 1)->kind == TK_STR || pk_at(p, 1)->kind == TK_NUM)) {
+            is_get = is_kw(p, "get");
+            is_set = !is_get;
+            p->i++;
+        }
+        if (is_p(p, "[")) {
+            p->i++;
+            prop->a = parse_assignment(p);
+            expect_p(p, "]");
+            prop->flags |= 1;
+        } else if (pk(p)->kind == TK_STR) {
+            prop->str = arena_dup(p, pk(p)->str, pk(p)->len);
+            prop->slen = pk(p)->len;
+            p->i++;
+        } else if (pk(p)->kind == TK_NUM) {
+            char nbuf[32];
+            snprintf(nbuf, sizeof(nbuf), "%.15g", pk(p)->num);
+            prop->str = arena_dup(p, nbuf, (uint32_t)strlen(nbuf));
+            prop->slen = (uint32_t)strlen(nbuf);
+            p->i++;
+        } else if (pk(p)->kind == TK_IDENT) {
+            prop->str = arena_dup(p, pk(p)->str, pk(p)->len);
+            prop->slen = pk(p)->len;
+            p->i++;
+        } else {
+            perr(p, "expected class member name");
+            return c;
+        }
+        if (is_static) prop->flags |= 64;
+        if (is_get) prop->flags |= 2;
+        if (is_set) prop->flags |= 4;
+        if (is_p(p, "(")) {
+            prop->b = parse_function_node(p, 0);
+            prop->flags |= 32;
+            if (is_async && prop->b != (fc_js_node *)0)
+                prop->b->flags |= 8;
+        } else if (eat_p(p, "=")) {
+            prop->b = parse_assignment(p);
+            prop->flags |= 128;
+            semicolon(p);
+        } else {
+            prop->b = nnew(p, ND_UNDEFINED);
+            prop->flags |= 128;
+            semicolon(p);
+        }
+        nlist_add(p, &c->list, prop);
+    }
+    expect_p(p, "}");
+    return c;
+}
+
 static fc_js_node *parse_primary(fcjs_parser *p) {
     fc_js_token *t = pk(p);
     fc_js_node *n;
@@ -357,6 +590,16 @@ static fc_js_node *parse_primary(fcjs_parser *p) {
         if (n != (fc_js_node *)0) {
             n->str = arena_dup(p, t->str, t->len);
             n->slen = t->len;
+        }
+        p->i++;
+        return n;
+    }
+    if (t->kind == TK_REGEX) {
+        n = nnew(p, ND_REGEX);
+        if (n != (fc_js_node *)0) {
+            n->str = arena_dup(p, t->str, t->len);
+            n->slen = t->len;
+            n->op = t->tflag;
         }
         p->i++;
         return n;
@@ -448,8 +691,25 @@ static fc_js_node *parse_primary(fcjs_parser *p) {
             return parse_function_node(p, 0);
         }
         if (strcmp(t->str, "class") == 0) {
-            perr(p, "class declarations are not supported");
-            return (fc_js_node *)0;
+            p->i++;
+            return parse_class_node(p, 0);
+        }
+        if (strcmp(t->str, "super") == 0) {
+            p->i++;
+            return nnew(p, ND_SUPER);
+        }
+        if (strcmp(t->str, "await") == 0) {
+            p->i++;
+            n = nnew(p, ND_AWAIT);
+            if (n != (fc_js_node *)0) n->a = parse_unary(p);
+            return n;
+        }
+        if (strcmp(t->str, "async") == 0 && pk_at(p, 1)->kind == TK_IDENT &&
+            strcmp(pk_at(p, 1)->str, "function") == 0) {
+            p->i += 2u;
+            n = parse_function_node(p, 0);
+            if (n != (fc_js_node *)0) n->flags |= 8;
+            return n;
         }
         if (strcmp(t->str, "new") == 0) {
             p->i++;
@@ -731,6 +991,13 @@ static fc_js_node *parse_unary(fcjs_parser *p) {
         n->a = parse_unary(p);
         return n;
     }
+    if (is_kw(p, "await")) {
+        fc_js_node *n = nnew(p, ND_AWAIT);
+        if (n == (fc_js_node *)0) return (fc_js_node *)0;
+        p->i++;
+        n->a = parse_unary(p);
+        return n;
+    }
     if (is_kw(p, "delete")) {
         fc_js_node *n = nnew(p, ND_UNARY);
         if (n == (fc_js_node *)0) return (fc_js_node *)0;
@@ -826,9 +1093,46 @@ static int arrow_ahead(fcjs_parser *p) {
     return 0;
 }
 
+static int arrow_ahead_at(fcjs_parser *p, uint32_t off) {
+    fc_js_token *t = pk_at(p, off);
+    if (t->kind == TK_IDENT && !kw_is_reserved(t) && is_p_at(p, off + 1u, "=>"))
+        return 1;
+    if (is_p_at(p, off, "(")) {
+        uint32_t j = p->i + off;
+        int depth = 0;
+        while (j < p->toks->count) {
+            fc_js_token *u = &p->toks->items[j];
+            if (u->kind == TK_EOF)
+                return 0;
+            if (u->kind == TK_PUNC) {
+                if (strcmp(u->str, "(") == 0) depth++;
+                else if (strcmp(u->str, ")") == 0) {
+                    depth--;
+                    if (depth == 0) {
+                        if (j + 1u < p->toks->count) {
+                            fc_js_token *v = &p->toks->items[j + 1u];
+                            return v->kind == TK_PUNC && strcmp(v->str, "=>") == 0;
+                        }
+                        return 0;
+                    }
+                }
+            }
+            j++;
+        }
+    }
+    return 0;
+}
+
 static fc_js_node *parse_assignment(fcjs_parser *p) {
     fc_js_node *left;
     int op = OP_NONE;
+    if (is_kw(p, "async") && arrow_ahead_at(p, 1u)) {
+        fc_js_node *fn;
+        p->i++;
+        fn = parse_function_node(p, 1);
+        if (fn != (fc_js_node *)0) fn->flags |= 8;
+        return fn;
+    }
     if (arrow_ahead(p)) {
         fc_js_node *fn = parse_function_node(p, 1);
         return fn;
@@ -871,13 +1175,17 @@ static fc_js_node *parse_var_decl(fcjs_parser *p, int kind) {
         uint32_t len = 0;
         char *name;
         if (d == (fc_js_node *)0) return v;
-        if (pk(p)->kind != TK_IDENT) {
-            perr(p, "expected variable name");
-            return v;
+        if (is_p(p, "[") || is_p(p, "{")) {
+            d->a = parse_pattern(p);
+        } else {
+            if (pk(p)->kind != TK_IDENT) {
+                perr(p, "expected variable name");
+                return v;
+            }
+            name = parse_name(p, &len);
+            if (name == (char *)0) return v;
+            d->a = mk_ident_node(p, name, len);
         }
-        name = parse_name(p, &len);
-        if (name == (char *)0) return v;
-        d->a = mk_ident_node(p, name, len);
         if (eat_p(p, "="))
             d->b = parse_assignment(p);
         nlist_add(p, &v->list, d);
@@ -1048,6 +1356,19 @@ static fc_js_node *parse_statement(fcjs_parser *p) {
         v = parse_var_decl(p, kind);
         semicolon(p);
         return v;
+    }
+    if (is_kw(p, "class")) {
+        p->i++;
+        return parse_class_node(p, 1);
+    }
+    if (is_kw(p, "async") && pk_at(p, 1)->kind == TK_IDENT &&
+        strcmp(pk_at(p, 1)->str, "function") == 0) {
+        fc_js_node *fn;
+        p->i += 2u;
+        fn = parse_function_node(p, 0);
+        if (fn != (fc_js_node *)0)
+            fn->flags |= 12;
+        return fn;
     }
     if (is_kw(p, "function")) {
         fc_js_node *fn;

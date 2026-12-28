@@ -89,6 +89,8 @@ static fc_js_value make_function(fc_js_vm *vm, fc_js_node *node, fc_js_env *env,
 
 /* ---- hoisting ---------------------------------------------------------- */
 
+static void hoist_pattern(fc_js_vm *vm, fc_js_env *env, fc_js_node *pat);
+
 static void hoist_stmt(fc_js_vm *vm, fc_js_env *env, fc_js_node *s, fc_js_value this_val) {
     uint32_t i;
     if (s == (fc_js_node *)0)
@@ -106,10 +108,14 @@ static void hoist_stmt(fc_js_vm *vm, fc_js_env *env, fc_js_node *s, fc_js_value 
             for (i = 0; i < s->list.count; i++) {
                 fc_js_node *d = s->list.items[i];
                 if (d != (fc_js_node *)0 && d->a != (fc_js_node *)0) {
-                    uint32_t nid = fcjs_intern(vm, d->a->str, d->a->slen);
-                    fc_js_value tmp = fcjs_undef();
-                    if (!fcjs_env_lookup(env, nid, &tmp))
-                        fcjs_env_define(vm, env, nid, fcjs_undef(), 0);
+                    if (d->a->kind == ND_IDENT) {
+                        uint32_t nid = fcjs_intern(vm, d->a->str, d->a->slen);
+                        fc_js_value tmp = fcjs_undef();
+                        if (!fcjs_env_lookup(env, nid, &tmp))
+                            fcjs_env_define(vm, env, nid, fcjs_undef(), 0);
+                    } else {
+                        hoist_pattern(vm, env, d->a);
+                    }
                 }
             }
         }
@@ -177,6 +183,8 @@ static fc_js_env *func_env_of(fc_js_env *env) {
 }
 
 static uint32_t prop_name_id(fc_js_vm *vm, fc_js_value key) {
+    if (fcjs_is_symbol(key))
+        return fcjs_str_id_of(key);
     if (fcjs_is_number(key)) {
         char buf[48];
         fcjs_value_format_number(fcjs_num_of(key), buf, sizeof(buf));
@@ -392,6 +400,362 @@ static fc_js_value binary_apply(fc_js_vm *vm, int op, fc_js_value l, fc_js_value
     }
 }
 
+
+/* ---- destructuring helpers -------------------------------------------- */
+
+static void bind_pattern_define(fc_js_vm *vm, fc_js_env *env, fc_js_value this_val,
+                                fc_js_node *pat, fc_js_value val, int is_const);
+
+static fc_js_value pattern_item_value(fc_js_vm *vm, fc_js_value container, uint32_t idx) {
+    fc_js_object *o = fcjs_obj_of(vm, container);
+    if (o != (fc_js_object *)0 && o->kind == JSO_ARRAY)
+        return idx < o->length ? o->items[idx] : fcjs_undef();
+    if (fcjs_is_string(container)) {
+        fc_js_string *s = fcjs_string_at(vm, fcjs_str_id_of(container));
+        if (s != (fc_js_string *)0 && idx < s->len)
+            return fcjs_str(vm, s->data + idx, 1u);
+        return fcjs_undef();
+    }
+    if (o != (fc_js_object *)0) {
+        char buf[24];
+        snprintf(buf, sizeof(buf), "%u", idx);
+        return fcjs_get_prop(vm, container, fcjs_intern_cstr(vm, buf));
+    }
+    return fcjs_undef();
+}
+
+static fc_js_value pattern_array_of(fc_js_vm *vm, fc_js_value val) {
+    fc_js_object *o = fcjs_obj_of(vm, val);
+    fc_js_value sym;
+    fc_js_value iter;
+    fc_js_value arr;
+    int guard = 0;
+    if (fcjs_is_string(val))
+        return val;
+    if (o != (fc_js_object *)0 && o->kind == JSO_ARRAY)
+        return val;
+    if (o == (fc_js_object *)0)
+        return val;
+    sym = fcjs_get_prop(vm, val, fcjs_intern_cstr(vm, "@@iterator"));
+    if (vm->has_exc || !fcjs_is_function(vm, sym))
+        return val;
+    iter = fcjs_call(vm, sym, val, (fc_js_value *)0, 0u);
+    if (vm->has_exc)
+        return val;
+    arr = fcjs_new_array(vm);
+    while (guard++ < 4096) {
+        fc_js_value nextfn = fcjs_get_prop_cstr(vm, iter, "next");
+        fc_js_value res;
+        fc_js_value done;
+        if (!fcjs_is_function(vm, nextfn))
+            break;
+        res = fcjs_call(vm, nextfn, iter, (fc_js_value *)0, 0u);
+        if (vm->has_exc)
+            break;
+        done = fcjs_get_prop_cstr(vm, res, "done");
+        if (vm->has_exc || fcjs_truthy(vm, done))
+            break;
+        fcjs_array_push(vm, arr, fcjs_get_prop_cstr(vm, res, "value"));
+    }
+    return arr;
+}
+
+static void bind_pattern_define(fc_js_vm *vm, fc_js_env *env, fc_js_value this_val,
+                                fc_js_node *pat, fc_js_value val, int is_const) {
+    if (pat == (fc_js_node *)0)
+        return;
+    if (pat->kind == ND_IDENT) {
+        if (pat->str != (char *)0)
+            fcjs_env_define(vm, env, fcjs_intern(vm, pat->str, pat->slen), val, is_const);
+        return;
+    }
+    if (pat->kind == ND_ASSIGN) {
+        if (fcjs_is_undef(val)) {
+            val = fcjs_eval_expr(vm, env, this_val, pat->b);
+            if (vm->has_exc) return;
+        }
+        bind_pattern_define(vm, env, this_val, pat->a, val, is_const);
+        return;
+    }
+    if (pat->kind == ND_ARRAY) {
+        uint32_t i, idx = 0u;
+        val = pattern_array_of(vm, val);
+        if (vm->has_exc) return;
+        for (i = 0; i < pat->list.count; i++) {
+            fc_js_node *el = pat->list.items[i];
+            if (el == (fc_js_node *)0)
+                continue;
+            if (el->kind == ND_SPREAD) {
+                fc_js_value rest = fcjs_new_array(vm);
+                while (idx < 4096u) {
+                    fc_js_value v = pattern_item_value(vm, val, idx);
+                    if (fcjs_is_undef(v)) break;
+                    fcjs_array_push(vm, rest, v);
+                    idx++;
+                }
+                bind_pattern_define(vm, env, this_val, el->a, rest, is_const);
+                return;
+            }
+            if (el->kind == ND_UNDEFINED) {
+                idx++;
+                continue;
+            }
+            bind_pattern_define(vm, env, this_val, el, pattern_item_value(vm, val, idx), is_const);
+            idx++;
+        }
+        return;
+    }
+    if (pat->kind == ND_OBJECT) {
+        uint32_t i, j;
+        for (i = 0; i < pat->list.count; i++) {
+            fc_js_node *prop = pat->list.items[i];
+            uint32_t nid;
+            fc_js_value pv;
+            if (prop == (fc_js_node *)0)
+                continue;
+            if (prop->flags & 8) {
+                fc_js_value rest = fcjs_new_object(vm);
+                fc_js_object *vo = fcjs_obj_of(vm, val);
+                if (vo != (fc_js_object *)0) {
+                    for (j = 0; j < vo->prop_count; j++) {
+                        uint32_t nm = vo->props[j].name;
+                        int skip = 0;
+                        uint32_t k;
+                        for (k = 0; k < i; k++) {
+                            fc_js_node *ep = pat->list.items[k];
+                            if (ep != (fc_js_node *)0 && !(ep->flags & 1) && ep->str != (char *)0 &&
+                                fcjs_intern(vm, ep->str, ep->slen) == nm)
+                                skip = 1;
+                        }
+                        if (!skip)
+                            fcjs_def_prop_id(vm, fcjs_obj_id_of(rest), nm, vo->props[j].value);
+                    }
+                }
+                bind_pattern_define(vm, env, this_val, prop->b, rest, is_const);
+                continue;
+            }
+            if (prop->flags & 1) {
+                fc_js_value key = fcjs_eval_expr(vm, env, this_val, prop->a);
+                if (vm->has_exc) return;
+                nid = prop_name_id(vm, key);
+            } else {
+                nid = fcjs_intern(vm, prop->str, prop->slen);
+            }
+            pv = fcjs_get_prop(vm, val, nid);
+            if (vm->has_exc) return;
+            bind_pattern_define(vm, env, this_val, prop->b, pv, is_const);
+        }
+        return;
+    }
+}
+
+static fc_js_value assign_target(fc_js_vm *vm, fc_js_env *env, fc_js_value this_val,
+                                 fc_js_node *target, fc_js_value val);
+
+static void bind_pattern_assign(fc_js_vm *vm, fc_js_env *env, fc_js_value this_val,
+                                fc_js_node *pat, fc_js_value val) {
+    if (pat == (fc_js_node *)0)
+        return;
+    if (pat->kind == ND_IDENT) {
+        fcjs_env_assign(vm, env, fcjs_intern(vm, pat->str, pat->slen), val);
+        return;
+    }
+    if (pat->kind == ND_MEMBER) {
+        assign_target(vm, env, this_val, pat, val);
+        return;
+    }
+    if (pat->kind == ND_ASSIGN) {
+        if (fcjs_is_undef(val)) {
+            val = fcjs_eval_expr(vm, env, this_val, pat->b);
+            if (vm->has_exc) return;
+        }
+        bind_pattern_assign(vm, env, this_val, pat->a, val);
+        return;
+    }
+    if (pat->kind == ND_ARRAY) {
+        uint32_t i, idx = 0u;
+        val = pattern_array_of(vm, val);
+        if (vm->has_exc) return;
+        for (i = 0; i < pat->list.count; i++) {
+            fc_js_node *el = pat->list.items[i];
+            if (el == (fc_js_node *)0) continue;
+            if (el->kind == ND_SPREAD) {
+                fc_js_value rest = fcjs_new_array(vm);
+                while (idx < 4096u) {
+                    fc_js_value v = pattern_item_value(vm, val, idx);
+                    if (fcjs_is_undef(v)) break;
+                    fcjs_array_push(vm, rest, v);
+                    idx++;
+                }
+                bind_pattern_assign(vm, env, this_val, el->a, rest);
+                return;
+            }
+            if (el->kind == ND_UNDEFINED) { idx++; continue; }
+            bind_pattern_assign(vm, env, this_val, el, pattern_item_value(vm, val, idx));
+            idx++;
+        }
+        return;
+    }
+    if (pat->kind == ND_OBJECT) {
+        uint32_t i;
+        for (i = 0; i < pat->list.count; i++) {
+            fc_js_node *prop = pat->list.items[i];
+            uint32_t nid;
+            fc_js_value pv;
+            if (prop == (fc_js_node *)0) continue;
+            if (prop->flags & 1) {
+                fc_js_value key = fcjs_eval_expr(vm, env, this_val, prop->a);
+                if (vm->has_exc) return;
+                nid = prop_name_id(vm, key);
+            } else {
+                nid = fcjs_intern(vm, prop->str, prop->slen);
+            }
+            pv = fcjs_get_prop(vm, val, nid);
+            bind_pattern_assign(vm, env, this_val, prop->b, pv);
+        }
+    }
+}
+
+static void hoist_pattern(fc_js_vm *vm, fc_js_env *env, fc_js_node *pat) {
+    uint32_t i;
+    if (pat == (fc_js_node *)0)
+        return;
+    if (pat->kind == ND_IDENT) {
+        uint32_t nid = fcjs_intern(vm, pat->str, pat->slen);
+        fc_js_value tmp = fcjs_undef();
+        if (!fcjs_env_lookup(env, nid, &tmp))
+            fcjs_env_define(vm, env, nid, fcjs_undef(), 0);
+        return;
+    }
+    if (pat->kind == ND_ASSIGN) {
+        hoist_pattern(vm, env, pat->a);
+        return;
+    }
+    if (pat->kind == ND_ARRAY || pat->kind == ND_OBJECT) {
+        for (i = 0; i < pat->list.count; i++) {
+            fc_js_node *el = pat->list.items[i];
+            if (el == (fc_js_node *)0) continue;
+            if (el->kind == ND_PROP) hoist_pattern(vm, env, el->b);
+            else if (el->kind == ND_SPREAD) hoist_pattern(vm, env, el->a);
+            else hoist_pattern(vm, env, el);
+        }
+    }
+}
+
+static fc_js_value class_eval(fc_js_vm *vm, fc_js_env *env, fc_js_value this_val, fc_js_node *n) {
+    uint32_t parent_ctor = 0u;
+    uint32_t parent_proto = 0u;
+    uint32_t proto_id;
+    uint32_t ctor_id;
+    fc_js_object *co;
+    fc_js_object *po;
+    fc_js_value ctor_val;
+    fc_js_node *ctor_node = (fc_js_node *)0;
+    uint32_t i;
+    if (n->a != (fc_js_node *)0) {
+        fc_js_value sv = fcjs_eval_expr(vm, env, this_val, n->a);
+        if (vm->has_exc) return fcjs_undef();
+        if (!fcjs_is_nullish(sv)) {
+            if (!fcjs_is_function(vm, sv)) {
+                fcjs_type_error(vm, "Class extends value is not a constructor");
+                return fcjs_undef();
+            }
+            parent_ctor = fcjs_obj_id_of(sv);
+            {
+                fc_js_value pv = fcjs_get_prop_cstr(vm, sv, "prototype");
+                if (fcjs_is_object_val(pv))
+                    parent_proto = fcjs_obj_id_of(pv);
+            }
+        }
+    }
+    proto_id = fcjs_new_object_raw(vm, JSO_PLAIN, parent_proto != 0u ? parent_proto : vm->proto_object);
+    ctor_id = fcjs_new_object_raw(vm, JSO_FUNCTION, parent_ctor != 0u ? parent_ctor : vm->proto_function);
+    ctor_val = fcjs_obj_val(ctor_id);
+    for (i = 0; i < n->list.count; i++) {
+        fc_js_node *prop = n->list.items[i];
+        if (prop == (fc_js_node *)0) continue;
+        if ((prop->flags & 32) && !(prop->flags & 64) && !(prop->flags & 2) && !(prop->flags & 4)) {
+            int is_ctor = 0;
+            if (prop->flags & 1) {
+                is_ctor = 0;
+            } else if (prop->str != (char *)0 && strcmp(prop->str, "constructor") == 0) {
+                is_ctor = 1;
+            }
+            if (is_ctor) {
+                ctor_node = prop->b;
+                prop->flags |= 256;
+            }
+        }
+    }
+    co = fcjs_obj_by_id(vm, ctor_id);
+    if (co != (fc_js_object *)0) {
+        co->fn_node = ctor_node;
+        co->closure = env;
+        if (env != (fc_js_env *)0) fcjs_env_retain(env);
+        co->class_node = n;
+        co->class_parent_ctor = parent_ctor;
+        co->class_parent_proto = parent_proto;
+        if (n->name != (char *)0) co->fn_name = fcjs_dupstr(n->name);
+        co->promise_reactions = fcjs_undef();
+    }
+    fcjs_def_prop(vm, proto_id, "constructor", ctor_val);
+    fcjs_def_prop(vm, ctor_id, "prototype", fcjs_obj_val(proto_id));
+    if (n->name != (char *)0)
+        fcjs_def_prop(vm, ctor_id, "name", fcjs_cstr(vm, n->name));
+    po = fcjs_obj_by_id(vm, proto_id);
+    (void)po;
+    for (i = 0; i < n->list.count; i++) {
+        fc_js_node *prop = n->list.items[i];
+        uint32_t target;
+        uint32_t kid;
+        fc_js_value fv;
+        if (prop == (fc_js_node *)0) continue;
+        if (prop->flags & 256) continue;
+        if (prop->flags & 128) {
+            if (prop->flags & 64) {
+                if (prop->flags & 1) {
+                    fc_js_value kv = fcjs_eval_expr(vm, env, this_val, prop->a);
+                    if (vm->has_exc) return fcjs_undef();
+                    kid = prop_name_id(vm, kv);
+                } else {
+                    kid = fcjs_intern(vm, prop->str, prop->slen);
+                }
+                if (prop->b != (fc_js_node *)0) {
+                    fc_js_value v = fcjs_eval_expr(vm, env, this_val, prop->b);
+                    if (vm->has_exc) return fcjs_undef();
+                    fcjs_def_prop_id(vm, ctor_id, kid, v);
+                }
+            }
+            continue;
+        }
+        if (prop->flags & 1) {
+            fc_js_value kv = fcjs_eval_expr(vm, env, this_val, prop->a);
+            if (vm->has_exc) return fcjs_undef();
+            kid = prop_name_id(vm, kv);
+        } else {
+            kid = fcjs_intern(vm, prop->str, prop->slen);
+        }
+        target = (prop->flags & 64) ? ctor_id : proto_id;
+        fv = make_function(vm, prop->b, env, fcjs_undef());
+        {
+            fc_js_object *fo = fcjs_obj_of(vm, fv);
+            if (fo != (fc_js_object *)0) {
+                fo->class_node = n;
+                fo->class_parent_ctor = parent_ctor;
+                fo->class_parent_proto = parent_proto;
+            }
+        }
+        if (prop->flags & 2) {
+            fcjs_def_getter(vm, target, fcjs_str_data(vm, kid), fv);
+        } else if (prop->flags & 4) {
+            fcjs_def_setter(vm, target, fcjs_str_data(vm, kid), fv);
+        } else {
+            fcjs_def_prop_id(vm, target, kid, fv);
+        }
+    }
+    return ctor_val;
+}
+
 /* ---- expression evaluator --------------------------------------------- */
 
 static fc_js_value eval_call(fc_js_vm *vm, fc_js_env *env, fc_js_value this_val, fc_js_node *n);
@@ -401,9 +765,22 @@ static fc_js_value assign_target(fc_js_vm *vm, fc_js_env *env, fc_js_value this_
 fc_js_value fcjs_eval_expr(fc_js_vm *vm, fc_js_env *env, fc_js_value this_val, fc_js_node *n) {
     if (n == (fc_js_node *)0)
         return fcjs_undef();
+    if (n->line > 0)
+        vm->cur_line = n->line;
     switch (n->kind) {
     case ND_NUM:
         return fcjs_num(n->num);
+    case ND_REGEX:
+        return fcjs_new_regexp(vm, n->str != (char *)0 ? n->str : "", n->slen, n->op);
+    case ND_CLASS:
+        return class_eval(vm, env, this_val, n);
+    case ND_AWAIT: {
+        fc_js_value v = fcjs_eval_expr(vm, env, this_val, n->a);
+        if (vm->has_exc) return fcjs_undef();
+        return fcjs_await_value(vm, v);
+    }
+    case ND_SUPER:
+        return fcjs_undef();
     case ND_STR:
         return fcjs_str(vm, n->str, n->slen);
     case ND_TEMPLATE: {
@@ -560,8 +937,14 @@ fc_js_value fcjs_eval_expr(fc_js_vm *vm, fc_js_env *env, fc_js_value this_val, f
     case ND_FUNC:
         return make_function(vm, n, env, this_val);
     case ND_MEMBER: {
-        fc_js_value base = fcjs_eval_expr(vm, env, this_val, n->a);
-        uint32_t nid;
+        fc_js_value base = fcjs_undef();
+        uint32_t nid = 0u;
+        if (n->a != (fc_js_node *)0 && n->a->kind == ND_SUPER) {
+            if (!fcjs_env_lookup(env, fcjs_intern_cstr(vm, "__super_proto__"), &base))
+                base = fcjs_undef();
+        } else {
+            base = fcjs_eval_expr(vm, env, this_val, n->a);
+        }
         if (vm->has_exc) return fcjs_undef();
         if (fcjs_is_nullish(base)) {
             fcjs_type_error(vm, "Cannot read property of undefined or null");
@@ -640,15 +1023,16 @@ fc_js_value fcjs_eval_expr(fc_js_vm *vm, fc_js_env *env, fc_js_value this_val, f
                 rhs = binary_apply(vm, n->op, old, rhs);
                 if (vm->has_exc) return fcjs_undef();
             }
-            if (!fcjs_env_assign(vm, env, nid, rhs)) {
-                /* global assignment handled by env_assign */
-            }
+            fcjs_env_assign(vm, env, nid, rhs);
             return rhs;
         }
-        /* destructuring-ish targets not supported */
         {
             fc_js_value rhs = fcjs_eval_expr(vm, env, this_val, n->b);
-            assign_target(vm, env, this_val, target, rhs);
+            if (vm->has_exc) return fcjs_undef();
+            if (target->kind == ND_ARRAY || target->kind == ND_OBJECT)
+                bind_pattern_assign(vm, env, this_val, target, rhs);
+            else
+                assign_target(vm, env, this_val, target, rhs);
             return rhs;
         }
     }
@@ -825,6 +1209,43 @@ static fc_js_value eval_call(fc_js_vm *vm, fc_js_env *env, fc_js_value this_val,
     fc_js_value args[32];
     uint32_t argc = 0u;
     uint32_t i;
+    if (n->a != (fc_js_node *)0 && n->a->kind == ND_SUPER) {
+        fc_js_value super_ctor = fcjs_undef();
+        if (!fcjs_env_lookup(env, fcjs_intern_cstr(vm, "__super_ctor__"), &super_ctor)) {
+            fcjs_type_error(vm, "super() is only valid in a derived class constructor");
+            return fcjs_undef();
+        }
+        for (i = 0; i < n->list.count && argc < 32u; i++) {
+            args[argc++] = fcjs_eval_expr(vm, env, this_val, n->list.items[i]);
+            if (vm->has_exc) return fcjs_undef();
+        }
+        fcjs_call(vm, super_ctor, this_val, args, argc);
+        return this_val;
+    }
+    if (n->a != (fc_js_node *)0 && n->a->kind == ND_MEMBER &&
+        n->a->a != (fc_js_node *)0 && n->a->a->kind == ND_SUPER) {
+        fc_js_node *m = n->a;
+        fc_js_value super_proto = fcjs_undef();
+        uint32_t nid;
+        if (!fcjs_env_lookup(env, fcjs_intern_cstr(vm, "__super_proto__"), &super_proto)) {
+            fcjs_type_error(vm, "super property access outside a derived class");
+            return fcjs_undef();
+        }
+        if (m->flags & 1) {
+            fc_js_value key = fcjs_eval_expr(vm, env, this_val, m->b);
+            if (vm->has_exc) return fcjs_undef();
+            nid = prop_name_id(vm, key);
+        } else {
+            nid = fcjs_intern(vm, m->str, m->slen);
+        }
+        fn = fcjs_get_prop(vm, super_proto, nid);
+        if (vm->has_exc) return fcjs_undef();
+        for (i = 0; i < n->list.count && argc < 32u; i++) {
+            args[argc++] = fcjs_eval_expr(vm, env, this_val, n->list.items[i]);
+            if (vm->has_exc) return fcjs_undef();
+        }
+        return fcjs_call(vm, fn, this_val, args, argc);
+    }
     if (n->a != (fc_js_node *)0 && n->a->kind == ND_MEMBER) {
         fc_js_node *m = n->a;
         uint32_t nid;
@@ -896,11 +1317,15 @@ static void bind_forin_target(fc_js_vm *vm, fc_js_env *env, fc_js_value this_val
             fc_js_node *d = target->list.items[i];
             if (d == (fc_js_node *)0 || d->a == (fc_js_node *)0)
                 continue;
-            if (target->flags == 0) {
-                fc_js_env *fe = func_env_of(env);
-                fcjs_env_define(vm, fe, fcjs_intern_cstr(vm, d->a->str), val, 0);
+            if (d->a->kind == ND_IDENT) {
+                if (target->flags == 0) {
+                    fc_js_env *fe = func_env_of(env);
+                    fcjs_env_define(vm, fe, fcjs_intern(vm, d->a->str, d->a->slen), val, 0);
+                } else {
+                    fcjs_env_define(vm, env, fcjs_intern(vm, d->a->str, d->a->slen), val, target->flags == 2 ? 1 : 0);
+                }
             } else {
-                fcjs_env_define(vm, env, fcjs_intern_cstr(vm, d->a->str), val, target->flags == 2 ? 1 : 0);
+                bind_pattern_define(vm, env, this_val, d->a, val, target->flags == 2 ? 1 : 0);
             }
         }
         return;
@@ -911,6 +1336,8 @@ static void bind_forin_target(fc_js_vm *vm, fc_js_env *env, fc_js_value this_val
 int fcjs_eval_stmt(fc_js_vm *vm, fc_js_env *env, fc_js_value this_val, fc_js_node *n) {
     if (n == (fc_js_node *)0)
         return 0;
+    if (n->line > 0)
+        vm->cur_line = n->line;
     if (++vm->steps > 40000000) {
         fcjs_range_error(vm, "Script execution step limit exceeded");
         vm->steps = 0;
@@ -940,22 +1367,33 @@ int fcjs_eval_stmt(fc_js_vm *vm, fc_js_env *env, fc_js_value this_val, fc_js_nod
             fc_js_node *d = n->list.items[i];
             uint32_t nid;
             fc_js_value val = fcjs_undef();
+            fc_js_env *target_env;
             if (d == (fc_js_node *)0 || d->a == (fc_js_node *)0)
                 continue;
-            nid = fcjs_intern_cstr(vm, d->a->str);
             if (d->b != (fc_js_node *)0) {
                 val = fcjs_eval_expr(vm, env, this_val, d->b);
                 if (vm->has_exc) return 0;
             }
-            if (n->flags == 0) {
-                fc_js_env *fe = func_env_of(env);
-                fcjs_env_define(vm, fe, nid, val, 0);
+            target_env = (n->flags == 0) ? func_env_of(env) : env;
+            if (d->a->kind == ND_IDENT) {
+                nid = fcjs_intern(vm, d->a->str, d->a->slen);
+                fcjs_env_define(vm, target_env, nid, val, n->flags == 2 ? 1 : 0);
             } else {
-                fcjs_env_define(vm, env, nid, val, n->flags == 2 ? 1 : 0);
+                bind_pattern_define(vm, target_env, this_val, d->a, val, n->flags == 2 ? 1 : 0);
+                if (vm->has_exc) return 0;
             }
         }
         return 0;
     }
+    case ND_CLASS:
+        if (n->flags & 1) {
+            fc_js_value cv = class_eval(vm, env, this_val, n);
+            if (vm->has_exc) return 0;
+            if (n->name != (char *)0)
+                fcjs_env_define(vm, env, fcjs_intern_cstr(vm, n->name), cv, 0);
+            return 0;
+        }
+        return 0;
     case ND_FUNC:
         if (n->flags & 4) {
             fc_js_value f = make_function(vm, n, env, this_val);
@@ -1060,25 +1498,57 @@ int fcjs_eval_stmt(fc_js_vm *vm, fc_js_env *env, fc_js_value this_val, fc_js_nod
         if (vm->has_exc) return 0;
         io = fcjs_obj_of(vm, iter);
         if (is_of) {
+            int custom = 0;
+            fc_js_value iter_obj = fcjs_undef();
             uint32_t total = 0u;
             int guard = 0;
-            if (io != (fc_js_object *)0 && io->kind == JSO_ARRAY)
+            if (io != (fc_js_object *)0 && io->kind == JSO_ARRAY) {
                 total = io->length;
-            else if (fcjs_is_string(iter))
+            } else if (fcjs_is_string(iter)) {
                 total = fcjs_str_len(vm, fcjs_str_id_of(iter));
-            else if (io == (fc_js_object *)0 && !fcjs_is_string(iter)) {
+            } else if (io != (fc_js_object *)0) {
+                fc_js_value sym = fcjs_get_prop(vm, iter, fcjs_intern_cstr(vm, "@@iterator"));
+                if (fcjs_is_function(vm, sym)) {
+                    iter_obj = fcjs_call(vm, sym, iter, (fc_js_value *)0, 0u);
+                    if (vm->has_exc) return 0;
+                    custom = 1;
+                } else {
+                    fcjs_type_error(vm, "value is not iterable");
+                    return 0;
+                }
+            } else {
                 fcjs_type_error(vm, "value is not iterable");
                 return 0;
             }
-            for (idx = 0; idx < total; idx++) {
-                fc_js_value v;
+            for (idx = 0u; ; idx++) {
+                fc_js_value v = fcjs_undef();
                 fc_js_env *it_env;
                 fc_js_env *use;
-                if (io != (fc_js_object *)0 && io->kind == JSO_ARRAY) {
-                    v = idx < io->length ? io->items[idx] : fcjs_undef();
+                if (custom) {
+                    fc_js_value nextfn = fcjs_get_prop_cstr(vm, iter_obj, "next");
+                    fc_js_value res;
+                    fc_js_value done;
+                    if (!fcjs_is_function(vm, nextfn)) {
+                        fcjs_type_error(vm, "iterator.next is not a function");
+                        return 0;
+                    }
+                    res = fcjs_call(vm, nextfn, iter_obj, (fc_js_value *)0, 0u);
+                    if (vm->has_exc) break;
+                    done = fcjs_get_prop_cstr(vm, res, "done");
+                    if (vm->has_exc) break;
+                    if (fcjs_truthy(vm, done))
+                        break;
+                    v = fcjs_get_prop_cstr(vm, res, "value");
+                    if (vm->has_exc) break;
                 } else {
-                    fc_js_string *s = fcjs_string_at(vm, fcjs_str_id_of(iter));
-                    v = fcjs_str(vm, s->data + idx, 1u);
+                    if (idx >= total)
+                        break;
+                    if (io != (fc_js_object *)0 && io->kind == JSO_ARRAY) {
+                        v = idx < io->length ? io->items[idx] : fcjs_undef();
+                    } else {
+                        fc_js_string *s = fcjs_string_at(vm, fcjs_str_id_of(iter));
+                        v = fcjs_str(vm, s->data + idx, 1u);
+                    }
                 }
                 it_env = push_env(vm, env, 0);
                 use = it_env != (fc_js_env *)0 ? it_env : env;
@@ -1283,17 +1753,28 @@ int fcjs_eval_stmt(fc_js_vm *vm, fc_js_env *env, fc_js_value this_val, fc_js_nod
 
 /* ---- calls / construction ---------------------------------------------- */
 
-static fc_js_value call_js_function(fc_js_vm *vm, uint32_t fn_id, fc_js_value this_val,
-                                    fc_js_value *args, uint32_t argc) {
+fc_js_value fcjs_exec_function_body(fc_js_vm *vm, uint32_t fn_id, fc_js_value this_val,
+                                     fc_js_value *args, uint32_t argc) {
     fc_js_object *o = fcjs_obj_by_id(vm, fn_id);
     fc_js_node *fn;
     fc_js_env *env;
     fc_js_value use_this;
     fc_js_value result = fcjs_undef();
     uint32_t i;
-    if (o == (fc_js_object *)0 || o->fn_node == (fc_js_node *)0)
+    if (o == (fc_js_object *)0)
         return fcjs_undef();
+    if (o->fn_node == (fc_js_node *)0 && o->class_node != (fc_js_node *)0) {
+        if (o->class_parent_ctor != 0u) {
+            fc_js_value super_ctor = fcjs_obj_val(o->class_parent_ctor);
+            fcjs_call(vm, super_ctor, this_val, args, argc);
+        }
+        if (vm->has_exc)
+            return fcjs_undef();
+        return this_val;
+    }
     fn = o->fn_node;
+    if (fn == (fc_js_node *)0)
+        return fcjs_undef();
     if (vm->call_depth > 200) {
         fcjs_range_error(vm, "Maximum call stack size exceeded");
         return fcjs_undef();
@@ -1312,13 +1793,21 @@ static fc_js_value call_js_function(fc_js_vm *vm, uint32_t fn_id, fc_js_value th
     env = fcjs_env_new(vm, o->closure, 1);
     if (env == (fc_js_env *)0)
         return fcjs_undef();
+    if (o->class_node != (fc_js_node *)0) {
+        if (o->class_parent_ctor != 0u)
+            fcjs_env_define(vm, env, fcjs_intern_cstr(vm, "__super_ctor__"),
+                            fcjs_obj_val(o->class_parent_ctor), 0);
+        if (o->class_parent_proto != 0u)
+            fcjs_env_define(vm, env, fcjs_intern_cstr(vm, "__super_proto__"),
+                            fcjs_obj_val(o->class_parent_proto), 0);
+    }
     if (fn->name != (char *)0)
         fcjs_env_define(vm, env, fcjs_intern_cstr(vm, fn->name), fcjs_obj_val(fn_id), 0);
     for (i = 0; i < fn->param_count; i++) {
         const char *pname = fn->params != (char **)0 ? fn->params[i] : (char *)0;
-        if (pname == (char *)0)
-            continue;
-        if (pname[0] == '.' && pname[1] == '.' && pname[2] == '.') {
+        fc_js_node *def = fn->param_defaults != (fc_js_node **)0 ? fn->param_defaults[i] : (fc_js_node *)0;
+        fc_js_node *pat = fn->param_patterns != (fc_js_node **)0 ? fn->param_patterns[i] : (fc_js_node *)0;
+        if (pname != (char *)0 && pname[0] == '.' && pname[1] == '.' && pname[2] == '.') {
             fc_js_value rest = fcjs_new_array(vm);
             uint32_t j;
             for (j = i; j < argc; j++)
@@ -1326,8 +1815,19 @@ static fc_js_value call_js_function(fc_js_vm *vm, uint32_t fn_id, fc_js_value th
             fcjs_env_define(vm, env, fcjs_intern_cstr(vm, pname + 3), rest, 0);
             break;
         }
-        fcjs_env_define(vm, env, fcjs_intern_cstr(vm, pname),
-                        i < argc ? args[i] : fcjs_undef(), 0);
+        {
+            fc_js_value val = i < argc ? args[i] : fcjs_undef();
+            if (def != (fc_js_node *)0 && (i >= argc || fcjs_is_undef(val))) {
+                val = fcjs_eval_expr(vm, env, use_this, def);
+                if (vm->has_exc) { fcjs_env_drop(env); return fcjs_undef(); }
+            }
+            if (pat != (fc_js_node *)0) {
+                bind_pattern_define(vm, env, use_this, pat, val, 0);
+                if (vm->has_exc) { fcjs_env_drop(env); return fcjs_undef(); }
+            } else if (pname != (char *)0) {
+                fcjs_env_define(vm, env, fcjs_intern_cstr(vm, pname), val, 0);
+            }
+        }
     }
     if (!(fn->flags & 1)) {
         fc_js_value argobj = fcjs_new_array(vm);
@@ -1356,6 +1856,14 @@ static fc_js_value call_js_function(fc_js_vm *vm, uint32_t fn_id, fc_js_value th
     vm->call_depth--;
     fcjs_env_drop(env);
     return result;
+}
+
+static fc_js_value call_js_function(fc_js_vm *vm, uint32_t fn_id, fc_js_value this_val,
+                                    fc_js_value *args, uint32_t argc) {
+    fc_js_object *o = fcjs_obj_by_id(vm, fn_id);
+    if (o != (fc_js_object *)0 && o->fn_node != (fc_js_node *)0 && (o->fn_node->flags & 8))
+        return fcjs_async_call(vm, fn_id, this_val, args, argc);
+    return fcjs_exec_function_body(vm, fn_id, this_val, args, argc);
 }
 
 fc_js_value fcjs_call(fc_js_vm *vm, fc_js_value fn, fc_js_value this_val,

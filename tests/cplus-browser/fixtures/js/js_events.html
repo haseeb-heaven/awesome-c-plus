@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html>
+<head><title>JS Events</title></head>
+<body>
+<h1 id="status">waiting</h1>
+<div id="list"></div>
+<script>
+document.addEventListener("DOMContentLoaded", function () {
+  var status = document.getElementById("status");
+  status.textContent = "DOMContentLoaded fired";
+  var list = document.getElementById("list");
+  for (var i = 0; i < 50; i++) {
+    var p = document.createElement("p");
+    p.textContent = "Event driven paragraph " + (i + 1) + " inserted after DOMContentLoaded";
+    list.appendChild(p);
+  }
+});
+window.addEventListener("load", function () {
+  var status = document.getElementById("status");
+  status.textContent = status.textContent + " + load event";
+});
+</script>
+</body>
+</html>

@@ -385,6 +385,10 @@ int fcjs_is_function(fc_js_vm *vm, fc_js_value v) {
     return 0;
 }
 
+int fcjs_is_callable(fc_js_vm *vm, fc_js_value v) {
+    return fcjs_is_function(vm, v);
+}
+
 int fcjs_is_array(fc_js_vm *vm, fc_js_value v) {
     fc_js_object *o = fcjs_obj_of(vm, v);
     return o != (fc_js_object *)0 && o->kind == JSO_ARRAY;
@@ -574,7 +578,7 @@ static int obj_chain_get(fc_js_vm *vm, uint32_t obj_id, uint32_t name_id, fc_js_
         p = obj_find_prop(o, name_id);
         if (p != (fc_js_prop *)0) {
             if (!fcjs_is_undef(p->getter)) {
-                fc_js_value r = fcjs_call(vm, p->getter, fcjs_obj_val(cur), (fc_js_value *)0, 0u);
+                fc_js_value r = fcjs_call(vm, p->getter, fcjs_obj_val(obj_id), (fc_js_value *)0, 0u);
                 *out = r;
                 return 1;
             }
@@ -889,6 +893,13 @@ uint32_t fcjs_to_string_id(fc_js_vm *vm, fc_js_value v) {
         }
         if (o->kind == JSO_ERROR) {
             return fcjs_intern_cstr(vm, o->err_msg != (char *)0 ? o->err_msg : "Error");
+        }
+        if (o->kind == JSO_REGEXP) {
+            char rb[512];
+            const char *fl = "";
+            if (o->re_flags_bits & 1) fl = "g";
+            snprintf(rb, sizeof(rb), "/%s/", o->re_pattern != (char *)0 ? o->re_pattern : "");
+            return fcjs_intern_cstr(vm, rb);
         }
         /* objects with a custom toString() */
         {
